@@ -40,9 +40,46 @@ func TestHookSchemaFollowsTheHooks(t *testing.T) {
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	got := hex.EncodeToString(sum[:8])
-	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d"}
+	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4"}
 	if pinned[hookSchema] != got {
 		t.Errorf("the hooks changed (fingerprint %s): bump hookSchema to %d and pin %q to it here", got, hookSchema+1, got)
+	}
+}
+
+func TestInstallClaudeHooksCleansLegacyProtectFilesAndUninstallsHookRun(t *testing.T) {
+	path := writeSettings(t, map[string]any{
+		"hooks": map[string]any{
+			"PreToolUse": []any{
+				map[string]any{
+					"matcher": "Edit|Write|Bash",
+					"hooks": []any{
+						map[string]any{"type": "command", "command": "python3 ~/.claude/hooks/protect_files.py"},
+						map[string]any{"type": "command", "command": "my-user-hook"},
+					},
+				},
+			},
+		},
+	})
+	dry, err := installClaudeHooks(path, hookInstallOpts{exe: "/opt/wp/bin/wp", dryRun: true})
+	if err != nil || !dry.changed || !dry.legacyDrift {
+		t.Fatalf("dry run = %+v (%v), want changed=true legacyDrift=true", dry, err)
+	}
+	res, err := installClaudeHooks(path, hookInstallOpts{exe: "/opt/wp/bin/wp"})
+	if err != nil || !res.changed || !res.legacyDrift {
+		t.Fatalf("install = %+v (%v)", res, err)
+	}
+	got := readSettings(t, path)
+	if strings.Contains(got, "protect_files.py") || !strings.Contains(got, "my-user-hook") || !strings.Contains(got, "hook run --harness claude --kind protected-diff") {
+		t.Fatalf("after install:\n%s", got)
+	}
+	// Uninstall removes both `hook claude-*` and `hook run --harness claude` entries.
+	un, err := installClaudeHooks(path, hookInstallOpts{exe: "/opt/wp/bin/wp", uninstall: true})
+	if err != nil || !un.changed {
+		t.Fatalf("uninstall = %+v (%v)", un, err)
+	}
+	after := readSettings(t, path)
+	if strings.Contains(after, "hook claude-") || strings.Contains(after, "hook run --harness claude") || !strings.Contains(after, "my-user-hook") {
+		t.Fatalf("after uninstall:\n%s", after)
 	}
 }
 

@@ -633,6 +633,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			notes = append(notes, waitRep.Context)
 		}
 
+		if diffNote := evalProtectedDiffPostTool(toolIn); diffNote != "" {
+			notes = append(notes, diffNote)
+		}
+
 		if !caps.AsyncHooks {
 			c.detachPausePullIfDue()
 		}
@@ -692,6 +696,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		rep, post := evalHookEvent(c, in, noPrompts)
 		// The turn is over: a stop wp ship left for it has nothing to end.
 		_ = c.takeDeferredStop(in.SessionID)
+		// Run the stateless protected-path git-diff backstop unless the session
+		// is already stopped by quota/budget guardrails (WP-2517 / WP-ADR175).
+		if c.guardStopped(in.SessionID) == "" {
+			if over, _ := c.fanoutSessionOver(in.SessionID); !over {
+				applyProtectedDiffStop(&rep, in)
+			}
+		}
 		switch {
 		case rep.Decision == "continue" && rep.Reason != "":
 			if bgRunning {
@@ -737,6 +748,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post)
+	case harness.KindProtectedDiff:
+		rep := evalProtectedDiffHook(in)
+		writeAdapterReply(stdout, adapter, rep)
 	default:
 		writeAdapterReply(stdout, adapter, harness.Reply{Event: ev.Event, RawEvent: ev.RawEvent})
 	}

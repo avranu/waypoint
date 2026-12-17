@@ -66,6 +66,7 @@ const (
 	KindPostTool      = "post-tool"
 	KindStop          = "stop"
 	KindSessionEnd    = "session-end"
+	KindProtectedDiff = "protected-diff"
 )
 
 // Capabilities describes what a harness's hook runtime natively supports so
@@ -195,13 +196,34 @@ type InstallOpts struct {
 
 // InstallResult reports what a hook install/check operation did.
 type InstallResult struct {
-	Path      string
-	Changed   bool
-	Present   bool
-	Disabled  bool
-	NoPrompts bool
-	Backup    string
-	Notes     []string
+	Path        string
+	Changed     bool
+	Present     bool
+	Disabled    bool
+	LegacyDrift bool
+	NoPrompts   bool
+	Backup      string
+	Notes       []string
+}
+
+// IsLegacyProtectFilesCommand reports whether a hook command invokes the
+// retired legacy Python protect_files.py script (WP-2517 / WP-ADR175).
+func IsLegacyProtectFilesCommand(cmd string) bool {
+	const needle = "protect_files.py"
+	s := cmd
+	for {
+		i := strings.Index(s, needle)
+		if i < 0 {
+			return false
+		}
+		beforeOK := i == 0 || strings.ContainsRune(" \t/'\"\\=", rune(s[i-1]))
+		afterIdx := i + len(needle)
+		afterOK := afterIdx == len(s) || strings.ContainsRune(" \t'\"&|;", rune(s[afterIdx]))
+		if beforeOK && afterOK {
+			return true
+		}
+		s = s[afterIdx:]
+	}
 }
 
 // Adapter translates between one coding-agent harness's wire/config protocol

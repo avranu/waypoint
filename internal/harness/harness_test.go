@@ -898,3 +898,99 @@ func TestCodexWriteStdinIsAShellCall(t *testing.T) {
 		t.Errorf("codexToolMatcher missing expected tools: %s", codexToolMatcher)
 	}
 }
+
+func TestIsLegacyProtectFilesCommand(t *testing.T) {
+	for _, yes := range []string{
+		"protect_files.py",
+		"python3 .claude/hooks/protect_files.py",
+		`python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/protect_files.py`,
+		"python3 ~/.claude/hooks/protect_files.py --strict",
+		"/home/u/.claude/hooks/protect_files.py",
+	} {
+		if !IsLegacyProtectFilesCommand(yes) {
+			t.Errorf("expected IsLegacyProtectFilesCommand(%q) = true", yes)
+		}
+	}
+	for _, no := range []string{
+		"",
+		"/usr/local/bin/wp hook run --harness codex --kind pre-tool",
+		"python3 ~/.claude/hooks/pre_tool_guard.py",
+		"echo my_protect_files.py.bak",
+	} {
+		if IsLegacyProtectFilesCommand(no) {
+			t.Errorf("expected IsLegacyProtectFilesCommand(%q) = false", no)
+		}
+	}
+}
+
+func TestAdaptersCleanLegacyProtectFilesHooks(t *testing.T) {
+	t.Run("antigravity", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "hooks.json")
+		seed := `{
+  "legacy_only": {
+    "enabled": true,
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/protect_files.py"}]}]
+  },
+  "mixed": {
+    "enabled": true,
+    "PreToolUse": [{"matcher": "*", "hooks": [
+      {"type": "command", "command": "python3 ~/.claude/hooks/protect_files.py"},
+      {"type": "command", "command": "python3 ~/.gemini/config/hooks/pre_tool_guard.py"}
+    ]}]
+  }
+}`
+		if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := ByName("antigravity")
+		dry, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true})
+		if err != nil || !dry.Changed || !dry.LegacyDrift {
+			t.Fatalf("dry run = %+v (%v), want Changed=true LegacyDrift=true", dry, err)
+		}
+		res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+		if err != nil || !res.Changed || !res.LegacyDrift {
+			t.Fatalf("install = %+v (%v)", res, err)
+		}
+		doc, raw := readJSON(t, path)
+		if strings.Contains(string(raw), "protect_files.py") {
+			t.Fatalf("protect_files.py remained: %s", raw)
+		}
+		if _, exists := doc["legacy_only"]; exists {
+			t.Fatalf("empty legacy_only group should be removed: %s", raw)
+		}
+		if !strings.Contains(string(raw), "pre_tool_guard.py") || !strings.Contains(string(raw), "hook run --harness antigravity") {
+			t.Fatalf("expected user hook and waypoint hooks to remain: %s", raw)
+		}
+		again, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true})
+		if err != nil || again.Changed || again.LegacyDrift {
+			t.Fatalf("second dry run = %+v (%v), want clean", again, err)
+		}
+	})
+
+	for _, name := range []string{"gemini-cli", "codex"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hooks.json")
+			seed := `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"},{"type":"command","command":"echo keep-me"}]}]}}`
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a := ByName(name)
+			dry, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true})
+			if err != nil || !dry.Changed || !dry.LegacyDrift {
+				t.Fatalf("%s dry run = %+v (%v)", name, dry, err)
+			}
+			res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+			if err != nil || !res.Changed || !res.LegacyDrift {
+				t.Fatalf("%s install = %+v (%v)", name, res, err)
+			}
+			_, raw := readJSON(t, path)
+			if strings.Contains(string(raw), "protect_files.py") || !strings.Contains(string(raw), "keep-me") || !strings.Contains(string(raw), "hook run --harness "+name) {
+				t.Fatalf("%s after install: %s", name, raw)
+			}
+			again, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true})
+			if err != nil || again.Changed || again.LegacyDrift {
+				t.Fatalf("%s second dry run = %+v (%v), want clean", name, again, err)
+			}
+		})
+	}
+}

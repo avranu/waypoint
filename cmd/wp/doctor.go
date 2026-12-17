@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -63,7 +64,7 @@ func cmdDoctor(c *cli, args []string) error {
 var setupDoctorCmd = &command{
 	name: "doctor", summary: "is this machine set up? what is missing and what to run",
 	about: `Changes nothing. The config file, the server and your sign-in, wp's version,
-the project here, the Claude Code hooks, the runner, signed-out coding agents
+the project here, the coding-agent hooks, the runner, signed-out coding agents
 and the agent kit. Exits 1 if any line says FAIL.`,
 	examples: []string{"wp setup doctor", "wp setup doctor --json"},
 	run:      func(c *cli, args []string) error { return setupDoctor(c, args, "") },
@@ -257,6 +258,23 @@ func (c *cli) checkKit(add addCheck) {
 	}
 }
 
+// opencodeInstalledFn reports whether OpenCode appears installed on this
+// machine (tests swap it so host binaries don't leak into doctor assertions).
+var opencodeInstalledFn = func() bool {
+	if os.Getenv("OPENCODE") != "" {
+		return true
+	}
+	if _, err := exec.LookPath("opencode"); err == nil {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if fi, err := os.Stat(filepath.Join(home, ".config", "opencode")); err == nil && fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *cli) checkHooks(add addCheck) {
 	if !claudeInstalled() {
 		add(checkInfo, "hooks", "Claude Code isn't installed here")
@@ -269,12 +287,18 @@ func (c *cli) checkHooks(add addCheck) {
 			switch {
 			case err != nil:
 				add(checkWarn, "hooks", "%v", err)
+			case res.legacyDrift:
+				add(checkWarn, "hooks", "drifted legacy protect_files.py hook in %s: wp hook claude", res.path)
 			case !res.changed:
-				add(checkOK, "hooks", "up to date in %s", res.path)
+				add(checkOK, "hooks", "up to date in %s (wp hook run)", res.path)
 			case res.present:
-				add(checkWarn, "hooks", "out of date in %s: wp hook claude", res.path)
+				add(checkWarn, "hooks", "out of date in %s (missing or stale wp hook run): wp hook claude", res.path)
 			default:
 				add(checkWarn, "hooks", "not installed in %s: wp hook claude", res.path)
+			}
+			legacyScript := filepath.Join(filepath.Dir(res.path), "hooks", "protect_files.py")
+			if fi, err := os.Stat(legacyScript); err == nil && !fi.IsDir() {
+				add(checkWarn, "legacy hook", "%s is retired (replaced by wp hook run): remove it", legacyScript)
 			}
 		}
 	}
@@ -292,28 +316,73 @@ func (c *cli) checkHooks(add addCheck) {
 		switch {
 		case err != nil:
 			add(checkWarn, label, "%v", err)
+		case res.LegacyDrift:
+			if a.Caps().RequiresHookTrust {
+				add(checkWarn, label, "drifted legacy protect_files.py hook in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())
+			} else {
+				add(checkWarn, label, "drifted legacy protect_files.py hook in %s: wp hook %s", res.Path, a.Name())
+			}
 		case res.Disabled:
 			add(checkWarn, label, "installed but disabled in %s: wp hook %s", res.Path, a.Name())
 		case !res.Changed:
 			if a.Caps().RequiresHookTrust {
-				add(checkOK, label, "installed in %s (approve with /hooks in %s if edited)", res.Path, a.Label())
+				add(checkOK, label, "installed in %s (wp hook run; approve with /hooks in %s if edited)", res.Path, a.Label())
 			} else {
-				add(checkOK, label, "up to date in %s", res.Path)
+				add(checkOK, label, "up to date in %s (wp hook run)", res.Path)
 			}
 		case res.Present:
 			if a.Caps().RequiresHookTrust {
-				add(checkWarn, label, "out of date in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())
+				add(checkWarn, label, "out of date in %s (stale wp hook run): wp hook %s, then approve with /hooks", res.Path, a.Name())
 			} else {
-				add(checkWarn, label, "out of date in %s: wp hook %s", res.Path, a.Name())
+				add(checkWarn, label, "out of date in %s (stale wp hook run): wp hook %s", res.Path, a.Name())
 			}
 		default:
 			if a.Caps().RequiresHookTrust {
-				add(checkWarn, label, "not installed in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())
+				add(checkWarn, label, "not installed in %s (missing wp hook run): wp hook %s, then approve with /hooks", res.Path, a.Name())
 			} else {
-				add(checkWarn, label, "not installed in %s: wp hook %s", res.Path, a.Name())
+				add(checkWarn, label, "not installed in %s (missing wp hook run): wp hook %s", res.Path, a.Name())
 			}
 		}
 	}
+	if opencodeInstalledFn() {
+		add(checkInfo, "opencode hooks", "opencode has no native wp hook run adapter; protected paths are enforced at the server/PR boundary")
+	}
+	c.checkRepoLegacyHooks(add)
+}
+
+// checkRepoLegacyHooks flags retired repo-level protect_files.py scripts or
+// settings registrations so drifted local hook configs don't linger silently.
+func (c *cli) checkRepoLegacyHooks(add addCheck) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return
+	}
+	top := findGitRoot(cwd)
+	if top == "" {
+		return
+	}
+	legacyScript := filepath.Join(top, ".claude", "hooks", "protect_files.py")
+	if fi, err := os.Stat(legacyScript); err == nil && !fi.IsDir() {
+		add(checkWarn, "repo hooks", "retired %s still exists: remove it and rely on canonical wp hook run", legacyScript)
+	}
+	for _, name := range []string{"settings.json", "settings.local.json"} {
+		p := filepath.Join(top, ".claude", name)
+		if settingsHasLegacyProtectFiles(p) {
+			add(checkWarn, "repo hooks", "drifted legacy protect_files.py hook registered in %s: remove it and rely on wp hook run", p)
+		}
+	}
+}
+
+func settingsHasLegacyProtectFiles(path string) bool {
+	raw, err := os.ReadFile(path) // #nosec G304 -- repo-local .claude settings file
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	return removeLegacyProtectFilesHooks(doc)
 }
 
 // checkGuardLog surfaces high recent claude-guard denial volume so false
