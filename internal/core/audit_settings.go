@@ -13,7 +13,7 @@ const auditModelsSettingKey = "audit_models"
 
 var (
 	claudeSonnetAuditModel      = AgentModel{CLI: claudeCLI, Model: "sonnet"}
-	antigravitySonnetAuditModel = AgentModel{CLI: assessorCLI, Model: "claude-sonnet-5-5"}
+	antigravitySonnetAuditModel = AgentModel{CLI: assessorCLI, Model: "claude-sonnet-5-5-high"}
 	antigravityAuditModel       = AgentModel{CLI: assessorCLI, Model: assessorModel}
 )
 

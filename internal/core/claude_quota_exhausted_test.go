@@ -105,7 +105,7 @@ func TestAuditFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 	}
 
 	// 2. Gemini-authored audit at 100% Claude Code quota falls back to
-	//    antigravity/claude-sonnet-5-5 (genuine cross-family Claude Sonnet on
+	//    antigravity/claude-sonnet-5-5-high (genuine cross-family Claude Sonnet on
 	//    the antigravity:3p pool, no waiver needed).
 	gemAudit, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
 		Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-gem", Base: "main",
