@@ -132,6 +132,8 @@ export interface RequestAdversarialReview {
   findings?: RequestAdversarialFinding[]
   suggested_alternative?: string
   model?: string
+  same_family?: boolean
+  truncated?: boolean
   error?: string
   attempts?: number
   created_at: string

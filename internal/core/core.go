@@ -116,6 +116,7 @@ type Service struct {
 	stages         *stages.Store        // no access checks: structured multi-stage workflows (WP-2076)
 	alignmentStore *alignment.Store     // no access checks: behavioral alignment engine & telemetry (WP-2277)
 	reqReviews     *requestreview.Store // no access checks: async adversarial reviews on pending requests (WP-2499)
+	reqReviewSlots chan struct{}
 	reqReviewMu    sync.Mutex
 	reqReviewing   map[int64]context.CancelFunc
 
@@ -405,6 +406,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.LLM = &httpLLM{http: forgeEgress.streamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)
 	s.reqReviews = requestreview.NewStore(s.k)
+	s.reqReviewSlots = make(chan struct{}, 2)
 	s.reqReviewing = map[int64]context.CancelFunc{}
 	if strings.TrimSpace(cfg.MeaningURL) != "" {
 		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.client(meaning.Timeout), s.log, func() time.Time { return s.now() })

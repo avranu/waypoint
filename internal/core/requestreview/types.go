@@ -62,6 +62,8 @@ type Review struct {
 	Findings             []Finding  `json:"findings,omitempty"`
 	SuggestedAlternative string     `json:"suggested_alternative,omitempty"`
 	Model                string     `json:"model,omitempty"`
+	SameFamily           bool       `json:"same_family,omitempty"`
+	Truncated            bool       `json:"truncated,omitempty"`
 	Error                string     `json:"error,omitempty"`
 	Attempts             int        `json:"attempts,omitempty"`
 	CreatedAt            time.Time  `json:"created_at"`

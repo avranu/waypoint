@@ -7,6 +7,8 @@ CREATE TABLE request_reviews (
     findings              TEXT NOT NULL DEFAULT '[]',
     suggested_alternative TEXT NOT NULL DEFAULT '',
     model                 TEXT NOT NULL DEFAULT '',
+    same_family           INTEGER NOT NULL DEFAULT 0,
+    truncated             INTEGER NOT NULL DEFAULT 0,
     error                 TEXT NOT NULL DEFAULT '',
     attempts              INTEGER NOT NULL DEFAULT 0,
     created_at            INTEGER NOT NULL,

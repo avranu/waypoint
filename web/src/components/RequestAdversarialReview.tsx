@@ -121,12 +121,38 @@ export function AdversarialReviewBadge({
 export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
   const rv = r.adversarial_review
   const retry = useRetryRequestReview(r.ref)
-
-  if (!rv || rv.status === 'skipped') return null
-
   const open = r.state === 'open'
+
+  // When an open request has no review yet (e.g. filed before gateway setup or
+  // skipped), offer a compact non-intrusive trigger for people who can decide.
+  if (!rv || rv.status === 'skipped') {
+    if (!open || !r.can_decide) return null
+    return (
+      <section
+        aria-label="Adversarial review"
+        className="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-sunken/30 px-3.5 py-2 text-[12px] text-muted"
+      >
+        <span className="flex items-center gap-1.5">
+          <Scale className="size-3.5 shrink-0 text-subtle" />
+          No adversarial review yet.
+        </span>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={retry.isPending}
+          onClick={() => retry.mutate()}
+          className="h-6 px-2 text-[11px]"
+        >
+          <RotateCw className={clsx('size-3', retry.isPending && 'animate-spin')} />
+          Run adversarial review
+        </Button>
+      </section>
+    )
+  }
+
   const canRetry = open && r.can_decide && (rv.status === 'error' || rv.status === 'done')
-  const meta = rv.status === 'done' && rv.verdict ? verdictMeta[rv.verdict] : undefined
+  const hasAssessment = !!rv.verdict && (rv.status === 'done' || rv.status === 'error')
+  const meta = hasAssessment && rv.verdict ? verdictMeta[rv.verdict] : undefined
   const VerdictIcon = meta?.icon
 
   return (
@@ -165,6 +191,16 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
               <AlertTriangle className="size-3 shrink-0" />
               Unavailable
             </span>
+          )}
+          {hasAssessment && rv.same_family && (
+            <Badge title="Reviewed by the same model family that filed this request because no cross-family model was available">
+              Same family
+            </Badge>
+          )}
+          {hasAssessment && rv.truncated && (
+            <Badge title="File diffs exceeded the 60 KB review prompt budget; some hunks were truncated or omitted">
+              Diff truncated
+            </Badge>
           )}
         </div>
         <div className="flex min-w-0 items-center gap-2 text-[11px] text-subtle">
@@ -208,9 +244,9 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
           </p>
         )}
 
-        {rv.status === 'done' && (
+        {hasAssessment && (
           <>
-            {rv.summary && <p className="leading-relaxed text-fg break-words">{rv.summary}</p>}
+            {rv.summary && <p className="break-words leading-relaxed text-fg">{rv.summary}</p>}
 
             {!!rv.findings?.length && (
               <ul className="space-y-2">
@@ -232,10 +268,10 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
                           {sm.label}
                         </span>
                         <Badge>{cat}</Badge>
-                        <span className="min-w-0 font-medium text-fg break-words">{f.title}</span>
+                        <span className="min-w-0 break-words font-medium text-fg">{f.title}</span>
                       </div>
                       {f.detail && (
-                        <p className="mt-1 leading-relaxed text-muted break-words">{f.detail}</p>
+                        <p className="mt-1 break-words leading-relaxed text-muted">{f.detail}</p>
                       )}
                     </li>
                   )
@@ -250,7 +286,7 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-subtle">
                     Suggested alternative
                   </div>
-                  <p className="mt-0.5 leading-relaxed text-fg break-words">
+                  <p className="mt-0.5 break-words leading-relaxed text-fg">
                     {rv.suggested_alternative}
                   </p>
                 </div>

@@ -5,13 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
-const reviewCols = `request_id, status, verdict, summary, findings, suggested_alternative, model, error, attempts, created_at, started_at, finished_at, updated_at`
+const reviewCols = `request_id, status, verdict, summary, findings, suggested_alternative, model, same_family, truncated, error, attempts, created_at, started_at, finished_at, updated_at`
 
 // Store manages persistence for request_reviews.
 type Store struct {
@@ -21,15 +22,6 @@ type Store struct {
 // NewStore creates a Store backed by kernel k.
 func NewStore(k *kernel.Kernel) *Store {
 	return &Store{k: k}
-}
-
-// Get returns the persisted review for requestID, or (nil, nil) if none exists.
-func (s *Store) Get(ctx context.Context, requestID int64) (*Review, error) {
-	m, err := s.ByRequestIDs(ctx, []int64{requestID})
-	if err != nil {
-		return nil, err
-	}
-	return m[requestID], nil
 }
 
 // ByRequestIDs batch-loads reviews keyed by request_id.
@@ -59,18 +51,23 @@ func scanReview(sc interface{ Scan(...any) error }) (int64, *Review, error) {
 	var id int64
 	var rev Review
 	var findingsRaw string
+	var sameFam, trunc int
 	var created, updated int64
 	var started, finished sql.NullInt64
 	if err := sc.Scan(
 		&id, &rev.Status, &rev.Verdict, &rev.Summary, &findingsRaw,
-		&rev.SuggestedAlternative, &rev.Model, &rev.Error, &rev.Attempts,
+		&rev.SuggestedAlternative, &rev.Model, &sameFam, &trunc, &rev.Error, &rev.Attempts,
 		&created, &started, &finished, &updated,
 	); err != nil {
 		return 0, nil, err
 	}
 	if findingsRaw != "" && findingsRaw != "[]" {
-		_ = json.Unmarshal([]byte(findingsRaw), &rev.Findings)
+		if err := json.Unmarshal([]byte(findingsRaw), &rev.Findings); err != nil {
+			return 0, nil, fmt.Errorf("decode request_reviews.findings for request %d: %w", id, err)
+		}
 	}
+	rev.SameFamily = sameFam != 0
+	rev.Truncated = trunc != 0
 	rev.CreatedAt = kernel.MillisToTime(created)
 	rev.StartedAt = kernel.PtrTime(started)
 	rev.FinishedAt = kernel.PtrTime(finished)
@@ -79,8 +76,9 @@ func scanReview(sc interface{ Scan(...any) error }) (int64, *Review, error) {
 }
 
 // Enqueue records a pending review row if none exists (or resets an existing
-// row to pending when force is true). It returns true if a row was inserted or
-// reset to pending.
+// non-running row to pending when force is true). When force is true, any prior
+// completed verdict/findings are preserved until a replacement review finishes
+// so a failed re-run never erases an existing assessment (audit #4907.10).
 func (s *Store) Enqueue(ctx context.Context, requestID int64, force bool) (bool, error) {
 	now := s.k.NowMS()
 	var changed bool
@@ -90,14 +88,8 @@ func (s *Store) Enqueue(ctx context.Context, requestID int64, force bool) (bool,
 				VALUES (?, ?, ?, ?)
 				ON CONFLICT(request_id) DO UPDATE SET
 					status = excluded.status,
-					verdict = '',
-					summary = '',
-					findings = '[]',
-					suggested_alternative = '',
-					model = '',
 					error = '',
 					started_at = NULL,
-					finished_at = NULL,
 					updated_at = excluded.updated_at
 				WHERE status != ?`, requestID, StatusPending, now, now, StatusRunning)
 			if err != nil {
@@ -134,7 +126,6 @@ func (s *Store) MarkRunning(ctx context.Context, requestID int64) (bool, error) 
 			return err
 		}
 		if state != "open" {
-			// Request already settled before we could start; mark any pending row skipped.
 			_, err := t.ExecContext(ctx, `UPDATE request_reviews
 				SET status = ?, error = ?, finished_at = ?, updated_at = ?
 				WHERE request_id = ? AND status IN (?, ?)`,
@@ -148,10 +139,9 @@ func (s *Store) MarkRunning(ctx context.Context, requestID int64) (bool, error) 
 				attempts = request_reviews.attempts + 1,
 				error = '',
 				started_at = excluded.started_at,
-				finished_at = NULL,
 				updated_at = excluded.updated_at
-			WHERE request_reviews.status IN (?, ?)`,
-			requestID, StatusRunning, now, now, now, StatusPending, StatusError)
+			WHERE request_reviews.status IN (?, ?, ?)`,
+			requestID, StatusRunning, now, now, now, StatusPending, StatusError, StatusSkipped)
 		if err != nil {
 			return err
 		}
@@ -160,6 +150,21 @@ func (s *Store) MarkRunning(ctx context.Context, requestID int64) (bool, error) 
 		return nil
 	})
 	return ok, err
+}
+
+// RequeueWait reverts a running review back to pending without counting the
+// attempt against maxAttempts when the gateway is temporarily parked on quota
+// or busy (aiWaitError; audit #4907.2).
+func (s *Store) RequeueWait(ctx context.Context, requestID int64) error {
+	now := s.k.NowMS()
+	return s.k.Write(ctx, kernel.SystemActor(), func(t *kernel.Tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE request_reviews
+			SET status = ?, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+				started_at = NULL, updated_at = ?
+			WHERE request_id = ? AND status = ?`,
+			StatusPending, now, requestID, StatusRunning)
+		return err
+	})
 }
 
 // Complete persists a finished review only if the request is still open. If the
@@ -174,6 +179,13 @@ func (s *Store) Complete(ctx context.Context, requestID int64, rev *Review) (sav
 	if len(rev.Findings) == 0 {
 		findingsJSON = []byte("[]")
 	}
+	sameFam, trunc := 0, 0
+	if rev.SameFamily {
+		sameFam = 1
+	}
+	if rev.Truncated {
+		trunc = 1
+	}
 	err = s.k.Write(ctx, kernel.SystemActor(), func(t *kernel.Tx) error {
 		var state string
 		if err := t.QueryRowContext(ctx, `SELECT state FROM requests WHERE id = ?`, requestID).Scan(&state); err != nil {
@@ -184,18 +196,17 @@ func (s *Store) Complete(ctx context.Context, requestID int64, rev *Review) (sav
 		}
 		if state != "open" {
 			_, err := t.ExecContext(ctx, `UPDATE request_reviews
-				SET status = ?, verdict = '', summary = '', findings = '[]', suggested_alternative = '',
-					error = ?, finished_at = ?, updated_at = ?
+				SET status = ?, error = ?, finished_at = ?, updated_at = ?
 				WHERE request_id = ? AND status IN (?, ?)`,
 				StatusSkipped, "request already "+state, now, now, requestID, StatusPending, StatusRunning)
 			return err
 		}
 		res, err := t.ExecContext(ctx, `UPDATE request_reviews
 			SET status = ?, verdict = ?, summary = ?, findings = ?, suggested_alternative = ?,
-				model = ?, error = '', finished_at = ?, updated_at = ?
+				model = ?, same_family = ?, truncated = ?, error = '', finished_at = ?, updated_at = ?
 			WHERE request_id = ?`,
 			StatusDone, rev.Verdict, rev.Summary, string(findingsJSON), rev.SuggestedAlternative,
-			rev.Model, now, now, requestID)
+			rev.Model, sameFam, trunc, now, now, requestID)
 		if err != nil {
 			return err
 		}
@@ -216,10 +227,6 @@ func (s *Store) MarkSkipped(ctx context.Context, requestID int64, reason string)
 			VALUES (?, ?, ?, ?, ?, ?)
 			ON CONFLICT(request_id) DO UPDATE SET
 				status = excluded.status,
-				verdict = '',
-				summary = '',
-				findings = '[]',
-				suggested_alternative = '',
 				error = excluded.error,
 				finished_at = excluded.finished_at,
 				updated_at = excluded.updated_at
@@ -230,8 +237,9 @@ func (s *Store) MarkSkipped(ctx context.Context, requestID int64, reason string)
 }
 
 // MarkError records a non-blocking failure on a review so the human sees
-// graceful degradation without blocking approval/action. If the request settled
-// in the meantime, it marks skipped instead.
+// graceful degradation without blocking approval/action. Any prior completed
+// verdict/findings are kept intact if this was a failed re-run. If the request
+// settled in the meantime, it marks skipped instead.
 func (s *Store) MarkError(ctx context.Context, requestID int64, msg string) (recorded bool, err error) {
 	now := s.k.NowMS()
 	msg = kernel.Excerpt(strings.TrimSpace(msg), 240)
@@ -251,9 +259,9 @@ func (s *Store) MarkError(ctx context.Context, requestID int64, msg string) (rec
 			return err
 		}
 		res, err := t.ExecContext(ctx, `UPDATE request_reviews
-			SET status = ?, error = ?, finished_at = ?, updated_at = ?
+			SET status = ?, error = ?, updated_at = ?
 			WHERE request_id = ? AND status IN (?, ?)`,
-			StatusError, msg, now, now, requestID, StatusPending, StatusRunning)
+			StatusError, msg, now, requestID, StatusPending, StatusRunning)
 		if err != nil {
 			return err
 		}
@@ -289,11 +297,14 @@ func (s *Store) SkipIfSettled(ctx context.Context, requestID int64, state string
 
 // PendingSweepIDs returns open request IDs whose reviews need to be run or
 // recovered:
+//   - open requests with no request_reviews row yet (e.g., filed before deploy
+//     or while no gateway was configured; audit #4907.6)
 //   - status='pending'
 //   - status='running' whose updated_at is older than staleAfter (server restart recovery)
 //   - status='error' with attempts < maxAttempts and updated_at older than retryAfter
+//   - status='skipped' because a previously settled request was reopened
 //
-// Ordered oldest-updated first, bounded by limit.
+// Ordered oldest first, bounded by limit.
 func (s *Store) PendingSweepIDs(ctx context.Context, staleAfter, retryAfter time.Duration, maxAttempts, limit int) ([]int64, error) {
 	if limit <= 0 {
 		limit = 20
@@ -326,16 +337,18 @@ func (s *Store) PendingSweepIDs(ctx context.Context, staleAfter, retryAfter time
 		return nil, err
 	}
 
-	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT rr.request_id
-		FROM request_reviews rr
-		JOIN requests r ON r.id = rr.request_id
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT r.id
+		FROM requests r
+		LEFT JOIN request_reviews rr ON rr.request_id = r.id
 		WHERE r.state = 'open'
 			AND (
-				rr.status = ?
+				rr.request_id IS NULL
+				OR rr.status = ?
 				OR (rr.status = ? AND rr.attempts < ? AND rr.updated_at <= ?)
+				OR (rr.status = ? AND (rr.error LIKE 'request already %' OR rr.error = 'request no longer open'))
 			)
-		ORDER BY rr.updated_at ASC
-		LIMIT ?`, StatusPending, StatusError, maxAttempts, retryCutoff, limit)
+		ORDER BY COALESCE(rr.updated_at, r.created_at) ASC
+		LIMIT ?`, StatusPending, StatusError, maxAttempts, retryCutoff, StatusSkipped, limit)
 	if err != nil {
 		return nil, err
 	}

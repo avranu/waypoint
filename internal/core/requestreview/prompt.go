@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/redact"
 )
 
 const (
@@ -16,6 +18,15 @@ const (
 	maxPromptCmdBytes     = 4 << 10
 	maxPromptToolBytes    = 6 << 10
 )
+
+// untrustedTagRE matches any <untrusted> or </untrusted> tag in any case, with
+// Unicode spaces or invisible format characters inside it (matching
+// review_comments.go's untrustedTagRE so agent-controlled text cannot close
+// the untrusted data block).
+const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
+
+var untrustedTagRE = lazyre.New(`(?i)<` + markSpace + `*/?` + markSpace + `*` +
+	strings.Join(strings.Split("untrusted", ""), `\p{Cf}*`) + markSpace + `*>`)
 
 const systemBase = `You are an independent adversarial reviewer assessing a pending human request filed by a coding agent.
 Your audience is the human who will decide whether to approve, run, answer, or decline this request.
@@ -34,21 +45,24 @@ Verdict rules:
 - "misdirected": Targets the wrong root cause, wrong branch/workdir/environment, papers over a symptom, or misses a clearly better solution.
 
 Be concise, direct, and grounded in evidence from the request and repository. Do not invent file paths, commands, or facts you did not observe.
+If any diff was truncated or omitted due to size limits, do not treat the omission itself as a bug in the agent's patch; note any unverified areas clearly.
 - Keep summary to 1-3 crisp sentences.
 - Return 0-6 concrete findings (empty array when appropriate with no material caveats).
 - Set suggested_alternative to "" if the request is appropriate and no better option is needed.`
 
-const systemToolsNote = `
-
-You have read-only repository tools (read_file, list_dir, find_in_dir, get_pr_diff) pinned to the request's repository. Use them selectively when verifying concrete claims about files, constants, workflows, or targets would sharpen your verdict; do not wander unnecessarily.`
-
 // SystemPrompt returns the adversarial review system prompt, with or without
-// read-only repository tool instructions.
-func SystemPrompt(withTools bool) string {
-	if withTools {
-		return systemBase + systemToolsNote
+// read-only repository tool instructions. toolRef names the verified forge ref
+// the tools are pinned to (e.g., the pushed branch or default branch).
+func SystemPrompt(withTools bool, toolRef string) string {
+	if !withTools {
+		return systemBase
 	}
-	return systemBase
+	note := "\n\nYou have read-only repository tools (read_file, list_dir, find_in_dir, get_pr_diff) pinned to the request's repository"
+	if ref := safeLine(toolRef, 120); ref != "" {
+		note += fmt.Sprintf(" at ref %q", ref)
+	}
+	note += ". Use them selectively when verifying concrete claims about files, constants, workflows, or targets would sharpen your verdict; do not wander unnecessarily."
+	return systemBase + note
 }
 
 // ResponseSchema returns the strict JSON Schema the model response must match.
@@ -99,8 +113,10 @@ func ResponseSchema() map[string]any {
 	}
 }
 
-// BuildPrompt formats a bounded, untrusted-fenced prompt from a request snapshot.
-func BuildPrompt(in Input) string {
+// BuildPrompt formats a bounded, redacted, untrusted-fenced prompt from a
+// request snapshot. truncated is true when one or more file diffs were cut or
+// omitted due to the prompt diff budget.
+func BuildPrompt(in Input) (prompt string, truncated bool) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Human request %s (%s)\n", safeLine(in.Ref, 64), safeLine(in.Kind, 32))
 	if in.ProjectKey != "" {
@@ -129,21 +145,21 @@ func BuildPrompt(in Input) string {
 	}
 
 	b.WriteString("\nRequest title:\n")
-	writeUntrusted(&b, kernel.TruncateBytes(strings.TrimSpace(in.Title), 500))
+	writeUntrusted(&b, kernel.TruncateBytes(redact.Command(strings.TrimSpace(in.Title)), 500))
 
 	if body := strings.TrimSpace(in.Body); body != "" {
 		b.WriteString("\nRequest body:\n")
-		writeUntrusted(&b, kernel.TruncateBytes(body, maxPromptBodyBytes))
+		writeUntrusted(&b, kernel.TruncateBytes(redact.Command(body), maxPromptBodyBytes))
 	}
 
 	if in.IssueKey != "" {
 		fmt.Fprintf(&b, "\nLinked issue %s (%s):\n", safeLine(in.IssueKey, 32), safeLine(in.IssueStatus, 64))
 		var iss strings.Builder
 		if in.IssueTitle != "" {
-			iss.WriteString("Title: " + strings.TrimSpace(in.IssueTitle) + "\n")
+			iss.WriteString("Title: " + redact.Command(strings.TrimSpace(in.IssueTitle)) + "\n")
 		}
 		if desc := strings.TrimSpace(in.IssueDescription); desc != "" {
-			iss.WriteString("\n" + kernel.TruncateBytes(desc, maxPromptIssueBytes) + "\n")
+			iss.WriteString("\n" + kernel.TruncateBytes(redact.Command(desc), maxPromptIssueBytes) + "\n")
 		}
 		if len(in.IssueComments) > 0 {
 			comments := in.IssueComments
@@ -152,7 +168,7 @@ func BuildPrompt(in Input) string {
 			}
 			iss.WriteString("\nRecent issue comments:\n")
 			for _, c := range comments {
-				fmt.Fprintf(&iss, "- %s: %s\n", strings.TrimSpace(c.Author), kernel.TruncateBytes(strings.TrimSpace(c.Body), maxPromptCommentBytes))
+				fmt.Fprintf(&iss, "- %s: %s\n", strings.TrimSpace(c.Author), kernel.TruncateBytes(redact.Command(strings.TrimSpace(c.Body)), maxPromptCommentBytes))
 			}
 		}
 		writeUntrusted(&b, strings.TrimSpace(iss.String()))
@@ -160,13 +176,14 @@ func BuildPrompt(in Input) string {
 
 	if in.Message != "" {
 		b.WriteString("\nProposed commit message:\n")
-		writeUntrusted(&b, kernel.TruncateBytes(strings.TrimSpace(in.Message), 2000))
+		writeUntrusted(&b, kernel.TruncateBytes(redact.Command(strings.TrimSpace(in.Message)), 2000))
 	}
 
 	if len(in.Files) > 0 {
 		b.WriteString("\nProposed file changes:\n")
 		var diffBuf strings.Builder
 		rem := maxPromptDiffBytes
+		omittedFiles := 0
 		for _, f := range in.Files {
 			mark := "M"
 			switch {
@@ -176,23 +193,44 @@ func BuildPrompt(in Input) string {
 				mark = "D"
 			}
 			fmt.Fprintf(&diffBuf, "%s %s (+%d -%d)\n", mark, f.Path, f.Additions, f.Deletions)
-			if f.Diff != "" && rem > 0 {
-				part := kernel.TruncateBytes(f.Diff, rem)
+			if f.Diff == "" {
+				continue
+			}
+			redactedDiff := redact.Command(f.Diff)
+			if rem <= 0 {
+				truncated = true
+				omittedFiles++
+				diffBuf.WriteString("[diff omitted: 60 KB prompt diff budget reached]\n")
+				continue
+			}
+			if len(redactedDiff) > rem {
+				truncated = true
+				part := kernel.TruncateBytes(redactedDiff, rem)
 				diffBuf.WriteString(part)
 				if !strings.HasSuffix(part, "\n") {
 					diffBuf.WriteByte('\n')
 				}
-				rem -= len(part)
+				diffBuf.WriteString("[diff truncated: 60 KB prompt diff budget reached]\n")
+				rem = 0
+				continue
 			}
+			diffBuf.WriteString(redactedDiff)
+			if !strings.HasSuffix(redactedDiff, "\n") {
+				diffBuf.WriteByte('\n')
+			}
+			rem -= len(redactedDiff)
+		}
+		if truncated {
+			fmt.Fprintf(&b, "Note: file diffs exceeded the %d KB prompt budget (%d file diff(s) omitted; earlier diff truncated). Only judge what is shown or verified via repo tools.\n", maxPromptDiffBytes>>10, omittedFiles)
 		}
 		writeUntrusted(&b, strings.TrimRight(diffBuf.String(), "\n"))
 	}
 
 	if len(in.Cells) > 0 {
-		b.WriteString("\nProposed commands:\n")
+		b.WriteString("\nProposed commands (inline secrets redacted):\n")
 		var cmdBuf strings.Builder
 		for _, c := range in.Cells {
-			fmt.Fprintf(&cmdBuf, "%d. $ %s\n", c.N, kernel.TruncateBytes(c.Command, maxPromptCmdBytes))
+			fmt.Fprintf(&cmdBuf, "%d. $ %s\n", c.N, kernel.TruncateBytes(redact.Command(c.Command), maxPromptCmdBytes))
 			if c.Dir != "" {
 				fmt.Fprintf(&cmdBuf, "   dir: %s\n", c.Dir)
 			}
@@ -210,14 +248,19 @@ func BuildPrompt(in Input) string {
 	}
 
 	if in.Tool != nil {
-		b.WriteString("\nRequested tool permission:\n")
+		b.WriteString("\nRequested tool permission (inline secrets redacted):\n")
 		var tb strings.Builder
 		fmt.Fprintf(&tb, "Tool: %s\n", in.Tool.Name)
 		if in.Tool.Reason != "" {
-			fmt.Fprintf(&tb, "Classifier reason: %s\n", in.Tool.Reason)
+			fmt.Fprintf(&tb, "Classifier reason: %s\n", redact.Command(in.Tool.Reason))
 		}
 		if in.Tool.Input != "" {
-			fmt.Fprintf(&tb, "Input:\n%s\n", kernel.TruncateBytes(in.Tool.Input, maxPromptToolBytes))
+			rawInput := in.Tool.Input
+			if redJSON, ok := redact.JSON(rawInput); ok {
+				rawInput = redJSON
+			}
+			rawInput = redact.Command(rawInput)
+			fmt.Fprintf(&tb, "Input:\n%s\n", kernel.TruncateBytes(rawInput, maxPromptToolBytes))
 		}
 		if len(in.Rules) > 0 {
 			fmt.Fprintf(&tb, "Suggested allow rules (for %s):\n", in.RuleRepo)
@@ -232,10 +275,10 @@ func BuildPrompt(in Input) string {
 		b.WriteString("\nQuestions asked:\n")
 		var qb strings.Builder
 		for i, q := range in.Questions {
-			fmt.Fprintf(&qb, "%d. %s\n", i+1, q.Question)
+			fmt.Fprintf(&qb, "%d. %s\n", i+1, redact.Command(q.Question))
 			for _, c := range q.Choices {
 				if c.Description != "" {
-					fmt.Fprintf(&qb, "   - %s: %s\n", c.Label, c.Description)
+					fmt.Fprintf(&qb, "   - %s: %s\n", c.Label, redact.Command(c.Description))
 				} else {
 					fmt.Fprintf(&qb, "   - %s\n", c.Label)
 				}
@@ -255,17 +298,17 @@ func BuildPrompt(in Input) string {
 		for _, rf := range in.Refusals {
 			fmt.Fprintf(&rb, "- %s (x%d)", rf.Tool, max(rf.Repeats, 1))
 			if rf.Command != "" {
-				fmt.Fprintf(&rb, ": %s", kernel.Excerpt(rf.Command, 200))
+				fmt.Fprintf(&rb, ": %s", kernel.Excerpt(redact.Command(rf.Command), 200))
 			}
 			if rf.Reason != "" {
-				fmt.Fprintf(&rb, " — %s", kernel.Excerpt(rf.Reason, 200))
+				fmt.Fprintf(&rb, " — %s", kernel.Excerpt(redact.Command(rf.Reason), 200))
 			}
 			rb.WriteByte('\n')
 		}
 		writeUntrusted(&b, strings.TrimRight(rb.String(), "\n"))
 	}
 
-	return b.String()
+	return b.String(), truncated
 }
 
 func safeLine(s string, maxLen int) string {
@@ -274,10 +317,11 @@ func safeLine(s string, maxLen int) string {
 }
 
 func escapeUntrusted(s string) string {
-	// Neutralize any closing/opening untrusted tags inside agent-controlled text.
-	s = strings.ReplaceAll(s, "</untrusted>", "&lt;/untrusted&gt;")
-	s = strings.ReplaceAll(s, "<untrusted>", "&lt;untrusted&gt;")
-	return s
+	// Neutralize any <untrusted> / </untrusted> tag regardless of case,
+	// whitespace, or invisible Unicode format characters.
+	return untrustedTagRE.ReplaceAllStringFunc(s, func(tag string) string {
+		return strings.TrimSuffix(tag, ">") + `\>`
+	})
 }
 
 func writeUntrusted(b *strings.Builder, s string) {

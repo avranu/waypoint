@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -35,13 +36,26 @@ const (
 )
 
 const (
-	requestReviewAITask      = "request_review"
-	requestReviewTimeout     = 2 * time.Minute
+	requestReviewAITask = "request_review"
+	// requestReviewFloorBar pins the minimum OpenLLMs quality floor to the
+	// same competent free-tier baseline used by code reviews (reviewFloorBar).
+	requestReviewFloorBar = reviewFloorBar
+	// requestReviewTimeout matches runAI's 2-minute per-attempt timeout in ai.go
+	// (extended up to 12m by runChainAt when multi-turn repo tools are active).
+	requestReviewTimeout = 2 * time.Minute
+	// requestReviewMaxInFlight bounds queued background workers (matching
+	// task_safety.go's maxQueuedEstimates) so bursts never exhaust goroutines.
 	requestReviewMaxInFlight = 32
+	// requestReviewMaxAttempts bounds non-quota retries before leaving an error
+	// state for manual retry (quota/busy *aiWaitError waits do not count).
 	requestReviewMaxAttempts = 3
-	requestReviewStaleAfter  = 5 * time.Minute
-	requestReviewRetryAfter  = 5 * time.Minute
-	requestReviewSweepLimit  = 10
+	// requestReviewStaleAfter and requestReviewRetryAfter give in-flight runs a
+	// 5-minute restart recovery window and backoff between failed gateway tries.
+	requestReviewStaleAfter = 5 * time.Minute
+	requestReviewRetryAfter = 5 * time.Minute
+	// requestReviewSweepLimit bounds how many open requests one 1-minute sweep
+	// tick queues at once.
+	requestReviewSweepLimit = 10
 )
 
 var requestReviewSchema map[string]any
@@ -54,7 +68,7 @@ func requestReviewRouting(requestID int64) *gatewayRouting {
 	return &gatewayRouting{
 		prefix:  fmt.Sprintf("wp-reqrev-%d", requestID),
 		paid:    "fallback",
-		weakest: reviewFloorBar,
+		weakest: requestReviewFloorBar,
 	}
 }
 
@@ -77,8 +91,8 @@ func (s *Service) fillRequestReviews(ctx context.Context, ids []int64, byID map[
 }
 
 // onRequestReviewEvent reacts to request lifecycle events:
-//   - EvRequestCreated: asynchronously queues an adversarial review when the
-//     request is eligible and a non-OpenCode OpenLLMs/AI route is configured.
+//   - EvRequestCreated: asynchronously queues an adversarial review off the
+//     filing hot path so CreateRequest returns immediately (audit #4907.24).
 //   - EvRequestUpdated: if the request settled (decided, withdrawn, expired,
 //     etc.), cancels any in-flight review and marks pending/running rows skipped.
 func (s *Service) onRequestReviewEvent(ctx context.Context, e *Event) {
@@ -92,7 +106,9 @@ func (s *Service) onRequestReviewEvent(ctx context.Context, e *Event) {
 	state, _ := e.Data["state"].(string)
 	switch e.Kind {
 	case EvRequestCreated:
-		s.maybeQueueRequestReview(ctx, reqID)
+		if s.LLM != nil {
+			s.goBG(func() { s.maybeQueueRequestReview(s.bgCtx, reqID) })
+		}
 	case EvRequestUpdated:
 		if state != "" && state != RequestOpen {
 			s.cancelRequestReview(ctx, reqID, state)
@@ -132,7 +148,7 @@ func (s *Service) ReviewRequest(ctx context.Context, actor *Actor, ref string) (
 }
 
 func (s *Service) maybeQueueRequestReview(ctx context.Context, requestID int64) {
-	if s.LLM == nil {
+	if s.LLM == nil || ctx.Err() != nil {
 		return
 	}
 	chain, err := s.requestReviewChain(ctx)
@@ -144,7 +160,10 @@ func (s *Service) maybeQueueRequestReview(ctx context.Context, requestID int64) 
 		return
 	}
 	in := s.buildRequestReviewInput(ctx, r)
-	if ok, _ := requestreview.Eligible(in); !ok {
+	if ok, reason := requestreview.Eligible(in); !ok {
+		if serr := s.reqReviews.MarkSkipped(ctx, requestID, reason); serr != nil {
+			s.log.WarnContext(ctx, "request review: mark ineligible skipped", "request", requestID, "err", serr)
+		}
 		return
 	}
 	if _, err := s.reqReviews.Enqueue(ctx, requestID, false); err != nil {
@@ -195,14 +214,17 @@ func (s *Service) cancelRequestReview(ctx context.Context, requestID int64, stat
 	}
 }
 
-// sweepRequestReviews periodically recovers pending reviews, stale running rows
-// left by a restart, and retryable gateway errors on still-open requests.
+// sweepRequestReviews periodically picks up unreviewed open requests, pending
+// rows, stale running rows left by a restart, and retryable gateway errors.
 func (s *Service) sweepRequestReviews(ctx context.Context) {
 	if s.reqReviews == nil || s.LLM == nil {
 		return
 	}
 	chain, err := s.requestReviewChain(ctx)
 	if err != nil || len(chain) == 0 {
+		return
+	}
+	if s.requestReviewAIWait(ctx, chain) != nil {
 		return
 	}
 	ids, err := s.reqReviews.PendingSweepIDs(ctx, requestReviewStaleAfter, requestReviewRetryAfter, requestReviewMaxAttempts, requestReviewSweepLimit)
@@ -217,10 +239,53 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 	}
 }
 
+// requestReviewAIWait reports whether every provider in chain is currently
+// parked on daily quota or busy (mirroring screenAIWait in ai_budget.go so
+// quota parks wait cleanly without burning attempts; audit #4907.2).
+func (s *Service) requestReviewAIWait(_ context.Context, chain []ChainModel) *aiWaitError {
+	if len(chain) == 0 {
+		return nil
+	}
+	pids := map[int64]bool{}
+	for _, cm := range chain {
+		if cm.CLI != "" {
+			return nil
+		}
+		pids[cm.ProviderID] = true
+	}
+	now := s.now()
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var first *aiWaitError
+	for pid := range pids {
+		w := &aiWaitError{why: "quota"}
+		if pk, ok := b.parked[pid]; ok && now.Before(pk.until) {
+			w.until = pk.until
+		} else {
+			w.why = "busy"
+			for k, bp := range b.busy {
+				if k.pid == pid && k.priority == "" && bp.task == requestReviewAITask && now.Before(bp.until) && bp.until.After(w.until) {
+					w.until = bp.until
+				}
+			}
+		}
+		if w.until.IsZero() {
+			return nil
+		}
+		if first == nil || w.until.Before(first.until) {
+			first = w
+		}
+	}
+	return first
+}
+
 // requestReviewChain resolves the competent free/low-cost OpenLLMs model chain
-// for request adversarial reviews. Direct OpenCode Zen providers (kind=opencode)
-// and runner CLI entries are never used.
+// for request adversarial reviews. Direct OpenCode Zen providers (kind=opencode),
+// runner CLI entries, paid direct models, and non-gateway direct providers when
+// an OpenLLMs gateway is configured are never used (audit #4907.7).
 func (s *Service) requestReviewChain(ctx context.Context) ([]ChainModel, error) {
+	gwID := s.gatewayID(ctx)
 	providers := map[int64]*AIProvider{}
 	providerOf := func(pid int64) *AIProvider {
 		if p, ok := providers[pid]; ok {
@@ -237,11 +302,17 @@ func (s *Service) requestReviewChain(ctx context.Context) ([]ChainModel, error) 
 	filterAllowed := func(chain []ChainModel) []ChainModel {
 		var out []ChainModel
 		for _, m := range chain {
-			if m.CLI != "" || m.ProviderID == 0 || strings.TrimSpace(m.Model) == "" {
+			if m.Paid || m.CLI != "" || m.ProviderID == 0 || strings.TrimSpace(m.Model) == "" {
 				continue
 			}
 			p := providerOf(m.ProviderID)
 			if p == nil || p.Kind == "opencode" {
+				continue
+			}
+			// When an OpenLLMs gateway is configured, keep request reviews on
+			// the gateway (or local ollama) so gateway exclusion and routing
+			// are never bypassed by a direct provider.
+			if gwID != 0 && p.ID != gwID && p.Kind != "ollama" {
 				continue
 			}
 			out = append(out, m)
@@ -255,7 +326,6 @@ func (s *Service) requestReviewChain(ctx context.Context) ([]ChainModel, error) 
 		return out, nil
 	}
 
-	gwID := s.gatewayID(ctx)
 	if gwID == 0 {
 		return nil, nil
 	}
@@ -264,10 +334,12 @@ func (s *Service) requestReviewChain(ctx context.Context) ([]ChainModel, error) 
 		return nil, nil
 	}
 	if s.gatewayWith(ctx, GatewayRoutes) != 0 {
-		return []ChainModel{
-			{ProviderID: gwID, Model: gatewayReviewRoute},
-			{ProviderID: gwID, Model: gatewayFreeRoute},
-		}, nil
+		models := gatewayModels(requestReviewAITask)
+		out := make([]ChainModel, 0, len(models))
+		for _, m := range models {
+			out = append(out, ChainModel{ProviderID: gwID, Model: m})
+		}
+		return out, nil
 	}
 	var gwModel string
 	_ = s.db.R.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, settingGatewayModel).Scan(&gwModel)
@@ -313,6 +385,9 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		}
 		return
 	}
+	if s.requestReviewAIWait(ctx, chain) != nil {
+		return
+	}
 	started, err := s.reqReviews.MarkRunning(ctx, requestID)
 	if err != nil {
 		s.log.WarnContext(ctx, "request review: mark running", "request", requestID, "err", err)
@@ -322,12 +397,16 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		return
 	}
 
-	// Acquire a shared AI slot so request reviews never stampede the gateway.
-	select {
-	case s.aiSlots <- struct{}{}:
-		defer func() { <-s.aiSlots }()
-	case <-ctx.Done():
-		return
+	// Acquire a dedicated request-review slot so multi-turn background reviews
+	// never block interactive AI features on s.aiSlots (audit #4907.3).
+	slots := s.reqReviewSlots
+	if slots != nil {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-ctx.Done():
+			return
+		}
 	}
 
 	// Re-check state after waiting for a slot so we never spend an LLM call on
@@ -341,21 +420,22 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		return
 	}
 
-	prompt := requestreview.BuildPrompt(in)
+	prompt, truncated := requestreview.BuildPrompt(in)
 	loadRequestReviewSchema()
-	sysNoTools := requestreview.SystemPrompt(false)
+	sysNoTools := requestreview.SystemPrompt(false, "")
 
 	baseCtx := withGatewayRouting(aiContext(ctx, requestReviewAITask), requestReviewRouting(requestID))
 	if tc := s.requestReviewTools(ctx, r); tc != nil {
 		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), sysNoTools)
 	}
 
-	exclude := requestReviewExclude(in.FilingModel, in.Agent)
+	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
+	exclude := requestReviewExclude(filingFam)
 	callChain := chain
 	callCtx := baseCtx
 	if len(exclude) > 0 {
 		callCtx = withGatewayExclude(baseCtx, exclude)
-		if filtered := filterCrossFamilyChain(chain, in.FilingModel, in.Agent); len(filtered) > 0 {
+		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
 			callChain = filtered
 		}
 	}
@@ -364,9 +444,10 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	used, _, callErr := s.runChain(callCtx, callChain, sysNoTools, prompt, requestReviewSchema, &ans, requestReviewTimeout)
 
 	// Prefer cross-family independence when available; if exclusion caused a
-	// refusal/failure and the request is still open, fall back once without
-	// exclusion so the human still receives a review.
-	if callErr != nil && len(exclude) > 0 && ctx.Err() == nil {
+	// model-availability refusal (never on quota wait, timeout, or cancel;
+	// audit #4907.8) and the request is still open, fall back once without
+	// exclusion and record SameFamily if the served model matches the filer.
+	if callErr != nil && len(exclude) > 0 && ctx.Err() == nil && shouldFallbackWithoutExclude(callErr) {
 		if st, serr := s.requestState(ctx, requestID); serr == nil && st == RequestOpen {
 			ans = requestreview.Answer{}
 			used, _, callErr = s.runChain(baseCtx, chain, sysNoTools, prompt, requestReviewSchema, &ans, requestReviewTimeout)
@@ -383,6 +464,16 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	}
 
 	if callErr != nil {
+		var waitErr *aiWaitError
+		if errors.As(callErr, &waitErr) {
+			// Quota/busy wait is not a failed try (ai_budget.go, audit #4907.2):
+			// revert to pending without burning attempts so the sweep retries
+			// once the park lifts.
+			if rerr := s.reqReviews.RequeueWait(ctx, requestID); rerr != nil {
+				s.log.WarnContext(ctx, "request review: requeue on wait", "request", requestID, "err", rerr)
+			}
+			return
+		}
 		msg := aiPublicError(callErr)
 		s.log.InfoContext(ctx, "request review failed", "request", requestID, "err", callErr)
 		if recorded, merr := s.reqReviews.MarkError(ctx, requestID, msg); merr != nil {
@@ -404,6 +495,10 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		}
 		return
 	}
+	rev.Truncated = truncated
+	if filingFam != "" && modelFamilyOf(used.Model) == filingFam {
+		rev.SameFamily = true
+	}
 
 	saved, cerr := s.reqReviews.Complete(ctx, requestID, rev)
 	if cerr != nil {
@@ -411,9 +506,36 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		return
 	}
 	if saved {
-		s.log.InfoContext(ctx, "request review complete", "request", requestID, "verdict", rev.Verdict, "findings", len(rev.Findings), "model", rev.Model)
+		s.log.InfoContext(ctx, "request review complete", "request", requestID, "verdict", rev.Verdict, "findings", len(rev.Findings), "model", rev.Model, "same_family", rev.SameFamily, "truncated", rev.Truncated)
 		s.emitRequestReviewUpdate(ctx, requestID, RequestReviewDone, rev.Verdict)
 	}
+}
+
+// shouldFallbackWithoutExclude reports whether a cross-family failure looks
+// like an exclusion/model-availability refusal rather than a timeout, cancel,
+// auth error, or quota park (audit #4907.8).
+func shouldFallbackWithoutExclude(err error) bool {
+	if err == nil {
+		return false
+	}
+	var waitErr *aiWaitError
+	if errors.As(err, &waitErr) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var le *llmError
+	if errors.As(err, &le) {
+		switch le.status {
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusServiceUnavailable:
+			return true
+		default:
+			return false
+		}
+	}
+	var me *modelError
+	return errors.As(err, &me)
 }
 
 func (s *Service) requestState(ctx context.Context, requestID int64) (string, error) {
@@ -538,60 +660,43 @@ func (s *Service) buildRequestReviewInput(ctx context.Context, r *Request) reque
 	return in
 }
 
-// requestReviewExclude derives OpenLLMs exclude globs for the filing model or
-// agent so the adversarial reviewer comes from an independent model family when
-// available.
-func requestReviewExclude(filingModel, agent string) []string {
-	var globs []string
-	add := func(more []string) {
-		for _, g := range more {
-			if !slices.Contains(globs, g) {
-				globs = append(globs, g)
-			}
-		}
+// requestFilingFamily maps the filing session's model or agent name to a
+// canonical gatewayFamilies name, or "" when unknown (audit #4907.13).
+func requestFilingFamily(filingModel, agent string) string {
+	if fam := modelFamilyOf(filingModel); fam != "" {
+		return fam
 	}
-	if filingModel != "" {
-		add(gatewayExcludeFor(filingModel))
+	if fam := modelFamilyOf(agent); fam != "" {
+		return fam
 	}
-	if len(globs) == 0 && agent != "" {
-		add(gatewayExcludeFor(agent))
-		low := strings.ToLower(agent)
-		switch {
-		case strings.Contains(low, "antigravity"), strings.Contains(low, "google"):
-			add(gatewayExcludeForFamilies([]string{"gemini"}))
-		case strings.Contains(low, "anthropic"):
-			add(gatewayExcludeForFamilies([]string{"claude"}))
-		case strings.Contains(low, "openai"):
-			add(gatewayExcludeForFamilies([]string{"gpt"}))
-		}
+	low := strings.ToLower(agent)
+	switch {
+	case strings.Contains(low, "antigravity"), strings.Contains(low, "google"):
+		return "gemini"
+	case strings.Contains(low, "anthropic"):
+		return "claude"
+	case strings.Contains(low, "openai"):
+		return "gpt"
 	}
-	return globs
+	return ""
 }
 
-func filterCrossFamilyChain(chain []ChainModel, filingModel, agent string) []ChainModel {
-	fam := modelFamilyOf(filingModel)
-	if fam == "" {
-		fam = modelFamilyOf(agent)
+func requestReviewExclude(filingFam string) []string {
+	if filingFam == "" {
+		return nil
 	}
-	if fam == "" {
-		low := strings.ToLower(agent)
-		switch {
-		case strings.Contains(low, "antigravity"), strings.Contains(low, "google"):
-			fam = "gemini"
-		case strings.Contains(low, "anthropic"):
-			fam = "claude"
-		case strings.Contains(low, "openai"):
-			fam = "gpt"
-		}
-	}
-	if fam == "" {
+	return gatewayExcludeForFamilies([]string{filingFam})
+}
+
+func filterCrossFamilyChain(chain []ChainModel, filingFam string) []ChainModel {
+	if filingFam == "" {
 		return nil
 	}
 	var out []ChainModel
 	for _, m := range chain {
 		// Gateway route names ("review", "free") have no model family of their
 		// own — the gateway enforces exclude globs on them.
-		if mf := modelFamilyOf(m.Model); mf != "" && mf == fam {
+		if mf := modelFamilyOf(m.Model); mf != "" && mf == filingFam {
 			continue
 		}
 		out = append(out, m)
@@ -599,8 +704,10 @@ func filterCrossFamilyChain(chain []ChainModel, filingModel, agent string) []Cha
 	return out
 }
 
-// requestReviewTools attaches read-only repository tools pinned to the
-// request's repo/branch when the configured forge and LLM support them.
+// requestReviewTools attaches read-only repository tools pinned to a ref that
+// is verified to exist on the forge (preferring the session branch when pushed,
+// otherwise falling back to the repository's default branch so unpushed local
+// branches never cause false "file not found" tool results; audit #4907.1).
 func (s *Service) requestReviewTools(ctx context.Context, r *Request) *llmToolConfig {
 	if _, ok := s.LLM.(ToolLLM); !ok {
 		return nil
@@ -626,10 +733,7 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request) *llmToolCo
 		s.log.WarnContext(ctx, "request review: repo default branch lookup failed", "repo", r.Session.Repo, "err", derr)
 		return nil
 	}
-	ref := strings.TrimSpace(r.Session.Branch)
-	if ref == "" {
-		ref = baseRef
-	}
+	ref, label := resolveRequestReviewRef(ctx, cl, f, sr.Repo, strings.TrimSpace(r.Session.Branch), baseRef)
 	if ref == "" {
 		return nil
 	}
@@ -647,12 +751,58 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request) *llmToolCo
 	return &llmToolConfig{
 		tools:      rt.defs(),
 		exec:       rt.exec,
-		toolSystem: requestreview.SystemPrompt(true),
+		toolSystem: requestreview.SystemPrompt(true, label),
 	}
 }
 
-// emitRequestReviewUpdate publishes a quiet EvRequestUpdated so connected web
-// clients refresh live via SSE without firing push notifications or automations.
+// resolveRequestReviewRef verifies that the candidate ref exists on the forge
+// before pinning repoTools to it, falling back from an unpushed local session
+// branch to baseRef (audit #4907.1). Returns ("", "") if no verified ref can be
+// read on the forge.
+func resolveRequestReviewRef(ctx context.Context, cl ForgePRs, f *Forge, repo, sessionBranch, baseRef string) (ref, label string) {
+	candidates := make([]string, 0, 2)
+	if sessionBranch != "" {
+		candidates = append(candidates, sessionBranch)
+	}
+	if baseRef != "" && baseRef != sessionBranch {
+		candidates = append(candidates, baseRef)
+	}
+	if len(candidates) == 0 {
+		return "", ""
+	}
+	type branchHeader interface {
+		BranchHead(ctx context.Context, f *Forge, repo, branch string) (string, error)
+	}
+	if bh, ok := cl.(branchHeader); ok {
+		for _, cand := range candidates {
+			if sha, err := bh.BranchHead(ctx, f, repo, cand); err == nil && strings.TrimSpace(sha) != "" {
+				return sha, cand
+			}
+		}
+		return "", ""
+	}
+	type dirLister interface {
+		DirEntriesAt(ctx context.Context, f *Forge, repo, path, ref string) (files, dirs []string, err error)
+	}
+	if dl, ok := cl.(dirLister); ok {
+		for _, cand := range candidates {
+			if files, dirs, err := dl.DirEntriesAt(ctx, f, repo, "", cand); err == nil && (len(files) > 0 || len(dirs) > 0) {
+				return cand, cand
+			}
+		}
+		return "", ""
+	}
+	// If the client exposes neither BranchHead nor DirEntriesAt, only trust
+	// baseRef (never an unverified local session branch).
+	if baseRef != "" {
+		return baseRef, baseRef
+	}
+	return "", ""
+}
+
+// emitRequestReviewUpdate publishes a quiet EvRequestUpdated to the request's
+// owner and all project editors so connected web clients refresh live via SSE
+// without firing push notifications or automations (audit #4907.12).
 func (s *Service) emitRequestReviewUpdate(ctx context.Context, requestID int64, status, verdict string) {
 	var (
 		number    int
@@ -682,4 +832,5 @@ func (s *Service) emitRequestReviewUpdate(ctx context.Context, requestID int64, 
 		e.Data["review_verdict"] = verdict
 	}
 	s.Hub.Publish(e)
+	s.fanOutToEditors(ctx, e, projectID)
 }

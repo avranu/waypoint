@@ -134,8 +134,8 @@ async function run(width, scheme) {
   if (changeReq) {
     const revNow = Date.now();
     db.prepare(
-      `INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, error, attempts, created_at, started_at, finished_at, updated_at)
-       VALUES (?, 'done', 'concerns', ?, ?, ?, 'deepseek/deepseek-v4.1-flash', '', 1, ?, ?, ?, ?)`,
+      `INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, same_family, truncated, error, attempts, created_at, started_at, finished_at, updated_at)
+       VALUES (?, 'done', 'concerns', ?, ?, ?, 'deepseek/deepseek-v4.1-flash', 0, 1, '', 1, ?, ?, ?, ?)`,
     ).run(
       changeReq.id,
       "Adding citation rules to CLAUDE.md is helpful, but bundling docs/NEW.md in the same change mixes policy and docs.",
@@ -160,6 +160,38 @@ async function run(width, scheme) {
       revNow - 55_000,
     );
   }
+  const cmdReq = db.prepare("SELECT id FROM requests WHERE kind = 'command' AND number = 3").get();
+  if (cmdReq) {
+    const revNow = Date.now();
+    db.prepare(
+      `INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, same_family, truncated, error, attempts, created_at, started_at, finished_at, updated_at)
+       VALUES (?, 'done', 'misdirected', ?, ?, ?, 'anthropic/claude-sonnet-5-5', 1, 0, '', 1, ?, ?, ?, ?)`,
+    ).run(
+      cmdReq.id,
+      "Running migrations directly from /work/app/db skips backup verification.",
+      JSON.stringify([
+        {
+          severity: "high",
+          category: "risk",
+          title: "No backup before schema migration",
+          detail: "Take a database snapshot before running destructive migration steps.",
+        },
+      ]),
+      "Run make backup before make migrate.",
+      revNow - 50_000,
+      revNow - 49_000,
+      revNow - 45_000,
+      revNow - 45_000,
+    );
+  }
+  const permReq = db.prepare("SELECT id FROM requests WHERE kind = 'permission' AND number = 4").get();
+  if (permReq) {
+    const revNow = Date.now();
+    db.prepare(
+      `INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, same_family, truncated, error, attempts, created_at, started_at, finished_at, updated_at)
+       VALUES (?, 'error', '', '', '[]', '', '', 0, 0, 'the provider answered HTTP 502', 1, ?, ?, ?, ?)`,
+    ).run(permReq.id, revNow - 30_000, revNow - 29_000, revNow - 28_000, revNow - 28_000);
+  }
   db.exec("DELETE FROM request_cell_runs WHERE exit_code IS NULL");
   db.exec("DELETE FROM runner_jobs WHERE source = 'request_cell' AND title = 'make seed'");
   const seedCell = db.prepare("SELECT c.id FROM request_cells c JOIN requests r ON r.id = c.request_id WHERE r.kind = 'command' AND c.n = 2").get().id;
@@ -174,7 +206,8 @@ async function run(width, scheme) {
   const section = page.getByRole("region", { name: "Waiting on you" });
   await section.waitFor();
   ok((await section.getByRole("button").count()) === 5, `${tag} five requests under Waiting on you`);
-  ok(await section.locator("[data-review-verdict='concerns']").isVisible(), `${tag} adversarial review badge shows on waiting row`);
+  ok(await section.locator("[data-review-verdict='concerns']").isVisible(), `${tag} adversarial review concerns badge shows on waiting row`);
+  ok(await section.locator("[data-review-verdict='misdirected']").isVisible(), `${tag} adversarial review misdirected badge shows on waiting row`);
   ok(await section.getByText("Which database should the new tests use?").isVisible(), `${tag} the question is listed`);
   ok(await section.getByText(/File change · claude-code · box · RQ/).isVisible(), `${tag} each row says who, where and which project`);
   const badge = await page.locator("aside a[href='/inbox'], nav a[href='/inbox']").filter({ visible: true }).first().innerText();
@@ -218,6 +251,7 @@ async function run(width, scheme) {
   const advReview = page.getByRole("region", { name: "Adversarial review" });
   await advReview.waitFor();
   ok(await advReview.getByText("Concerns", { exact: true }).isVisible(), `${tag} adversarial review verdict badge shows`);
+  ok(await advReview.getByText("Diff truncated", { exact: true }).isVisible(), `${tag} adversarial review truncated badge shows`);
   ok(await advReview.getByText("Unrelated file bundled with policy edit").isVisible(), `${tag} adversarial review finding shows`);
   ok(await advReview.getByText(/Split docs\/NEW\.md/).isVisible(), `${tag} adversarial review alternative shows`);
   ok(await page.getByText("2 files").isVisible(), `${tag} the change counts its files`);
@@ -253,6 +287,9 @@ async function run(width, scheme) {
 
   await page.goto(base + "/requests/RQ:R-3");
   await page.getByRole("heading", { name: "Run the migration" }).waitFor();
+  const cmdReview = page.getByRole("region", { name: "Adversarial review" });
+  ok(await cmdReview.getByText("Misdirected", { exact: true }).isVisible(), `${tag} misdirected review verdict shows on command request`);
+  ok(await cmdReview.getByText("Same family", { exact: true }).isVisible(), `${tag} same family badge shows on fallback review`);
   const cell = page.getByRole("textbox", { name: "Command 1" });
   ok((await cell.inputValue()) === "make migrate", `${tag} the command is editable text`);
   ok(await page.getByText("exit 0").first().isVisible(), `${tag} the latest run shows its exit code`);

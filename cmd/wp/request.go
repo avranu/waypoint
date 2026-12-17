@@ -192,6 +192,8 @@ type reqAdversarialReview struct {
 	Summary              string `json:"summary,omitempty"`
 	SuggestedAlternative string `json:"suggested_alternative,omitempty"`
 	Model                string `json:"model,omitempty"`
+	SameFamily           bool   `json:"same_family,omitempty"`
+	Truncated            bool   `json:"truncated,omitempty"`
 	Error                string `json:"error,omitempty"`
 	Findings             []struct {
 		Severity string `json:"severity"`
@@ -263,8 +265,18 @@ func (r *reqView) text(diffs bool) string {
 		switch rv.Status {
 		case "done":
 			b.WriteString(rv.Verdict)
+			var meta []string
 			if rv.Model != "" {
-				fmt.Fprintf(&b, " (%s)", rv.Model)
+				meta = append(meta, rv.Model)
+			}
+			if rv.SameFamily {
+				meta = append(meta, "same family")
+			}
+			if rv.Truncated {
+				meta = append(meta, "diff truncated")
+			}
+			if len(meta) > 0 {
+				fmt.Fprintf(&b, " (%s)", strings.Join(meta, "; "))
 			}
 			b.WriteByte('\n')
 			if rv.Summary != "" {
