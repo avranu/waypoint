@@ -154,7 +154,7 @@ func (s *Service) timeoutCorroboration(ctx context.Context, pr *PullRequest, kin
 // branch's (its tip, and the commits its pushes ran). It says whether the
 // base branch's was among them.
 func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds map[string]bool, since int64, note func(sha, label string)) (onBase bool) {
-	const mayBeKilled = `(c.log LIKE '%killed%' OR c.log LIKE '%out of memory%' OR c.log LIKE '%exit status 137%' OR c.log LIKE '%exit code 137%')`
+	const mayBeKilled = `(c.log LIKE '%killed%' OR c.log LIKE '%out of memory%' OR c.log LIKE '%exit status 137%' OR c.log LIKE '%exit code 137%' OR c.log LIKE '%exit 137%' OR c.log LIKE '%exit=137%' OR c.log LIKE '%exitcode ''137''%')`
 	read := func(query string, args []any, label func(n int, sha string) string) bool {
 		rows, err := s.db.R.QueryContext(ctx, query, args...)
 		if err != nil {
@@ -191,18 +191,46 @@ func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds m
 
 // oomKillRE is what says a build or job was killed for want of memory: the
 // Go toolchain's "compile: signal: killed" (the kernel's OOM killer), the
-// runtime's own "out of memory", a container's OOMKilled, or a process
-// killed with 137.
-var oomKillRE = lazyre.New(`(?i)\b(?:compile|link|asm|cgo|vet|go build)(?:\.exe)?: signal: killed\b|fatal error: (?:runtime: )?out of memory|\bOOMKilled\b|\bout of memory: kill(?:ed)? process|^(?:exit status|(?:error: )?process completed with exit code) 137\b|^killed$`)
+// runtime's own "out of memory", a container's OOMKilled, bash's SIGKILL
+// report, Forgejo runner's exitcode '137', or a process killed with 137.
+var oomKillRE = lazyre.New(`(?i)\b(?:compile|link|asm|cgo|vet|go build)(?:\.exe)?: signal: killed\b|fatal error: (?:runtime: )?out of memory|\bOOMKilled\b|\bout of memory: kill(?:ed)? process|^(?:exit status|(?:error: )?process completed with exit code) 137\b|^killed$|^[^:]+: line \d+:\s+\d+ killed(?:\s|$)|\[runner\]: exitcode '137'`)
 
-// goSourceErrorRE is a compiler's error in a source file: "x.go:12:3: undefined: y".
+// goSourceErrorRE is a compiler's or Go linter's error in a source file:
+// "x.go:12:3: undefined: y".
 var goSourceErrorRE = lazyre.New(`^\S+\.go:\d+(?::\d+)?: `)
+
+// stepFailedExitRE is a CI step wrapper's failure header or annotation carrying
+// an exit code ("=== golangci failed (exit 137) ===" or
+// "::error title=golangci::failed (exit 137)").
+var stepFailedExitRE = lazyre.New(`^(?:=== .+ failed \(exit (\d+)\) ===|::error(?: [^:]*)?::failed \(exit (\d+)\))$`)
+
+// toolExitRE is a structured tool exit line such as
+// "golangci-lint: exit=137 duration=412s".
+var toolExitRE = lazyre.New(`^[a-zA-Z0-9_.-]+: exit=(\d+)(?:\s|$)`)
+
+// lintFailureRE is a non-Go-compiler lint finding (gofmt, TypeScript,
+// Prettier, ESLint) that marks a real code failure.
+var lintFailureRE = lazyre.New(`^gofmt: unformatted files:|\berror TS\d+:|^Code style issues found in |^✖ \d+ problems? `)
+
+func stepExitCode(t string) (string, bool) {
+	if m := stepFailedExitRE.FindStringSubmatch(t); m != nil {
+		if m[1] != "" {
+			return m[1], true
+		}
+		return m[2], true
+	}
+	if m := toolExitRE.FindStringSubmatch(t); m != nil {
+		return m[1], true
+	}
+	return "", false
+}
 
 // onlyOOMFailures: a check's cleaned log says the toolchain or the job was
 // killed for want of memory, and nothing else failed. A failed test, a
-// package that failed on its own, a compile error, or a build that failed
-// without a kill beside it is the change's. A line a test passed on says
-// what the test printed, not what happened.
+// package that failed on its own, a compile or lint error, a step that exited
+// with a non-137 failure code, or a build that failed without a kill beside it
+// is the change's. A line a test passed on says what the test printed, not
+// what happened.
 func onlyOOMFailures(lines []string) bool {
 	killed := false
 	for _, l := range lines {
@@ -210,8 +238,19 @@ func onlyOOMFailures(lines []string) bool {
 		if passedTestRE.MatchString(l) {
 			continue
 		}
+		if code, ok := stepExitCode(t); ok {
+			switch code {
+			case "0":
+				continue
+			case "137":
+				killed = true
+				continue
+			default:
+				return false
+			}
+		}
 		switch {
-		case strings.HasPrefix(t, "--- FAIL:"), goSourceErrorRE.MatchString(t):
+		case strings.HasPrefix(t, "--- FAIL:"), goSourceErrorRE.MatchString(t), lintFailureRE.MatchString(t):
 			return false
 		case oomKillRE.MatchString(t):
 			killed = true
