@@ -8,6 +8,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -55,12 +57,12 @@ func roundLimited(job *RunnerJob) bool {
 	if job.State != "failed" {
 		return false
 	}
+	if e, ok := escalationOf(job.Input); ok {
+		return escalationRefused(job.Error, cmp(e.CLI, claudeCLI), e.Model)
+	}
 	at := agentFailure.FindStringIndex(job.Error)
 	if at == nil {
 		return false
-	}
-	if _, ok := escalationOf(job.Input); ok {
-		return fableRefused(job.Error)
 	}
 	return limitText(job.Error[at[1]:])
 }
@@ -118,7 +120,12 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	if b.limits == nil {
 		b.limits = map[string]cliLimit{}
 	}
-	b.limits[jobCLI] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
+	// An escalated round that was refused retries immediately on its asked-for
+	// model (until == now); preserve any later existing backoff on jobCLI
+	// (e.g. a real Antigravity assessor limit already recorded in b.limits).
+	if prev := b.limits[jobCLI]; !escalated || prev.Until <= until.UnixMilli() {
+		b.limits[jobCLI] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
+	}
 	// The fault wait holds rounds on every CLI (roundRunnerWait), so this one
 	// only ran because it was over; that it ran ends the faults in a row.
 	b.faultUntil, b.JobID = 0, 0
@@ -269,6 +276,10 @@ func takeBackRound(b *Babysit, i int) BabysitRound {
 // has taken is never touched. It reports whether the round was withdrawn; b
 // is changed only when it was.
 func (s *Service) withdrawQueuedRound(ctx context.Context, b *Babysit, pr *PullRequest, jobID int64) bool {
+	return s.withdrawQueuedRoundWhy(ctx, b, pr, jobID, "Withdrawn: the pull request was pushed to before a runner took the round.", babysitRoundsWithdrawn)
+}
+
+func (s *Service) withdrawQueuedRoundWhy(ctx context.Context, b *Babysit, pr *PullRequest, jobID int64, why string, counter prometheus.Counter) bool {
 	var state string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || state != "queued" {
 		return false
@@ -301,7 +312,7 @@ func (s *Service) withdrawQueuedRound(ctx context.Context, b *Babysit, pr *PullR
 			return err
 		}
 		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: b.State, New: b.State, Data: prEventData(pr, map[string]any{"babysit": b.ID, "withdrawn": jobID})})
-		return t.finishRunnerJob(wctx, jobID, "cancelled", nil, nil, "Withdrawn: the pull request was pushed to before a runner took the round.")
+		return t.finishRunnerJob(wctx, jobID, "cancelled", nil, nil, why)
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "withdraw a queued babysit round", "pr", pr.ID, "job", jobID, "err", err)
@@ -312,8 +323,10 @@ func (s *Service) withdrawQueuedRound(ctx context.Context, b *Babysit, pr *PullR
 	}
 	oldHead := b.RoundSHA
 	b.Rounds, b.Round, b.RoundSHA, b.streaks, b.JobID, b.WaitSince = nb.Rounds, nb.Round, nb.RoundSHA, nb.streaks, 0, now
-	babysitRoundsWithdrawn.Inc()
-	s.log.Info("queued babysit round withdrawn: the head moved before a runner took it", "pr", pr.ID, "job", jobID, "old_head", short(oldHead), "new_head", short(pr.HeadSHA))
+	if counter != nil {
+		counter.Inc()
+	}
+	s.log.Info("queued babysit round withdrawn", "pr", pr.ID, "job", jobID, "old_head", short(oldHead), "new_head", short(pr.HeadSHA), "why", why)
 	s.kickRunners()
 	return true
 }

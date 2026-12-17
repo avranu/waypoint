@@ -3,17 +3,21 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -28,13 +32,29 @@ type burnPrice struct {
 	CacheRead    float64 `json:"cache_read"`
 }
 
-// burnFallbackPrices are used when the server's table was never fetched.
+// burnFallbackPrices are used when a model has no prefix match in the server's
+// price table (or when the table has not been fetched). They are exactly the
+// rows seeded in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
+// 0326_claude_model_prices.sql), no more and no less, so the CLI prices no id
+// the server leaves unpriced (TestBurnFallbackMatchesSeed checks both ways).
 var burnFallbackPrices = []burnPrice{
-	{"claude-opus-5-5", 4, 20, 5, 8, 0.2},
-	{"claude-sonnet-5-5", 2, 10, 2.5, 4, 0.2},
-	{"claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01},
+	{"claude-fable-5-2", 8, 40, 10, 16, 0.2},
+	{"claude-mythos-5-2", 8, 40, 10, 16, 0.2},
+	{"claude-fable-5-1", 10, 50, 12.5, 20, 0.25},
+	{"claude-mythos-5-1", 10, 50, 12.5, 20, 0.25},
 	{"claude-fable-5", 10, 50, 12.5, 20, 1},
-	{"claude-mythos-5", 10, 50, 12.5, 20, 1},
+	{"claude-opus-5-5", 4, 20, 5, 8, 0.2},
+	{"claude-opus-5", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-8", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-7", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-6", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-5", 5, 25, 6.25, 10, 0.5},
+	{"claude-sonnet-5-5", 2, 10, 2.5, 4, 0.1},
+	{"claude-sonnet-5", 2, 10, 2.5, 4, 0.2},
+	{"claude-sonnet-4-6", 3, 15, 3.75, 6, 0.3},
+	{"claude-sonnet-4-5", 3, 15, 3.75, 6, 0.3},
+	{"claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01},
+	{"claude-haiku-4-5", 1, 5, 1.25, 2, 0.1},
 	{"gemini-4-neon", 2.5, 15, 0, 0, 0.25},
 	{"gemini-4-hydrogen", 2.5, 15, 0, 0, 0.25},
 	{"gemini-4-carbon", 1.25, 10, 0, 0, 0.125},
@@ -44,42 +64,118 @@ var burnFallbackPrices = []burnPrice{
 	{"gpt-oss-120b", 0.2, 0.8, 0, 0, 0.02},
 }
 
-// burnFallbackFamily is the fallback row a model name falls to by family.
-// Ordered, dearest first, so a name with two families prices the same every time.
-var burnFallbackFamily = []struct{ Family, ID string }{
-	{"fable", "claude-fable-5"}, {"mythos", "claude-mythos-5"},
-	{"opus", "claude-opus-5-5"}, {"sonnet", "claude-sonnet-5-5"}, {"haiku", "claude-haiku-5-5"},
-	{"neon", "gemini-4-neon"}, {"hydrogen", "gemini-4-hydrogen"},
-	{"carbon", "gemini-4-carbon"}, {"argon", "gemini-4-argon"},
-	{"orchestrator", "gemini-pro-orchestrator"}, {"flash", "gemini-3.8-flash"},
-	{"gemini", "gemini-4-carbon"}, {"gpt-oss", "gpt-oss-120b"},
+// burnFallbackAliases maps short family aliases (such as "fable", "opus",
+// "sonnet", "haiku", or "claude/haiku") to their current seeded model id.
+// Versioned model ids that match no prefix row remain unpriced (matching
+// core.priceBook.find) rather than being guessed at another generation's rate.
+// It is built on first use (sync.OnceValue), not at package init: wp hook pays
+// init on every call and the init budget (WP-1398) is tight.
+var burnFallbackAliases = sync.OnceValue(func() map[string]string {
+	return map[string]string{
+		"fable":        "claude-fable-5-2",
+		"mythos":       "claude-mythos-5-2",
+		"opus":         "claude-opus-5-5",
+		"sonnet":       "claude-sonnet-5-5",
+		"haiku":        "claude-haiku-5-5",
+		"neon":         "gemini-4-neon",
+		"hydrogen":     "gemini-4-hydrogen",
+		"carbon":       "gemini-4-carbon",
+		"argon":        "gemini-4-argon",
+		"orchestrator": "gemini-pro-orchestrator",
+		"gemini":       "gemini-4-carbon",
+		"gpt-oss":      "gpt-oss-120b",
+	}
+})
+
+// burnModelIDs are the lowercased ids to look a model up by, as given first
+// and bare last: with each provider prefix stripped in turn
+// (openrouter/anthropic/claude-opus-5-5), then Bedrock's
+// (us.anthropic.claude-opus-5-5-v1:0). Every price lookup here reads a model
+// id through it, so they can't disagree on which model an id names.
+func burnModelIDs(model string) []string {
+	id := strings.ToLower(strings.TrimSpace(model))
+	ids := []string{id}
+	for {
+		_, rest, ok := strings.Cut(id, "/")
+		if !ok {
+			break
+		}
+		id = rest
+		ids = append(ids, id)
+	}
+	if i := strings.Index(id, ".claude-"); i >= 0 {
+		ids = append(ids, id[i+1:])
+	}
+	return ids
 }
 
-// burnPriceFor finds the price of a model: the longest id prefix in the
-// table, else the fallback row by family name, else the dearest (Fable's).
+// burnBareID is the model's id without any provider prefix.
+func burnBareID(model string) string {
+	ids := burnModelIDs(model)
+	return ids[len(ids)-1]
+}
+
+// longContextMultiplier returns the per-call API price multiplier when a
+// model's prompt context exceeds its long-context tier threshold (WP-2454).
+// For claude-haiku-5-5, calls with prompt context > 100,000 tokens are billed
+// at 5x across input, output, 5m/1h cache write, and cache read buckets.
+func longContextMultiplier(model string, ctx int64) float64 {
+	if ctx > 100_000 && core.PriceIDMatches(burnBareID(model), "claude-haiku-5-5") {
+		return 5
+	}
+	return 1
+}
+
+// costParts splits one call's list-price USD across input, output, 5m cache
+// write, 1h cache write, and cache read, applying any long-context multiplier.
+func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (inUSD, outUSD, cw5USD, cw1USD, crUSD float64) {
+	id := p.Model
+	if id == "" {
+		id = model
+	}
+	scale := longContextMultiplier(id, input+cr+cw5+cw1) / 1e6
+	return float64(input) * p.Input * scale,
+		float64(output) * p.Output * scale,
+		float64(cw5) * p.CacheWrite5m * scale,
+		float64(cw1) * p.CacheWrite1h * scale,
+		float64(cr) * p.CacheRead * scale
+}
+
+// burnPriceFor finds the listed price of a model, whatever provider prefixes
+// its id has (burnModelIDs): the longest id prefix in table and
+// burnFallbackPrices together (table's on a tie), else an exact short alias
+// in burnFallbackAliases, else zero (unpriced, matching core.priceBook.find).
 func burnPriceFor(table []burnPrice, model string) burnPrice {
 	p, _ := burnPriceKnown(table, model)
 	return p
 }
 
-// burnPriceKnown is burnPriceFor, and whether the price was found rather
-// than assumed.
+// burnPriceKnown is burnPriceFor, and whether a price was found.
 func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
-	best, n := -1, 0
-	for i, p := range table {
-		if strings.HasPrefix(model, p.Model) && len(p.Model) > n {
-			best, n = i, len(p.Model)
+	ids := burnModelIDs(model)
+	for _, id := range ids {
+		if p, matched := burnPriceByPrefix(id, table, burnFallbackPrices); matched {
+			return p, p.Input > 0 || p.Output > 0
 		}
 	}
-	if best >= 0 {
-		return table[best], true
+	if id, ok := burnFallbackAliases()[ids[len(ids)-1]]; ok {
+		p := burnFallbackByID(id)
+		return p, p.Input > 0 || p.Output > 0
 	}
-	for _, f := range burnFallbackFamily {
-		if strings.Contains(model, f.Family) {
-			return burnFallbackByID(f.ID), true
+	return burnPrice{}, false
+}
+
+// burnPriceByPrefix is the row of any table with the longest prefix of
+// lowModel, the earlier table's on a tie.
+func burnPriceByPrefix(lowModel string, tables ...[]burnPrice) (best burnPrice, matched bool) {
+	for _, rows := range tables {
+		for _, p := range rows {
+			if len(p.Model) > len(best.Model) && core.PriceIDMatches(lowModel, strings.ToLower(p.Model)) {
+				best, matched = p, true
+			}
 		}
 	}
-	return burnFallbackByID("claude-fable-5"), false
+	return best, matched
 }
 
 // burnFallbackByID is the fallback row with that id prefix.
@@ -89,7 +185,104 @@ func burnFallbackByID(id string) burnPrice {
 			return p
 		}
 	}
-	return burnFallbackPrices[0]
+	return burnPrice{}
+}
+
+// burnBasis says how burnGuardPrice found a model's price.
+type burnBasis int
+
+const (
+	// burnUnpriced: no row matched and no vendor below made the model, so it
+	// counts at zero (Llama, DeepSeek).
+	burnUnpriced burnBasis = iota
+	// burnListed: a price row matched (burnPriceKnown), one set to zero too.
+	burnListed
+	// burnFamily: an unlisted id of a known family (claude-opus-4-1,
+	// claude-opus-6, gemini-2.0-flash), counted at that family's dearest row.
+	burnFamily
+	// burnBlind: an unlisted id of a known vendor but no known family,
+	// counted at the vendor's dearest row.
+	burnBlind
+)
+
+// burnVendors are the vendors whose unlisted ids a guard still prices, with
+// their model families, dearest first, so an id naming two prices the same
+// every time.
+var burnVendors = []struct {
+	prefix   string
+	families []string
+}{
+	{"claude-", []string{"fable", "mythos", "opus", "sonnet", "haiku"}},
+	{"gemini-", []string{"neon", "hydrogen", "carbon", "argon", "pro", "flash"}},
+	{"gpt-oss-", []string{"gpt-oss"}},
+}
+
+// burnGuardPrice is the price every spend guard counts a model at: the burn
+// tree (burn alerts, fan-out budgets, the quota guard's spend rules) and the
+// quota guard's unusual-model rule. Reports (wp report usage, the server)
+// use burnPriceKnown and leave an unlisted id unpriced; a guard must not go
+// blind to it, so it counts at its family's dearest row (an old or new Opus
+// at Opus's rate), else at its vendor's dearest row. An id of no vendor
+// listed here stays at zero, since any rate would be a guess at another
+// vendor's, and a row that matches with a zero price is honoured as set.
+func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
+	if p, _ := burnPriceKnown(table, model); p.Model != "" {
+		return p, burnListed
+	}
+	vendor, family := burnFamilyOf(model)
+	if vendor == "" {
+		return burnPrice{}, burnUnpriced
+	}
+	if rows := burnFamilyRows(table, vendor, family); family != "" && len(rows) > 0 {
+		return rows[0], burnFamily
+	}
+	if rows := burnFamilyRows(table, vendor, ""); len(rows) > 0 {
+		return rows[0], burnBlind
+	}
+	return burnPrice{}, burnUnpriced
+}
+
+// burnFamilyOf is the burnVendors prefix and family a model id names, "" for
+// each it doesn't.
+func burnFamilyOf(model string) (vendor, family string) {
+	bare := burnBareID(model)
+	for _, v := range burnVendors {
+		if !strings.Contains(bare, v.prefix) {
+			continue
+		}
+		for _, f := range v.families {
+			if strings.Contains(bare, f) {
+				return v.prefix, f
+			}
+		}
+		return v.prefix, ""
+	}
+	return "", ""
+}
+
+// burnFamilyRows are the priced rows of table and the fallbacks whose id
+// starts with vendor and names family ("" any), dearest first: by output,
+// then input, then cache read. A fallback row gives way to table's row of the
+// same id.
+func burnFamilyRows(table []burnPrice, vendor, family string) []burnPrice {
+	var out []burnPrice
+	seen := map[string]bool{}
+	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
+		for _, r := range rows {
+			id := strings.ToLower(r.Model)
+			if seen[id] || !strings.HasPrefix(id, vendor) || !strings.Contains(id, family) {
+				continue
+			}
+			seen[id] = true
+			if r.Output > 0 {
+				out = append(out, r)
+			}
+		}
+	}
+	slices.SortStableFunc(out, func(a, b burnPrice) int {
+		return cmp.Or(cmp.Compare(b.Output, a.Output), cmp.Compare(b.Input, a.Input), cmp.Compare(b.CacheRead, a.CacheRead))
+	})
+	return out
 }
 
 // burnPricesFile caches the server's price table.
@@ -158,6 +351,9 @@ type burnTree struct {
 	// AgySteps is what each Antigravity step was counted at: agy rewrites a
 	// step's line as its tokens grow, and the last line is the step's cost.
 	AgySteps map[string]burnStep `json:"agy_steps,omitempty"`
+	// Assumed maps each model id of no listed price to the row it was
+	// counted at (burnGuardPrice).
+	Assumed map[string]string `json:"assumed_as,omitempty"`
 
 	bounded bool
 	budget  int64
@@ -344,10 +540,9 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 					cw5 += rest
 				}
 			}
-			p := burnPriceFor(prices, model)
-			cr := float64(u.CacheRead) * p.CacheRead / 1e6
-			cost := float64(u.Input)*p.Input/1e6 + float64(u.Output)*p.Output/1e6 +
-				float64(cw5)*p.CacheWrite5m/1e6 + float64(cw1)*p.CacheWrite1h/1e6 + cr
+			p := t.price(prices, model)
+			inUSD, outUSD, cw5USD, cw1USD, cr := p.costParts(model, u.Input, u.Output, cw5, cw1, u.CacheRead)
+			cost := inUSD + outUSD + cw5USD + cw1USD + cr
 			ctx := u.Input + u.CacheRead + u.CacheCreation
 			t.recordBurn(a, model, ctx, cost, cr, parseTS(l.Timestamp))
 			return
@@ -366,9 +561,9 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 		return
 	}
 	id := fmt.Sprintf("%s:agy-step-%d", fileID, agy.StepIndex)
-	p := burnPriceFor(prices, model)
-	cr := float64(agy.CacheReadTokens) * p.CacheRead / 1e6
-	cost := float64(agy.InputTokens)*p.Input/1e6 + float64(outTok)*p.Output/1e6 + cr
+	p := t.price(prices, model)
+	inUSD, outUSD, _, _, cr := p.costParts(model, agy.InputTokens, outTok, 0, 0, agy.CacheReadTokens)
+	cost := inUSD + outUSD + cr
 	ctx := agy.InputTokens + agy.CacheReadTokens
 	ts := parseTS(agy.CreatedAt)
 	if t.AgySteps == nil {
@@ -389,6 +584,18 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 	t.Seen[id] = true
 	t.AgySteps[id] = burnStep{Ctx: ctx, Cost: cost, CR: cr, TS: ts}
 	t.recordBurn(a, model, ctx, cost, cr, ts)
+}
+
+// price is burnGuardPrice, noting the models whose price was assumed.
+func (t *burnTree) price(prices []burnPrice, model string) burnPrice {
+	p, basis := burnGuardPrice(prices, model)
+	if basis == burnFamily || basis == burnBlind {
+		if t.Assumed == nil {
+			t.Assumed = map[string]string{}
+		}
+		t.Assumed[model] = p.Model
+	}
+	return p
 }
 
 func (t *burnTree) recordBurn(a *burnAgent, model string, ctx int64, cost, cr float64, ts int64) {
@@ -560,6 +767,9 @@ type burnReport struct {
 	Cost       float64   `json:"cost"`
 	Minutes    float64   `json:"minutes"`
 	PerHour    float64   `json:"per_hour"`
+	// AssumedPrices are the model ids of no listed price, each with the
+	// row it was counted at ("claude-opus-4-1 as claude-opus-4-8").
+	AssumedPrices []string `json:"assumed_prices,omitempty"`
 }
 
 func cmdBurn(c *cli, args []string) error {
@@ -597,6 +807,10 @@ func (t *burnTree) report(path string) burnReport {
 	})
 	s := t.totals()
 	r.Calls, r.AvgContext, r.Cost, r.Minutes, r.PerHour = s.Calls, s.avgCtx(), s.Cost, s.minutes(), s.perHour()
+	for m, as := range t.Assumed {
+		r.AssumedPrices = append(r.AssumedPrices, m+" as "+as)
+	}
+	sort.Strings(r.AssumedPrices)
 	return r
 }
 
@@ -615,6 +829,9 @@ func (r burnReport) text() string {
 		rate = fmt.Sprintf("$%.0f/h", r.PerHour)
 	}
 	fmt.Fprintf(&b, "TOTAL: %d agents, %d calls, avg context %s, $%.2f in %.0f min (%s)", max(len(r.Agents)-1, 0), r.Calls, kTokens(r.AvgContext), r.Cost, r.Minutes, rate)
+	if len(r.AssumedPrices) > 0 {
+		fmt.Fprintf(&b, "\nno price is listed for %s: counted at the dearest row of its family, else of its vendor", strings.Join(r.AssumedPrices, ", "))
+	}
 	return b.String()
 }
 

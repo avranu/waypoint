@@ -528,3 +528,46 @@ func TestCompactSyntheticRecordsAreToolsNotCalls(t *testing.T) {
 		t.Errorf("calls %d tools %d edits %d, want 1, 2, 1", calls, tools, edits)
 	}
 }
+
+func TestCompactHaikuLongContext5x(t *testing.T) {
+	root := t.TempDir()
+	s := &cmpTranscript{at: time.Now().Add(-2 * time.Hour)}
+	s.prompt("start")
+	// Pre-compaction Haiku 5.5 call at 120,000 context (>100k -> 5x tier).
+	s.add(time.Second, map[string]any{"type": "assistant", "message": map[string]any{"id": "h_pre", "model": "claude-haiku-5-5",
+		"usage":   map[string]any{"input_tokens": 0, "output_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 120_000},
+		"content": []any{map[string]any{"type": "text", "text": "reading"}}}})
+	// Compaction with pre=120,000 (>100k -> mult=5) and summary of 3,600 chars (1,000 tokens at 3.6 chars/tok).
+	// Wait 10 minutes after compaction (>5m TTL) so late=true and ColdStartUSD is populated.
+	s.compactKeeping("auto", 120_000, strings.Repeat("x", 3600))
+	s.add(10*time.Minute, map[string]any{"type": "assistant", "message": map[string]any{"id": "h_post", "model": "claude-haiku-5-5",
+		"usage": map[string]any{"input_tokens": 0, "output_tokens": 100, "cache_creation_input_tokens": 20_000, "cache_read_input_tokens": 0,
+			"cache_creation": map[string]any{"ephemeral_5m_input_tokens": 20_000, "ephemeral_1h_input_tokens": 0}},
+		"content": []any{map[string]any{"type": "text", "text": "after"}}}})
+	s.write(t, root, "haiku-lc")
+
+	rep, err := buildCompactReport(root, 24*time.Hour, burnFallbackPrices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := rep.Compactions[0] // auto
+	// Expected with 5x long-context multiplier on Haiku 5.5 (in=0.1, out=0.5, cw5=0.125, cr=0.01):
+	// ReadUSD: 120,000 * 0.01 * 5 / 1e6 = 0.006
+	// SummaryUSD: 1,000 * 1.35 * 0.5 * 5 / 1e6 = 0.003375
+	// LaterReadsUSD: the later call as it would have been, still holding the
+	// dropped 100,000 (120,000 - 20,000), has a 120,000 prompt, so 5x on all of
+	// it: (100,000*0.01 + 20,000*0.125 + 100*0.5) * 5 / 1e6 = 0.01775; less the
+	// call as it was, a 20,000 prompt at 1x: (20,000*0.125 + 100*0.5) / 1e6 =
+	// 0.00255. Spared: 0.0152.
+	// ColdStartUSD: the spared rewrite of the 120,000 context, 120,000 * 0.125 * 5 / 1e6 = 0.075
+	for name, tc := range map[string][2]float64{
+		"ReadUSD":       {c.ReadUSD, 0.006},
+		"SummaryUSD":    {c.SummaryUSD, 0.003375},
+		"LaterReadsUSD": {c.LaterReadsUSD, 0.0152},
+		"ColdStartUSD":  {c.ColdStartUSD, 0.075},
+	} {
+		if math.Abs(tc[0]-tc[1]) > 1e-9 {
+			t.Errorf("compaction %s = %.9f, want %.9f", name, tc[0], tc[1])
+		}
+	}
+}

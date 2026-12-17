@@ -216,9 +216,12 @@ func (s *Service) earlyRound(ctx context.Context, b *Babysit, pr *PullRequest) (
 		return roundHeld, "the checks to finish, to rule out a runner fault or a flaky test first"
 	}
 	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+		if !isLiveSessionWait(b.Wait) {
+			babysitLiveSessionDeferrals.WithLabelValues("early").Inc()
+		}
 		// As the round after CI does: a live session on the branch pushes
 		// its own fix (WP-1420).
-		return roundHeld, liveSessionWaitPrefix + who + " to finish pushing"
+		return roundHeld, liveSessionWait(who)
 	}
 	if len(work) > 0 {
 		work = append(work, late...)
