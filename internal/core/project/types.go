@@ -215,8 +215,7 @@ func validEnvURL(what, raw string) error {
 	return nil
 }
 
-// validDevEnvURL checks a project's dev environment pattern
-// (matching environments.go:validDevEnvURL).
+// validDevEnvURL checks a project's dev environment pattern.
 func validDevEnvURL(pattern string) error {
 	if pattern == "" {
 		return nil
