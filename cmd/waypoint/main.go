@@ -108,6 +108,7 @@ func open(ctx context.Context, log *slog.Logger, logs *core.LogRing) (*core.Serv
 		MeaningToken:       os.Getenv("WAYPOINT_AI_MEANING_TOKEN"),
 		DecideURL:          env("WAYPOINT_DECIDE_URL", ""),
 		DecideToken:        os.Getenv("WAYPOINT_DECIDE_TOKEN"),
+		NeonEscalateUntil:  env("WAYPOINT_NEON_ESCALATE_UNTIL", ""),
 		FableEscalateUntil: env("WAYPOINT_FABLE_ESCALATE_UNTIL", ""),
 	}, log)
 	return svc, d, nil

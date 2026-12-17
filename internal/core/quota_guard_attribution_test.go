@@ -857,3 +857,65 @@ func TestQuotaTripwireFallbackAndTieBreak(t *testing.T) {
 		})
 	}
 }
+
+// RunGuardWatch, guardSpend, guardJobs, and escalationRefusedUntil must use the
+// partial finished_at index runner_jobs_prune on runner_jobs
+// (0297_sqlite_contention_and_doctor_indexes.sql) instead of scanning
+// runner_jobs or runner_jobs_owner(owner_id, id) (WP-2500).
+func TestGuardQueriesUseFinishedIndex(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	now := e.clockNow()
+	hourAgo := now.Add(-time.Hour).UnixMilli()
+	uid := e.me.User.ID
+
+	queries := map[string]struct {
+		sql  string
+		args []any
+	}{
+		"RunGuardWatch": {
+			sql:  sqlGuardWatchQuery,
+			args: []any{hourAgo, hourAgo, now.Add(-guardTripsSpan).UnixMilli()},
+		},
+		"guardSpend": {
+			sql:  sqlGuardSpendQuery,
+			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
+		},
+		"guardJobs": {
+			sql:  sqlGuardJobsQuery,
+			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
+		},
+		"escalationRefusedUntil_claude": {
+			sql:  sqlEscalationRefusedQuery,
+			args: []any{hourAgo, uid, claudeCLI},
+		},
+		"escalationRefusedUntil_antigravity": {
+			sql:  sqlEscalationRefusedQuery,
+			args: []any{hourAgo, uid, assessorCLI},
+		},
+	}
+
+	for name, q := range queries {
+		t.Run(name, func(t *testing.T) {
+			rows, err := e.s.db.R.QueryContext(e.ctx, "EXPLAIN QUERY PLAN "+q.sql, q.args...)
+			if err != nil {
+				t.Fatalf("explain %s: %v", name, err)
+			}
+			defer rows.Close()
+			var plans []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				plans = append(plans, detail)
+			}
+			joined := strings.Join(plans, "\n")
+			usesPrune := strings.Contains(joined, "SEARCH runner_jobs USING INDEX runner_jobs_prune") ||
+				strings.Contains(joined, "SEARCH runner_jobs USING COVERING INDEX runner_jobs_prune")
+			if strings.Contains(joined, "SCAN runner_jobs") || strings.Contains(joined, "runner_jobs_owner") || !usesPrune {
+				t.Fatalf("%s did not search runner_jobs via runner_jobs_prune:\n%s", name, joined)
+			}
+		})
+	}
+}

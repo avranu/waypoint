@@ -259,6 +259,15 @@ func TestClaudeNoToolsDisablesToolsAndPromptCaching(t *testing.T) {
 	if nt.env[claudeDisablePromptCachingEnv] != "1" {
 		t.Errorf("NoTools %s = %q, want 1", claudeDisablePromptCachingEnv, nt.env[claudeDisablePromptCachingEnv])
 	}
+	if nt.env[runnerReadJobEnv] != "1" {
+		t.Errorf("NoTools %s = %q, want 1", runnerReadJobEnv, nt.env[runnerReadJobEnv])
+	}
+	if nt.env[claudeDisableAutoMemoryEnv] != "1" {
+		t.Errorf("NoTools %s = %q, want 1", claudeDisableAutoMemoryEnv, nt.env[claudeDisableAutoMemoryEnv])
+	}
+	if !slices.Contains(nt.args, "--disable-slash-commands") {
+		t.Errorf("NoTools args missing --disable-slash-commands: %v", nt.args)
+	}
 	if v := nt.env[claudePromptCacheTTLEnv]; v != "" {
 		t.Errorf("NoTools %s = %q, want unset", claudePromptCacheTTLEnv, v)
 	}
@@ -343,14 +352,27 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
 	}
 
 	// Non-Claude CLIs: opencode denies all tools via OPENCODE_PERMISSION on
-	// NoTools jobs while keeping checkout reads open on normal read jobs.
+	// NoTools jobs while keeping checkout reads open on normal read jobs and
+	// preserving OPENCODE_CONFIG_CONTENT (WP-2473 / WP-2488).
 	ocProc := &runnerProc{ocFormatKnown: true, ocFormat: true}
-	ocNT := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read", NoTools: true}, "reply", "/bin/opencode", work)
+	ocNT, err := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read", NoTools: true}, "reply", "/bin/opencode", work)
+	if err != nil {
+		t.Fatalf("opencode NoTools driver error: %v", err)
+	}
 	if !strings.Contains(ocNT.env["OPENCODE_PERMISSION"], `"*":"deny"`) {
 		t.Errorf("opencode NoTools OPENCODE_PERMISSION = %q, want * deny", ocNT.env["OPENCODE_PERMISSION"])
 	}
-	ocRead := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read"}, "review", "/bin/opencode", work)
+	if ocNT.env["OPENCODE_CONFIG_CONTENT"] == "" {
+		t.Errorf("opencode NoTools missing OPENCODE_CONFIG_CONTENT: %v", ocNT.env)
+	}
+	ocRead, err := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read"}, "review", "/bin/opencode", work)
+	if err != nil {
+		t.Fatalf("opencode normal read driver error: %v", err)
+	}
 	if strings.Contains(ocRead.env["OPENCODE_PERMISSION"], `"*":"deny"`) {
 		t.Errorf("opencode normal read OPENCODE_PERMISSION = %q, should not deny all tools", ocRead.env["OPENCODE_PERMISSION"])
+	}
+	if ocRead.env["OPENCODE_CONFIG_CONTENT"] == "" {
+		t.Errorf("opencode normal read missing OPENCODE_CONFIG_CONTENT: %v", ocRead.env)
 	}
 }

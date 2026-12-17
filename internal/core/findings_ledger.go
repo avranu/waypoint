@@ -199,7 +199,7 @@ func withPrint(earlier, e LedgerEntry) LedgerEntry {
 }
 
 // carried: an item an earlier round was given, with no push since. The
-// same work again (a stronger model's round on the same head) keeps its
+// same work again (the strong rung's round on the same head) keeps its
 // class.
 func (l *ledger) carried(id string) (LedgerEntry, bool) {
 	for i := len(l.in.Rounds) - 1; i >= 0; i-- {

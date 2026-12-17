@@ -18,10 +18,10 @@ and a check lists any name, number, path or link it adds that the inputs
 don't hold (WP-55).
 
 The mode says what becomes of the model's version:
-  shadow    (default) kept here only, for comparing; the template's is published
+  template  (default) no model is asked
+  shadow    opt-in; kept here only, for comparing; the template's is published
   model     replaces the template's when the check found nothing, the
             description is unedited and the pull request opened within 30 minutes
-  template  no model is asked
 
 Prints the counts over the window (written, failed, unsupported, published),
 the model's median time and both versions' mean length; --show N adds the

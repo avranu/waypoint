@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"io"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // hookWait is the PostToolUse(Bash) hook's command.
@@ -134,7 +134,7 @@ func testsumRuns(args []string) ([]string, bool) {
 
 // reRedirect matches a redirection word: an optional fd (or &), > >> or <,
 // an optional & and the target, which is empty when it is the next word.
-var reRedirect = regexp.MustCompile(`^(\d*|&)(>>?|<)(&?)(.*)$`)
+var reRedirect = lazyre.New(`^(\d*|&)(>>?|<)(&?)(.*)$`)
 
 // dropRedirections removes redirections (2>&1, >log, > log, >>log, >"log",
 // 2>/dev/null, &>log, <in) from words; a word whose operator was quoted or
