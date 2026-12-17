@@ -970,6 +970,9 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
 			if e, ok := escalationOf(job.Input); ok {
 				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
+				if e.CLI != "" {
+					b.Rounds[i].CLI = e.CLI
+				}
 			}
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
 			b.Rounds[i].StopReason = res.StopReason
