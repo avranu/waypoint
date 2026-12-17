@@ -54,6 +54,11 @@ func TestReviewPromptFencesOutsideText(t *testing.T) {
 		"rules": func(x string) string {
 			return reviewPrompt(&ForgePR{Title: "t"}, x, "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0)
 		},
+		// A rule's finding names the file, as the pull request does.
+		"rule hits": func(x string) string {
+			hit := reviewChunk{text: "diff", hits: []Finding{{Severity: "high", Claim: "Stub added at " + x}}}
+			return reviewPrompt(&ForgePR{Title: "t"}, "", "", "", "", "", "", hit, 1, 1, strategyDiff, nil, 0)
+		},
 	} {
 		in, out := fenced(build(evil), evil)
 		if !in || out {

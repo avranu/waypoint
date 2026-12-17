@@ -81,6 +81,7 @@ var (
 	configFileExts = map[string]bool{
 		"json": true, "yaml": true, "yml": true, "toml": true, "ini": true, "env": true,
 		"tf": true, "hcl": true, "nix": true, "conf": true, "cfg": true,
+		"lock": true, "lockb": true,
 	}
 	docFileExts = map[string]bool{
 		"md": true, "mdx": true, "rst": true, "adoc": true, "txt": true,
@@ -327,29 +328,36 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 
 		// Domain detection from file paths (non-doc files).
 		if cls != "doc" {
-			if dataPathRE.MatchString(f.Path) {
-				domains[DomainDataPersistence] = true
-			}
-			if apiPathRE.MatchString(f.Path) {
-				domains[DomainAPISecurity] = true
-			}
-			if resilPathRE.MatchString(f.Path) {
-				domains[DomainFailureResilience] = true
-			}
-			if concPathRE.MatchString(f.Path) {
-				domains[DomainConcurrency] = true
-			}
-			if jobsPathRE.MatchString(f.Path) {
-				domains[DomainJobsWorkflows] = true
-			}
-			if uiPathRE.MatchString(f.Path) || isUI {
-				domains[DomainFrontendUI] = true
-			}
-			if opsPathRE.MatchString(f.Path) || cls == "config" {
+			lower := strings.ToLower(f.Path)
+			base := path.Base(lower)
+			ext := strings.TrimPrefix(path.Ext(lower), ".")
+			if isLockfilePath(lower, base, ext) {
 				domains[DomainConfigOps] = true
-			}
-			if parserPathRE.MatchString(f.Path) {
-				domains[DomainParsersTransforms] = true
+			} else {
+				if dataPathRE.MatchString(f.Path) {
+					domains[DomainDataPersistence] = true
+				}
+				if apiPathRE.MatchString(f.Path) {
+					domains[DomainAPISecurity] = true
+				}
+				if resilPathRE.MatchString(f.Path) {
+					domains[DomainFailureResilience] = true
+				}
+				if concPathRE.MatchString(f.Path) {
+					domains[DomainConcurrency] = true
+				}
+				if jobsPathRE.MatchString(f.Path) {
+					domains[DomainJobsWorkflows] = true
+				}
+				if uiPathRE.MatchString(f.Path) || isUI {
+					domains[DomainFrontendUI] = true
+				}
+				if opsPathRE.MatchString(f.Path) || cls == "config" {
+					domains[DomainConfigOps] = true
+				}
+				if parserPathRE.MatchString(f.Path) {
+					domains[DomainParsersTransforms] = true
+				}
 			}
 		}
 	}
@@ -464,10 +472,18 @@ func classifyProfileFile(p string) string {
 		return "code"
 	}
 	if configFileExts[ext] || base == "makefile" || base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") ||
-		base == "go.mod" || base == "go.sum" || strings.HasPrefix(base, ".env") {
+		base == "go.mod" || base == "go.sum" || base == "go.work" || base == "go.work.sum" ||
+		base == "package.resolved" || strings.HasPrefix(base, ".env") {
 		return "config"
 	}
 	return "other"
+}
+
+func isLockfilePath(lower, base, ext string) bool {
+	return ext == "lock" || ext == "lockb" ||
+		base == "go.sum" || base == "go.work.sum" ||
+		base == "package.resolved" || base == "package-lock.json" ||
+		base == "npm-shrinkwrap.json" || base == "pnpm-lock.yaml"
 }
 
 func isTestFilePath(lower, base, ext string, dirs []string) bool {
