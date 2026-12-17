@@ -595,15 +595,18 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	}
 
 	// Now skip Round 2 and stop its step: even 3h later, Round 1 must NEVER
-	// ship armed/reviewed (any fallback release opens unarmed).
+	// ship armed or open an unarmed PR (WP-2378, WP:R-677): it escalates cleanly.
 	e.exec(`UPDATE work_log SET state = ?, reason = 'skipped by test' WHERE id = ?`, RoundSkipped, r2)
 	e.exec(`UPDATE autopilot_steps SET state = ? WHERE review_id = ?`, StepStopped, r2)
 	e.setClock(e.clockNow().Add(3 * time.Hour))
 	e.s.shipSettledRounds(e.ctx)
 	e.s.Wait()
 
-	if len(e.g.created) != 1 {
-		t.Fatalf("opened %d pull requests once Round 2 was skipped, want Round 1's one, unarmed", len(e.g.created))
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests once Round 2 was skipped, want 0 (escalated without unarmed PR)", len(e.g.created))
+	}
+	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 == nil || bp1.ShipStop == "" {
+		t.Fatalf("round 1 before_pr = %+v once Round 2 was skipped, want ShipStop set on escalation", bp1)
 	}
 	var armed int
 	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)

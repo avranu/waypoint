@@ -227,7 +227,13 @@ func (s *Service) shipRound(ctx context.Context, in shipRoundIn) error {
 	}
 	if len(sh.res.OtherTasks) > 0 {
 		prRow, perr := s.prByID(ctx, s.db.R, sh.res.Pull.ID)
-		if perr != nil || !s.mayAdoptSharedPR(ctx, sh.actor, prRow, sh.res.OtherTasks, false) {
+		unlinked := false
+		if perr == nil && prRow != nil && sh.r.issueID != 0 && prRow.URL != "" {
+			if uerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM issue_unlinks u WHERE u.issue_id = ? AND u.url = ?)`, sh.r.issueID, prRow.URL).Scan(&unlinked); uerr != nil {
+				perr = uerr
+			}
+		}
+		if perr != nil || !s.mayAdoptSharedPR(ctx, sh.actor, prRow, sh.res.OtherTasks, unlinked) {
 			sh.notes = append(sh.notes, "that branch's pull request belongs to "+strings.Join(sh.res.OtherTasks, ", ")+", so it wasn't armed")
 		} else {
 			s.shipArm(ctx, sh)
@@ -491,7 +497,7 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 		if err != nil || !moved {
 			return err
 		}
-		if tip == "" || !r.sessionID.Valid || r.sessionID.Int64 == 0 {
+		if opened != "" || tip == "" || !r.sessionID.Valid || r.sessionID.Int64 == 0 {
 			return nil
 		}
 		aid, err := s.effectiveRoundAuditID(ctx, t, r.id)
@@ -768,6 +774,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	}
 	if !sh.holdOnly && sh.pin != "" {
 		in2.expectedHeadSHA = sh.pin
+	}
+	if in.allowEnded && r.runID.Valid && r.runID.Int64 != 0 {
+		in2.endedRunID = r.runID.Int64
 	}
 	if sh.quotaSkipped {
 		// Strictly zero tokens when shipping a low-quota skipped round (WP-1081).

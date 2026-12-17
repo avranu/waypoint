@@ -73,9 +73,9 @@ func TestCheckNewsNamesTheTask(t *testing.T) {
 	}
 }
 
-// A check the session never takes up doesn't strand the round for good:
-// after heldScreenWait Waypoint opens the pull request, with the check's
-// findings carried to the review gate as undecided, and tells the person.
+// A check the session never takes up doesn't strand the round for good and
+// never opens an unarmed PR (WP-2378, WP:R-677): after heldScreenWait Waypoint
+// dispatches the bounded pre-PR fixer on the pushed branch (or escalates).
 func TestCheckNeverTakenUpOpensThePR(t *testing.T) {
 	e, r1 := strandedCheck(t, true)
 	e.tickAll(heldScreenWait - 10*time.Minute)
@@ -85,18 +85,12 @@ func TestCheckNeverTakenUpOpensThePR(t *testing.T) {
 	}
 	e.tickAll(20 * time.Minute)
 	e.s.Wait()
-	if len(e.g.created) != 1 {
-		t.Fatalf("opened %d pull requests; round %s", len(e.g.created), e.round(r1).state)
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d unarmed pull requests; round %s", len(e.g.created), e.round(r1).state)
 	}
-	if n := e.noticeWith(e.task.Key, "check"); n == "" {
-		t.Errorf("the person's notice doesn't name the task and the check: %v", e.notices())
-	}
-	var carried int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key = ? AND purpose = '' AND pr_id IS NOT NULL AND pr_id != 0`, "review-round:"+itoa64(r1)+":check").Scan(&carried); err != nil {
-		t.Fatal(err)
-	}
-	if carried != 1 {
-		t.Errorf("the check wasn't carried to the pull request's gate")
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || (bp.FixJobID == 0 && bp.ShipStop == "") {
+		t.Fatalf("round %d stranded silently: before_pr = %+v, want FixJobID or ShipStop", r1, bp)
 	}
 	if got := e.told("check:"); got > 1 {
 		t.Errorf("told %d times", got)
@@ -104,8 +98,9 @@ func TestCheckNeverTakenUpOpensThePR(t *testing.T) {
 }
 
 // A session that ended while its check ran doesn't have its round
-// interrupted by the sweep: the round waits on Waypoint, which opens its
-// pull request at the deadline.
+// interrupted by the sweep: the round waits on Waypoint, and when the check
+// disagrees it dispatches the pre-PR fixer (or escalates) instead of opening
+// an unarmed PR (WP-2378, WP:R-677).
 func TestCheckSettlesAfterTheSessionEnded(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
@@ -128,8 +123,12 @@ func TestCheckSettlesAfterTheSessionEnded(t *testing.T) {
 	}
 	e.tickAll(heldScreenWait + 10*time.Minute)
 	e.s.Wait()
-	if len(e.g.created) != 1 {
-		t.Fatalf("opened %d; round %s (%s)", len(e.g.created), e.round(r1).state, e.roundReason(r1))
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d unarmed PRs; round %s (%s)", len(e.g.created), e.round(r1).state, e.roundReason(r1))
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || (bp.FixJobID == 0 && bp.ShipStop == "") {
+		t.Fatalf("round %d stranded silently: before_pr = %+v, want FixJobID or ShipStop", r1, bp)
 	}
 }
 

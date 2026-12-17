@@ -116,15 +116,18 @@ func TestServerShipOfAnExistingPRSaysItWasOpen(t *testing.T) {
 	}
 }
 
-// A pull request open from the branch that is linked to no task, or to
-// another one, isn't armed or babysat: the person is told and the round ends.
+// A pull request open from the branch that is explicitly unlinked, outside, or
+// human-opened by another user isn't armed or babysat: the person is told and
+// the round ends (WP-2378 Path 3.5 preserves ownership boundaries while
+// allowing authorized shared-branch PR adoption).
 func TestServerShipLeavesAPRAlone(t *testing.T) {
 	for _, tc := range []struct {
 		name, relink string
 		wantOwner    string
 	}{
 		{"unlinked by a person", `INSERT INTO issue_unlinks(issue_id, url, user_id, agent, created_at) SELECT issue_id, url, NULL, '', 0 FROM external_links WHERE url LIKE '%/pulls/%'; DELETE FROM external_links WHERE url LIKE '%/pulls/%'`, "isn't linked to any task"},
-		{"linked to another task", `UPDATE external_links SET issue_id = (SELECT id FROM issues WHERE title = 'Second') WHERE url LIKE '%/pulls/%'`, "is linked to"},
+		{"outside PR linked to another task", `UPDATE pull_requests SET outside = 1; UPDATE external_links SET issue_id = (SELECT id FROM issues WHERE title = 'Second') WHERE url LIKE '%/pulls/%'`, "is linked to"},
+		{"another user's human PR linked to another task", `UPDATE pull_requests SET agent = '', forge_author = 'stranger'; UPDATE external_links SET issue_id = (SELECT id FROM issues WHERE title = 'Second') WHERE url LIKE '%/pulls/%'`, "is linked to"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, r1 := openedThenLost(t)
@@ -176,14 +179,19 @@ func TestRunEndedUnderAHeldShipEndsItsRound(t *testing.T) {
 	}
 }
 
-// The session ended with the run open: the pull request opens, and the
-// babysit and the pull request's claim aren't recorded for a dead session.
+// The session ended with the run open while a clean check finished: the pull
+// request opens armed, and the babysit and the pull request's claim aren't
+// recorded for a dead session.
 func TestServerShipForAnEndedSessionRecordsNoDeadSession(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
-	e.shipAndCheck(r1, []string{"rejected"}, "[x.1] Merge loses an update")
+	e.mark(r1, "rejected")
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for the check of my marks.")
 	e.endSession()
-	e.tickAll(heldScreenWait + 10*time.Minute)
+	e.endCheck(e.box, "done")
 	e.s.Wait()
 	if len(e.g.created) != 1 {
 		t.Fatalf("opened %d pull requests; round %s", len(e.g.created), e.round(r1).state)

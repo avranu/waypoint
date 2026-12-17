@@ -336,8 +336,9 @@ func TestPath34MovedHeadBeforeCreatePROpensZeroPRsAndSchedulesSuccessor(t *testi
 
 // Path 3.4: Push lands DURING CreatePR WITH HeadRepo populated and AutoMerge=true
 // -> recordOpened refuses autoArm (arm_declined=1, armed_at=NULL), shipOpen
-// disarms, AND startOverAfterMove still links a successor review round on tipPushed.
-func TestPath34PostCreatePRRaceDisarmsWithHeadRepoAndSchedulesSuccessor(t *testing.T) {
+// disarms, and startOverAfterMove ends the pre-PR round WITHOUT scheduling a
+// bogus pre-PR successor round since the PR is already open (c10363).
+func TestPath34PostCreatePRRaceDisarmsWithHeadRepoAndSkipsPrePRSuccessor(t *testing.T) {
 	e, round := tipRound(t)
 	// Turn Merge automatically on for the repo so autoArm WOULD arm if not guarded!
 	if _, err := e.s.db.W.Exec(`UPDATE project_repos SET auto_merge = 1`); err != nil {
@@ -372,13 +373,12 @@ func TestPath34PostCreatePRRaceDisarmsWithHeadRepoAndSchedulesSuccessor(t *testi
 	if r := e.round(round); r.state != RoundInterrupted || e.roundReason(round) != roundRestarted {
 		t.Fatalf("round %d = %s (%s), want interrupted (%s)", round, r.state, e.roundReason(round), roundRestarted)
 	}
-	var nextID int64
-	var nextBP string
-	if err := e.s.db.R.QueryRow(`SELECT id, before_pr FROM work_log WHERE kind = 'review' AND issue_id = ? AND id > ? ORDER BY id DESC LIMIT 1`, e.task.ID, round).Scan(&nextID, &nextBP); err != nil {
-		t.Fatalf("expected successor review round after post-CreatePR race: %v", err)
+	var successors int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND issue_id = ? AND id > ?`, e.task.ID, round).Scan(&successors); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(nextBP, tipPushed) {
-		t.Fatalf("successor round #%d before_pr = %s, want head_sha %s", nextID, nextBP, tipPushed)
+	if successors != 0 {
+		t.Fatalf("scheduled %d bogus pre-PR successor review rounds after PR was already opened, want 0", successors)
 	}
 }
 
@@ -1269,5 +1269,158 @@ func TestCarriedAuditHoldsMergeUntilFixedAndVerified(t *testing.T) {
 	}
 	if len(holds) != 0 {
 		t.Fatalf("expected auditHolds cleared after person verification, got %v", holds)
+	}
+}
+
+// Review c10352 & c10379: If the work_log bookkeeping write fails after
+// EnqueueRunnerJob, the orphaned fixer job is cancelled immediately; and a
+// live queued/running fixer row in runner_jobs blocks any duplicate dispatch
+// even when before_pr.FixJobID was not recorded.
+func TestPath31FixerBookkeepingFailureCancelsJobAndBlocksDuplicate(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	ensureClaudeRunner(t, e)
+	round := e.review("Race on balance update")
+	e.doneRound(round)
+	e.endSession()
+
+	e.exec(`CREATE TRIGGER fail_bp_fix BEFORE UPDATE OF before_pr ON work_log WHEN NEW.before_pr LIKE '%"fix_job_id":%' BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	err := e.s.dispatchPrePRFixer(e.ctx, round, "session ended")
+	if err == nil {
+		t.Fatal("dispatchPrePRFixer succeeded despite work_log trigger failure")
+	}
+	e.exec(`DROP TRIGGER fail_bp_fix`)
+
+	var queued, cancelled int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = ? AND source_id = ? AND state IN ('queued', 'running')`, prePRFixSource, round).Scan(&queued)
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = ? AND source_id = ? AND state = 'cancelled'`, prePRFixSource, round).Scan(&cancelled)
+	if queued != 0 || cancelled != 1 {
+		t.Fatalf("after bookkeeping failure: queued=%d cancelled=%d, want queued=0 cancelled=1", queued, cancelled)
+	}
+
+	// Now seed a queued runner_jobs row directly with FixJobID=0 on before_pr:
+	// dispatchPrePRFixer and roundInOf must see it and NEVER enqueue a second fixer.
+	seedRaw, err := json.Marshal(AgentJob{
+		CLI:        "claude",
+		Model:      babysitModel,
+		Prompt:     "existing fixer",
+		Repo:       "https://git.example/acme/app.git",
+		Base:       "wp-1-first",
+		Branch:     "wp-1-first",
+		Permission: AgentEditRun,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind:      JobAgent,
+		OwnerID:   e.admin.User.ID,
+		Input:     seedRaw,
+		Source:    prePRFixSource,
+		SourceID:  round,
+		Timeout:   3600,
+		ProjectID: e.p.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.dispatchPrePRFixer(e.ctx, round, "session ended"); err != nil {
+		t.Fatalf("dispatchPrePRFixer with existing queued job: %v", err)
+	}
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = ? AND source_id = ? AND state IN ('queued', 'running')`, prePRFixSource, round).Scan(&queued)
+	if queued != 1 {
+		t.Fatalf("queued fixer jobs = %d, want 1 (no duplicate dispatch)", queued)
+	}
+	in, err := e.s.roundInOf(e.ctx, round)
+	if err != nil || !in.FixJobActive {
+		t.Fatalf("roundInOf = (%+v, %v), want FixJobActive=true", in, err)
+	}
+}
+
+// Review c10354: Re-escalating a round whose escalation request is already open
+// returns its non-empty Ref so holdEscalatedIssue ties the task's hold to that
+// request (answering the request clears the hold instead of leaving a generic Person hold).
+func TestPath31ReEscalationBindsHoldToExistingRequestRef(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	round := e.review("Unresolved leak")
+	e.doneRound(round)
+	bp := roundBeforePR(e.ctx, e.s.db.R, round)
+	r := e.round(round)
+
+	id1, ref1 := e.s.createPrePRRequest(e.ctx, e.admin.User.ID, bp, r, 0, "first stall", "")
+	if id1 == 0 || ref1 == "" {
+		t.Fatalf("first createPrePRRequest = (%d, %q), want non-zero ID and Ref", id1, ref1)
+	}
+	id2, ref2 := e.s.createPrePRRequest(e.ctx, e.admin.User.ID, bp, r, 0, "re-escalated stall", "")
+	if id2 != id1 || ref2 != ref1 {
+		t.Fatalf("second createPrePRRequest = (%d, %q), want (%d, %q)", id2, ref2, id1, ref1)
+	}
+	e.s.holdEscalatedIssue(e.ctx, e.task.ID, id2, ref2, "re-escalated stall")
+	iss, err := e.s.GetIssue(e.ctx, e.admin, e.task.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if iss.Hold == nil || iss.Hold.When == nil || iss.Hold.When.Person || len(iss.Hold.When.Requests) != 1 || iss.Hold.When.Requests[0].Ref != ref1 {
+		t.Fatalf("issue hold = %+v, want request-bound hold on %q (not generic Person hold)", iss.Hold, ref1)
+	}
+}
+
+// Review c10361: Cross-task join refuses to attach an --also issue that already
+// has an open PR on a different branch.
+func TestPath35CrossTaskJoinRejectsIssueOnDifferentBranch(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	task2 := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Sibling on shared branch", Agent: "claude"})
+	taskOther := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Unrelated task on other branch", Agent: "claude"})
+
+	// taskOther already has an open PR on a different branch.
+	e.g.heads["wp-other-branch"] = tipAudited
+	if res, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+		Project: e.p.Key, Head: "wp-other-branch", Title: "Other branch PR",
+		Issue: taskOther.Key, For: taskOther.Key, Review: ShipSkip, Reason: "seed other PR",
+	}); err != nil || res.Pull == nil {
+		t.Fatalf("seed other PR: %+v, %v", res, err)
+	}
+
+	// task1 starts an active pre-PR review on wp-shared.
+	e.g.heads["wp-shared"] = tipAudited
+	res1, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+		Project: e.p.Key, Head: "wp-shared", Title: "Shared branch",
+		Issue: e.task.Key, For: e.task.Key, Review: ShipAuto,
+	})
+	if err != nil || res1.Held == "" {
+		t.Fatalf("first ship = (%+v, %v), want held", res1, err)
+	}
+
+	// Shipping task2 on wp-shared with --also taskOther MUST be rejected.
+	_, err = e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+		Project: e.p.Key, Head: "wp-shared", Title: "Shared branch 2",
+		Issue: task2.Key, For: task2.Key, Also: []string{taskOther.Key}, Review: ShipAuto,
+	})
+	if err == nil || !strings.Contains(err.Error(), "wp-other-branch") {
+		t.Fatalf("cross-branch --also join = %v, want error naming wp-other-branch", err)
+	}
+}
+
+// Review c10362: shipAuthority preserves actor.Session when allowEnded is true
+// and the session is still live, and clears actor.Session when in.ended is true.
+func TestPath31ShipAuthorityPreservesLiveSessionWhenAllowEnded(t *testing.T) {
+	e, round := tipRound(t)
+	r := e.round(round)
+	bp := roundBeforePR(e.ctx, e.s.db.R, round)
+
+	inLive := shipRoundIn{round: round, session: e.session, userID: e.admin.User.ID, agent: e.ag.Agent, allowEnded: true, ended: false}
+	actorLive, why, err := e.s.shipAuthority(e.ctx, r, bp, &inLive)
+	if err != nil || why != "" || actorLive == nil {
+		t.Fatalf("shipAuthority(live, allowEnded) = (%+v, %q, %v)", actorLive, why, err)
+	}
+	if actorLive.Session != e.session {
+		t.Fatalf("live session actor.Session = %d, want %d", actorLive.Session, e.session)
+	}
+
+	inEnded := shipRoundIn{round: round, session: e.session, userID: e.admin.User.ID, agent: e.ag.Agent, allowEnded: true, ended: true}
+	actorEnded, why, err := e.s.shipAuthority(e.ctx, r, bp, &inEnded)
+	if err != nil || why != "" || actorEnded == nil {
+		t.Fatalf("shipAuthority(ended, allowEnded) = (%+v, %q, %v)", actorEnded, why, err)
+	}
+	if actorEnded.Session != 0 {
+		t.Fatalf("ended session actor.Session = %d, want 0", actorEnded.Session)
 	}
 }

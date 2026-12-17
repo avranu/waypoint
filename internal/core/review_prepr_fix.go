@@ -17,9 +17,9 @@ const (
 	prePRFixSource = "review_fix"
 	// prePRFixMaxAttempts bounds pre-PR runner fixer attempts per round before
 	// escalating to a person via wp request (branch kept pushed, no PR opened).
-	// Two attempts correspond directly to Waypoint's 2-tier model escalation
-	// ladder (attempt 1: babysitModel/Sonnet, attempt 2: escalateModel/Opus,
-	// matching babysitting's 2-rung escalation before human handoff).
+	// Two attempts correspond to Waypoint's bounded escalation ladder before
+	// human handoff (attempt 1 on babysitModel/Sonnet, attempt 2 escalated to
+	// assessorModel on Antigravity when ready or babysitModel otherwise).
 	prePRFixMaxAttempts = 2
 	// prePRRequestKey keys deduplicated human requests filed when a pre-PR
 	// review round cannot settle (auto:review-held:<roundID>).
@@ -58,9 +58,21 @@ func (s *Service) dispatchPrePRFixer(ctx context.Context, roundID int64, why str
 		return nil
 	}
 	if bp.FixJobID != 0 {
-		if job, jerr := s.lookupPrePRFixJob(ctx, bp.FixJobID); jerr == nil && job != nil && (job.State == "queued" || job.State == "running") {
+		job, jerr := s.lookupPrePRFixJob(ctx, bp.FixJobID)
+		if jerr != nil && !errors.Is(jerr, ErrNotFound) && !errors.Is(jerr, sql.ErrNoRows) {
+			return jerr
+		}
+		if jerr == nil && job != nil && (job.State == "queued" || job.State == "running") {
 			return nil
 		}
+	}
+	// Guard directly against runner_jobs so a prior failed bookkeeping write
+	// cannot allow a second concurrent fixer job on the same branch (c10352, c10379).
+	var activeFixJob int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM runner_jobs WHERE source = ? AND source_id = ? AND state IN ('queued', 'running') ORDER BY id DESC LIMIT 1`, prePRFixSource, roundID).Scan(&activeFixJob); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	} else if activeFixJob != 0 {
+		return nil
 	}
 	if bp.FixAttempts >= prePRFixMaxAttempts {
 		return s.escalateUnsettledRoundLocked(ctx, roundID, r, bp, why)
@@ -231,7 +243,8 @@ func (s *Service) dispatchPrePRFixer(ctx context.Context, roundID int64, why str
 	if err != nil {
 		return s.escalateUnsettledRoundLocked(ctx, roundID, r, bp, why+" (couldn't dispatch pre-PR fixer: "+err.Error()+")")
 	}
-	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+	recorded := false
+	writeErr := s.write(ctx, SystemActor(), func(t *tx) error {
 		cur := roundBeforePR(ctx, t, roundID)
 		if cur == nil {
 			return nil
@@ -258,9 +271,19 @@ func (s *Service) dispatchPrePRFixer(ctx context.Context, roundID int64, why str
 			Detail: fmt.Sprintf("dispatched pre-PR review fixer job #%d (%s, attempt %d/%d) on %s: %s",
 				job.ID, model, next.FixAttempts, prePRFixMaxAttempts, bp.Branch, why),
 		})
+		recorded = true
 		return nil
-	}); err != nil {
-		return err
+	})
+	if writeErr != nil || !recorded {
+		// Roll back the queued runner job so a failed/missing bookkeeping write
+		// never orphans an untracked fixer or bypasses the attempt bound (c10352).
+		if _, cerr := s.writeRows(ctx, `UPDATE runner_jobs SET state = 'cancelled', error = 'pre-PR fixer bookkeeping write failed', finished_at = ? WHERE id = ? AND state = 'queued'`, s.nowMS(), job.ID); cerr != nil {
+			s.log.WarnContext(ctx, "review: cancel orphaned pre-PR fixer job after bookkeeping failure", "round", roundID, "job", job.ID, "err", cerr)
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		return nil
 	}
 	s.log.InfoContext(ctx, "review: dispatched pre-PR fixer job", "round", roundID, "task", r.label(), "job", job.ID, "model", model, "attempt", attempt)
 	return nil
@@ -332,6 +355,10 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 			return
 		}
 		job, jerr := s.lookupPrePRFixJob(ctx, jobID)
+		if jerr != nil && !errors.Is(jerr, ErrNotFound) && !errors.Is(jerr, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "review: read pre-PR fixer job on finish", "round", roundID, "job", jobID, "err", jerr)
+			return
+		}
 		var res struct {
 			Commits []string `json:"commits"`
 			Commit  string   `json:"commit"`
@@ -458,14 +485,17 @@ func (s *Service) ensurePrePRFixMarkCheck(ctx context.Context, roundID int64) (c
 	if err != nil || in.AuditID == 0 {
 		return false, err
 	}
-	shIn := s.endingShip(ctx, r)
-	actor, why, err := s.shipAuthority(ctx, r, bp, &shIn)
-	if err != nil || why != "" || actor == nil {
-		return false, err
-	}
 	var sess *AgentSession
 	if r.sessionID.Valid && r.sessionID.Int64 != 0 {
 		sess, _ = scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, r.sessionID.Int64), s.nowMS())
+	}
+	shIn := s.endingShip(ctx, r)
+	if shIn.session != 0 && (sess == nil || sess.EndedAt != nil) {
+		shIn.ended = true
+	}
+	actor, why, err := s.shipAuthority(ctx, r, bp, &shIn)
+	if err != nil || why != "" || actor == nil {
+		return false, err
 	}
 	g := &reviewGate{x: sess, issueID: r.issueID, key: r.key, branch: bp.Branch}
 	bpCheck := *bp
@@ -634,8 +664,11 @@ func (s *Service) resolveEscalationUser(ctx context.Context, r *roundRow, bp *be
 func (s *Service) createPrePRRequest(ctx context.Context, userID int64, bp *beforePR, r *roundRow, aid int64, why, panel string) (int64, string) {
 	toolKey := fmt.Sprintf("%s%d", prePRRequestKey, r.id)
 	var existingID int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM requests WHERE tool_use_id = ? LIMIT 1`, toolKey).Scan(&existingID) == nil && existingID != 0 {
-		return existingID, ""
+	var existingNum int
+	var existingPKey sql.NullString
+	if s.db.R.QueryRowContext(ctx, `SELECT r.id, r.number, p.key FROM requests r LEFT JOIN projects p ON p.id = r.project_id
+		WHERE r.tool_use_id = ? AND r.state = ? ORDER BY r.id DESC LIMIT 1`, toolKey, RequestOpen).Scan(&existingID, &existingNum, &existingPKey) == nil && existingID != 0 {
+		return existingID, requestRef(existingPKey.String, existingNum)
 	}
 	u, err := s.userByID(ctx, s.db.R, userID)
 	if err != nil || u == nil || u.Disabled {
@@ -802,6 +835,13 @@ func (s *Service) joinBranchReviewRound(ctx context.Context, actor *Actor, round
 				continue
 			}
 			if !slices.ContainsFunc(next.Also, func(x string) bool { return strings.EqualFold(x, k) }) {
+				total := len(next.Also) + 1
+				if primaryKey != "" {
+					total++
+				}
+				if total > maxShipTasks {
+					return invalid("a pull request is shipped for at most %d tasks: ship %s from its own branch", maxShipTasks, k)
+				}
 				next.Also = append(next.Also, k)
 			}
 		}

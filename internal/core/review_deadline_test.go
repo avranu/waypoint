@@ -10,8 +10,9 @@ import (
 func prsOpened(g *shipForge) int { return len(g.created) }
 
 // A round before its pull request, in a session that always reads as
-// working (a person's prompt that never ends), has a deadline: Waypoint opens
-// the pull request and says what was not reviewed (WP-1370).
+// working (a person's prompt that never ends), has a deadline: Waypoint keeps
+// the branch pushed, escalates cleanly without opening an unarmed PR, and says
+// what was not reviewed (WP-1370, WP-2378, WP:R-677).
 func TestRoundBeforePRHasADeadlineWhileSessionWorks(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	a.stopWith("Waiting for the review.")
@@ -25,12 +26,15 @@ func TestRoundBeforePRHasADeadlineWhileSessionWorks(t *testing.T) {
 		a.s.Wait()
 	}
 	a.s.Wait()
-	if prsOpened(g) != 1 {
-		t.Fatalf("after the deadline opened %d pull requests; step %+v", prsOpened(g), a.step())
+	if prsOpened(g) != 0 {
+		t.Fatalf("after the deadline opened %d unarmed pull requests, want 0; step %+v", prsOpened(g), a.step())
 	}
 	id := a.heldRound()
 	if r := a.round(id); r.state != RoundFailed || !strings.Contains(a.roundReason(id), "hours") {
 		t.Errorf("round = %s: %q", r.state, a.roundReason(id))
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Errorf("before_pr = %+v, want ShipStop set on escalation", bp)
 	}
 	if n := a.lastNotice(); !strings.Contains(n, "review") {
 		t.Errorf("notice doesn't say what was not reviewed: %s", n)
@@ -38,7 +42,8 @@ func TestRoundBeforePRHasADeadlineWhileSessionWorks(t *testing.T) {
 }
 
 // The same with a person's prompt never ending after the Stop's own wait:
-// the "prompted" wait has its end too.
+// the "prompted" wait has its end too, routing findings to the pre-PR fixer
+// or escalating without opening an unarmed PR (WP-2378, WP:R-677).
 func TestRoundBeforePRDeadlineWithFindings(t *testing.T) {
 	a, box, g, _ := shippedWithBox(t)
 	a.stopWith("Waiting for the review.")
@@ -50,20 +55,15 @@ func TestRoundBeforePRDeadlineWithFindings(t *testing.T) {
 	a.s.Wait()
 	a.s.sweepRounds(a.ctx)
 	a.s.Wait()
-	if prsOpened(g) != 1 {
-		t.Fatalf("opened %d pull requests; step %+v round %s", prsOpened(g), a.step(), a.roundReason(round))
+	if prsOpened(g) != 0 {
+		t.Fatalf("opened %d unarmed pull requests, want 0; step %+v round %s", prsOpened(g), a.step(), a.roundReason(round))
 	}
 	if why := a.roundReason(round); !strings.Contains(why, "2 findings") && !strings.Contains(why, "2 hours") {
 		t.Errorf("reason says nothing true: %q", why)
 	}
-	ra, au := a.roundAuditRow(round)
-	if au == nil || au.Purpose != "" || ra.id == 0 {
-		t.Fatalf("round audit = %+v %+v", ra, au)
-	}
-	var pr int64
-	_ = a.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, ra.id).Scan(&pr)
-	if pr == 0 {
-		t.Error("the round's audit wasn't handed to the pull request")
+	bp := roundBeforePR(a.ctx, a.s.db.R, round)
+	if bp == nil || (bp.FixJobID == 0 && bp.ShipStop == "") {
+		t.Fatalf("round %d stranded silently: before_pr = %+v, want FixJobID or ShipStop", round, bp)
 	}
 }
 

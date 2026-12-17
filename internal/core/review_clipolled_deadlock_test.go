@@ -1299,6 +1299,10 @@ func TestNonCLIIdleRoundRunningReleaseEndAndWait(t *testing.T) {
 		if created, _, _, _ := g.snapshot(); len(created) != 0 {
 			t.Fatalf("non-CLI idle disagreed check opened %d unarmed PRs, want 0", len(created))
 		}
+		bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+		if bp == nil || (bp.FixJobID == 0 && bp.ShipStop == "") {
+			t.Fatalf("non-CLI idle disagreed check stranded silently: before_pr = %+v, want FixJobID or ShipStop set", bp)
+		}
 	})
 
 	t.Run("doEnd_runs_endRunningStepRound_and_shipEnds", func(t *testing.T) {

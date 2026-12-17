@@ -768,8 +768,39 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 					if k == "" {
 						continue
 					}
-					if _, _, kerr := s.getIssueFor(ctx, s.db.R, actor, k, RoleEditor, false); kerr != nil {
+					iss, _, kerr := s.getIssueFor(ctx, s.db.R, actor, k, RoleEditor, false)
+					if kerr != nil {
 						return false, "", "", kerr
+					}
+					if iss.ProjectID != p.ID {
+						return false, "", "", invalid("%s isn't in %s, and one pull request is in one project: leave it out of wp ship and run wp ship %s from its own branch", iss.Key, p.Key, iss.Key)
+					}
+					if iss.Closed() {
+						return false, "", "", invalid("%s is closed: reopen it first or leave it out of wp ship", iss.Key)
+					}
+					// Reject joining an issue that already has an open PR or active
+					// pre-PR review round on a different repository/branch (c10361).
+					var otherBranch string
+					if err := s.db.R.QueryRowContext(ctx, `SELECT pr.head_ref FROM external_links l
+						JOIN pull_requests pr ON pr.url = l.url
+						WHERE l.issue_id = ? AND pr.state IN ('open', 'draft')
+							AND NOT (lower(pr.repo) = lower(?) AND pr.head_ref = ?)
+						ORDER BY pr.id DESC LIMIT 1`, iss.ID, repo, head).Scan(&otherBranch); err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return false, "", "", err
+					} else if otherBranch != "" {
+						return false, "", "", invalid("%s already has an open pull request on branch %s; ship it from that branch instead of joining %s", iss.Key, otherBranch, head)
+					}
+					if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(w.before_pr, '$.branch'), '') FROM work_log w
+						WHERE w.kind = 'review' AND w.issue_id = ? AND w.id != ?
+							AND w.before_pr != '' AND json_valid(w.before_pr)
+							AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+							AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+							AND w.state IN (?, ?)
+							AND NOT (lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?) AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?)
+						ORDER BY w.id DESC LIMIT 1`, iss.ID, otherRound, RoundPending, RoundRunning, repo, head).Scan(&otherBranch); err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return false, "", "", err
+					} else if otherBranch != "" {
+						return false, "", "", invalid("%s already has an active pre-PR review on branch %s; ship it from that branch instead of joining %s", iss.Key, otherBranch, head)
 					}
 				}
 				joined, jerr := s.joinBranchReviewRound(ctx, actor, otherRound, toJoin, in.Urgent)
@@ -783,9 +814,19 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			}
 		}
 	}
-	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
+	take := intent != ShipSkip && !(in.byWaypoint && in.endedRunID != 0)
+	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, take, intent == ShipReview)
 	if err != nil {
 		return false, "", "", err
+	}
+	if in.byWaypoint && in.endedRunID != 0 && g.run == 0 && g.x != nil && g.issueID != 0 && strings.HasSuffix(g.no, "isn't under way in this session (wp next takes it)") {
+		var ok bool
+		if rerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agent_runs WHERE id = ? AND session_id = ? AND issue_id = ?)`, in.endedRunID, g.x.ID, g.issueID).Scan(&ok); rerr != nil {
+			return false, "", "", rerr
+		}
+		if ok {
+			g.run, g.no = in.endedRunID, ""
+		}
 	}
 	g.byWaypoint = in.byWaypoint
 	if g.no != "" {

@@ -547,6 +547,14 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 				in.FixJobActive = true
 			}
 		}
+		if !in.FixJobActive {
+			var activeJob int64
+			if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM runner_jobs WHERE source = ? AND source_id = ? AND state IN ('queued', 'running') ORDER BY id DESC LIMIT 1`, prePRFixSource, id).Scan(&activeJob); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return in, err
+			} else if activeJob != 0 {
+				in.FixJobActive = true
+			}
+		}
 		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
 			return in, err
 		}

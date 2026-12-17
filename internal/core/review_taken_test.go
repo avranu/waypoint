@@ -389,8 +389,8 @@ func TestRoundWindowCountsFromTheSessionsLaterRun(t *testing.T) {
 	e.openRun(e.task.ID, e.session)
 	e.setClock(e.clockNow().Add(time.Hour))
 	e.exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'expired' WHERE issue_id = ? AND ended_at IS NULL`, e.clockNow().UnixMilli(), e.task.ID)
-	if out := decideRound(e.factsOf(r1)); out.Do != doReleaseAfterRunEnded {
-		t.Fatalf("decideRound = %+v: want the round opened, its window counted from the session's later run", out)
+	if out := decideRound(e.factsOf(r1)); out.Do != doShip {
+		t.Fatalf("decideRound = %+v: want the round opened armed (doShip), its window counted from the session's later run", out)
 	}
 	e.s.shipSettledRounds(e.ctx)
 	e.s.Wait()

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -40,13 +39,25 @@ func TestStrandedRoundOpensItsPR(t *testing.T) {
 			a.setClock(a.clockNow().Add(heldStopLost + time.Minute))
 			a.s.sweepRounds(a.ctx)
 			a.s.sweepRounds(a.ctx)
-			created, _, _, _ := g.snapshot()
-			if len(created) != 1 || !strings.Contains(created[0].Body, "without an adversarial review") || !strings.Contains(created[0].Body, "What changed.") {
-				t.Fatalf("created = %+v", created)
+			// WP-2378 / WP:R-677: unreviewed stranded rounds never open an unarmed PR;
+			// they keep the branch pushed, record ShipStop, and file one deduplicated request.
+			if n := a.opened(g); n != 0 {
+				t.Fatalf("opened %d unarmed PRs, want 0", n)
+			}
+			bp := roundBeforePR(a.ctx, a.s.db.R, id)
+			if bp == nil || bp.ShipStop == "" {
+				t.Fatalf("before_pr = %+v, want ShipStop set on escalation", bp)
+			}
+			var reqs int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, prePRRequestKey+itoa64(id)).Scan(&reqs); err != nil {
+				t.Fatal(err)
+			}
+			if reqs != 1 {
+				t.Fatalf("escalation requests = %d, want 1", reqs)
 			}
 			a.s.sweepRounds(a.ctx)
-			if n := a.opened(g); n != 1 {
-				t.Fatalf("opened again: %d", n)
+			if n := a.opened(g); n != 0 {
+				t.Fatalf("opened on re-sweep: %d", n)
 			}
 			if r := a.round(id); r.state == RoundDone || r.state == RoundRunning {
 				t.Errorf("round = %+v", r)
@@ -121,27 +132,47 @@ func TestStrandedRoundLeavesATaskAnotherSessionTook(t *testing.T) {
 }
 
 // A round with no reason recorded is a round like any other (the column is
-// NOT NULL, so the coalesce in the sweep's query is only a guard).
+// NOT NULL, so the coalesce in the sweep's query is only a guard): it escalates
+// cleanly without opening an unarmed PR (WP-2378, WP:R-677).
 func TestStrandedRoundWithNoReason(t *testing.T) {
 	a, g, id := strandedEnv(t)
 	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = '', ended_at = ? WHERE id = ?`, RoundFailed, a.clockNow().UnixMilli(), id); err != nil {
 		t.Fatal(err)
 	}
 	a.s.sweepRounds(a.ctx)
-	if n := a.opened(g); n != 1 {
-		t.Fatalf("opened %d", n)
+	if n := a.opened(g); n != 0 {
+		t.Fatalf("opened %d unarmed PRs, want 0", n)
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("before_pr = %+v, want ShipStop set on escalation", bp)
 	}
 }
 
-// A pull request that can't be opened is tried again after the back-off the
-// round's ship tries keep (shipTried), not on every tick, and doesn't keep a
-// later round from being opened.
+// A cleanly reviewed pull request that can't be opened is tried again after the
+// back-off the round's ship tries keep (shipTried), not on every tick, and
+// doesn't keep a later cleanly reviewed round from being opened.
 func TestStrandedRoundBacksOff(t *testing.T) {
+	markReviewed := func(a *apEnv, roundID int64, repo, branch string) {
+		t.Helper()
+		now := a.clockNow().UnixMilli()
+		res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at)
+			VALUES (?, 1, ?, 'branch', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			a.p.ID, repo, branch, shippedHead, AuditReview, AuditDone, a.admin.User.ID, "review-round:"+itoa64(roundID), a.session, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aid, _ := res.LastInsertId()
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, read_state = ?, audit_id = ?, ended_at = ?, updated_at = ? WHERE id = ?`,
+			RoundDone, readDone, aid, now, now, roundID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	a, g, first := strandedEnv(t)
-	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'no report came back', ended_at = ?, before_pr = ? WHERE id = ?`,
-		RoundFailed, a.clockNow().UnixMilli(), `{"project":"APP","repo":"acme/missing","branch":"gone"}`, first); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = ? WHERE id = ?`,
+		`{"project":"APP","repo":"acme/missing","branch":"gone","head_sha":"`+shippedHead+`"}`, first); err != nil {
 		t.Fatal(err)
 	}
+	markReviewed(a, first, "acme/missing", "gone")
 	second := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
 	if _, err := a.s.AgentTake(a.ctx, a.ag, second.Key, ""); err != nil {
 		t.Fatal(err)
@@ -149,6 +180,9 @@ func TestStrandedRoundBacksOff(t *testing.T) {
 	if _, err := a.ship(second.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-2-second"; in.Title = "Second" }); err != nil {
 		t.Fatal(err)
 	}
+	secondRound := a.newestRoundID()
+	markReviewed(a, secondRound, "acme/app", "wp-2-second")
+	g.heads["wp-2-second"] = shippedHead
 	if _, err := a.s.db.W.Exec(`DELETE FROM autopilot_steps`); err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +216,8 @@ func TestStrandedRoundBacksOff(t *testing.T) {
 }
 
 // The session moved on to another task: once that is older than
-// heldStopLost its round is ended and its pull request opened; before that
-// the round is left to the session's own Stop.
+// heldStopLost its unreviewed round ends and escalates without opening an
+// unarmed PR; before that the round is left to the session's own Stop.
 func TestStrandedRoundOfASessionThatMovedOn(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	a.stopWith("Waiting for the review.")
@@ -202,21 +236,25 @@ func TestStrandedRoundOfASessionThatMovedOn(t *testing.T) {
 	a.lapse(heldStopLost + time.Minute)
 	a.s.sweepRounds(a.ctx)
 	a.s.sweepRounds(a.ctx)
-	if n := a.opened(g); n != 1 {
-		t.Fatalf("opened %d", n)
+	if n := a.opened(g); n != 0 {
+		t.Fatalf("opened %d unarmed PRs, want 0", n)
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("before_pr = %+v, want ShipStop set on escalation", bp)
 	}
 }
 
 // The window runs from the latest of the round's end and its session's: a
-// round that ended long ago whose session only just ended is still opened;
-// when both are over the window it is left (WP-1325).
+// round that ended long ago whose session only just ended is still handled
+// (escalated without opening an unarmed PR); when both are over the window it
+// is left alone (WP-1325, WP-2378).
 func TestStrandedRoundWindow(t *testing.T) {
 	for name, tc := range map[string]struct {
 		roundAgo, runAgo time.Duration
-		want             int
+		wantEscalated    bool
 	}{
-		"round old, session just ended": {30 * time.Hour, time.Hour, 1},
-		"both over the window":          {30 * time.Hour, 26 * time.Hour, 0},
+		"round old, session just ended": {30 * time.Hour, time.Hour, true},
+		"both over the window":          {30 * time.Hour, 26 * time.Hour, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, g, id := strandedEnv(t)
@@ -229,8 +267,13 @@ func TestStrandedRoundWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			a.s.sweepRounds(a.ctx)
-			if n := a.opened(g); n != tc.want {
-				t.Fatalf("opened %d, want %d", n, tc.want)
+			if n := a.opened(g); n != 0 {
+				t.Fatalf("opened %d unarmed PRs, want 0", n)
+			}
+			bp := roundBeforePR(a.ctx, a.s.db.R, id)
+			gotEscalated := bp != nil && bp.ShipStop != ""
+			if gotEscalated != tc.wantEscalated {
+				t.Fatalf("escalated = %v (before_pr=%+v), want %v", gotEscalated, bp, tc.wantEscalated)
 			}
 		})
 	}
@@ -252,17 +295,18 @@ func TestStrandedRoundLeftAloneWhenRestarted(t *testing.T) {
 }
 
 // A round that ended failed or interrupted, whose session moved on to another
-// task (its run not ended), has its pull request opened: a round in an end
-// state has nothing left to wait for, so no age guard applies.
+// task (its run not ended), escalates immediately without opening an unarmed PR:
+// a round in an end state has nothing left to wait for, so no age guard applies.
 func TestStrandedEndedRoundOfASessionThatMovedOn(t *testing.T) {
 	for _, state := range []string{RoundFailed, RoundInterrupted} {
 		t.Run(state, func(t *testing.T) {
 			a, g, _ := heldEnv(t)
 			a.stopWith("Waiting for the review.")
+			id := a.heldRound()
 			if _, err := a.s.db.W.Exec(`DELETE FROM autopilot_steps`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'the runner went away', ended_at = ? WHERE id = ?`, state, a.clockNow().UnixMilli(), a.heldRound()); err != nil {
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'the runner went away', ended_at = ? WHERE id = ?`, state, a.clockNow().UnixMilli(), id); err != nil {
 				t.Fatal(err)
 			}
 			second := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
@@ -270,8 +314,11 @@ func TestStrandedEndedRoundOfASessionThatMovedOn(t *testing.T) {
 				t.Fatal(err)
 			}
 			a.s.sweepRounds(a.ctx)
-			if n := a.opened(g); n != 1 {
-				t.Fatalf("opened %d", n)
+			if n := a.opened(g); n != 0 {
+				t.Fatalf("opened %d unarmed PRs, want 0", n)
+			}
+			if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+				t.Fatalf("before_pr = %+v, want ShipStop set on escalation", bp)
 			}
 		})
 	}

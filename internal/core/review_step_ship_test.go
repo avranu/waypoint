@@ -89,8 +89,8 @@ func TestRoundStepSurvivesRevive(t *testing.T) {
 }
 
 // The round interrupted for the last time, whose session then just
-// stops, is released like a round that failed: Waypoint opens the pull
-// request and says why.
+// stops, escalates like a round that failed without opening an unarmed pull
+// request, and tells the person why (WP-2378, WP:R-677).
 func TestRoundInterruptedForTheLastTimeIsReleased(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	for range reviewInterruptsMax {
@@ -114,8 +114,11 @@ func TestRoundInterruptedForTheLastTimeIsReleased(t *testing.T) {
 	}
 	a.tick(time.Minute)
 	a.s.Wait()
-	if len(g.created) != 1 {
-		t.Fatalf("opened %d pull requests; step = %+v; rounds = %v", len(g.created), a.step(), a.rounds())
+	if len(g.created) != 0 {
+		t.Fatalf("opened %d unarmed pull requests, want 0; step = %+v; rounds = %v", len(g.created), a.step(), a.rounds())
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, a.heldRound()); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("before_pr = %+v, want ShipStop set on escalation", bp)
 	}
 	var n int
 	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%interrupted%' AND body LIKE '%3%'`, a.admin.User.ID, NotifyAutopilot).Scan(&n); err != nil {

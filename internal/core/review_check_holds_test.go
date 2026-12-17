@@ -30,7 +30,7 @@ func carriedCheckHolds(t *testing.T, checkNewest bool) {
 	e.endCheck(e.box, "done", "[x.1] Merge loses an update")
 	e.s.Wait()
 	if len(e.g.created) == 0 {
-		if err := e.s.shipRound(e.ctx, shipRoundIn{round: r1, why: "the session never took it up"}); err != nil {
+		if _, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) { in.Reason = "open PR to verify carried check holds" }); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,7 +69,7 @@ func TestUncheckedLowRejectionsAreListedNotHeld(t *testing.T) {
 	e.stopWith("Waiting for the check of my marks.")
 	e.endCheck(e.box, "cancelled")
 	e.s.Wait()
-	if err := e.s.shipRound(e.ctx, shipRoundIn{round: r1, why: "the review's report never came"}); err != nil {
+	if err := e.s.shipRound(e.ctx, shipRoundIn{round: r1}); err != nil {
 		t.Fatal(err)
 	}
 	var prID int64

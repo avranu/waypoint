@@ -2051,7 +2051,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 	} else if shipOut.Do == doFix && runOpen && st.reviewID.Valid && s.heldCarries(ctx, st.reviewID.Int64) {
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for the pre-PR review fixer on the pushed branch", now+reviewAuditRecheck.Milliseconds())
-	} else if shipOut.Do == doEscalate && st.reviewID.Valid && !st.runID.Valid {
+	} else if (shipOut.Do == doEscalate || shipOut.Do == doFix) && st.reviewID.Valid && !st.runID.Valid {
 		if bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64); bp != nil && bp.ShipStop != "" {
 			return s.stepUpdate(ctx, st.id, StepStopped, StopYours, "pre-PR review escalated: "+bp.ShipStop, 0)
 		}
