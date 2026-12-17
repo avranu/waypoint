@@ -487,10 +487,17 @@ function Change({ r }: { r: WRequest }) {
   )
 }
 
+function hasApplyWorktree(r: WRequest): boolean {
+  return r.files?.[0]?.outside ? !!r.session : !!r.session?.cwd
+}
+
+/** The runner can never apply this: no worktree, or a temporary job one. Offline or not-allowed can be fixed, so they don't count. */
+function runnerBlocked(r: WRequest): boolean {
+  return !hasApplyWorktree(r) || !!r.runner?.job_worktree
+}
+
 function canApplyOnRunner(r: WRequest): boolean {
-  const outside = !!r.files?.[0]?.outside
-  const hasWorktree = outside ? !!r.session : !!r.session?.cwd
-  return hasWorktree && !!r.runner?.online && !r.runner?.job_worktree && r.runner?.allowed !== false
+  return !runnerBlocked(r) && !!r.runner?.online && r.runner?.allowed !== false
 }
 
 function defaultApplyPath(r: WRequest): 'runner' | 'pr' {
@@ -604,7 +611,7 @@ function ApplyPath({
   const machine = r.runner?.machine ?? r.session?.machine ?? 'the agent’s machine'
   const online = !!r.runner?.online
   const outside = !!r.files?.[0]?.outside
-  const hasWorktree = outside ? !!r.session : !!r.session?.cwd
+  const hasWorktree = hasApplyWorktree(r)
   const jobWorktree = !!r.runner?.job_worktree
   const notAllowed = r.runner?.allowed === false && !jobWorktree
   const canPR = !!r.project && !outside
@@ -620,7 +627,9 @@ function ApplyPath({
           ? 'This request doesn’t say which machine asked.'
           : 'This request has no worktree.'
         : jobWorktree
-          ? 'Filed from a temporary runner job worktree, which is removed when the job ends. Open a pull request instead.'
+          ? outside
+            ? 'Filed from a temporary runner job worktree, which is removed when the job ends, so these files can’t be written back.'
+            : 'Filed from a temporary runner job worktree, which is removed when the job ends. Open a pull request instead.'
           : !online
             ? `No runner online on ${machine}; connect one or open a PR instead.`
             : notAllowed
@@ -1208,7 +1217,9 @@ function Actions({ r }: { r: WRequest }) {
   const picked = pickedRule(rule, ownRule)
   const n = note.trim() || undefined
   const pending = (d: string) => decide.isPending && decide.variables?.decision === d
-  const applyDisabled = (path === 'runner' && !runnerOK) || (path === 'pr' && !prOK)
+  // Offline or not-allowed runners stay selectable: the page says why and an
+  // approve that fails shows the reason. Only what can never work is blocked.
+  const applyDisabled = (path === 'runner' && runnerBlocked(r)) || (path === 'pr' && !prOK)
   if (r.kind === 'question') return null
   return (
     <div className="mt-6 space-y-3">

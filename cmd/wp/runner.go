@@ -169,14 +169,17 @@ func cmdRunner(c *cli, args []string) error {
 	stop()
 	var re *restartError
 	if errors.As(err, &re) {
-		return restartSelf(re.exe)
+		return restartSelf(re.exe, restartArgs(os.Args[1:], re.allowed))
 	}
 	return err
 }
 
 // restartError ends the runner so it starts again on the wp at exe, which
 // it just updated.
-type restartError struct{ exe string }
+type restartError struct {
+	exe     string
+	allowed []string // the directories the runner allows now
+}
 
 func (e *restartError) Error() string { return "restart on the updated wp at " + e.exe }
 
@@ -287,6 +290,12 @@ type runnerProc struct {
 	logMu         sync.Mutex
 	sb            sandboxState
 	allowDone     []core.RunnerAllowResult
+	// allowMu serializes changes to the allowed directories (live allow, saved
+	// changes) so each sees the last one's result. allowSeen is the saved list
+	// last looked at; allowReadErr the last error reading it, logged once.
+	allowMu      sync.Mutex
+	allowSeen    []string
+	allowReadErr string
 }
 
 type activeJob struct {
@@ -459,6 +468,23 @@ func (r *notFoundRun) reset() { r.n = 0 }
 // register tells the server what this machine is, retrying while it can't
 // be reached.
 func (p *runnerProc) register(ctx context.Context) error {
+	id, ver, err := p.registerCall(ctx)
+	if err != nil {
+		return err
+	}
+	p.id, p.serverVersion = id, ver
+	return nil
+}
+
+// reannounce tells the server about changed allowed directories while the
+// loop runs. It leaves the runner's id and server version to the loop, which
+// reads them without a lock.
+func (p *runnerProc) reannounce(ctx context.Context) error {
+	_, _, err := p.registerCall(ctx)
+	return err
+}
+
+func (p *runnerProc) registerCall(ctx context.Context) (int64, string, error) {
 	if p.clis == nil {
 		p.setCLIs(detectCLIsFn(ctx))
 	}
@@ -476,23 +502,22 @@ func (p *runnerProc) register(ctx context.Context) error {
 		}
 		err := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r)
 		if err == nil {
-			p.id, p.serverVersion = r.ID, r.ServerVersion
-			return nil
+			return r.ID, r.ServerVersion, nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return 0, "", ctx.Err()
 		}
 		if fatal(err) {
-			return err
+			return 0, "", err
 		}
 		if !isNotFound(err) {
 			generic404s.reset()
 		} else if generic404s.hit(registerNotFoundLimit) {
-			return err
+			return 0, "", err
 		}
 		p.logf("Can't register with %s (%v); trying again in %s", p.c.server(), err, delay)
 		if !sleepCtx(ctx, delay) {
-			return ctx.Err()
+			return 0, "", ctx.Err()
 		}
 		delay = min(delay*2, time.Minute)
 	}
@@ -616,7 +641,9 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	var a pollAnswer
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
 	if err != nil && sentAllowDone && isBadRequest(err) {
+		// The server can't take the results: keep them, not drop them.
 		delete(body, "allow_done")
+		allowDoneFailed()
 		sentAllowDone = false
 		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
 			p.noAllowDone = true
@@ -703,7 +730,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	}
 	allowedNow := p.allowedDirs()
 	p.logf("Runner %q is connected to %s (%d allowed %s, up to %d job%s at once)", p.opts.Name, p.c.server(), len(allowedNow), pluralWord(len(allowedNow), "directory", "directories"), p.opts.MaxJobs, pluralS(p.opts.MaxJobs))
-	go watchReloadSignal(ctx, func() { p.reloadAllowedFromState(ctx) })
+	go p.watchAllowState(ctx)
 	for _, cl := range p.snapshotCLIs() {
 		state := "sign-in unknown"
 		if cl.SignedIn != nil {
@@ -738,7 +765,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	var err error
 	for ctx.Err() == nil {
 		if exe := p.updateStep(ctx); exe != "" {
-			err = &restartError{exe: exe}
+			err = &restartError{exe: exe, allowed: p.allowedDirs()}
 			break
 		}
 		lanes, free := p.lanesNow()

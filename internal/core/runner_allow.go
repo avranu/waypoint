@@ -81,19 +81,6 @@ func (s *Service) AllowRunnerDir(ctx context.Context, actor *Actor, runnerID int
 	if !slices.Contains(r.Features, FeatureLiveAllow) {
 		return nil, invalid("%s is running an older wp that doesn't support live allow yet; on %s, run: %s", r.Name, r.Name, runnerAllowCommand(dir))
 	}
-	if err := s.write(ctx, actor, func(t *tx) error {
-		t.audit(AuditEntry{
-			Action:     "runner.allow",
-			Category:   AuditControl,
-			TargetType: "runner",
-			TargetID:   r.ID,
-			Target:     r.Name,
-			Detail:     "allowed " + dir + " on " + r.Name,
-		})
-		return nil
-	}); err != nil {
-		return nil, err
-	}
 	op := s.enqueueAllowOp(r.ID, dir)
 	defer s.removeAllowOp(op)
 	s.kickRunners()
@@ -103,13 +90,43 @@ func (s *Service) AllowRunnerDir(ctx context.Context, actor *Actor, runnerID int
 	select {
 	case errMsg := <-op.done:
 		if errMsg != "" {
+			s.auditAllow(ctx, actor, r, "tried to allow "+dir+" on "+r.Name+", which refused: "+errMsg)
 			return nil, invalid("%s couldn't allow %s: %s", r.Name, dir, errMsg)
 		}
-		return s.runnerByID(ctx, s.db.R, r.ID)
+		got, err := s.runnerByID(ctx, s.db.R, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !dirAllowed(dir, got.AllowedDirs) {
+			// The runner resolves symlinks and reports the real path.
+			s.auditAllow(ctx, actor, r, "allowed "+dir+" on "+r.Name+", which it recorded as a different path")
+			return nil, invalid("%s added %s, but %s isn't inside it (a symlink?); allow the real path on %s: %s", r.Name, strings.Join(got.AllowedDirs, ", "), dir, r.Name, runnerAllowCommand(dir))
+		}
+		s.auditAllow(ctx, actor, r, "allowed "+dir+" on "+r.Name)
+		return got, nil
 	case <-timer.C:
+		s.auditAllow(ctx, actor, r, "asked "+r.Name+" to allow "+dir+"; it didn't confirm in time")
 		return nil, invalid("%s didn't confirm allowing %s in time; on %s, run: %s", r.Name, dir, r.Name, runnerAllowCommand(dir))
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+}
+
+// auditAllow records how an owner's live allow went, after the runner
+// answered, so the history shows what happened and not only what was asked.
+func (s *Service) auditAllow(ctx context.Context, actor *Actor, r *Runner, detail string) {
+	if err := s.write(ctx, actor, func(t *tx) error {
+		t.audit(AuditEntry{
+			Action:     "runner.allow",
+			Category:   AuditControl,
+			TargetType: "runner",
+			TargetID:   r.ID,
+			Target:     r.Name,
+			Detail:     detail,
+		})
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "audit of a runner allow failed", "runner", r.ID, "err", err)
 	}
 }
 

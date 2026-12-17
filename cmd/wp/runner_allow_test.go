@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -41,6 +43,7 @@ func TestRunnerAllowAndDisallowPreservesExistingDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	unit := systemdUnit("/usr/local/bin/wp", runnerArgs(runnerOpts{Name: "chiron", Allow: []string{dirA, dirB}, MaxJobs: 2}), map[string]string{"PATH": "/usr/bin"}, "https://wp.example")
+	unit = strings.Replace(unit, "Restart=on-failure", "Environment=FOO=bar\nRestart=on-failure", 1)
 	if err := os.WriteFile(uPath, []byte(unit), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +63,7 @@ func TestRunnerAllowAndDisallowPreservesExistingDirs(t *testing.T) {
 	var out bytes.Buffer
 	c := &cli{dir: cfgDir, out: &out, err: &out, cfg: Config{Server: "https://wp.example"}}
 
-	// 1. Adding dirC preserves dirA and dirB, rewrites unit, runs daemon-reload + SIGHUP (never restart!).
+	// 1. Adding dirC preserves dirA and dirB, rewrites unit, runs daemon-reload (never a signal or restart).
 	if err := cmdRunnerAllow(c, []string{dirC}); err != nil {
 		t.Fatalf("cmdRunnerAllow: %v", err)
 	}
@@ -79,15 +82,19 @@ func TestRunnerAllowAndDisallowPreservesExistingDirs(t *testing.T) {
 		if strings.Contains(joined, "daemon-reload") {
 			sawReload = true
 		}
-		if strings.Contains(joined, "kill -s HUP") {
-			sawHUP = true
+		if strings.Contains(joined, "kill") {
+			sawHUP = true // no signal goes to the runner: an older one would die of it
 		}
 		if strings.Contains(joined, "restart") {
 			sawRestart = true
 		}
 	}
-	if !sawReload || !sawHUP || sawRestart {
+	if !sawReload || sawHUP || sawRestart {
 		t.Fatalf("unexpected systemctl calls (reload=%v hup=%v restart=%v): %v", sawReload, sawHUP, sawRestart, calls)
+	}
+
+	if !strings.Contains(string(rawUnit), "Environment=FOO=bar") || !strings.Contains(string(rawUnit), "Environment=PATH=/usr/bin") {
+		t.Errorf("unit lost its other lines:\n%s", rawUnit)
 	}
 
 	// 2. Refuses running from inside an agent shell.
@@ -112,6 +119,11 @@ func TestRunnerAllowAndDisallowPreservesExistingDirs(t *testing.T) {
 	if err := cmdRunnerDisallow(c, []string{dirB}); err != nil {
 		t.Fatalf("cmdRunnerDisallow: %v", err)
 	}
+	t.Setenv("WAYPOINT_SESSION", "s-123")
+	if err := cmdRunnerDisallow(c, []string{dirA}); err == nil || !strings.Contains(err.Error(), "agent shell") {
+		t.Fatalf("agent shell should be refused: %v", err)
+	}
+	t.Setenv("WAYPOINT_SESSION", "")
 	rawUnit, _ = os.ReadFile(uPath)
 	if strings.Contains(string(rawUnit), dirB) {
 		t.Errorf("unit still contains disallowed %s:\n%s", dirB, rawUnit)
@@ -199,5 +211,151 @@ func TestRunnerProcRunAllowOpsEnforcesHostInvariants(t *testing.T) {
 	defer mu.Unlock()
 	if len(regDirs) == 0 || !slices.Contains(regDirs[len(regDirs)-1], filepath.ToSlash(dirB)) {
 		t.Fatalf("expected re-register with %s, got %v", dirB, regDirs)
+	}
+}
+
+func TestRunnerAllowNeedsAnInstalledRunner(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("WAYPOINT_SESSION", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("CLAUDECODE", "")
+	var out bytes.Buffer
+	c := &cli{dir: t.TempDir(), out: &out, err: &out, cfg: Config{Server: "https://wp.example"}}
+	if err := cmdRunnerAllow(c, []string{t.TempDir()}); !errors.Is(err, errNoInstalledRunner) {
+		t.Fatalf("allow with no installed runner = %v", err)
+	}
+	if err := cmdRunnerDisallow(c, []string{t.TempDir()}); !errors.Is(err, errNoInstalledRunner) {
+		t.Fatalf("disallow with no installed runner = %v", err)
+	}
+	if c.loadState().Runner != nil {
+		t.Fatalf("a bare runner was saved: %+v", c.loadState().Runner)
+	}
+}
+
+func TestReloadAllowedFromStateAppliesOnlyChanges(t *testing.T) {
+	dirA, dirB, dirC := t.TempDir(), t.TempDir(), t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":1,"server_version":"v1"}`))
+	}))
+	defer srv.Close()
+	c := &cli{dir: t.TempDir(), out: &bytes.Buffer{}, err: &bytes.Buffer{}, cfg: Config{Server: srv.URL, Token: "tok"}}
+	p := &runnerProc{c: c, opts: runnerOpts{Name: "n", MaxJobs: 1}, allowed: []string{dirA}, clis: []runnerCLI{}, id: 1}
+	save := func(dirs ...string) {
+		t.Helper()
+		if err := c.updateState(func(s *State) { s.Runner = &runnerInstalled{MaxJobs: 1, Allow: dirs} }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+
+	// Nothing saved: the flags' directories stay.
+	p.reloadAllowedFromState(ctx)
+	if got := p.allowedDirs(); !slices.Equal(got, []string{dirA}) {
+		t.Fatalf("no saved settings changed the list: %v", got)
+	}
+	// Saved settings that differ from the flags at start change nothing...
+	save(dirC)
+	p.allowSeen = []string{dirC}
+	p.reloadAllowedFromState(ctx)
+	if got := p.allowedDirs(); !slices.Equal(got, []string{dirA}) {
+		t.Fatalf("unchanged saved list replaced the flags: %v", got)
+	}
+	// ...an added directory is added to the flags' ones...
+	save(dirC, dirB)
+	p.reloadAllowedFromState(ctx)
+	if got := p.allowedDirs(); !slices.Equal(got, []string{dirA, dirB}) {
+		t.Fatalf("after adding %s: %v", dirB, got)
+	}
+	// ...and a removed one is removed even when another saved one is gone.
+	if err := os.RemoveAll(dirC); err != nil {
+		t.Fatal(err)
+	}
+	save(dirB)
+	p.reloadAllowedFromState(ctx)
+	if got := p.allowedDirs(); !slices.Equal(got, []string{dirA, dirB}) {
+		t.Fatalf("after removing %s: %v", dirC, got)
+	}
+	save()
+	p.reloadAllowedFromState(ctx)
+	if got := p.allowedDirs(); !slices.Equal(got, []string{dirA}) {
+		t.Fatalf("after removing %s: %v", dirB, got)
+	}
+}
+
+func TestRestartArgsKeepLiveAllowChanges(t *testing.T) {
+	got := restartArgs([]string{"runner", "--allow", "/a", "-allow=/b", "--name", "n", "--allow=/c", "--", "x"}, []string{"/a", "/d"})
+	want := []string{"runner", "--name", "n", "--", "x", "--allow", "/a", "--allow", "/d"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("restartArgs = %q, want %q", got, want)
+	}
+}
+
+func TestRunAllowOpsSavesBeforeReportingDone(t *testing.T) {
+	dirA, dirB := t.TempDir(), t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":1,"server_version":"v1"}`))
+	}))
+	defer srv.Close()
+	c := &cli{dir: t.TempDir(), out: &bytes.Buffer{}, err: &bytes.Buffer{}, cfg: Config{Server: srv.URL, Token: "tok"}}
+	if err := c.updateState(func(s *State) { s.Runner = &runnerInstalled{MaxJobs: 1, Allow: []string{dirA}} }); err != nil {
+		t.Fatal(err)
+	}
+	p := &runnerProc{c: c, opts: runnerOpts{Name: "n", MaxJobs: 1}, allowed: []string{dirA}, clis: []runnerCLI{}, freed: make(chan struct{}, 1), id: 1}
+	p.runAllowOps(context.Background(), []core.RunnerAllowOp{{ID: 1, Dir: dirB}})
+	if got := c.loadState().Runner.Allow; !slices.Contains(got, dirB) || !slices.Contains(got, dirA) {
+		t.Fatalf("saved allow list = %v", got)
+	}
+	// A save that can't happen is an error, and the directory isn't added.
+	dirC := t.TempDir()
+	if err := os.WriteFile(filepath.Join(c.dir, "state.lock"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := stateLockWait
+	stateLockWait = 0
+	defer func() { stateLockWait = old }()
+	unlock, err := lockFileWithin(filepath.Join(c.dir, "state.lock"), time.Second)
+	if err != nil {
+		t.Skipf("can't hold the state lock here: %v", err)
+	}
+	p.runAllowOps(context.Background(), []core.RunnerAllowOp{{ID: 2, Dir: dirC}})
+	unlock()
+	done, _ := p.takeAllowDone()
+	if len(done) != 2 || done[0].Error != "" || done[1].Error == "" {
+		t.Fatalf("results = %+v", done)
+	}
+	if slices.Contains(p.allowedDirs(), dirC) {
+		t.Fatalf("a directory that couldn't be saved was allowed: %v", p.allowedDirs())
+	}
+}
+
+func TestPollKeepsAllowResultsTheServerRejects(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		bodies = append(bodies, b)
+		mu.Unlock()
+		if _, has := b["allow_done"]; has {
+			http.Error(w, `{"error":"unknown field allow_done"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"server_version":"v1"}`))
+	}))
+	defer srv.Close()
+	p := &runnerProc{
+		c:    &cli{dir: t.TempDir(), out: &bytes.Buffer{}, err: &bytes.Buffer{}, cfg: Config{Server: srv.URL, Token: "tok"}},
+		opts: runnerOpts{Name: "n", MaxJobs: 1}, clis: []runnerCLI{}, id: 1, jobs: map[int64]*activeJob{},
+		allowDone: []core.RunnerAllowResult{{ID: 7}},
+	}
+	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if done, _ := p.takeAllowDone(); len(done) != 1 || done[0].ID != 7 {
+		t.Fatalf("results after the server refused them = %+v", done)
 	}
 }
