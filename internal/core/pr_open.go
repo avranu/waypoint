@@ -70,6 +70,10 @@ type OpenPRInput struct {
 	// BodyInputs: Waypoint rendered Body from these, so a model may reword
 	// its Summary (WP-55); nil for a description the opener wrote.
 	BodyInputs *PRBodyInputs
+	// AllowDuplicate opts in to opening a second non-stacked pull request in
+	// the same repository for an issue that already has an open/draft PR
+	// (WP-2511).
+	AllowDuplicate bool
 }
 
 // OpenPRResult is the pull request, whether it was already open, and a
@@ -256,6 +260,17 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return &OpenPRResult{Existing: true}, nil
 		}
 		res.Existing = true
+		if !in.AllowDuplicate {
+			if cur, perr := s.prByID(ctx, s.db.R, existing); perr == nil {
+				candRefs := append([]string{in.Issue, in.For}, in.Also...)
+				effBase := cmp(strings.TrimSpace(in.Base), cur.BaseRef)
+				if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, existing, cur.HeadRef, effBase, candRefs, nil, true); derr != nil {
+					return nil, derr
+				} else if len(conflicts) > 0 {
+					return nil, formatDuplicateArmError(cur, conflicts)
+				}
+			}
+		}
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
 			return nil, err
 		}
@@ -307,6 +322,14 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if base == in.Head {
 			return nil, invalid("%s is the base branch; open the pull request from a feature branch", base)
+		}
+		if !in.AllowDuplicate {
+			candRefs := append([]string{in.Issue, in.For}, in.Also...)
+			if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, 0, in.Head, base, candRefs, nil, true); derr != nil {
+				return nil, derr
+			} else if len(conflicts) > 0 {
+				return nil, formatDuplicateOpenError(pick.Repo, conflicts)
+			}
 		}
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true

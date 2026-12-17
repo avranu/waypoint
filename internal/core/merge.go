@@ -549,6 +549,10 @@ type MergeInput struct {
 	Title        string
 	Message      string
 	WhenReady    bool // arm the pull request instead of merging now
+	// AllowDuplicate opts in to arming a pull request even when a linked issue
+	// already has another non-stacked, non-superseded open/draft pull request
+	// in the same repository (WP-2511).
+	AllowDuplicate bool
 	// Head, when set, is the only head to merge: if the pull request's
 	// head moved since (wp pr wait --merge waited on it), it isn't merged.
 	Head   string
@@ -736,7 +740,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		if in.Head != "" && !sameSHA(pr.HeadSHA, in.Head) {
 			return nil, invalid("its head is %s, not %s; not armed", short(pr.HeadSHA), short(in.Head))
 		}
-		return s.armMerge(ctx, actor, pr, in.Style)
+		return s.armMerge(ctx, actor, pr, in.Style, in.AllowDuplicate)
 	}
 	if actor.IsAgent() {
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
@@ -787,10 +791,21 @@ func (s *Service) DisarmMerge(ctx context.Context, actor *Actor, prID int64) err
 	})
 }
 
-func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, style string) (*MergeResult, error) {
+func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, style string, allowDuplicate bool) (*MergeResult, error) {
 	projectID, err := s.prAuthority(ctx, actor, pr, RoleEditor)
 	if err != nil {
 		return nil, err
+	}
+	if !allowDuplicate {
+		fctx, cancel := context.WithTimeout(forgePatient(ctx), stillOpenBudget)
+		conflicts, derr := s.duplicateConflictsForPR(ctx, fctx, pr, true)
+		cancel()
+		if derr != nil {
+			return nil, derr
+		}
+		if len(conflicts) > 0 {
+			return nil, formatDuplicateArmError(pr, conflicts)
+		}
 	}
 	err = s.write(ctx, actor, func(t *tx) error {
 		agent := actor.AgentName()

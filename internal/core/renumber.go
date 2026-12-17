@@ -70,10 +70,10 @@ func numberedPatterns(attrs string) (pats, dropped []string) {
 	return pats, dropped
 }
 
-// openPRsOn are the open and draft pull requests into a base.
+// openPRsOn are the open and draft non-superseded pull requests into a base.
 func (s *Service) openPRsOn(ctx context.Context, ref lineRef) ([]*PullRequest, error) {
 	// #nosec G202 -- a fixed column list; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.state IN ('open','draft') ORDER BY p.number`,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.state IN ('open','draft') AND p.superseded_at IS NULL ORDER BY p.number`,
 		ref.forge, ref.repo, ref.base)
 	if err != nil {
 		return nil, err
@@ -101,7 +101,7 @@ func (s *Service) renumberOnPR(ctx context.Context, e *Event) {
 	s.goBG(func() {
 		ctx := withoutLineLocks(ctx)
 		pr, err := s.prByID(ctx, s.db.R, id)
-		if err != nil || pr.BaseRef == "" || (pr.State != "open" && pr.State != "draft") {
+		if err != nil || pr.BaseRef == "" || (pr.State != "open" && pr.State != "draft") || pr.SupersededAt != nil {
 			return
 		}
 		ref := lineOf(pr)
@@ -124,7 +124,7 @@ func (s *Service) renumberOnPR(ctx context.Context, e *Event) {
 // runs the pass.
 func (s *Service) sweepRenumber(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.forge_id, p.repo, p.base_ref FROM pull_requests p
-		WHERE p.state IN ('open','draft') AND p.base_ref != '' AND EXISTS (SELECT 1 FROM project_repos r WHERE r.forge_id = p.forge_id AND r.repo = p.repo COLLATE NOCASE)
+		WHERE p.state IN ('open','draft') AND p.superseded_at IS NULL AND p.base_ref != '' AND EXISTS (SELECT 1 FROM project_repos r WHERE r.forge_id = p.forge_id AND r.repo = p.repo COLLATE NOCASE)
 		ORDER BY p.forge_id, p.repo, p.base_ref`)
 	if err != nil {
 		return
@@ -277,11 +277,115 @@ func (s *Service) renumberRun(ctx context.Context, rt *renumberTools, ref lineRe
 		// A plan that can't see a pull request's numbers may land on them.
 		return false, false
 	}
-	moves, stuck := numbering.Plan(baseFiles, in)
+	moves, stuck, dups := numbering.Plan(baseFiles, in)
 	if len(stuck) > 0 {
 		s.log.WarnContext(ctx, "renumber: files whose next number is wider than theirs were not renamed", "repo", ref.repo, "base", ref.base, "files", stuck)
 	}
+	s.reportRenumberDuplicates(ctx, ref, prs, byID, dups)
 	return s.renumberCarryAll(ctx, rt, byID, in, moves)
+}
+
+// reportRenumberDuplicates logs and records duplicate-suffix numbered file
+// clashes (WP-2512) without renumbering them, and clears stale clash records
+// for PRs in prs that no longer clash.
+func (s *Service) reportRenumberDuplicates(ctx context.Context, ref lineRef, prs []*PullRequest, byID map[int64]*PullRequest, dups []numbering.Duplicate) {
+	byPR := map[int64][]numbering.Duplicate{}
+	var dupPRIDs []int64
+	for _, d := range dups {
+		if byPR[d.PR] == nil {
+			dupPRIDs = append(dupPRIDs, d.PR)
+		}
+		byPR[d.PR] = append(byPR[d.PR], d)
+	}
+
+	// Clear any stale renumber_clash events on PRs in this pass that no longer
+	// have duplicate-suffix clashes. Read first so the normal no-clash case
+	// takes zero write transactions.
+	var clearIDs []int64
+	if len(prs) > 0 {
+		ids := make([]any, 0, len(prs))
+		for _, p := range prs {
+			if byPR[p.ID] == nil {
+				ids = append(ids, p.ID)
+			}
+		}
+		if len(ids) > 0 {
+			// #nosec G202 -- idList builds placeholder list; values are bound
+			if rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT pr_id FROM pr_events WHERE pr_id IN (`+idList(len(ids))+`) AND kind = 'renumber_clash' AND own = 1`, ids...); err == nil {
+				for rows.Next() {
+					var id int64
+					if rows.Scan(&id) == nil {
+						clearIDs = append(clearIDs, id)
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+	}
+	if len(clearIDs) > 0 {
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			for _, id := range clearIDs {
+				if _, err := t.ExecContext(ctx, `DELETE FROM pr_events WHERE pr_id = ? AND kind = 'renumber_clash' AND own = 1`, id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			s.log.WarnContext(ctx, "clear stale renumber duplicate-suffix clashes", "repo", ref.repo, "base", ref.base, "err", err)
+		}
+	}
+	if len(dupPRIDs) == 0 {
+		return
+	}
+
+	project, perr := s.attachedProject(ctx, s.db.R, ref.forge, ref.repo)
+	if perr != nil {
+		s.log.WarnContext(ctx, "renumber: read project for duplicate-suffix clash", "repo", ref.repo, "err", perr)
+	}
+	for _, id := range dupPRIDs {
+		pr := byID[id]
+		if pr == nil {
+			continue
+		}
+		ds := byPR[id]
+		var lines []string
+		var extParts []string
+		var firstBy int
+		for _, d := range ds {
+			switch d.Why {
+			case numbering.WhyPR:
+				if firstBy == 0 {
+					firstBy = d.By
+				}
+				lines = append(lines, fmt.Sprintf("%s duplicates #%d's %s", path.Base(d.File), d.By, path.Base(d.Existing)))
+				extParts = append(extParts, fmt.Sprintf("%s:#%d", d.File, d.By))
+			default:
+				lines = append(lines, fmt.Sprintf("%s duplicates %s already on %s", path.Base(d.File), path.Base(d.Existing), cmp(ref.base, "base")))
+				extParts = append(extParts, d.File+":base")
+			}
+		}
+		body := strings.Join(lines, "; ")
+		s.log.WarnContext(ctx, "renumber: skipped identically-suffixed numbered files (possible duplicate PR)",
+			"repo", ref.repo, "base", ref.base, "number", pr.Number, "clashes", body)
+		note := "skipped renumbering duplicate-suffix file(s): " + body
+		if firstBy > 0 {
+			note += fmt.Sprintf(" (possible duplicate PR; check or run `wp pr supersede %d --by %d`)", pr.Number, firstBy)
+		}
+		if pr.ArmedAt != nil {
+			s.armNote(ctx, pr.ID, note)
+		}
+		extID := fmt.Sprintf("renumber_clash:%s:%s", pr.HeadSHA, strings.Join(extParts, ","))
+		row := prEventRow{kind: "renumber_clash", actor: "Waypoint", bot: true, own: true, sha: pr.HeadSHA, body: body, extID: extID, at: s.nowMS()}
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			// Replace any prior head's or older set's clash row on this PR so only the current clash stands.
+			if _, err := t.ExecContext(ctx, `DELETE FROM pr_events WHERE pr_id = ? AND kind = 'renumber_clash' AND own = 1 AND ext_id != ?`, pr.ID, extID); err != nil {
+				return err
+			}
+			return s.savePREvents(ctx, t, pr, []prEventRow{row}, project, false)
+		}); err != nil {
+			s.log.WarnContext(ctx, "record a renumber duplicate-suffix clash", "pr", pr.ID, "err", err)
+		}
+	}
 }
 
 // renumberBase lists the numbered files on the base at tip.

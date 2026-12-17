@@ -404,16 +404,16 @@ func TestRenumberFailureOnArmedPullRequest(t *testing.T) {
 // as mentioning the other: each path is committed once.
 func TestRenumberTwoFilesWithAlikeNames(t *testing.T) {
 	se := renumberEnv(t, "me/app")
-	a, ab := rnDir+"0002_a.sql", rnDir+"0002_a_b.sql"
+	p, pq := rnDir+"0002_p.sql", rnDir+"0002_p_q.sql"
 	se.sg.mu.Lock()
-	se.sg.diffs[rnHead] = addDiff(a, ab) +
-		"diff --git a/" + rnTest + " b/" + rnTest + "\n--- a/" + rnTest + "\n+++ b/" + rnTest + "\n@@ -1 +1,2 @@\n x\n+0002_a 0002_a_b\n" +
-		"diff --git a/docs/x.md b/docs/x.md\n--- a/docs/x.md\n+++ b/docs/x.md\n@@ -1 +1,2 @@\n x\n+see 0002_a_b.sql and 0002_a_b_c\n"
+	se.sg.diffs[rnHead] = addDiff(p, pq) +
+		"diff --git a/" + rnTest + " b/" + rnTest + "\n--- a/" + rnTest + "\n+++ b/" + rnTest + "\n@@ -1 +1,2 @@\n x\n+0002_p 0002_p_q\n" +
+		"diff --git a/docs/x.md b/docs/x.md\n--- a/docs/x.md\n+++ b/docs/x.md\n@@ -1 +1,2 @@\n x\n+see 0002_p_q.sql and 0002_p_q_r\n"
 	se.sg.mu.Unlock()
-	se.sg.fileAt[rnHead+":"+a] = "-- see 0002_a_b\nA;\n"
-	se.sg.fileAt[rnHead+":"+ab] = "AB;\n"
-	se.sg.fileAt[rnHead+":"+rnTest] = "x\n0002_a 0002_a_b\n"
-	se.sg.fileAt[rnHead+":docs/x.md"] = "x\nsee 0002_a_b.sql and 0002_a_b_c\n"
+	se.sg.fileAt[rnHead+":"+p] = "-- see 0002_p_q\nP;\n"
+	se.sg.fileAt[rnHead+":"+pq] = "PQ;\n"
+	se.sg.fileAt[rnHead+":"+rnTest] = "x\n0002_p 0002_p_q\n"
+	se.sg.fileAt[rnHead+":docs/x.md"] = "x\nsee 0002_p_q.sql and 0002_p_q_r\n"
 	se.renumber()
 	if len(se.sg.union.commits) != 1 {
 		t.Fatalf("calls = %q", se.sg.union.log)
@@ -428,13 +428,13 @@ func TestRenumberTwoFilesWithAlikeNames(t *testing.T) {
 		}
 	}
 	h := se.sg.union.head
-	if got := h[rnTest]; got != "x\n0003_a 0004_a_b\n" {
+	if got := h[rnTest]; got != "x\n0003_p 0004_p_q\n" {
 		t.Errorf("test file = %q", got)
 	}
-	if got := h["docs/x.md"]; got != "x\nsee 0004_a_b.sql and 0002_a_b_c\n" {
+	if got := h["docs/x.md"]; got != "x\nsee 0004_p_q.sql and 0002_p_q_r\n" {
 		t.Errorf("docs = %q", got)
 	}
-	if got := h[rnDir+"0003_a.sql"]; got != "-- see 0004_a_b\nA;\n" {
+	if got := h[rnDir+"0003_p.sql"]; got != "-- see 0004_p_q\nP;\n" {
 		t.Errorf("moved file = %q", got)
 	}
 }
@@ -491,5 +491,135 @@ func TestRenumberCommitIsInFlightWhilePushed(t *testing.T) {
 	}
 	if !se.s.isRenumberCommit(se.ctx, prID, "c0ffee") {
 		t.Error("renumber commit not recorded")
+	}
+}
+
+// WP-2512: two open PRs adding the same migration suffix must NOT be
+// auto-renumbered; instead a duplicate-suffix clash is recorded and surfaced
+// via armedNote and ci doctor, while a third PR with a distinct suffix at the
+// same number still renumbers normally.
+func TestRenumberSkipsIdenticalSuffixAcrossOpenPRs(t *testing.T) {
+	se := renumberEnv(t, "me/app")
+	dup := rnDir + "0003_periodic_reviews.sql"
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(dup)
+	se.sg.mu.Unlock()
+	se.sg.fileAt[rnHead+":"+dup] = "CREATE TABLE pr (id INTEGER);\n"
+	se.sg.union.head = map[string]string{dup: "CREATE TABLE pr (id INTEGER);\n"}
+
+	// Second PR #6 adds the exact same suffix 0003_periodic_reviews.sql.
+	se.rnSecond(dup)
+	se.arm(6)
+	se.renumber()
+
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("expected no renumber commit for identical suffix, got %q", se.sg.union.log)
+	}
+	if note := se.pr(6).armedNote; !strings.Contains(note, "0003_periodic_reviews.sql") || !strings.Contains(note, "#5") || !strings.Contains(note, "wp pr supersede 6 --by 5") {
+		t.Errorf("PR #6 armedNote = %q", note)
+	}
+	// ci doctor surfaces the duplicate-suffix clash deterministically from DB.
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Kind != "renumber_duplicate_suffix" || findings[0].PR != 6 || findings[0].Level != "problem" || !strings.Contains(findings[0].Next, "wp pr supersede 6 --by 5") {
+		t.Fatalf("doctorRenumberClashes = %+v", findings)
+	}
+
+	// A third PR #7 adding a distinct suffix at the same number 0003_other.sql
+	// must still renumber to 0004_other.sql.
+	distinct := rnDir + "0003_other_feature.sql"
+	pr7 := testPR
+	pr7.Number, pr7.HeadRef, pr7.HeadSHA, pr7.HeadRepo, pr7.Title, pr7.BaseRef = 7, "distinct-branch", "7777777dddd", "me/app", "Distinct", "main"
+	se.sg.tipErr = errors.New("not yet")
+	se.pullHook("opened", pr7)
+	se.s.Wait()
+	se.sg.tipErr = nil
+	se.sg.mu.Lock()
+	se.sg.diffs["7777777dddd"] = addDiff(distinct)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = '' WHERE number = 7`); err != nil {
+		t.Fatal(err)
+	}
+	se.sg.tips["distinct-branch"] = "7777777dddd"
+	se.sg.fileAt["7777777dddd:"+distinct] = "CREATE TABLE other (id INTEGER);\n"
+	se.sg.union.head[distinct] = "CREATE TABLE other (id INTEGER);\n"
+	renumberSeen.Delete(se.s.lineRunKey(rnRef(se)))
+
+	se.renumber()
+	if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0003_other_feature.sql to 0004_other_feature.sql") {
+		t.Fatalf("expected PR #7 distinct suffix to renumber to 0004_other_feature.sql, got %q", se.sg.union.log)
+	}
+}
+
+// WP-2512: a PR adding a numbered file whose suffix already exists on the base
+// branch is not auto-renumbered and is reported as a duplicate-suffix clash.
+func TestRenumberSkipsIdenticalSuffixAgainstBase(t *testing.T) {
+	se := renumberEnv(t, "me/app")
+	// Base has 0001_a.sql and 0002_b.sql; PR #5 adds 0003_b.sql (same suffix as base).
+	dupBase := rnDir + "0003_b.sql"
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(dupBase)
+	se.sg.mu.Unlock()
+	se.sg.fileAt[rnHead+":"+dupBase] = "CREATE TABLE b (id INTEGER);\n"
+	se.sg.union.head = map[string]string{dupBase: "CREATE TABLE b (id INTEGER);\n"}
+
+	se.renumber()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("expected no renumber commit against base suffix clash, got %q", se.sg.union.log)
+	}
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Kind != "renumber_duplicate_suffix" || findings[0].PR != 5 || !strings.Contains(findings[0].Detail, "main") {
+		t.Fatalf("doctorRenumberClashes = %+v", findings)
+	}
+}
+
+// WP-2512: superseded PRs (even when kept open on the forge) are excluded from
+// renumbering passes so they neither get renumbered nor force/clash with active PRs.
+func TestRenumberExcludesSupersededPRs(t *testing.T) {
+	se := renumberEnv(t, "me/app")
+	dup := rnDir + "0003_periodic_reviews.sql"
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(dup)
+	se.sg.mu.Unlock()
+	se.sg.fileAt[rnHead+":"+dup] = "CREATE TABLE pr (id INTEGER);\n"
+	se.sg.union.head = map[string]string{dup: "CREATE TABLE pr (id INTEGER);\n"}
+
+	// Mark PR #5 as superseded (kept open) so PR #6 can use 0003 cleanly.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET superseded_at = ? WHERE number = 5`, se.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	se.rnSecond(rnDir + "0003_other_work.sql")
+	se.sg.union.head[rnDir+"0003_other_work.sql"] = "CREATE TABLE x (id INTEGER);\n"
+	renumberSeen.Delete(se.s.lineRunKey(rnRef(se)))
+
+	se.renumber()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("superseded PR #5 should not force PR #6 to renumber; got %q", se.sg.union.log)
+	}
+
+	// Even with the exact same suffix as superseded PR #5, active PR #6 has no clash.
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHd6] = addDiff(dup)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = '' WHERE number = 6`); err != nil {
+		t.Fatal(err)
+	}
+	se.sg.fileAt[rnHd6+":"+dup] = "CREATE TABLE pr (id INTEGER);\n"
+	renumberSeen.Delete(se.s.lineRunKey(rnRef(se)))
+	se.renumber()
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("superseded PR #5 should not cause clash findings: %+v", findings)
 	}
 }
