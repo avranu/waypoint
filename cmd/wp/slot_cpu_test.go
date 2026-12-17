@@ -442,13 +442,22 @@ func TestSlotLsShowsTheBoundOfARunningHoldAndUnboundRuns(t *testing.T) {
 	t.Setenv(slotCPUEnv, "200")
 	c, _, _ := sqCLI()
 	started := make(chan struct{})
-	stop := filepath.Join(t.TempDir(), "stop")
+	stopDir := t.TempDir()
+	stop := filepath.Join(stopDir, "stop")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		var out, errb bytes.Buffer
-		_, _ = c.runInSlotThen("tests", 2, []string{"sh", "-c", "while [ ! -e " + stop + " ]; do sleep 0.05; done"}, &out, &errb, func() { close(started) }, nil)
+		_, _ = c.runInSlotThen("tests", 2, []string{"sh", "-c", "while [ -d " + stopDir + " ] && [ ! -e " + stop + " ]; do sleep 0.05; done"}, &out, &errb, func() { close(started) }, nil)
 	}()
+	t.Cleanup(func() {
+		_ = os.WriteFile(stop, nil, 0o600)
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Errorf("slot child did not stop during cleanup")
+		}
+	})
 	<-started
 	ctxLs, ls, _ := sqCLI()
 	var got string
@@ -535,8 +544,16 @@ func TestSlotLsShowsTheBoundOfARunThatDiffersFromTheOneDecidedWhileItRuns(t *tes
 			go func() {
 				defer close(done)
 				var out, errb bytes.Buffer
-				_, _ = cl.runInSlotThen("tests", 2, []string{"sh", "-c", "touch " + running + "; while [ ! -e " + stop + " ]; do sleep 0.05; done"}, &out, &errb, nil, nil)
+				_, _ = cl.runInSlotThen("tests", 2, []string{"sh", "-c", "touch " + running + "; while [ -d " + dir + " ] && [ ! -e " + stop + " ]; do sleep 0.05; done"}, &out, &errb, nil, nil)
 			}()
+			t.Cleanup(func() {
+				_ = os.WriteFile(stop, nil, 0o600)
+				select {
+				case <-done:
+				case <-time.After(15 * time.Second):
+					t.Errorf("slot child did not stop during cleanup")
+				}
+			})
 			for i := 0; i < 200; i++ {
 				if _, err := os.Stat(running); err == nil {
 					break
