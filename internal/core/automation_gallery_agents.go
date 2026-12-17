@@ -8,8 +8,9 @@ func init() {
 	AutomationTemplates = append(AutomationTemplates, agentTemplates...)
 }
 
-// museSpark is the free model the cards start with.
-var museSpark = []any{map[string]any{"cli": "opencode", "model": "opencode/muse-spark-1.3-contributor-free"}}
+// galleryOpenLLMsFree is the OpenLLMs-routed free model the cards start with,
+// avoiding direct OpenCode Zen calls.
+var galleryOpenLLMsFree = []any{map[string]any{"cli": "opencode", "model": "openllms/free"}}
 
 const weeklyReviewPrompt = `Review this repository's code as a careful senior engineer would, and make a small number of real improvements.
 
@@ -21,16 +22,16 @@ const weeklyReviewPrompt = `Review this repository's code as a careful senior en
 var agentTemplates = []AutomationTemplate{
 	{
 		Name: "Weekly code review into a PR",
-		Description: "Every Tuesday at 12:00 a coding agent (opencode with Muse Spark 1.3, free) reviews the repository and commits suggested changes on a new branch. The rule opens a pull request, " +
-			"fixes failing CI (up to 3 tries), waits for the review bots to have no open findings, merges it when everything is clean, and tells you. Runs on your runner: it needs one online with opencode signed in.",
+		Description: "Every Tuesday at 12:00 a coding agent (opencode routed through OpenLLMs free) reviews the repository and commits suggested changes on a new branch. The rule opens a pull request, " +
+			"fixes failing CI (up to 3 tries), waits for the review bots to have no open findings, merges it when everything is clean, and tells you. Runs on your runner: it needs one online with opencode and OpenLLMs configured.",
 		Rule: Rule{Trigger: Trigger{Event: "schedule", Every: "week", Weekday: 2, At: "12:00"}, Concurrency: "skip", Actions: []Action{
-			{Type: "agent_task", ID: "review", Extra: map[string]any{"agents": museSpark, "permission": AgentEdit, "branch": "review/{{.Date}}", "push": true,
+			{Type: "agent_task", ID: "review", Extra: map[string]any{"agents": galleryOpenLLMsFree, "permission": AgentEdit, "branch": "review/{{.Date}}", "push": true,
 				"commit_message": "Suggested changes from the weekly code review", "prompt": weeklyReviewPrompt, "timeout": "45m"}},
 			{Type: "open_pr", ID: "pr", OnlyIf: "{{if .Steps.review.Commits}}true{{end}}", Extra: map[string]any{
 				"head": "{{.Steps.review.Branch}}", "title": "Weekly code review {{.Date}}", "body": "{{.Steps.review.Answer}}"}},
 			{Type: "repeat", ID: "babysit", OnlyIf: "{{if .Steps.pr.Number}}true{{end}}", Extra: map[string]any{"max": 3, "until": "{{.Steps.ci.Passed}}"}, Steps: []Action{
 				{Type: "wait_for", ID: "ci", Extra: map[string]any{"what": waitCI, "timeout": "2h", "on_timeout": "continue"}},
-				{Type: "fix_ci", ID: "fix", OnlyIf: "{{not .Steps.ci.Passed}}", Extra: map[string]any{"agents": museSpark}},
+				{Type: "fix_ci", ID: "fix", OnlyIf: "{{not .Steps.ci.Passed}}", Extra: map[string]any{"agents": galleryOpenLLMsFree}},
 			}},
 			{Type: "wait_for", ID: "gate", OnlyIf: "{{.Steps.ci.Passed}}", Extra: map[string]any{"what": waitGate, "timeout": "6h", "on_timeout": "continue"}},
 			{Type: "merge_pr", ID: "merge", OnlyIf: "{{.Steps.ci.Passed}}", Extra: map[string]any{"when_ready": true, "style": MergeSquash, "delete_branch": true, "timeout": "6h", "on_timeout": "continue"}},
@@ -91,11 +92,11 @@ var agentTemplates = []AutomationTemplate{
 	{
 		Name: "Fix failing CI on members' pull requests", Off: true,
 		Description: "When CI fails on a pull request written by a member of this project (editor or owner, from a branch of the repository itself, never a fork), a coding agent reads the failed logs, fixes the code and pushes to the branch, up to 3 tries. " +
-			"It never changes CI configuration, lockfiles or secrets, and you are told if it gives up. Runs on your runner (opencode with Muse Spark 1.3 by default). Added switched off.",
+			"It never changes CI configuration, lockfiles or secrets, and you are told if it gives up. Runs on your runner (opencode routed through OpenLLMs free by default). Added switched off.",
 		Rule: Rule{Trigger: Trigger{Event: "pr_ci_failed"}, Actions: []Action{
 			{Type: "pr_label", ID: "claim", OnlyIf: `{{not (contains "ci-fixing" (join "," .PR.Labels))}}`, Extra: map[string]any{"add": []any{"ci-fixing"}}},
 			{Type: "repeat", ID: "fixes", OnlyIf: "{{.Steps.claim.OK}}", Extra: map[string]any{"max": 3, "until": "{{.Steps.ci.Passed}}"}, Steps: []Action{
-				{Type: "fix_ci", ID: "fix", Extra: map[string]any{"agents": museSpark}},
+				{Type: "fix_ci", ID: "fix", Extra: map[string]any{"agents": galleryOpenLLMsFree}},
 				{Type: "wait_for", ID: "ci", Extra: map[string]any{"what": waitCI, "timeout": "2h", "on_timeout": "continue"}},
 			}},
 			{Type: "pr_label", ID: "release", OnlyIf: "{{.Steps.ci.Passed}}", Extra: map[string]any{"remove": []any{"ci-fixing"}}},
@@ -106,11 +107,11 @@ var agentTemplates = []AutomationTemplate{
 	{
 		Name: "Fix failing CI on agents' PRs",
 		Description: "When CI fails on a pull request an agent wrote, a coding agent reads the failed logs, fixes the code and pushes to the branch, up to 3 tries. It never changes CI configuration, lockfiles or secrets, " +
-			"and you are told if it gives up. Runs on your runner (opencode with Muse Spark 1.3 by default).",
+			"and you are told if it gives up. Runs on your runner (opencode routed through OpenLLMs free by default).",
 		Rule: Rule{Trigger: Trigger{Event: "pr_ci_failed"}, Actions: []Action{
 			{Type: "pr_label", ID: "claim", OnlyIf: `{{and .PR.Agent (not (contains "ci-fixing" (join "," .PR.Labels)))}}`, Extra: map[string]any{"add": []any{"ci-fixing"}}},
 			{Type: "repeat", ID: "fixes", OnlyIf: "{{.Steps.claim.OK}}", Extra: map[string]any{"max": 3, "until": "{{.Steps.ci.Passed}}"}, Steps: []Action{
-				{Type: "fix_ci", ID: "fix", Extra: map[string]any{"agents": museSpark}},
+				{Type: "fix_ci", ID: "fix", Extra: map[string]any{"agents": galleryOpenLLMsFree}},
 				{Type: "wait_for", ID: "ci", Extra: map[string]any{"what": waitCI, "timeout": "2h", "on_timeout": "continue"}},
 			}},
 			{Type: "pr_label", ID: "release", OnlyIf: "{{.Steps.ci.Passed}}", Extra: map[string]any{"remove": []any{"ci-fixing"}}},
