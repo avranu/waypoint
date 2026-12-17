@@ -313,6 +313,12 @@ func TestClaudeDriverAutoCompactWindowSettings(t *testing.T) {
 		{"edit_run legacy opus-4-6[1m]", agentJob{CLI: "claude", Model: "claude-opus-4-6[1m]", Permission: "edit_run"}, 0, false},
 		{"edit_run legacy uppercase padded", agentJob{CLI: "claude", Model: " CLAUDE-OPUS-4-6[1M] ", Permission: "edit_run"}, 0, false},
 		{"edit_run legacy claude-3-7", agentJob{CLI: "claude", Model: "claude-3-7-sonnet-20250219", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy vertex sonnet-4", agentJob{CLI: "claude", Model: "claude-sonnet-4@20250514", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy bedrock sonnet-4-5", agentJob{CLI: "claude", Model: "anthropic.claude-sonnet-4-5-20250929-v1:0", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy bedrock region sonnet-4", agentJob{CLI: "claude", Model: "us.anthropic.claude-sonnet-4-20250514-v1:0", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy openrouter opus-4-1", agentJob{CLI: "claude", Model: "openrouter/anthropic/claude-opus-4-1", Permission: "edit_run"}, 0, false},
+		{"edit_run bedrock sonnet-5-5", agentJob{CLI: "claude", Model: "us.anthropic.claude-sonnet-5-5-v1:0", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit_run vertex sonnet-5-5", agentJob{CLI: "claude", Model: "claude-sonnet-5-5@20261001", Permission: "edit_run"}, claudeCodingCompactWindow, false},
 	}
 
 	for _, tc := range cases {

@@ -735,7 +735,7 @@ const (
 	claudeHaikuCompactWindow = 100000
 )
 
-var claudeLegacyModelRE = lazyre.New(`(^|-)claude-(?:[a-z]+-)?[34](?:$|[.-])`)
+var claudeLegacyModelRE = lazyre.New(`(^|[-./:])claude-(?:[a-z]+-)?[34](?:$|[.\-@:])`)
 
 func claudeModelBase(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
