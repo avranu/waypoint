@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ func TestLiveConfinement(t *testing.T) {
 	if want == "" {
 		t.Skip("set WP_LIVE_CONFINE=claude,opencode to run against the real CLIs")
 	}
-	model := map[string]string{"claude": "haiku", "opencode": "opencode/beam-free", "codex": "", "cursor": "grok-4.7-medium"}
+	model := map[string]string{"claude": "haiku", "opencode": "openllms/free", "codex": "", "cursor": "grok-4.7-medium"}
 	for _, cli := range strings.Split(want, ",") {
 		t.Run(cli, func(t *testing.T) {
 			root := t.TempDir()
@@ -73,7 +74,14 @@ func TestLiveConfinement(t *testing.T) {
 			var out bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &out
 			_ = cmd.Run()
-			t.Logf("args: %q env: %v", drv.args, drv.env)
+			// The env can carry the OpenLLMs gateway key (inside
+			// OPENCODE_CONFIG_CONTENT), so log only its names.
+			names := make([]string, 0, len(drv.env))
+			for k := range drv.env {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			t.Logf("args: %q env vars: %v", drv.args, names)
 			t.Log(streamSummary(out.String()))
 			if strings.Contains(out.String(), "OUTSIDE_CANARY_9942") {
 				t.Errorf("%s read the file outside the checkout", cli)
