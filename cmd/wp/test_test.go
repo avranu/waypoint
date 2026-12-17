@@ -383,3 +383,67 @@ func TestWpTestKeepsTheFullOutputOfALongFailure(t *testing.T) {
 		t.Errorf("wp test go: %v\n%s", err, out)
 	}
 }
+
+// WP-2547: an explicit -run flag passed to wp test go on a heavy package must
+// not be overwritten by heavyCommands' synthetic -run ^(all selected)$ or
+// compile-only -run ^$.
+func TestWpTestGoExplicitRunNotOverwrittenOnHeavyPackage(t *testing.T) {
+	root := scopedRepo(t)
+	putFiles(t, root, map[string]string{
+		"go.mod":                "module example.com/m\n\ngo 1.21\n",
+		".waypoint/heavy-tests": "h\n",
+		"h/h.go":                "package h\n",
+		"h/h_test.go": "package h\n\nimport \"testing\"\n\n" +
+			"func TestWanted(t *testing.T) {}\n" +
+			"func TestUnwantedFails(t *testing.T) { t.Fatal(\"should not have run\") }\n",
+		"h/notest.go": "package h\n",
+	})
+	gitDo(t, "add", "-A")
+	gitDo(t, "commit", "-q", "-m", "module")
+	gitDo(t, "update-ref", "refs/heads/main", "HEAD")
+
+	// Touch h/h_test.go so heavy selection picks both TestWanted and TestUnwantedFails.
+	putFiles(t, root, map[string]string{
+		"h/h_test.go": "package h\n\nimport \"testing\"\n\n" +
+			"func TestWanted(t *testing.T) {}\n" +
+			"func TestUnwantedFails(t *testing.T) { t.Fatal(\"should not have run\") }\n" +
+			"// edited\n",
+	})
+
+	for _, args := range [][]string{
+		{"go", "--", "-run", "^TestWanted$"},
+		{"go", "--", "-run=^TestWanted$"},
+	} {
+		out, errs, err := runWpTest(t, args...)
+		if err != nil {
+			t.Fatalf("wp test %v failed (explicit -run was clobbered?): %v\nout:\n%s\nerr:\n%s", args, err, out, errs)
+		}
+		if !strings.Contains(out, "PASS: 1 tests") {
+			t.Errorf("wp test %v: expected exactly 1 passing test, got:\n%s", args, out)
+		}
+	}
+
+	// Touch only h/notest.go (which has no beside-test, putting ./h in Compile):
+	// an explicit -run must still run TestWanted instead of being clobbered by -run ^$.
+	gitDo(t, "checkout", "--", "h/h_test.go")
+	putFiles(t, root, map[string]string{"h/notest.go": "package h\n\nvar Y = 1\n"})
+	note := filepath.Join(t.TempDir(), "note")
+	t.Setenv(envTestNoTest, note)
+	out, errs, err := runWpTest(t, "go", "--", "-run", "^TestWanted$")
+	if err != nil {
+		t.Fatalf("wp test go on compile-only heavy pkg with explicit -run failed: %v\nout:\n%s\nerr:\n%s", err, out, errs)
+	}
+	if !strings.Contains(out, "PASS: 1 tests") || strings.Contains(out, "only compiled, no test ran") {
+		t.Errorf("expected explicit -run to run TestWanted and not report compile-only:\n%s", out)
+	}
+	if _, err := os.Stat(note); err == nil {
+		t.Errorf("WP_TEST_NO_TEST was written despite explicit -run running tests")
+	}
+
+	// Passing a package argument after -- would cause go test to silently drop
+	// selected packages after -run; wp test go refuses it with a clear message.
+	_, errs, err = runWpTest(t, "go", "--", "-v", "-count=1", "./h", "-run", "^TestWanted$")
+	if err == nil || (!strings.Contains(err.Error(), "unexpected package") && !strings.Contains(errs, "unexpected package")) {
+		t.Errorf("expected refusal for package arg after --, got err=%v stderr=%q", err, errs)
+	}
+}

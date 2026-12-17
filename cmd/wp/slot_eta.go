@@ -709,10 +709,10 @@ func readLiveWaiterFile(p, wName string, pid int, retry bool) (slotWaiter, bool)
 // slotWaiterStale is how long another process's waiter file may go without a
 // refresh before it blocks nobody: a waiter that is alive but not polling
 // (stopped with Ctrl-Z, hung) must not hold up the ones behind it. A waiter
-// refreshes its file on every poll of its wait loop (slotPoll, 100ms), so this
-// is 100 polls: this machine runs at several times its core count, where a
-// live waiter can miss seconds, and losing its place costs it a long wait,
-// while a stopped one being passed 10 seconds late costs nearly nothing.
+// refreshes its file on every poll of its wait loop (backing off from slotPoll
+// up to slotPollCeiling(), 2s; WP-2548), leaving ~8s of scheduling slack on
+// loaded machines while a stopped waiter being passed 10 seconds late costs
+// nearly nothing.
 const slotWaiterStale = 10 * time.Second
 
 // slotTouchWaiter refreshes this process's waiter file of name: its poll is

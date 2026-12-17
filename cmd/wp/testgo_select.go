@@ -485,9 +485,18 @@ func isTestName(name, prefix string) bool {
 // commands are the go test commands for the selection, with flags after
 // -count=1: at most one for the whole packages and one for the heavy ones
 // (split by package when one -run argument would be too long), and one that
-// only compiles the heavy packages with no test selected.
+// only compiles the heavy packages with no test selected. When flags already
+// include an explicit -run filter, no synthetic -run is appended (WP-2547) and
+// every selected package runs once with the caller's filter intact.
 func (s goSelection) commands(flags []string) [][]string {
 	base := append([]string{"go", "test", "-count=1"}, flags...)
+	if hasRunFlag(flags) {
+		pkgs := s.allPackages()
+		if len(pkgs) == 0 {
+			return nil
+		}
+		return [][]string{slices.Concat(base, pkgs)}
+	}
 	var out [][]string
 	if len(s.Whole) > 0 {
 		out = append(out, slices.Concat(base, s.Whole))
@@ -497,6 +506,75 @@ func (s goSelection) commands(flags []string) [][]string {
 		out = append(out, slices.Concat(base, []string{"-run", "^$"}, s.Compile))
 	}
 	return out
+}
+
+// allPackages returns every package in s (Whole, Heavy, and Compile), sorted
+// and deduplicated, without requiring s.Packages to be populated.
+func (s goSelection) allPackages() []string {
+	var pkgs []string
+	pkgs = append(pkgs, s.Whole...)
+	for _, h := range s.Heavy {
+		pkgs = append(pkgs, h.Pkg)
+	}
+	pkgs = append(pkgs, s.Compile...)
+	slices.Sort(pkgs)
+	return slices.Compact(pkgs)
+}
+
+// hasRunFlag reports whether flags already specify a go test -run filter
+// (-run, --run, -test.run, --test.run, with or without =value), skipping
+// values of preceding value-taking flags and stopping at -args / --.
+func hasRunFlag(flags []string) bool {
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
+		if arg == "-args" || arg == "--args" || arg == "--" {
+			return false
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			continue
+		}
+		s := strings.TrimPrefix(arg[1:], "-")
+		name, _, hasValue := strings.Cut(s, "=")
+		baseName := strings.TrimPrefix(name, "test.")
+		if baseName == "run" {
+			return true
+		}
+		if !hasValue && goTestValueFlags[baseName] {
+			i++
+		}
+	}
+	return false
+}
+
+// unexpectedGoTestPkg returns the first positional (package) argument in flags
+// before -args / -- when all preceding flags are known go test flags. An
+// unknown flag without '=' stops scanning so a custom test-binary flag value
+// is never misread as a package argument.
+func unexpectedGoTestPkg(flags []string) string {
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
+		if arg == "-args" || arg == "--args" || arg == "--" {
+			return ""
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			return arg
+		}
+		s := strings.TrimPrefix(arg[1:], "-")
+		name, _, hasValue := strings.Cut(s, "=")
+		baseName := strings.TrimPrefix(name, "test.")
+		switch {
+		case goTestValueFlags[baseName]:
+			if !hasValue {
+				i++
+			}
+		case goTestBoolFlags[baseName]:
+		default:
+			if !hasValue {
+				return ""
+			}
+		}
+	}
+	return ""
 }
 
 // heavyCommands adds the commands of the heavy packages' selected tests.
