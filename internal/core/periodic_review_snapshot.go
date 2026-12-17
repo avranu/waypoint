@@ -1133,6 +1133,7 @@ func (s *Service) collectReviewsSnapshot(
 	recordErr("reviews.code_audits", err)
 
 	// CodeRabbit health & relative quota fairness (no fixed per-PR fire cap).
+	const codeRabbitAuthorSQL = `(lower(rc.author) IN ('coderabbitai', 'coderabbitai[bot]') OR lower(rc.relay_author) IN ('coderabbitai', 'coderabbitai[bot]'))`
 	var hasCodeRabbit int
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT CASE WHEN EXISTS (
@@ -1141,8 +1142,7 @@ func (s *Service) collectReviewsSnapshot(
 			JOIN pull_requests p ON p.id = rc.pr_id
 			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 			WHERE pr.project_id = ?
-				AND (lower(rc.author) IN ('coderabbitai', 'coderabbitai[bot]')
-					OR lower(rc.relay_author) IN ('coderabbitai', 'coderabbitai[bot]'))
+				AND `+codeRabbitAuthorSQL+`
 		) OR EXISTS (
 			SELECT 1
 			FROM coderabbit_deferred cd
@@ -1170,8 +1170,7 @@ func (s *Service) collectReviewsSnapshot(
 				coalesce(sum(CASE WHEN EXISTS (
 					SELECT 1 FROM review_comments rc
 					WHERE rc.pr_id = p.id
-						AND (lower(rc.author) IN ('coderabbitai', 'coderabbitai[bot]')
-							OR lower(rc.relay_author) IN ('coderabbitai', 'coderabbitai[bot]'))
+						AND `+codeRabbitAuthorSQL+`
 				) THEN 1 ELSE 0 END), 0)
 			FROM pull_requests p
 			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
@@ -1222,26 +1221,26 @@ func (s *Service) collectReviewsSnapshot(
 		rows, ferr := s.db.R.QueryContext(ctx, `
 			SELECT pr_number, sum(fires) AS total_fires
 			FROM (
-				SELECT p.number AS pr_number, count(*) AS fires
+				SELECT p.id AS pr_id, p.number AS pr_number, count(*) AS fires
 				FROM own_comments oc
 				JOIN pull_requests p ON p.id = oc.pr_id
 				JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 				WHERE pr.project_id = ?
 					AND lower(oc.body) LIKE '%@coderabbitai%'
 					AND oc.created_at >= ?
-				GROUP BY p.number
+				GROUP BY p.id
 				UNION ALL
-				SELECT p.number AS pr_number, count(DISTINCT coalesce(nullif(rc.sha, ''), cast(rc.id AS TEXT))) AS fires
+				SELECT p.id AS pr_id, p.number AS pr_number, count(DISTINCT coalesce(nullif(rc.sha, ''), cast(rc.id AS TEXT))) AS fires
 				FROM review_comments rc
 				JOIN pull_requests p ON p.id = rc.pr_id
 				JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 				WHERE pr.project_id = ?
-					AND (lower(rc.author) LIKE '%coderabbit%' OR lower(rc.relay_author) LIKE '%coderabbit%')
+					AND `+codeRabbitAuthorSQL+`
 					AND rc.created_at >= ?
-				GROUP BY p.number
+				GROUP BY p.id
 			)
-			GROUP BY pr_number
-			ORDER BY total_fires DESC, pr_number ASC`,
+			GROUP BY pr_id
+			ORDER BY total_fires DESC, pr_number ASC, pr_id ASC`,
 			projectID, cutoffMS, projectID, cutoffMS,
 		)
 		if ferr != nil {
@@ -1533,7 +1532,7 @@ func (s *Service) collectUsageSnapshot(
 		SELECT pr_number, count(*) AS cnt
 		FROM code_audits
 		WHERE project_id = ? AND pr_number > 0 AND created_at >= ?
-		GROUP BY pr_number
+		GROUP BY forge_id, lower(repo), pr_number
 		ORDER BY cnt DESC, pr_number ASC`,
 		projectID, cutoffMS,
 	)

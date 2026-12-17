@@ -444,6 +444,64 @@ func TestPeriodicReviewCodeRabbitFairness(t *testing.T) {
 			t.Fatalf("expected coderabbit_silent_non_firing anomaly, got %+v", snap.Snapshot.Anomalies)
 		}
 	})
+
+	// Case D: An author login merely containing "coderabbit" does not count in
+	// evidence, coverage or distribution (finding #10554), and identical PR
+	// numbers across different repos do not collapse into one PR's fire count.
+	t.Run("spoofed_author_ignored_and_multirepo_numbers_stay_separate", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		nowMS := ae.clockNow().UnixMilli()
+		hourMS := time.Hour.Milliseconds()
+
+		var forgeID int64
+		if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'me/other', ?)`, ae.p.ID, forgeID, nowMS); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+			INSERT INTO pull_requests(id, forge_id, repo, number, title, url, state, opened_at, created_at, updated_at) VALUES
+			(631, ?, 'me/app', 10, 'App PR 10', 'https://git.example.com/me/app/pulls/10', 'open', ?, ?, ?),
+			(632, ?, 'me/other', 10, 'Other PR 10', 'https://git.example.com/me/other/pulls/10', 'open', ?, ?, ?),
+			(633, ?, 'me/app', 11, 'App PR 11', 'https://git.example.com/me/app/pulls/11', 'open', ?, ?, ?)`,
+			forgeID, nowMS-3*hourMS, nowMS-3*hourMS, nowMS,
+			forgeID, nowMS-3*hourMS, nowMS-3*hourMS, nowMS,
+			forgeID, nowMS-3*hourMS, nowMS-3*hourMS, nowMS,
+		); err != nil {
+			t.Fatal(err)
+		}
+		// Real CodeRabbit reviews: 1 each on PR #10 in me/app and PR #10 in me/other.
+		// Spoofed author "fake-coderabbit-fan" leaves 5 comments on PR #11: must be ignored.
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+			INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, sha, body, created_at, updated_at, seen_at) VALUES
+			(631, 'comment', 'cr-real-1', 'coderabbitai[bot]', 1, 'sha1', 'Real review', ?, ?, ?),
+			(632, 'comment', 'cr-real-2', 'coderabbitai', 1, 'sha2', 'Real review', ?, ?, ?),
+			(633, 'comment', 'cr-spoof-1', 'fake-coderabbit-fan', 0, 's1', 'Not CodeRabbit', ?, ?, ?),
+			(633, 'comment', 'cr-spoof-2', 'fake-coderabbit-fan', 0, 's2', 'Not CodeRabbit', ?, ?, ?),
+			(633, 'comment', 'cr-spoof-3', 'fake-coderabbit-fan', 0, 's3', 'Not CodeRabbit', ?, ?, ?)`,
+			nowMS-2*hourMS, nowMS-2*hourMS, nowMS-2*hourMS,
+			nowMS-2*hourMS, nowMS-2*hourMS, nowMS-2*hourMS,
+			nowMS-2*hourMS, nowMS-2*hourMS, nowMS-2*hourMS,
+			nowMS-2*hourMS, nowMS-2*hourMS, nowMS-2*hourMS,
+			nowMS-2*hourMS, nowMS-2*hourMS, nowMS-2*hourMS,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		snap, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cr := snap.Snapshot.Reviews.CodeRabbit
+		if cr.ReviewedPRs != 2 || cr.MissingPRs != 1 {
+			t.Fatalf("expected 2 reviewed and 1 missing (spoofed PR #11 ignored), got %+v", cr)
+		}
+		if cr.TopPRFires != 1 || cr.TopPRNumber != 10 {
+			t.Fatalf("expected TopPRFires=1 on PR #10 (spoof ignored and repos kept separate), got %+v", cr)
+		}
+	})
 }
 
 func TestPeriodicReviewTokenBurnAndCacheGuard(t *testing.T) {
