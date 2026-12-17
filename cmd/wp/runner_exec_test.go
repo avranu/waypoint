@@ -783,7 +783,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"n\":1}"
 echo '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":40,"output_tokens":9}}'
 `)
 	p2 := newTestProc(t)
-	o = p2.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{CLI: "codex", Prompt: "Review", Repo: remote, JSONSchema: `{"type":"object"}`})
+	o = p2.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{CLI: "codex", Prompt: "Review", Repo: remote, Unreported: true, JSONSchema: `{"type":"object"}`})
 	if o.State != "done" {
 		t.Fatalf("codex = %+v", o)
 	}
@@ -800,6 +800,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":
 	}
 	if e, _ := os.ReadFile(filepath.Join(rec, "env")); !strings.Contains(string(e), runnerReadJobEnv+"=1\n") {
 		t.Errorf("read-only codex child missing %s=1 in env:\n%s", runnerReadJobEnv, e)
+	}
+	if e, _ := os.ReadFile(filepath.Join(rec, "env")); !strings.Contains(string(e), runnerUnreportedEnv+"=1\n") {
+		t.Errorf("unreported codex child missing %s=1 in env:\n%s", runnerUnreportedEnv, e)
 	}
 }
 

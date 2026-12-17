@@ -223,8 +223,8 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	noAutoReqs := fs.Bool("no-auto-requests", false, "disallow auto-filing human requests")
 	autoFix := fs.Bool("auto-fix", false, "allow waking supervisor to auto-fix safely reversible operational issues")
 	noAutoFix := fs.Bool("no-auto-fix", false, "disallow automatic remediation by the waking supervisor")
-	allowSWAutoFile := fs.Bool("allow-server-wide-auto-file", false, "allow server-wide runs in admin-only projects to file project-readable items")
-	noSWAutoFile := fs.Bool("no-server-wide-auto-file", false, "keep server-wide runs read-only so admin telemetry cannot leak into project items")
+	allowSWAutoFile := fs.Bool("allow-server-wide-auto-file", false, "let reviews that read admin-only server-wide telemetry file items anyone in the project can read (an admin's choice)")
+	noSWAutoFile := fs.Bool("no-server-wide-auto-file", false, "keep reviews that read server-wide telemetry read-only: they report to admins and file nothing")
 	timezone := fs.String("timezone", "", "`TZ`: IANA time zone (e.g. UTC, America/Chicago)")
 
 	pos, err := c.parse(fs, args)

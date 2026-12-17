@@ -22,8 +22,8 @@ var jobTokenPermissions = []Permission{
 }
 
 // jobTokenReadPermissions is the read-only subset granted when AgentJob sets
-// TokenReadOnly (for example, a server-wide periodic review where filing into
-// project-readable items is disabled).
+// TokenReadOnly. The token is also read_only, so the API refuses it every
+// write whatever its permissions say.
 var jobTokenReadPermissions = []Permission{
 	PermIssuesRead, PermSearch, PermPagesRead, PermGlossaryRead, PermDesignRead,
 	PermAttachmentsRead, PermRequestsRead, PermAgentsRead, PermSessionsRead,
@@ -64,8 +64,7 @@ func jobTokenAgent(kind string, input json.RawMessage) (string, bool) {
 }
 
 // jobTokenReadOnly reports whether a job's API token must be minted read-only
-// (for example, a server-wide periodic health review where writing into
-// project-readable tasks/comments/requests is disabled).
+// (AgentJob.TokenReadOnly).
 func jobTokenReadOnly(kind string, input json.RawMessage) bool {
 	if kind != JobAgent {
 		return false
@@ -106,11 +105,9 @@ func (t *tx) mintJobToken(ctx context.Context, id, owner int64, agent string, ti
 	tok := newToken("wpt_")
 	now := t.s.nowMS()
 	exp := now + (time.Duration(timeout)*time.Second + runnerExpireAfter).Milliseconds()
-	ro := 0
-	perms := jobTokenPermissions
+	ro, perms := 0, jobTokenPermissions
 	if readOnly {
-		ro = 1
-		perms = jobTokenReadPermissions
+		ro, perms = 1, jobTokenReadPermissions
 	}
 	_, err := t.ExecContext(ctx, `INSERT INTO api_tokens(user_id, name, token_hash, prefix, read_only, agent, permissions, created_at, expires_at, runner_job_id)
 		VALUES (?,?,?,?,?,?,?,?,?,?)`, owner, fmt.Sprintf("runner job %d", id), hashToken(tok), tok[:12], ro, agent, permissionsJSON(perms), now, exp, id)

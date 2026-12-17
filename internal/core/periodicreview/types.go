@@ -161,16 +161,20 @@ func (c *CadenceSchedule) UnmarshalJSON(b []byte) error {
 
 // Config stores the per-project periodic review configuration.
 type Config struct {
-	Enabled                 bool            `json:"enabled"`
-	TimeZone                string          `json:"time_zone"`
-	Repo                    string          `json:"repo,omitempty"`
-	Model                   ModelChoice     `json:"model"`
-	FallbackModels          []ModelChoice   `json:"fallback_models,omitempty"`
-	VerifyCoverage          bool            `json:"verify_coverage"`
-	VerifyModel             ModelChoice     `json:"verify_model"`
-	AutoFileTasks           bool            `json:"auto_file_tasks"`
-	AutoFileRequests        bool            `json:"auto_file_requests"`
-	AutoFixSafe             bool            `json:"auto_fix_safe"`
+	Enabled          bool          `json:"enabled"`
+	TimeZone         string        `json:"time_zone"`
+	Repo             string        `json:"repo,omitempty"`
+	Model            ModelChoice   `json:"model"`
+	FallbackModels   []ModelChoice `json:"fallback_models,omitempty"`
+	VerifyCoverage   bool          `json:"verify_coverage"`
+	VerifyModel      ModelChoice   `json:"verify_model"`
+	AutoFileTasks    bool          `json:"auto_file_tasks"`
+	AutoFileRequests bool          `json:"auto_file_requests"`
+	AutoFixSafe      bool          `json:"auto_fix_safe"`
+	// AllowServerWideAutoFile lets a run collected with admin-only server-wide
+	// telemetry file tasks, comments and requests, which whoever joins the
+	// project later can read. Off, such a run's agent gets a read-only token
+	// and reports in its findings alone, which only admins read.
 	AllowServerWideAutoFile bool            `json:"allow_server_wide_auto_file,omitempty"`
 	Daily                   CadenceSchedule `json:"daily"`
 	Weekly                  CadenceSchedule `json:"weekly"`

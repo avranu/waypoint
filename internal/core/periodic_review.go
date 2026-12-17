@@ -342,6 +342,16 @@ func (s *Service) UpdatePeriodicReviewConfig(ctx context.Context, actor *Actor, 
 		}
 	}
 
+	if norm.AllowServerWideAutoFile && (!actor.IsAdmin() || actor.IsAgent()) {
+		cur, _, _, _, loadErr := s.loadPeriodicReviewConfig(ctx, p.ID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !cur.AllowServerWideAutoFile {
+			return nil, fmt.Errorf("only an instance admin, not an agent, can let reviews that read server-wide telemetry file items in the project: %w", ErrForbidden)
+		}
+	}
+
 	// Like an automation, the review runs on the runners of whoever last saved
 	// it: the saver's prompts and repo never run on someone else's machine.
 	// An agent names nobody, so its saves leave the review gateway-only until a
@@ -1047,7 +1057,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 	if repoURL != "" && ownerID != 0 {
 		// Dispatch to the first model in the configured chain with an online runner.
 		for _, m := range chain {
-			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly)
+			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, rec.ServerWide)
 			if err != nil {
 				lastErr = err
 				continue
@@ -1273,7 +1283,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 
 	for _, m := range chain[startIdx:] {
-		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly)
+		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, rec.ServerWide)
 		if err != nil {
 			continue
 		}
@@ -1332,6 +1342,8 @@ func (s *Service) finishPrimaryReview(
 		}
 	}
 
+	// Only reads: the reviewer filed these itself, with its job's token, while
+	// the job ran. Nothing is filed here, for a cancelled run or any other.
 	filedIssues, filedRequests := s.checkFiledItems(ctx, rec, cfg, &rep)
 	checkAutoFixes(rec, cfg, &rep)
 
@@ -1339,8 +1351,9 @@ func (s *Service) finishPrimaryReview(
 	issuesBytes, _ := json.Marshal(filedIssues)
 	reqsBytes, _ := json.Marshal(filedRequests)
 
-	// Persist primary report with cancel guard BEFORE creating Page or invoking verification
-	// so a cancelled run never produces side effects or overwrites its status.
+	// Persist primary report with cancel guard before anything here that writes
+	// outside the run (its Page, the verifier job, notices), so a cancelled run
+	// never produces side effects or overwrites its status.
 	var updated bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `
@@ -1435,7 +1448,7 @@ func (s *Service) finishPrimaryReview(
 		repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
 
 		if repoURL != "" && ownerID != 0 {
-			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead, false)
+			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead, false, rec.ServerWide)
 			if err == nil && s.hasOnlineRunner(ctx, ownerID, JobReview, verifyInBytes) {
 				vJob, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
 					Kind:      JobReview,
@@ -1552,9 +1565,9 @@ func (s *Service) finishPrimaryReview(
 // see it instead of a link to nothing.
 //
 // It checks only facts the database records (who wrote a row, where and when),
-// never the text the reviewer wrote: whether that text quotes server-wide
-// telemetry can't be told by matching strings (a figure or a paraphrase
-// passes), so a server-wide run's prompt is what keeps it out of filed items.
+// never the text the reviewer wrote. What keeps server-wide telemetry out of
+// filed items is that the agent of a run collected with it can't write
+// (AgentJob.TokenReadOnly), unless an admin allowed it to.
 func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
 	issues, requests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 	since := rec.StartedAt.UnixMilli()
@@ -1686,7 +1699,8 @@ func checkAutoFixes(rec *periodicRunRecord, cfg periodicreview.Config, rep *peri
 // claims it) as jobTokenAgent's agent. The config's owner at finish time is
 // not it: a save or a demotion while the run was in flight changes that
 // without changing who filed. A run without a runner job (the gateway's) or
-// whose job got no token could file nothing, so its agent is "".
+// whose job got no token or a read-only one could file nothing, so its agent
+// is "".
 type periodicReviewer struct {
 	user  int64
 	agent string
@@ -1705,7 +1719,9 @@ func (s *Service) periodicReviewer(ctx context.Context, rec *periodicRunRecord) 
 	if err != nil {
 		return periodicReviewer{}, err
 	}
-	by.agent, _ = jobTokenAgent(kind, json.RawMessage(input))
+	if !jobTokenReadOnly(kind, json.RawMessage(input)) {
+		by.agent, _ = jobTokenAgent(kind, json.RawMessage(input))
+	}
 	return by, nil
 }
 
@@ -2371,7 +2387,10 @@ func (s *Service) projectHasOnlyAdmins(ctx context.Context, projectID int64) (bo
 	return n == 0, nil
 }
 
-func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, schema, permission string, tokenReadOnly bool) (json.RawMessage, error) {
+// marshalPeriodicAgentJob is the input of one of a run's jobs. serverWide: the
+// run was collected with server-wide telemetry, so the job's session, whose last
+// message is the report or quotes it, isn't reported to the project.
+func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, schema, permission string, tokenReadOnly, serverWide bool) (json.RawMessage, error) {
 	in := AgentJob{
 		CLI:           m.CLI,
 		Model:         m.Model,
@@ -2380,6 +2399,7 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 		Repo:          repoURL,
 		Permission:    permission,
 		TokenReadOnly: tokenReadOnly,
+		Unreported:    serverWide,
 		JSONSchema:    schema,
 	}
 	if permission == AgentRead {

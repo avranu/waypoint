@@ -780,6 +780,26 @@ export function PeriodicReviewsTab({ project }: { project: Project }) {
                   onChange={(v) => updateDraft((p) => ({ ...p, auto_file_requests: v }))}
                 />
               </div>
+
+              <div className="flex items-center justify-between gap-3 p-4">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-medium">
+                    Allow filing from reviews that read server-wide telemetry
+                  </div>
+                  <div className="text-xs text-muted">
+                    While every member is an instance admin, reviews also read admin-only data from
+                    the whole server. Off, those reviews report to admins and file nothing. On, what
+                    they file can be read by anyone who joins the project later. Only an instance
+                    admin can turn this on.
+                  </div>
+                </div>
+                <Switch
+                  label="Allow filing from reviews that read server-wide telemetry"
+                  checked={!!activeConfig.allow_server_wide_auto_file}
+                  disabled={!isAdmin && !activeConfig.allow_server_wide_auto_file}
+                  onChange={(v) => updateDraft((p) => ({ ...p, allow_server_wide_auto_file: v }))}
+                />
+              </div>
             </div>
           </fieldset>
 

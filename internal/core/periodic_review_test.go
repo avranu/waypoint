@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,25 +145,30 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	issParent := ae.issue(ae.admin, IssueInput{Project: p.Key, Title: "Done parent"})
 	exec(`UPDATE issues SET status_id = ?, resolved_at = ? WHERE id = ?`, doneStatus, nowMS-hourMS, issParent.ID)
 	issChild := ae.issue(ae.admin, IssueInput{Project: p.Key, Title: "Open child", Parent: issParent.Key})
-	_ = issChild
 	// 4. Stale To Do > 30d
 	issStaleTodo := ae.issue(ae.admin, IssueInput{Project: p.Key, Title: "Very old todo"})
 	exec(`UPDATE issues SET status_id = ?, updated_at = ? WHERE id = ?`, todoStatus, nowMS-45*dayMS, issStaleTodo.ID)
 
 	// 1) CI runs, jobs, tests, stalled merge, merged PR.
-	// Also seed an old ci_runs row (>24h) to verify created_at >= cutoff24hMS excludes it.
+	// ci_runs keeps finished runs only; one is older than the 24h its totals cover.
 	exec(`INSERT INTO ci_runs(forge_id, repo, number, status, created_at, started_at, stopped_at) VALUES
-		(?, ?, 1, 'queued', ?, NULL, NULL),
-		(?, ?, 2, 'running', ?, ?, NULL),
 		(?, ?, 3, 'failure', ?, ?, ?),
 		(?, ?, 4, 'success', ?, ?, ?),
-		(?, ?, 5, 'running', ?, ?, NULL)`,
-		forgeID, repo, nowMS-10*60*1000,
-		forgeID, repo, nowMS-20*60*1000, nowMS-15*60*1000,
+		(?, ?, 5, 'failure', ?, ?, ?)`,
 		forgeID, repo, nowMS-2*hourMS, nowMS-2*hourMS+60*1000, nowMS-2*hourMS+180*1000,
 		forgeID, repo, nowMS-3*hourMS, nowMS-3*hourMS+30*1000, nowMS-3*hourMS+90*1000,
-		forgeID, repo, nowMS-48*hourMS, nowMS-48*hourMS,
+		forgeID, repo, nowMS-48*hourMS, nowMS-48*hourMS, nowMS-48*hourMS+60*1000,
 	)
+	// What runs now is the CI board's: a run stuck for two days counts, a
+	// waiting one doesn't, nor does another project's.
+	ciRepo := func(project int64, name string, active ...ActionRun) *ciRepoData {
+		return &ciRepoData{ref: ciRepoRef{forge: &Forge{ID: forgeID, token: "t"}, repo: name, projects: []ciProject{{id: project}}}, active: active}
+	}
+	ae.s.ciBoard.snap = &ciSnapshot{at: now, repos: []*ciRepoData{
+		ciRepo(p.ID, repo, ActionRun{ID: 6, Index: 6, Status: "running", Created: now.Add(-48 * time.Hour)}, ActionRun{ID: 7, Index: 7, Status: "waiting", Created: now}),
+		ciRepo(p.ID+1000, "me/other", ActionRun{ID: 8, Index: 8, Status: "running", Created: now}),
+	}}
+	ae.s.ciBoard.at = now
 	exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, name, status, started_at, ended_at, wait_s) VALUES
 		(?, ?, 101, 3, 'test', 'failure', ?, ?, 45),
 		(?, ?, 102, 4, 'test', 'success', ?, ?, 15)`,
@@ -197,11 +204,21 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
 		VALUES ('forge sync', 'connection refused', 'me/app', 'error', ?, ?, 5, ?, 5)`,
 		nowMS-5*hourMS, nowMS-hourMS, nowMS-5*hourMS)
-	// A failed job_health entry is listed but not stalled; a busy one is stalled.
+	// A failed job_health entry is listed but not stalled. One is stalled when a
+	// run, or skipping because of it, outlasts what its period allows: at work
+	// for a while is healthy, and a slow job gets longer than a fast one.
 	exec(`INSERT INTO job_health(name, last_result, last_note, last_end)
 		VALUES ('forge sync', 'failed', 'timeout', ?)`, nowMS-hourMS)
-	exec(`INSERT INTO job_health(name, last_result, last_note, last_end, busy_since)
-		VALUES ('ci poll', 'clean', '', ?, ?)`, nowMS-3*hourMS, nowMS-2*hourMS)
+	minMS := time.Minute.Milliseconds()
+	exec(`INSERT INTO job_health(name, period_ms, last_result, last_end, running_since, busy_since) VALUES
+		('ci poll', ?, 'clean', ?, NULL, ?),
+		('busy now', ?, 'clean', ?, ?, ?),
+		('slow export', ?, 'clean', ?, ?, NULL),
+		('hung sweep', ?, 'failed', ?, ?, NULL)`,
+		minMS, nowMS-3*hourMS, nowMS-2*hourMS,
+		minMS, nowMS-6*minMS, nowMS-5*minMS, nowMS-4*minMS,
+		dayMS, nowMS-dayMS, nowMS-2*hourMS,
+		minMS, nowMS-hourMS, nowMS-30*minMS)
 	exec(`INSERT INTO collector_health(name, stalled_since, waiting, oldest_wait_at, last_output_at, checked_at, dropped, off)
 		VALUES ('session_facts', ?, 4, ?, ?, ?, 3, 0)`,
 		nowMS-3*hourMS, nowMS-4*hourMS, nowMS-5*hourMS, nowMS)
@@ -210,7 +227,7 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		(?, 'review', 1, 'grok-4', 'timeout', 0, 0),
 		(?, 'review', 1, 'grok-4', 'rate_limit', 0, 0),
 		(?, 'title', 1, 'haiku', 'ok', 0, 0)`,
-		nowMS-hourMS, nowMS-2*hourMS, nowMS-3*hourMS, nowMS-hourMS)
+		nowMS-3*hourMS, nowMS-2*hourMS, nowMS-hourMS, nowMS-hourMS)
 	// One active stalled_jobs spell (settled_at IS NULL) and one settled spell (must be ignored).
 	exec(`INSERT INTO stalled_jobs(user_id, project_id, cli_session, task, started_at, quiet_from, seen_at, settled_at) VALUES
 		(?, ?, 'cli-1', 't1', ?, ?, ?, NULL),
@@ -251,14 +268,30 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		issStaleTodo.ID, nowMS-45*dayMS)
 
 	// 5) Reviews: work_log, review_quota_events, CodeRabbit comments, code_audits & unexplained rejection, fix_proofs.
-	exec(`INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at) VALUES
-		(?, ?, 'review', 'done', ?, ?),
-		(?, ?, 'review', 'running', ?, ?),
-		(?, ?, 'review', 'skipped', ?, ?)`,
-		issDup.ID, p.ID, nowMS-3*hourMS, nowMS-2*hourMS,
-		issDup.ID, p.ID, nowMS-2*hourMS, nowMS-hourMS,
-		issDup.ID, p.ID, nowMS-hourMS, nowMS-hourMS,
-	)
+	// Unfinished: a round interrupted in the window, and ones still pending or
+	// running too long, though they began before it. Not the ones under way, nor
+	// what ended before the window.
+	for _, r := range []struct {
+		state        string
+		created, run int64 // how long ago, in ms; run 0: not started
+	}{
+		{"done", 3 * hourMS, 3 * hourMS},
+		{"skipped", hourMS, 0},
+		{"interrupted", hourMS, hourMS},
+		{"running", 20 * dayMS, 20 * dayMS},
+		{"pending", 2 * hourMS, 0},
+		{"running", 4 * hourMS, 5 * minMS},
+		{"pending", 5 * minMS, 0},
+		{"interrupted", 20 * dayMS, 20 * dayMS},
+		{"skipped", 20 * dayMS, 0},
+	} {
+		var started any
+		if r.run != 0 {
+			started = nowMS - r.run
+		}
+		exec(`INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at, started_at) VALUES (?, ?, 'review', ?, ?, ?, ?)`,
+			issChild.ID, p.ID, r.state, nowMS-r.created, nowMS-r.created, started)
+	}
 	exec(`INSERT INTO review_quota_events(project_id, user_id, strategy, created_at)
 		VALUES (?, ?, 'skipped_low_quota', ?)`, p.ID, ae.admin.User.ID, nowMS-hourMS)
 	exec(`INSERT INTO review_comments(pr_id, kind, ext_id, author, body, created_at, updated_at, seen_at)
@@ -319,7 +352,7 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	}
 
 	// Verify CI metrics.
-	if snap.CI.QueuedRuns != 1 || snap.CI.RunningRuns != 1 || snap.CI.FailedRuns24h != 1 || snap.CI.TotalRuns24h != 4 {
+	if snap.CI.QueuedRuns != 1 || snap.CI.RunningRuns != 1 || snap.CI.FailedRuns24h != 1 || snap.CI.TotalRuns24h != 2 {
 		t.Errorf("CI runs = %+v", snap.CI)
 	}
 	if snap.CI.StalledMerges != 1 {
@@ -333,15 +366,23 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	}
 
 	// Verify Problems metrics (settled stalled_jobs row and the failed, unstalled job_health
-	// entry are not counted -> StalledJobs == 2: 1 active stalled_job + 1 busy job_health).
+	// entry are not counted -> StalledJobs == 3: 1 active stalled_job + 2 stuck job_health).
 	if snap.Problems.UnackedProblems != 1 || snap.Problems.StalledCollectors != 1 || snap.Problems.DroppedSessions != 3 {
 		t.Errorf("Problems = %+v", snap.Problems)
 	}
-	if snap.Problems.StalledJobs != 2 || snap.Problems.FailingAITasks != 2 || snap.Problems.StaleBabysits != 1 || snap.Problems.StuckSessions != 1 {
+	if snap.Problems.StalledJobs != 3 || snap.Problems.FailingAITasks != 2 || snap.Problems.StaleBabysits != 1 || snap.Problems.StuckSessions != 1 {
 		t.Errorf("Problems details = %+v", snap.Problems)
 	}
-	if len(snap.Problems.Jobs) != 2 {
-		t.Errorf("Problems.Jobs = %+v, want the failed and the busy job_health entries", snap.Problems.Jobs)
+	jobs := map[string]string{}
+	for _, j := range snap.Problems.Jobs {
+		jobs[j.Name] = j.Status
+	}
+	if want := map[string]string{"forge sync": "failed", "ci poll": "stuck", "hung sweep": "stuck"}; !maps.Equal(jobs, want) {
+		t.Errorf("Problems.Jobs = %v, want %v", jobs, want)
+	}
+	// The last error is the latest failure's, not the last one by name.
+	if f := snap.Problems.AITaskFailures; len(f) == 0 || f[0].Kind != "review" || f[0].LastError != "rate_limit" || !f[0].LastAt.Equal(msTime(nowMS-hourMS)) {
+		t.Errorf("Problems.AITaskFailures = %+v, want review's last error rate_limit", f)
 	}
 
 	// Verify Duplicates metrics (retry 5h apart on issStaleTodo is NOT flagged).
@@ -355,7 +396,7 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	}
 
 	// Verify Reviews metrics.
-	if snap.Reviews.UnfinishedRounds != 1 || snap.Reviews.SkipReviewCount != 2 || snap.Reviews.SkipMissingRetro != 1 {
+	if snap.Reviews.UnfinishedRounds != 3 || snap.Reviews.SkipReviewCount != 2 || snap.Reviews.SkipMissingRetro != 1 {
 		t.Errorf("Reviews rounds/skips = %+v", snap.Reviews)
 	}
 	if snap.Reviews.ZeroGateMerges < 1 || snap.Reviews.CodeRabbitMissing < 1 || snap.Reviews.RejectedUnexplained != 1 || snap.Reviews.ChurnPRCount != 1 {
@@ -1030,7 +1071,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if ns := notices(ae.admin); len(ns) != 1 || !strings.Contains(ns[0].Body, "secret-host-job") {
 		t.Errorf("admin notice should carry the report summary: %+v", ns)
 	}
-	if ns := notices(lateOwner); len(ns) != 1 || strings.Contains(ns[0].Body, "secret-host-job") || strings.Contains(ns[0].URL, "/pages/") {
+	if ns := notices(lateOwner); len(ns) != 1 || strings.Contains(ns[0].Body, "secret-host-job") || strings.Contains(ns[0].Title, "finding") || strings.Contains(ns[0].URL, "/pages/") {
 		t.Errorf("non-admin owner's notice leaked the server-wide report: %+v", ns)
 	}
 
@@ -1052,7 +1093,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("viewer GetPeriodicReviewRun: %v", err)
 	}
-	if !asViewerOld.ReportWithheld || asViewerOld.Report != nil || asViewerOld.ReportText != "" ||
+	if !asViewerOld.ReportWithheld || asViewerOld.FindingsCount != 0 || asViewerOld.Report != nil || asViewerOld.ReportText != "" ||
 		len(asViewerOld.FiledIssues) != 0 || asViewerOld.PageID != nil {
 		t.Errorf("viewer GetPeriodicReviewRun leaked the server-wide run's report: %+v", asViewerOld)
 	}
@@ -1061,7 +1102,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, r := range viewerList {
-		if r.ID == adminSchedDone.ID && (r.Summary != "" || len(r.FiledIssues) != 0 || r.PageID != nil) {
+		if r.ID == adminSchedDone.ID && (!r.ReportWithheld || r.FindingsCount != 0 || r.CoverageVerified != nil || r.CoveragePct != nil || r.Summary != "" || len(r.FiledIssues) != 0 || r.PageID != nil) {
 			t.Errorf("viewer ListPeriodicReviewRuns leaked the server-wide run's report: %+v", r)
 		}
 	}
@@ -1521,8 +1562,24 @@ func TestPeriodicReviewCancelGuardInFlightAndOrphanRecovery(t *testing.T) {
 	if _, err := ae.s.CancelPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil {
 		t.Fatal(err)
 	}
+	// What a finished run could leave behind outside its own row.
+	leftovers := func() map[string]int {
+		t.Helper()
+		out := map[string]int{}
+		for _, table := range []string{"issues", "comments", "requests", "pages", "notifications", "runner_jobs"} {
+			var n int
+			if err := ae.s.db.R.QueryRowContext(ae.ctx, `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			out[table] = n
+		}
+		return out
+	}
 	cfg := periodicreview.DefaultConfig()
-	ae.s.finishPrimaryReview(ae.ctx, recBefore, cfg, ae.admin.ID(), `{"summary":"late","overall_status":"critical","check_results":[],"findings":[{"check_id":"ci_backlog","title":"Late","severity":"high","confidence":"high","recurrence":"new","summary":"s","evidence":"e"}]}`, nil, "")
+	lateReport := `{"summary":"late","overall_status":"critical","check_results":[],"findings":[{"check_id":"ci_backlog","title":"Late","severity":"high","confidence":"high","recurrence":"new","summary":"s","evidence":"e"}],
+		"filed_items":[{"kind":"task","key":"` + ae.p.Key + `-9001","title":"Late task","check_id":"ci_backlog"},{"kind":"comment","key":"` + ae.p.Key + `-9002","title":"Late comment","check_id":"ci_backlog"},{"kind":"request","key":"R-9003","title":"Late request","check_id":"ci_backlog"}]}`
+	before := leftovers()
+	ae.s.finishPrimaryReview(ae.ctx, recBefore, cfg, ae.admin.ID(), lateReport, nil, "")
 
 	afterRace, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
 	if err != nil {
@@ -1530,6 +1587,38 @@ func TestPeriodicReviewCancelGuardInFlightAndOrphanRecovery(t *testing.T) {
 	}
 	if afterRace.Status != periodicreview.StatusCancelled || afterRace.PageID != nil {
 		t.Fatalf("cancel guard failed: status=%q pageID=%v", afterRace.Status, afterRace.PageID)
+	}
+	if after := leftovers(); !maps.Equal(before, after) {
+		t.Errorf("finishing a cancelled run left something behind: before %v, after %v", before, after)
+	}
+
+	// 2b. A cancel that lands after the report is saved, before its Page is
+	// linked: the Page goes, and nothing is verified or notified.
+	run, err = ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recBefore, err = ae.s.periodicRunRow(ae.ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	recBefore.ServerWide = false // a server-wide run gets no Page at all
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `CREATE TRIGGER cancel_after_save AFTER UPDATE OF report_json ON periodic_review_runs
+		BEGIN UPDATE periodic_review_runs SET status = 'cancelled' WHERE id = NEW.id; END`); err != nil {
+		t.Fatal(err)
+	}
+	before = leftovers()
+	ae.s.finishPrimaryReview(ae.ctx, recBefore, cfg, ae.admin.ID(), lateReport, nil, "")
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DROP TRIGGER cancel_after_save`); err != nil {
+		t.Fatal(err)
+	}
+	if afterRace, err = ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if afterRace.Status != periodicreview.StatusCancelled || afterRace.Report == nil || afterRace.PageID != nil {
+		t.Fatalf("cancel after the report save: status=%q report=%v pageID=%v", afterRace.Status, afterRace.Report, afterRace.PageID)
+	}
+	if after := leftovers(); !maps.Equal(before, after) {
+		t.Errorf("a cancel after the report save left something behind: before %v, after %v", before, after)
 	}
 
 	// 3. Orphan recovery: seed stale queued (>10m), running with NULL runner_job_id (>15m),
@@ -1613,5 +1702,185 @@ func TestPeriodicReviewCLIHoursNoDoubleCountAndCodeRabbitOptIn(t *testing.T) {
 	}
 	if res.Snapshot.Backlog.UngroundedOpenIssues != 0 {
 		t.Errorf("UngroundedOpenIssues = %d, want 0 when project has 0 active goals", res.Snapshot.Backlog.UngroundedOpenIssues)
+	}
+}
+
+// serverWideReview is an admin-only project with a server-wide problem, so its
+// reviews are collected with server-wide telemetry.
+func serverWideReview(t *testing.T, change func(*periodicreview.Config)) *agentEnv {
+	t.Helper()
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	nowMS := ae.s.nowMS()
+	ae.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
+		VALUES ('secret-host-job', 'internal host error', 'host-1', 'error', ?, ?, 3, ?, 3)`, nowMS-1000, nowMS, nowMS-1000)
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = false
+	cfg.FallbackModels = []periodicreview.ModelChoice{{CLI: "claude", Model: "opus"}, {CLI: "claude", Model: "sonnet"}}
+	if change != nil {
+		change(&cfg)
+	}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+	return ae
+}
+
+// A run collected with server-wide telemetry can't put any of it where the
+// project's members read: its agent's token writes nothing, on the first model
+// and on a fallback, and neither of its jobs reports its session (c10357).
+func TestPeriodicReviewServerWideRunCannotWrite(t *testing.T) {
+	ae := serverWideReview(t, nil)
+	existing := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "An open task"})
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil || run.Snapshot == nil || !run.Snapshot.ServerWide {
+		t.Fatalf("trigger: run %+v err %v, want a server-wide run", run, err)
+	}
+
+	claim := ae.take()
+	checkReadOnly := func(claim *RunnerClaim) *Actor {
+		t.Helper()
+		if in := agentJobOf(t, claim); !in.Unreported || !strings.Contains(in.Prompt, "secret-host-job") || !strings.Contains(in.Prompt, "read-only Waypoint token") || strings.Contains(in.Prompt, "`auto_file_tasks=true`") {
+			t.Errorf("job: unreported %v, prompt:\n%s", in.Unreported, in.Prompt)
+		}
+		reviewer, err := ae.s.TokenActor(ae.ctx, claim.Token)
+		if err != nil || reviewer.Agent == "" {
+			t.Fatalf("reviewer's job token: actor %+v err %v", reviewer, err)
+		}
+		if !reviewer.ReadOnly || reviewer.Need(PermIssuesRead) != nil || reviewer.Need(PermSessionsReport) == nil {
+			t.Errorf("reviewer's token: read-only %v, permissions %v", reviewer.ReadOnly, reviewer.Permissions)
+		}
+		title, body := "secret-host-job keeps failing", "internal host error"
+		if _, err := ae.s.CreateIssue(ae.ctx, reviewer, IssueInput{Project: ae.p.Key, Title: title}); !errors.Is(err, ErrForbidden) {
+			t.Errorf("CreateIssue err = %v, want forbidden", err)
+		}
+		if _, err := ae.s.AddComment(ae.ctx, reviewer, existing.Key, body); !errors.Is(err, ErrForbidden) {
+			t.Errorf("AddComment err = %v, want forbidden", err)
+		}
+		if _, err := ae.s.CreatePage(ae.ctx, reviewer, PageInput{Title: &title, Body: &body, Project: Some(ae.p.Key)}); !errors.Is(err, ErrForbidden) {
+			t.Errorf("CreatePage err = %v, want forbidden", err)
+		}
+		return reviewer
+	}
+	checkReadOnly(claim)
+	ae.finish(claim.ID, "failed", nil, "model unavailable")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	claim = ae.take()
+	if in := agentJobOf(t, claim); in.Model != "sonnet" {
+		t.Fatalf("fallback model = %q, want sonnet", in.Model)
+	}
+	reviewer := checkReadOnly(claim)
+
+	// An item the same agent identity filed in another session isn't this
+	// run's, whatever the report says and whatever the settings say by now.
+	allow := periodicreview.DefaultConfig()
+	allow.Enabled, allow.AllowServerWideAutoFile = false, true
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, allow); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := ae.issue(&Actor{User: ae.admin.User, Agent: reviewer.Agent}, IssueInput{Project: ae.p.Key, Title: "Filed elsewhere"})
+	ae.finish(claim.ID, "done", map[string]any{"answer": "Done.", "structured": map[string]any{
+		"summary": "secret-host-job keeps failing.", "overall_status": "attention", "check_results": []map[string]any{}, "findings": []map[string]any{},
+		"filed_items": []map[string]any{{"kind": "task", "key": elsewhere.Key, "title": "Filed elsewhere"}},
+	}}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	got, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+	if err != nil || got.Report == nil {
+		t.Fatalf("run %+v err %v", got, err)
+	}
+	if len(got.FiledIssues) != 0 || !slices.ContainsFunc(got.Report.Findings, func(f periodicreview.Finding) bool {
+		return f.CheckID == "filed_items" && strings.Contains(f.Evidence, elsewhere.Key)
+	}) {
+		t.Errorf("filed %+v, findings %+v: want the claimed item dropped and reported", got.FiledIssues, got.Report.Findings)
+	}
+
+	// The coverage check reads the report, so its session goes unreported too.
+	if verify := agentJobOf(t, ae.take()); !verify.Unreported || verify.Permission != AgentRead || !strings.Contains(verify.Prompt, "secret-host-job") {
+		t.Errorf("verify job: unreported %v, permission %q", verify.Unreported, verify.Permission)
+	}
+}
+
+// Letting a server-wide run file items is an instance admin's choice, not a
+// project owner's or an agent's; it doesn't make the run's session reported.
+func TestPeriodicReviewServerWideAutoFileIsAnAdminsChoice(t *testing.T) {
+	ae := serverWideReview(t, nil)
+	owner := ae.user("plain_owner", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "plain_owner", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled, cfg.AllowServerWideAutoFile = false, true
+	for who, a := range map[string]*Actor{"a project owner": owner, "an admin's agent": {User: ae.admin.User, Agent: "anthropic/claude-opus-5-5"}} {
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, a, ae.p.Key, cfg); !errors.Is(err, ErrForbidden) {
+			t.Errorf("%s turned it on: err %v", who, err)
+		}
+	}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Once an admin chose it, an owner's other changes keep it.
+	if v, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, owner, ae.p.Key, cfg); err != nil || !v.Config.AllowServerWideAutoFile {
+		t.Fatalf("owner's later save: %+v err %v", v, err)
+	}
+
+	ae = serverWideReview(t, func(c *periodicreview.Config) { c.AllowServerWideAutoFile = true })
+	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily); err != nil {
+		t.Fatal(err)
+	}
+	claim := ae.take()
+	reviewer, err := ae.s.TokenActor(ae.ctx, claim.Token)
+	if err != nil || reviewer.ReadOnly {
+		t.Fatalf("allowed reviewer's token: actor %+v err %v", reviewer, err)
+	}
+	ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Filed by the reviewer"})
+	if !agentJobOf(t, claim).Unreported {
+		t.Error("the allowed run's session is reported: its last message is the withheld report")
+	}
+
+	// A run without server-wide telemetry files and reports as any job does.
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, ae.user("viewer_u", false).User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceWeekly); err != nil {
+		t.Fatal(err)
+	}
+	if in := agentJobOf(t, ae.take()); in.TokenReadOnly || in.Unreported {
+		t.Errorf("shared project's job: token read-only %v, unreported %v", in.TokenReadOnly, in.Unreported)
+	}
+}
+
+// Whether a run was collected with server-wide telemetry is on its snapshot.
+// When that can't be read, the run is treated as if it was: it isn't shown to a
+// non-admin, and no job of it is started with a token that may write.
+func TestPeriodicReviewUnreadableSnapshotFailsClosed(t *testing.T) {
+	ae := serverWideReview(t, nil)
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.exec(`UPDATE periodic_review_runs SET snapshot_json = '{"server_wide": tru', findings_count = 3, report_json = '{"summary":"secret-host-job"}' WHERE id = ?`, run.ID)
+	viewer := ae.user("viewer_u", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "viewer_u", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ae.s.GetPeriodicReviewRun(ae.ctx, viewer, run.ID); err != nil || !got.ReportWithheld || got.Report != nil || got.FindingsCount != 0 {
+		t.Errorf("viewer's run = %+v err %v, want it withheld", got, err)
+	}
+	if list, err := ae.s.ListPeriodicReviewRuns(ae.ctx, viewer, ae.p.Key, "", 10); err != nil || len(list) != 1 || !list[0].ReportWithheld || list[0].Summary != "" || list[0].FindingsCount != 0 {
+		t.Errorf("viewer's list = %+v err %v, want it withheld", list, err)
+	}
+
+	ae.finish(ae.take().ID, "failed", nil, "model unavailable")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	if got, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil || got.Status != periodicreview.StatusFailed {
+		t.Errorf("run = %+v err %v, want it failed rather than tried on a fallback", got, err)
+	}
+	ae.exec(`UPDATE periodic_review_runs SET status = ?, finished_at = NULL WHERE id = ?`, periodicreview.StatusQueued, run.ID)
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	if got, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil || got.Status != periodicreview.StatusFailed || !strings.Contains(got.Error, "snapshot") {
+		t.Errorf("queued run = %+v err %v, want it failed for its snapshot", got, err)
+	}
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Errorf("a job was started for it: %+v", w.Job)
 	}
 }

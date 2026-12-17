@@ -358,7 +358,7 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 		"--disable",
 		"--cadence", "daily", "--off", "--at", "06:30", "--wake-on-change", "--extra-prompt", "Focus on CI flakes",
 		"--model", "claude/opus", "--effort", "medium",
-		"--no-verify-coverage", "--no-auto-tasks", "--no-auto-requests",
+		"--no-verify-coverage", "--no-auto-tasks", "--no-auto-requests", "--allow-server-wide-auto-file",
 		"--timezone", "America/Chicago",
 	)
 	if code != 0 {
@@ -373,8 +373,11 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 	if cfg.Model.CLI != "claude" || cfg.Model.Model != "opus" || cfg.Model.Effort != "medium" {
 		t.Errorf("model mismatch: %+v", cfg.Model)
 	}
-	if cfg.VerifyCoverage || cfg.AutoFileTasks || cfg.AutoFileRequests || cfg.TimeZone != "America/Chicago" {
+	if cfg.VerifyCoverage || cfg.AutoFileTasks || cfg.AutoFileRequests || !cfg.AllowServerWideAutoFile || cfg.TimeZone != "America/Chicago" {
 		t.Errorf("global flags mismatch: %+v", cfg)
+	}
+	if _, errb, code := runCLIWithMock(t, srv, "WP", "health-review", "config", "--no-server-wide-auto-file"); code != 0 || cfg.AllowServerWideAutoFile {
+		t.Errorf("--no-server-wide-auto-file: code=%d err=%s on=%v", code, errb, cfg.AllowServerWideAutoFile)
 	}
 	if !strings.Contains(out, "disabled (timezone: America/Chicago)") {
 		t.Errorf("unexpected updated status output:\n%s", out)

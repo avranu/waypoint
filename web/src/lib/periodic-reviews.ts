@@ -45,6 +45,7 @@ export interface PeriodicReviewConfig {
   auto_file_tasks: boolean
   auto_file_requests: boolean
   auto_fix_safe?: boolean
+  /** Runs that read admin-only server-wide telemetry may file items too. */
   allow_server_wide_auto_file?: boolean
   daily: PeriodicReviewCadenceSchedule
   weekly: PeriodicReviewCadenceSchedule
