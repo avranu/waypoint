@@ -515,7 +515,7 @@ func (s *Service) doctorDuplicateIssuePRs(ctx context.Context, visible func(int6
 			Detail: strings.Join(detailLines, "\n"),
 			Next:   fmt.Sprintf("wp pr supersede %d --by %d (or close the redundant PR)", oldest.Number, newest.Number),
 			URL:    newest.URL,
-			key:    fmt.Sprintf("duplicate_issue_prs:%s:%s", strings.ToLower(gv.repo), gv.issueKey),
+			key:    fmt.Sprintf("duplicate_issue_prs:%d:%s:%s", gv.forgeID, strings.ToLower(gv.repo), gv.issueKey),
 		})
 	}
 	slices.SortStableFunc(out, func(a, b CIFinding) int {
@@ -675,14 +675,28 @@ func formatCanonicalSupersededNote(ref supersededCommentRef) string {
 // extractSupersededRef parses a comment body for a non-negated, non-quoted,
 // non-code-fenced statement that the PR is superseded by #M.
 func extractSupersededRef(body string) (supersededCommentRef, bool) {
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	for rawLine := range strings.SplitSeq(body, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
-			inFence = !inFence
-			continue
+		if len(line) >= 3 && (line[0] == '`' || line[0] == '~') {
+			ch := line[0]
+			n := 0
+			for n < len(line) && line[n] == ch {
+				n++
+			}
+			if n >= 3 {
+				if fenceLen == 0 {
+					fenceChar, fenceLen = ch, n
+					continue
+				}
+				if ch == fenceChar && n >= fenceLen && strings.TrimSpace(line[n:]) == "" {
+					fenceChar, fenceLen = 0, 0
+					continue
+				}
+			}
 		}
-		if inFence || line == "" || strings.HasPrefix(line, ">") {
+		if fenceLen > 0 || line == "" || strings.HasPrefix(line, ">") {
 			continue
 		}
 		if strings.HasSuffix(line, "?") {
@@ -719,30 +733,28 @@ func (s *Service) isTrustedSupersedeCommenter(ctx context.Context, f *Forge, pro
 		return true, nil
 	}
 	actor = strings.TrimSpace(actor)
-	if actor == "" {
+	if actor == "" || f == nil {
 		return false, nil
 	}
-	if f != nil && f.MirrorAccount != "" && strings.EqualFold(actor, f.MirrorAccount) {
+	if f.MirrorAccount != "" && strings.EqualFold(actor, f.MirrorAccount) {
 		return false, nil
 	}
-	if f != nil {
-		kind, _, err := s.forgeAccountErr(ctx, s.db.R, f, actor)
-		if err != nil {
-			return false, err
-		}
-		switch kind {
-		case forgeLoginAgentAcct:
+	kind, _, err := s.forgeAccountErr(ctx, s.db.R, f, actor)
+	if err != nil {
+		return false, err
+	}
+	switch kind {
+	case forgeLoginAgentAcct:
+		return true, nil
+	case forgeLoginPerson:
+		var disabled bool
+		err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(u.disabled, 0) FROM forge_people fp JOIN users u ON u.id = fp.user_id WHERE fp.forge_id = ? AND fp.login = ?`,
+			f.ID, actor).Scan(&disabled)
+		if err == nil && !disabled {
 			return true, nil
-		case forgeLoginPerson:
-			var disabled bool
-			err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(u.disabled, 0) FROM forge_people fp JOIN users u ON u.id = fp.user_id WHERE fp.forge_id = ? AND fp.login = ?`,
-				f.ID, actor).Scan(&disabled)
-			if err == nil && !disabled {
-				return true, nil
-			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return false, err
-			}
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
 		}
 	}
 	if projectID != 0 {
@@ -807,10 +819,19 @@ func (s *Service) doctorUnclosedSupersededPRs(ctx context.Context, visible func(
 		}
 		f, ok := forgeCache[pr.ForgeID]
 		if !ok {
-			if got, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
-				f = got
+			got, ferr := s.forgeByID(ctx, pr.ForgeID)
+			if ferr != nil {
+				if errors.Is(ferr, ErrNotFound) {
+					forgeCache[pr.ForgeID] = nil
+					continue
+				}
+				return out, ferr
 			}
+			f = got
 			forgeCache[pr.ForgeID] = f
+		}
+		if f == nil {
+			continue
 		}
 		rk := ciRepoKey(pr.ForgeID, pr.Repo)
 		projectID, ok := projectCache[rk]
@@ -866,7 +887,7 @@ func (s *Service) doctorUnclosedSupersededPRs(ctx context.Context, visible func(
 			}
 			var targetState string
 			if err := s.db.R.QueryRowContext(ctx, `SELECT state FROM pull_requests
-				WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND number = ? AND state IN ('open', 'draft', 'merged')
+				WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND number = ? AND state IN ('open', 'draft', 'merged') AND superseded_at IS NULL
 				ORDER BY id DESC LIMIT 1`,
 				pr.ForgeID, targetRepo, ref.number).Scan(&targetState); err != nil {
 				continue

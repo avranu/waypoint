@@ -831,16 +831,16 @@ func (s *Service) AddLink(ctx context.Context, actor *Actor, issueRef, rawURL, t
 	if err != nil {
 		return nil, err
 	}
-	if l.Kind == "pull" && l.Repo != "" && l.Number != nil {
+	if l.Kind == "pull" && l.URL != "" && l.Repo != "" && l.Number != nil {
 		var prID int64
 		_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM (
 			SELECT p.id FROM pull_requests p WHERE p.url = ? AND p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.outside = 0
 			UNION
-			SELECT p.id FROM pull_requests p LEFT JOIN forges f ON f.id = p.forge_id
+			SELECT p.id FROM pull_requests p JOIN forges f ON f.id = p.forge_id
 				WHERE p.repo = ? COLLATE NOCASE AND p.number = ? AND p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.outside = 0
-				  AND (? = '' OR coalesce(f.base_url, '') = '' OR instr(lower(?), lower(rtrim(f.base_url, '/')) || '/') = 1)
+				  AND f.base_url != '' AND instr(lower(?), lower(rtrim(f.base_url, '/')) || '/') = 1
 		) ORDER BY id DESC LIMIT 1`,
-			l.URL, l.Repo, *l.Number, l.URL, l.URL).Scan(&prID)
+			l.URL, l.Repo, *l.Number, l.URL).Scan(&prID)
 		if prID != 0 {
 			if pr, perr := s.prByID(ctx, s.db.R, prID); perr == nil {
 				if conflicts, derr := s.duplicateIssueConflicts(ctx, ctx, pr.ForgeID, pr.Repo, pr.ID, pr.HeadRef, pr.BaseRef, nil, []int64{issueID}, false); derr == nil && len(conflicts) > 0 {

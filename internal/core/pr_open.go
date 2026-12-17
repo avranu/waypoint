@@ -261,18 +261,20 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		res.Existing = true
 		if !in.AllowDuplicate {
-			if cur, perr := s.prByID(ctx, s.db.R, existing); perr == nil {
-				candRefs := append([]string{in.Issue, in.For}, in.Also...)
-				linkedIDs, lerr := s.prLinkedIssueIDs(ctx, cur)
-				if lerr != nil {
-					return nil, lerr
-				}
-				effBase := cmp(strings.TrimSpace(in.Base), cur.BaseRef)
-				if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, existing, cur.HeadRef, effBase, candRefs, linkedIDs, true); derr != nil {
-					return nil, derr
-				} else if len(conflicts) > 0 {
-					return nil, formatDuplicateArmError(cur, conflicts)
-				}
+			cur, perr := s.prByID(ctx, s.db.R, existing)
+			if perr != nil {
+				return nil, perr
+			}
+			candRefs := append([]string{in.Issue, in.For}, in.Also...)
+			linkedIDs, lerr := s.prLinkedIssueIDs(ctx, cur)
+			if lerr != nil {
+				return nil, lerr
+			}
+			effBase := cmp(strings.TrimSpace(in.Base), cur.BaseRef)
+			if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, existing, cur.HeadRef, effBase, candRefs, linkedIDs, true); derr != nil {
+				return nil, derr
+			} else if len(conflicts) > 0 {
+				return nil, formatDuplicateArmError(cur, conflicts)
 			}
 		}
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
@@ -375,7 +377,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if !in.AllowDuplicate {
 			candRefs := append([]string{in.Issue, in.For}, in.Also...)
-			if lockIDs := s.resolveCandidateIssueIDs(ctx, s.db.R, candRefs); len(lockIDs) > 0 {
+			lockIDs, lerr := s.resolveCandidateIssueIDs(ctx, s.db.R, candRefs)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if len(lockIDs) > 0 {
 				unlockIssues := s.lockIssueOpens(pick.ForgeID, pick.Repo, lockIDs)
 				defer unlockIssues()
 				if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, 0, in.Head, base, nil, lockIDs, true); derr != nil {

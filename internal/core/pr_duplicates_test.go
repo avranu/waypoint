@@ -332,11 +332,11 @@ func TestCIDoctorDuplicateIssuePRs(t *testing.T) {
 	for _, fn := range findings {
 		byKey[fn.key] = fn
 	}
-	fArmed, ok := byKey["duplicate_issue_prs:acme/app:"+issArmed.Key]
+	fArmed, ok := byKey[fmt.Sprintf("duplicate_issue_prs:%d:acme/app:%s", f.ID, issArmed.Key)]
 	if !ok || fArmed.Level != "problem" || !strings.Contains(fArmed.Next, "wp pr supersede 101 --by 102") {
 		t.Errorf("armed duplicate finding = %+v", fArmed)
 	}
-	fWarn, ok := byKey["duplicate_issue_prs:acme/app:"+issWarn.Key]
+	fWarn, ok := byKey[fmt.Sprintf("duplicate_issue_prs:%d:acme/app:%s", f.ID, issWarn.Key)]
 	if !ok || fWarn.Level != "warn" || !strings.Contains(fWarn.Next, "wp pr supersede 103 --by 104") {
 		t.Errorf("warn duplicate finding = %+v", fWarn)
 	}

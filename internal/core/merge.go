@@ -808,6 +808,13 @@ func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, s
 		}
 	}
 	err = s.write(ctx, actor, func(t *tx) error {
+		if !allowDuplicate {
+			if conflicts, derr := s.duplicateConflictsForPRTx(ctx, t, pr); derr != nil {
+				return derr
+			} else if len(conflicts) > 0 {
+				return formatDuplicateArmError(pr, conflicts)
+			}
+		}
 		agent := actor.AgentName()
 		if agent == "" && actor.Automation != nil {
 			agent = automationAgentPrefix + actor.Automation.Name

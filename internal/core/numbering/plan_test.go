@@ -244,6 +244,18 @@ func TestPlanDuplicateSuffixNotRenumbered(t *testing.T) {
 		}
 	})
 
+	t.Run("duplicate suffix inside a single PR is flagged and not renumbered", func(t *testing.T) {
+		moves, _, dups := Plan(mf("0324_a.sql"), []PR{
+			rpr(1, 784, -1, "0325_periodic_reviews.sql", "0326_periodic_reviews.sql"),
+		})
+		if len(moves) != 0 {
+			t.Fatalf("expected no moves, got %q", moveStrings(moves))
+		}
+		if len(dups) != 1 || dups[0].PR != 1 || dups[0].File != mig+"0326_periodic_reviews.sql" || dups[0].Existing != mig+"0325_periodic_reviews.sql" || dups[0].By != 784 {
+			t.Fatalf("dups = %+v", dups)
+		}
+	})
+
 	t.Run("bare numeric filenames without descriptive stem still renumber", func(t *testing.T) {
 		moves, _, dups := Plan(mf("0001.sql"), []PR{
 			rpr(1, 10, -1, "0002.sql"),

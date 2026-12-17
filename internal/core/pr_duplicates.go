@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -91,8 +93,9 @@ func (s *Service) repoOpenStackMapQ(ctx context.Context, q queryer, forgeID int6
 }
 
 // resolveCandidateIssueIDs resolves issue references into a sorted,
-// deduplicated slice of issue IDs (ignoring empty or unresolvable refs).
-func (s *Service) resolveCandidateIssueIDs(ctx context.Context, q queryer, refs []string) []int64 {
+// deduplicated slice of issue IDs. Missing issues are skipped, while real DB
+// read errors are returned so callers fail closed.
+func (s *Service) resolveCandidateIssueIDs(ctx context.Context, q queryer, refs []string) ([]int64, error) {
 	seen := map[int64]bool{}
 	var ids []int64
 	for _, ref := range refs {
@@ -101,14 +104,20 @@ func (s *Service) resolveCandidateIssueIDs(ctx context.Context, q queryer, refs 
 			continue
 		}
 		id, err := s.resolveIssueID(ctx, q, ref)
-		if err != nil || id == 0 || seen[id] {
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows) || IsInvalid(err) {
+				continue
+			}
+			return nil, err
+		}
+		if id == 0 || seen[id] {
 			continue
 		}
 		seen[id] = true
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	return ids
+	return ids, nil
 }
 
 // lockIssueOpens acquires per-(forge, repo, issue) locks in deterministic
@@ -182,12 +191,21 @@ func (s *Service) duplicateIssueConflictsDB(ctx context.Context, q queryer, forg
 			continue
 		}
 		id, err := s.resolveIssueID(ctx, q, ref)
-		if err != nil || id == 0 {
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows) || IsInvalid(err) {
+				continue
+			}
+			return nil, err
+		}
+		if id == 0 {
 			continue
 		}
 		var key string
 		if err := q.QueryRowContext(ctx, `SELECT pj.key || '-' || i.number FROM issues i JOIN projects pj ON pj.id = i.project_id WHERE i.id = ?`, id).Scan(&key); err != nil {
-			continue
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
 		}
 		addID(id, key)
 	}
@@ -197,7 +215,10 @@ func (s *Service) duplicateIssueConflictsDB(ctx context.Context, q queryer, forg
 		}
 		var key string
 		if err := q.QueryRowContext(ctx, `SELECT pj.key || '-' || i.number FROM issues i JOIN projects pj ON pj.id = i.project_id WHERE i.id = ?`, id).Scan(&key); err != nil {
-			continue
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
 		}
 		addID(id, key)
 	}

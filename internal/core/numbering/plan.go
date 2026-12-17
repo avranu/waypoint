@@ -186,13 +186,17 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string, dups []Duplica
 	for _, pr := range order {
 		fs := adds[pr.ID]
 		var prSuffixes []suffixClaim
+		inPRSuffix := map[suffixKey]string{}
 		if pr.Fixed {
 			for _, f := range fs {
 				if dir, suf, sok := FileSuffix(f.path); sok {
 					k := suffixKey{dir, suf}
 					if owner, exists := seenSuffix[k]; exists {
 						dups = append(dups, Duplicate{PR: pr.ID, File: f.path, Existing: owner.path, Why: owner.why, By: owner.by})
+					} else if prev, dupInPR := inPRSuffix[k]; dupInPR {
+						dups = append(dups, Duplicate{PR: pr.ID, File: f.path, Existing: prev, Why: WhyPR, By: pr.Number})
 					} else {
+						inPRSuffix[k] = f.path
 						prSuffixes = append(prSuffixes, suffixClaim{k: k, path: f.path})
 					}
 				}
@@ -220,6 +224,12 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string, dups []Duplica
 					final = append(final, f.n) // keep its number unmoved
 					continue
 				}
+				if prev, dupInPR := inPRSuffix[k]; dupInPR {
+					dups = append(dups, Duplicate{PR: pr.ID, File: f.path, Existing: prev, Why: WhyPR, By: pr.Number})
+					final = append(final, f.n) // keep its number unmoved
+					continue
+				}
+				inPRSuffix[k] = f.path
 				prSuffixes = append(prSuffixes, suffixClaim{k: k, path: f.path})
 			}
 			n, why, by := f.n, WhyAfter, 0
