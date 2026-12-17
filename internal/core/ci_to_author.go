@@ -544,6 +544,9 @@ func (s *Service) babysitHasIt(ctx context.Context, prID int64, head string) str
 		return "Waypoint's babysitting is " + b.Wait + " (leave dependency versions alone; Waypoint will re-run automatically)"
 	case b.State == BabysitResting && strings.HasPrefix(b.Wait, depAgeRerunPrefix):
 		return "Waypoint's babysitting is " + b.Wait
+	case b.State == BabysitResting && isBabysitQuotaWait(b.Wait):
+		// Never surface quota/guard details to agent sessions (WP-2396).
+		return "Waypoint's babysitting has deferred the next round and will resume automatically"
 	case b.State == BabysitNeedsPerson, b.State == BabysitResting, b.State == BabysitGaveUp:
 		return "Waypoint's babysitting handed it to a person"
 	}
