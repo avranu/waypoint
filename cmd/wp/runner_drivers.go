@@ -101,7 +101,7 @@ func claudeReadArgs(work string) ([]string, error) {
 		return nil, fmt.Errorf("the checkout's path %q has characters Claude Code's permission rules treat as patterns", dir)
 	}
 	rule := func(tool string) string { return tool + "(/" + dir + "/**)" }
-	return []string{"--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk",
+	return []string{"--tools", claudeReadTools, "--permission-mode", "dontAsk",
 		"--allowedTools", rule("Read"), rule("Grep"), rule("Glob")}, nil
 }
 
@@ -692,10 +692,28 @@ func (c *callClock) spent() string {
 // use "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
 // 1.25x input tokens; WP-2404). Edit/edit_run sessions that may pause >5m on
 // test slots keep the default TTL.
+//
+// claudeDisableAutoMemoryEnv and claudeRunnerSettings strip interactive
+// scaffolding from headless `claude -p` runner jobs while keeping
+// `--setting-sources user` so OAuth/subscription sign-ins, user env/auth
+// helpers, and Waypoint's safety hooks continue to work (WP-2486). Both
+// autoMemoryEnabled:false and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 are set for
+// defense-in-depth across Claude Code versions; explicit `--tools` lists omit
+// Agent/Skill/Monitor so personal agent_listing_delta and deferred interactive
+// tools are not injected (verified live against claude 2.1.347 for WP-2486:
+// under `--setting-sources user`, `--agents '{}'` left `~/.claude/agents/*.md`
+// and agent_listing_delta in place, while omitting Agent from `--tools`
+// removed them). TestClaudeDriverStripsInteractiveBloat pins both memory
+// switches together.
 const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 	claudeShortCacheTTL             = "5m"
+	claudeDisableAutoMemoryEnv      = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+	claudeRunnerSettings            = `{"permissions":{"deny":` + unattendedDenyJSON + `},"autoMemoryEnabled":false}`
+	claudeReadTools                 = "Read,Grep,Glob"
+	claudeEditTools                 = "Read,Grep,Glob,Edit,Write"
+	claudeEditRunTools              = "Read,Grep,Glob,Edit,Write,Bash"
 )
 
 // claudeExcludeDynamic reports whether the detected claude CLI supports
@@ -783,7 +801,8 @@ func claudeTokenUse(res *claudeEvent) tokenUse {
 
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
-		"--setting-sources", "user", "--strict-mcp-config", "--settings", unattendedSettings}
+		"--setting-sources", "user", "--strict-mcp-config",
+		"--disable-slash-commands", "--settings", claudeRunnerSettings}
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
@@ -796,7 +815,10 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
 	}
-	env := map[string]string{runnerJobEnv: "1"}
+	env := map[string]string{
+		runnerJobEnv:               "1",
+		claudeDisableAutoMemoryEnv: "1",
+	}
 	switch in.perm() {
 	case "read":
 		more, err := claudeReadArgs(work)
@@ -804,12 +826,13 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return nil, err
 		}
 		args = append(args, more...)
+		env[runnerReadJobEnv] = "1"
 		env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
 		env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
 	case "edit_run":
-		args = append(args, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Grep,Glob,Edit,Write,Bash")
+		args = append(args, "--tools", claudeEditRunTools, "--permission-mode", "acceptEdits", "--allowedTools", claudeEditRunTools)
 	default:
-		args = append(args, "--permission-mode", "acceptEdits")
+		args = append(args, "--tools", claudeEditTools, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}

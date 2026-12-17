@@ -40,6 +40,7 @@ func TestHookResumeAsksOnlyOwn(t *testing.T) {
 }
 
 func TestSessionStartResumeSkipsDuplicateHint(t *testing.T) {
+	interactiveSession(t)
 	t.Setenv("WAYPOINT_SESSION", "")
 	var reply string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

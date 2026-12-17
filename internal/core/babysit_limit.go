@@ -57,12 +57,12 @@ func roundLimited(job *RunnerJob) bool {
 	if job.State != "failed" {
 		return false
 	}
+	if e, ok := escalationOf(job.Input); ok {
+		return escalationRefused(job.Error, cmp(e.CLI, claudeCLI), e.Model)
+	}
 	at := agentFailure.FindStringIndex(job.Error)
 	if at == nil {
 		return false
-	}
-	if _, ok := escalationOf(job.Input); ok {
-		return fableRefused(job.Error)
 	}
 	return limitText(job.Error[at[1]:])
 }
@@ -120,7 +120,12 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	if b.limits == nil {
 		b.limits = map[string]cliLimit{}
 	}
-	b.limits[jobCLI] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
+	// An escalated round that was refused retries immediately on its asked-for
+	// model (until == now); preserve any later existing backoff on jobCLI
+	// (e.g. a real Antigravity assessor limit already recorded in b.limits).
+	if prev := b.limits[jobCLI]; !escalated || prev.Until <= until.UnixMilli() {
+		b.limits[jobCLI] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
+	}
 	// The fault wait holds rounds on every CLI (roundRunnerWait), so this one
 	// only ran because it was over; that it ran ends the faults in a row.
 	b.faultUntil, b.JobID = 0, 0

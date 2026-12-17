@@ -1328,7 +1328,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if err != nil {
 					return err
 				}
-				if input, err = s.escalateClaim(ctx, t, r, &claimedJob{id: c.ID, cli: cli, input: input, source: source, sourceID: sid}); err != nil {
+				if input, cli, err = s.escalateClaim(ctx, t, r, &claimedJob{id: c.ID, kind: c.Kind, cli: cli, input: input, source: source, sourceID: sid}); err != nil {
 					return err
 				}
 				c.Input = json.RawMessage(input)
