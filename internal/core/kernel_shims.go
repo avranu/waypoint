@@ -3,9 +3,11 @@ package core
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
 
@@ -85,3 +87,45 @@ func truncateBytes(s string, n int) string           { return kernel.TruncateByt
 func sameSHA(a, b string) bool                       { return kernel.SameSHA(a, b) }
 func clipRunes(s string, n int) string               { return kernel.ClipRunes(s, n) }
 func ptr[T any](v T) *T                              { return kernel.Ptr(v) }
+func itoa(n int) string                              { return strconv.Itoa(n) }
+
+// The project domain's unchecked helpers, under the names core used before the move.
+var (
+	roleNames  = project.RoleNames
+	categories = project.Categories
+)
+
+func roleFromName(n string) (int, bool)                     { return project.RoleFromName(n) }
+func validCategory(c string) bool                           { return project.ValidCategory(c) }
+func isClosed(cat string) bool                              { return project.IsClosed(cat) }
+func matchProjectRef(all []*Project, ref string) []*Project { return project.MatchRef(all, ref) }
+func minText(m int) string                                  { return project.MinText(m) }
+
+func (s *Service) projectByID(ctx context.Context, q queryer, id int64) (*Project, error) {
+	return s.projects.ByID(ctx, q, id)
+}
+func (s *Service) projectByRef(ctx context.Context, q queryer, ref string) (*Project, error) {
+	return s.projects.ByRef(ctx, q, ref)
+}
+func (s *Service) projectRole(ctx context.Context, q queryer, actor *Actor, projectID int64) (int, error) {
+	return s.projects.Role(ctx, q, actor, projectID)
+}
+func (s *Service) requireProjectRole(ctx context.Context, q queryer, actor *Actor, projectID int64, min int) error {
+	return s.projects.RequireRole(ctx, q, actor, projectID, min)
+}
+func (s *Service) hasShareInProject(ctx context.Context, q queryer, actor *Actor, projectID int64) bool {
+	return s.projects.HasShare(ctx, q, actor, projectID)
+}
+func (s *Service) handOverProjects(ctx context.Context, t *kernel.Tx, userID, by int64) error {
+	return s.projects.HandOver(ctx, t, userID, by)
+}
+func (s *Service) sweepLooks(ctx context.Context) { s.projects.SweepLooks(ctx) }
+func (s *Service) statuses(ctx context.Context, q queryer, projectID int64) ([]Status, error) {
+	return s.projects.Statuses(ctx, q, projectID)
+}
+func (s *Service) labels(ctx context.Context, q queryer, projectID int64) ([]Label, error) {
+	return s.projects.Labels(ctx, q, projectID)
+}
+func (s *Service) members(ctx context.Context, q queryer, projectID int64) ([]Member, error) {
+	return s.projects.Members(ctx, q, projectID)
+}

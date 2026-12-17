@@ -12,6 +12,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
@@ -366,3 +367,38 @@ type (
 var ErrEgressBlocked = egress.ErrBlocked
 
 func PublicError(err error) string { return egress.PublicError(err) }
+
+// The project domain's types, constants and helpers (internal/core/project, WP-2497).
+type (
+	Project         = project.Project
+	ProjectSettings = project.Settings
+	ProjectInput    = project.Input
+	Status          = project.Status
+	StatusInput     = project.StatusInput
+	Label           = project.Label
+	LabelInput      = project.LabelInput
+	Member          = project.Member
+	TagUse          = project.TagUse
+	Sprint          = project.Sprint
+	StallPolicy     = project.StallPolicy
+)
+
+const (
+	CatBacklog    = project.CatBacklog
+	CatTodo       = project.CatTodo
+	CatInProgress = project.CatInProgress
+	CatDone       = project.CatDone
+	CatCanceled   = project.CatCanceled
+
+	LookAuto      = project.LookAuto
+	LookGenerated = project.LookGenerated
+	LookCustom    = project.LookCustom
+	LookPlain     = project.LookPlain
+)
+
+var (
+	DefaultTags        = project.DefaultTags
+	DefaultStallPolicy = project.DefaultStallPolicy
+)
+
+func SuggestKey(name string) string { return project.SuggestKey(name) }

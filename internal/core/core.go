@@ -25,6 +25,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
@@ -84,6 +85,9 @@ type emailService = email.Service
 // usersService is the users domain's operations, embedded the same way.
 type usersService = users.Service
 
+// projectService is the project domain's operations, embedded the same way.
+type projectService = project.Service
+
 // pipelineService is the quality pipeline domain's operations, embedded the same way.
 type pipelineService = pipeline.Service
 
@@ -94,6 +98,7 @@ type alignmentService = alignment.Service
 type Service struct {
 	*emailService
 	*usersService
+	*projectService
 	*pipelineService
 	*alignmentService
 
@@ -111,6 +116,7 @@ type Service struct {
 	k              *kernel.Kernel
 	mailer         *email.Mailer    // no access checks: automation sends through it
 	users          *users.Store     // no access checks: sign-in, and what other domains need
+	projects       *project.Store   // no access checks: project lookups and role checks
 	pipelines      *pipeline.Store  // no access checks: review rounds & efficacy sync
 	stages         *stages.Store    // no access checks: structured multi-stage workflows (WP-2076)
 	alignmentStore *alignment.Store // no access checks: behavioral alignment engine & telemetry (WP-2277)
@@ -345,6 +351,66 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		BeforeDelete: s.handOverProjects,
 	})
 	s.usersService = users.New(s.users)
+	s.projects = project.NewStore(s.k, s.users, project.Hooks{
+		CreateDefaultAutomations: func(ctx context.Context, t *kernel.Tx, projectID int64) error {
+			return s.createDefaultAutomations(ctx, &tx{Tx: t, s: s}, projectID)
+		},
+		GuestOpenCount: func(ctx context.Context, actor *kernel.Actor, key string) (int, error) {
+			res, err := s.Search(ctx, actor, SearchParams{Query: "is:open", Project: key, Limit: 1})
+			if err != nil {
+				return 0, err
+			}
+			return res.Total, nil
+		},
+		ListSprints: s.listSprints,
+		MoveStatusIssues: func(ctx context.Context, t *kernel.Tx, actor *kernel.Actor, statusID int64, targetName string) error {
+			ids, err := kernel.QueryIDs(ctx, t, `SELECT id FROM issues WHERE status_id = ?`, statusID)
+			if err != nil {
+				return err
+			}
+			wt := &tx{Tx: t, s: s}
+			for _, id := range ids {
+				i, err := s.issueByID(ctx, wt, id, false)
+				if err != nil {
+					return err
+				}
+				if err := s.applyPatch(ctx, wt, actor, i, IssuePatch{Status: &targetName}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		BeforeDeleteProject: func(ctx context.Context, t *kernel.Tx, projectID int64) error {
+			rows, err := t.QueryContext(ctx, `SELECT forge_id, repo, hook_id FROM project_repos WHERE project_id = ? AND hook_id != ''`, projectID)
+			if err != nil {
+				return err
+			}
+			var hooks []*repoHookJob
+			for rows.Next() {
+				var forgeID int64
+				j := &repoHookJob{}
+				if err := rows.Scan(&forgeID, &j.repo, &j.hookID); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				if f, err := s.forgeByID(ctx, forgeID); err == nil {
+					j.remove = f
+					hooks = append(hooks, j)
+				}
+			}
+			rerr := rows.Err()
+			_ = rows.Close()
+			if rerr != nil {
+				return rerr
+			}
+			for _, j := range hooks {
+				t.Emit(withHint(&Event{Kind: EvRepoHook}, j))
+			}
+			return nil
+		},
+		PublishEvent: s.Hub.Publish,
+	})
+	s.projectService = project.New(s.projects)
 	s.stages = stages.NewStore(s.k)
 	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {

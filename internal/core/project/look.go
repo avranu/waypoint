@@ -1,4 +1,4 @@
-package core
+package project
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // Project look (WP-65). A project's look is its icon (an emoji), colour and
@@ -25,57 +27,57 @@ const (
 	LookPlain     = "plain"
 )
 
-// lookColors and lookBackgrounds are what Waypoint chooses from: the
+// LookColors and LookBackgrounds are what Waypoint chooses from: the
 // swatches and background presets project settings offers (PROJECT_COLORS and
 // BACKGROUNDS in web/src/lib/theme.ts; a test keeps them together). Every
 // colour has readable text on it in light and dark (the app picks black or
 // white text by the colour), and every background is a translucent wash the
 // panels sit on.
 var (
-	lookColors = []string{
+	LookColors = []string{
 		"#6366f1", "#8b5cf6", "#ec4899", "#ef4444", "#f97316",
 		"#eab308", "#22c55e", "#14b8a6", "#0ea5e9", "#64748b",
 	}
-	lookBackgrounds = []string{"dawn", "ocean", "forest", "dusk", "sand", "graphite", "grid"}
+	LookBackgrounds = []string{"dawn", "ocean", "forest", "dusk", "sand", "graphite", "grid"}
 )
 
-// defaultLook is what "Reset to default" shows: no icon or background, and a
+// DefaultLook is what "Reset to default" shows: no icon or background, and a
 // palette colour that follows from the key, so projects still differ.
-func defaultLook(key string) lookChoice {
+func DefaultLook(key string) LookChoice {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(strings.ToUpper(key)))
-	n := uint64(h.Sum32()) % uint64(len(lookColors))
-	return lookChoice{Color: lookColors[n]}
+	n := uint64(h.Sum32()) % uint64(len(LookColors))
+	return LookChoice{Color: LookColors[n]}
 }
 
-// lookChoice is an icon, colour and background.
-type lookChoice struct {
+// LookChoice is an icon, colour and background.
+type LookChoice struct {
 	Icon       string `json:"icon"`
 	Color      string `json:"color"`
 	Background string `json:"background"`
 }
 
-// validate checks a look; nothing outside the palette gets stored.
-func (l *lookChoice) validate() error {
+// Validate checks a look; nothing outside the palette gets stored.
+func (l *LookChoice) Validate() error {
 	l.Icon = strings.TrimSpace(l.Icon)
 	l.Color = strings.ToLower(strings.TrimSpace(l.Color))
 	l.Background = strings.TrimSpace(l.Background)
-	if !validEmoji(l.Icon) {
-		return fmt.Errorf("icon %q is not a single emoji", excerpt(l.Icon, 20))
+	if !ValidEmoji(l.Icon) {
+		return fmt.Errorf("icon %q is not a single emoji", kernel.Excerpt(l.Icon, 20))
 	}
-	if !slices.Contains(lookColors, l.Color) {
-		return fmt.Errorf("colour %q is not in the palette", excerpt(l.Color, 20))
+	if !slices.Contains(LookColors, l.Color) {
+		return fmt.Errorf("colour %q is not in the palette", kernel.Excerpt(l.Color, 20))
 	}
-	if !slices.Contains(lookBackgrounds, l.Background) {
-		return fmt.Errorf("background %q is not a preset", excerpt(l.Background, 20))
+	if !slices.Contains(LookBackgrounds, l.Background) {
+		return fmt.Errorf("background %q is not a preset", kernel.Excerpt(l.Background, 20))
 	}
 	return nil
 }
 
-// validEmoji says whether s is one emoji: pictographs (or flag letters)
+// ValidEmoji says whether s is one emoji: pictographs (or flag letters)
 // joined or varied with selectors, skin tones and joiners, in at most 14 code
 // points. Text, digits and punctuation fail.
-func validEmoji(s string) bool {
+func ValidEmoji(s string) bool {
 	n := utf8.RuneCountInString(s)
 	if n == 0 || n > 14 || !utf8.ValidString(s) {
 		return false
@@ -236,11 +238,11 @@ func leastUsed(options []string, use map[string]int, avoid, salt string) string 
 	return best
 }
 
-// pickLook chooses a look for p without any model (WP-108): an icon from its
+// PickLook chooses a look for p without any model (WP-108): an icon from its
 // words (or a stable fallback), and the colour and background the other
 // projects (taken) use least, so projects stand apart. avoid is the look being
 // replaced; none of its parts is chosen again. The result is deterministic.
-func pickLook(p *Project, taken []lookChoice, avoid lookChoice) lookChoice {
+func PickLook(p *Project, taken []LookChoice, avoid LookChoice) LookChoice {
 	salt := p.Key + "|" + avoid.Icon + avoid.Color + avoid.Background
 	icons := map[string]bool{}
 	colorUse := map[string]int{}
@@ -254,7 +256,7 @@ func pickLook(p *Project, taken []lookChoice, avoid lookChoice) lookChoice {
 		}
 		pairs[[2]string{t.Color, t.Background}] = true
 	}
-	var l lookChoice
+	var l LookChoice
 	matches := iconCandidates(p)
 	free := func(icon string) bool { return !icons[icon] && icon != avoid.Icon }
 	for _, ic := range matches {
@@ -284,8 +286,8 @@ func pickLook(p *Project, taken []lookChoice, avoid lookChoice) lookChoice {
 	if l.Icon == "" {
 		l.Icon = fallbackIcons[hash32(salt)%uint32(len(fallbackIcons))]
 	}
-	l.Color = leastUsed(lookColors, colorUse, avoid.Color, salt)
-	opts := slices.Clone(lookBackgrounds)
+	l.Color = leastUsed(LookColors, colorUse, avoid.Color, salt)
+	opts := slices.Clone(LookBackgrounds)
 	if fresh := slices.DeleteFunc(slices.Clone(opts), func(b string) bool { return pairs[[2]string{l.Color, b}] }); len(fresh) > 0 {
 		opts = fresh
 	}
@@ -297,15 +299,15 @@ func pickLook(p *Project, taken []lookChoice, avoid lookChoice) lookChoice {
 // something has decided (not the undecided defaults).
 func takenLooks(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, except int64) ([]lookChoice, error) {
+}, except int64) ([]LookChoice, error) {
 	rows, err := q.QueryContext(ctx, `SELECT icon, color, background FROM projects WHERE id != ? AND archived = 0 AND look != 'auto'`, except)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []lookChoice
+	var out []LookChoice
 	for rows.Next() {
-		var l lookChoice
+		var l LookChoice
 		if err := rows.Scan(&l.Icon, &l.Color, &l.Background); err != nil {
 			return nil, err
 		}
@@ -316,14 +318,14 @@ func takenLooks(ctx context.Context, q interface {
 }
 
 // proposeLook picks a project's look and checks it.
-func (s *Service) proposeLook(ctx context.Context, p *Project, avoid lookChoice) (lookChoice, error) {
-	taken, err := takenLooks(ctx, s.db.R, p.ID)
+func (st *Store) proposeLook(ctx context.Context, p *Project, avoid LookChoice) (LookChoice, error) {
+	taken, err := takenLooks(ctx, st.k.DB.R, p.ID)
 	if err != nil {
-		return lookChoice{}, err
+		return LookChoice{}, err
 	}
-	l := pickLook(p, taken, avoid)
-	if err := l.validate(); err != nil {
-		return lookChoice{}, fmt.Errorf("picked an invalid look: %w", err)
+	l := PickLook(p, taken, avoid)
+	if err := l.Validate(); err != nil {
+		return LookChoice{}, fmt.Errorf("picked an invalid look: %w", err)
 	}
 	return l, nil
 }
@@ -331,12 +333,12 @@ func (s *Service) proposeLook(ctx context.Context, p *Project, avoid lookChoice)
 // saveLook stores a look and who decided it. With onlyAuto it changes nothing
 // unless the project is still undecided, so a person's edit made meanwhile
 // wins. It reports whether it changed the project.
-func (s *Service) saveLook(ctx context.Context, actor *Actor, p *Project, l lookChoice, state, detail string, onlyAuto bool) (bool, error) {
+func (st *Store) saveLook(ctx context.Context, actor *kernel.Actor, p *Project, l LookChoice, state, detail string, onlyAuto bool) (bool, error) {
 	changed := false
-	err := s.write(ctx, actor, func(t *tx) error {
+	err := st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		sets, args := "color = ?, icon = ?, background = ?, look = ?", []any{l.Color, l.Icon, l.Background, state}
 		if !onlyAuto {
-			sets, args = sets+", updated_at = ?", append(args, s.nowMS())
+			sets, args = sets+", updated_at = ?", append(args, st.k.NowMS())
 		}
 		q := `UPDATE projects SET ` + sets + ` WHERE id = ?`
 		args = append(args, p.ID)
@@ -351,8 +353,8 @@ func (s *Service) saveLook(ctx context.Context, actor *Actor, p *Project, l look
 			return nil
 		}
 		changed = true
-		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: p.ID, Field: "look", New: state})
-		t.audit(AuditEntry{Action: "project.look", Category: AuditSettings, ProjectID: p.ID, TargetType: "project",
+		t.Emit(&kernel.Event{Kind: EvUpdated, ProjectID: p.ID, Field: "look", New: state})
+		t.Audit(kernel.AuditEntry{Action: "project.look", Category: kernel.AuditSettings, ProjectID: p.ID, TargetType: "project",
 			TargetID: p.ID, Target: p.Name, Detail: detail})
 		return nil
 	})
@@ -362,53 +364,53 @@ func (s *Service) saveLook(ctx context.Context, actor *Actor, p *Project, l look
 // RegenerateLook ("Pick another") picks a look for the project that differs
 // from the current one in icon, colour and background, and replaces it, a
 // person's own choices included (the owner asked).
-func (s *Service) RegenerateLook(ctx context.Context, actor *Actor, ref string) (*Project, error) {
+func (s *Service) RegenerateLook(ctx context.Context, actor *kernel.Actor, ref string) (*Project, error) {
 	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
-	p, err := s.projectByRef(ctx, s.db.R, ref)
+	p, err := s.st.ByRef(ctx, s.st.k.DB.R, ref)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleOwner); err != nil {
+	if err := s.st.RequireRole(ctx, s.st.k.DB.R, actor, p.ID, kernel.RoleOwner); err != nil {
 		return nil, err
 	}
-	l, err := s.proposeLook(ctx, p, lookChoice{Icon: p.Icon, Color: strings.ToLower(p.Color), Background: p.Background})
+	l, err := s.st.proposeLook(ctx, p, LookChoice{Icon: p.Icon, Color: strings.ToLower(p.Color), Background: p.Background})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.saveLook(ctx, actor, p, l, LookGenerated, "picked another look", false); err != nil {
+	if _, err := s.st.saveLook(ctx, actor, p, l, LookGenerated, "picked another look", false); err != nil {
 		return nil, err
 	}
-	return s.GetProject(ctx, actor, itoa64(p.ID))
+	return s.GetProject(ctx, actor, kernel.Itoa64(p.ID))
 }
 
 // ResetLook puts the project's look back to the default and keeps Waypoint
 // from styling it again until someone presses "Pick another".
-func (s *Service) ResetLook(ctx context.Context, actor *Actor, ref string) (*Project, error) {
+func (s *Service) ResetLook(ctx context.Context, actor *kernel.Actor, ref string) (*Project, error) {
 	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
-	p, err := s.projectByRef(ctx, s.db.R, ref)
+	p, err := s.st.ByRef(ctx, s.st.k.DB.R, ref)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleOwner); err != nil {
+	if err := s.st.RequireRole(ctx, s.st.k.DB.R, actor, p.ID, kernel.RoleOwner); err != nil {
 		return nil, err
 	}
-	if _, err := s.saveLook(ctx, actor, p, defaultLook(p.Key), LookPlain, "reset to the default look", false); err != nil {
+	if _, err := s.st.saveLook(ctx, actor, p, DefaultLook(p.Key), LookPlain, "reset to the default look", false); err != nil {
 		return nil, err
 	}
-	return s.GetProject(ctx, actor, itoa64(p.ID))
+	return s.GetProject(ctx, actor, kernel.Itoa64(p.ID))
 }
 
-// sweepLooks styles projects still undecided: ones from before looks were
+// SweepLooks styles projects still undecided: ones from before looks were
 // picked automatically, or created some other way. It runs with the hourly
 // jobs, which also run at startup.
-func (s *Service) sweepLooks(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM projects WHERE look = 'auto' AND archived = 0 ORDER BY id LIMIT 200`)
+func (st *Store) SweepLooks(ctx context.Context) {
+	rows, err := st.k.DB.R.QueryContext(ctx, `SELECT id FROM projects WHERE look = 'auto' AND archived = 0 ORDER BY id LIMIT 200`)
 	if err != nil {
-		s.log.WarnContext(ctx, "look sweep", "err", err)
+		st.k.Log.WarnContext(ctx, "look sweep", "err", err)
 		return
 	}
 	var ids []int64
@@ -416,7 +418,7 @@ func (s *Service) sweepLooks(ctx context.Context) {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			s.log.WarnContext(ctx, "look sweep", "err", err)
+			st.k.Log.WarnContext(ctx, "look sweep", "err", err)
 			return
 		}
 		ids = append(ids, id)
@@ -424,29 +426,29 @@ func (s *Service) sweepLooks(ctx context.Context) {
 	err = rows.Err()
 	_ = rows.Close()
 	if err != nil {
-		s.log.WarnContext(ctx, "look sweep", "err", err)
+		st.k.Log.WarnContext(ctx, "look sweep", "err", err)
 		return
 	}
 	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.styleProject(ctx, id); err != nil {
-			s.log.Info("project look skipped", "project", id, "err", err)
+		if err := st.styleProject(ctx, id); err != nil {
+			st.k.Log.InfoContext(ctx, "project look skipped", "project", id, "err", err)
 		}
 	}
 }
 
 // styleProject picks and saves a look for a project nobody has styled.
-func (s *Service) styleProject(ctx context.Context, id int64) error {
-	p, err := s.projectByID(ctx, s.db.R, id)
+func (st *Store) styleProject(ctx context.Context, id int64) error {
+	p, err := st.ByID(ctx, st.k.DB.R, id)
 	if err != nil || p.Look != LookAuto {
 		return err
 	}
-	l, err := s.proposeLook(ctx, p, lookChoice{})
+	l, err := st.proposeLook(ctx, p, LookChoice{})
 	if err != nil {
 		return err
 	}
-	_, err = s.saveLook(ctx, SystemActor(), p, l, LookGenerated, "picked automatically", true)
+	_, err = st.saveLook(ctx, kernel.SystemActor(), p, l, LookGenerated, "picked automatically", true)
 	return err
 }
