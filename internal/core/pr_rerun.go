@@ -123,7 +123,8 @@ func (s *Service) RerunPullRequest(ctx context.Context, actor *Actor, prID int64
 	case res.Active > 0:
 		refused = kernel.Invalid("%s's runs on %s are still going: a failed job can be re-run when its run ends (wp pr wait %d)", ref, short(pr.HeadSHA), pr.Number)
 	default:
-		if pr.CIState == CIFailed && s.candEjectText(rec, pr) != "" {
+		if s.candEjectText(rec, pr) != "" {
+			s.log.InfoContext(ctx, "pr rerun refused: failure came from an ended merge-line candidate", "pr", pr.ID, "head", short(pr.HeadSHA))
 			what := "its failure came from"
 			if len(failedChecks) > 0 {
 				names := make([]string, 0, len(failedChecks))

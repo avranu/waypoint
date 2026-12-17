@@ -47,6 +47,9 @@ func (s *Service) sharedTimeoutOf(ctx context.Context, pr *PullRequest) *sharedT
 	rows, err := s.db.R.QueryContext(ctx, `SELECT c.name, c.log FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
 		WHERE h.forge_id = ? AND h.repo = ? COLLATE NOCASE AND h.sha = ? AND c.state = 'failed'`, pr.ForgeID, pr.Repo, pr.HeadSHA)
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read failed checks for shared CI failure", "pr", pr.ID, "err", err)
+		}
 		return nil
 	}
 	ev := &sharedTimeoutEvidence{}
@@ -76,8 +79,15 @@ func (s *Service) sharedTimeoutOf(ctx context.Context, pr *PullRequest) *sharedT
 		ev.checks = append(ev.checks, name)
 		kinds[evidenceKind(checkJobName(name))] = true
 	}
+	rerr := rows.Err()
 	rows.Close()
-	if rows.Err() != nil || len(ev.checks) == 0 {
+	if rerr != nil {
+		if readFault(rerr) {
+			s.log.WarnContext(ctx, "read failed checks for shared CI failure", "pr", pr.ID, "err", rerr)
+		}
+		return nil
+	}
+	if len(ev.checks) == 0 {
 		return nil
 	}
 	slices.Sort(ev.checks)
@@ -158,7 +168,9 @@ func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds m
 	read := func(query string, args []any, label func(n int, sha string) string) bool {
 		rows, err := s.db.R.QueryContext(ctx, query, args...)
 		if err != nil {
-			s.log.Debug("read the OOM kills of other commits", "pr", pr.ID, "err", err)
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read the OOM kills of other commits", "pr", pr.ID, "err", err)
+			}
 			return false
 		}
 		defer rows.Close()
@@ -171,6 +183,9 @@ func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds m
 			}
 			note(sha, label(n, sha))
 			found = found || !sameSHA(sha, pr.HeadSHA)
+		}
+		if err := rows.Err(); err != nil && readFault(err) {
+			s.log.WarnContext(ctx, "read the OOM kills of other commits", "pr", pr.ID, "err", err)
 		}
 		return found
 	}
@@ -195,8 +210,8 @@ func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds m
 // report, Forgejo runner's exitcode '137', or a process killed with 137.
 var oomKillRE = lazyre.New(`(?i)\b(?:compile|link|asm|cgo|vet|go build)(?:\.exe)?: signal: killed\b|fatal error: (?:runtime: )?out of memory|\bOOMKilled\b|\bout of memory: kill(?:ed)? process|^(?:exit status|(?:error: )?process completed with exit code) 137\b|^killed$|^[^:]+: line \d+:\s+\d+ killed(?:\s|$)|\[runner\]: exitcode '137'`)
 
-// goSourceErrorRE is a compiler's or Go linter's error in a source file:
-// "x.go:12:3: undefined: y".
+// goSourceErrorRE matches a Go file:line diagnostic from the compiler or Go
+// linters ("x.go:12:3: ...").
 var goSourceErrorRE = lazyre.New(`^\S+\.go:\d+(?::\d+)?: `)
 
 // stepFailedExitRE is a CI step wrapper's failure header or annotation carrying
@@ -208,9 +223,10 @@ var stepFailedExitRE = lazyre.New(`^(?:=== .+ failed \(exit (\d+)\) ===|::error(
 // "golangci-lint: exit=137 duration=412s".
 var toolExitRE = lazyre.New(`^[a-zA-Z0-9_.-]+: exit=(\d+)(?:\s|$)`)
 
-// lintFailureRE is a non-Go-compiler lint finding (gofmt, TypeScript,
-// Prettier, ESLint) that marks a real code failure.
-var lintFailureRE = lazyre.New(`^gofmt: unformatted files:|\berror TS\d+:|^Code style issues found in |^✖ \d+ problems? `)
+// otherFailureRE matches non-Go-compiler failure lines (gofmt, TypeScript,
+// Prettier, ESLint problem summary, pytest, cargo test) so a job with a
+// real code or test failure beside a kill is not classed as OOM-only.
+var otherFailureRE = lazyre.New(`^gofmt: unformatted files:|\berror TS\d+:|^Code style issues found in |^✖ \d+ problems? |^(?:FAILED|ERROR) \S+(?:::| - )|^test result: FAILED`)
 
 func stepExitCode(t string) (string, bool) {
 	if m := stepFailedExitRE.FindStringSubmatch(t); m != nil {
@@ -250,7 +266,7 @@ func onlyOOMFailures(lines []string) bool {
 			}
 		}
 		switch {
-		case strings.HasPrefix(t, "--- FAIL:"), goSourceErrorRE.MatchString(t), lintFailureRE.MatchString(t):
+		case strings.HasPrefix(t, "--- FAIL:"), goSourceErrorRE.MatchString(t), otherFailureRE.MatchString(t):
 			return false
 		case oomKillRE.MatchString(t):
 			killed = true
