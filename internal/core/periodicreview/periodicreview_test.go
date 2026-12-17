@@ -459,11 +459,11 @@ func TestBuildReviewAndVerifyPrompts(t *testing.T) {
 		t.Fatalf("daily prompt should not contain weekly check quota_and_openllms")
 	}
 
-	// Gateway review prompt explicitly notes no CLI/tools and instructs empty filed_items.
+	// Gateway review prompt explicitly notes no CLI/tools, so it files and fixes nothing.
 	gwPrompt := BuildGatewayReviewPrompt("WP", "Waypoint", CadenceDaily, cfg, snap, delta)
 	for _, want := range []string{
 		"Tool-less gateway execution",
-		"Leave `filed_items` empty",
+		"Leave `filed_items` and `auto_fixes` empty",
 		"findings[].recommended_action",
 		`<deterministic_snapshot untrusted="true">`,
 	} {
