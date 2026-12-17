@@ -2399,4 +2399,62 @@ func TestMultiModelCouncilSonnetReviewFixes(t *testing.T) {
 			t.Fatalf("RerunAudit lost council metadata: target_family=%q no_openllms_feedback=%d", gotTF, gotNoFB)
 		}
 	})
+
+	t.Run("deepseek_council_routes_via_openllms_gateway_end_to_end", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		gw := &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
+		a.s.LLM = gw
+		if err := a.s.EnsureLLMGateway(a.ctx, GatewaySetup{BaseURL: "https://openllms.test", APIKey: "k", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		chain, usesGW := a.s.councilChainForFamily(a.ctx, "deepseek", "", true)
+		if !usesGW || len(chain) != 1 || chain[0].CLI != GatewayCLI || chain[0].Model != gatewayAuditModel {
+			t.Fatalf("councilChainForFamily(deepseek) = (%+v, usesGW=%v), want ([gateway/audit], true)", chain, usesGW)
+		}
+		ex := gatewayExcludeExceptFamily("deepseek")
+		if len(ex) > 32 {
+			t.Fatalf("gatewayExcludeExceptFamily(deepseek) exceeded 32 globs: %d", len(ex))
+		}
+		for _, dsModel := range []string{
+			"orcarouter/deepseek/deepseek-v4.1-flash-free",
+			"ovh/DeepSeek-V4.1-Flash-1017",
+			"inferx/deepseek-v4.1-flash-1017-basic",
+		} {
+			if fam := modelFamilyOf(dsModel); fam != "deepseek" {
+				t.Errorf("modelFamilyOf(%q) = %q, want deepseek", dsModel, fam)
+			}
+			for _, g := range ex {
+				if gatewayGlobMatch(g, dsModel) {
+					t.Errorf("gatewayExcludeExceptFamily(deepseek) unexpectedly excluded %q via %q", dsModel, g)
+				}
+			}
+			job := &gatewayJob{in: AgentJob{CLI: GatewayCLI, Model: gatewayAuditModel, GatewayTargetFamily: "deepseek", GatewayExclude: ex}}
+			v := a.s.gatewayView(a.ctx, job, &gatewayTask{
+				ID:       "tk-ds-ok",
+				Status:   GatewayTaskSucceeded,
+				ServedBy: dsModel,
+				Result: &struct {
+					Text string          `json:"text"`
+					JSON json.RawMessage `json:"json"`
+				}{Text: `{"summary":"clean","findings":[]}`},
+			})
+			if v.Status != GatewayTaskSucceeded {
+				t.Errorf("gatewayView rejected valid DeepSeek model %q: %+v", dsModel, v)
+			}
+		}
+		// Non-DeepSeek model served for targetFamily=deepseek must be rejected.
+		wrongJob := &gatewayJob{in: AgentJob{CLI: GatewayCLI, Model: gatewayAuditModel, GatewayTargetFamily: "deepseek", GatewayExclude: ex}}
+		vWrong := a.s.gatewayView(a.ctx, wrongJob, &gatewayTask{
+			ID:       "tk-ds-wrong",
+			Status:   GatewayTaskSucceeded,
+			ServedBy: "anthropic/claude-sonnet-5-5",
+			Result: &struct {
+				Text string          `json:"text"`
+				JSON json.RawMessage `json:"json"`
+			}{Text: `{"summary":"clean","findings":[]}`},
+		})
+		if vWrong.Status != GatewayTaskFailed || vWrong.ErrorKind != gatewayExcludedModel {
+			t.Errorf("gatewayView must reject non-DeepSeek served model for targetFamily=deepseek, got %+v", vWrong)
+		}
+	})
 }

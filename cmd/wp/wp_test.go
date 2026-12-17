@@ -56,6 +56,17 @@ func TestMain(m *testing.M) {
 	os.Exit(testnet.Report(m.Run()))
 }
 
+// interactiveSession makes the hooks under test see a session a person drives,
+// even when the tests themselves run inside a runner's agent job: its
+// environment marks every hook as a runner's, and a runner's SessionStart
+// leaves out the hints and kit notes (WP-2486).
+func interactiveSession(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{runnerJobEnv, runnerReadJobEnv, runnerReadOnlyEnv} {
+		t.Setenv(k, "")
+	}
+}
+
 func TestDetectAgent(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	if got := detectAgent(env(map[string]string{"CLAUDECODE": "1"})); got != "anthropic/claude-code" {

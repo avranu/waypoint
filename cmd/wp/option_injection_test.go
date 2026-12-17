@@ -44,7 +44,10 @@ func TestEveryDriverKeepsAPromptThatIsAnOptionOutOfArgv(t *testing.T) {
 				}
 			}
 			p := newTestProc(t)
-			od := p.opencodeDriver(t.Context(), in, prompt, "", work)
+			od, err := p.opencodeDriver(t.Context(), in, prompt, "", work)
+			if err != nil {
+				t.Fatalf("opencode: %v", err)
+			}
 			if slices.Contains(od.args, prompt) || !strings.Contains(od.stdin, prompt) {
 				t.Errorf("opencode: prompt %q must be on stdin only; args %v", prompt, od.args)
 			}
