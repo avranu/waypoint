@@ -1312,3 +1312,99 @@ func TestForgeSyncHaltCommentsAreTheMirrorsOwn(t *testing.T) {
 		t.Errorf("halted PRs = %v, want only 300, the mirror's own notice", got)
 	}
 }
+
+// Multi-repo projects with the same PR number halted in different repos must
+// count and report every repo's PR separately, while still deduping status +
+// comment alerts on the same PR (c10523).
+func TestForgeSyncHaltedPRsDedupePerRepo(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	nowMS := ae.clockNow().UnixMilli()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE forges SET mirror_account = 'mirrorbot' WHERE id = ?`, forgeID)
+	exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'me/other', ?)`, ae.p.ID, forgeID, nowMS)
+
+	// PR #7 in me/app has BOTH a failing forge-sync status and a mirror halt comment -> counted once.
+	// PR #7 in me/other has a mirror halt comment -> must NOT be suppressed by me/app#7.
+	exec(`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, state, head_sha, created_at, updated_at) VALUES
+		(801, ?, 'me/app', 7, 'App PR', 'https://git.example.com/me/app/pulls/7', 'open', 'sha-app', ?, ?),
+		(802, ?, 'me/other', 7, 'Other PR', 'https://git.example.com/me/other/pulls/7', 'open', 'sha-other', ?, ?)`,
+		forgeID, nowMS, nowMS, forgeID, nowMS, nowMS)
+	exec(`INSERT INTO ci_heads(id, forge_id, repo, sha, seen_at) VALUES (801, ?, 'me/app', 'sha-app', ?)`, forgeID, nowMS)
+	exec(`INSERT INTO ci_checks(head_id, name, state, description, updated_at) VALUES (801, 'forge-sync/gitleaks', 'failed', 'gitleaks blocked push', ?)`, nowMS)
+	exec(`INSERT INTO review_comments(pr_id, kind, ext_id, author, relay_author, body, created_at, updated_at, seen_at) VALUES
+		(801, 'comment', 'h-1', 'mirrorbot', '', 'forge-sync halted: gitleaks detected a secret', ?, ?, ?),
+		(802, 'comment', 'h-2', 'mirrorbot', '', 'forge-sync halted: push protection blocked commit', ?, ?, ?)`,
+		nowMS, nowMS, nowMS, nowMS, nowMS, nowMS)
+
+	snap, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := snap.Snapshot.ForgeSync
+	if fs.HaltedPRCount != 2 || fs.SecretBlockPRCount != 2 || len(fs.HaltedPRs) != 2 {
+		t.Fatalf("ForgeSync = %+v, want 2 halted PRs (both secret-blocked) across me/app and me/other", fs)
+	}
+	repos := []string{fs.HaltedPRs[0].Repo, fs.HaltedPRs[1].Repo}
+	if !slices.Equal(repos, []string{"me/app", "me/other"}) {
+		t.Errorf("HaltedPRs repos = %v, want [me/app me/other]", repos)
+	}
+}
+
+// CodeRabbit evidence and coverage match only CodeRabbit's exact bot logins,
+// never arbitrary logins that merely contain "coderabbit" (c10525).
+func TestCodeRabbitMatchesExactBotLogins(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	nowMS := ae.clockNow().UnixMilli()
+	hourMS := time.Hour.Milliseconds()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, state, opened_at, created_at, updated_at) VALUES
+		(901, ?, 'me/app', 41, 'Spoofed', 'https://git.example.com/me/app/pulls/41', 'open', ?, ?, ?),
+		(902, ?, 'me/app', 42, 'Real', 'https://git.example.com/me/app/pulls/42', 'open', ?, ?, ?)`,
+		forgeID, nowMS-2*hourMS, nowMS-2*hourMS, nowMS,
+		forgeID, nowMS-2*hourMS, nowMS-2*hourMS, nowMS)
+	exec(`INSERT INTO review_comments(pr_id, kind, ext_id, author, relay_author, body, created_at, updated_at, seen_at)
+		VALUES (901, 'comment', 'spoof-1', 'my-coderabbit-fan', '', 'LGTM', ?, ?, ?)`,
+		nowMS-hourMS, nowMS-hourMS, nowMS-hourMS)
+
+	snap, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Snapshot.Reviews.CodeRabbit.Enabled {
+		t.Fatalf("non-bot login containing 'coderabbit' must not enable CodeRabbit metrics: %+v", snap.Snapshot.Reviews.CodeRabbit)
+	}
+
+	// Once a real relayed CodeRabbit review arrives on PR #42, CodeRabbit is
+	// enabled, PR #42 counts as reviewed, and PR #41 (only spoofed comment) stays missing.
+	exec(`INSERT INTO review_comments(pr_id, kind, ext_id, author, relay_author, body, created_at, updated_at, seen_at)
+		VALUES (902, 'comment', 'real-1', 'mirrorbot', 'coderabbitai[bot]', 'Looks good', ?, ?, ?)`,
+		nowMS-hourMS, nowMS-hourMS, nowMS-hourMS)
+	snap, err = ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := snap.Snapshot.Reviews.CodeRabbit
+	if !cr.Enabled || cr.EligiblePRs != 2 || cr.ReviewedPRs != 1 || cr.MissingPRs != 1 {
+		t.Fatalf("CodeRabbit = %+v, want enabled with 2 eligible, 1 reviewed, 1 missing", cr)
+	}
+}

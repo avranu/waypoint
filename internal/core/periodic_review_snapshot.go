@@ -857,10 +857,10 @@ func (s *Service) collectForgeSyncSnapshot(
 
 	// 2. Open/draft PRs whose current head has a failing forge-sync commit status
 	// (posted by forge-sync 0.20.0+ on branch/base halts, including gitleaks false positives).
-	seenPR := map[int]bool{}
+	seenPR := map[int64]bool{}
 	const maxHaltedPRs = 10
 	rows, err := s.db.R.QueryContext(ctx, `
-		SELECT p.number, p.repo, p.title, cc.name, cc.description
+		SELECT p.id, p.number, p.repo, p.title, cc.name, cc.description
 		FROM pull_requests p
 		JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 		JOIN ci_heads ch ON ch.forge_id = p.forge_id AND lower(ch.repo) = lower(p.repo) AND ch.sha = p.head_sha
@@ -870,23 +870,24 @@ func (s *Service) collectForgeSyncSnapshot(
 			AND p.head_sha != ''
 			AND lower(cc.name) LIKE '%forge-sync%'
 			AND cc.state = 'failed'
-		ORDER BY p.number ASC`,
+		ORDER BY p.repo ASC, p.number ASC`,
 		projectID,
 	)
 	if err != nil {
 		recordErr("forge_sync.pr_statuses", err)
 	} else {
 		for rows.Next() {
+			var prID int64
 			var num int
 			var repo, title, checkName, desc string
-			if scanErr := rows.Scan(&num, &repo, &title, &checkName, &desc); scanErr != nil {
+			if scanErr := rows.Scan(&prID, &num, &repo, &title, &checkName, &desc); scanErr != nil {
 				recordErr("forge_sync.pr_statuses", scanErr)
 				break
 			}
-			if seenPR[num] {
+			if seenPR[prID] {
 				continue
 			}
-			seenPR[num] = true
+			seenPR[prID] = true
 			reason := strings.TrimSpace(desc)
 			if reason == "" {
 				reason = checkName + " failed"
@@ -913,7 +914,7 @@ func (s *Service) collectForgeSyncSnapshot(
 	// 3. Open/draft PRs carrying an active halt notice from the account the
 	// forge's mirror posts as. Its relays are other people's words, not notices.
 	rows, err = s.db.R.QueryContext(ctx, `
-		SELECT p.number, p.repo, p.title, rc.body
+		SELECT p.id, p.number, p.repo, p.title, rc.body
 		FROM review_comments rc
 		JOIN pull_requests p ON p.id = rc.pr_id
 		JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
@@ -931,23 +932,24 @@ func (s *Service) collectForgeSyncSnapshot(
 				OR lower(rc.body) LIKE '%blocked by a halt%'
 				OR lower(rc.body) LIKE '%push protection%'
 			)
-		ORDER BY p.number ASC`,
+		ORDER BY p.repo ASC, p.number ASC`,
 		projectID,
 	)
 	if err != nil {
 		recordErr("forge_sync.pr_comments", err)
 	} else {
 		for rows.Next() {
+			var prID int64
 			var num int
 			var repo, title, body string
-			if scanErr := rows.Scan(&num, &repo, &title, &body); scanErr != nil {
+			if scanErr := rows.Scan(&prID, &num, &repo, &title, &body); scanErr != nil {
 				recordErr("forge_sync.pr_comments", scanErr)
 				break
 			}
-			if seenPR[num] {
+			if seenPR[prID] {
 				continue
 			}
-			seenPR[num] = true
+			seenPR[prID] = true
 			secretBlock := isForgeSyncSecretBlock(body)
 			out.HaltedPRCount++
 			if secretBlock {
@@ -1139,7 +1141,8 @@ func (s *Service) collectReviewsSnapshot(
 			JOIN pull_requests p ON p.id = rc.pr_id
 			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 			WHERE pr.project_id = ?
-				AND (lower(rc.author) LIKE '%coderabbit%' OR lower(rc.relay_author) LIKE '%coderabbit%')
+				AND (lower(rc.author) IN ('coderabbitai', 'coderabbitai[bot]')
+					OR lower(rc.relay_author) IN ('coderabbitai', 'coderabbitai[bot]'))
 		) OR EXISTS (
 			SELECT 1
 			FROM coderabbit_deferred cd
@@ -1167,7 +1170,8 @@ func (s *Service) collectReviewsSnapshot(
 				coalesce(sum(CASE WHEN EXISTS (
 					SELECT 1 FROM review_comments rc
 					WHERE rc.pr_id = p.id
-						AND (lower(rc.author) LIKE '%coderabbit%' OR lower(rc.relay_author) LIKE '%coderabbit%')
+						AND (lower(rc.author) IN ('coderabbitai', 'coderabbitai[bot]')
+							OR lower(rc.relay_author) IN ('coderabbitai', 'coderabbitai[bot]'))
 				) THEN 1 ELSE 0 END), 0)
 			FROM pull_requests p
 			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
