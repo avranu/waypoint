@@ -146,18 +146,41 @@ func adviceQuota(o *UsageOverview) *UsageAdvice {
 			fmt.Sprintf("%.0f%% of the 7-day quota used, where an even pace would be at %.0f%%.", w.Percent, w.Even),
 			fmt.Sprintf("At the recent rate it ends at about %.0f%% and runs out around %s (it resets %s).", w.Projected, w.RunsOutAt.UTC().Format("Mon 15:04 UTC"), w.ResetsAt.UTC().Format("Mon 15:04 UTC")),
 		}
-		if len(o.Models) > 0 && o.Totals.Output+o.Totals.Input+o.Totals.CacheWrite > 0 {
-			var total int64
-			for _, m := range o.Models {
-				total += m.Input + m.Output + m.CacheWrite
+		var poolModels []UsageBreakdown
+		var total int64
+		for _, m := range o.Models {
+			if !modelInQuotaPool(m.Key, w.Pool) {
+				continue
 			}
-			top := o.Models[0]
+			poolModels = append(poolModels, m)
+			total += m.Input + m.Output + m.CacheWrite
+		}
+		if len(poolModels) > 0 && total > 0 {
+			top := poolModels[0]
 			ev = append(ev, fmt.Sprintf("%s did %.0f%% of the fresh tokens in this period.", top.Label, 100*float64(top.Input+top.Output+top.CacheWrite)/float64(max(total, 1))))
 		}
-		return &UsageAdvice{ID: "quota", Kind: "quota", Level: "warn", Title: "On pace to run out of the 7-day quota", Evidence: ev,
+		title := "On pace to run out of the 7-day quota"
+		if w.Pool != "" && w.Pool != QuotaPoolClaude && w.PoolLabel != "" {
+			title = fmt.Sprintf("On pace to run out of the %s 7-day quota", w.PoolLabel)
+		}
+		return &UsageAdvice{ID: "quota", Kind: "quota", Level: "warn", Title: title, Evidence: ev,
 			Action: UsageAction{Kind: "note", Text: "Move search and bulk-reading work to a cheaper model (Haiku or Sonnet), end long sessions sooner, or spread the work over the window."}}
 	}
 	return nil
+}
+
+func modelInQuotaPool(model, pool string) bool {
+	switch normalizeQuotaPool(pool) {
+	case QuotaPoolClaude:
+		return isClaudeModel(model)
+	case QuotaPoolAntigravityGemini:
+		return modelFamilyOf(model) == "gemini"
+	case QuotaPoolAntigravity3P:
+		fam := modelFamilyOf(model)
+		return fam == "claude" || fam == "gpt"
+	default:
+		return true
+	}
 }
 
 func adviceCache(o *UsageOverview, b *usageTokenData) *UsageAdvice {

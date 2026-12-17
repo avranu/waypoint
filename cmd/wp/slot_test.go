@@ -272,3 +272,49 @@ func TestIsTerminalReaderDistinguishesDevNullAndPipes(t *testing.T) {
 		}
 	}
 }
+
+// WP-2414 (audit 4592.17): a legacy 7-field holder line (no 8th repo field)
+// still parses cleanly in slotHolders (Repo == "", Cmd and Session intact) and
+// displays its CPU bound in wp slot ls.
+func TestSlotLegacy7FieldHolderLine(t *testing.T) {
+	slotEnv(t)
+	dir, err := slotDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "tests.0.lock")
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if ok, err := slotTryLock(f); !ok || err != nil {
+		t.Fatalf("lock %s: ok=%v err=%v", p, ok, err)
+	}
+	since := time.Now().Add(-30 * time.Second).Unix()
+	line := strconv.Itoa(os.Getpid()) + "\t" + strconv.FormatInt(since, 10) + "\t/work/repo\tslot run tests -- go test ./x\tsess-legacy\tgo test ./x\tscope\n"
+	if _, err := f.WriteAt([]byte(line), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	holders := slotHolders(dir, "tests")
+	if len(holders) != 1 {
+		t.Fatalf("slotHolders = %+v, want 1 holder", holders)
+	}
+	h := holders[0]
+	if h.Slot != 0 || h.Pid != os.Getpid() || h.WD != "/work/repo" || h.Cmd != "go test ./x" || h.Session != "sess-legacy" || h.Repo != "" {
+		t.Errorf("legacy 7-field holder = %+v, want Cmd=%q Session=%q Repo=%q", h, "go test ./x", "sess-legacy", "")
+	}
+
+	c, out, _ := sqCLI()
+	if err := cmdSlotLs(c, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "tests.0") || !strings.Contains(got, "[cpu bound: scope]") {
+		t.Errorf("cmdSlotLs output missing legacy holder or bound:\n%s", got)
+	}
+}

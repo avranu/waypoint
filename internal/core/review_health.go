@@ -78,7 +78,7 @@ func reviewHealthIssues(byRound []AgainRoundStat, agree *AgainAgreement, helpers
 		}
 		if r.Arms[AgainCap] > 0 {
 			add("Review loop: a run reached the round cap",
-				"%d decision(s) at round %s in the last %d days stopped at the cap of %d rounds. Rounds that run that long mean the repeat detection missed churn or the floor is too low; read those runs' rounds (wp pr rounds, wp worklog --review).",
+				"%d decision(s) at round %s in the last %d days stopped at the emergency failsafe cap of %d rounds. Rounds that run that long mean early churn detection, architectural diagnosis, and cross-family escalation failed to break the loop; read those runs' rounds (wp pr rounds, wp worklog --review).",
 				r.Arms[AgainCap], idx, reviewHealthDays, reviewRoundsCap)
 		}
 		if r.ProbeFollowed >= healthMinProbes && r.Followed >= healthMinFollowed && r.ProbeUseful > 0 && r.ProbeUseful*r.Followed*5 >= r.Useful*r.ProbeFollowed*4 {

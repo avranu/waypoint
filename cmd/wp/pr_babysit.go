@@ -12,9 +12,9 @@ var prBabysitCmd = &command{
 	name: "babysit", args: "[N...] [--stop] [--status] [--model M] [--notify | --blocking]",
 	summary: "watch the pull request until it merges, fixing failures and comments",
 	about: `Watches a pull request until merge and dispatches fresh sessions for failed
-checks, conflicts and review comments (escalating model, then assessor if
-needed). Running it on a resting, parked or backing-off babysit resumes it.
-wp ship starts this automatically. --notify wakes you on merge too;
+checks, conflicts and review comments (strong rung, then assessor on
+Antigravity if needed). Running it on a resting, parked or backing-off babysit
+resumes it. wp ship starts this automatically. --notify wakes you on merge too;
 --blocking wakes you within minutes (if other work waits on it); --stop ends it.`,
 	examples: []string{"wp pr babysit 12 --model opus", "wp pr babysit 12 --status", "wp pr babysit 12 --stop"},
 	run:      cmdPRBabysit,
@@ -74,7 +74,10 @@ type babysitView struct {
 			Class     string   `json:"class"`
 			WorkClass string   `json:"work_class"`
 			Model     string   `json:"model"`
+			Ran       string   `json:"ran"`
+			Escalated string   `json:"escalated_reason"`
 			Assessor  bool     `json:"assessor"`
+			Strong    bool     `json:"strong"`
 			Parked    string   `json:"parked"`
 			RestUntil string   `json:"rest_until"`
 			Reply     string   `json:"reply"`
@@ -126,9 +129,14 @@ func (v *babysitView) text(n int) string {
 		fmt.Fprintf(&s, "  round %d on %s: %s", r.N, shortSHA(r.SHA), r.To)
 		switch {
 		case r.Assessor:
-			fmt.Fprintf(&s, " (assessor, %s)", r.Model)
-		case r.Model != "":
-			fmt.Fprintf(&s, " (%s)", r.Model)
+			fmt.Fprintf(&s, " (assessor, %s)", orStr(r.Ran, r.Model))
+		case r.Strong || r.Model == "opus":
+			fmt.Fprintf(&s, " (strong, %s)", orStr(r.Ran, r.Model))
+		case r.Ran != "" || r.Model != "":
+			fmt.Fprintf(&s, " (%s)", orStr(r.Ran, r.Model))
+		}
+		if r.Escalated != "" {
+			fmt.Fprintf(&s, " [temporarily raised from %s: %s]", orStr(r.Model, "its own model"), r.Escalated)
 		}
 		if r.Why != "" {
 			fmt.Fprintf(&s, " (%s)", r.Why)
@@ -219,7 +227,7 @@ func cmdPRBabysit(c *cli, args []string) error {
 	repo := fs.String("repo", "", "the `REPO` (owner/name), if the number is ambiguous")
 	stop := fs.Bool("stop", false, "stop babysitting it")
 	status := fs.Bool("status", false, "print where it stands (agents: only if asked)")
-	model := fs.String("model", "", "the rounds' `MODEL` (default sonnet)")
+	model := fs.String("model", "", "the rounds' `MODEL` (default sonnet; the assessor's is fixed)")
 	notify := fs.Bool("notify", false, "wake me when it merges too")
 	blocking := fs.Bool("blocking", false, "wake me within minutes of any news (implies --notify)")
 	pos, err := c.parse(fs, args)
@@ -401,7 +409,7 @@ a class, and takes the weightiest:
   nothing pushed  its agent ended without pushing (the work class says what
                   it was given)
 It also counts merged pull requests and their rounds, and the rounds the
-stronger model and the assessor took (WP-439), and what scoring review
+strong rung and the assessor took (WP-439, WP-2394), and what scoring review
 comments did (WP-695): comment-only rounds waived as nitpicks against the
 holdout that kept them, with the rounds, round tokens and hours to merge
 of each, and adversarial reviews before a pull request that got a second.
@@ -635,7 +643,7 @@ func (st *roundStats) classText() string {
 		b.WriteString("\n")
 	}
 	if st.Rounds > 0 {
-		fmt.Fprintf(&b, "Stronger model: %d rounds (%.0f%%); assessor: %d (%.0f%%); parked for a person after %d; rested, nobody asked, after %d.\n",
+		fmt.Fprintf(&b, "Strong rung: %d rounds (%.0f%%); assessor: %d (%.0f%%); parked for a person after %d; rested, nobody asked, after %d.\n",
 			st.Strong, 100*float64(st.Strong)/float64(st.Rounds), st.Assessor, 100*float64(st.Assessor)/float64(st.Rounds), st.Parked, st.Rested)
 	}
 	if st.Classed == 0 {

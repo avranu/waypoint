@@ -19,7 +19,7 @@ import (
 
 // slotPolicyVersion names the rules a hold ran under. Bump it when the class
 // rule, the slot order or the worktree rule changes (WP-1646).
-const slotPolicyVersion = "adr150-1"
+const slotPolicyVersion = "adr150-2"
 
 // slotOutboxMax is the most records the outbox keeps; a variable for the tests.
 var slotOutboxMax = 5000

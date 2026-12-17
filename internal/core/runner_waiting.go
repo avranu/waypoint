@@ -117,6 +117,9 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 	if j.Kind == JobAudit && j.Source == auditSource && s.panelDeferralsQ(s.db.R).defers(ctx, j.ID) {
 		return "Waiting for a sibling audit's Haiku panel to finish so this audit can reuse its leads."
 	}
+	if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
+		return "Waiting for the agent session working on this pull request's branch to finish."
+	}
 	var busy []string
 	for _, r := range online {
 		why, err := s.runnerBusyWith(ctx, r, j)
@@ -208,7 +211,17 @@ func (s *Service) runnerBusyWith(ctx context.Context, r *Runner, j *RunnerJobInf
 	}
 	c := s.capacityOf(r.ID)
 	if c != nil && c.DrainingFor != "" {
-		return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes.", r.Name, c.DrainingFor), nil
+		if !c.DrainingLight {
+			if lane == LaneLight && c.LightStopped != "" {
+				// Memory may be all that keeps a light-open drain shut
+				// (WP-2415): say so too.
+				return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes; its light lane is also stopped while memory is short (%s).", r.Name, c.DrainingFor, c.LightStopped), nil
+			}
+			return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes.", r.Name, c.DrainingFor), nil
+		}
+		if lane != LaneLight {
+			return fmt.Sprintf("%s is draining to restart on wp %s and only takes light audits/reviews until its running agent jobs finish.", r.Name, c.DrainingFor), nil
+		}
 	}
 	places := sideLaneSlots(lane)
 	switch lane {
@@ -401,7 +414,9 @@ func sameClaimPool(r *Runner, a, b jobNeeds) bool {
 // merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
 // job, then non-urgent audits of armed open/draft pull requests (WP-2349),
 // then other non-urgent pull request audits, then other non-urgent audits,
-// oldest first within each tier.
+// oldest first within each tier. Jobs claimable passes over for now (an audit
+// waiting for a sibling's panel, a babysit round waiting for a live session)
+// aren't ahead.
 func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Runner) (int, error) {
 	front, err := s.queuedFrontRounds(ctx, j.OwnerID)
 	if err != nil {
@@ -440,7 +455,7 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	}
 	defer rows.Close()
 	ahead := 0
-	var auditIDsAhead []int64
+	var auditIDsAhead, babysitIDsAhead []int64 // ahead unless claimable passes them over
 	for rows.Next() {
 		var id int64
 		var n jobNeeds
@@ -464,9 +479,12 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		if slices.ContainsFunc(online, func(r *Runner) bool {
 			return (!target.Valid || target.Int64 == r.ID) && runnerCanTake(r, n) && sameClaimPool(r, n, j.needs)
 		}) {
-			if n.kind == JobAudit && n.source == auditSource {
+			switch {
+			case n.kind == JobAudit && n.source == auditSource:
 				auditIDsAhead = append(auditIDsAhead, id)
-			} else {
+			case isBabysitPushJob(n.source, n.kind):
+				babysitIDsAhead = append(babysitIDsAhead, id)
+			default:
 				ahead++
 			}
 		}
@@ -478,6 +496,11 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	deferrals := s.panelDeferralsQ(s.db.R)
 	for _, id := range auditIDsAhead {
 		if !deferrals.defers(ctx, id) {
+			ahead++
+		}
+	}
+	for _, id := range babysitIDsAhead {
+		if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, id); !deferring {
 			ahead++
 		}
 	}

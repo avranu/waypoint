@@ -20,10 +20,10 @@ const (
 	// transcript judgment checks (WP-1936; matches core.reviewFloorBar).
 	DefaultCrossFamilyModel = "deepseek-v4.1-flash"
 
-	// DefaultLoopMaxRounds matches core's reviewRoundsCap.
-	DefaultLoopMaxRounds = 10
+	// DefaultLoopMaxRounds matches core's reviewRoundsCap (high emergency failsafe, WP-2392).
+	DefaultLoopMaxRounds = 25
 	// MaxLoopRounds is the highest loop.max_rounds an override may set.
-	MaxLoopRounds = 20
+	MaxLoopRounds = 50
 	// DefaultLoopYieldFloor matches core's againYieldFloor.
 	DefaultLoopYieldFloor = 0.25
 	// DefaultLoopNeedBase matches core's againNeedBase.

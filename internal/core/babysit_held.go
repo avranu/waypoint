@@ -177,6 +177,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		if h.State != heldVerified {
 			return s.heldWait(ctx, b, pr, r)
 		}
+		if isLiveSessionWait(b.Wait) {
+			return true
+		}
 		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was checked, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 	case heldUnasked:
 		err := s.askHeld(ctx, b, pr, r)
@@ -201,6 +204,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			s.applyHeld(ctx, b, pr, r, true)
 			if h.State != heldAsked {
 				return s.heldWait(ctx, b, pr, r)
+			}
+			if isLiveSessionWait(b.Wait) {
+				return true
 			}
 			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 			return true
@@ -373,22 +379,44 @@ func (a heldAnswer) settle(model string) heldVerdict {
 	return v
 }
 
-// claudeFamily: a model or CLI name of Claude's family, which made the
-// change, so can't be the one to check it (WP-820).
-func claudeFamily(name string) bool {
-	l := strings.ToLower(name)
-	return strings.Contains(l, "claude") || strings.Contains(l, "anthropic")
+type heldMakerFamily struct {
+	name   string
+	tokens []string
 }
 
-// verifyHeld asks another model than the round's (Claude Code) what to do
-// with a held change (WP-ADR169): the review chain without Claude's models,
-// with the gateway told to leave them out too. It is shown the held files
+var (
+	heldMakerClaude = heldMakerFamily{name: "Claude", tokens: []string{"claude", "anthropic"}}
+	heldMakerGemini = heldMakerFamily{name: "Gemini", tokens: []string{"gemini", "antigravity", "google"}}
+)
+
+func (f heldMakerFamily) matches(name string) bool {
+	l := strings.ToLower(name)
+	for _, tok := range f.tokens {
+		if strings.Contains(l, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f heldMakerFamily) excludeGlobs() []string {
+	out := make([]string, len(f.tokens))
+	for i, tok := range f.tokens {
+		out[i] = "*" + tok + "*"
+	}
+	return out
+}
+
+// verifyHeld asks another model than the round's (Claude Code, or Gemini via
+// Antigravity for the assessor) what to do with a held change (WP-ADR169):
+// the review chain without the round's family, with the gateway told to
+// leave it out too. It is shown the held files
 // whole as they were, read by Waypoint, and gets the repository's read-only
 // tools where its provider takes them, to read further. own says the pull
 // request changes the files itself. It fails closed: an answer that can't be
-// had, or is Claude's after all, is heldUnchecked (no verdict: checked again
-// later), and anything the check can't stand behind is "reject"; neither
-// asks a person.
+// had, or is the maker's family after all, is heldUnchecked (no verdict:
+// checked again later), and anything the check can't stand behind is "reject";
+// neither asks a person.
 func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRound, h *HeldEdit, own bool) heldVerdict {
 	reject := func(why string) heldVerdict { return heldVerdict{decision: heldReject, why: why} }
 	if pr.Outside {
@@ -398,9 +426,14 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return reject("no other model could check it: " + err.Error())
 	}
-	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return claudeFamily(m.Model + " " + m.CLI) })
+	fam := heldMakerClaude
+	if roundRanCLI(*r) == assessorCLI {
+		fam = heldMakerGemini
+	}
+	maker, makerName, exclude := fam.matches, fam.name, fam.excludeGlobs()
+	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return maker(m.Model + " " + m.CLI) })
 	if len(chain) == 0 {
-		return reject("no model other than Claude is set up for pull request reviews, so none could check it")
+		return reject("no model other than " + makerName + " is set up for pull request reviews, so none could check it")
 	}
 	if n := len(h.Patch) + len(h.Merge); n > heldCheckMax {
 		return reject(fmt.Sprintf("the change is %d KB, more than the check reads whole (%d KB)", n>>10, heldCheckMax>>10))
@@ -443,7 +476,7 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 		return heldVerdict{decision: heldUnchecked, why: "the protected files couldn't be read to check the change against: " + kernel.Excerpt(err.Error(), 200)}
 	}
 	prompt := s.heldPrompt(ctx, pr, r, h, own, patch, before)
-	ctx = withGatewayExclude(withGatewayRouting(aiContext(ctx, "held_edit"), heldRouting(pr.ID)), []string{"*claude*", "*anthropic*"})
+	ctx = withGatewayExclude(withGatewayRouting(aiContext(ctx, "held_edit"), heldRouting(pr.ID)), exclude)
 	// The read-only tools are pinned to ref (the round's commit) for reading
 	// further (helpers, scripts, the pull request's diff) where the provider
 	// takes them.
@@ -455,7 +488,7 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return heldVerdict{decision: heldUnchecked, why: "no other model answered: " + kernel.Excerpt(err.Error(), 200)}
 	}
-	if claudeFamily(used.Model + " " + used.CLI) {
+	if maker(used.Model + " " + used.CLI) {
 		return heldVerdict{decision: heldUnchecked, why: "the check was answered by " + used.Model + ", of the family that made the change, so it doesn't count"}
 	}
 	return ans.settle(used.Model)
@@ -1056,7 +1089,7 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 			return
 		}
 	} else {
-		s.maybeRecoverBabysitOwner(ctx, b, pr)
+		s.maybeRecoverBabysitOwner(ctx, b, pr, claudeCLI)
 	}
 	// The push goes to the owner's runner as a round does: an owner Waypoint
 	// picked who left the project since gets none (WP-2190). A failed read
@@ -1071,6 +1104,15 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		default:
 			cant(why)
 		}
+		return
+	}
+	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+		if approved {
+			h.State = heldAsked
+		} else {
+			h.State = heldVerified
+		}
+		s.deferToLiveSession(ctx, b, pr, "held", who)
 		return
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitHeldSource, SourceID: b.ID,

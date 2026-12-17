@@ -69,11 +69,30 @@ func (p *runnerProc) gitRaw(ctx context.Context, dir string, stdin []byte, extra
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return out.String(), fmt.Errorf("git %s: %s", gitVerb(args), msg)
+			return out.String(), &gitExitError{msg: fmt.Sprintf("git %s: %s", gitVerb(args), msg), code: ee.ExitCode()}
 		}
 		return "", fmt.Errorf("git %s: %w", gitVerb(args), err)
 	}
 	return out.String(), nil
+}
+
+// gitExitError is a git command that ran and exited non-zero: some commands
+// (merge-tree, diff --exit-code) say something with the code itself.
+type gitExitError struct {
+	msg  string
+	code int
+}
+
+func (e *gitExitError) Error() string { return e.msg }
+
+// gitExitCode is the exit code of a git command that ran and failed, or -1
+// when err isn't one (it didn't start, or was stopped).
+func gitExitCode(err error) int {
+	var ge *gitExitError
+	if errors.As(err, &ge) {
+		return ge.code
+	}
+	return -1
 }
 
 // gitIdentity makes commits possible where no one has told git who they

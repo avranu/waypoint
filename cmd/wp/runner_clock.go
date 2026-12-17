@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +47,15 @@ var (
 var (
 	errWorkLimit = errors.New("the agent used up its time to work")
 	errJobHung   = errors.New("the agent appeared hung")
+	errPollLoop  = errors.New("the agent entered a polling loop")
+)
+
+const (
+	stopReasonWallTimeout = "wall_timeout"
+	stopReasonWorkLimit   = "work_limit"
+	stopReasonHung        = "hung"
+	stopReasonSpinLoop    = "spin_loop"
+	stopReasonPollLoop    = "poll_loop"
 )
 
 // workdirProcSample summarizes live non-zombie processes owned by this user
@@ -93,7 +104,7 @@ func (c clockCtx) Err() error {
 	err := c.Context.Err()
 	if err != nil {
 		cause := context.Cause(c.Context)
-		if errors.Is(cause, errWorkLimit) || errors.Is(cause, errJobHung) {
+		if errors.Is(cause, errWorkLimit) || errors.Is(cause, errJobHung) || errors.Is(cause, errPollLoop) {
 			return context.DeadlineExceeded
 		}
 	}
@@ -118,25 +129,30 @@ type jobClock struct {
 	stop  context.CancelCauseFunc
 	now   func() time.Time
 
-	mu            sync.Mutex
-	phase         clockPhase
-	workDir       string
-	gitDir        string
-	commonDir     string
-	streaming     bool
-	calls         *callClock
-	quietSince    time.Time
-	lastActivity  time.Time
-	lastSampleAt  time.Time
-	hasProcSample bool
-	procReadable  bool
-	procWaiting   bool
-	procHasChild  bool
-	prevProc      workdirProcSample
-	prevGitStamp  string
-	extended      bool
-	delivering    bool
-	hungWhy       string
+	mu                sync.Mutex
+	phase             clockPhase
+	workDir           string
+	gitDir            string
+	commonDir         string
+	streaming         bool
+	calls             *callClock
+	quietSince        time.Time
+	lastActivity      time.Time
+	lastSampleAt      time.Time
+	hasProcSample     bool
+	procReadable      bool
+	procWaiting       bool
+	procHasChild      bool
+	prevProc          workdirProcSample
+	prevGitStamp      string
+	pollBaselineSet   bool
+	pollBaselineOK    bool
+	pollBaselineDirty string
+	extended          bool
+	delivering        bool
+	hungWhy           string
+	stopKind          string
+	pollTripKind      pollKind
 }
 
 // jobClock starts the clock of an agent job: the returned context ends at
@@ -225,6 +241,9 @@ func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 	c.procHasChild = false
 	c.prevProc = workdirProcSample{}
 	c.prevGitStamp = stamp
+	c.clearPollBaselineLocked()
+	c.stopKind = ""
+	c.pollTripKind = pollNone
 	c.mu.Unlock()
 }
 
@@ -272,7 +291,7 @@ func (a *clockActivityWriter) Write(p []byte) (int, error) {
 	return a.w.Write(p)
 }
 
-// hungReason returns why the hang detector stopped the job, or "".
+// hungReason returns why the hang or polling-loop detector stopped the job, or "".
 func (c *jobClock) hungReason() string {
 	if c == nil {
 		return ""
@@ -280,6 +299,39 @@ func (c *jobClock) hungReason() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.hungWhy
+}
+
+// pollKind returns the typed polling-loop category when errPollLoop stopped
+// the job, or pollNone.
+func (c *jobClock) pollKind() pollKind {
+	if c == nil {
+		return pollNone
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pollTripKind
+}
+
+// stopReason returns the structured stop reason recorded by the clock for cause.
+func (c *jobClock) stopReason(cause error) string {
+	if c != nil {
+		c.mu.Lock()
+		k := c.stopKind
+		c.mu.Unlock()
+		if k != "" {
+			return k
+		}
+	}
+	switch {
+	case errors.Is(cause, errPollLoop):
+		return stopReasonPollLoop
+	case errors.Is(cause, errJobHung):
+		return stopReasonHung
+	case errors.Is(cause, errWorkLimit):
+		return stopReasonWorkLimit
+	default:
+		return stopReasonWallTimeout
+	}
 }
 
 // env is what puts the waits file in the agent's environment.
@@ -326,22 +378,48 @@ func (c *jobClock) watch(p *runnerProc, run *jobRun, end <-chan struct{}) {
 }
 
 // noteGitProgressLocked updates activity and resets spin state when the
-// worktree git stamp changed. Caller must hold c.mu.
+// worktree git stamp changed. Only a new commit or branch move (the stamp's
+// HEAD and ref parts) also ends a polling streak and its working-tree
+// baseline: the index's stat changes whenever something refreshes it, a
+// `git status` in the polling loop included, which is no progress. Caller
+// must hold c.mu.
 func (c *jobClock) noteGitProgressLocked(stamp string, now time.Time) bool {
 	if stamp == "" || stamp == c.prevGitStamp {
 		return false
 	}
+	committed := gitStampCommitPart(stamp) != gitStampCommitPart(c.prevGitStamp)
 	c.prevGitStamp = stamp
 	c.lastActivity = now
 	c.quietSince = now
 	if c.calls != nil {
 		c.calls.resetSpin()
+		if committed {
+			c.calls.resetPoll()
+			c.clearPollBaselineLocked()
+		}
 	}
 	return true
 }
 
-// stepLiveness evaluates hang detection and the soft work limit for one tick.
-// Returns true when it stopped the job context.
+// clearPollBaselineLocked forgets the polling streak's working-tree baseline.
+// Caller must hold c.mu.
+func (c *jobClock) clearPollBaselineLocked() {
+	c.pollBaselineSet = false
+	c.pollBaselineOK = false
+	c.pollBaselineDirty = ""
+}
+
+// gitStampCommitPart is the HEAD and branch-ref part of a worktreeGitStamp,
+// without the index's stat.
+func gitStampCommitPart(stamp string) string {
+	if i := strings.LastIndexByte(stamp, '|'); i >= 0 {
+		return stamp[:i]
+	}
+	return stamp
+}
+
+// stepLiveness evaluates hang detection, polling/spin-loop circuit breakers,
+// and the soft work limit for one tick. Returns true when it stopped the job context.
 func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration, slotWaiting bool) bool {
 	c.mu.Lock()
 	running := c.phase == clockRunning
@@ -349,11 +427,38 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 	gitDir := c.gitDir
 	commonDir := c.commonDir
 	calls := c.calls
+	pollBaselineSet := c.pollBaselineSet
 	needSample := running && (c.lastSampleAt.IsZero() || now.Sub(c.lastSampleAt) >= procSampleEvery)
 	if running && slotWaiting {
 		c.quietSince = now
 	}
 	c.mu.Unlock()
+
+	if running && calls != nil && gitDir != "" {
+		active := calls.pollActive()
+		if !active && pollBaselineSet {
+			c.mu.Lock()
+			if c.phase == clockRunning {
+				c.clearPollBaselineLocked()
+			}
+			c.mu.Unlock()
+		} else if active && !pollBaselineSet {
+			// Record working-tree dirty state once when a polling streak begins,
+			// so earlier uncommitted edits don't falsely reset the breaker while
+			// new shell-driven edits made during the streak DO reset it.
+			// A failed read is recorded too (not OK), so it isn't retried
+			// every tick; without a baseline only a commit or an edit tool
+			// ends the streak.
+			dirty, ok := worktreeDirtyStamp(workDir)
+			c.mu.Lock()
+			if c.phase == clockRunning && !c.pollBaselineSet {
+				c.pollBaselineSet = true
+				c.pollBaselineOK = ok
+				c.pollBaselineDirty = dirty
+			}
+			c.mu.Unlock()
+		}
+	}
 
 	if running && !slotWaiting && calls != nil {
 		if what := calls.spun(); what != "" {
@@ -366,7 +471,39 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 				if !c.noteGitProgressLocked(stamp, now) {
 					if curWhat := calls.spun(); curWhat != "" {
 						c.hungWhy = fmt.Sprintf("repeated the same tool call %d times in a row: `%s`", spinLoopLimit, curWhat)
+						c.stopKind = stopReasonSpinLoop
 						c.stop(errJobHung)
+						c.mu.Unlock()
+						return true
+					}
+				}
+			}
+			c.mu.Unlock()
+		}
+		if reason, _ := calls.pollTripped(); reason != "" {
+			stamp := worktreeGitStamp(gitDir, commonDir)
+			dirty, dirtyOK := "", false
+			if gitDir != "" {
+				dirty, dirtyOK = worktreeDirtyStamp(workDir)
+			}
+			c.mu.Lock()
+			if c.phase == clockRunning {
+				// A commit made since the last sample ends the streak (and with it
+				// the trip); an index refresh alone doesn't.
+				c.noteGitProgressLocked(stamp, now)
+				if curReason, curKind := calls.pollTripped(); curReason != "" {
+					if gitDir != "" && dirtyOK && c.pollBaselineSet && c.pollBaselineOK && dirty != c.pollBaselineDirty {
+						// A shell command edited tracked files in the worktree during
+						// the polling streak; treat that as real progress and reset.
+						c.pollBaselineDirty = dirty
+						c.lastActivity = now
+						c.quietSince = now
+						calls.resetPoll()
+					} else {
+						c.hungWhy = curReason
+						c.stopKind = stopReasonPollLoop
+						c.pollTripKind = curKind
+						c.stop(errPollLoop)
 						c.mu.Unlock()
 						return true
 					}
@@ -446,6 +583,7 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 					}
 				}
 				c.hungWhy = reason
+				c.stopKind = stopReasonHung
 				c.stop(errJobHung)
 				c.mu.Unlock()
 				return true
@@ -453,10 +591,13 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 		}
 	}
 	if c.phase != clockFinished && !c.delivering && c.work > 0 && now.Sub(c.start)-waited >= c.work {
-		// Waiting on a PR, CI or a request (procWaiting, hasWaiter) keeps the
-		// hang detector off but isn't progress: it counts as work, as before.
-		// Only test-slot waits, already subtracted in waited, extend it.
-		active := slotWaiting || (!c.lastActivity.IsZero() && now.Sub(c.lastActivity) < activeWorkGrace)
+		// Waiting on a PR, CI or a request (procWaiting, hasWaiter) or sitting
+		// in a polling streak keeps the hang detector off or emits stream
+		// lines, but isn't progress: it counts as work and does not extend the
+		// soft work target. Only test-slot waits, already subtracted in waited,
+		// extend it.
+		polling := c.calls != nil && c.calls.inPollStreak()
+		active := slotWaiting || (!polling && !c.lastActivity.IsZero() && now.Sub(c.lastActivity) < activeWorkGrace)
 		if active {
 			if !c.extended {
 				c.extended = true
@@ -464,6 +605,7 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 					c.work.Round(time.Second), c.wall.Round(time.Second))
 			}
 		} else {
+			c.stopKind = stopReasonWorkLimit
 			c.stop(errWorkLimit)
 			c.mu.Unlock()
 			return true
@@ -539,6 +681,34 @@ func worktreeGitStamp(gitDir, commonDir string) string {
 		}
 	}
 	return head + "|" + refPart + "|" + statPart(filepath.Join(gitDir, "index"))
+}
+
+// worktreeDirtyStamp fingerprints the tracked content that differs from HEAD
+// in work (staged and unstaged): a hash of `git diff --binary HEAD`. Hashing
+// tracked diffs rather than untracked files keeps a polling loop that appends
+// to a log from resetting the poll breaker, while still recognizing
+// shell-driven edits to tracked files (`sed -i`, `gofmt -w`); mtimes are left
+// out, so a touch doesn't pass for progress. Git runs as the runner runs it
+// elsewhere (its own process group, the sanitised environment) with the
+// fsmonitor hook, external diff and textconv drivers off, as the checkout's
+// config is the agent's to write. Called only when a polling streak starts or
+// is about to trip (never on every 1s tick), with a 3s timeout so it can
+// never block the clock.
+func worktreeDirtyStamp(work string) (string, bool) {
+	if work == "" {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := procCommand(ctx, "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", work,
+		"diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-color", "HEAD", "--")
+	cmd.Env = append(runnerGitEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_PAGER=cat")
+	h := sha256.New()
+	cmd.Stdout = h
+	if err := runProc(cmd); err != nil || ctx.Err() != nil {
+		return "", false
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
 }
 
 // timedOutAfter is what the timeout message says the job ran for.

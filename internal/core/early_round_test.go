@@ -303,14 +303,14 @@ func TestEarlyRoundThenNewFailureIsOrdinaryRound(t *testing.T) {
 	if r.Early || strings.Contains(be.jobInput(be.jobs()[1]).Prompt, "CI has not finished") {
 		t.Error("the round after CI ended is told it hadn't")
 	}
-	if !slices.Contains(r.Checks, "ci / lint") || r.Model == escalateModel || r.Assessor {
+	if !slices.Contains(r.Checks, "ci / lint") || r.Strong || r.Assessor {
 		t.Errorf("round 2 = checks %v model %q assessor %v, want the ordinary model carrying ci / lint", r.Checks, r.Model, r.Assessor)
 	}
 }
 
 // The twin: the early round was given the failed check, pushed nothing, and
 // CI ends with only that check failed. That is a head a round already had
-// the failure of, so it is stuck and the ladder climbs: the stronger model.
+// the failure of, so it is stuck and the ladder climbs: the strong rung.
 func TestEarlyRoundThenSameFailureClimbsTheLadder(t *testing.T) {
 	be := earlyEnv(t, true, nil, CommitCheck{Name: "ci / test", State: CheckFailed}, CommitCheck{Name: "ci / lint", State: CheckPending})
 	jobs := be.jobs()
@@ -324,7 +324,7 @@ func TestEarlyRoundThenSameFailureClimbsTheLadder(t *testing.T) {
 	be.setCI(CommitCheck{Name: "ci / test", State: CheckFailed}, CommitCheck{Name: "ci / lint", State: CheckSuccess})
 	be.step()
 	b := be.babysit()
-	if len(b.Rounds) != 2 || b.Rounds[1].Model != escalateModel {
+	if len(b.Rounds) != 2 || !b.Rounds[1].Strong {
 		t.Fatalf("rounds = %+v: %s %q", b.Rounds, b.State, b.Wait)
 	}
 }

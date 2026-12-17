@@ -159,12 +159,25 @@ func guardProgress(in *hookEventInput) bool {
 	return false
 }
 
+// escalatedModelEnv names the model Waypoint raised a runner job to (WP-2405).
+// The runner sets it for such a job only, and no agent may (guardMarkers).
+const escalatedModelEnv = "WAYPOINT_ESCALATED_MODEL"
+
+// escalatedModel is the model Waypoint raised this runner job to, or "".
+func escalatedModel() string {
+	if !inRunnerJob() {
+		return ""
+	}
+	return os.Getenv(escalatedModelEnv)
+}
+
 // guardLook is what the burn hook knows at a tool call.
 type guardLook struct {
 	now      time.Time
 	cost     float64
 	auto     bool
 	model    string
+	raised   string // the model Waypoint raised this job to (escalatedModel)
 	progress bool
 	policy   *guardPolicyCopy
 	hold     *guardHoldCopy
@@ -238,7 +251,7 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 				h, p.Hours, guardFrom(p, "hours"), l.handOff(), 1.5*p.Hours),
 			fmt.Sprintf("Quota guard stopped this session: automation drove it for %.0f hours, 1.5 times the %.0f-hour line (%s).", h, p.Hours, guardFrom(p, "hours"))})
 	}
-	if guardUnusualModel(l.model, p.Models, l.prices) {
+	if guardUnusualModel(l.model, p.Models, l.prices) && !guardRaisedModel(l.model, l.raised) {
 		g.ModelCost += delta
 	}
 	if p.ModelUSD > 0 && g.ModelCost > 0 {
@@ -338,9 +351,12 @@ func (g *guardLocal) idle(l guardLook) (text, stop string, trip *guardTrip) {
 
 // guardUnusualModel: model isn't one automation usually uses and is
 // priced above all of them (a cheaper one is never a problem). No usual
-// models known: the rule is off. A model of no known price is costed as the
-// dearest but is not called unusual: the rule can stop a session, so it
-// needs a price, not an assumption.
+// models known: the rule is off. The rule can stop a session, so an unlisted
+// id gets the benefit of the doubt: a usual model counts at burnGuardPrice,
+// its family's dearest row (one of no price at all at the dearest Claude
+// row, never as free), but the candidate at its family's cheapest, so
+// claude-opus-6 is dearer than Sonnet but not than Opus. A candidate of no
+// known family is not called unusual: that needs a price, not a guess.
 func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	if model == "" || len(usual) == 0 {
 		return false
@@ -350,10 +366,32 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 		if strings.HasPrefix(model, u) || strings.HasPrefix(u, model) {
 			return false
 		}
-		top = max(top, burnPriceFor(prices, u).Output)
+		p, basis := burnGuardPrice(prices, u)
+		if basis == burnUnpriced {
+			rows := burnFamilyRows(prices, "claude-", "")
+			if len(rows) == 0 {
+				return false
+			}
+			p = rows[0]
+		}
+		top = max(top, p.Output)
 	}
-	p, known := burnPriceKnown(prices, model)
-	return known && p.Output > top
+	p, basis := burnGuardPrice(prices, model)
+	switch basis {
+	case burnListed:
+		return p.Output > top
+	case burnFamily:
+		vendor, family := burnFamilyOf(model)
+		rows := burnFamilyRows(prices, vendor, family)
+		return rows[len(rows)-1].Output > top
+	}
+	return false
+}
+
+// guardRaisedModel: model is the one Waypoint raised the job to, with or
+// without Claude Code's context suffix ("[1m]").
+func guardRaisedModel(model, raised string) bool {
+	return raised != "" && (model == raised || strings.HasPrefix(model, raised+"["))
 }
 
 // maxGuardCrons bounds the per-session scheduled-prompt list in burn state
@@ -472,7 +510,7 @@ func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (
 	if len(keys) > 0 {
 		task = keys[0]
 	}
-	text, stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, model: model, progress: guardProgress(in),
+	text, stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, model: model, raised: escalatedModel(), progress: guardProgress(in),
 		policy: policy, hold: hold, prices: prices, task: task})
 	if trip != nil {
 		trip.Session = in.SessionID

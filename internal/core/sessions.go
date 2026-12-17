@@ -409,12 +409,50 @@ const maxCLISessionsCreatedPerDay = 1024
 var activeCapErr = fmt.Sprintf("active CLI session limit reached (%d active in %dm); end stale sessions so pre-PR review can run",
 	maxActiveCLISessionsPerUser, int(sessionIdleAfter/time.Minute))
 
+// cliSessionTouchEvery bounds how often CLI header activity writes last_seen_at
+// to agent_sessions; shorter than liveSessionFresh so repeated CLI calls keep
+// the session fresh without a cache-staleness cliff (WP-2458).
+const cliSessionTouchEvery = time.Minute
+
+// CLISessionContext carries the session identity and working context headers
+// sent by a non-Claude CLI on API writes (WP-2021, WP-2228, WP-2361, WP-2458).
+type CLISessionContext struct {
+	CLIID    string
+	Machine  string
+	CLI      string
+	Cwd      string
+	Model    string
+	Effort   string
+	T3Thread string
+	TmuxPane string
+	Branch   string
+	Repo     string
+}
+
+func cleanSessionGitField(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 200 {
+		return ""
+	}
+	return s
+}
+
+func cleanSessionBranchHeader(s string) string {
+	s = cleanSessionGitField(s)
+	if strings.HasPrefix(s, "(detached ") {
+		return ""
+	}
+	return s
+}
+
 // EnsureCLISession returns (creating if absent) the lightweight agent_sessions
 // row for a non-Claude agent harness identified by X-Waypoint-Session and
 // X-Waypoint-Session-CLI (WP-2021). Claude Code sessions still register via
 // SessionStart hooks.
 func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd string) int64 {
-	return s.EnsureCLISessionWithModel(ctx, actor, cliID, machine, cliName, cwd, "", "")
+	return s.EnsureCLISessionWithContext(ctx, actor, CLISessionContext{
+		CLIID: cliID, Machine: machine, CLI: cliName, Cwd: cwd,
+	})
 }
 
 // EnsureCLISessionWithModel is EnsureCLISession with the model and reasoning
@@ -432,54 +470,72 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 // a SessionStart hook; WP-2246 tracks attesting the model. Efforts are only
 // recorded, and rejecterModel takes the lowest, so they can't raise rank.
 func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort string) int64 {
-	return s.EnsureCLISessionWithDelivery(ctx, actor, cliID, machine, cliName, cwd, model, effort, "", "")
+	return s.EnsureCLISessionWithContext(ctx, actor, CLISessionContext{
+		CLIID: cliID, Machine: machine, CLI: cliName, Cwd: cwd, Model: model, Effort: effort,
+	})
 }
 
 // EnsureCLISessionWithDelivery is EnsureCLISessionWithModel plus the session's
 // push delivery targets (X-Waypoint-T3-Thread and X-Waypoint-Tmux-Pane; WP-2361).
 func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort, t3Thread, tmuxPane string) int64 {
-	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() {
+	return s.EnsureCLISessionWithContext(ctx, actor, CLISessionContext{
+		CLIID: cliID, Machine: machine, CLI: cliName, Cwd: cwd,
+		Model: model, Effort: effort, T3Thread: t3Thread, TmuxPane: tmuxPane,
+	})
+}
+
+// EnsureCLISessionWithContext returns (creating if absent) the agent_sessions
+// row for a non-Claude agent harness, recording delivery targets, model/effort,
+// and git branch/repo context while refreshing last_seen_at at least every
+// cliSessionTouchEvery (WP-2021, WP-2228, WP-2361, WP-2458).
+func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor, in CLISessionContext) int64 {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() || actor.RunnerJob != 0 {
 		return 0
 	}
-	cliID = strings.TrimSpace(cliID)
-	cliName = strings.ToLower(strings.TrimSpace(cliName))
+	cliID := strings.TrimSpace(in.CLIID)
+	cliName := strings.ToLower(strings.TrimSpace(in.CLI))
 	if cliID == "" || len(cliID) > 200 || cliName == "" || cliName == "claude" || len(cliName) > 40 {
 		return 0
 	}
-	machine = cmp(strings.TrimSpace(machine), "unknown")
+	machine := cmp(strings.TrimSpace(in.Machine), "unknown")
 	if len(machine) > 120 {
 		machine = machine[:120]
 	}
+	cwd := in.Cwd
 	if len(cwd) > 500 {
 		cwd = ""
 	}
-	model = strings.TrimSpace(model)
+	model := strings.TrimSpace(in.Model)
 	if len(model) > 100 || strings.EqualFold(model, "auto") {
 		model = ""
 	}
-	effort = strings.ToLower(strings.TrimSpace(effort))
+	effort := strings.ToLower(strings.TrimSpace(in.Effort))
 	if !slices.Contains(strength.Efforts, effort) {
 		effort = ""
 	}
 	if effort == "" && model != "" {
 		effort = strength.Parse(model, "").Effort
 	}
-	t3Thread = cleanT3ThreadID(t3Thread)
-	tmuxPane = cleanTmuxPane(tmuxPane)
+	t3Thread := cleanT3ThreadID(in.T3Thread)
+	tmuxPane := cleanTmuxPane(in.TmuxPane)
 	if t3Thread != "" {
 		// T3 and standalone tmux are mutually exclusive delivery targets.
 		tmuxPane = ""
 	}
+	branch := cleanSessionBranchHeader(in.Branch)
+	repo := cleanSessionGitField(in.Repo)
 	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, machine, cliID)
 	now := s.now()
 	s.sessCache.mu.Lock()
 	e, ok := s.sessCache.m[key]
 	s.sessCache.mu.Unlock()
-	if ok && e.ensured && now.Before(e.until) &&
+	if ok && e.ensured && now.Before(e.until) && !e.touchedAt.IsZero() && now.Sub(e.touchedAt) < cliSessionTouchEvery &&
 		(model == "" || model == e.model || model == e.reqModel) &&
 		(effort == "" || effort == e.effort || effort == e.reqEffort) &&
 		(t3Thread == "" || t3Thread == e.t3Thread || t3Thread == e.reqT3) &&
-		(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) {
+		(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) &&
+		(branch == "" || branch == e.branch) &&
+		(repo == "" || strings.EqualFold(repo, e.repo)) {
 		actor.SessionErr = ""
 		return e.id
 	}
@@ -488,7 +544,7 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 	// existed says the row was there before, so a failure here is not an
 	// insert race SessionForHeader could recover from.
 	var capErr string
-	var recordedModel, recordedEffort, recordedT3, recordedPane string
+	var recordedModel, recordedEffort, recordedT3, recordedPane, recordedBranch, recordedRepo string
 	var existed bool
 	at := now.UnixMilli()
 	agent := agentLabel(actor, cliName)
@@ -500,10 +556,11 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 				actor.User.ID, SessionIdle, SessionEnded, activeCutoff).Scan(&n)
 			return n, err
 		}
-		var curState, existingCLI, existingModel, existingT3, existingPane string
-		var curEnded sql.NullInt64
+		var curState, existingCLI, existingModel, existingT3, existingPane, existingCwd, existingBranch, existingRepo string
+		var curEnded, existingProject sql.NullInt64
 		var curSeen int64
-		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at, cli, model, t3_thread_id, tmux_pane FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &curState, &curEnded, &curSeen, &existingCLI, &existingModel, &existingT3, &existingPane); err == nil && id != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at, cli, model, t3_thread_id, tmux_pane, cwd, branch, repo, project_id FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).
+			Scan(&id, &curState, &curEnded, &curSeen, &existingCLI, &existingModel, &existingT3, &existingPane, &existingCwd, &existingBranch, &existingRepo, &existingProject); err == nil && id != 0 {
 			existed = true
 			counted := !curEnded.Valid && curState != SessionIdle && curState != SessionEnded && curSeen > activeCutoff
 			if !counted {
@@ -522,8 +579,30 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 			recordedModel = existingModel
 			recordedT3 = existingT3
 			recordedPane = existingPane
+			recordedBranch = existingBranch
+			recordedRepo = existingRepo
 			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
 			args := []any{at}
+			if cwd != "" && cwd != existingCwd {
+				sets = append(sets, "cwd = ?")
+				args = append(args, cwd)
+			}
+			if branch != "" && branch != existingBranch {
+				sets = append(sets, "branch = ?")
+				args = append(args, branch)
+				recordedBranch = branch
+			}
+			if (repo != "" && !strings.EqualFold(repo, existingRepo)) || (repo != "" && !existingProject.Valid) {
+				sets = append(sets, "repo = ?")
+				args = append(args, repo)
+				recordedRepo = repo
+				var pid sql.NullInt64
+				if p := s.projectForRepo(ctx, t, actor, repo); p != 0 {
+					pid = sql.NullInt64{Int64: p, Valid: true}
+				}
+				sets = append(sets, "project_id = ?")
+				args = append(args, nullInt(ptrInt(pid)))
+			}
 			if t3Thread != "" && existingT3 == "" {
 				sets = append(sets, "t3_thread_id = ?")
 				args = append(args, t3Thread)
@@ -595,15 +674,23 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 			capErr = fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
 			return nil
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp, via_header, t3_thread_id, tmux_pane)
-			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?, 1, ?, ?)`,
-			actor.User.ID, machine, cliID, cliName, agent, model, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion, t3Thread, tmuxPane)
+		var projectID sql.NullInt64
+		if repo != "" {
+			if p := s.projectForRepo(ctx, t, actor, repo); p != 0 {
+				projectID = sql.NullInt64{Int64: p, Valid: true}
+			}
+		}
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, repo, branch, project_id, state, started_at, last_seen_at, kind, started_server, started_wp, via_header, t3_thread_id, tmux_pane)
+			VALUES (?,?,?,?,?,?,?,?,?,?,'working',?,?,?, ?,?, 1, ?, ?)`,
+			actor.User.ID, machine, cliID, cliName, agent, model, cwd, repo, branch, nullInt(ptrInt(projectID)), at, at, SessionYours, s.cfg.Version, actor.ClientVersion, t3Thread, tmuxPane)
 		if err != nil {
 			return err
 		}
 		id, _ = res.LastInsertId()
 		recordedT3 = t3Thread
 		recordedPane = tmuxPane
+		recordedBranch = branch
+		recordedRepo = repo
 		src := "cli:" + cliName
 		if model != "" {
 			if err := s.observeValue(ctx, t, id, at, "model", model, src, map[string]string{}); err != nil {
@@ -619,8 +706,8 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 		}
 		t.emit(sessionEvent(EvSessionStarted, &AgentSession{
 			ID: id, userID: actor.User.ID, Machine: machine, CLIID: cliID, CLI: cliName,
-			Agent: agent, Model: model, Cwd: cwd, State: SessionWorking, Kind: SessionYours,
-			T3ThreadID: t3Thread, TmuxPane: tmuxPane,
+			Agent: agent, Model: model, Cwd: cwd, Repo: repo, Branch: branch, projectID: projectID,
+			State: SessionWorking, Kind: SessionYours, T3ThreadID: t3Thread, TmuxPane: tmuxPane,
 		}, nil))
 		return nil
 	})
@@ -652,9 +739,275 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
 		s.sessCache.m = map[string]sessionCacheEntry{}
 	}
-	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, t3Thread: recordedT3, tmuxPane: recordedPane, reqT3: t3Thread, reqPane: tmuxPane, until: now.Add(5 * time.Minute), ensured: true}
+	s.sessCache.m[key] = sessionCacheEntry{
+		id: id, model: recordedModel, effort: recordedEffort,
+		reqModel: model, reqEffort: effort,
+		t3Thread: recordedT3, tmuxPane: recordedPane, reqT3: t3Thread, reqPane: tmuxPane,
+		branch: recordedBranch, repo: recordedRepo,
+		touchedAt: now, until: now.Add(5 * time.Minute), ensured: true, working: true,
+	}
 	s.sessCache.mu.Unlock()
 	return id
+}
+
+// ObserveSessionHeaderModel records a session's model and effort reported in
+// X-Waypoint-Model / X-Waypoint-Effort headers for an already-registered
+// session (such as a Claude Code session whose SessionStart omitted model,
+// WP-2335). Unlike EnsureCLISessionWithModel, it never creates a session row;
+// it enforces the same rules: the first claim establishes the model, a later
+// one may only lower it, and a session locked model_unknown stays unknown.
+// Only non-Claude sessions are ever locked (recordObserved), so a Claude
+// session that stopped without a model is still filled here (WP-2036, WP-2228).
+// A runner job's request says this only of the session its own CLI runs
+// (agent_sessions.runner_job): the header can name any session of its owner's,
+// and a job must not change what a person's live session is recorded as.
+func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, model, effort string) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() || sessionID == 0 {
+		return
+	}
+	model = strings.TrimSpace(model)
+	if len(model) > 100 || strings.EqualFold(model, "auto") {
+		model = ""
+	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if !slices.Contains(strength.Efforts, effort) {
+		effort = ""
+	}
+	if effort == "" && model != "" {
+		effort = strength.Parse(model, "").Effort
+	}
+	if model == "" && effort == "" {
+		return
+	}
+	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, strings.TrimSpace(machine), strings.TrimSpace(cliID))
+	now := s.now()
+	s.sessCache.mu.Lock()
+	e, ok := s.sessCache.m[key]
+	s.sessCache.mu.Unlock()
+	if ok && e.id == sessionID && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
+		return
+	}
+	if actor.RunnerJob != 0 {
+		own, err := found(s.db.R.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE id = ? AND user_id = ? AND runner_job = ?`, sessionID, actor.User.ID, actor.RunnerJob))
+		if err != nil || !own {
+			return
+		}
+	}
+	if model != "" {
+		// An ended session takes no first model, and that refusal isn't cached
+		// (below): find it with a read, so one that keeps calling wp doesn't
+		// open a write transaction each time (audit 4787.1).
+		refused, err := found(s.db.R.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE id = ? AND user_id = ? AND model = '' AND (state = ? OR ended_at IS NOT NULL)`, sessionID, actor.User.ID, SessionEnded))
+		if err == nil && refused {
+			return
+		}
+	}
+	var recordedModel, recordedEffort string
+	var ended bool // it ended since that read
+	at := now.UnixMilli()
+	err := s.write(ctx, actor, func(t *tx) error {
+		var existingCLI, existingModel, existingState string
+		var existingEnded sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT cli, model, state, ended_at FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).Scan(&existingCLI, &existingModel, &existingState, &existingEnded); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		recordedModel = existingModel
+		obsModel := false
+		if model != "" && model != existingModel {
+			allow := false
+			if existingModel == "" {
+				if ended = existingState == SessionEnded || existingEnded.Valid; !ended {
+					locked, err := modelUnknownLocked(ctx, t, sessionID)
+					if err != nil {
+						return err
+					}
+					allow = !locked
+				}
+			} else {
+				allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+			}
+			if allow {
+				if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, model, sessionID); err != nil {
+					return err
+				}
+				recordedModel = model
+				obsModel = true
+			}
+		}
+		src := "cli:" + cmp(strings.TrimSpace(existingCLI), "claude")
+		if obsModel {
+			if err := s.observeValue(ctx, t, sessionID, at, "model", recordedModel, src, map[string]string{}); err != nil {
+				return err
+			}
+		}
+		if effort != "" && (obsModel || model == "" || model == existingModel) {
+			if err := s.observeValue(ctx, t, sessionID, at, "effort", effort, src, nil); err != nil {
+				return err
+			}
+			recordedEffort = effort
+		}
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "observe session header model failed", "session", sessionID, "err", err)
+		return
+	}
+	if ended {
+		// Not cached: a resume reopens the session, and the same header must
+		// then fill its model at once.
+		return
+	}
+	s.sessCache.mu.Lock()
+	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
+		s.sessCache.m = map[string]sessionCacheEntry{}
+	}
+	cur := s.sessCache.m[key]
+	if cur.id != sessionID {
+		cur = sessionCacheEntry{id: sessionID}
+	}
+	cur.model, cur.effort, cur.reqModel, cur.reqEffort = recordedModel, recordedEffort, model, effort
+	cur.until = now.Add(5 * time.Minute)
+	s.sessCache.m[key] = cur
+	s.sessCache.mu.Unlock()
+}
+
+// RecordSessionActivity refreshes last_seen_at and the git context of an
+// already-registered session on CLI API calls (WP-2361, WP-2458), at most once
+// per cliSessionTouchEvery unless the branch or repo changed. It only
+// refreshes a session already in the working state: the CLI's hooks say
+// whether it is working, waiting or idle, and an API call, read or write,
+// never changes that. (A non-Claude write is routed by the API to
+// EnsureCLISessionWithContext, not here, and that registration path does
+// revive a row.)
+func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, branch, repo string) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || actor.RunnerJob != 0 || sessionID == 0 {
+		return
+	}
+	branch = cleanSessionBranchHeader(branch)
+	repo = cleanSessionGitField(repo)
+	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, strings.TrimSpace(machine), strings.TrimSpace(cliID))
+	now := s.now()
+	s.sessCache.mu.Lock()
+	e, ok := s.sessCache.m[key]
+	s.sessCache.mu.Unlock()
+	if ok && e.id == sessionID && !e.touchedAt.IsZero() && now.Sub(e.touchedAt) < cliSessionTouchEvery &&
+		(!e.working || (branch == "" || branch == e.branch) && (repo == "" || strings.EqualFold(repo, e.repo))) {
+		return
+	}
+	// Look without the write lock first: a session that isn't working has
+	// nothing to record.
+	var state, curBranch, curRepo string
+	var ended sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, branch, repo FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).
+		Scan(&state, &ended, &curBranch, &curRepo); err != nil {
+		return
+	}
+	working := !ended.Valid && state == SessionWorking
+	if working {
+		var err error
+		if curBranch, curRepo, working, err = s.refreshWorkingSession(ctx, actor, sessionID, branch, repo, now); err != nil {
+			return
+		}
+	}
+	s.cacheSessionActivity(key, sessionID, curBranch, curRepo, working, now)
+}
+
+// HeartbeatSession records an explicit liveness heartbeat for the calling
+// agent session (e.g. while `wp test` or `wp slot run` waits for a local slot
+// or runs tests; WP-2458). Like RecordSessionActivity it only refreshes a
+// session that is working: a test left running in the background doesn't make
+// a session that stopped or waits for a person look busy.
+func (s *Service) HeartbeatSession(ctx context.Context, actor *Actor, cliID, machine, branch, repo string) error {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 {
+		return ErrUnauthorized
+	}
+	if !actor.IsAgent() || actor.RunnerJob != 0 {
+		return ErrForbidden
+	}
+	if actor.Session == 0 {
+		return invalid("no active session")
+	}
+	now := s.now()
+	recBranch, recRepo, working, err := s.refreshWorkingSession(ctx, actor, actor.Session, cleanSessionBranchHeader(branch), cleanSessionGitField(repo), now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return notFound("session")
+	}
+	if err != nil {
+		return err
+	}
+	if cliID = strings.TrimSpace(cliID); working && cliID != "" {
+		s.cacheSessionActivity(fmt.Sprintf("%d|%s|%s", actor.User.ID, strings.TrimSpace(machine), cliID), actor.Session, recBranch, recRepo, true, now)
+	}
+	return nil
+}
+
+// refreshWorkingSession sets last_seen_at, and the branch and repo if given,
+// of a session in the working state. It returns what the row then holds, and
+// whether it was working; any other session is left as it is.
+func (s *Service) refreshWorkingSession(ctx context.Context, actor *Actor, sessionID int64, branch, repo string, now time.Time) (curBranch, curRepo string, working bool, err error) {
+	err = s.write(ctx, actor, func(t *tx) error {
+		var state string
+		var ended, project sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT state, ended_at, branch, repo, project_id FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).
+			Scan(&state, &ended, &curBranch, &curRepo, &project); err != nil {
+			return err
+		}
+		if working = !ended.Valid && state == SessionWorking; !working {
+			return nil
+		}
+		sets, args := []string{"last_seen_at = max(last_seen_at, ?)"}, []any{now.UnixMilli()}
+		if branch != "" && branch != curBranch {
+			sets, args = append(sets, "branch = ?"), append(args, branch)
+			curBranch = branch
+		}
+		if repo != "" && (!strings.EqualFold(repo, curRepo) || !project.Valid) {
+			var pid sql.NullInt64
+			if p := s.projectForRepo(ctx, t, actor, repo); p != 0 {
+				pid = sql.NullInt64{Int64: p, Valid: true}
+			}
+			sets, args = append(sets, "repo = ?", "project_id = ?"), append(args, repo, nullInt(ptrInt(pid)))
+			curRepo = repo
+		}
+		// #nosec G202 -- fixed column assignments; values are bound
+		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ? AND user_id = ?`, append(args, sessionID, actor.User.ID)...)
+		return err
+	})
+	return curBranch, curRepo, working, err
+}
+
+// cacheSessionActivity notes what a session's row held at now, for
+// RecordSessionActivity. It leaves the entry's until alone: the other values
+// cached there were not read again.
+func (s *Service) cacheSessionActivity(key string, sessionID int64, branch, repo string, working bool, now time.Time) {
+	s.sessCache.mu.Lock()
+	defer s.sessCache.mu.Unlock()
+	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
+		s.sessCache.m = map[string]sessionCacheEntry{}
+	}
+	cur := s.sessCache.m[key]
+	if cur.id != sessionID {
+		cur = sessionCacheEntry{id: sessionID}
+	}
+	cur.branch, cur.repo, cur.working, cur.touchedAt = branch, repo, working, now
+	s.sessCache.m[key] = cur
+}
+
+// invalidateSessionCache drops cached entries for a session whose state changed
+// via hook (Stop / SessionEnd) so subsequent calls do not rely on stale state.
+func (s *Service) invalidateSessionCache(userID int64, machine, cliID string) {
+	if userID == 0 || cliID == "" {
+		return
+	}
+	m := strings.TrimSpace(machine)
+	id := strings.TrimSpace(cliID)
+	s.sessCache.mu.Lock()
+	delete(s.sessCache.m, fmt.Sprintf("%d|%s|%s", userID, m, id))
+	delete(s.sessCache.m, fmt.Sprintf("%d|unknown|%s", userID, id))
+	delete(s.sessCache.m, fmt.Sprintf("%d||%s", userID, id))
+	s.sessCache.mu.Unlock()
 }
 
 // RecordSessionDelivery records X-Waypoint-T3-Thread and X-Waypoint-Tmux-Pane
@@ -662,7 +1015,7 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 // or a non-Claude session on a read/ship-news call; WP-2361). Cached via
 // sessCache so repeated identical headers incur no DB write.
 func (s *Service) RecordSessionDelivery(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, t3Thread, tmuxPane string) {
-	if actor == nil || actor.User == nil || actor.User.ID == 0 || sessionID == 0 {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || actor.RunnerJob != 0 || sessionID == 0 {
 		return
 	}
 	t3Thread = cleanT3ThreadID(t3Thread)
@@ -740,9 +1093,10 @@ type sessionCache struct {
 	m  map[string]sessionCacheEntry
 }
 
-// modelUnknownLocked reports whether the session stopped before any model was
-// recorded for it (recordObserved's model_unknown): no later claim, from a
-// hook or the CLI headers, may then fill its model (WP-2036).
+// modelUnknownLocked reports whether a non-Claude session stopped before any
+// model was recorded for it (recordObserved's model_unknown): no later claim,
+// from a hook or the CLI headers, may then fill its model (WP-2036). Claude
+// sessions are never locked (WP-2335).
 func modelUnknownLocked(ctx context.Context, t *tx, id int64) (bool, error) {
 	return found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, id))
 }
@@ -759,11 +1113,15 @@ type sessionCacheEntry struct {
 	tmuxPane  string
 	reqT3     string
 	reqPane   string
+	branch    string
+	repo      string
+	touchedAt time.Time
 	until     time.Time
 	// ensured: EnsureCLISession registered or revived the row under the
 	// active cap. A lookup-only entry from SessionForHeader may name an idle
 	// row, so EnsureCLISession must not short-circuit on it (WP-2242).
 	ensured bool
+	working bool
 }
 
 const sessionCols = `s.id, s.user_id, s.machine, s.cli_id, s.cli, s.agent, s.model, s.cwd, s.repo, s.branch, s.worktree, s.project_id, s.issue_id,
@@ -1506,6 +1864,11 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	if res.Text != "" || res.Await > 0 {
 		res.End = false
 	}
+	for _, ev := range evs {
+		if ev.Event == "Stop" || ev.Event == "SessionEnd" || ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" {
+			s.invalidateSessionCache(actor.ID(), ev.Machine, ev.SessionID)
+		}
+	}
 	s.publishSession(ctx, res.Session)
 	return res, nil
 }
@@ -1633,7 +1996,9 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	} else if err != nil {
 		return nil, false, err
 	}
-	sets, args := []string{"last_seen_at = max(last_seen_at, ?)"}, []any{at}
+	// runner_job follows whoever runs the session now: a person who resumes a
+	// job's session takes it over.
+	sets, args := []string{"last_seen_at = max(last_seen_at, ?)", "runner_job = nullif(?, 0)"}, []any{at, actor.RunnerJob}
 	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
 		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
 	}
@@ -1716,14 +2081,15 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		sets, args = append(sets, "root = ?"), append(args, root)
 	}
 	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
-	// PostModelSwitch, or the first model observed on a non-Claude harness
-	// (Antigravity, Gemini CLI, Codex — whose SessionStart may omit model or
-	// report "auto" before the first prompt/turn, and whose CLI headers may
-	// have registered the session before its SessionStart arrived) before any
-	// Stop without a model may update agent_sessions.model (WP-2036, WP-2228).
-	// EnsureCLISessionWithModel holds header models to the same rule. Upgrades,
-	// a SessionStart after a Stop created an empty-model row, and replayed
-	// upgrades cannot overwrite it.
+	// PostModelSwitch, or the first model observed on an active session whose
+	// SessionStart omitted model or reported "auto" (including T3 Code's
+	// Claude Agent SDK sessions and non-Claude harnesses) may update
+	// agent_sessions.model (WP-2036, WP-2228, WP-2335). On a non-Claude
+	// harness a Stop without a model ends that chance (model_unknown); a
+	// Claude session is never locked, so its next active hook or header may
+	// still fill it. EnsureCLISessionWithModel and ObserveSessionHeaderModel
+	// hold header models to the same rule. Upgrades and replayed upgrades
+	// cannot overwrite a known model.
 	//
 	// Only Claude Code sends PostModelSwitch, so on another harness it is a
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
@@ -1733,16 +2099,20 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
 		bareSwitch := ev.Event == "PostModelSwitch" && nonClaude
-		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || bareSwitch
+		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || ev.Event == "Stop" || bareSwitch
 		switch {
 		case ev.Event == "PostModelSwitch" && !nonClaude:
+			// Claude Code's own /model switch: always the session's model now.
+			// It can't raise the session's rank: rejecterModel takes the
+			// weakest model observed, the one switched from included
+			// (recordObserved).
 			allowModel = true
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
 		case claim && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
 			allowModel = true
-		case x.Model == "" && nonClaude && (bareSwitch || (claim || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking):
+		case x.Model == "" && (bareSwitch || ((ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking)):
 			locked, err := modelUnknownLocked(ctx, t, x.ID)
 			if err != nil {
 				return nil, false, err

@@ -432,23 +432,50 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
 			t3Thread := strings.TrimSpace(r.Header.Get("X-Waypoint-T3-Thread"))
 			tmuxPane := strings.TrimSpace(r.Header.Get("X-Waypoint-Tmux-Pane"))
+			branch := strings.TrimSpace(r.Header.Get("X-Waypoint-Branch"))
+			repo := strings.TrimSpace(r.Header.Get("X-Waypoint-Repo"))
+			isWrite := r.Method != http.MethodGet && r.Method != http.MethodHead
 			hookPath := strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle")
-			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead &&
-				r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/hook/await" {
-				a.Session = s.svc.EnsureCLISessionWithDelivery(r.Context(), a, sid, machine, cliName,
-					strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
-					strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
-					strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")),
-					t3Thread, tmuxPane)
+			sessionPollPath := hookPath ||
+				r.URL.Path == "/api/v1/sessions/typed-prompts" ||
+				r.URL.Path == "/api/v1/sessions/pause" ||
+				r.URL.Path == "/api/v1/sessions/pulse" ||
+				r.URL.Path == "/api/v1/sessions/current" ||
+				r.URL.Path == "/api/v1/sessions/heartbeat"
+			if a.RunnerJob == 0 && cliName != "" && cliName != "claude" && a.IsAgent() && isWrite &&
+				r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/hook/await" &&
+				r.URL.Path != "/api/v1/sessions/heartbeat" {
+				a.Session = s.svc.EnsureCLISessionWithContext(r.Context(), a, core.CLISessionContext{
+					CLIID:    sid,
+					Machine:  machine,
+					CLI:      cliName,
+					Cwd:      strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
+					Model:    strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
+					Effort:   strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")),
+					T3Thread: t3Thread,
+					TmuxPane: tmuxPane,
+					Branch:   branch,
+					Repo:     repo,
+				})
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
-				if a.Session != 0 && (t3Thread != "" || tmuxPane != "") && r.Method != http.MethodGet && r.Method != http.MethodHead && r.URL.Path != "/api/v1/sessions/hook" {
-					s.svc.RecordSessionDelivery(r.Context(), a, a.Session, sid, machine, t3Thread, tmuxPane)
+				if a.Session != 0 && a.IsAgent() && isWrite && !hookPath {
+					if hdrModel, hdrEffort := strings.TrimSpace(r.Header.Get("X-Waypoint-Model")), strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")); hdrModel != "" || hdrEffort != "" {
+						s.svc.ObserveSessionHeaderModel(r.Context(), a, a.Session, sid, machine, hdrModel, hdrEffort)
+					}
+				}
+				if a.Session != 0 && a.RunnerJob == 0 {
+					if !sessionPollPath {
+						s.svc.RecordSessionActivity(r.Context(), a, a.Session, sid, machine, branch, repo)
+					}
+					if (t3Thread != "" || tmuxPane != "") && isWrite && r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/heartbeat" {
+						s.svc.RecordSessionDelivery(r.Context(), a, a.Session, sid, machine, t3Thread, tmuxPane)
+					}
 				}
 			}
-			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
+			if a.Session == 0 && a.RunnerJob == 0 && isWrite && !hookPath && r.URL.Path != "/api/v1/sessions/heartbeat" {
 				if n := noteFrom(r); n != nil {
 					n.unregistered = &unregisteredWrite{user: a.User.ID, machine: machine}
 				}

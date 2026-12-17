@@ -65,10 +65,10 @@ func TestBabysitRoundAtUsageLimit(t *testing.T) {
 	if !maps.Equal(b.streaks, before) {
 		t.Errorf("streaks %v, want those before the round %v", b.streaks, before)
 	}
-	if b.Round != 2 || len(b.Rounds) != 2 || b.JobID != 0 || b.limitedUntil != reset.UnixMilli() {
-		t.Fatalf("after the limit: round %d, %d rounds, job %d, until %v (want %v)", b.Round, len(b.Rounds), b.JobID, msTime(b.limitedUntil), reset)
+	if b.Round != 2 || len(b.Rounds) != 2 || b.JobID != 0 || b.limits[assessorCLI].Until != reset.UnixMilli() {
+		t.Fatalf("after the limit: round %d, %d rounds, job %d, until %v (want %v)", b.Round, len(b.Rounds), b.JobID, msTime(b.limits[assessorCLI].Until), reset)
 	}
-	if b.State != BabysitWatching || !strings.Contains(b.Wait, "usage limit stopped the last round") || !strings.Contains(b.Wait, "17:00 UTC") {
+	if b.State != BabysitWatching || !strings.Contains(b.Wait, "Antigravity usage limit stopped a round") || !strings.Contains(b.Wait, "17:00 UTC") {
 		t.Fatalf("state %s, wait %q", b.State, b.Wait)
 	}
 	if parkedOn(b, pr.HeadSHA) {
@@ -97,12 +97,16 @@ func TestBabysitRoundAtUsageLimit(t *testing.T) {
 	}
 }
 
-// A quota reset before the time the round waits for ends the wait.
+// A Claude quota reset before the time a Claude round waits for ends the wait.
 func TestBabysitLimitEndsAtQuotaReset(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
 	be.start(be.open())
-	b := be.toAssessor()
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.ci("7777777aaaa", CheckFailed)
+	b := be.babysit()
 	msg := "claude reported an error: You've hit your weekly limit · resets 5pm (UTC)"
 	until, ok := limitResetIn(msg, be.clockNow())
 	if !ok {
@@ -120,11 +124,11 @@ func TestBabysitLimitEndsAtQuotaReset(t *testing.T) {
 		be.step()
 	}
 	read(100)
-	if n := len(be.jobs()); n != 3 {
+	if n := len(be.jobs()); n != 1 {
 		t.Fatalf("%d jobs at the limit", n)
 	}
 	read(3)
-	if b = be.babysit(); len(be.jobs()) != 4 || b.JobID == 0 {
+	if b = be.babysit(); len(be.jobs()) != 2 || b.JobID == 0 {
 		t.Fatalf("after the quota reset: %d jobs, %+v", len(be.jobs()), b)
 	}
 }
@@ -135,7 +139,7 @@ func TestLimitLifts(t *testing.T) {
 	be := newBabysitEnv(t)
 	uid := be.admin.User.ID
 	now := be.clockNow()
-	if got, known := be.s.limitLifts(be.ctx, uid, "rate limit"); known || !got.Equal(now.Add(limitRetry)) {
+	if got, known := be.s.limitLifts(be.ctx, uid, "rate limit", true); known || !got.Equal(now.Add(limitRetry)) {
 		t.Errorf("no reset known: %v, %v", got, known)
 	}
 	week := now.Add(30 * time.Hour).Truncate(time.Millisecond)
@@ -143,11 +147,11 @@ func TestLimitLifts(t *testing.T) {
 		uid, now.UnixMilli(), week.UnixMilli(), uid, now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if got, known := be.s.limitLifts(be.ctx, uid, "usage limit"); !known || !got.Equal(week) {
+	if got, known := be.s.limitLifts(be.ctx, uid, "usage limit", true); !known || !got.Equal(week) {
 		t.Errorf("the full week: %v, want %v", got, week)
 	}
 	want, _ := limitResetIn("You've hit your weekly limit · resets 5pm (UTC)", now)
-	if got, known := be.s.limitLifts(be.ctx, uid, "You've hit your weekly limit · resets 5pm (UTC)"); !known || !got.Equal(want) {
+	if got, known := be.s.limitLifts(be.ctx, uid, "You've hit your weekly limit · resets 5pm (UTC)", true); !known || !got.Equal(want) {
 		t.Error("the message's reset doesn't come first")
 	}
 }
@@ -233,8 +237,8 @@ func TestBabysitLimitWithoutResetCounts(t *testing.T) {
 	for i := 1; i <= limitTries; i++ {
 		be.failWith(b.JobID, msg)
 		b = be.babysit()
-		if b.JobID != 0 || b.limitTries != i || len(b.Rounds) != 2 {
-			t.Fatalf("try %d: job %d, tries %d, %d rounds", i, b.JobID, b.limitTries, len(b.Rounds))
+		if b.JobID != 0 || b.limits[assessorCLI].Tries != i || len(b.Rounds) != 2 {
+			t.Fatalf("try %d: job %d, tries %d, %d rounds", i, b.JobID, b.limits[assessorCLI].Tries, len(b.Rounds))
 		}
 		be.setClock(be.clockNow().Add(limitRetry + time.Minute))
 		be.runnerOnline()
@@ -245,8 +249,8 @@ func TestBabysitLimitWithoutResetCounts(t *testing.T) {
 	}
 	be.failWith(b.JobID, msg)
 	b = be.babysit()
-	if len(b.Rounds) != 3 || b.limitTries != 0 {
-		t.Fatalf("the last try wasn't counted: %d rounds, tries %d", len(b.Rounds), b.limitTries)
+	if len(b.Rounds) != 3 || b.limits[assessorCLI].Tries != 0 {
+		t.Fatalf("the last try wasn't counted: %d rounds, tries %d", len(b.Rounds), b.limits[assessorCLI].Tries)
 	}
 	be.step()
 	if !parkedOn(be.babysit(), pr.HeadSHA) {

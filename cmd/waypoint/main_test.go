@@ -161,3 +161,55 @@ func TestChatURL(t *testing.T) {
 		}
 	}
 }
+
+// WAYPOINT_FABLE_ESCALATE_UNTIL reaches the server: it says at start when the
+// temporary Fable escalation ends, says nothing when it is off, and warns of a
+// value it can't read, which turns it off (WP-2405).
+func TestFableEscalateUntilEnvWiring(t *testing.T) {
+	const on, bad = "temporary Fable escalation of complex Claude runner jobs", "WAYPOINT_FABLE_ESCALATE_UNTIL isn't"
+	for val, want := range map[string]struct{ has, not string }{
+		"2099-01-01T00:00:00Z": {"until=2099-01-01T00:00:00.000Z", bad},
+		"off":                  {"", on},
+		"not-a-date":           {bad, on},
+	} {
+		t.Run(val, func(t *testing.T) {
+			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
+			t.Setenv("WAYPOINT_FABLE_ESCALATE_UNTIL", val)
+			var logs strings.Builder
+			_, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = d.Close() }()
+			if out := logs.String(); !strings.Contains(out, want.has) || strings.Contains(out, want.not) || strings.Count(out, bad) > 1 {
+				t.Errorf("logged %q, want %q and not %q", out, want.has, want.not)
+			}
+		})
+	}
+}
+
+// WAYPOINT_NEON_ESCALATE_UNTIL reaches the server independently of Fable: it
+// says at start when the temporary pre-reset Neon escalation ends, says nothing
+// when it is off, and warns of a value it can't read, which turns it off (WP-2500).
+func TestNeonEscalateUntilEnvWiring(t *testing.T) {
+	const on, bad = "temporary pre-reset Neon escalation of complex Claude runner jobs", "WAYPOINT_NEON_ESCALATE_UNTIL isn't"
+	for val, want := range map[string]struct{ has, not string }{
+		"2099-01-01T00:00:00Z": {"until=2099-01-01T00:00:00.000Z", bad},
+		"off":                  {"", on},
+		"not-a-date":           {bad, on},
+	} {
+		t.Run(val, func(t *testing.T) {
+			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
+			t.Setenv("WAYPOINT_NEON_ESCALATE_UNTIL", val)
+			var logs strings.Builder
+			_, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = d.Close() }()
+			if out := logs.String(); !strings.Contains(out, want.has) || strings.Contains(out, want.not) || strings.Count(out, bad) > 1 {
+				t.Errorf("logged %q, want %q and not %q", out, want.has, want.not)
+			}
+		})
+	}
+}
