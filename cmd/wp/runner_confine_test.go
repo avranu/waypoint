@@ -43,7 +43,10 @@ func TestClaudeReadIsConfinedToTheCheckout(t *testing.T) {
 
 func TestOpencodeReadDeniesEverythingButTheCheckout(t *testing.T) {
 	p := &runnerProc{ocFormatKnown: true, ocFormat: true}
-	d := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read", Confine: true}, "p", "/bin/opencode", "/w/job1")
+	d, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read", Confine: true}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if i := slices.Index(d.args, "--dir"); i < 0 || d.args[i+1] != "/w/job1" {
 		t.Errorf("opencode isn't told where to work: %v", d.args)
 	}
