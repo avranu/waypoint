@@ -145,25 +145,30 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	issParent := ae.issue(ae.admin, IssueInput{Project: p.Key, Title: "Done parent"})
 	exec(`UPDATE issues SET status_id = ?, resolved_at = ? WHERE id = ?`, doneStatus, nowMS-hourMS, issParent.ID)
 	issChild := ae.issue(ae.admin, IssueInput{Project: p.Key, Title: "Open child", Parent: issParent.Key})
-	_ = issChild
 	// 4. Stale To Do > 30d
 	issStaleTodo := ae.issue(ae.admin, IssueInput{Project: p.Key, Title: "Very old todo"})
 	exec(`UPDATE issues SET status_id = ?, updated_at = ? WHERE id = ?`, todoStatus, nowMS-45*dayMS, issStaleTodo.ID)
 
 	// 1) CI runs, jobs, tests, stalled merge, merged PR.
-	// Also seed an old ci_runs row (>24h) to verify created_at >= cutoff24hMS excludes it.
+	// ci_runs keeps finished runs only; one is older than the 24h its totals cover.
 	exec(`INSERT INTO ci_runs(forge_id, repo, number, status, created_at, started_at, stopped_at) VALUES
-		(?, ?, 1, 'queued', ?, NULL, NULL),
-		(?, ?, 2, 'running', ?, ?, NULL),
 		(?, ?, 3, 'failure', ?, ?, ?),
 		(?, ?, 4, 'success', ?, ?, ?),
-		(?, ?, 5, 'running', ?, ?, NULL)`,
-		forgeID, repo, nowMS-10*60*1000,
-		forgeID, repo, nowMS-20*60*1000, nowMS-15*60*1000,
+		(?, ?, 5, 'failure', ?, ?, ?)`,
 		forgeID, repo, nowMS-2*hourMS, nowMS-2*hourMS+60*1000, nowMS-2*hourMS+180*1000,
 		forgeID, repo, nowMS-3*hourMS, nowMS-3*hourMS+30*1000, nowMS-3*hourMS+90*1000,
-		forgeID, repo, nowMS-48*hourMS, nowMS-48*hourMS,
+		forgeID, repo, nowMS-48*hourMS, nowMS-48*hourMS, nowMS-48*hourMS+60*1000,
 	)
+	// What runs now is the CI board's: a run stuck for two days counts, a
+	// waiting one doesn't, nor does another project's.
+	ciRepo := func(project int64, name string, active ...ActionRun) *ciRepoData {
+		return &ciRepoData{ref: ciRepoRef{forge: &Forge{ID: forgeID, token: "t"}, repo: name, projects: []ciProject{{id: project}}}, active: active}
+	}
+	ae.s.ciBoard.snap = &ciSnapshot{at: now, repos: []*ciRepoData{
+		ciRepo(p.ID, repo, ActionRun{ID: 6, Index: 6, Status: "running", Created: now.Add(-48 * time.Hour)}, ActionRun{ID: 7, Index: 7, Status: "waiting", Created: now}),
+		ciRepo(p.ID+1000, "me/other", ActionRun{ID: 8, Index: 8, Status: "running", Created: now}),
+	}}
+	ae.s.ciBoard.at = now
 	exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, name, status, started_at, ended_at, wait_s) VALUES
 		(?, ?, 101, 3, 'test', 'failure', ?, ?, 45),
 		(?, ?, 102, 4, 'test', 'success', ?, ?, 15)`,
@@ -199,11 +204,21 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
 		VALUES ('forge sync', 'connection refused', 'me/app', 'error', ?, ?, 5, ?, 5)`,
 		nowMS-5*hourMS, nowMS-hourMS, nowMS-5*hourMS)
-	// A failed job_health entry is listed but not stalled; a busy one is stalled.
+	// A failed job_health entry is listed but not stalled. One is stalled when a
+	// run, or skipping because of it, outlasts what its period allows: at work
+	// for a while is healthy, and a slow job gets longer than a fast one.
 	exec(`INSERT INTO job_health(name, last_result, last_note, last_end)
 		VALUES ('forge sync', 'failed', 'timeout', ?)`, nowMS-hourMS)
-	exec(`INSERT INTO job_health(name, last_result, last_note, last_end, busy_since)
-		VALUES ('ci poll', 'clean', '', ?, ?)`, nowMS-3*hourMS, nowMS-2*hourMS)
+	minMS := time.Minute.Milliseconds()
+	exec(`INSERT INTO job_health(name, period_ms, last_result, last_end, running_since, busy_since) VALUES
+		('ci poll', ?, 'clean', ?, NULL, ?),
+		('busy now', ?, 'clean', ?, ?, ?),
+		('slow export', ?, 'clean', ?, ?, NULL),
+		('hung sweep', ?, 'failed', ?, ?, NULL)`,
+		minMS, nowMS-3*hourMS, nowMS-2*hourMS,
+		minMS, nowMS-6*minMS, nowMS-5*minMS, nowMS-4*minMS,
+		dayMS, nowMS-dayMS, nowMS-2*hourMS,
+		minMS, nowMS-hourMS, nowMS-30*minMS)
 	exec(`INSERT INTO collector_health(name, stalled_since, waiting, oldest_wait_at, last_output_at, checked_at, dropped, off)
 		VALUES ('session_facts', ?, 4, ?, ?, ?, 3, 0)`,
 		nowMS-3*hourMS, nowMS-4*hourMS, nowMS-5*hourMS, nowMS)
@@ -212,7 +227,7 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		(?, 'review', 1, 'grok-4', 'timeout', 0, 0),
 		(?, 'review', 1, 'grok-4', 'rate_limit', 0, 0),
 		(?, 'title', 1, 'haiku', 'ok', 0, 0)`,
-		nowMS-hourMS, nowMS-2*hourMS, nowMS-3*hourMS, nowMS-hourMS)
+		nowMS-3*hourMS, nowMS-2*hourMS, nowMS-hourMS, nowMS-hourMS)
 	// One active stalled_jobs spell (settled_at IS NULL) and one settled spell (must be ignored).
 	exec(`INSERT INTO stalled_jobs(user_id, project_id, cli_session, task, started_at, quiet_from, seen_at, settled_at) VALUES
 		(?, ?, 'cli-1', 't1', ?, ?, ?, NULL),
@@ -253,14 +268,30 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		issStaleTodo.ID, nowMS-45*dayMS)
 
 	// 5) Reviews: work_log, review_quota_events, CodeRabbit comments, code_audits & unexplained rejection, fix_proofs.
-	exec(`INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at) VALUES
-		(?, ?, 'review', 'done', ?, ?),
-		(?, ?, 'review', 'running', ?, ?),
-		(?, ?, 'review', 'skipped', ?, ?)`,
-		issDup.ID, p.ID, nowMS-3*hourMS, nowMS-2*hourMS,
-		issDup.ID, p.ID, nowMS-2*hourMS, nowMS-hourMS,
-		issDup.ID, p.ID, nowMS-hourMS, nowMS-hourMS,
-	)
+	// Unfinished: a round interrupted in the window, and ones still pending or
+	// running too long, though they began before it. Not the ones under way, nor
+	// what ended before the window.
+	for _, r := range []struct {
+		state        string
+		created, run int64 // how long ago, in ms; run 0: not started
+	}{
+		{"done", 3 * hourMS, 3 * hourMS},
+		{"skipped", hourMS, 0},
+		{"interrupted", hourMS, hourMS},
+		{"running", 20 * dayMS, 20 * dayMS},
+		{"pending", 2 * hourMS, 0},
+		{"running", 4 * hourMS, 5 * minMS},
+		{"pending", 5 * minMS, 0},
+		{"interrupted", 20 * dayMS, 20 * dayMS},
+		{"skipped", 20 * dayMS, 0},
+	} {
+		var started any
+		if r.run != 0 {
+			started = nowMS - r.run
+		}
+		exec(`INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at, started_at) VALUES (?, ?, 'review', ?, ?, ?, ?)`,
+			issChild.ID, p.ID, r.state, nowMS-r.created, nowMS-r.created, started)
+	}
 	exec(`INSERT INTO review_quota_events(project_id, user_id, strategy, created_at)
 		VALUES (?, ?, 'skipped_low_quota', ?)`, p.ID, ae.admin.User.ID, nowMS-hourMS)
 	exec(`INSERT INTO review_comments(pr_id, kind, ext_id, author, body, created_at, updated_at, seen_at)
@@ -321,7 +352,7 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	}
 
 	// Verify CI metrics.
-	if snap.CI.QueuedRuns != 1 || snap.CI.RunningRuns != 1 || snap.CI.FailedRuns24h != 1 || snap.CI.TotalRuns24h != 4 {
+	if snap.CI.QueuedRuns != 1 || snap.CI.RunningRuns != 1 || snap.CI.FailedRuns24h != 1 || snap.CI.TotalRuns24h != 2 {
 		t.Errorf("CI runs = %+v", snap.CI)
 	}
 	if snap.CI.StalledMerges != 1 {
@@ -335,15 +366,23 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	}
 
 	// Verify Problems metrics (settled stalled_jobs row and the failed, unstalled job_health
-	// entry are not counted -> StalledJobs == 2: 1 active stalled_job + 1 busy job_health).
+	// entry are not counted -> StalledJobs == 3: 1 active stalled_job + 2 stuck job_health).
 	if snap.Problems.UnackedProblems != 1 || snap.Problems.StalledCollectors != 1 || snap.Problems.DroppedSessions != 3 {
 		t.Errorf("Problems = %+v", snap.Problems)
 	}
-	if snap.Problems.StalledJobs != 2 || snap.Problems.FailingAITasks != 2 || snap.Problems.StaleBabysits != 1 || snap.Problems.StuckSessions != 1 {
+	if snap.Problems.StalledJobs != 3 || snap.Problems.FailingAITasks != 2 || snap.Problems.StaleBabysits != 1 || snap.Problems.StuckSessions != 1 {
 		t.Errorf("Problems details = %+v", snap.Problems)
 	}
-	if len(snap.Problems.Jobs) != 2 {
-		t.Errorf("Problems.Jobs = %+v, want the failed and the busy job_health entries", snap.Problems.Jobs)
+	jobs := map[string]string{}
+	for _, j := range snap.Problems.Jobs {
+		jobs[j.Name] = j.Status
+	}
+	if want := map[string]string{"forge sync": "failed", "ci poll": "stuck", "hung sweep": "stuck"}; !maps.Equal(jobs, want) {
+		t.Errorf("Problems.Jobs = %v, want %v", jobs, want)
+	}
+	// The last error is the latest failure's, not the last one by name.
+	if f := snap.Problems.AITaskFailures; len(f) == 0 || f[0].Kind != "review" || f[0].LastError != "rate_limit" || !f[0].LastAt.Equal(msTime(nowMS-hourMS)) {
+		t.Errorf("Problems.AITaskFailures = %+v, want review's last error rate_limit", f)
 	}
 
 	// Verify Duplicates metrics (retry 5h apart on issStaleTodo is NOT flagged).
@@ -357,7 +396,7 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	}
 
 	// Verify Reviews metrics.
-	if snap.Reviews.UnfinishedRounds != 1 || snap.Reviews.SkipReviewCount != 2 || snap.Reviews.SkipMissingRetro != 1 {
+	if snap.Reviews.UnfinishedRounds != 3 || snap.Reviews.SkipReviewCount != 2 || snap.Reviews.SkipMissingRetro != 1 {
 		t.Errorf("Reviews rounds/skips = %+v", snap.Reviews)
 	}
 	if snap.Reviews.ZeroGateMerges < 1 || snap.Reviews.CodeRabbitMissing < 1 || snap.Reviews.RejectedUnexplained != 1 || snap.Reviews.ChurnPRCount != 1 {

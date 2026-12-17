@@ -125,17 +125,21 @@ func (s *Service) collectCISnapshot(
 	).Scan(&out.QueuedRuns)
 	recordErr("ci.queued_runs", err)
 
-	// Active running runs and 24h totals/failures (bounded to 24h window).
+	// What runs now, however long ago it started, comes from the CI board's read
+	// of the forge: ci_runs keeps finished runs only (recordCIRuns).
+	out.RunningRuns, err = s.ciRunningRuns(ctx, projectID)
+	recordErr("ci.running_runs", err)
+
+	// Finished runs of the last 24h, and how many of them failed.
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT
-			coalesce(sum(CASE WHEN lower(r.status) IN ('running','in_progress') THEN 1 ELSE 0 END), 0),
 			count(*),
 			coalesce(sum(CASE WHEN lower(r.status) IN ('failure','failed','error','timed_out') THEN 1 ELSE 0 END), 0)
 		FROM ci_runs r
 		JOIN project_repos pr ON pr.forge_id = r.forge_id AND lower(pr.repo) = lower(r.repo)
 		WHERE pr.project_id = ? AND r.created_at >= ?`,
 		projectID, cutoff24hMS,
-	).Scan(&out.RunningRuns, &out.TotalRuns24h, &out.FailedRuns24h)
+	).Scan(&out.TotalRuns24h, &out.FailedRuns24h)
 	recordErr("ci.runs", err)
 
 	// Stalled merges: open PRs armed or queued for merge for > 2 hours.
@@ -283,6 +287,31 @@ func (s *Service) collectCISnapshot(
 	}
 }
 
+// ciRunningRuns counts the workflow runs going on now in the project's repos.
+// A repo whose forge has no token is never read, so it isn't an error here.
+func (s *Service) ciRunningRuns(ctx context.Context, projectID int64) (int, error) {
+	board, err := s.ciSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	var errs []error
+	for _, d := range board.repos {
+		if !slices.ContainsFunc(d.ref.projects, func(p ciProject) bool { return p.id == projectID }) {
+			continue
+		}
+		if d.err != nil && d.ref.forge.token != "" {
+			errs = append(errs, fmt.Errorf("%s: %w", d.ref.repo, d.err))
+		}
+		for _, r := range d.active {
+			if r.Status == "running" {
+				n++
+			}
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
 func (s *Service) collectProblemsSnapshot(
 	ctx context.Context,
 	projectID, nowMS, cutoffMS int64,
@@ -360,50 +389,46 @@ func (s *Service) collectProblemsSnapshot(
 		_ = rows.Close()
 	}
 
-	// Unhealthy job_health entries (failed, crashed, or busy/stuck > 1h).
-	stuckSince := nowMS - time.Hour.Milliseconds()
+	// Unhealthy job_health entries: the last run failed or crashed, or the job
+	// is stuck by the job ledger's own rule (jobTrouble): one run, or runs
+	// skipped because the last was still going, for longer than jobOverdue
+	// allows its period. A job that is merely running or busy is healthy.
 	rows, err = s.db.R.QueryContext(ctx, `
-		SELECT name, last_result, last_note, last_end, running_since, busy_since
+		SELECT name, period_ms, last_result, last_note, last_end, running_since, busy_since
 		FROM job_health
-		WHERE last_result IN ('failed','crashed')
-			OR busy_since IS NOT NULL
-			OR (running_since IS NOT NULL AND running_since < ?)
-		ORDER BY name`,
-		stuckSince,
-	)
+		WHERE last_result IN ('failed','crashed') OR running_since IS NOT NULL OR busy_since IS NOT NULL
+		ORDER BY name`)
 	if err != nil {
 		recordErr("problems.job_health", err)
 	} else {
 		for rows.Next() {
 			var name, res, note string
+			var periodMS int64
 			var lastEnd, runSince, busySince sql.NullInt64
-			if scanErr := rows.Scan(&name, &res, &note, &lastEnd, &runSince, &busySince); scanErr != nil {
+			if scanErr := rows.Scan(&name, &periodMS, &res, &note, &lastEnd, &runSince, &busySince); scanErr != nil {
 				recordErr("problems.job_health", scanErr)
 				break
 			}
-			item := periodicreview.JobHealthItem{
-				Name:      name,
-				Status:    cmp(res, "stalled"),
-				LastError: note,
-			}
+			overdueBefore := nowMS - jobOverdue(time.Duration(periodMS)*time.Millisecond).Milliseconds()
+			item := periodicreview.JobHealthItem{Name: name, Status: res, LastError: note}
 			if lastEnd.Valid {
 				item.LastRunAt = msTime(lastEnd.Int64)
 			}
-			if busySince.Valid {
-				item.StalledSince = msTime(busySince.Int64)
-				item.Status = "stalled"
-			} else if runSince.Valid && runSince.Int64 < stuckSince {
+			switch {
+			case runSince.Valid && runSince.Int64 < overdueBefore:
 				item.StalledSince = msTime(runSince.Int64)
-				if item.Status == "" || item.Status == "clean" {
-					item.Status = "stuck"
-				}
+			case busySince.Valid && busySince.Int64 < overdueBefore:
+				item.StalledSince = msTime(busySince.Int64)
+			case res != "failed" && res != "crashed":
+				continue
 			}
-			out.Jobs = append(out.Jobs, item)
-			// Failed or crashed jobs that are not busy or stuck are listed but
-			// not counted as stalled.
+			// Failed or crashed jobs that aren't stuck are listed but not
+			// counted as stalled.
 			if !item.StalledSince.IsZero() {
+				item.Status = jobStuck
 				out.StalledJobs++
 			}
+			out.Jobs = append(out.Jobs, item)
 		}
 		recordErr("problems.job_health", rows.Err())
 		_ = rows.Close()
@@ -465,8 +490,10 @@ func (s *Service) collectProblemsSnapshot(
 	recordErr("problems.ai_calls_summary", err)
 	usage.RateLimit429Count += rateLimited
 
+	// outcome is the latest failure's: SQLite takes a bare column from the row
+	// that has the query's one max().
 	rows, err = s.db.R.QueryContext(ctx, `
-		SELECT task, model, COUNT(*), MAX(at), MAX(outcome)
+		SELECT task, model, COUNT(*), MAX(at), outcome
 		FROM ai_calls
 		WHERE at >= ? AND outcome != 'ok'
 		GROUP BY task, model
@@ -786,15 +813,21 @@ func (s *Service) collectReviewsSnapshot(
 	out *periodicreview.ReviewsSnapshot,
 	recordErr func(string, error),
 ) {
-	// work_log review rounds in window.
+	// work_log review rounds: interrupted or skipped in the window, and, however
+	// long ago they began, the ones still pending or running past the time
+	// Waypoint gives them. A round that is merely under way is not unfinished.
 	var wlSkipped int
 	err := s.db.R.QueryRowContext(ctx, `
 		SELECT
-			coalesce(sum(CASE WHEN state IN ('pending','running','interrupted') THEN 1 ELSE 0 END), 0),
-			coalesce(sum(CASE WHEN state = 'skipped' AND id NOT IN (SELECT round_id FROM review_quota_events WHERE round_id IS NOT NULL) THEN 1 ELSE 0 END), 0)
+			coalesce(sum(CASE
+				WHEN state = 'interrupted' THEN created_at >= ?1
+				WHEN state = 'pending' THEN created_at < ?2
+				WHEN state = 'running' THEN coalesce(started_at, created_at) < ?3
+				ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN state = 'skipped' AND created_at >= ?1 AND id NOT IN (SELECT round_id FROM review_quota_events WHERE round_id IS NOT NULL) THEN 1 ELSE 0 END), 0)
 		FROM work_log
-		WHERE project_id = ? AND kind = 'review' AND created_at >= ?`,
-		projectID, cutoffMS,
+		WHERE project_id = ?4 AND kind = 'review' AND (created_at >= ?1 OR state IN ('pending','running'))`,
+		cutoffMS, nowMS-reviewHoldPending.Milliseconds(), nowMS-reviewHoldRunning.Milliseconds(), projectID,
 	).Scan(&out.UnfinishedRounds, &wlSkipped)
 	recordErr("reviews.work_log", err)
 
