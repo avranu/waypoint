@@ -14,6 +14,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/project"
+	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/core/views"
@@ -435,3 +436,19 @@ func ClassifyNoBuildNote(note string) string { return escape.ClassifyNoBuildNote
 func ProofText(outcome string, failed []string, intro, check, note string) string {
 	return escape.ProofText(outcome, failed, intro, check, note)
 }
+
+// The slot domain's types and constants (internal/core/slot, WP-2497).
+const (
+	SlotHoldsMax        = slot.HoldsMax
+	SlotHoldsReadMax    = slot.HoldsReadMax
+	EvSlotHoldsRecorded = slot.EvHoldsRecorded
+)
+
+type (
+	SlotHolder      = slot.Holder
+	SlotWaiter      = slot.Waiter
+	SlotHold        = slot.Hold
+	SlotHoldsIn     = slot.HoldsIn
+	SlotHoldsResult = slot.HoldsResult
+	SlotHoldsFilter = slot.HoldsFilter
+)

@@ -27,6 +27,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/project"
+	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/core/views"
@@ -102,6 +103,9 @@ type viewsService = views.Service
 // escapeService is the escape-ledger domain's operations, embedded the same way.
 type escapeService = escape.Service
 
+// slotService is the slot-holds domain's operations, embedded the same way.
+type slotService = slot.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
@@ -111,6 +115,7 @@ type Service struct {
 	*alignmentService
 	*viewsService
 	*escapeService
+	*slotService
 
 	db       *db.DB
 	cfg      Config
@@ -435,6 +440,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 			return out, nil
 		},
 	})
+	s.slotService = slot.New(s.k)
 	s.stages = stages.NewStore(s.k)
 	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
