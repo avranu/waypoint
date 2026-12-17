@@ -323,7 +323,9 @@ func TestSupersedeGuardsAgainstReviewBypassLabelRearmAgentScopeAndCycles(t *test
 		t.Fatalf("agent superseding person PR: got %v, want ErrForbidden", err)
 	}
 
-	// Clear any completed bot_run from be.open() so only our queued run exists on #7.
+	// Clear any completed bot_run from be.open() (after draining async durable
+	// automation runs) so only our queued run exists on #7.
+	be.settle()
 	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM bot_runs WHERE pr_id = ?`, oldPR.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -389,6 +391,7 @@ func TestSupersedeGuardsAgainstReviewBypassLabelRearmAgentScopeAndCycles(t *test
 	if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &labeled, false); err != nil {
 		t.Fatal(err)
 	}
+	be.s.Wait()
 	if be.pr(7).ArmedAt != nil {
 		t.Fatal("automerge label armed a superseded PR")
 	}

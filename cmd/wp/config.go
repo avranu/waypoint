@@ -484,9 +484,15 @@ type cli struct {
 	takenKeys        []string
 	delegation       string
 	sandboxed        *bool
+	harnessModelMu   sync.Mutex
 	harnessModelKey  string
 	harnessModelVal  string
 	harnessEffortVal string
+	gitHeaderMu      sync.Mutex
+	gitHeaderDir     string
+	gitHeaderRepo    string
+	gitHeaderBranch  string
+	gitHeaderSet     bool
 }
 
 func newCLI(out, errw io.Writer) (*cli, error) {
