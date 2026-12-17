@@ -31,7 +31,12 @@ const (
 )
 
 var (
-	tempFableStart        = time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	// Pre-reset Neon escalation window (WP-2500): while Claude Code weekly
+	// quota is nearly exhausted before the Saturday 18:00 Europe/Madrid reset
+	// (2026-12-19T17:00:00Z), escalate complex Claude runner jobs to
+	// Antigravity Gemini 4 Neon instead of Fable.
+	tempNeonStart         = time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	tempFableStart        = time.Date(2026, 12, 19, 17, 0, 0, 0, time.UTC)
 	tempFableDefaultUntil = time.Date(2027, 1, 14, 18, 0, 0, 0, time.UTC)
 )
 
@@ -115,8 +120,12 @@ var fableGone = lazyre.New(`(?i)issue with the selected model|may not exist|not 
 // couldn't be had: a limit, or the plan has no such model. A runner's own
 // failure (a push, a clone) isn't one, whatever it names.
 func fableRefused(msg string) bool {
+	return escalationRefused(msg, tempFableModel)
+}
+
+func escalationRefused(msg, model string) bool {
 	said, ok := agentSaid(msg)
-	return ok && (limitText(said) || fableUnavailable(said))
+	return ok && (limitText(said) || (strings.Contains(said, model) && fableGone.MatchString(said)))
 }
 
 // fableMissing: the error of an escalated job is its agent's, and says the
@@ -155,6 +164,7 @@ func withComplex(input json.RawMessage, why string) (json.RawMessage, error) {
 
 // jobEscalation is what a runner job's input says of its model.
 type jobEscalation struct {
+	CLI     string `json:"cli"`
 	Model   string `json:"model"`
 	Complex string `json:"complex"`
 	From    string `json:"escalated_from"`
@@ -182,7 +192,7 @@ func (s *Service) auditEscalation(ctx context.Context, job int64) (string, error
 	if !ok {
 		return "", nil
 	}
-	return auditModelName(AgentModel{CLI: "claude", Model: e.Model}), nil
+	return auditModelName(AgentModel{CLI: cmp(e.CLI, "claude"), Model: e.Model}), nil
 }
 
 // claimedJob is the job a runner is claiming, for escalateClaim.
@@ -191,48 +201,90 @@ type claimedJob struct {
 	cli, input, source string
 }
 
-// escalateClaim raises a claimed job to Fable and returns the input it runs
-// with. It leaves the job on its own model unless Waypoint queued it as
-// complex, the window is on, r's wp knows of raised jobs, Fable hasn't
-// just refused the owner, and no other audit of the same review round has it
-// (two reviews by one model are the same review twice).
-func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claimedJob) (string, error) {
+// escalateClaim raises a claimed complex Claude job and returns the input and
+// CLI it runs with. During [tempNeonStart, tempFableStart) (before Saturday's
+// Claude weekly quota reset, WP-2500), it escalates to Antigravity Gemini 4
+// Neon when the claiming runner has Antigravity ready and no sibling Gemini or
+// escalated audit already ran on the round (falling back to Sonnet, never
+// Fable). During [tempFableStart, s.fableUntil), it escalates to Fable
+// (WP-2405).
+func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claimedJob) (string, string, error) {
 	now := s.now()
-	if j.cli != "claude" || now.Before(tempFableStart) || !now.Before(s.fableUntil) || !slices.Contains(r.Features, FeatureEscalatedModel) {
-		return j.input, nil
+	if j.cli != "claude" || s.fableUntil.IsZero() || !now.Before(s.fableUntil) || !slices.Contains(r.Features, FeatureEscalatedModel) {
+		return j.input, j.cli, nil
 	}
 	var in jobEscalation
 	if json.Unmarshal([]byte(j.input), &in) != nil || in.Complex == "" {
-		return j.input, nil
+		return j.input, j.cli, nil
 	}
 	if f := modelFamily(in.Model); f != "sonnet" && f != "opus" {
-		return j.input, nil
+		return j.input, j.cli, nil
+	}
+
+	// Pre-reset window: escalate to Antigravity Gemini 4 Neon (never Fable).
+	if !now.Before(tempNeonStart) && now.Before(tempFableStart) {
+		if !runnerCLIReady(r, assessorCLI) {
+			return j.input, j.cli, nil
+		}
+		until, err := s.escalationRefusedUntil(ctx, t, r.Owner.ID, assessorCLI, assessorModel)
+		if err != nil {
+			return "", j.cli, err
+		}
+		if now.Before(until) {
+			s.log.InfoContext(ctx, "temporary neon escalation skipped: Neon refused a job", "job", j.id, "model", in.Model, "until", until)
+			return j.input, j.cli, nil
+		}
+		if j.source == auditSource {
+			taken, err := s.roundHasEscalatedOrFamily(ctx, t, j.sourceID, "gemini")
+			if err != nil || taken {
+				return j.input, j.cli, err
+			}
+		}
+		var out string
+		if err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
+			assessorCLI, assessorCLI, assessorModel, assessorEffort, in.Model, in.Complex, j.id).Scan(&out); err != nil {
+			return "", j.cli, err
+		}
+		s.log.InfoContext(ctx, "temporary neon escalation", "job", j.id, "from", in.Model, "to", assessorModel, "reason", in.Complex, "until", tempFableStart)
+		return out, assessorCLI, nil
+	}
+
+	if now.Before(tempFableStart) {
+		return j.input, j.cli, nil
 	}
 	until, err := s.fableRefusedUntil(ctx, t, r.Owner.ID)
 	if err != nil {
-		return "", err
+		return "", j.cli, err
 	}
 	if now.Before(until) {
 		s.log.InfoContext(ctx, "temporary fable escalation skipped: Fable refused a job", "job", j.id, "model", in.Model, "until", until)
-		return j.input, nil
+		return j.input, j.cli, nil
 	}
 	if j.source == auditSource {
 		taken, err := s.roundHasFable(ctx, t, j.sourceID)
 		if err != nil || taken {
-			return j.input, err
+			return j.input, j.cli, err
 		}
 	}
 	var out string
 	if err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET input = json_set(input, '$.model', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
 		tempFableModel, in.Model, in.Complex, j.id).Scan(&out); err != nil {
-		return "", err
+		return "", j.cli, err
 	}
 	s.log.InfoContext(ctx, "temporary fable escalation", "job", j.id, "from", in.Model, "to", tempFableModel, "reason", in.Complex, "until", s.fableUntil)
-	return out, nil
+	return out, j.cli, nil
 }
 
 // roundHasFable: another audit of audit's review round runs on Fable, or ran.
 func (s *Service) roundHasFable(ctx context.Context, t *tx, audit int64) (bool, error) {
+	return s.roundHasEscalatedOrFamily(ctx, t, audit, "")
+}
+
+// roundHasEscalatedOrFamily reports whether another audit of audit's review
+// round already ran or is running as an escalated job, or (when family != "")
+// already runs on that model family (e.g. "gemini" so Neon escalation never
+// duplicates a Gemini audit in the same review round).
+func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit int64, family string) (bool, error) {
 	var key string
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, audit).Scan(&key); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -248,8 +300,11 @@ func (s *Service) roundHasFable(ctx context.Context, t *tx, audit int64) (bool, 
 	var taken bool
 	err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM code_audits a JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
 		WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
-		AND j.state IN ('running', 'done') AND coalesce(json_extract(j.input, '$.escalated_from'), '') != '')`,
-		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round)).Scan(&taken)
+		AND j.state IN ('running', 'done') AND (
+			(json_valid(j.input) AND coalesce(json_extract(j.input, '$.escalated_from'), '') != '')
+			OR (? = 'gemini' AND (j.cli = ? OR lower(coalesce(a.model, '')) LIKE '%gemini%' OR (json_valid(j.input) AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE '%gemini%')))
+		))`,
+		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round), family, assessorCLI).Scan(&taken)
 	return taken, err
 }
 
@@ -257,11 +312,17 @@ func (s *Service) roundHasFable(ctx context.Context, t *tx, audit int64) (bool, 
 // jobs it refused: when the error says the limit lifts, and at least
 // limitRetry after the job, as an escalated round it refused isn't counted.
 func (s *Service) fableRefusedUntil(ctx context.Context, q rowQueryer, owner int64) (time.Time, error) {
+	return s.escalationRefusedUntil(ctx, q, owner, claudeCLI, tempFableModel)
+}
+
+func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owner int64, cli, model string) (time.Time, error) {
 	const longest = 8 * 24 * time.Hour
 	var until time.Time
 	rows, err := q.QueryContext(ctx, `SELECT finished_at, error FROM runner_jobs
-		WHERE owner_id = ? AND state = 'failed' AND finished_at >= ? AND coalesce(json_extract(input, '$.escalated_from'), '') != ''`,
-		owner, s.now().Add(-longest).UnixMilli())
+		WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ?
+		AND owner_id = ? AND cli = ? AND state = 'failed'
+		AND json_valid(input) AND coalesce(json_extract(input, '$.escalated_from'), '') != ''`,
+		s.now().Add(-longest).UnixMilli(), owner, cli)
 	if err != nil {
 		return until, err
 	}
@@ -272,7 +333,7 @@ func (s *Service) fableRefusedUntil(ctx context.Context, q rowQueryer, owner int
 		if err := rows.Scan(&at, &msg); err != nil {
 			return until, err
 		}
-		if !fableRefused(msg) {
+		if !escalationRefused(msg, model) {
 			continue
 		}
 		ended := msTime(at)

@@ -1076,10 +1076,11 @@ func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
 	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, `+sqlGuardJobFields+`, CASE WHEN json_valid(input) THEN coalesce(json_extract(input, '$.escalated_reason'), '') != '' ELSE 0 END FROM runner_jobs
-		WHERE owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
+		WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ?
+		AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
 		AND `+sqlGuardClaudeRunnerJob+`
-		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
-		uid, JobAgent, JobReview, JobAudit, before, first)
+		AND started_at IS NOT NULL AND started_at < ?`,
+		first, uid, JobAgent, JobReview, JobAudit, before)
 	if err != nil {
 		return nil, err
 	}

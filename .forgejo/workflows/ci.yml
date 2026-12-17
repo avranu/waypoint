@@ -775,7 +775,7 @@ jobs:
               echo "$unfmt"
               exit 1
             fi
-            golangci-lint run ./cmd/... ./internal/... ./web
+            GOMEMLIMIT=3500MiB golangci-lint run --concurrency=2 ./cmd/... ./internal/... ./web
           ) >"$tmp/golangci.log" 2>&1 &
           p_go=$!
           bg_pids+=("$p_go")

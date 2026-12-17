@@ -857,3 +857,54 @@ func TestQuotaTripwireFallbackAndTieBreak(t *testing.T) {
 		})
 	}
 }
+
+// RunGuardWatch, guardSpend, and guardJobs must use the partial finished_at
+// index on runner_jobs (0297_sqlite_contention_and_doctor_indexes.sql) instead
+// of full-table scanning runner_jobs with json_valid/json_extract (WP-2500).
+func TestGuardQueriesUseFinishedIndex(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	now := e.clockNow()
+	hourAgo := now.Add(-time.Hour).UnixMilli()
+	uid := e.me.User.ID
+
+	queries := map[string]struct {
+		sql  string
+		args []any
+	}{
+		"RunGuardWatch": {
+			sql:  `SELECT owner_id FROM runner_jobs WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND ` + sqlGuardClaudeRunnerJob + ` AND owner_id IS NOT NULL`,
+			args: []any{hourAgo},
+		},
+		"guardSpend": {
+			sql:  `SELECT cli, started_at, finished_at, ` + sqlGuardJobFields + ` FROM runner_jobs WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND ` + sqlGuardClaudeRunnerJob + ` AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual' AND started_at IS NOT NULL AND started_at <= ?`,
+			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
+		},
+		"guardJobs": {
+			sql:  `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, ` + sqlGuardJobFields + ` FROM runner_jobs WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual' AND ` + sqlGuardClaudeRunnerJob + ` AND started_at IS NOT NULL AND started_at < ?`,
+			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
+		},
+	}
+
+	for name, q := range queries {
+		t.Run(name, func(t *testing.T) {
+			rows, err := e.s.db.R.QueryContext(e.ctx, "EXPLAIN QUERY PLAN "+q.sql, q.args...)
+			if err != nil {
+				t.Fatalf("explain %s: %v", name, err)
+			}
+			defer rows.Close()
+			var plans []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				plans = append(plans, detail)
+			}
+			joined := strings.Join(plans, "\n")
+			if strings.Contains(joined, "SCAN runner_jobs") || !strings.Contains(joined, "USING INDEX") {
+				t.Fatalf("%s did not use an index on runner_jobs:\n%s", name, joined)
+			}
+		})
+	}
+}
