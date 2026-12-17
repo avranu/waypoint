@@ -72,8 +72,10 @@ type Config struct {
 	DecideURL, DecideToken string
 	// FableEscalateUntil overrides the expiry of the temporary Fable escalation
 	// window for complex Claude runner jobs (WAYPOINT_FABLE_ESCALATE_UNTIL,
-	// WP-2405). Empty is tempFableDefaultUntil; "off", or a value that isn't
-	// an RFC 3339 time, turns it off.
+	// WP-2405), which begins at tempFableStart. Empty is tempFableDefaultUntil;
+	// "off", or a value that isn't an RFC 3339 time, turns Fable escalation
+	// off (leaving the pre-reset Neon window [tempNeonStart, tempFableStart)
+	// unaffected, WP-2500).
 	FableEscalateUntil string
 }
 
@@ -384,6 +386,9 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.subscribe()
 	s.started = s.now()
 	s.fableUntil = s.fableEscalationUntil(cfg.FableEscalateUntil)
+	if now := s.now(); now.Before(tempFableStart) {
+		log.Info("temporary pre-reset Neon escalation of complex Claude runner jobs", "from", tempNeonStart, "until", tempFableStart, "model", assessorModel)
+	}
 	if s.now().Before(s.fableUntil) {
 		log.Info("temporary Fable escalation of complex Claude runner jobs", "from", tempFableStart, "until", s.fableUntil)
 	}

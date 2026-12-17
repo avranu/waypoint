@@ -775,6 +775,9 @@ jobs:
               echo "$unfmt"
               exit 1
             fi
+            # Bound golangci-lint memory/concurrency so CI avoids exit 137 OOM kills (WP-2490/WP-2500).
+            # Measured on main: unbounded peaked at 7.37 GiB (OOM), 2GiB fell below the ~2.5 GiB live
+            # heap and GC-thrashed 34+ min; 3500MiB held RSS at 3.47 GiB and completed cleanly.
             GOMEMLIMIT=3500MiB golangci-lint run --concurrency=2 ./cmd/... ./internal/... ./web
           ) >"$tmp/golangci.log" 2>&1 &
           p_go=$!

@@ -306,6 +306,8 @@ type guardHour struct {
 	// escalatedAuto and escalatedSessions track temporary Fable escalation
 	// spend (WP-2405) so daily QuotaGuardCheck counts it accurately while
 	// 28-day guardBaseline excludes it from usual hour/session/model baselines.
+	// Pre-reset Neon-escalated jobs (WP-2500) run on Antigravity outside the
+	// Claude Code quota pool (WP-2403) and are intentionally excluded here.
 	escalatedAuto     float64
 	escalatedSessions map[string]float64
 }
@@ -919,12 +921,30 @@ func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID,
 	return cost, helperCost, sessions, helperSessions
 }
 
+// sqlGuardFinishedRunnerJob matches the partial index predicate of
+// runner_jobs_prune (0297_sqlite_contention_and_doctor_indexes.sql) so
+// finished_at range predicates use the index instead of scanning runner_jobs.
+const sqlGuardFinishedRunnerJob = `state NOT IN ('queued', 'running') AND finished_at IS NOT NULL`
+
 // sqlGuardClaudeRunnerJob is the shared SQL predicate selecting runner_jobs
 // rows that ran Claude as their main driver and/or via Claude helpers
 // (used identically by guardJobs, RunGuardWatch, and guardSpend). json_valid
 // guards every json_extract so malformed or empty result/input columns never
 // abort the query.
 const sqlGuardClaudeRunnerJob = `(cli = 'claude' OR (json_valid(result) AND (json_extract(result, '$.helpers') IS NOT NULL OR json_extract(result, '$.helper_session_ids') IS NOT NULL OR json_extract(result, '$.session_ids') IS NOT NULL)) OR (json_valid(input) AND json_extract(input, '$.helpers.cli') = 'claude'))`
+
+// sqlGuardJobsQuery selects automation's finished Claude runner jobs in a time
+// window. +owner_id prevents SQLite's planner (without ANALYZE) from choosing
+// runner_jobs_owner(owner_id, id) over runner_jobs_prune(finished_at) on
+// single-owner instances. Neon-escalated jobs run on Antigravity outside the
+// Claude Code quota pool (WP-2403/WP-2500), so escalated flags only Fable.
+const sqlGuardJobsQuery = `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, ` + sqlGuardJobFields + `,
+	CASE WHEN cli = 'claude' AND json_valid(input) THEN coalesce(json_extract(input, '$.escalated_reason'), '') != '' AND coalesce(json_extract(input, '$.model'), '') = '` + tempFableModel + `' ELSE 0 END
+	FROM runner_jobs
+	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
+	AND +owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
+	AND ` + sqlGuardClaudeRunnerJob + `
+	AND started_at IS NOT NULL AND started_at < ?`
 
 // sqlGuardJobFields projects only the small JSON subfields needed by
 // guardJobClaudeFields, avoiding transferring full input prompts and audit
@@ -1074,12 +1094,7 @@ func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64
 // helpers) overlapping [first, before), with all linked Claude session IDs
 // (recorded on the job result or matched via legacy runner worktree cwd).
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
-	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, `+sqlGuardJobFields+`, CASE WHEN json_valid(input) THEN coalesce(json_extract(input, '$.escalated_reason'), '') != '' ELSE 0 END FROM runner_jobs
-		WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ?
-		AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
-		AND `+sqlGuardClaudeRunnerJob+`
-		AND started_at IS NOT NULL AND started_at < ?`,
+	rows, err := s.db.R.QueryContext(ctx, sqlGuardJobsQuery,
 		first, uid, JobAgent, JobReview, JobAudit, before)
 	if err != nil {
 		return nil, err

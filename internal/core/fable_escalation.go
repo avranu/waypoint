@@ -12,9 +12,16 @@ import (
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
-// The temporary Fable escalation (WP-2405): until tempFableDefaultUntil a
-// complex Claude runner job runs on Fable instead of Sonnet or Opus. Remove
-// it after that (WP-2433).
+// Temporary escalation of complex Claude runner jobs:
+//   - Pre-reset Neon window [tempNeonStart, tempFableStart) (WP-2500): while
+//     Claude Code weekly quota is nearly exhausted before the Saturday 18:00
+//     Europe/Madrid reset (2026-12-19T17:00:00Z), complex Claude runner jobs
+//     escalate to Antigravity Gemini 4 Neon (never Fable). Independent of
+//     WAYPOINT_FABLE_ESCALATE_UNTIL so turning Fable off does not stop Neon.
+//   - Temporary Fable window [tempFableStart, s.fableUntil) (WP-2405): until
+//     s.fableUntil (default tempFableDefaultUntil, overridable or turned off
+//     via WAYPOINT_FABLE_ESCALATE_UNTIL), complex Claude runner jobs run on
+//     Fable instead of Sonnet or Opus. Remove after that (WP-2433).
 //
 // It is decided once, as a runner claims the job (escalateClaim), and written
 // in the job's input: what the job runs on (model), what it replaced
@@ -197,20 +204,20 @@ func (s *Service) auditEscalation(ctx context.Context, job int64) (string, error
 
 // claimedJob is the job a runner is claiming, for escalateClaim.
 type claimedJob struct {
-	id, sourceID       int64
-	cli, input, source string
+	id, sourceID             int64
+	kind, cli, input, source string
 }
 
 // escalateClaim raises a claimed complex Claude job and returns the input and
 // CLI it runs with. During [tempNeonStart, tempFableStart) (before Saturday's
 // Claude weekly quota reset, WP-2500), it escalates to Antigravity Gemini 4
-// Neon when the claiming runner has Antigravity ready and no sibling Gemini or
-// escalated audit already ran on the round (falling back to Sonnet, never
-// Fable). During [tempFableStart, s.fableUntil), it escalates to Fable
-// (WP-2405).
+// Neon when the claiming runner has Antigravity ready and no sibling Gemini
+// audit already ran on the round (falling back to Sonnet, never Fable).
+// Independent of WAYPOINT_FABLE_ESCALATE_UNTIL. During
+// [tempFableStart, s.fableUntil), it escalates to Fable (WP-2405).
 func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claimedJob) (string, string, error) {
 	now := s.now()
-	if j.cli != "claude" || s.fableUntil.IsZero() || !now.Before(s.fableUntil) || !slices.Contains(r.Features, FeatureEscalatedModel) {
+	if j.cli != "claude" || !slices.Contains(r.Features, FeatureEscalatedModel) {
 		return j.input, j.cli, nil
 	}
 	var in jobEscalation
@@ -223,7 +230,12 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 
 	// Pre-reset window: escalate to Antigravity Gemini 4 Neon (never Fable).
 	if !now.Before(tempNeonStart) && now.Before(tempFableStart) {
+		if j.kind == JobReview {
+			// JobReview requires checkout confinement, which only claude/opencode support.
+			return j.input, j.cli, nil
+		}
 		if !runnerCLIReady(r, assessorCLI) {
+			s.log.InfoContext(ctx, "temporary neon escalation skipped: runner lacks antigravity", "job", j.id, "runner", r.ID, "model", in.Model)
 			return j.input, j.cli, nil
 		}
 		until, err := s.escalationRefusedUntil(ctx, t, r.Owner.ID, assessorCLI, assessorModel)
@@ -240,8 +252,10 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 				return j.input, j.cli, err
 			}
 		}
+		// Clear $.confine to match runner_jobs.go:204 (JobAudit sets Confine only for
+		// reviewCLIs; runner_drivers.go refuses Confine=true on antigravity).
 		var out string
-		if err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
+		if err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_remove(json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?), '$.confine') WHERE id = ? RETURNING input`,
 			assessorCLI, assessorCLI, assessorModel, assessorEffort, in.Model, in.Complex, j.id).Scan(&out); err != nil {
 			return "", j.cli, err
 		}
@@ -249,7 +263,7 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 		return out, assessorCLI, nil
 	}
 
-	if now.Before(tempFableStart) {
+	if s.fableUntil.IsZero() || now.Before(tempFableStart) || !now.Before(s.fableUntil) {
 		return j.input, j.cli, nil
 	}
 	until, err := s.fableRefusedUntil(ctx, t, r.Owner.ID)
@@ -277,13 +291,13 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 
 // roundHasFable: another audit of audit's review round runs on Fable, or ran.
 func (s *Service) roundHasFable(ctx context.Context, t *tx, audit int64) (bool, error) {
-	return s.roundHasEscalatedOrFamily(ctx, t, audit, "")
+	return s.roundHasEscalatedOrFamily(ctx, t, audit, "fable")
 }
 
 // roundHasEscalatedOrFamily reports whether another audit of audit's review
-// round already ran or is running as an escalated job, or (when family != "")
-// already runs on that model family (e.g. "gemini" so Neon escalation never
-// duplicates a Gemini audit in the same review round).
+// round already ran or is running on the target model family ("fable" for
+// Fable-escalated Claude jobs, or "gemini" for any Gemini/Antigravity audit so
+// Neon escalation never duplicates a Gemini audit in the same review round).
 func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit int64, family string) (bool, error) {
 	var key string
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, audit).Scan(&key); err != nil {
@@ -301,12 +315,21 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 	err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM code_audits a JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
 		WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
 		AND j.state IN ('running', 'done') AND (
-			(json_valid(j.input) AND coalesce(json_extract(j.input, '$.escalated_from'), '') != '')
+			(? = 'fable' AND j.cli = 'claude' AND json_valid(j.input) AND coalesce(json_extract(j.input, '$.escalated_from'), '') != '' AND coalesce(json_extract(j.input, '$.model'), '') = ?)
 			OR (? = 'gemini' AND (j.cli = ? OR lower(coalesce(a.model, '')) LIKE '%gemini%' OR (json_valid(j.input) AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE '%gemini%')))
 		))`,
-		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round), family, assessorCLI).Scan(&taken)
+		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round), family, tempFableModel, family, assessorCLI).Scan(&taken)
 	return taken, err
 }
+
+// sqlEscalationRefusedQuery reads recent failed jobs for owner+cli using
+// runner_jobs_prune(finished_at) via +owner_id and +state. For Antigravity, any
+// failed job (including assessor rounds) counts; for Claude (Fable), only
+// escalated jobs count so ordinary Sonnet/Haiku failures do not suppress Fable.
+const sqlEscalationRefusedQuery = `SELECT finished_at, error FROM runner_jobs
+	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
+	AND +owner_id = ? AND cli = ? AND +state = 'failed'
+	AND (cli = '` + assessorCLI + `' OR (json_valid(input) AND coalesce(json_extract(input, '$.escalated_from'), '') != ''))`
 
 // fableRefusedUntil is when Fable is worth trying for owner again after the
 // jobs it refused: when the error says the limit lifts, and at least
@@ -318,10 +341,7 @@ func (s *Service) fableRefusedUntil(ctx context.Context, q rowQueryer, owner int
 func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owner int64, cli, model string) (time.Time, error) {
 	const longest = 8 * 24 * time.Hour
 	var until time.Time
-	rows, err := q.QueryContext(ctx, `SELECT finished_at, error FROM runner_jobs
-		WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ?
-		AND owner_id = ? AND cli = ? AND state = 'failed'
-		AND json_valid(input) AND coalesce(json_extract(input, '$.escalated_from'), '') != ''`,
+	rows, err := q.QueryContext(ctx, sqlEscalationRefusedQuery,
 		s.now().Add(-longest).UnixMilli(), owner, cli)
 	if err != nil {
 		return until, err

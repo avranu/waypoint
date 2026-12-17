@@ -456,17 +456,32 @@ func (s *Service) guardBackOff(ctx context.Context, t *tx, sid int64) ([]string,
 	return keys, nil
 }
 
+// sqlGuardWatchQuery is the minute sweep query for RunGuardWatch. Wrapping
+// UNION ALL in SELECT DISTINCT prevents SQLite's MERGE (UNION) planner from
+// full-scanning runner_jobs_owner / session_pulses_user / quota_guard_trips_user
+// for merge-sort order, so the runner_jobs branch seeks runner_jobs_prune(finished_at).
+const sqlGuardWatchQuery = `SELECT DISTINCT uid FROM (
+	SELECT user_id AS uid FROM session_pulses WHERE at >= ? AND auto = 1
+	UNION ALL SELECT owner_id AS uid FROM runner_jobs WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ? AND ` + sqlGuardClaudeRunnerJob + ` AND owner_id IS NOT NULL
+	UNION ALL SELECT user_id AS uid FROM quota_guard_trips WHERE at >= ? AND action = 'stopped'
+	UNION ALL SELECT user_id AS uid FROM quota_guard_state WHERE json_extract(state, '$.hold') IS NOT NULL OR json_extract(state, '$.over_since') IS NOT NULL
+)`
+
+// sqlGuardSpendQuery selects automation's finished Claude runner jobs for live
+// guard spend, using runner_jobs_prune(finished_at) via +owner_id.
+const sqlGuardSpendQuery = `SELECT cli, started_at, finished_at, ` + sqlGuardJobFields + ` FROM runner_jobs
+	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
+	AND ` + sqlGuardClaudeRunnerJob + `
+	AND +owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
+	AND started_at IS NOT NULL AND started_at <= ?`
+
 // RunGuardWatch is the minute sweep: for each person whose automation
 // spent anything in the last hour, or who is held, the hour's spend and the
 // week's pace.
 func (s *Service) RunGuardWatch(ctx context.Context) {
 	now := s.now()
 	hourAgo := now.Add(-time.Hour).UnixMilli()
-	// #nosec G202 -- sqlGuardClaudeRunnerJob is a constant SQL predicate
-	rows, err := s.db.R.QueryContext(ctx, `SELECT user_id FROM session_pulses WHERE at >= ? AND auto = 1
-		UNION SELECT owner_id FROM runner_jobs WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND `+sqlGuardClaudeRunnerJob+` AND owner_id IS NOT NULL
-		UNION SELECT user_id FROM quota_guard_trips WHERE at >= ? AND action = 'stopped'
-		UNION SELECT user_id FROM quota_guard_state WHERE json_extract(state, '$.hold') IS NOT NULL OR json_extract(state, '$.over_since') IS NOT NULL`,
+	rows, err := s.db.R.QueryContext(ctx, sqlGuardWatchQuery,
 		hourAgo, hourAgo, now.Add(-guardTripsSpan).UnixMilli())
 	if err != nil {
 		s.log.WarnContext(ctx, "quota guard watch", "err", err)
@@ -679,12 +694,7 @@ func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time)
 	if err := rows.Close(); err != nil {
 		return 0, 0, err
 	}
-	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
-	jrows, err := s.db.R.QueryContext(ctx, `SELECT cli, started_at, finished_at, `+sqlGuardJobFields+` FROM runner_jobs
-		WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ?
-		AND `+sqlGuardClaudeRunnerJob+`
-		AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
-		AND started_at IS NOT NULL AND started_at <= ?`,
+	jrows, err := s.db.R.QueryContext(ctx, sqlGuardSpendQuery,
 		f, uid, JobAgent, JobReview, JobAudit, tt)
 	if err != nil {
 		return 0, 0, err

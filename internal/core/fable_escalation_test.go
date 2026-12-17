@@ -132,7 +132,10 @@ func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
 		"queued inside it, claimed as it ends": {claimed: tempFableDefaultUntil, until: tempFableDefaultUntil, want: babysitModel},
 		"long after it":                        {claimed: tempFableDefaultUntil.AddDate(0, 2, 0), until: tempFableDefaultUntil, want: babysitModel},
 		"before it starts":                     {claimed: tempNeonStart.Add(-time.Second), until: tempFableDefaultUntil, want: babysitModel},
+		"at neon start boundary":               {claimed: tempNeonStart, until: tempFableDefaultUntil, want: assessorModel, raised: true},
 		"pre-reset window escalates to neon":   {claimed: tempFableStart.Add(-time.Second), until: tempFableDefaultUntil, want: assessorModel, raised: true},
+		"pre-reset with fable turned off":      {claimed: tempFableStart.Add(-time.Second), want: assessorModel, raised: true},
+		"at fable start boundary":              {claimed: tempFableStart, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
 		"turned off":                           {claimed: inFableWindow, want: babysitModel},
 		"an older runner":                      {claimed: inFableWindow, until: tempFableDefaultUntil, old: true, want: babysitModel},
 		"a babysit on haiku":                   {claimed: inFableWindow, until: tempFableDefaultUntil, model: "haiku", want: "haiku"},
@@ -765,26 +768,84 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 	})
 
 	t.Run("neon refusal backs off to sonnet never fable", func(t *testing.T) {
+		for name, errMsg := range map[string]string{
+			"usage limit": "antigravity reported an error: You've hit your usage limit",
+			"model gone":  "antigravity reported an error: model not found: gemini-4-neon-high",
+		} {
+			t.Run(name, func(t *testing.T) {
+				be := fableBabysit(t, preReset, "")
+				be.finish(be.jobs()[0], false)
+				box := be.fableBox("laptop")
+				claim, in := be.claimAs(box)
+				wantModel(t, "first attempt", in, assessorModel, babysitModel)
+				if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, claim.ID, RunnerFinish{
+					State: "failed",
+					Error: errMsg,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+				_, retryIn := be.claimAs(box)
+				wantModel(t, "retry after neon refusal", retryIn, babysitModel, "")
+				if retryIn.CLI != claudeCLI {
+					t.Fatalf("retry cli = %q, want %q", retryIn.CLI, claudeCLI)
+				}
+			})
+		}
+	})
+
+	t.Run("assessor antigravity limit suppresses neon and preserves later limit", func(t *testing.T) {
 		be := fableBabysit(t, preReset, "")
 		be.finish(be.jobs()[0], false)
 		box := be.fableBox("laptop")
+		// Record an active future Antigravity limit on the babysit (e.g. from an assessor round).
+		later := preReset.Add(2 * time.Hour).UnixMilli()
+		b := be.babysit()
+		if _, err := be.s.db.W.Exec(`UPDATE babysits SET cli_limits = ? WHERE id = ?`,
+			fmt.Sprintf(`{%q:{"until":%d,"at":%d}}`, assessorCLI, later, preReset.UnixMilli()), b.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Claim strong round (escalates to Neon because no failed antigravity job exists yet),
+		// then fail it with a Neon model-gone error: uncountLimitedRound must NOT clobber the
+		// existing later antigravity limit back to now.
 		claim, in := be.claimAs(box)
-		wantModel(t, "first attempt", in, assessorModel, babysitModel)
+		wantModel(t, "strong round on neon", in, assessorModel, babysitModel)
 		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, claim.ID, RunnerFinish{
 			State: "failed",
-			Error: "antigravity reported an error: You've hit your usage limit",
+			Error: "antigravity reported an error: model not found: gemini-4-neon-high",
 		}); err != nil {
 			t.Fatal(err)
 		}
 		be.s.Wait()
-		_, retryIn := be.claimAs(box)
-		wantModel(t, "retry after neon refusal", retryIn, babysitModel, "")
-		if retryIn.CLI != claudeCLI {
-			t.Fatalf("retry cli = %q, want %q", retryIn.CLI, claudeCLI)
+		var limitsRaw string
+		if err := be.s.db.R.QueryRow(`SELECT cli_limits FROM babysits WHERE id = ?`, b.ID).Scan(&limitsRaw); err != nil {
+			t.Fatal(err)
+		}
+		var limits map[string]cliLimit
+		if err := json.Unmarshal([]byte(limitsRaw), &limits); err != nil {
+			t.Fatal(err)
+		}
+		if limits[assessorCLI].Until != later {
+			t.Fatalf("antigravity cli_limits.Until = %d, want preserved %d", limits[assessorCLI].Until, later)
+		}
+		// Separately, a non-escalated failed antigravity assessor job hitting a usage limit
+		// must also suppress Neon escalation for that owner.
+		be2 := fableBabysit(t, preReset, "")
+		be2.finish(be2.jobs()[0], false)
+		if _, err := be2.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, error, timeout, source, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			be2.admin.User.ID, JobAgent, "assessor", assessorCLI, mustJSON(AgentJob{CLI: assessorCLI, Model: assessorModel, Prompt: "assess", Repo: "https://x.test/a/b.git"}),
+			"failed", "antigravity reported an error: You've hit your usage limit", 600, "babysit",
+			preReset.Add(-5*time.Minute).UnixMilli(), preReset.Add(-5*time.Minute).UnixMilli(), preReset.Add(-time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		_, in2 := be2.claimAs(be2.fableBox("laptop"))
+		wantModel(t, "after assessor antigravity limit", in2, babysitModel, "")
+		if in2.CLI != claudeCLI {
+			t.Fatalf("cli after assessor limit = %q, want %q", in2.CLI, claudeCLI)
 		}
 	})
 
-	t.Run("high-stakes audit escalates to Neon unless round already has Gemini", func(t *testing.T) {
+	t.Run("high-stakes audit clears confine on Neon and respects model-family sibling rules", func(t *testing.T) {
 		a, _ := auditAPEnv(t)
 		a.setClock(preReset)
 		a.fableBox("auditbox", FeatureGatewayAudit)
@@ -797,6 +858,18 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		if err != nil || rv == nil || rv.JobID == nil {
 			t.Fatalf("reviewer %+v, %v", rv, err)
 		}
+		// Verify the queued Claude audit originally had Confine=true before Neon escalation.
+		var queuedRaw string
+		if err := a.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *rv.JobID).Scan(&queuedRaw); err != nil {
+			t.Fatal(err)
+		}
+		var queued AgentJob
+		if err := json.Unmarshal([]byte(queuedRaw), &queued); err != nil {
+			t.Fatal(err)
+		}
+		if !queued.Confine {
+			t.Fatalf("queued claude audit Confine = false, want true")
+		}
 		box := a.fableBox("auditbox", FeatureGatewayAudit)
 		j, in := a.claimAs(box)
 		for j.ID != *rv.JobID {
@@ -807,6 +880,9 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		if in.CLI != assessorCLI {
 			t.Fatalf("audit cli = %q, want %q", in.CLI, assessorCLI)
 		}
+		if in.Confine {
+			t.Fatalf("neon-escalated audit left Confine=true, which antigravity rejects")
+		}
 		gotName, err := a.s.auditEscalation(a.ctx, j.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -815,24 +891,82 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		if gotName != wantName {
 			t.Fatalf("auditEscalation = %q, want %q", gotName, wantName)
 		}
-		// A second audit in the same round sees the Gemini sibling and stays on Claude.
+
+		// Pre-reset Neon sibling does NOT block post-reset Fable escalation (roundHasFable).
 		other := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:claude", round), AuditQueued)
-		raw := mustJSON(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexAudit})
-		var second AgentJob
-		var secondCLI string
 		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
-			got, cli, err := a.s.escalateClaim(a.ctx, tx, box, &claimedJob{id: j.ID, sourceID: other, cli: "claude", source: auditSource, input: raw})
+			taken, err := a.s.roundHasFable(a.ctx, tx, other)
 			if err != nil {
 				return err
 			}
-			secondCLI = cli
-			return json.Unmarshal([]byte(got), &second)
+			if taken {
+				t.Fatalf("roundHasFable = true for a Neon-escalated sibling, want false")
+			}
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
-		wantModel(t, "sibling audit with gemini already in round", second, "sonnet", "")
-		if secondCLI != claudeCLI {
-			t.Fatalf("sibling cli = %q, want %q", secondCLI, claudeCLI)
+
+		// Isolate roundHasEscalatedOrFamily("gemini") without any escalated_from sibling:
+		// 1) A non-escalated non-Gemini sibling (claude) does NOT block Neon escalation.
+		freshRound := round + 100
+		_, targetKey1, _ := roundAuditKeys(freshRound)
+		claudeSib := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:claude", freshRound), AuditRunning)
+		a.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			a.admin.User.ID, JobAudit, "claude sib", claudeCLI, mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git"}),
+			"running", 600, auditSource, claudeSib, preReset.UnixMilli())
+		target := a.copyAudit(rv.ID, targetKey1, AuditQueued)
+		raw := mustJSON(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexAudit, Confine: true})
+		var firstJobID int64
+		if err := a.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			a.admin.User.ID, JobAudit, "target", claudeCLI, raw, "running", 600, auditSource, target, preReset.UnixMilli()).Scan(&firstJobID); err != nil {
+			t.Fatal(err)
+		}
+		var gotFirst AgentJob
+		var gotFirstCLI string
+		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+			got, cli, err := a.s.escalateClaim(a.ctx, tx, box, &claimedJob{id: firstJobID, kind: JobAudit, sourceID: target, cli: "claude", source: auditSource, input: raw})
+			if err != nil {
+				return err
+			}
+			gotFirstCLI = cli
+			return json.Unmarshal([]byte(got), &gotFirst)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantModel(t, "non-gemini sibling allows neon", gotFirst, assessorModel, "sonnet")
+		if gotFirstCLI != assessorCLI || gotFirst.Confine {
+			t.Fatalf("non-gemini sibling cli=%q confine=%v, want %q/false", gotFirstCLI, gotFirst.Confine, assessorCLI)
+		}
+
+		// 2) A non-escalated Gemini/Antigravity sibling DOES block Neon escalation via the family='gemini' clause.
+		freshRound2 := round + 200
+		_, targetKey2, _ := roundAuditKeys(freshRound2)
+		gemSib := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:gemini", freshRound2), AuditRunning)
+		a.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			a.admin.User.ID, JobAudit, "gemini sib", assessorCLI, mustJSON(AgentJob{CLI: assessorCLI, Model: assessorModel, Prompt: "hi", Repo: "https://git.example.com/a/b.git"}),
+			"running", 600, auditSource, gemSib, preReset.UnixMilli())
+		target2 := a.copyAudit(rv.ID, targetKey2, AuditQueued)
+		var secondJobID int64
+		if err := a.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			a.admin.User.ID, JobAudit, "target2", claudeCLI, raw, "running", 600, auditSource, target2, preReset.UnixMilli()).Scan(&secondJobID); err != nil {
+			t.Fatal(err)
+		}
+		var gotSecond AgentJob
+		var gotSecondCLI string
+		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+			got, cli, err := a.s.escalateClaim(a.ctx, tx, box, &claimedJob{id: secondJobID, kind: JobAudit, sourceID: target2, cli: "claude", source: auditSource, input: raw})
+			if err != nil {
+				return err
+			}
+			gotSecondCLI = cli
+			return json.Unmarshal([]byte(got), &gotSecond)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantModel(t, "non-escalated gemini sibling blocks neon", gotSecond, "sonnet", "")
+		if gotSecondCLI != claudeCLI {
+			t.Fatalf("non-escalated gemini sibling cli = %q, want %q", gotSecondCLI, claudeCLI)
 		}
 	})
 }

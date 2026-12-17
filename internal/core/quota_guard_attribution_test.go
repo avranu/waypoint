@@ -858,9 +858,10 @@ func TestQuotaTripwireFallbackAndTieBreak(t *testing.T) {
 	}
 }
 
-// RunGuardWatch, guardSpend, and guardJobs must use the partial finished_at
-// index on runner_jobs (0297_sqlite_contention_and_doctor_indexes.sql) instead
-// of full-table scanning runner_jobs with json_valid/json_extract (WP-2500).
+// RunGuardWatch, guardSpend, guardJobs, and escalationRefusedUntil must use the
+// partial finished_at index runner_jobs_prune on runner_jobs
+// (0297_sqlite_contention_and_doctor_indexes.sql) instead of scanning
+// runner_jobs or runner_jobs_owner(owner_id, id) (WP-2500).
 func TestGuardQueriesUseFinishedIndex(t *testing.T) {
 	e := newAnalyticsEnv(t)
 	now := e.clockNow()
@@ -872,16 +873,20 @@ func TestGuardQueriesUseFinishedIndex(t *testing.T) {
 		args []any
 	}{
 		"RunGuardWatch": {
-			sql:  `SELECT owner_id FROM runner_jobs WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND ` + sqlGuardClaudeRunnerJob + ` AND owner_id IS NOT NULL`,
-			args: []any{hourAgo},
+			sql:  sqlGuardWatchQuery,
+			args: []any{hourAgo, hourAgo, now.Add(-guardTripsSpan).UnixMilli()},
 		},
 		"guardSpend": {
-			sql:  `SELECT cli, started_at, finished_at, ` + sqlGuardJobFields + ` FROM runner_jobs WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND ` + sqlGuardClaudeRunnerJob + ` AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual' AND started_at IS NOT NULL AND started_at <= ?`,
+			sql:  sqlGuardSpendQuery,
 			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
 		},
 		"guardJobs": {
-			sql:  `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, ` + sqlGuardJobFields + ` FROM runner_jobs WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual' AND ` + sqlGuardClaudeRunnerJob + ` AND started_at IS NOT NULL AND started_at < ?`,
+			sql:  sqlGuardJobsQuery,
 			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
+		},
+		"escalationRefusedUntil": {
+			sql:  sqlEscalationRefusedQuery,
+			args: []any{hourAgo, uid, claudeCLI},
 		},
 	}
 
@@ -902,8 +907,8 @@ func TestGuardQueriesUseFinishedIndex(t *testing.T) {
 				plans = append(plans, detail)
 			}
 			joined := strings.Join(plans, "\n")
-			if strings.Contains(joined, "SCAN runner_jobs") || !strings.Contains(joined, "USING INDEX") {
-				t.Fatalf("%s did not use an index on runner_jobs:\n%s", name, joined)
+			if strings.Contains(joined, "SCAN runner_jobs") || strings.Contains(joined, "runner_jobs_owner") || !strings.Contains(joined, "USING INDEX runner_jobs_prune") {
+				t.Fatalf("%s did not use runner_jobs_prune on runner_jobs:\n%s", name, joined)
 			}
 		})
 	}
