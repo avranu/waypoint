@@ -775,7 +775,14 @@ jobs:
               echo "$unfmt"
               exit 1
             fi
-            golangci-lint run ./cmd/... ./internal/... ./web
+            # Bound Go's GC to fit inside the 7 GiB heavy CI container alongside
+            # the parallel web/shard subshells (WP-2490): Go's GC ignores Linux
+            # cgroup memory limits, so unbounded runs peak at 7.0–7.4 GiB and hit
+            # OOM exit 137. 3500MiB (~50% of the 7 GiB cap) leaves headroom for
+            # non-heap RSS and parallel npm/tsc without forcing GC thrashing on
+            # slow hosts like ibeji (unlike local 2GiB); default --concurrency
+            # already matches the container's 3-CPU quota.
+            GOMEMLIMIT=3500MiB golangci-lint run ./cmd/... ./internal/... ./web
           ) >"$tmp/golangci.log" 2>&1 &
           p_go=$!
           bg_pids+=("$p_go")

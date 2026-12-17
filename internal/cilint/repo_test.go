@@ -443,3 +443,58 @@ exec "$real_go" "$@"
 		}
 	}
 }
+
+// TestRepoLintBoundsGolangciMemory guards CI's lint job against cgroup OOM kills
+// (exit 137, WP-2490): Go's GC ignores Linux container memory limits, so running
+// golangci-lint unbounded inside the 7 GiB heavy job container alongside parallel
+// web/shard checks peaks above 7 GiB and gets SIGKILLed.
+func TestRepoLintBoundsGolangciMemory(t *testing.T) {
+	skipWithoutForgejo(t)
+	src, err := os.ReadFile("../../.forgejo/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wf struct {
+		Jobs map[string]struct {
+			Env   map[string]string `yaml:"env"`
+			Steps []struct {
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(src, &wf); err != nil {
+		t.Fatal(err)
+	}
+	lintJob, ok := wf.Jobs["lint"]
+	if !ok {
+		t.Fatal("ci.yml has no lint job")
+	}
+	validMem := regexp.MustCompile(`^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)?$`)
+	inlineMem := regexp.MustCompile(`(?m)^[^#\n]*\bGOMEMLIMIT=(\S+)[^\n]*\bgolangci-lint\s+run\b`)
+	found := false
+	for _, s := range lintJob.Steps {
+		if !strings.Contains(s.Run, "golangci-lint run") {
+			continue
+		}
+		found = true
+		val := lintJob.Env["GOMEMLIMIT"]
+		if v := s.Env["GOMEMLIMIT"]; v != "" {
+			val = v
+		}
+		if m := inlineMem.FindStringSubmatch(s.Run); m != nil {
+			val = m[1]
+		}
+		if val == "" {
+			t.Errorf("lint step %q runs golangci-lint without GOMEMLIMIT (unbounded runs hit cgroup OOM exit 137 in heavy CI containers; WP-2490)", s.Name)
+			continue
+		}
+		if !validMem.MatchString(val) {
+			t.Errorf("lint step %q sets invalid Go GOMEMLIMIT=%q (want Go syntax like 3500MiB or 4GiB)", s.Name, val)
+		}
+	}
+	if !found {
+		t.Fatal("lint job in ci.yml has no step running golangci-lint run")
+	}
+}
