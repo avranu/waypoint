@@ -7,9 +7,10 @@ import (
 	"unicode/utf8"
 )
 
+// Retry backoff bounds for failed request safety screens.
 const (
-	retryBase = 5 * time.Minute
-	retryCap  = 24 * time.Hour
+	RetryBase = 5 * time.Minute
+	RetryCap  = 24 * time.Hour
 )
 
 // CleanFlags deduplicates flags, ordering known flags in canonical Flags order
@@ -70,7 +71,7 @@ func RetryBackoff(attempts int) time.Duration {
 	if attempts <= 0 {
 		return 0
 	}
-	return min(time.Duration(1<<min(attempts-1, 20))*retryBase, retryCap)
+	return min(time.Duration(1<<min(attempts-1, 20))*RetryBase, RetryCap)
 }
 
 // clipRunes returns s shortened to at most n runes with a trailing ellipsis when

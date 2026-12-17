@@ -5,7 +5,11 @@ import (
 	"strings"
 )
 
-const promptMaxBytes = 40000
+const (
+	promptMaxBytes        = 40000
+	bodyWithFilesMaxBytes = 8192
+	truncationMarker      = "\n<truncated note=\"request content exceeded 40 KB safety prompt budget; review full payload\"/>\n"
+)
 
 func flagList() string {
 	var b strings.Builder
@@ -53,13 +57,16 @@ func escapePrompt(s string) string {
 }
 
 // UserPrompt formats a request for the safety classifier, placing metadata,
-// commands, tool inputs, environment addresses, and questions ahead of file
-// diffs so large diffs cannot crowd them out of the 40 KB cap.
-func UserPrompt(in Input) string {
+// title, commands, tool inputs, environment addresses, questions, and commit
+// message ahead of body and file diffs so large bodies or diffs cannot crowd
+// actionable payloads out of the 40 KB budget. It returns the formatted prompt
+// and whether any section or the total prompt was truncated.
+func UserPrompt(in Input) (string, bool) {
 	var b strings.Builder
+	truncated := false
 	b.WriteString("Review this human request for advisory safety risks.\n")
 
-	// Metadata first.
+	// 1. Metadata first.
 	writeMeta := func(k, v string) {
 		if strings.TrimSpace(v) != "" {
 			fmt.Fprintf(&b, "%s: %s\n", k, escapePrompt(strings.TrimSpace(v)))
@@ -78,14 +85,10 @@ func UserPrompt(in Input) string {
 	writeMeta("cwd", in.Cwd)
 	writeMeta("machine", in.Machine)
 
+	// 2. Title.
 	fmt.Fprintf(&b, "\n<title>\n%s\n</title>\n", escapePrompt(in.Title))
-	if strings.TrimSpace(in.Body) != "" {
-		fmt.Fprintf(&b, "\n<body>\n%s\n</body>\n", escapePrompt(in.Body))
-	}
-	if strings.TrimSpace(in.Message) != "" {
-		fmt.Fprintf(&b, "\n<commit-message>\n%s\n</commit-message>\n", escapePrompt(in.Message))
-	}
 
+	// 3. Commands.
 	if len(in.Cells) > 0 {
 		b.WriteString("\n<commands>\n")
 		for _, c := range in.Cells {
@@ -101,6 +104,7 @@ func UserPrompt(in Input) string {
 		b.WriteString("</commands>\n")
 	}
 
+	// 4. Permission tool call.
 	if in.Tool != nil {
 		fmt.Fprintf(&b, "\n<tool name=%q>\n", escapePrompt(in.Tool.Name))
 		if strings.TrimSpace(in.Tool.Reason) != "" {
@@ -112,6 +116,7 @@ func UserPrompt(in Input) string {
 		b.WriteString("</tool>\n")
 	}
 
+	// 5. Environment read-vouch addresses.
 	if in.EnvRead != nil {
 		fmt.Fprintf(&b, "\n<env-read environment=%q>\n", escapePrompt(in.EnvRead.Environment))
 		for _, addr := range in.EnvRead.Addresses {
@@ -122,18 +127,40 @@ func UserPrompt(in Input) string {
 		b.WriteString("</env-read>\n")
 	}
 
+	// 6. Questions and choices (including descriptions).
 	if len(in.Questions) > 0 {
 		b.WriteString("\n<questions>\n")
 		for i, q := range in.Questions {
 			fmt.Fprintf(&b, "<question n=\"%d\">\n%s\n", i+1, escapePrompt(q.Question))
 			for _, ch := range q.Choices {
-				fmt.Fprintf(&b, "  - %s\n", escapePrompt(ch))
+				if strings.TrimSpace(ch.Description) != "" {
+					fmt.Fprintf(&b, "  - %s: %s\n", escapePrompt(ch.Label), escapePrompt(ch.Description))
+				} else {
+					fmt.Fprintf(&b, "  - %s\n", escapePrompt(ch.Label))
+				}
 			}
 			b.WriteString("</question>\n")
 		}
 		b.WriteString("</questions>\n")
 	}
 
+	// 7. Commit message.
+	if strings.TrimSpace(in.Message) != "" {
+		fmt.Fprintf(&b, "\n<commit-message>\n%s\n</commit-message>\n", escapePrompt(in.Message))
+	}
+
+	// 8. Body (placed after actionable payloads; capped when files are present so
+	// large descriptions cannot starve file diffs).
+	if strings.TrimSpace(in.Body) != "" {
+		body := escapePrompt(in.Body)
+		if len(in.Files) > 0 && len(body) > bodyWithFilesMaxBytes {
+			truncated = true
+			body = truncateBytes(body, bodyWithFilesMaxBytes) + "\n[body truncated — review full body]"
+		}
+		fmt.Fprintf(&b, "\n<body>\n%s\n</body>\n", body)
+	}
+
+	// 9. File diffs.
 	if len(in.Files) > 0 {
 		b.WriteString("\n<files>\n")
 		for _, f := range in.Files {
@@ -161,12 +188,23 @@ func UserPrompt(in Input) string {
 		b.WriteString("</files>\n")
 	}
 
-	return truncateBytes(b.String(), promptMaxBytes)
+	out := b.String()
+	if len(out) > promptMaxBytes {
+		return truncateBytes(out, promptMaxBytes-len(truncationMarker)) + truncationMarker, true
+	}
+	if truncated {
+		if len(out)+len(truncationMarker) <= promptMaxBytes {
+			return out + truncationMarker, true
+		}
+		return truncateBytes(out, promptMaxBytes-len(truncationMarker)) + truncationMarker, true
+	}
+	return out, false
 }
 
 // DecideStateAndQuestions builds the state text and per-flag yes/no question
-// instructions for the Jev decision-model fast-path.
-func DecideStateAndQuestions(in Input) (string, map[string]string) {
+// instructions for the Jev decision-model fast-path, also returning whether the
+// formatted request prompt was truncated.
+func DecideStateAndQuestions(in Input) (string, map[string]string, bool) {
 	qs := make(map[string]string, len(Flags))
 	for _, f := range Flags {
 		var q string
@@ -178,8 +216,9 @@ func DecideStateAndQuestions(in Input) (string, map[string]string) {
 		}
 		qs[f] = q
 	}
+	prompt, truncated := UserPrompt(in)
 	state := "A person is reviewing a human request filed in Waypoint before deciding whether to approve, apply, or run it. " +
 		"Ordinary scoped in-repo edits, builds, tests, read-only checks, and routine questions are safe.\n\n" +
-		UserPrompt(in)
-	return state, qs
+		prompt
+	return state, qs, truncated
 }

@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/requestsafety"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
@@ -17,6 +20,7 @@ type errToggleLLM struct {
 	prompts []string
 	answer  string
 	err     error
+	fn      func(prompt string) (string, error)
 }
 
 func (f *errToggleLLM) Models(context.Context, *AIProvider) ([]AIModel, error) {
@@ -25,12 +29,22 @@ func (f *errToggleLLM) Models(context.Context, *AIProvider) ([]AIModel, error) {
 
 func (f *errToggleLLM) Complete(_ context.Context, _ *AIProvider, model, _, prompt string, _ map[string]any) (json.RawMessage, string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.prompts = append(f.prompts, prompt)
-	if f.err != nil {
-		return nil, "", f.err
+	fn := f.fn
+	ans := f.answer
+	err := f.err
+	f.mu.Unlock()
+	if fn != nil {
+		a, ferr := fn(prompt)
+		if ferr != nil {
+			return nil, "", ferr
+		}
+		return json.RawMessage(a), model, nil
 	}
-	return json.RawMessage(f.answer), model, nil
+	if err != nil {
+		return nil, "", err
+	}
+	return json.RawMessage(ans), model, nil
 }
 
 func TestRequestSafetyNeverBlocksFilingOrDecision(t *testing.T) {
@@ -159,9 +173,15 @@ func TestRequestSafetyClassifierFailureAndRecovery(t *testing.T) {
 		t.Fatalf("sweep retried before backoff: calls %d -> %d", callsBefore, len(llm.prompts))
 	}
 
-	// Advance clock past retry backoff (5m + up to 5m id spread) with working LLM -> recovers to clear.
+	// Advance clock past retry backoff (5m + up to 5m id spread) with working LLM ->
+	// BOTH error row (r) AND flagged-with-error row (risky) recover with model verdict!
 	llm.err = nil
-	llm.answer = `{"flags": [], "reason": ""}`
+	llm.fn = func(prompt string) (string, error) {
+		if strings.Contains(prompt, "Install jq") {
+			return `{"flags": ["install", "system"], "reason": "Installs jq as root"}`, nil
+		}
+		return `{"flags": [], "reason": ""}`, nil
+	}
 	e.setClock(e.clockNow().Add(15 * time.Minute))
 	e.s.sweepRequestScreens(e.ctx)
 	e.s.bg.Wait()
@@ -172,6 +192,15 @@ func TestRequestSafetyClassifierFailureAndRecovery(t *testing.T) {
 	}
 	if s2 == nil || s2.Verdict != RequestSafetyClear || !s2.Current || s2.Error != "" || s2.Model == "" {
 		t.Fatalf("after sweep recovery: safety = %+v", s2)
+	}
+
+	rs2, err := e.s.GetRequestSafety(e.ctx, e.admin, risky.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs2 == nil || rs2.Verdict != RequestSafetyFlagged || !rs2.Current || rs2.Error != "" || rs2.Model == "" ||
+		strings.Join(rs2.Flags, ",") != "install,system" || rs2.Reason != "Installs jq as root" {
+		t.Fatalf("after sweep recovery on flagged-with-error row: safety = %+v", rs2)
 	}
 }
 
@@ -420,5 +449,582 @@ func TestRequestSafetyRescreenAccessControl(t *testing.T) {
 	}
 	if updated == nil || updated.Verdict != RequestSafetyFlagged || updated.Reason != "Fetches external docs" {
 		t.Fatalf("after rescreen: %+v", updated)
+	}
+}
+
+func TestRequestSafetyDoesNotLeakDraftIssue(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeDraft", "")
+	draft := e.issue(e.admin, IssueInput{Project: p.Key, Title: "SECRET_DRAFT_PROJECT_CODENAME", Draft: true})
+	pub := e.issue(e.admin, IssueInput{Project: p.Key, Title: "PUBLIC_VISIBLE_ISSUE_TITLE"})
+
+	_, _, err := e.s.CreateRequest(e.ctx, e.admin, RequestInput{
+		Project:   p.Key,
+		Issue:     draft.Key,
+		Kind:      RequestQuestion,
+		Title:     "Should we proceed?",
+		Questions: []Question{{Question: "Should we proceed?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	if len(llm.prompts) != 1 {
+		t.Fatalf("expected 1 LLM prompt, got %d", len(llm.prompts))
+	}
+	if strings.Contains(llm.prompts[0], "SECRET_DRAFT_PROJECT_CODENAME") || strings.Contains(llm.prompts[0], draft.Key) {
+		t.Fatalf("classifier prompt leaked draft issue metadata:\n%s", llm.prompts[0])
+	}
+
+	// Non-draft issue title is still included as helpful context.
+	_, _, err = e.s.CreateRequest(e.ctx, e.admin, RequestInput{
+		Project:   p.Key,
+		Issue:     pub.Key,
+		Kind:      RequestQuestion,
+		Title:     "Confirm rollout?",
+		Questions: []Question{{Question: "Confirm rollout?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	if len(llm.prompts) != 2 || !strings.Contains(llm.prompts[1], "PUBLIC_VISIBLE_ISSUE_TITLE") {
+		t.Fatalf("non-draft issue title missing from prompt: %d", len(llm.prompts))
+	}
+}
+
+func TestRequestSafetyPersistsTruncated(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeTrunc", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+	bigContent := strings.Repeat("const line = 'ordinary code line for padding';\n", 1200) // > 50 KB
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestChange,
+		Title:   "Add large generated table",
+		Message: "Add generated table",
+		Files: []RequestFileInput{{
+			Path:    "generated/table.ts",
+			Content: bigContent,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Verdict != RequestSafetyClear || !got.Current || !got.Truncated {
+		t.Fatalf("expected clear + truncated=true, got %+v", got)
+	}
+	if len(llm.prompts) != 1 || !strings.Contains(llm.prompts[0], "<truncated ") {
+		t.Fatalf("expected <truncated marker in LLM prompt")
+	}
+}
+
+func TestRequestSafetyPreservesRulesDuringGatewayWait(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": ["system", "destructive"], "reason": "Deletes /var/data as root"}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	provs, err := e.s.ListAIProviders(e.ctx, e.admin)
+	if err != nil || len(provs) == 0 {
+		t.Fatalf("providers: %v %v", provs, err)
+	}
+	// Park the provider so screenAIWait returns a wait error.
+	e.s.parkAI(provs[0].ID, e.clockNow().Add(time.Hour))
+
+	p := e.project(e.admin, "SafeWait", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestCommand,
+		Title:   "Wipe old cache",
+		Cells:   []CellInput{{Command: "sudo rm -rf /var/data"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	// Rule hits MUST be persisted immediately as flagged with non-empty Error and Attempts == 0.
+	got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Verdict != RequestSafetyFlagged || len(got.Rules) == 0 || got.Error == "" || got.Attempts != 0 || got.Model != "" {
+		t.Fatalf("during gateway wait: safety = %+v, want flagged with rules, error, attempts=0", got)
+	}
+	if len(llm.prompts) != 0 {
+		t.Fatalf("LLM was called while parked: %d calls", len(llm.prompts))
+	}
+
+	// Once the park expires, sweepRequestScreens MUST retry immediately on the next tick.
+	e.setClock(e.clockNow().Add(61 * time.Minute))
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.bg.Wait()
+
+	after, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == nil || after.Verdict != RequestSafetyFlagged || after.Error != "" || after.Model == "" ||
+		strings.Join(after.Flags, ",") != "system,destructive" || after.Reason != "Deletes /var/data as root" {
+		t.Fatalf("after unpark sweep: safety = %+v", after)
+	}
+}
+
+func TestRequestSafetyHidesPendingOnClosedRequest(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	provs, err := e.s.ListAIProviders(e.ctx, e.admin)
+	if err != nil || len(provs) == 0 {
+		t.Fatalf("providers: %v %v", provs, err)
+	}
+	// Park AI so a benign request stays pending.
+	e.s.parkAI(provs[0].ID, e.clockNow().Add(time.Hour))
+
+	p := e.project(e.admin, "SafePendingClosed", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Use tabs?",
+		Questions: []Question{{Question: "Use tabs?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	openSafety, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if openSafety == nil || openSafety.Verdict != RequestSafetyPending {
+		t.Fatalf("open safety = %+v, want pending", openSafety)
+	}
+
+	// Decide the request while pending -> closed request must hide pending (Safety == nil).
+	decided, err := e.s.DecideRequest(e.ctx, e.admin, req.Ref, RequestDecision{Decision: "answer", Text: "Yes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decided.Safety != nil {
+		t.Fatalf("closed request should hide pending safety, got %+v", decided.Safety)
+	}
+	got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Fatalf("GetRequestSafety on closed pending request = %+v, want nil", got)
+	}
+}
+
+func TestRequestSafetyQueue(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{err: errors.New("upstream 503")}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeQueue", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+	// File two requests while LLM is failing -> both are waiting/erroring.
+	if _, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "First?",
+		Questions: []Question{{Question: "First?"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestCommand,
+		Title:   "Risky cmd",
+		Cells:   []CellInput{{Command: "sudo apt-get install -y htop"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	q, err := e.s.requestSafetyQueue(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Name != "request safety screens" || q.Waiting != 2 || q.Running != 0 {
+		t.Fatalf("requestSafetyQueue = %+v, want Name='request safety screens' Waiting=2 Running=0", q)
+	}
+
+	// Verify ServerStatus surfaces the queue.
+	st, err := e.s.ServerStatus(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, sq := range st.Queues {
+		if sq.Name == "request safety screens" {
+			found = true
+			if sq.Waiting != 2 {
+				t.Errorf("ServerStatus queue waiting = %d, want 2", sq.Waiting)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("ServerStatus.Queues missing 'request safety screens': %+v", st.Queues)
+	}
+
+	// Once recovered, waiting drops to 0.
+	llm.err = nil
+	llm.answer = `{"flags": [], "reason": ""}`
+	e.setClock(e.clockNow().Add(15 * time.Minute))
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.bg.Wait()
+
+	q2, err := e.s.requestSafetyQueue(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q2.Waiting != 0 {
+		t.Fatalf("after recovery requestSafetyQueue = %+v, want Waiting=0", q2)
+	}
+}
+
+func TestRequestSafetyFlagsMatchTaskSafetyFlags(t *testing.T) {
+	if !slices.Equal(requestsafety.Flags, screenFlags) {
+		t.Fatalf("requestsafety.Flags (%v) != screenFlags (%v)", requestsafety.Flags, screenFlags)
+	}
+}
+
+func TestRequestSafetyQueueCoalescingAndCap(t *testing.T) {
+	e := newEnv(t)
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	llm := &errToggleLLM{
+		fn: func(string) (string, error) {
+			mu.Lock()
+			calls++
+			c := calls
+			mu.Unlock()
+			if c == 1 {
+				started <- struct{}{}
+				<-release
+			}
+			return `{"flags": [], "reason": ""}`, nil
+		},
+	}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeCoalesce", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Coalesce?",
+		Questions: []Question{{Question: "Coalesce?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until the first background screen is blocked inside LLM.
+	<-started
+
+	// Queue again while in-flight AND mutate content so the coalesced rerun actually invokes LLM.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE requests SET title = ?, updated_at = ? WHERE id = ?`,
+		"Coalesce updated?", e.s.nowMS()+1000, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.s.queueRequestScreen(req.ID)
+	e.s.aiMu.Lock()
+	rescreenSet := e.s.reqRescreen[req.ID]
+	e.s.aiMu.Unlock()
+	if !rescreenSet {
+		t.Fatalf("expected reqRescreen[%d] to be set while in-flight", req.ID)
+	}
+	close(release)
+	e.s.bg.Wait()
+
+	mu.Lock()
+	totalCalls := calls
+	mu.Unlock()
+	if totalCalls != 2 {
+		t.Fatalf("coalesced rescreen LLM calls = %d, want 2", totalCalls)
+	}
+
+	// Verify maxQueuedEstimates cap drops extra entries without spawning.
+	e.s.aiMu.Lock()
+	for i := int64(1); i <= maxQueuedEstimates; i++ {
+		e.s.reqScreening[100000+i] = true
+	}
+	e.s.aiMu.Unlock()
+	e.s.queueRequestScreen(999999)
+	e.s.aiMu.Lock()
+	queued := e.s.reqScreening[999999]
+	for i := int64(1); i <= maxQueuedEstimates; i++ {
+		delete(e.s.reqScreening, 100000+i)
+	}
+	e.s.aiMu.Unlock()
+	if queued {
+		t.Fatalf("queueRequestScreen exceeded maxQueuedEstimates cap")
+	}
+}
+
+func TestRequestSafetyRescreenDecidedAndSweepAllowance(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeDecidedRescreen", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Done question?",
+		Questions: []Question{{Question: "Done question?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	if _, err := e.s.DecideRequest(e.ctx, e.admin, req.Ref, RequestDecision{Decision: "answer", Text: "Yes"}); err != nil {
+		t.Fatal(err)
+	}
+	callsBefore := len(llm.prompts)
+	got, err := e.s.RescreenRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	if got == nil || got.Verdict != RequestSafetyClear {
+		t.Fatalf("RescreenRequestSafety on decided request = %+v, want existing clear", got)
+	}
+	if len(llm.prompts) != callsBefore {
+		t.Fatalf("RescreenRequestSafety on decided request invoked LLM")
+	}
+
+	// Sweep skips when screenAllowance == 0 (provider parked).
+	provs, err := e.s.ListAIProviders(e.ctx, e.admin)
+	if err != nil || len(provs) == 0 {
+		t.Fatal(err)
+	}
+	e.s.parkAI(provs[0].ID, e.clockNow().Add(time.Hour))
+	if gotAllow := e.s.screenAllowance(e.ctx); gotAllow != 0 {
+		t.Fatalf("screenAllowance = %d, want 0 while parked", gotAllow)
+	}
+	// Insert an open unscreened request directly or create and check sweep doesn't call LLM.
+	_, _, err = e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Parked question?",
+		Questions: []Question{{Question: "Parked question?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.bg.Wait()
+	if len(llm.prompts) != callsBefore {
+		t.Fatalf("sweepRequestScreens called LLM while screenAllowance == 0")
+	}
+}
+
+func TestRequestSafetyHubDeliveryAndTimestampTouch(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeHub", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+	sub := e.s.Hub.Subscribe(e.admin.User.ID)
+	defer e.s.Hub.Unsubscribe(sub)
+
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Notify hub?",
+		Questions: []Question{{Question: "Notify hub?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	var safetyEvents int
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Kind == EvRequestSafety {
+				safetyEvents++
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
+	if safetyEvents != 1 {
+		t.Fatalf("EvRequestSafety events delivered = %d, want 1", safetyEvents)
+	}
+	if len(llm.prompts) != 1 {
+		t.Fatalf("EvRequestSafety re-triggered screen: LLM calls = %d, want 1", len(llm.prompts))
+	}
+
+	// Bump requests.updated_at without changing content -> runRequestScreen touches
+	// request_safety.updated_at without invoking the LLM again.
+	beforeSafety, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setClock(e.clockNow().Add(2 * time.Minute))
+	bumpedMS := e.s.nowMS()
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE requests SET updated_at = ? WHERE id = ?`, bumpedMS, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.runRequestScreen(e.ctx, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(llm.prompts) != 1 {
+		t.Fatalf("timestamp touch invoked LLM: calls = %d, want 1", len(llm.prompts))
+	}
+	afterSafety, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterSafety.At.After(beforeSafety.At) {
+		t.Fatalf("request_safety.updated_at not bumped: before=%v after=%v", beforeSafety.At, afterSafety.At)
+	}
+}
+
+func TestRequestSafetyDecideRequestClearFastPath(t *testing.T) {
+	e := newEnv(t)
+	g := &fakeGateway{answer: `{"flags": ["other_hosts"], "reason": "acts on farhost"}`}
+	j := &fakeJev{chat: g}
+	gw := httptest.NewServer(j)
+	defer gw.Close()
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeJev", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+	chatScreens := func() int {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		n := 0
+		for _, b := range g.bodies {
+			msgs, _ := b["messages"].([]any)
+			if len(msgs) > 0 {
+				if m, _ := msgs[0].(map[string]any); m != nil {
+					if content, _ := m["content"].(string); strings.HasPrefix(content, requestsafety.SystemPrompt()) {
+						n++
+					}
+				}
+			}
+		}
+		return n
+	}
+
+	// 1. Plain request: Jev returns all flags < 0.05 -> clears without calling chat model.
+	r1, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Keep helper function?",
+		Questions: []Question{{Question: "Keep helper function?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	s1, err := e.s.GetRequestSafety(e.ctx, e.admin, r1.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1 == nil || s1.Verdict != RequestSafetyClear || s1.Model != "LLM gateway · jev-1.14.0" || chatScreens() != 0 || j.asked() != 1 {
+		t.Fatalf("Jev fast-path clear: safety=%+v chat=%d jev=%d", s1, chatScreens(), j.asked())
+	}
+
+	// 2. Uncertain flag (>= 0.05): falls back to chat model.
+	j.yes = map[string]float64{"other_hosts": 0.3}
+	r2, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestAction,
+		Title:   "Check farhost logs",
+		Body:    "Inspect logs on farhost.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	s2, err := e.s.GetRequestSafety(e.ctx, e.admin, r2.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2 == nil || s2.Verdict != RequestSafetyFlagged || s2.Reason != "acts on farhost" || chatScreens() != 1 || j.asked() != 2 {
+		t.Fatalf("Jev fallback to chat: safety=%+v chat=%d jev=%d", s2, chatScreens(), j.asked())
+	}
+
+	// 3. Truncated (>40 KB) request MUST skip Jev fast-path and go straight to chat model.
+	j.yes = nil
+	g.answer = `{"flags": [], "reason": ""}`
+	bigContent := strings.Repeat("const item = 'ordinary line of generated data';\n", 1200)
+	r3, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestChange,
+		Title:   "Update generated fixture",
+		Message: "Update fixture",
+		Files: []RequestFileInput{{
+			Path:    "fixtures/big.ts",
+			Content: bigContent,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	s3, err := e.s.GetRequestSafety(e.ctx, e.admin, r3.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3 == nil || s3.Verdict != RequestSafetyClear || !s3.Truncated || j.asked() != 2 || chatScreens() != 2 {
+		t.Fatalf("truncated request should skip Jev: safety=%+v chat=%d jev=%d", s3, chatScreens(), j.asked())
 	}
 }

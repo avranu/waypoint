@@ -55,9 +55,16 @@ export function RequestSafetyNotice({
   if (!safety) return null
   if (safety.verdict === 'pending' && !open) return null
 
+  const staleNote = !safety.current
+    ? open
+      ? 'Re-checking after update…'
+      : 'Checked an earlier version of this request.'
+    : null
+
   if (safety.verdict === 'flagged') {
     const reasonText = safety.reason?.trim() ?? ''
     const reasonLower = reasonText.toLowerCase()
+    const errorText = safety.error?.trim() ?? ''
     const extraRules = (safety.rules ?? []).filter(
       (rule) => rule.trim() && !reasonLower.includes(rule.trim().toLowerCase()),
     )
@@ -101,14 +108,88 @@ export function RequestSafetyNotice({
             ))}
           </ul>
         )}
-        {!safety.current && open && (
-          <p className="mt-1.5 text-xs text-muted">Re-checking after update…</p>
+        {safety.truncated && (
+          <p className="mt-1.5 text-xs text-muted">
+            Large request content was truncated before screening; review the full payload.
+          </p>
+        )}
+        {staleNote && <p className="mt-1.5 text-xs text-muted">{staleNote}</p>}
+        {errorText && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-warn/25 pt-2 text-xs text-muted">
+            <span className="min-w-0 flex-1 break-words">
+              Model check unavailable ({errorText}); showing deterministic rules only.
+            </span>
+            {open && canDecide && (
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={rescreen.isPending}
+                icon={<RefreshCw className="size-3" />}
+                onClick={() => rescreen.mutate(requestRef)}
+              >
+                Retry
+              </Button>
+            )}
+          </div>
         )}
       </aside>
     )
   }
 
   if (safety.verdict === 'clear') {
+    const modelName = safety.model?.trim() ?? ''
+
+    if (safety.truncated) {
+      return (
+        <aside
+          aria-label="Safety check"
+          data-testid="request-safety-partial"
+          className="rounded-xl border border-warn/30 bg-warn/5 px-3.5 py-2 text-[13px]"
+        >
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <ShieldAlert className="size-4 shrink-0 text-warn" aria-hidden />
+            <span className="font-medium text-fg">Safety check partial</span>
+            <span className="text-xs text-muted">
+              No risks flagged in screened portion; large content was truncated — review the full
+              payload
+            </span>
+            <span className="ml-auto flex flex-wrap items-center gap-x-1.5 text-xs text-subtle">
+              <span>{modelName || 'rules only'}</span>
+              {safety.at && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span title={dateTime(safety.at)}>{relativeTime(safety.at)}</span>
+                </>
+              )}
+            </span>
+          </div>
+          {staleNote && <p className="mt-1 text-xs text-muted">{staleNote}</p>}
+        </aside>
+      )
+    }
+
+    if (!modelName) {
+      return (
+        <aside
+          aria-label="Safety check"
+          data-testid="request-safety-clear"
+          className="rounded-xl border border-line bg-panel px-3.5 py-2 text-[13px]"
+        >
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <Shield className="size-4 shrink-0 text-muted" aria-hidden />
+            <span className="font-medium text-fg">No safety rules tripped</span>
+            <span className="text-xs text-muted">Rules only · no safety model configured</span>
+            {safety.at && (
+              <span className="ml-auto flex flex-wrap items-center gap-x-1.5 text-xs text-subtle">
+                <span title={dateTime(safety.at)}>{relativeTime(safety.at)}</span>
+              </span>
+            )}
+          </div>
+          {staleNote && <p className="mt-1 text-xs text-muted">{staleNote}</p>}
+        </aside>
+      )
+    }
+
     return (
       <aside
         aria-label="Safety check"
@@ -120,7 +201,7 @@ export function RequestSafetyNotice({
           <span className="font-medium text-fg">Safety check clear</span>
           <span className="text-xs text-muted">Advisory · no risks flagged</span>
           <span className="ml-auto flex flex-wrap items-center gap-x-1.5 text-xs text-subtle">
-            <span>{safety.model || 'rules only'}</span>
+            <span>{modelName}</span>
             {safety.at && (
               <>
                 <span aria-hidden>·</span>
@@ -129,9 +210,7 @@ export function RequestSafetyNotice({
             )}
           </span>
         </div>
-        {!safety.current && open && (
-          <p className="mt-1 text-xs text-muted">Re-checking after update…</p>
-        )}
+        {staleNote && <p className="mt-1 text-xs text-muted">{staleNote}</p>}
       </aside>
     )
   }

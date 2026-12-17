@@ -181,16 +181,20 @@ type reqView struct {
 		Rule   string `json:"rule"`
 		Covers string `json:"covers"`
 	} `json:"rules"`
-	RuleRepo string `json:"rule_repo"`
-	Safety   *struct {
-		Verdict string   `json:"verdict"`
-		Flags   []string `json:"flags"`
-		Rules   []string `json:"rules"`
-		Reason  string   `json:"reason"`
-		Model   string   `json:"model"`
-		Error   string   `json:"error"`
-		Current bool     `json:"current"`
-	} `json:"safety"`
+	RuleRepo string     `json:"rule_repo"`
+	Safety   *reqSafety `json:"safety"`
+}
+
+// reqSafety is the advisory safety assessment attached to a request (WP-2498).
+type reqSafety struct {
+	Verdict   string   `json:"verdict"`
+	Flags     []string `json:"flags"`
+	Rules     []string `json:"rules"`
+	Reason    string   `json:"reason"`
+	Model     string   `json:"model"`
+	Error     string   `json:"error"`
+	Current   bool     `json:"current"`
+	Truncated bool     `json:"truncated"`
 }
 
 // followupPhrase says in a sentence when a decision reaches the agent.
@@ -239,8 +243,8 @@ func (r *reqView) text(diffs bool) string {
 	if r.Body != "" {
 		b.WriteString("\n" + strings.TrimSpace(r.Body) + "\n")
 	}
-	if r.Safety != nil {
-		b.WriteString("\n" + r.safetyText())
+	if st := r.safetyText(); st != "" {
+		b.WriteString("\n" + st)
 	}
 	for i, q := range r.Questions {
 		if len(r.Questions) > 1 || q.Question != r.Title {
@@ -343,8 +347,12 @@ func (r *reqView) text(diffs bool) string {
 // safetyText renders a concise advisory safety notice for terminal output.
 func (r *reqView) safetyText() string {
 	s := r.Safety
-	if s == nil {
+	if s == nil || (s.Verdict == "pending" && r.State != "open") {
 		return ""
+	}
+	stale := ""
+	if r.State != "open" && !s.Current {
+		stale = " (stale: content changed since check)"
 	}
 	var b strings.Builder
 	switch s.Verdict {
@@ -360,7 +368,7 @@ func (r *reqView) safetyText() string {
 		if len(s.Flags) > 0 {
 			fmt.Fprintf(&b, " [flags: %s]", strings.Join(s.Flags, ", "))
 		}
-		b.WriteString("\n")
+		b.WriteString(stale + "\n")
 		var extra []string
 		for _, rule := range s.Rules {
 			if !strings.Contains(reason, rule) {
@@ -370,19 +378,30 @@ func (r *reqView) safetyText() string {
 		if len(extra) > 0 {
 			fmt.Fprintf(&b, "  rules: %s\n", strings.Join(extra, "; "))
 		}
+		if s.Error != "" {
+			fmt.Fprintf(&b, "  model check unavailable (%s); showing deterministic rules\n", s.Error)
+		}
+		if s.Truncated {
+			b.WriteString("  note: large content was truncated before screening\n")
+		}
 	case "clear":
-		if s.Model != "" {
-			fmt.Fprintf(&b, "Safety: clear (%s)\n", s.Model)
-		} else {
-			b.WriteString("Safety: clear (rules only)\n")
+		switch {
+		case s.Truncated && s.Model != "":
+			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload) (%s)%s\n", s.Model, stale)
+		case s.Truncated:
+			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s\n", stale)
+		case s.Model == "":
+			fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured)%s\n", stale)
+		default:
+			fmt.Fprintf(&b, "Safety: clear (%s)%s\n", s.Model, stale)
 		}
 	case "pending":
 		b.WriteString("Safety: pending (advisory — does not block)\n")
 	case "error":
 		if s.Error != "" {
-			fmt.Fprintf(&b, "Safety: unavailable (%s)\n", s.Error)
+			fmt.Fprintf(&b, "Safety: unavailable (%s)%s\n", s.Error, stale)
 		} else {
-			b.WriteString("Safety: unavailable\n")
+			fmt.Fprintf(&b, "Safety: unavailable%s\n", stale)
 		}
 	}
 	return b.String()

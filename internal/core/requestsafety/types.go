@@ -26,6 +26,7 @@ type Assessment struct {
 	ContentHash string    `json:"content_hash,omitempty"`
 	At          time.Time `json:"at,omitempty"`
 	Current     bool      `json:"current"`
+	Truncated   bool      `json:"truncated,omitempty"`
 }
 
 // Input holds the request content evaluated by deterministic rules and the AI
@@ -70,10 +71,16 @@ type CellInput struct {
 	Machine string
 }
 
+// ChoiceInput describes one selectable option on a question request.
+type ChoiceInput struct {
+	Label       string
+	Description string
+}
+
 // QuestionInput describes one question in a question request.
 type QuestionInput struct {
 	Question string
-	Choices  []string
+	Choices  []ChoiceInput
 }
 
 // ToolInput describes a tool call in a permission request.

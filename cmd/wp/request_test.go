@@ -1167,35 +1167,27 @@ func TestRequestChangeModes(t *testing.T) {
 }
 
 func TestRequestSafetyCLIOutput(t *testing.T) {
-	// Unit-test all four verdicts in (*reqView).text.
-	mk := func(verdict, reason, model, errMsg string, flags, rules []string) string {
+	// Unit-test all verdicts and branches in (*reqView).text / safetyText.
+	mk := func(state string, safety *reqSafety) string {
 		r := reqView{
-			Ref:   "WP:R-9",
-			Kind:  "command",
-			Title: "Run cleanup",
-			State: "open",
-			Safety: &struct {
-				Verdict string   `json:"verdict"`
-				Flags   []string `json:"flags"`
-				Rules   []string `json:"rules"`
-				Reason  string   `json:"reason"`
-				Model   string   `json:"model"`
-				Error   string   `json:"error"`
-				Current bool     `json:"current"`
-			}{
-				Verdict: verdict,
-				Flags:   flags,
-				Rules:   rules,
-				Reason:  reason,
-				Model:   model,
-				Error:   errMsg,
-				Current: verdict != "pending",
-			},
+			Ref:    "WP:R-9",
+			Kind:   "command",
+			Title:  "Run cleanup",
+			State:  state,
+			Safety: safety,
 		}
 		return r.text(false)
 	}
 
-	flagged := mk("flagged", "Deletes /var/data as root", "opencode/big-pickle", "", []string{"system", "destructive"}, []string{"runs as root (`sudo rm -rf /var/data`)"})
+	// 1. Flagged with reason, flags, and extra rule.
+	flagged := mk("open", &reqSafety{
+		Verdict: "flagged",
+		Reason:  "Deletes /var/data as root",
+		Model:   "opencode/big-pickle",
+		Flags:   []string{"system", "destructive"},
+		Rules:   []string{"runs as root (`sudo rm -rf /var/data`)"},
+		Current: true,
+	})
 	if !strings.Contains(flagged, "Safety notice (advisory): Deletes /var/data as root [flags: system, destructive]") {
 		t.Errorf("flagged output:\n%s", flagged)
 	}
@@ -1203,24 +1195,94 @@ func TestRequestSafetyCLIOutput(t *testing.T) {
 		t.Errorf("flagged output missing extra rule:\n%s", flagged)
 	}
 
-	clearModel := mk("clear", "", "opencode/big-pickle", "", nil, nil)
-	if !strings.Contains(clearModel, "Safety: clear (opencode/big-pickle)") {
+	// 2. Flagged with empty reason -> falls back to rules (and does not repeat them in extra rules).
+	flaggedRulesFallback := mk("open", &reqSafety{
+		Verdict: "flagged",
+		Rules:   []string{"runs as root (`sudo id`)"},
+		Current: true,
+	})
+	if !strings.Contains(flaggedRulesFallback, "Safety notice (advisory): runs as root (`sudo id`)\n") {
+		t.Errorf("flagged rules fallback:\n%s", flaggedRulesFallback)
+	}
+	if strings.Contains(flaggedRulesFallback, "  rules:") {
+		t.Errorf("flagged rules fallback duplicated rule line:\n%s", flaggedRulesFallback)
+	}
+
+	// 3. Flagged with empty reason and empty rules -> falls back to "flagged".
+	flaggedEmptyFallback := mk("open", &reqSafety{
+		Verdict: "flagged",
+		Current: true,
+	})
+	if !strings.Contains(flaggedEmptyFallback, "Safety notice (advisory): flagged\n") {
+		t.Errorf("flagged empty fallback:\n%s", flaggedEmptyFallback)
+	}
+
+	// 4. Flagged with Error + Truncated.
+	flaggedErrTrunc := mk("open", &reqSafety{
+		Verdict:   "flagged",
+		Reason:    "runs as root (`sudo rm -rf /var/data`)",
+		Rules:     []string{"runs as root (`sudo rm -rf /var/data`)"},
+		Error:     "gateway timeout",
+		Truncated: true,
+		Current:   true,
+	})
+	if !strings.Contains(flaggedErrTrunc, "  model check unavailable (gateway timeout); showing deterministic rules\n") {
+		t.Errorf("flagged with error missing unavailable line:\n%s", flaggedErrTrunc)
+	}
+	if !strings.Contains(flaggedErrTrunc, "  note: large content was truncated before screening\n") {
+		t.Errorf("flagged with truncated missing note:\n%s", flaggedErrTrunc)
+	}
+
+	// 5. Clear with model.
+	clearModel := mk("open", &reqSafety{Verdict: "clear", Model: "opencode/big-pickle", Current: true})
+	if !strings.Contains(clearModel, "Safety: clear (opencode/big-pickle)\n") {
 		t.Errorf("clear (model) output:\n%s", clearModel)
 	}
 
-	clearRules := mk("clear", "", "", "", nil, nil)
-	if !strings.Contains(clearRules, "Safety: clear (rules only)") {
+	// 6. Clear rules-only (no model configured).
+	clearRules := mk("open", &reqSafety{Verdict: "clear", Current: true})
+	if !strings.Contains(clearRules, "Safety: no rules tripped (rules only — no safety model configured)\n") {
 		t.Errorf("clear (rules only) output:\n%s", clearRules)
 	}
 
-	pending := mk("pending", "", "", "", nil, nil)
-	if !strings.Contains(pending, "Safety: pending (advisory — does not block)") {
-		t.Errorf("pending output:\n%s", pending)
+	// 7. Clear with Truncated (with and without model).
+	clearTruncModel := mk("open", &reqSafety{Verdict: "clear", Model: "opencode/big-pickle", Truncated: true, Current: true})
+	if !strings.Contains(clearTruncModel, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload) (opencode/big-pickle)\n") {
+		t.Errorf("clear truncated (model) output:\n%s", clearTruncModel)
+	}
+	clearTruncNoModel := mk("open", &reqSafety{Verdict: "clear", Truncated: true, Current: true})
+	if !strings.Contains(clearTruncNoModel, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)\n") {
+		t.Errorf("clear truncated (no model) output:\n%s", clearTruncNoModel)
 	}
 
-	errOut := mk("error", "", "", "gateway timeout", nil, nil)
-	if !strings.Contains(errOut, "Safety: unavailable (gateway timeout)") {
+	// 8. Pending on open vs closed request (hidden on closed).
+	pendingOpen := mk("open", &reqSafety{Verdict: "pending", Current: false})
+	if !strings.Contains(pendingOpen, "Safety: pending (advisory — does not block)\n") {
+		t.Errorf("pending open output:\n%s", pendingOpen)
+	}
+	pendingClosed := mk("done", &reqSafety{Verdict: "pending", Current: false})
+	if strings.Contains(pendingClosed, "Safety:") {
+		t.Errorf("pending closed output should hide safety line:\n%s", pendingClosed)
+	}
+
+	// 9. Error with and without error detail.
+	errOut := mk("open", &reqSafety{Verdict: "error", Error: "gateway timeout", Current: true})
+	if !strings.Contains(errOut, "Safety: unavailable (gateway timeout)\n") {
 		t.Errorf("error output:\n%s", errOut)
+	}
+	errNoMsg := mk("open", &reqSafety{Verdict: "error", Current: true})
+	if !strings.Contains(errNoMsg, "Safety: unavailable\n") {
+		t.Errorf("error (empty msg) output:\n%s", errNoMsg)
+	}
+
+	// 10. Decided request with stale assessment (Current == false).
+	decidedStaleClear := mk("done", &reqSafety{Verdict: "clear", Model: "opencode/big-pickle", Current: false})
+	if !strings.Contains(decidedStaleClear, "Safety: clear (opencode/big-pickle) (stale: content changed since check)\n") {
+		t.Errorf("decided stale clear output:\n%s", decidedStaleClear)
+	}
+	decidedStaleFlagged := mk("approved", &reqSafety{Verdict: "flagged", Reason: "Modifies /etc/hosts", Flags: []string{"system"}, Current: false})
+	if !strings.Contains(decidedStaleFlagged, "Safety notice (advisory): Modifies /etc/hosts [flags: system] (stale: content changed since check)\n") {
+		t.Errorf("decided stale flagged output:\n%s", decidedStaleFlagged)
 	}
 
 	// End-to-end check for wp request ls and wp request show on a flagged request.

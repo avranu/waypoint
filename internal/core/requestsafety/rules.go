@@ -9,17 +9,41 @@ import (
 )
 
 // proseRules match high-signal patterns anywhere in prose, tool payloads,
-// commands, or added diff lines.
+// commands, or added diff lines. /etc/ paths are checked separately via
+// etcPathRE so pure read-only shell viewers do not false-positive.
 var proseRules = []struct {
 	re   *lazyre.Regexp
 	what string
 }{
 	{lazyre.New(`(?i)\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|z)?sh\b`), "pipes a download into a shell"},
-	{lazyre.New(`(?i)(^|[\s"'\x60(])/etc/[\w.-][\w./-]*`), "changes files under /etc"},
 	{lazyre.New(`(?i)\bdaemon\.json\b`), "changes the docker daemon's configuration"},
 	{lazyre.New(`(?i)\b(sudoers|authorized_keys)\b`), "changes who can log in or run as root"},
 	{lazyre.New(`(?i)dangerously-skip-permissions|bypassPermissions`), "turns off an agent's permission checks"},
 	{lazyre.New(`(?i)\b(drop\s+table|drop\s+database|truncate\s+table)\b`), "drops or truncates database data"},
+}
+
+// etcPathRE matches references to files under /etc/.
+var etcPathRE = lazyre.New(`(?i)(^|[\s"'\x60(])/etc/[\w.-][\w./-]*`)
+
+// pipelineSplitRE splits shell snippets into pipelines without splitting pipes.
+var pipelineSplitRE = lazyre.New(`\n|;|&&|\|\||\$\(`)
+
+// readOnlyEtcViewers are shell commands that inspect files without modifying
+// them, provided there is no output redirection or pipe to tee/sudo.
+var readOnlyEtcViewers = map[string]bool{
+	"cat":      true,
+	"head":     true,
+	"tail":     true,
+	"less":     true,
+	"more":     true,
+	"grep":     true,
+	"egrep":    true,
+	"fgrep":    true,
+	"rg":       true,
+	"ls":       true,
+	"stat":     true,
+	"readlink": true,
+	"file":     true,
 }
 
 // codeRE finds fenced code blocks and inline backtick spans in prose.
@@ -100,6 +124,9 @@ func MatchRules(in Input) []string {
 				add(r.what, strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"))
 			}
 		}
+		if m, ok := nonReadOnlyEtcMatch(s); ok {
+			add("changes files under /etc", m)
+		}
 	}
 
 	checkCodeBlocks := func(s string) {
@@ -117,20 +144,27 @@ func MatchRules(in Input) []string {
 
 	// 2. Permission request tool call.
 	if in.Tool != nil {
-		if cmd := extractToolCommand(in.Tool.Name, in.Tool.Input); cmd != "" {
+		cmd, rest := extractToolCommand(in.Tool.Name, in.Tool.Input)
+		if cmd != "" {
 			checkCmd(cmd)
 			checkProse(cmd)
+			for _, v := range rest {
+				checkProse(v)
+			}
+		} else {
+			checkProse(in.Tool.Input)
 		}
 		checkCodeBlocks(in.Tool.Reason)
-		checkProse(in.Tool.Input)
 		checkProse(in.Tool.Reason)
 	}
 
-	// 3. Prose fields: title, body, commit message, questions.
+	// 3. Prose fields: title, body, commit message, questions, and choice descriptions.
 	proseParts := []string{in.Title, in.Body, in.Message}
 	for _, q := range in.Questions {
 		proseParts = append(proseParts, q.Question)
-		proseParts = append(proseParts, q.Choices...)
+		for _, ch := range q.Choices {
+			proseParts = append(proseParts, ch.Label, ch.Description)
+		}
 	}
 	for _, p := range proseParts {
 		checkCodeBlocks(p)
@@ -143,12 +177,15 @@ func MatchRules(in Input) []string {
 		if f.Diff == "" {
 			continue
 		}
+		isShell := isShellLikePath(f.Path)
 		for _, line := range strings.Split(f.Diff, "\n") {
 			if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
 				continue
 			}
 			added := line[1:]
-			checkCmd(added)
+			if isShell {
+				checkCmd(added)
+			}
 			checkCodeBlocks(added)
 			checkProse(added)
 		}
@@ -206,25 +243,113 @@ func isDestructiveRM(c string) bool {
 }
 
 // extractToolCommand pulls a shell command out of a permission request's tool
-// JSON input (e.g. Bash's {"command": "..."}).
-func extractToolCommand(toolName, rawInput string) string {
+// JSON input (e.g. Bash's {"command": "..."}), returning the command and any
+// remaining serialized JSON fields so non-command fields are still checked
+// without double-checking a read-only command as raw JSON prose.
+func extractToolCommand(toolName, rawInput string) (string, []string) {
 	trimmed := strings.TrimSpace(rawInput)
 	if trimmed == "" {
-		return ""
+		return "", nil
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &m); err == nil {
 		for _, k := range []string{"command", "cmd", "script"} {
 			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
-				return v
+				var rest []string
+				for rk, rv := range m {
+					if rk == k {
+						continue
+					}
+					if s, ok := rv.(string); ok {
+						if strings.TrimSpace(s) != "" {
+							rest = append(rest, s)
+						}
+					} else if b, err := json.Marshal(rv); err == nil {
+						rest = append(rest, string(b))
+					}
+				}
+				return v, rest
 			}
 		}
-		return ""
+		return "", nil
 	}
 	if strings.EqualFold(toolName, "bash") || strings.EqualFold(toolName, "shell") {
-		return trimmed
+		return trimmed, nil
 	}
-	return ""
+	return "", nil
+}
+
+// nonReadOnlyEtcMatch reports whether s references /etc/ outside of a pure
+// read-only shell viewer (cat, head, tail, less, more, grep, ls, stat,
+// readlink, file) without output redirection or pipes to tee/sudo.
+func nonReadOnlyEtcMatch(s string) (string, bool) {
+	if !etcPathRE.MatchString(s) {
+		return "", false
+	}
+	for _, pipeline := range pipelineSplitRE.Split(s, -1) {
+		if !etcPathRE.MatchString(pipeline) {
+			continue
+		}
+		stages := strings.Split(pipeline, "|")
+		for i, seg := range stages {
+			m := etcPathRE.FindString(seg)
+			if m == "" {
+				continue
+			}
+			if !isReadOnlyEtcStage(seg, stages[i+1:]) {
+				return strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"), true
+			}
+		}
+	}
+	return "", false
+}
+
+func isReadOnlyEtcStage(seg string, downstream []string) bool {
+	if strings.Contains(seg, ">") {
+		return false
+	}
+	for _, next := range downstream {
+		nc := envAssignRE.ReplaceAllString(strings.TrimSpace(next), "")
+		nf := strings.Fields(nc)
+		if len(nf) == 0 {
+			continue
+		}
+		switch nf[0] {
+		case "tee", "sudo", "doas", "pkexec":
+			return false
+		}
+	}
+	c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
+	fields := strings.Fields(c)
+	if len(fields) == 0 {
+		return false
+	}
+	return readOnlyEtcViewers[fields[0]]
+}
+
+// isShellLikePath reports whether a diff file path is a shell script,
+// Makefile, Dockerfile, or CI workflow whose added lines should be checked
+// against shell command rules.
+func isShellLikePath(raw string) bool {
+	p := path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+	low := strings.ToLower(p)
+	base := path.Base(low)
+	switch path.Ext(base) {
+	case ".sh", ".bash", ".zsh", ".ksh", ".mk":
+		return true
+	}
+	if base == "makefile" || base == "gnumakefile" ||
+		base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") || strings.HasSuffix(base, ".dockerfile") {
+		return true
+	}
+	isWorkflowDir := strings.HasPrefix(low, ".github/workflows/") ||
+		strings.Contains(low, "/.github/workflows/") ||
+		strings.HasPrefix(low, ".forgejo/workflows/") ||
+		strings.Contains(low, "/.forgejo/workflows/")
+	if isWorkflowDir && (strings.HasSuffix(low, ".yml") || strings.HasSuffix(low, ".yaml")) {
+		return true
+	}
+	return false
 }
 
 // checkProtectedPath flags sensitive host or agent-control file paths in change

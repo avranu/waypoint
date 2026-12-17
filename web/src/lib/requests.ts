@@ -127,6 +127,7 @@ export interface RequestSafety {
   error?: string
   attempts?: number
   content_hash?: string
+  truncated?: boolean
   at?: string
   current: boolean
 }

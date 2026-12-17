@@ -181,6 +181,11 @@ func (s *Service) ServerStatus(ctx context.Context, actor *Actor) (*ServerStatus
 		return nil, fmt.Errorf("safety screens: %w", err)
 	}
 	out.Queues = append(out.Queues, screens)
+	var reqScreens QueueDepth
+	if reqScreens, err = s.requestSafetyQueue(ctx); err != nil {
+		return nil, fmt.Errorf("request safety screens: %w", err)
+	}
+	out.Queues = append(out.Queues, reqScreens)
 	for _, q := range serverQueues {
 		d := QueueDepth{Name: q.name}
 		if err := s.db.R.QueryRowContext(ctx, q.sql).Scan(&d.Waiting, &d.Running); err != nil {

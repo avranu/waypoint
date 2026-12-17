@@ -21,6 +21,11 @@ func ContentHash(in Input) string {
 	writeField("title", in.Title)
 	writeField("body", in.Body)
 	writeField("message", in.Message)
+	writeField("agent", in.Agent)
+	writeField("repo", in.Repo)
+	writeField("branch", in.Branch)
+	writeField("cwd", in.Cwd)
+	writeField("machine", in.Machine)
 
 	_, _ = fmt.Fprintf(h, "files:%d\x00", len(in.Files))
 	for _, f := range in.Files {
@@ -42,7 +47,8 @@ func ContentHash(in Input) string {
 		writeField("q", q.Question)
 		_, _ = fmt.Fprintf(h, "choices:%d\x00", len(q.Choices))
 		for _, ch := range q.Choices {
-			writeField("ch", ch)
+			writeField("ch_label", ch.Label)
+			writeField("ch_desc", ch.Description)
 		}
 	}
 

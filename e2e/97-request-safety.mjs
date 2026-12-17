@@ -167,18 +167,17 @@ let riskyCmd, riskyChange, safeQuestion, errorReq;
   const waitingCmd = waiting.requests?.find((r) => r.ref === riskyCmd.ref);
   ok(waitingCmd?.safety?.verdict === "flagged", "GET /api/v1/waiting includes safety");
 
-  // Put errorReq into the 'error' verdict state in request_safety so we can
-  // verify the error notice, non-blocking controls, and Retry rescreen flow.
+  // Put errorReq into the 'error' verdict state and attach a model error to
+  // riskyChange (verdict = 'flagged', error = 'model timeout') so we can verify
+  // both error-only and flagged-with-model-error notices plus Retry controls.
   const db = new DatabaseSync(`${process.env.DIR}/wp.db`);
   db.exec("PRAGMA busy_timeout = 5000");
   const cols = new Set(db.prepare("PRAGMA table_info(request_safety)").all().map((c) => c.name));
+  const errCol = cols.has("error") ? "error" : cols.has("last_error") ? "last_error" : null;
   const sets = ["verdict = 'error'"];
   const params = [];
-  if (cols.has("error")) {
-    sets.push("error = ?");
-    params.push("safety model timed out");
-  } else if (cols.has("last_error")) {
-    sets.push("last_error = ?");
+  if (errCol) {
+    sets.push(`${errCol} = ?`);
     params.push("safety model timed out");
   }
   if (cols.has("reason")) sets.push("reason = ''");
@@ -186,8 +185,19 @@ let riskyCmd, riskyChange, safeQuestion, errorReq;
   if (cols.has("rules")) sets.push("rules = '[]'");
   params.push(errorReq.id);
   db.prepare(`UPDATE request_safety SET ${sets.join(", ")} WHERE request_id = ?`).run(...params);
+  if (errCol) {
+    db.prepare(`UPDATE request_safety SET ${errCol} = ? WHERE request_id = ?`).run(
+      "model timeout",
+      riskyChange.id,
+    );
+  }
   db.close();
 
+  riskyChange = await api("GET", `/requests/${encodeURIComponent(riskyChange.ref)}`);
+  ok(
+    riskyChange.safety?.verdict === "flagged" && riskyChange.safety?.error === "model timeout",
+    `flagged-with-error request ready for UI verification: ${JSON.stringify(riskyChange.safety)}`,
+  );
   errorReq = await api("GET", `/requests/${encodeURIComponent(errorReq.ref)}`);
   ok(
     errorReq.safety?.verdict === "error",
@@ -278,10 +288,20 @@ for (const [width, scheme] of runs) {
   await overflow("flagged-command");
   await shot("request-safety-flagged");
 
-  // 4. Flagged change request: advisory notice above file diff.
+  // 4. Flagged change request with model error: advisory notice + unavailable note + Retry above file diff.
   await page.goto(`${base}/requests/${encodeURIComponent(riskyChange.ref)}`);
   const changeFlagged = page.getByTestId("request-safety-flagged");
   await changeFlagged.waitFor();
+  const changeRuleText = riskyChange.safety?.reason?.trim() || riskyChange.safety?.rules?.[0] || "";
+  ok(
+    !!changeRuleText &&
+      (await changeFlagged.getByText("Safety notice").isVisible()) &&
+      (await changeFlagged.getByText(changeRuleText).isVisible()) &&
+      (await changeFlagged.getByText(/Model check unavailable/).isVisible()) &&
+      (await changeFlagged.getByText(/model timeout/).isVisible()) &&
+      (await changeFlagged.getByRole("button", { name: "Retry" }).isVisible()),
+    `${tag} flagged change with model error shows rule warning, unavailable note, and Retry`,
+  );
   const diffHeader = page.getByRole("button", { name: /\.claude\/settings\.json/ });
   await diffHeader.waitFor();
   const cfBox = await changeFlagged.boundingBox();
@@ -292,14 +312,15 @@ for (const [width, scheme] of runs) {
   );
   await overflow("flagged-change");
 
-  // 5. Clear question request: calm clear card.
+  // 5. Clear question request (no safety model configured): honest rules-only card.
   await page.goto(`${base}/requests/${encodeURIComponent(safeQuestion.ref)}`);
   const clearNotice = page.getByTestId("request-safety-clear");
   await clearNotice.waitFor();
   ok(
-    (await clearNotice.getByText("Safety check clear").isVisible()) &&
-      (await clearNotice.getByText("Advisory · no risks flagged").isVisible()),
-    `${tag} clear question shows calm safety check clear card`,
+    (await clearNotice.getByText("No safety rules tripped").isVisible()) &&
+      (await clearNotice.getByText(/Rules only/).isVisible()) &&
+      (await clearNotice.getByText("Safety check clear").count()) === 0,
+    `${tag} clear question without model shows honest rules-only notice`,
   );
   await overflow("clear-question");
   await shot("request-safety-clear");
