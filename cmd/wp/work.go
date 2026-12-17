@@ -217,25 +217,7 @@ func splitClosing(text string) (body, closing string) {
 // printTask shows a task just taken: the answer, the checkout, the brief and
 // last what to do with it.
 func (c *cli) printTask(raw []byte, key string, fetched func() error, brief bool) error {
-	var closing string
-	if err := c.emit(raw, func() string {
-		var body string
-		body, closing = splitClosing(c.absoluteAttachmentLinks(string(raw)))
-		return body
-	}); err != nil {
-		return err
-	}
-	c.printCheckout(key, fetched)
-	if brief {
-		c.compactBrief(key)
-	}
-	if c.delegation != "" && !c.asJSON {
-		c.println("\n" + c.delegation)
-	}
-	if closing != "" {
-		c.println("\n" + closing)
-	}
-	return nil
+	return c.compileAndPrintTask(raw, key, fetched, brief)
 }
 
 // heldKeys are what wp done without a KEY could mean: the tasks taken in
