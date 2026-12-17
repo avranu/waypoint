@@ -119,13 +119,15 @@ func TestFableEscalationRaisesComplexRounds(t *testing.T) {
 // What leaves a complex round on the model it was asked for.
 func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
 	last := tempFableDefaultUntil.Add(-time.Second)
+	earlyNeonCutoff := tempNeonStart.Add(12 * time.Hour)
 	for name, tc := range map[string]struct {
-		claimed time.Time
-		until   time.Time // the window's end; zero = off
-		old     bool      // the runner's wp doesn't know of raised jobs
-		model   string    // the babysit's own
-		want    string    // what the strong round runs on
-		raised  bool
+		claimed   time.Time
+		neonUntil *time.Time // nil = default tempFableStart; zero = off
+		until     time.Time  // the Fable window's end; zero = off
+		old       bool       // the runner's wp doesn't know of raised jobs
+		model     string     // the babysit's own
+		want      string     // what the strong round runs on
+		raised    bool
 	}{
 		"inside the window":                    {claimed: inFableWindow, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
 		"a second before it ends":              {claimed: last, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
@@ -135,6 +137,8 @@ func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
 		"at neon start boundary":               {claimed: tempNeonStart, until: tempFableDefaultUntil, want: assessorModel, raised: true},
 		"pre-reset window escalates to neon":   {claimed: tempFableStart.Add(-time.Second), until: tempFableDefaultUntil, want: assessorModel, raised: true},
 		"pre-reset with fable turned off":      {claimed: tempFableStart.Add(-time.Second), want: assessorModel, raised: true},
+		"pre-reset with neon turned off":       {claimed: tempFableStart.Add(-time.Second), neonUntil: new(time.Time), until: tempFableDefaultUntil, want: babysitModel},
+		"pre-reset with neon cut short":        {claimed: earlyNeonCutoff, neonUntil: &earlyNeonCutoff, until: tempFableDefaultUntil, want: babysitModel},
 		"at fable start boundary":              {claimed: tempFableStart, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
 		"turned off":                           {claimed: inFableWindow, want: babysitModel},
 		"an older runner":                      {claimed: inFableWindow, until: tempFableDefaultUntil, old: true, want: babysitModel},
@@ -144,6 +148,9 @@ func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			be := fableBabysit(t, tc.claimed.Add(-time.Minute*30), tc.model)
+			if tc.neonUntil != nil {
+				be.s.neonUntil = *tc.neonUntil
+			}
 			be.s.fableUntil = tc.until
 			be.finish(be.jobs()[0], false)
 			if b := be.babysit(); len(b.Rounds) != 2 || !b.Rounds[1].Strong || b.Rounds[1].Assessor {
@@ -325,6 +332,17 @@ func TestFableEscalationUntil(t *testing.T) {
 	} {
 		if got := e.s.fableEscalationUntil(raw); !got.Equal(want) {
 			t.Errorf("%q: until %v, want %v", raw, got, want)
+		}
+	}
+	for raw, want := range map[string]time.Time{
+		"": tempFableStart, "  ": tempFableStart,
+		"off": {}, "OFF": {}, "disable": {}, "disabled": {}, "0": {}, "false": {}, "none": {},
+		"of": {}, "2026-12-18": {}, "not-a-date": {},
+		"2026-12-18T12:00:00Z":      time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+		"2026-12-18T12:00:00+01:00": time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC),
+	} {
+		if got := e.s.neonEscalationUntil(raw); !got.Equal(want) {
+			t.Errorf("neon %q: until %v, want %v", raw, got, want)
 		}
 	}
 }
@@ -769,8 +787,9 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 
 	t.Run("neon refusal backs off to sonnet never fable", func(t *testing.T) {
 		for name, errMsg := range map[string]string{
-			"usage limit": "antigravity reported an error: You've hit your usage limit",
-			"model gone":  "antigravity reported an error: model not found: gemini-4-neon-high",
+			"usage limit":                 "antigravity reported an error: You've hit your usage limit",
+			"model gone":                  "antigravity reported an error: model not found: gemini-4-neon-high",
+			"model name before not found": "antigravity reported an error: model gemini-4-neon-high not found",
 		} {
 			t.Run(name, func(t *testing.T) {
 				be := fableBabysit(t, preReset, "")
@@ -967,6 +986,76 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		wantModel(t, "non-escalated gemini sibling blocks neon", gotSecond, "sonnet", "")
 		if gotSecondCLI != claudeCLI {
 			t.Fatalf("non-escalated gemini sibling cli = %q, want %q", gotSecondCLI, claudeCLI)
+		}
+	})
+
+	t.Run("antigravity read-only guard refusal falls back to sonnet and backs off neon", func(t *testing.T) {
+		a := newAgentEnv(t)
+		a.setClock(preReset)
+		a.box = a.fableBox("box")
+		sonnet := AgentModel{CLI: "claude", Model: "sonnet"}
+		id := a.fableAudit("feat", trustedAuditBar, "", sonnet)
+		j, in := a.claimAs(a.box)
+		wantModel(t, "first audit on neon", in, assessorModel, "sonnet")
+		if in.CLI != assessorCLI || in.Confine {
+			t.Fatalf("first audit cli=%q confine=%v, want %q/false", in.CLI, in.Confine, assessorCLI)
+		}
+		a.finish(j.ID, "failed", nil, "antigravity can't run a read-only job here: wp's Antigravity hooks, which keep it from writing, aren't installed or are out of date: run wp hook antigravity")
+		a.work()
+
+		// The audit must retry immediately on Sonnet rather than failing.
+		again, retryIn := a.claimAs(a.box)
+		wantModel(t, "audit retried on sonnet", retryIn, "sonnet", "")
+		if retryIn.CLI != claudeCLI {
+			t.Fatalf("retried audit cli = %q, want %q", retryIn.CLI, claudeCLI)
+		}
+		a.finish(again.ID, "done", map[string]any{"structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		a.work()
+		got, err := a.s.GetAudit(a.ctx, a.admin, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditDone || got.Model != "claude/sonnet" || len(got.Attempts) != 2 || got.Attempts[0].Outcome != "model" {
+			t.Fatalf("audit %s by %q, attempts %+v", got.Status, got.Model, got.Attempts)
+		}
+
+		// Subsequent high-stakes audit for the same owner stays on Sonnet while
+		// the runner-side read-guard refusal backoff holds.
+		id2 := a.fableAudit("feat2", trustedAuditBar, "", sonnet)
+		j2, in2 := a.claimAs(a.box)
+		wantModel(t, "subsequent audit during neon backoff", in2, "sonnet", "")
+		if in2.CLI != claudeCLI {
+			t.Fatalf("subsequent audit cli = %q, want %q", in2.CLI, claudeCLI)
+		}
+		a.finish(j2.ID, "done", map[string]any{"structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		a.work()
+		if got2, err := a.s.GetAudit(a.ctx, a.admin, id2); err != nil || got2.Status != AuditDone {
+			t.Fatalf("second audit %+v, %v", got2, err)
+		}
+	})
+
+	t.Run("non-audit confined job stays on claude", func(t *testing.T) {
+		e := newEnv(t)
+		e.setClock(preReset)
+		box := e.fableBox("box")
+		for _, kind := range []string{JobReview, JobAgent} {
+			raw := mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexStrongRound, Confine: true})
+			var got AgentJob
+			var gotCLI string
+			if err := e.s.write(e.ctx, SystemActor(), func(tx *tx) error {
+				out, cli, err := e.s.escalateClaim(e.ctx, tx, box, &claimedJob{id: 1, kind: kind, cli: claudeCLI, input: raw})
+				if err != nil {
+					return err
+				}
+				gotCLI = cli
+				return json.Unmarshal([]byte(out), &got)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wantModel(t, kind+" confined", got, "sonnet", "")
+			if gotCLI != claudeCLI || !got.Confine {
+				t.Fatalf("%s confined cli=%q confine=%v, want %q/true", kind, gotCLI, got.Confine, claudeCLI)
+			}
 		}
 	})
 }

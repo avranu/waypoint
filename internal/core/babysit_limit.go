@@ -55,12 +55,12 @@ func roundLimited(job *RunnerJob) bool {
 	if job.State != "failed" {
 		return false
 	}
+	if e, ok := escalationOf(job.Input); ok {
+		return escalationRefused(job.Error, cmp(e.CLI, claudeCLI), e.Model)
+	}
 	at := agentFailure.FindStringIndex(job.Error)
 	if at == nil {
 		return false
-	}
-	if e, ok := escalationOf(job.Input); ok {
-		return escalationRefused(job.Error, e.Model)
 	}
 	return limitText(job.Error[at[1]:])
 }

@@ -13,22 +13,26 @@ import (
 )
 
 // Temporary escalation of complex Claude runner jobs:
-//   - Pre-reset Neon window [tempNeonStart, tempFableStart) (WP-2500): while
+//   - Pre-reset Neon window [tempNeonStart, s.neonUntil) (WP-2500): while
 //     Claude Code weekly quota is nearly exhausted before the Saturday 18:00
 //     Europe/Madrid reset (2026-12-19T17:00:00Z), complex Claude runner jobs
-//     escalate to Antigravity Gemini 4 Neon (never Fable). Independent of
-//     WAYPOINT_FABLE_ESCALATE_UNTIL so turning Fable off does not stop Neon.
+//     escalate to Antigravity Gemini 4 Neon (never Fable). Controlled
+//     independently by WAYPOINT_NEON_ESCALATE_UNTIL (default tempFableStart,
+//     overridable or turned off at runtime without affecting Fable).
 //   - Temporary Fable window [tempFableStart, s.fableUntil) (WP-2405): until
 //     s.fableUntil (default tempFableDefaultUntil, overridable or turned off
 //     via WAYPOINT_FABLE_ESCALATE_UNTIL), complex Claude runner jobs run on
 //     Fable instead of Sonnet or Opus. Remove after that (WP-2433).
 //
-// It is decided once, as a runner claims the job (escalateClaim), and written
-// in the job's input: what the job runs on (model), what it replaced
-// (escalated_from) and why (escalated_reason). Everything stored before that
-// (an audit's chain, a babysit round's model) names the model the job was
-// asked for, so nothing that plans or compares by model knows of the window,
-// and a job still queued when it ends runs on that model.
+// Both windows flow through one claim-time pipeline (activeEscalation ->
+// escalateClaim) so kill switches, runner readiness, confinement, refusal
+// backoff, and sibling deduplication stay uniform. It is decided once, as a
+// runner claims the job, and written in the job's input: what the job runs on
+// (model), what it replaced (escalated_from) and why (escalated_reason).
+// Everything stored before that (an audit's chain, a babysit round's model)
+// names the model the job was asked for, so nothing that plans or compares by
+// model knows of the window, and a job still queued when it ends runs on that
+// model.
 const (
 	tempFableModel = "claude-fable-5-2"
 
@@ -47,23 +51,44 @@ var (
 	tempFableDefaultUntil = time.Date(2027, 1, 14, 18, 0, 0, 0, time.UTC)
 )
 
-// fableEscalationUntil is when the escalation ends, read once at start: the
-// zero time when it is off. A value that can't be read turns it off, so a
-// mistyped one never keeps the spending on.
+// fableEscalationUntil is when the temporary Fable escalation ends, read once
+// at start: the zero time when it is off.
 func (s *Service) fableEscalationUntil(raw string) time.Time {
+	t, err := parseEscalationUntil(raw, tempFableDefaultUntil)
+	if err != nil {
+		s.log.Warn("WAYPOINT_FABLE_ESCALATE_UNTIL isn't an RFC 3339 time or off; the temporary Fable escalation is off", "value", strings.TrimSpace(raw), "err", err)
+		return time.Time{}
+	}
+	return t
+}
+
+// neonEscalationUntil is when the pre-reset Neon escalation ends, read once at
+// start: the zero time when it is off (default tempFableStart).
+func (s *Service) neonEscalationUntil(raw string) time.Time {
+	t, err := parseEscalationUntil(raw, tempFableStart)
+	if err != nil {
+		s.log.Warn("WAYPOINT_NEON_ESCALATE_UNTIL isn't an RFC 3339 time or off; the temporary Neon escalation is off", "value", strings.TrimSpace(raw), "err", err)
+		return time.Time{}
+	}
+	return t
+}
+
+// parseEscalationUntil parses an escalation window's cutoff env var once at
+// start: empty uses fallback, "off" (and synonyms) returns the zero time, and
+// an unparseable value returns an error so callers fail safe to off.
+func parseEscalationUntil(raw string, fallback time.Time) (time.Time, error) {
 	raw = strings.TrimSpace(raw)
 	switch strings.ToLower(raw) {
 	case "":
-		return tempFableDefaultUntil
+		return fallback, nil
 	case "off", "0", "false", "disable", "disabled", "none":
-		return time.Time{}
+		return time.Time{}, nil
 	}
 	t, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		s.log.Warn("WAYPOINT_FABLE_ESCALATE_UNTIL isn't an RFC 3339 time or off; the temporary Fable escalation is off", "value", raw, "err", err)
-		return time.Time{}
+		return time.Time{}, err
 	}
-	return t.UTC()
+	return t.UTC(), nil
 }
 
 // complexRound is why a babysit round on rung r counts as complex, or "". A
@@ -120,19 +145,27 @@ func refusedEscalation(x AuditAttempt) bool {
 	return x.Ran != "" && (x.Outcome == "spent" || x.Outcome == "busy" || x.Outcome == "model")
 }
 
-// fableGone are Claude Code's words for a model the plan can't use.
-var fableGone = lazyre.New(`(?i)issue with the selected model|may not exist|not have access|model[_ ]not[_ ]found|invalid model|unknown model`)
+// modelGone are an agent CLI's words for a model the plan can't use.
+var modelGone = lazyre.New(`(?i)issue with the selected model|may not exist|not have access|model[_ ]not[_ ]found|model\s+\S+\s+not found|invalid model|unknown model`)
 
 // fableRefused: the error of an escalated job is its agent's, and says Fable
 // couldn't be had: a limit, or the plan has no such model. A runner's own
 // failure (a push, a clone) isn't one, whatever it names.
 func fableRefused(msg string) bool {
-	return escalationRefused(msg, tempFableModel)
+	return escalationRefused(msg, claudeCLI, tempFableModel)
 }
 
-func escalationRefused(msg, model string) bool {
+// escalationRefused reports whether an escalated job's failure means the
+// target CLI/model couldn't be had: a usage/rate limit, a missing model from
+// the agent, or Antigravity's runner-side read-only guard rejecting a job
+// whose hooks aren't installed. A runner's own git/checkout failure isn't one,
+// whatever it names.
+func escalationRefused(msg, cli, model string) bool {
+	if cli == assessorCLI && strings.HasPrefix(msg, assessorCLI+" can't run a read-only job here:") {
+		return true
+	}
 	said, ok := agentSaid(msg)
-	return ok && (limitText(said) || (strings.Contains(said, model) && fableGone.MatchString(said)))
+	return ok && (limitText(said) || (strings.Contains(said, model) && modelGone.MatchString(said)))
 }
 
 // fableMissing: the error of an escalated job is its agent's, and says the
@@ -145,7 +178,7 @@ func fableMissing(msg string) bool {
 
 // fableUnavailable: what the agent said names Fable as a model it can't use.
 func fableUnavailable(said string) bool {
-	return strings.Contains(said, tempFableModel) && fableGone.MatchString(said)
+	return strings.Contains(said, tempFableModel) && modelGone.MatchString(said)
 }
 
 // agentSaid is the part of msg its agent's CLI wrote, and whether msg is an
@@ -174,6 +207,7 @@ type jobEscalation struct {
 	CLI     string `json:"cli"`
 	Model   string `json:"model"`
 	Complex string `json:"complex"`
+	Confine bool   `json:"confine"`
 	From    string `json:"escalated_from"`
 	Reason  string `json:"escalated_reason"`
 }
@@ -208,16 +242,58 @@ type claimedJob struct {
 	kind, cli, input, source string
 }
 
-// escalateClaim raises a claimed complex Claude job and returns the input and
-// CLI it runs with. During [tempNeonStart, tempFableStart) (before Saturday's
-// Claude weekly quota reset, WP-2500), it escalates to Antigravity Gemini 4
-// Neon when the claiming runner has Antigravity ready and no sibling Gemini
-// audit already ran on the round (falling back to Sonnet, never Fable).
-// Independent of WAYPOINT_FABLE_ESCALATE_UNTIL. During
-// [tempFableStart, s.fableUntil), it escalates to Fable (WP-2405).
+// escalationTarget describes one active temporary escalation window for complex
+// Claude runner jobs: either the pre-reset Antigravity Neon window (WP-2500) or
+// the post-reset Fable window (WP-2405). Both go through one claim-time
+// pipeline with independent runtime kill switches (WAYPOINT_NEON_ESCALATE_UNTIL
+// and WAYPOINT_FABLE_ESCALATE_UNTIL).
+type escalationTarget struct {
+	name        string    // "neon" or "fable" (for logs)
+	cli         string    // target CLI ("antigravity" or "claude")
+	model       string    // target model
+	effort      string    // target effort ("" keeps the job's own)
+	family      string    // sibling-audit dedup family ("gemini" or "fable")
+	until       time.Time // active window end (for logs)
+	dropConfine bool      // clear $.confine on JobAudit when switching to a non-confined CLI
+}
+
+// activeEscalation returns the temporary escalation window active at now, if
+// any. The pre-reset Neon window [tempNeonStart, s.neonUntil) takes precedence
+// when enabled; the Fable window [tempFableStart, s.fableUntil) applies once
+// tempFableStart is reached and Neon is inactive.
+func (s *Service) activeEscalation(now time.Time) (escalationTarget, bool) {
+	if !s.neonUntil.IsZero() && !now.Before(tempNeonStart) && now.Before(s.neonUntil) {
+		return escalationTarget{
+			name:        "neon",
+			cli:         assessorCLI,
+			model:       assessorModel,
+			effort:      assessorEffort,
+			family:      "gemini",
+			until:       s.neonUntil,
+			dropConfine: true,
+		}, true
+	}
+	if !s.fableUntil.IsZero() && !now.Before(tempFableStart) && now.Before(s.fableUntil) {
+		return escalationTarget{
+			name:   "fable",
+			cli:    claudeCLI,
+			model:  tempFableModel,
+			family: "fable",
+			until:  s.fableUntil,
+		}, true
+	}
+	return escalationTarget{}, false
+}
+
+// escalateClaim raises a claimed complex Claude job under the active temporary
+// escalation window (activeEscalation) and returns the input and CLI it runs
+// with. Cross-CLI targets require the claiming runner to have the target CLI
+// ready and leave non-audit confined jobs on Claude; both targets check recent
+// refusals and sibling-audit family deduplication before rewriting the job.
 func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claimedJob) (string, string, error) {
 	now := s.now()
-	if j.cli != "claude" || !slices.Contains(r.Features, FeatureEscalatedModel) {
+	target, ok := s.activeEscalation(now)
+	if !ok || j.cli != claudeCLI || !slices.Contains(r.Features, FeatureEscalatedModel) {
 		return j.input, j.cli, nil
 	}
 	var in jobEscalation
@@ -227,66 +303,58 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 	if f := modelFamily(in.Model); f != "sonnet" && f != "opus" {
 		return j.input, j.cli, nil
 	}
-
-	// Pre-reset window: escalate to Antigravity Gemini 4 Neon (never Fable).
-	if !now.Before(tempNeonStart) && now.Before(tempFableStart) {
-		if j.kind == JobReview {
-			// JobReview requires checkout confinement, which only claude/opencode support.
+	if target.cli != j.cli {
+		if target.dropConfine && j.kind != JobAudit && (j.kind == JobReview || in.Confine) {
+			// Non-audit confined jobs (such as JobReview) require checkout
+			// confinement, which only claude/opencode support.
 			return j.input, j.cli, nil
 		}
-		if !runnerCLIReady(r, assessorCLI) {
-			s.log.InfoContext(ctx, "temporary neon escalation skipped: runner lacks antigravity", "job", j.id, "runner", r.ID, "model", in.Model)
+		if !runnerCLIReady(r, target.cli) {
+			s.log.InfoContext(ctx, "temporary escalation skipped: runner lacks target cli", "target", target.name, "cli", target.cli, "job", j.id, "runner", r.ID, "model", in.Model)
 			return j.input, j.cli, nil
 		}
-		until, err := s.escalationRefusedUntil(ctx, t, r.Owner.ID, assessorCLI, assessorModel)
-		if err != nil {
-			return "", j.cli, err
-		}
-		if now.Before(until) {
-			s.log.InfoContext(ctx, "temporary neon escalation skipped: Neon refused a job", "job", j.id, "model", in.Model, "until", until)
-			return j.input, j.cli, nil
-		}
-		if j.source == auditSource {
-			taken, err := s.roundHasEscalatedOrFamily(ctx, t, j.sourceID, "gemini")
-			if err != nil || taken {
-				return j.input, j.cli, err
-			}
-		}
-		// Clear $.confine to match runner_jobs.go:204 (JobAudit sets Confine only for
-		// reviewCLIs; runner_drivers.go refuses Confine=true on antigravity).
-		var out string
-		if err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_remove(json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?), '$.confine') WHERE id = ? RETURNING input`,
-			assessorCLI, assessorCLI, assessorModel, assessorEffort, in.Model, in.Complex, j.id).Scan(&out); err != nil {
-			return "", j.cli, err
-		}
-		s.log.InfoContext(ctx, "temporary neon escalation", "job", j.id, "from", in.Model, "to", assessorModel, "reason", in.Complex, "until", tempFableStart)
-		return out, assessorCLI, nil
 	}
-
-	if s.fableUntil.IsZero() || now.Before(tempFableStart) || !now.Before(s.fableUntil) {
-		return j.input, j.cli, nil
-	}
-	until, err := s.fableRefusedUntil(ctx, t, r.Owner.ID)
+	until, err := s.escalationRefusedUntil(ctx, t, r.Owner.ID, target.cli, target.model)
 	if err != nil {
 		return "", j.cli, err
 	}
 	if now.Before(until) {
-		s.log.InfoContext(ctx, "temporary fable escalation skipped: Fable refused a job", "job", j.id, "model", in.Model, "until", until)
+		s.log.InfoContext(ctx, "temporary escalation skipped: target refused a job", "target", target.name, "job", j.id, "model", in.Model, "until", until)
 		return j.input, j.cli, nil
 	}
 	if j.source == auditSource {
-		taken, err := s.roundHasFable(ctx, t, j.sourceID)
+		taken, err := s.roundHasEscalatedOrFamily(ctx, t, j.sourceID, target.family)
 		if err != nil || taken {
 			return j.input, j.cli, err
 		}
 	}
-	var out string
-	if err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET input = json_set(input, '$.model', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
-		tempFableModel, in.Model, in.Complex, j.id).Scan(&out); err != nil {
+	out, err := s.applyEscalation(ctx, t, j, target, in)
+	if err != nil {
 		return "", j.cli, err
 	}
-	s.log.InfoContext(ctx, "temporary fable escalation", "job", j.id, "from", in.Model, "to", tempFableModel, "reason", in.Complex, "until", s.fableUntil)
-	return out, j.cli, nil
+	s.log.InfoContext(ctx, "temporary escalation", "target", target.name, "job", j.id, "from", in.Model, "to", target.model, "reason", in.Complex, "until", target.until)
+	return out, target.cli, nil
+}
+
+// applyEscalation persists the escalated CLI/model/markers on runner_jobs and
+// returns the updated input JSON.
+func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, target escalationTarget, in jobEscalation) (string, error) {
+	var out string
+	if target.cli != j.cli {
+		if target.dropConfine && j.kind == JobAudit {
+			// Clear $.confine to match runner_jobs.go:204 (JobAudit sets Confine
+			// only for reviewCLIs; runner_drivers.go refuses Confine=true on antigravity).
+			err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_remove(json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?), '$.confine') WHERE id = ? RETURNING input`,
+				target.cli, target.cli, target.model, target.effort, in.Model, in.Complex, j.id).Scan(&out)
+			return out, err
+		}
+		err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
+			target.cli, target.cli, target.model, target.effort, in.Model, in.Complex, j.id).Scan(&out)
+		return out, err
+	}
+	err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET input = json_set(input, '$.model', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
+		target.model, in.Model, in.Complex, j.id).Scan(&out)
+	return out, err
 }
 
 // roundHasFable: another audit of audit's review round runs on Fable, or ran.
@@ -353,7 +421,7 @@ func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owne
 		if err := rows.Scan(&at, &msg); err != nil {
 			return until, err
 		}
-		if !escalationRefused(msg, model) {
+		if !escalationRefused(msg, cli, model) {
 			continue
 		}
 		ended := msTime(at)
