@@ -182,6 +182,15 @@ type reqView struct {
 		Covers string `json:"covers"`
 	} `json:"rules"`
 	RuleRepo string `json:"rule_repo"`
+	Safety   *struct {
+		Verdict string   `json:"verdict"`
+		Flags   []string `json:"flags"`
+		Rules   []string `json:"rules"`
+		Reason  string   `json:"reason"`
+		Model   string   `json:"model"`
+		Error   string   `json:"error"`
+		Current bool     `json:"current"`
+	} `json:"safety"`
 }
 
 // followupPhrase says in a sentence when a decision reaches the agent.
@@ -229,6 +238,9 @@ func (r *reqView) text(diffs bool) string {
 	b.WriteString("\n")
 	if r.Body != "" {
 		b.WriteString("\n" + strings.TrimSpace(r.Body) + "\n")
+	}
+	if r.Safety != nil {
+		b.WriteString("\n" + r.safetyText())
 	}
 	for i, q := range r.Questions {
 		if len(r.Questions) > 1 || q.Question != r.Title {
@@ -324,6 +336,54 @@ func (r *reqView) text(diffs bool) string {
 		fmt.Fprintf(&b, "\nNot applied: %s\n", r.Error)
 	case "expired":
 		fmt.Fprintf(&b, "\nExpired: %s\n", r.Result.Reason)
+	}
+	return b.String()
+}
+
+// safetyText renders a concise advisory safety notice for terminal output.
+func (r *reqView) safetyText() string {
+	s := r.Safety
+	if s == nil {
+		return ""
+	}
+	var b strings.Builder
+	switch s.Verdict {
+	case "flagged":
+		reason := strings.TrimSpace(s.Reason)
+		if reason == "" && len(s.Rules) > 0 {
+			reason = strings.Join(s.Rules, "; ")
+		}
+		if reason == "" {
+			reason = "flagged"
+		}
+		fmt.Fprintf(&b, "Safety notice (advisory): %s", reason)
+		if len(s.Flags) > 0 {
+			fmt.Fprintf(&b, " [flags: %s]", strings.Join(s.Flags, ", "))
+		}
+		b.WriteString("\n")
+		var extra []string
+		for _, rule := range s.Rules {
+			if !strings.Contains(reason, rule) {
+				extra = append(extra, rule)
+			}
+		}
+		if len(extra) > 0 {
+			fmt.Fprintf(&b, "  rules: %s\n", strings.Join(extra, "; "))
+		}
+	case "clear":
+		if s.Model != "" {
+			fmt.Fprintf(&b, "Safety: clear (%s)\n", s.Model)
+		} else {
+			b.WriteString("Safety: clear (rules only)\n")
+		}
+	case "pending":
+		b.WriteString("Safety: pending (advisory — does not block)\n")
+	case "error":
+		if s.Error != "" {
+			fmt.Fprintf(&b, "Safety: unavailable (%s)\n", s.Error)
+		} else {
+			b.WriteString("Safety: unavailable\n")
+		}
 	}
 	return b.String()
 }
@@ -1071,7 +1131,11 @@ func requestLs(c *cli, args []string) error {
 			if r.Project != nil && len(refs) == 1 && refs[0] == "" {
 				where = "  [" + r.Project.Key + "]"
 			}
-			fmt.Fprintf(&b, "%-10s %-9s %-10s %s%s\n", r.Ref, r.State, r.Kind, strings.ReplaceAll(r.Title, "…?", "…"), where)
+			flag := ""
+			if r.Safety != nil && r.Safety.Verdict == "flagged" {
+				flag = "  [safety: flagged]"
+			}
+			fmt.Fprintf(&b, "%-10s %-9s %-10s %s%s%s\n", r.Ref, r.State, r.Kind, strings.ReplaceAll(r.Title, "…?", "…"), where, flag)
 		}
 		if *answered {
 			b.WriteString("\nwp request show CODE reads one (and counts as being told).\n")

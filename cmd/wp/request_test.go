@@ -1165,3 +1165,79 @@ func TestRequestChangeModes(t *testing.T) {
 		t.Errorf("partly unchanged: %d %s", code, out)
 	}
 }
+
+func TestRequestSafetyCLIOutput(t *testing.T) {
+	// Unit-test all four verdicts in (*reqView).text.
+	mk := func(verdict, reason, model, errMsg string, flags, rules []string) string {
+		r := reqView{
+			Ref:   "WP:R-9",
+			Kind:  "command",
+			Title: "Run cleanup",
+			State: "open",
+			Safety: &struct {
+				Verdict string   `json:"verdict"`
+				Flags   []string `json:"flags"`
+				Rules   []string `json:"rules"`
+				Reason  string   `json:"reason"`
+				Model   string   `json:"model"`
+				Error   string   `json:"error"`
+				Current bool     `json:"current"`
+			}{
+				Verdict: verdict,
+				Flags:   flags,
+				Rules:   rules,
+				Reason:  reason,
+				Model:   model,
+				Error:   errMsg,
+				Current: verdict != "pending",
+			},
+		}
+		return r.text(false)
+	}
+
+	flagged := mk("flagged", "Deletes /var/data as root", "opencode/big-pickle", "", []string{"system", "destructive"}, []string{"runs as root (`sudo rm -rf /var/data`)"})
+	if !strings.Contains(flagged, "Safety notice (advisory): Deletes /var/data as root [flags: system, destructive]") {
+		t.Errorf("flagged output:\n%s", flagged)
+	}
+	if !strings.Contains(flagged, "rules: runs as root") {
+		t.Errorf("flagged output missing extra rule:\n%s", flagged)
+	}
+
+	clearModel := mk("clear", "", "opencode/big-pickle", "", nil, nil)
+	if !strings.Contains(clearModel, "Safety: clear (opencode/big-pickle)") {
+		t.Errorf("clear (model) output:\n%s", clearModel)
+	}
+
+	clearRules := mk("clear", "", "", "", nil, nil)
+	if !strings.Contains(clearRules, "Safety: clear (rules only)") {
+		t.Errorf("clear (rules only) output:\n%s", clearRules)
+	}
+
+	pending := mk("pending", "", "", "", nil, nil)
+	if !strings.Contains(pending, "Safety: pending (advisory — does not block)") {
+		t.Errorf("pending output:\n%s", pending)
+	}
+
+	errOut := mk("error", "", "", "gateway timeout", nil, nil)
+	if !strings.Contains(errOut, "Safety: unavailable (gateway timeout)") {
+		t.Errorf("error output:\n%s", errOut)
+	}
+
+	// End-to-end check for wp request ls and wp request show on a flagged request.
+	s := newSessionEnv(t)
+	s.asAgent()
+	if out, code := s.run("request", "run", "sudo rm -rf /var/data"); code != 0 {
+		t.Fatalf("request run failed: %d %s", code, out)
+	}
+	s.svc.Wait()
+	s.asHuman()
+
+	lsOut, code := s.run("request", "ls")
+	if code != 0 || !strings.Contains(lsOut, "[safety: flagged]") {
+		t.Fatalf("request ls: code=%d out=\n%s", code, lsOut)
+	}
+	showOut, code := s.run("request", "show", "R-1")
+	if code != 0 || !strings.Contains(showOut, "Safety notice (advisory):") || !strings.Contains(showOut, "runs as root") {
+		t.Fatalf("request show: code=%d out=\n%s", code, showOut)
+	}
+}

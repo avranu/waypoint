@@ -25,6 +25,7 @@ func (s *Server) requestRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/requests/{ref}/withdraw", a(s.withdrawRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/watch", a(s.watchRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/cells/{n}/run", a(s.runRequestCell))
+	mux.HandleFunc("POST /api/v1/requests/{ref}/safety/rescreen", a(s.rescreenRequestSafety))
 }
 
 func (s *Server) waitingOnYou(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -160,6 +161,10 @@ func (s *Server) runRequestCell(w http.ResponseWriter, r *http.Request) (any, er
 		return nil, err
 	}
 	return s.svc.RunCell(r.Context(), actorFrom(r), r.PathValue("ref"), n, in.Command)
+}
+
+func (s *Server) rescreenRequestSafety(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.RescreenRequestSafety(r.Context(), actorFrom(r), r.PathValue("ref"))
 }
 
 // requestLine is a request on one line, for lists.

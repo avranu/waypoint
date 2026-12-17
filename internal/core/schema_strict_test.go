@@ -22,7 +22,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 	loadAlignmentSchemas()
 	return map[string]map[string]any{
 		"estimate": estimateSchema, "breakdown": breakdownSchema, "title": titleSchema,
-		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema,
+		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema, "request_safety": requestSafetySchema,
 		"review": reviewSchema, "verify_new": verifyNewSchema, "verify": verifySchema,
 		"reply": replySchema, "review_count": reviewCountSchema, "goal_suggest": goalSuggestSchema,
 		"automation_text": textSchema, "audit": audit,

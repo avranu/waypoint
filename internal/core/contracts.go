@@ -36,6 +36,7 @@ const (
 	// Requests (WP-D16). Data: request (id), code (R-12), kind, state, session.
 	EvRequestCreated = "request.created"
 	EvRequestUpdated = "request.updated"
+	EvRequestSafety  = "request.safety"
 	// A person picked an allow rule from a refused call (WP-232, WP-233).
 	// Data: refusal (id), rule, repo, session.
 	EvRefusalAllowed = "refusal.allowed"

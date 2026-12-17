@@ -262,6 +262,7 @@ type Request struct {
 	Error        string         `json:"error,omitempty"`
 	CanDecide    bool           `json:"can_decide"`
 	Runner       *RequestRunner `json:"runner,omitempty"`
+	Safety       *RequestSafety `json:"safety,omitempty"`
 	CreatedAt    time.Time      `json:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at"`
 	URL          string         `json:"url"`
@@ -734,7 +735,10 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 			}
 		}
 	}
-	return s.fillWatches(ctx, ids, byID)
+	if err := s.fillWatches(ctx, ids, byID); err != nil {
+		return err
+	}
+	return s.fillRequestSafety(ctx, list)
 }
 
 // canDecide: a person (never an agent) may decide a request when it is
