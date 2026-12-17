@@ -342,13 +342,20 @@ func (s *Service) UpdatePeriodicReviewConfig(ctx context.Context, actor *Actor, 
 		}
 	}
 
-	if norm.AllowServerWideAutoFile && (!actor.IsAdmin() || actor.IsAgent()) {
+	if !actor.IsAdmin() || actor.IsAgent() {
 		cur, _, _, _, loadErr := s.loadPeriodicReviewConfig(ctx, p.ID)
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if !cur.AllowServerWideAutoFile {
+		if norm.AllowServerWideAutoFile && !cur.AllowServerWideAutoFile {
 			return nil, fmt.Errorf("only an instance admin, not an agent, can let reviews that read server-wide telemetry file items in the project: %w", ErrForbidden)
+		}
+		// Only a human instance admin may toggle AllowServerWideAutoFile; a
+		// non-admin owner or agent saving other settings (or omitting the
+		// omitempty field) preserves the admin's setting rather than silently
+		// wiping it.
+		if !norm.AllowServerWideAutoFile && cur.AllowServerWideAutoFile {
+			norm.AllowServerWideAutoFile = true
 		}
 	}
 

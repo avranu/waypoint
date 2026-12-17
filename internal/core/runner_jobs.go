@@ -294,6 +294,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			return n, "", nil, invalid("the commit message can be at most 4 KB")
 		}
 		n.cli, v = in.CLI, in
+		if in.Unreported {
+			n.feature = FeatureUnreported
+		}
 		if patch {
 			n.cli = ""
 		}

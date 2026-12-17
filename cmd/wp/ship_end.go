@@ -525,7 +525,7 @@ func (c *cli) forgetStopSent(session string) {
 // context for the agent, and an unreachable server leaves the turn to go on
 // as before. Neither: the turn goes on.
 func (c *cli) shipStop(in hookEventInput, bg string) (stop []byte, context string) {
-	if in.AgentID != "" || c.server() == "" || c.token() == "" {
+	if os.Getenv(runnerUnreportedEnv) != "" || in.AgentID != "" || c.server() == "" || c.token() == "" {
 		return nil, ""
 	}
 	end := c.takeShipEnd(in.SessionID, bg)

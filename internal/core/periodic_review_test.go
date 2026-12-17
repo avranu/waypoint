@@ -614,7 +614,7 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		// Register a runner that supports both antigravity and claude + FeatureConfine.
 		agBox := ae.runner(ae.admin, "ag-box", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "antigravity"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
 		})
 
 		cfg := periodicreview.DefaultConfig()
@@ -1362,7 +1362,7 @@ func TestPeriodicReviewFailClosedVerificationAndUnparseableOutput(t *testing.T) 
 		// Runner supports antigravity (primary) only; does NOT support claude (verifier), and s.LLM is nil.
 		agOnly := ae.runner(ae.admin, "ag-only", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "antigravity"}}
-			r.Features = []string{FeatureConfine}
+			r.Features = []string{FeatureConfine, FeatureUnreported}
 		})
 		// Take default claude runner offline and disable LLM gateway so verifier cannot dispatch.
 		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = 0 WHERE id = ?`, ae.box.ID); err != nil {
@@ -1477,7 +1477,7 @@ func TestPeriodicReviewFallbackModelOnFailure(t *testing.T) {
 	// Register a runner supporting both antigravity and claude.
 	agBox := ae.runner(ae.admin, "dual-box", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "antigravity"}, {Name: "claude"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
 	})
 
 	cfg := periodicreview.DefaultConfig()
@@ -1818,9 +1818,22 @@ func TestPeriodicReviewServerWideAutoFileIsAnAdminsChoice(t *testing.T) {
 	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
 		t.Fatal(err)
 	}
-	// Once an admin chose it, an owner's other changes keep it.
+	// Once an admin chose it, an owner's or agent's save (even omitting the
+	// omitempty flag) preserves it rather than silently turning it off (audit 4908.3).
 	if v, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, owner, ae.p.Key, cfg); err != nil || !v.Config.AllowServerWideAutoFile {
 		t.Fatalf("owner's later save: %+v err %v", v, err)
+	}
+	omitted := periodicreview.DefaultConfig()
+	omitted.Enabled = false
+	omitted.AllowServerWideAutoFile = false
+	for who, a := range map[string]*Actor{"a project owner": owner, "an admin's agent": {User: ae.admin.User, Agent: "anthropic/claude-opus-5-5"}} {
+		if v, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, a, ae.p.Key, omitted); err != nil || !v.Config.AllowServerWideAutoFile {
+			t.Errorf("%s omitting the flag wiped AllowServerWideAutoFile: %+v err %v", who, v, err)
+		}
+	}
+	// A human instance admin can still turn it off explicitly.
+	if v, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, omitted); err != nil || v.Config.AllowServerWideAutoFile {
+		t.Fatalf("admin turning it off: %+v err %v", v, err)
 	}
 
 	ae = serverWideReview(t, func(c *periodicreview.Config) { c.AllowServerWideAutoFile = true })
@@ -1831,6 +1844,9 @@ func TestPeriodicReviewServerWideAutoFileIsAnAdminsChoice(t *testing.T) {
 	reviewer, err := ae.s.TokenActor(ae.ctx, claim.Token)
 	if err != nil || reviewer.ReadOnly {
 		t.Fatalf("allowed reviewer's token: actor %+v err %v", reviewer, err)
+	}
+	if reviewer.Need(PermSessionsReport) == nil {
+		t.Fatal("server-wide reviewer token must not carry PermSessionsReport even when AllowServerWideAutoFile is on")
 	}
 	ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Filed by the reviewer"})
 	if !agentJobOf(t, claim).Unreported {
@@ -1844,8 +1860,68 @@ func TestPeriodicReviewServerWideAutoFileIsAnAdminsChoice(t *testing.T) {
 	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceWeekly); err != nil {
 		t.Fatal(err)
 	}
-	if in := agentJobOf(t, ae.take()); in.TokenReadOnly || in.Unreported {
+	sharedClaim := ae.take()
+	if in := agentJobOf(t, sharedClaim); in.TokenReadOnly || in.Unreported {
 		t.Errorf("shared project's job: token read-only %v, unreported %v", in.TokenReadOnly, in.Unreported)
+	}
+	if sharedReviewer, err := ae.s.TokenActor(ae.ctx, sharedClaim.Token); err != nil || sharedReviewer.Need(PermSessionsReport) != nil {
+		t.Errorf("shared project reviewer token should allow PermSessionsReport: actor %+v err %v", sharedReviewer, err)
+	}
+}
+
+// An older runner without FeatureUnreported cannot take a server-wide periodic
+// review job (neither primary JobAgent nor verifier JobReview), so server-wide
+// session privacy never depends on an unchecked runner capability (audit 4908.1).
+func TestPeriodicReviewServerWideRequiresUnreportedRunnerFeature(t *testing.T) {
+	ae := serverWideReview(t, nil)
+	ae.s.LLM = nil // force runner-only path so lacking FeatureUnreported fails instead of queueing for gateway
+	// Downgrade the runner to an older build that lacks FeatureUnreported.
+	ae.exec(`UPDATE runners SET features = '["confine","audit"]' WHERE id = ?`, ae.box.ID)
+
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != periodicreview.StatusFailed || run.RunnerJobID != nil {
+		t.Fatalf("expected server-wide run not to dispatch to runner lacking FeatureUnreported, got status=%q job=%v", run.Status, run.RunnerJobID)
+	}
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Fatalf("older runner should not claim any job, got %+v", w.Job)
+	}
+
+	// Even when a newer runner exists so the unreported JobAgent or JobReview
+	// can be queued, the older runner without FeatureUnreported cannot claim
+	// it, while the newer runner with FeatureUnreported can.
+	for _, kind := range []string{JobAgent, JobReview} {
+		perm := AgentEditRun
+		if kind == JobReview {
+			perm = AgentRead
+		}
+		newer := ae.runner(ae.admin, "newer-"+kind, func(r *RunnerRegistration) {
+			r.AllowedDirs = []string{"/work"}
+			r.CLIs = []RunnerCLI{{Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		})
+		inBytes, err := marshalPeriodicAgentJob(periodicreview.ModelChoice{CLI: "claude", Model: "sonnet"}, "Review", "https://git.example.com/me/app.git", periodicreview.ReviewReportSchema, perm, kind == JobAgent, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.EnqueueRunnerJob(ae.ctx, SystemActor(), RunnerJobInput{
+			Kind:      kind,
+			OwnerID:   ae.admin.ID(),
+			ProjectID: ae.p.ID,
+			Source:    periodicReviewSource,
+			SourceID:  run.ID,
+			Input:     inBytes,
+		}); err != nil {
+			t.Fatalf("enqueue %s: %v", kind, err)
+		}
+		if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+			t.Fatalf("older runner without FeatureUnreported claimed unreported %s job %d", kind, w.Job.ID)
+		}
+		if w := ae.rpoll(ae.admin, newer); w.Job == nil || w.Job.Kind != kind {
+			t.Fatalf("newer runner with FeatureUnreported did not claim unreported %s job: %+v", kind, w.Job)
+		}
 	}
 }
 

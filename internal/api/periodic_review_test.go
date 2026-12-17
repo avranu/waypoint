@@ -52,7 +52,7 @@ func setupPeriodicReviewEnv(t *testing.T) (*client, *core.Service, *core.User, s
 	}
 	if _, err := svc.RegisterRunner(ctx, robinActor, core.RunnerRegistration{
 		Name: "review-box", Hostname: "review-box", OS: "linux", Arch: "amd64", Version: "test",
-		Features: []string{core.FeatureAutopilot},
+		Features: []string{core.FeatureAutopilot, core.FeatureUnreported},
 		CLIs:     []core.RunnerCLI{{Name: "antigravity"}, {Name: "claude"}},
 	}); err != nil {
 		t.Fatalf("register runner: %v", err)
