@@ -2021,3 +2021,60 @@ func TestLineCandRerunRunnerFaultDoesNotFileFlake(t *testing.T) {
 		t.Errorf("runner fault was filed as a flaky test: %v", bugs)
 	}
 }
+
+// Audit #4967.4: a cancelled check on a merge-line candidate must not fall back
+// to poll.check and file a false flake bug when the rerun passes.
+func TestLineCandRerunCancelledCheckDoesNotFileFlake(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	h7 := "7 " + head7s
+	sha := se.shas[0]
+	se.sg.setChecks(sha, CommitCheck{
+		Name:        "ci / backend (push)",
+		State:       CheckFailed,
+		ID:          500,
+		Description: "Has been cancelled",
+		URL:         "https://forge/me/app/actions/runs/" + sha + "/jobs/0",
+	})
+	se.line()
+	if sts := se.stacks(); sts[0].RerunAt == 0 {
+		t.Fatalf("expected candRerun to run: %+v", sts[0])
+	}
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+	if bugs := se.flakeBugs(); len(bugs) != 0 {
+		t.Errorf("cancelled check was filed as a flaky test: %v", bugs)
+	}
+}
+
+// Audit #4967.5: after an earlier head (#7) merges cleanly onto main in [#7, #8],
+// an unrelated commit pushed onto main afterward must record base_moved, not
+// front_merged_outside.
+func TestLineBaseMovedAfterCleanEarlierHeadMerge(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	if len(se.made) != 2 {
+		t.Fatalf("candidates made: %v", se.madeHeads())
+	}
+	// #7 merges cleanly onto tip-1 as merge7 (parents ["tip-1", head7s]),
+	// then an unrelated commit is pushed on top of merge7.
+	se.sg.sm.Lock()
+	se.sg.parents["merge7"] = []string{"tip-1", head7s}
+	se.sg.parents["unrelated-after-7"] = []string{"merge7"}
+	se.sg.baseTip = "unrelated-after-7"
+	se.sg.sm.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+		t.Fatal(err)
+	}
+	se.line()
+	sts := se.stacks()
+	if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+		t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endBaseMoved)
+	}
+}

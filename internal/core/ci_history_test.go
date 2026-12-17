@@ -457,3 +457,151 @@ func TestCIHistoryHealthRates(t *testing.T) {
 			st.MainLandings, st.Reverts, st.MainRepairs, st.RevertRepair, st.RevertRepairRate)
 	}
 }
+
+// Audit #4967 regressions for CIHistory health rates:
+// - 4967.1: cancelled PR run whose ci_heads settled to failed must not leak into FirstAttemptTotal
+// - 4967.2: schedule/workflow_dispatch runs on main must not skew MainGreenRate, MainRepairs, or MainLandings
+// - 4967.3: empty pull_requests.merge_sha must not double-count reverts, revert-repairs, or MainLandings
+// - 4967.6: fail-fast cancelled job with step_failed=1 must disqualify first-attempt pass
+func TestCIHistoryHealthRatesAudit4967(t *testing.T) {
+	t.Run("cancelled run does not leak via settledHeads (4967.1)", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		a, _, _ := newAPIFake(t, "forgejo")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		t0 := now.Add(-5 * time.Hour).UnixMilli()
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 1, 'ci.yml', 'pull_request', 'refs/pull/1/merge', 's1', 'PR 1', '', 'cancelled', ?)`, f.ID, t0)
+		exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns)
+			VALUES (?, 'acme/app', 's1', 'failed', ?, ?, 0)`, f.ID, t0, t0)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 0 || h.Now.FirstAttemptPassed != 0 || h.Now.FirstAttemptRate != nil {
+			t.Errorf("cancelled run leaked into FirstAttempt: %d/%d rate=%v, want 0/0 nil", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal, h.Now.FirstAttemptRate)
+		}
+	})
+
+	t.Run("schedule and dispatch runs excluded from main metrics (4967.2)", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		a, _, _ := newAPIFake(t, "forgejo")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'P1', '', 'success', ?),
+			(?, 'acme/app', 2, 'ci.yml', 'schedule', 'main', 'sha1', 'Nightly', '', 'failure', ?),
+			(?, 'acme/app', 3, 'ci.yml', 'workflow_dispatch', 'main', 'sha1', 'Manual', '', 'failure', ?),
+			(?, 'acme/app', 4, 'ci.yml', 'push', 'main', 'sha2', 'P2', '', 'success', ?)`,
+			f.ID, ts(6), f.ID, ts(5), f.ID, ts(4), f.ID, ts(3))
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.MainRuns != 2 || h.Now.MainRunsPassed != 2 || h.Now.MainRepairs != 0 || h.Now.MainLandings != 2 {
+			t.Errorf("schedule/dispatch polluted main metrics: main=%d/%d repairs=%d landings=%d, want 2/2 0 2",
+				h.Now.MainRunsPassed, h.Now.MainRuns, h.Now.MainRepairs, h.Now.MainLandings)
+		}
+	})
+
+	t.Run("empty merge_sha does not double-count reverts or landings (4967.3)", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		a, _, _ := newAPIFake(t, "forgejo")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		// PR #10 has merge_sha='sha1', PR #13 (revert) has empty merge_sha='', PR #14 (normal, custom subject) has empty merge_sha=''.
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, merge_sha, state, created_at, updated_at, opened_at, merged_at) VALUES
+			(?, 'acme/app', 10, 'u10', 'Add feature', 'main', 'sha1', 'merged', 0, 0, ?, ?),
+			(?, 'acme/app', 13, 'u13', 'Revert "Add feature"', 'main', '', 'merged', 0, 0, ?, ?),
+			(?, 'acme/app', 14, 'u14', 'Cleanup', 'main', '', 'merged', 0, 0, ?, ?)`,
+			f.ID, ts(9), ts(8), f.ID, ts(7), ts(6), f.ID, ts(5), ts(4))
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'Add feature (#10)', '', 'failure', ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha4', 'Merge pull request ''Revert "Add feature"'' (#13) from me/rev', '', 'success', ?),
+			(?, 'acme/app', 3, 'ci.yml', 'push', 'main', 'sha5', 'Cleanup commit without pr number', '', 'success', ?)`,
+			f.ID, ts(8), f.ID, ts(6), f.ID, ts(4))
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.Reverts != 1 || h.Now.MainRepairs != 1 || h.Now.RevertRepair != 1 || h.Now.MainLandings != 3 {
+			t.Errorf("empty merge_sha double-counted: reverts=%d repairs=%d union=%d landings=%d, want 1/1/1/3",
+				h.Now.Reverts, h.Now.MainRepairs, h.Now.RevertRepair, h.Now.MainLandings)
+		}
+	})
+
+	t.Run("fail-fast cancelled job with step_failed=1 disqualifies first-attempt pass (4967.6)", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		a, _, _ := newAPIFake(t, "forgejo")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		t0 := now.Add(-5 * time.Hour).UnixMilli()
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 20, 'ci.yml', 'pull_request', 'refs/pull/20/merge', 's20', 'PR 20', '', 'success', ?)`, f.ID, t0)
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed) VALUES
+			(?, 'acme/app', 1, 20, 'ci.yml', 'backend', 'pull_request', 'refs/pull/20/merge', 's20', '', 'cancelled', ?, ?, 1),
+			(?, 'acme/app', 2, 20, 'ci.yml', 'backend', 'pull_request', 'refs/pull/20/merge', 's20', '', 'success', ?, ?, NULL)`,
+			f.ID, t0, t0+60000, f.ID, t0+120000, t0+180000)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 0 {
+			t.Errorf("fail-fast rerun counted as first-attempt pass: %d/%d, want 0/1", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+	})
+}

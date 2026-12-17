@@ -1176,7 +1176,10 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 		return "", "", false
 	}
 	if st.Merged < 0 {
-		for _, h := range st.Heads {
+		// Skip any prefix of st.Heads that already merged cleanly onto
+		// st.BaseSHA before an unrelated commit moved the base (Audit #4967.5).
+		start := s.candCleanPrefix(ctx, ls.f, st, ls.tip)
+		for _, h := range st.Heads[start:] {
 			if state, _, ok := lookupPR(h.PRID); ok && state == "merged" {
 				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", h.Number)
 			}
@@ -1208,6 +1211,34 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 		return endHeadMoved, fmt.Sprintf("#%d's head moved", ownMoved.Number)
 	}
 	return reason, why
+}
+
+// candCleanPrefix walks first-parent ancestors of tip (bounded) to find the
+// largest prefix of st.Heads that merged cleanly onto st.BaseSHA before an
+// unrelated commit moved the base past that chain.
+func (s *Service) candCleanPrefix(ctx context.Context, f *Forge, st *queueStack, tip string) int {
+	if tip == "" || len(st.Heads) == 0 {
+		return 0
+	}
+	cur := tip
+	limit := len(st.Heads) + 20
+	for step := 0; step < limit; step++ {
+		ps, err := s.stackParents(ctx, f, st.Repo, cur)
+		if err != nil || len(ps) == 0 {
+			return 0
+		}
+		parent := ps[0]
+		if sameSHA(parent, st.BaseSHA) {
+			return 0
+		}
+		for m := len(st.Heads); m >= 1; m-- {
+			if ok, err := s.stackChainN(ctx, f, st, parent, m); err == nil && ok {
+				return m
+			}
+		}
+		cur = parent
+	}
+	return 0
 }
 
 // candStart makes a candidate for heads (the line's first places): a branch

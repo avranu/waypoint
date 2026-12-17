@@ -471,44 +471,58 @@ func appendFlakeChecks(b *strings.Builder, checks []flakeCheck) {
 }
 
 // candFlakeChecks reads a merge-line candidate's failed checks and their logs
-// before candRerun replaces them on the forge. Derived aggregate failures and
-// runner faults are excluded so only test/check flakes are recorded (WP-2520).
+// before candRerun replaces them on the forge. Cancelled checks, derived
+// aggregate failures, and runner faults are excluded so only test/check flakes
+// are recorded (WP-2520).
 func (s *Service) candFlakeChecks(ctx context.Context, f *Forge, st *queueStack, poll candPoll) []flakeCheck {
 	var failed []CommitCheck
+	hadFiltered := false
 	if cl, ok := s.Forges.(ForgeChecks); ok && st.CommitSHA != "" {
 		if all, err := cl.CommitChecks(ctx, f, st.Repo, st.CommitSHA); err == nil {
 			for _, c := range dropSuperseded(all) {
-				if !ownCheck(c.Name) && c.State == CheckFailed && !cancelledCheck(c.Description) {
-					failed = append(failed, c)
+				if ownCheck(c.Name) || c.State != CheckFailed {
+					continue
 				}
+				if cancelledCheck(c.Description) {
+					hadFiltered = true
+					continue
+				}
+				failed = append(failed, c)
 			}
 		}
 	}
 	slices.SortFunc(failed, func(a, b CommitCheck) int { return strings.Compare(a.Name, b.Name) })
 	jl, hasLogs := s.Forges.(ForgeJobLogs)
-	var out []flakeCheck
-	hadLogFiltered := false
-	for _, c := range failed {
+	buildCheck := func(c CommitCheck) (flakeCheck, bool) {
 		fc := flakeCheck{Name: c.Name, URL: c.URL}
 		if hasLogs {
 			if log, err := jl.JobLog(ctx, f, st.Repo, st.CommitSHA, c); err == nil && log != "" {
 				if derivedFailure(log) {
-					hadLogFiltered = true
-					continue
+					return flakeCheck{}, false
 				}
 				lines := cleanLog(log)
 				if findRunnerFault(lines) != nil {
-					hadLogFiltered = true
-					continue
+					return flakeCheck{}, false
 				}
 				fc.Tests = failingTests(lines)
 				fc.Excerpt = strings.ToValidUTF8(excerptKeepLines(failingExcerpt(log, 60).Text, flakeExcerptMax), "")
 			}
 		}
+		return fc, true
+	}
+	var out []flakeCheck
+	for _, c := range failed {
+		fc, ok := buildCheck(c)
+		if !ok {
+			hadFiltered = true
+			continue
+		}
 		out = append(out, fc)
 	}
-	if len(out) == 0 && !hadLogFiltered && poll.check.Name != "" && !ownCheck(poll.check.Name) {
-		out = append(out, flakeCheck{Name: poll.check.Name, URL: poll.check.URL})
+	if len(out) == 0 && !hadFiltered && poll.check.Name != "" && !ownCheck(poll.check.Name) && !cancelledCheck(poll.check.Description) {
+		if fc, ok := buildCheck(poll.check); ok {
+			out = append(out, fc)
+		}
 	}
 	return out
 }
