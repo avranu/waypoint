@@ -48,11 +48,16 @@ func limitedVerifyEnv(t *testing.T) (*bsEnv, int64) {
 	return be, be.auditID()
 }
 
-// endVerify ends audit id in status now and returns when.
+// endVerify ends audit id in status now and returns when; a failed one failed
+// on an ordinary error (endVerifyWith ends it on others).
 func (be *bsEnv) endVerify(id int64, status string) time.Time {
 	at := be.clockNow()
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, id))
 	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, status, at.UnixMilli(), id))
+	if status == AuditFailed {
+		// As settleAuditMode records it: the model that ran failed by itself.
+		be.exec(fmt.Sprintf(`UPDATE code_audits SET attempts = '[{"model":"gateway/audit","round":0,"outcome":"error"}]' WHERE id = %d`, id))
+	}
 	return at
 }
 
@@ -84,7 +89,8 @@ func TestLimitedVerifyingAuditRetriesLaterNotAtOnce(t *testing.T) {
 	}
 }
 
-func TestLimitedVerifyingAuditStopsAfterCapAndAsksAPerson(t *testing.T) {
+// After the cap a person is asked, and the retries go on (WP-2457).
+func TestLimitedVerifyingAuditAsksAPersonAfterCapAndKeepsTrying(t *testing.T) {
 	be, id := limitedVerifyEnv(t)
 	at := be.endVerify(id, AuditLimited)
 	for n := 1; n <= testLimitedCap; n++ {
@@ -95,10 +101,10 @@ func TestLimitedVerifyingAuditStopsAfterCapAndAsksAPerson(t *testing.T) {
 		}
 		at = be.endVerify(be.auditID(), AuditLimited)
 	}
-	be.setClock(at.Add(10 * testLimitedAfter))
+	be.setClock(at.Add(testLimitedAfter - time.Millisecond))
 	be.step()
 	if got := be.audits(); len(got) != 2+testLimitedCap {
-		t.Fatalf("started more than %d limited retries: %v", testLimitedCap, got)
+		t.Fatalf("retried within %s: %v", testLimitedAfter, got)
 	}
 	reasons := be.reasons(7)
 	if !strings.Contains(reasons, fmt.Sprintf("ran out of model quota after %d retries", testLimitedCap)) || !strings.Contains(reasons, "wp audit rerun") {
@@ -106,6 +112,11 @@ func TestLimitedVerifyingAuditStopsAfterCapAndAsksAPerson(t *testing.T) {
 	}
 	if b := be.babysit(); b.State != BabysitNeedsPerson {
 		t.Fatalf("after the cap babysit = %s %q, want needs_person", b.State, b.Wait)
+	}
+	be.setClock(at.Add(testLimitedAfter))
+	be.step()
+	if got := be.audits(); len(got) != 2+testLimitedCap+1 {
+		t.Fatalf("no retry %s after the cap: %v", testLimitedAfter, got)
 	}
 }
 
