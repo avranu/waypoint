@@ -72,11 +72,22 @@ func (be *bsEnv) heldRequests() int {
 	return n
 }
 
-// heldSays is the check's answer.
-func heldSays(decision string, weakens, inScope, verified bool, reason string) string {
+// heldSaysPolicy is the check's answer with an explicit policy_category.
+func heldSaysPolicy(decision string, weakens, inScope, verified bool, policyCategory, reason string) string {
 	raw, _ := json.Marshal(map[string]any{"decision": decision, "weakens": weakens, "in_scope": inScope, "claims_verified": verified,
-		"reason": reason, "ci_task_title": "", "ci_task_summary": ""})
+		"policy_category": policyCategory, "reason": reason, "ci_task_title": "", "ci_task_summary": ""})
 	return string(raw)
+}
+
+// heldSays is the check's answer. For heldEscalate it defaults to an
+// allowlisted policy category; tests covering uncategorized or invalid
+// escalations call heldSaysPolicy directly.
+func heldSays(decision string, weakens, inScope, verified bool, reason string) string {
+	cat := ""
+	if decision == heldEscalate {
+		cat = heldPolicyRemoveRequiredCheck
+	}
+	return heldSaysPolicy(decision, weakens, inScope, verified, cat, reason)
 }
 
 // heldEscalates is a checked policy call: the one verdict a person is asked.
@@ -535,5 +546,112 @@ func TestHeldApprovalStopsRoundsOnOwnPush(t *testing.T) {
 	}
 	if got := be.request(h.Request); got.State != RequestOpen {
 		t.Fatalf("approval request closed: state=%s note=%q", got.State, got.Note)
+	}
+}
+
+// WP-2518 (WP-ADR169, WP-ADR175): escalate_policy only asks a person when
+// claims_verified is true AND policy_category is in the strict allowlist.
+// Uncategorized or technical escalations downgrade to reject and feed back
+// into the next babysit round without filing a human request.
+func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
+	t.Run("settle allowlist", func(t *testing.T) {
+		for _, cat := range heldPolicyCategories {
+			v := (heldAnswer{
+				Decision:       heldEscalate,
+				Weakens:        true,
+				InScope:        true,
+				ClaimsVerified: true,
+				PolicyCategory: cat,
+				Reason:         "policy change",
+			}).settle("m")
+			if v.decision != heldEscalate {
+				t.Errorf("valid category %q settled %q, want %q", cat, v.decision, heldEscalate)
+			}
+			unverified := (heldAnswer{
+				Decision:       heldEscalate,
+				Weakens:        true,
+				InScope:        true,
+				ClaimsVerified: false,
+				PolicyCategory: cat,
+				Reason:         "unverified policy change",
+			}).settle("m")
+			if unverified.decision != heldReject {
+				t.Errorf("unverified valid category %q settled %q, want %q", cat, unverified.decision, heldReject)
+			}
+		}
+		for _, tc := range []struct {
+			name    string
+			cat     string
+			weakens bool
+			wantWhy string
+		}{
+			{name: "empty", cat: "", weakens: true, wantWhy: "without a policy category"},
+			{name: "whitespace", cat: "   ", weakens: false, wantWhy: "without a policy category"},
+			{name: "technical", cat: "technical", weakens: false, wantWhy: "non-policy category"},
+			{name: "ci_timeout", cat: "ci_timeout", weakens: true, wantWhy: "non-policy category"},
+			{name: "uppercase", cat: "REMOVE_REQUIRED_CHECK", weakens: true, wantWhy: "non-policy category"},
+		} {
+			v := (heldAnswer{
+				Decision:       heldEscalate,
+				Weakens:        tc.weakens,
+				InScope:        true,
+				ClaimsVerified: true,
+				PolicyCategory: tc.cat,
+				Reason:         "needs someone to check the build script",
+			}).settle("m")
+			if v.decision != heldReject {
+				t.Errorf("%s (%q): settled %q, want %q", tc.name, tc.cat, v.decision, heldReject)
+			}
+			if !strings.Contains(v.why, tc.wantWhy) || !strings.Contains(v.why, "needs someone to check the build script") {
+				t.Errorf("%s (%q): unexpected reject reason %q", tc.name, tc.cat, v.why)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		cat     string
+		wantWhy string
+	}{
+		{name: "uncategorized escalate_policy rejected back to round", cat: "", wantWhy: "without a policy category"},
+		{name: "technical escalate_policy rejected back to round", cat: "technical_verification", wantWhy: "non-policy category"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be, pr, job := protHeldEnv(t)
+			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSaysPolicy(
+				heldEscalate, false, true, true, tc.cat, "Please confirm whether the test shard flag is safe.",
+			)
+			be.finishHeld(job, protHeldCI, false)
+			h := be.heldOf()
+			if h == nil || h.State != heldDeclined {
+				t.Fatalf("held %+v, want declined", h)
+			}
+			if !strings.Contains(h.Why, tc.wantWhy) || !strings.Contains(h.Why, "test shard flag is safe") {
+				t.Errorf("why = %q, want %q and verifier reason", h.Why, tc.wantWhy)
+			}
+			if be.heldRequests() != 0 || len(be.heldJobs()) != 0 {
+				t.Fatalf("requests=%d jobs=%v, want none", be.heldRequests(), be.heldJobs())
+			}
+			b := be.babysit()
+			next := &BabysitRound{N: len(b.Rounds) + 1}
+			prompt := babysitPrompt(pr, b, next, &PRTodo{}, nil)
+			if !strings.Contains(prompt, "were not pushed, and why") || !strings.Contains(prompt, h.Why) {
+				t.Errorf("next round prompt missing rejection feedback:\n%s", prompt)
+			}
+		})
+	}
+
+	for _, cat := range heldPolicyCategories {
+		t.Run("valid policy category escalates/"+cat, func(t *testing.T) {
+			be, _, job := protHeldEnv(t)
+			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSaysPolicy(
+				heldEscalate, true, true, true, cat, "Verified "+cat+" policy change.",
+			)
+			be.finishHeld(job, protHeldCI, false)
+			h := be.heldOf()
+			if h == nil || h.State != heldAsked || be.heldRequests() != 1 || len(be.heldJobs()) != 0 {
+				t.Fatalf("category %q: held=%+v requests=%d jobs=%v", cat, h, be.heldRequests(), be.heldJobs())
+			}
+		})
 	}
 }
