@@ -76,6 +76,7 @@ func mutateWithInterpreter(t *testing.T, repo, rel, appendText string) {
 
 func TestProtectedDiffBackstopInterpreterWrites(t *testing.T) {
 	t.Setenv("WP_GUARD", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
 	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
 	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
 	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
@@ -226,6 +227,8 @@ func TestProtectedDiffBackstopEdgeCases(t *testing.T) {
 
 	// Clean repo + ordinary non-protected edit -> silent and fast.
 	mutateWithInterpreter(t, repo, "main.go", "// harmless change\n")
+	// Warm up once, then measure steady-state pathspec-scoped check latency.
+	_ = protectedDiffCheck(repo)
 	start := time.Now()
 	if out := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
 		"session_id":      "s1",
@@ -235,7 +238,7 @@ func TestProtectedDiffBackstopEdgeCases(t *testing.T) {
 	}, false); out != "" {
 		t.Fatalf("ordinary edit triggered protected-diff: %s", out)
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
 		t.Errorf("protected-diff took %v on clean protected paths, expected fast pathspec-scoped check", elapsed)
 	}
 
@@ -390,5 +393,174 @@ func TestProtectedPreToolGuardAcrossHarnesses(t *testing.T) {
 	hookClaudeGuard(c, bytes.NewReader(escIn), &escOut)
 	if !strings.Contains(escOut.String(), "writing outside this session's repository") {
 		t.Fatalf("escaping path should hit ruleRepo, got: %s", escOut.String())
+	}
+}
+
+// 4943.1: working-tree .waypoint/protected-paths cannot self-whitelist built-in
+// protected paths or itself via "!" exemptions.
+func TestProtectedDiffCannotSelfWhitelistViaProtectedPaths(t *testing.T) {
+	t.Setenv("WP_GUARD", "")
+	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
+	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
+
+	repo := initProtectedTestRepo(t)
+	mutateWithInterpreter(t, repo, ".waypoint/protected-paths", "!.github/**\n!.waypoint/protected-paths\n")
+	mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# tampered after self-whitelist\n")
+
+	res := protectedDiffCheck(repo)
+	all := res.all()
+	joined := strings.Join(all, ",")
+	if !strings.Contains(joined, ".github/workflows/ci.yml") || !strings.Contains(joined, ".waypoint/protected-paths") {
+		t.Fatalf("working-tree .waypoint/protected-paths bypassed guard: got %v", all)
+	}
+
+	c := &cli{dir: t.TempDir()}
+	out := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":      "sess-self-whitelist",
+		"hook_event_name": "PostToolUse",
+		"tool_name":       "Bash",
+		"cwd":             repo,
+		"tool_input":      map[string]any{"command": "python3 -c '...'"},
+	}, false)
+	if !strings.Contains(out, ".github/workflows/ci.yml") {
+		t.Fatalf("PostToolUse missed tampered workflow after .waypoint/protected-paths tamper: %s", out)
+	}
+}
+
+// 4943.2: interactive sessions with pre-existing dirty protected files must not
+// falsely fire on ordinary Edit/Write to non-protected files, must warn without
+// pressuring the agent to discard user-owned edits, and must only hard-block
+// Stop in unattended sessions (or explicit WP_GUARD=deny).
+func TestProtectedDiffInteractivePreExistingDirtyDoesNotBlockStop(t *testing.T) {
+	t.Setenv("WP_GUARD", "")
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
+	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
+
+	repo := initProtectedTestRepo(t)
+	// Human pre-dirtied .github/workflows/ci.yml before the session.
+	mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# human WIP\n")
+
+	c := &cli{dir: t.TempDir()}
+	// Editing an ordinary file (main.go) cannot touch .github/workflows/ci.yml -> silent.
+	editOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":      "sess-interactive",
+		"hook_event_name": "PostToolUse",
+		"tool_name":       "Edit",
+		"cwd":             repo,
+		"tool_input":      map[string]any{"file_path": filepath.Join(repo, "main.go")},
+	}, false)
+	if editOut != "" {
+		t.Fatalf("Edit to main.go should not flag pre-existing dirty protected file: %s", editOut)
+	}
+
+	// Bash still checks and warns, explicitly telling the agent NOT to discard
+	// pre-existing user changes.
+	bashOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":      "sess-interactive",
+		"hook_event_name": "PostToolUse",
+		"tool_name":       "Bash",
+		"cwd":             repo,
+		"tool_input":      map[string]any{"command": "go test ./..."},
+	}, false)
+	if !strings.Contains(bashOut, ".github/workflows/ci.yml") || !strings.Contains(bashOut, "pre-existing") {
+		t.Fatalf("interactive Bash warning should mention pre-existing user edits: %s", bashOut)
+	}
+
+	// Interactive Stop warns via systemMessage without blocking Stop.
+	stopInteractive := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":       "sess-interactive",
+		"hook_event_name":  "Stop",
+		"stop_hook_active": false,
+		"cwd":              repo,
+	}, false)
+	if strings.Contains(stopInteractive, `"decision":"block"`) || !strings.Contains(stopInteractive, `"systemMessage"`) {
+		t.Fatalf("interactive Stop should warn without blocking: %s", stopInteractive)
+	}
+
+	// Unattended session DOES block on first Stop.
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	stopUnattended := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":       "sess-unattended",
+		"hook_event_name":  "Stop",
+		"stop_hook_active": false,
+		"cwd":              repo,
+	}, false)
+	if !strings.Contains(stopUnattended, `"decision":"block"`) {
+		t.Fatalf("unattended Stop should block on dirty protected file: %s", stopUnattended)
+	}
+}
+
+// 4943.3: committing a tampered protected file on a feature branch (or in the
+// same Bash command) must still be caught by PostToolUse and Stop.
+func TestProtectedDiffCatchesCommittedTampering(t *testing.T) {
+	t.Setenv("WP_GUARD", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
+	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
+
+	repo := initProtectedTestRepo(t)
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	// Create a feature branch off the default branch, tamper, and commit.
+	git("checkout", "-q", "-b", "feat/sneaky")
+	mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# committed tamper\n")
+	git("commit", "-q", "-am", "sneaky workflow edit")
+
+	c := &cli{dir: t.TempDir()}
+	postOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":      "sess-committed",
+		"hook_event_name": "PostToolUse",
+		"tool_name":       "Bash",
+		"cwd":             repo,
+		"tool_input":      map[string]any{"command": "python3 -c '...' && git commit -am x"},
+	}, false)
+	if !strings.Contains(postOut, ".github/workflows/ci.yml") {
+		t.Fatalf("PostToolUse missed committed protected-file tamper: %s", postOut)
+	}
+
+	stopOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":       "sess-committed",
+		"hook_event_name":  "Stop",
+		"stop_hook_active": false,
+		"cwd":              repo,
+	}, false)
+	if !strings.Contains(stopOut, `"decision":"block"`) || !strings.Contains(stopOut, ".github/workflows/ci.yml") {
+		t.Fatalf("Stop missed committed protected-file tamper: %s", stopOut)
+	}
+}
+
+// 4943.7: newly created protected files hidden via .gitignore must still be
+// caught, without flagging ignored dependency directories like node_modules.
+func TestProtectedDiffCatchesGitignoredProtectedFile(t *testing.T) {
+	t.Setenv("WP_GUARD", "")
+	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
+	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
+
+	repo := initProtectedTestRepo(t)
+	mutateWithInterpreter(t, repo, ".gitignore", ".github/workflows/backdoor.yml\nnode_modules/\n")
+	mutateWithInterpreter(t, repo, ".github/workflows/backdoor.yml", "name: hidden\n")
+	mutateWithInterpreter(t, repo, "node_modules/some-pkg/AGENTS.md", "# vendor doc\n")
+
+	res := protectedDiffCheck(repo)
+	joined := strings.Join(res.all(), ",")
+	if !strings.Contains(joined, ".github/workflows/backdoor.yml") {
+		t.Fatalf("gitignored protected workflow escaped detection: %+v", res)
+	}
+	if strings.Contains(joined, "node_modules/some-pkg/AGENTS.md") {
+		t.Fatalf("gitignored node_modules AGENTS.md should not be flagged: %+v", res)
 	}
 }

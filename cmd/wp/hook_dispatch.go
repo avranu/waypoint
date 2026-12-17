@@ -700,7 +700,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// is already stopped by quota/budget guardrails (WP-2517 / WP-ADR175).
 		if c.guardStopped(in.SessionID) == "" {
 			if over, _ := c.fanoutSessionOver(in.SessionID); !over {
-				applyProtectedDiffStop(&rep, in)
+				applyProtectedDiffStop(c, &rep, in)
 			}
 		}
 		switch {
@@ -749,7 +749,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		runPostWrite(post)
 	case harness.KindProtectedDiff:
-		rep := evalProtectedDiffHook(in)
+		rep := evalProtectedDiffHook(c, in)
 		writeAdapterReply(stdout, adapter, rep)
 	default:
 		writeAdapterReply(stdout, adapter, harness.Reply{Event: ev.Event, RawEvent: ev.RawEvent})

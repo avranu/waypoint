@@ -906,6 +906,9 @@ func TestIsLegacyProtectFilesCommand(t *testing.T) {
 		`python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/protect_files.py`,
 		"python3 ~/.claude/hooks/protect_files.py --strict",
 		"/home/u/.claude/hooks/protect_files.py",
+		"python3 ~/.claude/hooks/protect_files.py>/tmp/log",
+		"python3 ~/.claude/hooks/protect_files.py\n",
+		"(python3 ~/.claude/hooks/protect_files.py)",
 	} {
 		if !IsLegacyProtectFilesCommand(yes) {
 			t.Errorf("expected IsLegacyProtectFilesCommand(%q) = true", yes)

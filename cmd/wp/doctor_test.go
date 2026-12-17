@@ -20,13 +20,14 @@ import (
 // Both spellings of a doctor are one tool, so a guess at either costs no
 // error (WP-797), and a doctor added under any command joins by itself.
 func TestDoctorBothWays(t *testing.T) {
-	oldCLIs, oldClaude, oldAgy, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, runnerServiceFn
+	oldCLIs, oldClaude, oldAgy, oldOpenCode, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn, runnerServiceFn
 	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
+	opencodeInstalledFn = func() bool { return false }
 	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
 	t.Cleanup(func() {
-		detectCLIsFn, claudeInstalled, antigravityInstalled, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldSvc
+		detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldOpenCode, oldSvc
 	})
 	e := newEnv(t)
 	e.login()
@@ -74,13 +75,16 @@ func TestDoctorBothWays(t *testing.T) {
 }
 
 func TestSetupDoctor(t *testing.T) {
-	oldCLIs, oldClaude, oldAgy := detectCLIsFn, claudeInstalled, antigravityInstalled
+	oldCLIs, oldClaude, oldAgy, oldOpenCode := detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn
 	detectCLIsFn = func(context.Context) []runnerCLI {
 		return []runnerCLI{{Name: "claude", SignedIn: boolp(true)}, {Name: "codex", SignedIn: boolp(false)}, {Name: "cursor", Detail: probeUnfinished}}
 	}
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
-	t.Cleanup(func() { detectCLIsFn, claudeInstalled, antigravityInstalled = oldCLIs, oldClaude, oldAgy })
+	opencodeInstalledFn = func() bool { return false }
+	t.Cleanup(func() {
+		detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn = oldCLIs, oldClaude, oldAgy, oldOpenCode
+	})
 	t.Setenv("HOME", t.TempDir())
 	t.Chdir(t.TempDir())
 
@@ -213,7 +217,7 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 		"warn  antigravity hooks",
 		"warn  gemini-cli hooks",
 		"warn  codex hooks",
-		"info  opencode hooks",
+		"warn  opencode hooks",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in doctor output:\n%s", want, out)

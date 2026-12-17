@@ -210,15 +210,18 @@ type InstallResult struct {
 // retired legacy Python protect_files.py script (WP-2517 / WP-ADR175).
 func IsLegacyProtectFilesCommand(cmd string) bool {
 	const needle = "protect_files.py"
+	isNameChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+	}
 	s := cmd
 	for {
 		i := strings.Index(s, needle)
 		if i < 0 {
 			return false
 		}
-		beforeOK := i == 0 || strings.ContainsRune(" \t/'\"\\=", rune(s[i-1]))
+		beforeOK := i == 0 || !isNameChar(s[i-1])
 		afterIdx := i + len(needle)
-		afterOK := afterIdx == len(s) || strings.ContainsRune(" \t'\"&|;", rune(s[afterIdx]))
+		afterOK := afterIdx == len(s) || !isNameChar(s[afterIdx])
 		if beforeOK && afterOK {
 			return true
 		}
