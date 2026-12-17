@@ -223,3 +223,98 @@ func TestGetReviewQuotaStatsHandlesNullWorkLogCounts(t *testing.T) {
 		t.Fatalf("stats = %+v, want 1 exhaustion event", stats)
 	}
 }
+
+// Regression tests for WP-2514 adversarial review findings:
+// 1. Quota-omitted helpers set helpers_omitted="quota" so ranWithoutPanel returns false.
+// 2. auditModelSpent shares claudeCLI spent cooldown across models (sonnet -> haiku helpers).
+// 3. Multi-pool Antigravity chain (AuditCheck) skips full antigravity:3p to healthy antigravity:gemini.
+// 4. priorGatewayWaiver preserves earned no_model_at_bar waiver across a spent intermediate fallback.
+// 5. antigravityEffortForModel respects -low/-medium/-xhigh model slugs.
+func TestClaudeExhaustedAuditEdgeCases(t *testing.T) {
+	e := newBabysitEnv(t)
+	now := e.clockNow()
+	yes := true
+	e.runner(e.admin, "agbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+
+	// 1. auditSpent on claude/sonnet alone (no quota_samples) marks claude/haiku spent too.
+	e.s.auditSpent.note(now, e.admin.User.ID, claudeCLI, "sonnet")
+	if !e.s.auditModelSpent(e.ctx, e.admin.User.ID, AgentModel{CLI: claudeCLI, Model: "haiku"}, now) {
+		t.Fatal("claude/haiku should be treated as spent when claude/sonnet is in auditSpent")
+	}
+	if e.s.auditModelSpent(e.ctx, e.admin.User.ID, antigravitySonnetAuditModel, now) {
+		t.Fatal("antigravity sonnet should not be marked spent by claude/sonnet auditSpent")
+	}
+
+	// 2. AuditCheck-like multi-pool Antigravity chain skips spent antigravity:3p to healthy antigravity:gemini,
+	//    omits Claude helpers with helpers_omitted="quota", and ranWithoutPanel returns false.
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravity3P, "seven_day", 100.0, now.Add(24*time.Hour).UnixMilli(), "agbox"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+		Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-check", Base: "main",
+		Instructions: "check marks",
+		chain:        []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel, {CLI: claudeCLI, Model: "haiku"}},
+		owner:        e.admin.User.ID,
+		helpers:      &AuditHelpers{CLI: claudeCLI, Model: "haiku", Panel: []PanelCheck{{Name: "security", Ask: "check"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	got, err := e.s.GetAudit(e.ctx, e.admin, a.ID)
+	if err != nil || got.JobID == nil {
+		t.Fatalf("multi-pool audit: got=%+v err=%v", got, err)
+	}
+	var raw string
+	if err := e.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *got.JobID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var in AgentJob
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.CLI != assessorCLI || in.Model != assessorModel {
+		t.Fatalf("multi-pool Antigravity job = %s/%s, want %s/%s", in.CLI, in.Model, assessorCLI, assessorModel)
+	}
+	if in.Helpers != nil || in.HelpersOmitted != "quota" {
+		t.Fatalf("helpers = %+v, helpers_omitted = %q; want nil and \"quota\"", in.Helpers, in.HelpersOmitted)
+	}
+	stripped, err := e.s.ranWithoutPanel(e.ctx, got)
+	if err != nil || stripped {
+		t.Fatalf("ranWithoutPanel(quota-omitted) = %v, %v; want false, nil", stripped, err)
+	}
+
+	// 3. priorGatewayWaiver recovers no_model_at_bar across an intermediate spent local fallback.
+	waived := &CodeAudit{
+		Retries: 0,
+		Weakest: reviewFloorBar,
+		Attempts: []AuditAttempt{
+			{Model: "gateway/audit", Round: 0, Outcome: "unavailable", Error: "The audit through the gateway failed (no_model_at_bar): none"},
+			{Model: auditModelName(antigravitySonnetAuditModel), Round: 0, Outcome: "spent", Error: "usage limit"},
+		},
+	}
+	if gotW := priorGatewayWaiver(waived); gotW != waiverNoModelAtBar {
+		t.Fatalf("priorGatewayWaiver = %q, want %q", gotW, waiverNoModelAtBar)
+	}
+
+	// 4. antigravityEffortForModel respects explicit model effort suffixes.
+	for model, want := range map[string]string{
+		"claude-sonnet-5-5-low":    "low",
+		"gemini-4-neon-medium":     "medium",
+		"gemini-4-neon-xhigh":      "xhigh",
+		"claude-sonnet-5-5-high":   "high",
+		"gemini-4-neon-high":       "high",
+		"gemini-pro-orchestrator":  "high",
+	} {
+		if gotE := antigravityEffortForModel(model); gotE != want {
+			t.Errorf("antigravityEffortForModel(%q) = %q, want %q", model, gotE, want)
+		}
+	}
+}

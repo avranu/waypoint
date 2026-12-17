@@ -237,6 +237,15 @@ func (s *Service) quotaFullUntilPool(ctx context.Context, uid int64, pool string
 	return until
 }
 
+// formatQuotaWait formats a reset time relative to now as "15:04 UTC" (or
+// "Jan 2 15:04 UTC" when more than 20h away).
+func formatQuotaWait(at, now time.Time) string {
+	if at.Sub(now) > 20*time.Hour {
+		return at.Format("Jan 2 15:04 UTC")
+	}
+	return at.Format("15:04 UTC")
+}
+
 // limitWait is what the next round on cli waits for while the owner's limit
 // for that CLI holds, or "" once it has lifted. A limit on Claude Code does
 // not hold an Antigravity assessor round and vice versa (WP-2394).
@@ -245,11 +254,7 @@ func (s *Service) limitWait(ctx context.Context, b *Babysit, cli string) string 
 	if l.Until <= s.nowMS() || (cli == claudeCLI && s.limitWasReset(ctx, b.ownerID, l)) {
 		return ""
 	}
-	at := msTime(l.Until)
-	when := at.Format("15:04 UTC")
-	if at.Sub(s.now()) > 20*time.Hour {
-		when = at.Format("Jan 2 15:04 UTC")
-	}
+	when := formatQuotaWait(msTime(l.Until), s.now())
 	return fmt.Sprintf("%s's %s usage limit stopped a round, which doesn't count; the next goes after %s", cmp(b.Owner.DisplayName, "its owner"), cliLabel(cli), when)
 }
 

@@ -782,7 +782,8 @@ func (s *Service) ranWithoutPanel(ctx context.Context, a *CodeAudit) (bool, erro
 		return false, nil
 	}
 	var stripped bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(input, '$.helpers.panel'), '') IN ('', '[]') FROM runner_jobs WHERE id = ?`, *a.JobID).Scan(&stripped)
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(input, '$.helpers.panel'), '') IN ('', '[]')
+		AND coalesce(json_extract(input, '$.helpers_omitted'), '') = '' FROM runner_jobs WHERE id = ?`, *a.JobID).Scan(&stripped)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1185,12 +1186,12 @@ func (s *Service) roundHasActiveModelSibling(ctx context.Context, a *CodeAudit, 
 	return false
 }
 
-// isPanelSynthesizerSlot reports whether slot a.Slot (model m) is the local
-// claude/sonnet fallback appended by tryPanelSynthesizerFallback to synthesize
-// unanswered confirmed Haiku panel leads, so advanceAuditNow does not skip it
-// over an already-done sibling that finished without those leads (WP-2391).
+// isPanelSynthesizerSlot reports whether slot a.Slot (model m) is a local
+// fallback appended by tryPanelSynthesizerFallback to synthesize unanswered
+// confirmed Haiku panel leads, so advanceAuditNow does not skip it over an
+// already-done sibling that finished without those leads (WP-2391, WP-2514).
 func (s *Service) isPanelSynthesizerSlot(ctx context.Context, a *CodeAudit, m AgentModel) bool {
-	return a != nil && m == claudeSonnetAuditModel && a.Slot == len(a.chain)-1 && fellBack(a) &&
+	return a != nil && slices.Contains(localAuditFallbackCandidates, m) && a.Slot == len(a.chain)-1 && fellBack(a) &&
 		s.auditHasUnansweredConfirmedLeads(ctx, a) && !s.roundHasActiveModelSibling(ctx, a, auditModelName(m))
 }
 

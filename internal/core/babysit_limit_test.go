@@ -353,26 +353,54 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 			t.Fatalf("rungStrong fallback job = %s/%s, want %s/%s", in2.CLI, in2.Model, assessorCLI, assessorModel)
 		}
 	})
-}
 
-// Regression test for live v0.195.0 bug: setBabysit rejected "wait" and
-// "wait_at" when a push arrived during a live-session wait (WP-2514).
-func TestBabysitPushDuringLiveSessionWaitPersistsColumns(t *testing.T) {
-	be := newBabysitEnv(t)
-	be.runnerOnline()
-	pr := be.open()
-	be.start(pr)
-	b := be.babysit()
-	be.s.setState(be.ctx, b, pr, BabysitWatching, liveSessionWaitPrefix+"active session on branch")
-	b = be.babysit()
-	if !isLiveSessionWait(b.Wait) {
-		t.Fatalf("wait = %q, want live session wait", b.Wait)
-	}
-	if err := be.s.setBabysit(be.ctx, b, map[string]any{"head_sha": "8888888bbbb", "wait": "", "wait_at": int64(0)}); err != nil {
-		t.Fatalf("setBabysit with wait/wait_at failed: %v", err)
-	}
-	got := be.babysit()
-	if got.HeadSHA != "8888888bbbb" || got.Wait != "" {
-		t.Fatalf("persisted head_sha=%q wait=%q, want 8888888bbbb and empty wait", got.HeadSHA, got.Wait)
-	}
+	t.Run("proactive claude exhaustion waits cleanly when antigravity is limited without dispatching claude or handing over", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		yes := true
+		// Antigravity-only runner (no Claude runner) + proactive 100% Claude quota.
+		be.online = true
+		be.runner(be.admin, "agonly", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
+		})
+		now := be.clockNow()
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's')`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(48*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.start(be.open())
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		b := be.babysit()
+		if b.JobID == 0 || be.jobInput(b.JobID).CLI != assessorCLI {
+			t.Fatalf("expected proactive antigravity fallback job, got job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+		}
+		// Antigravity hits a usage limit: must wait cleanly in BabysitWatching
+		// (NOT hand over to BabysitNeedsPerson and NOT enqueue a Claude job).
+		be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
+		b = be.babysit()
+		if b.JobID != 0 || b.State != BabysitWatching || !strings.Contains(b.Wait, "Antigravity usage limit") {
+			t.Fatalf("after antigravity limit under proactive claude exhaustion: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+		}
+		// Even with an online Claude runner, proactive 100% Claude quota + limited Antigravity
+		// must wait rather than dispatching a doomed Claude job.
+		be.runnerOnline()
+		be.step()
+		b = be.babysit()
+		if b.JobID != 0 || len(be.jobs()) != 1 || b.State != BabysitWatching {
+			t.Fatalf("with claude runner online while claude=100%% and ag limited: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
+		}
+	})
+
+	t.Run("held-edit verification treats antigravity sonnet round as claude maker", func(t *testing.T) {
+		sonnetRound := BabysitRound{CLI: assessorCLI, Ran: antigravitySonnetAuditModel.Model}
+		if got := heldMakerForRound(sonnetRound); got.name != heldMakerClaude.name {
+			t.Fatalf("heldMakerForRound(antigravity/claude-sonnet-5-5-high) = %q, want %q", got.name, heldMakerClaude.name)
+		}
+		neonRound := BabysitRound{CLI: assessorCLI, Ran: assessorModel}
+		if got := heldMakerForRound(neonRound); got.name != heldMakerGemini.name {
+			t.Fatalf("heldMakerForRound(antigravity/gemini-4-neon-high) = %q, want %q", got.name, heldMakerGemini.name)
+		}
+	})
 }

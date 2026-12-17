@@ -2293,7 +2293,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 				if ok {
 					recoveringSession = true
 					recoveredFromRound = last.N
-					recoveredAssessor = roundNeededCLI(last) == assessorCLI
+					recoveredAssessor = last.Assessor
 				} else {
 					s.setState(ctx, b, pr, BabysitNeedsPerson, s.strandedSessionWait(ctx, b, pr, last))
 					return
@@ -2373,8 +2373,8 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	// wait and the dispatch gate read b.ownerID (WP-2152).
 	plannedCLI := roundCLI(plan.rung)
 	s.maybeRecoverBabysitOwner(ctx, b, pr, plannedCLI)
-	effectiveCLI, _, _ := s.resolveRoundFallback(ctx, b, plan.rung)
-	wait := s.roundRunnerWait(ctx, b, pr, effectiveCLI)
+	effectiveCLI, _, fbWait, _ := s.resolveRoundFallback(ctx, b, plan.rung)
+	wait := cmp(fbWait, s.roundRunnerWait(ctx, b, pr, effectiveCLI))
 	var jobID int64
 	var why string
 	var recoverable bool
@@ -2871,7 +2871,10 @@ type dispatched struct {
 // babysit's model like the first round (WP-2394).
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
-	cli, fallbackModel, claudeFallback := s.resolveRoundFallback(ctx, b, plan.rung)
+	cli, fallbackModel, fbWait, claudeFallback := s.resolveRoundFallback(ctx, b, plan.rung)
+	if fbWait != "" {
+		return dispatched{why: fbWait, wait: fbWait, cli: cli}
+	}
 	// The caller has already recovered the owner (babysitRoundBy); the gate
 	// reads the owner the job goes to.
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
@@ -2928,6 +2931,15 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	if plan.rung == rungPark {
 		return dispatched{park: plan.why}
+	}
+	if plan.rung != planned && plan.rung != rungAssessor {
+		cli, fallbackModel, fbWait, claudeFallback = s.resolveRoundFallback(ctx, b, plan.rung)
+		if fbWait != "" {
+			return dispatched{why: fbWait, wait: fbWait, cli: cli}
+		}
+		if why := noRunner(cli); why != "" {
+			return dispatched{why: why, recoverable: true, cli: cli}
+		}
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
@@ -3148,7 +3160,7 @@ func ledgerWhat(e LedgerEntry) string {
 }
 
 // babysitSetCols are the columns setBabysit writes.
-var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "prev_streaks", "author_handoffs", "live_defer_sha", "live_defer_at", "wait", "wait_at"}
+var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "prev_streaks", "author_handoffs", "live_defer_sha", "live_defer_at"}
 
 // setBabysit writes columns of a babysit.
 func (s *Service) setBabysit(ctx context.Context, b *Babysit, set map[string]any) error {

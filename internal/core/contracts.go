@@ -329,6 +329,11 @@ type AgentJob struct {
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.
 	Helpers *AuditHelpers `json:"helpers,omitempty"`
+	// HelpersOmitted records why Helpers were intentionally omitted at dispatch
+	// (e.g. "quota" when Claude Code quota is exhausted) so ranWithoutPanel does
+	// not misclassify the completed audit as having yielded its panel to a
+	// sibling Claude reviewer (WP-2514).
+	HelpersOmitted string `json:"helpers_omitted,omitempty"`
 }
 
 // AuditHelpers are the Haiku checks around an audit's model: Panel, checks
