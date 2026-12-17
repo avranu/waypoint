@@ -11,13 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 type autopilotJob struct {
@@ -421,7 +422,7 @@ func readPenBox(ctx context.Context, socket, pane string) (penBox, error) {
 
 // pastedPlaceholderRE is how Claude Code shows a long paste in its input
 // box: [Pasted text #1 +12 lines] (no count for one line).
-var pastedPlaceholderRE = regexp.MustCompile(`^\[Pasted text #\d+( \+\d+ lines?)?\]$`)
+var pastedPlaceholderRE = lazyre.New(`^\[Pasted text #\d+( \+\d+ lines?)?\]$`)
 
 // pastedOnly is whether the box text (what promptInput reads, its lines
 // joined by spaces) is just the pasted review: Claude Code's placeholder for
