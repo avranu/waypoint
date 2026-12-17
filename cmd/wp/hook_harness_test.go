@@ -36,6 +36,7 @@ func runHarnessHook(t *testing.T, c *cli, harnessName, kind string, payload any,
 }
 
 func TestAntigravityHookLifecycle(t *testing.T) {
+	interactiveSession(t)
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	t.Setenv("WAYPOINT_MACHINE", "agy-box")
@@ -653,6 +654,7 @@ func TestForeignHarnessBurnAndGate(t *testing.T) {
 }
 
 func TestGeminiCLIHooks(t *testing.T) {
+	interactiveSession(t)
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	t.Setenv("WAYPOINT_MACHINE", "multi-box")
@@ -735,6 +737,7 @@ func TestGeminiCLIHooks(t *testing.T) {
 }
 
 func TestCodexHooksAndGuard(t *testing.T) {
+	interactiveSession(t)
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	t.Setenv("WAYPOINT_MACHINE", "multi-box")

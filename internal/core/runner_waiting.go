@@ -117,6 +117,12 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 	if j.Kind == JobAudit && j.Source == auditSource && s.panelDeferralsQ(s.db.R).defers(ctx, j.ID) {
 		return "Waiting for a sibling audit's Haiku panel to finish so this audit can reuse its leads."
 	}
+	if h := s.jobQuotaHold(ctx, j.ID, j.OwnerID, j.Kind, j.Source, j.needs.cli); h != nil {
+		return jobQuotaWaitText(h, s.now())
+	}
+	if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
+		return "Waiting for the agent session working on this pull request's branch to finish."
+	}
 	var busy []string
 	for _, r := range online {
 		why, err := s.runnerBusyWith(ctx, r, j)
@@ -411,7 +417,9 @@ func sameClaimPool(r *Runner, a, b jobNeeds) bool {
 // merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
 // job, then non-urgent audits of armed open/draft pull requests (WP-2349),
 // then other non-urgent pull request audits, then other non-urgent audits,
-// oldest first within each tier.
+// oldest first within each tier. Jobs claimable passes over for now (an audit
+// waiting for a sibling's panel, a babysit round waiting for a live session)
+// aren't ahead.
 func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Runner) (int, error) {
 	front, err := s.queuedFrontRounds(ctx, j.OwnerID)
 	if err != nil {
@@ -443,20 +451,28 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	}
 	mine := tier(j.Kind == JobAudit, armedPRAudit, prAudit, urgent, j.ID)
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, coalesce(project_id, 0), `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs
 		WHERE owner_id = ? AND state = 'queued' AND id != ? ORDER BY id LIMIT 1000`, j.OwnerID, j.ID)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	ahead := 0
-	var auditIDsAhead []int64
+	type aheadCand struct {
+		id        int64
+		kind      string
+		source    string
+		cli       string
+		projectID int64
+		isAudit   bool
+		isBabysit bool
+	}
+	var cands []aheadCand
 	for rows.Next() {
-		var id int64
+		var id, projectID int64
 		var n jobNeeds
 		var target sql.NullInt64
 		var u, armedPrA, prA bool
-		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &u, &armedPrA, &prA); err != nil {
+		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &projectID, &u, &armedPrA, &prA); err != nil {
 			return 0, err
 		}
 		t := tier(n.kind == JobAudit, armedPrA, prA, u, id)
@@ -474,11 +490,11 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		if slices.ContainsFunc(online, func(r *Runner) bool {
 			return (!target.Valid || target.Int64 == r.ID) && runnerCanTake(r, n) && sameClaimPool(r, n, j.needs)
 		}) {
-			if n.kind == JobAudit && n.source == auditSource {
-				auditIDsAhead = append(auditIDsAhead, id)
-			} else {
-				ahead++
-			}
+			cands = append(cands, aheadCand{
+				id: id, kind: n.kind, source: n.source, cli: n.cli, projectID: projectID,
+				isAudit:   n.kind == JobAudit && n.source == auditSource,
+				isBabysit: isBabysitPushJob(n.source, n.kind),
+			})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -486,10 +502,21 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	}
 	_ = rows.Close()
 	deferrals := s.panelDeferralsQ(s.db.R)
-	for _, id := range auditIDsAhead {
-		if !deferrals.defers(ctx, id) {
-			ahead++
+	qHold := s.newClaudeQuotaCache(s.db.R, j.OwnerID)
+	ahead := 0
+	for _, c := range cands {
+		if held, err := qHold.held(ctx, c.kind, c.source, c.cli, c.projectID); err == nil && held {
+			continue
 		}
+		if c.isAudit && deferrals.defers(ctx, c.id) {
+			continue
+		}
+		if c.isBabysit {
+			if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+				continue
+			}
+		}
+		ahead++
 	}
 	return ahead, nil
 }

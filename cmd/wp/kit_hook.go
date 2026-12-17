@@ -64,9 +64,12 @@ func (c *cli) kitSessionStart(cwd, repo string) (text string) {
 				}
 				x.Tried, x.TriedAt = r.Commit, time.Now()
 			})
-			backgroundStart(exe, "kit", "sync", "--quiet", top)
-			lines = append(lines, fmt.Sprintf("Agent kit updated to %s (plugins: %s); new plugins load next session.",
-				short7(r.Commit), orDash(strings.Join(want.Plugins, ", "))))
+			// Said only of a sync that started: backgroundStart refuses a
+			// go run or go test binary (WP-2413).
+			if backgroundStart(exe, "kit", "sync", "--quiet", top) {
+				lines = append(lines, fmt.Sprintf("Agent kit updated to %s (plugins: %s); new plugins load next session.",
+					short7(r.Commit), orDash(strings.Join(want.Plugins, ", "))))
+			}
 		}
 	}
 	if notes := c.kitNotesFor(r, top); len(notes) > 0 {

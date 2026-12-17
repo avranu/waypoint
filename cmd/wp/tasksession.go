@@ -49,6 +49,11 @@ type taskLaunch struct {
 	env            []string
 }
 
+// unattendedDenyJSON is the JSON array of interactive-only Claude Code tools
+// denied in unattended sessions (shared by unattendedSettings and
+// claudeRunnerSettings).
+const unattendedDenyJSON = `["Artifact","Workflow","AskUserQuestion","ScheduleWakeup"]`
+
 // unattendedSettings is the --settings a session nobody is driving starts
 // with (WP-977): an autopilot start or restart, a --bg session, a runner's
 // claude -p job. Its deny rules take the tools such a session has no use for
@@ -58,7 +63,7 @@ type taskLaunch struct {
 // were never called and the other two only where a person was present, while
 // the four are ~18k tokens of a 41k-token first call that every later call
 // reads again. --disallowedTools only refuses calls; the schemas stay.
-const unattendedSettings = `{"permissions":{"deny":["Artifact","Workflow","AskUserQuestion","ScheduleWakeup"]}}`
+const unattendedSettings = `{"permissions":{"deny":` + unattendedDenyJSON + `}}`
 
 // withUnattendedSettings adds unattendedSettings to args unless they already
 // name a settings file or JSON: that one is the person's and Claude Code
