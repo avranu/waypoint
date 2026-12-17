@@ -255,6 +255,8 @@ type helperEnv struct {
 	runs       []helperRun
 	pj         *panelJob
 	noJoin     atomic.Bool
+	limitHit   atomic.Bool
+	limitMsg   string
 	mu         sync.Mutex
 	sessionIDs []string
 	exec       func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
@@ -327,22 +329,46 @@ func (e *helperEnv) canUseCustomModel() bool {
 }
 
 func (e *helperEnv) callHelper(ctx context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
+	if e.limitHit.Load() {
+		e.mu.Lock()
+		msg := e.limitMsg
+		e.mu.Unlock()
+		return helperCallResult{}, fmt.Errorf("%w: %s", errHelperLimit, msg)
+	}
 	if model == "" {
 		model = e.h.Model
 	}
-	if model != e.h.Model && e.execModel != nil {
-		out, cost, err := e.execModel(ctx, model, prompt, schema, limit)
-		return helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}, err
+	var res helperCallResult
+	var err error
+	switch {
+	case model != e.h.Model && e.execModel != nil:
+		var out json.RawMessage
+		var cost float64
+		out, cost, err = e.execModel(ctx, model, prompt, schema, limit)
+		res = helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}
+	case e.exec != nil:
+		var out json.RawMessage
+		var cost float64
+		out, cost, err = e.exec(ctx, prompt, schema, limit)
+		res = helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}
+	case e.execModel != nil:
+		var out json.RawMessage
+		var cost float64
+		out, cost, err = e.execModel(ctx, model, prompt, schema, limit)
+		res = helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}
+	default:
+		res, err = e.haikuRunModelMetrics(ctx, model, prompt, schema, limit)
 	}
-	if e.exec != nil {
-		out, cost, err := e.exec(ctx, prompt, schema, limit)
-		return helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}, err
+	if err != nil && core.PlanLimitText(err.Error()) {
+		e.mu.Lock()
+		if e.limitMsg == "" {
+			e.limitMsg = excerpt(err.Error(), 240)
+		}
+		e.mu.Unlock()
+		e.limitHit.Store(true)
+		return res, fmt.Errorf("%w: %v", errHelperLimit, err)
 	}
-	if e.execModel != nil {
-		out, cost, err := e.execModel(ctx, model, prompt, schema, limit)
-		return helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}, err
-	}
-	return e.haikuRunModelMetrics(ctx, model, prompt, schema, limit)
+	return res, err
 }
 
 // attach puts the helpers' runs and Claude session ids in a job's result.
@@ -553,8 +579,11 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		}
 		if err != nil {
 			r.State, r.Error = "failed", excerpt(err.Error(), 500)
-			if errors.Is(err, errHelperStopped) {
+			switch {
+			case errors.Is(err, errHelperStopped):
 				r.State = "stopped"
+			case errors.Is(err, errHelperLimit):
+				r.State = "skipped"
 			}
 		}
 		r.MS = time.Since(start).Milliseconds()
@@ -891,7 +920,7 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 			reads[k].addCall(shares[j], callRes.sessionID, calls)
 		}
 		if err != nil {
-			if stage.Err() == nil && !errors.Is(err, errHelperStopped) {
+			if stage.Err() == nil && !errors.Is(err, errHelperStopped) && !errors.Is(err, errHelperLimit) {
 				return batch
 			}
 			for _, k := range batch {
@@ -1586,7 +1615,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			addCall(k, shares[j], callRes.sessionID, calls)
 		}
 		if err != nil {
-			if stage.Err() == nil && !errors.Is(err, errHelperStopped) {
+			if stage.Err() == nil && !errors.Is(err, errHelperStopped) && !errors.Is(err, errHelperLimit) {
 				return batch
 			}
 			for _, k := range batch {
@@ -1837,7 +1866,10 @@ func verifyPrompt(f map[string]any) string {
 
 // errHelperStopped is a helper run cut off because its job was cancelled,
 // not by any time limit: recorded as stopped, not failed.
-var errHelperStopped = errors.New("stopped: the job was cancelled")
+var (
+	errHelperStopped = errors.New("stopped: the job was cancelled")
+	errHelperLimit   = errors.New("skipped: Claude usage limit reached")
+)
 
 // haikuRun runs one helper: claude -p on the helpers' model, read only in
 // the checkout, answering JSON to schema. It returns the answer and its

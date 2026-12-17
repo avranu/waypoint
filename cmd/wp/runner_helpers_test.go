@@ -1293,3 +1293,38 @@ func TestUnmergedLeadToReviewerFinding(t *testing.T) {
 		t.Errorf("at a refuted finding's place: %+v %v", o, s)
 	}
 }
+
+// WP-2514: When a Claude helper call hits a plan usage limit, helperEnv trips
+// its circuit breaker so remaining panel checks and verify batches skip without
+// spawning more subprocesses or re-fanning batches into per-finding retries.
+func TestHelpersCircuitBreakOnClaudeUsageLimit(t *testing.T) {
+	var calls atomic.Int32
+	e := &helperEnv{
+		run: &jobRun{out: newLogSink()},
+		h:   &auditHelpers{CLI: "claude", Model: "haiku", Verify: true},
+		exec: func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+			calls.Add(1)
+			return nil, 0, errors.New("claude reported an error: You've hit your weekly limit · resets Dec 19, 5pm (UTC)")
+		},
+	}
+	// Run a 4-finding verify batch: must fail once on the batch, trip limitHit,
+	// and NOT re-fan into 4 individual finding calls.
+	e.verify(context.Background(), map[string]any{
+		"structured": json.RawMessage(`{"findings":[
+			{"title":"F1","path":"a.go","line":1,"severity":"high","problem":"p1"},
+			{"title":"F2","path":"a.go","line":2,"severity":"high","problem":"p2"},
+			{"title":"F3","path":"a.go","line":3,"severity":"high","problem":"p3"},
+			{"title":"F4","path":"a.go","line":4,"severity":"high","problem":"p4"}
+		]}`),
+	}, 0)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("verify made %d helper calls on weekly limit, want 1 (no per-finding fan-out)", got)
+	}
+	// Subsequent helper calls on the same helperEnv must short-circuit with 0 execs.
+	if _, err := e.callHelper(context.Background(), "haiku", "next check", "{}", time.Second); !errors.Is(err, errHelperLimit) {
+		t.Fatalf("second callHelper err = %v, want errHelperLimit", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("after circuit break: calls = %d, want 1", got)
+	}
+}

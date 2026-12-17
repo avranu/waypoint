@@ -2239,7 +2239,8 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	// wait and the dispatch gate read b.ownerID (WP-2152).
 	plannedCLI := roundCLI(plan.rung)
 	s.maybeRecoverBabysitOwner(ctx, b, pr, plannedCLI)
-	wait := s.roundRunnerWait(ctx, b, pr, plannedCLI)
+	effectiveCLI, _, _ := s.resolveRoundFallback(ctx, b, plan.rung)
+	wait := s.roundRunnerWait(ctx, b, pr, effectiveCLI)
 	var jobID int64
 	var why string
 	var recoverable bool
@@ -2736,7 +2737,7 @@ type dispatched struct {
 // babysit's model like the first round (WP-2394).
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
-	cli := roundCLI(plan.rung)
+	cli, fallbackModel, claudeFallback := s.resolveRoundFallback(ctx, b, plan.rung)
 	// The caller has already recovered the owner (babysitRoundBy); the gate
 	// reads the owner the job goes to.
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
@@ -2822,6 +2823,13 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
+	complexWhy := complexRound(plan.rung, b.Model)
+	if claudeFallback && plan.rung != rungAssessor {
+		cli, model, effort = assessorCLI, fallbackModel, assessorEffort
+		round.Ran, round.Effort = fallbackModel, assessorEffort
+		complexWhy = ""
+		s.log.InfoContext(ctx, "babysit round fell back to Antigravity: Claude quota exhausted", "repo", pr.Repo, "number", pr.Number, "round", round.N, "model", fallbackModel)
+	}
 	round.CLI = cli
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
@@ -2834,7 +2842,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: "its project couldn't be read", cli: cli}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
-		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexRound(plan.rung, b.Model)})
+		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexWhy})
 	if err != nil {
 		if errors.Is(err, ErrNoRunner) {
 			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true, cli: cli}
@@ -3006,7 +3014,7 @@ func ledgerWhat(e LedgerEntry) string {
 }
 
 // babysitSetCols are the columns setBabysit writes.
-var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "prev_streaks", "author_handoffs"}
+var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "prev_streaks", "author_handoffs", "wait", "wait_at"}
 
 // setBabysit writes columns of a babysit.
 func (s *Service) setBabysit(ctx context.Context, b *Babysit, set map[string]any) error {

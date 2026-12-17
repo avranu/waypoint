@@ -11,7 +11,11 @@ import (
 
 const auditModelsSettingKey = "audit_models"
 
-var claudeSonnetAuditModel = AgentModel{CLI: "claude", Model: "sonnet"}
+var (
+	claudeSonnetAuditModel      = AgentModel{CLI: claudeCLI, Model: "sonnet"}
+	antigravitySonnetAuditModel = AgentModel{CLI: assessorCLI, Model: "claude-sonnet-5-5"}
+	antigravityAuditModel       = AgentModel{CLI: assessorCLI, Model: assessorModel}
+)
 
 // AuditModelSettings controls which models Waypoint tries for adversarial
 // audits (PR audits, footprint checks, pre-PR review rounds in auto mode, and

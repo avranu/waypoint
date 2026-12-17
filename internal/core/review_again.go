@@ -3331,10 +3331,14 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 	if g != nil && g.x != nil {
 		model = g.x.Model
 	}
+	chain := checkChain
+	if owner != 0 && s.auditModelSpent(ctx, owner, checkChain[0], s.now()) {
+		chain = []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel, checkChain[0]}
+	}
 	off := false
 	a, err = s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
 		Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
-		requestKey: requestKey, purpose: AuditCheck, chain: checkChain, owner: owner, authorModel: model, claims: claims})
+		requestKey: requestKey, purpose: AuditCheck, chain: chain, owner: owner, authorModel: model, claims: claims})
 	if err != nil {
 		return nil, "", due, err
 	}

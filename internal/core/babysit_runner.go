@@ -61,6 +61,54 @@ func roundCLI(r rung) string {
 	return claudeCLI
 }
 
+// claudeQuotaExhausted reports whether b's owner's Claude Code quota is known
+// exhausted right now (either a recorded Claude usage limit on b, or a quota
+// window reading >=99% whose reset hasn't passed).
+func (s *Service) claudeQuotaExhausted(ctx context.Context, b *Babysit) bool {
+	if s.limitWait(ctx, b, claudeCLI) != "" {
+		return true
+	}
+	return s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now())
+}
+
+// resolveRoundFallback returns the effective CLI and fallback model for a
+// planned round when Claude Code quota is exhausted (WP-2514). When Claude is
+// exhausted, Antigravity is not usage-limited on b, and owner has an online
+// signed-in Antigravity runner:
+//   - rungBase (normal Sonnet round) prefers Antigravity Claude Sonnet 5.5
+//     (antigravity:3p pool) and falls through to Antigravity Gemini 4 Neon
+//     (antigravity:gemini pool) if antigravity:3p is full.
+//   - rungStrong (escalated round) uses Antigravity Gemini 4 Neon directly.
+//
+// If Antigravity is unavailable, limited, or its eligible pools are full, it
+// returns the planned CLI unchanged with fellBack=false.
+func (s *Service) resolveRoundFallback(ctx context.Context, b *Babysit, r rung) (cli, model string, fellBack bool) {
+	plannedCLI := roundCLI(r)
+	if plannedCLI != claudeCLI || !s.claudeQuotaExhausted(ctx, b) {
+		return plannedCLI, "", false
+	}
+	if s.limitWait(ctx, b, assessorCLI) != "" {
+		return plannedCLI, "", false
+	}
+	runners, err := s.ownerRunners(ctx, b.ownerID)
+	if err != nil || !slices.ContainsFunc(runners, cliReady(assessorCLI)) {
+		return plannedCLI, "", false
+	}
+	now := s.now()
+	candidates := []string{assessorModel}
+	if r == rungBase {
+		candidates = []string{antigravitySonnetAuditModel.Model, assessorModel}
+	}
+	for _, m := range candidates {
+		pool := quotaPoolForCLI(assessorCLI, m)
+		if pool != "" && s.quotaFullUntilPool(ctx, b.ownerID, pool, now).After(now) {
+			continue
+		}
+		return assessorCLI, m, true
+	}
+	return plannedCLI, "", false
+}
+
 // roundRanCLI returns the CLI that executed historical round r. Pre-WP-2394
 // assessor rounds stored Model=="opus" with an empty CLI and ran on Claude
 // Code, so maker-family checks and usage-limit attribution treat them as

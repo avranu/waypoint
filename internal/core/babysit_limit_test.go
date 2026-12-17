@@ -97,15 +97,24 @@ func TestBabysitRoundAtUsageLimit(t *testing.T) {
 	}
 }
 
-// A Claude quota reset before the time a Claude round waits for ends the wait.
+// A Claude quota reset before the time a Claude round waits for ends the wait
+// on a Claude-only runner (where no Antigravity fallback is available).
 func TestBabysitLimitEndsAtQuotaReset(t *testing.T) {
 	be := newBabysitEnv(t)
-	be.runnerOnline()
+	yes := true
+	claudeOnly := func() {
+		be.online = true
+		be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+	}
+	claudeOnly()
 	be.start(be.open())
 	be.sg.sm.Lock()
 	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
 	be.sg.sm.Unlock()
 	be.ci("7777777aaaa", CheckFailed)
+	claudeOnly()
 	b := be.babysit()
 	msg := "claude reported an error: You've hit your weekly limit · resets 5pm (UTC)"
 	until, ok := limitResetIn(msg, be.clockNow())
@@ -120,7 +129,7 @@ func TestBabysitLimitEndsAtQuotaReset(t *testing.T) {
 			be.admin.User.ID, be.clockNow().UnixMilli(), pct, until.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		be.runnerOnline()
+		claudeOnly()
 		be.step()
 	}
 	read(100)
@@ -268,5 +277,102 @@ func TestAuditFailureKindKeeps429Busy(t *testing.T) {
 		if got := auditFailureKind(&stepJob{Error: text}); got != want {
 			t.Errorf("auditFailureKind(%q) = %q, want %q", text, got, want)
 		}
+	}
+}
+
+// When Claude Code quota is exhausted (either recorded in b.limits["claude"]
+// after a limit error or proactively via >=99% quota_samples), babysit rounds
+// fall back to Antigravity instead of freezing for days (WP-2514): rungBase
+// prefers Antigravity Claude Sonnet 5.5 (antigravity:3p pool) and falls through
+// to Antigravity Gemini 4 Neon (antigravity:gemini pool) if 3P is full, while
+// rungStrong uses Antigravity Gemini 4 Neon directly. If Antigravity is also
+// limited, the babysit waits cleanly.
+func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
+	t.Run("reactive fallback after claude weekly limit uses antigravity sonnet on rungBase", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.start(be.open())
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		b := be.babysit()
+		if in := be.jobInput(b.JobID); in.CLI != claudeCLI {
+			t.Fatalf("initial job cli = %q, want %q", in.CLI, claudeCLI)
+		}
+		be.failWith(b.JobID, "claude reported an error: You've hit your weekly limit · resets Dec 19, 5pm (UTC)")
+		b = be.babysit()
+		if b.JobID == 0 || len(be.jobs()) != 2 {
+			t.Fatalf("after claude limit with antigravity online: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
+		}
+		in := be.jobInput(b.JobID)
+		if in.CLI != assessorCLI || in.Model != antigravitySonnetAuditModel.Model || in.Effort != assessorEffort {
+			t.Fatalf("fallback job = %s/%s (%s), want %s/%s (%s)", in.CLI, in.Model, in.Effort, assessorCLI, antigravitySonnetAuditModel.Model, assessorEffort)
+		}
+		if len(b.Rounds) != 1 || b.Rounds[0].Assessor || b.Rounds[0].CLI != assessorCLI || b.Rounds[0].Ran != antigravitySonnetAuditModel.Model {
+			t.Fatalf("fallback round = %+v, want non-assessor CLI=%q Ran=%q", b.Rounds, assessorCLI, antigravitySonnetAuditModel.Model)
+		}
+		// If Antigravity also hits a usage limit, babysit waits cleanly without looping.
+		be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
+		b = be.babysit()
+		if b.JobID != 0 || b.State != BabysitWatching {
+			t.Fatalf("when both CLIs limited: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+		}
+	})
+
+	t.Run("proactive fallback uses neon when antigravity 3p pool is full and on rungStrong", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		now := be.clockNow()
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's'), (?, ?, ?, 'seven_day', 100, ?, 's2')`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(48*time.Hour).UnixMilli(),
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravity3P, now.Add(24*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.start(be.open())
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		b := be.babysit()
+		if b.JobID == 0 || len(be.jobs()) != 1 {
+			t.Fatalf("proactive fallback: job=%d jobs=%d wait=%q", b.JobID, len(be.jobs()), b.Wait)
+		}
+		in := be.jobInput(b.JobID)
+		if in.CLI != assessorCLI || in.Model != assessorModel {
+			t.Fatalf("proactive fallback job = %s/%s, want %s/%s", in.CLI, in.Model, assessorCLI, assessorModel)
+		}
+		// Finish round 1 without fix -> round 2 (rungStrong) also uses Antigravity Neon directly.
+		be.finish(b.JobID, false)
+		b = be.babysit()
+		if b.JobID == 0 || !b.Rounds[1].Strong || b.Rounds[1].Assessor {
+			t.Fatalf("round 2 = %+v, want strong non-assessor", b.Rounds)
+		}
+		in2 := be.jobInput(b.JobID)
+		if in2.CLI != assessorCLI || in2.Model != assessorModel {
+			t.Fatalf("rungStrong fallback job = %s/%s, want %s/%s", in2.CLI, in2.Model, assessorCLI, assessorModel)
+		}
+	})
+}
+
+// Regression test for live v0.195.0 bug: setBabysit rejected "wait" and
+// "wait_at" when a push arrived during a live-session wait (WP-2514).
+func TestBabysitPushDuringLiveSessionWaitPersistsColumns(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	b := be.babysit()
+	be.s.setState(be.ctx, b, pr, BabysitWatching, liveSessionWaitPrefix+"active session on branch")
+	b = be.babysit()
+	if !isLiveSessionWait(b.Wait) {
+		t.Fatalf("wait = %q, want live session wait", b.Wait)
+	}
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"head_sha": "8888888bbbb", "wait": "", "wait_at": int64(0)}); err != nil {
+		t.Fatalf("setBabysit with wait/wait_at failed: %v", err)
+	}
+	got := be.babysit()
+	if got.HeadSHA != "8888888bbbb" || got.Wait != "" {
+		t.Fatalf("persisted head_sha=%q wait=%q, want 8888888bbbb and empty wait", got.HeadSHA, got.Wait)
 	}
 }

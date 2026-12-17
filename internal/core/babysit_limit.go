@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -185,14 +186,39 @@ func (s *Service) limitLifts(ctx context.Context, uid int64, msg string, claude 
 	return now.Add(limitRetry), false
 }
 
-// quotaFullUntil is the latest reset of a quota window the owner's status line
-// last read as full, or the zero time when none is.
+// quotaPoolForCLI maps a runner CLI and model name to its quota_samples pool,
+// or "" for CLIs without tracked quota pools.
+func quotaPoolForCLI(cli, model string) string {
+	switch cli {
+	case claudeCLI:
+		return QuotaPoolClaude
+	case assessorCLI:
+		low := strings.ToLower(model)
+		if strings.HasPrefix(low, "claude-") || strings.HasPrefix(low, "gpt-") {
+			return QuotaPoolAntigravity3P
+		}
+		return QuotaPoolAntigravityGemini
+	}
+	return ""
+}
+
+// quotaFullUntil is the latest reset of a Claude Code quota window the owner's
+// status line last read as full, or the zero time when none is.
 func (s *Service) quotaFullUntil(ctx context.Context, uid int64, now time.Time) time.Time {
+	return s.quotaFullUntilPool(ctx, uid, QuotaPoolClaude, now)
+}
+
+// quotaFullUntilPool is the latest reset of a quota window in pool that last
+// read as full (>=99%), or the zero time when none is.
+func (s *Service) quotaFullUntilPool(ctx context.Context, uid int64, pool string, now time.Time) time.Time {
+	if uid == 0 || pool == "" {
+		return time.Time{}
+	}
 	var until time.Time
 	for _, sp := range quotaSpans {
-		l, err := s.currentQuota(ctx, uid, sp.span, now)
+		l, err := s.currentQuotaForPool(ctx, uid, pool, sp.span, now)
 		if err != nil {
-			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)
+			s.log.WarnContext(ctx, "read the quota", "user", uid, "pool", pool, "err", err)
 		}
 		if l == nil || l.Last().Pct < 99 {
 			continue
