@@ -61,9 +61,6 @@ func requestPromote(c *cli, args []string) error {
 	}
 	if sf.project != nil && *sf.project != "" {
 		payload["project"] = *sf.project
-		if !strings.Contains(ref, ":") {
-			ref = *sf.project + ":" + ref
-		}
 	}
 	if len(aliases) > 0 {
 		payload["aliases"] = []string(aliases)

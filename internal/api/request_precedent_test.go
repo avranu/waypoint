@@ -101,7 +101,7 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 		t.Fatalf("expected relevant_answered_requests in JSON, got %+v", nextJSON["relevant_answered_requests"])
 	}
 
-	// 4. POST /api/v1/requests/{ref}/promote promotes to decision.
+	// 4. POST /api/v1/requests/{ref}/promote promotes to decision, and text rendering formats KRequest links cleanly.
 	var prom core.PromoteResult
 	if code := e.person.json("POST", "/api/v1/requests/"+q.Ref+"/promote", map[string]any{
 		"to":    "decision",
@@ -111,6 +111,17 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 	}
 	if prom.TargetType != core.KDesign || prom.TargetCode == "" || prom.LinkID == 0 {
 		t.Fatalf("unexpected promote result: %+v", prom)
+	}
+	code, designTxt := e.person.do("GET", "/api/v1/design/"+prom.TargetCode+"?format=text&project="+e.project.Key, nil)
+	if code != 200 {
+		t.Fatalf("get design text: %d %s", code, designTxt)
+	}
+	if !strings.Contains(string(designTxt), "request "+q.Ref+" "+q.Title) {
+		t.Fatalf("design text missing rendered KRequest link:\n%s", designTxt)
+	}
+	// Also verify KInstruction rendering in linkLine.
+	if got := linkLine(&core.Link{Rel: "relates", Direction: "in", Item: core.KItem{Type: core.KInstruction, ID: 7, Title: "Use WAL", State: "proposed"}}); !strings.Contains(got, "instruction #7 Use WAL (unapproved)") {
+		t.Fatalf("linkLine(KInstruction) = %q", got)
 	}
 
 	// 5. GET /api/v1/reports/requests returns deflection, promotion, and volume stats.

@@ -247,7 +247,7 @@ var (
 // end resolves a LinkEnd to a type and id (or a ref for files and URLs).
 // scope is the source's project, for finding glossary terms and notes by
 // name.
-func (s *Service) end(ctx context.Context, q queryer, e LinkEnd, scope *int64) (typ string, id int64, ref string, err error) {
+func (s *Service) end(ctx context.Context, q queryer, actor *Actor, e LinkEnd, scope *int64) (typ string, id int64, ref string, err error) {
 	typ = strings.ToLower(strings.TrimSpace(e.Type))
 	ref = strings.TrimSpace(e.Ref)
 	if typ == "" {
@@ -303,23 +303,20 @@ func (s *Service) end(ctx context.Context, q queryer, e LinkEnd, scope *int64) (
 		}
 		return typ, r, "", nil
 	case KRequest:
-		if e.ID != 0 {
+		if e.ID > 0 {
 			return typ, e.ID, "", nil
-		}
-		if n, perr := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); perr == nil {
-			return typ, n, "", nil
 		}
 		key := cmp(strings.TrimSpace(e.Key), ref)
 		if key == "" {
 			return "", 0, "", invalid("which request? Give its id or reference")
 		}
-		id, err = s.resolveRequestIDLoose(ctx, q, key, scope)
+		id, err = s.resolveRequestID(ctx, q, actor, key)
 		return typ, id, "", err
 	case KInstruction:
-		if e.ID != 0 {
+		if e.ID > 0 {
 			return typ, e.ID, "", nil
 		}
-		if n, perr := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); perr == nil {
+		if n, perr := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); perr == nil && n > 0 {
 			return typ, n, "", nil
 		}
 		return "", 0, "", invalid("which instruction? Give its id")
@@ -791,7 +788,7 @@ func (s *Service) addLink(ctx context.Context, t *tx, actor *Actor, in LinkInput
 	if len(in.Note) > 1000 {
 		return 0, KItem{}, invalid("a link note can be at most 1000 characters")
 	}
-	ft, fid, _, err := s.end(ctx, t, in.From, nil)
+	ft, fid, _, err := s.end(ctx, t, actor, in.From, nil)
 	if err != nil {
 		return 0, KItem{}, err
 	}
@@ -799,7 +796,7 @@ func (s *Service) addLink(ctx context.Context, t *tx, actor *Actor, in LinkInput
 	if err != nil {
 		return 0, KItem{}, err
 	}
-	tt, tid, tref, err := s.end(ctx, t, in.To, scope)
+	tt, tid, tref, err := s.end(ctx, t, actor, in.To, scope)
 	if err != nil {
 		return 0, KItem{}, err
 	}
@@ -993,7 +990,7 @@ func (s *Service) ItemLinks(ctx context.Context, actor *Actor, at LinkEnd) ([]*L
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
 	}
-	typ, id, _, err := s.end(ctx, s.db.R, at, nil)
+	typ, id, _, err := s.end(ctx, s.db.R, actor, at, nil)
 	if err != nil {
 		return nil, err
 	}

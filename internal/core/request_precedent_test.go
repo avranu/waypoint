@@ -103,6 +103,39 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 	if dedupCount != 1 {
 		t.Fatalf("open_dedup event count = %d, want 1", dedupCount)
 	}
+
+	// Identical question filed on two DIFFERENT issues must create two distinct requests.
+	iss2, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Second migration task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinctIss, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss2.Key,
+		Title:     "Should we squash the database migrations before shipping?",
+		Questions: []Question{{Question: "Should we squash the database migrations before shipping?"}},
+	})
+	if err != nil || !created || distinctIss.ID == first.ID {
+		t.Fatalf("distinct issue should not dedup: id=%d first=%d created=%v err=%v", distinctIss.ID, first.ID, created, err)
+	}
+
+	// Identical question filed by a DIFFERENT user in the same project must NOT dedup.
+	cara := r.user("cara", false)
+	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "cara", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	caraAgent := agentActor(cara, "anthropic/claude-code")
+	caraReq, created, err := r.s.CreateRequest(r.ctx, caraAgent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Should we squash the database migrations before shipping?",
+		Questions: []Question{{Question: "Should we squash the database migrations before shipping?"}},
+	})
+	if err != nil || !created || caraReq.ID == first.ID {
+		t.Fatalf("distinct user should not dedup: id=%d first=%d created=%v err=%v", caraReq.ID, first.ID, created, err)
+	}
 }
 
 func TestLookupPrecedentAndVisibility(t *testing.T) {
@@ -303,12 +336,203 @@ func TestRelevantAnsweredRequests(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("read-only LookupPrecedent: %v", err)
 	}
+	// PermRequestsRead-only token with RecordCheck: true gets hits cleanly but writes 0 telemetry rows.
+	readOnlyPerm := *r.agent
+	readOnlyPerm.Permissions = PermissionSet{PermRequestsRead: true, PermIssuesRead: true}
+	roPermRes, err := r.s.LookupPrecedent(r.ctx, &readOnlyPerm, PrecedentLookupInput{
+		Issue:        child.Key,
+		AnsweredOnly: true,
+		RecordCheck:  true,
+	})
+	if err != nil {
+		t.Fatalf("PermRequestsRead-only LookupPrecedent: %v", err)
+	}
+	if len(roPermRes.Hits) != 1 || roPermRes.Hits[0].Ref != pReq.Ref {
+		t.Fatalf("PermRequestsRead-only LookupPrecedent hits = %+v, want [%s]", roPermRes.Hits, pReq.Ref)
+	}
 	var roEvents int
 	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_precedent_events WHERE kind = 'precedent_hit'`).Scan(&roEvents); err != nil {
 		t.Fatal(err)
 	}
 	if roEvents != 0 {
-		t.Fatalf("read-only LookupPrecedent wrote %d precedent_hit events, want 0", roEvents)
+		t.Fatalf("read-only/PermRequestsRead-only LookupPrecedent wrote %d precedent_hit events, want 0", roEvents)
+	}
+
+	// Project-scoped token calling RelevantAnsweredRequests(UndeliveredOnly: true) must NOT see other projects or personal requests.
+	p2 := r.project(r.admin, "Beta", "kanban")
+	if err := r.s.SetMember(r.ctx, r.admin, p2.Key, "ana", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	p2Req := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   p2.Key,
+		Title:     "Beta secret question?",
+		Questions: []Question{{Question: "Beta secret question?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, p2Req.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Beta secret answer."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	meReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   "me",
+		Title:     "Personal private question?",
+		Questions: []Question{{Question: "Personal private question?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, meReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Personal secret answer."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scoped := *r.agent
+	scoped.Scope = map[int64]int{r.p.ID: RoleEditor}
+	scopedUndel, err := r.s.RelevantAnsweredRequests(r.ctx, &scoped, RelevantAnsweredQuery{UndeliveredOnly: true, Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range scopedUndel {
+		if it.Ref == p2Req.Ref || it.Ref == meReq.Ref {
+			t.Fatalf("project-scoped token leaked out-of-scope undelivered request %s: %+v", it.Ref, scopedUndel)
+		}
+	}
+	if len(scopedUndel) != 1 || scopedUndel[0].Ref != pReq.Ref {
+		t.Fatalf("project-scoped undelivered = %+v, want only [%s]", scopedUndel, pReq.Ref)
+	}
+}
+
+func TestAutoClosedAndNotAQuestionExcludedFromPrecedentAndPromote(t *testing.T) {
+	r := newReqEnv(t)
+	iss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Deployment pipeline timeout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	autoClosed := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Increase deployment pipeline timeout to 30m?",
+		Questions: []Question{{Question: "Increase deployment pipeline timeout to 30m?"}},
+	})
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET state = ?, decision = ?, note = ?, decided_at = ? WHERE id = ?`,
+		RequestDismissed, closedByWatch, "Closed automatically: PR #42 merged", r.s.nowMS(), autoClosed.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	notQ := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Deployment pipeline timeout status check?",
+		Questions: []Question{{Question: "Deployment pipeline timeout status check?"}},
+	})
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET state = ?, decision = ?, note = ?, decided_at = ? WHERE id = ?`,
+		RequestDismissed, "dismiss", notAQuestion, r.s.nowMS(), notQ.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Neither should appear in LookupPrecedent or RelevantAnsweredRequests.
+	res, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project: r.p.Key,
+		Issue:   iss.Key,
+		Title:   "Increase deployment pipeline timeout to 30m?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 0 {
+		t.Fatalf("auto-closed/notAQuestion leaked into LookupPrecedent: %+v", res.Hits)
+	}
+	rel, err := r.s.RelevantAnsweredRequests(r.ctx, r.agent, RelevantAnsweredQuery{Issue: iss.Key, Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rel) != 0 {
+		t.Fatalf("auto-closed/notAQuestion leaked into RelevantAnsweredRequests: %+v", rel)
+	}
+
+	// Neither may be promoted.
+	if _, err := r.s.PromoteRequest(r.ctx, r.ana, autoClosed.Ref, PromoteRequestInput{To: "decision"}); !IsInvalid(err) {
+		t.Fatalf("promoting auto-closed request: err=%v, want invalid", err)
+	}
+	if _, err := r.s.PromoteRequest(r.ctx, r.ana, notQ.Ref, PromoteRequestInput{To: "decision"}); !IsInvalid(err) {
+		t.Fatalf("promoting notAQuestion dismissed request: err=%v, want invalid", err)
+	}
+}
+
+func TestRequestLinkResolutionRespectsPersonalScopeAndVisibility(t *testing.T) {
+	r := newReqEnv(t)
+	iss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Link target resolution"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	projReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Project R-1 question",
+		Questions: []Question{{Question: "Project R-1 question"}},
+	})
+	meReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   "me",
+		Title:     "Personal me:R-1 question",
+		Questions: []Question{{Question: "Personal me:R-1 question"}},
+	})
+
+	// Linking from a project issue to "request:me:R-1" must resolve to meReq (NOT projReq).
+	link, err := r.s.AddItemLink(r.ctx, r.ana, LinkInput{
+		From: LinkEnd{Type: KIssue, ID: iss.ID},
+		To:   LinkEnd{Ref: "request:" + meReq.Ref},
+		Rel:  "relates",
+	})
+	if err != nil {
+		t.Fatalf("link request:me:R-1: %v", err)
+	}
+	if link.Item.ID != meReq.ID || link.Item.Key != meReq.Ref || link.Item.ID == projReq.ID {
+		t.Fatalf("request:me:R-1 resolved to %+v, want %s (id=%d)", link.Item, meReq.Ref, meReq.ID)
+	}
+
+	// An invisible project's R-1 must not collide with bare R-1 for another user.
+	secretProj := r.project(r.admin, "Secret", "kanban")
+	if _, _, err := r.s.CreateRequest(r.ctx, r.admin, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   secretProj.Key,
+		Title:     "Secret R-1",
+		Questions: []Question{{Question: "Secret R-1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cara := r.user("cara_link", false)
+	caraProj := r.project(r.admin, "Cara", "kanban")
+	if err := r.s.SetMember(r.ctx, r.admin, caraProj.Key, "cara_link", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	caraReq, _, err := r.s.CreateRequest(r.ctx, cara, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   caraProj.Key,
+		Title:     "Cara R-1",
+		Questions: []Question{{Question: "Cara R-1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err := r.s.ItemLinks(r.ctx, cara, LinkEnd{Type: KRequest, Ref: "R-1"})
+	if err != nil {
+		t.Fatalf("cara ItemLinks(R-1) collided with invisible project: %v", err)
+	}
+	if len(links) != 0 {
+		t.Fatalf("expected 0 links on %s, got %+v", caraReq.Ref, links)
+	}
+
+	// KInstruction with non-positive id must be rejected.
+	if _, err := r.s.ItemLinks(r.ctx, r.ana, LinkEnd{Type: KInstruction, Ref: "0"}); !IsInvalid(err) {
+		t.Fatalf("instruction 0: err=%v, want invalid", err)
+	}
+	if _, err := r.s.ItemLinks(r.ctx, r.ana, LinkEnd{Type: KInstruction, Ref: "-5"}); !IsInvalid(err) {
+		t.Fatalf("instruction -5: err=%v, want invalid", err)
 	}
 }
 
@@ -531,12 +755,38 @@ func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
 		t.Fatalf("rep.Project = %q, want %q", rep.Project, r.p.Key)
 	}
 
-	// Viewer (bob) querying -p PROJECT must NOT see ana's deflection events.
+	// Viewer (bob) querying -p PROJECT must NOT see ana's deflection events or escalations in autonomy stats.
 	bobRep, err := r.s.RequestReport(r.ctx, r.bob, RequestsReportQuery{Project: r.p.Key, Days: 30})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bobRep.Deflection.OpenDedupHits != 0 || bobRep.Deflection.PrecedentHits != 0 || bobRep.Deflection.TotalDeflections != 0 {
 		t.Fatalf("viewer bob saw ana's deflection events: %+v", bobRep.Deflection)
+	}
+	if bobRep.Autonomy.EscalatedTasks != 0 || bobRep.Autonomy.TotalEscalations != 0 {
+		t.Fatalf("viewer bob saw ana's escalations in autonomy stats: %+v", bobRep.Autonomy)
+	}
+
+	// Linking a request to a file or issue must NOT increment PromotedCount (only design/glossary/instruction count).
+	if _, err := r.s.AddItemLink(r.ctx, r.ana, LinkInput{
+		From: LinkEnd{Type: KRequest, ID: openOld.ID},
+		To:   LinkEnd{Type: KFile, Ref: "internal/core/requests.go"},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.AddItemLink(r.ctx, r.ana, LinkInput{
+		From: LinkEnd{Type: KRequest, ID: openOld.ID},
+		To:   LinkEnd{Type: KIssue, ID: t4.ID},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repAfterNonPromo, err := r.s.RequestReport(r.ctx, r.ana, RequestsReportQuery{Project: r.p.Key, Days: 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repAfterNonPromo.Deflection.PromotedCount != 1 {
+		t.Fatalf("file/issue link inflated PromotedCount to %d, want 1", repAfterNonPromo.Deflection.PromotedCount)
 	}
 }

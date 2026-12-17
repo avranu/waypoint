@@ -71,11 +71,31 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 		t.Fatalf("wp brief missing relevant answered requests:\n%s", briefOut)
 	}
 
-	// 4. wp request promote R-N --to decision|glossary|instruction (including bare numeric ref + -p project)
+	// 4. wp request promote R-N --to decision|glossary|instruction (bare numeric ref + personal me:R-1 promoted into -p project)
 	s.asHuman()
 	promBare := s.wp("request", "promote", "1", "-p", s.project.Key, "--to", "decision", "--title", "API cache eviction policy bare")
 	if !strings.Contains(promBare, "Promoted "+req1.Ref) || !strings.Contains(promBare, "decision") {
 		t.Fatalf("promote bare numeric ref: %s", promBare)
+	}
+	// Personal request me:R-1 promoted into s.project.Key via -p must resolve me:R-1 (NOT rewrite to project:R-1).
+	meReq, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+		Kind:      core.RequestQuestion,
+		Project:   "me",
+		Title:     "Personal retry backoff convention?",
+		Questions: []core.Question{{Question: "Personal retry backoff convention?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.svc.DecideRequest(ctx, s.me, meReq.Ref, core.RequestDecision{
+		Decision: "answer",
+		Answers:  []core.Answer{{Text: "Use exponential backoff capped at 30s."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	promMe := s.wp("request", "promote", meReq.Ref, "-p", s.project.Key, "--to", "decision", "--title", "Retry backoff policy")
+	if !strings.Contains(promMe, "Promoted "+meReq.Ref) || !strings.Contains(promMe, "decision") {
+		t.Fatalf("promote personal me:R-1 into project: %s", promMe)
 	}
 	promDec := s.wp("request", "promote", req1.Ref, "--to", "decision", "--title", "API cache eviction policy")
 	if !strings.Contains(promDec, "Promoted "+req1.Ref) || !strings.Contains(promDec, "decision") {

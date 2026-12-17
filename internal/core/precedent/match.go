@@ -360,6 +360,9 @@ func MatchOpenDuplicate(q Query, open []Candidate) *Hit {
 	var bestID int64
 
 	for _, c := range open {
+		if q.IssueID > 0 && c.IssueID > 0 && q.IssueID != c.IssueID {
+			continue
+		}
 		cTitleNorm := Normalize(c.Title)
 		cText := candidateMatchText(c)
 		cPrimaryNorm := Normalize(cText)

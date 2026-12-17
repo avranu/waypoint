@@ -63,6 +63,11 @@ func TestMatchOpenDuplicate(t *testing.T) {
 		t.Fatalf("shared PR anchor: got %+v, want ID 2", hit)
 	}
 
+	// Identical question on two DIFFERENT issues must NOT dedup
+	if hit := MatchOpenDuplicate(Query{Title: "Should we squash the database migrations before shipping?", IssueID: 20}, open); hit != nil {
+		t.Fatalf("distinct issue should not dedup, got %+v", hit)
+	}
+
 	// Conflicting PR anchor must NOT dedup
 	if hit := MatchOpenDuplicate(Query{Title: "Merge PR #681 into main?"}, open); hit != nil {
 		t.Fatalf("conflicting PR anchor should not dedup, got %+v", hit)

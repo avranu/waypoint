@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/precedent"
@@ -83,66 +82,6 @@ func FormatPrecedentHints(hits []PrecedentHit, maxHits, maxChars int) string {
 // FormatAnsweredBlock formats compact answered request summaries within strict char bounds.
 func FormatAnsweredBlock(header string, items []AnsweredSummary, maxItems, maxChars int) string {
 	return precedent.FormatAnsweredBlock(header, items, maxItems, maxChars)
-}
-
-// resolveRequestIDLoose resolves a request reference ("WP:R-12", "R-12", "12")
-// for knowledge_links endpoints without needing an Actor (access is checked by kitem/canEditSource).
-func (s *Service) resolveRequestIDLoose(ctx context.Context, q queryer, ref string, scope *int64) (int64, error) {
-	ref = strings.TrimSpace(ref)
-	if n, err := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); err == nil && n > 0 {
-		return n, nil
-	}
-	m := requestRefRE.FindStringSubmatch(ref)
-	if m == nil {
-		return 0, notFound("request " + ref)
-	}
-	number, _ := strconv.Atoi(m[2])
-	projRef := strings.TrimSpace(m[1])
-	var id int64
-	switch {
-	case projRef != "" && !strings.EqualFold(projRef, "me"):
-		p, err := s.projectByRef(ctx, q, projRef)
-		if err != nil {
-			return 0, notFound("request " + ref)
-		}
-		err = q.QueryRowContext(ctx, `SELECT id FROM requests WHERE project_id = ? AND number = ? ORDER BY id DESC LIMIT 1`, p.ID, number).Scan(&id)
-		if err != nil {
-			return 0, notFound("request " + ref)
-		}
-		return id, nil
-	case scope != nil:
-		err := q.QueryRowContext(ctx, `SELECT id FROM requests WHERE project_id = ? AND number = ? ORDER BY id DESC LIMIT 1`, *scope, number).Scan(&id)
-		if err == nil {
-			return id, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
-		}
-	}
-	rows, err := q.QueryContext(ctx, `SELECT id FROM requests WHERE number = ? ORDER BY id DESC LIMIT 2`, number)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var x int64
-		if err := rows.Scan(&x); err != nil {
-			return 0, err
-		}
-		ids = append(ids, x)
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	switch len(ids) {
-	case 0:
-		return 0, notFound("request " + ref)
-	case 1:
-		return ids[0], nil
-	default:
-		return 0, invalid("%s is ambiguous; use KEY:R-%d", strings.ToUpper(ref), number)
-	}
 }
 
 func (s *Service) requestKItem(ctx context.Context, q queryer, actor *Actor, id int64) (*KItem, error) {
@@ -265,13 +204,17 @@ func extractFirstQuestion(payload string) string {
 	return strings.TrimSpace(p.Questions[0].Question)
 }
 
-func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64) ([]precedent.Candidate, error) {
+func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, onlyOwnUser bool) ([]precedent.Candidate, error) {
 	vis, vargs := requestVisible(actor, "r")
 	where := []string{vis, "r.kind = ?", "r.state = ?"}
 	args := append(vargs, RequestQuestion, RequestOpen)
 	if projectID.Valid {
 		where = append(where, "r.project_id = ?")
 		args = append(args, projectID.Int64)
+		if onlyOwnUser {
+			where = append(where, "r.user_id = ?")
+			args = append(args, actor.ID())
+		}
 	} else {
 		where = append(where, "r.project_id IS NULL AND r.user_id = ?")
 		args = append(args, actor.ID())
@@ -310,7 +253,7 @@ func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, act
 // findOpenDuplicateQuestionTx checks open question requests in the same scope
 // for a deterministic duplicate before inserting a new question request.
 func (s *Service) findOpenDuplicateQuestionTx(ctx context.Context, t *tx, actor *Actor, projectID, issueID sql.NullInt64, in RequestInput, at int64) (int64, bool, error) {
-	openCands, err := s.loadOpenQuestionCandidates(ctx, t, actor, projectID)
+	openCands, err := s.loadOpenQuestionCandidates(ctx, t, actor, projectID, true)
 	if err != nil {
 		return 0, false, err
 	}
@@ -438,7 +381,7 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 	res := &PrecedentLookupResult{Hits: []PrecedentHit{}}
 
 	if !in.AnsweredOnly {
-		openCands, err := s.loadOpenQuestionCandidates(ctx, s.db.R, actor, projectID)
+		openCands, err := s.loadOpenQuestionCandidates(ctx, s.db.R, actor, projectID, true)
 		if err != nil {
 			return nil, err
 		}
@@ -474,7 +417,7 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 	}
 	res.HintText = precedent.FormatHints(res.Hits, limit, precedent.DefaultMaxHintChars)
 
-	if in.RecordCheck && !actor.ReadOnly && res.OpenDuplicate == nil && len(res.Hits) > 0 {
+	if in.RecordCheck && !actor.ReadOnly && actor.Need(PermRequestsCreate) == nil && res.OpenDuplicate == nil && len(res.Hits) > 0 {
 		top := res.Hits[0]
 		matchedRef := cmp(top.Ref, top.Title)
 		var issueArg any
@@ -540,7 +483,8 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 		return rows.Err()
 	}
 
-	answeredFilter := `r.kind = 'question' AND r.state IN ('answered','approved','denied','done','dismissed','applied') AND (trim(r.answer) != '' OR trim(r.note) != '')`
+	answeredFilter := `r.kind = 'question' AND r.state = 'answered' AND r.decision NOT IN (?, ?) AND (trim(r.answer) != '' OR (trim(r.note) != '' AND r.note != ?))`
+	answeredArgs := []any{closedByWatch, closedInSession, notAQuestion}
 
 	// 1. Same issue or parent issue answered requests.
 	if issueID > 0 || parentIssueID > 0 {
@@ -551,7 +495,7 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 		if parentIssueID > 0 && parentIssueID != issueID {
 			ids = append(ids, parentIssueID)
 		}
-		args := append(slices.Clone(vargs), int64Args(ids)...)
+		args := append(append(slices.Clone(vargs), answeredArgs...), int64Args(ids)...)
 		if err := scanRows(vis+` AND `+answeredFilter+` AND r.issue_id IN (`+placeholders(len(ids))+`)`, args, 30); err != nil {
 			return nil, err
 		}
@@ -559,12 +503,12 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 
 	// 2. Recent answered requests in project (or visible scope).
 	if projectID.Valid {
-		args := append(slices.Clone(vargs), projectID.Int64)
+		args := append(append(slices.Clone(vargs), answeredArgs...), projectID.Int64)
 		if err := scanRows(vis+` AND `+answeredFilter+` AND r.project_id = ?`, args, 150); err != nil {
 			return nil, err
 		}
 	} else {
-		if err := scanRows(vis+` AND `+answeredFilter, slices.Clone(vargs), 150); err != nil {
+		if err := scanRows(vis+` AND `+answeredFilter, append(slices.Clone(vargs), answeredArgs...), 150); err != nil {
 			return nil, err
 		}
 	}
@@ -587,7 +531,7 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 			}
 		}
 		if len(extraIDs) > 0 {
-			args := append(slices.Clone(vargs), int64Args(extraIDs)...)
+			args := append(append(slices.Clone(vargs), answeredArgs...), int64Args(extraIDs)...)
 			if err := scanRows(vis+` AND `+answeredFilter+` AND r.id IN (`+placeholders(len(extraIDs))+`)`, args, len(extraIDs)); err != nil {
 				return nil, err
 			}
@@ -702,7 +646,8 @@ func (s *Service) RelevantAnsweredRequests(ctx context.Context, actor *Actor, in
 		limit = precedent.DefaultMaxAnsweredItems
 	}
 	if in.UndeliveredOnly {
-		args := []any{actor.ID()}
+		vis, vargs := requestVisible(actor, "r")
+		args := append(slices.Clone(vargs), actor.ID())
 		for _, st := range decidedStates {
 			args = append(args, st)
 		}
@@ -710,7 +655,7 @@ func (s *Service) RelevantAnsweredRequests(ctx context.Context, actor *Actor, in
 		if actor.Session != 0 {
 			mine, args = " AND r.session_id = ?", append(args, actor.Session)
 		}
-		list, err := s.loadRequests(ctx, actor, false, `r.user_id = ? AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = '' AND r.state IN (`+placeholders(len(decidedStates))+`)`+mine+` ORDER BY r.decided_at DESC, r.id DESC LIMIT 12`, args...)
+		list, err := s.loadRequests(ctx, actor, false, vis+` AND r.user_id = ? AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = '' AND r.state IN (`+placeholders(len(decidedStates))+`)`+mine+` ORDER BY r.decided_at DESC, r.id DESC LIMIT 12`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -823,6 +768,12 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 	req := list[0]
 	if !req.IsDecided() {
 		return nil, invalid("request %s is %s; only decided requests can be promoted", req.Ref, req.State)
+	}
+	if req.Decision == closedByWatch || req.Decision == closedInSession {
+		return nil, invalid("request %s was closed automatically and cannot be promoted", req.Ref)
+	}
+	if req.State == RequestDismissed && (strings.TrimSpace(req.Note) == "" || req.Note == notAQuestion) {
+		return nil, invalid("request %s was dismissed without a decision and cannot be promoted", req.Ref)
 	}
 	answerText := strings.TrimSpace(req.Answer)
 	if answerText == "" {
@@ -1155,16 +1106,17 @@ func (s *Service) RequestReport(ctx context.Context, actor *Actor, q RequestsRep
 	rep.Deflection.TotalDeflections = rep.Deflection.OpenDedupHits + rep.Deflection.PrecedentHits
 	rep.Deflection.DeflectionRate = precedent.RatePercent(rep.Deflection.TotalDeflections, questionCreated+rep.Deflection.TotalDeflections)
 
-	// 4. Promoted requests in window via knowledge_links.
+	// 4. Promoted requests in window via knowledge_links (durable knowledge targets only).
 	// #nosec G202 -- scopeWhere uses fixed SQL fragments with bound args
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT r.id)
 		FROM knowledge_links kl
-		JOIN requests r ON (kl.src_type = 'request' AND kl.src_id = r.id) OR (kl.dst_type = 'request' AND kl.dst_id = r.id)
+		JOIN requests r ON (kl.src_type = 'request' AND kl.src_id = r.id AND kl.dst_type IN ('design', 'glossary', 'instruction'))
+			OR (kl.dst_type = 'request' AND kl.dst_id = r.id AND kl.src_type IN ('design', 'glossary', 'instruction'))
 		WHERE `+scopeWhere+` AND kl.created_at >= ?`, append(slices.Clone(scopeArgs), since)...).Scan(&rep.Deflection.PromotedCount); err != nil {
 		return nil, err
 	}
 
-	// 5. Task autonomy rate: completed tasks in window with 0 human escalations.
+	// 5. Task autonomy rate: completed tasks in window with 0 visible human escalations.
 	issueWhere := []string{
 		"st.category = 'done'",
 		"i.resolved_at >= ?",
@@ -1181,10 +1133,11 @@ func (s *Service) RequestReport(ctx context.Context, actor *Actor, q RequestsRep
 		issueArgs = append(issueArgs, margs...)
 	}
 
+	subArgs := append(slices.Clone(vargs), notAQuestion)
 	// #nosec G202 -- fixed clauses with bound args
 	arows, err := s.db.R.QueryContext(ctx, `SELECT i.id,
 		(SELECT count(*) FROM requests r
-		 WHERE r.state != 'withdrawn' AND r.note != ? AND (
+		 WHERE `+vis+` AND r.state != 'withdrawn' AND r.note != ? AND (
 		   r.issue_id = i.id
 		   OR (r.issue_id IS NULL AND r.session_id IS NOT NULL AND EXISTS (
 		     SELECT 1 FROM agent_runs ar
@@ -1195,7 +1148,7 @@ func (s *Service) RequestReport(ctx context.Context, actor *Actor, q RequestsRep
 		 ))
 		FROM issues i
 		JOIN statuses st ON st.id = i.status_id
-		WHERE `+strings.Join(issueWhere, " AND "), append([]any{notAQuestion}, issueArgs...)...)
+		WHERE `+strings.Join(issueWhere, " AND "), append(subArgs, issueArgs...)...)
 	if err != nil {
 		return nil, err
 	}
