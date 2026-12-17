@@ -12,6 +12,13 @@ import (
 // transient provider outage to clear (WP-2521).
 const ReflexionKindArbiterWait = "arbiter_wait"
 
+// Computed ActionHint values populated on sanitized blind stage views.
+const (
+	ActionHintStageDone  = "stage_done"
+	ActionHintShip       = "ship"
+	ActionHintShipReview = "ship_review"
+)
+
 func hasDeliverableReflexion(entries []ReflexionEntry) bool {
 	for _, e := range entries {
 		if e.Kind == ReflexionKindArbiterWait || len(e.Notes) == 0 {
@@ -60,10 +67,36 @@ func CountArbiterWaits(reflexion []ReflexionEntry, auditID int64) (count int, re
 	return count, retryAfter
 }
 
+// isFallbackShipped reports whether a fallback_ship batch has already finished
+// shipping (a later stage reached StateDone and no active/failed/pending stage
+// remains).
+func isFallbackShipped(runs []StageRun) bool {
+	fbIdx := -1
+	for i, r := range runs {
+		if IsActiveState(r.State) || r.State == StateFailed || r.State == StatePending {
+			return false
+		}
+		if r.State == StateFallback && fbIdx < 0 {
+			fbIdx = i
+		}
+	}
+	if fbIdx < 0 {
+		return false
+	}
+	for i := fbIdx + 1; i < len(runs); i++ {
+		if runs[i].State == StateDone {
+			return true
+		}
+	}
+	return false
+}
+
 // SelectVisibleStage chooses the single stage an agent caller should see for a
 // blind structured workflow (WP-2521). Prioritizes active stages first, then
 // the earliest failed/fallback/aborted/pending stage so a failed early stage
-// (e.g. Plan) is never hidden behind a trailing skipped Verify & Ship stage.
+// (e.g. Plan) is never hidden behind a trailing skipped Verify & Ship stage,
+// while a fallback workflow that already finished shipping surfaces its done
+// terminal stage.
 func SelectVisibleStage(runs []StageRun) (StageRun, bool) {
 	if len(runs) == 0 {
 		return StageRun{}, false
@@ -71,6 +104,13 @@ func SelectVisibleStage(runs []StageRun) (StageRun, bool) {
 	for _, r := range runs {
 		if IsActiveState(r.State) {
 			return r, true
+		}
+	}
+	if isFallbackShipped(runs) {
+		for i := len(runs) - 1; i >= 0; i-- {
+			if runs[i].State == StateDone {
+				return runs[i], true
+			}
 		}
 	}
 	for _, target := range []string{StateFailed, StateFallback, StateAborted, StatePending} {
@@ -88,6 +128,31 @@ func SelectVisibleStage(runs []StageRun) (StageRun, bool) {
 	return runs[len(runs)-1], true
 }
 
+// ComputeActionHint derives the exact CLI action hint for visible from the
+// full unsanitized batch runs before SanitizeBlindStage clears StageIndex and
+// ReviewEnabled (WP-2521).
+func ComputeActionHint(runs []StageRun, visible StageRun) string {
+	if visible.State != StateWorking && visible.State != StateRevising {
+		return ""
+	}
+	hasFallback := false
+	for _, r := range runs {
+		if r.State == StateFallback {
+			hasFallback = true
+			break
+		}
+	}
+	lastIdx := len(runs) - 1
+	isFinalShip := (visible.StageID == "ship" || (lastIdx >= 0 && visible.StageIndex == lastIdx)) && !visible.ReviewEnabled
+	if isFinalShip {
+		if hasFallback {
+			return ActionHintShipReview
+		}
+		return ActionHintShip
+	}
+	return ActionHintStageDone
+}
+
 func stageDoneCommand(r StageRun, issueKey string) string {
 	switch {
 	case r.NonDiffReview:
@@ -100,12 +165,18 @@ func stageDoneCommand(r StageRun, issueKey string) string {
 }
 
 func isFinalShipStage(r StageRun, totalStages int) bool {
+	switch r.ActionHint {
+	case ActionHintShip, ActionHintShipReview:
+		return true
+	case ActionHintStageDone:
+		return false
+	}
 	if r.StageID == "ship" && !r.ReviewEnabled {
 		return true
 	}
-	// Blind single-stage views from GetIssueStageRuns have StageIndex zeroed and
-	// ReviewEnabled cleared by SanitizeBlindStage, so only match StageIndex == last
-	// when the stage is non-blind.
+	// Blind single-stage views from older servers without ActionHint have
+	// StageIndex zeroed and ReviewEnabled cleared by SanitizeBlindStage, so
+	// only match StageIndex == last when the stage is non-blind.
 	if !r.Blind && totalStages > 0 && r.StageIndex == totalStages-1 && !r.ReviewEnabled {
 		return true
 	}
@@ -115,8 +186,9 @@ func isFinalShipStage(r StageRun, totalStages int) bool {
 // EvaluateShipGate returns a refusal message when runs block `wp ship` or
 // `wp done`, or "" when shipping is permitted (WP-2076, WP-2353, WP-2521).
 // A skipped terminal stage without any active, failed, or pending stage never
-// blocks shipping.
-func EvaluateShipGate(runs []StageRun, issueKey string) string {
+// blocks shipping. When blindCaller is false (e.g. a direct human), person-
+// actionable recovery commands are shown even for blind stages.
+func EvaluateShipGate(runs []StageRun, issueKey string, blindCaller bool) string {
 	if len(runs) == 0 {
 		return ""
 	}
@@ -131,17 +203,17 @@ func EvaluateShipGate(runs []StageRun, issueKey string) string {
 				return ""
 			}
 			cmd := stageDoneCommand(r, issueKey)
-			if r.Blind {
+			if r.Blind && blindCaller {
 				return fmt.Sprintf("Cannot ship %s yet: complete deliverable %q and run `%s` first.", issueKey, r.StageName, cmd)
 			}
 			return fmt.Sprintf("Cannot ship %s yet: active structured stage %q (%s) must be completed with `%s` first.", issueKey, r.StageName, r.State, cmd)
 		case StateReviewing:
-			if r.Blind {
+			if r.Blind && blindCaller {
 				return fmt.Sprintf("Cannot ship %s yet: deliverable %q is still processing. End your turn and wait (check `wp stage status %s`).", issueKey, r.StageName, issueKey)
 			}
 			return fmt.Sprintf("Cannot ship %s yet: independent adversarial review for stage %q is still running (round %d/%d). Wait for the review to settle or have a person run `wp stage settle %s`.", issueKey, r.StageName, r.ReviewRound, r.MaxRounds, issueKey)
 		case StateFailed:
-			if r.Blind {
+			if r.Blind && blindCaller {
 				return fmt.Sprintf("Cannot ship %s: deliverable %q was not accepted and the workflow is stopped. Run `wp stage status %s`; if human direction is needed, use `wp request ask` with concrete options (ship branch, revise approach, or drop) and include branch and test status.", issueKey, r.StageName, issueKey)
 			}
 			return fmt.Sprintf("Cannot ship %s: structured stage %q failed adversarial review (%s). A person must review or abort the workflow (`wp stage abort %s -m \"reason\"`) or restart (`wp stage start %s`).", issueKey, r.StageName, kernel.FirstNonEmpty(r.LastSummary, "max rounds reached"), issueKey, issueKey)
@@ -153,7 +225,7 @@ func EvaluateShipGate(runs []StageRun, issueKey string) string {
 		}
 	}
 	if pending != nil {
-		if pending.Blind {
+		if pending.Blind && blindCaller {
 			return fmt.Sprintf("Cannot ship %s yet: structured workflow still has unfinished stages (check `wp stage status %s`).", issueKey, issueKey)
 		}
 		return fmt.Sprintf("Cannot ship %s yet: structured stage %q is still pending (check `wp stage status %s`).", issueKey, pending.StageName, issueKey)
@@ -183,6 +255,9 @@ func FinishStageRefusal(runs []StageRun, issueKey string, blindCaller bool) stri
 			}
 			return fmt.Sprintf("issue %s stage %q failed (%s); a person must abort (`wp stage abort %s -m \"reason\"`) or restart (`wp stage start %s`)", issueKey, r.StageName, kernel.FirstNonEmpty(r.LastSummary, "max rounds reached"), issueKey, issueKey)
 		}
+	}
+	if isFallbackShipped(runs) {
+		return fmt.Sprintf("issue %s structured stages are already complete", issueKey)
 	}
 	for _, r := range runs {
 		if r.State == StateFallback {
@@ -222,7 +297,7 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 	for _, r := range runs {
 		if r.State == StateWorking || r.State == StateRevising {
 			if isFinalShipStage(r, len(runs)) {
-				if hasFallback {
+				if hasFallback || r.ActionHint == ActionHintShipReview {
 					return fmt.Sprintf(`Next: run `+"`"+`wp ship --review %s -m "what you did" --summary "your reply"`+"`"+` (pre-PR review required).`, issueKey)
 				}
 				return fmt.Sprintf(`Next: verify checks and run `+"`"+`wp ship %s -m "what you did" --summary "your reply"`+"`"+`.`, issueKey)
@@ -246,6 +321,9 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 			return fmt.Sprintf("Next: a person may abort with `wp stage abort %s -m \"reason\"` or restart with `wp stage start %s`.", issueKey, issueKey)
 		}
 	}
+	if isFallbackShipped(runs) {
+		return "Next: all structured stages are complete."
+	}
 	if hasFallback {
 		return fmt.Sprintf(`Next: complete verification and ship via `+"`"+`wp ship --review %s -m "what you did" --summary "your reply"`+"`"+`.`, issueKey)
 	}
@@ -261,6 +339,16 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 		if r.State == StateAborted {
 			return fmt.Sprintf("Next: workflow was aborted; ship directly with `wp ship %s` or start a new workflow with `wp stage start %s`.", issueKey, issueKey)
 		}
+	}
+	allDone := true
+	for _, r := range runs {
+		if r.State != StateDone {
+			allDone = false
+			break
+		}
+	}
+	if allDone && len(runs) > 0 && runs[len(runs)-1].StageID == "ship" {
+		return "Next: all structured stages are complete."
 	}
 	return fmt.Sprintf(`Next: no blocking stages remain; ship via `+"`"+`wp ship %s -m "what you did" --summary "your reply"`+"`"+`.`, issueKey)
 }

@@ -378,7 +378,10 @@ func sanitizeRunsForCaller(actor *Actor, runs []StructuredStageRun) []Structured
 		return runs
 	}
 	if visible, ok := stages.SelectVisibleStage(runs); ok {
-		return []StructuredStageRun{SanitizeBlindStage(visible)}
+		hint := stages.ComputeActionHint(runs, visible)
+		san := SanitizeBlindStage(visible)
+		san.ActionHint = hint
+		return []StructuredStageRun{san}
 	}
 	return nil
 }
@@ -978,10 +981,13 @@ func (s *Service) reconcileReviewingStages(ctx context.Context) {
 	for i := range list {
 		st := list[i]
 		if st.AuditID != nil && *st.AuditID > 0 {
-			if _, retryAfter := stages.CountArbiterWaits(st.Reflexion, *st.AuditID); retryAfter > nowMS {
+			aid := *st.AuditID
+			if _, retryAfter := stages.CountArbiterWaits(st.Reflexion, aid); retryAfter > nowMS {
 				continue
 			}
-			s.settleStageFromAudit(ctx, &st, *st.AuditID)
+			// Run asynchronously like onStageAuditEvent so deferred arbiter LLM
+			// calls never block the 1-minute RunAutopilot scheduler tick (WP-2521).
+			s.goBG(func() { s.settleStageFromAudit(withoutLineLocks(context.WithoutCancel(ctx)), &st, aid) })
 		}
 	}
 }
@@ -1267,7 +1273,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 	}
 
 	if len(findings) > 0 {
-		if !stages.HasReviewReflexionForAudit(cur.Reflexion, auditID) {
+		if isDirectPerson(actor) || !stages.HasReviewReflexionForAudit(cur.Reflexion, auditID) {
 			cur.Reflexion = append(cur.Reflexion, stages.ReflexionEntry{
 				Round:    cur.ReviewRound,
 				Model:    reviewerModel,
@@ -1855,22 +1861,16 @@ func (s *Service) stageReviewChain(ctx context.Context, cur *StructuredStageRun,
 	if spec := strings.TrimSpace(cur.FollowupReviewModel); spec != "" {
 		if m, err := parseStageModel(spec); err == nil {
 			chain = authorFamilyLast([]AgentModel{m}, authorModel)
-			if slices.ContainsFunc(chain, func(cm AgentModel) bool { return cm.CLI == GatewayCLI }) {
-				weakest = reviewFloorBar
-			}
-			return chain, weakest, auditModelName(chain[0])
+			return chain, "", auditModelName(chain[0])
 		}
 	}
 	chain = authorFamilyLast(s.defaultAuditChain(ctx), authorModel)
-	if slices.ContainsFunc(chain, func(cm AgentModel) bool { return cm.CLI == GatewayCLI }) {
-		weakest = reviewFloorBar
-	}
 	if len(chain) > 0 {
 		label = auditModelName(chain[0])
 	} else {
 		label = "default"
 	}
-	return chain, weakest, label
+	return chain, "", label
 }
 
 // authorFamilyLast keeps reviewers of the author's own model family from
@@ -2508,6 +2508,10 @@ func (s *Service) stageBlocksTake(ctx context.Context, iss *Issue) bool {
 // checkStructuredShipGate blocks premature `wp ship` or `wp done` while an
 // issue is still in an earlier structured workflow stage (C5, 2465.15, 2465.28, 2507.12, 2525.13, WP-2521).
 func (s *Service) checkStructuredShipGate(ctx context.Context, issueID int64, issueKey string) string {
+	return s.checkStructuredShipGateFor(ctx, nil, issueID, issueKey)
+}
+
+func (s *Service) checkStructuredShipGateFor(ctx context.Context, actor *Actor, issueID int64, issueKey string) string {
 	if s.stages == nil || issueID == 0 {
 		return ""
 	}
@@ -2516,7 +2520,7 @@ func (s *Service) checkStructuredShipGate(ctx context.Context, issueID int64, is
 		s.log.WarnContext(ctx, "structured stage: ship gate", "issue", issueKey, "err", err)
 		return fmt.Sprintf("Cannot ship %s yet: its structured workflow stages couldn't be read; try again.", issueKey)
 	}
-	return stages.EvaluateShipGate(runs, issueKey)
+	return stages.EvaluateShipGate(runs, issueKey, !isDirectPerson(actor))
 }
 
 // recordShippedOutcome marks the final stage done (if present) and records

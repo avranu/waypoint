@@ -4,7 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -201,12 +206,59 @@ func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredSta
 	return authorModel
 }
 
+// arbiterWeakestModelName strips leading provider/CLI prefixes from a recorded
+// reviewer model and returns a concrete model identifier safe to pass as
+// gateway routing.weakest (never a gateway route or provider name).
+func arbiterWeakestModelName(reviewerModel string) string {
+	s := strings.TrimSpace(reviewerModel)
+	for {
+		head, rest, ok := strings.Cut(s, "/")
+		if !ok {
+			break
+		}
+		switch strings.ToLower(strings.TrimSpace(head)) {
+		case "gateway", "cursor", "claude", "anthropic", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
+			s = strings.TrimSpace(rest)
+			continue
+		}
+		break
+	}
+	if s == "" || !gatewayWeakestRE.MatchString(s) {
+		return ""
+	}
+	for _, route := range []string{"sonnet", "haiku", "opus", "grok", "claude", "anthropic", "audit", "review", "free", "fast", "best", "smart", "cheap"} {
+		if strings.EqualFold(s, route) {
+			return ""
+		}
+	}
+	return s
+}
+
+func isFreeUnrankedModel(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(low, ":free") || strings.HasSuffix(low, "-free")
+}
+
 func stageArbiterBar(reviewerModel string) string {
 	if strings.TrimSpace(reviewerModel) != "" {
 		rev := currentVersion(strength.Parse(reviewerModel, ""))
 		if rev.Known() {
+			// If the reviewer is stronger than trustedAuditBar (e.g. default
+			// cursor/grok-4.7-high or a Tier 3 flagship like gemini-4-neon), ask
+			// the gateway for at least the reviewer's own concrete model so it
+			// never serves a weaker model that strength.Compare would reject.
 			trusted := currentVersion(strength.Parse(trustedAuditBar, ""))
+			if v, _ := strength.Compare(trusted, rev); v == strength.Weaker {
+				if bare := arbiterWeakestModelName(reviewerModel); bare != "" {
+					return bare
+				}
+			}
 			if v, _ := strength.Compare(rev, trusted); v == strength.Weaker {
+				if rev.Effort != "" && rev.Effort != "minimal" && rev.Effort != "low" && rev.Effort != "medium" {
+					if bare := arbiterWeakestModelName(reviewerModel); bare != "" {
+						return bare
+					}
+				}
 				return reviewFloorBar
 			}
 		}
@@ -237,12 +289,49 @@ func classifyTransientArbiterError(err error, now time.Time) (bool, time.Time) {
 		}
 		return true, until
 	}
-	switch classifyModelError(err) {
-	case "timeout", "rate_limit", "quota", "server", "unavailable", "no_model_at_bar":
+	if errors.Is(err, context.DeadlineExceeded) {
 		return true, now.Add(defaultArbiterRetryBackoff)
-	default:
+	}
+	var be *badOutputError
+	if errors.As(err, &be) {
+		return true, now.Add(defaultArbiterRetryBackoff)
+	}
+	var le *llmError
+	if errors.As(err, &le) {
+		// Permanent HTTP 404/401/403/400 config/auth failures stay non-transient
+		// so misconfiguration cannot silently bypass stages via fallback_ship.
+		if le.noModelAtBar() || le.dailyQuota() ||
+			le.status == http.StatusTooManyRequests ||
+			le.status == http.StatusRequestTimeout ||
+			le.status >= 500 {
+			return true, now.Add(defaultArbiterRetryBackoff)
+		}
 		return false, time.Time{}
 	}
+	var me *modelError
+	if errors.As(err, &me) {
+		m := strings.ToLower(me.Error())
+		if strings.Contains(m, "not found") || strings.Contains(m, "unknown model") || strings.Contains(m, "no such model") {
+			return false, time.Time{}
+		}
+		if strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") ||
+			strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded") ||
+			strings.Contains(m, "overloaded") || strings.Contains(m, "upstream request failed") ||
+			strings.Contains(m, "capacity") || strings.Contains(m, "bad gateway") ||
+			strings.Contains(m, "temporarily unavailable") {
+			return true, now.Add(defaultArbiterRetryBackoff)
+		}
+		return false, time.Time{}
+	}
+	// Transient transport/network errors (gateway restart, TCP reset, EOF).
+	var netErr net.Error
+	var urlErr *url.Error
+	if errors.As(err, &netErr) || errors.As(err, &urlErr) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
+		return true, now.Add(defaultArbiterRetryBackoff)
+	}
+	return false, time.Time{}
 }
 
 func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, reviewerModel string, auditID int64, findings []string) stageArbiterVerdict {
@@ -324,12 +413,18 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 				unchecked: true,
 			}
 		}
-		// When the reviewer itself was an unranked model (e.g. a free gateway route),
-		// hold a ranked cross-family arbiter to trustedAuditBar instead of demanding
-		// apex-only Claude families that cross-family exclusion forbids (WP-2521).
+		// Unrecorded reviewer ("audit") stays strictly fail-closed per strength.Compare.
+		// For a recorded free unranked gateway model (e.g. muse-ember-1.1-free), hold
+		// the ranked cross-family arbiter to trustedAuditBar (Tier 2+). For any other
+		// recorded unrecognized model (which may be a newly released flagship), hold
+		// the arbiter to Tier 3 flagship (gemini-4-neon) instead of Claude-only apex.
 		baseline := revStrength
-		if !revStrength.Known() {
-			baseline = currentVersion(strength.Parse(trustedAuditBar, ""))
+		if !revStrength.Known() && !strings.EqualFold(strings.TrimSpace(reviewerModel), "audit") {
+			if isFreeUnrankedModel(reviewerModel) {
+				baseline = currentVersion(strength.Parse(trustedAuditBar, ""))
+			} else {
+				baseline = currentVersion(strength.Parse("gemini-4-neon", ""))
+			}
 		}
 		if v, reason := strength.Compare(arbStrength, baseline); v == strength.Weaker {
 			return stageArbiterVerdict{

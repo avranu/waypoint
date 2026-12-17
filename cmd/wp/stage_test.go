@@ -685,6 +685,41 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 			wantSub:   []string{"Plan", "[reviewing]", "end your turn and wait"},
 			forbidSub: []string{"arbiter", "settle"},
 		},
+		{
+			name: "blind_custom_final_stage_action_hint_ship",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "verify_ship", "stage_name": "Verify & Ship",
+				"state": "working", "blind": true, "action_hint": "ship",
+			}},
+			wantSub:   []string{"Verify & Ship", "[working]", "wp ship WP-2521"},
+			forbidSub: []string{"wp stage done"},
+		},
+		{
+			name: "blind_reviewed_ship_stage_action_hint_stage_done",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "ship", "stage_name": "Ship",
+				"state": "working", "blind": true, "action_hint": "stage_done",
+			}},
+			wantSub:   []string{"Ship", "[working]", "wp stage done WP-2521"},
+			forbidSub: []string{"wp ship"},
+		},
+		{
+			name: "blind_fallback_ship_action_hint_ship_review",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "ship", "stage_name": "Verify & Ship",
+				"state": "working", "blind": true, "action_hint": "ship_review",
+			}},
+			wantSub: []string{"Verify & Ship", "[working]", "wp ship --review WP-2521"},
+		},
+		{
+			name: "post_ship_fallback_reports_complete",
+			stages: []map[string]any{
+				{"stage_index": 0, "stage_id": "plan", "stage_name": "Plan", "state": "fallback", "blind": false},
+				{"stage_index": 1, "stage_id": "ship", "stage_name": "Verify & Ship", "state": "done", "blind": false},
+			},
+			wantSub:   []string{"Verify & Ship", "[done]", "all structured stages are complete"},
+			forbidSub: []string{"wp ship --review"},
+		},
 	}
 
 	for _, tc := range cases {

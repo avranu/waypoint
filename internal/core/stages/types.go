@@ -200,9 +200,13 @@ type StageRun struct {
 	ArtifactRef         string           `json:"artifact_ref,omitempty"`
 	LastSummary         string           `json:"last_summary,omitempty"`
 	Reflexion           []ReflexionEntry `json:"reflexion,omitempty"`
-	StartedAt           *time.Time       `json:"started_at,omitempty"`
-	FinishedAt          *time.Time       `json:"finished_at,omitempty"`
-	UpdatedAt           time.Time        `json:"updated_at"`
+	// ActionHint is a computed, non-persisted CLI guidance hint ("stage_done",
+	// "ship", or "ship_review") populated on sanitized blind stage views so
+	// `wp stage status` matches the server gate without leaking blind metadata.
+	ActionHint string     `json:"action_hint,omitempty"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
 // ActiveWorktree identifies a worktree/branch currently owned by an active
