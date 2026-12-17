@@ -72,23 +72,39 @@ type lineSnap struct {
 	Tried map[string]bool
 }
 
-// end_reason words of a candidate's row (migration 0187).
+// end_reason words of a candidate's row (migration 0187, WP-2520).
 const (
-	endMerged      = "merged"
-	endFailed      = "failed"
-	endConflict    = "conflict"
-	endLost        = "lost"
-	endNoRun       = "no_run"
-	endNoMerge     = "no_merge"
-	endLineChanged = "line_changed"
-	endBaseMoved   = "base_moved"
-	endHeadMoved   = "head_moved"
-	endRefused     = "refused"
-	endDuplicate   = "duplicate"
-	endBatchSplit  = "batch_split"
-	endUnreadable  = "unreadable"
-	endBaseRed     = "base_red"
+	endMerged             = "merged"
+	endFailed             = "failed"
+	endConflict           = "conflict"
+	endLost               = "lost"
+	endNoRun              = "no_run"
+	endNoMerge            = "no_merge"
+	endLineChanged        = "line_changed"
+	endBaseMoved          = "base_moved"
+	endHeadMoved          = "head_moved"
+	endFrontMergedOutside = "front_merged_outside"
+	endHeadAddedAhead     = "head_added_ahead"
+	endHeadLeftLine       = "head_left_line"
+	endHeadMovedAhead     = "head_moved_ahead"
+	endReordered          = "reordered"
+	endRefused            = "refused"
+	endDuplicate          = "duplicate"
+	endBatchSplit         = "batch_split"
+	endUnreadable         = "unreadable"
+	endBaseRed            = "base_red"
 )
+
+// isLineChangeEnd reports whether reason is one of the line/base mismatch
+// cancellation reasons (WP-2520).
+func isLineChangeEnd(reason string) bool {
+	switch reason {
+	case endLineChanged, endBaseMoved, endHeadMoved,
+		endFrontMergedOutside, endHeadAddedAhead, endHeadLeftLine, endHeadMovedAhead, endReordered:
+		return true
+	}
+	return false
+}
 
 type lineActionKind string
 
@@ -149,6 +165,65 @@ func (c lineCand) covers(es []lineEntry) int {
 	return len(rest)
 }
 
+// mismatchReason explains why c.covers(es) == 0 from the snapshot alone:
+// base_moved, head_moved_ahead, head_moved, head_left_line, reordered, or
+// head_added_ahead. Service.lineChangedWhy refines base_moved and
+// head_left_line with pull-request state (front_merged_outside or a head
+// that moved and left the line) when ending the row (WP-2520).
+func (c lineCand) mismatchReason(es []lineEntry) (end, why string) {
+	if c.Merged < 0 {
+		return endBaseMoved, "base moved under the candidate"
+	}
+	if c.Merged >= len(c.Heads) {
+		return endLineChanged, "the line changed under it"
+	}
+	rest := c.Heads[c.Merged:]
+	byID := make(map[int64]int, len(es))
+	for i, e := range es {
+		byID[e.PRID] = i
+	}
+	var ownMoved *stackHead
+	for i, h := range rest {
+		idx, ok := byID[h.PRID]
+		if !ok {
+			continue
+		}
+		if !sameSHA(es[idx].Head, h.SHA) {
+			if i < len(rest)-1 {
+				return endHeadMovedAhead, fmt.Sprintf("#%d ahead of it moved", h.Number)
+			}
+			hh := h
+			ownMoved = &hh
+		}
+	}
+	if ownMoved != nil {
+		return endHeadMoved, fmt.Sprintf("#%d's head moved", ownMoved.Number)
+	}
+	pos := make([]int, len(rest))
+	for i, h := range rest {
+		idx, ok := byID[h.PRID]
+		if !ok {
+			return endHeadLeftLine, fmt.Sprintf("#%d left the line", h.Number)
+		}
+		pos[i] = idx
+	}
+	for i := 0; i+1 < len(pos); i++ {
+		if pos[i] > pos[i+1] {
+			return endReordered, fmt.Sprintf("the line was reordered (#%d moved ahead of #%d)", rest[i+1].Number, rest[i].Number)
+		}
+	}
+	inRest := make(map[int64]bool, len(rest))
+	for _, h := range rest {
+		inRest[h.PRID] = true
+	}
+	for _, e := range es {
+		if !inRest[e.PRID] {
+			return endHeadAddedAhead, fmt.Sprintf("#%d joined the line ahead of it", e.Number)
+		}
+	}
+	return endHeadAddedAhead, "a pull request joined the line ahead of it"
+}
+
 // planLine decides what the line does now.
 func planLine(s lineSnap) []lineAction {
 	if s.TipStale {
@@ -160,7 +235,8 @@ func planLine(s lineSnap) []lineAction {
 		n := c.covers(s.Entries)
 		switch {
 		case n == 0:
-			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "the line or the base changed under it", End: endLineChanged})
+			end, why := c.mismatchReason(s.Entries)
+			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: why, End: end})
 		case c.State == candLost:
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "its run never came or never ended", End: endLost})
 		default:

@@ -149,8 +149,8 @@ func TestLineFrontFailsTwiceIsEjected(t *testing.T) {
 		t.Errorf("candidates made: %q", got)
 	}
 	for _, st := range sts[1:3] {
-		if !st.Ended || st.EndReason != endHeadMoved && st.EndReason != endLineChanged && st.EndReason != endBaseMoved {
-			t.Errorf("%s ended %q", st.name(), st.EndReason)
+		if !st.Ended || st.EndReason != endHeadLeftLine {
+			t.Errorf("%s ended %q (note %q), want %q", st.name(), st.EndReason, st.Note, endHeadLeftLine)
 		}
 	}
 }
@@ -1776,5 +1776,248 @@ func TestLineKeepsACandidateWhoseLaterHeadCouldNotBeMarkedReady(t *testing.T) {
 	}
 	if len(se.made) != 2 {
 		t.Errorf("candidates made: %v", se.madeHeads())
+	}
+}
+
+// WP-2520: every line/base mismatch persists its exact end_reason and a
+// specific note instead of collapsing into generic line_changed.
+func TestLineExactCancellationReasons(t *testing.T) {
+	t.Run("front_merged_outside", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		if len(se.made) != 2 {
+			t.Fatalf("candidates made: %v", se.madeHeads())
+		}
+		// #7 merged via squash/outside commit (not matching stackChainN), moving main.
+		se.sg.sm.Lock()
+		se.sg.parents["squash7"] = []string{"tip-1"}
+		se.sg.baseTip = "squash7"
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		for i, st := range sts[:2] {
+			if !st.Ended || st.EndReason != endFrontMergedOutside || !strings.Contains(st.Note, "#7 merged outside") {
+				t.Errorf("cand %d (%s): ended=%v reason=%q note=%q, want %q", i, st.name(), st.Ended, st.EndReason, st.Note, endFrontMergedOutside)
+			}
+		}
+	})
+
+	t.Run("base_moved", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// An unrelated push/commit moves main while #7 and #8 are still open.
+		se.sg.sm.Lock()
+		se.sg.parents["unrelated-tip"] = []string{"tip-1"}
+		se.sg.baseTip = "unrelated-tip"
+		se.sg.sm.Unlock()
+		se.line()
+		sts := se.stacks()
+		for i, st := range sts[:2] {
+			if !st.Ended || st.EndReason != endBaseMoved {
+				t.Errorf("cand %d (%s): ended=%v reason=%q note=%q, want %q", i, st.name(), st.Ended, st.EndReason, st.Note, endBaseMoved)
+			}
+		}
+	})
+
+	t.Run("head_moved_and_head_moved_ahead", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// #7 pushes a new head SHA (causing lineGather to drop #7 from ls.order).
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET head_sha = '7777777new1' WHERE id = ?`, se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endHeadMoved || !strings.Contains(sts[0].Note, "#7's head moved") {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endHeadMoved)
+		}
+		if !sts[1].Ended || sts[1].EndReason != endHeadMovedAhead || !strings.Contains(sts[1].Note, "#7 ahead of it moved") {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endHeadMovedAhead)
+		}
+	})
+
+	t.Run("head_left_line", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// #7 leaves the line at the same SHA (e.g. disarmed/un-queued).
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET queued_at = NULL WHERE id = ?`, se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		for i, st := range sts[:2] {
+			if !st.Ended || st.EndReason != endHeadLeftLine || !strings.Contains(st.Note, "#7 left the line") {
+				t.Errorf("cand %d (%s): ended=%v reason=%q note=%q, want %q", i, st.name(), st.Ended, st.EndReason, st.Note, endHeadLeftLine)
+			}
+		}
+	})
+
+	t.Run("head_added_ahead", func(t *testing.T) {
+		se := newStackEnv(t)
+		// Start with only #8 settled so candidate [#8] runs.
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		if got := strings.Join(se.madeHeads(), " "); got != "8" {
+			t.Fatalf("candidates made: %q", got)
+		}
+		// Now #7 (armed earlier) settles and joins ahead of #8.
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endHeadAddedAhead || !strings.Contains(sts[0].Note, "#7 joined the line ahead") {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endHeadAddedAhead)
+		}
+	})
+
+	t.Run("reordered", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// #8 becomes ci-urgent, overtaking #7 so line reorders to [#8, #7].
+		lbl, _ := json.Marshal([]string{CIUrgentLabel})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lbl), se.pr(8).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endHeadAddedAhead {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endHeadAddedAhead)
+		}
+		if !sts[1].Ended || sts[1].EndReason != endReordered || !strings.Contains(sts[1].Note, "reordered") {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endReordered)
+		}
+	})
+}
+
+// WP-2520: a merge-line candidate that fails on a flaky test, gets rerun via
+// candRerun, and passes files a flake bug through fileFlake, never double-files
+// on subsequent steps, and appends a sighting comment on a second candidate.
+func TestLineCandRerunPassFilesFlakeAndDedups(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	if len(se.made) != 2 {
+		t.Fatalf("candidates made: %v", se.madeHeads())
+	}
+	h7, h8 := "7 "+head7s, "8 "+head8s
+	// Candidate 0 (#7) fails with a flaky Go test log.
+	se.stackRun(0, CheckFailed, treeA, h7)
+	se.sg.sm.Lock()
+	se.sg.logs[se.shas[0]+" ci / backend (push)"] = flakyLog
+	se.sg.logs[se.shas[0]+" ci / e2e (push)"] = "Error: a needed job ended as 'failure'\n"
+	se.sg.sm.Unlock()
+
+	se.line()
+	sts := se.stacks()
+	if sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+		t.Fatalf("candRerun did not capture flake_rerun: %+v", sts[0])
+	}
+	if bugs := se.flakeBugs(); len(bugs) != 0 {
+		t.Fatalf("flake filed before rerun passed: %v", bugs)
+	}
+
+	// Advance past settle and pass candidate 0 -> files flake bug once.
+	se.sg.trees = map[string]string{"3e7000000": treeA, "3e8000000": treeB}
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+
+	bugs := se.flakeBugs()
+	if len(bugs) != 1 {
+		t.Fatalf("expected 1 flake bug, got %v", bugs)
+	}
+	var key string
+	for k, title := range bugs {
+		key = k
+		if title != "Flaky in CI: TestAgentActivity" {
+			t.Errorf("title %q, want Flaky in CI: TestAgentActivity", title)
+		}
+	}
+	d, err := se.s.GetIssue(se.ctx, se.admin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Type != "bug" || !strings.Contains(d.Description, "merge-line candidate main + #7") || !strings.Contains(d.Description, "WARNING: DATA RACE") {
+		t.Errorf("unexpected bug: %+v\n%s", d.Issue, d.Description)
+	}
+	if fr := parseFlakeRerun(se.stacks()[0].FlakeRerun); !fr.Filed {
+		t.Errorf("flake_rerun not marked filed: %+v", fr)
+	}
+
+	// Another line step must NOT file a duplicate or comment again.
+	se.line()
+	cs, err := se.s.ListComments(se.ctx, se.admin, key)
+	if err != nil || len(cs) != 0 {
+		t.Fatalf("duplicate comment after repeated step: %v %+v", err, cs)
+	}
+
+	// Merge #7 on candidate 0 so candidate 1 (#7 + #8) becomes the active front candidate.
+	se.editSkipped(head7s, 30)
+	se.step()
+	if m := se.sg.merged(); len(m) != 1 || m[0].HeadSHA != head7s {
+		t.Fatalf("merges %+v (%q)", m, se.babysitOf(7).Wait)
+	}
+
+	// Candidate 1 (#7 + #8) hits the same flake, reruns, and passes ->
+	// deduplicates against the open bug and adds a sighting comment.
+	se.stackRun(1, CheckFailed, treeB, h7, h8)
+	se.sg.sm.Lock()
+	se.sg.logs[se.shas[1]+" ci / backend (push)"] = flakyLog
+	se.sg.sm.Unlock()
+	se.line()
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(1, CheckSuccess, treeB, h7, h8)
+	se.line()
+
+	if bugs := se.flakeBugs(); len(bugs) != 1 {
+		t.Fatalf("second sighting created duplicate bug: %v", bugs)
+	}
+	cs, err = se.s.ListComments(se.ctx, se.admin, key)
+	if err != nil || len(cs) != 1 || !strings.Contains(cs[0].Body, "Flaky again.") || !strings.Contains(cs[0].Body, "merge-line candidate main + #7 + #8") {
+		t.Fatalf("expected 1 deduped sighting comment, got %v %+v", err, cs)
+	}
+}
+
+// WP-2520: a candidate failure caused by a CI runner fault (not a test flake)
+// does not file a flaky-test bug even when candRerun passes.
+func TestLineCandRerunRunnerFaultDoesNotFileFlake(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	h7 := "7 " + head7s
+	se.stackRun(0, CheckFailed, treeA, h7)
+	se.sg.sm.Lock()
+	se.sg.logs[se.shas[0]+" ci / backend (push)"] = "write /tmp/x: no space left on device\n"
+	se.sg.logs[se.shas[0]+" ci / lint (push)"] = "Error: a needed job ended as 'failure'\n"
+	se.sg.logs[se.shas[0]+" ci / e2e (push)"] = "Error: a needed job ended as 'failure'\n"
+	se.sg.sm.Unlock()
+	se.line()
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+	if bugs := se.flakeBugs(); len(bugs) != 0 {
+		t.Errorf("runner fault was filed as a flaky test: %v", bugs)
 	}
 }

@@ -60,9 +60,18 @@ func ciHistoryText(h *core.CIHistory, verbose bool) string {
 	row("wait for runner p50/p90", dur(n.WaitP50)+"/"+dur(n.WaitP90), dur(b.WaitP50)+"/"+dur(b.WaitP90))
 	row("full runs", fmt.Sprint(n.Runs), fmt.Sprint(b.Runs))
 	row("full run p50/p90", dur(n.RunP50)+"/"+dur(n.RunP90), dur(b.RunP50)+"/"+dur(b.RunP90))
+	rate := func(num, den int, r *float64) string {
+		if r == nil || den == 0 {
+			return "–"
+		}
+		return fmt.Sprintf("%.0f%% (%d/%d)", 100**r, num, den)
+	}
 	row("merges", fmt.Sprint(n.Merges), fmt.Sprint(b.Merges))
 	row("in the line p50", dur(n.MergeP50), dur(b.MergeP50))
 	row("opened to merged p50", dur(n.OpenMergeP50), dur(b.OpenMergeP50))
+	row("first-attempt pass", rate(n.FirstAttemptPassed, n.FirstAttemptTotal, n.FirstAttemptRate), rate(b.FirstAttemptPassed, b.FirstAttemptTotal, b.FirstAttemptRate))
+	row("main green rate", rate(n.MainRunsPassed, n.MainRuns, n.MainGreenRate), rate(b.MainRunsPassed, b.MainRuns, b.MainGreenRate))
+	row("revert / main repair", rate(n.RevertRepair, n.MainLandings, n.RevertRepairRate), rate(b.RevertRepair, b.MainLandings, b.RevertRepairRate))
 
 	layout := "Jan 02"
 	fmt.Fprintf(&o, "\n%-8s %5s %10s %8s %11s %9s %13s %7s %9s\n", h.Bucket, "jobs", "failed", "runner", "wait p50", "full runs", "run p50/p90", "merges", "in line")

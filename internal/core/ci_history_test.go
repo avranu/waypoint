@@ -308,3 +308,152 @@ func TestRetierCIHistory(t *testing.T) {
 		t.Errorf("kept tiers: %v", drafts)
 	}
 }
+
+func TestIsRevertTitle(t *testing.T) {
+	for _, tc := range []struct {
+		title string
+		want  bool
+	}{
+		{`Revert "Add feature"`, true},
+		{`Revert 'Add feature'`, true},
+		{`revert: add feature`, true},
+		{`revert(core): add feature`, true},
+		{`WIP: Revert "Add feature"`, true},
+		{`Merge pull request 'Revert "Add feature"' (#42) from me/revert`, true},
+		{`Revertible migration`, false},
+		{`Fix revert button`, false},
+		{`Add feature`, false},
+		{``, false},
+	} {
+		if got := isRevertTitle(tc.title); got != tc.want {
+			t.Errorf("isRevertTitle(%q) = %v, want %v", tc.title, got, tc.want)
+		}
+	}
+}
+
+// WP-2520: CIHistory computes first-attempt CI pass rate (from ci_runs,
+// ci_jobs failures, ci_heads.manual_reruns, and queue_stacks.reran),
+// main-branch green rate, and default-branch revert / red-to-green repair rate.
+func TestCIHistoryHealthRates(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	e.setClock(now)
+	p := e.project(e.admin, "Alpha", "kanban")
+	a, _, _ := newAPIFake(t, "forgejo")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+	ts := func(hoursAgo int) int64 { return now.Add(-time.Duration(hoursAgo) * time.Hour).UnixMilli() }
+
+	addRun := func(num int64, event, ref, sha, title, tier, status string, hoursAgo int) {
+		t.Helper()
+		t0 := ts(hoursAgo)
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at, stopped_at)
+			VALUES (?, 'acme/app', ?, 'ci.yml', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			f.ID, num, event, ref, sha, title, tier, status, t0, t0, t0+60000)
+	}
+	addJob := func(taskID, runNum int64, sha, status string, hoursAgo int) {
+		t.Helper()
+		t0 := ts(hoursAgo)
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at)
+			VALUES (?, 'acme/app', ?, ?, 'ci.yml', 'backend', 'push', 'main', ?, '', ?, ?, ?)`,
+			f.ID, taskID, runNum, sha, status, t0, t0+60000)
+	}
+	addPR := func(num int, title, mergeSHA string, hoursAgo int) {
+		t.Helper()
+		t0 := ts(hoursAgo)
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, merge_sha, state, created_at, updated_at, opened_at, merged_at)
+			VALUES (?, 'acme/app', ?, ?, ?, 'main', ?, 'merged', 0, 0, ?, ?)`,
+			f.ID, num, "u"+strconv.Itoa(num), title, mergeSHA, t0-3600000, t0)
+	}
+
+	// 1. Default-branch (main) timeline (6 distinct landings):
+	// sha1: green landing (first-attempt pass)
+	addPR(10, "Add feature", "sha1", 20)
+	addRun(1, "push", "main", "sha1", "Add feature", "", "success", 20)
+	addJob(101, 1, "sha1", "success", 20)
+
+	// sha2: breaks main (failure)
+	addPR(11, "Break build", "sha2", 18)
+	addRun(2, "push", "main", "sha2", "Break build", "", "failure", 18)
+	addJob(102, 2, "sha2", "failure", 18)
+
+	// sha2 cancelled run on main: excluded from main green rate & first-attempt rate
+	addRun(3, "push", "refs/heads/main", "sha2", "Break build", "", "cancelled", 17)
+
+	// sha3: red-to-green repair merge (first-attempt pass)
+	addPR(12, "Fix build", "sha3", 16)
+	addRun(4, "push", "refs/heads/main", "sha3", "Fix build", "", "success", 16)
+	addJob(104, 4, "sha3", "success", 16)
+
+	// sha4: revert PR + matching Forgejo merge commit run -> counted ONCE as revert (first-attempt pass)
+	addPR(13, `Revert "Add feature"`, "sha4", 14)
+	addRun(5, "push", "main", "sha4", `Merge pull request 'Revert "Add feature"' (#13) from me/rev`, "", "success", 14)
+	addJob(105, 5, "sha4", "success", 14)
+
+	// sha5: breaks main again (failure)
+	addPR(14, "Break again", "sha5", 12)
+	addRun(6, "push", "main", "sha5", "Break again", "", "failure", 12)
+	addJob(106, 6, "sha5", "failure", 12)
+
+	// sha6: revert PR that ALSO repairs red-to-green -> reverts=2, repairs=2, union=3
+	addPR(15, `Revert "Break again"`, "sha6", 10)
+	addRun(7, "push", "main", "sha6", `Revert "Break again"`, "", "success", 10)
+	addJob(107, 7, "sha6", "success", 10)
+
+	// 2. Non-main runs exercising all rerun disqualifiers for first-attempt pass rate:
+	// Run 8: PR run passed, but ci_heads.manual_reruns = 1 -> NOT first-attempt pass
+	addRun(8, "pull_request", "refs/pull/20/merge", "prsha8", "PR 20", "draft", "success", 8)
+	exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns) VALUES (?, 'acme/app', 'prsha8', 'passed', ?, ?, 1)`, f.ID, ts(8), ts(8))
+
+	// Run 9: PR run passed after a failed job was rerun (ci_jobs has failure on run 9) -> NOT first-attempt pass
+	addRun(9, "pull_request", "refs/pull/21/merge", "prsha9", "PR 21", "", "success", 7)
+	addJob(109, 9, "prsha9", "failure", 7)
+	addJob(110, 9, "prsha9", "success", 7)
+
+	// Run 10: merge-line candidate passed after candRerun (queue_stacks.reran > 0) -> NOT first-attempt pass
+	addRun(10, "push", "wp-queue/main/22-1", "candsha10", "cand", "", "success", 6)
+	exec(`INSERT INTO pull_requests(id, forge_id, repo, number, url, base_ref, state, created_at, updated_at) VALUES (220, ?, 'acme/app', 22, 'u22', 'main', 'open', 0, 0)`, f.ID)
+	exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, reran, created_at)
+		VALUES (?, 'acme/app', 'main', 220, 'sha6', '[]', 0, 'wp-queue/main/22-1', 'candsha10', 'passed', ?, ?)`, f.ID, ts(6), ts(6))
+
+	// Standalone ci_heads (no matching ci_runs row):
+	// headA: passed with manual_reruns=0 -> first-attempt pass
+	exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns) VALUES (?, 'acme/app', 'headA', 'passed', ?, ?, 0)`, f.ID, ts(5), ts(5))
+	// headB: passed with manual_reruns=1 -> NOT first-attempt pass
+	exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns) VALUES (?, 'acme/app', 'headB', 'passed', ?, ?, 1)`, f.ID, ts(4), ts(4))
+
+	h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := h.Now
+	// Main-branch green rate: runs 1(pass), 2(fail), 4(pass), 5(pass), 6(fail), 7(pass) => 4/6 (run 3 cancelled excluded)
+	if st.MainRuns != 6 || st.MainRunsPassed != 4 || st.MainGreenRate == nil || *st.MainGreenRate != 4.0/6.0 {
+		t.Errorf("main green: %d/%d rate=%v, want 4/6", st.MainRunsPassed, st.MainRuns, st.MainGreenRate)
+	}
+	// First-attempt pass rate:
+	// Non-cancelled runs: 1(pass1), 2(fail), 4(pass1), 5(pass1), 6(fail), 7(pass1), 8(manual_reruns), 9(failed job), 10(candRerun) = 9 runs (4 pass1)
+	// + standalone heads: headA(pass1), headB(manual_reruns) = 2 heads (1 pass1)
+	// Total: 5 / 11
+	if st.FirstAttemptTotal != 11 || st.FirstAttemptPassed != 5 || st.FirstAttemptRate == nil || *st.FirstAttemptRate != 5.0/11.0 {
+		t.Errorf("first-attempt: %d/%d rate=%v, want 5/11", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptRate)
+	}
+	// Revert / main-repair rate:
+	// Landings: sha1..sha6 = 6
+	// Reverts: sha4, sha6 = 2
+	// MainRepairs: sha3, sha6 = 2
+	// Combined union (RevertRepair): sha3, sha4, sha6 = 3 => 3/6 = 0.5
+	if st.MainLandings != 6 || st.Reverts != 2 || st.MainRepairs != 2 || st.RevertRepair != 3 || st.RevertRepairRate == nil || *st.RevertRepairRate != 0.5 {
+		t.Errorf("revert/repair: landings=%d reverts=%d repairs=%d union=%d rate=%v, want 6/2/2/3/0.5",
+			st.MainLandings, st.Reverts, st.MainRepairs, st.RevertRepair, st.RevertRepairRate)
+	}
+}
