@@ -4,10 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // claimWait records, from the guard hook once it has decided to let the call
@@ -235,7 +236,7 @@ func shellCommandsQuoted(cmd string) (out [][]string, plain [][]int) {
 }
 
 var (
-	reDigitLed = regexp.MustCompile(`^\d`)
+	reDigitLed = lazyre.New(`^\d`)
 )
 
 // wrapperValueOpts are the wrappers skipWrappers skips with their options,

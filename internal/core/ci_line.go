@@ -5,11 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -108,7 +109,7 @@ type CILineExample struct {
 	Count int    `json:"count"`
 }
 
-var ciLineSHA = regexp.MustCompile(`\b[0-9a-f]{7,64}\b`)
+var ciLineSHA = lazyre.New(`\b[0-9a-f]{7,64}\b`)
 
 // ciLineReason is the group a row's end belongs to, preferring the structured
 // end_reason written on queue_stacks (WP-1679) and falling back to state and
