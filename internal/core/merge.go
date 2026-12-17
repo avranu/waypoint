@@ -365,6 +365,9 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	} else if why != "" {
 		no("%s", why)
 	}
+	if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil && (b.State == BabysitResting || b.State == BabysitWatching) && isBabysitQuotaWait(b.Wait) {
+		r.Notes = append(r.Notes, b.Wait)
+	}
 	if going != 0 && settle {
 		at, err := s.auditDeadline(ctx, going)
 		if err != nil {

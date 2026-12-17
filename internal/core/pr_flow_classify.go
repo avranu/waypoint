@@ -1,10 +1,11 @@
 package core
 
 import (
-	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // Where a pull request's open time went (WP-1910, WP-ADR163). Every moment
@@ -356,7 +357,7 @@ func uniqueStages(stages []string) []string {
 
 const dayMS = int64(24 * time.Hour / time.Millisecond)
 
-var flowVolatile = regexp.MustCompile(`[0-9a-f]{7,40}|\d+`)
+var flowVolatile = lazyre.New(`[0-9a-f]{7,40}|\d+`)
 
 // waitWhy is what the babysit waited for at a time: its latest wait text
 // until then, with head ids and counts blanked so the same wait adds up.

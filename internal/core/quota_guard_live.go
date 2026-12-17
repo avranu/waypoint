@@ -252,15 +252,11 @@ func (s *Service) guardState(ctx context.Context, uid int64) *GuardState {
 // guardHoldFor is the hold that keeps uid's autopilot from starting
 // anything now, if any (autopilotMeter).
 func (s *Service) guardHoldFor(ctx context.Context, uid int64) *GuardHold {
-	set, err := s.guardSettings(ctx, s.db.R, uid)
-	if err != nil || set.Off {
-		return nil
-	}
-	w, err := s.loadGuardWatch(ctx, s.db.R, uid)
+	h, err := s.guardHoldForQ(ctx, s.db.R, uid)
 	if err != nil {
 		return nil
 	}
-	return w.activeHold(s.now())
+	return h
 }
 
 // SessionPulse is one session's spend as its hooks last counted it.
@@ -456,17 +452,32 @@ func (s *Service) guardBackOff(ctx context.Context, t *tx, sid int64) ([]string,
 	return keys, nil
 }
 
+// sqlGuardWatchQuery is the minute sweep query for RunGuardWatch. Wrapping
+// UNION ALL in SELECT DISTINCT prevents SQLite's MERGE (UNION) planner from
+// full-scanning runner_jobs_owner / session_pulses_user / quota_guard_trips_user
+// for merge-sort order, so the runner_jobs branch seeks runner_jobs_prune(finished_at).
+const sqlGuardWatchQuery = `SELECT DISTINCT uid FROM (
+	SELECT user_id AS uid FROM session_pulses WHERE at >= ? AND auto = 1
+	UNION ALL SELECT owner_id AS uid FROM runner_jobs WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ? AND ` + sqlGuardClaudeRunnerJob + ` AND owner_id IS NOT NULL
+	UNION ALL SELECT user_id AS uid FROM quota_guard_trips WHERE at >= ? AND action = 'stopped'
+	UNION ALL SELECT user_id AS uid FROM quota_guard_state WHERE json_extract(state, '$.hold') IS NOT NULL OR json_extract(state, '$.over_since') IS NOT NULL
+)`
+
+// sqlGuardSpendQuery selects automation's finished Claude runner jobs for live
+// guard spend, using runner_jobs_prune(finished_at) via +owner_id.
+const sqlGuardSpendQuery = `SELECT cli, started_at, finished_at, ` + sqlGuardJobFields + ` FROM runner_jobs
+	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
+	AND ` + sqlGuardClaudeRunnerJob + `
+	AND +owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
+	AND started_at IS NOT NULL AND started_at <= ?`
+
 // RunGuardWatch is the minute sweep: for each person whose automation
 // spent anything in the last hour, or who is held, the hour's spend and the
 // week's pace.
 func (s *Service) RunGuardWatch(ctx context.Context) {
 	now := s.now()
 	hourAgo := now.Add(-time.Hour).UnixMilli()
-	// #nosec G202 -- sqlGuardClaudeRunnerJob is a constant SQL predicate
-	rows, err := s.db.R.QueryContext(ctx, `SELECT user_id FROM session_pulses WHERE at >= ? AND auto = 1
-		UNION SELECT owner_id FROM runner_jobs WHERE `+sqlGuardClaudeRunnerJob+` AND finished_at >= ? AND owner_id IS NOT NULL
-		UNION SELECT user_id FROM quota_guard_trips WHERE at >= ? AND action = 'stopped'
-		UNION SELECT user_id FROM quota_guard_state WHERE json_extract(state, '$.hold') IS NOT NULL OR json_extract(state, '$.over_since') IS NOT NULL`,
+	rows, err := s.db.R.QueryContext(ctx, sqlGuardWatchQuery,
 		hourAgo, hourAgo, now.Add(-guardTripsSpan).UnixMilli())
 	if err != nil {
 		s.log.WarnContext(ctx, "quota guard watch", "err", err)
@@ -679,11 +690,7 @@ func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time)
 	if err := rows.Close(); err != nil {
 		return 0, 0, err
 	}
-	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
-	jrows, err := s.db.R.QueryContext(ctx, `SELECT cli, started_at, finished_at, `+sqlGuardJobFields+` FROM runner_jobs
-		WHERE `+sqlGuardClaudeRunnerJob+`
-		AND finished_at >= ? AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
-		AND started_at IS NOT NULL AND started_at <= ?`,
+	jrows, err := s.db.R.QueryContext(ctx, sqlGuardSpendQuery,
 		f, uid, JobAgent, JobReview, JobAudit, tt)
 	if err != nil {
 		return 0, 0, err
@@ -962,6 +969,7 @@ func (s *Service) SetQuotaGuard(ctx context.Context, actor *Actor, in QuotaGuard
 	if len(in.Settings.Models) > 20 {
 		return nil, invalid("at most 20 models")
 	}
+	var savedOff bool
 	err := s.write(ctx, actor, func(t *tx) error {
 		set := in.Settings
 		if in.Merge {
@@ -980,6 +988,7 @@ func (s *Service) SetQuotaGuard(ctx context.Context, actor *Actor, in QuotaGuard
 			}
 			set = cur
 		}
+		savedOff = set.Off
 		raw, err := json.Marshal(set)
 		if err != nil {
 			return err
@@ -991,6 +1000,10 @@ func (s *Service) SetQuotaGuard(ctx context.Context, actor *Actor, in QuotaGuard
 	})
 	if err != nil {
 		return nil, err
+	}
+	if savedOff {
+		s.wakeQuotaHeldBabysits(ctx, uid)
+		s.kickRunners()
 	}
 	return s.QuotaGuardLiveState(ctx, actor, "", 7)
 }
@@ -1086,6 +1099,8 @@ func (s *Service) LiftQuotaGuard(ctx context.Context, actor *Actor, quietFor str
 	if err != nil {
 		return nil, err
 	}
+	s.wakeQuotaHeldBabysits(ctx, uid)
+	s.kickRunners()
 	return s.QuotaGuardLiveState(ctx, actor, "", 7)
 }
 
