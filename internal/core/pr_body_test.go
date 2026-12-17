@@ -50,8 +50,56 @@ func TestPRBodies(t *testing.T) {
 		return
 	}
 
-	own := open("own", "Mine.", false)
+	// Default mode is template: opening with BodyInputs queues 0 rows and makes 0 LLM calls (WP-2455).
 	var n int
+	def := open("default-template", "Stop the redirect loop after login.", true)
+	e.s.writePRBodies(e.ctx)
+	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM pr_bodies WHERE pr_id = ?`, def.Pull.ID).Scan(&n)
+	if n != 0 {
+		t.Fatalf("default mode queued pr_bodies rows: %d, want 0", n)
+	}
+	if got := llm.with("After login the app redirects forever."); len(got) != 0 {
+		t.Fatalf("default template mode called LLM: %q", got)
+	}
+	if len(g.bodyEdits) != 0 {
+		t.Fatalf("default template mode edited PR body: %v", g.bodyEdits)
+	}
+	if r, err := e.s.PRBodies(e.ctx, e.admin, 30, 5); err != nil || r.Mode != PRBodyTemplate {
+		t.Fatalf("default PRBodies report = %+v, %v; want mode %q", r, err, PRBodyTemplate)
+	}
+	if task, ok := aiTaskByName(prBodyTask); !ok || !strings.Contains(task.Description, "default to template") {
+		t.Fatalf("pr_body task description should document template default: %+v", task)
+	}
+
+	// Raw invalid/corrupt server_settings values fall back to template mode.
+	for _, raw := range []string{"Shadow", "bogus"} {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, prBodyModeKey, raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.s.prBodyMode(e.ctx); got != PRBodyTemplate {
+			t.Fatalf("prBodyMode(%q) = %q, want %q", raw, got, PRBodyTemplate)
+		}
+		if r, err := e.s.PRBodies(e.ctx, e.admin, 30, 5); err != nil || r.Mode != PRBodyTemplate {
+			t.Fatalf("PRBodies(%q) = %+v, %v; want mode %q", raw, r, err, PRBodyTemplate)
+		}
+	}
+
+	if len(g.bodyEdits) != 0 {
+		t.Fatalf("default template mode published: %v", g.bodyEdits)
+	}
+	// A stored value that is no mode (a hand edit) reads as the default, not as shadow or model.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, prBodyModeKey, "Shadow"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.s.prBodyMode(e.ctx); got != PRBodyTemplate {
+		t.Fatalf("an invalid stored mode reads as %q, want %q", got, PRBodyTemplate)
+	}
+
+	if err := e.s.SetPRBodyMode(e.ctx, e.admin, PRBodyShadow); err != nil {
+		t.Fatal(err)
+	}
+
+	own := open("own", "Mine.", false)
 	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM pr_bodies WHERE pr_id = ?`, own.Pull.ID).Scan(&n)
 	if n != 0 {
 		t.Fatalf("a written description was queued: %d", n)

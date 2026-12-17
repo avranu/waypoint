@@ -849,7 +849,7 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 		if err != nil || len(runners) == 0 {
 			t.Fatalf("ownerRunners = %v, %v", runners, err)
 		}
-		if ids, err := be.s.frontRounds(be.ctx, runners[0], nil); err != nil || len(ids) != 0 {
+		if ids, _, err := be.s.frontRounds(be.ctx, runners[0], nil); err != nil || len(ids) != 0 {
 			t.Fatalf("frontRounds returned held Claude job %v (err=%v)", ids, err)
 		}
 

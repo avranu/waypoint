@@ -120,6 +120,9 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 	if h := s.jobQuotaHold(ctx, j.ID, j.OwnerID, j.Kind, j.Source, j.needs.cli); h != nil {
 		return jobQuotaWaitText(h, s.now())
 	}
+	if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
+		return "Waiting for the agent session working on this pull request's branch to finish."
+	}
 	var busy []string
 	for _, r := range online {
 		why, err := s.runnerBusyWith(ctx, r, j)
@@ -414,7 +417,9 @@ func sameClaimPool(r *Runner, a, b jobNeeds) bool {
 // merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
 // job, then non-urgent audits of armed open/draft pull requests (WP-2349),
 // then other non-urgent pull request audits, then other non-urgent audits,
-// oldest first within each tier.
+// oldest first within each tier. Jobs claimable passes over for now (an audit
+// waiting for a sibling's panel, a babysit round waiting for a live session)
+// aren't ahead.
 func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Runner) (int, error) {
 	front, err := s.queuedFrontRounds(ctx, j.OwnerID)
 	if err != nil {
@@ -459,6 +464,7 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		cli       string
 		projectID int64
 		isAudit   bool
+		isBabysit bool
 	}
 	var cands []aheadCand
 	for rows.Next() {
@@ -486,7 +492,8 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		}) {
 			cands = append(cands, aheadCand{
 				id: id, kind: n.kind, source: n.source, cli: n.cli, projectID: projectID,
-				isAudit: n.kind == JobAudit && n.source == auditSource,
+				isAudit:   n.kind == JobAudit && n.source == auditSource,
+				isBabysit: isBabysitPushJob(n.source, n.kind),
 			})
 		}
 	}
@@ -503,6 +510,11 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		}
 		if c.isAudit && deferrals.defers(ctx, c.id) {
 			continue
+		}
+		if c.isBabysit {
+			if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+				continue
+			}
 		}
 		ahead++
 	}

@@ -114,14 +114,14 @@ func TestFrontRoundsFilters(t *testing.T) {
 	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE runner_jobs SET target_runner_id = ? WHERE id = ?`, other.ID, targeted.ID); err != nil {
 		t.Fatal(err)
 	}
-	ids, err := e.s.frontRounds(e.ctx, mine, nil)
+	ids, _, err := e.s.frontRounds(e.ctx, mine, nil)
 	if err != nil || len(ids) != 1 || ids[0] != free.ID {
 		t.Fatalf("solo is offered %v, %v; want only %d (job %d is for another runner)", ids, err, free.ID, targeted.ID)
 	}
-	if ids, err = e.s.frontRounds(e.ctx, other, nil); err != nil || len(ids) != 2 || ids[0] != targeted.ID || ids[1] != free.ID {
+	if ids, _, err = e.s.frontRounds(e.ctx, other, nil); err != nil || len(ids) != 2 || ids[0] != targeted.ID || ids[1] != free.ID {
 		t.Errorf("the target is offered %v, %v; want [%d %d]", ids, err, targeted.ID, free.ID)
 	}
-	if ids, err = e.s.frontRounds(e.ctx, plain, nil); err != nil || len(ids) != 0 {
+	if ids, _, err = e.s.frontRounds(e.ctx, plain, nil); err != nil || len(ids) != 0 {
 		t.Errorf("a runner without claude is offered %v, %v", ids, err)
 	}
 }
@@ -135,7 +135,7 @@ func TestFrontRoundsStopAtTen(t *testing.T) {
 		j := e.roundJob(e.armedPR(f.ID, fmt.Sprintf("acme/r%02d", i), 1, 1, "[]"))
 		first = append(first, j.ID)
 	}
-	ids, err := e.s.frontRounds(e.ctx, r, nil)
+	ids, _, err := e.s.frontRounds(e.ctx, r, nil)
 	if err != nil || len(ids) != 10 {
 		t.Fatalf("%d offered, %v; want 10", len(ids), err)
 	}

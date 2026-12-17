@@ -318,13 +318,18 @@ func TestParseAuditAnswer(t *testing.T) {
 		a.Findings[1].Title != "Leaks a file handle" || a.Findings[1].Path != "x.go" || a.Findings[1].Line != 17 || a.Findings[1].Severity != "high" || a.Summary != "2 findings." {
 		t.Errorf("parsed = %+v", a)
 	}
-	for _, v := range []string{"cursor/grok-4.7-high", "grok-4.7-medium", "claude/opus", "sonnet", "codex"} {
+	for _, v := range []string{"cursor/grok-4.7-high", "grok-4.7-medium", "claude/opus", "sonnet", "codex", "gateway/audit", "openllms/orcarouter/deepseek/deepseek-v4.1-flash-free", "opencode/openllms/free"} {
 		if _, err := parseAuditModel(v); err != nil {
 			t.Errorf("%s: %v", v, err)
 		}
 	}
 	if m, _ := parseAuditModel("grok-4.7-medium"); m.CLI != "cursor" {
 		t.Errorf("a bare grok is cursor's: %+v", m)
+	}
+	for _, v := range []string{"opencode/opencode/deepseek-v4.1-flash-free", "opencode/deepseek-v4.1-flash-free", "opencode/beam-free"} {
+		if _, err := parseAuditModel(v); err == nil || !strings.Contains(err.Error(), "OpenCode Zen") {
+			t.Errorf("%s: direct OpenCode Zen audit model must be rejected, got %v", v, err)
+		}
 	}
 }
 
