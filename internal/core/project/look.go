@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -117,49 +118,52 @@ type iconRule struct {
 }
 
 // iconRules is in priority order: on equal scores the earlier rule wins.
-var iconRules = []iconRule{
-	{"🤖", []string{"ai", "ml", "llm", "agent", "agents", "bot", "bots", "robot", "gpt", "neural", "model", "machine"}},
-	{"🛰️", []string{"api", "server", "backend", "service", "gateway", "microservice"}},
-	{"🗄️", []string{"data", "db", "database", "sql", "warehouse", "etl", "analytics", "storage"}},
-	{"🌐", []string{"web", "website", "site", "frontend", "browser", "www", "landing", "portal"}},
-	{"📱", []string{"mobile", "app", "ios", "android", "phone"}},
-	{"📚", []string{"docs", "documentation", "wiki", "book", "library", "manual", "guide", "knowledge", "learn", "school", "course"}},
-	{"🏗️", []string{"infra", "infrastructure", "ops", "deploy", "devops", "platform", "build", "ci", "cluster", "kubernetes", "k8s", "cloud"}},
-	{"🎮", []string{"game", "games", "gaming", "play", "unity"}},
-	{"🎵", []string{"music", "audio", "song", "sound", "podcast", "radio"}},
-	{"💰", []string{"finance", "money", "billing", "payment", "payments", "invoice", "budget", "bank", "accounting", "tax", "pricing", "price"}},
-	{"🩺", []string{"health", "medical", "clinic", "care", "fitness", "wellness"}},
-	{"🏠", []string{"home", "house", "housing", "property", "real", "estate", "rent"}},
-	{"💬", []string{"chat", "message", "messaging", "support", "forum", "community", "feedback"}},
-	{"✉️", []string{"mail", "email", "newsletter", "inbox", "smtp"}},
-	{"🔒", []string{"security", "secure", "auth", "authentication", "privacy", "crypto", "encryption", "vault", "secret", "secrets", "sso"}},
-	{"🧪", []string{"test", "tests", "testing", "qa", "lab", "experiment", "experiments", "research"}},
-	{"🎨", []string{"design", "ui", "ux", "style", "brand", "theme", "art", "creative"}},
-	{"🗺️", []string{"map", "maps", "geo", "gis", "city", "urban", "location", "travel", "navigation", "atlas"}},
-	{"🗓️", []string{"calendar", "time", "schedule", "planner", "planning", "booking", "events", "event"}},
-	{"🎬", []string{"video", "movie", "film", "media", "stream", "streaming", "tv"}},
-	{"📷", []string{"photo", "photos", "camera", "image", "images", "gallery", "picture"}},
-	{"🧭", []string{"tracker", "issues", "issue", "tracking", "tickets", "waypoint", "roadmap"}},
-	{"🛒", []string{"shop", "store", "ecommerce", "cart", "market", "marketplace", "retail", "order", "orders"}},
-	{"🚗", []string{"car", "cars", "vehicle", "auto", "drive", "driving", "transport", "fleet"}},
-	{"✈️", []string{"flight", "flights", "airline", "airport", "trip", "trips", "aviation"}},
-	{"🍳", []string{"food", "recipe", "recipes", "cook", "cooking", "kitchen", "restaurant", "meal"}},
-	{"🌱", []string{"garden", "plant", "plants", "farm", "agriculture", "grow", "green", "eco"}},
-	{"⚡", []string{"energy", "power", "electric", "solar", "battery", "grid", "fast", "perf", "performance"}},
-	{"🔧", []string{"tool", "tools", "tooling", "util", "utils", "utility", "cli", "sdk", "script", "scripts", "automation", "automate"}},
-	{"📦", []string{"package", "packages", "lib", "release", "releases", "shipping", "inventory", "logistics", "module"}},
-	{"📊", []string{"report", "reports", "reporting", "dashboard", "metrics", "stats", "statistics", "chart", "charts", "monitoring", "insights"}},
-	{"👥", []string{"team", "people", "hr", "hiring", "crm", "customer", "customers", "social", "users"}},
-	{"📝", []string{"notes", "note", "blog", "writing", "journal", "todo", "tasks", "cms", "content", "editor"}},
-	{"🔍", []string{"search", "index", "crawler", "scraper", "discover", "seo"}},
-	{"🧩", []string{"plugin", "plugins", "extension", "extensions", "addon", "integration", "integrations", "connector"}},
-	{"🎓", []string{"education", "student", "students", "teaching", "tutor", "university", "training"}},
-	{"⚖️", []string{"legal", "law", "compliance", "policy", "contract", "contracts", "audit"}},
-	{"🌤️", []string{"weather", "climate", "forecast", "sky"}},
-	{"🏋️", []string{"sport", "sports", "gym", "workout", "run", "running"}},
-	{"🐛", []string{"bug", "bugs", "debug", "fix", "triage", "incident", "incidents"}},
-	{"🚀", []string{"launch", "startup", "rocket", "space", "growth", "mvp"}},
-}
+// Built lazily so package init stays cheap for CLI invocations (WP-1398).
+var iconRules = sync.OnceValue(func() []iconRule {
+	return []iconRule{
+		{"🤖", []string{"ai", "ml", "llm", "agent", "agents", "bot", "bots", "robot", "gpt", "neural", "model", "machine"}},
+		{"🛰️", []string{"api", "server", "backend", "service", "gateway", "microservice"}},
+		{"🗄️", []string{"data", "db", "database", "sql", "warehouse", "etl", "analytics", "storage"}},
+		{"🌐", []string{"web", "website", "site", "frontend", "browser", "www", "landing", "portal"}},
+		{"📱", []string{"mobile", "app", "ios", "android", "phone"}},
+		{"📚", []string{"docs", "documentation", "wiki", "book", "library", "manual", "guide", "knowledge", "learn", "school", "course"}},
+		{"🏗️", []string{"infra", "infrastructure", "ops", "deploy", "devops", "platform", "build", "ci", "cluster", "kubernetes", "k8s", "cloud"}},
+		{"🎮", []string{"game", "games", "gaming", "play", "unity"}},
+		{"🎵", []string{"music", "audio", "song", "sound", "podcast", "radio"}},
+		{"💰", []string{"finance", "money", "billing", "payment", "payments", "invoice", "budget", "bank", "accounting", "tax", "pricing", "price"}},
+		{"🩺", []string{"health", "medical", "clinic", "care", "fitness", "wellness"}},
+		{"🏠", []string{"home", "house", "housing", "property", "real", "estate", "rent"}},
+		{"💬", []string{"chat", "message", "messaging", "support", "forum", "community", "feedback"}},
+		{"✉️", []string{"mail", "email", "newsletter", "inbox", "smtp"}},
+		{"🔒", []string{"security", "secure", "auth", "authentication", "privacy", "crypto", "encryption", "vault", "secret", "secrets", "sso"}},
+		{"🧪", []string{"test", "tests", "testing", "qa", "lab", "experiment", "experiments", "research"}},
+		{"🎨", []string{"design", "ui", "ux", "style", "brand", "theme", "art", "creative"}},
+		{"🗺️", []string{"map", "maps", "geo", "gis", "city", "urban", "location", "travel", "navigation", "atlas"}},
+		{"🗓️", []string{"calendar", "time", "schedule", "planner", "planning", "booking", "events", "event"}},
+		{"🎬", []string{"video", "movie", "film", "media", "stream", "streaming", "tv"}},
+		{"📷", []string{"photo", "photos", "camera", "image", "images", "gallery", "picture"}},
+		{"🧭", []string{"tracker", "issues", "issue", "tracking", "tickets", "waypoint", "roadmap"}},
+		{"🛒", []string{"shop", "store", "ecommerce", "cart", "market", "marketplace", "retail", "order", "orders"}},
+		{"🚗", []string{"car", "cars", "vehicle", "auto", "drive", "driving", "transport", "fleet"}},
+		{"✈️", []string{"flight", "flights", "airline", "airport", "trip", "trips", "aviation"}},
+		{"🍳", []string{"food", "recipe", "recipes", "cook", "cooking", "kitchen", "restaurant", "meal"}},
+		{"🌱", []string{"garden", "plant", "plants", "farm", "agriculture", "grow", "green", "eco"}},
+		{"⚡", []string{"energy", "power", "electric", "solar", "battery", "grid", "fast", "perf", "performance"}},
+		{"🔧", []string{"tool", "tools", "tooling", "util", "utils", "utility", "cli", "sdk", "script", "scripts", "automation", "automate"}},
+		{"📦", []string{"package", "packages", "lib", "release", "releases", "shipping", "inventory", "logistics", "module"}},
+		{"📊", []string{"report", "reports", "reporting", "dashboard", "metrics", "stats", "statistics", "chart", "charts", "monitoring", "insights"}},
+		{"👥", []string{"team", "people", "hr", "hiring", "crm", "customer", "customers", "social", "users"}},
+		{"📝", []string{"notes", "note", "blog", "writing", "journal", "todo", "tasks", "cms", "content", "editor"}},
+		{"🔍", []string{"search", "index", "crawler", "scraper", "discover", "seo"}},
+		{"🧩", []string{"plugin", "plugins", "extension", "extensions", "addon", "integration", "integrations", "connector"}},
+		{"🎓", []string{"education", "student", "students", "teaching", "tutor", "university", "training"}},
+		{"⚖️", []string{"legal", "law", "compliance", "policy", "contract", "contracts", "audit"}},
+		{"🌤️", []string{"weather", "climate", "forecast", "sky"}},
+		{"🏋️", []string{"sport", "sports", "gym", "workout", "run", "running"}},
+		{"🐛", []string{"bug", "bugs", "debug", "fix", "triage", "incident", "incidents"}},
+		{"🚀", []string{"launch", "startup", "rocket", "space", "growth", "mvp"}},
+	}
+})
 
 // fallbackIcons are distinct, recognisable emoji for projects whose words
 // match nothing.
@@ -194,10 +198,11 @@ func iconCandidates(p *Project) []string {
 		words []string
 		w     int
 	}
-	scores := make([]int, len(iconRules))
+	rules := iconRules()
+	scores := make([]int, len(rules))
 	for _, src := range []weighted{{lookWords(p.Name), 3}, {lookWords(p.Key), 2}, {lookWords(p.Description), 1}} {
 		for _, word := range src.words {
-			for i, r := range iconRules {
+			for i, r := range rules {
 				for _, kw := range r.words {
 					if word == kw || (len(kw) >= 4 && strings.HasPrefix(word, kw)) {
 						scores[i] += src.w
@@ -207,7 +212,7 @@ func iconCandidates(p *Project) []string {
 			}
 		}
 	}
-	idx := make([]int, 0, len(iconRules))
+	idx := make([]int, 0, len(rules))
 	for i, sc := range scores {
 		if sc > 0 {
 			idx = append(idx, i)
@@ -216,7 +221,7 @@ func iconCandidates(p *Project) []string {
 	sort.SliceStable(idx, func(a, b int) bool { return scores[idx[a]] > scores[idx[b]] })
 	out := make([]string, len(idx))
 	for i, j := range idx {
-		out[i] = iconRules[j].icon
+		out[i] = rules[j].icon
 	}
 	return out
 }

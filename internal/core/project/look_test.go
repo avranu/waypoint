@@ -97,7 +97,7 @@ func TestPickLookKeywords(t *testing.T) {
 			t.Errorf("fallback %q is not an emoji", ic)
 		}
 	}
-	for _, r := range iconRules {
+	for _, r := range iconRules() {
 		if !ValidEmoji(r.icon) {
 			t.Errorf("rule icon %q is not an emoji", r.icon)
 		}
