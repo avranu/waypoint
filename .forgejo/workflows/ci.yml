@@ -775,30 +775,10 @@ jobs:
               echo "$unfmt"
               exit 1
             fi
-            # Go's GC does not read Linux cgroup memory limits; unbounded runs
-            # of golangci-lint hit exit 137 alongside the parallel web/shard
-            # subshells (WP-2490). Target 50% of the container's cgroup memory
-            # cap (falling back to 3500MiB when uncapped), leaving headroom for
-            # non-heap RSS and the sibling subshells while keeping default
-            # container-quota --concurrency.
-            mem_mib=3500
-            if [ -r /sys/fs/cgroup/memory.max ]; then
-              cmax=$(cat /sys/fs/cgroup/memory.max)
-              if [[ "$cmax" =~ ^[0-9]+$ ]] && [ "$cmax" -gt 0 ]; then
-                half_mib=$(( cmax / 2 / 1048576 ))
-                if [ "$half_mib" -ge 1024 ] && [ "$half_mib" -le 8192 ]; then
-                  mem_mib=$half_mib
-                elif [ "$half_mib" -gt 8192 ]; then
-                  mem_mib=8192
-                fi
-              fi
-            fi
-            echo "golangci-lint: GOMEMLIMIT=${mem_mib}MiB"
-            lint_start=$SECONDS
-            rc_gl=0
-            GOMEMLIMIT="${mem_mib}MiB" golangci-lint run ./cmd/... ./internal/... ./web || rc_gl=$?
-            echo "golangci-lint: exit=${rc_gl} duration=$((SECONDS - lint_start))s"
-            exit "$rc_gl"
+            # Bound golangci-lint memory/concurrency so CI avoids exit 137 OOM kills (WP-2490/WP-2500).
+            # Measured on main: unbounded peaked at 7.37 GiB (OOM), 2GiB fell below the ~2.5 GiB live
+            # heap and GC-thrashed 34+ min; 3500MiB held RSS at 3.47 GiB and completed cleanly.
+            GOMEMLIMIT=3500MiB golangci-lint run --concurrency=2 ./cmd/... ./internal/... ./web
           ) >"$tmp/golangci.log" 2>&1 &
           p_go=$!
           bg_pids+=("$p_go")

@@ -329,6 +329,7 @@ type reviewChunk struct {
 	files []fileDiff
 	text  string
 	cut   bool
+	hits  []Finding // what the diff-hygiene rules found in files
 }
 
 // chunkDiff packs files into chunks greedily, in diff order. Files beyond
@@ -476,7 +477,7 @@ var reviewSchema = map[string]any{
 //
 // Sections are ordered with PR-wide static context first (title, body, rules,
 // focus, intent, history, instructions) and chunk-specific data last
-// (conversation, churn, part number, cut notice, files, diff) so multi-chunk
+// (conversation, churn, part number, cut notice, what the rules found, files, diff) so multi-chunk
 // reviews share a byte-identical cacheable prefix (WP-2404).
 func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, churn string, ch reviewChunk, part, parts int, st reviewStrategy, head func(string) string, budget int) string {
 	var b strings.Builder
@@ -510,6 +511,7 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 	if ch.cut {
 		b.WriteString(promptCut)
 	}
+	b.WriteString(ruleHitsSection(ch.hits))
 	if st.name == strategyDiffFiles.name && head != nil {
 		b.WriteString(filesSection(ch, head, budget))
 	}

@@ -35,11 +35,26 @@ func newPriceBook(list []ModelPrice) *priceBook {
 	return b
 }
 
+// PriceIDMatches reports whether a lowercased model id names the price row
+// prefix: the id starts with it, and where the row ends in a digit the id does
+// not carry on the number, so a dated snapshot such as claude-fable-5-20260101
+// stays on the claude-fable-5 row instead of matching claude-fable-5-2.
+func PriceIDMatches(lowID, prefix string) bool {
+	if prefix == "" || !strings.HasPrefix(lowID, prefix) {
+		return false
+	}
+	rest := lowID[len(prefix):]
+	if rest == "" || prefix[len(prefix)-1] < '0' || prefix[len(prefix)-1] > '9' {
+		return true
+	}
+	return rest[0] < '0' || rest[0] > '9'
+}
+
 // find returns the price for model, if there is a known one.
 func (b *priceBook) find(model string) (ModelPrice, bool) {
 	m := strings.ToLower(model)
 	for _, p := range b.list {
-		if p.Model != "" && strings.HasPrefix(m, strings.ToLower(p.Model)) {
+		if PriceIDMatches(m, strings.ToLower(p.Model)) {
 			return p, p.Input > 0 || p.Output > 0
 		}
 	}

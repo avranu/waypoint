@@ -10,7 +10,6 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 

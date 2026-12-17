@@ -17,7 +17,6 @@ import (
 	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 

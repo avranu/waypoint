@@ -460,7 +460,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	defer stop(nil)
 	cmd := procCommand(runCtx, path, drv.args...)
 	cmd.Dir = work
-	drvEnv := make(map[string]string, len(drv.env)+1)
+	drvEnv := map[string]string{}
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
 	if in.EscalatedFrom != "" {

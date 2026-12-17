@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/strength"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // PAgents: a chain of coding-agent CLIs and models, tried in order.
@@ -27,6 +29,11 @@ func (m AgentModel) String() string {
 		return m.CLI
 	}
 	return m.CLI + " " + m.Model
+}
+
+// directZenError refuses an opencode model that OpenCode Zen would serve.
+func directZenError(model string) error {
+	return invalid("direct OpenCode Zen model %q isn't allowed; route through OpenLLMs (openllms/<model>) instead", model)
 }
 
 // agentChain reads the chain a step names.
@@ -56,6 +63,9 @@ func agentChain(v any) ([]AgentModel, error) {
 		}
 		if am.Model != "" && !modelRE.MatchString(am.Model) {
 			return nil, invalid("model %q isn't allowed", am.Model)
+		}
+		if am.CLI == "opencode" && opencode.DirectZen(am.Model) {
+			return nil, directZenError(am.Model)
 		}
 		out = append(out, am)
 	}
@@ -336,7 +346,7 @@ func (c *StepCtx) runnerOwnerName(id int64) string {
 var modelFailureWords = []string{"rate limit", "rate-limit", "429", "529", "quota", "usage limit", "overloaded", "model not found", "unknown model",
 	"model_not_found", "capacity", "insufficient", "credit balance", "billing", "isn't signed in", "not signed in", "ended without an answer",
 	"too many requests", "temporarily unavailable", "context length", "context window", "reported an error", "resource_exhausted",
-	"spend limit", "invalid model", "cannot use this model"}
+	"spend limit", "invalid model", "cannot use this model", "can't run a read-only job here"}
 
 // limitWords say a plan's or provider's usage limit stopped the job: what
 // a subscription holds for the week or month is spent (Cursor's included
