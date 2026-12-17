@@ -33,10 +33,20 @@ func TestRunnerSyncsUsageOnATimer(t *testing.T) {
 	rctx, stop := context.WithCancel(ctx)
 	var out syncBuffer
 	done := make(chan error, 1)
+	exited := make(chan struct{})
 	c := &cli{dir: e.dir, out: &out, err: &out}
 	go func() {
+		defer close(exited)
 		done <- runRunner(rctx, c, runnerOpts{Name: "box", MaxJobs: 1, PollWait: -1, UsageEvery: 150 * time.Millisecond, UsageDir: dir})
 	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-exited:
+		case <-time.After(15 * time.Second):
+			t.Errorf("runner did not stop during cleanup\n%s", out.String())
+		}
+	})
 	waitFor(t, "the first usage sync", 20*time.Second, func() bool { return messages() == 3 })
 
 	transcript := filepath.Join(dir, "projects", "-work-app", "sess1.jsonl")
@@ -74,9 +84,21 @@ func TestRunnerUsageSyncCanBeTurnedOffAndNeedsAClaudeDir(t *testing.T) {
 		rctx, stop := context.WithCancel(ctx)
 		var out syncBuffer
 		done := make(chan error, 1)
+		exited := make(chan struct{})
 		c := &cli{dir: e.dir, out: &out, err: &out}
 		o.Name, o.MaxJobs, o.PollWait, o.UsageEvery = "box", 1, -1, 100*time.Millisecond
-		go func() { done <- runRunner(rctx, c, o) }()
+		go func() {
+			defer close(exited)
+			done <- runRunner(rctx, c, o)
+		}()
+		t.Cleanup(func() {
+			stop()
+			select {
+			case <-exited:
+			case <-time.After(15 * time.Second):
+				t.Errorf("runner did not stop during cleanup\n%s", out.String())
+			}
+		})
 		waitFor(t, "the runner to register", 10*time.Second, func() bool {
 			rs, _ := e.svc.ListRunners(ctx, me, false)
 			return len(rs) == 1

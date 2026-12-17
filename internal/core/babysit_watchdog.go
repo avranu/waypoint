@@ -353,7 +353,8 @@ func (s *Service) handoffStall(ctx context.Context, pr *PullRequest, wait string
 // files the pull request doesn't change); a person's review gate, change
 // request, outside-PR approval, draft status, goal-drift stop, closed stack
 // base, forge merge refusal, or external CI cancellation/stall is not fixed
-// by firing an LLM assessor round (WP-2456). A draft is a person's only as
+// by firing an LLM assessor round (WP-2456), and a Claude quota wait ends with
+// the hold (WP-2460). A draft is a person's only as
 // isPersonalReason has it: armed and not an automatic WIP draft.
 func staleWaitRevivable(pr *PullRequest, wait string) bool {
 	return !strings.HasPrefix(wait, parkWait) &&
@@ -367,7 +368,8 @@ func staleWaitRevivable(pr *PullRequest, wait string) bool {
 		(wait != reasonDraft || !isPersonalReason(pr, wait)) &&
 		!strings.HasPrefix(wait, mergeFailedNote) &&
 		!strings.HasPrefix(wait, cancelledChecksWait) &&
-		!isFullRunReason(wait)
+		!isFullRunReason(wait) &&
+		!isBabysitQuotaWait(wait)
 }
 
 // refusedOutsideDiff: the babysit waits on a round's fix refused for
