@@ -29,6 +29,7 @@ type sessionEnv struct {
 }
 
 func newSessionEnv(t *testing.T) *sessionEnv {
+	interactiveSession(t)
 	e := newEnv(t)
 	me := e.login()
 	ctx := context.Background()

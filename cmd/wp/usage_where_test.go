@@ -753,8 +753,8 @@ func TestWhereOtherErrorsAreNotLimits(t *testing.T) {
 	if len(r.Limits.Incidents) != 0 {
 		t.Fatalf("limits %+v", r.Limits)
 	}
-	if len(r.NotKnown.AssumedPrices) != 1 || !strings.Contains(whereText(r), "no price is known for acme-large") {
-		t.Fatalf("assumed prices %v", r.NotKnown.AssumedPrices)
+	if len(r.NotKnown.UnpricedModels) != 1 || !strings.Contains(whereText(r), "no price is known for acme-large") {
+		t.Fatalf("unpriced models %v", r.NotKnown.UnpricedModels)
 	}
 	if len(r.Launches) != 1 || r.Launches[0].Name != "runner job: audit" {
 		t.Fatalf("launches %+v", r.Launches)

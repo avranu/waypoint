@@ -25,19 +25,25 @@ func (f funcRunner) Run(ctx context.Context, req WorkerRequest) (WorkerResponse,
 
 func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 	for alias, want := range map[string]ModelSpec{
-		"haiku":                             {CLI: "claude", Model: "haiku"},
-		"deepseek":                          {CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free"},
-		"hydrogen":                          {CLI: "antigravity", Model: "gemini-4-hydrogen"},
-		"flash":                             {CLI: "antigravity", Model: "gemini-4-hydrogen"},
-		"antigravity/flash":                 {CLI: "antigravity", Model: "gemini-4-hydrogen"},
-		"agy/flash":                         {CLI: "antigravity", Model: "gemini-4-hydrogen"},
-		"antigravity/hydrogen":              {CLI: "antigravity", Model: "gemini-4-hydrogen"},
-		"agy/hydrogen":                      {CLI: "antigravity", Model: "gemini-4-hydrogen"},
-		"claude/claude-haiku-5-5":           {CLI: "claude", Model: "claude-haiku-5-5"},
-		"opencode/deepseek-v4.1-flash-free": {CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free"},
-		"codex/gpt-5-mini":                  {CLI: "codex", Model: "gpt-5-mini"},
-		"codex/o4-mini":                     {CLI: "codex", Model: "o4-mini"},
-		"codex/o3-mini":                     {CLI: "codex", Model: "o3-mini"},
+		"haiku":                      {CLI: "claude", Model: "haiku"},
+		"deepseek":                   {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
+		"openllms/deepseek":          {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
+		"opencode/deepseek":          {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
+		"opencode/openllms/deepseek": {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
+		"openllms/free":              {CLI: "opencode", Model: "openllms/free"},
+		"openllms/orcarouter/deepseek/deepseek-v4.1-flash-free": {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
+		"openllms/ovh/DeepSeek-V4.1-Flash-1017":                 {CLI: "opencode", Model: "openllms/ovh/DeepSeek-V4.1-Flash-1017"},
+		"opencode/openllms/free":                                {CLI: "opencode", Model: "openllms/free"},
+		"hydrogen":                                              {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"flash":                                                 {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"antigravity/flash":                                     {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"agy/flash":                                             {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"antigravity/hydrogen":                                  {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"agy/hydrogen":                                          {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"claude/claude-haiku-5-5":                               {CLI: "claude", Model: "claude-haiku-5-5"},
+		"codex/gpt-5-mini":                                      {CLI: "codex", Model: "gpt-5-mini"},
+		"codex/o4-mini":                                         {CLI: "codex", Model: "o4-mini"},
+		"codex/o3-mini":                                         {CLI: "codex", Model: "o3-mini"},
 	} {
 		got, err := ParseModelSpec(alias)
 		if err != nil {
@@ -53,6 +59,57 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 	deduped, err := ParseModelSpecs([]string{"flash", "antigravity/flash", "agy/hydrogen", "hydrogen"})
 	if err != nil || len(deduped) != 1 || deduped[0].Canonical() != "antigravity/gemini-4-hydrogen" {
 		t.Errorf("prefixed antigravity aliases did not canonicalize/dedup: %+v (%v)", deduped, err)
+	}
+
+	// Verify DeepSeek OpenLLMs spellings deduplicate and report the deepseek family + OpenLLMs model ID.
+	dsDedup, err := ParseModelSpecs([]string{
+		"deepseek",
+		"openllms/deepseek",
+		"opencode/deepseek",
+		"opencode/openllms/deepseek",
+		"openllms/orcarouter/deepseek/deepseek-v4.1-flash-free",
+		"opencode/openllms/orcarouter/deepseek/deepseek-v4.1-flash-free",
+	})
+	if err != nil || len(dsDedup) != 1 || dsDedup[0].Model != DefaultOpenLLMsDeepSeekModel {
+		t.Fatalf("deepseek OpenLLMs spellings did not canonicalize/dedup: %+v (%v)", dsDedup, err)
+	}
+	if fam := ModelFamily(dsDedup[0]); fam != "deepseek" {
+		t.Errorf("ModelFamily(%+v) = %q, want deepseek", dsDedup[0], fam)
+	}
+	if id, ok := OpenLLMsModelID(dsDedup[0]); !ok || id != "orcarouter/deepseek/deepseek-v4.1-flash-free" {
+		t.Errorf("OpenLLMsModelID(%+v) = (%q, %v), want (orcarouter/deepseek/deepseek-v4.1-flash-free, true)", dsDedup[0], id, ok)
+	}
+	if IsDirectOpenCodeZen(dsDedup[0]) {
+		t.Errorf("OpenLLMs-routed deepseek must not be classified as direct OpenCode Zen")
+	}
+
+	// Direct OpenCode Zen models MUST be rejected with a clear message pointing to OpenLLMs.
+	for _, zen := range []string{
+		"opencode/deepseek-v4.1-flash-free",
+		"OPENCODE/deepseek-v4.1-flash-free",
+		"opencode/opencode/deepseek-v4.1-flash-free",
+		"opencode/big-pickle",
+		"opencode/beam-free",
+		"opencode/muse-spark-1.3-contributor-free",
+	} {
+		_, err := ParseModelSpec(zen)
+		if err == nil {
+			t.Errorf("expected direct OpenCode Zen model %q to be rejected", zen)
+			continue
+		}
+		if !strings.Contains(err.Error(), "OpenCode Zen") || !strings.Contains(err.Error(), "OpenLLMs") {
+			t.Errorf("direct Zen error for %q should point to OpenLLMs, got: %v", zen, err)
+		}
+	}
+	directZenSpec := ModelSpec{Raw: "opencode/deepseek-v4.1-flash-free", CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free"}
+	if !IsDirectOpenCodeZen(directZenSpec) {
+		t.Errorf("expected IsDirectOpenCodeZen(%+v) = true", directZenSpec)
+	}
+	if bare := (ModelSpec{Raw: "opencode/beam-free", CLI: "opencode", Model: "beam-free"}); !IsDirectOpenCodeZen(bare) {
+		t.Errorf("expected IsDirectOpenCodeZen(%+v) = true", bare)
+	}
+	if err := CheckCheapModel(directZenSpec); err == nil || !strings.Contains(err.Error(), "OpenLLMs") {
+		t.Errorf("CheckCheapModel should reject direct OpenCode Zen spec, got: %v", err)
 	}
 
 	for _, bad := range []string{
@@ -75,6 +132,10 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 		"claude/unknown-future-model",
 		"antigravity/gemini-4-carbon",
 		"opencode/vendor/mystery-v2",
+		"opencode/orcarouter/deepseek/deepseek-v4.1-flash-free",
+		"opencode/openllms/",
+		"openllms/claude-opus-5-5",
+		"openllms/vendor/mystery-v2",
 	} {
 		if _, err := ParseModelSpec(bad); err == nil {
 			t.Errorf("expected expensive/unlisted model %q to be rejected", bad)
