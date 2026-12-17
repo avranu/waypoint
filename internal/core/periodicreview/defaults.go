@@ -76,15 +76,27 @@ func DefaultChecks() []CheckConfig {
 		},
 		{
 			ID:                   "review_liveness_and_bypasses",
-			Title:                "Adversarial review liveness, bypasses, and forge sync",
+			Title:                "Adversarial review triggering, CodeRabbit fairness, and ForgeSync health",
 			Cadence:              CadenceDaily,
 			Enabled:              true,
 			Builtin:              true,
 			Category:             "reviews",
-			DeterministicSources: []string{"reviews"},
-			Prompt: "Audit review pipeline integrity: unfinished or stalled adversarial review rounds, `--skip-review` usage and any missing post-bypass retros, " +
-				"`review_gate=0` merges, missing CodeRabbit comments on eligible PRs, and forge-sync mirror health/lag. " +
-				"Flag silent guard degradations or recurring bypass patterns immediately.",
+			DeterministicSources: []string{"reviews", "forge_sync"},
+			Prompt: "Audit review and mirror pipeline integrity: verify adversarial reviews are triggering across tasks/ships and looping to completion (check unfinished/uncounted rates and quota deferrals), " +
+				"confirm ForgeSync is syncing PRs/branches without stalling on gitleaks exposed-secret false positives or sync errors, " +
+				"and verify CodeRabbit is firing across PRs without silently stopping or starving other PRs under tight quota (multiple fires on one PR are fine when quota has room). " +
+				"Flag silent guard degradations, bypasses missing retros, or recurring loop failures immediately.",
+		},
+		{
+			ID:                   "token_burn_guard",
+			Title:                "Token usage, cache regressions, and review burn guard",
+			Cadence:              CadenceDaily,
+			Enabled:              true,
+			Builtin:              true,
+			Category:             "quota",
+			DeterministicSources: []string{"usage"},
+			Prompt: "Audit token usage and cost for automatic PR reviews, adversarial reviews, and coding sessions against trailing baselines. " +
+				"Catch prompt-prefix / cache-hit regressions, spend or token spikes, high AI task failure storms (such as review or decision models failing repeatedly), and single-PR audit loop storms early.",
 		},
 		{
 			ID:                   "request_hygiene",

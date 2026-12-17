@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -82,12 +85,16 @@ func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, pr
 	s.collectProblemsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Problems, &snap.Usage, recordErr)
 	s.collectDuplicatesSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Duplicates, recordErr)
 	s.collectStrandedSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Stranded, recordErr)
+	s.collectForgeSyncSnapshot(ctx, projectID, nowMS, includeServerWide, &snap.ForgeSync, recordErr)
 	s.collectReviewsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Reviews, recordErr)
+	if snap.ForgeSync.StaleWaypointRepos > snap.Reviews.ForgeSyncLagging {
+		snap.Reviews.ForgeSyncLagging = snap.ForgeSync.StaleWaypointRepos
+	}
 	s.collectRequestsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Requests, recordErr)
 	if includeServerWide {
 		s.collectResourcesSnapshot(ctx, &snap.Resources)
 	}
-	s.collectUsageSnapshot(ctx, projectID, cutoffMS, includeServerWide, &snap.Usage, recordErr)
+	s.collectUsageSnapshot(ctx, projectID, nowMS, cutoffMS, windowDays, includeServerWide, &snap.Usage, recordErr)
 	s.collectBacklogSnapshot(ctx, projectID, nowMS, &snap.Backlog, recordErr)
 
 	cfg, _, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, projectID)
@@ -807,64 +814,323 @@ func (s *Service) collectStrandedSnapshot(
 	}
 }
 
+func (s *Service) forgeSyncHealthEndpoint() string {
+	if u := strings.TrimSpace(s.forgeSyncHealthURL); u != "" {
+		return u
+	}
+	return strings.TrimSpace(os.Getenv("WP_FORGE_SYNC_HEALTH_URL"))
+}
+
+// SetForgeSyncHealthURL sets the server-level forge-sync /healthz URL (and optional
+// HTTP client) used during admin/server-wide periodic health snapshots.
+func (s *Service) SetForgeSyncHealthURL(url string, client *http.Client) {
+	s.forgeSyncHealthURL = strings.TrimSpace(url)
+	s.forgeSyncHTTPClient = client
+}
+
+func isForgeSyncSecretBlock(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "gitleaks") ||
+		strings.Contains(lower, "gh013") ||
+		strings.Contains(lower, "push protection") ||
+		strings.Contains(lower, "looks like a secret") ||
+		strings.Contains(lower, "secret scan") ||
+		strings.Contains(lower, "exposed secret")
+}
+
+func (s *Service) collectForgeSyncSnapshot(
+	ctx context.Context,
+	projectID, nowMS int64,
+	includeServerWide bool,
+	out *periodicreview.ForgeSyncSnapshot,
+	recordErr func(string, error),
+) {
+	// 1. Waypoint's own forge sync freshness for this project's repos.
+	syncBefore := nowMS - (2 * time.Hour).Milliseconds()
+	err := s.db.R.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM project_repos
+		WHERE project_id = ? AND sync_issues = 1 AND (last_synced_at IS NULL OR last_synced_at < ?)`,
+		projectID, syncBefore,
+	).Scan(&out.StaleWaypointRepos)
+	recordErr("forge_sync.repos", err)
+
+	// 2. Open/draft PRs whose current head has a failing forge-sync commit status
+	// (posted by forge-sync 0.20.0+ on branch/base halts, including gitleaks false positives).
+	seenPR := map[int]bool{}
+	const maxHaltedPRs = 10
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT p.number, p.repo, p.title, cc.name, cc.description
+		FROM pull_requests p
+		JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+		JOIN ci_heads ch ON ch.forge_id = p.forge_id AND lower(ch.repo) = lower(p.repo) AND ch.sha = p.head_sha
+		JOIN ci_checks cc ON cc.head_id = ch.id
+		WHERE pr.project_id = ?
+			AND p.state IN ('open', 'draft')
+			AND p.head_sha != ''
+			AND lower(cc.name) LIKE '%forge-sync%'
+			AND cc.state = 'failed'
+		ORDER BY p.number ASC`,
+		projectID,
+	)
+	if err != nil {
+		recordErr("forge_sync.pr_statuses", err)
+	} else {
+		for rows.Next() {
+			var num int
+			var repo, title, checkName, desc string
+			if scanErr := rows.Scan(&num, &repo, &title, &checkName, &desc); scanErr != nil {
+				recordErr("forge_sync.pr_statuses", scanErr)
+				break
+			}
+			if seenPR[num] {
+				continue
+			}
+			seenPR[num] = true
+			reason := strings.TrimSpace(desc)
+			if reason == "" {
+				reason = checkName + " failed"
+			}
+			secretBlock := isForgeSyncSecretBlock(reason)
+			out.HaltedPRCount++
+			if secretBlock {
+				out.SecretBlockPRCount++
+			}
+			if len(out.HaltedPRs) < maxHaltedPRs {
+				out.HaltedPRs = append(out.HaltedPRs, periodicreview.ForgeSyncHaltedPR{
+					Number:      num,
+					Repo:        repo,
+					Title:       excerpt(title, 100),
+					Reason:      excerpt(reason, 180),
+					SecretBlock: secretBlock,
+				})
+			}
+		}
+		recordErr("forge_sync.pr_statuses", rows.Err())
+		_ = rows.Close()
+	}
+
+	// 3. Open/draft PRs carrying an active halt notice from the account the
+	// forge's mirror posts as. Its relays are other people's words, not notices.
+	rows, err = s.db.R.QueryContext(ctx, `
+		SELECT p.number, p.repo, p.title, rc.body
+		FROM review_comments rc
+		JOIN pull_requests p ON p.id = rc.pr_id
+		JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+		JOIN forges f ON f.id = p.forge_id
+		WHERE pr.project_id = ?
+			AND p.state IN ('open', 'draft')
+			AND rc.gone_at IS NULL
+			AND rc.resolved = 0
+			AND f.mirror_account != '' AND lower(rc.author) = lower(f.mirror_account)
+			AND rc.relay_author = ''
+			AND (
+				lower(rc.body) LIKE '%gitleaks%'
+				OR lower(rc.body) LIKE '%forge-sync halted%'
+				OR lower(rc.body) LIKE '%sync halted%'
+				OR lower(rc.body) LIKE '%blocked by a halt%'
+				OR lower(rc.body) LIKE '%push protection%'
+			)
+		ORDER BY p.number ASC`,
+		projectID,
+	)
+	if err != nil {
+		recordErr("forge_sync.pr_comments", err)
+	} else {
+		for rows.Next() {
+			var num int
+			var repo, title, body string
+			if scanErr := rows.Scan(&num, &repo, &title, &body); scanErr != nil {
+				recordErr("forge_sync.pr_comments", scanErr)
+				break
+			}
+			if seenPR[num] {
+				continue
+			}
+			seenPR[num] = true
+			secretBlock := isForgeSyncSecretBlock(body)
+			out.HaltedPRCount++
+			if secretBlock {
+				out.SecretBlockPRCount++
+			}
+			if len(out.HaltedPRs) < maxHaltedPRs {
+				out.HaltedPRs = append(out.HaltedPRs, periodicreview.ForgeSyncHaltedPR{
+					Number:      num,
+					Repo:        repo,
+					Title:       excerpt(title, 100),
+					Reason:      excerpt(strings.TrimSpace(body), 180),
+					SecretBlock: secretBlock,
+				})
+			}
+		}
+		recordErr("forge_sync.pr_comments", rows.Err())
+		_ = rows.Close()
+	}
+
+	// 4. Optional live forge-sync /healthz probe (admin/server-wide runs only).
+	if includeServerWide {
+		if healthURL := s.forgeSyncHealthEndpoint(); healthURL != "" {
+			s.probeForgeSyncDaemon(ctx, healthURL, out)
+		}
+	}
+}
+
+func (s *Service) probeForgeSyncDaemon(ctx context.Context, healthURL string, out *periodicreview.ForgeSyncSnapshot) {
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		out.DaemonProbeStatus = "error"
+		out.DaemonProbeError = err.Error()
+		return
+	}
+	client := s.forgeSyncHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 3 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		out.DaemonProbeStatus = "error"
+		out.DaemonProbeError = excerpt(err.Error(), 180)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	var payload struct {
+		Status         string `json:"status"`
+		Version        string `json:"version"`
+		PackageVersion string `json:"package_version"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	out.DaemonVersion = cmp(payload.PackageVersion, payload.Version)
+
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		out.DaemonProbeStatus = "auth_error"
+		out.DaemonProbeError = fmt.Sprintf("HTTP %d from /healthz (daemon likely predates forge-sync 0.20.0)", resp.StatusCode)
+	case resp.StatusCode == http.StatusServiceUnavailable || strings.EqualFold(payload.Status, "stalled"):
+		out.DaemonProbeStatus = "stalled"
+		out.DaemonProbeError = fmt.Sprintf("HTTP %d status=%q", resp.StatusCode, cmp(payload.Status, "stalled"))
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		if payload.Status == "" || strings.EqualFold(payload.Status, "ok") {
+			out.DaemonProbeStatus = "ok"
+		} else {
+			out.DaemonProbeStatus = "stalled"
+			out.DaemonProbeError = fmt.Sprintf("unexpected /healthz status %q", payload.Status)
+		}
+	default:
+		out.DaemonProbeStatus = "error"
+		out.DaemonProbeError = fmt.Sprintf("HTTP %d from /healthz", resp.StatusCode)
+	}
+}
+
 func (s *Service) collectReviewsSnapshot(
 	ctx context.Context,
 	projectID, nowMS, cutoffMS int64,
 	out *periodicreview.ReviewsSnapshot,
 	recordErr func(string, error),
 ) {
-	// work_log review rounds: interrupted or skipped in the window, and, however
-	// long ago they began, the ones still pending or running past the time
-	// Waypoint gives them. A round that is merely under way is not unfinished.
+	// work_log review rounds in the window: total, finished, uncounted, skipped.
+	// Unfinished ones were interrupted in it or, however long ago they began,
+	// are still pending or running past the time Waypoint gives them: a round
+	// that is merely under way is not unfinished.
+	const inWindow, finished = "created_at >= ?1", "ended_at IS NOT NULL AND state NOT IN ('pending','running','interrupted','skipped','failed')"
 	var wlSkipped int
+	// #nosec G202 -- inWindow and finished are constants; values are bound
 	err := s.db.R.QueryRowContext(ctx, `
 		SELECT
+			coalesce(sum(`+inWindow+`), 0),
+			coalesce(sum(`+inWindow+` AND `+finished+`), 0),
+			coalesce(sum(`+inWindow+` AND `+finished+` AND found IS NULL), 0),
 			coalesce(sum(CASE
-				WHEN state = 'interrupted' THEN created_at >= ?1
+				WHEN state = 'interrupted' THEN `+inWindow+`
 				WHEN state = 'pending' THEN created_at < ?2
 				WHEN state = 'running' THEN coalesce(started_at, created_at) < ?3
 				ELSE 0 END), 0),
-			coalesce(sum(CASE WHEN state = 'skipped' AND created_at >= ?1 AND id NOT IN (SELECT round_id FROM review_quota_events WHERE round_id IS NOT NULL) THEN 1 ELSE 0 END), 0)
+			coalesce(sum(`+inWindow+` AND state = 'skipped' AND id NOT IN (SELECT round_id FROM review_quota_events WHERE round_id IS NOT NULL)), 0)
 		FROM work_log
-		WHERE project_id = ?4 AND kind = 'review' AND (created_at >= ?1 OR state IN ('pending','running'))`,
+		WHERE project_id = ?4 AND kind = 'review' AND (`+inWindow+` OR state IN ('pending','running'))`,
 		cutoffMS, nowMS-reviewHoldPending.Milliseconds(), nowMS-reviewHoldRunning.Milliseconds(), projectID,
-	).Scan(&out.UnfinishedRounds, &wlSkipped)
+	).Scan(&out.Adversarial.TotalRounds, &out.Adversarial.FinishedRounds, &out.Adversarial.UncountedRounds, &out.UnfinishedRounds, &wlSkipped)
 	recordErr("reviews.work_log", err)
+	out.Adversarial.NotFinishedRounds = max(0, out.Adversarial.TotalRounds-out.Adversarial.FinishedRounds)
+	if out.Adversarial.TotalRounds > 0 {
+		out.Adversarial.CompletionRatePct = math.Round(float64(out.Adversarial.FinishedRounds)*1000.0/float64(out.Adversarial.TotalRounds)) / 10.0
+	}
 
-	// review_quota_events skips and missing retros.
+	// review_quota_events skips, deferrals, and missing retros.
 	var quotaSkipped int
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT
+			count(*),
 			coalesce(sum(CASE WHEN strategy = 'skipped_low_quota' THEN 1 ELSE 0 END), 0),
 			coalesce(sum(CASE WHEN strategy = 'skipped_low_quota' AND retro_issue_id IS NULL THEN 1 ELSE 0 END), 0)
 		FROM review_quota_events
 		WHERE project_id = ? AND created_at >= ?`,
 		projectID, cutoffMS,
-	).Scan(&quotaSkipped, &out.SkipMissingRetro)
+	).Scan(&out.Adversarial.QuotaDeferredRounds, &quotaSkipped, &out.SkipMissingRetro)
 	recordErr("reviews.quota_events", err)
 	out.SkipReviewCount = quotaSkipped + wlSkipped
 
-	// PRs merged in window with zero work_log review rounds and zero code_audits.
+	// Merged PRs in window and how many had adversarial review rounds or code audits.
 	err = s.db.R.QueryRowContext(ctx, `
-		SELECT count(*)
+		SELECT
+			count(*),
+			coalesce(sum(CASE WHEN EXISTS (SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id)
+				OR EXISTS (
+					SELECT 1 FROM work_log wl
+					JOIN external_links el ON el.issue_id = wl.issue_id AND el.kind = 'pull'
+					WHERE wl.kind = 'review' AND wl.project_id = pr.project_id
+						AND (el.url = p.url OR (lower(el.repo) = lower(p.repo) AND el.number = p.number))
+				) THEN 1 ELSE 0 END), 0)
 		FROM pull_requests p
 		JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 		WHERE pr.project_id = ?
 			AND p.state = 'merged'
-			AND p.merged_at IS NOT NULL AND p.merged_at >= ?
-			AND NOT EXISTS (SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id)
+			AND p.merged_at IS NOT NULL AND p.merged_at >= ?`,
+		projectID, cutoffMS,
+	).Scan(&out.Adversarial.MergedPRs, &out.Adversarial.MergedPRsReviewed)
+	recordErr("reviews.zero_gate_merges", err)
+	out.ZeroGateMerges = max(0, out.Adversarial.MergedPRs-out.Adversarial.MergedPRsReviewed)
+	if out.Adversarial.MergedPRs > 0 {
+		out.Adversarial.TriggerCoveragePct = math.Round(float64(out.Adversarial.MergedPRsReviewed)*1000.0/float64(out.Adversarial.MergedPRs)) / 10.0
+	}
+
+	// Tasks moved to done/in_review in window that had coding sessions but zero
+	// adversarial review rounds and zero linked code audits.
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM issues i
+		JOIN statuses st ON st.id = i.status_id
+		WHERE i.project_id = ?
+			AND st.category IN ('done', 'in_review')
+			AND i.updated_at >= ?
+			AND EXISTS (SELECT 1 FROM agent_sessions s WHERE s.issue_id = i.id)
+			AND NOT EXISTS (SELECT 1 FROM work_log wl WHERE wl.issue_id = i.id AND wl.kind = 'review')
 			AND NOT EXISTS (
-				SELECT 1 FROM work_log wl
-				JOIN external_links el ON el.issue_id = wl.issue_id AND el.kind = 'pull'
-				WHERE wl.kind = 'review' AND wl.project_id = pr.project_id
-					AND (el.url = p.url OR (lower(el.repo) = lower(p.repo) AND el.number = p.number))
+				SELECT 1 FROM external_links el
+				JOIN pull_requests p ON el.kind = 'pull' AND (el.url = p.url OR (lower(el.repo) = lower(p.repo) AND el.number = p.number))
+				JOIN code_audits ca ON ca.pr_id = p.id
+				WHERE el.issue_id = i.id
 			)`,
 		projectID, cutoffMS,
-	).Scan(&out.ZeroGateMerges)
-	recordErr("reviews.zero_gate_merges", err)
+	).Scan(&out.Adversarial.ActiveTasksNoReview)
+	recordErr("reviews.tasks_no_review", err)
 
-	// CodeRabbit presence: only check if this project's repos show evidence of
-	// CodeRabbit usage (historical CodeRabbit comment or coderabbit_deferred row).
+	// Code audit reliability in window.
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT
+			count(*),
+			coalesce(sum(CASE WHEN status IN ('failed', 'limited') THEN 1 ELSE 0 END), 0)
+		FROM code_audits
+		WHERE project_id = ? AND created_at >= ?`,
+		projectID, cutoffMS,
+	).Scan(&out.Adversarial.AuditsTotal, &out.Adversarial.AuditsFailedOrLimited)
+	recordErr("reviews.code_audits", err)
+
+	// CodeRabbit health & relative quota fairness (no fixed per-PR fire cap).
 	var hasCodeRabbit int
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT CASE WHEN EXISTS (
@@ -880,29 +1146,137 @@ func (s *Service) collectReviewsSnapshot(
 			JOIN pull_requests p ON p.id = cd.pr_id
 			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 			WHERE pr.project_id = ?
+		) OR EXISTS (
+			SELECT 1
+			FROM own_comments oc
+			JOIN pull_requests p ON p.id = oc.pr_id
+			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+			WHERE pr.project_id = ? AND lower(oc.body) LIKE '%@coderabbitai%'
 		) THEN 1 ELSE 0 END`,
-		projectID, projectID,
+		projectID, projectID, projectID,
 	).Scan(&hasCodeRabbit)
 	recordErr("reviews.coderabbit_evidence", err)
 	if err == nil && hasCodeRabbit == 1 {
+		out.CodeRabbit.Enabled = true
+		graceBefore := nowMS - (30 * time.Minute).Milliseconds()
+
+		// Eligible PRs opened/merged in window past 30m grace period.
 		err = s.db.R.QueryRowContext(ctx, `
-			SELECT count(*)
+			SELECT
+				count(*),
+				coalesce(sum(CASE WHEN EXISTS (
+					SELECT 1 FROM review_comments rc
+					WHERE rc.pr_id = p.id
+						AND (lower(rc.author) LIKE '%coderabbit%' OR lower(rc.relay_author) LIKE '%coderabbit%')
+				) THEN 1 ELSE 0 END), 0)
 			FROM pull_requests p
 			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 			WHERE pr.project_id = ?
 				AND p.state IN ('open', 'merged')
 				AND (coalesce(p.opened_at, p.created_at) >= ? OR (p.merged_at IS NOT NULL AND p.merged_at >= ?))
-				AND NOT EXISTS (
-					SELECT 1 FROM review_comments rc
-					WHERE rc.pr_id = p.id
-						AND (lower(rc.author) LIKE '%coderabbit%' OR lower(rc.relay_author) LIKE '%coderabbit%')
-				)`,
-			projectID, cutoffMS, cutoffMS,
-		).Scan(&out.CodeRabbitMissing)
+				AND coalesce(p.opened_at, p.created_at) <= ?`,
+			projectID, cutoffMS, cutoffMS, graceBefore,
+		).Scan(&out.CodeRabbit.EligiblePRs, &out.CodeRabbit.ReviewedPRs)
 		recordErr("reviews.coderabbit", err)
+		out.CodeRabbit.MissingPRs = max(0, out.CodeRabbit.EligiblePRs-out.CodeRabbit.ReviewedPRs)
+		out.CodeRabbitMissing = out.CodeRabbit.MissingPRs
+
+		// CodeRabbit asks posted & rate-limited asks in window.
+		err = s.db.R.QueryRowContext(ctx, `
+			SELECT
+				count(*),
+				coalesce(sum(CASE WHEN oc.rate_limited_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+			FROM own_comments oc
+			JOIN pull_requests p ON p.id = oc.pr_id
+			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+			WHERE pr.project_id = ?
+				AND lower(oc.body) LIKE '%@coderabbitai%'
+				AND oc.created_at >= ?`,
+			projectID, cutoffMS,
+		).Scan(&out.CodeRabbit.AsksPosted, &out.CodeRabbit.RateLimitedAsks)
+		recordErr("reviews.coderabbit_asks", err)
+
+		// Active deferred queue rows for this project.
+		var oldestCreated sql.NullInt64
+		err = s.db.R.QueryRowContext(ctx, `
+			SELECT count(*), min(cd.created_at), coalesce(max(cd.fail_count), 0)
+			FROM coderabbit_deferred cd
+			JOIN pull_requests p ON p.id = cd.pr_id
+			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+			WHERE pr.project_id = ?`,
+			projectID,
+		).Scan(&out.CodeRabbit.DeferredPRs, &oldestCreated, &out.CodeRabbit.MaxDeferredFails)
+		recordErr("reviews.coderabbit_deferred", err)
+		if oldestCreated.Valid && oldestCreated.Int64 > 0 && nowMS > oldestCreated.Int64 {
+			out.CodeRabbit.OldestDeferredHours = math.Round(float64(nowMS-oldestCreated.Int64)/float64(time.Hour.Milliseconds())*10) / 10
+		}
+
+		// Relative firing concentration across PRs (distinct asks + distinct reviewed heads per PR).
+		// Multiple fires on one PR are completely healthy when quota has room; we only
+		// flag QuotaStarved when quota pressure AND starved/deferred PRs coincide with heavy skew.
+		var totalFires int
+		rows, ferr := s.db.R.QueryContext(ctx, `
+			SELECT pr_number, sum(fires) AS total_fires
+			FROM (
+				SELECT p.number AS pr_number, count(*) AS fires
+				FROM own_comments oc
+				JOIN pull_requests p ON p.id = oc.pr_id
+				JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+				WHERE pr.project_id = ?
+					AND lower(oc.body) LIKE '%@coderabbitai%'
+					AND oc.created_at >= ?
+				GROUP BY p.number
+				UNION ALL
+				SELECT p.number AS pr_number, count(DISTINCT coalesce(nullif(rc.sha, ''), cast(rc.id AS TEXT))) AS fires
+				FROM review_comments rc
+				JOIN pull_requests p ON p.id = rc.pr_id
+				JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+				WHERE pr.project_id = ?
+					AND (lower(rc.author) LIKE '%coderabbit%' OR lower(rc.relay_author) LIKE '%coderabbit%')
+					AND rc.created_at >= ?
+				GROUP BY p.number
+			)
+			GROUP BY pr_number
+			ORDER BY total_fires DESC, pr_number ASC`,
+			projectID, cutoffMS, projectID, cutoffMS,
+		)
+		if ferr != nil {
+			recordErr("reviews.coderabbit_distribution", ferr)
+		} else {
+			for rows.Next() {
+				var num, fires int
+				if scanErr := rows.Scan(&num, &fires); scanErr != nil {
+					recordErr("reviews.coderabbit_distribution", scanErr)
+					break
+				}
+				if out.CodeRabbit.TopPRNumber == 0 {
+					out.CodeRabbit.TopPRNumber = num
+					out.CodeRabbit.TopPRFires = fires
+				}
+				totalFires += fires
+			}
+			recordErr("reviews.coderabbit_distribution", rows.Err())
+			_ = rows.Close()
+		}
+		if totalFires > 0 && out.CodeRabbit.TopPRFires > 0 {
+			out.CodeRabbit.TopPRSharePct = math.Round(float64(out.CodeRabbit.TopPRFires)*1000.0/float64(totalFires)) / 10.0
+		}
+
+		// Relative starvation check: quota pressure + starved/deferred PRs + dominant concentration.
+		quotaPressure := out.CodeRabbit.RateLimitedAsks > 0 || out.CodeRabbit.DeferredPRs > 0
+		starvedOthers := out.CodeRabbit.MissingPRs > 0 || out.CodeRabbit.DeferredPRs > 0
+		if quotaPressure && starvedOthers && out.CodeRabbit.TopPRFires >= 2 && out.CodeRabbit.TopPRSharePct >= 60 {
+			out.CodeRabbit.QuotaStarved = true
+		}
+
+		// Silent non-firing check: multiple eligible PRs or unanswered asks with zero reviews.
+		if (out.CodeRabbit.EligiblePRs >= 2 && out.CodeRabbit.ReviewedPRs == 0) ||
+			(out.CodeRabbit.AsksPosted >= 2 && out.CodeRabbit.ReviewedPRs == 0 && out.CodeRabbit.RateLimitedAsks == 0) {
+			out.CodeRabbit.SilentNonFiring = true
+		}
 	}
 
-	// Forge sync lagging: repos with sync_issues enabled and stale/missing last_synced_at (>2h).
+	// Forge sync lagging: kept on ReviewsSnapshot for backwards compatibility.
 	syncBefore := nowMS - (2 * time.Hour).Milliseconds()
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT count(*)
@@ -1099,7 +1473,8 @@ func (s *Service) collectResourcesSnapshot(ctx context.Context, out *periodicrev
 
 func (s *Service) collectUsageSnapshot(
 	ctx context.Context,
-	projectID, cutoffMS int64,
+	projectID, nowMS, cutoffMS int64,
+	windowDays int,
 	includeServerWide bool,
 	out *periodicreview.UsageSnapshot,
 	recordErr func(string, error),
@@ -1148,8 +1523,136 @@ func (s *Service) collectUsageSnapshot(
 	).Scan(&out.HeavyModelBabysits)
 	recordErr("usage.heavy_babysits", err)
 
+	// Project-scoped review/audit loop storm detection (single PR consuming excessive audits).
+	var totalAudits int
+	auditRows, aerr := s.db.R.QueryContext(ctx, `
+		SELECT pr_number, count(*) AS cnt
+		FROM code_audits
+		WHERE project_id = ? AND pr_number > 0 AND created_at >= ?
+		GROUP BY pr_number
+		ORDER BY cnt DESC, pr_number ASC`,
+		projectID, cutoffMS,
+	)
+	if aerr != nil {
+		recordErr("usage.audit_loop_storm", aerr)
+	} else {
+		for auditRows.Next() {
+			var prNum, cnt int
+			if scanErr := auditRows.Scan(&prNum, &cnt); scanErr != nil {
+				recordErr("usage.audit_loop_storm", scanErr)
+				break
+			}
+			if out.TokenBurn.TopAuditPRNumber == 0 {
+				out.TokenBurn.TopAuditPRNumber = prNum
+				out.TokenBurn.TopAuditPRCount = cnt
+			}
+			totalAudits += cnt
+		}
+		recordErr("usage.audit_loop_storm", auditRows.Err())
+		_ = auditRows.Close()
+	}
+	if totalAudits > 0 && out.TokenBurn.TopAuditPRCount > 0 {
+		out.TokenBurn.TopAuditPRSharePct = math.Round(float64(out.TokenBurn.TopAuditPRCount)*1000.0/float64(totalAudits)) / 10.0
+		if out.TokenBurn.TopAuditPRCount >= 6 && (out.TokenBurn.TopAuditPRSharePct >= 50 || out.TokenBurn.TopAuditPRCount >= 10) {
+			out.TokenBurn.LoopStormDetected = true
+		}
+	}
+
 	if !includeServerWide {
 		return
+	}
+
+	if windowDays <= 0 {
+		windowDays = 7
+	}
+	baselineStartMS := cutoffMS - (7 * 24 * time.Hour).Milliseconds()
+
+	// Server-side automatic PR review & adversarial/decision AI token burn & failure guard (ai_calls).
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT
+			coalesce(sum(CASE WHEN task IN ('review', 'fix_check', 'verify_review', 'audit') THEN 1 ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN task IN ('review', 'fix_check', 'verify_review', 'audit') AND outcome != 'ok' THEN 1 ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN task IN ('review', 'fix_check', 'verify_review', 'audit') THEN tokens_in ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN task IN ('review', 'fix_check', 'verify_review', 'audit') THEN tokens_out ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN task LIKE '%/decision' THEN 1 ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN task LIKE '%/decision' AND outcome != 'ok' THEN 1 ELSE 0 END), 0)
+		FROM ai_calls
+		WHERE at >= ?`,
+		cutoffMS,
+	).Scan(
+		&out.TokenBurn.ReviewCalls,
+		&out.TokenBurn.ReviewFailedCalls,
+		&out.TokenBurn.ReviewTokensIn,
+		&out.TokenBurn.ReviewTokensOut,
+		&out.TokenBurn.DecisionCalls,
+		&out.TokenBurn.DecisionFailedCalls,
+	)
+	recordErr("usage.token_burn", err)
+	if out.TokenBurn.ReviewCalls > 0 {
+		out.TokenBurn.ReviewFailureRatePct = math.Round(float64(out.TokenBurn.ReviewFailedCalls)*1000.0/float64(out.TokenBurn.ReviewCalls)) / 10.0
+	}
+
+	// Trailing 7-day baseline for automated review token burn (self-calibrating).
+	var baseReviewTokens int64
+	var baseReviewDays int
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT
+			coalesce(sum(tokens_in + tokens_out), 0),
+			count(DISTINCT at / 86400000)
+		FROM ai_calls
+		WHERE at >= ? AND at < ?
+			AND task IN ('review', 'fix_check', 'verify_review', 'audit')`,
+		baselineStartMS, cutoffMS,
+	).Scan(&baseReviewTokens, &baseReviewDays)
+	recordErr("usage.token_burn", err)
+	if baseReviewTokens > 0 && baseReviewDays > 0 {
+		basePerDay := float64(baseReviewTokens) / float64(max(baseReviewDays, 1))
+		out.TokenBurn.BaselineReviewTokensDay = math.Round(basePerDay)
+		currPerDay := float64(out.TokenBurn.ReviewTokensIn+out.TokenBurn.ReviewTokensOut) / float64(windowDays)
+		if basePerDay > 0 {
+			out.TokenBurn.ReviewTokenSpikeRatio = math.Round((currPerDay/basePerDay)*100) / 100
+		}
+	}
+
+	// Session spend & prompt-cache hit ratio vs trailing 7-day baseline (usage_hours).
+	book, _, priceErr := s.loadPrices(ctx)
+	if priceErr != nil {
+		recordErr("usage.cache_health", priceErr)
+	} else {
+		currCost, currRead, currWrite, currInput, uErr := s.sumUsageWindow(ctx, book, projectID, cutoffMS, nowMS+1)
+		if uErr != nil {
+			recordErr("usage.cache_health", uErr)
+		} else {
+			out.TokenBurn.SessionCostUSD = math.Round(currCost*100) / 100
+			out.TotalCostUSD = out.TokenBurn.SessionCostUSD
+			out.TokenBurn.CacheReadTokens = currRead
+			out.TokenBurn.CacheWriteTokens = currWrite
+			out.TokenBurn.UncachedInputTokens = currInput
+			if denom := currRead + currWrite + currInput; denom > 0 {
+				out.TokenBurn.CacheHitRatioPct = math.Round(float64(currRead)*1000.0/float64(denom)) / 10.0
+			}
+		}
+
+		baseCost, baseRead, baseWrite, baseInput, baseDays, bErr := s.sumUsageBaseline(ctx, book, projectID, baselineStartMS, cutoffMS)
+		if bErr != nil {
+			recordErr("usage.cache_health", bErr)
+		} else if baseDays > 0 {
+			basePerDay := baseCost / float64(baseDays)
+			out.TokenBurn.BaselineCostPerDayUSD = math.Round(basePerDay*100) / 100
+			if basePerDay > 0 && out.TokenBurn.SessionCostUSD > 0 {
+				currPerDay := out.TokenBurn.SessionCostUSD / float64(windowDays)
+				out.TokenBurn.CostSpikeRatio = math.Round((currPerDay/basePerDay)*100) / 100
+			}
+			if baseDenom := baseRead + baseWrite + baseInput; baseDenom > 0 {
+				out.TokenBurn.BaselineCacheHitPct = math.Round(float64(baseRead)*1000.0/float64(baseDenom)) / 10.0
+				if out.TokenBurn.CacheReadTokens+out.TokenBurn.CacheWriteTokens+out.TokenBurn.UncachedInputTokens > 0 {
+					drop := out.TokenBurn.BaselineCacheHitPct - out.TokenBurn.CacheHitRatioPct
+					if drop > 0 {
+						out.TokenBurn.CacheHitDropPct = math.Round(drop*10) / 10
+					}
+				}
+			}
+		}
 	}
 
 	// Multi-compaction sessions from usage_sessions (cross-user telemetry; admin-only).
@@ -1200,6 +1703,51 @@ func (s *Service) collectUsageSnapshot(
 			out.WPErrorRatePct = math.Round(float64(cliErrs)*1000.0/float64(cliCalls)) / 10.0
 		}
 	}
+}
+
+func (s *Service) sumUsageWindow(ctx context.Context, book *priceBook, projectID, startMS, endMS int64) (cost float64, cacheRead, cacheWrite, input int64, err error) {
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT model, coalesce(sum(input), 0), coalesce(sum(output), 0),
+			coalesce(sum(cache_write_5m), 0), coalesce(sum(cache_write_1h), 0), coalesce(sum(cache_read), 0)
+		FROM usage_hours
+		WHERE hour >= ? AND hour < ?
+			AND lower(repo) IN (SELECT lower(repo) FROM project_repos WHERE project_id = ?)
+		GROUP BY model`,
+		startMS, endMS, projectID,
+	)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var model string
+		var in, outTok, cw5, cw1, cr int64
+		if scanErr := rows.Scan(&model, &in, &outTok, &cw5, &cw1, &cr); scanErr != nil {
+			return 0, 0, 0, 0, scanErr
+		}
+		if p, ok := book.find(model); ok {
+			cost += p.Cost(in, outTok, cw5, cw1, cr)
+		}
+		cacheRead += cr
+		cacheWrite += cw5 + cw1
+		input += in
+	}
+	return cost, cacheRead, cacheWrite, input, rows.Err()
+}
+
+func (s *Service) sumUsageBaseline(ctx context.Context, book *priceBook, projectID, startMS, endMS int64) (cost float64, cacheRead, cacheWrite, input int64, activeDays int, err error) {
+	cost, cacheRead, cacheWrite, input, err = s.sumUsageWindow(ctx, book, projectID, startMS, endMS)
+	if err != nil {
+		return 0, 0, 0, 0, 0, err
+	}
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT count(DISTINCT hour / 86400000)
+		FROM usage_hours
+		WHERE hour >= ? AND hour < ?
+			AND lower(repo) IN (SELECT lower(repo) FROM project_repos WHERE project_id = ?)`,
+		startMS, endMS, projectID,
+	).Scan(&activeDays)
+	return cost, cacheRead, cacheWrite, input, activeDays, err
 }
 
 func (s *Service) collectBacklogSnapshot(

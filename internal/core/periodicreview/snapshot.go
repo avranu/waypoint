@@ -23,6 +23,7 @@ type Snapshot struct {
 	Problems   ProblemsSnapshot   `json:"problems"`
 	Duplicates DuplicatesSnapshot `json:"duplicates"`
 	Stranded   StrandedSnapshot   `json:"stranded"`
+	ForgeSync  ForgeSyncSnapshot  `json:"forge_sync"`
 	Reviews    ReviewsSnapshot    `json:"reviews"`
 	Requests   RequestsSnapshot   `json:"requests"`
 	Resources  ResourcesSnapshot  `json:"resources"`
@@ -31,6 +32,9 @@ type Snapshot struct {
 	Heartbeats []CadenceHeartbeat `json:"heartbeats,omitempty"`
 	Anomalies  []Anomaly          `json:"anomalies,omitempty"`
 	Errors     []CheckError       `json:"errors,omitempty"`
+	// Triage is what the free model said of a clean snapshot (triage_on_quiet),
+	// whether or not it woke a reviewer.
+	Triage *CheckResult `json:"triage,omitempty"`
 }
 
 // CISnapshot captures CI backlog, queue waits, run durations, merge lag, and slow tests.
@@ -158,20 +162,83 @@ type StrandedSample struct {
 	Detail   string `json:"detail"`
 }
 
+// ForgeSyncSnapshot captures both Waypoint's forge sync freshness and external
+// ForgeSync mirror/PR health (including gitleaks/secret-scan false-positive
+// halts and optional /healthz daemon probe).
+type ForgeSyncSnapshot struct {
+	StaleWaypointRepos int                 `json:"stale_waypoint_repos"`
+	HaltedPRCount      int                 `json:"halted_pr_count"`
+	SecretBlockPRCount int                 `json:"secret_block_pr_count"`
+	HaltedPRs          []ForgeSyncHaltedPR `json:"halted_prs,omitempty"`
+	// DaemonProbe* are populated only for admin/server-wide snapshots when a
+	// server-level forge-sync health URL is configured.
+	DaemonProbeStatus string `json:"daemon_probe_status,omitempty"` // "", "ok", "stalled", "auth_error", "error"
+	DaemonVersion     string `json:"daemon_version,omitempty"`
+	DaemonProbeError  string `json:"daemon_probe_error,omitempty"`
+}
+
+// ForgeSyncHaltedPR identifies an open PR whose forge-sync mirror status or
+// bot notice reports a halt (such as a gitleaks false-positive secret scan).
+type ForgeSyncHaltedPR struct {
+	Number      int    `json:"number"`
+	Repo        string `json:"repo,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Reason      string `json:"reason"`
+	SecretBlock bool   `json:"secret_block,omitempty"`
+}
+
+// CodeRabbitSnapshot captures CodeRabbit firing liveness and relative quota
+// fairness across PRs without hardcoding a fixed per-PR fire cap.
+type CodeRabbitSnapshot struct {
+	Enabled             bool    `json:"enabled"`
+	EligiblePRs         int     `json:"eligible_prs"`
+	ReviewedPRs         int     `json:"reviewed_prs"`
+	MissingPRs          int     `json:"missing_prs"`
+	AsksPosted          int     `json:"asks_posted"`
+	RateLimitedAsks     int     `json:"rate_limited_asks"`
+	DeferredPRs         int     `json:"deferred_prs"`
+	OldestDeferredHours float64 `json:"oldest_deferred_hours,omitempty"`
+	MaxDeferredFails    int     `json:"max_deferred_fails,omitempty"`
+	TopPRNumber         int     `json:"top_pr_number,omitempty"`
+	TopPRFires          int     `json:"top_pr_fires,omitempty"`
+	TopPRSharePct       float64 `json:"top_pr_share_pct,omitempty"`
+	QuotaStarved        bool    `json:"quota_starved,omitempty"`
+	SilentNonFiring     bool    `json:"silent_non_firing,omitempty"`
+}
+
+// AdversarialReviewSnapshot captures adversarial review triggering coverage and
+// loop completion health across tasks, PRs, and audits.
+type AdversarialReviewSnapshot struct {
+	TotalRounds           int     `json:"total_rounds"`
+	FinishedRounds        int     `json:"finished_rounds"`
+	UncountedRounds       int     `json:"uncounted_rounds"`
+	NotFinishedRounds     int     `json:"not_finished_rounds"`
+	CompletionRatePct     float64 `json:"completion_rate_pct,omitempty"`
+	MergedPRs             int     `json:"merged_prs"`
+	MergedPRsReviewed     int     `json:"merged_prs_reviewed"`
+	TriggerCoveragePct    float64 `json:"trigger_coverage_pct,omitempty"`
+	ActiveTasksNoReview   int     `json:"active_tasks_no_review"`
+	QuotaDeferredRounds   int     `json:"quota_deferred_rounds"`
+	AuditsTotal           int     `json:"audits_total"`
+	AuditsFailedOrLimited int     `json:"audits_failed_or_limited"`
+}
+
 // ReviewsSnapshot captures adversarial review liveness, bypasses, churn, and test-proof rates.
 type ReviewsSnapshot struct {
-	UnfinishedRounds    int       `json:"unfinished_rounds"`
-	SkipReviewCount     int       `json:"skip_review_count"`
-	SkipMissingRetro    int       `json:"skip_missing_retro"`
-	ZeroGateMerges      int       `json:"zero_gate_merges"`
-	CodeRabbitMissing   int       `json:"coderabbit_missing"`
-	ForgeSyncLagging    int       `json:"forge_sync_lagging"`
-	ChurnPRCount        int       `json:"churn_pr_count"`
-	RejectedUnexplained int       `json:"rejected_unexplained"`
-	FixProofRatePct     float64   `json:"fix_proof_rate_pct"`
-	HasFixProofRate     bool      `json:"has_fix_proof_rate,omitempty"`
-	FixesOfFixesCount   int       `json:"fixes_of_fixes_count"`
-	ChurnPRs            []ChurnPR `json:"churn_prs,omitempty"`
+	UnfinishedRounds    int                       `json:"unfinished_rounds"`
+	SkipReviewCount     int                       `json:"skip_review_count"`
+	SkipMissingRetro    int                       `json:"skip_missing_retro"`
+	ZeroGateMerges      int                       `json:"zero_gate_merges"`
+	CodeRabbitMissing   int                       `json:"coderabbit_missing"`
+	ForgeSyncLagging    int                       `json:"forge_sync_lagging"`
+	ChurnPRCount        int                       `json:"churn_pr_count"`
+	RejectedUnexplained int                       `json:"rejected_unexplained"`
+	FixProofRatePct     float64                   `json:"fix_proof_rate_pct"`
+	HasFixProofRate     bool                      `json:"has_fix_proof_rate,omitempty"`
+	FixesOfFixesCount   int                       `json:"fixes_of_fixes_count"`
+	ChurnPRs            []ChurnPR                 `json:"churn_prs,omitempty"`
+	CodeRabbit          CodeRabbitSnapshot        `json:"coderabbit"`
+	Adversarial         AdversarialReviewSnapshot `json:"adversarial"`
 }
 
 // ChurnPR identifies a PR experiencing repeated review rounds or high commit churn.
@@ -216,6 +283,37 @@ type ResourcesSnapshot struct {
 	LastTidyAt          time.Time `json:"last_tidy_at,omitempty"`
 }
 
+// TokenBurnSnapshot tracks token burn, spend spikes vs trailing baselines,
+// prompt-cache regressions, AI failure storms, and review loop storms.
+type TokenBurnSnapshot struct {
+	// Server-wide automatic PR review & audit AI calls (ai_calls).
+	ReviewCalls             int     `json:"review_calls,omitempty"`
+	ReviewFailedCalls       int     `json:"review_failed_calls,omitempty"`
+	ReviewFailureRatePct    float64 `json:"review_failure_rate_pct,omitempty"`
+	ReviewTokensIn          int64   `json:"review_tokens_in,omitempty"`
+	ReviewTokensOut         int64   `json:"review_tokens_out,omitempty"`
+	BaselineReviewTokensDay float64 `json:"baseline_review_tokens_day,omitempty"`
+	ReviewTokenSpikeRatio   float64 `json:"review_token_spike_ratio,omitempty"`
+	// Decision/safety AI tasks (e.g., task_safety/decision).
+	DecisionCalls       int `json:"decision_calls,omitempty"`
+	DecisionFailedCalls int `json:"decision_failed_calls,omitempty"`
+	// Session spend & cache health (usage_hours; server-wide).
+	SessionCostUSD        float64 `json:"session_cost_usd,omitempty"`
+	BaselineCostPerDayUSD float64 `json:"baseline_cost_per_day_usd,omitempty"`
+	CostSpikeRatio        float64 `json:"cost_spike_ratio,omitempty"`
+	CacheReadTokens       int64   `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens      int64   `json:"cache_write_tokens,omitempty"`
+	UncachedInputTokens   int64   `json:"uncached_input_tokens,omitempty"`
+	CacheHitRatioPct      float64 `json:"cache_hit_ratio_pct,omitempty"`
+	BaselineCacheHitPct   float64 `json:"baseline_cache_hit_pct,omitempty"`
+	CacheHitDropPct       float64 `json:"cache_hit_drop_pct,omitempty"`
+	// Project-scoped audit loop storm detection (code_audits).
+	TopAuditPRNumber   int     `json:"top_audit_pr_number,omitempty"`
+	TopAuditPRCount    int     `json:"top_audit_pr_count,omitempty"`
+	TopAuditPRSharePct float64 `json:"top_audit_pr_share_pct,omitempty"`
+	LoopStormDetected  bool    `json:"loop_storm_detected,omitempty"`
+}
+
 // UsageSnapshot summarizes agent sessions, compaction churn, CLI errors, and quota usage.
 type UsageSnapshot struct {
 	SessionsCount           int                `json:"sessions_count"`
@@ -230,6 +328,7 @@ type UsageSnapshot struct {
 	TotalCostUSD            float64            `json:"total_cost_usd,omitempty"`
 	QuotaUtilizationPct     map[string]float64 `json:"quota_utilization_pct,omitempty"`
 	ModelSessions           map[string]int     `json:"model_sessions,omitempty"`
+	TokenBurn               TokenBurnSnapshot  `json:"token_burn"`
 }
 
 // BacklogSnapshot summarizes backlog staleness, goal alignment, and mistake classes.
@@ -427,15 +526,83 @@ func DetectAnomalies(s *Snapshot) {
 			fmt.Sprintf("%d PR(s) merged with review_gate=0", s.Reviews.ZeroGateMerges),
 			fmt.Sprintf("%d", s.Reviews.ZeroGateMerges))
 	}
-	if s.Reviews.CodeRabbitMissing > 0 {
+	// CodeRabbit health & relative quota fairness (no fixed per-PR fire cap).
+	cr := s.Reviews.CodeRabbit
+	if cr.QuotaStarved {
+		add("coderabbit_quota_starvation", "reviews", "high",
+			fmt.Sprintf("CodeRabbit quota starved: PR #%d consumed %d fire(s) (%.0f%%) while %d PR(s) missing reviews and %d deferred / %d rate-limited",
+				cr.TopPRNumber, cr.TopPRFires, cr.TopPRSharePct, cr.MissingPRs, cr.DeferredPRs, cr.RateLimitedAsks),
+			fmt.Sprintf("pr=#%d,share=%.0f%%,deferred=%d", cr.TopPRNumber, cr.TopPRSharePct, cr.DeferredPRs))
+	}
+	if cr.SilentNonFiring {
+		add("coderabbit_silent_non_firing", "reviews", "high",
+			fmt.Sprintf("CodeRabbit silent non-firing: 0/%d eligible PR(s) reviewed (%d ask(s), %d rate-limited)",
+				cr.EligiblePRs, cr.AsksPosted, cr.RateLimitedAsks),
+			fmt.Sprintf("0/%d", cr.EligiblePRs))
+	}
+	if cr.DeferredPRs > 0 && (cr.OldestDeferredHours >= 6 || cr.MaxDeferredFails >= 3) {
+		add("coderabbit_deferral_stalled", "reviews", "medium",
+			fmt.Sprintf("%d CodeRabbit deferred PR(s) stuck (oldest=%.1fh, max_fails=%d)",
+				cr.DeferredPRs, cr.OldestDeferredHours, cr.MaxDeferredFails),
+			fmt.Sprintf("deferred=%d,oldest=%.1fh", cr.DeferredPRs, cr.OldestDeferredHours))
+	}
+	if s.Reviews.CodeRabbitMissing > 0 && !cr.SilentNonFiring && !cr.QuotaStarved {
 		add("coderabbit_missing", "reviews", "low",
 			fmt.Sprintf("%d recent PR(s) missing CodeRabbit comments", s.Reviews.CodeRabbitMissing),
 			fmt.Sprintf("%d", s.Reviews.CodeRabbitMissing))
 	}
-	if s.Reviews.ForgeSyncLagging > 0 {
+
+	// ForgeSync health (gitleaks/secret blocks, sync halts, daemon probe, and repo sync lag).
+	fs := s.ForgeSync
+	if fs.SecretBlockPRCount > 0 {
+		add("forge_sync_secret_block", "reviews", "high",
+			fmt.Sprintf("ForgeSync halted on %d PR(s) due to gitleaks/secret scan block (check for false positives)", fs.SecretBlockPRCount),
+			fmt.Sprintf("%d", fs.SecretBlockPRCount))
+	}
+	if nonSecretHalts := fs.HaltedPRCount - fs.SecretBlockPRCount; nonSecretHalts > 0 {
+		add("forge_sync_halted", "reviews", "high",
+			fmt.Sprintf("ForgeSync halted on %d PR(s) due to sync errors", nonSecretHalts),
+			fmt.Sprintf("%d", nonSecretHalts))
+	}
+	if fs.DaemonProbeStatus != "" && fs.DaemonProbeStatus != "ok" {
+		add("forge_sync_daemon_unhealthy", "operations", "high",
+			fmt.Sprintf("ForgeSync daemon /healthz unhealthy (%s): %s", fs.DaemonProbeStatus, cmpStr(fs.DaemonProbeError, fs.DaemonProbeStatus)),
+			fs.DaemonProbeStatus)
+	}
+	if s.Reviews.ForgeSyncLagging > 0 || fs.StaleWaypointRepos > 0 {
+		lagging := max(s.Reviews.ForgeSyncLagging, fs.StaleWaypointRepos)
 		add("forge_sync_lagging", "reviews", "high",
-			fmt.Sprintf("%d forge-sync mirror(s) lagging or unhealthy", s.Reviews.ForgeSyncLagging),
-			fmt.Sprintf("%d", s.Reviews.ForgeSyncLagging))
+			fmt.Sprintf("%d forge-sync mirror(s) lagging or unhealthy", lagging),
+			fmt.Sprintf("%d", lagging))
+	}
+
+	// Adversarial review triggering & loop completion health.
+	adv := s.Reviews.Adversarial
+	if (adv.MergedPRs >= 2 && adv.TriggerCoveragePct < 80) || adv.ActiveTasksNoReview >= 2 {
+		add("adversarial_trigger_gap", "reviews", "high",
+			fmt.Sprintf("Adversarial review trigger gap: %d/%d merged PR(s) reviewed (%.0f%%), %d completed task(s) without review",
+				adv.MergedPRsReviewed, adv.MergedPRs, adv.TriggerCoveragePct, adv.ActiveTasksNoReview),
+			fmt.Sprintf("coverage=%.0f%%,tasks=%d", adv.TriggerCoveragePct, adv.ActiveTasksNoReview))
+	}
+	if adv.TotalRounds >= 5 && adv.CompletionRatePct < 70 {
+		sev := "medium"
+		if adv.CompletionRatePct < 50 {
+			sev = "high"
+		}
+		add("adversarial_completion_drop", "reviews", sev,
+			fmt.Sprintf("Adversarial review completion dropped to %.0f%% (%d/%d finished, %d not finished)",
+				adv.CompletionRatePct, adv.FinishedRounds, adv.TotalRounds, adv.NotFinishedRounds),
+			fmt.Sprintf("%.0f%%", adv.CompletionRatePct))
+	}
+	if adv.FinishedRounds >= 5 && adv.UncountedRounds*100/adv.FinishedRounds >= 40 {
+		add("adversarial_uncounted_rounds", "reviews", "medium",
+			fmt.Sprintf("%d/%d finished adversarial review round(s) were never counted", adv.UncountedRounds, adv.FinishedRounds),
+			fmt.Sprintf("%d/%d", adv.UncountedRounds, adv.FinishedRounds))
+	}
+	if adv.AuditsTotal >= 5 && adv.AuditsFailedOrLimited*100/adv.AuditsTotal >= 40 {
+		add("audit_failure_spike", "reviews", "high",
+			fmt.Sprintf("%d/%d code audit(s) failed or hit usage limits", adv.AuditsFailedOrLimited, adv.AuditsTotal),
+			fmt.Sprintf("%d/%d", adv.AuditsFailedOrLimited, adv.AuditsTotal))
 	}
 	if s.Reviews.ChurnPRCount > 0 {
 		add("pr_churn", "reviews", "medium",
@@ -511,6 +678,46 @@ func DetectAnomalies(s *Snapshot) {
 		add("heavy_model_babysits", "quota", "low",
 			fmt.Sprintf("%d babysit session(s) ran on heavy frontier models", s.Usage.HeavyModelBabysits),
 			fmt.Sprintf("%d", s.Usage.HeavyModelBabysits))
+	}
+
+	// Token usage, cache regressions, AI failure storms, and review loop storms.
+	tb := s.Usage.TokenBurn
+	if tb.ReviewTokenSpikeRatio >= 2.5 && (tb.ReviewTokensIn+tb.ReviewTokensOut) >= 2_000_000 {
+		add("review_token_burn_spike", "quota", "high",
+			fmt.Sprintf("Automated review token burn spiked %.1f× above baseline (%d in / %d out)",
+				tb.ReviewTokenSpikeRatio, tb.ReviewTokensIn, tb.ReviewTokensOut),
+			fmt.Sprintf("%.1fx", tb.ReviewTokenSpikeRatio))
+	}
+	if tb.ReviewCalls >= 10 && tb.ReviewFailureRatePct >= 30 {
+		add("review_ai_failure_spike", "quota", "high",
+			fmt.Sprintf("Automated review AI failure rate is %.0f%% (%d/%d calls failed)",
+				tb.ReviewFailureRatePct, tb.ReviewFailedCalls, tb.ReviewCalls),
+			fmt.Sprintf("%.0f%%", tb.ReviewFailureRatePct))
+	}
+	if tb.DecisionCalls >= 5 && tb.DecisionFailedCalls*100/tb.DecisionCalls >= 50 {
+		add("decision_ai_failure_spike", "quota", "high",
+			fmt.Sprintf("Decision AI task failure rate is %d/%d (check model credits/routing)",
+				tb.DecisionFailedCalls, tb.DecisionCalls),
+			fmt.Sprintf("%d/%d", tb.DecisionFailedCalls, tb.DecisionCalls))
+	}
+	if tb.CostSpikeRatio >= 2.5 && tb.SessionCostUSD >= 20 {
+		add("session_cost_spike", "quota", "high",
+			fmt.Sprintf("Session spend spiked %.1f× above trailing baseline ($%.2f vs $%.2f/day)",
+				tb.CostSpikeRatio, tb.SessionCostUSD, tb.BaselineCostPerDayUSD),
+			fmt.Sprintf("%.1fx", tb.CostSpikeRatio))
+	}
+	totalCacheDenom := tb.CacheReadTokens + tb.CacheWriteTokens + tb.UncachedInputTokens
+	if (tb.CacheHitDropPct >= 15 && totalCacheDenom >= 500_000) || (tb.CacheWriteTokens > 0 && tb.CacheHitRatioPct < 50 && totalCacheDenom >= 1_000_000) {
+		add("cache_hit_regression", "quota", "high",
+			fmt.Sprintf("Prompt cache hit ratio degraded to %.1f%% (baseline %.1f%%, drop %.1fpp; read=%d, write=%d)",
+				tb.CacheHitRatioPct, tb.BaselineCacheHitPct, tb.CacheHitDropPct, tb.CacheReadTokens, tb.CacheWriteTokens),
+			fmt.Sprintf("%.1f%%", tb.CacheHitRatioPct))
+	}
+	if tb.LoopStormDetected {
+		add("review_loop_storm", "quota", "high",
+			fmt.Sprintf("Audit/review loop storm on PR #%d (%d audits, %.0f%% of project audits)",
+				tb.TopAuditPRNumber, tb.TopAuditPRCount, tb.TopAuditPRSharePct),
+			fmt.Sprintf("pr=#%d,audits=%d", tb.TopAuditPRNumber, tb.TopAuditPRCount))
 	}
 
 	// Backlog & strategy.
@@ -593,6 +800,27 @@ func ComputeDelta(prev *Snapshot, curr Snapshot) Delta {
 		{key: "unfinished_review_rounds", label: "Unfinished review rounds", prevVal: float64(prev.Reviews.UnfinishedRounds), currVal: float64(curr.Reviews.UnfinishedRounds), sigAbsDelta: 1},
 		{key: "skip_review_count", label: "--skip-review count", prevVal: float64(prev.Reviews.SkipReviewCount), currVal: float64(curr.Reviews.SkipReviewCount), sigAbsDelta: 1},
 		{key: "coderabbit_missing", label: "CodeRabbit missing PRs", prevVal: float64(prev.Reviews.CodeRabbitMissing), currVal: float64(curr.Reviews.CodeRabbitMissing), sigAbsDelta: 1},
+		{key: "forge_sync_halted_prs", label: "ForgeSync halted PRs", prevVal: float64(prev.ForgeSync.HaltedPRCount), currVal: float64(curr.ForgeSync.HaltedPRCount), sigAbsDelta: 1},
+		{
+			key:          "adversarial_completion_rate_pct",
+			label:        "Adversarial review completion rate",
+			prevVal:      prev.Reviews.Adversarial.CompletionRatePct,
+			currVal:      curr.Reviews.Adversarial.CompletionRatePct,
+			unit:         "%",
+			lowerIsWorse: true,
+			sigAbsDelta:  10,
+			skip:         prev.Reviews.Adversarial.TotalRounds < 3 || curr.Reviews.Adversarial.TotalRounds < 3,
+		},
+		{
+			key:          "cache_hit_ratio_pct",
+			label:        "Prompt cache hit ratio",
+			prevVal:      prev.Usage.TokenBurn.CacheHitRatioPct,
+			currVal:      curr.Usage.TokenBurn.CacheHitRatioPct,
+			unit:         "%",
+			lowerIsWorse: true,
+			sigAbsDelta:  10,
+			skip:         prev.Usage.TokenBurn.CacheHitRatioPct == 0 || curr.Usage.TokenBurn.CacheHitRatioPct == 0,
+		},
 		{key: "churn_prs", label: "High-churn PRs", prevVal: float64(prev.Reviews.ChurnPRCount), currVal: float64(curr.Reviews.ChurnPRCount), sigAbsDelta: 1},
 		{
 			key:          "fix_proof_rate_pct",
@@ -700,6 +928,10 @@ func StripServerWide(s *Snapshot) {
 		StuckSessions: s.Problems.StuckSessions,
 	}
 	s.Resources = ResourcesSnapshot{}
+	s.Triage = nil
+	s.ForgeSync.DaemonProbeStatus = ""
+	s.ForgeSync.DaemonVersion = ""
+	s.ForgeSync.DaemonProbeError = ""
 	s.Usage.MultiCompactionSessions = 0
 	s.Usage.TotalCompactions = 0
 	s.Usage.WPErrorRatePct = 0
@@ -708,6 +940,13 @@ func StripServerWide(s *Snapshot) {
 	s.Usage.OpenLLMsSharePct = 0
 	s.Usage.TotalCostUSD = 0
 	s.Usage.QuotaUtilizationPct = nil
+	// Keep only project-scoped audit loop storm metrics in TokenBurn.
+	s.Usage.TokenBurn = TokenBurnSnapshot{
+		TopAuditPRNumber:   s.Usage.TokenBurn.TopAuditPRNumber,
+		TopAuditPRCount:    s.Usage.TokenBurn.TopAuditPRCount,
+		TopAuditPRSharePct: s.Usage.TokenBurn.TopAuditPRSharePct,
+		LoopStormDetected:  s.Usage.TokenBurn.LoopStormDetected,
+	}
 
 	if len(s.Errors) > 0 {
 		filtered := make([]CheckError, 0, len(s.Errors))
@@ -733,10 +972,13 @@ func isServerWideErrorSource(src string) bool {
 	}
 	return s == "problems" || strings.HasPrefix(s, "problems.") ||
 		s == "resources" || strings.HasPrefix(s, "resources.") ||
+		s == "forge_sync.daemon" ||
 		strings.Contains(s, "ai_calls") ||
 		s == "usage.compactions" ||
 		s == "usage.fact_tool_calls" ||
-		s == "usage.cli_hours"
+		s == "usage.cli_hours" ||
+		s == "usage.token_burn" ||
+		s == "usage.cache_health"
 }
 
 // FormatSnapshotMarkdown renders a compact, deterministic Markdown summary of
@@ -866,12 +1108,46 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		fmt.Fprintf(&b, "  - [%s] %s %s\n", ss.Kind, ss.IssueKey, ss.Detail)
 	}
 
+	// ForgeSync health.
+	if snap.ForgeSync.StaleWaypointRepos > 0 || snap.ForgeSync.HaltedPRCount > 0 || snap.ForgeSync.DaemonProbeStatus != "" {
+		b.WriteString("\n#### ForgeSync Health\n")
+		fmt.Fprintf(&b, "- Stale waypoint repos=%d, halted PRs=%d (secret/gitleaks blocks=%d)",
+			snap.ForgeSync.StaleWaypointRepos, snap.ForgeSync.HaltedPRCount, snap.ForgeSync.SecretBlockPRCount)
+		if snap.ForgeSync.DaemonProbeStatus != "" {
+			fmt.Fprintf(&b, ", daemon /healthz=%s", snap.ForgeSync.DaemonProbeStatus)
+			if snap.ForgeSync.DaemonVersion != "" {
+				fmt.Fprintf(&b, " (%s)", snap.ForgeSync.DaemonVersion)
+			}
+		}
+		b.WriteByte('\n')
+		for _, hp := range snap.ForgeSync.HaltedPRs {
+			kind := "sync-halt"
+			if hp.SecretBlock {
+				kind = "gitleaks/secret-block"
+			}
+			fmt.Fprintf(&b, "  - PR #%d [%s]: %s\n", hp.Number, kind, hp.Reason)
+		}
+	}
+
 	// Reviews & Quality.
 	b.WriteString("\n#### Reviews & Quality\n")
 	fmt.Fprintf(&b, "- Unfinished rounds=%d, skip_review=%d (missing_retro=%d), zero_gate_merges=%d, coderabbit_missing=%d, forge_sync_lagging=%d, churn_prs=%d, rejected_unexplained=%d, fixes_of_fixes=%d\n",
 		snap.Reviews.UnfinishedRounds, snap.Reviews.SkipReviewCount, snap.Reviews.SkipMissingRetro,
 		snap.Reviews.ZeroGateMerges, snap.Reviews.CodeRabbitMissing, snap.Reviews.ForgeSyncLagging,
 		snap.Reviews.ChurnPRCount, snap.Reviews.RejectedUnexplained, snap.Reviews.FixesOfFixesCount)
+	if snap.Reviews.CodeRabbit.Enabled {
+		cr := snap.Reviews.CodeRabbit
+		fmt.Fprintf(&b, "- CodeRabbit: reviewed=%d/%d eligible PRs, asks=%d, rate_limited=%d, deferred=%d (oldest=%.1fh), top_pr=#%d (%d fires, %.0f%%), starved=%t, silent=%t\n",
+			cr.ReviewedPRs, cr.EligiblePRs, cr.AsksPosted, cr.RateLimitedAsks, cr.DeferredPRs,
+			cr.OldestDeferredHours, cr.TopPRNumber, cr.TopPRFires, cr.TopPRSharePct, cr.QuotaStarved, cr.SilentNonFiring)
+	}
+	if snap.Reviews.Adversarial.TotalRounds > 0 || snap.Reviews.Adversarial.MergedPRs > 0 || snap.Reviews.Adversarial.AuditsTotal > 0 {
+		adv := snap.Reviews.Adversarial
+		fmt.Fprintf(&b, "- Adversarial reviews: rounds=%d (finished=%d/%.0f%%, uncounted=%d, not_finished=%d), merged_prs_reviewed=%d/%d (%.0f%%), tasks_no_review=%d, quota_deferred=%d, audits=%d (failed/limited=%d)\n",
+			adv.TotalRounds, adv.FinishedRounds, adv.CompletionRatePct, adv.UncountedRounds, adv.NotFinishedRounds,
+			adv.MergedPRsReviewed, adv.MergedPRs, adv.TriggerCoveragePct, adv.ActiveTasksNoReview,
+			adv.QuotaDeferredRounds, adv.AuditsTotal, adv.AuditsFailedOrLimited)
+	}
 	if snap.Reviews.HasFixProofRate {
 		fmt.Fprintf(&b, "- Bug-fix test-proof rate: %.1f%%\n", snap.Reviews.FixProofRatePct)
 	}
@@ -899,6 +1175,13 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		snap.Usage.SessionsCount, snap.Usage.MultiCompactionSessions, snap.Usage.WPErrorRatePct,
 		snap.Usage.EmptyModelSessions, snap.Usage.HeavyModelBabysits, snap.Usage.RateLimit429Count,
 		snap.Usage.OpenLLMsSharePct, snap.Usage.TotalCostUSD)
+	tb := snap.Usage.TokenBurn
+	if tb.ReviewCalls > 0 || tb.DecisionCalls > 0 || tb.CacheReadTokens+tb.CacheWriteTokens > 0 || tb.LoopStormDetected {
+		fmt.Fprintf(&b, "- Token burn guard: review_ai=%d calls (%d failed, %.0f%%, in=%d, out=%d, spike=%.1f×), decision_ai=%d (%d failed), cache_hit=%.1f%% (baseline=%.1f%%, drop=%.1fpp), cost_spike=%.1f×, loop_storm=%t\n",
+			tb.ReviewCalls, tb.ReviewFailedCalls, tb.ReviewFailureRatePct, tb.ReviewTokensIn, tb.ReviewTokensOut, tb.ReviewTokenSpikeRatio,
+			tb.DecisionCalls, tb.DecisionFailedCalls, tb.CacheHitRatioPct, tb.BaselineCacheHitPct, tb.CacheHitDropPct,
+			tb.CostSpikeRatio, tb.LoopStormDetected)
+	}
 	if len(snap.Usage.QuotaUtilizationPct) > 0 {
 		keys := make([]string, 0, len(snap.Usage.QuotaUtilizationPct))
 		for k := range snap.Usage.QuotaUtilizationPct {

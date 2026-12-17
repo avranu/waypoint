@@ -72,8 +72,8 @@ func TestPeriodicReviewEndpoints(t *testing.T) {
 	if cfgView.ProjectKey != "WP" || cfgView.Config.Enabled {
 		t.Fatalf("unexpected default config view: %+v", cfgView)
 	}
-	if len(cfgView.Config.Checks) != 18 {
-		t.Fatalf("expected 18 built-in checks, got %d", len(cfgView.Config.Checks))
+	if len(cfgView.Config.Checks) != 19 {
+		t.Fatalf("expected 19 built-in checks, got %d", len(cfgView.Config.Checks))
 	}
 	if len(cfgView.Heartbeat) != 3 {
 		t.Fatalf("expected 3 cadence heartbeats, got %d", len(cfgView.Heartbeat))
@@ -104,8 +104,8 @@ func TestPeriodicReviewEndpoints(t *testing.T) {
 	if updated.NextRuns[core.PeriodicCadenceDaily] == nil {
 		t.Fatalf("expected computed next daily run when enabled")
 	}
-	if len(updated.Config.Checks) != 19 {
-		t.Fatalf("expected 19 checks after adding custom check, got %d", len(updated.Config.Checks))
+	if len(updated.Config.Checks) != 20 {
+		t.Fatalf("expected 20 checks after adding custom check, got %d", len(updated.Config.Checks))
 	}
 
 	// Invalid config returns 400.

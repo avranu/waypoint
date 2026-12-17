@@ -138,18 +138,20 @@ type CadenceSchedule struct {
 	Weekday          int    `json:"weekday"` // 0 (Sunday) to 6; omitted: Monday
 	MonthDay         int    `json:"month_day,omitempty"`
 	ExtraPrompt      string `json:"extra_prompt,omitempty"`
-	WakeOnlyOnChange bool   `json:"wake_only_on_change,omitempty"`
+	WakeOnlyOnChange bool   `json:"wake_only_on_change"`
+	TriageOnQuiet    bool   `json:"triage_on_quiet,omitempty"`
 }
 
 // weekdayUnset marks a schedule decoded without a weekday, which 0 can't:
 // that is Sunday.
 const weekdayUnset = math.MinInt
 
-// UnmarshalJSON tells an omitted (or null) weekday from Sunday, so
-// NormalizeConfig gives it the default weekday instead.
+// UnmarshalJSON tells an omitted (or null) weekday from Sunday and defaults an
+// omitted wake_only_on_change to true (deterministic-first, zero LLM burn when
+// healthy), while preserving an explicit false.
 func (c *CadenceSchedule) UnmarshalJSON(b []byte) error {
 	type plain CadenceSchedule
-	p := plain{Weekday: weekdayUnset}
+	p := plain{Weekday: weekdayUnset, WakeOnlyOnChange: true}
 	if err := json.Unmarshal(b, &p); err != nil {
 		return err
 	}
@@ -168,6 +170,7 @@ type Config struct {
 	VerifyModel      ModelChoice   `json:"verify_model"`
 	AutoFileTasks    bool          `json:"auto_file_tasks"`
 	AutoFileRequests bool          `json:"auto_file_requests"`
+	AutoFixSafe      bool          `json:"auto_fix_safe"`
 	// AllowServerWideAutoFile lets a run collected with admin-only server-wide
 	// telemetry file tasks, comments and requests, which whoever joins the
 	// project later can read. Off, such a run's agent gets a read-only token
@@ -179,9 +182,18 @@ type Config struct {
 	Checks                  []CheckConfig   `json:"checks"`
 }
 
+// ServerWideReadOnly reports whether a run's reviewer must not write to
+// Waypoint: what it files is readable by the project, and a server-wide run's
+// telemetry isn't. Its prompt, its token and the check of what it filed all ask
+// this.
+func (c Config) ServerWideReadOnly(serverWide bool) bool {
+	return serverWide && !c.AllowServerWideAutoFile
+}
+
 // DefaultConfig returns the default periodic review configuration.
-// Master Enabled is false until a project opts in; individual cadences and
-// built-in checks are pre-populated with sensible defaults.
+// Master Enabled is false until a project opts in; individual cadences default
+// to deterministic-first (WakeOnlyOnChange=true) so healthy ticks burn zero
+// LLM quota, and built-in checks are pre-populated with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
 		Enabled:  false,
@@ -203,21 +215,26 @@ func DefaultConfig() Config {
 			CLI:   DefaultVerifyCLI,
 			Model: DefaultVerifyModel,
 		},
-		AutoFileTasks:    true,
-		AutoFileRequests: true,
+		AutoFileTasks:           true,
+		AutoFileRequests:        true,
+		AutoFixSafe:             true,
+		AllowServerWideAutoFile: false,
 		Daily: CadenceSchedule{
-			Enabled: true,
-			At:      DefaultDailyAt,
+			Enabled:          true,
+			At:               DefaultDailyAt,
+			WakeOnlyOnChange: true,
 		},
 		Weekly: CadenceSchedule{
-			Enabled: true,
-			At:      DefaultWeeklyAt,
-			Weekday: int(time.Monday),
+			Enabled:          true,
+			At:               DefaultWeeklyAt,
+			Weekday:          int(time.Monday),
+			WakeOnlyOnChange: true,
 		},
 		Monthly: CadenceSchedule{
-			Enabled:  true,
-			At:       DefaultMonthlyAt,
-			MonthDay: 1,
+			Enabled:          true,
+			At:               DefaultMonthlyAt,
+			MonthDay:         1,
+			WakeOnlyOnChange: true,
 		},
 		Checks: DefaultChecks(),
 	}

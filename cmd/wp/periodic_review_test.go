@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -288,17 +289,67 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("status failed: code=%d err=%s", code, errb)
 	}
+	dailyEn, dailyTot := countCadenceChecks(cfg.Checks, core.PeriodicCadenceDaily)
+	weeklyEn, weeklyTot := countCadenceChecks(cfg.Checks, core.PeriodicCadenceWeekly)
+	monthlyEn, monthlyTot := countCadenceChecks(cfg.Checks, core.PeriodicCadenceMonthly)
 	for _, want := range []string{
 		"Periodic health reviews for WP: enabled",
 		"antigravity/gemini-4-neon (effort=high)",
 		"claude/opus (effort=high)",
 		"coverage verify: enabled (claude/haiku)",
+		"auto-fix=on",
+		"server-wide-file=off",
 		"daily", "weekly", "monthly",
-		"8/8", "6/6", "4/4",
+		"wake-on-change",
+		fmt.Sprintf("%d/%d", dailyEn, dailyTot),
+		fmt.Sprintf("%d/%d", weeklyEn, weeklyTot),
+		fmt.Sprintf("%d/%d", monthlyEn, monthlyTot),
 		"OVERDUE",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Config: exercise --triage-on-quiet, --no-auto-fix, --allow-server-wide-auto-file and status mode label.
+	out, errb, code = runCLIWithMock(t, srv, "WP", "health-review", "config",
+		"--cadence", "daily", "--triage-on-quiet",
+		"--no-auto-fix", "--allow-server-wide-auto-file",
+	)
+	if code != 0 {
+		t.Fatalf("new flags config update failed: code=%d err=%s", code, errb)
+	}
+	if !cfg.Daily.TriageOnQuiet || cfg.AutoFixSafe || !cfg.AllowServerWideAutoFile {
+		t.Fatalf("new flags not persisted: daily=%+v auto_fix=%t sw_file=%t", cfg.Daily, cfg.AutoFixSafe, cfg.AllowServerWideAutoFile)
+	}
+	for _, want := range []string{"wake-on-change+triage", "auto-fix=off", "server-wide-file=on"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("updated status output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Config: flip them back via --no-triage-on-quiet, --auto-fix, --no-server-wide-auto-file.
+	_, errb, code = runCLIWithMock(t, srv, "WP", "health-review", "config",
+		"--cadence", "daily", "--no-triage-on-quiet",
+		"--auto-fix", "--no-server-wide-auto-file",
+	)
+	if code != 0 {
+		t.Fatalf("reverse flags config update failed: code=%d err=%s", code, errb)
+	}
+	if cfg.Daily.TriageOnQuiet || !cfg.AutoFixSafe || cfg.AllowServerWideAutoFile {
+		t.Fatalf("reverse flags not persisted: daily=%+v auto_fix=%t sw_file=%t", cfg.Daily, cfg.AutoFixSafe, cfg.AllowServerWideAutoFile)
+	}
+
+	// Mutual-exclusion and missing --cadence usage errors for new flags.
+	for _, badArgs := range [][]string{
+		{"health-review", "config", "--cadence", "daily", "--triage-on-quiet", "--no-triage-on-quiet"},
+		{"health-review", "config", "--auto-fix", "--no-auto-fix"},
+		{"health-review", "config", "--allow-server-wide-auto-file", "--no-server-wide-auto-file"},
+		{"health-review", "config", "--triage-on-quiet"},
+	} {
+		_, _, badCode := runCLIWithMock(t, srv, "WP", badArgs...)
+		if badCode == 0 {
+			t.Errorf("expected usage error for %v, got code 0", badArgs)
 		}
 	}
 

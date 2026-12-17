@@ -44,8 +44,8 @@ func TestPeriodicReviewMigrationAndConfig(t *testing.T) {
 	if view.Config.Model.CLI != periodicreview.DefaultModelCLI || view.Config.Model.Model != periodicreview.DefaultModelName {
 		t.Errorf("default model = %+v", view.Config.Model)
 	}
-	if len(view.Config.Checks) != 18 {
-		t.Errorf("default checks = %d, want 18", len(view.Config.Checks))
+	if len(view.Config.Checks) != 19 {
+		t.Errorf("default checks = %d, want 19", len(view.Config.Checks))
 	}
 	if len(view.Heartbeat) != 3 {
 		t.Errorf("heartbeat count = %d, want 3", len(view.Heartbeat))
@@ -84,8 +84,8 @@ func TestPeriodicReviewMigrationAndConfig(t *testing.T) {
 	if updated.Config.Daily.ExtraPrompt != "Watch database lock contention closely." {
 		t.Errorf("ExtraPrompt = %q", updated.Config.Daily.ExtraPrompt)
 	}
-	if len(updated.Config.Checks) != 19 {
-		t.Errorf("checks = %d, want 19", len(updated.Config.Checks))
+	if len(updated.Config.Checks) != 20 {
+		t.Errorf("checks = %d, want 20", len(updated.Config.Checks))
 	}
 	if updated.Config.Checks[0].Enabled {
 		t.Error("expected disabled builtin check to stay disabled")
@@ -449,9 +449,9 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		Problems:   periodicreview.ProblemsSnapshot{UnackedProblems: 99},
 	}
 	quietBytes, _ := json.Marshal(quietBase)
-	exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, snapshot_json, started_at, finished_at) VALUES
-		(?, 'daily', '2026-10-03', 'scheduled', 'done', ?, ?, ?),
-		(?, 'daily', '2026-10-04', 'scheduled', 'quiet', ?, ?, ?)`,
+	exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, snapshot_json, started_at, finished_at) VALUES
+		(?, 'daily', '2026-10-03', 'scheduled', 'done', 0, ?, ?, ?),
+		(?, 'daily', '2026-10-04', 'scheduled', 'quiet', 0, ?, ?, ?)`,
 		p.ID, string(cleanBytes), nowMS-2*dayMS, nowMS-2*dayMS,
 		p.ID, string(quietBytes), nowMS-dayMS, nowMS-dayMS)
 
@@ -574,8 +574,8 @@ func TestPeriodicReviewBaselineSnapshot(t *testing.T) {
 	insert := func(status string, startedAt int64, key string) {
 		t.Helper()
 		snap := fmt.Sprintf(`{"project_key":%q,"captured_at":%q}`, ae.p.Key, time.UnixMilli(startedAt).UTC().Format(time.RFC3339))
-		if _, err := ae.s.db.W.Exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, snapshot_json, started_at)
-			VALUES (?, 'daily', ?, 'scheduled', ?, ?, ?)`, ae.p.ID, key, status, snap, startedAt); err != nil {
+		if _, err := ae.s.db.W.Exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, snapshot_json, started_at)
+			VALUES (?, 'daily', ?, 'scheduled', ?, 0, ?, ?)`, ae.p.ID, key, status, snap, startedAt); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -759,7 +759,7 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 			t.Fatalf("unexpected verify AgentJob: %+v", vIn)
 		}
 
-		// Verifier intentionally reports only 2 of the 8 daily checks -> fail-closed marks remaining 6 as missed.
+		// Verifier intentionally reports only 2 of the 9 daily checks -> fail-closed marks remaining 7 as missed.
 		verifyStructured := map[string]any{
 			"summary": "Only ci_backlog and alerts_and_problems were checked.",
 			"checks": []map[string]any{
@@ -782,7 +782,7 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if done.CoverageVerified == nil || *done.CoverageVerified {
 			t.Fatalf("expected fail-closed CoverageVerified=false, got %v", done.CoverageVerified)
 		}
-		if done.Verification == nil || done.Verification.CheckedCount != 2 || done.Verification.MissedCount != 6 || done.Verification.AllChecked {
+		if done.Verification == nil || done.Verification.CheckedCount != 2 || done.Verification.MissedCount != 7 || done.Verification.AllChecked {
 			t.Fatalf("unexpected verification = %+v", done.Verification)
 		}
 
@@ -945,14 +945,15 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 
 	// 1. Admin-only project: scheduled & manual runs DO include server-wide telemetry
 	// in the stored snapshot and LLM prompt; the report stays on the run (no project Page).
-	// An admin allows this one to file items, so what it files can be followed
-	// below; TestPeriodicReviewServerWideRunCannotWrite covers the default.
+	// Opt into AllowServerWideAutoFile here to verify redaction of filed items when an admin enables it
+	// (default false is verified separately in TestPeriodicReviewServerWideReadOnlyToken).
 	cfg := periodicreview.DefaultConfig()
-	cfg.AllowServerWideAutoFile = true
 	cfg.Enabled = true
+	cfg.AllowServerWideAutoFile = true
 	cfg.TimeZone = "UTC"
 	cfg.Daily.Enabled = true
 	cfg.Daily.At = "07:00"
+	cfg.Daily.WakeOnlyOnChange = false
 	cfg.Weekly.Enabled = false
 	cfg.Monthly.Enabled = false
 	cfg.VerifyCoverage = false
@@ -1600,16 +1601,7 @@ func TestPeriodicReviewCancelGuardInFlightAndOrphanRecovery(t *testing.T) {
 	if recBefore, err = ae.s.periodicRunRow(ae.ctx, run.ID); err != nil {
 		t.Fatal(err)
 	}
-	if snap := unmarshalSnapshot(recBefore.SnapshotJSON); snap == nil {
-		t.Fatal("run has no snapshot")
-	} else {
-		snap.ServerWide = false // a server-wide run gets no Page at all
-		b, err := json.Marshal(snap)
-		if err != nil {
-			t.Fatal(err)
-		}
-		recBefore.SnapshotJSON = string(b)
-	}
+	recBefore.ServerWide = false // a server-wide run gets no Page at all
 	if _, err := ae.s.db.W.ExecContext(ae.ctx, `CREATE TRIGGER cancel_after_save AFTER UPDATE OF report_json ON periodic_review_runs
 		BEGIN UPDATE periodic_review_runs SET status = 'cancelled' WHERE id = NEW.id; END`); err != nil {
 		t.Fatal(err)
@@ -1641,9 +1633,9 @@ func TestPeriodicReviewCancelGuardInFlightAndOrphanRecovery(t *testing.T) {
 		id, _ := res.LastInsertId()
 		return id
 	}
-	qID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, started_at) VALUES (?, 'daily', 'orphan-q', 'manual', 'queued', ?)`, ae.p.ID, oldQueuedMS)
-	rID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, started_at) VALUES (?, 'weekly', 'orphan-r', 'manual', 'running', ?)`, ae.p.ID, oldActiveMS)
-	vID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, started_at) VALUES (?, 'monthly', 'orphan-v', 'manual', 'verifying', ?)`, ae.p.ID, oldActiveMS)
+	qID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, started_at) VALUES (?, 'daily', 'orphan-q', 'manual', 'queued', 0, ?)`, ae.p.ID, oldQueuedMS)
+	rID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, started_at) VALUES (?, 'weekly', 'orphan-r', 'manual', 'running', 0, ?)`, ae.p.ID, oldActiveMS)
+	vID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, started_at) VALUES (?, 'monthly', 'orphan-v', 'manual', 'verifying', 0, ?)`, ae.p.ID, oldActiveMS)
 
 	ae.s.CheckPeriodicReviews(ae.ctx)
 
@@ -1748,7 +1740,7 @@ func TestPeriodicReviewServerWideRunCannotWrite(t *testing.T) {
 	claim := ae.take()
 	checkReadOnly := func(claim *RunnerClaim) *Actor {
 		t.Helper()
-		if in := agentJobOf(t, claim); !in.Unreported || !strings.Contains(in.Prompt, "secret-host-job") || !strings.Contains(in.Prompt, "**Read-only run**") || strings.Contains(in.Prompt, "`auto_file_tasks=true`") {
+		if in := agentJobOf(t, claim); !in.Unreported || !strings.Contains(in.Prompt, "secret-host-job") || !strings.Contains(in.Prompt, "read-only Waypoint token") || strings.Contains(in.Prompt, "`auto_file_tasks=true`") {
 			t.Errorf("job: unreported %v, prompt:\n%s", in.Unreported, in.Prompt)
 		}
 		reviewer, err := ae.s.TokenActor(ae.ctx, claim.Token)

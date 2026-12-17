@@ -31,6 +31,7 @@ export interface PeriodicReviewCadenceSchedule {
   month_day?: number
   extra_prompt?: string
   wake_only_on_change?: boolean
+  triage_on_quiet?: boolean
 }
 
 export interface PeriodicReviewConfig {
@@ -43,6 +44,7 @@ export interface PeriodicReviewConfig {
   verify_model: PeriodicReviewModelChoice
   auto_file_tasks: boolean
   auto_file_requests: boolean
+  auto_fix_safe?: boolean
   /** Runs that read admin-only server-wide telemetry may file items too. */
   allow_server_wide_auto_file?: boolean
   daily: PeriodicReviewCadenceSchedule
@@ -339,6 +341,13 @@ export interface PeriodicReviewFiledItem {
   check_id?: string
 }
 
+export interface PeriodicReviewAutoFix {
+  action: string
+  target: string
+  outcome: 'fixed' | 'failed' | 'skipped' | string
+  detail?: string
+}
+
 export interface PeriodicReviewDeterministicRecommendation {
   title: string
   check_id?: string
@@ -352,6 +361,7 @@ export interface PeriodicReviewReport {
   check_results: PeriodicReviewCheckResult[]
   findings: PeriodicReviewFinding[]
   filed_items?: PeriodicReviewFiledItem[]
+  auto_fixes?: PeriodicReviewAutoFix[]
   deterministic_graduations?: PeriodicReviewDeterministicRecommendation[]
   creative_observations?: string[]
 }
@@ -390,7 +400,7 @@ export interface PeriodicReviewRunSummary {
   coverage_checked?: number
   coverage_total?: number
   summary?: string
-  /** The report was written from server-wide telemetry this viewer can't see. */
+  /** Written from server-wide telemetry this viewer can't see: the counts are left out too. */
   report_withheld?: boolean
   error?: string
   started_at: string

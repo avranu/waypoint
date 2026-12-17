@@ -1414,6 +1414,8 @@ browser; API tokens are refused, whatever their permissions. Admins connect them
     GET  /periodic-reviews/runs/{id}                        full run detail: report, ranked findings, filed items, coverage verification, snapshot, and delta
     POST /periodic-reviews/runs/{id}/cancel                 cancel an active review run and its underlying runner/verification job (editor)
 
+A run collected with server-wide telemetry is for instance admins: the runs list and a run's detail show anyone else only that it happened (report_withheld: true, with no counts, coverage or failure text).
+
 ## Time tracking
 
     GET  /timer                     the running timer (an agent's own, beside its person's)

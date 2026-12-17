@@ -10,6 +10,7 @@ CREATE TABLE periodic_review_configs (
 CREATE TABLE periodic_review_runs (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id          INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    owner_user_id       INTEGER REFERENCES users(id), -- pinned at run creation so verify/fallback use the same owner (WP-2388)
     cadence             TEXT    NOT NULL,
     period_key          TEXT    NOT NULL,
     attempt             INTEGER NOT NULL DEFAULT 1, -- a scheduled period's retries after failures keep the earlier runs
@@ -19,6 +20,10 @@ CREATE TABLE periodic_review_runs (
     runner_job_id       INTEGER REFERENCES runner_jobs(id) ON DELETE SET NULL,
     verify_job_id       INTEGER REFERENCES runner_jobs(id) ON DELETE SET NULL,
     page_id             INTEGER REFERENCES pages(id) ON DELETE SET NULL,
+    -- 1: collected with telemetry only instance admins may see. It decides whether
+    -- the run's job gets a read-only token and who may read the run, so it has no
+    -- default: every insert says which.
+    server_wide         INTEGER NOT NULL CHECK (server_wide IN (0, 1)),
     snapshot_json       TEXT    NOT NULL DEFAULT '{}',
     deltas_json         TEXT    NOT NULL DEFAULT '{}',
     report_json         TEXT    NOT NULL DEFAULT '{}',

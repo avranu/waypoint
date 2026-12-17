@@ -30,8 +30,8 @@ func TestDefaultConfigAndChecks(t *testing.T) {
 	}
 
 	checks := DefaultChecks()
-	if len(checks) != 18 {
-		t.Fatalf("len(DefaultChecks()) = %d, want 18", len(checks))
+	if len(checks) != 19 {
+		t.Fatalf("len(DefaultChecks()) = %d, want 19", len(checks))
 	}
 
 	counts := map[string]int{}
@@ -52,8 +52,8 @@ func TestDefaultConfigAndChecks(t *testing.T) {
 		}
 		counts[ch.Cadence]++
 	}
-	if counts[CadenceDaily] != 8 || counts[CadenceWeekly] != 6 || counts[CadenceMonthly] != 4 {
-		t.Fatalf("unexpected cadence counts: %+v (want daily=8, weekly=6, monthly=4)", counts)
+	if counts[CadenceDaily] != 9 || counts[CadenceWeekly] != 6 || counts[CadenceMonthly] != 4 {
+		t.Fatalf("unexpected cadence counts: %+v (want daily=9, weekly=6, monthly=4)", counts)
 	}
 
 	// Ensure DefaultChecks returns a fresh copy each call.
@@ -67,13 +67,13 @@ func TestDefaultConfigAndChecks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NormalizeConfig(DefaultConfig()) error: %v", err)
 	}
-	if len(norm.Checks) != 18 {
-		t.Fatalf("normalized DefaultConfig checks = %d, want 18", len(norm.Checks))
+	if len(norm.Checks) != 19 {
+		t.Fatalf("normalized DefaultConfig checks = %d, want 19", len(norm.Checks))
 	}
 }
 
 func TestNormalizeConfigDefaultsAndMerging(t *testing.T) {
-	// Zero-value config fills all defaults and merges all 18 built-in checks.
+	// Zero-value config fills all defaults and merges all 19 built-in checks.
 	norm, err := NormalizeConfig(Config{})
 	if err != nil {
 		t.Fatalf("NormalizeConfig(Config{}) error: %v", err)
@@ -90,8 +90,8 @@ func TestNormalizeConfigDefaultsAndMerging(t *testing.T) {
 	if norm.Daily.At != "07:00" || norm.Weekly.At != "09:00" || norm.Monthly.At != "10:00" || norm.Monthly.MonthDay != 1 {
 		t.Fatalf("unexpected defaulted schedules: daily=%+v weekly=%+v monthly=%+v", norm.Daily, norm.Weekly, norm.Monthly)
 	}
-	if len(norm.Checks) != 18 {
-		t.Fatalf("merged built-in checks = %d, want 18", len(norm.Checks))
+	if len(norm.Checks) != 19 {
+		t.Fatalf("merged built-in checks = %d, want 19", len(norm.Checks))
 	}
 
 	// User overrides on a built-in check + a custom check should be preserved while missing built-ins are merged in.
@@ -119,8 +119,8 @@ func TestNormalizeConfigDefaultsAndMerging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NormalizeConfig(merged) error: %v", err)
 	}
-	if len(merged.Checks) != 19 {
-		t.Fatalf("len(merged.Checks) = %d, want 19 (18 built-ins + 1 custom)", len(merged.Checks))
+	if len(merged.Checks) != 20 {
+		t.Fatalf("len(merged.Checks) = %d, want 20 (19 built-ins + 1 custom)", len(merged.Checks))
 	}
 	var foundCI, foundCustom bool
 	for _, ch := range merged.Checks {
@@ -146,8 +146,8 @@ func TestNormalizeConfigDefaultsAndMerging(t *testing.T) {
 
 	// EnabledChecks respects disabled overrides and includes custom checks.
 	dailyEnabled := merged.EnabledChecks(CadenceDaily)
-	if len(dailyEnabled) != 7 {
-		t.Fatalf("EnabledChecks(daily) = %d, want 7 (ci_backlog disabled)", len(dailyEnabled))
+	if len(dailyEnabled) != 8 {
+		t.Fatalf("EnabledChecks(daily) = %d, want 8 (ci_backlog disabled)", len(dailyEnabled))
 	}
 	weeklyEnabled := merged.EnabledChecks(CadenceWeekly)
 	if len(weeklyEnabled) != 7 {
@@ -459,11 +459,11 @@ func TestBuildReviewAndVerifyPrompts(t *testing.T) {
 		t.Fatalf("daily prompt should not contain weekly check quota_and_openllms")
 	}
 
-	// Gateway review prompt explicitly notes no CLI/tools and instructs empty filed_items.
+	// Gateway review prompt explicitly notes no CLI/tools, so it files and fixes nothing.
 	gwPrompt := BuildGatewayReviewPrompt("WP", "Waypoint", CadenceDaily, cfg, snap, delta)
 	for _, want := range []string{
 		"Tool-less gateway execution",
-		"Leave `filed_items` empty",
+		"Leave `filed_items` and `auto_fixes` empty",
 		"findings[].recommended_action",
 		`<deterministic_snapshot untrusted="true">`,
 	} {
@@ -1013,17 +1013,14 @@ func TestServerWidePromptRule(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true
-	const readOnly = "**Read-only run**"
-	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, readOnly) || strings.Contains(p, "`auto_file_tasks=true`") {
-		t.Errorf("server-wide review prompt doesn't say the run is read-only, or tells it to file")
-	}
-	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{}); strings.Contains(p, readOnly) {
-		t.Errorf("project-only review prompt says the run is read-only")
+	const readOnlyNotice = "read-only Waypoint token"
+	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, readOnlyNotice) {
+		t.Errorf("default server-wide review prompt lacks the read-only token notice")
 	}
 	cfg.AllowServerWideAutoFile = true
 	const rule = "Server-wide telemetry stays out of filed items"
 	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, rule) {
-		t.Errorf("allowed server-wide review prompt lacks the filed-items rule")
+		t.Errorf("opt-in server-wide review prompt lacks the filed-items rule")
 	}
 	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{}); strings.Contains(p, rule) {
 		t.Errorf("project-only review prompt carries the server-wide filed-items rule")
