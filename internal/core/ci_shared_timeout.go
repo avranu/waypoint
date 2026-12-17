@@ -164,7 +164,7 @@ func (s *Service) timeoutCorroboration(ctx context.Context, pr *PullRequest, kin
 // branch's (its tip, and the commits its pushes ran). It says whether the
 // base branch's was among them.
 func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds map[string]bool, since int64, note func(sha, label string)) (onBase bool) {
-	const mayBeKilled = `(c.log LIKE '%killed%' OR c.log LIKE '%out of memory%' OR c.log LIKE '%exit status 137%' OR c.log LIKE '%exit code 137%' OR c.log LIKE '%exit 137%' OR c.log LIKE '%exit=137%' OR c.log LIKE '%exitcode ''137''%')`
+	const mayBeKilled = `(c.log LIKE '%killed%' OR c.log LIKE '%out of memory%' OR c.log LIKE '%exit status 137%' OR c.log LIKE '%exit code 137%' OR c.log LIKE '%failed (exit 137)%')`
 	read := func(query string, args []any, label func(n int, sha string) string) bool {
 		rows, err := s.db.R.QueryContext(ctx, query, args...)
 		if err != nil {
@@ -204,79 +204,144 @@ func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds m
 		func(_ int, sha string) string { return base + " " + short(sha) })
 }
 
-// oomKillRE is what says a build or job was killed for want of memory: the
-// Go toolchain's "compile: signal: killed" (the kernel's OOM killer), the
-// runtime's own "out of memory", a container's OOMKilled, bash's SIGKILL
-// report, Forgejo runner's exitcode '137', or a process killed with 137.
-var oomKillRE = lazyre.New(`(?i)\b(?:compile|link|asm|cgo|vet|go build)(?:\.exe)?: signal: killed\b|fatal error: (?:runtime: )?out of memory|\bOOMKilled\b|\bout of memory: kill(?:ed)? process|^(?:exit status|(?:error: )?process completed with exit code) 137\b|^killed$|^[^:]+: line \d+:\s+\d+ killed(?:\s|$)|\[runner\]: exitcode '137'`)
+// goToolchainKillRE matches an OOM kill reported by the Go toolchain or
+// runtime inside a failed step that itself exited with a non-137 status.
+var goToolchainKillRE = lazyre.New(`(?i)\b(?:compile|link|asm|cgo|vet|go build)(?:\.exe)?: signal: killed\b|fatal error: (?:runtime: )?out of memory`)
 
-// goSourceErrorRE matches a Go file:line diagnostic from the compiler or Go
-// linters ("x.go:12:3: ...").
+// oomKillRE is what says a build or job without per-step exit reports was
+// killed for want of memory: the Go toolchain's "compile: signal: killed"
+// (the kernel's OOM killer), the runtime's own "out of memory", a container's
+// OOMKilled, or a process killed with 137.
+var oomKillRE = lazyre.New(`(?i)\b(?:compile|link|asm|cgo|vet|go build)(?:\.exe)?: signal: killed\b|fatal error: (?:runtime: )?out of memory|\bOOMKilled\b|\bout of memory: kill(?:ed)? process|^(?:exit status|(?:error: )?process completed with exit code) 137\b|^killed$`)
+
+// goSourceErrorRE is a compiler's or Go linter's diagnostic in a source file:
+// "x.go:12:3: undefined: y".
 var goSourceErrorRE = lazyre.New(`^\S+\.go:\d+(?::\d+)?: `)
 
-// stepFailedExitRE is a CI step wrapper's failure header or annotation carrying
-// an exit code ("=== golangci failed (exit 137) ===" or
-// "::error title=golangci::failed (exit 137)").
-var stepFailedExitRE = lazyre.New(`^(?:=== .+ failed \(exit (\d+)\) ===|::error(?: [^:]*)?::failed \(exit (\d+)\))$`)
+// stepFailedStartRE and stepFailedEndRE match the CI wrapper's fixed per-step
+// failure markers in .forgejo/workflows/ci.yml:
+//
+//	=== NAME failed (exit N) ===
+//	<step output>
+//	::error title=NAME::failed (exit N)
+var (
+	stepFailedStartRE = lazyre.New(`^=== (.+?) failed \(exit (\d+)\) ===$`)
+	stepFailedEndRE   = lazyre.New(`^::error(?: [^:]*)?\btitle=([^,:]+)(?:,[^:]*)?::failed \(exit (\d+)\)$`)
+)
 
-// toolExitRE is a structured tool exit line such as
-// "golangci-lint: exit=137 duration=412s".
-var toolExitRE = lazyre.New(`^[a-zA-Z0-9_.-]+: exit=(\d+)(?:\s|$)`)
-
-// otherFailureRE matches non-Go-compiler failure lines (gofmt, TypeScript,
-// Prettier, ESLint problem summary, pytest, cargo test) so a job with a
-// real code or test failure beside a kill is not classed as OOM-only.
-var otherFailureRE = lazyre.New(`^gofmt: unformatted files:|\berror TS\d+:|^Code style issues found in |^✖ \d+ problems? |^(?:FAILED|ERROR) \S+(?:::| - )|^test result: FAILED`)
-
-func stepExitCode(t string) (string, bool) {
-	if m := stepFailedExitRE.FindStringSubmatch(t); m != nil {
-		if m[1] != "" {
-			return m[1], true
-		}
-		return m[2], true
-	}
-	if m := toolExitRE.FindStringSubmatch(t); m != nil {
-		return m[1], true
-	}
-	return "", false
+type failedStepReport struct {
+	name  string
+	code  string
+	lines []string
 }
 
-// onlyOOMFailures: a check's cleaned log says the toolchain or the job was
-// killed for want of memory, and nothing else failed. A failed test, a
-// package that failed on its own, a compile or lint error, a step that exited
-// with a non-137 failure code, or a build that failed without a kill beside it
-// is the change's. A line a test passed on says what the test printed, not
-// what happened.
-func onlyOOMFailures(lines []string) bool {
-	killed := false
+// failedStepReports extracts the CI wrapper's per-step failure reports from a
+// cleaned log, or nil when the log contains none.
+func failedStepReports(lines []string) []failedStepReport {
+	var reports []failedStepReport
+	var cur *failedStepReport
+	flush := func() {
+		if cur != nil {
+			reports = append(reports, *cur)
+			cur = nil
+		}
+	}
 	for _, l := range lines {
-		t := strings.TrimSpace(l)
 		if passedTestRE.MatchString(l) {
 			continue
 		}
-		if code, ok := stepExitCode(t); ok {
-			switch code {
-			case "0":
-				continue
-			case "137":
-				killed = true
-				continue
-			default:
-				return false
-			}
+		if m := stepFailedStartRE.FindStringSubmatch(l); m != nil {
+			flush()
+			cur = &failedStepReport{name: m[1], code: m[2]}
+			continue
 		}
-		switch {
-		case strings.HasPrefix(t, "--- FAIL:"), goSourceErrorRE.MatchString(t), otherFailureRE.MatchString(t):
-			return false
-		case oomKillRE.MatchString(t):
-			killed = true
-		case strings.HasPrefix(t, "FAIL\t"), strings.HasPrefix(t, "FAIL "):
-			if !goBuildFailedRE.MatchString(t) {
-				return false
+		if m := stepFailedEndRE.FindStringSubmatch(l); m != nil {
+			if cur != nil && cur.name == m[1] && cur.code == m[2] {
+				flush()
+			} else {
+				flush()
+				reports = append(reports, failedStepReport{name: m[1], code: m[2]})
 			}
+			continue
+		}
+		if cur != nil {
+			cur.lines = append(cur.lines, l)
+		}
+	}
+	flush()
+	return reports
+}
+
+func isGoFailureLine(t string) bool {
+	if strings.HasPrefix(t, "--- FAIL:") || goSourceErrorRE.MatchString(t) {
+		return true
+	}
+	if strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL ") {
+		return !goBuildFailedRE.MatchString(t)
+	}
+	return false
+}
+
+func hasGoFailure(lines []string) bool {
+	for _, l := range lines {
+		if passedTestRE.MatchString(l) {
+			continue
+		}
+		if isGoFailureLine(strings.TrimSpace(l)) {
+			return true
+		}
+	}
+	return false
+}
+
+func onlyOOMByPattern(lines []string, killRE *lazyre.Regexp) bool {
+	killed := false
+	for _, l := range lines {
+		if passedTestRE.MatchString(l) {
+			continue
+		}
+		t := strings.TrimSpace(l)
+		switch {
+		case isGoFailureLine(t):
+			return false
+		case killRE.MatchString(t):
+			killed = true
 		}
 	}
 	return killed
+}
+
+// onlyOOMFailures: a check's cleaned log says the toolchain or a step was
+// killed for want of memory, and nothing else failed. When the log carries the
+// CI wrapper's per-step reports ("=== NAME failed (exit N) ===" /
+// "::error title=NAME::failed (exit N)"), each failed step is judged by its
+// exit status: 137 is a kill unless the step's own output contains a Go
+// failure, and any other non-zero exit is the change's unless that step's own
+// output is a Go toolchain kill. Logs without step reports keep the line-based
+// rule: a kill line with no failed test, package failure, or compile error.
+// A line a test passed on says what the test printed, not what happened.
+func onlyOOMFailures(lines []string) bool {
+	if steps := failedStepReports(lines); len(steps) > 0 {
+		killed := false
+		for _, st := range steps {
+			switch st.code {
+			case "0":
+				continue
+			case "137":
+				if hasGoFailure(st.lines) {
+					return false
+				}
+				killed = true
+			default:
+				if !onlyOOMByPattern(st.lines, goToolchainKillRE) {
+					return false
+				}
+				killed = true
+			}
+		}
+		return killed
+	}
+	return onlyOOMByPattern(lines, oomKillRE)
 }
 
 // onlyGoTimeouts: every failure in a check's cleaned log is a package go

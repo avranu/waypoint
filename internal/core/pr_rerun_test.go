@@ -623,9 +623,9 @@ func TestPruneCIKeepsSpentReruns(t *testing.T) {
 	}
 }
 
-// WP-2495: when a PR's own runs have no failure because the failing check came
-// from an ended merge-line candidate, RerunPullRequest explains why it cannot
-// be re-run instead of saying "nothing failed on".
+// When a PR's own runs have no failure because the failing check came from an
+// ended merge-line candidate, RerunPullRequest explains why it cannot be
+// re-run instead of saying "nothing failed on".
 func TestRerunPullRequestEjectedCandidate(t *testing.T) {
 	insertFailedCand := func(t *testing.T, be *bsEnv, pr *PullRequest) {
 		t.Helper()

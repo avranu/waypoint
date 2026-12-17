@@ -586,8 +586,8 @@ func TestSharedOOMNotWithRealFailures(t *testing.T) {
 	}
 }
 
-// run7032LintLog is the real failing section of a lint job whose golangci-lint
-// subshell was SIGKILLed by the OOM killer (WP-2495).
+// run7032LintLog is the failing section of a lint job whose golangci-lint
+// subshell was SIGKILLed by the OOM killer.
 const run7032LintLog = `/var/run/act/workflow/12.sh: line 78:   643 Killed                  ( set -euo pipefail; unfmt=$(gofmt -l cmd internal); if [ -n "$unfmt" ]; then
     echo "gofmt: unformatted files:"; echo "$unfmt"; exit 1;
 fi; golangci-lint run ./cmd/... ./internal/... ./web ) > "$tmp/golangci.log" 2>&1
@@ -603,17 +603,19 @@ All matched files use Prettier code style!
 // Shared with TestOOMCorroborationPrefilterMatchesAllGoFixtures so the SQLite
 // prefilter (mayBeKilled) and Go classifier (onlyOOMFailures) cannot drift.
 var oomKillFixtures = map[string]string{
-	"compile killed":            oomLog,
-	"link killed":               "/go/pkg/tool/linux_amd64/link: signal: killed\nFAIL\tx/y [build failed]\n",
-	"runtime oom":               "fatal error: runtime: out of memory\n",
-	"oomkilled":                 "container state: OOMKilled\n",
-	"exit 137":                  "exit status 137\n",
-	"process exit code 137":     "Error: Process completed with exit code 137.\n",
-	"bare Killed":               "Killed\n",
-	"run 7032 full lint kill":   run7032LintLog,
-	"golangci excerpt exit 137": "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n",
-	"structured tool exit 137":  "golangci-lint: GOMEMLIMIT=3500MiB\ngolangci-lint: exit=137 duration=412s\n",
-	"runner exitcode 137":       "⚙️ [runner]: exitcode '137': failure\n",
+	"compile killed":                      oomLog,
+	"link killed":                         "/go/pkg/tool/linux_amd64/link: signal: killed\nFAIL\tx/y [build failed]\n",
+	"runtime oom":                         "fatal error: runtime: out of memory\n",
+	"oomkilled":                           "container state: OOMKilled\n",
+	"exit 137":                            "exit status 137\n",
+	"process exit code 137":               "Error: Process completed with exit code 137.\n",
+	"bare Killed":                         "Killed\n",
+	"run 7032 full lint kill":             run7032LintLog,
+	"golangci excerpt exit 137":           "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n",
+	"annotation-only step exit 137":       "::error title=golangci::failed (exit 137)\n",
+	"non-137 step with Go toolchain kill": "=== cross failed (exit 1) ===\n# git.example.com/me/app/internal/core\n/usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\nFAIL\tgit.example.com/me/app/cmd/wp [build failed]\n::error title=cross::failed (exit 1)\n",
+	"non-137 step with runtime OOM":       "=== sast failed (exit 2) ===\nfatal error: runtime: out of memory\n::error title=sast::failed (exit 2)\n",
+	"multiple killed steps":               "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n=== wplint failed (exit 137) ===\n::error title=wplint::failed (exit 137)\n",
 }
 
 func TestOnlyOOMFailures(t *testing.T) {
@@ -631,21 +633,24 @@ func TestOnlyOOMFailures(t *testing.T) {
 		"passed line":              "compile: signal: killed ... ok\n",
 		"passed line plus build":   "compile: signal: killed ... ok\nFAIL\tx/y [build failed]\n",
 		"nothing":                  "ok  \tx/y\t1.0s\n",
-		"genuine golangci finding": "=== golangci failed (exit 1) ===\ninternal/core/foo.go:42:10: Error return value of `s.write` is not checked (errcheck)\ngolangci-lint: exit=1 duration=38s\n::error title=golangci::failed (exit 1)\n",
-		"genuine lint finding mentioning exit 137":      "=== golangci failed (exit 1) ===\ninternal/core/ci_shared_timeout_test.go:10:2: x is unused (unused)\n\tx := \"=== golangci failed (exit 137) ===\"\n::error title=golangci::failed (exit 1)\n",
-		"quoted step exit 137 in code snippet":          "\tx := \"=== golangci failed (exit 137) ===\"\n",
-		"lint finding before kill":                      "=== golangci failed (exit 137) ===\ninternal/core/foo.go:42:10: undefined: bar (typecheck)\n::error title=golangci::failed (exit 137)\n",
-		"parallel step web failed beside golangci kill": run7032LintLog + "=== web failed (exit 2) ===\nsrc/App.tsx(12,3): error TS2322: bad type\n::error title=web::failed (exit 2)\n",
-		"non-137 step exit beside kill":                 run7032LintLog + "=== shard-check failed (exit 1) ===\n",
-		"non-137 tool exit beside kill":                 "golangci-lint: exit=1 duration=38s\n" + kill,
-		"gofmt unformatted files":                       "=== golangci failed (exit 1) ===\ngofmt: unformatted files:\ninternal/core/foo.go\n::error title=golangci::failed (exit 1)\n",
-		"gofmt beside kill":                             kill + "gofmt: unformatted files:\ninternal/core/foo.go\n",
-		"typescript error beside kill":                  kill + "src/App.tsx(12,3): error TS2322: bad type\n",
-		"prettier beside kill":                          kill + "Code style issues found in 2 files.\n",
-		"eslint summary beside kill":                    kill + "✖ 3 problems (3 errors, 0 warnings)\n",
-		"pytest failure beside kill":                    kill + "FAILED tests/test_app.py::test_login - AssertionError\n",
-		"cargo test failure beside kill":                kill + "test result: FAILED. 1 passed; 1 failed\n",
-		"tool exit 0 alone":                             "golangci-lint: exit=0 duration=120s\n",
+		"genuine golangci finding": "=== golangci failed (exit 1) ===\ninternal/core/foo.go:42:10: Error return value of `s.write` is not checked (errcheck)\n::error title=golangci::failed (exit 1)\n",
+		"genuine lint finding quoting step exit 137":           "=== golangci failed (exit 1) ===\ninternal/core/ci_shared_timeout_test.go:10:2: x is unused (unused)\n\tx := \"=== golangci failed (exit 137) ===\"\n::error title=golangci::failed (exit 1)\n",
+		"genuine lint finding quoting compile kill":            "=== golangci failed (exit 1) ===\ninternal/core/ci_shared_timeout_test.go:10:2: x is unused (unused)\n\tconst kill = \"/usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\"\n::error title=golangci::failed (exit 1)\n",
+		"quoted step exit 137 in code snippet":                 "\tx := \"=== golangci failed (exit 137) ===\"\n",
+		"indented step header without top-level report":        "    === golangci failed (exit 137) ===\n",
+		"lint finding before kill":                             "=== golangci failed (exit 137) ===\ninternal/core/foo.go:42:10: undefined: bar (typecheck)\n::error title=golangci::failed (exit 137)\n",
+		"parallel step web failed TS beside golangci kill":     run7032LintLog + "=== web failed (exit 2) ===\nsrc/App.tsx(12,3): error TS2322: bad type\n::error title=web::failed (exit 2)\n",
+		"parallel step web failed ESLint beside golangci kill": run7032LintLog + "=== web failed (exit 1) ===\n 12:3 error 'x' is not defined no-undef\nnpm ERR! exit 1\n::error title=web::failed (exit 1)\n",
+		"parallel step web with stray Killed line and exit 1":  run7032LintLog + "=== web failed (exit 1) ===\nKilled\n 12:3 error 'x' is not defined no-undef\n::error title=web::failed (exit 1)\n",
+		"parallel step rust failed beside golangci kill":       run7032LintLog + "=== rust failed (exit 101) ===\nerror[E0308]: mismatched types\n::error title=rust::failed (exit 101)\n",
+		"non-137 step exit beside kill":                        run7032LintLog + "=== shard-check failed (exit 1) ===\n",
+		"cross step failed test":                               "=== cross failed (exit 1) ===\n--- FAIL: TestInitStaysCheap (0.05s)\nFAIL\tgit.example.com/me/app/cmd/wp\t0.121s\n::error title=cross::failed (exit 1)\n",
+		"gofmt unformatted files":                              "=== golangci failed (exit 1) ===\ngofmt: unformatted files:\ninternal/core/foo.go\n::error title=golangci::failed (exit 1)\n",
+		"bash child SIGKILL without step report":               "/var/run/act/workflow/12.sh: line 78:   643 Killed                  ( golangci-lint run )\n",
+		"structured tool exit 137 without step report":         "golangci-lint: exit=137 duration=412s\n",
+		"runner exitcode 137 without step report":              "⚙️ [runner]: exitcode '137': failure\n",
+		"step exit 0 alone":                                    "=== golangci failed (exit 0) ===\n::error title=golangci::failed (exit 0)\n",
+		"mismatched footer exit 1 after header exit 137":       "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 1)\n",
 	} {
 		if got := onlyOOMFailures(cleanLog(log)); got {
 			t.Errorf("%s: onlyOOMFailures(%q) = true, want false", name, log)
@@ -697,9 +702,9 @@ func TestOOMCorroborationPrefilterMatchesAllGoFixtures(t *testing.T) {
 	}
 }
 
-// WP-2495: lint OOM kills corroborate via exit-137 excerpts and structured tool
-// exit lines (without a literal "killed" substring), and a merge-line
-// candidate's lint OOM kill holds the ejected PR and recovers when main moves.
+// Lint OOM kills corroborate via step-report exit-137 excerpts (without a
+// literal "killed" substring), and a merge-line candidate's lint OOM kill
+// holds the ejected PR and recovers when main moves.
 func TestSharedOOMLintPrefilterAndCandidateRecovery(t *testing.T) {
 	openOtherLint := func(be *bsEnv, n int, sha, log string, ago time.Duration) {
 		p := bsPR
@@ -717,7 +722,7 @@ func TestSharedOOMLintPrefilterAndCandidateRecovery(t *testing.T) {
 		}
 	}
 
-	t.Run("excerpt and structured exit prefilter", func(t *testing.T) {
+	t.Run("step-report exit-137 prefilter", func(t *testing.T) {
 		be := newBabysitEnvOn(t, "forgejo")
 		be.sg.files[".forgejo/workflows/ci.yml"] = ciOnEdit
 		be.sg.noRetry = true
@@ -728,7 +733,7 @@ func TestSharedOOMLintPrefilterAndCandidateRecovery(t *testing.T) {
 		be.draftChecks(head7, CommitCheck{State: CheckSuccess, ID: 5, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 6, Description: "Has been skipped"})
 		be.draftChecks(head8, CommitCheck{State: CheckSuccess, ID: 7, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 8, Description: "Has been skipped"})
 		openOtherLint(be, 20, "2020202aaaa", "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n", 2*time.Hour)
-		openOtherLint(be, 21, "2121212bbbb", "golangci-lint: exit=137 duration=412s\n", time.Hour)
+		openOtherLint(be, 21, "2121212bbbb", "::error title=golangci::failed (exit 137)\n", time.Hour)
 		be.sg.sm.Lock()
 		be.sg.logs["ci / lint (pull_request)"] = run7032LintLog
 		be.sg.sm.Unlock()
