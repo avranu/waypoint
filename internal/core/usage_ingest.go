@@ -623,6 +623,10 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	}
 	if inserted {
 		s.wakeQuotaPausedSteps(ctx, uid, pool)
+		if pool == QuotaPoolClaude {
+			s.wakeQuotaHeldBabysits(ctx, uid)
+			s.kickRunners()
+		}
 	}
 	return nil
 }

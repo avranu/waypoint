@@ -202,7 +202,7 @@ func TestLowClaudeQuotaHighStakesFallsBackToCompetentOffClaudeBeforeDeferring(t 
 		// Only gateway and an unrated non-gateway CLI (opencode) are online; NO cursor.
 		a.exec2(`UPDATE runners SET clis = '[{"name":"claude"},{"name":"opencode"}]' WHERE id = ?`, box.ID)
 		if _, err := a.s.SetAuditModelSettings(a.ctx, a.admin, AuditModelSettingsInput{
-			Models: ptrOf([]string{"claude/sonnet", "gateway/audit", "opencode/small-local"}),
+			Models: ptrOf([]string{"claude/sonnet", "gateway/audit", "opencode/openllms/small-local"}),
 		}); err != nil {
 			t.Fatal(err)
 		}

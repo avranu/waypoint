@@ -199,11 +199,6 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 				}
 			}
 
-			fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
-			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
-				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", tc.pct, fiveReset.UnixMilli(), "box"); err != nil {
-				t.Fatal(err)
-			}
 			switch tc.reviewer {
 			case "finding":
 				a.endReviewer(box, "done", "Lost update on merge")
@@ -224,6 +219,13 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 				if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET state = 'done', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), w.Job.ID); err != nil {
 					t.Fatal(err)
 				}
+			}
+			// Quota runs low only now: a runner isn't handed a Claude reviewer while
+			// quota is held (WP-2460), so one a runner took was taken before.
+			fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
+			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", tc.pct, fiveReset.UnixMilli(), "box"); err != nil {
+				t.Fatal(err)
 			}
 			var sibID int64
 			if tc.sibling {
