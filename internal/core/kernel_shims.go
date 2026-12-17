@@ -91,10 +91,7 @@ func ptr[T any](v T) *T                              { return kernel.Ptr(v) }
 func itoa(n int) string                              { return strconv.Itoa(n) }
 
 // The project domain's unchecked helpers, under the names core used before the move.
-var (
-	roleNames  = project.RoleNames
-	categories = project.Categories
-)
+var roleNames = project.RoleNames
 
 func roleFromName(n string) (int, bool)                     { return project.RoleFromName(n) }
 func validCategory(c string) bool                           { return project.ValidCategory(c) }
@@ -121,15 +118,6 @@ func (s *Service) handOverProjects(ctx context.Context, t *kernel.Tx, userID, by
 	return s.projects.HandOver(ctx, t, userID, by)
 }
 func (s *Service) sweepLooks(ctx context.Context) { s.projects.SweepLooks(ctx) }
-func (s *Service) statuses(ctx context.Context, q queryer, projectID int64) ([]Status, error) {
-	return s.projects.Statuses(ctx, q, projectID)
-}
-func (s *Service) labels(ctx context.Context, q queryer, projectID int64) ([]Label, error) {
-	return s.projects.Labels(ctx, q, projectID)
-}
-func (s *Service) members(ctx context.Context, q queryer, projectID int64) ([]Member, error) {
-	return s.projects.Members(ctx, q, projectID)
-}
 
 // The escape domain's unexported SQL fragments and helpers, under the names
 // core used before the move.
