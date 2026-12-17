@@ -28,6 +28,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
+	"git.jmann.me/claude/waypoint/internal/core/views"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
 
@@ -94,6 +95,9 @@ type pipelineService = pipeline.Service
 // alignmentService is the behavioral alignment domain's operations, embedded the same way.
 type alignmentService = alignment.Service
 
+// viewsService is the saved-views domain's operations, embedded the same way.
+type viewsService = views.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
@@ -101,6 +105,7 @@ type Service struct {
 	*projectService
 	*pipelineService
 	*alignmentService
+	*viewsService
 
 	db       *db.DB
 	cfg      Config
@@ -411,6 +416,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		PublishEvent: s.Hub.Publish,
 	})
 	s.projectService = project.New(s.projects)
+	s.viewsService = views.New(s.k, s.projects)
 	s.stages = stages.NewStore(s.k)
 	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {

@@ -15,6 +15,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
+	"git.jmann.me/claude/waypoint/internal/core/views"
 )
 
 // MeaningHealth is the meaning service's health snapshot, re-exported so
@@ -402,3 +403,9 @@ var (
 )
 
 func SuggestKey(name string) string { return project.SuggestKey(name) }
+
+// The views domain's types (internal/core/views, WP-2497).
+type (
+	View      = views.View
+	ViewInput = views.Input
+)
