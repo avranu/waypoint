@@ -948,9 +948,14 @@ func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 		return
 	}
 	rn := s.runnerOnMachine(ctx, actor.ID(), r.Session.Machine)
+	online := rn != nil && rn.Online
+	if rn == nil {
+		// Tests may stub runnerOnline without registering a runner row.
+		online = runnerOnline(ctx, s, actor.ID(), r.Session.Machine)
+	}
 	rr := &RequestRunner{
 		Machine: r.Session.Machine,
-		Online:  runnerOnline(ctx, s, actor.ID(), r.Session.Machine),
+		Online:  online,
 	}
 	if rn != nil {
 		rr.ID = rn.ID
@@ -967,14 +972,22 @@ func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 			rr.JobWorktree = true
 			rr.CanAllow = false
 		} else if rn != nil && dir != "" {
-			ok := dirAllowed(dir, rn.AllowedDirs)
-			rr.Allowed = &ok
-			if !ok {
-				if clean, valid := cleanDir(dir); valid {
-					rr.Dir = clean
-					rr.AllowCmd = runnerAllowCommand(clean)
-				} else {
-					rr.AllowCmd = runnerAllowCommand(dir)
+			if allowDir, allowCmd, runnerID, canAllow, blocked := allowRemediation(rn, dir); blocked {
+				f := false
+				rr.Dir = allowDir
+				rr.Allowed = &f
+				rr.AllowCmd = allowCmd
+				rr.ID = runnerID
+				rr.CanAllow = canAllow
+			} else if clean, valid := cleanDir(dir); valid {
+				t := true
+				rr.Dir = clean
+				rr.Allowed = &t
+			} else {
+				ok := dirAllowed(dir, rn.AllowedDirs)
+				rr.Allowed = &ok
+				if !ok {
+					rr.AllowCmd = RunnerAllowCommand(dir)
 				}
 			}
 		}

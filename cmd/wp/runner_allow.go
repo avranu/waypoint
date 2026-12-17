@@ -14,15 +14,12 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core"
 )
 
-func shellQuoteArg(s string) string {
-	if s == "" {
-		return "''"
-	}
-	if strings.ContainsAny(s, " \t\n'\"\\$`!&|;()<>*?[]{}~#") {
-		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-	}
-	return s
-}
+const maxRunnerAllowedDirs = 50
+
+// allowStatePollInterval is how often a running runner checks state.json for
+// allow/disallow updates made by `wp runner allow` / `wp runner disallow`
+// (tests shorten it).
+var allowStatePollInterval = 2 * time.Second
 
 func defaultRunnerCacheDir() string {
 	if d := os.Getenv("WAYPOINT_RUNNER_CACHE"); d != "" {
@@ -35,8 +32,9 @@ func defaultRunnerCacheDir() string {
 	return filepath.Join(base, "waypoint", "runner")
 }
 
-// isRunnerWorkPath reports whether resolved dir is inside the runner's
-// ephemeral work directory (<cache>/work) or looks like .../runner/work/job*.
+// isRunnerWorkPath reports whether resolved dir is inside this runner's
+// ephemeral work directory (<cache>/work). Checked authoritatively against the
+// runner's actual cache directory rather than a path-shape heuristic (WP-904).
 func isRunnerWorkPath(dir, cacheDir string) bool {
 	if cacheDir == "" {
 		cacheDir = defaultRunnerCacheDir()
@@ -47,36 +45,72 @@ func isRunnerWorkPath(dir, cacheDir string) bool {
 	} else if abs, err := filepath.Abs(workRoot); err == nil {
 		workRoot = abs
 	}
-	if inside(dir, workRoot) {
-		return true
-	}
-	parts := strings.Split(filepath.ToSlash(dir), "/")
-	for i := 0; i+2 < len(parts); i++ {
-		if strings.EqualFold(parts[i], "runner") && strings.EqualFold(parts[i+1], "work") && strings.HasPrefix(parts[i+2], "job") {
-			rest := strings.TrimPrefix(parts[i+2], "job")
-			id, tail, ok := strings.Cut(rest, "-")
-			if ok && id != "" && strings.Trim(id, "0123456789") == "" {
-				tail = strings.TrimPrefix(tail, "obj-")
-				if tail != "" && strings.Trim(tail, "0123456789") == "" {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return inside(dir, workRoot)
 }
 
-// maxRunnerAllowDirs is the most directories the server takes in a registration.
-const maxRunnerAllowDirs = 50
+// parseAllowedLenient resolves each directory in list like parseAllowed, but
+// skips missing or non-directory entries with a warning instead of failing the
+// whole list. Used when reloading or reconciling saved state so a deleted
+// folder never blocks `wp runner disallow` or startup (WP-904).
+func parseAllowedLenient(list []string, logf func(string, ...any)) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, d := range list {
+		got, err := parseAllowed([]string{d})
+		if err != nil {
+			if logf != nil {
+				logf("Skipping invalid allowed directory %q: %v", d, err)
+			}
+			continue
+		}
+		if !seen[got[0]] {
+			seen[got[0]] = true
+			out = append(out, got[0])
+		}
+	}
+	return out
+}
 
-// errNoInstalledRunner is what wp runner allow and disallow say when this
-// machine has no installed runner: a runner started in a terminal keeps the
-// --allow flags it was given, which only a restart can change.
-var errNoInstalledRunner = errors.New("this machine has no installed runner (wp runner install) whose settings could change; for a runner started in a terminal, stop it and start it again with the --allow flags you want")
+func readRunnerState(c *cli) *runnerInstalled {
+	if c == nil {
+		return nil
+	}
+	var out *runnerInstalled
+	c.readState(func(s *State) {
+		if s.Runner != nil {
+			cp := *s.Runner
+			cp.Allow = slices.Clone(s.Runner.Allow)
+			cp.AllowAdded = slices.Clone(s.Runner.AllowAdded)
+			cp.AllowRemoved = slices.Clone(s.Runner.AllowRemoved)
+			out = &cp
+		}
+	})
+	return out
+}
 
-// cmdRunnerAllow adds one or more directories to the installed runner's allow
+// effectiveAllowedFromState reconciles the runner's startup CLI --allow flags
+// with persisted allow/disallow edits in state.json so changes survive
+// auto-update self-restarts (syscall.Exec with original os.Args) and work for
+// foreground terminal runners without dropping CLI roots (WP-904).
+func effectiveAllowedFromState(cliAllow []string, name string, st *runnerInstalled, logf func(string, ...any)) []string {
+	if st == nil {
+		return slices.Clone(cliAllow)
+	}
+	if st.Name != "" && name != "" && !strings.EqualFold(st.Name, name) {
+		return slices.Clone(cliAllow)
+	}
+	if st.AllowManaged {
+		return parseAllowedLenient(st.Allow, logf)
+	}
+	if len(st.AllowAdded) > 0 || len(st.AllowRemoved) > 0 {
+		merged := mergeAllowedDirs(cliAllow, st.AllowAdded, st.AllowRemoved)
+		return parseAllowedLenient(merged, logf)
+	}
+	return slices.Clone(cliAllow)
+}
+
+// cmdRunnerAllow adds one or more directories to this machine's runner allow
 // list without dropping existing roots or restarting running jobs (WP-904).
-// A running runner notices the saved change by itself.
 func cmdRunnerAllow(c *cli, args []string) error {
 	pos, err := c.parse(c.flags(), args)
 	if err != nil {
@@ -98,23 +132,31 @@ func cmdRunnerAllow(c *cli, args []string) error {
 			return fmt.Errorf("%s is inside the runner's temporary work directory, which is removed when jobs end and must not be added to --allow", d)
 		}
 	}
-	saved, err := applyRunnerAllowState(c, resolved, nil)
+	all, updatedUnit, managed, err := applyRunnerAllowState(c, resolved, nil)
 	if err != nil {
 		return err
 	}
-	if !saved.installed {
-		return errNoInstalledRunner
+	if managed {
+		c.println("Allowed directories (" + fmt.Sprint(len(all)) + "):")
+		for _, d := range all {
+			c.println("  " + d)
+		}
+	} else {
+		c.println("Added allowed directories (" + fmt.Sprint(len(resolved)) + "):")
+		for _, d := range resolved {
+			c.println("  " + d)
+		}
 	}
-	c.println("Allowed directories (" + fmt.Sprint(len(saved.all)) + "):")
-	for _, d := range saved.all {
-		c.println("  " + d)
+	if updatedUnit {
+		c.println("Updated the runner service configuration. A running runner picks this up automatically within a few seconds (older runners need: wp runner restart).")
+	} else {
+		c.println("Saved to Waypoint runner settings. A running runner picks this up automatically within a few seconds.")
 	}
-	saved.report(c)
 	return nil
 }
 
-// cmdRunnerDisallow removes one or more directories from the installed
-// runner's allow list without restarting running jobs (WP-904).
+// cmdRunnerDisallow removes one or more directories from this machine's runner
+// allow list without restarting running jobs (WP-904).
 func cmdRunnerDisallow(c *cli, args []string) error {
 	pos, err := c.parse(c.flags(), args)
 	if err != nil {
@@ -130,22 +172,30 @@ func cmdRunnerDisallow(c *cli, args []string) error {
 	for _, d := range pos {
 		remove = append(remove, normalizeDirForMatch(d))
 	}
-	saved, err := applyRunnerAllowState(c, nil, remove)
+	all, updatedUnit, managed, err := applyRunnerAllowState(c, nil, remove)
 	if err != nil {
 		return err
 	}
-	if !saved.installed {
-		return errNoInstalledRunner
-	}
-	if len(saved.all) == 0 {
-		c.println("Allowed directories: none (only checkout jobs will run).")
+	if managed {
+		if len(all) == 0 {
+			c.println("Allowed directories: none (only checkout jobs will run).")
+		} else {
+			c.println("Allowed directories (" + fmt.Sprint(len(all)) + "):")
+			for _, d := range all {
+				c.println("  " + d)
+			}
+		}
 	} else {
-		c.println("Allowed directories (" + fmt.Sprint(len(saved.all)) + "):")
-		for _, d := range saved.all {
+		c.println("Removed allowed directories (" + fmt.Sprint(len(remove)) + "):")
+		for _, d := range remove {
 			c.println("  " + d)
 		}
 	}
-	saved.report(c)
+	if updatedUnit {
+		c.println("Updated the runner service configuration. A running runner picks this up automatically within a few seconds (older runners need: wp runner restart).")
+	} else {
+		c.println("Saved to Waypoint runner settings. A running runner picks this up automatically within a few seconds.")
+	}
 	return nil
 }
 
@@ -190,137 +240,240 @@ func mergeAllowedDirs(existing, add, remove []string) []string {
 	return out
 }
 
-// allowSaved is what applyRunnerAllowState did.
-type allowSaved struct {
-	all       []string
-	installed bool  // a runner's settings (state or unit) exist to change
-	unit      bool  // the service file now says the same
-	unitErr   error // writing the service file failed
-}
-
-// report tells the person what the change reached.
-func (a allowSaved) report(c *cli) {
-	if a.unitErr != nil {
-		c.println("Warning: couldn't update the runner service configuration (" + a.unitErr.Error() + "); the saved settings are right, but a service start may use its old directories until you run: wp runner install")
-	} else if a.unit {
-		c.println("Updated the runner service configuration.")
-	}
-	c.println("Saved. A running runner (this wp release or newer) picks it up within a few seconds without restarting; an older one needs: wp runner restart")
-}
-
-// applyRunnerAllowState persists updated allowed directories to state.json and
-// rewrites the installed systemd unit / launchd plist on disk (without
-// restarting the running service) so changes survive restarts. Nothing is
-// written when no runner is installed (installed is false).
-func applyRunnerAllowState(c *cli, add, remove []string) (allowSaved, error) {
+// applyRunnerAllowState persists updated allowed directories to state.json and,
+// when a runner service is installed, updates its ExecStart --allow flags on
+// disk in-place (preserving every other line in the unit file) without
+// restarting the running runner (WP-904).
+func applyRunnerAllowState(c *cli, add, remove []string) (all []string, updatedUnit, managed bool, err error) {
 	svc := installedService()
 	var saved *runnerInstalled
+	var limitErr error
 	if err := c.updateState(func(s *State) {
-		cur := s.Runner
-		if cur == nil && svc != nil {
-			cur = svc
-		}
-		if cur == nil {
+		isManaged := svc != nil || (s.Runner != nil && (s.Runner.AllowManaged || s.Runner.Name != "" || len(s.Runner.Allow) > 0))
+		if isManaged {
+			cur := s.Runner
+			if cur == nil && svc != nil {
+				cp := *svc
+				cur = &cp
+			} else if cur != nil {
+				cp := *cur
+				cur = &cp
+			}
+			var base []string
+			switch {
+			case cur.AllowManaged:
+				base = cur.Allow
+			case len(cur.Allow) > 0:
+				base = cur.Allow
+			case svc != nil:
+				base = svc.Allow
+			}
+			next := mergeAllowedDirs(base, add, remove)
+			if len(next) > maxRunnerAllowedDirs {
+				limitErr = fmt.Errorf("a runner can allow at most %d directories (would have %d); remove one with wp runner disallow DIR first", maxRunnerAllowedDirs, len(next))
+				return
+			}
+			cur.Allow = next
+			cur.AllowManaged = true
+			cur.AllowAdded = nil
+			cur.AllowRemoved = nil
+			s.Runner = cur
+			cp := *cur
+			saved = &cp
+			managed = true
 			return
 		}
+		// Foreground terminal runner with no installed service: record deltas so
+		// the runner's startup --allow flags are never dropped.
+		cur := &runnerInstalled{MaxJobs: 1}
+		if s.Runner != nil {
+			cp := *s.Runner
+			cur = &cp
+		}
+		nextAdded := mergeAllowedDirs(cur.AllowAdded, add, remove)
+		if len(nextAdded) > maxRunnerAllowedDirs {
+			limitErr = fmt.Errorf("a runner can allow at most %d directories", maxRunnerAllowedDirs)
+			return
+		}
+		cur.AllowAdded = nextAdded
+		cur.AllowRemoved = mergeAllowedDirs(cur.AllowRemoved, remove, add)
+		s.Runner = cur
 		cp := *cur
-		cp.Allow = mergeAllowedDirs(cur.Allow, add, remove)
-		s.Runner = &cp
 		saved = &cp
 	}); err != nil {
-		return allowSaved{}, err
+		return nil, false, false, err
 	}
-	if saved == nil {
-		return allowSaved{}, nil
+	if limitErr != nil {
+		return nil, false, false, limitErr
 	}
-	res := allowSaved{installed: true, all: slices.Clone(saved.Allow)}
-	res.unit, res.unitErr = rewriteInstalledServiceAllow(c, saved)
-	return res, nil
+	if saved != nil && managed {
+		all = slices.Clone(saved.Allow)
+		updatedUnit, err = rewriteInstalledServiceAllow(c, saved)
+		if err != nil {
+			return all, false, managed, err
+		}
+	}
+	return all, updatedUnit, managed, nil
 }
 
-// rewriteInstalledServiceAllow rewrites the ExecStart (systemd) or the whole
-// plist (launchd) of an already-installed service with saved.Allow, and runs
-// daemon-reload on Linux, without restarting the running runner. Other lines
-// of a systemd unit, such as Environment= added by hand, stay as they are.
-// No installed service file is (false, nil).
+// replaceExecStartAllow replaces only --allow flags in a systemd ExecStart line,
+// preserving the binary path and all other flags intact.
+func replaceExecStartAllow(execStart string, allow []string) string {
+	words := systemdWords(execStart)
+	if len(words) < 2 {
+		return execStart
+	}
+	out := make([]string, 0, len(words)+len(allow)*2)
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		if w == "--allow" || w == "-allow" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(w, "--allow=") || strings.HasPrefix(w, "-allow=") {
+			continue
+		}
+		out = append(out, w)
+	}
+	for _, d := range allow {
+		out = append(out, "--allow", d)
+	}
+	quoted := make([]string, len(out))
+	for i, w := range out {
+		quoted[i] = systemdQuote(w)
+	}
+	return strings.Join(quoted, " ")
+}
+
+// replacePlistAllow replaces only --allow entries inside ProgramArguments'
+// <array>...</array> in an existing launchd plist, preserving EnvironmentVariables
+// and all other keys verbatim (WP-904).
+func replacePlistAllow(plist string, allow []string) (string, bool) {
+	keyIdx := strings.Index(plist, "<key>ProgramArguments</key>")
+	if keyIdx < 0 {
+		return "", false
+	}
+	arrStart := strings.Index(plist[keyIdx:], "<array>")
+	if arrStart < 0 {
+		return "", false
+	}
+	arrStart += keyIdx + len("<array>")
+	arrEnd := strings.Index(plist[arrStart:], "</array>")
+	if arrEnd < 0 {
+		return "", false
+	}
+	arrEnd += arrStart
+
+	var args []string
+	body := plist[arrStart:arrEnd]
+	for {
+		s := strings.Index(body, "<string>")
+		if s < 0 {
+			break
+		}
+		body = body[s+len("<string>"):]
+		e := strings.Index(body, "</string>")
+		if e < 0 {
+			break
+		}
+		args = append(args, body[:e])
+		body = body[e+len("</string>"):]
+	}
+	if len(args) < 2 {
+		return "", false
+	}
+	var kept []string
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if w == "--allow" || w == "-allow" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(w, "--allow=") || strings.HasPrefix(w, "-allow=") {
+			continue
+		}
+		kept = append(kept, w)
+	}
+	for _, d := range allow {
+		kept = append(kept, "--allow", xmlEsc(d))
+	}
+	var b strings.Builder
+	b.WriteString("\n")
+	for _, a := range kept {
+		b.WriteString("\t\t<string>" + a + "</string>\n")
+	}
+	b.WriteString("\t")
+	return plist[:arrStart] + b.String() + plist[arrEnd:], true
+}
+
+// rewriteInstalledServiceAllow updates an already-installed unit/plist file
+// with saved.Allow without restarting the running runner. On Linux it edits
+// only the ExecStart= line in-place so custom Environment=, EnvironmentFile=,
+// MemoryMax=, and other unit settings are preserved verbatim (WP-904).
 func rewriteInstalledServiceAllow(c *cli, saved *runnerInstalled) (bool, error) {
 	if saved == nil {
 		return false, nil
-	}
-	o := runnerOpts{
-		Name:              saved.Name,
-		Labels:            saved.Labels,
-		Allow:             saved.Allow,
-		Env:               saved.Env,
-		TrustPreTaskRepos: saved.TrustPreTaskRepos,
-		MaxJobs:           max(saved.MaxJobs, 1),
-		MaxAgents:         saved.MaxAgents,
-		NoUsageSync:       saved.NoUsageSync,
-		NoPrep:            saved.NoPrep,
-		NoAutoUpdate:      saved.NoAutoUpdate,
 	}
 	switch runtime.GOOS {
 	case "linux":
 		path, err := unitPath()
 		if err != nil {
-			return false, nil
+			return false, err
 		}
 		raw, err := os.ReadFile(path) // #nosec G304 -- our own unit file
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return false, nil
-			}
-			return false, err
+			return false, fmt.Errorf("reading %s: %w", path, err)
 		}
 		lines := strings.Split(string(raw), "\n")
-		at := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "ExecStart=") })
-		if at < 0 {
-			return false, errors.New("no ExecStart= line in " + path)
-		}
-		exe := ""
-		if words := systemdWords(strings.TrimPrefix(lines[at], "ExecStart=")); len(words) > 0 {
-			exe = words[0]
-		}
-		if exe == "" {
-			if exe, err = serviceExe(); err != nil {
-				return false, err
+		found := false
+		for i, line := range lines {
+			if rest, ok := strings.CutPrefix(line, "ExecStart="); ok {
+				lines[i] = "ExecStart=" + replaceExecStartAllow(rest, saved.Allow)
+				found = true
+				break
 			}
 		}
-		fresh := strings.Split(systemdUnit(exe, runnerArgs(o), nil, c.server()), "\n")
-		freshAt := slices.IndexFunc(fresh, func(l string) bool { return strings.HasPrefix(l, "ExecStart=") })
-		if lines[at] == fresh[freshAt] {
+		if !found {
+			return false, fmt.Errorf("no ExecStart= line in %s", path)
+		}
+		next := strings.Join(lines, "\n")
+		if next == string(raw) {
 			return true, nil
 		}
-		lines[at] = fresh[freshAt]
-		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644); err != nil { // #nosec G306 -- unit file holds no secret
-			return false, err
+		if err := os.WriteFile(path, []byte(next), 0o644); err != nil { // #nosec G306,G703 -- our own systemd user unit path from unitPath()
+			return false, fmt.Errorf("writing %s: %w", path, err)
 		}
 		if _, err := lookPath("systemctl"); err == nil {
 			ensureUserBus()
-			_, _ = sysRun("systemctl", "--user", "daemon-reload")
+			if out, err := sysRun("systemctl", "--user", "daemon-reload"); err != nil {
+				return true, systemdBusErr("daemon-reload", err, out)
+			}
 		}
 		return true, nil
 	case "darwin":
 		path, err := plistPath()
 		if err != nil {
+			return false, err
+		}
+		raw, err := os.ReadFile(path) // #nosec G304 -- our own launchd plist file
+		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		if _, err := os.Stat(path); err != nil {
-			return false, nil
-		}
-		exe, err := serviceExe()
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("reading %s: %w", path, err)
 		}
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return false, err
+		next, ok := replacePlistAllow(string(raw), saved.Allow)
+		if !ok {
+			return false, fmt.Errorf("no ProgramArguments array in %s", path)
 		}
-		env := map[string]string{"PATH": os.Getenv("PATH"), "WAYPOINT_CONFIG_DIR": os.Getenv("WAYPOINT_CONFIG_DIR")}
-		logPath := filepath.Join(home, "Library", "Logs", "waypoint-runner.log")
-		plist := launchdPlist(exe, runnerArgs(o), env, logPath)
-		if err := os.WriteFile(path, []byte(plist), 0o644); err != nil { // #nosec G306 -- plist holds no secret
-			return false, err
+		if next == string(raw) {
+			return true, nil
+		}
+		if err := os.WriteFile(path, []byte(next), 0o644); err != nil { // #nosec G306,G703 -- our own launchd plist path from plistPath()
+			return false, fmt.Errorf("writing %s: %w", path, err)
 		}
 		return true, nil
 	}
@@ -339,198 +492,126 @@ func (p *runnerProc) setAllowedDirs(dirs []string) {
 	p.mu.Unlock()
 }
 
-// allowWatchEvery is how often a running runner looks for allow/disallow
-// changes saved on this machine. It looks at the file; no signal is sent, as
-// a runner from before this one would die of it.
-var allowWatchEvery = 5 * time.Second
-
-// savedAllow is the allow list in the saved runner settings; ok is false when
-// there are none to read.
-func (p *runnerProc) savedAllow() (dirs []string, ok bool, err error) {
-	if p.c == nil || p.c.dir == "" {
-		return nil, false, nil
+// watchAllowedState polls state.json's mtime so `wp runner allow` / `disallow`
+// takes effect live on every platform without sending OS signals (never killing
+// older runners, child git processes, or breaking terminal SIGHUP close) (WP-904).
+func (p *runnerProc) watchAllowedState(ctx context.Context) {
+	if p.c == nil || p.c.dir == "" || p.opts.Once {
+		return
 	}
-	err = p.c.readStateErr(func(s *State) {
-		if s.Runner != nil {
-			dirs, ok = slices.Clone(s.Runner.Allow), true
-		}
-	})
-	return dirs, ok, err
-}
-
-// watchAllowState applies, until ctx ends, what wp runner allow and disallow
-// save. It notes the saved list at start, so a runner whose flags differ from
-// the saved settings keeps its flags until a change is saved.
-func (p *runnerProc) watchAllowState(ctx context.Context) {
-	p.allowMu.Lock()
-	if dirs, ok, _ := p.savedAllow(); ok {
-		p.allowSeen = dirs
+	stateFile := filepath.Join(p.c.dir, "state.json")
+	var lastMod time.Time
+	var lastSize int64
+	if fi, err := os.Stat(stateFile); err == nil {
+		lastMod, lastSize = fi.ModTime(), fi.Size()
 	}
-	p.allowMu.Unlock()
-	t := time.NewTicker(allowWatchEvery)
+	t := time.NewTicker(allowStatePollInterval)
 	defer t.Stop()
 	for {
 		select {
-		case <-t.C:
-			p.reloadAllowedFromState(ctx)
 		case <-ctx.Done():
 			return
+		case <-t.C:
+			fi, err := os.Stat(stateFile)
+			if err != nil {
+				continue
+			}
+			if fi.ModTime().Equal(lastMod) && fi.Size() == lastSize {
+				continue
+			}
+			lastMod, lastSize = fi.ModTime(), fi.Size()
+			p.syncAllowedFromState(ctx)
 		}
 	}
 }
 
-// reloadAllowedFromState applies what changed in the saved allow list since
-// it was last looked at: directories added are added, directories removed are
-// removed, and every other directory the runner has stays (a runner started in
-// a terminal keeps its --allow flags). A changed list is announced to
-// Waypoint.
-func (p *runnerProc) reloadAllowedFromState(ctx context.Context) {
-	p.allowMu.Lock()
-	defer p.allowMu.Unlock()
-	now, ok, err := p.savedAllow()
-	if err != nil {
-		if msg := err.Error(); msg != p.allowReadErr {
-			p.allowReadErr = msg
-			p.logf("Reload allowed dirs: couldn't read the saved settings (%v)", err)
-		}
+// syncAllowedFromState reconciles p.allowed with state.json and re-registers
+// with Waypoint if the resolved allowed list changed.
+func (p *runnerProc) syncAllowedFromState(ctx context.Context) {
+	if p.c == nil {
 		return
 	}
-	p.allowReadErr = ""
-	if !ok {
+	p.allowOpMu.Lock()
+	defer p.allowOpMu.Unlock()
+	st := readRunnerState(p.c)
+	if st == nil {
 		return
 	}
-	seen := map[string]bool{}
-	for _, d := range p.allowSeen {
-		seen[normalizeDirForMatch(d)] = true
+	cliBase := p.cliAllowed
+	if cliBase == nil {
+		cliBase = p.allowedDirs()
 	}
-	var added, removed []string
-	for _, d := range now {
-		n := normalizeDirForMatch(d)
-		if !seen[n] {
-			added = append(added, n)
-		}
-		delete(seen, n)
-	}
-	for d := range seen {
-		removed = append(removed, d)
-	}
-	p.allowSeen = now
-	if len(added) == 0 && len(removed) == 0 {
-		return
-	}
+	next := effectiveAllowedFromState(cliBase, p.opts.Name, st, p.logf)
 	cur := p.allowedDirs()
-	var good []string
-	for _, d := range added {
-		resolved, err := parseAllowed([]string{d})
-		if err != nil {
-			p.logf("Reload allowed dirs: not adding %s: %v", d, err)
-			continue
-		}
-		if isRunnerWorkPath(resolved[0], p.cacheDir()) {
-			p.logf("Reload allowed dirs: not adding %s: a temporary runner job worktree", d)
-			continue
-		}
-		good = append(good, resolved[0])
-	}
-	next := mergeAllowedDirs(cur, good, removed)
-	if slices.Equal(next, mergeAllowedDirs(cur, nil, nil)) {
+	if slices.Equal(cur, next) {
 		return
 	}
 	p.setAllowedDirs(next)
 	p.logf("Reloaded allowed directories (%d): %s", len(next), orDash(strings.Join(next, ", ")))
-	if err := p.reannounce(ctx); err != nil {
+	if err := p.announceAllowed(ctx); err != nil {
 		p.logf("Re-register after allow reload failed: %v", err)
 	}
-}
-
-// restartArgs are the arguments the runner starts again with after an update:
-// those it started with, but with --allow flags for the directories it allows
-// now, so a live allow or disallow isn't undone by the update.
-func restartArgs(args, allowed []string) []string {
-	var out []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			out = append(out, args[i:]...)
-			break
-		}
-		name := strings.TrimLeft(a, "-")
-		if len(a)-len(name) > 0 && len(a)-len(name) <= 2 {
-			if name == "allow" {
-				i++ // its value
-				continue
-			}
-			if strings.HasPrefix(name, "allow=") {
-				continue
-			}
-		}
-		out = append(out, a)
-	}
-	for _, d := range allowed {
-		out = append(out, "--allow", d)
-	}
-	return out
 }
 
 // runAllowOps applies owner-initiated live allow-dir operations delivered on
 // poll. Host-side invariants are enforced locally: a runner started with zero
 // --allow directories refuses remote additions, temporary job worktrees are
-// refused, each path must exist and pass parseAllowed, and the change must be
-// saved (when a runner is installed) before it is reported done.
+// refused, each path must exist and pass parseAllowed, the 50-dir cap is
+// enforced, and registration must succeed before reporting success (WP-904).
 func (p *runnerProc) runAllowOps(ctx context.Context, ops []core.RunnerAllowOp) {
-	p.allowMu.Lock()
+	p.allowOpMu.Lock()
+	defer p.allowOpMu.Unlock()
 	var results []core.RunnerAllowResult
-	changed := false
 	for _, op := range ops {
 		res := core.RunnerAllowResult{ID: op.ID}
-		refuse := func(msg string) {
-			res.Error = msg
-			p.logf("Refused to allow %s: %s", op.Dir, msg)
-			results = append(results, res)
-		}
 		cur := p.allowedDirs()
 		if len(cur) == 0 {
-			refuse("this runner has no local --allow directories; add the first one on this machine with wp runner allow")
+			res.Error = "this runner has no local --allow directories; add the first one on this machine with wp runner allow"
+			p.logf("Refused live allow %s: %s", op.Dir, res.Error)
+			results = append(results, res)
 			continue
 		}
 		resolved, err := parseAllowed([]string{op.Dir})
 		if err != nil {
-			refuse(err.Error())
+			res.Error = err.Error()
+			p.logf("Refused live allow %s: %s", op.Dir, res.Error)
+			results = append(results, res)
 			continue
 		}
 		if isRunnerWorkPath(resolved[0], p.cacheDir()) {
-			refuse("refusing to allow a temporary runner job worktree")
+			res.Error = "refusing to allow a temporary runner job worktree"
+			p.logf("Refused live allow %s: %s", op.Dir, res.Error)
+			results = append(results, res)
 			continue
 		}
+		res.Resolved = filepath.ToSlash(resolved[0])
 		merged := mergeAllowedDirs(cur, resolved, nil)
-		if len(merged) > maxRunnerAllowDirs {
-			refuse(fmt.Sprintf("a runner can allow at most %d directories", maxRunnerAllowDirs))
+		if slices.Equal(cur, merged) {
+			results = append(results, res)
+			continue
+		}
+		if len(merged) > maxRunnerAllowedDirs {
+			res.Error = fmt.Sprintf("a runner can allow at most %d directories", maxRunnerAllowedDirs)
+			p.logf("Refused live allow %s: %s", op.Dir, res.Error)
+			results = append(results, res)
+			continue
+		}
+		p.setAllowedDirs(merged)
+		if err := p.announceAllowed(ctx); err != nil {
+			p.setAllowedDirs(cur)
+			res.Error = fmt.Sprintf("re-registering runner failed: %v", err)
+			p.logf("Refused live allow %s: %s", op.Dir, res.Error)
+			results = append(results, res)
 			continue
 		}
 		if p.c != nil && p.c.dir != "" {
-			saved, err := applyRunnerAllowState(p.c, resolved, nil)
-			if err != nil {
-				refuse("couldn't save it to this runner's settings, so it would be lost at the next restart: " + err.Error())
-				continue
-			}
-			if saved.unitErr != nil {
-				p.logf("Allowed %s: couldn't update the service configuration (%v)", resolved[0], saved.unitErr)
-			}
-			if !saved.installed {
-				p.logf("Allowed %s until this runner restarts: no installed runner settings to save it to", resolved[0])
+			if _, _, _, err := applyRunnerAllowState(p.c, resolved, nil); err != nil {
+				p.logf("Persist allowed dir %s: %v", resolved[0], err)
 			}
 		}
-		p.setAllowedDirs(merged)
-		changed = true
 		p.logf("Allowed %s (now %d allowed %s)", resolved[0], len(merged), pluralWord(len(merged), "directory", "directories"))
 		results = append(results, res)
 	}
-	if changed {
-		if err := p.reannounce(ctx); err != nil {
-			p.logf("Re-register after live allow failed: %v", err)
-		}
-	}
-	p.allowMu.Unlock()
 	p.mu.Lock()
 	p.allowDone = append(p.allowDone, results...)
 	p.mu.Unlock()

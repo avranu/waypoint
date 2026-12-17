@@ -95,9 +95,9 @@ func changeTargetDir(r *Request) (dir string, outside bool) {
 	return "", false
 }
 
-// runnerAllowCommand formats the copy-pasteable command that adds dir to a
+// RunnerAllowCommand formats the copy-pasteable command that adds dir to a
 // runner's allowed directories without restarting or dropping existing roots.
-func runnerAllowCommand(dir string) string {
+func RunnerAllowCommand(dir string) string {
 	if dir == "" {
 		return "wp runner allow DIR"
 	}
@@ -105,6 +105,26 @@ func runnerAllowCommand(dir string) string {
 		return "wp runner allow " + shQuote(dir)
 	}
 	return "wp runner allow " + dir
+}
+
+// allowRemediation returns the remediation fields for a directory that rn does
+// not allow (excluding temporary runner job worktrees, which must never be
+// added to --allow). Shared by fillRunsIn and fillRunner (WP-904).
+func allowRemediation(rn *Runner, dir string) (allowDir, allowCmd string, runnerID int64, canAllow bool, blocked bool) {
+	if rn == nil || dir == "" {
+		return "", "", 0, false, false
+	}
+	clean, valid := cleanDir(dir)
+	if !valid {
+		return "", "", 0, false, false
+	}
+	if dirAllowed(clean, rn.AllowedDirs) {
+		return "", "", 0, false, false
+	}
+	if _, job := jobWorktreeSubdir(clean, rn.WorkDir); job {
+		return "", "", 0, false, false
+	}
+	return clean, RunnerAllowCommand(clean), rn.ID, canRemoteAllow(rn), true
 }
 
 // canRemoteAllow reports whether a runner's owner can add an allowed directory
@@ -132,7 +152,7 @@ func dirNotAllowedError(dir string, candidates []*Runner) error {
 		}
 	}
 	if len(candidates) == 0 {
-		return invalid("no runner allows %s (run: %s)", dir, runnerAllowCommand(dir))
+		return invalid("no runner allows %s (run: %s)", dir, RunnerAllowCommand(dir))
 	}
 	pick := candidates[0]
 	for _, r := range candidates {
@@ -145,7 +165,7 @@ func dirNotAllowedError(dir string, candidates []*Runner) error {
 	for _, r := range candidates {
 		parts = append(parts, fmt.Sprintf("%s allows %s", r.Name, orNone(r.AllowedDirs)))
 	}
-	return invalid("no runner allows %s (%s). On %s, run: %s", dir, strings.Join(parts, "; "), pick.Name, runnerAllowCommand(dir))
+	return invalid("no runner allows %s (%s). On %s, run: %s", dir, strings.Join(parts, "; "), pick.Name, RunnerAllowCommand(dir))
 }
 
 // jobWorktreeSubdir reports whether the clean absolute, slash-separated dir
@@ -266,15 +286,11 @@ func (s *Service) fillRunsIn(ctx context.Context, actor *Actor, list []*Request)
 				if got != dir {
 					c.RunsIn = got
 				}
-				if rn != nil && got != "" {
-					if clean, ok := cleanDir(got); ok && !dirAllowed(clean, rn.AllowedDirs) {
-						if _, job := jobWorktreeSubdir(clean, rn.WorkDir); !job {
-							c.AllowDir = clean
-							c.AllowCmd = runnerAllowCommand(clean)
-							c.RunnerID = rn.ID
-							c.CanAllow = canRemoteAllow(rn)
-						}
-					}
+				if allowDir, allowCmd, runnerID, canAllow, blocked := allowRemediation(rn, got); blocked {
+					c.AllowDir = allowDir
+					c.AllowCmd = allowCmd
+					c.RunnerID = runnerID
+					c.CanAllow = canAllow
 				}
 			}
 		}

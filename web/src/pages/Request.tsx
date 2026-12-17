@@ -487,17 +487,10 @@ function Change({ r }: { r: WRequest }) {
   )
 }
 
-function hasApplyWorktree(r: WRequest): boolean {
-  return r.files?.[0]?.outside ? !!r.session : !!r.session?.cwd
-}
-
-/** The runner can never apply this: no worktree, or a temporary job one. Offline or not-allowed can be fixed, so they don't count. */
-function runnerBlocked(r: WRequest): boolean {
-  return !hasApplyWorktree(r) || !!r.runner?.job_worktree
-}
-
 function canApplyOnRunner(r: WRequest): boolean {
-  return !runnerBlocked(r) && !!r.runner?.online && r.runner?.allowed !== false
+  const outside = !!r.files?.[0]?.outside
+  const hasWorktree = outside ? !!r.session : !!r.session?.cwd
+  return hasWorktree && !!r.runner?.online && !r.runner?.job_worktree && r.runner?.allowed !== false
 }
 
 function defaultApplyPath(r: WRequest): 'runner' | 'pr' {
@@ -568,7 +561,7 @@ function RunnerAllowBox({
               : `Run this command on ${machine}:`}
         </p>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <code className="min-w-0 flex-1 break-all rounded-md border border-line bg-sunken px-2.5 py-1.5 font-mono text-[12px]">
           {cmd}
         </code>
@@ -611,7 +604,7 @@ function ApplyPath({
   const machine = r.runner?.machine ?? r.session?.machine ?? 'the agent’s machine'
   const online = !!r.runner?.online
   const outside = !!r.files?.[0]?.outside
-  const hasWorktree = hasApplyWorktree(r)
+  const hasWorktree = outside ? !!r.session : !!r.session?.cwd
   const jobWorktree = !!r.runner?.job_worktree
   const notAllowed = r.runner?.allowed === false && !jobWorktree
   const canPR = !!r.project && !outside
@@ -628,8 +621,10 @@ function ApplyPath({
           : 'This request has no worktree.'
         : jobWorktree
           ? outside
-            ? 'Filed from a temporary runner job worktree, which is removed when the job ends, so these files can’t be written back.'
-            : 'Filed from a temporary runner job worktree, which is removed when the job ends. Open a pull request instead.'
+            ? 'Targets a temporary runner job worktree, which is removed when the job ends and can’t be applied.'
+            : canPR
+              ? 'Filed from a temporary runner job worktree, which is removed when the job ends. Open a pull request instead.'
+              : 'Filed from a temporary runner job worktree, which is removed when the job ends and can’t be applied without a project.'
           : !online
             ? `No runner online on ${machine}; connect one or open a PR instead.`
             : notAllowed
@@ -1217,9 +1212,7 @@ function Actions({ r }: { r: WRequest }) {
   const picked = pickedRule(rule, ownRule)
   const n = note.trim() || undefined
   const pending = (d: string) => decide.isPending && decide.variables?.decision === d
-  // Offline or not-allowed runners stay selectable: the page says why and an
-  // approve that fails shows the reason. Only what can never work is blocked.
-  const applyDisabled = (path === 'runner' && runnerBlocked(r)) || (path === 'pr' && !prOK)
+  const applyDisabled = (path === 'runner' && !runnerOK) || (path === 'pr' && !prOK)
   if (r.kind === 'question') return null
   return (
     <div className="mt-6 space-y-3">

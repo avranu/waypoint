@@ -18,8 +18,14 @@ type RunnerAllowOp struct {
 
 // RunnerAllowResult reports the outcome of a RunnerAllowOp back to the server.
 type RunnerAllowResult struct {
-	ID    int64  `json:"id"`
-	Error string `json:"error,omitempty"`
+	ID       int64  `json:"id"`
+	Resolved string `json:"resolved,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+type allowOpOutcome struct {
+	errMsg   string
+	resolved string
 }
 
 type pendingAllowOp struct {
@@ -28,7 +34,7 @@ type pendingAllowOp struct {
 	dir      string
 	sent     bool
 	settled  bool
-	done     chan string
+	done     chan allowOpOutcome
 }
 
 // runnerAllowWait is how long AllowRunnerDir waits for the runner to confirm
@@ -73,13 +79,16 @@ func (s *Service) AllowRunnerDir(ctx context.Context, actor *Actor, runnerID int
 		return r, nil
 	}
 	if !r.Online {
-		return nil, invalid("%s is offline; on %s, run: %s", r.Name, r.Name, runnerAllowCommand(dir))
+		return nil, invalid("%s is offline; on %s, run: %s", r.Name, r.Name, RunnerAllowCommand(dir))
 	}
 	if len(r.AllowedDirs) == 0 {
-		return nil, invalid("%s has no --allow directories yet, so the first one must be added on %s itself: %s", r.Name, r.Name, runnerAllowCommand(dir))
+		return nil, invalid("%s has no --allow directories yet, so the first one must be added on %s itself: %s", r.Name, r.Name, RunnerAllowCommand(dir))
+	}
+	if len(r.AllowedDirs) >= 50 {
+		return nil, invalid("%s already allows the maximum of 50 directories; remove one on %s with wp runner disallow DIR first", r.Name, r.Name)
 	}
 	if !slices.Contains(r.Features, FeatureLiveAllow) {
-		return nil, invalid("%s is running an older wp that doesn't support live allow yet; on %s, run: %s", r.Name, r.Name, runnerAllowCommand(dir))
+		return nil, invalid("%s is running an older wp that doesn't support live allow yet; on %s, run: %s", r.Name, r.Name, RunnerAllowCommand(dir))
 	}
 	op := s.enqueueAllowOp(r.ID, dir)
 	defer s.removeAllowOp(op)
@@ -88,45 +97,38 @@ func (s *Service) AllowRunnerDir(ctx context.Context, actor *Actor, runnerID int
 	timer := time.NewTimer(runnerAllowWait)
 	defer timer.Stop()
 	select {
-	case errMsg := <-op.done:
-		if errMsg != "" {
-			s.auditAllow(ctx, actor, r, "tried to allow "+dir+" on "+r.Name+", which refused: "+errMsg)
-			return nil, invalid("%s couldn't allow %s: %s", r.Name, dir, errMsg)
+	case out := <-op.done:
+		if out.errMsg != "" {
+			return nil, invalid("%s couldn't allow %s: %s", r.Name, dir, out.errMsg)
 		}
-		got, err := s.runnerByID(ctx, s.db.R, r.ID)
+		updated, err := s.runnerByID(ctx, s.db.R, r.ID)
 		if err != nil {
 			return nil, err
 		}
-		if !dirAllowed(dir, got.AllowedDirs) {
-			// The runner resolves symlinks and reports the real path.
-			s.auditAllow(ctx, actor, r, "allowed "+dir+" on "+r.Name+", which it recorded as a different path")
-			return nil, invalid("%s added %s, but %s isn't inside it (a symlink?); allow the real path on %s: %s", r.Name, strings.Join(got.AllowedDirs, ", "), dir, r.Name, runnerAllowCommand(dir))
+		if !dirAllowed(dir, updated.AllowedDirs) {
+			if out.resolved != "" && out.resolved != dir {
+				return nil, invalid("%s is a symlink to %s on %s; %s is now allowed, but requests must target the real path %s", dir, out.resolved, r.Name, out.resolved, out.resolved)
+			}
+			return nil, invalid("%s resolved %s to a different symlink target; allow and target its real path instead", r.Name, dir)
 		}
-		s.auditAllow(ctx, actor, r, "allowed "+dir+" on "+r.Name)
-		return got, nil
+		if err := s.write(ctx, actor, func(t *tx) error {
+			t.audit(AuditEntry{
+				Action:     "runner.allow",
+				Category:   AuditControl,
+				TargetType: "runner",
+				TargetID:   r.ID,
+				Target:     r.Name,
+				Detail:     "allowed " + dir + " on " + r.Name,
+			})
+			return nil
+		}); err != nil {
+			s.log.WarnContext(ctx, "audit runner.allow failed", "runner", r.ID, "dir", dir, "err", err)
+		}
+		return updated, nil
 	case <-timer.C:
-		s.auditAllow(ctx, actor, r, "asked "+r.Name+" to allow "+dir+"; it didn't confirm in time")
-		return nil, invalid("%s didn't confirm allowing %s in time; on %s, run: %s", r.Name, dir, r.Name, runnerAllowCommand(dir))
+		return nil, invalid("%s didn't confirm allowing %s in time; on %s, run: %s", r.Name, dir, r.Name, RunnerAllowCommand(dir))
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	}
-}
-
-// auditAllow records how an owner's live allow went, after the runner
-// answered, so the history shows what happened and not only what was asked.
-func (s *Service) auditAllow(ctx context.Context, actor *Actor, r *Runner, detail string) {
-	if err := s.write(ctx, actor, func(t *tx) error {
-		t.audit(AuditEntry{
-			Action:     "runner.allow",
-			Category:   AuditControl,
-			TargetType: "runner",
-			TargetID:   r.ID,
-			Target:     r.Name,
-			Detail:     detail,
-		})
-		return nil
-	}); err != nil {
-		s.log.WarnContext(ctx, "audit of a runner allow failed", "runner", r.ID, "err", err)
 	}
 }
 
@@ -138,7 +140,7 @@ func (s *Service) enqueueAllowOp(runnerID int64, dir string) *pendingAllowOp {
 		id:       s.runners.nextAllowOp,
 		runnerID: runnerID,
 		dir:      dir,
-		done:     make(chan string, 1),
+		done:     make(chan allowOpOutcome, 1),
 	}
 	if s.runners.allowOps == nil {
 		s.runners.allowOps = map[int64][]*pendingAllowOp{}
@@ -193,7 +195,7 @@ func (s *Service) finishAllowOps(runnerID int64, results []RunnerAllowResult) {
 			continue
 		}
 		op.settled = true
-		op.done <- strings.TrimSpace(res.Error)
+		op.done <- allowOpOutcome{errMsg: strings.TrimSpace(res.Error), resolved: strings.TrimSpace(res.Resolved)}
 	}
 }
 
@@ -206,7 +208,7 @@ func (s *Service) settleAllowOpsOnRegister(runnerID int64, allowedDirs []string)
 		}
 		if dirAllowed(op.dir, allowedDirs) {
 			op.settled = true
-			op.done <- ""
+			op.done <- allowOpOutcome{}
 		}
 	}
 }
@@ -219,6 +221,6 @@ func (s *Service) cancelAllowOps(runnerID int64, reason string) {
 			continue
 		}
 		op.settled = true
-		op.done <- reason
+		op.done <- allowOpOutcome{errMsg: reason}
 	}
 }

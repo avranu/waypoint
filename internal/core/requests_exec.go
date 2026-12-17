@@ -144,8 +144,14 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 	if auto {
 		path = "pr"
 		canRun := cwd != "" && !isWT && runnerOnline(ctx, s, actor.ID(), machine)
-		if canRun && rn != nil && !dirAllowed(cwd, rn.AllowedDirs) && canPR {
-			canRun = false
+		if canRun && rn != nil && canPR {
+			checkDir := cwd
+			if cleanCwd != "" {
+				checkDir = cleanCwd
+			}
+			if !dirAllowed(checkDir, rn.AllowedDirs) {
+				canRun = false
+			}
 		}
 		if canRun {
 			path = "runner"

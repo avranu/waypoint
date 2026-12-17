@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // parseAllowed turns --allow values into absolute, symlink-resolved
@@ -68,7 +70,10 @@ func resolveDir(dir string, allowed []string) (string, error) {
 		}
 	}
 	if len(allowed) == 0 {
-		return "", fmt.Errorf("this runner allows no directories; run: wp runner allow %s", shellQuoteArg(dir))
+		if isRunnerWorkPath(filepath.Clean(dir), "") {
+			return "", fmt.Errorf("%s is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
+		}
+		return "", fmt.Errorf("this runner allows no directories; run: %s", core.RunnerAllowCommand(dir))
 	}
 	real, err := filepath.EvalSymlinks(filepath.Clean(dir))
 	if err != nil {
@@ -82,7 +87,10 @@ func resolveDir(dir string, allowed []string) (string, error) {
 			return real, nil
 		}
 	}
-	return "", fmt.Errorf("%s is outside the directories this runner allows; run: wp runner allow %s", dir, shellQuoteArg(dir))
+	if isRunnerWorkPath(real, "") {
+		return "", fmt.Errorf("%s is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
+	}
+	return "", fmt.Errorf("%s is outside the directories this runner allows (currently allows %s); run: %s", dir, strings.Join(allowed, ", "), core.RunnerAllowCommand(dir))
 }
 
 // withinDir resolves rel (a path from a job, slash separated) under root and

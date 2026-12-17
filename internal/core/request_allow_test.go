@@ -14,7 +14,7 @@ import (
 // state, and automatically opens a pull request instead of failing on --allow.
 func TestChangeFromRunnerJobWorktreeDefaultsToPRAndRefusesRunner(t *testing.T) {
 	r := newReqEnv(t)
-	rn := r.env.runner(r.ana, "chiron", func(reg *RunnerRegistration) {
+	rn := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
 		reg.AllowedDirs = []string{"/projects"}
 		reg.WorkDir = "/home/claude/.cache/waypoint/runner/work"
 		reg.Features = []string{FeatureLiveAllow}
@@ -22,7 +22,7 @@ func TestChangeFromRunnerJobWorktreeDefaultsToPRAndRefusesRunner(t *testing.T) {
 	base := "jobs:\n  lint:\n    runs-on: ubuntu\n"
 	r.forgejo(map[string]string{"ci.yml": udiff.GitBlobSHA(base)})
 
-	ag := r.jobAgent("chiron", "/home/claude/.cache/waypoint/runner/work/job22121-4112851049", "acme/app")
+	ag := r.jobAgent("runner1", "/home/claude/.cache/waypoint/runner/work/job22121-4112851049", "acme/app")
 	q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{
 		Kind:    RequestChange,
 		Title:   "Bound golangci-lint memory",
@@ -68,6 +68,26 @@ func TestChangeFromRunnerJobWorktreeDefaultsToPRAndRefusesRunner(t *testing.T) {
 	if w := r.poll(r.ana, rn, RunnerPoll{}); w.Job != nil {
 		t.Fatalf("queued a runner job for a job-worktree change: %+v", w.Job)
 	}
+
+	// Outside-file change targeting a job worktree is refused explicitly and on auto apply (4897.18).
+	outWT, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{
+		Kind:  RequestChange,
+		Title: "Edit file in job worktree",
+		Files: []RequestFileInput{{Path: "/home/claude/.cache/waypoint/runner/work/job22121-4112851049/notes.txt", Outside: true, Content: "x\n"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, outWT.Ref, RequestDecision{Decision: "approve", ApplyPath: "runner"}); !IsInvalid(err) || !strings.Contains(err.Error(), "targets temporary runner job worktree") {
+		t.Fatalf("outside job worktree explicit runner apply: %v", err)
+	}
+	autoOutWT, err := r.s.DecideRequest(r.ctx, r.ana, outWT.Ref, RequestDecision{Decision: "approve"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if autoOutWT.State != RequestFailed || !strings.Contains(autoOutWT.Error, "targets temporary runner job worktree") {
+		t.Fatalf("outside job worktree auto apply: state=%s err=%q", autoOutWT.State, autoOutWT.Error)
+	}
 }
 
 // WP-904: when a real directory isn't allowed by the runner, GetRequest and
@@ -75,13 +95,13 @@ func TestChangeFromRunnerJobWorktreeDefaultsToPRAndRefusesRunner(t *testing.T) {
 // wp runner allow command; auto-approval of a repo change falls back to PR.
 func TestDisallowedDirReportsExactFixCommandAndFallsBackToPR(t *testing.T) {
 	r := newReqEnv(t)
-	rn := r.env.runner(r.ana, "chiron", func(reg *RunnerRegistration) {
+	rn := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
 		reg.AllowedDirs = []string{"/projects"}
 		reg.Features = []string{FeatureLiveAllow}
 	})
 	ag := agentActor(r.ana, "anthropic/claude-code")
-	res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("chiron", "sess-other", "SessionStart", func(h *HookEvent) {
-		h.Cwd, h.Repo, h.Branch = "/srv/homelab/router", "Jess/router", "main"
+	res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("runner1", "sess-other", "SessionStart", func(h *HookEvent) {
+		h.Cwd, h.Repo, h.Branch = "/srv/acme/router", "acme/router", "main"
 	})})
 	if err != nil {
 		t.Fatal(err)
@@ -102,15 +122,15 @@ func TestDisallowedDirReportsExactFixCommandAndFallsBackToPR(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gotCmd.Cells) != 1 || gotCmd.Cells[0].AllowDir != "/srv/homelab/router" ||
-		gotCmd.Cells[0].AllowCmd != "wp runner allow /srv/homelab/router" ||
+	if len(gotCmd.Cells) != 1 || gotCmd.Cells[0].AllowDir != "/srv/acme/router" ||
+		gotCmd.Cells[0].AllowCmd != "wp runner allow /srv/acme/router" ||
 		gotCmd.Cells[0].RunnerID != rn.ID || !gotCmd.Cells[0].CanAllow {
 		t.Fatalf("command cell allow info: %+v", gotCmd.Cells[0])
 	}
 	if _, err := r.s.RunCell(r.ctx, r.ana, cmdReq.Ref, 1, ""); !IsInvalid(err) ||
-		!strings.Contains(err.Error(), "no runner allows /srv/homelab/router") ||
-		!strings.Contains(err.Error(), "chiron allows /projects") ||
-		!strings.Contains(err.Error(), "On chiron, run: wp runner allow /srv/homelab/router") {
+		!strings.Contains(err.Error(), "no runner allows /srv/acme/router") ||
+		!strings.Contains(err.Error(), "runner1 allows /projects") ||
+		!strings.Contains(err.Error(), "On runner1, run: wp runner allow /srv/acme/router") {
 		t.Fatalf("RunCell error = %v", err)
 	}
 
@@ -118,7 +138,7 @@ func TestDisallowedDirReportsExactFixCommandAndFallsBackToPR(t *testing.T) {
 	outReq, _, err := r.s.CreateRequest(r.ctx, &agSess, RequestInput{
 		Kind:  RequestChange,
 		Title: "Update router config",
-		Files: []RequestFileInput{{Path: "/srv/homelab/router/config.yaml", Outside: true, Content: "ok: true\n"}},
+		Files: []RequestFileInput{{Path: "/srv/acme/router/config.yaml", Outside: true, Content: "ok: true\n"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -128,14 +148,14 @@ func TestDisallowedDirReportsExactFixCommandAndFallsBackToPR(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gotOut.Runner == nil || gotOut.Runner.Allowed == nil || *gotOut.Runner.Allowed || gotOut.Runner.JobWorktree ||
-		gotOut.Runner.AllowCmd != "wp runner allow /srv/homelab/router" || !gotOut.Runner.CanAllow || gotOut.Runner.ID != rn.ID {
+		gotOut.Runner.AllowCmd != "wp runner allow /srv/acme/router" || !gotOut.Runner.CanAllow || gotOut.Runner.ID != rn.ID {
 		t.Fatalf("outside change runner info: %+v", gotOut.Runner)
 	}
 	decOut, err := r.s.DecideRequest(r.ctx, r.ana, outReq.Ref, RequestDecision{Decision: "approve", ApplyPath: "runner"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decOut.State != RequestFailed || !strings.Contains(decOut.Error, "On chiron, run: wp runner allow /srv/homelab/router") {
+	if decOut.State != RequestFailed || !strings.Contains(decOut.Error, "On runner1, run: wp runner allow /srv/acme/router") {
 		t.Fatalf("failed outside change: state=%s err=%q", decOut.State, decOut.Error)
 	}
 
@@ -152,6 +172,55 @@ func TestDisallowedDirReportsExactFixCommandAndFallsBackToPR(t *testing.T) {
 	if gotSpace.Cells[0].AllowCmd != "wp runner allow '/srv/my app/dir'" {
 		t.Fatalf("quoted allow_cmd = %q", gotSpace.Cells[0].AllowCmd)
 	}
+
+	// 4. Auto-approval of a repo change in a disallowed real directory falls back to PR (4897.19).
+	base := "hello\n"
+	r.forgejo(map[string]string{"README.md": udiff.GitBlobSHA(base)})
+	repoChg, _, err := r.s.CreateRequest(r.ctx, &agSess, RequestInput{
+		Kind:    RequestChange,
+		Project: r.p.Key,
+		Title:   "Update README from disallowed checkout",
+		Files:   []RequestFileInput{{Path: "README.md", BaseSHA: udiff.GitBlobSHA(base), Base: base, Content: "hello world\n"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := r.s.DecideRequest(r.ctx, r.ana, repoChg.Ref, RequestDecision{Decision: "approve"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.State != RequestApplied || applied.ApplyPath != "pr" || applied.Result.PRURL == "" {
+		t.Fatalf("disallowed real dir auto fallback: state=%s path=%q result=%+v err=%q", applied.State, applied.ApplyPath, applied.Result, applied.Error)
+	}
+
+	// 5. Windows backslash session cwd matches forward-slash AllowedDirs (4897.8).
+	r.env.runner(r.ana, "winbox", func(reg *RunnerRegistration) {
+		reg.AllowedDirs = []string{"C:/projects"}
+		reg.Features = []string{FeatureLiveAllow}
+	})
+	winRes, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("winbox", "sess-win", "SessionStart", func(h *HookEvent) {
+		h.Cwd, h.Repo, h.Branch = `C:\projects\app`, "acme/app", "main"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winAg := *ag
+	winAg.Session = winRes.Session
+	winChg, _, err := r.s.CreateRequest(r.ctx, &winAg, RequestInput{
+		Kind:  RequestChange,
+		Title: "Windows change",
+		Files: []RequestFileInput{{Path: "README.md", BaseSHA: udiff.GitBlobSHA(base), Base: base, Content: "win\n"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotWin, err := r.s.GetRequest(r.ctx, r.ana, winChg.Ref, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotWin.Runner == nil || gotWin.Runner.Allowed == nil || !*gotWin.Runner.Allowed || gotWin.Runner.AllowCmd != "" {
+		t.Fatalf("Windows backslash cwd should be allowed: %+v", gotWin.Runner)
+	}
 }
 
 // WP-904: AllowRunnerDir enforces direct owner-only human access, refuses
@@ -163,7 +232,7 @@ func TestAllowRunnerDirSecurityAndLiveDelivery(t *testing.T) {
 	t.Cleanup(func() { runnerAllowWait = oldWait })
 
 	r := newReqEnv(t)
-	rn := r.env.runner(r.ana, "chiron", func(reg *RunnerRegistration) {
+	rn := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
 		reg.AllowedDirs = []string{"/projects"}
 		reg.WorkDir = "/var/cache/wp/work"
 		reg.Features = []string{FeatureLiveAllow}
@@ -206,31 +275,35 @@ func TestAllowRunnerDirSecurityAndLiveDelivery(t *testing.T) {
 			done <- err
 			return
 		}
-		if len(w.Allow) != 1 || w.Allow[0].Dir != "/srv/homelab" {
+		if len(w.Allow) != 1 || w.Allow[0].Dir != "/srv/acme" {
 			done <- invalid("unexpected poll allow ops: %+v", w.Allow)
 			return
 		}
 		_, err = r.s.RegisterRunner(r.ctx, r.ana, RunnerRegistration{
 			Name:        rn.Name,
-			AllowedDirs: []string{"/projects", "/srv/homelab"},
+			AllowedDirs: []string{"/projects", "/srv/acme"},
 			WorkDir:     rn.WorkDir,
 			Features:    []string{FeatureLiveAllow},
 		})
 		done <- err
 	}()
 	time.Sleep(25 * time.Millisecond)
-	updated, err := r.s.AllowRunnerDir(r.ctx, r.ana, rn.ID, "/srv/homelab")
+	updated, err := r.s.AllowRunnerDir(r.ctx, r.ana, rn.ID, "/srv/acme")
 	if err != nil {
 		t.Fatalf("AllowRunnerDir: %v", err)
 	}
 	if pollErr := <-done; pollErr != nil {
 		t.Fatalf("runner poll/register: %v", pollErr)
 	}
-	if !dirAllowed("/srv/homelab", updated.AllowedDirs) {
+	if !dirAllowed("/srv/acme", updated.AllowedDirs) {
 		t.Fatalf("updated runner dirs: %+v", updated.AllowedDirs)
 	}
 
-	// Error path: runner rejects a nonexistent dir via AllowDone.
+	// Error path: runner rejects a nonexistent dir via AllowDone; no audit row is written (4897.11).
+	var auditsBefore int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'runner.allow'`).Scan(&auditsBefore); err != nil {
+		t.Fatal(err)
+	}
 	errDone := make(chan error, 1)
 	go func() {
 		wait := 1.5
@@ -253,5 +326,47 @@ func TestAllowRunnerDirSecurityAndLiveDelivery(t *testing.T) {
 	}
 	if pollErr := <-errDone; pollErr != nil {
 		t.Fatalf("runner error poll: %v", pollErr)
+	}
+	var auditsAfter int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'runner.allow'`).Scan(&auditsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if auditsAfter != auditsBefore {
+		t.Fatalf("failed AllowRunnerDir wrote an audit row: before=%d after=%d", auditsBefore, auditsAfter)
+	}
+
+	// Symlink mismatch: runner registers resolved target /data/projects instead of /home/me/projects (4897.9).
+	symDone := make(chan error, 1)
+	go func() {
+		wait := 1.5
+		w, err := r.s.RunnerPoll(r.ctx, r.ana, RunnerPoll{Runner: rn.ID, Wait: &wait})
+		if err != nil || len(w.Allow) != 1 {
+			symDone <- invalid("expected allow op, got %+v (%v)", w, err)
+			return
+		}
+		_, err = r.s.RegisterRunner(r.ctx, r.ana, RunnerRegistration{
+			Name:        rn.Name,
+			AllowedDirs: []string{"/projects", "/srv/acme", "/data/projects"},
+			WorkDir:     rn.WorkDir,
+			Features:    []string{FeatureLiveAllow},
+		})
+		if err != nil {
+			symDone <- err
+			return
+		}
+		zero := 0.0
+		_, err = r.s.RunnerPoll(context.Background(), r.ana, RunnerPoll{
+			Runner:    rn.ID,
+			Wait:      &zero,
+			AllowDone: []RunnerAllowResult{{ID: w.Allow[0].ID}},
+		})
+		symDone <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if _, err := r.s.AllowRunnerDir(r.ctx, r.ana, rn.ID, "/home/me/projects"); !IsInvalid(err) || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink mismatch should return error instead of silent success: %v", err)
+	}
+	if pollErr := <-symDone; pollErr != nil {
+		t.Fatalf("runner symlink poll: %v", pollErr)
 	}
 }

@@ -530,7 +530,7 @@ func TestAllowRunnerDirAPI(t *testing.T) {
 	agent := &client{t: t, base: ts.URL, http: http.DefaultClient, token: agentTok}
 
 	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{
-		Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "v1",
+		Name: "runner1", Hostname: "runner1", OS: "linux", Arch: "amd64", Version: "v1",
 		AllowedDirs: []string{"/projects"},
 		Features:    []string{core.FeatureLiveAllow},
 	})
@@ -538,10 +538,10 @@ func TestAllowRunnerDirAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code, b := agent.do("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/homelab"}); code != http.StatusForbidden {
+	if code, b := agent.do("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/acme"}); code != http.StatusForbidden {
 		t.Fatalf("agent allow: %d %s", code, b)
 	}
-	if code, b := bc.do("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/homelab"}); code != http.StatusNotFound {
+	if code, b := bc.do("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/acme"}); code != http.StatusNotFound {
 		t.Fatalf("other user allow: %d %s", code, b)
 	}
 
@@ -550,13 +550,13 @@ func TestAllowRunnerDirAPI(t *testing.T) {
 		var work struct {
 			Allow []core.RunnerAllowOp `json:"allow"`
 		}
-		if code := rc.json("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 2.0}, &work); code != 200 || len(work.Allow) != 1 || work.Allow[0].Dir != "/srv/homelab" {
+		if code := rc.json("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 2.0}, &work); code != 200 || len(work.Allow) != 1 || work.Allow[0].Dir != "/srv/acme" {
 			done <- context.DeadlineExceeded
 			return
 		}
 		if code, _ := rc.do("POST", "/api/v1/runner/register", map[string]any{
-			"name": "chiron", "hostname": "chiron", "os": "linux", "arch": "amd64", "version": "v1",
-			"allowed_dirs": []string{"/projects", "/srv/homelab"},
+			"name": "runner1", "hostname": "runner1", "os": "linux", "arch": "amd64", "version": "v1",
+			"allowed_dirs": []string{"/projects", "/srv/acme"},
 			"features":     []string{core.FeatureLiveAllow},
 		}); code != 200 {
 			done <- context.Canceled
@@ -569,13 +569,13 @@ func TestAllowRunnerDirAPI(t *testing.T) {
 	var updated struct {
 		AllowedDirs []string `json:"allowed_dirs"`
 	}
-	if code := rc.json("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/homelab"}, &updated); code != 200 {
+	if code := rc.json("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/acme"}, &updated); code != 200 {
 		t.Fatalf("allow endpoint returned %d", code)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("runner poll/register goroutine: %v", err)
 	}
-	if len(updated.AllowedDirs) != 2 || updated.AllowedDirs[1] != "/srv/homelab" {
+	if len(updated.AllowedDirs) != 2 || updated.AllowedDirs[1] != "/srv/acme" {
 		t.Fatalf("updated allowed_dirs = %v", updated.AllowedDirs)
 	}
 }

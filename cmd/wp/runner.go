@@ -83,7 +83,7 @@ to run it from inside a Waypoint runner job.`,
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
 		{name: "allow", args: "DIR [DIR...]", summary: "add allowed directories to this runner without restarting or dropping existing roots",
-			examples: []string{"wp runner allow ~/projects/homelab", "wp runner allow /srv/a /srv/b"}, run: cmdRunnerAllow},
+			examples: []string{"wp runner allow ~/projects/acme", "wp runner allow /srv/a /srv/b"}, run: cmdRunnerAllow},
 		{name: "disallow", args: "DIR [DIR...]", summary: "remove allowed directories from this runner without restarting",
 			examples: []string{"wp runner disallow ~/projects/old"}, run: cmdRunnerDisallow},
 		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",
@@ -169,17 +169,14 @@ func cmdRunner(c *cli, args []string) error {
 	stop()
 	var re *restartError
 	if errors.As(err, &re) {
-		return restartSelf(re.exe, restartArgs(os.Args[1:], re.allowed))
+		return restartSelf(re.exe)
 	}
 	return err
 }
 
 // restartError ends the runner so it starts again on the wp at exe, which
 // it just updated.
-type restartError struct {
-	exe     string
-	allowed []string // the directories the runner allows now
-}
+type restartError struct{ exe string }
 
 func (e *restartError) Error() string { return "restart on the updated wp at " + e.exe }
 
@@ -213,20 +210,29 @@ func runRunner(ctx context.Context, c *cli, o runnerOpts) error {
 	if o.Name == "" {
 		return c.usage("no host name found; give the runner a --name")
 	}
+	cliAllowed := slices.Clone(allowed)
+	if c.dir != "" {
+		if st := readRunnerState(c); st != nil {
+			allowed = effectiveAllowedFromState(cliAllowed, o.Name, st, func(format string, a ...any) {
+				fmt.Fprintf(c.err, "warning: "+format+"\n", a...)
+			})
+		}
+	}
 	reportCtx, reportStop := context.WithCancel(context.Background())
 	defer reportStop()
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	defer stopCancel()
-	p := &runnerProc{c: c, opts: o, allowed: allowed, host: host, jobs: map[int64]*activeJob{}, freed: make(chan struct{}, 1), reportCtx: reportCtx, stopCtx: stopCtx, stopCancel: stopCancel}
+	p := &runnerProc{c: c, opts: o, allowed: allowed, cliAllowed: cliAllowed, host: host, jobs: map[int64]*activeJob{}, freed: make(chan struct{}, 1), reportCtx: reportCtx, stopCtx: stopCtx, stopCancel: stopCancel}
 	return p.run(ctx, reportStop)
 }
 
 type runnerProc struct {
-	c       *cli
-	opts    runnerOpts
-	allowed []string
-	host    string
-	id      int64
+	c          *cli
+	opts       runnerOpts
+	allowed    []string
+	cliAllowed []string
+	host       string
+	id         int64
 
 	serverVersion  string
 	updateTriedFor string
@@ -289,13 +295,8 @@ type runnerProc struct {
 	ocLogs        bool
 	logMu         sync.Mutex
 	sb            sandboxState
+	allowOpMu     sync.Mutex
 	allowDone     []core.RunnerAllowResult
-	// allowMu serializes changes to the allowed directories (live allow, saved
-	// changes) so each sees the last one's result. allowSeen is the saved list
-	// last looked at; allowReadErr the last error reading it, logged once.
-	allowMu      sync.Mutex
-	allowSeen    []string
-	allowReadErr string
 }
 
 type activeJob struct {
@@ -465,34 +466,28 @@ func (r *notFoundRun) hit(limit int) bool {
 
 func (r *notFoundRun) reset() { r.n = 0 }
 
-// register tells the server what this machine is, retrying while it can't
-// be reached.
-func (p *runnerProc) register(ctx context.Context) error {
-	id, ver, err := p.registerCall(ctx)
-	if err != nil {
-		return err
-	}
-	p.id, p.serverVersion = id, ver
-	return nil
-}
-
-// reannounce tells the server about changed allowed directories while the
-// loop runs. It leaves the runner's id and server version to the loop, which
-// reads them without a lock.
-func (p *runnerProc) reannounce(ctx context.Context) error {
-	_, _, err := p.registerCall(ctx)
-	return err
-}
-
-func (p *runnerProc) registerCall(ctx context.Context) (int64, string, error) {
-	if p.clis == nil {
-		p.setCLIs(detectCLIsFn(ctx))
-	}
-	body := map[string]any{
+func (p *runnerProc) registerBody() map[string]any {
+	return map[string]any{
 		"name": p.opts.Name, "hostname": p.host, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version,
 		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowedDirs()), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
 		"features": runnerFeatureList(),
 	}
+}
+
+// announceAllowed re-sends the runner's registration payload (with updated
+// allowed_dirs) without touching p.id or p.serverVersion, which belong to the
+// main poll goroutine (WP-904).
+func (p *runnerProc) announceAllowed(ctx context.Context) error {
+	return p.c.callInto(ctx, "POST", "/api/v1/runner/register", p.registerBody(), nil)
+}
+
+// register tells the server what this machine is, retrying while it can't
+// be reached.
+func (p *runnerProc) register(ctx context.Context) error {
+	if p.clis == nil {
+		p.setCLIs(detectCLIsFn(ctx))
+	}
+	body := p.registerBody()
 	delay := registerRetryDelay
 	var generic404s notFoundRun
 	for {
@@ -502,22 +497,23 @@ func (p *runnerProc) registerCall(ctx context.Context) (int64, string, error) {
 		}
 		err := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r)
 		if err == nil {
-			return r.ID, r.ServerVersion, nil
+			p.id, p.serverVersion = r.ID, r.ServerVersion
+			return nil
 		}
 		if ctx.Err() != nil {
-			return 0, "", ctx.Err()
+			return ctx.Err()
 		}
 		if fatal(err) {
-			return 0, "", err
+			return err
 		}
 		if !isNotFound(err) {
 			generic404s.reset()
 		} else if generic404s.hit(registerNotFoundLimit) {
-			return 0, "", err
+			return err
 		}
 		p.logf("Can't register with %s (%v); trying again in %s", p.c.server(), err, delay)
 		if !sleepCtx(ctx, delay) {
-			return 0, "", ctx.Err()
+			return ctx.Err()
 		}
 		delay = min(delay*2, time.Minute)
 	}
@@ -641,13 +637,11 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	var a pollAnswer
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
 	if err != nil && sentAllowDone && isBadRequest(err) {
-		// The server can't take the results: keep them, not drop them.
 		delete(body, "allow_done")
-		allowDoneFailed()
-		sentAllowDone = false
 		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
 			p.noAllowDone = true
 			p.noAllowDoneVer = p.serverVersion
+			sentAllowDone = false
 			err = nil
 		} else {
 			err = retryErr
@@ -730,7 +724,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	}
 	allowedNow := p.allowedDirs()
 	p.logf("Runner %q is connected to %s (%d allowed %s, up to %d job%s at once)", p.opts.Name, p.c.server(), len(allowedNow), pluralWord(len(allowedNow), "directory", "directories"), p.opts.MaxJobs, pluralS(p.opts.MaxJobs))
-	go p.watchAllowState(ctx)
+	go p.watchAllowedState(ctx)
 	for _, cl := range p.snapshotCLIs() {
 		state := "sign-in unknown"
 		if cl.SignedIn != nil {
@@ -765,7 +759,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	var err error
 	for ctx.Err() == nil {
 		if exe := p.updateStep(ctx); exe != "" {
-			err = &restartError{exe: exe, allowed: p.allowedDirs()}
+			err = &restartError{exe: exe}
 			break
 		}
 		lanes, free := p.lanesNow()
