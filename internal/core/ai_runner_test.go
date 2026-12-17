@@ -343,12 +343,17 @@ func TestChainEntriesWithACLIAreChecked(t *testing.T) {
 	}
 	if err := save(map[string]any{
 		"second_models": []any{map[string]any{"cli": "claude"}},
-		"verify_models": []any{map[string]any{"cli": "opencode", "model": "opencode/big-pickle"}}}); err != nil {
+		"verify_models": []any{map[string]any{"cli": "opencode", "model": "openllms/free"}}}); err != nil {
 		t.Errorf("a review rule refused coding agents: %v", err)
 	}
 	for _, cli := range []string{"emacs", "codex", "cursor"} {
 		if err := save(map[string]any{"third_models": []any{map[string]any{"cli": cli}}}); err == nil {
 			t.Errorf("%s was accepted", cli)
+		}
+	}
+	for _, zen := range []string{"opencode/big-pickle", "big-pickle"} {
+		if err := save(map[string]any{"third_models": []any{map[string]any{"cli": "opencode", "model": zen}}}); err == nil || !strings.Contains(err.Error(), "OpenCode Zen") {
+			t.Errorf("third_models took %s straight from OpenCode Zen: %v", zen, err)
 		}
 	}
 	got, _ := pe.s.ListAutomations(pe.ctx, pe.admin, pe.p.Key)
