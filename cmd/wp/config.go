@@ -158,6 +158,14 @@ type State struct {
 	// repo slug ("owner/repo"). Never writable from the server or agent shells
 	// (WP-2075, C2).
 	PreTaskTrust map[string]*preTaskRepoTrust `json:"pre_task_trust,omitempty"`
+	// Active and recent progressive-disclosure verification loops (/ralph, /do,
+	// wp loop), keyed by session ID (or "cwd:<checkout>" when started from CLI
+	// outside a known session) (WP-2537).
+	Loops map[string]*sessionLoop `json:"loops,omitempty"`
+	// Antigravity skills synced by wp kit sync, keyed by skill name, so sync
+	// updates or prunes only Waypoint-managed skills without touching
+	// user-authored skills in ~/.gemini/config/skills (WP-2537).
+	AntigravityKitSkills map[string]*antigravityKitSkill `json:"antigravity_kit_skills,omitempty"`
 }
 
 // preTaskRepoTrust records a user's explicit local consent on this machine for

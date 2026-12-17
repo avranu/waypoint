@@ -360,6 +360,9 @@ func (c *cli) endTurnAfterShip(key, text string) bool {
 		return false
 	}
 	session := c.thisSession()
+	if c.activeLoopHasUnmetGates(session, cwdCheckout()) {
+		return false
+	}
 	if session == "" || c.server() == "" || c.token() == "" {
 		if !c.asJSON {
 			_, _ = fmt.Fprintln(c.err, "Notice: --summary can't end the turn here (no Claude Code session with Waypoint's hooks), so it is kept for the task's next wp ship; reply as usual.")
@@ -530,6 +533,9 @@ func (c *cli) shipStop(in hookEventInput, bg string) (stop []byte, context strin
 	}
 	end := c.takeShipEnd(in.SessionID, bg)
 	if end == nil {
+		return nil, ""
+	}
+	if c.activeLoopHasUnmetGates(in.SessionID, in.Cwd) {
 		return nil, ""
 	}
 	ev := sessionEvent{Event: "Stop", At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cmpStr(in.Harness, "claude"), Cwd: in.Cwd,

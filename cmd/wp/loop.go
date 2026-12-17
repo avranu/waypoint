@@ -1,0 +1,1643 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
+)
+
+const (
+	defaultLoopMaxRounds    = 6
+	maxLoopMaxRounds        = 25
+	loopDoneRetention       = 7 * 24 * time.Hour
+	loopAbandonedRetention  = 30 * 24 * time.Hour
+	loopMaxStageNudges      = 3
+	loopCheckOutputMaxBytes = 4096
+	loopDeployProbeTimeout  = 2500 * time.Millisecond
+)
+
+var loopTaskKeyRE = lazyre.New(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
+
+// loopRoundRecord captures one completed verification round in a session loop.
+type loopRoundRecord struct {
+	Round         int       `json:"round"`
+	HeadSHA       string    `json:"head_sha,omitempty"`
+	Verdict       string    `json:"verdict"` // "pass" | "fail"
+	VerifierModel string    `json:"verifier_model,omitempty"`
+	VerifierRef   string    `json:"verifier_ref,omitempty"`
+	Summary       string    `json:"summary"`
+	Evidence      string    `json:"evidence,omitempty"`
+	Gaps          string    `json:"gaps,omitempty"`
+	At            time.Time `json:"at"`
+}
+
+// sessionLoop tracks a progressive-disclosure self-driving verification loop
+// (/ralph, /do, or wp loop start) for one session/checkout (WP-2537).
+type sessionLoop struct {
+	ID                string            `json:"id"`
+	SessionID         string            `json:"session_id,omitempty"`
+	HumanArmed        bool              `json:"human_armed,omitempty"`
+	Mode              string            `json:"mode"` // "ralph" | "do"
+	TaskKey           string            `json:"task_key,omitempty"`
+	TaskFetched       bool              `json:"task_fetched,omitempty"`
+	TaskExtra         string            `json:"task_extra,omitempty"`
+	OriginalGoal      string            `json:"original_goal"`
+	Cwd               string            `json:"cwd"`
+	Top               string            `json:"top,omitempty"`
+	Status            string            `json:"status"` // "active" | "passed" | "stopped" | "exhausted"
+	Phase             string            `json:"phase"`  // "work" | "verify" | "ship" | "deploy" | "exhausted_notice" | "done"
+	Round             int               `json:"round"`
+	MaxRounds         int               `json:"max_rounds"`
+	TotalNudges       int               `json:"total_nudges,omitempty"`
+	StageNudgeKey     string            `json:"stage_nudge_key,omitempty"`
+	StageNudges       int               `json:"stage_nudges,omitempty"`
+	NoProgressStreak  int               `json:"no_progress_streak,omitempty"`
+	StartHead         string            `json:"start_head,omitempty"`
+	LastFailHead      string            `json:"last_fail_head,omitempty"`
+	CheckCmd          string            `json:"check_cmd,omitempty"`
+	CheckFileRel      string            `json:"check_file_rel,omitempty"`
+	CheckFileSHA256   string            `json:"check_file_sha256,omitempty"`
+	LastCheckSHA      string            `json:"last_check_sha,omitempty"`
+	LastCheckPassed   bool              `json:"last_check_passed,omitempty"`
+	LastCheckOutput   string            `json:"last_check_output,omitempty"`
+	LastCheckAt       time.Time         `json:"last_check_at,omitzero"`
+	NoVerifier        bool              `json:"no_verifier,omitempty"`
+	LastVerifySHA     string            `json:"last_verify_sha,omitempty"`
+	LastVerifyVerdict string            `json:"last_verify_verdict,omitempty"`
+	LastVerifyModel   string            `json:"last_verify_model,omitempty"`
+	LastVerifyRef     string            `json:"last_verify_ref,omitempty"`
+	LastVerifySummary string            `json:"last_verify_summary,omitempty"`
+	RequireShip       bool              `json:"require_ship,omitempty"`
+	ShippedHead       string            `json:"shipped_head,omitempty"`
+	DeployURL         string            `json:"deploy_url,omitempty"`
+	VerifiedDeploySHA string            `json:"verified_deploy_sha,omitempty"`
+	DeployWarnedSHA   string            `json:"deploy_warned_sha,omitempty"`
+	History           []loopRoundRecord `json:"history,omitempty"`
+	StartedAt         time.Time         `json:"started_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+var loopCmd = &command{
+	name: "loop", aliases: []string{"ralph"}, group: "Tasks", args: "SUBCOMMAND",
+	summary: "progressive-disclosure verification loop (/ralph, /do)",
+	about: `Drives a self-verifying work loop with progressive disclosure: clean runway
+while working, then deterministic checks, fresh-context independent
+verification against the verbatim original goal, and optional ship/deploy
+gates enforced mechanically on Stop across Claude Code, Antigravity, Codex,
+and Gemini CLI.
+
+Human shortcuts in chat:
+  /ralph [FLAGS] PROMPT      start a self-verifying loop for any prompt
+  /do KEY [extra guidance]   claim KEY, implement, independently verify, ship
+  /ralph status | stop       inspect or cancel the active loop`,
+	examples: []string{
+		`wp loop start "Make step-through work on real ATS pages"`,
+		`wp loop start --task WP-123 --require-ship`,
+		`wp loop status`,
+		`wp loop check`,
+		`wp loop verify-prompt`,
+		`wp loop record --verdict pass --verifier-model claude-sonnet-5-5 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
+		`wp loop stop`,
+	},
+}
+
+func init() {
+	loopCmd.subs = []*command{
+		{
+			name: "start", args: "[FLAGS] GOAL...",
+			summary: "arm a progressive-disclosure verification loop for this session/checkout",
+			run:     cmdLoopStart,
+		},
+		{
+			name: "status", aliases: []string{"show"}, args: "",
+			summary: "show the active (or most recent) loop state for this checkout",
+			run:     cmdLoopStatus,
+		},
+		{
+			name: "check", args: "[--cmd CMD]",
+			summary: "run the loop's deterministic check / .waypoint/verify probe and pin it to HEAD",
+			run:     cmdLoopCheck,
+		},
+		{
+			name: "verify-prompt", aliases: []string{"prompt"}, args: "",
+			summary: "print the blind original-goal evaluation prompt for a fresh independent verifier",
+			run:     cmdLoopVerifyPrompt,
+		},
+		{
+			name: "record", args: "--verdict pass|fail --summary TEXT --evidence TEXT [--verifier-model M] [--verifier-ref REF] [--gaps TEXT]",
+			summary: "record an independent verifier verdict pinned to current HEAD",
+			run:     cmdLoopRecord,
+		},
+		{
+			name: "stop", aliases: []string{"cancel", "clear"}, args: "",
+			summary: "stop and disarm the active loop (human-only for user-armed loops)",
+			run:     cmdLoopStop,
+		},
+	}
+	loopCmd.run = cmdLoopStatus
+}
+
+// loopStartOpts holds parsed options for /ralph, /do, or wp loop start.
+type loopStartOpts struct {
+	Mode        string
+	TaskKey     string
+	TaskFetched bool
+	TaskExtra   string
+	Goal        string
+	MaxRounds   int
+	CheckCmd    string
+	RequireShip bool
+	DeployURL   string
+	NoVerifier  bool
+	HumanArmed  bool
+}
+
+func pruneLoops(s *State, now time.Time) {
+	for k, l := range s.Loops {
+		if l == nil {
+			delete(s.Loops, k)
+			continue
+		}
+		ref := l.UpdatedAt
+		if ref.IsZero() {
+			ref = l.StartedAt
+		}
+		if l.Status == "active" {
+			if now.Sub(ref) > loopAbandonedRetention {
+				delete(s.Loops, k)
+			}
+		} else if now.Sub(ref) > loopDoneRetention {
+			delete(s.Loops, k)
+		}
+	}
+}
+
+func loopCwdKey(dir string) string {
+	if top := checkoutOf(dir); top != "" {
+		return "cwd:" + filepath.Clean(top)
+	}
+	return "cwd:" + filepath.Clean(dir)
+}
+
+func discoverVerifyProbe(dir string) (cmd, rel, digest string) {
+	top := checkoutOf(dir)
+	if top == "" {
+		top = dir
+	}
+	for _, candidate := range []string{".waypoint/verify", ".waypoint/verify.sh"} {
+		p := filepath.Join(top, filepath.FromSlash(candidate))
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+			continue
+		}
+		return "./" + candidate, candidate, fileSHA256(p)
+	}
+	return "", "", ""
+}
+
+func fileSHA256(path string) string {
+	b, err := os.ReadFile(path) // #nosec G304 -- repo verify script hash
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func gitDirty(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	out, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output() // #nosec G204 -- fixed git subcommand
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) != ""
+}
+
+func gitDiffStat(dir, startHead string) string {
+	if dir == "" {
+		return ""
+	}
+	var args []string
+	if startHead != "" {
+		args = []string{"-C", dir, "diff", "--stat", startHead + "..HEAD"}
+	} else {
+		args = []string{"-C", dir, "log", "-n", "5", "--stat", "--oneline"}
+	}
+	out, err := exec.Command("git", args...).Output() // #nosec G204 -- fixed git subcommand
+	if err != nil {
+		return ""
+	}
+	text := strings.TrimSpace(string(out))
+	if len(text) > 3000 {
+		text = text[:3000] + "\n… (truncated)"
+	}
+	return text
+}
+
+func gitCurrentHead(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	return strings.TrimSpace(gitHead(dir))
+}
+
+func explicitEnvSessionID() string {
+	for _, k := range []string{"WAYPOINT_SESSION", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_SESSION_ID"} {
+		if s := strings.TrimSpace(os.Getenv(k)); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func (c *cli) loopSessionID(dir string) string {
+	if s := explicitEnvSessionID(); s != "" {
+		return s
+	}
+	if dir == "" {
+		return ""
+	}
+	top := checkoutOf(dir)
+	var bestID string
+	var bestAt time.Time
+	for k, cs := range c.state.Cwds {
+		if cs == nil || cs.Session == "" {
+			continue
+		}
+		csDir := cmpStr(cs.Cwd, k)
+		if csDir == "" {
+			continue
+		}
+		if samePath(csDir, dir) || (top != "" && samePath(checkoutOf(csDir), top)) {
+			if cs.At.After(bestAt) {
+				bestAt, bestID = cs.At, cs.Session
+			}
+		}
+	}
+	return bestID
+}
+
+// findLoopKey finds the loop for a hook event (strict session isolation!):
+// when sessionID != "", it NEVER matches a loop owned by a different sessionID
+// (so a read-only verifier delegate or parallel session in the same worktree
+// can never trip or consume the parent session's loop). Only exact sessionID
+// matches or unbound CLI-started ("cwd:...") loops for this checkout match.
+func findLoopKey(s *State, sessionID, dir string, activeOnly bool) (string, *sessionLoop) {
+	if s == nil || len(s.Loops) == 0 {
+		return "", nil
+	}
+	matches := func(l *sessionLoop) bool {
+		return l != nil && (!activeOnly || l.Status == "active")
+	}
+	if sessionID != "" {
+		if l := s.Loops[sessionID]; matches(l) {
+			return sessionID, l
+		}
+		for k, l := range s.Loops {
+			if matches(l) && l.SessionID == sessionID {
+				return k, l
+			}
+		}
+	}
+	// Fallback: only match unbound loops (l.SessionID == "") for this checkout
+	// when sessionID != "". When sessionID == "" (e.g. human terminal CLI),
+	// fall through to find the checkout's loop.
+	top := ""
+	if dir != "" {
+		top = checkoutOf(dir)
+		if k := loopCwdKey(dir); matches(s.Loops[k]) {
+			if sessionID == "" || s.Loops[k].SessionID == "" {
+				return k, s.Loops[k]
+			}
+		}
+	}
+	var bestKey string
+	var best *sessionLoop
+	for k, l := range s.Loops {
+		if !matches(l) {
+			continue
+		}
+		if sessionID != "" && l.SessionID != "" && l.SessionID != sessionID {
+			continue
+		}
+		if dir != "" && (samePath(l.Cwd, dir) || (top != "" && l.Top != "" && samePath(l.Top, top))) {
+			if best == nil || l.UpdatedAt.After(best.UpdatedAt) {
+				bestKey, best = k, l
+			}
+		}
+	}
+	return bestKey, best
+}
+
+// findLoopKeyForCLI resolves the loop for interactive CLI subcommands run in
+// dir (status, check, verify-prompt, record, stop): prefers sessionID match.
+// When the shell has an explicit session env var (WAYPOINT_SESSION,
+// ANTIGRAVITY_CONVERSATION_ID, CLAUDE_SESSION_ID), strict session isolation
+// applies so a child delegate cannot reach a sibling/parent session's loop.
+// Only when no explicit session env var is set does it fall back to the
+// checkout's active/recent loop (e.g. a human terminal or harness without
+// session env vars).
+func findLoopKeyForCLI(s *State, sessionID, dir string, activeOnly bool) (string, *sessionLoop) {
+	if k, l := findLoopKey(s, sessionID, dir, activeOnly); l != nil {
+		return k, l
+	}
+	if sessionID != "" && explicitEnvSessionID() == "" {
+		return findLoopKey(s, "", dir, activeOnly)
+	}
+	return "", nil
+}
+
+func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, error) {
+	if strings.TrimSpace(opts.Goal) == "" && opts.TaskKey == "" {
+		return nil, errors.New("a goal prompt or --task KEY is required")
+	}
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	top := checkoutOf(dir)
+	maxR := opts.MaxRounds
+	if maxR <= 0 {
+		maxR = defaultLoopMaxRounds
+	}
+	if maxR > maxLoopMaxRounds {
+		maxR = maxLoopMaxRounds
+	}
+	mode := opts.Mode
+	if mode == "" {
+		if opts.TaskKey != "" {
+			mode = "do"
+		} else {
+			mode = "ralph"
+		}
+	}
+	checkCmd := strings.TrimSpace(opts.CheckCmd)
+	var checkRel, checkDigest string
+	if checkCmd == "" {
+		checkCmd, checkRel, checkDigest = discoverVerifyProbe(dir)
+	}
+	goal := strings.TrimSpace(opts.Goal)
+	if opts.TaskKey != "" && goal == "" {
+		goal = "Complete task " + opts.TaskKey + " thoroughly and verify it meets the author's expectations."
+	}
+	now := time.Now()
+	key := sessionID
+	if key == "" {
+		key = loopCwdKey(dir)
+	}
+	head := gitCurrentHead(cmpStr(top, dir))
+	wantTaskKey := strings.ToUpper(strings.TrimSpace(opts.TaskKey))
+	wantTaskExtra := strings.TrimSpace(opts.TaskExtra)
+	var out *sessionLoop
+	err := c.updateState(func(s *State) {
+		pruneLoops(s, now)
+		if s.Loops == nil {
+			s.Loops = map[string]*sessionLoop{}
+		}
+		// Idempotent replay guard: if an active loop for this exact session
+		// already targets the same task (or exact same /ralph goal), keep its
+		// progress even if a transient server timeout changed the fallback text.
+		if sessionID != "" {
+			if existing := s.Loops[sessionID]; existing != nil && existing.Status == "active" && existing.Mode == mode {
+				sameTarget := false
+				if wantTaskKey != "" {
+					sameTarget = existing.TaskKey == wantTaskKey && existing.TaskExtra == wantTaskExtra
+				} else {
+					sameTarget = existing.TaskKey == "" && existing.OriginalGoal == goal
+				}
+				if sameTarget {
+					if opts.TaskFetched && !existing.TaskFetched && goal != "" {
+						existing.OriginalGoal = goal
+						existing.TaskFetched = true
+					}
+					cp := *existing
+					out = &cp
+					return
+				}
+			}
+		}
+		if sessionID != "" {
+			delete(s.Loops, loopCwdKey(dir))
+		}
+		l := &sessionLoop{
+			ID:              fmt.Sprintf("loop-%d", now.UnixMilli()),
+			SessionID:       sessionID,
+			HumanArmed:      opts.HumanArmed,
+			Mode:            mode,
+			TaskKey:         strings.ToUpper(strings.TrimSpace(opts.TaskKey)),
+			TaskFetched:     opts.TaskFetched,
+			TaskExtra:       strings.TrimSpace(opts.TaskExtra),
+			OriginalGoal:    goal,
+			Cwd:             dir,
+			Top:             top,
+			Status:          "active",
+			Phase:           "work",
+			Round:           1,
+			MaxRounds:       maxR,
+			StartHead:       head,
+			CheckCmd:        checkCmd,
+			CheckFileRel:    checkRel,
+			CheckFileSHA256: checkDigest,
+			NoVerifier:      opts.NoVerifier,
+			RequireShip:     opts.RequireShip,
+			DeployURL:       strings.TrimSpace(opts.DeployURL),
+			StartedAt:       now,
+			UpdatedAt:       now,
+		}
+		s.Loops[key] = l
+		cp := *l
+		out = &cp
+	})
+	return out, err
+}
+
+func (c *cli) fetchTaskGoal(taskKey, extra string, timeout time.Duration) (goal string, fetched bool) {
+	taskKey = strings.ToUpper(strings.TrimSpace(taskKey))
+	fallback := "Complete task " + taskKey
+	if extra != "" {
+		fallback += "\n\nAdditional user guidance:\n" + extra
+	}
+	if taskKey == "" || c.server() == "" || c.token() == "" {
+		return fallback, false
+	}
+	prevTimeout := c.hookTimeout
+	if timeout > 0 {
+		c.hookTimeout = timeout
+		defer func() { c.hookTimeout = prevTimeout }()
+	}
+	b, err := c.call("GET", "/api/v1/issues/"+taskKey, nil)
+	if err != nil {
+		return fallback, false
+	}
+	var resp struct {
+		Issue struct {
+			Key         string `json:"key"`
+			Title       string `json:"title"`
+			Description string `json:"description"`
+		} `json:"issue"`
+		Key         string `json:"key"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+	}
+	if json.Unmarshal(b, &resp) != nil {
+		return fallback, false
+	}
+	title := cmpStr(resp.Issue.Title, resp.Title)
+	desc := cmpStr(resp.Issue.Description, resp.Description)
+	if title == "" && desc == "" {
+		return fallback, false
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "Task %s: %s", taskKey, title)
+	if strings.TrimSpace(desc) != "" {
+		out.WriteString("\n\n")
+		out.WriteString(strings.TrimSpace(desc))
+	}
+	if strings.TrimSpace(extra) != "" {
+		out.WriteString("\n\nAdditional user guidance:\n")
+		out.WriteString(strings.TrimSpace(extra))
+	}
+	return out.String(), true
+}
+
+// loopRunwayContext returns the minimal Stage-1 progressive-disclosure prompt
+// injected when /ralph or /do starts. Intentionally concise and spoiler-free so
+// the worker owns the full problem without context bloat or offloading.
+func loopRunwayContext(l *sessionLoop) string {
+	var b strings.Builder
+	if l.Mode == "do" && l.TaskKey != "" {
+		fmt.Fprintf(&b, "Loop active (`%s`, round %d/%d, task `%s`).\n", l.Mode, l.Round, l.MaxRounds, l.TaskKey)
+		fmt.Fprintf(&b, "Start by claiming `%s` (`wp next %s --no-worktree` if already in a worktree, otherwise `wp next %s`).\n", l.TaskKey, l.TaskKey, l.TaskKey)
+		b.WriteString("Own the task end-to-end: solve root causes directly, prove behavior with real tests (failing before fix, passing after) and real end-to-end verification (not just mocks), and finish only when the task author would genuinely be satisfied.")
+	} else {
+		fmt.Fprintf(&b, "Loop active (`%s`, round %d/%d).\n", l.Mode, l.Round, l.MaxRounds)
+		b.WriteString("Own this goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.")
+	}
+	if l.CheckCmd != "" {
+		fmt.Fprintf(&b, "\nA project reality check is available: `wp loop check` (`%s`).", l.CheckCmd)
+	}
+	return b.String()
+}
+
+// parseLoopSlashCommand parses /ralph, /do, /waypoint:ralph, /waypoint:do,
+// $ralph, $do, /skill:ralph, or /skill:do at the start of a user prompt.
+func parseLoopSlashCommand(prompt string) (mode, rest string, ok bool) {
+	p := strings.TrimSpace(prompt)
+	for _, pref := range []struct {
+		token string
+		mode  string
+	}{
+		{"/waypoint:ralph", "ralph"},
+		{"/waypoint:do", "do"},
+		{"/ralph", "ralph"},
+		{"$ralph", "ralph"},
+		{"/skill:ralph", "ralph"},
+		{"/do", "do"},
+		{"$do", "do"},
+		{"/skill:do", "do"},
+	} {
+		if len(p) >= len(pref.token) && strings.EqualFold(p[:len(pref.token)], pref.token) {
+			after := p[len(pref.token):]
+			if after == "" || strings.ContainsAny(after[:1], " \t\n") {
+				return pref.mode, strings.TrimSpace(after), true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// parseLoopPromptFlags extracts optional leading flags (--max-rounds, --check,
+// --deploy-url, --no-ship, --require-ship, --no-verifier) from a /ralph or /do
+// invocation, preserving the rest verbatim as the user's goal.
+func parseLoopPromptFlags(mode, rest string) (loopStartOpts, error) {
+	opts := loopStartOpts{
+		Mode:        mode,
+		MaxRounds:   defaultLoopMaxRounds,
+		RequireShip: mode == "do",
+	}
+	s := strings.TrimSpace(rest)
+	for strings.HasPrefix(s, "--") {
+		tok, rem := splitNextShellToken(s)
+		switch {
+		case tok == "--":
+			s = strings.TrimSpace(rem)
+			goto done
+		case tok == "--no-ship":
+			opts.RequireShip = false
+			s = strings.TrimSpace(rem)
+		case tok == "--require-ship" || tok == "--ship":
+			opts.RequireShip = true
+			s = strings.TrimSpace(rem)
+		case tok == "--no-verifier":
+			opts.NoVerifier = true
+			s = strings.TrimSpace(rem)
+		case strings.HasPrefix(tok, "--max-rounds="):
+			n, err := strconv.Atoi(strings.TrimPrefix(tok, "--max-rounds="))
+			if err != nil || n < 1 {
+				return opts, fmt.Errorf("invalid --max-rounds %q", tok)
+			}
+			opts.MaxRounds = n
+			s = strings.TrimSpace(rem)
+		case tok == "--max-rounds":
+			val, rem2 := splitNextShellToken(strings.TrimSpace(rem))
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 1 {
+				return opts, fmt.Errorf("invalid --max-rounds %q", val)
+			}
+			opts.MaxRounds = n
+			s = strings.TrimSpace(rem2)
+		case strings.HasPrefix(tok, "--check="):
+			opts.CheckCmd = unquoteCommand(strings.TrimPrefix(tok, "--check="))
+			s = strings.TrimSpace(rem)
+		case tok == "--check":
+			val, rem2 := splitNextShellToken(strings.TrimSpace(rem))
+			if val == "" {
+				return opts, errors.New("--check requires a command")
+			}
+			opts.CheckCmd = unquoteCommand(val)
+			s = strings.TrimSpace(rem2)
+		case strings.HasPrefix(tok, "--deploy-url="):
+			opts.DeployURL = unquoteCommand(strings.TrimPrefix(tok, "--deploy-url="))
+			s = strings.TrimSpace(rem)
+		case tok == "--deploy-url":
+			val, rem2 := splitNextShellToken(strings.TrimSpace(rem))
+			if val == "" {
+				return opts, errors.New("--deploy-url requires a URL")
+			}
+			opts.DeployURL = unquoteCommand(val)
+			s = strings.TrimSpace(rem2)
+		default:
+			goto done
+		}
+	}
+done:
+	if mode == "do" {
+		first, tail := splitNextShellToken(s)
+		if first == "" {
+			return opts, errors.New("usage: /do TASK-KEY [extra guidance]")
+		}
+		if loopTaskKeyRE.MatchString(first) {
+			opts.TaskKey = strings.ToUpper(first)
+			opts.TaskExtra = strings.TrimSpace(tail)
+			opts.Goal = strings.TrimSpace(tail)
+		} else {
+			opts.Goal = s
+			opts.RequireShip = false
+		}
+	} else {
+		opts.Goal = s
+	}
+	return opts, nil
+}
+
+// splitNextShellToken splits the first shell-like token (supporting "..." or '...')
+// from s and returns (token, remainder).
+func splitNextShellToken(s string) (string, string) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", ""
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		q := s[0]
+		for i := 1; i < len(s); i++ {
+			if s[i] == q {
+				return s[1:i], s[i+1:]
+			}
+		}
+		return s[1:], ""
+	}
+	i := strings.IndexAny(s, " \t\n")
+	if i < 0 {
+		return s, ""
+	}
+	return s[:i], s[i+1:]
+}
+
+// handleLoopSlash handles /ralph and /do prompts in evalHookSlash across all
+// harnesses (Claude Code UserPromptSubmit, Antigravity PreInvocation, Codex,
+// Gemini CLI). Control subcommands (status, stop, cancel, help) stop the turn
+// immediately; starting a loop arms human-owned local state and injects minimal
+// Stage-1 runway context without stopping the turn.
+func (c *cli) handleLoopSlash(in hookEventInput, mode, rest string) harness.Reply {
+	first, tail := splitNextShellToken(rest)
+	switch strings.ToLower(first) {
+	case "", "help":
+		return harness.Reply{
+			Event:      harness.EventUserPromptSubmit,
+			RawEvent:   in.RawEvent,
+			StopTurn:   true,
+			StopReason: loopSlashHelp(mode),
+		}
+	case "status":
+		if tail == "" {
+			_, l := findLoopKey(&c.state, in.SessionID, in.Cwd, false)
+			return harness.Reply{
+				Event:      harness.EventUserPromptSubmit,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: formatLoopStatus(l, cmpStr(in.Cwd, "")),
+			}
+		}
+	case "stop", "cancel", "clear":
+		if tail == "" {
+			stopped := c.stopLoop(in.SessionID, in.Cwd, true)
+			msg := "Waypoint loop: no active loop in this session."
+			if stopped != nil {
+				msg = fmt.Sprintf("Waypoint loop: stopped %s loop (%s, round %d/%d).", stopped.Mode, stopped.ID, stopped.Round, stopped.MaxRounds)
+			}
+			return harness.Reply{
+				Event:      harness.EventUserPromptSubmit,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: msg,
+			}
+		}
+	}
+	opts, err := parseLoopPromptFlags(mode, rest)
+	if err != nil {
+		return harness.Reply{
+			Event:      harness.EventUserPromptSubmit,
+			RawEvent:   in.RawEvent,
+			StopTurn:   true,
+			StopReason: "Waypoint loop: " + err.Error(),
+		}
+	}
+	opts.HumanArmed = true
+	if opts.TaskKey != "" {
+		opts.Goal, opts.TaskFetched = c.fetchTaskGoal(opts.TaskKey, opts.TaskExtra, 2*time.Second)
+	}
+	if opts.Goal == "" {
+		return harness.Reply{
+			Event:      harness.EventUserPromptSubmit,
+			RawEvent:   in.RawEvent,
+			StopTurn:   true,
+			StopReason: loopSlashHelp(mode),
+		}
+	}
+	l, err := c.armLoop(in.SessionID, in.Cwd, opts)
+	if err != nil {
+		return harness.Reply{
+			Event:      harness.EventUserPromptSubmit,
+			RawEvent:   in.RawEvent,
+			StopTurn:   true,
+			StopReason: "Waypoint loop: couldn't start: " + err.Error(),
+		}
+	}
+	return harness.Reply{
+		Event:    harness.EventUserPromptSubmit,
+		RawEvent: in.RawEvent,
+		Context:  loopRunwayContext(l),
+	}
+}
+
+func loopSlashHelp(mode string) string {
+	if mode == "do" {
+		return `Waypoint /do — claim, implement, independently verify, and ship a task end-to-end.
+  /do WP-123 [extra guidance]
+  /do --max-rounds 8 --check "./.waypoint/verify" WP-123
+  /do --no-ship WP-123
+  /do status | stop`
+	}
+	return `Waypoint /ralph — progressive-disclosure self-verifying loop (works across Claude Code & Antigravity).
+  /ralph <PROMPT>
+  /ralph --max-rounds 8 --check "./.waypoint/verify" <PROMPT>
+  /ralph --deploy-url http://127.0.0.1:21205/api/health <PROMPT>
+  /ralph status | stop`
+}
+
+func (c *cli) stopLoop(sessionID, dir string, fromHook bool) *sessionLoop {
+	var stopped *sessionLoop
+	_ = c.updateState(func(s *State) {
+		var k string
+		var l *sessionLoop
+		if fromHook {
+			k, l = findLoopKey(s, sessionID, dir, true)
+		} else {
+			k, l = findLoopKeyForCLI(s, sessionID, dir, true)
+		}
+		if l == nil {
+			return
+		}
+		l.Status = "stopped"
+		l.Phase = "done"
+		l.UpdatedAt = time.Now()
+		s.Loops[k] = l
+		cp := *l
+		stopped = &cp
+	})
+	return stopped
+}
+
+// recordLoopShip records that wp ship opened/updated a PR at current HEAD for
+// an active loop and reports whether unmet gates still remain.
+func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	head := gitCurrentHead(cmpStr(checkoutOf(dir), dir))
+	_ = c.updateState(func(s *State) {
+		k, l := findLoopKeyForCLI(s, sessionID, dir, true)
+		if l == nil {
+			return
+		}
+		if l.SessionID == "" && sessionID != "" {
+			l.SessionID = sessionID
+			delete(s.Loops, k)
+			k = sessionID
+		}
+		if head != "" {
+			l.ShippedHead = head
+		}
+		l.UpdatedAt = time.Now()
+		s.Loops[k] = l
+		if loopHasUnmetGates(l, head) {
+			activeAndUnmet = true
+		} else {
+			l.Status = "passed"
+			l.Phase = "done"
+		}
+	})
+	return activeAndUnmet
+}
+
+// activeLoopHasUnmetGates reports whether (sessionID, dir) has an active loop
+// whose verification, check, ship, or deploy gates are not yet satisfied on
+// current HEAD (used by endTurnAfterShip and shipStop so wp ship never kills
+// an active loop prematurely).
+func (c *cli) activeLoopHasUnmetGates(sessionID, dir string) bool {
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	_, l := findLoopKey(&c.state, sessionID, dir, true)
+	if l == nil {
+		return false
+	}
+	head := gitCurrentHead(cmpStr(checkoutOf(dir), dir))
+	if loopHasUnmetGates(l, head) {
+		return true
+	}
+	return l.RequireShip && head != "" && l.ShippedHead != head
+}
+
+func loopHasUnmetGates(l *sessionLoop, head string) bool {
+	if l == nil || l.Status != "active" {
+		return false
+	}
+	if l.CheckCmd != "" && (!l.LastCheckPassed || (head != "" && l.LastCheckSHA != head)) {
+		return true
+	}
+	if !l.NoVerifier && (l.LastVerifyVerdict != "pass" || (head != "" && l.LastVerifySHA != head)) {
+		return true
+	}
+	if l.DeployURL != "" && (head == "" || l.VerifiedDeploySHA != head) {
+		return true
+	}
+	return false
+}
+
+// evalLoopStop enforces the progressive-disclosure loop state machine at Stop
+// time. Every stage is strictly bounded (per-(stage,head) cap + total cap),
+// and any exhaustion routes through exhausted_notice so the user always sees
+// an honest non-completion report instead of silent fail-open or infinite loop.
+func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
+	if in.AgentID != "" {
+		return harness.Reply{}
+	}
+	if in.FullyIdle != nil && !*in.FullyIdle {
+		return harness.Reply{}
+	}
+	switch strings.ToUpper(strings.TrimSpace(in.Reason)) {
+	case "USER_CANCELED", "ERROR", "MAX_TOKEN_BUDGET_EXCEEDED", "TERMINAL_CUSTOM_HOOK":
+		return harness.Reply{}
+	}
+	if c.guardStopped(in.SessionID) != "" {
+		return harness.Reply{}
+	}
+	if pending := stopPending(in, nil, false); pending != nil && (len(pending.Tasks) > 0 || len(pending.Crons) > 0) {
+		return harness.Reply{}
+	}
+	_, cur := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+	if cur == nil {
+		return harness.Reply{}
+	}
+	workDir := cmpStr(cur.Top, cmpStr(cur.Cwd, in.Cwd))
+	top := checkoutOf(workDir)
+	head := gitCurrentHead(cmpStr(top, workDir))
+	dirty := top != "" && gitDirty(top)
+
+	// Probe DeployURL BEFORE taking state.lock so network I/O never blocks
+	// other concurrent wp hook invocations.
+	var deployLiveCommit string
+	var deployProbeErr error
+	deployProbed := false
+	if cur.DeployURL != "" && head != "" && cur.VerifiedDeploySHA != head &&
+		!dirty && !loopHasPreDeployUnmet(cur, head) {
+		deployLiveCommit, deployProbeErr = probeDeployCommit(cur.DeployURL)
+		deployProbed = true
+	}
+
+	var rep harness.Reply
+	_ = c.updateState(func(s *State) {
+		k, l := findLoopKey(s, in.SessionID, in.Cwd, true)
+		if l == nil {
+			return
+		}
+		if l.SessionID == "" && in.SessionID != "" {
+			l.SessionID = in.SessionID
+			delete(s.Loops, k)
+			k = in.SessionID
+		}
+		now := time.Now()
+		l.UpdatedAt = now
+		s.Loops[k] = l
+
+		// Already emitted the fail-closed exhausted notice on the prior turn:
+		// disarm cleanly now so the session always terminates.
+		if l.Phase == "exhausted_notice" {
+			l.Status = "exhausted"
+			l.Phase = "done"
+			return
+		}
+
+		failClosed := func(why string) {
+			l.Phase = "exhausted_notice"
+			rep = harness.Reply{
+				Event:    harness.EventStop,
+				RawEvent: in.RawEvent,
+				Decision: "continue",
+				Reason: fmt.Sprintf(
+					"Loop stopped without independent sign-off (%s). Do NOT claim the goal is complete. Report honestly: (1) what was verified, (2) the exact remaining blockers/gaps, and (3) what decision or input the user needs to provide.",
+					why,
+				),
+			}
+		}
+
+		maxTotalNudges := max(l.MaxRounds*4, 8)
+		if l.Round > l.MaxRounds {
+			failClosed(fmt.Sprintf("reached max rounds %d/%d", l.MaxRounds, l.MaxRounds))
+			return
+		}
+
+		// trackNudge enforces bounded per-(stage,head) and global nudge budgets
+		// only when a gate is actually unmet (so a clean pass after the last
+		// allowed nudge still succeeds cleanly).
+		trackNudge := func(stage string) bool {
+			if l.TotalNudges >= maxTotalNudges {
+				failClosed(fmt.Sprintf("reached nudge cap %d without converging", maxTotalNudges))
+				return false
+			}
+			nKey := stage + ":" + head
+			if l.StageNudgeKey != nKey {
+				l.StageNudgeKey = nKey
+				l.StageNudges = 0
+			}
+			if l.StageNudges >= loopMaxStageNudges {
+				failClosed(fmt.Sprintf("%s gate did not clear after %d attempts on HEAD %s", stage, loopMaxStageNudges, short7(head)))
+				return false
+			}
+			l.StageNudges++
+			l.TotalNudges++
+			return true
+		}
+
+		// Stage A1: Git hygiene gate — commit cleanly before verification.
+		if dirty {
+			l.Phase = "work"
+			if !trackNudge("dirty") {
+				return
+			}
+			rep = harness.Reply{
+				Event:    harness.EventStop,
+				RawEvent: in.RawEvent,
+				Decision: "continue",
+				Reason: fmt.Sprintf(
+					"Uncommitted changes remain in `%s` (loop round %d/%d). Inspect `git status` / `git diff`, run relevant tests, and commit cleanly before concluding.",
+					top, l.Round, l.MaxRounds,
+				),
+			}
+			return
+		}
+
+		// Stage A2: Deterministic reality probe / check pinned to current HEAD.
+		if l.CheckCmd != "" && (!l.LastCheckPassed || (head != "" && l.LastCheckSHA != head)) {
+			l.Phase = "work"
+			if !trackNudge("check") {
+				return
+			}
+			rep = harness.Reply{
+				Event:    harness.EventStop,
+				RawEvent: in.RawEvent,
+				Decision: "continue",
+				Reason: fmt.Sprintf(
+					"Before concluding (round %d/%d), run `wp loop check` to execute `%s` against current HEAD `%s`. Fix any real failure and re-run until it passes on a clean commit.",
+					l.Round, l.MaxRounds, l.CheckCmd, short7(head),
+				),
+			}
+			return
+		}
+
+		// Stage B: Progressive disclosure of fresh-context independent verification.
+		if !l.NoVerifier && (l.LastVerifyVerdict != "pass" || (head != "" && l.LastVerifySHA != head)) {
+			l.Phase = "verify"
+			if !trackNudge("verify") {
+				return
+			}
+			var msg strings.Builder
+			if l.NoProgressStreak >= 2 {
+				fmt.Fprintf(&msg, "Stall detected (%d consecutive failed rounds on the same HEAD; round %d/%d). Stop patching symptoms: diagnose the root architectural cause against real inputs/data, rethink the approach, then re-verify.\n\n", l.NoProgressStreak, l.Round, l.MaxRounds)
+			}
+			fmt.Fprintf(&msg, "Verification gate (round %d/%d, HEAD `%s`): do not conclude until a fresh-context, read-only Independent Verifier evaluates this work against the verbatim original goal.\n", l.Round, l.MaxRounds, short7(head))
+			msg.WriteString("1. Run `wp loop verify-prompt` to get the blind, original-goal-grounded evaluation prompt.\n")
+			msg.WriteString("2. Spawn a fresh read-only verifier subagent/delegate (prefer a different model family when available) with that exact prompt.\n")
+			msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <model> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")
+			msg.WriteString("If it returns `fail`, fix every real gap via TDD, commit, and loop again.")
+			rep = harness.Reply{
+				Event:    harness.EventStop,
+				RawEvent: in.RawEvent,
+				Decision: "continue",
+				Reason:   msg.String(),
+			}
+			return
+		}
+
+		// Stage C1: Delivery gate — ship when required (/do or --require-ship).
+		if l.RequireShip && (head == "" || l.ShippedHead != head) {
+			l.Phase = "ship"
+			if !trackNudge("ship") {
+				return
+			}
+			shipHint := "wp ship -m \"<short summary>\" --summary \"<message to user>\""
+			if l.TaskKey != "" {
+				shipHint = fmt.Sprintf("wp ship %s -m \"<short summary>\" --summary \"<message to user>\"", l.TaskKey)
+			}
+			rep = harness.Reply{
+				Event:    harness.EventStop,
+				RawEvent: in.RawEvent,
+				Decision: "continue",
+				Reason: fmt.Sprintf(
+					"Independent verification passed on HEAD `%s`. Now ship via `%s` (and resolve any pre-PR review findings).",
+					short7(head), shipHint,
+				),
+			}
+			return
+		}
+
+		// Stage C2: Delivery gate — live deployment commit check when configured.
+		if l.DeployURL != "" && head != "" && l.VerifiedDeploySHA != head {
+			if deployProbed && deployProbeErr == nil && commitMatches(deployLiveCommit, head) {
+				l.VerifiedDeploySHA = head
+			} else if l.DeployWarnedSHA != head {
+				l.Phase = "deploy"
+				if l.TotalNudges >= maxTotalNudges {
+					failClosed(fmt.Sprintf("deploy not live at HEAD %s (nudge cap reached)", short7(head)))
+					return
+				}
+				l.DeployWarnedSHA = head
+				l.TotalNudges++
+				liveDesc := "unreachable"
+				if deployProbeErr != nil {
+					liveDesc = deployProbeErr.Error()
+				} else if deployLiveCommit != "" {
+					liveDesc = short7(deployLiveCommit)
+				}
+				rep = harness.Reply{
+					Event:    harness.EventStop,
+					RawEvent: in.RawEvent,
+					Decision: "continue",
+					Reason: fmt.Sprintf(
+						"Delivery lifecycle check: code is verified at `%s`, but `%s` reports `%s` (not `%s`). Wait for deployment if it is actively rolling out, OR explicitly report the exact state (`VERIFIED_ON_BRANCH / AWAITING_DEPLOY`, NOT live deployed) in your final response.",
+						short7(head), l.DeployURL, liveDesc, short7(head),
+					),
+				}
+				return
+			} else {
+				failClosed(fmt.Sprintf("deploy not live at HEAD %s", short7(head)))
+				return
+			}
+		}
+
+		// All required gates passed on current HEAD!
+		l.Status = "passed"
+		l.Phase = "done"
+	})
+	return rep
+}
+
+func loopHasPreDeployUnmet(l *sessionLoop, head string) bool {
+	if l.CheckCmd != "" && (!l.LastCheckPassed || (head != "" && l.LastCheckSHA != head)) {
+		return true
+	}
+	if !l.NoVerifier && (l.LastVerifyVerdict != "pass" || (head != "" && l.LastVerifySHA != head)) {
+		return true
+	}
+	if l.RequireShip && (head == "" || l.ShippedHead != head) {
+		return true
+	}
+	return false
+}
+
+var loopDeployHTTPClient = &http.Client{Timeout: loopDeployProbeTimeout}
+
+func probeDeployCommit(rawURL string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := loopDeployHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	var payload struct {
+		Commit  string `json:"commit"`
+		SHA     string `json:"sha"`
+		Version string `json:"version"`
+		GitSHA  string `json:"git_sha"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", errors.New("non-JSON health response")
+	}
+	commit := cmpStr(payload.Commit, cmpStr(payload.SHA, cmpStr(payload.GitSHA, payload.Version)))
+	if commit == "" {
+		return "", errors.New("health response has no commit/sha field")
+	}
+	return strings.TrimSpace(commit), nil
+}
+
+func commitMatches(live, head string) bool {
+	live = strings.ToLower(strings.TrimSpace(live))
+	head = strings.ToLower(strings.TrimSpace(head))
+	if len(live) < 7 || len(head) < 7 {
+		return false
+	}
+	return strings.HasPrefix(live, head) || strings.HasPrefix(head, live)
+}
+
+func cmdLoopStart(c *cli, args []string) error {
+	fs := c.flags()
+	taskKey := fs.String("task", "", "Waypoint task key (captures task title + description as immutable goal)")
+	maxRounds := fs.Int("max-rounds", defaultLoopMaxRounds, "maximum fix/verify rounds before failing closed")
+	checkCmd := fs.String("check", "", "deterministic check or reality-probe command (auto-discovers .waypoint/verify if omitted)")
+	requireShip := fs.Bool("require-ship", false, "require wp ship on verified HEAD before exiting")
+	noShip := fs.Bool("no-ship", false, "do not require wp ship even with --task")
+	deployURL := fs.String("deploy-url", "", "health endpoint URL returning JSON commit/sha to verify live deployment")
+	noVerifier := fs.Bool("no-verifier", false, "skip fresh-context independent verifier gate (deterministic gates only)")
+	rest, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	isAgent := inAgentShell(c)
+	if isAgent {
+		if _, existing := findLoopKeyForCLI(&c.state, sid, wd, true); existing != nil && existing.HumanArmed {
+			return errors.New("an active user-started loop is already running; complete it instead of replacing or weakening it from an agent shell")
+		}
+		if *noVerifier {
+			return errors.New("--no-verifier may only be set by a human (/ralph --no-verifier or a human terminal)")
+		}
+	}
+	goal := strings.TrimSpace(strings.Join(rest, " "))
+	mode := "ralph"
+	ship := *requireShip
+	fetched := false
+	taskExtra := ""
+	if *taskKey != "" {
+		mode = "do"
+		ship = !*noShip
+		taskExtra = goal
+		goal, fetched = c.fetchTaskGoal(*taskKey, taskExtra, 0)
+	}
+	l, err := c.armLoop(sid, wd, loopStartOpts{
+		Mode:        mode,
+		TaskKey:     *taskKey,
+		TaskFetched: fetched,
+		TaskExtra:   taskExtra,
+		Goal:        goal,
+		MaxRounds:   *maxRounds,
+		CheckCmd:    *checkCmd,
+		RequireShip: ship,
+		DeployURL:   *deployURL,
+		NoVerifier:  *noVerifier,
+		HumanArmed:  !isAgent,
+	})
+	if err != nil {
+		return err
+	}
+	if c.asJSON {
+		b, _ := json.Marshal(l)
+		return c.emit(b, nil)
+	}
+	c.println(formatLoopStatus(l, wd))
+	c.println("")
+	c.println(loopRunwayContext(l))
+	return nil
+}
+
+func cmdLoopStatus(c *cli, args []string) error {
+	fs := c.flags()
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	_, l := findLoopKeyForCLI(&c.state, sid, wd, false)
+	if c.asJSON {
+		b, _ := json.Marshal(l)
+		return c.emit(b, nil)
+	}
+	c.println(formatLoopStatus(l, wd))
+	return nil
+}
+
+func formatLoopStatus(l *sessionLoop, wd string) string {
+	if l == nil {
+		return "No active verification loop in this session/checkout. Start one with `/ralph <PROMPT>`, `/do <KEY>`, or `wp loop start`."
+	}
+	head := gitCurrentHead(cmpStr(l.Top, cmpStr(l.Cwd, wd)))
+	var b strings.Builder
+	owner := ""
+	if l.HumanArmed {
+		owner = ", user-armed"
+	}
+	fmt.Fprintf(&b, "Loop %s (%s%s) — %s [phase: %s, round %d/%d]\n", l.ID, l.Mode, owner, l.Status, l.Phase, l.Round, l.MaxRounds)
+	if l.TaskKey != "" {
+		fmt.Fprintf(&b, "Task: %s\n", l.TaskKey)
+	}
+	goalPreview := strings.Join(strings.Fields(l.OriginalGoal), " ")
+	if len(goalPreview) > 160 {
+		goalPreview = goalPreview[:160] + "…"
+	}
+	fmt.Fprintf(&b, "Goal: %s\n", goalPreview)
+	if head != "" {
+		fmt.Fprintf(&b, "HEAD: %s", short7(head))
+		if l.StartHead != "" && l.StartHead != head {
+			fmt.Fprintf(&b, " (started at %s)", short7(l.StartHead))
+		}
+		b.WriteByte('\n')
+	}
+	if l.CheckCmd != "" {
+		checkState := "not run on HEAD"
+		if l.LastCheckSHA != "" && l.LastCheckSHA == head {
+			if l.LastCheckPassed {
+				checkState = "PASS on HEAD"
+			} else {
+				checkState = "FAIL on HEAD"
+			}
+		} else if l.LastCheckSHA != "" {
+			checkState = fmt.Sprintf("stale (last ran on %s)", short7(l.LastCheckSHA))
+		}
+		fmt.Fprintf(&b, "Check: %s — %s\n", l.CheckCmd, checkState)
+	}
+	if !l.NoVerifier {
+		vState := "pending on HEAD"
+		if l.LastVerifySHA != "" && l.LastVerifySHA == head {
+			vState = strings.ToUpper(l.LastVerifyVerdict) + " on HEAD"
+			if l.LastVerifyModel != "" {
+				vState += " (" + l.LastVerifyModel + ")"
+			}
+		} else if l.LastVerifySHA != "" {
+			vState = fmt.Sprintf("stale (%s on %s)", l.LastVerifyVerdict, short7(l.LastVerifySHA))
+		}
+		fmt.Fprintf(&b, "Independent verifier: %s\n", vState)
+	}
+	if l.RequireShip {
+		shipState := "pending"
+		if head != "" && l.ShippedHead == head {
+			shipState = "shipped at HEAD"
+		}
+		fmt.Fprintf(&b, "Ship gate: %s\n", shipState)
+	}
+	if l.DeployURL != "" {
+		depState := "pending"
+		if head != "" && l.VerifiedDeploySHA == head {
+			depState = "live at HEAD"
+		}
+		fmt.Fprintf(&b, "Deploy gate (%s): %s\n", l.DeployURL, depState)
+	}
+	if len(l.History) > 0 {
+		fmt.Fprintf(&b, "History (%d round%s):\n", len(l.History), plural(len(l.History)))
+		for _, h := range l.History {
+			fmt.Fprintf(&b, "  R%d [%s] %s (%s): %s\n", h.Round, strings.ToUpper(h.Verdict), short7(h.HeadSHA), cmpStr(h.VerifierModel, "self"), h.Summary)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func cmdLoopCheck(c *cli, args []string) error {
+	fs := c.flags()
+	cmdFlag := fs.String("cmd", "", "override check command (human-only on user-armed loops)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	_, l := findLoopKeyForCLI(&c.state, sid, wd, true)
+	if l == nil {
+		return errors.New("no active verification loop; start one with `wp loop start` or `/ralph`")
+	}
+	if *cmdFlag != "" && l.HumanArmed && inAgentShell(c) {
+		return errors.New("cannot override --cmd on a user-armed loop from an agent shell")
+	}
+	checkCmd := strings.TrimSpace(*cmdFlag)
+	if checkCmd == "" {
+		checkCmd = l.CheckCmd
+	}
+	if checkCmd == "" {
+		return errors.New("no check command configured (pass --cmd CMD or add executable .waypoint/verify)")
+	}
+	runDir := cmpStr(l.Top, cmpStr(l.Cwd, wd))
+	// Anti-tampering check: if auto-discovered .waypoint/verify was modified
+	// since the user armed the loop, refuse to let the modified probe clear the
+	// gate silently without noting it.
+	if *cmdFlag == "" && l.HumanArmed && inAgentShell(c) && l.CheckFileRel != "" && l.CheckFileSHA256 != "" {
+		curHash := fileSHA256(filepath.Join(runDir, filepath.FromSlash(l.CheckFileRel)))
+		if curHash != "" && curHash != l.CheckFileSHA256 {
+			return fmt.Errorf("%s was modified after this loop started; cannot self-clear the check gate with a modified probe (restore it or ask the user to confirm)", l.CheckFileRel)
+		}
+	}
+
+	top := checkoutOf(runDir)
+	dirty := top != "" && gitDirty(top)
+	head := gitCurrentHead(cmpStr(top, runDir))
+
+	argv := checkArgv(checkCmd)
+	cmd := exec.CommandContext(context.Background(), argv[0], argv[1:]...) // #nosec G204 -- explicit user/project verify command
+	cmd.Dir = runDir
+	env := os.Environ()
+	// Prevent Chromium SingletonSocket failures when harness TMPDIR exceeds
+	// Linux's 108-byte Unix domain socket path limit.
+	if runtime.GOOS != "windows" {
+		if curTmp := os.Getenv("TMPDIR"); curTmp == "" || len(curTmp) >= 40 {
+			env = setEnvVar(env, "TMPDIR", "/tmp")
+		}
+	}
+	cmd.Env = env
+	var buf bytes.Buffer
+	w := io.MultiWriter(c.out, &buf)
+	cmd.Stdout = w
+	cmd.Stderr = io.MultiWriter(c.err, &buf)
+	runErr := cmd.Run()
+	passed := runErr == nil
+	tail := buf.String()
+	if len(tail) > loopCheckOutputMaxBytes {
+		tail = "…\n" + tail[len(tail)-loopCheckOutputMaxBytes:]
+	}
+
+	pinnedSHA := head
+	if dirty {
+		pinnedSHA = ""
+	}
+	_ = c.updateState(func(s *State) {
+		k, cur := findLoopKeyForCLI(s, sid, wd, true)
+		if cur == nil {
+			return
+		}
+		if *cmdFlag != "" {
+			cur.CheckCmd = checkCmd
+			cur.CheckFileRel = ""
+			cur.CheckFileSHA256 = ""
+		}
+		cur.LastCheckSHA = pinnedSHA
+		cur.LastCheckPassed = passed && !dirty
+		cur.LastCheckOutput = strings.TrimSpace(tail)
+		cur.LastCheckAt = time.Now()
+		cur.UpdatedAt = time.Now()
+		s.Loops[k] = cur
+	})
+	if !passed {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			return exitCode(ee.ExitCode())
+		}
+		return runErr
+	}
+	if dirty {
+		c.println("Check passed, but working tree has uncommitted changes — commit cleanly and re-run `wp loop check` to pin the pass to HEAD.")
+		return nil
+	}
+	c.printf("Check passed and pinned to HEAD %s.\n", short7(head))
+	return nil
+}
+
+func setEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + val
+			return env
+		}
+	}
+	return append(env, prefix+val)
+}
+
+func cmdLoopVerifyPrompt(c *cli, args []string) error {
+	fs := c.flags()
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	_, l := findLoopKeyForCLI(&c.state, sid, wd, true)
+	if l == nil {
+		return errors.New("no active verification loop; start one with `wp loop start` or `/ralph`")
+	}
+	// If /do couldn't fetch the full task description within the 2s hook budget,
+	// re-fetch it now so the blind verifier always sees the literal task spec.
+	if l.TaskKey != "" && !l.TaskFetched {
+		if goal, ok := c.fetchTaskGoal(l.TaskKey, l.TaskExtra, 0); ok {
+			_ = c.updateState(func(s *State) {
+				k, cur := findLoopKeyForCLI(s, sid, wd, true)
+				if cur == nil {
+					return
+				}
+				cur.OriginalGoal = goal
+				cur.TaskFetched = true
+				cur.UpdatedAt = time.Now()
+				s.Loops[k] = cur
+				cp := *cur
+				l = &cp
+			})
+		}
+	}
+	runDir := cmpStr(l.Top, cmpStr(l.Cwd, wd))
+	head := gitCurrentHead(runDir)
+	diffStat := gitDiffStat(runDir, l.StartHead)
+
+	var b strings.Builder
+	b.WriteString("# Independent Verification Assignment (Read-Only, Fresh Context)\n\n")
+	b.WriteString("You are an **independent evaluator** with zero loyalty to the author and zero prior context from their session. ")
+	b.WriteString("Your job is to answer one question honestly: **if the person who wrote the Original Goal below tried this right now, would it work cleanly and meet their full expectations?**\n\n")
+	b.WriteString("## Verbatim Original Goal\n```\n")
+	b.WriteString(l.OriginalGoal)
+	b.WriteString("\n```\n\n")
+	b.WriteString("## Target Checkout & State\n")
+	fmt.Fprintf(&b, "- Directory: `%s`\n", runDir)
+	if head != "" {
+		fmt.Fprintf(&b, "- HEAD SHA: `%s`", head)
+		if l.StartHead != "" && l.StartHead != head {
+			fmt.Fprintf(&b, " (base: `%s`)", l.StartHead)
+		}
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "- Loop round: %d/%d\n", l.Round, l.MaxRounds)
+	if l.CheckCmd != "" {
+		checkStatus := "NOT PASSED on HEAD"
+		if l.LastCheckPassed && l.LastCheckSHA == head {
+			checkStatus = "PASSED on HEAD"
+		}
+		fmt.Fprintf(&b, "- Configured reality probe (`%s`): %s\n", l.CheckCmd, checkStatus)
+	}
+	if l.DeployURL != "" {
+		fmt.Fprintf(&b, "- Live deploy health URL: `%s`\n", l.DeployURL)
+	}
+	if diffStat != "" {
+		b.WriteString("\n## Changes Since Start (`git diff --stat`)\n```\n")
+		b.WriteString(diffStat)
+		b.WriteString("\n```\n")
+	}
+	if len(l.History) > 0 {
+		b.WriteString("\n## Prior Round Findings (Verify Fixed Without Ignoring New Gaps)\n")
+		for _, h := range l.History {
+			fmt.Fprintf(&b, "- Round %d (%s at `%s`): %s", h.Round, strings.ToUpper(h.Verdict), short7(h.HeadSHA), h.Summary)
+			if h.Gaps != "" {
+				fmt.Fprintf(&b, " | Gaps: %s", h.Gaps)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("\n## Evaluation Rules (Anti-Proxy-Substitution)\n" +
+		"1. **Strict read-only:** Do NOT modify tracked repository files or live production databases. Throwaway repro scripts in `/tmp` are encouraged (clean up after).\n" +
+		"2. **Audit against the literal Original Goal, NOT the author's summary:** Do not treat passing unit tests, synthetic mocks, or clean diffs as proof of the real end-user journey.\n" +
+		"3. **Separate observed reality from assumptions:** Explicitly distinguish:\n" +
+		"   - What you **directly ran and observed** on real/mirrored data, real binaries, or real browser flows (desktop + 390px if UI changed).\n" +
+		"   - What was only covered by **unit tests or synthetic mocks**.\n" +
+		"   - What remains **unverified** or depends on external/upstream systems.\n" +
+		"4. **Separate delivery lifecycle states:** Never conflate `verified_local`, `pr_open`, `merged`, and `live_deployed`.\n" +
+		"5. **Fail closed on any real user-facing gap:** Issue `VERDICT: PASS` ONLY if you have concrete evidence that the literal Original Goal is satisfied with zero blocking defects. Otherwise issue `VERDICT: FAIL` with exact reproduction steps and file:line evidence.\n\n" +
+		"## Required Output Format\n" +
+		"- `VERDICT: PASS` or `VERDICT: FAIL`\n" +
+		"- `EVIDENCE:` concise bullet list of exact commands/checks run and observed results\n" +
+		"- `GAPS:` concrete remaining defects or unverified real-journey gaps (or `none`)\n" +
+		"- Exact recording command for the orchestrator:\n" +
+		"  `wp loop record --verdict <pass|fail> --verifier-model <your-model> [--verifier-ref <thread-or-subagent-id>] --summary \"<one-line verdict>\" --evidence \"<concrete observed evidence>\" [--gaps \"<remaining gaps>\"]`\n")
+	c.println(b.String())
+	return nil
+}
+
+func cmdLoopRecord(c *cli, args []string) error {
+	fs := c.flags()
+	verdict := fs.String("verdict", "", "pass or fail")
+	summary := fs.String("summary", "", "concise verdict summary")
+	evidence := fs.String("evidence", "", "concrete observed evidence (required for pass)")
+	verifierModel := fs.String("verifier-model", "", "model that performed independent verification")
+	verifierRef := fs.String("verifier-ref", "", "child thread/subagent ID of the independent verifier")
+	gaps := fs.String("gaps", "", "remaining gaps (for fail)")
+	shaFlag := fs.String("sha", "", "expected HEAD commit SHA")
+	selfVerify := fs.Bool("self-verify", false, "human-only escape hatch when no independent verifier is available")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	v := strings.ToLower(strings.TrimSpace(*verdict))
+	if v != "pass" && v != "fail" {
+		return c.usage("--verdict must be pass or fail")
+	}
+	if strings.TrimSpace(*summary) == "" {
+		return c.usage("--summary is required")
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	_, cur := findLoopKeyForCLI(&c.state, sid, wd, true)
+	if cur == nil {
+		return errors.New("no active verification loop; start one with `wp loop start` or `/ralph`")
+	}
+	runDir := cmpStr(cur.Top, cmpStr(cur.Cwd, wd))
+	top := checkoutOf(runDir)
+	head := gitCurrentHead(cmpStr(top, runDir))
+	if *shaFlag != "" && head != "" && !commitMatches(*shaFlag, head) {
+		return fmt.Errorf("HEAD is %s, does not match --sha %s", short7(head), *shaFlag)
+	}
+
+	// Anti-gaming checks on PASS.
+	if v == "pass" {
+		if *selfVerify && cur.HumanArmed && inAgentShell(c) {
+			return errors.New("cannot use --self-verify on a user-armed loop from an agent shell; run a fresh independent verifier")
+		}
+		if top != "" && gitDirty(top) {
+			return errors.New("cannot record PASS with uncommitted changes in the working tree; commit first and re-verify")
+		}
+		if cur.CheckCmd != "" && (!cur.LastCheckPassed || (head != "" && cur.LastCheckSHA != head)) {
+			return fmt.Errorf("cannot record PASS: `%s` has not passed on current HEAD %s (run `wp loop check` first)", cur.CheckCmd, short7(head))
+		}
+		if len(strings.TrimSpace(*evidence)) < 15 {
+			return errors.New("cannot record PASS without concrete --evidence (at least 15 chars describing what was actually observed)")
+		}
+		if !cur.NoVerifier && !*selfVerify && strings.TrimSpace(*verifierModel) == "" {
+			return errors.New("cannot record PASS without --verifier-model (name the fresh independent verifier model)")
+		}
+	}
+
+	var updated *sessionLoop
+	err := c.updateState(func(s *State) {
+		k, l := findLoopKeyForCLI(s, sid, wd, true)
+		if l == nil {
+			return
+		}
+		now := time.Now()
+		model := strings.TrimSpace(*verifierModel)
+		if model == "" && *selfVerify {
+			model = "self-verified"
+		}
+		l.History = append(l.History, loopRoundRecord{
+			Round:         l.Round,
+			HeadSHA:       head,
+			Verdict:       v,
+			VerifierModel: model,
+			VerifierRef:   strings.TrimSpace(*verifierRef),
+			Summary:       strings.TrimSpace(*summary),
+			Evidence:      strings.TrimSpace(*evidence),
+			Gaps:          strings.TrimSpace(*gaps),
+			At:            now,
+		})
+		l.LastVerifySHA = head
+		l.LastVerifyVerdict = v
+		l.LastVerifyModel = model
+		l.LastVerifyRef = strings.TrimSpace(*verifierRef)
+		l.LastVerifySummary = strings.TrimSpace(*summary)
+		l.StageNudgeKey = ""
+		l.StageNudges = 0
+		l.UpdatedAt = now
+		if v == "fail" {
+			if head != "" && head == l.LastFailHead {
+				l.NoProgressStreak++
+			} else {
+				l.NoProgressStreak = 1
+			}
+			l.LastFailHead = head
+			l.Round++
+			l.Phase = "work"
+		} else {
+			l.NoProgressStreak = 0
+			if l.RequireShip && (head == "" || l.ShippedHead != head) {
+				l.Phase = "ship"
+			} else if l.DeployURL != "" && head != "" && l.VerifiedDeploySHA != head {
+				l.Phase = "deploy"
+			} else {
+				l.Phase = "done"
+			}
+		}
+		s.Loops[k] = l
+		cp := *l
+		updated = &cp
+	})
+	if err != nil {
+		return err
+	}
+	if c.asJSON {
+		b, _ := json.Marshal(updated)
+		return c.emit(b, nil)
+	}
+	if v == "pass" {
+		c.printf("Recorded PASS on HEAD %s (verifier: %s).\n", short7(head), cmpStr(updated.LastVerifyModel, "self"))
+		if updated.Phase == "ship" {
+			c.println("Next: ship cleanly via `wp ship`.")
+		}
+		return nil
+	}
+	c.printf("Recorded FAIL on HEAD %s — advancing to round %d/%d.\n", short7(head), updated.Round, updated.MaxRounds)
+	if updated.NoProgressStreak >= 2 {
+		c.println("Stall warning: 2+ failed rounds on the same HEAD — diagnose root architectural cause before patching again.")
+	}
+	return nil
+}
+
+func cmdLoopStop(c *cli, args []string) error {
+	fs := c.flags()
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	if inAgentShell(c) {
+		if _, active := findLoopKeyForCLI(&c.state, sid, wd, true); active != nil && active.HumanArmed {
+			return errors.New("cannot stop a user-armed loop from an agent shell; ask the user to type `/ralph stop` or run `wp loop stop` directly")
+		}
+	}
+	stopped := c.stopLoop(sid, wd, false)
+	if stopped == nil {
+		c.println("No active verification loop in this session/checkout.")
+		return nil
+	}
+	c.printf("Stopped %s loop %s (round %d/%d).\n", stopped.Mode, stopped.ID, stopped.Round, stopped.MaxRounds)
+	return nil
+}

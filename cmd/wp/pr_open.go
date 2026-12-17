@@ -514,6 +514,9 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 			}
 		}
 	}
+	if armed || babysat {
+		c.recordLoopShip(c.thisSession(), cwdCheckout())
+	}
 	if (armed || babysat) && c.agentHeader() != "" {
 		if turn.putOff != "" {
 			c.println(turn.putOff)
