@@ -53,17 +53,6 @@ func (e *escapeEnv) link(t *testing.T, issue int64, pr int) {
 	}
 }
 
-func (e *escapeEnv) record(t *testing.T, pr int64, intro FixIntroducerInput, method string) {
-	t.Helper()
-	in := FixTraceInput{PR: pr, Machine: "m", Commit: "placed", Method: method, Lines: intro.Lines, Files: []FixFileInput{{Path: "internal/core/forge.go", Lines: 2}}}
-	if intro.Merge != "" {
-		in.Introducers = []FixIntroducerInput{intro}
-	}
-	if err := e.s.RecordFixTrace(e.ctx, e.admin, in); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // planOf returns the EXPLAIN QUERY PLAN detail lines of a query.
 func (e *escapeEnv) planOf(t *testing.T, q string, args ...any) []string {
 	t.Helper()
