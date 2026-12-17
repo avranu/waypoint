@@ -883,7 +883,8 @@ func (s *Service) collectForgeSyncSnapshot(
 		_ = rows.Close()
 	}
 
-	// 3. Open/draft PRs carrying an active forge-sync halt notice comment.
+	// 3. Open/draft PRs carrying an active halt notice from the account the
+	// forge's mirror posts as. Its relays are other people's words, not notices.
 	rows, err = s.db.R.QueryContext(ctx, `
 		SELECT p.number, p.repo, p.title, rc.body
 		FROM review_comments rc
@@ -894,7 +895,8 @@ func (s *Service) collectForgeSyncSnapshot(
 			AND p.state IN ('open', 'draft')
 			AND rc.gone_at IS NULL
 			AND rc.resolved = 0
-			AND (lower(rc.author) LIKE '%forge-sync%' OR (f.mirror_account != '' AND lower(rc.author) = lower(f.mirror_account)))
+			AND f.mirror_account != '' AND lower(rc.author) = lower(f.mirror_account)
+			AND rc.relay_author = ''
 			AND (
 				lower(rc.body) LIKE '%gitleaks%'
 				OR lower(rc.body) LIKE '%forge-sync halted%'

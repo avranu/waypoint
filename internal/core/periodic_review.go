@@ -574,22 +574,32 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 	if isPeriodicRunTerminal(rec.Status) {
 		return rec.toPublic(actor), nil
 	}
-	if rec.RunnerJobID != nil && *rec.RunnerJobID > 0 {
-		s.cancelStepJob(ctx, *rec.RunnerJobID, "periodic review cancelled")
-	}
-	if rec.VerifyJobID != nil && *rec.VerifyJobID > 0 {
-		s.cancelStepJob(ctx, *rec.VerifyJobID, "periodic review cancelled")
-	}
 	nowMS := s.nowMS()
+	// The run and its jobs end in one write, so a cancel that fails leaves both
+	// going. The jobs are those it has now, not those rec was read with.
 	err = s.write(ctx, actor, func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `
+		var reviewJob, verifyJob sql.NullInt64
+		err := t.QueryRowContext(ctx, `
 			UPDATE periodic_review_runs
 			SET status = ?, error = ?, finished_at = ?
-			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)
+			RETURNING runner_job_id, verify_job_id`,
 			periodicreview.StatusCancelled, "cancelled by user", nowMS,
 			runID, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed, periodicreview.StatusCancelled,
-		); err != nil {
+		).Scan(&reviewJob, &verifyJob)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // it ended meanwhile
+		}
+		if err != nil {
 			return err
+		}
+		for _, job := range []sql.NullInt64{reviewJob, verifyJob} {
+			if !job.Valid {
+				continue
+			}
+			if err := t.finishRunnerJob(ctx, job.Int64, "cancelled", nil, nil, "periodic review cancelled"); err != nil {
+				return err
+			}
 		}
 		t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusCancelled})
 		return nil
@@ -597,6 +607,7 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 	if err != nil {
 		return nil, err
 	}
+	s.kickRunners()
 	return s.GetPeriodicReviewRun(ctx, actor, runID)
 }
 
@@ -1071,6 +1082,12 @@ func (s *Service) dispatchPeriodicReviewRun(
 			// CheckPeriodicReviews dispatches queued runs in the background.
 			return
 		}
+		// Claimed before the gateway is asked: a run this can't claim costs no
+		// paid call, and one it did can't be dispatched, and paid for, again.
+		rec.Model = "gateway/automation"
+		if !s.markPeriodicRunRunning(ctx, runID, p.ID, rec.Model, 0, true) {
+			return
+		}
 		loadPeriodicReviewSchemas()
 		gwPrompt := periodicreview.BuildGatewayReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
 		var outRaw json.RawMessage
@@ -1078,37 +1095,15 @@ func (s *Service) dispatchPeriodicReviewRun(
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
 			gwPrompt, periodicReviewSchema, &outRaw)
 		if aiErr == nil {
-			var updated bool
-			if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-				res, err := t.ExecContext(ctx, `
-					UPDATE periodic_review_runs
-					SET status = ?, model = ?
-					WHERE id = ? AND status = ?`,
-					periodicreview.StatusRunning, cmp(modelName, "gateway/automation"), runID,
-					periodicreview.StatusQueued,
-				)
-				if err != nil {
-					return err
-				}
-				if n, _ := res.RowsAffected(); n > 0 {
-					updated = true
-				}
-				return nil
-			}); werr != nil {
-				s.log.WarnContext(ctx, "mark gateway periodic review running", "run", runID, "err", werr)
-			}
-			if !updated {
-				return
-			}
-			rec, recErr := s.periodicRunRow(ctx, runID)
-			if recErr == nil {
-				s.finishPrimaryReview(ctx, rec, cfg, ownerID, string(outRaw), outRaw, "")
-				return
-			}
-			lastErr = recErr
-		} else {
-			lastErr = aiErr
+			rec.Model = cmp(modelName, rec.Model)
+			s.finishPrimaryReview(ctx, rec, cfg, ownerID, string(outRaw), outRaw, "")
+			return
 		}
+		if ctx.Err() != nil {
+			s.requeuePeriodicRun(context.WithoutCancel(ctx), runID)
+			return
+		}
+		lastErr = aiErr
 	}
 
 	why := "no online runner available for configured periodic review models"
@@ -1121,8 +1116,23 @@ func (s *Service) dispatchPeriodicReviewRun(
 	s.failPeriodicReviewRun(ctx, rec, ownerID, why)
 }
 
-// markPeriodicRunRunning moves a run to running. With firstDispatch the run must
-// still be queued, so a manual trigger and the queued-run sweep cannot both claim it.
+// requeuePeriodicRun puts back a run whose gateway call a shutdown interrupted,
+// for the first tick after the restart.
+func (s *Service) requeuePeriodicRun(ctx context.Context, runID int64) {
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_runs SET status = ?, model = ''
+			WHERE id = ? AND status = ? AND runner_job_id IS NULL`,
+			periodicreview.StatusQueued, runID, periodicreview.StatusRunning)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "requeue interrupted periodic review", "run", runID, "err", err)
+	}
+}
+
+// markPeriodicRunRunning moves a run to running, on runner job jobID or, when
+// that is 0, on the gateway. With firstDispatch the run must still be queued, so
+// a manual trigger and the queued-run sweep cannot both claim it.
 func (s *Service) markPeriodicRunRunning(ctx context.Context, runID, projectID int64, model string, jobID int64, firstDispatch bool) bool {
 	var updated bool
 	onlyFrom := ""
@@ -1134,7 +1144,7 @@ func (s *Service) markPeriodicRunRunning(ctx context.Context, runID, projectID i
 			UPDATE periodic_review_runs
 			SET status = ?, model = ?, runner_job_id = ?
 			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`+onlyFrom,
-			periodicreview.StatusRunning, model, jobID, runID,
+			periodicreview.StatusRunning, model, sql.NullInt64{Int64: jobID, Valid: jobID != 0}, runID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
 		)
 		if err != nil {
@@ -1335,10 +1345,10 @@ func (s *Service) finishPrimaryReview(
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `
 			UPDATE periodic_review_runs
-			SET report_json = ?, report_text = ?, findings_count = ?,
+			SET model = ?, report_json = ?, report_text = ?, findings_count = ?,
 				filed_issues_json = ?, filed_requests_json = ?
 			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
-			string(repBytes), answer, len(rep.Findings),
+			rec.Model, string(repBytes), answer, len(rep.Findings),
 			string(issuesBytes), string(reqsBytes),
 			rec.ID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
