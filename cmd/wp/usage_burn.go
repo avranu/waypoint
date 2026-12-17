@@ -35,7 +35,7 @@ type burnPrice struct {
 // burnFallbackPrices are used when a model has no prefix match in the server's
 // price table (or when the table has not been fetched). They are exactly the
 // rows seeded in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
-// 0323_claude_model_prices.sql), no more and no less, so the CLI prices no id
+// 0326_claude_model_prices.sql), no more and no less, so the CLI prices no id
 // the server leaves unpriced (TestBurnFallbackMatchesSeed checks both ways).
 var burnFallbackPrices = []burnPrice{
 	{"claude-fable-5-2", 8, 40, 10, 16, 0.2},

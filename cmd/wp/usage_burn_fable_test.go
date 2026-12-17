@@ -182,7 +182,7 @@ func TestGuardModelRuleCountsUnlistedModel(t *testing.T) {
 }
 
 // Every row seeded in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
-// 0323_claude_model_prices.sql) must agree with burnFallbackPrices across all
+// 0326_claude_model_prices.sql) must agree with burnFallbackPrices across all
 // five rate columns so offline CLI pricing never drifts from the server seed.
 func TestBurnFallbackMatchesSeed(t *testing.T) {
 	ctx := context.Background()
