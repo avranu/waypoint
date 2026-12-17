@@ -622,3 +622,72 @@ func TestPruneCIKeepsSpentReruns(t *testing.T) {
 		t.Errorf("closed: manual_reruns %d, want the head gone", got)
 	}
 }
+
+// When a PR's own runs have no failure because the failing check came from an
+// ended merge-line candidate, RerunPullRequest explains why it cannot be
+// re-run instead of saying "nothing failed on".
+func TestRerunPullRequestEjectedCandidate(t *testing.T) {
+	insertFailedCand := func(t *testing.T, be *bsEnv, pr *PullRequest) {
+		t.Helper()
+		heads := fmt.Sprintf(`[{"pr_id":%d,"number":%d,"sha":%q}]`, pr.ID, pr.Number, pr.HeadSHA)
+		now := be.s.nowMS()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, end_reason, created_at, ended_at)
+			VALUES (?, ?, ?, ?, 'base1111aaaa', ?, 0, 'wp-queue/main/7', 'cand2222bbbb', 'failed', 'failed', ?, ?)`,
+			pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, heads, now-60_000, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("with posted candidate check", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.s.Forges = &rerunForge{shipForge: be.sg}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = 'failed' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.seedFailedCheck(pr, "ci / lint (push)", "=== golangci failed (exit 137) ===\n")
+		insertFailedCand(t, be, pr)
+		_, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, "")
+		if err == nil || !IsInvalid(err) ||
+			!strings.Contains(err.Error(), "ended merge-line candidate") ||
+			!strings.Contains(err.Error(), "ci / lint (push)") ||
+			strings.Contains(err.Error(), "nothing failed on") {
+			t.Fatalf("ejected candidate: %v", err)
+		}
+		if got := be.manualReruns(); got != 0 {
+			t.Errorf("manual_reruns %d, want 0", got)
+		}
+	})
+
+	t.Run("head green without posted check (empty failedChecks fallback)", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.s.Forges = &rerunForge{shipForge: be.sg}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = 'passed' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		insertFailedCand(t, be, pr)
+		_, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, "")
+		if err == nil || !IsInvalid(err) ||
+			!strings.Contains(err.Error(), "its failure came from an ended merge-line candidate") ||
+			strings.Contains(err.Error(), "nothing failed on") {
+			t.Fatalf("ejected candidate without posted check: %v", err)
+		}
+		if got := be.manualReruns(); got != 0 {
+			t.Errorf("manual_reruns %d, want 0", got)
+		}
+	})
+
+	t.Run("not ejected", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.s.Forges = &rerunForge{shipForge: be.sg}
+		_, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, "")
+		if err == nil || !IsInvalid(err) || !strings.Contains(err.Error(), "nothing failed on") {
+			t.Fatalf("not ejected: %v", err)
+		}
+		if got := be.manualReruns(); got != 0 {
+			t.Errorf("manual_reruns %d, want 0", got)
+		}
+	})
+}
