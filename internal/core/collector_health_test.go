@@ -482,3 +482,67 @@ func TestCollectorNewStalledRepoTellsEarly(t *testing.T) {
 		t.Fatalf("told again with no new repo: %v", got)
 	}
 }
+
+// TestCollectorIgnoresUnmountedReposWhenRunnerInventoryExists proves WP-2516:
+// once active runners have recorded local checkouts, repos with no local
+// runner checkout do not permanently stall escape traces or fix proofs, while
+// mounted repos that actually stop producing output still stall and alert.
+func TestCollectorIgnoresUnmountedReposWhenRunnerInventoryExists(t *testing.T) {
+	c := newCollectorEnv(t)
+	now := c.clockNow()
+	if _, err := c.s.db.W.ExecContext(c.ctx, `INSERT INTO runners(owner_id, name, allowed_dirs, online, last_seen_at, created_at)
+		VALUES (?, 'chiron', '["/src"]', 1, ?, ?)`, c.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.s.db.W.ExecContext(c.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cwd, repo, worktree, project_id, started_at, last_seen_at)
+		VALUES (?, 'chiron', 'cli-1', '/src/mounted', 'o/mounted', 0, ?, ?, ?)`, c.admin.User.ID, c.proj.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unmounted repo waiting 72h for both escape traces and fix proofs.
+	c.fixIn(t, "o/unmounted", 1, 72*time.Hour)
+	unmProofPR := c.fixIn(t, "o/unmounted", 2, 72*time.Hour)
+	c.traceSha(t, unmProofPR, "fix-unm", 72*time.Hour)
+	if _, err := c.s.db.W.ExecContext(c.ctx, `INSERT INTO escapes(issue_id, pr_id, project_id, stage, detector, fixed_at, created_at)
+		SELECT el.issue_id, ?, ?, 'prod', 'person', 1, 1 FROM external_links el WHERE el.number = 2 AND el.repo = 'o/unmounted'`, unmProofPR, c.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mounted repo has fresh output.
+	mntPR := c.fixIn(t, "o/mounted", 3, 72*time.Hour)
+	c.traceSha(t, mntPR, "fix-mnt", time.Hour)
+	if _, err := c.s.db.W.ExecContext(c.ctx, `INSERT INTO escapes(issue_id, pr_id, project_id, stage, detector, fixed_at, created_at)
+		SELECT el.issue_id, ?, ?, 'prod', 'person', 1, 1 FROM external_links el WHERE el.number = 3 AND el.repo = 'o/mounted'`, mntPR, c.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.s.db.W.ExecContext(c.ctx, `INSERT INTO fix_proofs(pr_id, outcome, proved_at) VALUES (?, 'proven', ?)`, mntPR, now.Add(-time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	c.s.CheckCollectorHealth(c.ctx)
+	if h := c.health(t, traces); h.Stalled {
+		t.Fatalf("unmounted repo stalled escape traces: %+v", h)
+	}
+	if h := c.health(t, "fix proofs"); h.Stalled {
+		t.Fatalf("unmounted repo stalled fix proofs: %+v", h)
+	}
+	if got := c.alerts(t); len(got) != 0 {
+		t.Fatalf("unexpected alerts for unmounted repos: %v", got)
+	}
+
+	// Once the mounted repo itself has work waiting >48h without fresh output,
+	// it must still stall and alert admins.
+	c.setClock(now.Add(72 * time.Hour))
+	if _, err := c.s.db.W.ExecContext(c.ctx, `UPDATE runners SET last_seen_at = ?`, c.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	c.fixIn(t, "o/mounted", 4, 60*time.Hour)
+	c.s.CheckCollectorHealth(c.ctx)
+	if h := c.health(t, traces); !h.Stalled {
+		t.Fatalf("mounted repo stall was hidden: %+v", h)
+	}
+	a := c.alerts(t)
+	if len(a) != 1 || !strings.Contains(a[0], "o/mounted") || strings.Contains(a[0], "o/unmounted") {
+		t.Fatalf("alerts = %v", a)
+	}
+}

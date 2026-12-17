@@ -996,3 +996,102 @@ func TestCheckJobHealthConcurrentWithWrites(t *testing.T) {
 		t.Errorf("single hold within 24h should not alert admins, got %v", notices)
 	}
 }
+
+// TestAutoAckRotatesTruncatedPermanent404AndEmpty409Repos proves WP-2516:
+// (1) HTTP 409 "Git Repository is empty." and "no such repo" are classified as
+// permanent errors, and (2) when >4 permanent errors are due for reminder at
+// once, truncated entries keep their old alerted_at instead of being silenced
+// for 7 more days, so they rotate into the next digest after the 6h cooldown
+// and auto-ack cleanly.
+func TestAutoAckRotatesTruncatedPermanent404AndEmpty409Repos(t *testing.T) {
+	e := newEnv(t)
+	e.quietLog()
+	e.s.started = e.clockNow()
+	now := e.clockNow()
+	targets := []struct {
+		src, msg, target, detail string
+	}{
+		{"CI history re-tier", "CI history re-tier: read runs", "r1/gone", `err="GET /repos/r1/gone/actions/runs: HTTP 404"`},
+		{"CI history re-tier", "CI history re-tier: read runs", "r2/gone", `err="GET /repos/r2/gone/actions/runs: HTTP 404"`},
+		{"CI history re-tier", "CI history re-tier: read runs", "r3/gone", `err="GET /repos/r3/gone/actions/runs: HTTP 404"`},
+		{"CI history re-tier", "CI history re-tier: read runs", "r4/gone", `err="GET /repos/r4/gone/actions/runs: HTTP 404"`},
+		{"instruction history backfill", "instruction history backfill", "Assistant/Tools", `err="GET /repos/Assistant/Tools/commits: HTTP 409 {\"message\":\"Git Repository is empty.\"}"`},
+		{"merged branches", "branch sweep skipped: the forge has no such repo", "UrbanLens/infrastructure", `err="read the default branch: no such repo"`},
+	}
+	for _, x := range targets {
+		e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
+			VALUES (?, ?, ?, 'warn', ?, ?, 20, ?, 20, ?, ?)`,
+			x.src, x.msg, x.target, now.Add(-15*24*time.Hour).UnixMilli(), now.UnixMilli(),
+			now.Add(-15*24*time.Hour).UnixMilli(), x.detail, now.Add(-8*24*time.Hour).UnixMilli())
+	}
+
+	// Pass 1: first 4 displayed in digest and auto-acked; 5th & 6th truncated
+	// and left unacked WITHOUT bumping their alerted_at.
+	e.s.CheckJobHealth(e.ctx)
+	for _, x := range targets[:4] {
+		if p := e.problemOf(x.src, x.msg, x.target); p == nil || p.AckedAt == nil {
+			t.Fatalf("pass 1: %s should be auto-acked: %+v", x.target, p)
+		}
+	}
+	for _, x := range targets[4:] {
+		if p := e.problemOf(x.src, x.msg, x.target); p == nil || p.AckedAt != nil {
+			t.Fatalf("pass 1: truncated %s should remain unacked: %+v", x.target, p)
+		}
+	}
+
+	// 1 minute later (inside 6h cooldown): truncated items stay unacked.
+	e.pass(time.Minute)
+	e.s.CheckJobHealth(e.ctx)
+	for _, x := range targets[4:] {
+		if p := e.problemOf(x.src, x.msg, x.target); p == nil || p.AckedAt != nil {
+			t.Fatalf("cooldown: truncated %s should remain unacked: %+v", x.target, p)
+		}
+	}
+
+	// After the 6h cooldown (NOT 7 days!), the remaining 2 rotate into the
+	// digest and auto-ack immediately.
+	e.pass(adminNoticeCooldown)
+	e.s.CheckJobHealth(e.ctx)
+	for _, x := range targets[4:] {
+		if p := e.problemOf(x.src, x.msg, x.target); p == nil || p.AckedAt == nil {
+			t.Fatalf("after 6h cooldown: %s should rotate in and auto-ack: %+v", x.target, p)
+		}
+	}
+}
+
+// TestServerStatusProblemsSnapshotMatchesCounts proves WP-2516: ServerStatus
+// evaluates out.Problems and ProblemsOpen/ProblemsPersistent from one
+// consistent read snapshot at the same timestamp, even when a problem sits
+// right on the problemHold persistence boundary or after saveJobHealth.
+func TestServerStatusProblemsSnapshotMatchesCounts(t *testing.T) {
+	e := newEnv(t)
+	e.quietLog()
+	now := e.clockNow()
+	// Seed 2 persistent unacked problems, 1 acknowledged persistent problem,
+	// and 1 non-persistent open problem.
+	ms := func(ago time.Duration) int64 { return now.Add(-ago).UnixMilli() }
+	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
+		VALUES ('sync', 'err', 'p1', 'warn', ?, ?, 5, ?, 5),
+		       ('sync', 'err', 'p2', 'warn', ?, ?, 5, ?, 5),
+		       ('sync', 'err', 'fresh', 'warn', ?, ?, 1, ?, 1)`,
+		ms(problemHold), ms(time.Hour), ms(problemHold),
+		ms(48*time.Hour), ms(time.Hour), ms(48*time.Hour),
+		ms(time.Hour), ms(time.Minute), ms(time.Hour))
+	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, acked_at, acked_by, ack_reason)
+		VALUES ('sync', 'err', 'acked', 'warn', ?, ?, 5, ?, 5, ?, ?, 'expected')`,
+		ms(48*time.Hour), ms(time.Hour), ms(48*time.Hour), ms(time.Hour), e.admin.User.ID)
+
+	st, err := e.s.ServerStatus(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listedPersUnack := 0
+	for _, p := range st.Problems {
+		if p.Persistent && p.AckedAt == nil {
+			listedPersUnack++
+		}
+	}
+	if st.ProblemsOpen != 4 || st.ProblemsPersistent != 2 || listedPersUnack != st.ProblemsPersistent {
+		t.Fatalf("status open=%d persistent=%d listedPersUnack=%d (want 4, 2, 2)", st.ProblemsOpen, st.ProblemsPersistent, listedPersUnack)
+	}
+}

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/decide"
 )
 
 // jevModel is the decision model asked for; the gateway resolves it.
@@ -38,7 +40,7 @@ type deciderLLM interface {
 }
 
 // errNoDecider: no decision model is set up.
-var errNoDecider = errors.New("no decision model")
+var errNoDecider = decide.ErrNoDecider
 
 // Decide asks the gateway's decision model questions about state, and
 // returns the answers and the versioned model that gave them.
@@ -102,10 +104,136 @@ func checkProbabilities(ans map[string]jevAnswer) error {
 // requests, in metrics and in the gateway's waits.
 const decisionSuffix = "/decision"
 
-// decide asks the gateway's decision model questions about state for task. The
-// model is named as runAI names one ("LLM gateway · jev-1.14.0"). errNoDecider
-// when there is no LLM gateway.
+// decide asks the configured decision chain (WP-ADR171) questions about state
+// for task: local WAYPOINT_DECIDE_URL first, then the gateway's /v1/systemone
+// (jev-latest), then free reasoning classifier fallback so a broken or cooled-
+// down jev-latest endpoint cleanly fails over across all callers (task_safety,
+// goal_drift_flags, review_again, nitpicks). The model is named as runAI names
+// one ("LLM gateway · jev-1.14.0"). errNoDecider when no backend is set up.
 func (s *Service) decide(ctx context.Context, task, state string, questions map[string]jevQuestion) (map[string]jevAnswer, string, error) {
+	dqs := make(map[string]decide.Question, len(questions))
+	for k, q := range questions {
+		dqs[k] = decide.Question{
+			Type:         decide.QuestionType(q.Type),
+			Instructions: q.Instructions,
+			Criteria:     q.Criteria,
+		}
+	}
+
+	var backends []decide.Decider
+	if strings.TrimSpace(s.cfg.DecideURL) != "" {
+		local, err := s.configuredDecider()
+		if err != nil {
+			s.log.WarnContext(ctx, "configure decision endpoint", "task", task, "err", err)
+		} else if local != nil {
+			backends = append(backends, local)
+		}
+	}
+
+	var reasoning decide.Decider
+	if freeChain, err := s.alignmentFreeChain(ctx); err != nil {
+		s.log.WarnContext(ctx, "resolve free decision chain", "task", task, "err", err)
+	} else if len(freeChain) > 0 {
+		reasoning = decide.NewReasoningClassifierAdapter("free-reasoning", false, func(rctx context.Context, system, prompt string, _ map[string]any, out any) (string, int64, int64, error) {
+			rctx, sink := withUsageSink(withGatewayRouting(aiContext(rctx, task+decisionSuffix), alignmentFreeRouting()))
+			loadAlignmentSchemas()
+			used, _, err := s.runChain(rctx, freeChain, system, prompt, alignmentClassifierSchema, out, jevTimeout)
+			tin, tout := sink.tokens()
+			usageSinkOf(ctx).addTokens(tin, tout)
+			if err != nil {
+				return "", tin, tout, err
+			}
+			return used.Model, tin, tout, nil
+		})
+	}
+
+	if _, ok := s.LLM.(deciderLLM); ok && s.gatewayWith(ctx, GatewayDecide) != 0 {
+		backends = append(backends, &gatewayJevDecider{s: s, task: task, hasFallback: reasoning != nil})
+	}
+	if reasoning != nil {
+		backends = append(backends, reasoning)
+	}
+
+	chain := decide.NewChainDecider(decide.ChainConfig{AllowPaid: true}, backends...)
+	resp, err := chain.Decide(aiContext(ctx, task+decisionSuffix), decide.Request{
+		State:     state,
+		Questions: dqs,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	ans := make(map[string]jevAnswer, len(resp.Answers))
+	for k, a := range resp.Answers {
+		ans[k] = jevAnswer{
+			Type:          a.Type,
+			Noul:          a.Noul,
+			Choice:        a.Choice,
+			Confidence:    a.Confidence,
+			Probabilities: a.Probabilities,
+		}
+	}
+	model := resp.Model
+	if model == "" {
+		model = resp.Backend
+	} else if resp.Backend != "" && resp.Backend != "gateway-jev" && !strings.Contains(model, " · ") {
+		model = resp.Backend + " · " + model
+	}
+	return ans, model, nil
+}
+
+// gatewayJevDecider adapts Service.decideGateway (the gateway's /v1/systemone)
+// to decide.Decider for Service.decide's ChainDecider.
+type gatewayJevDecider struct {
+	s           *Service
+	task        string
+	hasFallback bool
+}
+
+func (g *gatewayJevDecider) Name() string { return "gateway-jev" }
+func (g *gatewayJevDecider) Paid() bool   { return true }
+
+func (g *gatewayJevDecider) Decide(ctx context.Context, req decide.Request) (*decide.Response, error) {
+	jqs := make(map[string]jevQuestion, len(req.Questions))
+	for k, q := range req.Questions {
+		jqs[k] = jevQuestion{
+			Type:         string(q.Type),
+			Instructions: q.Instructions,
+			Criteria:     q.Criteria,
+		}
+	}
+	cctx, sink := withUsageSink(ctx)
+	start := time.Now()
+	ans, model, err := g.s.decideGateway(cctx, g.task, req.State, jqs, g.hasFallback)
+	tin, tout := sink.tokens()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]decide.Answer, len(ans))
+	for k, a := range ans {
+		out[k] = decide.Answer{
+			Type:          a.Type,
+			Noul:          a.Noul,
+			Choice:        a.Choice,
+			Confidence:    a.Confidence,
+			Probabilities: a.Probabilities,
+		}
+	}
+	return &decide.Response{
+		Model:      model,
+		Backend:    g.Name(),
+		Paid:       true,
+		Answers:    out,
+		TokensIn:   tin,
+		TokensOut:  tout,
+		DurationMS: time.Since(start).Milliseconds(),
+		Chunks:     1,
+	}, nil
+}
+
+// decideGateway asks the gateway's /v1/systemone decision model directly.
+// Callers should use Service.decide (which chains configured local, gateway,
+// and free-reasoning fallbacks via decide.ChainDecider).
+func (s *Service) decideGateway(ctx context.Context, task, state string, questions map[string]jevQuestion, hasFallback bool) (map[string]jevAnswer, string, error) {
 	d, ok := s.LLM.(deciderLLM)
 	id := s.gatewayWith(ctx, GatewayDecide)
 	if !ok || id == 0 {
@@ -149,7 +277,11 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 		var le *llmError
 		if errors.As(err, &le) && jevModelUnavailable(le) {
 			until := s.now().Add(stockQuotaWait)
-			s.log.WarnContext(ctx, "decision model unavailable; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			if hasFallback {
+				s.log.InfoContext(ctx, "decision model unavailable; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			} else {
+				s.log.WarnContext(ctx, "decision model unavailable; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			}
 			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
 			return nil, "", &aiWaitError{until: until, why: "busy"}
 		}

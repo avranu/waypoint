@@ -461,8 +461,9 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 		if err != nil {
 			return err
 		}
+		shownSlots := max(jobDigestMaxItems-len(stuck), 0)
 		if canTell {
-			persistent, reminded, err = problemsToTell(ctx, t, now)
+			persistent, reminded, err = problemsToTell(ctx, t, now, shownSlots)
 			if err != nil {
 				return err
 			}
@@ -475,7 +476,6 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 				deferredLastMS, deferredRemaining = lastMS, remaining
 			}
 		}
-		shownSlots := max(jobDigestMaxItems-len(stuck), 0)
 		var shownReminded, truncatedReminded []int64
 		for _, r := range reminded {
 			if r.idx < shownSlots {
@@ -768,13 +768,16 @@ type remindedProblem struct {
 
 // problemsToTell marks the persistent problems the admins have not been told
 // of, or not for problemRemind, and returns them along with the problems that
-// received a repeat reminder.
-func problemsToTell(ctx context.Context, t *tx, now time.Time) (out []string, reminded []remindedProblem, err error) {
+// received a repeat reminder. Only the first shownSlots entries actually
+// displayed in jobDigest get alerted_at stamped; truncated entries keep their
+// prior alerted_at so they rotate into the next digest instead of waiting
+// another 7 days (WP-2516).
+func problemsToTell(ctx context.Context, t *tx, now time.Time, shownSlots int) (out []string, reminded []remindedProblem, err error) {
 	var ids []int64
 	err = rowsOf(ctx, t, `SELECT p.id, p.source, p.message, p.target, p.streak_since, p.streak_count, p.alerted_at IS NOT NULL, ?1 - p.streak_since - p.streak_away_ms - p.away_ms
 		FROM job_problems p LEFT JOIN job_health j ON j.name = p.source
 		WHERE `+persistentSQL+` AND p.acked_at IS NULL AND (p.alerted_at IS NULL OR p.alerted_at <= ?1 - ?4)
-		ORDER BY p.source, p.message, p.target`,
+		ORDER BY coalesce(p.alerted_at, 0), p.source, p.message, p.target`,
 		[]any{now.UnixMilli(), problemHold.Milliseconds(), problemMinCount, problemRemind.Milliseconds()}, func(rows *sql.Rows) error {
 			var p JobProblem
 			var since, up int64
@@ -782,7 +785,9 @@ func problemsToTell(ctx context.Context, t *tx, now time.Time) (out []string, re
 			if err := rows.Scan(&p.ID, &p.Source, &p.Message, &p.Target, &since, &p.StreakCount, &again, &up); err != nil {
 				return err
 			}
-			ids = append(ids, p.ID)
+			if !again || len(out) < shownSlots {
+				ids = append(ids, p.ID)
+			}
 			l := fmt.Sprintf("#%d %s: %d× over %s", p.ID, excerpt(p.label(), 60), p.StreakCount, spanText(time.Duration(max(up, 0))*time.Millisecond))
 			if again {
 				l += ", still unacknowledged"
@@ -994,8 +999,12 @@ func (s *Service) JobProblems(ctx context.Context, a *Actor, q JobProblemQuery) 
 }
 
 func (s *Service) jobProblems(ctx context.Context, q JobProblemQuery, id int64) ([]JobProblem, error) {
+	return jobProblemsAt(ctx, s.db.R, q, id, s.nowMS())
+}
+
+func jobProblemsAt(ctx context.Context, dbq queryer, q JobProblemQuery, id, nowMS int64) ([]JobProblem, error) {
 	where := []string{"1"}
-	args := []any{s.nowMS(), problemHold.Milliseconds(), problemMinCount}
+	args := []any{nowMS, problemHold.Milliseconds(), problemMinCount}
 	if !q.All {
 		where = append(where, "p.cleared_at IS NULL")
 	}
@@ -1014,7 +1023,7 @@ func (s *Service) jobProblems(ctx context.Context, q JobProblemQuery, id int64) 
 	args = append(args, limit)
 	out := []JobProblem{}
 	// #nosec G202 -- where is fixed text; the values are bound
-	err := rowsOf(ctx, s.db.R, `SELECT p.id, p.source, p.message, p.target, p.level, p.first_at, p.last_at, p.count, p.streak_since, p.streak_count,
+	err := rowsOf(ctx, dbq, `SELECT p.id, p.source, p.message, p.target, p.level, p.first_at, p.last_at, p.count, p.streak_since, p.streak_count,
 			max(?1 - p.streak_since - p.streak_away_ms - p.away_ms, 0), p.detail, `+persistentSQL+` AS persistent, p.cleared_at, p.acked_at, coalesce(u.username, ''), p.ack_reason
 		FROM job_problems p LEFT JOIN job_health j ON j.name = p.source LEFT JOIN users u ON u.id = p.acked_by
 		WHERE `+strings.Join(where, " AND ")+`

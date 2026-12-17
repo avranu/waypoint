@@ -211,7 +211,7 @@ type attach struct {
 // ignoredTypes are records the parser knows and takes no fact from.
 var ignoredTypes = setOf("file-history-snapshot", "file-history-delta", "queue-operation", "mode", "bridge-session", "atis-latch",
 	"last-prompt", "ai-title", "custom-title", "agent-name", "session-owner", "worktree-state", "tools-used", "cost-state",
-	"api-request-blob", "api-request-shape", "pr-link", "summary", "progress", "tag", "frame-link", "fork-context-ref",
+	"api-request-blob", "api-request-shape", "api-request-route", "pr-link", "summary", "progress", "tag", "frame-link", "fork-context-ref",
 	"artifact-autoreact-ledger", "artifact-comment-monitor", "relocated", "data-flow-records", "derived-from")
 
 var ignoredSystem = setOf("local_command", "stop_hook_summary", "away_summary", "bridge_status", "informational", "scheduled_task_fire",
@@ -219,7 +219,7 @@ var ignoredSystem = setOf("local_command", "stop_hook_summary", "away_summary", 
 
 var ignoredAttach = setOf("total_tokens_reminder", "deferred_tools_record", "environment", "prompt_snapshot", "hook_success",
 	"hook_additional_context", "date", "agent_listing_delta", "mcp_instructions_delta", "deferred_tools_delta", "session_context",
-	"credential_org", "auto_mode", "auto_mode_exit", "plan_mode_exit", "remote_session_change", "thinking_drop", "queued_command",
+	"credential_org", "auto_mode", "auto_mode_exit", "auto_mode_rules", "plan_mode_exit", "remote_session_change", "thinking_drop", "queued_command",
 	"task_status", "task_reminder", "hook_system_message", "hook_cancelled", "command_permissions", "hook_blocking_error",
 	"hook_non_blocking_error", "hook_stopped_continuation", "async_hook_response", "model", "structured_output", "poll_events",
 	"silent_turn_reminder", "read_truncation_notice", "repl_mcp_needs_auth", "repl_mcp_servers", "critical_system_reminder",
@@ -1033,6 +1033,39 @@ func (p *parser) attachment(r *rec, ts *int64, thread string) {
 			f.Bytes = a.Reread.Length
 		}
 		add(0, f)
+	case "context_sections":
+		var cs struct {
+			Sections []struct {
+				Name string  `json:"name"`
+				Text *string `json:"text"`
+			} `json:"sections"`
+		}
+		if err := json.Unmarshal(r.Attachment, &cs); err != nil {
+			p.undecoded("context_sections")
+		}
+		if len(cs.Sections) == 0 {
+			p.ignored("attachment/context_sections")
+		}
+		for i, sec := range cs.Sections {
+			add(i, InjectedFile{Kind: "context_sections", Name: strp(sec.Name), Bytes: sizeOf(sec.Text)})
+		}
+	case "pdf_reference":
+		var pdf struct {
+			Filename string `json:"filename"`
+			FilePath string `json:"filePath"`
+			Path     string `json:"path"`
+		}
+		if err := json.Unmarshal(r.Attachment, &pdf); err != nil {
+			p.undecoded("pdf_reference")
+		}
+		name := pdf.Filename
+		if name == "" {
+			name = pdf.FilePath
+		}
+		if name == "" {
+			name = pdf.Path
+		}
+		add(0, InjectedFile{Kind: "pdf_reference", Name: strp(name)})
 	case "":
 		p.unknown("attachment/(no type)")
 	default:

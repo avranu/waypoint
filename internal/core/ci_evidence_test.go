@@ -965,3 +965,44 @@ func TestKeepEvidenceYieldsWriteLockToConcurrentWriters(t *testing.T) {
 		t.Errorf("coverage = %+v, want complete with %d stmts", cov, 60*128*2)
 	}
 }
+
+// TestCITestsUsesCoveringAndPartialIndexes proves WP-2516: GET /api/v1/ci/tests
+// queries (summary, slow, flaky, failing) all use covering or narrow partial
+// indexes instead of random table lookups across millions of ci_test_runs rows.
+func TestCITestsUsesCoveringAndPartialIndexes(t *testing.T) {
+	e := newEnv(t)
+	since := e.clockNow().Add(-14 * 24 * time.Hour).UnixMilli()
+	base := append([]any{int64(1), "acme/app", since}, pkgArgs("")...)
+
+	plan := func(q string, args ...any) string {
+		t.Helper()
+		rows, err := e.s.db.R.QueryContext(e.ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN failed for %s: %v", q, err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, detail)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	if got := plan(ciTestsSummarySQL, base...); !strings.Contains(got, "COVERING INDEX ci_test_runs_test_at") {
+		t.Errorf("summary plan should use COVERING INDEX ci_test_runs_test_at:\n%s", got)
+	}
+	if got := plan(ciTestsSlowSQL, base...); !strings.Contains(got, "COVERING INDEX ci_test_runs_slow_pass") {
+		t.Errorf("slow plan should use COVERING INDEX ci_test_runs_slow_pass:\n%s", got)
+	}
+	if got := plan(ciTestsFlakySQL, append([]any{since}, base...)...); !strings.Contains(got, "ci_test_runs_fail_at") {
+		t.Errorf("flaky plan should use ci_test_runs_fail_at:\n%s", got)
+	}
+	if got := plan(ciTestsFailingSQL, append([]any{since}, base...)...); !strings.Contains(got, "ci_test_runs_default_fail") || !strings.Contains(got, "ci_test_runs_default") {
+		t.Errorf("failing plan should use ci_test_runs_default_fail and ci_test_runs_default:\n%s", got)
+	}
+}

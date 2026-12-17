@@ -174,7 +174,25 @@ func (s *Service) CITests(ctx context.Context, actor *Actor, in CITestsInput) (*
 func pkgArgs(pkg string) []any { return []any{pkg, pkg, len(pkg) + 1, pkg + "/"} }
 
 const ciTestsSummarySQL = `SELECT min(r.at), count(DISTINCT r.task_id), count(DISTINCT r.test_id), count(*)
-		FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)`
+		FROM ci_tests t CROSS JOIN ci_test_runs r INDEXED BY ci_test_runs_test_at ON r.test_id = t.id
+		WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)`
+
+const ciTestsSlowSQL = `SELECT t.package, t.name, count(*), CAST(avg(r.ms) AS INTEGER), max(r.ms)
+		FROM ci_tests t CROSS JOIN ci_test_runs r INDEXED BY ci_test_runs_slow_pass ON r.test_id = t.id
+		WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?) AND r.tier = '' AND r.outcome = 'pass'
+		GROUP BY r.test_id`
+
+const ciTestsFailingSQL = `WITH failed_default AS (
+			SELECT DISTINCT test_id
+			FROM ci_test_runs INDEXED BY ci_test_runs_default_fail
+			WHERE on_default = 1 AND outcome = 'fail' AND at >= ?
+		)
+		SELECT r.test_id, t.package, t.name, r.outcome, r.at, r.sha
+		FROM failed_default fd
+		JOIN ci_tests t ON t.id = fd.test_id
+		JOIN ci_test_runs r INDEXED BY ci_test_runs_default ON r.test_id = fd.test_id
+		WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?) AND r.on_default = 1 AND r.outcome IN ('pass', 'fail')
+		ORDER BY r.test_id, r.at DESC`
 
 const ciTestsFlakySQL = `WITH failed AS (
 			SELECT DISTINCT test_id
@@ -231,10 +249,7 @@ func (s *Service) ciTestsOf(ctx context.Context, r ciRepoRef, since int64, pkg, 
 		}
 	}
 	if view == "" || view == "slow" {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT t.package, t.name, count(*), CAST(avg(r.ms) AS INTEGER), max(r.ms)
-			FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id
-			WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?) AND r.tier = '' AND r.outcome = 'pass'
-			GROUP BY r.test_id`, base...)
+		rows, err := s.db.R.QueryContext(ctx, ciTestsSlowSQL, base...)
 		if err != nil {
 			return err
 		}
@@ -342,10 +357,8 @@ func (s *Service) ciRepoEvidence(ctx context.Context, r ciRepoRef, since int64) 
 
 // ciFailingOf adds the tests whose newest default-branch result failed.
 func (s *Service) ciFailingOf(ctx context.Context, r ciRepoRef, since int64, base []any, out *CITests) error {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT r.test_id, t.package, t.name, r.outcome, r.at, r.sha
-		FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id
-		WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?) AND r.on_default = 1 AND r.outcome IN ('pass', 'fail')
-		ORDER BY r.test_id, r.at DESC`, base...)
+	failArgs := append([]any{since}, base...)
+	rows, err := s.db.R.QueryContext(ctx, ciTestsFailingSQL, failArgs...)
 	if err != nil {
 		return err
 	}
@@ -387,12 +400,39 @@ func (s *Service) ciFailingOf(ctx context.Context, r ciRepoRef, since int64, bas
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if len(order) == 0 {
+		return nil
+	}
+	otherRefs := map[int64]int{}
+	oargs := make([]any, 0, len(order)+1)
+	oargs = append(oargs, since)
 	for _, id := range order {
-		a := byTest[id]
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM ci_test_runs WHERE test_id = ? AND at >= ? AND on_default = 0 AND outcome = 'fail'`,
-			id, since).Scan(&a.x.OtherRefs); err != nil {
+		oargs = append(oargs, id)
+	}
+	// #nosec G202 -- only placeholders are joined
+	orows, err := s.db.R.QueryContext(ctx, `SELECT test_id, count(*)
+		FROM ci_test_runs INDEXED BY ci_test_runs_fail_at
+		WHERE outcome = 'fail' AND at >= ? AND on_default = 0 AND test_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(order)), ",")+`)
+		GROUP BY test_id`, oargs...)
+	if err != nil {
+		return err
+	}
+	for orows.Next() {
+		var id int64
+		var n int
+		if err := orows.Scan(&id, &n); err != nil {
+			orows.Close()
 			return err
 		}
+		otherRefs[id] = n
+	}
+	orows.Close()
+	if err := orows.Err(); err != nil {
+		return err
+	}
+	for _, id := range order {
+		a := byTest[id]
+		a.x.OtherRefs = otherRefs[id]
 		out.Failing = append(out.Failing, a.x)
 	}
 	return nil
