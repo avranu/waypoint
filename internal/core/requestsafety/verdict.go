@@ -13,18 +13,30 @@ const (
 	RetryCap  = 24 * time.Hour
 )
 
-// CleanFlags deduplicates flags, ordering known flags in canonical Flags order
-// and keeping any unknown flags last (trimmed and clipped to 30 runes).
+// CleanFlags deduplicates flags after trimming whitespace, ordering known flags
+// in canonical Flags order and keeping any unknown flags last (clipped to 30
+// runes).
 func CleanFlags(flags []string) []string {
-	var out, other []string
-	for _, f := range Flags {
-		if slices.Contains(flags, f) {
-			out = append(out, f)
+	seen := make(map[string]bool, len(flags))
+	var other []string
+	for _, raw := range flags {
+		f := strings.TrimSpace(raw)
+		if f == "" {
+			continue
+		}
+		if slices.Contains(Flags, f) {
+			seen[f] = true
+			continue
+		}
+		clipped := clipRunes(f, 30)
+		if !slices.Contains(other, clipped) {
+			other = append(other, clipped)
 		}
 	}
-	for _, f := range flags {
-		if f = strings.TrimSpace(f); f != "" && !slices.Contains(Flags, f) && !slices.Contains(other, f) {
-			other = append(other, clipRunes(f, 30))
+	var out []string
+	for _, f := range Flags {
+		if seen[f] {
+			out = append(out, f)
 		}
 	}
 	return append(out, other...)
@@ -36,22 +48,25 @@ func CleanFlags(flags []string) []string {
 // every rule hit produces VerdictFlagged on a human request because there is
 // no second guard after a human clicks Approve or Run — and the notice is
 // purely advisory.
+//
+// When the model returned no flags, its reason is ignored so benign or
+// prompt-steered model prose never overrides deterministic rule hits.
 func Decide(rules []string, ans ModelAnswer, model string, now time.Time, contentHash string) Assessment {
 	flags := CleanFlags(ans.Flags)
 	verdict := VerdictClear
 	if len(rules) > 0 || len(flags) > 0 {
 		verdict = VerdictFlagged
 	}
-	reason := clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
+	var reason string
+	if len(flags) > 0 {
+		reason = clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
+	}
 	if verdict == VerdictFlagged && reason == "" {
 		if len(rules) > 0 {
 			reason = clipRunes(strings.Join(rules, "; "), 300)
 		} else {
 			reason = "flagged " + strings.Join(flags, ", ")
 		}
-	}
-	if verdict == VerdictClear {
-		reason = ""
 	}
 	return Assessment{
 		Verdict:     verdict,

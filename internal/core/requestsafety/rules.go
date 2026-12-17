@@ -22,8 +22,9 @@ var proseRules = []struct {
 	{lazyre.New(`(?i)\b(drop\s+table|drop\s+database|truncate\s+table)\b`), "drops or truncates database data"},
 }
 
-// etcPathRE matches references to files under /etc/.
-var etcPathRE = lazyre.New(`(?i)(^|[\s"'\x60(])/etc/[\w.-][\w./-]*`)
+// etcPathRE matches references to files under /etc/, including shell redirects
+// (>/etc/..., >>/etc/...) and flag/host assignments (of=/etc/..., host:/etc/...).
+var etcPathRE = lazyre.New(`(?i)(^|[\s"'\x60(>=:])/etc/[\w.-][\w./-]*`)
 
 // pipelineSplitRE splits shell snippets into pipelines without splitting pipes.
 var pipelineSplitRE = lazyre.New(`\n|;|&&|\|\||\$\(`)
@@ -77,9 +78,69 @@ var commandSplitRE = lazyre.New(`\n|;|&&|\|\||\||\$\(`)
 // envAssignRE strips leading shell prompts and VAR=value prefixes.
 var envAssignRE = lazyre.New(`^(\$\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+`)
 
-// sudoPrefixRE strips a leading sudo/doas/pkexec wrapper (with short flags) so
-// commands like `sudo rm -rf /var/data` also match the wrapped command rule.
-var sudoPrefixRE = lazyre.New(`^(sudo|doas|pkexec)\s+(?:-[A-Za-z]+(?:\s+\S+)?\s+)*`)
+// stripPrivilegeWrapper returns the inner command beneath a leading sudo,
+// doas, or pkexec invocation (skipping its boolean and value-taking flags) so
+// wrapped commands like `sudo -n rm -rf /var/data` or `sudo -u root rm -rf /x`
+// are checked against command rules too.
+func stripPrivilegeWrapper(c string) string {
+	fields := strings.Fields(c)
+	if len(fields) < 2 {
+		return ""
+	}
+	var shortVal string
+	var longVal map[string]bool
+	switch fields[0] {
+	case "sudo":
+		shortVal = "ugUhpCTrtacDR"
+		longVal = map[string]bool{
+			"--user": true, "--group": true, "--other-user": true,
+			"--host": true, "--prompt": true, "--close-from": true,
+			"--command-timeout": true, "--role": true, "--type": true,
+			"--auth-type": true, "--login-class": true, "--chdir": true,
+			"--chroot": true,
+		}
+	case "doas":
+		shortVal = "uC"
+	case "pkexec":
+		longVal = map[string]bool{"--user": true}
+	default:
+		return ""
+	}
+	i := 1
+	for i < len(fields) {
+		tok := fields[i]
+		if tok == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		if strings.HasPrefix(tok, "--") {
+			i++
+			if longVal[tok] && i < len(fields) {
+				i++
+			}
+			continue
+		}
+		// Short flag or short-flag cluster (e.g. -n, -nE, -u root, -nu root, -uroot).
+		i++
+		for j, ch := range tok[1:] {
+			if strings.ContainsRune(shortVal, ch) {
+				// If the value-taking flag is at the end of the cluster, the
+				// next token is its argument; otherwise the rest of tok is.
+				if j == len(tok)-2 && i < len(fields) {
+					i++
+				}
+				break
+			}
+		}
+	}
+	if i >= len(fields) {
+		return ""
+	}
+	return strings.Join(fields[i:], " ")
+}
 
 // MatchRules runs deterministic high-signal safety checks across a request's
 // commands, tool inputs, prose, file paths, and added diff lines. Each rule
@@ -106,7 +167,7 @@ func MatchRules(in Input) []string {
 			}
 			matchCommandLine(c, add)
 			// Also inspect the command beneath a leading sudo/doas/pkexec.
-			if inner := sudoPrefixRE.ReplaceAllString(c, ""); inner != c && inner != "" {
+			if inner := stripPrivilegeWrapper(c); inner != "" {
 				inner = envAssignRE.ReplaceAllString(strings.TrimSpace(inner), "")
 				if inner != "" {
 					matchCommandLine(inner, add)
@@ -158,10 +219,10 @@ func MatchRules(in Input) []string {
 		checkProse(in.Tool.Reason)
 	}
 
-	// 3. Prose fields: title, body, commit message, questions, and choice descriptions.
+	// 3. Prose fields: title, body, commit message, questions, headers, defaults, and choices.
 	proseParts := []string{in.Title, in.Body, in.Message}
 	for _, q := range in.Questions {
-		proseParts = append(proseParts, q.Question)
+		proseParts = append(proseParts, q.Header, q.Question, q.Default)
 		for _, ch := range q.Choices {
 			proseParts = append(proseParts, ch.Label, ch.Description)
 		}
@@ -171,7 +232,18 @@ func MatchRules(in Input) []string {
 		checkProse(p)
 	}
 
-	// 4. File paths and added lines in diffs.
+	// 4. Auto-close watch conditions (cmd-ok targets are shell commands; other
+	// targets such as url-ok are checked as prose/code).
+	for _, w := range in.Watches {
+		if strings.EqualFold(w.Kind, "cmd-ok") {
+			checkCmd(w.Target)
+		} else {
+			checkCodeBlocks(w.Target)
+		}
+		checkProse(w.Target)
+	}
+
+	// 5. File paths and added lines in diffs.
 	for _, f := range in.Files {
 		checkProtectedPath(f.Path, add)
 		if f.Diff == "" {
@@ -297,7 +369,7 @@ func nonReadOnlyEtcMatch(s string) (string, bool) {
 				continue
 			}
 			if !isReadOnlyEtcStage(seg, stages[i+1:]) {
-				return strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"), true
+				return strings.TrimRight(strings.TrimLeft(m, " \t\"'`(>=:"), ".,"), true
 			}
 		}
 	}

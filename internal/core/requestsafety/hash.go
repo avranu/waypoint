@@ -7,11 +7,18 @@ import (
 )
 
 // ContentHash returns a stable 24-hex-character SHA-256 digest of the
-// request's own security-relevant content. Changing title, body, commit
-// message, file diffs, commands, questions, tool call, or environment
-// addresses produces a different hash so stale safety assessments are detected.
-// Linked issue metadata is intentionally excluded so actor-dependent draft
-// visibility (draftsHidden) or unrelated issue renames never cause hash drift.
+// request's own security-relevant stored content: kind, title, body, commit
+// message, filing agent, file diffs/flags, command cells, questions (including
+// headers, defaults, and choices), tool call, environment addresses, and watch
+// definitions. Changing any request-owned field produces a different hash so
+// stale safety assessments are detected.
+//
+// Live external reference metadata (linked issue metadata and live
+// agent_sessions fields such as Repo, Branch, Cwd, Machine) is intentionally
+// excluded: those rows mutate independently without updating requests.updated_at
+// or emitting request events, so hashing them would strand open requests in
+// pending forever (WP-2498). Command cells snapshot their own Dir and Machine
+// on request_cells and ARE hashed.
 func ContentHash(in Input) string {
 	h := sha256.New()
 	writeField := func(tag, val string) {
@@ -22,15 +29,11 @@ func ContentHash(in Input) string {
 	writeField("body", in.Body)
 	writeField("message", in.Message)
 	writeField("agent", in.Agent)
-	writeField("repo", in.Repo)
-	writeField("branch", in.Branch)
-	writeField("cwd", in.Cwd)
-	writeField("machine", in.Machine)
 
 	_, _ = fmt.Fprintf(h, "files:%d\x00", len(in.Files))
 	for _, f := range in.Files {
 		writeField("path", f.Path)
-		_, _ = fmt.Fprintf(h, "new:%t\x00del:%t\x00", f.New, f.Delete)
+		_, _ = fmt.Fprintf(h, "new:%t\x00del:%t\x00outside:%t\x00", f.New, f.Delete, f.Outside)
 		writeField("diff", f.Diff)
 	}
 
@@ -44,7 +47,9 @@ func ContentHash(in Input) string {
 
 	_, _ = fmt.Fprintf(h, "questions:%d\x00", len(in.Questions))
 	for _, q := range in.Questions {
+		writeField("q_header", q.Header)
 		writeField("q", q.Question)
+		writeField("q_default", q.Default)
 		_, _ = fmt.Fprintf(h, "choices:%d\x00", len(q.Choices))
 		for _, ch := range q.Choices {
 			writeField("ch_label", ch.Label)
@@ -68,6 +73,12 @@ func ContentHash(in Input) string {
 		}
 	} else {
 		_, _ = h.Write([]byte("env:nil\x00"))
+	}
+
+	_, _ = fmt.Fprintf(h, "watches:%d\x00", len(in.Watches))
+	for _, w := range in.Watches {
+		writeField("watch_kind", w.Kind)
+		writeField("watch_target", w.Target)
 	}
 
 	return hex.EncodeToString(h.Sum(nil))[:24]

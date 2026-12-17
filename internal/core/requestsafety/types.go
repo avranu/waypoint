@@ -50,6 +50,7 @@ type Input struct {
 	Questions  []QuestionInput
 	Tool       *ToolInput
 	EnvRead    *EnvReadInput
+	Watches    []WatchInput
 }
 
 // FileInput describes one proposed file change in a change request.
@@ -79,8 +80,16 @@ type ChoiceInput struct {
 
 // QuestionInput describes one question in a question request.
 type QuestionInput struct {
+	Header   string
 	Question string
+	Default  string
 	Choices  []ChoiceInput
+}
+
+// WatchInput describes one auto-close watch condition attached to a request.
+type WatchInput struct {
+	Kind   string
+	Target string
 }
 
 // ToolInput describes a tool call in a permission request.

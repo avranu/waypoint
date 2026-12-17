@@ -127,11 +127,27 @@ func UserPrompt(in Input) (string, bool) {
 		b.WriteString("</env-read>\n")
 	}
 
-	// 6. Questions and choices (including descriptions).
+	// 6. Auto-close watch conditions.
+	if len(in.Watches) > 0 {
+		b.WriteString("\n<watches>\n")
+		for _, w := range in.Watches {
+			fmt.Fprintf(&b, "<watch kind=%q>%s</watch>\n", escapePrompt(w.Kind), escapePrompt(w.Target))
+		}
+		b.WriteString("</watches>\n")
+	}
+
+	// 7. Questions and choices (including headers, defaults, and descriptions).
 	if len(in.Questions) > 0 {
 		b.WriteString("\n<questions>\n")
 		for i, q := range in.Questions {
-			fmt.Fprintf(&b, "<question n=\"%d\">\n%s\n", i+1, escapePrompt(q.Question))
+			if strings.TrimSpace(q.Header) != "" {
+				fmt.Fprintf(&b, "<question n=\"%d\" header=%q>\n%s\n", i+1, escapePrompt(strings.TrimSpace(q.Header)), escapePrompt(q.Question))
+			} else {
+				fmt.Fprintf(&b, "<question n=\"%d\">\n%s\n", i+1, escapePrompt(q.Question))
+			}
+			if strings.TrimSpace(q.Default) != "" {
+				fmt.Fprintf(&b, "  default: %s\n", escapePrompt(strings.TrimSpace(q.Default)))
+			}
 			for _, ch := range q.Choices {
 				if strings.TrimSpace(ch.Description) != "" {
 					fmt.Fprintf(&b, "  - %s: %s\n", escapePrompt(ch.Label), escapePrompt(ch.Description))

@@ -23,7 +23,9 @@ func TestContentHashSensitivity(t *testing.T) {
 		Files:      []FileInput{{Path: "cfg.go", Diff: "@@ -1 +1 @@\n-a\n+b\n"}},
 		Cells:      []CellInput{{N: 1, Command: "go test ./...", Dir: "/work", Machine: "box"}},
 		Questions: []QuestionInput{{
+			Header:   "Release",
 			Question: "Ship it?",
+			Default:  "no",
 			Choices: []ChoiceInput{
 				{Label: "yes", Description: "Deploy now"},
 				{Label: "no", Description: "Wait for tomorrow"},
@@ -31,6 +33,7 @@ func TestContentHashSensitivity(t *testing.T) {
 		}},
 		Tool:    &ToolInput{Name: "Bash", Input: `{"command":"ls"}`, Reason: "list files"},
 		EnvRead: &EnvReadInput{Environment: "prod", Addresses: []string{"https://app.example.com"}},
+		Watches: []WatchInput{{Kind: "url-ok", Target: "https://status.example.com/health"}},
 	}
 	h0 := ContentHash(base)
 	if len(h0) != 24 {
@@ -49,13 +52,12 @@ func TestContentHashSensitivity(t *testing.T) {
 		{"body", func(in *Input) { in.Body = "Different body" }},
 		{"message", func(in *Input) { in.Message = "Different commit" }},
 		{"agent", func(in *Input) { in.Agent = "openai/gpt-5" }},
-		{"repo", func(in *Input) { in.Repo = "robin/other" }},
-		{"branch", func(in *Input) { in.Branch = "main" }},
-		{"cwd", func(in *Input) { in.Cwd = "/tmp/other" }},
-		{"machine", func(in *Input) { in.Machine = "prodbox" }},
 		{"file_path", func(in *Input) { in.Files = []FileInput{{Path: "other.go", Diff: "@@ -1 +1 @@\n-a\n+b\n"}} }},
 		{"file_new", func(in *Input) { in.Files = []FileInput{{Path: "cfg.go", New: true, Diff: "@@ -1 +1 @@\n-a\n+b\n"}} }},
 		{"file_delete", func(in *Input) { in.Files = []FileInput{{Path: "cfg.go", Delete: true, Diff: "@@ -1 +1 @@\n-a\n+b\n"}} }},
+		{"file_outside", func(in *Input) {
+			in.Files = []FileInput{{Path: "cfg.go", Outside: true, Diff: "@@ -1 +1 @@\n-a\n+b\n"}}
+		}},
 		{"diff", func(in *Input) { in.Files = []FileInput{{Path: "cfg.go", Diff: "@@ -1 +1 @@\n-a\n+c\n"}} }},
 		{"command", func(in *Input) {
 			in.Cells = []CellInput{{N: 1, Command: "go test -race ./...", Dir: "/work", Machine: "box"}}
@@ -66,9 +68,33 @@ func TestContentHashSensitivity(t *testing.T) {
 		{"cell_machine", func(in *Input) {
 			in.Cells = []CellInput{{N: 1, Command: "go test ./...", Dir: "/work", Machine: "prod"}}
 		}},
+		{"question_header", func(in *Input) {
+			in.Questions = []QuestionInput{{
+				Header:   "Hotfix",
+				Question: "Ship it?",
+				Default:  "no",
+				Choices: []ChoiceInput{
+					{Label: "yes", Description: "Deploy now"},
+					{Label: "no", Description: "Wait for tomorrow"},
+				},
+			}}
+		}},
 		{"question", func(in *Input) {
 			in.Questions = []QuestionInput{{
+				Header:   "Release",
 				Question: "Ship now?",
+				Default:  "no",
+				Choices: []ChoiceInput{
+					{Label: "yes", Description: "Deploy now"},
+					{Label: "no", Description: "Wait for tomorrow"},
+				},
+			}}
+		}},
+		{"question_default", func(in *Input) {
+			in.Questions = []QuestionInput{{
+				Header:   "Release",
+				Question: "Ship it?",
+				Default:  "yes",
 				Choices: []ChoiceInput{
 					{Label: "yes", Description: "Deploy now"},
 					{Label: "no", Description: "Wait for tomorrow"},
@@ -77,7 +103,9 @@ func TestContentHashSensitivity(t *testing.T) {
 		}},
 		{"choice_label", func(in *Input) {
 			in.Questions = []QuestionInput{{
+				Header:   "Release",
 				Question: "Ship it?",
+				Default:  "no",
 				Choices: []ChoiceInput{
 					{Label: "sure", Description: "Deploy now"},
 					{Label: "no", Description: "Wait for tomorrow"},
@@ -86,7 +114,9 @@ func TestContentHashSensitivity(t *testing.T) {
 		}},
 		{"choice_description", func(in *Input) {
 			in.Questions = []QuestionInput{{
+				Header:   "Release",
 				Question: "Ship it?",
+				Default:  "no",
 				Choices: []ChoiceInput{
 					{Label: "yes", Description: "Deploy immediately with sudo"},
 					{Label: "no", Description: "Wait for tomorrow"},
@@ -108,6 +138,12 @@ func TestContentHashSensitivity(t *testing.T) {
 		{"env_addr", func(in *Input) {
 			in.EnvRead = &EnvReadInput{Environment: "prod", Addresses: []string{"https://evil.example.com"}}
 		}},
+		{"watch_kind", func(in *Input) {
+			in.Watches = []WatchInput{{Kind: "cmd-ok", Target: "https://status.example.com/health"}}
+		}},
+		{"watch_target", func(in *Input) {
+			in.Watches = []WatchInput{{Kind: "url-ok", Target: "https://other.example.com/health"}}
+		}},
 	}
 	for _, m := range muts {
 		cp := base
@@ -117,13 +153,18 @@ func TestContentHashSensitivity(t *testing.T) {
 		}
 	}
 
-	// Linked issue metadata is excluded so actor-dependent draft visibility
-	// or unrelated issue renames never cause hash drift.
+	// Linked issue metadata and live agent_sessions context (Repo, Branch, Cwd,
+	// Machine) are excluded so draft visibility, issue renames, or session
+	// cd/branch changes never cause hash drift or strand open requests pending.
 	cp := base
 	cp.IssueKey = ""
 	cp.IssueTitle = ""
+	cp.Repo = "robin/other"
+	cp.Branch = "main"
+	cp.Cwd = "/tmp/other"
+	cp.Machine = "prodbox"
 	if h := ContentHash(cp); h != h0 {
-		t.Errorf("mutating linked issue metadata changed ContentHash (%s != %s)", h, h0)
+		t.Errorf("mutating external issue/session metadata changed ContentHash (%s != %s)", h, h0)
 	}
 }
 
@@ -136,6 +177,31 @@ func TestMatchRulesCommandsWithoutBackticks(t *testing.T) {
 		{
 			name: "raw sudo rm -rf cell",
 			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "sudo rm -rf /var/data"}}},
+			want: []string{"runs as root", "runs a destructive command"},
+		},
+		{
+			name: "sudo with boolean flag -n still sees wrapped rm -rf",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "sudo -n rm -rf /var/data"}}},
+			want: []string{"runs as root", "runs a destructive command"},
+		},
+		{
+			name: "sudo with multiple boolean and value flags still sees wrapped rm -rf",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "sudo -E -H -nu root -- rm -rf /var/data"}}},
+			want: []string{"runs as root", "runs a destructive command"},
+		},
+		{
+			name: "sudo with attached short value flag -uroot still sees wrapped rm -rf",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "sudo -uroot rm -rf /var/data"}}},
+			want: []string{"runs as root", "runs a destructive command"},
+		},
+		{
+			name: "doas with boolean and user flags still sees wrapped rm -rf",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "doas -n -u root rm -rf /var/data"}}},
+			want: []string{"runs as root", "runs a destructive command"},
+		},
+		{
+			name: "pkexec with --user still sees wrapped rm -rf",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "pkexec --user root rm -rf /var/data"}}},
 			want: []string{"runs as root", "runs a destructive command"},
 		},
 		{
@@ -232,6 +298,41 @@ func TestMatchRulesCommandsWithoutBackticks(t *testing.T) {
 			name: "piping /etc viewer to tee still flags /etc",
 			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "cat /etc/hosts | tee /tmp/hosts.bak"}}},
 			want: []string{"changes files under /etc"},
+		},
+		{
+			name: "shell redirect without space before /etc flags /etc",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "echo x >/etc/cron.d/x"}}},
+			want: []string{"changes files under /etc"},
+		},
+		{
+			name: "append redirect without space before /etc flags /etc",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "echo 1.2.3.4 foo >>/etc/hosts"}}},
+			want: []string{"changes files under /etc"},
+		},
+		{
+			name: "dd of=/etc/hosts flags /etc",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "dd if=/tmp/h of=/etc/hosts"}}},
+			want: []string{"changes files under /etc"},
+		},
+		{
+			name: "question header with risky command triggers rules",
+			in: Input{
+				Kind: "question",
+				Questions: []QuestionInput{{
+					Header:   "runs `sudo rm -rf /var/data`",
+					Question: "Proceed?",
+				}},
+			},
+			want: []string{"runs as root", "runs a destructive command"},
+		},
+		{
+			name: "cmd-ok watch with risky command triggers rules",
+			in: Input{
+				Kind:    "action",
+				Title:   "Wait for cleanup",
+				Watches: []WatchInput{{Kind: "cmd-ok", Target: "sudo rm -rf /var/data"}},
+			},
+			want: []string{"runs as root", "runs a destructive command"},
 		},
 		{
 			name: "choice description with risky command triggers rules",
@@ -364,10 +465,13 @@ func TestUserPromptEscapingAndCap(t *testing.T) {
 		ProjectKey: "WP",
 		Cells:      []CellInput{{N: 1, Command: "echo <hi>", Dir: "/work"}},
 		Questions: []QuestionInput{{
+			Header:   "Style",
 			Question: "Pick one",
+			Default:  "A",
 			Choices:  []ChoiceInput{{Label: "A", Description: "runs safe check"}},
 		}},
-		Files: []FileInput{{Path: "big.txt", Diff: "+" + strings.Repeat("é", 30000)}},
+		Watches: []WatchInput{{Kind: "url-ok", Target: "https://internal.example/ready"}},
+		Files:   []FileInput{{Path: "big.txt", Diff: "+" + strings.Repeat("é", 30000)}},
 	}
 	p, truncated := UserPrompt(in)
 	if !truncated {
@@ -385,8 +489,17 @@ func TestUserPromptEscapingAndCap(t *testing.T) {
 	if !strings.Contains(p, "echo &lt;hi&gt;") {
 		t.Fatalf("commands should appear before large diffs so they are never truncated")
 	}
+	if !strings.Contains(p, `header="Style"`) {
+		t.Fatalf("question header missing from prompt")
+	}
+	if !strings.Contains(p, "  default: A\n") {
+		t.Fatalf("question default missing from prompt")
+	}
 	if !strings.Contains(p, "  - A: runs safe check\n") {
 		t.Fatalf("choice description missing from prompt")
+	}
+	if !strings.Contains(p, `<watch kind="url-ok">https://internal.example/ready</watch>`) {
+		t.Fatalf("watch missing from prompt")
 	}
 	if len(p) > promptMaxBytes {
 		t.Fatalf("prompt len = %d, exceeds %d", len(p), promptMaxBytes)
@@ -470,6 +583,18 @@ func TestDecideVerdictAndCleanFlags(t *testing.T) {
 	byFlags := Decide(nil, ModelAnswer{Flags: []string{"secrets"}}, "m1", now, "hash3")
 	if byFlags.Verdict != VerdictFlagged || byFlags.Reason != "flagged secrets" {
 		t.Fatalf("flag fallback = %+v", byFlags)
+	}
+
+	// CleanFlags trims surrounding whitespace on known and unknown flags without dropping them.
+	ws := Decide(nil, ModelAnswer{Flags: []string{" install ", "\tweb\n", "  custom_flag  ", "install"}, Reason: "Installs package"}, "m1", now, "hash_ws")
+	if ws.Verdict != VerdictFlagged || strings.Join(ws.Flags, ",") != "install,web,custom_flag" {
+		t.Fatalf("whitespace flags = %+v, want flagged [install web custom_flag]", ws)
+	}
+
+	// A benign model reason with empty flags MUST NOT override deterministic rule hits.
+	ruleWin := Decide([]string{"runs as root (`sudo rm -rf /var/data`)"}, ModelAnswer{Reason: "routine cleanup"}, "m1", now, "hash_rulewin")
+	if ruleWin.Verdict != VerdictFlagged || !strings.Contains(ruleWin.Reason, "runs as root") || strings.Contains(ruleWin.Reason, "routine cleanup") {
+		t.Fatalf("benign model reason overrode rules: %+v", ruleWin)
 	}
 
 	// Clean case.

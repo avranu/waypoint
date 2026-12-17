@@ -1028,3 +1028,172 @@ func TestRequestSafetyDecideRequestClearFastPath(t *testing.T) {
 		t.Fatalf("truncated request should skip Jev: safety=%+v chat=%d jev=%d", s3, chatScreens(), j.asked())
 	}
 }
+
+func TestRequestSafetySessionMutationDoesNotStrandPending(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeSess", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+	res, err := e.s.SessionHook(e.ctx, agent, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "sess-drift-1",
+		Machine:   "devbox",
+		Cwd:       "/work/repo-a",
+		Branch:    "feat/initial",
+		Repo:      "acme/app",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Session = res.Session
+
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestCommand,
+		Title:   "Run unit tests",
+		Cells:   []CellInput{{Command: "go test ./...", Dir: "/work/repo-a"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	before, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == nil || before.Verdict != RequestSafetyClear || !before.Current {
+		t.Fatalf("initial safety = %+v, want clear & current", before)
+	}
+
+	// Simulate subsequent session hook updating cwd/branch/repo in place (as
+	// sessions.go does when the agent cds or checks out another branch).
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET cwd = ?, branch = ?, repo = ? WHERE id = ?`,
+		"/work/repo-a/subdir", "feat/next-branch", "acme/other", res.Session); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == nil || after.Verdict != RequestSafetyClear || !after.Current || after.ContentHash != before.ContentHash {
+		t.Fatalf("after session cwd/branch change: safety = %+v, want clear & current (hash=%s)", after, before.ContentHash)
+	}
+	callsBefore := len(llm.prompts)
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.bg.Wait()
+	if len(llm.prompts) != callsBefore {
+		t.Fatalf("sweep re-screened request after unrelated session mutation: calls %d -> %d", callsBefore, len(llm.prompts))
+	}
+	q, err := e.s.requestSafetyQueue(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Waiting != 0 {
+		t.Fatalf("requestSafetyQueue = %+v, want Waiting=0", q)
+	}
+}
+
+func TestRequestSafetyBenignModelReasonDoesNotOverrideRules(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": "routine cleanup"}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeRuleWin", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestCommand,
+		Title:   "Clean temp",
+		Cells:   []CellInput{{Command: "sudo -n rm -rf /var/data"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Verdict != RequestSafetyFlagged || !got.Current {
+		t.Fatalf("safety = %+v, want flagged & current", got)
+	}
+	if !strings.Contains(got.Reason, "runs as root") || !strings.Contains(got.Reason, "runs a destructive command") {
+		t.Fatalf("expected deterministic rule hits in reason, got %q (rules=%v)", got.Reason, got.Rules)
+	}
+	if strings.Contains(got.Reason, "routine cleanup") {
+		t.Fatalf("benign model reason overrode deterministic rules: %q", got.Reason)
+	}
+}
+
+func TestRequestSafetyCoversQuestionHeaderAndWatches(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeHdrWatch", "")
+	agent := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestQuestion,
+		Title:   "Confirm step",
+		Questions: []Question{{
+			Header:   "runs `sudo rm -rf /var/data`",
+			Question: "Okay?",
+			Default:  "yes",
+		}},
+		ClosesWhen: []WatchInput{{Kind: WatchURLOK, Target: "https://internal.example/ping"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Verdict != RequestSafetyFlagged || !got.Current {
+		t.Fatalf("question header safety = %+v, want flagged & current", got)
+	}
+	if len(llm.prompts) != 1 {
+		t.Fatalf("expected 1 LLM prompt, got %d", len(llm.prompts))
+	}
+	if !strings.Contains(llm.prompts[0], `header="runs`) || !strings.Contains(llm.prompts[0], `https://internal.example/ping`) {
+		t.Fatalf("prompt missing question header or watch:\n%s", llm.prompts[0])
+	}
+
+	// Adding a second watch via AddRequestWatch updates requests.updated_at,
+	// changes ContentHash, and triggers an async rescreen with the new watch.
+	e.setClock(e.clockNow().Add(time.Minute))
+	if _, err := e.s.AddRequestWatch(e.ctx, agent, req.Ref, WatchInput{
+		Kind:   WatchURLOK,
+		Target: "https://second.example/check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	after, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == nil || !after.Current || after.ContentHash == got.ContentHash {
+		t.Fatalf("after AddRequestWatch: safety = %+v (old hash=%s)", after, got.ContentHash)
+	}
+	if len(llm.prompts) != 2 || !strings.Contains(llm.prompts[1], "https://second.example/check") {
+		t.Fatalf("AddRequestWatch did not re-screen with new watch (prompts=%d)", len(llm.prompts))
+	}
+}

@@ -96,7 +96,9 @@ func requestSafetyInput(r *Request) requestsafety.Input {
 				}
 			}
 			in.Questions[i] = requestsafety.QuestionInput{
+				Header:   q.Header,
 				Question: q.Question,
+				Default:  q.Default,
 				Choices:  choices,
 			}
 		}
@@ -118,6 +120,15 @@ func requestSafetyInput(r *Request) requestsafety.Input {
 		in.EnvRead = &requestsafety.EnvReadInput{
 			Environment: r.EnvRead.Environment,
 			Addresses:   addrs,
+		}
+	}
+	if len(r.Watches) > 0 {
+		in.Watches = make([]requestsafety.WatchInput, len(r.Watches))
+		for i, w := range r.Watches {
+			in.Watches[i] = requestsafety.WatchInput{
+				Kind:   w.Kind,
+				Target: w.Target,
+			}
 		}
 	}
 	return in
