@@ -1287,6 +1287,18 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				a.Slot++
 				continue
 			}
+			if strings.EqualFold(m.CLI, "claude") {
+				// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+					if readFault(qerr) {
+						s.log.WarnContext(ctx, "read Claude quota while advancing audit", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+					}
+				} else if hold != nil && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
+					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "Claude quota held (" + excerpt(hold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
+					a.Slot++
+					continue
+				}
+			}
 		}
 		raw, _ := json.Marshal(in)
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 && !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
@@ -1610,8 +1622,11 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	case "expired":
 		att.Outcome, att.Error, att.Outage = "unavailable", runnerUntakenError, true
-		if j.StartedAt > 0 {
+		switch {
+		case j.StartedAt > 0:
 			att.Error = runnerSilentError
+		case expiredInHold(j.State, j.Error):
+			att.Error = auditHeldError
 		}
 	default:
 		att.Outcome, att.Error = auditFailureKind(j), excerpt(jobWhy(j), 300)
@@ -1935,6 +1950,15 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 		}
 		repo = &stepRepo{Forge: f, Repo: a.Repo}
 	}
+	// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+	if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+		if readFault(qerr) {
+			s.log.WarnContext(ctx, "read Claude quota for local audit fallback", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+		}
+	} else if hold != nil {
+		s.log.InfoContext(ctx, "skipping local Claude audit fallback: Claude quota held", "audit", a.ID, "owner", a.ownerID, "kind", hold.Kind)
+		return false
+	}
 	// The whole job: hasOnlineRunner passes one that doesn't read as a job.
 	raw, _ := json.Marshal(auditJob(a, repo, claudeSonnetAuditModel))
 	return s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw)
@@ -2080,7 +2104,7 @@ func (s *Service) owesRerun(ctx context.Context, a *CodeAudit) (bool, error) {
 		if refusedEscalation(x) {
 			continue
 		}
-		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError
+		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError || x.Error == auditHeldError
 		if x.Rerun || x.Round == a.Retries && slow {
 			return false, nil
 		}
@@ -2169,6 +2193,10 @@ const runnerSilentError = "the runner that took it went silent and never reporte
 // runnerUntakenError is the error of an attempt whose job expired with no
 // runner having taken it.
 const runnerUntakenError = "no runner took it within a day"
+
+// auditHeldError is the error of an attempt whose job expired while Claude
+// quota held it back from every runner, or couldn't be read (expiredInHold).
+const auditHeldError = "it expired while Claude quota held it back or couldn't be read"
 
 // jobWhy is a failed job's reason in a line.
 func jobWhy(j *stepJob) string {
@@ -2406,7 +2434,8 @@ func (s *Service) CheckAudits(ctx context.Context) {
 }
 
 // passQueuedAudit moves an audit on to its chain's next model when no runner
-// took the job of its current one in auditRunnerWait. The chain's last model
+// took the job of its current one in auditRunnerWait, for want of a runner or
+// because Claude quota held it. The chain's last model
 // keeps waiting, as does the gateway's job, which a runner only relays.
 func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 	unlock := s.auditLocks.lock(id)
@@ -2415,8 +2444,11 @@ func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 		unlock()
 		return
 	}
-	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(a.chain[a.Slot]), Job: jobID, Round: a.Retries, Outcome: "unavailable",
-		Error: "no runner took it in " + ShortDuration(auditRunnerWait), Outage: true, At: s.nowMS()})
+	m, why := a.chain[a.Slot], "no runner took it in "+ShortDuration(auditRunnerWait)
+	if hold := s.jobQuotaHold(ctx, jobID, a.ownerID, JobAudit, auditSource, m.CLI); hold != nil {
+		why = "Claude quota held it back (" + excerpt(hold.Reason, 200) + ")"
+	}
+	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Job: jobID, Round: a.Retries, Outcome: "unavailable", Error: why, Outage: true, At: s.nowMS()})
 	var taken bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var state string
