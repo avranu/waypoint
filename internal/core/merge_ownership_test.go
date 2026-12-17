@@ -272,4 +272,247 @@ func TestMergeOwnership(t *testing.T) {
 			t.Fatalf("human immediate MergePR = %+v, %v; want merged", res, err)
 		}
 	})
+
+	t.Run("agent-bound token cannot hijack another agent's live pr_claims or agent_runs session", func(t *testing.T) {
+		se := newShipEnv(t, "github")
+		se.noWaits()
+		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+
+		// Case A: live pr_claims session owned by gemini.
+		pr1 := openReadyPR(t, se, 19, "aaaa11110019", "anthropic/claude-fable-5-2")
+		sGemini := insertSession(t, se, "sess-gem-19", "google/gemini-4-neon-high")
+		claimPRForSession(t, se, pr1.ID, sGemini)
+
+		haikuSpoof := &Actor{
+			User:       se.admin.User,
+			Agent:      "anthropic/claude-haiku-5-5",
+			TokenAgent: "anthropic/claude-haiku-5-5",
+			Session:    sGemini,
+		}
+		if canMerge(t, se, haikuSpoof, pr1.ID) {
+			t.Fatalf("agent-bound haiku token pointing at gemini pr_claims session should not have CanMerge=true")
+		}
+		if _, err := se.s.MergePR(se.ctx, haikuSpoof, pr1.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("agent-bound haiku token pointing at gemini pr_claims session MergePR err = %v, want ErrForbidden", err)
+		}
+
+		// Case B: live agent_runs session on a linked issue owned by gemini.
+		pr2 := openReadyPR(t, se, 20, "aaaa11110020", "anthropic/claude-fable-5-2")
+		iss, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Gemini linked task"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		now := se.s.nowMS()
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			 VALUES (?, 'github', 'pull', ?, ?, ?, ?, 'open', ?)`,
+			iss.ID, pr2.URL, pr2.Repo, pr2.Number, pr2.Title, now); err != nil {
+			t.Fatalf("insert external_links: %v", err)
+		}
+		sGemini2 := insertSession(t, se, "sess-gem-20", "google/gemini-4-neon-high")
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, ended_at, outcome, session_id)
+			 VALUES (?, 'google/gemini-4-neon-high', '', ?, ?, NULL, '', ?)`,
+			iss.ID, se.admin.User.ID, now-1000, sGemini2); err != nil {
+			t.Fatalf("insert agent_runs: %v", err)
+		}
+
+		haikuSpoofRun := &Actor{
+			User:       se.admin.User,
+			Agent:      "anthropic/claude-haiku-5-5",
+			TokenAgent: "anthropic/claude-haiku-5-5",
+			Session:    sGemini2,
+		}
+		if canMerge(t, se, haikuSpoofRun, pr2.ID) {
+			t.Fatalf("agent-bound haiku token pointing at gemini agent_runs session should not have CanMerge=true")
+		}
+		if _, err := se.s.MergePR(se.ctx, haikuSpoofRun, pr2.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("agent-bound haiku token pointing at gemini agent_runs session MergePR err = %v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("live agent_runs on linked issue blocks identity fallback when claimed_until is zero", func(t *testing.T) {
+		se := newShipEnv(t, "github")
+		se.noWaits()
+		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+		pr := openReadyPR(t, se, 21, "aaaa11110021", "anthropic/claude-code")
+
+		iss, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Live run task"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		now := se.s.nowMS()
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			 VALUES (?, 'github', 'pull', ?, ?, ?, ?, 'open', ?)`,
+			iss.ID, pr.URL, pr.Repo, pr.Number, pr.Title, now); err != nil {
+			t.Fatalf("insert external_links: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE issues SET claimed_by = '', claimed_until = 0 WHERE id = ?`, iss.ID); err != nil {
+			t.Fatalf("clear claimed_until: %v", err)
+		}
+
+		s1 := insertSession(t, se, "sess-21-s1", "anthropic/claude-code")
+		s2 := insertSession(t, se, "sess-21-s2", "anthropic/claude-code")
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, ended_at, outcome, session_id)
+			 VALUES (?, 'anthropic/claude-code', '', ?, ?, NULL, '', ?)`,
+			iss.ID, se.admin.User.ID, now-1000, s1); err != nil {
+			t.Fatalf("insert open agent_runs: %v", err)
+		}
+
+		// Session s2 must be refused.
+		actS2 := agentActorFor(se.admin, "anthropic/claude-code")
+		actS2.Session = s2
+		if canMerge(t, se, actS2, pr.ID) {
+			t.Fatalf("session s2 should not have CanMerge=true while live session s1 holds open run")
+		}
+		if _, err := se.s.MergePR(se.ctx, actS2, pr.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("session s2 MergePR err = %v, want ErrForbidden", err)
+		}
+
+		// Session 0 must also be refused (identity fallback must not bypass live run in s1).
+		actNoSess := agentActorFor(se.admin, "anthropic/claude-code")
+		actNoSess.Session = 0
+		if canMerge(t, se, actNoSess, pr.ID) {
+			t.Fatalf("session 0 should not have CanMerge=true while live session s1 holds open run")
+		}
+		if _, err := se.s.MergePR(se.ctx, actNoSess, pr.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("session 0 MergePR err = %v, want ErrForbidden", err)
+		}
+
+		// Paused run under live session s1 must also refuse both s2 and session 0.
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE agent_runs SET ended_at = ?, outcome = 'paused' WHERE issue_id = ?`,
+			now-500, iss.ID); err != nil {
+			t.Fatalf("pause agent_runs: %v", err)
+		}
+		if canMerge(t, se, actS2, pr.ID) {
+			t.Fatalf("session s2 should not have CanMerge=true while live session s1 holds paused run")
+		}
+		if _, err := se.s.MergePR(se.ctx, actS2, pr.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("session s2 paused run MergePR err = %v, want ErrForbidden", err)
+		}
+		if canMerge(t, se, actNoSess, pr.ID) {
+			t.Fatalf("session 0 should not have CanMerge=true while live session s1 holds paused run")
+		}
+		if _, err := se.s.MergePR(se.ctx, actNoSess, pr.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("session 0 paused run MergePR err = %v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("expired leases and stale session issue_id do not grant ownership", func(t *testing.T) {
+		se := newShipEnv(t, "github")
+		se.noWaits()
+		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+		now := se.s.nowMS()
+		expiredAt := now - ClaimLease.Milliseconds() - 60_000
+
+		// 1) Expired pr_claims lease.
+		pr1 := openReadyPR(t, se, 22, "aaaa11110022", "anthropic/claude-fable-5-2")
+		sExp := insertSession(t, se, "sess-exp-22", "google/gemini-4-neon-high")
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sExp); err != nil {
+			t.Fatalf("backdate session last_seen_at: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO pr_claims(pull_id, session_id, claimed_at, expires_at) VALUES (?, ?, ?, ?)`,
+			pr1.ID, sExp, expiredAt-1000, expiredAt); err != nil {
+			t.Fatalf("insert expired pr_claims: %v", err)
+		}
+		geminiExp := agentActorFor(se.admin, "google/gemini-4-neon-high")
+		geminiExp.Session = sExp
+		if canMerge(t, se, geminiExp, pr1.ID) {
+			t.Fatalf("expired pr_claims lease should not grant CanMerge=true")
+		}
+		if _, err := se.s.MergePR(se.ctx, geminiExp, pr1.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expired pr_claims MergePR err = %v, want ErrForbidden", err)
+		}
+
+		// 2) Expired issues.claimed_until.
+		pr2 := openReadyPR(t, se, 23, "aaaa11110023", "anthropic/claude-fable-5-2")
+		iss2, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Expired claim task"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			 VALUES (?, 'github', 'pull', ?, ?, ?, ?, 'open', ?)`,
+			iss2.ID, pr2.URL, pr2.Repo, pr2.Number, pr2.Title, now); err != nil {
+			t.Fatalf("insert external_links: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE issues SET claimed_by = ?, claimed_until = ? WHERE id = ?`,
+			"google/gemini-4-neon-high", now-60_000, iss2.ID); err != nil {
+			t.Fatalf("set expired issue claim: %v", err)
+		}
+		gemini2 := agentActorFor(se.admin, "google/gemini-4-neon-high")
+		if canMerge(t, se, gemini2, pr2.ID) {
+			t.Fatalf("expired issues.claimed_until should not grant CanMerge=true")
+		}
+		if _, err := se.s.MergePR(se.ctx, gemini2, pr2.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expired issues.claimed_until MergePR err = %v, want ErrForbidden", err)
+		}
+
+		// 3) Stale agent_sessions.issue_id with no active claim or run.
+		pr3 := openReadyPR(t, se, 24, "aaaa11110024", "anthropic/claude-fable-5-2")
+		iss3, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Stale session task"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			 VALUES (?, 'github', 'pull', ?, ?, ?, ?, 'open', ?)`,
+			iss3.ID, pr3.URL, pr3.Repo, pr3.Number, pr3.Title, now); err != nil {
+			t.Fatalf("insert external_links: %v", err)
+		}
+		sStale := insertSession(t, se, "sess-stale-24", "google/gemini-4-neon-high")
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss3.ID, sStale); err != nil {
+			t.Fatalf("set stale session issue_id: %v", err)
+		}
+		gemini3 := agentActorFor(se.admin, "google/gemini-4-neon-high")
+		gemini3.Session = sStale
+		if canMerge(t, se, gemini3, pr3.ID) {
+			t.Fatalf("stale agent_sessions.issue_id should not grant CanMerge=true")
+		}
+		if _, err := se.s.MergePR(se.ctx, gemini3, pr3.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("stale agent_sessions.issue_id MergePR err = %v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("active claim on issue linked to a different PR does not grant ownership", func(t *testing.T) {
+		se := newShipEnv(t, "github")
+		se.noWaits()
+		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+
+		prFable := openReadyPR(t, se, 28, "aaaa11110028", "anthropic/claude-fable-5-2")
+		prHaiku := openReadyPR(t, se, 29, "aaaa11110029", "anthropic/claude-haiku-5-5")
+
+		issHaiku, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Haiku task"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		now := se.s.nowMS()
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			 VALUES (?, 'github', 'pull', ?, ?, ?, ?, 'open', ?)`,
+			issHaiku.ID, prHaiku.URL, prHaiku.Repo, prHaiku.Number, prHaiku.Title, now); err != nil {
+			t.Fatalf("insert external_links: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE issues SET claimed_by = ?, claimed_until = ? WHERE id = ?`,
+			"anthropic/claude-haiku-5-5", now+ClaimLease.Milliseconds(), issHaiku.ID); err != nil {
+			t.Fatalf("claim haiku issue: %v", err)
+		}
+
+		haiku := agentActorFor(se.admin, "anthropic/claude-haiku-5-5")
+		if canMerge(t, se, haiku, prFable.ID) {
+			t.Fatalf("haiku claiming issue for PR #29 should not have CanMerge=true on fable's PR #28")
+		}
+		if _, err := se.s.MergePR(se.ctx, haiku, prFable.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("haiku MergePR on fable's PR #28 err = %v, want ErrForbidden", err)
+		}
+	})
 }

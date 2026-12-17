@@ -100,6 +100,9 @@ const (
 	covStatusDiffCut       = "diff_cut"
 	covStatusSkipped       = "skipped"
 	covStatusUnreviewed    = "unreviewed"
+
+	branchMatchLeadMS = 7 * 24 * 3600 * 1000
+	branchMatchLagMS  = 3600 * 1000
 )
 
 // GetReviewCoverageReport measures final-head review coverage across merged PRs,
@@ -199,22 +202,24 @@ func (s *Service) GetReviewCoverageReport(ctx context.Context, actor *kernel.Act
 
 	// 2. Load merged PRs in allowed projects' repos within the window, deduplicated by p.id.
 	type mergedPRRow struct {
-		id       int64
-		forgeID  int64
-		repo     string
-		number   int
-		title    string
-		url      string
-		headRef  string
-		headSHA  string
-		mergedAt int64
+		id        int64
+		forgeID   int64
+		repo      string
+		number    int
+		title     string
+		url       string
+		headRef   string
+		headSHA   string
+		createdAt int64
+		mergedAt  int64
 	}
 	var mergedPRs []mergedPRRow
 	{
 		args := append(slices.Clone(pidArgs), since)
 		// #nosec G202 -- only placeholder count and constant SQL
 		rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.id, p.forge_id, p.repo, p.number, p.title, p.url,
-				p.head_ref, p.head_sha, coalesce(p.merged_at, p.updated_at) AS merged_at
+				p.head_ref, p.head_sha, coalesce(p.opened_at, p.created_at) AS opened_at,
+				coalesce(p.merged_at, p.updated_at) AS merged_at
 			FROM pull_requests p
 			JOIN project_repos pr ON pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE
 			WHERE pr.project_id IN (`+pidClause+`)
@@ -226,7 +231,7 @@ func (s *Service) GetReviewCoverageReport(ctx context.Context, actor *kernel.Act
 		}
 		for rows.Next() {
 			var pr mergedPRRow
-			if err := rows.Scan(&pr.id, &pr.forgeID, &pr.repo, &pr.number, &pr.title, &pr.url, &pr.headRef, &pr.headSHA, &pr.mergedAt); err != nil {
+			if err := rows.Scan(&pr.id, &pr.forgeID, &pr.repo, &pr.number, &pr.title, &pr.url, &pr.headRef, &pr.headSHA, &pr.createdAt, &pr.mergedAt); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
@@ -247,7 +252,7 @@ func (s *Service) GetReviewCoverageReport(ctx context.Context, actor *kernel.Act
 			projKey = out.Repos[rIdxs[0]].Project
 		}
 
-		row, err := s.evaluatePRCoverage(ctx, allowedPIDs, projKey, pr.id, pr.repo, pr.number, pr.title, pr.url, pr.headRef, pr.headSHA, pr.mergedAt)
+		row, err := s.evaluatePRCoverage(ctx, allowedPIDs, projKey, pr.id, pr.repo, pr.number, pr.title, pr.url, pr.headRef, pr.headSHA, pr.createdAt, pr.mergedAt)
 		if err != nil {
 			return nil, err
 		}
@@ -339,7 +344,7 @@ type coverageRoundRow struct {
 }
 
 func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, projKey string,
-	prID int64, repo string, number int, title, prURL, headRef, headSHA string, mergedAt int64) (ReviewCoveragePR, error) {
+	prID int64, repo string, number int, title, prURL, headRef, headSHA string, prCreatedAt, mergedAt int64) (ReviewCoveragePR, error) {
 	out := ReviewCoveragePR{
 		Project:    projKey,
 		Repo:       repo,
@@ -504,11 +509,19 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 	}
 
 	// (d) taskless rounds matching before_pr.repo (case-insensitive) and before_pr.branch = headRef
+	// within this PR's lifecycle window, excluding rounds explicitly bound to a different PR.
 	if headRef != "" && repo != "" {
+		winStart := prCreatedAt - branchMatchLeadMS
+		winEnd := mergedAt + branchMatchLagMS
+		args := append(kernel.Int64Args(allowedPIDs), prID, repo, headRef, winStart, winEnd)
+		// #nosec G202 -- only placeholder count and constant SQL
 		rows, err := s.db.R.QueryContext(ctx, roundSelectCols+`
 			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.before_pr != '' AND json_valid(w.before_pr)
+			  AND coalesce(w.project_id, 0) IN (`+kernel.Placeholders(len(allowedPIDs))+`)
+			  AND coalesce(CAST(json_extract(w.before_pr, '$.pr_id') AS INTEGER), 0) IN (0, ?)
 			  AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
-			  AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?`, repo, headRef)
+			  AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+			  AND w.created_at >= ? AND w.created_at <= ?`, args...)
 		if err != nil {
 			return out, err
 		}
@@ -541,7 +554,7 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 	}
 
 	// Determine PR stakes tier.
-	tier, err := s.resolvePRStakesTier(ctx, allowedPIDs, linkedIssues, repo, headRef, headSHA, rounds)
+	tier, err := s.resolvePRStakesTier(ctx, allowedPIDs, linkedIssues, repo, headRef, headSHA, prCreatedAt, mergedAt, rounds)
 	if err != nil {
 		return out, err
 	}
@@ -602,7 +615,12 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 				if a.status != AuditDone || attemptsReadNothing(a.attempts) {
 					continue
 				}
-				if !auditMatchesSHA(a, headSHA) && !selfMatches {
+				hasAuditSHA := a.ref != "" || a.toSHA != ""
+				if hasAuditSHA {
+					if !auditMatchesSHA(a, headSHA) {
+						continue
+					}
+				} else if !selfMatches {
 					continue
 				}
 				checkedAudit = true
@@ -757,7 +775,7 @@ func (s *Service) roundCoverageAudits(ctx context.Context, roundID, primaryAudit
 }
 
 func (s *Service) resolvePRStakesTier(ctx context.Context, allowedPIDs, linkedIssues []int64,
-	repo, headRef, headSHA string, rounds []*coverageRoundRow) (string, error) {
+	repo, headRef, headSHA string, prCreatedAt, mergedAt int64, rounds []*coverageRoundRow) (string, error) {
 	pickBest := func(cur, cand string) string {
 		if cand == "" || cand == StakesUnknown {
 			return cur
@@ -821,8 +839,10 @@ func (s *Service) resolvePRStakesTier(ctx context.Context, allowedPIDs, linkedIs
 		args = append(args, kernel.Int64Args(linkedIssues)...)
 	}
 	if repo != "" && headRef != "" {
-		conds = append(conds, "(lower(repo) = lower(?) AND head = ?)")
-		args = append(args, repo, headRef)
+		winStart := prCreatedAt - branchMatchLeadMS
+		winEnd := mergedAt + branchMatchLagMS
+		conds = append(conds, "(lower(repo) = lower(?) AND head = ? AND created_at >= ? AND created_at <= ?)")
+		args = append(args, repo, headRef, winStart, winEnd)
 	}
 	if len(conds) > 0 {
 		// #nosec G202 -- only placeholder counts and constant SQL
@@ -990,7 +1010,6 @@ func modelMeetsElevated(model string) bool {
 	for _, tok := range []string{
 		"haiku",
 		"gemini-4", "gemini 4", "gemini-3.1-pro", "gemini-2.5-pro",
-		"deepseek-v4.1", "deepseek-4.1",
 	} {
 		if strings.Contains(m, tok) {
 			return true
@@ -1103,10 +1122,10 @@ func auditMatchesSHA(a coverageAuditRow, headSHA string) bool {
 }
 
 func roundSelfMatchesSHA(r *coverageRoundRow, headSHA string) bool {
-	if kernel.SameSHA(r.beforePR.HeadSHA, headSHA) || kernel.SameSHA(r.beforePR.ShippedHeadSHA, headSHA) {
+	if kernel.SameSHA(r.beforePR.HeadSHA, headSHA) {
 		return true
 	}
-	return headsContainSHA(r.heads, headSHA)
+	return headsReviewedSHA(r.heads, headSHA)
 }
 
 func roundMatchesSHA(r *coverageRoundRow, headSHA string) bool {
@@ -1139,7 +1158,7 @@ func roundHasNoRecordedSHA(r *coverageRoundRow) bool {
 	return true
 }
 
-func headsContainSHA(raw, sha string) bool {
+func headsReviewedSHA(raw, sha string) bool {
 	if raw == "" || raw == "{}" || sha == "" {
 		return false
 	}
@@ -1154,10 +1173,8 @@ func headsContainSHA(raw, sha string) bool {
 				return true
 			}
 		case map[string]any:
-			for _, mv := range x {
-				if s, ok := mv.(string); ok && kernel.SameSHA(s, sha) {
-					return true
-				}
+			if s, ok := x["start"].(string); ok && kernel.SameSHA(s, sha) {
+				return true
 			}
 		}
 	}

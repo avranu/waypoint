@@ -139,15 +139,17 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 
 	// Step 1: pr_claims.
 	prHeldByOther := false
-	var claimSession, claimExpires, claimSeen int64
-	var claimState string
-	err := s.db.R.QueryRowContext(ctx, `SELECT c.session_id, c.expires_at, x.state, x.last_seen_at
+	var claimSession, claimExpires, claimUserID, claimSeen int64
+	var claimAgent, claimState string
+	err := s.db.R.QueryRowContext(ctx, `SELECT c.session_id, c.expires_at, x.user_id, x.agent, x.state, x.last_seen_at
 		FROM pr_claims c JOIN agent_sessions x ON x.id = c.session_id
-		WHERE c.pull_id = ?`, pr.ID).Scan(&claimSession, &claimExpires, &claimState, &claimSeen)
+		WHERE c.pull_id = ?`, pr.ID).Scan(&claimSession, &claimExpires, &claimUserID, &claimAgent, &claimState, &claimSeen)
 	switch {
 	case err == nil:
 		if max(claimExpires, claimSeen+leaseMS) > now && sessionState(claimState, claimSeen, now) != SessionEnded {
-			if actor.Session != 0 && claimSession == actor.Session {
+			if actor.Session != 0 && claimSession == actor.Session &&
+				(actor.ID() == 0 || claimUserID == actor.ID()) &&
+				(actor.TokenAgent == "" || claimAgent == "" || normalizeAgent(claimAgent) == normalizeAgent(actor.TokenAgent)) {
 				return true, nil
 			}
 			prHeldByOther = true
@@ -190,23 +192,37 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 	linkedHeldByOther := false
 	for _, li := range linked {
 		activeClaim := li.claimedBy != "" && li.claimedUntil > now
-		if actor.Session != 0 {
-			var runSess, endedAt sql.NullInt64
-			var runAgent, outcome string
-			err := s.db.R.QueryRowContext(ctx, `SELECT session_id, agent, ended_at, coalesce(outcome, '') FROM agent_runs
-				WHERE issue_id = ?
-				ORDER BY id DESC LIMIT 1`, li.id).Scan(&runSess, &runAgent, &endedAt, &outcome)
-			switch {
-			case err == nil:
-				if (!endedAt.Valid || outcome == "paused") && runSess.Valid && runSess.Int64 == actor.Session && (!activeClaim || normalizeAgent(li.claimedBy) == normalizeAgent(runAgent)) {
-					return true, nil
+		runHeldByOtherSession := false
+		var runSess, endedAt sql.NullInt64
+		var runAgent, outcome, xState string
+		var runUserID, xSeen int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT r.session_id, r.agent, r.ended_at, coalesce(r.outcome, ''),
+				coalesce(x.user_id, 0), coalesce(x.state, ''), coalesce(x.last_seen_at, 0)
+			FROM agent_runs r
+			LEFT JOIN agent_sessions x ON x.id = r.session_id
+			WHERE r.issue_id = ?
+			ORDER BY r.id DESC LIMIT 1`, li.id).Scan(&runSess, &runAgent, &endedAt, &outcome, &runUserID, &xState, &xSeen)
+		switch {
+		case err == nil:
+			if !endedAt.Valid || outcome == "paused" {
+				runSessLive := runSess.Valid && runSess.Int64 != 0 && sessionState(xState, xSeen, now) != SessionEnded
+				if runSessLive {
+					ownedByActor := actor.Session != 0 && runSess.Int64 == actor.Session &&
+						(actor.ID() == 0 || runUserID == 0 || runUserID == actor.ID()) &&
+						(actor.TokenAgent == "" || runAgent == "" || normalizeAgent(runAgent) == normalizeAgent(actor.TokenAgent)) &&
+						(!activeClaim || normalizeAgent(li.claimedBy) == normalizeAgent(runAgent))
+					if ownedByActor {
+						return true, nil
+					}
+					runHeldByOtherSession = true
+					linkedHeldByOther = true
 				}
-			case !errors.Is(err, sql.ErrNoRows):
-				return false, err
 			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return false, err
 		}
 		if activeClaim {
-			if actorNorm != "" && normalizeAgent(li.claimedBy) == actorNorm && (actor.Session == 0 || s.heldElsewhere(ctx, actor, li.id, li.claimedBy) == "") {
+			if actorNorm != "" && normalizeAgent(li.claimedBy) == actorNorm && !runHeldByOtherSession && (actor.Session == 0 || s.heldElsewhere(ctx, actor, li.id, li.claimedBy) == "") {
 				return true, nil
 			}
 			linkedHeldByOther = true
