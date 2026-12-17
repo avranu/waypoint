@@ -861,3 +861,41 @@ func TestLoopReplayIdempotencyAndTaskRefetch(t *testing.T) {
 		t.Fatalf("offline replay reset /do loop after task fetch! round=%d goal=%q", got.Round, got.OriginalGoal)
 	}
 }
+
+func TestLoopSlashHelpOnlyWhenBareToken(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+
+	// Bare "/ralph help" stops the turn and prints help, and counts as a session command.
+	if !isSessionCommand("/ralph help") {
+		t.Fatalf("expected bare '/ralph help' to be a session command")
+	}
+	rep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-help",
+		Cwd:           repo,
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "/ralph help",
+	})
+	if !rep.StopTurn || !strings.Contains(rep.StopReason, "/ralph <PROMPT>") {
+		t.Fatalf("expected bare '/ralph help' to show usage and stop turn, got %+v", rep)
+	}
+
+	// Goal starting with "help ..." MUST NOT be swallowed as help!
+	goalPrompt := "/ralph help the onboarding flow work on real pages"
+	if isSessionCommand(goalPrompt) {
+		t.Fatalf("goal starting with 'help' must not be classified as a session command")
+	}
+	rep = evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-help",
+		Cwd:           repo,
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        goalPrompt,
+	})
+	if rep.StopTurn {
+		t.Fatalf("goal starting with 'help' was swallowed as help! rep=%+v", rep)
+	}
+	l := c.state.Loops["sess-help"]
+	if l == nil || l.OriginalGoal != "help the onboarding flow work on real pages" {
+		t.Fatalf("expected loop armed with full goal, got %+v", l)
+	}
+}

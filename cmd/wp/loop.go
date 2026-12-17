@@ -684,12 +684,14 @@ func splitNextShellToken(s string) (string, string) {
 func (c *cli) handleLoopSlash(in hookEventInput, mode, rest string) harness.Reply {
 	first, tail := splitNextShellToken(rest)
 	switch strings.ToLower(first) {
-	case "", "help":
-		return harness.Reply{
-			Event:      harness.EventUserPromptSubmit,
-			RawEvent:   in.RawEvent,
-			StopTurn:   true,
-			StopReason: loopSlashHelp(mode),
+	case "", "help", "-h", "--help":
+		if first == "" || tail == "" {
+			return harness.Reply{
+				Event:      harness.EventUserPromptSubmit,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: loopSlashHelp(mode),
+			}
 		}
 	case "status":
 		if tail == "" {

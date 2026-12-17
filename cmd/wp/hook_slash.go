@@ -86,9 +86,9 @@ func isSessionCommand(prompt string) bool {
 	if _, rest, ok := parseLoopSlashCommand(prompt); ok {
 		first, tail := splitNextShellToken(rest)
 		switch strings.ToLower(first) {
-		case "", "help":
+		case "":
 			return true
-		case "status", "stop", "cancel", "clear":
+		case "help", "-h", "--help", "status", "stop", "cancel", "clear":
 			return tail == ""
 		}
 	}
