@@ -691,7 +691,7 @@ func (c *cli) runShipCheck(cmd string) error {
 // --check wasn't given (WP-ADR161): wp test, run as this binary and not
 // whichever wp is on PATH. It takes the tests slot and records itself.
 var shipScopedCheck = func(c *cli) (int, error) {
-	exe, err := os.Executable()
+	exe, err := selfToRun()
 	if err != nil {
 		return 0, err
 	}

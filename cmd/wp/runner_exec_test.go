@@ -595,7 +595,8 @@ func TestAgentJobWithClaude(t *testing.T) {
 		t.Errorf("tokens = %+v", tok)
 	}
 	args, _ := os.ReadFile(filepath.Join(rec, "args"))
-	for _, want := range []string{"-p", "--output-format stream-json", "--model sonnet", "--json-schema", "--permission-mode acceptEdits", "--setting-sources user", "--strict-mcp-config", "--settings " + unattendedSettings} {
+	const wantSettings = `{"autoCompactWindow":500000,"autoMemoryEnabled":false,"modelSettings":{"claude-haiku-5-5":{"autoCompactWindow":100000}},"permissions":{"deny":["Artifact","Workflow","AskUserQuestion","ScheduleWakeup"]}}`
+	for _, want := range []string{"-p", "--output-format stream-json", "--model sonnet", "--json-schema", "--tools " + claudeEditTools, "--permission-mode acceptEdits", "--setting-sources user", "--strict-mcp-config", "--disable-slash-commands", "--settings " + wantSettings} {
 		if !strings.Contains(string(args), want) {
 			t.Errorf("claude was run with %q, missing %q", args, want)
 		}
@@ -720,7 +721,7 @@ exec sleep 60
 `)
 	run := newRun(time.Minute)
 	start := time.Now()
-	o := p.execAgent(context.Background(), run, "audit", agentJob{CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free", Prompt: "Audit", Repo: remote})
+	o := p.execAgent(context.Background(), run, "audit", agentJob{CLI: "opencode", Model: "openrouter/deepseek/deepseek-v4.1-flash", Prompt: "Audit", Repo: remote})
 	if o.State != "failed" || !strings.Contains(o.Error, "Free usage limit reached. Free models work in OpenCode") || strings.Contains(o.Error, "timed out") {
 		t.Fatalf("opencode = %+v\n%s", o, run.out.text())
 	}
@@ -761,7 +762,7 @@ echo '{"type":"text","part":{"text":"The answer is {\"ok\":true}"}}'
 echo '{"type":"step_finish","part":{"tokens":{"input":7,"output":3,"cache":{"read":2}},"cost":0}}'
 `)
 	run := newRun(time.Minute)
-	o := p.execAgent(context.Background(), run, "agent", agentJob{CLI: "opencode", Model: "opencode/muse-spark-1.3-contributor-free", Prompt: "Hello", Repo: remote, ReadOnly: true})
+	o := p.execAgent(context.Background(), run, "agent", agentJob{CLI: "opencode", Model: "openrouter/muse/muse-spark-1.3", Prompt: "Hello", Repo: remote, ReadOnly: true})
 	if o.State != "done" {
 		t.Fatalf("opencode = %+v\n%s", o, run.out.text())
 	}
@@ -770,7 +771,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":7,"output":3,"cache":{"rea
 		t.Errorf("result = %v", res)
 	}
 	rec := os.Getenv("FAKE_OUT")
-	if a, _ := os.ReadFile(filepath.Join(rec, "args")); !strings.Contains(string(a), "--model opencode/muse-spark-1.3-contributor-free --agent plan --format json") || !strings.Contains(string(a), "run --dir ") {
+	if a, _ := os.ReadFile(filepath.Join(rec, "args")); !strings.Contains(string(a), "--model openrouter/muse/muse-spark-1.3 --agent plan --format json") || !strings.Contains(string(a), "run --dir ") {
 		t.Errorf("opencode args = %s", a)
 	}
 

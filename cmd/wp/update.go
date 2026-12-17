@@ -548,8 +548,7 @@ func (c *cli) claimAutoUpdate(seen string, due func(*updateCheck) bool) {
 // swap it).
 var backgroundStart = func(exe string, args ...string) bool {
 	cmd := exec.Command(exe, args...) // #nosec G204 -- our own binary
-	cmd.SysProcAttr = detachedProc()
-	if cmd.Start() != nil {
+	if startDetached(cmd) != nil {
 		return false
 	}
 	_ = cmd.Process.Release()
