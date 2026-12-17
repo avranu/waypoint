@@ -41,7 +41,7 @@ func TestMain(m *testing.M) {
 	processAge = func() time.Duration { return 0 }
 	snapshotProc = func() (string, int) { return "", 0 }
 	snapshotBudget = time.Minute
-	for _, k := range []string{"CLAUDECODE", "CLAUDE_PID", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APPDATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_THREAD_ID", "TMUX_PANE", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", noWorktreeEnv} {
+	for _, k := range []string{"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APPDATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_THREAD_ID", "TMUX_PANE", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", noWorktreeEnv} {
 		_ = os.Unsetenv(k)
 	}
 	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
@@ -59,6 +59,17 @@ func TestMain(m *testing.M) {
 		return "", errors.New("wp next isn't run in tests")
 	}
 	os.Exit(testnet.Report(m.Run()))
+}
+
+// interactiveSession makes the hooks under test see a session a person drives,
+// even when the tests themselves run inside a runner's agent job: its
+// environment marks every hook as a runner's, and a runner's SessionStart
+// leaves out the hints and kit notes (WP-2486).
+func interactiveSession(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{runnerJobEnv, runnerReadJobEnv, runnerReadOnlyEnv} {
+		t.Setenv(k, "")
+	}
 }
 
 func TestDetectAgent(t *testing.T) {

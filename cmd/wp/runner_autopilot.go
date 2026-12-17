@@ -11,13 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 type autopilotJob struct {
@@ -66,6 +66,7 @@ type autopilotResult struct {
 	NewCLI  string `json:"new_cli_id,omitempty"`
 	Warning string `json:"warning,omitempty"`
 	Via     string `json:"via,omitempty"` // restart
+	Branch  string `json:"branch,omitempty"`
 	// Kept: worktrees that stayed because they still hold work, not reported
 	// before (WP-ADR57).
 	Kept []string `json:"kept,omitempty"`
@@ -420,7 +421,7 @@ func readPenBox(ctx context.Context, socket, pane string) (penBox, error) {
 
 // pastedPlaceholderRE is how Claude Code shows a long paste in its input
 // box: [Pasted text #1 +12 lines] (no count for one line).
-var pastedPlaceholderRE = regexp.MustCompile(`^\[Pasted text #\d+( \+\d+ lines?)?\]$`)
+var pastedPlaceholderRE = lazyre.New(`^\[Pasted text #\d+( \+\d+ lines?)?\]$`)
 
 // pastedOnly is whether the box text (what promptInput reads, its lines
 // joined by spaces) is just the pasted review: Claude Code's placeholder for
@@ -452,7 +453,9 @@ func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilo
 		return cleared("it wasn't ready for its prompt within %s (a dialog on its screen, or someone typing there?)", autopilotReadyWait)
 	}
 	p.waitRegistered(ctx, newID, autopilotRegisteredWait)
-	if !p.stepWanted(ctx, in.Step, run.id) {
+	if wanted, err := p.stepWantedStrict(ctx, in.Step, run.id); err != nil {
+		return cleared("couldn't confirm with Waypoint that this step is still wanted, so the prompt wasn't typed: %v", err)
+	} else if !wanted {
 		say("the step no longer wants this job: the new session gets no task")
 		r := base
 		r.Outcome = "unwanted"
@@ -462,14 +465,14 @@ func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilo
 	nctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	answer, nextErr := runWpNext(nctx, dir, env, in.Key, "--assigned")
 	cancel()
-	res := base
-	res.Outcome, res.NewCLI = "started", newID
 	if nextErr != nil {
 		w := "wp next " + in.Key + " failed: " + firstLine(strings.TrimSpace(answer)+" "+nextErr.Error())
-		res.Warning = strings.TrimSpace(res.Warning + " " + w)
 		say("%s", w)
+		return cleared("couldn't claim %s before typing its prompt (%s)", in.Key, w)
 	}
-	prompt := promptWithPreTaskNotes(in, answer, nextErr, preTaskNotes)
+	res := base
+	res.Outcome, res.NewCLI = "started", newID
+	prompt := promptWithPreTaskNotes(in, answer, nil, preTaskNotes)
 	p.c.notePastedPrompt(newID, in.Key, prompt)
 	if err := p.noteTyped(ctx, in.Step, run.id, newID, prompt); err != nil {
 		return cleared("its prompt couldn't be recorded with Waypoint, so it wasn't typed: %v", err)
@@ -766,6 +769,20 @@ func (p *runnerProc) stepWantedAsk(ctx context.Context, step, job int64) (bool, 
 		return false, err
 	}
 	return r.Wanted, nil
+}
+
+// stepWantedStrict fails closed when Waypoint can't confirm the step is still
+// wanted (retrying once on a transient error). Used before irreversible task
+// starts so a stopped/reassigned step can never launch a duplicate session.
+func (p *runnerProc) stepWantedStrict(ctx context.Context, step, job int64) (bool, error) {
+	wanted, err := p.stepWantedAsk(ctx, step, job)
+	if err == nil {
+		return wanted, nil
+	}
+	if !sleepCtx(ctx, 2*time.Second) {
+		return false, ctx.Err()
+	}
+	return p.stepWantedAsk(ctx, step, job)
 }
 
 // noteTyped tells Waypoint the prompt this job made and is about to type

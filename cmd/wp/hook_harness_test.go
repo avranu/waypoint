@@ -36,6 +36,7 @@ func runHarnessHook(t *testing.T, c *cli, harnessName, kind string, payload any,
 }
 
 func TestAntigravityHookLifecycle(t *testing.T) {
+	interactiveSession(t)
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	t.Setenv("WAYPOINT_MACHINE", "agy-box")
@@ -653,6 +654,7 @@ func TestForeignHarnessBurnAndGate(t *testing.T) {
 }
 
 func TestGeminiCLIHooks(t *testing.T) {
+	interactiveSession(t)
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	t.Setenv("WAYPOINT_MACHINE", "multi-box")
@@ -735,6 +737,7 @@ func TestGeminiCLIHooks(t *testing.T) {
 }
 
 func TestCodexHooksAndGuard(t *testing.T) {
+	interactiveSession(t)
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	t.Setenv("WAYPOINT_MACHINE", "multi-box")
@@ -1103,8 +1106,11 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 		"conversationId": sidStopTurn, "cwd": cwd, "hookEventName": "PreInvocation",
 		"invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "ship it",
 	}, false)
-	if !strings.Contains(out, `"terminationBehavior":"terminate"`) {
-		t.Fatalf("deferred stop did not terminate turn: %s", out)
+	if !strings.Contains(out, `"terminationBehavior":"terminate"`) || !strings.Contains(out, `"user_markdown":"Shipped."`) {
+		t.Fatalf("deferred stop did not terminate cleanly with user_markdown: %s", out)
+	}
+	if strings.Contains(out, `"errorMessage"`) {
+		t.Fatalf("deferred stop must not inject errorMessage (fails Antigravity turn, WP-2476): %s", out)
 	}
 	// No Stop hook fires; user repeats the same prompt.
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{

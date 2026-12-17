@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -307,6 +308,10 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 	flag := filepath.Join(dir, "release")
 	ctx := context.Background()
 
+	oldMeter := newLoadMeterFn
+	newLoadMeterFn = func() loadMeter { return fixedMeter(calmSample()) }
+	t.Cleanup(func() { newLoadMeterFn = oldMeter })
+
 	var offset atomic.Int64
 	oldClock := runnerClock
 	runnerClock = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
@@ -359,6 +364,11 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 	}
 	rctx, cancel := context.WithCancel(ctx)
 	var out syncBuffer
+	defer func() {
+		if t.Failed() {
+			t.Logf("runner log:\n%s", out.String())
+		}
+	}()
 	c := &cli{dir: e.dir, out: &out, err: &out}
 	done := make(chan error, 1)
 	exited := make(chan struct{})
@@ -751,5 +761,470 @@ func TestUpdateAllowed(t *testing.T) {
 				t.Fatalf("updateAllowed = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// WP-2415: a runner draining for a routine same-major forward upgrade while a
+// long-running agent job blocks restart keeps the light lane (audits/reviews)
+// open until the agent job finishes, then closes every lane and restarts once
+// in-flight light jobs finish.
+func TestDrainingWithAgentJobKeepsLightLaneOpenThenClosesOnAgentFinish(t *testing.T) {
+	e := cliServer(t, "v0.189.0", "v0.189.0", false)
+	u := newUpdRunner(t, e, "v0.189.0")
+	setVersion(t, "v0.188.2")
+	u.p.gov = newGovernor(3, nil)
+	u.p.gov.lightMax = lightSlots
+	u.p.gov.observe(calmSample(), u.now, 0)
+
+	// One long-running agent job in flight.
+	u.p.jobs[1] = &activeJob{id: 1, lane: laneAgent}
+
+	if exe, drain := u.step(); exe != "" || drain {
+		t.Fatalf("initial update step: restart %q drain %v", exe, drain)
+	}
+	u.now = u.now.Add(runnerDrainAfter + time.Minute)
+	for range 2 { // logs once
+		if exe, drain := u.step(); exe != "" || !drain {
+			t.Fatalf("after drain wait: restart %q drain %v", exe, drain)
+		}
+	}
+	if n := strings.Count(u.out.String(), "taking only light audits and reviews while 1 agent job finishes, then restarting on wp v0.189.0"); n != 1 {
+		t.Errorf("light-open drain logged %d times:\n%s", n, u.out.String())
+	}
+
+	// Only laneLight stays open; heavy, agent, gateway, request, message are closed.
+	lanes, free := u.p.lanesNow()
+	if !slices.Equal(lanes, []string{laneLight}) || free != lightSlots {
+		t.Fatalf("draining with agent job: lanes=%v free=%d, want [%s] %d", lanes, free, laneLight, lightSlots)
+	}
+
+	// Taking light jobs reduces free slots and caps at lightSlots.
+	u.p.jobs[2] = &activeJob{id: 2, lane: laneLight}
+	u.p.jobs[3] = &activeJob{id: 3, lane: laneLight}
+	if lanes, free := u.p.lanesNow(); !slices.Equal(lanes, []string{laneLight}) || free != 1 {
+		t.Fatalf("with 2 light jobs: lanes=%v free=%d, want [%s] 1", lanes, free, laneLight)
+	}
+	u.p.jobs[4] = &activeJob{id: 4, lane: laneLight}
+	if lanes, free := u.p.lanesNow(); len(lanes) != 0 || free != 0 {
+		t.Fatalf("at light cap (3/3): lanes=%v free=%d, want [] 0", lanes, free)
+	}
+	delete(u.p.jobs, 4)
+
+	// Memory pressure still closes the light lane during drain.
+	lowMem := calmSample()
+	lowMem.MemFree = 0.05
+	u.p.gov.observe(lowMem, u.now, 0)
+	if lanes, free := u.p.lanesNow(); len(lanes) != 0 || free != 0 {
+		t.Fatalf("under memory pressure: lanes=%v free=%d, want [] 0", lanes, free)
+	}
+	u.p.gov.observe(calmSample(), u.now, 0)
+	if lanes, free := u.p.lanesNow(); !slices.Equal(lanes, []string{laneLight}) || free != 1 {
+		t.Fatalf("after memory recovery: lanes=%v free=%d, want [%s] 1", lanes, free, laneLight)
+	}
+
+	// Once the blocking agent job finishes, the light lane closes immediately
+	// even while in-flight light jobs are still finishing.
+	delete(u.p.jobs, 1)
+	if exe, drain := u.step(); exe != "" || !drain {
+		t.Fatalf("after agent job finished with 2 light jobs left: restart %q drain %v", exe, drain)
+	}
+	if lanes, free := u.p.lanesNow(); len(lanes) != 0 || free != 0 {
+		t.Fatalf("after agent job finished: lanes=%v free=%d, want [] 0", lanes, free)
+	}
+	if n := strings.Count(u.out.String(), "taking no new jobs until the 2 running finish, then restarting on wp v0.189.0"); n != 1 {
+		t.Errorf("full drain transition logged %d times:\n%s", n, u.out.String())
+	}
+
+	// Once the remaining light jobs finish, the runner restarts promptly.
+	delete(u.p.jobs, 2)
+	delete(u.p.jobs, 3)
+	if exe, drain := u.step(); exe != u.exe || drain {
+		t.Fatalf("once idle: restart %q drain %v, want %q false", exe, drain, u.exe)
+	}
+}
+
+// WP-2415: a drain is routine only for a forward move inside one major version.
+func TestRoutineRollingUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		want     bool
+	}{
+		{"v0.188.2", "v0.189.0", true},
+		{"v0.188.2", "v0.188.3", true},
+		{"v1.1.0", "v1.2.0", true},
+		{"v0.189.0", "v0.189.0", false},
+		{"v0.189.0", "v0.188.2", false},
+		{"v0.189.0", "v1.0.0", false},
+		{"v1.9.0", "v2.0.0", false},
+		{"dev", "v0.189.0", false},
+		{"v0.188.2-dirty", "v0.189.0", false},
+		{"v0.188.2-3-gabc123", "v0.189.0", false},
+		{"v0.188.2", "v0.189.0-3-gabc1234", false},
+		{"v0.188.2", "v0.189.0-dirty", false},
+		{"v0.188.2", "dev", false},
+		{"v0.188.2", "", false},
+		{"", "v0.189.0", false},
+	} {
+		if got := routineRollingUpdate(tc.from, tc.to); got != tc.want {
+			t.Errorf("routineRollingUpdate(%q, %q) = %v, want %v", tc.from, tc.to, got, tc.want)
+		}
+	}
+}
+
+// WP-2415: a draining runner whose light slots are all busy still tells the
+// server it keeps the light lane open (its lanes are empty then), unless a
+// non-routine release or memory closes the lane.
+func TestDrainingPollSendsLightClaimAtCeiling(t *testing.T) {
+	e := cliServer(t, "v0.189.0", "v0.189.0", false)
+	u := newUpdRunner(t, e, "v0.189.0")
+	setVersion(t, "v0.188.2")
+	u.p.gov = newGovernor(3, nil)
+	u.p.gov.lightMax = lightSlots
+	u.p.gov.observe(calmSample(), u.now, 0)
+	u.p.jobs[1] = &activeJob{id: 1, lane: laneAgent}
+	u.step()
+	u.now = u.now.Add(runnerDrainAfter + time.Minute)
+	u.step()
+	for i := int64(2); i < 2+lightSlots; i++ {
+		u.p.jobs[i] = &activeJob{id: i, lane: laneLight}
+	}
+	lanes, free := u.p.lanesNow()
+	if len(lanes) != 0 || free != 0 {
+		t.Fatalf("at the light ceiling: lanes=%v free=%d, want none", lanes, free)
+	}
+	var mu sync.Mutex
+	var sent map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		mu.Lock()
+		sent, _ = m["capacity"].(map[string]any)
+		mu.Unlock()
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	claim := func() bool {
+		if _, err := u.p.poll(context.Background(), free, lanes); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if sent["draining_for"] != "v0.189.0" {
+			t.Fatalf("capacity sent = %v, want draining_for v0.189.0", sent)
+		}
+		return sent["draining_light"] == true
+	}
+	if !claim() {
+		t.Fatal("light lane open but full: the poll doesn't say so, so the server reports a full drain")
+	}
+	lowMem := calmSample()
+	lowMem.MemFree = 0.05
+	u.p.gov.observe(lowMem, u.now, 0)
+	if claim() {
+		t.Fatal("memory stops the light lane: the poll still says it is open")
+	}
+	u.p.gov.observe(calmSample(), u.now, 0)
+	if !claim() {
+		t.Fatal("memory recovered: the poll doesn't say the light lane is open again")
+	}
+	// Every other way the lane closes at the ceiling sends no claim either,
+	// so the server never counts the runner as taking reviews it won't claim.
+	for _, sv := range []string{"v1.0.0", "v0.188.1"} {
+		u.p.serverVersion = sv
+		if claim() {
+			t.Fatalf("server moved to %s mid-drain: the poll still says the light lane is open", sv)
+		}
+	}
+	u.p.serverVersion = "v0.189.0"
+	delete(u.p.jobs, 1)
+	if claim() {
+		t.Fatal("the last agent job ended: the poll still says the light lane is open")
+	}
+}
+
+// WP-2415: wp runner status reads draining_light and tells a light-open
+// drain from a full one.
+func TestRunnerStatusShowsLightOpenDrain(t *testing.T) {
+	e := cliServer(t, "v0.189.0", "v0.189.0", false)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	box, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", Version: "v0.188.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, wait := 0, 0.0
+	status := func(light bool) string {
+		t.Helper()
+		if _, err := e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: box.ID, Free: &zero, Lanes: []string{}, Wait: &wait, Capacity: &core.RunnerCapacity{
+			Level: "calm", Max: 3, Limit: 3, MaxLight: 3, Light: 3, MaxAgents: 3, Agents: 1,
+			DrainingFor: "v0.189.0", DrainingLight: light,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := e.run("runner", "status")
+		return out
+	}
+	if out := status(true); !strings.Contains(out, "draining: waiting to restart on wp v0.189.0 (taking only light audits/reviews until agent jobs finish)") {
+		t.Errorf("light-open drain not shown:\n%s", out)
+	}
+	if out := status(false); !strings.Contains(out, "draining: waiting to restart on wp v0.189.0 (taking no new jobs)") || strings.Contains(out, "only light") {
+		t.Errorf("full drain not shown:\n%s", out)
+	}
+}
+
+// WP-2415: rollbacks/downgrades, breaking major-version jumps, mid-drain
+// escalations to a breaking release, and light-only drains close every lane
+// immediately so restart is never delayed or livelocked.
+func TestDrainingClosesLightLaneForRollbacksMajorJumpsAndLightOnly(t *testing.T) {
+	t.Run("rollback closes light lane even with agent running", func(t *testing.T) {
+		e := cliServer(t, "v0.188.2", "v0.188.2", false)
+		u := newUpdRunner(t, e, "v0.188.2")
+		setVersion(t, "v0.189.0")
+		u.p.jobs[1] = &activeJob{id: 1, lane: laneAgent}
+		u.step()
+		u.now = u.now.Add(runnerDrainAfter + time.Minute)
+		if exe, drain := u.step(); exe != "" || !drain {
+			t.Fatalf("rollback drain: restart %q drain %v", exe, drain)
+		}
+		if lanes, free := u.p.lanesNow(); len(lanes) != 0 || free != 0 {
+			t.Fatalf("rollback must close every lane: lanes=%v free=%d", lanes, free)
+		}
+	})
+
+	t.Run("major version jump closes light lane even with agent running", func(t *testing.T) {
+		for _, tc := range []struct{ from, to string }{
+			{"v0.189.0", "v1.0.0"},
+			{"v1.2.0", "v2.0.0"},
+		} {
+			e := cliServer(t, tc.to, tc.to, false)
+			u := newUpdRunner(t, e, tc.to)
+			setVersion(t, tc.from)
+			u.p.jobs[1] = &activeJob{id: 1, lane: laneAgent}
+			u.step()
+			u.now = u.now.Add(runnerDrainAfter + time.Minute)
+			if exe, drain := u.step(); exe != "" || !drain {
+				t.Fatalf("%s->%s: restart %q drain %v", tc.from, tc.to, exe, drain)
+			}
+			if lanes, free := u.p.lanesNow(); len(lanes) != 0 || free != 0 {
+				t.Fatalf("%s->%s must close every lane: lanes=%v free=%d", tc.from, tc.to, lanes, free)
+			}
+		}
+	})
+
+	t.Run("mid-drain server escalation to major jump closes light lane", func(t *testing.T) {
+		e := cliServer(t, "v2.0.0", "v2.0.0", false)
+		u := newUpdRunner(t, e, "v1.2.0")
+		setVersion(t, "v1.1.0")
+		u.noted("v1.2.0", u.now.Add(-runnerDrainAfter-time.Minute))
+		u.p.jobs[1] = &activeJob{id: 1, lane: laneAgent}
+		if exe, drain := u.step(); exe != "" || !drain {
+			t.Fatalf("initial routine drain: restart %q drain %v", exe, drain)
+		}
+		if lanes, _ := u.p.lanesNow(); !slices.Equal(lanes, []string{laneLight}) {
+			t.Fatalf("routine drain should open light lane, got %v", lanes)
+		}
+		// Server jumps to v2.0.0 while download is blocked/in flight.
+		u.p.serverVersion = "v2.0.0"
+		if lanes, free := u.p.lanesNow(); len(lanes) != 0 || free != 0 {
+			t.Fatalf("major jump mid-drain must immediately close light lane: lanes=%v free=%d", lanes, free)
+		}
+	})
+
+	t.Run("light-only drain closes light lane to prevent restart livelock", func(t *testing.T) {
+		e := cliServer(t, "v0.189.0", "v0.189.0", false)
+		u := newUpdRunner(t, e, "v0.189.0")
+		setVersion(t, "v0.188.2")
+		u.p.jobs[1] = &activeJob{id: 1, lane: laneLight}
+		u.step()
+		u.now = u.now.Add(runnerDrainAfter + time.Minute)
+		if exe, drain := u.step(); exe != "" || !drain {
+			t.Fatalf("light-only drain: restart %q drain %v", exe, drain)
+		}
+		if lanes, free := u.p.lanesNow(); len(lanes) != 0 || free != 0 {
+			t.Fatalf("light-only drain must close light lane: lanes=%v free=%d", lanes, free)
+		}
+	})
+}
+
+// WP-2415 end-to-end: through the real runRunner loop, a runner draining for a
+// routine upgrade (v0.188.2 -> v0.189.0) while waiting on a long-running agent
+// job keeps claiming and completing light review jobs, refuses queued heavy
+// jobs, and restarts promptly once the agent job finishes.
+func TestRunLoopDrainingAgentAcceptsLightReviewThenRestarts(t *testing.T) {
+	e := cliServer(t, "v0.189.0", "v0.189.0", false)
+	me := e.runnerUser("robin")
+	exe := installedWP(t)
+	setVersion(t, "v0.188.2")
+	dir := t.TempDir()
+	agentStarted := filepath.Join(dir, "agent-started")
+	agentRelease := filepath.Join(dir, "agent-release")
+
+	// Fake claude CLI: agent jobs block until agentRelease exists; read-only
+	// review jobs (--permission-mode dontAsk) finish immediately.
+	fakeCLI(t, "claude", `#!/bin/sh
+case "$*" in
+  *dontAsk*)
+    echo '{"type":"result","subtype":"success","result":"Review looks good.","structured_output":{"verdict":"ok"}}'
+    exit 0
+    ;;
+esac
+touch "$AGENT_STARTED"
+while [ ! -f "$AGENT_RELEASE" ]; do sleep 0.05; done
+echo '{"type":"result","subtype":"success","result":"Agent done."}'
+`)
+	t.Setenv("AGENT_STARTED", agentStarted)
+	t.Setenv("AGENT_RELEASE", agentRelease)
+	passTestEnv(t, "AGENT_STARTED", "AGENT_RELEASE")
+
+	remoteDir := newGitRepo(t)
+	bareRepo := filepath.Join(t.TempDir(), "repo.git")
+	gitOut(t, remoteDir, "clone", "--bare", "-q", remoteDir, bareRepo)
+	gitOut(t, bareRepo, "update-server-info")
+	gitSrv := httptest.NewServer(http.FileServer(http.Dir(filepath.Dir(bareRepo))))
+	defer gitSrv.Close()
+	remote := gitSrv.URL + "/repo.git"
+
+	oldMeter := newLoadMeterFn
+	newLoadMeterFn = func() loadMeter { return fixedMeter(calmSample()) }
+	t.Cleanup(func() { newLoadMeterFn = oldMeter })
+
+	var offset atomic.Int64
+	oldClock := runnerClock
+	runnerClock = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	t.Cleanup(func() { runnerClock = oldClock })
+
+	var mu sync.Mutex
+	var drainingLightPollSeen bool
+	target, _ := url.Parse(e.url)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ModifyResponse = func(res *http.Response) error {
+		if p := res.Request.URL.Path; p != "/api/v1/runner/poll" && p != "/api/v1/runner/register" {
+			return nil
+		}
+		if _, err := os.Stat(agentStarted); err == nil {
+			return nil
+		}
+		b, _ := io.ReadAll(res.Body)
+		var m map[string]any
+		if json.Unmarshal(b, &m) == nil {
+			m["server_version"] = ""
+			b, _ = json.Marshal(m)
+		}
+		res.Body = io.NopCloser(bytes.NewReader(b))
+		res.ContentLength, res.Header["Content-Length"] = int64(len(b)), []string{strconv.Itoa(len(b))}
+		return nil
+	}
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/runner/poll" {
+			b, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			var m map[string]any
+			if json.Unmarshal(b, &m) == nil {
+				cp, _ := m["capacity"].(map[string]any)
+				lanes, _ := m["lanes"].([]any)
+				if cp != nil && cp["draining_for"] == "v0.189.0" && cp["draining_light"] == true && len(lanes) == 1 && lanes[0] == laneLight {
+					mu.Lock()
+					drainingLightPollSeen = true
+					mu.Unlock()
+				}
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer front.Close()
+	t.Setenv("WAYPOINT_SERVER", front.URL)
+
+	ctx := context.Background()
+	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{
+		Name:        "runner-sim",
+		AllowedDirs: []string{dir},
+		CLIs:        []core.RunnerCLI{{Name: "claude", Version: "9.9.9", SignedIn: boolp(true)}},
+		Features:    runnerFeatureList(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agentIn, _ := json.Marshal(core.AgentJob{CLI: "claude", Prompt: "Fix bug.", Repo: remote, Base: "main"})
+	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobAgent, Input: agentIn}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out syncBuffer
+	defer func() {
+		if t.Failed() {
+			t.Logf("runner log:\n%s", out.String())
+		}
+	}()
+	c := &cli{dir: e.dir, out: &out, err: &out}
+	done := make(chan error, 1)
+	go func() {
+		done <- runRunner(ctx, c, runnerOpts{
+			Name:            "runner-sim",
+			Allow:           []string{dir},
+			MaxJobs:         3,
+			PollWait:        0.2,
+			NoUsageSync:     true,
+			NoPrep:          true,
+			AllowLocalRepos: true,
+			CacheDir:        t.TempDir(),
+		})
+	}()
+
+	waitFor(t, "agent job to start and binary to update", 30*time.Second, func() bool {
+		b, _ := os.ReadFile(exe)
+		return strings.Contains(string(b), "wp v0.189.0") && strings.Contains(out.String(), "this runner restarts on it when its 1 job finishes.")
+	})
+
+	// Advance past runnerDrainAfter so the runner enters draining while the agent job is still running.
+	offset.Store(int64(runnerDrainAfter + time.Minute))
+	waitFor(t, "draining poll with light lane open", 30*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return drainingLightPollSeen
+	})
+
+	// Enqueue both a light review job and a heavy command job while draining.
+	// The light review job must be claimed and complete; the heavy command must stay queued.
+	reviewIn, _ := json.Marshal(core.AgentJob{CLI: "claude", Prompt: "Review diff.", Repo: remote, Base: "main", ReadOnly: true})
+	reviewJob, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobReview, Input: reviewIn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	heavyJob, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo heavy", dir)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, "light review job to finish while draining on agent job", 30*time.Second, func() bool {
+		got, err := e.svc.GetRunnerJob(ctx, me, reviewJob.ID, 0)
+		return err == nil && got.State == "done"
+	})
+	gotHeavy, err := e.svc.GetRunnerJob(ctx, me, heavyJob.ID, 0)
+	if err != nil || gotHeavy.State != "queued" {
+		t.Fatalf("heavy job while draining: state=%q err=%v, want queued", gotHeavy.State, err)
+	}
+
+	// Verify server-side capacity exposes DrainingLight=true while agent is running.
+	rs, err := e.svc.ListRunners(ctx, me, false)
+	if err != nil || len(rs) != 1 || rs[0].Capacity == nil || rs[0].Capacity.DrainingFor != "v0.189.0" || !rs[0].Capacity.DrainingLight {
+		t.Fatalf("runner capacity during light-open drain = %+v (err=%v), want DrainingFor=v0.189.0 DrainingLight=true", rs, err)
+	}
+
+	// Release the long agent job: runner must restart promptly without taking the heavy job.
+	if err := os.WriteFile(agentRelease, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var re *restartError
+		if !errors.As(err, &re) || re.exe != exe {
+			t.Fatalf("ended with %v\n%s", err, out.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("no restart after agent job finished\n%s", out.String())
+	}
+	gotHeavy, err = e.svc.GetRunnerJob(ctx, me, heavyJob.ID, 0)
+	if err != nil || gotHeavy.State != "queued" {
+		t.Fatalf("heavy job after restart: state=%q err=%v, want still queued", gotHeavy.State, err)
 	}
 }

@@ -51,16 +51,18 @@ const (
 	verifyAuditMaxRetries    = 2
 
 	// verifyLimitedRetryAfter is how long after a verifying follow-up audit
-	// ended limited (every model out of quota; an audit whose models were all
-	// merely busy ends failed and takes the fast path) Waypoint tries
-	// again: the audit records when the soonest model is back only in its
-	// error text, so this is a fixed wait, never shorter than
-	// verifyAuditRetryCooldown (WP-2337).
+	// ended limited (every model out of quota) Waypoint tries again: the audit
+	// records when the soonest model is back only in its error text, so this
+	// is a fixed wait, never shorter than verifyAuditRetryCooldown (WP-2337).
+	// It is also the longest wait between the retries of any other outage
+	// (verifyOutageWait).
 	verifyLimitedRetryAfter = 6 * time.Hour
-	// verifyLimitedMaxRetries caps those later retries for one pull request
-	// head, so an outage that never ends still asks a person. A limited
-	// attempt doesn't count against verifyAuditMaxRetries.
-	verifyLimitedMaxRetries = 4
+	// verifyOutageAskAfter is how many retries of one pull request head's
+	// change may end in an outage (limited, or failed with verifyAuditOutage)
+	// before its hold asks a person. The retries go on: the next one is what
+	// finds the provider back (WP-2457). An outage doesn't count against
+	// verifyAuditMaxRetries.
+	verifyOutageAskAfter = 4
 )
 
 // auditStartsRound: a finding of this severity, still to do, is work for a
@@ -732,8 +734,8 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		if maxGW <= 0 {
 			maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
 		}
-		if maxGW > GatewayTasksInFlight {
-			maxGW = GatewayTasksInFlight
+		if gwLim := s.gatewayTaskLimit(ctx); maxGW > gwLim {
+			maxGW = gwLim
 		}
 		return maxGW
 	}
@@ -1260,15 +1262,17 @@ type verifyAuditState struct {
 	retryLater bool
 	// retryNote says in words when the scheduled retry comes (retryLater).
 	retryNote string
+	// outageAsk reports that an outage outlasted verifyOutageAskAfter: a
+	// person is asked, while Waypoint goes on retrying.
+	outageAsk bool
 }
 
 // ensureVerifyingFollowUpAudit ensures a verifying follow-up audit is queued
 // when pr is held by an agent-marked fix on an earlier head. It works for
 // drafts, unarmed pull requests, and projects with AuditPRs off alike (WP-2274),
-// and retries a failed verifying audit on the current head after
-// verifyAuditRetryCooldown (up to verifyAuditMaxRetries retries), a
-// quota-limited one after verifyLimitedRetryAfter (up to
-// verifyLimitedMaxRetries).
+// and retries a failed verifying audit of the head's change on
+// verifyRetryPlanFor's schedule: an ordinary failure at most
+// verifyAuditMaxRetries times, an outage for as long as it lasts.
 // waiting reports that a qualifying verifying audit is now queued/running
 // within auditWaitMax; retryLater reports that a failed/limited attempt is
 // cooling down for automatic retry.
@@ -1426,20 +1430,21 @@ const verifySweepBatchMax = 20
 const verifySweepScanMax = 50
 
 // sweepVerifyingFollowUpAudits retries failed or quota-limited canonical PR
-// audits whose cooldown (verifyAuditRetryCooldown, or verifyLimitedRetryAfter
-// when limited) has elapsed, including on unarmed or draft PRs that
-// have no active babysit (called from CheckAudits). The query keeps only PRs
-// that could need one: the audit's recorded retries are below its kind's cap
-// (verifyAuditMaxRetries, or verifyLimitedMaxRetries when limited) and some finding on the PR was marked fixed. Each pass
-// then checks at most verifySweepScanMax of them, resuming after the last PR
-// the previous pass checked (verifySweepAfter) and wrapping at the end, and
-// starts at most verifySweepBatchMax audits. A pass's work stays bounded however
-// many PRs sit on a failed audit, and PRs that are skipped (no babysit owner,
-// audits off, retries exhausted in memory, nothing unverified) cannot starve
-// the ones after them: every due PR is reached within a few passes.
+// audits whose wait (verifyRetryPlanFor) has passed, including on unarmed or
+// draft PRs that have no active babysit (called from CheckAudits). The query
+// keeps only PRs that could need one: a finding on the PR was marked fixed,
+// and a canonical audit ended without an answer, on the head itself or, when
+// the head has none of its own, on an earlier head whose change it may carry
+// (sameChangeHeads). Whether one is due and has retries left is the plan's to
+// say, not the query's. Each pass checks at most verifySweepScanMax PRs,
+// resuming after the last PR the previous pass checked (verifySweepAfter) and
+// wrapping at the end, and starts at most verifySweepBatchMax audits. A pass's
+// work stays bounded however many PRs sit on a failed audit, and PRs that are
+// skipped (no babysit owner, audits off, not due, no retry left, nothing
+// unverified) cannot starve the ones after them: every due PR is reached
+// within a few passes.
 func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 	cutoff := s.nowMS() - verifyAuditRetryCooldown.Milliseconds()
-	limitedCutoff := s.nowMS() - verifyLimitedRetryAfter.Milliseconds()
 	after := s.verifySweepAfter.Load()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id FROM pull_requests p
 		WHERE p.id > ? AND p.state IN ('open', 'draft') AND p.outside = 0 AND p.superseded_at IS NULL AND p.head_sha != ''
@@ -1450,15 +1455,13 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 						WHERE d.pr_id = p.id AND f.state = 'fixed' AND f.decided_by IS NULL)
 					AND EXISTS (SELECT 1 FROM code_audits a
 						WHERE a.pr_id = p.id AND a.purpose = '' AND a.status IN (?, ?)
-							AND a.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
-							AND (
-								(a.status = ? AND coalesce(a.finished_at, a.created_at) <= ?
-									AND (SELECT count(*) FROM code_audits r
-										WHERE r.pr_id = p.id AND r.status = ? AND r.request_key LIKE a.request_key || ':verify-retry:%') < ?)
-								OR (a.status != ? AND coalesce(a.finished_at, a.created_at) <= ?
-									AND (SELECT count(*) FROM code_audits r
-										WHERE r.pr_id = p.id AND r.status != ? AND r.request_key LIKE a.request_key || ':verify-retry:%') < ?)
-							))
+							AND a.request_key LIKE 'pr-audit:' || p.id || ':%'
+							AND a.request_key NOT LIKE 'pr-audit:' || p.id || ':%:%'
+							AND coalesce(a.finished_at, a.created_at) <= ?
+							AND (a.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
+								OR NOT EXISTS (SELECT 1 FROM code_audits c
+									WHERE c.pr_id = p.id AND c.purpose = ''
+										AND c.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha))))
 				)
 				OR (
 					NOT EXISTS (SELECT 1 FROM code_audits c
@@ -1472,10 +1475,7 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 				)
 			)
 		ORDER BY p.id ASC LIMIT ?`,
-		after, AuditFailed, AuditLimited,
-		AuditLimited, limitedCutoff, AuditLimited, verifyLimitedMaxRetries,
-		AuditLimited, cutoff, AuditLimited, verifyAuditMaxRetries,
-		AuditDone, verifySweepScanMax)
+		after, AuditFailed, AuditLimited, cutoff, AuditDone, verifySweepScanMax)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list failed verifying follow-up audits to retry", "err", err)
@@ -1509,7 +1509,7 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		if _, _, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
+		if plan, ok := s.verifyRetryPlanFor(ctx, pr); ok && (plan.exhausted || s.nowMS() < plan.notBeforeMS) {
 			continue
 		}
 		if st := s.ensureVerifyingFollowUpAuditState(ctx, pr); st.started {
@@ -1522,58 +1522,170 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 // canonical audit stand once it ended failed or limited.
 type verifyRetryPlan struct {
 	auditID     int64
-	limited     bool  // the audit ended limited: every model out of quota or cooling down
-	exhausted   bool  // no retry is left: a person decides
-	retries     int   // retries made so far, all kinds
-	try         int   // the number of the next retry among its kind
-	of          int   // the most retries of its kind
-	notBeforeMS int64 // the earliest the next retry starts
-	finishedAt  int64
+	key         string   // the request key the audit holds: an earlier head's when this head only carries its change
+	keys        []string // the keys of every head with this change, the head's own first
+	limited     bool     // the audit ended limited: every model out of quota or cooling down
+	outage      bool     // limited, or failed as nothing could run it (verifyAuditOutage)
+	exhausted   bool     // no retry is left: a person decides. Never so for an outage
+	asks        bool     // a person is asked: exhausted, or an outage outlasted verifyOutageAskAfter
+	retries     int      // retries made so far, all kinds
+	try         int      // the number of the next retry among its kind
+	of          int      // how many retries of its kind come before a person is asked
+	notBeforeMS int64    // the earliest the next retry starts
 }
 
-// verifyRetryPlanFor reads the plan for pr's head: ok is false when its
-// canonical audit hasn't ended failed or limited. A limited attempt has its
-// own, longer-spaced budget (verifyLimitedMaxRetries), and doesn't spend the
-// fast one (verifyAuditMaxRetries), which in-memory pre-transaction
-// failures and attempts that failed share (WP-2337).
+// verifyAuditOutage reports whether an audit that ended in status never got a
+// model to do the work, so trying again later is all there is to do: it ended
+// limited, or it failed and, in its last pass over its models, some were out
+// (AuditAttempt.Outage) and none ran and failed by itself. A model that
+// refused the task, or was passed over, says nothing either way. Nor does
+// Fable being out (refusedEscalation): the model the chain names ran next. An
+// audit from before Outage was recorded counts as an ordinary failure.
+func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
+	if status == AuditLimited {
+		return true
+	}
+	if len(attempts) == 0 {
+		return false
+	}
+	last, outage := attempts[len(attempts)-1].Round, false
+	for _, x := range attempts {
+		if x.Round != last || refusedEscalation(x) {
+			continue
+		}
+		switch {
+		case x.Outage:
+			outage = true
+		case x.Outcome != "model" && x.Outcome != "skipped" && x.Outcome != "unavailable":
+			return false
+		}
+	}
+	return outage
+}
+
+// verifyOutageWait is how long after an outage the next retry waits, n
+// retries having met one already: 30m, 1h, 2h, 4h, then every
+// verifyLimitedRetryAfter.
+func verifyOutageWait(n int) time.Duration {
+	wait := verifyAuditRetryCooldown
+	for ; n > 0 && wait < verifyLimitedRetryAfter; n-- {
+		wait *= 2
+	}
+	return min(wait, verifyLimitedRetryAfter)
+}
+
+// verifyRetryPlanFor reads the plan for the change on pr's head: ok is false
+// when no canonical audit of it has ended failed or limited. The audit may sit
+// on an earlier head the change was carried from (sameChangeHeads), whose
+// retries count too (WP-2457).
+//
+// An ordinary failure has verifyAuditMaxRetries retries, which in-memory
+// pre-transaction failures share. An outage is the provider's, not the
+// change's, so it spends none of those (WP-2337) and never runs out: each
+// retry asks the provider again, ever further apart (verifyOutageWait), and
+// after verifyOutageAskAfter a person is asked as well.
 func (s *Service) verifyRetryPlanFor(ctx context.Context, pr *PullRequest) (p verifyRetryPlan, ok bool) {
 	if pr == nil || pr.HeadSHA == "" {
 		return p, false
 	}
-	baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
-	var status string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id, status, coalesce(finished_at, created_at) FROM code_audits
-		WHERE request_key = ? AND pr_id = ? AND purpose = '' AND status IN (?, ?)`,
-		baseKey, pr.ID, AuditFailed, AuditLimited).Scan(&p.auditID, &status, &p.finishedAt); err != nil {
-		return p, false
+	p, ok, err := s.readVerifyRetryPlan(ctx, pr)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read a verifying follow-up audit's retries", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		}
+		return verifyRetryPlan{}, false
 	}
-	var limitedRetries, otherRetries int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(sum(status = ?), 0), coalesce(sum(status != ?), 0)
-		FROM code_audits WHERE pr_id = ? AND request_key LIKE ?`,
-		AuditLimited, AuditLimited, pr.ID, baseKey+":verify-retry:%").Scan(&limitedRetries, &otherRetries); err != nil {
-		return p, false
-	}
-	fail := s.getVerifyRetryFail(baseKey)
-	fast := otherRetries + fail.count
-	p.retries = limitedRetries + fast
-	p.limited = status == AuditLimited
-	last := max(p.finishedAt, fail.lastAt)
-	if p.limited {
-		p.try, p.of = limitedRetries+1, verifyLimitedMaxRetries
-		p.exhausted = limitedRetries >= verifyLimitedMaxRetries || fail.count >= verifyLimitedMaxRetries
-		p.notBeforeMS = max(p.finishedAt+verifyLimitedRetryAfter.Milliseconds(), fail.lastAt+verifyAuditRetryCooldown.Milliseconds())
-		return p, true
-	}
-	p.try, p.of = fast+1, verifyAuditMaxRetries
-	p.exhausted = fast >= verifyAuditMaxRetries
-	p.notBeforeMS = last + verifyAuditRetryCooldown.Milliseconds()
-	return p, true
+	return p, ok
 }
 
-// verifyEndedWhy says how an exhausted verifying audit ended.
-func verifyEndedWhy(limited bool) string {
-	if limited {
+func (s *Service) readVerifyRetryPlan(ctx context.Context, pr *PullRequest) (p verifyRetryPlan, ok bool, err error) {
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return p, false, err
+	}
+	var fail verifyRetryFail
+	for _, h := range heads {
+		key := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(h))
+		if h == "" || slices.Contains(p.keys, key) {
+			continue
+		}
+		p.keys = append(p.keys, key)
+		f := s.getVerifyRetryFail(key)
+		fail.count += f.count
+		fail.lastAt = max(fail.lastAt, f.lastAt)
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, request_key, status, coalesce(finished_at, created_at), attempts FROM code_audits
+		WHERE pr_id = ? AND purpose = '' AND status IN (?, ?) AND request_key LIKE 'pr-audit:%'
+		ORDER BY id`, pr.ID, AuditFailed, AuditLimited)
+	if err != nil {
+		return p, false, err
+	}
+	defer rows.Close()
+	var finishedAt int64
+	var outages, failures int
+	for rows.Next() {
+		var id, ended int64
+		var key, status, raw string
+		if err := rows.Scan(&id, &key, &status, &ended, &raw); err != nil {
+			return p, false, err
+		}
+		base, _, retried := strings.Cut(key, ":verify-retry:")
+		if !slices.Contains(p.keys, base) {
+			continue
+		}
+		var attempts []AuditAttempt
+		_ = json.Unmarshal([]byte(raw), &attempts)
+		outage := verifyAuditOutage(status, attempts)
+		switch {
+		case retried && outage:
+			outages++
+		case retried:
+			failures++
+		case p.key != p.keys[0]: // the head's own, else the newest
+			finishedAt = ended
+			p.auditID, p.key, p.limited, p.outage = id, key, status == AuditLimited, outage
+		}
+	}
+	if err := rows.Err(); err != nil || p.auditID == 0 {
+		return p, false, err
+	}
+	p.retries = outages + failures + fail.count
+	if !p.outage {
+		n := failures + fail.count
+		p.try, p.of = n+1, verifyAuditMaxRetries
+		p.exhausted = n >= verifyAuditMaxRetries
+		p.asks = p.exhausted
+		p.notBeforeMS = max(finishedAt, fail.lastAt) + verifyAuditRetryCooldown.Milliseconds()
+		return p, true, nil
+	}
+	n := outages + fail.count
+	p.try, p.of = n+1, verifyOutageAskAfter
+	p.asks = n >= verifyOutageAskAfter
+	wait := verifyOutageWait(outages)
+	if p.limited {
+		wait = verifyLimitedRetryAfter
+	}
+	p.notBeforeMS = finishedAt + wait.Milliseconds()
+	if fail.count > 0 {
+		// A retry that couldn't start waits as long as the outage's schedule
+		// does at this point (never less: a failed start doesn't restart the
+		// backoff), growing with each further failed start.
+		failWait := verifyOutageWait(outages + fail.count - 1)
+		if p.limited {
+			failWait = verifyLimitedRetryAfter
+		}
+		p.notBeforeMS = max(p.notBeforeMS, fail.lastAt+failWait.Milliseconds())
+	}
+	return p, true, nil
+}
+
+// endedWhy says how the audit ended.
+func (p verifyRetryPlan) endedWhy() string {
+	switch {
+	case p.limited:
 		return "ran out of model quota"
+	case p.outage:
+		return "found no model or runner available"
 	}
 	return "failed"
 }
@@ -1586,41 +1698,22 @@ func (p verifyRetryPlan) scheduledNote(nowMS int64) string {
 	if nowMS < p.notBeforeMS {
 		at = "at " + time.UnixMilli(p.notBeforeMS).UTC().Format("15:04") + " UTC"
 	}
-	return fmt.Sprintf("its follow-up audit %s; Waypoint retries it %s, try %d of %d", verifyEndedWhy(p.limited), at, p.try, p.of)
-}
-
-// verifyingAuditRetriesExhausted reports whether the canonical PR audit on
-// pr.HeadSHA has ended failed/limited with no automatic retry left, and how
-// many retries were made.
-func (s *Service) verifyingAuditRetriesExhausted(ctx context.Context, pr *PullRequest) (failedID int64, totalRetries int, ok bool) {
-	failedID, totalRetries, _, ok = s.verifyingRetriesExhaustedWhy(ctx, pr)
-	return failedID, totalRetries, ok
-}
-
-// verifyingRetriesExhaustedWhy is verifyingAuditRetriesExhausted that also
-// says whether the audit ended out of model quota.
-func (s *Service) verifyingRetriesExhaustedWhy(ctx context.Context, pr *PullRequest) (failedID int64, totalRetries int, limited, ok bool) {
-	p, found := s.verifyRetryPlanFor(ctx, pr)
-	if !found || !p.exhausted {
-		return 0, 0, false, false
+	if p.asks {
+		return fmt.Sprintf("its follow-up audit %s after %d retries; Waypoint retries it again %s", p.endedWhy(), p.retries, at)
 	}
-	return p.auditID, p.retries, p.limited, true
+	return fmt.Sprintf("its follow-up audit %s; Waypoint retries it %s, try %d of %d", p.endedWhy(), at, p.try, p.of)
 }
 
-// verifyingRetryNote is the plan's scheduled note when a retry is still to
-// come for pr, or "". It asks what ensureVerifyingFollowUpAuditState and
+// verifyingRetryNote is p's scheduled note when a retry is still to come for
+// pr, or "". It asks what ensureVerifyingFollowUpAuditState and
 // retryFailedVerifyingAudit ask before they retry, without starting
 // anything: a pull request that is closed, in conflict with its base, or
 // fails verifyRetryGate (which also sees an audit queued or running on the
 // head) gets no promise of a retry (audit 4227.1). Its caller, auditHolds,
 // has found the unverified fixes; asking unverifiedFollowUpInfo here would
 // recurse into auditHolds through branchUnarmedBlock.
-func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) string {
-	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") {
-		return ""
-	}
-	p, ok := s.verifyRetryPlanFor(ctx, pr)
-	if !ok || p.exhausted {
+func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest, p verifyRetryPlan) string {
+	if p.exhausted || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") {
 		return ""
 	}
 	// A conflict stops every retry until it is resolved; a merge check that
@@ -1632,6 +1725,29 @@ func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) strin
 		return ""
 	}
 	return p.scheduledNote(s.nowMS())
+}
+
+// unverifiedHold is the merge hold of findings (ids) of one audit, named by
+// subject, that an agent marked fixed and no follow-up audit has verified:
+// what is being done about it, and what else would lift it.
+func (s *Service) unverifiedHold(ctx context.Context, pr *PullRequest, subject string, ids []string) string {
+	hold := fmt.Sprintf("%s has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s)",
+		subject, len(ids), plural(len(ids)), strings.Join(ids, ", "))
+	var note string
+	p, ok := s.verifyRetryPlanFor(ctx, pr)
+	if ok {
+		note = s.verifyingRetryNote(ctx, pr, p)
+	}
+	switch {
+	case ok && p.asks && note != "":
+		return fmt.Sprintf("%s; %s: if it can't wait, re-run it now with wp audit rerun %d, push a new commit, or have a person confirm", hold, note, p.auditID)
+	case ok && p.asks:
+		return fmt.Sprintf("%s; automatic follow-up audit #%d %s after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
+			hold, p.auditID, p.endedWhy(), p.retries, p.auditID)
+	case note != "":
+		return fmt.Sprintf("%s; %s: wait for it, push a new commit, or have a person confirm", hold, note)
+	}
+	return hold + ": push the fix and wait for the follow-up audit, or have a person confirm"
 }
 
 // verifyRetryGate is what retryFailedVerifyingAudit checks before it retries
@@ -1708,11 +1824,30 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 	return owner, true, false
 }
 
+// heldState is what a babysit does while p's next retry is still to come.
+func (p verifyRetryPlan) heldState(nowMS int64) verifyAuditState {
+	if p.exhausted {
+		return verifyAuditState{}
+	}
+	return verifyAuditState{retryLater: true, retryNote: p.scheduledNote(nowMS), outageAsk: p.asks}
+}
+
+// verifyRetryNotStarted counts a retry that couldn't start against the
+// request key baseKey, and returns how pr's retries stand after it: one that
+// is still to come holds the pull request as it did before the failed start.
+func (s *Service) verifyRetryNotStarted(ctx context.Context, pr *PullRequest, baseKey string) verifyAuditState {
+	s.noteVerifyRetryFail(baseKey)
+	plan, ok := s.verifyRetryPlanFor(ctx, pr)
+	if !ok {
+		return verifyAuditState{}
+	}
+	return plan.heldState(s.nowMS())
+}
+
 // retryFailedVerifyingAudit retries a failed or quota-limited canonical
-// pr-audit on pr.HeadSHA when an earlier audit's agent-marked fix still waits
-// for verification (even when AuditPRs is off, WP-2274), bounded by
-// verifyAuditRetryCooldown and verifyAuditMaxRetries (a quota-limited audit:
-// verifyLimitedRetryAfter and verifyLimitedMaxRetries). When a qualifying
+// pr-audit of the change on pr.HeadSHA when an earlier audit's agent-marked
+// fix still waits for verification (even when AuditPRs is off, WP-2274), as
+// verifyRetryPlanFor schedules it. When a qualifying
 // verifying audit is still queued or running within auditWaitMax, it returns
 // waiting=true so babysitStep keeps watching instead of parking in needs_person.
 func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest, maxDecidedAt int64) verifyAuditState {
@@ -1729,12 +1864,12 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	failedID := plan.auditID
 	if plan.exhausted {
 		if s.markVerifyRetryExhaustedLogged(baseKey) {
-			s.log.InfoContext(ctx, "verifying follow-up audit retries exhausted", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "limited", plan.limited, "retries", plan.retries)
+			s.log.InfoContext(ctx, "verifying follow-up audit retries exhausted", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "retries", plan.retries)
 		}
 		return verifyAuditState{}
 	}
 	if s.nowMS() < plan.notBeforeMS {
-		return verifyAuditState{retryLater: true, retryNote: plan.scheduledNote(s.nowMS())}
+		return plan.heldState(s.nowMS())
 	}
 	totalRetries := plan.retries
 
@@ -1743,20 +1878,17 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read failed verifying audit for retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
 		}
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	ledger, err := s.auditLedger(ctx, pr)
 	if err != nil {
 		s.log.WarnContext(ctx, "build ledger for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	over, err := s.auditedBefore(ctx, pr)
 	if err != nil {
 		s.log.WarnContext(ctx, "read prior audited head for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	minCreatedAt := int64(0)
 	if maxDecidedAt > 0 {
@@ -1789,8 +1921,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	prep, existing, err := s.prepareAudit(ctx, SystemActor(), in)
 	if err != nil {
 		s.log.WarnContext(ctx, "prepare verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	if existing != nil || prep == nil {
 		return verifyAuditState{}
@@ -1798,7 +1929,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 
 	unlock := s.auditLocks.lock(failedID)
 	cur, err := s.auditRow(ctx, failedID)
-	if err != nil || cur.requestKey != baseKey || (cur.Status != AuditFailed && cur.Status != AuditLimited) {
+	if err != nil || cur.requestKey != plan.key || (cur.Status != AuditFailed && cur.Status != AuditLimited) {
 		unlock()
 		return verifyAuditState{}
 	}
@@ -1824,7 +1955,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		res, err := t.ExecContext(ctx, `UPDATE code_audits
 			SET request_key = request_key || ':verify-retry:' || id
 			WHERE id = ? AND request_key = ? AND status IN (?, ?)`,
-			failedID, baseKey, AuditFailed, AuditLimited)
+			failedID, plan.key, AuditFailed, AuditLimited)
 		if err != nil {
 			return err
 		}
@@ -1841,11 +1972,12 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	unlock()
 	if err != nil {
 		s.log.WarnContext(ctx, "retry verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	if inserted {
-		s.clearVerifyRetryFail(baseKey)
+		for _, key := range plan.keys {
+			s.clearVerifyRetryFail(key)
+		}
 		s.clearPRAuditDeferred(ctx, pr.ID)
 		s.noteAuditHeadDiff(ctx, pr)
 		s.log.InfoContext(ctx, "retrying verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "replaced", failedID, "audit", newID, "attempt", totalRetries+1)
@@ -3149,16 +3281,7 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			if failedID, retries, limited, exhausted := s.verifyingRetriesExhaustedWhy(ctx, pr); exhausted {
-				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d %s after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
-					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, verifyEndedWhy(limited), retries, failedID))
-			} else if note := s.verifyingRetryNote(ctx, pr); note != "" {
-				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); %s: wait for it, push a new commit, or have a person confirm",
-					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), note))
-			} else {
-				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
-					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
-			}
+			held = append(held, s.unverifiedHold(ctx, pr, fmt.Sprintf("audit #%d", a.id), unverified))
 		}
 	}
 	for _, cid := range carried {
@@ -3182,16 +3305,7 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			if failedID, retries, limited, exhausted := s.verifyingRetriesExhaustedWhy(ctx, pr); exhausted {
-				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d %s after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
-					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, verifyEndedWhy(limited), retries, failedID))
-			} else if note := s.verifyingRetryNote(ctx, pr); note != "" {
-				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); %s: wait for it, push a new commit, or have a person confirm",
-					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), note))
-			} else {
-				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
-					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
-			}
+			held = append(held, s.unverifiedHold(ctx, pr, fmt.Sprintf("audit #%d, carried from the review before the pull request opened,", cid), unverified))
 		}
 	}
 	switch {

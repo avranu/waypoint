@@ -547,8 +547,6 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 	jrows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(started_at, 0), coalesce(finished_at, 0),
 			coalesce(json_extract(result, '$.tokens.input'), 0),
 			coalesce(json_extract(result, '$.tokens.output'), 0),
-			coalesce(json_extract(result, '$.tokens.cache_write_5m'), 0),
-			coalesce(json_extract(result, '$.tokens.cache_write_1h'), 0),
 			coalesce(json_extract(result, '$.tokens.cache_read'), 0),
 			coalesce(json_extract(result, '$.tokens.cost_usd'), 0),
 			coalesce(json_extract(result, '$.session_id'), '')
@@ -565,10 +563,10 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 	}
 	var spans []jobSpan
 	for jrows.Next() {
-		var id, start, end, inTok, outTok, cw5, cw1, cr int64
+		var id, start, end, inTok, outTok, cr int64
 		var cost float64
 		var sess string
-		if err := jrows.Scan(&id, &start, &end, &inTok, &outTok, &cw5, &cw1, &cr, &cost, &sess); err != nil {
+		if err := jrows.Scan(&id, &start, &end, &inTok, &outTok, &cr, &cost, &sess); err != nil {
 			_ = jrows.Close()
 			return privateSkipped, err
 		}
@@ -577,8 +575,9 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 			start:   start,
 			end:     end,
 			sess:    sess,
-			tokens:  inTok + outTok + cw5 + cw1 + cr,
-			cost:    cost,
+			// tokens.input already includes the cache writes.
+			tokens: inTok + outTok + cr,
+			cost:   cost,
 		})
 	}
 	if err := errors.Join(jrows.Err(), jrows.Close()); err != nil {
@@ -991,15 +990,15 @@ func (s *Service) quotaDeltaInInterval(ctx context.Context, uid, startMS, endMS 
 	var firstPct, lastPct float64
 	var firstReset int64
 	err1 := s.db.R.QueryRowContext(ctx, `SELECT percent, resets_at FROM quota_samples
-		WHERE user_id = ? AND span = 'five_hour' AND at <= ? AND at >= ? ORDER BY at DESC, id DESC LIMIT 1`,
-		uid, startMS+5*60_000, startMS-30*60_000).Scan(&firstPct, &firstReset)
+		WHERE user_id = ? AND pool = ? AND span = 'five_hour' AND at <= ? AND at >= ? ORDER BY at DESC, id DESC LIMIT 1`,
+		uid, QuotaPoolClaude, startMS+5*60_000, startMS-30*60_000).Scan(&firstPct, &firstReset)
 	if err1 != nil {
 		return 0, false
 	}
 	err2 := s.db.R.QueryRowContext(ctx, `SELECT percent FROM quota_samples
-		WHERE user_id = ? AND span = 'five_hour' AND resets_at = ? AND at >= ? AND at <= ?
+		WHERE user_id = ? AND pool = ? AND span = 'five_hour' AND resets_at = ? AND at >= ? AND at <= ?
 		ORDER BY abs(at - ?) ASC, id DESC LIMIT 1`,
-		uid, firstReset, startMS, endMS+15*60_000, endMS).Scan(&lastPct)
+		uid, QuotaPoolClaude, firstReset, startMS, endMS+15*60_000, endMS).Scan(&lastPct)
 	if err2 != nil {
 		return 0, false
 	}
@@ -1010,6 +1009,5 @@ func (s *Service) quotaDeltaInInterval(ctx context.Context, uid, startMS, endMS 
 }
 
 func isClaudeModel(model string) bool {
-	m := strings.ToLower(model)
-	return strings.Contains(m, "claude") || strings.Contains(m, "sonnet") || strings.Contains(m, "opus") || strings.Contains(m, "haiku") || strings.Contains(m, "fable")
+	return modelFamilyOf(model) == "claude"
 }

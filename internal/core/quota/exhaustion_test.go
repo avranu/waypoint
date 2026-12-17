@@ -78,14 +78,19 @@ func TestNearExhaustion(t *testing.T) {
 	})
 
 	t.Run("week-end ramp allows spending expiring weekly credits up to 95%", func(t *testing.T) {
-		nearEnd := now.Add(4 * time.Hour)
-		// 4h left < weekEndHours (12h): ramped cap is 100%, threshold is HardExhaustionFloorPct (95%).
+		// Outside week_end_hours (18h left > 12h): threshold stays at base 85%.
+		beforeEnd := now.Add(18 * time.Hour)
+		if got := weekExhaustionThreshold(90, 12, &beforeEnd, now); got != DefaultNearExhaustionPct {
+			t.Fatalf("at 18h left (outside 12h week-end): threshold = %v, want %v", got, DefaultNearExhaustionPct)
+		}
+		nearEnd := now.Add(2 * time.Hour)
+		// 2h left inside weekEndHours (12h): ramped cap is 98.3%, threshold is 93.3% (capped at 95%).
 		stillOK := NearExhaustion(ExhaustionInput{
 			Now: now, WeekPct: f64(92), WeekResetsAt: &nearEnd,
 			FiveHourMax: 90, WeekMax: 90, WeekEndHours: 12,
 		})
-		if stillOK.Low || stillOK.WeekThreshold != HardExhaustionFloorPct {
-			t.Fatalf("at 92%% near week end: got %+v, want not low with 95%% threshold", stillOK)
+		if stillOK.Low || stillOK.WeekThreshold <= 92 || stillOK.WeekThreshold > HardExhaustionFloorPct {
+			t.Fatalf("at 92%% near week end: got %+v, want not low with ramped threshold in (92, 95]", stillOK)
 		}
 		atCutoff := NearExhaustion(ExhaustionInput{
 			Now: now, WeekPct: f64(96), WeekResetsAt: &nearEnd,
@@ -127,4 +132,17 @@ func TestNearExhaustion(t *testing.T) {
 			t.Fatalf("expired windows should not trigger: got %+v", got)
 		}
 	})
+}
+
+func TestFollowupDedupeKey(t *testing.T) {
+	k1 := FollowupDedupeKey("WP-1", "Acme/App", "feat/x", "ABCD1234")
+	k2 := FollowupDedupeKey("WP-2", "acme/app", "feat/x", "abcd1234")
+	if len(k1) != 16 || k1 != k2 {
+		t.Fatalf("expected matching 16-hex key across case/task when headSHA present: k1=%q k2=%q", k1, k2)
+	}
+	kNoSHA1 := FollowupDedupeKey("WP-1", "acme/app", "feat/x", "")
+	kNoSHA2 := FollowupDedupeKey("WP-2", "acme/app", "feat/x", "")
+	if kNoSHA1 == kNoSHA2 || kNoSHA1 == k1 {
+		t.Fatalf("expected distinct keys when headSHA is absent: %q %q %q", kNoSHA1, kNoSHA2, k1)
+	}
 }

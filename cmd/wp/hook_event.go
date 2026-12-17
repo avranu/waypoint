@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -376,7 +377,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		if cwd != "" {
 			req.Header.Set("X-Waypoint-Cwd", cwd)
 		}
-		if m, eff := c.harnessModelEffort(hcli, id); m != "" {
+	}
+	if modelHeaderUseful(req, cmpStr(hcli, "claude")) {
+		if m, eff := c.harnessModelEffort(cmpStr(hcli, "claude"), id); m != "" {
 			req.Header.Set("X-Waypoint-Model", m)
 			if eff != "" {
 				req.Header.Set("X-Waypoint-Effort", eff)
@@ -384,6 +387,86 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		}
 	}
 	req.Header.Set("X-Waypoint-Machine", cmpStr(os.Getenv("WAYPOINT_MACHINE"), machineName()))
+	if cwd != "" && strings.TrimSpace(os.Getenv(runnerJobEnv)) == "" {
+		repo, branch := c.sessionGitHeaders(req.Context(), cwd)
+		if branch != "" {
+			req.Header.Set("X-Waypoint-Branch", branch)
+		}
+		if repo != "" {
+			req.Header.Set("X-Waypoint-Repo", repo)
+		}
+	}
+}
+
+// sessionGitTimeout bounds the git calls behind the branch and repo headers:
+// they go out with every request, so a git that hangs (a dead network mount,
+// a credential prompt) must cost a bounded wait, not the command.
+var sessionGitTimeout = 3 * time.Second
+
+// refreshSessionGitHeaders re-reads git branch/repo for cwd and updates the
+// per-directory cache on c (WP-2458). A read that ctx or sessionGitTimeout cut
+// short keeps what the cache already says about cwd; with nothing cached, it
+// is cached as empty so the rest of the command doesn't wait again.
+func (c *cli) refreshSessionGitHeaders(ctx context.Context, cwd string) (repo, branch string) {
+	if cwd == "" {
+		return "", ""
+	}
+	gctx, cancel := context.WithTimeout(ctx, sessionGitTimeout)
+	defer cancel()
+	g := gitDir{ctx: gctx, dir: cwd}.identity()
+	// Judge the read by the deadline as identity() returned, not after the lock
+	// wait: time spent queued on gitHeaderMu must not discard a finished read.
+	cutShort := gctx.Err() != nil
+	c.gitHeaderMu.Lock()
+	defer c.gitHeaderMu.Unlock()
+	if cutShort {
+		if c.gitHeaderSet && c.gitHeaderDir == cwd {
+			return c.gitHeaderRepo, c.gitHeaderBranch
+		}
+		if ctx.Err() != nil {
+			return "", "" // the caller gave up; that says nothing about git
+		}
+		g = gitFacts{}
+	}
+	c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, g.Repo, g.workBranch(), true
+	return c.gitHeaderRepo, c.gitHeaderBranch
+}
+
+// sessionGitHeaders resolves the repository slug and current branch for cwd,
+// caching per directory on c so repeated HTTP calls in one wp invocation do
+// not re-run git (WP-2458). Outside a git work tree both are empty.
+func (c *cli) sessionGitHeaders(ctx context.Context, cwd string) (repo, branch string) {
+	if cwd == "" {
+		return "", ""
+	}
+	c.gitHeaderMu.Lock()
+	if c.gitHeaderSet && c.gitHeaderDir == cwd {
+		repo, branch = c.gitHeaderRepo, c.gitHeaderBranch
+		c.gitHeaderMu.Unlock()
+		return repo, branch
+	}
+	c.gitHeaderMu.Unlock()
+	return c.refreshSessionGitHeaders(ctx, cwd)
+}
+
+// modelHeaderUseful reports whether the server would read an
+// X-Waypoint-Model/Effort header on req, so the local transcript is read only
+// for calls that can use it. The server ignores the headers on reads, and for
+// Claude on hook calls (the hook sends its own model), so reading and scanning
+// the transcript there would be cost for nothing.
+func modelHeaderUseful(req *http.Request, cliName string) bool {
+	if req.Method == http.MethodGet || req.Method == http.MethodHead {
+		return false
+	}
+	if cliName == "claude" {
+		p := req.URL.Path
+		for _, hook := range []string{"/api/v1/sessions/hook", "/api/v1/sessions/outstanding", "/api/v1/sessions/bundle"} {
+			if strings.HasPrefix(p, hook) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // sessionIn is the session a command run in dir belongs to: the one that
@@ -469,6 +552,7 @@ type gitFacts struct {
 	Repo     string // owner/name
 	Branch   string // "" outside a work tree
 	Detached bool   // Branch is the "(detached <sha>)" form, made with rev-parse
+	Rebasing string // the branch a rebase under way detached HEAD from; "" otherwise
 	Worktree bool   // a linked worktree
 	Root     string // the repository's main checkout, from the common git dir; "" when it doesn't say
 }
@@ -480,34 +564,84 @@ func gitInfo(dir string) (repo, branch string, worktree bool) {
 	return g.Repo, g.Branch, g.Worktree
 }
 
-// gitFactsAt is gitInfo and the rest of what its git calls say.
-func gitFactsAt(dir string) gitFacts {
-	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- fixed arguments; dir is the hook's cwd
-		out, err := cmd.Output()
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(out))
+// workBranch is the branch being worked on: the one checked out, or the one a
+// rebase will put back. "" on a HEAD detached for any other reason, which
+// names no branch.
+func (g gitFacts) workBranch() string {
+	if g.Detached {
+		return g.Rebasing
 	}
+	return g.Branch
+}
+
+// gitDir runs git in dir until ctx ends. Everything wp says about the work
+// tree a command runs in is read through it.
+type gitDir struct {
+	ctx context.Context
+	dir string
+}
+
+// out is the trimmed output of git with args; "" when it fails.
+func (d gitDir) out(args ...string) string {
+	cmd := exec.CommandContext(d.ctx, "git", append([]string{"-C", d.dir}, args...)...) // #nosec G204 -- fixed arguments; dir is the hook's or the command's cwd
+	// A child git started can outlive it holding the pipe.
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// identity is which repository and branch dir is a work tree of; empty
+// outside one (a bare repository, or inside .git, included).
+func (d gitDir) identity() gitFacts {
 	var g gitFacts
-	if git("rev-parse", "--is-inside-work-tree") != "true" {
+	if d.out("rev-parse", "--is-inside-work-tree") != "true" {
 		return g
 	}
-	g.Branch = git("symbolic-ref", "--short", "-q", "HEAD")
+	g.Branch = d.out("symbolic-ref", "--short", "-q", "HEAD")
 	if g.Branch == "" {
-		g.Branch, g.Detached = "(detached "+git("rev-parse", "--short", "HEAD")+")", true
+		g.Branch, g.Detached = "(detached "+d.out("rev-parse", "--short", "HEAD")+")", true
+		g.Rebasing = rebasingBranch(d.out("rev-parse", "--absolute-git-dir"))
 	}
-	remote := git("remote", "get-url", "origin")
+	remote := d.out("remote", "get-url", "origin")
 	if remote == "" {
-		if first := strings.Fields(git("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
-			remote = git("remote", "get-url", first[0])
+		if first := strings.Fields(d.out("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
+			remote = d.out("remote", "get-url", first[0])
 		}
 	}
 	if r, err := repoFromRemote(remote); err == nil {
 		g.Repo = r
 	}
-	gd, cd := git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir")
+	return g
+}
+
+// rebasingBranch is the branch a rebase under way in gitDir detached HEAD from.
+func rebasingBranch(gitDir string) string {
+	if gitDir == "" {
+		return ""
+	}
+	for _, sub := range []string{"rebase-merge", "rebase-apply"} {
+		raw, err := os.ReadFile(filepath.Join(gitDir, sub, "head-name")) // #nosec G304 -- path from git rev-parse --absolute-git-dir
+		if err != nil {
+			continue
+		}
+		if b, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "refs/heads/"); ok && b != "" {
+			return b
+		}
+	}
+	return ""
+}
+
+// gitFactsAt is gitInfo and the rest of what its git calls say.
+func gitFactsAt(dir string) gitFacts {
+	d := gitDir{ctx: context.Background(), dir: dir}
+	g := d.identity()
+	if g.Branch == "" {
+		return g
+	}
+	gd, cd := d.out("rev-parse", "--absolute-git-dir"), d.out("rev-parse", "--path-format=absolute", "--git-common-dir")
 	g.Worktree = gd != "" && cd != "" && filepath.Clean(gd) != filepath.Clean(cd)
 	if cd != "" && filepath.Base(filepath.Clean(cd)) == ".git" {
 		g.Root = filepath.Dir(filepath.Clean(cd))
@@ -613,22 +747,23 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 	}
 	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()
-	if !isClaude && (in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop") {
-		if in.Model == "" {
+	hookModel := in.Model
+	if in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop" {
+		if hookModel == "" {
 			if m, eff := harnessSessionModel(cliName, in.SessionID, in.TranscriptPath); m != "" {
-				in.Model = m
+				hookModel = m
 				if ev.Effort == "" && eff != "" {
 					ev.Effort = eff
 				}
 			}
 		}
-		if ev.Effort == "" && in.Model != "" {
-			ev.Effort = strength.Parse(in.Model, "").Effort
+		if ev.Effort == "" && hookModel != "" {
+			ev.Effort = strength.Parse(hookModel, "").Effort
 		}
 	}
 	switch in.HookEventName {
 	case "SessionStart":
-		ev.Model, ev.Source = in.Model, in.Source
+		ev.Model, ev.Source = hookModel, in.Source
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		if in.Source != "compact" {
 			ev.Checkouts = hookCheckouts(in.Cwd, nil)
@@ -637,9 +772,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		rememberSession(c, in)
 		c.autoUpdateInBackground()
 	case "UserPromptSubmit":
-		if !isClaude && in.Model != "" {
-			ev.Model = in.Model
+		if hookModel != "" {
+			ev.Model = hookModel
 		}
+		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.ReadOnly = isReadOnlyRunnerJob()
+		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
 		if noPrompts {
@@ -672,7 +810,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Prompt, _, _ = redactTextCounted(ev.Prompt, []string{c.token()})
 		if noPrompts && ev.Prompt == "" && p != "" {
 			ev.PromptWithheld = true
-			ev.NonHumanPrompt = core.IsDelegatedPrompt(p)
+			ev.NonHumanPrompt = core.IsNonHumanPrompt(p)
 		}
 		ev.Title = in.SessionTitle
 	case "PostCompact":
@@ -710,12 +848,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			return harness.Reply{}, nil
 		}
 	case "Stop":
-		if !isClaude && in.Model != "" {
-			ev.Model = in.Model
+		if hookModel != "" {
+			ev.Model = hookModel
 		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
-		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
+		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)
@@ -758,8 +896,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	c.hookLimit = hookLateAfter(eventHookTimeout(in.HookEventName))
 	res := c.sendSessionEvent(ev)
+	runnerSession := isRunnerSession()
 	kit := ""
-	if in.HookEventName == "SessionStart" && ev.Repo != "" {
+	if in.HookEventName == "SessionStart" && ev.Repo != "" && !runnerSession {
 		kit = c.kitSessionStart(in.Cwd, ev.Repo)
 	}
 	switch in.HookEventName {
@@ -800,21 +939,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	if res == nil {
 		if in.HookEventName == "SessionStart" {
-			if in.Source == "resume" {
-				if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
-					return harness.Reply{
-						Event:    harness.EventSessionStart,
-						RawEvent: in.RawEvent,
-						Context:  c.cutHookContext(in.HookEventName, text),
-					}, nil
-				}
-				return harness.Reply{}, nil
-			}
-			return harness.Reply{
-				Event:    harness.EventSessionStart,
-				RawEvent: in.RawEvent,
-				Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
-			}, nil
+			return c.sessionStartReply(in, nil, kit, runnerSession), nil
 		}
 		if shipText != "" {
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: shipText}, nil
@@ -834,26 +959,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
-		text := c.withTidyHint(res.Text, in)
-		text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
-		if in.Source == "resume" {
-			// The server sends a resumed session only the instructions it
-			// hasn't had yet (deliverInstructions), so they go through; the
-			// kit is already in the restored context.
-			if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
-				return harness.Reply{
-					Event:    harness.EventSessionStart,
-					RawEvent: in.RawEvent,
-					Context:  c.cutHookContext(in.HookEventName, text),
-				}, nil
-			}
-			return harness.Reply{}, nil
-		}
-		return harness.Reply{
-			Event:    harness.EventSessionStart,
-			RawEvent: in.RawEvent,
-			Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
-		}, nil
+		return c.sessionStartReply(in, res, kit, runnerSession), nil
 	case "SubagentStart":
 		if res.Instructions != "" {
 			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
@@ -892,6 +998,67 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		return rep, post
 	}
 	return harness.Reply{}, nil
+}
+
+// sessionStartReply builds the SessionStart hook reply in one place. Headless
+// runner sessions (WAYPOINT_RUNNER_JOB / WAYPOINT_RUNNER_READ_JOB /
+// WAYPOINT_RUNNER_READ_ONLY) skip interactive scaffolding (askHint, wp syntax
+// cheat-sheet, tidy scan, kit sync/notes) and forward only dynamic notices
+// (server-recorded agent instructions, pause notices, server text) when present
+// (WP-2486). kit is ignored for runner sessions: evalHookEvent never fetches it
+// for them.
+func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, runnerSession bool) harness.Reply {
+	if runnerSession {
+		if res == nil {
+			return harness.Reply{}
+		}
+		text := strings.TrimSpace(joinParts(res.Instructions, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
+		if text == "" {
+			return harness.Reply{}
+		}
+		return harness.Reply{
+			Event:    harness.EventSessionStart,
+			RawEvent: in.RawEvent,
+			Context:  c.cutHookContext(in.HookEventName, text),
+		}
+	}
+	if res == nil {
+		if in.Source == "resume" {
+			if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
+				return harness.Reply{
+					Event:    harness.EventSessionStart,
+					RawEvent: in.RawEvent,
+					Context:  c.cutHookContext(in.HookEventName, text),
+				}
+			}
+			return harness.Reply{}
+		}
+		return harness.Reply{
+			Event:    harness.EventSessionStart,
+			RawEvent: in.RawEvent,
+			Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
+		}
+	}
+	text := c.withTidyHint(res.Text, in)
+	text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
+	if in.Source == "resume" {
+		// The server sends a resumed session only the instructions it
+		// hasn't had yet (deliverInstructions), so they go through; the
+		// kit is already in the restored context.
+		if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
+			return harness.Reply{
+				Event:    harness.EventSessionStart,
+				RawEvent: in.RawEvent,
+				Context:  c.cutHookContext(in.HookEventName, text),
+			}
+		}
+		return harness.Reply{}
+	}
+	return harness.Reply{
+		Event:    harness.EventSessionStart,
+		RawEvent: in.RawEvent,
+		Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
+	}
 }
 
 // buildSessionStartContext builds the combined startup context text for any harness.
@@ -1486,6 +1653,20 @@ func endBackgroundSession(sessionID string) {
 // (WP-1037): it belongs to no session yet, not to one that started in this
 // directory, and the server hands its claim to the session when it starts.
 func prestart() bool { return os.Getenv("WAYPOINT_PRESTART") == "1" }
+
+// isRunnerJob reports whether this hook is running inside a headless runner
+// agent job (`WAYPOINT_RUNNER_JOB`, WP-2486).
+func isRunnerJob() bool { return os.Getenv(runnerJobEnv) != "" }
+
+// isReadOnlyRunnerJob reports whether this hook is running inside a read-only
+// runner job (`WAYPOINT_RUNNER_READ_ONLY` or `WAYPOINT_RUNNER_READ_JOB`).
+func isReadOnlyRunnerJob() bool {
+	return os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
+}
+
+// isRunnerSession reports whether this hook is running inside any headless
+// runner job (writable or read-only).
+func isRunnerSession() bool { return isRunnerJob() || isReadOnlyRunnerJob() }
 
 // sessionID is the agent session this process belongs to, as
 // addSessionHeaders finds it: empty for a person at a terminal.

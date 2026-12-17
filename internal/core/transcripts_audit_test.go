@@ -420,3 +420,56 @@ func TestUserDeleteRemovalFailureIsAudited(t *testing.T) {
 		t.Errorf("entry: detail %q target %q by %d", detail, target, by)
 	}
 }
+
+// The files behind a machine's drop counts are kept, bounded, and an older
+// client that sends none leaves what the server has (WP-2397).
+func TestTranscriptStatusKeepsDroppedFiles(t *testing.T) {
+	e := transcriptEnv(t)
+	var files []TranscriptDroppedFile
+	for i := range MaxTranscriptDroppedFiles + 5 {
+		files = append(files, TranscriptDroppedFile{Reason: "deleted_unsent", Path: fmt.Sprintf("/p/%d.jsonl", i), Session: "s", Size: 10, Off: 4, At: 1})
+	}
+	if err := e.s.ReportTranscriptStatus(e.ctx, e.admin, TranscriptStatus{Machine: "box", Dropped: map[string]int64{"deleted_unsent": 55}, DroppedFiles: files}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.ReportTranscriptStatus(e.ctx, e.admin, TranscriptStatus{Machine: "box", Dropped: map[string]int64{"deleted_unsent": 55}}); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := e.s.usageMachines(e.ctx, &usageScope{uids: []int64{e.admin.User.ID}})
+	if err != nil || len(ms) != 1 || len(ms[0].Transcripts.DroppedFiles) != MaxTranscriptDroppedFiles || ms[0].Transcripts.DroppedFiles[0].Path != "/p/5.jsonl" {
+		t.Errorf("dropped files (the newest kept): %+v %v", ms, err)
+	}
+	// an empty list, not a missing one, clears what was said
+	if err := e.s.ReportTranscriptStatus(e.ctx, e.admin, TranscriptStatus{Machine: "box", DroppedFiles: []TranscriptDroppedFile{}}); err != nil {
+		t.Fatal(err)
+	}
+	ms, err = e.s.usageMachines(e.ctx, &usageScope{uids: []int64{e.admin.User.ID}})
+	if err != nil || len(ms) != 1 || len(ms[0].Transcripts.DroppedFiles) != 0 {
+		t.Errorf("after an empty list: %+v %v", ms, err)
+	}
+}
+
+// Two reports of one machine name (one machine under two users) merge their
+// dropped files newest last and within the bound, as one report's are.
+func TestMergeDroppedFilesKeepsOrderAndBound(t *testing.T) {
+	var a, b []TranscriptDroppedFile
+	for i := range MaxTranscriptDroppedFiles {
+		a = append(a, TranscriptDroppedFile{Path: "a", At: int64(2 * i)})
+		b = append(b, TranscriptDroppedFile{Path: "b", At: int64(2*i + 1)})
+	}
+	got := mergeDroppedFiles(a, b)
+	if len(got) != MaxTranscriptDroppedFiles {
+		t.Fatalf("kept %d", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].At < got[i-1].At {
+			t.Fatalf("not newest last at %d: %+v", i, got)
+		}
+	}
+	if last := got[len(got)-1]; last.Path != "b" || last.At != int64(2*MaxTranscriptDroppedFiles-1) {
+		t.Errorf("newest: %+v", last)
+	}
+	if len(a) != MaxTranscriptDroppedFiles || a[1].Path != "a" {
+		t.Error("merge changed its input")
+	}
+}

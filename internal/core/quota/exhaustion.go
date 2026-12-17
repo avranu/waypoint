@@ -1,6 +1,8 @@
 package quota
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -119,10 +121,10 @@ func weekExhaustionThreshold(weekMax, weekEndHours float64, weekResetsAt *time.T
 	}
 	weekMax = min(weekMax, 100)
 	left := weekResetsAt.Sub(now).Hours()
-	if left >= 2*weekEndHours {
+	if left >= weekEndHours {
 		return base
 	}
-	rampedCap := weekMax + (100-weekMax)*min(1, (2*weekEndHours-max(left, 0))/weekEndHours)
+	rampedCap := weekMax + (100-weekMax)*min(1, (weekEndHours-max(left, 0))/weekEndHours)
 	rampedThresh := rampedCap - weekEndMarginPct
 	if rampedThresh < base {
 		return base
@@ -131,4 +133,18 @@ func weekExhaustionThreshold(weekMax, weekEndHours float64, weekResetsAt *time.T
 		return HardExhaustionFloorPct
 	}
 	return rampedThresh
+}
+
+// FollowupDedupeKey produces a deterministic 16-hex-char deduplication key for
+// a deferred pre-PR quota follow-up task based on (repo, branch, headSHA), or
+// (origKey, repo, branch) when headSHA is unavailable (WP-2393).
+func FollowupDedupeKey(origKey, repo, branch, headSHA string) string {
+	var raw string
+	if strings.TrimSpace(headSHA) != "" {
+		raw = strings.ToLower(strings.TrimSpace(repo)) + "\x00" + strings.TrimSpace(branch) + "\x00" + strings.ToLower(strings.TrimSpace(headSHA))
+	} else {
+		raw = strings.ToLower(strings.TrimSpace(origKey)) + "\x00" + strings.ToLower(strings.TrimSpace(repo)) + "\x00" + strings.TrimSpace(branch)
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:8])
 }

@@ -719,14 +719,14 @@ func TestDSNModePragmas(t *testing.T) {
 		}
 	}
 	for _, p := range ro {
-		for _, forbid := range []string{"journal_mode", "foreign_keys", "synchronous"} {
+		for _, forbid := range []string{"journal_mode", "foreign_keys", "synchronous", "wal_autocheckpoint", "journal_size_limit"} {
 			if strings.HasPrefix(p, forbid) {
 				t.Errorf("read-only DSN should omit writer pragma %q: %v", p, ro)
 			}
 		}
 	}
 	rw := pragmas(dsnMode("/tmp/test.db", false, false))
-	for _, want := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "foreign_keys(1)", "synchronous(NORMAL)"} {
+	for _, want := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "foreign_keys(1)", "synchronous(NORMAL)", "wal_autocheckpoint(0)", "journal_size_limit(67108864)"} {
 		if !slices.Contains(rw, want) {
 			t.Errorf("read-write DSN missing pragma %q: %v", want, rw)
 		}
@@ -734,5 +734,22 @@ func TestDSNModePragmas(t *testing.T) {
 	rwTest := pragmas(dsnMode("/tmp/test.db", false, true))
 	if !slices.Contains(rwTest, "synchronous(OFF)") {
 		t.Errorf("testMode DSN missing synchronous(OFF): %v", rwTest)
+	}
+	for _, p := range rwTest {
+		for _, forbid := range []string{"wal_autocheckpoint", "journal_size_limit"} {
+			if strings.HasPrefix(p, forbid) {
+				t.Errorf("testMode DSN should omit %q: %v", forbid, rwTest)
+			}
+		}
+	}
+	ckptRaw := checkpointDSN("/tmp/test.db")
+	ckptPragmas := pragmas(ckptRaw)
+	for _, want := range []string{"busy_timeout(5000)", "temp_store(MEMORY)", "synchronous(NORMAL)", "cache_size(-8000)", "wal_autocheckpoint(0)", "journal_size_limit(67108864)"} {
+		if !slices.Contains(ckptPragmas, want) {
+			t.Errorf("checkpoint DSN missing pragma %q: %v", want, ckptPragmas)
+		}
+	}
+	if strings.Contains(ckptRaw, "query_only") || strings.Contains(ckptRaw, "_txlock") {
+		t.Errorf("checkpoint DSN should omit query_only and _txlock: %s", ckptRaw)
 	}
 }

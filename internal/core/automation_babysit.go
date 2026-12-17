@@ -4,7 +4,7 @@ func init() {
 	registerAction(ActionDef{Name: "babysit", Label: "Babysit the pull request", Group: "Pull request", Phrase: "babysit the pull request", Runner: true,
 		Doc: "Start babysitting a pull request: Waypoint watches it until it merges, and each time its checks and reviews have settled with something left to do (a failed check, a conflict, a review comment not dealt with), a fresh Claude Code session on a runner of the person who last saved the automation deals with it. Starting one that is going does nothing. `model` is the rounds' Claude model (default sonnet). Outputs State",
 		Params: []ParamDef{
-			{Name: "model", Label: "Model", Type: PText, Advanced: true, Placeholder: babysitModel, Help: "The Claude model each round runs: sonnet (the default), opus or haiku (or a Claude model id of those). Fable and Mythos are refused: they are for planning."},
+			{Name: "model", Label: "Model", Type: PText, Advanced: true, Placeholder: babysitModel, Help: "The Claude model the rounds run, all but the assessor's (Gemini on Antigravity): sonnet (the default), opus or haiku (or a Claude model id of those). Fable and Mythos are refused: they are for planning."},
 			prParam,
 		},
 		Outputs: []OutputDef{{Name: "State", Type: "text"}, {Name: "Number", Type: "number"}, {Name: "URL", Type: "text"}},

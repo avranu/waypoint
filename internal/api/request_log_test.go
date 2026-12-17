@@ -224,3 +224,52 @@ func TestWriteErrorWithoutTheMiddlewareStillLogs(t *testing.T) {
 		t.Errorf("records %v", got)
 	}
 }
+
+func TestWriteErrorDeadlineExceededIs500(t *testing.T) {
+	t.Run("live_request", func(t *testing.T) {
+		w, rl := serveLogged(t, time.Hour, httptest.NewRequest("POST", "/api/v1/thing", nil), failWith(context.DeadlineExceeded))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("code %d, want 500", w.Code)
+		}
+		oneError(t, rl, "request failed", 500)
+	})
+
+	t.Run("expired_request", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		req := httptest.NewRequest("GET", "/api/v1/thing", nil).WithContext(ctx)
+		w, rl := serveLogged(t, time.Hour, req, failWith(context.DeadlineExceeded))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("code %d, want 500", w.Code)
+		}
+		oneError(t, rl, "request failed", 500)
+	})
+
+	t.Run("shutting_down", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/api/v1/thing", nil)
+		w, rl := serveLogged(t, time.Hour, req, func(s *Server, w http.ResponseWriter, r *http.Request) {
+			close(s.done)
+			s.writeError(w, r, context.DeadlineExceeded)
+		})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("code %d, want 500", w.Code)
+		}
+		oneError(t, rl, "request failed", 500)
+	})
+}
+
+func TestWriteErrorCanceledOnCancelledRequestIs499(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("GET", "/api/v1/thing", nil).WithContext(ctx)
+	w, rl := serveLogged(t, time.Hour, req, failWith(context.Canceled))
+	if w.Code != statusClientClosed {
+		t.Fatalf("code %d, want %d", w.Code, statusClientClosed)
+	}
+	if !strings.Contains(w.Body.String(), "the request was cancelled") {
+		t.Errorf("body = %q, want cancelled message", w.Body.String())
+	}
+	if got := rl.above(slog.LevelWarn); len(got) != 0 {
+		t.Errorf("logged %v, want no warnings or errors", got)
+	}
+}

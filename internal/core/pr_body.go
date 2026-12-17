@@ -50,8 +50,8 @@ const (
 
 func (s *Service) prBodyMode(ctx context.Context) string {
 	v, err := s.serverSetting(ctx, s.db.R, prBodyModeKey)
-	if err != nil || (v != PRBodyModel && v != PRBodyTemplate) {
-		return PRBodyShadow
+	if err != nil || (v != PRBodyModel && v != PRBodyShadow) {
+		return PRBodyTemplate
 	}
 	return v
 }

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // PAgents: a chain of coding-agent CLIs and models, tried in order.
@@ -27,6 +29,11 @@ func (m AgentModel) String() string {
 		return m.CLI
 	}
 	return m.CLI + " " + m.Model
+}
+
+// directZenError refuses an opencode model that OpenCode Zen would serve.
+func directZenError(model string) error {
+	return invalid("direct OpenCode Zen model %q isn't allowed; route through OpenLLMs (openllms/<model>) instead", model)
 }
 
 // agentChain reads the chain a step names.
@@ -56,6 +63,9 @@ func agentChain(v any) ([]AgentModel, error) {
 		}
 		if am.Model != "" && !modelRE.MatchString(am.Model) {
 			return nil, invalid("model %q isn't allowed", am.Model)
+		}
+		if am.CLI == "opencode" && opencode.DirectZen(am.Model) {
+			return nil, directZenError(am.Model)
 		}
 		out = append(out, am)
 	}
@@ -198,12 +208,10 @@ func (s *Service) readStepJob(ctx context.Context, where string, args ...any) (*
 	var j stepJob
 	var exit sql.NullInt64
 	var result sql.NullString
-	var tail sql.NullString
 	var started sql.NullInt64
 	// #nosec G202 -- where is one of two fixed conditions; values are bound
-	err := s.db.R.QueryRowContext(ctx, `SELECT j.id, j.state, j.exit_code, j.result, j.error, j.created_at, j.started_at,
-		(SELECT CAST(substr(CAST(l.text AS BLOB), -`+fmt.Sprint(jobTailBytes)+`) AS TEXT) FROM runner_job_logs l WHERE l.job_id = j.id)
-		FROM runner_jobs j WHERE `+where, args...).Scan(&j.ID, &j.State, &exit, &result, &j.Error, &j.CreatedAt, &started, &tail)
+	err := s.db.R.QueryRowContext(ctx, `SELECT j.id, j.state, j.exit_code, j.result, j.error, j.created_at, j.started_at
+		FROM runner_jobs j WHERE `+where, args...).Scan(&j.ID, &j.State, &exit, &result, &j.Error, &j.CreatedAt, &started)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	} else if err != nil {
@@ -217,7 +225,11 @@ func (s *Service) readStepJob(ctx context.Context, where string, args ...any) (*
 	if result.Valid {
 		_ = json.Unmarshal([]byte(result.String), &j.Result)
 	}
-	j.Tail = strings.ToValidUTF8(tail.String, "")
+	tail, err := s.readRunnerJobLogTail(ctx, j.ID, jobTailBytes)
+	if err != nil {
+		return nil, err
+	}
+	j.Tail = strings.ToValidUTF8(tail, "")
 	if !utf8.ValidString(j.Tail) {
 		j.Tail = ""
 	}
@@ -334,7 +346,7 @@ func (c *StepCtx) runnerOwnerName(id int64) string {
 var modelFailureWords = []string{"rate limit", "rate-limit", "429", "529", "quota", "usage limit", "overloaded", "model not found", "unknown model",
 	"model_not_found", "capacity", "insufficient", "credit balance", "billing", "isn't signed in", "not signed in", "ended without an answer",
 	"too many requests", "temporarily unavailable", "context length", "context window", "reported an error", "resource_exhausted",
-	"spend limit", "invalid model", "cannot use this model"}
+	"spend limit", "invalid model", "cannot use this model", "can't run a read-only job here"}
 
 // limitWords say a plan's or provider's usage limit stopped the job: what
 // a subscription holds for the week or month is spent (Cursor's included

@@ -525,6 +525,8 @@ func TestGuardBashRules(t *testing.T) {
 		{`env FOO=bar make check`, ""},
 		{`WP_TASK=WP-5 wp next`, ""},
 		{`wp hook claude`, ""},
+		{`wp scout manifest.json`, ""},
+		{`wp scout - --models haiku,deepseek --verify`, ""},
 		{`cd ` + other + ` && git commit -am x`, ruleRepo},
 		{`cd ` + other + ` && git push`, ruleRepo},
 		{`git -C ` + other + ` add .`, ruleRepo},
@@ -747,7 +749,7 @@ func TestGuardAutopilotMark(t *testing.T) {
 	t.Setenv("WAYPOINT_CONFIG_DIR", cfg)
 	// A runner job's own markers (the test may run in one) would make every
 	// prompt automation's (personCanType).
-	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD", runnerJobEnv, slotWaitsEnv, headlessJobEnv, startPromptSumEnv} {
+	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD", runnerJobEnv, slotWaitsEnv, headlessJobEnv, startPromptSumEnv, escalatedModelEnv} {
 		t.Setenv(k, "")
 	}
 	fresh := func() *cli { c := &cli{dir: cfg}; c.state = c.loadState(); return c }

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"path"
 	"sort"
 	"strings"
@@ -179,6 +178,8 @@ type usageFileState struct {
 	// file, which is gone; only those still in Last are read again.
 	AgyNext  int `json:"an,omitempty"`
 	AgyFloor int `json:"af,omitempty"`
+	// The .jsonl.gz that was read to its end, or refused.
+	gzMark
 }
 
 type usageSeenMsg struct {
@@ -440,16 +441,16 @@ func (out *usageParsed) addLateMeta(repoOf func(string) string) {
 
 // readUsageFile reads the new part of a transcript.
 func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) string, wantIDs bool) (*usageParsed, error) {
-	fh, err := os.Open(f.Path) // #nosec G304 -- a transcript Claude Code wrote
+	fh, err := openTranscriptFile(f.Path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = fh.Close() }()
-	fi, err := fh.Stat()
-	if err != nil {
+	fi := fh.Info
+	if err := fh.verify(); err != nil {
 		return nil, err
 	}
-	size := fi.Size()
+	size := fh.Size
 	fp := fingerprint(fh, size)
 	if st.FP != "" && (st.FP != fp || size < st.Off) {
 		st = usageFileState{}
@@ -463,7 +464,11 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 		st = usageFileState{}
 	}
 	st.LV, st.RV, st.CV, st.TV = usageLedgerVersion, usageRiskyVersion, usageCLIVersion, usageTraceVersion
-	st.FP, st.Ino, st.Size = fp, inodeOf(fi), fi.Size()
+	st.FP, st.Ino, st.Size = fp, inodeOf(fi), fh.Size
+	st.gzMark = gzMark{}
+	if size == fh.Size { // not a second reading of the part already read
+		st.accept(fh.transcriptInfo)
+	}
 	out := &usageParsed{File: f, From: st.Off, State: st, LedgerOnly: ledgerOnly, RiskyOnly: riskyOnly, CLIOnly: cliOnly, TraceOnly: traceOnly}
 	if st.Off >= size {
 		out.To = st.Off
@@ -472,12 +477,9 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 		}
 		return out, nil
 	}
-	if _, err := fh.Seek(st.Off, io.SeekStart); err != nil {
-		return nil, err
-	}
 	p := newUsageParser(f, &out.State)
 	out.State.applyMeta(f)
-	br := bufio.NewReaderSize(io.LimitReader(fh, size-st.Off), 1<<20)
+	br := bufio.NewReaderSize(io.NewSectionReader(fh, st.Off, size-st.Off), transcriptReadBuf)
 	var long []byte
 	consumed := int64(0)
 	for {
@@ -490,6 +492,9 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 			line, long = append(long, line...), nil
 		}
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				out.State.gzMark = gzMark{}
+			}
 			break
 		}
 		consumed += int64(len(line))
@@ -507,7 +512,7 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	return out, nil
 }
 
-func fingerprint(fh *os.File, size int64) string {
+func fingerprint(fh io.ReaderAt, size int64) string {
 	n := min(size, 256)
 	if n == 0 {
 		return ""

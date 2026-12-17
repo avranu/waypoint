@@ -51,12 +51,13 @@ type LineageLink struct {
 
 // lineageRow is one issue as a walk reads it.
 type lineageRow struct {
-	id, projectID int64
-	key, title    string
-	textAgent     string
-	reviewed      bool
-	origin        sql.NullInt64
-	originDepth   int
+	id, projectID  int64
+	key, title     string
+	textAgent      string
+	reviewed       bool
+	hasHumanPrompt bool
+	origin         sql.NullInt64
+	originDepth    int
 }
 
 // agentText: an agent wrote the text and no person has reviewed it.
@@ -64,7 +65,8 @@ func (r *lineageRow) agentText() bool { return r.textAgent != "" && !r.reviewed 
 
 // lineageWalk reads the chain from issueID up: the issue first, then the
 // task each was written while working on, ending at the first a person
-// wrote or reviewed. extra is the recorded depth of a deleted origin that
+// wrote or reviewed, or one backed directly by a server-verified human prompt
+// (WP-2352, WP-1528). extra is the recorded depth of a deleted origin that
 // cut the walk short.
 func lineageWalk(ctx context.Context, q queryer, issueID int64) (rows []lineageRow, extra int, err error) {
 	seen := map[int64]bool{}
@@ -72,8 +74,8 @@ func lineageWalk(ctx context.Context, q queryer, issueID int64) (rows []lineageR
 		seen[cur] = true
 		var r lineageRow
 		err := q.QueryRowContext(ctx, `SELECT i.id, i.project_id, p.key || '-' || i.number, i.title, i.text_agent, i.reviewed_at IS NOT NULL,
-			i.origin_issue_id, i.origin_depth FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, cur).
-			Scan(&r.id, &r.projectID, &r.key, &r.title, &r.textAgent, &r.reviewed, &r.origin, &r.originDepth)
+			i.human_prompt_id IS NOT NULL, i.origin_issue_id, i.origin_depth FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, cur).
+			Scan(&r.id, &r.projectID, &r.key, &r.title, &r.textAgent, &r.reviewed, &r.hasHumanPrompt, &r.origin, &r.originDepth)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -81,7 +83,7 @@ func lineageWalk(ctx context.Context, q queryer, issueID int64) (rows []lineageR
 			return nil, 0, err
 		}
 		rows = append(rows, r)
-		if !r.agentText() {
+		if !r.agentText() || r.hasHumanPrompt {
 			break
 		}
 		if !r.origin.Valid {

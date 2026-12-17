@@ -15,9 +15,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -55,7 +56,7 @@ const TranscriptDiskLowRefusal = "the server's disk is nearly full, so it stores
 // ErrTranscriptsOff: the server has no transcript directory.
 var ErrTranscriptsOff = errors.New("this server keeps no transcript archive (WAYPOINT_TRANSCRIPT_DIR=off)")
 
-var transcriptSessionRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+var transcriptSessionRE = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
 
 // TranscriptPieceIn is one upload: a run of whole lines of one file.
 type TranscriptPieceIn struct {
@@ -365,7 +366,7 @@ func redactionRecord(n *int64, rules map[string]int64) (count, byRule any, err e
 	return *n, string(b), nil
 }
 
-var redactionRuleRE = regexp.MustCompile(`^[a-z][a-z_]{0,29}$`)
+var redactionRuleRE = lazyre.New(`^[a-z][a-z_]{0,29}$`)
 
 // transcriptRoom says whether n more stored bytes fit under the cap
 // (Config.TranscriptMaxMB; 0 is none). The total is the kept one, not a scan.
@@ -491,6 +492,11 @@ type TranscriptStatus struct {
 	PendingBytes int64            `json:"pending_bytes"`
 	PendingFiles int64            `json:"pending_files"`
 	Dropped      map[string]int64 `json:"dropped,omitempty"` // reason -> count, since the machine began
+	// DroppedFiles names the latest files behind Dropped's file-level
+	// reasons (WP-2397), newest last. nil: the client did not say (an older
+	// wp), and the server keeps what it has; empty: it has none, and the
+	// server forgets what it had.
+	DroppedFiles []TranscriptDroppedFile `json:"dropped_files,omitempty"`
 	// The last pass: how long it took and the longest reported (ms), why it
 	// stopped before the end ("" ran to the end), the passes cut short since
 	// the machine began, and whether the archive is off on this machine
@@ -502,6 +508,22 @@ type TranscriptStatus struct {
 	Cut       *int64  `json:"cut,omitempty"`
 	Off       *bool   `json:"off,omitempty"`
 }
+
+// TranscriptDroppedFile is one file a machine dropped bytes of: what it was,
+// how much of it the server never got, and when the machine found out.
+type TranscriptDroppedFile struct {
+	Reason  string `json:"reason"`
+	Path    string `json:"path"`
+	Session string `json:"session,omitempty"`
+	Size    int64  `json:"size"`
+	Off     int64  `json:"off"`
+	At      int64  `json:"at"` // ms
+}
+
+// MaxTranscriptDroppedFiles bounds the files kept per machine report. Chosen,
+// not measured: enough to name a bad day's drops, small enough that the state
+// file and the status post stay small. The client keeps the same many.
+const MaxTranscriptDroppedFiles = 50
 
 // ReportTranscriptStatus records a machine's archive health: what still
 // waits to upload and every piece that failed, was refused or was skipped.
@@ -540,6 +562,19 @@ func (s *Service) ReportTranscriptStatus(ctx context.Context, actor *Actor, in T
 	if err != nil {
 		return err
 	}
+	// The client lists the newest last: a list over the bound keeps its end.
+	files := []TranscriptDroppedFile{}
+	for _, f := range in.DroppedFiles[max(len(in.DroppedFiles)-MaxTranscriptDroppedFiles, 0):] {
+		files = append(files, TranscriptDroppedFile{Reason: clip(f.Reason, 60), Path: clip(f.Path, 500), Session: clip(f.Session, 100), Size: max(f.Size, 0), Off: max(f.Off, 0), At: max(f.At, 0)})
+	}
+	filesRaw, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+	haveFiles := 0
+	if in.DroppedFiles != nil {
+		haveFiles = 1
+	}
 	now := s.nowMS()
 	return s.write(ctx, actor, func(t *tx) error {
 		if in.Off != nil && *in.Off {
@@ -559,7 +594,7 @@ func (s *Service) ReportTranscriptStatus(ctx context.Context, actor *Actor, in T
 		}
 		_, err := t.ExecContext(ctx, `INSERT INTO usage_machines(user_id, machine, transcript_pending_bytes, transcript_pending_files,
 				transcript_pending_since, transcript_dropped, transcript_status_at, transcript_pass_ms, transcript_pass_max_ms,
-				transcript_stop, transcript_cut, transcript_off) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+				transcript_stop, transcript_cut, transcript_off, transcript_dropped_files) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id, machine) DO UPDATE SET
 				transcript_pending_since = CASE WHEN excluded.transcript_pending_bytes = 0 THEN NULL
 					WHEN usage_machines.transcript_pending_bytes = 0 OR usage_machines.transcript_pending_since IS NULL THEN excluded.transcript_status_at
@@ -571,9 +606,10 @@ func (s *Service) ReportTranscriptStatus(ctx context.Context, actor *Actor, in T
 					ELSE max(excluded.transcript_pass_max_ms, coalesce(usage_machines.transcript_pass_max_ms, 0)) END,
 				transcript_stop = coalesce(excluded.transcript_stop, usage_machines.transcript_stop),
 				transcript_cut = coalesce(excluded.transcript_cut, usage_machines.transcript_cut),
-				transcript_off = coalesce(excluded.transcript_off, usage_machines.transcript_off)`,
+				transcript_off = coalesce(excluded.transcript_off, usage_machines.transcript_off),
+				transcript_dropped_files = CASE WHEN ? = 1 THEN excluded.transcript_dropped_files ELSE usage_machines.transcript_dropped_files END`,
 			uid, in.Machine, in.PendingBytes, in.PendingFiles, since, string(raw), now, ptrVal(in.PassMS), passMax,
-			strVal(in.Stop), ptrVal(in.Cut), ptrBoolInt(in.Off))
+			strVal(in.Stop), ptrVal(in.Cut), ptrBoolInt(in.Off), string(filesRaw), haveFiles)
 		return err
 	})
 }

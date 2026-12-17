@@ -707,6 +707,10 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 		return invalid("%s is a draft; a person must publish it before an agent can take it", i.Key)
 	}
 	now := s.nowMS()
+	if err := s.reconcileActiveIssueTx(ctx, t, i.ID, now); err != nil {
+		return err
+	}
+	mayBindActive := false
 	if explicit {
 		if i.Closed() {
 			return invalid("%s is already %s; reopen it first", i.Key, i.Status.Name)
@@ -714,11 +718,26 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 		if i.ClaimedBy != "" && i.ClaimedBy != id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now {
 			return invalid("%s is being worked on by %s (claimed until %s)", i.Key, i.ClaimedBy, i.ClaimedUntil.Format("15:04 MST"))
 		}
+		allowed, mayBind, err := s.activeDispatchAllowsExplicitTake(ctx, t, i.ID, actor.ID(), actor.Session, actor.RunnerJob, now)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return invalid("%s is already being worked on by an active autopilot session", i.Key)
+		}
+		mayBindActive = mayBind
 		if err := s.holdRefusal(actor, i); err != nil {
 			return err
 		}
-	} else if !s.agentCanTake(ctx, i, id, now) {
-		return errAlreadyClaimed
+	} else {
+		if held, err := s.activeDispatchHeld(ctx, t, i.ID, actor.Session, now); err != nil {
+			return err
+		} else if held {
+			return errAlreadyClaimed
+		}
+		if !s.agentCanTake(ctx, i, id, now) {
+			return errAlreadyClaimed
+		}
 	}
 	if hasFailed, recoverable, failed := s.staleFailedStageStatus(ctx, actor, id, i); hasFailed {
 		if !recoverable {
@@ -785,6 +804,16 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 	if actor.Session != 0 {
 		if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET session_id = ? WHERE issue_id = ? AND agent = ? AND ended_at IS NULL`, actor.Session, i.ID, id); err != nil {
 			return err
+		}
+		// If this session is authorized to adopt an unbound active autopilot step,
+		// bind the step to this session immediately.
+		if explicit && mayBindActive && actor.ID() != 0 {
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = ?, next_session_at = coalesce(next_session_at, ?)
+				WHERE active_issue = ? AND user_id = ? AND next_session IS NULL
+				  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = ?)`,
+				actor.Session, now, i.ID, actor.ID(), actor.Session); err != nil {
+				return err
+			}
 		}
 	}
 	s.recordRun(ctx, t, actor, i.ID, id, opened)
@@ -1345,8 +1374,21 @@ func (u AgentUsage) check() error {
 // agent never claimed it) with an outcome and usage, and notes the versions
 // it ended on where they changed.
 func (s *Service) endRun(ctx context.Context, t *tx, issueID int64, id, outcome string, u *AgentUsage) error {
+	var runSession sql.NullInt64
+	if err := t.QueryRowContext(ctx, `SELECT session_id FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1`,
+		issueID, id).Scan(&runSession); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !runSession.Valid && t.Actor != nil && t.Actor.Session != 0 {
+		runSession = sql.NullInt64{Int64: t.Actor.Session, Valid: true}
+	}
 	if err := s.closeRun(ctx, t, issueID, id, outcome, u); err != nil {
 		return err
+	}
+	if outcome != "paused" && outcome != "expired" && outcome != "timeout" {
+		if err := clearActiveDispatchForRunTx(ctx, t, issueID, runSession.Int64); err != nil {
+			return err
+		}
 	}
 	s.recordRunChanges(ctx, t, t.Actor, issueID, id)
 	return nil

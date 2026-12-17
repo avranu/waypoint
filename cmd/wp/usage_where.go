@@ -256,7 +256,7 @@ func scanWhere(files []usageFile, from, to time.Time, prices []burnPrice) *whSca
 	// copy of history is usually credited to the session that wrote it.
 	mod := map[string]time.Time{}
 	for _, f := range files {
-		if fi, err := os.Lstat(f.Path); err == nil {
+		if fi, _, _, err := lstatTranscript(f.Path); err == nil {
 			mod[f.Path] = fi.ModTime()
 		}
 	}
@@ -313,7 +313,7 @@ func whLaunch(dirName, prompt, jobKind string) string {
 	return "interactive or unknown"
 }
 
-func whCost(u *rawUsage, p burnPrice) whParts {
+func whCost(model string, u *rawUsage, p burnPrice) whParts {
 	cw5, cw1 := u.CacheCreation, int64(0)
 	if cc := u.CC; cc != nil && cc.E5m+cc.E1h > 0 {
 		cw5, cw1 = cc.E5m, cc.E1h
@@ -321,10 +321,11 @@ func whCost(u *rawUsage, p burnPrice) whParts {
 			cw5 += rest
 		}
 	}
+	inUSD, outUSD, cw5USD, cw1USD, crUSD := p.costParts(model, u.Input, u.Output, cw5, cw1, u.CacheRead)
 	return whParts{
-		Input: float64(u.Input) * p.Input / 1e6, Output: float64(u.Output) * p.Output / 1e6,
-		Write5m: float64(cw5) * p.CacheWrite5m / 1e6, Write1h: float64(cw1) * p.CacheWrite1h / 1e6,
-		Read: float64(u.CacheRead) * p.CacheRead / 1e6,
+		Input: inUSD, Output: outUSD,
+		Write5m: cw5USD, Write1h: cw1USD,
+		Read: crUSD,
 	}
 }
 
@@ -526,7 +527,7 @@ func (sc *whScan) whBlockClasses(name string, input json.RawMessage, cwd string)
 }
 
 func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
-	fh, err := openRegularTranscript(f.Path)
+	fh, err := openTranscriptFile(f.Path)
 	if err != nil {
 		return err
 	}
@@ -554,7 +555,7 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 	n := 0       // the line being read
 	var at int64 // the last time a record gave
 	toolNames := map[string]string{}
-	br := bufio.NewReaderSize(fh, 1<<20)
+	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
 	var long []byte
 	for {
 		line, rerr := br.ReadSlice('\n')
@@ -783,7 +784,7 @@ func (sc *whScan) assistant(l *rawLine, f usageFile, ses *whSession, line int, t
 	u := m.Usage
 	if size := u.Input + u.Output + u.CacheCreation + u.CacheRead; size >= call.size {
 		p, known := burnPriceKnown(prices, model)
-		call.size, call.model, call.parts, call.assumed = size, model, whCost(u, p), !known
+		call.size, call.model, call.parts, call.assumed = size, model, whCost(model, u, p), !known
 		call.ctx = u.Input + u.CacheRead + u.CacheCreation
 	}
 	for _, b := range blocks {
@@ -916,9 +917,9 @@ type whNotKnown struct {
 	Notes         []string       `json:"notes"`
 	LaunchByDir   string         `json:"launch_kind_basis"`
 	UnreadableCnt int            `json:"unreadable_count"`
-	// AssumedPrices are the models in the window with no known price, costed
-	// at the dearest.
-	AssumedPrices []string `json:"models_priced_by_assumption,omitempty"`
+	// UnpricedModels are the models in the window with no known price, left out
+	// of dollar totals (matching the server's priceBook).
+	UnpricedModels []string `json:"unpriced_models,omitempty"`
 }
 
 type whReport struct {
@@ -1208,9 +1209,9 @@ func (sc *whScan) report(top int) *whReport {
 		},
 	}
 	for m := range assumed {
-		r.NotKnown.AssumedPrices = append(r.NotKnown.AssumedPrices, m)
+		r.NotKnown.UnpricedModels = append(r.NotKnown.UnpricedModels, m)
 	}
-	sort.Strings(r.NotKnown.AssumedPrices)
+	sort.Strings(r.NotKnown.UnpricedModels)
 	return r
 }
 

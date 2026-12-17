@@ -58,6 +58,7 @@ import { Empty, PageHeader, Skeleton } from '@/components/ui/misc'
 import { MenuList, Picker, Popover, usePopover, type PickItem } from '@/components/ui/popover'
 import { toast, toastError } from '@/components/ui/toast'
 import { MarkdownEditor } from '@/components/issue/Description'
+import { HumanPromptNote } from '@/components/Provenance'
 import { Attachments } from '@/components/attachments/Attachments'
 import { PropButton } from '@/components/issue/pickers'
 import { ItemIcon, ItemTitle, Links } from '@/components/Links'
@@ -846,6 +847,7 @@ function NoteView({ note: n }: { note: DesignNote }) {
             onApprove={() => approve.mutate()}
             approving={approve.isPending}
           />
+          <HumanPromptNote prompt={n.human_prompt} />
           {(n.proposals?.length ?? 0) > 0 && <Proposals note={n} />}
           <MarkdownEditor
             value={n.body ?? ''}

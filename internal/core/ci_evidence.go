@@ -492,7 +492,31 @@ func (s *Service) keepTestRunsBatch(ctx context.Context, forgeID int64, repo str
 		ids[i] = id
 	}
 
-	if err := insertTestRunsBatch(ctx, tx, ids, j, batch); err != nil {
+	type testRunRow struct {
+		id   int64
+		test testevidence.Test
+	}
+	ordered := make([]testRunRow, len(batch))
+	for i, t := range batch {
+		ordered[i] = testRunRow{id: ids[i], test: t}
+	}
+	slices.SortFunc(ordered, func(a, b testRunRow) int {
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	sortedIDs := make([]int64, len(ordered))
+	sortedBatch := make([]testevidence.Test, len(ordered))
+	for i, r := range ordered {
+		sortedIDs[i] = r.id
+		sortedBatch[i] = r.test
+	}
+
+	if err := insertTestRunsBatch(ctx, tx, sortedIDs, j, sortedBatch); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -510,7 +534,7 @@ func insertTestRunsBatch(ctx context.Context, tx *sql.Tx, ids []int64, j evidenc
 		b.WriteString(`(?,?,?,?,?,?,?,?,?,?)`)
 		args = append(args, ids[i], j.task, j.sha, j.ref, j.event, j.tier, j.onDefault, t.Outcome, max(t.Ms, 0), j.at)
 	}
-	b.WriteString(` ON CONFLICT(test_id, task_id) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms`)
+	b.WriteString(` ON CONFLICT(test_id, task_id) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms WHERE ci_test_runs.outcome != excluded.outcome OR ci_test_runs.ms != excluded.ms`)
 	_, err := tx.ExecContext(ctx, b.String(), args...)
 	return err
 }
@@ -839,20 +863,33 @@ func suppressionFingerprint(sp testevidence.Suppression) string {
 // evidenceKeep; per package coverage and the suppression ledger stay.
 func (s *Service) pruneCIEvidence(ctx context.Context) {
 	cut := s.nowMS() - evidenceKeep.Milliseconds()
-	for _, q := range []string{
-		`DELETE FROM ci_test_runs WHERE at < ?`,
-		`DELETE FROM ci_job_packages WHERE at < ?`,
-		`UPDATE ci_coverage SET files = NULL WHERE files IS NOT NULL AND updated_at < ?`,
-	} {
-		if _, err := s.db.W.ExecContext(ctx, q, cut); err != nil {
-			s.log.WarnContext(ctx, "best-effort write failed", "err", err)
+	const batch = 500
+	runBatched := func(q string, args ...any) {
+		for ctx.Err() == nil {
+			res, err := s.db.W.ExecContext(ctx, q, args...)
+			if err != nil {
+				s.log.WarnContext(ctx, "best-effort write failed", "err", err)
+				return
+			}
+			n, _ := res.RowsAffected()
+			if n < batch {
+				return
+			}
 		}
+	}
+	for _, q := range []string{
+		`DELETE FROM ci_test_runs WHERE rowid IN (SELECT rowid FROM ci_test_runs WHERE at < ? LIMIT 500)`,
+		`DELETE FROM ci_job_packages WHERE rowid IN (SELECT rowid FROM ci_job_packages WHERE at < ? LIMIT 500)`,
+		`UPDATE ci_coverage SET files = NULL WHERE rowid IN (SELECT rowid FROM ci_coverage WHERE files IS NOT NULL AND updated_at < ? LIMIT 500)`,
+	} {
+		runBatched(q, cut)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM server_settings WHERE key LIKE ? AND NOT EXISTS
 		(SELECT 1 FROM babysits b WHERE b.ended_at IS NULL AND ? || b.id = server_settings.key)`, sharedTimeoutPrefix+"%", sharedTimeoutPrefix); err != nil {
 		s.log.WarnContext(ctx, "best-effort write failed", "err", err)
 	}
-	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM ci_tests WHERE NOT EXISTS (SELECT 1 FROM ci_test_runs r WHERE r.test_id = ci_tests.id)`); err != nil {
-		s.log.WarnContext(ctx, "best-effort write failed", "err", err)
-	}
+	runBatched(`DELETE FROM ci_tests WHERE id IN (SELECT id FROM ci_tests WHERE NOT EXISTS (SELECT 1 FROM ci_test_runs r WHERE r.test_id = ci_tests.id) LIMIT 500)`)
 }
