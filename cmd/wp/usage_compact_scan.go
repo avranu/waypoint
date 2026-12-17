@@ -3,13 +3,21 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -144,34 +152,48 @@ func cmpOwnTranscript(s string) bool {
 	return strings.Contains(s, ".jsonl") && strings.Contains(s, "/.claude/projects/")
 }
 
-// cmpTool classifies a tool call.
+// cmpTool classifies a tool call. Only tools whose inputs affect compaction
+// metrics are JSON-unmarshaled, avoiding wasted decoding on large Write/MCP payloads.
 func cmpTool(name string, input json.RawMessage) cmpEvent {
 	e := cmpEvent{kind: 't', inChars: len(input)}
-	var in struct {
-		Command  string `json:"command"`
-		FilePath string `json:"file_path"`
-		Pattern  string `json:"pattern"`
-		Path     string `json:"path"`
-		Subagent string `json:"subagent_type"`
-	}
-	_ = json.Unmarshal(input, &in)
 	switch name {
 	case "Agent", "Task":
+		var in struct {
+			Subagent string `json:"subagent_type"`
+		}
+		_ = json.Unmarshal(input, &in)
 		e.agent = true
 		e.adversarial = strings.Contains(strings.ToLower(in.Subagent), "adversarial")
 	case "Read":
+		var in struct {
+			FilePath string `json:"file_path"`
+		}
+		_ = json.Unmarshal(input, &in)
 		e.lookup, e.own = true, cmpOwnTranscript(in.FilePath)
 		if in.FilePath != "" {
 			e.paths = []string{filepath.Base(in.FilePath)}
 		}
 	case "Edit", "Write", "MultiEdit", "NotebookEdit":
+		var in struct {
+			FilePath string `json:"file_path"`
+		}
+		_ = json.Unmarshal(input, &in)
 		e.edit = true
 		if in.FilePath != "" {
 			e.paths = []string{filepath.Base(in.FilePath)}
 		}
 	case "Grep", "Glob":
+		var in struct {
+			Pattern string `json:"pattern"`
+			Path    string `json:"path"`
+		}
+		_ = json.Unmarshal(input, &in)
 		e.lookup, e.key = true, name+" "+in.Pattern+" "+in.Path
 	case "Bash":
+		var in struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal(input, &in)
 		raw := cmpCdRE.ReplaceAllString(strings.TrimSpace(in.Command), "")
 		cmd := strings.Join(strings.Fields(raw), " ")
 		e.edit = bashWrites(in.Command)
@@ -241,31 +263,223 @@ type cmpLine struct {
 	} `json:"compactMetadata"`
 }
 
-var markBoundary = []byte(`"compact_boundary"`)
+var (
+	markBoundary   = []byte(`"compact_boundary"`)
+	markToolResult = []byte(`"tool_result"`)
+)
 
-// readCompactFile reads a main transcript into its events.
-func readCompactFile(path string) ([]cmpEvent, error) {
-	fh, err := openTranscriptFile(path)
+// compactFileInfo is a discovered main transcript file ready for cache lookup
+// and direct sequential streaming without re-stating or walking subagents.
+type compactFileInfo struct {
+	Logical string
+	Real    string
+	Gz      bool
+	Size    int64
+	ModNano int64
+}
+
+// discoverMainTranscripts walks <root>/projects/* in parallel and returns only
+// main-session .jsonl / .jsonl.gz transcripts modified within since (plain wins
+// when both exist, symlinks ignored). Unlike discoverTranscripts, it never
+// traverses or opens subagent directories/files, which buildCompactReport discards.
+func discoverMainTranscripts(root string, since time.Duration) ([]compactFileInfo, error) {
+	projects := filepath.Join(root, "projects")
+	entries, err := os.ReadDir(projects)
+	if err != nil {
+		return nil, fmt.Errorf("no Claude Code transcripts at %s (use --dir if your config lives elsewhere)", projects)
+	}
+	var cut time.Time
+	if since > 0 {
+		cut = time.Now().Add(-since)
+	}
+	var dirs []string
+	for _, de := range entries {
+		if de.IsDir() {
+			dirs = append(dirs, filepath.Join(projects, de.Name()))
+		}
+	}
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+
+	workers := max(1, min(runtime.NumCPU(), 16))
+	if workers > len(dirs) {
+		workers = len(dirs)
+	}
+	ch := make(chan string, len(dirs))
+	for _, d := range dirs {
+		ch <- d
+	}
+	close(ch)
+
+	chunks := make([][]compactFileInfo, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			var local []compactFileInfo
+			for dir := range ch {
+				fents, rerr := os.ReadDir(dir)
+				if rerr != nil {
+					continue
+				}
+				type pair struct {
+					plain *compactFileInfo
+					gz    *compactFileInfo
+				}
+				byStem := map[string]*pair{}
+				for _, fe := range fents {
+					if fe.IsDir() || fe.Type()&os.ModeSymlink != 0 {
+						continue
+					}
+					stem, gz, ok := transcriptName(fe.Name())
+					if !ok {
+						continue
+					}
+					fi, ierr := fe.Info()
+					if ierr != nil || !fi.Mode().IsRegular() {
+						continue
+					}
+					realPath := filepath.Join(dir, fe.Name())
+					logicalPath := filepath.Join(dir, stem+transcriptExt)
+					info := &compactFileInfo{
+						Logical: logicalPath,
+						Real:    realPath,
+						Gz:      gz,
+						Size:    fi.Size(),
+						ModNano: fi.ModTime().UnixNano(),
+					}
+					p := byStem[stem]
+					if p == nil {
+						p = &pair{}
+						byStem[stem] = p
+					}
+					if gz {
+						p.gz = info
+					} else {
+						p.plain = info
+					}
+				}
+				for _, p := range byStem {
+					chosen := p.plain
+					if chosen == nil {
+						chosen = p.gz
+					}
+					if chosen == nil {
+						continue
+					}
+					if !cut.IsZero() && !time.Unix(0, chosen.ModNano).After(cut) {
+						continue
+					}
+					local = append(local, *chosen)
+				}
+			}
+			chunks[slot] = local
+		}(w)
+	}
+	wg.Wait()
+
+	total := 0
+	for _, c := range chunks {
+		total += len(c)
+	}
+	out := make([]compactFileInfo, 0, total)
+	for _, c := range chunks {
+		out = append(out, c...)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Logical < out[j].Logical })
+	return out, nil
+}
+
+// compactScanner holds reusable per-worker read buffers so scanning thousands
+// of transcripts avoids gigabytes of per-file bufio/gzip buffer allocations.
+type compactScanner struct {
+	br   *bufio.Reader
+	gzr  *gzip.Reader
+	long []byte
+}
+
+const compactReadBuf = 64 << 10
+
+func newCompactScanner() *compactScanner {
+	return &compactScanner{
+		br:   bufio.NewReaderSize(nil, compactReadBuf),
+		long: make([]byte, 0, compactReadBuf),
+	}
+}
+
+func (sc *compactScanner) readInfo(info compactFileInfo) ([]cmpEvent, error) {
+	f, err := openRegularTranscript(info.Real)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = fh.Close() }()
+	defer func() { _ = f.Close() }()
+	var r io.Reader = f
+	if info.Gz {
+		if sc.gzr == nil {
+			sc.gzr, err = gzip.NewReader(f)
+		} else {
+			err = sc.gzr.Reset(f)
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = sc.gzr.Close() }()
+		r = io.LimitReader(sc.gzr, transcriptMaxUnpacked+1)
+	}
+	return sc.readStream(r)
+}
+
+func (sc *compactScanner) readPath(path string) ([]cmpEvent, error) {
+	logical := logicalTranscript(path)
+	if f, err := openRegularTranscript(logical); err == nil {
+		defer func() { _ = f.Close() }()
+		return sc.readStream(f)
+	} else if !errors.Is(err, os.ErrNotExist) || !strings.HasSuffix(logical, transcriptExt) {
+		return nil, err
+	}
+	gp := logical + ".gz"
+	f, err := openRegularTranscript(gp)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if sc.gzr == nil {
+		sc.gzr, err = gzip.NewReader(f)
+	} else {
+		err = sc.gzr.Reset(f)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sc.gzr.Close() }()
+	return sc.readStream(io.LimitReader(sc.gzr, transcriptMaxUnpacked+1))
+}
+
+// readCompactFile reads a main transcript into its events.
+func readCompactFile(path string) ([]cmpEvent, error) {
+	return newCompactScanner().readPath(path)
+}
+
+func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
+	sc.br.Reset(r)
 	var ev []cmpEvent
 	calls := map[string]int{}
 	tools := map[string]int{}
 	texts := map[string]bool{}
 	byLine := map[string][]int{}
 	lastBoundary, pendingSummary := -1, 0
-	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
-	var long []byte
+	sc.long = sc.long[:0]
 	for {
-		line, err := br.ReadSlice('\n')
+		line, err := sc.br.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			long = append(long, line...)
+			sc.long = append(sc.long, line...)
 			continue
 		}
-		if len(long) > 0 {
-			line, long = append(long, line...), nil
+		if len(sc.long) > 0 {
+			sc.long = append(sc.long, line...)
+			line = sc.long
 		}
 		if len(line) > 0 && (bytes.Contains(line, markAssistant) || bytes.Contains(line, markUser) || bytes.Contains(line, markBoundary) || bytes.Contains(line, markAttachment)) {
 			var l cmpLine
@@ -327,6 +541,9 @@ func readCompactFile(path string) ([]cmpEvent, error) {
 						}
 					}
 				case l.Type == "user" && l.Message != nil:
+					if l.IsMeta && !l.IsCompactSummary && !bytes.Contains(l.Message.Content, markToolResult) {
+						break
+					}
 					text, results := cmpUserContent(l.Message.Content)
 					switch {
 					case l.IsCompactSummary:
@@ -338,7 +555,7 @@ func readCompactFile(path string) ([]cmpEvent, error) {
 					case len(results) > 0:
 						for _, r := range results {
 							if i, ok := tools[r.ToolUseID]; ok {
-								ev[i].failed, ev[i].resultChars = r.IsError, len(resultText(r.Content, 1<<24))
+								ev[i].failed, ev[i].resultChars = r.IsError, resultTextLen(r.Content, 1<<24)
 							}
 						}
 					case l.IsMeta || text == "" || strings.HasPrefix(text, "<local-command") || strings.HasPrefix(text, "<command-"):
@@ -375,6 +592,9 @@ func readCompactFile(path string) ([]cmpEvent, error) {
 				}
 			}
 		}
+		if len(sc.long) > 0 {
+			sc.long = sc.long[:0]
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -383,6 +603,111 @@ func readCompactFile(path string) ([]cmpEvent, error) {
 		}
 	}
 	return ev, nil
+}
+
+// resultTextLen returns len(resultText(raw, limit)) without allocating a
+// multi-megabyte string for JSON string tool results.
+func resultTextLen(raw json.RawMessage, limit int) int {
+	if len(raw) == 0 || limit <= 0 {
+		return 0
+	}
+	if raw[0] == '"' {
+		return jsonStringDecodedLen(raw, limit)
+	}
+	var blocks []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return 0
+	}
+	total := 0
+	for _, b := range blocks {
+		if total+len(b.Text) >= limit {
+			return limit
+		}
+		total += len(b.Text)
+	}
+	return total
+}
+
+func jsonStringDecodedLen(raw []byte, limit int) int {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return 0
+	}
+	body := raw[1 : len(raw)-1]
+	// Fast path: no escapes at all.
+	if bytes.IndexByte(body, '\\') < 0 {
+		if len(body) > limit {
+			return limit
+		}
+		return len(body)
+	}
+	n := 0
+	for i := 0; i < len(body); i++ {
+		if body[i] != '\\' {
+			n++
+			if n >= limit {
+				return limit
+			}
+			continue
+		}
+		i++
+		if i >= len(body) {
+			return 0
+		}
+		switch body[i] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			n++
+		case 'u':
+			if i+4 >= len(body) {
+				return 0
+			}
+			r1, ok := parseHex4(body[i+1 : i+5])
+			if !ok {
+				return 0
+			}
+			i += 4
+			r := rune(r1)
+			if utf16.IsSurrogate(r) && i+6 < len(body) && body[i+1] == '\\' && body[i+2] == 'u' {
+				if r2, ok2 := parseHex4(body[i+3 : i+7]); ok2 {
+					dec := utf16.DecodeRune(r, rune(r2))
+					if dec != utf8.RuneError {
+						r = dec
+						i += 6
+					}
+				}
+			}
+			rl := utf8.RuneLen(r)
+			if rl < 0 {
+				rl = utf8.RuneLen(utf8.RuneError)
+			}
+			n += rl
+		default:
+			return 0
+		}
+		if n >= limit {
+			return limit
+		}
+	}
+	return n
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	var v uint16
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 // cmpNames is the distinct file names in a prompt's text (its first 40,000

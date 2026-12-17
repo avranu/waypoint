@@ -72,7 +72,7 @@ func init() {
 	commands = []*command{
 		contextCmd,
 		runnerCmd,
-		nextCmd, batchCmd, startCmd, stageCmd, shipCmd, shotCmd, previewCmd, releaseCmd, declineCmd, claimsCmd, pauseCmd, resumeCmd, quotaGuardCmd, usageTranscriptCmd, queueCmd, agentsCmd, autopilotCmd, followupCmd,
+		nextCmd, batchCmd, startCmd, stageCmd, shipCmd, shotCmd, previewCmd, releaseCmd, declineCmd, claimsCmd, pauseCmd, resumeCmd, sessionCmd, quotaGuardCmd, usageTranscriptCmd, queueCmd, agentsCmd, autopilotCmd, followupCmd,
 		reportCmd, recordCmd,
 		specCmd, defineCmd, searchCmd, briefCmd, prepCmd, codeCmd, glossaryCmd, instructionCmd, designCmd, reviewCmd, safetyCmd, alignmentCmd, riskCmd, goalsCmd, traceCmd, graphCmd, unlinkCmd,
 		prCmd, tidyCmd, worktreeCmd, unshippedCmd, slotCmd, testsumCmd, testCmd, benchCmd, fanoutCmd, scoutCmd, ciCmd, codeqlCmd, auditCmd, escapesCmd, serverCmd, experimentCmd, objectiveCmd,

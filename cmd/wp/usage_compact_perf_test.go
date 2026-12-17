@@ -1,0 +1,285 @@
+package main
+
+import (
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeGzipFile(t testing.TB, path string, data []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	if _, err := gw.Write(data); err != nil {
+		_ = gw.Close()
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompactDiscoverSkipsSubagentsSymlinksAndPrefersPlain(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "projects", "-r")
+	subDir := filepath.Join(proj, "sess-plain", "subagents")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	s1 := &cmpTranscript{at: time.Now().Add(-2 * time.Hour)}
+	s1.prompt("work")
+	s1.call(1000, 0, "Read", map[string]any{"file_path": "/r/a.go"}, "plain", false)
+	s1.write(t, root, "sess-plain")
+	// Add a .jsonl.gz twin for sess-plain; plain .jsonl must win.
+	writeGzipFile(t, filepath.Join(proj, "sess-plain.jsonl.gz"), []byte("{}\n"))
+
+	// Gzip-only main transcript.
+	s2 := &cmpTranscript{at: time.Now().Add(-2 * time.Hour)}
+	s2.prompt("gz work")
+	s2.call(2000, 0, "Read", map[string]any{"file_path": "/r/b.go"}, "gz", false)
+	s2.compact(time.Minute, "auto", 80000, 5*time.Second, strings.Repeat("s", 3600))
+	s2.call(5000, 10000, "Read", map[string]any{"file_path": "/r/b.go"}, "gz", false)
+	writeGzipFile(t, filepath.Join(proj, "sess-gz.jsonl.gz"), []byte(strings.Join(s2.lines, "\n")+"\n"))
+
+	// Subagent file (must be completely skipped).
+	if err := os.WriteFile(filepath.Join(subDir, "agent-1.jsonl"), []byte(strings.Join(s2.lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked main transcript (must be ignored).
+	target := filepath.Join(root, "outside.jsonl")
+	if err := os.WriteFile(target, []byte(strings.Join(s2.lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(proj, "link.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	mains, err := discoverMainTranscripts(root, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mains) != 2 {
+		t.Fatalf("expected 2 main transcripts (plain + gz), got %d: %+v", len(mains), mains)
+	}
+	for _, m := range mains {
+		if strings.HasSuffix(m.Logical, "sess-plain.jsonl") && m.Gz {
+			t.Errorf("expected plain .jsonl to win over .jsonl.gz: %+v", m)
+		}
+		if strings.HasSuffix(m.Logical, "sess-gz.jsonl") && !m.Gz {
+			t.Errorf("expected sess-gz to be gz: %+v", m)
+		}
+	}
+
+	rep, err := buildCompactReport(root, 24*time.Hour, burnFallbackPrices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Transcripts != 2 || rep.Sessions != 2 || rep.Compacted != 1 || rep.Compactions[0].N != 1 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+}
+
+func TestCompactCacheHitInvalidationAndPriceSig(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(t.TempDir(), "compact-cache.gob")
+
+	s := &cmpTranscript{at: time.Now().Add(-2 * time.Hour)}
+	s.prompt("start")
+	s.call(20000, 0, "Read", map[string]any{"file_path": "/r/a.go"}, strings.Repeat("a", 3600), false)
+	s.compact(time.Minute, "manual", 90000, 10*time.Second, strings.Repeat("s", 3600))
+	s.call(10000, 20000, "Read", map[string]any{"file_path": "/r/a.go"}, strings.Repeat("a", 3600), false)
+	s.write(t, root, "one")
+
+	cold, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warm, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coldJSON, _ := json.Marshal(cold)
+	warmJSON, _ := json.Marshal(warm)
+	if string(coldJSON) != string(warmJSON) {
+		t.Fatalf("warm cached report differed from cold:\ncold=%s\nwarm=%s", coldJSON, warmJSON)
+	}
+
+	// Appending a second compaction to "one.jsonl" must invalidate the cached entry.
+	s.compact(time.Minute, "auto", 70000, 5*time.Second, strings.Repeat("s", 3600))
+	s.write(t, root, "one")
+	// Bump mtime explicitly so coarse filesystem mtimes always differ.
+	p := filepath.Join(root, "projects", "-r", "one.jsonl")
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(p, future, future)
+
+	updated, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Compactions[0].N != 1 || updated.Compactions[1].N != 1 {
+		t.Fatalf("expected updated cache after file edit (1 auto, 1 manual), got %+v", updated.Compactions)
+	}
+
+	// Changing price table must invalidate cache and recompute USD.
+	doubled := make([]burnPrice, len(burnFallbackPrices))
+	copy(doubled, burnFallbackPrices)
+	for i := range doubled {
+		doubled[i].Input *= 2
+		doubled[i].Output *= 2
+		doubled[i].CacheWrite5m *= 2
+		doubled[i].CacheWrite1h *= 2
+		doubled[i].CacheRead *= 2
+	}
+	repriced, err := buildCompactReportWithCache(root, 24*time.Hour, doubled, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repriced.Compactions[1].ReadUSD <= updated.Compactions[1].ReadUSD*1.9 {
+		t.Errorf("expected doubled prices after price-table change: old=%v new=%v", updated.Compactions[1].ReadUSD, repriced.Compactions[1].ReadUSD)
+	}
+}
+
+func TestCompactResultTextLenMatchesResultText(t *testing.T) {
+	cases := []string{
+		`"simple ascii text"`,
+		`"line1\nline2\t\"quoted\"\\slash"`,
+		`"unicode \u00e9 and emoji \uD83D\uDE00 end"`,
+		`[{"type":"text","text":"hello "},{"type":"text","text":"world"}]`,
+		`""`,
+		`123`,
+		`"unterminated`,
+	}
+	for _, tc := range cases {
+		raw := json.RawMessage(tc)
+		want := len(resultText(raw, 1<<24))
+		got := resultTextLen(raw, 1<<24)
+		if got != want {
+			t.Errorf("resultTextLen(%s) = %d, want %d", tc, got, want)
+		}
+	}
+	// Limit cap check.
+	big := json.RawMessage(`"` + strings.Repeat("x", 500) + `"`)
+	if got := resultTextLen(big, 128); got != 128 {
+		t.Errorf("capped resultTextLen = %d, want 128", got)
+	}
+}
+
+func buildSyntheticCompactCorpus(tb testing.TB, projects, sessionsPerProj, subagentsPerSession int) string {
+	tb.Helper()
+	root := tb.TempDir()
+	base := time.Now().Add(-3 * time.Hour)
+	payload := strings.Repeat("func example() { return 42 }\n", 80) // ~2.3KB tool result
+	for p := range projects {
+		projDir := filepath.Join(root, "projects", fmt.Sprintf("-proj-%03d", p))
+		if err := os.MkdirAll(projDir, 0o750); err != nil {
+			tb.Fatal(err)
+		}
+		for i := range sessionsPerProj {
+			s := &cmpTranscript{at: base}
+			s.prompt("implement feature")
+			for c := range 8 {
+				s.call(1000, 30000, "Read", map[string]any{"file_path": fmt.Sprintf("/r/f%d.go", c%4)}, payload, false)
+			}
+			if i%2 == 0 {
+				s.compact(time.Minute, "manual", 95000, 8*time.Second, strings.Repeat("s", 3600))
+				s.call(15000, 20000, "Read", map[string]any{"file_path": "/r/f0.go"}, payload, false)
+				s.call(500, 35000, "Edit", map[string]any{"file_path": "/r/f0.go"}, "ok", false)
+			}
+			raw := []byte(strings.Join(s.lines, "\n") + "\n")
+			name := fmt.Sprintf("sess-%03d", i)
+			if i%3 == 0 {
+				writeGzipFile(tb, filepath.Join(projDir, name+".jsonl.gz"), raw)
+			} else {
+				if err := os.WriteFile(filepath.Join(projDir, name+".jsonl"), raw, 0o600); err != nil {
+					tb.Fatal(err)
+				}
+			}
+			if subagentsPerSession > 0 {
+				subDir := filepath.Join(projDir, name, "subagents")
+				if err := os.MkdirAll(subDir, 0o750); err != nil {
+					tb.Fatal(err)
+				}
+				for sa := range subagentsPerSession {
+					if err := os.WriteFile(filepath.Join(subDir, fmt.Sprintf("agent-%d.jsonl", sa)), raw, 0o600); err != nil {
+						tb.Fatal(err)
+					}
+				}
+			}
+		}
+	}
+	return root
+}
+
+// TestCompactReportThroughputAndCacheSpeedup verifies that scanning a realistic
+// multi-project corpus (plain + gzipped main transcripts + ignored subagents)
+// finishes well under a few seconds cold and sub-second warm from cache.
+func TestCompactReportThroughputAndCacheSpeedup(t *testing.T) {
+	root := buildSyntheticCompactCorpus(t, 20, 10, 2) // 200 mains + 400 subagents
+	cachePath := filepath.Join(t.TempDir(), "compact-cache.gob")
+
+	t0 := time.Now()
+	cold, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, cachePath)
+	coldDur := time.Since(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cold.Transcripts != 200 || cold.Sessions != 200 || cold.Compacted != 100 {
+		t.Fatalf("unexpected cold totals: %+v", cold)
+	}
+	if coldDur > 10*time.Second {
+		t.Errorf("cold scan of 200 transcripts + 400 subagents took %v (want < 10s)", coldDur)
+	}
+
+	t1 := time.Now()
+	warm, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, cachePath)
+	warmDur := time.Since(t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warm.Transcripts != cold.Transcripts || warm.Sessions != cold.Sessions || warm.Compacted != cold.Compacted {
+		t.Fatalf("warm totals mismatch: warm=%+v cold=%+v", warm, cold)
+	}
+	if warmDur > 2*time.Second {
+		t.Errorf("warm cached scan of 200 transcripts took %v (want < 2s)", warmDur)
+	}
+	t.Logf("compact report timing (200 mains + 400 subagents): cold=%v warm=%v", coldDur, warmDur)
+}
+
+func BenchmarkBuildCompactReportCold(b *testing.B) {
+	root := buildSyntheticCompactCorpus(b, 10, 10, 2) // 100 mains + 200 subagents
+	b.ResetTimer()
+	for range b.N {
+		if _, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, ""); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkBuildCompactReportWarmCache(b *testing.B) {
+	root := buildSyntheticCompactCorpus(b, 10, 10, 2) // 100 mains + 200 subagents
+	cachePath := filepath.Join(b.TempDir(), "compact-cache.gob")
+	if _, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, cachePath); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for range b.N {
+		if _, err := buildCompactReportWithCache(root, 24*time.Hour, burnFallbackPrices, cachePath); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

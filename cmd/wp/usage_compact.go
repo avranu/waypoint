@@ -13,7 +13,7 @@ import (
 )
 
 var usageCompactCmd = &command{
-	name: "compact", args: "[--since 14d] [--dir CLAUDE_CONFIG_DIR]",
+	name: "compact", args: "[--since 14d] [--dir CLAUDE_CONFIG_DIR] [--no-cache]",
 	summary: "what compactions cost, what agents did after them, what one could carry over",
 	about: `Reads every main-session Claude Code transcript on this machine (subagents
 left out) and prints, for automatic compactions and manual ones (/compact,
@@ -867,6 +867,7 @@ func cmdUsageCompact(c *cli, args []string) error {
 	fs := c.flags()
 	since := fs.String("since", "", "sessions active within `DURATION` (default 14d)")
 	dir := fs.String("dir", "", "Claude Code config `DIR` (default CLAUDE_CONFIG_DIR, ~/.claude)")
+	noCache := fs.Bool("no-cache", false, "ignore and do not update the local per-transcript summary cache")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -881,7 +882,12 @@ func cmdUsageCompact(c *cli, args []string) error {
 	if d == 0 {
 		d = defaultCompactSince
 	}
-	rep, err := buildCompactReport(claudeDir(*dir), d, c.loadBurnPrices(false))
+	root := claudeDir(*dir)
+	cachePath := ""
+	if !*noCache {
+		cachePath = compactCachePath(root)
+	}
+	rep, err := buildCompactReportWithCache(root, d, c.loadBurnPrices(false), cachePath)
 	if err != nil {
 		return err
 	}
@@ -890,44 +896,76 @@ func cmdUsageCompact(c *cli, args []string) error {
 }
 
 func buildCompactReport(claudeRoot string, since time.Duration, prices []burnPrice) (*cmpReport, error) {
-	files, err := discoverTranscripts(claudeRoot, since, nil)
+	return buildCompactReportWithCache(claudeRoot, since, prices, "")
+}
+
+func buildCompactReportWithCache(claudeRoot string, since time.Duration, prices []burnPrice, cachePath string) (*cmpReport, error) {
+	mains, err := discoverMainTranscripts(claudeRoot, since)
 	if err != nil {
 		return nil, err
 	}
-	var mains []usageFile
-	for _, f := range files {
-		if f.Main {
-			mains = append(mains, f)
-		}
-	}
-	sessions := make([][]cmpEvent, len(mains))
-	failed := make([]bool, len(mains))
-	next := make(chan int)
-	var wg sync.WaitGroup
-	for range max(1, min(runtime.NumCPU(), 8)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range next {
-				var err error
-				sessions[i], err = readCompactFile(mains[i].Path)
-				failed[i] = err != nil
-			}
-		}()
-	}
-	for i := range mains {
-		next <- i
-	}
-	close(next)
-	wg.Wait()
-	a := newCmpAcc(prices)
-	a.rep.Days, a.rep.Transcripts = since.Hours()/24, len(mains)
-	for i, ev := range sessions {
-		if failed[i] {
-			a.rep.Unreadable++
+	priceSig := burnPricesSig(prices)
+	cache := loadCompactCache(cachePath, priceSig)
+
+	summaries := make([]cmpFileSummary, len(mains))
+	var misses []int
+	for i, m := range mains {
+		if ent, ok := cache.Entries[m.Logical]; ok && ent.Real == m.Real && ent.Size == m.Size && ent.ModNano == m.ModNano {
+			summaries[i] = ent.Summary
 			continue
 		}
-		a.session(ev)
+		misses = append(misses, i)
+	}
+
+	if len(misses) > 0 {
+		workers := max(1, min(runtime.NumCPU(), 16))
+		if workers > len(misses) {
+			workers = len(misses)
+		}
+		next := make(chan int, len(misses))
+		for _, idx := range misses {
+			next <- idx
+		}
+		close(next)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sc := newCompactScanner()
+				for idx := range next {
+					ev, rerr := sc.readInfo(mains[idx])
+					if rerr != nil {
+						summaries[idx] = cmpFileSummary{Unreadable: true}
+						continue
+					}
+					summaries[idx] = summarizeCompactEvents(ev, prices)
+				}
+			}()
+		}
+		wg.Wait()
+		if cachePath != "" {
+			for _, idx := range misses {
+				m := mains[idx]
+				// Do not cache transient unreadable errors so retries re-check them.
+				if summaries[idx].Unreadable {
+					continue
+				}
+				cache.Entries[m.Logical] = compactCacheEntry{
+					Real:    m.Real,
+					Size:    m.Size,
+					ModNano: m.ModNano,
+					Summary: summaries[idx],
+				}
+			}
+			saveCompactCache(cachePath, cache)
+		}
+	}
+
+	a := newCmpAcc(prices)
+	a.rep.Days, a.rep.Transcripts = since.Hours()/24, len(mains)
+	for i := range summaries {
+		a.mergeSummary(&summaries[i])
 	}
 	return a.report(), nil
 }

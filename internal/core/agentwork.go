@@ -1485,6 +1485,7 @@ func (s *Service) expireRuns(ctx context.Context) error {
 	if err := s.stopLongAgentTimers(ctx); err != nil {
 		return err
 	}
+	s.captureLapsedHandoffs(ctx, now)
 	_, err := s.db.W.ExecContext(ctx, `UPDATE agent_runs SET outcome = 'expired', end_inferred = 1, ended_at = min(?, coalesce(
 			(SELECT i.claimed_until FROM issues i WHERE i.id = agent_runs.issue_id AND i.claimed_by = agent_runs.agent),
 			started_at + ?))
@@ -1541,6 +1542,9 @@ func (s *Service) AgentPause(ctx context.Context, actor *Actor, ref, agent strin
 			s.recordRunChanges(ctx, t, actor, i.ID, id)
 			t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "claim", New: id})
 			t.emit(&Event{Kind: EvTimer, UserID: actor.ID()})
+		}
+		if _, err := s.persistHandoffStateTx(ctx, t, actor, i, id, actor.Session, HandoffTriggerPause, nil, SessionHandoffMaxChars); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -1607,6 +1611,7 @@ func (s *Service) AgentResume(ctx context.Context, actor *Actor, ref, agent stri
 			return "", err
 		}
 	}
+	var handoff *SessionHandoffState
 	err = s.write(ctx, actor, func(t *tx) error {
 		opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,?
 			WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
@@ -1636,11 +1641,22 @@ func (s *Service) AgentResume(ctx context.Context, actor *Actor, ref, agent stri
 		if _, err := t.ExecContext(ctx, `UPDATE time_entries SET paused = 0 WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1`, actor.ID(), id, i.ID); err != nil {
 			return err
 		}
+		cur, err := s.issueByID(ctx, t, i.ID, false)
+		if err != nil {
+			return err
+		}
+		handoff, err = s.persistHandoffStateTx(ctx, t, actor, cur, id, actor.Session, HandoffTriggerResume, nil, SessionHandoffMaxChars)
+		if err != nil {
+			return err
+		}
 		t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "claim", New: id})
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	if handoff != nil && handoff.CompactText != "" {
+		return i.Key + " resumed.\n\n" + handoff.CompactText, nil
 	}
 	return i.Key + " resumed.", nil
 }
