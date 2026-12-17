@@ -129,7 +129,7 @@ func (s *Service) settleStop(ctx context.Context, t *tx, x *AgentSession, ev *Ho
 	}
 	switch {
 	case delivered:
-		return set(`state = 'working', wait_reason = '', pending = '', finished_at = NULL`)
+		return set(`state = 'working', wait_reason = '', pending = '', finished_at = NULL, active_human_prompt_id = NULL, delegation_human_prompt_id = NULL`)
 	case ev.Pending == nil:
 		return set(`pending = '?', finished_at = NULL`)
 	}

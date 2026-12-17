@@ -2026,9 +2026,6 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 		}
 		if ev.Source == "clear" {
-			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = NULL, delegation_human_prompt_id = NULL WHERE id = ?`, x.ID); err != nil {
-				return err
-			}
 			if err := s.carryOverClear(ctx, t, x, at, false); err != nil {
 				return err
 			}
@@ -2037,6 +2034,9 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			return err
 		}
 		if ev.Source != "compact" {
+			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = NULL, delegation_human_prompt_id = NULL WHERE id = ?`, x.ID); err != nil {
+				return err
+			}
 			if err := s.noteStrandedHere(ctx, t, actor, x, ev); err != nil {
 				s.log.WarnContext(ctx, "stranded work here", "session", x.ID, "err", err)
 			}

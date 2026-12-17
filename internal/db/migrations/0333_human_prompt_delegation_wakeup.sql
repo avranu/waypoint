@@ -11,35 +11,74 @@ ALTER TABLE agent_sessions ADD COLUMN delegation_human_prompt_id INTEGER REFEREN
 UPDATE agent_sessions
 SET active_human_prompt_id = NULL
 WHERE active_human_prompt_id IN (
-    SELECT id FROM session_human_prompts WHERE body LIKE 'Delegated task node:delegated-task:%'
+    SELECT id FROM session_human_prompts
+    WHERE body LIKE 'Delegated task node:delegated-task:%'
+       OR (body LIKE '<user_request>%' AND ltrim(substr(body, 15), char(9, 10, 13, 32)) LIKE 'Delegated task node:delegated-task:%')
+       OR body LIKE 'Delegated task % in child thread % [completed]%'
+       OR body LIKE 'Delegated task % in child thread % [failed]%'
+       OR body LIKE 'Delegated task % in child thread % [cancelled]%'
 );
+
+-- Backfill delegation_human_prompt_id for in-flight live sessions so a Stop
+-- followed by a delegated-task wakeup immediately after upgrade preserves the
+-- active verified human prompt.
+UPDATE agent_sessions
+SET delegation_human_prompt_id = active_human_prompt_id
+WHERE active_human_prompt_id IS NOT NULL
+  AND state NOT IN ('idle', 'ended')
+  AND ended_at IS NULL;
 
 UPDATE issues
 SET human_prompt_id = NULL
 WHERE human_prompt_id IN (
-    SELECT id FROM session_human_prompts WHERE body LIKE 'Delegated task node:delegated-task:%'
+    SELECT id FROM session_human_prompts
+    WHERE body LIKE 'Delegated task node:delegated-task:%'
+       OR (body LIKE '<user_request>%' AND ltrim(substr(body, 15), char(9, 10, 13, 32)) LIKE 'Delegated task node:delegated-task:%')
+       OR body LIKE 'Delegated task % in child thread % [completed]%'
+       OR body LIKE 'Delegated task % in child thread % [failed]%'
+       OR body LIKE 'Delegated task % in child thread % [cancelled]%'
 );
 
 UPDATE comments
 SET human_prompt_id = NULL
 WHERE human_prompt_id IN (
-    SELECT id FROM session_human_prompts WHERE body LIKE 'Delegated task node:delegated-task:%'
+    SELECT id FROM session_human_prompts
+    WHERE body LIKE 'Delegated task node:delegated-task:%'
+       OR (body LIKE '<user_request>%' AND ltrim(substr(body, 15), char(9, 10, 13, 32)) LIKE 'Delegated task node:delegated-task:%')
+       OR body LIKE 'Delegated task % in child thread % [completed]%'
+       OR body LIKE 'Delegated task % in child thread % [failed]%'
+       OR body LIKE 'Delegated task % in child thread % [cancelled]%'
 );
 
 UPDATE design_notes
 SET human_prompt_id = NULL
 WHERE human_prompt_id IN (
-    SELECT id FROM session_human_prompts WHERE body LIKE 'Delegated task node:delegated-task:%'
+    SELECT id FROM session_human_prompts
+    WHERE body LIKE 'Delegated task node:delegated-task:%'
+       OR (body LIKE '<user_request>%' AND ltrim(substr(body, 15), char(9, 10, 13, 32)) LIKE 'Delegated task node:delegated-task:%')
+       OR body LIKE 'Delegated task % in child thread % [completed]%'
+       OR body LIKE 'Delegated task % in child thread % [failed]%'
+       OR body LIKE 'Delegated task % in child thread % [cancelled]%'
 );
 
 UPDATE design_revisions
 SET human_prompt_id = NULL
 WHERE human_prompt_id IN (
-    SELECT id FROM session_human_prompts WHERE body LIKE 'Delegated task node:delegated-task:%'
+    SELECT id FROM session_human_prompts
+    WHERE body LIKE 'Delegated task node:delegated-task:%'
+       OR (body LIKE '<user_request>%' AND ltrim(substr(body, 15), char(9, 10, 13, 32)) LIKE 'Delegated task node:delegated-task:%')
+       OR body LIKE 'Delegated task % in child thread % [completed]%'
+       OR body LIKE 'Delegated task % in child thread % [failed]%'
+       OR body LIKE 'Delegated task % in child thread % [cancelled]%'
 );
 
 UPDATE pages
 SET human_prompt_id = NULL
 WHERE human_prompt_id IN (
-    SELECT id FROM session_human_prompts WHERE body LIKE 'Delegated task node:delegated-task:%'
+    SELECT id FROM session_human_prompts
+    WHERE body LIKE 'Delegated task node:delegated-task:%'
+       OR (body LIKE '<user_request>%' AND ltrim(substr(body, 15), char(9, 10, 13, 32)) LIKE 'Delegated task node:delegated-task:%')
+       OR body LIKE 'Delegated task % in child thread % [completed]%'
+       OR body LIKE 'Delegated task % in child thread % [failed]%'
+       OR body LIKE 'Delegated task % in child thread % [cancelled]%'
 );

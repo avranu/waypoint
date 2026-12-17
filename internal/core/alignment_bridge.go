@@ -693,7 +693,7 @@ func (g *alignmentGrounder) LoadGrounding(ctx context.Context, sessionID int64, 
 			}
 			promptText, nonHuman := parsePromptEventData(detail, data)
 			promptText = strings.TrimSpace(promptText)
-			if nonHuman || promptText == "" || isHarnessPrompt(pasteText(promptText)) || IsDelegatedPrompt(promptText) || IsNonHumanPrompt(promptText) {
+			if nonHuman || promptText == "" || isHarnessPrompt(pasteText(promptText)) || IsDelegatedPrompt(promptText) {
 				continue
 			}
 			out.RecentUserPrompts = append(out.RecentUserPrompts, promptText)

@@ -1360,20 +1360,39 @@ func TestT3DelegatedTaskWakeupPreservesHumanPromptAndFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Alignment grounding must include humanP1 and exclude both delegated-task wakeups.
-	g := &alignmentGrounder{s: e.s}
-	gc, err := g.LoadGrounding(e.ctx, res.Session, &iss.ID)
-	if err != nil {
-		t.Fatalf("LoadGrounding: %v", err)
-	}
-	if !slices.Contains(gc.RecentUserPrompts, humanP1) {
-		t.Fatalf("RecentUserPrompts missing humanP1: %v", gc.RecentUserPrompts)
-	}
-	for _, pr := range gc.RecentUserPrompts {
-		if strings.Contains(pr, "Delegated task") {
-			t.Fatalf("RecentUserPrompts leaked delegated-task wakeup: %q", pr)
+	// Alignment grounding must include humanP1 and genuine human prompts that
+	// happen to start with "Waypoint autopilot", while excluding both
+	// delegated-task wakeups.
+	t.Run("alignment_grounding", func(t *testing.T) {
+		const autopilotMention = "Waypoint autopilot should not retry on 429, fix it"
+		resAlign, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+			{Machine: "box", SessionID: "adr172-align", CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+			{Machine: "box", SessionID: "adr172-align", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: humanP1},
+			{Machine: "box", SessionID: "adr172-align", CLI: "antigravity", Event: "Stop", LastMessage: "Waiting"},
+			{Machine: "box", SessionID: "adr172-align", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup1},
+			{Machine: "box", SessionID: "adr172-align", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup2},
+			{Machine: "box", SessionID: "adr172-align", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: autopilotMention},
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		g := &alignmentGrounder{s: e.s}
+		gc, err := g.LoadGrounding(e.ctx, resAlign.Session, &iss.ID)
+		if err != nil {
+			t.Fatalf("LoadGrounding: %v", err)
+		}
+		if !slices.Contains(gc.RecentUserPrompts, humanP1) {
+			t.Fatalf("RecentUserPrompts missing humanP1: %v", gc.RecentUserPrompts)
+		}
+		if !slices.Contains(gc.RecentUserPrompts, autopilotMention) {
+			t.Fatalf("RecentUserPrompts dropped genuine human prompt starting with Waypoint autopilot: %v", gc.RecentUserPrompts)
+		}
+		for _, pr := range gc.RecentUserPrompts {
+			if strings.Contains(pr, "Delegated task") {
+				t.Fatalf("RecentUserPrompts leaked delegated-task wakeup: %q", pr)
+			}
+		}
+	})
 
 	// Delegated session ([T3 Code: the agent in T3 thread ...]) woken by delegated-task wakeup:
 	// nonHumanTurn must still walk past the wakeup and return true.
@@ -1549,6 +1568,135 @@ func TestT3DelegatedTaskWakeupPreservesHumanPromptAndFailsClosed(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "intervening_post_stop_idle_prompt_then_task_notification",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Notification", NotificationType: "idle_prompt"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: "<task-notification><status>completed</status></task-notification>"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Handled notification"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_waking_request_decision_at_stop",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				reqActor := *agent
+				reqActor.Session = sid
+				req, _, err := e.s.CreateRequest(e.ctx, &reqActor, RequestInput{Kind: RequestAction, Title: "Approve deploy"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.s.DecideRequest(e.ctx, e.admin, req.Ref, RequestDecision{Decision: "done", Note: "approved"}); err != nil {
+					t.Fatal(err)
+				}
+				stopRes, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Waiting for decision"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(stopRes.Deliver) == 0 {
+					t.Fatal("expected waking request decision delivered at Stop")
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Acted on decision"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "implicit_24h_session_expiry",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done for today"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_session_start_resume",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done before resume"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "resume"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Idle after resume"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	// 2b. Restore across non-idle non-ended states when active_human_prompt_id is NULL:
+	// - Stop -> Notification(idle_prompt) (state='waiting') -> wakeup
+	// - Stop with ev.Pending (running background shell -> state='working') -> wakeup
+	// - Stop -> SessionStart(Source: "compact") (state='working') -> wakeup
+	restoreCases := []struct {
+		name      string
+		intervene func(t *testing.T, cliID string)
+	}{
+		{
+			name: "stop_then_idle_prompt_notification",
+			intervene: func(t *testing.T, cliID string) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Waiting for delegated child"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Notification", NotificationType: "idle_prompt"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "stop_with_pending_background_shell",
+			intervene: func(t *testing.T, cliID string) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{
+						Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop",
+						LastMessage: "Waiting for background shell and delegated child",
+						Pending:     &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running", Description: "go test"}}},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "stop_then_compact",
+			intervene: func(t *testing.T, cliID string) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Waiting before compact"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "compact"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range restoreCases {
+		t.Run("restore_"+tc.name, func(t *testing.T) {
+			cliID := "rest-" + tc.name
+			inA := startFreshWithP1(t, cliID)
+			tc.intervene(t, cliID)
+			if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+				{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got := e.issue(inA, IssueInput{Project: p.Key, Title: "Restored " + tc.name})
+			if got.HumanPrompt == nil || got.HumanPrompt.Text != humanP1 {
+				t.Fatalf("%s: delegated-task wakeup did not restore P1: got %+v", tc.name, got.HumanPrompt)
+			}
+		})
 	}
 
 	for _, tc := range failClosedCases {

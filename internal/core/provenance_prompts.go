@@ -259,12 +259,20 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 	}
 	// Transient background-task notifications (<task-notification>) preserve
 	// the active human prompt ONLY while the human's turn is still open; if
-	// the turn already stopped (idle/ended), fail closed and clear.
+	// the turn already stopped (idle/ended or active_human_prompt_id cleared),
+	// fail closed and clear.
 	if isTransientBackgroundNotification(ev.Prompt) {
-		if x != nil && x.stored != SessionIdle && x.stored != SessionEnded {
-			return nil
+		if x == nil || x.State == SessionEnded || x.stored == SessionIdle || x.stored == SessionEnded || x.EndedAt != nil {
+			return clearActive("post_stop_task_notification")
 		}
-		return clearActive("post_stop_task_notification")
+		var activeID sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT active_human_prompt_id FROM agent_sessions WHERE id = ?`, x.ID).Scan(&activeID); err != nil {
+			return err
+		}
+		if !activeID.Valid {
+			return clearActive("post_stop_task_notification")
+		}
+		return nil
 	}
 	if strings.EqualFold(pTrim, "/exit") || ev.typed == TypedExit {
 		return clearActive("exit_command")
@@ -277,7 +285,7 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 		if actor == nil || actor.User == nil || actor.User.ID == 0 ||
 			actor.TokenAgent != "" || actor.Restricted() || actor.RunnerJob != 0 ||
 			actor.MCP || actor.Automation != nil || actor.Prestart ||
-			x == nil || x.Kind == SessionTask || x.stored == SessionEnded ||
+			x == nil || x.Kind == SessionTask || x.State == SessionEnded || x.stored == SessionEnded || x.EndedAt != nil ||
 			ev.PromptWithheld || ev.typed != "" ||
 			(posted.Valid && at-posted.Int64 <= postedEcho.Milliseconds()) ||
 			ev.Task != "" || ev.SpawnedBy != "" || ev.AgentID != "" ||
@@ -317,10 +325,7 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 			}
 			return true, nil
 		}
-		if x.stored != SessionIdle {
-			if !activeID.Valid {
-				return nil
-			}
+		if activeID.Valid {
 			ok, err := verifyPrompt(activeID.Int64)
 			if err != nil {
 				return err
