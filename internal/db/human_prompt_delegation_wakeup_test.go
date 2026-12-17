@@ -19,7 +19,7 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 	)
 
 	for _, q := range []string{
-		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'jess', 'jess@example.com', 0, 0)`,
+		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'robin', 'robin@example.com', 0, 0)`,
 		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'WP', 'Waypoint', 0, 0)`,
 		`INSERT INTO statuses(id, project_id, name, category) VALUES (1, 1, 'To Do', 'todo')`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, state, started_at, last_seen_at, ended_at) VALUES
