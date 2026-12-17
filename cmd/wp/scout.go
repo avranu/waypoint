@@ -875,24 +875,6 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	return resp, nil
 }
 
-func scoutPriceKnown(prices []burnPrice, model string) (burnPrice, bool) {
-	best, n := -1, 0
-	for i, p := range prices {
-		if strings.HasPrefix(model, p.Model) && len(p.Model) > n {
-			best, n = i, len(p.Model)
-		}
-	}
-	if best >= 0 {
-		return prices[best], true
-	}
-	// Do not let DeepSeek model names (e.g. deepseek-v4.1-flash) fall through
-	// to burnFallbackFamily's Gemini "flash" row.
-	if strings.Contains(strings.ToLower(model), "deepseek") {
-		return burnPrice{}, false
-	}
-	return burnPriceKnown(prices, model)
-}
-
 func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) scout.TokenUsage {
 	u := scout.TokenUsage{
 		Input:     tokens.Input,
@@ -912,7 +894,7 @@ func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) sco
 			u.Unmeasured = true
 			return u
 		}
-		p, known := scoutPriceKnown(prices, model)
+		p, known := burnPriceKnown(prices, model)
 		if !known {
 			u.Unpriced = true
 			return u

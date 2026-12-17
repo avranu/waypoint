@@ -1884,7 +1884,8 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() { s.maybeAutoMerge(bg, pr.ID) })
 	case personal(pr, rd.Reasons) != "":
-		if (verifyWaiting || verifyRetryLater) && onlyAuditPersonal(pr, rd.Reasons) {
+		verifyOutage := verifySt.outageAsk && onlyAuditPersonal(pr, rd.Reasons)
+		if (verifyWaiting || verifyRetryLater && !verifyOutage) && onlyAuditPersonal(pr, rd.Reasons) {
 			wait := "verifying follow-up audit failed; retrying after cooldown"
 			if verifySt.retryNote != "" {
 				wait = verifySt.retryNote
@@ -1897,7 +1898,13 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		}
 		why := personal(pr, rd.Reasons)
 		s.setState(ctx, b, pr, BabysitNeedsPerson, why)
-		s.babysitTell(ctx, b, pr, "blocked@"+pr.HeadSHA+":"+why, fmt.Sprintf("%s#%d: every review comment is dealt with and checks passed, but it can't merge: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
+		key := "blocked@" + pr.HeadSHA + ":" + why
+		if verifyOutage {
+			// why names the last try and the next, which change with each
+			// retry of one outage: it is told once.
+			key = "blocked@" + pr.HeadSHA + ":verifying audit outage"
+		}
+		s.babysitTell(ctx, b, pr, key, fmt.Sprintf("%s#%d: every review comment is dealt with and checks passed, but it can't merge: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
 	case pr.ArmedAt != nil && mergeWaitIn(rd.Reasons) != "":
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, mergeWaitIn(rd.Reasons))
