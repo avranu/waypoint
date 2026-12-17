@@ -7,7 +7,7 @@ import (
 
 func TestRequestReviewsMigration(t *testing.T) {
 	ctx := context.Background()
-	const name = "0328_request_reviews.sql"
+	const name = "0336_request_reviews.sql"
 	w, body := migrateBefore(ctx, t, name)
 	for _, q := range []string{
 		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'robin', 'r@example.com', 0, 0)`,
