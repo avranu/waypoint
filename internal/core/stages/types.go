@@ -158,14 +158,15 @@ type StrategyDecision struct {
 // ReflexionEntry is one private review-round record persisted on a stage run
 // and injected back into the revision prompt when the stage loops.
 type ReflexionEntry struct {
-	Round    int      `json:"round"`
-	Kind     string   `json:"kind,omitempty"`     // "" for normal review rounds, "arbiter" for independent arbiter adjudication
-	Decision string   `json:"decision,omitempty"` // "pass", "retry", "fallback_ship", "fail"
-	Model    string   `json:"model,omitempty"`
-	AuditID  int64    `json:"audit_id,omitempty"`
-	Findings int      `json:"findings"`
-	Notes    []string `json:"notes,omitempty"`
-	At       int64    `json:"at"`
+	Round      int      `json:"round"`
+	Kind       string   `json:"kind,omitempty"`     // "", "arbiter", or "arbiter_wait" (transient backoff metadata)
+	Decision   string   `json:"decision,omitempty"` // "pass", "retry", "fallback_ship", "fail"
+	Model      string   `json:"model,omitempty"`
+	AuditID    int64    `json:"audit_id,omitempty"`
+	Findings   int      `json:"findings"`
+	Notes      []string `json:"notes,omitempty"`
+	At         int64    `json:"at"`
+	RetryAfter int64    `json:"retry_after,omitempty"` // unix ms before retrying an arbiter_wait entry
 }
 
 // StageRun is one persisted stage row for an issue's structured workflow.
