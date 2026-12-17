@@ -87,10 +87,12 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 	if !uploadDue(readUploadStamp(stamp), time.Now()) || !onDefaultBranch(ix.Root) {
 		return
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return
+	exe, err := selfExe()
+	if err != nil || throwawayBuild(exe) {
+		return // startDetached would refuse it, after the stamp
 	}
+	// Stamped before the start: the stamp is what keeps the next command from
+	// starting a second upload, and the upload writes its own when it ends.
 	writeUploadStamp(stamp, uploadStamp{At: time.Now(), OK: true})
 	logf, err := os.OpenFile(filepath.Join(filepath.Dir(ix.DBPath), "upload.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- git dir
 	if err != nil {
@@ -100,8 +102,7 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 	cmd.Dir = ix.Root
 	cmd.Env = append(os.Environ(), uploadChildEnv+"=1")
 	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.SysProcAttr = detachedProc()
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(cmd); err != nil {
 		_ = logf.Close()
 		return
 	}

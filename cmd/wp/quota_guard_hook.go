@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -650,15 +649,11 @@ func (c *cli) pulse() bool {
 
 // spawnGuardPulse reports a stop at once, detached: the hook returns first.
 func spawnGuardPulse() {
-	exe, err := os.Executable()
+	exe, err := selfExe()
 	if err != nil {
 		return
 	}
-	cmd := exec.Command(exe, "hook", "claude-pause", "--now") // #nosec G204 -- our own binary
-	cmd.SysProcAttr = detachedProc()
-	if cmd.Start() == nil {
-		_ = cmd.Process.Release()
-	}
+	backgroundStart(exe, "hook", "claude-pause", "--now")
 }
 
 // startPromptSumEnv carries the PromptSum of an unattended background
