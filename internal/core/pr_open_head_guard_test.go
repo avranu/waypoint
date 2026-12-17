@@ -9,13 +9,16 @@ import (
 	"testing"
 )
 
-// headRaceForge wraps shipForge to script BranchHead responses across
-// consecutive calls (e.g., shipAuthorize vs. pre-CreatePR tip verification).
+// headRaceForge wraps shipForge to script BranchHead and CreatePR responses
+// across consecutive calls (e.g., shipAuthorize vs. pre-CreatePR tip check, or
+// empty HeadSHA returned by CreatePR).
 type headRaceForge struct {
 	*shipForge
-	mu           sync.Mutex
-	calls        int
-	onBranchHead func(call int, branch string) (string, error)
+	mu              sync.Mutex
+	calls           int
+	onBranchHead    func(call int, branch string) (string, error)
+	emptyCreateHead bool
+	onAfterCreate   func(pr *ForgePR)
 }
 
 func (f *headRaceForge) BranchHead(ctx context.Context, fg *Forge, repo, branch string) (string, error) {
@@ -28,6 +31,21 @@ func (f *headRaceForge) BranchHead(ctx context.Context, fg *Forge, repo, branch 
 		return fn(n, branch)
 	}
 	return f.shipForge.BranchHead(ctx, fg, repo, branch)
+}
+
+func (f *headRaceForge) CreatePR(ctx context.Context, fg *Forge, repo string, in NewPR) (*ForgePR, error) {
+	pr, err := f.shipForge.CreatePR(ctx, fg, repo, in)
+	if err != nil {
+		return nil, err
+	}
+	if f.emptyCreateHead {
+		pr.HeadSHA = ""
+		f.shipForge.setPR(fg, repo, *pr, sampleDiff)
+	}
+	if f.onAfterCreate != nil {
+		f.onAfterCreate(pr)
+	}
+	return pr, nil
 }
 
 // seedDoneRoundAudit attaches a finished audit at sha to roundID and marks the
@@ -228,6 +246,65 @@ func TestOpenPRCreatePRRaceDisarmsAndPreservesOpenedGuard(t *testing.T) {
 	}
 }
 
+// TestOpenPRCreatePREmptyHeadSHAFailsClosed proves Audit #5001.1: when
+// expectedHeadSHA is set and the forge's CreatePR response omits HeadSHA
+// (e.g. GitLab MR creation before diff_refs populate), recordOpened must treat
+// the unverified head as a mismatch and decline auto-arm immediately — never
+// arming the PR via autoArm, even if in.stillMay later stops the ship.
+func TestOpenPRCreatePREmptyHeadSHAFailsClosed(t *testing.T) {
+	const shaReviewed = "6666666666666666666666666666666666666666"
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{"wp-empty-head": shaReviewed}
+	g.heads["wp-empty-head"] = shaReviewed
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Empty CreatePR HeadSHA", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+
+	race := &headRaceForge{
+		shipForge:       g,
+		emptyCreateHead: true,
+		onAfterCreate: func(*ForgePR) {
+			// Revoke delegation mid-flight so in.stillMay returns a stop reason
+			// (causing shipOpen to take the res.Stopped != "" path instead of
+			// its post-open declineAutoArmAfter fallback).
+			a.exec2(`UPDATE issues SET agent = 'someone-else' WHERE id = ?`, task.ID)
+		},
+	}
+	a.s.Forges = race
+
+	res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Head = "wp-empty-head"
+		in.HeadSHA = shaReviewed
+		in.Title = task.Title
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("initial ship = %+v, %v; want held", res, err)
+	}
+	roundID := a.heldRound()
+	seedDoneRoundAudit(t, a, roundID, "wp-empty-head", shaReviewed)
+
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	var prID int64
+	var armedAt sql.NullInt64
+	var declined int
+	if err := a.s.db.R.QueryRow(`SELECT id, armed_at, arm_declined FROM pull_requests WHERE head_ref = 'wp-empty-head'`).Scan(&prID, &armedAt, &declined); err != nil {
+		t.Fatalf("read PR: %v", err)
+	}
+	if armedAt.Valid || declined != 1 {
+		t.Fatalf("PR #%d with empty CreatePR HeadSHA has armed_at=%v arm_declined=%d, want unarmed with arm_declined=1", prID, armedAt, declined)
+	}
+	var armAudits int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'pr.arm' AND target_id = ?`, prID).Scan(&armAudits); err != nil {
+		t.Fatal(err)
+	}
+	if armAudits != 0 {
+		t.Fatalf("recordOpened/autoArm armed PR #%d (%d pr.arm audit rows) despite empty CreatePR HeadSHA", prID, armAudits)
+	}
+}
+
 // TestShipSkipArmsOverLegacyQuotaUnreviewedMarker proves the WP:R-677 /
 // WP-ADR176 rule in unreviewedRelease:
 //   - An agent's explicit --skip-review (ShipSkip, !byWaypoint) opens and arms
@@ -245,10 +322,17 @@ func TestShipSkipArmsOverLegacyQuotaUnreviewedMarker(t *testing.T) {
 		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Skip over legacy quota", Agent: "claude"})
 		a.take(task.Key, SessionHint{})
 
+		var runID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM agent_runs WHERE issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&runID); err != nil {
+			t.Fatalf("read active run id: %v", err)
+		}
 		now := a.clockNow().UnixMilli()
-		a.exec2(`INSERT INTO work_log(issue_id, project_id, kind, state, before_pr, created_at, updated_at)
-			VALUES (?, ?, 'review', 'done', ?, ?, ?)`,
-			task.ID, a.p.ID, `{"repo":"acme/app","branch":"wp-skip-quota","quota_unreviewed":"five_hour paused"}`, now, now)
+		// Seed with the active session_id and run_id so skipRound does not
+		// insert a newer markerless work_log row that would mask quota_unreviewed
+		// (Audit #5001.2).
+		a.exec2(`INSERT INTO work_log(issue_id, project_id, session_id, run_id, kind, state, before_pr, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'review', 'done', ?, ?, ?)`,
+			task.ID, a.p.ID, a.session, runID, `{"repo":"acme/app","branch":"wp-skip-quota","quota_unreviewed":"five_hour paused"}`, now, now)
 
 		res, err := a.ship(task.Key, ShipSkip, func(in *OpenPRInput) {
 			in.Head = "wp-skip-quota"
@@ -257,6 +341,17 @@ func TestShipSkipArmsOverLegacyQuotaUnreviewedMarker(t *testing.T) {
 		})
 		if err != nil || res.Pull == nil {
 			t.Fatalf("OpenPullRequest(ShipSkip) = %+v, %v", res, err)
+		}
+		var newestMarker string
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
+			WHERE kind = 'review' AND before_pr != '' AND json_valid(before_pr)
+				AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = 'acme/app'
+				AND coalesce(json_extract(before_pr, '$.branch'), '') = 'wp-skip-quota'
+			ORDER BY id DESC LIMIT 1`).Scan(&newestMarker); err != nil {
+			t.Fatalf("read newest work_log marker: %v", err)
+		}
+		if newestMarker != "five_hour paused" {
+			t.Fatalf("newest work_log quota_unreviewed = %q, want %q (test must exercise unreviewedRelease directly)", newestMarker, "five_hour paused")
 		}
 		if res.UnarmedReason != "" {
 			t.Fatalf("UnarmedReason = %q, want empty for explicit --skip-review", res.UnarmedReason)
@@ -402,6 +497,37 @@ func TestStopShipWithFallsBackToActiveProjectOwner(t *testing.T) {
 		_ = a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%taskless stopped%'`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices)
 		if ownerNotices != 1 {
 			t.Fatalf("sent %d notices to active project owner for taskless round, want 1", ownerNotices)
+		}
+	})
+
+	t.Run("taskless round after project key rename falls back via work_log.project_id", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		disabledActor := a.user("disabled-renamed", false)
+		now := a.clockNow().UnixMilli()
+		res, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, before_pr, created_at, updated_at)
+			VALUES (NULL, ?, 'review', 'running', ?, ?, ?)`,
+			a.p.ID, `{"project":"`+a.p.Key+`","repo":"acme/app","branch":"wp-renamed-fb"}`, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundID, _ := res.LastInsertId()
+		newKey, newName := "RENAMED", "Renamed Project"
+		if _, err := a.s.UpdateProject(a.ctx, a.admin, a.p.Key, ProjectInput{Key: &newKey, Name: &newName}); err != nil {
+			t.Fatalf("UpdateProject key/name rename: %v", err)
+		}
+		a.exec2(`UPDATE users SET disabled = 1 WHERE id = ?`, disabledActor.User.ID)
+
+		r, err := roundByID(a.ctx, a.s.db.R, roundID)
+		if err != nil || r == nil {
+			t.Fatalf("roundByID = %+v, %v", r, err)
+		}
+		if err := a.s.stopShip(a.ctx, r, shipRoundIn{round: roundID, userID: disabledActor.User.ID, agent: "claude"}, "renamed project stopped"); err != nil {
+			t.Fatalf("stopShip: %v", err)
+		}
+		var ownerNotices int
+		_ = a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%renamed project stopped%'`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices)
+		if ownerNotices != 1 {
+			t.Fatalf("sent %d notices to active project owner after project key rename, want 1", ownerNotices)
 		}
 	})
 }

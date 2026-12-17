@@ -144,8 +144,13 @@ func (s *Service) stopShipWith(ctx context.Context, r *roundRow, in shipRoundIn,
 			}
 		}
 		if who == 0 {
-			var pid int64
-			if r.issueID != 0 {
+			pid := r.projectID
+			if pid == 0 {
+				if err := t.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM work_log WHERE id = ?`, r.id).Scan(&pid); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if pid == 0 && r.issueID != 0 {
 				if err := t.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM issues WHERE id = ?`, r.issueID).Scan(&pid); err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}

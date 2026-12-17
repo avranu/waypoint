@@ -400,7 +400,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			// first; the end of the open declines it again for a pull request
 			// recorded before (WP-1908, WP-2546).
 			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
-			headMismatch := in.expectedHeadSHA != "" && fp.HeadSHA != "" && !sameSHA(fp.HeadSHA, in.expectedHeadSHA)
+			headMismatch := in.expectedHeadSHA != "" && !sameSHA(fp.HeadSHA, in.expectedHeadSHA)
 			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch); err != nil {
 				return nil, err
 			}
