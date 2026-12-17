@@ -3,13 +3,14 @@ package core
 import (
 	"context"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 var (
@@ -80,8 +81,8 @@ func forgeCodeLabel(status int) string {
 }
 
 var (
-	hexRe = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
-	numRe = regexp.MustCompile(`^[0-9]+(\.[A-Za-z]+)?$`)
+	hexRe = lazyre.New(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
+	numRe = lazyre.New(`^[0-9]+(\.[A-Za-z]+)?$`)
 )
 
 // forgeRestPlaceholder names what the rest of a path after a segment is.
