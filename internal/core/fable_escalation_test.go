@@ -987,6 +987,37 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		if gotSecondCLI != claudeCLI {
 			t.Fatalf("non-escalated gemini sibling cli = %q, want %q", gotSecondCLI, claudeCLI)
 		}
+
+		// 3) A gateway sibling identified only by code_audits.model or code_audits.target_family
+		//    also blocks Neon escalation (confirming a.model and a.target_family in the join).
+		for name, upd := range map[string]string{
+			"code_audits.model":         `UPDATE code_audits SET model = 'gateway/gemini-4-flash', target_family = '' WHERE id = ?`,
+			"code_audits.target_family": `UPDATE code_audits SET model = '', target_family = 'gemini' WHERE id = ?`,
+		} {
+			freshRound3 := round + 300
+			if name == "code_audits.target_family" {
+				freshRound3 = round + 400
+			}
+			_, targetKey3, _ := roundAuditKeys(freshRound3)
+			gwSib := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:gemini", freshRound3), AuditDone)
+			a.exec(upd, gwSib)
+			a.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+				a.admin.User.ID, JobAudit, "gw sib", GatewayCLI, mustJSON(AgentJob{CLI: GatewayCLI, Model: "audit", Prompt: "hi", Repo: "https://git.example.com/a/b.git"}),
+				"done", 600, auditSource, gwSib, preReset.UnixMilli())
+			target3 := a.copyAudit(rv.ID, targetKey3, AuditQueued)
+			if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+				taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, target3, "gemini")
+				if err != nil {
+					return err
+				}
+				if !taken {
+					t.Fatalf("roundHasEscalatedOrFamily(gemini) = false for sibling matched via %s, want true", name)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
 
 	t.Run("antigravity read-only guard refusal falls back to sonnet and backs off neon", func(t *testing.T) {
@@ -1038,24 +1069,59 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		e := newEnv(t)
 		e.setClock(preReset)
 		box := e.fableBox("box")
-		for _, kind := range []string{JobReview, JobAgent} {
-			raw := mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexStrongRound, Confine: true})
-			var got AgentJob
-			var gotCLI string
-			if err := e.s.write(e.ctx, SystemActor(), func(tx *tx) error {
-				out, cli, err := e.s.escalateClaim(e.ctx, tx, box, &claimedJob{id: 1, kind: kind, cli: claudeCLI, input: raw})
-				if err != nil {
-					return err
+		target := escalationTarget{name: "neon", cli: assessorCLI, model: assessorModel, effort: assessorEffort, family: "gemini", until: tempFableStart}
+		for name, tc := range map[string]struct {
+			kind    string
+			confine bool
+		}{
+			"review with confine true":  {kind: JobReview, confine: true},
+			"review with confine false": {kind: JobReview, confine: false},
+			"agent with confine true":   {kind: JobAgent, confine: true},
+		} {
+			t.Run(name, func(t *testing.T) {
+				raw := mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexStrongRound, Confine: tc.confine})
+				var jobID int64
+				if err := e.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, created_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`,
+					e.admin.User.ID, tc.kind, name, claudeCLI, raw, "running", 600, babysitSource, preReset.UnixMilli()).Scan(&jobID); err != nil {
+					t.Fatal(err)
 				}
-				gotCLI = cli
-				return json.Unmarshal([]byte(out), &got)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			wantModel(t, kind+" confined", got, "sonnet", "")
-			if gotCLI != claudeCLI || !got.Confine {
-				t.Fatalf("%s confined cli=%q confine=%v, want %q/true", kind, gotCLI, got.Confine, claudeCLI)
-			}
+				var got AgentJob
+				var gotCLI string
+				if err := e.s.write(e.ctx, SystemActor(), func(tx *tx) error {
+					out, cli, err := e.s.escalateClaim(e.ctx, tx, box, &claimedJob{id: jobID, kind: tc.kind, cli: claudeCLI, input: raw})
+					if err != nil {
+						return err
+					}
+					gotCLI = cli
+					return json.Unmarshal([]byte(out), &got)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantModel(t, name+" via escalateClaim", got, "sonnet", "")
+				if gotCLI != claudeCLI || got.Confine != tc.confine {
+					t.Fatalf("%s escalateClaim cli=%q confine=%v, want %q/%v", name, gotCLI, got.Confine, claudeCLI, tc.confine)
+				}
+				// applyEscalation itself also enforces confinement derived from reviewCLIs
+				// so a direct call cannot set a non-confined CLI on a confined non-audit job.
+				var direct AgentJob
+				var directCLI string
+				if err := e.s.write(e.ctx, SystemActor(), func(tx *tx) error {
+					out, cli, err := e.s.applyEscalation(e.ctx, tx, &claimedJob{id: jobID, kind: tc.kind, cli: claudeCLI, input: raw}, target, jobEscalation{
+						CLI: claudeCLI, Model: "sonnet", Complex: complexStrongRound, Confine: tc.confine,
+					})
+					if err != nil {
+						return err
+					}
+					directCLI = cli
+					return json.Unmarshal([]byte(out), &direct)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantModel(t, name+" via applyEscalation", direct, "sonnet", "")
+				if directCLI != claudeCLI || direct.Confine != tc.confine {
+					t.Fatalf("%s applyEscalation cli=%q confine=%v, want %q/%v", name, directCLI, direct.Confine, claudeCLI, tc.confine)
+				}
+			})
 		}
 	})
 }

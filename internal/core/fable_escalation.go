@@ -248,13 +248,12 @@ type claimedJob struct {
 // pipeline with independent runtime kill switches (WAYPOINT_NEON_ESCALATE_UNTIL
 // and WAYPOINT_FABLE_ESCALATE_UNTIL).
 type escalationTarget struct {
-	name        string    // "neon" or "fable" (for logs)
-	cli         string    // target CLI ("antigravity" or "claude")
-	model       string    // target model
-	effort      string    // target effort ("" keeps the job's own)
-	family      string    // sibling-audit dedup family ("gemini" or "fable")
-	until       time.Time // active window end (for logs)
-	dropConfine bool      // clear $.confine on JobAudit when switching to a non-confined CLI
+	name   string    // "neon" or "fable" (for logs)
+	cli    string    // target CLI ("antigravity" or "claude")
+	model  string    // target model
+	effort string    // target effort ("" keeps the job's own)
+	family string    // sibling-audit dedup family ("gemini" or "fable")
+	until  time.Time // active window end (for logs)
 }
 
 // activeEscalation returns the temporary escalation window active at now, if
@@ -264,13 +263,12 @@ type escalationTarget struct {
 func (s *Service) activeEscalation(now time.Time) (escalationTarget, bool) {
 	if !s.neonUntil.IsZero() && !now.Before(tempNeonStart) && now.Before(s.neonUntil) {
 		return escalationTarget{
-			name:        "neon",
-			cli:         assessorCLI,
-			model:       assessorModel,
-			effort:      assessorEffort,
-			family:      "gemini",
-			until:       s.neonUntil,
-			dropConfine: true,
+			name:   "neon",
+			cli:    assessorCLI,
+			model:  assessorModel,
+			effort: assessorEffort,
+			family: "gemini",
+			until:  s.neonUntil,
 		}, true
 	}
 	if !s.fableUntil.IsZero() && !now.Before(tempFableStart) && now.Before(s.fableUntil) {
@@ -304,9 +302,9 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 		return j.input, j.cli, nil
 	}
 	if target.cli != j.cli {
-		if target.dropConfine && j.kind != JobAudit && (j.kind == JobReview || in.Confine) {
+		if !slices.Contains(reviewCLIs, target.cli) && j.kind != JobAudit && (j.kind == JobReview || in.Confine) {
 			// Non-audit confined jobs (such as JobReview) require checkout
-			// confinement, which only claude/opencode support.
+			// confinement, which only reviewCLIs support (runner_jobs.go:198-204).
 			return j.input, j.cli, nil
 		}
 		if !runnerCLIReady(r, target.cli) {
@@ -328,33 +326,42 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 			return j.input, j.cli, err
 		}
 	}
-	out, err := s.applyEscalation(ctx, t, j, target, in)
+	out, cli, err := s.applyEscalation(ctx, t, j, target, in)
 	if err != nil {
 		return "", j.cli, err
 	}
+	if cli == j.cli && target.cli != j.cli {
+		return out, cli, nil
+	}
 	s.log.InfoContext(ctx, "temporary escalation", "target", target.name, "job", j.id, "from", in.Model, "to", target.model, "reason", in.Complex, "until", target.until)
-	return out, target.cli, nil
+	return out, cli, nil
 }
 
 // applyEscalation persists the escalated CLI/model/markers on runner_jobs and
-// returns the updated input JSON.
-func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, target escalationTarget, in jobEscalation) (string, error) {
+// returns the updated input JSON and CLI. Confinement support is derived
+// directly from reviewCLIs (matching runner_jobs.go:198-204): non-audit
+// confined jobs never move to a non-confined CLI, and moving to a non-confined
+// CLI clears $.confine so runner_drivers.go never rejects the job.
+func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, target escalationTarget, in jobEscalation) (string, string, error) {
 	var out string
 	if target.cli != j.cli {
-		if target.dropConfine && j.kind == JobAudit {
+		if !slices.Contains(reviewCLIs, target.cli) {
+			if j.kind != JobAudit && (j.kind == JobReview || in.Confine) {
+				return j.input, j.cli, nil
+			}
 			// Clear $.confine to match runner_jobs.go:204 (JobAudit sets Confine
-			// only for reviewCLIs; runner_drivers.go refuses Confine=true on antigravity).
+			// only for reviewCLIs; runner_drivers.go refuses Confine=true on non-confined CLIs).
 			err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_remove(json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?), '$.confine') WHERE id = ? RETURNING input`,
 				target.cli, target.cli, target.model, target.effort, in.Model, in.Complex, j.id).Scan(&out)
-			return out, err
+			return out, target.cli, err
 		}
 		err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
 			target.cli, target.cli, target.model, target.effort, in.Model, in.Complex, j.id).Scan(&out)
-		return out, err
+		return out, target.cli, err
 	}
 	err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET input = json_set(input, '$.model', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
 		target.model, in.Model, in.Complex, j.id).Scan(&out)
-	return out, err
+	return out, target.cli, err
 }
 
 // roundHasFable: another audit of audit's review round runs on Fable, or ran.
@@ -384,7 +391,7 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 		WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
 		AND j.state IN ('running', 'done') AND (
 			(? = 'fable' AND j.cli = 'claude' AND json_valid(j.input) AND coalesce(json_extract(j.input, '$.escalated_from'), '') != '' AND coalesce(json_extract(j.input, '$.model'), '') = ?)
-			OR (? = 'gemini' AND (j.cli = ? OR lower(coalesce(a.model, '')) LIKE '%gemini%' OR (json_valid(j.input) AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE '%gemini%')))
+			OR (? = 'gemini' AND (j.cli = ? OR lower(coalesce(a.model, '')) LIKE '%gemini%' OR lower(coalesce(a.target_family, '')) = 'gemini' OR (json_valid(j.input) AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE '%gemini%')))
 		))`,
 		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round), family, tempFableModel, family, assessorCLI).Scan(&taken)
 	return taken, err
