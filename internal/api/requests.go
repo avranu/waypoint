@@ -25,6 +25,7 @@ func (s *Server) requestRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/requests/{ref}/withdraw", a(s.withdrawRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/watch", a(s.watchRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/cells/{n}/run", a(s.runRequestCell))
+	s.registerRequestPrecedentRoutes(mux)
 }
 
 func (s *Server) waitingOnYou(w http.ResponseWriter, r *http.Request) (any, error) {

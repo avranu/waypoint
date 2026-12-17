@@ -262,6 +262,10 @@ var routePermissions = map[string]core.Permission{
 
 	"GET /api/v1/waiting":                       core.PermRequestsRead,
 	"GET /api/v1/requests":                      core.PermRequestsRead,
+	"GET /api/v1/requests/precedent":            core.PermRequestsRead,
+	"POST /api/v1/requests/precedent":           core.PermRequestsRead,
+	"POST /api/v1/requests/{ref}/promote":       core.PermRequestsRead,
+	"GET /api/v1/reports/requests":              core.PermRequestsRead,
 	"GET /api/v1/refusals":                      core.PermRequestsRead,
 	"POST /api/v1/refusals/{id}/rule":           core.PermRequestsAnswer,
 	"GET /api/v1/requests/{ref}":                core.PermRequestsRead,

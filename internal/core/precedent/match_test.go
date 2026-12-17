@@ -1,0 +1,204 @@
+package precedent
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestNormalizeAndTokens(t *testing.T) {
+	got := Normalize("  **Should we** squash `migrations`?  ")
+	if got != "should we squash migrations" {
+		t.Fatalf("Normalize = %q", got)
+	}
+	toks := Tokens("Should we squash the 40 SQLite migrations for queries?")
+	want := []string{"squash", "40", "sqlite", "migration", "query"}
+	if strings.Join(toks, ",") != strings.Join(want, ",") {
+		t.Fatalf("Tokens = %v, want %v", toks, want)
+	}
+}
+
+func TestHasConflictingAnchors(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"Merge PR #680?", "Merge PR #681?", true},
+		{"Decision item 0", "Decision item 1", true},
+		{"Use v1 API?", "Use v2 API?", true},
+		{"Fix WP-100?", "Fix WP-101?", true},
+		{"Merge PR #680 for WP-100?", "Merge PR #681 for WP-100?", true},
+		{"Merge PR #680?", "Should we merge #680 now?", false},
+		{"Squash the 40 migrations?", "Should we squash the migrations?", false},
+		{"Which database should we use?", "Which database engine?", false},
+	}
+	for _, tc := range cases {
+		if got := HasConflictingAnchors(tc.a, tc.b); got != tc.want {
+			t.Errorf("HasConflictingAnchors(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestMatchOpenDuplicate(t *testing.T) {
+	open := []Candidate{
+		{ID: 1, Ref: "WP:R-1", Title: "Should we squash the database migrations before shipping?", IssueID: 10, UpdatedAt: 100},
+		{ID: 2, Ref: "WP:R-2", Title: "Merge PR #680 into main?", UpdatedAt: 200},
+		{ID: 3, Ref: "WP:R-3", Title: "Decision item 0", UpdatedAt: 300},
+	}
+
+	// Exact normalized match
+	hit := MatchOpenDuplicate(Query{Title: "should we squash the database migrations before shipping"}, open)
+	if hit == nil || hit.ID != 1 || hit.Score != 1.0 {
+		t.Fatalf("exact match: got %+v, want ID 1 score 1.0", hit)
+	}
+
+	// Near-duplicate on same issue
+	hit = MatchOpenDuplicate(Query{Title: "Squash database migrations before shipping", IssueID: 10}, open)
+	if hit == nil || hit.ID != 1 {
+		t.Fatalf("near dup same issue: got %+v, want ID 1", hit)
+	}
+
+	// Shared PR anchor + shared tokens
+	hit = MatchOpenDuplicate(Query{Title: "Can we merge #680 into main now?"}, open)
+	if hit == nil || hit.ID != 2 {
+		t.Fatalf("shared PR anchor: got %+v, want ID 2", hit)
+	}
+
+	// Conflicting PR anchor must NOT dedup
+	if hit := MatchOpenDuplicate(Query{Title: "Merge PR #681 into main?"}, open); hit != nil {
+		t.Fatalf("conflicting PR anchor should not dedup, got %+v", hit)
+	}
+
+	// Conflicting numeric item must NOT dedup (protects TestCreateRequestHasNo200Cap)
+	if hit := MatchOpenDuplicate(Query{Title: "Decision item 1"}, open); hit != nil {
+		t.Fatalf("conflicting item number should not dedup, got %+v", hit)
+	}
+
+	// Exact duplicate of Decision item 0 SHOULD dedup
+	if hit := MatchOpenDuplicate(Query{Title: "Decision item 0"}, open); hit == nil || hit.ID != 3 {
+		t.Fatalf("exact Decision item 0 should dedup, got %+v", hit)
+	}
+
+	// Unrelated question must NOT dedup
+	if hit := MatchOpenDuplicate(Query{Title: "Configure Redis TLS certificate"}, open); hit != nil {
+		t.Fatalf("unrelated question should not dedup, got %+v", hit)
+	}
+}
+
+func TestRankPrecedentsAndBudgets(t *testing.T) {
+	cands := []Candidate{
+		{
+			Kind:      KindAnsweredRequest,
+			ID:        11,
+			Ref:       "WP:R-11",
+			Title:     "Which database should we use for local state?",
+			Answer:    "Use SQLite with WAL mode; keep migrations forward-only.",
+			State:     "answered",
+			IssueID:   42,
+			UpdatedAt: 500,
+		},
+		{
+			Kind:      KindDecision,
+			ID:        22,
+			Ref:       "ADR7",
+			Title:     "SQLite WAL mode for local state storage",
+			Body:      "# Context\nWe need a local store.\n\n## Decision\nUse SQLite in WAL mode for all local state.",
+			State:     "active",
+			UpdatedAt: 400,
+		},
+		{
+			Kind:      KindGlossary,
+			ID:        33,
+			Title:     "SQLite",
+			Body:      "Embedded relational database used for local state and full-text search. See ADR7.",
+			UpdatedAt: 300,
+		},
+		{
+			Kind:      KindAnsweredRequest,
+			ID:        44,
+			Ref:       "WP:R-44",
+			Title:     "Deploy staging cluster credentials?",
+			Answer:    "Done via Vault.",
+			State:     "answered",
+			UpdatedAt: 600,
+		},
+		{
+			Kind:      KindAnsweredRequest,
+			ID:        55,
+			Ref:       "WP:R-55",
+			Title:     "Merge PR #680?",
+			Answer:    "Yes, go ahead.",
+			State:     "answered",
+			UpdatedAt: 700,
+		},
+	}
+
+	hits := RankPrecedents(Query{
+		Title:   "Which database for local state with SQLite?",
+		IssueID: 42,
+	}, cands, RankOptions{})
+	if len(hits) == 0 || len(hits) > 3 {
+		t.Fatalf("got %d hits, want 1..3: %+v", len(hits), hits)
+	}
+	if hits[0].Kind != KindAnsweredRequest || hits[0].ID != 11 {
+		t.Fatalf("top hit = %+v, want answered request 11", hits[0])
+	}
+	for _, h := range hits {
+		if h.ID == 44 || h.ID == 55 {
+			t.Fatalf("unrelated hit leaked: %+v", h)
+		}
+		if h.Kind == KindDecision && !strings.Contains(h.Summary, "SQLite in WAL mode") {
+			t.Errorf("decision summary should prefer ## Decision section: %q", h.Summary)
+		}
+		if h.OpenCmd == "" {
+			t.Errorf("hit %+v missing OpenCmd", h)
+		}
+	}
+
+	// Issue-only / parent-only query with empty title and question still matches same-issue and parent answered requests.
+	issueOnly := RankPrecedents(Query{IssueID: 42}, cands, RankOptions{})
+	if len(issueOnly) != 1 || issueOnly[0].ID != 11 {
+		t.Fatalf("issue-only RankPrecedents = %+v, want answered request 11", issueOnly)
+	}
+	parentOnly := RankPrecedents(Query{ParentIssueID: 42}, cands, RankOptions{})
+	if len(parentOnly) != 1 || parentOnly[0].ID != 11 {
+		t.Fatalf("parent-only RankPrecedents = %+v, want answered request 11", parentOnly)
+	}
+
+	// Conflicting PR anchor on answered request should not produce a hit.
+	prHits := RankPrecedents(Query{Title: "Merge PR #681?"}, cands, RankOptions{})
+	for _, h := range prHits {
+		if h.ID == 55 {
+			t.Fatalf("conflicting PR answered request should be suppressed: %+v", h)
+		}
+	}
+
+	// Strict token/char budget enforcement on FormatHints.
+	longHits := []Hit{
+		{Kind: KindAnsweredRequest, Ref: "WP:R-1", Title: strings.Repeat("Long title word ", 15), Summary: strings.Repeat("Detailed answer text ", 20), OpenCmd: "wp request show WP:R-1"},
+		{Kind: KindDecision, Ref: "ADR12", Title: strings.Repeat("Another long decision ", 15), Summary: strings.Repeat("More decision text ", 20), OpenCmd: "wp spec ADR12"},
+		{Kind: KindGlossary, Title: "LongTermName", Summary: strings.Repeat("Long glossary definition ", 20), OpenCmd: `wp define "LongTermName"`},
+		{Kind: KindDecision, Ref: "ADR99", Title: "Fourth hit should be dropped", Summary: "Dropped", OpenCmd: "wp spec ADR99"},
+	}
+	formatted := FormatHints(longHits, 3, DefaultMaxHintChars)
+	if len(formatted) == 0 || len(formatted) > DefaultMaxHintChars {
+		t.Fatalf("FormatHints len = %d, want 1..%d:\n%s", len(formatted), DefaultMaxHintChars, formatted)
+	}
+	if strings.Contains(formatted, "ADR99") {
+		t.Fatalf("FormatHints exceeded maxHits=3:\n%s", formatted)
+	}
+
+	// Strict char budget enforcement on FormatAnsweredBlock.
+	items := []AnsweredSummary{
+		{Ref: "WP:R-1", Title: strings.Repeat("Question one ", 10), Answer: strings.Repeat("Answer one ", 20), State: "answered"},
+		{Ref: "WP:R-2", Title: strings.Repeat("Question two ", 10), Answer: strings.Repeat("Answer two ", 20), State: "answered"},
+		{Ref: "WP:R-3", Title: strings.Repeat("Question three ", 10), Answer: strings.Repeat("Answer three ", 20), State: "answered"},
+		{Ref: "WP:R-4", Title: "Question four", Answer: "Should be dropped", State: "answered"},
+	}
+	block := FormatAnsweredBlock("Relevant answered requests (check before asking):", items, 3, DefaultMaxAnsweredChars)
+	if len(block) == 0 || len(block) > DefaultMaxAnsweredChars {
+		t.Fatalf("FormatAnsweredBlock len = %d, want 1..%d:\n%s", len(block), DefaultMaxAnsweredChars, block)
+	}
+	if strings.Contains(block, "WP:R-4") {
+		t.Fatalf("FormatAnsweredBlock exceeded maxItems=3:\n%s", block)
+	}
+}

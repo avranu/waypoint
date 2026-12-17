@@ -1,0 +1,542 @@
+package core
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/precedent"
+)
+
+func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
+	r := newReqEnv(t)
+	iss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Squash migrations"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Should we squash the database migrations before shipping?",
+		Questions: []Question{{Question: "Should we squash the database migrations before shipping?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("first create: created=%v err=%v", created, err)
+	}
+
+	// Near-duplicate open question returns existing request and records open_dedup event.
+	dup, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Squash database migrations before shipping?",
+		Questions: []Question{{Question: "Squash database migrations before shipping?"}},
+	})
+	if err != nil {
+		t.Fatalf("dup create err: %v", err)
+	}
+	if created || dup.ID != first.ID {
+		t.Fatalf("expected dedup to %d, got id=%d created=%v", first.ID, dup.ID, created)
+	}
+
+	// Force: true bypasses open dedup and creates a distinct request.
+	forced, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Squash database migrations before shipping?",
+		Questions: []Question{{Question: "Squash database migrations before shipping?"}},
+		Force:     true,
+	})
+	if err != nil || !created || forced.ID == first.ID {
+		t.Fatalf("force create: id=%d first=%d created=%v err=%v", forced.ID, first.ID, created, err)
+	}
+
+	// Conflicting PR anchors must NOT dedup.
+	pr680, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Merge PR #680?",
+		Questions: []Question{{Question: "Merge PR #680?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("pr680: created=%v err=%v", created, err)
+	}
+	pr681, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Merge PR #681?",
+		Questions: []Question{{Question: "Merge PR #681?"}},
+	})
+	if err != nil || !created || pr681.ID == pr680.ID {
+		t.Fatalf("pr681 should not dedup against pr680: id=%d created=%v err=%v", pr681.ID, created, err)
+	}
+
+	// Conflicting numeric item anchors must NOT dedup.
+	d0, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Decision item 0",
+		Questions: []Question{{Question: "Decision item 0"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("d0: created=%v err=%v", created, err)
+	}
+	d1, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Decision item 1",
+		Questions: []Question{{Question: "Decision item 1"}},
+	})
+	if err != nil || !created || d1.ID == d0.ID {
+		t.Fatalf("d1 should not dedup against d0: id=%d created=%v err=%v", d1.ID, created, err)
+	}
+
+	// Verify open_dedup event was recorded.
+	var dedupCount int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_precedent_events WHERE kind = 'open_dedup'`).Scan(&dedupCount); err != nil {
+		t.Fatal(err)
+	}
+	if dedupCount != 1 {
+		t.Fatalf("open_dedup event count = %d, want 1", dedupCount)
+	}
+}
+
+func TestLookupPrecedentAndVisibility(t *testing.T) {
+	r := newReqEnv(t)
+	iss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Configure SQLite WAL storage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Answered question on the issue.
+	qReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Which database engine for local storage?",
+		Questions: []Question{{Question: "Which database engine for local storage?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, qReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Use SQLite in WAL mode with forward-only migrations."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Approved decision note.
+	dKind := "decision"
+	dTitle := "SQLite WAL mode for local storage"
+	dBody := "# Context\nWe need embedded persistence.\n\n## Decision\nAlways use SQLite with WAL mode for local storage."
+	dProj := r.p.Key
+	if _, err := r.s.CreateDesign(r.ctx, r.ana, DesignInput{
+		Project: &dProj,
+		Kind:    &dKind,
+		Title:   &dTitle,
+		Body:    &dBody,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Glossary entry.
+	gTerm := "SQLite"
+	gDef := "Embedded relational database engine used for local storage and FTS5 search."
+	if _, err := r.s.CreateGlossary(r.ctx, r.ana, GlossaryInput{
+		Project:    &dProj,
+		Term:       &gTerm,
+		Definition: &gDef,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Unrelated answered request (should not match).
+	other := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Rotate staging TLS certificates?",
+		Questions: []Question{{Question: "Rotate staging TLS certificates?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, other.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Yes, rotate via cert-manager."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project:     r.p.Key,
+		Issue:       iss.Key,
+		Title:       "Which SQLite database engine should we use for local storage?",
+		RecordCheck: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OpenDuplicate != nil {
+		t.Fatalf("unexpected open duplicate: %+v", res.OpenDuplicate)
+	}
+	if len(res.Hits) == 0 || len(res.Hits) > 3 {
+		t.Fatalf("got %d hits, want 1..3: %+v", len(res.Hits), res.Hits)
+	}
+	if len(res.HintText) == 0 || len(res.HintText) > precedent.DefaultMaxHintChars {
+		t.Fatalf("HintText len = %d, want 1..%d:\n%s", len(res.HintText), precedent.DefaultMaxHintChars, res.HintText)
+	}
+	seenKinds := map[string]bool{}
+	for _, h := range res.Hits {
+		seenKinds[h.Kind] = true
+		if h.Ref == other.Ref {
+			t.Fatalf("unrelated request leaked into hits: %+v", h)
+		}
+	}
+	if !seenKinds[precedent.KindAnsweredRequest] {
+		t.Errorf("expected answered_request hit, got %+v", res.Hits)
+	}
+	if !seenKinds[precedent.KindDecision] {
+		t.Errorf("expected decision hit, got %+v", res.Hits)
+	}
+
+	// Verify precedent_hit telemetry was recorded.
+	var hitEvents int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_precedent_events WHERE kind = 'precedent_hit'`).Scan(&hitEvents); err != nil {
+		t.Fatal(err)
+	}
+	if hitEvents != 1 {
+		t.Fatalf("precedent_hit count = %d, want 1", hitEvents)
+	}
+
+	// Unrelated query should return zero hits.
+	unrelated, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project: r.p.Key,
+		Title:   "Should we paint the bikeshed chartreuse?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unrelated.Hits) != 0 {
+		t.Fatalf("unrelated query got %+v, want 0 hits", unrelated.Hits)
+	}
+
+	// Visibility check: outsider (not a member of r.p) must get forbidden/notfound on private project,
+	// and global lookup without project must not leak r.p's requests or decisions.
+	outsider := r.user("charlie", false)
+	if _, err := r.s.LookupPrecedent(r.ctx, outsider, PrecedentLookupInput{
+		Project: r.p.Key,
+		Title:   "Which SQLite database engine should we use for local storage?",
+	}); err == nil {
+		t.Fatalf("outsider should not be allowed to query private project")
+	}
+	outRes, err := r.s.LookupPrecedent(r.ctx, outsider, PrecedentLookupInput{
+		Title: "Which SQLite database engine should we use for local storage?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outRes.Hits) != 0 {
+		t.Fatalf("outsider saw private project precedent: %+v", outRes.Hits)
+	}
+}
+
+func TestRelevantAnsweredRequests(t *testing.T) {
+	r := newReqEnv(t)
+	parent, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Auth redesign"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Parent: parent.Key, Title: "Session cookie policy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     parent.Key,
+		Title:     "Should session cookies use SameSite=Lax?",
+		Questions: []Question{{Question: "Should session cookies use SameSite=Lax?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, pReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Yes, use SameSite=Lax and HttpOnly."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// UndeliveredOnly returns the undelivered decided request.
+	undel, err := r.s.RelevantAnsweredRequests(r.ctx, r.agent, RelevantAnsweredQuery{UndeliveredOnly: true, Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(undel) != 1 || undel[0].Ref != pReq.Ref {
+		t.Fatalf("undelivered = %+v, want [%s]", undel, pReq.Ref)
+	}
+
+	// Issue-scoped query on child finds parent issue's answered request.
+	rel, err := r.s.RelevantAnsweredRequests(r.ctx, r.agent, RelevantAnsweredQuery{Issue: child.Key, Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rel) != 1 || rel[0].Ref != pReq.Ref {
+		t.Fatalf("relevant for child = %+v, want [%s]", rel, pReq.Ref)
+	}
+
+	// Issue-only LookupPrecedent with empty title/question and AnsweredOnly: true also finds parent issue's answered request.
+	issueOnlyRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Issue:        child.Key,
+		AnsweredOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issueOnlyRes.Hits) != 1 || issueOnlyRes.Hits[0].Ref != pReq.Ref {
+		t.Fatalf("issue-only LookupPrecedent = %+v, want [%s]", issueOnlyRes.Hits, pReq.Ref)
+	}
+
+	// Read-only actor with RecordCheck: true must NOT write telemetry.
+	ro := *r.agent
+	ro.ReadOnly = true
+	if _, err := r.s.LookupPrecedent(r.ctx, &ro, PrecedentLookupInput{
+		Issue:       child.Key,
+		RecordCheck: true,
+	}); err != nil {
+		t.Fatalf("read-only LookupPrecedent: %v", err)
+	}
+	var roEvents int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_precedent_events WHERE kind = 'precedent_hit'`).Scan(&roEvents); err != nil {
+		t.Fatal(err)
+	}
+	if roEvents != 0 {
+		t.Fatalf("read-only LookupPrecedent wrote %d precedent_hit events, want 0", roEvents)
+	}
+}
+
+func TestPromoteRequest(t *testing.T) {
+	r := newReqEnv(t)
+	openReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Still open question?",
+		Questions: []Question{{Question: "Still open question?"}},
+	})
+	// Open requests cannot be promoted.
+	if _, err := r.s.PromoteRequest(r.ctx, r.ana, openReq.Ref, PromoteRequestInput{To: "decision"}); !IsInvalid(err) {
+		t.Fatalf("promoting open request: err=%v, want invalid", err)
+	}
+
+	// Answer the request and promote to decision, glossary, and instruction.
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, openReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Use forward-only SQL migrations numbered sequentially."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Decision
+	decRes, err := r.s.PromoteRequest(r.ctx, r.ana, openReq.Ref, PromoteRequestInput{
+		To:    "decision",
+		Title: "Forward-only SQL migrations",
+	})
+	if err != nil {
+		t.Fatalf("promote decision: %v", err)
+	}
+	if decRes.TargetType != KDesign || decRes.TargetCode == "" || !decRes.Approved || decRes.LinkID == 0 {
+		t.Fatalf("unexpected decision promote result: %+v", decRes)
+	}
+
+	// Verify bidirectional ItemLinks (from decision and from request).
+	decLinks, err := r.s.ItemLinks(r.ctx, r.ana, LinkEnd{Type: KDesign, ID: decRes.TargetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decLinks) != 1 || decLinks[0].Item.Type != KRequest || decLinks[0].Item.Key != openReq.Ref {
+		t.Fatalf("decision links = %+v, want link to %s", decLinks, openReq.Ref)
+	}
+	reqLinks, err := r.s.ItemLinks(r.ctx, r.ana, LinkEnd{Type: KRequest, ID: openReq.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reqLinks) != 1 || reqLinks[0].Item.Type != KDesign || reqLinks[0].Item.ID != decRes.TargetID {
+		t.Fatalf("request links = %+v, want link from decision %d", reqLinks, decRes.TargetID)
+	}
+
+	// 2. Glossary
+	glRes, err := r.s.PromoteRequest(r.ctx, r.ana, openReq.Ref, PromoteRequestInput{
+		To:      "glossary",
+		Term:    "ForwardMigration",
+		Aliases: []string{"Forward-only migration"},
+	})
+	if err != nil {
+		t.Fatalf("promote glossary: %v", err)
+	}
+	if glRes.TargetType != KGlossary || glRes.TargetTitle != "ForwardMigration" || glRes.LinkID == 0 {
+		t.Fatalf("unexpected glossary promote result: %+v", glRes)
+	}
+
+	// 3. Instruction
+	inRes, err := r.s.PromoteRequest(r.ctx, r.ana, openReq.Ref, PromoteRequestInput{
+		To:    "instruction",
+		Title: "Always write forward-only migrations",
+		Scope: "main",
+	})
+	if err != nil {
+		t.Fatalf("promote instruction: %v", err)
+	}
+	if inRes.TargetType != KInstruction || !inRes.Approved || inRes.LinkID == 0 {
+		t.Fatalf("unexpected instruction promote result: %+v", inRes)
+	}
+
+	// Request should now have all 3 inbound knowledge links.
+	reqLinks, err = r.s.ItemLinks(r.ctx, r.ana, LinkEnd{Type: KRequest, Ref: openReq.Ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reqLinks) != 3 {
+		t.Fatalf("request links count = %d, want 3: %+v", len(reqLinks), reqLinks)
+	}
+
+	// Viewer (bob) cannot promote ana's request.
+	if _, err := r.s.PromoteRequest(r.ctx, r.bob, openReq.Ref, PromoteRequestInput{To: "decision"}); err == nil {
+		t.Fatalf("viewer bob should not be allowed to promote ana's request")
+	}
+
+	// Token missing PermDesignWrite cannot promote to decision.
+	restricted := *r.ana
+	restricted.Permissions = PermissionSet{PermRequestsRead: true, PermLinksWrite: true}
+	if _, err := r.s.PromoteRequest(r.ctx, &restricted, openReq.Ref, PromoteRequestInput{To: "decision"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("restricted token promote: err=%v, want ErrForbidden", err)
+	}
+}
+
+func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
+	r := newReqEnv(t)
+	now := r.s.nowMS()
+
+	// Find done status for r.p.
+	var doneStatusID int64
+	if err := r.s.db.R.QueryRow(`SELECT id FROM statuses WHERE project_id = ? AND category = 'done' LIMIT 1`, r.p.ID).Scan(&doneStatusID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 4 completed tasks:
+	// - t1: autonomous (0 escalations)
+	// - t2: autonomous (only a withdrawn request -> does not count as escalation)
+	// - t3: escalated via direct issue_id request
+	// - t4: escalated via session_id request filed during t4's agent_run (with issue_id NULL)
+	makeDone := func(title string) *IssueDetail {
+		t.Helper()
+		iss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE issues SET status_id = ?, resolved_at = ? WHERE id = ?`, doneStatusID, now-1000, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		return iss
+	}
+	_ = makeDone("Autonomous task 1")
+	t2 := makeDone("Autonomous task 2 with withdrawn request")
+	t3 := makeDone("Escalated task 3 direct")
+	t4 := makeDone("Escalated task 4 via run session")
+
+	// t2 withdrawn request
+	wReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     t2.Key,
+		Title:     "Withdrawn question on t2?",
+		Questions: []Question{{Question: "Withdrawn question on t2?"}},
+	})
+	if _, err := r.s.WithdrawRequest(r.ctx, r.agent, wReq.Ref, "figured it out"); err != nil {
+		t.Fatal(err)
+	}
+
+	// t3 direct answered request (with 600s latency) + promoted to decision
+	dReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     t3.Key,
+		Title:     "Should t3 use batch inserts?",
+		Questions: []Question{{Question: "Should t3 use batch inserts?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, dReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Yes, batch 100 rows at a time."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET created_at = ?, decided_at = ? WHERE id = ?`,
+		now-int64(20*time.Minute/time.Millisecond), now-int64(10*time.Minute/time.Millisecond), dReq.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.PromoteRequest(r.ctx, r.ana, dReq.Ref, PromoteRequestInput{To: "decision"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// t4 in-run session escalation (issue_id NULL, created during agent_run)
+	runStart := now - int64(3*time.Hour/time.Millisecond)
+	runEnd := now - int64(1*time.Hour/time.Millisecond)
+	if _, err := r.s.db.W.Exec(`INSERT INTO agent_runs(issue_id, agent, user_id, session_id, started_at, ended_at, outcome) VALUES (?,?,?,?,?,?,?)`,
+		t4.ID, "claude-code", r.ana.ID(), r.session, runStart, runEnd, "done"); err != nil {
+		t.Fatal(err)
+	}
+	openOld := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Need credentials for t4 integration test?",
+		Questions: []Question{{Question: "Need credentials for t4 integration test?"}},
+	})
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET created_at = ? WHERE id = ?`, runStart+60_000, openOld.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger one open_dedup and one precedent_hit
+	if _, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Need credentials for t4 integration test?",
+		Questions: []Question{{Question: "Need credentials for t4 integration test?"}},
+	}); err != nil || created {
+		t.Fatalf("expected open dedup: created=%v err=%v", created, err)
+	}
+	if _, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project:     r.p.Key,
+		Title:       "Should t3 use batch inserts?",
+		RecordCheck: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := r.s.RequestReport(r.ctx, r.ana, RequestsReportQuery{Project: r.p.Key, Days: 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Total != 3 {
+		t.Fatalf("rep.Total = %d, want 3", rep.Total)
+	}
+	if rep.Backlog.Open != 1 {
+		t.Fatalf("rep.Backlog.Open = %d, want 1", rep.Backlog.Open)
+	}
+	if rep.Latency.Decided != 1 || rep.Latency.MedianSeconds < 590 || rep.Latency.MedianSeconds > 610 {
+		t.Fatalf("rep.Latency = %+v, want decided=1 median~600s", rep.Latency)
+	}
+	if rep.Deflection.OpenDedupHits != 1 || rep.Deflection.PrecedentHits != 1 || rep.Deflection.TotalDeflections != 2 || rep.Deflection.PromotedCount != 1 {
+		t.Fatalf("rep.Deflection = %+v, want open_dedup=1 precedent=1 total=2 promoted=1", rep.Deflection)
+	}
+	if rep.Autonomy.CompletedTasks != 4 || rep.Autonomy.AutonomousTasks != 2 || rep.Autonomy.EscalatedTasks != 2 || rep.Autonomy.AutonomyRatePct != 50.0 {
+		t.Fatalf("rep.Autonomy = %+v, want 2/4 = 50.0%%", rep.Autonomy)
+	}
+	if !strings.EqualFold(rep.Project, r.p.Key) {
+		t.Fatalf("rep.Project = %q, want %q", rep.Project, r.p.Key)
+	}
+
+	// Viewer (bob) querying -p PROJECT must NOT see ana's deflection events.
+	bobRep, err := r.s.RequestReport(r.ctx, r.bob, RequestsReportQuery{Project: r.p.Key, Days: 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bobRep.Deflection.OpenDedupHits != 0 || bobRep.Deflection.PrecedentHits != 0 || bobRep.Deflection.TotalDeflections != 0 {
+		t.Fatalf("viewer bob saw ana's deflection events: %+v", bobRep.Deflection)
+	}
+}

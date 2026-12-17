@@ -321,8 +321,10 @@ type RequestInput struct {
 	Blocking bool `json:"blocking"`
 	// ClosesWhen: conditions that close the request when one holds (WP-126).
 	ClosesWhen []WatchInput `json:"closes_when"`
-	Source     string       `json:"-"` // requestAuto: filed by Waypoint from the end of a turn (WP-96)
-	envRead    *EnvReadAsk
+	// Force skips pre-ask open-request dedup (WP-2515).
+	Force   bool   `json:"force,omitempty"`
+	Source  string `json:"-"` // requestAuto: filed by Waypoint from the end of a turn (WP-96)
+	envRead *EnvReadAsk
 }
 
 var requestRefRE = lazyre.New(`(?i)^(?:([^:]+):)?r-?(\d+)$`)
@@ -1111,6 +1113,13 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			return dup, false, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return 0, false, err
+		}
+	}
+	if in.Kind == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" {
+		if dupID, ok, err := s.findOpenDuplicateQuestionTx(ctx, t, actor, projectID, issueID, in, at); err != nil {
+			return 0, false, err
+		} else if ok {
+			return dupID, false, nil
 		}
 	}
 	var number int

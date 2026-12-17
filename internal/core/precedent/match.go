@@ -1,0 +1,845 @@
+package precedent
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Candidate and hit kinds for deterministic precedent lookup (WP-2515).
+const (
+	KindOpenRequest     = "open_request"
+	KindAnsweredRequest = "answered_request"
+	KindDecision        = "decision"
+	KindGlossary        = "glossary"
+
+	DefaultMaxHits          = 3
+	DefaultMaxHintChars     = 600
+	DefaultMaxAnsweredItems = 3
+	DefaultMaxAnsweredChars = 500
+	DefaultMinScore         = 0.35
+
+	MaxHitTitleRunes   = 80
+	MaxHitSummaryRunes = 140
+)
+
+// Query describes a question or task topic being checked for duplicates or precedent.
+type Query struct {
+	Title         string
+	Question      string
+	Body          string
+	ProjectKey    string
+	IssueID       int64
+	ParentIssueID int64
+}
+
+// Candidate is an existing request, decision, or glossary term to compare against.
+type Candidate struct {
+	Kind       string
+	ID         int64
+	Ref        string
+	Title      string
+	Body       string
+	Answer     string
+	State      string
+	ProjectKey string
+	IssueID    int64
+	UpdatedAt  int64
+	FTSRank    float64
+}
+
+// Hit is a ranked, compact precedent or duplicate match.
+type Hit struct {
+	Kind       string  `json:"kind"`
+	ID         int64   `json:"id"`
+	Ref        string  `json:"ref,omitempty"`
+	Title      string  `json:"title"`
+	Summary    string  `json:"summary"`
+	State      string  `json:"state,omitempty"`
+	ProjectKey string  `json:"project_key,omitempty"`
+	Score      float64 `json:"score"`
+	OpenCmd    string  `json:"open_cmd,omitempty"`
+}
+
+// LookupResult is the output of pre-ask dedup and precedent lookup.
+type LookupResult struct {
+	OpenDuplicate *Hit   `json:"open_duplicate,omitempty"`
+	Hits          []Hit  `json:"hits"`
+	HintText      string `json:"hint_text,omitempty"`
+}
+
+// AnsweredSummary is a compact one-line representation of a decided request
+// for wp next and wp brief surfaces.
+type AnsweredSummary struct {
+	ID        int64  `json:"id"`
+	Ref       string `json:"ref"`
+	Title     string `json:"title"`
+	Answer    string `json:"answer"`
+	State     string `json:"state"`
+	IssueKey  string `json:"issue_key,omitempty"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+}
+
+// RankOptions configures RankPrecedents.
+type RankOptions struct {
+	MaxHits  int
+	MinScore float64
+	MaxChars int
+}
+
+var stopwords = map[string]bool{
+	"the": true, "a": true, "an": true, "is": true, "are": true,
+	"to": true, "for": true, "of": true, "in": true, "on": true,
+	"with": true, "should": true, "we": true, "can": true, "do": true,
+	"does": true, "this": true, "that": true, "it": true, "be": true,
+	"or": true, "and": true, "if": true, "please": true, "how": true,
+	"what": true, "which": true, "when": true, "where": true, "why": true,
+	"from": true, "by": true, "at": true, "as": true, "about": true,
+	"into": true, "have": true, "has": true, "not": true, "use": true,
+	"using": true, "our": true, "your": true, "my": true, "you": true,
+	"i": true, "will": true, "would": true, "could": true, "may": true,
+	"might": true, "need": true, "want": true, "there": true, "here": true,
+	"any": true, "some": true, "all": true, "no": true, "yes": true,
+	"than": true, "then": true, "so": true, "but": true,
+}
+
+var (
+	anchorIssueRE = regexp.MustCompile(`(?i)\b([A-Z][A-Z0-9]{1,9})-(\d+)\b`)
+	anchorADRRE   = regexp.MustCompile(`(?i)\b(?:[A-Z][A-Z0-9]{1,9}-)?ADR-?(\d+)\b`)
+	anchorReqRE   = regexp.MustCompile(`(?i)\b(?:[A-Z0-9]+:)?R-?(\d+)\b`)
+	anchorPRRE    = regexp.MustCompile(`(?i)(?:\bPR\s*#?|\B#)(\d+)\b`)
+	anchorVerRE   = regexp.MustCompile(`(?i)\bv(\d+(?:\.\d+)*)\b`)
+	anchorNumRE   = regexp.MustCompile(`\b(\d+)\b`)
+)
+
+// Normalize lowercases s, strips markdown and punctuation, and collapses whitespace.
+func Normalize(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := true
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// Tokens extracts normalized, deduplicated content tokens from s, stripping
+// common English stopwords and applying light plural stemming.
+func Tokens(s string) []string {
+	norm := Normalize(s)
+	if norm == "" {
+		return nil
+	}
+	fields := strings.Fields(norm)
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		if stopwords[f] {
+			continue
+		}
+		if len(f) == 1 && !isAllDigits(f) {
+			continue
+		}
+		tok := stemLight(f)
+		if tok == "" || stopwords[tok] || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	return out
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func stemLight(w string) string {
+	if len(w) < 4 || isAllDigits(w) {
+		return w
+	}
+	if strings.HasSuffix(w, "ies") && len(w) >= 5 {
+		return w[:len(w)-3] + "y"
+	}
+	if strings.HasSuffix(w, "es") && len(w) >= 5 {
+		base := w[:len(w)-2]
+		if strings.HasSuffix(base, "sh") || strings.HasSuffix(base, "ch") ||
+			strings.HasSuffix(base, "x") || strings.HasSuffix(base, "z") || strings.HasSuffix(base, "s") {
+			return base
+		}
+	}
+	if strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && !strings.HasSuffix(w, "us") && !strings.HasSuffix(w, "is") {
+		return w[:len(w)-1]
+	}
+	return w
+}
+
+type anchorSet struct {
+	byKind map[string]map[string]bool
+	strong map[string]bool
+	all    map[string]bool
+}
+
+func extractAnchors(s string) anchorSet {
+	as := anchorSet{
+		byKind: map[string]map[string]bool{},
+		strong: map[string]bool{},
+		all:    map[string]bool{},
+	}
+	add := func(kind, val string, strong bool) {
+		if as.byKind[kind] == nil {
+			as.byKind[kind] = map[string]bool{}
+		}
+		as.byKind[kind][val] = true
+		as.all[kind+":"+val] = true
+		if strong {
+			as.strong[kind+":"+val] = true
+		}
+	}
+	// Strip matched strong spans so their embedded digits are not re-counted as plain numbers.
+	masked := s
+	for _, m := range anchorADRRE.FindAllStringSubmatch(s, -1) {
+		add("adr", m[1], true)
+	}
+	masked = anchorADRRE.ReplaceAllString(masked, " ")
+	for _, m := range anchorReqRE.FindAllStringSubmatch(masked, -1) {
+		add("req", m[1], true)
+	}
+	masked = anchorReqRE.ReplaceAllString(masked, " ")
+	for _, m := range anchorIssueRE.FindAllStringSubmatch(masked, -1) {
+		add("issue", strings.ToLower(m[1])+"-"+m[2], true)
+	}
+	masked = anchorIssueRE.ReplaceAllString(masked, " ")
+	for _, m := range anchorPRRE.FindAllStringSubmatch(masked, -1) {
+		add("pr", m[1], true)
+	}
+	masked = anchorPRRE.ReplaceAllString(masked, " ")
+	for _, m := range anchorVerRE.FindAllStringSubmatch(masked, -1) {
+		add("ver", strings.ToLower(m[1]), false)
+	}
+	masked = anchorVerRE.ReplaceAllString(masked, " ")
+	for _, m := range anchorNumRE.FindAllStringSubmatch(masked, -1) {
+		add("num", m[1], false)
+	}
+	return as
+}
+
+// HasConflictingAnchors reports whether a and b both contain explicit entity or
+// numeric anchors (PR #680 vs #681, WP-10 vs WP-11, Decision item 0 vs 1, v1 vs v2)
+// that are disjoint. When true, the two texts refer to distinct entities/items
+// and must not be deduplicated as the same request.
+func HasConflictingAnchors(a, b string) bool {
+	aa := extractAnchors(a)
+	ab := extractAnchors(b)
+	if len(aa.all) == 0 || len(ab.all) == 0 {
+		return false
+	}
+	// If both texts have anchors in the same category and share none in that category,
+	// they name distinct items (e.g., PR #680 vs PR #681 on the same issue).
+	for kind, setA := range aa.byKind {
+		setB := ab.byKind[kind]
+		if len(setB) == 0 {
+			continue
+		}
+		if !setsOverlap(setA, setB) {
+			return true
+		}
+	}
+	// If both carry anchors overall and share none at all, treat as conflicting.
+	return !setsOverlap(aa.all, ab.all)
+}
+
+func sharedStrongAnchor(a, b string) bool {
+	aa := extractAnchors(a)
+	ab := extractAnchors(b)
+	return setsOverlap(aa.strong, ab.strong)
+}
+
+func setsOverlap(a, b map[string]bool) bool {
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func tokenSet(toks []string) map[string]bool {
+	m := make(map[string]bool, len(toks))
+	for _, t := range toks {
+		m[t] = true
+	}
+	return m
+}
+
+func overlapMetrics(a, b map[string]bool) (shared int, jaccard, containment float64) {
+	if len(a) == 0 || len(b) == 0 {
+		return 0, 0, 0
+	}
+	for t := range a {
+		if b[t] {
+			shared++
+		}
+	}
+	if shared == 0 {
+		return 0, 0, 0
+	}
+	union := len(a) + len(b) - shared
+	minLen := len(a)
+	if len(b) < minLen {
+		minLen = len(b)
+	}
+	return shared, float64(shared) / float64(union), float64(shared) / float64(minLen)
+}
+
+func queryPrimaryText(q Query) string {
+	t := strings.TrimSpace(q.Title)
+	qs := strings.TrimSpace(q.Question)
+	switch {
+	case t == "":
+		return qs
+	case qs == "" || strings.EqualFold(t, qs):
+		return t
+	default:
+		return t + " " + qs
+	}
+}
+
+func queryFullText(q Query) string {
+	base := queryPrimaryText(q)
+	if b := strings.TrimSpace(q.Body); b != "" && !strings.Contains(strings.ToLower(base), strings.ToLower(b)) {
+		if base == "" {
+			return b
+		}
+		return base + " " + TruncRunes(b, 400)
+	}
+	return base
+}
+
+func candidateMatchText(c Candidate) string {
+	t := strings.TrimSpace(c.Title)
+	b := strings.TrimSpace(c.Body)
+	if b == "" {
+		return t
+	}
+	if t == "" {
+		return TruncRunes(b, 400)
+	}
+	return t + " " + TruncRunes(b, 400)
+}
+
+// MatchOpenDuplicate checks whether q duplicates an already-open question request.
+// Returns nil when no high-confidence duplicate is found.
+func MatchOpenDuplicate(q Query, open []Candidate) *Hit {
+	qPrimary := queryPrimaryText(q)
+	qNorm := Normalize(qPrimary)
+	qTitleNorm := Normalize(q.Title)
+	if qNorm == "" && qTitleNorm == "" {
+		return nil
+	}
+	qToks := tokenSet(Tokens(qPrimary))
+	var best *Hit
+	var bestUpdated int64
+	var bestID int64
+
+	for _, c := range open {
+		cTitleNorm := Normalize(c.Title)
+		cText := candidateMatchText(c)
+		cPrimaryNorm := Normalize(cText)
+
+		score := 0.0
+		exact := (qTitleNorm != "" && qTitleNorm == cTitleNorm) ||
+			(qNorm != "" && (qNorm == cTitleNorm || qNorm == cPrimaryNorm))
+		if exact && (len(cTitleNorm) >= 8 || len(qNorm) >= 8 || (q.IssueID > 0 && q.IssueID == c.IssueID)) {
+			score = 1.0
+		} else {
+			if HasConflictingAnchors(qPrimary, cText) {
+				continue
+			}
+			cToks := tokenSet(Tokens(c.Title))
+			if len(cToks) < 2 && c.Body != "" {
+				cToks = tokenSet(Tokens(cText))
+			}
+			shared, jaccard, containment := overlapMetrics(qToks, cToks)
+			minLen := len(qToks)
+			if len(cToks) < minLen {
+				minLen = len(cToks)
+			}
+			strongAnchor := sharedStrongAnchor(qPrimary, cText)
+
+			switch {
+			case q.IssueID > 0 && c.IssueID == q.IssueID && ((jaccard >= 0.55 && shared >= 2) || (strongAnchor && shared >= 1)):
+				score = maxFloat(0.75, jaccard)
+			case jaccard >= 0.70 && shared >= 3:
+				score = jaccard
+			case minLen >= 3 && containment >= 0.85:
+				score = containment * 0.95
+			case strongAnchor && shared >= 2 && jaccard >= 0.45:
+				score = maxFloat(0.70, jaccard+0.15)
+			}
+		}
+
+		if score <= 0 {
+			continue
+		}
+		if best == nil || score > best.Score || (score == best.Score && (c.UpdatedAt > bestUpdated || (c.UpdatedAt == bestUpdated && c.ID > bestID))) {
+			h := buildHit(c, KindOpenRequest, score)
+			best = &h
+			bestUpdated = c.UpdatedAt
+			bestID = c.ID
+		}
+	}
+	return best
+}
+
+// RankPrecedents deterministically scores answered requests, active decisions,
+// and glossary entries against q, returning at most MaxHits high-confidence hits.
+func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
+	maxHits := opts.MaxHits
+	if maxHits <= 0 {
+		maxHits = DefaultMaxHits
+	}
+	minScore := opts.MinScore
+	if minScore <= 0 {
+		minScore = DefaultMinScore
+	}
+
+	qAll := queryFullText(q)
+	qPrimary := queryPrimaryText(q)
+	qToks := tokenSet(Tokens(qAll))
+	qPrimaryToks := tokenSet(Tokens(qPrimary))
+	if len(qToks) == 0 && q.IssueID <= 0 && q.ParentIssueID <= 0 {
+		return nil
+	}
+	qNormPrimary := Normalize(qPrimary)
+
+	type scoredHit struct {
+		hit       Hit
+		updatedAt int64
+	}
+	byKey := map[string]scoredHit{}
+
+	for _, c := range cands {
+		if c.Kind == KindOpenRequest {
+			continue
+		}
+		cTitleNorm := Normalize(c.Title)
+		cTitleToks := tokenSet(Tokens(c.Title))
+		cBodyToks := tokenSet(Tokens(c.Body + " " + c.Answer))
+		cAllToks := make(map[string]bool, len(cTitleToks)+len(cBodyToks))
+		for t := range cTitleToks {
+			cAllToks[t] = true
+		}
+		for t := range cBodyToks {
+			cAllToks[t] = true
+		}
+
+		titleShared, titleJacc, titleCont := overlapMetrics(qToks, cTitleToks)
+		bodyShared, _, bodyCont := overlapMetrics(qToks, cBodyToks)
+		allShared, allJacc, _ := overlapMetrics(qToks, cAllToks)
+		_, primJacc, _ := overlapMetrics(qPrimaryToks, cTitleToks)
+
+		exactTitle := false
+		if cTitleNorm != "" && qNormPrimary != "" {
+			if qNormPrimary == cTitleNorm {
+				exactTitle = true
+			} else if len(cTitleNorm) >= 4 && strings.Contains(" "+qNormPrimary+" ", " "+cTitleNorm+" ") {
+				exactTitle = true
+			}
+		}
+		fullShortTitleMatch := len(cTitleToks) == 1 && titleShared == 1 && hasLongToken(cTitleToks, 4)
+
+		sameIssue := c.Kind == KindAnsweredRequest && q.IssueID > 0 && c.IssueID == q.IssueID
+		sameParent := c.Kind == KindAnsweredRequest && q.ParentIssueID > 0 && c.IssueID == q.ParentIssueID
+		strongAnchor := sharedStrongAnchor(qAll, c.Title+" "+c.Body)
+
+		qualified := allShared >= 2 || exactTitle || fullShortTitleMatch || sameIssue || sameParent || (strongAnchor && allShared >= 1)
+		if !qualified {
+			continue
+		}
+
+		// Weighted deterministic score: title overlap (2x weight) + body/answer overlap (1x weight).
+		titleSignal := maxFloat(titleJacc, maxFloat(titleCont*0.75, primJacc))
+		bodySignal := bodyCont * 0.5
+		score := (2.0*titleSignal + 1.0*bodySignal) / 3.0
+		score += allJacc * 0.25
+
+		if exactTitle {
+			score += 0.35
+		} else if fullShortTitleMatch {
+			score += 0.20
+		}
+		if sameIssue {
+			score += 0.45
+		} else if sameParent {
+			score += 0.36
+		}
+		if strongAnchor {
+			score += 0.20
+		}
+		if c.Kind == KindAnsweredRequest && HasConflictingAnchors(qPrimary, c.Title+" "+c.Body) {
+			score -= 0.45
+		}
+		if c.FTSRank > 0 {
+			bonus := c.FTSRank * 0.05
+			if bonus > 0.10 {
+				bonus = 0.10
+			}
+			score += bonus
+		}
+		if score > 1.0 {
+			score = 1.0
+		}
+		if score < minScore {
+			continue
+		}
+		// Require at least 1 meaningful body/title overlap or same-issue provenance.
+		if titleShared == 0 && bodyShared == 0 && !sameIssue && !sameParent {
+			continue
+		}
+
+		h := buildHit(c, c.Kind, score)
+		k := fmt.Sprintf("%s:%d", h.Kind, h.ID)
+		if prev, ok := byKey[k]; !ok || h.Score > prev.hit.Score {
+			byKey[k] = scoredHit{hit: h, updatedAt: c.UpdatedAt}
+		}
+	}
+
+	list := make([]scoredHit, 0, len(byKey))
+	for _, s := range byKey {
+		list = append(list, s)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].hit.Score != list[j].hit.Score {
+			return list[i].hit.Score > list[j].hit.Score
+		}
+		if list[i].updatedAt != list[j].updatedAt {
+			return list[i].updatedAt > list[j].updatedAt
+		}
+		return list[i].hit.ID > list[j].hit.ID
+	})
+	if len(list) > maxHits {
+		list = list[:maxHits]
+	}
+	out := make([]Hit, len(list))
+	for i, s := range list {
+		out[i] = s.hit
+	}
+	return out
+}
+
+func hasLongToken(set map[string]bool, minLen int) bool {
+	for t := range set {
+		if len(t) >= minLen && !isAllDigits(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func buildHit(c Candidate, kind string, score float64) Hit {
+	openCmd := ""
+	switch kind {
+	case KindOpenRequest, KindAnsweredRequest:
+		if c.Ref != "" {
+			openCmd = "wp request show " + c.Ref
+		}
+	case KindDecision:
+		if c.Ref != "" {
+			openCmd = "wp spec " + c.Ref
+		} else if c.ID > 0 {
+			openCmd = fmt.Sprintf("wp design show %d", c.ID)
+		}
+	case KindGlossary:
+		if c.Title != "" {
+			openCmd = fmt.Sprintf("wp define %q", SingleLine(c.Title))
+		}
+	}
+	return Hit{
+		Kind:       kind,
+		ID:         c.ID,
+		Ref:        c.Ref,
+		Title:      TruncRunes(SingleLine(c.Title), MaxHitTitleRunes),
+		Summary:    ExtractSummary(c, MaxHitSummaryRunes),
+		State:      c.State,
+		ProjectKey: c.ProjectKey,
+		Score:      score,
+		OpenCmd:    openCmd,
+	}
+}
+
+// SingleLine collapses newlines and runs of whitespace into single spaces.
+func SingleLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// TruncRunes truncates s to at most maxRunes runes, appending "…" if cut.
+func TruncRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	r := []rune(s)
+	return strings.TrimSpace(string(r[:maxRunes-1])) + "…"
+}
+
+// ExtractSummary extracts a compact one-line summary (at most maxRunes) for c.
+func ExtractSummary(c Candidate, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = MaxHitSummaryRunes
+	}
+	var raw string
+	switch c.Kind {
+	case KindAnsweredRequest, KindOpenRequest:
+		raw = strings.TrimSpace(c.Answer)
+		if raw == "" {
+			raw = strings.TrimSpace(c.State)
+		}
+	case KindDecision:
+		raw = extractDecisionBody(c.Body)
+	case KindGlossary:
+		raw = firstSentence(c.Body)
+	default:
+		raw = firstSentence(c.Body)
+	}
+	return TruncRunes(SingleLine(raw), maxRunes)
+}
+
+func extractDecisionBody(body string) string {
+	lines := strings.Split(body, "\n")
+	// Prefer an explicit "## Decision" section when present.
+	for i, line := range lines {
+		trim := strings.TrimSpace(line)
+		low := strings.ToLower(strings.TrimLeft(trim, "# "))
+		if strings.HasPrefix(trim, "#") && (low == "decision" || strings.HasPrefix(low, "decision:") || strings.HasPrefix(low, "decision ")) {
+			var sec []string
+			for j := i + 1; j < len(lines); j++ {
+				t := strings.TrimSpace(lines[j])
+				if strings.HasPrefix(t, "#") {
+					break
+				}
+				if t != "" {
+					sec = append(sec, t)
+					if len(sec) >= 2 {
+						break
+					}
+				}
+			}
+			if len(sec) > 0 {
+				return firstSentence(strings.Join(sec, " "))
+			}
+		}
+	}
+	// Fall back to the first non-heading content line(s).
+	var content []string
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			if len(content) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "#") {
+			continue
+		}
+		content = append(content, t)
+		if len(content) >= 2 {
+			break
+		}
+	}
+	if len(content) == 0 {
+		return firstSentence(body)
+	}
+	return firstSentence(strings.Join(content, " "))
+}
+
+func firstSentence(s string) string {
+	s = SingleLine(s)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, ". "); idx > 0 && idx < 160 {
+		return s[:idx+1]
+	}
+	return s
+}
+
+func kindLabel(k string) string {
+	switch k {
+	case KindOpenRequest:
+		return "open"
+	case KindAnsweredRequest:
+		return "answered"
+	case KindDecision:
+		return "decision"
+	case KindGlossary:
+		return "glossary"
+	default:
+		return k
+	}
+}
+
+// FormatHints renders up to maxHits precedent hits into a strictly budgeted
+// compact block (len <= maxChars, default 600).
+func FormatHints(hits []Hit, maxHits, maxChars int) string {
+	if len(hits) == 0 {
+		return ""
+	}
+	if maxHits <= 0 {
+		maxHits = DefaultMaxHits
+	}
+	if maxChars <= 0 {
+		maxChars = DefaultMaxHintChars
+	}
+	if len(hits) > maxHits {
+		hits = hits[:maxHits]
+	}
+	var lines []string
+	used := 0
+	for _, h := range hits {
+		line := formatHitLine(h, MaxHitTitleRunes, MaxHitSummaryRunes)
+		sep := 0
+		if len(lines) > 0 {
+			sep = 1
+		}
+		if used+sep+len(line) > maxChars {
+			rem := maxChars - used - sep
+			if rem < 40 {
+				if len(lines) == 0 && maxChars > 0 {
+					lines = append(lines, truncBytes(line, maxChars))
+				}
+				break
+			}
+			line = truncBytes(line, rem)
+		}
+		lines = append(lines, line)
+		used += sep + len(line)
+		if used >= maxChars {
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatHitLine(h Hit, titleCap, summaryCap int) string {
+	title := TruncRunes(SingleLine(h.Title), titleCap)
+	summary := TruncRunes(SingleLine(h.Summary), summaryCap)
+	var b strings.Builder
+	fmt.Fprintf(&b, "- [%s]", kindLabel(h.Kind))
+	if h.Ref != "" {
+		b.WriteByte(' ')
+		b.WriteString(h.Ref)
+	}
+	if title != "" {
+		b.WriteByte(' ')
+		b.WriteString(title)
+	}
+	if summary != "" {
+		b.WriteString(" -> ")
+		b.WriteString(summary)
+	}
+	if h.OpenCmd != "" {
+		fmt.Fprintf(&b, " (%s)", h.OpenCmd)
+	}
+	return b.String()
+}
+
+// FormatAnsweredBlock renders up to maxItems compact answered requests under
+// header, strictly bounded to at most maxChars bytes (default 500).
+func FormatAnsweredBlock(header string, items []AnsweredSummary, maxItems, maxChars int) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if maxItems <= 0 {
+		maxItems = DefaultMaxAnsweredItems
+	}
+	if maxChars <= 0 {
+		maxChars = DefaultMaxAnsweredChars
+	}
+	if len(items) > maxItems {
+		items = items[:maxItems]
+	}
+	var b strings.Builder
+	if header != "" {
+		if !strings.HasSuffix(header, "\n") {
+			header += "\n"
+		}
+		if len(header) >= maxChars {
+			return truncBytes(header, maxChars)
+		}
+		b.WriteString(header)
+	}
+	added := 0
+	for _, it := range items {
+		title := TruncRunes(SingleLine(it.Title), 64)
+		ans := TruncRunes(SingleLine(it.Answer), 100)
+		if ans == "" {
+			ans = it.State
+		}
+		line := fmt.Sprintf("  - %s %s -> %s (wp request show %s)\n", it.Ref, title, ans, it.Ref)
+		if b.Len()+len(line) > maxChars {
+			rem := maxChars - b.Len()
+			if rem < 32 {
+				break
+			}
+			line = truncBytes(strings.TrimSuffix(line, "\n"), rem-1) + "\n"
+		}
+		b.WriteString(line)
+		added++
+		if b.Len() >= maxChars {
+			break
+		}
+	}
+	if added == 0 {
+		return ""
+	}
+	return b.String()
+}
+
+func truncBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	ellipsis := "…"
+	if maxBytes <= len(ellipsis) {
+		return s[:maxBytes]
+	}
+	limit := maxBytes - len(ellipsis)
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return strings.TrimRight(s[:limit], " ") + ellipsis
+}

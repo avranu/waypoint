@@ -14,12 +14,13 @@ import (
 
 // Kinds of item a link can join.
 const (
-	KIssue    = "issue"
-	KPage     = "page"
-	KGlossary = "glossary"
-	KDesign   = "design"
-	KFile     = "file"
-	KURL      = "url"
+	KIssue       = "issue"
+	KPage        = "page"
+	KGlossary    = "glossary"
+	KDesign      = "design"
+	KInstruction = "instruction"
+	KFile        = "file"
+	KURL         = "url"
 )
 
 // LinkRels are the relations a link can have; "mentions" links come from
@@ -301,6 +302,27 @@ func (s *Service) end(ctx context.Context, q queryer, e LinkEnd, scope *int64) (
 			return "", 0, "", notFound(typ + " " + strconvQuote(ref))
 		}
 		return typ, r, "", nil
+	case KRequest:
+		if e.ID != 0 {
+			return typ, e.ID, "", nil
+		}
+		if n, perr := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); perr == nil {
+			return typ, n, "", nil
+		}
+		key := cmp(strings.TrimSpace(e.Key), ref)
+		if key == "" {
+			return "", 0, "", invalid("which request? Give its id or reference")
+		}
+		id, err = s.resolveRequestIDLoose(ctx, q, key, scope)
+		return typ, id, "", err
+	case KInstruction:
+		if e.ID != 0 {
+			return typ, e.ID, "", nil
+		}
+		if n, perr := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); perr == nil {
+			return typ, n, "", nil
+		}
+		return "", 0, "", invalid("which instruction? Give its id")
 	case KFile:
 		ref = strings.TrimPrefix(strings.TrimSpace(ref), "./")
 		if ref == "" || len(ref) > 500 || strings.ContainsAny(ref, "\n\r\x00") {
@@ -313,18 +335,22 @@ func (s *Service) end(ctx context.Context, q queryer, e LinkEnd, scope *int64) (
 		}
 		return typ, 0, ref, nil
 	}
-	return "", 0, "", invalid("can't link a %q; link issues, pages, glossary terms, design notes, files or URLs", typ)
+	return "", 0, "", invalid("can't link a %q; link issues, pages, glossary terms, design notes, requests, instructions, files or URLs", typ)
 }
 
 func strconvQuote(s string) string { return strconv.Quote(s) }
 
 // splitTarget reads a link target written as text: "APP-12", "page:4",
-// "glossary:Claim", "design:12", "file:path", a URL, or a bare repo path.
+// "glossary:Claim", "design:12", "request:WP:R-3", "file:path", a URL, or a bare repo path.
 func splitTarget(ref string) (string, string) {
 	if t, rest, ok := strings.Cut(ref, ":"); ok {
 		switch strings.ToLower(t) {
 		case "issue", "page", "glossary", "design", "file", "url":
 			return strings.ToLower(t), strings.TrimSpace(rest)
+		case "request", "req":
+			return KRequest, strings.TrimSpace(rest)
+		case "instruction", "instr":
+			return KInstruction, strings.TrimSpace(rest)
 		case "term":
 			return KGlossary, strings.TrimSpace(rest)
 		case "note", "spec":
@@ -660,6 +686,10 @@ func (s *Service) kitem(ctx context.Context, actor *Actor, typ string, id int64,
 			st = "proposed"
 		}
 		return &KItem{Type: KDesign, ID: n.ID, Key: n.Code, Title: n.Title, Kind: n.Kind, State: st, ProjectKey: n.ProjectKey}, nil
+	case KRequest:
+		return s.requestKItem(ctx, q, actor, id)
+	case KInstruction:
+		return s.instructionKItem(ctx, q, actor, id)
 	case KFile:
 		return &KItem{Type: KFile, Ref: ref, Title: ref}, nil
 	case KURL:
@@ -715,8 +745,12 @@ func (s *Service) canEditSource(ctx context.Context, q queryer, actor *Actor, ty
 			return nil, err
 		}
 		return n.ProjectID, nil
+	case KRequest:
+		return s.canEditRequestSource(ctx, q, actor, id)
+	case KInstruction:
+		return s.canEditInstructionSource(ctx, q, actor, id)
 	}
-	return nil, invalid("links start from an issue, page, glossary term or design note")
+	return nil, invalid("links start from an issue, page, glossary term, design note, request or instruction")
 }
 
 // AddItemLink links two items. Page↔issue links go to the pages' own list.
@@ -877,6 +911,10 @@ func (s *Service) kitemTx(ctx context.Context, t *tx, actor *Actor, typ string, 
 		_, _, err = s.glossaryFor(ctx, t, actor, id, RoleViewer)
 	case KDesign:
 		_, _, err = s.designFor(ctx, t, actor, id, RoleViewer)
+	case KRequest:
+		_, err = s.requestKItem(ctx, t, actor, id)
+	case KInstruction:
+		_, err = s.instructionKItem(ctx, t, actor, id)
 	}
 	return err == nil, err
 }
@@ -960,7 +998,7 @@ func (s *Service) ItemLinks(ctx context.Context, actor *Actor, at LinkEnd) ([]*L
 		return nil, err
 	}
 	if typ == KFile || typ == KURL {
-		return nil, invalid("list links of an issue, page, glossary term or design note")
+		return nil, invalid("list links of an issue, page, glossary term, design note, request or instruction")
 	}
 	if _, err := s.kitem(ctx, actor, typ, id, ""); err != nil {
 		return nil, err
