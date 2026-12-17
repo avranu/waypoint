@@ -260,8 +260,9 @@ function RunnerRow({
         <dd className="min-w-0">
           {r.allowed_dirs.length === 0 ? (
             <span className="text-muted">
-              None, so only coding agents on a fresh checkout run here. Start the runner with{' '}
-              <code className="font-mono">--allow DIR</code> to allow commands and changes.
+              None, so only coding agents on a fresh checkout run here. Run{' '}
+              <code className="font-mono">wp runner allow DIR</code> on {r.name} to allow commands
+              and changes.
             </span>
           ) : (
             <ul className="flex flex-wrap gap-1.5">

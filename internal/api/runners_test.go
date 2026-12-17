@@ -508,3 +508,74 @@ func TestRunnerPollRemovedReturnsCode(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowRunnerDirAPI(t *testing.T) {
+	ts, svc := setup(t)
+	ctx := context.Background()
+	mk := func(name string, admin bool) (*core.Actor, *client) {
+		u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: name, Email: name + "@example.com", Password: "correct horse battery", IsAdmin: admin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &core.Actor{User: u}
+		tok, _, err := svc.CreateToken(ctx, a, core.TokenSpec{Name: "tok"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, &client{t: t, base: ts.URL, http: http.DefaultClient, token: tok}
+	}
+	robin, rc := mk("robin", true)
+	_, bc := mk("bob", false)
+	agentTok, _, _ := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "claude", Agent: "anthropic/claude-code"})
+	agent := &client{t: t, base: ts.URL, http: http.DefaultClient, token: agentTok}
+
+	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{
+		Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "v1",
+		AllowedDirs: []string{"/projects"},
+		Features:    []string{core.FeatureLiveAllow},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if code, b := agent.do("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/homelab"}); code != http.StatusForbidden {
+		t.Fatalf("agent allow: %d %s", code, b)
+	}
+	if code, b := bc.do("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/homelab"}); code != http.StatusNotFound {
+		t.Fatalf("other user allow: %d %s", code, b)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		var work struct {
+			Allow []core.RunnerAllowOp `json:"allow"`
+		}
+		if code := rc.json("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 2.0}, &work); code != 200 || len(work.Allow) != 1 || work.Allow[0].Dir != "/srv/homelab" {
+			done <- context.DeadlineExceeded
+			return
+		}
+		if code, _ := rc.do("POST", "/api/v1/runner/register", map[string]any{
+			"name": "chiron", "hostname": "chiron", "os": "linux", "arch": "amd64", "version": "v1",
+			"allowed_dirs": []string{"/projects", "/srv/homelab"},
+			"features":     []string{core.FeatureLiveAllow},
+		}); code != 200 {
+			done <- context.Canceled
+			return
+		}
+		done <- nil
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	var updated struct {
+		AllowedDirs []string `json:"allowed_dirs"`
+	}
+	if code := rc.json("POST", "/api/v1/runners/"+rid(r.ID)+"/allow", map[string]any{"dir": "/srv/homelab"}, &updated); code != 200 {
+		t.Fatalf("allow endpoint returned %d", code)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("runner poll/register goroutine: %v", err)
+	}
+	if len(updated.AllowedDirs) != 2 || updated.AllowedDirs[1] != "/srv/homelab" {
+		t.Fatalf("updated allowed_dirs = %v", updated.AllowedDirs)
+	}
+}

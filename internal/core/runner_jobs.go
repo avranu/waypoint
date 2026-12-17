@@ -676,7 +676,7 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 	if !slices.ContainsFunc(candidates, func(r *Runner) bool { return runnerCanTake(r, needs) }) {
 		switch {
 		case needs.dir != "" && !slices.ContainsFunc(candidates, func(r *Runner) bool { return dirAllowed(needs.dir, r.AllowedDirs) }):
-			return nil, invalid("no runner allows %s (start the runner with --allow)", needs.dir)
+			return nil, dirNotAllowedError(needs.dir, candidates)
 		case (needs.kind == JobReview || needs.kind == JobAudit) && slices.ContainsFunc(candidates, func(r *Runner) bool {
 			n := needs
 			n.kind = ""

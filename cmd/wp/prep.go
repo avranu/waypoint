@@ -320,7 +320,7 @@ func (p *runnerProc) prepTasks(ctx context.Context) {
 			continue
 		}
 		for _, d := range due {
-			dir, err := resolveDir(d.Dir, p.allowed)
+			dir, err := resolveDir(d.Dir, p.allowedDirs())
 			if err == nil {
 				_, err = p.c.prepTask(ctx, dir, d.Key)
 			}

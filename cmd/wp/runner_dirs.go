@@ -68,7 +68,7 @@ func resolveDir(dir string, allowed []string) (string, error) {
 		}
 	}
 	if len(allowed) == 0 {
-		return "", errors.New("this runner allows no directories (start it with --allow DIR)")
+		return "", fmt.Errorf("this runner allows no directories; run: wp runner allow %s", shellQuoteArg(dir))
 	}
 	real, err := filepath.EvalSymlinks(filepath.Clean(dir))
 	if err != nil {
@@ -82,7 +82,7 @@ func resolveDir(dir string, allowed []string) (string, error) {
 			return real, nil
 		}
 	}
-	return "", fmt.Errorf("%s is outside the directories this runner allows", dir)
+	return "", fmt.Errorf("%s is outside the directories this runner allows; run: wp runner allow %s", dir, shellQuoteArg(dir))
 }
 
 // withinDir resolves rel (a path from a job, slash separated) under root and

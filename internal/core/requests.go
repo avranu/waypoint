@@ -156,10 +156,18 @@ type RequestCell struct {
 	// the directory it names (Dir, else its session's cwd): that one is a
 	// runner job's worktree, removed when the job ended. CantRunIn says why
 	// there is nowhere to run it instead (WP-2279).
-	RunsIn    string     `json:"runs_in,omitempty"`
-	CantRunIn string     `json:"cant_run_in,omitempty"`
-	Runs      []*CellRun `json:"runs"`
-	id        int64
+	RunsIn    string `json:"runs_in,omitempty"`
+	CantRunIn string `json:"cant_run_in,omitempty"`
+	// AllowDir, AllowCmd, RunnerID, and CanAllow are set when the directory
+	// Run would use is outside the machine's runner --allow roots (and is not
+	// a temporary runner job worktree), so the UI can show the exact fix
+	// command or allow it directly (WP-904).
+	AllowDir string     `json:"allow_dir,omitempty"`
+	AllowCmd string     `json:"allow_cmd,omitempty"`
+	RunnerID int64      `json:"runner_id,omitempty"`
+	CanAllow bool       `json:"can_allow,omitempty"`
+	Runs     []*CellRun `json:"runs"`
+	id       int64
 }
 
 // RequestResult is what applying or deciding produced.
@@ -193,10 +201,19 @@ type RequestSession struct {
 }
 
 // RequestRunner says whether a runner of the person looking is online on the
-// request's machine (WP-D17), so the page can offer it.
+// request's machine (WP-D17) and whether it can apply/run in the request's
+// directory, so the page can choose the right default and show remediation
+// when a path isn't allowed (WP-904).
 type RequestRunner struct {
-	Machine string `json:"machine"`
-	Online  bool   `json:"online"`
+	ID          int64    `json:"id,omitempty"`
+	Machine     string   `json:"machine"`
+	Online      bool     `json:"online"`
+	Dir         string   `json:"dir,omitempty"`
+	Allowed     *bool    `json:"allowed,omitempty"`
+	JobWorktree bool     `json:"job_worktree,omitempty"`
+	AllowedDirs []string `json:"allowed_dirs,omitempty"`
+	AllowCmd    string   `json:"allow_cmd,omitempty"`
+	CanAllow    bool     `json:"can_allow,omitempty"`
 }
 
 // Request is something an agent asks of a person.
@@ -923,12 +940,46 @@ func (s *Service) getRequest(ctx context.Context, actor *Actor, ref string, wait
 	}
 }
 
-// fillRunner says whether the actor has a runner online on the request's machine.
+// fillRunner says whether the actor has a runner online on the request's
+// machine and, for changes, whether the target directory is allowed or a
+// temporary runner job worktree (WP-904).
 func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 	if r.Session == nil || (r.Kind != RequestChange && r.Kind != RequestCommand && r.Kind != RequestAction) || !r.CanDecide {
 		return
 	}
-	r.Runner = &RequestRunner{Machine: r.Session.Machine, Online: runnerOnline(ctx, s, actor.ID(), r.Session.Machine)}
+	rn := s.runnerOnMachine(ctx, actor.ID(), r.Session.Machine)
+	rr := &RequestRunner{
+		Machine: r.Session.Machine,
+		Online:  runnerOnline(ctx, s, actor.ID(), r.Session.Machine),
+	}
+	if rn != nil {
+		rr.ID = rn.ID
+		rr.AllowedDirs = rn.AllowedDirs
+		rr.CanAllow = canRemoteAllow(rn)
+	}
+	if r.Kind == RequestChange {
+		dir, _ := changeTargetDir(r)
+		rr.Dir = dir
+		if clean, isWT := isJobWorktree(dir, rn); isWT {
+			f := false
+			rr.Dir = clean
+			rr.Allowed = &f
+			rr.JobWorktree = true
+			rr.CanAllow = false
+		} else if rn != nil && dir != "" {
+			ok := dirAllowed(dir, rn.AllowedDirs)
+			rr.Allowed = &ok
+			if !ok {
+				if clean, valid := cleanDir(dir); valid {
+					rr.Dir = clean
+					rr.AllowCmd = runnerAllowCommand(clean)
+				} else {
+					rr.AllowCmd = runnerAllowCommand(dir)
+				}
+			}
+		}
+	}
+	r.Runner = rr
 }
 
 var toolNameRE = lazyre.New(`^[A-Za-z0-9_.:*-]{1,100}$`)
@@ -2014,6 +2065,27 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 				}
 				if in.ApplyPath == "pr" && len(r.files) > 0 && r.files[0].Outside {
 					return invalid("%s changes files outside any git repository, so there is no pull request to open; approve it with --apply runner", r.Code)
+				}
+				if in.ApplyPath == "runner" {
+					dir, outside := changeTargetDir(r)
+					var machine string
+					if r.sessionID.Valid {
+						var cwd string
+						_ = t.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&machine, &cwd)
+						if !outside && dir == "" {
+							dir = cwd
+						}
+					}
+					var rn *Runner
+					if machine != "" {
+						rn = s.runnerOnMachine(ctx, actor.ID(), machine)
+					}
+					if clean, isWT := isJobWorktree(dir, rn); isWT {
+						if outside {
+							return invalid("%s targets temporary runner job worktree %s, which is removed when the job ends and can't be applied on a runner", r.Code, clean)
+						}
+						return invalid("%s was filed from temporary runner job worktree %s, which is removed when the job ends; open a pull request instead (--apply pr)", r.Code, clean)
+					}
 				}
 			}
 		case "deny":

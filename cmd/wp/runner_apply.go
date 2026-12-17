@@ -20,7 +20,7 @@ type applyConflict struct {
 // blob equals the job's base_sha (or the file doesn't exist, for ""). Then
 // it stages the files, commits if asked and pushes if asked.
 func (p *runnerProc) execApply(ctx context.Context, run *jobRun, in applyJob) outcome {
-	dir, err := resolveDir(in.Dir, p.allowed)
+	dir, err := resolveDir(in.Dir, p.allowedDirs())
 	if err != nil {
 		return failed("%v", err)
 	}

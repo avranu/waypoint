@@ -149,7 +149,8 @@ func runnerSelfEnv(allowed []string) []string {
 // execCommand runs a shell command in an allowed directory, streaming its
 // combined output, and kills its process group on timeout or cancel.
 func (p *runnerProc) execCommand(ctx context.Context, run *jobRun, in commandJob) outcome {
-	dir, err := resolveDir(in.Dir, p.allowed)
+	allowed := p.allowedDirs()
+	dir, err := resolveDir(in.Dir, allowed)
 	if err != nil {
 		return failed("%v", err)
 	}
@@ -167,7 +168,7 @@ func (p *runnerProc) execCommand(ctx context.Context, run *jobRun, in commandJob
 		}
 	}
 	extra[headlessJobEnv] = "1"
-	cmd.Env = append(jobEnv(os.Environ(), extra, in.KeepKeys), runnerSelfEnv(p.allowed)...)
+	cmd.Env = append(jobEnv(os.Environ(), extra, in.KeepKeys), runnerSelfEnv(allowed)...)
 	cmd.Stdout, cmd.Stderr = run.out, run.out
 	cmd.Stdin = nil
 	setProcGroup(cmd)

@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -62,6 +64,88 @@ func orNone(dirs []string) string {
 		return "no directories"
 	}
 	return strings.Join(dirs, ", ")
+}
+
+// isJobWorktree reports whether dir is inside a temporary runner job worktree
+// (either under rn.WorkDir when rn is known, or the default .../runner/work/job* layout).
+func isJobWorktree(dir string, rn *Runner) (clean string, ok bool) {
+	c, valid := cleanDir(dir)
+	if !valid {
+		return "", false
+	}
+	var work []string
+	if rn != nil && rn.WorkDir != "" {
+		work = []string{rn.WorkDir}
+	}
+	if _, job := jobWorktreeSubdir(c, work...); job {
+		return c, true
+	}
+	return c, false
+}
+
+// changeTargetDir returns the directory a change request applies to on a runner
+// and whether the change targets files outside a git repository.
+func changeTargetDir(r *Request) (dir string, outside bool) {
+	if len(r.files) > 0 && r.files[0].Outside {
+		return path.Dir(r.files[0].Path), true
+	}
+	if r.Session != nil {
+		return r.Session.Cwd, false
+	}
+	return "", false
+}
+
+// runnerAllowCommand formats the copy-pasteable command that adds dir to a
+// runner's allowed directories without restarting or dropping existing roots.
+func runnerAllowCommand(dir string) string {
+	if dir == "" {
+		return "wp runner allow DIR"
+	}
+	if strings.ContainsAny(dir, " \t\n'\"\\$`!&|;()<>*?[]{}~#") {
+		return "wp runner allow " + shQuote(dir)
+	}
+	return "wp runner allow " + dir
+}
+
+// canRemoteAllow reports whether a runner's owner can add an allowed directory
+// from Waypoint. Requires an online runner that supports live allow and already
+// has at least one locally-configured --allow directory, so a checkout-only
+// runner with zero --allow dirs can never be unlocked remotely.
+func canRemoteAllow(r *Runner) bool {
+	return r != nil && r.Online && len(r.AllowedDirs) > 0 && slices.Contains(r.Features, FeatureLiveAllow)
+}
+
+// dirNotAllowedError explains why no candidate runner allows dir, naming what
+// the candidate runner(s) currently allow and the exact command to fix it—
+// except for temporary runner job worktrees, which must never be added to
+// --allow (WP-904).
+func dirNotAllowedError(dir string, candidates []*Runner) error {
+	var work []string
+	for _, r := range candidates {
+		if r.WorkDir != "" {
+			work = append(work, r.WorkDir)
+		}
+	}
+	if c, ok := cleanDir(dir); ok {
+		if _, job := jobWorktreeSubdir(c, work...); job {
+			return invalid("no runner allows %s: it is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
+		}
+	}
+	if len(candidates) == 0 {
+		return invalid("no runner allows %s (run: %s)", dir, runnerAllowCommand(dir))
+	}
+	pick := candidates[0]
+	for _, r := range candidates {
+		if r.Online {
+			pick = r
+			break
+		}
+	}
+	parts := make([]string, 0, len(candidates))
+	for _, r := range candidates {
+		parts = append(parts, fmt.Sprintf("%s allows %s", r.Name, orNone(r.AllowedDirs)))
+	}
+	return invalid("no runner allows %s (%s). On %s, run: %s", dir, strings.Join(parts, "; "), pick.Name, runnerAllowCommand(dir))
 }
 
 // jobWorktreeSubdir reports whether the clean absolute, slash-separated dir
@@ -171,14 +255,27 @@ func (s *Service) fillRunsIn(ctx context.Context, actor *Actor, list []*Request)
 				}
 				loaded = true
 			}
-			got, err := s.commandDirOn(ctx, actor.ID(), runnerNamed(all, c.Machine), dir, repo)
+			rn := runnerNamed(all, c.Machine)
+			got, err := s.commandDirOn(ctx, actor.ID(), rn, dir, repo)
 			switch {
 			case errors.Is(err, ErrNoRunner):
 				// The page says there is no runner there already.
 			case err != nil:
 				c.CantRunIn = err.Error()
-			case got != dir:
-				c.RunsIn = got
+			default:
+				if got != dir {
+					c.RunsIn = got
+				}
+				if rn != nil && got != "" {
+					if clean, ok := cleanDir(got); ok && !dirAllowed(clean, rn.AllowedDirs) {
+						if _, job := jobWorktreeSubdir(clean, rn.WorkDir); !job {
+							c.AllowDir = clean
+							c.AllowCmd = runnerAllowCommand(clean)
+							c.RunnerID = rn.ID
+							c.CanAllow = canRemoteAllow(rn)
+						}
+					}
+				}
 			}
 		}
 	}

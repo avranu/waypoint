@@ -417,6 +417,7 @@ var routePermissions = map[string]core.Permission{
 	"POST /api/v1/runner/jobs/{id}/gateway":         core.PermRunnersHost,
 	"GET /api/v1/runner/jobs/{id}/gateway":          core.PermRunnersHost,
 	"POST /api/v1/runner/jobs/{id}/gateway/cancel":  core.PermRunnersHost,
+	"POST /api/v1/runners/{id}/allow":               core.PermRunnersHost,
 	"DELETE /api/v1/runners/{id}":                   core.PermRunnersHost,
 	"POST /api/v1/ci/report":                        core.PermCIReport,
 	"GET /api/v1/ci/usage":                          core.PermCIReport,

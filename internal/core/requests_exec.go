@@ -137,11 +137,17 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 		}
 		canPR = role >= RoleEditor
 	}
+	rn := s.runnerOnMachine(ctx, actor.ID(), machine)
+	cleanCwd, isWT := isJobWorktree(cwd, rn)
 	auto := choice == ""
 	path := choice
 	if auto {
 		path = "pr"
-		if cwd != "" && runnerOnline(ctx, s, actor.ID(), machine) {
+		canRun := cwd != "" && !isWT && runnerOnline(ctx, s, actor.ID(), machine)
+		if canRun && rn != nil && !dirAllowed(cwd, rn.AllowedDirs) && canPR {
+			canRun = false
+		}
+		if canRun {
 			path = "runner"
 		}
 	}
@@ -153,6 +159,12 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 		if cwd == "" {
 			if !auto || !canPR {
 				fail(RequestFailed, "This request has no worktree to apply in (it didn't come from a session); open a PR instead", RequestResult{})
+				return
+			}
+			path = "pr"
+		} else if isWT {
+			if !auto || !canPR {
+				fail(RequestFailed, fmt.Sprintf("This change was filed from temporary runner job worktree %s, which is removed when the job ends; open a PR instead", cleanCwd), RequestResult{})
 				return
 			}
 			path = "pr"
@@ -180,6 +192,10 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 		}
 	}
 	if !canPR {
+		if isWT {
+			fail(RequestFailed, fmt.Sprintf("This change was filed from temporary runner job worktree %s (removed when the job ends), so it can't be applied on %s; you need edit access to a project with a repository attached to open a PR instead", cleanCwd, cmp(machine, "the runner")), RequestResult{})
+			return
+		}
 		fail(RequestFailed, "You need to edit the project to open a PR for this; connect a runner instead", RequestResult{})
 		return
 	}
@@ -215,6 +231,10 @@ func (s *Service) applyOutside(ctx context.Context, actor *Actor, r *Request, fi
 		return
 	}
 	dir := path.Dir(r.files[0].Path)
+	if clean, isWT := isJobWorktree(dir, s.runnerOnMachine(ctx, actor.ID(), machine)); isWT {
+		fail(fmt.Sprintf("This change targets temporary runner job worktree %s, which is removed when the job ends", clean))
+		return
+	}
 	for i := range files {
 		files[i].Path = path.Base(files[i].Path)
 	}

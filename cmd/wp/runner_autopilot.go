@@ -147,7 +147,7 @@ func (p *runnerProc) execAutopilot(ctx context.Context, run *jobRun, in autopilo
 		say("held: %s", d)
 		return outcome{State: "done", Result: autopilotResult{Outcome: "held", Reason: reason, Detail: d}}
 	}
-	dir, err := resolveDir(in.Dir, p.allowed)
+	dir, err := resolveDir(in.Dir, p.allowedDirs())
 	if err != nil {
 		return failed("%v", err)
 	}
