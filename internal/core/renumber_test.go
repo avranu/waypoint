@@ -623,3 +623,90 @@ func TestRenumberExcludesSupersededPRs(t *testing.T) {
 		t.Fatalf("superseded PR #5 should not cause clash findings: %+v", findings)
 	}
 }
+
+// Audit #4950.3: an exact-path duplicate migration added by a PR when that exact
+// path also exists on the base tip must still be reported as a vs-base
+// duplicate-suffix clash, whereas modifying an existing base migration is not.
+func TestRenumberSkipsExactPathDuplicateAgainstBase(t *testing.T) {
+	se := renumberEnv(t, "me/app")
+	exact := rnDir + "0002_b.sql" // exact path already in base (0001_a.sql, 0002_b.sql)
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(exact)
+	se.sg.mu.Unlock()
+	se.sg.fileAt[rnHead+":"+exact] = "CREATE TABLE b (id INTEGER);\n"
+	se.sg.union.head = map[string]string{exact: "CREATE TABLE b (id INTEGER);\n"}
+
+	se.renumber()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("expected no renumber commit for exact-path base duplicate, got %q", se.sg.union.log)
+	}
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Kind != "renumber_duplicate_suffix" || findings[0].PR != 5 || !strings.Contains(findings[0].Detail, "0002_b.sql") {
+		t.Fatalf("expected vs-base exact-path clash finding, got %+v", findings)
+	}
+
+	// Modifying an existing base migration (not adding a new file) must NOT
+	// trigger a duplicate-suffix clash.
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = "diff --git a/" + exact + " b/" + exact + "\n--- a/" + exact + "\n+++ b/" + exact + "\n@@ -1 +1,2 @@\n SELECT 1;\n+-- tweak\n"
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = '' WHERE number = 5`); err != nil {
+		t.Fatal(err)
+	}
+	renumberSeen.Delete(se.s.lineRunKey(rnRef(se)))
+	se.renumber()
+	findings, err = se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("modifying existing base migration should not report clash: %+v", findings)
+	}
+}
+
+// Audit #4950.8: when the conflicting sibling PR merges (landing its migration
+// on base), doctorRenumberClashes must KEEP flagging the duplicate-suffix clash
+// rather than treating it as resolved; only closing without merging or
+// superseding resolves it.
+func TestDoctorRenumberClashSurvivesMergedTarget(t *testing.T) {
+	se := renumberEnv(t, "me/app")
+	dup := rnDir + "0003_periodic_reviews.sql"
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(dup)
+	se.sg.mu.Unlock()
+	se.sg.fileAt[rnHead+":"+dup] = "CREATE TABLE pr (id INTEGER);\n"
+	se.sg.union.head = map[string]string{dup: "CREATE TABLE pr (id INTEGER);\n"}
+
+	se.rnSecond(dup)
+	se.arm(6)
+	se.renumber()
+
+	// Mark #5 as merged (its migration is now on base).
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged' WHERE number = 5`); err != nil {
+		t.Fatal(err)
+	}
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].PR != 6 || !strings.Contains(findings[0].Next, "#5 already merged") {
+		t.Fatalf("expected clash finding to survive merged target #5, got %+v", findings)
+	}
+
+	// Mark #5 as closed without merging -> clash is now resolved.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'closed' WHERE number = 5`); err != nil {
+		t.Fatal(err)
+	}
+	findings, err = se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected clash finding cleared when target #5 closed without merging, got %+v", findings)
+	}
+}

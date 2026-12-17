@@ -263,8 +263,12 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.AllowDuplicate {
 			if cur, perr := s.prByID(ctx, s.db.R, existing); perr == nil {
 				candRefs := append([]string{in.Issue, in.For}, in.Also...)
+				linkedIDs, lerr := s.prLinkedIssueIDs(ctx, cur)
+				if lerr != nil {
+					return nil, lerr
+				}
 				effBase := cmp(strings.TrimSpace(in.Base), cur.BaseRef)
-				if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, existing, cur.HeadRef, effBase, candRefs, nil, true); derr != nil {
+				if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, existing, cur.HeadRef, effBase, candRefs, linkedIDs, true); derr != nil {
 					return nil, derr
 				} else if len(conflicts) > 0 {
 					return nil, formatDuplicateArmError(cur, conflicts)
@@ -368,6 +372,18 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		np := NewPR{Title: in.Title, Body: in.Body, Head: in.Head, Base: base, Draft: in.Draft || managed}
 		if in.Urgent {
 			np.Labels = []string{CIUrgentLabel}
+		}
+		if !in.AllowDuplicate {
+			candRefs := append([]string{in.Issue, in.For}, in.Also...)
+			if lockIDs := s.resolveCandidateIssueIDs(ctx, s.db.R, candRefs); len(lockIDs) > 0 {
+				unlockIssues := s.lockIssueOpens(pick.ForgeID, pick.Repo, lockIDs)
+				defer unlockIssues()
+				if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, 0, in.Head, base, nil, lockIDs, true); derr != nil {
+					return nil, derr
+				} else if len(conflicts) > 0 {
+					return nil, formatDuplicateOpenError(pick.Repo, conflicts)
+				}
+			}
 		}
 		start := time.Now()
 		var fp *ForgePR

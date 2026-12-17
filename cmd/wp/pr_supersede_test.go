@@ -195,7 +195,12 @@ func TestCLIPRDuplicateMergeAndLinkWarning(t *testing.T) {
 	if strings.Contains(out1, "Warning:") {
 		t.Fatalf("first link had unexpected warning: %q", out1)
 	}
-	// Link #4 -> warns about duplicate sibling #3 with wp pr supersede hint.
+	// Link #4 via `wp link KEY URL` also surfaces the duplicate warning (Audit #4950.9).
+	outLink := e.wp("link", iss.Key, "https://git.example.com/robin/waypoint/pulls/4")
+	if !strings.Contains(outLink, "Warning:") || !strings.Contains(outLink, "wp pr supersede 3 --by 4") {
+		t.Fatalf("wp link missing duplicate warning: %q", outLink)
+	}
+	// Link #4 via `wp pr link` -> warns about duplicate sibling #3 with wp pr supersede hint.
 	out2 := e.wp("pr", "link", "4", iss.Key)
 	if !strings.Contains(out2, "Warning:") || !strings.Contains(out2, "wp pr supersede 3 --by 4") {
 		t.Fatalf("second link missing duplicate warning: %q", out2)

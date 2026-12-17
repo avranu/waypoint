@@ -368,7 +368,9 @@ func (s *Service) doctorDuplicateIssuePRs(ctx context.Context, visible func(int6
 			UNION
 			SELECT p2.id AS pid, el.issue_id FROM pull_requests p2
 				JOIN external_links el ON el.number = p2.number AND el.repo = p2.repo COLLATE NOCASE AND el.kind = 'pull'
+				LEFT JOIN forges f ON f.id = p2.forge_id
 				WHERE p2.state IN ('open', 'draft') AND p2.superseded_at IS NULL AND p2.outside = 0
+				  AND (el.url = '' OR coalesce(f.base_url, '') = '' OR instr(lower(el.url), lower(rtrim(f.base_url, '/')) || '/') = 1)
 		) m
 		JOIN pull_requests p ON p.id = m.pid
 		JOIN issues i ON i.id = m.issue_id
@@ -574,10 +576,11 @@ func (s *Service) doctorRenumberClashes(ctx context.Context, visible func(int64,
 			continue
 		}
 		// Parse targets from ext_id ("renumber_clash:<sha>:<file>:<#N|base>,...").
-		// If every clash entry points to other PRs and none of those PRs are
-		// still open and non-superseded, treat the clash as resolved.
+		// A clash remains active if it is vs base, or if any referenced #N is
+		// still open/draft (non-superseded) OR already merged onto the base
+		// (meaning its identically-suffixed migration is now on base; WP-2512).
 		hasBase := false
-		var openBy int
+		var openBy, mergedBy int
 		var anyPRTarget bool
 		if rest, ok := strings.CutPrefix(it.extID, "renumber_clash:"+pr.HeadSHA+":"); ok && rest != "" {
 			for part := range strings.SplitSeq(rest, ",") {
@@ -593,19 +596,27 @@ func (s *Service) doctorRenumberClashes(ctx context.Context, visible func(int64,
 				if numStr, ok := strings.CutPrefix(target, "#"); ok {
 					if num, nerr := strconv.Atoi(numStr); nerr == nil && num > 0 {
 						anyPRTarget = true
-						var count int
-						if qerr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests
-							WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND number = ? AND state IN ('open', 'draft') AND superseded_at IS NULL`,
-							pr.ForgeID, pr.Repo, num).Scan(&count); qerr == nil && count > 0 {
-							if openBy == 0 {
-								openBy = num
+						var st string
+						if qerr := s.db.R.QueryRowContext(ctx, `SELECT state FROM pull_requests
+							WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND number = ? AND state IN ('open', 'draft', 'merged') AND superseded_at IS NULL
+							ORDER BY id DESC LIMIT 1`,
+							pr.ForgeID, pr.Repo, num).Scan(&st); qerr == nil {
+							switch st {
+							case "open", "draft":
+								if openBy == 0 {
+									openBy = num
+								}
+							case "merged":
+								if mergedBy == 0 {
+									mergedBy = num
+								}
 							}
 						}
 					}
 				}
 			}
 		}
-		if anyPRTarget && !hasBase && openBy == 0 {
+		if anyPRTarget && !hasBase && openBy == 0 && mergedBy == 0 {
 			continue
 		}
 		level := "warn"
@@ -613,8 +624,11 @@ func (s *Service) doctorRenumberClashes(ctx context.Context, visible func(int64,
 			level = "problem"
 		}
 		next := fmt.Sprintf("check duplicate numbered file on %s#%d and remove or rename it", pr.Repo, pr.Number)
-		if openBy > 0 {
+		switch {
+		case openBy > 0:
 			next = fmt.Sprintf("wp pr supersede %d --by %d (or rename the migration if distinct work)", pr.Number, openBy)
+		case mergedBy > 0:
+			next = fmt.Sprintf("#%d already merged onto %s; remove or rename the duplicate migration on #%d (or wp pr supersede %d --by %d)", mergedBy, cmp(pr.BaseRef, "base"), pr.Number, pr.Number, mergedBy)
 		}
 		out = append(out, CIFinding{
 			Level:  level,
@@ -646,6 +660,16 @@ var supersededNegateRE = lazyre.New(`(?i)\b(?:not|never|isnt|arent|wont|dont|if|
 type supersededCommentRef struct {
 	repo   string
 	number int
+}
+
+// formatCanonicalSupersededNote renders a sanitized, prose-free superseded
+// marker suitable for storing in pr_events.body when comment ingest blanks
+// raw prose from commenters outside forge_people (WP-2513).
+func formatCanonicalSupersededNote(ref supersededCommentRef) string {
+	if ref.repo != "" {
+		return fmt.Sprintf("Superseded by %s#%d.", ref.repo, ref.number)
+	}
+	return fmt.Sprintf("Superseded by #%d.", ref.number)
 }
 
 // extractSupersededRef parses a comment body for a non-negated, non-quoted,

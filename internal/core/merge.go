@@ -894,6 +894,20 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 			}
 			return nil
 		}
+		if conflicts, derr := s.duplicateConflictsForPRTx(ctx, t, pr); derr != nil {
+			s.log.WarnContext(ctx, "armByLabel: check duplicate issue PRs; failing closed", "pr", pr.ID, "err", derr)
+			return derr
+		} else if len(conflicts) > 0 {
+			note := formatDuplicateLabelNote(pr, conflicts)
+			if pr.armedNote != note {
+				pr.armedNote = note
+				if _, uerr := t.ExecContext(ctx, `UPDATE pull_requests SET armed_note = ? WHERE id = ?`, note, pr.ID); uerr != nil {
+					return uerr
+				}
+				s.log.InfoContext(ctx, "automerge label held by duplicate open issue PR", "pr", pr.ID, "issue", conflicts[0].IssueKey)
+			}
+			return nil
+		}
 		now := s.now()
 		pr.ArmedAt, pr.ArmedLabel = &now, true
 		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = NULL, armed_agent = '', armed_style = '', armed_label = 1, armed_note = '' WHERE id = ?`, now.UnixMilli(), pr.ID)
