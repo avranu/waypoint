@@ -31,7 +31,7 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 	}
 
 	commitFiles(t, s.repo, map[string]string{
-		"merge.go":      "package core\n\n// MergeReady decides whether a PR can merge.\nfunc MergeReady(id int) bool {\n\treturn id > 0\n}\n",
+		"merge.go":      "package core\n\n// MergeReady decides whether a PR can merge.\nfunc MergeReady(id int) bool {\n\treturn id > 0\n}\n\n// MergeGateCheck verifies required checks before fast-forwarding.\nfunc MergeGateCheck(id int, requiredChecks []string) error {\n\treturn nil\n}\n",
 		"merge_test.go": "package core\n\nimport \"testing\"\n\nfunc TestMergeReady(t *testing.T) {}\n",
 	})
 
@@ -308,7 +308,7 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	s.asAgent()
 	ctx := context.Background()
 	t.Setenv("WP_NO_BRIEF", "")
-	t.Setenv("WP_NO_GIT", "")
+	t.Setenv("WP_NO_GIT", "1")
 	t.Setenv("WP_TASK", "")
 	t.Setenv(noWorktreeEnv, "1")
 
@@ -317,7 +317,7 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	commitFiles(t, s.repo, map[string]string{
-		"merge.go":      "package core\n\n// MergeReady decides whether a PR can merge.\nfunc MergeReady(id int) bool {\n\treturn id > 0\n}\n",
+		"merge.go":      "package core\n\n// MergeReady decides whether a PR can merge.\nfunc MergeReady(id int) bool {\n\treturn id > 0\n}\n\n// MergeGateCheck verifies required checks before fast-forwarding.\nfunc MergeGateCheck(id int, requiredChecks []string) error {\n\treturn nil\n}\n",
 		"merge_test.go": "package core\n\nimport \"testing\"\n\nfunc TestMergeReady(t *testing.T) {}\n",
 	})
 
@@ -354,7 +354,7 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const descMarker = "ESSENTIAL_TASK_SPEC: Update MergeReady in merge.go for [[MergeGate]] and [[ADR42]]."
+	const descMarker = "ESSENTIAL_TASK_SPEC: Update MergeReady and MergeGateCheck in merge.go for [[MergeGate]], [[ADR42]], and [[ADR43]]."
 	desc := descMarker + "\n\n" + strings.Repeat("Detailed requirement for `merge.go` and `MergeReady` validating MergeGate checks. ", 14)
 	issue, err := s.svc.CreateIssue(ctx, s.me, core.IssueInput{
 		Project:     s.project.Key,
@@ -371,6 +371,16 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		Body:    ptr("ADR_SUMMARY_MARKER: Every pull request must pass all required checks on its merge candidate before fast-forwarding the base branch."),
 		Project: &s.project.Key,
 		Code:    ptr("ADR42"),
+		Links:   []string{issue.Key},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.svc.CreateDesign(ctx, s.me, core.DesignInput{
+		Title:   ptr("ADR43_TITLE_MARKER: Queue retries preserve failure history"),
+		Kind:    ptr("decision"),
+		Body:    ptr("ADR43_SUMMARY_MARKER: Every merge queue eviction records the exact check failure and candidate head before retrying."),
+		Project: &s.project.Key,
+		Code:    ptr("ADR43"),
 		Links:   []string{issue.Key},
 	}); err != nil {
 		t.Fatal(err)
@@ -420,19 +430,18 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		}
 	}
 
-	// 1. Medium-tight budget (3,300 raw -> ~2,970 safe bytes): related tasks
-	// degrade to codes-only (L1, without titles) and lowest-rated pieces (task
-	// prep, glossary, nitpicks) are shed, while description, linked goal title,
-	// ADR, code brief, and closing all survive.
+	// 1. Medium budget (3,520 raw -> 3,168 safe bytes): related tasks upgrade to
+	// full titles (L2) and ADR summaries fit, while the lowest-rated pieces
+	// (task prep, glossary, nitpicks) are shed.
 	t.Setenv("CLAUDECODE", "1")
-	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3300")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3520")
 	medOut := s.wp("next", issue.Key)
 	medLimit := harness.ShellOutputLimit(func(k string) string {
 		switch k {
 		case "CLAUDECODE":
 			return "1"
 		case "BASH_MAX_OUTPUT_LENGTH":
-			return "3300"
+			return "3520"
 		}
 		return ""
 	})
@@ -442,17 +451,19 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	for _, want := range []string{
 		descMarker,
 		"CI stays green without manual reruns",
-		"Related: " + rel1.Key + ", " + rel2.Key,
+		"RELATED_ONE_LONG_TITLE",
 		"ADR_TITLE_MARKER",
+		"ADR43_TITLE_MARKER",
+		"ADR_SUMMARY_MARKER",
 		"Code, best first:",
+		"func MergeGateCheck",
 		taskClosing,
 	} {
 		if !strings.Contains(medOut, want) {
-			t.Errorf("medium output dropped high-priority %q:\n%s", want, medOut)
+			t.Errorf("medium output dropped higher-priority %q:\n%s", want, medOut)
 		}
 	}
 	for _, drop := range []string{
-		"RELATED_ONE_LONG_TITLE",
 		"GLOSSARY_DEF_MARKER",
 		"Is a WIP: title a draft?",
 	} {
@@ -461,17 +472,19 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		}
 	}
 
-	// 2. Tighter budget (2,850 raw -> ~2,565 safe bytes): ADR sheds its summary
-	// while keeping its title (L1), code brief drops Named symbols, and related
-	// stays codes-only alongside description, linked goal title, and closing.
-	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "2850")
+	// 2. Tighter budget (3,010 raw -> 2,709 safe bytes): related tasks degrade
+	// to codes-only (L1, without titles), ADRs shed their summaries while
+	// keeping titles (L1), code brief trims Named symbols, and glossary/prep
+	// stay omitted — while description, linked goal title, ADR titles, code
+	// files, and closing all survive.
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3010")
 	tightOut := s.wp("next", issue.Key)
 	tightLimit := harness.ShellOutputLimit(func(k string) string {
 		switch k {
 		case "CLAUDECODE":
 			return "1"
 		case "BASH_MAX_OUTPUT_LENGTH":
-			return "2850"
+			return "3010"
 		}
 		return ""
 	})
@@ -483,6 +496,8 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		"CI stays green without manual reruns",
 		"Related: " + rel1.Key + ", " + rel2.Key,
 		"ADR_TITLE_MARKER",
+		"ADR43_TITLE_MARKER",
+		"Code, best first:",
 		taskClosing,
 	} {
 		if !strings.Contains(tightOut, want) {
@@ -492,7 +507,8 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	for _, drop := range []string{
 		"RELATED_ONE_LONG_TITLE",
 		"ADR_SUMMARY_MARKER",
-		"Named symbols:",
+		"ADR43_SUMMARY_MARKER",
+		"func MergeGateCheck",
 		"GLOSSARY_DEF_MARKER",
 		"Is a WIP: title a draft?",
 	} {
