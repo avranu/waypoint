@@ -237,219 +237,44 @@ func (p *runnerProc) checkJobRefs(ctx context.Context, in agentJob) error {
 			return fmt.Errorf("the branch %q isn't a valid git branch name", in.Branch)
 		}
 	}
+	if in.WarmKey != "" && !validWarmKey(in.WarmKey) {
+		return fmt.Errorf("the warm key %q isn't valid", in.WarmKey)
+	}
+	if in.ResumeSession != "" && !validResumeSessionID(in.ResumeSession) {
+		return fmt.Errorf("the resume session %q isn't valid", in.ResumeSession)
+	}
+	if in.WarmTTLSecs < 0 {
+		return fmt.Errorf("warm_ttl_secs must be non-negative")
+	}
 	return nil
 }
 
-// execAgent runs an agent, review or audit job.
-func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in agentJob) (o outcome) {
-	var hx *helperEnv
-	defer func() {
-		if hx != nil && !o.handoff {
-			o = hx.attach(o)
-		}
-	}()
-	if kind != "audit" {
-		in.Helpers = nil
-	}
-	if kind == "review" || kind == "audit" {
-		in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", "read"
-	}
-	if kind != "audit" {
-		in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
-	}
-	if kind != "audit" || in.DiffFrom == "" {
-		in.DiffOver, in.OverPrompt = "", ""
-	}
-	in.ReadOnly = in.perm() == "read"
-	if err := p.cloneAllowed(in.Repo); err != nil {
-		return failed("%v", err)
-	}
-	if err := p.checkJobRefs(ctx, in); err != nil {
-		return failed("%v", err)
-	}
-	if in.Patch != "" {
-		return p.execPatch(ctx, run, in)
-	}
-	gateway := kind == "audit" && in.CLI == gatewayCLI
-	var bin, path string
-	if !gateway {
-		var ok bool
-		if bin, ok = cliBinaries[in.CLI]; !ok {
-			return failed("unknown CLI %q", in.CLI)
-		}
-		var err error
-		if path, err = exec.LookPath(bin); err != nil {
-			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't installed on this machine.", bin), Result: faultResult("cli")}
-		}
-		if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
-			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't signed in on this machine: run %s", bin, signInHint(in.CLI)), Result: faultResult("cli")}
-		}
-	}
-	ctx, cancel, clock := p.jobClock(ctx, run, in.WorkTimeout)
-	defer cancel()
+type agentCLIAttempt struct {
+	drv              *cliDriver
+	cmdEnv           []string
+	answer           string
+	structured       json.RawMessage
+	tokens           tokenUse
+	outcome          *outcome
+	resumeFailReason string
+	reviewerFailed   bool
+}
 
-	bare, err := p.ensureClone(ctx, run, in.Repo)
-	if err != nil {
-		return p.agentError(ctx, run, "can't get the repository: %v", err)
-	}
-	clock.noteOutput()
-	env := p.gitProtocolEnv()
-	baseSHA, err := p.resolveBase(ctx, bare, in.Base, env)
-	if err != nil {
-		return p.agentError(ctx, run, "%v", err)
-	}
-	clock.noteOutput()
-	if err := os.MkdirAll(filepath.Join(p.cacheDir(), "work"), 0o750); err != nil {
-		return failed("%v", err)
-	}
-	work, err := os.MkdirTemp(filepath.Join(p.cacheDir(), "work"), fmt.Sprintf("job%d-", run.id))
-	if err != nil {
-		return failed("%v", err)
-	}
-	pushed := false
-	handedOff := false
-	defer func() {
-		if handedOff {
-			return
-		}
-		bg := context.WithoutCancel(ctx)
-		reapWorkdirProcs(work)
-		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
-		_ = os.RemoveAll(work)
-		_ = os.Remove(work + ".schema.json")
-		_, _ = p.git(bg, bare, "worktree", "prune")
-		if pushed && in.Branch != "" {
-			_, _ = p.git(bg, bare, "branch", "-D", "--", in.Branch)
-		}
-	}()
-	started := time.Now()
-	var jobDrv *cliDriver
-	defer func() {
-		if handedOff {
-			return
-		}
-		var helperIDs []string
-		if hx != nil {
-			helperIDs = hx.sessions()
-		}
-		o = p.keepTranscripts(ctx, run, in, work, started, jobDrv, o, helperIDs...)
-	}()
-	if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
-		return p.agentError(ctx, run, "%v", err)
-	}
-	clock.noteOutput()
-	if in.Branch != "" {
-		if _, err := p.git(ctx, work, "checkout", "--quiet", "-B", in.Branch); err != nil {
-			return p.agentError(ctx, run, "%v", err)
-		}
-	}
-	fmt.Fprintf(run.out, "Checked out %s at %s\n", orStr(in.Base, "the default branch"), baseSHA[:min(len(baseSHA), 12)])
-
-	var preConflict *preRoundConflict
-	if !in.ReadOnly && in.Push && in.Target != "" && in.Target != in.Branch {
-		preConflict = p.checkPreRoundConflict(ctx, run, bare, work, env, in, baseSHA)
-		if banner := preConflict.promptBanner(); banner != "" {
-			in.Prompt = banner + in.Prompt
-		}
-	}
-
-	if in.perm() == "read" {
-		if gone, err := removeEscapingLinks(work); err != nil {
-			return failed("can't make the checkout safe to read: %v", err)
-		} else if len(gone) > 0 {
-			fmt.Fprintf(run.out, "Removed %d symbolic link%s that left the checkout: %s\n", len(gone), map[bool]string{true: "", false: "s"}[len(gone) == 1], excerpt(strings.Join(gone, ", "), 200))
-		}
-	}
-	var diffFrom, change, overMade, overWhy string
-	var changeRange *auditRange
-	changeCommits := -1
-	if in.DiffFrom != "" || in.DiffSince > 0 {
-		var from string
-		if in.DiffSince > 0 {
-			from, err = p.periodStart(ctx, work, baseSHA, in.DiffSince)
-		} else {
-			from, err = p.resolveBase(ctx, bare, in.DiffFrom, env)
-		}
-		if err != nil {
-			return p.agentError(ctx, run, "%v", err)
-		}
-		diffFrom = from
-		ch := auditRange{from: from, to: baseSHA, paths: in.DiffPaths, exclude: in.DiffExclude}
-		change, err = p.auditDiff(ctx, work, &ch, auditDiffMax)
-		changeRange = &ch
-		if err != nil {
-			return p.agentError(ctx, run, "%v", err)
-		}
-		changeCommits = ch.commits
-		if ch.empty {
-			why := ch.nothing(in.DiffSince > 0)
-			fmt.Fprintf(run.out, "%s\n", why)
-			return outcome{State: "done", Result: map[string]any{"nothing": why, "answer": "", "cli": in.CLI, "base": baseSHA, "diff_from": diffFrom,
-				"change_commits": changeCommits, "commits": []string{}}}
-		}
-		section := change
-		if in.DiffOver != "" && in.OverPrompt != "" {
-			since, why := p.followUp(ctx, run, work, bare, env, in, from, baseSHA)
-			if since != "" {
-				section, overMade = since+"\n\n"+in.OverPrompt, in.DiffOver
-			} else {
-				overWhy = why
-				fmt.Fprintf(run.out, "%s\n", why)
-			}
-		}
-		in.Prompt += section
-		fmt.Fprintf(run.out, "Put the change from %s to %s (%d commit%s) in the prompt (%d bytes)\n", from[:min(len(from), 12)], baseSHA[:min(len(baseSHA), 12)],
-			ch.commits, map[bool]string{true: "", false: "s"}[ch.commits == 1], len(change))
-	}
-	if in.Helpers != nil {
-		hx = p.newHelpers(run, in.Helpers, work)
-		hx.startPanel(ctx, change, changeRange)
-		defer func() {
-			if !handedOff {
-				hx.finish()
-			}
-		}()
-	}
-	if gateway {
-		result := map[string]any{"cli": in.CLI, "base": baseSHA, "commits": []string{}}
-		if diffFrom != "" {
-			result["diff_from"] = diffFrom
-		}
-		if changeCommits >= 0 {
-			result["change_commits"] = changeCommits
-		}
-		followUpResult(result, overMade, overWhy)
-		var changed []string
-		if changeRange != nil {
-			changed = changeRange.files
-		}
-		out := p.runGatewayPoll(ctx, run, in, &gatewayPollState{
-			hx:        hx,
-			bare:      bare,
-			baseSHA:   baseSHA,
-			diffFrom:  diffFrom,
-			work:      work,
-			changed:   changed,
-			prompt:    in.Prompt,
-			result:    result,
-			startedAt: started,
-		})
-		if out.handoff {
-			handedOff = true
-			return out
-		}
-		if hx != nil && out.State == "done" {
-			hx.join(ctx, result)
-		} else if hx != nil {
-			hx.reviewerFailed()
-		}
-		return out
-	}
+// runAgentCLI builds and runs one CLI invocation in work. When allowResumeFallback
+// is true (a resumed warm audit session), recoverable resume failures (driver
+// error, non-quota CLI error, empty answer, or invalid JSON when JSONSchema is
+// required) return resumeFailReason so execAgent can evict the warm lease and
+// fall back once to a fresh cold checkout + session.
+func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, bin, path, bare, work string, env []string, baseSHA string, clock *jobClock, preConflict *preRoundConflict, pushed *bool, allowResumeFallback bool) agentCLIAttempt {
 	drv, err := p.buildDriver(ctx, in, path, work)
 	if err != nil {
-		return failed("%v", err)
+		o := failed("%v", err)
+		res := agentCLIAttempt{outcome: &o}
+		if allowResumeFallback {
+			res.resumeFailReason = err.Error()
+		}
+		return res
 	}
-	jobDrv = drv
 	raised := ""
 	if in.EscalatedFrom != "" {
 		raised = fmt.Sprintf("Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
@@ -546,45 +371,392 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			attachJobTelemetry(res)
 		}
 		if in.KeepOnTimeout && !in.ReadOnly {
-			out := p.salvage(ctx, run, in, bare, work, env, baseSHA, timedOut, &pushed)
+			out := p.salvage(ctx, run, in, bare, work, env, baseSHA, timedOut, pushed)
 			if res, ok := out.Result.(map[string]any); ok {
 				attachStopTelemetry(res)
 			}
-			return out
+			return agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, outcome: &out}
 		}
 		if errors.Is(cause, errPollLoop) {
 			res := map[string]any{"timed_out": true}
 			attachStopTelemetry(res)
 			timedOut.Result = res
 		}
-		return timedOut
+		return agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, outcome: &timedOut}
 	case ctx.Err() != nil:
-		return outcome{State: "cancelled", Error: "Stopped."}
+		o := outcome{State: "cancelled", Error: "Stopped."}
+		return agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, outcome: &o}
 	case runCtx.Err() != nil:
-		return outcome{State: "failed", Error: context.Cause(runCtx).Error()}
+		o := outcome{State: "failed", Error: context.Cause(runCtx).Error()}
+		return agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, outcome: &o}
 	}
 	answer, structured, tokens, ferr := drv.finish(stdout.Bytes())
 	if ferr != nil {
-		if hx != nil {
-			hx.reviewerFailed()
-		}
 		msg := ferr.Error()
 		if runErr != nil && stderrTail.String() != "" {
 			msg += " (" + excerpt(stderrTail.String(), 300) + ")"
 		}
 		res := map[string]any{"answer": answer, "tokens": tokens}
 		attachJobTelemetry(res)
-		return outcome{State: "failed", Error: msg, Result: res}
+		o := outcome{State: "failed", Error: msg, Result: res}
+		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, answer: answer, tokens: tokens, outcome: &o, reviewerFailed: true}
+		if allowResumeFallback && !core.PlanLimitText(msg+"\n"+answer+"\n"+stderrTail.String()) {
+			att.resumeFailReason = msg
+		}
+		return att
 	}
 	if runErr != nil && answer == "" {
-		if hx != nil {
-			hx.reviewerFailed()
+		o := failed("%s exited with an error: %v. %s", bin, runErr, excerpt(stderrTail.String(), 300))
+		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, tokens: tokens, outcome: &o, reviewerFailed: true}
+		if allowResumeFallback && !core.PlanLimitText(o.Error+"\n"+stderrTail.String()) {
+			att.resumeFailReason = o.Error
 		}
-		return failed("%s exited with an error: %v. %s", bin, runErr, excerpt(stderrTail.String(), 300))
+		return att
+	}
+	att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, answer: answer, structured: structured, tokens: tokens}
+	if allowResumeFallback && in.JSONSchema != "" && len(structured) == 0 {
+		att.resumeFailReason = "resumed session returned invalid JSON"
+	}
+	return att
+}
+
+// execAgent runs an agent, review or audit job.
+func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in agentJob) (o outcome) {
+	var hx *helperEnv
+	defer func() {
+		if hx != nil && !o.handoff {
+			o = hx.attach(o)
+		}
+	}()
+	if kind != "audit" {
+		in.Helpers = nil
+		in.WarmKey, in.ResumeSession, in.WarmTTLSecs = "", "", 0
+	}
+	if kind == "review" || kind == "audit" {
+		in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", "read"
+	}
+	if kind != "audit" {
+		in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
+	}
+	if kind != "audit" || in.DiffFrom == "" {
+		in.DiffOver, in.OverPrompt = "", ""
+	}
+	in.ReadOnly = in.perm() == "read"
+	if err := p.cloneAllowed(in.Repo); err != nil {
+		return failed("%v", err)
+	}
+	if err := p.checkJobRefs(ctx, in); err != nil {
+		return failed("%v", err)
+	}
+	if in.Patch != "" {
+		return p.execPatch(ctx, run, in)
+	}
+	gateway := kind == "audit" && in.CLI == gatewayCLI
+	var bin, path string
+	if !gateway {
+		var ok bool
+		if bin, ok = cliBinaries[in.CLI]; !ok {
+			return failed("unknown CLI %q", in.CLI)
+		}
+		var err error
+		if path, err = exec.LookPath(bin); err != nil {
+			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't installed on this machine.", bin), Result: faultResult("cli")}
+		}
+		if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
+			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't signed in on this machine: run %s", bin, signInHint(in.CLI)), Result: faultResult("cli")}
+		}
+	}
+	ctx, cancel, clock := p.jobClock(ctx, run, in.WorkTimeout)
+	defer cancel()
+
+	bare, err := p.ensureClone(ctx, run, in.Repo)
+	if err != nil {
+		return p.agentError(ctx, run, "can't get the repository: %v", err)
+	}
+	clock.noteOutput()
+	env := p.gitProtocolEnv()
+	baseSHA, err := p.resolveBase(ctx, bare, in.Base, env)
+	if err != nil {
+		return p.agentError(ctx, run, "%v", err)
+	}
+	clock.noteOutput()
+	workRoot := filepath.Join(p.cacheDir(), "work")
+	if err := os.MkdirAll(workRoot, 0o750); err != nil {
+		return failed("%v", err)
+	}
+	warmEligible := kind == "audit" && in.ReadOnly && !gateway && warmAuditCLISupported(in.CLI) && in.WarmKey != ""
+	var warmLease *warmAuditLease
+	var warmSessionID string
+	warmReused := false
+	workRetained := false
+	warmReleased := false
+	var extraCleanupWorks []string
+
+	var work string
+	if warmEligible {
+		if lease, w, sid, ok := p.acquireWarmAuditWorktree(ctx, run, bare, in.WarmKey, in.CLI, in.Model, baseSHA, in.ResumeSession); ok {
+			warmLease, work, warmSessionID, warmReused = lease, w, sid, true
+		}
+	}
+	if !warmReused {
+		prefix := fmt.Sprintf("job%d-", run.id)
+		if warmEligible {
+			prefix = fmt.Sprintf("job%d-warm-", run.id)
+		}
+		work, err = os.MkdirTemp(workRoot, prefix)
+		if err != nil {
+			return failed("%v", err)
+		}
+	}
+	pushed := false
+	handedOff := false
+	defer func() {
+		if handedOff {
+			return
+		}
+		if warmLease != nil && !workRetained && !warmReleased {
+			p.warmCache().evict(warmLease)
+		}
+		for _, ew := range extraCleanupWorks {
+			p.cleanupWorktree(bare, ew)
+		}
+		if workRetained {
+			return
+		}
+		bg := context.WithoutCancel(ctx)
+		reapWorkdirProcs(work)
+		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
+		_ = os.RemoveAll(work)
+		_ = os.Remove(work + ".schema.json")
+		_, _ = p.git(bg, bare, "worktree", "prune")
+		if pushed && in.Branch != "" {
+			_, _ = p.git(bg, bare, "branch", "-D", "--", in.Branch)
+		}
+	}()
+	started := time.Now()
+	var jobDrv *cliDriver
+	defer func() {
+		if handedOff {
+			return
+		}
+		var helperIDs []string
+		if hx != nil {
+			helperIDs = hx.sessions()
+		}
+		o = p.keepTranscripts(ctx, run, in, work, started, jobDrv, o, helperIDs...)
+	}()
+	if !warmReused {
+		if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
+			return p.agentError(ctx, run, "%v", err)
+		}
+		clock.noteOutput()
+		if in.Branch != "" {
+			if _, err := p.git(ctx, work, "checkout", "--quiet", "-B", in.Branch); err != nil {
+				return p.agentError(ctx, run, "%v", err)
+			}
+		}
+		fmt.Fprintf(run.out, "Checked out %s at %s\n", orStr(in.Base, "the default branch"), baseSHA[:min(len(baseSHA), 12)])
+	} else {
+		clock.noteOutput()
+		fmt.Fprintf(run.out, "Reusing warm audit worktree %s (session %s) at %s\n", filepath.Base(work), warmSessionID, baseSHA[:min(len(baseSHA), 12)])
 	}
 
-	result := map[string]any{"answer": answer, "cli": in.CLI, "base": baseSHA, "commits": []string{}, "tokens": tokens}
-	attachJobTelemetry(result)
+	var preConflict *preRoundConflict
+	if !in.ReadOnly && in.Push && in.Target != "" && in.Target != in.Branch {
+		preConflict = p.checkPreRoundConflict(ctx, run, bare, work, env, in, baseSHA)
+		if banner := preConflict.promptBanner(); banner != "" {
+			in.Prompt = banner + in.Prompt
+		}
+	}
+
+	if in.perm() == "read" {
+		if gone, err := removeEscapingLinks(work); err != nil {
+			return failed("can't make the checkout safe to read: %v", err)
+		} else if len(gone) > 0 {
+			fmt.Fprintf(run.out, "Removed %d symbolic link%s that left the checkout: %s\n", len(gone), map[bool]string{true: "", false: "s"}[len(gone) == 1], excerpt(strings.Join(gone, ", "), 200))
+		}
+	}
+	origPrompt := in.Prompt
+	var diffFrom, change, sinceSection, overMade, overWhy string
+	var changeRange *auditRange
+	changeCommits := -1
+	if in.DiffFrom != "" || in.DiffSince > 0 {
+		var from string
+		if in.DiffSince > 0 {
+			from, err = p.periodStart(ctx, work, baseSHA, in.DiffSince)
+		} else {
+			from, err = p.resolveBase(ctx, bare, in.DiffFrom, env)
+		}
+		if err != nil {
+			return p.agentError(ctx, run, "%v", err)
+		}
+		diffFrom = from
+		ch := auditRange{from: from, to: baseSHA, paths: in.DiffPaths, exclude: in.DiffExclude}
+		change, err = p.auditDiff(ctx, work, &ch, auditDiffMax)
+		changeRange = &ch
+		if err != nil {
+			return p.agentError(ctx, run, "%v", err)
+		}
+		changeCommits = ch.commits
+		if ch.empty {
+			if warmLease != nil {
+				p.warmCache().releaseIdle(warmLease)
+				warmReleased = true
+				workRetained = true
+			}
+			why := ch.nothing(in.DiffSince > 0)
+			fmt.Fprintf(run.out, "%s\n", why)
+			return outcome{State: "done", Result: map[string]any{"nothing": why, "answer": "", "cli": in.CLI, "base": baseSHA, "diff_from": diffFrom,
+				"change_commits": changeCommits, "commits": []string{}}}
+		}
+		section := change
+		if in.DiffOver != "" && in.OverPrompt != "" {
+			since, why := p.followUp(ctx, run, work, bare, env, in, from, baseSHA)
+			if since != "" {
+				sinceSection = since
+				section, overMade = since+"\n\n"+in.OverPrompt, in.DiffOver
+			} else {
+				overWhy = why
+				fmt.Fprintf(run.out, "%s\n", why)
+			}
+		}
+		in.Prompt += section
+		fmt.Fprintf(run.out, "Put the change from %s to %s (%d commit%s) in the prompt (%d bytes)\n", from[:min(len(from), 12)], baseSHA[:min(len(baseSHA), 12)],
+			ch.commits, map[bool]string{true: "", false: "s"}[ch.commits == 1], len(change))
+	}
+	fullPrompt := in.Prompt
+	if in.Helpers != nil {
+		hx = p.newHelpers(run, in.Helpers, work)
+		hx.startPanel(ctx, change, changeRange)
+		defer func() {
+			if !handedOff {
+				hx.finish()
+			}
+		}()
+	}
+	if gateway {
+		result := map[string]any{"cli": in.CLI, "base": baseSHA, "commits": []string{}}
+		if diffFrom != "" {
+			result["diff_from"] = diffFrom
+		}
+		if changeCommits >= 0 {
+			result["change_commits"] = changeCommits
+		}
+		followUpResult(result, overMade, overWhy)
+		var changed []string
+		if changeRange != nil {
+			changed = changeRange.files
+		}
+		out := p.runGatewayPoll(ctx, run, in, &gatewayPollState{
+			hx:        hx,
+			bare:      bare,
+			baseSHA:   baseSHA,
+			diffFrom:  diffFrom,
+			work:      work,
+			changed:   changed,
+			prompt:    in.Prompt,
+			result:    result,
+			startedAt: started,
+		})
+		if out.handoff {
+			handedOff = true
+			return out
+		}
+		if hx != nil && out.State == "done" {
+			hx.join(ctx, result)
+		} else if hx != nil {
+			hx.reviewerFailed()
+		}
+		return out
+	}
+
+	attemptIn := in
+	if warmReused {
+		attemptIn.ResumeSession = warmSessionID
+		if overMade != "" && sinceSection != "" {
+			attemptIn.Prompt = compactWarmFollowUpPrompt(origPrompt, sinceSection, in.OverPrompt, baseSHA)
+		}
+	} else {
+		attemptIn.ResumeSession = ""
+	}
+	attempt := p.runAgentCLI(ctx, run, attemptIn, bin, path, bare, work, env, baseSHA, clock, preConflict, &pushed, warmReused)
+	jobDrv = attempt.drv
+
+	if warmReused && attempt.resumeFailReason != "" && ctx.Err() == nil {
+		fmt.Fprintf(run.out, "Warm session resume failed (%s); evicting lease and falling back to a fresh cold checkout\n", excerpt(attempt.resumeFailReason, 300))
+		p.warmCache().evict(warmLease)
+		warmLease = nil
+		warmReused = false
+		warmSessionID = ""
+		oldWork := work
+		if hx == nil {
+			p.cleanupWorktree(bare, oldWork)
+		} else {
+			extraCleanupWorks = append(extraCleanupWorks, oldWork)
+		}
+		newWork, mkErr := os.MkdirTemp(workRoot, fmt.Sprintf("job%d-warm-", run.id))
+		if mkErr != nil {
+			work = ""
+			if hx != nil {
+				hx.reviewerFailed()
+			}
+			return failed("%v", mkErr)
+		}
+		work = newWork
+		if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
+			if hx != nil {
+				hx.reviewerFailed()
+			}
+			return p.agentError(ctx, run, "%v", err)
+		}
+		clock.noteOutput()
+		if gone, err := removeEscapingLinks(work); err != nil {
+			if hx != nil {
+				hx.reviewerFailed()
+			}
+			return failed("can't make the checkout safe to read: %v", err)
+		} else if len(gone) > 0 {
+			fmt.Fprintf(run.out, "Removed %d symbolic link%s that left the checkout: %s\n", len(gone), map[bool]string{true: "", false: "s"}[len(gone) == 1], excerpt(strings.Join(gone, ", "), 200))
+		}
+		if diffFrom != "" {
+			ch := auditRange{from: diffFrom, to: baseSHA, paths: in.DiffPaths, exclude: in.DiffExclude}
+			if _, err := p.auditDiff(ctx, work, &ch, auditDiffMax); err != nil {
+				if hx != nil {
+					hx.reviewerFailed()
+				}
+				return p.agentError(ctx, run, "%v", err)
+			}
+			if overMade != "" && in.OverPrompt != "" {
+				_, _ = p.followUp(ctx, run, work, bare, env, in, diffFrom, baseSHA)
+			}
+		}
+		coldIn := in
+		coldIn.Prompt = fullPrompt
+		coldIn.ResumeSession = ""
+		attempt = p.runAgentCLI(ctx, run, coldIn, bin, path, bare, work, env, baseSHA, clock, preConflict, &pushed, false)
+		jobDrv = attempt.drv
+	}
+
+	if attempt.outcome != nil {
+		if attempt.reviewerFailed && hx != nil {
+			hx.reviewerFailed()
+		}
+		return *attempt.outcome
+	}
+
+	drv := attempt.drv
+	result := map[string]any{"answer": attempt.answer, "cli": in.CLI, "base": baseSHA, "commits": []string{}, "tokens": attempt.tokens}
+	if drv != nil && drv.calls != nil {
+		if n := drv.calls.Total(); n > 0 {
+			result["tool_calls"] = n
+		}
+		if n := drv.calls.TotalPollCalls(); n > 0 {
+			result["poll_calls"] = n
+		}
+	}
+	if preConflict != nil && len(preConflict.files) > 0 {
+		result["pre_round_conflicts"] = preConflict.files
+	}
 	if diffFrom != "" {
 		result["diff_from"] = diffFrom
 	}
@@ -592,8 +764,8 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		result["change_commits"] = changeCommits
 	}
 	followUpResult(result, overMade, overWhy)
-	if len(structured) > 0 {
-		result["structured"] = structured
+	if len(attempt.structured) > 0 {
+		result["structured"] = attempt.structured
 	}
 	if hx != nil {
 		hx.join(ctx, result)
@@ -605,9 +777,27 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		// with the runner's environment (audit #1748.1).
 		var chk *prePushCheck
 		if in.perm() == "edit_run" && !in.Confine && in.Patch == "" {
-			chk = &prePushCheck{env: cmd.Env, fix: p.prePushFix(run, in, path, work, cmd.Env, clock)}
+			chk = &prePushCheck{env: attempt.cmdEnv, fix: p.prePushFix(run, in, path, work, attempt.cmdEnv, clock)}
 		}
 		return p.deliver(ctx, run, in, bare, work, env, baseSHA, result, &pushed, chk)
+	}
+	if warmEligible {
+		sessionID := ""
+		if drv != nil {
+			sessionID = drv.sessionID
+		}
+		if sessionID == "" && warmReused {
+			sessionID = warmSessionID
+		}
+		ttl := warmAuditTTL(in.CLI, in.WarmTTLSecs)
+		if sessionID != "" && ttl > 0 {
+			if expiresAt, retained := p.warmCache().retain(warmLease, bare, in.WarmKey, in.CLI, in.Model, work, sessionID, baseSHA, ttl); retained {
+				workRetained = true
+				result["warm_session"] = sessionID
+				result["warm_until"] = expiresAt.UnixMilli()
+				result["warm_reused"] = warmReused
+			}
+		}
 	}
 	return outcome{State: "done", Result: result}
 }

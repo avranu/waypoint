@@ -1022,3 +1022,54 @@ func TestRunnerPollDerivesDrainingLightAndWaitingReason(t *testing.T) {
 		t.Fatalf("light job waiting after full drain = %q, want full drain message", gotLight.Waiting)
 	}
 }
+
+func TestRunnerWarmAuditInputValidation(t *testing.T) {
+	check := func(kind string, in AgentJob) (AgentJob, error) {
+		in.CLI = cmp(in.CLI, "cursor")
+		in.Prompt = cmp(in.Prompt, "Audit")
+		in.Repo = cmp(in.Repo, "https://x.test/a/b.git")
+		raw, _ := json.Marshal(in)
+		_, _, out, err := checkRunnerInput(kind, raw)
+		if err != nil {
+			return AgentJob{}, err
+		}
+		var got AgentJob
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got, nil
+	}
+
+	got, err := check(JobAudit, AgentJob{WarmKey: "pr:42", ResumeSession: "sess-abc-1", WarmTTLSecs: 1200})
+	if err != nil {
+		t.Fatalf("valid warm audit rejected: %v", err)
+	}
+	if got.WarmKey != "pr:42" || got.ResumeSession != "sess-abc-1" || got.WarmTTLSecs != 1200 {
+		t.Fatalf("got = %+v", got)
+	}
+
+	// Invalid warm_key, option-like resume_session, and negative TTL are rejected.
+	for _, tc := range []struct {
+		name string
+		in   AgentJob
+	}{
+		{"option warm_key", AgentJob{WarmKey: "--bad"}},
+		{"space warm_key", AgentJob{WarmKey: "pr 42"}},
+		{"option resume_session", AgentJob{WarmKey: "pr:42", ResumeSession: "--force"}},
+		{"negative ttl", AgentJob{WarmKey: "pr:42", WarmTTLSecs: -1}},
+	} {
+		if _, err := check(JobAudit, tc.in); !IsInvalid(err) {
+			t.Errorf("%s: err = %v, want invalid", tc.name, err)
+		}
+	}
+
+	// Without warm_key, resume_session and warm_ttl_secs are cleared.
+	if got, err := check(JobAudit, AgentJob{ResumeSession: "sess-1", WarmTTLSecs: 300}); err != nil || got.ResumeSession != "" || got.WarmTTLSecs != 0 {
+		t.Errorf("without warm_key: got=%+v err=%v", got, err)
+	}
+
+	// Non-audit jobs clear warm fields.
+	if got, err := check(JobReview, AgentJob{CLI: "claude", WarmKey: "pr:42", ResumeSession: "sess-1", WarmTTLSecs: 300}); err != nil || got.WarmKey != "" || got.ResumeSession != "" || got.WarmTTLSecs != 0 {
+		t.Errorf("non-audit job kept warm fields: got=%+v err=%v", got, err)
+	}
+}
