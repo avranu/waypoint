@@ -338,10 +338,11 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
-	// An unrecorded reviewer ("audit") requires Tier 4 apex (fable/mythos, both Claude),
-	// which cross-family exclusion forbids for Claude authors: short-circuit before
-	// spending a paid arbiter call that strength.Compare would inevitably reject.
-	if strings.EqualFold(strings.TrimSpace(reviewerModel), "audit") &&
+	// An unrecorded reviewer ("audit", "gateway/audit", "unknown") requires Tier 4
+	// apex (fable/mythos, both Claude), which cross-family exclusion forbids for
+	// Claude authors: short-circuit before spending a paid arbiter call that
+	// strength.Compare would inevitably reject.
+	if strings.TrimSpace(reviewerModel) != "" && strength.IsUnrecorded(reviewerModel) &&
 		sameModelFamily(AgentModel{CLI: "claude", Model: "fable"}, authorModel) {
 		return stageArbiterVerdict{
 			decision:  arbiterDecisionFail,

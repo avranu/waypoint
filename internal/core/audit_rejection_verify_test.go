@@ -332,11 +332,12 @@ func TestCrossFamilyVerificationUsesRepoToolsAndWorksWithoutClaude(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Configure review chain with same-family (gemini-4-neon) and weak (claude-haiku-5-5)
-	// entries ahead of gpt-5.2-codex: both must be skipped before calling gpt-5.2-codex
-	// (working cleanly without Claude and without wasting calls on known-weak models).
+	// Configure review chain with same-family (gemini-4-neon), weak (claude-haiku-5-5),
+	// and non-gateway unranked (vendor/kimi-k2) entries ahead of gpt-5.2-codex:
+	// all ineligible entries must be skipped before calling gpt-5.2-codex.
 	if err := re.s.SetAITask(re.ctx, re.admin, "review", p.ID, "gemini-4-neon", []ChainModel{
 		{ProviderID: p.ID, Model: "claude-haiku-5-5"},
+		{ProviderID: p.ID, Model: "vendor/kimi-k2"},
 		{ProviderID: p.ID, Model: "gpt-5.2-codex"},
 	}); err != nil {
 		t.Fatal(err)
@@ -385,5 +386,81 @@ func TestCrossFamilyVerificationResolvesUnrecordedFinderWithFlagshipVerifier(t *
 	}
 	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
 		t.Fatalf("finding = %+v", f)
+	}
+}
+
+func TestCrossFamilyVerificationFailsClosedWithoutRepoAccess(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"should never run without repo access"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+	// Remove forge client so neither repo tools nor file snippets can be read.
+	re.s.Forges = nil
+
+	err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "read access to the repository") {
+		t.Fatalf("expected fail-closed no-repo-access refusal, got %v", err)
+	}
+	g.mu.Lock()
+	calls := len(g.bodies)
+	g.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("verifier burned %d paid LLM call(s) with no repo access", calls)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+func TestCrossFamilyVerificationNormalizesPrivatePathsBeforeSnippetRead(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, ".forgejo/sync.toml", "private = [\"secrets/**\"]\n")
+	setRejectionFile(re, "secrets/prod.env", "SUPER_SECRET_TOKEN=leaked-value\n")
+	setRejectionFile(re, "./secrets/prod.env", "SUPER_SECRET_TOKEN=leaked-value\n")
+	re.exec(`UPDATE code_audit_findings SET path = './secrets/prod.env', line = 1 WHERE audit_id = ? AND ordinal = 1`, re.audit)
+
+	g := &fakeGateway{
+		answer: `{"accept_rejection":false,"claims_verified":false,"finding_valid":true,"tests_checked":false,"reason":"cannot read private file"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	_ = re.reject(re.session("claude-haiku-5-5", "high"), 1, "not a bug")
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, body := range g.bodies {
+		b, _ := json.Marshal(body)
+		if strings.Contains(string(b), "SUPER_SECRET_TOKEN") {
+			t.Fatalf("private file leaked into verifier prompt via unnormalized path")
+		}
+	}
+}
+
+func TestIsVerifiedIndependentStageRejectionChecksCrossFamilyVerifier(t *testing.T) {
+	base := CodeAuditFinding{
+		Evidence:     "a.go:1 checked",
+		DecidedAgent: "claude",
+		DecidedModel: "claude-haiku-5-5",
+	}
+	// Stage authored by gemini-4-neon; weak Claude agent proposed rejection and
+	// gemini-4-neon (the stage author's own family!) verified it -> MUST be rejected.
+	sameAuthorVerifier := base
+	sameAuthorVerifier.DecidedStrength = "verified_cross_family: verified by gemini-4-neon — looks fine"
+	if isVerifiedIndependentStageRejection(sameAuthorVerifier, "google/antigravity", "gemini-4-neon-high", "google/antigravity") {
+		t.Fatal("accepted cross-family rejection verified by the stage author's own model family")
+	}
+	// Missing/generic verifier model -> MUST fail closed.
+	missingVerifier := base
+	missingVerifier.DecidedStrength = "verified_cross_family: verified by cross-family verifier — looks fine"
+	if isVerifiedIndependentStageRejection(missingVerifier, "google/antigravity", "gemini-4-neon-high", "google/antigravity") {
+		t.Fatal("accepted cross-family rejection without a concrete verifier model")
+	}
+	// Verified by a third independent family (gpt-5.2-codex) -> allowed.
+	independentVerifier := base
+	independentVerifier.DecidedStrength = "verified_cross_family: verified by gpt-5.2-codex — verified against code"
+	if !isVerifiedIndependentStageRejection(independentVerifier, "google/antigravity", "gemini-4-neon-high", "google/antigravity") {
+		t.Fatal("rejected cross-family rejection verified by a genuinely independent third family")
 	}
 }

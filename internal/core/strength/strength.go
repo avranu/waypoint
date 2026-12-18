@@ -286,10 +286,11 @@ func IsFreeModel(name string) bool {
 }
 
 // IsUnrecorded reports whether name carries no concrete finder model identity
-// (empty string or generic placeholder such as "audit" or "unknown").
+// (empty string or a generic/route placeholder such as "audit", "review",
+// "unknown", "gateway/audit", or "opencode/openllms/audit").
 func IsUnrecorded(name string) bool {
-	low := strings.ToLower(strings.TrimSpace(name))
-	return low == "" || low == "audit" || low == "unknown"
+	low := strings.ToLower(strings.TrimSpace(StripProviderPrefixes(name)))
+	return low == "" || low == "audit" || low == "review" || low == "unknown"
 }
 
 // StripProviderPrefixes removes leading CLI, gateway, and vendor routing

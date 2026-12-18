@@ -96,12 +96,20 @@ type Verdict struct {
 }
 
 // Settle turns a verifier's Answer into a fail-closed Verdict. Any rejection
-// requires claims_verified=true, finding_valid=false, and accept_rejection=true.
+// requires claims_verified=true, tests_checked=true, finding_valid=false, and
+// accept_rejection=true.
 func (a Answer) Settle(verifierModel string) Verdict {
 	verifierModel = strings.TrimSpace(verifierModel)
 	reason := kernel.Excerpt(strings.TrimSpace(a.Reason), 400)
 	if !a.ClaimsVerified {
 		why := "verifier could not verify the rejection claims against the code"
+		if reason != "" {
+			why += ": " + reason
+		}
+		return Verdict{Accepted: false, VerifierModel: verifierModel, Reason: why}
+	}
+	if !a.TestsChecked {
+		why := "verifier did not verify the implementation and cited tests directly"
 		if reason != "" {
 			why += ": " + reason
 		}
@@ -134,6 +142,22 @@ func (a Answer) Settle(verifierModel string) Verdict {
 		Reason:          reason,
 		DecidedStrength: fmt.Sprintf("%s: verified by %s — %s", VerdictVerifiedCrossFamily, who, kernel.Excerpt(reason, 240)),
 	}
+}
+
+// VerifierModelFromStrength extracts the verifying model name recorded in a
+// VerdictVerifiedCrossFamily decided_strength string ("verified_cross_family:
+// verified by <model> — <reason>"), or "" when not present.
+func VerifierModelFromStrength(decidedStrength string) string {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(decidedStrength), VerdictVerifiedCrossFamily+": verified by ")
+	if !ok {
+		return ""
+	}
+	model, _, _ := strings.Cut(rest, " — ")
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, "cross-family verifier") {
+		return ""
+	}
+	return model
 }
 
 // VerifierMeetsStrength reports whether verifierModel (parsed via strength) is

@@ -43,19 +43,25 @@ func TestAnswerSettleFailsClosed(t *testing.T) {
 		},
 		{
 			name:     "unverified claims fail closed even if accept_rejection=true",
-			ans:      Answer{AcceptRejection: true, ClaimsVerified: false, FindingValid: false, Reason: "could not read file"},
+			ans:      Answer{AcceptRejection: true, ClaimsVerified: false, FindingValid: false, TestsChecked: true, Reason: "could not read file"},
 			wantAcc:  false,
 			wantPart: "could not verify",
 		},
 		{
+			name:     "unchecked tests fail closed even if accept_rejection=true",
+			ans:      Answer{AcceptRejection: true, ClaimsVerified: true, FindingValid: false, TestsChecked: false, Reason: "agent cited passing tests; tests not inspected"},
+			wantAcc:  false,
+			wantPart: "did not verify the implementation and cited tests",
+		},
+		{
 			name:     "valid finding fails closed even if accept_rejection=true",
-			ans:      Answer{AcceptRejection: true, ClaimsVerified: true, FindingValid: true, Reason: "nil deref is reachable"},
+			ans:      Answer{AcceptRejection: true, ClaimsVerified: true, FindingValid: true, TestsChecked: true, Reason: "nil deref is reachable"},
 			wantAcc:  false,
 			wantPart: "nil deref is reachable",
 		},
 		{
 			name:     "declined rejection fails closed",
-			ans:      Answer{AcceptRejection: false, ClaimsVerified: true, FindingValid: false, Reason: "edge case still broken"},
+			ans:      Answer{AcceptRejection: false, ClaimsVerified: true, FindingValid: false, TestsChecked: true, Reason: "edge case still broken"},
 			wantAcc:  false,
 			wantPart: "edge case still broken",
 		},
@@ -121,5 +127,19 @@ func TestBuildPromptEscapesUntrustedTags(t *testing.T) {
 	}
 	if !strings.Contains(p, "gateway/crowllm/muse-ember-1-1:free") || !strings.Contains(p, "deepseek-v4.1-flash") {
 		t.Fatalf("missing audit metadata in prompt:\n%s", p)
+	}
+}
+
+func TestVerifierModelFromStrength(t *testing.T) {
+	for in, want := range map[string]string{
+		"verified_cross_family: verified by gemini-4-neon — fence skip runs first": "gemini-4-neon",
+		"verified_cross_family: verified by gpt-5.2-codex — ok":                    "gpt-5.2-codex",
+		"verified_cross_family: verified by cross-family verifier — ok":            "",
+		"at_least: opus is a stronger family than sonnet":                          "",
+		"": "",
+	} {
+		if got := VerifierModelFromStrength(in); got != want {
+			t.Errorf("VerifierModelFromStrength(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -592,7 +592,11 @@ func auditFindingRef(arg string) (string, bool) {
 // markAuditFinding sets a carried audit finding's verdict through the call
 // wp audit mark makes.
 func (c *cli) markAuditFinding(ref, state, note, evidence string) ([]byte, error) {
-	return c.call("POST", "/api/v1/audits/findings", map[string]any{"ids": []string{ref}, "state": state, "note": note, "issue": "", "evidence": evidence})
+	payload := map[string]any{"ids": []string{ref}, "state": state, "note": note, "issue": "", "evidence": evidence}
+	if state == "rejected" {
+		return c.callTimeout(4*time.Minute, "POST", "/api/v1/audits/findings", payload)
+	}
+	return c.call("POST", "/api/v1/audits/findings", payload)
 }
 
 // findingArg reads a finding's number ("280" or "#280").
@@ -608,7 +612,7 @@ func cmdPRDismiss(c *cli, args []string) error {
 	fs := c.flags()
 	note := fs.String("message", "", "why (`NOTE`); agents must give one")
 	short(fs, "m", "message")
-	evidence := fs.String("evidence", "", "what shows an audit finding (AUDIT.N) wrong (`TEXT`); an agent gives it for a pull request it isn't working on, and must run as strong a model as the one that found it")
+	evidence := fs.String("evidence", "", "what shows an audit finding (AUDIT.N) wrong (`TEXT`); an agent gives it for a pull request it isn't working on (disputed or weaker-model rejections are verified cross-family)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err

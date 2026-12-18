@@ -1216,8 +1216,8 @@ func isDirectPerson(actor *Actor) bool {
 // the stage author (WP-2353). Fails closed when the stage author or their model
 // family is unknown.
 func isVerifiedIndependentStageRejection(f CodeAuditFinding, authorAgent, authorModel, claimedBy string) bool {
-	if !strings.HasPrefix(f.DecidedStrength, string(strength.AtLeast)+": ") &&
-		!strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": ") {
+	crossVerified := strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": ")
+	if !strings.HasPrefix(f.DecidedStrength, string(strength.AtLeast)+": ") && !crossVerified {
 		return false
 	}
 	if strings.TrimSpace(f.Evidence) == "" || strings.TrimSpace(f.DecidedModel) == "" || strings.TrimSpace(f.DecidedAgent) == "" {
@@ -1245,17 +1245,29 @@ func isVerifiedIndependentStageRejection(f CodeAuditFinding, authorAgent, author
 	if authorFamilySource == "" {
 		return false
 	}
-	if sameModelFamily(AgentModel{Model: f.DecidedModel}, authorFamilySource) {
+	matchesAuthorFamily := func(model string) bool {
+		if sameModelFamily(AgentModel{Model: model}, authorFamilySource) {
+			return true
+		}
+		if authorModel != "" && sameModelFamily(AgentModel{Model: model}, authorModel) {
+			return true
+		}
+		if claimedBy != "" && modelFamilyOf(claimedBy) != "" && sameModelFamily(AgentModel{Model: model}, claimedBy) {
+			return true
+		}
+		if authorAgent != "" && modelFamilyOf(authorAgent) != "" && sameModelFamily(AgentModel{Model: model}, authorAgent) {
+			return true
+		}
 		return false
 	}
-	if authorModel != "" && sameModelFamily(AgentModel{Model: f.DecidedModel}, authorModel) {
+	if matchesAuthorFamily(f.DecidedModel) {
 		return false
 	}
-	if claimedBy != "" && modelFamilyOf(claimedBy) != "" && sameModelFamily(AgentModel{Model: f.DecidedModel}, claimedBy) {
-		return false
-	}
-	if authorAgent != "" && modelFamilyOf(authorAgent) != "" && sameModelFamily(AgentModel{Model: f.DecidedModel}, authorAgent) {
-		return false
+	if crossVerified {
+		verifier := auditreject.VerifierModelFromStrength(f.DecidedStrength)
+		if verifier == "" || modelFamilyOf(verifier) == "" || matchesAuthorFamily(verifier) {
+			return false
+		}
 	}
 	return true
 }

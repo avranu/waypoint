@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/auditreject"
@@ -19,9 +20,10 @@ import (
 var rejectionVerifySchema = auditreject.Schema
 
 const (
-	maxCrossFamilyBatchVerify  = 10
-	rejectionVerifyPerCallTime = 90 * time.Second
-	rejectionVerifyDiffMax     = 8 << 10
+	maxCrossFamilyBatchVerify       = 10
+	maxCrossFamilyVerifyConcurrency = 4
+	rejectionVerifyPerCallTime      = 60 * time.Second
+	rejectionVerifyDiffMax          = 8 << 10
 )
 
 type rejectionVerifyItem struct {
@@ -95,7 +97,8 @@ func rejectionGatewayExclude(rejecterModel string) []string {
 }
 
 // crossFamilyRejectionChain returns the configured review chain with every
-// entry from rejecterModel's family removed, and skipping non-gateway concrete
+// entry from rejecterModel's family removed, skipping CLI-runner entries (which
+// cannot run outside review/reply runner scopes) and non-gateway concrete
 // free/unranked models that cannot satisfy VerifierMeetsStrength.
 func (s *Service) crossFamilyRejectionChain(ctx context.Context, rejecterModel string) ([]ChainModel, int64, error) {
 	rawChain, err := s.taskChain(ctx, "review")
@@ -105,10 +108,15 @@ func (s *Service) crossFamilyRejectionChain(ctx context.Context, rejecterModel s
 	gwID := s.gatewayID(ctx)
 	chain := make([]ChainModel, 0, len(rawChain))
 	for _, m := range rawChain {
+		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
+		if !isGateway && (m.CLI != "" || m.ProviderID == 0) {
+			// CLI-runner entries require a review/reply runner scope and always
+			// fail permanently here (runnerAttempt).
+			continue
+		}
 		if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, rejecterModel) {
 			continue
 		}
-		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
 		if !isGateway && strength.IsFreeModel(m.Model) {
 			continue
 		}
@@ -117,20 +125,18 @@ func (s *Service) crossFamilyRejectionChain(ctx context.Context, rejecterModel s
 	return chain, gwID, nil
 }
 
-// filterChainForItem drops non-gateway entries whose concrete ranked model
-// cannot meet VerifierMeetsStrength for item, so multi-entry chains skip known
-// weak models (e.g. gemini-flash, haiku) and reach stronger entries or the
-// gateway directly instead of spending a call that post-verification discards.
+// filterChainForItem drops non-gateway entries whose concrete model cannot
+// meet VerifierMeetsStrength for item (including unranked non-gateway models
+// such as opencode/muse-spark-* or direct provider models), so multi-entry
+// chains fall through directly to eligible ranked models or the gateway.
 func filterChainForItem(chain []ChainModel, gwID int64, item rejectionVerifyItem) []ChainModel {
 	out := make([]ChainModel, 0, len(chain))
 	for _, m := range chain {
 		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
 		if !isGateway {
 			parsed := currentVersion(strength.Parse(m.Model, ""))
-			if parsed.Known() {
-				if ok, _ := auditreject.VerifierMeetsStrength(parsed, item.finder, item.bar); !ok {
-					continue
-				}
+			if ok, _ := auditreject.VerifierMeetsStrength(parsed, item.finder, item.bar); !ok {
+				continue
 			}
 		}
 		out = append(out, m)
@@ -211,18 +217,60 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	if len(pending) > maxCrossFamilyBatchVerify {
 		return nil, len(allRefs), kernel.Invalid("at most %d findings can be cross-family verified in one mark call; split into smaller batches", maxCrossFamilyBatchVerify)
 	}
-	verified := make(map[findingRef]verifiedRejection, len(pending))
+	type itemPlan struct {
+		item  rejectionVerifyItem
+		chain []ChainModel
+	}
+	plans := make([]itemPlan, 0, len(pending))
 	for _, item := range pending {
 		itemChain := filterChainForItem(chain, gwID, item)
 		if len(itemChain) == 0 {
 			itemID := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
 			return nil, len(allRefs), rejectionRefusal(*rejecter, item.finder, itemID, item.reason)
 		}
-		vr, verr := s.verifyFindingRejection(ctx, item, *rejecter, note, evidence, itemChain)
+		plans = append(plans, itemPlan{item: item, chain: itemChain})
+	}
+	verified := make(map[findingRef]verifiedRejection, len(plans))
+	if len(plans) == 1 {
+		vr, verr := s.verifyFindingRejection(ctx, plans[0].item, *rejecter, note, evidence, plans[0].chain)
 		if verr != nil {
 			return nil, len(allRefs), verr
 		}
-		verified[item.ref] = vr
+		verified[plans[0].item.ref] = vr
+		return verified, 0, nil
+	}
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, maxCrossFamilyVerifyConcurrency)
+	var mu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	for _, p := range plans {
+		wg.Add(1)
+		go func(p itemPlan) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-batchCtx.Done():
+				return
+			}
+			vr, verr := s.verifyFindingRejection(batchCtx, p.item, *rejecter, note, evidence, p.chain)
+			mu.Lock()
+			defer mu.Unlock()
+			if verr != nil {
+				if firstErr == nil {
+					firstErr = verr
+					cancel()
+				}
+				return
+			}
+			verified[p.item.ref] = vr
+		}(p)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, len(allRefs), firstErr
 	}
 	return verified, 0, nil
 }
@@ -265,6 +313,10 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	}
 
 	tc, snippet, diffExcerpt, auditedRef, prHeadRef := s.rejectionVerifierRepoContext(ctx, am, fm)
+	if tc == nil && snippet == "" {
+		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+			"cross-family verification requires read access to the repository at the audited commit, which is unavailable")
+	}
 	fc := auditreject.FindingContext{
 		FindingID:      id,
 		Severity:       fm.severity,
@@ -369,13 +421,14 @@ func (s *Service) rejectionVerifierRepoContext(ctx context.Context, am rejection
 		// Fail closed on private-path lookup: never risk leaking private files.
 		return nil, "", "", auditedRef, prHeadRef
 	}
+	cleanPath, pathOK := cleanToolPath(fm.path)
 	var files []fileDiff
 	if pr != nil {
 		if diff, derr := cl.PRDiff(ctx, f, am.repo, &ForgePR{Number: pr.Number, HeadSHA: auditedRef, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}); derr == nil && strings.TrimSpace(diff) != "" {
 			files = splitDiff(diff)
-			if fm.path != "" && !private.match(fm.path) {
+			if pathOK && cleanPath != "" && !private.match(cleanPath) {
 				for _, fd := range files {
-					if fd.path == fm.path {
+					if fd.path == cleanPath {
 						diffExcerpt = kernel.TruncateBytes(fd.text, rejectionVerifyDiffMax)
 						break
 					}
@@ -384,8 +437,8 @@ func (s *Service) rejectionVerifierRepoContext(ctx context.Context, am rejection
 		}
 	}
 	hf := newHeadFiles(ctx, cl, f, am.repo, auditedRef)
-	if fm.path != "" && !private.match(fm.path) {
-		if content, ferr := hf.getWithErr(fm.path); ferr == nil && strings.TrimSpace(content) != "" {
+	if pathOK && cleanPath != "" && !private.match(cleanPath) {
+		if content, ferr := hf.getWithErr(cleanPath); ferr == nil && strings.TrimSpace(content) != "" {
 			snippet = numbered(content, fm.line, 50)
 		}
 	}

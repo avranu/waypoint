@@ -132,6 +132,8 @@ func TestCompare(t *testing.T) {
 
 		{"opus can't unilaterally reject an unrecorded finder", Parse("claude-opus-5-5", "max"), Parse("", ""), Weaker},
 		{"gemini-4-neon can't unilaterally reject an audit placeholder finder", Parse("gemini-4-neon-xhigh", ""), Parse("audit", ""), Weaker},
+		{"gemini-4-neon can't unilaterally reject a gateway/audit placeholder finder", Parse("gemini-4-neon-xhigh", ""), Parse("gateway/audit", ""), Weaker},
+		{"gemini-4-neon can't unilaterally reject an openllms/audit placeholder finder", Parse("gemini-4-neon-xhigh", ""), Parse("opencode/openllms/audit", ""), Weaker},
 		{"mythos may reject an unrecorded finder", Parse("claude-mythos-5", ""), Parse("", ""), AtLeast},
 		{"rejecter unknown", Parse("", ""), Parse("haiku", ""), Weaker},
 		{"rejecter of another unranked family", Parse("deepseek-4.1", ""), Parse("haiku", ""), Weaker},
@@ -209,6 +211,8 @@ func TestCompareWithBar(t *testing.T) {
 		{"gemini-4-carbon-low cannot reject unranked model under grok-high bar", "gemini-4-carbon-low", "opencode/openllms/vendor/model", "grok-4.7-high", Weaker},
 		{"gemini-4-carbon-high rejects unranked model under grok-high bar", "gemini-4-carbon-high", "opencode/openllms/vendor/model", "grok-4.7-high", AtLeast},
 		{"unrecorded finder ignores bar and still requires apex unilaterally", "gemini-4-neon-high", "", "deepseek-v4.1-flash", Weaker},
+		{"gateway/audit placeholder ignores floor bar and still requires apex unilaterally", "claude-sonnet-5-5", "gateway/audit", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/audit placeholder ignores floor bar", "gemini-4-neon-high", "opencode/openllms/audit", "deepseek-v4.1-flash", Weaker},
 	} {
 		got, reason := CompareWithBar(Parse(c.rejecter, ""), Parse(c.finder, ""), Parse(c.bar, ""))
 		if got != c.want {
