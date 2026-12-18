@@ -218,7 +218,11 @@ func (s *Service) AddRequestWatch(ctx context.Context, actor *Actor, ref string,
 		if err != nil {
 			return err
 		}
-		if err := s.insertWatch(ctx, t, id, w, s.nowMS()); err != nil {
+		now := s.nowMS()
+		if err := s.insertWatch(ctx, t, id, w, now); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET updated_at = ? WHERE id = ?`, now, id); err != nil {
 			return err
 		}
 		t.emit(requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestOpen, r.userID, r.projectID, r.sessionID, r.Title, r.Agent))

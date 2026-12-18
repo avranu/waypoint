@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -184,9 +185,14 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		if err != nil {
 			return tokenUse{}, err
 		}
-		cmd := procCommand(ctx, path, drv.args...)
+		if drv.close != nil {
+			defer drv.close()
+		}
+		runCtx, stop := context.WithCancelCause(ctx)
+		defer stop(nil)
+		cmd := procCommand(runCtx, path, drv.args...)
 		cmd.Dir = work
-		cmd.Env = env
+		cmd.Env = overlayEnv(env, drv.env)
 		if drv.stdin != "" {
 			cmd.Stdin = strings.NewReader(drv.stdin)
 		}
@@ -202,11 +208,26 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		}
 		var stderrTail tailBuffer
 		cmd.Stderr = clock.activityWriter(&teeWriter{a: run.out, b: &stderrTail})
+		var errLines *lineWriter
+		if drv.errLine != nil {
+			errLines = &lineWriter{fn: func(l []byte) {
+				if cerr := drv.errLine(l); cerr != nil {
+					stop(cerr)
+				}
+			}}
+			cmd.Stderr = io.MultiWriter(cmd.Stderr, errLines)
+		}
 		clock.attach(work, drv.isStream, drv.calls)
-		runErr := runIsolatedProc(ctx, cmd)
+		runErr := runIsolatedProc(runCtx, cmd)
 		clock.detach()
 		if lw, ok := cmd.Stdout.(*lineWriter); ok {
 			lw.flush() // the driver reads its answer from the lines
+		}
+		if errLines != nil {
+			errLines.flush()
+		}
+		if runCtx.Err() != nil && ctx.Err() == nil {
+			return tokenUse{}, context.Cause(runCtx)
 		}
 		_, _, tokens, ferr := drv.finish(stdout.Bytes())
 		if ferr != nil {
@@ -217,4 +238,22 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		}
 		return tokens, nil
 	}
+}
+
+func overlayEnv(base []string, extra map[string]string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	var out []string
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, replaced := extra[k]; replaced {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for k, v := range extra {
+		out = append(out, k+"="+v)
+	}
+	return out
 }

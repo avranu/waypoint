@@ -115,6 +115,23 @@ export interface PersonalRequestProject {
   name: string
 }
 
+export type RequestSafetyVerdict = 'pending' | 'clear' | 'flagged' | 'error'
+
+/** Advisory async safety screen result for a human request (WP-2498). */
+export interface RequestSafety {
+  verdict: RequestSafetyVerdict
+  flags?: string[]
+  rules?: string[]
+  reason?: string
+  model?: string
+  error?: string
+  attempts?: number
+  content_hash?: string
+  truncated?: boolean
+  at?: string
+  current: boolean
+}
+
 export type AdversarialReviewStatus = 'pending' | 'running' | 'done' | 'skipped' | 'error'
 export type AdversarialReviewVerdict = 'appropriate' | 'concerns' | 'misdirected'
 
@@ -201,6 +218,8 @@ export interface WRequest {
   apply_path?: 'runner' | 'pr' | ''
   result: RequestResult
   error?: string
+  /** Advisory async safety screen result (WP-2498). */
+  safety?: RequestSafety
   can_decide: boolean
   runner?: { machine: string; online: boolean }
   created_at: string
@@ -461,6 +480,27 @@ export function useRunCell(ref: string) {
     mutationFn: (v: { n: number; command: string }) =>
       api.post<WRequest>(`/requests/${enc(ref)}/cells/${v.n}/run`, { command: v.command }),
     onSuccess: (r) => qc.setQueryData<WRequest>(['request', ref], r),
+    onError: (e) => (toastError(e), refresh(qc)),
+  })
+}
+
+export function useRescreenRequestSafety() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (ref: string) =>
+      api.post<RequestSafety | null>(`/requests/${enc(ref)}/safety/rescreen`),
+    onSuccess: (safety, ref) => {
+      qc.setQueryData<WRequest>(['request', ref], (r) =>
+        r
+          ? {
+              ...r,
+              safety:
+                safety ?? (r.state === 'open' ? { verdict: 'pending', current: false } : r.safety),
+            }
+          : r,
+      )
+      refresh(qc)
+    },
     onError: (e) => (toastError(e), refresh(qc)),
   })
 }

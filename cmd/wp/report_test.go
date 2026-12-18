@@ -142,7 +142,7 @@ func TestHelpListsNewNamesOnly(t *testing.T) {
 			t.Errorf("wp help --all documents the old name %q", strings.TrimSpace(old))
 		}
 	}
-	for _, want := range []string{"\n## wp report usage\n", "\n## wp report behavior cli\n", "\n## wp report ai surplus\n", "\n## wp record usage\n", "\n## wp guard set\n", "\n## wp transcript\n", "\n## wp setup otel\n", "\n## wp report meaning\n", "\n## wp report feature\n", "\n## wp report ci history\n", "\n## wp report activity\n", "\n## wp report quality mistakes\n", "\n## wp report quality reviews\n", "\n## wp record time\n", "\n## wp record deploy\n", "\n## wp ci status\n", "\n## wp escapes ls\n"} {
+	for _, want := range []string{"\n## wp report usage\n", "\n## wp report behavior cli\n", "\n## wp report ai surplus\n", "\n## wp report requests\n", "\n## wp record usage\n", "\n## wp guard set\n", "\n## wp transcript\n", "\n## wp setup otel\n", "\n## wp report meaning\n", "\n## wp report feature\n", "\n## wp report ci history\n", "\n## wp report activity\n", "\n## wp report quality mistakes\n", "\n## wp report quality reviews\n", "\n## wp record time\n", "\n## wp record deploy\n", "\n## wp ci status\n", "\n## wp escapes ls\n"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("wp help --all lacks %q", strings.TrimSpace(want))
 		}
@@ -311,7 +311,7 @@ func TestReportAndBehaviorListTheirContents(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{[]string{"report"}, []string{"wp report usage ", "wp report behavior ", "wp report ai ", "wp report ci ", "wp report activity ", "wp report quality ", "wp report meaning ", "wp report feature "}},
+		{[]string{"report"}, []string{"wp report usage ", "wp report behavior ", "wp report ai ", "wp report ci ", "wp report activity ", "wp report quality ", "wp report meaning ", "wp report feature ", "wp report requests "}},
 		{[]string{"record"}, []string{"wp record usage ", "wp record time ", "wp record deploy "}},
 		{[]string{"report", "ci"}, []string{"wp report ci history ", "wp report ci line ", "wp report ci tests ", "wp report ci coverage ", "wp report ci suppressions "}},
 		{[]string{"report", "quality"}, []string{"wp report quality mistakes ", "wp report quality escapes ", "wp report quality reviews ", "wp report quality triage ", "wp report quality stakes "}},
@@ -401,7 +401,7 @@ func TestUnknownSubjectNearMisses(t *testing.T) {
 	}
 }
 
-// wp report tasks and requests are named by the ADR but not built: one line, exit 2.
+// wp report tasks is named by the ADR but not built: one line, exit 2.
 func TestReportNotBuilt(t *testing.T) {
 	reportEnv(t)
 	for _, tc := range []struct {
@@ -409,7 +409,6 @@ func TestReportNotBuilt(t *testing.T) {
 		line string
 	}{
 		{[]string{"report", "tasks"}, "wp report tasks is not built yet; nearest now: wp ls, wp report activity\n"},
-		{[]string{"report", "requests"}, "wp report requests is not built yet; nearest now: wp request ls --open\n"},
 	} {
 		var out, errb bytes.Buffer
 		if code := run(tc.args, &out, &errb); code != 2 || out.Len() != 0 || errb.String() != tc.line {
@@ -418,7 +417,7 @@ func TestReportNotBuilt(t *testing.T) {
 	}
 	var out bytes.Buffer
 	run([]string{"report"}, &out, &out)
-	if strings.Contains(out.String(), "report tasks") || strings.Contains(out.String(), "report requests") {
+	if strings.Contains(out.String(), "report tasks") {
 		t.Errorf("wp report lists reports that are not built:\n%s", out.String())
 	}
 }
