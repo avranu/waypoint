@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -616,17 +617,26 @@ func TestPeriodicReviewUrgentPRStallOutsideMergeLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedActiveBabysit(t, ae, prAudit, ae.admin.ID(), BabysitWatching, "waiting on review audit", fiveMinAgo, "{}")
+	// Failed audits normally keep to_sha='' with the audited commit SHA in ref.
 	for i := range 2 {
 		if _, err := ae.s.db.W.Exec(`
 			INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, pr_number, ref, to_sha, owner_id, status, created_at)
-			VALUES (?, ?, 'me/app', 'pr', ?, 844, 'sha844', 'sha844', ?, 'failed', ?)`,
+			VALUES (?, ?, 'me/app', 'pr', ?, 844, 'sha844', '', ?, 'failed', ?)`,
 			ae.p.ID, forgeID, prAudit, ae.admin.ID(), now.Add(-time.Duration(25-i*5)*time.Minute).UnixMilli(),
 		); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'passed', gate_open = 2, head_sha = 'sha845' WHERE id = ?`, prComment); err != nil {
+	// Unaddressed inline review_comments row with gate_open=0 (the common case when review_gate is off).
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'passed', gate_open = 0, head_sha = 'sha845' WHERE id = ?`, prComment); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, path, sha, body, verdict, created_at, updated_at, seen_at)
+		VALUES (?, 'inline', 'rc-845-1', 'coderabbitai', 1, 'internal/core/foo.go', 'sha845', 'Nil pointer dereference', 'new', ?, ?, ?)`,
+		prComment, thirtyMinAgo, thirtyMinAgo, thirtyMinAgo,
+	); err != nil {
 		t.Fatal(err)
 	}
 	seedActiveBabysit(t, ae, prComment, ae.admin.ID(), BabysitWatching, "waiting for review comment fix", thirtyMinAgo, "{}")
@@ -687,6 +697,99 @@ func TestPeriodicReviewUrgentPRStallOutsideMergeLine(t *testing.T) {
 	}
 	if reqCount != 0 {
 		t.Fatalf("stalled ci-urgent detection must not escalate/park human requests, got %d requests", reqCount)
+	}
+}
+
+func TestPeriodicReviewQuotaAndAuditHeadEdgeCases(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+
+	twoHoursAgo := now.Add(-2 * time.Hour).UnixMilli()
+	fortyMinAgo := now.Add(-40 * time.Minute).UnixMilli()
+	fiveMinAgo := now.Add(-5 * time.Minute).UnixMilli()
+	retainedLimit := `{"claude":{"until":` + jsonInt64(now.Add(24*time.Hour).UnixMilli()) + `,"at":` + jsonInt64(twoHoursAgo) + `}}`
+
+	// 1. BabysitWatching dual-provider "quotas are full" with empty cli_limits -> detected as QuotaPaused + usage_limit_wait.
+	prDual := seedArmedDraftPR(t, ae, forgeID, "me/app", 901, fortyMinAgo, "draft")
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', head_sha = 'sha901' WHERE id = ?`, prDual); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prDual, ae.admin.ID(), BabysitWatching,
+		"Jess's Claude Code and Antigravity quotas are full; the next round goes after 2h", fortyMinAgo, "{}")
+
+	// 2. BabysitWorking queued round "held for Claude quota" -> detected as QuotaPaused + usage_limit_wait.
+	prHeldWorking := seedArmedDraftPR(t, ae, forgeID, "me/app", 902, fortyMinAgo, "draft")
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', head_sha = 'sha902' WHERE id = ?`, prHeldWorking); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prHeldWorking, ae.admin.ID(), BabysitWorking,
+		"round 2: held for Claude quota (weekly guard; job #99)", fortyMinAgo, "{}")
+
+	// 3. Non-quota BabysitResting (5m old) with retained 2h-old claude cli_limits -> NOT QuotaPaused, NOT usage_limit_wait.
+	prNonQuotaRest := seedArmedDraftPR(t, ae, forgeID, "me/app", 903, fortyMinAgo, "draft")
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'pending', head_sha = 'sha903' WHERE id = ?`, prNonQuotaRest); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prNonQuotaRest, ae.admin.ID(), BabysitResting,
+		"resting after round 2", fiveMinAgo, retainedLimit)
+
+	// 4. Stale earlier-head audits (to_sha='', ref='oldsha904') on a PR at head_sha='newsha904' -> NO false-positive audit_retry_loop.
+	prNewHead := seedArmedDraftPR(t, ae, forgeID, "me/app", 904, fortyMinAgo, "draft")
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'pending', head_sha = 'newsha904' WHERE id = ?`, prNewHead); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prNewHead, ae.admin.ID(), BabysitWorking, "round 3 running on Antigravity", fiveMinAgo, retainedLimit)
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, pr_number, ref, to_sha, owner_id, status, retries, created_at)
+		VALUES (?, ?, 'me/app', 'pr', ?, 904, 'oldsha904', '', ?, 'queued', 3, ?)`,
+		ae.p.ID, forgeID, prNewHead, ae.admin.ID(), fortyMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := ae.s.db.W.Exec(`
+			INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, pr_number, ref, to_sha, owner_id, status, created_at)
+			VALUES (?, ?, 'me/app', 'pr', ?, 904, 'oldsha904', '', ?, 'failed', ?)`,
+			ae.p.ID, forgeID, prNewHead, ae.admin.ID(), fortyMinAgo,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bh, err := ae.s.collectBabysitterHealth(ae.ctx, ae.p.ID, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bh.QuotaPaused != 2 {
+		t.Fatalf("expected exactly 2 QuotaPaused (dual-provider watching + held working), got %+v", bh)
+	}
+	if !slices.Contains(bh.PausedCLIs, claudeCLI) || !slices.Contains(bh.PausedCLIs, assessorCLI) {
+		t.Fatalf("expected both claude and antigravity in PausedCLIs, got %v", bh.PausedCLIs)
+	}
+
+	stalls, _, projErr, _ := ae.s.collectUrgentPRStalls(ae.ctx, ae.p.ID, now, false)
+	if projErr != nil {
+		t.Fatal(projErr)
+	}
+	reasons := map[int]string{}
+	for _, st := range stalls {
+		reasons[st.Number] = st.Reason
+	}
+	if reasons[901] != "usage_limit_wait" || reasons[902] != "usage_limit_wait" {
+		t.Fatalf("expected #901 and #902 as usage_limit_wait, got %+v", stalls)
+	}
+	if _, bad := reasons[903]; bad {
+		t.Fatalf("non-quota 5m resting PR #903 with retained cli_limits must not stall, got %+v", stalls)
+	}
+	if _, bad := reasons[904]; bad {
+		t.Fatalf("PR #904 with stale earlier-head audits must not false-alarm, got %+v", stalls)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 )
 
@@ -287,43 +288,43 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 			out.FaultBackoff++
 		}
 
-		// Count a babysit as quota-paused ONLY when it is actually held on
-		// quota — not when actively working (e.g. progressing on Antigravity
-		// fallback under WP-2514 with an old Claude cli_limits entry) and not
-		// when awaiting a human (needs_person).
-		if state != BabysitWorking && state != BabysitNeedsPerson {
-			waitIndicatesQuota := babysitWaitIndicatesQuota(wait)
+		// Count a babysit as quota-paused ONLY when its current wait explicitly
+		// indicates a quota/usage-limit hold (including queued BabysitWorking
+		// rounds held for Claude quota, BabysitWatching quota waits, and
+		// dual-provider "quotas are full" waits) — never when actively working
+		// on Antigravity fallback, resting for a non-quota reason with an old
+		// per-CLI cli_limits entry, or awaiting a human (needs_person).
+		if state != BabysitNeedsPerson {
+			if babysitWaitIndicatesQuota(wait) {
+				lowerWait := strings.ToLower(wait)
+				mentionsClaude := strings.Contains(lowerWait, "claude")
+				mentionsAntigravity := strings.Contains(lowerWait, "antigravity")
+				if mentionsClaude {
+					pausedCLISet[claudeCLI] = true
+				}
+				if mentionsAntigravity {
+					pausedCLISet[assessorCLI] = true
+				}
 
-			var activeLimitAt int64
-			hasActiveLimit := false
-			if strings.TrimSpace(cliLimitsRaw) != "" && strings.TrimSpace(cliLimitsRaw) != "{}" {
-				var limits map[string]cliLimit
-				if json.Unmarshal([]byte(cliLimitsRaw), &limits) == nil {
-					for cli, lim := range limits {
-						if lim.Until > nowMS {
-							hasActiveLimit = true
+				var activeLimitAt int64
+				if strings.TrimSpace(cliLimitsRaw) != "" && strings.TrimSpace(cliLimitsRaw) != "{}" {
+					var limits map[string]cliLimit
+					if json.Unmarshal([]byte(cliLimitsRaw), &limits) == nil {
+						for cli, lim := range limits {
+							if lim.Until <= nowMS {
+								continue
+							}
+							if !cliMatchesQuotaWait(cli, mentionsClaude, mentionsAntigravity) {
+								continue
+							}
+							pausedCLISet[cli] = true
 							if lim.At > 0 && (activeLimitAt == 0 || lim.At < activeLimitAt) {
 								activeLimitAt = lim.At
-							}
-							if waitIndicatesQuota || state == BabysitResting {
-								pausedCLISet[cli] = true
 							}
 						}
 					}
 				}
-			}
 
-			quotaPaused := waitIndicatesQuota || (state == BabysitResting && hasActiveLimit)
-			if quotaPaused {
-				if waitIndicatesQuota {
-					lowerWait := strings.ToLower(wait)
-					switch {
-					case strings.Contains(lowerWait, "antigravity"):
-						pausedCLISet[assessorCLI] = true
-					case strings.Contains(lowerWait, "claude"):
-						pausedCLISet[claudeCLI] = true
-					}
-				}
 				out.QuotaPaused++
 				var sinceMS int64
 				if waitAt > 0 {
@@ -615,8 +616,11 @@ func (s *Service) evaluateUrgentPRStall(
 		return periodicreview.UrgentPRStall{}, false, nil
 	}
 
-	// Actively running a babysit round (and not in an audit retry loop): progressing normally.
-	if b.State == BabysitWorking {
+	waitIndicatesQuota := babysitWaitIndicatesQuota(b.Wait)
+
+	// Actively running a babysit round (not held for Claude quota, and not in
+	// an audit retry loop): progressing normally.
+	if b.State == BabysitWorking && !waitIndicatesQuota {
 		return periodicreview.UrgentPRStall{}, false, nil
 	}
 
@@ -629,21 +633,29 @@ func (s *Service) evaluateUrgentPRStall(
 	}
 	waitSec := nonNegSeconds(now, waitSince)
 
-	// 3. Usage-limit wait (resting or quota wait with active cli_limits or quota text).
-	waitIndicatesQuota := babysitWaitIndicatesQuota(b.Wait)
-	var earliestLimitAt int64
-	var limitCLIs []string
-	for cli, lim := range b.limits {
-		if lim.Until > nowMS {
+	// 3. Usage-limit / quota wait (covers BabysitResting, BabysitWatching quota
+	// waits with or without cli_limits, dual-provider "quotas are full", and
+	// queued BabysitWorking rounds "held for Claude quota"). Non-quota resting
+	// with a retained per-CLI cli_limits entry is NOT misclassified here.
+	if b.State != BabysitNeedsPerson && waitIndicatesQuota {
+		lowerWait := strings.ToLower(b.Wait)
+		mentionsClaude := strings.Contains(lowerWait, "claude")
+		mentionsAntigravity := strings.Contains(lowerWait, "antigravity")
+		var earliestLimitAt int64
+		var limitCLIs []string
+		for cli, lim := range b.limits {
+			if lim.Until <= nowMS {
+				continue
+			}
+			if !cliMatchesQuotaWait(cli, mentionsClaude, mentionsAntigravity) {
+				continue
+			}
 			limitCLIs = append(limitCLIs, cli)
 			if lim.At > 0 && (earliestLimitAt == 0 || lim.At < earliestLimitAt) {
 				earliestLimitAt = lim.At
 			}
 		}
-	}
-	slices.Sort(limitCLIs)
-	if (len(limitCLIs) > 0 && (b.State == BabysitResting || waitIndicatesQuota)) ||
-		(b.State == BabysitResting && waitIndicatesQuota) {
+		slices.Sort(limitCLIs)
 		effWaitSec := waitSec
 		if earliestLimitAt > 0 {
 			if limSec := max(int64(0), (nowMS-earliestLimitAt)/1000); limSec > effWaitSec {
@@ -667,15 +679,46 @@ func (s *Service) evaluateUrgentPRStall(
 		}
 	}
 
-	// 4. Unaddressed review comments / open review gate with no active round.
-	if p.gateOpen > 0 && waitSec >= periodicreview.UrgentPRStallMinAgeSec {
-		base.Reason = "unaddressed_comment"
-		base.WaitSec = waitSec
-		base.Detail = fmt.Sprintf("%d open review finding(s) with no active round (state=%s)", p.gateOpen, b.State)
-		if w := strings.TrimSpace(b.Wait); w != "" {
-			base.Detail += ": " + w
+	// If a queued working round is held for quota but below the minimum stall
+	// age, do not fall through into non-working branches.
+	if b.State == BabysitWorking {
+		return periodicreview.UrgentPRStall{}, false, nil
+	}
+
+	// 4. Unaddressed review comments, open blocking audit findings, or open
+	// review gate findings with no active round.
+	if waitSec >= periodicreview.UrgentPRStallMinAgeSec {
+		comments, cErr := s.reviewComments(ctx, s.db.R, p.ID)
+		if cErr != nil {
+			return periodicreview.UrgentPRStall{}, false, cErr
 		}
-		return base, true, nil
+		openComments := 0
+		for _, rc := range comments {
+			if !rc.dealt() {
+				openComments++
+			}
+		}
+		openAuditFindings := len(s.auditRoundWork(ctx, b, p.ID))
+		if openComments > 0 || openAuditFindings > 0 || p.gateOpen > 0 {
+			base.Reason = "unaddressed_comment"
+			base.WaitSec = waitSec
+			base.GateOpen = max(p.gateOpen, openComments) + openAuditFindings
+			var parts []string
+			if openComments > 0 {
+				parts = append(parts, fmt.Sprintf("%d unaddressed review comment(s)", openComments))
+			}
+			if openAuditFindings > 0 {
+				parts = append(parts, fmt.Sprintf("%d open audit finding(s)", openAuditFindings))
+			}
+			if p.gateOpen > 0 {
+				parts = append(parts, fmt.Sprintf("%d open review gate finding(s)", p.gateOpen))
+			}
+			base.Detail = fmt.Sprintf("%s with no active round (state=%s)", strings.Join(parts, ", "), b.State)
+			if w := strings.TrimSpace(b.Wait); w != "" {
+				base.Detail += ": " + w
+			}
+			return base, true, nil
+		}
 	}
 
 	// 5. Failed CI checks with no active round.
@@ -730,14 +773,22 @@ func (s *Service) checkUrgentPRAuditStall(
 		}
 	}
 
-	// 1b. Active PR/footprint audit in a retry loop or held >= 20m.
+	// 1b. Active PR/footprint audit on the current head in a retry loop or held >= 20m.
+	// Active audits normally leave to_sha empty until completion, so resolve
+	// target via coalesce(to_sha, ref) and kernel.SameSHA (matching ci_doctor_verify.go).
 	activeAudits, err := s.doctorActivePRAudits(ctx, p.ID)
 	if err != nil {
 		return periodicreview.UrgentPRStall{}, false, err
 	}
 	for _, a := range activeAudits {
-		if p.HeadSHA != "" && a.toSHA != "" && a.toSHA != p.HeadSHA && a.ref != p.HeadSHA {
+		if a.createdAt <= 0 {
 			continue
+		}
+		if p.HeadSHA != "" {
+			target := stdcmp.Or(strings.TrimSpace(a.toSHA), strings.TrimSpace(a.ref))
+			if target == "" || !kernel.SameSHA(target, p.HeadSHA) {
+				continue
+			}
 		}
 		ageSec := max(int64(0), (nowMS-a.createdAt)/1000)
 		if a.retries >= 2 || ageSec >= periodicreview.UrgentPRStallMinAgeSec {
@@ -755,36 +806,82 @@ func (s *Service) checkUrgentPRAuditStall(
 	if p.headAt != nil && p.headAt.UnixMilli() > cutoffMS {
 		cutoffMS = p.headAt.UnixMilli()
 	}
-	var failedCount int
-	var earliestFailMS, latestFailMS int64
-	err = s.db.R.QueryRowContext(ctx, `
-		SELECT count(*), coalesce(min(created_at), 0), coalesce(max(created_at), 0)
+	failRows, err := s.db.R.QueryContext(ctx, `
+		SELECT ref, to_sha, created_at
 		FROM code_audits
 		WHERE pr_id = ?
 			AND status IN ('failed', 'limited')
-			AND created_at >= ?
-			AND (? = '' OR to_sha = '' OR to_sha = ? OR ref = ?)`,
-		p.ID, cutoffMS, p.HeadSHA, p.HeadSHA, p.HeadSHA,
-	).Scan(&failedCount, &earliestFailMS, &latestFailMS)
+			AND created_at >= ?`,
+		p.ID, cutoffMS,
+	)
 	if err != nil {
 		return periodicreview.UrgentPRStall{}, false, err
 	}
+	var failedCount int
+	var earliestFailMS, latestFailMS int64
+	for failRows.Next() {
+		var ref, toSHA string
+		var createdAt int64
+		if scanErr := failRows.Scan(&ref, &toSHA, &createdAt); scanErr != nil {
+			_ = failRows.Close()
+			return periodicreview.UrgentPRStall{}, false, scanErr
+		}
+		if p.HeadSHA != "" {
+			target := stdcmp.Or(strings.TrimSpace(toSHA), strings.TrimSpace(ref))
+			if target == "" || !kernel.SameSHA(target, p.HeadSHA) {
+				continue
+			}
+		}
+		failedCount++
+		if earliestFailMS == 0 || createdAt < earliestFailMS {
+			earliestFailMS = createdAt
+		}
+		if createdAt > latestFailMS {
+			latestFailMS = createdAt
+		}
+	}
+	if err := failRows.Err(); err != nil {
+		_ = failRows.Close()
+		return periodicreview.UrgentPRStall{}, false, err
+	}
+	_ = failRows.Close()
+
 	if failedCount >= 2 {
-		var passed int
-		err = s.db.R.QueryRowContext(ctx, `
-			SELECT count(*)
+		passRows, err := s.db.R.QueryContext(ctx, `
+			SELECT ref, to_sha
 			FROM code_audits
 			WHERE pr_id = ?
 				AND status = 'done'
 				AND requeued_as IS NULL
-				AND created_at >= ?
-				AND (? = '' OR to_sha = ? OR ref = ?)`,
-			p.ID, latestFailMS, p.HeadSHA, p.HeadSHA, p.HeadSHA,
-		).Scan(&passed)
+				AND created_at >= ?`,
+			p.ID, latestFailMS,
+		)
 		if err != nil {
 			return periodicreview.UrgentPRStall{}, false, err
 		}
-		if passed == 0 {
+		passed := false
+		for passRows.Next() {
+			var ref, toSHA string
+			if scanErr := passRows.Scan(&ref, &toSHA); scanErr != nil {
+				_ = passRows.Close()
+				return periodicreview.UrgentPRStall{}, false, scanErr
+			}
+			if p.HeadSHA == "" {
+				passed = true
+				break
+			}
+			target := stdcmp.Or(strings.TrimSpace(toSHA), strings.TrimSpace(ref))
+			if target != "" && kernel.SameSHA(target, p.HeadSHA) {
+				passed = true
+				break
+			}
+		}
+		if err := passRows.Err(); err != nil {
+			_ = passRows.Close()
+			return periodicreview.UrgentPRStall{}, false, err
+		}
+		_ = passRows.Close()
+		if !passed {
 			base.Reason = "audit_retry_loop"
 			base.WaitSec = max(int64(0), (nowMS-earliestFailMS)/1000)
 			base.AuditRetries = failedCount
@@ -800,7 +897,22 @@ func babysitWaitIndicatesQuota(wait string) bool {
 	return isBabysitQuotaWait(wait) ||
 		strings.Contains(lowerWait, "held for claude quota") ||
 		strings.Contains(lowerWait, "usage limit") ||
-		strings.Contains(lowerWait, "quota is")
+		strings.Contains(lowerWait, "quota is") ||
+		strings.Contains(lowerWait, "quotas are")
+}
+
+func cliMatchesQuotaWait(cli string, mentionsClaude, mentionsAntigravity bool) bool {
+	if !mentionsClaude && !mentionsAntigravity {
+		return true
+	}
+	c := strings.ToLower(strings.TrimSpace(cli))
+	if mentionsClaude && strings.Contains(c, "claude") {
+		return true
+	}
+	if mentionsAntigravity && (strings.Contains(c, "antigravity") || strings.Contains(c, "gemini")) {
+		return true
+	}
+	return false
 }
 
 func nonNegSeconds(now, since time.Time) int64 {

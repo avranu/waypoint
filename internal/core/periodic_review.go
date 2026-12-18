@@ -1369,6 +1369,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, rec.Model, 0, false) {
 			return true
 		}
+		rec.RunnerJobID = nil
 		loadPeriodicReviewSchemas()
 		var outRaw json.RawMessage
 		modelName, aiErr := s.runAI(ctx, "automation",
