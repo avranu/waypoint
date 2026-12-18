@@ -957,15 +957,21 @@ func (s *Service) CreateRequest(ctx context.Context, actor *Actor, in RequestInp
 				qText = in.Questions[0].Question
 			}
 			// Run deterministic answered/decision/glossary precedent lookup before filing.
-			// When an open duplicate exists, let createRequestTx handle open dedup authoritatively.
-			if res, lerr := s.LookupPrecedent(ctx, actor, PrecedentLookupInput{
+			// Fail closed on lookup errors so transient DB/FTS failures do not silently
+			// bypass precedent deflection. When an open duplicate exists, let
+			// createRequestTx handle open dedup authoritatively.
+			res, lerr := s.LookupPrecedent(ctx, actor, PrecedentLookupInput{
 				Title:       in.Title,
 				Question:    qText,
 				Body:        in.Body,
 				Project:     in.Project,
 				Issue:       in.Issue,
 				RecordCheck: true,
-			}); lerr == nil && res != nil && res.OpenDuplicate == nil && len(res.Hits) > 0 {
+			})
+			if lerr != nil {
+				return nil, false, lerr
+			}
+			if res != nil && res.OpenDuplicate == nil && len(res.Hits) > 0 {
 				return nil, false, &PrecedentMatchError{Hits: res.Hits, HintText: res.HintText}
 			}
 		}

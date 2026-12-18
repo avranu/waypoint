@@ -238,10 +238,10 @@ func mergeQuestionBody(title, body, payload string) string {
 	}
 }
 
-func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, actor *Actor, projectID, issueID sql.NullInt64, onlyOwnUser bool) ([]precedent.Candidate, error) {
+func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, actor *Actor, projectID, issueID sql.NullInt64, onlyOwnUser bool, now int64) ([]precedent.Candidate, error) {
 	vis, vargs := requestVisible(actor, "r")
-	where := []string{vis, "r.kind = ?", "r.state = ?"}
-	args := append(vargs, RequestQuestion, RequestOpen)
+	where := []string{vis, "r.kind = ?", "r.state = ?", "(r.snoozed_until IS NULL OR r.snoozed_until <= ?)"}
+	args := append(vargs, RequestQuestion, RequestOpen, now)
 	if projectID.Valid {
 		where = append(where, "r.project_id = ?")
 		args = append(args, projectID.Int64)
@@ -287,7 +287,7 @@ func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, act
 // findOpenDuplicateQuestionTx checks open question requests in the same scope
 // for a deterministic duplicate before inserting a new question request.
 func (s *Service) findOpenDuplicateQuestionTx(ctx context.Context, t *tx, actor *Actor, projectID, issueID sql.NullInt64, in RequestInput, at int64) (int64, bool, error) {
-	openCands, err := s.loadOpenQuestionCandidates(ctx, t, actor, projectID, issueID, true)
+	openCands, err := s.loadOpenQuestionCandidates(ctx, t, actor, projectID, issueID, true, at)
 	if err != nil {
 		return 0, false, err
 	}
@@ -420,7 +420,7 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 
 	if !in.AnsweredOnly {
 		issueNull := sql.NullInt64{Int64: issueID, Valid: issueID > 0}
-		openCands, err := s.loadOpenQuestionCandidates(ctx, s.db.R, actor, projectID, issueNull, true)
+		openCands, err := s.loadOpenQuestionCandidates(ctx, s.db.R, actor, projectID, issueNull, true, s.nowMS())
 		if err != nil {
 			return nil, err
 		}
@@ -861,137 +861,177 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 	result.To = to
 	result.RequestRef = req.Ref
 
-	switch to {
-	case "decision":
-		title := strings.TrimSpace(in.Title)
-		if title == "" {
-			title = strings.TrimSpace(strings.TrimRight(req.Title, "?"))
-			if title == "" {
-				title = req.Title
-			}
-		}
-		body := strings.TrimSpace(in.Body)
-		if body == "" {
-			var b strings.Builder
-			fmt.Fprintf(&b, "## Decision\n\n%s\n\n## Provenance\n\nPromoted from request %s (%q), decided by %s.\n", decidedSummary, req.Ref, req.Title, who)
-			if strings.TrimSpace(req.Body) != "" {
-				fmt.Fprintf(&b, "\n### Original Context\n\n%s\n", strings.TrimSpace(req.Body))
-			}
-			body = b.String()
-		}
-		kind := "decision"
-		dIn := DesignInput{
-			Title: &title,
-			Kind:  &kind,
-			Body:  &body,
-		}
-		if projKey != "" {
-			dIn.Project = &projKey
-		}
-		if req.Issue != nil {
-			dIn.Links = []string{req.Issue.Key}
-		}
-		note, err := s.CreateDesign(ctx, actor, dIn)
-		if err != nil {
-			return nil, err
-		}
-		result.TargetType = KDesign
-		result.TargetID = note.ID
-		result.TargetCode = note.Code
-		result.TargetTitle = note.Title
-		result.Approved = note.Approved
+	var (
+		designScope   *int64
+		designTitle   string
+		designReq     *designRequest
+		designGoalPro bool
+		glossScope    *int64
+		glossTerm     string
+		linkSrc       KItem
+	)
 
-	case "glossary":
-		term := cmp(strings.TrimSpace(in.Term), strings.TrimSpace(in.Title))
-		if term == "" {
-			term = strings.TrimSpace(strings.TrimRight(req.Title, "?"))
-		}
-		def := strings.TrimSpace(in.Body)
-		if def == "" {
-			def = fmt.Sprintf("%s\n\nPromoted from request %s (decided by %s).", decidedSummary, req.Ref, who)
-		}
-		gIn := GlossaryInput{
-			Term:       &term,
-			Definition: &def,
-		}
-		if len(in.Aliases) > 0 {
-			al := slices.Clone(in.Aliases)
-			gIn.Aliases = &al
-		}
-		if len(in.Avoid) > 0 {
-			av := slices.Clone(in.Avoid)
-			gIn.Avoid = &av
-		}
-		if projKey != "" {
-			gIn.Project = &projKey
-		}
-		if req.Issue != nil {
-			gIn.Links = []string{req.Issue.Key}
-		}
-		entry, err := s.CreateGlossary(ctx, actor, gIn)
-		if err != nil {
-			return nil, err
-		}
-		result.TargetType = KGlossary
-		result.TargetID = entry.ID
-		result.TargetTitle = entry.Term
-		result.Approved = !entry.Unreviewed
-
-	case "instruction":
-		title := strings.TrimSpace(in.Title)
-		if title == "" {
-			title = strings.TrimSpace(strings.TrimRight(req.Title, "?"))
-		}
-		body := strings.TrimSpace(in.Body)
-		if body == "" {
-			body = fmt.Sprintf("%s (Promoted from %s, decided by %s.)", decidedSummary, req.Ref, who)
-		}
-		instrProj := projKey
-		if strings.EqualFold(instrProj, "global") {
-			instrProj = ""
-		}
-		iIn := InstructionInput{
-			Project: instrProj,
-			Title:   &title,
-			Body:    &body,
-		}
-		if sc := strings.TrimSpace(in.Scope); sc != "" {
-			iIn.Scope = &sc
-		}
-		if mo := strings.TrimSpace(in.Moment); mo != "" {
-			iIn.Moment = &mo
-		}
-		instr, err := s.CreateInstruction(ctx, actor, iIn)
-		if err != nil {
-			return nil, err
-		}
-		result.TargetType = KInstruction
-		result.TargetID = instr.ID
-		result.TargetCode = fmt.Sprintf("instruction:%d", instr.ID)
-		result.TargetTitle = instr.Title
-		result.Approved = instr.Rev > 0
-	}
-
-	link, err := s.AddItemLink(ctx, actor, LinkInput{
-		From: LinkEnd{Type: result.TargetType, ID: result.TargetID},
-		To:   LinkEnd{Type: KRequest, ID: req.ID},
-		Rel:  "relates",
-		Note: "promoted from " + req.Ref,
-	})
-	if err != nil {
-		return nil, err
-	}
-	result.LinkID = link.ID
-	matchedRef := cmp(result.TargetCode, result.TargetTitle)
+	// Create the target knowledge item, link it back to the request in
+	// knowledge_links, and record the promoted telemetry event atomically in one
+	// transaction so a linking/telemetry failure never leaves an orphan item.
 	if err := s.write(ctx, actor, func(t *tx) error {
+		switch to {
+		case "decision":
+			title := strings.TrimSpace(in.Title)
+			if title == "" {
+				title = strings.TrimSpace(strings.TrimRight(req.Title, "?"))
+				if title == "" {
+					title = req.Title
+				}
+			}
+			body := strings.TrimSpace(in.Body)
+			if body == "" {
+				var b strings.Builder
+				fmt.Fprintf(&b, "## Decision\n\n%s\n\n## Provenance\n\nPromoted from request %s (%q), decided by %s.\n", decidedSummary, req.Ref, req.Title, who)
+				if strings.TrimSpace(req.Body) != "" {
+					fmt.Fprintf(&b, "\n### Original Context\n\n%s\n", strings.TrimSpace(req.Body))
+				}
+				body = b.String()
+			}
+			kind := "decision"
+			dIn := DesignInput{
+				Title: &title,
+				Kind:  &kind,
+				Body:  &body,
+			}
+			if projKey != "" {
+				dIn.Project = &projKey
+			}
+			if req.Issue != nil {
+				dIn.Links = []string{req.Issue.Key}
+			}
+			id, scope, savedTitle, dReq, goalPro, err := s.createDesignTx(ctx, t, actor, dIn)
+			if err != nil {
+				return err
+			}
+			var num sql.NullInt64
+			if err := t.QueryRowContext(ctx, `SELECT number FROM design_notes WHERE id = ?`, id).Scan(&num); err != nil {
+				return err
+			}
+			designScope, designTitle, designReq, designGoalPro = scope, savedTitle, dReq, goalPro
+			result.TargetType = KDesign
+			result.TargetID = id
+			result.TargetCode = designCodeOf(num)
+			result.TargetTitle = savedTitle
+
+		case "glossary":
+			term := cmp(strings.TrimSpace(in.Term), strings.TrimSpace(in.Title))
+			if term == "" {
+				term = strings.TrimSpace(strings.TrimRight(req.Title, "?"))
+			}
+			def := strings.TrimSpace(in.Body)
+			if def == "" {
+				def = fmt.Sprintf("%s\n\nPromoted from request %s (decided by %s).", decidedSummary, req.Ref, who)
+			}
+			gIn := GlossaryInput{
+				Term:       &term,
+				Definition: &def,
+			}
+			if len(in.Aliases) > 0 {
+				al := slices.Clone(in.Aliases)
+				gIn.Aliases = &al
+			}
+			if len(in.Avoid) > 0 {
+				av := slices.Clone(in.Avoid)
+				gIn.Avoid = &av
+			}
+			if projKey != "" {
+				gIn.Project = &projKey
+			}
+			if req.Issue != nil {
+				gIn.Links = []string{req.Issue.Key}
+			}
+			id, scope, savedTerm, err := s.createGlossaryTx(ctx, t, actor, gIn)
+			if err != nil {
+				return err
+			}
+			glossScope, glossTerm = scope, savedTerm
+			result.TargetType = KGlossary
+			result.TargetID = id
+			result.TargetTitle = savedTerm
+
+		case "instruction":
+			title := strings.TrimSpace(in.Title)
+			if title == "" {
+				title = strings.TrimSpace(strings.TrimRight(req.Title, "?"))
+			}
+			body := strings.TrimSpace(in.Body)
+			if body == "" {
+				body = fmt.Sprintf("%s (Promoted from %s, decided by %s.)", decidedSummary, req.Ref, who)
+			}
+			instrProj := projKey
+			if strings.EqualFold(instrProj, "global") {
+				instrProj = ""
+			}
+			iIn := InstructionInput{
+				Project: instrProj,
+				Title:   &title,
+				Body:    &body,
+			}
+			if sc := strings.TrimSpace(in.Scope); sc != "" {
+				iIn.Scope = &sc
+			}
+			if mo := strings.TrimSpace(in.Moment); mo != "" {
+				iIn.Moment = &mo
+			}
+			id, err := s.createInstructionTx(ctx, t, actor, iIn)
+			if err != nil {
+				return err
+			}
+			result.TargetType = KInstruction
+			result.TargetID = id
+			result.TargetCode = fmt.Sprintf("instruction:%d", id)
+			result.TargetTitle = title
+		}
+
+		linkID, src, err := s.addLink(ctx, t, actor, LinkInput{
+			From: LinkEnd{Type: result.TargetType, ID: result.TargetID},
+			To:   LinkEnd{Type: KRequest, ID: req.ID},
+			Rel:  "relates",
+			Note: "promoted from " + req.Ref,
+		})
+		if err != nil {
+			return err
+		}
+		result.LinkID = linkID
+		linkSrc = src
+
+		matchedRef := cmp(result.TargetCode, result.TargetTitle)
 		sessID, sessTask := t.sessionStamp(ctx)
-		_, werr := t.ExecContext(ctx, `INSERT INTO request_precedent_events(project_id, issue_id, request_id, user_id, kind, matched_kind, matched_ref, agent, created_at, session_id, session_issue_id)
+		_, err = t.ExecContext(ctx, `INSERT INTO request_precedent_events(project_id, issue_id, request_id, user_id, kind, matched_kind, matched_ref, agent, created_at, session_id, session_issue_id)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 			nullInt(ptrInt(req.projectID)), nullInt(ptrInt(req.issueID)), req.ID, actor.ID(), "promoted", result.TargetType, matchedRef, actor.AgentName(), s.nowMS(), sessID, sessTask)
-		return werr
+		return err
 	}); err != nil {
 		return nil, err
 	}
+
+	switch to {
+	case "decision":
+		s.publishDesignCreated(ctx, actor, result.TargetID, designScope, designTitle, designReq, designGoalPro)
+		if note, err := s.GetDesign(ctx, actor, result.TargetID); err == nil {
+			result.TargetCode = note.Code
+			result.TargetTitle = note.Title
+			result.Approved = note.Approved
+		}
+	case "glossary":
+		s.publishGlossaryCreated(ctx, actor, result.TargetID, glossScope, glossTerm)
+		if entry, err := s.GetGlossary(ctx, actor, result.TargetID); err == nil {
+			result.TargetTitle = entry.Term
+			result.Approved = !entry.Unreviewed
+		}
+	case "instruction":
+		if instr, err := s.GetInstruction(ctx, actor, result.TargetID); err == nil {
+			result.TargetTitle = instr.Title
+			result.Approved = instr.Rev > 0
+		}
+	}
+	s.publishLinkChange(ctx, linkSrc)
 	return &result, nil
 }
 
@@ -1189,7 +1229,11 @@ func (s *Service) RequestReport(ctx context.Context, actor *Actor, q RequestsRep
 		return nil, err
 	}
 
-	// 5. Task autonomy rate: completed tasks in window with 0 visible human escalations.
+	// 5. Task autonomy rate: completed tasks in window with 0 human escalations.
+	// Restrict to projects where the actor can see all project requests (admin or
+	// RoleEditor); otherwise unseen escalations filed by other users would falsely
+	// count completed tasks as autonomous and inflate AutonomyRatePct.
+	canSeeAutonomy := true
 	issueWhere := []string{
 		"st.category = 'done'",
 		"i.resolved_at >= ?",
@@ -1198,53 +1242,64 @@ func (s *Service) RequestReport(ctx context.Context, actor *Actor, q RequestsRep
 	}
 	issueArgs := []any{since, now}
 	if projFilter != nil {
+		if !actor.IsAdmin() {
+			role, rerr := s.projectRole(ctx, s.db.R, actor, projFilter.ID)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if role < RoleEditor {
+				canSeeAutonomy = false
+			}
+		}
 		issueWhere = append(issueWhere, "i.project_id = ?")
 		issueArgs = append(issueArgs, projFilter.ID)
-	} else if !actor.IsAdmin() || actor.Scope != nil {
-		member, margs := actor.MemberProjects(RoleViewer)
-		issueWhere = append(issueWhere, "i.project_id IN "+member)
-		issueArgs = append(issueArgs, margs...)
+	} else if !actor.IsAdmin() {
+		editor, eargs := actor.MemberProjects(RoleEditor)
+		issueWhere = append(issueWhere, "i.project_id IN "+editor)
+		issueArgs = append(issueArgs, eargs...)
 	}
 
-	subArgs := append(slices.Clone(vargs), notAQuestion)
-	// #nosec G202 -- fixed clauses with bound args
-	arows, err := s.db.R.QueryContext(ctx, `SELECT i.id,
-		(SELECT count(*) FROM requests r
-		 WHERE `+vis+` AND r.state != 'withdrawn' AND r.note != ? AND (
-		   r.issue_id = i.id
-		   OR (r.issue_id IS NULL AND r.session_id IS NOT NULL AND EXISTS (
-		     SELECT 1 FROM agent_runs ar
-		     WHERE ar.issue_id = i.id AND ar.session_id = r.session_id
-		       AND r.created_at >= ar.started_at
-		       AND (ar.ended_at IS NULL OR r.created_at <= ar.ended_at)
-		   ))
-		 ))
-		FROM issues i
-		JOIN statuses st ON st.id = i.status_id
-		WHERE `+strings.Join(issueWhere, " AND "), append(subArgs, issueArgs...)...)
-	if err != nil {
-		return nil, err
-	}
-	for arows.Next() {
-		var iid int64
-		var escCount int
-		if err := arows.Scan(&iid, &escCount); err != nil {
-			arows.Close()
+	if canSeeAutonomy {
+		subArgs := append(slices.Clone(vargs), notAQuestion)
+		// #nosec G202 -- fixed clauses with bound args
+		arows, err := s.db.R.QueryContext(ctx, `SELECT i.id,
+			(SELECT count(*) FROM requests r
+			 WHERE `+vis+` AND r.state != 'withdrawn' AND r.note != ? AND (
+			   r.issue_id = i.id
+			   OR (r.issue_id IS NULL AND r.session_id IS NOT NULL AND EXISTS (
+			     SELECT 1 FROM agent_runs ar
+			     WHERE ar.issue_id = i.id AND ar.session_id = r.session_id
+			       AND r.created_at >= ar.started_at
+			       AND (ar.ended_at IS NULL OR r.created_at <= ar.ended_at)
+			   ))
+			 ))
+			FROM issues i
+			JOIN statuses st ON st.id = i.status_id
+			WHERE `+strings.Join(issueWhere, " AND "), append(subArgs, issueArgs...)...)
+		if err != nil {
 			return nil, err
 		}
-		rep.Autonomy.CompletedTasks++
-		if escCount == 0 {
-			rep.Autonomy.AutonomousTasks++
-		} else {
-			rep.Autonomy.EscalatedTasks++
-			rep.Autonomy.TotalEscalations += escCount
+		for arows.Next() {
+			var iid int64
+			var escCount int
+			if err := arows.Scan(&iid, &escCount); err != nil {
+				arows.Close()
+				return nil, err
+			}
+			rep.Autonomy.CompletedTasks++
+			if escCount == 0 {
+				rep.Autonomy.AutonomousTasks++
+			} else {
+				rep.Autonomy.EscalatedTasks++
+				rep.Autonomy.TotalEscalations += escCount
+			}
 		}
+		arows.Close()
+		if err := arows.Err(); err != nil {
+			return nil, err
+		}
+		rep.Autonomy.AutonomyRatePct = precedent.RatePercent(rep.Autonomy.AutonomousTasks, rep.Autonomy.CompletedTasks)
 	}
-	arows.Close()
-	if err := arows.Err(); err != nil {
-		return nil, err
-	}
-	rep.Autonomy.AutonomyRatePct = precedent.RatePercent(rep.Autonomy.AutonomousTasks, rep.Autonomy.CompletedTasks)
 
 	return rep, nil
 }

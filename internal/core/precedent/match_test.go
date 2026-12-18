@@ -31,6 +31,11 @@ func TestHasConflictingAnchors(t *testing.T) {
 		{"Merge PR #680?", "Should we merge #680 now?", false},
 		{"Squash the 40 migrations?", "Should we squash the migrations?", false},
 		{"Which database should we use?", "Which database engine?", false},
+		// 5083.8: Technical standards / encodings / RFCs / hashes are NOT issue anchors.
+		{"Should we use UTF-8?", "Should we use UTF-16?", false},
+		{"Encode as UTF-8?", "Use ISO-8601 timestamps?", false},
+		{"Hash with SHA-256?", "Follow RFC-9110 caching?", false},
+		{"WP-100 timeout policy?", "Use 30 second timeout?", false},
 	}
 	for _, tc := range cases {
 		if got := HasConflictingAnchors(tc.a, tc.b); got != tc.want {
@@ -81,6 +86,15 @@ func TestMatchOpenDuplicate(t *testing.T) {
 	}
 	if hit := MatchOpenDuplicate(Query{Title: "Close PR #680?"}, open); hit != nil {
 		t.Fatalf("distinct action on same PR anchor must not dedup, got %+v", hit)
+	}
+	// 5083.2: Longer follow-up adding a qualifier/constraint must NOT collapse into open question.
+	if hit := MatchOpenDuplicate(Query{Title: "Should we squash the database migrations before shipping to production?", IssueID: 10}, open); hit != nil {
+		t.Fatalf("longer follow-up adding 'to production' must not collapse into shorter open question, got %+v", hit)
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Should we squash the database migrations before shipping?", IssueID: 10}, []Candidate{
+		{ID: 9, Ref: "WP:R-9", Title: "Should we squash the database migrations before shipping to production?", IssueID: 10, UpdatedAt: 900},
+	}); hit != nil {
+		t.Fatalf("shorter general ask must not collapse into narrower open question, got %+v", hit)
 	}
 
 	// Near-duplicate on same issue
@@ -206,14 +220,70 @@ func TestRankPrecedentsAndBudgets(t *testing.T) {
 		}
 	}
 
-	// Issue-only / parent-only query with empty title and question still matches same-issue and parent answered requests.
-	issueOnly := RankPrecedents(Query{IssueID: 42}, cands, RankOptions{})
+	// Issue-only / parent-only context retrieval (IncludeSameIssue: true, used by wp brief / wp next)
+	// matches same-issue and parent answered requests.
+	issueOnly := RankPrecedents(Query{IssueID: 42}, cands, RankOptions{IncludeSameIssue: true})
 	if len(issueOnly) != 1 || issueOnly[0].ID != 11 {
 		t.Fatalf("issue-only RankPrecedents = %+v, want answered request 11", issueOnly)
 	}
-	parentOnly := RankPrecedents(Query{ParentIssueID: 42}, cands, RankOptions{})
+	parentOnly := RankPrecedents(Query{ParentIssueID: 42}, cands, RankOptions{IncludeSameIssue: true})
 	if len(parentOnly) != 1 || parentOnly[0].ID != 11 {
 		t.Fatalf("parent-only RankPrecedents = %+v, want answered request 11", parentOnly)
+	}
+
+	// 5083.3: Stopword-only or empty-token questions on an issue must NOT match unrelated
+	// same-issue answers when IncludeSameIssue is false (deflection mode).
+	for _, stopQ := range []string{"What should we do?", "Can we?", "???", ""} {
+		if h := RankPrecedents(Query{Title: stopQ, IssueID: 42}, cands, RankOptions{}); len(h) != 0 {
+			t.Fatalf("stopword/empty query %q deflected on same issue: %+v", stopQ, h)
+		}
+	}
+
+	// 5083.1: Distinct follow-ups (swapped content word or added qualifier containing old title)
+	// must NOT be deflected by answered precedent.
+	cacheCands := []Candidate{
+		{
+			Kind:      KindAnsweredRequest,
+			ID:        61,
+			Ref:       "WP:R-61",
+			Title:     "Which cache eviction strategy should we use?",
+			Answer:    "Use LRU with 5 minute TTL.",
+			State:     "answered",
+			IssueID:   42,
+			UpdatedAt: 800,
+		},
+		{
+			Kind:      KindDecision,
+			ID:        62,
+			Ref:       "ADR62",
+			Title:     "Cache eviction strategy",
+			Body:      "## Decision\nUse LRU for cache eviction.",
+			State:     "active",
+			UpdatedAt: 800,
+		},
+	}
+	if h := RankPrecedents(Query{Title: "Which cache invalidation strategy should we use?", IssueID: 42}, cacheCands, RankOptions{}); len(h) != 0 {
+		t.Fatalf("swapped content word (invalidation vs eviction) must not deflect: %+v", h)
+	}
+	if h := RankPrecedents(Query{Title: "Which database should we use for local state in tests?", IssueID: 42}, cands, RankOptions{}); len(h) != 0 {
+		t.Fatalf("longer follow-up adding 'in tests' must not deflect: %+v", h)
+	}
+
+	// 5083.8: UTF-8 question must still match relevant answered request whose body mentions UTF-16 / ISO-8601.
+	utfCands := []Candidate{
+		{
+			Kind:      KindAnsweredRequest,
+			ID:        71,
+			Ref:       "WP:R-71",
+			Title:     "Which encoding should CSV exports use?",
+			Body:      "Comparing UTF-16 vs UTF-8 and ISO-8601 timestamps.",
+			Answer:    "Always encode CSV exports as UTF-8.",
+			State:     "answered",
+			UpdatedAt: 900,
+		},
+	}
+	if h := RankPrecedents(Query{Title: "Which encoding should CSV exports use with UTF-8?"}, utfCands, RankOptions{}); len(h) != 1 || h[0].ID != 71 {
+		t.Fatalf("UTF-8 query against answered request mentioning UTF-16/ISO-8601: got %+v, want ID 71", h)
 	}
 
 	// Conflicting PR anchor on answered request should not produce a hit (even on long shared titles).

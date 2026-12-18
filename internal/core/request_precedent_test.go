@@ -197,6 +197,53 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 		t.Fatalf("same-issue follow-up (cookies vs sessions) should not dedup: id=%d prev=%d created=%v err=%v", redisCook.ID, redisSess.ID, created, err)
 	}
 
+	// 5083.2: Longer follow-up adding a qualifier ("to production") on the same issue must NOT collapse into open request.
+	prodFollowup, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Should we squash the database migrations before shipping to production?",
+		Questions: []Question{{Question: "Should we squash the database migrations before shipping to production?"}},
+	})
+	if err != nil || !created || prodFollowup.ID == first.ID {
+		t.Fatalf("longer follow-up adding 'to production' should not dedup: id=%d first=%d created=%v err=%v", prodFollowup.ID, first.ID, created, err)
+	}
+
+	// 5083.9: Snoozed open questions must NOT absorb duplicate asks.
+	snoozeOrig, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Should we rotate API signing keys weekly?",
+		Questions: []Question{{Question: "Should we rotate API signing keys weekly?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("snoozeOrig: created=%v err=%v", created, err)
+	}
+	until := time.Now().Add(2 * time.Hour)
+	if _, err := r.s.SnoozeRequest(r.ctx, r.ana, snoozeOrig.Ref, &until); err != nil {
+		t.Fatalf("SnoozeRequest: %v", err)
+	}
+	openPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range openPage.Requests {
+		if req.ID == snoozeOrig.ID {
+			t.Fatalf("snoozed request %s still visible in state=open", snoozeOrig.Ref)
+		}
+	}
+	afterSnooze, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Should we rotate API signing keys weekly?",
+		Questions: []Question{{Question: "Should we rotate API signing keys weekly?"}},
+	})
+	if err != nil || !created || afterSnooze.ID == snoozeOrig.ID {
+		t.Fatalf("snoozed open request absorbed duplicate ask: id=%d snoozed=%d created=%v err=%v", afterSnooze.ID, snoozeOrig.ID, created, err)
+	}
+
 	// 5040.5: Identical short question without --issue SHOULD dedup.
 	wal1, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
 		Kind:      RequestQuestion,
@@ -398,6 +445,81 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 	})
 	if err != nil || !created || forcedAfterAns.ID == 0 {
 		t.Fatalf("CreateRequest Force: true after answered precedent: req=%+v created=%v err=%v", forcedAfterAns, created, err)
+	}
+
+	// 5083.1: Distinct follow-ups (swapped content word or longer follow-up containing old title)
+	// must NOT be deflected by answered precedent.
+	cacheQ := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Which cache eviction strategy should we use?",
+		Questions: []Question{{Question: "Which cache eviction strategy should we use?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, cacheQ.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Use LRU with a 5m TTL."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	invReq, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Which cache invalidation strategy should we use?",
+		Questions: []Question{{Question: "Which cache invalidation strategy should we use?"}},
+	})
+	if err != nil || !created || invReq.ID == 0 {
+		t.Fatalf("swapped content word follow-up (invalidation vs eviction) should file cleanly: req=%+v created=%v err=%v", invReq, created, err)
+	}
+	testsFollowup, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Which database engine for local storage in tests?",
+		Questions: []Question{{Question: "Which database engine for local storage in tests?"}},
+	})
+	if err != nil || !created || testsFollowup.ID == 0 {
+		t.Fatalf("longer follow-up adding 'in tests' should file cleanly: req=%+v created=%v err=%v", testsFollowup, created, err)
+	}
+
+	// 5083.3: Stopword-only questions on an issue with answered requests must NOT deflect.
+	for _, stopTitle := range []string{"What should we do?", "Can we?"} {
+		stopReq, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:      RequestQuestion,
+			Project:   r.p.Key,
+			Issue:     iss.Key,
+			Title:     stopTitle,
+			Questions: []Question{{Question: stopTitle}},
+		})
+		if err != nil || !created || stopReq.ID == 0 {
+			t.Fatalf("stopword-only question %q should not deflect: req=%+v created=%v err=%v", stopTitle, stopReq, created, err)
+		}
+	}
+
+	// 5083.8: Hyphenated standards like UTF-8 / UTF-16 / ISO-8601 must not trigger false anchor conflicts.
+	utfReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Which encoding should CSV exports use?",
+		Body:      "Comparing UTF-16 vs UTF-8 and ISO-8601 timestamps.",
+		Questions: []Question{{Question: "Which encoding should CSV exports use?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, utfReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Always encode CSV exports as UTF-8."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	utfRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project: r.p.Key,
+		Title:   "Which encoding should CSV exports use with UTF-8?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(utfRes.Hits) == 0 || utfRes.Hits[0].Ref != utfReq.Ref {
+		t.Fatalf("UTF-8 lookup against answered UTF-16/ISO-8601 request = %+v, want %s", utfRes.Hits, utfReq.Ref)
 	}
 
 	// Visibility check: outsider (not a member of r.p) must get forbidden/notfound on private project,
@@ -972,7 +1094,9 @@ func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
 		t.Fatalf("rep.Project = %q, want %q", rep.Project, r.p.Key)
 	}
 
-	// Viewer (bob) querying -p PROJECT must NOT see ana's deflection events or escalations in autonomy stats.
+	// 5083.4: Viewer (bob) querying -p PROJECT (or without -p) must NOT see ana's deflection events
+	// or escalations, AND must NOT count completed tasks from projects where bob lacks RoleEditor
+	// (otherwise unseen escalations would falsely inflate AutonomyRatePct to 100%).
 	bobRep, err := r.s.RequestReport(r.ctx, r.bob, RequestsReportQuery{Project: r.p.Key, Days: 30})
 	if err != nil {
 		t.Fatal(err)
@@ -980,8 +1104,15 @@ func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
 	if bobRep.Deflection.OpenDedupHits != 0 || bobRep.Deflection.PrecedentHits != 0 || bobRep.Deflection.TotalDeflections != 0 {
 		t.Fatalf("viewer bob saw ana's deflection events: %+v", bobRep.Deflection)
 	}
-	if bobRep.Autonomy.EscalatedTasks != 0 || bobRep.Autonomy.TotalEscalations != 0 {
-		t.Fatalf("viewer bob saw ana's escalations in autonomy stats: %+v", bobRep.Autonomy)
+	if bobRep.Autonomy.CompletedTasks != 0 || bobRep.Autonomy.AutonomousTasks != 0 || bobRep.Autonomy.EscalatedTasks != 0 || bobRep.Autonomy.TotalEscalations != 0 || bobRep.Autonomy.AutonomyRatePct != 0 {
+		t.Fatalf("viewer bob got inflated/leaked autonomy stats for -p %s: %+v, want all zeros", r.p.Key, bobRep.Autonomy)
+	}
+	bobAllRep, err := r.s.RequestReport(r.ctx, r.bob, RequestsReportQuery{Days: 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bobAllRep.Autonomy.CompletedTasks != 0 || bobAllRep.Autonomy.AutonomyRatePct != 0 {
+		t.Fatalf("viewer bob without -p counted viewer-only project tasks in autonomy: %+v", bobAllRep.Autonomy)
 	}
 
 	// 5040.10: Manual AddItemLink from a request to a file, issue, design note, glossary, or instruction
@@ -1021,5 +1152,139 @@ func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
 	}
 	if repAfterNonPromo.Deflection.PromotedCount != 1 {
 		t.Fatalf("manual links (including request->design) inflated PromotedCount to %d, want 1", repAfterNonPromo.Deflection.PromotedCount)
+	}
+}
+
+func TestCreateRequestFailsClosedOnPrecedentLookupError(t *testing.T) {
+	// 5083.6: CreateRequest must fail closed (return error, not create a request)
+	// when LookupPrecedent fails due to a DB/FTS error.
+	r := newReqEnv(t)
+	ans := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Which retry backoff cap should we use?",
+		Questions: []Question{{Question: "Which retry backoff cap should we use?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, ans.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Cap exponential backoff at 30 seconds."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Break design_search FTS table so LookupPrecedent fails during ListDesign.
+	if _, err := r.s.db.W.Exec(`DROP TABLE design_search`); err != nil {
+		t.Fatal(err)
+	}
+
+	var beforeCount int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM requests`).Scan(&beforeCount); err != nil {
+		t.Fatal(err)
+	}
+
+	req, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Which retry backoff cap should we use?",
+		Questions: []Question{{Question: "Which retry backoff cap should we use?"}},
+	})
+	if err == nil || created || req != nil {
+		t.Fatalf("CreateRequest with broken precedent lookup: req=%+v created=%v err=%v, want non-nil error and no request created", req, created, err)
+	}
+
+	var afterCount int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM requests`).Scan(&afterCount); err != nil {
+		t.Fatal(err)
+	}
+	if afterCount != beforeCount {
+		t.Fatalf("request count grew from %d to %d despite LookupPrecedent failure", beforeCount, afterCount)
+	}
+}
+
+func TestPromoteRequestIsAtomicOnLinkOrTelemetryFailure(t *testing.T) {
+	// 5083.7: If linking or telemetry fails inside PromoteRequest, the entire
+	// promotion must roll back so no orphaned decision, glossary term, instruction,
+	// or knowledge_links row is left behind.
+	r := newReqEnv(t)
+	iss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Atomic promotion"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Use structured JSON logging?",
+		Questions: []Question{{Question: "Use structured JSON logging?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, qReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Yes, use slog JSON handler in production."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	countRows := func(table string) int {
+		t.Helper()
+		var n int
+		if err := r.s.db.R.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// 1. Force knowledge_links insert for request targets to fail.
+	if _, err := r.s.db.W.Exec(`CREATE TRIGGER fail_req_link BEFORE INSERT ON knowledge_links
+		WHEN NEW.to_type = 'request'
+		BEGIN SELECT RAISE(ABORT, 'injected link failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []string{"decision", "glossary", "instruction"} {
+		if _, err := r.s.PromoteRequest(r.ctx, r.ana, qReq.Ref, PromoteRequestInput{To: to}); err == nil {
+			t.Fatalf("PromoteRequest(to=%s) succeeded despite injected knowledge_links failure", to)
+		}
+	}
+	if got := countRows("design_notes"); got != 0 {
+		t.Fatalf("orphaned design_notes rows = %d, want 0", got)
+	}
+	if got := countRows("glossary"); got != 0 {
+		t.Fatalf("orphaned glossary rows = %d, want 0", got)
+	}
+	if got := countRows("agent_instructions"); got != 0 {
+		t.Fatalf("orphaned agent_instructions rows = %d, want 0", got)
+	}
+	if got := countRows("knowledge_links"); got != 0 {
+		t.Fatalf("orphaned knowledge_links rows = %d, want 0", got)
+	}
+	if _, err := r.s.db.W.Exec(`DROP TRIGGER fail_req_link`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Force request_precedent_events promoted insert to fail -> must roll back item AND link.
+	if _, err := r.s.db.W.Exec(`CREATE TRIGGER fail_promo_event BEFORE INSERT ON request_precedent_events
+		WHEN NEW.kind = 'promoted'
+		BEGIN SELECT RAISE(ABORT, 'injected telemetry failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.PromoteRequest(r.ctx, r.ana, qReq.Ref, PromoteRequestInput{To: "decision"}); err == nil {
+		t.Fatalf("PromoteRequest(to=decision) succeeded despite injected telemetry failure")
+	}
+	if got := countRows("design_notes"); got != 0 {
+		t.Fatalf("orphaned design_notes after telemetry failure = %d, want 0", got)
+	}
+	if got := countRows("knowledge_links"); got != 0 {
+		t.Fatalf("orphaned knowledge_links after telemetry failure = %d, want 0", got)
+	}
+	if _, err := r.s.db.W.Exec(`DROP TRIGGER fail_promo_event`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Once failures clear, retrying promote succeeds cleanly with exactly 1 note and 2 links (issue + request).
+	prom, err := r.s.PromoteRequest(r.ctx, r.ana, qReq.Ref, PromoteRequestInput{To: "decision"})
+	if err != nil || prom.TargetID == 0 || prom.LinkID == 0 {
+		t.Fatalf("retry PromoteRequest failed: prom=%+v err=%v", prom, err)
+	}
+	if got := countRows("design_notes"); got != 1 {
+		t.Fatalf("design_notes count after retry = %d, want 1", got)
 	}
 }

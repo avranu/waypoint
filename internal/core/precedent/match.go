@@ -114,13 +114,37 @@ var definitionCueTokens = map[string]bool{
 }
 
 var (
-	anchorIssueRE = regexp.MustCompile(`(?i)\b([A-Z][A-Z0-9]{1,9})-(\d+)\b`)
-	anchorADRRE   = regexp.MustCompile(`(?i)\b(?:[A-Z][A-Z0-9]{1,9}-)?ADR-?(\d+)\b`)
-	anchorReqRE   = regexp.MustCompile(`(?i)\b(?:[A-Z0-9]+:)?R-?(\d+)\b`)
-	anchorPRRE    = regexp.MustCompile(`(?i)(?:\bPR\s*#?|\B#)(\d+)\b`)
-	anchorVerRE   = regexp.MustCompile(`(?i)\bv(\d+(?:\.\d+)*)\b`)
-	anchorNumRE   = regexp.MustCompile(`\b(\d+)\b`)
+	anchorIssueRE    = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,9})-(\d+)\b`)
+	anchorHyphenIDRE = regexp.MustCompile(`(?i)\b([A-Z][A-Z0-9]{1,9})-(\d+)\b`)
+	anchorADRRE      = regexp.MustCompile(`(?i)\b(?:[A-Z][A-Z0-9]{1,9}-)?ADR-?(\d+)\b`)
+	anchorReqRE      = regexp.MustCompile(`(?i)\b(?:[A-Z0-9]+:)?R-?(\d+)\b`)
+	anchorPRRE       = regexp.MustCompile(`(?i)(?:\bPR\s*#?|\B#)(\d+)\b`)
+	anchorVerRE      = regexp.MustCompile(`(?i)\bv(\d+(?:\.\d+)*)\b`)
+	anchorNumRE      = regexp.MustCompile(`\b(\d+)\b`)
 )
+
+// nonIssuePrefixes are common technical standards, encodings, hashes, protocols,
+// and hardware/model identifiers written as PREFIX-NUMBER (e.g. UTF-8, SHA-256,
+// RFC-9110, ISO-8601) that must never be treated as issue-key anchors.
+var nonIssuePrefixes = map[string]bool{
+	"utf": true, "iso": true, "rfc": true, "sha": true, "md": true,
+	"aes": true, "rsa": true, "des": true, "ecdsa": true, "ed": true,
+	"hmac": true, "tls": true, "ssl": true, "http": true, "https": true,
+	"grpc": true, "json": true, "yaml": true, "xml": true, "html": true,
+	"css": true, "sql": true, "ieee": true, "posix": true, "ansi": true,
+	"ascii": true, "base": true, "oauth": true, "oidc": true, "jwt": true,
+	"saml": true, "fips": true, "nist": true, "cve": true, "cwe": true,
+	"owasp": true, "arm": true, "x86": true, "amd": true, "ec": true,
+	"k8s": true, "ipv": true, "tcp": true, "udp": true, "pkcs": true,
+	"pbkdf": true, "hkdf": true, "crc": true, "xxh": true, "es": true,
+	"pep": true, "wcag": true, "soc": true, "pci": true, "gpt": true,
+	"llama": true, "claude": true, "gemini": true, "qwen": true, "mistral": true,
+	"e2e": true, "i18n": true, "l10n": true, "a11y": true, "mp": true,
+	"h264": true, "x509": true, "p50": true, "p90": true, "p95": true,
+	"p99": true, "q1": true, "q2": true, "q3": true, "q4": true,
+	"b2b": true, "b2c": true, "l1": true, "l2": true, "l3": true,
+	"m1": true, "m2": true, "m3": true, "m4": true, "s3": true,
+}
 
 // Normalize lowercases s, strips markdown and punctuation, and collapses whitespace.
 func Normalize(s string) string {
@@ -236,9 +260,16 @@ func extractAnchors(s string) anchorSet {
 	}
 	masked = anchorReqRE.ReplaceAllString(masked, " ")
 	for _, m := range anchorIssueRE.FindAllStringSubmatch(masked, -1) {
-		add("issue", strings.ToLower(m[1])+"-"+m[2], m[0], true)
+		pref := strings.ToLower(m[1])
+		if nonIssuePrefixes[pref] {
+			continue
+		}
+		add("issue", pref+"-"+m[2], m[0], true)
 	}
-	masked = anchorIssueRE.ReplaceAllString(masked, " ")
+	// Mask all hyphenated PREFIX-NUMBER spans (including non-issue standards like
+	// UTF-8, ISO-8601, SHA-256, RFC-9110) so their embedded digits are not
+	// re-extracted as plain numeric anchors.
+	masked = anchorHyphenIDRE.ReplaceAllString(masked, " ")
 	for _, m := range anchorPRRE.FindAllStringSubmatch(masked, -1) {
 		add("pr", m[1], m[0], true)
 	}
@@ -276,8 +307,7 @@ func anchorsConflict(aa, ab anchorSet) bool {
 			return true
 		}
 	}
-	// If both carry anchors overall and share none at all, treat as conflicting.
-	return !setsOverlap(aa.all, ab.all)
+	return false
 }
 
 func withoutToken(set map[string]bool, tok string) map[string]bool {
@@ -457,19 +487,16 @@ func MatchOpenDuplicate(q Query, open []Candidate) *Hit {
 				qToks = withoutToken(qToksBase, "pr")
 				cToks = withoutToken(cToks, "pr")
 			}
-			shared, jaccard, _ := overlapMetrics(qToks, cToks)
+			shared, _, _ := overlapMetrics(qToks, cToks)
 			qOnly := len(qToks) - shared
 			cOnly := len(cToks) - shared
 
 			// Only dedup fuzzy rephrasings when content tokens are identical (differing
-			// only by stopwords/punctuation/pluralization) or one is a tight strict subset
-			// of the other — never when both sides introduce distinct content words
-			// (e.g. "sessions" vs "cookies", "merge" vs "close").
-			switch {
-			case shared >= 2 && qOnly == 0 && cOnly == 0:
+			// only by stopwords/punctuation/pluralization). Never collapse a question
+			// that adds or swaps content words (e.g. "...before shipping" vs
+			// "...before shipping to production", "sessions" vs "cookies").
+			if shared >= 2 && qOnly == 0 && cOnly == 0 {
 				score = 0.95
-			case shared >= 4 && jaccard >= 0.80 && (qOnly == 0 || cOnly == 0):
-				score = jaccard
 			}
 		}
 
@@ -502,14 +529,14 @@ func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
 	qPrimary := queryPrimaryText(q)
 	qToks := tokenSet(Tokens(qAll))
 	qPrimaryToks := tokenSet(Tokens(qPrimary))
-	if len(qToks) == 0 && q.IssueID <= 0 && q.ParentIssueID <= 0 {
+	allowIssueOnly := opts.IncludeSameIssue
+	if len(qToks) == 0 && (!allowIssueOnly || (q.IssueID <= 0 && q.ParentIssueID <= 0)) {
 		return nil
 	}
 	qNormPrimary := Normalize(qPrimary)
 	qAnchors := extractAnchors(qAll)
 	qPrimaryAnchors := extractAnchors(qPrimary)
 	qIsDef := isDefinitionQuery(qNormPrimary)
-	allowIssueOnly := opts.IncludeSameIssue || len(qToks) == 0
 
 	type scoredHit struct {
 		hit       Hit
@@ -537,20 +564,22 @@ func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
 		for t := range cBodyToks {
 			cAllToks[t] = true
 		}
-
-		titleShared, titleJacc, titleCont := overlapMetrics(qToks, cTitleToks)
-		bodyShared, _, bodyCont := overlapMetrics(qToks, cBodyToks)
-		allShared, allJacc, _ := overlapMetrics(qToks, cAllToks)
-		_, primJacc, _ := overlapMetrics(qPrimaryToks, cTitleToks)
-
-		exactTitle := false
-		if cTitleNorm != "" && qNormPrimary != "" {
-			if qNormPrimary == cTitleNorm {
-				exactTitle = true
-			} else if c.Kind != KindGlossary && len(cTitleToks) >= 2 && len(cTitleNorm) >= 8 && strings.Contains(" "+qNormPrimary+" ", " "+cTitleNorm+" ") {
-				exactTitle = true
-			}
+		qToksEff := qToks
+		qPrimaryToksEff := qPrimaryToks
+		if setsOverlap(qAnchors.byKind["pr"], cAnchors.byKind["pr"]) {
+			qToksEff = withoutToken(qToks, "pr")
+			qPrimaryToksEff = withoutToken(qPrimaryToks, "pr")
+			cTitleToks = withoutToken(cTitleToks, "pr")
+			cAllToks = withoutToken(cAllToks, "pr")
 		}
+
+		titleShared, titleJacc, titleCont := overlapMetrics(qToksEff, cTitleToks)
+		bodyShared, _, bodyCont := overlapMetrics(qToksEff, cBodyToks)
+		allShared, allJacc, _ := overlapMetrics(qToksEff, cAllToks)
+		primTitleShared, primJacc, _ := overlapMetrics(qPrimaryToksEff, cTitleToks)
+		primAllShared, _, _ := overlapMetrics(qPrimaryToksEff, cAllToks)
+
+		exactTitle := cTitleNorm != "" && qNormPrimary != "" && qNormPrimary == cTitleNorm
 
 		glossaryDefMatch := false
 		if c.Kind == KindGlossary {
@@ -566,14 +595,38 @@ func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
 		issueOnlyMatch := allowIssueOnly && (sameIssue || sameParent)
 		strongAnchor := setsOverlap(qAnchors.strong, cAnchors.strong)
 		nonAnchorShared := countNonAnchorShared(qToks, cAllToks, qAnchors, cAnchors)
+		nonAnchorOK := !strongAnchor || nonAnchorShared >= 1
 
 		qualified := false
-		if c.Kind == KindGlossary {
+		switch c.Kind {
+		case KindGlossary:
 			qualified = true
-		} else {
-			qualified = (allShared >= 2 && (!strongAnchor || nonAnchorShared >= 1)) ||
-				exactTitle ||
-				issueOnlyMatch
+		case KindAnsweredRequest:
+			if exactTitle || issueOnlyMatch {
+				qualified = true
+			} else if allowIssueOnly {
+				// Context retrieval (wp brief / wp next): allow broader topic overlap.
+				qualified = allShared >= 2 && nonAnchorOK
+			} else if len(qPrimaryToksEff) > 0 && nonAnchorOK {
+				// Deflection mode: require the answered question's title tokens to be
+				// present in the new question AND every content token of the new
+				// question to be covered by the answered request (title/body/answer),
+				// so swapping or adding an unaddressed qualifier (e.g. "eviction" vs
+				// "invalidation", or "...in tests") never deflects a distinct follow-up.
+				qPrimMissing := len(qPrimaryToksEff) - primAllShared
+				cTitleMissing := len(cTitleToks) - primTitleShared
+				minTitleShared := 2
+				if len(qPrimaryToksEff) == 1 && len(cTitleToks) == 1 && !strongAnchor {
+					minTitleShared = 1
+				}
+				qualified = qPrimMissing == 0 && cTitleMissing == 0 && primTitleShared >= minTitleShared
+			}
+		default:
+			// Decisions / principles: require exact title, all tokens of a multi-word
+			// decision title appearing in the query, or strong multi-token title overlap.
+			qualified = exactTitle ||
+				(nonAnchorOK && ((titleShared >= 3 && titleCont >= 0.60) ||
+					(len(cTitleToks) >= 2 && titleShared == len(cTitleToks) && allShared >= 2)))
 		}
 		if !qualified {
 			continue
