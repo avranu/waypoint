@@ -258,6 +258,16 @@ func TestFableRefusalAtAFullQuota(t *testing.T) {
 			be.finish(be.jobs()[0], false)
 			j, in := be.claimAs(be.fableBox("laptop"))
 			wantModel(t, "strong round", in, tempFableModel, babysitModel)
+			// Keep the runner Claude-only so WP-2514 Antigravity fallback
+			// does not preempt the Claude-quota wait under test.
+			yes := true
+			claudeBox := func() *Runner {
+				return be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+					r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+					r.Features = []string{FeatureConfine, FeatureAudit, FeatureEscalatedModel}
+				})
+			}
+			claudeBox()
 			reset := be.clockNow().Add(30 * time.Hour).Truncate(time.Millisecond)
 			if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'five_hour', ?, ?, 's')`,
 				be.admin.User.ID, be.clockNow().UnixMilli(), c.pct, reset.UnixMilli()); err != nil {
@@ -276,10 +286,18 @@ func TestFableRefusalAtAFullQuota(t *testing.T) {
 				}
 				return
 			}
+			if c.pct == 100 {
+				// Fable being gone records no limit, but a full quota holds
+				// every Claude round (WP-2460).
+				if b.JobID != 0 || !isBabysitQuotaWait(b.Wait) || msTime(b.limits[claudeCLI].Until).After(be.clockNow()) || events != 0 {
+					t.Fatalf("the round doesn't rest for the full quota alone: job %d, wait %q, until %v, %d quota events", b.JobID, b.Wait, msTime(b.limits[claudeCLI].Until), events)
+				}
+				return
+			}
 			if b.JobID == 0 || b.JobID == j.ID || msTime(b.limits[claudeCLI].Until).After(be.clockNow()) || events != 0 {
 				t.Fatalf("the round doesn't go again at once: job %d (was %d), until %v, %d quota events", b.JobID, j.ID, msTime(b.limits[claudeCLI].Until), events)
 			}
-			_, in = be.claimAs(be.fableBox("laptop"))
+			_, in = be.claimAs(claudeBox())
 			wantModel(t, "the round again", in, babysitModel, "")
 		})
 	}

@@ -851,6 +851,9 @@ func (s *Service) mayReplaceReviewer(ctx context.Context, st *stepRow, review *r
 	if quotaSkipOnly(ctx) {
 		return false, nil
 	}
+	if s.auditModelSpent(ctx, st.userID, claudeSonnetAuditModel, s.now()) {
+		return false, nil
+	}
 	if runs, _, _ := s.currentPanelRuns(ctx, review.id); len(runs) > 0 {
 		return false, nil
 	}

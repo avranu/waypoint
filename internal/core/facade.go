@@ -10,6 +10,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
@@ -18,6 +19,53 @@ import (
 // MeaningHealth is the meaning service's health snapshot, re-exported so
 // internal/api imports only internal/core (WP-ADR151).
 type MeaningHealth = meaning.Health
+
+// Periodic project health review types re-exported from internal/core/periodicreview (WP-2355, WP-ADR151).
+type (
+	PeriodicReviewConfig            = periodicreview.Config
+	PeriodicReviewModelChoice       = periodicreview.ModelChoice
+	PeriodicReviewCheckConfig       = periodicreview.CheckConfig
+	PeriodicReviewCadenceSchedule   = periodicreview.CadenceSchedule
+	PeriodicReviewCadenceHeartbeat  = periodicreview.CadenceHeartbeat
+	PeriodicReviewSnapshot          = periodicreview.Snapshot
+	PeriodicReviewDelta             = periodicreview.Delta
+	PeriodicReviewMetricDelta       = periodicreview.MetricDelta
+	PeriodicReviewAnomaly           = periodicreview.Anomaly
+	PeriodicReviewReport            = periodicreview.ReviewReport
+	PeriodicReviewFinding           = periodicreview.Finding
+	PeriodicReviewFiledItem         = periodicreview.FiledItem
+	PeriodicReviewGraduation        = periodicreview.DeterministicRecommendation
+	PeriodicReviewVerification      = periodicreview.VerificationReport
+	PeriodicReviewCheckVerification = periodicreview.CheckVerification
+)
+
+const (
+	PeriodicCadenceDaily   = periodicreview.CadenceDaily
+	PeriodicCadenceWeekly  = periodicreview.CadenceWeekly
+	PeriodicCadenceMonthly = periodicreview.CadenceMonthly
+
+	PeriodicStatusQueued    = periodicreview.StatusQueued
+	PeriodicStatusRunning   = periodicreview.StatusRunning
+	PeriodicStatusVerifying = periodicreview.StatusVerifying
+	PeriodicStatusDone      = periodicreview.StatusDone
+	PeriodicStatusQuiet     = periodicreview.StatusQuiet
+	PeriodicStatusFailed    = periodicreview.StatusFailed
+	PeriodicStatusCancelled = periodicreview.StatusCancelled
+
+	PeriodicTriggerScheduled = periodicreview.TriggerScheduled
+	PeriodicTriggerManual    = periodicreview.TriggerManual
+)
+
+// DefaultPeriodicReviewConfig returns the default periodic review configuration.
+func DefaultPeriodicReviewConfig() PeriodicReviewConfig { return periodicreview.DefaultConfig() }
+
+// NormalizePeriodicReviewConfig normalizes and validates a periodic review config.
+func NormalizePeriodicReviewConfig(in PeriodicReviewConfig) (PeriodicReviewConfig, error) {
+	return periodicreview.NormalizeConfig(in)
+}
+
+// ValidPeriodicReviewCadence reports whether c is daily, weekly, or monthly.
+func ValidPeriodicReviewCadence(c string) bool { return periodicreview.ValidCadence(c) }
 
 // Structured multi-stage workflow types re-exported from internal/core/stages (WP-2076).
 type (

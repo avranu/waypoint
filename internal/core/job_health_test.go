@@ -878,7 +878,7 @@ func TestScheduleIsSound(t *testing.T) {
 		"forge rechecks", "pull requests", "resume babysits", "forge sync", "armed heads", "CI history", "CI health", "review gates",
 		"pending checks", "system resources", "armed merges", "babysits", "audits", "objectives", "request conditions", "hold conditions", "safety screens", "request safety screens",
 		"quota guard watch", "autopilot", "warm caches", "work logs", "PR descriptions", "fan-outs", "log secrets",
-		"stranded branches", "session facts", "front rounds", "deferred offers", "stale babysits", "merge lines", "renumber", "batched news", "CodeRabbit asks",
+		"stranded branches", "session facts", "periodic reviews", "front rounds", "deferred offers", "stale babysits", "merge lines", "renumber", "batched news", "CodeRabbit asks",
 	} {
 		if _, ok := at[name]; !ok {
 			t.Errorf("no job %q", name)

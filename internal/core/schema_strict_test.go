@@ -15,6 +15,7 @@ import (
 // here; llm.go sends all of them with strict: true.
 func llmSchemas(t *testing.T) map[string]map[string]any {
 	t.Helper()
+	loadPeriodicReviewSchemas()
 	var audit map[string]any
 	if err := json.Unmarshal([]byte(auditSchema), &audit); err != nil {
 		t.Fatal(err)
@@ -31,6 +32,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"goal_meaning": meaningSchema, "goal_meaning_construct": meaningConstructSchema,
 		"held_edit": weakeningSchema, "automation_judge": judgeStepSchema, "automation_judge_structured": judgeStructuredSchema,
 		"again_chat_fallback": againChatFallbackSchema, "transcript_quality": transcriptReviewSchema,
+		"periodic_review": periodicReviewSchema, "periodic_review_verify": periodicVerifySchema, "periodic_review_triage": periodicTriageSchema,
 		"alignment_classify": alignmentClassifierSchema, "alignment_judge": alignmentJudgeSchema,
 		"stage_arbiter": stageArbiterSchema,
 	}
