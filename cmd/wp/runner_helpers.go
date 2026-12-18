@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -20,17 +21,22 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // auditHelpers is the job's ask (core.AuditHelpers).
 type auditHelpers struct {
-	Panel       []panelCheck `json:"panel,omitempty"`
-	Context     string       `json:"context,omitempty"`
-	Verify      bool         `json:"verify,omitempty"`
-	CLI         string       `json:"cli"`
-	Model       string       `json:"model"`
-	MaxFindings int          `json:"max_findings,omitempty"`
-	DiffType    string       `json:"diff_type,omitempty"`
+	Panel         []panelCheck `json:"panel,omitempty"`
+	Context       string       `json:"context,omitempty"`
+	Verify        bool         `json:"verify,omitempty"`
+	CLI           string       `json:"cli"`
+	Model         string       `json:"model"`
+	FallbackCLI   string       `json:"fallback_cli,omitempty"`
+	FallbackModel string       `json:"fallback_model,omitempty"`
+	Weakest       string       `json:"weakest,omitempty"`
+	JudgeWeakest  string       `json:"judge_weakest,omitempty"`
+	MaxFindings   int          `json:"max_findings,omitempty"`
+	DiffType      string       `json:"diff_type,omitempty"`
 	// Prior are done runs of the round's earlier attempts (core.AuditHelpers),
 	// each with the range it read; one for this range is taken as it is. The
 	// server sets them when this runner claims the job.
@@ -237,12 +243,13 @@ const combineSchema = `{"type":"object","required":["findings","same"],"properti
 	`"same":{"type":"array","items":{"type":"object","required":["lead","finding"],"properties":{` +
 	`"lead":{"type":"string","description":"A problem's id."},"finding":{"type":"string","description":"The reviewer's finding it is the same defect as, R1."}}}}}}`
 
-// helperCallResult carries the JSON answer plus exact token/cache telemetry
-// and session ID from one helper invocation (WP-2404).
+// helperCallResult carries the JSON answer plus exact token/cache telemetry,
+// session ID, and executed model from one helper invocation (WP-2404, WP-2538).
 type helperCallResult struct {
 	out       json.RawMessage
 	tokens    tokenUse
 	sessionID string
+	model     string
 }
 
 // helperEnv runs one job's helpers.
@@ -255,11 +262,22 @@ type helperEnv struct {
 	runs       []helperRun
 	pj         *panelJob
 	noJoin     atomic.Bool
+	limitHit   atomic.Bool
+	limitMsg   string
 	mu         sync.Mutex
 	sessionIDs []string
 	exec       func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
 	execModel  func(ctx context.Context, model, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
 	p          *runnerProc
+
+	openLLMsBin          string
+	openLLMsConfigured   bool
+	useOpenLLMs          atomic.Bool
+	claudeExhausted      atomic.Bool
+	openLLMsBarMu        sync.Mutex
+	openLLMsBarHits      map[string]int
+	openLLMsBarBlocked   map[string]bool
+	openLLMsFailoverOnce sync.Once
 }
 
 // noteSession records one Claude CLI session id spawned by a helper call so
@@ -301,23 +319,90 @@ func (e *helperEnv) restoreSessions(ids []string) {
 	}
 }
 
-// newHelpers gets a job's helpers ready: they run only on Claude Code, and
-// only when this machine has it signed in; otherwise each is recorded as
-// skipped, with why.
+func (e *helperEnv) canFallbackToOpenLLMs() bool {
+	return e.h != nil && e.h.FallbackCLI == "opencode" && e.openLLMsBin != "" && e.openLLMsConfigured
+}
+
+// snapshotLimit returns whether the helper usage-limit circuit breaker tripped
+// and its recorded message, for persistence across gateway restart handoffs.
+func (e *helperEnv) snapshotLimit() (bool, string) {
+	if e == nil || !e.limitHit.Load() {
+		return false, ""
+	}
+	e.mu.Lock()
+	msg := e.limitMsg
+	e.mu.Unlock()
+	return true, msg
+}
+
+// restoreLimit re-arms the helper usage-limit circuit breaker (or switches to
+// OpenLLMs failover when configured) after a gateway restart handoff so resumed
+// helper stages short-circuit without spawning Claude.
+func (e *helperEnv) restoreLimit(hit bool, msg string) {
+	if e == nil || !hit {
+		return
+	}
+	if e.canFallbackToOpenLLMs() {
+		e.claudeExhausted.Store(true)
+		e.useOpenLLMs.Store(true)
+		return
+	}
+	e.mu.Lock()
+	if e.limitMsg == "" {
+		e.limitMsg = msg
+	}
+	e.mu.Unlock()
+	e.limitHit.Store(true)
+}
+
+// newHelpers gets a job's helpers ready: they run on Claude Code (when
+// installed and signed in) or on opencode routed through OpenLLMs capability
+// bars (when h.CLI == "opencode", or as failover when h.FallbackCLI == "opencode"
+// and Claude Code is unavailable or hits a usage limit; WP-2538). Otherwise
+// each is recorded as skipped, with why.
 func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *helperEnv {
 	e := &helperEnv{run: run, h: h, work: work, p: p}
-	switch {
-	case h.CLI != "claude":
-		e.skip = fmt.Sprintf("helpers run on claude, not %q", h.CLI)
-	default:
-		path, err := exec.LookPath(cliBinaries["claude"])
-		if err != nil {
-			e.skip = "claude isn't installed on this runner"
-		} else if c := p.cliInfo("claude"); c != nil && c.SignedIn != nil && !*c.SignedIn {
-			e.skip = "claude isn't signed in on this runner"
-		} else {
-			e.bin = path
+
+	if h.CLI == "opencode" || h.FallbackCLI == "opencode" {
+		// OpenLLMs routes disable OpenCode's Zen provider and authenticate with
+		// the OpenLLMs gateway API key, so opencode's Zen sign-in state does not
+		// block OpenLLMs helpers (WP-2538).
+		if path, err := exec.LookPath(cliBinaries["opencode"]); err == nil {
+			e.openLLMsBin = path
 		}
+		if _, err := resolveOpenLLMsConfig(); err == nil {
+			e.openLLMsConfigured = true
+		}
+	}
+
+	switch h.CLI {
+	case "opencode":
+		switch {
+		case e.openLLMsBin == "":
+			e.skip = "opencode isn't installed on this runner"
+		case !e.openLLMsConfigured:
+			e.skip = "OpenLLMs isn't configured on this runner"
+		default:
+			e.useOpenLLMs.Store(true)
+		}
+	case "claude":
+		path, err := exec.LookPath(cliBinaries["claude"])
+		var claudeSkip string
+		if err != nil {
+			claudeSkip = "claude isn't installed on this runner"
+		} else if c := p.cliInfo("claude"); c != nil && c.SignedIn != nil && !*c.SignedIn {
+			claudeSkip = "claude isn't signed in on this runner"
+		}
+		if claudeSkip == "" {
+			e.bin = path
+		} else if e.canFallbackToOpenLLMs() {
+			e.useOpenLLMs.Store(true)
+			e.logWarning(fmt.Sprintf("Helpers: %s; routing through opencode/openllms capability bar (%s)\n", claudeSkip, orStr(h.Weakest, core.ReviewFloorBar)))
+		} else {
+			e.skip = claudeSkip
+		}
+	default:
+		e.skip = fmt.Sprintf("helpers run on claude or opencode, not %q", h.CLI)
 	}
 	return e
 }
@@ -327,22 +412,54 @@ func (e *helperEnv) canUseCustomModel() bool {
 }
 
 func (e *helperEnv) callHelper(ctx context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
+	return e.callHelperOpt(ctx, model, prompt, schema, limit, false)
+}
+
+func (e *helperEnv) callHelperNoTools(ctx context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
+	return e.callHelperOpt(ctx, model, prompt, schema, limit, true)
+}
+
+func (e *helperEnv) callHelperOpt(ctx context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
+	if !e.useOpenLLMs.Load() && e.limitHit.Load() {
+		e.mu.Lock()
+		msg := e.limitMsg
+		e.mu.Unlock()
+		return helperCallResult{}, fmt.Errorf("%w: %s", errHelperLimit, msg)
+	}
 	if model == "" {
 		model = e.h.Model
 	}
-	if model != e.h.Model && e.execModel != nil {
-		out, cost, err := e.execModel(ctx, model, prompt, schema, limit)
-		return helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}, err
+	var res helperCallResult
+	var err error
+	switch {
+	case model != e.h.Model && e.execModel != nil:
+		var out json.RawMessage
+		var cost float64
+		out, cost, err = e.execModel(ctx, model, prompt, schema, limit)
+		res = helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}
+	case e.exec != nil:
+		var out json.RawMessage
+		var cost float64
+		out, cost, err = e.exec(ctx, prompt, schema, limit)
+		res = helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}
+	case e.execModel != nil:
+		var out json.RawMessage
+		var cost float64
+		out, cost, err = e.execModel(ctx, model, prompt, schema, limit)
+		res = helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}
+	default:
+		res, err = e.runHelperModel(ctx, model, prompt, schema, limit, noTools)
 	}
-	if e.exec != nil {
-		out, cost, err := e.exec(ctx, prompt, schema, limit)
-		return helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}, err
+	if err != nil && !e.useOpenLLMs.Load() && isHelperUsageLimitError(err) {
+		e.mu.Lock()
+		if e.limitMsg == "" {
+			e.limitMsg = excerpt(err.Error(), 240)
+		}
+		e.mu.Unlock()
+		e.limitHit.Store(true)
+		return res, fmt.Errorf("%w: %v", errHelperLimit, err)
 	}
-	if e.execModel != nil {
-		out, cost, err := e.execModel(ctx, model, prompt, schema, limit)
-		return helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}, err
-	}
-	return e.haikuRunModelMetrics(ctx, model, prompt, schema, limit)
+	return res, err
 }
 
 // attach puts the helpers' runs and Claude session ids in a job's result.
@@ -511,6 +628,9 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		if err == nil {
 			callRes, err = e.callHelper(stage, model, base+"## Your question\n\n"+c.Ask+"\n", panelLeadSchema, helperPanelEach)
 			r.addMetrics(callRes.tokens, callRes.sessionID, 1)
+			if callRes.model != "" {
+				r.Model = callRes.model
+			}
 		}
 		if err == nil {
 			var got struct {
@@ -553,8 +673,11 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		}
 		if err != nil {
 			r.State, r.Error = "failed", excerpt(err.Error(), 500)
-			if errors.Is(err, errHelperStopped) {
+			switch {
+			case errors.Is(err, errHelperStopped):
 				r.State = "stopped"
+			case errors.Is(err, errHelperLimit):
+				r.State = "skipped"
 			}
 		}
 		r.MS = time.Since(start).Milliseconds()
@@ -891,7 +1014,7 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 			reads[k].addCall(shares[j], callRes.sessionID, calls)
 		}
 		if err != nil {
-			if stage.Err() == nil && !errors.Is(err, errHelperStopped) {
+			if stage.Err() == nil && !errors.Is(err, errHelperStopped) && !errors.Is(err, errHelperLimit) {
 				return batch
 			}
 			for _, k := range batch {
@@ -975,6 +1098,8 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 				why = cutNotRead + ": the check ran out of time"
 			case errors.Is(rd.err, errHelperStopped):
 				why = cutNotRead + ": the job was stopped"
+			case errors.Is(rd.err, errHelperLimit):
+				why = cutNotRead + ": Claude usage limit reached"
 			case rd.err != nil:
 				why = cutFailed + ": " + excerpt(rd.err.Error(), 300)
 			case rd.verdict == "refuted":
@@ -1534,18 +1659,27 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 	stage, cancel := context.WithTimeout(ctx, budget(ctx, helperVerifyBudget, after))
 	defer cancel()
 	type verifyItem struct {
-		verdict  string
-		note     string
-		tokens   tokenUse
-		calls    int
-		sessions []string
-		err      error
-		err2     error
+		verdict       string
+		note          string
+		claudeModel   string
+		openLLMsModel string
+		tokens        tokenUse
+		calls         int
+		sessions      []string
+		err           error
+		err2          error
 	}
 	items := make([]verifyItem, len(order))
-	addCall := func(k int, t tokenUse, sessionID string, calls int) {
+	addCall := func(k int, t tokenUse, sessionID, model string, calls int) {
 		items[k].tokens.add(t)
 		items[k].calls += calls
+		if m := strings.TrimSpace(model); m != "" {
+			if opencode.IsOpenLLMs(m) {
+				items[k].openLLMsModel = preferServedOpenLLMsModel(items[k].openLLMsModel, m)
+			} else if items[k].claudeModel == "" {
+				items[k].claudeModel = m
+			}
+		}
 		if sessionID != "" && !slices.Contains(items[k].sessions, sessionID) {
 			items[k].sessions = append(items[k].sessions, sessionID)
 		}
@@ -1573,7 +1707,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			k := batch[0]
 			v, note, res, err := e.verdictMetrics(stage, asked[0])
 			items[k].verdict, items[k].note, items[k].err = v, note, err
-			addCall(k, res.tokens, res.sessionID, 1)
+			addCall(k, res.tokens, res.sessionID, res.model, 1)
 			return nil
 		}
 		callRes, err := e.callHelper(stage, e.h.Model, verifyBatchPrompt(ids, asked), verifyBatchSchema, batchLimit(helperVerifyEach, len(batch), helperVerifyBatchMax))
@@ -1583,10 +1717,10 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			if j == 0 {
 				calls = 1
 			}
-			addCall(k, shares[j], callRes.sessionID, calls)
+			addCall(k, shares[j], callRes.sessionID, callRes.model, calls)
 		}
 		if err != nil {
-			if stage.Err() == nil && !errors.Is(err, errHelperStopped) {
+			if stage.Err() == nil && !errors.Is(err, errHelperStopped) && !errors.Is(err, errHelperLimit) {
 				return batch
 			}
 			for _, k := range batch {
@@ -1632,7 +1766,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		k := again[i]
 		f, _ := findings[order[k]].(map[string]any)
 		v2, note2, res2, err2 := e.verdictMetrics(stage, f)
-		addCall(k, res2.tokens, res2.sessionID, 1)
+		addCall(k, res2.tokens, res2.sessionID, res2.model, 1)
 		items[k].err2 = err2
 		switch {
 		case err2 != nil:
@@ -1645,13 +1779,28 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		}
 	})
 	r := helperRun{Check: helperVerifyName, State: "done", MS: time.Since(start).Milliseconds()}
+	var verifyClaudeModel, verifyOpenLLMsModel string
+	for k := range order {
+		if verifyClaudeModel == "" && items[k].claudeModel != "" {
+			verifyClaudeModel = items[k].claudeModel
+		}
+		verifyOpenLLMsModel = preferServedOpenLLMsModel(verifyOpenLLMsModel, items[k].openLLMsModel)
+	}
+	switch {
+	case verifyClaudeModel != "" && verifyOpenLLMsModel != "":
+		r.Model = verifyClaudeModel + "+" + verifyOpenLLMsModel
+	case verifyOpenLLMsModel != "":
+		r.Model = verifyOpenLLMsModel
+	case verifyClaudeModel != "":
+		r.Model = verifyClaudeModel
+	}
 	for _, x := range findings {
 		if f, ok := x.(map[string]any); ok {
 			delete(f, "verdict")
 			delete(f, "verdict_note")
 		}
 	}
-	nfail, nfail2, nstop := 0, 0, 0
+	nfail, nfail2, nstop, nskip := 0, 0, 0, 0
 	var first error
 	for k := range order {
 		r.addMetrics(items[k].tokens, "", items[k].calls)
@@ -1674,6 +1823,11 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			}
 		case errors.Is(items[k].err, errHelperStopped):
 			nstop++
+		case errors.Is(items[k].err, errHelperLimit):
+			nskip++
+			if first == nil {
+				first = items[k].err
+			}
 		default:
 			nfail++
 			if first == nil {
@@ -1684,13 +1838,18 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 	switch {
 	case nstop > 0:
 		r.State, r.Error = "stopped", fmt.Sprintf("%d of %d checks stopped with the job.", nstop, len(order))
+	case nskip == len(order):
+		r.State, r.Error = "skipped", excerpt(fmt.Sprintf("%d of %d checks skipped: %v", nskip, len(order), first), 500)
 	case nfail == len(order):
 		r.State = "failed"
-	case nfail+nfail2 > 0:
+	case nfail+nfail2+nskip > 0:
 		r.State = "partial"
 	}
 	if nfail > 0 {
 		r.Error = excerpt(strings.TrimSpace(r.Error+fmt.Sprintf(" %d of %d checks failed: %v", nfail, len(order), first)), 500)
+	}
+	if nskip > 0 && nskip < len(order) {
+		r.Error = excerpt(strings.TrimSpace(r.Error+fmt.Sprintf(" %d of %d checks skipped: %v", nskip, len(order), first)), 500)
 	}
 	if nfail2 > 0 {
 		r.Error = excerpt(strings.TrimSpace(r.Error+fmt.Sprintf(" %d second ask(s) of a refuted finding failed, so it stands unsupported: %v", nfail2, first)), 500)
@@ -1837,7 +1996,15 @@ func verifyPrompt(f map[string]any) string {
 
 // errHelperStopped is a helper run cut off because its job was cancelled,
 // not by any time limit: recorded as stopped, not failed.
-var errHelperStopped = errors.New("stopped: the job was cancelled")
+var (
+	errHelperStopped = errors.New("stopped: the job was cancelled")
+	errHelperLimit   = errors.New("skipped: Claude usage limit reached")
+)
+
+// errHelperTimedOut marks a helper run cut off by its time limit so timeout
+// diagnostics (which include file paths read by the helper) are never
+// misclassified as account quota exhaustion (WP-2538).
+var errHelperTimedOut = errors.New("stopped at its time limit")
 
 // haikuRun runs one helper: claude -p on the helpers' model, read only in
 // the checkout, answering JSON to schema. It returns the answer and its
@@ -1931,16 +2098,47 @@ func (e *helperEnv) haikuRunModel(parent context.Context, model, prompt, schema 
 }
 
 func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
+	return e.runHelperModel(parent, model, prompt, schema, limit, false)
+}
+
+func (e *helperEnv) runHelperModel(parent context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
+	if e.useOpenLLMs.Load() {
+		return e.openLLMsRunModelMetrics(parent, model, prompt, schema, limit, noTools)
+	}
+	if e.claudeExhausted.Load() {
+		if e.canFallbackToOpenLLMs() {
+			e.useOpenLLMs.Store(true)
+			return e.openLLMsRunModelMetrics(parent, model, prompt, schema, limit, noTools)
+		}
+		return helperCallResult{}, errors.New("claude helper skipped: Claude usage limit already reached in this job")
+	}
+	res, err := e.claudeRunModelMetrics(parent, model, prompt, schema, limit, noTools)
+	if err != nil && !errors.Is(err, errHelperTimedOut) && !errors.Is(err, errHelperStopped) && parent.Err() == nil && isHelperUsageLimitError(err) {
+		e.claudeExhausted.Store(true)
+		if e.canFallbackToOpenLLMs() {
+			e.useOpenLLMs.Store(true)
+			e.openLLMsFailoverOnce.Do(func() {
+				e.logWarning(fmt.Sprintf("Helpers: claude hit a usage limit (%s); switching remaining helpers to opencode/openllms (bar: %s)\n",
+					excerpt(err.Error(), 120), orStr(e.h.Weakest, core.ReviewFloorBar)))
+			})
+			return e.openLLMsRunModelMetrics(parent, model, prompt, schema, limit, noTools)
+		}
+	}
+	return res, err
+}
+
+func (e *helperEnv) claudeRunModelMetrics(parent context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
 	var warn string
 	model, warn = validateHelperModel(model, e.h.Model, "run")
 	e.logWarning(warn)
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
-	drv, err := claudeDriver(agentJob{CLI: "claude", Model: model, Effort: helperEffortFor(model), ReadOnly: true, Permission: "read", JSONSchema: schema}, prompt, e.work)
+	job := agentJob{CLI: "claude", Model: model, Effort: helperEffortFor(model), ReadOnly: true, Permission: "read", NoTools: noTools, JSONSchema: schema}
+	drv, err := claudeDriver(job, prompt, e.work)
 	if err != nil {
-		return helperCallResult{}, err
+		return helperCallResult{model: model}, err
 	}
-	if e.p != nil && e.p.claudeExcludeDynamic() {
+	if e.p != nil && e.p.claudeExcludeDynamicFor(job) {
 		drv.args = append(drv.args, "--exclude-dynamic-system-prompt-sections")
 	}
 	drv.env[runnerReadJobEnv] = "1"
@@ -1966,15 +2164,15 @@ func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, 
 	}
 	if ctx.Err() != nil {
 		if errors.Is(parent.Err(), context.Canceled) {
-			return helperCallResult{sessionID: drv.sessionID}, errHelperStopped
+			return helperCallResult{sessionID: drv.sessionID, model: model}, errHelperStopped
 		}
 		if diag := trace.summary(); diag != "" {
-			return helperCallResult{sessionID: drv.sessionID}, fmt.Errorf("stopped at its time limit (%s, or the stage's; %s)", limit.Round(time.Second), diag)
+			return helperCallResult{sessionID: drv.sessionID, model: model}, fmt.Errorf("%w (%s, or the stage's; %s)", errHelperTimedOut, limit.Round(time.Second), diag)
 		}
-		return helperCallResult{sessionID: drv.sessionID}, fmt.Errorf("stopped at its time limit (%s, or the stage's)", limit.Round(time.Second))
+		return helperCallResult{sessionID: drv.sessionID, model: model}, fmt.Errorf("%w (%s, or the stage's)", errHelperTimedOut, limit.Round(time.Second))
 	}
 	_, structured, tokens, err := drv.finish(nil)
-	res := helperCallResult{out: structured, tokens: tokens, sessionID: drv.sessionID}
+	res := helperCallResult{out: structured, tokens: tokens, sessionID: drv.sessionID, model: model}
 	if err != nil {
 		if runErr != nil && stderr.String() != "" {
 			err = fmt.Errorf("%v (%s)", err, excerpt(stderr.String(), 200))
@@ -1986,6 +2184,225 @@ func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, 
 		return res, errors.New("claude answered no JSON")
 	}
 	return res, nil
+}
+
+// openLLMsRouteAndBar picks the OpenLLMs virtual route and capability bar for
+// a helper call so panel checks, second reads, finding verification, and
+// stage-2 judges never hardcode upstream model slugs (WP-2538).
+func (e *helperEnv) openLLMsRouteAndBar(model, schema string) (route, bar string) {
+	weakest := core.ReviewFloorBar
+	judgeWeakest := core.ElevatedAuditBar
+	if e.h != nil {
+		if w := strings.TrimSpace(e.h.Weakest); w != "" {
+			weakest = w
+		}
+		if jw := strings.TrimSpace(e.h.JudgeWeakest); jw != "" {
+			judgeWeakest = jw
+		}
+	}
+	m := strings.TrimSpace(model)
+	low := strings.ToLower(m)
+	switch {
+	case schema == verifySchema || schema == verifyBatchSchema || schema == readSchema || schema == readBatchSchema:
+		route, bar = opencode.OpenLLMsVerify, weakest
+	case schema == judgeSchema || strings.Contains(low, "sonnet") || strings.Contains(low, "opus"):
+		route, bar = opencode.OpenLLMsReview, judgeWeakest
+	default:
+		route, bar = opencode.OpenLLMsReview, weakest
+	}
+	if opencode.IsOpenLLMs(m) && (e.h == nil || !strings.EqualFold(m, strings.TrimSpace(e.h.Model))) {
+		route = m
+	}
+	return route, bar
+}
+
+func (e *helperEnv) openLLMsBarExhausted(bar string) bool {
+	key := strings.ToLower(strings.TrimSpace(bar))
+	e.openLLMsBarMu.Lock()
+	defer e.openLLMsBarMu.Unlock()
+	return e.openLLMsBarBlocked[key]
+}
+
+func (e *helperEnv) noteOpenLLMsBarFailure(bar string) {
+	key := strings.ToLower(strings.TrimSpace(bar))
+	e.openLLMsBarMu.Lock()
+	defer e.openLLMsBarMu.Unlock()
+	if e.openLLMsBarHits == nil {
+		e.openLLMsBarHits = map[string]int{}
+		e.openLLMsBarBlocked = map[string]bool{}
+	}
+	e.openLLMsBarHits[key]++
+	if e.openLLMsBarHits[key] >= 2 {
+		e.openLLMsBarBlocked[key] = true
+	}
+}
+
+func (e *helperEnv) noteOpenLLMsBarSuccess(bar string) {
+	key := strings.ToLower(strings.TrimSpace(bar))
+	e.openLLMsBarMu.Lock()
+	defer e.openLLMsBarMu.Unlock()
+	if e.openLLMsBarHits != nil {
+		e.openLLMsBarHits[key] = 0
+	}
+}
+
+// openLLMsRunModelMetrics runs a helper check read-only in e.work through
+// opencode routed to OpenLLMs with a capability bar (WP-2538).
+func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
+	route, bar := e.openLLMsRouteAndBar(model, schema)
+	if e.openLLMsBarExhausted(bar) {
+		return helperCallResult{model: route}, fmt.Errorf("opencode/openllms helper skipped: OpenLLMs limit or capability-bar (%s) exhaustion already reached in this job", bar)
+	}
+	ctx, cancel := context.WithTimeout(parent, limit)
+	defer cancel()
+	runCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+
+	proc := e.p
+	if proc == nil {
+		proc = &runnerProc{}
+	}
+	drv, err := proc.opencodeDriver(runCtx, agentJob{
+		CLI:            "opencode",
+		Model:          route,
+		ReadOnly:       true,
+		NoTools:        noTools,
+		Permission:     "read",
+		JSONSchema:     schema,
+		GatewayWeakest: bar,
+		GatewayPaid:    "fallback",
+	}, prompt, e.openLLMsBin, e.work)
+	if err != nil {
+		return helperCallResult{model: route}, err
+	}
+	if drv.close != nil {
+		defer drv.close()
+	}
+	drv.env[runnerReadJobEnv] = "1"
+	sink := newLogSink()
+	cmd := procCommand(runCtx, e.openLLMsBin, drv.args...)
+	cmd.Dir = e.work
+	cmd.Env = jobEnv(os.Environ(), drv.env, drv.keepKeys)
+	cmd.Stdin = strings.NewReader(drv.stdin)
+	var stdout bytes.Buffer
+	if drv.isStream {
+		lw := &lineWriter{fn: func(l []byte) { drv.line(l, sink) }}
+		cmd.Stdout = lw
+	} else {
+		cmd.Stdout = &stdout
+	}
+	var stderr tailBuffer
+	cmd.Stderr = &stderr
+	var errLines *lineWriter
+	if drv.errLine != nil {
+		errLines = &lineWriter{fn: func(l []byte) {
+			if cerr := drv.errLine(l); cerr != nil {
+				stop(cerr)
+			}
+		}}
+		cmd.Stderr = io.MultiWriter(&stderr, errLines)
+	}
+	runErr := runIsolatedProc(runCtx, cmd)
+	if lw, ok := cmd.Stdout.(*lineWriter); ok {
+		lw.flush()
+	}
+	if errLines != nil {
+		errLines.flush()
+	}
+	usedModel := route
+	if drv.servedModel != nil {
+		if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+			if opencode.IsOpenLLMs(sm) {
+				usedModel = sm
+			} else {
+				usedModel = openLLMsProviderPrefix + sm
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		if errors.Is(parent.Err(), context.Canceled) {
+			return helperCallResult{model: usedModel}, errHelperStopped
+		}
+		return helperCallResult{model: usedModel}, fmt.Errorf("%w (%s, or the stage's)", errHelperTimedOut, limit.Round(time.Second))
+	}
+	if runCtx.Err() != nil {
+		cause := context.Cause(runCtx)
+		if isOpenLLMsExhaustionError(cause) {
+			e.noteOpenLLMsBarFailure(bar)
+		}
+		return helperCallResult{model: usedModel}, cause
+	}
+	_, structured, tokens, ferr := drv.finish(stdout.Bytes())
+	res := helperCallResult{out: structured, tokens: tokens, model: usedModel}
+	if ferr != nil {
+		if runErr != nil && stderr.String() != "" {
+			ferr = fmt.Errorf("%v (%s)", ferr, excerpt(stderr.String(), 200))
+		}
+		if isOpenLLMsExhaustionError(ferr) {
+			e.noteOpenLLMsBarFailure(bar)
+		}
+		res.out = nil
+		return res, ferr
+	}
+	if len(structured) == 0 {
+		return res, errors.New("opencode/openllms answered no JSON")
+	}
+	e.noteOpenLLMsBarSuccess(bar)
+	return res, nil
+}
+
+// preferServedOpenLLMsModel picks the best observed OpenLLMs model across
+// multiple calls in one helper run, preferring a concrete upstream served model
+// (from X-OpenLLMs-Model) over a virtual route slug like openllms/review-verify.
+func preferServedOpenLLMsModel(cur, next string) string {
+	cur, next = strings.TrimSpace(cur), strings.TrimSpace(next)
+	if !opencode.IsOpenLLMs(next) {
+		return cur
+	}
+	if !opencode.IsOpenLLMs(cur) {
+		return next
+	}
+	if opencode.IsOpenLLMsVirtualRoute(cur) && !opencode.IsOpenLLMsVirtualRoute(next) {
+		return next
+	}
+	return cur
+}
+
+// isHelperUsageLimitError reports whether err indicates account/plan quota or
+// credit exhaustion (not a transient single-request rate limit or disk quota),
+// so the job circuit-breaker trips and fails over to OpenLLMs without aborting
+// sibling checks on a transient hiccup (WP-2538).
+func isHelperUsageLimitError(err error) bool {
+	if err == nil || errors.Is(err, errHelperTimedOut) || errors.Is(err, errHelperStopped) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "disk quota") || strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "per-minute") || strings.Contains(low, "per minute") {
+		return false
+	}
+	if core.PlanLimitText(msg) {
+		return true
+	}
+	for _, w := range []string{"usage limit", "out of usage", "quota exceeded", "quota exhausted", "quota limit", "out of quota", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "resource_exhausted"} {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOpenLLMsExhaustionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isHelperUsageLimitError(err) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "no_model_at_bar") || strings.Contains(low, "nothing at the quality bar")
 }
 
 // join is the runner's last step once the reviewer has answered: it waits
@@ -2079,9 +2496,12 @@ func (e *helperEnv) combine(ctx context.Context, findings []any, leads []panelLe
 	var raw json.RawMessage
 	if err == nil {
 		var callRes helperCallResult
-		callRes, err = e.callHelper(ctx, e.h.Model, combinePrompt(findings, leads), combineSchema, min(limit, helperCombineEach))
+		callRes, err = e.callHelperNoTools(ctx, e.h.Model, combinePrompt(findings, leads), combineSchema, min(limit, helperCombineEach))
 		raw = callRes.out
 		run.addMetrics(callRes.tokens, callRes.sessionID, 1)
+		if callRes.model != "" {
+			run.Model = callRes.model
+		}
 	}
 	var got combineAnswer
 	if err == nil {
@@ -2092,8 +2512,11 @@ func (e *helperEnv) combine(ctx context.Context, findings []any, leads []panelLe
 	titles := reviewerTitles(findings)
 	if err != nil {
 		run.State, run.Error = "failed", excerpt("The panel's problems went in unmerged: "+err.Error(), 500)
-		if errors.Is(err, errHelperStopped) {
+		switch {
+		case errors.Is(err, errHelperStopped):
 			run.State = "stopped"
+		case errors.Is(err, errHelperLimit):
+			run.State = "skipped"
 		}
 		out, same = unmerged(leads, findings)
 	} else {
@@ -2464,6 +2887,9 @@ func (e *helperEnv) runJudgeStage(ctx context.Context, c panelCheck, candidates 
 	b.WriteString("</candidates>\n")
 
 	res, err = e.callHelper(ctx, judgeModel, b.String(), judgeSchema, helperJudgeEach)
+	if res.model != "" {
+		judgeModel = res.model
+	}
 	if err != nil {
 		return nil, nil, 0, judgeModel, res, err
 	}

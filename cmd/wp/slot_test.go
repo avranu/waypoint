@@ -318,3 +318,150 @@ func TestSlotLegacy7FieldHolderLine(t *testing.T) {
 		t.Errorf("cmdSlotLs output missing legacy holder or bound:\n%s", got)
 	}
 }
+
+// WP-2548: queued slot waiters back off their lock polling from slotPoll up to
+// slotPollMax instead of spinning at a fixed 100ms cadence, while keeping short
+// waits responsive, refreshing waiter files well under slotWaiterStale, and
+// honouring immediate cancellation.
+func TestSlotPollBackoffReducesWaiterPolling(t *testing.T) {
+	if ceil := slotPollCeiling(); ceil <= slotPoll {
+		t.Fatalf("slotPollCeiling() (%v) must exceed slotPoll (%v)", ceil, slotPoll)
+	}
+	if ceil := slotPollCeiling(); ceil*4 > slotWaiterStale {
+		t.Fatalf("slotPollCeiling() (%v) leaves too little headroom under slotWaiterStale (%v)", ceil, slotWaiterStale)
+	}
+	// Lowering slotPoll in tests without setting slotPollMax scales the ceiling
+	// proportionally so short-poll tests stay fast.
+	oldPoll, oldMax := slotPoll, slotPollMax
+	slotPoll, slotPollMax = 10*time.Millisecond, 0
+	if got := slotPollCeiling(); got != 200*time.Millisecond {
+		slotPoll, slotPollMax = oldPoll, oldMax
+		t.Fatalf("slotPollCeiling() with slotPoll=10ms = %v, want 200ms", got)
+	}
+	slotPoll, slotPollMax = oldPoll, oldMax
+
+	t.Run("backs off waiter refreshes during sustained contention", func(t *testing.T) {
+		slotEnv(t)
+		oldPoll, oldMax, oldNotice := slotPoll, slotPollMax, slotWaitNotice
+		slotPoll, slotPollMax, slotWaitNotice = 15*time.Millisecond, 240*time.Millisecond, time.Hour
+		t.Cleanup(func() { slotPoll, slotPollMax, slotWaitNotice = oldPoll, oldMax, oldNotice })
+
+		first, err := acquireSlot(context.Background(), "tests", 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer first.release()
+
+		dir, err := slotDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiterPath := slotWaiterPath(dir, "tests")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := acquireSlot(ctx, "tests", 1, nil)
+			done <- err
+		}()
+
+		// Observe distinct mtime refreshes of the waiter file over 600ms.
+		// At a fixed 15ms poll this would refresh ~40 times; with exponential
+		// backoff (15->30->60->120->240->240ms) it refreshes <= 8 times.
+		seen := map[int64]bool{}
+		deadline := time.Now().Add(600 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if st, err := os.Stat(waiterPath); err == nil {
+				seen[st.ModTime().UnixNano()] = true
+			}
+			time.Sleep(4 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("acquireSlot err = %v, want context.Canceled", err)
+		}
+		if len(seen) < 2 {
+			t.Fatalf("waiter file refreshed only %d times, want >= 2 (liveness)", len(seen))
+		}
+		if len(seen) > 12 {
+			t.Errorf("waiter file refreshed %d times in 600ms (slotPoll=15ms, max=240ms), want <= 12 (backoff not active)", len(seen))
+		}
+	})
+
+	t.Run("short wait acquires quickly and cancel interrupts long backoff", func(t *testing.T) {
+		slotEnv(t)
+		oldPoll, oldMax, oldNotice := slotPoll, slotPollMax, slotWaitNotice
+		slotPoll, slotPollMax, slotWaitNotice = 15*time.Millisecond, 5*time.Second, time.Hour
+		t.Cleanup(func() { slotPoll, slotPollMax, slotWaitNotice = oldPoll, oldMax, oldNotice })
+
+		// Short wait: release after 25ms, waiter should acquire promptly.
+		first, err := acquireSlot(context.Background(), "tests", 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(chan *slotHold, 1)
+		go func() {
+			h, err := acquireSlot(context.Background(), "tests", 1, nil)
+			if err != nil {
+				t.Error(err)
+			}
+			got <- h
+		}()
+		time.Sleep(25 * time.Millisecond)
+		relAt := time.Now()
+		first.release()
+		select {
+		case h := <-got:
+			if h == nil {
+				t.Fatal("nil hold")
+			}
+			h.release()
+			if d := time.Since(relAt); d > 500*time.Millisecond {
+				t.Errorf("short wait took %v after release, want < 500ms", d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out on short wait")
+		}
+
+		// Cancellation during a 5s backed-off sleep must return immediately.
+		slotPoll = 5 * time.Second
+		hold, err := acquireSlot(context.Background(), "tests", 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hold.release()
+		dir, _ := slotDir()
+		waiterPath := slotWaiterPath(dir, "tests")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := acquireSlot(ctx, "tests", 1, nil)
+			errCh <- err
+		}()
+		waitDeadline := time.After(2 * time.Second)
+		for {
+			if _, err := os.Stat(waiterPath); err == nil {
+				break
+			}
+			select {
+			case <-waitDeadline:
+				t.Fatal("waiter file never appeared")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		cancelAt := time.Now()
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want context.Canceled", err)
+			}
+			if d := time.Since(cancelAt); d > 500*time.Millisecond {
+				t.Errorf("cancel took %v while backed off at 5s, want immediate", d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("cancel blocked on 5s poll sleep")
+		}
+	})
+}
