@@ -413,3 +413,77 @@ func TestNonClaudeSessionModelFromHooksOrHeaders(t *testing.T) {
 		t.Errorf("header-only session model = %q, want gemini-4-carbon-high", models["agy-2"])
 	}
 }
+
+func TestRequestSafetyAPI(t *testing.T) {
+	e := newReqEnv(t)
+	ctx := context.Background()
+
+	// Agent files a risky command request.
+	var created struct {
+		core.Request
+		New bool `json:"new"`
+	}
+	code := e.agent.json("POST", "/api/v1/requests", map[string]any{
+		"project": e.project.Key,
+		"kind":    "command",
+		"title":   "Remove stale cache",
+		"cells":   []map[string]any{{"command": "sudo rm -rf /var/cache/app"}},
+	}, &created)
+	if code != 200 || !created.New {
+		t.Fatalf("create request: %d %+v", code, created)
+	}
+	e.svc.Wait()
+
+	// GET /api/v1/requests/{ref} includes safety.
+	var detail core.Request
+	if code := e.person.json("GET", "/api/v1/requests/"+created.Ref, nil, &detail); code != 200 {
+		t.Fatalf("get request: %d", code)
+	}
+	if detail.Safety == nil || detail.Safety.Verdict != core.RequestSafetyFlagged || !detail.Safety.Current {
+		t.Fatalf("detail safety = %+v, want flagged & current", detail.Safety)
+	}
+
+	// GET /api/v1/requests includes safety.
+	var page core.RequestPage
+	if code := e.person.json("GET", "/api/v1/requests?project="+e.project.Key, nil, &page); code != 200 || len(page.Requests) != 1 {
+		t.Fatalf("list requests: %d len=%d", code, len(page.Requests))
+	}
+	if page.Requests[0].Safety == nil || page.Requests[0].Safety.Verdict != core.RequestSafetyFlagged || !page.Requests[0].Safety.Current {
+		t.Fatalf("list safety = %+v, want flagged & current", page.Requests[0].Safety)
+	}
+
+	// Agent gets 403 on rescreen.
+	if code, b := e.agent.do("POST", "/api/v1/requests/"+created.Ref+"/safety/rescreen", nil); code != 403 {
+		t.Fatalf("agent rescreen: got %d %s, want 403", code, b)
+	}
+
+	// Unrelated non-member user gets 403/404 on rescreen.
+	otherUser, err := e.svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: "bob", Email: "bob@example.com", Password: "correct horse battery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTok, _, err := e.svc.CreateAPIToken(ctx, &core.Actor{User: otherUser}, "bob", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := &reqClient{t: t, base: e.ts, token: otherTok}
+	if code, b := other.do("POST", "/api/v1/requests/"+created.Ref+"/safety/rescreen", nil); code != 403 && code != 404 {
+		t.Fatalf("other user rescreen: got %d %s, want 403 or 404", code, b)
+	}
+
+	// Person with decide access succeeds and returns pending safety assessment.
+	var rescreened core.RequestSafety
+	if code := e.person.json("POST", "/api/v1/requests/"+created.Ref+"/safety/rescreen", nil, &rescreened); code != 200 {
+		t.Fatalf("person rescreen: %d %+v", code, rescreened)
+	}
+	if rescreened.Verdict != core.RequestSafetyPending {
+		t.Fatalf("rescreen verdict = %q, want pending", rescreened.Verdict)
+	}
+	e.svc.Wait()
+	if code := e.person.json("GET", "/api/v1/requests/"+created.Ref, nil, &detail); code != 200 {
+		t.Fatalf("get request after rescreen: %d", code)
+	}
+	if detail.Safety == nil || detail.Safety.Verdict != core.RequestSafetyFlagged {
+		t.Fatalf("safety after rescreen = %+v, want flagged", detail.Safety)
+	}
+}

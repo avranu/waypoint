@@ -165,6 +165,20 @@ type prDetail struct {
 			Until *time.Time `json:"until"`
 		} `json:"holds"`
 	} `json:"shipping"`
+	// Populated best-effort by cmdPRShow from GET /api/v1/pulls/{id}/babysit
+	// so `wp pr show` / `wp pr status` prints a clear top-level Babysitter
+	// health summary (WP-2537).
+	babysitFetched bool
+	babysit        *prBabysitSummary
+}
+
+type prBabysitSummary struct {
+	State     string
+	Active    bool
+	Wait      string
+	Round     int
+	MaxRounds int
+	EndReason string
 }
 
 // prChurnStatus is the deterministic churn status rendered by wp pr status / show (WP-2232).
@@ -280,6 +294,9 @@ func (d *prDetail) text() string {
 		if a.Note != "" {
 			fmt.Fprintf(&b, "  it tried: %s\n", a.Note)
 		}
+	}
+	if line := d.babysitterStatusLine(); line != "" {
+		b.WriteString(line + "\n")
 	}
 	if len(sh.Holds) > 0 {
 		b.WriteString("\nHeld (UTC):\n")
@@ -477,6 +494,68 @@ func (c *cli) eachPR(sf scopeFlags, pos []string, repo string, gap bool, do func
 	})
 }
 
+func (d *prDetail) babysitterStatusLine() string {
+	if !d.babysitFetched || (d.State != "open" && d.State != "draft") {
+		return ""
+	}
+	b := d.babysit
+	if b == nil {
+		return fmt.Sprintf("Babysitter: NONE (not running — start with `wp pr babysit %d`; do not call watch_pull_request)", d.Number)
+	}
+	state := strings.ReplaceAll(strings.TrimSpace(b.State), "_", " ")
+	if b.Active {
+		detail := state
+		if b.Wait != "" {
+			if detail != "" {
+				detail += ": " + b.Wait
+			} else {
+				detail = b.Wait
+			}
+		}
+		if detail == "" {
+			detail = "running"
+		}
+		switch strings.ToLower(strings.TrimSpace(b.State)) {
+		case "parked", "stalled", "paused":
+			return fmt.Sprintf("Babysitter: STALLED (%s, round %d/%d — check `wp pr babysit %d --status` before stepping in; do not call watch_pull_request)", detail, b.Round, b.MaxRounds, d.Number)
+		case "resting", "waiting", "backing_off", "quiet":
+			return fmt.Sprintf("Babysitter: WAITING (%s, round %d/%d — let Waypoint handle it; do not call watch_pull_request)", detail, b.Round, b.MaxRounds)
+		default:
+			return fmt.Sprintf("Babysitter: ACTIVE (%s, round %d/%d — let Waypoint handle it; do not call watch_pull_request)", detail, b.Round, b.MaxRounds)
+		}
+	}
+	why := cmpStr(strings.TrimSpace(b.EndReason), state)
+	if why == "" {
+		why = "ended"
+	}
+	return fmt.Sprintf("Babysitter: ENDED / STALLED (%s, %d round%s — safe to step in if checks or comments are stuck, then push without calling watch_pull_request)", why, b.Round, plural(b.Round))
+}
+
+func (c *cli) attachBabysitSummary(d *prDetail) {
+	if d == nil || d.ID <= 0 || (d.State != "open" && d.State != "draft") || c.asJSON {
+		return
+	}
+	raw, err := c.call("GET", fmt.Sprintf("/api/v1/pulls/%d/babysit", d.ID), nil)
+	if err != nil {
+		return
+	}
+	var v babysitView
+	if jsonInto(raw, &v) != nil {
+		return
+	}
+	d.babysitFetched = true
+	if v.Babysit != nil {
+		d.babysit = &prBabysitSummary{
+			State:     v.Babysit.State,
+			Active:    v.Babysit.Active,
+			Wait:      v.Babysit.Wait,
+			Round:     v.Babysit.Round,
+			MaxRounds: v.Babysit.MaxRounds,
+			EndReason: v.Babysit.EndReason,
+		}
+	}
+}
+
 func cmdPRShow(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
@@ -486,6 +565,7 @@ func cmdPRShow(c *cli, args []string) error {
 		return err
 	}
 	return c.eachPR(sf, pos, *repo, true, func(d *prDetail, raw []byte) error {
+		c.attachBabysitSummary(d)
 		return c.emit(raw, d.text)
 	})
 }
@@ -592,7 +672,11 @@ func auditFindingRef(arg string) (string, bool) {
 // markAuditFinding sets a carried audit finding's verdict through the call
 // wp audit mark makes.
 func (c *cli) markAuditFinding(ref, state, note, evidence string) ([]byte, error) {
-	return c.call("POST", "/api/v1/audits/findings", map[string]any{"ids": []string{ref}, "state": state, "note": note, "issue": "", "evidence": evidence})
+	payload := map[string]any{"ids": []string{ref}, "state": state, "note": note, "issue": "", "evidence": evidence}
+	if state == "rejected" {
+		return c.callTimeout(4*time.Minute, "POST", "/api/v1/audits/findings", payload)
+	}
+	return c.call("POST", "/api/v1/audits/findings", payload)
 }
 
 // findingArg reads a finding's number ("280" or "#280").
@@ -608,7 +692,7 @@ func cmdPRDismiss(c *cli, args []string) error {
 	fs := c.flags()
 	note := fs.String("message", "", "why (`NOTE`); agents must give one")
 	short(fs, "m", "message")
-	evidence := fs.String("evidence", "", "what shows an audit finding (AUDIT.N) wrong (`TEXT`); an agent gives it for a pull request it isn't working on, and must run as strong a model as the one that found it")
+	evidence := fs.String("evidence", "", "what shows an audit finding (AUDIT.N) wrong (`TEXT`); an agent gives it for a pull request it isn't working on (disputed or weaker-model rejections are verified cross-family)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err

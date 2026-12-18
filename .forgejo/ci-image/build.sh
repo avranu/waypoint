@@ -5,7 +5,11 @@ cd "$(dirname "$0")/../.."
 REPO=git.jmann.me/claude/waypoint-ci
 WORKFLOW=.forgejo/workflows/ci.yml
 
-go_version() { sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' go.mod | head -n 1; }
+go_version() {
+  local v
+  v=$(sed -n 's/^toolchain go\([0-9][0-9.]*\)$/\1/p' go.mod | head -n 1)
+  if [ -n "$v" ]; then echo "$v"; else sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' go.mod | head -n 1; fi
+}
 playwright_version() { jq -r '.packages["node_modules/playwright"].version' e2e/package-lock.json; }
 tool_pins() { grep -E '^[A-Z_]+_VERSION \?=' Makefile; }
 

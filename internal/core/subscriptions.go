@@ -120,6 +120,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 					s.goBG(func() { s.followUpsByFiles(withoutLineLocks(ctx), e) })
 				}},
 				{"autoScreen", nil, func(_ context.Context, actor *Actor, e *Event) { s.autoScreen(actor, e) }},
+				{"autoScreenRequest", kinds(EvRequestCreated, EvRequestUpdated), func(_ context.Context, _ *Actor, e *Event) { s.autoScreenRequest(e) }},
 				{"deliverWebhooks", nil, func(ctx context.Context, _ *Actor, e *Event) { s.deliverWebhooks(ctx, e) }},
 				{"pushIssueState", kinds(EvIssueStatus), func(ctx context.Context, actor *Actor, e *Event) {
 					if actor == nil || !actor.ForgeSync {
@@ -152,6 +153,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"goalDrift", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onGoalDriftEvent(ctx, e) }},
 				{"mergeOrder", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onMergeOrderEvent(ctx, e) }},
 				{"objective", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onObjectiveEvent(ctx, e) }},
+				{"requestReview", kinds(EvRequestCreated, EvRequestUpdated), func(ctx context.Context, _ *Actor, e *Event) { s.onRequestReviewEvent(ctx, e) }},
 			}},
 		},
 		after: []batchSpec{

@@ -32,7 +32,7 @@ func TestCoreOrderMatchesCoremapGroups(t *testing.T) {
 		idx++
 	}
 	// Packages that never had files of package core grouped under their name.
-	unlisted := []string{"numbering", "strength", "udiff", "meaning", "decide"}
+	unlisted := []string{"numbering", "strength", "auditreject", "udiff", "meaning", "decide"}
 	lastPos := -1
 	lastName := ""
 	for _, dom := range coreOrder {

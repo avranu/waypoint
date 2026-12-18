@@ -82,6 +82,9 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if err != nil || !res.Present {
 		return
 	}
+	if name == "antigravity" && res.Changed {
+		_, _ = syncAntigravityHookSkills(false, false)
+	}
 	c.recordHarnessHooks(name, path, res, exe, false)
 }
 
@@ -109,6 +112,13 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if adapter.Name() == "antigravity" {
+		ch, err := syncAntigravityHookSkills(*uninstall, false)
+		if err != nil {
+			return err
+		}
+		res.Changed = res.Changed || ch
+	}
 	c.recordHarnessHooks(adapter.Name(), path, res, exe, *uninstall)
 	if !res.Changed {
 		if *uninstall {
@@ -130,6 +140,9 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		}
 		if res.NoPrompts {
 			c.println("Prompts are not sent.")
+		}
+		for _, n := range res.Notes {
+			c.println("Also: " + n + ".")
 		}
 	}
 	return nil
