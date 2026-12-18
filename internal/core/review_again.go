@@ -2938,9 +2938,44 @@ const (
 	holdMarks = "marks"
 )
 
-// checkChain is the check's model: Claude Code's Haiku on the person's
+// checkChain is the check's default model: Claude Code's Haiku on the person's
 // runner, read-only, as the round's Claude reviewer runs (roundStakes.reviewer).
-var checkChain = []AgentModel{{CLI: "claude", Model: "haiku"}}
+var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
+
+// checkChainFor returns the mark-check model chain for owner: single-slot
+// claude/haiku when Claude is healthy and owner has a Claude audit runner
+// (preserving unreadable-answer retries), or available Antigravity fallbacks
+// (preferring non-spent pools) when Claude is spent or owner has only
+// Antigravity audit runners (WP-2514).
+func (s *Service) checkChainFor(ctx context.Context, owner int64) ([]AgentModel, error) {
+	now := s.now()
+	runners, err := s.ownerRunners(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	hasCLI := func(cli string) bool {
+		return slices.ContainsFunc(runners, func(r *Runner) bool {
+			return runnerCanTake(r, jobNeeds{kind: JobAudit, cli: cli})
+		})
+	}
+	if !s.auditModelSpent(ctx, owner, checkChain[0], now) && hasCLI(checkChain[0].CLI) {
+		return checkChain, nil
+	}
+	if hasCLI(assessorCLI) {
+		var fresh, all []AgentModel
+		for _, fb := range []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel} {
+			all = append(all, fb)
+			if !s.auditModelSpent(ctx, owner, fb, now) {
+				fresh = append(fresh, fb)
+			}
+		}
+		if len(fresh) > 0 {
+			return fresh, nil
+		}
+		return all, nil
+	}
+	return checkChain, nil
+}
 
 // shortCheckSHA normalizes sha to a 7..12-char lowercase hex prefix for
 // commit-keyed check audit request_keys ("" when sha is not valid hex).
@@ -3331,10 +3366,14 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 	if g != nil && g.x != nil {
 		model = g.x.Model
 	}
+	chain, err := s.checkChainFor(ctx, owner)
+	if err != nil {
+		return nil, "", due, err
+	}
 	off := false
 	a, err = s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
 		Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
-		requestKey: requestKey, purpose: AuditCheck, chain: checkChain, owner: owner, authorModel: model, claims: claims})
+		requestKey: requestKey, purpose: AuditCheck, chain: chain, owner: owner, authorModel: model, claims: claims})
 	if err != nil {
 		return nil, "", due, err
 	}

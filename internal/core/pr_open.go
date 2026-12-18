@@ -185,7 +185,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return nil, ierr
 		}
 		if ierr == nil {
-			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
+			if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
 				return nil, invalid("%s", msg)
 			}
 			if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
@@ -876,10 +876,10 @@ func (s *Service) reviewedRound(ctx context.Context, issueID, run int64, branch 
 		if err != nil || au.Status != AuditDone {
 			continue
 		}
-		// The panel an audit asks for is on its row, but a runner may have
-		// run its job without it (another audit of the round held it,
-		// roundPanelHeldElsewhereQ): then its completeness check asked
-		// nothing (audit 4635.2).
+		// The panel an audit asks for is on its row, but its job may have run
+		// without it (yielded to another audit of the round via
+		// roundPanelHeldElsewhereQ, or omitted for exhausted Claude quota):
+		// then its completeness check asked nothing (audit 4635.2, WP-2514).
 		ranBare, err := s.ranWithoutPanel(ctx, au)
 		if err != nil {
 			s.log.WarnContext(ctx, "read whether a round's audit ran its panel", "round", id, "audit", aid, "err", err)

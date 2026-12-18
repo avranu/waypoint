@@ -19,6 +19,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work string) (*cliDriver, error) {
@@ -39,7 +40,7 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 	case "codex":
 		return codexDriver(in, prompt, work)
 	case "opencode":
-		return p.opencodeDriver(ctx, in, prompt, path, work), nil
+		return p.opencodeDriver(ctx, in, prompt, path, work)
 	case "cursor":
 		return cursorDriver(in, prompt, work)
 	case "antigravity":
@@ -101,7 +102,7 @@ func claudeReadArgs(work string) ([]string, error) {
 		return nil, fmt.Errorf("the checkout's path %q has characters Claude Code's permission rules treat as patterns", dir)
 	}
 	rule := func(tool string) string { return tool + "(/" + dir + "/**)" }
-	return []string{"--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk",
+	return []string{"--tools", claudeReadTools, "--permission-mode", "dontAsk",
 		"--allowedTools", rule("Read"), rule("Grep"), rule("Glob")}, nil
 }
 
@@ -692,11 +693,99 @@ func (c *callClock) spent() string {
 // use "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
 // 1.25x input tokens; WP-2404). Edit/edit_run sessions that may pause >5m on
 // test slots keep the default TTL.
+//
+// claudeDisableAutoMemoryEnv and claudeRunnerSettings strip interactive
+// scaffolding from headless `claude -p` runner jobs while keeping
+// `--setting-sources user` so OAuth/subscription sign-ins, user env/auth
+// helpers, and Waypoint's safety hooks continue to work (WP-2486). Both
+// autoMemoryEnabled:false and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 are set for
+// defense-in-depth across Claude Code versions; explicit `--tools` lists omit
+// Agent/Skill/Monitor so personal agent_listing_delta and deferred interactive
+// tools are not injected (verified live against claude 2.1.347 for WP-2486:
+// under `--setting-sources user`, `--agents '{}'` left `~/.claude/agents/*.md`
+// and agent_listing_delta in place, while omitting Agent from `--tools`
+// removed them). TestClaudeDriverStripsInteractiveBloat pins both memory
+// switches together.
 const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 	claudeShortCacheTTL             = "5m"
+	claudeDisableAutoMemoryEnv      = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+	claudeRunnerBaseSettings        = `{"permissions":{"deny":` + unattendedDenyJSON + `},"autoMemoryEnabled":false}`
+	claudeReadTools                 = "Read,Grep,Glob"
+	claudeEditTools                 = "Read,Grep,Glob,Edit,Write"
+	claudeEditRunTools              = "Read,Grep,Glob,Edit,Write,Bash"
+
+	// claudeCodingCompactWindow raises the auto-compact window on headless
+	// Claude runner coding sessions (edit / edit_run, including babysit and
+	// assessor rounds) above a user's personal ~/.claude/settings.json
+	// autoCompactWindow (and intentionally above the kit's 200k interactive
+	// compact_window ceiling from WP-147, which triggers compaction around
+	// 130k-166k and discards the 1h cached prefix 1-3x per single-round job;
+	// WP-2487). Sonnet 5.5, Opus 5.5, and Fable 5.2 have flat-priced 1M
+	// context windows with no >200k surcharge; 500k (~480k effective, as
+	// measured by the opt-in live test) prevents premature compaction
+	// thrashing while still bounding runaway sessions below 1M.
+	claudeCodingCompactWindow = 500000
+
+	// claudeHaikuCompactWindow keeps Claude Haiku 5.5 (both direct Haiku jobs
+	// and Haiku subagents spawned inside Sonnet/Opus/Fable sessions) at an
+	// ~80k effective window, safely below Haiku 5.5's 100k 5x long-context
+	// pricing cliff (WP-2454, WP-2462, WP-2487).
+	claudeHaikuCompactWindow = 100000
 )
+
+var claudeLegacyModelRE = lazyre.New(`(^|[-./:])claude-(?:[a-z]+-)?[34](?:$|[.\-@:])`)
+
+func claudeModelBase(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.IndexByte(m, '['); i >= 0 {
+		m = strings.TrimSpace(m[:i])
+	}
+	return m
+}
+
+func isClaudeHaikuModel(model string) bool {
+	return strings.Contains(claudeModelBase(model), "haiku")
+}
+
+// isClaudeLegacy200kModel reports whether model is a legacy 3.x/4.x Claude
+// model whose context window is 200k, so it must not be raised past 200k.
+func isClaudeLegacy200kModel(model string) bool {
+	return claudeLegacyModelRE.MatchString(claudeModelBase(model))
+}
+
+// claudeRunnerSettings builds the single --settings JSON passed to headless
+// Claude runner (-p) jobs (WP-2486, WP-2487). It starts from
+// claudeRunnerBaseSettings (preserving unattendedSettings's tool deny rules and
+// autoMemoryEnabled:false) and sets autoCompactWindow/modelSettings in
+// flagSettings instead of passing --autocompact, because --autocompact
+// overrides per-model settings (which would expose Haiku subagents to Haiku
+// 5.5's 100k 5x cliff), whereas flagSettings overrides user settings (including
+// per-model user overrides) while still letting
+// modelSettings["claude-haiku-5-5"] cap Haiku at 100k.
+func claudeRunnerSettings(in agentJob) string {
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(claudeRunnerBaseSettings), &cfg); err != nil {
+		return claudeRunnerBaseSettings
+	}
+	cfg["modelSettings"] = map[string]any{
+		"claude-haiku-5-5": map[string]any{
+			"autoCompactWindow": claudeHaikuCompactWindow,
+		},
+	}
+	switch {
+	case isClaudeHaikuModel(in.Model):
+		cfg["autoCompactWindow"] = claudeHaikuCompactWindow
+	case in.perm() != "read" && !isClaudeLegacy200kModel(in.Model):
+		cfg["autoCompactWindow"] = claudeCodingCompactWindow
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return claudeRunnerBaseSettings
+	}
+	return string(b)
+}
 
 // claudeExcludeDynamic reports whether the detected claude CLI supports
 // --exclude-dynamic-system-prompt-sections, which moves per-checkout values
@@ -783,7 +872,8 @@ func claudeTokenUse(res *claudeEvent) tokenUse {
 
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
-		"--setting-sources", "user", "--strict-mcp-config", "--settings", unattendedSettings}
+		"--setting-sources", "user", "--strict-mcp-config",
+		"--disable-slash-commands", "--settings", claudeRunnerSettings(in)}
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
@@ -796,7 +886,10 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
 	}
-	env := map[string]string{runnerJobEnv: "1"}
+	env := map[string]string{
+		runnerJobEnv:               "1",
+		claudeDisableAutoMemoryEnv: "1",
+	}
 	switch in.perm() {
 	case "read":
 		more, err := claudeReadArgs(work)
@@ -804,12 +897,13 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return nil, err
 		}
 		args = append(args, more...)
+		env[runnerReadJobEnv] = "1"
 		env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
 		env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
 	case "edit_run":
-		args = append(args, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Grep,Glob,Edit,Write,Bash")
+		args = append(args, "--tools", claudeEditRunTools, "--permission-mode", "acceptEdits", "--allowedTools", claudeEditRunTools)
 	default:
-		args = append(args, "--permission-mode", "acceptEdits")
+		args = append(args, "--tools", claudeEditTools, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}
@@ -975,21 +1069,51 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	return d, nil
 }
 
-// opencodeFlags: whether this version can print JSON events (--format) and
-// its own log on standard error (--print-logs).
-func (p *runnerProc) opencodeFlags(ctx context.Context, path string) (format, logs bool) {
+type opencodeCLIOptions struct {
+	format        bool
+	logs          bool
+	standalone    bool
+	noDir         bool
+	title         bool
+	lowerLogLevel bool
+}
+
+// opencodeFlags probes which CLI flags this installed opencode version supports
+// (v1 has --dir and uppercase --log-level WARN; v2 adds --standalone and
+// --title, drops --dir in favor of working directory, and requires lowercase
+// --log-level warn).
+func (p *runnerProc) opencodeFlags(ctx context.Context, path string) opencodeCLIOptions {
 	p.mu.Lock()
-	known, format, logs := p.ocFormatKnown, p.ocFormat, p.ocLogs
+	known := p.ocFormatKnown
+	opts := opencodeCLIOptions{
+		format:        p.ocFormat,
+		logs:          p.ocLogs,
+		standalone:    p.ocStandalone,
+		noDir:         p.ocNoDir,
+		title:         p.ocTitle,
+		lowerLogLevel: p.ocLowerLogLevel,
+	}
 	p.mu.Unlock()
 	if known {
-		return format, logs
+		return opts
 	}
 	out, _ := cliProbe(ctx, path, "run", "--help")
-	format, logs = strings.Contains(out, "--format"), strings.Contains(out, "--print-logs")
+	opts.format = strings.Contains(out, "--format")
+	opts.logs = strings.Contains(out, "--print-logs")
+	opts.standalone = strings.Contains(out, "--standalone")
+	opts.title = strings.Contains(out, "--title")
+	opts.noDir = opts.standalone && !strings.Contains(out, "--dir")
+	opts.lowerLogLevel = strings.Contains(out, "choices: all, trace, debug, info, warn") || strings.Contains(out, "<all|trace|debug|info|warn")
 	p.mu.Lock()
-	p.ocFormatKnown, p.ocFormat, p.ocLogs = true, format, logs
+	p.ocFormatKnown = true
+	p.ocFormat = opts.format
+	p.ocLogs = opts.logs
+	p.ocStandalone = opts.standalone
+	p.ocNoDir = opts.noDir
+	p.ocTitle = opts.title
+	p.ocLowerLogLevel = opts.lowerLogLevel
 	p.mu.Unlock()
-	return format, logs
+	return opts
 }
 
 // opencodeOutOfUsage reads a line of opencode's own log (--print-logs) and
@@ -1024,30 +1148,69 @@ func opencodeOutOfUsage(line []byte) error {
 // which waiting won't fix within the job.
 var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits"}
 
-func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) *cliDriver {
-	args := []string{"run", "--dir", work}
-	if in.Model != "" {
-		args = append(args, "--model", in.Model)
+func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) (*cliDriver, error) {
+	flags := p.opencodeFlags(ctx, path)
+	args := []string{"run"}
+	if flags.standalone {
+		args = append(args, "--standalone")
+	}
+	if !flags.noDir {
+		args = append(args, "--dir", work)
+	}
+	model := strings.TrimSpace(in.Model)
+	if opencode.DirectZen(model) {
+		return nil, fmt.Errorf("direct OpenCode Zen model %q is not allowed; route through OpenLLMs (openllms/<model>) instead", model)
+	}
+	openLLMsID, useOpenLLMs := openLLMsModelID(model)
+	if useOpenLLMs {
+		model = openLLMsProviderPrefix + openLLMsID
+	}
+	if model != "" {
+		args = append(args, "--model", model)
 	}
 	if in.ReadOnly {
 		args = append(args, "--agent", "plan")
 	}
+	if flags.title {
+		args = append(args, "--title", "waypoint")
+	}
 	prompt = askForJSON(prompt, in.JSONSchema)
-	d := &cliDriver{args: args, stdin: prompt, keepKeys: true}
+	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
 	switch in.perm() {
 	case "read":
-		d.env = map[string]string{"OPENCODE_PERMISSION": `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`}
+		d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
 	case "edit":
-		d.env = map[string]string{"OPENCODE_PERMISSION": `{"edit":"allow","bash":"deny","webfetch":"deny"}`}
+		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"deny","webfetch":"deny"}`
 	case "edit_run":
-		d.env = map[string]string{"OPENCODE_PERMISSION": `{"edit":"allow","bash":"allow","webfetch":"deny"}`}
+		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
 	}
-	format, logs := p.opencodeFlags(ctx, path)
-	if logs {
-		d.args = append(d.args, "--print-logs", "--log-level", "WARN")
+	// Every run turns the Zen provider off, whatever the model: with no model
+	// opencode picks its own default, and it may title a session with a small
+	// model of Zen's beside any other provider's.
+	var gateway *openLLMsConfig
+	if useOpenLLMs || model == "" {
+		cfg, err := resolveOpenLLMsConfig()
+		switch {
+		case err == nil:
+			gateway = &cfg
+		case useOpenLLMs:
+			return nil, fmt.Errorf("openllms model %q: %w", model, err)
+		}
+	}
+	cfgJSON, err := opencodeConfigJSON(gateway, openLLMsID)
+	if err != nil {
+		return nil, fmt.Errorf("encode the config for opencode: %w", err)
+	}
+	d.env["OPENCODE_CONFIG_CONTENT"] = cfgJSON
+	if flags.logs {
+		level := "WARN"
+		if flags.lowerLogLevel {
+			level = "warn"
+		}
+		d.args = append(d.args, "--print-logs", "--log-level", level)
 		d.errLine = opencodeOutOfUsage
 	}
-	if !format {
+	if !flags.format {
 		d.finish = func(stdout []byte) (string, json.RawMessage, tokenUse, error) {
 			text := strings.TrimSpace(ansiRE.ReplaceAllString(string(stdout), ""))
 			if text == "" {
@@ -1055,7 +1218,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 			}
 			return text, jsonAnswer(text), tokenUse{}, nil
 		}
-		return d
+		return d, nil
 	}
 	d.args = append(d.args, "--format", "json")
 	d.isStream = true
@@ -1127,7 +1290,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		}
 		return answer, jsonAnswer(answer), tokens, nil
 	}
-	return d
+	return d, nil
 }
 
 // cursorReadRules is the .cursor/cli.json a read-only job's checkout gets:

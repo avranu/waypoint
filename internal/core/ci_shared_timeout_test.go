@@ -586,30 +586,279 @@ func TestSharedOOMNotWithRealFailures(t *testing.T) {
 	}
 }
 
+// run7032LintLog is the failing section of a lint job whose golangci-lint
+// subshell was SIGKILLed by the OOM killer.
+const run7032LintLog = `/var/run/act/workflow/12.sh: line 78:   643 Killed                  ( set -euo pipefail; unfmt=$(gofmt -l cmd internal); if [ -n "$unfmt" ]; then
+    echo "gofmt: unformatted files:"; echo "$unfmt"; exit 1;
+fi; golangci-lint run ./cmd/... ./internal/... ./web ) > "$tmp/golangci.log" 2>&1
+##[group]web
+All matched files use Prettier code style!
+##[endgroup]
+=== golangci failed (exit 137) ===
+::error title=golangci::failed (exit 137)
+⚙️ [runner]: exitcode '1': failure
+`
+
+// oomKillFixtures are all positive logs that onlyOOMFailures must accept.
+// Shared with TestOOMCorroborationPrefilterMatchesAllGoFixtures so the SQLite
+// prefilter (mayBeKilled) and Go classifier (onlyOOMFailures) cannot drift.
+var oomKillFixtures = map[string]string{
+	"compile killed":                      oomLog,
+	"link killed":                         "/go/pkg/tool/linux_amd64/link: signal: killed\nFAIL\tx/y [build failed]\n",
+	"runtime oom":                         "fatal error: runtime: out of memory\n",
+	"oomkilled":                           "container state: OOMKilled\n",
+	"exit 137":                            "exit status 137\n",
+	"process exit code 137":               "Error: Process completed with exit code 137.\n",
+	"bare Killed":                         "Killed\n",
+	"run 7032 full lint kill":             run7032LintLog,
+	"golangci excerpt exit 137":           "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n",
+	"annotation-only step exit 137":       "::error title=golangci::failed (exit 137)\n",
+	"non-137 step with Go toolchain kill": "=== cross failed (exit 1) ===\n# git.example.com/me/app/internal/core\n/usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\nFAIL\tgit.example.com/me/app/cmd/wp [build failed]\n::error title=cross::failed (exit 1)\n",
+	"non-137 step with runtime OOM":       "=== sast failed (exit 2) ===\nfatal error: runtime: out of memory\n::error title=sast::failed (exit 2)\n",
+	"multiple killed steps":               "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n=== wplint failed (exit 137) ===\n::error title=wplint::failed (exit 137)\n",
+}
+
 func TestOnlyOOMFailures(t *testing.T) {
 	const kill = "/usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\n"
-	for name, tc := range map[string]struct {
-		log  string
-		want bool
-	}{
-		"compile killed":         {oomLog, true},
-		"link killed":            {"/go/pkg/tool/linux_amd64/link: signal: killed\nFAIL\tx/y [build failed]\n", true},
-		"runtime oom":            {"fatal error: runtime: out of memory\n", true},
-		"oomkilled":              {"container state: OOMKilled\n", true},
-		"exit 137":               {"exit status 137\n", true},
-		"bare Killed":            {"Killed\n", true},
-		"build failed, no kill":  {"FAIL\tx/y [build failed]\n", false},
-		"failed test":            {"--- FAIL: TestFoo (0.1s)\n" + kill, false},
-		"package failed":         {"FAIL\tx/y\t2.0s\n" + kill, false},
-		"compile error":          {"x/y/z.go:3:4: syntax error\n" + kill, false},
-		"passed line":            {"compile: signal: killed ... ok\n", false},
-		"passed line plus build": {"compile: signal: killed ... ok\nFAIL\tx/y [build failed]\n", false},
-		"nothing":                {"ok  \tx/y\t1.0s\n", false},
-	} {
-		if got := onlyOOMFailures(cleanLog(tc.log)); got != tc.want {
-			t.Errorf("%s: onlyOOMFailures(%q) = %v, want %v", name, tc.log, got, tc.want)
+	for name, log := range oomKillFixtures {
+		if got := onlyOOMFailures(cleanLog(log)); !got {
+			t.Errorf("%s: onlyOOMFailures(%q) = false, want true", name, log)
 		}
 	}
+	for name, log := range map[string]string{
+		"build failed, no kill":    "FAIL\tx/y [build failed]\n",
+		"failed test":              "--- FAIL: TestFoo (0.1s)\n" + kill,
+		"package failed":           "FAIL\tx/y\t2.0s\n" + kill,
+		"compile error":            "x/y/z.go:3:4: syntax error\n" + kill,
+		"passed line":              "compile: signal: killed ... ok\n",
+		"passed line plus build":   "compile: signal: killed ... ok\nFAIL\tx/y [build failed]\n",
+		"nothing":                  "ok  \tx/y\t1.0s\n",
+		"genuine golangci finding": "=== golangci failed (exit 1) ===\ninternal/core/foo.go:42:10: Error return value of `s.write` is not checked (errcheck)\n::error title=golangci::failed (exit 1)\n",
+		"genuine lint finding quoting step exit 137":           "=== golangci failed (exit 1) ===\ninternal/core/ci_shared_timeout_test.go:10:2: x is unused (unused)\n\tx := \"=== golangci failed (exit 137) ===\"\n::error title=golangci::failed (exit 1)\n",
+		"genuine lint finding quoting compile kill":            "=== golangci failed (exit 1) ===\ninternal/core/ci_shared_timeout_test.go:10:2: x is unused (unused)\n\tconst kill = \"/usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\"\n::error title=golangci::failed (exit 1)\n",
+		"quoted step exit 137 in code snippet":                 "\tx := \"=== golangci failed (exit 137) ===\"\n",
+		"indented step header without top-level report":        "    === golangci failed (exit 137) ===\n",
+		"lint finding before kill":                             "=== golangci failed (exit 137) ===\ninternal/core/foo.go:42:10: undefined: bar (typecheck)\n::error title=golangci::failed (exit 137)\n",
+		"parallel step web failed TS beside golangci kill":     run7032LintLog + "=== web failed (exit 2) ===\nsrc/App.tsx(12,3): error TS2322: bad type\n::error title=web::failed (exit 2)\n",
+		"parallel step web failed ESLint beside golangci kill": run7032LintLog + "=== web failed (exit 1) ===\n 12:3 error 'x' is not defined no-undef\nnpm ERR! exit 1\n::error title=web::failed (exit 1)\n",
+		"parallel step web with stray Killed line and exit 1":  run7032LintLog + "=== web failed (exit 1) ===\nKilled\n 12:3 error 'x' is not defined no-undef\n::error title=web::failed (exit 1)\n",
+		"parallel step rust failed beside golangci kill":       run7032LintLog + "=== rust failed (exit 101) ===\nerror[E0308]: mismatched types\n::error title=rust::failed (exit 101)\n",
+		"non-137 step exit beside kill":                        run7032LintLog + "=== shard-check failed (exit 1) ===\n",
+		"cross step failed test":                               "=== cross failed (exit 1) ===\n--- FAIL: TestInitStaysCheap (0.05s)\nFAIL\tgit.example.com/me/app/cmd/wp\t0.121s\n::error title=cross::failed (exit 1)\n",
+		"gofmt unformatted files":                              "=== golangci failed (exit 1) ===\ngofmt: unformatted files:\ninternal/core/foo.go\n::error title=golangci::failed (exit 1)\n",
+		"bash child SIGKILL without step report":               "/var/run/act/workflow/12.sh: line 78:   643 Killed                  ( golangci-lint run )\n",
+		"structured tool exit 137 without step report":         "golangci-lint: exit=137 duration=412s\n",
+		"runner exitcode 137 without step report":              "⚙️ [runner]: exitcode '137': failure\n",
+		"step exit 0 alone":                                    "=== golangci failed (exit 0) ===\n::error title=golangci::failed (exit 0)\n",
+		"mismatched footer exit 1 after header exit 137":       "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 1)\n",
+	} {
+		if got := onlyOOMFailures(cleanLog(log)); got {
+			t.Errorf("%s: onlyOOMFailures(%q) = true, want false", name, log)
+		}
+	}
+}
+
+// TestOOMCorroborationPrefilterMatchesAllGoFixtures guarantees that every
+// positive fixture accepted by onlyOOMFailures also passes the SQLite
+// mayBeKilled prefilter in oomCorroboration (both for corroborating PRs and
+// the base branch).
+func TestOOMCorroborationPrefilterMatchesAllGoFixtures(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	pr7 := be.open()
+	p20 := bsPR
+	p20.Number, p20.HeadRef, p20.HeadSHA, p20.BaseRef = 20, "other-20", "2020202aaaa", "main"
+	be.pullHook("opened", p20)
+	be.s.Wait()
+	end := be.clockNow().Add(-time.Hour).UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at)
+		VALUES (?, 'me/app', 901, 901, 'ci.yml', 'lint', 'push', 'main', 'd145047aaaa', '', 'failure', ?, ?)`,
+		be.f.ID, end-60_000, end); err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]bool{evidenceKind("lint"): true}
+	since := be.clockNow().Add(-sharedTimeoutWindow).UnixMilli()
+	for name, log := range oomKillFixtures {
+		t.Run(name, func(t *testing.T) {
+			be.failedHead("2020202aaaa", "ci / lint (pull_request)", log, time.Hour)
+			be.failedHead("d145047aaaa", "ci / lint (push)", log, time.Hour)
+			var labels []string
+			onBase := be.s.oomCorroboration(be.ctx, pr7, kinds, since, func(_, label string) {
+				labels = append(labels, label)
+			})
+			if !onBase {
+				t.Errorf("fixture %q: oomCorroboration onBase = false, want true (labels=%v)", name, labels)
+			}
+			gotPR := false
+			for _, l := range labels {
+				if l == "#20" {
+					gotPR = true
+					break
+				}
+			}
+			if !gotPR {
+				t.Errorf("fixture %q: corroborating PR #20 not noted (labels=%v)", name, labels)
+			}
+		})
+	}
+}
+
+// Lint OOM kills corroborate via step-report exit-137 excerpts (without a
+// literal "killed" substring), and a merge-line candidate's lint OOM kill
+// holds the ejected PR and recovers when main moves.
+func TestSharedOOMLintPrefilterAndCandidateRecovery(t *testing.T) {
+	openOtherLint := func(be *bsEnv, n int, sha, log string, ago time.Duration) {
+		p := bsPR
+		p.Number, p.HeadRef, p.HeadSHA, p.BaseRef = n, fmt.Sprintf("other-%d", n), sha, "main"
+		be.pullHook("opened", p)
+		be.s.Wait()
+		be.failedHead(sha, "ci / lint (pull_request)", log, ago)
+	}
+	baseLintOOM := func(be *bsEnv, sha, log string, ago time.Duration) {
+		be.failedHead(sha, "ci / lint (push)", log, ago)
+		end := be.clockNow().Add(-ago).UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at)
+			VALUES (?, 'me/app', ?, ?, 'ci.yml', 'lint', 'push', 'main', ?, '', 'failure', ?, ?)`, be.f.ID, 900+int(end%1000), 900, sha, end-60_000, end); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("step-report exit-137 prefilter", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		be.sg.files[".forgejo/workflows/ci.yml"] = ciOnEdit
+		be.sg.noRetry = true
+		be.runnerOnline()
+		head7, head8 := "7777777aaaa", "8888888cccc"
+		be.queuedDraft(7, "add-export", head7)
+		be.queuedDraft(8, "add-import", head8)
+		be.draftChecks(head7, CommitCheck{State: CheckSuccess, ID: 5, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 6, Description: "Has been skipped"})
+		be.draftChecks(head8, CommitCheck{State: CheckSuccess, ID: 7, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 8, Description: "Has been skipped"})
+		openOtherLint(be, 20, "2020202aaaa", "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n", 2*time.Hour)
+		openOtherLint(be, 21, "2121212bbbb", "::error title=golangci::failed (exit 137)\n", time.Hour)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / lint (pull_request)"] = run7032LintLog
+		be.sg.sm.Unlock()
+		be.sg.setChecks(head7,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess, ID: 9, Description: "Successful in 16m"},
+			CommitCheck{Name: "ci / e2e (pull_request)", State: CheckSuccess, ID: 10, Description: "Successful in 18m"},
+			CommitCheck{Name: "ci / lint (pull_request)", State: CheckFailed, ID: 11, Description: "Failing after 7m"},
+		)
+		be.poll()
+		be.s.Wait()
+		be.step()
+		b := be.babysitOf(7)
+		if b.State != BabysitWatching || b.Round != 0 || len(be.jobs()) != 0 ||
+			!strings.Contains(b.Wait, "ci / lint (pull_request)") ||
+			!strings.Contains(b.Wait, "CI is short of memory") ||
+			!strings.Contains(b.Wait, "out of the merge line until main moves on") {
+			t.Fatalf("#7 after lint OOM: %+v jobs %v", b, be.jobs())
+		}
+		if pr := be.pr(7); pr.QueuedAt != nil {
+			t.Fatalf("#7 still holds the line: %+v", pr)
+		}
+		if n, _, _ := be.oomTasks(); n != 1 {
+			t.Fatalf("oom tasks %d, want 1", n)
+		}
+	})
+
+	setupCandidateEject := func(t *testing.T, lintLog string) (*bsEnv, string) {
+		t.Helper()
+		be := newBabysitEnvOn(t, "forgejo")
+		be.sg.files[".forgejo/workflows/ci.yml"] = ciOnEdit
+		be.sg.noRetry = true
+		be.runnerOnline()
+		head7 := "7777777aaaa"
+		be.queuedDraft(7, "add-export", head7)
+		be.draftChecks(head7, CommitCheck{State: CheckSuccess, ID: 5, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 6, Description: "Has been skipped"})
+		baseLintOOM(be, "d145047aaaa", "=== golangci failed (exit 137) ===\n::error title=golangci::failed (exit 137)\n", time.Hour)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / lint (push)"] = lintLog
+		be.sg.sm.Unlock()
+		be.sg.setChecks(head7,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess, ID: 9, Description: "Successful in 16m"},
+			CommitCheck{Name: "ci / lint (pull_request)", State: CheckSuccess, ID: 10, Description: "Successful in 6m"},
+		)
+		pr := be.pr(7)
+		now := be.s.nowMS()
+		headsJSON := fmt.Sprintf(`[{"pr_id":%d,"number":7,"sha":%q}]`, pr.ID, head7)
+		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, created_at)
+			VALUES (?, ?, ?, ?, 'd145047aaaa', ?, 0, 'wp-queue/main/7', 'cand2222bbbb', 'running', ?)`,
+			pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, headsJSON, now-60_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stID, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := &queueStack{
+			ID: stID, ForgeID: pr.ForgeID, Repo: pr.Repo, BaseRef: pr.BaseRef,
+			PRID: pr.ID, BaseSHA: "d145047aaaa",
+			Heads:     []stackHead{{PRID: pr.ID, Number: 7, SHA: head7}},
+			Branch:    "wp-queue/main/7",
+			CommitSHA: "cand2222bbbb",
+			State:     stackRunning,
+		}
+		ls := &lineState{
+			ref:  lineOf(pr),
+			f:    be.f,
+			prs:  map[int64]*PullRequest{pr.ID: pr},
+			rows: map[int64]*queueStack{st.ID: st},
+			polls: map[int64]candPoll{st.ID: {
+				state: candFailed,
+				note:  "ci / lint (push) failed",
+				check: CommitCheck{Name: "ci / lint (push)", State: CheckFailed, URL: "https://git.example.com/me/app/actions/runs/7032/jobs/5"},
+			}},
+		}
+		if err := be.s.lineEjectAct(be.ctx, ls, lineAction{Kind: lineEject, PR: pr.ID, Cand: st.ID}); err != nil {
+			t.Fatalf("lineEjectAct: %v", err)
+		}
+		be.s.Wait()
+		be.step()
+		return be, head7
+	}
+
+	t.Run("merge-line candidate lint kill", func(t *testing.T) {
+		be, head7 := setupCandidateEject(t, run7032LintLog)
+		b := be.babysitOf(7)
+		if b.State != BabysitWatching || b.Round != 0 || len(be.jobs()) != 0 ||
+			!strings.Contains(b.Wait, "ci / lint (push)") ||
+			!strings.Contains(b.Wait, "CI is short of memory") {
+			t.Fatalf("#7 after candidate lint kill: %+v jobs %v", b, be.jobs())
+		}
+		if n, _, _ := be.oomTasks(); n != 1 {
+			t.Fatalf("oom tasks %d, want 1", n)
+		}
+		be.sg.baseTip = "tip-2"
+		be.sg.behind = map[string]bool{head7: true}
+		be.step()
+		if u := be.sg.updatedPRs(); len(u) != 1 || u[0] != 7 {
+			t.Fatalf("updates after main moved: %v (wait %q)", u, be.babysitOf(7).Wait)
+		}
+		b = be.babysitOf(7)
+		if !strings.Contains(b.Wait, "tried again on the new main: merged main into it") {
+			t.Fatalf("#7 wait after main moved: %q", b.Wait)
+		}
+		if st := be.s.sharedTimeoutState(be.ctx, b); st.Tries != 1 || st.Retry || st.Tip != "tip-2" {
+			t.Fatalf("sharedTimeoutState after main moved: %+v", st)
+		}
+		if n, _, _ := be.oomTasks(); n != 1 {
+			t.Fatalf("oom tasks after main moved: %d, want 1", n)
+		}
+	})
+
+	t.Run("genuine lint finding on candidate is not shared OOM", func(t *testing.T) {
+		const genuine = "=== golangci failed (exit 1) ===\ninternal/core/foo.go:12:3: unused var\n::error title=golangci::failed (exit 1)\n"
+		be, _ := setupCandidateEject(t, genuine)
+		if ev := be.s.sharedTimeoutOf(be.ctx, be.pr(7)); ev != nil {
+			t.Fatalf("sharedTimeoutOf = %+v, want nil", ev)
+		}
+		if n, _, _ := be.oomTasks(); n != 0 {
+			t.Fatalf("oom tasks %d, want 0", n)
+		}
+		if w := be.babysitOf(7).Wait; strings.Contains(w, "short of memory") {
+			t.Fatalf("held as OOM: %q", w)
+		}
+	})
 }
 
 // A read that fails while filing a shared CI task is an error the caller

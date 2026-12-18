@@ -145,7 +145,7 @@ func newAgentEnv(t *testing.T) *agentEnv {
 	box := se.runner(se.admin, "box", func(r *RunnerRegistration) {
 		r.AllowedDirs = []string{"/work"}
 		r.CLIs = []RunnerCLI{{Name: "opencode"}, {Name: "claude"}, {Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
 	})
 	return &agentEnv{shipEnv: se, box: box}
 }
@@ -291,7 +291,7 @@ func TestAgentTaskRunsOnARunnerAndWaitsForIt(t *testing.T) {
 	bob := ae.user("bob", false)
 	bobBox := ae.runner(bob, "bobbox", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "opencode"}} })
 	a := ae.addAuto(ae.p, "Review", Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "agent_task", ID: "review", Extra: map[string]any{
-		"agents": museChain("opencode opencode/muse-spark-1.3-contributor-free"), "permission": AgentEdit, "branch": "review/{{.Date}}",
+		"agents": museChain("opencode openllms/free"), "permission": AgentEdit, "branch": "review/{{.Date}}",
 		"prompt": "Review {{.Project.Name}}", "commit_message": "Suggestions",
 	}}, {Type: "notify", User: "admins", Message: "{{.Steps.review.Answer}} on {{.Steps.review.Branch}}"}}})
 	run := ae.manual(a, nil)
@@ -304,7 +304,7 @@ func TestAgentTaskRunsOnARunnerAndWaitsForIt(t *testing.T) {
 	}
 	claim := ae.take()
 	in := agentJobOf(t, claim)
-	if claim.Kind != JobAgent || in.CLI != "opencode" || in.Model != "opencode/muse-spark-1.3-contributor-free" || in.Prompt != "Review App" ||
+	if claim.Kind != JobAgent || in.CLI != "opencode" || in.Model != "openllms/free" || in.Prompt != "Review App" ||
 		in.Repo != "https://git.example.com/me/app.git" || in.Branch != "review/2026-10-05" || !in.Push || in.Permission != AgentEdit || in.CommitMessage != "Suggestions" {
 		t.Fatalf("job input = %+v", in)
 	}
@@ -322,7 +322,7 @@ func TestAgentTaskRunsOnARunnerAndWaitsForIt(t *testing.T) {
 	}
 	st := stepByID(r, "review")
 	if st.Outputs["Answer"] != "Two fixes." || st.Outputs["Branch"] != "review/2026-10-05" || st.Outputs["Commit"] != "c2" || st.Outputs["Pushed"] != true ||
-		len(st.Outputs["Commits"].([]any)) != 2 || st.Outputs["Tokens"].(map[string]any)["Output"] != 20.0 || st.Outputs["Model"] != "opencode opencode/muse-spark-1.3-contributor-free" {
+		len(st.Outputs["Commits"].([]any)) != 2 || st.Outputs["Tokens"].(map[string]any)["Output"] != 20.0 || st.Outputs["Model"] != "opencode openllms/free" {
 		t.Errorf("outputs = %+v", st.Outputs)
 	}
 	ns, _, _ := ae.s.ListNotifications(ae.ctx, ae.admin, false, 5)
@@ -334,12 +334,12 @@ func TestAgentTaskRunsOnARunnerAndWaitsForIt(t *testing.T) {
 func TestAgentTaskModelChainAndPermissions(t *testing.T) {
 	ae := newAgentEnv(t)
 	a := ae.addAuto(ae.p, "Chain", Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "agent_task", ID: "t", Extra: map[string]any{
-		"agents": museChain("opencode opencode/free-model", "claude sonnet"), "permission": AgentRead, "prompt": "Look around",
+		"agents": museChain("opencode openllms/free-model", "claude sonnet"), "permission": AgentRead, "prompt": "Look around",
 	}}}})
 	run := ae.manual(a, nil)
 	ae.work()
 	first := ae.take()
-	if in := agentJobOf(t, first); in.CLI != "opencode" || in.Model != "opencode/free-model" || in.Permission != AgentRead || !in.ReadOnly || in.Branch != "" || in.Push {
+	if in := agentJobOf(t, first); in.CLI != "opencode" || in.Model != "openllms/free-model" || in.Permission != AgentRead || !in.ReadOnly || in.Branch != "" || in.Push {
 		t.Fatalf("first job = %+v", in)
 	}
 	ae.finish(first.ID, "failed", nil, "opencode reported an error: rate limit exceeded (429)")
@@ -495,7 +495,7 @@ func TestWeeklyReviewIntoAPullRequest(t *testing.T) {
 	ae := newAgentEnv(t)
 	ae.gate("P2")
 	ae.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
-	ae.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+	ae.llm.answers["openllms/free"] = noFindings
 	card := ae.addAuto(ae.p, "Weekly code review into a PR", templateRule(t, "Weekly code review into a PR"))
 	if card.Runners == nil || card.Runners.Owner.ID != ae.admin.User.ID || card.Runners.Online != 1 {
 		t.Fatalf("the card should say whose runners it uses: %+v", card.Runners)
@@ -512,7 +512,7 @@ func TestWeeklyReviewIntoAPullRequest(t *testing.T) {
 
 	claim := ae.take()
 	in := agentJobOf(t, claim)
-	if in.CLI != "opencode" || in.Model != "opencode/muse-spark-1.3-contributor-free" || in.Permission != AgentEdit || in.Branch != "review/2026-10-06" || !in.Push ||
+	if in.CLI != "opencode" || in.Model != "openllms/free" || in.Permission != AgentEdit || in.Branch != "review/2026-10-06" || !in.Push ||
 		!strings.Contains(in.Prompt, "careful senior engineer") {
 		t.Fatalf("review job = %+v", in)
 	}
@@ -532,7 +532,7 @@ func TestWeeklyReviewIntoAPullRequest(t *testing.T) {
 	}
 	fixClaim := ae.take()
 	fin := agentJobOf(t, fixClaim)
-	if fin.Permission != AgentEditRun || fin.Base != "review/2026-10-06" || fin.Branch != "review/2026-10-06" || !fin.Push || fin.Model != "opencode/muse-spark-1.3-contributor-free" ||
+	if fin.Permission != AgentEditRun || fin.Base != "review/2026-10-06" || fin.Branch != "review/2026-10-06" || !fin.Push || fin.Model != "openllms/free" ||
 		!strings.Contains(fin.Prompt, "unexpected token") || !slices.Contains(fin.ProtectPaths, ".forgejo/**") {
 		t.Fatalf("fix job = %+v", fin)
 	}

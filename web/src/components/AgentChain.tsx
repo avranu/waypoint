@@ -10,7 +10,7 @@ export interface AgentModel {
 export const AGENT_CLIS: { value: string; label: string; models: string[] }[] = [
   { value: 'claude', label: 'Claude Code', models: ['sonnet', 'opus', 'haiku'] },
   { value: 'codex', label: 'Codex', models: ['gpt-5-codex'] },
-  { value: 'opencode', label: 'opencode', models: ['opencode/muse-spark-1.3-contributor-free'] },
+  { value: 'opencode', label: 'opencode', models: ['openllms/free'] },
   { value: 'cursor', label: 'Cursor', models: ['grok-4.7-high', 'grok-4.7-medium', 'auto'] },
   {
     value: 'antigravity',
@@ -33,10 +33,10 @@ export const AUDIT_CLIS: typeof AGENT_CLIS = [
 
 export const cliLabel = (cli: string) => AUDIT_CLIS.find((c) => c.value === cli)?.label ?? cli
 
-/** "opencode/muse-spark-1.3-contributor-free" → "muse-spark-1.3-contributor-free" */
+/** "openllms/free" → "free" */
 const bare = (m: string) => m.slice(m.indexOf('/') + 1)
 
-/** The chain as a phrase: "Claude Code sonnet → opencode muse-spark-1.3-contributor-free". */
+/** The chain as a phrase: "Claude Code sonnet → opencode free". */
 export function agentsText(list: AgentModel[]): string {
   return list
     .map((a) => (a.model ? `${cliLabel(a.cli)} ${bare(a.model)}` : cliLabel(a.cli)))
