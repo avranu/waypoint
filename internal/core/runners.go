@@ -176,7 +176,12 @@ const FeatureEscalatedModel = "escalated_model"
 // opencode-backed openllms/* jobs and audit helpers (WP-2538).
 const FeatureOpenLLMs = "openllms"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
+// FeatureUnreported: the runner's wp honours AgentJob.Unreported by setting
+// WAYPOINT_RUNNER_UNREPORTED so the job's CLI hooks do not report its session
+// (and its last message, which may carry server-wide telemetry) to the project.
+const FeatureUnreported = "unreported"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -964,6 +969,33 @@ type jobNeeds struct {
 	patch                 bool
 }
 
+// runnerHasFeatures reports whether r.Features satisfies a comma-separated
+// feature requirement string from jobNeeds.feature / jobFeatureCol.
+func runnerHasFeatures(have []string, need string) bool {
+	for f := range strings.SplitSeq(need, ",") {
+		if f != "" && !slices.Contains(have, f) {
+			return false
+		}
+	}
+	return true
+}
+
+func addJobFeature(dst *string, feat string) {
+	if feat == "" {
+		return
+	}
+	if *dst == "" {
+		*dst = feat
+		return
+	}
+	for f := range strings.SplitSeq(*dst, ",") {
+		if f == feat {
+			return
+		}
+	}
+	*dst += "," + feat
+}
+
 // runnerCanTake: labels match, the directory is allowed, the CLI is there
 // (and not known to be signed out).
 func runnerCanTake(r *Runner, n jobNeeds) bool {
@@ -975,7 +1007,7 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 		if n.feature != "" {
 			req = n.feature
 		}
-		if !slices.Contains(r.Features, req) {
+		if !runnerHasFeatures(r.Features, req) {
 			return false
 		}
 	}
@@ -991,7 +1023,7 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	if n.kind == JobSandboxDrill && !slices.Contains(r.Features, FeatureSandboxDrill) {
 		return false
 	}
-	if n.feature != "" && !slices.Contains(r.Features, n.feature) {
+	if n.feature != "" && !runnerHasFeatures(r.Features, n.feature) {
 		return false
 	}
 	if n.label != "" && !slices.Contains(r.Labels, n.label) {
@@ -1037,23 +1069,26 @@ var claimOrder = []string{
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037) or OpenLLMs capability-bar routing on opencode
-// (WP-2538).
-const jobFeatureCol = `CASE ` +
-	`WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ` +
-	`WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
+// session's kickoff (WP-1037), OpenLLMs capability-bar routing on opencode
+// (WP-2538), and/or an unreported agent/review/audit job. Multiple features
+// are comma-separated and checked by runnerHasFeatures.
+const jobFeatureCol = `trim(` +
+	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`AND (coalesce(json_extract(input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(input, '$.gateway_exclude')), 0) > 0) ` +
-	`THEN '` + FeatureOpenLLMs + `' ` +
-	`ELSE '' END`
+	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
+	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
+	`',')`
 
 // jobFeatureColJ is jobFeatureCol for queries that name the job j (jobCols),
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
-const jobFeatureColJ = `CASE ` +
-	`WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ` +
-	`WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
+const jobFeatureColJ = `trim(` +
+	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`AND (coalesce(json_extract(j.input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(j.input, '$.gateway_exclude')), 0) > 0) ` +
-	`THEN '` + FeatureOpenLLMs + `' ` +
-	`ELSE '' END`
+	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(j.input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
+	`',')`
 
 func isBabysitPushJob(source, kind string) bool {
 	return (source == babysitSource || source == babysitHeldSource) && kind != JobAudit
@@ -1403,7 +1438,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
 				if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
-					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout); err != nil {
+					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, jobTokenReadOnly(c.Kind, c.Input), jobTokenUnreported(c.Kind, c.Input)); err != nil {
 						return err
 					}
 					if signer != nil && project.Valid {

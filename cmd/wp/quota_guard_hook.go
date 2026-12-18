@@ -614,6 +614,9 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 // keeps the pause and the guard the server answers with; false when the
 // server doesn't take pulses (the caller pulls the pause instead).
 func (c *cli) pulse() bool {
+	if os.Getenv(runnerUnreportedEnv) != "" {
+		return false
+	}
 	trips, putBack := c.takeGuardTrips()
 	startedAt := bundleNow()
 	sessions := c.guardSessions(time.Now())
