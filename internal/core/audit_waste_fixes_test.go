@@ -12,8 +12,8 @@ import (
 
 // TestHandedOverBranchAuditRecognizedByHeadAuditedAndAuditedBefore verifies
 // WP-2570 / WP-ADR178 fix #1: handed-over pre-PR branch audits (target='branch',
-// purpose='', pr_id set) are recognized by headAudited and auditedBefore via
-// coalesce(nullif(to_sha, ''), ref) and, while in-flight with empty to_sha, via
+// purpose=”, pr_id set) are recognized by headAudited and auditedBefore via
+// coalesce(nullif(to_sha, ”), ref) and, while in-flight with empty to_sha, via
 // their round's before_pr.head_sha (or matching branch name).
 func TestHandedOverBranchAuditRecognizedByHeadAuditedAndAuditedBefore(t *testing.T) {
 	t.Run("finished handed-over branch audit satisfies headAudited on same head and feeds auditedBefore on later head", func(t *testing.T) {
