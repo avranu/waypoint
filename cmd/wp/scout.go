@@ -796,6 +796,9 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	if err != nil {
 		return scout.WorkerResponse{NotStarted: true}, err
 	}
+	if drv.close != nil {
+		defer drv.close()
+	}
 
 	drvEnv := map[string]string{}
 	maps.Copy(drvEnv, drv.env)

@@ -352,19 +352,26 @@ type AgentJob struct {
 	HelpersOmitted string `json:"helpers_omitted,omitempty"`
 }
 
-// AuditHelpers are the Haiku checks around an audit's model: Panel, checks
+// AuditHelpers are the checks around an audit's model: Panel, checks
 // run before it, whose leads (pruned) are added to its prompt, with
 // Context (the task, the person's words, the goals) in theirs; and Verify,
 // a check of each of its findings against the code after it. Model is the
-// helpers' model on CLI (claude/haiku).
+// helpers' primary model on CLI (claude/haiku, or opencode/openllms/* when
+// Claude is exhausted/unavailable). FallbackCLI/FallbackModel/Weakest allow
+// runners to fail over mid-run to OpenLLMs capability-bar routing when local
+// Claude Code is unavailable or hits a usage limit (WP-2538).
 type AuditHelpers struct {
-	Panel       []PanelCheck `json:"panel,omitempty"`
-	Context     string       `json:"context,omitempty"`
-	Verify      bool         `json:"verify,omitempty"`
-	CLI         string       `json:"cli"`
-	Model       string       `json:"model"`
-	MaxFindings int          `json:"max_findings,omitempty"`
-	DiffType    string       `json:"diff_type,omitempty"`
+	Panel         []PanelCheck `json:"panel,omitempty"`
+	Context       string       `json:"context,omitempty"`
+	Verify        bool         `json:"verify,omitempty"`
+	CLI           string       `json:"cli"`
+	Model         string       `json:"model"`
+	FallbackCLI   string       `json:"fallback_cli,omitempty"`
+	FallbackModel string       `json:"fallback_model,omitempty"`
+	Weakest       string       `json:"weakest,omitempty"`
+	JudgeWeakest  string       `json:"judge_weakest,omitempty"`
+	MaxFindings   int          `json:"max_findings,omitempty"`
+	DiffType      string       `json:"diff_type,omitempty"`
 	// Prior are done, unanswered panel runs of the round's reviewer audits, from an attempt
 	// that failed, with the range each read (Row: its record). The runner
 	// takes a run whose range is its own as it is and runs the other
