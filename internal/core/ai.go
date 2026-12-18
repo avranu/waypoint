@@ -32,6 +32,9 @@ type AITask struct {
 	Model       string `json:"model"`
 	// Fallbacks are tried in order when the model fails (WP-D14).
 	Fallbacks []ChainModel `json:"fallbacks"`
+	// skipDefault keeps EnsureDefaultAI from assigning the built-in opencode
+	// model to tasks that require dedicated review/gateway routing.
+	skipDefault bool
 }
 
 // aiTasks lists what AI can do in Waypoint, in display order.
@@ -42,13 +45,14 @@ var aiTasks = []AITask{
 	{Task: "task_safety", Label: "Screen agent-written tasks", Description: "Before an agent takes a task that holds text another agent wrote and no person has reviewed, names anything that text would have it do beyond in-repo work (installing software, other machines, secrets, production, the web); any flag holds the task for a person. Without a model, fixed rules alone decide (WP-ADR10). With an LLM gateway that has a decision model (Jev), it first clears the tasks it is sure are plain, and only the rest reach this model (WP-298). The same model reads agents' pull requests and each week's work against the project's approved goals; a flag holds the merge for a person (WP-559)."},
 	{Task: "story", Label: "Write plan stories", Description: "Reads a long plan an agent wrote, with the person's prompt that asked for it and its tasks, and writes a short user story (who, what, why and a few outcomes, no implementation) that the plan's page shows first. Approving the plan keeps only the story as the person's intent; a person edits it like any text. Without a model of its own it uses the Automations model (WP-190)."},
 	{Task: "breakdown", Label: "Suggest sub-tasks", Description: "Proposes a short list of sub-tasks for a bigger issue."},
-	{Task: "review", Label: "Review pull requests", Description: "Reviews pull requests on attached repos, for automations with the review action."},
-	{Task: "verify_review", Label: "Verify review findings", Description: "Checks each finding a review is about to post against the code at the pull request's head, and keeps, corrects or drops it. Without a model, findings are posted unchecked."},
+	{Task: "review", Label: "Review pull requests", Description: "Reviews pull requests on attached repos, for automations with the review action.", skipDefault: true},
+	{Task: "verify_review", Label: "Verify review findings", Description: "Checks each finding a review is about to post against the code at the pull request's head, and keeps, corrects or drops it. Without a model, findings are posted unchecked.", skipDefault: true},
 	{Task: "automation", Label: "Automations", Description: "Answers the Ask a model step of an automation when the step names no model: digests, triage, summaries."},
 	{Task: "pr_body", Label: "Word PR descriptions", Description: "Rewords the Summary of the pull request description wp ship renders, from the task, the author's -m and the commit messages, never the diff; a check lists any name, number, path or link it adds, and such an answer is never published. Descriptions default to template (no model asked); set shadow to keep a model's version for comparing, or model to publish it (wp pr bodies). Without a model of its own it uses the Automations model (WP-55)."},
 	{Task: "work_log", Label: "Count review findings", Description: "Reads the report an agent wrote after autopilot's adversarial review of its task and lists the issues it found, fixed and rejected, for the task's work log. A report that says it found nothing needs no model. Without a model of its own it uses the Automations model; with none, reports stay uncounted (WP-285)."},
 	{Task: "goals", Label: "Suggest goals", Description: "Reads the tasks people wrote in a project that no goal covers yet and proposes goals in plain words, each linked to the tasks it came from, and better words for goals that say how instead of what for; a person approves or dismisses each in one click. It runs in the weekly goals check and from Suggest goals on a project's Goals tab. It is also one of the scorers that judge, in the background, which goals restate their parent or overlap another goal, and which parent goals a task's text already conveys (WP-1035), so the Goals view can suggest clearer wording and agents are shown parents that add something: it grades one pair of texts at a time, and writes a few test cases from each goal's title; it never writes goal wording. With an LLM gateway that has routes, those calls go to the gateway's extract/judge purpose instead, and Waypoint reports how each grade fared. Without a model of its own it uses the Automations model (WP-ADR50)."},
 	{Task: "alignment", Label: "Behavioral alignment", Description: "Screens coding-agent turns for behavioral alignment gaps (stale verification claims, dropped checklist items, rule waivers, fabricated citations, delegation weakening) and adjudicates escalations against task and ADR grounding. Free-only by default; without a model of its own it falls back to free Automations models or the gateway free route (WP-2277)."},
+	{Task: "request_review", Label: "Review human requests", Description: "Runs an asynchronous adversarial review on pending human requests via free or low-cost OpenLLMs models (preferring a different model family than the filing agent) to assess root-cause fit, environment calibration, target scope, risks, and better alternatives. Never blocks filing or human action; without a model of its own it falls back to the OpenLLMs gateway review/free route (WP-2499).", skipDefault: true},
 }
 
 func aiTaskByName(name string) (AITask, bool) {
@@ -366,7 +370,7 @@ func (s *Service) EnsureDefaultAI(ctx context.Context, baseURL, password, model 
 		return err
 	}
 	for _, t := range aiTasks {
-		if t.Task == "review" || t.Task == "verify_review" {
+		if t.skipDefault {
 			continue
 		}
 		if err := s.SetAITask(ctx, SystemActor(), t.Task, p.ID, model, nil); err != nil {
