@@ -24,6 +24,7 @@ type fileDiff struct {
 	isDelete      bool
 	isRename      bool
 	modeChange    bool
+	diffCut       bool
 }
 
 var hunkRE = lazyre.New(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
@@ -354,6 +355,7 @@ func chunkDiff(files []fileDiff) (chunks []reviewChunk, dropped []string) {
 		}
 		if len(ann) > reviewMaxChunk {
 			ann = ann[:reviewMaxChunk] + "\n… (the rest of this file's diff was cut)\n"
+			f.diffCut = true
 			cur.cut = true
 		}
 		cur.files = append(cur.files, f)
