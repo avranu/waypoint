@@ -376,3 +376,147 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
 		t.Errorf("opencode normal read missing OPENCODE_CONFIG_CONTENT: %v", ocRead.env)
 	}
 }
+
+// WP-2487: headless Claude runner coding jobs (edit / edit_run, including
+// babysit and assessor rounds) raise autoCompactWindow to 500k via a single
+// --settings JSON so they don't inherit a user's personal 200k cap and
+// prematurely compact 1h-cached sessions at ~130k-166k, while Haiku 5.5 (both
+// direct Haiku jobs and Haiku subagents via modelSettings) stays capped at
+// 100k (~80k effective) below its 100k 5x pricing cliff, and legacy 3.x/4.x
+// models are not raised past 200k.
+func TestClaudeDriverAutoCompactWindowSettings(t *testing.T) {
+	work := t.TempDir()
+
+	extractSettings := func(t *testing.T, args []string) map[string]any {
+		t.Helper()
+		var raw string
+		count := 0
+		for i := 0; i < len(args); i++ {
+			if args[i] == "--settings" {
+				count++
+				if i+1 < len(args) {
+					raw = args[i+1]
+				}
+			} else if strings.HasPrefix(args[i], "--settings=") {
+				count++
+				raw = strings.TrimPrefix(args[i], "--settings=")
+			}
+		}
+		if count != 1 {
+			t.Fatalf("expected exactly 1 --settings flag, got %d in %v", count, args)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("invalid --settings JSON %q: %v", raw, err)
+		}
+		return cfg
+	}
+
+	var wantDeny struct {
+		Permissions struct {
+			Deny []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(unattendedSettings), &wantDeny); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		job       agentJob
+		wantTop   int // 0 means omitted
+		wantShort bool
+	}{
+		{"edit_run sonnet", agentJob{CLI: "claude", Model: "sonnet", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit_run sonnet-5-5", agentJob{CLI: "claude", Model: "claude-sonnet-5-5", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit_run opus-5-5", agentJob{CLI: "claude", Model: "claude-opus-5-5", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit_run opus[1m]", agentJob{CLI: "claude", Model: "opus[1m]", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit_run fable-5-2", agentJob{CLI: "claude", Model: "claude-fable-5-2", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit_run default model", agentJob{CLI: "claude", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit sonnet", agentJob{CLI: "claude", Model: "sonnet", Permission: "edit"}, claudeCodingCompactWindow, false},
+		{"edit_run haiku alias", agentJob{CLI: "claude", Model: "haiku", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
+		{"edit_run haiku-5-5", agentJob{CLI: "claude", Model: "claude-haiku-5-5", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
+		{"edit_run haiku dated", agentJob{CLI: "claude", Model: "claude-haiku-5-5-20261001", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
+		{"edit_run haiku uppercase padded", agentJob{CLI: "claude", Model: " Claude-Haiku-5-5 ", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
+		{"read haiku", agentJob{CLI: "claude", Model: "haiku", ReadOnly: true, Permission: "read"}, claudeHaikuCompactWindow, true},
+		{"read sonnet", agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true, Permission: "read"}, 0, true},
+		{"read-only flag only sonnet", agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true}, 0, true},
+		{"edit_run legacy bare sonnet-4", agentJob{CLI: "claude", Model: "claude-sonnet-4", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy sonnet-4-5", agentJob{CLI: "claude", Model: "claude-sonnet-4-5", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy opus-4-6[1m]", agentJob{CLI: "claude", Model: "claude-opus-4-6[1m]", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy uppercase padded", agentJob{CLI: "claude", Model: " CLAUDE-OPUS-4-6[1M] ", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy claude-3-7", agentJob{CLI: "claude", Model: "claude-3-7-sonnet-20250219", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy vertex sonnet-4", agentJob{CLI: "claude", Model: "claude-sonnet-4@20250514", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy bedrock sonnet-4-5", agentJob{CLI: "claude", Model: "anthropic.claude-sonnet-4-5-20250929-v1:0", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy bedrock region sonnet-4", agentJob{CLI: "claude", Model: "us.anthropic.claude-sonnet-4-20250514-v1:0", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy openrouter opus-4-1", agentJob{CLI: "claude", Model: "openrouter/anthropic/claude-opus-4-1", Permission: "edit_run"}, 0, false},
+		{"edit_run bedrock sonnet-5-5", agentJob{CLI: "claude", Model: "us.anthropic.claude-sonnet-5-5-v1:0", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+		{"edit_run vertex sonnet-5-5", agentJob{CLI: "claude", Model: "claude-sonnet-5-5@20261001", Permission: "edit_run"}, claudeCodingCompactWindow, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drv, err := claudeDriver(tc.job, "do work", work)
+			if err != nil {
+				t.Fatalf("claudeDriver: %v", err)
+			}
+			// Never pass --autocompact, which would override per-model Haiku
+			// settings for subagents and fail on older Claude CLIs.
+			for _, a := range drv.args {
+				if a == "--autocompact" || strings.HasPrefix(a, "--autocompact=") {
+					t.Errorf("unexpected --autocompact flag in %v", drv.args)
+				}
+			}
+			// Cache TTL contract preserved: read uses 5m, edit/edit_run keeps default (1h).
+			gotTTL := drv.env[claudePromptCacheTTLEnv]
+			if tc.wantShort && gotTTL != claudeShortCacheTTL {
+				t.Errorf("%s = %q, want %q", claudePromptCacheTTLEnv, gotTTL, claudeShortCacheTTL)
+			}
+			if !tc.wantShort && gotTTL != "" {
+				t.Errorf("%s = %q, want unset (keep 1h default)", claudePromptCacheTTLEnv, gotTTL)
+			}
+
+			cfg := extractSettings(t, drv.args)
+
+			// Preserve all unattendedSettings tool deny rules.
+			perms, _ := cfg["permissions"].(map[string]any)
+			rawDeny, _ := perms["deny"].([]any)
+			var gotDeny []string
+			for _, v := range rawDeny {
+				if s, ok := v.(string); ok {
+					gotDeny = append(gotDeny, s)
+				}
+			}
+			if !slices.Equal(gotDeny, wantDeny.Permissions.Deny) {
+				t.Errorf("permissions.deny = %v, want %v", gotDeny, wantDeny.Permissions.Deny)
+			}
+
+			// Always cap claude-haiku-5-5 at 100k in modelSettings so Haiku
+			// subagents spawned inside Sonnet/Opus/Fable runs stay below 100k.
+			ms, _ := cfg["modelSettings"].(map[string]any)
+			haikuCfg, _ := ms["claude-haiku-5-5"].(map[string]any)
+			if got, ok := haikuCfg["autoCompactWindow"].(float64); !ok || int(got) != claudeHaikuCompactWindow {
+				t.Errorf("modelSettings.claude-haiku-5-5.autoCompactWindow = %v, want %d", haikuCfg["autoCompactWindow"], claudeHaikuCompactWindow)
+			}
+
+			// Verify top-level autoCompactWindow.
+			rawTop, hasTop := cfg["autoCompactWindow"]
+			if tc.wantTop == 0 {
+				if hasTop {
+					t.Errorf("autoCompactWindow = %v, want omitted", rawTop)
+				}
+			} else {
+				if got, ok := rawTop.(float64); !ok || int(got) != tc.wantTop {
+					t.Errorf("autoCompactWindow = %v, want %d", rawTop, tc.wantTop)
+				}
+			}
+		})
+	}
+
+	// Interactive/autopilot launch args must keep the unmodified unattendedSettings
+	// without injecting runner autoCompactWindow overrides.
+	interactiveArgs := withUnattendedSettings([]string{"--bg"})
+	if got := strings.Join(interactiveArgs, " "); got != "--bg --settings "+unattendedSettings || strings.Contains(got, "autoCompactWindow") {
+		t.Errorf("withUnattendedSettings = %q, want unmodified unattendedSettings", got)
+	}
+}

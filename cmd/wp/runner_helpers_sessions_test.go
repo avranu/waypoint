@@ -26,7 +26,7 @@ sid="sess-$$-$(date +%s%N)"
 printf '{"type":"assistant","message":{"id":"m1","model":"claude-haiku-5-5","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":3,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"timestamp":"%s","cwd":"%s","sessionId":"%s"}\n' "$now" "$(pwd)" "$sid" > "$proj/$sid.jsonl"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
 case "$*" in
-  *haiku*)
+  *"--model haiku"*)
     if mkdir "$proj/.fail-once" 2>/dev/null; then
       printf '%s' "$sid" > "$proj/.failed-sid"
       # First helper fails before emitting a result event; init already carried session_id.
@@ -386,6 +386,7 @@ func TestResumedGatewayAuditPreservesHelperSessionIDs(t *testing.T) {
 		hx := &helperEnv{h: &auditHelpers{CLI: "claude"}}
 		hx.noteSession("hs-2")
 		hx.noteSession("hs-1")
+		hx.restoreLimit(true, "You've hit your weekly limit")
 		// Job 7: the id fakeRelay serves the gateway task's polls for.
 		aj := &activeJob{id: 7, lane: laneGateway}
 		runS := keepRun(10 * time.Minute)
@@ -440,6 +441,9 @@ func TestResumedGatewayAuditPreservesHelperSessionIDs(t *testing.T) {
 		}
 		if !slices.Equal(loaded[0].HelperSessionIDs, []string{"hs-1", "hs-2"}) {
 			t.Fatalf("round-tripped HelperSessionIDs = %v, want [hs-1 hs-2]", loaded[0].HelperSessionIDs)
+		}
+		if !loaded[0].HelperLimitHit || loaded[0].HelperLimitMsg != "You've hit your weekly limit" {
+			t.Fatalf("round-tripped HelperLimitHit=%v HelperLimitMsg=%q, want true and weekly limit message", loaded[0].HelperLimitHit, loaded[0].HelperLimitMsg)
 		}
 	})
 }

@@ -48,6 +48,7 @@ type agentJob struct {
 	ReadOnly        bool   `json:"read_only"`
 	NoTools         bool   `json:"no_tools,omitempty"` // 1-shot read-only job with no tools or prompt caching (WP-2488)
 	Permission      string `json:"permission"`         // read, edit (the default), edit_run
+	Unreported      bool   `json:"unreported"`         // its session isn't reported (runnerUnreportedEnv)
 	JSONSchema      string `json:"json_schema"`
 	CommitMessage   string `json:"commit_message"`
 	// ProtectPaths are globs of files the commits may not touch.

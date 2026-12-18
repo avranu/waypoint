@@ -9,10 +9,11 @@ import (
 	"io"
 	"net/url"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // MaxLine is the longest line read; a longer one is counted as "(too long)".
@@ -547,7 +548,7 @@ func valOr(p *int64) int64 {
 // testPathRE: a test file by name (foo_test.go, foo_spec.rb, test_foo.py,
 // foo.test.ts, FooTest.java, FooTests.cs) or by a test directory. A heuristic:
 // a path it misses is recorded as not a test, one it matches wrongly as a test.
-var testPathRE = regexp.MustCompile(`(_(test|spec)\.[A-Za-z0-9]+$|(^|/)test_[^/]*\.py$|\.(test|spec)\.[A-Za-z0-9]+$|Tests?\.(java|kt|cs|scala|swift)$|(^|/)(tests?|__tests__|e2e|spec)/)`)
+var testPathRE = lazyre.New(`(_(test|spec)\.[A-Za-z0-9]+$|(^|/)test_[^/]*\.py$|\.(test|spec)\.[A-Za-z0-9]+$|Tests?\.(java|kt|cs|scala|swift)$|(^|/)(tests?|__tests__|e2e|spec)/)`)
 
 func isTestPath(p string) bool { return testPathRE.MatchString(p) }
 
@@ -730,7 +731,7 @@ func LooksRefused(text string) bool {
 		strings.HasPrefix(text, "The user doesn't want to proceed") || strings.HasPrefix(text, "Permission to use ")
 }
 
-var exitCodeRE = regexp.MustCompile(`^Exit code (\d+)`)
+var exitCodeRE = lazyre.New(`^Exit code (\d+)`)
 
 func (p *parser) user(r *rec, ts *int64, thread string, main bool) {
 	if r.PermissionMode != "" && main {

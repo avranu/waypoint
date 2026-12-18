@@ -624,3 +624,147 @@ func TestTidyActiveStageMatches(t *testing.T) {
 		t.Error("expected no matcher with no active stage")
 	}
 }
+
+// WP-2521: `wp stage status` prints exact actionable recovery guidance for every
+// stage state (reproducing R-672 and R-675) and never emits generic empty asks.
+func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
+	cases := []struct {
+		name      string
+		stages    []map[string]any
+		wantSub   []string
+		forbidSub []string
+	}{
+		{
+			name: "blind_sanitized_plan_working_suggests_plan_done_not_ship",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
+				"state": "working", "blind": true, "non_diff_review": true, "review_enabled": false,
+			}},
+			wantSub:   []string{"Plan", "[working]", "Next:", "wp stage done WP-2521 --plan"},
+			forbidSub: []string{"wp ship"},
+		},
+		{
+			name: "blind_plan_failed_shows_concrete_escalation_guidance",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
+				"state": "failed", "blind": true,
+			}},
+			wantSub:   []string{"Plan", "[failed]", "Next:", "wp request ask", "concrete options"},
+			forbidSub: []string{"Unblock the stage", "Verify & Ship"},
+		},
+		{
+			name: "non_blind_plan_failed_shows_abort_and_restart",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
+				"state": "failed", "blind": false, "last_summary": "failed after 3/3 rounds",
+			}},
+			wantSub: []string{"Plan", "[failed]", "wp stage abort WP-2521", "wp stage start WP-2521"},
+		},
+		{
+			name: "fallback_with_ship_working_requires_ship_review",
+			stages: []map[string]any{
+				{"stage_index": 0, "stage_id": "plan", "stage_name": "Plan", "state": "fallback", "blind": false},
+				{"stage_index": 1, "stage_id": "ship", "stage_name": "Verify & Ship", "state": "working", "blind": false},
+			},
+			wantSub: []string{"Verify & Ship", "[working]", "wp ship --review WP-2521"},
+		},
+		{
+			name: "skipped_terminal_without_failure_directs_to_ship",
+			stages: []map[string]any{
+				{"stage_index": 0, "stage_id": "plan", "stage_name": "Plan", "state": "done", "blind": false},
+				{"stage_index": 1, "stage_id": "ship", "stage_name": "Verify & Ship", "state": "skipped", "blind": false},
+			},
+			wantSub: []string{"Verify & Ship", "[skipped]", "Next:", "wp ship WP-2521"},
+		},
+		{
+			name: "blind_reviewing_instructs_wait",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
+				"state": "reviewing", "blind": true,
+			}},
+			wantSub:   []string{"Plan", "[reviewing]", "end your turn and wait"},
+			forbidSub: []string{"arbiter", "settle"},
+		},
+		{
+			name: "blind_custom_final_stage_action_hint_ship",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "verify_ship", "stage_name": "Verify & Ship",
+				"state": "working", "blind": true, "action_hint": "ship",
+			}},
+			wantSub:   []string{"Verify & Ship", "[working]", "wp ship WP-2521"},
+			forbidSub: []string{"wp stage done"},
+		},
+		{
+			name: "blind_reviewed_ship_stage_action_hint_stage_done",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "ship", "stage_name": "Ship",
+				"state": "working", "blind": true, "action_hint": "stage_done",
+			}},
+			wantSub:   []string{"Ship", "[working]", "wp stage done WP-2521"},
+			forbidSub: []string{"wp ship"},
+		},
+		{
+			name: "blind_fallback_ship_action_hint_ship_review",
+			stages: []map[string]any{{
+				"stage_index": 0, "stage_id": "ship", "stage_name": "Verify & Ship",
+				"state": "working", "blind": true, "action_hint": "ship_review",
+			}},
+			wantSub: []string{"Verify & Ship", "[working]", "wp ship --review WP-2521"},
+		},
+		{
+			name: "post_ship_fallback_reports_complete",
+			stages: []map[string]any{
+				{"stage_index": 0, "stage_id": "plan", "stage_name": "Plan", "state": "fallback", "blind": false},
+				{"stage_index": 1, "stage_id": "ship", "stage_name": "Verify & Ship", "state": "done", "blind": false},
+			},
+			wantSub:   []string{"Verify & Ship", "[done]", "all structured stages are complete"},
+			forbidSub: []string{"wp ship --review"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"stages": tc.stages})
+			}))
+			defer srv.Close()
+
+			var out, errb bytes.Buffer
+			c := &cli{out: &out, err: &errb, cfg: Config{Server: srv.URL, Token: "tok"}}
+			if err := cmdStageStatus(c, []string{"WP-2521"}); err != nil {
+				t.Fatalf("cmdStageStatus: %v", err)
+			}
+			got := out.String()
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(got, sub) {
+					t.Errorf("expected %q in output:\n%s", sub, got)
+				}
+			}
+			for _, bad := range tc.forbidSub {
+				if strings.Contains(got, bad) {
+					t.Errorf("did not expect %q in output:\n%s", bad, got)
+				}
+			}
+		})
+	}
+}
+
+// WP-2521: `wp stage done` surfaces server stage-gate recovery guidance verbatim
+// and appends actionable recovery advice when git push fails.
+func TestStageDoneErrorRecoveryGuidanceWP2521(t *testing.T) {
+	const serverRefusal = `issue WP-2521 has no active deliverable stage remaining; complete verification and ship via ` + "`wp ship --review WP-2521 -m \"what you did\" --summary \"your reply\"`"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": serverRefusal})
+	}))
+	defer srv.Close()
+
+	var out, errb bytes.Buffer
+	c := &cli{out: &out, err: &errb, cfg: Config{Server: srv.URL, Token: "tok"}}
+	err := cmdStageDone(c, []string{"WP-2521", "-m", "done", "--no-push", "--no-code-change"})
+	if err == nil || !strings.Contains(err.Error(), "wp ship --review WP-2521") {
+		t.Fatalf("expected server recovery guidance in cmdStageDone error, got %v", err)
+	}
+}

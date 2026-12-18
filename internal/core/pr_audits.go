@@ -577,6 +577,27 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	}
 	authorFam := modelFamilyOf(s.prAuthorModel(ctx, pr))
 	now := s.now()
+	var claudeHeld bool
+	if owner != 0 {
+		var projID, prID int64
+		if pr != nil {
+			prID = pr.ID
+			if pid, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
+				projID = pid
+			}
+		}
+		// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+		if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, owner, projID); qerr != nil {
+			if readFault(qerr) {
+				s.log.WarnContext(ctx, "read Claude quota for first-head PR audit planning", "pr", prID, "owner", owner, "err", qerr)
+			}
+		} else if hold != nil {
+			claudeHeld = true
+		}
+	}
+	modelHeld := func(m AgentModel) bool {
+		return claudeHeld && strings.EqualFold(m.CLI, "claude")
+	}
 
 	probeOnline := func(m AgentModel) bool {
 		raw, _ := json.Marshal(AgentJob{
@@ -643,7 +664,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if m.CLI == skipCLI {
 				continue
 			}
-			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && cliFirst(m) {
+			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && !modelHeld(m) && cliFirst(m) {
 				return true
 			}
 		}
@@ -661,7 +682,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			break
 		}
 		if i < len(baseChain)-1 {
-			if s.auditSpent.active(now, owner, m.CLI, m.Model) && hasOtherRunnable(m.CLI) {
+			if (s.auditSpent.active(now, owner, m.CLI, m.Model) || modelHeld(m)) && hasOtherRunnable(m.CLI) {
 				continue
 			}
 			if !cliFirst(m) {
@@ -717,7 +738,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(fChain[0].Model, fam) {
 					continue
 				}
-			} else if s.auditRunnersWhy(ctx, owner, fChain) != "" {
+			} else if s.auditRunnersWhy(ctx, owner, fChain) != "" || !slices.ContainsFunc(fChain, func(m AgentModel) bool { return !modelHeld(m) }) {
 				continue
 			}
 			p := councilFamPlan{fam: fam, chain: fChain, usesGW: usesGW}
@@ -765,7 +786,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(m.Model, "") {
 					continue
 				}
-			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliRegistered(m) {
+			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || modelHeld(m) || !cliRegistered(m) {
 				continue
 			}
 			online := probeOnline(m)

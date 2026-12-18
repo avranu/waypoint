@@ -2866,14 +2866,18 @@ func doctorBottleneck(d *CIDoctor) {
 	}
 	if queued != nil {
 		f, q := queued.Front, queued.Front.Queued
-		sum := fmt.Sprintf("The runner: %s's front #%d has had a round queued since %s UTC (%s)", queued.Repo, f.Number, q.Since.UTC().Format("15:04"), dur(q.For))
+		kind, head := "runner", "The runner"
+		if strings.HasPrefix(q.Why, jobQuotaWaitPrefix) {
+			kind, head = "quota", "Claude quota"
+		}
+		sum := fmt.Sprintf("%s: %s's front #%d has had a round queued since %s UTC (%s)", head, queued.Repo, f.Number, q.Since.UTC().Format("15:04"), dur(q.For))
 		switch {
 		case q.Why != "":
 			sum += ": " + strings.TrimSuffix(q.Why, ".")
 		case q.Ahead >= 0:
 			sum += fmt.Sprintf(", %d job%s ahead", q.Ahead, plural(q.Ahead))
 		}
-		bn := CIBottleneck{Kind: "runner", Repo: queued.Repo, Base: queued.Base, Summary: sum}
+		bn := CIBottleneck{Kind: kind, Repo: queued.Repo, Base: queued.Base, Summary: sum}
 		verb := "wait"
 		if queued.Moving-1 == 1 {
 			verb = "waits"

@@ -20,7 +20,7 @@ import (
 // `--setting-sources user` so OAuth/subscription sign-ins, user auth/env
 // settings, and Waypoint's safety hooks continue to work.
 func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
-	// claudeRunnerSettings must be valid JSON, disable auto-memory, and match
+	// claudeRunnerBaseSettings must be valid JSON, disable auto-memory, and match
 	// unattendedSettings's deny rules exactly without altering unattendedSettings
 	// for interactive autopilot / --bg sessions.
 	var runnerCfg, unattendedCfg struct {
@@ -29,20 +29,20 @@ func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
 			Deny []string `json:"deny"`
 		} `json:"permissions"`
 	}
-	if err := json.Unmarshal([]byte(claudeRunnerSettings), &runnerCfg); err != nil {
-		t.Fatalf("claudeRunnerSettings invalid JSON: %v", err)
+	if err := json.Unmarshal([]byte(claudeRunnerBaseSettings), &runnerCfg); err != nil {
+		t.Fatalf("claudeRunnerBaseSettings invalid JSON: %v", err)
 	}
 	if err := json.Unmarshal([]byte(unattendedSettings), &unattendedCfg); err != nil {
 		t.Fatalf("unattendedSettings invalid JSON: %v", err)
 	}
 	if runnerCfg.AutoMemoryEnabled == nil || *runnerCfg.AutoMemoryEnabled {
-		t.Errorf("claudeRunnerSettings autoMemoryEnabled = %v, want false", runnerCfg.AutoMemoryEnabled)
+		t.Errorf("claudeRunnerBaseSettings autoMemoryEnabled = %v, want false", runnerCfg.AutoMemoryEnabled)
 	}
 	if unattendedCfg.AutoMemoryEnabled != nil {
 		t.Errorf("unattendedSettings unexpectedly sets autoMemoryEnabled = %v", *unattendedCfg.AutoMemoryEnabled)
 	}
 	if !slices.Equal(runnerCfg.Permissions.Deny, unattendedCfg.Permissions.Deny) {
-		t.Errorf("claudeRunnerSettings deny = %v, want %v", runnerCfg.Permissions.Deny, unattendedCfg.Permissions.Deny)
+		t.Errorf("claudeRunnerBaseSettings deny = %v, want %v", runnerCfg.Permissions.Deny, unattendedCfg.Permissions.Deny)
 	}
 
 	work := t.TempDir()
@@ -91,8 +91,26 @@ func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
 			if !slices.Contains(drv.args, "--disable-slash-commands") {
 				t.Errorf("args missing --disable-slash-commands: %v", drv.args)
 			}
-			if i := slices.Index(drv.args, "--settings"); i < 0 || i+1 >= len(drv.args) || drv.args[i+1] != claudeRunnerSettings {
-				t.Errorf("args missing --settings claudeRunnerSettings: %v", drv.args)
+			wantSettings := claudeRunnerSettings(tc.job)
+			if i := slices.Index(drv.args, "--settings"); i < 0 || i+1 >= len(drv.args) || drv.args[i+1] != wantSettings {
+				t.Errorf("args missing --settings claudeRunnerSettings(job): %v", drv.args)
+			} else {
+				var jobCfg struct {
+					AutoMemoryEnabled *bool `json:"autoMemoryEnabled"`
+					Permissions       struct {
+						Deny []string `json:"deny"`
+					} `json:"permissions"`
+				}
+				if err := json.Unmarshal([]byte(drv.args[i+1]), &jobCfg); err != nil {
+					t.Errorf("claudeRunnerSettings(job) invalid JSON: %v", err)
+				} else {
+					if jobCfg.AutoMemoryEnabled == nil || *jobCfg.AutoMemoryEnabled {
+						t.Errorf("claudeRunnerSettings(job) autoMemoryEnabled = %v, want false", jobCfg.AutoMemoryEnabled)
+					}
+					if !slices.Equal(jobCfg.Permissions.Deny, unattendedCfg.Permissions.Deny) {
+						t.Errorf("claudeRunnerSettings(job) deny = %v, want %v", jobCfg.Permissions.Deny, unattendedCfg.Permissions.Deny)
+					}
+				}
 			}
 			if i := slices.Index(drv.args, "--tools"); i < 0 || i+1 >= len(drv.args) || drv.args[i+1] != tc.wantTools {
 				t.Errorf("--tools = %v, want %q", drv.args, tc.wantTools)
