@@ -55,6 +55,8 @@ type gatewayCheckpoint struct {
 	LogOffset        int64           `json:"log_offset"`
 	HelperRuns       []helperRun     `json:"helper_runs,omitempty"`
 	HelperSessionIDs []string        `json:"helper_session_ids,omitempty"`
+	HelperLimitHit   bool            `json:"helper_limit_hit,omitempty"`
+	HelperLimitMsg   string          `json:"helper_limit_msg,omitempty"`
 	PanelLeads       []panelLead     `json:"panel_leads,omitempty"`
 	SavedAt          time.Time       `json:"saved_at"`
 }
@@ -500,6 +502,7 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 		hx = p.newHelpers(run, in.Helpers, work)
 		hx.restorePanel(cp.HelperRuns, cp.PanelLeads)
 		hx.restoreSessions(cp.HelperSessionIDs)
+		hx.restoreLimit(cp.HelperLimitHit, cp.HelperLimitMsg)
 		defer func() {
 			if !handedOff {
 				o = hx.attach(o)

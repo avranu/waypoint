@@ -154,9 +154,12 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		var runs []helperRun
 		var leads []panelLead
 		var helperSessionIDs []string
+		var helperLimitHit bool
+		var helperLimitMsg string
 		if st.hx != nil {
 			runs, leads = st.hx.snapshotPanel()
 			helperSessionIDs = st.hx.sessions()
+			helperLimitHit, helperLimitMsg = st.hx.snapshotLimit()
 		}
 		snap := gatewayTaskView{}
 		if view != nil {
@@ -193,6 +196,8 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				StartedAt:        st.startedAt,
 				HelperRuns:       runs,
 				HelperSessionIDs: helperSessionIDs,
+				HelperLimitHit:   helperLimitHit,
+				HelperLimitMsg:   helperLimitMsg,
 				PanelLeads:       leads,
 				SavedAt:          p.clock(),
 			}

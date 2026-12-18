@@ -2,9 +2,10 @@ package transcript
 
 import (
 	"path"
-	"regexp"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // ShellEditKind is the kind of the per-hour shell-edit count the client
@@ -41,7 +42,7 @@ type ShellSession struct {
 	Scripts ShellScripts
 }
 
-var shellWorktreeRE = regexp.MustCompile(`^(.*?)/(\.claude/worktrees|\.worktrees)/([^/]+)(/.*)?$`)
+var shellWorktreeRE = lazyre.New(`^(.*?)/(\.claude/worktrees|\.worktrees)/([^/]+)(/.*)?$`)
 
 // Note records a working directory the session was seen in: the directory,
 // and for one inside a worktree (X/.claude/worktrees/NAME or X/.worktrees/NAME)
@@ -78,7 +79,7 @@ func (s *ShellSession) KeepWrite(file, cwd, content string) {
 	s.Scripts.Keep(ShellAt(file, cwd), content)
 }
 
-var shellDriveRE = regexp.MustCompile(`^([A-Za-z]):[\\/]`)
+var shellDriveRE = lazyre.New(`^([A-Za-z]):[\\/]`)
 
 // ShellPosixDir is a working directory as the shell of the session names it:
 // a Windows one (C:\Users\x\repo) is /c/Users/x/repo to the bash Claude
@@ -95,7 +96,7 @@ func under(p, dir string) bool {
 }
 
 // shellHomeRE is a home directory by where operating systems put them.
-var shellHomeRE = regexp.MustCompile(`^(/home/[^/]+|(?:/[a-z])?/Users/[^/]+|/root)(/|$)`)
+var shellHomeRE = lazyre.New(`^(/home/[^/]+|(?:/[a-z])?/Users/[^/]+|/root)(/|$)`)
 
 // ShellHomeOf infers the home directory of whoever ran a session from its
 // working directory; "" when the directory is not under a home.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -22,14 +23,67 @@ import (
 // slotWaitNotice is how long run waits before saying it is waiting.
 var slotWaitNotice = 5 * time.Second
 
-// slotPoll is how often a waiting run retries the locks.
-var slotPoll = 100 * time.Millisecond
+// slotPoll is the initial interval a waiting run sleeps between lock retries.
+// Waits back off exponentially up to slotPollCeiling() (20*slotPoll = 2s by
+// default, or slotPollMax when overridden) so long-queued waiters stay well
+// under slotWaiterStale (10s) without spinning 10 times/second (WP-2548).
+var (
+	slotPoll    = 100 * time.Millisecond
+	slotPollMax time.Duration // 0 => 20*slotPoll (2s at default 100ms)
+)
+
+const defaultSlotPollMaxRatio = 20
+
+func slotPollCeiling() time.Duration {
+	ceil := slotPollMax
+	if ceil <= 0 {
+		ceil = slotPoll * defaultSlotPollMaxRatio
+	}
+	return max(slotPoll, ceil)
+}
+
+// nextSlotPoll doubles cur up to slotPollCeiling().
+func nextSlotPoll(cur time.Duration) time.Duration {
+	ceil := slotPollCeiling()
+	if cur <= 0 {
+		return slotPoll
+	}
+	if cur >= ceil {
+		return ceil
+	}
+	return min(cur*2, ceil)
+}
+
+// waitSlotPoll sleeps for d or returns ctx.Err() immediately on cancellation.
+func waitSlotPoll(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // slotKillGrace is how long waitSlotCmd waits after SIGTERM before sending
 // SIGKILL to the command's process group (WP-2040). Kept well below the
 // runner's 3s killOnCancel delay so wp finishes reaping children before the
 // runner escalates to SIGKILL on wp itself.
 var slotKillGrace = 1500 * time.Millisecond
+
+// slotHeartbeatInitial and slotHeartbeatInterval control how often `wp slot`
+// / `wp test` heartbeats the calling agent session while queued or running
+// locally, so agent_sessions.last_seen_at stays fresh during long local test
+// runs (WP-2458). slotHeartbeatRequest bounds one heartbeat's request.
+// Overridden in tests.
+var (
+	slotHeartbeatInitial  = 15 * time.Second
+	slotHeartbeatInterval = 2 * time.Minute
+	slotHeartbeatRequest  = 5 * time.Second
+)
+
+const slotHeartbeatEnv = "WAYPOINT_SLOT_HEARTBEAT"
 
 var slotCmd = &command{
 	name: "slot", group: "Code and CI", args: "run NAME [-n N] [--all] -- CMD… | ls | send | replay",
@@ -175,6 +229,7 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 		})
 	}
 	defer wf.close()
+	poll := slotPoll
 	for {
 		slotTouchWaiter(dir, name)
 		blocked := slotBlockedSlotsFor(dir, name, myRepo, me.UnixNano(), time.Now())
@@ -205,11 +260,10 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 				notify()
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(slotPoll):
+		if err := waitSlotPoll(ctx, poll); err != nil {
+			return nil, err
 		}
+		poll = nextSlotPoll(poll)
 	}
 }
 
@@ -360,11 +414,88 @@ func (c *cli) runInSlotDo(name string, n int, run slotRun, cmd string, started f
 	return c.runInSlotDoWith(name, n, run, cmd, started, nil, do)
 }
 
+// startSlotHeartbeat periodically heartbeats the calling agent session while a
+// slot command waits for a local slot and runs, so long local test/slot runs do
+// not let agent_sessions.last_seen_at go stale past liveSessionFresh (WP-2458).
+func (c *cli) startSlotHeartbeat(ctx context.Context) func() {
+	if c == nil || c.server() == "" || c.token() == "" ||
+		strings.TrimSpace(os.Getenv(runnerJobEnv)) != "" ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv(slotHeartbeatEnv)), "off") {
+		return func() {}
+	}
+	cwd, _ := os.Getwd()
+	if id, _ := c.resolveSession(cwd, true); id == "" {
+		return func() {}
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	initial := slotHeartbeatInitial
+	interval := slotHeartbeatInterval
+	go func() {
+		defer close(done)
+		send := func() bool {
+			// The git read has its own bound (sessionGitTimeout). It must not
+			// come out of the request's: a slow git would then leave no time to
+			// say the session is alive.
+			repo, branch := c.refreshSessionGitHeaders(hbCtx, cwd)
+			rctx, rcancel := context.WithTimeout(hbCtx, slotHeartbeatRequest)
+			defer rcancel()
+			_, err := c.callCtx(rctx, "POST", "/api/v1/sessions/heartbeat", map[string]any{
+				"branch": branch,
+				"repo":   repo,
+			})
+			if err != nil {
+				var ae *apiError
+				if errors.As(err, &ae) {
+					switch ae.status {
+					case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed:
+						return false
+					}
+				}
+			}
+			return true
+		}
+		if initial > 0 {
+			t := time.NewTimer(initial)
+			select {
+			case <-hbCtx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+		if !send() {
+			return
+		}
+		if interval <= 0 {
+			return
+		}
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-tk.C:
+				if !send() {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 // runInSlotDoWith is runInSlotDo with an optional overrun diagnostic callback
 // invoked if the command runs past its historical overrun threshold (WP-1158).
 func (c *cli) runInSlotDoWith(name string, n int, run slotRun, cmd string, started func(), onOverrun func() string, do func(ctx context.Context, env []string) (int, error)) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), slotStopSignals...)
 	defer stop()
+	stopHB := c.startSlotHeartbeat(ctx)
+	defer stopHB()
 	bound, _ := slotBoundKind()
 	// ran is the bound the command had, told by runSlotBound as soon as it
 	// is known (a scope that can't start falls back to the env bound), and

@@ -20,6 +20,7 @@ func (s *Server) sessionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sessions/typed-prompts", a(s.sessionTypedPrompts))
 	mux.HandleFunc("GET /api/v1/sessions/pause", a(s.sessionPause))
 	mux.HandleFunc("POST /api/v1/sessions/pulse", a(s.sessionPulse))
+	mux.HandleFunc("POST /api/v1/sessions/heartbeat", a(s.sessionHeartbeat))
 	mux.HandleFunc("GET /api/v1/sessions/current", a(s.currentAgentSession))
 	mux.HandleFunc("GET /api/v1/sessions/state", a(s.getSessionState))
 	mux.HandleFunc("POST /api/v1/sessions/state", a(s.saveSessionState))
@@ -238,6 +239,58 @@ func (s *Server) sessionPulse(w http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	return s.svc.SessionPulse(r.Context(), actorFrom(r), in)
+}
+
+// sessionHeartbeat records an explicit liveness heartbeat from a running CLI
+// session (e.g. while `wp test` or `wp slot run` waits for a local slot or
+// runs tests; WP-2458).
+func (s *Server) sessionHeartbeat(w http.ResponseWriter, r *http.Request) (any, error) {
+	a := actorFrom(r)
+	if a == nil || a.User == nil || a.User.ID == 0 {
+		return nil, core.ErrUnauthorized
+	}
+	if !a.IsAgent() || a.RunnerJob != 0 {
+		return nil, core.ErrForbidden
+	}
+	var in struct {
+		Branch string `json:"branch"`
+		Repo   string `json:"repo"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	branch := strings.TrimSpace(in.Branch)
+	if branch == "" {
+		branch = strings.TrimSpace(r.Header.Get("X-Waypoint-Branch"))
+	}
+	repo := strings.TrimSpace(in.Repo)
+	if repo == "" {
+		repo = strings.TrimSpace(r.Header.Get("X-Waypoint-Repo"))
+	}
+	sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session"))
+	machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
+	cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
+	if a.Session == 0 && cliName != "" && !strings.EqualFold(cliName, "claude") && sid != "" {
+		a.Session = s.svc.EnsureCLISessionWithContext(r.Context(), a, core.CLISessionContext{
+			CLIID:    sid,
+			Machine:  machine,
+			CLI:      cliName,
+			Cwd:      strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
+			Model:    strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
+			Effort:   strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")),
+			T3Thread: strings.TrimSpace(r.Header.Get("X-Waypoint-T3-Thread")),
+			TmuxPane: strings.TrimSpace(r.Header.Get("X-Waypoint-Tmux-Pane")),
+			Branch:   branch,
+			Repo:     repo,
+		})
+		if a.Session != 0 {
+			return map[string]any{"ok": true, "session": a.Session}, nil
+		}
+	}
+	if err := s.svc.HeartbeatSession(r.Context(), a, sid, machine, branch, repo); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "session": a.Session}, nil
 }
 
 // sessionHookAwait is a Stop hook waiting a few seconds for the message of a
