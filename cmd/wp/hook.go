@@ -530,9 +530,36 @@ disable-model-invocation: true
 Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with one line, "Nothing done: Waypoint's hooks didn't answer /wp.", and do nothing else.
 `
 
+// ralphCommand is /ralph (WP-2537): arms a progressive-disclosure verification
+// loop via UserPromptSubmit (or tells the agent to run `wp loop start` when
+// hooks are inactive).
+const ralphCommand = `---
+description: Run a progressive-disclosure self-verifying loop until genuinely done (installed by wp hook claude)
+argument-hint: "[--max-rounds N] [--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
+---
+If a Waypoint loop is not already active for this prompt, run ` + "`wp loop start`" + ` passing any leading flags from ` + "`$ARGUMENTS`" + ` and the remaining goal text (or ` + "`wp loop status`" + ` / ` + "`wp loop stop`" + ` for control subcommands).
+Own the goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.
+`
+
+// doCommand is /do (WP-2537): claims a Waypoint task and runs the
+// progressive-disclosure verification loop through independent verification and
+// shipping.
+const doCommand = `---
+description: Claim a Waypoint task, implement, independently verify, and ship end-to-end (installed by wp hook claude)
+argument-hint: "TASK-KEY [extra guidance] | status | stop"
+---
+If ` + "`$ARGUMENTS`" + ` is ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if a Waypoint loop is not already active for this task, run ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` with the task key and any optional guidance from ` + "`$ARGUMENTS`" + `.
+Claim the task (` + "`wp next <TASK-KEY> --no-worktree`" + ` if already in a worktree, otherwise ` + "`wp next <TASK-KEY>`" + `), own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
+`
+
 // slashCommands are the command files wp installs beside the settings
 // file, by name.
-var slashCommands = map[string]string{"keep.md": keepCommand, "wp.md": wpCommand}
+var slashCommands = map[string]string{
+	"keep.md":  keepCommand,
+	"wp.md":    wpCommand,
+	"ralph.md": ralphCommand,
+	"do.md":    doCommand,
+}
 
 // syncSlashCommand writes (or removes) the command body at path, leaving
 // alone a file of that name that isn't ours.
