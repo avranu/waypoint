@@ -2697,8 +2697,9 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 		t.Fatalf("audit 1 status = %s", got.Status)
 	}
 
-	// Audit 2 (within cooldown): cursor pool is skipped immediately without
-	// enqueueing any cursor jobs; gateway takes it directly.
+	// Audit 2 (within cooldown): default routing proactively demotes the
+	// exhausted cursor pool behind gateway/audit so gateway takes slot 0
+	// directly without enqueueing any cursor jobs.
 	a2, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
 	if err != nil {
 		t.Fatal(err)
@@ -2713,10 +2714,30 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 	}
 	ae.finish(gwClaim2.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 	got2 := ae.audit(a2.ID)
-	if got2.Status != AuditDone || len(got2.Attempts) != 2 || got2.Attempts[0].Outcome != "skipped" {
+	if got2.Status != AuditDone || len(got2.Attempts) != 1 || got2.Attempts[0].Model != "gateway/audit" || got2.Attempts[0].Outcome != "answered" {
 		t.Fatalf("audit 2 = %s attempts=%+v", got2.Status, got2.Attempts)
 	}
 	if cursorSpent(got2) {
+		t.Fatal("proactively demoted cursor pool must not report cursorSpent")
+	}
+
+	// Explicit chain placing cursor first during cooldown still skips cursor
+	// at runtime with a synthetic "skipped" attempt instead of wasting a job.
+	a2Explicit, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-medium", "gateway/audit"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Fatalf("explicit audit 2 wasted a cursor job during spent cooldown: %+v", agentJobOf(t, w.Job))
+	}
+	gwClaim2Exp := ae.takeOn(gw)
+	ae.finish(gwClaim2Exp.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	got2Exp := ae.audit(a2Explicit.ID)
+	if got2Exp.Status != AuditDone || len(got2Exp.Attempts) != 2 || got2Exp.Attempts[0].Outcome != "skipped" {
+		t.Fatalf("explicit audit 2 = %s attempts=%+v", got2Exp.Status, got2Exp.Attempts)
+	}
+	if cursorSpent(got2Exp) {
 		t.Fatal("synthetic cooldown skips must not report cursorSpent")
 	}
 

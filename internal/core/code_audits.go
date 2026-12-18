@@ -1388,7 +1388,10 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			s.applyAuditJobRouting(ctx, a, m, &in, nil)
 			now := s.now()
 			if s.auditModelSpent(ctx, a.ownerID, m, now) {
-				if a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
+				hasEarlierRan := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+					return x.Round == a.Retries && x.Outcome != "unavailable" && x.Outcome != "skipped"
+				})
+				if (a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now)) || hasEarlierRan {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue

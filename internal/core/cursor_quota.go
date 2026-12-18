@@ -234,6 +234,7 @@ func projectQuotaLine(lines []*quota.Line, cur *quota.Line, now time.Time, halfL
 }
 
 type cursorAuditEvent struct {
+	id     int64
 	at     time.Time
 	done   bool
 	spent  bool
@@ -378,7 +379,7 @@ func (s *Service) cursorTokenEstimatePace(
 }
 
 func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, nowMS int64) ([]cursorAuditEvent, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT status, model, tokens, attempts, coalesce(finished_at, created_at) AS at
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, status, model, tokens, attempts, coalesce(finished_at, created_at) AS at
 		FROM code_audits
 		WHERE owner_id = ?
 		  AND coalesce(finished_at, created_at) >= ?
@@ -397,14 +398,16 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 
 	var events []cursorAuditEvent
 	for rows.Next() {
+		var auditID int64
 		var status, model, tokensStr, attemptsStr string
 		var atMS int64
-		if err := rows.Scan(&status, &model, &tokensStr, &attemptsStr, &atMS); err != nil {
+		if err := rows.Scan(&auditID, &status, &model, &tokensStr, &attemptsStr, &atMS); err != nil {
 			return nil, err
 		}
 		rowAt := msTime(atMS)
 		if status == AuditDone && isCursorModel(model) {
 			events = append(events, cursorAuditEvent{
+				id:     auditID,
 				at:     rowAt,
 				done:   true,
 				tokens: weightedCursorTokens(tokensStr),
@@ -426,12 +429,12 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 				if att.At > 0 && att.At <= nowMS {
 					spentAt = msTime(att.At)
 				}
-				events = append(events, cursorAuditEvent{at: spentAt, spent: true})
+				events = append(events, cursorAuditEvent{id: auditID, at: spentAt, spent: true})
 				spentRecorded = true
 			}
 		}
 		if !spentRecorded && status == AuditLimited && (isCursorModel(model) || sawCursorAttempt) {
-			events = append(events, cursorAuditEvent{at: rowAt, spent: true})
+			events = append(events, cursorAuditEvent{id: auditID, at: rowAt, spent: true})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -440,6 +443,12 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 	slices.SortStableFunc(events, func(a, b cursorAuditEvent) int {
 		if c := a.at.Compare(b.at); c != 0 {
 			return c
+		}
+		if a.id != b.id {
+			if a.id < b.id {
+				return -1
+			}
+			return 1
 		}
 		if a.done && !b.done {
 			return -1

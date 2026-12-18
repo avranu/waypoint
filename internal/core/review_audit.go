@@ -2161,7 +2161,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		if err := filterOffClaude(b.Repo); err != nil {
 			return 0, err
 		}
-		if key != reviewerAuditKey && !(key == reviewAuditKey && isNamed) && in.targetFamily == "" {
+		if key != reviewerAuditKey && (key != reviewAuditKey || !isNamed) && in.targetFamily == "" {
 			if custom, cerr := s.hasCustomAdminAuditModels(ctx); cerr != nil {
 				if readFault(cerr) {
 					s.log.WarnContext(ctx, "review round: read admin audit models", "round", review.id, "err", cerr)
@@ -2201,7 +2201,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	if err := filterOffClaude(pr.Repo); err != nil {
 		return 0, err
 	}
-	if key != reviewerAuditKey && !(key == reviewAuditKey && isNamed) && in.targetFamily == "" {
+	if key != reviewerAuditKey && (key != reviewAuditKey || !isNamed) && in.targetFamily == "" {
 		if custom, cerr := s.hasCustomAdminAuditModels(ctx); cerr != nil {
 			if readFault(cerr) {
 				s.log.WarnContext(ctx, "review round: read admin audit models", "round", review.id, "err", cerr)

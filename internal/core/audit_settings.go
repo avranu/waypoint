@@ -155,7 +155,7 @@ func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) boo
 	}
 	for _, tc := range trustedCursorAuditModels {
 		name := auditModelName(tc)
-		if slices.Equal(models, []string{name}) || slices.Equal(models, []string{name, gw}) || slices.Equal(models, []string{gw, name}) {
+		if slices.Equal(models, []string{name, gw}) || slices.Equal(models, []string{gw, name}) {
 			return true
 		}
 	}

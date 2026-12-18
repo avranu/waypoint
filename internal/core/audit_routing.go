@@ -96,7 +96,7 @@ func sanitizeWarmKey(raw string) string {
 		}
 	}
 	s := strings.TrimLeftFunc(b.String(), func(r rune) bool {
-		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9')
 	})
 	if len(s) > 200 {
 		s = s[:200]
@@ -142,21 +142,6 @@ func (s *Service) auditIssueID(ctx context.Context, a *CodeAudit) int64 {
 		return 0
 	}
 	return issueID
-}
-
-func (s *Service) auditWarmKey(ctx context.Context, a *CodeAudit) string {
-	if a == nil {
-		return ""
-	}
-	var prID int64
-	if a.PRID != nil {
-		prID = *a.PRID
-	}
-	var issueID int64
-	if prID == 0 {
-		issueID = s.auditIssueID(ctx, a)
-	}
-	return auditWarmKeyFor(prID, issueID, a.projectID, a.Target, a.Ref, a.Purpose)
 }
 
 // loadAuditPriorState loads earlier finished primary/review audits for the
@@ -452,14 +437,31 @@ func modelMeetsCompetenceBar(m AgentModel, weakest string) bool {
 	return nonGatewayModelMeetsBar(m, weakest)
 }
 
+func (s *Service) hasOnlineAuditRunnerForModel(ctx context.Context, ownerID int64, m AgentModel) bool {
+	if ownerID == 0 {
+		return true
+	}
+	all, err := s.ownerRunners(ctx, ownerID)
+	if err != nil || len(all) == 0 {
+		return true
+	}
+	needs := jobNeeds{kind: JobAudit, cli: m.CLI}
+	if m.CLI == GatewayCLI {
+		needs = jobNeeds{kind: JobAudit, feature: FeatureGatewayAudit}
+	}
+	return slices.ContainsFunc(all, func(r *Runner) bool {
+		return r.Online && runnerCanTake(r, needs)
+	})
+}
+
 // demoteCursorModels stably moves direct-Cursor entries behind any other
-// competent entries in chain. Never empties chain.
-func demoteCursorModels(chain []AgentModel, weakest string) []AgentModel {
+// competent, runnable entries in chain. Never empties chain.
+func demoteCursorModels(chain []AgentModel, weakest string, canPromote func(AgentModel) bool) []AgentModel {
 	var other, cursor []AgentModel
 	for _, m := range chain {
 		if strings.EqualFold(m.CLI, "cursor") {
 			cursor = append(cursor, m)
-		} else if modelMeetsCompetenceBar(m, weakest) {
+		} else if modelMeetsCompetenceBar(m, weakest) && (canPromote == nil || canPromote(m)) {
 			other = append(other, m)
 		} else {
 			cursor = append(cursor, m)
@@ -571,12 +573,15 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 	// Pool-pace integration for direct-Cursor pools.
 	if chainHasCLI(out, "cursor") {
 		highStakesFirst := rc.weakest == trustedAuditBar && !isRepeat
+		canPromote := func(m AgentModel) bool {
+			return s.hasOnlineAuditRunnerForModel(ctx, rc.ownerID, m)
+		}
 		switch cursorPace.Kind {
 		case PoolPaceExhausted:
-			out = demoteCursorModels(out, rc.weakest)
+			out = demoteCursorModels(out, rc.weakest, canPromote)
 		case PoolPaceAhead:
 			if !highStakesFirst {
-				out = demoteCursorModels(out, rc.weakest)
+				out = demoteCursorModels(out, rc.weakest, canPromote)
 			}
 		case PoolPaceEndOfPeriodSurplus:
 			if cursorSurplus {
