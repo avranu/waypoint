@@ -884,7 +884,7 @@ func TestScheduleIsSound(t *testing.T) {
 			t.Errorf("no job %q", name)
 		}
 	}
-	if len(at) != 74 {
+	if len(at) != 75 {
 		t.Errorf("%d jobs: one was added or removed; name it above", len(at))
 	}
 	if _, ok := at[healthWatchdogName]; ok {
