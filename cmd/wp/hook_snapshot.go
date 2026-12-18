@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -74,7 +74,7 @@ var snapshotEnvAllow = []string{
 	"WP_TASK", "WAYPOINT_FOLLOWUP",
 }
 
-var plainValueRE = regexp.MustCompile(`^[A-Za-z0-9._:/@+-]{0,80}$`)
+var plainValueRE = lazyre.New(`^[A-Za-z0-9._:/@+-]{0,80}$`)
 
 // snapshotSettingsKeys are the top-level settings keys whose scalar values
 // are recorded. Each is listed in Claude Code's settings reference,

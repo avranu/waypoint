@@ -177,6 +177,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		if h.State != heldVerified {
 			return s.heldWait(ctx, b, pr, r)
 		}
+		if isLiveSessionWait(b.Wait) {
+			return true
+		}
 		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was checked, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 	case heldUnasked:
 		err := s.askHeld(ctx, b, pr, r)
@@ -201,6 +204,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			s.applyHeld(ctx, b, pr, r, true)
 			if h.State != heldAsked {
 				return s.heldWait(ctx, b, pr, r)
+			}
+			if isLiveSessionWait(b.Wait) {
+				return true
 			}
 			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 			return true
@@ -432,6 +438,23 @@ func (f heldMakerFamily) excludeGlobs() []string {
 	return out
 }
 
+// heldMakerForRound returns the model family that authored round r's changes,
+// checking the concrete model that ran before falling back to the CLI so an
+// Antigravity Claude Sonnet fallback round is treated as Claude, not Gemini
+// (WP-2514, WP-ADR169).
+func heldMakerForRound(r BabysitRound) heldMakerFamily {
+	switch modelFamilyOf(cmp(r.Ran, r.Model)) {
+	case "claude":
+		return heldMakerClaude
+	case "gemini":
+		return heldMakerGemini
+	}
+	if roundRanCLI(r) == assessorCLI {
+		return heldMakerGemini
+	}
+	return heldMakerClaude
+}
+
 // verifyHeld asks another model than the round's (Claude Code, or Gemini via
 // Antigravity for the assessor) what to do with a held change (WP-ADR169):
 // the review chain without the round's family, with the gateway told to
@@ -451,10 +474,7 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return reject("no other model could check it: " + err.Error())
 	}
-	fam := heldMakerClaude
-	if roundRanCLI(*r) == assessorCLI {
-		fam = heldMakerGemini
-	}
+	fam := heldMakerForRound(*r)
 	maker, makerName, exclude := fam.matches, fam.name, fam.excludeGlobs()
 	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return maker(m.Model + " " + m.CLI) })
 	if len(chain) == 0 {
@@ -1129,6 +1149,15 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		default:
 			cant(why)
 		}
+		return
+	}
+	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+		if approved {
+			h.State = heldAsked
+		} else {
+			h.State = heldVerified
+		}
+		s.deferToLiveSession(ctx, b, pr, "held", who)
 		return
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitHeldSource, SourceID: b.ID,

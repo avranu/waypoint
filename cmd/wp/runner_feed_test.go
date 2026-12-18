@@ -102,7 +102,7 @@ func streamCalls(t *testing.T) map[string]streamCall {
 			driver: func(t *testing.T) *cliDriver {
 				p := newTestProc(t)
 				p.ocFormatKnown, p.ocFormat = true, true
-				return p.opencodeDriver(t.Context(), job, "fix", "", t.TempDir())
+				return must(p.opencodeDriver(t.Context(), job, "fix", "", t.TempDir()))
 			},
 			shell: func(_ int, command, output string, code int) []string {
 				state := map[string]any{"status": "completed", "input": map[string]any{"command": command}, "output": output}

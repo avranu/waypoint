@@ -741,6 +741,7 @@ func ciFixPrompt(pr *PullRequest, failed []FailedCheck, focus string) string {
 	b.WriteString("- Do not delete or weaken tests to make them pass, and do not change unrelated code.\n")
 	b.WriteString("- If the failure is not something code can fix (an outage, a missing secret, a flaky test), change nothing and say so in your answer.\n")
 	b.WriteString("- Finish with a short account of what was wrong and what you changed.\n")
+	b.WriteString("- " + targetedReadRule + "\n")
 	if strings.TrimSpace(focus) != "" {
 		b.WriteString("\n" + strings.TrimSpace(focus) + "\n")
 	}
