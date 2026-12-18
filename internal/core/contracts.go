@@ -341,6 +341,18 @@ type AgentJob struct {
 	// (e.g. "quota" when Claude Code quota is exhausted) for diagnostics and
 	// telemetry (WP-2514).
 	HelpersOmitted string `json:"helpers_omitted,omitempty"`
+	// WarmKey, for a read-only audit (WP-2571, WP-ADR178), is a stable
+	// workspace/session reuse key (e.g. "pr:<id>" or "round:<id>") so repeat
+	// audits within the provider's prompt-cache window reuse both the git
+	// worktree and the CLI session instead of cold-starting every time.
+	WarmKey string `json:"warm_key,omitempty"`
+	// ResumeSession is an optional CLI session/chat ID from a previous warm
+	// audit to resume on the runner (WP-2571).
+	ResumeSession string `json:"resume_session,omitempty"`
+	// WarmTTLSecs is how long (in seconds) the runner retains the warm
+	// worktree/session after completion; 0 uses a provider-aware default when
+	// WarmKey is non-empty (WP-2571).
+	WarmTTLSecs int `json:"warm_ttl_secs,omitempty"`
 }
 
 // AuditHelpers are the Haiku checks around an audit's model: Panel, checks

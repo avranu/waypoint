@@ -45,6 +45,10 @@ var (
 	scpCloneRE = lazyre.New(`^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s\x00-\x1f]+$`)
 	// cliSessionRE: a CLI's session id (Claude Code's are UUIDs).
 	cliSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$`)
+	// warmKeyRE: a warm audit reuse key (e.g. "pr:42" or "round:99").
+	warmKeyRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$`)
+	// warmSessionRE: a CLI session/chat id passed to --resume (never option-like).
+	warmSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
 
 // validBranch: a name `git check-ref-format --branch` accepts and git can't
@@ -253,12 +257,25 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			if in.DiffExclude, err = cleanAuditPaths(in.DiffExclude); err != nil {
 				return n, "", nil, err
 			}
+			if in.WarmKey != "" && !warmKeyRE.MatchString(in.WarmKey) {
+				return n, "", nil, invalid("warm_key %q isn't a valid warm audit key", in.WarmKey)
+			}
+			if in.ResumeSession != "" && !warmSessionRE.MatchString(in.ResumeSession) {
+				return n, "", nil, invalid("resume_session %q isn't a valid session id", in.ResumeSession)
+			}
+			if in.WarmTTLSecs < 0 {
+				return n, "", nil, invalid("warm_ttl_secs must be non-negative")
+			}
+			if in.WarmKey == "" {
+				in.ResumeSession, in.WarmTTLSecs = "", 0
+			}
 		} else {
 			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude, in.GatewayExclude, in.GatewayWeakest = "", 0, nil, nil, nil, ""
 			in.DiffOver, in.OverPrompt = "", ""
 			in.GatewayPriority, in.GatewayPaid, in.GatewayArm, in.GatewayQueueMax = "", "", "", 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
+			in.WarmKey, in.ResumeSession, in.WarmTTLSecs = "", "", 0
 		}
 		// The escalation is Waypoint's to write too (EnqueueRunnerJob and
 		// escalateClaim do).
