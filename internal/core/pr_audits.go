@@ -2125,8 +2125,8 @@ func (s *Service) handedBranchAuditHeadSHA(ctx context.Context, auditID int64, r
 
 // headAudited: some audit of the pull request, in any state, read this
 // head's change (a footprint check or mark check isn't one). Handed-over pre-PR
-// branch audits (target='branch', purpose='', pr_id set) are recognized via
-// coalesce(nullif(to_sha, ''), ref) and, while still queued/running with empty
+// branch audits (target='branch', purpose=”, pr_id set) are recognized via
+// coalesce(nullif(to_sha, ”), ref) and, while still queued/running with empty
 // to_sha, via their round's before_pr.head_sha or active branch match
 // (WP-2570, WP-ADR178). A review round's audit handed to the pull request that
 // ended without an answer doesn't count: it was the change's review, and
@@ -2156,7 +2156,7 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 		return false, err
 	}
 	type cand struct {
-		id                                             int64
+		id                                              int64
 		target, base, ref, toSHA, model, status, reqKey string
 	}
 	var cands []cand
