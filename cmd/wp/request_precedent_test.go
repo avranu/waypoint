@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -136,5 +138,45 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 		if code := run(bad, &outB, &errB); code != 2 {
 			t.Errorf("wp %v: exit %d, want 2 (stdout=%q stderr=%q)", bad, code, outB.String(), errB.String())
 		}
+	}
+}
+
+func TestCheckAskPrecedentErrorHandling(t *testing.T) {
+	// 5040.9: 500 or invalid JSON from /api/v1/requests/precedent must fail closed (return error),
+	// whereas 404 from an older server degrades gracefully.
+	status := http.StatusInternalServerError
+	body := `{"error":"boom"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+
+	var outB, errB strings.Builder
+	c := &cli{out: &outB, err: &errB}
+	reqBody := map[string]any{"title": "Which cache?", "body": ""}
+
+	// 500 -> fail closed
+	if deflected, err := c.checkAskPrecedent(reqBody); err == nil || deflected {
+		t.Fatalf("500 response: deflected=%v err=%v, want non-nil error", deflected, err)
+	}
+
+	// 200 with invalid JSON -> fail closed
+	status = http.StatusOK
+	body = `{not-json`
+	if deflected, err := c.checkAskPrecedent(reqBody); err == nil || deflected {
+		t.Fatalf("invalid JSON response: deflected=%v err=%v, want non-nil error", deflected, err)
+	}
+
+	// 404 (older server) -> degrade gracefully
+	status = http.StatusNotFound
+	body = `{"error":"not found"}`
+	if deflected, err := c.checkAskPrecedent(reqBody); err != nil || deflected {
+		t.Fatalf("404 response: deflected=%v err=%v, want (false, nil)", deflected, err)
 	}
 }

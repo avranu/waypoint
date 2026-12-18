@@ -949,6 +949,27 @@ func (s *Service) CreateRequest(ctx context.Context, actor *Actor, in RequestInp
 	if err := actor.CanWrite(); err != nil {
 		return nil, false, err
 	}
+	if strings.TrimSpace(in.Kind) == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" &&
+		strings.TrimSpace(in.Title) != "" && len(in.Body) <= maxRequestBody && actor.Need(PermRequestsCreate) == nil {
+		if _, qerr := checkQuestions(in.Questions); qerr == nil {
+			qText := ""
+			if len(in.Questions) > 0 {
+				qText = in.Questions[0].Question
+			}
+			// Run deterministic answered/decision/glossary precedent lookup before filing.
+			// When an open duplicate exists, let createRequestTx handle open dedup authoritatively.
+			if res, lerr := s.LookupPrecedent(ctx, actor, PrecedentLookupInput{
+				Title:       in.Title,
+				Question:    qText,
+				Body:        in.Body,
+				Project:     in.Project,
+				Issue:       in.Issue,
+				RecordCheck: true,
+			}); lerr == nil && res != nil && res.OpenDuplicate == nil && len(res.Hits) > 0 {
+				return nil, false, &PrecedentMatchError{Hits: res.Hits, HintText: res.HintText}
+			}
+		}
+	}
 	var id int64
 	var created bool
 	err := s.write(ctx, actor, func(t *tx) error {

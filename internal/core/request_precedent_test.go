@@ -174,6 +174,78 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 	if err != nil || !created || revPostgres.ID == revRedis.ID {
 		t.Fatalf("shared title + distinct question must not dedup: id=%d prev=%d created=%v err=%v", revPostgres.ID, revRedis.ID, created, err)
 	}
+
+	// 5040.3: Distinct follow-up questions on the same issue must NOT dedup.
+	redisSess, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Enable Redis cache for sessions?",
+		Questions: []Question{{Question: "Enable Redis cache for sessions?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("redisSess: created=%v err=%v", created, err)
+	}
+	redisCook, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Enable Redis cache for cookies?",
+		Questions: []Question{{Question: "Enable Redis cache for cookies?"}},
+	})
+	if err != nil || !created || redisCook.ID == redisSess.ID {
+		t.Fatalf("same-issue follow-up (cookies vs sessions) should not dedup: id=%d prev=%d created=%v err=%v", redisCook.ID, redisSess.ID, created, err)
+	}
+
+	// 5040.5: Identical short question without --issue SHOULD dedup.
+	wal1, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Use WAL?",
+		Questions: []Question{{Question: "Use WAL?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("wal1: created=%v err=%v", created, err)
+	}
+	wal2, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Use WAL?",
+		Questions: []Question{{Question: "Use WAL?"}},
+	})
+	if err != nil || created || wal2.ID != wal1.ID {
+		t.Fatalf("identical short unscoped question should dedup: id=%d prev=%d created=%v err=%v", wal2.ID, wal1.ID, created, err)
+	}
+
+	// 5040.6: Open dedup must NOT match an issue-less open request to an issue-scoped question.
+	unscopedQ, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Should we keep legacy webhook signing headers?",
+		Questions: []Question{{Question: "Should we keep legacy webhook signing headers?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("unscopedQ: created=%v err=%v", created, err)
+	}
+	scopedQ, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Should we keep legacy webhook signing headers?",
+		Questions: []Question{{Question: "Should we keep legacy webhook signing headers?"}},
+	})
+	if err != nil || !created || scopedQ.ID == unscopedQ.ID {
+		t.Fatalf("issue-scoped question should not dedup against unscoped open request: id=%d prev=%d created=%v err=%v", scopedQ.ID, unscopedQ.ID, created, err)
+	}
+
+	// Verify session_id was stamped on request_precedent_events for agent session writes.
+	var stamped int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_precedent_events WHERE kind = 'open_dedup' AND session_id = ?`, r.session).Scan(&stamped); err != nil {
+		t.Fatal(err)
+	}
+	if stamped < 1 {
+		t.Fatalf("expected session_id=%d stamped on open_dedup events, got %d", r.session, stamped)
+	}
 }
 
 func TestLookupPrecedentAndVisibility(t *testing.T) {
@@ -278,16 +350,54 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 		t.Fatalf("precedent_hit count = %d, want 1", hitEvents)
 	}
 
-	// Unrelated query should return zero hits.
+	// Unrelated query should return zero hits (even on the same issue that has an answered request: 5040.2).
 	unrelated, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
 		Project: r.p.Key,
+		Issue:   iss.Key,
 		Title:   "Should we paint the bikeshed chartreuse?",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(unrelated.Hits) != 0 {
-		t.Fatalf("unrelated query got %+v, want 0 hits", unrelated.Hits)
+		t.Fatalf("unrelated query on same issue got %+v, want 0 hits", unrelated.Hits)
+	}
+
+	// 5040.1: Ordinary implementation question mentioning glossary term "SQLite" must NOT deflect.
+	pragmaRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project: r.p.Key,
+		Title:   "What SQLite pragma should we set for busy timeout?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range pragmaRes.Hits {
+		if h.Kind == precedent.KindGlossary {
+			t.Fatalf("glossary term deflected ordinary SQLite pragma question: %+v", h)
+		}
+	}
+
+	// 5040.4: CreateRequest itself enforces answered-precedent deflection unless Force: true.
+	var perr *PrecedentMatchError
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Which SQLite database engine should we use for local storage?",
+		Questions: []Question{{Question: "Which SQLite database engine should we use for local storage?"}},
+	}); !errors.As(err, &perr) || !errors.Is(err, ErrConflict) || len(perr.Hits) == 0 {
+		t.Fatalf("CreateRequest with answered precedent: err=%v, want *PrecedentMatchError", err)
+	}
+	forcedAfterAns, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Which SQLite database engine should we use for local storage?",
+		Questions: []Question{{Question: "Which SQLite database engine should we use for local storage?"}},
+		Force:     true,
+	})
+	if err != nil || !created || forcedAfterAns.ID == 0 {
+		t.Fatalf("CreateRequest Force: true after answered precedent: req=%+v created=%v err=%v", forcedAfterAns, created, err)
 	}
 
 	// Visibility check: outsider (not a member of r.p) must get forbidden/notfound on private project,
@@ -725,6 +835,19 @@ func TestPromoteRequest(t *testing.T) {
 	if len(afterNotes) != len(beforeNotes) {
 		t.Fatalf("project-scoped promote created %d design note(s) despite failing", len(afterNotes)-len(beforeNotes))
 	}
+
+	// 5040.8: Non-admin promoting personal me:R-N without -p:
+	// - Without any session/issue project context, fails with a clear invalid error directing to -p PROJECT.
+	if _, err := r.s.PromoteRequest(r.ctx, r.ana, meReq.Ref, PromoteRequestInput{To: "decision"}); !IsInvalid(err) || !strings.Contains(err.Error(), "-p PROJECT") {
+		t.Fatalf("non-admin personal promote without project: err=%v, want invalid mentioning -p PROJECT", err)
+	}
+	// - With an active session in r.p (where ana is editor), inherits r.p and succeeds.
+	anaWithSess := *r.ana
+	anaWithSess.Session = r.session
+	promFromSess, err := r.s.PromoteRequest(r.ctx, &anaWithSess, meReq.Ref, PromoteRequestInput{To: "decision", Title: "Personal preference promoted via session"})
+	if err != nil || promFromSess.TargetType != KDesign {
+		t.Fatalf("non-admin personal promote via session project: res=%+v err=%v", promFromSess, err)
+	}
 }
 
 func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
@@ -861,7 +984,8 @@ func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
 		t.Fatalf("viewer bob saw ana's escalations in autonomy stats: %+v", bobRep.Autonomy)
 	}
 
-	// Linking a request to a file or issue must NOT increment PromotedCount (only design/glossary/instruction count).
+	// 5040.10: Manual AddItemLink from a request to a file, issue, design note, glossary, or instruction
+	// must NOT increment PromotedCount (only explicit PromoteRequest calls count).
 	if _, err := r.s.AddItemLink(r.ctx, r.ana, LinkInput{
 		From: LinkEnd{Type: KRequest, ID: openOld.ID},
 		To:   LinkEnd{Type: KFile, Ref: "internal/core/requests.go"},
@@ -876,11 +1000,26 @@ func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	dKind := "decision"
+	dTitle := "Existing unrelated decision"
+	dBody := "## Decision\nExisting policy."
+	dProj := r.p.Key
+	existingDec, err := r.s.CreateDesign(r.ctx, r.ana, DesignInput{Project: &dProj, Kind: &dKind, Title: &dTitle, Body: &dBody})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.AddItemLink(r.ctx, r.ana, LinkInput{
+		From: LinkEnd{Type: KRequest, ID: openOld.ID},
+		To:   LinkEnd{Type: KDesign, ID: existingDec.ID},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	repAfterNonPromo, err := r.s.RequestReport(r.ctx, r.ana, RequestsReportQuery{Project: r.p.Key, Days: 30})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if repAfterNonPromo.Deflection.PromotedCount != 1 {
-		t.Fatalf("file/issue link inflated PromotedCount to %d, want 1", repAfterNonPromo.Deflection.PromotedCount)
+		t.Fatalf("manual links (including request->design) inflated PromotedCount to %d, want 1", repAfterNonPromo.Deflection.PromotedCount)
 	}
 }

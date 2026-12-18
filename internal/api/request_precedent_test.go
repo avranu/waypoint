@@ -132,4 +132,65 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 	if rep.Total != 1 || rep.Deflection.PrecedentHits != 1 || rep.Deflection.PromotedCount != 1 {
 		t.Fatalf("unexpected report: %+v", rep)
 	}
+
+	// 6. POST /api/v1/requests enforces answered-precedent deflection (HTTP 409) unless force=true (5040.4).
+	var conflictBody map[string]any
+	if code := e.agent.json("POST", "/api/v1/requests", map[string]any{
+		"kind":      "question",
+		"project":   e.project.Key,
+		"issue":     iss.Key,
+		"title":     "What SQLite cache TTL policy should we use?",
+		"questions": []map[string]any{{"question": "What SQLite cache TTL policy should we use?"}},
+	}, &conflictBody); code != 409 || conflictBody["code"] != "precedent_match" || conflictBody["deflected"] != true {
+		t.Fatalf("POST /api/v1/requests with answered precedent: code=%d body=%+v, want 409 precedent_match", code, conflictBody)
+	}
+	var forcedReq core.Request
+	if code := e.agent.json("POST", "/api/v1/requests", map[string]any{
+		"kind":      "question",
+		"project":   e.project.Key,
+		"issue":     iss.Key,
+		"title":     "What SQLite cache TTL policy should we use?",
+		"questions": []map[string]any{{"question": "What SQLite cache TTL policy should we use?"}},
+		"force":     true,
+	}, &forcedReq); code != 200 || forcedReq.ID == 0 {
+		t.Fatalf("POST /api/v1/requests force=true: code=%d req=%+v", code, forcedReq)
+	}
+	// Withdraw the forced open request so MCP answered-precedent deflection is exercised without an open duplicate.
+	if code, body := e.agent.do("POST", "/api/v1/requests/"+forcedReq.Ref+"/withdraw", map[string]any{"note": "test cleanup"}); code != 200 {
+		t.Fatalf("withdraw forcedReq: %d %s", code, body)
+	}
+
+	// 7. MCP create_request reports "Already filed" on open dedup (5040.7), deflects on answered precedent, and accepts force=true (5040.4).
+	mcpCall := func(args map[string]any) string {
+		t.Helper()
+		var out map[string]any
+		code := e.agent.json("POST", "/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "create_request", "arguments": args},
+		}, &out)
+		if code != 200 || out["error"] != nil {
+			t.Fatalf("mcp create_request: %d %+v", code, out)
+		}
+		res := out["result"].(map[string]any)
+		if res["isError"] == true {
+			t.Fatalf("mcp create_request tool error: %+v", res)
+		}
+		return res["content"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	firstMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "title": "Should MCP enable gzip compression?"})
+	if !strings.HasPrefix(firstMCP, "Filed ") {
+		t.Fatalf("first MCP create_request = %q, want Filed ...", firstMCP)
+	}
+	dupMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "title": "Should MCP enable gzip compression?"})
+	if !strings.HasPrefix(dupMCP, "Already filed as ") || !strings.Contains(dupMCP, "force: true") {
+		t.Fatalf("duplicate MCP create_request = %q, want Already filed as ... force: true", dupMCP)
+	}
+	deflectMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "issue": iss.Key, "title": "What SQLite cache TTL policy should we use?"})
+	if !strings.Contains(deflectMCP, "Existing precedent matches") || !strings.Contains(deflectMCP, "force: true") {
+		t.Fatalf("answered precedent MCP create_request = %q, want deflection hint", deflectMCP)
+	}
+	forcedMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "issue": iss.Key, "title": "What SQLite cache TTL policy should we use?", "force": true})
+	if !strings.HasPrefix(forcedMCP, "Filed ") {
+		t.Fatalf("forced MCP create_request = %q, want Filed ...", forcedMCP)
+	}
 }

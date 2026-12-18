@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -23,7 +25,7 @@ type promoteResp struct {
 func requestPromote(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	to := fs.String("to", "", "target kind: decision, glossary, or instruction")
+	to := fs.String("to", "", "target `KIND`: decision, glossary, or instruction")
 	title := fs.String("title", "", "override `TITLE` (decision or instruction)")
 	term := fs.String("term", "", "override `TERM` (glossary)")
 	body := fs.String("body", "", "override `TEXT` for body or definition")
@@ -61,6 +63,12 @@ func requestPromote(c *cli, args []string) error {
 	}
 	if sf.project != nil && *sf.project != "" {
 		payload["project"] = *sf.project
+	} else if strings.HasPrefix(strings.ToLower(ref), "me:") {
+		if sc, serr := c.scopeFor(sf); serr == nil && !sc.all() {
+			if home, herr := sc.home(); herr == nil && home != "" {
+				payload["project"] = home
+			}
+		}
 	}
 	if len(aliases) > 0 {
 		payload["aliases"] = []string(aliases)
@@ -118,12 +126,16 @@ func (c *cli) checkAskPrecedent(body map[string]any) (bool, error) {
 	}
 	raw, err := c.call("POST", "/api/v1/requests/precedent", reqBody)
 	if err != nil {
-		// Gracefully degrade on older servers that don't expose /requests/precedent.
-		return false, nil
+		var ae *apiError
+		if errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusMethodNotAllowed || ae.status == http.StatusNotImplemented) {
+			// Gracefully degrade on older servers that don't expose /requests/precedent.
+			return false, nil
+		}
+		return false, err
 	}
 	var res precedent.LookupResult
-	if json.Unmarshal(raw, &res) != nil {
-		return false, nil
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return false, fmt.Errorf("decode precedent lookup response: %w", err)
 	}
 	// If an open duplicate exists, let POST /api/v1/requests handle open dedup
 	// authoritatively (so open_dedup is recorded once and the open ref is printed).

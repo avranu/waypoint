@@ -74,6 +74,24 @@ type PromoteResult struct {
 	RequestRef  string `json:"request_ref"`
 }
 
+// PrecedentMatchError is returned by CreateRequest when a new question matches
+// existing answered precedent (answered request, active decision, or glossary
+// term) and Force is false (WP-2515).
+type PrecedentMatchError struct {
+	Hits     []PrecedentHit
+	HintText string
+}
+
+func (e *PrecedentMatchError) Error() string {
+	if e == nil || e.HintText == "" {
+		return "existing precedent matches this question; pass force to file a new request anyway"
+	}
+	return "existing precedent matches this question (not filed):\n" + e.HintText + "\nApply the precedent above, or re-run with force/--new to file a new request anyway."
+}
+
+// Unwrap allows callers checking errors.Is(err, ErrConflict) to treat precedent deflection as a conflict.
+func (e *PrecedentMatchError) Unwrap() error { return ErrConflict }
+
 // FormatPrecedentHints formats precedent hits within strict char bounds.
 func FormatPrecedentHints(hits []PrecedentHit, maxHits, maxChars int) string {
 	return precedent.FormatHints(hits, maxHits, maxChars)
@@ -204,7 +222,23 @@ func extractFirstQuestion(payload string) string {
 	return strings.TrimSpace(p.Questions[0].Question)
 }
 
-func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, onlyOwnUser bool) ([]precedent.Candidate, error) {
+func mergeQuestionBody(title, body, payload string) string {
+	q0 := extractFirstQuestion(payload)
+	if q0 == "" || strings.EqualFold(q0, title) {
+		return body
+	}
+	trimmed := strings.TrimSpace(body)
+	switch {
+	case trimmed == "":
+		return q0
+	case strings.Contains(strings.ToLower(q0), strings.ToLower(trimmed)):
+		return q0
+	default:
+		return q0 + "\n" + body
+	}
+}
+
+func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, actor *Actor, projectID, issueID sql.NullInt64, onlyOwnUser bool) ([]precedent.Candidate, error) {
 	vis, vargs := requestVisible(actor, "r")
 	where := []string{vis, "r.kind = ?", "r.state = ?"}
 	args := append(vargs, RequestQuestion, RequestOpen)
@@ -218,6 +252,12 @@ func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, act
 	} else {
 		where = append(where, "r.project_id IS NULL AND r.user_id = ?")
 		args = append(args, actor.ID())
+	}
+	if issueID.Valid {
+		where = append(where, "r.issue_id = ?")
+		args = append(args, issueID.Int64)
+	} else {
+		where = append(where, "r.issue_id IS NULL")
 	}
 	// #nosec G202 -- fixed clauses with bound args
 	rows, err := q.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, coalesce(r.issue_id, 0), r.updated_at
@@ -238,13 +278,7 @@ func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, act
 		c.Kind = precedent.KindOpenRequest
 		c.Ref = requestRef(c.ProjectKey, number)
 		c.State = RequestOpen
-		if q0 := extractFirstQuestion(payload); q0 != "" && !strings.EqualFold(q0, c.Title) {
-			if c.Body == "" {
-				c.Body = q0
-			} else {
-				c.Body = q0 + "\n" + c.Body
-			}
-		}
+		c.Body = mergeQuestionBody(c.Title, c.Body, payload)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -253,7 +287,7 @@ func (s *Service) loadOpenQuestionCandidates(ctx context.Context, q queryer, act
 // findOpenDuplicateQuestionTx checks open question requests in the same scope
 // for a deterministic duplicate before inserting a new question request.
 func (s *Service) findOpenDuplicateQuestionTx(ctx context.Context, t *tx, actor *Actor, projectID, issueID sql.NullInt64, in RequestInput, at int64) (int64, bool, error) {
-	openCands, err := s.loadOpenQuestionCandidates(ctx, t, actor, projectID, true)
+	openCands, err := s.loadOpenQuestionCandidates(ctx, t, actor, projectID, issueID, true)
 	if err != nil {
 		return 0, false, err
 	}
@@ -274,9 +308,10 @@ func (s *Service) findOpenDuplicateQuestionTx(ctx context.Context, t *tx, actor 
 	if hit == nil {
 		return 0, false, nil
 	}
-	if _, err := t.ExecContext(ctx, `INSERT INTO request_precedent_events(project_id, issue_id, user_id, kind, matched_kind, matched_ref, agent, created_at)
-		VALUES (?,?,?,?,?,?,?,?)`,
-		nullInt(ptrInt(projectID)), nullInt(ptrInt(issueID)), actor.ID(), "open_dedup", precedent.KindOpenRequest, hit.Ref, actor.AgentName(), at); err != nil {
+	sessID, sessTask := t.sessionStamp(ctx)
+	if _, err := t.ExecContext(ctx, `INSERT INTO request_precedent_events(project_id, issue_id, request_id, user_id, kind, matched_kind, matched_ref, agent, created_at, session_id, session_issue_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		nullInt(ptrInt(projectID)), nullInt(ptrInt(issueID)), hit.ID, actor.ID(), "open_dedup", precedent.KindOpenRequest, hit.Ref, actor.AgentName(), at, sessID, sessTask); err != nil {
 		return 0, false, err
 	}
 	return hit.ID, true, nil
@@ -340,7 +375,10 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 		}
 		projectID = sql.NullInt64{Int64: p.ID, Valid: true}
 		projectKey = p.Key
-	} else if !projectID.Valid && !strings.EqualFold(pref, "me") && actor.Session != 0 {
+	} else if strings.EqualFold(pref, "me") {
+		projectID = sql.NullInt64{}
+		projectKey = ""
+	} else if !projectID.Valid && actor.Session != 0 {
 		var spid sql.NullInt64
 		err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM agent_sessions WHERE id = ? AND user_id = ?`, actor.Session, actor.ID()).Scan(&spid)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -381,7 +419,8 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 	res := &PrecedentLookupResult{Hits: []PrecedentHit{}}
 
 	if !in.AnsweredOnly {
-		openCands, err := s.loadOpenQuestionCandidates(ctx, s.db.R, actor, projectID, true)
+		issueNull := sql.NullInt64{Int64: issueID, Valid: issueID > 0}
+		openCands, err := s.loadOpenQuestionCandidates(ctx, s.db.R, actor, projectID, issueNull, true)
 		if err != nil {
 			return nil, err
 		}
@@ -414,7 +453,10 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 		}
 	}
 
-	hits := precedent.RankPrecedents(q, cands, precedent.RankOptions{MaxHits: limit})
+	hits := precedent.RankPrecedents(q, cands, precedent.RankOptions{
+		MaxHits:          limit,
+		IncludeSameIssue: in.AnsweredOnly,
+	})
 	if hits != nil {
 		res.Hits = hits
 	}
@@ -428,9 +470,10 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 			issueArg = issueID
 		}
 		if err := s.write(ctx, actor, func(t *tx) error {
-			_, werr := t.ExecContext(ctx, `INSERT INTO request_precedent_events(project_id, issue_id, user_id, kind, matched_kind, matched_ref, agent, created_at)
-				VALUES (?,?,?,?,?,?,?,?)`,
-				nullInt(ptrInt(projectID)), issueArg, actor.ID(), "precedent_hit", top.Kind, matchedRef, actor.AgentName(), s.nowMS())
+			sessID, sessTask := t.sessionStamp(ctx)
+			_, werr := t.ExecContext(ctx, `INSERT INTO request_precedent_events(project_id, issue_id, request_id, user_id, kind, matched_kind, matched_ref, agent, created_at, session_id, session_issue_id)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+				nullInt(ptrInt(projectID)), issueArg, nil, actor.ID(), "precedent_hit", top.Kind, matchedRef, actor.AgentName(), s.nowMS(), sessID, sessTask)
 			return werr
 		}); err != nil {
 			return nil, err
@@ -474,13 +517,7 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 			c.Kind = precedent.KindAnsweredRequest
 			c.Ref = requestRef(c.ProjectKey, number)
 			c.Answer = ans
-			if q0 := extractFirstQuestion(payload); q0 != "" && !strings.EqualFold(q0, c.Title) {
-				if c.Body == "" {
-					c.Body = q0
-				} else {
-					c.Body = q0 + "\n" + c.Body
-				}
-			}
+			c.Body = mergeQuestionBody(c.Title, c.Body, payload)
 			out = append(out, c)
 		}
 		return rows.Err()
@@ -791,6 +828,25 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 	if projKey == "" && req.Project != nil {
 		projKey = req.Project.Key
 	}
+	if projKey == "" && req.issueID.Valid {
+		var ikey string
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT p.key FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, req.issueID.Int64).Scan(&ikey); qerr == nil && ikey != "" {
+			projKey = ikey
+		}
+	}
+	if projKey == "" && actor.Session != 0 {
+		var spid sql.NullInt64
+		if serr := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM agent_sessions WHERE id = ? AND user_id = ?`, actor.Session, actor.ID()).Scan(&spid); serr == nil && spid.Valid {
+			if role, rerr := s.projectRole(ctx, s.db.R, actor, spid.Int64); rerr == nil && role >= RoleEditor {
+				if p, perr := s.projectByID(ctx, s.db.R, spid.Int64); perr == nil {
+					projKey = p.Key
+				}
+			}
+		}
+	}
+	if projKey == "" && !actor.IsAdmin() {
+		return nil, invalid("personal request %s has no project; specify -p PROJECT to promote into a project (only admins can create global knowledge)", req.Ref)
+	}
 
 	who := "a person"
 	if req.DecidedBy != nil {
@@ -890,8 +946,12 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 		if body == "" {
 			body = fmt.Sprintf("%s (Promoted from %s, decided by %s.)", decidedSummary, req.Ref, who)
 		}
+		instrProj := projKey
+		if strings.EqualFold(instrProj, "global") {
+			instrProj = ""
+		}
 		iIn := InstructionInput{
-			Project: projKey,
+			Project: instrProj,
 			Title:   &title,
 			Body:    &body,
 		}
@@ -922,6 +982,16 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 		return nil, err
 	}
 	result.LinkID = link.ID
+	matchedRef := cmp(result.TargetCode, result.TargetTitle)
+	if err := s.write(ctx, actor, func(t *tx) error {
+		sessID, sessTask := t.sessionStamp(ctx)
+		_, werr := t.ExecContext(ctx, `INSERT INTO request_precedent_events(project_id, issue_id, request_id, user_id, kind, matched_kind, matched_ref, agent, created_at, session_id, session_issue_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			nullInt(ptrInt(req.projectID)), nullInt(ptrInt(req.issueID)), req.ID, actor.ID(), "promoted", result.TargetType, matchedRef, actor.AgentName(), s.nowMS(), sessID, sessTask)
+		return werr
+	}); err != nil {
+		return nil, err
+	}
 	return &result, nil
 }
 
@@ -1110,13 +1180,12 @@ func (s *Service) RequestReport(ctx context.Context, actor *Actor, q RequestsRep
 	rep.Deflection.TotalDeflections = rep.Deflection.OpenDedupHits + rep.Deflection.PrecedentHits
 	rep.Deflection.DeflectionRate = precedent.RatePercent(rep.Deflection.TotalDeflections, questionCreated+rep.Deflection.TotalDeflections)
 
-	// 4. Promoted requests in window via knowledge_links (durable knowledge targets only).
+	// 4. Promoted requests in window recorded explicitly by PromoteRequest.
 	// #nosec G202 -- scopeWhere uses fixed SQL fragments with bound args
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT r.id)
-		FROM knowledge_links kl
-		JOIN requests r ON (kl.src_type = 'request' AND kl.src_id = r.id AND kl.dst_type IN ('design', 'glossary', 'instruction'))
-			OR (kl.dst_type = 'request' AND kl.dst_id = r.id AND kl.src_type IN ('design', 'glossary', 'instruction'))
-		WHERE `+scopeWhere+` AND kl.created_at >= ?`, append(slices.Clone(scopeArgs), since)...).Scan(&rep.Deflection.PromotedCount); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT e.request_id)
+		FROM request_precedent_events e
+		JOIN requests r ON r.id = e.request_id
+		WHERE e.kind = 'promoted' AND `+scopeWhere+` AND e.created_at >= ?`, append(slices.Clone(scopeArgs), since)...).Scan(&rep.Deflection.PromotedCount); err != nil {
 		return nil, err
 	}
 

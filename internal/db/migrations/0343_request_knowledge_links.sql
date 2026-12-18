@@ -12,15 +12,19 @@ END;
 CREATE INDEX IF NOT EXISTS requests_issue_state ON requests(issue_id, state) WHERE issue_id IS NOT NULL;
 
 CREATE TABLE request_precedent_events (
-    id           INTEGER PRIMARY KEY,
-    project_id   INTEGER REFERENCES projects(id) ON DELETE CASCADE,
-    issue_id     INTEGER REFERENCES issues(id) ON DELETE SET NULL,
-    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    kind         TEXT    NOT NULL, -- 'open_dedup', 'precedent_hit'
-    matched_kind TEXT    NOT NULL DEFAULT '', -- 'open_request', 'answered_request', 'decision', 'glossary'
-    matched_ref  TEXT    NOT NULL DEFAULT '',
-    agent        TEXT    NOT NULL DEFAULT '',
-    created_at   INTEGER NOT NULL
+    id               INTEGER PRIMARY KEY,
+    project_id       INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    issue_id         INTEGER REFERENCES issues(id) ON DELETE SET NULL,
+    request_id       INTEGER REFERENCES requests(id) ON DELETE CASCADE,
+    user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind             TEXT    NOT NULL, -- 'open_dedup', 'precedent_hit', 'promoted'
+    matched_kind     TEXT    NOT NULL DEFAULT '', -- 'open_request', 'answered_request', 'decision', 'glossary', 'instruction'
+    matched_ref      TEXT    NOT NULL DEFAULT '',
+    agent            TEXT    NOT NULL DEFAULT '',
+    created_at       INTEGER NOT NULL,
+    session_id       INTEGER REFERENCES agent_sessions(id) ON DELETE SET NULL,
+    session_issue_id INTEGER REFERENCES issues(id) ON DELETE SET NULL
 );
 
 CREATE INDEX request_precedent_events_created ON request_precedent_events(created_at, project_id);
+CREATE INDEX request_precedent_events_promoted ON request_precedent_events(kind, request_id, created_at);

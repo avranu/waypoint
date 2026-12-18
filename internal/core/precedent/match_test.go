@@ -46,10 +46,41 @@ func TestMatchOpenDuplicate(t *testing.T) {
 		{ID: 3, Ref: "WP:R-3", Title: "Decision item 0", UpdatedAt: 300},
 	}
 
-	// Exact normalized match
-	hit := MatchOpenDuplicate(Query{Title: "should we squash the database migrations before shipping"}, open)
+	// Exact normalized match on same issue
+	hit := MatchOpenDuplicate(Query{Title: "should we squash the database migrations before shipping", IssueID: 10}, open)
 	if hit == nil || hit.ID != 1 || hit.Score != 1.0 {
 		t.Fatalf("exact match: got %+v, want ID 1 score 1.0", hit)
+	}
+
+	// Issue-less vs issue-scoped must NOT dedup in either direction (5040.6).
+	if hit := MatchOpenDuplicate(Query{Title: "Should we squash the database migrations before shipping?"}, open); hit != nil {
+		t.Fatalf("unscoped query should not dedup against issue-scoped open request, got %+v", hit)
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Merge PR #680 into main?", IssueID: 10}, open); hit != nil {
+		t.Fatalf("issue-scoped query should not dedup against unscoped open request, got %+v", hit)
+	}
+
+	// Identical short question without an issue SHOULD dedup (5040.5).
+	shortOpen := []Candidate{
+		{ID: 6, Ref: "WP:R-6", Title: "Use WAL?", UpdatedAt: 600},
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Use WAL?", Question: "Use WAL?"}, shortOpen); hit == nil || hit.ID != 6 || hit.Score != 1.0 {
+		t.Fatalf("identical short unscoped question should dedup, got %+v", hit)
+	}
+
+	// Same-issue distinct follow-up questions must NOT dedup (5040.3).
+	sameIssueOpen := []Candidate{
+		{ID: 7, Ref: "WP:R-7", Title: "Enable Redis cache for sessions?", IssueID: 10, UpdatedAt: 700},
+		{ID: 8, Ref: "WP:R-8", Title: "Enable Redis cache?", IssueID: 10, UpdatedAt: 800},
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Enable Redis cache for cookies?", IssueID: 10}, sameIssueOpen); hit != nil {
+		t.Fatalf("same-issue distinct follow-up (sessions vs cookies) must not dedup, got %+v", hit)
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Enable Redis cache invalidation on user logout?", IssueID: 10}, sameIssueOpen); hit != nil {
+		t.Fatalf("specific follow-up must not collapse into shorter open question, got %+v", hit)
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Close PR #680?"}, open); hit != nil {
+		t.Fatalf("distinct action on same PR anchor must not dedup, got %+v", hit)
 	}
 
 	// Near-duplicate on same issue
@@ -185,12 +216,61 @@ func TestRankPrecedentsAndBudgets(t *testing.T) {
 		t.Fatalf("parent-only RankPrecedents = %+v, want answered request 11", parentOnly)
 	}
 
-	// Conflicting PR anchor on answered request should not produce a hit.
-	prHits := RankPrecedents(Query{Title: "Merge PR #681?"}, cands, RankOptions{})
+	// Conflicting PR anchor on answered request should not produce a hit (even on long shared titles).
+	candsWithLongPR := append(append([]Candidate{}, cands...), Candidate{
+		Kind:      KindAnsweredRequest,
+		ID:        56,
+		Ref:       "WP:R-56",
+		Title:     "Merge PR #680 into main before release?",
+		Answer:    "Yes, merge now.",
+		State:     "answered",
+		UpdatedAt: 750,
+	})
+	prHits := RankPrecedents(Query{Title: "Merge PR #681 into main before release?"}, candsWithLongPR, RankOptions{})
 	for _, h := range prHits {
-		if h.ID == 55 {
+		if h.ID == 55 || h.ID == 56 {
 			t.Fatalf("conflicting PR answered request should be suppressed: %+v", h)
 		}
+	}
+
+	// Ordinary implementation question mentioning a glossary term must NOT be deflected by the glossary entry (5040.1).
+	for _, qTitle := range []string{
+		"What SQLite pragma should we set for WAL?",
+		"What is the SQLite pragma for WAL?",
+	} {
+		gHits := RankPrecedents(Query{Title: qTitle}, []Candidate{
+			{Kind: KindGlossary, ID: 33, Title: "SQLite", Body: "Embedded relational database engine used by Waypoint.", UpdatedAt: 300},
+		}, RankOptions{})
+		if len(gHits) != 0 {
+			t.Fatalf("glossary term deflected ordinary question %q: %+v", qTitle, gHits)
+		}
+	}
+	// Definitional question about the glossary term SHOULD match.
+	for _, qTitle := range []string{"What is SQLite?", "Define SQLite", "What does SQLite mean?"} {
+		gHits := RankPrecedents(Query{Title: qTitle}, []Candidate{
+			{Kind: KindGlossary, ID: 33, Title: "SQLite", Body: "Embedded relational database engine used by Waypoint.", UpdatedAt: 300},
+		}, RankOptions{})
+		if len(gHits) != 1 || gHits[0].ID != 33 {
+			t.Fatalf("definitional query %q should match glossary term: %+v", qTitle, gHits)
+		}
+	}
+
+	// Unrelated question on the same issue or child issue must NOT be deflected by an answered request (5040.2).
+	if h := RankPrecedents(Query{Title: "Should we paint the bikeshed chartreuse?", IssueID: 42}, cands, RankOptions{}); len(h) != 0 {
+		t.Fatalf("unrelated question on same issue should not deflect: %+v", h)
+	}
+	if h := RankPrecedents(Query{Title: "Should we paint the bikeshed chartreuse?", ParentIssueID: 42}, cands, RankOptions{}); len(h) != 0 {
+		t.Fatalf("unrelated question on child issue should not deflect: %+v", h)
+	}
+	// Context retrieval (IncludeSameIssue: true, used by wp brief / wp next) still surfaces same-issue/parent answered requests.
+	if h := RankPrecedents(Query{Title: "Unrelated issue title", IssueID: 42}, cands, RankOptions{IncludeSameIssue: true}); len(h) != 1 || h[0].ID != 11 {
+		t.Fatalf("IncludeSameIssue context lookup = %+v, want answered request 11", h)
+	}
+	// Two unrelated questions mentioning the same issue key anchor must not falsely match on anchor tokens alone.
+	if h := RankPrecedents(Query{Title: "Should we rename the database column in WP-100?"}, []Candidate{
+		{Kind: KindAnsweredRequest, ID: 77, Ref: "WP:R-77", Title: "Should we deploy WP-100 to staging?", Answer: "Yes.", State: "answered"},
+	}, RankOptions{}); len(h) != 0 {
+		t.Fatalf("unrelated questions sharing only WP-100 anchor should not match: %+v", h)
 	}
 
 	// Strict token/char budget enforcement on FormatHints.
