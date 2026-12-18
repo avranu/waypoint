@@ -35,19 +35,26 @@ GOTOOLS = PATH="$$(go env GOPATH)/bin:$$PATH"
 WEBDEPS = { [ -x node_modules/.bin/tsc ] || npm ci --no-audit --no-fund; }
 
 # Under a tests slot (SLOT or WAYPOINT_SLOTS_HELD), bound golangci-lint to
-# --concurrency=2 (matching the 2-core slot quota) and Go's soft GOMEMLIMIT=2GiB
-# target (not a hard RSS cap; measured 2026-12-15 on a 1-line ./internal/core
-# edit with golangci-lint v2.16.0: unbounded 4.44 GB avg / 5.64 GB Max RSS /
-# 1.52M major page faults vs GOMEMLIMIT=2GiB 1.81 GB avg / 3.10 GB Max RSS /
-# 30 major faults; WP-2423). Unslotted callers (e.g. GitHub CI) run unthrottled.
-# --allow-parallel-runners avoids lock failures across concurrent worktrees (WP-2117).
-# The 2 is a fixed default for the default 200% slot quota; it does not follow
-# WAYPOINT_SLOT_CPU, so set GOLANGCI_CONCURRENCY to match when that is changed.
-# An exported GOMEMLIMIT wins over GOLANGCI_MEMLIMIT (empty disables it).
+# --concurrency=2 (saturates the default 150% slot quota, ceil(1.5)=2, without
+# spawning NumCPU workers) and Go's soft GOMEMLIMIT=4GiB target (not a hard RSS
+# cap). Measured 2026-12-17 on a 1-line ./internal/core edit (489k lines,
+# golangci-lint v2.16.0, --concurrency=2, CPUQuota=150%, GODEBUG=gctrace=1):
+# live heap peaks at 2.38-2.63 GB on ./internal/core (2.93 GB on ./cmd/wp
+# ./internal/core), so 2GiB fell below live heap and GC-thrashed (43% GC CPU,
+# >10m timeout; 23-33m live on a busy runner host) and 3500MiB (which CI uses in its
+# tighter-RAM, unthrottled container) still spent 25% GC CPU under local 150%
+# slot contention (>10m timeout); 4GiB completed cleanly in 9m26s (16% GC CPU,
+# 3.99 GiB Max RSS, 4 major faults) vs unbounded 9m37s (13% GC CPU, 5.54 GiB
+# Max RSS; WP-2542, following WP-2423). Unslotted callers (e.g. GitHub CI) run
+# unthrottled. --allow-parallel-runners avoids lock failures across concurrent
+# worktrees (WP-2117). The 2 is a fixed default for the default 150% slot
+# quota; it does not follow WAYPOINT_SLOT_CPU, so set GOLANGCI_CONCURRENCY to
+# match when that is changed. An exported GOMEMLIMIT wins over
+# GOLANGCI_MEMLIMIT (empty disables it).
 SLOT ?= $(shell echo ",$$WAYPOINT_SLOTS_HELD" | grep -q ",tests=" || { wp slot -h >/dev/null 2>&1 && echo wp slot run tests --; })
 SLOTTED := $(or $(SLOT),$(WAYPOINT_SLOTS_HELD))
 GOLANGCI_CONCURRENCY ?= $(if $(SLOTTED),2,)
-GOLANGCI_MEMLIMIT ?= $(if $(SLOTTED),2GiB,)
+GOLANGCI_MEMLIMIT ?= $(if $(SLOTTED),4GiB,)
 # These two narrow what golint checks, so only a make command line (as
 # .waypoint/test passes them) sets them; a stale value exported in a shell or
 # CI environment must not skip vet or scope the lint unnoticed.

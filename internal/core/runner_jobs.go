@@ -316,6 +316,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else if in.Permission == "" {
 			in.Permission = AgentEdit
 		}
+		if in.NoTools && !in.ReadOnly {
+			return n, "", nil, invalid("a no-tools job must be read-only")
+		}
 		if in.ReadOnly && (in.Push || in.Branch != "") {
 			return n, "", nil, invalid("a read-only job can't push or make a branch")
 		}

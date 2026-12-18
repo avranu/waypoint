@@ -199,12 +199,12 @@ func filterLines(lines []string, prefix string) []string {
 	return out
 }
 
-// TestWaypointTestScriptGolintScopingAndBounds verifies WP-2423 and WP-2117
-// behavior through the real .waypoint/test script and Makefile golint target:
-// scoped --new-from-rev when WP_TEST_BASE is set (omitted on .golangci.yml or
-// unset base), --concurrency=2, --allow-parallel-runners, default GOMEMLIMIT=2GiB
-// (preserving caller overrides including explicit empty), and no duplicate go vet
-// when vet already ran.
+// TestWaypointTestScriptGolintScopingAndBounds verifies WP-2423, WP-2117, and
+// WP-2542 behavior through the real .waypoint/test script and Makefile golint
+// target: scoped --new-from-rev when WP_TEST_BASE is set (omitted on
+// .golangci.yml or unset base), --concurrency=2, --allow-parallel-runners,
+// default GOMEMLIMIT=4GiB (preserving caller overrides including explicit
+// empty), and no duplicate go vet when vet already ran.
 func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 	script := requireWaypointTestScript(t)
 
@@ -235,7 +235,7 @@ func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 			t.Fatalf("want 1 golangci-lint call, got %q", gcl)
 		}
 		for _, want := range []string{
-			"GOMEMLIMIT=2GiB",
+			"GOMEMLIMIT=4GiB",
 			"--allow-parallel-runners",
 			"--concurrency=2",
 			"--new-from-rev=deadbeef1234",
@@ -256,7 +256,7 @@ func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 		lines = runScript(t, "internal/cilint/cilint.go\n", "WP_TEST_BASE=deadbeef1234", "GOMEMLIMIT=")
 		gcl = filterLines(lines, "golangci-lint ")
 		if len(gcl) != 1 || !strings.Contains(gcl[0], "GOMEMLIMIT=<unset>") {
-			t.Errorf("want explicit empty GOMEMLIMIT= to disable default 2GiB, got %q", gcl)
+			t.Errorf("want explicit empty GOMEMLIMIT= to disable default 4GiB, got %q", gcl)
 		}
 	})
 
@@ -273,7 +273,7 @@ func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 		if strings.Contains(gcl[0], "--new-from-rev") {
 			t.Errorf("golangci-lint call %q should omit --new-from-rev when WP_TEST_BASE is unset", gcl[0])
 		}
-		for _, want := range []string{"GOMEMLIMIT=2GiB", "--allow-parallel-runners", "--concurrency=2", "./internal/cilint"} {
+		for _, want := range []string{"GOMEMLIMIT=4GiB", "--allow-parallel-runners", "--concurrency=2", "./internal/cilint"} {
 			if !strings.Contains(gcl[0], want) {
 				t.Errorf("golangci-lint call %q missing %q", gcl[0], want)
 			}
@@ -332,7 +332,7 @@ func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 
 // TestMakefileGolintAndPrepushGoBounds verifies direct make golint and make
 // prepush-go invocations keep go vet and --allow-parallel-runners, apply
-// --concurrency=2 and GOMEMLIMIT=2GiB under a tests slot, and leave unslotted
+// --concurrency=2 and GOMEMLIMIT=4GiB under a tests slot, and leave unslotted
 // callers (such as GitHub CI) unthrottled.
 func TestMakefileGolintAndPrepushGoBounds(t *testing.T) {
 	repoRoot, err := filepath.Abs("../..")
@@ -359,7 +359,7 @@ func TestMakefileGolintAndPrepushGoBounds(t *testing.T) {
 				t.Fatalf("make %s: want 1 golangci-lint call, got %q", target, gcl)
 			}
 			for _, want := range []string{
-				"GOMEMLIMIT=2GiB",
+				"GOMEMLIMIT=4GiB",
 				"--allow-parallel-runners",
 				"--concurrency=2",
 				"./cmd/... ./internal/... ./web",

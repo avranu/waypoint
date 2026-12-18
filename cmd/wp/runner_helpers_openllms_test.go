@@ -436,3 +436,39 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"{\"verdi
 		t.Fatalf("mixed verify Model = %q, want haiku+openllms/kilo-vpn/meta/muse-ember-1.1:free", gotModel)
 	}
 }
+
+func TestHelperCombineNoToolsPassesOpencodeDenyAllOnOpenLLMs(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "kilo-vpn/meta/muse-ember-1.1:free")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"findings\":[],\"same\":[]}"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+	t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+	permFile := filepath.Join(t.TempDir(), "opencode-perm")
+	fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\nprintf '%s' \"$OPENCODE_PERMISSION\" > "+permFile+"\nprintf '{\"type\":\"text\",\"part\":{\"text\":\"{\\\"findings\\\":[],\\\"same\\\":[]}\"}}\\n'\n")
+
+	p := newTestProc(t)
+	h := &auditHelpers{CLI: "opencode", Model: "openllms/review", Weakest: core.ReviewFloorBar}
+	e := p.newHelpers(newRun(time.Minute), h, t.TempDir())
+	if e.skip != "" {
+		t.Fatalf("newHelpers skipped: %q", e.skip)
+	}
+	res, err := e.callHelperNoTools(context.Background(), h.Model, "combine", combineSchema, 10*time.Second)
+	if err != nil {
+		t.Fatalf("callHelperNoTools: %v", err)
+	}
+	if len(res.out) == 0 {
+		t.Fatalf("expected structured JSON answer")
+	}
+	gotPerm, err := os.ReadFile(permFile)
+	if err != nil {
+		t.Fatalf("read perm file: %v", err)
+	}
+	if !strings.Contains(string(gotPerm), `"*":"deny"`) {
+		t.Fatalf("OPENCODE_PERMISSION = %q, want \"*\":\"deny\" for NoTools OpenLLMs helper", string(gotPerm))
+	}
+}
