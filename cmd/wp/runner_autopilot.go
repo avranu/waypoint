@@ -105,7 +105,7 @@ var (
 	// who handed it over (how: --assigned for autopilot, --started for a
 	// task session), the task, how to finish it and where to start.
 	runWpNext = func(ctx context.Context, dir string, env []string, key, how string) (string, error) {
-		exe, err := os.Executable()
+		exe, err := selfToRun()
 		if err != nil {
 			return "", err
 		}

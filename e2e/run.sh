@@ -11,27 +11,89 @@ else
 fi
 [ -d node_modules/playwright ] || npm ci --no-audit --no-fund
 [ -n "${E2E_LANE:-}" ] || npx playwright install chromium >/dev/null
+# How run.sh stops what it started when it is told to stop (TERM, INT) or
+# ends (WP-2413). Everything below this shell is listed from one ps snapshot
+# before any of it is signalled: walking the tree a parent at a time loses the
+# children of a parent that dies first, as they move to init. It all gets TERM
+# together, E2E_STOP_GRACE seconds to go, then KILL. A server started by
+# server.sh is not below run.sh (server.sh exits once it answers); it is
+# stopped through its pid file. All of it stays in run.sh's process group, so
+# whoever started run.sh can still end the lot with one group signal.
+command -v ps >/dev/null || { echo "run.sh needs ps to stop what it starts" >&2; exit 2; }
+stop_grace=${E2E_STOP_GRACE:-10}
+[[ $stop_grace =~ ^[1-9][0-9]*$ ]] || { echo "E2E_STOP_GRACE=$stop_grace?" >&2; exit 2; }
+# shellcheck disable=SC2329 # below, alive and stop_tree serve the traps
+# below PID: the live processes under PID, from one ps snapshot. The
+# snapshot's own subshell, ps and awk are left out.
+below() {
+  ps -A -o pid= -o ppid= -o stat= | awk -v root="$1" -v self="$BASHPID" '
+    $3 !~ /^Z/ && $1 != self { kids[$2] = kids[$2] " " $1 }
+    END {
+      q[1] = root; n = 1
+      for (i = 1; i <= n; i++) {
+        m = split(kids[q[i]], c, " ")
+        for (j = 1; j <= m; j++) { q[++n] = c[j]; print c[j] }
+      }
+    }'
+}
+# shellcheck disable=SC2329
+# alive PID...: those of PID... still running. Not by kill -0, which a zombie
+# answers: one that moved to a PID 1 that doesn't reap (a container without an
+# init) stays a zombie. ps fails when none of them is left.
+alive() {
+  { ps -o pid= -o stat= -p "$*" || true; } | awk '$2 !~ /^Z/ { print $1 }'
+}
+# shellcheck disable=SC2329
+# stop_tree GRACE: TERM everything below this shell, wait up to GRACE seconds
+# (by the clock: on a loaded machine each round of the loop is slow) for it
+# to end, then KILL what is left of it. Called from the traps, with SIGPIPE
+# ignored: whatever reads this shell's output may be among what it stopped,
+# and a write must not end the cleanup half-way.
+stop_tree() {
+  local grace=$1 pids left end
+  pids=$(below $$)
+  [ -n "$pids" ] || return 0
+  # shellcheck disable=SC2086 # one pid per word
+  kill -TERM $pids 2>/dev/null || true
+  end=$((SECONDS + grace))
+  while :; do
+    # shellcheck disable=SC2086
+    left=$(alive $pids)
+    [ -n "$left" ] || return 0
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep 0.1
+  done
+  # shellcheck disable=SC2086
+  kill -KILL $left 2>/dev/null || true
+  echo "run.sh: still running after ${grace}s, killed: ${left//$'\n'/ }" >&2 || true
+  end=$((SECONDS + 2))
+  # shellcheck disable=SC2086
+  while [ -n "$(alive $left)" ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.1; done
+}
 if [ "${1:-}" = --shard ]; then
   lanes=${E2E_LANES:-3}
   [[ $lanes =~ ^[1-9][0-9]*$ ]] || { echo "E2E_LANES=$lanes?" >&2; exit 2; }
   [[ ${2:-} =~ ^([0-9]+)/([0-9]+)$ ]] || { echo "--shard I/N, not '${2:-}'" >&2; exit 2; }
   i=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
   pids=() ports=" " browser_pid=""
-  # shellcheck disable=SC2329 # invoked by trap EXIT
+  # shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
   cleanup_shard() {
-    local code=$?
-    trap - TERM INT EXIT
-    if [ -n "$browser_pid" ]; then
-      kill "$browser_pid" 2>/dev/null || true
-      wait "$browser_pid" 2>/dev/null || true
-    fi
-    for pid in "${pids[@]}"; do
-      kill "$pid" 2>/dev/null || true
+    local code=${1:-$?}
+    trap '' TERM INT EXIT PIPE
+    # The shard's snapshot is the one that counts: by the time a lane lists
+    # what is below it, a suite's children may already have moved to init.
+    # Lane servers are not below the shard; they are stopped next.
+    stop_tree "$stop_grace"
+    for d in "$DIR/seed" "$DIR"/lane*; do
+      if [ -f "$d/pid" ]; then
+        DIR="$d" ./server.sh stop || true
+      fi
     done
     exit "$code"
   }
   trap 'cleanup_shard' EXIT
-  trap 'trap - TERM INT; kill 0 2>/dev/null; exit 143' TERM INT
+  trap 'cleanup_shard 143' TERM
+  trap 'cleanup_shard 130' INT
 
   # Start one shared Chromium browser server for the shard so suites connect
   # instead of cold-launching Chromium 25-55 times per shard.
@@ -68,13 +130,16 @@ if [ "${1:-}" = --shard ]; then
   # each parallel lane instead of running signup once per lane.
   seed_port=$(free_port)
   ports+="$seed_port "
-  E2E_LANE=seed DIR="$DIR/seed" PORT=$seed_port ./run.sh 01-signup-flow.mjs 2>&1 | sed -u "s/^/[seed] /"
+  # Started in the background and waited for, as the lanes are: bash holds a
+  # trap until a foreground command ends, so TERM would wait for the seed.
+  (E2E_LANE=seed DIR="$DIR/seed" PORT=$seed_port ./run.sh 01-signup-flow.mjs 2>&1 | sed -u "s/^/[seed] /") &
+  wait $!
 
   # Deal suites across the N shards directly (heaviest-first, balanced between
   # shards) and let the shard's lanes pull dynamically from a shared work queue
   # via atomic mkdir claims. This prevents one shard from getting all of the
   # heaviest suites and eliminates idle straggler lanes at the tail of a shard.
-  list=$(node shard.mjs "$i/$n") || { trap '' TERM INT EXIT; kill 0 2>/dev/null; exit 2; }
+  list=$(node shard.mjs "$i/$n") || exit 2
   mapfile -t picked <<<"$list"
   [ -n "$list" ] || picked=()
   [ ${#picked[@]} -gt 0 ] || { echo "shard.mjs picked no suites" >&2; exit 2; }
@@ -111,7 +176,17 @@ if [ "${1:-}" = --shard ]; then
   exit $fail
 fi
 export PORT=${PORT:-$(free_port)}
-trap './server.sh stop' EXIT
+# shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
+cleanup_lane() {
+  local code=${1:-$?}
+  trap '' EXIT TERM INT PIPE
+  stop_tree "$stop_grace"
+  ./server.sh stop || true
+  exit "$code"
+}
+trap 'cleanup_lane' EXIT
+trap 'cleanup_lane 143' TERM
+trap 'cleanup_lane 130' INT
 ./server.sh start
 base=http://127.0.0.1:$PORT
 invite=$(grep -o "$base/invite/[A-Za-z0-9_-]*" "$DIR/server.log" | head -1 || true)
@@ -126,7 +201,10 @@ run_suite() {
   esac
   mkdir -p "$DIR/${f%.mjs}"
   start=$SECONDS
-  if ! node --import ./guard.mjs "$f" "${args[@]}" 2>&1 | tee "$DIR/${f%.mjs}.log"; then
+  # In the background and waited for, so TERM or INT stops the suite at once
+  # rather than after it (bash holds a trap until a foreground command ends).
+  (node --import ./guard.mjs "$f" "${args[@]}" 2>&1 | tee "$DIR/${f%.mjs}.log") &
+  if ! wait $!; then
     echo "FAILED: $f"
     fail=1
   fi

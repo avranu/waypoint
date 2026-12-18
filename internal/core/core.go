@@ -158,6 +158,12 @@ type Service struct {
 
 	diskSpace func(dir string) (free, total int64, err error)
 
+	// Optional server-level forge-sync /healthz URL (or WP_FORGE_SYNC_HEALTH_URL
+	// env var) probed during admin/server-wide health snapshots. Never set from
+	// per-project user input to prevent SSRF.
+	forgeSyncHealthURL  string
+	forgeSyncHTTPClient *http.Client
+
 	started time.Time
 	// neonUntil and fableUntil end the temporary escalation windows
 	// (neonEscalationUntil, fableEscalationUntil).
