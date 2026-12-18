@@ -11,11 +11,20 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
-// Quota pool identifiers stored in quota_samples.pool (WP-2241).
+// Quota pool identifiers stored in quota_samples.pool (WP-2241, WP-2572).
 const (
 	QuotaPoolClaude            = "claude"
 	QuotaPoolAntigravityGemini = "antigravity:gemini"
 	QuotaPoolAntigravity3P     = "antigravity:3p"
+	QuotaPoolCursor            = "cursor"
+
+	// Quota window span identifiers stored in quota_samples.span.
+	QuotaSpanFiveHour = "five_hour"
+	QuotaSpanSevenDay = "seven_day"
+	QuotaSpanMonthly  = "monthly"
+
+	// quotaMonth is the nominal length of a monthly/billing-period quota window.
+	quotaMonth = 30 * 24 * time.Hour
 )
 
 // quotaPoolMeta describes the known quota pools in display order.
@@ -25,6 +34,7 @@ var quotaPoolOrder = []struct {
 	{QuotaPoolClaude, "Claude Code"},
 	{QuotaPoolAntigravityGemini, "Antigravity · Gemini"},
 	{QuotaPoolAntigravity3P, "Antigravity · Claude & GPT"},
+	{QuotaPoolCursor, "Cursor · Auto / Grok"},
 }
 
 // normalizeQuotaPool canonicalizes a quota pool name (empty defaults to
