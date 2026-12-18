@@ -228,7 +228,7 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 			e.admin.User.ID, e.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID, 0)
 		if len(chain) != 2 || chain[0].CLI != GatewayCLI || chain[1].CLI != "opencode" || chain[1].Model != opencode.OpenLLMsVerify {
 			t.Fatalf("checkAuditChain at 100%% Claude quota = %+v, want [gateway/audit, opencode/%s]", chain, opencode.OpenLLMsVerify)
 		}
@@ -249,7 +249,7 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		// e.box has FeatureGatewayAudit + claude, NO opencode OpenLLMs runner.
 		// claude/haiku must NOT be appended because claudeQuotaHoldFor would hold
 		// it unclaimable until checkPatience (30m) expires.
-		chain92 := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		chain92 := e.s.checkAuditChain(e.ctx, e.admin.User.ID, 0)
 		if len(chain92) != 1 || chain92[0].CLI != GatewayCLI || chain92[0].Model != gatewayAuditModel {
 			t.Fatalf("checkAuditChain at 92%% quota with gateway runner = %+v, want [gateway/audit]", chain92)
 		}
@@ -259,7 +259,7 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		if _, err := e.s.db.W.Exec(`UPDATE quota_samples SET percent = 100 WHERE user_id = ?`, e.admin.User.ID); err != nil {
 			t.Fatal(err)
 		}
-		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID, 0)
 		if len(chain) != 1 || chain[0].CLI != GatewayCLI || chain[0].Model != gatewayAuditModel {
 			t.Fatalf("checkAuditChain at 100%% quota with gateway runner = %+v, want [gateway/audit]", chain)
 		}
@@ -292,7 +292,7 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		if _, err := e.s.db.W.Exec(`UPDATE runners SET features = '["audit"]' WHERE id = ?`, e.box.ID); err != nil {
 			t.Fatal(err)
 		}
-		chainNoGWRunner := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		chainNoGWRunner := e.s.checkAuditChain(e.ctx, e.admin.User.ID, 0)
 		if len(chainNoGWRunner) != 1 || chainNoGWRunner[0].CLI != "claude" || chainNoGWRunner[0].Model != "haiku" {
 			t.Fatalf("checkAuditChain without FeatureGatewayAudit runner = %+v, want [claude/haiku]", chainNoGWRunner)
 		}
@@ -300,9 +300,88 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 
 	t.Run("without gateway or opencode falls back cleanly to claude/haiku", func(t *testing.T) {
 		be := newBabysitEnv(t)
-		chain := be.s.checkAuditChain(be.ctx, be.admin.User.ID)
+		chain := be.s.checkAuditChain(be.ctx, be.admin.User.ID, 0)
 		if len(chain) != 1 || chain[0].CLI != "claude" || chain[0].Model != "haiku" {
 			t.Fatalf("checkAuditChain without OpenLLMs = %+v, want [claude/haiku]", chain)
+		}
+	})
+
+	t.Run("claimable claude/haiku at 99% week-end ramp stays in checkAuditChain and is claimable (5091.1)", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update")
+		e.mark(r1, "rejected")
+
+		// Seed seven_day at 99% with resets_at 15 minutes away (inside the
+		// week-end ramp so claudeQuotaHoldFor is nil and automated Claude jobs
+		// remain claimable).
+		resetsAt := e.clockNow().Add(15 * time.Minute)
+		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 99, ?, 's')`,
+			e.admin.User.ID, e.clockNow().UnixMilli(), resetsAt.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if hold, err := e.s.claudeQuotaHoldFor(e.ctx, e.s.db.R, e.admin.User.ID, e.p.ID); err != nil || hold != nil {
+			t.Fatalf("claudeQuotaHoldFor at 99%% week-end ramp = (%+v, %v), want nil", hold, err)
+		}
+		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID, e.p.ID)
+		if len(chain) != 2 || chain[0].CLI != GatewayCLI || chain[1].CLI != "claude" || chain[1].Model != "haiku" {
+			t.Fatalf("checkAuditChain at 99%% week-end ramp = %+v, want [gateway/audit, claude/haiku]", chain)
+		}
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting.")
+		e.s.Wait()
+		w1 := e.poll(e.admin, e.box, RunnerPoll{})
+		if w1.Job == nil || agentJobOf(t, w1.Job).CLI != GatewayCLI {
+			t.Fatalf("slot 0 job = %+v, want gateway/audit", w1.Job)
+		}
+		// Failing gateway/audit must fall back to claude/haiku and e.box must claim it.
+		e.finishAudit(w1.Job, "failed")
+		e.s.Wait()
+		w2 := e.poll(e.admin, e.box, RunnerPoll{})
+		if w2.Job == nil {
+			t.Fatal("expected claude/haiku fallback job to be claimable at 99% week-end ramp")
+		}
+		if j2 := agentJobOf(t, w2.Job); j2.CLI != "claude" || j2.Model != "haiku" {
+			t.Fatalf("slot 1 job = %s/%s, want claude/haiku", j2.CLI, j2.Model)
+		}
+	})
+
+	t.Run("advanceAuditNow keeps claimable claude slot at 99% week-end ramp (5091.2)", func(t *testing.T) {
+		se := newShipEnv(t, "github")
+		now := time.Date(2026, 12, 15, 23, 0, 0, 0, time.UTC)
+		se.setClock(now)
+		yes := true
+		se.runner(se.admin, "box", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureConfine}
+			r.CLIs = []RunnerCLI{
+				{Name: "claude", Version: "2.1", SignedIn: &yes},
+				{Name: "cursor", Version: "1.0", SignedIn: &yes},
+			}
+		})
+		auditModels := []string{"claude/sonnet", "cursor/gpt-5"}
+		if _, err := se.s.SetAuditModelSettings(se.ctx, se.admin, AuditModelSettingsInput{Models: &auditModels}); err != nil {
+			t.Fatal(err)
+		}
+		resetsAt := now.Add(15 * time.Minute)
+		if _, err := se.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 99, ?, 's')`,
+			se.admin.User.ID, now.UnixMilli(), resetsAt.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		au, err := se.s.RequestAudit(se.ctx, se.admin, AuditInput{Project: se.p.Key, Repo: "me/app", Target: "branch", Ref: "main"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		gotAu, err := se.s.auditRow(se.ctx, au.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotAu.Slot != 0 || gotAu.JobID == nil {
+			t.Fatalf("advanceAuditNow skipped claimable claude slot at 99%% week-end ramp: slot=%d job=%v attempts=%+v", gotAu.Slot, gotAu.JobID, gotAu.Attempts)
+		}
+		if j := agentJobForID(t, se.s, *gotAu.JobID); j.CLI != "claude" || j.Model != "sonnet" {
+			t.Fatalf("queued slot 0 job = %s/%s, want claude/sonnet", j.CLI, j.Model)
 		}
 	})
 }
@@ -421,6 +500,46 @@ func TestVerifyHeldRejectsOpenLLMsOpencodeRound(t *testing.T) {
 	v := be.s.verifyHeld(be.ctx, pr, &BabysitRound{N: 1, CLI: "opencode", Model: opencode.OpenLLMsCode}, &HeldEdit{Files: []string{".github/workflows/ci.yml"}, Patch: "diff"}, false)
 	if v.decision != heldReject || !strings.Contains(v.why, "OpenLLMs") {
 		t.Fatalf("verifyHeld(opencode) = %+v, want heldReject naming OpenLLMs", v)
+	}
+	// An assessor round whose persisted CLI still says antigravity must also
+	// fail closed when its Ran model or runner_jobs.cli indicates OpenLLMs/opencode (c10663).
+	vRan := be.s.verifyHeld(be.ctx, pr, &BabysitRound{N: 2, Assessor: true, CLI: assessorCLI, Model: assessorModel, Ran: "openllms/kilo-vpn/meta/muse-ember-1.1:free"}, &HeldEdit{Files: []string{".github/workflows/ci.yml"}, Patch: "diff"}, false)
+	if vRan.decision != heldReject || !strings.Contains(vRan.why, "OpenLLMs") {
+		t.Fatalf("verifyHeld(assessor with OpenLLMs Ran) = %+v, want heldReject naming OpenLLMs", vRan)
+	}
+	registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-held-box")
+	raw, _ := json.Marshal(AgentJob{CLI: "opencode", Model: opencode.OpenLLMsCode, Prompt: "fix", Repo: "https://git.example.com/me/app.git", Base: "feat", Branch: "feat"})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: be.admin.User.ID, Input: raw, Source: babysitSource, Timeout: 600})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob: %v", err)
+	}
+	vJob := be.s.verifyHeld(be.ctx, pr, &BabysitRound{N: 3, Job: job.ID, Assessor: true, CLI: assessorCLI, Model: assessorModel}, &HeldEdit{Files: []string{".github/workflows/ci.yml"}, Patch: "diff"}, false)
+	if vJob.decision != heldReject || !strings.Contains(vJob.why, "OpenLLMs") {
+		t.Fatalf("verifyHeld(assessor with opencode runner_job) = %+v, want heldReject naming OpenLLMs", vJob)
+	}
+}
+
+// TestRoundRunnerWaitIgnoresStaleOpencodeLimitWithoutOnlineOpenLLMsRunner proves
+// that an active opencode backoff does not hold a primary CLI round or block
+// no-runner handover when no OpenLLMs runner is online (review c10664).
+func TestRoundRunnerWaitIgnoresStaleOpencodeLimitWithoutOnlineOpenLLMsRunner(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	b := &Babysit{
+		ownerID: be.admin.User.ID,
+		limits: map[string]cliLimit{
+			"opencode": {Until: be.clockNow().Add(30 * time.Minute).UnixMilli(), At: be.clockNow().UnixMilli()},
+		},
+	}
+	// Owner has neither Antigravity nor an online OpenLLMs runner: stale
+	// opencode backoff must not return a wait (must allow normal no-runner handover).
+	if wait := be.s.roundRunnerWait(be.ctx, b, pr, assessorCLI); wait != "" {
+		t.Fatalf("roundRunnerWait(assessor, no online OpenLLMs runner) = %q, want empty", wait)
+	}
+	// Once an OpenLLMs runner IS online, opencode backoff holds the round until it lifts.
+	registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-wait-box")
+	if wait := be.s.roundRunnerWait(be.ctx, b, pr, assessorCLI); !strings.Contains(wait, "OpenCode") {
+		t.Fatalf("roundRunnerWait(assessor, online OpenLLMs runner in backoff) = %q, want OpenCode limit wait", wait)
 	}
 }
 
@@ -561,7 +680,7 @@ func TestQuotaOffUntilOverridesClaudeQuotaUnavailable(t *testing.T) {
 	}
 
 	// AuditCheck includes claude/haiku while QuotaOffUntil is active.
-	chain := be.s.checkAuditChain(be.ctx, be.admin.User.ID)
+	chain := be.s.checkAuditChain(be.ctx, be.admin.User.ID, 0)
 	if !slices.ContainsFunc(chain, func(m AgentModel) bool { return m.CLI == "claude" && m.Model == "haiku" }) {
 		t.Fatalf("checkAuditChain with QuotaOffUntil active = %+v, want claude/haiku included", chain)
 	}
@@ -589,7 +708,7 @@ func TestQuotaOffUntilOverridesClaudeQuotaUnavailable(t *testing.T) {
 	if !be.s.claudeQuotaUnavailable(be.ctx, be.admin.User.ID) {
 		t.Fatal("expected live guard hold to keep claudeQuotaUnavailable=true despite QuotaOffUntil")
 	}
-	heldChain := be.s.checkAuditChain(be.ctx, be.admin.User.ID)
+	heldChain := be.s.checkAuditChain(be.ctx, be.admin.User.ID, 0)
 	if slices.ContainsFunc(heldChain, func(m AgentModel) bool { return m.CLI == "claude" }) {
 		t.Fatalf("checkAuditChain under live guard hold = %+v, must omit claude/haiku", heldChain)
 	}

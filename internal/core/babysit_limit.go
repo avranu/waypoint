@@ -203,26 +203,6 @@ func (s *Service) claudeQuotaUnavailableQ(ctx context.Context, q queryer, uid in
 	return false
 }
 
-// claudeAuditJobHeld reports whether an automated Claude audit job for ownerID
-// (in projectID, or owner defaults when 0) would be held from runner claims by
-// claudeQuotaHoldFor or is already quota-exhausted (WP-2538).
-func (s *Service) claudeAuditJobHeld(ctx context.Context, ownerID, projectID int64) bool {
-	if ownerID == 0 {
-		return false
-	}
-	if s.claudeQuotaUnavailable(ctx, ownerID) {
-		return true
-	}
-	if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, ownerID, projectID); err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read Claude quota hold for audit routing", "owner", ownerID, "project", projectID, "err", err)
-		}
-	} else if hold != nil {
-		return true
-	}
-	return false
-}
-
 // restoreStreaks puts back the streaks from before round r, the last: it
 // replaced them with its own failed checks (babysitRound). A babysit whose
 // round went out before prev_streaks was kept takes r's checks off instead.

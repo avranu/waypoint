@@ -13,6 +13,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -427,10 +428,15 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 		return reject("no other model could check it: " + err.Error())
 	}
 	ranCLI := roundRanCLI(*r)
-	if ranCLI == "opencode" {
+	if r.Job != 0 {
+		ranCLI = s.roundJobCLI(ctx, *r)
+	}
+	if ranCLI == "opencode" || opencode.IsOpenLLMs(r.Model) || opencode.IsOpenLLMs(r.Ran) {
 		// OpenLLMs routes opencode/openllms/code dynamically across model
-		// families, so Waypoint cannot guarantee cross-family independence
-		// for auto-approving a protected-file edit (WP-ADR169, WP-2538).
+		// families over multiple turns (while Ran only captures the last
+		// response header), so Waypoint cannot guarantee cross-family
+		// independence for auto-approving a protected-file edit
+		// (WP-ADR169, WP-2538).
 		return reject("held edits from an OpenLLMs-routed opencode round require a person to review because the authoring model family is routed dynamically")
 	}
 	fam := heldMakerClaude

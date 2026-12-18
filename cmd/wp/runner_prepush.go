@@ -244,7 +244,7 @@ func overlayEnv(base []string, extra map[string]string) []string {
 	if len(extra) == 0 {
 		return base
 	}
-	out := make([]string, 0, len(base)+len(extra))
+	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
 		if _, replaced := extra[k]; replaced {

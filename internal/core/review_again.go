@@ -2953,11 +2953,13 @@ const checkGatewayQueueMax = 5 * time.Minute
 //     LLM gateway supports tasks and owner has an online gateway-audit runner.
 //  2. opencode + openllms/review-verify (with reviewFloorBar capability floor)
 //     when an online runner of owner has opencode and OpenLLMs configured.
-//  3. Local claude/haiku fallback when no OpenLLMs route is available or when
-//     automated Claude audit jobs are not held by Claude quota (omitted once an
-//     OpenLLMs route is in the chain and Claude quota holds automated jobs, so
-//     an unclaimable haiku slot cannot stall AuditCheck for checkPatience).
-func (s *Service) checkAuditChain(ctx context.Context, owner int64) []AgentModel {
+//  3. Local claude/haiku fallback whenever no OpenLLMs route is available OR
+//     claudeQuotaHoldFor would not hold an automated Claude audit job from
+//     runner claims (single source of truth with claimRunnerJob and
+//     advanceAuditNow: claimable haiku stays in the chain behind OpenLLMs,
+//     while held/unclaimable haiku is omitted so it cannot stall AuditCheck
+//     for checkPatience).
+func (s *Service) checkAuditChain(ctx context.Context, owner, projectID int64) []AgentModel {
 	var chain []AgentModel
 	var runners []*Runner
 	if owner != 0 {
@@ -2975,7 +2977,16 @@ func (s *Service) checkAuditChain(ctx context.Context, owner int64) []AgentModel
 	if hasOpencodeOpenLLMs {
 		chain = append(chain, AgentModel{CLI: "opencode", Model: opencode.OpenLLMsVerify})
 	}
-	if len(chain) == 0 || owner == 0 || !s.claudeAuditJobHeld(ctx, owner, 0) {
+	if len(chain) == 0 || owner == 0 {
+		chain = append(chain, checkChain...)
+		return chain
+	}
+	if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, owner, projectID); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota hold for check audit chain", "owner", owner, "project", projectID, "err", err)
+		}
+		chain = append(chain, checkChain...)
+	} else if hold == nil {
 		chain = append(chain, checkChain...)
 	}
 	return chain
@@ -3371,7 +3382,11 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 		model = g.x.Model
 	}
 	off := false
-	chain := s.checkAuditChain(ctx, owner)
+	var projectID int64
+	if g != nil {
+		projectID = g.pid
+	}
+	chain := s.checkAuditChain(ctx, owner, projectID)
 	var weakest string
 	if chainHasOpenLLMsBar(chain) {
 		weakest = reviewFloorBar

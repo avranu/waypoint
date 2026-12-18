@@ -2846,7 +2846,10 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 	primaryLimit := s.limitWait(ctx, b, cli)
 	primaryExhausted := cli == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)
 	hasOpenLLMsOnline := err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady)
-	opencodeLimit := s.limitWait(ctx, b, "opencode")
+	var opencodeLimit string
+	if hasOpenLLMsOnline {
+		opencodeLimit = s.limitWait(ctx, b, "opencode")
+	}
 	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
 
 	// Primary CLI is ready and neither limited nor quota-exhausted.
