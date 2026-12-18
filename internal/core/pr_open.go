@@ -831,10 +831,10 @@ func (s *Service) reviewedRound(ctx context.Context, issueID, run int64, branch 
 		if err != nil || au.Status != AuditDone {
 			continue
 		}
-		// The panel an audit asks for is on its row, but a runner may have
-		// run its job without it (another audit of the round held it,
-		// roundPanelHeldElsewhereQ): then its completeness check asked
-		// nothing (audit 4635.2).
+		// The panel an audit asks for is on its row, but its job may have run
+		// without it (yielded to another audit of the round via
+		// roundPanelHeldElsewhereQ, or omitted for exhausted Claude quota):
+		// then its completeness check asked nothing (audit 4635.2, WP-2514).
 		ranBare, err := s.ranWithoutPanel(ctx, au)
 		if err != nil {
 			s.log.WarnContext(ctx, "read whether a round's audit ran its panel", "round", id, "audit", aid, "err", err)
