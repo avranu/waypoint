@@ -718,7 +718,13 @@ func TestReviewRoundsCheckMarks(t *testing.T) {
 					t.Fatalf("after one answer out of form the check is %q with %d attempts, not asked again, %v", status, attempts, err)
 				}
 				if tc.check == "unreadable" {
-					e.endCheckText(e.box, "Findings: none.")
+					for range 4 {
+						var st string
+						if err := e.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, check).Scan(&st); err != nil || st != AuditRunning {
+							break
+						}
+						e.endCheckText(e.box, "Findings: none.")
+					}
 				} else {
 					e.endCheck(e.box, "done", tc.found...)
 				}

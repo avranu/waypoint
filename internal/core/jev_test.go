@@ -335,3 +335,107 @@ func TestDecideCoolsDownOnUpstreamQuotaAndUnsupportedModel(t *testing.T) {
 		}
 	})
 }
+
+// TestDecideFailsOverThroughChainDecider verifies WP-2516: when the gateway's
+// /v1/systemone (jev-latest) returns HTTP 400 "does not support chat",
+// Service.decide cleanly fails over through decide.ChainDecider to the free
+// reasoning classifier (and prefers a configured WAYPOINT_DECIDE_URL when set)
+// without leaving agent-filed tasks unscreened or logging persistent warnings.
+func TestDecideFailsOverThroughChainDecider(t *testing.T) {
+	t.Run("dead jev-latest fails over to free reasoning classifier", func(t *testing.T) {
+		e := newEnv(t)
+		var mu sync.Mutex
+		jevHits := 0
+		chatHits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/systemone":
+				mu.Lock()
+				jevHits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"model \"jev-latest\" does not support chat","type":"invalid_request_error","code":"invalid_request"}}`))
+				return
+			case "/v1/chat/completions":
+				mu.Lock()
+				chatHits++
+				mu.Unlock()
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				var answers []map[string]any
+				for _, f := range screenFlags {
+					answers = append(answers, map[string]any{
+						"key":         f,
+						"verdict":     "no",
+						"probability": 0.99,
+						"choice":      "",
+						"score":       0,
+					})
+				}
+				payload, _ := json.Marshal(map[string]any{"answers": answers})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": "free-classifier-1",
+					"choices": []map[string]any{{
+						"message": map[string]any{"role": "assistant", "content": string(payload)},
+					}},
+					"usage": map[string]int{"prompt_tokens": 120, "completion_tokens": 40},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		p := e.project(e.admin, "Failover", "")
+		writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
+		for _, title := range []string{"First task", "Second task"} {
+			i := e.issue(writer, IssueInput{Project: p.Key, Title: title, Description: "Tidy a helper.", Agent: "claude"})
+			e.s.bg.Wait()
+			ts := e.get(e.admin, i.Key).Safety
+			if ts == nil || ts.Verdict != SafetyClear || ts.Model != "free-reasoning · free-classifier-1" {
+				t.Fatalf("%s: safety = %+v, want clear via free-reasoning · free-classifier-1", title, ts)
+			}
+		}
+		mu.Lock()
+		jh, ch := jevHits, chatHits
+		mu.Unlock()
+		if jh != 1 {
+			t.Fatalf("/v1/systemone hit %d times, want 1 (cooled down after first 400)", jh)
+		}
+		if ch != 2 {
+			t.Fatalf("free reasoning classifier hit %d times, want 2", ch)
+		}
+	})
+
+	t.Run("configured WAYPOINT_DECIDE_URL answers before gateway jev-latest", func(t *testing.T) {
+		e := newEnv(t)
+		localHits := 0
+		localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			localHits++
+			var body struct {
+				Questions map[string]any `json:"questions"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ans := map[string]any{}
+			for k := range body.Questions {
+				ans[k] = map[string]any{"type": "noul", "noul": 0.01}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "local-jev", "answers": ans})
+		}))
+		t.Cleanup(localSrv.Close)
+
+		e.s.cfg.DecideURL = localSrv.URL
+		e.s.decideHTTP = localSrv.Client()
+		qs := map[string]jevQuestion{"q": {Type: "noul", Instructions: "Risky?"}}
+		ans, model, err := e.s.decide(e.ctx, "task_safety", "safe change", qs)
+		if err != nil {
+			t.Fatalf("decide with WAYPOINT_DECIDE_URL failed: %v", err)
+		}
+		if localHits != 1 || ans["q"].Noul != 0.01 || model != "decide-local · local-jev" {
+			t.Fatalf("got hits=%d ans=%+v model=%q", localHits, ans, model)
+		}
+	})
+}

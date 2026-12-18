@@ -29,6 +29,7 @@ func (geminiAdapter) Caps() Capabilities {
 		PreToolContext:      false, // Gemini CLI BeforeTool does not accept additionalContext
 		PostToolContext:     true,  // AfterTool accepts hookSpecificOutput.additionalContext
 		DeferredContextHook: false, // BeforeTool notes defer to AfterTool/BeforeAgent via PostToolContext
+		StopSystemMessage:   true,
 	}
 }
 
@@ -319,6 +320,10 @@ func installGroupedJSONHooks(path string, opts InstallOpts, spec groupedInstallS
 				res.Changed = true
 			}
 		}
+		if stripGroupedLegacyProtectFiles(hooks) {
+			res.Changed = true
+			res.Notes = append(res.Notes, "removed retired protect_files.py hook entry")
+		}
 		if spec.wrapHooks && len(hooks) == 0 {
 			delete(doc, "hooks")
 		}
@@ -339,6 +344,11 @@ func installGroupedJSONHooks(path string, opts InstallOpts, spec groupedInstallS
 				return res, fmt.Errorf("%s: %w, so it was left alone", path, err)
 			}
 			res.Changed = res.Changed || ch
+		}
+		if stripGroupedLegacyProtectFiles(hooks) {
+			res.LegacyDrift = true
+			res.Changed = true
+			res.Notes = append(res.Notes, "removed retired protect_files.py hook entry (replaced by wp hook run)")
 		}
 	}
 
@@ -456,6 +466,29 @@ func upsertGroupedHook(hooks map[string]any, event, command, marker string, e ho
 }
 
 func removeGroupedHook(hooks map[string]any, event, marker string) bool {
+	return removeGroupedHookFunc(hooks, event, func(cmd string) bool {
+		return strings.Contains(cmd, marker)
+	})
+}
+
+func stripGroupedLegacyProtectFiles(hooks map[string]any) bool {
+	if hooks == nil {
+		return false
+	}
+	events := make([]string, 0, len(hooks))
+	for ev := range hooks {
+		events = append(events, ev)
+	}
+	changed := false
+	for _, ev := range events {
+		if removeGroupedHookFunc(hooks, ev, IsLegacyProtectFilesCommand) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func removeGroupedHookFunc(hooks map[string]any, event string, match func(string) bool) bool {
 	if hooks == nil {
 		return false
 	}
@@ -474,13 +507,15 @@ func removeGroupedHook(hooks map[string]any, event, marker string) bool {
 		}
 		rest := []any{}
 		for _, h := range list {
-			if hm, ok := h.(map[string]any); ok && strings.Contains(fmt.Sprint(hm["command"]), marker) {
-				changed = true
-				continue
+			if hm, ok := h.(map[string]any); ok {
+				if cmd, ok := hm["command"].(string); ok && match(cmd) {
+					changed = true
+					continue
+				}
 			}
 			rest = append(rest, h)
 		}
-		// A group is dropped only when it held nothing but Waypoint's
+		// A group is dropped only when it held nothing but matched
 		// hooks; one the user left empty stays as it was.
 		if len(rest) == len(list) {
 			keep = append(keep, g)

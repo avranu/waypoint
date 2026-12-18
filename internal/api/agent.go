@@ -78,6 +78,7 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 		return nil, err
 	}
 	answered := s.svc.AnsweredRequests(r.Context(), actorFrom(r))
+	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered)
 	warning := ""
 	if !q.Peek && t != nil {
 		s.svc.NoteCrossProject(r.Context(), actorFrom(r), q.CrossProject, t)
@@ -85,7 +86,7 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 	}
 	if wantsJSON(r) {
 		if t == nil {
-			return map[string]any{"task": nil, "answered_requests": answered}, nil
+			return attachAnsweredJSON(map[string]any{"task": nil, "answered_requests": answered}, undelAnswered, relAnswered), nil
 		}
 		wf := t.Workflow
 		stepOut := t.Step
@@ -100,12 +101,8 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 			sanitized := core.SanitizeBlindStage(*stageOut)
 			stageOut = &sanitized
 		}
-		return map[string]any{"task": t.Issue, "workflow": wf, "step": stepOut, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
-			"resume": t.Resume, "answered_requests": answered, "warning": warning}, nil
-	}
-	note := ""
-	if answered > 0 {
-		note = fmt.Sprintf("\n%d answered request%s: wp request ls --answered\n", answered, map[bool]string{true: "", false: "s"}[answered == 1])
+		return attachAnsweredJSON(map[string]any{"task": t.Issue, "workflow": wf, "step": stepOut, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
+			"resume": t.Resume, "answered_requests": answered, "warning": warning}, undelAnswered, relAnswered), nil
 	}
 	if t == nil {
 		return textResponse("Nothing to do: no open task for an agent like you.\n" + note), nil

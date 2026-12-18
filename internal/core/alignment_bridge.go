@@ -245,8 +245,12 @@ func (r *recordedDecider) Decide(ctx context.Context, req decide.Request) (*deci
 	start := time.Now()
 	resp, err := r.inner.Decide(ctx, req)
 	ms := time.Since(start).Milliseconds()
+	task := aiTaskOf(ctx)
+	if task == "" {
+		task = "alignment" + decisionSuffix
+	}
 	call := aiCall{
-		task:    "alignment" + decisionSuffix,
+		task:    task,
 		model:   r.inner.Name(),
 		paid:    r.inner.Paid(),
 		outcome: "ok",
@@ -375,7 +379,7 @@ func (p *paidGatewayDecider) Decide(ctx context.Context, req decide.Request) (*d
 	}
 	cctx, sink := withUsageSink(ctx)
 	start := time.Now()
-	ans, model, err := p.s.decide(cctx, "alignment", req.State, jqs)
+	ans, model, err := p.s.decideGateway(cctx, "alignment", req.State, jqs, false)
 	tin, tout := sink.tokens()
 	if err != nil {
 		return nil, err

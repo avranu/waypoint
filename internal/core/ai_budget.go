@@ -259,6 +259,10 @@ func (s *Service) gatewayParked(ctx context.Context, pid int64) *aiWaitError {
 // priority, nil when there is none. A surplus request also waits while
 // every surplus request does (a refusal).
 func (s *Service) askParked(pid int64, names, priority string) *aiWaitError {
+	return s.askParkedTask(pid, names, priority, "")
+}
+
+func (s *Service) askParkedTask(pid int64, names, priority, task string) *aiWaitError {
 	now := s.now()
 	b := &s.aib
 	b.mu.Lock()
@@ -276,6 +280,10 @@ func (s *Service) askParked(pid int64, names, priority string) *aiWaitError {
 		if !now.Before(bp.until) {
 			delete(b.busy, k)
 			continue
+		}
+		if task != "" && k.priority == "" && k.names != jevModel && !strings.HasSuffix(task, decisionSuffix) && strings.HasSuffix(bp.task, decisionSuffix) {
+			bp.task = task
+			b.busy[k] = bp
 		}
 		if w == nil || bp.until.After(w.until) {
 			w = &aiWaitError{until: bp.until, why: "busy"}
@@ -311,7 +319,7 @@ func (s *Service) aiWait(ctx context.Context, pid int64, names string) *aiWaitEr
 	if w := s.gatewayParked(ctx, pid); w != nil {
 		return w
 	}
-	return s.askParked(pid, names, priorityOf(ctx))
+	return s.askParkedTask(pid, names, priorityOf(ctx), aiTaskOf(ctx))
 }
 
 // keyUsage reads the key's daily request limit and today's usage from the
