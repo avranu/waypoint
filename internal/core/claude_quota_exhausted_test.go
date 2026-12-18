@@ -306,12 +306,12 @@ func TestClaudeExhaustedAuditEdgeCases(t *testing.T) {
 
 	// 4. antigravityEffortForModel respects explicit model effort suffixes.
 	for model, want := range map[string]string{
-		"claude-sonnet-5-5-low":    "low",
-		"gemini-4-neon-medium":     "medium",
-		"gemini-4-neon-xhigh":      "xhigh",
-		"claude-sonnet-5-5-high":   "high",
-		"gemini-4-neon-high":       "high",
-		"gemini-pro-orchestrator":  "high",
+		"claude-sonnet-5-5-low":   "low",
+		"gemini-4-neon-medium":    "medium",
+		"gemini-4-neon-xhigh":     "xhigh",
+		"claude-sonnet-5-5-high":  "high",
+		"gemini-4-neon-high":      "high",
+		"gemini-pro-orchestrator": "high",
 	} {
 		if gotE := antigravityEffortForModel(model); gotE != want {
 			t.Errorf("antigravityEffortForModel(%q) = %q, want %q", model, gotE, want)

@@ -2293,7 +2293,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 				if ok {
 					recoveringSession = true
 					recoveredFromRound = last.N
-					recoveredAssessor = last.Assessor
+					recoveredAssessor = roundNeededCLI(last) == assessorCLI && last.Ran == ""
 				} else {
 					s.setState(ctx, b, pr, BabysitNeedsPerson, s.strandedSessionWait(ctx, b, pr, last))
 					return
@@ -2379,9 +2379,10 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	var why string
 	var recoverable bool
 	var needCLI string
+	var handedModel string
 	if wait == "" {
 		d := s.dispatchRound(ctx, b, pr, &round, &plan, churn)
-		jobID, why, recoverable, needCLI = d.job, d.why, d.recoverable, d.cli
+		jobID, why, recoverable, needCLI, handedModel = d.job, d.why, d.recoverable, d.cli, d.fallbackModel
 		switch {
 		case d.park != "":
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
@@ -2415,6 +2416,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		round.To, round.Job = "runner", jobID
 	} else {
 		round.To, round.Why, round.Recoverable, round.CLI = "session", why, recoverable, needCLI
+		if handedModel != "" && plan.rung != rungAssessor {
+			round.Ran = handedModel
+		}
 		if round.Ledger == nil {
 			if packet, err := s.workPacket(ctx, SystemActor(), pr, false); err == nil {
 				s.classifyLiveRound(ctx, b, pr, packet, &round)
@@ -2855,13 +2859,14 @@ func (s *Service) runnerGraceSpent(b *Babysit) bool {
 // none and whether that is only a failed read of the forge (worth waiting
 // out), or why the pull request parks instead.
 type dispatched struct {
-	job         int64
-	wait        string // what the round waits for on the CLI the ledger raised it to (roundRunnerWait)
-	why         string
-	cli         string // CLI that failed the runner gate on a session handover
-	transient   bool
-	recoverable bool
-	park        string
+	job           int64
+	wait          string // what the round waits for on the CLI the ledger raised it to (roundRunnerWait)
+	why           string
+	cli           string // CLI that failed the runner gate on a session handover
+	fallbackModel string // non-empty when a non-assessor round fell back to Antigravity (WP-2514)
+	transient     bool
+	recoverable   bool
+	park          string
 }
 
 // dispatchRound queues a round's agent job on the owner's runner: Claude
@@ -2878,11 +2883,11 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	// The caller has already recovered the owner (babysitRoundBy); the gate
 	// reads the owner the job goes to.
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
-		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli}
+		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli, fallbackModel: fallbackModel}
 	}
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	if err != nil {
-		return dispatched{why: err.Error(), cli: cli}
+		return dispatched{why: err.Error(), cli: cli, fallbackModel: fallbackModel}
 	}
 	// noRunner is why no runner of the owner can take a round on cli, or "".
 	noRunner := func(cli string) string {
@@ -2896,7 +2901,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return why
 	}
 	if why := noRunner(cli); why != "" {
-		return dispatched{why: why, recoverable: true, cli: cli}
+		return dispatched{why: why, recoverable: true, cli: cli, fallbackModel: fallbackModel}
 	}
 	var packet *PRTodo
 	if plan.rung == rungAssessor {
@@ -2938,12 +2943,12 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			return dispatched{why: fbWait, wait: fbWait, cli: cli}
 		}
 		if why := noRunner(cli); why != "" {
-			return dispatched{why: why, recoverable: true, cli: cli}
+			return dispatched{why: why, recoverable: true, cli: cli, fallbackModel: fallbackModel}
 		}
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return dispatched{why: err.Error(), cli: cli}
+		return dispatched{why: err.Error(), cli: cli, fallbackModel: fallbackModel}
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
 	model, effort, timeout := b.Model, babysitEffort, babysitJobTimeout
