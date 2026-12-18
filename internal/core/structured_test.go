@@ -3318,6 +3318,8 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 		}{
 			{"cursor/grok-4.7-high", "grok-4.7-high", "grok-4.7-high"},
 			{"gemini-4-neon", "gpt-5.2-codex", "gemini-4-neon"},
+			{"vendor/qwen3-coder-480b", "gemini-4-neon", "gemini-4-neon"},
+			{"claude-haiku-4-5-high", "grok-4.7-medium", trustedAuditBar},
 		} {
 			t.Run(tc.reviewer, func(t *testing.T) {
 				a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
@@ -3426,6 +3428,42 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 				}
 			})
 		}
+
+		// 6c: Multi-entry chain where entry 1 fails transiently (503) and entry 2 fails
+		// with a permanent 404 still defers transiently instead of hard-failing on chain order.
+		t.Run("transient_before_permanent_fallback_still_defers", func(t *testing.T) {
+			a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+			e := a.env
+			now := time.Date(2026, 12, 14, 21, 30, 0, 0, time.UTC)
+			e.s.k.SetClock(func() time.Time { return now })
+			llm := &stageArbiterMockLLM{
+				served: "gemini-4-neon",
+				errs: []error{
+					&llmError{status: http.StatusServiceUnavailable, body: "upstream busy"},
+					&llmError{status: http.StatusNotFound, body: "fallback model removed"},
+					nil,
+				},
+				answer: `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"Recovered.","guidance":"","followups":[]}`,
+			}
+			configureArbiterReviewChain(t, e, llm, "gemini-4-neon", "gpt-5.2-codex")
+			aud, _ := e.s.auditRow(e.ctx, audID)
+			aud.Model = "cursor/grok-4.7-high"
+			e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+				Findings: []CodeAuditFinding{{Severity: "medium", Path: "a.go", Line: 1, Title: "Item"}},
+			})
+			e.s.Wait()
+			runsMid, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+			if runsMid[0].State != StructuredStageReviewing {
+				t.Fatalf("transient 503 followed by 404 fallback must still defer, got %q", runsMid[0].State)
+			}
+			now = now.Add(2 * time.Minute)
+			e.s.reconcileReviewingStages(e.ctx)
+			e.s.Wait()
+			runsDone, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+			if runsDone[0].State != StructuredStageDone {
+				t.Fatalf("expected recovery on retry after mixed chain failure, got %q", runsDone[0].State)
+			}
+		})
 	})
 
 	// 7. Direct human `wp stage settle` after an arbiter_wait preserves the person's findings.
@@ -3470,7 +3508,7 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 	// Tier 3 flagship (rejecting Tier 2 grok-4.7-high, accepting Tier 3 gemini-4-neon), and
 	// direct humans hitting checkStructuredShipGateFor get abort guidance rather than wp request ask.
 	t.Run("unrecorded_and_nonfree_unknown_reviewer_and_person_ship_gate", func(t *testing.T) {
-		runUnk := func(t *testing.T, revModel, arbModel string) string {
+		runUnk := func(t *testing.T, revModel, arbModel string) (string, int) {
 			t.Helper()
 			a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
 			e := a.env
@@ -3495,15 +3533,15 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 					t.Errorf("agent ship gate on failed blind stage must show wp request ask, got %q", aMsg)
 				}
 			}
-			return runs[0].State
+			return runs[0].State, llm.calls
 		}
-		if st := runUnk(t, "", "gemini-4-neon"); st != StructuredStageFailed {
-			t.Fatalf("unrecorded reviewer model must stay fail-closed even for Tier 3 arbiter, got %q", st)
+		if st, calls := runUnk(t, "", "gemini-4-neon"); st != StructuredStageFailed || calls != 0 {
+			t.Fatalf("unrecorded reviewer model must short-circuit fail-closed without burning a paid call, got state=%q calls=%d", st, calls)
 		}
-		if st := runUnk(t, "vendor/mystery-flagship-9", "grok-4.7-high"); st != StructuredStageFailed {
+		if st, _ := runUnk(t, "vendor/mystery-flagship-9", "grok-4.7-high"); st != StructuredStageFailed {
 			t.Fatalf("non-free unknown reviewer must reject Tier 2 arbiter, got %q", st)
 		}
-		if st := runUnk(t, "vendor/mystery-flagship-9", "gemini-4-neon"); st != StructuredStageDone {
+		if st, _ := runUnk(t, "vendor/mystery-flagship-9", "gemini-4-neon"); st != StructuredStageDone {
 			t.Fatalf("non-free unknown reviewer should allow Tier 3 flagship cross-family arbiter, got %q", st)
 		}
 	})

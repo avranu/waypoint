@@ -981,6 +981,18 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if g := StatusGuidance([]StageRun{sanFBShip}, "WP-2521"); !strings.Contains(g, "wp ship --review WP-2521") {
 		t.Fatalf("blind fallback active ship stage must direct to wp ship --review, got %q", g)
 	}
+	// Direct human viewing an unsanitized multi-stage blind workflow with a custom final
+	// stage (StageID != "ship") gets wp ship when working and complete when all done.
+	if g := StatusGuidance(customFinalBatch, "WP-2521"); !strings.Contains(g, "wp ship WP-2521") {
+		t.Fatalf("unsanitized multi-stage blind custom final stage must direct to wp ship, got %q", g)
+	}
+	customFinalDone := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateDone, Blind: true, ReviewEnabled: true},
+		{StageIndex: 1, StageID: "verify_ship", StageName: "Verify & Ship", State: StateDone, Blind: true, ReviewEnabled: false},
+	}
+	if g := StatusGuidance(customFinalDone, "WP-2521"); !strings.Contains(g, "complete") || strings.Contains(g, "wp ship") {
+		t.Fatalf("unsanitized all-done custom final unreviewed stage must report complete, got %q", g)
+	}
 
 	// 5. FinishStageRefusal gives state-specific recovery guidance across non-working states.
 	if msg := FinishStageRefusal(nil, "WP-2521", true); !strings.Contains(msg, "wp stage start WP-2521") || !strings.Contains(msg, "wp ship WP-2521") {

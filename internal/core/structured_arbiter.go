@@ -240,8 +240,9 @@ func isFreeUnrankedModel(name string) bool {
 }
 
 func stageArbiterBar(reviewerModel string) string {
-	if strings.TrimSpace(reviewerModel) != "" {
-		rev := currentVersion(strength.Parse(reviewerModel, ""))
+	trimmed := strings.TrimSpace(reviewerModel)
+	if trimmed != "" {
+		rev := currentVersion(strength.Parse(trimmed, ""))
 		if rev.Known() {
 			// If the reviewer is stronger than trustedAuditBar (e.g. default
 			// cursor/grok-4.7-high or a Tier 3 flagship like gemini-4-neon), ask
@@ -249,18 +250,26 @@ func stageArbiterBar(reviewerModel string) string {
 			// never serves a weaker model that strength.Compare would reject.
 			trusted := currentVersion(strength.Parse(trustedAuditBar, ""))
 			if v, _ := strength.Compare(trusted, rev); v == strength.Weaker {
-				if bare := arbiterWeakestModelName(reviewerModel); bare != "" {
+				if bare := arbiterWeakestModelName(trimmed); bare != "" {
 					return bare
 				}
 			}
 			if v, _ := strength.Compare(rev, trusted); v == strength.Weaker {
+				// Tier-1 high/xhigh/max reviewers: ask for trustedAuditBar (Tier 2),
+				// which outranks Tier 1 at any effort without sending unrated
+				// effort-suffixed Tier-1 names to the gateway.
 				if rev.Effort != "" && rev.Effort != "minimal" && rev.Effort != "low" && rev.Effort != "medium" {
-					if bare := arbiterWeakestModelName(reviewerModel); bare != "" {
-						return bare
-					}
+					return trustedAuditBar
 				}
 				return reviewFloorBar
 			}
+			return trustedAuditBar
+		}
+		// Match adjudicateStageMaxRounds's Tier 3 baseline for recorded non-free
+		// unrecognized reviewers so the gateway does not serve a Tier 2 model
+		// that the post-check rejects.
+		if !strings.EqualFold(trimmed, "audit") && !isFreeUnrankedModel(trimmed) {
+			return "gemini-4-neon"
 		}
 	}
 	return trustedAuditBar
@@ -274,7 +283,7 @@ func stageArbiterRouting(stageID int64, reviewerModel string) *gatewayRouting {
 	}
 }
 
-func classifyTransientArbiterError(err error, now time.Time) (bool, time.Time) {
+func classifyTransientArbiterError(err error, attempts []ModelAttempt, now time.Time) (bool, time.Time) {
 	if err == nil {
 		return false, time.Time{}
 	}
@@ -306,30 +315,38 @@ func classifyTransientArbiterError(err error, now time.Time) (bool, time.Time) {
 			le.status >= 500 {
 			return true, now.Add(defaultArbiterRetryBackoff)
 		}
-		return false, time.Time{}
-	}
-	var me *modelError
-	if errors.As(err, &me) {
-		m := strings.ToLower(me.Error())
-		if strings.Contains(m, "not found") || strings.Contains(m, "unknown model") || strings.Contains(m, "no such model") {
-			return false, time.Time{}
+	} else {
+		var me *modelError
+		if errors.As(err, &me) {
+			m := strings.ToLower(me.Error())
+			if !strings.Contains(m, "not found") && !strings.Contains(m, "unknown model") && !strings.Contains(m, "no such model") &&
+				(strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") ||
+					strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded") ||
+					strings.Contains(m, "overloaded") || strings.Contains(m, "upstream request failed") ||
+					strings.Contains(m, "capacity") || strings.Contains(m, "bad gateway") ||
+					strings.Contains(m, "temporarily unavailable")) {
+				return true, now.Add(defaultArbiterRetryBackoff)
+			}
+		} else {
+			// Transient transport/network errors (gateway restart, TCP reset, EOF).
+			var netErr net.Error
+			var urlErr *url.Error
+			if errors.As(err, &netErr) || errors.As(err, &urlErr) ||
+				errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+				errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
+				return true, now.Add(defaultArbiterRetryBackoff)
+			}
 		}
-		if strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") ||
-			strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded") ||
-			strings.Contains(m, "overloaded") || strings.Contains(m, "upstream request failed") ||
-			strings.Contains(m, "capacity") || strings.Contains(m, "bad gateway") ||
-			strings.Contains(m, "temporarily unavailable") {
+	}
+	// If an earlier chain entry (e.g. the gateway) failed transiently before a
+	// later fallback failed with a non-transient error (e.g. 404/removed provider),
+	// keep the call transient so chain ordering never turns a gateway outage into
+	// an immediate permanent failure.
+	for _, a := range attempts {
+		switch a.Outcome {
+		case "timeout", "rate_limit", "quota", "server", "no_model_at_bar", "bad_output":
 			return true, now.Add(defaultArbiterRetryBackoff)
 		}
-		return false, time.Time{}
-	}
-	// Transient transport/network errors (gateway restart, TCP reset, EOF).
-	var netErr net.Error
-	var urlErr *url.Error
-	if errors.As(err, &netErr) || errors.As(err, &urlErr) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
-		return true, now.Add(defaultArbiterRetryBackoff)
 	}
 	return false, time.Time{}
 }
@@ -365,6 +382,17 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
+	// An unrecorded reviewer ("audit") requires Tier 4 apex (fable/mythos, both Claude),
+	// which cross-family exclusion forbids for Claude authors: short-circuit before
+	// spending a paid arbiter call that strength.Compare would inevitably reject.
+	if strings.EqualFold(strings.TrimSpace(reviewerModel), "audit") &&
+		sameModelFamily(AgentModel{CLI: "claude", Model: "fable"}, authorModel) {
+		return stageArbiterVerdict{
+			decision:  arbiterDecisionFail,
+			why:       "reviewer model was not recorded; no cross-family apex arbiter can override it",
+			unchecked: true,
+		}
+	}
 
 	canRetry := !hasArbiterRetry(cur.Reflexion)
 	canFallback := cur.StageID != "ship" && idx != len(runs)-1
@@ -382,9 +410,9 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 	}
 
 	var ans stageArbiterAnswer
-	used, _, err := s.runChain(callCtx, chain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
+	used, attempts, err := s.runChain(callCtx, chain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
 	if err != nil {
-		transient, retryAfter := classifyTransientArbiterError(err, s.now().UTC())
+		transient, retryAfter := classifyTransientArbiterError(err, attempts, s.now().UTC())
 		return stageArbiterVerdict{
 			decision:   arbiterDecisionFail,
 			why:        "stage arbiter call failed: " + kernel.Excerpt(err.Error(), 200),

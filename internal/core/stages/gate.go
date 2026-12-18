@@ -176,8 +176,9 @@ func isFinalShipStage(r StageRun, totalStages int) bool {
 	}
 	// Blind single-stage views from older servers without ActionHint have
 	// StageIndex zeroed and ReviewEnabled cleared by SanitizeBlindStage, so
-	// only match StageIndex == last when the stage is non-blind.
-	if !r.Blind && totalStages > 0 && r.StageIndex == totalStages-1 && !r.ReviewEnabled {
+	// only match StageIndex == last when either non-blind or an unsanitized
+	// multi-stage batch (e.g. a direct human viewing a blind workflow).
+	if (!r.Blind || totalStages > 1) && totalStages > 0 && r.StageIndex == totalStages-1 && !r.ReviewEnabled {
 		return true
 	}
 	return false
@@ -347,7 +348,7 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 			break
 		}
 	}
-	if allDone && len(runs) > 0 && runs[len(runs)-1].StageID == "ship" {
+	if allDone && len(runs) > 0 && isFinalShipStage(runs[len(runs)-1], len(runs)) {
 		return "Next: all structured stages are complete."
 	}
 	return fmt.Sprintf(`Next: no blocking stages remain; ship via `+"`"+`wp ship %s -m "what you did" --summary "your reply"`+"`"+`.`, issueKey)
