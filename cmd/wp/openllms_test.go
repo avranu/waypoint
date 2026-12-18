@@ -1,11 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
@@ -165,5 +173,303 @@ func TestOpenLLMsModelID(t *testing.T) {
 		if id, ok := openLLMsModelID(non); ok {
 			t.Errorf("openLLMsModelID(%q) = (%q, true), want false", non, id)
 		}
+	}
+}
+
+func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T) {
+	var (
+		gotAuth    string
+		gotPath    string
+		gotBody    map[string]any
+		failBar    bool
+		hitCounter int
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCounter++
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = nil
+		_ = json.Unmarshal(b, &gotBody)
+		if failBar {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"nothing at the quality bar"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-OpenLLMs-Model", "kilo-vpn/meta/muse-ember-1.1:free")
+		w.Header().Set("X-OpenLLMs-Bar", "weakest=deepseek-v4.1-flash;model=muse-ember-1.1;from=request")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"ok\":true}\n\n"))
+	}))
+	defer upstream.Close()
+
+	const realSecret = "real-openllms-secret-key"
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL+"/custom/v1")
+	t.Setenv("OPENLLMS_API_KEY", realSecret)
+
+	p := &runnerProc{ocFormatKnown: true, ocFormat: true}
+	drv, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:            "opencode",
+		Model:          "openllms/code",
+		Permission:     "edit_run",
+		GatewayWeakest: core.ReviewFloorBar,
+		GatewayPaid:    "fallback",
+		GatewayExclude: []string{"*claude*"},
+	}, "fix tests", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver: %v", err)
+	}
+	if drv.close == nil {
+		t.Fatal("expected drv.close for active routing proxy")
+	}
+	defer drv.close()
+
+	cfgRaw := drv.env["OPENCODE_CONFIG_CONTENT"]
+	if strings.Contains(cfgRaw, realSecret) {
+		t.Fatalf("OPENCODE_CONFIG_CONTENT leaked real API key")
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(cfgRaw), &cfg); err != nil {
+		t.Fatalf("unmarshal OPENCODE_CONFIG_CONTENT: %v", err)
+	}
+	opts := cfg["provider"].(map[string]any)["openllms"].(map[string]any)["options"].(map[string]any)
+	proxyBase := opts["baseURL"].(string)
+	proxyTok := opts["apiKey"].(string)
+	if !strings.HasPrefix(proxyBase, "http://127.0.0.1:") || !strings.HasSuffix(proxyBase, "/v1") {
+		t.Fatalf("proxyBase = %q, want http://127.0.0.1:<port>/v1", proxyBase)
+	}
+
+	// Wrong token is rejected with 401.
+	badReq, _ := http.NewRequest(http.MethodPost, proxyBase+"/chat/completions", bytes.NewReader([]byte(`{"model":"code"}`)))
+	badReq.Header.Set("Authorization", "Bearer wrong-token")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("bad auth request: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", badResp.StatusCode)
+	}
+
+	// Non-allowlisted sub-paths and methods are rejected with 404 before attaching the real API key (review c10635).
+	hitsBefore := hitCounter
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/admin/keys"},
+		{http.MethodPost, "/files"},
+		{http.MethodDelete, "/models"},
+		{http.MethodGet, "/chat/completions"},
+		{http.MethodPost, "/models"},
+		{http.MethodGet, ""},
+	} {
+		disReq, _ := http.NewRequest(tc.method, proxyBase+tc.path, nil)
+		disReq.Header.Set("Authorization", "Bearer "+proxyTok)
+		disResp, err := http.DefaultClient.Do(disReq)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		_ = disResp.Body.Close()
+		if disResp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s %s status = %d, want 404", tc.method, tc.path, disResp.StatusCode)
+		}
+	}
+	if hitCounter != hitsBefore {
+		t.Fatalf("disallowed proxy requests reached upstream %d times, want 0", hitCounter-hitsBefore)
+	}
+
+	// GET /models is allowlisted and does not overwrite servedModel.
+	modelsReq, _ := http.NewRequest(http.MethodGet, proxyBase+"/models", nil)
+	modelsReq.Header.Set("Authorization", "Bearer "+proxyTok)
+	modelsResp, err := http.DefaultClient.Do(modelsReq)
+	if err != nil {
+		t.Fatalf("GET /models: %v", err)
+	}
+	_ = modelsResp.Body.Close()
+	if modelsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /models status = %d, want 200", modelsResp.StatusCode)
+	}
+	if drv.servedModel() != "" {
+		t.Errorf("GET /models unexpectedly updated servedModel = %q", drv.servedModel())
+	}
+
+	// Valid request injects routing.weakest, routing.paid, exclude, and forwards real API key.
+	req, _ := http.NewRequest(http.MethodPost, proxyBase+"/chat/completions", bytes.NewReader([]byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`)))
+	req.Header.Set("Authorization", "Bearer "+proxyTok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), `"ok":true`) {
+		t.Fatalf("proxy response = %d %q", resp.StatusCode, string(bodyBytes))
+	}
+	if resp.Header.Get("X-OpenLLMs-Model") != "kilo-vpn/meta/muse-ember-1.1:free" {
+		t.Errorf("X-OpenLLMs-Model = %q", resp.Header.Get("X-OpenLLMs-Model"))
+	}
+	if gotAuth != "Bearer "+realSecret {
+		t.Errorf("upstream Authorization = %q, want real secret", gotAuth)
+	}
+	if gotPath != "/custom/v1/chat/completions" {
+		t.Errorf("upstream path = %q, want /custom/v1/chat/completions", gotPath)
+	}
+	routing, _ := gotBody["routing"].(map[string]any)
+	if routing["weakest"] != core.ReviewFloorBar || routing["paid"] != "fallback" {
+		t.Errorf("upstream routing = %+v", routing)
+	}
+	if ex, _ := gotBody["exclude"].([]any); len(ex) != 1 || ex[0] != "*claude*" {
+		t.Errorf("upstream exclude = %+v", gotBody["exclude"])
+	}
+
+	// Upstream 503 no_model_at_bar is surfaced cleanly by drv.finish when opencode outputs no text.
+	failBar = true
+	req2, _ := http.NewRequest(http.MethodPost, proxyBase+"/chat/completions", bytes.NewReader([]byte(`{"model":"code","routing":null}`)))
+	req2.Header.Set("Authorization", "Bearer "+proxyTok)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("503 request: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp2.StatusCode)
+	}
+	if _, _, _, ferr := drv.finish(nil); ferr == nil || !strings.Contains(ferr.Error(), "no_model_at_bar") || !strings.Contains(ferr.Error(), "opencode reported an error") {
+		t.Fatalf("drv.finish error = %v, want opencode reported an error with no_model_at_bar", ferr)
+	}
+
+	// Subsequent 200 OK clears stale proxy error, and in-band stream error takes precedence over proxy errors.
+	failBar = false
+	reqOK, _ := http.NewRequest(http.MethodPost, proxyBase+"/chat/completions", bytes.NewReader([]byte(`{"model":"code","routing":null}`)))
+	reqOK.Header.Set("Authorization", "Bearer "+proxyTok)
+	respOK, err := http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatalf("200 recovery request: %v", err)
+	}
+	_, _ = io.ReadAll(respOK.Body)
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("status after recovery = %d, want 200", respOK.StatusCode)
+	}
+	if drv.servedModel == nil || drv.servedModel() != "kilo-vpn/meta/muse-ember-1.1:free" {
+		t.Errorf("servedModel = %q, want kilo-vpn/meta/muse-ember-1.1:free", drv.servedModel())
+	}
+	drv.line([]byte(`{"type":"error","error":{"data":{"message":"context length exceeded"}}}`), newLogSink())
+	if _, _, _, ferr := drv.finish(nil); ferr == nil || !strings.Contains(ferr.Error(), "context length exceeded") {
+		t.Fatalf("drv.finish after recovery + stream error = %v, want context length exceeded", ferr)
+	}
+
+	// Closing the driver shuts down the loopback listener.
+	drv.close()
+	req3, _ := http.NewRequest(http.MethodGet, proxyBase+"/models", nil)
+	req3.Header.Set("Authorization", "Bearer "+proxyTok)
+	if r3, err := http.DefaultClient.Do(req3); err == nil {
+		_ = r3.Body.Close()
+		t.Fatalf("proxy still accepted connection after drv.close()")
+	}
+
+	// Already-cancelled context must not race on stopCtx in startOpenLLMsRoutingProxy.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	px2, err := startOpenLLMsRoutingProxy(cancelledCtx, openLLMsConfig{BaseURL: upstream.URL + "/v1", APIKey: realSecret}, openLLMsRouting{Weakest: core.ReviewFloorBar})
+	if err != nil {
+		t.Fatalf("startOpenLLMsRoutingProxy with cancelled ctx: %v", err)
+	}
+	px2.Close()
+}
+
+func TestRunnerFeatureListAdvertisesOpenLLMsWhenConfigured(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, k := range []string{"OPENLLMS_BASE_URL", "LLM_GATEWAY_URL", "OPENLLMS_API_KEY", "LLM_GATEWAY_API_KEY", "OPENLLMS_API_KEY_FILE"} {
+		t.Setenv(k, "")
+	}
+	if slices.Contains(runnerFeatureList(), core.FeatureOpenLLMs) {
+		t.Errorf("runnerFeatureList advertised %q without OpenLLMs config", core.FeatureOpenLLMs)
+	}
+	t.Setenv("OPENLLMS_BASE_URL", "https://llm.example.test")
+	t.Setenv("OPENLLMS_API_KEY", "secret")
+	if !slices.Contains(runnerFeatureList(), core.FeatureOpenLLMs) {
+		t.Errorf("runnerFeatureList missing %q when OpenLLMs is configured", core.FeatureOpenLLMs)
+	}
+}
+
+func TestExecAgentOpenLLMsRecordsServedModel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "kilo-vpn/meta/muse-ember-1.1:free")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+	t.Setenv("OPENLLMS_API_KEY", "test-secret")
+
+	remote := newGitRepo(t)
+	p := newTestProc(t)
+	fakeCLI(t, "opencode", `#!/bin/sh
+case "$*" in *"--help"*) echo "  --format  format: default or json"; exit 0;; esac
+python3 - "$OPENCODE_CONFIG_CONTENT" <<'PY'
+import json, sys, urllib.request
+cfg = json.loads(sys.argv[1])
+opts = cfg["provider"]["openllms"]["options"]
+req = urllib.request.Request(
+    opts["baseURL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "review-verify", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Authorization": "Bearer " + opts["apiKey"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+PY
+echo '{"type":"text","part":{"text":"{\"summary\":\"ok\",\"findings\":[]}"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":5,"output":2},"cost":0}}'
+`)
+	run := newRun(time.Minute)
+	o := p.execAgent(context.Background(), run, "audit", agentJob{
+		CLI:            "opencode",
+		Model:          "openllms/review-verify",
+		Prompt:         "Check marks",
+		Repo:           remote,
+		ReadOnly:       true,
+		Permission:     "read",
+		GatewayWeakest: core.ReviewFloorBar,
+		GatewayPaid:    "fallback",
+	})
+	if o.State != "done" {
+		t.Fatalf("execAgent = %+v\n%s", o, run.out.text())
+	}
+	res, _ := o.Result.(map[string]any)
+	if res["served_model"] != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+		t.Fatalf("result[served_model] = %v, want openllms/kilo-vpn/meta/muse-ember-1.1:free", res["served_model"])
+	}
+}
+
+func TestOpenLLMsProxyErrorBodyIsValidJSON(t *testing.T) {
+	rec := httptest.NewRecorder()
+	// Include quotes, backslashes, control bytes, and invalid UTF-8 bytes that
+	// fmt %q would escape as \x.. (invalid JSON, review c10647).
+	writeOpenLLMsProxyError(rec, http.StatusBadGateway, "bad \"upstream\" \x01\xff error")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var env struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("proxy error body is not valid JSON (%v): %s", err, rec.Body.String())
+	}
+	if !strings.Contains(env.Error.Message, `bad "upstream"`) {
+		t.Fatalf("decoded message = %q", env.Error.Message)
 	}
 }

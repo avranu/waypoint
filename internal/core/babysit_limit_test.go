@@ -472,21 +472,24 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		if b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
 			t.Fatalf("expected resting quota wait with default policy, got state=%s wait=%q", b.State, b.Wait)
 		}
-		// Also verify when WP-2460 quota limits are off (babysitHeld == nil),
-		// resolveRoundFallback still holds on the 100% sample instead of dispatching Claude.
+		// Also verify when WP-2460 quota limits are off (babysitHeld == nil)
+		// and a runtime Claude usage limit is recorded in auditSpent,
+		// resolveRoundFallback still holds instead of dispatching Claude
+		// (whereas QuotaOffUntil alone overrides quota_samples per WP-2538).
 		offUntil := be.clockNow().Add(2 * time.Hour)
 		if _, err := be.s.SetAutopilot(be.ctx, be.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
 			t.Fatal(err)
 		}
+		be.s.auditSpent.noteUntil(be.clockNow(), now.Add(24*time.Hour), be.admin.User.ID, claudeCLI, "sonnet")
 		be.s.Wait()
 		claudeOnly()
 		be.step()
 		b = be.babysit()
 		if b.JobID != 0 || len(be.jobs()) != 0 {
-			t.Fatalf("doomed claude job enqueued with quota limits off: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
+			t.Fatalf("doomed claude job enqueued with active runtime Claude limit: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
 		}
-		if b.State != BabysitWatching || !strings.Contains(b.Wait, "quota is full") {
-			t.Fatalf("expected watching quota wait with policy off, got state=%s wait=%q", b.State, b.Wait)
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "usage limit is active") {
+			t.Fatalf("expected watching usage-limit wait with policy off and runtime limit active, got state=%s wait=%q", b.State, b.Wait)
 		}
 	})
 

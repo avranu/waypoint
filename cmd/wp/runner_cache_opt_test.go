@@ -244,6 +244,139 @@ func TestSecondReadsBatchByFileAndFallbackOnOmission(t *testing.T) {
 	}
 }
 
+// WP-2488: single-turn NoTools jobs (such as audit combine and
+// tool-less thread replies) pass --tools "" and DISABLE_PROMPT_CACHING=1
+// without --allowedTools, CLAUDE_CODE_PROMPT_CACHE_TTL, or
+// --exclude-dynamic-system-prompt-sections, while tool-using read-only jobs
+// keep Read,Grep,Glob + 5m cache TTL.
+func TestClaudeNoToolsDisablesToolsAndPromptCaching(t *testing.T) {
+	work := t.TempDir()
+
+	nt, err := claudeDriver(agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true, Permission: "read", NoTools: true}, "reply", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nt.env[claudeDisablePromptCachingEnv] != "1" {
+		t.Errorf("NoTools %s = %q, want 1", claudeDisablePromptCachingEnv, nt.env[claudeDisablePromptCachingEnv])
+	}
+	if nt.env[runnerReadJobEnv] != "1" {
+		t.Errorf("NoTools %s = %q, want 1", runnerReadJobEnv, nt.env[runnerReadJobEnv])
+	}
+	if nt.env[claudeDisableAutoMemoryEnv] != "1" {
+		t.Errorf("NoTools %s = %q, want 1", claudeDisableAutoMemoryEnv, nt.env[claudeDisableAutoMemoryEnv])
+	}
+	if !slices.Contains(nt.args, "--disable-slash-commands") {
+		t.Errorf("NoTools args missing --disable-slash-commands: %v", nt.args)
+	}
+	if v := nt.env[claudePromptCacheTTLEnv]; v != "" {
+		t.Errorf("NoTools %s = %q, want unset", claudePromptCacheTTLEnv, v)
+	}
+	if v := nt.env[claudeSubagentPromptCacheTTLEnv]; v != "" {
+		t.Errorf("NoTools %s = %q, want unset", claudeSubagentPromptCacheTTLEnv, v)
+	}
+	if i := slices.Index(nt.args, "--tools"); i < 0 || i+1 >= len(nt.args) || nt.args[i+1] != "" {
+		t.Errorf("NoTools args missing empty --tools: %v", nt.args)
+	}
+	if i := slices.Index(nt.args, "--permission-mode"); i < 0 || i+1 >= len(nt.args) || nt.args[i+1] != "dontAsk" {
+		t.Errorf("NoTools args missing --permission-mode dontAsk: %v", nt.args)
+	}
+	if slices.Contains(nt.args, "--allowedTools") {
+		t.Errorf("NoTools args should not set --allowedTools: %v", nt.args)
+	}
+
+	// NoTools without explicit ReadOnly still resolves to read-only perm and never acceptEdits.
+	ntBare, err := claudeDriver(agentJob{CLI: "claude", NoTools: true}, "reply", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(ntBare.args, "acceptEdits") || ntBare.env[claudeDisablePromptCachingEnv] != "1" {
+		t.Errorf("bare NoTools driver = args %v env %v", ntBare.args, ntBare.env)
+	}
+
+	// Verify buildDriver omits --exclude-dynamic-system-prompt-sections on NoTools
+	// jobs and helperEnv.combine invokes claude with --tools "" and
+	// DISABLE_PROMPT_CACHING=1 while keeping tool-using helpers on 5m cache.
+	rec := fakeCLI(t, "claude", `#!/bin/sh
+case "$*" in
+  *--version*) echo "2.1.347 (Claude Code)"; exit 0 ;;
+  *"auth status"*) echo '{"loggedIn":true}'; exit 0 ;;
+  *--help*) echo "  --exclude-dynamic-system-prompt-sections"; exit 0 ;;
+esac
+printf '%s\n' "$@" > "$FAKE_OUT/args"
+printf 'disable=%s ttl=%s sub=%s\n' "$DISABLE_PROMPT_CACHING" "$CLAUDE_CODE_PROMPT_CACHE_TTL" "$CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL" > "$FAKE_OUT/env"
+cat > /dev/null
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-combine-1","result":"","structured_output":{"findings":[{"title":"Leak","path":"a.go","line":10,"severity":"high","problem":"leaks fd","from":["goals.1"]}],"same":[]},"usage":{"input_tokens":14780,"output_tokens":120,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}},"total_cost_usd":0.0028}'
+`)
+	clis := detectCLIs(context.Background())
+	p := newTestProc(t)
+	p.clis = clis
+	if !p.claudeExcludeDynamic() {
+		t.Fatalf("detectCLIs did not detect --exclude-dynamic-system-prompt-sections: %+v", clis)
+	}
+
+	drv, err := p.buildDriver(context.Background(), agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true, Permission: "read", NoTools: true}, "claude", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(drv.args, "--exclude-dynamic-system-prompt-sections") {
+		t.Errorf("NoTools buildDriver should omit --exclude-dynamic-system-prompt-sections: %v", drv.args)
+	}
+
+	e := p.newHelpers(newRun(time.Minute), &auditHelpers{CLI: "claude", Model: "haiku"}, work)
+	added, cut := e.combine(context.Background(), nil, []panelLead{
+		{ID: "goals.1", Title: "Leak", Severity: "high", Path: "a.go", Line: 10, Problem: "leaks fd", Confirmed: true, Evidence: "opened"},
+	})
+	if len(added) != 1 || len(cut) != 0 {
+		t.Fatalf("combine returned added=%d cut=%v", len(added), cut)
+	}
+	gotArgsBytes, err := os.ReadFile(filepath.Join(rec, "args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotArgs := strings.Split(strings.TrimSuffix(string(gotArgsBytes), "\n"), "\n")
+	if i := slices.Index(gotArgs, "--tools"); i < 0 || i+1 >= len(gotArgs) || gotArgs[i+1] != "" {
+		t.Errorf("combine args missing empty --tools: %q", gotArgs)
+	}
+	if slices.Contains(gotArgs, "--allowedTools") {
+		t.Errorf("combine args should not set --allowedTools: %q", gotArgs)
+	}
+	if slices.Contains(gotArgs, "--exclude-dynamic-system-prompt-sections") {
+		t.Errorf("combine args should not set --exclude-dynamic-system-prompt-sections: %q", gotArgs)
+	}
+	gotEnv, err := os.ReadFile(filepath.Join(rec, "env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gotEnv)) != "disable=1 ttl= sub=" {
+		t.Errorf("combine env = %q, want disable=1 ttl= sub=", string(gotEnv))
+	}
+
+	// Non-Claude CLIs: opencode denies all tools via OPENCODE_PERMISSION on
+	// NoTools jobs while keeping checkout reads open on normal read jobs and
+	// preserving OPENCODE_CONFIG_CONTENT (WP-2473 / WP-2488).
+	ocProc := &runnerProc{ocFormatKnown: true, ocFormat: true}
+	ocNT, err := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read", NoTools: true}, "reply", "/bin/opencode", work)
+	if err != nil {
+		t.Fatalf("opencode NoTools driver error: %v", err)
+	}
+	if !strings.Contains(ocNT.env["OPENCODE_PERMISSION"], `"*":"deny"`) {
+		t.Errorf("opencode NoTools OPENCODE_PERMISSION = %q, want * deny", ocNT.env["OPENCODE_PERMISSION"])
+	}
+	if ocNT.env["OPENCODE_CONFIG_CONTENT"] == "" {
+		t.Errorf("opencode NoTools missing OPENCODE_CONFIG_CONTENT: %v", ocNT.env)
+	}
+	ocRead, err := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read"}, "review", "/bin/opencode", work)
+	if err != nil {
+		t.Fatalf("opencode normal read driver error: %v", err)
+	}
+	if strings.Contains(ocRead.env["OPENCODE_PERMISSION"], `"*":"deny"`) {
+		t.Errorf("opencode normal read OPENCODE_PERMISSION = %q, should not deny all tools", ocRead.env["OPENCODE_PERMISSION"])
+	}
+	if ocRead.env["OPENCODE_CONFIG_CONTENT"] == "" {
+		t.Errorf("opencode normal read missing OPENCODE_CONFIG_CONTENT: %v", ocRead.env)
+	}
+}
+
 // WP-2487: headless Claude runner coding jobs (edit / edit_run, including
 // babysit and assessor rounds) raise autoCompactWindow to 500k via a single
 // --settings JSON so they don't inherit a user's personal 200k cap and

@@ -71,12 +71,33 @@ type EscapeDue struct {
 	Commits int    `json:"commits"`
 	FiledAt int64  `json:"filed_at"` // ms: the latest of its bug tasks' creation; each task's own row applies its own
 	Dir     string `json:"dir,omitempty"`
+	// Dirs are the other checkouts on the machine for the fix's project. The
+	// places may not say which repo they hold, so the runner picks the one whose
+	// origin is the fix's repo.
+	Dirs []string `json:"dirs,omitempty"`
 }
 
 type escapePlace struct {
 	project int64
+	repo    string
 	dir     string
 }
+
+const escapeMachinePlacesSQL = `SELECT s.pid, s.repo, s.cwd
+	FROM (
+		SELECT project_id AS pid, repo, cwd, last_seen_at
+		FROM agent_sessions
+		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND lower(machine) = lower(?) AND project_id IS NOT NULL
+		UNION ALL
+		SELECT i.project_id AS pid, y.repo, y.cwd, y.last_seen_at
+		FROM agent_sessions y
+		JOIN agent_runs r ON r.session_id = y.id
+		JOIN issues i ON i.id = r.issue_id
+		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND lower(y.machine) = lower(?)
+	) s
+	GROUP BY s.pid, lower(s.repo), s.cwd
+	ORDER BY max(s.last_seen_at) DESC
+	LIMIT 500`
 
 func (s *Service) escapeDuePlaces(ctx context.Context, a *Actor, machine string) ([]escapePlace, error) {
 	var out []escapePlace
@@ -90,17 +111,67 @@ func (s *Service) escapeDuePlaces(ctx context.Context, a *Actor, machine string)
 		}
 		return out, nil
 	}
-	places, err := s.sessionPlaces(ctx, a.User.ID, jobNeeds{})
+	runners, err := s.ownerRunners(ctx, a.User.ID)
+	if err != nil || len(runners) == 0 {
+		return out, err
+	}
+	var matching []*Runner
+	for _, r := range runners {
+		if strings.EqualFold(r.Name, machine) {
+			matching = append(matching, r)
+		}
+	}
+	if len(matching) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, escapeMachinePlacesSQL, a.User.ID, machine, a.User.ID, machine)
 	if err != nil {
 		return nil, err
 	}
-	for _, pl := range places {
-		if !strings.EqualFold(pl.Runner, machine) {
+	defer rows.Close()
+	hasTaggedRepo := map[int64]bool{}
+	for rows.Next() {
+		var pid int64
+		var repo, cwd string
+		if err := rows.Scan(&pid, &repo, &cwd); err != nil {
+			return nil, err
+		}
+		dir, ok := cleanDir(cwd)
+		if !ok {
 			continue
 		}
-		if p, err := s.projectByKey(ctx, pl.ProjectKey); err == nil {
-			out = append(out, escapePlace{project: p.ID, dir: pl.Dir})
+		needs := jobNeeds{dir: dir}
+		allowed := false
+		for _, r := range matching {
+			if runnerCanTake(r, needs) {
+				allowed = true
+				break
+			}
 		}
+		if !allowed {
+			continue
+		}
+		repo = strings.TrimSpace(repo)
+		if repo != "" {
+			hasTaggedRepo[pid] = true
+		}
+		out = append(out, escapePlace{project: pid, repo: repo, dir: dir})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// If a project has repo-tagged checkouts on this machine, drop legacy
+	// repo-less session rows for that project so historical records cannot
+	// trigger broad repo-unfiltered queries that pull in unmounted repos.
+	if len(hasTaggedRepo) > 0 {
+		filtered := out[:0]
+		for _, pl := range out {
+			if pl.repo == "" && hasTaggedRepo[pl.project] {
+				continue
+			}
+			filtered = append(filtered, pl)
+		}
+		out = filtered
 	}
 	return out, nil
 }
@@ -141,23 +212,35 @@ func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string
 	}
 	nPlaces = len(places)
 	tPlaces = time.Since(mark)
-	seen := map[int64]bool{}
+	seen := map[int64]*EscapeDue{}
 	for _, pl := range places {
 		if s.requireProjectRole(ctx, s.db.R, a, pl.project, RoleEditor) != nil {
 			continue
 		}
+		wantRepo := repo
+		if pl.repo != "" {
+			if wantRepo != "" && !strings.EqualFold(wantRepo, pl.repo) {
+				continue
+			}
+			wantRepo = pl.repo
+		}
 		mark = time.Now()
-		due, err := s.escapesDueIn(ctx, pl.project, repo)
+		due, err := s.escapesDueIn(ctx, pl.project, wantRepo)
 		tDue += time.Since(mark)
 		if err != nil {
 			return nil, err
 		}
 		nDue += len(due)
 		for _, d := range due {
-			if len(out) >= limit || seen[d.PR] {
+			if first, known := seen[d.PR]; known {
+				if first != nil && pl.dir != "" && pl.dir != first.Dir && !slices.Contains(first.Dirs, pl.dir) {
+					first.Dirs = append(first.Dirs, pl.dir)
+				}
 				continue
 			}
-			seen[d.PR] = true
+			if len(out) >= limit {
+				continue
+			}
 			mark = time.Now()
 			ok, err := s.mayTraceFix(ctx, a, d.PR)
 			tTrace += time.Since(mark)
@@ -166,7 +249,10 @@ func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string
 			}
 			if ok {
 				d.Dir = pl.dir
+				seen[d.PR] = d
 				out = append(out, d)
+			} else {
+				seen[d.PR] = nil
 			}
 		}
 	}

@@ -230,6 +230,9 @@ type Request struct {
 	// Refused: what the classifier refused in its session in the hour
 	// before it was filed (WP-232), for the person deciding it.
 	Refused []*ToolRefusal `json:"refused,omitempty"`
+	// AdversarialReview: asynchronous OpenLLMs adversarial review of this
+	// request's appropriateness and root-cause fit (WP-2499).
+	AdversarialReview *RequestAdversarialReview `json:"adversarial_review,omitempty"`
 	// Rules: the allow rules a person may add with an approval of an open
 	// permission request, narrowest first, to RuleRepo's
 	// .claude/settings.json (WP-233); none when no rule covers the call
@@ -262,6 +265,7 @@ type Request struct {
 	Error        string         `json:"error,omitempty"`
 	CanDecide    bool           `json:"can_decide"`
 	Runner       *RequestRunner `json:"runner,omitempty"`
+	Safety       *RequestSafety `json:"safety,omitempty"`
 	CreatedAt    time.Time      `json:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at"`
 	URL          string         `json:"url"`
@@ -321,8 +325,15 @@ type RequestInput struct {
 	Blocking bool `json:"blocking"`
 	// ClosesWhen: conditions that close the request when one holds (WP-126).
 	ClosesWhen []WatchInput `json:"closes_when"`
-	Source     string       `json:"-"` // requestAuto: filed by Waypoint from the end of a turn (WP-96)
-	envRead    *EnvReadAsk
+	// CheckPrecedent runs pre-ask open-request dedup and precedent deflection
+	// before filing a question request (WP-2515). Set by agent-facing API/MCP
+	// entry points; internal system workflows (fan-outs, babysitters, CI faults,
+	// automations) leave it false so system approval gates are never deflected.
+	CheckPrecedent bool `json:"-"`
+	// Force skips pre-ask open-request dedup and precedent deflection (WP-2515).
+	Force   bool   `json:"force,omitempty"`
+	Source  string `json:"-"` // requestAuto: filed by Waypoint from the end of a turn (WP-96)
+	envRead *EnvReadAsk
 }
 
 var requestRefRE = lazyre.New(`(?i)^(?:([^:]+):)?r-?(\d+)$`)
@@ -734,7 +745,13 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 			}
 		}
 	}
-	return s.fillWatches(ctx, ids, byID)
+	if err := s.fillWatches(ctx, ids, byID); err != nil {
+		return err
+	}
+	if err := s.fillRequestSafety(ctx, list); err != nil {
+		return err
+	}
+	return s.fillRequestReviews(ctx, ids, byID)
 }
 
 // canDecide: a person (never an agent) may decide a request when it is
@@ -947,6 +964,29 @@ func (s *Service) CreateRequest(ctx context.Context, actor *Actor, in RequestInp
 	if err := actor.CanWrite(); err != nil {
 		return nil, false, err
 	}
+	if in.CheckPrecedent && strings.TrimSpace(in.Kind) == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" &&
+		strings.TrimSpace(in.Title) != "" && len(in.Body) <= maxRequestBody && actor.Need(PermRequestsCreate) == nil {
+		if _, qerr := checkQuestions(in.Questions); qerr == nil {
+			// Run deterministic answered/decision/glossary precedent lookup before filing.
+			// Fail closed on lookup errors so transient DB/FTS failures do not silently
+			// bypass precedent deflection. When an open duplicate exists, let
+			// createRequestTx handle open dedup authoritatively.
+			res, lerr := s.LookupPrecedent(ctx, actor, PrecedentLookupInput{
+				Title:       in.Title,
+				Question:    joinQuestionsText(in.Questions),
+				Body:        in.Body,
+				Project:     in.Project,
+				Issue:       in.Issue,
+				RecordCheck: true,
+			})
+			if lerr != nil {
+				return nil, false, lerr
+			}
+			if res != nil && res.OpenDuplicate == nil && len(res.Hits) > 0 {
+				return nil, false, &PrecedentMatchError{Hits: res.Hits, HintText: res.HintText}
+			}
+		}
+	}
 	var id int64
 	var created bool
 	err := s.write(ctx, actor, func(t *tx) error {
@@ -1111,6 +1151,13 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			return dup, false, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return 0, false, err
+		}
+	}
+	if in.CheckPrecedent && in.Kind == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" {
+		if dupID, ok, err := s.findOpenDuplicateQuestionTx(ctx, t, actor, projectID, issueID, in, at); err != nil {
+			return 0, false, err
+		} else if ok {
+			return dupID, false, nil
 		}
 	}
 	var number int
