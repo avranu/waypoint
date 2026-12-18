@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button'
 import { toast, toastError } from '@/components/ui/toast'
 import { requestIcon } from '@/components/request-icons'
 import { RequestSafetyBadge } from '@/components/RequestSafetyNotice'
+import { AdversarialReviewBadge } from '@/components/RequestAdversarialReview'
 import { RequestAge } from '@/components/WaitingOnYou'
 import { QueueTab } from './agents/Queue'
 import { ProjectAutopilot } from './agents/Autopilot'
@@ -144,6 +145,7 @@ function Requests({ project, onOpen }: { project: string; onOpen: (ref: string) 
                 </span>
               </span>
               <RequestSafetyBadge safety={r.safety} />
+              <AdversarialReviewBadge review={r.adversarial_review} open={r.state === 'open'} />
               <RequestAge r={r} />
             </button>
           </li>

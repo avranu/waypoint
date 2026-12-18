@@ -413,7 +413,9 @@ func (s *Service) publishRequestSafety(ctx context.Context, r *Request, verdict 
 // fillRequestSafety attaches advisory safety assessments to a batch of loaded
 // requests. Open requests without a current assessment report pending so a
 // stale verdict is never shown as current after content changes; closed
-// requests hide pending rows.
+// requests hide pending rows. Because safety notices are strictly advisory,
+// non-cancellation load errors are logged and isolated so they never block
+// inbox or request views.
 func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error {
 	if len(list) == 0 {
 		return nil
@@ -426,7 +428,11 @@ func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error 
 	rows, err := s.db.R.QueryContext(ctx, `SELECT request_id, content_hash, verdict, flags, rules, reason, model, error, attempts, truncated, updated_at
 		FROM request_safety WHERE request_id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		s.log.WarnContext(ctx, "request safety: load batch failed; continuing without safety notices", "err", err)
+		return nil
 	}
 	byID := make(map[int64]RequestSafety, len(ids))
 	for rows.Next() {
@@ -436,7 +442,11 @@ func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error 
 		var a RequestSafety
 		if err := rows.Scan(&rid, &a.ContentHash, &a.Verdict, &flagsJSON, &rulesJSON, &a.Reason, &a.Model, &a.Error, &a.Attempts, &truncated, &at); err != nil {
 			rows.Close()
-			return err
+			if ctx.Err() != nil {
+				return err
+			}
+			s.log.WarnContext(ctx, "request safety: scan batch failed; continuing without safety notices", "err", err)
+			return nil
 		}
 		_ = json.Unmarshal([]byte(flagsJSON), &a.Flags)
 		_ = json.Unmarshal([]byte(rulesJSON), &a.Rules)
@@ -446,7 +456,11 @@ func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error 
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		s.log.WarnContext(ctx, "request safety: iterate batch failed; continuing without safety notices", "err", err)
+		return nil
 	}
 	for _, r := range list {
 		hash := requestsafety.ContentHash(requestSafetyInput(r))

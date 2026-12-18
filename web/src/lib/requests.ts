@@ -132,6 +132,33 @@ export interface RequestSafety {
   current: boolean
 }
 
+export type AdversarialReviewStatus = 'pending' | 'running' | 'done' | 'skipped' | 'error'
+export type AdversarialReviewVerdict = 'appropriate' | 'concerns' | 'misdirected'
+
+export interface RequestAdversarialFinding {
+  severity: 'high' | 'medium' | 'low'
+  category: 'root_cause' | 'calibration' | 'target' | 'risk' | 'alternative' | 'completeness'
+  title: string
+  detail: string
+}
+
+export interface RequestAdversarialReview {
+  status: AdversarialReviewStatus
+  verdict?: AdversarialReviewVerdict
+  summary?: string
+  findings?: RequestAdversarialFinding[]
+  suggested_alternative?: string
+  model?: string
+  same_family?: boolean
+  truncated?: boolean
+  error?: string
+  attempts?: number
+  created_at: string
+  started_at?: string
+  finished_at?: string
+  updated_at: string
+}
+
 export interface WRequest {
   id: number
   /** R-12 */
@@ -174,6 +201,8 @@ export interface WRequest {
   }[]
   /** What the classifier refused in its session in the hour before it was filed (WP-232); a person's read only. */
   refused?: ToolRefusal[]
+  /** Asynchronous OpenLLMs adversarial review of appropriateness and root-cause fit (WP-2499). */
+  adversarial_review?: RequestAdversarialReview
   answer?: string
   decision?: string
   note?: string
@@ -458,9 +487,30 @@ export function useRunCell(ref: string) {
 export function useRescreenRequestSafety() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (ref: string) => api.post<RequestSafety>(`/requests/${enc(ref)}/safety/rescreen`),
+    mutationFn: (ref: string) =>
+      api.post<RequestSafety | null>(`/requests/${enc(ref)}/safety/rescreen`),
     onSuccess: (safety, ref) => {
-      qc.setQueryData<WRequest>(['request', ref], (r) => (r ? { ...r, safety } : r))
+      qc.setQueryData<WRequest>(['request', ref], (r) =>
+        r
+          ? {
+              ...r,
+              safety:
+                safety ?? (r.state === 'open' ? { verdict: 'pending', current: false } : r.safety),
+            }
+          : r,
+      )
+      refresh(qc)
+    },
+    onError: (e) => (toastError(e), refresh(qc)),
+  })
+}
+
+export function useRetryRequestReview(ref: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.post<WRequest>(`/requests/${enc(ref)}/review`, {}),
+    onSuccess: (r) => {
+      qc.setQueryData<WRequest>(['request', ref], r)
       refresh(qc)
     },
     onError: (e) => (toastError(e), refresh(qc)),

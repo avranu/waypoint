@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -140,6 +141,7 @@ func (s *Service) ServerStatus(ctx context.Context, actor *Actor) (*ServerStatus
 	if err := canReadServer(actor); err != nil {
 		return nil, err
 	}
+	s.saveJobHealth(ctx)
 	now := s.now()
 	out := &ServerStatus{Version: s.cfg.Version, Started: s.started, UptimeS: int64(now.Sub(s.started).Seconds()),
 		Jobs: []JobStatus{}, Problems: []JobProblem{}, Queues: []QueueDepth{}, Collectors: []CollectorHealth{}, HookDrops: []HookDrop{}, AIKeys: []AIKeyDay{}, Warnings: []LogCount{}}
@@ -153,22 +155,27 @@ func (s *Service) ServerStatus(ctx context.Context, actor *Actor) (*ServerStatus
 	}
 	out.Previous = s.jobs.prev
 	s.jobs.mu.Unlock()
-	s.saveJobHealth(ctx)
 	var err error
 	if out.Jobs, err = s.jobHealth(ctx); err != nil {
 		return nil, fmt.Errorf("scheduled jobs: %w", err)
 	}
-	if out.Problems, err = s.jobProblems(ctx, JobProblemQuery{Limit: statusProblems}, 0); err != nil {
+	rtx, err := s.db.R.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return nil, fmt.Errorf("problems: %w", err)
 	}
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(`+persistentSQL+` AND p.acked_at IS NULL), 0)
+	defer func() { _ = rtx.Rollback() }()
+	if out.Problems, err = jobProblemsAt(ctx, rtx, JobProblemQuery{Limit: statusProblems}, 0, now.UnixMilli()); err != nil {
+		return nil, fmt.Errorf("problems: %w", err)
+	}
+	if err := rtx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(`+persistentSQL+` AND p.acked_at IS NULL), 0)
 		FROM job_problems p LEFT JOIN job_health j ON j.name = p.source WHERE p.cleared_at IS NULL`,
 		now.UnixMilli(), problemHold.Milliseconds(), problemMinCount).Scan(&out.ProblemsOpen, &out.ProblemsPersistent); err != nil {
 		return nil, fmt.Errorf("problems: %w", err)
 	}
-	if out.ProblemNoise, err = s.problemNoise(ctx, now); err != nil {
+	if out.ProblemNoise, err = problemNoiseOf(ctx, rtx, now); err != nil {
 		return nil, fmt.Errorf("problem noise: %w", err)
 	}
+	_ = rtx.Rollback()
 	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(name), ''), count(*) FROM schema_migrations`).Scan(&out.Migration, &out.Migrations); err != nil {
 		return nil, err
 	}

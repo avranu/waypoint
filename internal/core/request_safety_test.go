@@ -1197,3 +1197,55 @@ func TestRequestSafetyCoversQuestionHeaderAndWatches(t *testing.T) {
 		t.Fatalf("AddRequestWatch did not re-screen with new watch (prompts=%d)", len(llm.prompts))
 	}
 }
+
+func TestRequestSafetyHydrationNonCriticalAndComposesWithReview(t *testing.T) {
+	e := newEnv(t)
+	e.s.LLM = nil
+	p := e.project(e.admin, "Safety Review Compose", "")
+	agent := agentActor(e.admin, "claude")
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestCommand,
+		Title:   "Install curl",
+		Cells:   []CellInput{{Command: "sudo apt-get install -y curl"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	now := e.s.nowMS()
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, same_family, truncated, error, attempts, created_at, started_at, finished_at, updated_at)
+		 VALUES (?, 'done', 'concerns', 'Check package source', '[]', '', 'test/model', 0, 0, '', 1, ?, ?, ?, ?)`,
+		req.ID, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := e.s.PeekRequest(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Safety == nil || got.Safety.Verdict != RequestSafetyFlagged {
+		t.Fatalf("Safety = %+v, want flagged", got.Safety)
+	}
+	if got.AdversarialReview == nil || got.AdversarialReview.Verdict != RequestVerdictConcerns {
+		t.Fatalf("AdversarialReview = %+v, want concerns", got.AdversarialReview)
+	}
+
+	// Dropping request_safety simulates a non-cancellation DB read failure;
+	// advisory hydration must log and continue so inbox/request reads never fail.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `DROP TABLE request_safety`); err != nil {
+		t.Fatal(err)
+	}
+	gotAfter, err := e.s.PeekRequest(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatalf("PeekRequest failed when request_safety read failed: %v", err)
+	}
+	if gotAfter.Safety != nil {
+		t.Fatalf("Safety = %+v, want nil when safety load fails", gotAfter.Safety)
+	}
+	if gotAfter.AdversarialReview == nil || gotAfter.AdversarialReview.Verdict != RequestVerdictConcerns {
+		t.Fatalf("AdversarialReview = %+v, want concerns preserved after safety load failure", gotAfter.AdversarialReview)
+	}
+}
