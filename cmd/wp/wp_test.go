@@ -99,7 +99,12 @@ func TestMain(m *testing.M) {
 	for _, k := range []string{"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APPDATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_THREAD_ID", "TMUX_PANE", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", noWorktreeEnv} {
 		_ = os.Unsetenv(k)
 	}
-	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME", "WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS"} {
+	for _, k := range []string{
+		"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_CONFIG_DIR",
+		"WAYPOINT_RUNNER_CACHE", "WAYPOINT_SLOT_DIR", "WAYPOINT_TESTOUT_DIR",
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "T3CODE_HOME",
+		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_DB",
+	} {
 		_ = os.Unsetenv(k)
 	}
 	_ = os.Setenv("WP_NO_GIT", "1")
@@ -1348,6 +1353,15 @@ func TestTestMainIsolatesHomeAndGuardsSysRun(t *testing.T) {
 			t.Fatalf("%s is unset; TestMain must isolate it", k)
 		}
 		assertInside(k, v)
+	}
+	for _, k := range []string{
+		"WAYPOINT_CONFIG_DIR", "WAYPOINT_RUNNER_CACHE", "WAYPOINT_SLOT_DIR", "WAYPOINT_TESTOUT_DIR",
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "T3CODE_HOME",
+		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_DB",
+	} {
+		if v := os.Getenv(k); v != "" {
+			t.Fatalf("%s = %q; TestMain must clear host path overrides", k, v)
+		}
 	}
 	if cfgDir, err := os.UserConfigDir(); err != nil {
 		t.Fatalf("os.UserConfigDir: %v", err)
