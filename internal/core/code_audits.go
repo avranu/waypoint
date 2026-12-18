@@ -4738,11 +4738,6 @@ func (t *auditSpentTracker) active(now time.Time, ownerID int64, cli, model stri
 	return true
 }
 
-func (t *auditSpentTracker) activeCLI(now time.Time, ownerID int64, cli string) bool {
-	_, _, ok := t.activeEntryCLI(now, ownerID, cli)
-	return ok
-}
-
 func (t *auditSpentTracker) untilCLI(now time.Time, ownerID int64, cli string) time.Time {
 	u, _, _ := t.activeEntryCLI(now, ownerID, cli)
 	return u
