@@ -274,7 +274,7 @@ func (c *cli) syncKitDir(ctx context.Context, dir string, resolved *kitResolved,
 	if st != nil && !o.force && !o.check && !o.diff && st.Commit == r.Commit && slices.Equal(st.Wanted, want.Plugins) {
 		on := enabledPlugins(top)
 		capped, _ := planCompact(want.CompactWindow, readCompactHave(top))
-		if !slices.ContainsFunc(st.Managed, func(id string) bool { return !on[id] }) && len(capped) == 0 {
+		if !slices.ContainsFunc(st.Managed, func(id string) bool { return !on[id] }) && len(capped) == 0 && !c.antigravityKitNeedsSync(want) {
 			res.Skipped = true
 			res.summary = fmt.Sprintf("%s: kit %s, up to date.", repo, short7(r.Commit))
 			if !o.quiet {
@@ -304,6 +304,11 @@ func (c *cli) syncKitDir(ctx context.Context, dir string, resolved *kitResolved,
 	}
 	for _, err := range applyKitPlan(ctx, cl, top, want, plan) {
 		res.Errors = append(res.Errors, err.Error())
+	}
+	if _, agyErrs := c.syncAntigravityKitSkills(ctx, want, false, cl == nil); len(agyErrs) > 0 {
+		for _, err := range agyErrs {
+			res.Errors = append(res.Errors, err.Error())
+		}
 	}
 	if n, err := forgetGoneInstalls(want.Marketplace); err != nil {
 		_, _ = fmt.Fprintln(c.err, "wp: couldn't forget the kit installs of removed checkouts:", err)
