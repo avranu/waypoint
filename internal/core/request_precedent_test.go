@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1420,4 +1421,147 @@ func TestPromoteRequestIsAtomicOnLinkOrTelemetryFailure(t *testing.T) {
 	if got := countRows("design_notes"); got != 1 {
 		t.Fatalf("design_notes count after retry = %d, want 1", got)
 	}
+}
+
+func TestAudit5094PrecedentDeflectionRegressions(t *testing.T) {
+	t.Run("5094.1 long title over 200 runes deflects after answered", func(t *testing.T) {
+		r := newReqEnv(t)
+		longQ := "Should the background worker retry webhook deliveries with exponential backoff capped at five minutes when the downstream endpoint returns HTTP 503 during planned maintenance windows, or should it immediately park the delivery until the maintenance window ends?"
+		if len([]rune(longQ)) <= maxRequestTitle {
+			t.Fatalf("test setup: len=%d must exceed maxRequestTitle=%d", len([]rune(longQ)), maxRequestTitle)
+		}
+		first := r.ask(RequestInput{
+			Kind:      RequestQuestion,
+			Project:   r.p.Key,
+			Title:     longQ,
+			Questions: []Question{{Question: longQ}},
+		})
+		if _, err := r.s.DecideRequest(r.ctx, r.ana, first.Ref, RequestDecision{
+			Decision: "answer",
+			Answers:  []Answer{{Text: "Use exponential backoff capped at five minutes."}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Re-asking the exact same >200-rune question must deflect with PrecedentMatchError.
+		req, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:           RequestQuestion,
+			Project:        r.p.Key,
+			Title:          longQ,
+			Questions:      []Question{{Question: longQ}},
+			CheckPrecedent: true,
+		})
+		var perr *PrecedentMatchError
+		if !errors.As(err, &perr) || created || req != nil {
+			t.Fatalf("long-title re-ask: req=%+v created=%v err=%v, want PrecedentMatchError", req, created, err)
+		}
+		if len(perr.Hits) == 0 || perr.Hits[0].Ref != first.Ref {
+			t.Fatalf("hits = %+v, want %s", perr.Hits, first.Ref)
+		}
+	})
+
+	t.Run("5094.2 parent project decision and glossary deflect child project ask", func(t *testing.T) {
+		r := newReqEnv(t)
+		child, err := r.s.CreateProject(r.ctx, r.ana, ProjectInput{
+			Key:    str("SUB"),
+			Name:   str("Sub Project"),
+			Parent: Some(r.p.Key),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dKind, dTitle, dBody, dProj := "decision", "Use WAL journal mode for SQLite?", "## Decision\nAlways enable WAL.", r.p.Key
+		dec, err := r.s.CreateDesign(r.ctx, r.ana, DesignInput{
+			Project: &dProj, Kind: &dKind, Title: &dTitle, Body: &dBody,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gTerm, gDef := "Retry Budget", "Maximum retries allowed per minute."
+		if _, err := r.s.CreateGlossary(r.ctx, r.ana, GlossaryInput{
+			Project: &dProj, Term: &gTerm, Definition: &gDef,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		resDec, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+			Project: child.Key,
+			Title:   "Use WAL journal mode for SQLite?",
+		})
+		if err != nil || len(resDec.Hits) == 0 || resDec.Hits[0].Kind != precedent.KindDecision || resDec.Hits[0].Ref != dec.Code {
+			t.Fatalf("child lookup for parent decision = %+v, %v; want decision %s", resDec, err, dec.Code)
+		}
+		resGloss, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+			Project: child.Key,
+			Title:   "What is Retry Budget?",
+		})
+		if err != nil || len(resGloss.Hits) == 0 || resGloss.Hits[0].Kind != precedent.KindGlossary {
+			t.Fatalf("child lookup for parent glossary = %+v, %v; want glossary hit", resGloss, err)
+		}
+	})
+
+	t.Run("5094.3 glossary alias deflects definitional question", func(t *testing.T) {
+		r := newReqEnv(t)
+		proj := r.p.Key
+		term, def := "WAL mode", "Write-Ahead Logging journal mode for concurrent SQLite readers."
+		aliases := []string{"WAL"}
+		if _, err := r.s.CreateGlossary(r.ctx, r.ana, GlossaryInput{
+			Project: &proj, Term: &term, Aliases: &aliases, Definition: &def,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		req, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:           RequestQuestion,
+			Project:        r.p.Key,
+			Title:          "What is WAL?",
+			Questions:      []Question{{Question: "What is WAL?"}},
+			CheckPrecedent: true,
+		})
+		var perr *PrecedentMatchError
+		if !errors.As(err, &perr) || created || req != nil {
+			t.Fatalf("alias ask: req=%+v created=%v err=%v, want PrecedentMatchError", req, created, err)
+		}
+		if len(perr.Hits) == 0 || perr.Hits[0].Kind != precedent.KindGlossary || perr.Hits[0].Title != term {
+			t.Fatalf("hits = %+v, want glossary %q", perr.Hits, term)
+		}
+	})
+
+	t.Run("5094.4 exact decision found even with more than 20 FTS hits", func(t *testing.T) {
+		r := newReqEnv(t)
+		proj := r.p.Key
+		kind := "decision"
+		for i := range 25 {
+			title := fmt.Sprintf("Cache policy variant %02d", i)
+			body := "cache cache cache cache eviction strategy for subsystem"
+			if _, err := r.s.CreateDesign(r.ctx, r.ana, DesignInput{
+				Project: &proj, Kind: &kind, Title: &title, Body: &body,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		targetTitle := "Cache TTL for session tokens"
+		targetBody := "Use 15 minutes."
+		target, err := r.s.CreateDesign(r.ctx, r.ana, DesignInput{
+			Project: &proj, Kind: &kind, Title: &targetTitle, Body: &targetBody,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:           RequestQuestion,
+			Project:        r.p.Key,
+			Title:          "Cache TTL for session tokens?",
+			Questions:      []Question{{Question: "Cache TTL for session tokens?"}},
+			CheckPrecedent: true,
+		})
+		var perr *PrecedentMatchError
+		if !errors.As(err, &perr) || created || req != nil {
+			t.Fatalf("exact decision beyond 20 FTS hits: req=%+v created=%v err=%v, want PrecedentMatchError", req, created, err)
+		}
+		if len(perr.Hits) == 0 || perr.Hits[0].Ref != target.Code {
+			t.Fatalf("hits = %+v, want %s", perr.Hits, target.Code)
+		}
+	})
 }

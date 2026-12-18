@@ -28,12 +28,13 @@ const (
 
 // Query describes a question or task topic being checked for duplicates or precedent.
 type Query struct {
-	Title         string
-	Question      string
-	Body          string
-	ProjectKey    string
-	IssueID       int64
-	ParentIssueID int64
+	Title            string
+	Question         string
+	Body             string
+	ProjectKey       string
+	AncestorProjects []string
+	IssueID          int64
+	ParentIssueID    int64
 }
 
 // Candidate is an existing request, decision, or glossary term to compare against.
@@ -42,6 +43,7 @@ type Candidate struct {
 	ID         int64
 	Ref        string
 	Title      string
+	Aliases    []string
 	Body       string
 	Answer     string
 	State      string
@@ -478,6 +480,30 @@ func rankAdvisoryAnswered(q Query, cands []Candidate, maxHits int, minScore floa
 	return out
 }
 
+func knowledgeProjectAllowed(q Query, candProjectKey string) bool {
+	if candProjectKey == "" || strings.EqualFold(q.ProjectKey, candProjectKey) {
+		return true
+	}
+	for _, anc := range q.AncestorProjects {
+		if strings.EqualFold(anc, candProjectKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchGlossaryCandidate(qNormFull string, c Candidate) bool {
+	if matchGlossaryDeflection(qNormFull, Normalize(c.Title)) {
+		return true
+	}
+	for _, alias := range c.Aliases {
+		if matchGlossaryDeflection(qNormFull, Normalize(alias)) {
+			return true
+		}
+	}
+	return false
+}
+
 func rankDeflectionPrecedents(q Query, cands []Candidate, maxHits int) []Hit {
 	qFull := queryFullText(q)
 	qNormFull := Normalize(qFull)
@@ -527,7 +553,7 @@ func rankDeflectionPrecedents(q Query, cands []Candidate, maxHits int) []Hit {
 			}
 
 		case KindDecision:
-			if c.ProjectKey != "" && !strings.EqualFold(q.ProjectKey, c.ProjectKey) {
+			if !knowledgeProjectAllowed(q, c.ProjectKey) {
 				continue
 			}
 			cTitleNorm := Normalize(c.Title)
@@ -541,10 +567,10 @@ func rankDeflectionPrecedents(q Query, cands []Candidate, maxHits int) []Hit {
 			}
 
 		case KindGlossary:
-			if c.ProjectKey != "" && !strings.EqualFold(q.ProjectKey, c.ProjectKey) {
+			if !knowledgeProjectAllowed(q, c.ProjectKey) {
 				continue
 			}
-			if !matchGlossaryDeflection(qNormFull, Normalize(c.Title)) {
+			if !matchGlossaryCandidate(qNormFull, c) {
 				continue
 			}
 			score = 0.90

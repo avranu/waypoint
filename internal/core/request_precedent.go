@@ -425,13 +425,31 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 	if limit <= 0 || limit > precedent.DefaultMaxHits {
 		limit = precedent.DefaultMaxHits
 	}
+	var ancestorProjects []string
+	if projectKey != "" {
+		chain, err := s.scopeChain(ctx, s.db.R, actor, projectKey)
+		if err != nil {
+			return nil, err
+		}
+		for _, lvl := range chain[1:] {
+			if lvl.key != "" {
+				ancestorProjects = append(ancestorProjects, lvl.key)
+			}
+		}
+	}
+	title := strings.TrimSpace(in.Title)
+	body := in.Body
+	if len([]rune(title)) > maxRequestTitle {
+		title, body = splitTitle(title, body, true)
+	}
 	q := precedent.Query{
-		Title:         strings.TrimSpace(in.Title),
-		Question:      strings.TrimSpace(in.Question),
-		Body:          strings.TrimSpace(in.Body),
-		ProjectKey:    projectKey,
-		IssueID:       issueID,
-		ParentIssueID: parentIssueID,
+		Title:            title,
+		Question:         strings.TrimSpace(in.Question),
+		Body:             strings.TrimSpace(body),
+		ProjectKey:       projectKey,
+		AncestorProjects: ancestorProjects,
+		IssueID:          issueID,
+		ParentIssueID:    parentIssueID,
 	}
 	if issueID > 0 && q.Title == "" && q.Question == "" {
 		q.Title = strings.TrimSpace(issueTitle)
@@ -605,10 +623,20 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 
 func (s *Service) gatherDesignPrecedentCandidates(ctx context.Context, actor *Actor, projectKey, ftsQ string) ([]precedent.Candidate, error) {
 	var notes []*DesignNote
+	seen := map[int64]bool{}
+	appendApproved := func(list []*DesignNote) {
+		for _, n := range list {
+			// Only surface approved / requested active decisions as authoritative precedent.
+			if n.Approved && !seen[n.ID] {
+				seen[n.ID] = true
+				notes = append(notes, n)
+			}
+		}
+	}
 	for _, kind := range []struct {
 		name  string
 		limit int
-	}{{"decision", 20}, {"principle", 10}} {
+	}{{"decision", 200}, {"principle", 100}} {
 		list, err := s.ListDesign(ctx, actor, DesignQuery{
 			Project: projectKey,
 			Kind:    kind.name,
@@ -619,11 +647,24 @@ func (s *Service) gatherDesignPrecedentCandidates(ctx context.Context, actor *Ac
 		if err != nil {
 			return nil, err
 		}
-		for _, n := range list {
-			// Only surface approved / requested active decisions as authoritative precedent.
-			if n.Approved {
-				notes = append(notes, n)
+		appendApproved(list)
+		// If FTS hit the cap, also scan active notes in scope without FTS so an
+		// exact-title decision is not missed behind higher-bm25 body mentions.
+		if len(list) >= kind.limit {
+			allLimit := 500
+			if kind.name == "principle" {
+				allLimit = 200
 			}
+			all, err := s.ListDesign(ctx, actor, DesignQuery{
+				Project: projectKey,
+				Kind:    kind.name,
+				Status:  "active",
+				Limit:   allLimit,
+			})
+			if err != nil {
+				return nil, err
+			}
+			appendApproved(all)
 		}
 	}
 	if len(notes) == 0 {
@@ -674,13 +715,33 @@ func (s *Service) gatherDesignPrecedentCandidates(ctx context.Context, actor *Ac
 }
 
 func (s *Service) gatherGlossaryPrecedentCandidates(ctx context.Context, actor *Actor, projectKey, ftsQ string) ([]precedent.Candidate, error) {
+	const ftsLimit = 200
 	list, err := s.ListGlossary(ctx, actor, GlossaryQuery{
 		Project: projectKey,
 		Text:    ftsQ,
-		Limit:   20,
+		Limit:   ftsLimit,
 	})
 	if err != nil {
 		return nil, err
+	}
+	seen := make(map[int64]bool, len(list))
+	for _, g := range list {
+		seen[g.ID] = true
+	}
+	if len(list) >= ftsLimit {
+		all, err := s.ListGlossary(ctx, actor, GlossaryQuery{
+			Project: projectKey,
+			Limit:   500,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range all {
+			if !seen[g.ID] {
+				seen[g.ID] = true
+				list = append(list, g)
+			}
+		}
 	}
 	out := make([]precedent.Candidate, 0, len(list))
 	for idx, g := range list {
@@ -688,6 +749,7 @@ func (s *Service) gatherGlossaryPrecedentCandidates(ctx context.Context, actor *
 			Kind:       precedent.KindGlossary,
 			ID:         g.ID,
 			Title:      g.Term,
+			Aliases:    g.Aliases,
 			Body:       g.Definition,
 			ProjectKey: g.ProjectKey,
 			UpdatedAt:  g.UpdatedAt.UnixMilli(),
