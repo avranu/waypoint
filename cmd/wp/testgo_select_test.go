@@ -377,6 +377,26 @@ func TestGoSelectionCommandsPreservesExplicitRunFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("args and unknown test-binary flags are placed after packages", func(t *testing.T) {
+		got := sel.commands([]string{"-v", "-args", "-run", "TestX"})
+		want := [][]string{
+			{"go", "test", "-count=1", "-v", "./a", "-args", "-run", "TestX"},
+			{"go", "test", "-count=1", "-v", "-run", "^(TestX|TestY)$", "./h1", "-args", "-run", "TestX"},
+			{"go", "test", "-count=1", "-v", "-run", "^$", "./h2", "-args", "-run", "TestX"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("-args placement:\ngot  %v\nwant %v", got, want)
+		}
+
+		got = sel.commands([]string{"-v", "-update", "-run", "TestX"})
+		want = [][]string{
+			{"go", "test", "-count=1", "-v", "./a", "./h1", "./h2", "-update", "-run", "TestX"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("unknown flag + -run placement:\ngot  %v\nwant %v", got, want)
+		}
+	})
+
 	if got := (goSelection{}).commands([]string{"-run", "TestX"}); len(got) != 0 {
 		t.Errorf("empty selection with -run: %v", got)
 	}

@@ -440,10 +440,43 @@ func TestWpTestGoExplicitRunNotOverwrittenOnHeavyPackage(t *testing.T) {
 		t.Errorf("WP_TEST_NO_TEST was written despite explicit -run running tests")
 	}
 
-	// Passing a package argument after -- would cause go test to silently drop
-	// selected packages after -run; wp test go refuses it with a clear message.
-	_, errs, err = runWpTest(t, "go", "--", "-v", "-count=1", "./h", "-run", "^TestWanted$")
-	if err == nil || (!strings.Contains(err.Error(), "unexpected package") && !strings.Contains(errs, "unexpected package")) {
-		t.Errorf("expected refusal for package arg after --, got err=%v stderr=%q", err, errs)
+	// A non-matching explicit -run runs no tests: it prints NO TESTS RAN,
+	// writes WP_TEST_NO_TEST so a parent wp test does not record a pass, and
+	// records Outcome=empty (not pass).
+	emptyNote := filepath.Join(t.TempDir(), "empty-note")
+	t.Setenv(envTestNoTest, emptyNote)
+	out, errs, err = runWpTest(t, "go", "--", "-run", "^NoSuchTest$")
+	if err != nil {
+		t.Fatalf("wp test go with non-matching -run failed: %v\nout:\n%s\nerr:\n%s", err, out, errs)
+	}
+	if !strings.Contains(out, "NO TESTS RAN") {
+		t.Errorf("expected NO TESTS RAN for non-matching -run, got:\n%s", out)
+	}
+	if b, err := os.ReadFile(emptyNote); err != nil || len(strings.TrimSpace(string(b))) == 0 {
+		t.Errorf("expected WP_TEST_NO_TEST to be written for non-matching -run, got %q (%v)", b, err)
+	}
+	if runs := readTestRuns(testRunsPath()); len(runs) == 0 || runs[len(runs)-1].Outcome != runEmpty {
+		t.Errorf("expected latest recorded run to have outcome %q, got %+v", runEmpty, runs)
+	}
+
+	// Passing -args after -- still runs selected packages (packages precede -args).
+	out, errs, err = runWpTest(t, "go", "--", "-run", "^TestWanted$", "-args", "./h")
+	if err != nil {
+		t.Fatalf("wp test go with -args failed: %v\nout:\n%s\nerr:\n%s", err, out, errs)
+	}
+	if !strings.Contains(out, "PASS: 1 tests") {
+		t.Errorf("expected -args tail after selected packages to pass TestWanted, got:\n%s", out)
+	}
+
+	// Passing a package argument after -- (including before an unknown flag)
+	// would cause go test to silently drop selected packages; wp test go refuses it.
+	for _, args := range [][]string{
+		{"go", "--", "-v", "-count=1", "./h", "-run", "^TestWanted$"},
+		{"go", "--", "./h", "-unknown"},
+	} {
+		_, errs, err = runWpTest(t, args...)
+		if err == nil || (!strings.Contains(err.Error(), "unexpected package") && !strings.Contains(errs, "unexpected package")) {
+			t.Errorf("wp test %v: expected refusal for package arg after --, got err=%v stderr=%q", args, err, errs)
+		}
 	}
 }

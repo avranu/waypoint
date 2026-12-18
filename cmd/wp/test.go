@@ -573,9 +573,13 @@ func cmdTestGo(c *cli, args []string) error {
 	compileOnly := sel.compileOnly() && !explicitRun
 	rec.compileOnly = compileOnly
 	rec.finish(res, code)
-	if compileOnly && code == 0 && res.outcome() != runFail {
-		noteNoTest("the Go packages were only compiled and no test ran")
-		c.println("wp test go: only compiled, no test ran; not recorded as a pass.")
+	if code == 0 && res.outcome() != runFail {
+		if compileOnly {
+			noteNoTest("the Go packages were only compiled and no test ran")
+			c.println("wp test go: only compiled, no test ran; not recorded as a pass.")
+		} else if res.outcome() == runEmpty {
+			noteNoTest("no Go test matched the -run filter")
+		}
 	}
 	if code != 0 || res.outcome() == runFail {
 		c.withheld(dropped)
