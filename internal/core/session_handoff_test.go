@@ -243,13 +243,263 @@ func TestSessionHandoffPersistsOnReleaseAndLapsedClaim(t *testing.T) {
 		t.Fatalf("expected lapsed snapshot with branch feat/lap-2, got %+v err=%v", lapsedSnap, err)
 	}
 
-	// Resuming after lapse injects the preserved handoff state.
+	// Resuming after lapse on feat/lap-2 must NOT carry stale uncommitted files
+	// or TreeHash from the earlier feat/rel-1 checkout.
 	msg, err := e.s.AgentResume(e.ctx, sess2, task.Key, "")
 	if err != nil {
 		t.Fatalf("AgentResume after lapse: %v", err)
 	}
-	if !strings.Contains(msg, "branch=feat/lap-2") || !strings.Contains(msg, "M a.go") {
-		t.Errorf("resumed message after lapse missing carried checkout state:\n%s", msg)
+	if !strings.Contains(msg, "branch=feat/lap-2") {
+		t.Errorf("resumed message after lapse missing feat/lap-2:\n%s", msg)
+	}
+	if strings.Contains(msg, "M a.go") {
+		t.Errorf("resumed message on feat/lap-2 leaked stale uncommitted file from feat/rel-1:\n%s", msg)
+	}
+}
+
+func TestSessionHandoffReviewRegressions(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	e.s.SetClock(func() time.Time { return now })
+
+	pub := e.project(e.admin, "Public", "")
+	priv := e.project(e.admin, "Private", "")
+	viewer, err := e.s.CreateUser(e.ctx, SystemActor(), CreateUserInput{
+		Username: "viewer1", Email: "v1@example.com", Password: "correct-horse-battery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetMember(e.ctx, e.admin, pub.Key, viewer.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	viewerActor := &Actor{User: viewer}
+
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	taskA := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Task A", Agent: "claude"})
+	taskB := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Task B", Agent: "claude"})
+	privTask := e.issue(e.admin, IssueInput{Project: priv.Key, Title: "Private Task", Agent: "claude"})
+	if err := e.s.AddRelation(e.ctx, e.admin, taskA.Key, "relates", privTask.Key); err != nil {
+		t.Fatal(err)
+	}
+	privDec, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{
+		Project: ptr(priv.Key), Kind: ptr("decision"), Title: ptr("Private ADR"), Body: ptr("secret"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddItemLink(e.ctx, e.admin, LinkInput{From: LinkEnd{Type: KDesign, ID: privDec.ID}, To: LinkEnd{Type: KIssue, Key: taskA.Key}, Rel: "relates"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Clean Stop work_state after dirty snapshot clears Uncommitted/Unpushed
+	// and invalidates stale TreeHash so old test_evidence is NOT tree-matched.
+	sessA := sessionAgent(t, e, ag, "cli-reg-a", "/work/reg-a", func(h *HookEvent) {
+		h.Branch = "feat/reg-a"
+		h.Repo = "acme/app"
+	})
+	if _, err := e.s.AgentTake(e.ctx, sessA, taskA.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := e.s.nowMS()
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO test_evidence(project_id, issue_id, repo, sha, tree, outcome, line, runs, created_at, updated_at)
+		 VALUES (?, ?, 'acme/app', 'sha-a1', 'tree-a1', 'pass', 'all passed', '[]', ?, ?)`,
+		pub.ID, taskA.ID, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SaveSessionHandoff(e.ctx, sessA, SessionHandoffInput{
+		IssueKey: taskA.Key,
+		Checkout: &HandoffCheckout{
+			Repo: "acme/app", Branch: "feat/reg-a", Worktree: "/work/reg-a",
+			HeadSHA: "sha-a1", TreeHash: "tree-a1", Files: []string{"M dirty.go"}, FileCount: 1, Unpushed: 1, HasStatus: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Clean commit & push reported by Stop hook.
+	if _, err := e.s.SessionHook(e.ctx, sessA, []HookEvent{hook("m1", "cli-reg-a", "Stop", func(h *HookEvent) {
+		h.Cwd = "/work/reg-a"
+		h.Branch = "feat/reg-a"
+		h.Repo = "acme/app"
+		h.Checkouts = []HookCheckout{{Top: "/work/reg-a", Branch: "feat/reg-a", FileCount: 0, Unpushed: 0}}
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AgentPause(e.ctx, sessA, taskA.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	pausedSnap, err := e.s.LatestSessionHandoff(e.ctx, sessA, taskA.Key)
+	if err != nil || pausedSnap == nil {
+		t.Fatalf("latest after clean pause: %+v err=%v", pausedSnap, err)
+	}
+	if pausedSnap.UncommittedCount != 0 || len(pausedSnap.Uncommitted) != 0 || pausedSnap.Unpushed != 0 {
+		t.Errorf("clean checkout restored zombie dirty state from prev: %+v", pausedSnap)
+	}
+	if pausedSnap.TestEvidence != nil && pausedSnap.TestEvidence.TreeMatched {
+		t.Errorf("stale tree-a1 should NOT be marked tree-matched after checkout changed: %+v", pausedSnap.TestEvidence)
+	}
+
+	// 2. Repeated AgentResumeOwn on an already-open run must NOT write redundant
+	// snapshots or evict earlier rows.
+	if _, err := e.s.AgentResume(e.ctx, sessA, taskA.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	var beforeCount int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM session_handoff_states WHERE issue_id = ?`, taskA.ID).Scan(&beforeCount); err != nil {
+		t.Fatal(err)
+	}
+	for range 12 {
+		if _, err := e.s.AgentResumeOwn(e.ctx, sessA, taskA.Key, ""); err != nil {
+			t.Fatalf("AgentResumeOwn on active run: %v", err)
+		}
+	}
+	var afterCount int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM session_handoff_states WHERE issue_id = ?`, taskA.ID).Scan(&afterCount); err != nil {
+		t.Fatal(err)
+	}
+	if afterCount != beforeCount {
+		t.Errorf("AgentResumeOwn on already-open run wrote %d redundant handoff rows", afterCount-beforeCount)
+	}
+
+	// 3. Cross-issue session isolation: sessA (bound to taskA) inspecting taskB
+	// must NOT contaminate taskB with taskA's branch/worktree.
+	stB, err := e.s.GetSessionHandoff(e.ctx, sessA, taskB.Key, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stB.Branch == "feat/reg-a" || stB.Worktree == "/work/reg-a" {
+		t.Errorf("taskB contaminated with taskA's session checkout: %+v", stB)
+	}
+
+	// 4. HeadSHA match with empty TreeHash must NOT set TreeMatched=true.
+	shaOnly, err := e.s.GetSessionHandoff(e.ctx, e.admin, taskA.Key, &HandoffCheckout{
+		Repo: "acme/app", HeadSHA: "sha-a1", TreeHash: "",
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shaOnly.TestEvidence == nil || shaOnly.TestEvidence.TreeMatched || !strings.Contains(shaOnly.CompactText, "(sha-matched") {
+		t.Errorf("expected sha-matched with TreeMatched=false, got %+v\n%s", shaOnly.TestEvidence, shaOnly.CompactText)
+	}
+
+	// 5. LatestSessionHandoff filters out private cross-project linked tasks and
+	// private design notes captured by SystemActor on lapsed claim.
+	now = now.Add(ClaimLease + 5*time.Minute)
+	if err := e.s.expireRuns(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	visSnap, err := e.s.LatestSessionHandoff(e.ctx, viewerActor, taskA.Key)
+	if err != nil || visSnap == nil {
+		t.Fatalf("viewer LatestSessionHandoff: %+v err=%v", visSnap, err)
+	}
+	for _, lt := range visSnap.LinkedTasks {
+		if lt.Key == privTask.Key {
+			t.Errorf("LatestSessionHandoff leaked private linked task %s", privTask.Key)
+		}
+	}
+	for _, d := range visSnap.Decisions {
+		if d.ID == privDec.ID {
+			t.Errorf("LatestSessionHandoff leaked private decision #%d", privDec.ID)
+		}
+	}
+	if strings.Contains(visSnap.CompactText, privTask.Key) || strings.Contains(visSnap.CompactText, "Private ADR") {
+		t.Errorf("LatestSessionHandoff CompactText leaked private items:\n%s", visSnap.CompactText)
+	}
+
+	// 6. findingToDoSQL: confirmed critical finding with issue_id set AND confirmed
+	// medium finding whose filed issue was canceled must both remain in OpenFindings.
+	var forgeID, prID, auditID int64
+	if err := e.s.db.W.QueryRowContext(e.ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh2', 'github', 'https://git2.example.test', ?) RETURNING id`, nowMS).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.W.QueryRowContext(e.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at) VALUES (?, 'acme/app', 99, 'PR 99', 'opus', 'https://git2.example.test/acme/app/pull/99', 'main', 'feat/reg-a', 'sha-a1', 'open', ?, ?) RETURNING id`, forgeID, nowMS, nowMS).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO external_links(issue_id, kind, url, repo, number, title, state, created_at) VALUES (?, 'pull', 'https://git2.example.test/acme/app/pull/99', 'acme/app', 99, 'PR 99', 'open', ?)`, taskA.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.W.QueryRowContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, pr_number, status, model, owner_id, created_at) VALUES (?, ?, 'acme/app', 'pr', ?, 99, 'done', 'sonnet', ?, ?) RETURNING id`, pub.ID, forgeID, prID, e.admin.ID(), nowMS).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	canceledFollowup := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Canceled followup"})
+	if _, err := e.s.Transition(e.ctx, e.admin, canceledFollowup.Key, "Canceled", ""); err != nil {
+		t.Fatal(err)
+	}
+	openFollowup := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Open followup"})
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, state, issue_id) VALUES
+		 (?, 1, 'Critical cannot defer', 'critical', 'confirmed', ?),
+		 (?, 2, 'Medium void filing', 'medium', 'confirmed', ?),
+		 (?, 3, 'Medium valid filing', 'medium', 'confirmed', ?)`,
+		auditID, openFollowup.ID,
+		auditID, canceledFollowup.ID,
+		auditID, openFollowup.ID); err != nil {
+		t.Fatal(err)
+	}
+	withFindings, err := e.s.GetSessionHandoff(e.ctx, e.admin, taskA.Key, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withFindings.OpenFindings) != 2 {
+		t.Fatalf("expected 2 unsettled findings via findingToDoSQL (critical + void medium), got %+v", withFindings.OpenFindings)
+	}
+
+	// 7. resolveHandoffIssue skips inaccessible claimed issues and finds actor's
+	// accessible claim under the same agent identity.
+	viewerTok, _, err := e.s.CreateToken(e.ctx, viewerActor, TokenSpec{Name: "opus-v", Agent: "anthropic/claude-opus-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerAg, err := e.s.TokenActor(e.ctx, viewerTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AgentTake(e.ctx, viewerAg, taskB.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if _, err := e.s.AgentTake(e.ctx, ag, privTask.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := e.s.GetSessionHandoff(e.ctx, viewerAg, "", nil, 0)
+	if err != nil || resolved.IssueKey != taskB.Key {
+		t.Fatalf("resolveHandoffIssue should pick accessible %s over newer private claim %s, got %+v err=%v", taskB.Key, privTask.Key, resolved, err)
+	}
+
+	// 8. FormatCompact keeps Tests and Uncommitted ahead of 12 findings so they
+	// are not dropped under tight budgets.
+	crowded := &SessionHandoffState{
+		IssueKey:         taskA.Key,
+		IssueTitle:       "Crowded",
+		Status:           "In Progress",
+		Trigger:          HandoffTriggerResume,
+		Branch:           "feat/crowded",
+		TestEvidence:     &HandoffTestEvidence{Outcome: "pass", Line: "all ok", Tree: "abc1234", TreeMatched: true},
+		Uncommitted:      []string{"M main.go"},
+		UncommittedCount: 1,
+	}
+	for i := range 12 {
+		crowded.OpenFindings = append(crowded.OpenFindings, HandoffFinding{
+			ID: fmt.Sprintf("1.%d", i+1), Severity: "high", State: "open",
+			Path: fmt.Sprintf("internal/core/mod_%d.go", i), Line: 42,
+			Title: strings.Repeat("finding detail ", 6),
+		})
+	}
+	compact, truncated := crowded.FormatCompact(600)
+	if !truncated || len(compact) > 600 {
+		t.Fatalf("expected truncated<=600, got truncated=%v len=%d", truncated, len(compact))
+	}
+	if !strings.Contains(compact, "Tests: pass (tree-matched") || !strings.Contains(compact, "Uncommitted (1): M main.go") {
+		t.Errorf("FormatCompact dropped Tests/Uncommitted before findings:\n%s", compact)
 	}
 }
 

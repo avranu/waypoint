@@ -64,10 +64,36 @@ func TestSessionStateAPIAndResumeInjection(t *testing.T) {
 		t.Fatalf("POST /sessions/state: code=%d st=%+v", code, st)
 	}
 
-	// Format=text returns the compact text directly.
-	code, txt := agent.do("GET", "/api/v1/sessions/state?key=STA-1&format=text", nil)
-	if code != 200 || !strings.Contains(string(txt), "Session handoff (STA-1") || !strings.Contains(string(txt), "branch=feat/sta-1") {
+	// Format=text returns the compact text directly, preserving GET checkout status params.
+	code, txt := agent.do("GET", "/api/v1/sessions/state?key=STA-1&format=text&branch=feat/sta-1&worktree=/tmp/wt-sta-1&file_count=1&unpushed=2&file=M+dirty.go", nil)
+	if code != 200 || !strings.Contains(string(txt), "Session handoff (STA-1") || !strings.Contains(string(txt), "branch=feat/sta-1") || !strings.Contains(string(txt), "unpushed=2") || !strings.Contains(string(txt), "M dirty.go") {
 		t.Errorf("GET /sessions/state?format=text: %d %s", code, txt)
+	}
+
+	// Scoped token with ONLY PermSessionsReport (no PermIssuesRead) must be refused (403).
+	reportOnlyTok, _, err := svc.CreateToken(ctx, me, core.TokenSpec{
+		Name:        "hooks-only",
+		Permissions: []core.Permission{core.PermSessionsReport},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportOnly := &client{t: t, base: ts.URL, http: http.DefaultClient, token: reportOnlyTok}
+	if code, b := reportOnly.do("POST", "/api/v1/sessions/state", map[string]any{"issue_key": "STA-1"}); code != 403 {
+		t.Errorf("sessions.report-only token POST /sessions/state: got %d (%s), want 403", code, b)
+	}
+
+	// Scoped token with ONLY PermSessionsRead (no PermIssuesRead) must be refused (403).
+	readOnlySessTok, _, err := svc.CreateToken(ctx, me, core.TokenSpec{
+		Name:        "sess-read-only",
+		Permissions: []core.Permission{core.PermSessionsRead},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnlySess := &client{t: t, base: ts.URL, http: http.DefaultClient, token: readOnlySessTok}
+	if code, b := readOnlySess.do("GET", "/api/v1/sessions/state?key=STA-1", nil); code != 403 {
+		t.Errorf("sessions.read-only token GET /sessions/state: got %d (%s), want 403", code, b)
 	}
 
 	// Pause and resume over HTTP: resume response injects the persisted handoff state.

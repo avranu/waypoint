@@ -90,6 +90,13 @@ func cmdSessionState(c *cli, args []string) error {
 			if co.TreeHash != "" {
 				q.Set("tree", co.TreeHash)
 			}
+			if co.HasStatus {
+				q.Set("file_count", strconv.Itoa(co.FileCount))
+				q.Set("unpushed", strconv.Itoa(co.Unpushed))
+				for _, f := range co.Files {
+					q.Add("file", f)
+				}
+			}
 		}
 		path := "/api/v1/sessions/state"
 		if enc := q.Encode(); enc != "" {
@@ -143,6 +150,7 @@ func localHandoffCheckout(cwd string) *core.HandoffCheckout {
 		Files:     cs.Files,
 		FileCount: cs.FileCount,
 		Unpushed:  cs.Unpushed,
+		HasStatus: true,
 	}
 	if head, err := gitIn(top, "rev-parse", "HEAD"); err == nil {
 		co.HeadSHA = strings.TrimSpace(head)

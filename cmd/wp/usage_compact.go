@@ -918,7 +918,7 @@ func buildCompactReportWithCache(claudeRoot string, since time.Duration, prices 
 	}
 
 	if len(misses) > 0 {
-		workers := max(1, min(runtime.NumCPU(), 16))
+		workers := max(4, min(runtime.NumCPU()*2, 32))
 		if workers > len(misses) {
 			workers = len(misses)
 		}

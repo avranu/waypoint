@@ -69,12 +69,25 @@ func TestCompactDiscoverSkipsSubagentsSymlinksAndPrefersPlain(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Symlinked project directory containing a regular transcript (must be walked,
+	// matching discoverTranscripts contract).
+	realProj := filepath.Join(root, "linked-real-proj")
+	if err := os.MkdirAll(realProj, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realProj, "sess-symdir.jsonl"), []byte(strings.Join(s1.lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realProj, filepath.Join(root, "projects", "-symdir")); err != nil {
+		t.Fatal(err)
+	}
+
 	mains, err := discoverMainTranscripts(root, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mains) != 2 {
-		t.Fatalf("expected 2 main transcripts (plain + gz), got %d: %+v", len(mains), mains)
+	if len(mains) != 3 {
+		t.Fatalf("expected 3 main transcripts (plain + gz + symlinked project dir), got %d: %+v", len(mains), mains)
 	}
 	for _, m := range mains {
 		if strings.HasSuffix(m.Logical, "sess-plain.jsonl") && m.Gz {
@@ -89,8 +102,41 @@ func TestCompactDiscoverSkipsSubagentsSymlinksAndPrefersPlain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Transcripts != 2 || rep.Sessions != 2 || rep.Compacted != 1 || rep.Compactions[0].N != 1 {
+	if rep.Transcripts != 3 || rep.Sessions != 3 || rep.Compacted != 1 || rep.Compactions[0].N != 1 {
 		t.Fatalf("unexpected report: %+v", rep)
+	}
+}
+
+func TestCompactSkipsProgressLinesWithNestedAssistantPayload(t *testing.T) {
+	root := t.TempDir()
+	s := &cmpTranscript{at: time.Now().Add(-time.Hour)}
+	s.prompt("work")
+	s.call(1000, 0, "Read", map[string]any{"file_path": "/r/a.go"}, "ok", false)
+	// Subagent progress line whose nested data contains "type":"assistant" and "type":"user".
+	s.add(time.Second, map[string]any{
+		"type": "progress",
+		"data": map[string]any{
+			"type": "agent_progress",
+			"message": map[string]any{
+				"type":    "assistant",
+				"message": map[string]any{"id": "sub_1", "model": "claude-haiku-5-5", "usage": map[string]any{"input_tokens": 999999}},
+			},
+			"blob": strings.Repeat("x", 100000),
+		},
+	})
+	s.write(t, root, "prog")
+	ev, err := readCompactFile(filepath.Join(root, "projects", "-r", "prog.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	for _, e := range ev {
+		if e.kind == 'c' {
+			calls++
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 main call (progress line skipped), got %d", calls)
 	}
 }
 

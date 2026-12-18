@@ -48,6 +48,10 @@ type HandoffCheckout struct {
 	Files     []string `json:"files,omitempty"`
 	FileCount int      `json:"file_count,omitempty"`
 	Unpushed  int      `json:"unpushed,omitempty"`
+	// HasStatus reports that Files/FileCount/Unpushed were authoritatively
+	// observed (so empty Files and 0 Unpushed mean a clean checkout rather than
+	// "unknown").
+	HasStatus bool `json:"has_status,omitempty"`
 }
 
 // HandoffPR is one pull request's compact state in a session handoff snapshot.
@@ -155,6 +159,7 @@ func sanitizeHandoffCheckout(in *HandoffCheckout) *HandoffCheckout {
 		TreeHash:  handoffLine(in.TreeHash, 64),
 		FileCount: max(in.FileCount, 0),
 		Unpushed:  max(in.Unpushed, 0),
+		HasStatus: in.HasStatus || len(in.Files) > 0 || in.FileCount > 0 || in.Unpushed > 0,
 	}
 	if len(in.Files) > 0 {
 		lim := min(len(in.Files), handoffMaxFiles)
@@ -195,8 +200,9 @@ func normalizeHandoffBudget(maxChars int) int {
 }
 
 // FormatCompact renders st as a strictly bounded, zero-LLM plain-text summary.
-// Every line is single-line sanitized; when the rendered output exceeds maxChars,
-// lower-priority lines are omitted cleanly at line boundaries and truncated is true.
+// Compact high-signal status lines (Task, Checkout, PR, Tests, Uncommitted,
+// Linked tasks, Decisions) are emitted ahead of the variable-length findings
+// list so 10-12 open findings never crowd out test or uncommitted-file state.
 func (st *SessionHandoffState) FormatCompact(maxChars int) (string, bool) {
 	if st == nil {
 		return "", false
@@ -262,24 +268,13 @@ func (st *SessionHandoffState) FormatCompact(maxChars int) (string, bool) {
 		lines = append(lines, "PR: "+strings.Join(parts, " · "))
 	}
 
-	if len(st.OpenFindings) > 0 {
-		lines = append(lines, fmt.Sprintf("Open findings (%d):", len(st.OpenFindings)))
-		for _, f := range st.OpenFindings {
-			loc := ""
-			if f.Path != "" {
-				loc = " " + handoffLine(f.Path, 80)
-				if f.Line > 0 {
-					loc += fmt.Sprintf(":%d", f.Line)
-				}
-			}
-			lines = append(lines, fmt.Sprintf("  - [%s] %s%s %s", f.Severity, f.ID, loc, handoffLine(f.Title, 90)))
-		}
-	}
-
 	if te := st.TestEvidence; te != nil {
 		match := "stale"
-		if te.TreeMatched {
+		switch {
+		case te.TreeMatched:
 			match = "tree-matched"
+		case st.HeadSHA != "" && te.SHA == st.HeadSHA:
+			match = "sha-matched"
 		}
 		ref := ""
 		if te.Tree != "" {
@@ -331,6 +326,20 @@ func (st *SessionHandoffState) FormatCompact(maxChars int) (string, bool) {
 		lines = append(lines, "Decisions: "+strings.Join(parts, "; "))
 	}
 
+	if len(st.OpenFindings) > 0 {
+		lines = append(lines, fmt.Sprintf("Open findings (%d):", len(st.OpenFindings)))
+		for _, f := range st.OpenFindings {
+			loc := ""
+			if f.Path != "" {
+				loc = " " + handoffLine(f.Path, 80)
+				if f.Line > 0 {
+					loc += fmt.Sprintf(":%d", f.Line)
+				}
+			}
+			lines = append(lines, fmt.Sprintf("  - [%s] %s%s %s", f.Severity, f.ID, loc, handoffLine(f.Title, 90)))
+		}
+	}
+
 	full := strings.Join(lines, "\n")
 	if len(full) <= budget {
 		return full, false
@@ -375,6 +384,9 @@ func (s *Service) GetSessionHandoff(ctx context.Context, actor *Actor, ref strin
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return nil, ErrUnauthorized
 	}
+	if err := actor.Need(PermIssuesRead); err != nil {
+		return nil, err
+	}
 	issue, err := s.resolveHandoffIssue(ctx, s.db.R, actor, ref, RoleViewer)
 	if err != nil {
 		return nil, err
@@ -389,6 +401,9 @@ func (s *Service) SaveSessionHandoff(ctx context.Context, actor *Actor, in Sessi
 		return nil, ErrUnauthorized
 	}
 	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	if err := actor.Need(PermIssuesRead); err != nil {
 		return nil, err
 	}
 	trigger := strings.TrimSpace(in.Trigger)
@@ -418,20 +433,82 @@ func (s *Service) SaveSessionHandoff(ctx context.Context, actor *Actor, in Sessi
 }
 
 // LatestSessionHandoff returns the most recently persisted handoff snapshot for
-// the issue (or nil when none has been persisted yet).
+// the issue (or nil when none has been persisted yet), filtered for actor's
+// current project visibility and token permissions.
 func (s *Service) LatestSessionHandoff(ctx context.Context, actor *Actor, ref string) (*SessionHandoffState, error) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return nil, ErrUnauthorized
+	}
+	if err := actor.Need(PermIssuesRead); err != nil {
+		return nil, err
 	}
 	issue, err := s.resolveHandoffIssue(ctx, s.db.R, actor, ref, RoleViewer)
 	if err != nil {
 		return nil, err
 	}
-	return s.loadLatestHandoffState(ctx, s.db.R, issue.ID)
+	st, err := s.loadLatestHandoffState(ctx, s.db.R, issue.ID)
+	if err != nil || st == nil {
+		return st, err
+	}
+	s.filterHandoffForActor(ctx, s.db.R, actor, st)
+	return st, nil
+}
+
+// filterHandoffForActor redacts persisted cross-project linked tasks, drafts,
+// private design notes, or PR/finding sections that actor may not read.
+func (s *Service) filterHandoffForActor(ctx context.Context, q queryer, actor *Actor, st *SessionHandoffState) {
+	if actor == nil || st == nil {
+		return
+	}
+	changed := false
+	if !actor.Allows(PermPullsRead) {
+		if len(st.PullRequests) > 0 || len(st.OpenFindings) > 0 {
+			st.PullRequests = nil
+			st.OpenFindings = nil
+			changed = true
+		}
+	}
+	if !actor.Allows(PermDesignRead) {
+		if len(st.Decisions) > 0 {
+			st.Decisions = nil
+			changed = true
+		}
+	} else if len(st.Decisions) > 0 && (!actor.IsAdmin() || actor.Restricted()) {
+		kept := make([]HandoffDecision, 0, len(st.Decisions))
+		for _, d := range st.Decisions {
+			var pid sql.NullInt64
+			err := q.QueryRowContext(ctx, `SELECT project_id FROM design_notes WHERE id = ?`, d.ID).Scan(&pid)
+			if err != nil {
+				changed = true
+				continue
+			}
+			role, rerr := s.scopeRole(ctx, q, actor, ptrInt(pid))
+			if rerr != nil || role < RoleViewer {
+				changed = true
+				continue
+			}
+			kept = append(kept, d)
+		}
+		st.Decisions = kept
+	}
+	if len(st.LinkedTasks) > 0 && (!actor.IsAdmin() || actor.HidesDrafts() || actor.Restricted()) {
+		kept := make([]HandoffLinkedTask, 0, len(st.LinkedTasks))
+		for _, lt := range st.LinkedTasks {
+			if _, _, err := s.getIssueFor(ctx, q, actor, lt.Key, RoleViewer, false); err != nil {
+				changed = true
+				continue
+			}
+			kept = append(kept, lt)
+		}
+		st.LinkedTasks = kept
+	}
+	if changed {
+		st.CompactText, st.Truncated = st.FormatCompact(SessionHandoffMaxChars)
+	}
 }
 
 // resolveHandoffIssue resolves ref, or falls back to the caller's active session
-// issue or currently claimed issue when ref is empty.
+// issue or currently claimed accessible issue when ref is empty.
 func (s *Service) resolveHandoffIssue(ctx context.Context, q queryer, actor *Actor, ref string, role int) (*Issue, error) {
 	if strings.TrimSpace(ref) != "" {
 		i, _, err := s.getIssueFor(ctx, q, actor, ref, role, false)
@@ -449,8 +526,19 @@ func (s *Service) resolveHandoffIssue(ctx context.Context, q queryer, actor *Act
 		}
 	}
 	if id := agentLabel(actor, ""); id != "" {
+		vis, vargs := visibleSQL("project_id", actor)
+		cond := `claimed_by = ? AND claimed_until > ? AND ` + vis
+		args := append([]any{id, s.nowMS()}, vargs...)
+		if !actor.IsAdmin() && role > RoleViewer {
+			mem, margs := actor.MemberProjects(role)
+			cond += ` AND project_id IN ` + mem
+			args = append(args, margs...)
+		}
+		if actor.HidesDrafts() {
+			cond += ` AND draft = 0`
+		}
 		var issueID int64
-		err := q.QueryRowContext(ctx, `SELECT id FROM issues WHERE claimed_by = ? AND claimed_until > ? ORDER BY claimed_at DESC, id DESC LIMIT 1`, id, s.nowMS()).Scan(&issueID)
+		err := q.QueryRowContext(ctx, `SELECT id FROM issues WHERE `+cond+` ORDER BY claimed_at DESC, id DESC LIMIT 1`, args...).Scan(&issueID)
 		if err == nil && issueID > 0 {
 			i, _, err := s.getIssueFor(ctx, q, actor, itoa64(issueID), role, false)
 			return i, err
@@ -521,16 +609,43 @@ func (s *Service) loadLatestHandoffState(ctx context.Context, q queryer, issueID
 	return &st, nil
 }
 
+// sessionBelongsToIssue reports whether sessionID is currently bound to issueID
+// or has worked on issueID (preventing cross-issue contamination when a session
+// working on issue A inspects or saves handoff state for issue B).
+func (s *Service) sessionBelongsToIssue(ctx context.Context, q queryer, sessionID, issueID int64) (bool, error) {
+	if sessionID <= 0 || issueID <= 0 {
+		return false, nil
+	}
+	var ok bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM agent_sessions WHERE id = ? AND issue_id = ?
+	) OR EXISTS(
+		SELECT 1 FROM agent_runs WHERE issue_id = ? AND session_id = ?
+	)`, sessionID, issueID, issueID, sessionID).Scan(&ok)
+	return ok, err
+}
+
 // buildHandoffState assembles a deterministic, zero-LLM handoff state from
 // authoritative DB tables plus any caller-supplied/session/prior checkout facts.
 func (s *Service) buildHandoffState(ctx context.Context, q queryer, actor *Actor, issue *Issue, agent string, sessionID int64, trigger string, checkout *HandoffCheckout, maxChars int) (*SessionHandoffState, error) {
+	effectiveSession := int64(0)
+	if sessionID > 0 {
+		ok, err := s.sessionBelongsToIssue(ctx, q, sessionID, issue.ID)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			effectiveSession = sessionID
+		}
+	}
+
 	st := &SessionHandoffState{
 		IssueKey:   issue.Key,
 		IssueTitle: issue.Title,
 		Status:     issue.Status.Name,
 		Step:       issue.Step,
 		Agent:      agent,
-		SessionID:  sessionID,
+		SessionID:  effectiveSession,
 		Trigger:    trigger,
 		CapturedAt: s.now().UTC(),
 	}
@@ -538,29 +653,30 @@ func (s *Service) buildHandoffState(ctx context.Context, q queryer, actor *Actor
 		st.Agent = issue.ClaimedBy
 	}
 
-	// Merge checkout context: caller-supplied > live agent_sessions/work_state > latest persisted snapshot.
+	// Merge checkout context: caller-supplied > live agent_sessions/work_state > compatible prior snapshot.
 	prev, err := s.loadLatestHandoffState(ctx, q, issue.ID)
 	if err != nil {
 		return nil, err
 	}
-	s.fillHandoffCheckout(ctx, q, issue.ID, sessionID, checkout, prev, st)
+	s.fillHandoffCheckout(ctx, q, issue.ID, effectiveSession, checkout, prev, st)
 
-	// Linked PRs and their latest review/audit state.
-	prs, prIDs, err := s.handoffPRs(ctx, q, issue, st.Repo, st.Branch)
-	if err != nil {
-		return nil, err
-	}
-	st.PullRequests = prs
+	// Linked PRs and open review/audit findings (only when actor allows pulls.read).
+	if actor == nil || actor.Allows(PermPullsRead) {
+		prs, prIDs, err := s.handoffPRs(ctx, q, issue, st.Repo, st.Branch)
+		if err != nil {
+			return nil, err
+		}
+		st.PullRequests = prs
 
-	// Open review/audit findings from the PRs or review rounds of this issue.
-	findings, byPR, err := s.handoffOpenFindings(ctx, q, issue.ID, prIDs)
-	if err != nil {
-		return nil, err
-	}
-	st.OpenFindings = findings
-	for idx := range st.PullRequests {
-		if idx < len(prIDs) {
-			st.PullRequests[idx].OpenFindings = byPR[prIDs[idx]]
+		findings, byPR, err := s.handoffOpenFindings(ctx, q, issue.ID, prIDs)
+		if err != nil {
+			return nil, err
+		}
+		st.OpenFindings = findings
+		for idx := range st.PullRequests {
+			if idx < len(prIDs) {
+				st.PullRequests[idx].OpenFindings = byPR[prIDs[idx]]
+			}
 		}
 	}
 
@@ -578,17 +694,44 @@ func (s *Service) buildHandoffState(ctx context.Context, q queryer, actor *Actor
 	}
 	st.LinkedTasks = linked
 
-	decisions, err := s.handoffDecisions(ctx, q, actor, issue.ID)
-	if err != nil {
-		return nil, err
+	if actor == nil || actor.Allows(PermDesignRead) {
+		decisions, err := s.handoffDecisions(ctx, q, actor, issue.ID)
+		if err != nil {
+			return nil, err
+		}
+		st.Decisions = decisions
 	}
-	st.Decisions = decisions
 
 	st.CompactText, st.Truncated = st.FormatCompact(maxChars)
 	return st, nil
 }
 
+// sameHandoffCheckout reports whether prev and cur refer to the same branch and
+// worktree (neither field contradicts the other).
+func sameHandoffCheckout(prev, cur *SessionHandoffState) bool {
+	if prev == nil || cur == nil {
+		return false
+	}
+	if prev.Branch != "" && cur.Branch != "" && prev.Branch != cur.Branch {
+		return false
+	}
+	if prev.Worktree != "" && cur.Worktree != "" && prev.Worktree != cur.Worktree {
+		return false
+	}
+	return true
+}
+
+// sameWorkingTreeStatus reports whether cur's observed dirty/unpushed state
+// still matches prev (when they differ, prev's TreeHash/HeadSHA are stale).
+func sameWorkingTreeStatus(prev, cur *SessionHandoffState) bool {
+	return prev.Unpushed == cur.Unpushed &&
+		prev.UncommittedCount == cur.UncommittedCount &&
+		slices.Equal(prev.Uncommitted, cur.Uncommitted)
+}
+
 func (s *Service) fillHandoffCheckout(ctx context.Context, q queryer, issueID, sessionID int64, co *HandoffCheckout, prev *SessionHandoffState, st *SessionHandoffState) {
+	haveLiveStatus := false
+
 	// 1. Caller-supplied live checkout facts win.
 	if co != nil {
 		st.Repo = co.Repo
@@ -596,14 +739,17 @@ func (s *Service) fillHandoffCheckout(ctx context.Context, q queryer, issueID, s
 		st.Worktree = co.Worktree
 		st.HeadSHA = co.HeadSHA
 		st.TreeHash = co.TreeHash
-		st.Unpushed = co.Unpushed
-		if len(co.Files) > 0 || co.FileCount > 0 {
-			st.Uncommitted = co.Files
-			st.UncommittedCount = max(co.FileCount, len(co.Files))
+		if co.HasStatus {
+			haveLiveStatus = true
+			st.Unpushed = co.Unpushed
+			if len(co.Files) > 0 || co.FileCount > 0 {
+				st.Uncommitted = co.Files
+				st.UncommittedCount = max(co.FileCount, len(co.Files))
+			}
 		}
 	}
 
-	// 2. Fill missing fields from agent_sessions (caller's session, else latest session on issue).
+	// 2. Fill missing fields from agent_sessions for this issue.
 	var sessID int64
 	var cwd, repo, branch, rawWS string
 	var row *sql.Row
@@ -629,34 +775,40 @@ func (s *Service) fillHandoffCheckout(ctx context.Context, q queryer, issueID, s
 			var ws workState
 			if json.Unmarshal([]byte(rawWS), &ws) == nil && len(ws.Checkouts) > 0 {
 				pick := ws.Checkouts[0]
+				matched := st.Branch == "" && st.Worktree == ""
 				for _, c := range ws.Checkouts {
 					if (st.Branch != "" && c.Branch == st.Branch) || (st.Worktree != "" && c.Top == st.Worktree) {
 						pick = c
+						matched = true
 						break
 					}
 				}
-				if st.Branch == "" {
-					st.Branch = pick.Branch
-				}
-				if st.Worktree == "" {
-					st.Worktree = pick.Top
-				}
-				if co == nil {
-					if st.Unpushed == 0 {
-						st.Unpushed = pick.Unpushed
+				if matched {
+					if st.Branch == "" {
+						st.Branch = pick.Branch
 					}
-					if len(st.Uncommitted) == 0 && (len(pick.Files) > 0 || pick.FileCount > 0) {
-						lim := min(len(pick.Files), handoffMaxFiles)
-						st.Uncommitted = append([]string(nil), pick.Files[:lim]...)
-						st.UncommittedCount = max(pick.FileCount, len(st.Uncommitted))
+					if st.Worktree == "" {
+						st.Worktree = pick.Top
+					}
+					if !haveLiveStatus {
+						// work_state records clean checkouts explicitly (FileCount=0, Unpushed=0),
+						// so observing it is authoritative and must not be overwritten by stale prev.
+						haveLiveStatus = true
+						st.Unpushed = pick.Unpushed
+						if len(pick.Files) > 0 || pick.FileCount > 0 {
+							lim := min(len(pick.Files), handoffMaxFiles)
+							st.Uncommitted = append([]string(nil), pick.Files[:lim]...)
+							st.UncommittedCount = max(pick.FileCount, len(st.Uncommitted))
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// 3. Carry forward checkout metadata from the latest persisted snapshot when still absent.
-	if prev != nil {
+	// 3. Carry forward checkout metadata from prev ONLY when it describes the
+	// same branch/worktree and does not contradict authoritative live status.
+	if prev != nil && sameHandoffCheckout(prev, st) {
 		if st.Repo == "" {
 			st.Repo = prev.Repo
 		}
@@ -666,20 +818,22 @@ func (s *Service) fillHandoffCheckout(ctx context.Context, q queryer, issueID, s
 		if st.Worktree == "" {
 			st.Worktree = prev.Worktree
 		}
-		if st.HeadSHA == "" {
-			st.HeadSHA = prev.HeadSHA
-		}
-		if st.TreeHash == "" {
-			st.TreeHash = prev.TreeHash
-		}
-		if co == nil {
-			if st.Unpushed == 0 {
-				st.Unpushed = prev.Unpushed
-			}
-			if len(st.Uncommitted) == 0 && st.UncommittedCount == 0 && (len(prev.Uncommitted) > 0 || prev.UncommittedCount > 0) {
+		if !haveLiveStatus {
+			st.Unpushed = prev.Unpushed
+			if len(prev.Uncommitted) > 0 || prev.UncommittedCount > 0 {
 				lim := min(len(prev.Uncommitted), handoffMaxFiles)
 				st.Uncommitted = append([]string(nil), prev.Uncommitted[:lim]...)
 				st.UncommittedCount = max(prev.UncommittedCount, len(st.Uncommitted))
+			}
+		}
+		// Only carry HeadSHA/TreeHash when live working-tree status either wasn't
+		// re-observed or still matches prev; otherwise the tree has changed.
+		if !haveLiveStatus || sameWorkingTreeStatus(prev, st) {
+			if st.HeadSHA == "" {
+				st.HeadSHA = prev.HeadSHA
+			}
+			if st.TreeHash == "" {
+				st.TreeHash = prev.TreeHash
 			}
 		}
 	}
@@ -741,11 +895,13 @@ func (s *Service) handoffOpenFindings(ctx context.Context, q queryer, issueID in
 		}
 		clauses = append(clauses, `a.pr_id IN (`+strings.Join(ph, ",")+`)`)
 	}
+	// Use canonical findingToDoSQL so confirmed critical/high findings and
+	// void-filed findings stay surfaced (code_audits.go).
 	query := `SELECT f.audit_id, f.ordinal, f.severity, f.state, f.path, f.line, f.title, a.pr_id
 		FROM code_audit_findings f
 		JOIN code_audits a ON a.id = f.audit_id
 		WHERE a.status = 'done'
-		  AND (f.state = 'open' OR (f.state = 'confirmed' AND f.issue_id IS NULL))
+		  AND ` + findingToDoSQL + `
 		  AND (` + strings.Join(clauses, " OR ") + `)
 		ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
 		         f.audit_id DESC, f.ordinal ASC`
@@ -797,7 +953,7 @@ func (s *Service) handoffTestEvidence(ctx context.Context, q queryer, projectID,
 			return nil, err
 		}
 		if e != nil {
-			matched = treeHash == "" || e.Tree == treeHash
+			matched = treeHash != "" && e.Tree == treeHash
 		}
 	}
 	if e == nil {
@@ -880,7 +1036,7 @@ func (s *Service) handoffLinkedTasks(ctx context.Context, q queryer, actor *Acto
 		return nil, err
 	}
 
-	// 2. Tasks filed during this session or originated from this issue.
+	// 2. Tasks filed during this issue's session or originated from this issue.
 	if len(out) < handoffMaxLinked {
 		rem := handoffMaxLinked - len(out)
 		var sargs []any

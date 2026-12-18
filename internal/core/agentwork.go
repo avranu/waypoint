@@ -1538,13 +1538,16 @@ func (s *Service) AgentPause(ctx context.Context, actor *Actor, ref, agent strin
 		if _, err := t.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ?`, now+ClaimLease.Milliseconds(), i.ID); err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		pausedN, _ := res.RowsAffected()
+		if pausedN > 0 {
 			s.recordRunChanges(ctx, t, actor, i.ID, id)
 			t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "claim", New: id})
 			t.emit(&Event{Kind: EvTimer, UserID: actor.ID()})
 		}
-		if _, err := s.persistHandoffStateTx(ctx, t, actor, i, id, actor.Session, HandoffTriggerPause, nil, SessionHandoffMaxChars); err != nil {
-			return err
+		if pausedN > 0 || timerPaused != nil {
+			if _, err := s.persistHandoffStateTx(ctx, t, actor, i, id, actor.Session, HandoffTriggerPause, nil, SessionHandoffMaxChars); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -1585,12 +1588,16 @@ func (s *Service) AgentResumeOwn(ctx context.Context, actor *Actor, ref, agent s
 	case sid.Valid && sid.Int64 != actor.Session:
 		return "", invalid("%s was last worked on in another session; its clock stays stopped (wp resume %s takes it here)", i.Key, i.Key)
 	}
-	return s.AgentResume(ctx, actor, ref, agent)
+	return s.agentResume(ctx, actor, ref, agent, true)
 }
 
 // AgentResume restarts the agent's clock on a task it paused. If the claim
 // lapsed meanwhile and nobody else took the task, it's claimed again.
 func (s *Service) AgentResume(ctx context.Context, actor *Actor, ref, agent string) (string, error) {
+	return s.agentResume(ctx, actor, ref, agent, false)
+}
+
+func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent string, onlyOwn bool) (string, error) {
 	id, err := agentIdentity(actor, agent)
 	if err != nil {
 		return "", err
@@ -1612,6 +1619,7 @@ func (s *Service) AgentResume(ctx context.Context, actor *Actor, ref, agent stri
 		}
 	}
 	var handoff *SessionHandoffState
+	var transitioned bool
 	err = s.write(ctx, actor, func(t *tx) error {
 		opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,?
 			WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
@@ -1619,11 +1627,13 @@ func (s *Service) AgentResume(ctx context.Context, actor *Actor, ref, agent stri
 		if err != nil {
 			return err
 		}
+		openedN, _ := opened.RowsAffected()
 		s.recordRun(ctx, t, actor, i.ID, id, opened)
 		if _, err := t.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ? AND claimed_by = ?`, now+ClaimLease.Milliseconds(), i.ID, id); err != nil {
 			return err
 		}
 		var entry int64
+		resumedTimer := false
 		err = t.QueryRowContext(ctx, `SELECT id FROM time_entries WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1
 			AND NOT EXISTS (SELECT 1 FROM time_entries r WHERE r.user_id = ? AND r.agent = ? AND r.ended_at IS NULL)
 			ORDER BY id DESC LIMIT 1`, actor.ID(), id, i.ID, actor.ID(), id).Scan(&entry)
@@ -1636,24 +1646,35 @@ func (s *Service) AgentResume(ctx context.Context, actor *Actor, ref, agent stri
 				SELECT user_id, agent, issue_id, project_id, note, ?, ? FROM time_entries WHERE id = ?`, now, now, entry); err != nil {
 				return err
 			}
+			resumedTimer = true
 			t.emit(&Event{Kind: EvTimer, UserID: actor.ID()})
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE time_entries SET paused = 0 WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1`, actor.ID(), id, i.ID); err != nil {
 			return err
 		}
-		cur, err := s.issueByID(ctx, t, i.ID, false)
-		if err != nil {
-			return err
-		}
-		handoff, err = s.persistHandoffStateTx(ctx, t, actor, cur, id, actor.Session, HandoffTriggerResume, nil, SessionHandoffMaxChars)
-		if err != nil {
-			return err
+		transitioned = !held || openedN > 0 || resumedTimer
+		if transitioned {
+			cur, err := s.issueByID(ctx, t, i.ID, false)
+			if err != nil {
+				return err
+			}
+			handoff, err = s.persistHandoffStateTx(ctx, t, actor, cur, id, actor.Session, HandoffTriggerResume, nil, SessionHandoffMaxChars)
+			if err != nil {
+				return err
+			}
 		}
 		t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "claim", New: id})
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	if !transitioned && !onlyOwn {
+		if cur, rerr := s.issueByID(ctx, s.db.R, i.ID, false); rerr == nil {
+			if st, berr := s.buildHandoffState(ctx, s.db.R, actor, cur, id, actor.Session, HandoffTriggerResume, nil, SessionHandoffMaxChars); berr == nil {
+				handoff = st
+			}
+		}
 	}
 	if handoff != nil && handoff.CompactText != "" {
 		return i.Key + " resumed.\n\n" + handoff.CompactText, nil

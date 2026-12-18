@@ -99,7 +99,7 @@ func TestSessionStateCLI(t *testing.T) {
 	if code := run([]string{"session", "state", "WP-2522", "--no-save", "--json"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("wp session state --no-save --json exit=%d stderr=%s", code, stderr.String())
 	}
-	if gotMethod != http.MethodGet || !strings.HasPrefix(gotPath, "/api/v1/sessions/state?") || !strings.Contains(gotPath, "key=WP-2522") || !strings.Contains(gotPath, "tree=") {
+	if gotMethod != http.MethodGet || !strings.HasPrefix(gotPath, "/api/v1/sessions/state?") || !strings.Contains(gotPath, "key=WP-2522") || !strings.Contains(gotPath, "tree=") || !strings.Contains(gotPath, "file_count=1") || !strings.Contains(gotPath, "dirty.go") {
 		t.Fatalf("unexpected GET request: %s %s", gotMethod, gotPath)
 	}
 	var parsed core.SessionHandoffState

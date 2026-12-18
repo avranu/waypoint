@@ -234,39 +234,295 @@ func cmpTool(name string, input json.RawMessage) cmpEvent {
 	return e
 }
 
-type cmpLine struct {
-	UUID             string `json:"uuid"`
-	Type             string `json:"type"`
-	Subtype          string `json:"subtype"`
-	Timestamp        string `json:"timestamp"`
-	IsSidechain      bool   `json:"isSidechain"`
-	IsMeta           bool   `json:"isMeta"`
-	IsCompactSummary bool   `json:"isCompactSummary"`
-	Message          *struct {
-		ID      string          `json:"id"`
-		Model   string          `json:"model"`
-		Usage   *rawUsage       `json:"usage"`
-		Content json.RawMessage `json:"content"`
-	} `json:"message"`
-	Attachment *struct {
-		Type     string `json:"type"`
-		Filename string `json:"filename"`
-	} `json:"attachment"`
-	CompactMetadata *struct {
-		Trigger    string `json:"trigger"`
-		PreTokens  int64  `json:"preTokens"`
-		DurationMs int64  `json:"durationMs"`
-		// the last messages Claude Code leaves in place after the summary
-		PreservedMessages *struct {
-			UUIDs []string `json:"uuids"`
-		} `json:"preservedMessages"`
-	} `json:"compactMetadata"`
+type cmpAssistantMsg struct {
+	ID      string              `json:"id"`
+	Model   string              `json:"model"`
+	Usage   *rawUsage           `json:"usage"`
+	Content []cmpAssistantBlock `json:"content"`
+}
+
+type cmpAssistantBlock struct {
+	Type  string          `json:"type"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Text  string          `json:"text"`
+	Input json.RawMessage `json:"input"`
+}
+
+type cmpUserMsg struct {
+	Content cmpUserContentVal `json:"content"`
+}
+
+type cmpToolResult struct {
+	ToolUseID string
+	IsError   bool
+	Len       int
+}
+
+type cmpUserContentVal struct {
+	Text    string
+	Results []cmpToolResult
+}
+
+func (v *cmpUserContentVal) UnmarshalJSON(raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if raw[0] == '"' {
+		return json.Unmarshal(raw, &v.Text)
+	}
+	if raw[0] != '[' {
+		return nil
+	}
+	var blocks []struct {
+		Type      string          `json:"type"`
+		Text      string          `json:"text"`
+		ToolUseID string          `json:"tool_use_id"`
+		IsError   bool            `json:"is_error"`
+		Content   cmpResultLenVal `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, blk := range blocks {
+		switch blk.Type {
+		case "tool_result":
+			v.Results = append(v.Results, cmpToolResult{
+				ToolUseID: blk.ToolUseID,
+				IsError:   blk.IsError,
+				Len:       int(blk.Content),
+			})
+		case "text":
+			b.WriteString(blk.Text)
+		}
+	}
+	v.Text = b.String()
+	return nil
+}
+
+// cmpResultLenVal measures a tool_result's decoded text length in-place during
+// a single JSON unmarshal without allocating a multi-megabyte string copy.
+type cmpResultLenVal int
+
+func (n *cmpResultLenVal) UnmarshalJSON(raw []byte) error {
+	*n = cmpResultLenVal(resultTextLen(raw, 1<<24))
+	return nil
+}
+
+type cmpAttachmentVal struct {
+	Type     string `json:"type"`
+	Filename string `json:"filename"`
+}
+
+type cmpCompactMetaVal struct {
+	Trigger           string `json:"trigger"`
+	PreTokens         int64  `json:"preTokens"`
+	DurationMs        int64  `json:"durationMs"`
+	PreservedMessages *struct {
+		UUIDs []string `json:"uuids"`
+	} `json:"preservedMessages"`
 }
 
 var (
-	markBoundary   = []byte(`"compact_boundary"`)
-	markToolResult = []byte(`"tool_result"`)
+	markToolResult    = []byte(`"tool_result"`)
+	jsonTypeAssistant = []byte(`"assistant"`)
+	jsonTypeUser      = []byte(`"user"`)
+	jsonTypeAttach    = []byte(`"attachment"`)
+	jsonTypeSystem    = []byte(`"system"`)
+	jsonSubBoundary   = []byte(`"compact_boundary"`)
+	jsonLiteralTrue   = []byte("true")
 )
+
+type topLineFields struct {
+	kind             byte // 'a', 'u', 't' (attachment), 's' (system)
+	uuid             []byte
+	timestamp        []byte
+	subtype          []byte
+	isMeta           bool
+	isCompactSummary bool
+	message          []byte
+	attachment       []byte
+	compactMetadata  []byte
+}
+
+// scanTopLevelFields scans depth-1 fields of a JSON object line in a single
+// zero-allocation byte pass. Non-message lines (such as huge "type":"progress"
+// subagent echoes, which contain nested "type":"assistant"/"user") and
+// isSidechain:true lines exit immediately without scanning nested payloads.
+func scanTopLevelFields(line []byte) (topLineFields, bool) {
+	var f topLineFields
+	n := len(line)
+	i := 0
+	for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n') {
+		i++
+	}
+	if i >= n || line[i] != '{' {
+		return f, false
+	}
+	i++
+	for i < n {
+		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n' || line[i] == ',') {
+			i++
+		}
+		if i >= n || line[i] == '}' {
+			break
+		}
+		if line[i] != '"' {
+			return f, false
+		}
+		kStart := i + 1
+		kEnd := scanJSONStringEnd(line, i)
+		if kEnd < 0 {
+			return f, false
+		}
+		key := line[kStart : kEnd-1]
+		i = kEnd
+		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n') {
+			i++
+		}
+		if i >= n || line[i] != ':' {
+			return f, false
+		}
+		i++
+		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n') {
+			i++
+		}
+		if i >= n {
+			return f, false
+		}
+		vStart := i
+		vEnd := skipJSONValue(line, vStart)
+		if vEnd < 0 {
+			return f, false
+		}
+		val := line[vStart:vEnd]
+		i = vEnd
+
+		switch string(key) {
+		case "type":
+			switch {
+			case bytes.Equal(val, jsonTypeAssistant):
+				f.kind = 'a'
+			case bytes.Equal(val, jsonTypeUser):
+				f.kind = 'u'
+			case bytes.Equal(val, jsonTypeAttach):
+				f.kind = 't'
+			case bytes.Equal(val, jsonTypeSystem):
+				f.kind = 's'
+			default:
+				// Immediately abandon progress / file-history-snapshot / queue-operation lines.
+				return f, false
+			}
+		case "isSidechain":
+			if bytes.Equal(val, jsonLiteralTrue) {
+				return f, false
+			}
+		case "subtype":
+			f.subtype = val
+			if f.kind == 's' && !bytes.Equal(val, jsonSubBoundary) {
+				return f, false
+			}
+		case "isMeta":
+			f.isMeta = bytes.Equal(val, jsonLiteralTrue)
+		case "isCompactSummary":
+			f.isCompactSummary = bytes.Equal(val, jsonLiteralTrue)
+		case "uuid":
+			f.uuid = val
+		case "timestamp":
+			f.timestamp = val
+		case "message":
+			f.message = val
+		case "attachment":
+			f.attachment = val
+		case "compactMetadata":
+			f.compactMetadata = val
+		}
+	}
+	if f.kind == 0 {
+		return f, false
+	}
+	if f.kind == 's' && !bytes.Equal(f.subtype, jsonSubBoundary) {
+		return f, false
+	}
+	return f, true
+}
+
+// scanJSONStringEnd returns the index immediately after the closing '"' of a
+// JSON string starting at b[start] == '"', or -1 if malformed.
+func scanJSONStringEnd(b []byte, start int) int {
+	n := len(b)
+	i := start + 1
+	for i < n {
+		// Tight scan for quote or backslash.
+		c := b[i]
+		if c == '"' {
+			return i + 1
+		}
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		i++
+	}
+	return -1
+}
+
+// skipJSONValue advances past one JSON value starting at b[start] and returns
+// the index immediately after it, or -1 if malformed.
+func skipJSONValue(b []byte, start int) int {
+	n := len(b)
+	if start >= n {
+		return -1
+	}
+	switch b[start] {
+	case '"':
+		return scanJSONStringEnd(b, start)
+	case '{', '[':
+		depth := 0
+		for i := start; i < n; i++ {
+			switch b[i] {
+			case '"':
+				end := scanJSONStringEnd(b, i)
+				if end < 0 {
+					return -1
+				}
+				i = end - 1
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return -1
+	default:
+		i := start
+		for i < n {
+			c := b[i]
+			if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				return i
+			}
+			i++
+		}
+		return i
+	}
+}
+
+func unquoteFastJSONString(raw []byte) string {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return ""
+	}
+	body := raw[1 : len(raw)-1]
+	if bytes.IndexByte(body, '\\') < 0 {
+		return string(body)
+	}
+	var s string
+	_ = json.Unmarshal(raw, &s)
+	return s
+}
 
 // compactFileInfo is a discovered main transcript file ready for cache lookup
 // and direct sequential streaming without re-stating or walking subagents.
@@ -278,10 +534,15 @@ type compactFileInfo struct {
 	ModNano int64
 }
 
+func isDirPath(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
 // discoverMainTranscripts walks <root>/projects/* in parallel and returns only
 // main-session .jsonl / .jsonl.gz transcripts modified within since (plain wins
-// when both exist, symlinks ignored). Unlike discoverTranscripts, it never
-// traverses or opens subagent directories/files, which buildCompactReport discards.
+// when both exist; symlinked project directories are walked while symlinked
+// transcript files are ignored, matching discoverTranscripts).
 func discoverMainTranscripts(root string, since time.Duration) ([]compactFileInfo, error) {
 	projects := filepath.Join(root, "projects")
 	entries, err := os.ReadDir(projects)
@@ -294,15 +555,16 @@ func discoverMainTranscripts(root string, since time.Duration) ([]compactFileInf
 	}
 	var dirs []string
 	for _, de := range entries {
-		if de.IsDir() {
-			dirs = append(dirs, filepath.Join(projects, de.Name()))
+		full := filepath.Join(projects, de.Name())
+		if de.IsDir() || (de.Type()&os.ModeSymlink != 0 && isDirPath(full)) {
+			dirs = append(dirs, full)
 		}
 	}
 	if len(dirs) == 0 {
 		return nil, nil
 	}
 
-	workers := max(1, min(runtime.NumCPU(), 16))
+	workers := max(4, min(runtime.NumCPU()*2, 32))
 	if workers > len(dirs) {
 		workers = len(dirs)
 	}
@@ -392,20 +654,28 @@ func discoverMainTranscripts(root string, since time.Duration) ([]compactFileInf
 	return out, nil
 }
 
-// compactScanner holds reusable per-worker read buffers so scanning thousands
-// of transcripts avoids gigabytes of per-file bufio/gzip buffer allocations.
+// compactScanner holds reusable per-worker read buffers and maps so scanning
+// thousands of transcripts avoids gigabytes of per-file allocations.
 type compactScanner struct {
-	br   *bufio.Reader
-	gzr  *gzip.Reader
-	long []byte
+	br     *bufio.Reader
+	gzr    *gzip.Reader
+	long   []byte
+	calls  map[string]int
+	tools  map[string]int
+	texts  map[string]bool
+	byLine map[string][]int
 }
 
 const compactReadBuf = 64 << 10
 
 func newCompactScanner() *compactScanner {
 	return &compactScanner{
-		br:   bufio.NewReaderSize(nil, compactReadBuf),
-		long: make([]byte, 0, compactReadBuf),
+		br:     bufio.NewReaderSize(nil, compactReadBuf),
+		long:   make([]byte, 0, compactReadBuf),
+		calls:  make(map[string]int, 64),
+		tools:  make(map[string]int, 128),
+		texts:  make(map[string]bool, 64),
+		byLine: make(map[string][]int, 64),
 	}
 }
 
@@ -464,11 +734,11 @@ func readCompactFile(path string) ([]cmpEvent, error) {
 
 func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 	sc.br.Reset(r)
+	clear(sc.calls)
+	clear(sc.tools)
+	clear(sc.texts)
+	clear(sc.byLine)
 	var ev []cmpEvent
-	calls := map[string]int{}
-	tools := map[string]int{}
-	texts := map[string]bool{}
-	byLine := map[string][]int{}
 	lastBoundary, pendingSummary := -1, 0
 	sc.long = sc.long[:0]
 	for {
@@ -481,26 +751,34 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 			sc.long = append(sc.long, line...)
 			line = sc.long
 		}
-		if len(line) > 0 && (bytes.Contains(line, markAssistant) || bytes.Contains(line, markUser) || bytes.Contains(line, markBoundary) || bytes.Contains(line, markAttachment)) {
-			var l cmpLine
-			if json.Unmarshal(line, &l) == nil && !l.IsSidechain {
-				switch {
-				case l.Type == "assistant" && l.Message != nil:
+		if len(line) > 0 {
+			if f, ok := scanTopLevelFields(line); ok {
+				switch f.kind {
+				case 'a':
+					if len(f.message) == 0 {
+						break
+					}
+					var msg cmpAssistantMsg
+					if json.Unmarshal(f.message, &msg) != nil {
+						break
+					}
 					// A "<synthetic>" record is a REPL script's inner tool call replayed
 					// into the transcript: a real tool run, not a model request. Its
 					// tools are events at its own time; it is no call and has no usage.
-					virtual := strings.HasPrefix(l.Message.Model, "<")
+					virtual := strings.HasPrefix(msg.Model, "<")
 					i := -1
+					ts := int64(0)
 					if !virtual {
-						var ok bool
-						i, ok = calls[l.Message.ID]
-						if !ok || l.Message.ID == "" {
-							ev = append(ev, cmpEvent{kind: 'c', ts: parseTS(l.Timestamp), model: cleanModel(l.Message.Model)})
+						var seenCall bool
+						i, seenCall = sc.calls[msg.ID]
+						if !seenCall || msg.ID == "" {
+							ts = parseTS(unquoteFastJSONString(f.timestamp))
+							ev = append(ev, cmpEvent{kind: 'c', ts: ts, model: cleanModel(msg.Model)})
 							i = len(ev) - 1
-							calls[l.Message.ID] = i
+							sc.calls[msg.ID] = i
 							pendingSummary = 0
 						}
-						if u := l.Message.Usage; u != nil {
+						if u := msg.Usage; u != nil {
 							c := &ev[i]
 							c.in, c.out, c.cw, c.cr = max(c.in, u.Input), max(c.out, u.Output), max(c.cw, u.CacheCreation), max(c.cr, u.CacheRead)
 							if u.CC != nil {
@@ -508,45 +786,59 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 							}
 						}
 					}
-					var blocks []rawBlock
-					_ = json.Unmarshal(l.Message.Content, &blocks)
-					for _, b := range blocks {
+					uuid := ""
+					for _, b := range msg.Content {
 						switch b.Type {
 						case "text":
 							if virtual {
 								continue
 							}
-							if k := l.Message.ID + "\x00" + b.Text; l.Message.ID != "" {
-								if texts[k] {
+							if k := msg.ID + "\x00" + b.Text; msg.ID != "" {
+								if sc.texts[k] {
 									continue
 								}
-								texts[k] = true
+								sc.texts[k] = true
 							}
 							ev[i].chars += len(b.Text)
 						case "tool_use":
-							if _, dup := tools[b.ID]; dup && b.ID != "" {
+							if _, dup := sc.tools[b.ID]; dup && b.ID != "" {
 								continue
 							}
 							t := cmpTool(b.Name, b.Input)
 							if virtual {
-								t.ts = parseTS(l.Timestamp)
+								if ts == 0 {
+									ts = parseTS(unquoteFastJSONString(f.timestamp))
+								}
+								t.ts = ts
 							} else {
 								t.ts = ev[i].ts
 							}
 							ev = append(ev, t)
-							tools[b.ID] = len(ev) - 1
-							if l.UUID != "" {
-								byLine[l.UUID] = append(byLine[l.UUID], len(ev)-1)
+							sc.tools[b.ID] = len(ev) - 1
+							if len(f.uuid) > 2 {
+								if uuid == "" {
+									uuid = unquoteFastJSONString(f.uuid)
+								}
+								if uuid != "" {
+									sc.byLine[uuid] = append(sc.byLine[uuid], len(ev)-1)
+								}
 							}
 						}
 					}
-				case l.Type == "user" && l.Message != nil:
-					if l.IsMeta && !l.IsCompactSummary && !bytes.Contains(l.Message.Content, markToolResult) {
+				case 'u':
+					if len(f.message) == 0 {
 						break
 					}
-					text, results := cmpUserContent(l.Message.Content)
+					if f.isMeta && !f.isCompactSummary && !bytes.Contains(f.message, markToolResult) {
+						break
+					}
+					var msg cmpUserMsg
+					if json.Unmarshal(f.message, &msg) != nil {
+						break
+					}
+					text, results := msg.Content.Text, msg.Content.Results
 					switch {
-					case l.IsCompactSummary:
+					case f.isCompactSummary:
 						if lastBoundary >= 0 && ev[lastBoundary].summaryChars == 0 && lastBoundary == lastOfKind(ev, "cb") {
 							ev[lastBoundary].summaryChars = len(text)
 						} else {
@@ -554,36 +846,50 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 						}
 					case len(results) > 0:
 						for _, r := range results {
-							if i, ok := tools[r.ToolUseID]; ok {
-								ev[i].failed, ev[i].resultChars = r.IsError, resultTextLen(r.Content, 1<<24)
+							if idx, foundTool := sc.tools[r.ToolUseID]; foundTool {
+								ev[idx].failed, ev[idx].resultChars = r.IsError, r.Len
 							}
 						}
-					case l.IsMeta || text == "" || strings.HasPrefix(text, "<local-command") || strings.HasPrefix(text, "<command-"):
+					case f.isMeta || text == "" || strings.HasPrefix(text, "<local-command") || strings.HasPrefix(text, "<command-"):
 					default:
-						p := cmpEvent{kind: 'p', ts: parseTS(l.Timestamp), chars: len(text), pk: cmpPromptKind(text), review: strings.HasPrefix(strings.TrimSpace(core.UnwrapPasted(text)), cmpReviewPrompt), names: cmpNames(text)}
+						p := cmpEvent{
+							kind:   'p',
+							ts:     parseTS(unquoteFastJSONString(f.timestamp)),
+							chars:  len(text),
+							pk:     cmpPromptKind(text),
+							review: strings.HasPrefix(strings.TrimSpace(core.UnwrapPasted(text)), cmpReviewPrompt),
+							names:  cmpNames(text),
+						}
 						ev = append(ev, p)
 					}
-				case l.Type == "attachment" && l.Attachment != nil:
-					if lastBoundary < 0 || lastBoundary != lastOfKind(ev, "cb") || l.Attachment.Filename == "" {
+				case 't':
+					if lastBoundary < 0 || lastBoundary != lastOfKind(ev, "cb") || len(f.attachment) == 0 {
 						break
 					}
-					switch name := filepath.Base(l.Attachment.Filename); l.Attachment.Type {
+					var att cmpAttachmentVal
+					if json.Unmarshal(f.attachment, &att) != nil || att.Filename == "" {
+						break
+					}
+					switch name := filepath.Base(att.Filename); att.Type {
 					case "file":
 						ev[lastBoundary].restored = append(ev[lastBoundary].restored, name)
 					case "compact_file_reference":
 						ev[lastBoundary].referenced = append(ev[lastBoundary].referenced, name)
 					}
-				case l.Type == "system" && l.Subtype == "compact_boundary":
-					b := cmpEvent{kind: 'b', ts: parseTS(l.Timestamp), summaryChars: pendingSummary}
-					if m := l.CompactMetadata; m != nil {
-						b.trigger, b.pre, b.durMs = m.Trigger, m.PreTokens, m.DurationMs
-						if m.PreservedMessages != nil {
-							for _, u := range m.PreservedMessages.UUIDs {
-								b.kept = append(b.kept, byLine[u]...)
+				case 's':
+					b := cmpEvent{kind: 'b', ts: parseTS(unquoteFastJSONString(f.timestamp)), summaryChars: pendingSummary}
+					if len(f.compactMetadata) > 0 {
+						var m cmpCompactMetaVal
+						if json.Unmarshal(f.compactMetadata, &m) == nil {
+							b.trigger, b.pre, b.durMs = m.Trigger, m.PreTokens, m.DurationMs
+							if m.PreservedMessages != nil {
+								for _, u := range m.PreservedMessages.UUIDs {
+									b.kept = append(b.kept, sc.byLine[u]...)
+								}
 							}
 						}
 					}
-					clear(byLine)
+					clear(sc.byLine)
 					if b.trigger != "manual" {
 						b.trigger = "auto"
 					}
@@ -735,31 +1041,6 @@ func lastOfKind(ev []cmpEvent, kinds string) int {
 		}
 	}
 	return -1
-}
-
-// cmpUserContent is a user line's text and its tool results.
-func cmpUserContent(raw json.RawMessage) (string, []rawBlock) {
-	if len(raw) == 0 {
-		return "", nil
-	}
-	if raw[0] == '"' {
-		var s string
-		_ = json.Unmarshal(raw, &s)
-		return s, nil
-	}
-	var blocks []rawBlock
-	_ = json.Unmarshal(raw, &blocks)
-	var text strings.Builder
-	var results []rawBlock
-	for _, b := range blocks {
-		switch b.Type {
-		case "tool_result":
-			results = append(results, b)
-		case "text":
-			text.WriteString(b.Text)
-		}
-	}
-	return text.String(), results
 }
 
 // cmpWindowCalls is how many calls after a point are looked at.

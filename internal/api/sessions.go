@@ -62,13 +62,18 @@ func (s *Server) currentAgentSession(w http.ResponseWriter, r *http.Request) (an
 func (s *Server) getSessionState(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := r.URL.Query()
 	var co *core.HandoffCheckout
-	if v.Get("repo") != "" || v.Get("branch") != "" || v.Get("worktree") != "" || v.Get("head") != "" || v.Get("tree") != "" {
+	hasStatus := v.Has("file_count") || v.Has("unpushed") || v.Has("file")
+	if v.Get("repo") != "" || v.Get("branch") != "" || v.Get("worktree") != "" || v.Get("head") != "" || v.Get("tree") != "" || hasStatus {
 		co = &core.HandoffCheckout{
-			Repo:     v.Get("repo"),
-			Branch:   v.Get("branch"),
-			Worktree: v.Get("worktree"),
-			HeadSHA:  v.Get("head"),
-			TreeHash: v.Get("tree"),
+			Repo:      v.Get("repo"),
+			Branch:    v.Get("branch"),
+			Worktree:  v.Get("worktree"),
+			HeadSHA:   v.Get("head"),
+			TreeHash:  v.Get("tree"),
+			Files:     v["file"],
+			FileCount: queryInt(r, "file_count", 0),
+			Unpushed:  queryInt(r, "unpushed", 0),
+			HasStatus: hasStatus,
 		}
 	}
 	st, err := s.svc.GetSessionHandoff(r.Context(), actorFrom(r), v.Get("key"), co, queryInt(r, "max_chars", 0))
