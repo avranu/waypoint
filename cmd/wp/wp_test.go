@@ -27,12 +27,16 @@ import (
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
 
+// realRunWpNext is runWpNext as wp has it; TestMain stubs that one.
+var realRunWpNext func(context.Context, string, []string, string, string) (string, error)
+
 // TestMain keeps the agent detection out of the tests: they may run
 // inside a coding agent's shell.
 func TestMain(m *testing.M) {
 	if os.Getenv("WP_TEST_MAIN") == "1" {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
+	runningTests = true
 	users.SetPasswordCostForTesting(1, 8)
 	processAge = func() time.Duration { return 0 }
 	snapshotProc = func() (string, int) { return "", 0 }
@@ -50,10 +54,22 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv(slotCPUEnv, "off") // tests that want a bound set it
 	sandboxHelperSocket = "/nonexistent/waypoint-sandboxd.sock"
 	testnet.Guard()
+	realRunWpNext = runWpNext
 	runWpNext = func(context.Context, string, []string, string, string) (string, error) {
 		return "", errors.New("wp next isn't run in tests")
 	}
 	os.Exit(testnet.Report(m.Run()))
+}
+
+// interactiveSession makes the hooks under test see a session a person drives,
+// even when the tests themselves run inside a runner's agent job: its
+// environment marks every hook as a runner's, and a runner's SessionStart
+// leaves out the hints and kit notes (WP-2486).
+func interactiveSession(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{runnerJobEnv, runnerReadJobEnv, runnerReadOnlyEnv} {
+		t.Setenv(k, "")
+	}
 }
 
 func TestDetectAgent(t *testing.T) {

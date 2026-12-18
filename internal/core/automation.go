@@ -118,9 +118,9 @@ var AutomationTemplates = []AutomationTemplate{
 	},
 	{
 		Name: "Review with a second opinion", Off: true,
-		Description: "A second reviewer, a different free model (opencode's Beam, as a coding agent on your runner), reads each pull request alongside the review models; a finding both raise is marked as raised by two reviewers, and each finding is checked against the code before it is posted. Added switched off; turn off \"Review pull requests\" first, or both post. Needs a runner with opencode signed in, and only members' pull requests reach it.",
+		Description: "A second reviewer, a different free model (opencode routed through OpenLLMs free, as a coding agent on your runner), reads each pull request alongside the review models; a finding both raise is marked as raised by two reviewers, and each finding is checked against the code before it is posted. Added switched off; turn off \"Review pull requests\" first, or both post. Needs a runner with opencode and OpenLLMs configured, and only members' pull requests reach it.",
 		Rule: Rule{Trigger: Trigger{Event: "pr_updated"}, PR: reviewFilter, Actions: []Action{{Type: "review",
-			Extra: map[string]any{"second_models": []any{map[string]any{"cli": "opencode", "model": "opencode/beam-free"}}}}}},
+			Extra: map[string]any{"second_models": []any{map[string]any{"cli": "opencode", "model": "openllms/free"}}}}}},
 	},
 	{
 		Name:        "Tell me about serious review findings",

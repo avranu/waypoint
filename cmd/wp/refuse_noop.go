@@ -3,13 +3,14 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
-var reSleepArg = regexp.MustCompile(`^\d+(\.\d+)?[smhd]?$`)
+var reSleepArg = lazyre.New(`^\d+(\.\d+)?[smhd]?$`)
 
 // pureNoop says whether cmd does nothing but print literal text or succeed:
 // only echo, printf, true and `:` (and sleeps beside them), joined by ; or &&.

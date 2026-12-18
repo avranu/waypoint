@@ -1,0 +1,427 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// babysitQuotaWaitPrefix starts the wait text of a babysit resting because its
+// owner's Claude quota is paused (quotaPaused) or held by the live quota guard
+// (guardHoldFor). Never sent to Claude agents in prompts (WP-2396).
+const babysitQuotaWaitPrefix = "resting for Claude quota: "
+
+// jobQuotaWaitPrefix starts the waiting explanation of a queued automated
+// Claude runner job held by Claude quota.
+const jobQuotaWaitPrefix = "Held for Claude quota: "
+
+// claudeQuotaHold describes an active Claude quota pause or live quota guard
+// hold that defers automated Claude babysitter rounds and runner jobs (WP-2460).
+type claudeQuotaHold struct {
+	Kind   string    // PauseGuard, PauseFiveHour, PauseWeekMax, PauseWeek
+	Reason string    // human-readable explanation for operators and logs
+	Until  time.Time // when the hold is expected to clear (zero if unknown)
+}
+
+// isBabysitQuotaWait reports whether wait is a Claude quota hold wait text.
+func isBabysitQuotaWait(wait string) bool {
+	return strings.HasPrefix(wait, babysitQuotaWaitPrefix) ||
+		strings.Contains(wait, earlyRoundHeldSep+babysitQuotaWaitPrefix)
+}
+
+// babysitQuotaWaitText formats a human-readable wait message for a babysit
+// deferred by a Claude quota hold.
+func babysitQuotaWaitText(h *claudeQuotaHold, now time.Time) string {
+	if h == nil {
+		return ""
+	}
+	msg := babysitQuotaWaitPrefix + h.Reason
+	if !h.Until.IsZero() {
+		msg += "; next check at " + formatClearAt(now, h.Until)
+	}
+	return msg
+}
+
+// jobQuotaWaitText formats the waiting explanation for a queued automated
+// Claude runner job held by Claude quota.
+func jobQuotaWaitText(h *claudeQuotaHold, now time.Time) string {
+	if h == nil {
+		return ""
+	}
+	msg := jobQuotaWaitPrefix + h.Reason
+	if !h.Until.IsZero() {
+		msg += "; next check at " + formatClearAt(now, h.Until)
+	}
+	return msg + "."
+}
+
+// roundQuotaWait formats the wait text for a babysit whose already-queued
+// Claude runner job is currently held by Claude quota (empty if not held).
+func (s *Service) roundQuotaWait(ctx context.Context, round int, j *RunnerJobInfo) string {
+	h := s.jobQuotaHold(ctx, j.ID, j.OwnerID, j.Kind, j.Source, j.needs.cli)
+	if h == nil {
+		return ""
+	}
+	msg := fmt.Sprintf("round %d: held for Claude quota (%s", round, h.Reason)
+	if !h.Until.IsZero() {
+		msg += "; next check at " + formatClearAt(s.now(), h.Until)
+	}
+	return fmt.Sprintf("%s; job #%d)", msg, j.ID)
+}
+
+// isAutomatedClaudeJob reports whether a runner job is an automated Claude job
+// subject to Claude quota pause and live quota guard holds (WP-2460).
+// Explicit manual/person-triggered jobs (source == "manual") and non-Claude
+// CLIs (antigravity, opencode, codex, cursor, gateway, or held patch jobs with
+// empty cli) are never held.
+func isAutomatedClaudeJob(kind, source, cli string) bool {
+	if !strings.EqualFold(cli, "claude") {
+		return false
+	}
+	if source == "manual" {
+		return false
+	}
+	switch kind {
+	case JobAgent, JobReview, JobAudit:
+		return true
+	}
+	return false
+}
+
+// guardHoldForQ is guardHoldFor over queryer q so claim transactions and
+// read-only callers share the exact same live quota guard check.
+func (s *Service) guardHoldForQ(ctx context.Context, q queryer, uid int64) (*GuardHold, error) {
+	set, err := s.guardSettings(ctx, q, uid)
+	if err != nil {
+		return nil, err
+	}
+	if set.Off {
+		return nil, nil
+	}
+	w, err := s.loadGuardWatch(ctx, q, uid)
+	if err != nil {
+		return nil, err
+	}
+	return w.activeHold(s.now()), nil
+}
+
+// claudeQuotaHoldFor checks whether automated Claude work for ownerID (in
+// projectID, or owner saved defaults when 0) should be held due to either:
+//  1. an active live quota guard hold (guardHoldFor), or
+//  2. an active Claude quota pause (quotaPaused), respecting quotaOffUntil.
+//
+// Hourly spend caps (MaxHourlyUSD) are intentionally not checked here: burst
+// spend holds arrive via guardHoldForQ above, while quotaPaused enforces
+// five-hour and weekly quota-pool pacing.
+func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, projectID int64) (*claudeQuotaHold, error) {
+	if ownerID == 0 {
+		return nil, nil
+	}
+	now := s.now()
+	h, err := s.guardHoldForQ(ctx, q, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	if h != nil && h.Until.After(now) {
+		return &claudeQuotaHold{
+			Kind:   PauseGuard,
+			Reason: guardPausePrefix + h.Reason,
+			Until:  h.Until,
+		}, nil
+	}
+	rows, err := s.autopilotRows(ctx, q, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	if rows[0].quotaOffUntil > now.UnixMilli() {
+		return nil, nil
+	}
+	lim := waypointAutopilotDefaults().over(rows[0].limits)
+	if projectID != 0 {
+		if p, ok := rows[projectID]; ok {
+			lim = lim.over(p.limits)
+		}
+	}
+	p, err := s.readQuotaPoolQ(ctx, q, ownerID, QuotaPoolClaude, now)
+	if err != nil {
+		return nil, err
+	}
+	m := &AutopilotMeter{
+		MeasuredAt:   now,
+		ActivePool:   QuotaPoolClaude,
+		WeekPercent:  p.WeekPercent,
+		WeekEven:     p.WeekEven,
+		WeekResetsAt: p.WeekResetsAt,
+		WeekReset:    p.WeekReset,
+		WeekResetWas: p.WeekResetWas,
+		FiveHour:     p.FiveHour,
+		FiveResetsAt: p.FiveResetsAt,
+		QuotaSampled: p.QuotaSampled,
+		FiveSampled:  p.FiveSampled,
+		QuotaUnknown: p.QuotaUnknown,
+	}
+	why, recheck := quotaPaused(m, lim, now)
+	if why == "" {
+		return nil, nil
+	}
+	return &claudeQuotaHold{
+		Kind:   pauseReason(why),
+		Reason: why,
+		Until:  recheck,
+	}, nil
+}
+
+// babysitQuotaHold evaluates Claude quota holds for b on pr, resolving the
+// repo's attached project first (matching dispatchRound and EnqueueRunnerJob)
+// and falling back to b.ownerProject for project-scoped autopilot limits.
+func (s *Service) babysitQuotaHold(ctx context.Context, b *Babysit, pr *PullRequest) (*claudeQuotaHold, error) {
+	if b == nil || b.ownerID == 0 {
+		return nil, nil
+	}
+	var projectID int64
+	if pr != nil {
+		pid, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read project for babysit Claude quota check", "babysit", b.ID, "repo", pr.Repo, "number", pr.Number, "err", err)
+			}
+		} else {
+			projectID = pid
+		}
+	}
+	if projectID == 0 {
+		projectID = b.ownerProject
+	}
+	return s.claudeQuotaHoldFor(ctx, s.db.R, b.ownerID, projectID)
+}
+
+// babysitHeld is babysitQuotaHold for a round about to go, failing open: a
+// fault reading quota is logged and the round goes ahead, as a lasting one
+// mustn't freeze the babysits.
+func (s *Service) babysitHeld(ctx context.Context, b *Babysit, pr *PullRequest) *claudeQuotaHold {
+	hold, err := s.babysitQuotaHold(ctx, b, pr)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota for a babysit round", "repo", pr.Repo, "number", pr.Number, "owner", b.ownerID, "err", err)
+		}
+		return nil
+	}
+	return hold
+}
+
+// restsOnQuota: b already rests for Claude quota on pr's head.
+func restsOnQuota(b *Babysit, pr *PullRequest) bool {
+	return b.State == BabysitResting && isBabysitQuotaWait(b.Wait) && sameSHA(b.HeadSHA, pr.HeadSHA)
+}
+
+// wakeQuotaHeldBabysits nudges active babysits owned by ownerID that are
+// currently held for Claude quota (either resting or holding an early round
+// while checks run) so they resume promptly when quota clears, a guard hold
+// is lifted, or quota limits are turned off.
+func (s *Service) wakeQuotaHeldBabysits(ctx context.Context, ownerID int64) {
+	if ownerID == 0 {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id FROM babysits
+		WHERE owner_id = ? AND ended_at IS NULL AND coalesce(job_id, 0) = 0
+		  AND state IN (?, ?) AND (wait LIKE ? OR wait LIKE ?)`,
+		ownerID, BabysitResting, BabysitWatching,
+		babysitQuotaWaitPrefix+"%", "%"+earlyRoundHeldSep+babysitQuotaWaitPrefix+"%")
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read quota-held babysits to wake", "owner", ownerID, "err", err)
+		}
+		return
+	}
+	var prs []int64
+	for rows.Next() {
+		var prID int64
+		if rows.Scan(&prID) == nil {
+			prs = append(prs, prID)
+		}
+	}
+	_ = rows.Close()
+	for _, prID := range prs {
+		s.nudgeBabysit(prID, false)
+	}
+}
+
+// claudeQuotaCache memoizes claudeQuotaHoldFor by projectID for one owner
+// across a single runner claim poll, jobsAhead scan or CheckRunners sweep, so
+// every job in it agrees without repeated DB queries. A failed read is kept
+// as one: what "unknown" means is the caller's to decide.
+type claudeQuotaCache struct {
+	s       *Service
+	q       queryer
+	ownerID int64
+	byProj  map[int64]claudeQuotaRead
+}
+
+type claudeQuotaRead struct {
+	hold *claudeQuotaHold
+	err  error
+}
+
+func (s *Service) newClaudeQuotaCache(q queryer, ownerID int64) *claudeQuotaCache {
+	return &claudeQuotaCache{s: s, q: q, ownerID: ownerID, byProj: map[int64]claudeQuotaRead{}}
+}
+
+// held is whether Claude quota holds such a job now. An error (logged here)
+// means it can't be told. Claiming then fails open: a fault that lasts mustn't
+// freeze the runners, and one that doesn't is read again at the next poll.
+// Expiry, which can't be undone, waits (sweepQueued).
+func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, projectID int64) (bool, error) {
+	if c.ownerID == 0 || !isAutomatedClaudeJob(kind, source, cli) {
+		return false, nil
+	}
+	r, ok := c.byProj[projectID]
+	if !ok {
+		r.hold, r.err = c.s.claudeQuotaHoldFor(ctx, c.q, c.ownerID, projectID)
+		if readFault(r.err) {
+			c.s.log.WarnContext(ctx, "read Claude quota hold for runner jobs", "owner", c.ownerID, "project", projectID, "err", r.err)
+		}
+		c.byProj[projectID] = r
+	}
+	return r.hold != nil, r.err
+}
+
+// The errors of a queued job that expired while Claude quota held it, or when
+// Waypoint couldn't read whether it did (expiredInHold). None blames a runner.
+const (
+	jobHeldUnwantedError = "Claude quota held this job back for a day, and nothing waits for it any more."
+	jobHeldTooLongError  = "Claude quota held this job back for 8 days."
+	jobHoldUnreadError   = "This job waited 8 days, and Waypoint can't read whether Claude quota holds it back."
+)
+
+// expiredInHold: a job that ended in state with error msg expired because of
+// a Claude quota hold, or one that couldn't be ruled out, and not for want of
+// a runner.
+func expiredInHold(state, msg string) bool {
+	return state == "expired" && (msg == jobHeldUnwantedError || msg == jobHeldTooLongError || msg == jobHoldUnreadError)
+}
+
+// quotaHeldNoteEvery is how stale runner_jobs.quota_held_at may get while a
+// hold lasts, so the 30-second sweep doesn't write every held job each time.
+const quotaHeldNoteEvery = 10 * time.Minute
+
+// sweptJob is a runner job CheckRunners looks at.
+type sweptJob struct {
+	id, ownerID, sourceID, projectID int64
+	state, kind, source, cli         string
+	createdAt, quotaHeldAt           int64
+}
+
+// sweepQueued is CheckRunners' part for a queued job: it notes in
+// quota_held_at that Claude quota holds the job now, and returns why the job
+// expires, "" when it stays queued. Expiry can't be undone, so it goes by the
+// noted hold alone (queuedExpiry), and waits for a sweep that can read quota
+// when this one can't, up to runnerHeldFor: no hold lasts longer. Past that the
+// job expires, but no runner is blamed for what may have been a hold.
+func (t *tx) sweepQueued(ctx context.Context, c *claudeQuotaCache, o sweptJob, now int64) (string, error) {
+	noted := o.quotaHeldAt
+	held, err := c.held(ctx, o.kind, o.source, o.cli, o.projectID)
+	if err != nil {
+		if now-o.createdAt > runnerHeldFor.Milliseconds() {
+			return jobHoldUnreadError, nil
+		}
+		return "", nil
+	}
+	if held {
+		o.quotaHeldAt = now
+	}
+	why, err := t.queuedExpiry(ctx, o, now)
+	if err != nil || why != "" || !held || now-noted < quotaHeldNoteEvery.Milliseconds() {
+		return why, err
+	}
+	_, err = t.ExecContext(ctx, `UPDATE runner_jobs SET quota_held_at = ? WHERE id = ? AND state = 'queued'`, now, o.id)
+	return "", err
+}
+
+// queuedExpiry is why a queued job expires at now, "" when it doesn't. A job
+// has runnerQueuedFor to be taken, counted from when Claude quota last held it.
+// One that outlasts its first day that way stays only while something waits
+// for its result and never past runnerHeldFor: a long hold otherwise piles up
+// jobs that run stale once it clears.
+func (t *tx) queuedExpiry(ctx context.Context, o sweptJob, now int64) (string, error) {
+	day, age := runnerQueuedFor.Milliseconds(), now-o.createdAt
+	switch {
+	case age <= day:
+		return "", nil
+	case now-o.quotaHeldAt > day:
+		return jobUntakenError, nil
+	case age > runnerHeldFor.Milliseconds():
+		return jobHeldTooLongError, nil
+	}
+	wanted, err := t.heldJobWanted(ctx, o)
+	if err != nil || wanted {
+		return "", err
+	}
+	return jobHeldUnwantedError, nil
+}
+
+// heldJobWanted: what queued the job still waits for it. A bot's run
+// (bot_run) cancels its job when it stops waiting, hours before a day is up,
+// so one older than that was left by a restart; a source not listed has
+// nothing to ask.
+func (t *tx) heldJobWanted(ctx context.Context, o sweptJob) (bool, error) {
+	var q string
+	switch o.source {
+	case babysitSource:
+		q = `SELECT EXISTS (SELECT 1 FROM babysits WHERE id = ? AND job_id = ? AND ended_at IS NULL)`
+	case auditSource:
+		q = `SELECT EXISTS (SELECT 1 FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
+			WHERE a.id = ? AND a.job_id = ? AND a.status IN ('queued', 'running') AND (p.id IS NULL OR p.state IN ('open', 'draft')))`
+	case "automation_step":
+		q = `SELECT EXISTS (SELECT 1 FROM automation_runs r JOIN runner_jobs j ON j.source_id = r.id
+			WHERE r.id = ? AND j.id = ? AND r.status IN ('queued', 'running', 'waiting'))`
+	default:
+		return false, nil
+	}
+	var ok bool
+	err := t.QueryRowContext(ctx, q, o.sourceID, o.id).Scan(&ok)
+	return ok, err
+}
+
+// jobQuotaHeldQ re-checks whether queued job id is an automated Claude job
+// currently held by Claude quota inside queryer q (used inside claimRunnerJob's
+// write transaction so a newly arrived quota sample or guard hold cannot race
+// claimable).
+func (s *Service) jobQuotaHeldQ(ctx context.Context, q queryer, cache *claudeQuotaCache, jobID int64) (bool, error) {
+	var kind, source, cli string
+	var projectID int64
+	err := q.QueryRowContext(ctx, `SELECT kind, source, cli, coalesce(project_id, 0) FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).
+		Scan(&kind, &source, &cli, &projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return cache.held(ctx, kind, source, cli, projectID)
+}
+
+// jobQuotaHold returns the active Claude quota hold for a queued runner job
+// (nil if the job is not an automated Claude job or no hold is active).
+func (s *Service) jobQuotaHold(ctx context.Context, jobID, ownerID int64, kind, source, cli string) *claudeQuotaHold {
+	if !isAutomatedClaudeJob(kind, source, cli) {
+		return nil
+	}
+	var projectID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM runner_jobs WHERE id = ?`, jobID).Scan(&projectID); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read project for queued job quota hold", "job", jobID, "err", err)
+		}
+		return nil
+	}
+	h, err := s.claudeQuotaHoldFor(ctx, s.db.R, ownerID, projectID)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota hold for queued job", "job", jobID, "owner", ownerID, "err", err)
+		}
+		return nil
+	}
+	return h
+}
