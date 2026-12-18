@@ -205,9 +205,21 @@ func TestCompactResultTextLenMatchesResultText(t *testing.T) {
 		`"simple ascii text"`,
 		`"line1\nline2\t\"quoted\"\\slash"`,
 		`"unicode \u00e9 and emoji \uD83D\uDE00 end"`,
+		`"\u0000"`,
+		`"\uD83D"`,
+		`"\uDE00"`,
+		`"\uD83D\u0041"`,
+		`"\uD83D\uD83D\uDE00"`,
+		"\"raw invalid utf8 \xff\x80 end\"",
+		"\"unescaped\ncontrol\"",
+		`"unescaped " quote"`,
 		`[{"type":"text","text":"hello "},{"type":"text","text":"world"}]`,
 		`""`,
 		`123`,
+		`null`,
+		`true`,
+		`{}`,
+		`[]`,
 		`"unterminated`,
 	}
 	for _, tc := range cases {
@@ -215,13 +227,96 @@ func TestCompactResultTextLenMatchesResultText(t *testing.T) {
 		want := len(resultText(raw, 1<<24))
 		got := resultTextLen(raw, 1<<24)
 		if got != want {
-			t.Errorf("resultTextLen(%s) = %d, want %d", tc, got, want)
+			t.Errorf("resultTextLen(%q) = %d, want %d", tc, got, want)
 		}
 	}
-	// Limit cap check.
+	// Limit cap checks (including exact boundary for arrays and strings).
 	big := json.RawMessage(`"` + strings.Repeat("x", 500) + `"`)
 	if got := resultTextLen(big, 128); got != 128 {
 		t.Errorf("capped resultTextLen = %d, want 128", got)
+	}
+	arr := json.RawMessage(`[{"text":"12345"},{"text":"67890"}]`)
+	for _, lim := range []int{9, 10, 11} {
+		want := min(10, lim)
+		if got := resultTextLen(arr, lim); got != want {
+			t.Errorf("resultTextLen(arr, %d) = %d, want %d", lim, got, want)
+		}
+	}
+}
+
+func TestCompactReadPathHandlesGzAndRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	s := &cmpTranscript{at: time.Now().Add(-time.Hour)}
+	s.prompt("gz test")
+	s.call(1000, 0, "Read", map[string]any{"file_path": "/r/a.go"}, "ok", false)
+	payload := []byte(strings.Join(s.lines, "\n") + "\n")
+
+	// Direct .jsonl.gz path with no plain twin must read the .gz file.
+	gzPath := filepath.Join(dir, "only-gz.jsonl.gz")
+	writeGzipFile(t, gzPath, payload)
+	ev, err := readCompactFile(gzPath)
+	if err != nil {
+		t.Fatalf("readCompactFile(.jsonl.gz) error: %v", err)
+	}
+	if len(ev) == 0 {
+		t.Fatalf("expected events from .jsonl.gz, got 0")
+	}
+
+	// Symlinked .jsonl with a .jsonl.gz twin must fail rather than falling back.
+	target := filepath.Join(dir, "outside.jsonl")
+	if err := os.WriteFile(target, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "linked.jsonl")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	writeGzipFile(t, linkPath+".gz", payload)
+	if _, err := readCompactFile(linkPath); err == nil {
+		t.Fatalf("expected error for symlinked .jsonl with .gz twin, got nil")
+	}
+}
+
+func TestCompactScanIgnoresNullMessageAndTruncatedLines(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "edge.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":null}`,
+		`{"type":"user","timestamp":"2026-01-01T00:00:01Z","isCompactSummary":true,"message":null}`,
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"id":"m1","model":"claude-sonnet-5-5"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := readCompactFile(p)
+	if err != nil {
+		t.Fatalf("readCompactFile error: %v", err)
+	}
+	if len(ev) != 0 {
+		t.Fatalf("expected 0 events for null-message/truncated lines, got %d: %+v", len(ev), ev)
+	}
+}
+
+func TestCompactCachePruneKeepsNewest(t *testing.T) {
+	c := &compactCache{
+		Version: compactCacheVersion,
+		Entries: map[string]compactCacheEntry{
+			"old1": {ModNano: 100},
+			"old2": {ModNano: 200},
+			"new1": {ModNano: 500},
+			"new2": {ModNano: 400},
+			"mid":  {ModNano: 300},
+		},
+	}
+	pruneCompactCache(c, 2)
+	if len(c.Entries) != 2 {
+		t.Fatalf("expected 2 entries after prune, got %d", len(c.Entries))
+	}
+	if _, ok := c.Entries["new1"]; !ok {
+		t.Errorf("expected newest entry new1 to be kept")
+	}
+	if _, ok := c.Entries["new2"]; !ok {
+		t.Errorf("expected second newest entry new2 to be kept")
 	}
 }
 

@@ -359,26 +359,31 @@ func loadCompactCache(path, priceSig string) *compactCache {
 	return &c
 }
 
+func pruneCompactCache(c *compactCache, maxEntries int) {
+	if c == nil || maxEntries <= 0 || len(c.Entries) <= maxEntries {
+		return
+	}
+	type kv struct {
+		k   string
+		mod int64
+	}
+	all := make([]kv, 0, len(c.Entries))
+	for k, v := range c.Entries {
+		all = append(all, kv{k: k, mod: v.ModNano})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].mod > all[j].mod })
+	pruned := make(map[string]compactCacheEntry, maxEntries)
+	for _, item := range all[:maxEntries] {
+		pruned[item.k] = c.Entries[item.k]
+	}
+	c.Entries = pruned
+}
+
 func saveCompactCache(path string, c *compactCache) {
 	if path == "" || c == nil {
 		return
 	}
-	if len(c.Entries) > compactCacheMax {
-		type kv struct {
-			k   string
-			mod int64
-		}
-		all := make([]kv, 0, len(c.Entries))
-		for k, v := range c.Entries {
-			all = append(all, kv{k: k, mod: v.ModNano})
-		}
-		sort.Slice(all, func(i, j int) bool { return all[i].mod > all[j].mod })
-		pruned := make(map[string]compactCacheEntry, compactCacheMax)
-		for _, item := range all[:compactCacheMax] {
-			pruned[item.k] = c.Entries[item.k]
-		}
-		c.Entries = pruned
-	}
+	pruneCompactCache(c, compactCacheMax)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return

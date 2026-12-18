@@ -365,7 +365,10 @@ func scanTopLevelFields(line []byte) (topLineFields, bool) {
 		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n' || line[i] == ',') {
 			i++
 		}
-		if i >= n || line[i] == '}' {
+		if i >= n {
+			return f, false
+		}
+		if line[i] == '}' {
 			break
 		}
 		if line[i] != '"' {
@@ -438,6 +441,9 @@ func scanTopLevelFields(line []byte) (topLineFields, bool) {
 		case "compactMetadata":
 			f.compactMetadata = val
 		}
+	}
+	if i >= n || line[i] != '}' {
+		return f, false
 	}
 	if f.kind == 0 {
 		return f, false
@@ -516,7 +522,7 @@ func unquoteFastJSONString(raw []byte) string {
 		return ""
 	}
 	body := raw[1 : len(raw)-1]
-	if bytes.IndexByte(body, '\\') < 0 {
+	if bytes.IndexByte(body, '\\') < 0 && utf8.Valid(body) {
 		return string(body)
 	}
 	var s string
@@ -755,7 +761,7 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 			if f, ok := scanTopLevelFields(line); ok {
 				switch f.kind {
 				case 'a':
-					if len(f.message) == 0 {
+					if len(f.message) == 0 || f.message[0] != '{' {
 						break
 					}
 					var msg cmpAssistantMsg
@@ -826,7 +832,7 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 						}
 					}
 				case 'u':
-					if len(f.message) == 0 {
+					if len(f.message) == 0 || f.message[0] != '{' {
 						break
 					}
 					if f.isMeta && !f.isCompactSummary && !bytes.Contains(f.message, markToolResult) {
@@ -863,7 +869,7 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 						ev = append(ev, p)
 					}
 				case 't':
-					if lastBoundary < 0 || lastBoundary != lastOfKind(ev, "cb") || len(f.attachment) == 0 {
+					if lastBoundary < 0 || lastBoundary != lastOfKind(ev, "cb") || len(f.attachment) == 0 || f.attachment[0] != '{' {
 						break
 					}
 					var att cmpAttachmentVal
@@ -878,7 +884,7 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 					}
 				case 's':
 					b := cmpEvent{kind: 'b', ts: parseTS(unquoteFastJSONString(f.timestamp)), summaryChars: pendingSummary}
-					if len(f.compactMetadata) > 0 {
+					if len(f.compactMetadata) > 0 && f.compactMetadata[0] == '{' {
 						var m cmpCompactMetaVal
 						if json.Unmarshal(f.compactMetadata, &m) == nil {
 							b.trigger, b.pre, b.durMs = m.Trigger, m.PreTokens, m.DurationMs
@@ -941,22 +947,34 @@ func jsonStringDecodedLen(raw []byte, limit int) int {
 		return 0
 	}
 	body := raw[1 : len(raw)-1]
-	// Fast path: no escapes at all.
-	if bytes.IndexByte(body, '\\') < 0 {
-		if len(body) > limit {
-			return limit
-		}
-		return len(body)
-	}
 	n := 0
 	for i := 0; i < len(body); i++ {
-		if body[i] != '\\' {
+		c := body[i]
+		if c >= 0x20 && c < 0x80 && c != '\\' && c != '"' {
 			n++
 			if n >= limit {
 				return limit
 			}
 			continue
 		}
+		if c < 0x20 || c == '"' {
+			return 0
+		}
+		if c >= 0x80 {
+			r, sz := utf8.DecodeRune(body[i:])
+			if r == utf8.RuneError && sz == 1 {
+				// encoding/json replaces each invalid UTF-8 byte with U+FFFD (3 bytes).
+				n += utf8.RuneLen(utf8.RuneError)
+			} else {
+				n += sz
+				i += sz - 1
+			}
+			if n >= limit {
+				return limit
+			}
+			continue
+		}
+		// c == '\\'
 		i++
 		if i >= len(body) {
 			return 0
