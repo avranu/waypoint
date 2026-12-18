@@ -255,6 +255,11 @@ type CodeAudit struct {
 	// RequeuedAs is the replacement audit created when this audit was
 	// cancelled with requeue (CancelAndRequeueAudit, WP-2155).
 	RequeuedAs *int64 `json:"requeued_as,omitempty"`
+	// WarmSession and WarmUntil (unix ms) record the runner's retained warm
+	// CLI session lease on finished audits so repeat passes within the prompt
+	// cache window can resume warm instead of cold-starting (WP-2573, WP-ADR178).
+	WarmSession string `json:"warm_session,omitempty"`
+	WarmUntil   int64  `json:"warm_until,omitempty"`
 
 	projectID                int64
 	forgeID                  int64
@@ -633,6 +638,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 			chain = append(chain, m)
 		}
 	}
+	explicitChain := len(chain) > 0
 	if len(chain) > auditMaxModels {
 		return nil, nil, invalid("an audit can try at most %d models", auditMaxModels)
 	}
@@ -846,6 +852,44 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	a.Purpose, a.Weakest = in.purpose, in.weakest
 	if target == "pr" && a.Purpose == "" {
 		a.overRef = in.over
+	}
+	if !explicitChain {
+		customAdmin, cerr := s.hasCustomAdminAuditModels(ctx)
+		if cerr != nil {
+			if readFault(cerr) {
+				s.log.WarnContext(ctx, "audit routing: read admin audit models", "err", cerr)
+			}
+			customAdmin = true
+		}
+		if !customAdmin {
+			var resolvedPRID int64
+			if known != nil {
+				resolvedPRID = known.ID
+			}
+			var resolvedIssueID int64
+			if resolvedPRID == 0 {
+				if rid := roundOfKey(in.requestKey); rid > 0 {
+					_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM work_log WHERE id = ?`, rid).Scan(&resolvedIssueID)
+				}
+			}
+			chain = s.routeAuditChain(ctx, chain, auditRoutingContext{
+				ownerID:       owner,
+				projectID:     p.ID,
+				repo:          a.Repo,
+				target:        a.Target,
+				ref:           a.Ref,
+				prID:          resolvedPRID,
+				issueID:       resolvedIssueID,
+				requestKey:    in.requestKey,
+				purpose:       a.Purpose,
+				weakest:       a.Weakest,
+				overRef:       a.overRef,
+				authorModel:   in.authorModel,
+				targetFamily:  in.targetFamily,
+				explicitChain: false,
+			})
+			a.chain = chain
+		}
 	}
 	if slices.ContainsFunc(chain, isGatewayRouteModel) {
 		if a.Weakest == "" {
@@ -1326,6 +1370,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 					}
 				}
 			}
+			s.applyAuditJobRouting(ctx, a, m, &in, &exclude)
 			in.GatewayExclude = exclude
 			in.GatewayNoFeedback = a.noOpenLLMsFeedback
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
@@ -1340,6 +1385,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			in.GatewayQueueMax = int64(GatewayQueueMax / time.Second)
 		}
 		if m.CLI != GatewayCLI {
+			s.applyAuditJobRouting(ctx, a, m, &in, nil)
 			now := s.now()
 			if s.auditModelSpent(ctx, a.ownerID, m, now) {
 				if a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
@@ -1490,10 +1536,14 @@ func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string
 		if a.CommitCount != nil {
 			count = *a.CommitCount
 		}
+		warmSession, warmUntil := "", int64(0)
+		if status == AuditDone {
+			warmSession, warmUntil = a.WarmSession, a.WarmUntil
+		}
 		res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, error = ?, attempts = ?, slot = ?, answer = ?, model = ?, summary = ?, tokens = ?, finished_at = ?,
-			from_sha = ?, to_sha = ?, commit_count = ?, followed_up = ?
+			from_sha = ?, to_sha = ?, commit_count = ?, followed_up = ?, warm_session = ?, warm_until = ?
 			WHERE id = ? AND status IN ('queued','running')`, status, excerpt(why, 2000), attemptsJSON(a.Attempts), a.Slot, a.Answer, a.Model, a.Summary,
-			tokensJSON(a.Tokens), s.nowMS(), a.FromSHA, a.ToSHA, count, a.FollowUpOf, a.ID)
+			tokensJSON(a.Tokens), s.nowMS(), a.FromSHA, a.ToSHA, count, a.FollowUpOf, warmSession, warmUntil, a.ID)
 		if err != nil {
 			return err
 		}
@@ -1689,6 +1739,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			if t, ok := j.Result["tokens"].(map[string]any); ok {
 				a.Tokens = t
 			}
+			a.readWarmLease(j.Result)
 			s.endAudit(ctx, a, AuditDone, "", found)
 			return
 		}
@@ -3262,7 +3313,7 @@ const auditCols = `a.id, a.project_id, p.key, p.name, a.forge_id, a.repo, a.targ
 	a.prompt, a.models, a.post_comment, a.fix, a.status, a.slot, a.job_id, coalesce(j.state, ''), a.attempts, a.retries, a.retry_at, a.model, a.summary, a.answer,
 	a.error, a.tokens, a.comment_url, coalesce(a.fix_issue_id, 0), coalesce(fp.key || '-' || fi.number, ''), a.owner_id, coalesce(a.requested_by, 0),
 	a.requested_agent, a.requested_via, coalesce(a.automation_id, 0), coalesce(au.name, ''), coalesce(a.session_id, 0), a.blocking, a.created_at, a.started_at, a.finished_at,
-	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as`
+	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as, a.warm_session, a.warm_until`
 
 const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 	LEFT JOIN pull_requests pr ON pr.id = a.pr_id
@@ -3280,7 +3331,7 @@ func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 		&a.Instructions, &a.prompt, &models, &a.PostComment, &a.Fix, &a.Status, &a.Slot, &jobID, &a.JobState, &attempts, &a.Retries, &retryAt, &a.Model,
 		&a.Summary, &a.Answer, &a.Error, &tokens, &a.CommentURL, &a.fixIssueID, &a.FixIssue, &a.ownerID, &a.requestedBy, &a.Agent, &a.Via, &a.automationID,
 		&a.Automation, &a.sessionID, &a.blocking, &created, &started, &finished,
-		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs)
+		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs, &a.WarmSession, &a.WarmUntil)
 	if err != nil {
 		return nil, err
 	}
@@ -4628,6 +4679,31 @@ func (a *CodeAudit) readRange(result map[string]any) {
 		a.CommitCount = &c
 	}
 	a.FollowUpOf = excerpt(anyString(result["diff_over"]), 64)
+}
+
+// readWarmLease reads the runner's retained warm session lease (warm_session,
+// warm_until unix ms) from a finished audit job's result (WP-2571, WP-2573).
+func (a *CodeAudit) readWarmLease(result map[string]any) {
+	ws := strings.TrimSpace(anyString(result["warm_session"]))
+	if ws == "" || !warmSessionRE.MatchString(ws) {
+		return
+	}
+	var until int64
+	switch v := result["warm_until"].(type) {
+	case float64:
+		until = int64(v)
+	case int64:
+		until = v
+	case int:
+		until = int64(v)
+	case json.Number:
+		until, _ = v.Int64()
+	}
+	if until <= 0 {
+		return
+	}
+	a.WarmSession = ws
+	a.WarmUntil = until
 }
 
 // quietWhenClean: an audit Waypoint asked for itself (a footprint check, the

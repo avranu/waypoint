@@ -493,9 +493,9 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	// refused, so the round goes to its fallback either way (review c10340).
 	var otherChain []AgentModel
 	if preferOffClaude {
-		otherChain = s.offClaudeOtherChain(ctx, st.userID, st.projectID, a.Repo, otherBar, s.defaultAuditChain(ctx), a.Models)
+		otherChain = s.offClaudeOtherChain(ctx, st.userID, st.projectID, a.Repo, otherBar, s.adaptiveDefaultAuditChain(ctx, st.userID), a.Models)
 	} else {
-		otherChain, _ = gate.chain(s.defaultAuditChain(ctx))
+		otherChain, _ = gate.chain(s.adaptiveDefaultAuditChain(ctx, st.userID))
 	}
 	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(auditModelNames(otherChain), func(m string) bool { return !slices.Contains(a.Models, m) })
 	tryOffClaude = func(why string, cancel bool) (reviewPlan, bool, error) {
@@ -2161,6 +2161,27 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		if err := filterOffClaude(b.Repo); err != nil {
 			return 0, err
 		}
+		if key != reviewerAuditKey && !(key == reviewAuditKey && isNamed) && in.targetFamily == "" {
+			if custom, cerr := s.hasCustomAdminAuditModels(ctx); cerr != nil {
+				if readFault(cerr) {
+					s.log.WarnContext(ctx, "review round: read admin audit models", "round", review.id, "err", cerr)
+				}
+			} else if !custom {
+				in.chain = s.routeAuditChain(ctx, in.chain, auditRoutingContext{
+					ownerID:       st.userID,
+					projectID:     st.projectID,
+					repo:          b.Repo,
+					target:        "branch",
+					ref:           b.Branch,
+					issueID:       review.issueID,
+					requestKey:    in.requestKey,
+					purpose:       AuditReview,
+					weakest:       in.weakest,
+					authorModel:   model,
+					explicitChain: false,
+				})
+			}
+		}
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
 		return s.requestRoundAudit(ctx, review, in)
 	}
@@ -2179,6 +2200,28 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	applyCouncilPrimary(pr.Repo)
 	if err := filterOffClaude(pr.Repo); err != nil {
 		return 0, err
+	}
+	if key != reviewerAuditKey && !(key == reviewAuditKey && isNamed) && in.targetFamily == "" {
+		if custom, cerr := s.hasCustomAdminAuditModels(ctx); cerr != nil {
+			if readFault(cerr) {
+				s.log.WarnContext(ctx, "review round: read admin audit models", "round", review.id, "err", cerr)
+			}
+		} else if !custom {
+			in.chain = s.routeAuditChain(ctx, in.chain, auditRoutingContext{
+				ownerID:       st.userID,
+				projectID:     st.projectID,
+				repo:          pr.Repo,
+				target:        "pr",
+				ref:           pr.HeadSHA,
+				prID:          pr.ID,
+				issueID:       review.issueID,
+				requestKey:    in.requestKey,
+				purpose:       AuditReview,
+				weakest:       in.weakest,
+				authorModel:   model,
+				explicitChain: false,
+			})
+		}
 	}
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)

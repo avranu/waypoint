@@ -334,6 +334,13 @@ type AgentJob struct {
 	// (GatewayQueueMax, WP-2101, WP-2362); when 0 (older servers), the runner
 	// enforces its own default (core.GatewayQueueMax).
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
+	// GatewayPurpose, GatewayPriorFamilies, and GatewayWarmKey are optional
+	// routing hints forwarded to OpenLLMs under routing.* so the gateway can
+	// own purpose-aware pacing, cross-family rotation, and warm-session reuse
+	// whenever available (WP-2573, WP-ADR178).
+	GatewayPurpose       string   `json:"gateway_purpose,omitempty"`
+	GatewayPriorFamilies []string `json:"gateway_prior_families,omitempty"`
+	GatewayWarmKey       string   `json:"gateway_warm_key,omitempty"`
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.
 	Helpers *AuditHelpers `json:"helpers,omitempty"`

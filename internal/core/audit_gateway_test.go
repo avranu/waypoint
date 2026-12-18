@@ -1829,13 +1829,24 @@ func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
 		if got.Status != AuditDone || got.Model != "claude/sonnet" {
 			t.Fatalf("audit = %s model=%q attempts=%+v", got.Status, got.Model, got.Attempts)
 		}
-		// Run again, it takes the default order, not the one it fell back in.
+		// Run again: drops the local claude/sonnet fallback; while Cursor is
+		// still in its exhausted cooldown, pool-pace routing demotes Cursor
+		// behind gateway/audit (WP-2573), and once cooldown clears, the normal
+		// default order returns.
 		again, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(again.Models, a.Models) {
-			t.Fatalf("rerun asks %v, want %v", again.Models, a.Models)
+		if !slices.Equal(again.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("rerun while Cursor spent asks %v, want [gateway/audit cursor/grok-4.7-medium]", again.Models)
+		}
+		ae.setClock(ae.clockNow().Add(auditCLISpentCooldown + time.Minute))
+		afterCooldown, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(afterCooldown.Models, a.Models) {
+			t.Fatalf("rerun after cooldown asks %v, want %v", afterCooldown.Models, a.Models)
 		}
 	})
 

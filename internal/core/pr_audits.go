@@ -599,17 +599,48 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	if len(baseChain) == 0 {
 		return firstIn, nil
 	}
-	authorFam := modelFamilyOf(s.prAuthorModel(ctx, pr))
+	authorModel := s.prAuthorModel(ctx, pr)
+	authorFam := modelFamilyOf(authorModel)
 	now := s.now()
+	var projID, prID int64
+	if pr != nil {
+		prID = pr.ID
+		if pid, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
+			projID = pid
+		}
+	}
+	customAdmin, cerr := s.hasCustomAdminAuditModels(ctx)
+	if cerr != nil {
+		if readFault(cerr) {
+			s.log.WarnContext(ctx, "read admin audit models for first-head PR audit planning", "pr", prID, "err", cerr)
+		}
+		customAdmin = true
+	}
+	if !customAdmin && pr != nil {
+		baseChain = s.routeAuditChain(ctx, baseChain, auditRoutingContext{
+			ownerID:       owner,
+			projectID:     projID,
+			repo:          pr.Repo,
+			target:        "pr",
+			ref:           pr.HeadSHA,
+			prID:          pr.ID,
+			requestKey:    firstIn.requestKey,
+			purpose:       firstIn.purpose,
+			weakest:       firstIn.weakest,
+			authorModel:   authorModel,
+			targetFamily:  firstIn.targetFamily,
+			explicitChain: false,
+		})
+	}
+	var cursorHeld bool
+	if !customAdmin && owner != 0 && chainHasCLI(baseChain, "cursor") {
+		pace := s.CursorQuotaPace(ctx, owner, now)
+		if pace.Kind == PoolPaceExhausted || (pace.Kind == PoolPaceAhead && firstIn.weakest != trustedAuditBar) {
+			cursorHeld = true
+		}
+	}
 	var claudeHeld bool
 	if owner != 0 {
-		var projID, prID int64
-		if pr != nil {
-			prID = pr.ID
-			if pid, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
-				projID = pid
-			}
-		}
 		// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
 		if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, owner, projID); qerr != nil {
 			if readFault(qerr) {
@@ -620,7 +651,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		}
 	}
 	modelHeld := func(m AgentModel) bool {
-		return claudeHeld && strings.EqualFold(m.CLI, "claude")
+		return (claudeHeld && strings.EqualFold(m.CLI, "claude")) || (cursorHeld && strings.EqualFold(m.CLI, "cursor"))
 	}
 
 	probeOnline := func(m AgentModel) bool {
