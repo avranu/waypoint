@@ -12,8 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -27,12 +29,69 @@ import (
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
 
-// TestMain keeps the agent detection out of the tests: they may run
-// inside a coding agent's shell.
+// testIsolatedHome is the isolated temp home directory set by TestMain for the
+// test process (WP-2554).
+var testIsolatedHome string
+
+// guardSysRun is the default sysRun in tests: any test exercising systemd,
+// launchd, or loginctl must stub sysRun explicitly instead of touching the host
+// service manager (WP-2554).
+func guardSysRun(name string, args ...string) (string, error) {
+	panic(fmt.Sprintf("tests must not run real service manager command via sysRun(%q, %q); stub sysRun explicitly (WP-2554)", name, strings.Join(args, " ")))
+}
+
+// preserveGoCacheEnv pins Go's cache/module env vars to their host defaults
+// before TestMain redirects HOME and XDG_* to an isolated temp directory, so
+// tests that run `go build` (e.g. TestInitStaysCheap) reuse the host's warm
+// build and module caches instead of redownloading modules.
+func preserveGoCacheEnv() {
+	origConfig, _ := os.UserConfigDir()
+	origCache, _ := os.UserCacheDir()
+	origHome, _ := os.UserHomeDir()
+	goEnvFile := os.Getenv("GOENV")
+	if goEnvFile == "" && origConfig != "" {
+		goEnvFile = filepath.Join(origConfig, "go", "env")
+		_ = os.Setenv("GOENV", goEnvFile)
+	}
+	inGoEnv := map[string]bool{}
+	if goEnvFile != "" && goEnvFile != "off" {
+		if b, err := os.ReadFile(goEnvFile); err == nil { // #nosec G304 -- reading Go's own env file in tests
+			for _, line := range strings.Split(string(b), "\n") {
+				if k, _, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+					inGoEnv[strings.TrimSpace(k)] = true
+				}
+			}
+		}
+	}
+	if os.Getenv("GOPATH") == "" && !inGoEnv["GOPATH"] && origHome != "" {
+		_ = os.Setenv("GOPATH", filepath.Join(origHome, "go"))
+	}
+	if os.Getenv("GOCACHE") == "" && !inGoEnv["GOCACHE"] && origCache != "" {
+		_ = os.Setenv("GOCACHE", filepath.Join(origCache, "go-build"))
+	}
+}
+
+// TestMain keeps the agent detection, real user home/config, and host service
+// managers out of the tests: they may run inside a coding agent's shell on a
+// live runner host (WP-2554).
 func TestMain(m *testing.M) {
+	sysRun = guardSysRun
 	if os.Getenv("WP_TEST_MAIN") == "1" {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
+	preserveGoCacheEnv()
+	testHome, err := os.MkdirTemp("", "wp-test-home-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "TestMain: create isolated home: %v\n", err)
+		os.Exit(1)
+	}
+	testIsolatedHome = testHome
+	_ = os.Setenv("HOME", testHome)
+	_ = os.Setenv("XDG_CONFIG_HOME", filepath.Join(testHome, ".config"))
+	_ = os.Setenv("XDG_CACHE_HOME", filepath.Join(testHome, ".cache"))
+	_ = os.Setenv("XDG_STATE_HOME", filepath.Join(testHome, ".local", "state"))
+	_ = os.Setenv("XDG_DATA_HOME", filepath.Join(testHome, ".local", "share"))
+
 	users.SetPasswordCostForTesting(1, 8)
 	processAge = func() time.Duration { return 0 }
 	snapshotProc = func() (string, int) { return "", 0 }
@@ -40,7 +99,7 @@ func TestMain(m *testing.M) {
 	for _, k := range []string{"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APPDATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_THREAD_ID", "TMUX_PANE", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", noWorktreeEnv} {
 		_ = os.Unsetenv(k)
 	}
-	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
+	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME", "WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS"} {
 		_ = os.Unsetenv(k)
 	}
 	_ = os.Setenv("WP_NO_GIT", "1")
@@ -53,7 +112,9 @@ func TestMain(m *testing.M) {
 	runWpNext = func(context.Context, string, []string, string, string) (string, error) {
 		return "", errors.New("wp next isn't run in tests")
 	}
-	os.Exit(testnet.Report(m.Run()))
+	code := m.Run()
+	_ = os.RemoveAll(testHome)
+	os.Exit(testnet.Report(code))
 }
 
 // interactiveSession makes the hooks under test see a session a person drives,
@@ -1251,5 +1312,143 @@ func TestNewWithForRefusalGuidesOmitFor(t *testing.T) {
 		if strings.Contains(line, "wp new") && strings.Contains(line, "--for") {
 			t.Errorf("commonSyntax should not advertise --for on wp new: %s", line)
 		}
+	}
+}
+
+// WP-2554: TestMain isolates HOME and XDG_* into a temporary directory and
+// guards sysRun by default so tests that forget per-test t.Setenv or sysRun
+// stubs cannot overwrite the host's waypoint-runner.service / launchd plist
+// or invoke real systemctl/launchctl/loginctl.
+func TestTestMainIsolatesHomeAndGuardsSysRun(t *testing.T) {
+	if testIsolatedHome == "" {
+		t.Fatal("testIsolatedHome was not set by TestMain")
+	}
+	assertInside := func(label, got string) {
+		t.Helper()
+		rel, err := filepath.Rel(testIsolatedHome, got)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			t.Fatalf("%s = %q is outside isolated test home %q", label, got, testIsolatedHome)
+		}
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("os.UserHomeDir: %v", err)
+	}
+	if filepath.Clean(home) != filepath.Clean(testIsolatedHome) {
+		t.Fatalf("os.UserHomeDir() = %q, want %q", home, testIsolatedHome)
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" && filepath.Clean(u.HomeDir) == filepath.Clean(home) {
+		t.Fatalf("HOME %q matches real OS user home %q", home, u.HomeDir)
+	}
+
+	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
+		v := os.Getenv(k)
+		if v == "" {
+			t.Fatalf("%s is unset; TestMain must isolate it", k)
+		}
+		assertInside(k, v)
+	}
+	if cfgDir, err := os.UserConfigDir(); err != nil {
+		t.Fatalf("os.UserConfigDir: %v", err)
+	} else {
+		assertInside("os.UserConfigDir()", cfgDir)
+	}
+	if cacheDir, err := os.UserCacheDir(); err != nil {
+		t.Fatalf("os.UserCacheDir: %v", err)
+	} else {
+		assertInside("os.UserCacheDir()", cacheDir)
+	}
+
+	unitFile, err := unitPath()
+	if err != nil {
+		t.Fatalf("unitPath: %v", err)
+	}
+	assertInside("unitPath()", unitFile)
+	if want := filepath.Join(testIsolatedHome, ".config", "systemd", "user", unitName); unitFile != want {
+		t.Fatalf("unitPath() = %q, want %q", unitFile, want)
+	}
+
+	// Clearing XDG_CONFIG_HOME must still keep unitPath() inside the isolated HOME.
+	t.Run("unitPath fallback stays isolated", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", "")
+		got, err := unitPath()
+		if err != nil {
+			t.Fatalf("unitPath fallback: %v", err)
+		}
+		assertInside("unitPath() fallback", got)
+		if got != unitFile {
+			t.Fatalf("unitPath() fallback = %q, want %q", got, unitFile)
+		}
+	})
+
+	plistFile, err := plistPath()
+	if err != nil {
+		t.Fatalf("plistPath: %v", err)
+	}
+	assertInside("plistPath()", plistFile)
+
+	assertPanicsSysRun := func(label string, fn func()) {
+		t.Helper()
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			fn()
+		}()
+		if got == nil {
+			t.Fatalf("%s did not fail loudly via sysRun guard", label)
+		}
+		msg := fmt.Sprint(got)
+		if !strings.Contains(msg, "sysRun") || !strings.Contains(msg, "stub sysRun") {
+			t.Fatalf("%s panicked with unexpected message: %q", label, msg)
+		}
+	}
+
+	// Direct sysRun call fails loudly without executing a real binary.
+	assertPanicsSysRun("direct sysRun", func() {
+		_, _ = sysRun("systemctl", "--user", "is-active", unitName)
+	})
+
+	// installSystemd without per-test XDG_CONFIG_HOME or sysRun stub writes only
+	// inside the isolated test home and fails loudly at sysRun instead of
+	// running real systemctl.
+	t.Setenv("XDG_RUNTIME_DIR", os.Getenv("XDG_RUNTIME_DIR"))
+	oldLook, oldWait := lookPath, onlineWait
+	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+	onlineWait = 0
+	t.Cleanup(func() {
+		lookPath, onlineWait = oldLook, oldWait
+		_ = os.Remove(unitFile)
+		_ = os.Remove(plistFile)
+	})
+
+	var out bytes.Buffer
+	c := &cli{out: &out}
+	t.Setenv("WAYPOINT_SERVER", "http://127.0.0.1:1")
+	assertPanicsSysRun("installSystemd", func() {
+		_ = installSystemd(c, "/usr/local/bin/wp", runnerOpts{Name: "iso-test", MaxJobs: 1}, map[string]string{"PATH": "/usr/bin"})
+	})
+	if _, err := os.Stat(unitFile); err != nil {
+		t.Fatalf("expected unit file to be written inside isolated home %q: %v", unitFile, err)
+	}
+
+	// installLaunchd also writes only inside the isolated test home and fails
+	// loudly at sysRun instead of running real launchctl.
+	assertPanicsSysRun("installLaunchd", func() {
+		_ = installLaunchd(c, "/usr/local/bin/wp", runnerOpts{Name: "iso-test", MaxJobs: 1}, map[string]string{"PATH": "/usr/bin"})
+	})
+	if _, err := os.Stat(plistFile); err != nil {
+		t.Fatalf("expected plist file to be written inside isolated home %q: %v", plistFile, err)
+	}
+
+	// Callers that discard sysRun's error (runnerService, cmdRunnerUninstall)
+	// must also fail loudly instead of silently executing real systemctl/launchctl.
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		assertPanicsSysRun("runnerService", func() {
+			_, _, _ = runnerService()
+		})
+		assertPanicsSysRun("cmdRunnerUninstall", func() {
+			_ = cmdRunnerUninstall(c, nil)
+		})
 	}
 }
