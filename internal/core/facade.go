@@ -12,6 +12,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
@@ -66,6 +67,34 @@ func NormalizePeriodicReviewConfig(in PeriodicReviewConfig) (PeriodicReviewConfi
 
 // ValidPeriodicReviewCadence reports whether c is daily, weekly, or monthly.
 func ValidPeriodicReviewCadence(c string) bool { return periodicreview.ValidCadence(c) }
+
+// Proactive PR overlap/conflict detection and goal-aware architectural
+// reconciliation types re-exported from internal/core/proverlap (WP-2565).
+type (
+	PROverlap         = proverlap.Record
+	PROverlapDecision = proverlap.ReconcileDecision
+	PROverlapRelation = proverlap.RelationSignal
+	PROverlapSignal   = proverlap.OverlapSignal
+	PROverlapContext  = proverlap.ReconcileContext
+)
+
+const (
+	PROverlapStatusDetected    = proverlap.StatusDetected
+	PROverlapStatusQueued      = proverlap.StatusQueued
+	PROverlapStatusRunning     = proverlap.StatusRunning
+	PROverlapStatusApplying    = proverlap.StatusApplying
+	PROverlapStatusReconciled  = proverlap.StatusReconciled
+	PROverlapStatusResolved    = proverlap.StatusResolved
+	PROverlapStatusNeedsPerson = proverlap.StatusNeedsPerson
+	PROverlapStatusFailed      = proverlap.StatusFailed
+	PROverlapStatusDismissed   = proverlap.StatusDismissed
+
+	PROverlapActionStack        = proverlap.ActionStack
+	PROverlapActionRebase       = proverlap.ActionRebase
+	PROverlapActionConsolidate  = proverlap.ActionConsolidate
+	PROverlapActionKeepSeparate = proverlap.ActionKeepSeparate
+	PROverlapActionEscalate     = proverlap.ActionEscalate
+)
 
 // Structured multi-stage workflow types re-exported from internal/core/stages (WP-2076).
 type (

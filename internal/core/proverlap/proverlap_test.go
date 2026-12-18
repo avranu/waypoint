@@ -1,0 +1,278 @@
+package proverlap
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDetectOverlapExplicitRelationUnstacked(t *testing.T) {
+	t1 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	a := PRSummary{
+		ID: 10, Number: 845, Title: "Adapt babysitters for Claude quota",
+		State: "open", BaseRef: "main", HeadRef: "t3/wp-2514", HeadSHA: "aaaa1111",
+		OpenedAt: &t1, Files: []string{"internal/core/babysit.go"},
+	}
+	b := PRSummary{
+		ID: 11, Number: 841, Title: "Route babysitter fallback via OpenLLMs bars",
+		State: "open", BaseRef: "main", HeadRef: "t3/wp-2538", HeadSHA: "bbbb2222",
+		OpenedAt: &t2, Files: []string{"internal/core/review_again.go"}, // disjoint files!
+	}
+	rels := []RelationSignal{{
+		Kind:        "follows",
+		SourcePRID:  b.ID,
+		TargetPRID:  a.ID,
+		SourceIssue: "WP-2538",
+		TargetIssue: "WP-2514",
+		Summary:     "WP-2538 (PR #841) follows WP-2514 (PR #845)",
+	}}
+
+	sig := DetectOverlap(a, b, rels, "", "")
+	if sig == nil {
+		t.Fatal("expected overlap signal for explicit follows relation unstacked on same base")
+	}
+	if sig.Severity != SeverityMedium {
+		t.Fatalf("severity = %q, want %q", sig.Severity, SeverityMedium)
+	}
+	if len(sig.Reasons) != 1 || sig.Reasons[0] != ReasonExplicitRelation {
+		t.Fatalf("reasons = %v, want [%s]", sig.Reasons, ReasonExplicitRelation)
+	}
+	if sig.SuggestedParentID != a.ID || sig.SuggestedChildID != b.ID {
+		t.Fatalf("suggested order = parent:%d child:%d, want parent:%d child:%d",
+			sig.SuggestedParentID, sig.SuggestedChildID, a.ID, b.ID)
+	}
+}
+
+func TestDetectOverlapSkipsAlreadyStacked(t *testing.T) {
+	a := PRSummary{
+		ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-a",
+		Files: []string{"internal/core/babysit.go"},
+	}
+	b := PRSummary{
+		ID: 2, Number: 11, State: "open", BaseRef: "feat-a", HeadRef: "feat-b",
+		Files: []string{"internal/core/babysit.go"},
+	}
+	if sig := DetectOverlap(a, b, nil, "", ""); sig != nil {
+		t.Fatalf("already stacked pair should return nil, got %+v", sig)
+	}
+}
+
+func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
+	diffA := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+--- a/internal/core/babysit.go
++++ b/internal/core/babysit.go
+@@ -100,8 +100,10 @@ func dispatchRound() {
+-	cli := "claude"
++	cli := "antigravity"
+`
+	diffBConflict := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+--- a/internal/core/babysit.go
++++ b/internal/core/babysit.go
+@@ -102,6 +102,9 @@ func dispatchRound() {
+-	cli := "claude"
++	cli := pickOpenLLMsCLI()
+`
+	diffBDisjoint := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+--- a/internal/core/babysit.go
++++ b/internal/core/babysit.go
+@@ -420,4 +420,6 @@ func otherHelper() {
++	return nil
+`
+	a := PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-a", Files: []string{"internal/core/babysit.go"}}
+	b := PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-b", Files: []string{"internal/core/babysit.go"}}
+
+	// Overlapping hunks -> high severity + hunk_conflict + file_overlap.
+	sig := DetectOverlap(a, b, nil, diffA, diffBConflict)
+	if sig == nil {
+		t.Fatal("expected overlap signal for conflicting hunks")
+	}
+	if sig.Severity != SeverityHigh {
+		t.Fatalf("severity = %q, want high", sig.Severity)
+	}
+	if len(sig.ConflictFiles) != 1 || sig.ConflictFiles[0] != "internal/core/babysit.go" {
+		t.Fatalf("conflict files = %v, want [internal/core/babysit.go]", sig.ConflictFiles)
+	}
+	if len(sig.HunkConflicts) != 1 || !sig.HunkConflicts[0].Overlap {
+		t.Fatalf("hunk conflicts = %+v, want overlapping hunk", sig.HunkConflicts)
+	}
+
+	// Disjoint hunks in the same file -> medium severity + file_overlap, no hunk_conflict.
+	sigDisjoint := DetectOverlap(a, b, nil, diffA, diffBDisjoint)
+	if sigDisjoint == nil {
+		t.Fatal("expected file overlap signal for disjoint hunks")
+	}
+	if sigDisjoint.Severity != SeverityMedium {
+		t.Fatalf("disjoint severity = %q, want medium", sigDisjoint.Severity)
+	}
+	if len(sigDisjoint.ConflictFiles) != 0 {
+		t.Fatalf("disjoint conflict files = %v, want empty", sigDisjoint.ConflictFiles)
+	}
+
+	// Single lockfile overlap alone -> nil (no noise); with relates -> detected.
+	lockA := PRSummary{ID: 3, Number: 12, State: "open", BaseRef: "main", HeadRef: "dep-a", Files: []string{"go.sum"}}
+	lockB := PRSummary{ID: 4, Number: 13, State: "open", BaseRef: "main", HeadRef: "dep-b", Files: []string{"go.sum"}}
+	if got := DetectOverlap(lockA, lockB, nil, "", ""); got != nil {
+		t.Fatalf("lockfile-only overlap should not trigger, got %+v", got)
+	}
+	relates := []RelationSignal{{Kind: "relates", SourcePRID: 3, TargetPRID: 4, SourceIssue: "WP-1", TargetIssue: "WP-2", Summary: "WP-1 relates WP-2"}}
+	if got := DetectOverlap(lockA, lockB, relates, "", ""); got == nil || got.Reasons[0] != ReasonRelatesOverlap {
+		t.Fatalf("lockfile + relates should trigger relates_with_file_overlap, got %+v", got)
+	}
+}
+
+func TestRenderReconcilePromptInjectsFullContext(t *testing.T) {
+	ctx := ReconcileContext{
+		Repo:             "Jess/waypoint",
+		BaseRef:          "main",
+		CheckedOutPR:     841,
+		CheckedOutBranch: "t3/wp-2538",
+		OtherPR:          845,
+		OtherBranch:      "t3/wp-2514",
+		PRA: PRSummary{
+			ID: 1, Number: 845, Title: "Quota fallback PR", State: "open",
+			BaseRef: "main", HeadRef: "t3/wp-2514", HeadSHA: "111122223333",
+			Description: "PR 845 body explaining quota adaptation",
+		},
+		PRB: PRSummary{
+			ID: 2, Number: 841, Title: "OpenLLMs routing PR", State: "draft",
+			BaseRef: "main", HeadRef: "t3/wp-2538", HeadSHA: "444455556666",
+			Description: "PR 841 body explaining OpenLLMs bar routing",
+		},
+		IssuesA: []IssueContext{
+			{
+				ID: 100, Key: "WP-2514", Type: "task", Title: "Adapt babysitters for Claude quota",
+				Description: "ORIGINAL_TASK_PROMPT_A: keep babysitters moving when Claude weekly quota is exhausted",
+				HumanPrompt: "VERBATIM_HUMAN_PROMPT_A: make sure babysitters fall back cleanly",
+				GoalID:      500, GoalTitle: "Autonomous reliable delivery",
+			},
+			{
+				ID: 101, Key: "WP-9999", Type: "bug", Title: "SECRET_OUTSIDE_TITLE",
+				Description: "SECRET_OUTSIDE_BODY", Outside: true,
+			},
+		},
+		IssuesB: []IssueContext{
+			{
+				ID: 102, Key: "WP-2538", Type: "feature", Title: "Route fallback via OpenLLMs bars",
+				Description: "ORIGINAL_TASK_PROMPT_B: route fallback models via OpenLLMs quality bars",
+				Intent:      "Unify model routing under OpenLLMs",
+			},
+		},
+		Goals: []GoalContext{
+			{
+				ID: 500, Code: "G1", Title: "Autonomous reliable delivery",
+				Body:         "GOAL_BODY_TEXT: Waypoint ships high-quality PRs autonomously with minimal wasted CI or quota churn.",
+				LinkedIssues: []string{"WP-2514", "WP-2538"},
+				ParentChain:  []string{"Top-level Waypoint Vision"},
+			},
+		},
+		Decisions: []DecisionContext{
+			{ID: 600, Code: "WP-ADR153", Title: "Stacked pull requests", Body: "ADR_BODY: stack dependent PRs on parent head branches"},
+		},
+		Signal: OverlapSignal{
+			Severity:           SeverityHigh,
+			Reasons:            []string{ReasonExplicitRelation, ReasonHunkConflict, ReasonFileOverlap},
+			SharedFiles:        []string{"internal/core/babysit.go"},
+			ConflictFiles:      []string{"internal/core/babysit.go"},
+			HunkConflicts:      []HunkConflict{{Path: "internal/core/babysit.go", RangeA: "L100-L107", RangeB: "L102-L107", Overlap: true}},
+			Relations:          []RelationSignal{{Kind: "follows", SourcePRID: 2, TargetPRID: 1, Summary: "WP-2538 (PR #841) follows WP-2514 (PR #845)"}},
+			SuggestedParentID:  1,
+			SuggestedChildID:   2,
+			SuggestedOrderNote: "WP-2538 (PR #841) follows WP-2514 (PR #845)",
+		},
+	}
+
+	prompt := RenderReconcilePrompt(ctx, ModeAssessAndApply, func(s string) string {
+		return strings.ReplaceAll(s, "</untrusted>", "&lt;/untrusted&gt;")
+	})
+
+	mustContain := []string{
+		"ORIGINAL_TASK_PROMPT_A",
+		"VERBATIM_HUMAN_PROMPT_A",
+		"ORIGINAL_TASK_PROMPT_B",
+		"Unify model routing under OpenLLMs",
+		"GOAL_BODY_TEXT",
+		"Top-level Waypoint Vision",
+		"ADR_BODY",
+		"PR 845 body explaining quota adaptation",
+		"PR 841 body explaining OpenLLMs bar routing",
+		"WP-2538 (PR #841) follows WP-2514 (PR #845)",
+		"internal/core/babysit.go",
+		"WP-9999: " + outsideRedacted,
+	}
+	for _, want := range mustContain {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing expected context %q", want)
+		}
+	}
+	for _, forbidden := range []string{"SECRET_OUTSIDE_TITLE", "SECRET_OUTSIDE_BODY"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Errorf("prompt leaked unapproved outside issue text %q", forbidden)
+		}
+	}
+
+	// Stage 2 ModeExecutePlan includes prior decision's architecture plan.
+	ctx.PriorDecision = &ReconcileDecision{
+		Action:           ActionStack,
+		ParentPRNumber:   841,
+		ChildPRNumber:    845,
+		GoalAlignment:    "OpenLLMs bar routing is the foundational abstraction",
+		ArchitecturePlan: "Expose bar selector interface in #841, consume it in #845",
+	}
+	execPrompt := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
+	if !strings.Contains(execPrompt, "Expose bar selector interface in #841") {
+		t.Errorf("execute prompt missing prior architecture plan")
+	}
+}
+
+func TestParseAndValidateDecision(t *testing.T) {
+	prA := PRSummary{ID: 1, Number: 845}
+	prB := PRSummary{ID: 2, Number: 841}
+
+	raw := json.RawMessage(`{
+		"action": "stack",
+		"parent_pr_number": 845,
+		"child_pr_number": 841,
+		"keep_pr_number": 0,
+		"close_pr_number": 0,
+		"goal_alignment": "PR #845 fixes quota handling first; #841 layers OpenLLMs routing on top.",
+		"architecture_plan": "Merge #845 into #841 and keep bar routing modular.",
+		"summary": "Stack #841 on #845",
+		"implemented_on_branch": "t3/wp-2538",
+		"conflicts_resolved": true,
+		"needs_human_reason": ""
+	}`)
+	d, err := ParseDecision(raw, "")
+	if err != nil {
+		t.Fatalf("ParseDecision: %v", err)
+	}
+	if err := ValidateDecision(d, prA, prB); err != nil {
+		t.Fatalf("ValidateDecision: %v", err)
+	}
+
+	// Fenced markdown fallback works when structured is empty.
+	d2, err := ParseDecision(nil, "Here is my decision:\n```json\n"+string(raw)+"\n```")
+	if err != nil || d2.Action != ActionStack {
+		t.Fatalf("fenced fallback failed: %+v %v", d2, err)
+	}
+
+	// Invalid self-stack rejected.
+	bad := *d
+	bad.ChildPRNumber = 845
+	if err := ValidateDecision(&bad, prA, prB); err == nil {
+		t.Fatal("expected error for self-stack")
+	}
+
+	// Invalid out-of-pair PR number rejected.
+	bad2 := *d
+	bad2.ParentPRNumber = 999
+	if err := ValidateDecision(&bad2, prA, prB); err == nil {
+		t.Fatal("expected error for out-of-pair PR number")
+	}
+
+	// Escalate requires reason or summary.
+	if err := ValidateDecision(&ReconcileDecision{Action: ActionEscalate}, prA, prB); err == nil {
+		t.Fatal("expected error for escalate without reason")
+	}
+}

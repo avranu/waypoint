@@ -648,6 +648,7 @@ func TestParkJoinsAnotherPullRequestsWait(t *testing.T) {
 	img := be.openRequest("Rebuild the CI image")
 	other := bsPR
 	other.Number, other.HeadRef, other.HeadSHA = 8, "add-import", "8888888bbbb"
+	be.diffs = map[string]string{other.HeadSHA: "diff --git a/app/import.go b/app/import.go\nnew file mode 100644\n--- /dev/null\n+++ b/app/import.go\n@@ -0,0 +1 @@\n+package app\n"}
 	be.pullHook("opened", other)
 	be.s.Wait()
 	be.drain()

@@ -16,6 +16,9 @@ func (s *Server) babysitRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/pulls/{id}/todo", a(s.pullTodo))
 	mux.HandleFunc("GET /api/v1/pulls/{id}/churn", a(s.pullChurn))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/diagnose", a(s.diagnosePull))
+	mux.HandleFunc("GET /api/v1/pulls/{id}/overlaps", a(s.pullOverlaps))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/overlaps/check", a(s.checkPullOverlaps))
+	mux.HandleFunc("POST /api/v1/pr-overlaps/{id}/dismiss", a(s.dismissPullOverlap))
 	mux.HandleFunc("GET /api/v1/babysit/rounds", a(s.babysitRounds))
 	mux.HandleFunc("POST /api/v1/review-comments/ack", a(s.ackComments))
 	mux.HandleFunc("POST /api/v1/review-comments/fixed", a(s.fixedComments))
@@ -109,4 +112,34 @@ func (s *Server) dismissComment(w http.ResponseWriter, r *http.Request) (any, er
 		return nil, err
 	}
 	return s.svc.DismissReviewComment(r.Context(), actorFrom(r), r.PathValue("id"), in.Note)
+}
+
+func (s *Server) pullOverlaps(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	return s.svc.ListPROverlaps(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) checkPullOverlaps(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	return s.svc.TriggerPROverlapCheck(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) dismissPullOverlap(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Note string `json:"note"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.DismissPROverlap(r.Context(), actorFrom(r), id, in.Note)
 }

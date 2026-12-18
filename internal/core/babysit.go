@@ -1881,6 +1881,14 @@ afterQueuedJob:
 			s.deferToLiveSession(ctx, b, pr, "step", who)
 			return
 		}
+		if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+			wait := "waiting for PR overlap reconciliation"
+			if otherNum > 0 {
+				wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
+			return
+		}
 		if faults == nil && s.rerunForFlake(ctx, b, pr, failed) {
 			return
 		}
@@ -2292,6 +2300,18 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	}
 	if pr.Outside {
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
+		return
+	}
+	if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+		wait := "waiting for PR overlap reconciliation"
+		if otherNum > 0 {
+			wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+		}
+		if b.early != nil {
+			b.early.outcome, b.early.wait = roundHeld, wait
+			return
+		}
+		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
 	}
 	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {

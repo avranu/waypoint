@@ -100,6 +100,9 @@ type ProjectSettings struct {
 	// NoRecurringChecks stops Waypoint filing a task when a kind of mistake
 	// keeps coming up here (WP-710).
 	NoRecurringChecks bool `json:"no_recurring_checks,omitempty"`
+	// NoPROverlapReconcile turns off proactive PR overlap/conflict detection
+	// and goal-aware architectural reconciliation for this project's repos (WP-2565).
+	NoPROverlapReconcile bool `json:"no_pr_overlap_reconcile,omitempty"`
 	// AgentsPaused stops agents taking new work in the project (WP-D15);
 	// work they hold stays theirs.
 	AgentsPaused bool `json:"agents_paused"`
