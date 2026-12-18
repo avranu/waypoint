@@ -72,6 +72,16 @@ func linkLine(l *core.Link) string {
 		if it.State == "proposed" {
 			name += " (unapproved)"
 		}
+	case core.KRequest:
+		name = "request " + it.Key + " " + it.Title
+		if it.State != "" {
+			name += " (" + it.State + ")"
+		}
+	case core.KInstruction:
+		name = fmt.Sprintf("instruction #%d %s", it.ID, it.Title)
+		if it.State == "proposed" {
+			name += " (unapproved)"
+		}
 	case core.KFile:
 		name = "file " + it.Ref
 	case core.KURL:
