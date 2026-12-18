@@ -3,7 +3,7 @@ export type PeriodicReviewCadence = 'daily' | 'weekly' | 'monthly'
 export type PeriodicReviewRunStatus =
   'queued' | 'running' | 'verifying' | 'done' | 'quiet' | 'failed' | 'cancelled'
 
-export type PeriodicReviewTriggerKind = 'scheduled' | 'manual'
+export type PeriodicReviewTriggerKind = 'scheduled' | 'manual' | 'incident'
 
 export type PeriodicReviewVerifyStatus = 'verified' | 'partial' | 'missed'
 
@@ -34,6 +34,13 @@ export interface PeriodicReviewCadenceSchedule {
   triage_on_quiet?: boolean
 }
 
+export interface PeriodicReviewIncidentTriggerConfig {
+  enabled: boolean
+  cooldown_minutes?: number
+  min_gap_minutes?: number
+  max_per_day?: number
+}
+
 export interface PeriodicReviewConfig {
   enabled: boolean
   time_zone: string
@@ -47,6 +54,7 @@ export interface PeriodicReviewConfig {
   auto_fix_safe?: boolean
   /** Runs that read admin-only server-wide telemetry may file items too. */
   allow_server_wide_auto_file?: boolean
+  incident_trigger?: PeriodicReviewIncidentTriggerConfig
   daily: PeriodicReviewCadenceSchedule
   weekly: PeriodicReviewCadenceSchedule
   monthly: PeriodicReviewCadenceSchedule
@@ -78,6 +86,37 @@ export interface PeriodicReviewSlowTest {
   count?: number
 }
 
+export interface PeriodicReviewMergeLineStatus {
+  project_key?: string
+  repo: string
+  base: string
+  armed: number
+  moving: number
+  resting?: number
+  unwatched?: number
+  needs_person_count?: number
+  gave_up_count?: number
+  no_babysitter_count?: number
+  no_babysitter_oldest_sec?: number
+  stalled?: boolean
+  front_waiting?: boolean
+  line_frozen?: boolean
+  at_front_sec?: number
+  stall_threshold_sec?: number
+  front_pr?: number
+  front_title?: string
+  front_draft?: boolean
+  front_state?: string
+  front_wait?: string
+  front_wait_sec?: number
+  front_round?: number
+  needs_person_prs?: number[]
+  gave_up_prs?: number[]
+  no_babysitter_prs?: number[]
+  last_merge_at?: string | null
+  merges_24h?: number
+}
+
 export interface PeriodicReviewCISnapshot {
   queued_runs: number
   running_runs: number
@@ -91,6 +130,8 @@ export interface PeriodicReviewCISnapshot {
   open_to_merge_p50_min: number
   open_to_merge_p90_min: number
   slowest_tests?: PeriodicReviewSlowTest[]
+  merge_lines?: PeriodicReviewMergeLineStatus[]
+  fleet_merge_lines?: PeriodicReviewMergeLineStatus[]
 }
 
 export interface PeriodicReviewProblemItem {
@@ -128,6 +169,20 @@ export interface PeriodicReviewAITaskFailure {
   last_at?: string
 }
 
+export interface PeriodicReviewBabysitterHealth {
+  active_total: number
+  armed_active: number
+  quota_paused: number
+  resting: number
+  needs_person: number
+  fault_backoff: number
+  gave_up_24h: number
+  no_babysitter_armed: number
+  oldest_paused_sec?: number
+  paused_clis?: string[]
+  sample_wait?: string
+}
+
 export interface PeriodicReviewProblemsSnapshot {
   unacked_problems: number
   stalled_jobs: number
@@ -136,6 +191,8 @@ export interface PeriodicReviewProblemsSnapshot {
   dropped_sessions: number
   stale_babysits: number
   stuck_sessions: number
+  babysitters?: PeriodicReviewBabysitterHealth
+  fleet_babysitters?: PeriodicReviewBabysitterHealth | null
   problems?: PeriodicReviewProblemItem[]
   jobs?: PeriodicReviewJobHealthItem[]
   collectors?: PeriodicReviewCollectorItem[]
@@ -265,6 +322,27 @@ export interface PeriodicReviewCheckError {
   error: string
 }
 
+export interface PeriodicReviewIncidentSignal {
+  code: string
+  key: string
+  scope: 'project' | 'fleet' | string
+  severity: 'high' | 'medium' | 'low' | string
+  repo?: string
+  base?: string
+  project_key?: string
+  pr_number?: number
+  summary: string
+  detail?: string
+  next?: string
+}
+
+export interface PeriodicReviewIncidentAssessment {
+  triggered: boolean
+  fingerprint?: string
+  summary?: string
+  signals?: PeriodicReviewIncidentSignal[]
+}
+
 export interface PeriodicReviewSnapshot {
   project_key: string
   cadence?: string
@@ -282,6 +360,7 @@ export interface PeriodicReviewSnapshot {
   heartbeats?: PeriodicReviewHeartbeat[]
   anomalies?: PeriodicReviewAnomaly[]
   errors?: PeriodicReviewCheckError[]
+  incident?: PeriodicReviewIncidentAssessment | null
 }
 
 export interface PeriodicReviewMetricDelta {

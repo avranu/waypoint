@@ -1,0 +1,561 @@
+package core
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+)
+
+func seedArmedDraftPR(t *testing.T, ae *agentEnv, forgeID int64, repo string, num int, armedAtMS int64, state string) int64 {
+	t.Helper()
+	var id int64
+	if err := ae.s.db.W.QueryRowContext(ae.ctx, `
+		INSERT INTO pull_requests(
+			forge_id, repo, number, title, state, head_ref, base_ref, head_sha,
+			url, ci_state, armed_at, queued_at, opened_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'main', ?, ?, 'pending', ?, ?, ?, ?, ?)
+		RETURNING id`,
+		forgeID, repo, num, "PR title", state, "feat/pr", "sha1234",
+		"https://git.example/"+repo+"/pulls/1", armedAtMS, armedAtMS, armedAtMS, armedAtMS, armedAtMS,
+	).Scan(&id); err != nil {
+		t.Fatalf("seed pull_request #%d: %v", num, err)
+	}
+	return id
+}
+
+func seedActiveBabysit(t *testing.T, ae *agentEnv, prID int64, ownerID int64, state, wait string, waitAtMS int64, cliLimits string) int64 {
+	t.Helper()
+	if cliLimits == "" {
+		cliLimits = "{}"
+	}
+	var id int64
+	if err := ae.s.db.W.QueryRowContext(ae.ctx, `
+		INSERT INTO babysits(
+			pr_id, state, owner_id, wait, wait_at, cli_limits, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		RETURNING id`,
+		prID, state, ownerID, wait, waitAtMS, cliLimits, waitAtMS, waitAtMS,
+	).Scan(&id); err != nil {
+		t.Fatalf("seed babysit for pr %d: %v", prID, err)
+	}
+	return id
+}
+
+func TestPeriodicReviewArmedDraftStallAndFrozenLineDetection(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := ae.clockNow()
+	nowMS := now.UnixMilli()
+	threeHoursAgo := now.Add(-3 * time.Hour).UnixMilli()
+
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatalf("read project_repos: %v", err)
+	}
+	repo := "me/app"
+
+	t.Run("armed_draft_prs_detected_in_stalled_merges_and_merge_lines", func(t *testing.T) {
+		pr1 := seedArmedDraftPR(t, ae, forgeID, repo, 822, threeHoursAgo, "draft")
+		pr2 := seedArmedDraftPR(t, ae, forgeID, repo, 823, threeHoursAgo+60_000, "draft")
+		seedActiveBabysit(t, ae, pr1, ae.admin.ID(), BabysitWatching, "Jess's Claude Code usage limit stopped a round", threeHoursAgo,
+			`{"claude":{"until":`+jsonInt64(now.Add(12*time.Hour).UnixMilli())+`,"at":`+jsonInt64(threeHoursAgo)+`}}`)
+		seedActiveBabysit(t, ae, pr2, ae.admin.ID(), BabysitWatching, "waiting in merge line", threeHoursAgo+60_000, "{}")
+
+		snap, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 1)
+		if err != nil {
+			t.Fatalf("HealthSnapshot: %v", err)
+		}
+		if snap.Snapshot.CI.StalledMerges != 2 {
+			t.Fatalf("StalledMerges = %d, want 2 (must include armed draft PRs)", snap.Snapshot.CI.StalledMerges)
+		}
+		if len(snap.Snapshot.CI.MergeLines) != 1 {
+			t.Fatalf("MergeLines = %+v, want 1 line", snap.Snapshot.CI.MergeLines)
+		}
+		ml := snap.Snapshot.CI.MergeLines[0]
+		if !ml.Stalled || ml.FrontPR != 822 || !ml.FrontDraft || ml.Armed != 2 || ml.Moving != 2 {
+			t.Fatalf("unexpected MergeLineStatus: %+v", ml)
+		}
+		if snap.Snapshot.Incident == nil || !snap.Snapshot.Incident.Triggered {
+			t.Fatalf("expected Incident to be triggered, got %+v", snap.Snapshot.Incident)
+		}
+		if !strings.Contains(snap.Markdown, "STALLED") || !strings.Contains(snap.Markdown, "#822") {
+			t.Errorf("markdown missing merge line stall details:\n%s", snap.Markdown)
+		}
+	})
+
+	t.Run("all_resting_armed_drafts_detected_as_frozen_line_and_quota_stall", func(t *testing.T) {
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM babysits; DELETE FROM pull_requests;`); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3; i++ {
+			prID := seedArmedDraftPR(t, ae, forgeID, repo, 900+i, threeHoursAgo+int64(i)*60_000, "draft")
+			seedActiveBabysit(t, ae, prID, ae.admin.ID(), BabysitResting,
+				babysitQuotaWaitPrefix+"seven-day Claude quota paused", threeHoursAgo, "{}")
+		}
+
+		snap, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 1)
+		if err != nil {
+			t.Fatalf("HealthSnapshot: %v", err)
+		}
+		if len(snap.Snapshot.CI.MergeLines) != 1 || !snap.Snapshot.CI.MergeLines[0].LineFrozen {
+			t.Fatalf("expected frozen merge line, got %+v", snap.Snapshot.CI.MergeLines)
+		}
+		if snap.Snapshot.Problems.Babysitters.QuotaPaused != 3 || snap.Snapshot.Problems.Babysitters.Resting != 3 {
+			t.Fatalf("unexpected Babysitters health: %+v", snap.Snapshot.Problems.Babysitters)
+		}
+		if snap.Snapshot.Incident == nil || !snap.Snapshot.Incident.Triggered {
+			t.Fatalf("expected Incident triggered on frozen line + quota stall, got %+v", snap.Snapshot.Incident)
+		}
+		hasFrozen, hasQuota := false, false
+		for _, sig := range snap.Snapshot.Incident.Signals {
+			if sig.Code == "merge_line_frozen" {
+				hasFrozen = true
+			}
+			if sig.Code == "babysitter_quota_stall" {
+				hasQuota = true
+			}
+		}
+		if !hasFrozen || !hasQuota {
+			t.Fatalf("expected merge_line_frozen and babysitter_quota_stall, got %+v", snap.Snapshot.Incident.Signals)
+		}
+		_ = nowMS
+	})
+}
+
+func TestPeriodicReviewIncidentTriggerCooldownAndRecovery(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+
+	// Pin clock to 03:00 UTC — well before the 07:00 daily wall-clock schedule!
+	base := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	ae.setClock(base)
+	agBox := ae.runner(ae.admin, "ag-incident-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "antigravity"}, {Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+	})
+	touchRunners := func() {
+		t.Helper()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, ae.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touchRunners()
+
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Daily.Enabled = true
+	cfg.Daily.At = "07:00"
+	cfg.Weekly.Enabled = false
+	cfg.Monthly.Enabled = false
+	cfg.VerifyCoverage = false
+	cfg.IncidentTrigger = periodicreview.IncidentTriggerConfig{
+		Enabled:         true,
+		CooldownMinutes: 120,
+		MinGapMinutes:   30,
+		MaxPerDay:       6,
+	}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Healthy state: zero runs created, zero LLM/runner jobs, zero incident state rows.
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 runs when healthy before daily tick, got %+v", runs)
+	}
+	var stateRows int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM periodic_review_incident_state`).Scan(&stateRows); err != nil {
+		t.Fatal(err)
+	}
+	if stateRows != 0 {
+		t.Fatalf("expected 0 DB writes to incident state when healthy, got %d", stateRows)
+	}
+
+	// 2. Introduce stalled armed-draft merge line at 03:05 -> triggers out-of-band incident review!
+	ae.setClock(base.Add(5 * time.Minute))
+	touchRunners()
+	twoHoursAgo := ae.clockNow().Add(-2 * time.Hour).UnixMilli()
+	pr1 := seedArmedDraftPR(t, ae, forgeID, "me/app", 822, twoHoursAgo, "draft")
+	pr2 := seedArmedDraftPR(t, ae, forgeID, "me/app", 823, twoHoursAgo+60_000, "draft")
+	seedActiveBabysit(t, ae, pr1, ae.admin.ID(), BabysitWatching, "waiting on stalled check", twoHoursAgo, "{}")
+	seedActiveBabysit(t, ae, pr2, ae.admin.ID(), BabysitWatching, "queued behind #822", twoHoursAgo+60_000, "{}")
+
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	runs, err = ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected 1 incident run, got len=%d err=%v runs=%+v", len(runs), err, runs)
+	}
+	if runs[0].TriggerKind != periodicreview.TriggerIncident || runs[0].Status != periodicreview.StatusRunning {
+		t.Fatalf("expected running incident run, got trigger=%q status=%q", runs[0].TriggerKind, runs[0].Status)
+	}
+	// Verify prompt carries incident diagnostics and never-bypass-merge-gates rule.
+	work1 := ae.rpoll(ae.admin, agBox)
+	if work1.Job == nil {
+		t.Fatal("expected incident review job on runner")
+	}
+	jobIn := agentJobOf(t, work1.Job)
+	if !strings.Contains(jobIn.Prompt, "automatic incident-triggered admin review") ||
+		!strings.Contains(jobIn.Prompt, "#822") ||
+		!strings.Contains(jobIn.Prompt, "NEVER bypass merge gates") {
+		t.Fatalf("incident prompt missing required context/rules:\n%s", jobIn.Prompt)
+	}
+
+	// 3. Active-run suppression: another tick 5m later while running creates NO second run.
+	ae.setClock(base.Add(10 * time.Minute))
+	touchRunners()
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, _ = ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if len(runs) != 1 {
+		t.Fatalf("expected active-run suppression to keep 1 run, got %d", len(runs))
+	}
+
+	// Complete run #1.
+	ae.finish(work1.Job.ID, "done", map[string]any{
+		"answer": "Diagnosed #822.",
+		"structured": map[string]any{
+			"summary":        "Diagnosed stalled front PR #822.",
+			"overall_status": "critical",
+			"check_results":  []map[string]any{},
+			"findings":       []map[string]any{},
+		},
+	}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	// 4. Same-fingerprint cooldown dedup: 60m later (< 120m cooldown), unchanged #822 stall does NOT re-trigger.
+	ae.setClock(base.Add(65 * time.Minute))
+	touchRunners()
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, _ = ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if len(runs) != 1 {
+		t.Fatalf("expected cooldown dedup to prevent duplicate trigger at +60m, got %d runs", len(runs))
+	}
+
+	// 5. Cooldown expiry (+125m >= 120m): triggers follow-up #2 (streak becomes 2 -> 4h backoff next).
+	ae.setClock(base.Add(130 * time.Minute))
+	touchRunners()
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, _ = ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if len(runs) != 2 {
+		t.Fatalf("expected second incident run after 120m cooldown, got %d runs", len(runs))
+	}
+	work2 := ae.rpoll(ae.admin, agBox)
+	if work2.Job == nil {
+		t.Fatal("expected second incident job")
+	}
+	ae.finish(work2.Job.ID, "done", map[string]any{
+		"answer": "Still stalled.",
+		"structured": map[string]any{
+			"summary":        "Still stalled on #822.",
+			"overall_status": "critical",
+			"check_results":  []map[string]any{},
+			"findings":       []map[string]any{},
+		},
+	}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	// Turn daily schedule off before advancing past 07:00 so we isolate incident backoff/recovery cleanly.
+	cfg.Daily.Enabled = false
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2h15m after run #2 -> suppressed because streak=2 requires 4h backoff!
+	ae.setClock(base.Add(265 * time.Minute))
+	touchRunners()
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, _ = ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if len(runs) != 2 {
+		t.Fatalf("expected exponential backoff (4h for streak=2) to suppress trigger at +2h15m, got %d runs", len(runs))
+	}
+
+	// 6. Recovery & re-arming: clear the stall -> tick -> introduce a new stall after min gap -> triggers immediately!
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE pull_requests SET state = 'closed', armed_at = NULL WHERE id IN (?, ?)`, pr1, pr2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE babysits SET state = 'stopped', ended_at = ?`, ae.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	ae.setClock(base.Add(270 * time.Minute))
+	touchRunners()
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	// Verify state cleared cleanly.
+	var activeFP string
+	var streak int
+	if err := ae.s.db.R.QueryRow(`SELECT active_fingerprint, trigger_streak FROM periodic_review_incident_state WHERE project_id = ?`, ae.p.ID).Scan(&activeFP, &streak); err != nil {
+		t.Fatal(err)
+	}
+	if activeFP != "" || streak != 0 {
+		t.Fatalf("expected cleared incident state after recovery, got fp=%q streak=%d", activeFP, streak)
+	}
+
+	// Seed a fresh PR #850 right after recovery -> 10m in, it is NOT stalled yet.
+	ae.setClock(base.Add(275 * time.Minute))
+	touchRunners()
+	pr3ArmedAt := ae.clockNow().UnixMilli()
+	pr3 := seedArmedDraftPR(t, ae, forgeID, "me/app", 850, pr3ArmedAt, "draft")
+	seedActiveBabysit(t, ae, pr3, ae.admin.ID(), BabysitWatching, "new PR #850 waiting", pr3ArmedAt, "{}")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, _ = ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if len(runs) != 2 {
+		t.Fatalf("expected fresh PR #850 not to false-trigger, got %d runs", len(runs))
+	}
+
+	// Once #850 holds the front past the 1h stall threshold -> re-armed incident triggers run #3 immediately!
+	ae.setClock(base.Add(345 * time.Minute))
+	touchRunners()
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	runs, _ = ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 20)
+	if len(runs) != 3 {
+		t.Fatalf("expected re-armed incident run #3 after recovery and new stall, got %d runs", len(runs))
+	}
+}
+
+func TestPeriodicReviewFleetStallAndNonAdminIsolation(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	base := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+	ae.setClock(base)
+	_ = ae.runner(ae.admin, "ag-fleet-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "antigravity"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+	})
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, base.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a second project B with its own repo that stalls, while project A (admin-only) is healthy.
+	pB := ae.project(ae.admin, "JobHunt", "")
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, ?)`, pB.ID, forgeID, "Assistant/JobHunt", base.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	fourHoursAgo := base.Add(-4 * time.Hour).UnixMilli()
+	prB := seedArmedDraftPR(t, ae, forgeID, "Assistant/JobHunt", 468, fourHoursAgo, "draft")
+	seedActiveBabysit(t, ae, prB, ae.admin.ID(), BabysitWatching, "stuck on JobHunt front", fourHoursAgo, "{}")
+
+	// Also seed 3/3 failed audits in last 2h on project B.
+	for i := 0; i < 3; i++ {
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+			INSERT INTO code_audits(project_id, forge_id, repo, target, pr_number, owner_id, status, created_at)
+			VALUES (?, ?, 'Assistant/JobHunt', 'pr', 468, ?, 'limited', ?)`,
+			pB.ID, forgeID, ae.admin.ID(), base.Add(-30*time.Minute).UnixMilli()+int64(i)*1000,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Enable periodic reviews on admin-only project A (daily at 07:00, not due yet).
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Daily.At = "07:00"
+	cfg.Weekly.Enabled = false
+	cfg.Monthly.Enabled = false
+	cfg.VerifyCoverage = false
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project A's incident check detects Project B's fleet-wide stall & audit outage!
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 10)
+	if err != nil || len(runs) != 1 || runs[0].TriggerKind != periodicreview.TriggerIncident {
+		t.Fatalf("expected fleet-triggered incident run on admin project A, got runs=%+v err=%v", runs, err)
+	}
+	fullRun, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, runs[0].ID)
+	if err != nil || fullRun.Snapshot == nil || len(fullRun.Snapshot.CI.FleetMergeLines) != 1 {
+		t.Fatalf("expected FleetMergeLines on admin run, got %+v err=%v", fullRun, err)
+	}
+	if fullRun.Snapshot.Reviews.Adversarial.FleetRecentAuditsFailed != 3 {
+		t.Fatalf("FleetRecentAuditsFailed = %d, want 3", fullRun.Snapshot.Reviews.Adversarial.FleetRecentAuditsFailed)
+	}
+
+	// Non-admin viewer on Project A must NEVER see Project B's fleet merge lines or fleet audits.
+	viewer := ae.user("nonadmin-viewer", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "nonadmin-viewer", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	vSnap, err := ae.s.HealthSnapshot(ae.ctx, viewer, ae.p.Key, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vSnap.Snapshot.CI.FleetMergeLines) != 0 || vSnap.Snapshot.Problems.FleetBabysitters != nil || vSnap.Snapshot.Reviews.Adversarial.FleetRecentAuditsTotal != 0 {
+		t.Fatalf("non-admin snapshot leaked fleet telemetry: %+v", vSnap.Snapshot)
+	}
+}
+
+func TestPeriodicReviewClaudeQuotaExhaustedResilience(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+
+	dualBox := ae.runner(ae.admin, "dual-quota-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+	})
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exhaust owner's Claude weekly quota (100%, resets tomorrow).
+	resetAt := now.Add(24 * time.Hour).UnixMilli()
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+		INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model)
+		VALUES (?, ?, ?, 'seven_day', 100.0, ?, 'box', 'sess', 'opus')`,
+		ae.admin.ID(), now.Add(-5*time.Minute).UnixMilli(), QuotaPoolClaude, resetAt,
+	); err != nil {
+		t.Fatalf("seed exhausted Claude quota: %v", err)
+	}
+
+	// Configure legacy Claude-only primary/fallback + default claude/haiku verifier.
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = false
+	cfg.Model = periodicreview.ModelChoice{CLI: "claude", Model: "opus", Effort: "high"}
+	cfg.FallbackModels = []periodicreview.ModelChoice{{CLI: "claude", Model: "sonnet", Effort: "high"}}
+	cfg.VerifyCoverage = true
+	cfg.VerifyModel = periodicreview.ModelChoice{CLI: "claude", Model: "haiku"}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger review -> MUST skip exhausted Claude and dispatch directly onto Antigravity!
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatalf("TriggerPeriodicReview: %v", err)
+	}
+	if run.Status != periodicreview.StatusRunning || !strings.HasPrefix(run.Model, "antigravity/") {
+		t.Fatalf("expected Antigravity fallback when Claude quota exhausted, got status=%q model=%q err=%q", run.Status, run.Model, run.Error)
+	}
+
+	work1 := ae.rpoll(ae.admin, dualBox)
+	if work1.Job == nil {
+		t.Fatal("expected primary Antigravity job")
+	}
+	pIn := agentJobOf(t, work1.Job)
+	if pIn.CLI != "antigravity" {
+		t.Fatalf("primary job CLI = %q, want antigravity", pIn.CLI)
+	}
+
+	// Complete primary review -> coverage verifier MUST skip exhausted claude/haiku and dispatch on Antigravity!
+	ae.finish(work1.Job.ID, "done", map[string]any{
+		"answer": "Checked everything on Antigravity.",
+		"structured": map[string]any{
+			"summary":        "All checks verified.",
+			"overall_status": "healthy",
+			"check_results":  []map[string]any{},
+			"findings":       []map[string]any{},
+		},
+	}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	mid, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mid.Status != periodicreview.StatusVerifying || mid.VerifyJobID == nil {
+		t.Fatalf("expected verifying status with fallback verify job, got status=%q verify_job=%v", mid.Status, mid.VerifyJobID)
+	}
+
+	vWork := ae.rpoll(ae.admin, dualBox)
+	if vWork.Job == nil || vWork.Job.Kind != JobReview {
+		t.Fatalf("expected Antigravity JobReview verifier, got %+v", vWork.Job)
+	}
+	vIn := agentJobOf(t, vWork.Job)
+	if vIn.CLI != "antigravity" || !vIn.ReadOnly || vIn.Permission != AgentRead {
+		t.Fatalf("unexpected fallback verifier AgentJob: %+v", vIn)
+	}
+
+	// Complete verifier -> run finishes cleanly with coverage_verified=true!
+	checks := cfg.EnabledChecks(periodicreview.CadenceDaily)
+	vChecks := make([]map[string]any, 0, len(checks))
+	for _, ch := range checks {
+		vChecks = append(vChecks, map[string]any{"check_id": ch.ID, "status": "verified", "evidence": "checked"})
+	}
+	ae.finish(vWork.Job.ID, "done", map[string]any{
+		"answer":     "All verified.",
+		"structured": map[string]any{"summary": "All checks verified.", "checks": vChecks},
+	}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	done, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != periodicreview.StatusDone || done.CoverageVerified == nil || !*done.CoverageVerified {
+		t.Fatalf("expected done + coverage_verified=true, got status=%q cov=%v err=%q", done.Status, done.CoverageVerified, done.Error)
+	}
+
+	// Ensure ZERO Claude runner jobs were ever enqueued.
+	var claudeJobs int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source IN (?, ?) AND cli = 'claude'`,
+		periodicReviewSource, periodicReviewVerifySrc).Scan(&claudeJobs); err != nil {
+		t.Fatal(err)
+	}
+	if claudeJobs != 0 {
+		t.Fatalf("expected 0 Claude jobs when Claude quota exhausted, got %d", claudeJobs)
+	}
+}
+
+func TestPeriodicReviewNoFalsePositiveQuotaStallOnWorkingFallbackOrRateLimit(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 3 PRs that have an old future Claude cli_limits entry, but are actively
+	// working on Antigravity fallback or awaiting a human (needs_person) — NOT paused!
+	twoHoursAgo := now.Add(-2 * time.Hour).UnixMilli()
+	futureLimit := `{"claude":{"until":` + jsonInt64(now.Add(24*time.Hour).UnixMilli()) + `,"at":` + jsonInt64(twoHoursAgo) + `}}`
+	pr1 := seedArmedDraftPR(t, ae, forgeID, "me/app", 701, now.Add(-15*time.Minute).UnixMilli(), "draft")
+	pr2 := seedArmedDraftPR(t, ae, forgeID, "me/app", 702, now.Add(-15*time.Minute).UnixMilli(), "draft")
+	pr3 := seedArmedDraftPR(t, ae, forgeID, "me/app", 703, twoHoursAgo, "draft")
+	seedActiveBabysit(t, ae, pr1, ae.admin.ID(), BabysitWorking, "round 1 running on Antigravity", now.Add(-10*time.Minute).UnixMilli(), futureLimit)
+	seedActiveBabysit(t, ae, pr2, ae.admin.ID(), BabysitWatching, "waiting on CI checks", now.Add(-10*time.Minute).UnixMilli(), futureLimit)
+	seedActiveBabysit(t, ae, pr3, ae.admin.ID(), BabysitNeedsPerson, "needs product decision from human", twoHoursAgo, futureLimit)
+
+	bh, err := ae.s.collectBabysitterHealth(ae.ctx, ae.p.ID, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bh.QuotaPaused != 0 {
+		t.Fatalf("expected 0 QuotaPaused for working/watching-CI/needs_person babysits, got %+v", bh)
+	}
+
+	// Verify transient HTTP 429 rate-limit error on a periodic review job does NOT poison s.auditSpent.
+	ae.s.notePeriodicJobLimit(ae.ctx, ae.admin.ID(), &stepJob{
+		State: "failed",
+		Error: "claude reported an error: HTTP 429 rate limit exceeded",
+	}, "claude/opus")
+	if ae.s.auditSpent.untilCLI(now, ae.admin.ID(), claudeCLI).After(now) {
+		t.Fatal("transient rate limit must not poison instance-wide auditSpent")
+	}
+}
+
+func jsonInt64(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

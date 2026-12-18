@@ -81,12 +81,12 @@ func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, pr
 		}
 	}
 
-	s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, &snap.CI, recordErr)
+	s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, includeServerWide, &snap.CI, recordErr)
 	s.collectProblemsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Problems, &snap.Usage, recordErr)
 	s.collectDuplicatesSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Duplicates, recordErr)
 	s.collectStrandedSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Stranded, recordErr)
 	s.collectForgeSyncSnapshot(ctx, projectID, nowMS, includeServerWide, &snap.ForgeSync, recordErr)
-	s.collectReviewsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Reviews, recordErr)
+	s.collectReviewsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Reviews, recordErr)
 	if snap.ForgeSync.StaleWaypointRepos > snap.Reviews.ForgeSyncLagging {
 		snap.Reviews.ForgeSyncLagging = snap.ForgeSync.StaleWaypointRepos
 	}
@@ -116,6 +116,7 @@ func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, pr
 func (s *Service) collectCISnapshot(
 	ctx context.Context,
 	projectID, nowMS, cutoffMS, cutoff24hMS int64,
+	includeServerWide bool,
 	out *periodicreview.CISnapshot,
 	recordErr func(string, error),
 ) {
@@ -149,18 +150,28 @@ func (s *Service) collectCISnapshot(
 	).Scan(&out.TotalRuns24h, &out.FailedRuns24h)
 	recordErr("ci.runs", err)
 
-	// Stalled merges: open PRs armed or queued for merge for > 2 hours.
+	// Stalled merges: open OR armed draft PRs armed or queued for merge for > 2 hours (WP-2568).
 	stalledBefore := nowMS - (2 * time.Hour).Milliseconds()
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT count(*)
 		FROM pull_requests p
 		JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
 		WHERE pr.project_id = ?
-			AND p.state = 'open'
+			AND p.state IN ('open', 'draft')
 			AND ((p.armed_at IS NOT NULL AND p.armed_at < ?) OR (p.queued_at IS NOT NULL AND p.queued_at < ?))`,
 		projectID, stalledBefore, stalledBefore,
 	).Scan(&out.StalledMerges)
 	recordErr("ci.stalled_merges", err)
+
+	// Merge-line stall diagnostics (reusing ci_doctor's pure-SQLite doctorLines).
+	now := msTime(nowMS)
+	projLines, fleetLines, mlErr, fleetErr := s.collectMergeLineStatuses(ctx, projectID, now, includeServerWide)
+	recordErr("ci.merge_lines", mlErr)
+	if includeServerWide {
+		recordErr("ci.fleet_merge_lines", fleetErr)
+	}
+	out.MergeLines = projLines
+	out.FleetMergeLines = fleetLines
 
 	// Queue wait seconds (ci_jobs.wait_s in window, falling back to ci_runs started_at - created_at).
 	var waitVals []float64
@@ -360,8 +371,20 @@ func (s *Service) collectProblemsSnapshot(
 	).Scan(&out.StuckSessions)
 	recordErr("problems.stuck_sessions", err)
 
+	// Project-scoped active babysitter liveness & quota/fault pause clustering (WP-2568).
+	bh, bhErr := s.collectBabysitterHealth(ctx, projectID, nowMS)
+	recordErr("problems.babysitters", bhErr)
+	out.Babysitters = bh
+
 	if !includeServerWide {
 		return
+	}
+
+	// Fleet-wide active babysitter liveness across all non-archived projects (admin-only).
+	fbh, fbhErr := s.collectBabysitterHealth(ctx, 0, nowMS)
+	recordErr("problems.fleet_babysitters", fbhErr)
+	if fbhErr == nil {
+		out.FleetBabysitters = &fbh
 	}
 
 	// Unacked job_problems (total + top 5).
@@ -1031,6 +1054,7 @@ func (s *Service) probeForgeSyncDaemon(ctx context.Context, healthURL string, ou
 func (s *Service) collectReviewsSnapshot(
 	ctx context.Context,
 	projectID, nowMS, cutoffMS int64,
+	includeServerWide bool,
 	out *periodicreview.ReviewsSnapshot,
 	recordErr func(string, error),
 ) {
@@ -1131,6 +1155,14 @@ func (s *Service) collectReviewsSnapshot(
 		projectID, cutoffMS,
 	).Scan(&out.Adversarial.AuditsTotal, &out.Adversarial.AuditsFailedOrLimited)
 	recordErr("reviews.code_audits", err)
+
+	// Acute audit failure clustering over the last 2 hours (WP-2568).
+	out.Adversarial.RecentAuditsTotal, out.Adversarial.RecentAuditsFailed, err = s.collectRecentAuditCounts(ctx, projectID, nowMS)
+	recordErr("reviews.recent_audits", err)
+	if includeServerWide {
+		out.Adversarial.FleetRecentAuditsTotal, out.Adversarial.FleetRecentAuditsFailed, err = s.collectRecentAuditCounts(ctx, 0, nowMS)
+		recordErr("reviews.fleet_recent_audits", err)
+	}
 
 	// CodeRabbit health & relative quota fairness (no fixed per-PR fire cap).
 	const codeRabbitAuthorSQL = `(lower(rc.author) IN ('coderabbitai', 'coderabbitai[bot]') OR lower(rc.relay_author) IN ('coderabbitai', 'coderabbitai[bot]'))`
@@ -1840,10 +1872,10 @@ func (s *Service) collectPeriodicHeartbeats(
 		err := s.db.R.QueryRowContext(ctx, `
 			SELECT status, started_at
 			FROM periodic_review_runs
-			WHERE project_id = ? AND cadence = ?
+			WHERE project_id = ? AND cadence = ? AND trigger_kind != ?
 			ORDER BY started_at DESC, id DESC
 			LIMIT 1`,
-			projectID, cad,
+			projectID, cad, periodicreview.TriggerIncident,
 		).Scan(&lastStatus, &lastStarted)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
@@ -1858,10 +1890,10 @@ func (s *Service) collectPeriodicHeartbeats(
 		err = s.db.R.QueryRowContext(ctx, `
 			SELECT coalesce(finished_at, started_at)
 			FROM periodic_review_runs
-			WHERE project_id = ? AND cadence = ? AND status IN (?, ?)
+			WHERE project_id = ? AND cadence = ? AND trigger_kind != ? AND status IN (?, ?)
 			ORDER BY started_at DESC, id DESC
 			LIMIT 1`,
-			projectID, cad, periodicreview.StatusDone, periodicreview.StatusQuiet,
+			projectID, cad, periodicreview.TriggerIncident, periodicreview.StatusDone, periodicreview.StatusQuiet,
 		).Scan(&lastSuccess)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
@@ -1878,8 +1910,8 @@ func (s *Service) collectPeriodicHeartbeats(
 			var first int64
 			err = s.db.R.QueryRowContext(ctx, `
 				SELECT min(started_at) FROM periodic_review_runs
-				WHERE project_id = ? AND cadence = ? AND started_at IS NOT NULL`,
-				projectID, cad,
+				WHERE project_id = ? AND cadence = ? AND trigger_kind != ? AND started_at IS NOT NULL`,
+				projectID, cad, periodicreview.TriggerIncident,
 			).Scan(&first)
 			if err == nil && first > 0 {
 				t := msTime(first)
@@ -1904,7 +1936,9 @@ func (s *Service) latestPeriodicSnapshot(ctx context.Context, projectID int64, c
 	// have a baseline to wake on.
 	cadenceCond, args := "", []any{projectID}
 	if cadence != "" {
-		cadenceCond, args = " AND cadence = ?", append(args, cadence)
+		// Exclude focused incident runs from scheduled cadence baselines so an
+		// out-of-band stall run never erases non-incident daily deltas (WP-2568).
+		cadenceCond, args = " AND cadence = ? AND trigger_kind != ?", append(args, cadence, periodicreview.TriggerIncident)
 	}
 	done := periodicreview.StatusDone
 	args = append(args, done, periodicreview.StatusQuiet, done, done)

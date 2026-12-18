@@ -22,21 +22,26 @@ type MeaningHealth = meaning.Health
 
 // Periodic project health review types re-exported from internal/core/periodicreview (WP-2355, WP-ADR151).
 type (
-	PeriodicReviewConfig            = periodicreview.Config
-	PeriodicReviewModelChoice       = periodicreview.ModelChoice
-	PeriodicReviewCheckConfig       = periodicreview.CheckConfig
-	PeriodicReviewCadenceSchedule   = periodicreview.CadenceSchedule
-	PeriodicReviewCadenceHeartbeat  = periodicreview.CadenceHeartbeat
-	PeriodicReviewSnapshot          = periodicreview.Snapshot
-	PeriodicReviewDelta             = periodicreview.Delta
-	PeriodicReviewMetricDelta       = periodicreview.MetricDelta
-	PeriodicReviewAnomaly           = periodicreview.Anomaly
-	PeriodicReviewReport            = periodicreview.ReviewReport
-	PeriodicReviewFinding           = periodicreview.Finding
-	PeriodicReviewFiledItem         = periodicreview.FiledItem
-	PeriodicReviewGraduation        = periodicreview.DeterministicRecommendation
-	PeriodicReviewVerification      = periodicreview.VerificationReport
-	PeriodicReviewCheckVerification = periodicreview.CheckVerification
+	PeriodicReviewConfig                = periodicreview.Config
+	PeriodicReviewIncidentTriggerConfig = periodicreview.IncidentTriggerConfig
+	PeriodicReviewModelChoice           = periodicreview.ModelChoice
+	PeriodicReviewCheckConfig           = periodicreview.CheckConfig
+	PeriodicReviewCadenceSchedule       = periodicreview.CadenceSchedule
+	PeriodicReviewCadenceHeartbeat      = periodicreview.CadenceHeartbeat
+	PeriodicReviewSnapshot              = periodicreview.Snapshot
+	PeriodicReviewMergeLineStatus       = periodicreview.MergeLineStatus
+	PeriodicReviewBabysitterHealth      = periodicreview.BabysitterHealth
+	PeriodicReviewIncidentAssessment    = periodicreview.IncidentAssessment
+	PeriodicReviewIncidentSignal        = periodicreview.IncidentSignal
+	PeriodicReviewDelta                 = periodicreview.Delta
+	PeriodicReviewMetricDelta           = periodicreview.MetricDelta
+	PeriodicReviewAnomaly               = periodicreview.Anomaly
+	PeriodicReviewReport                = periodicreview.ReviewReport
+	PeriodicReviewFinding               = periodicreview.Finding
+	PeriodicReviewFiledItem             = periodicreview.FiledItem
+	PeriodicReviewGraduation            = periodicreview.DeterministicRecommendation
+	PeriodicReviewVerification          = periodicreview.VerificationReport
+	PeriodicReviewCheckVerification     = periodicreview.CheckVerification
 )
 
 const (
@@ -54,10 +59,16 @@ const (
 
 	PeriodicTriggerScheduled = periodicreview.TriggerScheduled
 	PeriodicTriggerManual    = periodicreview.TriggerManual
+	PeriodicTriggerIncident  = periodicreview.TriggerIncident
 )
 
 // DefaultPeriodicReviewConfig returns the default periodic review configuration.
 func DefaultPeriodicReviewConfig() PeriodicReviewConfig { return periodicreview.DefaultConfig() }
+
+// DefaultPeriodicReviewIncidentTriggerConfig returns the default incident trigger config.
+func DefaultPeriodicReviewIncidentTriggerConfig() PeriodicReviewIncidentTriggerConfig {
+	return periodicreview.DefaultIncidentTriggerConfig()
+}
 
 // NormalizePeriodicReviewConfig normalizes and validates a periodic review config.
 func NormalizePeriodicReviewConfig(in PeriodicReviewConfig) (PeriodicReviewConfig, error) {

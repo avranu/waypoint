@@ -32,25 +32,65 @@ type Snapshot struct {
 	Heartbeats []CadenceHeartbeat `json:"heartbeats,omitempty"`
 	Anomalies  []Anomaly          `json:"anomalies,omitempty"`
 	Errors     []CheckError       `json:"errors,omitempty"`
+	// Incident holds deterministic critical stall signals when active (WP-2568).
+	Incident *IncidentAssessment `json:"incident,omitempty"`
 	// Triage is what the free model said of a clean snapshot (triage_on_quiet),
 	// whether or not it woke a reviewer.
 	Triage *CheckResult `json:"triage,omitempty"`
 }
 
-// CISnapshot captures CI backlog, queue waits, run durations, merge lag, and slow tests.
+// MergeLineStatus captures deterministic merge-line health for one repo/base,
+// mirroring ci_doctor's merge-line stall analysis (WP-2568).
+type MergeLineStatus struct {
+	ProjectKey            string     `json:"project_key,omitempty"`
+	Repo                  string     `json:"repo"`
+	Base                  string     `json:"base"`
+	Armed                 int        `json:"armed"`
+	Moving                int        `json:"moving"`
+	Resting               int        `json:"resting,omitempty"`
+	Unwatched             int        `json:"unwatched,omitempty"`
+	NeedsPersonCount      int        `json:"needs_person_count,omitempty"`
+	GaveUpCount           int        `json:"gave_up_count,omitempty"`
+	NoBabysitterCount     int        `json:"no_babysitter_count,omitempty"`
+	NoBabysitterOldestSec int64      `json:"no_babysitter_oldest_sec,omitempty"`
+	Stalled               bool       `json:"stalled,omitempty"`
+	FrontWaiting          bool       `json:"front_waiting,omitempty"`
+	LineFrozen            bool       `json:"line_frozen,omitempty"`
+	AtFrontSec            int64      `json:"at_front_sec,omitempty"`
+	StallThresholdSec     int64      `json:"stall_threshold_sec,omitempty"`
+	FrontPR               int        `json:"front_pr,omitempty"`
+	FrontTitle            string     `json:"front_title,omitempty"`
+	FrontDraft            bool       `json:"front_draft,omitempty"`
+	FrontState            string     `json:"front_state,omitempty"`
+	FrontWait             string     `json:"front_wait,omitempty"`
+	FrontWaitSec          int64      `json:"front_wait_sec,omitempty"`
+	FrontRound            int        `json:"front_round,omitempty"`
+	NeedsPersonPRs        []int      `json:"needs_person_prs,omitempty"`
+	GaveUpPRs             []int      `json:"gave_up_prs,omitempty"`
+	NoBabysitterPRs       []int      `json:"no_babysitter_prs,omitempty"`
+	LastMergeAt           *time.Time `json:"last_merge_at,omitempty"`
+	Merges24h             int        `json:"merges_24h,omitempty"`
+}
+
+// CISnapshot captures CI backlog, queue waits, run durations, merge lag, merge
+// line health, and slow tests.
 type CISnapshot struct {
-	QueuedRuns        int        `json:"queued_runs"`
-	RunningRuns       int        `json:"running_runs"`
-	StalledMerges     int        `json:"stalled_merges"`
-	FailedRuns24h     int        `json:"failed_runs_24h"`
-	TotalRuns24h      int        `json:"total_runs_24h"`
-	QueueWaitP50Sec   float64    `json:"queue_wait_p50_sec"`
-	QueueWaitP90Sec   float64    `json:"queue_wait_p90_sec"`
-	RunDurationP50Sec float64    `json:"run_duration_p50_sec"`
-	RunDurationP90Sec float64    `json:"run_duration_p90_sec"`
-	OpenToMergeP50Min float64    `json:"open_to_merge_p50_min"`
-	OpenToMergeP90Min float64    `json:"open_to_merge_p90_min"`
-	SlowestTests      []SlowTest `json:"slowest_tests,omitempty"`
+	QueuedRuns        int               `json:"queued_runs"`
+	RunningRuns       int               `json:"running_runs"`
+	StalledMerges     int               `json:"stalled_merges"`
+	FailedRuns24h     int               `json:"failed_runs_24h"`
+	TotalRuns24h      int               `json:"total_runs_24h"`
+	QueueWaitP50Sec   float64           `json:"queue_wait_p50_sec"`
+	QueueWaitP90Sec   float64           `json:"queue_wait_p90_sec"`
+	RunDurationP50Sec float64           `json:"run_duration_p50_sec"`
+	RunDurationP90Sec float64           `json:"run_duration_p90_sec"`
+	OpenToMergeP50Min float64           `json:"open_to_merge_p50_min"`
+	OpenToMergeP90Min float64           `json:"open_to_merge_p90_min"`
+	SlowestTests      []SlowTest        `json:"slowest_tests,omitempty"`
+	MergeLines        []MergeLineStatus `json:"merge_lines,omitempty"`
+	// FleetMergeLines holds stalled/abnormal merge lines across other
+	// repositories when collected with admin/server-wide telemetry.
+	FleetMergeLines []MergeLineStatus `json:"fleet_merge_lines,omitempty"`
 }
 
 // SlowTest describes one slow test observed in CI/test runs.
@@ -61,20 +101,38 @@ type SlowTest struct {
 	Count       int     `json:"count,omitempty"`
 }
 
+// BabysitterHealth summarizes active babysitter liveness and quota/fault pause
+// clustering across open and draft pull requests (WP-2568).
+type BabysitterHealth struct {
+	ActiveTotal       int      `json:"active_total"`
+	ArmedActive       int      `json:"armed_active"`
+	QuotaPaused       int      `json:"quota_paused"`
+	Resting           int      `json:"resting"`
+	NeedsPerson       int      `json:"needs_person"`
+	FaultBackoff      int      `json:"fault_backoff"`
+	GaveUp24h         int      `json:"gave_up_24h"`
+	NoBabysitterArmed int      `json:"no_babysitter_armed"`
+	OldestPausedSec   int64    `json:"oldest_paused_sec,omitempty"`
+	PausedCLIs        []string `json:"paused_clis,omitempty"`
+	SampleWait        string   `json:"sample_wait,omitempty"`
+}
+
 // ProblemsSnapshot summarizes active operational alerts, stalled jobs, collectors,
 // AI task failures, and stuck sessions/babysits.
 type ProblemsSnapshot struct {
-	UnackedProblems   int             `json:"unacked_problems"`
-	StalledJobs       int             `json:"stalled_jobs"`
-	StalledCollectors int             `json:"stalled_collectors"`
-	FailingAITasks    int             `json:"failing_ai_tasks"`
-	DroppedSessions   int             `json:"dropped_sessions"`
-	StaleBabysits     int             `json:"stale_babysits"`
-	StuckSessions     int             `json:"stuck_sessions"`
-	Problems          []ProblemItem   `json:"problems,omitempty"`
-	Jobs              []JobHealthItem `json:"jobs,omitempty"`
-	Collectors        []CollectorItem `json:"collectors,omitempty"`
-	AITaskFailures    []AITaskFailure `json:"ai_task_failures,omitempty"`
+	UnackedProblems   int               `json:"unacked_problems"`
+	StalledJobs       int               `json:"stalled_jobs"`
+	StalledCollectors int               `json:"stalled_collectors"`
+	FailingAITasks    int               `json:"failing_ai_tasks"`
+	DroppedSessions   int               `json:"dropped_sessions"`
+	StaleBabysits     int               `json:"stale_babysits"`
+	StuckSessions     int               `json:"stuck_sessions"`
+	Babysitters       BabysitterHealth  `json:"babysitters"`
+	FleetBabysitters  *BabysitterHealth `json:"fleet_babysitters,omitempty"`
+	Problems          []ProblemItem     `json:"problems,omitempty"`
+	Jobs              []JobHealthItem   `json:"jobs,omitempty"`
+	Collectors        []CollectorItem   `json:"collectors,omitempty"`
+	AITaskFailures    []AITaskFailure   `json:"ai_task_failures,omitempty"`
 }
 
 // ProblemItem is one unacknowledged job_problems record.
@@ -209,18 +267,22 @@ type CodeRabbitSnapshot struct {
 // AdversarialReviewSnapshot captures adversarial review triggering coverage and
 // loop completion health across tasks, PRs, and audits.
 type AdversarialReviewSnapshot struct {
-	TotalRounds           int     `json:"total_rounds"`
-	FinishedRounds        int     `json:"finished_rounds"`
-	UncountedRounds       int     `json:"uncounted_rounds"`
-	NotFinishedRounds     int     `json:"not_finished_rounds"`
-	CompletionRatePct     float64 `json:"completion_rate_pct,omitempty"`
-	MergedPRs             int     `json:"merged_prs"`
-	MergedPRsReviewed     int     `json:"merged_prs_reviewed"`
-	TriggerCoveragePct    float64 `json:"trigger_coverage_pct,omitempty"`
-	ActiveTasksNoReview   int     `json:"active_tasks_no_review"`
-	QuotaDeferredRounds   int     `json:"quota_deferred_rounds"`
-	AuditsTotal           int     `json:"audits_total"`
-	AuditsFailedOrLimited int     `json:"audits_failed_or_limited"`
+	TotalRounds             int     `json:"total_rounds"`
+	FinishedRounds          int     `json:"finished_rounds"`
+	UncountedRounds         int     `json:"uncounted_rounds"`
+	NotFinishedRounds       int     `json:"not_finished_rounds"`
+	CompletionRatePct       float64 `json:"completion_rate_pct,omitempty"`
+	MergedPRs               int     `json:"merged_prs"`
+	MergedPRsReviewed       int     `json:"merged_prs_reviewed"`
+	TriggerCoveragePct      float64 `json:"trigger_coverage_pct,omitempty"`
+	ActiveTasksNoReview     int     `json:"active_tasks_no_review"`
+	QuotaDeferredRounds     int     `json:"quota_deferred_rounds"`
+	AuditsTotal             int     `json:"audits_total"`
+	AuditsFailedOrLimited   int     `json:"audits_failed_or_limited"`
+	RecentAuditsTotal       int     `json:"recent_audits_total,omitempty"`
+	RecentAuditsFailed      int     `json:"recent_audits_failed,omitempty"`
+	FleetRecentAuditsTotal  int     `json:"fleet_recent_audits_total,omitempty"`
+	FleetRecentAuditsFailed int     `json:"fleet_recent_audits_failed,omitempty"`
 }
 
 // ReviewsSnapshot captures adversarial review liveness, bypasses, churn, and test-proof rates.
@@ -430,6 +492,58 @@ func DetectAnomalies(s *Snapshot) {
 			fmt.Sprintf("%d stalled PR merge(s) detected", s.CI.StalledMerges),
 			fmt.Sprintf("%d", s.CI.StalledMerges))
 	}
+	var stalledLines, frozenLines, waitingLines, noBabysitterLines []string
+	inspectLines := func(lines []MergeLineStatus) {
+		for _, l := range lines {
+			where := l.Repo
+			if l.Base != "" && l.Base != "main" {
+				where += ":" + l.Base
+			}
+			if l.Stalled && l.FrontPR > 0 {
+				stalledLines = append(stalledLines, fmt.Sprintf("%s#%d (%s, %d armed)", where, l.FrontPR, formatStallDuration(l.AtFrontSec), l.Armed))
+			} else if l.LineFrozen && l.Armed > 0 {
+				frozenLines = append(frozenLines, fmt.Sprintf("%s (%d armed, 0 moving, resting=%d)", where, l.Armed, l.Resting))
+			} else if l.FrontWaiting && l.FrontPR > 0 {
+				waitingLines = append(waitingLines, fmt.Sprintf("%s#%d (%s, %d moving)", where, l.FrontPR, formatStallDuration(l.FrontWaitSec), l.Moving))
+			}
+			if l.NoBabysitterCount > 0 {
+				noBabysitterLines = append(noBabysitterLines, fmt.Sprintf("%s (%d)", where, l.NoBabysitterCount))
+			}
+		}
+	}
+	inspectLines(s.CI.MergeLines)
+	inspectLines(s.CI.FleetMergeLines)
+	if len(stalledLines) > 0 {
+		add("merge_line_stalled", "operations", "high",
+			fmt.Sprintf("%d stalled merge line(s): %s", len(stalledLines), strings.Join(stalledLines, "; ")),
+			fmt.Sprintf("%d", len(stalledLines)))
+	}
+	if len(frozenLines) > 0 {
+		add("merge_line_frozen", "operations", "high",
+			fmt.Sprintf("%d frozen merge line(s) with 0 moving PRs: %s", len(frozenLines), strings.Join(frozenLines, "; ")),
+			fmt.Sprintf("%d", len(frozenLines)))
+	}
+	if len(waitingLines) > 0 {
+		sev := "medium"
+		for _, l := range s.CI.MergeLines {
+			if l.FrontWaiting && l.Moving >= 2 {
+				sev = "high"
+			}
+		}
+		for _, l := range s.CI.FleetMergeLines {
+			if l.FrontWaiting && l.Moving >= 2 {
+				sev = "high"
+			}
+		}
+		add("merge_line_front_waiting", "operations", sev,
+			fmt.Sprintf("%d merge line front(s) waiting abnormally long: %s", len(waitingLines), strings.Join(waitingLines, "; ")),
+			fmt.Sprintf("%d", len(waitingLines)))
+	}
+	if len(noBabysitterLines) > 0 {
+		add("merge_line_no_babysitter", "operations", "high",
+			fmt.Sprintf("Armed PR(s) with no eligible babysitter/runner: %s", strings.Join(noBabysitterLines, "; ")),
+			fmt.Sprintf("%d", len(noBabysitterLines)))
+	}
 	if s.CI.QueuedRuns >= 5 || s.CI.QueueWaitP90Sec >= 600 {
 		sev := "medium"
 		if s.CI.QueuedRuns >= 15 || s.CI.QueueWaitP90Sec >= 1800 {
@@ -483,6 +597,21 @@ func DetectAnomalies(s *Snapshot) {
 		add("stuck_sessions_or_babysits", "operations", "medium",
 			fmt.Sprintf("Stuck items: %d stale babysit(s), %d stuck session(s)", s.Problems.StaleBabysits, s.Problems.StuckSessions),
 			fmt.Sprintf("babysits=%d,sessions=%d", s.Problems.StaleBabysits, s.Problems.StuckSessions))
+	}
+	if s.Problems.FleetBabysitters != nil && hasBabysitterQuotaStall(*s.Problems.FleetBabysitters) {
+		bh := *s.Problems.FleetBabysitters
+		clis := cmpStr(strings.Join(bh.PausedCLIs, ","), "unknown")
+		add("babysitter_quota_stall", "operations", "high",
+			fmt.Sprintf("Fleet babysitters paused on quota (%s): %d/%d active (%d armed) paused up to %s",
+				clis, bh.QuotaPaused, bh.ActiveTotal, bh.ArmedActive, formatStallDuration(bh.OldestPausedSec)),
+			fmt.Sprintf("paused=%d,clis=%s", bh.QuotaPaused, clis))
+	} else if hasBabysitterQuotaStall(s.Problems.Babysitters) {
+		bh := s.Problems.Babysitters
+		clis := cmpStr(strings.Join(bh.PausedCLIs, ","), "unknown")
+		add("babysitter_quota_stall", "operations", "high",
+			fmt.Sprintf("Project babysitters paused on quota (%s): %d/%d active (%d armed) paused up to %s",
+				clis, bh.QuotaPaused, bh.ActiveTotal, bh.ArmedActive, formatStallDuration(bh.OldestPausedSec)),
+			fmt.Sprintf("paused=%d,clis=%s", bh.QuotaPaused, clis))
 	}
 
 	// Duplicate dispatch & PRs (WP-2334).
@@ -603,6 +732,15 @@ func DetectAnomalies(s *Snapshot) {
 		add("audit_failure_spike", "reviews", "high",
 			fmt.Sprintf("%d/%d code audit(s) failed or hit usage limits", adv.AuditsFailedOrLimited, adv.AuditsTotal),
 			fmt.Sprintf("%d/%d", adv.AuditsFailedOrLimited, adv.AuditsTotal))
+	}
+	if adv.FleetRecentAuditsTotal > 0 && hasRecentAuditOutage(adv.FleetRecentAuditsTotal, adv.FleetRecentAuditsFailed) {
+		add("recent_audit_outage", "reviews", "high",
+			fmt.Sprintf("Fleet-wide code audit outage in last 2h: %d/%d recent audit(s) failed or hit usage limits", adv.FleetRecentAuditsFailed, adv.FleetRecentAuditsTotal),
+			fmt.Sprintf("%d/%d", adv.FleetRecentAuditsFailed, adv.FleetRecentAuditsTotal))
+	} else if hasRecentAuditOutage(adv.RecentAuditsTotal, adv.RecentAuditsFailed) {
+		add("recent_audit_outage", "reviews", "high",
+			fmt.Sprintf("Code audit outage in last 2h: %d/%d recent audit(s) failed or hit usage limits", adv.RecentAuditsFailed, adv.RecentAuditsTotal),
+			fmt.Sprintf("%d/%d", adv.RecentAuditsFailed, adv.RecentAuditsTotal))
 	}
 	if s.Reviews.ChurnPRCount > 0 {
 		add("pr_churn", "reviews", "medium",
@@ -752,6 +890,7 @@ func DetectAnomalies(s *Snapshot) {
 	}
 
 	s.Anomalies = anomalies
+	s.Incident = EvaluateIncident(s)
 }
 
 // ComputeDelta compares curr against an optional previous baseline snapshot.
@@ -785,6 +924,8 @@ func ComputeDelta(prev *Snapshot, curr Snapshot) Delta {
 	}
 
 	specs := []metricSpec{
+		{key: "ci_stalled_merges", label: "Stalled PR merges", prevVal: float64(prev.CI.StalledMerges), currVal: float64(curr.CI.StalledMerges), sigAbsDelta: 1},
+		{key: "babysitter_quota_paused", label: "Quota-paused babysitters", prevVal: float64(prev.Problems.Babysitters.QuotaPaused), currVal: float64(curr.Problems.Babysitters.QuotaPaused), sigAbsDelta: 2},
 		{key: "ci_queue_wait_p50_sec", label: "CI queue wait p50", prevVal: prev.CI.QueueWaitP50Sec, currVal: curr.CI.QueueWaitP50Sec, unit: "s", sigAbsDelta: 30, sigRelPct: 25, sigMinBase: 30},
 		{key: "ci_queue_wait_p90_sec", label: "CI queue wait p90", prevVal: prev.CI.QueueWaitP90Sec, currVal: curr.CI.QueueWaitP90Sec, unit: "s", sigAbsDelta: 60, sigRelPct: 25, sigMinBase: 60},
 		{key: "ci_run_duration_p50_sec", label: "CI run duration p50", prevVal: prev.CI.RunDurationP50Sec, currVal: curr.CI.RunDurationP50Sec, unit: "s", sigAbsDelta: 30, sigRelPct: 20, sigMinBase: 60},
@@ -922,11 +1063,15 @@ func StripServerWide(s *Snapshot) {
 		}
 	}
 	projectStalledJobs = max(0, projectStalledJobs)
+	s.CI.FleetMergeLines = nil
 	s.Problems = ProblemsSnapshot{
 		StalledJobs:   projectStalledJobs,
 		StaleBabysits: s.Problems.StaleBabysits,
 		StuckSessions: s.Problems.StuckSessions,
+		Babysitters:   s.Problems.Babysitters,
 	}
+	s.Reviews.Adversarial.FleetRecentAuditsTotal = 0
+	s.Reviews.Adversarial.FleetRecentAuditsFailed = 0
 	s.Resources = ResourcesSnapshot{}
 	s.Triage = nil
 	s.ForgeSync.DaemonProbeStatus = ""
@@ -967,10 +1112,12 @@ func stalledJobsText(n int) (summary, value string) {
 
 func isServerWideErrorSource(src string) bool {
 	s := strings.ToLower(strings.TrimSpace(src))
-	if s == "problems.stalled_jobs" || s == "problems.stale_babysits" || s == "problems.stuck_sessions" {
+	if s == "problems.stalled_jobs" || s == "problems.stale_babysits" || s == "problems.stuck_sessions" || s == "problems.babysitters" {
 		return false
 	}
 	return s == "problems" || strings.HasPrefix(s, "problems.") ||
+		s == "ci.fleet_merge_lines" ||
+		s == "reviews.fleet_recent_audits" ||
 		s == "resources" || strings.HasPrefix(s, "resources.") ||
 		s == "forge_sync.daemon" ||
 		strings.Contains(s, "ai_calls") ||
@@ -1071,6 +1218,42 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		snap.CI.QueueWaitP50Sec, snap.CI.QueueWaitP90Sec,
 		snap.CI.RunDurationP50Sec, snap.CI.RunDurationP90Sec,
 		snap.CI.OpenToMergeP50Min, snap.CI.OpenToMergeP90Min)
+	if len(snap.CI.MergeLines) > 0 || len(snap.CI.FleetMergeLines) > 0 {
+		writeLines := func(label string, lines []MergeLineStatus) {
+			if len(lines) == 0 {
+				return
+			}
+			fmt.Fprintf(&b, "- %s:\n", label)
+			for _, l := range lines {
+				status := "ok"
+				switch {
+				case l.Stalled:
+					status = "STALLED"
+				case l.LineFrozen:
+					status = "FROZEN"
+				case l.FrontWaiting:
+					status = "FRONT_WAITING"
+				}
+				where := l.Repo
+				if l.Base != "" && l.Base != "main" {
+					where += " (" + l.Base + ")"
+				}
+				fmt.Fprintf(&b, "  - `%s` [%s]: armed=%d, moving=%d, resting=%d, needs_person=%d, gave_up=%d, no_babysitter=%d, merges_24h=%d",
+					where, status, l.Armed, l.Moving, l.Resting, l.NeedsPersonCount, l.GaveUpCount, l.NoBabysitterCount, l.Merges24h)
+				if l.FrontPR > 0 {
+					draftTag := ""
+					if l.FrontDraft {
+						draftTag = " [draft]"
+					}
+					fmt.Fprintf(&b, " | front=#%d%s (%s, at_front=%s, wait=%s: %s)",
+						l.FrontPR, draftTag, l.FrontState, formatStallDuration(l.AtFrontSec), formatStallDuration(l.FrontWaitSec), cmpStr(l.FrontWait, "none"))
+				}
+				b.WriteByte('\n')
+			}
+		}
+		writeLines("Merge lines", snap.CI.MergeLines)
+		writeLines("Fleet stalled merge lines (other repos)", snap.CI.FleetMergeLines)
+	}
 	if len(snap.CI.SlowestTests) > 0 {
 		b.WriteString("- Slowest tests:\n")
 		for _, st := range snap.CI.SlowestTests {
@@ -1087,6 +1270,24 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 	fmt.Fprintf(&b, "- Unacked problems=%d, stalled_jobs=%d, stalled_collectors=%d, failing_ai_tasks=%d, dropped_sessions=%d, stale_babysits=%d, stuck_sessions=%d\n",
 		snap.Problems.UnackedProblems, snap.Problems.StalledJobs, snap.Problems.StalledCollectors,
 		snap.Problems.FailingAITasks, snap.Problems.DroppedSessions, snap.Problems.StaleBabysits, snap.Problems.StuckSessions)
+	writeBabysitters := func(label string, bh BabysitterHealth) {
+		if bh.ActiveTotal == 0 && bh.GaveUp24h == 0 && bh.NoBabysitterArmed == 0 {
+			return
+		}
+		fmt.Fprintf(&b, "- %s: active=%d (armed=%d), quota_paused=%d, resting=%d, needs_person=%d, fault_backoff=%d, gave_up_24h=%d, no_babysitter_armed=%d",
+			label, bh.ActiveTotal, bh.ArmedActive, bh.QuotaPaused, bh.Resting, bh.NeedsPerson, bh.FaultBackoff, bh.GaveUp24h, bh.NoBabysitterArmed)
+		if bh.OldestPausedSec > 0 {
+			fmt.Fprintf(&b, ", oldest_paused=%s", formatStallDuration(bh.OldestPausedSec))
+		}
+		if len(bh.PausedCLIs) > 0 {
+			fmt.Fprintf(&b, ", paused_clis=%s", strings.Join(bh.PausedCLIs, ","))
+		}
+		b.WriteByte('\n')
+	}
+	writeBabysitters("Babysitters (project)", snap.Problems.Babysitters)
+	if snap.Problems.FleetBabysitters != nil {
+		writeBabysitters("Babysitters (fleet)", *snap.Problems.FleetBabysitters)
+	}
 	for _, p := range snap.Problems.Problems {
 		fmt.Fprintf(&b, "  - Problem `%s` (%s): %s\n", p.Kind, p.Subject, p.Summary)
 	}
@@ -1141,12 +1342,19 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 			cr.ReviewedPRs, cr.EligiblePRs, cr.AsksPosted, cr.RateLimitedAsks, cr.DeferredPRs,
 			cr.OldestDeferredHours, cr.TopPRNumber, cr.TopPRFires, cr.TopPRSharePct, cr.QuotaStarved, cr.SilentNonFiring)
 	}
-	if snap.Reviews.Adversarial.TotalRounds > 0 || snap.Reviews.Adversarial.MergedPRs > 0 || snap.Reviews.Adversarial.AuditsTotal > 0 {
+	if snap.Reviews.Adversarial.TotalRounds > 0 || snap.Reviews.Adversarial.MergedPRs > 0 || snap.Reviews.Adversarial.AuditsTotal > 0 || snap.Reviews.Adversarial.RecentAuditsTotal > 0 || snap.Reviews.Adversarial.FleetRecentAuditsTotal > 0 {
 		adv := snap.Reviews.Adversarial
-		fmt.Fprintf(&b, "- Adversarial reviews: rounds=%d (finished=%d/%.0f%%, uncounted=%d, not_finished=%d), merged_prs_reviewed=%d/%d (%.0f%%), tasks_no_review=%d, quota_deferred=%d, audits=%d (failed/limited=%d)\n",
+		fmt.Fprintf(&b, "- Adversarial reviews: rounds=%d (finished=%d/%.0f%%, uncounted=%d, not_finished=%d), merged_prs_reviewed=%d/%d (%.0f%%), tasks_no_review=%d, quota_deferred=%d, audits=%d (failed/limited=%d)",
 			adv.TotalRounds, adv.FinishedRounds, adv.CompletionRatePct, adv.UncountedRounds, adv.NotFinishedRounds,
 			adv.MergedPRsReviewed, adv.MergedPRs, adv.TriggerCoveragePct, adv.ActiveTasksNoReview,
 			adv.QuotaDeferredRounds, adv.AuditsTotal, adv.AuditsFailedOrLimited)
+		if adv.RecentAuditsTotal > 0 {
+			fmt.Fprintf(&b, ", recent_2h_audits=%d/%d failed", adv.RecentAuditsFailed, adv.RecentAuditsTotal)
+		}
+		if adv.FleetRecentAuditsTotal > 0 {
+			fmt.Fprintf(&b, ", fleet_2h_audits=%d/%d failed", adv.FleetRecentAuditsFailed, adv.FleetRecentAuditsTotal)
+		}
+		b.WriteByte('\n')
 	}
 	if snap.Reviews.HasFixProofRate {
 		fmt.Fprintf(&b, "- Bug-fix test-proof rate: %.1f%%\n", snap.Reviews.FixProofRatePct)

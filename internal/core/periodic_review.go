@@ -501,6 +501,11 @@ func (s *Service) TriggerPeriodicReview(ctx context.Context, actor *Actor, proje
 			return execErr
 		}
 		runID, _ = res.LastInsertId()
+		if snap.Incident != nil && snap.Incident.Triggered && snap.Incident.Fingerprint != "" {
+			if err := upsertPeriodicIncidentTriggered(ctx, t, p.ID, snap.Incident.Fingerprint, nowMS, false); err != nil {
+				return err
+			}
+		}
 		t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQueued})
 		return nil
 	})
@@ -633,16 +638,18 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 //  2. Polls running primary reviewer jobs and advances completed ones to Page creation + coverage verification.
 //  3. Polls verifying jobs and finalizes runs with coverage metrics and notifications.
 //  4. Queues due daily/weekly/monthly reviews (or records quiet runs when wake_only_on_change is enabled and clean).
-//  5. Dispatches queued runs: those just queued, and manual ones TriggerPeriodicReview left for the gateway.
-//  6. Asks a free model about the clean runs that want it (triage_on_quiet), then records each as quiet or wakes a reviewer.
+//  5. Runs cheap deterministic stall probes to trigger out-of-band incident reviews (WP-2568).
+//  6. Dispatches queued runs: scheduled, incident, and manual ones TriggerPeriodicReview left for the gateway.
+//  7. Asks a free model about the clean runs that want it (triage_on_quiet), then records each as quiet or wakes a reviewer.
 //
-// Runs already under way come first, and triage last: 5 and 6 may wait on the
+// Runs already under way come first, and triage last: 6 and 7 may wait on the
 // LLM gateway, and nothing else in the tick should wait for optional triage.
 func (s *Service) CheckPeriodicReviews(ctx context.Context) {
 	s.recoverStalePeriodicRuns(ctx)
 	s.pollRunningPeriodicReviews(ctx)
 	s.pollVerifyingPeriodicReviews(ctx)
 	due := s.triggerDuePeriodicReviews(ctx)
+	s.triggerIncidentPeriodicReviews(ctx)
 	s.dispatchQueuedPeriodicReviews(ctx)
 	if s.triageQuietReviews(ctx, due, periodicTriageTickBudget) {
 		s.dispatchQueuedPeriodicReviews(ctx)
@@ -824,7 +831,7 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) (triage []dueRe
 		if ctx.Err() != nil {
 			return triage
 		}
-		var rawCfg periodicreview.Config
+		rawCfg := periodicreview.Config{IncidentTrigger: periodicreview.DefaultIncidentTriggerConfig()}
 		if err := json.Unmarshal([]byte(r.raw), &rawCfg); err != nil {
 			s.log.WarnContext(ctx, "parse periodic review config", "project_id", r.projectID, "err", err)
 			continue
@@ -860,6 +867,23 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) (triage []dueRe
 			} else {
 				includeServerWide = onlyAdmins
 			}
+		}
+
+		// Don't start a concurrent scheduled run while an incident periodic
+		// review is already active on this project; it will queue on the next
+		// tick once the incident run finishes.
+		var activeIncident int
+		if err := s.db.R.QueryRowContext(ctx, `
+			SELECT count(*) FROM periodic_review_runs
+			WHERE project_id = ? AND trigger_kind = ? AND status IN (?, ?, ?)`,
+			p.ID, periodicreview.TriggerIncident,
+			periodicreview.StatusQueued, periodicreview.StatusRunning, periodicreview.StatusVerifying,
+		).Scan(&activeIncident); err != nil {
+			s.log.WarnContext(ctx, "check active incident periodic reviews before scheduled trigger", "project", p.Key, "err", err)
+			continue
+		}
+		if activeIncident > 0 {
+			continue
 		}
 
 		for _, cad := range cadences {
@@ -998,6 +1022,11 @@ func (s *Service) storeScheduledReview(ctx context.Context, d dueReview, quiet *
 			return execErr
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
+			if quiet == nil && d.snap.Incident != nil && d.snap.Incident.Triggered && d.snap.Incident.Fingerprint != "" {
+				if err := upsertPeriodicIncidentTriggered(ctx, t, p.ID, d.snap.Incident.Fingerprint, d.startedMS, false); err != nil {
+					return err
+				}
+			}
 			t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: status})
 		}
 		return nil
@@ -1052,18 +1081,21 @@ func (s *Service) dispatchPeriodicReviewRun(
 		s.failPeriodicReviewRun(ctx, rec, ownerID, err.Error())
 		return
 	}
-	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels))
-	chain = append(chain, cfg.Model)
-	chain = append(chain, cfg.FallbackModels...)
+	now := s.now()
+	chain := s.periodicPrimaryChain(ctx, ownerID, p.ID, cfg, now)
 
 	repoURL := s.periodicReviewRepoURL(ctx, p.ID, cfg.Repo)
-	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
+	prompt, gwPrompt := buildPeriodicPrompts(rec, p, cfg, snap, delta)
 	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 
 	var lastErr error
 	if repoURL != "" && ownerID != 0 {
-		// Dispatch to the first model in the configured chain with an online runner.
+		// Dispatch to the first non-quota-blocked model in the chain with an online runner.
 		for _, m := range chain {
+			if s.periodicModelQuotaBlocked(ctx, ownerID, p.ID, m, now) {
+				s.log.InfoContext(ctx, "skipping quota-blocked periodic review model", "project", p.Key, "run", runID, "model", m.Label())
+				continue
+			}
 			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, rec.ServerWide)
 			if err != nil {
 				lastErr = err
@@ -1106,7 +1138,6 @@ func (s *Service) dispatchPeriodicReviewRun(
 			return
 		}
 		loadPeriodicReviewSchemas()
-		gwPrompt := periodicreview.BuildGatewayReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
 		var outRaw json.RawMessage
 		modelName, aiErr := s.runAI(ctx, "automation",
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
@@ -1246,6 +1277,7 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 		default:
 			why := cmp(job.Error, "runner job "+job.State)
 			s.log.WarnContext(ctx, "periodic review runner job failed", "run", rec.ID, "job", job.ID, "model", rec.Model, "state", job.State, "err", why)
+			s.notePeriodicJobLimit(ctx, ownerID, job, rec.Model)
 			if s.tryFallbackPeriodicModel(ctx, rec, cfg, ownerID) {
 				continue
 			}
@@ -1255,30 +1287,32 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 }
 
 func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, ownerID int64) bool {
-	if ownerID == 0 || len(cfg.FallbackModels) == 0 {
-		return false
+	now := s.now()
+	tried, attempts := s.periodicRunTriedModels(ctx, periodicReviewSource, rec.ID)
+	if rec.Model != "" {
+		tried[rec.Model] = true
 	}
-	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels))
-	chain = append(chain, cfg.Model)
-	chain = append(chain, cfg.FallbackModels...)
-
-	startIdx := -1
-	for i, m := range chain {
-		if m.Label() == rec.Model {
-			startIdx = i + 1
-			break
+	chain := s.periodicPrimaryChain(ctx, ownerID, rec.ProjectID, cfg, now)
+	// If the failed model was a quota safety fallback that is no longer in the
+	// chain (e.g., primary quota hold cleared mid-run), keep safety candidates
+	// available so we can still advance to the next untried model without looping.
+	if attempts < maxPeriodicJobAttempts && rec.Model != "" {
+		inChain := map[string]bool{}
+		for _, m := range chain {
+			inChain[m.Label()] = true
 		}
-	}
-	if startIdx < 0 || startIdx >= len(chain) {
-		return false
+		if !inChain[rec.Model] {
+			for _, sf := range periodicQuotaSafetyPrimary {
+				if !inChain[sf.Label()] {
+					chain = append(chain, sf)
+					inChain[sf.Label()] = true
+				}
+			}
+		}
 	}
 
 	p, err := s.projectByID(ctx, s.db.R, rec.ProjectID)
 	if err != nil {
-		return false
-	}
-	repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
-	if repoURL == "" {
 		return false
 	}
 	snap, delta, err := rec.reviewInputs()
@@ -1286,36 +1320,70 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		s.log.WarnContext(ctx, "not retrying periodic review with a fallback model", "run", rec.ID, "err", err)
 		return false
 	}
-	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
+	prompt, gwPrompt := buildPeriodicPrompts(rec, p, cfg, snap, delta)
 	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
+	repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
 
-	for _, m := range chain[startIdx:] {
-		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, rec.ServerWide)
-		if err != nil {
-			continue
-		}
-		if !s.hasOnlineRunner(ctx, ownerID, JobAgent, inBytes) {
-			continue
-		}
-		job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
-			Kind:      JobAgent,
-			OwnerID:   ownerID,
-			ProjectID: rec.ProjectID,
-			Source:    periodicReviewSource,
-			SourceID:  rec.ID,
-			Timeout:   periodicReviewTimeout,
-			Input:     inBytes,
-		})
-		if err != nil {
-			s.log.WarnContext(ctx, "enqueue fallback periodic review job", "run", rec.ID, "model", m.Label(), "err", err)
-			continue
-		}
-		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, m.Label(), job.ID, false) {
-			s.cancelStepJob(ctx, job.ID, "periodic review already finalized or cancelled")
+	if ownerID != 0 && repoURL != "" && attempts < maxPeriodicJobAttempts {
+		for _, m := range chain {
+			if tried[m.Label()] {
+				continue
+			}
+			if s.periodicModelQuotaBlocked(ctx, ownerID, rec.ProjectID, m, now) {
+				s.log.InfoContext(ctx, "skipping quota-blocked periodic review fallback model", "run", rec.ID, "model", m.Label())
+				continue
+			}
+			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, rec.ServerWide)
+			if err != nil {
+				continue
+			}
+			if !s.hasOnlineRunner(ctx, ownerID, JobAgent, inBytes) {
+				continue
+			}
+			job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
+				Kind:      JobAgent,
+				OwnerID:   ownerID,
+				ProjectID: rec.ProjectID,
+				Source:    periodicReviewSource,
+				SourceID:  rec.ID,
+				Timeout:   periodicReviewTimeout,
+				Input:     inBytes,
+			})
+			if err != nil {
+				s.log.WarnContext(ctx, "enqueue fallback periodic review job", "run", rec.ID, "model", m.Label(), "err", err)
+				continue
+			}
+			if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, m.Label(), job.ID, false) {
+				s.cancelStepJob(ctx, job.ID, "periodic review already finalized or cancelled")
+				return true
+			}
+			s.log.InfoContext(ctx, "retrying failed periodic review with fallback model", "run", rec.ID, "from", rec.Model, "to", m.Label(), "job", job.ID)
 			return true
 		}
-		s.log.InfoContext(ctx, "retrying failed periodic review with fallback model", "run", rec.ID, "from", rec.Model, "to", m.Label(), "job", job.ID)
-		return true
+	}
+
+	// If no runner fallback could run (e.g., quota exhausted across runners),
+	// fall back to the LLM gateway when configured.
+	if s.LLM != nil {
+		rec.Model = "gateway/automation"
+		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, rec.Model, 0, false) {
+			return true
+		}
+		loadPeriodicReviewSchemas()
+		var outRaw json.RawMessage
+		modelName, aiErr := s.runAI(ctx, "automation",
+			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
+			gwPrompt, periodicReviewSchema, &outRaw)
+		if aiErr == nil {
+			rec.Model = cmp(modelName, rec.Model)
+			s.finishPrimaryReview(ctx, rec, cfg, ownerID, string(outRaw), outRaw, "")
+			return true
+		}
+		if ctx.Err() != nil {
+			s.requeuePeriodicRun(context.WithoutCancel(ctx), rec.ID)
+			return true
+		}
+		s.log.WarnContext(ctx, "gateway fallback after failed periodic review runner job failed", "run", rec.ID, "err", aiErr)
 	}
 	return false
 }
@@ -1403,7 +1471,11 @@ func (s *Service) finishPrimaryReview(
 	var pageID *int64
 	var pg *Page
 	if !rec.ServerWide {
-		pageTitle := fmt.Sprintf("%s Health Review · %s", titleCadence(rec.Cadence), rec.PeriodKey)
+		label := titleCadence(rec.Cadence)
+		if rec.TriggerKind == periodicreview.TriggerIncident {
+			label = "Incident"
+		}
+		pageTitle := fmt.Sprintf("%s Health Review · %s", label, rec.PeriodKey)
 		pageBody := renderPeriodicReviewPageBody(rec, rep, snap, delta)
 		pageCat := "note"
 		var pageErr error
@@ -1449,14 +1521,22 @@ func (s *Service) finishPrimaryReview(
 	}
 
 	// Optional cheap coverage verification pass.
-	enabledChecks := cfg.EnabledChecks(rec.Cadence)
+	enabledChecks := periodicChecksForRun(rec, cfg)
 	if cfg.VerifyCoverage && len(enabledChecks) > 0 {
 		vPrompt := periodicreview.BuildVerifyPrompt(rec.Cadence, enabledChecks, answer, &rep, logTail)
 		repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
+		now := s.now()
 
 		if repoURL != "" && ownerID != 0 {
-			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead, false, rec.ServerWide)
-			if err == nil && s.hasOnlineRunner(ctx, ownerID, JobReview, verifyInBytes) {
+			for _, vm := range s.periodicVerifyChain(ctx, ownerID, rec.ProjectID, cfg, now) {
+				if s.periodicModelQuotaBlocked(ctx, ownerID, rec.ProjectID, vm, now) {
+					s.log.InfoContext(ctx, "skipping quota-blocked periodic review verifier model", "run", rec.ID, "model", vm.Label())
+					continue
+				}
+				verifyInBytes, err := marshalPeriodicAgentJob(vm, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead, false, rec.ServerWide)
+				if err != nil || !s.hasOnlineRunner(ctx, ownerID, JobReview, verifyInBytes) {
+					continue
+				}
 				vJob, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
 					Kind:      JobReview,
 					OwnerID:   ownerID,
@@ -1466,32 +1546,33 @@ func (s *Service) finishPrimaryReview(
 					Timeout:   periodicReviewVerifyTime,
 					Input:     verifyInBytes,
 				})
-				if err == nil {
-					var markedVerifying bool
-					if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-						res, err := t.ExecContext(ctx, `
-							UPDATE periodic_review_runs SET status = ?, verify_job_id = ?
-							WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
-							periodicreview.StatusVerifying, vJob.ID, rec.ID,
-							periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
-						)
-						if err != nil {
-							return err
-						}
-						if n, _ := res.RowsAffected(); n > 0 {
-							markedVerifying = true
-							t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusVerifying})
-						}
-						return nil
-					}); werr != nil {
-						s.log.WarnContext(ctx, "mark periodic review verifying", "run", rec.ID, "err", werr)
-					}
-					if !markedVerifying {
-						s.cancelStepJob(ctx, vJob.ID, "periodic review already finalized or cancelled")
-					}
-					return
+				if err != nil {
+					s.log.WarnContext(ctx, "enqueue periodic review verifier job", "run", rec.ID, "model", vm.Label(), "err", err)
+					continue
 				}
-				s.log.WarnContext(ctx, "enqueue periodic review verifier job", "run", rec.ID, "err", err)
+				var markedVerifying bool
+				if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+					res, err := t.ExecContext(ctx, `
+						UPDATE periodic_review_runs SET status = ?, verify_job_id = ?
+						WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+						periodicreview.StatusVerifying, vJob.ID, rec.ID,
+						periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+					)
+					if err != nil {
+						return err
+					}
+					if n, _ := res.RowsAffected(); n > 0 {
+						markedVerifying = true
+						t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusVerifying})
+					}
+					return nil
+				}); werr != nil {
+					s.log.WarnContext(ctx, "mark periodic review verifying", "run", rec.ID, "err", werr)
+				}
+				if !markedVerifying {
+					s.cancelStepJob(ctx, vJob.ID, "periodic review already finalized or cancelled")
+				}
+				return
 			}
 		}
 
@@ -1842,7 +1923,7 @@ func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
 		if ownerErr != nil {
 			s.log.WarnContext(ctx, "resolve owner for verifying periodic review", "run", id, "project", rec.ProjectKey, "err", ownerErr)
 		}
-		enabledChecks := cfg.EnabledChecks(rec.Cadence)
+		enabledChecks := periodicChecksForRun(rec, cfg)
 		if job == nil {
 			s.finishVerification(ctx, rec, ownerID, enabledChecks, "", nil, errors.New("verifier job is missing"))
 			continue
@@ -1851,6 +1932,10 @@ func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
 			continue
 		}
 		if job.State != "done" {
+			s.notePeriodicJobLimit(ctx, ownerID, job, "")
+			if s.tryFallbackPeriodicVerify(ctx, rec, cfg, ownerID, enabledChecks, job) {
+				continue
+			}
 			s.finishVerification(ctx, rec, ownerID, enabledChecks, "", nil, fmt.Errorf("verifier job %s: %s", job.State, cmp(job.Error, job.State)))
 			continue
 		}
@@ -1998,7 +2083,11 @@ func (s *Service) finalizePeriodicReviewRun(
 	if formatError {
 		reasons = append(reasons, "unstructured reviewer output")
 	}
-	title := fmt.Sprintf("%s %s health review: %s", rec.ProjectKey, rec.Cadence, strings.Join(reasons, ", "))
+	runLabel := rec.Cadence
+	if rec.TriggerKind == periodicreview.TriggerIncident {
+		runLabel = periodicreview.TriggerIncident
+	}
+	title := fmt.Sprintf("%s %s health review: %s", rec.ProjectKey, runLabel, strings.Join(reasons, ", "))
 	body := ""
 	if rep != nil {
 		body = rep.Summary
@@ -2036,7 +2125,11 @@ func (s *Service) failPeriodicReviewRun(ctx context.Context, rec *periodicRunRec
 	if !updated {
 		return
 	}
-	title := fmt.Sprintf("%s %s health review failed", rec.ProjectKey, rec.Cadence)
+	runLabel := rec.Cadence
+	if rec.TriggerKind == periodicreview.TriggerIncident {
+		runLabel = periodicreview.TriggerIncident
+	}
+	title := fmt.Sprintf("%s %s health review failed", rec.ProjectKey, runLabel)
 	link := fmt.Sprintf("/p/%s/settings?tab=health-reviews", rec.ProjectKey)
 	s.notifyPeriodicReviewOwners(ctx, rec, ownerID, title, why, link)
 }
@@ -2126,7 +2219,7 @@ func (s *Service) loadPeriodicReviewConfig(ctx context.Context, projectID int64)
 	if err != nil {
 		return periodicreview.Config{}, 0, nil, false, err
 	}
-	var cfg periodicreview.Config
+	cfg := periodicreview.Config{IncidentTrigger: periodicreview.DefaultIncidentTriggerConfig()}
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return periodicreview.Config{}, 0, nil, false, fmt.Errorf("parse periodic review config: %w", err)
 	}

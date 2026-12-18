@@ -1,0 +1,1154 @@
+package core
+
+import (
+	stdcmp "cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+)
+
+const (
+	recentAuditWindow     = 2 * time.Hour
+	maxFleetStalledLines  = 20
+	maxLinePRNumbersShown = 5
+)
+
+// collectMergeLineStatuses reuses ci_doctor's pure-SQLite doctorLines analysis
+// (hist == nil, zero forge API calls) to build deterministic merge-line stall
+// diagnostics for projectID and, when includeServerWide is true, stalled or
+// abnormal merge lines across other non-archived projects (WP-2568).
+func (s *Service) collectMergeLineStatuses(
+	ctx context.Context,
+	projectID int64,
+	now time.Time,
+	includeServerWide bool,
+) (projectLines, fleetLines []periodicreview.MergeLineStatus, projErr, fleetErr error) {
+	type repoKey struct {
+		forgeID int64
+		repo    string
+	}
+	projRepos := map[repoKey]string{}
+	allRepos := map[repoKey]string{}
+
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT pr.project_id, p.key, pr.forge_id, pr.repo
+		FROM project_repos pr
+		JOIN projects p ON p.id = pr.project_id
+		WHERE p.archived = 0
+		ORDER BY pr.project_id, pr.forge_id, lower(pr.repo)`)
+	if err != nil {
+		return nil, nil, err, err
+	}
+	for rows.Next() {
+		var pid, fid int64
+		var pkey, repo string
+		if scanErr := rows.Scan(&pid, &pkey, &fid, &repo); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr, scanErr
+		}
+		rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
+		if pid == projectID {
+			projRepos[rk] = pkey
+		}
+		if _, exists := allRepos[rk]; !exists {
+			allRepos[rk] = pkey
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err, err
+	}
+	_ = rows.Close()
+
+	visibleProject := func(forgeID int64, repo string) (string, bool) {
+		rk := repoKey{forgeID: forgeID, repo: strings.ToLower(repo)}
+		key, ok := projRepos[rk]
+		return key, ok
+	}
+
+	var projDoc CIDoctor
+	if err := s.doctorLines(ctx, &projDoc, now, visibleProject, nil); err != nil {
+		projErr = err
+	} else {
+		for _, l := range projDoc.Lines {
+			projectLines = append(projectLines, s.toMergeLineStatus(ctx, l, now))
+		}
+	}
+
+	if includeServerWide {
+		visibleFleet := func(forgeID int64, repo string) (string, bool) {
+			rk := repoKey{forgeID: forgeID, repo: strings.ToLower(repo)}
+			if _, inProject := projRepos[rk]; inProject {
+				return "", false
+			}
+			key, ok := allRepos[rk]
+			return key, ok
+		}
+		var fleetDoc CIDoctor
+		if err := s.doctorLines(ctx, &fleetDoc, now, visibleFleet, nil); err != nil {
+			fleetErr = err
+		} else {
+			for _, l := range fleetDoc.Lines {
+				ml := s.toMergeLineStatus(ctx, l, now)
+				if isAbnormalMergeLine(ml) {
+					fleetLines = append(fleetLines, ml)
+				}
+			}
+			// Prioritize stalled and frozen lines ahead of non-incident
+			// needs_person/gave_up lines before applying the display cap.
+			slices.SortStableFunc(fleetLines, func(a, b periodicreview.MergeLineStatus) int {
+				if c := stdcmp.Compare(mergeLineSeverityRank(a), mergeLineSeverityRank(b)); c != 0 {
+					return c
+				}
+				if c := stdcmp.Compare(b.Armed, a.Armed); c != 0 {
+					return c
+				}
+				return stdcmp.Compare(b.AtFrontSec, a.AtFrontSec)
+			})
+			if len(fleetLines) > maxFleetStalledLines {
+				fleetLines = fleetLines[:maxFleetStalledLines]
+			}
+		}
+	}
+	return projectLines, fleetLines, projErr, fleetErr
+}
+
+func mergeLineSeverityRank(l periodicreview.MergeLineStatus) int {
+	switch {
+	case l.Stalled || l.LineFrozen:
+		return 0
+	case l.FrontWaiting:
+		return 1
+	case l.NoBabysitterCount > 0:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (s *Service) toMergeLineStatus(ctx context.Context, l CILine, now time.Time) periodicreview.MergeLineStatus {
+	ml := periodicreview.MergeLineStatus{
+		ProjectKey:        l.Project,
+		Repo:              l.Repo,
+		Base:              l.Base,
+		Armed:             l.Armed,
+		Moving:            l.Moving,
+		Resting:           l.Resting,
+		Unwatched:         l.Unwatched,
+		NeedsPersonCount:  len(l.NeedsPerson),
+		GaveUpCount:       len(l.GaveUp),
+		NoBabysitterCount: len(l.NoBabysitter),
+		Stalled:           l.Stalled,
+		AtFrontSec:        l.AtFront,
+		StallThresholdSec: l.StallFrom,
+		LastMergeAt:       l.LastMerge,
+		Merges24h:         l.Merges24h,
+		NeedsPersonPRs:    linePRNumbers(l.NeedsPerson, maxLinePRNumbersShown),
+		GaveUpPRs:         linePRNumbers(l.GaveUp, maxLinePRNumbersShown),
+		NoBabysitterPRs:   linePRNumbers(l.NoBabysitter, maxLinePRNumbersShown),
+	}
+	for _, nb := range l.NoBabysitter {
+		if nb.WaitFor > ml.NoBabysitterOldestSec {
+			ml.NoBabysitterOldestSec = nb.WaitFor
+		}
+	}
+
+	if f := l.Front; f != nil {
+		ml.FrontPR = f.Number
+		ml.FrontTitle = excerpt(f.Title, 100)
+		ml.FrontDraft = f.Draft
+		ml.FrontState = f.State
+		ml.FrontWait = excerpt(f.Wait, 180)
+		ml.FrontWaitSec = f.WaitFor
+		ml.FrontRound = f.Round
+		frontWaitThresh := int64(max(doctorFrontWait, 3*secs(float64(l.PerMerge))/2).Seconds())
+		ml.FrontWaiting = f.State != BabysitWorking && f.WaitFor > frontWaitThresh
+	}
+
+	// Detect a frozen merge line where armed PRs exist, zero are moving, and
+	// at least one is blocked on automated machinery (resting/quota, no
+	// babysitter, or gave_up — excluding needs_person and manually stopped
+	// babysits when measuring the blockage age).
+	if l.Armed > 0 && l.Moving == 0 && (l.Resting > 0 || len(l.NoBabysitter) > 0 || len(l.GaveUp) > 0) {
+		var oldestMS sql.NullInt64
+		err := s.db.R.QueryRowContext(ctx, `
+			SELECT min(coalesce(p.queued_at, p.armed_at))
+			FROM pull_requests p
+			LEFT JOIN babysits ba ON ba.pr_id = p.id AND ba.ended_at IS NULL
+			WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ?
+				AND p.armed_at IS NOT NULL AND p.state IN ('open', 'draft')
+				AND (
+					ba.state = ?
+					OR (ba.id IS NULL AND coalesce((SELECT b2.state FROM babysits b2 WHERE b2.pr_id = p.id ORDER BY b2.id DESC LIMIT 1), '') != ?)
+				)`,
+			l.ForgeID, l.Repo, l.Base, BabysitResting, BabysitStopped,
+		).Scan(&oldestMS)
+		if err == nil && oldestMS.Valid && oldestMS.Int64 > 0 {
+			since := msTime(oldestMS.Int64)
+			if l.LastMerge != nil && l.LastMerge.After(since) {
+				since = *l.LastMerge
+			}
+			frozenSec := max(int64(0), int64(now.Sub(since).Seconds()))
+			threshold := l.StallFrom
+			if threshold <= 0 {
+				threshold = int64(doctorStallMin.Seconds())
+			}
+			ml.AtFrontSec = frozenSec
+			ml.StallThresholdSec = threshold
+			if frozenSec > threshold {
+				ml.LineFrozen = true
+			}
+		}
+	}
+
+	return ml
+}
+
+func isAbnormalMergeLine(l periodicreview.MergeLineStatus) bool {
+	return l.Stalled || l.LineFrozen || l.FrontWaiting || l.NoBabysitterCount > 0 || l.NeedsPersonCount > 0 || l.GaveUpCount > 0
+}
+
+func linePRNumbers(prs []CILinePR, limit int) []int {
+	if len(prs) == 0 {
+		return nil
+	}
+	n := min(len(prs), limit)
+	out := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, prs[i].Number)
+	}
+	return out
+}
+
+// collectBabysitterHealth summarizes active babysits and quota/fault pause
+// clustering across open and draft PRs. Pass projectID > 0 for project scope,
+// or projectID == 0 for fleet scope across all non-archived projects.
+func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS int64) (periodicreview.BabysitterHealth, error) {
+	var out periodicreview.BabysitterHealth
+	var repoFilter string
+	var args []any
+	if projectID > 0 {
+		repoFilter = `EXISTS (
+			SELECT 1 FROM project_repos pr
+			WHERE pr.project_id = ? AND pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+		)`
+		args = append(args, projectID)
+	} else {
+		repoFilter = `EXISTS (
+			SELECT 1 FROM project_repos pr
+			JOIN projects proj ON proj.id = pr.project_id
+			WHERE proj.archived = 0 AND pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+		)`
+	}
+
+	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT b.state, b.wait, coalesce(b.wait_at, 0), b.updated_at, b.cli_limits, b.fault_until,
+			CASE WHEN p.armed_at IS NOT NULL THEN 1 ELSE 0 END
+		FROM babysits b
+		JOIN pull_requests p ON p.id = b.pr_id
+		WHERE b.ended_at IS NULL
+			AND p.state IN ('open', 'draft')
+			AND `+repoFilter,
+		args...,
+	)
+	if err != nil {
+		return out, err
+	}
+	pausedCLISet := map[string]bool{}
+	for rows.Next() {
+		var state, wait, cliLimitsRaw string
+		var waitAt, updatedAt, faultUntil int64
+		var armedInt int
+		if scanErr := rows.Scan(&state, &wait, &waitAt, &updatedAt, &cliLimitsRaw, &faultUntil, &armedInt); scanErr != nil {
+			_ = rows.Close()
+			return out, scanErr
+		}
+		out.ActiveTotal++
+		if armedInt != 0 {
+			out.ArmedActive++
+		}
+		if state == BabysitResting {
+			out.Resting++
+		}
+		if state == BabysitNeedsPerson {
+			out.NeedsPerson++
+		}
+		if faultUntil > nowMS {
+			out.FaultBackoff++
+		}
+
+		// Count a babysit as quota-paused ONLY when it is actually held on
+		// quota — not when actively working (e.g. progressing on Antigravity
+		// fallback under WP-2514 with an old Claude cli_limits entry) and not
+		// when awaiting a human (needs_person).
+		if state != BabysitWorking && state != BabysitNeedsPerson {
+			lowerWait := strings.ToLower(wait)
+			waitIndicatesQuota := isBabysitQuotaWait(wait) ||
+				strings.Contains(lowerWait, "held for claude quota") ||
+				strings.Contains(lowerWait, "usage limit") ||
+				strings.Contains(lowerWait, "quota is")
+
+			var activeLimitAt int64
+			hasActiveLimit := false
+			if strings.TrimSpace(cliLimitsRaw) != "" && strings.TrimSpace(cliLimitsRaw) != "{}" {
+				var limits map[string]cliLimit
+				if json.Unmarshal([]byte(cliLimitsRaw), &limits) == nil {
+					for cli, lim := range limits {
+						if lim.Until > nowMS {
+							hasActiveLimit = true
+							if lim.At > 0 && (activeLimitAt == 0 || lim.At < activeLimitAt) {
+								activeLimitAt = lim.At
+							}
+							if waitIndicatesQuota || state == BabysitResting {
+								pausedCLISet[cli] = true
+							}
+						}
+					}
+				}
+			}
+
+			quotaPaused := waitIndicatesQuota || (state == BabysitResting && hasActiveLimit)
+			if quotaPaused {
+				if waitIndicatesQuota {
+					switch {
+					case strings.Contains(lowerWait, "antigravity"):
+						pausedCLISet[assessorCLI] = true
+					case strings.Contains(lowerWait, "claude"):
+						pausedCLISet[claudeCLI] = true
+					}
+				}
+				out.QuotaPaused++
+				var sinceMS int64
+				if waitAt > 0 {
+					sinceMS = waitAt
+				}
+				if activeLimitAt > 0 && (sinceMS == 0 || activeLimitAt < sinceMS) {
+					sinceMS = activeLimitAt
+				}
+				if sinceMS == 0 {
+					sinceMS = updatedAt
+				}
+				if sinceMS > 0 && nowMS > sinceMS {
+					ageSec := (nowMS - sinceMS) / 1000
+					if ageSec > out.OldestPausedSec {
+						out.OldestPausedSec = ageSec
+					}
+				}
+				if out.SampleWait == "" && strings.TrimSpace(wait) != "" {
+					out.SampleWait = excerpt(strings.TrimSpace(wait), 180)
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return out, err
+	}
+	_ = rows.Close()
+
+	if len(pausedCLISet) > 0 {
+		out.PausedCLIs = make([]string, 0, len(pausedCLISet))
+		for cli := range pausedCLISet {
+			out.PausedCLIs = append(out.PausedCLIs, cli)
+		}
+		slices.Sort(out.PausedCLIs)
+	}
+
+	cutoff24hMS := nowMS - (24 * time.Hour).Milliseconds()
+	gaveUpArgs := append([]any{BabysitGaveUp, cutoff24hMS}, args...)
+	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
+	if err := s.db.R.QueryRowContext(ctx, `
+		SELECT count(DISTINCT p.id)
+		FROM pull_requests p
+		JOIN babysits b ON b.pr_id = p.id
+		WHERE p.state IN ('open', 'draft')
+			AND p.armed_at IS NOT NULL
+			AND b.state = ?
+			AND b.ended_at >= ?
+			AND NOT EXISTS (SELECT 1 FROM babysits ba WHERE ba.pr_id = p.id AND ba.ended_at IS NULL)
+			AND `+repoFilter,
+		gaveUpArgs...,
+	).Scan(&out.GaveUp24h); err != nil {
+		return out, err
+	}
+
+	noBabysitArgs := append([]any{BabysitGaveUp, cutoff24hMS}, args...)
+	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
+	if err := s.db.R.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM pull_requests p
+		WHERE p.state IN ('open', 'draft')
+			AND p.armed_at IS NOT NULL
+			AND NOT EXISTS (SELECT 1 FROM babysits ba WHERE ba.pr_id = p.id AND ba.ended_at IS NULL)
+			AND NOT EXISTS (SELECT 1 FROM babysits bg WHERE bg.pr_id = p.id AND bg.state = ? AND bg.ended_at >= ?)
+			AND `+repoFilter,
+		noBabysitArgs...,
+	).Scan(&out.NoBabysitterArmed); err != nil {
+		return out, err
+	}
+
+	return out, nil
+}
+
+// collectRecentAuditCounts returns total finished/failed/limited audits and
+// failed/limited audits over the last 2 hours. Pass projectID > 0 for project
+// scope, or projectID == 0 for fleet scope across non-archived projects.
+func (s *Service) collectRecentAuditCounts(ctx context.Context, projectID, nowMS int64) (total, failed int, err error) {
+	cutoffMS := nowMS - recentAuditWindow.Milliseconds()
+	if projectID > 0 {
+		err = s.db.R.QueryRowContext(ctx, `
+			SELECT
+				count(*),
+				coalesce(sum(CASE WHEN status IN ('failed', 'limited') THEN 1 ELSE 0 END), 0)
+			FROM code_audits
+			WHERE project_id = ? AND created_at >= ? AND status IN ('done', 'failed', 'limited')`,
+			projectID, cutoffMS,
+		).Scan(&total, &failed)
+		return total, failed, err
+	}
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT
+			count(*),
+			coalesce(sum(CASE WHEN ca.status IN ('failed', 'limited') THEN 1 ELSE 0 END), 0)
+		FROM code_audits ca
+		JOIN projects p ON p.id = ca.project_id
+		WHERE p.archived = 0 AND ca.created_at >= ? AND ca.status IN ('done', 'failed', 'limited')`,
+		cutoffMS,
+	).Scan(&total, &failed)
+	return total, failed, err
+}
+
+// ── Reactive incident triggering (WP-2568) ──────────────────────────────────
+
+type periodicIncidentState struct {
+	exists          bool
+	activeFP        string
+	activeSince     *int64
+	lastTriggeredAt *int64
+	lastTriggeredFP string
+	triggerStreak   int
+	lastClearedAt   *int64
+}
+
+func (s *Service) loadPeriodicIncidentState(ctx context.Context, q queryer, projectID int64) (periodicIncidentState, error) {
+	var st periodicIncidentState
+	var activeSince, lastTriggeredAt, lastClearedAt sql.NullInt64
+	err := q.QueryRowContext(ctx, `
+		SELECT active_fingerprint, active_since, last_triggered_at, last_triggered_fp, trigger_streak, last_cleared_at
+		FROM periodic_review_incident_state
+		WHERE project_id = ?`,
+		projectID,
+	).Scan(&st.activeFP, &activeSince, &lastTriggeredAt, &st.lastTriggeredFP, &st.triggerStreak, &lastClearedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	st.exists = true
+	st.activeSince = ptrInt(activeSince)
+	st.lastTriggeredAt = ptrInt(lastTriggeredAt)
+	st.lastClearedAt = ptrInt(lastClearedAt)
+	return st, nil
+}
+
+func (s *Service) clearPeriodicIncidentState(ctx context.Context, projectID, nowMS int64) {
+	st, err := s.loadPeriodicIncidentState(ctx, s.db.R, projectID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read periodic review incident state", "project_id", projectID, "err", err)
+		return
+	}
+	if !st.exists || st.activeFP == "" {
+		return // already healthy: zero DB writes
+	}
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_incident_state
+			SET active_fingerprint = '', active_since = NULL, trigger_streak = 0,
+				last_cleared_at = ?, updated_at = ?
+			WHERE project_id = ? AND active_fingerprint != ''`,
+			nowMS, nowMS, projectID,
+		)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "clear periodic review incident state", "project_id", projectID, "err", err)
+	}
+}
+
+func upsertPeriodicIncidentTriggered(ctx context.Context, t *tx, projectID int64, fp string, nowMS int64, incrementStreak bool) error {
+	var prevActiveFP, prevTriggeredFP string
+	var prevActiveSince, prevTriggeredAt, prevClearedAt sql.NullInt64
+	var prevStreak int
+	err := t.QueryRowContext(ctx, `
+		SELECT active_fingerprint, active_since, last_triggered_at, last_triggered_fp, trigger_streak, last_cleared_at
+		FROM periodic_review_incident_state
+		WHERE project_id = ?`,
+		projectID,
+	).Scan(&prevActiveFP, &prevActiveSince, &prevTriggeredAt, &prevTriggeredFP, &prevStreak, &prevClearedAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	activeSince := nowMS
+	if prevActiveFP == fp && prevActiveSince.Valid && prevActiveSince.Int64 > 0 {
+		activeSince = prevActiveSince.Int64
+	}
+	sameUnbroken := prevTriggeredFP == fp && prevTriggeredAt.Valid && (!prevClearedAt.Valid || prevClearedAt.Int64 < prevTriggeredAt.Int64)
+	streak := 1
+	if sameUnbroken {
+		if incrementStreak {
+			streak = prevStreak + 1
+		} else {
+			streak = max(prevStreak, 1)
+		}
+	}
+
+	_, err = t.ExecContext(ctx, `
+		INSERT INTO periodic_review_incident_state(
+			project_id, active_fingerprint, active_since, last_triggered_at, last_triggered_fp,
+			trigger_streak, last_cleared_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(project_id) DO UPDATE SET
+			active_fingerprint = excluded.active_fingerprint,
+			active_since = excluded.active_since,
+			last_triggered_at = excluded.last_triggered_at,
+			last_triggered_fp = excluded.last_triggered_fp,
+			trigger_streak = excluded.trigger_streak,
+			updated_at = excluded.updated_at`,
+		projectID, fp, activeSince, nowMS, fp, streak, prevClearedAt, nowMS,
+	)
+	return err
+}
+
+func (s *Service) hasArmedPRsInScope(ctx context.Context, projectID int64, includeServerWide bool) (bool, error) {
+	var n int
+	var err error
+	if includeServerWide {
+		err = s.db.R.QueryRowContext(ctx, `
+			SELECT 1 FROM pull_requests p
+			WHERE p.armed_at IS NOT NULL AND p.state IN ('open', 'draft')
+				AND EXISTS (
+					SELECT 1 FROM project_repos pr
+					JOIN projects proj ON proj.id = pr.project_id
+					WHERE proj.archived = 0 AND pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+				)
+			LIMIT 1`).Scan(&n)
+	} else {
+		err = s.db.R.QueryRowContext(ctx, `
+			SELECT 1 FROM pull_requests p
+			JOIN project_repos pr ON pr.forge_id = p.forge_id AND lower(pr.repo) = lower(p.repo)
+			WHERE pr.project_id = ? AND p.armed_at IS NOT NULL AND p.state IN ('open', 'draft')
+			LIMIT 1`,
+			projectID,
+		).Scan(&n)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && n == 1, err
+}
+
+// probeOperationalStalls runs a cheap, zero-network, zero-LLM SQLite stall
+// check for projectID (and fleet-wide when includeServerWide is true).
+func (s *Service) probeOperationalStalls(ctx context.Context, projectID int64, projectKey string, now time.Time, includeServerWide bool) (*periodicreview.IncidentAssessment, error) {
+	nowMS := now.UnixMilli()
+	probe := periodicreview.Snapshot{
+		ProjectKey: projectKey,
+		CapturedAt: now,
+		ServerWide: includeServerWide,
+	}
+
+	hasArmed, err := s.hasArmedPRsInScope(ctx, projectID, includeServerWide)
+	if err != nil {
+		return nil, err
+	}
+	if hasArmed {
+		projLines, fleetLines, mlErr, fleetErr := s.collectMergeLineStatuses(ctx, projectID, now, includeServerWide)
+		if mlErr != nil {
+			return nil, mlErr
+		}
+		if includeServerWide && fleetErr != nil {
+			return nil, fleetErr
+		}
+		probe.CI.MergeLines = projLines
+		probe.CI.FleetMergeLines = fleetLines
+	}
+
+	bh, err := s.collectBabysitterHealth(ctx, projectID, nowMS)
+	if err != nil {
+		return nil, err
+	}
+	probe.Problems.Babysitters = bh
+	if includeServerWide {
+		fbh, ferr := s.collectBabysitterHealth(ctx, 0, nowMS)
+		if ferr != nil {
+			return nil, ferr
+		}
+		probe.Problems.FleetBabysitters = &fbh
+	}
+
+	tot, fail, err := s.collectRecentAuditCounts(ctx, projectID, nowMS)
+	if err != nil {
+		return nil, err
+	}
+	probe.Reviews.Adversarial.RecentAuditsTotal = tot
+	probe.Reviews.Adversarial.RecentAuditsFailed = fail
+	if includeServerWide {
+		ftot, ffail, ferr := s.collectRecentAuditCounts(ctx, 0, nowMS)
+		if ferr != nil {
+			return nil, ferr
+		}
+		probe.Reviews.Adversarial.FleetRecentAuditsTotal = ftot
+		probe.Reviews.Adversarial.FleetRecentAuditsFailed = ffail
+	}
+
+	return periodicreview.EvaluateIncident(&probe), nil
+}
+
+// triggerIncidentPeriodicReviews evaluates cheap deterministic stall checks on
+// every enabled project and queues an out-of-band admin review run when a
+// critical merge-line, babysitter, or audit stall is active and passes all
+// anti-storm safeguards (active-run suppression, per-fingerprint cooldown with
+// backoff, min gap, and 24h cap). Healthy projects perform zero full snapshots,
+// zero DB writes, and zero LLM calls.
+func (s *Service) triggerIncidentPeriodicReviews(ctx context.Context) {
+	type cfgRow struct {
+		projectID int64
+		ownerID   int64
+		raw       string
+	}
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT c.project_id, coalesce(c.owner_user_id, 0), c.config_json
+		FROM periodic_review_configs c
+		JOIN projects p ON p.id = c.project_id
+		WHERE p.archived = 0
+		ORDER BY c.project_id`)
+	if err != nil {
+		s.log.WarnContext(ctx, "list periodic review configs for incident trigger", "err", err)
+		return
+	}
+	var list []cfgRow
+	for rows.Next() {
+		var r cfgRow
+		if scanErr := rows.Scan(&r.projectID, &r.ownerID, &r.raw); scanErr != nil {
+			s.log.WarnContext(ctx, "scan periodic review config for incident trigger", "err", scanErr)
+			break
+		}
+		list = append(list, r)
+	}
+	_ = rows.Close()
+
+	now := s.now()
+	nowMS := now.UnixMilli()
+
+	for _, r := range list {
+		if ctx.Err() != nil {
+			return
+		}
+		rawCfg := periodicreview.Config{IncidentTrigger: periodicreview.DefaultIncidentTriggerConfig()}
+		if err := json.Unmarshal([]byte(r.raw), &rawCfg); err != nil {
+			continue
+		}
+		cfg, err := periodicreview.NormalizeConfig(rawCfg)
+		if err != nil || !cfg.Enabled || !cfg.IncidentTrigger.Enabled {
+			continue
+		}
+		p, err := s.projectByID(ctx, s.db.R, r.projectID)
+		if err != nil {
+			continue
+		}
+		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, p.ID, r.ownerID)
+		if ownerErr != nil {
+			s.log.WarnContext(ctx, "skipping incident periodic review: resolve owner", "project", p.Key, "err", ownerErr)
+			continue
+		}
+		if ownerID == 0 && s.LLM == nil {
+			continue
+		}
+		ownerIsAdmin, admErr := s.userIsAdmin(ctx, ownerID)
+		if admErr != nil {
+			ownerIsAdmin = false
+		}
+		includeServerWide := false
+		if ownerIsAdmin {
+			if onlyAdmins, memErr := s.projectHasOnlyAdmins(ctx, p.ID); memErr == nil {
+				includeServerWide = onlyAdmins
+			}
+		}
+
+		assessment, probeErr := s.probeOperationalStalls(ctx, p.ID, p.Key, now, includeServerWide)
+		if probeErr != nil {
+			s.log.WarnContext(ctx, "probe operational stalls", "project", p.Key, "err", probeErr)
+			continue
+		}
+		if assessment == nil || !assessment.Triggered {
+			s.clearPeriodicIncidentState(ctx, p.ID, nowMS)
+			continue
+		}
+
+		allowed, reason := s.shouldTriggerPeriodicIncident(ctx, p.ID, cfg.IncidentTrigger, assessment.Fingerprint, nowMS)
+		if !allowed {
+			s.log.DebugContext(ctx, "suppressing incident periodic review", "project", p.Key, "fp", assessment.Fingerprint, "reason", reason)
+			continue
+		}
+
+		// Collect full deterministic snapshot only once safeguards pass.
+		snap := s.collectHealthSnapshot(ctx, p.ID, p.Key, periodicWindowDays(periodicreview.CadenceDaily), includeServerWide)
+		snap.Cadence = periodicreview.CadenceDaily
+		if snap.Incident == nil || !snap.Incident.Triggered {
+			s.clearPeriodicIncidentState(ctx, p.ID, nowMS)
+			continue
+		}
+		prev := s.latestPeriodicSnapshot(ctx, p.ID, periodicreview.CadenceDaily, includeServerWide)
+		delta := periodicreview.ComputeDelta(prev, snap)
+
+		snapBytes, err := json.Marshal(snap)
+		if err != nil {
+			s.log.WarnContext(ctx, "marshal incident review snapshot", "project", p.Key, "err", err)
+			continue
+		}
+		deltaBytes, err := json.Marshal(delta)
+		if err != nil {
+			s.log.WarnContext(ctx, "marshal incident review delta", "project", p.Key, "err", err)
+			continue
+		}
+
+		fp := snap.Incident.Fingerprint
+		var runOwner any
+		if ownerID > 0 {
+			runOwner = ownerID
+		}
+		var inserted bool
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			// Re-validate active run, daily cap, min-gap, and cooldown inside
+			// the write transaction for the final snapshot's fingerprint.
+			ok, why := s.shouldTriggerPeriodicIncidentQ(ctx, t, p.ID, cfg.IncidentTrigger, fp, nowMS)
+			if !ok {
+				s.log.DebugContext(ctx, "suppressing incident periodic review in write tx", "project", p.Key, "fp", fp, "reason", why)
+				return nil
+			}
+			periodKey, keyErr := nextIncidentPeriodKey(ctx, t, p.ID, periodicreview.CadenceDaily, nowMS, fp)
+			if keyErr != nil {
+				return keyErr
+			}
+			res, execErr := t.ExecContext(ctx, `
+				INSERT INTO periodic_review_runs(
+					project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status, model,
+					server_wide, snapshot_json, deltas_json, report_json, report_text,
+					started_at
+				) VALUES (?, ?, ?, ?, 1, ?, ?, '', ?, ?, ?, '{}', '', ?)
+				ON CONFLICT(project_id, cadence, period_key, attempt) DO NOTHING`,
+				p.ID, runOwner, periodicreview.CadenceDaily, periodKey,
+				periodicreview.TriggerIncident, periodicreview.StatusQueued,
+				boolInt(snap.ServerWide), string(snapBytes), string(deltaBytes), nowMS,
+			)
+			if execErr != nil {
+				return execErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				inserted = true
+				if err := upsertPeriodicIncidentTriggered(ctx, t, p.ID, fp, nowMS, true); err != nil {
+					return err
+				}
+				t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQueued})
+			}
+			return nil
+		}); err != nil {
+			s.log.WarnContext(ctx, "insert incident periodic review run", "project", p.Key, "fp", fp, "err", err)
+			continue
+		}
+		if inserted {
+			s.log.InfoContext(ctx, "triggered incident periodic admin review",
+				"project", p.Key, "fp", fp, "signals", len(snap.Incident.Signals), "summary", snap.Incident.Summary)
+		}
+	}
+}
+
+func (s *Service) shouldTriggerPeriodicIncident(ctx context.Context, projectID int64, ic periodicreview.IncidentTriggerConfig, fp string, nowMS int64) (bool, string) {
+	return s.shouldTriggerPeriodicIncidentQ(ctx, s.db.R, projectID, ic, fp, nowMS)
+}
+
+func (s *Service) shouldTriggerPeriodicIncidentQ(ctx context.Context, q queryer, projectID int64, ic periodicreview.IncidentTriggerConfig, fp string, nowMS int64) (bool, string) {
+	// 1. Active-run suppression (any cadence or trigger kind).
+	var active int
+	if err := q.QueryRowContext(ctx, `
+		SELECT count(*) FROM periodic_review_runs
+		WHERE project_id = ? AND status IN (?, ?, ?)`,
+		projectID, periodicreview.StatusQueued, periodicreview.StatusRunning, periodicreview.StatusVerifying,
+	).Scan(&active); err != nil {
+		return false, "check active runs failed: " + err.Error()
+	}
+	if active > 0 {
+		return false, "active review run already in progress"
+	}
+
+	// 2. Daily incident trigger cap (exclude manually cancelled runs).
+	var recentCount int
+	cutoff24h := nowMS - (24 * time.Hour).Milliseconds()
+	if err := q.QueryRowContext(ctx, `
+		SELECT count(*) FROM periodic_review_runs
+		WHERE project_id = ? AND trigger_kind = ? AND status != ? AND started_at >= ?`,
+		projectID, periodicreview.TriggerIncident, periodicreview.StatusCancelled, cutoff24h,
+	).Scan(&recentCount); err != nil {
+		return false, "check daily cap failed: " + err.Error()
+	}
+	maxPerDay := ic.MaxPerDay
+	if maxPerDay <= 0 {
+		maxPerDay = periodicreview.DefaultIncidentMaxPerDay
+	}
+	if recentCount >= maxPerDay {
+		return false, fmt.Sprintf("daily incident cap reached (%d/%d)", recentCount, maxPerDay)
+	}
+
+	// 3. Durable cooldown & exponential backoff on unchanged fingerprint.
+	st, err := s.loadPeriodicIncidentState(ctx, q, projectID)
+	if err != nil {
+		return false, "load incident state failed: " + err.Error()
+	}
+	if st.lastTriggeredAt != nil {
+		minGap := time.Duration(stdcmp.Or(ic.MinGapMinutes, periodicreview.DefaultIncidentMinGapMin)) * time.Minute
+		elapsed := nowMS - *st.lastTriggeredAt
+		if elapsed < minGap.Milliseconds() {
+			return false, "within minimum gap between incident triggers"
+		}
+		sameUnbroken := st.lastTriggeredFP == fp && (st.lastClearedAt == nil || *st.lastClearedAt < *st.lastTriggeredAt)
+		if sameUnbroken {
+			baseCooldown := time.Duration(stdcmp.Or(ic.CooldownMinutes, periodicreview.DefaultIncidentCooldownMin)) * time.Minute
+			cooldown := periodicreview.IncidentCooldown(baseCooldown, st.triggerStreak)
+			if elapsed < cooldown.Milliseconds() {
+				return false, fmt.Sprintf("same incident fingerprint %s in cooldown (streak=%d)", fp, st.triggerStreak)
+			}
+		}
+	}
+
+	return true, ""
+}
+
+func nextIncidentPeriodKey(ctx context.Context, q queryer, projectID int64, cadence string, nowMS int64, fp string) (string, error) {
+	shortFP := fp
+	if len(shortFP) > 8 {
+		shortFP = shortFP[:8]
+	}
+	base := fmt.Sprintf("incident-%d-%s", nowMS, shortFP)
+	cand := base
+	for i := 2; i < 1000; i++ {
+		var exists int
+		if err := q.QueryRowContext(ctx, `
+			SELECT count(*) FROM periodic_review_runs
+			WHERE project_id = ? AND cadence = ? AND period_key = ?`,
+			projectID, cadence, cand,
+		).Scan(&exists); err != nil {
+			return "", err
+		}
+		if exists == 0 {
+			return cand, nil
+		}
+		cand = fmt.Sprintf("%s-%d", base, i)
+	}
+	return fmt.Sprintf("%s-%d", base, nowMS), nil
+}
+
+// ── Quota-resilient model & verifier dispatch (WP-2568) ─────────────────────
+
+var (
+	periodicQuotaSafetyPrimary = []periodicreview.ModelChoice{
+		{CLI: assessorCLI, Model: periodicreview.DefaultModelName, Effort: periodicreview.DefaultModelEffort},
+		{CLI: assessorCLI, Model: "claude-sonnet-5-5", Effort: "high"},
+	}
+	periodicQuotaSafetyVerify = []periodicreview.ModelChoice{
+		{CLI: assessorCLI, Model: periodicreview.DefaultModelName, Effort: "low"},
+		{CLI: assessorCLI, Model: "claude-sonnet-5-5", Effort: "low"},
+	}
+)
+
+// periodicModelQuotaBlocked reports whether m is currently unavailable due to
+// exhausted provider quota or an active Claude quota guard/pause hold for
+// ownerID (WP-2568, reusing WP-2514 and WP-2460 primitives).
+func (s *Service) periodicModelQuotaBlocked(ctx context.Context, ownerID, projectID int64, m periodicreview.ModelChoice, now time.Time) bool {
+	if ownerID <= 0 || m.CLI == "" {
+		return false
+	}
+	if s.auditModelSpent(ctx, ownerID, AgentModel{CLI: m.CLI, Model: m.Model}, now) {
+		return true
+	}
+	if strings.EqualFold(m.CLI, claudeCLI) {
+		if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, ownerID, projectID); err == nil && hold != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// periodicPrimaryChain builds the ordered runner model chain for a periodic
+// review run. When any configured candidate is quota-blocked (e.g., Claude
+// weekly quota exhausted), non-Claude Antigravity safety fallbacks are appended
+// (deduplicated) so admin reviews remain operational.
+func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID int64, cfg periodicreview.Config, now time.Time) []periodicreview.ModelChoice {
+	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels)+len(periodicQuotaSafetyPrimary))
+	seen := map[string]bool{}
+	add := func(m periodicreview.ModelChoice) {
+		lbl := m.Label()
+		if seen[lbl] {
+			return
+		}
+		seen[lbl] = true
+		chain = append(chain, m)
+	}
+	add(cfg.Model)
+	for _, fb := range cfg.FallbackModels {
+		add(fb)
+	}
+	anyBlocked := false
+	for _, m := range chain {
+		if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, m, now) {
+			anyBlocked = true
+			break
+		}
+	}
+	if anyBlocked {
+		for _, sf := range periodicQuotaSafetyPrimary {
+			add(sf)
+		}
+	}
+	return chain
+}
+
+// periodicVerifyChain builds the ordered runner model chain for coverage
+// verification. When the configured verify_model is quota-blocked (e.g.,
+// default claude/haiku under Claude quota exhaustion), non-Claude Antigravity
+// fallbacks are appended before falling back to the LLM gateway.
+func (s *Service) periodicVerifyChain(ctx context.Context, ownerID, projectID int64, cfg periodicreview.Config, now time.Time) []periodicreview.ModelChoice {
+	chain := []periodicreview.ModelChoice{cfg.VerifyModel}
+	seen := map[string]bool{cfg.VerifyModel.Label(): true}
+	if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, cfg.VerifyModel, now) {
+		for _, sf := range periodicQuotaSafetyVerify {
+			lbl := sf.Label()
+			if !seen[lbl] {
+				seen[lbl] = true
+				chain = append(chain, sf)
+			}
+		}
+	}
+	return chain
+}
+
+const maxPeriodicJobAttempts = 4
+
+// periodicRunTriedModels returns the set of cli/model labels already attempted
+// for a periodic review run's runner_jobs (preventing infinite retry loops even
+// if quota state or config changes mid-run) along with the total job count.
+func (s *Service) periodicRunTriedModels(ctx context.Context, source string, runID int64) (map[string]bool, int) {
+	tried := map[string]bool{}
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT input FROM runner_jobs
+		WHERE source = ? AND source_id = ?`,
+		source, runID,
+	)
+	if err != nil {
+		return tried, 0
+	}
+	defer func() { _ = rows.Close() }()
+	count := 0
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		count++
+		var aj AgentJob
+		if json.Unmarshal([]byte(raw), &aj) == nil {
+			lbl := periodicreview.ModelChoice{CLI: strings.ToLower(strings.TrimSpace(aj.CLI)), Model: strings.TrimSpace(aj.Model)}.Label()
+			tried[lbl] = true
+		}
+	}
+	return tried, count
+}
+
+// notePeriodicJobLimit records a runner job's plan/quota exhaustion into
+// auditSpent so subsequent fallback and verification steps skip the exhausted
+// CLI/model. Transient HTTP 429 / "rate limit" messages are excluded so a
+// brief burst never poisons instance-wide audits or babysitters (WP-2514).
+func (s *Service) notePeriodicJobLimit(ctx context.Context, ownerID int64, job *stepJob, fallbackLabel string) {
+	if job == nil || ownerID <= 0 || job.State != "failed" {
+		return
+	}
+	if !PlanLimitText(job.Error) || strings.Contains(strings.ToLower(job.Error), "rate limit") {
+		return
+	}
+	cli, model := s.periodicStepJobCLIModel(ctx, job.ID, fallbackLabel)
+	if cli == "" {
+		return
+	}
+	pool := quotaPoolForCLI(cli, model)
+	until, _ := s.limitLiftsPool(ctx, ownerID, job.Error, pool)
+	s.auditSpent.noteUntil(s.now(), until, ownerID, cli, model)
+}
+
+func (s *Service) periodicStepJobCLIModel(ctx context.Context, jobID int64, fallbackLabel string) (cli, model string) {
+	if jobID > 0 {
+		var rawInput string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobID).Scan(&rawInput); err == nil {
+			var aj AgentJob
+			if json.Unmarshal([]byte(rawInput), &aj) == nil {
+				cli = strings.ToLower(strings.TrimSpace(aj.CLI))
+				model = strings.TrimSpace(aj.Model)
+			}
+		}
+	}
+	if cli == "" && fallbackLabel != "" {
+		if c, m, ok := strings.Cut(fallbackLabel, "/"); ok {
+			cli = strings.ToLower(strings.TrimSpace(c))
+			model = strings.TrimSpace(m)
+		}
+	}
+	return cli, model
+}
+
+func periodicChecksForRun(rec *periodicRunRecord, cfg periodicreview.Config) []periodicreview.CheckConfig {
+	if rec != nil && rec.TriggerKind == periodicreview.TriggerIncident {
+		return periodicreview.IncidentChecks(cfg)
+	}
+	return cfg.EnabledChecks(rec.Cadence)
+}
+
+func buildPeriodicPrompts(rec *periodicRunRecord, p *Project, cfg periodicreview.Config, snap periodicreview.Snapshot, delta periodicreview.Delta) (runnerPrompt, gatewayPrompt string) {
+	if rec != nil && rec.TriggerKind == periodicreview.TriggerIncident {
+		return periodicreview.BuildIncidentReviewPrompt(p.Key, p.Name, cfg, snap, delta),
+			periodicreview.BuildGatewayIncidentReviewPrompt(p.Key, p.Name, cfg, snap, delta)
+	}
+	return periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta),
+		periodicreview.BuildGatewayReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
+}
+
+func (s *Service) tryFallbackPeriodicVerify(
+	ctx context.Context,
+	rec *periodicRunRecord,
+	cfg periodicreview.Config,
+	ownerID int64,
+	enabledChecks []periodicreview.CheckConfig,
+	failedJob *stepJob,
+) bool {
+	if failedJob == nil {
+		return false
+	}
+	failedCLI, failedModel := s.periodicStepJobCLIModel(ctx, failedJob.ID, "")
+	failedLabel := ""
+	if failedCLI != "" || failedModel != "" {
+		failedLabel = periodicreview.ModelChoice{CLI: failedCLI, Model: failedModel}.Label()
+	}
+
+	tried, attempts := s.periodicRunTriedModels(ctx, periodicReviewVerifySrc, rec.ID)
+	if failedLabel != "" {
+		tried[failedLabel] = true
+	}
+
+	now := s.now()
+	chain := s.periodicVerifyChain(ctx, ownerID, rec.ProjectID, cfg, now)
+	// If verification already ran on a quota safety model (because VerifyModel
+	// was temporarily blocked) and that safety model failed, keep the safety
+	// candidates in the chain so we can advance to the next untried model
+	// without looping back to an already-tried model.
+	if len(tried) > 0 && attempts < maxPeriodicJobAttempts {
+		inChain := map[string]bool{}
+		for _, m := range chain {
+			inChain[m.Label()] = true
+		}
+		if failedLabel != "" && !inChain[failedLabel] {
+			for _, sf := range periodicQuotaSafetyVerify {
+				if !inChain[sf.Label()] {
+					chain = append(chain, sf)
+					inChain[sf.Label()] = true
+				}
+			}
+		}
+	}
+
+	rep := unmarshalReviewReport(rec.ReportJSON)
+	logTail := ""
+	if rec.RunnerJobID != nil {
+		if pj, err := s.stepJobByID(ctx, *rec.RunnerJobID); err == nil && pj != nil {
+			logTail = pj.Tail
+		}
+	}
+	vPrompt := periodicreview.BuildVerifyPrompt(rec.Cadence, enabledChecks, rec.ReportText, rep, logTail)
+	repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
+
+	if ownerID != 0 && repoURL != "" && attempts < maxPeriodicJobAttempts {
+		for _, vm := range chain {
+			if tried[vm.Label()] || s.periodicModelQuotaBlocked(ctx, ownerID, rec.ProjectID, vm, now) {
+				continue
+			}
+			verifyInBytes, err := marshalPeriodicAgentJob(vm, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead, false, rec.ServerWide)
+			if err != nil || !s.hasOnlineRunner(ctx, ownerID, JobReview, verifyInBytes) {
+				continue
+			}
+			vJob, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
+				Kind:      JobReview,
+				OwnerID:   ownerID,
+				ProjectID: rec.ProjectID,
+				Source:    periodicReviewVerifySrc,
+				SourceID:  rec.ID,
+				Timeout:   periodicReviewVerifyTime,
+				Input:     verifyInBytes,
+			})
+			if err != nil {
+				s.log.WarnContext(ctx, "enqueue fallback periodic review verifier job", "run", rec.ID, "model", vm.Label(), "err", err)
+				continue
+			}
+			var updated bool
+			if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+				res, err := t.ExecContext(ctx, `
+					UPDATE periodic_review_runs SET verify_job_id = ?
+					WHERE id = ? AND status = ?`,
+					vJob.ID, rec.ID, periodicreview.StatusVerifying,
+				)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					updated = true
+				}
+				return nil
+			}); werr != nil {
+				s.log.WarnContext(ctx, "update fallback periodic review verify job", "run", rec.ID, "err", werr)
+			}
+			if !updated {
+				s.cancelStepJob(ctx, vJob.ID, "periodic review already finalized or cancelled")
+				return true
+			}
+			s.log.InfoContext(ctx, "retrying failed periodic review verifier with fallback model", "run", rec.ID, "from", failedLabel, "to", vm.Label(), "job", vJob.ID)
+			return true
+		}
+	}
+
+	if s.LLM != nil {
+		loadPeriodicReviewSchemas()
+		var vRaw json.RawMessage
+		_, vErr := s.runAI(ctx, "verify_review",
+			"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
+			vPrompt, periodicVerifySchema, &vRaw)
+		if vErr != nil && ctx.Err() == nil {
+			_, vErr = s.runAI(ctx, "automation",
+				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
+				vPrompt, periodicVerifySchema, &vRaw)
+		}
+		if vErr == nil {
+			s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
+			return true
+		}
+		if ctx.Err() != nil {
+			// Server shutting down: leave status=verifying so the next startup retries cleanly.
+			return true
+		}
+		s.log.WarnContext(ctx, "gateway fallback periodic review verification failed", "run", rec.ID, "err", vErr)
+	}
+	return false
+}
