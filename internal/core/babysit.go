@@ -158,6 +158,7 @@ type BabysitRound struct {
 	// Ran is the model its job ran on when Waypoint raised it from Model, and
 	// EscalatedReason why (WP-2405); the ladder goes by Model.
 	Ran             string `json:"ran,omitempty"`
+	Fallback        bool   `json:"fallback,omitempty"` // non-assessor round that targeted Antigravity fallback (WP-2514)
 	EscalatedReason string `json:"escalated_reason,omitempty"`
 	Answer          string `json:"answer,omitempty"`   // how its agent ended, shortened
 	Diff            string `json:"diff,omitempty"`     // what it pushed, as the runner reported it (capped)
@@ -984,6 +985,9 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error, job.Input) {
 		return
 	}
+	if expiredInHold(job.State, job.Error) && s.uncountHeldRound(ctx, b, jobID) {
+		return
+	}
 	fault := roundFault(job)
 	if fault != "" && s.uncountFaultedRound(ctx, b, jobID, job.Error, fault) {
 		return
@@ -1009,9 +1013,27 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	}
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
-			// A round that counts ends its own CLI's limits in a row; it says
-			// nothing about another CLI's.
-			delete(b.limits, s.roundJobCLI(ctx, b.Rounds[i]))
+			// A round that counts ends its own CLI/pool's limits in a row; it
+			// says nothing about another CLI or independent Antigravity pool.
+			doneCLI := s.roundJobCLI(ctx, b.Rounds[i])
+			doneModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
+			if doneCLI == assessorCLI {
+				pool := quotaPoolForCLI(doneCLI, doneModel)
+				if pool == QuotaPoolAntigravity3P {
+					delete(b.limits, QuotaPoolAntigravity3P)
+				} else {
+					delete(b.limits, assessorCLI)
+					delete(b.limits, QuotaPoolAntigravityGemini)
+				}
+				if job.State == "done" {
+					s.auditSpent.clear(b.ownerID, assessorCLI, cmp(doneModel, assessorModel))
+				}
+			} else {
+				delete(b.limits, doneCLI)
+				if job.State == "done" && doneCLI == claudeCLI {
+					s.auditSpent.clearCLI(b.ownerID, claudeCLI)
+				}
+			}
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
 			if e, ok := escalationOf(job.Input); ok {
 				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
@@ -1523,7 +1545,7 @@ func checkOnlyRest(b *Babysit, pr *PullRequest, now time.Time) bool {
 	if b.State != BabysitResting || pr.HeadSHA == "" || !sameSHA(pr.HeadSHA, b.HeadSHA) {
 		return false
 	}
-	if strings.HasPrefix(b.Wait, depAgeWaitPrefix) {
+	if strings.HasPrefix(b.Wait, depAgeWaitPrefix) || isBabysitQuotaWait(b.Wait) {
 		return true
 	}
 	r := lastRound(b)
@@ -1677,6 +1699,20 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 						return
 					}
 				}
+				var qin struct {
+					CLI string `json:"cli"`
+				}
+				_ = json.Unmarshal(job.Input, &qin)
+				if qin.CLI == "" {
+					if idx := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == b.JobID }); idx >= 0 {
+						qin.CLI = roundRanCLI(b.Rounds[idx])
+					}
+				}
+				if qin.CLI == claudeCLI && s.claudeQuotaExhausted(ctx, b) {
+					if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: Claude quota is exhausted.", babysitRoundsWithdrawn) {
+						goto afterQueuedJob
+					}
+				}
 			}
 			s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, b.Round, b.JobID))
 			return
@@ -1687,6 +1723,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		}
 		b.JobID = 0
 	}
+afterQueuedJob:
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {
 		s.parkBabysit(ctx, b, pr, closingWhy(r), r.Question, r.Checks, r.Conflict, r.Comments, r.Findings)
 		return
@@ -2298,7 +2335,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 				if ok {
 					recoveringSession = true
 					recoveredFromRound = last.N
-					recoveredAssessor = roundNeededCLI(last) == assessorCLI
+					recoveredAssessor = roundNeededCLI(last) == assessorCLI && !last.Fallback && last.Ran == ""
 				} else {
 					s.setState(ctx, b, pr, BabysitNeedsPerson, s.strandedSessionWait(ctx, b, pr, last))
 					return
@@ -2378,18 +2415,22 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	// wait and the dispatch gate read b.ownerID (WP-2152).
 	plannedCLI := roundCLI(plan.rung)
 	s.maybeRecoverBabysitOwner(ctx, b, pr, plannedCLI)
-	wait := s.roundRunnerWait(ctx, b, pr, plannedCLI)
+	effectiveCLI, effectiveModel, fbWait, _ := s.resolveRoundFallback(ctx, b, pr, plan.rung)
+	wait := cmp(fbWait, s.roundRunnerWaitFor(ctx, b, pr, effectiveCLI, effectiveModel))
 	var jobID int64
 	var why string
 	var recoverable bool
 	var needCLI string
+	var quotaHold *claudeQuotaHold
 	if wait == "" {
 		d := s.dispatchRound(ctx, b, pr, &round, &plan, churn)
-		jobID, why, recoverable, needCLI = d.job, d.why, d.recoverable, d.cli
+		jobID, why, recoverable, needCLI, quotaHold = d.job, d.why, d.recoverable, d.cli, d.quotaHold
 		switch {
 		case d.park != "":
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
 			return
+		case d.quotaHold != nil:
+			wait = babysitQuotaWaitText(d.quotaHold, s.now())
 		case d.wait != "":
 			wait = d.wait
 		case d.transient:
@@ -2412,6 +2453,15 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	}
 	s.stepOutOfLine(ctx, pr, keepFront, leave)
 	if wait != "" {
+		if quotaHold != nil {
+			if b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
+				s.log.InfoContext(ctx, "babysit round held for Claude quota",
+					"repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "owner", b.ownerID,
+					"kind", quotaHold.Kind, "until", quotaHold.Until, "reason", quotaHold.Reason)
+			}
+			s.setState(ctx, b, pr, BabysitResting, wait)
+			return
+		}
 		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
 	}
@@ -2419,6 +2469,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		round.To, round.Job = "runner", jobID
 	} else {
 		round.To, round.Why, round.Recoverable, round.CLI = "session", why, recoverable, needCLI
+		if needCLI == assessorCLI && plan.rung != rungAssessor {
+			round.Fallback = true
+		}
 		if round.Ledger == nil {
 			if packet, err := s.workPacket(ctx, SystemActor(), pr, false); err == nil {
 				s.classifyLiveRound(ctx, b, pr, packet, &round)
@@ -2815,8 +2868,15 @@ const babysitRunnerGrace = 30 * time.Minute
 // over at once: that won't change by itself, and neither will a pull request
 // the dispatch gate refuses.
 func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest, cli string) string {
-	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b, cli)); wait != "" {
+	return s.roundRunnerWaitFor(ctx, b, pr, cli, "")
+}
+
+func (s *Service) roundRunnerWaitFor(ctx context.Context, b *Babysit, pr *PullRequest, cli, model string) string {
+	if wait := cmp(s.faultWait(ctx, b), s.limitWaitFor(ctx, b, cli, model)); wait != "" {
 		return wait
+	}
+	if cli == claudeCLI && restsOnQuota(b, pr) {
+		return ""
 	}
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" && !transient {
 		return ""
@@ -2826,6 +2886,11 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 		return runnerHasCLI(r, cli)
 	}
 	if err == nil && (!slices.ContainsFunc(runners, has) || slices.ContainsFunc(runners, cliReady(cli))) {
+		return ""
+	}
+	if cli == claudeCLI && s.babysitHeld(ctx, b, pr) != nil {
+		// dispatchRound reports the hold: it spends no runner grace and hands
+		// nothing over.
 		return ""
 	}
 	return s.runnerWaitFor(b, runners, cli)
@@ -2866,6 +2931,7 @@ type dispatched struct {
 	transient   bool
 	recoverable bool
 	park        string
+	quotaHold   *claudeQuotaHold
 }
 
 // dispatchRound queues a round's agent job on the owner's runner: Claude
@@ -2875,15 +2941,43 @@ type dispatched struct {
 // babysit's model like the first round (WP-2394).
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
-	cli := roundCLI(plan.rung)
+	fb := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
+	cli, fallbackModel, fbWait, claudeFallback := fb.cli, fb.model, fb.fallbackWait, fb.fellBack
+	if fbWait != "" {
+		return dispatched{why: fbWait, wait: fbWait, cli: cli}
+	}
+	// A hold already noted on this head goes first when still targeting Claude,
+	// so a sweep every minute doesn't read the forge for the gate (WP-2460).
+	if cli == claudeCLI && restsOnQuota(b, pr) {
+		if hold := s.babysitHeld(ctx, b, pr); hold != nil {
+			return dispatched{quotaHold: hold}
+		}
+	}
 	// The caller has already recovered the owner (babysitRoundBy); the gate
 	// reads the owner the job goes to.
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
 		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli}
 	}
-	runners, err := s.ownerRunners(ctx, b.ownerID)
-	if err != nil {
-		return dispatched{why: err.Error(), cli: cli}
+	// Before the runner check: a held round waits for the quota, not for a
+	// runner, and isn't handed over for want of one. A round the ledger raises
+	// to Antigravity was raised already (raiseWhileHeld).
+	if cli == claudeCLI {
+		if hold := s.babysitHeld(ctx, b, pr); hold != nil {
+			return dispatched{quotaHold: hold}
+		}
+	}
+	var runners []*Runner
+	var err error
+	switch {
+	case fb.runnersErr != nil:
+		return dispatched{why: fb.runnersErr.Error(), cli: cli}
+	case fb.hasRunners:
+		runners = fb.runners
+	default:
+		runners, err = s.ownerRunners(ctx, b.ownerID)
+		if err != nil {
+			return dispatched{why: err.Error(), cli: cli}
+		}
 	}
 	// noRunner is why no runner of the owner can take a round on cli, or "".
 	noRunner := func(cli string) string {
@@ -2933,16 +3027,32 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if plan.rung == rungPark {
 		return dispatched{park: plan.why}
 	}
+	if plan.rung != planned && plan.rung != rungAssessor {
+		fb2 := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
+		cli, fallbackModel, fbWait, claudeFallback = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fellBack
+		if fbWait != "" {
+			return dispatched{why: fbWait, wait: fbWait, cli: cli}
+		}
+		if fb2.runnersErr != nil {
+			return dispatched{why: fb2.runnersErr.Error(), cli: cli}
+		}
+		if fb2.hasRunners {
+			runners = fb2.runners
+		}
+		if why := noRunner(cli); why != "" {
+			return dispatched{why: why, recoverable: true, cli: cli}
+		}
+	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
 		return dispatched{why: err.Error(), cli: cli}
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
-	model, effort, timeout := b.Model, babysitEffort, babysitJobTimeout
-	if planningModel(model) {
-		model = babysitModel
+	baseModel := b.Model
+	if planningModel(baseModel) {
+		baseModel = babysitModel
 	}
-	round.Effort = effort
+	model, effort, timeout := baseModel, babysitEffort, babysitJobTimeout
 	if isDependencyUpdateBranch(pr.HeadRef) && !pr.Outside {
 		s.loadPRFiles(ctx, pr)
 	}
@@ -2952,16 +3062,19 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	switch plan.rung {
 	case rungAssessor:
 		cli, model, effort, timeout = assessorCLI, assessorModel, assessorEffort, assessorJobTimeout
-		round.Model, round.Assessor, round.Effort = assessorModel, true, assessorEffort
 		prompt = s.assessorPrompt(ctx, b, pr, round, packet, plan.why)
 		commit = fmt.Sprintf("Assess and fix what the babysitting rounds left (round %d)", n)
 	case rungStrong:
-		round.Strong, round.Model = true, model
 		prompt = babysitPrompt(pr, b, round, packet, plan.prev)
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
-	round.CLI = cli
+	complexWhy := complexRound(plan.rung, b.Model)
+	isFallback := claudeFallback && plan.rung != rungAssessor
+	if isFallback {
+		cli, model, effort = assessorCLI, fallbackModel, assessorEffort
+		complexWhy = ""
+	}
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
 	raw, _ := json.Marshal(in)
@@ -2973,12 +3086,25 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: "its project couldn't be read", cli: cli}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
-		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexRound(plan.rung, b.Model)})
+		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexWhy})
 	if err != nil {
 		if errors.Is(err, ErrNoRunner) {
 			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true, cli: cli}
 		}
 		return dispatched{why: err.Error(), cli: cli}
+	}
+	// Mutate round metadata only after EnqueueRunnerJob succeeds so a failed
+	// enqueue never hands a session round tagged with a model that never ran.
+	round.CLI, round.Effort = cli, effort
+	switch plan.rung {
+	case rungAssessor:
+		round.Model, round.Assessor = assessorModel, true
+	case rungStrong:
+		round.Strong, round.Model = true, baseModel
+	}
+	if isFallback {
+		round.Ran, round.Fallback = fallbackModel, true
+		s.log.InfoContext(ctx, "babysit round fell back to Antigravity: Claude quota exhausted", "repo", pr.Repo, "number", pr.Number, "round", round.N, "model", fallbackModel)
 	}
 	return dispatched{job: job.ID}
 }
@@ -3179,7 +3305,8 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
 		(isLiveSessionWait(b.Wait) && isLiveSessionWait(wait)) ||
-		(isRunnerWait(b.Wait) && isRunnerWait(wait))) {
+		(isRunnerWait(b.Wait) && isRunnerWait(wait)) ||
+		(isBabysitQuotaWait(b.Wait) && isBabysitQuotaWait(wait))) {
 		since = b.WaitSince
 	}
 	newDeferSHA, newDeferAt := b.liveDeferSHA, b.liveDeferAt
@@ -3219,10 +3346,22 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 	}
 }
 
-// endBabysit ends a babysit in a final state.
+// endBabysit ends a babysit in a final state. A round no runner has taken is
+// cancelled with it: left queued (by a Claude quota hold, WP-2460), it would
+// run once the hold clears, on a pull request nobody babysits any more.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
 	return s.write(ctx, SystemActor(), func(t *tx) error {
 		now := s.nowMS()
+		var queued int64
+		err := t.QueryRowContext(ctx, `SELECT j.id FROM babysits b JOIN runner_jobs j ON j.id = b.job_id WHERE b.id = ? AND j.state = 'queued'`, b.ID).Scan(&queued)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if queued != 0 {
+			if err := t.finishRunnerJob(ctx, queued, "cancelled", nil, nil, "The babysit ended: "+reason+"."); err != nil {
+				return err
+			}
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = '', end_reason = ?, job_id = NULL, updated_at = ?, wait_at = ?, ended_at = coalesce(ended_at, ?) WHERE id = ?`,
 			state, reason, now, now, now, b.ID); err != nil {
 			return err
@@ -3406,6 +3545,9 @@ func (s *Service) roundWait(ctx context.Context, round int, jobID int64) string 
 	j, err := scanJob(s.db.R.QueryRowContext(ctx, `SELECT `+jobCols+` FROM runner_jobs j LEFT JOIN users cu ON cu.id = j.created_by WHERE j.id = ?`, jobID))
 	if err != nil || j.State != "queued" {
 		return running
+	}
+	if qw := s.roundQuotaWait(ctx, round, j); qw != "" {
+		return qw
 	}
 	text := fmt.Sprintf("round %d%s%s UTC", round, queuedRoundWait, j.CreatedAt.UTC().Format("15:04"))
 	return queuedRoundWaitText(text, s.aheadOf(ctx, j), jobID)
