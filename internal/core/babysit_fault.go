@@ -31,7 +31,7 @@ const (
 
 // faultTexts are what the runner said before it set a fault in its result
 // (runners that haven't upgraded), and what Waypoint says for a job it ended.
-var faultTexts = []string{"can't get the repository:", "isn't signed in on this machine", "isn't installed on this machine", "while preparing the checkout.", "No runner took this job within a day."}
+var faultTexts = []string{"can't get the repository:", "isn't signed in on this machine", "isn't installed on this machine", "while preparing the checkout.", jobUntakenError}
 
 // roundFaultLost is the fault of a job the runner lost or that was stopped: its
 // agent may have run, and a round that itself kills the runner would go
@@ -60,6 +60,28 @@ func roundFault(job *RunnerJob) string {
 		return roundFaultLost
 	}
 	return ""
+}
+
+// uncountHeldRound drops the round of job jobID, which expired while Claude
+// quota held it back, from the babysit. Nothing failed, so it is no fault and
+// sets no wait: the next round rests for quota (dispatchRound) if it still
+// holds. It reports false when the babysit has no such round.
+func (s *Service) uncountHeldRound(ctx context.Context, b *Babysit, jobID int64) bool {
+	i := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == jobID })
+	if i < 0 {
+		return false
+	}
+	r := takeBackRound(b, i)
+	b.JobID = 0
+	rounds, _ := json.Marshal(b.Rounds)
+	st, _ := json.Marshal(b.streaks)
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, updated_at = ? WHERE id = ?`,
+		b.Round, b.RoundSHA, string(rounds), string(st), s.nowMS(), b.ID); err != nil {
+		s.log.WarnContext(ctx, "record a babysit round", "babysit", b.ID, "err", err)
+		return true
+	}
+	s.log.InfoContext(ctx, "babysit round expired under a Claude quota hold; not counted", "babysit", b.ID, "round", r.N, "job", jobID)
+	return true
 }
 
 // roundFaultBackoff is the wait after the nth fault in a row.

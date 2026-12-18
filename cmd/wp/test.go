@@ -509,6 +509,9 @@ func cmdTestGo(c *cli, args []string) error {
 	if len(rest) > 0 && !dashed {
 		return c.usage("unexpected %q: go test's own flags go after --, as wp test go -- -vet=off", rest[0])
 	}
+	if pkg := unexpectedGoTestPkg(rest); pkg != "" {
+		return c.usage("unexpected package %q after --: wp test go selects packages from the diff and takes go test flags only (use wp testsum -- go test %s … to run specific packages)", pkg, pkg)
+	}
 	root, err := localGit("rev-parse", "--show-toplevel")
 	if err != nil || root == "" {
 		return errors.New("wp test go runs inside a git repository: cd into one")
@@ -521,9 +524,12 @@ func cmdTestGo(c *cli, args []string) error {
 		return err
 	}
 	sel := selectGoTests(root, changed, readHeavyTests(root, byFile))
+	explicitRun := hasRunFlag(rest)
 	cmds := sel.commands(rest)
-	if l := sel.noTestsLine(); l != "" {
-		c.println(l)
+	if !explicitRun {
+		if l := sel.noTestsLine(); l != "" {
+			c.println(l)
+		}
 	}
 	if len(cmds) == 0 {
 		if !*printOnly {
@@ -564,11 +570,16 @@ func cmdTestGo(c *cli, args []string) error {
 		return fmt.Errorf("no test results found in the go test output")
 	}
 	_, _ = fmt.Fprint(c.out, res.renderSaving(raw))
-	rec.compileOnly = sel.compileOnly()
+	compileOnly := sel.compileOnly() && !explicitRun
+	rec.compileOnly = compileOnly
 	rec.finish(res, code)
-	if sel.compileOnly() && code == 0 && res.outcome() != runFail {
-		noteNoTest("the Go packages were only compiled and no test ran")
-		c.println("wp test go: only compiled, no test ran; not recorded as a pass.")
+	if code == 0 && res.outcome() != runFail {
+		if compileOnly {
+			noteNoTest("the Go packages were only compiled and no test ran")
+			c.println("wp test go: only compiled, no test ran; not recorded as a pass.")
+		} else if res.outcome() == runEmpty {
+			noteNoTest("no Go test matched the -run filter")
+		}
 	}
 	if code != 0 || res.outcome() == runFail {
 		c.withheld(dropped)
