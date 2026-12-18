@@ -31,6 +31,26 @@ function freePort() {
   });
 }
 
+const liveChildren = new Set();
+function killAllChildren() {
+  for (const child of liveChildren) {
+    if (child.exitCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+process.on("exit", killAllChildren);
+for (const sig of ["SIGTERM", "SIGINT"]) {
+  process.on(sig, () => {
+    killAllChildren();
+    process.exit(sig === "SIGTERM" ? 143 : 130);
+  });
+}
+
 // Start a real Waypoint server backed by a consistent copy of the seeded DB,
 // configured with the given WAYPOINT_BASE_URL and WAYPOINT_CHAT_URL.
 async function startWaypoint({ chatURL, baseHost }) {
@@ -50,6 +70,7 @@ async function startWaypoint({ chatURL, baseHost }) {
         });
       });
     }
+    if (child) liveChildren.delete(child);
     fs.rmSync(dir, { recursive: true, force: true });
   };
 
@@ -77,6 +98,8 @@ async function startWaypoint({ chatURL, baseHost }) {
         },
         stdio: ["ignore", log, log],
       });
+      liveChildren.add(child);
+      child.once("exit", () => liveChildren.delete(child));
     } finally {
       fs.closeSync(log);
     }

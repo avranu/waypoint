@@ -105,7 +105,7 @@ var (
 	// who handed it over (how: --assigned for autopilot, --started for a
 	// task session), the task, how to finish it and where to start.
 	runWpNext = func(ctx context.Context, dir string, env []string, key, how string) (string, error) {
-		exe, err := os.Executable()
+		exe, err := selfToRun()
 		if err != nil {
 			return "", err
 		}
@@ -147,7 +147,7 @@ func (p *runnerProc) execAutopilot(ctx context.Context, run *jobRun, in autopilo
 		say("held: %s", d)
 		return outcome{State: "done", Result: autopilotResult{Outcome: "held", Reason: reason, Detail: d}}
 	}
-	dir, err := resolveDir(in.Dir, p.allowedDirs())
+	dir, err := p.resolveDir(in.Dir)
 	if err != nil {
 		return failed("%v", err)
 	}

@@ -6,10 +6,11 @@ package strength
 
 import (
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // Efforts are the reasoning levels, weakest first.
@@ -71,12 +72,12 @@ type Model struct {
 }
 
 var (
-	after       = regexp.MustCompile(`^[\s._-]*v?(\d{1,2})(?:[\s._-](\d{1,2}))?(?:[^\d]|$)`)
-	before      = regexp.MustCompile(`(\d+)[._-](\d{1,2})[\s._-]*$`)
-	dated       = regexp.MustCompile(`[\s._-]\d{8}$`)
-	lone        = regexp.MustCompile(`(?:^|[^\d])(\d{1,2})[\s._-]*$`)
-	bracketSuff = regexp.MustCompile(`\[[^\]]*\]$`)
-	effortSuff  = regexp.MustCompile(`(?:[\s._:-]+)(minimal|low|medium|high|xhigh|max)(?:[\s._-]+fast)?$`)
+	after       = lazyre.New(`^[\s._-]*v?(\d{1,2})(?:[\s._-](\d{1,2}))?(?:[^\d]|$)`)
+	before      = lazyre.New(`(\d+)[._-](\d{1,2})[\s._-]*$`)
+	dated       = lazyre.New(`[\s._-]\d{8}$`)
+	lone        = lazyre.New(`(?:^|[^\d])(\d{1,2})[\s._-]*$`)
+	bracketSuff = lazyre.New(`\[[^\]]*\]$`)
+	effortSuff  = lazyre.New(`(?:[\s._:-]+)(minimal|low|medium|high|xhigh|max)(?:[\s._-]+fast)?$`)
 )
 
 // SplitEffort strips trailing context-window brackets and reasoning-effort

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -615,6 +614,9 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 // keeps the pause and the guard the server answers with; false when the
 // server doesn't take pulses (the caller pulls the pause instead).
 func (c *cli) pulse() bool {
+	if os.Getenv(runnerUnreportedEnv) != "" {
+		return false
+	}
 	trips, putBack := c.takeGuardTrips()
 	startedAt := bundleNow()
 	sessions := c.guardSessions(time.Now())
@@ -650,15 +652,11 @@ func (c *cli) pulse() bool {
 
 // spawnGuardPulse reports a stop at once, detached: the hook returns first.
 func spawnGuardPulse() {
-	exe, err := os.Executable()
+	exe, err := selfExe()
 	if err != nil {
 		return
 	}
-	cmd := exec.Command(exe, "hook", "claude-pause", "--now") // #nosec G204 -- our own binary
-	cmd.SysProcAttr = detachedProc()
-	if cmd.Start() == nil {
-		_ = cmd.Process.Release()
-	}
+	backgroundStart(exe, "hook", "claude-pause", "--now")
 }
 
 // startPromptSumEnv carries the PromptSum of an unattended background

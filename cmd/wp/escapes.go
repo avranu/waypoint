@@ -223,7 +223,7 @@ func (p *runnerProc) traceFixes(ctx context.Context) {
 		}
 		if err == nil && len(due) > 0 {
 			var sent int
-			sent, err = traceDue(ctx, p.c, due, p.opts.Name, func(d escapeDue) (string, error) { return resolveDir(d.Dir, p.allowedDirs()) })
+			sent, err = traceDue(ctx, p.c, due, p.opts.Name, func(d escapeDue) (string, error) { return p.resolveDir(d.Dir) })
 			if sent > 0 {
 				p.logf("traced %d fixes for the escape ledger", sent)
 			}
@@ -399,7 +399,7 @@ func (p *runnerProc) proveFixes(ctx context.Context) {
 		if err == nil && len(due) > 0 {
 			var sent int
 			var failed []int64
-			sent, failed, err = proveDue(ctx, p.c, due, p.opts.Name, func(d escapeDue) (string, error) { return resolveDir(d.Dir, p.allowedDirs()) }, func(string, ...any) {})
+			sent, failed, err = proveDue(ctx, p.c, due, p.opts.Name, func(d escapeDue) (string, error) { return p.resolveDir(d.Dir) }, func(string, ...any) {})
 			for _, pr := range failed {
 				held[pr] = time.Now().Add(proveHold)
 			}

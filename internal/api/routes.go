@@ -90,6 +90,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.kitRoutes(mux)
 	s.agentSetupRoutes(mux)
 	s.autopilotRoutes(mux)
+	s.periodicReviewRoutes(mux)
 
 	mux.HandleFunc("GET /api/v1/agent", a(s.agentIndex))
 	mux.HandleFunc("GET /api/v1/agent/help/{topic}", a(s.agentHelpTopic))

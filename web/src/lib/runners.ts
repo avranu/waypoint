@@ -263,6 +263,8 @@ export function useAllowRunnerDir() {
       qc.invalidateQueries({ queryKey: ['request'] })
       qc.invalidateQueries({ queryKey: ['requests'] })
       qc.invalidateQueries({ queryKey: ['waiting'] })
+      qc.invalidateQueries({ queryKey: ['sessions'] })
+      qc.invalidateQueries({ queryKey: ['session'] })
     },
   })
 }

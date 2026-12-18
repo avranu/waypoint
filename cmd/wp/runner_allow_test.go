@@ -107,6 +107,37 @@ func TestRunnerAllowStateReconciliationAndSafety(t *testing.T) {
 		!strings.Contains(err.Error(), "temporary runner job worktree") || strings.Contains(err.Error(), "wp runner allow") {
 		t.Fatalf("resolveDir job worktree error = %v", err)
 	}
+	// Custom runner CacheDir overrides WAYPOINT_RUNNER_CACHE when detecting job worktrees (c10590).
+	customCache := t.TempDir()
+	customJobDir := filepath.Join(customCache, "work", "job99-custom")
+	if err := os.MkdirAll(customJobDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	procCustom := &runnerProc{opts: runnerOpts{CacheDir: customCache}, allowed: []string{dirA}}
+	if _, err := procCustom.resolveDir(customJobDir); err == nil ||
+		!strings.Contains(err.Error(), "temporary runner job worktree") || strings.Contains(err.Error(), "wp runner allow") {
+		t.Fatalf("procCustom.resolveDir custom CacheDir job worktree error = %v", err)
+	}
+
+	// Foreground CLI roots + AllowAdded exceeding maxRunnerAllowedDirs is capped at 50 (c10596).
+	baseRoot := t.TempDir()
+	var cliRoots, addedRoots []string
+	for i := range 30 {
+		d1 := filepath.Join(baseRoot, "cli", string(rune('a'+i/26))+string(rune('a'+i%26)))
+		d2 := filepath.Join(baseRoot, "add", string(rune('a'+i/26))+string(rune('a'+i%26)))
+		if err := os.MkdirAll(d1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(d2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cliRoots = append(cliRoots, d1)
+		addedRoots = append(addedRoots, d2)
+	}
+	capped := effectiveAllowedFromState(cliRoots, "box", &runnerInstalled{AllowAdded: addedRoots}, nil)
+	if len(capped) != maxRunnerAllowedDirs {
+		t.Fatalf("effectiveAllowedFromState len = %d, want capped at %d", len(capped), maxRunnerAllowedDirs)
+	}
 
 	// 7. replacePlistAllow preserves EnvironmentVariables and updates --allow in-place (#10582).
 	plist := "<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict>\n" +
@@ -263,6 +294,29 @@ func TestRunnerProcRunAllowOpsEnforcesHostInvariants(t *testing.T) {
 	done, _ = p.takeAllowDone()
 	if len(done) != 2 || !slices.Contains(p.allowedDirs(), dirD) || !slices.Contains(p.allowedDirs(), dirE) {
 		t.Fatalf("concurrent runAllowOps failed: done=%+v allowed=%v", done, p.allowedDirs())
+	}
+
+	// 6. State persistence failure rolls back p.allowed, re-announces prior list, and reports error (c10589).
+	badCfgDir := t.TempDir()
+	// Make state.json a directory so updateState fails to write it.
+	if err := os.Mkdir(filepath.Join(badCfgDir, "state.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var badLog bytes.Buffer
+	pBad := &runnerProc{
+		c:       &cli{dir: badCfgDir, out: &badLog, err: &badLog, cfg: Config{Server: srv.URL, Token: "tok"}},
+		opts:    runnerOpts{Name: "runner-bad-state", MaxJobs: 1, CacheDir: cacheDir},
+		allowed: []string{dirA},
+		clis:    []runnerCLI{},
+		freed:   make(chan struct{}, 1),
+		host:    "runner-bad-state",
+		id:      1,
+	}
+	dirF := t.TempDir()
+	pBad.runAllowOps(context.Background(), []core.RunnerAllowOp{{ID: 16, Dir: dirF}})
+	done, _ = pBad.takeAllowDone()
+	if len(done) != 1 || !strings.Contains(done[0].Error, "saving allowed directory failed") || slices.Contains(pBad.allowedDirs(), dirF) {
+		t.Fatalf("persist failure should roll back and report error: done=%+v allowed=%v", done, pBad.allowedDirs())
 	}
 }
 

@@ -99,14 +99,22 @@ func effectiveAllowedFromState(cliAllow []string, name string, st *runnerInstall
 	if st.Name != "" && name != "" && !strings.EqualFold(st.Name, name) {
 		return slices.Clone(cliAllow)
 	}
+	var out []string
 	if st.AllowManaged {
-		return parseAllowedLenient(st.Allow, logf)
-	}
-	if len(st.AllowAdded) > 0 || len(st.AllowRemoved) > 0 {
+		out = parseAllowedLenient(st.Allow, logf)
+	} else if len(st.AllowAdded) > 0 || len(st.AllowRemoved) > 0 {
 		merged := mergeAllowedDirs(cliAllow, st.AllowAdded, st.AllowRemoved)
-		return parseAllowedLenient(merged, logf)
+		out = parseAllowedLenient(merged, logf)
+	} else {
+		out = slices.Clone(cliAllow)
 	}
-	return slices.Clone(cliAllow)
+	if len(out) > maxRunnerAllowedDirs {
+		if logf != nil {
+			logf("Effective allowed directories (%d) exceed the maximum of %d; keeping the first %d (remove extras with wp runner disallow)", len(out), maxRunnerAllowedDirs, maxRunnerAllowedDirs)
+		}
+		out = out[:maxRunnerAllowedDirs]
+	}
+	return out
 }
 
 // cmdRunnerAllow adds one or more directories to this machine's runner allow
@@ -606,7 +614,12 @@ func (p *runnerProc) runAllowOps(ctx context.Context, ops []core.RunnerAllowOp) 
 		}
 		if p.c != nil && p.c.dir != "" {
 			if _, _, _, err := applyRunnerAllowState(p.c, resolved, nil); err != nil {
-				p.logf("Persist allowed dir %s: %v", resolved[0], err)
+				p.setAllowedDirs(cur)
+				_ = p.announceAllowed(ctx)
+				res.Error = fmt.Sprintf("saving allowed directory failed: %v", err)
+				p.logf("Refused live allow %s: %s", op.Dir, res.Error)
+				results = append(results, res)
+				continue
 			}
 		}
 		p.logf("Allowed %s (now %d allowed %s)", resolved[0], len(merged), pluralWord(len(merged), "directory", "directories"))

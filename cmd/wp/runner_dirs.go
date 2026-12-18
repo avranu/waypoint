@@ -60,6 +60,14 @@ func inside(path, dir string) bool {
 // directory, and (once symlinks are resolved) inside an allowed one. It
 // returns the resolved path to run in.
 func resolveDir(dir string, allowed []string) (string, error) {
+	return resolveDirInCache(dir, allowed, "")
+}
+
+func (p *runnerProc) resolveDir(dir string) (string, error) {
+	return resolveDirInCache(dir, p.allowedDirs(), p.cacheDir())
+}
+
+func resolveDirInCache(dir string, allowed []string, cacheDir string) (string, error) {
 	dir = filepath.FromSlash(dir)
 	if !filepath.IsAbs(dir) {
 		return "", errors.New("the directory must be an absolute path")
@@ -70,7 +78,7 @@ func resolveDir(dir string, allowed []string) (string, error) {
 		}
 	}
 	if len(allowed) == 0 {
-		if isRunnerWorkPath(filepath.Clean(dir), "") {
+		if isRunnerWorkPath(filepath.Clean(dir), cacheDir) {
 			return "", fmt.Errorf("%s is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
 		}
 		return "", fmt.Errorf("this runner allows no directories; run: %s", core.RunnerAllowCommand(dir))
@@ -87,7 +95,7 @@ func resolveDir(dir string, allowed []string) (string, error) {
 			return real, nil
 		}
 	}
-	if isRunnerWorkPath(real, "") {
+	if isRunnerWorkPath(real, cacheDir) {
 		return "", fmt.Errorf("%s is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
 	}
 	return "", fmt.Errorf("%s is outside the directories this runner allows (currently allows %s); run: %s", dir, strings.Join(allowed, ", "), core.RunnerAllowCommand(dir))

@@ -117,7 +117,7 @@ func (p *runnerProc) reapInterruptedStarts(ctx context.Context) {
 // the machine, "autopilot_t3" needs the t3 CLI, so autopilot picks a runner
 // that can start the requested session kind.
 func runnerFeatureList() []string {
-	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain, core.FeatureEscalatedModel, core.FeatureLiveAllow}
+	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain, core.FeatureEscalatedModel, core.FeatureUnreported, core.FeatureLiveAllow}
 	if _, err := exec.LookPath("tmux"); err == nil {
 		out = append(out, "autopilot_start", core.FeatureTmuxMessage)
 	}
@@ -140,7 +140,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 		say("held: %s", d)
 		return outcome{State: "done", Result: autopilotResult{Outcome: "held", Reason: reason, Detail: d}}
 	}
-	dir, err := resolveDir(in.Dir, p.allowedDirs())
+	dir, err := p.resolveDir(in.Dir)
 	if err != nil {
 		return failed("%v", err)
 	}

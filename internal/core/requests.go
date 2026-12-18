@@ -2084,7 +2084,9 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 					var machine string
 					if r.sessionID.Valid {
 						var cwd string
-						_ = t.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&machine, &cwd)
+						if err := t.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&machine, &cwd); err != nil && !errors.Is(err, sql.ErrNoRows) {
+							return err
+						}
 						if !outside && dir == "" {
 							dir = cwd
 						}
