@@ -181,7 +181,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return nil, ierr
 		}
 		if ierr == nil {
-			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
+			if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
 				return nil, invalid("%s", msg)
 			}
 			if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
