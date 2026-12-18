@@ -122,32 +122,43 @@ func init() {
 		{
 			name: "start", args: "[FLAGS] GOAL...",
 			summary: "arm a progressive-disclosure verification loop for this session/checkout",
-			run:     cmdLoopStart,
+			examples: []string{
+				`wp loop start "Make step-through work on real ATS pages"`,
+				`wp loop start --task WP-123 --require-ship`,
+			},
+			run: cmdLoopStart,
 		},
 		{
 			name: "status", aliases: []string{"show"}, args: "",
-			summary: "show the active (or most recent) loop state for this checkout",
-			run:     cmdLoopStatus,
+			summary:  "show the active (or most recent) loop state for this checkout",
+			examples: []string{`wp loop status`},
+			run:      cmdLoopStatus,
 		},
 		{
 			name: "check", args: "[--cmd CMD]",
-			summary: "run the loop's deterministic check / .waypoint/verify probe and pin it to HEAD",
-			run:     cmdLoopCheck,
+			summary:  "run the loop's deterministic check / .waypoint/verify probe and pin it to HEAD",
+			examples: []string{`wp loop check`, `wp loop check --cmd "go test ./..."`},
+			run:      cmdLoopCheck,
 		},
 		{
 			name: "verify-prompt", aliases: []string{"prompt"}, args: "",
-			summary: "print the blind original-goal evaluation prompt for a fresh independent verifier",
-			run:     cmdLoopVerifyPrompt,
+			summary:  "print the blind original-goal evaluation prompt for a fresh independent verifier",
+			examples: []string{`wp loop verify-prompt`},
+			run:      cmdLoopVerifyPrompt,
 		},
 		{
 			name: "record", args: "--verdict pass|fail --summary TEXT --evidence TEXT [--verifier-model M] [--verifier-ref REF] [--gaps TEXT]",
 			summary: "record an independent verifier verdict pinned to current HEAD",
-			run:     cmdLoopRecord,
+			examples: []string{
+				`wp loop record --verdict pass --verifier-model claude-sonnet-5-5 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
+			},
+			run: cmdLoopRecord,
 		},
 		{
 			name: "stop", aliases: []string{"cancel", "clear"}, args: "",
-			summary: "stop and disarm the active loop (human-only for user-armed loops)",
-			run:     cmdLoopStop,
+			summary:  "stop and disarm the active loop (human-only for user-armed loops)",
+			examples: []string{`wp loop stop`},
+			run:      cmdLoopStop,
 		},
 	}
 	loopCmd.run = cmdLoopStatus
@@ -441,6 +452,14 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 		}
 		if sessionID != "" {
 			delete(s.Loops, loopCwdKey(dir))
+			for k, existing := range s.Loops {
+				if existing == nil || !strings.HasPrefix(k, "cwd:") {
+					continue
+				}
+				if (top != "" && existing.Top == top) || (dir != "" && existing.Cwd == dir) {
+					delete(s.Loops, k)
+				}
+			}
 		}
 		l := &sessionLoop{
 			ID:              fmt.Sprintf("loop-%d", now.UnixMilli()),
@@ -902,7 +921,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	}
 
 	var rep harness.Reply
-	_ = c.updateState(func(s *State) {
+	if err := c.updateState(func(s *State) {
 		k, l := findLoopKey(s, in.SessionID, in.Cwd, true)
 		if l == nil {
 			return
@@ -1084,7 +1103,12 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		// All required gates passed on current HEAD!
 		l.Status = "passed"
 		l.Phase = "done"
-	})
+	}); err != nil {
+		if c.err != nil {
+			fmt.Fprintf(c.err, "wp loop: failed to update loop state: %v\n", err)
+		}
+		return harness.Reply{}
+	}
 	return rep
 }
 
@@ -1147,12 +1171,12 @@ func commitMatches(live, head string) bool {
 
 func cmdLoopStart(c *cli, args []string) error {
 	fs := c.flags()
-	taskKey := fs.String("task", "", "Waypoint task key (captures task title + description as immutable goal)")
+	taskKey := fs.String("task", "", "Waypoint task `KEY` (captures task title + description as immutable goal)")
 	maxRounds := fs.Int("max-rounds", defaultLoopMaxRounds, "maximum fix/verify rounds before failing closed")
-	checkCmd := fs.String("check", "", "deterministic check or reality-probe command (auto-discovers .waypoint/verify if omitted)")
+	checkCmd := fs.String("check", "", "deterministic check or reality-probe `CMD` (auto-discovers .waypoint/verify if omitted)")
 	requireShip := fs.Bool("require-ship", false, "require wp ship on verified HEAD before exiting")
 	noShip := fs.Bool("no-ship", false, "do not require wp ship even with --task")
-	deployURL := fs.String("deploy-url", "", "health endpoint URL returning JSON commit/sha to verify live deployment")
+	deployURL := fs.String("deploy-url", "", "health endpoint `URL` returning JSON commit/sha to verify live deployment")
 	noVerifier := fs.Bool("no-verifier", false, "skip fresh-context independent verifier gate (deterministic gates only)")
 	rest, err := c.parse(fs, args)
 	if err != nil {
@@ -1237,8 +1261,8 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 		fmt.Fprintf(&b, "Task: %s\n", l.TaskKey)
 	}
 	goalPreview := strings.Join(strings.Fields(l.OriginalGoal), " ")
-	if len(goalPreview) > 160 {
-		goalPreview = goalPreview[:160] + "…"
+	if runes := []rune(goalPreview); len(runes) > 160 {
+		goalPreview = string(runes[:160]) + "…"
 	}
 	fmt.Fprintf(&b, "Goal: %s\n", goalPreview)
 	if head != "" {
@@ -1298,7 +1322,7 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 
 func cmdLoopCheck(c *cli, args []string) error {
 	fs := c.flags()
-	cmdFlag := fs.String("cmd", "", "override check command (human-only on user-armed loops)")
+	cmdFlag := fs.String("cmd", "", "override check `CMD` (human-only on user-armed loops)")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -1403,6 +1427,26 @@ func setEnvVar(env []string, key, val string) []string {
 	return append(env, prefix+val)
 }
 
+// markdownFence returns a backtick fence strictly longer than any backtick run
+// in s (at least 3 backticks), preventing embedded fences from closing early.
+func markdownFence(s string) string {
+	maxRun, cur := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	if maxRun < 3 {
+		return "```"
+	}
+	return strings.Repeat("`", maxRun+1)
+}
+
 func cmdLoopVerifyPrompt(c *cli, args []string) error {
 	fs := c.flags()
 	if _, err := c.parse(fs, args); err != nil {
@@ -1440,9 +1484,10 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 	b.WriteString("# Independent Verification Assignment (Read-Only, Fresh Context)\n\n")
 	b.WriteString("You are an **independent evaluator** with zero loyalty to the author and zero prior context from their session. ")
 	b.WriteString("Your job is to answer one question honestly: **if the person who wrote the Original Goal below tried this right now, would it work cleanly and meet their full expectations?**\n\n")
-	b.WriteString("## Verbatim Original Goal\n```\n")
+	fence := markdownFence(l.OriginalGoal)
+	b.WriteString("## Verbatim Original Goal\n" + fence + "\n")
 	b.WriteString(l.OriginalGoal)
-	b.WriteString("\n```\n\n")
+	b.WriteString("\n" + fence + "\n\n")
 	b.WriteString("## Target Checkout & State\n")
 	fmt.Fprintf(&b, "- Directory: `%s`\n", runDir)
 	if head != "" {
@@ -1499,13 +1544,13 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 
 func cmdLoopRecord(c *cli, args []string) error {
 	fs := c.flags()
-	verdict := fs.String("verdict", "", "pass or fail")
-	summary := fs.String("summary", "", "concise verdict summary")
-	evidence := fs.String("evidence", "", "concrete observed evidence (required for pass)")
-	verifierModel := fs.String("verifier-model", "", "model that performed independent verification")
-	verifierRef := fs.String("verifier-ref", "", "child thread/subagent ID of the independent verifier")
-	gaps := fs.String("gaps", "", "remaining gaps (for fail)")
-	shaFlag := fs.String("sha", "", "expected HEAD commit SHA")
+	verdict := fs.String("verdict", "", "pass or fail `VERDICT`")
+	summary := fs.String("summary", "", "concise verdict `TEXT`")
+	evidence := fs.String("evidence", "", "concrete observed evidence `TEXT` (required for pass)")
+	verifierModel := fs.String("verifier-model", "", "`MODEL` that performed independent verification")
+	verifierRef := fs.String("verifier-ref", "", "child thread/subagent `ID` of the independent verifier")
+	gaps := fs.String("gaps", "", "remaining gaps `TEXT` (for fail)")
+	shaFlag := fs.String("sha", "", "expected HEAD commit `SHA`")
 	selfVerify := fs.Bool("self-verify", false, "human-only escape hatch when no independent verifier is available")
 	if _, err := c.parse(fs, args); err != nil {
 		return err

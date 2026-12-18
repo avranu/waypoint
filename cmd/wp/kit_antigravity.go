@@ -338,7 +338,10 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 						// Only remove directories that still carry our ownership marker;
 						// if the user replaced it with a hand-authored skill, leave it alone.
 						if _, err := os.Stat(filepath.Join(dst, antigravitySkillMarker)); err == nil {
-							_ = os.RemoveAll(dst)
+							if err := os.RemoveAll(dst); err != nil {
+								errs = append(errs, fmt.Errorf("remove obsolete antigravity skill %s: %w", name, err))
+								continue
+							}
 						}
 						delete(st.AntigravityKitSkills, name)
 					}
@@ -412,10 +415,27 @@ func copySkillDir(srcDir, dstDir, plugin, commit string) error {
 	if err := os.WriteFile(filepath.Join(tmp, antigravitySkillMarker), []byte(marker), 0o600); err != nil {
 		return err
 	}
-	_ = os.RemoveAll(dstDir)
+	var backup string
+	if _, err := os.Lstat(dstDir); err == nil {
+		bDir, bErr := os.MkdirTemp(parent, ".wp-skill-bak-*")
+		if bErr != nil {
+			return bErr
+		}
+		_ = os.Remove(bDir)
+		if err := os.Rename(dstDir, bDir); err != nil {
+			return err
+		}
+		backup = bDir
+	}
 	if err := os.Rename(tmp, dstDir); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, dstDir)
+		}
 		return err
 	}
 	cleanup = false
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
 	return nil
 }

@@ -509,10 +509,20 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 			return nil
 		}
 		updated = true
-		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
-			state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
-			WHERE issue_id = ? AND state = ? AND stage_index > ?`, StateSkipped, now, now, st.IssueID, StatePending, st.StageIndex); err != nil {
-			return err
+		if st.DecisionID != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+				state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+				WHERE issue_id = ? AND decision_id = ? AND state = ? AND stage_index > ?`,
+				StateSkipped, now, now, st.IssueID, *st.DecisionID, StatePending, st.StageIndex); err != nil {
+				return err
+			}
+		} else {
+			if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+				state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+				WHERE issue_id = ? AND decision_id IS NULL AND state = ? AND stage_index > ?`,
+				StateSkipped, now, now, st.IssueID, StatePending, st.StageIndex); err != nil {
+				return err
+			}
 		}
 		if st.DecisionID != nil && *st.DecisionID > 0 {
 			if err := updateDecisionOutcomeTx(ctx, t, *st.DecisionID, OutcomeFailed, addRounds, addFindings, now); err != nil {

@@ -53,7 +53,12 @@ func init() {
 }
 
 // previewIdle is how long a preview runs after its last use.
-var previewIdle = 2 * time.Hour
+var (
+	previewIdle             = 2 * time.Hour
+	previewStopGrace        = 10 * time.Second
+	previewStopPolls        = 75
+	previewStopPollInterval = 200 * time.Millisecond
+)
 
 // previewState is a preview's state.json, in its directory under wp's cache.
 type previewState struct {
@@ -377,7 +382,7 @@ func previewPort(want int) int {
 
 // startPreviewKeeper starts wp preview serve DIR on its own, outliving this wp.
 func startPreviewKeeper(dir string) (int, error) {
-	self, err := os.Executable()
+	self, err := selfExe()
 	if err != nil {
 		return 0, err
 	}
@@ -388,8 +393,7 @@ func startPreviewKeeper(dir string) (int, error) {
 	defer func() { _ = logf.Close() }()
 	cmd := exec.Command(self, "preview", "serve", dir) // #nosec G204 G702 -- wp itself
 	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.SysProcAttr = detachedProc()
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(cmd); err != nil {
 		return 0, err
 	}
 	pid := cmd.Process.Pid
@@ -419,6 +423,10 @@ func waitHealthy(base string, within time.Duration) error {
 // stopPreviewServer ends the keeper (which ends the server) and waits for
 // the server to go; the database stays. A pid is signalled only while it
 // is still the preview's own process, so one since reused is left alone.
+// What hasn't ended by then is KILLed: the server with its process group,
+// which only a working keeper would have swept, and then the keeper. The
+// server goes first, as its group is only known to be the preview's while the
+// server itself runs, and on Linux it dies with its keeper.
 func stopPreviewServer(dir string, st *previewState) {
 	if st.PID > 0 && previewProc(st.PID, dir, st) {
 		if p, err := os.FindProcess(st.PID); err == nil {
@@ -426,15 +434,18 @@ func stopPreviewServer(dir string, st *previewState) {
 				_ = p.Kill()
 			}
 		}
-		for i := 0; i < 75 && (previewProc(st.PID, dir, st) || st.listening()); i++ {
-			time.Sleep(200 * time.Millisecond)
+		for i := 0; i < previewStopPolls && (previewProc(st.PID, dir, st) || st.listening()); i++ {
+			time.Sleep(previewStopPollInterval)
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "server.pid")); err == nil { // #nosec G304 -- our own pid file
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 && previewProc(pid, dir, st) {
-			if p, err := os.FindProcess(pid); err == nil {
-				_ = p.Kill()
-			}
+			killPidGroup(pid)
+		}
+	}
+	if st.PID > 0 && previewProc(st.PID, dir, st) {
+		if p, err := os.FindProcess(st.PID); err == nil {
+			_ = p.Kill()
 		}
 	}
 	st.PID = 0
@@ -662,12 +673,26 @@ func cmdPreviewServe(c *cli, args []string) error {
 	srv := exec.Command(filepath.Join(dir, "waypoint"), "serve") // #nosec G204 G702 -- the binary wp preview built
 	srv.Env = env
 	srv.Stdout, srv.Stderr = c.out, c.err
-	if err := srv.Start(); err != nil {
+	// Put the server in its own process group, and on Linux set Pdeathsig (held
+	// via slotLockOSThread for the child's lifetime) so an abrupt SIGKILL to
+	// this keeper on Linux never orphans `waypoint serve` (WP-2413; non-Linux
+	// parent-death monitoring is tracked in WP-2427).
+	setSlotProcGroup(srv, true)
+	started := make(chan error, 1)
+	exited := make(chan error, 1)
+	go func() {
+		defer slotLockOSThread(true)()
+		if err := srv.Start(); err != nil {
+			started <- err
+			return
+		}
+		started <- nil
+		exited <- srv.Wait()
+	}()
+	if err := <-started; err != nil {
 		return err
 	}
 	_ = os.WriteFile(filepath.Join(dir, "server.pid"), []byte(strconv.Itoa(srv.Process.Pid)), 0o600)
-	exited := make(chan error, 1)
-	go func() { exited <- srv.Wait() }()
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	lapsed := false
@@ -675,6 +700,8 @@ func cmdPreviewServe(c *cli, args []string) error {
 	for !lapsed {
 		select {
 		case err := <-exited:
+			// What the server left running in its group goes with it.
+			killGroup(srv)
 			_ = os.Remove(filepath.Join(dir, "server.pid"))
 			return err
 		case <-ctx.Done():
@@ -722,17 +749,22 @@ func (st *previewState) topOr(def string) string {
 	return st.Top
 }
 
-// stopServer asks the server to stop and kills it if it hasn't in 10s.
+// stopServer asks the server's process group to stop (SIGTERM), KILLs the
+// group if the server hasn't exited within previewStopGrace, and once the
+// server is reaped KILLs whatever is left in its group: a member that ignored
+// SIGTERM outlives a server that exits at once.
 func stopServer(srv *exec.Cmd, exited <-chan error) {
-	if srv.Process.Signal(syscall.SIGTERM) != nil {
+	if signalGroup(srv, syscall.SIGTERM) != nil {
 		_ = srv.Process.Kill()
 	}
 	select {
 	case err := <-exited:
-		_ = err
-	case <-time.After(10 * time.Second):
+		_ = err // the server was told to stop; how it ended doesn't matter
+	case <-time.After(previewStopGrace):
+		_ = signalGroup(srv, syscall.SIGKILL)
 		_ = srv.Process.Kill()
 		err := <-exited
 		_ = err
 	}
+	killGroup(srv)
 }

@@ -460,7 +460,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	defer stop(nil)
 	cmd := procCommand(runCtx, path, drv.args...)
 	cmd.Dir = work
-	drvEnv := make(map[string]string, len(drv.env)+1)
+	drvEnv := map[string]string{}
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
 	if in.EscalatedFrom != "" {
@@ -468,6 +468,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	}
 	if in.ReadOnly {
 		drvEnv[runnerReadJobEnv] = "1"
+	}
+	if in.Unreported {
+		drvEnv[runnerUnreportedEnv] = "1"
 	}
 	cmd.Env = append(jobEnv(os.Environ(), drvEnv, drv.keepKeys), p.jobTokenEnv(run, in)...)
 	cmd.Env = append(cmd.Env, clock.env()...)
@@ -1615,7 +1618,7 @@ func (p *runnerProc) followUpRange(ctx context.Context, bare string, env []strin
 	return merged, ""
 }
 
-var gitOIDRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+var gitOIDRE = lazyre.New(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 // followUp is the section of an audit's prompt that replaces the whole
 // change's when the range since the earlier audited commit can be made: its
