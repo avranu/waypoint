@@ -415,18 +415,18 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 		_ = rows.Close()
 	}
 
-	branchWinStart, branchWinEnd, err := s.prBranchLifecycleWindow(ctx, prID, forgeID, repo, headRef, prCreatedAt, mergedAt)
+	branchWin, err := s.prBranchLifecycleWindow(ctx, prID, forgeID, repo, headRef, prCreatedAt, mergedAt)
 	if err != nil {
 		return out, err
 	}
-	issueWinStart, issueWinEnd, err := s.prIssueLifecycleWindow(ctx, prID, linkedIssues, prCreatedAt, mergedAt)
+	issueWin, err := s.prIssueLifecycleWindow(ctx, prID, linkedIssues, prCreatedAt, mergedAt)
 	if err != nil {
 		return out, err
 	}
 
 	// Collect associated work_log review rounds via paths (a), (b), (c), (d).
 	roundMap := map[int64]*coverageRoundRow{}
-	addRoundRows := func(rows *sql.Rows, filterLinked bool, checkHeadsPR bool) error {
+	addRoundRows := func(rows *sql.Rows, filterLinked bool, checkHeadsPR bool, checkBranchWin bool) error {
 		defer rows.Close()
 		for rows.Next() {
 			var r coverageRoundRow
@@ -445,6 +445,12 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 			if checkHeadsPR && headsExcludesPR(r.heads, repo, number) {
 				continue
 			}
+			if checkBranchWin && r.beforePR.PRID != prID {
+				shaMatch := headSHA != "" && roundSelfMatchesSHA(&r, repo, number, headSHA)
+				if !shaMatch && !branchWin.contains(r.createdAt) {
+					continue
+				}
+			}
 			if filterLinked {
 				if r.beforePR.PRID != 0 && r.beforePR.PRID != prID {
 					continue
@@ -460,8 +466,14 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 						continue
 					}
 					shaMatch := headSHA != "" && roundSelfMatchesSHA(&r, repo, number, headSHA)
-					if !shaMatch && (r.createdAt < issueWinStart || r.createdAt > issueWinEnd) {
-						continue
+					if !shaMatch {
+						if r.beforePR.Branch != "" {
+							if !branchWin.contains(r.createdAt) {
+								continue
+							}
+						} else if !issueWin.contains(r.createdAt) {
+							continue
+						}
 					}
 				}
 			}
@@ -490,7 +502,7 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 		if err != nil {
 			return out, err
 		}
-		if err := addRoundRows(rows, false, false); err != nil {
+		if err := addRoundRows(rows, false, false, false); err != nil {
 			return out, err
 		}
 	}
@@ -504,7 +516,7 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 		if err != nil {
 			return out, err
 		}
-		if err := addRoundRows(rows, true, true); err != nil {
+		if err := addRoundRows(rows, true, true, false); err != nil {
 			return out, err
 		}
 	}
@@ -518,7 +530,7 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 		if err != nil {
 			return out, err
 		}
-		if err := addRoundRows(rows, false, false); err != nil {
+		if err := addRoundRows(rows, false, false, false); err != nil {
 			return out, err
 		}
 	}
@@ -530,15 +542,15 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 		if err != nil {
 			return out, err
 		}
-		if err := addRoundRows(rows, false, false); err != nil {
+		if err := addRoundRows(rows, false, false, false); err != nil {
 			return out, err
 		}
 	}
 
 	// (d) taskless rounds matching before_pr.repo (case-insensitive) and before_pr.branch = headRef
 	// within this PR's clamped lifecycle window, excluding rounds explicitly bound to a different PR.
-	if headRef != "" && repo != "" && branchWinStart <= branchWinEnd {
-		args := append(kernel.Int64Args(allowedPIDs), prID, prID, repo, headRef, branchWinStart, branchWinEnd)
+	if headRef != "" && repo != "" && !branchWin.empty() {
+		args := append(kernel.Int64Args(allowedPIDs), prID, prID, repo, headRef, branchWin.start, branchWin.end)
 		// #nosec G202 -- only placeholder count and constant SQL
 		rows, err := s.db.R.QueryContext(ctx, roundSelectCols+`
 			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.before_pr != '' AND json_valid(w.before_pr)
@@ -551,7 +563,7 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 		if err != nil {
 			return out, err
 		}
-		if err := addRoundRows(rows, false, true); err != nil {
+		if err := addRoundRows(rows, false, true, true); err != nil {
 			return out, err
 		}
 	}
@@ -572,7 +584,7 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 
 	// Load associated audits for each round.
 	for _, r := range rounds {
-		audits, err := s.roundCoverageAudits(ctx, r.id, r.auditID)
+		audits, err := s.roundCoverageAudits(ctx, r.id, r.auditID, prID)
 		if err != nil {
 			return out, err
 		}
@@ -580,7 +592,7 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 	}
 
 	// Determine PR stakes tier.
-	tier, err := s.resolvePRStakesTier(ctx, allowedPIDs, linkedIssues, prID, repo, number, headRef, headSHA, issueWinStart, issueWinEnd, branchWinStart, branchWinEnd, rounds)
+	tier, err := s.resolvePRStakesTier(ctx, allowedPIDs, linkedIssues, prID, repo, number, headRef, headSHA, issueWin, branchWin, rounds)
 	if err != nil {
 		return out, err
 	}
@@ -772,86 +784,139 @@ func (s *Service) evaluatePRCoverage(ctx context.Context, allowedPIDs []int64, p
 	return out, nil
 }
 
-func (s *Service) prBranchLifecycleWindow(ctx context.Context, prID, forgeID int64, repo, headRef string, prCreatedAt, mergedAt int64) (int64, int64, error) {
-	winStart := prCreatedAt - branchMatchLeadMS
-	winEnd := mergedAt + branchMatchLagMS
-	if repo == "" || headRef == "" {
-		return winStart, winEnd, nil
-	}
-	var prevEnd int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(coalesce(merged_at, closed_at, updated_at)), 0)
-		FROM pull_requests
-		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ?
-		  AND id != ?
-		  AND state IN ('merged', 'closed')
-		  AND coalesce(merged_at, closed_at, updated_at) <= ?`,
-		forgeID, repo, headRef, prID, prCreatedAt).Scan(&prevEnd); err != nil {
-		return 0, 0, err
-	}
-	if prevEnd > 0 && prevEnd+1 > winStart {
-		winStart = prevEnd + 1
-	}
-	var nextOpen int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(min(coalesce(opened_at, created_at)), 0)
-		FROM pull_requests
-		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ?
-		  AND id != ?
-		  AND coalesce(opened_at, created_at) > ?`,
-		forgeID, repo, headRef, prID, mergedAt).Scan(&nextOpen); err != nil {
-		return 0, 0, err
-	}
-	if nextOpen > 0 && nextOpen-1 < winEnd {
-		winEnd = nextOpen - 1
-	}
-	return winStart, winEnd, nil
+type timeRange struct {
+	start int64
+	end   int64
 }
 
-func (s *Service) prIssueLifecycleWindow(ctx context.Context, prID int64, linkedIssues []int64, prCreatedAt, mergedAt int64) (int64, int64, error) {
-	winStart := prCreatedAt - branchMatchLeadMS
-	winEnd := mergedAt + branchMatchLagMS
+// prLifecycleWindow is the exclusive timestamp set during which unbound review
+// rounds or triage rows may be attributed to a pull request without bleeding
+// across sequential, overlapping, open, or nested sibling PRs.
+type prLifecycleWindow struct {
+	start    int64
+	end      int64
+	excluded []timeRange
+}
+
+func newPRLifecycleWindow(prCreatedAt, mergedAt int64) prLifecycleWindow {
+	return prLifecycleWindow{
+		start: prCreatedAt - branchMatchLeadMS,
+		end:   mergedAt + branchMatchLagMS,
+	}
+}
+
+func (w prLifecycleWindow) empty() bool {
+	return w.start > w.end
+}
+
+func (w prLifecycleWindow) contains(ts int64) bool {
+	if ts < w.start || ts > w.end {
+		return false
+	}
+	for _, ex := range w.excluded {
+		if ts >= ex.start && ts <= ex.end {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *prLifecycleWindow) clampSibling(prCreatedAt, mergedAt, otherOpen, otherEnd int64, otherClosed bool) {
+	if otherClosed && otherEnd < otherOpen {
+		otherEnd = otherOpen
+	}
+	switch {
+	case otherClosed && otherEnd <= prCreatedAt:
+		// Sibling finished before this PR opened.
+		if otherEnd+1 > w.start {
+			w.start = otherEnd + 1
+		}
+	case otherOpen > mergedAt:
+		// Sibling opened after this PR merged.
+		if otherOpen-1 < w.end {
+			w.end = otherOpen - 1
+		}
+	case otherOpen <= prCreatedAt:
+		// Sibling opened at or before this PR and overlaps it (merged after
+		// prCreatedAt, or still open). Nothing up through the sibling's end can
+		// be attributed exclusively to this PR.
+		if !otherClosed || otherEnd >= mergedAt {
+			w.start = w.end + 1
+		} else if otherEnd+1 > w.start {
+			w.start = otherEnd + 1
+		}
+	default:
+		// Sibling opened strictly after prCreatedAt and at or before mergedAt.
+		if !otherClosed || otherEnd >= mergedAt {
+			if otherOpen-1 < w.end {
+				w.end = otherOpen - 1
+			}
+		} else {
+			w.excluded = append(w.excluded, timeRange{start: otherOpen, end: otherEnd})
+		}
+	}
+}
+
+func (s *Service) prBranchLifecycleWindow(ctx context.Context, prID, forgeID int64, repo, headRef string, prCreatedAt, mergedAt int64) (prLifecycleWindow, error) {
+	w := newPRLifecycleWindow(prCreatedAt, mergedAt)
+	if repo == "" || headRef == "" {
+		return w, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(opened_at, created_at), coalesce(merged_at, closed_at, updated_at), state
+		FROM pull_requests
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ?
+		  AND id != ?`,
+		forgeID, repo, headRef, prID)
+	if err != nil {
+		return prLifecycleWindow{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var otherOpen, otherEnd int64
+		var state string
+		if err := rows.Scan(&otherOpen, &otherEnd, &state); err != nil {
+			return prLifecycleWindow{}, err
+		}
+		w.clampSibling(prCreatedAt, mergedAt, otherOpen, otherEnd, state == "merged" || state == "closed")
+	}
+	return w, rows.Err()
+}
+
+func (s *Service) prIssueLifecycleWindow(ctx context.Context, prID int64, linkedIssues []int64, prCreatedAt, mergedAt int64) (prLifecycleWindow, error) {
+	w := newPRLifecycleWindow(prCreatedAt, mergedAt)
 	if len(linkedIssues) == 0 {
-		return winStart, winEnd, nil
+		return w, nil
 	}
 	ph := kernel.Placeholders(len(linkedIssues))
-	prevArgs := append(kernel.Int64Args(linkedIssues), prID, prCreatedAt)
-	var prevEnd int64
+	args := append(kernel.Int64Args(linkedIssues), prID)
 	// #nosec G202 -- only placeholder count and constant SQL
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(coalesce(p.merged_at, p.closed_at, p.updated_at)), 0)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.id, coalesce(p.opened_at, p.created_at), coalesce(p.merged_at, p.closed_at, p.updated_at), p.state
 		FROM external_links el
 		JOIN pull_requests p ON (el.url != '' AND el.url = p.url) OR (el.repo != '' AND el.repo = p.repo COLLATE NOCASE AND el.number = p.number)
 		WHERE el.kind = 'pull' AND el.issue_id IN (`+ph+`)
-		  AND p.id != ?
-		  AND p.state IN ('merged', 'closed')
-		  AND coalesce(p.merged_at, p.closed_at, p.updated_at) <= ?`, prevArgs...).Scan(&prevEnd); err != nil {
-		return 0, 0, err
+		  AND p.id != ?`, args...)
+	if err != nil {
+		return prLifecycleWindow{}, err
 	}
-	if prevEnd > 0 && prevEnd+1 > winStart {
-		winStart = prevEnd + 1
+	defer rows.Close()
+	for rows.Next() {
+		var otherID, otherOpen, otherEnd int64
+		var state string
+		if err := rows.Scan(&otherID, &otherOpen, &otherEnd, &state); err != nil {
+			return prLifecycleWindow{}, err
+		}
+		w.clampSibling(prCreatedAt, mergedAt, otherOpen, otherEnd, state == "merged" || state == "closed")
 	}
-	nextArgs := append(kernel.Int64Args(linkedIssues), prID, mergedAt)
-	var nextOpen int64
-	// #nosec G202 -- only placeholder count and constant SQL
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(min(coalesce(p.opened_at, p.created_at)), 0)
-		FROM external_links el
-		JOIN pull_requests p ON (el.url != '' AND el.url = p.url) OR (el.repo != '' AND el.repo = p.repo COLLATE NOCASE AND el.number = p.number)
-		WHERE el.kind = 'pull' AND el.issue_id IN (`+ph+`)
-		  AND p.id != ?
-		  AND coalesce(p.opened_at, p.created_at) > ?`, nextArgs...).Scan(&nextOpen); err != nil {
-		return 0, 0, err
-	}
-	if nextOpen > 0 && nextOpen-1 < winEnd {
-		winEnd = nextOpen - 1
-	}
-	return winStart, winEnd, nil
+	return w, rows.Err()
 }
 
-func (s *Service) roundCoverageAudits(ctx context.Context, roundID, primaryAuditID int64) ([]coverageAuditRow, error) {
+func (s *Service) roundCoverageAudits(ctx context.Context, roundID, primaryAuditID, prID int64) ([]coverageAuditRow, error) {
 	kMain := "review-round:" + kernel.Itoa64(roundID)
 	kOther := kMain + ":other"
 	kSonnet := kMain + ":sonnet"
 	kOwn := kMain + ":own"
 	kFamily := kMain + ":family:%"
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, status, purpose, ref, to_sha, weakest, model, attempts, request_key, instructions
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(pr_id, 0), status, purpose, ref, to_sha, weakest, model, attempts, request_key, instructions
 		FROM code_audits
 		WHERE id = ? OR request_key IN (?, ?, ?, ?) OR request_key LIKE ?
 		ORDER BY id DESC`, primaryAuditID, kMain, kOther, kSonnet, kOwn, kFamily)
@@ -862,8 +927,12 @@ func (s *Service) roundCoverageAudits(ctx context.Context, roundID, primaryAudit
 	var out []coverageAuditRow
 	for rows.Next() {
 		var a coverageAuditRow
-		if err := rows.Scan(&a.id, &a.status, &a.purpose, &a.ref, &a.toSHA, &a.weakest, &a.model, &a.attempts, &a.requestKey, &a.instructions); err != nil {
+		var audPRID int64
+		if err := rows.Scan(&a.id, &audPRID, &a.status, &a.purpose, &a.ref, &a.toSHA, &a.weakest, &a.model, &a.attempts, &a.requestKey, &a.instructions); err != nil {
 			return nil, err
+		}
+		if audPRID != 0 && audPRID != prID {
+			continue
 		}
 		out = append(out, a)
 	}
@@ -872,7 +941,7 @@ func (s *Service) roundCoverageAudits(ctx context.Context, roundID, primaryAudit
 
 func (s *Service) resolvePRStakesTier(ctx context.Context, allowedPIDs, linkedIssues []int64,
 	prID int64, repo string, number int, headRef, headSHA string,
-	issueWinStart, issueWinEnd, branchWinStart, branchWinEnd int64, rounds []*coverageRoundRow) (string, error) {
+	issueWin, branchWin prLifecycleWindow, rounds []*coverageRoundRow) (string, error) {
 	pickBest := func(cur, cand string) string {
 		if cand == "" || cand == StakesUnknown {
 			return cur
@@ -928,26 +997,26 @@ func (s *Service) resolvePRStakesTier(ctx context.Context, allowedPIDs, linkedIs
 	}
 
 	// 3. Fallback to review_triage rows by linked issue_id or (repo, head = headRef),
-	// bounded to this PR's lifecycle windows and excluding rows bound to other PRs.
+	// bounded to this PR's exclusive lifecycle windows and excluding rows bound to other PRs.
 	var conds []string
 	var args []any
 	args = append(args, kernel.Int64Args(allowedPIDs)...)
 	args = append(args, prID, prID)
-	if len(linkedIssues) > 0 && issueWinStart <= issueWinEnd {
+	if len(linkedIssues) > 0 && !issueWin.empty() {
 		conds = append(conds, `(t.issue_id IN (`+kernel.Placeholders(len(linkedIssues))+`)
 			AND t.created_at >= ? AND t.created_at <= ?
 			AND (? = '' OR t.repo = '' OR lower(t.repo) = lower(?))
 			AND (? = '' OR t.head = '' OR t.head = ?))`)
 		args = append(args, kernel.Int64Args(linkedIssues)...)
-		args = append(args, issueWinStart, issueWinEnd, repo, repo, headRef, headRef)
+		args = append(args, issueWin.start, issueWin.end, repo, repo, headRef, headRef)
 	}
-	if repo != "" && headRef != "" && branchWinStart <= branchWinEnd {
+	if repo != "" && headRef != "" && !branchWin.empty() {
 		conds = append(conds, "(lower(t.repo) = lower(?) AND t.head = ? AND t.created_at >= ? AND t.created_at <= ?)")
-		args = append(args, repo, headRef, branchWinStart, branchWinEnd)
+		args = append(args, repo, headRef, branchWin.start, branchWin.end)
 	}
 	if len(conds) > 0 {
 		// #nosec G202 -- only placeholder counts and constant SQL
-		rows, err := s.db.R.QueryContext(ctx, `SELECT t.features FROM review_triage t
+		rows, err := s.db.R.QueryContext(ctx, `SELECT t.features, coalesce(t.issue_id, 0), t.repo, t.head, t.created_at FROM review_triage t
 			LEFT JOIN work_log w ON w.id = t.round_id
 			LEFT JOIN code_audits wa ON wa.id = w.audit_id
 			WHERE t.project_id IN (`+kernel.Placeholders(len(allowedPIDs))+`)
@@ -961,10 +1030,22 @@ func (s *Service) resolvePRStakesTier(ctx context.Context, allowedPIDs, linkedIs
 			return StakesUnknown, err
 		}
 		for rows.Next() {
-			var raw string
-			if err := rows.Scan(&raw); err != nil {
+			var raw, tRepo, tHead string
+			var tIssueID, tCreatedAt int64
+			if err := rows.Scan(&raw, &tIssueID, &tRepo, &tHead, &tCreatedAt); err != nil {
 				_ = rows.Close()
 				return StakesUnknown, err
+			}
+			matched := false
+			if tHead != "" && headRef != "" && tHead == headRef &&
+				(repo == "" || strings.EqualFold(tRepo, repo) || (tRepo == "" && tIssueID != 0 && slices.Contains(linkedIssues, tIssueID))) {
+				matched = branchWin.contains(tCreatedAt)
+			} else if tHead == "" && tIssueID != 0 && slices.Contains(linkedIssues, tIssueID) &&
+				(repo == "" || tRepo == "" || strings.EqualFold(tRepo, repo)) {
+				matched = issueWin.contains(tCreatedAt)
+			}
+			if !matched {
+				continue
 			}
 			var f TriageFeatures
 			if raw != "" && json.Unmarshal([]byte(raw), &f) == nil {

@@ -661,4 +661,171 @@ func TestReviewCoverageReportEdgeCases(t *testing.T) {
 			t.Fatalf("RoundsInFlight = %d, want 2", rep.Summary.RoundsInFlight)
 		}
 	})
+
+	t.Run("5081.2 overlapping, still-open, and nested sibling PRs do not inherit unbound rounds or triage", func(t *testing.T) {
+		se, now := newEnv(t)
+		highFeatures, _ := json.Marshal(TriageFeatures{Files: 1, Added: 10, Sensitive: []string{"internal/core/auth.go"}})
+		elevFeatures, _ := json.Marshal(TriageFeatures{Files: 1, Added: 10, Sensitive: []string{"internal/core/merge.go"}})
+
+		linkPR := func(issueID int64, num int, state string, createdAt int64) {
+			t.Helper()
+			if _, err := se.s.db.W.ExecContext(se.ctx,
+				`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+				 VALUES (?, 'forgejo', 'pull', ?, 'acme/gated', ?, 'PR', ?, ?)`,
+				issueID, "http://127.0.0.1:1/acme/gated/pulls/"+itoa64(int64(num)), num, state, createdAt); err != nil {
+				t.Fatalf("insert external_links #%d: %v", num, err)
+			}
+		}
+
+		// Case A: Overlapping linked PRs (exact 5081.2 scenario).
+		// PR #30 opens t-6h, merges t-3h; PR #31 opens t-4h (before #30 merges), merges t-1h.
+		// Unbound round + triage at t-5h belongs only to #30; unbound round during overlap [t-4h, t-3h] belongs to neither.
+		issOverlap, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Overlapping linked PRs"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		insertMergedPR(t, se, 30, "feat-overlap-a", "sha_ov_a", now-6*hourMS, now-3*hourMS)
+		insertMergedPR(t, se, 31, "feat-overlap-b", "sha_ov_b", now-4*hourMS, now-1*hourMS)
+		linkPR(issOverlap.ID, 30, "merged", now-6*hourMS)
+		linkPR(issOverlap.ID, 31, "merged", now-4*hourMS)
+
+		resR30, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				issue_id, project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, 'docs only', '', ?, ?)`,
+			issOverlap.ID, se.p.ID, RoundSkipped, now-5*hourMS, now-5*hourMS+1000)
+		if err != nil {
+			t.Fatalf("insert round during PR #30: %v", err)
+		}
+		r30, _ := resR30.LastInsertId()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_stakes(round_id, rule, tier, why, bar, source, created_at)
+			VALUES (?, ?, ?, 'pr30 high', ?, 'rule', ?)`, r30, StakesRule, StakesHigh, trustedAuditBar, now-5*hourMS); err != nil {
+			t.Fatalf("insert stakes for PR #30: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_triage(
+				round_id, issue_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
+			VALUES (?, ?, ?, 'acme/gated', '', 'main', 'triage-v1', 0, 'review', 'auth path', 'v1', ?, ?)`,
+			r30, issOverlap.ID, se.p.ID, string(highFeatures), now-5*hourMS); err != nil {
+			t.Fatalf("insert unbound triage for PR #30: %v", err)
+		}
+		// Unbound round created during overlap [t-4h, t-3h] must not be attributed to either PR #30 or PR #31.
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				issue_id, project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, 'overlap skip', '', ?, ?)`,
+			issOverlap.ID, se.p.ID, RoundSkipped, now-3*hourMS-30*60*1000, now-3*hourMS-20*60*1000); err != nil {
+			t.Fatalf("insert overlap round: %v", err)
+		}
+
+		// Case B: Overlapping PRs on the same branch (prBranchLifecycleWindow).
+		insertMergedPR(t, se, 32, "feat-overlap-branch", "sha_ov_br_a", now-6*hourMS, now-3*hourMS)
+		insertMergedPR(t, se, 33, "feat-overlap-branch", "sha_ov_br_b", now-4*hourMS, now-1*hourMS)
+		bpOvBr, _ := json.Marshal(beforePR{Project: se.p.Key, Repo: "acme/gated", Branch: "feat-overlap-branch"})
+		resR32, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, 'review', ?, 'docs only', ?, ?, ?)`,
+			se.p.ID, RoundSkipped, string(bpOvBr), now-5*hourMS, now-5*hourMS+1000)
+		if err != nil {
+			t.Fatalf("insert taskless round for PR #32: %v", err)
+		}
+		r32, _ := resR32.LastInsertId()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_stakes(round_id, rule, tier, why, bar, source, created_at)
+			VALUES (?, ?, ?, 'pr32 high', ?, 'rule', ?)`, r32, StakesRule, StakesHigh, trustedAuditBar, now-5*hourMS); err != nil {
+			t.Fatalf("insert stakes for PR #32: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_triage(
+				round_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
+			VALUES (?, ?, 'acme/gated', 'feat-overlap-branch', 'main', 'triage-v1', 0, 'review', 'auth path', 'v1', ?, ?)`,
+			r32, se.p.ID, string(highFeatures), now-5*hourMS); err != nil {
+			t.Fatalf("insert triage for PR #32: %v", err)
+		}
+
+		// Case C: Still-open sibling PR A linked to the same issue while PR B opens and merges.
+		issOpenSib, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Still-open sibling PR"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO pull_requests(
+				forge_id, repo, number, title, url, head_ref, base_ref, head_sha, state, opened_at, created_at, updated_at)
+			VALUES (?, 'acme/gated', 34, 'Open PR #34', 'http://127.0.0.1:1/acme/gated/pulls/34', 'feat-open-34', 'main', 'sha_open_34', 'open', ?, ?, ?)`,
+			se.f.ID, now-6*hourMS, now-6*hourMS, now-1000); err != nil {
+			t.Fatalf("insert open PR #34: %v", err)
+		}
+		insertMergedPR(t, se, 35, "feat-merged-35", "sha_merged_35", now-4*hourMS, now-1*hourMS)
+		linkPR(issOpenSib.ID, 34, "open", now-6*hourMS)
+		linkPR(issOpenSib.ID, 35, "merged", now-4*hourMS)
+		resR34, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				issue_id, project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, 'docs only', '', ?, ?)`,
+			issOpenSib.ID, se.p.ID, RoundSkipped, now-5*hourMS, now-5*hourMS+1000)
+		if err != nil {
+			t.Fatalf("insert round during open PR #34: %v", err)
+		}
+		r34, _ := resR34.LastInsertId()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_stakes(round_id, rule, tier, why, bar, source, created_at)
+			VALUES (?, ?, ?, 'pr34 high', ?, 'rule', ?)`, r34, StakesRule, StakesHigh, trustedAuditBar, now-5*hourMS); err != nil {
+			t.Fatalf("insert stakes for PR #34: %v", err)
+		}
+
+		// Case D: Nested sibling PR #37 [t-4h, t-3h] inside PR #36 [t-6h, t-1h].
+		// Unbound round + triage at t-3.5h (during #37) must not bleed into #36 or #37.
+		issNested, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Nested sibling PRs"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		insertMergedPR(t, se, 36, "feat-outer-36", "sha_outer_36", now-6*hourMS, now-1*hourMS)
+		insertMergedPR(t, se, 37, "feat-inner-37", "sha_inner_37", now-4*hourMS, now-3*hourMS)
+		linkPR(issNested.ID, 36, "merged", now-6*hourMS)
+		linkPR(issNested.ID, 37, "merged", now-4*hourMS)
+		resRNest, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				issue_id, project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, 'nested skip', '', ?, ?)`,
+			issNested.ID, se.p.ID, RoundSkipped, now-3*hourMS-30*60*1000, now-3*hourMS-20*60*1000)
+		if err != nil {
+			t.Fatalf("insert nested round: %v", err)
+		}
+		rNest, _ := resRNest.LastInsertId()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_stakes(round_id, rule, tier, why, bar, source, created_at)
+			VALUES (?, ?, ?, 'nested high', ?, 'rule', ?)`, rNest, StakesRule, StakesHigh, trustedAuditBar, now-3*hourMS-30*60*1000); err != nil {
+			t.Fatalf("insert nested stakes: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_triage(
+				round_id, issue_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
+			VALUES (?, ?, ?, 'acme/gated', '', 'main', 'triage-v1', 0, 'review', 'nested triage', 'v1', ?, ?)`,
+			rNest, issNested.ID, se.p.ID, string(elevFeatures), now-3*hourMS-30*60*1000); err != nil {
+			t.Fatalf("insert nested triage: %v", err)
+		}
+
+		rep, err := se.s.GetReviewCoverageReport(se.ctx, se.admin, se.p.Key, 30, true)
+		if err != nil {
+			t.Fatalf("GetReviewCoverageReport: %v", err)
+		}
+
+		got30 := findPR(t, rep, 30)
+		if got30.StakesTier != StakesHigh || got30.Status != covStatusSkipped {
+			t.Errorf("PR #30 = (%q, %q), want (%q, %q)", got30.StakesTier, got30.Status, StakesHigh, covStatusSkipped)
+		}
+		got31 := findPR(t, rep, 31)
+		if got31.StakesTier != StakesUnknown || got31.Status != covStatusUnreviewed {
+			t.Errorf("PR #31 = (%q, %q), want (%q, %q) (must not inherit overlapping PR #30's unbound round/triage)", got31.StakesTier, got31.Status, StakesUnknown, covStatusUnreviewed)
+		}
+		got32 := findPR(t, rep, 32)
+		if got32.StakesTier != StakesHigh || got32.Status != covStatusSkipped {
+			t.Errorf("PR #32 = (%q, %q), want (%q, %q)", got32.StakesTier, got32.Status, StakesHigh, covStatusSkipped)
+		}
+		got33 := findPR(t, rep, 33)
+		if got33.StakesTier != StakesUnknown || got33.Status != covStatusUnreviewed {
+			t.Errorf("PR #33 = (%q, %q), want (%q, %q) (must not inherit overlapping branch PR #32's taskless round/triage)", got33.StakesTier, got33.Status, StakesUnknown, covStatusUnreviewed)
+		}
+		got35 := findPR(t, rep, 35)
+		if got35.StakesTier != StakesUnknown || got35.Status != covStatusUnreviewed {
+			t.Errorf("PR #35 = (%q, %q), want (%q, %q) (must not inherit still-open sibling PR #34's unbound round)", got35.StakesTier, got35.Status, StakesUnknown, covStatusUnreviewed)
+		}
+		got36 := findPR(t, rep, 36)
+		if got36.StakesTier != StakesUnknown || got36.Status != covStatusUnreviewed {
+			t.Errorf("PR #36 = (%q, %q), want (%q, %q) (must not inherit unbound round during nested sibling PR #37)", got36.StakesTier, got36.Status, StakesUnknown, covStatusUnreviewed)
+		}
+		got37 := findPR(t, rep, 37)
+		if got37.StakesTier != StakesUnknown || got37.Status != covStatusUnreviewed {
+			t.Errorf("PR #37 = (%q, %q), want (%q, %q) (nested PR #37 must not claim ambiguous overlap round)", got37.StakesTier, got37.Status, StakesUnknown, covStatusUnreviewed)
+		}
+	})
 }

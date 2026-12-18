@@ -585,37 +585,12 @@ func TestMergeOwnership(t *testing.T) {
 		}
 	})
 
-	t.Run("5043.1 Claude Code merges PRs it opened via pr.open or live session model without letting Haiku merge Opus/Fable", func(t *testing.T) {
+	t.Run("5043.1 and 5081.1 shared harness identity never lets Haiku merge Opus/Fable PRs across pr.Agent, pr.open, or claimed_by", func(t *testing.T) {
 		se := newShipEnv(t, "github")
 		se.noWaits()
 		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
-
-		// Case A: PR opened by anthropic/claude-code via Waypoint, then webhook sets pull_requests.agent to anthropic/claude-opus-5-5.
-		pr1 := openReadyPR(t, se, 32, "aaaa11110032", "anthropic/claude-opus-5-5")
 		now := se.s.nowMS()
-		if _, err := se.s.db.W.ExecContext(se.ctx,
-			`INSERT INTO audit_log(user_id, actor, agent, about_agent, action, category, project_id, target_type, target_id, target, detail, created_at)
-			 VALUES (?, 'robin', 'anthropic/claude-code', 'anthropic/claude-code', 'pr.open', 'control', ?, 'pr', ?, 'me/app#32', 'opened', ?)`,
-			se.admin.User.ID, se.p.ID, pr1.ID, now-1000); err != nil {
-			t.Fatalf("insert pr.open audit_log: %v", err)
-		}
 
-		claudeCode := &Actor{User: se.admin.User, Agent: "anthropic/claude-code"}
-		if !canMerge(t, se, claudeCode, pr1.ID) {
-			t.Fatalf("claude-code opener should have CanMerge=true after webhook overwrote pull_requests.agent to claude-opus-5-5")
-		}
-		haiku := agentActorFor(se.admin, "anthropic/claude-haiku-5-5")
-		if canMerge(t, se, haiku, pr1.ID) {
-			t.Fatalf("haiku must not have CanMerge=true on PR opened by claude-code / authored by opus")
-		}
-		res, err := se.s.MergePR(se.ctx, claudeCode, pr1.ID, MergeInput{})
-		if err != nil || !res.Merged {
-			t.Fatalf("claude-code MergePR on its pr.open PR = %+v, %v; want merged", res, err)
-		}
-
-		// Case B: Webhook-only PR with Co-Authored-By: Claude Opus 5.5 (no pr.open, no claim).
-		// Live Claude Code session running claude-opus-5-5 matches; live Claude Code session running claude-haiku-5-5 is denied.
-		pr2 := openReadyPR(t, se, 33, "aaaa11110033", "anthropic/claude-opus-5-5")
 		sOpus := insertSession(t, se, "sess-cc-opus", "anthropic/claude-code")
 		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, sOpus); err != nil {
 			t.Fatalf("set opus session model: %v", err)
@@ -624,22 +599,208 @@ func TestMergeOwnership(t *testing.T) {
 		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE agent_sessions SET model = 'claude-haiku-5-5' WHERE id = ?`, sHaiku); err != nil {
 			t.Fatalf("set haiku session model: %v", err)
 		}
-
-		ccHaiku := &Actor{User: se.admin.User, Agent: "anthropic/claude-code", Session: sHaiku}
-		if canMerge(t, se, ccHaiku, pr2.ID) {
-			t.Fatalf("claude-code session running haiku must not have CanMerge=true on opus PR")
-		}
-		if _, err := se.s.MergePR(se.ctx, ccHaiku, pr2.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("claude-code haiku session MergePR err = %v, want ErrForbidden", err)
-		}
-
 		ccOpus := &Actor{User: se.admin.User, Agent: "anthropic/claude-code", Session: sOpus}
+		ccHaiku := &Actor{User: se.admin.User, Agent: "anthropic/claude-code", Session: sHaiku}
+		ccNoSess := &Actor{User: se.admin.User, Agent: "anthropic/claude-code"}
+		haikuDirect := agentActorFor(se.admin, "anthropic/claude-haiku-5-5")
+
+		// Case A (5081.1 #2): PR opened via Waypoint (pr.open = anthropic/claude-code), then webhook rewrote
+		// pull_requests.agent to anthropic/claude-opus-5-5 (no live pr_claims).
+		// Haiku Claude Code session, sessionless claude-code, and direct Haiku must all be denied;
+		// live Opus Claude Code session matches pull_requests.agent and merges.
+		pr1 := openReadyPR(t, se, 32, "aaaa11110032", "anthropic/claude-opus-5-5")
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO audit_log(user_id, actor, agent, about_agent, action, category, project_id, target_type, target_id, target, detail, created_at)
+			 VALUES (?, 'robin', 'anthropic/claude-code', 'anthropic/claude-code', 'pr.open', 'control', ?, 'pr', ?, 'me/app#32', 'opened', ?)`,
+			se.admin.User.ID, se.p.ID, pr1.ID, now-1000); err != nil {
+			t.Fatalf("insert pr.open audit_log: %v", err)
+		}
+
+		for _, denied := range []struct {
+			name string
+			act  *Actor
+		}{
+			{"haiku claude-code session", ccHaiku},
+			{"sessionless claude-code", ccNoSess},
+			{"direct haiku", haikuDirect},
+		} {
+			if canMerge(t, se, denied.act, pr1.ID) {
+				t.Fatalf("%s must not have CanMerge=true on pr.open opus PR", denied.name)
+			}
+			if _, err := se.s.MergePR(se.ctx, denied.act, pr1.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s MergePR on pr.open opus PR err = %v, want ErrForbidden", denied.name, err)
+			}
+		}
+		if !canMerge(t, se, ccOpus, pr1.ID) {
+			t.Fatalf("opus claude-code session should have CanMerge=true on pr.open opus PR")
+		}
+		res1, err := se.s.MergePR(se.ctx, ccOpus, pr1.ID, MergeInput{})
+		if err != nil || !res1.Merged {
+			t.Fatalf("opus claude-code MergePR on pr.open opus PR = %+v, %v; want merged", res1, err)
+		}
+
+		// Case B (5081.1 #1): pull_requests.agent is still generic anthropic/claude-code (no live pr_claims).
+		// Haiku Claude Code session and sessionless claude-code must be denied;
+		// only a live pr_claims holder (e.g., the opening Opus session) may merge immediately.
+		pr2 := openReadyPR(t, se, 33, "aaaa11110033", "anthropic/claude-code")
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO audit_log(user_id, actor, agent, about_agent, action, category, project_id, target_type, target_id, target, detail, created_at)
+			 VALUES (?, 'robin', 'anthropic/claude-code', 'anthropic/claude-code', 'pr.open', 'control', ?, 'pr', ?, 'me/app#33', 'opened', ?)`,
+			se.admin.User.ID, se.p.ID, pr2.ID, now-1000); err != nil {
+			t.Fatalf("insert pr.open audit_log #33: %v", err)
+		}
+		for _, denied := range []struct {
+			name string
+			act  *Actor
+		}{
+			{"haiku claude-code session", ccHaiku},
+			{"sessionless claude-code", ccNoSess},
+			{"unclaimed opus claude-code session", ccOpus},
+		} {
+			if canMerge(t, se, denied.act, pr2.ID) {
+				t.Fatalf("%s must not have CanMerge=true on unclaimed generic claude-code PR", denied.name)
+			}
+			if _, err := se.s.MergePR(se.ctx, denied.act, pr2.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s MergePR on unclaimed generic claude-code PR err = %v, want ErrForbidden", denied.name, err)
+			}
+		}
+		claimPRForSession(t, se, pr2.ID, sOpus)
+		if canMerge(t, se, ccHaiku, pr2.ID) {
+			t.Fatalf("haiku must not have CanMerge=true while opus holds pr_claims")
+		}
 		if !canMerge(t, se, ccOpus, pr2.ID) {
-			t.Fatalf("claude-code session running opus should have CanMerge=true on opus PR")
+			t.Fatalf("opus holding live pr_claims on generic claude-code PR should have CanMerge=true")
 		}
 		res2, err := se.s.MergePR(se.ctx, ccOpus, pr2.ID, MergeInput{})
 		if err != nil || !res2.Merged {
-			t.Fatalf("claude-code opus session MergePR = %+v, %v; want merged", res2, err)
+			t.Fatalf("opus with live pr_claims MergePR = %+v, %v; want merged", res2, err)
+		}
+
+		// Case C (5081.1 #3): linked issue claimed_by anthropic/claude-code with NO open run.
+		// Haiku Claude Code session and sessionless claude-code must be denied for both
+		// pull_requests.agent = anthropic/claude-fable-5-2 and pull_requests.agent = anthropic/claude-code.
+		pr3 := openReadyPR(t, se, 35, "aaaa11110035", "anthropic/claude-fable-5-2")
+		iss3, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Harness-claimed task (fable PR)"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			 VALUES (?, 'github', 'pull', ?, ?, ?, ?, 'open', ?)`,
+			iss3.ID, pr3.URL, pr3.Repo, pr3.Number, pr3.Title, now); err != nil {
+			t.Fatalf("insert external_links #35: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE issues SET claimed_by = 'anthropic/claude-code', claimed_until = ? WHERE id = ?`,
+			now+ClaimLease.Milliseconds(), iss3.ID); err != nil {
+			t.Fatalf("claim issue #35: %v", err)
+		}
+		for _, denied := range []struct {
+			name string
+			act  *Actor
+		}{
+			{"haiku claude-code session", ccHaiku},
+			{"opus claude-code session on fable PR", ccOpus},
+			{"sessionless claude-code", ccNoSess},
+		} {
+			if canMerge(t, se, denied.act, pr3.ID) {
+				t.Fatalf("%s must not have CanMerge=true on claude-code claimed issue with fable PR", denied.name)
+			}
+			if _, err := se.s.MergePR(se.ctx, denied.act, pr3.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s MergePR on claude-code claimed issue with fable PR err = %v, want ErrForbidden", denied.name, err)
+			}
+		}
+		// Matching Fable Claude Code session is allowed when no contradicting run model exists;
+		// once an ended Sonnet run exists for that claim, Fable is denied too.
+		sFable := insertSession(t, se, "sess-cc-fable", "anthropic/claude-code")
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE agent_sessions SET model = 'claude-fable-5-2[1m]' WHERE id = ?`, sFable); err != nil {
+			t.Fatalf("set fable session model: %v", err)
+		}
+		ccFable := &Actor{User: se.admin.User, Agent: "anthropic/claude-code", Session: sFable}
+		if !canMerge(t, se, ccFable, pr3.ID) {
+			t.Fatalf("fable claude-code session should have CanMerge=true on fable PR with matching claude-code claim")
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO agent_runs(issue_id, agent, model, step, user_id, started_at, ended_at, outcome, session_id)
+			 VALUES (?, 'anthropic/claude-code', 'claude-sonnet-5-5', '', ?, ?, ?, 'done', NULL)`,
+			iss3.ID, se.admin.User.ID, now-3000, now-2000); err != nil {
+			t.Fatalf("insert ended sonnet run: %v", err)
+		}
+		if canMerge(t, se, ccFable, pr3.ID) {
+			t.Fatalf("fable claude-code session must not have CanMerge=true when latest claim run was sonnet")
+		}
+		if _, err := se.s.MergePR(se.ctx, ccFable, pr3.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("fable MergePR after ended sonnet claim run err = %v, want ErrForbidden", err)
+		}
+
+		// Case D (5081.1 #3 with generic pr.Agent): linked issue claimed_by anthropic/claude-code,
+		// pull_requests.agent = anthropic/claude-code, no open run -> Haiku denied, live-run session allowed.
+		pr4 := openReadyPR(t, se, 36, "aaaa11110036", "anthropic/claude-code")
+		iss4, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Harness-claimed task (generic PR)"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			 VALUES (?, 'github', 'pull', ?, ?, ?, ?, 'open', ?)`,
+			iss4.ID, pr4.URL, pr4.Repo, pr4.Number, pr4.Title, now); err != nil {
+			t.Fatalf("insert external_links #36: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`UPDATE issues SET claimed_by = 'anthropic/claude-code', claimed_until = ? WHERE id = ?`,
+			now+ClaimLease.Milliseconds(), iss4.ID); err != nil {
+			t.Fatalf("claim issue #36: %v", err)
+		}
+		if canMerge(t, se, ccHaiku, pr4.ID) {
+			t.Fatalf("haiku must not have CanMerge=true on generic claude-code PR with no open run")
+		}
+		if _, err := se.s.MergePR(se.ctx, ccHaiku, pr4.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("haiku MergePR on generic claude-code PR with no open run err = %v, want ErrForbidden", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, ended_at, outcome, session_id)
+			 VALUES (?, 'anthropic/claude-code', '', ?, ?, NULL, '', ?)`,
+			iss4.ID, se.admin.User.ID, now-1000, sOpus); err != nil {
+			t.Fatalf("insert live opus run: %v", err)
+		}
+		if !canMerge(t, se, ccOpus, pr4.ID) {
+			t.Fatalf("opus with live agent_runs on linked issue should have CanMerge=true")
+		}
+		res4, err := se.s.MergePR(se.ctx, ccOpus, pr4.ID, MergeInput{})
+		if err != nil || !res4.Merged {
+			t.Fatalf("opus with live agent_runs MergePR = %+v, %v; want merged", res4, err)
+		}
+
+		// Case E: Non-Claude shared harness (google/antigravity) gets the exact same protection.
+		pr5 := openReadyPR(t, se, 37, "aaaa11110037", "google/gemini-4-neon-high")
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO audit_log(user_id, actor, agent, about_agent, action, category, project_id, target_type, target_id, target, detail, created_at)
+			 VALUES (?, 'robin', 'google/antigravity', 'google/antigravity', 'pr.open', 'control', ?, 'pr', ?, 'me/app#37', 'opened', ?)`,
+			se.admin.User.ID, se.p.ID, pr5.ID, now-1000); err != nil {
+			t.Fatalf("insert pr.open audit_log #37: %v", err)
+		}
+		sFlash := insertSession(t, se, "sess-ag-flash", "google/antigravity")
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE agent_sessions SET model = 'gemini-4-flash' WHERE id = ?`, sFlash); err != nil {
+			t.Fatalf("set flash session model: %v", err)
+		}
+		sNeon := insertSession(t, se, "sess-ag-neon", "google/antigravity")
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE agent_sessions SET model = 'gemini-4-neon-high' WHERE id = ?`, sNeon); err != nil {
+			t.Fatalf("set neon session model: %v", err)
+		}
+		agFlash := &Actor{User: se.admin.User, Agent: "google/antigravity", Session: sFlash}
+		agNeon := &Actor{User: se.admin.User, Agent: "google/antigravity", Session: sNeon}
+		if canMerge(t, se, agFlash, pr5.ID) {
+			t.Fatalf("antigravity flash session must not have CanMerge=true on neon PR")
+		}
+		if _, err := se.s.MergePR(se.ctx, agFlash, pr5.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("antigravity flash MergePR err = %v, want ErrForbidden", err)
+		}
+		if !canMerge(t, se, agNeon, pr5.ID) {
+			t.Fatalf("antigravity neon session should have CanMerge=true on neon PR")
+		}
+		res5, err := se.s.MergePR(se.ctx, agNeon, pr5.ID, MergeInput{})
+		if err != nil || !res5.Merged {
+			t.Fatalf("antigravity neon MergePR = %+v, %v; want merged", res5, err)
 		}
 	})
 

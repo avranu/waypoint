@@ -146,14 +146,43 @@ func actorMatchesAgent(actor *Actor, holderAgent string) bool {
 	return true
 }
 
+// isSharedHarnessAgent reports whether agent is a multi-model coding harness
+// identity (such as "anthropic/claude-code") rather than a specific model
+// identity (such as "anthropic/claude-opus-5-5"). Multiple distinct models
+// (Opus, Fable, Sonnet, Haiku, etc.) share the same harness identity, so bare
+// harness-string equality cannot distinguish which model or session owns a PR
+// or task claim (WP-2519).
+func isSharedHarnessAgent(agent string) bool {
+	switch normalizeAgent(agent) {
+	case "anthropic/claudecode", "claudecode",
+		"google/antigravity", "antigravity",
+		"google/geminicli", "geminicli",
+		"opencode",
+		"openai/codex", "codex",
+		"cursor", "cursor/cursoragent", "cursoragent":
+		return true
+	default:
+		return false
+	}
+}
+
+// stripModelBracket removes a trailing context-window bracket such as "[1m]"
+// from a recorded session model name before exact comparison.
+func stripModelBracket(model string) string {
+	if i := strings.IndexByte(model, '['); i > 0 {
+		return strings.TrimSpace(model[:i])
+	}
+	return model
+}
+
 // modelMatchesAgent reports whether a session's recorded model (e.g.
 // "claude-opus-5-5") matches an agent identity (e.g.
 // "anthropic/claude-opus-5-5") exactly on the full model name, never by
-// model-family prefix.
+// model-family prefix and never on a shared harness identity.
 func modelMatchesAgent(model, agent string) bool {
-	m := normalizeAgent(model)
-	a := normalizeAgent(agent)
-	if m == "" || a == "" {
+	m := normalizeAgent(stripModelBracket(model))
+	a := normalizeAgent(stripModelBracket(agent))
+	if m == "" || a == "" || isSharedHarnessAgent(m) || isSharedHarnessAgent(a) {
 		return false
 	}
 	if m == a {
@@ -166,6 +195,52 @@ func modelMatchesAgent(model, agent string) bool {
 		return true
 	}
 	return false
+}
+
+// liveSessionModel returns the recorded model of actor.Session when that
+// session exists, belongs to actor (matching user and agent identity), and is
+// still live at now. Database read errors are returned so callers fail closed.
+func (s *Service) liveSessionModel(ctx context.Context, actor *Actor, now int64) (model string, live bool, err error) {
+	if actor == nil || actor.Session == 0 {
+		return "", false, nil
+	}
+	var sessUserID, sessSeen int64
+	var sessAgent, sessModel, sessState string
+	err = s.db.R.QueryRowContext(ctx, `SELECT user_id, agent, model, state, last_seen_at
+		FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessUserID, &sessAgent, &sessModel, &sessState, &sessSeen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if (actor.ID() != 0 && sessUserID != actor.ID()) ||
+		sessionState(sessState, sessSeen, now) == SessionEnded ||
+		!actorMatchesAgent(actor, sessAgent) {
+		return "", false, nil
+	}
+	return strings.TrimSpace(sessModel), true, nil
+}
+
+// latestClaimRunModel returns the model recorded on claimedBy's latest run for
+// issueID (preferring agent_runs.model, falling back to its session's model),
+// or "" if no run or model is recorded.
+func (s *Service) latestClaimRunModel(ctx context.Context, issueID int64, claimedBy string) (string, error) {
+	var runModel, sessModel string
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(r.model, ''), coalesce(x.model, '')
+		FROM agent_runs r LEFT JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.issue_id = ? AND r.agent = ?
+		ORDER BY r.id DESC LIMIT 1`, issueID, claimedBy).Scan(&runModel, &sessModel)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if m := strings.TrimSpace(runModel); m != "" {
+		return m, nil
+	}
+	return strings.TrimSpace(sessModel), nil
 }
 
 // issueRunHeldElsewhere reports whether claimedBy's latest open/paused run on
@@ -201,9 +276,11 @@ func (s *Service) issueRunHeldElsewhere(ctx context.Context, actor *Actor, issue
 // agentOwnsPR reports whether an agent actor owns pr for immediate merge
 // (WP-2519): by holding its live pr_claims lease, by holding a live session run
 // or active claim on a linked issue, or — when no other session/agent holds the
-// PR or a linked issue — by exact normalized agent identity match (against
-// pull_requests.agent, Waypoint's pr.open audit record, or the actor's live
-// session model).
+// PR or a linked issue — by exact non-harness model identity match (against
+// pull_requests.agent or Waypoint's pr.open audit record) or by a live session
+// whose recorded model matches pull_requests.agent. Shared harness identities
+// (such as "anthropic/claude-code") never grant fallback or sessionless claim
+// ownership on bare string equality alone.
 func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest) (bool, error) {
 	if actor == nil || pr == nil {
 		return false, nil
@@ -230,6 +307,23 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 		}
 	case !errors.Is(err, sql.ErrNoRows):
 		return false, err
+	}
+
+	var (
+		sessLoaded bool
+		sessModel  string
+		sessLive   bool
+	)
+	loadSessionModel := func() (string, bool, error) {
+		if sessLoaded {
+			return sessModel, sessLive, nil
+		}
+		m, live, lerr := s.liveSessionModel(ctx, actor, now)
+		if lerr != nil {
+			return "", false, lerr
+		}
+		sessModel, sessLive, sessLoaded = m, live, true
+		return sessModel, sessLive, nil
 	}
 
 	// Step 2: linked issues via external_links.
@@ -303,19 +397,41 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 					return false, err
 				}
 				if !held {
-					return true, nil
+					m, live, err := loadSessionModel()
+					if err != nil {
+						return false, err
+					}
+					if !isSharedHarnessAgent(li.claimedBy) {
+						if !live || m == "" || modelMatchesAgent(m, li.claimedBy) {
+							return true, nil
+						}
+					} else if live && pr.Agent != "" && !isSharedHarnessAgent(pr.Agent) && modelMatchesAgent(m, pr.Agent) {
+						runModel, err := s.latestClaimRunModel(ctx, li.id, li.claimedBy)
+						if err != nil {
+							return false, err
+						}
+						if runModel == "" || modelMatchesAgent(m, runModel) {
+							return true, nil
+						}
+					}
 				}
 			}
 			linkedHeldByOther = true
 		}
 	}
 
-	// Step 3: exact identity fallback when no other live claim holds the PR or linked issues.
+	// Step 3: exact model/identity fallback when no other live claim holds the PR or linked issues.
 	if prHeldByOther || linkedHeldByOther {
 		return false, nil
 	}
-	if actorNorm != "" && pr.Agent != "" && actorMatchesAgent(actor, pr.Agent) {
-		return true, nil
+	m, live, err := loadSessionModel()
+	if err != nil {
+		return false, err
+	}
+	if actorNorm != "" && pr.Agent != "" && !isSharedHarnessAgent(pr.Agent) && actorMatchesAgent(actor, pr.Agent) {
+		if !live || m == "" || modelMatchesAgent(m, pr.Agent) {
+			return true, nil
+		}
 	}
 	if actorNorm != "" {
 		var openedBy string
@@ -324,29 +440,17 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 			ORDER BY id DESC LIMIT 1`, pr.ID).Scan(&openedBy)
 		switch {
 		case err == nil:
-			if actorMatchesAgent(actor, openedBy) {
-				return true, nil
+			if !isSharedHarnessAgent(openedBy) && actorMatchesAgent(actor, openedBy) {
+				if pr.Agent == "" || isSharedHarnessAgent(pr.Agent) || !live || m == "" || modelMatchesAgent(m, pr.Agent) {
+					return true, nil
+				}
 			}
 		case !errors.Is(err, sql.ErrNoRows):
 			return false, err
 		}
 	}
-	if actor.Session != 0 && pr.Agent != "" {
-		var sessUserID, sessSeen int64
-		var sessAgent, sessModel, sessState string
-		err := s.db.R.QueryRowContext(ctx, `SELECT user_id, agent, model, state, last_seen_at
-			FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessUserID, &sessAgent, &sessModel, &sessState, &sessSeen)
-		switch {
-		case err == nil:
-			if (actor.ID() == 0 || sessUserID == actor.ID()) &&
-				sessionState(sessState, sessSeen, now) != SessionEnded &&
-				actorMatchesAgent(actor, sessAgent) &&
-				modelMatchesAgent(sessModel, pr.Agent) {
-				return true, nil
-			}
-		case !errors.Is(err, sql.ErrNoRows):
-			return false, err
-		}
+	if live && pr.Agent != "" && !isSharedHarnessAgent(pr.Agent) && modelMatchesAgent(m, pr.Agent) {
+		return true, nil
 	}
 	return false, nil
 }
