@@ -123,7 +123,21 @@ func (s *Service) RerunPullRequest(ctx context.Context, actor *Actor, prID int64
 	case res.Active > 0:
 		refused = kernel.Invalid("%s's runs on %s are still going: a failed job can be re-run when its run ends (wp pr wait %d)", ref, short(pr.HeadSHA), pr.Number)
 	default:
-		refused = kernel.Invalid("nothing failed on %s's head %s: wp pr wait %d to see where it stands", ref, short(pr.HeadSHA), pr.Number)
+		if s.candEjectText(rec, pr) != "" {
+			s.log.InfoContext(ctx, "pr rerun refused: failure came from an ended merge-line candidate", "pr", pr.ID, "head", short(pr.HeadSHA))
+			what := "its failure came from"
+			if len(failedChecks) > 0 {
+				names := make([]string, 0, len(failedChecks))
+				for _, c := range failedChecks {
+					names = append(names, c.Name)
+				}
+				what = joinAnd(names) + " failed on"
+			}
+			base := cmp(pr.BaseRef, "the base branch")
+			refused = kernel.Invalid("nothing failed in %s's own runs on %s; %s an ended merge-line candidate whose branch cannot be re-run — merge %s into the branch (or wait for %s to move on) to test a new head (wp pr wait %d)", ref, short(pr.HeadSHA), what, base, base, pr.Number)
+		} else {
+			refused = kernel.Invalid("nothing failed on %s's head %s: wp pr wait %d to see where it stands", ref, short(pr.HeadSHA), pr.Number)
+		}
 	}
 	if refused != nil { // nothing went again: the claim isn't spent
 		if rerr := s.releaseManualRerun(rec, headID); rerr != nil {

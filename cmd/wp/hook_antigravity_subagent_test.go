@@ -32,6 +32,7 @@ type agyEnv struct {
 const agyInstructions = "SUBAGENT RULE: report in one paragraph."
 
 func newAgyEnv(t *testing.T) *agyEnv {
+	interactiveSession(t)
 	e := &agyEnv{t: t}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/sessions/hook" {

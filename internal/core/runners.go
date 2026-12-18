@@ -30,6 +30,9 @@ const (
 	runnerEndedMax    = 200
 	runnerExpireAfter = 5 * time.Minute
 	runnerQueuedFor   = 24 * time.Hour
+	// A job Claude quota holds outlasts runnerQueuedFor, but not this: the
+	// longest quota window, a week, and a day for a runner to take it.
+	runnerHeldFor     = 8 * 24 * time.Hour
 	runnerKeepJobs    = 30 * 24 * time.Hour
 	maxRunnersPerUser = 50
 )
@@ -168,7 +171,12 @@ const FeatureStaggerDrain = "stagger_drain"
 // keeps its own.
 const FeatureEscalatedModel = "escalated_model"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
+// FeatureUnreported: the runner's wp honours AgentJob.Unreported by setting
+// WAYPOINT_RUNNER_UNREPORTED so the job's CLI hooks do not report its session
+// (and its last message, which may carry server-wide telemetry) to the project.
+const FeatureUnreported = "unreported"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -1015,72 +1023,152 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 const claimUrgent = 0
 
 var claimOrder = []string{
-	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND ` + urgentJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind = ?3 AND source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL) AND NOT ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind = ?3 AND NOT (source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL)) AND id > ?5 ORDER BY id LIMIT ?6`,
 }
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037).
-const jobFeatureCol = `CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ELSE '' END`
+// session's kickoff (WP-1037) or an unreported agent/review/audit job.
+const jobFeatureCol = `CASE
+	WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `'
+	WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `'
+	ELSE '' END`
 
 // jobFeatureColJ is jobFeatureCol for queries that name the job j (jobCols),
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
-const jobFeatureColJ = `CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ELSE '' END`
+const jobFeatureColJ = `CASE
+	WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `'
+	WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(j.input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `'
+	ELSE '' END`
+
+func isBabysitPushJob(source, kind string) bool {
+	return (source == babysitSource || source == babysitHeldSource) && kind != JobAudit
+}
+
+// babysitJobLiveSessionQ reports whether queued job jobID is a non-audit
+// babysit round or held-edit push job whose PR currently has an active live
+// agent session working on its branch, linked task, or PR claim (WP-2458).
+func (s *Service) babysitJobLiveSessionQ(ctx context.Context, q kernel.Queryer, jobID int64) (prID int64, deferring bool) {
+	prID, deferring, _ = s.babysitJobLiveSession(ctx, q, jobID)
+	return prID, deferring
+}
+
+// claimDeferredByLiveSession is babysitJobLiveSessionQ for a claim pass: it
+// also counts the deferral, once per episode rather than once per runner poll
+// (the babysit's wait says whether an earlier poll's nudge already recorded it).
+func (s *Service) claimDeferredByLiveSession(ctx context.Context, q kernel.Queryer, jobID int64) (prID int64, deferring bool) {
+	prID, deferring, fresh := s.babysitJobLiveSession(ctx, q, jobID)
+	if deferring && fresh {
+		babysitLiveSessionDeferrals.WithLabelValues("claim").Inc()
+	}
+	return prID, deferring
+}
+
+// babysitJobLiveSession is babysitJobLiveSessionQ, and says whether the
+// deferral is new: the babysit isn't already waiting on a live session.
+func (s *Service) babysitJobLiveSession(ctx context.Context, q kernel.Queryer, jobID int64) (prID int64, deferring, fresh bool) {
+	var kind, source string
+	var sourceID int64
+	if err := q.QueryRowContext(ctx, `SELECT kind, source, source_id FROM runner_jobs WHERE id = ?`, jobID).Scan(&kind, &source, &sourceID); err != nil {
+		return 0, false, false
+	}
+	if !isBabysitPushJob(source, kind) || sourceID == 0 {
+		return 0, false, false
+	}
+	b, err := scanBabysit(q.QueryRowContext(ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ? AND b.ended_at IS NULL`, sourceID))
+	if err != nil || b == nil {
+		return 0, false, false
+	}
+	pr, err := s.prByID(ctx, q, b.PRID)
+	if err != nil || pr == nil {
+		return 0, false, false
+	}
+	// This copy of the babysit is thrown away, so the once-per-release cap
+	// metric and log can't be remembered on it: leave them to the babysit's
+	// own step, or each poll of a capped, still-queued job would repeat them.
+	b.liveCapReleased = true
+	if _, ok := s.liveSessionOnPRQ(ctx, q, b, pr); !ok {
+		return 0, false, false
+	}
+	return pr.ID, true, !isLiveSessionWait(b.Wait)
+}
 
 // claimable lists up to ten queued jobs of one claimOrder query that the
 // runner may take, leaving out reviewer audits that defer to a sibling's
-// panel (deferrals). It looks through the queue a page at a time: older jobs
-// this runner can't take must not hide the ones it can.
-func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals) ([]int64, error) {
+// panel (deferrals), quota-held automated Claude jobs (qHold), and
+// babysit/held push jobs whose PR has an active live session. It looks through
+// the queue a page at a time: older jobs this runner can't take must not hide
+// the ones it can. Any deferred PR IDs are returned so claimRunnerJob can nudge
+// them after selection without mutating state here.
+func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals, qHold *claudeQuotaCache) (ids []int64, deferredPRs []int64, err error) {
 	const page = 100
-	var ids []int64
 	gwState, err := s.gatewaySlotState(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	gatewayFull, prepFull := gwState.gatewayFull(), gwState.prepFull()
 	for after := int64(0); len(ids) < 10; {
 		rows, err := s.db.R.QueryContext(ctx, q, r.Owner.ID, r.ID, JobAudit, auditSource, after, page)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		type cand struct {
-			id      int64
-			isAudit bool
+			id        int64
+			kind      string
+			source    string
+			cli       string
+			projectID int64
+			isAudit   bool
+			isBabysit bool
 		}
 		var pageCands []cand
 		seen := 0
 		for rows.Next() {
-			var id int64
+			var id, projectID int64
 			var n jobNeeds
-			if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature); err != nil {
+			if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &projectID); err != nil {
 				rows.Close()
-				return nil, err
+				return nil, nil, err
 			}
 			seen, after = seen+1, id
 			if n.cli == GatewayCLI && (gatewayFull || (prepFull && n.source == prepAgentSource)) {
 				continue
 			}
 			if _, ok := claimLane(r, n, lanes); ok && runnerCanTake(r, n) {
-				pageCands = append(pageCands, cand{id: id, isAudit: n.kind == JobAudit && n.source == auditSource})
+				pageCands = append(pageCands, cand{
+					id: id, kind: n.kind, source: n.source, cli: n.cli, projectID: projectID,
+					isAudit:   n.kind == JobAudit && n.source == auditSource,
+					isBabysit: isBabysitPushJob(n.source, n.kind),
+				})
 			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, c := range pageCands {
+			if held, err := qHold.held(ctx, c.kind, c.source, c.cli, c.projectID); err == nil && held {
+				continue
+			}
 			if c.isAudit && deferrals.defers(ctx, c.id) {
 				continue
+			}
+			if c.isBabysit {
+				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, c.id); deferring {
+					if !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
 			}
 			ids = append(ids, c.id)
 			if len(ids) == 10 {
@@ -1091,15 +1179,16 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			break
 		}
 	}
-	return ids, nil
+	return ids, deferredPRs, nil
 }
 
 // frontRound is a queued round of a babysit whose pull request is at the
 // front of its merge line, with what a runner needs to know to take it.
 type frontRound struct {
-	id     int64
-	needs  jobNeeds
-	target sql.NullInt64
+	id        int64
+	needs     jobNeeds
+	target    sql.NullInt64
+	projectID int64
 }
 
 // queuedFrontRounds lists the owner's queued rounds of the pull requests at
@@ -1110,7 +1199,7 @@ type frontRound struct {
 // claiming and jobsAhead read it, so they agree (WP-1618, WP-ADR149).
 func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRound, error) {
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.kind, j.source, j.label, j.dir, j.cli, `+jobFeatureColJ+`, j.target_runner_id
+	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.kind, j.source, j.label, j.dir, j.cli, `+jobFeatureColJ+`, j.target_runner_id, coalesce(j.project_id, 0)
 		FROM runner_jobs j JOIN babysits b ON b.id = j.source_id JOIN pull_requests p ON p.id = b.pr_id
 		WHERE j.owner_id = ? AND j.state = 'queued' AND j.source = ? AND j.kind != ? AND b.ended_at IS NULL AND `+lineFrontPR+`
 		ORDER BY coalesce((SELECT max(j2.started_at) FROM runner_jobs j2 JOIN babysits b2 ON b2.id = j2.source_id JOIN pull_requests p2 ON p2.id = b2.pr_id
@@ -1124,7 +1213,7 @@ func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRo
 	for rows.Next() {
 		var f frontRound
 		n := &f.needs
-		if err := rows.Scan(&f.id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &f.target); err != nil {
+		if err := rows.Scan(&f.id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &f.target, &f.projectID); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -1136,25 +1225,41 @@ func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRo
 // that the runner may take, in queuedFrontRounds's order: those not kept
 // for another runner, of a lane the poll asks for, that the runner has the
 // CLI for. A round is never a gateway job (EnqueueRunnerJob), so
-// claimable's limit on those has nothing to hold here.
-func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([]int64, error) {
+// claimable's limit on those has nothing to hold here. Any PRs deferred due to
+// an active live session are returned in deferredPRs so claimRunnerJob can
+// nudge them after selection.
+func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) (ids []int64, deferredPRs []int64, err error) {
+	return s.frontRoundsWithQuota(ctx, r, lanes, s.newClaudeQuotaCache(s.db.R, r.Owner.ID))
+}
+
+func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []string, qHold *claudeQuotaCache) (ids []int64, deferredPRs []int64, err error) {
 	all, err := s.queuedFrontRounds(ctx, r.Owner.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var ids []int64
 	for _, f := range all {
 		if f.target.Valid && f.target.Int64 != r.ID {
 			continue
 		}
+		if held, err := qHold.held(ctx, f.needs.kind, f.needs.source, f.needs.cli, f.projectID); err == nil && held {
+			continue
+		}
 		if _, ok := claimLane(r, f.needs, lanes); ok && runnerCanTake(r, f.needs) {
+			if isBabysitPushJob(f.needs.source, f.needs.kind) {
+				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, f.id); deferring {
+					if !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
+			}
 			ids = append(ids, f.id)
 			if len(ids) == 10 {
 				break
 			}
 		}
 	}
-	return ids, nil
+	return ids, deferredPRs, nil
 }
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
@@ -1173,6 +1278,17 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 // round's finished panel runs set in its input as it is claimed
 // (withPriorPanel), one read of the round's helper runs per such claim.
 func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, lanes []string) (*RunnerClaim, error) {
+	var nudgePRs []int64
+	addNudge := func(prID int64) {
+		if prID != 0 && !slices.Contains(nudgePRs, prID) {
+			nudgePRs = append(nudgePRs, prID)
+		}
+	}
+	defer func() {
+		for _, prID := range nudgePRs {
+			s.nudgeBabysitIfIdle(prID)
+		}
+	}()
 	// Retry once if every candidate in a higher tier was freshly deferred
 	// inside the write tx (e.g. a concurrent runner claimed the panel-owning
 	// sibling between claimable() and s.write()), so this runner can fall
@@ -1181,13 +1297,24 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var ids []int64
 		var err error
 		deferrals := s.panelDeferralsQ(s.db.R)
+		qHold := s.newClaudeQuotaCache(s.db.R, r.Owner.ID)
 		for i, q := range claimOrder {
 			if i == claimUrgent+1 {
-				if ids, err = s.frontRounds(ctx, r, lanes); err != nil || len(ids) > 0 {
+				var defPRs []int64
+				ids, defPRs, err = s.frontRoundsWithQuota(ctx, r, lanes, qHold)
+				for _, prID := range defPRs {
+					addNudge(prID)
+				}
+				if err != nil || len(ids) > 0 {
 					break
 				}
 			}
-			if ids, err = s.claimable(ctx, r, q, lanes, deferrals); err != nil || len(ids) > 0 {
+			var defPRs []int64
+			ids, defPRs, err = s.claimable(ctx, r, q, lanes, deferrals, qHold)
+			for _, prID := range defPRs {
+				addNudge(prID)
+			}
+			if err != nil || len(ids) > 0 {
 				break
 			}
 		}
@@ -1201,12 +1328,29 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		signer := s.sandboxSigner(ctx, r)
 		var claim *RunnerClaim
 		deferred := false
+		var txNudgePRs []int64
 		err = s.write(ctx, actor, func(t *tx) error {
+			deferred = false
+			txNudgePRs = nil
 			inTx := s.panelDeferralsQ(t)
+			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
 			for _, id := range ids {
+				if held, err := s.jobQuotaHeldQ(ctx, t, inTxHold, id); err == nil && held {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring automated Claude runner job for Claude quota", "job", id, "owner", r.Owner.ID)
+					continue
+				}
 				if inTx.defers(ctx, id) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
+					continue
+				}
+				if prID, deferring := s.claimDeferredByLiveSession(ctx, t, id); deferring {
+					deferred = true
+					if !slices.Contains(txNudgePRs, prID) {
+						txNudgePRs = append(txNudgePRs, prID)
+					}
+					s.log.InfoContext(ctx, "deferring queued babysit round while live session is active on PR", "job", id, "pr", prID)
 					continue
 				}
 				var c RunnerClaim
@@ -1222,7 +1366,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if err != nil {
 					return err
 				}
-				if input, err = s.escalateClaim(ctx, t, r, &claimedJob{id: c.ID, cli: cli, input: input, source: source, sourceID: sid}); err != nil {
+				if input, cli, err = s.escalateClaim(ctx, t, r, &claimedJob{id: c.ID, kind: c.Kind, cli: cli, input: input, source: source, sourceID: sid}); err != nil {
 					return err
 				}
 				c.Input = json.RawMessage(input)
@@ -1253,7 +1397,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
 				if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
-					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout); err != nil {
+					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, jobTokenReadOnly(c.Kind, c.Input), jobTokenUnreported(c.Kind, c.Input)); err != nil {
 						return err
 					}
 					if signer != nil && project.Valid {
@@ -1284,6 +1428,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			}
 			return nil
 		})
+		for _, prID := range txNudgePRs {
+			addNudge(prID)
+		}
 		if err != nil || claim != nil || !deferred || attempt == 1 {
 			return claim, err
 		}
@@ -1422,6 +1569,10 @@ func jobUpdated(c *RunnerClaim, state string, runner, owner, size int64) *Event 
 	return &Event{Kind: EvRunnerJobUpdated, UserID: owner, Data: map[string]any{"job": c.ID, "kind": c.Kind, "state": state, "runner": runner, "size": size}}
 }
 
+// jobUntakenError is the error of a queued job that expired with no runner
+// having taken it.
+const jobUntakenError = "No runner took this job within a day."
+
 // CheckRunners (every 30 s from the scheduler) announces runners that went
 // quiet, expires jobs nobody finished or took, and forgets old finished ones.
 func (s *Service) CheckRunners(ctx context.Context) {
@@ -1450,29 +1601,44 @@ func (s *Service) CheckRunners(ctx context.Context) {
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, false))
 		}
 		wentOffline = gone
-		rows, err = t.QueryContext(ctx, `SELECT id, state FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND created_at < ?)`,
+		// Queued Claude jobs are read whatever their age, to note the ones
+		// quota holds (sweepQueued).
+		rows, err = t.QueryContext(ctx, `SELECT id, state, owner_id, kind, source, source_id, cli, coalesce(project_id, 0), created_at, coalesce(quota_held_at, 0)
+			FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND (created_at < ? OR lower(cli) = 'claude'))`,
 			int(runnerExpireAfter.Seconds()), now, now-runnerQueuedFor.Milliseconds())
 		if err != nil {
 			return err
 		}
-		type stale struct {
-			id    int64
-			state string
-		}
-		var old []stale
+		var old []sweptJob
 		for rows.Next() {
-			var o stale
-			if err := rows.Scan(&o.id, &o.state); err != nil {
+			var o sweptJob
+			if err := rows.Scan(&o.id, &o.state, &o.ownerID, &o.kind, &o.source, &o.sourceID, &o.cli, &o.projectID, &o.createdAt, &o.quotaHeldAt); err != nil {
 				rows.Close()
 				return err
 			}
 			old = append(old, o)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		quotaCaches := map[int64]*claudeQuotaCache{}
 		for _, o := range old {
-			msg := "No runner took this job within a day."
-			if o.state == "running" {
-				msg = "The runner didn't report back before the job's timeout (plus 5 minutes)."
+			msg := "The runner didn't report back before the job's timeout (plus 5 minutes)."
+			if o.state == "queued" {
+				c := quotaCaches[o.ownerID]
+				if c == nil {
+					c = s.newClaudeQuotaCache(t, o.ownerID)
+					quotaCaches[o.ownerID] = c
+				}
+				var err error
+				if msg, err = t.sweepQueued(ctx, c, o, now); err != nil {
+					return err
+				}
+				if msg == "" {
+					continue
+				}
+			} else {
 				expiredRunning = true
 			}
 			if err := t.finishRunnerJob(ctx, o.id, "expired", nil, nil, msg); err != nil {

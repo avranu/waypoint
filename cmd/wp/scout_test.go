@@ -33,6 +33,9 @@ func TestScoutCLIEndToEndWithClaudeAndOpencode(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("WP_SCOUT_DIR", scoutDir)
 	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-secret")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	claudeRec := t.TempDir()
 	opencodeRec := t.TempDir()
@@ -157,16 +160,45 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":120,"cache":{
 		}
 	}
 
-	// Verify opencode args and env (--agent plan, OPENCODE_PERMISSION, runnerJobEnv, runnerReadJobEnv).
+	// Verify opencode args and env (--agent plan, OpenLLMs model, OPENCODE_CONFIG_CONTENT, OPENCODE_PERMISSION, runnerJobEnv, runnerReadJobEnv).
 	oArgs, _ := os.ReadFile(filepath.Join(opencodeRec, "args"))
-	if !strings.Contains(string(oArgs), "--agent plan") || !strings.Contains(string(oArgs), "--format json") {
-		t.Errorf("opencode args = %s", oArgs)
+	for _, want := range []string{"--agent plan", "--format json", "--model " + scout.DefaultOpenLLMsDeepSeekModel} {
+		if !strings.Contains(string(oArgs), want) {
+			t.Errorf("opencode args missing %q: %s", want, oArgs)
+		}
 	}
 	oEnv, _ := os.ReadFile(filepath.Join(opencodeRec, "env"))
-	for _, want := range []string{runnerJobEnv + "=1\n", runnerReadJobEnv + "=1\n", `"edit":"deny"`, `"bash":"deny"`} {
+	for _, want := range []string{runnerJobEnv + "=1\n", runnerReadJobEnv + "=1\n", `"edit":"deny"`, `"bash":"deny"`, "OPENCODE_CONFIG_CONTENT="} {
 		if !strings.Contains(string(oEnv), want) {
 			t.Errorf("opencode env missing %q:\n%s", want, oEnv)
 		}
+	}
+	var ocCfgLine string
+	for _, line := range strings.Split(string(oEnv), "\n") {
+		if strings.HasPrefix(line, "OPENCODE_CONFIG_CONTENT=") {
+			ocCfgLine = strings.TrimPrefix(line, "OPENCODE_CONFIG_CONTENT=")
+			break
+		}
+	}
+	var ocCfg map[string]any
+	if err := json.Unmarshal([]byte(ocCfgLine), &ocCfg); err != nil {
+		t.Fatalf("parse OPENCODE_CONFIG_CONTENT: %v (%q)", err, ocCfgLine)
+	}
+	if ocCfg["small_model"] != scout.DefaultOpenLLMsDeepSeekModel {
+		t.Errorf("OPENCODE_CONFIG_CONTENT small_model = %v, want %q", ocCfg["small_model"], scout.DefaultOpenLLMsDeepSeekModel)
+	}
+	if dp, _ := ocCfg["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
+		t.Errorf("OPENCODE_CONFIG_CONTENT disabled_providers = %v, want [opencode]", ocCfg["disabled_providers"])
+	}
+	provs, _ := ocCfg["provider"].(map[string]any)
+	openllmsProv, _ := provs["openllms"].(map[string]any)
+	opts, _ := openllmsProv["options"].(map[string]any)
+	if opts["baseURL"] != "https://openllms.example.test/v1" || opts["apiKey"] != "test-openllms-secret" {
+		t.Errorf("OPENCODE_CONFIG_CONTENT openllms options = %+v", opts)
+	}
+	modelsMap, _ := openllmsProv["models"].(map[string]any)
+	if _, ok := modelsMap["orcarouter/deepseek/deepseek-v4.1-flash-free"]; !ok {
+		t.Errorf("OPENCODE_CONFIG_CONTENT missing model registration for orcarouter/deepseek/deepseek-v4.1-flash-free: %+v", modelsMap)
 	}
 
 	// 5. `wp scout ls`, `wp scout show`, `wp scout show --slice`, `wp scout check`.
@@ -221,10 +253,12 @@ func TestScoutCostEstimationFallback(t *testing.T) {
 		t.Errorf("explicit cost altered: %+v", u2)
 	}
 
-	// Explicitly free model (opencode/deepseek-v4.1-flash-free) MUST price to $0, not Fable/Gemini rates.
-	uFree := scoutUsageFromTokens(tokenUse{Input: 1_000_000, Output: 500_000, CacheRead: 100_000, CostUSD: 0}, "opencode/deepseek-v4.1-flash-free", nil)
-	if uFree.CostUSD != 0 || uFree.Estimated || uFree.Unpriced {
-		t.Errorf("free model should be $0 (Estimated=false, Unpriced=false), got %+v", uFree)
+	// Explicitly free OpenLLMs models MUST price to $0, not Fable/Gemini rates.
+	for _, freeModel := range []string{scout.DefaultOpenLLMsDeepSeekModel, "openllms/free"} {
+		uFree := scoutUsageFromTokens(tokenUse{Input: 1_000_000, Output: 500_000, CacheRead: 100_000, CostUSD: 0}, freeModel, nil)
+		if uFree.CostUSD != 0 || uFree.Estimated || uFree.Unpriced {
+			t.Errorf("free model %q should be $0 (Estimated=false, Unpriced=false), got %+v", freeModel, uFree)
+		}
 	}
 
 	// Non-free deepseek containing "flash" MUST NOT fall back to Gemini flash rates when not in price table.
@@ -733,5 +767,124 @@ func TestScoutRunnerMarksPreLaunchFailuresNotStarted(t *testing.T) {
 	resp, err := r.Run(context.Background(), scout.WorkerRequest{Model: scout.ModelSpec{CLI: "no-such-cli"}})
 	if err == nil || !resp.NotStarted {
 		t.Errorf("unknown CLI: want an error and NotStarted, got resp=%+v err=%v", resp, err)
+	}
+	respZen, errZen := r.Run(context.Background(), scout.WorkerRequest{
+		Model: scout.ModelSpec{Raw: "opencode/deepseek-v4.1-flash-free", CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free"},
+	})
+	if errZen == nil || !respZen.NotStarted || !strings.Contains(errZen.Error(), "OpenLLMs") {
+		t.Errorf("direct OpenCode Zen: want OpenLLMs error and NotStarted, got resp=%+v err=%v", respZen, errZen)
+	}
+}
+
+func TestScoutRejectsDirectOpenCodeZenAndRequiresOpenLLMsConfig(t *testing.T) {
+	repo := newGitRepo(t)
+	writeFile(t, filepath.Join(repo, "a.go"), "package a\nfunc Ok() bool { return true }\n")
+	gitOut(t, repo, "add", "a.go")
+	gitOut(t, repo, "commit", "-q", "-m", "init")
+
+	binDir := t.TempDir()
+	opencodeV2 := `#!/bin/sh
+case "$*" in
+  *"--help"*)
+    echo "  --format choice           Output format (choices: default, json)"
+    echo "  --title string            Session title"
+    echo "  --log-level <all|trace|debug|info|warn|warning|error|fatal|none>"
+    echo "  --print-logs              Print logs to stderr (server logs require --standalone)"
+    echo "  --standalone              Run with a private server instead of the background service"
+    exit 0
+    ;;
+esac
+echo "$@" > "$FAKE_OC2_OUT/args"
+env > "$FAKE_OC2_OUT/env"
+cat > /dev/null
+echo '{"type":"text","part":{"text":"{\"verdict\":\"CLEAN\",\"summary\":\"ok\",\"checked\":[{\"path\":\"a.go\",\"start_line\":2,\"end_line\":2,\"quote\":\"func Ok() bool { return true }\"}],\"claims\":[],\"leads\":[],\"not_checked\":[]}"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":100,"output":20,"cache":{"read":0}},"cost":0}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(opencodeV2), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WP_SCOUT_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	writeFile(t, manifestPath, `{"goal": "openllms routing", "slices": [{"id": "s1", "question": "check a.go"}]}`)
+
+	// 1. Direct OpenCode Zen model is rejected before any binary runs.
+	for _, bad := range []string{"opencode/deepseek-v4.1-flash-free", "opencode/opencode/deepseek-v4.1-flash-free", "opencode/beam-free"} {
+		code, _, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", bad, "--dry-run")
+		if code == 0 || !strings.Contains(errOut, "OpenCode Zen") || !strings.Contains(errOut, "OpenLLMs") {
+			t.Fatalf("expected direct Zen rejection for %q, got code=%d err=%q", bad, code, errOut)
+		}
+	}
+
+	// 2. Missing OpenLLMs config fails fast in --dry-run and real run.
+	emptyCfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", emptyCfgDir)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("OPENLLMS_API_KEY", "")
+	t.Setenv("LLM_GATEWAY_API_KEY", "")
+	t.Setenv("OPENLLMS_API_KEY_FILE", "")
+	t.Setenv("OPENLLMS_BASE_URL", "")
+	t.Setenv("LLM_GATEWAY_URL", "")
+	code, _, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "deepseek", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "OPENLLMS_BASE_URL") {
+		t.Fatalf("expected missing OpenLLMs base URL error in dry-run, got code=%d err=%q", code, errOut)
+	}
+	t.Setenv("LLM_GATEWAY_URL", "https://gateway.example.test")
+	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "deepseek", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "OPENLLMS_API_KEY") {
+		t.Fatalf("expected missing OpenLLMs API key error in dry-run, got code=%d err=%q", code, errOut)
+	}
+	runner := newCLIScoutRunner(&cli{dir: emptyCfgDir}, true)
+	dsSpec, err := scout.ParseModelSpec("deepseek")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, runErr := runner.Run(context.Background(), scout.WorkerRequest{
+		Stage:   "leaf",
+		SliceID: "s1",
+		Model:   dsSpec,
+		Prompt:  "check",
+		WorkDir: repo,
+		Timeout: 10 * time.Second,
+	})
+	if runErr == nil || !resp.NotStarted || !strings.Contains(runErr.Error(), "OPENLLMS_API_KEY") {
+		t.Fatalf("expected NotStarted OpenLLMs key error, got resp=%+v err=%v", resp, runErr)
+	}
+
+	// 3. Key file fallback ($WAYPOINT_CONFIG_DIR/openllms-key) + LLM_GATEWAY_URL + OpenCode v2 flags.
+	keyPath := filepath.Join(emptyCfgDir, "openllms-key")
+	writeFile(t, keyPath, "file-key-secret\n")
+	t.Setenv("ANTHROPIC_API_KEY", "should-not-leak-to-openllms")
+
+	recV2 := t.TempDir()
+	t.Setenv("FAKE_OC2_OUT", recV2)
+	passTestEnv(t, "FAKE_OC2_OUT")
+
+	code, out, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "deepseek", "--no-dedup", "--json")
+	if code != 0 {
+		t.Fatalf("opencode v2 scout run failed: code=%d err=%s\nout=%s", code, errOut, out)
+	}
+	argsRaw, err := os.ReadFile(filepath.Join(recV2, "args"))
+	if err != nil {
+		t.Fatalf("opencode v2 was not invoked: %v", err)
+	}
+	argsStr := string(argsRaw)
+	for _, want := range []string{"--standalone", "--title waypoint", "--log-level warn", "--model " + scout.DefaultOpenLLMsDeepSeekModel} {
+		if !strings.Contains(argsStr, want) {
+			t.Errorf("opencode v2 args missing %q: %s", want, argsStr)
+		}
+	}
+	if strings.Contains(argsStr, "--dir ") {
+		t.Errorf("opencode v2 args should omit removed --dir flag: %s", argsStr)
+	}
+	envRaw, _ := os.ReadFile(filepath.Join(recV2, "env"))
+	envStr := string(envRaw)
+	if strings.Contains(envStr, "should-not-leak-to-openllms") {
+		t.Errorf("OpenLLMs-routed opencode child should not inherit unrelated API keys")
+	}
+	if !strings.Contains(envStr, `"baseURL":"https://gateway.example.test/v1"`) || !strings.Contains(envStr, `"apiKey":"file-key-secret"`) {
+		t.Errorf("OPENCODE_CONFIG_CONTENT missing key-file / LLM_GATEWAY_URL settings:\n%s", envStr)
 	}
 }

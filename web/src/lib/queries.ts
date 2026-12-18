@@ -97,6 +97,14 @@ import type {
   SaveUserPipelineDefaultsInput,
   UserPipelineDefaults,
 } from './pipeline'
+import type {
+  PeriodicHealthSnapshot,
+  PeriodicReviewCadence,
+  PeriodicReviewConfig,
+  PeriodicReviewConfigView,
+  PeriodicReviewRun,
+  PeriodicReviewRunSummary,
+} from './periodic-reviews'
 
 const MIN = 60_000
 
@@ -696,6 +704,40 @@ export const q = {
             days,
           })}`,
         ),
+    }),
+  periodicReviewConfig: (projectKey: string) =>
+    queryOptions({
+      queryKey: ['periodicReviewConfig', projectKey],
+      queryFn: () =>
+        api.get<PeriodicReviewConfigView>(`/projects/${enc(projectKey)}/periodic-reviews/config`),
+      staleTime: 30_000,
+    }),
+  periodicReviewSnapshot: (projectKey: string, days = 7) =>
+    queryOptions({
+      queryKey: ['periodicReviewSnapshot', projectKey, days],
+      queryFn: () =>
+        api.get<PeriodicHealthSnapshot>(
+          `/projects/${enc(projectKey)}/periodic-reviews/snapshot${qs({ days })}`,
+        ),
+      staleTime: 60_000,
+    }),
+  periodicReviewRuns: (projectKey: string, cadence = '', limit = 30) =>
+    queryOptions({
+      queryKey: ['periodicReviewRuns', projectKey, cadence, limit],
+      queryFn: () =>
+        api.get<PeriodicReviewRunSummary[]>(
+          `/projects/${enc(projectKey)}/periodic-reviews/runs${qs({
+            cadence: cadence || undefined,
+            limit,
+          })}`,
+        ),
+      staleTime: 15_000,
+    }),
+  periodicReviewRun: (id: number) =>
+    queryOptions({
+      queryKey: ['periodicReviewRun', id],
+      queryFn: () => api.get<PeriodicReviewRun>(`/periodic-reviews/runs/${id}`),
+      staleTime: 10_000,
     }),
 }
 
@@ -1476,5 +1518,50 @@ export function useSimulatePipeline(projectKey: string) {
   return useMutation({
     mutationFn: (input: PipelineSimulateInput) =>
       api.post<PipelineSimulateResult>(`/projects/${enc(projectKey)}/pipeline/simulate`, input),
+  })
+}
+
+export function useSavePeriodicReviewConfig() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ projectKey, config }: { projectKey: string; config: PeriodicReviewConfig }) =>
+      api.put<PeriodicReviewConfigView>(
+        `/projects/${enc(projectKey)}/periodic-reviews/config`,
+        config,
+      ),
+    onSuccess: (view, { projectKey }) => {
+      qc.setQueryData(q.periodicReviewConfig(projectKey).queryKey, view)
+      qc.invalidateQueries({ queryKey: ['periodicReviewConfig', projectKey] })
+      qc.invalidateQueries({ queryKey: ['periodicReviewSnapshot', projectKey] })
+    },
+  })
+}
+
+export function useTriggerPeriodicReview() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ projectKey, cadence }: { projectKey: string; cadence: PeriodicReviewCadence }) =>
+      api.post<PeriodicReviewRun>(`/projects/${enc(projectKey)}/periodic-reviews/runs`, {
+        cadence,
+      }),
+    onSuccess: (run, { projectKey }) => {
+      qc.setQueryData(q.periodicReviewRun(run.id).queryKey, run)
+      qc.invalidateQueries({ queryKey: ['periodicReviewRuns', projectKey] })
+      qc.invalidateQueries({ queryKey: ['periodicReviewConfig', projectKey] })
+      qc.invalidateQueries({ queryKey: ['periodicReviewSnapshot', projectKey] })
+    },
+  })
+}
+
+export function useCancelPeriodicReviewRun() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id }: { id: number; projectKey: string }) =>
+      api.post<PeriodicReviewRun>(`/periodic-reviews/runs/${id}/cancel`),
+    onSuccess: (run, { projectKey }) => {
+      qc.setQueryData(q.periodicReviewRun(run.id).queryKey, run)
+      qc.invalidateQueries({ queryKey: ['periodicReviewRuns', projectKey] })
+      qc.invalidateQueries({ queryKey: ['periodicReviewConfig', projectKey] })
+    },
   })
 }
