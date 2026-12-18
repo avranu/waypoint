@@ -28,7 +28,7 @@ type rig struct {
 	admin    *kernel.Actor
 	forge    int64
 	proj     *project.Project
-	places   []SessionPlace
+	places   map[string][]MachinePlace
 	nextNum  map[int64]int64
 }
 
@@ -44,11 +44,12 @@ func newRig(t *testing.T) *rig {
 		projects: pst,
 		projSvc:  psvc,
 		admin:    e.User("admin", true),
+		places:   map[string][]MachinePlace{},
 		nextNum:  map[int64]int64{},
 	}
 	r.svc = New(e.K, pst, psvc, Hooks{
-		SessionPlaces: func(_ context.Context, _ int64) ([]SessionPlace, error) {
-			return r.places, nil
+		MachinePlaces: func(_ context.Context, _ int64, machine string) ([]MachinePlace, error) {
+			return r.places[strings.ToLower(machine)], nil
 		},
 	})
 	r.proj = r.createProject(t, r.admin, "Alpha", "ALPHA")
@@ -167,16 +168,19 @@ func TestEscapesDueFiltersByMachinePlace(t *testing.T) {
 	now := r.K.Now()
 	bugPR := r.mergedPR(t, 1, now, "aaa")
 	r.bug(t, "broken", 1)
-	r.places = []SessionPlace{
-		{Runner: "other-box", ProjectKey: r.proj.Key, Dir: "/work/other"},
-		{Runner: "my-box", ProjectKey: r.proj.Key, Dir: "/work/alpha"},
+	r.places["other-box"] = []MachinePlace{
+		{ProjectID: r.proj.ID, Repo: "o/r", Dir: "/work/other"},
+	}
+	r.places["my-box"] = []MachinePlace{
+		{ProjectID: r.proj.ID, Repo: "", Dir: "/work/legacy"},
+		{ProjectID: r.proj.ID, Repo: "o/r", Dir: "/work/alpha"},
 	}
 
 	due, err := r.svc.EscapesDue(r.Ctx, r.admin, "MY-BOX", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(due) != 1 || due[0].PR != bugPR || due[0].Dir != "/work/alpha" {
+	if len(due) != 1 || due[0].PR != bugPR || due[0].Dir != "/work/alpha" || len(due[0].Dirs) != 0 {
 		t.Fatalf("due = %+v", due)
 	}
 }

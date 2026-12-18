@@ -1246,7 +1246,11 @@ func (s *Service) UpdateLabel(ctx context.Context, actor *kernel.Actor, labelID 
 		return err
 	}
 	if in.Name != nil {
-		if _, err := s.st.k.DB.W.ExecContext(ctx, `UPDATE labels SET name = ? WHERE id = ?`, strings.TrimSpace(*in.Name), labelID); err != nil {
+		name := strings.TrimSpace(*in.Name)
+		if name == "" {
+			return kernel.Invalid("label name is required")
+		}
+		if _, err := s.st.k.DB.W.ExecContext(ctx, `UPDATE labels SET name = ? WHERE id = ?`, name, labelID); err != nil {
 			return kernel.Invalid("a label with that name already exists")
 		}
 	}

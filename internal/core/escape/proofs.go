@@ -41,10 +41,6 @@ type ProofDue struct {
 	EscapeDue
 	Fix   string `json:"fix"`             // the commit the trace placed the fix at
 	Intro string `json:"intro,omitempty"` // the change the ledger blames
-	// Dirs are the other checkouts on the machine for the fix's project. The
-	// places don't say which repo they hold, so the runner picks the one whose
-	// origin is the fix's repo.
-	Dirs []string `json:"dirs,omitempty"`
 }
 
 // EscapeProofsDue lists traced fixes for a runner to prove, on a machine
@@ -70,7 +66,14 @@ func (s *Service) EscapeProofsDue(ctx context.Context, a *kernel.Actor, machine,
 		if s.projects.RequireRole(ctx, s.k.DB.R, a, pl.project, kernel.RoleEditor) != nil {
 			continue
 		}
-		due, err := s.proofsDueIn(ctx, pl.project, repo, limit)
+		wantRepo := repo
+		if pl.repo != "" {
+			if wantRepo != "" && !strings.EqualFold(wantRepo, pl.repo) {
+				continue
+			}
+			wantRepo = pl.repo
+		}
+		due, err := s.proofsDueIn(ctx, pl.project, wantRepo, limit)
 		if err != nil {
 			return nil, err
 		}

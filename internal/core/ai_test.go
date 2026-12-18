@@ -122,6 +122,12 @@ func TestAIEstimates(t *testing.T) {
 			}
 			continue
 		}
+		if tk.Task == "request_review" {
+			if tk.Model != "" {
+				t.Errorf("request_review should not default to direct opencode: %+v", tk)
+			}
+			continue
+		}
 		if tk.Model != "opencode/big-pickle" {
 			t.Errorf("task %s not defaulted: %+v", tk.Task, tk)
 		}

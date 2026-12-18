@@ -494,7 +494,9 @@ func SuggestKey(name string) string {
 	var b strings.Builder
 	if len(words) >= 2 {
 		for _, w := range words {
-			b.WriteRune(unicode.ToUpper([]rune(w)[0]))
+			if r := []rune(w)[0]; r < 128 {
+				b.WriteRune(unicode.ToUpper(r))
+			}
 			if b.Len() >= 5 {
 				break
 			}

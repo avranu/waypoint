@@ -27,6 +27,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/project"
+	"git.jmann.me/claude/waypoint/internal/core/requestreview"
 	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
@@ -136,12 +137,16 @@ type Service struct {
 	threadLocks keyedMutex
 
 	k              *kernel.Kernel
-	mailer         *email.Mailer    // no access checks: automation sends through it
-	users          *users.Store     // no access checks: sign-in, and what other domains need
-	projects       *project.Store   // no access checks: project lookups and role checks
-	pipelines      *pipeline.Store  // no access checks: review rounds & efficacy sync
-	stages         *stages.Store    // no access checks: structured multi-stage workflows (WP-2076)
-	alignmentStore *alignment.Store // no access checks: behavioral alignment engine & telemetry (WP-2277)
+	mailer         *email.Mailer        // no access checks: automation sends through it
+	users          *users.Store         // no access checks: sign-in, and what other domains need
+	projects       *project.Store       // no access checks: project lookups and role checks
+	pipelines      *pipeline.Store      // no access checks: review rounds & efficacy sync
+	stages         *stages.Store        // no access checks: structured multi-stage workflows (WP-2076)
+	alignmentStore *alignment.Store     // no access checks: behavioral alignment engine & telemetry (WP-2277)
+	reqReviews     *requestreview.Store // no access checks: async adversarial reviews on pending requests (WP-2499)
+	reqReviewSlots chan struct{}
+	reqReviewMu    sync.Mutex
+	reqReviewing   map[int64]context.CancelFunc
 
 	decideHTTP       *http.Client
 	decideOnce       sync.Once
@@ -443,17 +448,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.projectService = project.New(s.projects)
 	s.viewsService = views.New(s.k, s.projects)
 	s.escapeService = escape.New(s.k, s.projects, s.projectService, escape.Hooks{
-		SessionPlaces: func(ctx context.Context, userID int64) ([]escape.SessionPlace, error) {
-			places, err := s.sessionPlaces(ctx, userID, jobNeeds{})
-			if err != nil {
-				return nil, err
-			}
-			out := make([]escape.SessionPlace, 0, len(places))
-			for _, pl := range places {
-				out = append(out, escape.SessionPlace{Runner: pl.Runner, ProjectKey: pl.ProjectKey, Dir: pl.Dir})
-			}
-			return out, nil
-		},
+		MachinePlaces: s.escapeMachinePlaces,
 	})
 	s.slotService = slot.New(s.k)
 	s.stages = stages.NewStore(s.k)
@@ -515,6 +510,9 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.Forges = &httpForgeClient{http: forgeEgress.Client(forgeTimeout), patient: forgeEgress.Client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.StreamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)
+	s.reqReviews = requestreview.NewStore(s.k)
+	s.reqReviewSlots = make(chan struct{}, 2)
+	s.reqReviewing = map[int64]context.CancelFunc{}
 	if strings.TrimSpace(cfg.MeaningURL) != "" {
 		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.Client(meaning.Timeout), s.log, func() time.Time { return s.now() })
 	}
@@ -620,3 +618,68 @@ func nullFloat(v *float64) any {
 
 // Log returns the service's logger.
 func (s *Service) Log() *slog.Logger { return s.log }
+
+const escapeMachinePlacesSQL = `SELECT s.pid, s.repo, s.cwd
+	FROM (
+		SELECT project_id AS pid, repo, cwd, last_seen_at
+		FROM agent_sessions
+		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND lower(machine) = lower(?) AND project_id IS NOT NULL
+		UNION ALL
+		SELECT i.project_id AS pid, y.repo, y.cwd, y.last_seen_at
+		FROM agent_sessions y
+		JOIN agent_runs r ON r.session_id = y.id
+		JOIN issues i ON i.id = r.issue_id
+		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND lower(y.machine) = lower(?)
+	) s
+	GROUP BY s.pid, lower(s.repo), s.cwd
+	ORDER BY max(s.last_seen_at) DESC
+	LIMIT 500`
+
+func (s *Service) escapeMachinePlaces(ctx context.Context, userID int64, machine string) ([]escape.MachinePlace, error) {
+	var out []escape.MachinePlace
+	runners, err := s.ownerRunners(ctx, userID)
+	if err != nil || len(runners) == 0 {
+		return out, err
+	}
+	var matching []*Runner
+	for _, r := range runners {
+		if strings.EqualFold(r.Name, machine) {
+			matching = append(matching, r)
+		}
+	}
+	if len(matching) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, escapeMachinePlacesSQL, userID, machine, userID, machine)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var pid int64
+		var repo, cwd string
+		if err := rows.Scan(&pid, &repo, &cwd); err != nil {
+			return nil, err
+		}
+		dir, ok := cleanDir(cwd)
+		if !ok {
+			continue
+		}
+		needs := jobNeeds{dir: dir}
+		allowed := false
+		for _, r := range matching {
+			if runnerCanTake(r, needs) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			continue
+		}
+		out = append(out, escape.MachinePlace{ProjectID: pid, Repo: strings.TrimSpace(repo), Dir: dir})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

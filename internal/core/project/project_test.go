@@ -302,6 +302,11 @@ func TestLabelsAndPublishEvent(t *testing.T) {
 	if _, err := r.svc.CreateLabel(r.Ctx, r.admin, p.Key, LabelInput{Name: &name}); !kernel.IsInvalid(err) {
 		t.Errorf("duplicate label = %v, want Invalid", err)
 	}
+	// Empty or whitespace rename is rejected.
+	blank := "   "
+	if err := r.svc.UpdateLabel(r.Ctx, r.admin, lbl.ID, LabelInput{Name: &blank}); !kernel.IsInvalid(err) {
+		t.Errorf("blank label rename = %v, want Invalid", err)
+	}
 	renamed := "sec"
 	if err := r.svc.UpdateLabel(r.Ctx, r.admin, lbl.ID, LabelInput{Name: &renamed}); err != nil {
 		t.Fatal(err)
@@ -346,5 +351,14 @@ func TestStallPolicyValidateAndSettings(t *testing.T) {
 	var in Input
 	if err := json.Unmarshal([]byte(`{"settings":{"unknown_field":true}}`), &in); err == nil {
 		t.Error("expected unknown settings field to fail UnmarshalJSON")
+	}
+}
+
+func TestSuggestKeyAlwaysValidASCII(t *testing.T) {
+	for _, name := range []string{"Émile Dupont", "Émile Éclair", "α β", "123 Test", "Waypoint Core", "Alpha"} {
+		k := SuggestKey(name)
+		if !keyRE.MatchString(k) {
+			t.Errorf("SuggestKey(%q) = %q, fails keyRE", name, k)
+		}
 	}
 }

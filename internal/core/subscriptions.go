@@ -152,6 +152,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"goalDrift", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onGoalDriftEvent(ctx, e) }},
 				{"mergeOrder", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onMergeOrderEvent(ctx, e) }},
 				{"objective", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onObjectiveEvent(ctx, e) }},
+				{"requestReview", kinds(EvRequestCreated, EvRequestUpdated), func(ctx context.Context, _ *Actor, e *Event) { s.onRequestReviewEvent(ctx, e) }},
 			}},
 		},
 		after: []batchSpec{

@@ -74,11 +74,11 @@ const PullLinkFromLinkSQL = `el.kind = 'pull' AND p.id IN (SELECT id FROM pull_r
 // since changed (a forge can report it after the runner's first look).
 const FixUntracedSQL = `NOT EXISTS (SELECT 1 FROM fix_traces ft WHERE ft.pr_id = p.id AND (ft.fix_sha != '' OR ft.tried_merge = p.merge_sha))`
 
-// SessionPlace is a runner checkout where a user has worked on a project.
-type SessionPlace struct {
-	Runner     string
-	ProjectKey string
-	Dir        string
+// MachinePlace is an allowed runner checkout on a machine for a project and repo.
+type MachinePlace struct {
+	ProjectID int64
+	Repo      string
+	Dir       string
 }
 
 // Hooks are what the escape domain needs of domains above it (WP-ADR151 §3).
@@ -86,9 +86,10 @@ type SessionPlace struct {
 // EscapesDue and EscapeProofsDue synchronously read a user's runner checkouts
 // when filtering due fixes by machine.
 type Hooks struct {
-	// SessionPlaces returns a user's runner checkouts so EscapesDue and
-	// EscapeProofsDue can filter fixes to projects on a given machine.
-	SessionPlaces func(ctx context.Context, userID int64) ([]SessionPlace, error)
+	// MachinePlaces returns a user's allowed runner checkouts on machine so
+	// EscapesDue and EscapeProofsDue can filter fixes to mounted repos on that
+	// machine.
+	MachinePlaces func(ctx context.Context, userID int64, machine string) ([]MachinePlace, error)
 }
 
 // Service is the checked escape-ledger operations; core.Service embeds it, so
@@ -117,10 +118,15 @@ type EscapeDue struct {
 	Commits int    `json:"commits"`
 	FiledAt int64  `json:"filed_at"` // ms: the latest of its bug tasks' creation; each task's own row applies its own
 	Dir     string `json:"dir,omitempty"`
+	// Dirs are the other checkouts on the machine for the fix's project. The
+	// places may not say which repo they hold, so the runner picks the one whose
+	// origin is the fix's repo.
+	Dirs []string `json:"dirs,omitempty"`
 }
 
 type escapePlace struct {
 	project int64
+	repo    string
 	dir     string
 }
 
@@ -136,25 +142,33 @@ func (s *Service) escapeDuePlaces(ctx context.Context, a *kernel.Actor, machine 
 		}
 		return out, nil
 	}
-	if s.hooks.SessionPlaces == nil {
+	if s.hooks.MachinePlaces == nil {
 		return out, nil
 	}
-	places, err := s.hooks.SessionPlaces(ctx, a.User.ID)
+	places, err := s.hooks.MachinePlaces(ctx, a.User.ID, machine)
 	if err != nil {
 		return nil, err
 	}
+	hasTaggedRepo := map[int64]bool{}
 	for _, pl := range places {
-		if !strings.EqualFold(pl.Runner, machine) {
-			continue
+		repo := strings.TrimSpace(pl.Repo)
+		if repo != "" {
+			hasTaggedRepo[pl.ProjectID] = true
 		}
-		p, err := s.projects.ByKey(ctx, s.k.DB.R, pl.ProjectKey)
-		if errors.Is(err, kernel.ErrNotFound) {
-			continue
+		out = append(out, escapePlace{project: pl.ProjectID, repo: repo, dir: pl.Dir})
+	}
+	// If a project has repo-tagged checkouts on this machine, drop legacy
+	// repo-less session rows for that project so historical records cannot
+	// trigger broad repo-unfiltered queries that pull in unmounted repos.
+	if len(hasTaggedRepo) > 0 {
+		filtered := out[:0]
+		for _, pl := range out {
+			if pl.repo == "" && hasTaggedRepo[pl.project] {
+				continue
+			}
+			filtered = append(filtered, pl)
 		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, escapePlace{project: p.ID, dir: pl.Dir})
+		out = filtered
 	}
 	return out, nil
 }
@@ -195,23 +209,35 @@ func (s *Service) EscapesDue(ctx context.Context, a *kernel.Actor, machine, repo
 	}
 	nPlaces = len(places)
 	tPlaces = time.Since(mark)
-	seen := map[int64]bool{}
+	seen := map[int64]*EscapeDue{}
 	for _, pl := range places {
 		if s.projects.RequireRole(ctx, s.k.DB.R, a, pl.project, kernel.RoleEditor) != nil {
 			continue
 		}
+		wantRepo := repo
+		if pl.repo != "" {
+			if wantRepo != "" && !strings.EqualFold(wantRepo, pl.repo) {
+				continue
+			}
+			wantRepo = pl.repo
+		}
 		mark = time.Now()
-		due, err := s.escapesDueIn(ctx, pl.project, repo)
+		due, err := s.escapesDueIn(ctx, pl.project, wantRepo)
 		tDue += time.Since(mark)
 		if err != nil {
 			return nil, err
 		}
 		nDue += len(due)
 		for _, d := range due {
-			if len(out) >= limit || seen[d.PR] {
+			if first, known := seen[d.PR]; known {
+				if first != nil && pl.dir != "" && pl.dir != first.Dir && !slices.Contains(first.Dirs, pl.dir) {
+					first.Dirs = append(first.Dirs, pl.dir)
+				}
 				continue
 			}
-			seen[d.PR] = true
+			if len(out) >= limit {
+				continue
+			}
 			mark = time.Now()
 			ok, err := s.mayTraceFix(ctx, a, d.PR)
 			tTrace += time.Since(mark)
@@ -220,7 +246,10 @@ func (s *Service) EscapesDue(ctx context.Context, a *kernel.Actor, machine, repo
 			}
 			if ok {
 				d.Dir = pl.dir
+				seen[d.PR] = d
 				out = append(out, d)
+			} else {
+				seen[d.PR] = nil
 			}
 		}
 	}

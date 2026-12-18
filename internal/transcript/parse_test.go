@@ -571,3 +571,84 @@ func TestPerToolInputDecodingAndCoercedTypes(t *testing.T) {
 		t.Errorf("Read non-numeric limit must keep file_path and leave limit nil: %+v", rd)
 	}
 }
+
+// TestParseNewClaudeCodeRecordTypes proves WP-2516: api-request-route,
+// attachment/context_sections, attachment/auto_mode_rules, and
+// attachment/pdf_reference (including field variants and empty/malformed
+// payloads) are understood with zero unknown records and ParserVersion >= 8.
+func TestParseNewClaudeCodeRecordTypes(t *testing.T) {
+	if ParserVersion < 8 {
+		t.Fatalf("ParserVersion = %d, want >= 8", ParserVersion)
+	}
+	r := parse(t, "main",
+		j(m{"type": "api-request-route", "provider": "anthropic", "credential": "login", "sessionId": "a35c2908-bb7c-4930-b85c-c6d1d2479cb5"}),
+		j(m{"type": "attachment", "uuid": "cs1", "timestamp": ts(1), "isSidechain": false, "attachment": m{
+			"type": "context_sections",
+			"sections": []m{
+				{"name": "Memory", "text": "hello memory"},
+				{"name": "Skills", "text": "skill list"},
+			},
+		}}),
+		j(m{"type": "attachment", "uuid": "cs-empty", "timestamp": ts(2), "attachment": m{
+			"type":     "context_sections",
+			"sections": []m{},
+		}}),
+		j(m{"type": "attachment", "uuid": "cs-bad", "timestamp": ts(3), "attachment": m{
+			"type":     "context_sections",
+			"sections": "not-an-array",
+		}}),
+		j(m{"type": "attachment", "uuid": "am1", "timestamp": ts(4), "isSidechain": false, "attachment": m{
+			"type": "auto_mode_rules",
+			"text": "In auto mode an automated check reviews tool calls, so a denied call can come from that check and not from the user.",
+		}}),
+		j(m{"type": "attachment", "uuid": "pdf1", "timestamp": ts(5), "attachment": m{
+			"type":     "pdf_reference",
+			"filePath": "/docs/spec.pdf",
+		}}),
+		j(m{"type": "attachment", "uuid": "pdf2", "timestamp": ts(6), "attachment": m{
+			"type":     "pdf_reference",
+			"filename": "/docs/from-filename.pdf",
+		}}),
+		j(m{"type": "attachment", "uuid": "pdf3", "timestamp": ts(7), "attachment": m{
+			"type": "pdf_reference",
+			"path": "/docs/from-path.pdf",
+		}}),
+		j(m{"type": "attachment", "uuid": "pdf4", "timestamp": ts(8), "attachment": m{
+			"type": "pdf_reference",
+		}}),
+	)
+	if r.UnknownTotal() != 0 {
+		t.Fatalf("unexpected unknown records: %v", r.Unknown)
+	}
+	if r.Ignored["api-request-route"] != 1 {
+		t.Errorf("api-request-route ignored = %d, want 1", r.Ignored["api-request-route"])
+	}
+	if r.Ignored["attachment/auto_mode_rules"] != 1 {
+		t.Errorf("attachment/auto_mode_rules ignored = %d, want 1", r.Ignored["attachment/auto_mode_rules"])
+	}
+	if r.Ignored["attachment/context_sections"] != 1 {
+		t.Errorf("attachment/context_sections ignored (empty only) = %d, want 1", r.Ignored["attachment/context_sections"])
+	}
+	if r.Ignored["undecoded/context_sections"] != 1 {
+		t.Errorf("undecoded/context_sections = %d, want 1", r.Ignored["undecoded/context_sections"])
+	}
+	if len(r.Injected) != 6 {
+		t.Fatalf("Injected = %+v, want 6 entries (2 context_sections + 4 pdf_reference)", r.Injected)
+	}
+	if r.Injected[0].Kind != "context_sections" || r.Injected[0].Name == nil || *r.Injected[0].Name != "Memory" || r.Injected[0].Bytes == nil || *r.Injected[0].Bytes != 12 {
+		t.Errorf("context_sections[0] = %+v", r.Injected[0])
+	}
+	if r.Injected[1].Kind != "context_sections" || r.Injected[1].Name == nil || *r.Injected[1].Name != "Skills" || r.Injected[1].Bytes == nil || *r.Injected[1].Bytes != 10 {
+		t.Errorf("context_sections[1] = %+v", r.Injected[1])
+	}
+	wantPDF := []*string{ptr("/docs/spec.pdf"), ptr("/docs/from-filename.pdf"), ptr("/docs/from-path.pdf"), nil}
+	for i, want := range wantPDF {
+		got := r.Injected[2+i]
+		if got.Kind != "pdf_reference" {
+			t.Errorf("pdf[%d].Kind = %q, want pdf_reference", i, got.Kind)
+		}
+		if (got.Name == nil) != (want == nil) || (want != nil && *got.Name != *want) {
+			t.Errorf("pdf[%d].Name = %v, want %v", i, got.Name, want)
+		}
+	}
+}

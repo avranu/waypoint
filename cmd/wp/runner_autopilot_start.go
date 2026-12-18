@@ -130,6 +130,9 @@ func runnerFeatureList() []string {
 	if runtime.GOOS == "linux" {
 		out = append(out, "sandbox_drill")
 	}
+	if _, err := resolveOpenLLMsConfig(); err == nil {
+		out = append(out, core.FeatureOpenLLMs)
+	}
 	return out
 }
 

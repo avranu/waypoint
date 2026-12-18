@@ -128,3 +128,89 @@ func TestLinkedMergedPRQueryUsesIndexes(t *testing.T) {
 		}
 	}
 }
+
+// TestEscapesDueMultiRepoProjectMatchesEachCheckout proves WP-2516: when one
+// project holds multiple repos on a runner (and an unmounted repo with older
+// fixes), EscapesDue and EscapeProofsDue return every mounted repo paired with
+// its own checkout directory and do not starve them behind unmounted repos.
+func TestEscapesDueMultiRepoProjectMatchesEachCheckout(t *testing.T) {
+	e := newEscapeEnv(t)
+	now := e.clockNow()
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runners(owner_id, name, allowed_dirs, online, last_seen_at, created_at)
+		VALUES (?, 'runner1', '["/src"]', 1, ?, ?)`, e.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Two distinct repo checkouts under the SAME project on runner1, plus a
+	// legacy repo-less session row that must not broaden the query to unmounted repos.
+	for i, s := range []struct {
+		repo, cwd string
+		at        int64
+	}{
+		{"", "/src/legacy-no-repo", now.Add(-2 * time.Hour).UnixMilli()},
+		{"o/alpha", "/src/alpha", now.UnixMilli()},
+		{"o/beta", "/src/beta", now.Add(-time.Hour).UnixMilli()},
+	} {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cwd, repo, worktree, project_id, started_at, last_seen_at)
+			VALUES (?, 'runner1', ?, ?, ?, 0, ?, ?, ?)`, e.admin.User.ID, "cli-"+itoa(i), s.cwd, s.repo, e.proj.ID, s.at, s.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	addFix := func(repo string, num int, at time.Time) int64 {
+		url := "http://f.test/" + repo + "/pulls/" + itoa(num)
+		res, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO pull_requests(forge_id, repo, number, url, state, merge_sha, merged_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'merged', ?, ?, ?, ?)`, e.forge, repo, num, url, "sha"+itoa(num), at.UnixMilli(), at.UnixMilli(), at.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr, _ := res.LastInsertId()
+		bug := e.issue(e.admin, IssueInput{Project: e.proj.Key, Title: "bug " + repo + " " + itoa(num), Type: "bug"})
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+			VALUES (?, 'forgejo', 'pull', ?, ?, ?, 't', 'merged', 1)`, bug.ID, url, repo, num); err != nil {
+			t.Fatal(err)
+		}
+		return pr
+	}
+
+	addFix("o/unmounted", 1, now.Add(-10*time.Hour))
+	alphaPR := addFix("o/alpha", 2, now.Add(-2*time.Hour))
+	betaPR := addFix("o/beta", 3, now.Add(-3*time.Hour))
+
+	due, err := e.s.EscapesDue(e.ctx, e.admin, "runner1", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDir := map[string]string{}
+	for _, d := range due {
+		gotDir[d.Repo] = d.Dir
+	}
+	if len(due) != 2 || gotDir["o/alpha"] != "/src/alpha" || gotDir["o/beta"] != "/src/beta" {
+		t.Fatalf("EscapesDue = %+v (dirs %v), want o/alpha->/src/alpha and o/beta->/src/beta without o/unmounted", due, gotDir)
+	}
+
+	// Trace all three and verify EscapeProofsDue also returns both mounted repos
+	// with their exact checkouts and excludes o/unmounted.
+	for _, x := range []struct {
+		pr  int64
+		sha string
+	}{{alphaPR, "sha2"}, {betaPR, "sha3"}} {
+		if err := e.s.RecordFixTrace(e.ctx, e.admin, FixTraceInput{PR: x.pr, Machine: "runner1", TriedMerge: x.sha, Commit: x.sha, Method: "szz"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unmPR := addFix("o/unmounted", 4, now.Add(-1*time.Hour))
+	if err := e.s.RecordFixTrace(e.ctx, e.admin, FixTraceInput{PR: unmPR, Machine: "other", TriedMerge: "sha4", Commit: "sha4", Method: "szz"}); err != nil {
+		t.Fatal(err)
+	}
+	pdue, err := e.s.EscapeProofsDue(e.ctx, e.admin, "runner1", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotProofDir := map[string]string{}
+	for _, d := range pdue {
+		gotProofDir[d.Repo] = d.Dir
+	}
+	if len(pdue) != 2 || gotProofDir["o/alpha"] != "/src/alpha" || gotProofDir["o/beta"] != "/src/beta" {
+		t.Fatalf("EscapeProofsDue = %+v (dirs %v), want both mounted repos only", pdue, gotProofDir)
+	}
+}
