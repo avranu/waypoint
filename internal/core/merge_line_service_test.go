@@ -2074,7 +2074,152 @@ func TestLineBaseMovedAfterCleanEarlierHeadMerge(t *testing.T) {
 	}
 	se.line()
 	sts := se.stacks()
+	// Audit #5042.4: candidate 0 (#7 alone) has no proper prefix; its only head
+	// merged outside it, so it must record front_merged_outside.
+	if !sts[0].Ended || sts[0].EndReason != endFrontMergedOutside {
+		t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endFrontMergedOutside)
+	}
 	if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
 		t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endBaseMoved)
+	}
+}
+
+// Audit #5042.8: when an earlier head's merge_sha is recorded, candCleanPrefix
+// detects the clean merge even after more than 20 unrelated commits land on top.
+func TestLineBaseMovedAfterCleanEarlierHeadMergeBeyond20Commits(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	if len(se.made) != 2 {
+		t.Fatalf("candidates made: %v", se.madeHeads())
+	}
+	se.sg.sm.Lock()
+	se.sg.parents["merge7"] = []string{"tip-1", head7s}
+	prev := "merge7"
+	for i := 1; i <= 25; i++ {
+		c := fmt.Sprintf("unrelated-%02d", i)
+		se.sg.parents[c] = []string{prev}
+		prev = c
+	}
+	se.sg.baseTip = prev
+	se.sg.sm.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merge_sha = 'merge7', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+		t.Fatal(err)
+	}
+	se.line()
+	sts := se.stacks()
+	if !sts[0].Ended || sts[0].EndReason != endFrontMergedOutside {
+		t.Errorf("cand 0 (%s): ended=%v reason=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, endFrontMergedOutside)
+	}
+	if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+		t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endBaseMoved)
+	}
+}
+
+// Audit #5042.1: a fail-fast job labelled "Has been cancelled" whose log shows
+// a step failure (stepFailedLog) IS captured for merge-line flake filing.
+func TestLineCandRerunFailFastCancelledCheckFilesFlake(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	h7 := "7 " + head7s
+	sha := se.shas[0]
+	se.sg.setChecks(sha, CommitCheck{
+		Name:        "ci / backend (push)",
+		State:       CheckFailed,
+		ID:          501,
+		Description: "Has been cancelled",
+		URL:         "https://forge/me/app/actions/runs/" + sha + "/jobs/0",
+	})
+	se.sg.sm.Lock()
+	se.sg.logs[sha+" ci / backend (push)"] = "--- FAIL: TestFailFastFlake (0.01s)\n[runner]: exitcode '1': failure\n"
+	se.sg.sm.Unlock()
+	se.line()
+	if sts := se.stacks(); sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+		t.Fatalf("expected candRerun to capture fail-fast flake check: %+v", sts[0])
+	}
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+	if bugs := se.flakeBugs(); len(bugs) != 1 {
+		t.Fatalf("expected 1 flake bug for fail-fast cancelled check, got %v", bugs)
+	}
+}
+
+// Audit #5042.2: a candidate whose candRerun passed on the forge before every
+// head merged onto the tip still files its proven flake when lineCands ends it
+// as merged; if the rerun did NOT pass, merging heads does not file a flake.
+func TestLineCandRerunFilesFlakeWhenEndedAsMerged(t *testing.T) {
+	t.Run("passed rerun before merge files flake", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		h7 := "7 " + head7s
+		se.stackRun(0, CheckFailed, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.logs[se.shas[0]+" ci / backend (push)"] = "--- FAIL: TestMergedBeforePollFlake (0.01s)\n"
+		se.sg.sm.Unlock()
+		se.line()
+		if sts := se.stacks(); sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+			t.Fatalf("expected candRerun to store flake_rerun: %+v", sts[0])
+		}
+		// Rerun succeeds on the forge, AND #7 merges cleanly onto tip before the next line().
+		se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+		se.stackRun(0, CheckSuccess, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.parents["merge7"] = []string{"tip-1", head7s}
+		se.sg.baseTip = "merge7"
+		se.sg.sm.Unlock()
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].State != stackMerged {
+			t.Fatalf("expected candidate ended as merged: %+v", sts[0])
+		}
+		if bugs := se.flakeBugs(); len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug when rerun passed before merge, got %v", bugs)
+		}
+	})
+
+	t.Run("still-failing rerun before merge does not file flake", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		h7 := "7 " + head7s
+		se.stackRun(0, CheckFailed, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.logs[se.shas[0]+" ci / backend (push)"] = "--- FAIL: TestNotFlake (0.01s)\n"
+		se.sg.sm.Unlock()
+		se.line()
+		// Rerun is still failed; #7 merges onto tip anyway.
+		se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+		se.sg.sm.Lock()
+		se.sg.parents["merge7"] = []string{"tip-1", head7s}
+		se.sg.baseTip = "merge7"
+		se.sg.sm.Unlock()
+		se.line()
+		if bugs := se.flakeBugs(); len(bugs) != 0 {
+			t.Fatalf("expected 0 flake bugs when rerun did not pass, got %v", bugs)
+		}
+	})
+}
+
+// Review c10585: failing to mark the front ready on a passed candidate records
+// endReadyFailed ("ready_failed"), not endLineChanged.
+func TestLineMarkReadyFailureRecordsReadyFailed(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	se.stackRun(0, CheckSuccess, treeA, "7 "+head7s)
+	se.s.Forges = &failStackStatusOnce{shipForge: se.sg}
+	se.line()
+	sts := se.stacks()
+	if !sts[0].Ended || sts[0].EndReason != endReadyFailed {
+		t.Errorf("cand 0: ended=%v reason=%q note=%q, want %q", sts[0].Ended, sts[0].EndReason, sts[0].Note, endReadyFailed)
 	}
 }

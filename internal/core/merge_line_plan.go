@@ -89,6 +89,7 @@ const (
 	endHeadMovedAhead     = "head_moved_ahead"
 	endReordered          = "reordered"
 	endRefused            = "refused"
+	endReadyFailed        = "ready_failed"
 	endDuplicate          = "duplicate"
 	endBatchSplit         = "batch_split"
 	endUnreadable         = "unreadable"

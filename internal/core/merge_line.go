@@ -635,6 +635,11 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		}
 		st.Merged = m
 		if m == len(st.Heads) {
+			if st.RerunAt != 0 && st.FlakeRerun != "" {
+				if st.State == stackPassed || st.State == stackReady || (st.State == stackRunning && s.pollCand(ctx, ls.f, st).state == candPassed) {
+					s.candFlakeProven(ctx, st)
+				}
+			}
 			if err := s.candEnd(ctx, ls.f, st, stackMerged, endMerged, "every head merged"); err != nil {
 				return fmt.Errorf("end a merged candidate: %w", err)
 			}
@@ -1000,6 +1005,9 @@ func (s *Service) readyCand(ctx context.Context, pr *PullRequest, tip string) *q
 // the chain the candidate's run vouches for; the candidate ends when its last
 // head merged.
 func (s *Service) candMergedOn(ctx context.Context, f *Forge, pr *PullRequest, st *queueStack, merged string) {
+	if st.RerunAt != 0 && st.FlakeRerun != "" && (st.State == stackPassed || st.State == stackReady) {
+		s.candFlakeProven(ctx, st)
+	}
 	last := st.Merged == len(st.Heads)-1
 	defer func() {
 		if last {
@@ -1093,6 +1101,9 @@ func (s *Service) lineAct(ctx context.Context, ls *lineState, a lineAction) erro
 			state := stackCancelled
 			if isLineChangeEnd(reason) {
 				if s.restMerged(ctx, st) {
+					if st.RerunAt != 0 && st.FlakeRerun != "" && (st.State == stackPassed || st.State == stackReady || ls.polls[st.ID].state == candPassed) {
+						s.candFlakeProven(ctx, st)
+					}
 					reason, state = endMerged, stackMerged
 				} else {
 					reason, note = s.lineChangedWhy(ctx, ls, st, reason, note)
@@ -1161,26 +1172,27 @@ func (s *Service) restMerged(ctx context.Context, st *queueStack) bool {
 // the candidate's chain (front_merged_outside), or a head that left the line
 // because its SHA moved (head_moved_ahead / head_moved) (WP-2520).
 func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueStack, reason, why string) (string, string) {
-	lookupPR := func(prID int64) (state, headSHA string, ok bool) {
+	lookupPR := func(prID int64) (state, headSHA, mergeSHA string, ok bool) {
 		if p := ls.prs[prID]; p != nil {
-			return p.State, p.HeadSHA, true
+			return p.State, p.HeadSHA, p.MergeSHA, true
 		}
 		for _, p := range ls.dropped {
 			if p.ID == prID {
-				return p.State, p.HeadSHA, true
+				return p.State, p.HeadSHA, p.MergeSHA, true
 			}
 		}
-		if err := s.db.R.QueryRowContext(ctx, `SELECT state, head_sha FROM pull_requests WHERE id = ?`, prID).Scan(&state, &headSHA); err == nil {
-			return state, headSHA, true
+		if err := s.db.R.QueryRowContext(ctx, `SELECT state, head_sha, merge_sha FROM pull_requests WHERE id = ?`, prID).Scan(&state, &headSHA, &mergeSHA); err == nil {
+			return state, headSHA, mergeSHA, true
 		}
-		return "", "", false
+		return "", "", "", false
 	}
 	if st.Merged < 0 {
-		// Skip any prefix of st.Heads that already merged cleanly onto
-		// st.BaseSHA before an unrelated commit moved the base (Audit #4967.5).
-		start := s.candCleanPrefix(ctx, ls.f, st, ls.tip)
+		// Skip any strict prefix of st.Heads that already merged cleanly onto
+		// st.BaseSHA before an unrelated commit moved the base (Audit #4967.5,
+		// #5042.4, #5042.8). A single-head candidate has no proper prefix.
+		start := s.candCleanPrefix(ctx, ls.f, st, ls.tip, lookupPR)
 		for _, h := range st.Heads[start:] {
-			if state, _, ok := lookupPR(h.PRID); ok && state == "merged" {
+			if state, _, _, ok := lookupPR(h.PRID); ok && state == "merged" {
 				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", h.Number)
 			}
 		}
@@ -1192,7 +1204,7 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 	rest := st.Heads[st.Merged:]
 	var ownMoved *stackHead
 	for i, h := range rest {
-		state, sha, ok := lookupPR(h.PRID)
+		state, sha, _, ok := lookupPR(h.PRID)
 		if !ok {
 			continue
 		}
@@ -1213,11 +1225,25 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 	return reason, why
 }
 
-// candCleanPrefix walks first-parent ancestors of tip (bounded) to find the
-// largest prefix of st.Heads that merged cleanly onto st.BaseSHA before an
-// unrelated commit moved the base past that chain.
-func (s *Service) candCleanPrefix(ctx context.Context, f *Forge, st *queueStack, tip string) int {
-	if tip == "" || len(st.Heads) == 0 {
+// candCleanPrefix finds the largest strict prefix (1..len(st.Heads)-1) of
+// st.Heads that merged cleanly onto st.BaseSHA before an unrelated commit
+// moved the base past that chain. It checks each merged head's recorded
+// merge_sha directly first (independent of how many later commits landed) and
+// falls back to a bounded first-parent walk from tip when merge_sha is empty.
+func (s *Service) candCleanPrefix(ctx context.Context, f *Forge, st *queueStack, tip string, lookupPR func(int64) (state, headSHA, mergeSHA string, ok bool)) int {
+	if len(st.Heads) <= 1 {
+		return 0
+	}
+	for m := len(st.Heads) - 1; m >= 1; m-- {
+		state, _, mergeSHA, ok := lookupPR(st.Heads[m-1].PRID)
+		if !ok || state != "merged" || mergeSHA == "" {
+			continue
+		}
+		if ok, err := s.stackChainN(ctx, f, st, mergeSHA, m); err == nil && ok {
+			return m
+		}
+	}
+	if tip == "" {
 		return 0
 	}
 	cur := tip
@@ -1231,7 +1257,7 @@ func (s *Service) candCleanPrefix(ctx context.Context, f *Forge, st *queueStack,
 		if sameSHA(parent, st.BaseSHA) {
 			return 0
 		}
-		for m := len(st.Heads); m >= 1; m-- {
+		for m := len(st.Heads) - 1; m >= 1; m-- {
 			if ok, err := s.stackChainN(ctx, f, st, parent, m); err == nil && ok {
 				return m
 			}
@@ -1379,7 +1405,7 @@ func (s *Service) lineMergeAct(ctx context.Context, ls *lineState, a lineAction)
 					}
 					s.postStackFailure(ctx, ls.f, pr, st, "Waypoint couldn't mark it ready on the candidate")
 					//wplint:ignore blankerr candEndAs logs a failed end; it returns here either way, and the candidate, live and not ready, is planned again next step
-					_ = s.candEnd(ctx, ls.f, st, stackCancelled, endLineChanged, "couldn't mark it ready: "+excerpt(err.Error(), 120))
+					_ = s.candEnd(ctx, ls.f, st, stackCancelled, endReadyFailed, "couldn't mark it ready: "+excerpt(err.Error(), 120))
 					return
 				}
 			}

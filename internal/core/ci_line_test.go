@@ -29,6 +29,7 @@ func TestCILineReason(t *testing.T) {
 		{stackFailed, endLost, "no job log of its run could be read after 120 minutes", "no CI status"},
 		{stackFailed, endNoMerge, "the run's log didn't record the merged heads", "merge unverified"},
 		{stackFailed, endRefused, "the forge refused the merge: 405", "refused by the forge"},
+		{stackCancelled, endReadyFailed, "couldn't mark it ready: 502", "couldn't mark ready"},
 		{stackCancelled, endUnreadable, "row could not be read", "row unreadable"},
 		{stackCancelled, "", "#7's head moved", "head moved"},
 		{stackCancelled, "", "#9 merged at another head", "head moved"},

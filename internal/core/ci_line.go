@@ -127,6 +127,8 @@ func ciLineReason(state, endReason, note string) string {
 		return "checks failed"
 	case endRefused:
 		return "refused by the forge"
+	case endReadyFailed:
+		return "couldn't mark ready"
 	case endNoMerge:
 		return "merge unverified"
 	case endHeadMoved:

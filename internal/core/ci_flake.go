@@ -471,20 +471,16 @@ func appendFlakeChecks(b *strings.Builder, checks []flakeCheck) {
 }
 
 // candFlakeChecks reads a merge-line candidate's failed checks and their logs
-// before candRerun replaces them on the forge. Cancelled checks, derived
-// aggregate failures, and runner faults are excluded so only test/check flakes
-// are recorded (WP-2520).
+// before candRerun replaces them on the forge. Cancelled checks without a step
+// failure in their log, derived aggregate failures, and runner faults are
+// excluded so only real test/check flakes (including fail-fast jobs whose own
+// step failed, WP-424) are recorded (WP-2520).
 func (s *Service) candFlakeChecks(ctx context.Context, f *Forge, st *queueStack, poll candPoll) []flakeCheck {
 	var failed []CommitCheck
-	hadFiltered := false
 	if cl, ok := s.Forges.(ForgeChecks); ok && st.CommitSHA != "" {
 		if all, err := cl.CommitChecks(ctx, f, st.Repo, st.CommitSHA); err == nil {
 			for _, c := range dropSuperseded(all) {
 				if ownCheck(c.Name) || c.State != CheckFailed {
-					continue
-				}
-				if cancelledCheck(c.Description) {
-					hadFiltered = true
 					continue
 				}
 				failed = append(failed, c)
@@ -495,21 +491,29 @@ func (s *Service) candFlakeChecks(ctx context.Context, f *Forge, st *queueStack,
 	jl, hasLogs := s.Forges.(ForgeJobLogs)
 	buildCheck := func(c CommitCheck) (flakeCheck, bool) {
 		fc := flakeCheck{Name: c.Name, URL: c.URL}
+		var log string
 		if hasLogs {
-			if log, err := jl.JobLog(ctx, f, st.Repo, st.CommitSHA, c); err == nil && log != "" {
-				if derivedFailure(log) {
-					return flakeCheck{}, false
-				}
-				lines := cleanLog(log)
-				if findRunnerFault(lines) != nil {
-					return flakeCheck{}, false
-				}
-				fc.Tests = failingTests(lines)
-				fc.Excerpt = strings.ToValidUTF8(excerptKeepLines(failingExcerpt(log, 60).Text, flakeExcerptMax), "")
+			if l, err := jl.JobLog(ctx, f, st.Repo, st.CommitSHA, c); err == nil {
+				log = l
 			}
+		}
+		if cancelledCheck(c.Description) && !stepFailedLog(log) {
+			return flakeCheck{}, false
+		}
+		if log != "" {
+			if derivedFailure(log) {
+				return flakeCheck{}, false
+			}
+			lines := cleanLog(log)
+			if findRunnerFault(lines) != nil {
+				return flakeCheck{}, false
+			}
+			fc.Tests = failingTests(lines)
+			fc.Excerpt = strings.ToValidUTF8(excerptKeepLines(failingExcerpt(log, 60).Text, flakeExcerptMax), "")
 		}
 		return fc, true
 	}
+	hadFiltered := false
 	var out []flakeCheck
 	for _, c := range failed {
 		fc, ok := buildCheck(c)
@@ -519,7 +523,7 @@ func (s *Service) candFlakeChecks(ctx context.Context, f *Forge, st *queueStack,
 		}
 		out = append(out, fc)
 	}
-	if len(out) == 0 && !hadFiltered && poll.check.Name != "" && !ownCheck(poll.check.Name) && !cancelledCheck(poll.check.Description) {
+	if len(out) == 0 && !hadFiltered && poll.check.Name != "" && !ownCheck(poll.check.Name) {
 		if fc, ok := buildCheck(poll.check); ok {
 			out = append(out, fc)
 		}

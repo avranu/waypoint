@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -506,20 +504,20 @@ type CIHistoryStats struct {
 	// OpenMergeP50 is opened to merged, whole: what a pull request waited
 	// from its opening, `wp pr flow` splits it by stage (WP-1910).
 	OpenMergeP50 *int64 `json:"open_merge_p50"`
-	// First-attempt CI pass rate: completed non-cancelled runs/heads that
-	// passed without any rerun (manual_reruns, failed job retry, or candRerun)
-	// (WP-2520).
+	// First-attempt CI pass rate: completed full-tier non-cancelled runs that
+	// passed without any rerun (failed/cancelled job attempt in ci_jobs,
+	// ci_heads.manual_reruns, or queue_stacks.reran) (WP-2520).
 	FirstAttemptTotal  int      `json:"first_attempt_total,omitempty"`
 	FirstAttemptPassed int      `json:"first_attempt_passed,omitempty"`
 	FirstAttemptRate   *float64 `json:"first_attempt_rate,omitempty"`
-	// Main-branch green rate: completed non-cancelled runs on the default
-	// branch that passed (WP-2520).
+	// Main-branch green rate: completed full-tier non-cancelled push runs on
+	// the default branch that passed (WP-2520).
 	MainRuns       int      `json:"main_runs,omitempty"`
 	MainRunsPassed int      `json:"main_runs_passed,omitempty"`
 	MainGreenRate  *float64 `json:"main_green_rate,omitempty"`
 	// Revert / main-repair rate on the default branch: distinct revert
-	// commits/PRs and red-to-green repair merges over default-branch landings
-	// (WP-2520).
+	// commits/PRs and red-to-green repair merges over default-branch push
+	// landings (WP-2520).
 	MainLandings     int      `json:"main_landings,omitempty"`
 	Reverts          int      `json:"reverts,omitempty"`
 	MainRepairs      int      `json:"main_repairs,omitempty"`
@@ -551,8 +549,6 @@ type CIHistoryJobDiff struct {
 type ciStatsAcc struct {
 	st                       CIHistoryStats
 	waits, runs, merge, open []float64
-	mainPRSHAs               map[string]bool
-	unlinkedPRCount          int
 	mainRunKeys              map[string]bool
 	revertKeys               map[string]bool
 	repairKeys               map[string]bool
@@ -561,7 +557,6 @@ type ciStatsAcc struct {
 func newCIStatsAcc(from, to time.Time) *ciStatsAcc {
 	return &ciStatsAcc{
 		st:          CIHistoryStats{From: from, To: to},
-		mainPRSHAs:  map[string]bool{},
 		mainRunKeys: map[string]bool{},
 		revertKeys:  map[string]bool{},
 		repairKeys:  map[string]bool{},
@@ -598,37 +593,12 @@ func (a *ciStatsAcc) done() CIHistoryStats {
 		}
 		st.RevertRepair = len(union)
 	}
-	unmatchedRuns := 0
-	for k := range a.mainRunKeys {
-		if !a.mainPRSHAs[k] {
-			unmatchedRuns++
-		}
-	}
-	st.MainLandings = len(a.mainPRSHAs) + max(a.unlinkedPRCount, unmatchedRuns)
-	if st.MainLandings < st.RevertRepair {
-		st.MainLandings = st.RevertRepair
-	}
+	st.MainLandings = len(a.mainRunKeys)
 	if st.MainLandings > 0 {
 		v := float64(st.RevertRepair) / float64(st.MainLandings)
 		st.RevertRepairRate = &v
 	}
 	return st
-}
-
-// mergePRNumRE matches PR numbers in Forgejo/GitHub merge and squash commit
-// subjects: "Merge pull request '…' (#13)", "Merge pull request #13", or "… (#13)".
-var mergePRNumRE = lazyre.New(`(?i)(?:merge pull request\s+#|\(#)(\d+)\b`)
-
-func mergePRNumber(title string) int {
-	m := mergePRNumRE.FindStringSubmatch(title)
-	if m == nil {
-		return 0
-	}
-	n, err := strconv.Atoi(m[1])
-	if err != nil || n <= 0 {
-		return 0
-	}
-	return n
 }
 
 // isRevertTitle reports whether a pull request or commit title describes a
@@ -816,19 +786,17 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		durs, before []float64
 	}
 	jobs := map[string]*jobAcc{}
-	runFailedJob := map[string]bool{}
-	shaFailedJob := map[string]bool{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, run_number, sha, workflow, name, tier, status, started_at, ended_at, wait_s, coalesce(step_failed, 0)
+	runHadPriorFailure := map[string]bool{}
+	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, run_number, workflow, name, tier, status, started_at, ended_at, wait_s
 		FROM ci_jobs WHERE started_at >= ? AND status != 'skipped'`, from.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var fid, runNum, started, ended int64
-		var repo, sha, workflow, name, tier, status string
+		var repo, workflow, name, tier, status string
 		var wait sql.NullInt64
-		var stepFailed int
-		if err := rows.Scan(&fid, &repo, &runNum, &sha, &workflow, &name, &tier, &status, &started, &ended, &wait, &stepFailed); err != nil {
+		if err := rows.Scan(&fid, &repo, &runNum, &workflow, &name, &tier, &status, &started, &ended, &wait); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -837,13 +805,11 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			continue
 		}
 		rk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo)
-		if status == "failure" || stepFailed == 1 {
-			if runNum > 0 {
-				runFailedJob[rk+"|"+strconv.FormatInt(runNum, 10)] = true
-			}
-			if sha != "" {
-				shaFailedJob[rk+"|"+strings.ToLower(sha)] = true
-			}
+		// Any failed or cancelled non-skipped job on a run means a later
+		// status='success' on that run came from a rerun (including fail-fast
+		// cancelled jobs before or after readStepFailed runs).
+		if runNum > 0 && (status == "failure" || status == "cancelled") {
+			runHadPriorFailure[rk+"|"+strconv.FormatInt(runNum, 10)] = true
 		}
 		start := msTime(started)
 		dur := float64(max(0, ended-started)) / 1000
@@ -906,42 +872,25 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		h.Jobs = h.Jobs[:ciHistoryJobsMax]
 	}
 
-	type settledHead struct {
-		shaKey       string
-		state        string
-		manualReruns int
-		at           time.Time
-	}
 	manualReruns := map[string]int{}
-	var settledHeads []settledHead
 	headSince := from.Add(-24 * time.Hour).UnixMilli()
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, sha, state, seen_at, coalesce(settled_at, 0), manual_reruns
-		FROM ci_heads WHERE seen_at >= ? OR settled_at >= ?`, headSince, from.UnixMilli())
+	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, sha, manual_reruns
+		FROM ci_heads WHERE manual_reruns > 0 AND (seen_at >= ? OR settled_at >= ?)`, headSince, from.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var fid, seen, settled int64
-		var repo, sha, state string
+		var fid int64
+		var repo, sha string
 		var manual int
-		if err := rows.Scan(&fid, &repo, &sha, &state, &seen, &settled, &manual); err != nil {
+		if err := rows.Scan(&fid, &repo, &sha, &manual); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if _, ok := want(fid, repo); !ok {
+		if _, ok := want(fid, repo); !ok || sha == "" {
 			continue
 		}
-		rk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo)
-		sk := rk + "|" + strings.ToLower(sha)
-		if manual > 0 {
-			manualReruns[sk] = manual
-		}
-		if state == CIPassed || state == CIFailed {
-			at := msTime(stdcmp.Or(settled, seen))
-			if !at.Before(from) {
-				settledHeads = append(settledHeads, settledHead{shaKey: sk, state: state, manualReruns: manual, at: at})
-			}
-		}
+		manualReruns[strconv.FormatInt(fid, 10)+"|"+strings.ToLower(repo)+"|"+strings.ToLower(sha)] = manual
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -975,18 +924,16 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		sha    string
 	}
 	prevMain := map[string]mainPrev{}
-	runCoveredSHA := map[string]bool{}
-	runSHAForPR := map[string]string{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, stopped_at FROM ci_runs
-		WHERE created_at >= ? AND status IN ('success', 'failure', 'cancelled') ORDER BY created_at, number`, from.Add(-7*24*time.Hour).UnixMilli())
+	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, workflow, event, ref, sha, title, status, created_at, stopped_at FROM ci_runs
+		WHERE created_at >= ? AND tier = '' AND status IN ('success', 'failure', 'cancelled') ORDER BY created_at, number`, from.Add(-7*24*time.Hour).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var fid, num, created int64
 		var stopped sql.NullInt64
-		var repo, workflow, event, ref, sha, title, tier, status string
-		if err := rows.Scan(&fid, &repo, &num, &workflow, &event, &ref, &sha, &title, &tier, &status, &created, &stopped); err != nil {
+		var repo, workflow, event, ref, sha, title, status string
+		if err := rows.Scan(&fid, &repo, &num, &workflow, &event, &ref, &sha, &title, &status, &created, &stopped); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -998,11 +945,6 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		onMain := status != "cancelled" && event == "push" && isDefault(rk, ref)
 		isRepair := false
 		if onMain {
-			if sha != "" {
-				if prNum := mergePRNumber(title); prNum > 0 {
-					runSHAForPR[rk+"|"+strconv.Itoa(prNum)] = strings.ToLower(sha)
-				}
-			}
 			wfKey := rk + "|" + workflow
 			if prev, ok := prevMain[wfKey]; ok && prev.status == "failure" && status == "success" && (prev.sha == "" || sha == "" || !sameSHA(prev.sha, sha)) {
 				isRepair = true
@@ -1013,23 +955,15 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			continue
 		}
 		buckets := into(at)
-		if tier == "" {
-			for _, a := range buckets {
-				a.st.Runs++
-				if status == "success" && stopped.Valid && stopped.Int64 > created {
-					a.runs = append(a.runs, float64(stopped.Int64-created)/1000)
-				}
+		for _, a := range buckets {
+			a.st.Runs++
+			if status == "success" && stopped.Valid && stopped.Int64 > created {
+				a.runs = append(a.runs, float64(stopped.Int64-created)/1000)
 			}
 		}
-		sk := rk + "|" + strings.ToLower(sha)
-		if sha != "" {
-			// Any finished run (including cancelled) covers this SHA so a
-			// cancelled PR run whose ci_heads settled to failed does not leak
-			// into FirstAttemptTotal via settledHeads.
-			runCoveredSHA[sk] = true
-		}
 		if status != "cancelled" {
-			firstPass := status == "success" && !runFailedJob[rk+"|"+strconv.FormatInt(num, 10)] &&
+			sk := rk + "|" + strings.ToLower(sha)
+			firstPass := status == "success" && !runHadPriorFailure[rk+"|"+strconv.FormatInt(num, 10)] &&
 				(sha == "" || (manualReruns[sk] == 0 && !candReruns[sk]))
 			for _, a := range buckets {
 				a.st.FirstAttemptTotal++
@@ -1064,20 +998,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		return nil, err
 	}
 
-	for _, sh := range settledHeads {
-		if runCoveredSHA[sh.shaKey] {
-			continue
-		}
-		firstPass := sh.state == CIPassed && sh.manualReruns == 0 && !shaFailedJob[sh.shaKey] && !candReruns[sh.shaKey]
-		for _, a := range into(sh.at) {
-			a.st.FirstAttemptTotal++
-			if firstPass {
-				a.st.FirstAttemptPassed++
-			}
-		}
-	}
-
-	if err := s.ciHistoryMerges(ctx, from, want, isDefault, runSHAForPR, into); err != nil {
+	if err := s.ciHistoryMerges(ctx, from, want, isDefault, into); err != nil {
 		return nil, err
 	}
 
@@ -1088,8 +1009,8 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	return h, nil
 }
 
-func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func(int64, string) (string, bool), isDefault func(string, string) bool, runSHAForPR map[string]string, into func(time.Time) []*ciStatsAcc) error {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id, p.number, p.forge_id, p.repo, p.base_ref, p.title, p.merge_sha, p.merged_at,
+func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func(int64, string) (string, bool), isDefault func(string, string) bool, into func(time.Time) []*ciStatsAcc) error {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.forge_id, p.repo, p.base_ref, p.title, p.merge_sha, p.merged_at,
 		  coalesce((SELECT min(b.created_at) FROM babysits b WHERE b.pr_id = p.id), 0), coalesce(p.opened_at, p.updated_at)
 		FROM pull_requests p WHERE p.state = 'merged' AND p.merged_at >= ?
 		ORDER BY p.merged_at`, from.Add(-7*24*time.Hour).UnixMilli())
@@ -1099,10 +1020,9 @@ func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func
 	defer rows.Close()
 	last := map[string]int64{}
 	for rows.Next() {
-		var prID, fid, merged, start, opened int64
-		var prNum int
+		var fid, merged, start, opened int64
 		var repo, base, title, mergeSHA string
-		if err := rows.Scan(&prID, &prNum, &fid, &repo, &base, &title, &mergeSHA, &merged, &start, &opened); err != nil {
+		if err := rows.Scan(&fid, &repo, &base, &title, &mergeSHA, &merged, &start, &opened); err != nil {
 			return err
 		}
 		if _, ok := want(fid, repo); !ok {
@@ -1120,15 +1040,9 @@ func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func
 		if at.Before(from) {
 			continue
 		}
-		onMain := isDefault(rk, base)
-		revert := onMain && isRevertTitle(title)
-		sha := strings.ToLower(mergeSHA)
-		if sha == "" && onMain && prNum > 0 {
-			sha = runSHAForPR[rk+"|"+strconv.Itoa(prNum)]
-		}
-		prKey := rk + "|pr|" + strconv.FormatInt(prID, 10)
-		if sha != "" {
-			prKey = rk + "|sha|" + sha
+		shaKey := ""
+		if mergeSHA != "" && isDefault(rk, base) && isRevertTitle(title) {
+			shaKey = rk + "|sha|" + strings.ToLower(mergeSHA)
 		}
 		for _, a := range into(at) {
 			a.st.Merges++
@@ -1138,15 +1052,8 @@ func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func
 			if merged > openedAt {
 				a.open = append(a.open, float64(merged-openedAt)/1000)
 			}
-			if onMain {
-				if sha != "" {
-					a.mainPRSHAs[prKey] = true
-				} else {
-					a.unlinkedPRCount++
-				}
-				if revert {
-					a.revertKeys[prKey] = true
-				}
+			if shaKey != "" && a.mainRunKeys[shaKey] {
+				a.revertKeys[shaKey] = true
 			}
 		}
 	}

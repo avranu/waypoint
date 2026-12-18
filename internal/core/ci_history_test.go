@@ -410,8 +410,8 @@ func TestCIHistoryHealthRates(t *testing.T) {
 	addJob(107, 7, "sha6", "success", 10)
 
 	// 2. Non-main runs exercising all rerun disqualifiers for first-attempt pass rate:
-	// Run 8: PR run passed, but ci_heads.manual_reruns = 1 -> NOT first-attempt pass
-	addRun(8, "pull_request", "refs/pull/20/merge", "prsha8", "PR 20", "draft", "success", 8)
+	// Run 8: full-tier PR run passed, but ci_heads.manual_reruns = 1 -> NOT first-attempt pass
+	addRun(8, "pull_request", "refs/pull/20/merge", "prsha8", "PR 20", "", "success", 8)
 	exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns) VALUES (?, 'acme/app', 'prsha8', 'passed', ?, ?, 1)`, f.ID, ts(8), ts(8))
 
 	// Run 9: PR run passed after a failed job was rerun (ci_jobs has failure on run 9) -> NOT first-attempt pass
@@ -425,11 +425,11 @@ func TestCIHistoryHealthRates(t *testing.T) {
 	exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, reran, created_at)
 		VALUES (?, 'acme/app', 'main', 220, 'sha6', '[]', 0, 'wp-queue/main/22-1', 'candsha10', 'passed', ?, ?)`, f.ID, ts(6), ts(6))
 
-	// Standalone ci_heads (no matching ci_runs row):
-	// headA: passed with manual_reruns=0 -> first-attempt pass
-	exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns) VALUES (?, 'acme/app', 'headA', 'passed', ?, ?, 0)`, f.ID, ts(5), ts(5))
-	// headB: passed with manual_reruns=1 -> NOT first-attempt pass
-	exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns) VALUES (?, 'acme/app', 'headB', 'passed', ?, ?, 1)`, f.ID, ts(4), ts(4))
+	// Run 11: full-tier PR run passed cleanly on first attempt -> first-attempt pass
+	addRun(11, "pull_request", "refs/pull/23/merge", "prsha11", "PR 23", "", "success", 5)
+
+	// Run 12: draft-tier run -> excluded from full-tier Runs and FirstAttemptTotal (c10634)
+	addRun(12, "pull_request", "refs/pull/24/merge", "prsha12", "PR 24", "draft", "failure", 4)
 
 	h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
 	if err != nil {
@@ -440,12 +440,11 @@ func TestCIHistoryHealthRates(t *testing.T) {
 	if st.MainRuns != 6 || st.MainRunsPassed != 4 || st.MainGreenRate == nil || *st.MainGreenRate != 4.0/6.0 {
 		t.Errorf("main green: %d/%d rate=%v, want 4/6", st.MainRunsPassed, st.MainRuns, st.MainGreenRate)
 	}
-	// First-attempt pass rate:
-	// Non-cancelled runs: 1(pass1), 2(fail), 4(pass1), 5(pass1), 6(fail), 7(pass1), 8(manual_reruns), 9(failed job), 10(candRerun) = 9 runs (4 pass1)
-	// + standalone heads: headA(pass1), headB(manual_reruns) = 2 heads (1 pass1)
-	// Total: 5 / 11
-	if st.FirstAttemptTotal != 11 || st.FirstAttemptPassed != 5 || st.FirstAttemptRate == nil || *st.FirstAttemptRate != 5.0/11.0 {
-		t.Errorf("first-attempt: %d/%d rate=%v, want 5/11", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptRate)
+	// First-attempt pass rate (full-tier non-cancelled runs):
+	// 1(pass1), 2(fail), 4(pass1), 5(pass1), 6(fail), 7(pass1), 8(manual_reruns), 9(failed job), 10(candRerun), 11(pass1) = 10 runs (5 pass1)
+	// Run 3 (cancelled) and Run 12 (draft tier) are excluded.
+	if st.FirstAttemptTotal != 10 || st.FirstAttemptPassed != 5 || st.FirstAttemptRate == nil || *st.FirstAttemptRate != 5.0/10.0 {
+		t.Errorf("first-attempt: %d/%d rate=%v, want 5/10", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptRate)
 	}
 	// Revert / main-repair rate:
 	// Landings: sha1..sha6 = 6
@@ -602,6 +601,148 @@ func TestCIHistoryHealthRatesAudit4967(t *testing.T) {
 		}
 		if h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 0 {
 			t.Errorf("fail-fast rerun counted as first-attempt pass: %d/%d, want 0/1", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+	})
+}
+
+// Audit #5042 & c10634 regressions for single-source CIHistory health rates:
+// - 5042.3: empty merge_sha with revert run title lacking (#N) does not double-count reverts
+// - 5042.5: a later commit mentioning (#N) does not attach the wrong SHA or corrupt landings/reverts
+// - 5042.6: a cancelled job with step_failed IS NULL immediately disqualifies first-attempt pass
+// - 5042.7: cancelled ci_runs + ci_heads does not leak or distort first-attempt counts; real full-tier runs count cleanly
+// - 5042.9: unlinked PRs with cancelled/missing runs do not collapse or distort MainLandings
+// - c10634: draft-tier runs are excluded from FirstAttemptTotal and MainRuns
+func TestCIHistoryHealthRatesAudit5042(t *testing.T) {
+	setup := func(t *testing.T) (*env, *Forge, time.Time, func(string, ...any)) {
+		t.Helper()
+		e := newEnv(t)
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		a, _, _ := newAPIFake(t, "forgejo")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		return e, f, now, exec
+	}
+
+	t.Run("empty merge_sha revert without PR number in run title counts once (5042.3)", func(t *testing.T) {
+		e, f, now, exec := setup(t)
+		t0 := now.Add(-4 * time.Hour).UnixMilli()
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, merge_sha, state, created_at, updated_at, opened_at, merged_at)
+			VALUES (?, 'acme/app', 13, 'u13', 'Revert "Add feature"', 'main', '', 'merged', 0, 0, ?, ?)`, f.ID, t0-3600000, t0)
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha13', 'Revert "Add feature"', '', 'success', ?)`, f.ID, t0)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.Reverts != 1 || h.Now.RevertRepair != 1 || h.Now.MainLandings != 1 {
+			t.Errorf("got reverts=%d union=%d landings=%d, want 1/1/1", h.Now.Reverts, h.Now.RevertRepair, h.Now.MainLandings)
+		}
+	})
+
+	t.Run("follow-up commit mentioning (#N) does not corrupt earlier PR landing or revert (5042.5)", func(t *testing.T) {
+		e, f, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, merge_sha, state, created_at, updated_at, opened_at, merged_at)
+			VALUES (?, 'acme/app', 13, 'u13', 'Revert "Add feature"', 'main', '', 'merged', 0, 0, ?, ?)`, f.ID, ts(7), ts(6))
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha13', 'Revert "Add feature" (#13)', '', 'success', ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha14', 'Follow-up (#13)', '', 'success', ?)`,
+			f.ID, ts(6), f.ID, ts(4))
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.Reverts != 1 || h.Now.MainLandings != 2 {
+			t.Errorf("got reverts=%d landings=%d, want 1/2", h.Now.Reverts, h.Now.MainLandings)
+		}
+	})
+
+	t.Run("cancelled job with NULL step_failed immediately disqualifies first-attempt pass (5042.6)", func(t *testing.T) {
+		e, f, now, exec := setup(t)
+		t0 := now.Add(-3 * time.Hour).UnixMilli()
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 20, 'ci.yml', 'pull_request', 'refs/pull/20/merge', 's20', 'PR 20', '', 'success', ?)`, f.ID, t0)
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed) VALUES
+			(?, 'acme/app', 1, 20, 'ci.yml', 'backend', 'pull_request', 'refs/pull/20/merge', 's20', '', 'cancelled', ?, ?, NULL),
+			(?, 'acme/app', 2, 20, 'ci.yml', 'backend', 'pull_request', 'refs/pull/20/merge', 's20', '', 'success', ?, ?, NULL)`,
+			f.ID, t0, t0+60000, f.ID, t0+120000, t0+180000)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 0 {
+			t.Errorf("NULL step_failed cancelled job counted as first-attempt pass: %d/%d, want 0/1", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+	})
+
+	t.Run("cancelled run and later passing run on same SHA counts the passing run (5042.7)", func(t *testing.T) {
+		e, f, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'pull_request', 'refs/pull/1/merge', 's1', 'PR 1', '', 'cancelled', ?),
+			(?, 'acme/app', 2, 'ci.yml', 'pull_request', 'refs/pull/1/merge', 's1', 'PR 1', '', 'success', ?)`,
+			f.ID, ts(5), f.ID, ts(4))
+		exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns)
+			VALUES (?, 'acme/app', 's1', 'passed', ?, ?, 0)`, f.ID, ts(5), ts(4))
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 1 {
+			t.Errorf("got %d/%d, want 1/1", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+	})
+
+	t.Run("MainLandings counts completed default-branch push runs cleanly (5042.9)", func(t *testing.T) {
+		e, f, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, merge_sha, state, created_at, updated_at, opened_at, merged_at) VALUES
+			(?, 'acme/app', 1, 'u1', 'PR 1', 'main', '', 'merged', 0, 0, ?, ?),
+			(?, 'acme/app', 2, 'u2', 'PR 2', 'main', '', 'merged', 0, 0, ?, ?)`,
+			f.ID, ts(7), ts(6), f.ID, ts(6), ts(5))
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'PR 1', '', 'cancelled', ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha2', 'Direct push', '', 'success', ?)`,
+			f.ID, ts(6), f.ID, ts(4))
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.MainLandings != 1 || h.Now.MainRuns != 1 || h.Now.MainRunsPassed != 1 {
+			t.Errorf("got landings=%d main=%d/%d, want 1 and 1/1", h.Now.MainLandings, h.Now.MainRunsPassed, h.Now.MainRuns)
+		}
+	})
+
+	t.Run("draft-tier runs excluded from FirstAttemptTotal and MainRuns (c10634)", func(t *testing.T) {
+		e, f, now, exec := setup(t)
+		t0 := now.Add(-2 * time.Hour).UnixMilli()
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'pull_request', 'refs/pull/1/merge', 's1', 'Draft PR', 'draft', 'failure', ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 's2', 'Draft push', 'draft', 'failure', ?)`,
+			f.ID, t0, f.ID, t0)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.Runs != 0 || h.Now.FirstAttemptTotal != 0 || h.Now.MainRuns != 0 {
+			t.Errorf("draft-tier runs leaked: runs=%d first=%d main=%d, want 0/0/0", h.Now.Runs, h.Now.FirstAttemptTotal, h.Now.MainRuns)
 		}
 	})
 }
