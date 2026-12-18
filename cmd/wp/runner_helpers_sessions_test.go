@@ -386,6 +386,7 @@ func TestResumedGatewayAuditPreservesHelperSessionIDs(t *testing.T) {
 		hx := &helperEnv{h: &auditHelpers{CLI: "claude"}}
 		hx.noteSession("hs-2")
 		hx.noteSession("hs-1")
+		hx.restoreLimit(true, "You've hit your weekly limit")
 		// Job 7: the id fakeRelay serves the gateway task's polls for.
 		aj := &activeJob{id: 7, lane: laneGateway}
 		runS := keepRun(10 * time.Minute)
@@ -440,6 +441,9 @@ func TestResumedGatewayAuditPreservesHelperSessionIDs(t *testing.T) {
 		}
 		if !slices.Equal(loaded[0].HelperSessionIDs, []string{"hs-1", "hs-2"}) {
 			t.Fatalf("round-tripped HelperSessionIDs = %v, want [hs-1 hs-2]", loaded[0].HelperSessionIDs)
+		}
+		if !loaded[0].HelperLimitHit || loaded[0].HelperLimitMsg != "You've hit your weekly limit" {
+			t.Fatalf("round-tripped HelperLimitHit=%v HelperLimitMsg=%q, want true and weekly limit message", loaded[0].HelperLimitHit, loaded[0].HelperLimitMsg)
 		}
 	})
 }

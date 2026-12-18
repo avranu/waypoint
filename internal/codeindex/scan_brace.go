@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 type bLine struct {
@@ -346,10 +348,10 @@ func rustImplName(m []string) string {
 }
 
 var (
-	jsImportRE   = regexp.MustCompile(`(?:^|[\s;(])(?:import|export)\s+(?:type\s+)?(?:[^'"` + "`" + `;]*?\s+from\s+)?['"]([^'"]+)['"]`)
-	jsRequireRE  = regexp.MustCompile(`\b(?:require|import)\(\s*['"]([^'"]+)['"]\s*\)`)
-	rustUseRE    = regexp.MustCompile(`^\s*(?:pub\s+)?use\s+([\w:]+)`)
-	javaImportRE = regexp.MustCompile(`^\s*import\s+(?:static\s+)?([\w.]+)`)
+	jsImportRE   = lazyre.New(`(?:^|[\s;(])(?:import|export)\s+(?:type\s+)?(?:[^'"` + "`" + `;]*?\s+from\s+)?['"]([^'"]+)['"]`)
+	jsRequireRE  = lazyre.New(`\b(?:require|import)\(\s*['"]([^'"]+)['"]\s*\)`)
+	rustUseRE    = lazyre.New(`^\s*(?:pub\s+)?use\s+([\w:]+)`)
+	javaImportRE = lazyre.New(`^\s*import\s+(?:static\s+)?([\w.]+)`)
 )
 
 func scanBrace(lang string, src []byte) Parsed {
