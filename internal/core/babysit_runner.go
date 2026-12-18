@@ -119,14 +119,33 @@ func (s *Service) resolveRoundFallback(ctx context.Context, b *Babysit, pr *Pull
 	return res.cli, res.model, res.fallbackWait, res.fellBack
 }
 
+// resolveRoundFallbackInfo decides the effective CLI, fallback model, and
+// optional wait message for a planned Claude round when Claude Code quota is
+// exhausted (WP-2514). When Claude quota is not exhausted (including WP-2460
+// pace/burst holds below 99%), it returns plannedCLI untouched so normal
+// Claude dispatch and WP-2460 resting behave identically to main.
+//
+// When Claude quota IS exhausted:
+//  1. If reading the owner's runners fails, wait via gateRetryWait (or hold on
+//     Claude quota once grace is spent) instead of dispatching Claude.
+//  2. If an Antigravity runner is ready, pick the first available Antigravity
+//     pool (3P Sonnet then Gemini Neon on rungBase; Gemini Neon then 3P Sonnet
+//     on rungStrong), or hold until the earliest lift across eligible CLIs.
+//  3. If no Antigravity runner is ready: an owner with only an offline
+//     Antigravity runner waits on Antigravity; an owner with no Claude or
+//     Antigravity runner falls through to normal handover; otherwise let an
+//     active WP-2460 hold rest the babysit or wait on Claude quota so a doomed
+//     Claude job is never enqueued.
 func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *PullRequest, r rung) roundFallback {
 	plannedCLI := roundCLI(r)
 	if plannedCLI != claudeCLI {
 		return roundFallback{cli: plannedCLI}
 	}
 	now := s.now()
+	if !s.claudeQuotaExhaustedAt(ctx, b, now) {
+		return roundFallback{cli: plannedCLI}
+	}
 	ownerName := cmp(b.Owner.DisplayName, "its owner")
-	exhausted := s.claudeQuotaExhaustedAt(ctx, b, now)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 
 	var earliest time.Time
@@ -162,69 +181,49 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 			}
 		}
 	}
-	claudeExhaustedWait := func() string {
-		return fmt.Sprintf("%s's %s quota is exhausted; waiting to retry", ownerName, cliLabel(claudeCLI))
-	}
-	agLimitedWait := func() string {
-		return fmt.Sprintf("%s's %s quota is limited; waiting to retry", ownerName, cliLabel(assessorCLI))
+	claudeHoldOrWait := func(runners []*Runner, hasRunners bool, runnersErr error) roundFallback {
+		// Let WP-2460's resting flow hold the babysit when a quota hold is
+		// active; otherwise hold with an explicit Claude wait so a doomed
+		// Claude job is never enqueued.
+		if pr != nil && s.babysitHeld(ctx, b, pr) != nil {
+			return roundFallback{cli: plannedCLI, runners: runners, hasRunners: hasRunners, runnersErr: runnersErr}
+		}
+		considerClaude()
+		fallback := fmt.Sprintf("%s's %s quota is exhausted; waiting to retry", ownerName, cliLabel(claudeCLI))
+		return roundFallback{
+			cli:          plannedCLI,
+			fallbackWait: cmp(earliestWait, cmp(anyWait, fallback)),
+			runners:      runners,
+			hasRunners:   hasRunners,
+			runnersErr:   runnersErr,
+		}
 	}
 
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read runners for babysit fallback", "babysit", b.ID, "owner", b.ownerID, "err", err)
 		}
-		if !exhausted && pr != nil && s.babysitHeld(ctx, b, pr) != nil {
-			return roundFallback{cli: plannedCLI, runnersErr: err}
-		}
 		if retryWait := s.gateRetryWait(b, "couldn't read runners: "+err.Error()); retryWait != "" {
 			return roundFallback{cli: plannedCLI, fallbackWait: retryWait, runnersErr: err}
 		}
-		if exhausted {
-			if pr != nil && s.babysitHeld(ctx, b, pr) != nil {
-				return roundFallback{cli: plannedCLI, runnersErr: err}
-			}
-			considerClaude()
-			return roundFallback{cli: plannedCLI, fallbackWait: cmp(earliestWait, cmp(anyWait, claudeExhaustedWait())), runnersErr: err}
-		}
-		return roundFallback{cli: plannedCLI, runnersErr: err}
+		return claudeHoldOrWait(nil, false, err)
 	}
 
 	hasClaude := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, claudeCLI) })
 	hasAG := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, assessorCLI) })
 	agReady := slices.ContainsFunc(runners, cliReady(assessorCLI))
 
-	if !exhausted {
-		// Healthy Claude quota: stay on Claude unless the owner has no Claude
-		// runner registered at all and does have an Antigravity runner (while
-		// still letting WP-2460 pace/burst holds rest on Claude quota).
-		if hasClaude || !hasAG {
-			return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
-		}
-		if pr != nil && s.babysitHeld(ctx, b, pr) != nil {
-			return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
-		}
-		if !agReady {
+	if !agReady {
+		if !hasClaude && hasAG {
 			return roundFallback{cli: assessorCLI, runners: runners, hasRunners: true}
 		}
-	} else {
-		if !agReady {
-			if !hasClaude && hasAG {
-				return roundFallback{cli: assessorCLI, runners: runners, hasRunners: true}
-			}
-			if !hasClaude {
-				return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
-			}
-			// Let WP-2460's resting flow hold the babysit when a quota hold is
-			// active (never dispatching a Claude job).
-			if pr != nil && s.babysitHeld(ctx, b, pr) != nil {
-				return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
-			}
-			considerClaude()
-			return roundFallback{cli: plannedCLI, fallbackWait: cmp(earliestWait, cmp(anyWait, claudeExhaustedWait())), runners: runners, hasRunners: true}
+		if !hasClaude {
+			return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
 		}
-		if hasClaude {
-			considerClaude()
-		}
+		return claudeHoldOrWait(runners, true, nil)
+	}
+	if hasClaude {
+		considerClaude()
 	}
 
 	candidates := []string{assessorModel, antigravitySonnetAuditModel.Model}
@@ -249,7 +248,7 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 				continue
 			}
 			if until := s.quotaFullUntilPool(ctx, b.ownerID, pool, now); until.After(now) {
-				if exhausted && hasClaude {
+				if hasClaude {
 					consider(until, fmt.Sprintf("%s's %s and %s quotas are full; the next round goes after %s",
 						ownerName, cliLabel(claudeCLI), cliLabel(assessorCLI), formatQuotaWait(until, now)))
 				} else {
@@ -261,7 +260,8 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 		}
 		return roundFallback{cli: assessorCLI, model: m, fellBack: true, runners: runners, hasRunners: true}
 	}
-	return roundFallback{cli: assessorCLI, fallbackWait: cmp(earliestWait, cmp(anyWait, agLimitedWait())), runners: runners, hasRunners: true}
+	agLimited := fmt.Sprintf("%s's %s quota is limited; waiting to retry", ownerName, cliLabel(assessorCLI))
+	return roundFallback{cli: assessorCLI, fallbackWait: cmp(earliestWait, cmp(anyWait, agLimited)), runners: runners, hasRunners: true}
 }
 
 // roundRanCLI returns the CLI that executed historical round r. Pre-WP-2394

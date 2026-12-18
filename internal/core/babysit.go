@@ -158,6 +158,7 @@ type BabysitRound struct {
 	// Ran is the model its job ran on when Waypoint raised it from Model, and
 	// EscalatedReason why (WP-2405); the ladder goes by Model.
 	Ran             string `json:"ran,omitempty"`
+	Fallback        bool   `json:"fallback,omitempty"` // non-assessor round that targeted Antigravity fallback (WP-2514)
 	EscalatedReason string `json:"escalated_reason,omitempty"`
 	Answer          string `json:"answer,omitempty"`   // how its agent ended, shortened
 	Diff            string `json:"diff,omitempty"`     // what it pushed, as the runner reported it (capped)
@@ -2334,7 +2335,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 				if ok {
 					recoveringSession = true
 					recoveredFromRound = last.N
-					recoveredAssessor = roundNeededCLI(last) == assessorCLI && last.Ran == ""
+					recoveredAssessor = roundNeededCLI(last) == assessorCLI && !last.Fallback && last.Ran == ""
 				} else {
 					s.setState(ctx, b, pr, BabysitNeedsPerson, s.strandedSessionWait(ctx, b, pr, last))
 					return
@@ -2420,11 +2421,10 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	var why string
 	var recoverable bool
 	var needCLI string
-	var handedModel string
 	var quotaHold *claudeQuotaHold
 	if wait == "" {
 		d := s.dispatchRound(ctx, b, pr, &round, &plan, churn)
-		jobID, why, recoverable, needCLI, handedModel, quotaHold = d.job, d.why, d.recoverable, d.cli, d.fallbackModel, d.quotaHold
+		jobID, why, recoverable, needCLI, quotaHold = d.job, d.why, d.recoverable, d.cli, d.quotaHold
 		switch {
 		case d.park != "":
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
@@ -2469,8 +2469,8 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		round.To, round.Job = "runner", jobID
 	} else {
 		round.To, round.Why, round.Recoverable, round.CLI = "session", why, recoverable, needCLI
-		if handedModel != "" && plan.rung != rungAssessor {
-			round.Ran = handedModel
+		if needCLI == assessorCLI && plan.rung != rungAssessor {
+			round.Fallback = true
 		}
 		if round.Ledger == nil {
 			if packet, err := s.workPacket(ctx, SystemActor(), pr, false); err == nil {
@@ -2924,15 +2924,14 @@ func (s *Service) runnerGraceSpent(b *Babysit) bool {
 // none and whether that is only a failed read of the forge (worth waiting
 // out), or why the pull request parks instead.
 type dispatched struct {
-	job           int64
-	wait          string // what the round waits for on the CLI the ledger raised it to (roundRunnerWait)
-	why           string
-	cli           string // CLI that failed the runner gate on a session handover
-	fallbackModel string // non-empty when a non-assessor round fell back to Antigravity (WP-2514)
-	transient     bool
-	recoverable   bool
-	park          string
-	quotaHold     *claudeQuotaHold
+	job         int64
+	wait        string // what the round waits for on the CLI the ledger raised it to (roundRunnerWait)
+	why         string
+	cli         string // CLI that failed the runner gate on a session handover
+	transient   bool
+	recoverable bool
+	park        string
+	quotaHold   *claudeQuotaHold
 }
 
 // dispatchRound queues a round's agent job on the owner's runner: Claude
@@ -2957,7 +2956,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	// The caller has already recovered the owner (babysitRoundBy); the gate
 	// reads the owner the job goes to.
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
-		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli, fallbackModel: fallbackModel}
+		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli}
 	}
 	// Before the runner check: a held round waits for the quota, not for a
 	// runner, and isn't handed over for want of one. A round the ledger raises
@@ -2971,13 +2970,13 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	var err error
 	switch {
 	case fb.runnersErr != nil:
-		return dispatched{why: fb.runnersErr.Error(), cli: cli, fallbackModel: fallbackModel}
+		return dispatched{why: fb.runnersErr.Error(), cli: cli}
 	case fb.hasRunners:
 		runners = fb.runners
 	default:
 		runners, err = s.ownerRunners(ctx, b.ownerID)
 		if err != nil {
-			return dispatched{why: err.Error(), cli: cli, fallbackModel: fallbackModel}
+			return dispatched{why: err.Error(), cli: cli}
 		}
 	}
 	// noRunner is why no runner of the owner can take a round on cli, or "".
@@ -2992,7 +2991,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return why
 	}
 	if why := noRunner(cli); why != "" {
-		return dispatched{why: why, recoverable: true, cli: cli, fallbackModel: fallbackModel}
+		return dispatched{why: why, recoverable: true, cli: cli}
 	}
 	var packet *PRTodo
 	if plan.rung == rungAssessor {
@@ -3001,7 +3000,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		packet, err = s.workPacket(ctx, SystemActor(), pr, false)
 	}
 	if err != nil {
-		return dispatched{why: err.Error(), cli: cli, fallbackModel: fallbackModel}
+		return dispatched{why: err.Error(), cli: cli}
 	}
 	s.classifyLiveRound(ctx, b, pr, packet, round)
 	planned := plan.rung
@@ -3035,25 +3034,25 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			return dispatched{why: fbWait, wait: fbWait, cli: cli}
 		}
 		if fb2.runnersErr != nil {
-			return dispatched{why: fb2.runnersErr.Error(), cli: cli, fallbackModel: fallbackModel}
+			return dispatched{why: fb2.runnersErr.Error(), cli: cli}
 		}
 		if fb2.hasRunners {
 			runners = fb2.runners
 		}
 		if why := noRunner(cli); why != "" {
-			return dispatched{why: why, recoverable: true, cli: cli, fallbackModel: fallbackModel}
+			return dispatched{why: why, recoverable: true, cli: cli}
 		}
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return dispatched{why: err.Error(), cli: cli, fallbackModel: fallbackModel}
+		return dispatched{why: err.Error(), cli: cli}
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
-	model, effort, timeout := b.Model, babysitEffort, babysitJobTimeout
-	if planningModel(model) {
-		model = babysitModel
+	baseModel := b.Model
+	if planningModel(baseModel) {
+		baseModel = babysitModel
 	}
-	round.Effort = effort
+	model, effort, timeout := baseModel, babysitEffort, babysitJobTimeout
 	if isDependencyUpdateBranch(pr.HeadRef) && !pr.Outside {
 		s.loadPRFiles(ctx, pr)
 	}
@@ -3063,23 +3062,19 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	switch plan.rung {
 	case rungAssessor:
 		cli, model, effort, timeout = assessorCLI, assessorModel, assessorEffort, assessorJobTimeout
-		round.Model, round.Assessor, round.Effort = assessorModel, true, assessorEffort
 		prompt = s.assessorPrompt(ctx, b, pr, round, packet, plan.why)
 		commit = fmt.Sprintf("Assess and fix what the babysitting rounds left (round %d)", n)
 	case rungStrong:
-		round.Strong, round.Model = true, model
 		prompt = babysitPrompt(pr, b, round, packet, plan.prev)
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
 	complexWhy := complexRound(plan.rung, b.Model)
-	if claudeFallback && plan.rung != rungAssessor {
+	isFallback := claudeFallback && plan.rung != rungAssessor
+	if isFallback {
 		cli, model, effort = assessorCLI, fallbackModel, assessorEffort
-		round.Ran, round.Effort = fallbackModel, assessorEffort
 		complexWhy = ""
-		s.log.InfoContext(ctx, "babysit round fell back to Antigravity: Claude quota exhausted", "repo", pr.Repo, "number", pr.Number, "round", round.N, "model", fallbackModel)
 	}
-	round.CLI = cli
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
 	raw, _ := json.Marshal(in)
@@ -3097,6 +3092,19 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true, cli: cli}
 		}
 		return dispatched{why: err.Error(), cli: cli}
+	}
+	// Mutate round metadata only after EnqueueRunnerJob succeeds so a failed
+	// enqueue never hands a session round tagged with a model that never ran.
+	round.CLI, round.Effort = cli, effort
+	switch plan.rung {
+	case rungAssessor:
+		round.Model, round.Assessor = assessorModel, true
+	case rungStrong:
+		round.Strong, round.Model = true, baseModel
+	}
+	if isFallback {
+		round.Ran, round.Fallback = fallbackModel, true
+		s.log.InfoContext(ctx, "babysit round fell back to Antigravity: Claude quota exhausted", "repo", pr.Repo, "number", pr.Number, "round", round.N, "model", fallbackModel)
 	}
 	return dispatched{job: job.ID}
 }

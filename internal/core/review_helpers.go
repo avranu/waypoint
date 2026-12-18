@@ -1227,21 +1227,15 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 	if !s.auditHasUnansweredConfirmedLeads(ctx, a) {
 		return false
 	}
+	if s.reviewAuditLocalFallbackBlocked(ctx, a) {
+		return false
+	}
 	last := &a.Attempts[len(a.Attempts)-1]
 	now := s.now()
 	var chosen AgentModel
 	found := false
 	for _, cand := range localAuditFallbackCandidates {
-		if slices.Contains(a.chain, cand) {
-			continue
-		}
 		if cand.CLI == claudeCLI && last.Outcome == "spent" && isClaudeModel(last.Model) {
-			continue
-		}
-		if cand.CLI == assessorCLI && !nonGatewayModelMeetsBar(cand, a.Weakest) {
-			continue
-		}
-		if s.auditModelSpent(ctx, a.ownerID, cand, now) {
 			continue
 		}
 		name := auditModelName(cand)
@@ -1252,19 +1246,7 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 			s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
 			continue
 		}
-		if repo == nil {
-			f, err := s.forgeByID(ctx, a.forgeID)
-			if err != nil {
-				s.log.WarnContext(ctx, "read forge for panel synthesizer fallback", "audit", a.ID, "repo", a.Repo, "err", err)
-				return false
-			}
-			repo = &stepRepo{Forge: f, Repo: a.Repo}
-		}
-		if !s.hasOnlineAuditCLI(ctx, a.ownerID, cand.CLI) {
-			continue
-		}
-		raw, _ := json.Marshal(auditJob(a, repo, cand))
-		if !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
+		if !s.localAuditCandidateReady(ctx, a, &repo, cand, now) {
 			continue
 		}
 		chosen, found = cand, true

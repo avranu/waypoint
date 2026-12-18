@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"maps"
 	"strings"
 	"testing"
@@ -420,45 +421,25 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		}
 	})
 
-	// 5086.2: Antigravity-only owner stays on Antigravity after Claude quota resets.
-	t.Run("antigravity-only owner stays on antigravity after claude quota lifts", func(t *testing.T) {
+	// WP-2514 narrows Antigravity fallback strictly to exhausted Claude quota:
+	// when Claude quota lifts (below 99%), resolveRoundFallback returns Claude
+	// without interfering with WP-2460 pace/burst holds (see TestQuotaReviewAuditFindingsTDD).
+	t.Run("non-exhausted claude quota returns claude untouched", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		yes := true
 		be.runner(be.admin, "agonly", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
 		})
 		now := be.clockNow()
-		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's')`,
-			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(2*time.Hour).UnixMilli()); err != nil {
-			t.Fatal(err)
-		}
-		be.start(be.open())
-		be.sg.sm.Lock()
-		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
-		be.sg.sm.Unlock()
-		be.ci("7777777aaaa", CheckFailed)
-		b := be.babysit()
-		if b.JobID == 0 || be.jobInput(b.JobID).CLI != assessorCLI {
-			t.Fatalf("round 1 while exhausted: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
-		}
-		be.finish(b.JobID, false)
-		// Clear Claude exhaustion (advance past reset and insert healthy sample).
-		be.setClock(now.Add(3 * time.Hour))
 		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 5, ?, 's')`,
-			be.admin.User.ID, be.clockNow().UnixMilli(), QuotaPoolClaude, be.clockNow().Add(7*24*time.Hour).UnixMilli()); err != nil {
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(7*24*time.Hour).UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		be.runner(be.admin, "agonly", func(r *RunnerRegistration) {
-			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
-		})
-		be.push("8888888bbbb")
-		be.ci("8888888bbbb", CheckFailed)
-		b = be.babysit()
-		if b.JobID == 0 || b.State == BabysitNeedsPerson {
-			t.Fatalf("after claude quota lifted on antigravity-only owner: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
-		}
-		if in := be.jobInput(b.JobID); in.CLI != assessorCLI {
-			t.Fatalf("round 2 CLI = %q, want %q", in.CLI, assessorCLI)
+		pr := be.open()
+		be.start(pr)
+		cli, model, fbWait, fellBack := be.s.resolveRoundFallback(be.ctx, be.babysit(), pr, rungBase)
+		if cli != claudeCLI || model != "" || fbWait != "" || fellBack {
+			t.Fatalf("resolveRoundFallback(healthy claude) = (%q, %q, %q, %v), want (%q, \"\", \"\", false)", cli, model, fbWait, fellBack, claudeCLI)
 		}
 	})
 
@@ -667,6 +648,66 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		}
 		if d := be.s.dispatchRound(be.ctx, b, pr, &BabysitRound{N: 1}, &roundPlan{rung: rungBase}, nil); d.job != 0 || d.wait == "" {
 			t.Fatalf("dispatchRound(ownerRunners err, grace spent) = %+v; want wait with no job", d)
+		}
+	})
+
+	// c10668: When dispatchRound targets an Antigravity fallback and
+	// EnqueueRunnerJob fails (e.g. ErrNoRunner or DB fault), the round handed
+	// over to a session must leave round.Ran empty (since no job started) while
+	// marking round.Fallback=true so dead-session recovery does not misclassify
+	// it as an assessor round.
+	t.Run("failed fallback enqueue leaves round.Ran empty and preserves non-assessor recovery", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		yes := true
+		be.runner(be.admin, "ag-fail-enq", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+		})
+		pr := be.open()
+		be.start(pr)
+		now := be.clockNow()
+		be.s.auditSpent.noteUntil(now, now.Add(4*time.Hour), be.admin.User.ID, claudeCLI, "sonnet")
+		// Fail only INSERT into runner_jobs so EnqueueRunnerJob fails after fallback selection.
+		if _, err := be.s.db.W.Exec(`CREATE TRIGGER fail_enq_c10668 BEFORE INSERT ON runner_jobs BEGIN SELECT RAISE(ABORT, 'simulated enqueue failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		restoreJobs := func() {
+			_, _ = be.s.db.W.Exec(`DROP TRIGGER IF EXISTS fail_enq_c10668`)
+		}
+		t.Cleanup(restoreJobs)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestEnqFail (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		b := be.babysit()
+		if len(b.Rounds) != 1 || b.Rounds[0].To != "session" {
+			t.Fatalf("expected session handover after failed enqueue, got rounds=%+v", b.Rounds)
+		}
+		r0 := b.Rounds[0]
+		if r0.Ran != "" {
+			t.Fatalf("failed fallback enqueue must not set round.Ran, got %q", r0.Ran)
+		}
+		if !r0.Fallback || r0.CLI != assessorCLI || r0.Assessor {
+			t.Fatalf("failed fallback handover = {Fallback:%v CLI:%q Assessor:%v}, want {true %q false}", r0.Fallback, r0.CLI, r0.Assessor, assessorCLI)
+		}
+		// Restore runner_jobs, mark the handover recoverable (as an ErrNoRunner
+		// failure from EnqueueRunnerJob produces), and end the shipping session:
+		// recovery must launch a normal (non-assessor) fallback round.
+		restoreJobs()
+		b.Rounds[0].Recoverable = true
+		rawRounds, _ := json.Marshal(b.Rounds)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET rounds = ? WHERE id = ?`, string(rawRounds), b.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, now.UnixMilli(), be.agent.Session); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		b = be.babysit()
+		if b.State != BabysitWorking || len(b.Rounds) != 2 || b.Rounds[1].Assessor || !b.Rounds[1].Fallback || b.Rounds[1].Ran != antigravitySonnetAuditModel.Model {
+			t.Fatalf("recovered fallback round misclassified: state=%s rounds=%+v", b.State, b.Rounds)
 		}
 	})
 }

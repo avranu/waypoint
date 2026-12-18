@@ -690,4 +690,111 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 			t.Fatalf("checkChainFor(3p spent) = %+v, want [%+v]", chain, antigravityAuditModel)
 		}
 	})
+
+	// 5095.2: Low Claude quota (87% five_hour with skip_review_on_low_quota allowed)
+	// must also block tryPanelSynthesizerFallback on Purpose=AuditReview so
+	// planReview routes or defers instead of silently appending Claude or Antigravity.
+	t.Run("low claude quota blocks tryPanelSynthesizerFallback on AuditReview", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		yes := true
+		a.runner(a.admin, "ag-synth-lowq", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		now := a.clockNow()
+		repo := &stepRepo{Forge: &Forge{BaseURL: "https://git.example"}, Repo: "acme/app"}
+		mk := func() *CodeAudit {
+			return &CodeAudit{
+				ID:          81,
+				projectID:   a.p.ID,
+				ownerID:     a.admin.User.ID,
+				Repo:        "acme/app",
+				Purpose:     AuditReview,
+				requestKey:  "review-round:810",
+				ToSHA:       "head81",
+				authorModel: "gpt-5",
+				Weakest:     reviewFloorBar,
+				chain:       []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+				Attempts:    []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
+				HelperRuns: []AuditHelperRun{{
+					Check: "claims", State: "done", From: "aaaaaaa", To: "head81",
+					Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+				}},
+			}
+		}
+		// Control: healthy quota allows synthesizer fallback.
+		if !a.s.tryPanelSynthesizerFallback(a.ctx, mk(), repo) {
+			t.Fatal("control tryPanelSynthesizerFallback = false with healthy quota, want true")
+		}
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, now.Add(2*time.Hour).UnixMilli(), "box")
+		blocked := mk()
+		if a.s.tryPanelSynthesizerFallback(a.ctx, blocked, repo) {
+			t.Fatalf("tryPanelSynthesizerFallback = true under 87%% five_hour Claude quota (chain=%+v), want false", blocked.chain)
+		}
+	})
+
+	// c10669: recordMidTurnQuotaExhaustion is a telemetry recorder (called when
+	// re-inspecting already-finished AuditLimited rows) and must not poison
+	// auditSpent when resetAt is stale or in the past.
+	t.Run("recordMidTurnQuotaExhaustion with stale resetAt does not mark claude spent", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.project(e.admin, "APP", "kanban")
+		now := e.clockNow()
+		pastReset := now.Add(-2 * time.Hour).UnixMilli()
+		e.s.recordMidTurnQuotaExhaustion(e.ctx, e.admin.User.ID, p.ID, 0, 0, 0, 0, "me/app", "feat", "abc1234",
+			QuotaTriggerReviewAudit, "five_hour", "old limited audit", pastReset)
+		if e.s.auditModelSpent(e.ctx, e.admin.User.ID, AgentModel{CLI: claudeCLI, Model: "sonnet"}, now) {
+			t.Fatal("stale recordMidTurnQuotaExhaustion poisoned auditSpent for healthy Claude")
+		}
+	})
+
+	// c10670: An AuditCheck queued on [claude/haiku] that encounters spent Claude
+	// at advanceAuditNow time records a "spent" attempt and falls back cleanly
+	// via tryLocalAuditFallback (skipping spent antigravity:3p to antigravity:gemini).
+	t.Run("AuditCheck falls back via tryLocalAuditFallback when claude becomes spent after queue", func(t *testing.T) {
+		e := newBabysitEnv(t)
+		yes := true
+		e.runner(e.admin, "ag-chk-fb", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		now := e.clockNow()
+		// Mark Claude and antigravity:3p spent before advancing a [claude/haiku] check.
+		e.s.auditSpent.note(now, e.admin.User.ID, claudeCLI, "haiku")
+		e.s.auditSpent.note(now, e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+		a, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-chk-fb", Base: "main",
+			Instructions: "check marks", purpose: AuditCheck, chain: checkChain, owner: e.admin.User.ID,
+			authorModel: "claude-sonnet-5-5",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		got, err := e.s.GetAudit(e.ctx, e.admin, a.ID)
+		if err != nil || got.Status != AuditRunning || got.JobID == nil {
+			t.Fatalf("AuditCheck fallback failed: status=%s err=%q job=%v (readErr=%v)", got.Status, got.Error, got.JobID, err)
+		}
+		if len(got.Attempts) == 0 || got.Attempts[0].Outcome != "spent" || got.Attempts[0].FellBackTo != auditModelName(antigravityAuditModel) {
+			t.Fatalf("AuditCheck attempts = %+v, want spent attempt with FellBackTo=%q", got.Attempts, auditModelName(antigravityAuditModel))
+		}
+		var raw string
+		if err := e.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *got.JobID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var in AgentJob
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			t.Fatal(err)
+		}
+		if in.CLI != assessorCLI || in.Model != assessorModel {
+			t.Fatalf("AuditCheck fallback job = %s/%s, want %s/%s", in.CLI, in.Model, assessorCLI, assessorModel)
+		}
+	})
 }
