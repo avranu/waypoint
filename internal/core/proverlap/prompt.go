@@ -77,11 +77,11 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 	var p strings.Builder
 
 	if mode == ModeExecutePlan && ctx.PriorDecision != nil {
-		fmt.Fprintf(&p, "Execute the architectural reconciliation plan for overlapping PRs #%d and #%d in %s (base branch %s).\n\n",
-			ctx.PRA.Number, ctx.PRB.Number, cleanInline(ctx.Repo), cleanInline(ctx.BaseRef))
-		fmt.Fprintf(&p, "Your checked-out branch is `%s` (PR #%d). The other PR is #%d on branch `%s`.\n\n",
-			cleanInline(ctx.CheckedOutBranch), ctx.CheckedOutPR, ctx.OtherPR, cleanInline(ctx.OtherBranch))
-		p.WriteString("## Approved Reconciliation Plan to Execute\n")
+		fmt.Fprintf(&p, "Execute the architectural reconciliation plan for overlapping PRs #%d and #%d in %s.\n",
+			ctx.PRA.Number, ctx.PRB.Number, cleanInline(ctx.Repo))
+		writeFenced(&p, "Target Branches", fmt.Sprintf("base: %s\nchecked_out (PR #%d): %s\nother (PR #%d): %s",
+			cleanInline(ctx.BaseRef), ctx.CheckedOutPR, cleanInline(ctx.CheckedOutBranch), ctx.OtherPR, cleanInline(ctx.OtherBranch)), untrustedFn)
+		p.WriteString("\n## Approved Reconciliation Plan to Execute\n")
 		fmt.Fprintf(&p, "- Action: %s\n", ctx.PriorDecision.Action)
 		if ctx.PriorDecision.ParentPRNumber > 0 && ctx.PriorDecision.ChildPRNumber > 0 {
 			fmt.Fprintf(&p, "- Stack order: #%d (base/parent) <- #%d (stacked child)\n", ctx.PriorDecision.ParentPRNumber, ctx.PriorDecision.ChildPRNumber)
@@ -92,17 +92,18 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		writeFenced(&p, "Goal alignment rationale", ctx.PriorDecision.GoalAlignment, untrustedFn)
 		writeFenced(&p, "Combined architecture plan", ctx.PriorDecision.ArchitecturePlan, untrustedFn)
 		p.WriteString("\nInstructions:\n")
-		fmt.Fprintf(&p, "1. Fetch and inspect `origin/%s` alongside your checked-out branch `%s`.\n", cleanInline(ctx.OtherBranch), cleanInline(ctx.CheckedOutBranch))
-		fmt.Fprintf(&p, "2. Integrate `origin/%s` into `%s` (`git fetch origin %s && git merge origin/%s` — do not rebase, the push is non-force), resolving all merge conflicts according to the combined architecture plan and both tasks' requirements.\n",
-			cleanInline(ctx.OtherBranch), cleanInline(ctx.CheckedOutBranch), cleanInline(ctx.OtherBranch), cleanInline(ctx.OtherBranch))
+		fmt.Fprintf(&p, "1. Fetch and inspect PR #%d's remote branch alongside your checked-out branch for PR #%d (using the branch names in Target Branches above).\n", ctx.OtherPR, ctx.CheckedOutPR)
+		fmt.Fprintf(&p, "2. Integrate PR #%d's remote branch into your checked-out branch (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), resolving all merge conflicts according to the combined architecture plan and both tasks' requirements.\n", ctx.OtherPR)
 		p.WriteString("3. Run targeted tests covering all modified packages to verify both features work cleanly together.\n")
 		p.WriteString("4. Commit your reconciled changes cleanly (Waypoint pushes your commits on exit).\n")
-		fmt.Fprintf(&p, "5. Return the structured JSON decision confirming `implemented_on_branch` = %q and `conflicts_resolved` = true.\n\n", cleanInline(ctx.CheckedOutBranch))
+		fmt.Fprintf(&p, "5. Return the structured JSON decision confirming `implemented_on_branch` set to PR #%d's checked-out branch name and `conflicts_resolved` = true.\n\n", ctx.CheckedOutPR)
 	} else {
-		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d in %s (both currently targeting `%s` unstacked).\n\n",
-			ctx.PRA.Number, ctx.PRB.Number, cleanInline(ctx.Repo), cleanInline(ctx.BaseRef))
-		fmt.Fprintf(&p, "You are in READ-ONLY assessment mode on branch `%s` (PR #%d). The other PR is #%d on branch `%s`.\n",
-			cleanInline(ctx.CheckedOutBranch), ctx.CheckedOutPR, ctx.OtherPR, cleanInline(ctx.OtherBranch))
+		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d in %s (both currently targeting the same base branch unstacked).\n",
+			ctx.PRA.Number, ctx.PRB.Number, cleanInline(ctx.Repo))
+		writeFenced(&p, "Target Branches", fmt.Sprintf("base: %s\nchecked_out (PR #%d): %s\nother (PR #%d): %s",
+			cleanInline(ctx.BaseRef), ctx.CheckedOutPR, cleanInline(ctx.CheckedOutBranch), ctx.OtherPR, cleanInline(ctx.OtherBranch)), untrustedFn)
+		fmt.Fprintf(&p, "\nYou are in READ-ONLY assessment mode on PR #%d's checked-out branch; the other PR is #%d.\n",
+			ctx.CheckedOutPR, ctx.OtherPR)
 		p.WriteString("Do NOT edit files, merge, commit, or push during this assessment stage; Waypoint will automatically retarget bases and execute the chosen branch integration in Stage 2.\n\n")
 		p.WriteString("## Your Job: Goal-Aware Architectural Reconciliation Assessment\n")
 		p.WriteString("All linked task prompts, permitted human prompts, PR descriptions, and project goals are provided below so you do not need to search for them.\n")
@@ -206,7 +207,7 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 }
 
 func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, untrustedFn func(string) string) {
-	fmt.Fprintf(p, "## %s: #%d (branch `%s` -> `%s`, state: %s", heading, pr.Number, cleanInline(pr.HeadRef), cleanInline(pr.BaseRef), pr.State)
+	fmt.Fprintf(p, "## %s: #%d (state: %s", heading, pr.Number, pr.State)
 	if pr.HeadSHA != "" {
 		fmt.Fprintf(p, ", head: %s", pr.HeadSHA[:min(len(pr.HeadSHA), 12)])
 	}
@@ -217,6 +218,7 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 		fmt.Fprintf(p, ", review: %s", pr.GateState)
 	}
 	p.WriteString(")\n")
+	writeFenced(p, fmt.Sprintf("PR #%d Branches", pr.Number), fmt.Sprintf("head: %s\nbase: %s", cleanInline(pr.HeadRef), cleanInline(pr.BaseRef)), untrustedFn)
 	writeFenced(p, fmt.Sprintf("PR #%d Title", pr.Number), pr.Title, untrustedFn)
 	if strings.TrimSpace(pr.Description) != "" {
 		writeFenced(p, fmt.Sprintf("PR #%d Description", pr.Number), capText(strings.TrimSpace(pr.Description), maxPRBodyChars), untrustedFn)

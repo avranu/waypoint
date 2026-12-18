@@ -153,7 +153,7 @@ func (s *Service) schedule() []scheduled {
 		bg(scheduled{name: "prep trials", every: fiveMin, run: s.RunPrepTrials}),
 		bg(scheduled{name: "session facts", every: fiveMin, run: s.RunSessionFacts}),
 		bg(scheduled{name: "periodic reviews", every: fiveMin, run: s.CheckPeriodicReviews}),
-		bg(scheduled{name: "PR overlaps", every: fiveMin, run: s.CheckPROverlaps}),
+		bg(scheduled{name: "PR overlaps", every: fiveMin, run: s.CheckPROverlaps, atStart: true}),
 
 		scheduled{name: "runners", every: halfMin, run: s.CheckRunners, atStart: true},
 		scheduled{name: "auto question notices", every: halfMin, run: s.NotifyAutoQuestions, atStart: true},
@@ -187,6 +187,7 @@ func (s *Service) schedule() []scheduled {
 		scheduled{name: "request conditions", every: minute, run: s.CheckRequestWatches},
 		scheduled{name: "hold conditions", every: minute, run: s.CheckHoldConditions},
 		scheduled{name: "safety screens", every: minute, run: s.sweepScreens},
+		scheduled{name: "request reviews", every: minute, run: s.sweepRequestReviews},
 		scheduled{name: "quota guard watch", every: minute, run: s.RunGuardWatch},
 		scheduled{name: "autopilot", every: minute, run: s.RunAutopilot},
 		scheduled{name: "deferred offers", every: minute, run: s.deferredSweep},

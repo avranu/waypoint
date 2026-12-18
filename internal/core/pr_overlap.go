@@ -846,7 +846,18 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		switch cur.Status {
 		case proverlap.StatusRunning, proverlap.StatusApplying:
 			if cur.RunnerJobID != 0 {
-				// Let the in-flight run finish; update metadata only.
+				// If a StageApply job is still queued (not yet claimed by a runner),
+				// cancel it and reset immediately for the fresh heads just like StatusQueued.
+				if cur.Status == proverlap.StatusApplying {
+					var jState string
+					if t.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, cur.RunnerJobID).Scan(&jState) == nil && jState == "queued" {
+						staleJobToCancel = cur.RunnerJobID
+						break
+					}
+				}
+				// Let the running job finish; keep low_head_sha/high_head_sha at the
+				// snapshot it started on so handleReconcileJobFinished detects the head
+				// mismatch on completion and immediately triggers fresh detection.
 				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 					SET base_ref = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
 					    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
@@ -1642,11 +1653,41 @@ func (s *Service) reconcileJobFinished(ctx context.Context, e *Event) {
 	})
 }
 
+// overlapHeadsChanged reports whether either PR received new commits that the
+// in-flight reconciliation job did not run against. For StageApply, a head
+// change on checkedOutPR that matches our own job's push is not external.
+func overlapHeadsChanged(row *prOverlapRow, prA, prB *PullRequest, state string, pushed bool, pushedSHA string, checkedOutPR *PullRequest) bool {
+	ownPush := func(pr *PullRequest) bool {
+		if row.Stage != proverlap.StageApply || state != "done" || !pushed || checkedOutPR == nil || checkedOutPR.ID != pr.ID {
+			return false
+		}
+		return pushedSHA == "" || sameSHA(pr.HeadSHA, pushedSHA)
+	}
+	if row.LowHeadSHA != "" && prA.HeadSHA != "" && !sameSHA(row.LowHeadSHA, prA.HeadSHA) && !ownPush(prA) {
+		return true
+	}
+	if row.HighHeadSHA != "" && prB.HeadSHA != "" && !sameSHA(row.HighHeadSHA, prB.HeadSHA) && !ownPush(prB) {
+		return true
+	}
+	return false
+}
+
 func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 	row, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE runner_job_id = ?`, jobID))
 	if err != nil {
 		return
 	}
+	var recheckPRID int64
+	defer func() {
+		if recheckPRID != 0 {
+			bg := withoutLineLocks(context.WithoutCancel(ctx))
+			s.goBG(func() {
+				if _, err := s.DetectPROverlaps(bg, recheckPRID); err != nil && readFault(err) {
+					s.log.WarnContext(bg, "re-check PR overlap after head change", "pr", recheckPRID, "err", err)
+				}
+			})
+		}
+	}()
 	unlock := s.overlapLocks.lock(row.ID)
 	defer unlock()
 
@@ -1668,7 +1709,19 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		s.nudgeBabysit(row.HighPRID, false)
 	}()
 
+	prA, errA := s.prByID(ctx, s.db.R, row.LowPRID)
+	prB, errB := s.prByID(ctx, s.db.R, row.HighPRID)
+	if errA != nil || errB != nil || !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
+		s.markOverlapResolvedLogged(ctx, row.ID, proverlap.StatusResolved, "one or both pull requests ended before reconciliation finished")
+		return
+	}
+
 	if state != "done" {
+		if overlapHeadsChanged(row, prA, prB, state, false, "", nil) {
+			s.markOverlapResolvedLogged(ctx, row.ID, proverlap.StatusResolved, "heads changed while reconciliation was in flight; re-checking")
+			recheckPRID = prA.ID
+			return
+		}
 		note := fmt.Sprintf("reconciliation job #%d %s", jobID, state)
 		if strings.TrimSpace(errText) != "" {
 			note += ": " + excerpt(errText, 300)
@@ -1708,10 +1761,29 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		_ = json.Unmarshal([]byte(resultRaw.String), &parsed)
 	}
 
-	prA, errA := s.prByID(ctx, s.db.R, row.LowPRID)
-	prB, errB := s.prByID(ctx, s.db.R, row.HighPRID)
-	if errA != nil || errB != nil || !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
-		s.markOverlapResolvedLogged(ctx, row.ID, proverlap.StatusResolved, "one or both pull requests ended before reconciliation finished")
+	// Only trust parsed.Pushed — deliver() populates commits BEFORE holdProtected,
+	// so held_all runs have len(commits) > 0 with pushed == false.
+	pushed := parsed.Pushed
+	pushedSHA := strings.TrimSpace(parsed.Commit)
+	if pushedSHA == "" && pushed && len(parsed.Commits) > 0 {
+		pushedSHA = parsed.Commits[len(parsed.Commits)-1]
+	}
+	hasHeldProtected := parsed.HeldAll || strings.TrimSpace(parsed.HeldPatch) != ""
+
+	var checkedOutPR *PullRequest
+	switch row.TargetPRID {
+	case prA.ID:
+		checkedOutPR = prA
+	case prB.ID:
+		checkedOutPR = prB
+	}
+
+	headsChanged := overlapHeadsChanged(row, prA, prB, state, pushed, pushedSHA, checkedOutPR)
+	if headsChanged && row.Stage == proverlap.StageAssess {
+		// Assessment ran against stale commits: discard its result, keep old SHAs
+		// on the row, and immediately re-run detection for the fresh heads.
+		s.markOverlapResolvedLogged(ctx, row.ID, proverlap.StatusResolved, "heads changed while assessment was in flight; re-checking")
+		recheckPRID = prA.ID
 		return
 	}
 
@@ -1724,6 +1796,22 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 	if err := proverlap.ValidateDecision(dec, sumA, sumB); err != nil {
 		s.markOverlapResolvedLogged(ctx, row.ID, proverlap.StatusFailed, "invalid reconciliation decision: "+err.Error())
 		return
+	}
+
+	if headsChanged && row.Stage == proverlap.StageApply {
+		alreadyStackedChildPush := dec.Action == proverlap.ActionStack && pushed &&
+			(prA.BaseRef == prB.HeadRef || prB.BaseRef == prA.HeadRef) &&
+			(checkedOutPR == nil || pushedSHA == "" || sameSHA(checkedOutPR.HeadSHA, pushedSHA) ||
+				(checkedOutPR.ID == prA.ID && sameSHA(checkedOutPR.HeadSHA, row.LowHeadSHA)) ||
+				(checkedOutPR.ID == prB.ID && sameSHA(checkedOutPR.HeadSHA, row.HighHeadSHA)))
+		if !alreadyStackedChildPush {
+			if pushed && checkedOutPR != nil {
+				s.refreshFromForge(ctx, checkedOutPR.ID)
+			}
+			s.markOverlapResolvedLogged(ctx, row.ID, proverlap.StatusResolved, "heads changed while reconciliation was applying; re-checking")
+			recheckPRID = prA.ID
+			return
+		}
 	}
 
 	projectID, err := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
@@ -1745,23 +1833,6 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		default:
 			return nil
 		}
-	}
-
-	// Only trust parsed.Pushed — deliver() populates commits BEFORE holdProtected,
-	// so held_all runs have len(commits) > 0 with pushed == false.
-	pushed := parsed.Pushed
-	pushedSHA := strings.TrimSpace(parsed.Commit)
-	if pushedSHA == "" && pushed && len(parsed.Commits) > 0 {
-		pushedSHA = parsed.Commits[len(parsed.Commits)-1]
-	}
-	hasHeldProtected := parsed.HeldAll || strings.TrimSpace(parsed.HeldPatch) != ""
-
-	var checkedOutPR *PullRequest
-	switch row.TargetPRID {
-	case prA.ID:
-		checkedOutPR = prA
-	case prB.ID:
-		checkedOutPR = prB
 	}
 
 	switch dec.Action {

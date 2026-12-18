@@ -121,7 +121,7 @@ const gatewayFreeRoute = "free"
 // route after it. The other tasks ask for the free route alone (WP-414).
 func gatewayModels(task string) []string {
 	switch task {
-	case "review":
+	case "review", "request_review":
 		return []string{gatewayReviewRoute, gatewayFreeRoute}
 	case "verify_review":
 		return []string{gatewayVerifyRoute, gatewayFreeRoute}

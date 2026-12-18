@@ -21,6 +21,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		t.Fatal(err)
 	}
 	loadAlignmentSchemas()
+	loadRequestReviewSchema()
 	return map[string]map[string]any{
 		"estimate": estimateSchema, "breakdown": breakdownSchema, "title": titleSchema,
 		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema,
@@ -36,6 +37,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"alignment_classify": alignmentClassifierSchema, "alignment_judge": alignmentJudgeSchema,
 		"stage_arbiter":        stageArbiterSchema,
 		"pr_overlap_reconcile": prOverlapDecisionSchema,
+		"request_review":       requestReviewSchema,
 	}
 }
 

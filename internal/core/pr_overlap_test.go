@@ -1225,3 +1225,211 @@ func TestPROverlapStaleCancelRecoveryAndStageApplyRetries(t *testing.T) {
 		t.Fatalf("expected CheckPROverlaps to dispatch StageApply retry at attempts=3 -> 4, got job=%d attempts=%d", ovRetried.RunnerJobID, ovRetried.Attempts)
 	}
 }
+
+// TestPROverlapPushDuringRunningAssessmentRequeuesFreshHeads verifies that when
+// a PR receives a new push while StageAssess is already running:
+//  1. The running job's snapshot SHAs are preserved on pr_overlaps.
+//  2. When the in-flight assessment finishes (even with keep_separate), its stale
+//     decision is discarded instead of marking the new heads resolved.
+//  3. A fresh assessment job is automatically scheduled for the new heads.
+func TestPROverlapPushDuringRunningAssessmentRequeuesFreshHeads(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+
+	diff1 := `diff --git a/internal/core/stale.go b/internal/core/stale.go
+--- a/internal/core/stale.go
++++ b/internal/core/stale.go
+@@ -10,4 +10,5 @@ package core
++var v1 = 1
+`
+	diff2 := `diff --git a/internal/core/stale.go b/internal/core/stale.go
+--- a/internal/core/stale.go
++++ b/internal/core/stale.go
+@@ -10,4 +10,6 @@ package core
++var v2 = 2
+`
+	setOverlapDiff(be, "101aaa", diff1)
+	setOverlapDiff(be, "102bbb", diff1)
+	setOverlapDiff(be, "101ccc", diff2)
+
+	be.pullHook("opened", ForgePR{
+		Number: 101, Title: "PR 101", Author: "claude",
+		Body:    "PR 101\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-101", HeadRepo: "me/app", HeadSHA: "101aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 102, Title: "PR 102", Author: "claude",
+		Body:    "PR 102\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-102", HeadRepo: "me/app", HeadSHA: "102bbb", State: "open",
+	})
+	be.s.Wait()
+
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(101).ID)
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected 1 queued overlap, got %+v err=%v", ovs, err)
+	}
+	firstJobID := ovs[0].RunnerJobID
+
+	// Mark the assessment job as actively running.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, firstJobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ? WHERE id = ?`, PROverlapStatusRunning, ovs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Push a brand-new commit to PR #101 while the assessment job is running.
+	be.pullHook("synchronize", ForgePR{
+		Number: 101, Title: "PR 101", Author: "claude",
+		Body:    "PR 101\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-101", HeadRepo: "me/app", HeadSHA: "101ccc", State: "open",
+	})
+	be.s.Wait()
+
+	// While still running, the record keeps the in-flight snapshot SHA and running status.
+	mid, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mid.Status != PROverlapStatusRunning || mid.LowHeadSHA != "101aaa" {
+		t.Fatalf("expected running overlap to keep snapshot SHA 101aaa while in flight, got status=%q lowSHA=%q", mid.Status, mid.LowHeadSHA)
+	}
+
+	// Now the stale assessment finishes and recommends keep_separate for the old code.
+	decJSON, _ := json.Marshal(map[string]any{
+		"structured": PROverlapDecision{
+			Action:           PROverlapActionKeepSeparate,
+			GoalAlignment:    "Old commits did not conflict.",
+			ArchitecturePlan: "None needed.",
+			Summary:          "Keep separate based on old code.",
+		},
+		"pushed": false,
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ? WHERE id = ?`, string(decJSON), firstJobID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.handleReconcileJobFinished(be.ctx, firstJobID)
+	be.s.Wait()
+
+	after, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != PROverlapStatusQueued || after.Stage != proverlap.StageAssess {
+		t.Fatalf("expected fresh queued StageAssess for new heads, got status=%q stage=%q note=%q", after.Status, after.Stage, after.OutcomeNote)
+	}
+	if after.LowHeadSHA != "101ccc" || after.HighHeadSHA != "102bbb" {
+		t.Fatalf("expected updated heads (101ccc, 102bbb), got (%q, %q)", after.LowHeadSHA, after.HighHeadSHA)
+	}
+	if after.RunnerJobID == 0 || after.RunnerJobID == firstJobID {
+		t.Fatalf("expected a new runner job id != %d, got %d", firstJobID, after.RunnerJobID)
+	}
+}
+
+// TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede verifies that
+// if closePR receives new commits while StageApply consolidation is running on
+// keepPR, Waypoint refuses to supersede closePR and immediately re-checks.
+func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.sharedLogins()
+
+	diff := `diff --git a/internal/core/cons_race.go b/internal/core/cons_race.go
+--- a/internal/core/cons_race.go
++++ b/internal/core/cons_race.go
+@@ -1,3 +1,5 @@ package core
++var c = 1
+`
+	setOverlapDiff(be, "111aaa", diff)
+	setOverlapDiff(be, "112bbb", diff)
+	setOverlapDiff(be, "112ddd", diff)
+
+	be.pullHook("opened", ForgePR{
+		Number: 111, Title: "PR 111", Author: "claude",
+		Body:    "PR 111\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-111", HeadRepo: "me/app", HeadSHA: "111aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 112, Title: "PR 112", Author: "claude",
+		Body:    "PR 112\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-112", HeadRepo: "me/app", HeadSHA: "112bbb", State: "open",
+	})
+	be.s.Wait()
+
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(111).ID)
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected 1 queued overlap, got %+v err=%v", ovs, err)
+	}
+	assessJobID := ovs[0].RunnerJobID
+
+	// Stage 1 decides to consolidate: keep #111, close #112.
+	assessOut, _ := json.Marshal(map[string]any{
+		"structured": PROverlapDecision{
+			Action:           PROverlapActionConsolidate,
+			KeepPRNumber:     111,
+			ClosePRNumber:    112,
+			GoalAlignment:    "Combine overlapping implementations.",
+			ArchitecturePlan: "Combine #112 into #111.",
+			Summary:          "Consolidate #112 into #111.",
+		},
+		"pushed": false,
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ? WHERE id = ?`, string(assessOut), assessJobID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.handleReconcileJobFinished(be.ctx, assessJobID)
+	be.s.Wait()
+
+	applying, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil || applying.Stage != proverlap.StageApply || applying.RunnerJobID == 0 {
+		t.Fatalf("expected StageApply with job, got %+v err=%v", applying, err)
+	}
+	applyJobID := applying.RunnerJobID
+
+	// Mark StageApply job as actively running, then push new commits to closePR (#112).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, applyJobID); err != nil {
+		t.Fatal(err)
+	}
+	be.pullHook("synchronize", ForgePR{
+		Number: 112, Title: "PR 112", Author: "claude",
+		Body:    "PR 112\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-112", HeadRepo: "me/app", HeadSHA: "112ddd", State: "open",
+	})
+	be.s.Wait()
+
+	// Now StageApply finishes on #111 and pushes.
+	applyOut, _ := json.Marshal(map[string]any{
+		"structured": PROverlapDecision{
+			Action:              PROverlapActionConsolidate,
+			KeepPRNumber:        111,
+			ClosePRNumber:       112,
+			GoalAlignment:       "Combined.",
+			ArchitecturePlan:    "Combined into #111.",
+			Summary:             "Consolidated #112 into #111.",
+			ImplementedOnBranch: "feat-111",
+			ConflictsResolved:   true,
+		},
+		"pushed": true,
+		"commit": "111eee",
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ? WHERE id = ?`, string(applyOut), applyJobID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.handleReconcileJobFinished(be.ctx, applyJobID)
+	be.s.Wait()
+
+	// closePR (#112) must NOT be closed/superseded because it received new commits mid-apply.
+	pr112 := be.pr(112)
+	if pr112.SupersededAt != nil || pr112.State != "open" {
+		t.Fatalf("PR #112 must stay open and unsuperseded after concurrent push, got state=%q superseded=%v", pr112.State, pr112.SupersededAt)
+	}
+	after, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != PROverlapStatusQueued || after.Stage != proverlap.StageAssess || after.HighHeadSHA != "112ddd" {
+		t.Fatalf("expected fresh StageAssess queued for updated closePR head 112ddd, got status=%q stage=%q highSHA=%q", after.Status, after.Stage, after.HighHeadSHA)
+	}
+}
