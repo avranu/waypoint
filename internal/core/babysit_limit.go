@@ -353,13 +353,41 @@ func (s *Service) limitWaitAt(ctx context.Context, b *Babysit, cli string, now t
 // (antigravity / antigravity:gemini) while keeping Gemini rounds aware of both
 // assessor and non-assessor Gemini pool limits (WP-2514).
 func (s *Service) limitWaitFor(ctx context.Context, b *Babysit, cli, model string) string {
+	wait, _ := s.limitWaitUntilFor(ctx, b, cli, model)
+	return wait
+}
+
+// limitWaitUntilFor returns the active limit wait and matching reset timestamp
+// (ms) for cli/model so callers comparing pool-specific limits against fallback
+// limits compare the actual active pool key rather than b.limits[cli] (c10692).
+func (s *Service) limitWaitUntilFor(ctx context.Context, b *Babysit, cli, model string) (string, int64) {
 	if cli == assessorCLI {
 		if model != "" && quotaPoolForCLI(assessorCLI, model) == QuotaPoolAntigravity3P {
-			return s.limitWait(ctx, b, QuotaPoolAntigravity3P)
+			if w := s.limitWait(ctx, b, QuotaPoolAntigravity3P); w != "" {
+				return w, b.limits[QuotaPoolAntigravity3P].Until
+			}
+			return "", 0
 		}
-		return cmp(s.limitWait(ctx, b, assessorCLI), s.limitWait(ctx, b, QuotaPoolAntigravityGemini))
+		w1 := s.limitWait(ctx, b, assessorCLI)
+		w2 := s.limitWait(ctx, b, QuotaPoolAntigravityGemini)
+		switch {
+		case w1 == "":
+			if w2 == "" {
+				return "", 0
+			}
+			return w2, b.limits[QuotaPoolAntigravityGemini].Until
+		case w2 == "":
+			return w1, b.limits[assessorCLI].Until
+		case b.limits[QuotaPoolAntigravityGemini].Until > b.limits[assessorCLI].Until:
+			return w2, b.limits[QuotaPoolAntigravityGemini].Until
+		default:
+			return w1, b.limits[assessorCLI].Until
+		}
 	}
-	return s.limitWait(ctx, b, cli)
+	if w := s.limitWait(ctx, b, cli); w != "" {
+		return w, b.limits[cli].Until
+	}
+	return "", 0
 }
 
 // limitWasReset: the Claude quota window of uid's that limit l waits for was

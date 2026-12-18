@@ -2883,7 +2883,7 @@ func (s *Service) roundRunnerWaitFor(ctx context.Context, b *Babysit, pr *PullRe
 	if wait := s.faultWait(ctx, b); wait != "" {
 		return wait
 	}
-	primaryLimit := s.limitWaitFor(ctx, b, cli, model)
+	primaryLimit, primaryUntil := s.limitWaitUntilFor(ctx, b, cli, model)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	primaryReady := err == nil && slices.ContainsFunc(runners, runnerReadyForCLI(cli))
 	primaryExhausted := cli == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)
@@ -2912,7 +2912,7 @@ func (s *Service) roundRunnerWaitFor(ctx context.Context, b *Babysit, pr *PullRe
 			return opencodeLimit
 		case opencodeLimit == "":
 			return primaryLimit
-		case b.limits["opencode"].Until > 0 && b.limits["opencode"].Until < b.limits[cli].Until:
+		case b.limits["opencode"].Until > 0 && (primaryUntil <= 0 || b.limits["opencode"].Until < primaryUntil):
 			return opencodeLimit
 		default:
 			return primaryLimit

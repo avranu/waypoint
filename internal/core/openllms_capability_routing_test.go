@@ -583,6 +583,14 @@ func TestRoundRunnerWaitIgnoresStaleOpencodeLimitWithoutOnlineOpenLLMsRunner(t *
 	if wait := be.s.roundRunnerWait(be.ctx, b, pr, assessorCLI); !strings.Contains(wait, "OpenCode") {
 		t.Fatalf("roundRunnerWait(assessor, online OpenLLMs runner in backoff) = %q, want OpenCode limit wait", wait)
 	}
+	// When an assessor round is held by a pool-specific Gemini limit (without
+	// b.limits["antigravity"] set) that resets later than opencode's backoff,
+	// roundRunnerWait must compare against the Gemini pool's Until and pick the
+	// earlier OpenCode wait (c10692).
+	b.limits[QuotaPoolAntigravityGemini] = cliLimit{Until: be.clockNow().Add(2 * time.Hour).UnixMilli(), At: be.clockNow().UnixMilli()}
+	if wait := be.s.roundRunnerWait(be.ctx, b, pr, assessorCLI); !strings.Contains(wait, "OpenCode") {
+		t.Fatalf("roundRunnerWait(assessor with later Gemini pool limit) = %q, want earlier OpenCode limit wait", wait)
+	}
 }
 
 // TestExhaustedClaudeAuditDefersToOpenLLMsRunnerForHelpers proves that when
