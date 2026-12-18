@@ -75,6 +75,7 @@ func hookEventInputFrom(ev harness.Event) hookEventInput {
 		RequestedModel:  ev.RequestedModel,
 		BackgroundTasks: ev.BackgroundTasks,
 		SessionCrons:    ev.SessionCrons,
+		FullyIdle:       ev.FullyIdle,
 	}
 }
 

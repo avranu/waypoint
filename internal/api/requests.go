@@ -24,6 +24,7 @@ func (s *Server) requestRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/requests/{ref}/snooze", a(s.snoozeRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/withdraw", a(s.withdrawRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/watch", a(s.watchRequest))
+	mux.HandleFunc("POST /api/v1/requests/{ref}/review", a(s.reviewRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/cells/{n}/run", a(s.runRequestCell))
 }
 
@@ -108,6 +109,12 @@ func (s *Server) watchRequest(w http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	return s.svc.AddRequestWatch(r.Context(), actorFrom(r), r.PathValue("ref"), in)
+}
+
+// reviewRequest triggers or retries the asynchronous adversarial review on an
+// open human request (WP-2499).
+func (s *Server) reviewRequest(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.ReviewRequest(r.Context(), actorFrom(r), r.PathValue("ref"))
 }
 
 func (s *Server) decideRequest(w http.ResponseWriter, r *http.Request) (any, error) {
