@@ -163,9 +163,11 @@ async function run(width, scheme) {
   const cmdReq = db.prepare("SELECT id FROM requests WHERE kind = 'command' AND number = 3").get();
   if (cmdReq) {
     const revNow = Date.now();
+    // Seed a failed re-run with a preserved misdirected verdict so both the
+    // inbox badge and request page verify audit #5099.2 (preserved verdict on error).
     db.prepare(
       `INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, same_family, truncated, error, attempts, created_at, started_at, finished_at, updated_at)
-       VALUES (?, 'done', 'misdirected', ?, ?, ?, 'anthropic/claude-sonnet-5-5', 1, 0, '', 1, ?, ?, ?, ?)`,
+       VALUES (?, 'error', 'misdirected', ?, ?, ?, 'anthropic/claude-sonnet-5-5', 1, 0, 'the provider answered HTTP 502', 2, ?, ?, ?, ?)`,
     ).run(
       cmdReq.id,
       "Running migrations directly from /work/app/db skips backup verification.",
@@ -288,8 +290,10 @@ async function run(width, scheme) {
   await page.goto(base + "/requests/RQ:R-3");
   await page.getByRole("heading", { name: "Run the migration" }).waitFor();
   const cmdReview = page.getByRole("region", { name: "Adversarial review" });
-  ok(await cmdReview.getByText("Misdirected", { exact: true }).isVisible(), `${tag} misdirected review verdict shows on command request`);
+  ok(await cmdReview.getByText("Misdirected", { exact: true }).isVisible(), `${tag} misdirected review verdict shows on command request even after failed re-run`);
+  ok(await cmdReview.getByText("Re-run unavailable", { exact: true }).isVisible(), `${tag} re-run unavailable badge shows alongside preserved verdict`);
   ok(await cmdReview.getByText("Same family", { exact: true }).isVisible(), `${tag} same family badge shows on fallback review`);
+  ok(await cmdReview.getByText(/Showing the previous assessment below/).isVisible(), `${tag} failed re-run explains preserved assessment`);
   const cell = page.getByRole("textbox", { name: "Command 1" });
   ok((await cell.inputValue()) === "make migrate", `${tag} the command is editable text`);
   ok(await page.getByText("exit 0").first().isVisible(), `${tag} the latest run shows its exit code`);

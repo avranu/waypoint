@@ -49,9 +49,10 @@ const (
 	// requestReviewMaxAttempts bounds non-quota retries before leaving an error
 	// state for manual retry (quota/busy *aiWaitError waits do not count).
 	requestReviewMaxAttempts = 3
-	// requestReviewStaleAfter and requestReviewRetryAfter give in-flight runs a
-	// 5-minute restart recovery window and backoff between failed gateway tries.
-	requestReviewStaleAfter = 5 * time.Minute
+	// requestReviewStaleAfter exceeds runChainAt's 12-minute multi-turn tool
+	// ceiling so legitimate long reviews are never reclaimed mid-flight, while
+	// requestReviewRetryAfter backs off failed gateway tries by 5 minutes.
+	requestReviewStaleAfter = 15 * time.Minute
 	requestReviewRetryAfter = 5 * time.Minute
 	// requestReviewSweepLimit bounds how many open requests one 1-minute sweep
 	// tick queues at once.
@@ -73,14 +74,20 @@ func requestReviewRouting(requestID int64) *gatewayRouting {
 }
 
 // fillRequestReviews hydrates AdversarialReview on each loaded Request in one
-// batched read (WP-2499).
+// batched read (WP-2499). Because adversarial reviews are strictly advisory,
+// non-cancellation load errors are logged and isolated so they never block
+// inbox or request views.
 func (s *Service) fillRequestReviews(ctx context.Context, ids []int64, byID map[int64]*Request) error {
 	if s.reqReviews == nil || len(ids) == 0 {
 		return nil
 	}
 	revs, err := s.reqReviews.ByRequestIDs(ctx, ids)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		s.log.WarnContext(ctx, "request review: load batch failed; continuing without reviews", "err", err)
+		return nil
 	}
 	for id, rev := range revs {
 		if r := byID[id]; r != nil {
@@ -133,6 +140,10 @@ func (s *Service) ReviewRequest(ctx context.Context, actor *Actor, ref string) (
 	if r.State != RequestOpen {
 		return nil, invalid("only open requests can be reviewed (this one is %s)", r.State)
 	}
+	in := s.buildRequestReviewInput(ctx, r)
+	if ok, reason := requestreview.Eligible(in); !ok {
+		return nil, invalid("request is not eligible for adversarial review: %s", reason)
+	}
 	chain, err := s.requestReviewChain(ctx)
 	if err != nil {
 		return nil, err
@@ -152,7 +163,12 @@ func (s *Service) maybeQueueRequestReview(ctx context.Context, requestID int64) 
 		return
 	}
 	chain, err := s.requestReviewChain(ctx)
-	if err != nil || len(chain) == 0 {
+	if err != nil {
+		s.log.WarnContext(ctx, "request review: resolve chain", "request", requestID, "err", err)
+		return
+	}
+	if len(chain) == 0 {
+		s.log.InfoContext(ctx, "request review skipped: no OpenLLMs model configured", "request", requestID)
 		return
 	}
 	r, err := s.loadRequestForReview(ctx, requestID)
@@ -163,6 +179,8 @@ func (s *Service) maybeQueueRequestReview(ctx context.Context, requestID int64) 
 	if ok, reason := requestreview.Eligible(in); !ok {
 		if serr := s.reqReviews.MarkSkipped(ctx, requestID, reason); serr != nil {
 			s.log.WarnContext(ctx, "request review: mark ineligible skipped", "request", requestID, "err", serr)
+		} else {
+			s.log.InfoContext(ctx, "request review skipped", "request", requestID, "reason", reason)
 		}
 		return
 	}
@@ -205,12 +223,20 @@ func (s *Service) cancelRequestReview(ctx context.Context, requestID int64, stat
 	if cancel != nil {
 		cancel()
 	}
-	if s.reqReviews != nil {
-		if changed, err := s.reqReviews.SkipIfSettled(ctx, requestID, state); err != nil {
-			s.log.WarnContext(ctx, "request review: skip settled", "request", requestID, "err", err)
-		} else if changed {
-			s.emitRequestReviewUpdate(ctx, requestID, RequestReviewSkipped, "")
-		}
+	s.skipSettledRequestReview(ctx, requestID, state, "cancel")
+}
+
+func (s *Service) skipSettledRequestReview(ctx context.Context, requestID int64, state, stage string) {
+	if s.reqReviews == nil {
+		return
+	}
+	changed, err := s.reqReviews.SkipIfSettled(ctx, requestID, state)
+	if err != nil {
+		s.log.WarnContext(ctx, "request review: skip settled", "stage", stage, "request", requestID, "err", err)
+		return
+	}
+	if changed {
+		s.emitRequestReviewUpdate(ctx, requestID, RequestReviewSkipped, "")
 	}
 }
 
@@ -221,7 +247,13 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 		return
 	}
 	chain, err := s.requestReviewChain(ctx)
-	if err != nil || len(chain) == 0 {
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "request review: resolve chain during sweep", "err", err)
+		}
+		return
+	}
+	if len(chain) == 0 {
 		return
 	}
 	if s.requestReviewAIWait(ctx, chain) != nil {
@@ -362,15 +394,15 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		return
 	}
 	if r.State != RequestOpen {
-		if _, serr := s.reqReviews.SkipIfSettled(ctx, requestID, r.State); serr != nil {
-			s.log.WarnContext(ctx, "request review: skip settled request", "request", requestID, "err", serr)
-		}
+		s.skipSettledRequestReview(ctx, requestID, r.State, "start")
 		return
 	}
 	in := s.buildRequestReviewInput(ctx, r)
 	if ok, reason := requestreview.Eligible(in); !ok {
 		if serr := s.reqReviews.MarkSkipped(ctx, requestID, reason); serr != nil {
 			s.log.WarnContext(ctx, "request review: mark ineligible skipped", "request", requestID, "err", serr)
+		} else {
+			s.log.InfoContext(ctx, "request review skipped", "request", requestID, "reason", reason)
 		}
 		return
 	}
@@ -380,8 +412,11 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		return
 	}
 	if len(chain) == 0 {
-		if serr := s.reqReviews.MarkSkipped(ctx, requestID, "no OpenLLMs review model configured"); serr != nil {
+		reason := "no OpenLLMs review model configured"
+		if serr := s.reqReviews.MarkSkipped(ctx, requestID, reason); serr != nil {
 			s.log.WarnContext(ctx, "request review: mark unconfigured skipped", "request", requestID, "err", serr)
+		} else {
+			s.log.InfoContext(ctx, "request review skipped", "request", requestID, "reason", reason)
 		}
 		return
 	}
@@ -412,11 +447,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	// Re-check state after waiting for a slot so we never spend an LLM call on
 	// a request that settled while queued.
 	if st, serr := s.requestState(ctx, requestID); serr == nil && st != RequestOpen {
-		if changed, skipErr := s.reqReviews.SkipIfSettled(ctx, requestID, st); skipErr != nil {
-			s.log.WarnContext(ctx, "request review: skip settled after slot wait", "request", requestID, "err", skipErr)
-		} else if changed {
-			s.emitRequestReviewUpdate(ctx, requestID, RequestReviewSkipped, "")
-		}
+		s.skipSettledRequestReview(ctx, requestID, st, "slot_wait")
 		return
 	}
 
@@ -443,22 +474,23 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	var ans requestreview.Answer
 	used, _, callErr := s.runChain(callCtx, callChain, sysNoTools, prompt, requestReviewSchema, &ans, requestReviewTimeout)
 
-	// Prefer cross-family independence when available; if exclusion caused a
-	// model-availability refusal (never on quota wait, timeout, or cancel;
-	// audit #4907.8) and the request is still open, fall back once without
-	// exclusion and record SameFamily if the served model matches the filer.
+	// Prefer cross-family independence when available; if exclusion left no
+	// eligible model (never on schema 400s, rate limits, quota wait, timeout,
+	// or cancel; audit #4907.8, #5099.4) and the request is still open, fall
+	// back once without exclusion (using asReask so a no_model_at_bar park from
+	// the excluded call does not block the unexcluded chain) and record
+	// SameFamily if the served model matches the filer.
 	if callErr != nil && len(exclude) > 0 && ctx.Err() == nil && shouldFallbackWithoutExclude(callErr) {
 		if st, serr := s.requestState(ctx, requestID); serr == nil && st == RequestOpen {
 			ans = requestreview.Answer{}
-			used, _, callErr = s.runChain(baseCtx, chain, sysNoTools, prompt, requestReviewSchema, &ans, requestReviewTimeout)
+			used, _, callErr = s.runChain(asReask(baseCtx), chain, sysNoTools, prompt, requestReviewSchema, &ans, requestReviewTimeout)
 		}
 	}
 
 	if ctx.Err() != nil {
-		if st, serr := s.requestState(ctx, requestID); serr == nil && st != RequestOpen {
-			if _, skipErr := s.reqReviews.SkipIfSettled(ctx, requestID, st); skipErr != nil {
-				s.log.WarnContext(ctx, "request review: skip settled after cancel", "request", requestID, "err", skipErr)
-			}
+		cleanupCtx := context.WithoutCancel(ctx)
+		if st, serr := s.requestState(cleanupCtx, requestID); serr == nil && st != RequestOpen {
+			s.skipSettledRequestReview(cleanupCtx, requestID, st, "canceled")
 		}
 		return
 	}
@@ -475,11 +507,18 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 			return
 		}
 		msg := aiPublicError(callErr)
-		s.log.InfoContext(ctx, "request review failed", "request", requestID, "err", callErr)
-		if recorded, merr := s.reqReviews.MarkError(ctx, requestID, msg); merr != nil {
+		recorded, attempts, merr := s.reqReviews.MarkError(ctx, requestID, msg)
+		if merr != nil {
 			s.log.WarnContext(ctx, "request review: record error", "request", requestID, "err", merr)
-		} else if recorded {
-			s.emitRequestReviewUpdate(ctx, requestID, RequestReviewError, "")
+		} else {
+			if attempts >= requestReviewMaxAttempts {
+				s.log.WarnContext(ctx, "request review failed permanently after max attempts", "request", requestID, "attempts", attempts, "err", callErr)
+			} else {
+				s.log.InfoContext(ctx, "request review failed", "request", requestID, "attempts", attempts, "err", callErr)
+			}
+			if recorded {
+				s.emitRequestReviewUpdate(ctx, requestID, RequestReviewError, "")
+			}
 		}
 		return
 	}
@@ -487,11 +526,18 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	rev, normErr := requestreview.Normalize(ans, used.Model)
 	if normErr != nil {
 		msg := normErr.Error()
-		s.log.InfoContext(ctx, "request review answer invalid", "request", requestID, "model", used.Model, "err", normErr)
-		if recorded, merr := s.reqReviews.MarkError(ctx, requestID, msg); merr != nil {
+		recorded, attempts, merr := s.reqReviews.MarkError(ctx, requestID, msg)
+		if merr != nil {
 			s.log.WarnContext(ctx, "request review: record invalid answer", "request", requestID, "err", merr)
-		} else if recorded {
-			s.emitRequestReviewUpdate(ctx, requestID, RequestReviewError, "")
+		} else {
+			if attempts >= requestReviewMaxAttempts {
+				s.log.WarnContext(ctx, "request review answer invalid permanently after max attempts", "request", requestID, "model", used.Model, "attempts", attempts, "err", normErr)
+			} else {
+				s.log.InfoContext(ctx, "request review answer invalid", "request", requestID, "model", used.Model, "attempts", attempts, "err", normErr)
+			}
+			if recorded {
+				s.emitRequestReviewUpdate(ctx, requestID, RequestReviewError, "")
+			}
 		}
 		return
 	}
@@ -511,9 +557,10 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	}
 }
 
-// shouldFallbackWithoutExclude reports whether a cross-family failure looks
-// like an exclusion/model-availability refusal rather than a timeout, cancel,
-// auth error, or quota park (audit #4907.8).
+// shouldFallbackWithoutExclude reports whether a cross-family failure indicates
+// that exclusion left no eligible model at the bar — never falling back on
+// schema/parameter 400s, rate limits, quota parks, timeouts, cancels, auth
+// errors, or generic 5xx responses (audits #4907.8, #5099.4).
 func shouldFallbackWithoutExclude(err error) bool {
 	if err == nil {
 		return false
@@ -527,15 +574,23 @@ func shouldFallbackWithoutExclude(err error) bool {
 	}
 	var le *llmError
 	if errors.As(err, &le) {
-		switch le.status {
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusServiceUnavailable:
+		if le.noModelAtBar() {
 			return true
-		default:
-			return false
 		}
+		if le.status == http.StatusNotFound {
+			return true
+		}
+		if le.status == http.StatusBadRequest {
+			low := strings.ToLower(le.body)
+			return strings.Contains(low, "exclude") || strings.Contains(low, "no model")
+		}
+		return false
 	}
 	var me *modelError
-	return errors.As(err, &me)
+	if errors.As(err, &me) {
+		return classifyModelError(err) == "unavailable"
+	}
+	return false
 }
 
 func (s *Service) requestState(ctx context.Context, requestID int64) (string, error) {

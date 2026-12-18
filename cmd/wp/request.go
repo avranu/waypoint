@@ -203,6 +203,10 @@ type reqAdversarialReview struct {
 	} `json:"findings,omitempty"`
 }
 
+func (rv *reqAdversarialReview) hasAssessment() bool {
+	return rv != nil && strings.TrimSpace(rv.Verdict) != ""
+}
+
 // followupPhrase says in a sentence when a decision reaches the agent.
 func followupPhrase(mode string, blocking bool) string {
 	switch {
@@ -260,43 +264,56 @@ func (r *reqView) text(diffs bool) string {
 	if len(r.Watches) > 0 {
 		b.WriteString("\nWatching:\n" + watchLines(r.Watches))
 	}
-	if rv := r.AdversarialReview; rv != nil && rv.Status != "" && rv.Status != "skipped" {
-		b.WriteString("\nAdversarial review: ")
-		switch rv.Status {
-		case "done":
-			b.WriteString(rv.Verdict)
-			var meta []string
-			if rv.Model != "" {
-				meta = append(meta, rv.Model)
-			}
-			if rv.SameFamily {
-				meta = append(meta, "same family")
-			}
-			if rv.Truncated {
-				meta = append(meta, "diff truncated")
-			}
-			if len(meta) > 0 {
-				fmt.Fprintf(&b, " (%s)", strings.Join(meta, "; "))
-			}
-			b.WriteByte('\n')
-			if rv.Summary != "" {
-				b.WriteString("  " + strings.TrimSpace(rv.Summary) + "\n")
-			}
-			for _, f := range rv.Findings {
-				cat := strings.ReplaceAll(f.Category, "_", " ")
-				fmt.Fprintf(&b, "  - [%s · %s] %s", f.Severity, cat, f.Title)
-				if f.Detail != "" {
-					fmt.Fprintf(&b, ": %s", f.Detail)
+	if rv := r.AdversarialReview; rv != nil && rv.Status != "" {
+		hasAssessment := rv.hasAssessment()
+		if rv.Status != "skipped" || hasAssessment {
+			b.WriteString("\nAdversarial review: ")
+			if hasAssessment {
+				b.WriteString(rv.Verdict)
+				var meta []string
+				if rv.Model != "" {
+					meta = append(meta, rv.Model)
+				}
+				if rv.SameFamily {
+					meta = append(meta, "same family")
+				}
+				if rv.Truncated {
+					meta = append(meta, "diff truncated")
+				}
+				switch rv.Status {
+				case "pending", "running":
+					meta = append(meta, "re-run "+rv.Status)
+				case "error":
+					meta = append(meta, "re-run unavailable: "+cmpStr(rv.Error, "gateway error"))
+				case "skipped":
+					meta = append(meta, "previous assessment")
+				}
+				if len(meta) > 0 {
+					fmt.Fprintf(&b, " (%s)", strings.Join(meta, "; "))
 				}
 				b.WriteByte('\n')
+				if rv.Summary != "" {
+					b.WriteString("  " + strings.TrimSpace(rv.Summary) + "\n")
+				}
+				for _, f := range rv.Findings {
+					cat := strings.ReplaceAll(f.Category, "_", " ")
+					fmt.Fprintf(&b, "  - [%s · %s] %s", f.Severity, cat, f.Title)
+					if f.Detail != "" {
+						fmt.Fprintf(&b, ": %s", f.Detail)
+					}
+					b.WriteByte('\n')
+				}
+				if rv.SuggestedAlternative != "" {
+					fmt.Fprintf(&b, "  Suggested alternative: %s\n", strings.TrimSpace(rv.SuggestedAlternative))
+				}
+			} else {
+				switch rv.Status {
+				case "pending", "running":
+					fmt.Fprintf(&b, "%s (running in background; does not block deciding)\n", rv.Status)
+				case "error":
+					fmt.Fprintf(&b, "unavailable (%s)\n", cmpStr(rv.Error, "gateway error"))
+				}
 			}
-			if rv.SuggestedAlternative != "" {
-				fmt.Fprintf(&b, "  Suggested alternative: %s\n", strings.TrimSpace(rv.SuggestedAlternative))
-			}
-		case "pending", "running":
-			fmt.Fprintf(&b, "%s (running in background; does not block deciding)\n", rv.Status)
-		case "error":
-			fmt.Fprintf(&b, "unavailable (%s)\n", cmpStr(rv.Error, "gateway error"))
 		}
 	}
 	if r.Answer != "" {

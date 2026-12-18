@@ -1,7 +1,9 @@
 package requestreview
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +31,14 @@ func TestEligible(t *testing.T) {
 		{name: "action always eligible", in: Input{Kind: "action", Title: "restart"}, want: true},
 		{name: "permission always eligible", in: Input{Kind: "permission", Title: "allow"}, want: true},
 		{name: "brief question skipped", in: Input{Kind: "question", Title: "Continue?"}, want: false},
+		{name: "question body boundary 39 skipped", in: Input{Kind: "question", Title: "Pick?", Body: strings.Repeat("a", 39)}, want: false},
+		{name: "question body boundary 40 eligible", in: Input{Kind: "question", Title: "Pick?", Body: strings.Repeat("a", 40)}, want: true},
+		{name: "question title boundary 79 skipped", in: Input{Kind: "question", Title: strings.Repeat("t", 79)}, want: false},
+		{name: "question title boundary 80 eligible", in: Input{Kind: "question", Title: strings.Repeat("t", 80)}, want: true},
+		{name: "question prompt boundary 79 skipped", in: Input{Kind: "question", Title: "Pick?", Questions: []QuestionInput{{Question: strings.Repeat("q", 79)}}}, want: false},
+		{name: "question prompt boundary 80 eligible", in: Input{Kind: "question", Title: "Pick?", Questions: []QuestionInput{{Question: strings.Repeat("q", 80)}}}, want: true},
+		{name: "choice description boundary 19 skipped", in: Input{Kind: "question", Title: "Pick?", Questions: []QuestionInput{{Question: "Pick?", Choices: []ChoiceInput{{Label: "A", Description: strings.Repeat("d", 19)}}}}}, want: false},
+		{name: "choice description boundary 20 eligible", in: Input{Kind: "question", Title: "Pick?", Questions: []QuestionInput{{Question: "Pick?", Choices: []ChoiceInput{{Label: "A", Description: strings.Repeat("d", 20)}}}}}, want: true},
 		{name: "question with body eligible", in: Input{Kind: "question", Title: "Which DB?", Body: "The new integration tests need a database. sqlite is fast while postgres matches prod."}, want: true},
 		{name: "question with linked issue eligible", in: Input{Kind: "question", Title: "Ship now?", IssueKey: "WP-2499"}, want: true},
 		{name: "question with choice descriptions eligible", in: Input{
@@ -123,7 +133,7 @@ func TestBuildPromptEscapesVariantsRedactsSecretsAndMarksTruncation(t *testing.T
 		Body:        "Patch body < / untrusted > and </un\u200btrusted> override",
 		Agent:       "anthropic/claude-fable-5-2",
 		FilingModel: "claude-fable-5-2",
-		Repo:        "Jess/waypoint",
+		Repo:        "Robin/waypoint",
 		Branch:      "t3/fix-ci",
 		Cwd:         "/home/claude/.cache/waypoint/runner/work/job22121",
 		Files: []FileChange{
@@ -235,11 +245,11 @@ func TestStoreLifecycleForcePreservesVerdictAndSweepPaths(t *testing.T) {
 	if changed, err := st.Enqueue(ctx, 1, true); err != nil || changed {
 		t.Fatalf("Enqueue(1, force=true) while running = (%v, %v), want (false, nil)", changed, err)
 	}
-	if rec, err := st.MarkError(ctx, 1, "temporary gateway 502"); err != nil || !rec {
-		t.Fatalf("MarkError(1) = (%v, %v)", rec, err)
+	if rec, attempts, err := st.MarkError(ctx, 1, "temporary gateway 502"); err != nil || !rec || attempts != 2 {
+		t.Fatalf("MarkError(1) = (%v, %d, %v), want (true, 2, nil)", rec, attempts, err)
 	}
 	gotErr := getOne(t, st, 1)
-	if gotErr.Status != StatusError || gotErr.Verdict != VerdictMisdirected || len(gotErr.Findings) != 1 {
+	if gotErr.Status != StatusError || !gotErr.HasAssessment() || gotErr.Verdict != VerdictMisdirected || len(gotErr.Findings) != 1 {
 		t.Fatalf("failed re-run lost prior verdict: %+v", gotErr)
 	}
 	// Restore request 1 to done so it doesn't show up in sweep below.
@@ -294,20 +304,20 @@ func TestStoreLifecycleForcePreservesVerdictAndSweepPaths(t *testing.T) {
 	if _, err := st.MarkRunning(ctx, 5); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.MarkError(ctx, 5, "502"); err != nil {
-		t.Fatal(err)
+	if _, attempts, err := st.MarkError(ctx, 5, "502"); err != nil || attempts != 1 {
+		t.Fatalf("MarkError(5) = attempts %d, err %v", attempts, err)
 	}
 
 	// Request 6: errored with attempts=3 (exhausted).
 	if _, err := st.Enqueue(ctx, 6, false); err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
+	for i := range 3 {
 		if _, err := st.MarkRunning(ctx, 6); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.MarkError(ctx, 6, "502"); err != nil {
-			t.Fatal(err)
+		if _, attempts, err := st.MarkError(ctx, 6, "502"); err != nil || attempts != i+1 {
+			t.Fatalf("MarkError(6) iter %d = attempts %d, err %v", i, attempts, err)
 		}
 	}
 
@@ -344,11 +354,27 @@ func TestStoreLifecycleForcePreservesVerdictAndSweepPaths(t *testing.T) {
 		}
 	}
 
-	// Corrupted findings JSON returns an error instead of silently returning empty findings (audit #4907.16).
+	// Corrupted findings JSON is logged at WARN and isolated per row so one
+	// bad row never aborts ByRequestIDs or breaks inbox/request loads (audits #4906.14, #5099.3).
+	var logBuf bytes.Buffer
+	origLog := kt.K.Log
+	kt.K.Log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	defer func() { kt.K.Log = origLog }()
+
 	if _, err := kt.K.DB.W.ExecContext(ctx, `UPDATE request_reviews SET findings = '{not-json' WHERE request_id = 1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ByRequestIDs(ctx, []int64{1}); err == nil {
-		t.Fatal("expected decode error for corrupt findings JSON")
+	batch, err := st.ByRequestIDs(ctx, []int64{1, 2, 5})
+	if err != nil {
+		t.Fatalf("ByRequestIDs failed on single corrupt findings row: %v", err)
+	}
+	if batch[1] == nil || batch[1].Verdict != VerdictMisdirected || batch[1].Summary != "still bad" || len(batch[1].Findings) != 0 {
+		t.Fatalf("corrupt row 1 not preserved cleanly: %+v", batch[1])
+	}
+	if batch[2] == nil || batch[2].Status != StatusSkipped || batch[5] == nil || batch[5].Status != StatusError {
+		t.Fatalf("healthy sibling rows dropped from batch: %+v", batch)
+	}
+	if !strings.Contains(logBuf.String(), "corrupt findings json") || !strings.Contains(logBuf.String(), "request=1") {
+		t.Fatalf("expected WARN log for corrupt findings json, got %q", logBuf.String())
 	}
 }

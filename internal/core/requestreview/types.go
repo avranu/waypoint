@@ -72,6 +72,13 @@ type Review struct {
 	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
+// HasAssessment reports whether the review carries a persisted verdict from a
+// completed run (including while a later force re-run is pending, running,
+// errored, or skipped).
+func (r *Review) HasAssessment() bool {
+	return r != nil && strings.TrimSpace(r.Verdict) != ""
+}
+
 // Input is the full read-only snapshot of a pending human request handed to
 // the adversarial reviewer.
 type Input struct {

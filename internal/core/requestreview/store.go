@@ -38,16 +38,19 @@ func (s *Store) ByRequestIDs(ctx context.Context, ids []int64) (map[int64]*Revie
 	}
 	defer rows.Close()
 	for rows.Next() {
-		id, rev, err := scanReview(rows)
+		id, rev, findingsErr, err := scanReview(rows)
 		if err != nil {
 			return nil, err
+		}
+		if findingsErr != nil {
+			s.k.Log.WarnContext(ctx, "request review: corrupt findings json; returning review without findings", "request", id, "err", findingsErr)
 		}
 		out[id] = rev
 	}
 	return out, rows.Err()
 }
 
-func scanReview(sc interface{ Scan(...any) error }) (int64, *Review, error) {
+func scanReview(sc interface{ Scan(...any) error }) (int64, *Review, error, error) {
 	var id int64
 	var rev Review
 	var findingsRaw string
@@ -59,11 +62,13 @@ func scanReview(sc interface{ Scan(...any) error }) (int64, *Review, error) {
 		&rev.SuggestedAlternative, &rev.Model, &sameFam, &trunc, &rev.Error, &rev.Attempts,
 		&created, &started, &finished, &updated,
 	); err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
+	var findingsErr error
 	if findingsRaw != "" && findingsRaw != "[]" {
 		if err := json.Unmarshal([]byte(findingsRaw), &rev.Findings); err != nil {
-			return 0, nil, fmt.Errorf("decode request_reviews.findings for request %d: %w", id, err)
+			findingsErr = fmt.Errorf("decode request_reviews.findings for request %d: %w", id, err)
+			rev.Findings = nil
 		}
 	}
 	rev.SameFamily = sameFam != 0
@@ -72,7 +77,7 @@ func scanReview(sc interface{ Scan(...any) error }) (int64, *Review, error) {
 	rev.StartedAt = kernel.PtrTime(started)
 	rev.FinishedAt = kernel.PtrTime(finished)
 	rev.UpdatedAt = kernel.MillisToTime(updated)
-	return id, &rev, nil
+	return id, &rev, findingsErr, nil
 }
 
 // Enqueue records a pending review row if none exists (or resets an existing
@@ -240,7 +245,7 @@ func (s *Store) MarkSkipped(ctx context.Context, requestID int64, reason string)
 // graceful degradation without blocking approval/action. Any prior completed
 // verdict/findings are kept intact if this was a failed re-run. If the request
 // settled in the meantime, it marks skipped instead.
-func (s *Store) MarkError(ctx context.Context, requestID int64, msg string) (recorded bool, err error) {
+func (s *Store) MarkError(ctx context.Context, requestID int64, msg string) (recorded bool, attempts int, err error) {
 	now := s.k.NowMS()
 	msg = kernel.Excerpt(strings.TrimSpace(msg), 240)
 	err = s.k.Write(ctx, kernel.SystemActor(), func(t *kernel.Tx) error {
@@ -267,9 +272,12 @@ func (s *Store) MarkError(ctx context.Context, requestID int64, msg string) (rec
 		}
 		n, _ := res.RowsAffected()
 		recorded = n > 0
+		if recorded {
+			_ = t.QueryRowContext(ctx, `SELECT attempts FROM request_reviews WHERE request_id = ?`, requestID).Scan(&attempts)
+		}
 		return nil
 	})
-	return recorded, err
+	return recorded, attempts, err
 }
 
 // SkipIfSettled marks any pending or running review for requestID as skipped

@@ -61,9 +61,53 @@ func TestReqViewTextRendersAdversarialReview(t *testing.T) {
 		t.Errorf("empty error text() wrong:\n%s", got)
 	}
 
-	// Skipped reviews stay quiet in terminal output.
+	// Skipped reviews without a prior verdict stay quiet in terminal output.
 	v.AdversarialReview = &reqAdversarialReview{Status: "skipped", Error: "request already approved"}
 	if strings.Contains(v.text(false), "Adversarial review:") {
 		t.Errorf("skipped review should not print Adversarial review section:\n%s", v.text(false))
+	}
+
+	// Preserved verdicts remain visible when a force re-run fails, is pending/running,
+	// or is skipped on settlement (audit #5099.1).
+	preserved := reqAdversarialReview{
+		Verdict:              "misdirected",
+		Model:                "deepseek/deepseek-v4.1-flash",
+		Summary:              "Targets an ephemeral runner worktree instead of main.",
+		SuggestedAlternative: "Open a PR targeting main.",
+		Findings: []struct {
+			Severity string `json:"severity"`
+			Category string `json:"category"`
+			Title    string `json:"title"`
+			Detail   string `json:"detail"`
+		}{
+			{Severity: "high", Category: "target", Title: "Wrong worktree", Detail: "Runner refuses ephemeral workdirs."},
+		},
+	}
+	for _, tc := range []struct {
+		status   string
+		errText  string
+		wantMeta string
+	}{
+		{"error", "gateway 502", "re-run unavailable: gateway 502"},
+		{"error", "", "re-run unavailable: gateway error"},
+		{"pending", "", "re-run pending"},
+		{"running", "", "re-run running"},
+		{"skipped", "request already approved", "previous assessment"},
+	} {
+		rv := preserved
+		rv.Status = tc.status
+		rv.Error = tc.errText
+		v.AdversarialReview = &rv
+		got := v.text(false)
+		for _, want := range []string{
+			"Adversarial review: misdirected (deepseek/deepseek-v4.1-flash; " + tc.wantMeta + ")",
+			"Targets an ephemeral runner worktree instead of main.",
+			"- [high · target] Wrong worktree: Runner refuses ephemeral workdirs.",
+			"Suggested alternative: Open a PR targeting main.",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("status=%s preserved verdict missing %q:\n%s", tc.status, want, got)
+			}
+		}
 	}
 }

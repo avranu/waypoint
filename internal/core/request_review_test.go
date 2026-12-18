@@ -1,9 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -301,6 +303,11 @@ func TestRequestReviewNeverUsesDirectOpenCode(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var logBuf bytes.Buffer
+	origLog := r.s.log
+	r.s.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	defer func() { r.s.log = origLog }()
+
 	req := r.ask(RequestInput{
 		Project: r.p.Key,
 		Kind:    RequestCommand,
@@ -318,6 +325,9 @@ func TestRequestReviewNeverUsesDirectOpenCode(t *testing.T) {
 	}
 	if peeked.AdversarialReview != nil {
 		t.Fatalf("expected no review when only direct opencode is configured, got %+v", peeked.AdversarialReview)
+	}
+	if !strings.Contains(logBuf.String(), "no OpenLLMs model configured") {
+		t.Fatalf("expected skip log when no OpenLLMs model is configured, got %q", logBuf.String())
 	}
 }
 
@@ -714,25 +724,45 @@ func TestRequestReviewDirectProviderDoesNotBypassGateway(t *testing.T) {
 	}
 }
 
-// Audit #4907.8: timeout and quota errors do not trigger a second unexcluded run.
+// Audit #4907.8, #5099.4: only genuine exclusion/availability refusals trigger
+// an unexcluded fallback; schema 400s, rate limits, bare 503s, timeouts, cancels,
+// auth errors, and quota parks do not.
 func TestRequestReviewNoFallbackOnTimeoutOrQuota(t *testing.T) {
-	if shouldFallbackWithoutExclude(context.DeadlineExceeded) {
-		t.Error("DeadlineExceeded must not trigger unexcluded fallback")
+	noFallback := []struct {
+		name string
+		err  error
+	}{
+		{"deadline", context.DeadlineExceeded},
+		{"canceled", context.Canceled},
+		{"quota_wait", &aiWaitError{why: "quota"}},
+		{"auth_401", &llmError{status: http.StatusUnauthorized}},
+		{"bare_400", &llmError{status: http.StatusBadRequest}},
+		{"schema_400", &llmError{status: http.StatusBadRequest, body: `{"error":{"message":"unsupported response_format json_schema"}}`}},
+		{"stream_opts_400", &llmError{status: http.StatusBadRequest, body: `{"error":{"message":"unknown parameter stream_options"}}`}},
+		{"bare_503", &llmError{status: http.StatusServiceUnavailable, body: "upstream temporarily overloaded"}},
+		{"rate_limit_model_error", &modelError{name: "APIError", msg: "Rate limit exceeded"}},
+		{"free_usage_model_error", &modelError{name: "APIError", msg: "Free usage exceeded"}},
+		{"generic_model_error", &modelError{name: "APIError", msg: "internal failure"}},
 	}
-	if shouldFallbackWithoutExclude(context.Canceled) {
-		t.Error("Canceled must not trigger unexcluded fallback")
+	for _, tc := range noFallback {
+		if shouldFallbackWithoutExclude(tc.err) {
+			t.Errorf("%s (%v): must NOT trigger unexcluded fallback", tc.name, tc.err)
+		}
 	}
-	if shouldFallbackWithoutExclude(&aiWaitError{why: "quota"}) {
-		t.Error("aiWaitError must not trigger unexcluded fallback")
+
+	allowFallback := []struct {
+		name string
+		err  error
+	}{
+		{"no_model_at_bar", &llmError{status: http.StatusServiceUnavailable, body: `{"error":{"code":"` + gatewayNoModelAtBar + `","message":"no model at bar"}}`}},
+		{"exclude_removes_all_400", &llmError{status: http.StatusBadRequest, body: `{"error":{"message":"exclude removes every model review could use"}}`}},
+		{"not_found_404", &llmError{status: http.StatusNotFound, body: `{"error":{"message":"model not found"}}`}},
+		{"unavailable_model_error", &modelError{name: "APIError", msg: "Model not found"}},
 	}
-	if shouldFallbackWithoutExclude(&llmError{status: http.StatusUnauthorized}) {
-		t.Error("HTTP 401 must not trigger unexcluded fallback")
-	}
-	if !shouldFallbackWithoutExclude(&llmError{status: http.StatusServiceUnavailable}) {
-		t.Error("HTTP 503 should allow unexcluded fallback")
-	}
-	if !shouldFallbackWithoutExclude(&llmError{status: http.StatusBadRequest}) {
-		t.Error("HTTP 400 should allow unexcluded fallback")
+	for _, tc := range allowFallback {
+		if !shouldFallbackWithoutExclude(tc.err) {
+			t.Errorf("%s (%v): SHOULD allow unexcluded fallback", tc.name, tc.err)
+		}
 	}
 }
 
@@ -803,5 +833,136 @@ func TestReviewRequestGuardsAndQueueDedupe(t *testing.T) {
 	}
 	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); err == nil || !strings.Contains(err.Error(), "only open requests") {
 		t.Fatalf("closed request ReviewRequest err = %v, want only open requests error", err)
+	}
+}
+
+// Audit #5099.3: one corrupt findings JSON row must never break WaitingOnYou,
+// ListRequests, or PeekRequest; the corrupt row keeps its verdict/summary with
+// empty findings and healthy rows remain intact.
+func TestRequestReviewCorruptFindingsDoesNotBreakInboxOrList(t *testing.T) {
+	r := newReqEnv(t)
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictConcerns,
+			Summary: "Double-check target host.",
+			Findings: []requestreview.Finding{{
+				Severity: requestreview.SeverityMedium,
+				Category: requestreview.CategoryTarget,
+				Title:    "Host check",
+				Detail:   "Verify target machine before running.",
+			}},
+		})
+	})
+
+	req1 := r.ask(RequestInput{Project: r.p.Key, Kind: RequestCommand, Title: "First cmd", Cells: []CellInput{{Command: "echo 1"}}})
+	req2 := r.ask(RequestInput{Project: r.p.Key, Kind: RequestCommand, Title: "Second cmd", Cells: []CellInput{{Command: "echo 2"}}})
+	r.s.Wait()
+
+	if _, err := r.s.db.W.Exec(`UPDATE request_reviews SET findings = '{not-json' WHERE request_id = ?`, req1.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	waiting, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatalf("WaitingOnYou failed on corrupt findings row: %v", err)
+	}
+	if len(waiting.Requests) != 2 {
+		t.Fatalf("WaitingOnYou returned %d requests, want 2", len(waiting.Requests))
+	}
+
+	listed, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key})
+	if err != nil {
+		t.Fatalf("ListRequests failed on corrupt findings row: %v", err)
+	}
+	if len(listed.Requests) != 2 {
+		t.Fatalf("ListRequests returned %d requests, want 2", len(listed.Requests))
+	}
+
+	peek1, err := r.s.PeekRequest(r.ctx, r.ana, req1.Ref)
+	if err != nil {
+		t.Fatalf("PeekRequest(req1) failed: %v", err)
+	}
+	if peek1.AdversarialReview == nil || peek1.AdversarialReview.Verdict != RequestVerdictConcerns || len(peek1.AdversarialReview.Findings) != 0 {
+		t.Fatalf("corrupt req1 review = %+v, want concerns verdict with empty findings", peek1.AdversarialReview)
+	}
+	peek2, err := r.s.PeekRequest(r.ctx, r.ana, req2.Ref)
+	if err != nil {
+		t.Fatalf("PeekRequest(req2) failed: %v", err)
+	}
+	if peek2.AdversarialReview == nil || len(peek2.AdversarialReview.Findings) != 1 {
+		t.Fatalf("healthy req2 review = %+v, want 1 finding", peek2.AdversarialReview)
+	}
+}
+
+// Audit #5099.5: ReviewRequest rejects ineligible brief questions instead of
+// queuing a no-op run that immediately flips back to skipped.
+func TestReviewRequestRejectsIneligibleBriefQuestion(t *testing.T) {
+	r := newReqEnv(t)
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		t.Errorf("gateway should not be called for brief question")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	req := r.ask(RequestInput{
+		Project:   r.p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Continue?",
+		Questions: []Question{{Question: "Continue?"}},
+	})
+	r.s.Wait()
+
+	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); err == nil || !strings.Contains(err.Error(), "not eligible") {
+		t.Fatalf("ReviewRequest(brief question) err = %v, want not eligible error", err)
+	}
+}
+
+// Audit #4906.7: queueRequestReview deduplicates concurrent work for the same
+// request ID and enforces requestReviewMaxInFlight.
+func TestRequestReviewQueueDedupeAndInFlightCap(t *testing.T) {
+	r := newReqEnv(t)
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictAppropriate,
+			Summary: "Looks fine.",
+		})
+	})
+
+	req := r.ask(RequestInput{Project: r.p.Key, Kind: RequestCommand, Title: "Dedupe test", Cells: []CellInput{{Command: "echo ok"}}})
+	<-started
+
+	// Queuing the same request again while in-flight must be a no-op.
+	r.s.queueRequestReview(req.ID)
+	r.s.queueRequestReview(req.ID)
+
+	// Filling the in-flight map to requestReviewMaxInFlight must reject new IDs.
+	r.s.reqReviewMu.Lock()
+	var placeholders []int64
+	for id := int64(900001); len(r.s.reqReviewing) < requestReviewMaxInFlight; id++ {
+		r.s.reqReviewing[id] = func() {}
+		placeholders = append(placeholders, id)
+	}
+	r.s.reqReviewMu.Unlock()
+
+	r.s.queueRequestReview(999999)
+	r.s.reqReviewMu.Lock()
+	_, addedAtCap := r.s.reqReviewing[999999]
+	for _, id := range placeholders {
+		delete(r.s.reqReviewing, id)
+	}
+	r.s.reqReviewMu.Unlock()
+	if addedAtCap {
+		t.Fatalf("queueRequestReview accepted request beyond requestReviewMaxInFlight (%d)", requestReviewMaxInFlight)
+	}
+
+	close(release)
+	r.s.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("gateway calls = %d, want 1 (deduped)", got)
 	}
 }

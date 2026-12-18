@@ -60,6 +60,18 @@ const categoryLabel: Record<RequestAdversarialFinding['category'], string> = {
   completeness: 'Completeness',
 }
 
+function hasReviewAssessment(
+  review?: RequestAdversarialReview,
+): review is RequestAdversarialReview & { verdict: AdversarialReviewVerdict } {
+  return !!review?.verdict && review.verdict in verdictMeta
+}
+
+function isIneligibleSkip(review?: RequestAdversarialReview): boolean {
+  if (!review || review.status !== 'skipped' || hasReviewAssessment(review)) return false
+  const err = review.error ?? ''
+  return err === 'brief question without technical proposal' || err === 'unsupported request kind'
+}
+
 /**
  * Compact status/verdict pill shown inside request list rows (Inbox Waiting on
  * you, Project Agents). Renders purely visual spans so list row button counts
@@ -73,14 +85,19 @@ export function AdversarialReviewBadge({
   open: boolean
 }) {
   if (!review) return null
-  if (review.status === 'done' && review.verdict) {
+  if (hasReviewAssessment(review)) {
     const meta = verdictMeta[review.verdict]
-    if (!meta) return null
     const Icon = meta.icon
     const count = review.findings?.length ?? 0
+    const rerunning = open && (review.status === 'pending' || review.status === 'running')
+    const statusNote = rerunning
+      ? ' (re-run in progress)'
+      : review.status === 'error'
+        ? ' (re-run unavailable; showing previous assessment)'
+        : ''
     const title = review.summary
-      ? `Adversarial review (${meta.label}): ${review.summary}`
-      : `Adversarial review: ${meta.label}`
+      ? `Adversarial review (${meta.label}${statusNote}): ${review.summary}`
+      : `Adversarial review: ${meta.label}${statusNote}`
     return (
       <span
         data-review-verdict={review.verdict}
@@ -95,6 +112,7 @@ export function AdversarialReviewBadge({
           {meta.short}
           {count > 0 ? ` · ${count}` : ''}
         </span>
+        {rerunning && <Spinner className="size-2.5" />}
       </span>
     )
   }
@@ -122,11 +140,13 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
   const rv = r.adversarial_review
   const retry = useRetryRequestReview(r.ref)
   const open = r.state === 'open'
+  const hasAssessment = hasReviewAssessment(rv)
 
-  // When an open request has no review yet (e.g. filed before gateway setup or
-  // skipped), offer a compact non-intrusive trigger for people who can decide.
-  if (!rv || rv.status === 'skipped') {
-    if (!open || !r.can_decide) return null
+  // When an open, eligible request has no review yet (e.g. filed before gateway
+  // setup or reopened after a prior settlement skip), offer a compact trigger
+  // for people who can decide. Ineligible skips (brief questions) stay quiet.
+  if (!rv || (rv.status === 'skipped' && !hasAssessment)) {
+    if (!open || !r.can_decide || isIneligibleSkip(rv)) return null
     return (
       <section
         aria-label="Adversarial review"
@@ -150,9 +170,11 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
     )
   }
 
-  const canRetry = open && r.can_decide && (rv.status === 'error' || rv.status === 'done')
-  const hasAssessment = !!rv.verdict && (rv.status === 'done' || rv.status === 'error')
-  const meta = hasAssessment && rv.verdict ? verdictMeta[rv.verdict] : undefined
+  const canRetry =
+    open &&
+    r.can_decide &&
+    (rv.status === 'error' || rv.status === 'done' || rv.status === 'skipped')
+  const meta = hasAssessment ? verdictMeta[rv.verdict] : undefined
   const VerdictIcon = meta?.icon
 
   return (
@@ -183,13 +205,19 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
           {(rv.status === 'pending' || rv.status === 'running') && (
             <Badge className="gap-1">
               <Spinner className="size-2.5" />
-              {rv.status === 'running' ? 'Reviewing…' : 'Queued'}
+              {rv.status === 'running'
+                ? hasAssessment
+                  ? 'Re-running…'
+                  : 'Reviewing…'
+                : hasAssessment
+                  ? 'Re-run queued'
+                  : 'Queued'}
             </Badge>
           )}
           {rv.status === 'error' && (
             <span className="inline-flex items-center gap-1 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">
               <AlertTriangle className="size-3 shrink-0" />
-              Unavailable
+              {hasAssessment ? 'Re-run unavailable' : 'Unavailable'}
             </span>
           )}
           {hasAssessment && rv.same_family && (
@@ -232,15 +260,19 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
       <div className="space-y-3 px-3.5 py-3 text-[13px]">
         {(rv.status === 'pending' || rv.status === 'running') && (
           <p className="text-muted">
-            Checking root-cause fit, target scope, and calibration in the background. You can decide
-            this request at any time.
+            {hasAssessment
+              ? 'Re-running adversarial review in the background. Showing the previous assessment below; you can decide this request at any time.'
+              : 'Checking root-cause fit, target scope, and calibration in the background. You can decide this request at any time.'}
           </p>
         )}
 
         {rv.status === 'error' && (
           <p className="text-muted">
-            Could not complete adversarial review
-            {rv.error ? `: ${rv.error}` : ''}. This does not block acting on the request.
+            {hasAssessment ? 'Could not complete re-run' : 'Could not complete adversarial review'}
+            {rv.error ? `: ${rv.error}` : ''}.{' '}
+            {hasAssessment
+              ? 'Showing the previous assessment below; this does not block acting on the request.'
+              : 'This does not block acting on the request.'}
           </p>
         )}
 
