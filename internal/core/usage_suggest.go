@@ -139,11 +139,15 @@ func adviceQuota(o *UsageOverview) *UsageAdvice {
 		return nil
 	}
 	for _, w := range o.Quota.Windows {
-		if w.Span != "seven_day" || w.Status != "will_run_out" || w.RunsOutAt == nil {
+		if (w.Span != QuotaSpanSevenDay && w.Span != QuotaSpanMonthly) || w.Status != "will_run_out" || w.RunsOutAt == nil {
 			continue
 		}
+		spanLabel := "7-day"
+		if w.Span == QuotaSpanMonthly {
+			spanLabel = "monthly"
+		}
 		ev := []string{
-			fmt.Sprintf("%.0f%% of the 7-day quota used, where an even pace would be at %.0f%%.", w.Percent, w.Even),
+			fmt.Sprintf("%.0f%% of the %s quota used, where an even pace would be at %.0f%%.", w.Percent, spanLabel, w.Even),
 			fmt.Sprintf("At the recent rate it ends at about %.0f%% and runs out around %s (it resets %s).", w.Projected, w.RunsOutAt.UTC().Format("Mon 15:04 UTC"), w.ResetsAt.UTC().Format("Mon 15:04 UTC")),
 		}
 		var poolModels []UsageBreakdown
@@ -159,9 +163,9 @@ func adviceQuota(o *UsageOverview) *UsageAdvice {
 			top := poolModels[0]
 			ev = append(ev, fmt.Sprintf("%s did %.0f%% of the fresh tokens in this period.", top.Label, 100*float64(top.Input+top.Output+top.CacheWrite)/float64(max(total, 1))))
 		}
-		title := "On pace to run out of the 7-day quota"
+		title := fmt.Sprintf("On pace to run out of the %s quota", spanLabel)
 		if w.Pool != "" && w.Pool != QuotaPoolClaude && w.PoolLabel != "" {
-			title = fmt.Sprintf("On pace to run out of the %s 7-day quota", w.PoolLabel)
+			title = fmt.Sprintf("On pace to run out of the %s %s quota", w.PoolLabel, spanLabel)
 		}
 		return &UsageAdvice{ID: "quota", Kind: "quota", Level: "warn", Title: title, Evidence: ev,
 			Action: UsageAction{Kind: "note", Text: "Move search and bulk-reading work to a cheaper model (Haiku or Sonnet), end long sessions sooner, or spread the work over the window."}}
@@ -178,6 +182,9 @@ func modelInQuotaPool(model, pool string) bool {
 	case QuotaPoolAntigravity3P:
 		fam := modelFamilyOf(model)
 		return fam == "claude" || fam == "gpt"
+	case QuotaPoolCursor:
+		low := strings.ToLower(strings.TrimSpace(model))
+		return strings.HasPrefix(low, "cursor/") || strings.HasPrefix(low, "grok") || modelFamilyOf(low) == "grok"
 	default:
 		return true
 	}

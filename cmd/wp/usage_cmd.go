@@ -76,6 +76,7 @@ func cmdUsageSync(c *cli, args []string) error {
 	res, err := usageSync(c, o)
 	if !*dry {
 		syncAntigravityQuota(context.Background(), c, 0)
+		syncCursorQuota(context.Background(), c, 0)
 	}
 	if errors.Is(err, errUsageBusy) {
 		c.println("Another wp record usage --from-transcripts is running; it will pick this up.")
