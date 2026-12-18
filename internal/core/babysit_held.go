@@ -59,10 +59,11 @@ type HeldEdit struct {
 	// the files as the merge left them, markers and all. A side's lines
 	// dropped (the branch's file taken whole) show here and may not in
 	// Patch at all (audit #1091.1). Only shown, never applied.
-	Merge string `json:"merge,omitempty"`
-	State string `json:"state"`
-	Why   string `json:"why,omitempty"` // what the check or the person's request said
-	Job   int64  `json:"job,omitempty"` // the job that applies it
+	Merge          string `json:"merge,omitempty"`
+	State          string `json:"state"`
+	Why            string `json:"why,omitempty"` // what the check or the person's request said
+	PolicyCategory string `json:"policy_category,omitempty"`
+	Job            int64  `json:"job,omitempty"` // the job that applies it
 	// Request is the request askHeld filed: only its answer approves the
 	// change. The key alone can be had by anyone who files a request.
 	Request int64 `json:"request,omitempty"`
@@ -308,8 +309,12 @@ var heldPolicyCategories = []string{
 	heldPolicySecurityBoundary,
 }
 
+func normalizePolicyCategory(cat string) string {
+	return strings.ToLower(strings.TrimSpace(cat))
+}
+
 func isValidPolicyCategory(cat string) bool {
-	return slices.Contains(heldPolicyCategories, strings.TrimSpace(cat))
+	return slices.Contains(heldPolicyCategories, normalizePolicyCategory(cat))
 }
 
 // weakeningSystem is what the checking model is told. The change and
@@ -372,6 +377,7 @@ type heldAnswer struct {
 type heldVerdict struct {
 	decision         string
 	why              string
+	policyCategory   string
 	ciTitle, summary string
 }
 
@@ -381,10 +387,11 @@ type heldVerdict struct {
 // a policy call may well weaken CI (which is what a person decides), while an
 // uncategorized or technical escalation is downgraded to "reject" so it feeds
 // back to the next round instead of asking a person. A change that could
-// weaken CI is "reject"; "allow" stands for an in-scope change, and becomes
-// "split_ci" only for one the check says is out of scope and gave a CI task
-// for; "split_ci" stands. Anything else is "reject". Nothing it can't stand
-// behind reaches a person.
+// weaken CI, or a non-escalation verdict that still names an allowlisted
+// policy_category, is "reject"; "allow" stands for an in-scope change, and
+// becomes "split_ci" only for one the check says is out of scope and gave a
+// CI task for; "split_ci" stands. Anything else is "reject". Nothing it can't
+// stand behind reaches a person.
 func (a heldAnswer) settle(model string) heldVerdict {
 	why := cmp(kernel.Excerpt(a.Reason, 400), "no reason given")
 	if model != "" {
@@ -397,14 +404,17 @@ func (a heldAnswer) settle(model string) heldVerdict {
 	case !a.ClaimsVerified:
 		v.why = "the check didn't verify the claims the change rests on: " + why
 	case a.Decision == heldEscalate:
-		if isValidPolicyCategory(a.PolicyCategory) {
+		if cat := normalizePolicyCategory(a.PolicyCategory); isValidPolicyCategory(cat) {
 			v.decision = heldEscalate
-		} else if cat := strings.TrimSpace(a.PolicyCategory); cat == "" {
+			v.policyCategory = cat
+		} else if rawCat := strings.TrimSpace(a.PolicyCategory); rawCat == "" {
 			v.why = "the check tried to escalate without a policy category (only " + strings.Join(heldPolicyCategories, ", ") + " may ask a person): " + why
 		} else {
-			v.why = fmt.Sprintf("the check tried to escalate with non-policy category %q (only %s may ask a person): %s", kernel.Excerpt(cat, 60), strings.Join(heldPolicyCategories, ", "), why)
+			v.why = fmt.Sprintf("the check tried to escalate with non-policy category %q (only %s may ask a person): %s", kernel.Excerpt(rawCat, 60), strings.Join(heldPolicyCategories, ", "), why)
 		}
 	case a.Weakens:
+	case isValidPolicyCategory(a.PolicyCategory):
+		v.why = fmt.Sprintf("the check named policy category %q with decision %q instead of %q: %s", normalizePolicyCategory(a.PolicyCategory), a.Decision, heldEscalate, why)
 	case a.Decision == heldAllow && a.InScope:
 		v.decision = heldAllow
 	case a.Decision == heldAllow && split, a.Decision == heldSplitCI:
@@ -783,6 +793,7 @@ func (s *Service) judgeHeld(ctx context.Context, prID int64) {
 		}
 		r := &b.Rounds[i]
 		r.Held.Why = v.why
+		r.Held.PolicyCategory = v.policyCategory
 		switch v.decision {
 		case heldUnchecked:
 			s.heldRetry(ctx, b, pr, r)
@@ -1004,6 +1015,9 @@ func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *B
 	fmt.Fprintf(&head, "Babysitting round %d on %s#%d (%q) changed protected files (%s). Another model checked the change against the repository and the CI logs, and verified what it does; it found that pushing it is a policy or authority decision no agent may make, which is why you are asked. Its assessment:\n\n> %s\n\n"+
 		"You aren't asked to check its technical claims: only whether this pull request may make this change.\n\n",
 		r.N, pr.Repo, pr.Number, pr.Title, strings.Join(h.Files, ", "), strings.ReplaceAll(h.Why, "\n", "\n> "))
+	if h.PolicyCategory != "" {
+		fmt.Fprintf(&head, "Policy category: `%s`.\n\n", h.PolicyCategory)
+	}
 	if len(r.Checks) > 0 {
 		fmt.Fprintf(&head, "The round was responding to the failing check%s: %s.\n\n", plural(len(r.Checks)), joinAnd(r.Checks))
 	}

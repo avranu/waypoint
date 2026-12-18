@@ -564,8 +564,20 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 				PolicyCategory: cat,
 				Reason:         "policy change",
 			}).settle("m")
-			if v.decision != heldEscalate {
-				t.Errorf("valid category %q settled %q, want %q", cat, v.decision, heldEscalate)
+			if v.decision != heldEscalate || v.policyCategory != cat {
+				t.Errorf("valid category %q settled (%q, %q), want (%q, %q)", cat, v.decision, v.policyCategory, heldEscalate, cat)
+			}
+			// Padded/uppercase variants of allowlisted categories normalize cleanly.
+			norm := (heldAnswer{
+				Decision:       heldEscalate,
+				Weakens:        true,
+				InScope:        true,
+				ClaimsVerified: true,
+				PolicyCategory: "  " + strings.ToUpper(cat) + "  ",
+				Reason:         "policy change",
+			}).settle("m")
+			if norm.decision != heldEscalate || norm.policyCategory != cat {
+				t.Errorf("normalized category %q settled (%q, %q), want (%q, %q)", cat, norm.decision, norm.policyCategory, heldEscalate, cat)
 			}
 			unverified := (heldAnswer{
 				Decision:       heldEscalate,
@@ -578,6 +590,41 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 			if unverified.decision != heldReject {
 				t.Errorf("unverified valid category %q settled %q, want %q", cat, unverified.decision, heldReject)
 			}
+			// Contradictory allow/split_ci carrying a valid policy category fails closed.
+			contradictAllow := (heldAnswer{
+				Decision:       heldAllow,
+				Weakens:        false,
+				InScope:        true,
+				ClaimsVerified: true,
+				PolicyCategory: cat,
+				Reason:         "changes deploy permissions",
+			}).settle("m")
+			if contradictAllow.decision != heldReject || !strings.Contains(contradictAllow.why, "named policy category") {
+				t.Errorf("allow with valid category %q settled %+v, want reject", cat, contradictAllow)
+			}
+			contradictSplit := (heldAnswer{
+				Decision:       heldSplitCI,
+				Weakens:        false,
+				InScope:        false,
+				ClaimsVerified: true,
+				PolicyCategory: cat,
+				CITaskTitle:    "shared ci fix",
+				Reason:         "changes deploy permissions",
+			}).settle("m")
+			if contradictSplit.decision != heldReject || !strings.Contains(contradictSplit.why, "named policy category") {
+				t.Errorf("split_ci with valid category %q settled %+v, want reject", cat, contradictSplit)
+			}
+		}
+		// Benign non-policy filler on allow does not falsely reject.
+		if v := (heldAnswer{
+			Decision:       heldAllow,
+			Weakens:        false,
+			InScope:        true,
+			ClaimsVerified: true,
+			PolicyCategory: "none",
+			Reason:         "safe in-scope update",
+		}).settle("m"); v.decision != heldAllow {
+			t.Errorf("allow with policy_category=\"none\" settled %+v, want allow", v)
 		}
 		for _, tc := range []struct {
 			name    string
@@ -589,7 +636,7 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 			{name: "whitespace", cat: "   ", weakens: false, wantWhy: "without a policy category"},
 			{name: "technical", cat: "technical", weakens: false, wantWhy: "non-policy category"},
 			{name: "ci_timeout", cat: "ci_timeout", weakens: true, wantWhy: "non-policy category"},
-			{name: "uppercase", cat: "REMOVE_REQUIRED_CHECK", weakens: true, wantWhy: "non-policy category"},
+			{name: "other", cat: "other", weakens: true, wantWhy: "non-policy category"},
 		} {
 			v := (heldAnswer{
 				Decision:       heldEscalate,
@@ -634,6 +681,11 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 			name:    "null policy_category escalate_policy rejected back to round",
 			answer:  `{"decision":"escalate_policy","weakens":false,"in_scope":true,"claims_verified":true,"policy_category":null,"reason":"Please confirm whether the test shard flag is safe.","ci_task_title":"","ci_task_summary":""}`,
 			wantWhy: "without a policy category",
+		},
+		{
+			name:    "contradictory allow with valid policy_category rejected back to round",
+			answer:  heldSaysPolicy(heldAllow, false, true, true, heldPolicyReleasePermissions, "Please confirm whether the test shard flag is safe."),
+			wantWhy: "named policy category",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -692,8 +744,15 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 			)
 			be.finishHeld(job, protHeldCI, false)
 			h := be.heldOf()
-			if h == nil || h.State != heldAsked || be.heldRequests() != 1 || len(be.heldJobs()) != 0 {
+			if h == nil || h.State != heldAsked || h.PolicyCategory != cat || be.heldRequests() != 1 || len(be.heldJobs()) != 0 {
 				t.Fatalf("category %q: held=%+v requests=%d jobs=%v", cat, h, be.heldRequests(), be.heldJobs())
+			}
+			var body string
+			if err := be.s.db.R.QueryRow(`SELECT body FROM requests WHERE id = ?`, h.Request).Scan(&body); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(body, "Policy category: `"+cat+"`.") {
+				t.Errorf("request body missing policy category %q:\n%s", cat, body)
 			}
 		})
 	}
