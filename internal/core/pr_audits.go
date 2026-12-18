@@ -106,7 +106,8 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 		var handed bool
 		var reqKey, purpose string
 		if id == 0 || s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0), purpose = '' AND request_key NOT LIKE 'pr-audit:%'
-				AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = code_audits.id),
+				AND (request_key LIKE 'review-round:%'
+					OR EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = code_audits.id)),
 				coalesce(request_key, ''), purpose
 			FROM code_audits WHERE id = ?`, id).Scan(&prID, &handed, &reqKey, &purpose) != nil {
 			return
@@ -124,7 +125,7 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 			}
 			return
 		}
-		if ended && handed && (e.New == AuditFailed || e.New == AuditLimited) && e.ProjectID != 0 {
+		if ended && handed && (e.New == AuditFailed || e.New == AuditLimited || e.New == AuditDone) && e.ProjectID != 0 {
 			if p, err := s.projectByID(ctx, s.db.R, e.ProjectID); err == nil && p.Settings.AuditPRs && !p.Archived {
 				s.requestPRAudit(context.WithoutCancel(ctx), prID)
 			}
@@ -160,6 +161,17 @@ func (s *Service) clearPRAuditDeferred(ctx context.Context, prID int64) {
 	}
 }
 
+// prCIFailedOnHead reports whether CI on pr's current head is already known
+// to have failed (WP-2570, WP-ADR178). Draft PRs remain audited; only heads
+// whose CI has already failed defer routine PR audits until CI clears or a
+// new head is pushed.
+func prCIFailedOnHead(pr *PullRequest) bool {
+	if pr == nil || pr.CIState != CIFailed {
+		return false
+	}
+	return pr.ciSHA == "" || sameSHA(pr.ciSHA, pr.HeadSHA)
+}
+
 // requestPRAudit asks for the audit of a pull request's head, once. It runs
 // on the runner of whoever armed the pull request, else its author, under the
 // runner gate RequestAudit applies; a pull request that gate refuses (a
@@ -192,6 +204,15 @@ func (s *Service) requestPRAudit(ctx context.Context, prID int64) {
 			}
 			return
 		}
+		if prCIFailedOnHead(pr) {
+			if on, err := s.auditsWanted(ctx, pr); err == nil && on {
+				if read, err := s.headAudited(ctx, pr); err == nil && !read {
+					s.putSetting(ctx, prAuditDeferredKey(pr.ID), "1")
+				}
+			}
+			s.ensureVerifyingFollowUpAudit(ctx, pr)
+			return
+		}
 	}
 	s.clearPRAuditDeferred(ctx, pr.ID)
 	s.askHeadAudit(ctx, pr)
@@ -221,6 +242,9 @@ func (s *Service) auditOwedOpt(ctx context.Context, pr *PullRequest, requireAudi
 		return 0, nil
 	}
 	if conflict, checking := pr.mergeState(s.now()); conflict || checking {
+		return 0, nil
+	}
+	if requireAuditPRs && prCIFailedOnHead(pr) {
 		return 0, nil
 	}
 	if requireAuditPRs {
@@ -653,18 +677,18 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		}
 		return !anyOnline || probeOnline(AgentModel{CLI: GatewayCLI, Model: model})
 	}
-	hasOtherRunnable := func(skipCLI string) bool {
-		for _, m := range baseChain {
+	hasOtherRunnable := func(afterIdx int, skipPool string) bool {
+		for _, m := range baseChain[afterIdx+1:] {
 			if m.CLI == GatewayCLI {
 				if gwFirst(m.Model, "") {
 					return true
 				}
 				continue
 			}
-			if m.CLI == skipCLI {
+			if auditSpentPoolKey(m.CLI, m.Model) == skipPool {
 				continue
 			}
-			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && !modelHeld(m) && cliFirst(m) {
+			if !s.auditModelSpent(ctx, owner, m, now) && !modelHeld(m) && cliFirst(m) {
 				return true
 			}
 		}
@@ -682,7 +706,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			break
 		}
 		if i < len(baseChain)-1 {
-			if (s.auditSpent.active(now, owner, m.CLI, m.Model) || modelHeld(m)) && hasOtherRunnable(m.CLI) {
+			if (s.auditModelSpent(ctx, owner, m, now) || modelHeld(m)) && hasOtherRunnable(i, auditSpentPoolKey(m.CLI, m.Model)) {
 				continue
 			}
 			if !cliFirst(m) {
@@ -786,7 +810,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(m.Model, "") {
 					continue
 				}
-			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || modelHeld(m) || !cliRegistered(m) {
+			} else if s.auditModelSpent(ctx, owner, m, now) || modelHeld(m) || !cliRegistered(m) {
 				continue
 			}
 			online := probeOnline(m)
@@ -854,7 +878,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if !gwRunnable(m.Model, "") {
 				continue
 			}
-		} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliRegistered(m) {
+		} else if s.auditModelSpent(ctx, owner, m, now) || modelHeld(m) || !cliRegistered(m) {
 			continue
 		}
 		online := probeOnline(m)
@@ -995,7 +1019,7 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) prAuditPee
 					ReadOnly:   true,
 					Permission: AgentRead,
 				})
-				if s.hasOnlineRunner(ctx, peerOwner, JobAudit, raw) && !s.auditSpent.active(now, peerOwner, m.CLI, m.Model) {
+				if s.hasOnlineRunner(ctx, peerOwner, JobAudit, raw) && !s.auditModelSpent(ctx, peerOwner, m, now) {
 					break
 				}
 				idx++
@@ -1076,23 +1100,39 @@ func (s *Service) queuedPRAuditPeerID(ctx context.Context, reqKey string) int64 
 }
 
 // auditedBefore is the earlier head a later head's audit follows up (WP-1938):
-// the ref of the pull request's newest finished audit of the pull request's
-// own change that read another change than the head's. "" when there is none,
-// and the head's audit reads the whole change.
+// the resolved commit SHA (to_sha when recorded, else ref) of the pull
+// request's newest finished audit of the pull request's own change — including
+// handed-over pre-PR branch audits (WP-2570, WP-ADR178) — that read another
+// change than the head's. "" when there is none, and the head's audit reads
+// the whole change.
 func (s *Service) auditedBefore(ctx context.Context, pr *PullRequest) (string, error) {
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil {
 		return "", err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT ref, attempts FROM code_audits WHERE pr_id = ? AND purpose = '' AND status = ? AND target = 'pr' AND paths = '[]' AND exclude = '[]' AND min_severity = '' AND focus = '[]' AND max_findings = 0 ORDER BY id DESC`, pr.ID, AuditDone)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.target, a.base, coalesce(nullif(a.to_sha, ''), a.ref), a.model, coalesce(a.request_key, ''), a.attempts
+		FROM code_audits a
+		WHERE a.pr_id = ? AND a.purpose = '' AND a.status = ?
+			AND a.target IN ('pr', 'branch') AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
+		ORDER BY a.id DESC`, pr.ID, AuditDone, ownReportModel, DefaultAuditInstructions)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var ref, attemptsJSON string
-		if err := rows.Scan(&ref, &attemptsJSON); err != nil {
+		var target, base, sha, model, reqKey, attemptsJSON string
+		if err := rows.Scan(&target, &base, &sha, &model, &reqKey, &attemptsJSON); err != nil {
 			return "", err
+		}
+		if _, _, isCheck := parseCheckAuditKey(reqKey); isCheck {
+			continue
+		}
+		if !prVerifierModelQualifies(model) {
+			continue
+		}
+		if target == "branch" && base != "" && pr.BaseRef != "" && base != pr.BaseRef {
+			continue
 		}
 		var a CodeAudit
 		if attemptsJSON != "" {
@@ -1101,8 +1141,9 @@ func (s *Service) auditedBefore(ctx context.Context, pr *PullRequest) (string, e
 		if a.readNothing() {
 			continue
 		}
-		if shaRE.MatchString(ref) && !slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
-			return ref, nil
+		sha = strings.TrimSpace(sha)
+		if shaRE.MatchString(sha) && !slices.ContainsFunc(heads, func(h string) bool { return sameSHA(sha, h) }) {
+			return sha, nil
 		}
 	}
 	return "", rows.Err()
@@ -2028,47 +2069,109 @@ func (s *Service) prAuthorModel(ctx context.Context, pr *PullRequest) string {
 // plain cancellations retain their fail-open waive semantics.
 const cancelledRequeuedSQL = `(a.status = 'cancelled' AND a.requeued_as IS NOT NULL)`
 
+// handedBranchAuditHeadSHA returns the pre-PR round's recorded head_sha for an
+// in-flight handed-over branch audit whose to_sha is not yet populated
+// (WP-2570, WP-ADR178), or "" when none is recorded.
+func (s *Service) handedBranchAuditHeadSHA(ctx context.Context, auditID int64, reqKey string) string {
+	if roundID := roundOfKey(reqKey); roundID != 0 {
+		if bp := roundBeforePR(ctx, s.db.R, roundID); bp != nil {
+			if sha := strings.TrimSpace(bp.HeadSHA); shaRE.MatchString(sha) {
+				return sha
+			}
+		}
+	}
+	var raw string
+	if s.db.R.QueryRowContext(ctx, `SELECT before_pr FROM work_log WHERE kind = 'review' AND audit_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 1`, auditID).Scan(&raw) == nil && raw != "" {
+		var bp beforePR
+		if json.Unmarshal([]byte(raw), &bp) == nil {
+			if sha := strings.TrimSpace(bp.HeadSHA); shaRE.MatchString(sha) {
+				return sha
+			}
+		}
+	}
+	return ""
+}
+
 // headAudited: some audit of the pull request, in any state, read this
-// head's change (a footprint check isn't one). A review round's audit handed
-// to the pull request that ended without an answer doesn't count: it was the
-// change's review, and nothing else would replace it (WP-1250). An audit
-// Waypoint auto-cancelled as superseded by a push also doesn't count, so a
-// branch reset back to that commit still owes its audit (WP-2153). A cancelled
-// audit that was requeued (requeued_as IS NOT NULL, WP-2155) doesn't count
-// either: only its replacement covers the head. Plain cancelled audits still
-// count (waived), and the pull request's own audit still counts in any other
-// state, even when a round reused it: asking again by its key would only find
-// it.
+// head's change (a footprint check or mark check isn't one). Handed-over pre-PR
+// branch audits (target='branch', purpose='', pr_id set) are recognized via
+// coalesce(nullif(to_sha, ''), ref) and, while still queued/running with empty
+// to_sha, via their round's before_pr.head_sha or active branch match
+// (WP-2570, WP-ADR178). A review round's audit handed to the pull request that
+// ended without an answer doesn't count: it was the change's review, and
+// nothing else would replace it (WP-1250). An audit Waypoint auto-cancelled as
+// superseded by a push also doesn't count, so a branch reset back to that
+// commit still owes its audit (WP-2153). A cancelled audit that was requeued
+// (requeued_as IS NOT NULL, WP-2155) doesn't count either: only its
+// replacement covers the head. Plain cancelled audits still count (waived),
+// and the pull request's own audit still counts in any other state, even when
+// a round reused it: asking again by its key would only find it.
 func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error) {
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil {
 		return false, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.model FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
-		AND a.target = 'pr' AND a.model != ? AND a.instructions IN ('', ?)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), a.model, a.status, coalesce(a.request_key, '')
+		FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
+		AND a.target IN ('pr', 'branch') AND a.model != ? AND a.instructions IN ('', ?)
 		AND a.paths = '[]' AND a.exclude = '[]'
 		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
 		AND NOT (a.status = ? AND a.error LIKE ?)
 		AND NOT (a.status IN (?, ?) AND a.request_key NOT LIKE 'pr-audit:%'
-			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, ownReportModel, DefaultAuditInstructions, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
+			AND (a.request_key LIKE 'review-round:%'
+				OR EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id)))`, pr.ID, ownReportModel, DefaultAuditInstructions, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	type cand struct {
+		id                                             int64
+		target, base, ref, toSHA, model, status, reqKey string
+	}
+	var cands []cand
 	for rows.Next() {
-		var ref, model string
-		if err := rows.Scan(&ref, &model); err != nil {
+		var c cand
+		if err := rows.Scan(&c.id, &c.target, &c.base, &c.ref, &c.toSHA, &c.model, &c.status, &c.reqKey); err != nil {
+			_ = rows.Close()
 			return false, err
 		}
-		if !prVerifierModelQualifies(model) {
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, c := range cands {
+		if _, _, isCheck := parseCheckAuditKey(c.reqKey); isCheck {
 			continue
 		}
-		if slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
+		if !prVerifierModelQualifies(c.model) {
+			continue
+		}
+		if c.target == "branch" && c.base != "" && pr.BaseRef != "" && c.base != pr.BaseRef {
+			continue
+		}
+		sha := strings.TrimSpace(c.toSHA)
+		if sha == "" {
+			sha = strings.TrimSpace(c.ref)
+		}
+		if slices.ContainsFunc(heads, func(h string) bool { return sameSHA(sha, h) }) {
 			return true, nil
 		}
+		if c.target == "branch" && strings.TrimSpace(c.toSHA) == "" && (c.status == AuditQueued || c.status == AuditRunning) {
+			if bpSHA := s.handedBranchAuditHeadSHA(ctx, c.id, c.reqKey); bpSHA != "" {
+				if slices.ContainsFunc(heads, func(h string) bool { return sameSHA(bpSHA, h) }) {
+					return true, nil
+				}
+			} else if pr.HeadRef != "" && strings.TrimSpace(c.ref) == pr.HeadRef {
+				return true, nil
+			}
+		}
 	}
-	return false, rows.Err()
+	return false, nil
 }
 
 // sameChangeHeads are the commits an audit of which covers pr's head: the

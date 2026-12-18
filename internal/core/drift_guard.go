@@ -807,9 +807,12 @@ func (s *Service) requestFootprint(ctx context.Context, b *Babysit, pr *PullRequ
 	check.SHA = pr.HeadSHA
 	err = errors.New("no member's runner to run it on")
 	if owner := s.babysitOwnerFor(ctx, pr); owner != 0 {
+		// AuditFootprint routes via defaultAuditChainFor (gateway/free ->
+		// gateway/audit at reviewFloorBar when a gateway is configured) to
+		// preserve finite CLI pools (WP-2570, WP-ADR178).
 		a, err = s.RequestAudit(ctx, SystemActor(), AuditInput{PRID: pr.ID, Via: "system", owner: owner,
 			requestKey: fmt.Sprintf("pr-footprint:%d:%s", pr.ID, strings.ToLower(pr.HeadSHA)), purpose: AuditFootprint,
-			Instructions: footprintInstructions, prContext: s.footprintContext(ctx, b, pr, fp, why)})
+			weakest: reviewFloorBar, Instructions: footprintInstructions, prContext: s.footprintContext(ctx, b, pr, fp, why)})
 	}
 	if err != nil && ahead {
 		s.log.Info("footprint check not asked early", "repo", pr.Repo, "number", pr.Number, "err", err)

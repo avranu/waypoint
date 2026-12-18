@@ -136,14 +136,22 @@ func (s *Service) resolvedAuditChain(ctx context.Context) []AgentModel {
 	return s.resolveAuditChain(ctx, st)
 }
 
+var legacyCursorAuditChain = []AgentModel{
+	{CLI: "cursor", Model: "grok-4.7-high"},
+	{CLI: "cursor", Model: "grok-4.7-medium"},
+}
+
 func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
 	if len(models) == 0 {
 		return true
 	}
-	cursor := auditModelNames(cursorAuditChain)
-	withGW := append(slices.Clone(cursor), auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}))
-	if slices.Equal(models, cursor) || slices.Equal(models, withGW) {
-		return true
+	gw := auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	for _, base := range [][]AgentModel{cursorAuditChain, legacyCursorAuditChain} {
+		cursor := auditModelNames(base)
+		withGW := append(slices.Clone(cursor), gw)
+		if slices.Equal(models, cursor) || slices.Equal(models, withGW) {
+			return true
+		}
 	}
 	return slices.Equal(models, auditModelNames(s.resolvedAuditChain(ctx)))
 }
