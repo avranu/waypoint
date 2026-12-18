@@ -1519,6 +1519,18 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	}
 	att.Ran = escalated
+	servedOpenLLMs := ""
+	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+		if sm := strings.TrimSpace(anyString(j.Result["served_model"])); sm != "" {
+			if !opencode.IsOpenLLMs(sm) {
+				sm = opencode.OpenLLMsPrefix + sm
+			}
+			servedOpenLLMs = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
+			if att.Ran == "" {
+				att.Ran = servedOpenLLMs
+			}
+		}
+	}
 	if m.CLI == GatewayCLI {
 		att.LeftOut = kernel.Excerpt(strings.TrimSpace(anyString(j.Result["left_out"])), 300)
 	}
@@ -1600,6 +1612,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			a.Model, a.Summary = cmp(escalated, auditModelName(m)), found.Summary
 			if m.CLI == GatewayCLI {
 				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
+			} else if servedOpenLLMs != "" && escalated == "" {
+				a.Model = servedOpenLLMs
 			}
 			if t, ok := j.Result["tokens"].(map[string]any); ok {
 				a.Tokens = t

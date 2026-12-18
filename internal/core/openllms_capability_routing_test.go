@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -233,6 +234,58 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		}
 	})
 
+	t.Run("exhausted Claude quota keeps claude/haiku when no opencode OpenLLMs runner is online (5073.1)", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update")
+		e.mark(r1, "rejected")
+
+		// Seed 100% Claude quota right before AuditCheck starts.
+		week := e.clockNow().Add(48 * time.Hour)
+		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+			e.admin.User.ID, e.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		// e.box has FeatureGatewayAudit + claude, but NO opencode OpenLLMs runner is registered.
+		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		if len(chain) != 2 || chain[0].CLI != GatewayCLI || chain[1].CLI != "claude" || chain[1].Model != "haiku" {
+			t.Fatalf("checkAuditChain with gateway runner + no OpenLLMs opencode = %+v, want [gateway/audit, claude/haiku]", chain)
+		}
+
+		// Failing gateway/audit advances to claude/haiku instead of stranding the mark check.
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting.")
+		e.s.Wait()
+		w1 := e.poll(e.admin, e.box, RunnerPoll{})
+		if w1.Job == nil || agentJobOf(t, w1.Job).CLI != GatewayCLI {
+			t.Fatalf("slot 0 job = %+v, want gateway/audit", w1.Job)
+		}
+		e.finishAudit(w1.Job, "failed")
+		e.s.Wait()
+		// With QuotaOffUntil lifted, e.box claims the claude/haiku fallback job that checkAuditChain kept.
+		offUntil := e.clockNow().Add(time.Hour)
+		if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
+			t.Fatal(err)
+		}
+		w2 := e.poll(e.admin, e.box, RunnerPoll{})
+		if w2.Job == nil {
+			t.Fatal("expected claude/haiku fallback job after gateway/audit failed")
+		}
+		if j2 := agentJobOf(t, w2.Job); j2.CLI != "claude" || j2.Model != "haiku" {
+			t.Fatalf("slot 1 job = %s/%s, want claude/haiku", j2.CLI, j2.Model)
+		}
+
+		// When owner has NO runner with FeatureGatewayAudit, gateway/audit is not added.
+		if _, err := e.s.db.W.Exec(`UPDATE runners SET features = '["audit"]' WHERE id = ?`, e.box.ID); err != nil {
+			t.Fatal(err)
+		}
+		chainNoGWRunner := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		if len(chainNoGWRunner) != 1 || chainNoGWRunner[0].CLI != "claude" || chainNoGWRunner[0].Model != "haiku" {
+			t.Fatalf("checkAuditChain without FeatureGatewayAudit runner = %+v, want [claude/haiku]", chainNoGWRunner)
+		}
+	})
+
 	t.Run("without gateway or opencode falls back cleanly to claude/haiku", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		chain := be.s.checkAuditChain(be.ctx, be.admin.User.ID)
@@ -356,6 +409,340 @@ func TestVerifyHeldRejectsOpenLLMsOpencodeRound(t *testing.T) {
 	v := be.s.verifyHeld(be.ctx, pr, &BabysitRound{N: 1, CLI: "opencode", Model: opencode.OpenLLMsCode}, &HeldEdit{Files: []string{".github/workflows/ci.yml"}, Patch: "diff"}, false)
 	if v.decision != heldReject || !strings.Contains(v.why, "OpenLLMs") {
 		t.Fatalf("verifyHeld(opencode) = %+v, want heldReject naming OpenLLMs", v)
+	}
+}
+
+// TestExhaustedClaudeAuditDefersToOpenLLMsRunnerForHelpers proves that when
+// Claude quota is unavailable and an audit job carries Claude->OpenLLMs
+// fallback helpers, a Claude-only runner without FeatureOpenLLMs defers the
+// claim to an online OpenLLMs-capable runner that can take the job, rather than
+// claiming it and failing helpers on exhausted Claude (audit #5073.2).
+func TestExhaustedClaudeAuditDefersToOpenLLMsRunnerForHelpers(t *testing.T) {
+	be := newBabysitEnv(t)
+	yes := true
+	claudeBox, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "claude-only-box",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "claude", SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayAudit},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openLLMsBox := registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-helper-box")
+
+	// Seed 100% Claude seven_day quota.
+	week := be.clockNow().Add(48 * time.Hour)
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+		be.admin.User.ID, be.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check goals"}}}}, "PR")
+	raw, _ := json.Marshal(AgentJob{
+		CLI:        GatewayCLI,
+		Model:      gatewayAuditModel,
+		Prompt:     "Review diff",
+		Repo:       "https://git.example.com/me/app.git",
+		Base:       "main",
+		ReadOnly:   true,
+		Permission: AgentRead,
+		Helpers:    helpers,
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAudit,
+		OwnerID: be.admin.User.ID,
+		Input:   raw,
+		Source:  auditSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob: %v", err)
+	}
+
+	// Claude-only runner must NOT claim the audit while openLLMsBox is online and can take it.
+	zero := 0.0
+	wClaude, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wClaude.Job != nil {
+		t.Fatalf("claude-only runner claimed audit job #%d while OpenLLMs runner was online", wClaude.Job.ID)
+	}
+
+	// OpenLLMs runner claims the audit and gets helpers rewritten to opencode/openllms.
+	wOpen, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wOpen.Job == nil || wOpen.Job.ID != job.ID {
+		t.Fatalf("openllms runner poll = %+v, want job #%d", wOpen.Job, job.ID)
+	}
+	claimed := agentJobOf(t, wOpen.Job)
+	if claimed.Helpers == nil || claimed.Helpers.CLI != "opencode" || claimed.Helpers.Model != opencode.OpenLLMsVerify {
+		t.Fatalf("claimed helpers = %+v, want cli=opencode model=%s", claimed.Helpers, opencode.OpenLLMsVerify)
+	}
+
+	// When openLLMsBox is offline, claudeBox must still claim a new audit (no starvation).
+	if _, err := be.s.db.W.Exec(`UPDATE runners SET online = 0, last_seen_at = 0 WHERE id = ?`, openLLMsBox.ID); err != nil {
+		t.Fatal(err)
+	}
+	job2, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAudit,
+		OwnerID: be.admin.User.ID,
+		Input:   raw,
+		Source:  auditSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob 2: %v", err)
+	}
+	wFallback, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wFallback.Job == nil || wFallback.Job.ID != job2.ID {
+		t.Fatalf("claude-only runner did not claim job #%d when OpenLLMs runner was offline: %+v", job2.ID, wFallback.Job)
+	}
+}
+
+// TestQuotaOffUntilOverridesClaudeQuotaUnavailable proves that turning off
+// quota limits via QuotaOffUntil overrides >=99% Claude quota samples in
+// claudeQuotaUnavailable (keeping babysit rounds, AuditCheck, and helpers on
+// Claude), while an active live quota guard hold still diverts to OpenLLMs
+// (audit #5073.3).
+func TestQuotaOffUntilOverridesClaudeQuotaUnavailable(t *testing.T) {
+	be := newBabysitEnv(t)
+	openLLMsBox := registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-override-box")
+
+	// Seed 100% seven_day sample.
+	week := be.clockNow().Add(48 * time.Hour)
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+		be.admin.User.ID, be.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if !be.s.claudeQuotaUnavailable(be.ctx, be.admin.User.ID) {
+		t.Fatal("expected claudeQuotaUnavailable=true at 100% seven_day without QuotaOffUntil")
+	}
+
+	// Set QuotaOffUntil in the future -> claudeQuotaUnavailable must return false.
+	offUntil := be.clockNow().Add(2 * time.Hour)
+	if _, err := be.s.SetAutopilot(be.ctx, be.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
+		t.Fatal(err)
+	}
+	if be.s.claudeQuotaUnavailable(be.ctx, be.admin.User.ID) {
+		t.Fatal("expected claudeQuotaUnavailable=false while QuotaOffUntil is active")
+	}
+
+	// Babysit round stays on Claude (does not divert to OpenLLMs).
+	be.runnerOnline()
+	pr := be.open()
+	be.arm(pr.Number)
+	be.start(pr)
+	be.ci(pr.HeadSHA, CheckFailed)
+	b := be.babysit()
+	if b.JobID == 0 {
+		t.Fatalf("expected Claude babysit round with QuotaOffUntil active, got state=%s wait=%q", b.State, b.Wait)
+	}
+	if j := agentJobForID(t, be.s, b.JobID); j.CLI != claudeCLI {
+		t.Fatalf("babysit job CLI = %q with QuotaOffUntil active, want %q", j.CLI, claudeCLI)
+	}
+
+	// AuditCheck includes claude/haiku while QuotaOffUntil is active.
+	chain := be.s.checkAuditChain(be.ctx, be.admin.User.ID)
+	if !slices.ContainsFunc(chain, func(m AgentModel) bool { return m.CLI == "claude" && m.Model == "haiku" }) {
+		t.Fatalf("checkAuditChain with QuotaOffUntil active = %+v, want claude/haiku included", chain)
+	}
+
+	// Audit helper resolution keeps Claude when runner has Claude and QuotaOffUntil is active.
+	yes := true
+	bothBox, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "both-box",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "claude", SignedIn: &yes}, {Name: "opencode"}},
+		Features: []string{FeatureAudit, FeatureOpenLLMs},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := auditHelpersFor(AuditInput{purpose: AuditReview}, "PR")
+	resolved := be.s.resolveAuditHelpersForRunner(be.ctx, be.admin.User.ID, bothBox, base)
+	if resolved.CLI != "claude" {
+		t.Fatalf("resolveAuditHelpersForRunner with QuotaOffUntil active = %+v, want claude", resolved)
+	}
+
+	// Live quota guard hold STILL overrides QuotaOffUntil and diverts to OpenLLMs.
+	seedGuardHold(t, be.s, be.admin.User.ID, be.clockNow(), be.clockNow().Add(time.Hour), "burst spend")
+	if !be.s.claudeQuotaUnavailable(be.ctx, be.admin.User.ID) {
+		t.Fatal("expected live guard hold to keep claudeQuotaUnavailable=true despite QuotaOffUntil")
+	}
+	_ = openLLMsBox
+}
+
+// TestOpenLLMsServedModelRecordedOnAuditAndBabysit proves that when the runner
+// reports served_model from X-OpenLLMs-Model on an opencode/openllms/* audit or
+// babysit round, Waypoint records the served model instead of only the virtual
+// route slug (audit #5073.4 sweep).
+func TestOpenLLMsServedModelRecordedOnAuditAndBabysit(t *testing.T) {
+	t.Run("opencode/openllms audit records served_model", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		opBox := registerOpencodeOpenLLMsRunner(t, e.s, e.admin, "openllms-served-audit-box")
+
+		r1 := e.review("Merge loses an update")
+		e.mark(r1, "rejected")
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting.")
+		e.s.Wait()
+
+		// Fail gateway/audit (slot 0) to reach opencode/openllms/review-verify (slot 1).
+		w1 := e.poll(e.admin, e.box, RunnerPoll{})
+		if w1.Job == nil {
+			t.Fatal("expected slot 0 gateway/audit job")
+		}
+		e.finishAudit(w1.Job, "failed")
+		e.s.Wait()
+
+		w2 := e.poll(e.admin, opBox, RunnerPoll{})
+		if w2.Job == nil {
+			t.Fatal("expected slot 1 opencode/openllms/review-verify job")
+		}
+		var auditID int64
+		if err := e.s.db.R.QueryRow(`SELECT source_id FROM runner_jobs WHERE id = ?`, w2.Job.ID).Scan(&auditID); err != nil {
+			t.Fatal(err)
+		}
+		resJSON := mustJSON(map[string]any{
+			"answer":       "All marks verified.",
+			"structured":   map[string]any{"summary": "Verified.", "findings": []any{}},
+			"served_model": "openllms/kilo-vpn/meta/muse-ember-1.1:free",
+		})
+		if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, w2.Job.ID, RunnerFinish{State: "done", Result: []byte(resJSON)}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+
+		got, err := e.s.GetAudit(e.ctx, e.admin, auditID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantModel := "opencode/openllms/kilo-vpn/meta/muse-ember-1.1:free"
+		if got.Model != wantModel {
+			t.Fatalf("audit.Model = %q, want %q", got.Model, wantModel)
+		}
+		if len(got.Attempts) == 0 || got.Attempts[len(got.Attempts)-1].Ran != wantModel {
+			t.Fatalf("last attempt = %+v, want Ran=%q", got.Attempts, wantModel)
+		}
+	})
+
+	t.Run("opencode/openllms babysit round records served_model in Ran", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		opBox := registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-served-bs-box")
+		week := be.clockNow().Add(48 * time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+			be.admin.User.ID, be.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+		be.arm(pr.Number)
+		be.start(pr)
+		be.ci(pr.HeadSHA, CheckFailed)
+		b := be.babysit()
+		if b.JobID == 0 {
+			t.Fatalf("expected opencode babysit round, got state=%s wait=%q", b.State, b.Wait)
+		}
+		zero := 0.0
+		w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: opBox.ID, Wait: &zero})
+		if err != nil || w.Job == nil {
+			t.Fatalf("poll opBox = %+v, %v", w, err)
+		}
+		resJSON := mustJSON(map[string]any{
+			"answer":       "Fixed.",
+			"pushed":       true,
+			"commits":      []string{"abc1234"},
+			"commit":       "abc1234",
+			"served_model": "openllms/kilo-vpn/meta/muse-ember-1.1:free",
+		})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, w.Job.ID, RunnerFinish{State: "done", Result: []byte(resJSON)}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		b = be.babysit()
+		if len(b.Rounds) == 0 || b.Rounds[0].Ran != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+			t.Fatalf("babysit round Ran = %+v, want openllms/kilo-vpn/meta/muse-ember-1.1:free", b.Rounds)
+		}
+	})
+}
+
+// TestCombinedOpenLLMsAndUnreportedFeaturesRequired proves that a job needing
+// both FeatureOpenLLMs and FeatureUnreported requires a runner advertising both.
+func TestCombinedOpenLLMsAndUnreportedFeaturesRequired(t *testing.T) {
+	be := newBabysitEnv(t)
+	onlyOpenLLMs, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "only-openllms",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureAudit, FeatureOpenLLMs},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlyUnreported, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "only-unreported",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureAudit, FeatureUnreported},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	both, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "both-features",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureAudit, FeatureOpenLLMs, FeatureUnreported},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := json.Marshal(AgentJob{
+		CLI:            "opencode",
+		Model:          opencode.OpenLLMsReview,
+		Prompt:         "audit silently",
+		Repo:           "https://git.example.com/me/app.git",
+		Base:           "main",
+		ReadOnly:       true,
+		Permission:     AgentRead,
+		GatewayWeakest: reviewFloorBar,
+		Unreported:     true,
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAudit,
+		OwnerID: be.admin.User.ID,
+		Input:   raw,
+		Source:  auditSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob: %v", err)
+	}
+	zero := 0.0
+	for _, r := range []*Runner{onlyOpenLLMs, onlyUnreported} {
+		w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.Job != nil {
+			t.Fatalf("runner %s (%v) claimed job #%d needing both openllms and unreported", r.Name, r.Features, w.Job.ID)
+		}
+	}
+	w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: both.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Job == nil || w.Job.ID != job.ID {
+		t.Fatalf("runner with both features poll = %+v, want job #%d", w.Job, job.ID)
 	}
 }
 

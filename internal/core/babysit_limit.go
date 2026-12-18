@@ -164,8 +164,9 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 }
 
 // claudeQuotaUnavailable reports whether uid's Claude Code quota is currently
-// exhausted (>=99% on an active window that has not reset) or held by the live
-// quota guard, so automated work should route through OpenLLMs instead (WP-2538).
+// exhausted (>=99% on an active window that has not reset, unless quota limits
+// are turned off via quotaOffUntil) or held by the live quota guard, so
+// automated work should route through OpenLLMs instead (WP-2538).
 func (s *Service) claudeQuotaUnavailable(ctx context.Context, uid int64) bool {
 	if uid == 0 {
 		return false
@@ -174,6 +175,13 @@ func (s *Service) claudeQuotaUnavailable(ctx context.Context, uid int64) bool {
 		return true
 	}
 	now := s.now()
+	if rows, err := s.autopilotRows(ctx, s.db.R, uid); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read autopilot quota override", "user", uid, "err", err)
+		}
+	} else if rows[0].quotaOffUntil > now.UnixMilli() {
+		return false
+	}
 	for _, sp := range quotaSpans {
 		l, err := s.currentQuota(ctx, uid, sp.span, now)
 		if err != nil {

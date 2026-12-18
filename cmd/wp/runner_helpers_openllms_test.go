@@ -89,6 +89,8 @@ if echo "$prompt" | grep -q '"decisions"'; then
   ans='{"decisions":[{"id":"c1","keep":true,"severity":"high","reason":"concrete misuse hazard"}]}'
 elif echo "$prompt" | grep -q '"leads"'; then
   ans='{"leads":[{"title":"Missing auth check","path":"a.go","line":1,"severity":"high","problem":"Unchecked caller at line 1"}]}'
+elif echo "$prompt" | grep -q '"verdicts"'; then
+  ans='{"verdicts":[{"id":"f1","verdict":"confirmed","evidence":"Verified f1 in a.go:1"},{"id":"f2","verdict":"confirmed","evidence":"Verified f2 in a.go:2"}]}'
 elif echo "$prompt" | grep -q '"verdict"'; then
   if echo "$prompt" | grep -q '"severity"'; then
     ans='{"verdict":"confirmed","severity":"high","evidence":"Read a.go:1","title":"Missing auth check","path":"a.go","line":1,"problem":"Unchecked caller at line 1"}'
@@ -174,9 +176,30 @@ printf '{"type":"step_finish","part":{"tokens":{"input":10,"output":5},"cost":0.
 				t.Errorf("panel run JudgeModel = %q, want served OpenLLMs model (not sonnet)", r.JudgeModel)
 			}
 		}
-		if r.Check == helperVerifyName && r.Model != "openllms/review-verify" {
-			t.Errorf("verify run Model = %q, want openllms/review-verify", r.Model)
+		if r.Check == helperVerifyName && r.Model != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+			t.Errorf("verify run Model = %q, want served OpenLLMs model (not virtual route)", r.Model)
 		}
+		if r.Check == helperCombineName && r.Model != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+			t.Errorf("combine run Model = %q, want served OpenLLMs model (not virtual route)", r.Model)
+		}
+	}
+
+	// Batched verify (2 findings on the same file) must also record the served OpenLLMs model.
+	eBatch := p.newHelpers(newRun(time.Minute), &auditHelpers{
+		CLI:     "opencode",
+		Model:   "openllms/review-verify",
+		Weakest: core.ReviewFloorBar,
+		Verify:  true,
+	}, work)
+	batchRes := map[string]any{
+		"structured": json.RawMessage(`{"findings":[
+			{"title":"Bug one","path":"a.go","line":1,"severity":"high","problem":"Broken at line 1"},
+			{"title":"Bug two","path":"a.go","line":2,"severity":"high","problem":"Broken at line 2"}
+		]}`),
+	}
+	eBatch.verify(context.Background(), batchRes, 0)
+	if len(eBatch.runs) != 1 || eBatch.runs[0].Check != helperVerifyName || eBatch.runs[0].State != "done" || eBatch.runs[0].Model != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+		t.Fatalf("batched verify runs = %+v, want done with served OpenLLMs model", eBatch.runs)
 	}
 
 	// Verify batched schemas (readBatchSchema, verifyBatchSchema) also route to openllms/review-verify.

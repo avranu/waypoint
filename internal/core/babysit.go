@@ -981,6 +981,7 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		ToolCalls         int      `json:"tool_calls"`
 		PollCalls         int      `json:"poll_calls"`
 		PreRoundConflicts []string `json:"pre_round_conflicts"`
+		ServedModel       string   `json:"served_model"`
 	}
 	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error, job.Input) {
 		return
@@ -1022,6 +1023,12 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 				if e.CLI != "" {
 					b.Rounds[i].CLI = e.CLI
 				}
+			}
+			if sm := strings.TrimSpace(res.ServedModel); sm != "" && opencode.IsOpenLLMs(b.Rounds[i].Model) {
+				if !opencode.IsOpenLLMs(sm) {
+					sm = opencode.OpenLLMsPrefix + sm
+				}
+				b.Rounds[i].Ran = sm
 			}
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
 			b.Rounds[i].StopReason = res.StopReason

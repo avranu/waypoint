@@ -22,8 +22,8 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // tokenUse is what a CLI reports about its use, when it reports.
@@ -520,6 +520,15 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			}
 			if n := drv.calls.TotalPollCalls(); n > 0 {
 				res["poll_calls"] = n
+			}
+		}
+		if drv.servedModel != nil {
+			if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+				if opencode.IsOpenLLMs(sm) {
+					res["served_model"] = sm
+				} else {
+					res["served_model"] = openLLMsProviderPrefix + sm
+				}
 			}
 		}
 		if preConflict != nil && len(preConflict.files) > 0 {

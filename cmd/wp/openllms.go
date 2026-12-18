@@ -267,6 +267,10 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 			http.Error(w, `{"error":{"message":"invalid path"}}`, http.StatusBadRequest)
 			return
 		}
+		if !isOpenLLMsAllowedRequest(req.Method, subPath) {
+			http.Error(w, `{"error":{"message":"not found"}}`, http.StatusNotFound)
+			return
+		}
 		target := *upstreamURL
 		target.Path = strings.TrimRight(upstreamURL.Path, "/") + subPath
 		target.RawPath = ""
@@ -326,7 +330,9 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 		}
 		defer func() { _ = resp.Body.Close() }()
 
-		px.noteHeaders(resp.Header)
+		if inference {
+			px.noteHeaders(resp.Header)
+		}
 		for k, vals := range resp.Header {
 			switch strings.ToLower(k) {
 			case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length":
@@ -488,6 +494,18 @@ func (p *openLLMsRoutingProxy) lastErrorSummary() string {
 func isOpenLLMsInferencePath(subPath string) bool {
 	p := strings.TrimRight(strings.TrimSpace(subPath), "/")
 	return p == "/chat/completions" || p == "/responses"
+}
+
+func isOpenLLMsAllowedRequest(method, subPath string) bool {
+	p := strings.TrimRight(strings.TrimSpace(subPath), "/")
+	switch {
+	case method == http.MethodPost && isOpenLLMsInferencePath(p):
+		return true
+	case method == http.MethodGet && p == "/models":
+		return true
+	default:
+		return false
+	}
 }
 
 func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool) {

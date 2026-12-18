@@ -2950,22 +2950,30 @@ const checkGatewayQueueMax = 5 * time.Minute
 
 // checkAuditChain builds the model chain for an AuditCheck (WP-2538):
 //  1. OpenLLMs gateway/audit (with reviewFloorBar capability floor) when the
-//     LLM gateway supports tasks.
+//     LLM gateway supports tasks and owner has an online gateway-audit runner.
 //  2. opencode + openllms/review-verify (with reviewFloorBar capability floor)
 //     when an online runner of owner has opencode and OpenLLMs configured.
-//  3. Local claude/haiku fallback when Claude quota is not exhausted (or when
-//     no OpenLLMs route is available).
+//  3. Local claude/haiku fallback unless Claude quota is unavailable AND an
+//     online opencode+OpenLLMs runner is already in the chain as fallback.
 func (s *Service) checkAuditChain(ctx context.Context, owner int64) []AgentModel {
 	var chain []AgentModel
-	if _, _, why := s.gatewayTasksLLM(ctx); why == "" {
-		chain = append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
-	}
+	var runners []*Runner
 	if owner != 0 {
-		if runners, err := s.ownerRunners(ctx, owner); err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
-			chain = append(chain, AgentModel{CLI: "opencode", Model: opencode.OpenLLMsVerify})
+		if rs, err := s.ownerRunners(ctx, owner); err == nil {
+			runners = rs
 		}
 	}
-	if owner == 0 || !s.claudeQuotaUnavailable(ctx, owner) || len(chain) == 0 {
+	hasGatewayRunner := owner == 0 || slices.ContainsFunc(runners, func(r *Runner) bool {
+		return r.Online && slices.Contains(r.Features, FeatureGatewayAudit)
+	})
+	if _, _, why := s.gatewayTasksLLM(ctx); why == "" && hasGatewayRunner {
+		chain = append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	}
+	hasOpencodeOpenLLMs := slices.ContainsFunc(runners, opencodeOpenLLMsReady)
+	if hasOpencodeOpenLLMs {
+		chain = append(chain, AgentModel{CLI: "opencode", Model: opencode.OpenLLMsVerify})
+	}
+	if owner == 0 || !s.claudeQuotaUnavailable(ctx, owner) || !hasOpencodeOpenLLMs {
 		chain = append(chain, checkChain...)
 	}
 	return chain

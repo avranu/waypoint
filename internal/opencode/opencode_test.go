@@ -39,3 +39,20 @@ func TestIsOpenLLMs(t *testing.T) {
 		}
 	}
 }
+
+func TestIsOpenLLMsVirtualRoute(t *testing.T) {
+	for model, want := range map[string]bool{
+		OpenLLMsFree:                             true,
+		OpenLLMsCode:                             true,
+		OpenLLMsReview:                           true,
+		OpenLLMsVerify:                           true,
+		" OpenLLMs/Review-Verify ":               true,
+		"openllms/kilo-vpn/meta/muse-ember-1.1":  false,
+		"openllms/orcarouter/deepseek/v4.1:free": false,
+		"":                                       false,
+	} {
+		if got := IsOpenLLMsVirtualRoute(model); got != want {
+			t.Errorf("IsOpenLLMsVirtualRoute(%q) = %v, want %v", model, got, want)
+		}
+	}
+}

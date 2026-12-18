@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -177,12 +178,14 @@ func TestOpenLLMsModelID(t *testing.T) {
 
 func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T) {
 	var (
-		gotAuth string
-		gotPath string
-		gotBody map[string]any
-		failBar bool
+		gotAuth    string
+		gotPath    string
+		gotBody    map[string]any
+		failBar    bool
+		hitCounter int
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCounter++
 		gotAuth = r.Header.Get("Authorization")
 		gotPath = r.URL.Path
 		b, _ := io.ReadAll(r.Body)
@@ -248,6 +251,49 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 	_ = badResp.Body.Close()
 	if badResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("wrong token status = %d, want 401", badResp.StatusCode)
+	}
+
+	// Non-allowlisted sub-paths and methods are rejected with 404 before attaching the real API key (review c10635).
+	hitsBefore := hitCounter
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/admin/keys"},
+		{http.MethodPost, "/files"},
+		{http.MethodDelete, "/models"},
+		{http.MethodGet, "/chat/completions"},
+		{http.MethodPost, "/models"},
+		{http.MethodGet, ""},
+	} {
+		disReq, _ := http.NewRequest(tc.method, proxyBase+tc.path, nil)
+		disReq.Header.Set("Authorization", "Bearer "+proxyTok)
+		disResp, err := http.DefaultClient.Do(disReq)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		_ = disResp.Body.Close()
+		if disResp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s %s status = %d, want 404", tc.method, tc.path, disResp.StatusCode)
+		}
+	}
+	if hitCounter != hitsBefore {
+		t.Fatalf("disallowed proxy requests reached upstream %d times, want 0", hitCounter-hitsBefore)
+	}
+
+	// GET /models is allowlisted and does not overwrite servedModel.
+	modelsReq, _ := http.NewRequest(http.MethodGet, proxyBase+"/models", nil)
+	modelsReq.Header.Set("Authorization", "Bearer "+proxyTok)
+	modelsResp, err := http.DefaultClient.Do(modelsReq)
+	if err != nil {
+		t.Fatalf("GET /models: %v", err)
+	}
+	_ = modelsResp.Body.Close()
+	if modelsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /models status = %d, want 200", modelsResp.StatusCode)
+	}
+	if drv.servedModel() != "" {
+		t.Errorf("GET /models unexpectedly updated servedModel = %q", drv.servedModel())
 	}
 
 	// Valid request injects routing.weakest, routing.paid, exclude, and forwards real API key.
@@ -349,5 +395,57 @@ func TestRunnerFeatureListAdvertisesOpenLLMsWhenConfigured(t *testing.T) {
 	t.Setenv("OPENLLMS_API_KEY", "secret")
 	if !slices.Contains(runnerFeatureList(), core.FeatureOpenLLMs) {
 		t.Errorf("runnerFeatureList missing %q when OpenLLMs is configured", core.FeatureOpenLLMs)
+	}
+}
+
+func TestExecAgentOpenLLMsRecordsServedModel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "kilo-vpn/meta/muse-ember-1.1:free")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+	t.Setenv("OPENLLMS_API_KEY", "test-secret")
+
+	remote := newGitRepo(t)
+	p := newTestProc(t)
+	fakeCLI(t, "opencode", `#!/bin/sh
+case "$*" in *"--help"*) echo "  --format  format: default or json"; exit 0;; esac
+python3 - "$OPENCODE_CONFIG_CONTENT" <<'PY'
+import json, sys, urllib.request
+cfg = json.loads(sys.argv[1])
+opts = cfg["provider"]["openllms"]["options"]
+req = urllib.request.Request(
+    opts["baseURL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "review-verify", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Authorization": "Bearer " + opts["apiKey"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+PY
+echo '{"type":"text","part":{"text":"{\"summary\":\"ok\",\"findings\":[]}"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":5,"output":2},"cost":0}}'
+`)
+	run := newRun(time.Minute)
+	o := p.execAgent(context.Background(), run, "audit", agentJob{
+		CLI:            "opencode",
+		Model:          "openllms/review-verify",
+		Prompt:         "Check marks",
+		Repo:           remote,
+		ReadOnly:       true,
+		Permission:     "read",
+		GatewayWeakest: core.ReviewFloorBar,
+		GatewayPaid:    "fallback",
+	})
+	if o.State != "done" {
+		t.Fatalf("execAgent = %+v\n%s", o, run.out.text())
+	}
+	res, _ := o.Result.(map[string]any)
+	if res["served_model"] != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+		t.Fatalf("result[served_model] = %v, want openllms/kilo-vpn/meta/muse-ember-1.1:free", res["served_model"])
 	}
 }

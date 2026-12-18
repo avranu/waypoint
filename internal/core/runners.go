@@ -1149,7 +1149,7 @@ func (s *Service) babysitJobLiveSession(ctx context.Context, q kernel.Queryer, j
 // the queue a page at a time: older jobs this runner can't take must not hide
 // the ones it can. Any deferred PR IDs are returned so claimRunnerJob can nudge
 // them after selection without mutating state here.
-func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals, qHold *claudeQuotaCache) (ids []int64, deferredPRs []int64, err error) {
+func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals, qHold *claudeQuotaCache, openLLMsRunners []*Runner) (ids []int64, deferredPRs []int64, err error) {
 	const page = 100
 	gwState, err := s.gatewaySlotState(ctx)
 	if err != nil {
@@ -1163,9 +1163,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 		}
 		type cand struct {
 			id        int64
-			kind      string
-			source    string
-			cli       string
+			needs     jobNeeds
 			projectID int64
 			isAudit   bool
 			isBabysit bool
@@ -1185,7 +1183,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			}
 			if _, ok := claimLane(r, n, lanes); ok && runnerCanTake(r, n) {
 				pageCands = append(pageCands, cand{
-					id: id, kind: n.kind, source: n.source, cli: n.cli, projectID: projectID,
+					id: id, needs: n, projectID: projectID,
 					isAudit:   n.kind == JobAudit && n.source == auditSource,
 					isBabysit: isBabysitPushJob(n.source, n.kind),
 				})
@@ -1196,10 +1194,13 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			return nil, nil, err
 		}
 		for _, c := range pageCands {
-			if held, err := qHold.held(ctx, c.kind, c.source, c.cli, c.projectID); err == nil && held {
+			if held, err := qHold.held(ctx, c.needs.kind, c.needs.source, c.needs.cli, c.projectID); err == nil && held {
 				continue
 			}
 			if c.isAudit && deferrals.defers(ctx, c.id) {
+				continue
+			}
+			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, r, c.id, c.needs, openLLMsRunners) {
 				continue
 			}
 			if c.isBabysit {
@@ -1338,6 +1339,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var err error
 		deferrals := s.panelDeferralsQ(s.db.R)
 		qHold := s.newClaudeQuotaCache(s.db.R, r.Owner.ID)
+		openLLMsRunners := s.openLLMsHelperRunnersFor(ctx, r)
 		for i, q := range claimOrder {
 			if i == claimUrgent+1 {
 				var defPRs []int64
@@ -1350,7 +1352,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 			}
 			var defPRs []int64
-			ids, defPRs, err = s.claimable(ctx, r, q, lanes, deferrals, qHold)
+			ids, defPRs, err = s.claimable(ctx, r, q, lanes, deferrals, qHold, openLLMsRunners)
 			for _, prID := range defPRs {
 				addNudge(prID)
 			}

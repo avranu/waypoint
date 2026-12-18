@@ -38,6 +38,16 @@ func IsOpenLLMs(model string) bool {
 	return len(model) > len(OpenLLMsPrefix) && strings.EqualFold(model[:len(OpenLLMsPrefix)], OpenLLMsPrefix) && strings.TrimSpace(model[len(OpenLLMsPrefix):]) != ""
 }
 
+// IsOpenLLMsVirtualRoute reports whether model names one of Waypoint's virtual
+// OpenLLMs purpose/alias routes (rather than a concrete upstream served model).
+func IsOpenLLMsVirtualRoute(model string) bool {
+	m := strings.TrimSpace(model)
+	return strings.EqualFold(m, OpenLLMsCode) ||
+		strings.EqualFold(m, OpenLLMsReview) ||
+		strings.EqualFold(m, OpenLLMsVerify) ||
+		strings.EqualFold(m, OpenLLMsFree)
+}
+
 // DirectZen reports whether model, as `opencode run --model` takes it, is
 // OpenCode Zen's: "opencode/<model>", or a bare name with no provider, which
 // is how people write Zen's own models. "" is the CLI's default model, not a

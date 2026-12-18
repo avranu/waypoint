@@ -237,6 +237,69 @@ func (s *Service) applyAuditHelpersForRunner(ctx context.Context, ownerID int64,
 	return updated
 }
 
+// openLLMsHelperRunnersFor returns r.Owner's other online runners that can run
+// audit helpers via OpenLLMs when r itself cannot run OpenLLMs helpers and
+// cannot run Claude helpers (Claude quota unavailable or Claude CLI not ready).
+// Returning nil signals that r does not need to defer audit jobs for helpers.
+func (s *Service) openLLMsHelperRunnersFor(ctx context.Context, r *Runner) []*Runner {
+	if r == nil || r.Owner.ID == 0 || opencodeOpenLLMsReady(r) {
+		return nil
+	}
+	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailable(ctx, r.Owner.ID) {
+		return nil
+	}
+	runners, err := s.ownerRunners(ctx, r.Owner.ID)
+	if err != nil {
+		return nil
+	}
+	var out []*Runner
+	for _, other := range runners {
+		if other.ID != r.ID && opencodeOpenLLMsReady(other) {
+			out = append(out, other)
+		}
+	}
+	return out
+}
+
+// auditHelperDefersToOpenLLMsRunner reports whether runner r should defer
+// claiming queued audit job jobID so an online OpenLLMs-capable runner in
+// openLLMsRunners can claim it and run its helpers through OpenLLMs instead of
+// failing on unavailable/exhausted Claude (WP-2538). Never defers if the job
+// explicitly targets r, has no Claude->OpenLLMs fallback helpers, or if no
+// runner in openLLMsRunners can take the job's own requirements.
+func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, r *Runner, jobID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
+	if r == nil || len(openLLMsRunners) == 0 || opencodeOpenLLMsReady(r) {
+		return false
+	}
+	var target sql.NullInt64
+	var helperCLIVal, fallbackCLIVal string
+	err := q.QueryRowContext(ctx, `SELECT target_runner_id,
+		coalesce(json_extract(input, '$.helpers.cli'), ''),
+		coalesce(json_extract(input, '$.helpers.fallback_cli'), '')
+		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(&target, &helperCLIVal, &fallbackCLIVal)
+	if err != nil {
+		return false
+	}
+	if target.Valid && target.Int64 == r.ID {
+		return false
+	}
+	if helperCLIVal != helperCLI || fallbackCLIVal != helperFallbackCLI {
+		return false
+	}
+	for _, other := range openLLMsRunners {
+		if other.ID == r.ID {
+			continue
+		}
+		if target.Valid && target.Int64 != other.ID {
+			continue
+		}
+		if runnerCanTake(other, needs) {
+			return true
+		}
+	}
+	return false
+}
+
 // helpersJSON is how code_audits.helpers keeps them (” none).
 func helpersJSON(h *AuditHelpers) string {
 	if h == nil {
@@ -1688,8 +1751,12 @@ func (s *Service) promoteConfirmedPanelOnFailureTx(ctx context.Context, t *tx, a
 	}
 	promotedModel, promotedLabel := "claude/haiku", "Haiku"
 	for _, r := range runs {
-		if opencode.IsOpenLLMs(r.Model) {
-			promotedModel, promotedLabel = strings.TrimSpace(r.Model), "OpenLLMs"
+		m := strings.TrimSpace(r.Model)
+		if !opencode.IsOpenLLMs(m) {
+			continue
+		}
+		promotedModel, promotedLabel = m, "OpenLLMs"
+		if !opencode.IsOpenLLMsVirtualRoute(m) {
 			break
 		}
 	}

@@ -1593,6 +1593,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 	type verifyItem struct {
 		verdict  string
 		note     string
+		model    string
 		tokens   tokenUse
 		calls    int
 		sessions []string
@@ -1600,9 +1601,10 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		err2     error
 	}
 	items := make([]verifyItem, len(order))
-	addCall := func(k int, t tokenUse, sessionID string, calls int) {
+	addCall := func(k int, t tokenUse, sessionID, model string, calls int) {
 		items[k].tokens.add(t)
 		items[k].calls += calls
+		items[k].model = preferServedOpenLLMsModel(items[k].model, model)
 		if sessionID != "" && !slices.Contains(items[k].sessions, sessionID) {
 			items[k].sessions = append(items[k].sessions, sessionID)
 		}
@@ -1630,7 +1632,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			k := batch[0]
 			v, note, res, err := e.verdictMetrics(stage, asked[0])
 			items[k].verdict, items[k].note, items[k].err = v, note, err
-			addCall(k, res.tokens, res.sessionID, 1)
+			addCall(k, res.tokens, res.sessionID, res.model, 1)
 			return nil
 		}
 		callRes, err := e.callHelper(stage, e.h.Model, verifyBatchPrompt(ids, asked), verifyBatchSchema, batchLimit(helperVerifyEach, len(batch), helperVerifyBatchMax))
@@ -1640,7 +1642,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			if j == 0 {
 				calls = 1
 			}
-			addCall(k, shares[j], callRes.sessionID, calls)
+			addCall(k, shares[j], callRes.sessionID, callRes.model, calls)
 		}
 		if err != nil {
 			if stage.Err() == nil && !errors.Is(err, errHelperStopped) {
@@ -1689,7 +1691,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		k := again[i]
 		f, _ := findings[order[k]].(map[string]any)
 		v2, note2, res2, err2 := e.verdictMetrics(stage, f)
-		addCall(k, res2.tokens, res2.sessionID, 1)
+		addCall(k, res2.tokens, res2.sessionID, res2.model, 1)
 		items[k].err2 = err2
 		switch {
 		case err2 != nil:
@@ -1702,7 +1704,13 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		}
 	})
 	r := helperRun{Check: helperVerifyName, State: "done", MS: time.Since(start).Milliseconds()}
-	if e.useOpenLLMs.Load() {
+	var verifyModel string
+	for k := range order {
+		verifyModel = preferServedOpenLLMsModel(verifyModel, items[k].model)
+	}
+	if opencode.IsOpenLLMs(verifyModel) {
+		r.Model = verifyModel
+	} else if e.useOpenLLMs.Load() {
 		r.Model = opencode.OpenLLMsVerify
 	}
 	for _, x := range findings {
@@ -2241,6 +2249,23 @@ func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, promp
 	}
 	e.noteOpenLLMsBarSuccess(bar)
 	return res, nil
+}
+
+// preferServedOpenLLMsModel picks the best observed OpenLLMs model across
+// multiple calls in one helper run, preferring a concrete upstream served model
+// (from X-OpenLLMs-Model) over a virtual route slug like openllms/review-verify.
+func preferServedOpenLLMsModel(cur, next string) string {
+	cur, next = strings.TrimSpace(cur), strings.TrimSpace(next)
+	if !opencode.IsOpenLLMs(next) {
+		return cur
+	}
+	if !opencode.IsOpenLLMs(cur) {
+		return next
+	}
+	if opencode.IsOpenLLMsVirtualRoute(cur) && !opencode.IsOpenLLMsVirtualRoute(next) {
+		return next
+	}
+	return cur
 }
 
 // isHelperUsageLimitError reports whether err indicates account/plan quota or
