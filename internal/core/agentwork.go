@@ -1619,7 +1619,6 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 		}
 	}
 	var handoff *SessionHandoffState
-	var transitioned bool
 	err = s.write(ctx, actor, func(t *tx) error {
 		opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,?
 			WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
@@ -1652,8 +1651,8 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 		if _, err := t.ExecContext(ctx, `UPDATE time_entries SET paused = 0 WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1`, actor.ID(), id, i.ID); err != nil {
 			return err
 		}
-		transitioned = !held || openedN > 0 || resumedTimer
-		if transitioned {
+		transitioned := !held || openedN > 0 || resumedTimer
+		if transitioned || !onlyOwn {
 			cur, err := s.issueByID(ctx, t, i.ID, false)
 			if err != nil {
 				return err
@@ -1668,13 +1667,6 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 	})
 	if err != nil {
 		return "", err
-	}
-	if !transitioned && !onlyOwn {
-		if cur, rerr := s.issueByID(ctx, s.db.R, i.ID, false); rerr == nil {
-			if st, berr := s.buildHandoffState(ctx, s.db.R, actor, cur, id, actor.Session, HandoffTriggerResume, nil, SessionHandoffMaxChars); berr == nil {
-				handoff = st
-			}
-		}
 	}
 	if handoff != nil && handoff.CompactText != "" {
 		return i.Key + " resumed.\n\n" + handoff.CompactText, nil

@@ -583,3 +583,61 @@ func TestSessionHandoffTokenBudgetSanitizationAndAccess(t *testing.T) {
 		t.Errorf("newline injection survived sanitization:\n%s", compact)
 	}
 }
+
+func TestAgentResumeWithoutTransitionPersistsHandoff(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "App", "")
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Resume already-active task", Agent: "claude"})
+	sess := sessionAgent(t, e, ag, "cli-active-resume", "/work/wt-active", func(h *HookEvent) {
+		h.Branch = "feat/active-resume"
+		h.Repo = "acme/app"
+	})
+	// AgentNext claims the task and opens an active run, so an explicit
+	// AgentResume has transitioned == false (already held, active run, no paused timer).
+	if _, err := e.s.AgentNext(e.ctx, sess, AgentQuery{Project: p.Key}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, sess, []HookEvent{hook("m1", "cli-active-resume", "Stop", func(h *HookEvent) {
+		h.Cwd = "/work/wt-active"
+		h.Branch = "feat/active-resume"
+		h.Repo = "acme/app"
+		h.Checkouts = []HookCheckout{{
+			Top:       "/work/wt-active",
+			Branch:    "feat/active-resume",
+			Files:     []string{"M fresh.go"},
+			FileCount: 1,
+		}}
+	})}); err != nil {
+		t.Fatal(err)
+	}
+
+	msg, err := e.s.AgentResume(e.ctx, sess, task.Key, "")
+	if err != nil {
+		t.Fatalf("AgentResume on active run: %v", err)
+	}
+	if !strings.Contains(msg, "Session handoff ("+task.Key+", resume):") || !strings.Contains(msg, "M fresh.go") {
+		t.Fatalf("AgentResume output missing expected handoff:\n%s", msg)
+	}
+
+	latest, err := e.s.LatestSessionHandoff(e.ctx, sess, task.Key)
+	if err != nil {
+		t.Fatalf("LatestSessionHandoff: %v", err)
+	}
+	if latest == nil || latest.Trigger != HandoffTriggerResume {
+		t.Fatalf("expected persisted resume handoff snapshot, got %+v", latest)
+	}
+	if !strings.Contains(latest.CompactText, "M fresh.go") {
+		t.Errorf("persisted snapshot missing M fresh.go:\n%s", latest.CompactText)
+	}
+	if !strings.HasSuffix(msg, latest.CompactText) {
+		t.Errorf("AgentResume returned text diverging from persisted snapshot:\nmsg=%s\npersisted=%s", msg, latest.CompactText)
+	}
+}
