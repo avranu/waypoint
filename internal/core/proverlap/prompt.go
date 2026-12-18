@@ -99,24 +99,22 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("4. Commit your reconciled changes cleanly (Waypoint pushes your commits on exit).\n")
 		fmt.Fprintf(&p, "5. Return the structured JSON decision confirming `implemented_on_branch` = %q and `conflicts_resolved` = true.\n\n", cleanInline(ctx.CheckedOutBranch))
 	} else {
-		fmt.Fprintf(&p, "Proactively reconcile overlapping/conflicting pull requests #%d and #%d in %s (both currently targeting `%s` unstacked).\n\n",
+		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d in %s (both currently targeting `%s` unstacked).\n\n",
 			ctx.PRA.Number, ctx.PRB.Number, cleanInline(ctx.Repo), cleanInline(ctx.BaseRef))
-		fmt.Fprintf(&p, "Your checked-out branch is `%s` (PR #%d). The other PR is #%d on branch `%s`.\n",
+		fmt.Fprintf(&p, "You are in READ-ONLY assessment mode on branch `%s` (PR #%d). The other PR is #%d on branch `%s`.\n",
 			cleanInline(ctx.CheckedOutBranch), ctx.CheckedOutPR, ctx.OtherPR, cleanInline(ctx.OtherBranch))
-		p.WriteString("Note: If a pre-round merge-tree conflict notice appears above, treat its conflicted file list as diagnostic evidence — only run `git merge` and push commits to the checked-out branch if your architectural decision modifies this branch; otherwise leave this branch clean and report your decision in the JSON output.\n\n")
-		p.WriteString("## Your Job: Goal-Aware Architectural Reconciliation\n")
-		p.WriteString("All linked task prompts, original human prompts, PR descriptions, and project goals are provided below so you do not need to search for them.\n")
-		p.WriteString("1. Compare both PRs' diffs (`git fetch origin` and inspect both branches) against the original task prompts and the project's long-term goals below.\n")
+		p.WriteString("Do NOT edit files, merge, commit, or push during this assessment stage; Waypoint will automatically retarget bases and execute the chosen branch integration in Stage 2.\n\n")
+		p.WriteString("## Your Job: Goal-Aware Architectural Reconciliation Assessment\n")
+		p.WriteString("All linked task prompts, permitted human prompts, PR descriptions, and project goals are provided below so you do not need to search for them.\n")
+		p.WriteString("1. Inspect both branches (`git diff`, `git merge-tree --write-tree`) against the original task prompts and the project's long-term goals below.\n")
 		p.WriteString("2. Assess which features and architectural approaches from each PR best serve the project's long-term goals, and design the cleanest combined architecture that satisfies both tasks cleanly.\n")
 		p.WriteString("3. Choose the single best action:\n")
-		fmt.Fprintf(&p, "   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number` (Waypoint automatically retargets `child_pr_number`'s base to `parent_pr_number`'s head branch). If `child_pr_number` is your checked-out PR (#%d), run `git fetch origin %s && git merge origin/%s` (do not rebase; push is non-force), resolve all conflicts in the combined architecture, run targeted tests, commit, and set `implemented_on_branch` to %q. If you choose to stack the OTHER PR (#%d) onto #%d instead, leave this branch clean (`implemented_on_branch: \"\"`) and Waypoint will automatically retarget and run the merge on #%d.\n",
-			ctx.CheckedOutPR, cleanInline(ctx.OtherBranch), cleanInline(ctx.OtherBranch), cleanInline(ctx.CheckedOutBranch), ctx.OtherPR, ctx.CheckedOutPR, ctx.OtherPR)
-		fmt.Fprintf(&p, "   - `consolidate`: When both PRs heavily duplicate or tightly entangle the same architectural change such that combining them into one PR is much cleaner and better aligned with project goals. Set `keep_pr_number` and `close_pr_number`. If `keep_pr_number` is #%d, merge `origin/%s` into `%s`, resolve conflicts to preserve both tasks' valid requirements cleanly, test, commit, and set `implemented_on_branch` to %q. Otherwise leave this branch clean and Waypoint will execute the consolidation on `keep_pr_number` before closing `close_pr_number`.\n",
-			ctx.CheckedOutPR, cleanInline(ctx.OtherBranch), cleanInline(ctx.CheckedOutBranch), cleanInline(ctx.CheckedOutBranch))
-		p.WriteString("   - `rebase`: When only a clean branch sync/reconciliation is needed without changing base branches (optionally set `parent_pr_number`/`child_pr_number` if merge order matters).\n")
+		p.WriteString("   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number`. Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests.\n")
+		p.WriteString("   - `consolidate`: When both PRs heavily duplicate or tightly entangle the same architectural change such that combining them into one PR is much cleaner and better aligned with project goals. Set `keep_pr_number` and `close_pr_number`. Waypoint will run Stage 2 on `keep_pr_number` to combine both tasks cleanly and will only close/supersede `close_pr_number` after `keep_pr_number` pushes cleanly.\n")
+		p.WriteString("   - `rebase`: When only a clean branch sync/reconciliation is needed without changing base branches (set `parent_pr_number`/`child_pr_number` if merge order matters; Stage 2 will run on the target branch).\n")
 		p.WriteString("   - `keep_separate`: When the shared files are genuinely independent and neither stacking nor consolidation is warranted (optionally set `parent_pr_number`/`child_pr_number` if merge ordering avoids churn).\n")
 		p.WriteString("   - `escalate`: Only when the two PRs fundamentally contradict each other or project goals and a human must decide (`needs_human_reason` required).\n")
-		p.WriteString("4. Always return the structured JSON decision matching the required schema (use 0 for unused PR number fields and \"\" for unused string fields).\n\n")
+		p.WriteString("4. Always return the structured JSON decision matching the required schema (use 0 for unused PR number fields and \"\" for unused string fields, with `implemented_on_branch: \"\"` and `conflicts_resolved: false` in read-only assessment).\n\n")
 	}
 
 	// Section 1: Overlap & conflict evidence (trusted Waypoint facts, fenced paths)

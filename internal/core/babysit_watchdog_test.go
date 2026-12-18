@@ -289,6 +289,9 @@ func TestReadyCatchUpLimit(t *testing.T) {
 	for _, n := range []int{8, 9} {
 		p := bsPR
 		p.Number, p.HeadRef, p.HeadSHA = n, fmt.Sprintf("other-%d", n), fmt.Sprintf("%d%d%d%daaaa", n, n, n, n)
+		// Independent branches should touch distinct files so proactive PR overlap
+		// detection does not treat them as conflicting with #7.
+		setOverlapDiff(be, p.HeadSHA, fmt.Sprintf("diff --git a/app/other_%d.go b/app/other_%d.go\n--- /dev/null\n+++ b/app/other_%d.go\n@@ -0,0 +1,2 @@\n+package app\n+var other%d = %d\n", n, n, n, n, n))
 		be.pullHook("opened", p)
 		be.s.Wait()
 		be.drain()

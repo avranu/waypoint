@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
@@ -62,8 +63,10 @@ func linkPRToIssue(t *testing.T, be *bsEnv, issueID int64, pr *PullRequest) {
 //     follows relation and hunk-level conflict in shared files).
 //  2. Automatic context injection of both PRs' task prompts, original verbatim
 //     human prompts, linked project goals (+ parent goal), and approved ADRs.
-//  3. Non-Claude (Antigravity) reconciliation dispatch + babysit deferral.
-//  4. Automatic stacking (forge base retarget + DB update + stack merge wait).
+//  3. Read-only Stage-1 assessment on Antigravity (non-Claude) + babysit deferral
+//     + auto-merge hold (`mergeOverlapHold`).
+//  4. Automatic stacking (forge base retarget + DB update + Stage-2 branch
+//     integration push + stack merge wait active).
 func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -106,7 +109,7 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Attach a verified human prompt to iss1.
+	// Attach a verified human prompt owned by be.admin to iss1.
 	hpRes, err := be.s.db.W.ExecContext(be.ctx,
 		`INSERT INTO session_human_prompts(user_id, harness, body, body_sha256, original_len, origin, created_at)
 		 VALUES (?, 'claude', ?, 'sha256-test', 60, 'interactive', ?)`,
@@ -215,16 +218,17 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		t.Fatalf("expected queued reconciliation job, got status=%q job=%d note=%q", ov.Status, ov.RunnerJobID, ov.OutcomeNote)
 	}
 
-	// Inspect the queued runner job: must use Antigravity (non-Claude), check out
-	// the suggested child (#841) with Target=#845's branch, and automatically inject
-	// BOTH task prompts, verbatim human prompt, linked project goal body, parent
-	// goal, and approved ADR!
+	// Inspect Stage-1 runner job: must use Antigravity (non-Claude), be strictly
+	// read-only (no Push, no Branch mutation), and automatically inject BOTH task
+	// prompts, verbatim human prompt, linked project goal body, parent goal, and
+	// approved ADR!
 	aj := overlapJobInput(t, be, ov.RunnerJobID)
 	if aj.CLI != assessorCLI || aj.Model != assessorModel {
 		t.Errorf("reconcile CLI/model = %q/%q, want %q/%q", aj.CLI, aj.Model, assessorCLI, assessorModel)
 	}
-	if aj.Branch != pr841.HeadRef || aj.Target != pr845.HeadRef || !aj.Push {
-		t.Errorf("job branch/target/push = %q/%q/%v, want %q/%q/true", aj.Branch, aj.Target, aj.Push, pr841.HeadRef, pr845.HeadRef)
+	if !aj.ReadOnly || aj.Permission != AgentRead || aj.Push || aj.Branch != "" {
+		t.Errorf("Stage-1 job must be read-only assessment, got ReadOnly=%v Permission=%q Push=%v Branch=%q",
+			aj.ReadOnly, aj.Permission, aj.Push, aj.Branch)
 	}
 	if aj.JSONSchema == "" {
 		t.Error("expected strict JSONSchema on reconciliation job")
@@ -246,6 +250,15 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		}
 	}
 
+	// Verify auto-merge readiness holds BOTH PRs while reconciliation is active!
+	rdHold, err := be.s.readinessFor(be.ctx, pr845, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(rdHold.Reasons, "; "), "PR overlap reconciliation") {
+		t.Errorf("expected readinessFor to hold #845 during active overlap reconciliation, got %v", rdHold.Reasons)
+	}
+
 	// Verify active babysit defers while reconciliation is queued/running.
 	be.drain()
 	b := be.start(pr845)
@@ -264,24 +277,22 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		t.Errorf("expected babysit wait about PR overlap reconciliation, got %q (started %v)", bNow.Wait, b.State)
 	}
 
-	// Complete the reconciliation job with a structured "stack" decision + pushed commits.
+	// Complete Stage-1 assessment with a structured "stack" decision (#841 onto #845).
 	decision := PROverlapDecision{
-		Action:              PROverlapActionStack,
-		ParentPRNumber:      845,
-		ChildPRNumber:       841,
-		GoalAlignment:       "PR #845 stabilizes quota fallback; stacking #841 layers OpenLLMs bar routing cleanly on top.",
-		ArchitecturePlan:    "Keep quota fallback helper in #845 and consume OpenLLMs bars in #841.",
-		Summary:             "Stacked #841 onto #845 and resolved babysit.go conflict.",
-		ImplementedOnBranch: pr841.HeadRef,
-		ConflictsResolved:   true,
+		Action:           PROverlapActionStack,
+		ParentPRNumber:   845,
+		ChildPRNumber:    841,
+		GoalAlignment:    "PR #845 stabilizes quota fallback; stacking #841 layers OpenLLMs bar routing cleanly on top.",
+		ArchitecturePlan: "Keep quota fallback helper in #845 and consume OpenLLMs bars in #841.",
+		Summary:          "Stack #841 onto #845 and resolve babysit.go conflict.",
 	}
 	be.endRound(ov.RunnerJobID, "done", "", map[string]any{
 		"structured": decision,
-		"pushed":     true,
-		"commits":    []string{"reconciledsha111"},
+		"pushed":     false,
 	})
 
-	// Verify automatic stacking: forge base retargeted + DB updated + stack wait active!
+	// Stage 1 must have retargeted #841 onto t3/wp-2514 AND dispatched Stage 2
+	// (apply) on t3/wp-2538 with Target=t3/wp-2514, Push=true, Permission=AgentEditRun!
 	be.sg.sm.Lock()
 	baseEdits := append([]string(nil), be.sg.baseEdits...)
 	be.sg.sm.Unlock()
@@ -293,15 +304,32 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 	if updated841.BaseRef != pr845.HeadRef {
 		t.Fatalf("DB PR #841 base_ref = %q, want %q", updated841.BaseRef, pr845.HeadRef)
 	}
-	rd, err := be.s.readinessFor(be.ctx, updated841, true)
+
+	ovMid, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := mergeWaitIn(rd.Reasons); !isStackWait(r) || !strings.Contains(r, "#845") {
-		t.Errorf("expected stack merge wait on #845 after auto-stacking, got reasons %v", rd.Reasons)
+	if ovMid.Status != PROverlapStatusApplying || ovMid.Stage != proverlap.StageApply || ovMid.RunnerJobID == 0 || ovMid.RunnerJobID == ov.RunnerJobID {
+		t.Fatalf("expected Stage-2 applying job after Stage-1 stack decision, got %+v", ovMid)
+	}
+	aj2 := overlapJobInput(t, be, ovMid.RunnerJobID)
+	if aj2.ReadOnly || aj2.Permission != AgentEditRun || !aj2.Push || aj2.Branch != pr841.HeadRef || aj2.Target != pr845.HeadRef {
+		t.Fatalf("Stage-2 apply job = ReadOnly:%v Perm:%q Push:%v Branch:%q Target:%q; want false/edit+run/true/%q/%q",
+			aj2.ReadOnly, aj2.Permission, aj2.Push, aj2.Branch, aj2.Target, pr841.HeadRef, pr845.HeadRef)
 	}
 
-	// Verify overlap record finalized cleanly.
+	// Finish Stage-2 apply job with pushed=true -> finalized as reconciled!
+	decision.ImplementedOnBranch = pr841.HeadRef
+	decision.ConflictsResolved = true
+	be.endRound(ovMid.RunnerJobID, "done", "", map[string]any{
+		"structured": decision,
+		"pushed":     true,
+		"commit":     "reconciledsha111",
+		"commits":    []string{"reconciledsha111"},
+	})
+
+	// Verify overlap record finalized cleanly and merge-overlap hold lifted on #845,
+	// while stack merge wait is active on #841!
 	finalOv, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -310,13 +338,26 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		finalOv.ParentPRID != pr845.ID || finalOv.ChildPRID != pr841.ID {
 		t.Fatalf("unexpected final overlap state: %+v", finalOv)
 	}
+	rd845After, err := be.s.readinessFor(be.ctx, be.pr(845), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(rd845After.Reasons, "; "), "PR overlap") {
+		t.Errorf("expected overlap merge hold to lift on #845 after reconciliation, got %v", rd845After.Reasons)
+	}
+	rd841, err := be.s.readinessFor(be.ctx, be.pr(841), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := mergeWaitIn(rd841.Reasons); !isStackWait(r) || !strings.Contains(r, "#845") {
+		t.Errorf("expected stack merge wait on #845 after auto-stacking, got reasons %v", rd841.Reasons)
+	}
 }
 
-// TestPROverlapTwoStageFlippedStackOrder verifies that when the reconciliation
-// agent decides to flip the suggested stack order (so the chosen child was NOT
-// the checked-out branch in Stage 1), Waypoint retargets the chosen child and
-// automatically dispatches Stage 2 (apply) on that child branch with the Stage 1
-// architectural plan injected.
+// TestPROverlapTwoStageFlippedStackOrder verifies that when Stage-1 assessment
+// decides to flip the suggested stack order (#10 stacked on #11 instead of #11
+// on #10), Waypoint retargets #10 onto feat-11 and dispatches Stage 2 (apply)
+// on feat-10 with Target=feat-11 and the Stage-1 architectural plan injected.
 func TestPROverlapTwoStageFlippedStackOrder(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -343,14 +384,14 @@ func TestPROverlapTwoStageFlippedStackOrder(t *testing.T) {
 	})
 	be.s.Wait()
 
-	// Stage 1 should be queued automatically on #11 (suggested child).
+	// Stage 1 must be strictly read-only assessment (no branch push).
 	jobs := overlapReconcileJobs(t, be)
 	if len(jobs) != 1 {
 		t.Fatalf("expected 1 Stage-1 reconciliation job, got %d", len(jobs))
 	}
 	aj1 := overlapJobInput(t, be, jobs[0])
-	if aj1.Branch != "feat-11" {
-		t.Fatalf("Stage 1 branch = %q, want feat-11", aj1.Branch)
+	if !aj1.ReadOnly || aj1.Push || aj1.Branch != "" {
+		t.Fatalf("Stage 1 must be read-only, got ReadOnly=%v Push=%v Branch=%q", aj1.ReadOnly, aj1.Push, aj1.Branch)
 	}
 
 	// Agent decides #11 is actually the cleaner architectural base and #10 should stack on #11!
@@ -376,8 +417,8 @@ func TestPROverlapTwoStageFlippedStackOrder(t *testing.T) {
 		t.Fatalf("expected Stage-2 apply job to be dispatched, got %d jobs", len(jobs2))
 	}
 	aj2 := overlapJobInput(t, be, jobs2[1])
-	if aj2.Branch != "feat-10" || aj2.Target != "feat-11" {
-		t.Fatalf("Stage 2 branch/target = %q/%q, want feat-10/feat-11", aj2.Branch, aj2.Target)
+	if aj2.Branch != "feat-10" || aj2.Target != "feat-11" || !aj2.Push {
+		t.Fatalf("Stage 2 branch/target/push = %q/%q/%v, want feat-10/feat-11/true", aj2.Branch, aj2.Target, aj2.Push)
 	}
 	if !strings.Contains(aj2.Prompt, "STACK_FLIP_PLAN") {
 		t.Error("Stage 2 prompt missing Stage 1 architecture plan")
@@ -389,6 +430,7 @@ func TestPROverlapTwoStageFlippedStackOrder(t *testing.T) {
 	be.endRound(jobs2[1], "done", "", map[string]any{
 		"structured": flipped,
 		"pushed":     true,
+		"commit":     "merged10onto11",
 		"commits":    []string{"merged10onto11"},
 	})
 	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(10).ID)
@@ -398,10 +440,12 @@ func TestPROverlapTwoStageFlippedStackOrder(t *testing.T) {
 }
 
 // TestPROverlapConsolidateAndHumanSafety verifies:
-//  1. Consolidating two agent PRs copies linked issues and supersedes/closes
-//     close_pr ONLY after keep_pr's push succeeds.
-//  2. Consolidating a person-authored PR escalates to needs_person instead of
-//     auto-closing it.
+//  1. Consolidating two agent PRs runs Stage-1 assess -> Stage-2 push on keep_pr
+//     -> copies linked issues and supersedes/closes close_pr ONLY after clean push.
+//  2. Consolidating a person-authored PR escalates to needs_person in Stage 1
+//     without pushing or auto-closing it.
+//  3. Protected-file hold (`held_all: true, pushed: false` with non-empty `commits`)
+//     NEVER closes close_pr and escalates cleanly to needs_person!
 func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -443,30 +487,48 @@ func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 
 	jobs := overlapReconcileJobs(t, be)
 	if len(jobs) != 1 {
-		t.Fatalf("expected 1 reconcile job, got %d", len(jobs))
+		t.Fatalf("expected 1 Stage-1 reconcile job, got %d", len(jobs))
 	}
 
-	// Stage 1 checked out feat-21 (#21). Consolidate into #21 with pushed=true.
+	// Stage 1 recommends consolidating #20 into #21 -> dispatches Stage 2 on feat-21.
 	cons := PROverlapDecision{
-		Action:              PROverlapActionConsolidate,
-		KeepPRNumber:        21,
-		ClosePRNumber:       20,
-		GoalAlignment:       "Combining both into #21 eliminates duplicate routing logic.",
-		ArchitecturePlan:    "Keep unified handler in #21.",
-		Summary:             "Consolidated #20 into #21.",
-		ImplementedOnBranch: "feat-21",
-		ConflictsResolved:   true,
+		Action:           PROverlapActionConsolidate,
+		KeepPRNumber:     21,
+		ClosePRNumber:    20,
+		GoalAlignment:    "Combining both into #21 eliminates duplicate routing logic.",
+		ArchitecturePlan: "Keep unified handler in #21.",
+		Summary:          "Consolidate #20 into #21.",
 	}
 	be.endRound(jobs[0], "done", "", map[string]any{
 		"structured": cons,
+		"pushed":     false,
+	})
+	// PR #20 must NOT be superseded yet while Stage 2 hasn't pushed!
+	if be.pr(20).SupersededAt != nil {
+		t.Fatal("PR #20 superseded prematurely before Stage-2 push")
+	}
+	jobs2 := overlapReconcileJobs(t, be)
+	if len(jobs2) != 2 {
+		t.Fatalf("expected Stage-2 consolidation job, got %d jobs", len(jobs2))
+	}
+	aj2 := overlapJobInput(t, be, jobs2[1])
+	if aj2.Branch != "feat-21" || aj2.Target != "feat-20" || !aj2.Push {
+		t.Fatalf("Stage-2 consolidate job = Branch:%q Target:%q Push:%v, want feat-21/feat-20/true", aj2.Branch, aj2.Target, aj2.Push)
+	}
+
+	// Stage 2 finishes with clean push -> PR #20 superseded and iss20 transferred to #21!
+	cons.ImplementedOnBranch = "feat-21"
+	cons.ConflictsResolved = true
+	be.endRound(jobs2[1], "done", "", map[string]any{
+		"structured": cons,
 		"pushed":     true,
+		"commit":     "consolidated21",
 		"commits":    []string{"consolidated21"},
 	})
 
-	// PR #20 must now be superseded by #21, and iss20 must now be linked to #21!
 	pr20 := be.pr(20)
 	if pr20.SupersededAt == nil {
-		t.Fatalf("expected PR #20 to be superseded after consolidation, got SupersededAt=nil")
+		t.Fatalf("expected PR #20 to be superseded after Stage-2 consolidation push, got SupersededAt=nil")
 	}
 	links21, err := be.s.prLinks(be.ctx, SystemActor(), []any{be.pr(21).ID})
 	if err != nil {
@@ -483,7 +545,8 @@ func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 	}
 
 	// Case 2: Human-authored PR must NEVER be auto-closed during consolidation;
-	// instead it escalates cleanly to needs_person with a human request.
+	// Stage 1 catches agentSupersedeRule immediately and escalates to needs_person
+	// without dispatching Stage 2.
 	t.Run("human_pr_escalates_instead_of_closing", func(t *testing.T) {
 		be2 := newBabysitEnv(t)
 		be2.runnerOnline()
@@ -505,33 +568,33 @@ func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 		if err != nil || len(ovsHuman) != 1 {
 			t.Fatalf("expected 1 overlap for human+agent pair, got %+v err=%v", ovsHuman, err)
 		}
-		raw, _ := json.Marshal(AgentJob{CLI: assessorCLI, Model: assessorModel, Prompt: "reconcile", Repo: "https://github.com/me/app.git", Base: "agent-23", Branch: "agent-23", Push: true, Permission: AgentEditRun})
+		raw, _ := json.Marshal(AgentJob{CLI: assessorCLI, Model: assessorModel, Prompt: "assess", Repo: "https://github.com/me/app.git", Base: "agent-23", ReadOnly: true, Permission: AgentRead})
 		job, err := be2.s.EnqueueRunnerJob(be2.ctx, SystemActor(), RunnerJobInput{
 			Kind: JobAgent, OwnerID: be2.admin.User.ID, ProjectID: be2.p.ID, Input: raw, Source: prReconcileSource, SourceID: ovsHuman[0].ID,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := be2.s.db.W.ExecContext(be2.ctx, `UPDATE pr_overlaps SET status = 'running', runner_job_id = ?, target_pr_id = ? WHERE id = ?`,
+		if _, err := be2.s.db.W.ExecContext(be2.ctx, `UPDATE pr_overlaps SET status = 'running', stage = 'assess', runner_job_id = ?, target_pr_id = ? WHERE id = ?`,
 			job.ID, be2.pr(23).ID, ovsHuman[0].ID); err != nil {
 			t.Fatal(err)
 		}
 		be2.endRound(job.ID, "done", "", map[string]any{
 			"structured": PROverlapDecision{
-				Action:              PROverlapActionConsolidate,
-				KeepPRNumber:        23,
-				ClosePRNumber:       22,
-				GoalAlignment:       "Combined into #23.",
-				ArchitecturePlan:    "Keep #23.",
-				Summary:             "Consolidate human #22 into #23.",
-				ImplementedOnBranch: "agent-23",
-				ConflictsResolved:   true,
+				Action:           PROverlapActionConsolidate,
+				KeepPRNumber:     23,
+				ClosePRNumber:    22,
+				GoalAlignment:    "Combined into #23.",
+				ArchitecturePlan: "Keep #23.",
+				Summary:          "Consolidate human #22 into #23.",
 			},
-			"pushed":  true,
-			"commits": []string{"combined23"},
+			"pushed": false,
 		})
 		if be2.pr(22).SupersededAt != nil {
 			t.Fatal("human-authored PR #22 was auto-superseded/closed; expected escalation to needs_person")
+		}
+		if len(overlapReconcileJobs(t, be2)) != 1 {
+			t.Fatalf("expected no Stage-2 job for human PR consolidation escalation, got %d jobs", len(overlapReconcileJobs(t, be2)))
 		}
 		ovFinalHuman, err := be2.s.GetPROverlap(be2.ctx, be2.admin, ovsHuman[0].ID)
 		if err != nil {
@@ -539,6 +602,68 @@ func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 		}
 		if ovFinalHuman.Status != PROverlapStatusNeedsPerson || ovFinalHuman.RequestID == 0 {
 			t.Fatalf("expected needs_person + RequestID for human PR consolidation, got %+v", ovFinalHuman)
+		}
+		// needs_person overlap must also hold auto-merge on #23 until resolved/dismissed!
+		rdEsc, err := be2.s.readinessFor(be2.ctx, be2.pr(23), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(rdEsc.Reasons, "; "), "needs a person's decision") {
+			t.Errorf("expected readinessFor to hold #23 on needs_person overlap, got %v", rdEsc.Reasons)
+		}
+	})
+
+	// Case 3: holdProtected returns pushed=false with non-empty commits + held_all=true.
+	// Consolidation MUST NOT treat len(commits)>0 as pushed and MUST NOT close closePR!
+	t.Run("hold_protected_never_closes_pr", func(t *testing.T) {
+		be3 := newBabysitEnv(t)
+		be3.runnerOnline()
+		be3.sharedLogins()
+		setOverlapDiff(be3, "24aaa", diff)
+		setOverlapDiff(be3, "25bbb", diff)
+		be3.pullHook("opened", ForgePR{
+			Number: 24, Title: "Agent PR 24", Author: "claude",
+			Body:    "PR 24\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-24", HeadRepo: "me/app", HeadSHA: "24aaa", State: "open",
+		})
+		be3.s.Wait()
+		be3.pullHook("opened", ForgePR{
+			Number: 25, Title: "Agent PR 25", Author: "claude",
+			Body:    "PR 25\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-25", HeadRepo: "me/app", HeadSHA: "25bbb", State: "open",
+		})
+		be3.s.Wait()
+		jobs3 := overlapReconcileJobs(t, be3)
+		if len(jobs3) != 1 {
+			t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs3))
+		}
+		dec := PROverlapDecision{
+			Action:           PROverlapActionConsolidate,
+			KeepPRNumber:     25,
+			ClosePRNumber:    24,
+			GoalAlignment:    "Merge into #25.",
+			ArchitecturePlan: "Keep #25.",
+			Summary:          "Consolidate #24 into #25.",
+		}
+		be3.endRound(jobs3[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+		jobs3After := overlapReconcileJobs(t, be3)
+		if len(jobs3After) != 2 {
+			t.Fatalf("expected Stage-2 job, got %d", len(jobs3After))
+		}
+		// Simulate runner deliver() + holdProtected: commits is populated, pushed is FALSE, held_all is TRUE!
+		be3.endRound(jobs3After[1], "done", "", map[string]any{
+			"structured": dec,
+			"pushed":     false,
+			"commits":    []string{"local-unpushed-sha"},
+			"held_all":   true,
+			"held_patch": "diff --git a/.github/workflows/ci.yml ...",
+		})
+		if be3.pr(24).SupersededAt != nil {
+			t.Fatal("CRITICAL REGRESSION: PR #24 was superseded even though holdProtected prevented pushing keep_pr!")
+		}
+		ovs3, err := be3.s.ListPROverlaps(be3.ctx, be3.admin, be3.pr(24).ID)
+		if err != nil || len(ovs3) != 1 || ovs3[0].Status != PROverlapStatusNeedsPerson {
+			t.Fatalf("expected needs_person on held_all consolidation, got %+v err=%v", ovs3, err)
 		}
 	})
 }
@@ -678,5 +803,425 @@ func TestPROverlapQuotaAwareFallbackToNonClaudeCLI(t *testing.T) {
 	aj := overlapJobInput(t, be, jobs[0])
 	if aj.CLI != "codex" {
 		t.Fatalf("reconcile CLI = %q, want codex (avoiding Claude)", aj.CLI)
+	}
+}
+
+// TestPROverlapPromptVisibilityWP2352 verifies that reconciliation passes an
+// agent-marked actor to humanPromptFor (WP-2352) so another user's private
+// session_human_prompts never leak into an agent prompt, while the runner
+// owner's own prompt IS injected.
+func TestPROverlapPromptVisibilityWP2352(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+
+	// Create a second non-admin user (alice) in the project.
+	alice, err := be.s.CreateUser(be.ctx, be.admin, CreateUserInput{Username: "alice", Email: "alice@example.com", Password: "correct-horse-battery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, alice.Email, "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	issOwner, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Type: "task", Title: "Owner task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issAlice, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Type: "task", Title: "Alice task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner's own human prompt -> allowed for owner's agent.
+	hpOwner, err := be.s.db.W.ExecContext(be.ctx,
+		`INSERT INTO session_human_prompts(user_id, harness, body, body_sha256, original_len, origin, created_at)
+		 VALUES (?, 'claude', 'OWNER_OWN_PROMPT_VISIBLE', 'sha-owner', 24, 'interactive', ?)`,
+		be.admin.User.ID, be.s.nowMS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpOwnerID, _ := hpOwner.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET human_prompt_id = ? WHERE id = ?`, hpOwnerID, issOwner.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice's private human prompt -> MUST NOT be injected into owner's agent prompt!
+	hpAlice, err := be.s.db.W.ExecContext(be.ctx,
+		`INSERT INTO session_human_prompts(user_id, harness, body, body_sha256, original_len, origin, created_at)
+		 VALUES (?, 'claude', 'ALICE_SECRET_PRIVATE_PROMPT', 'sha-alice', 27, 'interactive', ?)`,
+		alice.ID, be.s.nowMS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpAliceID, _ := hpAlice.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET human_prompt_id = ? WHERE id = ?`, hpAliceID, issAlice.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	diff := `diff --git a/internal/core/privacy.go b/internal/core/privacy.go
+--- a/internal/core/privacy.go
++++ b/internal/core/privacy.go
+@@ -1,3 +1,4 @@ package core
++var secret = 1
+`
+	setOverlapDiff(be, "60aaa", diff)
+	setOverlapDiff(be, "61bbb", diff)
+	be.pullHook("opened", ForgePR{
+		Number: 60, Title: "PR 60", Author: "claude",
+		Body:    "PR 60\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-60", HeadRepo: "me/app", HeadSHA: "60aaa", State: "open",
+	})
+	be.s.Wait()
+	linkPRToIssue(t, be, issOwner.ID, be.pr(60))
+
+	be.pullHook("opened", ForgePR{
+		Number: 61, Title: "PR 61", Author: "claude",
+		Body:    "PR 61\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-61", HeadRepo: "me/app", HeadSHA: "61bbb", State: "open",
+	})
+	be.s.Wait()
+	linkPRToIssue(t, be, issAlice.ID, be.pr(61))
+
+	ovs, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(61).ID)
+	be.s.Wait()
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected 1 queued overlap, got %+v err=%v", ovs, err)
+	}
+	aj := overlapJobInput(t, be, ovs[0].RunnerJobID)
+	if !strings.Contains(aj.Prompt, "OWNER_OWN_PROMPT_VISIBLE") {
+		t.Error("expected runner owner's own human prompt to be injected")
+	}
+	if strings.Contains(aj.Prompt, "ALICE_SECRET_PRIVATE_PROMPT") {
+		t.Fatal("WP-2352 VIOLATION: another user's private session_human_prompt leaked into agent reconciliation prompt!")
+	}
+}
+
+// TestPROverlapLiveSessionDeferralAndClaimGuard verifies that:
+//  1. liveSessionOnPRQ works when b == nil and defers overlap dispatch while an
+//     interactive session is actively working on either PR's branch.
+//  2. reconcileJobLiveSessionQ prevents claiming a queued Stage-2 push job while
+//     a live interactive session is active on the target PR's branch.
+func TestPROverlapLiveSessionDeferralAndClaimGuard(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+	if err != nil || len(runners) == 0 {
+		t.Fatalf("ownerRunners: %v len=%d", err, len(runners))
+	}
+	r := runners[0]
+
+	diff := `diff --git a/internal/core/live.go b/internal/core/live.go
+--- a/internal/core/live.go
++++ b/internal/core/live.go
+@@ -1,3 +1,4 @@ package core
++var live = true
+`
+	setOverlapDiff(be, "70aaa", diff)
+	setOverlapDiff(be, "71bbb", diff)
+
+	be.pullHook("opened", ForgePR{
+		Number: 70, Title: "PR 70", Author: "claude",
+		Body:    "PR 70\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-70", HeadRepo: "me/app", HeadSHA: "70aaa", State: "open",
+	})
+	be.s.Wait()
+
+	// Start a live interactive session working on branch feat-70!
+	now := be.s.nowMS()
+	sessRes, err := be.s.db.W.ExecContext(be.ctx,
+		`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, repo, branch, project_id, state, started_at, last_seen_at)
+		 VALUES (?, 'devbox', 'sess-live-70', 'claude', 'claude', 'me/app', 'feat-70', ?, 'working', ?, ?)`,
+		be.admin.User.ID, be.p.ID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID, _ := sessRes.LastInsertId()
+
+	be.pullHook("opened", ForgePR{
+		Number: 71, Title: "PR 71", Author: "claude",
+		Body:    "PR 71\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-71", HeadRepo: "me/app", HeadSHA: "71bbb", State: "open",
+	})
+	be.s.Wait()
+
+	// Overlap must be detected, NOT queued, and deferred to the live session!
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(70).ID)
+	if err != nil || len(ovs) != 1 {
+		t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
+	}
+	if ovs[0].RunnerJobID != 0 {
+		t.Fatalf("expected overlap dispatch to defer to live session, but queued job %d", ovs[0].RunnerJobID)
+	}
+	if !strings.Contains(ovs[0].OutcomeNote, "live session") {
+		t.Errorf("expected live-session deferral note, got %q", ovs[0].OutcomeNote)
+	}
+
+	// Now enqueue a Stage-2 push job directly while the live session is active on
+	// feat-70 and verify ClaimRunnerJob refuses to hand it out until session ends!
+	rawPush, _ := json.Marshal(AgentJob{
+		CLI: assessorCLI, Model: assessorModel, Prompt: "apply", Repo: "https://github.com/me/app.git",
+		Base: "feat-70", Branch: "feat-70", Target: "feat-71", Push: true, Permission: AgentEditRun,
+	})
+	j, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+		Input: rawPush, Source: prReconcileSource, SourceID: ovs[0].ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = 'applying', stage = 'apply', target_pr_id = ?, runner_job_id = ? WHERE id = ?`,
+		be.pr(70).ID, j.ID, ovs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed != nil {
+		t.Fatalf("expected claimRunnerJob to defer Stage-2 push job while live session is active, but claimed job %d", claimed.ID)
+	}
+
+	// End the live session -> claimRunnerJob can now claim the Stage-2 job!
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET state = 'ended', ended_at = ? WHERE id = ?`, now, sessID); err != nil {
+		t.Fatal(err)
+	}
+	claimed2, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed2 == nil || claimed2.ID != j.ID {
+		t.Fatalf("expected claimRunnerJob to claim job %d after live session ended, got %+v", j.ID, claimed2)
+	}
+}
+
+// TestPROverlapRebaseNoLoopAndRelationRetrigger verifies:
+//  1. ActionRebase records the new pushed SHA on pr_overlaps so the resulting
+//     push webhook does NOT re-trigger an infinite reconciliation loop.
+//  2. Adding an explicit follows relation via AddRelation (EvIssueUpdated/relation)
+//     re-triggers overlap reconciliation even on a previously keep_separate pair.
+func TestPROverlapRebaseNoLoopAndRelationRetrigger(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+
+	diff := `diff --git a/internal/core/loop.go b/internal/core/loop.go
+--- a/internal/core/loop.go
++++ b/internal/core/loop.go
+@@ -1,3 +1,4 @@ package core
++var loop = 1
+`
+	setOverlapDiff(be, "80aaa", diff)
+	setOverlapDiff(be, "81bbb", diff)
+	setOverlapDiff(be, "81rebased", diff)
+
+	be.pullHook("opened", ForgePR{
+		Number: 80, Title: "PR 80", Author: "claude",
+		Body:    "PR 80\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-80", HeadRepo: "me/app", HeadSHA: "80aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 81, Title: "PR 81", Author: "claude",
+		Body:    "PR 81\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-81", HeadRepo: "me/app", HeadSHA: "81bbb", State: "open",
+	})
+	be.s.Wait()
+
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+	dec := PROverlapDecision{
+		Action:           PROverlapActionRebase,
+		ParentPRNumber:   80,
+		ChildPRNumber:    81,
+		GoalAlignment:    "Keep independent base but reconcile loop.go on #81.",
+		ArchitecturePlan: "Update #81 to share helper pattern.",
+		Summary:          "Rebase/reconcile #81 with #80.",
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+	jobs2 := overlapReconcileJobs(t, be)
+	if len(jobs2) != 2 {
+		t.Fatalf("expected Stage-2 rebase job, got %d jobs", len(jobs2))
+	}
+	dec.ImplementedOnBranch = "feat-81"
+	dec.ConflictsResolved = true
+	be.endRound(jobs2[1], "done", "", map[string]any{
+		"structured": dec,
+		"pushed":     true,
+		"commit":     "81rebased",
+		"commits":    []string{"81rebased"},
+	})
+
+	// Push webhook arrives for the commit we just pushed ("81rebased") -> MUST NOT re-trigger!
+	be.pullHook("synchronize", ForgePR{
+		Number: 81, Title: "PR 81", Author: "claude",
+		Body:    "PR 81\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-81", HeadRepo: "me/app", HeadSHA: "81rebased", State: "open",
+	})
+	be.s.Wait()
+	if got := len(overlapReconcileJobs(t, be)); got != 2 {
+		t.Fatalf("INFINITE LOOP REGRESSION: push webhook for reconciled SHA re-triggered job (%d -> %d)", 2, got)
+	}
+
+	// Subtest: adding an explicit follows relation via AddRelation re-triggers a
+	// previously keep_separate (StatusResolved) pair on unchanged heads!
+	t.Run("add_relation_retriggers_resolved_overlap", func(t *testing.T) {
+		be2 := newBabysitEnv(t)
+		be2.runnerOnline()
+		iss82, err := be2.s.CreateIssue(be2.ctx, be2.admin, IssueInput{Project: be2.p.Key, Type: "task", Title: "Task 82"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		iss83, err := be2.s.CreateIssue(be2.ctx, be2.admin, IssueInput{Project: be2.p.Key, Type: "task", Title: "Task 83"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		setOverlapDiff(be2, "82aaa", diff)
+		setOverlapDiff(be2, "83bbb", diff)
+		be2.pullHook("opened", ForgePR{
+			Number: 82, Title: "PR 82", Author: "claude",
+			Body:    "PR 82\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-82", HeadRepo: "me/app", HeadSHA: "82aaa", State: "open",
+		})
+		be2.s.Wait()
+		linkPRToIssue(t, be2, iss82.ID, be2.pr(82))
+		be2.pullHook("opened", ForgePR{
+			Number: 83, Title: "PR 83", Author: "claude",
+			Body:    "PR 83\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-83", HeadRepo: "me/app", HeadSHA: "83bbb", State: "open",
+		})
+		be2.s.Wait()
+		linkPRToIssue(t, be2, iss83.ID, be2.pr(83))
+
+		j1 := overlapReconcileJobs(t, be2)
+		if len(j1) != 1 {
+			t.Fatalf("expected 1 initial job, got %d", len(j1))
+		}
+		be2.endRound(j1[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action:           PROverlapActionKeepSeparate,
+				GoalAlignment:    "Independent for now.",
+				ArchitecturePlan: "No relation declared.",
+				Summary:          "Keep separate.",
+			},
+			"pushed": false,
+		})
+		ovsBefore, err := be2.s.ListPROverlaps(be2.ctx, be2.admin, be2.pr(82).ID)
+		if err != nil || len(ovsBefore) != 1 || ovsBefore[0].Status != PROverlapStatusResolved {
+			t.Fatalf("expected StatusResolved after keep_separate, got %+v err=%v", ovsBefore, err)
+		}
+
+		// Now declare iss83 follows iss82 via AddRelation -> EvIssueUpdated/relation
+		// must wake overlap detection and re-queue reconciliation!
+		if err := be2.s.AddRelation(be2.ctx, be2.admin, iss83.Key, "follows", iss82.Key); err != nil {
+			t.Fatal(err)
+		}
+		be2.s.Wait()
+		j2 := overlapReconcileJobs(t, be2)
+		if len(j2) != 2 {
+			t.Fatalf("expected AddRelation (EvIssueUpdated) to re-trigger reconciliation on resolved pair, got %d jobs", len(j2))
+		}
+	})
+}
+
+// TestPROverlapStaleCancelRecoveryAndStageApplyRetries verifies:
+//  1. A stale cancelled job (runner_job_id != jobID) cannot clobber its replacement.
+//  2. CheckPROverlaps recovers a finished runner_job whose finish event was missed
+//     and retries a deferred StageApply row even when attempts == 3.
+func TestPROverlapStaleCancelRecoveryAndStageApplyRetries(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+
+	diff := `diff --git a/internal/core/recov.go b/internal/core/recov.go
+--- a/internal/core/recov.go
++++ b/internal/core/recov.go
+@@ -1,3 +1,4 @@ package core
++var r = 1
+`
+	setOverlapDiff(be, "90aaa", diff)
+	setOverlapDiff(be, "91bbb", diff)
+	be.pullHook("opened", ForgePR{
+		Number: 90, Title: "PR 90", Author: "claude",
+		Body:    "PR 90\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-90", HeadRepo: "me/app", HeadSHA: "90aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 91, Title: "PR 91", Author: "claude",
+		Body:    "PR 91\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-91", HeadRepo: "me/app", HeadSHA: "91bbb", State: "open",
+	})
+	be.s.Wait()
+
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(90).ID)
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected 1 queued overlap, got %+v err=%v", ovs, err)
+	}
+	oldJobID := ovs[0].RunnerJobID
+
+	// Force a replacement job on the overlap record, then invoke handleReconcileJobFinished
+	// for oldJobID as if its cancellation arrived late -> must NOT clobber the active replacement!
+	rawNew, _ := json.Marshal(AgentJob{CLI: assessorCLI, Model: assessorModel, Prompt: "new", Repo: "https://github.com/me/app.git", Base: "feat-91", ReadOnly: true, Permission: AgentRead})
+	newJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: rawNew, Source: prReconcileSource, SourceID: ovs[0].ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET runner_job_id = ?, status = 'queued' WHERE id = ?`, newJob.ID, ovs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'cancelled' WHERE id = ?`, oldJobID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.handleReconcileJobFinished(be.ctx, oldJobID)
+	ovAfterStale, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovAfterStale.Status != PROverlapStatusQueued || ovAfterStale.RunnerJobID != newJob.ID {
+		t.Fatalf("stale cancelled job clobbered replacement: got status=%q job=%d, want queued/%d", ovAfterStale.Status, ovAfterStale.RunnerJobID, newJob.ID)
+	}
+
+	// Simulate missed finish event on newJob (runner_jobs marked done in DB without event)
+	// -> CheckPROverlaps recovery pass must process it and advance to Stage 2!
+	decJSON, _ := json.Marshal(map[string]any{
+		"structured": PROverlapDecision{
+			Action:           PROverlapActionStack,
+			ParentPRNumber:   90,
+			ChildPRNumber:    91,
+			GoalAlignment:    "Stack #91 on #90.",
+			ArchitecturePlan: "Integrate #90 into #91.",
+			Summary:          "Stack #91 onto #90.",
+		},
+		"pushed": false,
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ? WHERE id = ?`, string(decJSON), newJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	ovRecovered, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovRecovered.Stage != proverlap.StageApply || ovRecovered.Status != PROverlapStatusApplying {
+		t.Fatalf("expected CheckPROverlaps to recover missed finish event into StageApply, got status=%q stage=%q", ovRecovered.Status, ovRecovered.Stage)
+	}
+
+	// Simulate a deferred StageApply retry at attempts == 3 (would have deadlocked under
+	// flat cap 3; must retry cleanly under stage-aware cap 5)!
+	past := be.s.now().Add(-time.Minute).UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = 'applying', stage = 'apply', runner_job_id = NULL, attempts = 3, next_retry_at = ? WHERE id = ?`, past, ovs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	ovRetried, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovRetried.RunnerJobID == 0 || ovRetried.Attempts != 4 {
+		t.Fatalf("expected CheckPROverlaps to dispatch StageApply retry at attempts=3 -> 4, got job=%d attempts=%d", ovRetried.RunnerJobID, ovRetried.Attempts)
 	}
 }

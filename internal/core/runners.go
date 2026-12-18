@@ -1170,6 +1170,11 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 					continue
 				}
 			}
+			if c.source == prReconcileSource {
+				if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+					continue
+				}
+			}
 			ids = append(ids, c.id)
 			if len(ids) == 10 {
 				break
@@ -1351,6 +1356,11 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 						txNudgePRs = append(txNudgePRs, prID)
 					}
 					s.log.InfoContext(ctx, "deferring queued babysit round while live session is active on PR", "job", id, "pr", prID)
+					continue
+				}
+				if prID, deferring := s.reconcileJobLiveSessionQ(ctx, t, id); deferring {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring queued PR overlap reconciliation push while live session is active on PR", "job", id, "pr", prID)
 					continue
 				}
 				var c RunnerClaim
