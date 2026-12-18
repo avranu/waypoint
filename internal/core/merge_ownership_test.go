@@ -866,4 +866,41 @@ func TestMergeOwnership(t *testing.T) {
 			t.Fatalf("issueRunHeldElsewhere on dropped table = (%v, %v), want (false, non-nil error)", held, err)
 		}
 	})
+
+	t.Run("github copilot shared harness identity cannot bypass session ownership", func(t *testing.T) {
+		se := newShipEnv(t, "github")
+		se.noWaits()
+		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+
+		pr := openReadyPR(t, se, 38, "aaaa11110038", "github/copilot")
+		s1 := insertSession(t, se, "sess-copilot-1", "github/copilot")
+		s2 := insertSession(t, se, "sess-copilot-2", "github/copilot")
+
+		// Bare github/copilot actor (another session with no model recorded, or sessionless) must not merge a PR authored by github/copilot.
+		otherSession := &Actor{User: se.admin.User, Agent: "github/copilot", Session: s2}
+		if canMerge(t, se, otherSession, pr.ID) {
+			t.Fatalf("unrelated github/copilot session should not have CanMerge=true on github/copilot PR")
+		}
+		if _, err := se.s.MergePR(se.ctx, otherSession, pr.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("unrelated github/copilot session MergePR err = %v, want ErrForbidden", err)
+		}
+		noSession := &Actor{User: se.admin.User, Agent: "github/copilot"}
+		if canMerge(t, se, noSession, pr.ID) {
+			t.Fatalf("sessionless github/copilot actor should not have CanMerge=true on github/copilot PR")
+		}
+		if _, err := se.s.MergePR(se.ctx, noSession, pr.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("sessionless github/copilot MergePR err = %v, want ErrForbidden", err)
+		}
+
+		// Session that holds pr_claims owns the PR and may merge it.
+		claimPRForSession(t, se, pr.ID, s1)
+		ownerSession := &Actor{User: se.admin.User, Agent: "github/copilot", Session: s1}
+		if !canMerge(t, se, ownerSession, pr.ID) {
+			t.Fatalf("github/copilot session holding pr_claims should have CanMerge=true")
+		}
+		res, err := se.s.MergePR(se.ctx, ownerSession, pr.ID, MergeInput{})
+		if err != nil || !res.Merged {
+			t.Fatalf("github/copilot owner session MergePR = %+v, %v; want merged", res, err)
+		}
+	})
 }

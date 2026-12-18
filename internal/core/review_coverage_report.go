@@ -1010,9 +1010,23 @@ func (s *Service) resolvePRStakesTier(ctx context.Context, allowedPIDs, linkedIs
 		args = append(args, kernel.Int64Args(linkedIssues)...)
 		args = append(args, issueWin.start, issueWin.end, repo, repo, headRef, headRef)
 	}
-	if repo != "" && headRef != "" && !branchWin.empty() {
-		conds = append(conds, "(lower(t.repo) = lower(?) AND t.head = ? AND t.created_at >= ? AND t.created_at <= ?)")
-		args = append(args, repo, headRef, branchWin.start, branchWin.end)
+	if headRef != "" && !branchWin.empty() {
+		switch {
+		case repo != "" && len(linkedIssues) > 0:
+			conds = append(conds, `((lower(t.repo) = lower(?) OR (t.repo = '' AND t.issue_id IN (`+kernel.Placeholders(len(linkedIssues))+`)))
+				AND t.head = ? AND t.created_at >= ? AND t.created_at <= ?)`)
+			args = append(args, repo)
+			args = append(args, kernel.Int64Args(linkedIssues)...)
+			args = append(args, headRef, branchWin.start, branchWin.end)
+		case repo != "":
+			conds = append(conds, "(lower(t.repo) = lower(?) AND t.head = ? AND t.created_at >= ? AND t.created_at <= ?)")
+			args = append(args, repo, headRef, branchWin.start, branchWin.end)
+		case len(linkedIssues) > 0:
+			conds = append(conds, `(t.issue_id IN (`+kernel.Placeholders(len(linkedIssues))+`)
+				AND t.head = ? AND t.created_at >= ? AND t.created_at <= ?)`)
+			args = append(args, kernel.Int64Args(linkedIssues)...)
+			args = append(args, headRef, branchWin.start, branchWin.end)
+		}
 	}
 	if len(conds) > 0 {
 		// #nosec G202 -- only placeholder counts and constant SQL

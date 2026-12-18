@@ -827,5 +827,35 @@ func TestReviewCoverageReportEdgeCases(t *testing.T) {
 		if got37.StakesTier != StakesUnknown || got37.Status != covStatusUnreviewed {
 			t.Errorf("PR #37 = (%q, %q), want (%q, %q) (nested PR #37 must not claim ambiguous overlap round)", got37.StakesTier, got37.Status, StakesUnknown, covStatusUnreviewed)
 		}
+
+		// Case E: Overlapping sibling PRs #38 and #39 on distinct branches share an issue
+		// so PR #39's issueWin is empty, while its branchWin is exclusive; a triage row
+		// bound to #39's branch with repo='' and issue_id=issBranchTriage must still resolve #39's stakes.
+		issBranchTriage, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Overlapping distinct-branch triage"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		insertMergedPR(t, se, 38, "feat-branch-38", "sha_branch_38", now-6*hourMS, now-1*hourMS)
+		insertMergedPR(t, se, 39, "feat-branch-39", "sha_branch_39", now-4*hourMS, now-2*hourMS)
+		linkPR(issBranchTriage.ID, 38, "merged", now-6*hourMS)
+		linkPR(issBranchTriage.ID, 39, "merged", now-4*hourMS)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_triage(
+				round_id, issue_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
+			VALUES (NULL, ?, ?, '', 'feat-branch-39', 'main', 'triage-v1', 0, 'review', 'branch39 triage', 'v1', ?, ?)`,
+			issBranchTriage.ID, se.p.ID, string(elevFeatures), now-3*hourMS); err != nil {
+			t.Fatalf("insert branch-39 triage: %v", err)
+		}
+		rep2, err := se.s.GetReviewCoverageReport(se.ctx, se.admin, se.p.Key, 30, true)
+		if err != nil {
+			t.Fatalf("GetReviewCoverageReport (Case E): %v", err)
+		}
+		got38 := findPR(t, rep2, 38)
+		if got38.StakesTier != StakesUnknown {
+			t.Errorf("PR #38 stakes = %q, want %q (must not inherit PR #39's branch triage)", got38.StakesTier, StakesUnknown)
+		}
+		got39 := findPR(t, rep2, 39)
+		if got39.StakesTier != StakesElevated {
+			t.Errorf("PR #39 stakes = %q, want %q (branch-matched triage with empty repo must resolve via branchWin)", got39.StakesTier, StakesElevated)
+		}
 	})
 }

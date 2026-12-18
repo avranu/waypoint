@@ -159,7 +159,8 @@ func isSharedHarnessAgent(agent string) bool {
 		"google/geminicli", "geminicli",
 		"opencode",
 		"openai/codex", "codex",
-		"cursor", "cursor/cursoragent", "cursoragent":
+		"cursor", "cursor/cursoragent", "cursoragent",
+		"github/copilot", "copilot":
 		return true
 	default:
 		return false
