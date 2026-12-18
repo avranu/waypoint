@@ -626,106 +626,134 @@ const maxDesignBody = 200_000
 // CreateDesign adds a note: approved when a person writes it, proposed
 // when an agent does.
 func (s *Service) CreateDesign(ctx context.Context, actor *Actor, in DesignInput) (*DesignNote, error) {
-	title, err := checkDesignTitle(deref(in.Title))
-	if err != nil {
-		return nil, err
-	}
-	kind, err := checkDesignKind(deref(in.Kind))
-	if err != nil {
-		return nil, err
-	}
-	status, err := checkDesignStatus(deref(in.Status))
-	if err != nil {
-		return nil, err
-	}
-	body := strings.TrimSpace(deref(in.Body))
-	if len(body) > maxDesignBody {
-		return nil, invalid("the note is too long")
-	}
-	want, err := explicitDesignCode(in.Code)
-	if err != nil {
-		return nil, err
-	}
-	if want > 0 {
-		kind = "decision"
-	}
 	var id int64
 	var scope *int64
+	var title string
 	var req *designRequest
-	goalProposal := kind == "goal" && !actor.ActsAsPerson()
-	err = s.write(ctx, actor, func(t *tx) error {
-		if f := strings.TrimSpace(in.For); f != "" {
-			if req, err = s.requestFor(ctx, t, actor, f); err != nil {
-				return err
-			}
-		}
-		var parentID *int64
-		if in.Parent.Set && in.Parent.Value != nil && *in.Parent.Value != 0 {
-			parent, _, err := s.designFor(ctx, t, actor, *in.Parent.Value, RoleEditor)
-			if err != nil {
-				return err
-			}
-			parentID, scope = &parent.ID, parent.ProjectID
-		} else if scope, err = s.scopeFor(ctx, t, actor, deref(in.Project)); err != nil {
-			return err
-		}
-		now := s.nowMS()
-		var approvedBy, approvedAt any
-		state := RevApplied
-		var reqIssue, reqBy any
-		agent := actor.CreditAgent()
-		switch {
-		case goalProposal:
-		case !actor.WritesAsAgent():
-			approvedBy, approvedAt, state = nullUser(actor.ID()), now, RevApproved
-		case req.accepts():
-			approvedAt, reqIssue, reqBy = now, req.issue, req.by
-		}
-		var humanPrompt sql.NullInt64
-		if agent != "" {
-			if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
-				return err
-			}
-		}
-		res, err := t.ExecContext(ctx, `INSERT INTO design_notes(project_id, parent_id, kind, title, body, status, approved_by, approved_at,
-			created_by, created_agent, created_at, updated_by, updated_agent, updated_at, requested_issue_id, requested_by, parent_by, parent_at, human_prompt_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			nullInt(scope), nullInt(parentID), kind, title, body, status, approvedBy, approvedAt,
-			nullUser(actor.ID()), agent, now, nullUser(actor.ID()), agent, now, reqIssue, reqBy, parentBy(actor, parentID), parentAt(parentID, now), humanPrompt)
-		if err != nil {
-			return err
-		}
-		if id, err = res.LastInsertId(); err != nil {
-			return err
-		}
-		if err := s.codeDesign(ctx, t, id, want); err != nil {
-			return err
-		}
-		if err := t.QueryRowContext(ctx, `SELECT title FROM design_notes WHERE id = ?`, id).Scan(&title); err != nil {
-			return err
-		}
-		if err := s.addRevision(ctx, t, id, "edit", title, body, nil, state); err != nil {
-			return err
-		}
-		if !goalProposal && actor.WritesAsAgent() && req.accepts() {
-			if err := s.stampRequested(ctx, t, id, req); err != nil {
-				return err
-			}
-		}
-		if err := s.afterDesignChange(ctx, t, id); err != nil {
-			return err
-		}
-		if err := s.relinkMentions(ctx, t, title); err != nil {
-			return err
-		}
-		links := in.Links
-		if req != nil {
-			links = append(slices.Clone(links), req.key)
-		}
-		return s.addLinks(ctx, t, actor, LinkEnd{Type: KDesign, ID: id}, links)
+	var goalProposal bool
+	err := s.write(ctx, actor, func(t *tx) error {
+		var err error
+		id, scope, title, req, goalProposal, err = s.createDesignTx(ctx, t, actor, in)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.publishDesignCreated(ctx, actor, id, scope, title, req, goalProposal)
+	n, err := s.GetDesign(ctx, actor, id)
+	switch {
+	case err != nil:
+	case goalProposal:
+		n.Notice = "Saved as a suggested goal: a goal is what people want, so it counts only once a person approves it, even when written for a person's task."
+	case !goalProposal && actor.WritesAsAgent() && req.accepts():
+		n.Notice = "Saved for " + req.key + ", which " + req.byName + " filed: it counts as carrying out that request, and the link to " + req.key + " shows why. Nobody approved it, so don't report it as approved or accepted. Your later edits to it apply directly."
+	case actor.WritesAsAgent() && req != nil:
+		n.Notice = "Saved as a proposal: " + req.key + " wasn't filed by a person, so a person has to approve this note before it counts as intended."
+	case actor.WritesAsAgent():
+		n.Notice = "Saved as a proposal: a person has to approve this note before it counts as intended. (If you wrote it for a task a person filed, say so with --for TASK and it counts on their request.)"
+	}
+	return n, err
+}
+
+func (s *Service) createDesignTx(ctx context.Context, t *tx, actor *Actor, in DesignInput) (id int64, scope *int64, title string, req *designRequest, goalProposal bool, err error) {
+	title, err = checkDesignTitle(deref(in.Title))
+	if err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	kind, err := checkDesignKind(deref(in.Kind))
+	if err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	status, err := checkDesignStatus(deref(in.Status))
+	if err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	body := strings.TrimSpace(deref(in.Body))
+	if len(body) > maxDesignBody {
+		return 0, nil, "", nil, false, invalid("the note is too long")
+	}
+	want, err := explicitDesignCode(in.Code)
+	if err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	if want > 0 {
+		kind = "decision"
+	}
+	goalProposal = kind == "goal" && !actor.ActsAsPerson()
+	if f := strings.TrimSpace(in.For); f != "" {
+		if req, err = s.requestFor(ctx, t, actor, f); err != nil {
+			return 0, nil, "", nil, false, err
+		}
+	}
+	var parentID *int64
+	if in.Parent.Set && in.Parent.Value != nil && *in.Parent.Value != 0 {
+		parent, _, err := s.designFor(ctx, t, actor, *in.Parent.Value, RoleEditor)
+		if err != nil {
+			return 0, nil, "", nil, false, err
+		}
+		parentID, scope = &parent.ID, parent.ProjectID
+	} else if scope, err = s.scopeFor(ctx, t, actor, deref(in.Project)); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	now := s.nowMS()
+	var approvedBy, approvedAt any
+	state := RevApplied
+	var reqIssue, reqBy any
+	agent := actor.CreditAgent()
+	switch {
+	case goalProposal:
+	case !actor.WritesAsAgent():
+		approvedBy, approvedAt, state = nullUser(actor.ID()), now, RevApproved
+	case req.accepts():
+		approvedAt, reqIssue, reqBy = now, req.issue, req.by
+	}
+	var humanPrompt sql.NullInt64
+	if agent != "" {
+		if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
+			return 0, nil, "", nil, false, err
+		}
+	}
+	res, err := t.ExecContext(ctx, `INSERT INTO design_notes(project_id, parent_id, kind, title, body, status, approved_by, approved_at,
+		created_by, created_agent, created_at, updated_by, updated_agent, updated_at, requested_issue_id, requested_by, parent_by, parent_at, human_prompt_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		nullInt(scope), nullInt(parentID), kind, title, body, status, approvedBy, approvedAt,
+		nullUser(actor.ID()), agent, now, nullUser(actor.ID()), agent, now, reqIssue, reqBy, parentBy(actor, parentID), parentAt(parentID, now), humanPrompt)
+	if err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	if id, err = res.LastInsertId(); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	if err := s.codeDesign(ctx, t, id, want); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	if err := t.QueryRowContext(ctx, `SELECT title FROM design_notes WHERE id = ?`, id).Scan(&title); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	if err := s.addRevision(ctx, t, id, "edit", title, body, nil, state); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	if !goalProposal && actor.WritesAsAgent() && req.accepts() {
+		if err := s.stampRequested(ctx, t, id, req); err != nil {
+			return 0, nil, "", nil, false, err
+		}
+	}
+	if err := s.afterDesignChange(ctx, t, id); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	if err := s.relinkMentions(ctx, t, title); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	links := in.Links
+	if req != nil {
+		links = append(slices.Clone(links), req.key)
+	}
+	if err := s.addLinks(ctx, t, actor, LinkEnd{Type: KDesign, ID: id}, links); err != nil {
+		return 0, nil, "", nil, false, err
+	}
+	return id, scope, title, req, goalProposal, nil
+}
+
+func (s *Service) publishDesignCreated(ctx context.Context, actor *Actor, id int64, scope *int64, title string, req *designRequest, goalProposal bool) {
 	s.publishKnowledge(scope, KDesign, id)
 	s.noteSession(ctx, actor, "design", "design", id, title, fmt.Sprintf("/design/%d", id), scope)
 	accepted := !goalProposal && actor.WritesAsAgent() && req.accepts()
@@ -737,19 +765,6 @@ func (s *Service) CreateDesign(ctx context.Context, actor *Actor, in DesignInput
 		event = "approved"
 	}
 	s.designEvent(ctx, actor, id, scope, event)
-	n, err := s.GetDesign(ctx, actor, id)
-	switch {
-	case err != nil:
-	case goalProposal:
-		n.Notice = "Saved as a suggested goal: a goal is what people want, so it counts only once a person approves it, even when written for a person's task."
-	case accepted:
-		n.Notice = "Saved for " + req.key + ", which " + req.byName + " filed: it counts as carrying out that request, and the link to " + req.key + " shows why. Nobody approved it, so don't report it as approved or accepted. Your later edits to it apply directly."
-	case actor.WritesAsAgent() && req != nil:
-		n.Notice = "Saved as a proposal: " + req.key + " wasn't filed by a person, so a person has to approve this note before it counts as intended."
-	case actor.WritesAsAgent():
-		n.Notice = "Saved as a proposal: a person has to approve this note before it counts as intended. (If you wrote it for a task a person filed, say so with --for TASK and it counts on their request.)"
-	}
-	return n, err
 }
 
 // designRequest is the task a note is written for (CreateDesign's For):
