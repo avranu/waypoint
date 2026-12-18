@@ -2942,7 +2942,8 @@ type dispatched struct {
 // babysit's model like the first round (WP-2394).
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
-	cli, fallbackModel, fbWait, claudeFallback := s.resolveRoundFallback(ctx, b, pr, plan.rung)
+	fb := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
+	cli, fallbackModel, fbWait, claudeFallback := fb.cli, fb.model, fb.fallbackWait, fb.fellBack
 	if fbWait != "" {
 		return dispatched{why: fbWait, wait: fbWait, cli: cli}
 	}
@@ -2966,9 +2967,18 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			return dispatched{quotaHold: hold}
 		}
 	}
-	runners, err := s.ownerRunners(ctx, b.ownerID)
-	if err != nil {
-		return dispatched{why: err.Error(), cli: cli, fallbackModel: fallbackModel}
+	var runners []*Runner
+	var err error
+	switch {
+	case fb.runnersErr != nil:
+		return dispatched{why: fb.runnersErr.Error(), cli: cli, fallbackModel: fallbackModel}
+	case fb.hasRunners:
+		runners = fb.runners
+	default:
+		runners, err = s.ownerRunners(ctx, b.ownerID)
+		if err != nil {
+			return dispatched{why: err.Error(), cli: cli, fallbackModel: fallbackModel}
+		}
 	}
 	// noRunner is why no runner of the owner can take a round on cli, or "".
 	noRunner := func(cli string) string {
@@ -3019,9 +3029,16 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{park: plan.why}
 	}
 	if plan.rung != planned && plan.rung != rungAssessor {
-		cli, fallbackModel, fbWait, claudeFallback = s.resolveRoundFallback(ctx, b, pr, plan.rung)
+		fb2 := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
+		cli, fallbackModel, fbWait, claudeFallback = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fellBack
 		if fbWait != "" {
 			return dispatched{why: fbWait, wait: fbWait, cli: cli}
+		}
+		if fb2.runnersErr != nil {
+			return dispatched{why: fb2.runnersErr.Error(), cli: cli, fallbackModel: fallbackModel}
+		}
+		if fb2.hasRunners {
+			runners = fb2.runners
 		}
 		if why := noRunner(cli); why != "" {
 			return dispatched{why: why, recoverable: true, cli: cli, fallbackModel: fallbackModel}

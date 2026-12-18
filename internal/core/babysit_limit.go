@@ -275,11 +275,15 @@ func formatQuotaWait(at, now time.Time) string {
 // for that CLI holds, or "" once it has lifted. A limit on Claude Code does
 // not hold an Antigravity assessor round and vice versa (WP-2394).
 func (s *Service) limitWait(ctx context.Context, b *Babysit, cli string) string {
+	return s.limitWaitAt(ctx, b, cli, s.now())
+}
+
+func (s *Service) limitWaitAt(ctx context.Context, b *Babysit, cli string, now time.Time) string {
 	l := b.limits[cli]
-	if l.Until <= s.nowMS() || (cli == claudeCLI && s.limitWasReset(ctx, b.ownerID, l)) {
+	if l.Until <= now.UnixMilli() || (cli == claudeCLI && s.limitWasReset(ctx, b.ownerID, l)) {
 		return ""
 	}
-	when := formatQuotaWait(msTime(l.Until), s.now())
+	when := formatQuotaWait(msTime(l.Until), now)
 	return fmt.Sprintf("%s's %s usage limit stopped a round, which doesn't count; the next goes after %s", cmp(b.Owner.DisplayName, "its owner"), cliLabel(cli), when)
 }
 

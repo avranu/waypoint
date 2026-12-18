@@ -330,9 +330,9 @@ func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
 			r.Features = []string{FeatureConfine, FeatureAudit}
 		})
 		e.s.auditSpent.note(e.clockNow(), e.admin.User.ID, claudeCLI, "haiku")
-		chain := e.s.checkChainFor(e.ctx, e.admin.User.ID)
-		if len(chain) == 0 || chain[0].CLI != assessorCLI {
-			t.Fatalf("checkChainFor(antigravity-only) = %+v, want antigravity chain", chain)
+		chain, err := e.s.checkChainFor(e.ctx, e.admin.User.ID)
+		if err != nil || len(chain) == 0 || chain[0].CLI != assessorCLI {
+			t.Fatalf("checkChainFor(antigravity-only) = (%+v, %v), want antigravity chain", chain, err)
 		}
 		a, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
 			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-check", Base: "main",
@@ -535,6 +535,159 @@ func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
 		a.Slot = len(a.chain) - 1
 		if !ae.s.isPanelSynthesizerSlot(ae.ctx, a, lastModel) {
 			t.Fatalf("isPanelSynthesizerSlot(%+v) = false, want true", lastModel)
+		}
+	})
+}
+
+// Regression tests for round-2 review/audit findings (5092.1, 5092.2, 5092.3, checkChainFor).
+func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
+	// 5092.1: Panel synthesizer must not hand a Gemini-authored round to Gemini
+	// (nor a Claude-authored round to Antigravity Claude Sonnet).
+	t.Run("panel synthesizer enforces authorFamilyExclude on antigravity candidates", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		yes := true
+		ae.runner(ae.admin, "ag-fam", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		now := ae.s.now()
+		ae.s.auditSpent.note(now, ae.admin.User.ID, claudeCLI, "sonnet")
+		ae.s.auditSpent.note(now, ae.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+
+		gemAudit := &CodeAudit{
+			ID: 61, projectID: ae.p.ID, forgeID: ae.f.ID, Repo: "me/app", ownerID: ae.admin.User.ID,
+			requestKey: "review-round:610", ToSHA: "head61", authorModel: "gemini-4-neon", Weakest: reviewFloorBar,
+			chain:    []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			Attempts: []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
+			HelperRuns: []AuditHelperRun{{
+				Check: "claims", State: "done", From: "aaaaaaa", To: "head61",
+				Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+			}},
+		}
+		if ae.s.tryPanelSynthesizerFallback(ae.ctx, gemAudit, nil) {
+			t.Fatalf("Gemini-authored round must not synthesize on Gemini; chain=%+v", gemAudit.chain)
+		}
+
+		// Claude-authored round with Claude spent and 3P healthy: must skip
+		// antigravity/claude-sonnet-5-5-high (same family) and choose Gemini Neon.
+		ae.s.auditSpent.clear(ae.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+		claudeAudit := &CodeAudit{
+			ID: 62, projectID: ae.p.ID, forgeID: ae.f.ID, Repo: "me/app", ownerID: ae.admin.User.ID,
+			requestKey: "review-round:620", ToSHA: "head62", authorModel: "claude-sonnet-5-5", Weakest: reviewFloorBar,
+			chain:    []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			Attempts: []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
+			HelperRuns: []AuditHelperRun{{
+				Check: "claims", State: "done", From: "aaaaaaa", To: "head62",
+				Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+			}},
+		}
+		if !ae.s.tryPanelSynthesizerFallback(ae.ctx, claudeAudit, nil) {
+			t.Fatal("Claude-authored round with Claude spent should synthesize cross-family on Gemini Neon")
+		}
+		if got := claudeAudit.chain[len(claudeAudit.chain)-1]; got != antigravityAuditModel {
+			t.Fatalf("Claude-authored round synthesizer = %+v, want %+v", got, antigravityAuditModel)
+		}
+	})
+
+	// 5092.2: Low Claude quota (87% five_hour with skip_review_on_low_quota allowed)
+	// must refuse pickLocalAuditFallback for ALL candidates (Claude and Antigravity)
+	// on Purpose=AuditReview so planReview routes or defers.
+	t.Run("low claude quota blocks pickLocalAuditFallback including antigravity on AuditReview", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		yes := true
+		a.runner(a.admin, "ag-lowq", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		now := a.clockNow()
+		chain := a.s.defaultAuditChain(a.ctx)
+		repo := &stepRepo{Forge: &Forge{BaseURL: "https://git.example"}, Repo: "acme/app"}
+		mk := func() *CodeAudit {
+			return &CodeAudit{
+				ID:          1,
+				projectID:   a.p.ID,
+				ownerID:     a.admin.User.ID,
+				Repo:        "acme/app",
+				Purpose:     AuditReview,
+				chain:       chain,
+				Models:      auditModelNames(chain),
+				authorModel: "gemini-4-neon",
+			}
+		}
+		// Control: healthy quota allows fallback.
+		if cand, ok := a.s.pickLocalAuditFallback(a.ctx, mk(), repo, waiverNoModelAtBar); !ok {
+			t.Fatalf("control pickLocalAuditFallback = (%+v, false), want true with healthy quota", cand)
+		}
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, now.Add(2*time.Hour).UnixMilli(), "box")
+		if cand, ok := a.s.pickLocalAuditFallback(a.ctx, mk(), repo, waiverNoModelAtBar); ok {
+			t.Fatalf("pickLocalAuditFallback = (%+v, true) under 87%% five_hour Claude quota, want false", cand)
+		}
+	})
+
+	// 5092.3: Active sibling on antigravity/claude-sonnet-5-5-high must continue
+	// to antigravity/gemini-4-neon-high rather than aborting synthesis.
+	t.Run("panel synthesizer continues past active sibling model to next candidate", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		yes := true
+		ae.runner(ae.admin, "ag-sib", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, claudeCLI, "sonnet")
+		// Insert an active running sibling on antigravity/claude-sonnet-5-5-high.
+		sibModels, _ := json.Marshal([]AgentModel{antigravitySonnetAuditModel})
+		if _, err := ae.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, request_key, purpose, owner_id, model, models, slot, created_at, from_sha, to_sha)
+			VALUES (?, ?, 'me/app', 'branch', 'feat', 'running', 'review-round:710:other', ?, ?, ?, ?, 0, 1, 'aaaaaaa', 'head71')`,
+			ae.p.ID, ae.f.ID, AuditReview, ae.admin.User.ID, auditModelName(antigravitySonnetAuditModel), string(sibModels)); err != nil {
+			t.Fatal(err)
+		}
+		a := &CodeAudit{
+			ID: 71, projectID: ae.p.ID, forgeID: ae.f.ID, Repo: "me/app", ownerID: ae.admin.User.ID,
+			requestKey: "review-round:710", ToSHA: "head71", authorModel: "gpt-5", Weakest: reviewFloorBar,
+			chain:    []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			Attempts: []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
+			HelperRuns: []AuditHelperRun{{
+				Check: "claims", State: "done", From: "aaaaaaa", To: "head71",
+				Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+			}},
+		}
+		if !ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
+			t.Fatal("tryPanelSynthesizerFallback returned false despite healthy Gemini candidate")
+		}
+		if got := a.chain[len(a.chain)-1]; got != antigravityAuditModel {
+			t.Fatalf("synthesizer appended %+v, want %+v", got, antigravityAuditModel)
+		}
+	})
+
+	// checkChainFor skips spent antigravity:3p when building mark-check fallback chain.
+	t.Run("checkChainFor prefers non-spent antigravity pool", func(t *testing.T) {
+		e := newBabysitEnv(t)
+		yes := true
+		e.runner(e.admin, "ag-chk", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		now := e.clockNow()
+		e.s.auditSpent.note(now, e.admin.User.ID, claudeCLI, "haiku")
+		e.s.auditSpent.note(now, e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+		chain, err := e.s.checkChainFor(e.ctx, e.admin.User.ID)
+		if err != nil {
+			t.Fatalf("checkChainFor error: %v", err)
+		}
+		if len(chain) != 1 || chain[0] != antigravityAuditModel {
+			t.Fatalf("checkChainFor(3p spent) = %+v, want [%+v]", chain, antigravityAuditModel)
 		}
 	})
 }

@@ -1245,9 +1245,12 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 			continue
 		}
 		name := auditModelName(cand)
+		if cand.CLI == assessorCLI && gatewayExcludes(authorFamilyExclude(a), name) {
+			continue
+		}
 		if s.roundHasActiveModelSibling(ctx, a, name) {
 			s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
-			return false
+			continue
 		}
 		if repo == nil {
 			f, err := s.forgeByID(ctx, a.forgeID)

@@ -112,6 +112,9 @@ const auditRunnerWait = 20 * time.Minute
 func (s *Service) hasOnlineAuditCLI(ctx context.Context, ownerID int64, cli string) bool {
 	all, err := s.ownerRunners(ctx, ownerID)
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read runners for audit CLI check", "owner", ownerID, "cli", cli, "err", err)
+		}
 		return false
 	}
 	return slices.ContainsFunc(all, func(r *Runner) bool {
@@ -2081,11 +2084,11 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 	if cand.CLI == assessorCLI && !nonGatewayModelMeetsBar(cand, a.Weakest) {
 		return false
 	}
-	// Never silently append a local Claude fallback onto a pre-PR review audit
-	// when Claude quota is nearing exhaustion or long-paused (WP-2393): let
+	// Never silently append a local fallback onto a pre-PR review audit when
+	// Claude quota is nearing exhaustion or long-paused (WP-2393): let
 	// planReview route to another competent non-Claude model or defer with a
-	// follow-up task. Antigravity candidates do not spend Claude Code quota.
-	if cand.CLI == claudeCLI && a.Purpose == AuditReview && a.ownerID != 0 {
+	// follow-up task.
+	if a.Purpose == AuditReview && a.ownerID != 0 {
 		pid := s.resolveQuotaProjectID(ctx, a.projectID, 0, a.Repo)
 		if pid != 0 {
 			if dec, _, err := s.roundQuotaDecision(ctx, a.ownerID, pid); err == nil && dec.Low {
@@ -4724,18 +4727,22 @@ func (t *auditSpentTracker) clearCLI(ownerID int64, cli string) {
 }
 
 func (t *auditSpentTracker) active(now time.Time, ownerID int64, cli, model string) bool {
+	return !t.untilModel(now, ownerID, cli, model).IsZero()
+}
+
+func (t *auditSpentTracker) untilModel(now time.Time, ownerID int64, cli, model string) time.Time {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := auditModelSpentKey{ownerID, cli, model}
 	e, ok := t.until[k]
 	if !ok {
-		return false
+		return time.Time{}
 	}
 	if !now.Before(e.until) {
 		delete(t.until, k)
-		return false
+		return time.Time{}
 	}
-	return true
+	return e.until
 }
 
 func (t *auditSpentTracker) untilCLI(now time.Time, ownerID int64, cli string) time.Time {

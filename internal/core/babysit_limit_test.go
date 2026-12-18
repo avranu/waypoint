@@ -584,4 +584,89 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 			t.Fatalf("roundRunnerWaitFor(antigravity 3p) = %q, want empty (assessor gemini limit must not block 3p)", rw)
 		}
 	})
+
+	// c10667: When Claude is exhausted, Antigravity runner is ready, and every
+	// Antigravity candidate is unavailable (including auditSpent or boundary
+	// timestamps), resolveRoundFallback must hold/wait on Antigravity and never
+	// fall through to Claude with an empty wait.
+	t.Run("exhausted claude with all antigravity candidates unavailable never falls through to claude", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		base := be.clockNow()
+		// Mark Claude exhausted via auditSpent (and quota_samples) and mark both
+		// Antigravity pools unavailable via auditSpent and boundary b.limits.
+		be.s.auditSpent.noteUntil(base, base.Add(2*time.Hour), be.admin.User.ID, claudeCLI, "sonnet")
+		be.s.auditSpent.noteUntil(base, base.Add(time.Hour), be.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+		be.s.auditSpent.noteUntil(base, base.Add(90*time.Minute), be.admin.User.ID, assessorCLI, assessorModel)
+		cli, model, fbWait, fellBack := be.s.resolveRoundFallback(be.ctx, b, pr, rungBase)
+		if cli != assessorCLI || model != "" || fbWait == "" || fellBack {
+			t.Fatalf("resolveRoundFallback(all AG spent in auditSpent) = (%q, %q, %q, %v); want (%q, \"\", non-empty wait, false)",
+				cli, model, fbWait, fellBack, assessorCLI)
+		}
+
+		// Boundary clock-tick test (c10667): clock ticks between calls while
+		// limits sit right on the boundary; resolveRoundFallback must still wait
+		// and never return (claude, "", "", false).
+		be.s.auditSpent.clear(be.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+		be.s.auditSpent.clear(be.admin.User.ID, assessorCLI, assessorModel)
+		b.limits = map[string]cliLimit{
+			claudeCLI:                  {Until: base.Add(2 * time.Hour).UnixMilli(), At: base.UnixMilli()},
+			QuotaPoolAntigravity3P:     {Until: base.Add(2 * time.Millisecond).UnixMilli(), At: base.UnixMilli()},
+			QuotaPoolAntigravityGemini: {Until: base.Add(2 * time.Millisecond).UnixMilli(), At: base.UnixMilli()},
+		}
+		var tick int64
+		be.s.SetClock(func() time.Time {
+			tick++
+			return base.Add(time.Duration(tick) * time.Millisecond)
+		})
+		cli, model, fbWait, fellBack = be.s.resolveRoundFallback(be.ctx, b, pr, rungBase)
+		if cli == claudeCLI && fbWait == "" {
+			t.Fatalf("boundary tick fell through to claude with empty wait: (%q, %q, %q, %v)", cli, model, fbWait, fellBack)
+		}
+		if cli == assessorCLI && !fellBack && fbWait == "" {
+			t.Fatalf("boundary tick returned antigravity without fallback or wait: (%q, %q, %q, %v)", cli, model, fbWait, fellBack)
+		}
+	})
+
+	// 5092.4: A transient ownerRunners read error during resolveRoundFallback
+	// while Claude quota is exhausted must wait/retry rather than treating the
+	// error as "no runners" and letting dispatchRound enqueue Claude.
+	t.Run("ownerRunners error under exhausted claude waits instead of returning claude", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		now := be.clockNow()
+		be.s.auditSpent.noteUntil(now, now.Add(2*time.Hour), be.admin.User.ID, claudeCLI, "sonnet")
+		// Simulate a transient DB error reading runners.
+		if _, err := be.s.db.W.Exec(`ALTER TABLE runners RENAME TO runners_tmp_err`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = be.s.db.W.Exec(`ALTER TABLE runners_tmp_err RENAME TO runners`)
+		})
+		cli, model, fbWait, fellBack := be.s.resolveRoundFallback(be.ctx, b, pr, rungBase)
+		if fbWait == "" || !strings.HasPrefix(fbWait, gateRetryPrefix) || fellBack {
+			t.Fatalf("resolveRoundFallback(ownerRunners err, grace fresh) = (%q, %q, %q, %v); want gateRetryWait", cli, model, fbWait, fellBack)
+		}
+		if d := be.s.dispatchRound(be.ctx, b, pr, &BabysitRound{N: 1}, &roundPlan{rung: rungBase}, nil); d.job != 0 || d.wait == "" {
+			t.Fatalf("dispatchRound(ownerRunners err, grace fresh) = %+v; want wait with no job", d)
+		}
+		// Even after runner grace is spent, exhausted Claude must still hold on
+		// Claude quota wait rather than returning empty wait.
+		b.State = BabysitWatching
+		b.Wait = fbWait
+		b.WaitSince = now.Add(-babysitRunnerGrace - time.Minute)
+		cli, model, fbWait, fellBack = be.s.resolveRoundFallback(be.ctx, b, pr, rungBase)
+		if fbWait == "" || fellBack {
+			t.Fatalf("resolveRoundFallback(ownerRunners err, grace spent) = (%q, %q, %q, %v); want non-empty Claude quota wait", cli, model, fbWait, fellBack)
+		}
+		if d := be.s.dispatchRound(be.ctx, b, pr, &BabysitRound{N: 1}, &roundPlan{rung: rungBase}, nil); d.job != 0 || d.wait == "" {
+			t.Fatalf("dispatchRound(ownerRunners err, grace spent) = %+v; want wait with no job", d)
+		}
+	})
 }
