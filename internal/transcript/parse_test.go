@@ -626,8 +626,8 @@ func TestParseNewClaudeCodeRecordTypes(t *testing.T) {
 	if r.Ignored["attachment/auto_mode_rules"] != 1 {
 		t.Errorf("attachment/auto_mode_rules ignored = %d, want 1", r.Ignored["attachment/auto_mode_rules"])
 	}
-	if r.Ignored["attachment/context_sections"] != 2 {
-		t.Errorf("attachment/context_sections ignored (empty+malformed) = %d, want 2", r.Ignored["attachment/context_sections"])
+	if r.Ignored["attachment/context_sections"] != 1 {
+		t.Errorf("attachment/context_sections ignored (empty only) = %d, want 1", r.Ignored["attachment/context_sections"])
 	}
 	if r.Ignored["undecoded/context_sections"] != 1 {
 		t.Errorf("undecoded/context_sections = %d, want 1", r.Ignored["undecoded/context_sections"])

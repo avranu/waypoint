@@ -131,20 +131,26 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 	}
 
 	var reasoning decide.Decider
-	if freeChain, err := s.alignmentFreeChain(ctx); err != nil {
-		s.log.WarnContext(ctx, "resolve free decision chain", "task", task, "err", err)
-	} else if len(freeChain) > 0 {
-		reasoning = decide.NewReasoningClassifierAdapter("free-reasoning", false, func(rctx context.Context, system, prompt string, _ map[string]any, out any) (string, int64, int64, error) {
-			rctx, sink := withUsageSink(withGatewayRouting(aiContext(rctx, task+decisionSuffix), alignmentFreeRouting()))
-			loadAlignmentSchemas()
-			used, _, err := s.runChain(rctx, freeChain, system, prompt, alignmentClassifierSchema, out, jevTimeout)
-			tin, tout := sink.tokens()
-			usageSinkOf(ctx).addTokens(tin, tout)
-			if err != nil {
-				return "", tin, tout, err
-			}
-			return used.Model, tin, tout, nil
-		})
+	// review_again runs 3-9 parallel samples and has its own WP-2122 chat
+	// fallback (decideAgainChatFallback) with critical/high floors and
+	// mark-check dispute guards; do not bypass it with the generic free
+	// reasoning classifier.
+	if task != "review_again" && s.LLM != nil {
+		if freeChain, err := s.alignmentFreeChain(ctx); err != nil {
+			s.log.WarnContext(ctx, "resolve free decision chain", "task", task, "err", err)
+		} else if len(freeChain) > 0 {
+			reasoning = decide.NewReasoningClassifierAdapter("free-reasoning", false, func(rctx context.Context, system, prompt string, _ map[string]any, out any) (string, int64, int64, error) {
+				rctx, sink := withUsageSink(withGatewayRouting(aiContext(rctx, task+decisionSuffix), alignmentFreeRouting()))
+				loadAlignmentSchemas()
+				used, _, err := s.runChain(rctx, freeChain, system, prompt, alignmentClassifierSchema, out, jevTimeout)
+				tin, tout := sink.tokens()
+				usageSinkOf(ctx).addTokens(tin, tout)
+				if err != nil {
+					return "", tin, tout, err
+				}
+				return used.Model, tin, tout, nil
+			})
+		}
 	}
 
 	if _, ok := s.LLM.(deciderLLM); ok && s.gatewayWith(ctx, GatewayDecide) != 0 {

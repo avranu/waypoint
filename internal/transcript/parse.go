@@ -1043,9 +1043,11 @@ func (p *parser) attachment(r *rec, ts *int64, thread string) {
 		}
 		if err := json.Unmarshal(r.Attachment, &cs); err != nil {
 			p.undecoded("context_sections")
+			return
 		}
 		if len(cs.Sections) == 0 {
 			p.ignored("attachment/context_sections")
+			return
 		}
 		for i, sec := range cs.Sections {
 			add(i, InjectedFile{Kind: "context_sections", Name: strp(sec.Name), Bytes: sizeOf(sec.Text)})
@@ -1058,6 +1060,7 @@ func (p *parser) attachment(r *rec, ts *int64, thread string) {
 		}
 		if err := json.Unmarshal(r.Attachment, &pdf); err != nil {
 			p.undecoded("pdf_reference")
+			return
 		}
 		name := pdf.Filename
 		if name == "" {

@@ -232,8 +232,8 @@ func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string
 		}
 		nDue += len(due)
 		for _, d := range due {
-			if first := seen[d.PR]; first != nil {
-				if pl.dir != "" && pl.dir != first.Dir && !slices.Contains(first.Dirs, pl.dir) {
+			if first, known := seen[d.PR]; known {
+				if first != nil && pl.dir != "" && pl.dir != first.Dir && !slices.Contains(first.Dirs, pl.dir) {
 					first.Dirs = append(first.Dirs, pl.dir)
 				}
 				continue
@@ -251,6 +251,8 @@ func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string
 				d.Dir = pl.dir
 				seen[d.PR] = d
 				out = append(out, d)
+			} else {
+				seen[d.PR] = nil
 			}
 		}
 	}

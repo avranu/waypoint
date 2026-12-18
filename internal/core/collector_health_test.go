@@ -491,11 +491,11 @@ func TestCollectorIgnoresUnmountedReposWhenRunnerInventoryExists(t *testing.T) {
 	c := newCollectorEnv(t)
 	now := c.clockNow()
 	if _, err := c.s.db.W.ExecContext(c.ctx, `INSERT INTO runners(owner_id, name, allowed_dirs, online, last_seen_at, created_at)
-		VALUES (?, 'chiron', '["/src"]', 1, ?, ?)`, c.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		VALUES (?, 'runner1', '["/src"]', 1, ?, ?)`, c.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.s.db.W.ExecContext(c.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cwd, repo, worktree, project_id, started_at, last_seen_at)
-		VALUES (?, 'chiron', 'cli-1', '/src/mounted', 'o/mounted', 0, ?, ?, ?)`, c.admin.User.ID, c.proj.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		VALUES (?, 'runner1', 'cli-1', '/src/mounted', 'o/mounted', 0, ?, ?, ?)`, c.admin.User.ID, c.proj.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 

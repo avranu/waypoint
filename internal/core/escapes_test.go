@@ -344,10 +344,10 @@ func TestEscapesDueMultiRepoProjectMatchesEachCheckout(t *testing.T) {
 	e := newEscapeEnv(t)
 	now := e.clockNow()
 	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runners(owner_id, name, allowed_dirs, online, last_seen_at, created_at)
-		VALUES (?, 'chiron', '["/src"]', 1, ?, ?)`, e.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		VALUES (?, 'runner1', '["/src"]', 1, ?, ?)`, e.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	// Two distinct repo checkouts under the SAME project on chiron, plus a
+	// Two distinct repo checkouts under the SAME project on runner1, plus a
 	// legacy repo-less session row that must not broaden the query to unmounted repos.
 	for i, s := range []struct {
 		repo, cwd string
@@ -358,7 +358,7 @@ func TestEscapesDueMultiRepoProjectMatchesEachCheckout(t *testing.T) {
 		{"o/beta", "/src/beta", now.Add(-time.Hour).UnixMilli()},
 	} {
 		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cwd, repo, worktree, project_id, started_at, last_seen_at)
-			VALUES (?, 'chiron', ?, ?, ?, 0, ?, ?, ?)`, e.admin.User.ID, "cli-"+itoa(i), s.cwd, s.repo, e.proj.ID, s.at, s.at); err != nil {
+			VALUES (?, 'runner1', ?, ?, ?, 0, ?, ?, ?)`, e.admin.User.ID, "cli-"+itoa(i), s.cwd, s.repo, e.proj.ID, s.at, s.at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -383,7 +383,7 @@ func TestEscapesDueMultiRepoProjectMatchesEachCheckout(t *testing.T) {
 	alphaPR := addFix("o/alpha", 2, now.Add(-2*time.Hour))
 	betaPR := addFix("o/beta", 3, now.Add(-3*time.Hour))
 
-	due, err := e.s.EscapesDue(e.ctx, e.admin, "chiron", "", 10)
+	due, err := e.s.EscapesDue(e.ctx, e.admin, "runner1", "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +401,7 @@ func TestEscapesDueMultiRepoProjectMatchesEachCheckout(t *testing.T) {
 		pr  int64
 		sha string
 	}{{alphaPR, "sha2"}, {betaPR, "sha3"}} {
-		if err := e.s.RecordFixTrace(e.ctx, e.admin, FixTraceInput{PR: x.pr, Machine: "chiron", TriedMerge: x.sha, Commit: x.sha, Method: "szz"}); err != nil {
+		if err := e.s.RecordFixTrace(e.ctx, e.admin, FixTraceInput{PR: x.pr, Machine: "runner1", TriedMerge: x.sha, Commit: x.sha, Method: "szz"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -409,7 +409,7 @@ func TestEscapesDueMultiRepoProjectMatchesEachCheckout(t *testing.T) {
 	if err := e.s.RecordFixTrace(e.ctx, e.admin, FixTraceInput{PR: unmPR, Machine: "other", TriedMerge: "sha4", Commit: "sha4", Method: "szz"}); err != nil {
 		t.Fatal(err)
 	}
-	pdue, err := e.s.EscapeProofsDue(e.ctx, e.admin, "chiron", "", 10)
+	pdue, err := e.s.EscapeProofsDue(e.ctx, e.admin, "runner1", "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}

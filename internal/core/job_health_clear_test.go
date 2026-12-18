@@ -1016,7 +1016,7 @@ func TestAutoAckRotatesTruncatedPermanent404AndEmpty409Repos(t *testing.T) {
 		{"CI history re-tier", "CI history re-tier: read runs", "r3/gone", `err="GET /repos/r3/gone/actions/runs: HTTP 404"`},
 		{"CI history re-tier", "CI history re-tier: read runs", "r4/gone", `err="GET /repos/r4/gone/actions/runs: HTTP 404"`},
 		{"instruction history backfill", "instruction history backfill", "Assistant/Tools", `err="GET /repos/Assistant/Tools/commits: HTTP 409 {\"message\":\"Git Repository is empty.\"}"`},
-		{"merged branches", "branch sweep skipped: the forge has no such repo", "UrbanLens/infrastructure", `err="read the default branch: no such repo"`},
+		{"merged branches", "branch sweep skipped: the forge has no such repo", "acme/infrastructure", `err="read the default branch: no such repo"`},
 	}
 	for _, x := range targets {
 		e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)

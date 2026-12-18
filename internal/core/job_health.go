@@ -785,7 +785,7 @@ func problemsToTell(ctx context.Context, t *tx, now time.Time, shownSlots int) (
 			if err := rows.Scan(&p.ID, &p.Source, &p.Message, &p.Target, &since, &p.StreakCount, &again, &up); err != nil {
 				return err
 			}
-			if !again || len(out) < shownSlots {
+			if len(out) < shownSlots {
 				ids = append(ids, p.ID)
 			}
 			l := fmt.Sprintf("#%d %s: %d× over %s", p.ID, excerpt(p.label(), 60), p.StreakCount, spanText(time.Duration(max(up, 0))*time.Millisecond))
