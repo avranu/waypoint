@@ -1708,7 +1708,8 @@ export interface Spec {
   others: DesignRef[]
 }
 
-export type KType = 'issue' | 'page' | 'glossary' | 'design' | 'file' | 'url' | 'request'
+export type KType =
+  'issue' | 'page' | 'glossary' | 'design' | 'instruction' | 'file' | 'url' | 'request'
 
 /** A short description of a linked item. */
 export interface KItem {

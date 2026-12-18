@@ -381,6 +381,8 @@ func (s *Server) agentTakeKey(w http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	s.svc.NoteCrossProject(r.Context(), actorFrom(r), in.CrossProject, t)
+	answered := s.svc.AnsweredRequests(r.Context(), actorFrom(r))
+	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered)
 	warning := s.svc.TaskSessionWarning(r.Context(), actorFrom(r), t, sessionHint(r))
 	if wantsJSON(r) {
 		wf := t.Workflow
@@ -396,9 +398,9 @@ func (s *Server) agentTakeKey(w http.ResponseWriter, r *http.Request) (any, erro
 			sanStage := core.SanitizeBlindStage(*stageOut)
 			stageOut = &sanStage
 		}
-		return map[string]any{"task": t.Issue, "workflow": wf, "step": stepOut, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "why": t.Why, "design": t.Design, "comments": t.Comments, "warning": warning}, nil
+		return attachAnsweredJSON(map[string]any{"task": t.Issue, "workflow": wf, "step": stepOut, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "why": t.Why, "design": t.Design, "comments": t.Comments, "answered_requests": answered, "warning": warning}, undelAnswered, relAnswered), nil
 	}
-	return textResponse(agentTaskText(t, s.taskTextFor(r, t, s.onlyClaim(r, t))) + warningText(warning)), nil
+	return textResponse(agentTaskText(t, s.taskTextFor(r, t, s.onlyClaim(r, t))) + note + warningText(warning)), nil
 }
 
 // noteShown records what the CLI listed to an agent unasked (wp brief); the
