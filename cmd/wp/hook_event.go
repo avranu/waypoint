@@ -88,6 +88,8 @@ type hookEventInput struct {
 	// versions that don't say.
 	BackgroundTasks json.RawMessage `json:"background_tasks"`
 	SessionCrons    json.RawMessage `json:"session_crons"`
+	// FullyIdle is Antigravity's Stop fullyIdle flag (nil when omitted).
+	FullyIdle *bool `json:"-"`
 }
 
 // effortLevel is the effort level of a payload: its `effort.level`, "" when
@@ -735,6 +737,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				StopReason: "Waypoint: this machine isn't logged in (`wp login`), so /wp " + slash + " did nothing.",
 			}, nil
 		}
+		if in.HookEventName == "Stop" {
+			if loopRep := c.evalLoopStop(in); loopRep.Decision == "continue" {
+				return loopRep, nil
+			}
+		}
 		return harness.Reply{}, nil
 	}
 	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd, Task: taskBinding()}
@@ -944,6 +951,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if shipText != "" {
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: shipText}, nil
 		}
+		if in.HookEventName == "Stop" {
+			if loopRep := c.evalLoopStop(in); loopRep.Decision == "continue" {
+				return loopRep, nil
+			}
+		}
 		return harness.Reply{}, nil
 	}
 	c.savePause(res.Pause)
@@ -985,6 +997,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		text := res.Text
 		if text == "" && res.Await > 0 {
 			text = c.awaitMessage(ev, res.Await)
+		}
+		if text == "" {
+			if loopRep := c.evalLoopStop(in); loopRep.Decision == "continue" {
+				text = loopRep.Reason
+			}
 		}
 		var post func()
 		if isClaude && res.End && text == "" {
