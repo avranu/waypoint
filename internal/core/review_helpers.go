@@ -1203,12 +1203,12 @@ func (s *Service) roundHasActiveModelSibling(ctx context.Context, a *CodeAudit, 
 	return false
 }
 
-// isPanelSynthesizerSlot reports whether slot a.Slot (model m) is a local
-// fallback appended by tryPanelSynthesizerFallback to synthesize unanswered
-// confirmed Haiku panel leads, so advanceAuditNow does not skip it over an
-// already-done sibling that finished without those leads (WP-2391, WP-2514).
+// isPanelSynthesizerSlot reports whether slot a.Slot (model m) is the local
+// claude/sonnet fallback appended by tryPanelSynthesizerFallback to synthesize
+// unanswered confirmed Haiku panel leads, so advanceAuditNow does not skip it
+// over an already-done sibling that finished without those leads (WP-2391).
 func (s *Service) isPanelSynthesizerSlot(ctx context.Context, a *CodeAudit, m AgentModel) bool {
-	return a != nil && slices.Contains(localAuditFallbackCandidates, m) && a.Slot == len(a.chain)-1 && fellBack(a) &&
+	return a != nil && m == claudeSonnetAuditModel && a.Slot == len(a.chain)-1 && fellBack(a) &&
 		s.auditHasUnansweredConfirmedLeads(ctx, a) && !s.roundHasActiveModelSibling(ctx, a, auditModelName(m))
 }
 
@@ -1234,10 +1234,24 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 	if !sonnetMeetsBar(a.Weakest) {
 		return false
 	}
-	if !s.auditHasUnansweredConfirmedLeads(ctx, a) {
+	if slices.Contains(a.chain, claudeSonnetAuditModel) {
 		return false
 	}
 	last := &a.Attempts[len(a.Attempts)-1]
+	if last.Outcome == "spent" && isClaudeModel(last.Model) {
+		return false
+	}
+	if s.auditModelSpent(ctx, a.ownerID, claudeSonnetAuditModel, s.now()) {
+		return false
+	}
+	if !s.auditHasUnansweredConfirmedLeads(ctx, a) {
+		return false
+	}
+	name := auditModelName(claudeSonnetAuditModel)
+	if s.roundHasActiveModelSibling(ctx, a, name) {
+		s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
+		return false
+	}
 	if repo == nil {
 		f, err := s.forgeByID(ctx, a.forgeID)
 		if err != nil {
@@ -1246,34 +1260,10 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 		}
 		repo = &stepRepo{Forge: f, Repo: a.Repo}
 	}
-	var cand AgentModel
-	var found bool
-	for _, m := range localAuditFallbackCandidates {
-		if slices.Contains(a.chain, m) {
-			continue
-		}
-		if last.Outcome == "spent" && m.CLI == claudeCLI && isClaudeModel(last.Model) {
-			continue
-		}
-		if s.auditModelSpent(ctx, a.ownerID, m, s.now()) {
-			continue
-		}
-		name := auditModelName(m)
-		if s.roundHasActiveModelSibling(ctx, a, name) {
-			s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
-			continue
-		}
-		raw, _ := json.Marshal(auditJob(a, repo, m))
-		if !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
-			continue
-		}
-		cand, found = m, true
-		break
-	}
-	if !found {
+	raw, _ := json.Marshal(auditJob(a, repo, claudeSonnetAuditModel))
+	if !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
 		return false
 	}
-	name := auditModelName(cand)
 	last.FellBackTo = name
 	const note = "synthesizing confirmed Haiku panel leads on local fallback"
 	if last.Error != "" {
@@ -1282,7 +1272,7 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 		last.Error = note
 	}
 	slot := len(a.chain)
-	a.chain = append(a.chain, cand)
+	a.chain = append(a.chain, claudeSonnetAuditModel)
 	a.Models = append(a.Models, name)
 	s.log.InfoContext(ctx, "primary audit failed with confirmed Haiku panel leads; handing off to local synthesizer", "audit", a.ID, "fallback", name)
 	s.requeueAudit(ctx, a, slot, a.Retries, nil)

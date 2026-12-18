@@ -312,11 +312,21 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		if len(b.Rounds) != 1 || b.Rounds[0].Assessor || b.Rounds[0].CLI != assessorCLI || b.Rounds[0].Ran != antigravitySonnetAuditModel.Model {
 			t.Fatalf("fallback round = %+v, want non-assessor CLI=%q Ran=%q", b.Rounds, assessorCLI, antigravitySonnetAuditModel.Model)
 		}
-		// If Antigravity also hits a usage limit, babysit waits cleanly without looping.
+		// If Antigravity 3P (Sonnet) hits a usage limit, per-pool tracking
+		// falls straight through to Antigravity Gemini 4 Neon (WP-2514); only
+		// when Gemini also hits a limit does the babysit wait cleanly.
+		be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
+		b = be.babysit()
+		if b.JobID == 0 || len(be.jobs()) != 3 {
+			t.Fatalf("after 3p limit with gemini healthy: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
+		}
+		if inNeon := be.jobInput(b.JobID); inNeon.CLI != assessorCLI || inNeon.Model != assessorModel {
+			t.Fatalf("after 3p limit fallback = %s/%s, want %s/%s", inNeon.CLI, inNeon.Model, assessorCLI, assessorModel)
+		}
 		be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
 		b = be.babysit()
 		if b.JobID != 0 || b.State != BabysitWatching {
-			t.Fatalf("when both CLIs limited: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+			t.Fatalf("when both Claude and all Antigravity pools limited: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
 		}
 	})
 
@@ -376,19 +386,25 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		if b.JobID == 0 || be.jobInput(b.JobID).CLI != assessorCLI {
 			t.Fatalf("expected proactive antigravity fallback job, got job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
 		}
-		// Antigravity hits a usage limit: must wait cleanly in BabysitWatching
+		// Antigravity 3P hits a usage limit -> falls through to Gemini Neon;
+		// then Gemini hits a usage limit -> must wait cleanly in BabysitWatching
 		// (NOT hand over to BabysitNeedsPerson and NOT enqueue a Claude job).
 		be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
 		b = be.babysit()
+		if b.JobID == 0 || be.jobInput(b.JobID).Model != assessorModel {
+			t.Fatalf("after 3p limit expected neon fallback, got job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+		}
+		be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
+		b = be.babysit()
 		if b.JobID != 0 || b.State != BabysitWatching || !strings.Contains(b.Wait, "Antigravity usage limit") {
-			t.Fatalf("after antigravity limit under proactive claude exhaustion: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+			t.Fatalf("after all antigravity pools limited under proactive claude exhaustion: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
 		}
 		// Even with an online Claude runner, proactive 100% Claude quota + limited Antigravity
 		// must wait rather than dispatching a doomed Claude job.
 		be.runnerOnline()
 		be.step()
 		b = be.babysit()
-		if b.JobID != 0 || len(be.jobs()) != 1 || b.State != BabysitWatching {
+		if b.JobID != 0 || len(be.jobs()) != 2 || b.State != BabysitWatching {
 			t.Fatalf("with claude runner online while claude=100%% and ag limited: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
 		}
 	})

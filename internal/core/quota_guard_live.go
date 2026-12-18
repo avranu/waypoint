@@ -252,15 +252,11 @@ func (s *Service) guardState(ctx context.Context, uid int64) *GuardState {
 // guardHoldFor is the hold that keeps uid's autopilot from starting
 // anything now, if any (autopilotMeter).
 func (s *Service) guardHoldFor(ctx context.Context, uid int64) *GuardHold {
-	set, err := s.guardSettings(ctx, s.db.R, uid)
-	if err != nil || set.Off {
-		return nil
-	}
-	w, err := s.loadGuardWatch(ctx, s.db.R, uid)
+	h, err := s.guardHoldForQ(ctx, s.db.R, uid)
 	if err != nil {
 		return nil
 	}
-	return w.activeHold(s.now())
+	return h
 }
 
 // SessionPulse is one session's spend as its hooks last counted it.
@@ -973,6 +969,7 @@ func (s *Service) SetQuotaGuard(ctx context.Context, actor *Actor, in QuotaGuard
 	if len(in.Settings.Models) > 20 {
 		return nil, invalid("at most 20 models")
 	}
+	var savedOff bool
 	err := s.write(ctx, actor, func(t *tx) error {
 		set := in.Settings
 		if in.Merge {
@@ -991,6 +988,7 @@ func (s *Service) SetQuotaGuard(ctx context.Context, actor *Actor, in QuotaGuard
 			}
 			set = cur
 		}
+		savedOff = set.Off
 		raw, err := json.Marshal(set)
 		if err != nil {
 			return err
@@ -1002,6 +1000,10 @@ func (s *Service) SetQuotaGuard(ctx context.Context, actor *Actor, in QuotaGuard
 	})
 	if err != nil {
 		return nil, err
+	}
+	if savedOff {
+		s.wakeQuotaHeldBabysits(ctx, uid)
+		s.kickRunners()
 	}
 	return s.QuotaGuardLiveState(ctx, actor, "", 7)
 }
@@ -1097,6 +1099,8 @@ func (s *Service) LiftQuotaGuard(ctx context.Context, actor *Actor, quietFor str
 	if err != nil {
 		return nil, err
 	}
+	s.wakeQuotaHeldBabysits(ctx, uid)
+	s.kickRunners()
 	return s.QuotaGuardLiveState(ctx, actor, "", 7)
 }
 

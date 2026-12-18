@@ -1288,13 +1288,41 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		if m.CLI != GatewayCLI {
 			now := s.now()
 			if s.auditModelSpent(ctx, a.ownerID, m, now) {
+				// For AuditCheck, dynamically append non-spent Antigravity
+				// fallbacks when claude/haiku is spent so checks don't stall
+				// whether Claude was spent at queue time or became spent later
+				// (WP-2514), while keeping checkChain single-slot when Claude
+				// is healthy (preserving unreadable-answer retries).
+				if a.Purpose == AuditCheck && m.CLI == claudeCLI {
+					for _, fb := range []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel} {
+						if !slices.Contains(a.chain, fb) && !s.auditModelSpent(ctx, a.ownerID, fb, now) {
+							rawFB, _ := json.Marshal(auditJob(a, repo, fb))
+							if s.hasOnlineRunner(ctx, a.ownerID, JobAudit, rawFB) {
+								a.chain = append(a.chain, fb)
+								a.Models = append(a.Models, auditModelName(fb))
+							}
+						}
+					}
+				}
 				if a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
 				}
-				if m.CLI == claudeCLI {
-					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "spent", Error: auditModelName(m) + " skipped: Claude Code usage limit is active", Outage: true, At: s.nowMS()})
+				if m.CLI == claudeCLI || m.CLI == assessorCLI {
+					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "spent", Error: auditModelName(m) + " skipped: usage limit is active", Outage: true, At: s.nowMS()})
+					a.Slot++
+					continue
+				}
+			}
+			if strings.EqualFold(m.CLI, "claude") {
+				// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+					if readFault(qerr) {
+						s.log.WarnContext(ctx, "read Claude quota while advancing audit", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+					}
+				} else if hold != nil && a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
+					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "Claude quota held (" + excerpt(hold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
 				}
@@ -1309,9 +1337,10 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: a.ownerID, Input: raw, Source: auditSource, SourceID: a.ID,
 			Timeout: timeout, Complex: s.complexAuditJob(ctx, a, m)})
 		if err == nil {
+			mb, _ := json.Marshal(a.chain)
 			err = s.write(ctx, SystemActor(), func(t *tx) error {
-				if _, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = ?, slot = ?, attempts = ?, retry_at = NULL, started_at = coalesce(started_at, ?) WHERE id = ?`,
-					AuditRunning, job.ID, a.Slot, attemptsJSON(a.Attempts), s.nowMS(), a.ID); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = ?, slot = ?, attempts = ?, models = ?, retry_at = NULL, started_at = coalesce(started_at, ?) WHERE id = ?`,
+					AuditRunning, job.ID, a.Slot, attemptsJSON(a.Attempts), string(mb), s.nowMS(), a.ID); err != nil {
 					return err
 				}
 				t.emit(&Event{Kind: EvCodeAudit, ProjectID: a.projectID, Old: AuditQueued, New: AuditRunning, Data: map[string]any{"audit": a.ID, "job": job.ID}})
@@ -1552,6 +1581,15 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		if m.CLI != "" && m.CLI != GatewayCLI && escalated == "" {
 			s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
 		}
+		// If Claude Haiku helpers hit a plan usage limit during a done audit
+		// (e.g. gateway or Antigravity audit), note Claude spent so subsequent
+		// audits omit Claude helpers immediately (WP-2514).
+		for _, hr := range a.HelperRuns {
+			if (hr.State == "skipped" || hr.State == "failed") && PlanLimitText(hr.Error) && !strings.Contains(strings.ToLower(hr.Error), "rate limit") {
+				s.auditSpent.note(s.now(), a.ownerID, claudeCLI, "haiku")
+				break
+			}
+		}
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
 		a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 		if err == nil {
@@ -1644,8 +1682,11 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	case "expired":
 		att.Outcome, att.Error, att.Outage = "unavailable", runnerUntakenError, true
-		if j.StartedAt > 0 {
+		switch {
+		case j.StartedAt > 0:
 			att.Error = runnerSilentError
+		case expiredInHold(j.State, j.Error):
+			att.Error = auditHeldError
 		}
 	default:
 		att.Outcome, att.Error = auditFailureKind(j), excerpt(jobWhy(j), 300)
@@ -1697,14 +1738,17 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	// review-round audits hand off to planReview's dedicated Claude reviewer
 	// (or the session's own review).
 	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && (gwErr != gatewayNoModelAtBar || noBar)) || j.State == "expired")
-	// If a local fallback model appended after gateway/audit hit a usage limit,
-	// let tryLocalAuditFallback advance to the next eligible fallback immediately,
-	// preserving any family waiver earned by this pass's gateway attempt.
-	localFallbackSpent := (m == claudeSonnetAuditModel || m == antigravitySonnetAuditModel) && att.Outcome == "spent" && slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI })
-	if localFallbackSpent && waiver == "" {
+	// If a local fallback model appended after gateway/audit hit a usage limit
+	// (or Antigravity Sonnet failed/was busy), let tryLocalAuditFallback advance
+	// to the next eligible fallback immediately, preserving any family waiver
+	// earned by this pass's gateway attempt (WP-2514).
+	localFallbackNext := slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI }) &&
+		((m == claudeSonnetAuditModel && att.Outcome == "spent") ||
+			(m == antigravitySonnetAuditModel && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "unavailable")))
+	if localFallbackNext && waiver == "" {
 		waiver = priorGatewayWaiver(a)
 	}
-	fallbackEligible := gatewayFault || localFallbackSpent
+	fallbackEligible := gatewayFault || localFallbackNext
 	switch {
 	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
 		if fallbackEligible && s.tryLocalAuditFallback(ctx, a, nil, waiver) {
@@ -2001,10 +2045,14 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 	if s.auditModelSpent(ctx, a.ownerID, cand, s.now()) {
 		return false
 	}
-	// Never silently append claude/sonnet onto a pre-PR review audit when Claude
-	// quota is nearing exhaustion or long-paused (WP-2393): let planReview route
-	// to another competent non-Claude model or defer with a follow-up task.
-	if cand.CLI == claudeCLI && a.Purpose == AuditReview && a.ownerID != 0 {
+	if cand.CLI == assessorCLI && !nonGatewayModelMeetsBar(cand, a.Weakest) {
+		return false
+	}
+	// Never silently append a local fallback onto a pre-PR review audit when
+	// Claude quota is nearing exhaustion or long-paused (WP-2393): let
+	// planReview route to another competent non-Claude model or defer with a
+	// follow-up task.
+	if a.Purpose == AuditReview && a.ownerID != 0 {
 		pid := s.resolveQuotaProjectID(ctx, a.projectID, 0, a.Repo)
 		if pid != 0 {
 			if dec, _, err := s.roundQuotaDecision(ctx, a.ownerID, pid); err == nil && dec.Low {
@@ -2051,6 +2099,17 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 			return false
 		}
 		repo = &stepRepo{Forge: f, Repo: a.Repo}
+	}
+	if cand.CLI == claudeCLI {
+		// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+		if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+			if readFault(qerr) {
+				s.log.WarnContext(ctx, "read Claude quota for local audit fallback", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+			}
+		} else if hold != nil {
+			s.log.InfoContext(ctx, "skipping local Claude audit fallback: Claude quota held", "audit", a.ID, "owner", a.ownerID, "kind", hold.Kind)
+			return false
+		}
 	}
 	// The whole job: hasOnlineRunner passes one that doesn't read as a job.
 	raw, _ := json.Marshal(auditJob(a, repo, cand))
@@ -2199,7 +2258,7 @@ func (s *Service) owesRerun(ctx context.Context, a *CodeAudit) (bool, error) {
 		if refusedEscalation(x) {
 			continue
 		}
-		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError
+		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError || x.Error == auditHeldError
 		if x.Rerun || x.Round == a.Retries && slow {
 			return false, nil
 		}
@@ -2288,6 +2347,10 @@ const runnerSilentError = "the runner that took it went silent and never reporte
 // runnerUntakenError is the error of an attempt whose job expired with no
 // runner having taken it.
 const runnerUntakenError = "no runner took it within a day"
+
+// auditHeldError is the error of an attempt whose job expired while Claude
+// quota held it back from every runner, or couldn't be read (expiredInHold).
+const auditHeldError = "it expired while Claude quota held it back or couldn't be read"
 
 // jobWhy is a failed job's reason in a line.
 func jobWhy(j *stepJob) string {
@@ -2525,7 +2588,8 @@ func (s *Service) CheckAudits(ctx context.Context) {
 }
 
 // passQueuedAudit moves an audit on to its chain's next model when no runner
-// took the job of its current one in auditRunnerWait. The chain's last model
+// took the job of its current one in auditRunnerWait, for want of a runner or
+// because Claude quota held it. The chain's last model
 // keeps waiting, as does the gateway's job, which a runner only relays.
 func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 	unlock := s.auditLocks.lock(id)
@@ -2534,8 +2598,11 @@ func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 		unlock()
 		return
 	}
-	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(a.chain[a.Slot]), Job: jobID, Round: a.Retries, Outcome: "unavailable",
-		Error: "no runner took it in " + ShortDuration(auditRunnerWait), Outage: true, At: s.nowMS()})
+	m, why := a.chain[a.Slot], "no runner took it in "+ShortDuration(auditRunnerWait)
+	if hold := s.jobQuotaHold(ctx, jobID, a.ownerID, JobAudit, auditSource, m.CLI); hold != nil {
+		why = "Claude quota held it back (" + excerpt(hold.Reason, 200) + ")"
+	}
+	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Job: jobID, Round: a.Retries, Outcome: "unavailable", Error: why, Outage: true, At: s.nowMS()})
 	var taken bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var state string

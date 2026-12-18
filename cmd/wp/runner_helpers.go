@@ -359,7 +359,7 @@ func (e *helperEnv) callHelper(ctx context.Context, model, prompt, schema string
 	default:
 		res, err = e.haikuRunModelMetrics(ctx, model, prompt, schema, limit)
 	}
-	if err != nil && core.PlanLimitText(err.Error()) {
+	if err != nil && core.PlanLimitText(err.Error()) && !strings.Contains(strings.ToLower(err.Error()), "rate limit") {
 		e.mu.Lock()
 		if e.limitMsg == "" {
 			e.limitMsg = excerpt(err.Error(), 240)
@@ -1004,6 +1004,8 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 				why = cutNotRead + ": the check ran out of time"
 			case errors.Is(rd.err, errHelperStopped):
 				why = cutNotRead + ": the job was stopped"
+			case errors.Is(rd.err, errHelperLimit):
+				why = cutNotRead + ": Claude usage limit reached"
 			case rd.err != nil:
 				why = cutFailed + ": " + excerpt(rd.err.Error(), 300)
 			case rd.verdict == "refuted":
@@ -1680,7 +1682,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			delete(f, "verdict_note")
 		}
 	}
-	nfail, nfail2, nstop := 0, 0, 0
+	nfail, nfail2, nstop, nskip := 0, 0, 0, 0
 	var first error
 	for k := range order {
 		r.addMetrics(items[k].tokens, "", items[k].calls)
@@ -1703,6 +1705,11 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 			}
 		case errors.Is(items[k].err, errHelperStopped):
 			nstop++
+		case errors.Is(items[k].err, errHelperLimit):
+			nskip++
+			if first == nil {
+				first = items[k].err
+			}
 		default:
 			nfail++
 			if first == nil {
@@ -1713,13 +1720,18 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 	switch {
 	case nstop > 0:
 		r.State, r.Error = "stopped", fmt.Sprintf("%d of %d checks stopped with the job.", nstop, len(order))
+	case nskip == len(order):
+		r.State, r.Error = "skipped", excerpt(fmt.Sprintf("%d of %d checks skipped: %v", nskip, len(order), first), 500)
 	case nfail == len(order):
 		r.State = "failed"
-	case nfail+nfail2 > 0:
+	case nfail+nfail2+nskip > 0:
 		r.State = "partial"
 	}
 	if nfail > 0 {
 		r.Error = excerpt(strings.TrimSpace(r.Error+fmt.Sprintf(" %d of %d checks failed: %v", nfail, len(order), first)), 500)
+	}
+	if nskip > 0 && nskip < len(order) {
+		r.Error = excerpt(strings.TrimSpace(r.Error+fmt.Sprintf(" %d of %d checks skipped: %v", nskip, len(order), first)), 500)
 	}
 	if nfail2 > 0 {
 		r.Error = excerpt(strings.TrimSpace(r.Error+fmt.Sprintf(" %d second ask(s) of a refuted finding failed, so it stands unsupported: %v", nfail2, first)), 500)
@@ -2124,8 +2136,11 @@ func (e *helperEnv) combine(ctx context.Context, findings []any, leads []panelLe
 	titles := reviewerTitles(findings)
 	if err != nil {
 		run.State, run.Error = "failed", excerpt("The panel's problems went in unmerged: "+err.Error(), 500)
-		if errors.Is(err, errHelperStopped) {
+		switch {
+		case errors.Is(err, errHelperStopped):
 			run.State = "stopped"
+		case errors.Is(err, errHelperLimit):
+			run.State = "skipped"
 		}
 		out, same = unmerged(leads, findings)
 	} else {

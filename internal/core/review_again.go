@@ -2940,7 +2940,7 @@ const (
 
 // checkChain is the check's model: Claude Code's Haiku on the person's
 // runner, read-only, as the round's Claude reviewer runs (roundStakes.reviewer).
-var checkChain = []AgentModel{{CLI: "claude", Model: "haiku"}}
+var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
 
 // shortCheckSHA normalizes sha to a 7..12-char lowercase hex prefix for
 // commit-keyed check audit request_keys ("" when sha is not valid hex).
@@ -3331,14 +3331,10 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 	if g != nil && g.x != nil {
 		model = g.x.Model
 	}
-	chain := checkChain
-	if owner != 0 && s.auditModelSpent(ctx, owner, checkChain[0], s.now()) {
-		chain = []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel, checkChain[0]}
-	}
 	off := false
 	a, err = s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
 		Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
-		requestKey: requestKey, purpose: AuditCheck, chain: chain, owner: owner, authorModel: model, claims: claims})
+		requestKey: requestKey, purpose: AuditCheck, chain: checkChain, owner: owner, authorModel: model, claims: claims})
 	if err != nil {
 		return nil, "", due, err
 	}

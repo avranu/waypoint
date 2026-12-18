@@ -1,14 +1,15 @@
 package core
 
 import (
-	"regexp"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 var (
-	pastedOpenRE = regexp.MustCompile(`^<pasted_content(\s[^>\n]*)?>`)
-	pastedIDRE   = regexp.MustCompile(`\bid="([^"]*)"`)
-	pastedTagsRE = regexp.MustCompile(`</?pasted_content(?:\s[^>\n]*)?>`)
+	pastedOpenRE = lazyre.New(`^<pasted_content(\s[^>\n]*)?>`)
+	pastedIDRE   = lazyre.New(`\bid="([^"]*)"`)
+	pastedTagsRE = lazyre.New(`</?pasted_content(?:\s[^>\n]*)?>`)
 )
 
 // UnwrapPasted is the text a prompt that is one paste holds. Claude Code

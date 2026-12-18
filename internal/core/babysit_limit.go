@@ -95,6 +95,14 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	jobCLI := s.roundJobCLI(ctx, b.Rounds[i])
+	limitKey := jobCLI
+	limitPool := quotaPoolForCLI(jobCLI, cmp(b.Rounds[i].Ran, b.Rounds[i].Model))
+	// Non-assessor Antigravity fallback rounds track limits per pool
+	// (antigravity:3p vs antigravity:gemini) so a 3P Sonnet limit falls
+	// through to Gemini Neon instead of blocking all of Antigravity (WP-2514).
+	if jobCLI == assessorCLI && !b.Rounds[i].Assessor && limitPool != "" {
+		limitKey = limitPool
+	}
 	until, known := s.now(), true
 	_, escalated := escalationOf(input)
 	if escalated && !fableMissing(msg) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
@@ -105,11 +113,16 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		escalated = false
 	}
 	if !escalated {
-		// Only a Claude Code round's limit is the owner's Claude quota: an
-		// Antigravity (assessor) round's isn't read off it (WP-2394).
-		until, known = s.limitLifts(ctx, b.ownerID, msg, jobCLI == claudeCLI)
+		if jobCLI == claudeCLI {
+			until, known = s.limitLifts(ctx, b.ownerID, msg, true)
+		} else if !b.Rounds[i].Assessor && limitPool != "" {
+			until, known = s.limitLiftsPool(ctx, b.ownerID, msg, limitPool)
+		} else {
+			// Assessor round's limit isn't read off Claude's quota (WP-2394).
+			until, known = s.limitLifts(ctx, b.ownerID, msg, false)
+		}
 	}
-	tries := b.limits[jobCLI].Tries
+	tries := b.limits[limitKey].Tries
 	if !known {
 		if tries >= limitTries {
 			s.log.Info("babysit round hit a limit again with no reset known; counted", "babysit", b.ID, "round", b.Rounds[i].N, "job", jobID, "err", excerpt(msg, 200))
@@ -122,10 +135,10 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		b.limits = map[string]cliLimit{}
 	}
 	// An escalated round that was refused retries immediately on its asked-for
-	// model (until == now); preserve any later existing backoff on jobCLI
+	// model (until == now); preserve any later existing backoff on limitKey
 	// (e.g. a real Antigravity assessor limit already recorded in b.limits).
-	if prev := b.limits[jobCLI]; !escalated || prev.Until <= until.UnixMilli() {
-		b.limits[jobCLI] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
+	if prev := b.limits[limitKey]; !escalated || prev.Until <= until.UnixMilli() {
+		b.limits[limitKey] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
 	}
 	// The fault wait holds rounds on every CLI (roundRunnerWait), so this one
 	// only ran because it was over; that it ran ends the faults in a row.
@@ -181,12 +194,20 @@ func restoreStreaks(b *Babysit, r BabysitRound) {
 // reset of a quota window their status line last read as full (a Claude Code
 // round's limit only), else in limitRetry, which reports known false.
 func (s *Service) limitLifts(ctx context.Context, uid int64, msg string, claude bool) (time.Time, bool) {
+	pool := ""
+	if claude {
+		pool = QuotaPoolClaude
+	}
+	return s.limitLiftsPool(ctx, uid, msg, pool)
+}
+
+func (s *Service) limitLiftsPool(ctx context.Context, uid int64, msg, pool string) (time.Time, bool) {
 	now := s.now()
 	if t, ok := limitResetIn(msg, now); ok && t.Sub(now) <= 8*24*time.Hour {
 		return t, true
 	}
-	if claude {
-		if until := s.quotaFullUntil(ctx, uid, now); !until.IsZero() {
+	if pool != "" {
+		if until := s.quotaFullUntilPool(ctx, uid, pool, now); !until.IsZero() {
 			return until, true
 		}
 	}

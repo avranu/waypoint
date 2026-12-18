@@ -1320,11 +1320,31 @@ func TestHelpersCircuitBreakOnClaudeUsageLimit(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("verify made %d helper calls on weekly limit, want 1 (no per-finding fan-out)", got)
 	}
+	if len(e.runs) != 1 || e.runs[0].State != "skipped" {
+		t.Fatalf("verify run = %+v, want state \"skipped\"", e.runs)
+	}
 	// Subsequent helper calls on the same helperEnv must short-circuit with 0 execs.
 	if _, err := e.callHelper(context.Background(), "haiku", "next check", "{}", time.Second); !errors.Is(err, errHelperLimit) {
 		t.Fatalf("second callHelper err = %v, want errHelperLimit", err)
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("after circuit break: calls = %d, want 1", got)
+	}
+	// Transient "rate limit" wording must not trip the job-wide plan-limit breaker.
+	var rlCalls atomic.Int32
+	e2 := &helperEnv{
+		run: &jobRun{out: newLogSink()},
+		h:   &auditHelpers{CLI: "claude", Model: "haiku"},
+		exec: func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+			rlCalls.Add(1)
+			return nil, 0, errors.New("You've hit your rate limit")
+		},
+	}
+	if _, err := e2.callHelper(context.Background(), "haiku", "check 1", "{}", time.Second); errors.Is(err, errHelperLimit) {
+		t.Fatalf("transient rate limit tripped plan-limit breaker: %v", err)
+	}
+	_, _ = e2.callHelper(context.Background(), "haiku", "check 2", "{}", time.Second)
+	if got := rlCalls.Load(); got != 2 {
+		t.Fatalf("after transient rate limit: calls = %d, want 2", got)
 	}
 }

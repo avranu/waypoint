@@ -711,6 +711,10 @@ func (s *Service) SetAutopilot(ctx context.Context, a *Actor, project string, in
 	if err != nil {
 		return nil, err
 	}
+	if !turnedOff {
+		s.wakeQuotaHeldBabysits(ctx, uid)
+		s.kickRunners()
+	}
 	if len(heldKeys) > 0 {
 		title := "Autopilot off: " + heldKeys[0] + "'s review still runs"
 		if len(heldKeys) > 1 {

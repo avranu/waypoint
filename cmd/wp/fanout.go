@@ -715,7 +715,7 @@ func fanoutEnded(outcome, transcript string, spent float64) {
 	if id == 0 || len(keys) == 0 {
 		return
 	}
-	exe, err := os.Executable()
+	exe, err := selfExe()
 	if err != nil {
 		return
 	}

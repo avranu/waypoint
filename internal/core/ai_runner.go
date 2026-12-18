@@ -182,7 +182,7 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		return nil, 0, false
 	}
 	for _, candidate := range localReviewFallbackCLIs {
-		if candidate.CLI == claudeCLI && s.quotaFullUntil(ctx, owner, s.now()).After(s.now()) {
+		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, s.now()) {
 			continue
 		}
 		var ready, sawDraining bool
@@ -381,6 +381,16 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 	ownerUser, denied := s.runnerOwnerCheck(ctx, sc.owner, sc.projectID)
 	if denied != "" {
 		return fail("unavailable", denied, nil)
+	}
+	if strings.EqualFold(cm.CLI, "claude") {
+		// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+		if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, sc.owner, sc.projectID); qerr != nil {
+			if readFault(qerr) {
+				s.log.WarnContext(ctx, "read Claude quota for bot runner attempt", "owner", sc.owner, "project", sc.projectID, "err", qerr)
+			}
+		} else if hold != nil {
+			return fail("unavailable", "Claude quota is held: "+hold.Reason, nil)
+		}
 	}
 	owner := ownerUser.DisplayName
 	runners, err := s.ownerRunners(ctx, sc.owner)

@@ -63,8 +63,10 @@ func roundCLI(r rung) string {
 }
 
 // claudeQuotaExhausted reports whether b's owner's Claude Code quota is known
-// exhausted right now (either a recorded Claude usage limit on b, or a quota
-// window reading >=99% whose reset hasn't passed).
+// exhausted right now (recorded Claude usage limit on b, or >=99% quota sample
+// whose reset hasn't passed). Temporary WP-2460 burst/pace holds (babysitHeld
+// below 99%) are left to WP-2460's resting flow rather than triggering
+// Antigravity fallback (WP-2514).
 func (s *Service) claudeQuotaExhausted(ctx context.Context, b *Babysit) bool {
 	if s.limitWait(ctx, b, claudeCLI) != "" {
 		return true
@@ -73,61 +75,78 @@ func (s *Service) claudeQuotaExhausted(ctx context.Context, b *Babysit) bool {
 }
 
 // resolveRoundFallback returns the effective CLI, fallback model, and optional
-// quota-exhaustion wait message for a planned round when Claude Code quota is
-// exhausted (WP-2514). When Claude is exhausted, Antigravity is not
-// usage-limited on b, and owner has an online signed-in Antigravity runner:
-//   - rungBase (normal Sonnet round) prefers Antigravity Claude Sonnet 5.5
-//     (antigravity:3p pool) and falls through to Antigravity Gemini 4 Neon
-//     (antigravity:gemini pool) if antigravity:3p is full.
-//   - rungStrong (escalated round) uses Antigravity Gemini 4 Neon directly.
+// wait message for a planned round when Claude Code quota is exhausted or held
+// (WP-2514). When Claude is exhausted and owner has an online signed-in
+// Antigravity runner:
+//   - rungBase prefers Antigravity Claude Sonnet 5.5 (antigravity:3p) and falls
+//     through to Antigravity Gemini 4 Neon (antigravity:gemini) if 3P is full
+//     or usage-limited.
+//   - rungStrong prefers Antigravity Gemini 4 Neon and falls through to
+//     Antigravity Claude Sonnet 5.5 if Gemini is full or usage-limited.
 //
-// When Claude is exhausted and Antigravity cannot take the round right now
-// (Antigravity is usage-limited on b, all eligible Antigravity pools are full,
-// or no Antigravity runner is available while Claude quota is proactively
-// >=99%), fallbackWait holds the round cleanly until the earliest lift instead
-// of dispatching a doomed Claude job or handing over an Antigravity-only owner.
-func (s *Service) resolveRoundFallback(ctx context.Context, b *Babysit, r rung) (cli, model, fallbackWait string, fellBack bool) {
+// If no Antigravity runner is ready, it returns plannedCLI with fallbackWait=""
+// so existing runner-grace, handover, and WP-2460 babysitHeld logic governs.
+// If an Antigravity runner IS ready but every eligible Antigravity pool is
+// limited or full, fallbackWait holds cleanly until the earliest lift across
+// Claude and Antigravity.
+func (s *Service) resolveRoundFallback(ctx context.Context, b *Babysit, pr *PullRequest, r rung) (cli, model, fallbackWait string, fellBack bool) {
 	plannedCLI := roundCLI(r)
 	if plannedCLI != claudeCLI || !s.claudeQuotaExhausted(ctx, b) {
 		return plannedCLI, "", "", false
 	}
-	now := s.now()
-	claudeWait := s.limitWait(ctx, b, claudeCLI)
-	claudeUntil := s.quotaFullUntil(ctx, b.ownerID, now)
-	if claudeWait == "" && claudeUntil.After(now) {
-		claudeWait = fmt.Sprintf("%s's %s quota is full; the next round goes after %s", cmp(b.Owner.DisplayName, "its owner"), cliLabel(claudeCLI), formatQuotaWait(claudeUntil, now))
-	}
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	if err != nil || !slices.ContainsFunc(runners, cliReady(assessorCLI)) {
-		return plannedCLI, "", claudeWait, false
+		return plannedCLI, "", "", false
+	}
+	now := s.now()
+	var earliest time.Time
+	var earliestWait string
+	consider := func(at time.Time, wait string) {
+		if !at.After(now) || wait == "" {
+			return
+		}
+		if earliest.IsZero() || at.Before(earliest) {
+			earliest, earliestWait = at, wait
+		}
+	}
+	if claudeWait := s.limitWait(ctx, b, claudeCLI); claudeWait != "" {
+		consider(msTime(b.limits[claudeCLI].Until), claudeWait)
+	}
+	if until := s.quotaFullUntil(ctx, b.ownerID, now); until.After(now) {
+		consider(until, fmt.Sprintf("%s's %s quota is full; the next round goes after %s", cmp(b.Owner.DisplayName, "its owner"), cliLabel(claudeCLI), formatQuotaWait(until, now)))
+	}
+	if pr != nil {
+		if hold := s.babysitHeld(ctx, b, pr); hold != nil && hold.Until.After(now) {
+			consider(hold.Until, babysitQuotaWaitText(hold, now))
+		}
 	}
 	if agWait := s.limitWait(ctx, b, assessorCLI); agWait != "" {
-		return assessorCLI, "", agWait, false
+		consider(msTime(b.limits[assessorCLI].Until), agWait)
+		return assessorCLI, "", cmp(earliestWait, agWait), false
 	}
-	candidates := []string{assessorModel}
+	candidates := []string{assessorModel, antigravitySonnetAuditModel.Model}
 	if r == rungBase {
 		candidates = []string{antigravitySonnetAuditModel.Model, assessorModel}
 	}
-	var earliestReset time.Time
 	for _, m := range candidates {
 		pool := quotaPoolForCLI(assessorCLI, m)
-		until := s.quotaFullUntilPool(ctx, b.ownerID, pool, now)
-		if pool != "" && until.After(now) {
-			if earliestReset.IsZero() || until.Before(earliestReset) {
-				earliestReset = until
+		if pool != "" {
+			if pWait := s.limitWait(ctx, b, pool); pWait != "" {
+				consider(msTime(b.limits[pool].Until), pWait)
+				continue
 			}
-			continue
+			if until := s.quotaFullUntilPool(ctx, b.ownerID, pool, now); until.After(now) {
+				consider(until, fmt.Sprintf("%s's %s and %s quotas are full; the next round goes after %s",
+					cmp(b.Owner.DisplayName, "its owner"), cliLabel(claudeCLI), cliLabel(assessorCLI), formatQuotaWait(until, now)))
+				continue
+			}
 		}
 		return assessorCLI, m, "", true
 	}
-	if claudeUntil.After(now) && (earliestReset.IsZero() || claudeUntil.Before(earliestReset)) {
-		earliestReset = claudeUntil
+	if earliestWait != "" {
+		return assessorCLI, "", earliestWait, false
 	}
-	if !earliestReset.IsZero() {
-		return assessorCLI, "", fmt.Sprintf("%s's %s and %s quotas are full; the next round goes after %s",
-			cmp(b.Owner.DisplayName, "its owner"), cliLabel(claudeCLI), cliLabel(assessorCLI), formatQuotaWait(earliestReset, now)), false
-	}
-	return plannedCLI, "", claudeWait, false
+	return plannedCLI, "", "", false
 }
 
 // roundRanCLI returns the CLI that executed historical round r. Pre-WP-2394
@@ -160,7 +179,7 @@ func roundNeededCLI(r BabysitRound) string {
 
 // cliLabel is a CLI's name as the unavailable and wait texts say it.
 func cliLabel(cli string) string {
-	if cli == assessorCLI {
+	if cli == assessorCLI || strings.HasPrefix(cli, assessorCLI+":") {
 		return "Antigravity"
 	}
 	return "Claude Code"
