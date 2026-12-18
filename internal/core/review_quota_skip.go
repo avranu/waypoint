@@ -2197,6 +2197,14 @@ const quotaResetDedupeWindowMS = int64(time.Hour / time.Millisecond)
 // readings before reading the meter and again atomically inside the write
 // transaction.
 func (s *Service) recordMidTurnQuotaExhaustion(ctx context.Context, userID, projectID, issueID, roundID, prID, sessionID int64, repo, branch, headSHA, trigger, window, detail string, resetAt int64) {
+	if userID != 0 {
+		now := s.now()
+		until := now.Add(auditCLISpentCooldown)
+		if resetAt > now.UnixMilli() {
+			until = msTime(resetAt)
+		}
+		s.auditSpent.noteUntil(now, until, userID, claudeCLI, "")
+	}
 	s.recordMidTurnQuotaExhaustionAt(ctx, userID, projectID, issueID, roundID, prID, sessionID, repo, branch, headSHA, trigger, window, detail, resetAt, s.nowMS())
 }
 

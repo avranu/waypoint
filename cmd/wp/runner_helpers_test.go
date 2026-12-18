@@ -1347,4 +1347,41 @@ func TestHelpersCircuitBreakOnClaudeUsageLimit(t *testing.T) {
 	if got := rlCalls.Load(); got != 2 {
 		t.Fatalf("after transient rate limit: calls = %d, want 2", got)
 	}
+
+	// 5086.7: Gateway checkpoint round-trip preserves the helper usage-limit breaker.
+	hit, msg := e.snapshotLimit()
+	if !hit || !strings.Contains(msg, "weekly limit") {
+		t.Fatalf("snapshotLimit() = (%v, %q), want (true, weekly limit message)", hit, msg)
+	}
+	cp := gatewayCheckpoint{HelperLimitHit: hit, HelperLimitMsg: msg}
+	rawCP, err := json.Marshal(cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restoredCP gatewayCheckpoint
+	if err := json.Unmarshal(rawCP, &restoredCP); err != nil {
+		t.Fatal(err)
+	}
+	var resumedCalls atomic.Int32
+	resumed := &helperEnv{
+		run: &jobRun{out: newLogSink()},
+		h:   &auditHelpers{CLI: "claude", Model: "haiku", Verify: true},
+		exec: func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+			resumedCalls.Add(1)
+			return nil, 0, errors.New("must not be called after restored limit breaker")
+		},
+	}
+	resumed.restoreLimit(restoredCP.HelperLimitHit, restoredCP.HelperLimitMsg)
+	if _, err := resumed.callHelper(context.Background(), "haiku", "post-restart check", "{}", time.Second); !errors.Is(err, errHelperLimit) {
+		t.Fatalf("post-restart callHelper err = %v, want errHelperLimit", err)
+	}
+	resumed.verify(context.Background(), map[string]any{
+		"structured": json.RawMessage(`{"findings":[{"title":"F1","path":"a.go","line":1,"severity":"high","problem":"p1"}]}`),
+	}, 0)
+	if got := resumedCalls.Load(); got != 0 {
+		t.Fatalf("post-restart helper calls = %d, want 0", got)
+	}
+	if len(resumed.runs) != 1 || resumed.runs[0].State != "skipped" {
+		t.Fatalf("post-restart verify runs = %+v, want skipped", resumed.runs)
+	}
 }

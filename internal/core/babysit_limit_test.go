@@ -419,4 +419,169 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 			t.Fatalf("heldMakerForRound(antigravity/gemini-4-neon-high) = %q, want %q", got.name, heldMakerGemini.name)
 		}
 	})
+
+	// 5086.2: Antigravity-only owner stays on Antigravity after Claude quota resets.
+	t.Run("antigravity-only owner stays on antigravity after claude quota lifts", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		yes := true
+		be.runner(be.admin, "agonly", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
+		})
+		now := be.clockNow()
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's')`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(2*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.start(be.open())
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		b := be.babysit()
+		if b.JobID == 0 || be.jobInput(b.JobID).CLI != assessorCLI {
+			t.Fatalf("round 1 while exhausted: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+		}
+		be.finish(b.JobID, false)
+		// Clear Claude exhaustion (advance past reset and insert healthy sample).
+		be.setClock(now.Add(3 * time.Hour))
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 5, ?, 's')`,
+			be.admin.User.ID, be.clockNow().UnixMilli(), QuotaPoolClaude, be.clockNow().Add(7*24*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.runner(be.admin, "agonly", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
+		})
+		be.push("8888888bbbb")
+		be.ci("8888888bbbb", CheckFailed)
+		b = be.babysit()
+		if b.JobID == 0 || b.State == BabysitNeedsPerson {
+			t.Fatalf("after claude quota lifted on antigravity-only owner: job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+		}
+		if in := be.jobInput(b.JobID); in.CLI != assessorCLI {
+			t.Fatalf("round 2 CLI = %q, want %q", in.CLI, assessorCLI)
+		}
+	})
+
+	// 5086.3: Claude-exhausted babysit with only a Claude runner online must not dispatch a doomed Claude job.
+	t.Run("claude-only runner waits instead of dispatching doomed claude job at 100% quota", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		yes := true
+		claudeOnly := func() {
+			be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+				r.CLIs = []RunnerCLI{{Name: claudeCLI, Version: "2.1", SignedIn: &yes}}
+			})
+		}
+		claudeOnly()
+		now := be.clockNow()
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's')`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(24*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.start(be.open())
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		claudeOnly()
+		be.step()
+		b := be.babysit()
+		if b.JobID != 0 || len(be.jobs()) != 0 {
+			t.Fatalf("doomed claude job was enqueued at 100%% quota: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
+		}
+		if b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
+			t.Fatalf("expected resting quota wait with default policy, got state=%s wait=%q", b.State, b.Wait)
+		}
+		// Also verify when WP-2460 quota limits are off (babysitHeld == nil),
+		// resolveRoundFallback still holds on the 100% sample instead of dispatching Claude.
+		offUntil := be.clockNow().Add(2 * time.Hour)
+		if _, err := be.s.SetAutopilot(be.ctx, be.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		claudeOnly()
+		be.step()
+		b = be.babysit()
+		if b.JobID != 0 || len(be.jobs()) != 0 {
+			t.Fatalf("doomed claude job enqueued with quota limits off: job=%d jobs=%d state=%s wait=%q", b.JobID, len(be.jobs()), b.State, b.Wait)
+		}
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "quota is full") {
+			t.Fatalf("expected watching quota wait with policy off, got state=%s wait=%q", b.State, b.Wait)
+		}
+	})
+
+	// 5086.6: Unclaimed queued Claude round is withdrawn when quota becomes exhausted and falls back to Antigravity.
+	t.Run("queued claude round withdrawn when quota becomes exhausted", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.start(be.open())
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		b := be.babysit()
+		firstJob := b.JobID
+		if firstJob == 0 || be.jobInput(firstJob).CLI != claudeCLI {
+			t.Fatalf("initial queued job = %d (%q), want claude", firstJob, be.jobInput(firstJob).CLI)
+		}
+		// Leave job unclaimed; Claude quota now reads 100%.
+		now := be.clockNow()
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's')`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(24*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.runnerOnline()
+		be.step()
+		var oldState string
+		if err := be.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, firstJob).Scan(&oldState); err != nil {
+			t.Fatal(err)
+		}
+		if oldState != "cancelled" {
+			t.Fatalf("queued claude job %d state = %q, want cancelled", firstJob, oldState)
+		}
+		b = be.babysit()
+		if b.JobID == 0 || b.JobID == firstJob || be.jobInput(b.JobID).CLI != assessorCLI {
+			t.Fatalf("expected antigravity replacement job, got job=%d state=%s wait=%q", b.JobID, b.State, b.Wait)
+		}
+	})
+
+	// 5086.10 & 5086.11: Assessor Antigravity Gemini limit uses antigravity:gemini pool reset
+	// time AND does not block 3P Sonnet fallback on rungBase.
+	t.Run("assessor gemini limit uses pool reset and does not block 3p sonnet fallback", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.toAssessor()
+		if in := be.jobInput(b.JobID); in.CLI != assessorCLI || in.Model != assessorModel {
+			t.Fatalf("expected assessor round, got %s/%s", in.CLI, in.Model)
+		}
+		// Insert antigravity:gemini sample at 100% resetting 8h out.
+		now := be.clockNow()
+		gemReset := now.Add(8 * time.Hour).Truncate(time.Millisecond)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's')`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, gemReset.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		// Fail assessor round with a usage-limit error that has no reset timestamp.
+		be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
+		b = be.babysit()
+		if got := b.limits[assessorCLI].Until; got != gemReset.UnixMilli() {
+			t.Fatalf("assessor b.limits[antigravity].Until = %v, want pool reset %v (not 30m limitRetry)", msTime(got), gemReset)
+		}
+		// Now exhaust Claude quota and ask resolveRoundFallback + roundRunnerWaitFor
+		// for rungBase: 3P Sonnet must NOT be blocked by the assessor Gemini limit.
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 100, ?, 's')`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(48*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.runnerOnline()
+		cli, model, fbWait, fellBack := be.s.resolveRoundFallback(be.ctx, b, pr, rungBase)
+		if !fellBack || cli != assessorCLI || model != antigravitySonnetAuditModel.Model || fbWait != "" {
+			t.Fatalf("resolveRoundFallback(rungBase) = (%q, %q, %q, %v); want (%q, %q, \"\", true)",
+				cli, model, fbWait, fellBack, assessorCLI, antigravitySonnetAuditModel.Model)
+		}
+		if rw := be.s.roundRunnerWaitFor(be.ctx, b, pr, cli, model); rw != "" {
+			t.Fatalf("roundRunnerWaitFor(antigravity 3p) = %q, want empty (assessor gemini limit must not block 3p)", rw)
+		}
+	})
 }

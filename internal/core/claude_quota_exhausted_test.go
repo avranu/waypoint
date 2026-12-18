@@ -225,7 +225,7 @@ func TestGetReviewQuotaStatsHandlesNullWorkLogCounts(t *testing.T) {
 }
 
 // Regression tests for WP-2514 adversarial review findings:
-// 1. Quota-omitted helpers set helpers_omitted="quota" so ranWithoutPanel returns false.
+// 1. Quota-omitted helpers set helpers_omitted="quota" and ranWithoutPanel truthfully returns true.
 // 2. auditModelSpent shares claudeCLI spent cooldown across models (sonnet -> haiku helpers).
 // 3. Multi-pool Antigravity chain (AuditCheck) skips full antigravity:3p to healthy antigravity:gemini.
 // 4. priorGatewayWaiver preserves earned no_model_at_bar waiver across a spent intermediate fallback.
@@ -252,7 +252,7 @@ func TestClaudeExhaustedAuditEdgeCases(t *testing.T) {
 	}
 
 	// 2. AuditCheck-like multi-pool Antigravity chain skips spent antigravity:3p to healthy antigravity:gemini,
-	//    omits Claude helpers with helpers_omitted="quota", and ranWithoutPanel returns false.
+	//    omits Claude helpers with helpers_omitted="quota", and ranWithoutPanel returns true.
 	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
 		e.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravity3P, "seven_day", 100.0, now.Add(24*time.Hour).UnixMilli(), "agbox"); err != nil {
 		t.Fatal(err)
@@ -287,12 +287,8 @@ func TestClaudeExhaustedAuditEdgeCases(t *testing.T) {
 		t.Fatalf("helpers = %+v, helpers_omitted = %q; want nil and \"quota\"", in.Helpers, in.HelpersOmitted)
 	}
 	stripped, err := e.s.ranWithoutPanel(e.ctx, got)
-	if err != nil || stripped {
-		t.Fatalf("ranWithoutPanel(quota-omitted) = %v, %v; want false, nil", stripped, err)
-	}
-	bareJob, err := e.s.jobRanWithoutPanel(e.ctx, got)
-	if err != nil || !bareJob {
-		t.Fatalf("jobRanWithoutPanel(quota-omitted) = %v, %v; want true, nil", bareJob, err)
+	if err != nil || !stripped {
+		t.Fatalf("ranWithoutPanel(quota-omitted) = %v, %v; want true, nil", stripped, err)
 	}
 
 	// 3. priorGatewayWaiver recovers no_model_at_bar across an intermediate spent local fallback.
@@ -321,4 +317,224 @@ func TestClaudeExhaustedAuditEdgeCases(t *testing.T) {
 			t.Errorf("antigravityEffortForModel(%q) = %q, want %q", model, gotE, want)
 		}
 	}
+}
+
+// Regression tests for round-1 audit findings 5086.4, 5086.5, 5086.8, 5086.9, 5086.12.
+func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
+	// 5086.4: Antigravity-only owner can start an AuditCheck without a Claude runner.
+	t.Run("mark-check starts on antigravity-only runner", func(t *testing.T) {
+		e := newBabysitEnv(t)
+		yes := true
+		e.runner(e.admin, "agonly-audit", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		e.s.auditSpent.note(e.clockNow(), e.admin.User.ID, claudeCLI, "haiku")
+		chain := e.s.checkChainFor(e.ctx, e.admin.User.ID)
+		if len(chain) == 0 || chain[0].CLI != assessorCLI {
+			t.Fatalf("checkChainFor(antigravity-only) = %+v, want antigravity chain", chain)
+		}
+		a, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-check", Base: "main",
+			Instructions: "check marks", purpose: AuditCheck, chain: chain, owner: e.admin.User.ID,
+		})
+		if err != nil {
+			t.Fatalf("RequestAudit(AuditCheck) on antigravity-only owner failed: %v", err)
+		}
+		e.s.Wait()
+		got, err := e.s.GetAudit(e.ctx, e.admin, a.ID)
+		if err != nil || got.JobID == nil {
+			t.Fatalf("AuditCheck not started: got=%+v err=%v", got, err)
+		}
+		var raw string
+		if err := e.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *got.JobID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var in AgentJob
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			t.Fatal(err)
+		}
+		if in.CLI != assessorCLI {
+			t.Fatalf("AuditCheck job CLI = %q, want %q", in.CLI, assessorCLI)
+		}
+	})
+
+	// 5086.5: Claude-only chain [claude/sonnet] falls back to Antigravity when Claude is spent.
+	t.Run("claude-only audit chain falls back to antigravity when claude is spent", func(t *testing.T) {
+		e := newBabysitEnv(t)
+		yes := true
+		e.runner(e.admin, "agbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		e.s.auditSpent.note(e.clockNow(), e.admin.User.ID, claudeCLI, "sonnet")
+		a, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-claude-only", Base: "main",
+			Instructions: "audit", chain: []AgentModel{claudeSonnetAuditModel}, owner: e.admin.User.ID,
+		})
+		if err != nil {
+			t.Fatalf("RequestAudit([claude/sonnet]) failed: %v", err)
+		}
+		e.s.Wait()
+		got, err := e.s.GetAudit(e.ctx, e.admin, a.ID)
+		if err != nil || got.Status != AuditRunning || got.JobID == nil {
+			t.Fatalf("claude-only spent audit did not fall back to antigravity: status=%s err=%q job=%v (readErr=%v)", got.Status, got.Error, got.JobID, err)
+		}
+		var raw string
+		if err := e.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *got.JobID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var in AgentJob
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			t.Fatal(err)
+		}
+		if in.CLI != assessorCLI {
+			t.Fatalf("fallback job CLI = %q, want %q", in.CLI, assessorCLI)
+		}
+	})
+
+	// 5086.8: Partial helper verify run with weekly-limit skip error notes claude/haiku spent.
+	t.Run("partial verify helper limit marks claude spent for next audit", func(t *testing.T) {
+		e := newBabysitEnv(t)
+		yes := true
+		e.runner(e.admin, "agbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		a1, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-h1", Base: "main",
+			Instructions: "audit 1", chain: []AgentModel{antigravityAuditModel}, owner: e.admin.User.ID,
+			helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Verify: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		got1, _ := e.s.GetAudit(e.ctx, e.admin, a1.ID)
+		if got1.JobID == nil {
+			t.Fatal("expected job for audit 1")
+		}
+		resRaw, _ := json.Marshal(map[string]any{
+			"structured": map[string]any{"summary": "ok", "findings": []any{}},
+			"helpers": []AuditHelperRun{{
+				Check: "verify",
+				State: "partial",
+				Error: "2 of 4 checks skipped: skipped: Claude usage limit reached: You've hit your weekly limit",
+			}},
+		})
+		if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+			return t.finishRunnerJob(e.ctx, *got1.JobID, "done", nil, resRaw, "")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		e.s.Wait()
+		if !e.s.auditModelSpent(e.ctx, e.admin.User.ID, AgentModel{CLI: claudeCLI, Model: "haiku"}, e.clockNow()) {
+			t.Fatal("partial helper verify limit did not mark claude/haiku spent")
+		}
+		// Next audit must omit Claude helpers immediately.
+		a2, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-h2", Base: "main",
+			Instructions: "audit 2", chain: []AgentModel{antigravityAuditModel}, owner: e.admin.User.ID,
+			helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Verify: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		got2, _ := e.s.GetAudit(e.ctx, e.admin, a2.ID)
+		var raw2 string
+		if err := e.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *got2.JobID).Scan(&raw2); err != nil {
+			t.Fatal(err)
+		}
+		var in2 AgentJob
+		if err := json.Unmarshal([]byte(raw2), &in2); err != nil {
+			t.Fatal(err)
+		}
+		if in2.Helpers != nil || in2.HelpersOmitted != "quota" {
+			t.Fatalf("second audit helpers=%+v omitted=%q, want nil and \"quota\"", in2.Helpers, in2.HelpersOmitted)
+		}
+	})
+
+	// 5086.9: Babysit weekly limit marks Claude spent so localReviewFallback omits Claude even when quota_samples < 99%.
+	t.Run("babysit weekly limit makes localReviewFallback skip claude before quota_samples reach 99%", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		yes := true
+		be.online = true
+		be.runner(be.admin, "revbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: "opencode", Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine}
+		})
+		pr := be.open()
+		be.start(pr)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		b := be.babysit()
+		if b.JobID == 0 {
+			t.Fatal("expected initial claude babysit job")
+		}
+		// Keep quota_samples below 99%.
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, session) VALUES (?, ?, ?, 'seven_day', 50, ?, 's')`,
+			be.admin.User.ID, be.clockNow().UnixMilli(), QuotaPoolClaude, be.clockNow().Add(48*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.failWith(b.JobID, "claude reported an error: You've hit your weekly limit · resets Dec 19, 5pm (UTC)")
+		rctx := withRunnerScope(be.ctx, &runnerScope{projectID: be.p.ID, owner: be.admin.User.ID})
+		cands, _, _ := be.s.localReviewFallback(rctx, pr, nil)
+		if len(cands) == 0 {
+			t.Fatal("expected opencode candidate from localReviewFallback")
+		}
+		for _, c := range cands {
+			if c.CLI == claudeCLI {
+				t.Fatalf("localReviewFallback still offered claude after babysit weekly limit: %+v", cands)
+			}
+		}
+	})
+
+	// 5086.12: Panel synthesizer falls back to Antigravity when Claude is spent and an Antigravity runner is online.
+	t.Run("panel synthesizer falls back to antigravity when claude is spent", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		yes := true
+		ae.runner(ae.admin, "ag-synth", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, claudeCLI, "sonnet")
+		a := &CodeAudit{
+			ID: 55, projectID: ae.p.ID, forgeID: ae.f.ID, Repo: "me/app", ownerID: ae.admin.User.ID,
+			requestKey: "review-round:88", ToSHA: "oldhead",
+			chain:    []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			Attempts: []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
+			HelperRuns: []AuditHelperRun{{
+				Check: "claims", State: "done", From: "aaaaaaa", To: "oldhead",
+				Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+			}},
+		}
+		if !ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
+			t.Fatal("tryPanelSynthesizerFallback returned false when claude spent with antigravity online")
+		}
+		lastModel := a.chain[len(a.chain)-1]
+		if lastModel.CLI != assessorCLI {
+			t.Fatalf("synthesizer fallback model = %+v, want antigravity", lastModel)
+		}
+		a.Slot = len(a.chain) - 1
+		if !ae.s.isPanelSynthesizerSlot(ae.ctx, a, lastModel) {
+			t.Fatalf("isPanelSynthesizerSlot(%+v) = false, want true", lastModel)
+		}
+	})
 }

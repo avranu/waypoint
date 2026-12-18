@@ -107,6 +107,18 @@ func (s *Service) defaultAuditChain(ctx context.Context) []AgentModel {
 // long is one whose runner went away or is full of audits.
 const auditRunnerWait = 20 * time.Minute
 
+// hasOnlineAuditCLI reports whether ownerID has an online runner that can take
+// an audit job for cli, without failing open on synthetic/incomplete job inputs.
+func (s *Service) hasOnlineAuditCLI(ctx context.Context, ownerID int64, cli string) bool {
+	all, err := s.ownerRunners(ctx, ownerID)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(all, func(r *Runner) bool {
+		return r.Online && runnerCanTake(r, jobNeeds{kind: JobAudit, cli: cli})
+	})
+}
+
 // hasOnlineRunner: one of the owner's runners that is online could take the
 // job in. It is true too when that can't be told: a read that failed is not
 // a reason to pass a model over.
@@ -1579,16 +1591,17 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			return
 		}
 		if m.CLI != "" && m.CLI != GatewayCLI && escalated == "" {
-			s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
+			if m.CLI == claudeCLI {
+				s.auditSpent.clearCLI(a.ownerID, claudeCLI)
+			} else {
+				s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
+			}
 		}
 		// If Claude Haiku helpers hit a plan usage limit during a done audit
-		// (e.g. gateway or Antigravity audit), note Claude spent so subsequent
-		// audits omit Claude helpers immediately (WP-2514).
-		for _, hr := range a.HelperRuns {
-			if (hr.State == "skipped" || hr.State == "failed") && PlanLimitText(hr.Error) && !strings.Contains(strings.ToLower(hr.Error), "rate limit") {
-				s.auditSpent.note(s.now(), a.ownerID, claudeCLI, "haiku")
-				break
-			}
+		// (including partial verify runs or second-read cuts), note Claude
+		// spent so subsequent audits omit Claude helpers immediately (WP-2514).
+		if helperRunsHitPlanLimit(a.HelperRuns) {
+			s.auditSpent.note(s.now(), a.ownerID, claudeCLI, "haiku")
 		}
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
 		a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
@@ -1707,7 +1720,15 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			return
 		}
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
-			s.auditSpent.note(s.now(), a.ownerID, m.CLI, m.Model)
+			now := s.now()
+			if until, ok := limitResetIn(j.Error, now); ok {
+				s.auditSpent.noteUntil(now, until, a.ownerID, m.CLI, m.Model)
+			} else {
+				s.auditSpent.note(now, a.ownerID, m.CLI, m.Model)
+			}
+		}
+		if helperRunsHitPlanLimit(a.HelperRuns) {
+			s.auditSpent.note(s.now(), a.ownerID, claudeCLI, "haiku")
 		}
 	}
 	a.Attempts = append(a.Attempts, att)
@@ -1720,8 +1741,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	}
 	otherCLIIdx := -1
+	curPool := quotaPoolForCLI(m.CLI, m.Model)
 	for k := next; k < len(a.chain); k++ {
-		if a.chain[k].CLI != m.CLI {
+		if a.chain[k].CLI != m.CLI || quotaPoolForCLI(a.chain[k].CLI, a.chain[k].Model) != curPool {
 			otherCLIIdx = k
 			break
 		}
@@ -1738,13 +1760,14 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	// review-round audits hand off to planReview's dedicated Claude reviewer
 	// (or the session's own review).
 	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && (gwErr != gatewayNoModelAtBar || noBar)) || j.State == "expired")
-	// If a local fallback model appended after gateway/audit hit a usage limit
-	// (or Antigravity Sonnet failed/was busy), let tryLocalAuditFallback advance
-	// to the next eligible fallback immediately, preserving any family waiver
+	// If a Claude slot hit a usage limit (whether standalone, AllowClaudeSonnet
+	// without gateway, or appended after gateway/audit), or an Antigravity
+	// Sonnet fallback failed/was busy, let tryLocalAuditFallback advance to
+	// the next eligible fallback immediately, preserving any family waiver
 	// earned by this pass's gateway attempt (WP-2514).
-	localFallbackNext := slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI }) &&
-		((m == claudeSonnetAuditModel && att.Outcome == "spent") ||
-			(m == antigravitySonnetAuditModel && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "unavailable")))
+	hasGW := slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI })
+	localFallbackNext := (m.CLI == claudeCLI && att.Outcome == "spent") ||
+		(m == antigravitySonnetAuditModel && (hasGW || fellBack(a)) && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "unavailable"))
 	if localFallbackNext && waiver == "" {
 		waiver = priorGatewayWaiver(a)
 	}
@@ -1985,8 +2008,12 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 // in m's pool reading >=99% whose reset hasn't passed (WP-2514).
 func (s *Service) auditModelSpent(ctx context.Context, owner int64, m AgentModel, now time.Time) bool {
 	if m.CLI == claudeCLI {
-		if s.auditSpent.activeCLI(now, owner, claudeCLI) {
-			return true
+		if until, at, ok := s.auditSpent.activeEntryCLI(now, owner, claudeCLI); ok {
+			if owner != 0 && s.limitWasReset(ctx, owner, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}) {
+				s.auditSpent.clearCLI(owner, claudeCLI)
+			} else {
+				return true
+			}
 		}
 	} else if s.auditSpent.active(now, owner, m.CLI, m.Model) {
 		return true
@@ -2034,12 +2061,18 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 	if n == 0 || n >= auditMaxModels || slices.Contains(a.chain, cand) {
 		return false
 	}
-	// Only fall back from a chain ending at gateway/audit, or from an already
-	// appended local fallback after gateway/audit when that earlier fallback is spent.
+	// Allow fallback from a chain ending at gateway/audit, from an already
+	// appended local fallback after gateway/audit, or from a chain ending at a
+	// spent Claude slot (including Claude-only chains and AllowClaudeSonnet
+	// without gateway, or an Antigravity Sonnet fallback appended after a spent
+	// Claude slot; WP-2514).
 	endsAtGW := a.chain[n-1].CLI == GatewayCLI
 	endsAtLocalAfterGW := cand != claudeSonnetAuditModel && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == GatewayCLI }) &&
 		slices.Contains(localAuditFallbackCandidates, a.chain[n-1])
-	if !endsAtGW && !endsAtLocalAfterGW {
+	endsAtSpentClaude := cand.CLI == assessorCLI && len(a.Attempts) > 0 &&
+		((a.chain[n-1].CLI == claudeCLI && a.Attempts[len(a.Attempts)-1].Outcome == "spent") ||
+			(a.chain[n-1] == antigravitySonnetAuditModel && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == claudeCLI })))
+	if !endsAtGW && !endsAtLocalAfterGW && !endsAtSpentClaude {
 		return false
 	}
 	if s.auditModelSpent(ctx, a.ownerID, cand, s.now()) {
@@ -2048,11 +2081,11 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 	if cand.CLI == assessorCLI && !nonGatewayModelMeetsBar(cand, a.Weakest) {
 		return false
 	}
-	// Never silently append a local fallback onto a pre-PR review audit when
-	// Claude quota is nearing exhaustion or long-paused (WP-2393): let
+	// Never silently append a local Claude fallback onto a pre-PR review audit
+	// when Claude quota is nearing exhaustion or long-paused (WP-2393): let
 	// planReview route to another competent non-Claude model or defer with a
-	// follow-up task.
-	if a.Purpose == AuditReview && a.ownerID != 0 {
+	// follow-up task. Antigravity candidates do not spend Claude Code quota.
+	if cand.CLI == claudeCLI && a.Purpose == AuditReview && a.ownerID != 0 {
 		pid := s.resolveQuotaProjectID(ctx, a.projectID, 0, a.Repo)
 		if pid != 0 {
 			if dec, _, err := s.roundQuotaDecision(ctx, a.ownerID, pid); err == nil && dec.Low {
@@ -2089,7 +2122,7 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 		return false
 	}
 	pairedSecondGW := a.Purpose == "" && isPRAuditSecondKey(a.requestKey)
-	if len(st.Models) > 0 || (!s.isDefaultAuditModels(ctx, askedModels(a)) && !pairedSecondGW) {
+	if !endsAtSpentClaude && (len(st.Models) > 0 || (!s.isDefaultAuditModels(ctx, askedModels(a)) && !pairedSecondGW)) {
 		return false
 	}
 	if repo == nil {
@@ -4620,23 +4653,58 @@ type auditModelSpentKey struct {
 	model   string
 }
 
+type auditSpentEntry struct {
+	until time.Time
+	at    time.Time
+}
+
 type auditSpentTracker struct {
 	mu    sync.Mutex
-	until map[auditModelSpentKey]time.Time
+	until map[auditModelSpentKey]auditSpentEntry
+}
+
+// helperRunsHitPlanLimit reports whether any Claude helper run recorded a plan
+// usage limit (skipped, failed, or partial error text, or a second-read cut
+// reason), excluding transient rate-limit messages (WP-2514).
+func helperRunsHitPlanLimit(runs []AuditHelperRun) bool {
+	isPlanLimit := func(s string) bool {
+		return PlanLimitText(s) && !strings.Contains(strings.ToLower(s), "rate limit")
+	}
+	for _, hr := range runs {
+		if (hr.State == "skipped" || hr.State == "failed" || hr.State == "partial") && isPlanLimit(hr.Error) {
+			return true
+		}
+		for _, c := range hr.Cut {
+			if isPlanLimit(c.Why) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (t *auditSpentTracker) note(now time.Time, ownerID int64, cli, model string) {
+	t.noteUntil(now, now.Add(auditCLISpentCooldown), ownerID, cli, model)
+}
+
+func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, model string) {
+	if !until.After(now) {
+		until = now.Add(auditCLISpentCooldown)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.until == nil {
-		t.until = map[auditModelSpentKey]time.Time{}
+		t.until = map[auditModelSpentKey]auditSpentEntry{}
 	}
-	for k, u := range t.until {
-		if !now.Before(u) {
+	for k, e := range t.until {
+		if !now.Before(e.until) {
 			delete(t.until, k)
 		}
 	}
-	t.until[auditModelSpentKey{ownerID, cli, model}] = now.Add(auditCLISpentCooldown)
+	k := auditModelSpentKey{ownerID, cli, model}
+	if prev, ok := t.until[k]; !ok || until.After(prev.until) {
+		t.until[k] = auditSpentEntry{until: until, at: now}
+	}
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
@@ -4645,15 +4713,25 @@ func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
 	delete(t.until, auditModelSpentKey{ownerID, cli, model})
 }
 
+func (t *auditSpentTracker) clearCLI(ownerID int64, cli string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k := range t.until {
+		if k.ownerID == ownerID && k.cli == cli {
+			delete(t.until, k)
+		}
+	}
+}
+
 func (t *auditSpentTracker) active(now time.Time, ownerID int64, cli, model string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := auditModelSpentKey{ownerID, cli, model}
-	u, ok := t.until[k]
+	e, ok := t.until[k]
 	if !ok {
 		return false
 	}
-	if !now.Before(u) {
+	if !now.Before(e.until) {
 		delete(t.until, k)
 		return false
 	}
@@ -4661,19 +4739,30 @@ func (t *auditSpentTracker) active(now time.Time, ownerID int64, cli, model stri
 }
 
 func (t *auditSpentTracker) activeCLI(now time.Time, ownerID int64, cli string) bool {
+	_, _, ok := t.activeEntryCLI(now, ownerID, cli)
+	return ok
+}
+
+func (t *auditSpentTracker) untilCLI(now time.Time, ownerID int64, cli string) time.Time {
+	u, _, _ := t.activeEntryCLI(now, ownerID, cli)
+	return u
+}
+
+func (t *auditSpentTracker) activeEntryCLI(now time.Time, ownerID int64, cli string) (until, at time.Time, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	found := false
-	for k, u := range t.until {
-		if !now.Before(u) {
+	for k, e := range t.until {
+		if !now.Before(e.until) {
 			delete(t.until, k)
 			continue
 		}
 		if k.ownerID == ownerID && k.cli == cli {
-			found = true
+			if !ok || e.until.Before(until) {
+				until, at, ok = e.until, e.at, true
+			}
 		}
 	}
-	return found
+	return until, at, ok
 }
 
 func jsonList(list []string) string {

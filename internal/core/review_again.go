@@ -2938,9 +2938,29 @@ const (
 	holdMarks = "marks"
 )
 
-// checkChain is the check's model: Claude Code's Haiku on the person's
+// checkChain is the check's default model: Claude Code's Haiku on the person's
 // runner, read-only, as the round's Claude reviewer runs (roundStakes.reviewer).
 var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
+
+// checkChainFor returns the mark-check model chain for owner: single-slot
+// claude/haiku when Claude is healthy and owner has a Claude audit runner
+// (preserving unreadable-answer retries), or available Antigravity fallbacks
+// when Claude is spent or owner has only Antigravity audit runners (WP-2514).
+func (s *Service) checkChainFor(ctx context.Context, owner int64) []AgentModel {
+	if !s.auditModelSpent(ctx, owner, checkChain[0], s.now()) && s.auditRunnersWhy(ctx, owner, checkChain) == "" {
+		return checkChain
+	}
+	var chain []AgentModel
+	for _, fb := range []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel} {
+		if s.auditRunnersWhy(ctx, owner, []AgentModel{fb}) == "" {
+			chain = append(chain, fb)
+		}
+	}
+	if len(chain) > 0 {
+		return chain
+	}
+	return checkChain
+}
 
 // shortCheckSHA normalizes sha to a 7..12-char lowercase hex prefix for
 // commit-keyed check audit request_keys ("" when sha is not valid hex).
@@ -3334,7 +3354,7 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 	off := false
 	a, err = s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
 		Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
-		requestKey: requestKey, purpose: AuditCheck, chain: checkChain, owner: owner, authorModel: model, claims: claims})
+		requestKey: requestKey, purpose: AuditCheck, chain: s.checkChainFor(ctx, owner), owner: owner, authorModel: model, claims: claims})
 	if err != nil {
 		return nil, "", due, err
 	}

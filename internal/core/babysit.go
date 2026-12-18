@@ -1012,9 +1012,27 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	}
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
-			// A round that counts ends its own CLI's limits in a row; it says
-			// nothing about another CLI's.
-			delete(b.limits, s.roundJobCLI(ctx, b.Rounds[i]))
+			// A round that counts ends its own CLI/pool's limits in a row; it
+			// says nothing about another CLI or independent Antigravity pool.
+			doneCLI := s.roundJobCLI(ctx, b.Rounds[i])
+			doneModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
+			if doneCLI == assessorCLI {
+				pool := quotaPoolForCLI(doneCLI, doneModel)
+				if pool == QuotaPoolAntigravity3P {
+					delete(b.limits, QuotaPoolAntigravity3P)
+				} else {
+					delete(b.limits, assessorCLI)
+					delete(b.limits, QuotaPoolAntigravityGemini)
+				}
+				if job.State == "done" {
+					s.auditSpent.clear(b.ownerID, assessorCLI, cmp(doneModel, assessorModel))
+				}
+			} else {
+				delete(b.limits, doneCLI)
+				if job.State == "done" && doneCLI == claudeCLI {
+					s.auditSpent.clearCLI(b.ownerID, claudeCLI)
+				}
+			}
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
 			if e, ok := escalationOf(job.Input); ok {
 				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
@@ -1680,6 +1698,20 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 						return
 					}
 				}
+				var qin struct {
+					CLI string `json:"cli"`
+				}
+				_ = json.Unmarshal(job.Input, &qin)
+				if qin.CLI == "" {
+					if idx := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == b.JobID }); idx >= 0 {
+						qin.CLI = roundRanCLI(b.Rounds[idx])
+					}
+				}
+				if qin.CLI == claudeCLI && s.claudeQuotaExhausted(ctx, b) {
+					if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: Claude quota is exhausted.", babysitRoundsWithdrawn) {
+						goto afterQueuedJob
+					}
+				}
 			}
 			s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, b.Round, b.JobID))
 			return
@@ -1690,6 +1722,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		}
 		b.JobID = 0
 	}
+afterQueuedJob:
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {
 		s.parkBabysit(ctx, b, pr, closingWhy(r), r.Question, r.Checks, r.Conflict, r.Comments, r.Findings)
 		return
@@ -2381,8 +2414,8 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	// wait and the dispatch gate read b.ownerID (WP-2152).
 	plannedCLI := roundCLI(plan.rung)
 	s.maybeRecoverBabysitOwner(ctx, b, pr, plannedCLI)
-	effectiveCLI, _, fbWait, _ := s.resolveRoundFallback(ctx, b, pr, plan.rung)
-	wait := cmp(fbWait, s.roundRunnerWait(ctx, b, pr, effectiveCLI))
+	effectiveCLI, effectiveModel, fbWait, _ := s.resolveRoundFallback(ctx, b, pr, plan.rung)
+	wait := cmp(fbWait, s.roundRunnerWaitFor(ctx, b, pr, effectiveCLI, effectiveModel))
 	var jobID int64
 	var why string
 	var recoverable bool
@@ -2835,7 +2868,11 @@ const babysitRunnerGrace = 30 * time.Minute
 // over at once: that won't change by itself, and neither will a pull request
 // the dispatch gate refuses.
 func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest, cli string) string {
-	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b, cli)); wait != "" {
+	return s.roundRunnerWaitFor(ctx, b, pr, cli, "")
+}
+
+func (s *Service) roundRunnerWaitFor(ctx context.Context, b *Babysit, pr *PullRequest, cli, model string) string {
+	if wait := cmp(s.faultWait(ctx, b), s.limitWaitFor(ctx, b, cli, model)); wait != "" {
 		return wait
 	}
 	if cli == claudeCLI && restsOnQuota(b, pr) {

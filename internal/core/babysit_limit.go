@@ -113,14 +113,11 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		escalated = false
 	}
 	if !escalated {
-		if jobCLI == claudeCLI {
-			until, known = s.limitLifts(ctx, b.ownerID, msg, true)
-		} else if !b.Rounds[i].Assessor && limitPool != "" {
-			until, known = s.limitLiftsPool(ctx, b.ownerID, msg, limitPool)
-		} else {
-			// Assessor round's limit isn't read off Claude's quota (WP-2394).
-			until, known = s.limitLifts(ctx, b.ownerID, msg, false)
-		}
+		// Read reset times from the round's own quota pool (Claude for Claude
+		// rounds, antigravity:gemini for assessor/Gemini rounds, antigravity:3p
+		// for 3P Sonnet fallback rounds); an Antigravity round's limit is never
+		// read off Claude's quota (WP-2394, WP-2514).
+		until, known = s.limitLiftsPool(ctx, b.ownerID, msg, limitPool)
 	}
 	tries := b.limits[limitKey].Tries
 	if !known {
@@ -154,6 +151,13 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "cli", jobCLI, "until", until, "err", excerpt(msg, 200))
 	if escalated {
 		return true
+	}
+	if PlanLimitText(msg) && !strings.Contains(strings.ToLower(msg), "rate limit") {
+		spentModel := cmp(r.Ran, r.Model)
+		if jobCLI == assessorCLI && spentModel == "" {
+			spentModel = assessorModel
+		}
+		s.auditSpent.noteUntil(s.now(), until, b.ownerID, jobCLI, spentModel)
 	}
 	if jobCLI == claudeCLI {
 		var prRepo, prBranch string
@@ -277,6 +281,20 @@ func (s *Service) limitWait(ctx context.Context, b *Babysit, cli string) string 
 	}
 	when := formatQuotaWait(msTime(l.Until), s.now())
 	return fmt.Sprintf("%s's %s usage limit stopped a round, which doesn't count; the next goes after %s", cmp(b.Owner.DisplayName, "its owner"), cliLabel(cli), when)
+}
+
+// limitWaitFor returns the active limit wait for a round targeting cli/model,
+// isolating Antigravity 3P Sonnet (antigravity:3p) from assessor/Gemini limits
+// (antigravity / antigravity:gemini) while keeping Gemini rounds aware of both
+// assessor and non-assessor Gemini pool limits (WP-2514).
+func (s *Service) limitWaitFor(ctx context.Context, b *Babysit, cli, model string) string {
+	if cli == assessorCLI {
+		if model != "" && quotaPoolForCLI(assessorCLI, model) == QuotaPoolAntigravity3P {
+			return s.limitWait(ctx, b, QuotaPoolAntigravity3P)
+		}
+		return cmp(s.limitWait(ctx, b, assessorCLI), s.limitWait(ctx, b, QuotaPoolAntigravityGemini))
+	}
+	return s.limitWait(ctx, b, cli)
 }
 
 // limitWasReset: the Claude quota window of uid's that limit l waits for was

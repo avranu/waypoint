@@ -303,6 +303,32 @@ func (e *helperEnv) restoreSessions(ids []string) {
 	}
 }
 
+// snapshotLimit returns whether the helper usage-limit circuit breaker tripped
+// and its recorded message, for persistence across gateway restart handoffs.
+func (e *helperEnv) snapshotLimit() (bool, string) {
+	if e == nil || !e.limitHit.Load() {
+		return false, ""
+	}
+	e.mu.Lock()
+	msg := e.limitMsg
+	e.mu.Unlock()
+	return true, msg
+}
+
+// restoreLimit re-arms the helper usage-limit circuit breaker after a gateway
+// restart handoff so resumed helper stages short-circuit without spawning Claude.
+func (e *helperEnv) restoreLimit(hit bool, msg string) {
+	if e == nil || !hit {
+		return
+	}
+	e.mu.Lock()
+	if e.limitMsg == "" {
+		e.limitMsg = msg
+	}
+	e.mu.Unlock()
+	e.limitHit.Store(true)
+}
+
 // newHelpers gets a job's helpers ready: they run only on Claude Code, and
 // only when this machine has it signed in; otherwise each is recorded as
 // skipped, with why.
