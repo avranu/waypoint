@@ -29,6 +29,7 @@ func (geminiAdapter) Caps() Capabilities {
 		PreToolContext:      false, // Gemini CLI BeforeTool does not accept additionalContext
 		PostToolContext:     true,  // AfterTool accepts hookSpecificOutput.additionalContext
 		DeferredContextHook: false, // BeforeTool notes defer to AfterTool/BeforeAgent via PostToolContext
+		StopSystemMessage:   true,
 	}
 }
 

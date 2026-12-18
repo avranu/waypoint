@@ -196,6 +196,14 @@ func TestAntigravityCodec(t *testing.T) {
 	if stopAllow := strings.TrimSpace(string(a.Encode(Reply{Event: EventStop}))); stopAllow != `{"decision":"allow"}` {
 		t.Fatalf("Stop allow encode = %q, want {\"decision\":\"allow\"}", stopAllow)
 	}
+	if a.Caps().StopSystemMessage {
+		t.Fatal("antigravity Caps().StopSystemMessage = true, want false (Stop wire schema only supports decision+reason on continue)")
+	}
+	for _, name := range []string{"claude", "codex", "gemini-cli"} {
+		if !ByName(name).Caps().StopSystemMessage {
+			t.Errorf("%s Caps().StopSystemMessage = false, want true", name)
+		}
+	}
 	// PreToolUse and Stop must NEVER omit the required "decision" field across any Reply shape.
 	for _, tc := range []struct {
 		name string

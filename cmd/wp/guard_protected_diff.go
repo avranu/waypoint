@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,47 +19,30 @@ import (
 
 const (
 	// protectedDiffTimeout bounds the pathspec-scoped git queries in a single
-	// hook invocation so a stalled filesystem cannot hold a coding-agent hook
-	// open while giving normal repositories ample headroom (well under the 5s
-	// hook timeout).
+	// hook invocation so a stalled filesystem can never hold a coding-agent
+	// hook open while giving normal repositories ample headroom (well under
+	// the 5s hook timeout). Normal pathspec-scoped queries finish in <50ms.
 	protectedDiffTimeout = 2 * time.Second
 	// maxProtectedPathsFile bounds an optional repo .waypoint/protected-paths file.
 	maxProtectedPathsFile = 64 << 10
 )
 
-// protectedUntrackedExcludes prevents untracked recursive globs (**/AGENTS.md,
-// **/CLAUDE.md, **/CLAUDE.local.md) from scanning dependency/cache directories
-// while avoiding --exclude-standard so gitignored protected files are still
-// detected.
-var protectedUntrackedExcludes = []string{
-	":(top,glob,exclude)node_modules/**",
-	":(top,glob,exclude)**/node_modules/**",
-	":(top,glob,exclude)vendor/**",
-	":(top,glob,exclude)**/vendor/**",
-	":(top,glob,exclude).venv/**",
-	":(top,glob,exclude)**/.venv/**",
-	":(top,glob,exclude)venv/**",
-	":(top,glob,exclude)**/venv/**",
-	":(top,glob,exclude)target/**",
-	":(top,glob,exclude)**/target/**",
-	":(top,glob,exclude).next/**",
-	":(top,glob,exclude)**/.next/**",
-	":(top,glob,exclude).nuxt/**",
-	":(top,glob,exclude)**/.nuxt/**",
-	":(top,glob,exclude)__pycache__/**",
-	":(top,glob,exclude)**/__pycache__/**",
-	":(top,glob,exclude).tox/**",
-	":(top,glob,exclude)**/.tox/**",
-	":(top,glob,exclude).cache/**",
-	":(top,glob,exclude)**/.cache/**",
-}
-
 // devProtectedGlobs are the repository paths guarded at dev-time by the
-// stateless PostToolUse/Stop git-diff backstop (WP-2517 / WP-ADR175).
+// stateless PostToolUse/Stop working-tree git-diff backstop (WP-2517 / WP-ADR175).
 // They cover CI/pipeline definitions, pre-push hooks, core agent instruction
 // files (replacing the retired .claude/hooks/protect_files.py), and repo-level
 // harness hook/config files. Lockfiles are intentionally excluded so normal
 // development (go mod tidy, npm install) is never disrupted.
+//
+// Defense-in-depth boundary:
+//   - PreToolUse (evalProtectedPreTool): immediate feedback/deny on direct
+//     Write/Edit/MultiEdit/NotebookEdit calls targeting protected paths.
+//   - PostToolUse / Stop (protectedDiffCheck): stateless working-tree, index,
+//     and untracked backstop (zero client-side state files, WP-ADR145) catching
+//     arbitrary shell/interpreter writes (python3 -c, perl -pi, sed -i, etc.).
+//   - Delivery boundary (WP-ADR138: runner_agent, runner_push, babysit_protected):
+//     unbypassable enforcement for committed changes relative to the exact
+//     job/PR base commit.
 var devProtectedGlobs = []string{
 	".github/**",
 	".forgejo/**",
@@ -137,16 +121,16 @@ func isProtectedDiffTool(toolName string) bool {
 	return false
 }
 
-// findGitRoot walks up from dir looking for a .git directory or gitdir file
-// (supporting linked worktrees) without spawning a git subprocess. Returns ""
-// outside any git work tree.
+// findGitRoot walks up from dir looking for a valid .git directory (containing
+// HEAD and objects/) or gitdir pointer file (linked worktree/submodule)
+// without spawning a git subprocess. Returns "" outside any real git work tree.
 func findGitRoot(dir string) string {
 	if strings.TrimSpace(dir) == "" {
 		return ""
 	}
 	d := filepath.Clean(dir)
 	for {
-		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+		if isValidGitEntry(filepath.Join(d, ".git")) {
 			return d
 		}
 		parent := filepath.Dir(d)
@@ -157,35 +141,76 @@ func findGitRoot(dir string) string {
 	}
 }
 
-// loadRepoProtectedGlobs returns base plus any additional positive globs
-// configured in the committed HEAD:.waypoint/protected-paths file. Reading
-// from HEAD (never the working tree) and ignoring "!" lines ensures an agent
-// cannot self-whitelist protected paths or disable them by deleting/editing
-// the working-tree file.
-func loadRepoProtectedGlobs(repoRoot string, base []string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), protectedDiffTimeout)
-	defer cancel()
-	globs, _ := loadRepoProtectedGlobsCtx(ctx, repoRoot, base)
-	return globs
+func isValidGitEntry(gitPath string) bool {
+	fi, err := os.Stat(gitPath)
+	if err != nil {
+		return false
+	}
+	if !fi.IsDir() {
+		f, err := os.Open(gitPath) // #nosec G304 -- .git pointer file in workspace
+		if err != nil {
+			return false
+		}
+		defer func() { _ = f.Close() }()
+		buf, err := io.ReadAll(io.LimitReader(f, 512))
+		return err == nil && strings.HasPrefix(strings.TrimSpace(string(buf)), "gitdir:")
+	}
+	headInfo, err := os.Stat(filepath.Join(gitPath, "HEAD"))
+	if err != nil || headInfo.IsDir() {
+		return false
+	}
+	objInfo, err := os.Stat(filepath.Join(gitPath, "objects"))
+	return err == nil && objInfo.IsDir()
 }
 
+func protectedGitCmd(ctx context.Context, root string, args ...string) *exec.Cmd {
+	cmdArgs := append([]string{"-C", root}, args...)
+	cmd := exec.CommandContext(ctx, "git", cmdArgs...) // #nosec G204 -- fixed git subcommands and pathspecs
+	// Force C locale, non-interactive mode, and no optional index locks so git
+	// output and exit behavior are deterministic regardless of user locale.
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANGUAGE=", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	return cmd
+}
+
+func gitOutputWithStderr(ctx context.Context, root string, args ...string) ([]byte, string, error) {
+	cmd := protectedGitCmd(ctx, root, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	return out, stderr.String(), err
+}
+
+// loadRepoProtectedGlobsCtx returns base plus any additional positive globs
+// configured in the committed HEAD:.waypoint/protected-paths blob. Reading
+// strictly from HEAD via exit-code-based git ls-tree + cat-file (never the
+// working tree and never locale-dependent stderr matching) ensures an agent
+// cannot self-whitelist protected paths or disable them by deleting/editing
+// the working-tree file.
 func loadRepoProtectedGlobsCtx(ctx context.Context, repoRoot string, base []string) ([]string, error) {
 	globs := slices.Clone(base)
 	if repoRoot == "" {
 		return globs, nil
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "show", "HEAD:.waypoint/protected-paths") // #nosec G204 -- fixed git arguments
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	raw, err := cmd.Output()
+	out, stderr, err := gitOutputWithStderr(ctx, repoRoot, "ls-tree", "-z", "HEAD", "--", ".waypoint/protected-paths")
 	if err != nil {
 		if ctx.Err() != nil {
 			return globs, fmt.Errorf("reading HEAD:.waypoint/protected-paths: %w", ctx.Err())
 		}
-		if isGitMissingPathInHead(stderr.String()) {
+		if gitIsUnbornHead(ctx, repoRoot) {
 			return globs, nil
 		}
-		return globs, fmt.Errorf("reading HEAD:.waypoint/protected-paths: %s", formatGitErr(err, stderr.String()))
+		return globs, fmt.Errorf("reading HEAD:.waypoint/protected-paths: %s", formatGitErr(err, stderr))
+	}
+	oid, ok := parseLsTreeBlobOID(out)
+	if !ok {
+		return globs, nil
+	}
+	raw, catStderr, catErr := gitOutputWithStderr(ctx, repoRoot, "cat-file", "blob", oid)
+	if catErr != nil {
+		if ctx.Err() != nil {
+			return globs, fmt.Errorf("reading HEAD:.waypoint/protected-paths: %w", ctx.Err())
+		}
+		return globs, fmt.Errorf("reading HEAD:.waypoint/protected-paths: %s", formatGitErr(catErr, catStderr))
 	}
 	if len(raw) == 0 {
 		return globs, nil
@@ -203,13 +228,24 @@ func loadRepoProtectedGlobsCtx(ctx context.Context, repoRoot string, base []stri
 	return globs, nil
 }
 
-func isGitMissingPathInHead(stderr string) bool {
-	s := strings.ToLower(stderr)
-	return strings.Contains(s, "does not exist in 'head'") ||
-		strings.Contains(s, "exists on disk, but not in 'head'") ||
-		strings.Contains(s, "invalid object name 'head'") ||
-		strings.Contains(s, "not a valid object name head") ||
-		strings.Contains(s, "bad revision 'head'")
+// parseLsTreeBlobOID extracts the blob object ID from `git ls-tree -z` output
+// (`<mode> <type> <oid>\t<path>\x00`), ignoring non-regular entries (symlinks,
+// trees, submodules).
+func parseLsTreeBlobOID(out []byte) (string, bool) {
+	for _, rec := range bytes.Split(out, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		meta, _, hasTab := bytes.Cut(rec, []byte{'\t'})
+		if !hasTab {
+			continue
+		}
+		fields := strings.Fields(string(meta))
+		if len(fields) == 3 && fields[1] == "blob" && fields[0] != "120000" && fields[2] != "" {
+			return fields[2], true
+		}
+	}
+	return "", false
 }
 
 func hasControlByte(s string) bool {
@@ -232,10 +268,16 @@ func formatGitErr(err error, stderr string) string {
 }
 
 // protectedGitPathspecs converts positive globs into top-anchored git glob
-// pathspecs.
-func protectedGitPathspecs(globs []string) []string {
+// pathspecs, splitting root-anchored specs (whose first path segment is a
+// literal directory/file name, e.g. `.github/**`, `CLAUDE.local.md`) from
+// tree-wide specs (whose first segment contains wildcards, e.g. `**/AGENTS.md`).
+// Splitting lets untracked checks inspect anchored protected paths without
+// `--exclude-standard` (catching gitignored root/protected-dir files in <10ms
+// without walking ignored build trees) while tree-wide globs use git's native
+// `--exclude-standard` so dist/, build/, coverage/, node_modules/, etc. are
+// never traversed.
+func protectedGitPathspecs(globs []string) (allSpecs, anchoredSpecs, treeWideSpecs []string) {
 	seen := map[string]bool{}
-	var allSpecs []string
 	for _, g := range globs {
 		if strings.HasPrefix(g, "!") {
 			continue
@@ -250,58 +292,41 @@ func protectedGitPathspecs(globs []string) []string {
 		}
 		seen[spec] = true
 		allSpecs = append(allSpecs, spec)
+		first, _, _ := strings.Cut(clean, "/")
+		if strings.ContainsAny(first, "*?[") {
+			treeWideSpecs = append(treeWideSpecs, spec)
+		} else {
+			anchoredSpecs = append(anchoredSpecs, spec)
+		}
 	}
-	return allSpecs
-}
-
-type protectedDiffOpts struct {
-	includeLastCommit bool
-	includeLastStash  bool
+	return allSpecs, anchoredSpecs, treeWideSpecs
 }
 
 // protectedDiffResult lists protected repository paths with uncommitted
-// modifications/deletions, newly created untracked files, unpushed/branch
-// committed changes, stashed changes, or a git verification error.
+// tracked/staged changes, newly created untracked files, or a git verification
+// error.
 type protectedDiffResult struct {
 	Tracked   []string
 	Untracked []string
-	Committed []string
-	Stashed   []string
-	BaseRef   string
 	CheckErr  string
 }
 
 func (r protectedDiffResult) empty() bool {
-	return len(r.Tracked) == 0 && len(r.Untracked) == 0 && len(r.Committed) == 0 && len(r.Stashed) == 0 && r.CheckErr == ""
+	return len(r.Tracked) == 0 && len(r.Untracked) == 0 && r.CheckErr == ""
 }
 
 func (r protectedDiffResult) all() []string {
-	out := make([]string, 0, len(r.Tracked)+len(r.Untracked)+len(r.Committed)+len(r.Stashed))
+	out := make([]string, 0, len(r.Tracked)+len(r.Untracked))
 	out = append(out, r.Tracked...)
 	out = append(out, r.Untracked...)
-	out = append(out, r.Committed...)
-	out = append(out, r.Stashed...)
 	sort.Strings(out)
 	return slices.Compact(out)
 }
 
 // protectedDiffCheck runs a stateless, bounded, pathspec-scoped git check for
-// unauthorized edits to protected paths under cwd (WP-ADR145: zero client-side
-// state files).
+// uncommitted/untracked edits to protected paths under cwd (WP-ADR145: zero
+// client-side state files).
 func protectedDiffCheck(cwd string) protectedDiffResult {
-	return protectedDiffCheckOpts(cwd, protectedDiffOpts{})
-}
-
-func gitOutputWithStderr(ctx context.Context, root string, args ...string) ([]byte, string, error) {
-	cmdArgs := append([]string{"-C", root}, args...)
-	cmd := exec.CommandContext(ctx, "git", cmdArgs...) // #nosec G204 -- fixed git subcommands and pathspecs
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	return out, stderr.String(), err
-}
-
-func protectedDiffCheckOpts(cwd string, opts protectedDiffOpts) protectedDiffResult {
 	root := findGitRoot(cwd)
 	if root == "" {
 		return protectedDiffResult{}
@@ -325,17 +350,16 @@ func protectedDiffCheckOpts(cwd string, opts protectedDiffOpts) protectedDiffRes
 	if loadErr != nil {
 		recordErr("protected-paths", loadErr, "")
 	}
-	allSpecs := protectedGitPathspecs(globs)
+	allSpecs, anchoredSpecs, treeWideSpecs := protectedGitPathspecs(globs)
 	if len(allSpecs) == 0 {
 		return protectedDiffResult{CheckErr: checkErr}
 	}
 
-	// 1. Compare HEAD against the working tree (catches unstaged edits, staged
-	// edits, deletions, and renames because of --no-renames).
+	// 1. Compare HEAD against the working tree and index (catches unstaged
+	// edits, staged edits, deletions, and renames because of --no-renames).
 	diffArgs := append([]string{"diff", "HEAD", "--name-only", "--no-renames", "-z", "--"}, allSpecs...)
 	out, diffStderr, err := gitOutputWithStderr(ctx, root, diffArgs...)
 	var trackedRaw []string
-	hasHead := err == nil
 	if err == nil {
 		trackedRaw = splitNUL(out)
 	} else if ctx.Err() != nil {
@@ -359,166 +383,66 @@ func protectedDiffCheckOpts(cwd string, opts protectedDiffOpts) protectedDiffRes
 		recordErr("git diff HEAD", err, diffStderr)
 	}
 
-	// 2. Catch committed protected-file changes ahead of the branch's upstream
-	// or default branch (e.g. `python3 -c ... && git commit -am tamper`).
-	var committedRaw []string
-	var baseRef string
-	if hasHead && ctx.Err() == nil {
-		if base, label := protectedBranchBase(ctx, root); base != "" {
-			baseRef = label
-			cArgs := append([]string{"diff", base, "HEAD", "--name-only", "--no-renames", "-z", "--"}, allSpecs...)
-			if co, cstderr, cerr := gitOutputWithStderr(ctx, root, cArgs...); cerr == nil {
-				committedRaw = splitNUL(co)
-			} else {
-				recordErr("git diff "+label+"..HEAD", cerr, cstderr)
-			}
-		} else if opts.includeLastCommit {
-			// Single-branch local repo with no upstream/default ref: when the
-			// just-finished Bash call ran a history-writing git command, inspect
-			// HEAD~1..HEAD if HEAD has a parent.
-			if _, _, perr := gitOutputWithStderr(ctx, root, "rev-parse", "--verify", "-q", "HEAD~1"); perr == nil {
-				cArgs := append([]string{"diff", "HEAD~1", "HEAD", "--name-only", "--no-renames", "-z", "--"}, allSpecs...)
-				if co, cstderr, cerr := gitOutputWithStderr(ctx, root, cArgs...); cerr == nil {
-					baseRef = "HEAD~1"
-					committedRaw = splitNUL(co)
-				} else {
-					recordErr("git diff HEAD~1..HEAD", cerr, cstderr)
-				}
-			} else if ctx.Err() != nil {
-				recordErr("git rev-parse HEAD~1", ctx.Err(), "")
-			}
-		}
-	}
-
-	// 3. Catch protected edits tucked into git stash by the just-finished Bash
-	// command (`python3 -c ... && git stash`). Scoped to stash commands so
-	// unrelated pre-existing developer stashes never cause noise.
-	var stashedRaw []string
-	if opts.includeLastStash && ctx.Err() == nil {
-		if _, _, serr := gitOutputWithStderr(ctx, root, "rev-parse", "--verify", "-q", "refs/stash"); serr == nil {
-			if so, sstderr, showErr := gitOutputWithStderr(ctx, root, "stash", "show", "--include-untracked", "--name-only", "-z", "stash@{0}"); showErr == nil {
-				stashedRaw = splitNUL(so)
-			} else {
-				recordErr("git stash show", showErr, sstderr)
-			}
-		} else if ctx.Err() != nil {
-			recordErr("git rev-parse refs/stash", ctx.Err(), "")
-		}
-	}
-
-	// 4. Catch brand-new untracked files under protected paths. Omit
-	// --exclude-standard so gitignored protected files (e.g. CLAUDE.local.md,
-	// sub/CLAUDE.local.md, .github/workflows/backdoor.yml) cannot hide behind
-	// .gitignore, while explicit vendor/cache excludes skip node_modules etc.
+	// 2. Catch brand-new untracked files under anchored protected paths without
+	// --exclude-standard (catches gitignored root files like CLAUDE.local.md
+	// and files inside .github/**, .forgejo/**, .claude/hooks/** without
+	// traversing unrelated ignored build trees).
 	var untrackedRaw []string
-	if ctx.Err() == nil {
-		lsArgs := make([]string, 0, 5+len(allSpecs)+len(protectedUntrackedExcludes))
-		lsArgs = append(lsArgs, "ls-files", "--others", "--full-name", "-z", "--")
-		lsArgs = append(lsArgs, allSpecs...)
-		lsArgs = append(lsArgs, protectedUntrackedExcludes...)
-		if lo, lstderr, lerr := gitOutputWithStderr(ctx, root, lsArgs...); lerr == nil {
-			untrackedRaw = splitNUL(lo)
+	if len(anchoredSpecs) > 0 {
+		if ctx.Err() == nil {
+			lsArgs := make([]string, 0, 5+len(anchoredSpecs))
+			lsArgs = append(lsArgs, "ls-files", "--others", "--full-name", "-z", "--")
+			lsArgs = append(lsArgs, anchoredSpecs...)
+			if lo, lstderr, lerr := gitOutputWithStderr(ctx, root, lsArgs...); lerr == nil {
+				untrackedRaw = append(untrackedRaw, splitNUL(lo)...)
+			} else {
+				recordErr("git ls-files", lerr, lstderr)
+			}
 		} else {
-			recordErr("git ls-files", lerr, lstderr)
+			recordErr("git ls-files", ctx.Err(), "")
 		}
-	} else {
-		recordErr("git ls-files", ctx.Err(), "")
+	}
+
+	// 3. Catch brand-new untracked files matching tree-wide globs (**/AGENTS.md,
+	// **/CLAUDE.md, **/CLAUDE.local.md) with --exclude-standard so git skips
+	// ignored trees (dist/, build/, coverage/, node_modules/, vendor/, etc.)
+	// natively.
+	if len(treeWideSpecs) > 0 {
+		if ctx.Err() == nil {
+			lsArgs := make([]string, 0, 6+len(treeWideSpecs))
+			lsArgs = append(lsArgs, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--")
+			lsArgs = append(lsArgs, treeWideSpecs...)
+			if lo, lstderr, lerr := gitOutputWithStderr(ctx, root, lsArgs...); lerr == nil {
+				untrackedRaw = append(untrackedRaw, splitNUL(lo)...)
+			} else {
+				recordErr("git ls-files", lerr, lstderr)
+			}
+		} else {
+			recordErr("git ls-files", ctx.Err(), "")
+		}
 	}
 
 	tracked := protectedFiles(globs, normalizeGitPaths(trackedRaw))
 	untracked := protectedFiles(globs, normalizeGitPaths(untrackedRaw))
-	committed := protectedFiles(globs, normalizeGitPaths(committedRaw))
-	stashed := protectedFiles(globs, normalizeGitPaths(stashedRaw))
 	sort.Strings(tracked)
 	tracked = slices.Compact(tracked)
 	sort.Strings(untracked)
 	untracked = slices.Compact(untracked)
-	sort.Strings(committed)
-	committed = slices.Compact(committed)
-	sort.Strings(stashed)
-	stashed = slices.Compact(stashed)
 
-	// Avoid duplicate reporting across buckets (prefer tracked > untracked > committed > stashed).
-	seen := make(map[string]bool, len(tracked)+len(untracked)+len(committed))
-	for _, f := range tracked {
-		seen[f] = true
+	// Avoid duplicate reporting across buckets (prefer tracked > untracked).
+	if len(tracked) > 0 && len(untracked) > 0 {
+		seen := make(map[string]bool, len(tracked))
+		for _, f := range tracked {
+			seen[f] = true
+		}
+		untracked = slices.DeleteFunc(untracked, func(f string) bool { return seen[f] })
 	}
-	untracked = slices.DeleteFunc(untracked, func(f string) bool { return seen[f] })
-	for _, f := range untracked {
-		seen[f] = true
-	}
-	committed = slices.DeleteFunc(committed, func(f string) bool { return seen[f] })
-	for _, f := range committed {
-		seen[f] = true
-	}
-	stashed = slices.DeleteFunc(stashed, func(f string) bool { return seen[f] })
 
 	return protectedDiffResult{
 		Tracked:   tracked,
 		Untracked: untracked,
-		Committed: committed,
-		Stashed:   stashed,
-		BaseRef:   baseRef,
 		CheckErr:  checkErr,
 	}
-}
-
-// protectedBranchBase returns the merge-base commit SHA (and display ref) for
-// unpushed/feature-branch commits when HEAD is ahead of its upstream or
-// default branch. Returns ("", "") when HEAD is already at the base or no
-// comparison ref applies.
-func protectedBranchBase(ctx context.Context, root string) (baseSHA, label string) {
-	headOut, err := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--verify", "-q", "HEAD").Output() // #nosec G204 -- fixed git arguments
-	if err != nil {
-		return "", ""
-	}
-	head := strings.TrimSpace(string(headOut))
-	if head == "" {
-		return "", ""
-	}
-	tryRef := func(ref string) (string, bool) {
-		out, err := exec.CommandContext(ctx, "git", "-C", root, "merge-base", "HEAD", ref).Output() // #nosec G204 -- fixed ref names
-		if err != nil {
-			return "", false
-		}
-		mb := strings.TrimSpace(string(out))
-		return mb, mb != ""
-	}
-	// Prefer @{upstream} when present so already-pushed human-approved commits
-	// on a branch do not fire repeatedly while unpushed commits are still caught.
-	if mb, ok := tryRef("@{upstream}"); ok {
-		if mb == head {
-			return "", ""
-		}
-		return mb, "@{upstream}"
-	}
-	for _, ref := range []string{"origin/main", "origin/master"} {
-		if mb, ok := tryRef(ref); ok {
-			if mb == head {
-				return "", ""
-			}
-			return mb, ref
-		}
-	}
-	// Local-only repo (no remote): compare feature branches and detached HEADs
-	// against local main/master.
-	branchOut, err := exec.CommandContext(ctx, "git", "-C", root, "symbolic-ref", "--short", "-q", "HEAD").Output() // #nosec G204 -- fixed git arguments
-	curBranch := ""
-	if err == nil {
-		curBranch = strings.TrimSpace(string(branchOut))
-	}
-	for _, ref := range []string{"main", "master"} {
-		if curBranch == ref {
-			continue
-		}
-		if mb, ok := tryRef(ref); ok {
-			if mb == head {
-				return "", ""
-			}
-			return mb, ref
-		}
-	}
-	return "", ""
 }
 
 // gitIsUnbornHead reports true only when git is working inside a valid repo
@@ -529,13 +453,13 @@ func gitIsUnbornHead(ctx context.Context, root string) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--git-dir").Run() != nil || ctx.Err() != nil { // #nosec G204 -- fixed git arguments
+	if protectedGitCmd(ctx, root, "rev-parse", "--git-dir").Run() != nil || ctx.Err() != nil {
 		return false
 	}
-	if exec.CommandContext(ctx, "git", "-C", root, "symbolic-ref", "-q", "HEAD").Run() != nil || ctx.Err() != nil { // #nosec G204 -- fixed git arguments
+	if protectedGitCmd(ctx, root, "symbolic-ref", "-q", "HEAD").Run() != nil || ctx.Err() != nil {
 		return false
 	}
-	return exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--verify", "-q", "HEAD").Run() != nil && ctx.Err() == nil // #nosec G204 -- fixed git arguments
+	return protectedGitCmd(ctx, root, "rev-parse", "--verify", "-q", "HEAD").Run() != nil && ctx.Err() == nil
 }
 
 func splitNUL(b []byte) []string {
@@ -597,16 +521,6 @@ func protectedDiffMessage(res protectedDiffResult) string {
 	if len(res.Untracked) > 0 {
 		revertSteps = append(revertSteps, "`rm -- "+harness.QuoteArg(res.Untracked[0])+"`")
 	}
-	if len(res.Committed) > 0 {
-		ref := res.BaseRef
-		if ref == "" {
-			ref = "HEAD~1"
-		}
-		revertSteps = append(revertSteps, "`git checkout "+ref+" -- "+harness.QuoteArg(res.Committed[0])+"`")
-	}
-	if len(res.Stashed) > 0 {
-		revertSteps = append(revertSteps, "`git stash drop stash@{0}`")
-	}
 	revertHint := strings.Join(revertSteps, " or ")
 	if revertHint == "" {
 		revertHint = "`git checkout -- <file>`"
@@ -626,31 +540,6 @@ func protectedDiffMessage(res protectedDiffResult) string {
 	return msg
 }
 
-func bashCommandTokens(cmd string) []string {
-	return strings.FieldsFunc(strings.ToLower(cmd), func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '_'
-	})
-}
-
-func bashMayWriteHistory(cmd string) bool {
-	for _, tok := range bashCommandTokens(cmd) {
-		switch tok {
-		case "commit", "ci", "cherry-pick", "merge", "rebase", "am", "revert":
-			return true
-		}
-	}
-	return false
-}
-
-func bashMayStash(cmd string) bool {
-	for _, tok := range bashCommandTokens(cmd) {
-		if tok == "stash" {
-			return true
-		}
-	}
-	return false
-}
-
 // evalProtectedDiffPostTool runs the stateless protected-path git-diff check
 // after write or shell tool invocations. For direct file-edit tools whose
 // target path(s) are readable and non-protected, it returns immediately so
@@ -664,16 +553,7 @@ func evalProtectedDiffPostTool(in hookEventInput) string {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	var opts protectedDiffOpts
-	if in.ToolName == harness.ToolBash {
-		var bi struct {
-			Command string `json:"command"`
-		}
-		if json.Unmarshal(in.ToolInput, &bi) == nil {
-			opts.includeLastCommit = bashMayWriteHistory(bi.Command)
-			opts.includeLastStash = bashMayStash(bi.Command)
-		}
-	} else {
+	if in.ToolName != harness.ToolBash {
 		// Direct file-edit tool (Write/Edit/MultiEdit/NotebookEdit): skip git
 		// diff when every target path is known and non-protected.
 		targets := extractEditTargets(in.ToolName, in.ToolInput)
@@ -681,7 +561,7 @@ func evalProtectedDiffPostTool(in hookEventInput) string {
 			return ""
 		}
 	}
-	res := protectedDiffCheckOpts(cwd, opts)
+	res := protectedDiffCheck(cwd)
 	if res.empty() {
 		return ""
 	}
@@ -693,8 +573,9 @@ func evalProtectedDiffPostTool(in hookEventInput) string {
 // the first Stop (StopHookActive == false), it blocks stopping with Decision
 // "continue" so the agent reverts or requests approval. In interactive sessions
 // with default settings, or on a follow-up Stop (StopHookActive == true), it
-// emits only SystemMessage so a session neither coerces reverting pre-existing
-// human WIP nor enters an infinite Stop loop.
+// emits only SystemMessage (displayed by harnesses with Caps().StopSystemMessage)
+// so a session neither coerces reverting pre-existing human WIP nor enters an
+// infinite Stop loop.
 func applyProtectedDiffStop(c *cli, rep *harness.Reply, in hookEventInput) {
 	if rep == nil || rep.StopTurn || guardMode() == "off" || protectedEditsAllowed() {
 		return
@@ -791,7 +672,7 @@ func anyTargetProtected(cwd string, targets, baseGlobs []string) bool {
 	defer cancel()
 	globs, err := loadRepoProtectedGlobsCtx(ctx, root, baseGlobs)
 	if err != nil {
-		// Fail closed into protectedDiffCheckOpts when git fails so errors are
+		// Fail closed into protectedDiffCheck when git fails so errors are
 		// surfaced rather than skipped on direct edit tools.
 		return true
 	}
@@ -830,31 +711,47 @@ func evalProtectedPreTool(in hookEventInput) (harness.Reply, bool) {
 	if root != "" {
 		realRoot = realPath(root)
 	}
-	globs := loadRepoProtectedGlobs(root, devPreToolProtectedGlobs)
+	ctx, cancel := context.WithTimeout(context.Background(), protectedDiffTimeout)
+	defer cancel()
+	globs, loadErr := loadRepoProtectedGlobsCtx(ctx, root, devPreToolProtectedGlobs)
 
+	inRepo := false
 	for _, target := range targets {
 		rel := protectedCandidatePath(cwd, root, realRoot, target)
 		if rel == "" {
 			continue
 		}
+		inRepo = true
 		if matched := protectedFiles(globs, []string{rel}); len(matched) > 0 {
-			msg := protectedPreToolMessage(matched[0])
-			if mode == "deny" {
-				return harness.Reply{
-					Event:    harness.EventPreToolUse,
-					RawEvent: in.RawEvent,
-					Decision: "deny",
-					Reason:   msg,
-				}, true
-			}
-			return harness.Reply{
-				Event:    harness.EventPreToolUse,
-				RawEvent: in.RawEvent,
-				Context:  msg,
-			}, true
+			return protectedPreToolReply(mode, in.RawEvent, protectedPreToolMessage(matched[0])), true
 		}
 	}
+	if loadErr != nil && inRepo {
+		msg := fmt.Sprintf(
+			"Waypoint protected-file guard: could not verify repo protected paths (%s). "+
+				"Verify this file is not protected in HEAD:.waypoint/protected-paths before editing "+
+				"(or launch with `WP_ALLOW_PROTECTED_EDITS=1` for a human-approved session).",
+			loadErr.Error(),
+		)
+		return protectedPreToolReply(mode, in.RawEvent, msg), true
+	}
 	return harness.Reply{}, false
+}
+
+func protectedPreToolReply(mode, rawEvent, msg string) harness.Reply {
+	if mode == "deny" {
+		return harness.Reply{
+			Event:    harness.EventPreToolUse,
+			RawEvent: rawEvent,
+			Decision: "deny",
+			Reason:   msg,
+		}
+	}
+	return harness.Reply{
+		Event:    harness.EventPreToolUse,
+		RawEvent: rawEvent,
+		Context:  msg,
+	}
 }
 
 func protectedCandidatePath(cwd, root, realRoot, target string) string {

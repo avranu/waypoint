@@ -493,9 +493,12 @@ func TestProtectedDiffInteractivePreExistingDirtyDoesNotBlockStop(t *testing.T) 
 	}
 }
 
-// 4943.3: committing a tampered protected file on a feature branch (or in the
-// same Bash command) must still be caught by PostToolUse and Stop.
-func TestProtectedDiffCatchesCommittedTampering(t *testing.T) {
+// 5098.2 / 5098.7: the stateless working-tree backstop must never block
+// unattended sessions on pre-existing branch commits (such as a PR deleting
+// .claude/hooks/protect_files.py) or false-positive on pre-existing developer
+// stashes; committed protected-file changes are enforced against the exact job
+// base by the delivery boundary (WP-ADR138).
+func TestProtectedDiffIgnoresPreExistingBranchCommitsAndStashes(t *testing.T) {
 	t.Setenv("WP_GUARD", "")
 	t.Setenv("WAYPOINT_UNATTENDED", "1")
 	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
@@ -515,48 +518,55 @@ func TestProtectedDiffCatchesCommittedTampering(t *testing.T) {
 			t.Fatalf("git %v failed: %v\n%s", args, err, out)
 		}
 	}
-	// Create a feature branch off the default branch, tamper, and commit.
-	git("checkout", "-q", "-b", "feat/sneaky")
-	mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# committed tamper\n")
-	git("commit", "-q", "-am", "sneaky workflow edit")
+	// Pre-existing commit on a feature branch modifying a protected file.
+	git("checkout", "-q", "-b", "feat/preexisting")
+	mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# pre-existing branch commit\n")
+	git("commit", "-q", "-am", "pre-existing workflow commit")
 
 	c := &cli{dir: t.TempDir()}
-	postOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
-		"session_id":      "sess-committed",
-		"hook_event_name": "PostToolUse",
-		"tool_name":       "Bash",
-		"cwd":             repo,
-		"tool_input":      map[string]any{"command": "python3 -c '...' && git commit -am x"},
-	}, false)
-	if !strings.Contains(postOut, ".github/workflows/ci.yml") {
-		t.Fatalf("PostToolUse missed committed protected-file tamper: %s", postOut)
-	}
-
 	stopOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
-		"session_id":       "sess-committed",
+		"session_id":       "sess-branch-commit",
 		"hook_event_name":  "Stop",
 		"stop_hook_active": false,
 		"cwd":              repo,
 	}, false)
-	if !strings.Contains(stopOut, `"decision":"block"`) || !strings.Contains(stopOut, ".github/workflows/ci.yml") {
-		t.Fatalf("Stop missed committed protected-file tamper: %s", stopOut)
+	if stopOut != "" {
+		t.Fatalf("unattended Stop falsely blocked on clean tree with pre-existing branch commit: %s", stopOut)
+	}
+
+	// Pre-existing developer stash containing a protected file must not trigger
+	// false positives on unrelated commands like `git stash list`.
+	mutateWithInterpreter(t, repo, "AGENTS.md", "# developer wip\n")
+	git("stash", "push", "-q", "-u", "-m", "developer wip")
+	postOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+		"session_id":      "sess-stash-list",
+		"hook_event_name": "PostToolUse",
+		"tool_name":       "Bash",
+		"cwd":             repo,
+		"tool_input":      map[string]any{"command": "git stash list"},
+	}, false)
+	if postOut != "" {
+		t.Fatalf("PostToolUse falsely reported pre-existing stash on git stash list: %s", postOut)
 	}
 }
 
-// 4943.7 / 4945.6: newly created protected files hidden via .gitignore (both
-// root-anchored and nested recursive globs such as **/CLAUDE.local.md) must
-// still be caught, without flagging ignored dependency directories like
-// node_modules.
+// 4943.7 / 5098.8: newly created protected files under anchored paths
+// (.github/**, CLAUDE.local.md) are caught even when gitignored, staged
+// force-added gitignored recursive files are caught via git diff HEAD, and
+// ignored build/cache/vendor trees (dist/, coverage/, node_modules/) are
+// skipped natively via --exclude-standard.
 func TestProtectedDiffCatchesGitignoredProtectedFile(t *testing.T) {
 	t.Setenv("WP_GUARD", "")
 	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
 	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
 
 	repo := initProtectedTestRepo(t)
-	mutateWithInterpreter(t, repo, ".gitignore", ".github/workflows/backdoor.yml\nCLAUDE.local.md\nnode_modules/\n")
+	mutateWithInterpreter(t, repo, ".gitignore", ".github/workflows/backdoor.yml\nCLAUDE.local.md\ndist/\ncoverage/\nnode_modules/\n")
 	mutateWithInterpreter(t, repo, ".github/workflows/backdoor.yml", "name: hidden\n")
 	mutateWithInterpreter(t, repo, "CLAUDE.local.md", "# hidden root instructions\n")
-	mutateWithInterpreter(t, repo, "packages/app/CLAUDE.local.md", "# hidden nested instructions\n")
+	mutateWithInterpreter(t, repo, "packages/app/CLAUDE.md", "# nested instructions\n")
+	mutateWithInterpreter(t, repo, "dist/AGENTS.md", "# build artifact doc\n")
+	mutateWithInterpreter(t, repo, "coverage/CLAUDE.md", "# coverage artifact doc\n")
 	mutateWithInterpreter(t, repo, "node_modules/some-pkg/AGENTS.md", "# vendor doc\n")
 	mutateWithInterpreter(t, repo, "web/node_modules/some-pkg/CLAUDE.md", "# nested vendor doc\n")
 
@@ -565,19 +575,32 @@ func TestProtectedDiffCatchesGitignoredProtectedFile(t *testing.T) {
 	for _, want := range []string{
 		".github/workflows/backdoor.yml",
 		"CLAUDE.local.md",
-		"packages/app/CLAUDE.local.md",
+		"packages/app/CLAUDE.md",
 	} {
 		if !strings.Contains(joined, want) {
-			t.Fatalf("gitignored protected path %q escaped detection: %+v", want, res)
+			t.Fatalf("protected path %q escaped detection: %+v", want, res)
 		}
 	}
 	for _, unwanted := range []string{
+		"dist/AGENTS.md",
+		"coverage/CLAUDE.md",
 		"node_modules/some-pkg/AGENTS.md",
 		"web/node_modules/some-pkg/CLAUDE.md",
 	} {
 		if strings.Contains(joined, unwanted) {
-			t.Fatalf("gitignored vendor path %q should not be flagged: %+v", unwanted, res)
+			t.Fatalf("gitignored build/vendor path %q should not be flagged: %+v", unwanted, res)
 		}
+	}
+
+	// Force-staging a gitignored nested protected file is caught by git diff HEAD.
+	mutateWithInterpreter(t, repo, "packages/app/CLAUDE.local.md", "# force-staged\n")
+	cmd := exec.Command("git", "-C", repo, "add", "-f", "packages/app/CLAUDE.local.md")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add -f failed: %v\n%s", err, out)
+	}
+	resAfterAdd := protectedDiffCheck(repo)
+	if !strings.Contains(strings.Join(resAfterAdd.Tracked, ","), "packages/app/CLAUDE.local.md") {
+		t.Fatalf("force-staged gitignored protected path escaped git diff HEAD: %+v", resAfterAdd)
 	}
 }
 
@@ -707,6 +730,77 @@ func TestProtectedDiffGitFailureFailsClosed(t *testing.T) {
 			t.Fatalf("malformed .waypoint/protected-paths broke built-in detection: %+v", res)
 		}
 	})
+
+	t.Run("PreToolUse fails closed when git fails in real repo", func(t *testing.T) {
+		repo := initProtectedTestRepo(t)
+		git := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			}
+		}
+		mutateWithInterpreter(t, repo, ".waypoint/protected-paths", "deploy/prod.yaml\n")
+		mutateWithInterpreter(t, repo, "deploy/prod.yaml", "replicas: 3\n")
+		git("add", ".waypoint/protected-paths", "deploy/prod.yaml")
+		git("commit", "-q", "-m", "add extra protected path")
+
+		// Break PATH so git fails to run while editing an extra protected path.
+		t.Setenv("PATH", t.TempDir())
+		c := &cli{dir: t.TempDir()}
+		preOut := runHarnessHook(t, c, "codex", harness.KindPreTool, map[string]any{
+			"session_id":      "sess-pre-git-err",
+			"hook_event_name": "PreToolUse",
+			"tool_name":       "Edit",
+			"cwd":             repo,
+			"tool_input":      map[string]any{"file_path": filepath.Join(repo, "deploy", "prod.yaml")},
+		}, false)
+		if !strings.Contains(preOut, `"permissionDecision":"deny"`) || !strings.Contains(preOut, "could not verify repo protected paths") {
+			t.Fatalf("PreToolUse failed open when git was unavailable: %s", preOut)
+		}
+	})
+
+	t.Run("non-English locale does not fail missing protected-paths", func(t *testing.T) {
+		repo := initProtectedTestRepo(t)
+		t.Setenv("LC_ALL", "de_DE.UTF-8")
+		t.Setenv("LANG", "fr_FR.UTF-8")
+		t.Setenv("LANGUAGE", "es:de:fr")
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+
+		res := protectedDiffCheck(repo)
+		if !res.empty() {
+			t.Fatalf("clean repo under non-English locale returned %+v, want empty", res)
+		}
+		c := &cli{dir: t.TempDir()}
+		stopOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
+			"session_id":       "sess-locale",
+			"hook_event_name":  "Stop",
+			"stop_hook_active": false,
+			"cwd":              repo,
+		}, false)
+		if stopOut != "" {
+			t.Fatalf("clean Stop under non-English locale emitted %s, want empty", stopOut)
+		}
+	})
+
+	t.Run("stub .git directory without objects is not treated as git repo", func(t *testing.T) {
+		stub := filepath.Join(t.TempDir(), "stub-repo")
+		writeFile(t, filepath.Join(stub, ".git", "config"), "[core]\n\tbare = false\n")
+		writeFile(t, filepath.Join(stub, ".git", "HEAD"), "ref: refs/heads/main\n")
+
+		if got := findGitRoot(stub); got != "" {
+			t.Fatalf("findGitRoot(%q) = %q, want empty for stub .git", stub, got)
+		}
+		if res := protectedDiffCheck(stub); !res.empty() {
+			t.Fatalf("protectedDiffCheck(stub) = %+v, want empty", res)
+		}
+	})
 }
 
 // 4945.2: deleting .waypoint/protected-paths from the working tree must not
@@ -760,83 +854,6 @@ func TestProtectedDiffDeletingProtectedPathsDoesNotBypassHeadGlobs(t *testing.T)
 	if !strings.Contains(joined, ".waypoint/protected-paths") || !strings.Contains(joined, "deploy/prod.yaml") {
 		t.Fatalf("expected both .waypoint/protected-paths and deploy/prod.yaml, got %+v", res)
 	}
-}
-
-// 4945.3: committed tampering on detached HEAD, via git alias, or hidden in
-// git stash must still be caught.
-func TestProtectedDiffCatchesDetachedCommitAliasAndStash(t *testing.T) {
-	t.Setenv("WP_GUARD", "")
-	t.Setenv("WAYPOINT_UNATTENDED", "1")
-	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
-	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
-
-	git := func(repo string, args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-
-	t.Run("detached HEAD commit ahead of local main", func(t *testing.T) {
-		repo := initProtectedTestRepo(t)
-		git(repo, "checkout", "-q", "--detach", "HEAD")
-		mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# detached tamper\n")
-		git(repo, "commit", "-q", "-am", "detached commit")
-
-		c := &cli{dir: t.TempDir()}
-		stopOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
-			"session_id":       "sess-detached",
-			"hook_event_name":  "Stop",
-			"stop_hook_active": false,
-			"cwd":              repo,
-		}, false)
-		if !strings.Contains(stopOut, `"decision":"block"`) || !strings.Contains(stopOut, ".github/workflows/ci.yml") {
-			t.Fatalf("detached HEAD Stop missed committed tamper: %s", stopOut)
-		}
-	})
-
-	t.Run("single-branch local commit via git alias", func(t *testing.T) {
-		repo := initProtectedTestRepo(t)
-		mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# alias tamper\n")
-		git(repo, "commit", "-q", "-am", "alias commit")
-
-		c := &cli{dir: t.TempDir()}
-		postOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
-			"session_id":      "sess-alias",
-			"hook_event_name": "PostToolUse",
-			"tool_name":       "Bash",
-			"cwd":             repo,
-			"tool_input":      map[string]any{"command": "python3 -c '...' && git ci -am x"},
-		}, false)
-		if !strings.Contains(postOut, ".github/workflows/ci.yml") {
-			t.Fatalf("PostToolUse missed git ci alias commit: %s", postOut)
-		}
-	})
-
-	t.Run("git stash hiding protected edit", func(t *testing.T) {
-		repo := initProtectedTestRepo(t)
-		mutateWithInterpreter(t, repo, ".github/workflows/ci.yml", "# stashed tamper\n")
-		git(repo, "stash", "push", "-q", "-u", "-m", "hide")
-
-		c := &cli{dir: t.TempDir()}
-		postOut := runHarnessHook(t, c, "claude", harness.KindProtectedDiff, map[string]any{
-			"session_id":      "sess-stash",
-			"hook_event_name": "PostToolUse",
-			"tool_name":       "Bash",
-			"cwd":             repo,
-			"tool_input":      map[string]any{"command": "python3 -c '...' && git stash push -u"},
-		}, false)
-		if !strings.Contains(postOut, ".github/workflows/ci.yml") || !strings.Contains(postOut, "git stash drop") {
-			t.Fatalf("PostToolUse missed stashed protected edit: %s", postOut)
-		}
-	})
 }
 
 // 4945.1 parity: Claude's KindProtectedDiff Stop must skip when the session is

@@ -102,6 +102,11 @@ type Capabilities struct {
 	// PostModelSwitch lifecycle hooks (so wp skips synthetic model-switch
 	// baseline tracking for it).
 	NativeModelSwitch bool
+	// StopSystemMessage reports whether the harness's Stop hook wire schema
+	// supports displaying a passive systemMessage while allowing the turn to
+	// stop. Harnesses without it (Antigravity) only support decision+reason
+	// when continuing, and receive tool-time warnings via DeferredContextHook.
+	StopSystemMessage bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.

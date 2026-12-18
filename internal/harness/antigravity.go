@@ -37,6 +37,7 @@ func (antigravityAdapter) Caps() Capabilities {
 		PreToolContext:      false, // PreToolUse only carries decision/reason
 		PostToolContext:     false, // PostToolUse expects {}
 		DeferredContextHook: true,  // PreInvocation injects deferred notes via injectSteps
+		StopSystemMessage:   false, // Stop wire schema only accepts decision+reason on "continue"
 	}
 }
 
@@ -277,8 +278,11 @@ func (antigravityAdapter) Encode(r Reply) []byte {
 			})
 			return append(b, '\n')
 		}
-		// Antigravity requires `decision` on Stop; any value other than
-		// "continue" allows the loop to stop cleanly.
+		// Antigravity's Stop contract only accepts `decision` and (when
+		// continuing) `reason`; it has no passive `systemMessage` field
+		// (StopSystemMessage == false). Any decision other than "continue"
+		// allows the loop to stop cleanly; tool-time warnings are delivered
+		// via PreInvocation deferred notes instead.
 		return []byte(`{"decision":"allow"}` + "\n")
 	default:
 		return []byte("{}\n")
