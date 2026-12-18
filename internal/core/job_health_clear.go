@@ -363,6 +363,10 @@ var permanentErrorPhrases = []string{
 	"repo was not found",
 	"repository not found",
 	"no such repository",
+	"no such repo",
+	"git repository is empty",
+	"branch does not exist",
+	"the target couldn't be found",
 	"project not found",
 	"issue comments not found",
 	"404 not found",
@@ -608,7 +612,7 @@ func (s *Service) markProblemNoticeSent(now time.Time) {
 	st.mu.Unlock()
 }
 
-// problemNoise evaluates WP-ADR139's "Reopen when" signal over the last 30
+// problemNoiseOf evaluates WP-ADR139's "Reopen when" signal over the last 30
 // days directly from job_problems (no new tables or baseline stores). Acked
 // counts human-acknowledged problems (acked_by IS NOT NULL) active or acked in
 // the 30-day window. Open counts open unacknowledged rows and AutoAcked counts
@@ -616,10 +620,10 @@ func (s *Service) markProblemNoticeSent(now time.Time) {
 // in the 30-day window. Reopen compares Acked > Open + AutoAcked so moving a
 // row from Open to AutoAcked via auto-triage leaves Open + AutoAcked invariant
 // and can never flip Reopen without a human acknowledgement.
-func (s *Service) problemNoise(ctx context.Context, now time.Time) (ProblemNoise, error) {
+func problemNoiseOf(ctx context.Context, q queryer, now time.Time) (ProblemNoise, error) {
 	cutoff := now.Add(-problemNoiseWindow).UnixMilli()
 	out := ProblemNoise{WindowDays: int(problemNoiseWindow / (24 * time.Hour))}
-	err := s.db.R.QueryRowContext(ctx, `SELECT
+	err := q.QueryRowContext(ctx, `SELECT
 		coalesce(sum(acked_at IS NOT NULL AND acked_by IS NOT NULL AND (last_at >= ?1 OR acked_at >= ?1)), 0),
 		coalesce(sum(cleared_at IS NULL AND acked_at IS NOT NULL AND acked_by IS NULL AND last_at >= ?1), 0),
 		coalesce(sum(cleared_at IS NULL AND acked_at IS NULL AND last_at >= ?1), 0)

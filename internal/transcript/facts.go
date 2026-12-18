@@ -13,7 +13,7 @@ package transcript
 // ParserVersion is stored on every row the parser produced; a bump re-derives
 // every archived file. Change it whenever the parser would produce different
 // rows from the same bytes.
-const ParserVersion = 7 // 7: nested_memory, repl-mode, new Claude Code record types, per-tool input decoding
+const ParserVersion = 8 // 8: api-request-route, context_sections, auto_mode_rules, pdf_reference
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"
@@ -200,7 +200,7 @@ type Compaction struct {
 type InjectedFile struct {
 	Row
 	// Kind is the attachment: instructions, nested_memory, file, skill_listing,
-	// skill, compact_file_reference, edited_file.
+	// skill, compact_file_reference, edited_file, context_sections, pdf_reference.
 	Kind string
 	// FileType is an instruction file's class (Project, AutoMem, User, ...).
 	FileType *string

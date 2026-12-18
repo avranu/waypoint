@@ -876,7 +876,7 @@ func TestScheduleIsSound(t *testing.T) {
 		"quota guard", "quota guard baselines", "CI pruning", "merged branches", "CI history backfill", "CI history re-tier",
 		"instruction history backfill", "backup", "timed automations", "review feedback", "prep trials", "runners", "auto question notices",
 		"forge rechecks", "pull requests", "resume babysits", "forge sync", "armed heads", "CI history", "CI health", "review gates",
-		"pending checks", "system resources", "armed merges", "babysits", "audits", "objectives", "request conditions", "hold conditions", "safety screens", "request reviews",
+		"pending checks", "system resources", "armed merges", "babysits", "audits", "objectives", "request conditions", "hold conditions", "safety screens", "request safety screens", "request reviews",
 		"quota guard watch", "autopilot", "warm caches", "work logs", "PR descriptions", "fan-outs", "log secrets",
 		"stranded branches", "session facts", "periodic reviews", "front rounds", "deferred offers", "stale babysits", "merge lines", "renumber", "batched news", "CodeRabbit asks",
 	} {
@@ -884,7 +884,7 @@ func TestScheduleIsSound(t *testing.T) {
 			t.Errorf("no job %q", name)
 		}
 	}
-	if len(at) != 75 {
+	if len(at) != 76 {
 		t.Errorf("%d jobs: one was added or removed; name it above", len(at))
 	}
 	if _, ok := at[healthWatchdogName]; ok {

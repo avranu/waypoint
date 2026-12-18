@@ -68,30 +68,33 @@ func found(row *sql.Row) (bool, error) {
 	return err == nil, err
 }
 
-// findingFinder is the model that found a finding: the strongest model that
+// findingFinder is the model that found a finding (and, when recorded on the
+// audit, the gateway capability bar it ran under): the strongest model that
 // ran or judged the helper panel checks for a finding made of their leads (as
 // PanelFinding reads the lead column: a value naming no panel check is no
 // panel finding), else the model that answered the audit; for a review's own
 // report, the author session's. Audits don't record an effort. A model that
-// isn't known (a round no session started) is left unknown, which
-// strength.Compare counts as the strongest family.
-func findingFinder(ctx context.Context, q queryer, audit int64, n int) (strength.Model, error) {
-	var model, key, lead string
+// isn't known (a round no session started) is left unrecorded.
+func findingFinder(ctx context.Context, q queryer, audit int64, n int) (finder, bar strength.Model, err error) {
+	var model, weakest, key, lead string
 	var originAudit sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT coalesce(nullif(oa.model, ''), a.model), coalesce(nullif(oa.request_key, ''), a.request_key), f.lead, f.origin_audit_id
+	err = q.QueryRowContext(ctx, `SELECT coalesce(nullif(oa.model, ''), a.model),
+			CASE WHEN oa.model IS NOT NULL AND oa.model != '' THEN coalesce(oa.weakest, '') ELSE coalesce(a.weakest, '') END,
+			coalesce(nullif(oa.request_key, ''), a.request_key), f.lead, f.origin_audit_id
 		FROM code_audit_findings f
 		JOIN code_audits a ON a.id = f.audit_id
 		LEFT JOIN code_audits oa ON oa.id = f.origin_audit_id
-		WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &key, &lead, &originAudit)
+		WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &weakest, &key, &lead, &originAudit)
 	if err != nil {
-		return strength.Model{}, err
+		return strength.Model{}, strength.Model{}, err
 	}
 	if checks := PanelChecksOf(lead); len(checks) > 0 {
 		sourceAudit := audit
 		if originAudit.Valid && originAudit.Int64 != 0 {
 			sourceAudit = originAudit.Int64
 		}
-		return panelFindingFinder(ctx, q, sourceAudit, key, checks)
+		m, err := panelFindingFinder(ctx, q, sourceAudit, key, checks)
+		return m, strength.Model{}, err
 	}
 	if model == ownReportModel {
 		if rest, ok := strings.CutPrefix(key, "review-round:"); ok {
@@ -99,15 +102,16 @@ func findingFinder(ctx context.Context, q queryer, audit int64, n int) (strength
 			var sessID sql.NullInt64
 			err := q.QueryRowContext(ctx, `SELECT session_id FROM work_log WHERE id = ? AND kind = 'review'`, num).Scan(&sessID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return strength.Model{}, err
+				return strength.Model{}, strength.Model{}, err
 			}
 			if sessID.Valid && sessID.Int64 != 0 {
-				return strongestSessionModel(ctx, q, sessID.Int64)
+				m, err := strongestSessionModel(ctx, q, sessID.Int64)
+				return m, strength.Model{}, err
 			}
 		}
-		model = ""
+		return strength.Model{}, strength.Model{}, nil
 	}
-	return currentVersion(strength.Parse(model, "")), nil
+	return currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(weakest, "")), nil
 }
 
 // strongestSessionModel returns the strongest model recorded for a session
@@ -198,13 +202,13 @@ func panelFindingFinder(ctx context.Context, q queryer, auditID int64, key strin
 }
 
 // strongerFinder reports whether cand is strictly stronger than cur as a
-// finding's finder. An unranked finder already requires the strongest family.
+// finding's finder.
 func strongerFinder(cand, cur strength.Model) bool {
-	if !cur.Known() {
-		return false
+	if cand.Known() && cur.Known() {
+		v, _ := strength.Compare(cur, cand)
+		return v == strength.Weaker
 	}
-	v, _ := strength.Compare(cur, cand)
-	return v == strength.Weaker
+	return cand.EffectiveFinderTier(strength.Model{}) > cur.EffectiveFinderTier(strength.Model{})
 }
 
 // weakerRejecter reports whether a is strictly weaker than b as a rejecter.
@@ -469,12 +473,47 @@ func (s *Service) weighFixes(ctx context.Context, q queryer, actor *Actor, refs 
 	return nil
 }
 
-// weighRejections holds an agent's rejection of findings to the rule R-569
-// decided (WP-1825): outside the round's own, it gives evidence and is as
-// strong as the model that found each finding. It returns what to keep with
-// each verdict. It reads on the transaction that writes the verdicts, so what
-// it weighed is what is kept.
-func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef) (map[findingRef]rejectionRecord, error) {
+// verifiedRejection binds an out-of-transaction cross-family verification
+// result to the exact rejecter and finder observed before the write tx,
+// preventing TOCTOU races if session rank or linked findings change in flight.
+type verifiedRejection struct {
+	rejecterName   string
+	rejecterEffort string
+	finderName     string
+	barName        string
+	record         rejectionRecord
+}
+
+func rejectionRefusal(rejecter, finder strength.Model, id, reason string) error {
+	return rejectionRefusalWithVerify(rejecter, finder, id, reason, "")
+}
+
+func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, verifyNote string) error {
+	who := rejecter.String() + " can't"
+	if !rejecter.Known() {
+		who = "Waypoint doesn't know which model this session runs, so it can't"
+		if rejecter.Name != "" {
+			who = fmt.Sprintf("Waypoint doesn't rank %s, the model this session runs, so it can't", rejecter.Name)
+		}
+	}
+	suffix := ""
+	if verifyNote != "" {
+		suffix = "; " + verifyNote
+	}
+	refusal := kernel.Forbidden("%s reject %s, found by %s (%s)%s: fix the finding, use a stronger agent, or file a medium/low one (wp audit mark %s confirmed --issue KEY); do not ask a person to run wp audit mark rejected on your behalf", who, id, finder, reason, suffix, id)
+	if rejecter.Name == "" {
+		return &modelUnknownRefusal{refusal}
+	}
+	return refusal
+}
+
+// weighRejections holds an agent's rejection of findings to the updated
+// rejection policy (WP:R-569, WP-1825, WP-2564): outside the round's own, it
+// gives evidence and either satisfies strength.CompareWithBar unilaterally or
+// carries a verified cross-family confirmation (verified) bound to the exact
+// rejecter and finder. It returns what to keep with each verdict. It reads on
+// the transaction that writes the verdicts, so what it weighed is what is kept.
+func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
 	for _, r := range refs {
@@ -488,7 +527,7 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			}
 			continue
 		}
-		finder, err := findingFinder(ctx, q, r.audit, r.n)
+		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // the update says it is not found
 		}
@@ -506,20 +545,17 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			}
 			rejecter = &m
 		}
-		verdict, reason := strength.Compare(*rejecter, finder)
+		verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
 		if verdict == strength.Weaker {
-			who := rejecter.String() + " can't"
-			if !rejecter.Known() {
-				who = "Waypoint doesn't know which model this session runs, so it can't"
-				if rejecter.Name != "" {
-					who = fmt.Sprintf("Waypoint doesn't rank %s, the model this session runs, so it can't", rejecter.Name)
-				}
+			if vr, ok := verified[r]; ok &&
+				vr.rejecterName == rejecter.Name &&
+				vr.rejecterEffort == rejecter.Effort &&
+				vr.finderName == finder.Name &&
+				vr.barName == bar.Name {
+				out[r] = vr.record
+				continue
 			}
-			refusal := kernel.Forbidden("%s reject %s, found by %s (%s): leave it for a stronger agent or a person (a medium or low one can be filed: wp audit mark %s confirmed --issue KEY)", who, id, finder, reason, id)
-			if rejecter.Name == "" {
-				return nil, &modelUnknownRefusal{refusal}
-			}
-			return nil, refusal
+			return nil, rejectionRefusal(*rejecter, finder, id, reason)
 		}
 		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 	}
