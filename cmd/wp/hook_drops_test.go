@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -437,5 +438,45 @@ func TestNoPromptsMatchesAWrappedTypedPrompt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An unreported job's hooks send nothing and leave the queue alone: what
+// another session queued isn't sent, and refused, with the job's token.
+func TestUnreportedJobSendsNoEvents(t *testing.T) {
+	dropEnv(t)
+	ds := &dropServer{reply: func(int, []sessionEvent) int { return http.StatusForbidden }}
+	ds.start(t)
+	now := time.Now().UnixMilli()
+	freshCLI().queueEvent(sessionEvent{Event: "Stop", At: now - 2, SessionID: "other"})
+	t.Setenv(runnerUnreportedEnv, "1")
+	if r := freshCLI().sendSessionEvent(sessionEvent{Event: "Stop", At: now, SessionID: "job", LastMessage: "secret-host-job"}); r != nil {
+		t.Errorf("reply = %+v", r)
+	}
+	if st := freshCLI().state; len(ds.calls) != 0 || len(st.Outbox) != 1 || st.Outbox[0].Event.SessionID != "other" || len(st.Drops) != 0 {
+		t.Errorf("calls %v, outbox %+v, drops %v: want nothing sent and the other session's event kept", ds.calls, st.Outbox, st.Drops)
+	}
+}
+
+// shipStop also stays silent in an unreported job (audit 4908.2), never
+// posting LastMessage straight to /api/v1/sessions/hook.
+func TestUnreportedJobShipStopSendsNoEvents(t *testing.T) {
+	dropEnv(t)
+	ds := &dropServer{reply: func(int, []sessionEvent) int { return http.StatusOK }}
+	ds.start(t)
+	c := freshCLI()
+	c.shipSession("s-unrep", func(e *shipEnd) {
+		e.Text = "server-wide secret summary"
+		e.Ready = time.Now()
+	})
+	t.Setenv(runnerUnreportedEnv, "1")
+	if stop, more := freshCLI().shipStop(hookEventInput{SessionID: "s-unrep", Cwd: t.TempDir()}, ""); stop != nil || more != "" {
+		t.Errorf("shipStop = (%q, %q), want empty in unreported job", stop, more)
+	}
+	if len(ds.calls) != 0 {
+		t.Fatalf("shipStop posted %d calls to /sessions/hook in unreported job", len(ds.calls))
+	}
+	if !slices.Contains(runnerFeatureList(), core.FeatureUnreported) {
+		t.Errorf("runnerFeatureList() missing %q: %v", core.FeatureUnreported, runnerFeatureList())
 	}
 }

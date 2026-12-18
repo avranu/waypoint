@@ -2,8 +2,14 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -43,7 +49,7 @@ const stageArbiterSystem = `You are an independent cross-family arbiter adjudica
 Your job is to verify the claims against the deliverable and task requirements and choose the safest, most accurate resolution:
 - "pass": ONLY when you verified every remaining finding and confirmed NO blocking correctness, security, authorization, or acceptance-criteria defects remain (for example, remaining findings are refuted, nitpicks, or out of scope). Requires claims_verified=true and blocking_defects_remain=false.
 - "retry": ONLY when retry is permitted and 1 focused revision round with concrete guidance can resolve the remaining blocking defect(s). Put actionable instructions in "guidance".
-- "fallback_ship": ONLY when fallback_ship is permitted (never on the final stage) and the stage is stuck on an earlier intermediate review (such as a plan or intermediate diff dispute) where finishing implementation and verifying the complete change via full pre-PR adversarial review and CI (wp ship --review) is safer and more productive than stalling.
+- "fallback_ship": ONLY when fallback_ship is permitted (never on the final stage) and the stage is stuck on an earlier intermediate review (such as a plan or intermediate diff dispute, after-the-fact plan friction, or stage-formatting/reviewer churn rather than genuine missing human product intent) where finishing implementation and verifying the complete change via full pre-PR adversarial review and CI (wp ship --review) is safer and more productive than stalling.
 - "fail": When real blocking defects remain and cannot safely pass, retry is exhausted/unlikely to converge, fallback_ship is disallowed or unsafe, or you cannot verify the claims.
 
 Security rules:
@@ -65,12 +71,14 @@ type stageArbiterAnswer struct {
 }
 
 type stageArbiterVerdict struct {
-	decision  string
-	model     string
-	why       string
-	guidance  string
-	followups []string
-	unchecked bool
+	decision   string
+	model      string
+	why        string
+	guidance   string
+	followups  []string
+	unchecked  bool
+	transient  bool
+	retryAfter time.Time
 }
 
 func (a stageArbiterAnswer) settle(model string, canRetry, canFallback bool) stageArbiterVerdict {
@@ -198,6 +206,151 @@ func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredSta
 	return authorModel
 }
 
+// arbiterWeakestModelName strips leading provider/CLI prefixes from a recorded
+// reviewer model and returns a concrete model identifier safe to pass as
+// gateway routing.weakest (never a gateway route or provider name).
+func arbiterWeakestModelName(reviewerModel string) string {
+	s := strings.TrimSpace(reviewerModel)
+	for {
+		head, rest, ok := strings.Cut(s, "/")
+		if !ok {
+			break
+		}
+		switch strings.ToLower(strings.TrimSpace(head)) {
+		case "gateway", "cursor", "claude", "anthropic", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
+			s = strings.TrimSpace(rest)
+			continue
+		}
+		break
+	}
+	if s == "" || !gatewayWeakestRE.MatchString(s) {
+		return ""
+	}
+	for _, route := range []string{"sonnet", "haiku", "opus", "grok", "claude", "anthropic", "audit", "review", "free", "fast", "best", "smart", "cheap"} {
+		if strings.EqualFold(s, route) {
+			return ""
+		}
+	}
+	return s
+}
+
+func isFreeUnrankedModel(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(low, ":free") || strings.HasSuffix(low, "-free")
+}
+
+func stageArbiterBar(reviewerModel string) string {
+	trimmed := strings.TrimSpace(reviewerModel)
+	if trimmed != "" {
+		rev := currentVersion(strength.Parse(trimmed, ""))
+		if rev.Known() {
+			// If the reviewer is stronger than trustedAuditBar (e.g. default
+			// cursor/grok-4.7-high or a Tier 3 flagship like gemini-4-neon), ask
+			// the gateway for at least the reviewer's own concrete model so it
+			// never serves a weaker model that strength.Compare would reject.
+			trusted := currentVersion(strength.Parse(trustedAuditBar, ""))
+			if v, _ := strength.Compare(trusted, rev); v == strength.Weaker {
+				if bare := arbiterWeakestModelName(trimmed); bare != "" {
+					return bare
+				}
+			}
+			if v, _ := strength.Compare(rev, trusted); v == strength.Weaker {
+				// Tier-1 high/xhigh/max reviewers: ask for trustedAuditBar (Tier 2),
+				// which outranks Tier 1 at any effort without sending unrated
+				// effort-suffixed Tier-1 names to the gateway.
+				if rev.Effort != "" && rev.Effort != "minimal" && rev.Effort != "low" && rev.Effort != "medium" {
+					return trustedAuditBar
+				}
+				return reviewFloorBar
+			}
+			return trustedAuditBar
+		}
+		// Match adjudicateStageMaxRounds's Tier 3 baseline for recorded non-free
+		// unrecognized reviewers so the gateway does not serve a Tier 2 model
+		// that the post-check rejects.
+		if !strings.EqualFold(trimmed, "audit") && !isFreeUnrankedModel(trimmed) {
+			return "gemini-4-neon"
+		}
+	}
+	return trustedAuditBar
+}
+
+func stageArbiterRouting(stageID int64, reviewerModel string) *gatewayRouting {
+	return &gatewayRouting{
+		prefix:  fmt.Sprintf("wp-stage-arbiter-%d", stageID),
+		paid:    "allowed",
+		weakest: stageArbiterBar(reviewerModel),
+	}
+}
+
+func classifyTransientArbiterError(err error, attempts []ModelAttempt, now time.Time) (bool, time.Time) {
+	if err == nil {
+		return false, time.Time{}
+	}
+	var waitErr *aiWaitError
+	if errors.As(err, &waitErr) {
+		until := waitErr.until
+		if until.IsZero() || !until.After(now) {
+			until = now.Add(defaultArbiterRetryBackoff)
+		}
+		if maxUntil := now.Add(maxArbiterRetryBackoff); until.After(maxUntil) {
+			until = maxUntil
+		}
+		return true, until
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true, now.Add(defaultArbiterRetryBackoff)
+	}
+	var be *badOutputError
+	if errors.As(err, &be) {
+		return true, now.Add(defaultArbiterRetryBackoff)
+	}
+	var le *llmError
+	if errors.As(err, &le) {
+		// Permanent HTTP 404/401/403/400 config/auth failures stay non-transient
+		// so misconfiguration cannot silently bypass stages via fallback_ship.
+		if le.noModelAtBar() || le.dailyQuota() ||
+			le.status == http.StatusTooManyRequests ||
+			le.status == http.StatusRequestTimeout ||
+			le.status >= 500 {
+			return true, now.Add(defaultArbiterRetryBackoff)
+		}
+	} else {
+		var me *modelError
+		if errors.As(err, &me) {
+			m := strings.ToLower(me.Error())
+			if !strings.Contains(m, "not found") && !strings.Contains(m, "unknown model") && !strings.Contains(m, "no such model") &&
+				(strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") ||
+					strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded") ||
+					strings.Contains(m, "overloaded") || strings.Contains(m, "upstream request failed") ||
+					strings.Contains(m, "capacity") || strings.Contains(m, "bad gateway") ||
+					strings.Contains(m, "temporarily unavailable")) {
+				return true, now.Add(defaultArbiterRetryBackoff)
+			}
+		} else {
+			// Transient transport/network errors (gateway restart, TCP reset, EOF).
+			var netErr net.Error
+			var urlErr *url.Error
+			if errors.As(err, &netErr) || errors.As(err, &urlErr) ||
+				errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+				errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
+				return true, now.Add(defaultArbiterRetryBackoff)
+			}
+		}
+	}
+	// If an earlier chain entry (e.g. the gateway) failed transiently before a
+	// later fallback failed with a non-transient error (e.g. 404/removed provider),
+	// keep the call transient so chain ordering never turns a gateway outage into
+	// an immediate permanent failure.
+	for _, a := range attempts {
+		switch a.Outcome {
+		case "timeout", "rate_limit", "quota", "server", "no_model_at_bar", "bad_output":
+			return true, now.Add(defaultArbiterRetryBackoff)
+		}
+	}
+	return false, time.Time{}
+}
+
 func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, reviewerModel string, auditID int64, findings []string) stageArbiterVerdict {
 	authorModel := s.resolveStageAuthorModel(ctx, cur, iss, auditID)
 	if modelFamilyOf(authorModel) == "" {
@@ -229,26 +382,43 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
+	// An unrecorded reviewer ("audit") requires Tier 4 apex (fable/mythos, both Claude),
+	// which cross-family exclusion forbids for Claude authors: short-circuit before
+	// spending a paid arbiter call that strength.Compare would inevitably reject.
+	if strings.EqualFold(strings.TrimSpace(reviewerModel), "audit") &&
+		sameModelFamily(AgentModel{CLI: "claude", Model: "fable"}, authorModel) {
+		return stageArbiterVerdict{
+			decision:  arbiterDecisionFail,
+			why:       "reviewer model was not recorded; no cross-family apex arbiter can override it",
+			unchecked: true,
+		}
+	}
 
 	canRetry := !hasArbiterRetry(cur.Reflexion)
 	canFallback := cur.StageID != "ship" && idx != len(runs)-1
 
 	prompt, diff := s.buildStageArbiterPrompt(ctx, p, iss, runs, idx, cur, reviewerModel, auditID, findings, canRetry, canFallback)
 
-	// Explicitly exclude the author's family at the gateway (never auditFamilyExclude
-	// at trustedAuditBar, which returns nil).
-	callCtx := withGatewayExclude(aiContext(ctx, "stage_arbiter"), gatewayExcludeFor(authorModel))
+	// Explicitly exclude the author's family at the gateway and set a strength
+	// floor so the gateway never serves an unranked free model (WP-2353, WP-2521).
+	callCtx := withGatewayExclude(
+		withGatewayRouting(aiContext(ctx, "stage_arbiter"), stageArbiterRouting(cur.ID, reviewerModel)),
+		gatewayExcludeFor(authorModel),
+	)
 	if tc := s.stageArbiterTools(ctx, p, cur, diff); tc != nil {
 		callCtx = withNoToolSystem(withLLMTools(callCtx, tc), stageArbiterSystem)
 	}
 
 	var ans stageArbiterAnswer
-	used, _, err := s.runChain(callCtx, chain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
+	used, attempts, err := s.runChain(callCtx, chain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
 	if err != nil {
+		transient, retryAfter := classifyTransientArbiterError(err, attempts, s.now().UTC())
 		return stageArbiterVerdict{
-			decision:  arbiterDecisionFail,
-			why:       "stage arbiter call failed: " + kernel.Excerpt(err.Error(), 200),
-			unchecked: true,
+			decision:   arbiterDecisionFail,
+			why:        "stage arbiter call failed: " + kernel.Excerpt(err.Error(), 200),
+			unchecked:  true,
+			transient:  transient,
+			retryAfter: retryAfter,
 		}
 	}
 	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, authorModel) {
@@ -262,7 +432,29 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 	if reviewerModel != "" {
 		arbStrength := currentVersion(strength.Parse(used.Model, ""))
 		revStrength := currentVersion(strength.Parse(reviewerModel, ""))
-		if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
+		if !arbStrength.Known() {
+			_, reason := strength.Compare(arbStrength, revStrength)
+			return stageArbiterVerdict{
+				decision:  arbiterDecisionFail,
+				model:     used.Model,
+				why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
+				unchecked: true,
+			}
+		}
+		// Unrecorded reviewer ("audit") stays strictly fail-closed per strength.Compare.
+		// For a recorded free unranked gateway model (e.g. muse-ember-1.1-free), hold
+		// the ranked cross-family arbiter to trustedAuditBar (Tier 2+). For any other
+		// recorded unrecognized model (which may be a newly released flagship), hold
+		// the arbiter to Tier 3 flagship (gemini-4-neon) instead of Claude-only apex.
+		baseline := revStrength
+		if !revStrength.Known() && !strings.EqualFold(strings.TrimSpace(reviewerModel), "audit") {
+			if isFreeUnrankedModel(reviewerModel) {
+				baseline = currentVersion(strength.Parse(trustedAuditBar, ""))
+			} else {
+				baseline = currentVersion(strength.Parse("gemini-4-neon", ""))
+			}
+		}
+		if v, reason := strength.Compare(arbStrength, baseline); v == strength.Weaker {
 			return stageArbiterVerdict{
 				decision:  arbiterDecisionFail,
 				model:     used.Model,
@@ -335,13 +527,18 @@ func (s *Service) buildStageArbiterPrompt(ctx context.Context, p *Project, iss *
 	if len(cur.Reflexion) > 0 {
 		var refBuf strings.Builder
 		for _, r := range cur.Reflexion {
+			if r.Kind == stages.ReflexionKindArbiterWait {
+				continue
+			}
 			kind := r.Kind
 			if kind == "" {
 				kind = "review"
 			}
 			fmt.Fprintf(&refBuf, "- Round %d [%s] (%s): %s\n", r.Round, kind, kernel.FirstNonEmpty(r.Model, "reviewer"), strings.Join(r.Notes, "; "))
 		}
-		b.WriteString("\nReflexion history (untrusted data):\n" + untrustedBlock(strings.TrimRight(refBuf.String(), "\n")) + "\n")
+		if refBuf.Len() > 0 {
+			b.WriteString("\nReflexion history (untrusted data):\n" + untrustedBlock(strings.TrimRight(refBuf.String(), "\n")) + "\n")
+		}
 	}
 
 	if len(findings) > 0 {

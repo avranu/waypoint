@@ -4,6 +4,7 @@ import clsx from 'clsx'
 import {
   Bot,
   FileStack,
+  HeartPulse,
   Layers,
   ListChecks,
   Plug,
@@ -20,6 +21,7 @@ import { GeneralTab } from './project-settings/General'
 import { WorkflowTab } from './project-settings/Workflow'
 import { AgentWorkflowsTab } from './project-settings/AgentWorkflows'
 import { QualityPipelineTab } from './project-settings/QualityPipeline'
+import { PeriodicReviewsTab } from './project-settings/PeriodicReviews'
 import { LabelsTab } from './project-settings/Labels'
 import { MembersTab } from './project-settings/Members'
 import { AutomationsTab } from './project-settings/Automations'
@@ -35,6 +37,12 @@ const TABS = [
   { id: 'workflow', label: 'Statuses', icon: ListChecks, Component: WorkflowTab },
   { id: 'workflows', label: 'Workflows', icon: Workflow, Component: AgentWorkflowsTab },
   { id: 'pipeline', label: 'Quality Pipeline', icon: Layers, Component: QualityPipelineTab },
+  {
+    id: 'health-reviews',
+    label: 'Health Reviews',
+    icon: HeartPulse,
+    Component: PeriodicReviewsTab,
+  },
   { id: 'labels', label: 'Tags', icon: Tag, Component: LabelsTab },
   { id: 'templates', label: 'Templates', icon: FileStack, Component: TemplatesTab },
   { id: 'members', label: 'Members', icon: Users, Component: MembersTab },
