@@ -489,4 +489,176 @@ func TestReviewCoverageReportEdgeCases(t *testing.T) {
 			t.Fatalf("RoundReasons = %+v, want single [skipped|triage skipped count=1]", rep.RoundReasons)
 		}
 	})
+
+	t.Run("5043.3 carried and uncarried Haiku check audits never count as final-head coverage", func(t *testing.T) {
+		se, now := newEnv(t)
+
+		// PR #25: elevated stakes, stale full review on sha_old_a, plus carried Haiku AuditCheck
+		// (purpose='', request_key='review-round:2501:check', to_sha='sha_fix_b'), a commit-keyed
+		// carried check, an uncarried AuditCheck, and a check with checkInstructions on sha_fix_b.
+		pr25 := insertMergedPR(t, se, 25, "feat-carried-check", "sha_fix_b", now-2*hourMS, now-1000)
+		aud25 := insertAudit(t, se, pr25, "review-round:2501", "sha_old_a", "sha_old_a", elevatedAuditBar, "anthropic/claude-sonnet-5-5", now-hourMS)
+		bp25, _ := json.Marshal(beforePR{
+			Project:        se.p.Key,
+			Repo:           "acme/gated",
+			Branch:         "feat-carried-check",
+			PRID:           pr25,
+			HeadSHA:        "sha_old_a",
+			ShippedHeadSHA: "sha_fix_b",
+		})
+		res25, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				project_id, kind, state, audit_id, before_pr, heads, created_at, updated_at)
+			VALUES (?, 'review', ?, ?, ?, ?, ?, ?)`,
+			se.p.ID, RoundDone, aud25, string(bp25), `{"acme/gated#25":{"start":"sha_old_a","end":"sha_fix_b"}}`, now-hourMS, now-30*60*1000)
+		if err != nil {
+			t.Fatalf("insert round #25: %v", err)
+		}
+		r25, _ := res25.LastInsertId()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_stakes(round_id, rule, tier, why, bar, source, created_at)
+			VALUES (?, ?, ?, 'elevated', ?, 'rule', ?)`, r25, StakesRule, StakesElevated, elevatedAuditBar, now-hourMS); err != nil {
+			t.Fatalf("insert stakes #25: %v", err)
+		}
+
+		// Insert carried check audits (as review_held.go carry does: purpose='', pr_id set, to_sha=merged head)
+		// and an uncarried AuditCheck row.
+		for _, tc := range []struct {
+			rk, purpose, instructions string
+		}{
+			{"review-round:" + itoa64(r25) + ":check", "", ""},
+			{"review-round:" + itoa64(r25) + ":check:abc1234", "", ""},
+			{"review-round:" + itoa64(r25) + ":check:deadbeef", AuditCheck, checkInstructions},
+			{"", "", checkInstructions},
+		} {
+			if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO code_audits(
+					project_id, forge_id, repo, target, ref, to_sha, pr_id, purpose, instructions, weakest, model, status, owner_id, request_key, created_at)
+				VALUES (?, ?, 'acme/gated', 'branch', 'feat-carried-check', 'sha_fix_b', ?, ?, ?, ?, 'anthropic/claude-haiku-5-5', ?, ?, ?, ?)`,
+				se.p.ID, se.f.ID, pr25, tc.purpose, tc.instructions, elevatedAuditBar, AuditDone, se.admin.User.ID, tc.rk, now-20*60*1000); err != nil {
+				t.Fatalf("insert check audit (%q, %q): %v", tc.rk, tc.purpose, err)
+			}
+		}
+
+		rep, err := se.s.GetReviewCoverageReport(se.ctx, se.admin, se.p.Key, 30, true)
+		if err != nil {
+			t.Fatalf("GetReviewCoverageReport: %v", err)
+		}
+		got25 := findPR(t, rep, 25)
+		if got25.Status != covStatusUnreviewed {
+			t.Errorf("PR #25 status = %q, want %q (carried/uncarried Haiku check audits must not count as final-head coverage)", got25.Status, covStatusUnreviewed)
+		}
+	})
+
+	t.Run("5043.4 linked-issue rounds and triage do not bleed across PRs or reused branches within 7 days", func(t *testing.T) {
+		se, now := newEnv(t)
+
+		// Part A: One issue linked to two sequential merged PRs (#26 then #27).
+		iss, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Multi-PR task"})
+		if err != nil {
+			t.Fatalf("CreateIssue: %v", err)
+		}
+		pr26 := insertMergedPR(t, se, 26, "feat-part-1", "sha_part_1", now-4*hourMS, now-3*hourMS)
+		pr27 := insertMergedPR(t, se, 27, "feat-part-2", "sha_part_2", now-2*hourMS, now-hourMS)
+		for _, p := range []struct {
+			num int
+		}{{26}, {27}} {
+			if _, err := se.s.db.W.ExecContext(se.ctx,
+				`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+				 VALUES (?, 'forgejo', 'pull', ?, 'acme/gated', ?, 'PR', 'merged', ?)`,
+				iss.ID, "http://127.0.0.1:1/acme/gated/pulls/"+itoa64(int64(p.num)), p.num, now-4*hourMS); err != nil {
+				t.Fatalf("insert external_links #%d: %v", p.num, err)
+			}
+		}
+		_ = pr26
+		_ = pr27
+
+		// Task round with empty before_pr created during PR #26, with high stakes and skipped state.
+		resR26, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				issue_id, project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, 'docs only', '', ?, ?)`,
+			iss.ID, se.p.ID, RoundSkipped, now-3*hourMS-30*60*1000, now-3*hourMS-20*60*1000)
+		if err != nil {
+			t.Fatalf("insert round for PR #26: %v", err)
+		}
+		r26, _ := resR26.LastInsertId()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_stakes(round_id, rule, tier, why, bar, source, created_at)
+			VALUES (?, ?, ?, 'pr26 high', ?, 'rule', ?)`, r26, StakesRule, StakesHigh, trustedAuditBar, now-3*hourMS-30*60*1000); err != nil {
+			t.Fatalf("insert stakes for PR #26: %v", err)
+		}
+		highFeatures, _ := json.Marshal(TriageFeatures{Files: 1, Added: 10, Sensitive: []string{"internal/core/auth.go"}})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_triage(
+				round_id, issue_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
+			VALUES (?, ?, ?, 'acme/gated', 'feat-part-1', 'main', 'triage-v1', 0, 'review', 'auth path', 'v1', ?, ?)`,
+			r26, iss.ID, se.p.ID, string(highFeatures), now-3*hourMS-30*60*1000); err != nil {
+			t.Fatalf("insert triage for PR #26: %v", err)
+		}
+
+		// Part B: Reused branch within 7 days with taskless round whose before_pr has pr_id = 0.
+		insertMergedPR(t, se, 28, "feat-reused-recent", "sha_reused_1", now-2*dayMS, now-dayMS)
+		insertMergedPR(t, se, 29, "feat-reused-recent", "sha_reused_2", now-2*hourMS, now-hourMS)
+		bpReused, _ := json.Marshal(beforePR{Project: se.p.Key, Repo: "acme/gated", Branch: "feat-reused-recent"})
+		resR28, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, 'review', ?, 'docs only', ?, ?, ?)`,
+			se.p.ID, RoundSkipped, string(bpReused), now-36*hourMS, now-35*hourMS)
+		if err != nil {
+			t.Fatalf("insert taskless round for PR #28: %v", err)
+		}
+		r28, _ := resR28.LastInsertId()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_stakes(round_id, rule, tier, why, bar, source, created_at)
+			VALUES (?, ?, ?, 'pr28 high', ?, 'rule', ?)`, r28, StakesRule, StakesHigh, trustedAuditBar, now-36*hourMS); err != nil {
+			t.Fatalf("insert stakes for PR #28: %v", err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_triage(
+				round_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
+			VALUES (?, ?, 'acme/gated', 'feat-reused-recent', 'main', 'triage-v1', 0, 'review', 'auth path', 'v1', ?, ?)`,
+			r28, se.p.ID, string(highFeatures), now-36*hourMS); err != nil {
+			t.Fatalf("insert triage for PR #28: %v", err)
+		}
+
+		rep, err := se.s.GetReviewCoverageReport(se.ctx, se.admin, se.p.Key, 30, true)
+		if err != nil {
+			t.Fatalf("GetReviewCoverageReport: %v", err)
+		}
+
+		got26 := findPR(t, rep, 26)
+		if got26.StakesTier != StakesHigh || got26.Status != covStatusSkipped {
+			t.Errorf("PR #26 = (%q, %q), want (%q, %q)", got26.StakesTier, got26.Status, StakesHigh, covStatusSkipped)
+		}
+		got27 := findPR(t, rep, 27)
+		if got27.StakesTier != StakesUnknown || got27.Status != covStatusUnreviewed {
+			t.Errorf("PR #27 = (%q, %q), want (%q, %q) (must not inherit PR #26's linked-issue round/triage)", got27.StakesTier, got27.Status, StakesUnknown, covStatusUnreviewed)
+		}
+		got28 := findPR(t, rep, 28)
+		if got28.StakesTier != StakesHigh || got28.Status != covStatusSkipped {
+			t.Errorf("PR #28 = (%q, %q), want (%q, %q)", got28.StakesTier, got28.Status, StakesHigh, covStatusSkipped)
+		}
+		got29 := findPR(t, rep, 29)
+		if got29.StakesTier != StakesUnknown || got29.Status != covStatusUnreviewed {
+			t.Errorf("PR #29 = (%q, %q), want (%q, %q) (must not inherit PR #28's taskless reused-branch round/triage)", got29.StakesTier, got29.Status, StakesUnknown, covStatusUnreviewed)
+		}
+	})
+
+	t.Run("5043.5 pending and running rounds do not inflate rounds_total beyond the four outcome counts", func(t *testing.T) {
+		se, now := newEnv(t)
+
+		for _, st := range []string{RoundDone, RoundSkipped, RoundPending, RoundRunning} {
+			if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+					project_id, kind, state, reason, created_at, updated_at)
+				VALUES (?, 'review', ?, '', ?, ?)`,
+				se.p.ID, st, now-1500, now-1000); err != nil {
+				t.Fatalf("insert round %s: %v", st, err)
+			}
+		}
+
+		rep, err := se.s.GetReviewCoverageReport(se.ctx, se.admin, se.p.Key, 30, false)
+		if err != nil {
+			t.Fatalf("GetReviewCoverageReport: %v", err)
+		}
+		sumOutcomes := rep.Summary.RoundsDone + rep.Summary.RoundsSkipped + rep.Summary.RoundsInterrupt + rep.Summary.RoundsFailed
+		if rep.Summary.RoundsTotal != sumOutcomes || rep.Summary.RoundsTotal != 2 {
+			t.Fatalf("RoundsTotal = %d, outcome sum = %d (summary=%+v), want both 2", rep.Summary.RoundsTotal, sumOutcomes, rep.Summary)
+		}
+		if rep.Summary.RoundsInFlight != 2 {
+			t.Fatalf("RoundsInFlight = %d, want 2", rep.Summary.RoundsInFlight)
+		}
+	})
 }

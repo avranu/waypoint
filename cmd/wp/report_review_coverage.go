@@ -60,6 +60,7 @@ func cmdQualityCoverage(c *cli, args []string) error {
 				RoundsSkipped   int     `json:"rounds_skipped"`
 				RoundsInterrupt int     `json:"rounds_interrupted"`
 				RoundsFailed    int     `json:"rounds_failed"`
+				RoundsInFlight  int     `json:"rounds_in_flight"`
 				ReposTotal      int     `json:"repos_total"`
 				ReposGateOn     int     `json:"repos_gate_on"`
 			} `json:"summary"`
@@ -104,8 +105,12 @@ func cmdQualityCoverage(c *cli, args []string) error {
 		fmt.Fprintf(&b, "Review coverage, last %d days (%s)\n", rep.Days, scope)
 		fmt.Fprintf(&b, "Merged PRs: %d/%d covered (%.1f%%) · under-reviewed %d · diff-cut %d · skipped %d · unreviewed %d\n",
 			s.CoveredPRs, s.MergedPRs, s.CoveredPct, s.UnderReviewed, s.DiffCut, s.Skipped, s.Unreviewed)
-		fmt.Fprintf(&b, "Review rounds: %d total (%d done, %d skipped, %d interrupted, %d failed) · review_gate on %d/%d repos\n",
-			s.RoundsTotal, s.RoundsDone, s.RoundsSkipped, s.RoundsInterrupt, s.RoundsFailed, s.ReposGateOn, s.ReposTotal)
+		inFlight := ""
+		if s.RoundsInFlight > 0 {
+			inFlight = fmt.Sprintf(" · %d in flight", s.RoundsInFlight)
+		}
+		fmt.Fprintf(&b, "Review rounds: %d total (%d done, %d skipped, %d interrupted, %d failed)%s · review_gate on %d/%d repos\n",
+			s.RoundsTotal, s.RoundsDone, s.RoundsSkipped, s.RoundsInterrupt, s.RoundsFailed, inFlight, s.ReposGateOn, s.ReposTotal)
 
 		if len(rep.ByTier) > 0 {
 			b.WriteString("\nCoverage by stakes tier\n")

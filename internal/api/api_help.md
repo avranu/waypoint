@@ -1083,7 +1083,7 @@ steers or clears one in effect.
                                      the forge; with head, only if that is still its head). With when_ready it
                                      is armed instead and merged the moment it is ready. → {merged, armed,
                                      reasons[], sha}. Editors (agents too) may arm with when_ready; agents
-                                     merge immediately only pull requests they wrote. Audited
+                                     merge immediately only pull requests they wrote or own. Audited
     DELETE /pulls/{id}/merge         take merge-when-ready off (editors, agents too)
     POST|DELETE /pulls/{id}/after/{number}?repo=owner/name
                                      merge only after pull request {number} (its own repo by default, same

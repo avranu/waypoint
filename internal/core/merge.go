@@ -620,7 +620,7 @@ func (s *Service) refuseDiagnoseMerge(ctx context.Context, pr *PullRequest) erro
 // MergePR merges a pull request that is ready, or with WhenReady arms it to
 // merge when it becomes ready (at once if it already is). Any editor (agents
 // included) may arm a pull request to merge when ready; agents merge
-// immediately only the pull requests they wrote. Merges are audited.
+// immediately only the pull requests they wrote or own. Merges are audited.
 func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in MergeInput) (res *MergeResult, err error) {
 	if err := actor.Need(PermPullsMerge); err != nil {
 		return nil, err

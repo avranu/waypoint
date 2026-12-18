@@ -126,10 +126,84 @@ func (s *Service) NoteCrossProject(ctx context.Context, actor *Actor, reason str
 	}
 }
 
+// actorMatchesAgent reports whether actor's identity (and bound token identity,
+// when present) matches holderAgent. Empty holderAgent imposes no restriction;
+// non-empty holderAgent requires a matching non-empty actor.Agent so neither a
+// personal-token X-Waypoint-Agent mismatch nor an unidentified actor can claim
+// another agent's live session or PR.
+func actorMatchesAgent(actor *Actor, holderAgent string) bool {
+	holderNorm := normalizeAgent(holderAgent)
+	if holderNorm == "" {
+		return true
+	}
+	actorNorm := normalizeAgent(actor.Agent)
+	if actorNorm == "" || actorNorm != holderNorm {
+		return false
+	}
+	if actor.TokenAgent != "" && normalizeAgent(actor.TokenAgent) != holderNorm {
+		return false
+	}
+	return true
+}
+
+// modelMatchesAgent reports whether a session's recorded model (e.g.
+// "claude-opus-5-5") matches an agent identity (e.g.
+// "anthropic/claude-opus-5-5") exactly on the full model name, never by
+// model-family prefix.
+func modelMatchesAgent(model, agent string) bool {
+	m := normalizeAgent(model)
+	a := normalizeAgent(agent)
+	if m == "" || a == "" {
+		return false
+	}
+	if m == a {
+		return true
+	}
+	if _, rest, ok := strings.Cut(a, "/"); ok && !strings.Contains(m, "/") && m == rest {
+		return true
+	}
+	if _, rest, ok := strings.Cut(m, "/"); ok && !strings.Contains(a, "/") && rest == a {
+		return true
+	}
+	return false
+}
+
+// issueRunHeldElsewhere reports whether claimedBy's latest open/paused run on
+// issueID is held by a live session that does not belong to actor. Unlike
+// heldElsewhere (which is a best-effort warning helper), database read errors
+// are returned so callers fail closed.
+func (s *Service) issueRunHeldElsewhere(ctx context.Context, actor *Actor, issueID int64, claimedBy string) (bool, error) {
+	var sess sql.NullInt64
+	var userID, seen int64
+	var sessAgent, state string
+	err := s.db.R.QueryRowContext(ctx, `SELECT r.session_id, coalesce(x.user_id, 0), coalesce(x.agent, ''), coalesce(x.state, ''), coalesce(x.last_seen_at, 0)
+		FROM agent_runs r LEFT JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.id = (`+holdingRun+`)`, issueID, claimedBy).Scan(&sess, &userID, &sessAgent, &state, &seen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	now := s.nowMS()
+	if !sess.Valid || sess.Int64 == 0 || sessionState(state, seen, now) == SessionEnded {
+		return false, nil
+	}
+	if actor.Session == 0 || sess.Int64 != actor.Session {
+		return true, nil
+	}
+	if (actor.ID() != 0 && userID != 0 && userID != actor.ID()) || !actorMatchesAgent(actor, sessAgent) {
+		return true, nil
+	}
+	return false, nil
+}
+
 // agentOwnsPR reports whether an agent actor owns pr for immediate merge
 // (WP-2519): by holding its live pr_claims lease, by holding a live session run
 // or active claim on a linked issue, or — when no other session/agent holds the
-// PR or a linked issue — by exact normalized agent identity match.
+// PR or a linked issue — by exact normalized agent identity match (against
+// pull_requests.agent, Waypoint's pr.open audit record, or the actor's live
+// session model).
 func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest) (bool, error) {
 	if actor == nil || pr == nil {
 		return false, nil
@@ -149,7 +223,7 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 		if max(claimExpires, claimSeen+leaseMS) > now && sessionState(claimState, claimSeen, now) != SessionEnded {
 			if actor.Session != 0 && claimSession == actor.Session &&
 				(actor.ID() == 0 || claimUserID == actor.ID()) &&
-				(actor.TokenAgent == "" || claimAgent == "" || normalizeAgent(claimAgent) == normalizeAgent(actor.TokenAgent)) {
+				actorMatchesAgent(actor, claimAgent) {
 				return true, nil
 			}
 			prHeldByOther = true
@@ -194,14 +268,14 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 		activeClaim := li.claimedBy != "" && li.claimedUntil > now
 		runHeldByOtherSession := false
 		var runSess, endedAt sql.NullInt64
-		var runAgent, outcome, xState string
+		var runAgent, outcome, xAgent, xState string
 		var runUserID, xSeen int64
 		err := s.db.R.QueryRowContext(ctx, `SELECT r.session_id, r.agent, r.ended_at, coalesce(r.outcome, ''),
-				coalesce(x.user_id, 0), coalesce(x.state, ''), coalesce(x.last_seen_at, 0)
+				coalesce(x.user_id, 0), coalesce(x.agent, ''), coalesce(x.state, ''), coalesce(x.last_seen_at, 0)
 			FROM agent_runs r
 			LEFT JOIN agent_sessions x ON x.id = r.session_id
 			WHERE r.issue_id = ?
-			ORDER BY r.id DESC LIMIT 1`, li.id).Scan(&runSess, &runAgent, &endedAt, &outcome, &runUserID, &xState, &xSeen)
+			ORDER BY r.id DESC LIMIT 1`, li.id).Scan(&runSess, &runAgent, &endedAt, &outcome, &runUserID, &xAgent, &xState, &xSeen)
 		switch {
 		case err == nil:
 			if !endedAt.Valid || outcome == "paused" {
@@ -209,8 +283,9 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 				if runSessLive {
 					ownedByActor := actor.Session != 0 && runSess.Int64 == actor.Session &&
 						(actor.ID() == 0 || runUserID == 0 || runUserID == actor.ID()) &&
-						(actor.TokenAgent == "" || runAgent == "" || normalizeAgent(runAgent) == normalizeAgent(actor.TokenAgent)) &&
-						(!activeClaim || normalizeAgent(li.claimedBy) == normalizeAgent(runAgent))
+						actorMatchesAgent(actor, runAgent) &&
+						actorMatchesAgent(actor, xAgent) &&
+						(!activeClaim || (actorMatchesAgent(actor, li.claimedBy) && normalizeAgent(li.claimedBy) == normalizeAgent(runAgent)))
 					if ownedByActor {
 						return true, nil
 					}
@@ -222,16 +297,56 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 			return false, err
 		}
 		if activeClaim {
-			if actorNorm != "" && normalizeAgent(li.claimedBy) == actorNorm && !runHeldByOtherSession && (actor.Session == 0 || s.heldElsewhere(ctx, actor, li.id, li.claimedBy) == "") {
-				return true, nil
+			if actorNorm != "" && actorMatchesAgent(actor, li.claimedBy) && !runHeldByOtherSession {
+				held, err := s.issueRunHeldElsewhere(ctx, actor, li.id, li.claimedBy)
+				if err != nil {
+					return false, err
+				}
+				if !held {
+					return true, nil
+				}
 			}
 			linkedHeldByOther = true
 		}
 	}
 
 	// Step 3: exact identity fallback when no other live claim holds the PR or linked issues.
-	if !prHeldByOther && !linkedHeldByOther && actorNorm != "" && pr.Agent != "" && actorNorm == normalizeAgent(pr.Agent) {
+	if prHeldByOther || linkedHeldByOther {
+		return false, nil
+	}
+	if actorNorm != "" && pr.Agent != "" && actorMatchesAgent(actor, pr.Agent) {
 		return true, nil
+	}
+	if actorNorm != "" {
+		var openedBy string
+		err := s.db.R.QueryRowContext(ctx, `SELECT about_agent FROM audit_log
+			WHERE action = 'pr.open' AND target_type = 'pr' AND target_id = ? AND about_agent != ''
+			ORDER BY id DESC LIMIT 1`, pr.ID).Scan(&openedBy)
+		switch {
+		case err == nil:
+			if actorMatchesAgent(actor, openedBy) {
+				return true, nil
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return false, err
+		}
+	}
+	if actor.Session != 0 && pr.Agent != "" {
+		var sessUserID, sessSeen int64
+		var sessAgent, sessModel, sessState string
+		err := s.db.R.QueryRowContext(ctx, `SELECT user_id, agent, model, state, last_seen_at
+			FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessUserID, &sessAgent, &sessModel, &sessState, &sessSeen)
+		switch {
+		case err == nil:
+			if (actor.ID() == 0 || sessUserID == actor.ID()) &&
+				sessionState(sessState, sessSeen, now) != SessionEnded &&
+				actorMatchesAgent(actor, sessAgent) &&
+				modelMatchesAgent(sessModel, pr.Agent) {
+				return true, nil
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return false, err
+		}
 	}
 	return false, nil
 }

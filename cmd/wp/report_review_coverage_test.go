@@ -31,6 +31,7 @@ func TestReportQualityCoverageCLI(t *testing.T) {
 				"rounds_skipped": 1,
 				"rounds_interrupted": 1,
 				"rounds_failed": 0,
+				"rounds_in_flight": 2,
 				"repos_total": 2,
 				"repos_gate_on": 1
 			},
@@ -69,6 +70,7 @@ func TestReportQualityCoverageCLI(t *testing.T) {
 	for _, want := range []string{
 		"Review coverage, last 14 days (WP)",
 		"Merged PRs: 2/4 covered (50.0%)",
+		"Review rounds: 5 total (3 done, 1 skipped, 1 interrupted, 0 failed) · 2 in flight",
 		"Coverage by stakes tier",
 		"Non-completed review round reasons",
 		"triage skipped",
