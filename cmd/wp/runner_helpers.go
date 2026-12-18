@@ -2365,13 +2365,14 @@ func isHelperUsageLimitError(err error) bool {
 	}
 	msg := err.Error()
 	low := strings.ToLower(msg)
-	if strings.Contains(low, "disk quota") || strings.Contains(low, "rate limit") {
+	if strings.Contains(low, "disk quota") || strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "per-minute") || strings.Contains(low, "per minute") {
 		return false
 	}
 	if core.PlanLimitText(msg) {
 		return true
 	}
-	for _, w := range []string{"usage limit", "out of usage", "quota", "spend limit", "credit balance", "insufficient balance", "insufficient credits"} {
+	for _, w := range []string{"usage limit", "out of usage", "quota exceeded", "quota exhausted", "quota limit", "out of quota", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "resource_exhausted"} {
 		if strings.Contains(low, w) {
 			return true
 		}

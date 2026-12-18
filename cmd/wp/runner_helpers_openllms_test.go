@@ -238,6 +238,16 @@ printf '{"type":"step_finish","part":{"tokens":{"input":10,"output":5},"cost":0.
 	if isHelperUsageLimitError(errors.New("write failed: disk quota exceeded")) {
 		t.Errorf("disk quota error falsely matched isHelperUsageLimitError")
 	}
+	// Non-timeout errors mentioning a bare "quota" filename or per-minute quota must NOT trip the account breaker (c10689).
+	if isHelperUsageLimitError(errors.New("failed to parse internal/core/review_quota_skip.go: syntax error")) {
+		t.Errorf("filename containing quota falsely matched isHelperUsageLimitError")
+	}
+	if isHelperUsageLimitError(errors.New("temporary per-minute quota exceeded, retry shortly")) {
+		t.Errorf("per-minute quota error falsely matched isHelperUsageLimitError")
+	}
+	if !isHelperUsageLimitError(errors.New("account quota exceeded: upgrade your plan")) {
+		t.Errorf("genuine account quota exhaustion should match isHelperUsageLimitError")
+	}
 }
 
 // TestHelpersClaudeUnavailableAndMidRunQuotaFailoverToOpenLLMs verifies:
