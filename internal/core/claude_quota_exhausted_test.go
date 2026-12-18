@@ -290,6 +290,10 @@ func TestClaudeExhaustedAuditEdgeCases(t *testing.T) {
 	if err != nil || stripped {
 		t.Fatalf("ranWithoutPanel(quota-omitted) = %v, %v; want false, nil", stripped, err)
 	}
+	bareJob, err := e.s.jobRanWithoutPanel(e.ctx, got)
+	if err != nil || !bareJob {
+		t.Fatalf("jobRanWithoutPanel(quota-omitted) = %v, %v; want true, nil", bareJob, err)
+	}
 
 	// 3. priorGatewayWaiver recovers no_model_at_bar across an intermediate spent local fallback.
 	waived := &CodeAudit{

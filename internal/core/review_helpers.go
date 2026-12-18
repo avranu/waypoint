@@ -773,10 +773,11 @@ func (s *Service) roundPanelHeldElsewhereQ(ctx context.Context, q queryer, audit
 	}), nil
 }
 
-// ranWithoutPanel reports whether a's current job ran without the Haiku
-// panel its audit asks for: a runner took it while another audit of the
-// round held the panel, and the claim recorded the input it ran
-// (roundPanelHeldElsewhereQ, claimRunnerJob).
+// ranWithoutPanel reports whether a's current job yielded the Haiku panel its
+// audit asks for to another audit of the round (roundPanelHeldElsewhereQ,
+// claimRunnerJob). Jobs whose helpers were intentionally omitted for quota
+// exhaustion (helpers_omitted != "") return false so bareAuditNext does not
+// wait on or replace a sibling Claude reviewer (WP-2514).
 func (s *Service) ranWithoutPanel(ctx context.Context, a *CodeAudit) (bool, error) {
 	if a == nil || a.Helpers == nil || len(a.Helpers.Panel) == 0 || a.JobID == nil {
 		return false, nil
@@ -784,6 +785,22 @@ func (s *Service) ranWithoutPanel(ctx context.Context, a *CodeAudit) (bool, erro
 	var stripped bool
 	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(input, '$.helpers.panel'), '') IN ('', '[]')
 		AND coalesce(json_extract(input, '$.helpers_omitted'), '') = '' FROM runner_jobs WHERE id = ?`, *a.JobID).Scan(&stripped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return stripped, err
+}
+
+// jobRanWithoutPanel reports whether a's current job actually ran without its
+// Haiku panel for any reason (either yielded to a sibling or omitted for quota
+// exhaustion), so callers like reviewedRound know the panel's completeness
+// check did not ask about put-off notes (WP-2514).
+func (s *Service) jobRanWithoutPanel(ctx context.Context, a *CodeAudit) (bool, error) {
+	if a == nil || a.Helpers == nil || len(a.Helpers.Panel) == 0 || a.JobID == nil {
+		return false, nil
+	}
+	var stripped bool
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(input, '$.helpers.panel'), '') IN ('', '[]') FROM runner_jobs WHERE id = ?`, *a.JobID).Scan(&stripped)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
