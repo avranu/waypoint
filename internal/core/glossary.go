@@ -532,14 +532,30 @@ func coalesceID(p *int64) int64 {
 
 // CreateGlossary adds a term. Locking it is for people.
 func (s *Service) CreateGlossary(ctx context.Context, actor *Actor, in GlossaryInput) (*GlossaryEntry, error) {
-	term, err := checkTerm(deref(in.Term))
+	var id int64
+	var scope *int64
+	var term string
+	err := s.write(ctx, actor, func(t *tx) error {
+		var err error
+		id, scope, term, err = s.createGlossaryTx(ctx, t, actor, in)
+		return err
+	})
 	if err != nil {
 		return nil, err
+	}
+	s.publishGlossaryCreated(ctx, actor, id, scope, term)
+	return s.GetGlossary(ctx, actor, id)
+}
+
+func (s *Service) createGlossaryTx(ctx context.Context, t *tx, actor *Actor, in GlossaryInput) (id int64, scope *int64, term string, err error) {
+	term, err = checkTerm(deref(in.Term))
+	if err != nil {
+		return 0, nil, "", err
 	}
 	var aliases []string
 	if in.Aliases != nil {
 		if aliases, err = checkAliases(term, *in.Aliases); err != nil {
-			return nil, err
+			return 0, nil, "", err
 		}
 	} else {
 		aliases = []string{}
@@ -547,61 +563,58 @@ func (s *Service) CreateGlossary(ctx context.Context, actor *Actor, in GlossaryI
 	avoid := []string{}
 	if in.Avoid != nil {
 		if avoid, err = checkAvoid(term, aliases, *in.Avoid); err != nil {
-			return nil, err
+			return 0, nil, "", err
 		}
 	}
 	def := strings.TrimSpace(deref(in.Definition))
 	if len(def) > 100_000 {
-		return nil, invalid("the definition is too long")
+		return 0, nil, "", invalid("the definition is too long")
 	}
 	locked := in.Locked != nil && *in.Locked
 	if locked {
 		if err := actor.RequirePersonDirect("locking glossary entries"); err != nil {
-			return nil, err
+			return 0, nil, "", err
 		}
 	}
-	var id int64
-	var scope *int64
-	err = s.write(ctx, actor, func(t *tx) error {
-		var err error
-		if scope, err = s.scopeFor(ctx, t, actor, deref(in.Project)); err != nil {
-			return err
-		}
-		if err := s.glossaryTaken(ctx, t, term, scope, 0); err != nil {
-			return err
-		}
-		aj, _ := json.Marshal(aliases)
-		vj, _ := json.Marshal(avoid)
-		now := s.nowMS()
-		var lockedBy, lockedAt any
-		if locked {
-			lockedBy, lockedAt = nullUser(actor.ID()), now
-		}
-		res, err := t.ExecContext(ctx, `INSERT INTO glossary(project_id, term, aliases, avoid, definition, locked_by, locked_at,
-			created_by, created_agent, created_at, updated_by, updated_agent, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			nullInt(scope), term, string(aj), string(vj), def, lockedBy, lockedAt, nullUser(actor.ID()), actor.AgentName(), now,
-			nullUser(actor.ID()), actor.AgentName(), now)
-		if err != nil {
-			return err
-		}
-		if id, err = res.LastInsertId(); err != nil {
-			return err
-		}
-		if err := s.afterGlossaryChange(ctx, t, id); err != nil {
-			return err
-		}
-		if err := s.relinkMentions(ctx, t, append([]string{term}, aliases...)...); err != nil {
-			return err
-		}
-		return s.addLinks(ctx, t, actor, LinkEnd{Type: KGlossary, ID: id}, in.Links)
-	})
+	if scope, err = s.scopeFor(ctx, t, actor, deref(in.Project)); err != nil {
+		return 0, nil, "", err
+	}
+	if err := s.glossaryTaken(ctx, t, term, scope, 0); err != nil {
+		return 0, nil, "", err
+	}
+	aj, _ := json.Marshal(aliases)
+	vj, _ := json.Marshal(avoid)
+	now := s.nowMS()
+	var lockedBy, lockedAt any
+	if locked {
+		lockedBy, lockedAt = nullUser(actor.ID()), now
+	}
+	res, err := t.ExecContext(ctx, `INSERT INTO glossary(project_id, term, aliases, avoid, definition, locked_by, locked_at,
+		created_by, created_agent, created_at, updated_by, updated_agent, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		nullInt(scope), term, string(aj), string(vj), def, lockedBy, lockedAt, nullUser(actor.ID()), actor.AgentName(), now,
+		nullUser(actor.ID()), actor.AgentName(), now)
 	if err != nil {
-		return nil, err
+		return 0, nil, "", err
 	}
+	if id, err = res.LastInsertId(); err != nil {
+		return 0, nil, "", err
+	}
+	if err := s.afterGlossaryChange(ctx, t, id); err != nil {
+		return 0, nil, "", err
+	}
+	if err := s.relinkMentions(ctx, t, append([]string{term}, aliases...)...); err != nil {
+		return 0, nil, "", err
+	}
+	if err := s.addLinks(ctx, t, actor, LinkEnd{Type: KGlossary, ID: id}, in.Links); err != nil {
+		return 0, nil, "", err
+	}
+	return id, scope, term, nil
+}
+
+func (s *Service) publishGlossaryCreated(ctx context.Context, actor *Actor, id int64, scope *int64, term string) {
 	s.publishKnowledge(scope, KGlossary, id)
 	s.noteSession(ctx, actor, "glossary", "glossary", id, term, fmt.Sprintf("/glossary/%d", id), scope)
 	s.glossaryEvent(ctx, actor, id, scope, true)
-	return s.GetGlossary(ctx, actor, id)
 }
 
 // glossaryEvent tells automations a term was added or changed (WP-D18).

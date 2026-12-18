@@ -406,50 +406,59 @@ func instructionEvent(id int64, projectID sql.NullInt64, title, state string) *E
 // CreateInstruction adds an instruction. A person's is delivered from the
 // next hook; an agent's is a proposal a person approves first.
 func (s *Service) CreateInstruction(ctx context.Context, actor *Actor, in InstructionInput) (*Instruction, error) {
-	var pid sql.NullInt64
-	if ref := strings.TrimSpace(in.Project); ref != "" {
-		p, err := s.projectByRef(ctx, s.db.R, ref)
-		if err != nil {
-			return nil, err
-		}
-		pid = sql.NullInt64{Int64: p.ID, Valid: true}
-	}
-	if err := s.canWriteInstructions(ctx, actor, pid); err != nil {
-		return nil, err
-	}
-	c, err := instrContent{}.merged(in)
-	if err != nil {
-		return nil, err
-	}
-	if (in.Enabled != nil || in.Position != nil) && actor.WritesAsAgent() {
-		return nil, forbidden("an agent proposes the text and who it is for; turning it on or off and its order are a person's")
-	}
 	var id int64
-	err = s.write(ctx, actor, func(t *tx) error {
-		enabled, position := true, 0
-		if in.Enabled != nil {
-			enabled = *in.Enabled
-		}
-		if in.Position != nil {
-			position = *in.Position
-		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_instructions(project_id, enabled, position, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?)`,
-			pid, enabled, position, actor.ID(), s.nowMS(), s.nowMS())
-		if err != nil {
-			return err
-		}
-		id, _ = res.LastInsertId()
-		state, err := s.addInstrRevision(ctx, t, actor, id, c)
-		if err != nil {
-			return err
-		}
-		t.emit(instructionEvent(id, pid, c.title, state))
-		return nil
+	err := s.write(ctx, actor, func(t *tx) error {
+		var err error
+		id, err = s.createInstructionTx(ctx, t, actor, in)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return s.GetInstruction(ctx, actor, id)
+}
+
+func (s *Service) createInstructionTx(ctx context.Context, t *tx, actor *Actor, in InstructionInput) (int64, error) {
+	var pid sql.NullInt64
+	if ref := strings.TrimSpace(in.Project); ref != "" {
+		p, err := s.projectByRef(ctx, t, ref)
+		if err != nil {
+			return 0, err
+		}
+		pid = sql.NullInt64{Int64: p.ID, Valid: true}
+	}
+	if err := s.canWriteInstructions(ctx, actor, pid); err != nil {
+		return 0, err
+	}
+	c, err := instrContent{}.merged(in)
+	if err != nil {
+		return 0, err
+	}
+	if (in.Enabled != nil || in.Position != nil) && actor.WritesAsAgent() {
+		return 0, forbidden("an agent proposes the text and who it is for; turning it on or off and its order are a person's")
+	}
+	enabled, position := true, 0
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	if in.Position != nil {
+		position = *in.Position
+	}
+	res, err := t.ExecContext(ctx, `INSERT INTO agent_instructions(project_id, enabled, position, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?)`,
+		pid, enabled, position, actor.ID(), s.nowMS(), s.nowMS())
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	state, err := s.addInstrRevision(ctx, t, actor, id, c)
+	if err != nil {
+		return 0, err
+	}
+	t.emit(instructionEvent(id, pid, c.title, state))
+	return id, nil
 }
 
 // UpdateInstruction changes an instruction: a new revision when its text or

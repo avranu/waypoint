@@ -145,6 +145,11 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	if gov := c.governingSection(key, project, title, body, extra, question, budget*22/100, compact); gov != "" {
 		put("\n" + gov)
 	}
+	if !compact {
+		if ans := c.answeredRequestsSection(key, project, title, question, min(budget*12/100, 150)); ans != "" {
+			put("\n" + ans)
+		}
+	}
 
 	ix, _, err := c.codeIndex(db, true)
 	if err != nil {
