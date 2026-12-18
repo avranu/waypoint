@@ -269,3 +269,63 @@ func TestEvaluateIncidentEscalationFingerprintAndProjectLocalOutage(t *testing.T
 		t.Fatalf("expected project-local babysitter stall + audit outage to trigger despite diluted fleet totals, got %+v", diluted.Incident)
 	}
 }
+
+func TestEvaluateIncidentUrgentPRStallAndStripServerWide(t *testing.T) {
+	// 1. Fresh (<20m) urgent PR does not trigger.
+	fresh := &Snapshot{
+		ProjectKey: "WP",
+		CI: CISnapshot{
+			UrgentPRStalls: []UrgentPRStall{
+				{Repo: "Jess/waypoint", Number: 843, Reason: "usage_limit_wait", WaitSec: UrgentPRStallMinAgeSec - 60},
+			},
+		},
+	}
+	if got := EvaluateIncident(fresh); got != nil {
+		t.Fatalf("expected nil incident for <20m urgent PR wait, got %+v", got)
+	}
+
+	// 2. Mature (>=20m) urgent PR outside merge line triggers, and flipping reason keeps stable fingerprint.
+	usageWait := &Snapshot{
+		ProjectKey: "WP",
+		CI: CISnapshot{
+			UrgentPRStalls: []UrgentPRStall{
+				{Repo: "Jess/waypoint", Number: 843, Title: "Urgent quota fix", Draft: true, Reason: "usage_limit_wait", WaitSec: 25 * 60, BabysitState: "resting"},
+			},
+		},
+	}
+	auditLoop := &Snapshot{
+		ProjectKey: "WP",
+		CI: CISnapshot{
+			UrgentPRStalls: []UrgentPRStall{
+				{Repo: "Jess/waypoint", Number: 843, Title: "Urgent quota fix", Draft: true, Reason: "audit_retry_loop", WaitSec: 5 * 60, AuditRetries: 2, BabysitState: "watching"},
+			},
+		},
+	}
+	a1, a2 := EvaluateIncident(usageWait), EvaluateIncident(auditLoop)
+	if a1 == nil || a2 == nil || len(a1.Signals) != 1 || a1.Signals[0].Code != "urgent_pr_stalled" {
+		t.Fatalf("expected urgent_pr_stalled signals, got %+v / %+v", a1, a2)
+	}
+	if a1.Fingerprint != a2.Fingerprint {
+		t.Fatalf("expected stable fingerprint across urgent PR stall reason transitions: %q vs %q", a1.Fingerprint, a2.Fingerprint)
+	}
+
+	// 3. StripServerWide removes FleetUrgentPRStalls and clears fleet-only anomalies/incident.
+	fleetOnly := &Snapshot{
+		ProjectKey: "WP",
+		ServerWide: true,
+		CI: CISnapshot{
+			FleetUrgentPRStalls: []UrgentPRStall{
+				{Repo: "Other/repo", Number: 12, Reason: "failed_check", WaitSec: 45 * 60},
+			},
+		},
+		Errors: []CheckError{{Source: "ci.fleet_urgent_pr_stalls", Error: "fleet err"}},
+	}
+	DetectAnomalies(fleetOnly)
+	if fleetOnly.Incident == nil || len(fleetOnly.Anomalies) == 0 {
+		t.Fatalf("expected fleet urgent PR stall to trigger before stripping, got %+v", fleetOnly)
+	}
+	StripServerWide(fleetOnly)
+	if len(fleetOnly.CI.FleetUrgentPRStalls) != 0 || fleetOnly.Incident != nil || len(fleetOnly.Anomalies) != 0 || len(fleetOnly.Errors) != 0 {
+		t.Fatalf("expected StripServerWide to clear fleet urgent PR stalls, errors, anomalies, and incident: %+v", fleetOnly)
+	}
+}

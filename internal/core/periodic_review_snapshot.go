@@ -173,6 +173,15 @@ func (s *Service) collectCISnapshot(
 	out.MergeLines = projLines
 	out.FleetMergeLines = fleetLines
 
+	// Armed ci-urgent PRs stalled outside normal merge-line progression (WP-2568).
+	projUrgent, fleetUrgent, uErr, fuErr := s.collectUrgentPRStalls(ctx, projectID, now, includeServerWide)
+	recordErr("ci.urgent_pr_stalls", uErr)
+	if includeServerWide {
+		recordErr("ci.fleet_urgent_pr_stalls", fuErr)
+	}
+	out.UrgentPRStalls = projUrgent
+	out.FleetUrgentPRStalls = fleetUrgent
+
 	// Queue wait seconds (ci_jobs.wait_s in window, falling back to ci_runs started_at - created_at).
 	var waitVals []float64
 	rows, err := s.db.R.QueryContext(ctx, `

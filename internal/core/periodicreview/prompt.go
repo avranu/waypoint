@@ -342,15 +342,15 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 		b.WriteString("</incident_signals>\n")
 		b.WriteString("\n## Incident Triage & Safe Remediation Rules\n")
 		if canRunCLI {
-			b.WriteString("- Diagnose the concrete root cause of every stalled/frozen merge line, quota-paused babysitter cluster, or audit outage before taking action (e.g., `wp ci doctor`, `wp pr babysit <N> -p <REPO> --status`, `wp pr log <N>`, `wp server status`, `wp server problems`).\n")
+			b.WriteString("- Diagnose the concrete root cause of every stalled/frozen merge line, stalled `ci-urgent` PR outside the merge line, quota-paused babysitter cluster, or audit outage before taking action (e.g., `wp ci doctor`, `wp pr show <N> -p <REPO>`, `wp pr babysit <N> -p <REPO> --status`, `wp pr log <N>`, `wp server status`, `wp server problems`).\n")
 		} else {
-			b.WriteString("- Analyze the concrete root cause of every stalled/frozen merge line, quota-paused babysitter cluster, or audit outage strictly from the deterministic snapshot below.\n")
+			b.WriteString("- Analyze the concrete root cause of every stalled/frozen merge line, stalled `ci-urgent` PR outside the merge line, quota-paused babysitter cluster, or audit outage strictly from the deterministic snapshot below.\n")
 		}
 		b.WriteString("- **NEVER bypass merge gates**: do NOT run `--skip-review`, do NOT force-merge red or unreviewed PRs, and do NOT disable CI/review guards.\n")
 		if canRunCLI && !cfg.ServerWideReadOnly(snap.ServerWide) {
-			b.WriteString("- Prioritize unblocking the front PR(s) and systemic root causes following the Act vs. Ask Policy below: apply safe reversible operational fixes when allowed, file/prioritize concise unblocking tasks if code or config changes are required (checking open issues first to avoid duplicates), and clearly report any human-only blockers (exhausted provider quota/billing, external outages, credentials, product calls).\n")
+			b.WriteString("- Prioritize unblocking stalled `ci-urgent` PRs, merge-line front PR(s), and systemic root causes directly via automated safe actions/tasks rather than escalating or parking them for a human: apply safe reversible operational fixes when allowed, file/prioritize concise unblocking tasks if code or config changes are required (checking open issues first to avoid duplicates), and report only genuinely human-only blockers (exhausted provider quota/billing, external outages, credentials, product calls).\n")
 		} else {
-			b.WriteString("- Prioritize diagnosing the front PR(s) and systemic root causes and record concrete recommended unblocking actions and any human-only blockers in `findings[]` (following the read-only Act vs. Ask Policy below).\n")
+			b.WriteString("- Prioritize diagnosing stalled `ci-urgent` PRs, merge-line front PR(s), and systemic root causes and record concrete recommended automated unblocking actions (without escalating operational stalls to a human unnecessarily) in `findings[]` (following the read-only Act vs. Ask Policy below).\n")
 		}
 	}
 

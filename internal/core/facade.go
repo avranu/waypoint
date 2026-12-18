@@ -30,6 +30,7 @@ type (
 	PeriodicReviewCadenceHeartbeat      = periodicreview.CadenceHeartbeat
 	PeriodicReviewSnapshot              = periodicreview.Snapshot
 	PeriodicReviewMergeLineStatus       = periodicreview.MergeLineStatus
+	PeriodicReviewUrgentPRStall         = periodicreview.UrgentPRStall
 	PeriodicReviewBabysitterHealth      = periodicreview.BabysitterHealth
 	PeriodicReviewIncidentAssessment    = periodicreview.IncidentAssessment
 	PeriodicReviewIncidentSignal        = periodicreview.IncidentSignal

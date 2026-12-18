@@ -72,6 +72,25 @@ type MergeLineStatus struct {
 	Merges24h             int        `json:"merges_24h,omitempty"`
 }
 
+// UrgentPRStall captures an armed ci-urgent pull request that is stalled
+// outside (or ahead of) normal merge-line progression (WP-2568).
+type UrgentPRStall struct {
+	ProjectKey   string `json:"project_key,omitempty"`
+	Repo         string `json:"repo"`
+	Number       int    `json:"number"`
+	Title        string `json:"title,omitempty"`
+	URL          string `json:"url,omitempty"`
+	Base         string `json:"base,omitempty"`
+	Draft        bool   `json:"draft,omitempty"`
+	CIState      string `json:"ci_state,omitempty"`
+	GateOpen     int    `json:"gate_open,omitempty"`
+	BabysitState string `json:"babysit_state,omitempty"`
+	Reason       string `json:"reason"` // usage_limit_wait, audit_retry_loop, unaddressed_comment, failed_check, no_babysitter, babysitter_stalled
+	Detail       string `json:"detail,omitempty"`
+	WaitSec      int64  `json:"wait_sec"`
+	AuditRetries int    `json:"audit_retries,omitempty"`
+}
+
 // CISnapshot captures CI backlog, queue waits, run durations, merge lag, merge
 // line health, and slow tests.
 type CISnapshot struct {
@@ -91,6 +110,11 @@ type CISnapshot struct {
 	// FleetMergeLines holds stalled/abnormal merge lines across other
 	// repositories when collected with admin/server-wide telemetry.
 	FleetMergeLines []MergeLineStatus `json:"fleet_merge_lines,omitempty"`
+	// UrgentPRStalls captures armed ci-urgent PRs stalled outside normal
+	// merge-line front detection (e.g. usage-limit wait, audit retry loop,
+	// unaddressed comments, or failed checks with no active round).
+	UrgentPRStalls      []UrgentPRStall `json:"urgent_pr_stalls,omitempty"`
+	FleetUrgentPRStalls []UrgentPRStall `json:"fleet_urgent_pr_stalls,omitempty"`
 }
 
 // SlowTest describes one slow test observed in CI/test runs.
@@ -543,6 +567,28 @@ func DetectAnomalies(s *Snapshot) {
 		add("merge_line_no_babysitter", "operations", "high",
 			fmt.Sprintf("Armed PR(s) with no eligible babysitter/runner: %s", strings.Join(noBabysitterLines, "; ")),
 			fmt.Sprintf("%d", len(noBabysitterLines)))
+	}
+	var stalledUrgent []string
+	seenUrgent := map[string]bool{}
+	inspectUrgent := func(list []UrgentPRStall) {
+		for _, u := range list {
+			if !hasUrgentPRStall(u) {
+				continue
+			}
+			k := fmt.Sprintf("%s#%d", strings.ToLower(strings.TrimSpace(u.Repo)), u.Number)
+			if seenUrgent[k] {
+				continue
+			}
+			seenUrgent[k] = true
+			stalledUrgent = append(stalledUrgent, fmt.Sprintf("%s#%d (%s, %s)", u.Repo, u.Number, u.Reason, formatStallDuration(u.WaitSec)))
+		}
+	}
+	inspectUrgent(s.CI.UrgentPRStalls)
+	inspectUrgent(s.CI.FleetUrgentPRStalls)
+	if len(stalledUrgent) > 0 {
+		add("urgent_pr_stalled", "operations", "high",
+			fmt.Sprintf("%d stalled ci-urgent PR(s): %s", len(stalledUrgent), strings.Join(stalledUrgent, "; ")),
+			fmt.Sprintf("%d", len(stalledUrgent)))
 	}
 	if s.CI.QueuedRuns >= 5 || s.CI.QueueWaitP90Sec >= 600 {
 		sev := "medium"
@@ -1064,6 +1110,7 @@ func StripServerWide(s *Snapshot) {
 	}
 	projectStalledJobs = max(0, projectStalledJobs)
 	s.CI.FleetMergeLines = nil
+	s.CI.FleetUrgentPRStalls = nil
 	s.Problems = ProblemsSnapshot{
 		StalledJobs:   projectStalledJobs,
 		StaleBabysits: s.Problems.StaleBabysits,
@@ -1117,6 +1164,7 @@ func isServerWideErrorSource(src string) bool {
 	}
 	return s == "problems" || strings.HasPrefix(s, "problems.") ||
 		s == "ci.fleet_merge_lines" ||
+		s == "ci.fleet_urgent_pr_stalls" ||
 		s == "reviews.fleet_recent_audits" ||
 		s == "resources" || strings.HasPrefix(s, "resources.") ||
 		s == "forge_sync.daemon" ||
@@ -1253,6 +1301,27 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		}
 		writeLines("Merge lines", snap.CI.MergeLines)
 		writeLines("Fleet stalled merge lines (other repos)", snap.CI.FleetMergeLines)
+	}
+	if len(snap.CI.UrgentPRStalls) > 0 || len(snap.CI.FleetUrgentPRStalls) > 0 {
+		writeUrgent := func(label string, list []UrgentPRStall) {
+			if len(list) == 0 {
+				return
+			}
+			fmt.Fprintf(&b, "- %s:\n", label)
+			for _, u := range list {
+				draftTag := ""
+				if u.Draft {
+					draftTag = " [draft]"
+				}
+				fmt.Fprintf(&b, "  - `%s#%d`%s [%s] wait=%s, babysit=%s, ci=%s, gate_open=%d: %s\n",
+					sanitizeUntrustedLine(u.Repo), u.Number, draftTag, sanitizeUntrustedLine(u.Reason),
+					formatStallDuration(u.WaitSec), cmpStr(sanitizeUntrustedLine(u.BabysitState), "none"),
+					cmpStr(sanitizeUntrustedLine(u.CIState), "none"), u.GateOpen,
+					cmpStr(sanitizeUntrustedLine(u.Detail), "stalled outside merge line"))
+			}
+		}
+		writeUrgent("Stalled ci-urgent PRs", snap.CI.UrgentPRStalls)
+		writeUrgent("Fleet stalled ci-urgent PRs (other repos)", snap.CI.FleetUrgentPRStalls)
 	}
 	if len(snap.CI.SlowestTests) > 0 {
 		b.WriteString("- Slowest tests:\n")

@@ -40,7 +40,18 @@ type IncidentAssessment struct {
 const (
 	BabysitterQuotaStallMinAgeSec = 30 * 60
 	NoBabysitterMinAgeSec         = 15 * 60
+	UrgentPRStallMinAgeSec        = 20 * 60
 )
+
+func hasUrgentPRStall(u UrgentPRStall) bool {
+	if u.Repo == "" || u.Number <= 0 {
+		return false
+	}
+	if u.Reason == "audit_retry_loop" && u.AuditRetries >= 2 {
+		return true
+	}
+	return u.WaitSec >= UrgentPRStallMinAgeSec
+}
 
 // EvaluateIncident deterministically evaluates a Snapshot's merge-line,
 // babysitter, and recent-audit signals to decide whether an out-of-band admin
@@ -151,6 +162,41 @@ func EvaluateIncident(s *Snapshot) *IncidentAssessment {
 	}
 	for _, l := range s.CI.FleetMergeLines {
 		evalLine("fleet", l)
+	}
+
+	evalUrgent := func(scope string, u UrgentPRStall) {
+		if !hasUrgentPRStall(u) {
+			return
+		}
+		repoKey := strings.ToLower(strings.TrimSpace(u.Repo))
+		baseKey := strings.TrimSpace(u.Base)
+		if baseKey == "" {
+			baseKey = "main"
+		}
+		// One canonical key per (repo, pr_number) so flipping between
+		// usage_limit_wait / audit_retry_loop / failed_check keeps a stable
+		// fingerprint and respects anti-storm backoff.
+		add(IncidentSignal{
+			Code:       "urgent_pr_stalled",
+			Key:        fmt.Sprintf("urgent_pr:%s:#%d", repoKey, u.Number),
+			Scope:      scope,
+			Severity:   "high",
+			Repo:       u.Repo,
+			Base:       baseKey,
+			ProjectKey: u.ProjectKey,
+			PRNumber:   u.Number,
+			Summary: fmt.Sprintf("ci-urgent PR %s#%d stalled (%s for %s)",
+				u.Repo, u.Number, cmpStr(u.Reason, "stalled"), formatStallDuration(u.WaitSec)),
+			Detail: fmt.Sprintf("#%d %s (babysit=%s, ci=%s, gate_open=%d): %s",
+				u.Number, u.Title, cmpStr(u.BabysitState, "none"), cmpStr(u.CIState, "none"), u.GateOpen, cmpStr(u.Detail, "stalled outside merge line")),
+			Next: fmt.Sprintf("wp pr show %d -p %s && wp pr babysit %d -p %s --status", u.Number, u.Repo, u.Number, u.Repo),
+		})
+	}
+	for _, u := range s.CI.UrgentPRStalls {
+		evalUrgent("project", u)
+	}
+	for _, u := range s.CI.FleetUrgentPRStalls {
+		evalUrgent("fleet", u)
 	}
 
 	// Babysitter quota pause clustering: prefer fleet aggregate when it

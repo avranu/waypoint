@@ -117,6 +117,23 @@ export interface PeriodicReviewMergeLineStatus {
   merges_24h?: number
 }
 
+export interface PeriodicReviewUrgentPRStall {
+  project_key?: string
+  repo: string
+  number: number
+  title?: string
+  url?: string
+  base?: string
+  draft?: boolean
+  ci_state?: string
+  gate_open?: number
+  babysit_state?: string
+  reason: string
+  detail?: string
+  wait_sec: number
+  audit_retries?: number
+}
+
 export interface PeriodicReviewCISnapshot {
   queued_runs: number
   running_runs: number
@@ -132,6 +149,8 @@ export interface PeriodicReviewCISnapshot {
   slowest_tests?: PeriodicReviewSlowTest[]
   merge_lines?: PeriodicReviewMergeLineStatus[]
   fleet_merge_lines?: PeriodicReviewMergeLineStatus[]
+  urgent_pr_stalls?: PeriodicReviewUrgentPRStall[]
+  fleet_urgent_pr_stalls?: PeriodicReviewUrgentPRStall[]
 }
 
 export interface PeriodicReviewProblemItem {

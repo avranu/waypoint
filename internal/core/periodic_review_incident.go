@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	recentAuditWindow     = 2 * time.Hour
-	maxFleetStalledLines  = 20
-	maxLinePRNumbersShown = 5
+	recentAuditWindow      = 2 * time.Hour
+	urgentAuditLookback    = 6 * time.Hour
+	maxFleetStalledLines   = 20
+	maxFleetUrgentPRStalls = 20
+	maxLinePRNumbersShown  = 5
 )
 
 // collectMergeLineStatuses reuses ci_doctor's pure-SQLite doctorLines analysis
@@ -290,11 +292,7 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 		// fallback under WP-2514 with an old Claude cli_limits entry) and not
 		// when awaiting a human (needs_person).
 		if state != BabysitWorking && state != BabysitNeedsPerson {
-			lowerWait := strings.ToLower(wait)
-			waitIndicatesQuota := isBabysitQuotaWait(wait) ||
-				strings.Contains(lowerWait, "held for claude quota") ||
-				strings.Contains(lowerWait, "usage limit") ||
-				strings.Contains(lowerWait, "quota is")
+			waitIndicatesQuota := babysitWaitIndicatesQuota(wait)
 
 			var activeLimitAt int64
 			hasActiveLimit := false
@@ -318,6 +316,7 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 			quotaPaused := waitIndicatesQuota || (state == BabysitResting && hasActiveLimit)
 			if quotaPaused {
 				if waitIndicatesQuota {
+					lowerWait := strings.ToLower(wait)
 					switch {
 					case strings.Contains(lowerWait, "antigravity"):
 						pausedCLISet[assessorCLI] = true
@@ -396,6 +395,419 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	}
 
 	return out, nil
+}
+
+// collectUrgentPRStalls inspects armed open/draft ci-urgent pull requests via
+// pure SQLite reads (zero network/forge/LLM calls) to detect urgent PRs stalled
+// outside normal merge-line progression: usage-limit waits, audit retry loops,
+// unaddressed review findings with no active round, failed checks with no
+// active round, missing/gave-up babysitters, or resting/parked babysitters
+// (WP-2568).
+func (s *Service) collectUrgentPRStalls(
+	ctx context.Context,
+	projectID int64,
+	now time.Time,
+	includeServerWide bool,
+) (projectStalls, fleetStalls []periodicreview.UrgentPRStall, projErr, fleetErr error) {
+	type repoKey struct {
+		forgeID int64
+		repo    string
+	}
+	projRepos := map[repoKey]string{}
+	allRepos := map[repoKey]string{}
+
+	repoRows, err := s.db.R.QueryContext(ctx, `
+		SELECT pr.project_id, p.key, pr.forge_id, pr.repo
+		FROM project_repos pr
+		JOIN projects p ON p.id = pr.project_id
+		WHERE p.archived = 0
+		ORDER BY pr.project_id, pr.forge_id, lower(pr.repo)`)
+	if err != nil {
+		return nil, nil, err, err
+	}
+	for repoRows.Next() {
+		var pid, fid int64
+		var pkey, repo string
+		if scanErr := repoRows.Scan(&pid, &pkey, &fid, &repo); scanErr != nil {
+			_ = repoRows.Close()
+			return nil, nil, scanErr, scanErr
+		}
+		rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
+		if pid == projectID {
+			projRepos[rk] = pkey
+		}
+		if _, exists := allRepos[rk]; !exists {
+			allRepos[rk] = pkey
+		}
+	}
+	if err := repoRows.Err(); err != nil {
+		_ = repoRows.Close()
+		return nil, nil, err, err
+	}
+	_ = repoRows.Close()
+
+	// Pre-filter on JSON labels substring, then verify exact label membership via p.urgent().
+	// #nosec G202 -- fixed column list; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p
+		WHERE p.state IN ('open', 'draft')
+			AND p.armed_at IS NOT NULL
+			AND p.superseded_at IS NULL
+			AND p.outside = 0
+			AND p.labels LIKE '%"ci-urgent"%'
+		ORDER BY p.repo COLLATE NOCASE, p.number`)
+	if err != nil {
+		return nil, nil, err, err
+	}
+	var prs []*PullRequest
+	for rows.Next() {
+		p, scanErr := scanPR(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr, scanErr
+		}
+		if p.urgent() {
+			prs = append(prs, p)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err, err
+	}
+	_ = rows.Close()
+
+	if len(prs) == 0 {
+		return nil, nil, nil, nil
+	}
+
+	nowMS := now.UnixMilli()
+	for _, p := range prs {
+		if ctx.Err() != nil {
+			return projectStalls, fleetStalls, ctx.Err(), ctx.Err()
+		}
+		rk := repoKey{forgeID: p.ForgeID, repo: strings.ToLower(p.Repo)}
+		projKey, inProject := projRepos[rk]
+		fleetKey, inFleet := "", false
+		if !inProject && includeServerWide {
+			fleetKey, inFleet = allRepos[rk]
+		}
+		if !inProject && !inFleet {
+			continue
+		}
+		ownerKey := projKey
+		if !inProject {
+			ownerKey = fleetKey
+		}
+
+		stall, stalled, evalErr := s.evaluateUrgentPRStall(ctx, p, ownerKey, now, nowMS)
+		if evalErr != nil {
+			if inProject && projErr == nil {
+				projErr = evalErr
+			} else if !inProject && fleetErr == nil {
+				fleetErr = evalErr
+			}
+			continue
+		}
+		if !stalled {
+			continue
+		}
+		if inProject {
+			projectStalls = append(projectStalls, stall)
+		} else {
+			fleetStalls = append(fleetStalls, stall)
+		}
+	}
+
+	sortUrgent := func(list []periodicreview.UrgentPRStall) {
+		slices.SortStableFunc(list, func(a, b periodicreview.UrgentPRStall) int {
+			if c := stdcmp.Compare(b.WaitSec, a.WaitSec); c != 0 {
+				return c
+			}
+			if c := strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)); c != 0 {
+				return c
+			}
+			return stdcmp.Compare(a.Number, b.Number)
+		})
+	}
+	sortUrgent(projectStalls)
+	sortUrgent(fleetStalls)
+	if len(fleetStalls) > maxFleetUrgentPRStalls {
+		fleetStalls = fleetStalls[:maxFleetUrgentPRStalls]
+	}
+	return projectStalls, fleetStalls, projErr, fleetErr
+}
+
+func (s *Service) evaluateUrgentPRStall(
+	ctx context.Context,
+	p *PullRequest,
+	projectKey string,
+	now time.Time,
+	nowMS int64,
+) (periodicreview.UrgentPRStall, bool, error) {
+	b, err := s.activeBabysit(ctx, s.db.R, p.ID)
+	if err != nil {
+		return periodicreview.UrgentPRStall{}, false, err
+	}
+	var last *Babysit
+	if b == nil {
+		last, err = s.latestBabysit(ctx, s.db.R, p.ID)
+		if err != nil {
+			return periodicreview.UrgentPRStall{}, false, err
+		}
+	}
+
+	base := periodicreview.UrgentPRStall{
+		ProjectKey: projectKey,
+		Repo:       p.Repo,
+		Number:     p.Number,
+		Title:      p.Title,
+		URL:        p.URL,
+		Base:       p.BaseRef,
+		Draft:      p.State == "draft",
+		CIState:    p.CIState,
+		GateOpen:   p.gateOpen,
+	}
+	if b != nil {
+		base.BabysitState = b.State
+	} else if last != nil {
+		base.BabysitState = last.State
+	}
+
+	// 1. Audit retry loop / verifying audit exhaustion / prolonged active audit hold.
+	// Checked even when a babysitter exists because audit retries stall merge progression.
+	if stall, ok, err := s.checkUrgentPRAuditStall(ctx, p, base, now, nowMS); err != nil {
+		return periodicreview.UrgentPRStall{}, false, err
+	} else if ok {
+		return stall, true, nil
+	}
+
+	// 2. No active babysitter (never attached or gave up).
+	if b == nil {
+		if last != nil && last.State == BabysitGaveUp {
+			since := last.UpdatedAt
+			if last.EndedAt != nil && !last.EndedAt.IsZero() {
+				since = *last.EndedAt
+			} else if since.IsZero() && p.ArmedAt != nil {
+				since = *p.ArmedAt
+			}
+			waitSec := nonNegSeconds(now, since)
+			if waitSec >= periodicreview.UrgentPRStallMinAgeSec {
+				base.Reason = "no_babysitter"
+				base.WaitSec = waitSec
+				base.Detail = "babysitter gave up"
+				if strings.TrimSpace(last.EndReason) != "" {
+					base.Detail += ": " + strings.TrimSpace(last.EndReason)
+				}
+				return base, true, nil
+			}
+			return periodicreview.UrgentPRStall{}, false, nil
+		}
+		since := p.UpdatedAt
+		if p.ArmedAt != nil && !p.ArmedAt.IsZero() {
+			since = *p.ArmedAt
+		}
+		waitSec := nonNegSeconds(now, since)
+		if waitSec >= periodicreview.UrgentPRStallMinAgeSec {
+			base.Reason = "no_babysitter"
+			base.WaitSec = waitSec
+			base.Detail = "armed ci-urgent PR has no active babysitter"
+			return base, true, nil
+		}
+		return periodicreview.UrgentPRStall{}, false, nil
+	}
+
+	// Actively running a babysit round (and not in an audit retry loop): progressing normally.
+	if b.State == BabysitWorking {
+		return periodicreview.UrgentPRStall{}, false, nil
+	}
+
+	waitSince := b.WaitSince
+	if waitSince.IsZero() {
+		waitSince = b.UpdatedAt
+	}
+	if waitSince.IsZero() && p.ArmedAt != nil {
+		waitSince = *p.ArmedAt
+	}
+	waitSec := nonNegSeconds(now, waitSince)
+
+	// 3. Usage-limit wait (resting or quota wait with active cli_limits or quota text).
+	waitIndicatesQuota := babysitWaitIndicatesQuota(b.Wait)
+	var earliestLimitAt int64
+	var limitCLIs []string
+	for cli, lim := range b.limits {
+		if lim.Until > nowMS {
+			limitCLIs = append(limitCLIs, cli)
+			if lim.At > 0 && (earliestLimitAt == 0 || lim.At < earliestLimitAt) {
+				earliestLimitAt = lim.At
+			}
+		}
+	}
+	slices.Sort(limitCLIs)
+	if (len(limitCLIs) > 0 && (b.State == BabysitResting || waitIndicatesQuota)) ||
+		(b.State == BabysitResting && waitIndicatesQuota) {
+		effWaitSec := waitSec
+		if earliestLimitAt > 0 {
+			if limSec := max(int64(0), (nowMS-earliestLimitAt)/1000); limSec > effWaitSec {
+				effWaitSec = limSec
+			}
+		}
+		if effWaitSec >= periodicreview.UrgentPRStallMinAgeSec {
+			base.Reason = "usage_limit_wait"
+			base.WaitSec = effWaitSec
+			detail := strings.TrimSpace(b.Wait)
+			if len(limitCLIs) > 0 {
+				prefix := "active usage limit on " + strings.Join(limitCLIs, ",")
+				if detail != "" {
+					detail = prefix + " (" + detail + ")"
+				} else {
+					detail = prefix
+				}
+			}
+			base.Detail = detail
+			return base, true, nil
+		}
+	}
+
+	// 4. Unaddressed review comments / open review gate with no active round.
+	if p.gateOpen > 0 && waitSec >= periodicreview.UrgentPRStallMinAgeSec {
+		base.Reason = "unaddressed_comment"
+		base.WaitSec = waitSec
+		base.Detail = fmt.Sprintf("%d open review finding(s) with no active round (state=%s)", p.gateOpen, b.State)
+		if w := strings.TrimSpace(b.Wait); w != "" {
+			base.Detail += ": " + w
+		}
+		return base, true, nil
+	}
+
+	// 5. Failed CI checks with no active round.
+	if strings.EqualFold(p.CIState, "failed") && waitSec >= periodicreview.UrgentPRStallMinAgeSec {
+		base.Reason = "failed_check"
+		base.WaitSec = waitSec
+		base.Detail = fmt.Sprintf("CI failed with no active round (state=%s)", b.State)
+		if w := strings.TrimSpace(b.Wait); w != "" {
+			base.Detail += ": " + w
+		}
+		return base, true, nil
+	}
+
+	// 6. Babysitter resting or parked on needs_person on a ci-urgent PR.
+	if (b.State == BabysitResting || b.State == BabysitNeedsPerson) && waitSec >= periodicreview.UrgentPRStallMinAgeSec {
+		base.Reason = "babysitter_stalled"
+		base.WaitSec = waitSec
+		base.Detail = fmt.Sprintf("babysitter %s", b.State)
+		if w := strings.TrimSpace(b.Wait); w != "" {
+			base.Detail += ": " + w
+		}
+		return base, true, nil
+	}
+
+	return periodicreview.UrgentPRStall{}, false, nil
+}
+
+func (s *Service) checkUrgentPRAuditStall(
+	ctx context.Context,
+	p *PullRequest,
+	base periodicreview.UrgentPRStall,
+	now time.Time,
+	nowMS int64,
+) (periodicreview.UrgentPRStall, bool, error) {
+	// 1a. Exhausted verifying follow-up audit.
+	if p.HeadSHA != "" {
+		needed, _, err := s.unverifiedFollowUpInfo(ctx, p)
+		if err != nil {
+			return periodicreview.UrgentPRStall{}, false, err
+		}
+		if needed {
+			if plan, ok := s.verifyRetryPlanFor(ctx, p); ok && plan.asks {
+				base.Reason = "audit_retry_loop"
+				base.AuditRetries = max(plan.retries, 2)
+				if p.ArmedAt != nil {
+					base.WaitSec = nonNegSeconds(now, *p.ArmedAt)
+				}
+				base.Detail = fmt.Sprintf("verifying follow-up audit #%d %s after %d retry(s)",
+					plan.auditID, plan.endedWhy(), plan.retries)
+				return base, true, nil
+			}
+		}
+	}
+
+	// 1b. Active PR/footprint audit in a retry loop or held >= 20m.
+	activeAudits, err := s.doctorActivePRAudits(ctx, p.ID)
+	if err != nil {
+		return periodicreview.UrgentPRStall{}, false, err
+	}
+	for _, a := range activeAudits {
+		if p.HeadSHA != "" && a.toSHA != "" && a.toSHA != p.HeadSHA && a.ref != p.HeadSHA {
+			continue
+		}
+		ageSec := max(int64(0), (nowMS-a.createdAt)/1000)
+		if a.retries >= 2 || ageSec >= periodicreview.UrgentPRStallMinAgeSec {
+			base.Reason = "audit_retry_loop"
+			base.WaitSec = ageSec
+			base.AuditRetries = a.retries
+			base.Detail = fmt.Sprintf("active audit #%d (%s) stuck with %d retry(s)", a.id, a.status, a.retries)
+			return base, true, nil
+		}
+	}
+
+	// 1c. Multiple failed/limited audits on the current head within the lookback
+	// window with no subsequent passing audit on this head.
+	cutoffMS := nowMS - urgentAuditLookback.Milliseconds()
+	if p.headAt != nil && p.headAt.UnixMilli() > cutoffMS {
+		cutoffMS = p.headAt.UnixMilli()
+	}
+	var failedCount int
+	var earliestFailMS, latestFailMS int64
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT count(*), coalesce(min(created_at), 0), coalesce(max(created_at), 0)
+		FROM code_audits
+		WHERE pr_id = ?
+			AND status IN ('failed', 'limited')
+			AND created_at >= ?
+			AND (? = '' OR to_sha = '' OR to_sha = ? OR ref = ?)`,
+		p.ID, cutoffMS, p.HeadSHA, p.HeadSHA, p.HeadSHA,
+	).Scan(&failedCount, &earliestFailMS, &latestFailMS)
+	if err != nil {
+		return periodicreview.UrgentPRStall{}, false, err
+	}
+	if failedCount >= 2 {
+		var passed int
+		err = s.db.R.QueryRowContext(ctx, `
+			SELECT count(*)
+			FROM code_audits
+			WHERE pr_id = ?
+				AND status = 'done'
+				AND requeued_as IS NULL
+				AND created_at >= ?
+				AND (? = '' OR to_sha = ? OR ref = ?)`,
+			p.ID, latestFailMS, p.HeadSHA, p.HeadSHA, p.HeadSHA,
+		).Scan(&passed)
+		if err != nil {
+			return periodicreview.UrgentPRStall{}, false, err
+		}
+		if passed == 0 {
+			base.Reason = "audit_retry_loop"
+			base.WaitSec = max(int64(0), (nowMS-earliestFailMS)/1000)
+			base.AuditRetries = failedCount
+			base.Detail = fmt.Sprintf("%d failed/limited audit(s) on current head with no passing audit", failedCount)
+			return base, true, nil
+		}
+	}
+	return periodicreview.UrgentPRStall{}, false, nil
+}
+
+func babysitWaitIndicatesQuota(wait string) bool {
+	lowerWait := strings.ToLower(wait)
+	return isBabysitQuotaWait(wait) ||
+		strings.Contains(lowerWait, "held for claude quota") ||
+		strings.Contains(lowerWait, "usage limit") ||
+		strings.Contains(lowerWait, "quota is")
+}
+
+func nonNegSeconds(now, since time.Time) int64 {
+	if since.IsZero() {
+		return 0
+	}
+	return max(int64(0), int64(now.Sub(since).Seconds()))
 }
 
 // collectRecentAuditCounts returns total finished/failed/limited audits and
@@ -580,6 +992,16 @@ func (s *Service) probeOperationalStalls(ctx context.Context, projectID int64, p
 		}
 		probe.CI.MergeLines = projLines
 		probe.CI.FleetMergeLines = fleetLines
+
+		projUrgent, fleetUrgent, uErr, fuErr := s.collectUrgentPRStalls(ctx, projectID, now, includeServerWide)
+		if uErr != nil {
+			return nil, uErr
+		}
+		if includeServerWide && fuErr != nil {
+			return nil, fuErr
+		}
+		probe.CI.UrgentPRStalls = projUrgent
+		probe.CI.FleetUrgentPRStalls = fleetUrgent
 	}
 
 	bh, err := s.collectBabysitterHealth(ctx, projectID, nowMS)

@@ -555,6 +555,141 @@ func TestPeriodicReviewNoFalsePositiveQuotaStallOnWorkingFallbackOrRateLimit(t *
 	}
 }
 
+func TestPeriodicReviewUrgentPRStallOutsideMergeLine(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultPeriodicReviewConfig()
+	cfg.Enabled = true
+	cfg.Daily.Enabled = true
+	cfg.Daily.At = "07:00" // 05:00 UTC is before daily schedule
+	cfg.Weekly.Enabled = false
+	cfg.Monthly.Enabled = false
+	cfg.IncidentTrigger.Enabled = true
+	cfg.IncidentTrigger.CooldownMinutes = 120
+	cfg.IncidentTrigger.MinGapMinutes = 30
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	thirtyMinAgo := now.Add(-30 * time.Minute).UnixMilli()
+	fiveMinAgo := now.Add(-5 * time.Minute).UnixMilli()
+
+	// 1. Actively working ci-urgent PR must NOT false-alarm.
+	prWorking := seedArmedDraftPR(t, ae, forgeID, "me/app", 840, thirtyMinAgo, "draft")
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'pending', head_sha = 'sha840' WHERE id = ?`, prWorking); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prWorking, ae.admin.ID(), BabysitWorking, "round 1 running", fiveMinAgo, "{}")
+
+	stalls, _, projErr, _ := ae.s.collectUrgentPRStalls(ae.ctx, ae.p.ID, now, false)
+	if projErr != nil {
+		t.Fatal(projErr)
+	}
+	if len(stalls) != 0 {
+		t.Fatalf("expected 0 urgent stalls for actively working ci-urgent PR, got %+v", stalls)
+	}
+
+	// 2. Armed draft ci-urgent PRs stalled outside merge-line front across all 4 modes:
+	//    (a) usage_limit_wait (>20m), (b) audit_retry_loop (2 failed audits on head),
+	//    (c) unaddressed_comment (gate_open > 0 with no active round >20m),
+	//    (d) failed_check (ci_state='failed' with no active round >20m).
+	prQuota := seedArmedDraftPR(t, ae, forgeID, "me/app", 843, thirtyMinAgo, "draft")
+	prAudit := seedArmedDraftPR(t, ae, forgeID, "me/app", 844, thirtyMinAgo, "draft")
+	prComment := seedArmedDraftPR(t, ae, forgeID, "me/app", 845, thirtyMinAgo, "draft")
+	prFailed := seedArmedDraftPR(t, ae, forgeID, "me/app", 846, thirtyMinAgo, "draft")
+
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'pending', head_sha = 'sha843' WHERE id = ?`, prQuota); err != nil {
+		t.Fatal(err)
+	}
+	futureLimit := `{"claude":{"until":` + jsonInt64(now.Add(12*time.Hour).UnixMilli()) + `,"at":` + jsonInt64(now.Add(-2*time.Hour).UnixMilli()) + `}}`
+	seedActiveBabysit(t, ae, prQuota, ae.admin.ID(), BabysitResting, "claude usage limit reached", fiveMinAgo, futureLimit)
+
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'passed', head_sha = 'sha844', head_at = ? WHERE id = ?`, thirtyMinAgo, prAudit); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prAudit, ae.admin.ID(), BabysitWatching, "waiting on review audit", fiveMinAgo, "{}")
+	for i := range 2 {
+		if _, err := ae.s.db.W.Exec(`
+			INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, pr_number, ref, to_sha, owner_id, status, created_at)
+			VALUES (?, ?, 'me/app', 'pr', ?, 844, 'sha844', 'sha844', ?, 'failed', ?)`,
+			ae.p.ID, forgeID, prAudit, ae.admin.ID(), now.Add(-time.Duration(25-i*5)*time.Minute).UnixMilli(),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'passed', gate_open = 2, head_sha = 'sha845' WHERE id = ?`, prComment); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prComment, ae.admin.ID(), BabysitWatching, "waiting for review comment fix", thirtyMinAgo, "{}")
+
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'failed', head_sha = 'sha846' WHERE id = ?`, prFailed); err != nil {
+		t.Fatal(err)
+	}
+	seedActiveBabysit(t, ae, prFailed, ae.admin.ID(), BabysitWatching, "required check failed", thirtyMinAgo, "{}")
+
+	stalls, _, projErr, _ = ae.s.collectUrgentPRStalls(ae.ctx, ae.p.ID, now, false)
+	if projErr != nil {
+		t.Fatal(projErr)
+	}
+	reasons := map[int]string{}
+	for _, st := range stalls {
+		reasons[st.Number] = st.Reason
+	}
+	for num, want := range map[int]string{
+		843: "usage_limit_wait",
+		844: "audit_retry_loop",
+		845: "unaddressed_comment",
+		846: "failed_check",
+	} {
+		if reasons[num] != want {
+			t.Errorf("PR #%d reason = %q, want %q (all stalls: %+v)", num, reasons[num], want, stalls)
+		}
+	}
+
+	// 3. Running CheckPeriodicReviews triggers an out-of-band incident admin
+	//    review carrying urgent_pr_stalled signals, and creates ZERO human requests.
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].TriggerKind != PeriodicTriggerIncident {
+		t.Fatalf("expected 1 incident run for stalled ci-urgent PRs, got %+v", runs)
+	}
+	detail, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, runs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Snapshot == nil || detail.Snapshot.Incident == nil {
+		t.Fatalf("expected snapshot incident assessment on triggered run, got %+v", detail)
+	}
+	urgentSignals := 0
+	for _, sig := range detail.Snapshot.Incident.Signals {
+		if sig.Code == "urgent_pr_stalled" {
+			urgentSignals++
+		}
+	}
+	if urgentSignals != 4 {
+		t.Fatalf("expected 4 urgent_pr_stalled incident signals, got %d (%+v)", urgentSignals, detail.Snapshot.Incident.Signals)
+	}
+	var reqCount int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE project_id = ?`, ae.p.ID).Scan(&reqCount); err != nil {
+		t.Fatal(err)
+	}
+	if reqCount != 0 {
+		t.Fatalf("stalled ci-urgent detection must not escalate/park human requests, got %d requests", reqCount)
+	}
+}
+
 func jsonInt64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
