@@ -122,10 +122,20 @@ func TestRunnerCancelAndRemoval(t *testing.T) {
 	rctx, stop := context.WithCancel(ctx)
 	var out syncBuffer
 	done := make(chan error, 1)
+	exited := make(chan struct{})
 	c := &cli{dir: e.dir, out: &out, err: &out}
 	go func() {
+		defer close(exited)
 		done <- runRunner(rctx, c, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, PollWait: -1})
 	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-exited:
+		case <-time.After(15 * time.Second):
+			t.Errorf("runner did not stop during cleanup\n%s", out.String())
+		}
+	})
 	var runner *core.Runner
 	waitFor(t, "the runner to register", 10*time.Second, func() bool {
 		rs, _ := e.svc.ListRunners(ctx, me, false)

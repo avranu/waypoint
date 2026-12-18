@@ -833,3 +833,263 @@ func TestFallbackStageScopesPendingSkipToDecisionID(t *testing.T) {
 		t.Fatalf("expected batch 2 stage 1 skipped, got %q", b2MidState)
 	}
 }
+
+// WP-2521: Behavioral tests for R-672 (blind status leaking "Verify & Ship [skipped]"
+// and skipped terminal stage gate handling) and R-675 (actionable recovery guidance
+// across EvaluateShipGate, FinishStageRefusal, and StatusGuidance).
+func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
+	// 1. R-672: When Plan fails and remaining stages (including Verify & Ship) are skipped,
+	// SelectVisibleStage must return Plan [failed], NEVER Verify & Ship [skipped].
+	failedRuns := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateFailed, Blind: true, NonDiffReview: true},
+		{StageIndex: 1, StageID: "tdd_tests", StageName: "Failing TDD Tests", State: StateSkipped, Blind: true},
+		{StageIndex: 2, StageID: "implement", StageName: "Implement", State: StateSkipped, Blind: true},
+		{StageIndex: 3, StageID: "test_coverage", StageName: "Full Test Coverage", State: StateSkipped, Blind: true},
+		{StageIndex: 4, StageID: "ship", StageName: "Verify & Ship", State: StateSkipped, Blind: true},
+	}
+	vis, ok := SelectVisibleStage(failedRuns)
+	if !ok || vis.StageID != "plan" || vis.State != StateFailed {
+		t.Fatalf("R-672: expected visible stage Plan [failed], got ok=%v %+v", ok, vis)
+	}
+
+	// Aborted batch must surface earliest aborted stage, never leaking Verify & Ship.
+	abortedRuns := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateAborted, Blind: true},
+		{StageIndex: 1, StageID: "ship", StageName: "Verify & Ship", State: StateAborted, Blind: true},
+	}
+	if visAb, ok := SelectVisibleStage(abortedRuns); !ok || visAb.StageID != "plan" || visAb.State != StateAborted {
+		t.Fatalf("expected earliest aborted stage plan, got ok=%v %+v", ok, visAb)
+	}
+
+	// Fallback with active ship stage surfaces working ship; without active ship surfaces fallback stage.
+	fbWithShip := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateFallback, Blind: true},
+		{StageIndex: 1, StageID: "ship", StageName: "Verify & Ship", State: StateWorking, Blind: true},
+	}
+	if visFB, ok := SelectVisibleStage(fbWithShip); !ok || visFB.StageID != "ship" || visFB.State != StateWorking {
+		t.Fatalf("expected active ship stage on fallback, got ok=%v %+v", ok, visFB)
+	}
+	fbNoShip := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateFallback, Blind: true},
+		{StageIndex: 1, StageID: "implement", StageName: "Implement", State: StateSkipped, Blind: true},
+	}
+	if visFB2, ok := SelectVisibleStage(fbNoShip); !ok || visFB2.StageID != "plan" || visFB2.State != StateFallback {
+		t.Fatalf("expected fallback stage when no ship stage active, got ok=%v %+v", ok, visFB2)
+	}
+
+	// 2. R-672: A skipped terminal Verify & Ship stage with no failed/active/pending stages
+	// must NEVER block EvaluateShipGate, and StatusGuidance directs cleanly to wp ship.
+	skippedTerminalOnly := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateDone, Blind: true},
+		{StageIndex: 1, StageID: "ship", StageName: "Verify & Ship", State: StateSkipped, Blind: true},
+	}
+	if gate := EvaluateShipGate(skippedTerminalOnly, "WP-2394", true); gate != "" {
+		t.Fatalf("R-672: skipped terminal stage without failed/active/pending must not block wp ship, got %q", gate)
+	}
+	if guide := StatusGuidance(skippedTerminalOnly, "WP-2394"); !strings.Contains(guide, "wp ship WP-2394") {
+		t.Fatalf("expected wp ship guidance on skipped terminal stage, got %q", guide)
+	}
+	if visDone, ok := SelectVisibleStage(skippedTerminalOnly); !ok || visDone.StageID != "plan" || visDone.State != StateDone {
+		t.Fatalf("expected last done stage when trailing ship is skipped, got ok=%v %+v", ok, visDone)
+	}
+
+	// 2b. Post-ship fallback workflow ([Plan (fallback), Implement (skipped), Verify & Ship (done)])
+	// must surface Verify & Ship [done] and report completion rather than re-asking to wp ship --review.
+	fallbackShipped := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateFallback, Blind: true},
+		{StageIndex: 1, StageID: "implement", StageName: "Implement", State: StateSkipped, Blind: true},
+		{StageIndex: 2, StageID: "ship", StageName: "Verify & Ship", State: StateDone, Blind: true},
+	}
+	if visShipped, ok := SelectVisibleStage(fallbackShipped); !ok || visShipped.StageID != "ship" || visShipped.State != StateDone {
+		t.Fatalf("post-ship fallback must surface Verify & Ship [done], got ok=%v %+v", ok, visShipped)
+	}
+	if guide := StatusGuidance(fallbackShipped, "WP-2521"); !strings.Contains(guide, "complete") || strings.Contains(guide, "wp ship --review") {
+		t.Fatalf("post-ship fallback StatusGuidance must report complete, got %q", guide)
+	}
+	if msg := FinishStageRefusal(fallbackShipped, "WP-2521", true); !strings.Contains(msg, "already complete") || strings.Contains(msg, "wp ship --review") {
+		t.Fatalf("post-ship fallback FinishStageRefusal must report already complete, got %q", msg)
+	}
+
+	// 3. R-675: Failed blind stage gate refusal gives concrete agent guidance for blind
+	// callers and direct person abort/restart commands for direct humans.
+	gateFailed := EvaluateShipGate(failedRuns, "WP-2396", true)
+	if !strings.Contains(gateFailed, "wp stage status WP-2396") || !strings.Contains(gateFailed, "wp request ask") {
+		t.Fatalf("R-675: failed blind ship gate must give concrete recovery guidance, got %q", gateFailed)
+	}
+	if strings.Contains(strings.ToLower(gateFailed), "unblock the stage") {
+		t.Fatalf("R-675: must never emit generic unblock ask: %q", gateFailed)
+	}
+	gateFailedPerson := EvaluateShipGate(failedRuns, "WP-2396", false)
+	if !strings.Contains(gateFailedPerson, "wp stage abort WP-2396") || strings.Contains(gateFailedPerson, "wp request ask") {
+		t.Fatalf("failed blind ship gate for direct person must show abort/restart, got %q", gateFailedPerson)
+	}
+	guideFailed := StatusGuidance([]StageRun{vis}, "WP-2396")
+	if !strings.Contains(guideFailed, "wp request ask") || !strings.Contains(guideFailed, "concrete options") {
+		t.Fatalf("R-675: blind failed status guidance must direct to concrete wp request ask, got %q", guideFailed)
+	}
+
+	// 4. Blind sanitized single-stage views with ActionHint match exact server gate semantics:
+	// - Plan [working] -> wp stage done --plan
+	// - Custom final unreviewed stage (StageID="verify_ship") -> ActionHintShip -> wp ship
+	// - Reviewed ship stage (StageID="ship", ReviewEnabled=true) -> ActionHintStageDone -> wp stage done
+	// - Fallback active ship stage -> ActionHintShipReview -> wp ship --review
+	sanitizedBlindPlan := []StageRun{{
+		StageIndex:    0,
+		StageID:       "plan",
+		StageName:     "Plan",
+		State:         StateWorking,
+		Blind:         true,
+		NonDiffReview: true,
+		ReviewEnabled: false,
+		ActionHint:    ActionHintStageDone,
+	}}
+	planGuide := StatusGuidance(sanitizedBlindPlan, "WP-2521")
+	if !strings.Contains(planGuide, "wp stage done WP-2521 --plan") || strings.Contains(planGuide, "wp ship") {
+		t.Fatalf("sanitized blind plan must direct to wp stage done --plan, not wp ship: %q", planGuide)
+	}
+	customFinalBatch := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateDone, Blind: true, ReviewEnabled: true},
+		{StageIndex: 1, StageID: "verify_ship", StageName: "Verify & Ship", State: StateWorking, Blind: true, ReviewEnabled: false},
+	}
+	if hint := ComputeActionHint(customFinalBatch, customFinalBatch[1]); hint != ActionHintShip {
+		t.Fatalf("ComputeActionHint custom final unreviewed = %q, want %q", hint, ActionHintShip)
+	}
+	sanCustomFinal := customFinalBatch[1]
+	sanCustomFinal.StageIndex = 0
+	sanCustomFinal.ActionHint = ActionHintShip
+	if g := StatusGuidance([]StageRun{sanCustomFinal}, "WP-2521"); !strings.Contains(g, "wp ship WP-2521") {
+		t.Fatalf("blind custom final unreviewed stage must direct to wp ship, got %q", g)
+	}
+	reviewedShipBatch := []StageRun{
+		{StageIndex: 0, StageID: "ship", StageName: "Ship", State: StateWorking, Blind: true, ReviewEnabled: true},
+	}
+	if hint := ComputeActionHint(reviewedShipBatch, reviewedShipBatch[0]); hint != ActionHintStageDone {
+		t.Fatalf("ComputeActionHint reviewed ship stage = %q, want %q", hint, ActionHintStageDone)
+	}
+	sanReviewedShip := reviewedShipBatch[0]
+	sanReviewedShip.ReviewEnabled = false
+	sanReviewedShip.ActionHint = ActionHintStageDone
+	if g := StatusGuidance([]StageRun{sanReviewedShip}, "WP-2521"); !strings.Contains(g, "wp stage done WP-2521") || strings.Contains(g, "wp ship") {
+		t.Fatalf("blind reviewed ship stage must direct to wp stage done, got %q", g)
+	}
+	if hint := ComputeActionHint(fbWithShip, fbWithShip[1]); hint != ActionHintShipReview {
+		t.Fatalf("ComputeActionHint fallback ship stage = %q, want %q", hint, ActionHintShipReview)
+	}
+	sanFBShip := fbWithShip[1]
+	sanFBShip.StageIndex = 0
+	sanFBShip.ActionHint = ActionHintShipReview
+	if g := StatusGuidance([]StageRun{sanFBShip}, "WP-2521"); !strings.Contains(g, "wp ship --review WP-2521") {
+		t.Fatalf("blind fallback active ship stage must direct to wp ship --review, got %q", g)
+	}
+	// Direct human viewing an unsanitized multi-stage blind workflow with a custom final
+	// stage (StageID != "ship") gets wp ship when working and complete when all done.
+	if g := StatusGuidance(customFinalBatch, "WP-2521"); !strings.Contains(g, "wp ship WP-2521") {
+		t.Fatalf("unsanitized multi-stage blind custom final stage must direct to wp ship, got %q", g)
+	}
+	customFinalDone := []StageRun{
+		{StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateDone, Blind: true, ReviewEnabled: true},
+		{StageIndex: 1, StageID: "verify_ship", StageName: "Verify & Ship", State: StateDone, Blind: true, ReviewEnabled: false},
+	}
+	if g := StatusGuidance(customFinalDone, "WP-2521"); !strings.Contains(g, "complete") || strings.Contains(g, "wp ship") {
+		t.Fatalf("unsanitized all-done custom final unreviewed stage must report complete, got %q", g)
+	}
+
+	// 5. FinishStageRefusal gives state-specific recovery guidance across non-working states.
+	if msg := FinishStageRefusal(nil, "WP-2521", true); !strings.Contains(msg, "wp stage start WP-2521") || !strings.Contains(msg, "wp ship WP-2521") {
+		t.Fatalf("empty FinishStageRefusal: %q", msg)
+	}
+	if msg := FinishStageRefusal(fbNoShip, "WP-2521", true); !strings.Contains(msg, "wp ship --review WP-2521") {
+		t.Fatalf("fallback FinishStageRefusal: %q", msg)
+	}
+	if msg := FinishStageRefusal(failedRuns, "WP-2521", true); !strings.Contains(msg, "wp stage status WP-2521") || !strings.Contains(msg, "wp request ask") {
+		t.Fatalf("failed blind FinishStageRefusal: %q", msg)
+	}
+	if msg := FinishStageRefusal(skippedTerminalOnly, "WP-2521", true); !strings.Contains(msg, "wp ship WP-2521") {
+		t.Fatalf("completed/skipped FinishStageRefusal: %q", msg)
+	}
+}
+
+// WP-2521: Arbiter wait reflexion entries stay internal (never leaked into prompts)
+// and FailStage scopes its pending->skipped update strictly to the stage's decision_id.
+func TestArbiterWaitReflexionAndFailStageDecisionScopeWP2521(t *testing.T) {
+	entries := []ReflexionEntry{
+		{Round: 3, Kind: "", AuditID: 42, Findings: 1, Notes: []string{"Real finding"}},
+		{Round: 3, Kind: ReflexionKindArbiterWait, AuditID: 42, Notes: []string{"AI gateway asked to wait"}, At: 1000, RetryAfter: 5000},
+		{Round: 3, Kind: ReflexionKindArbiterWait, AuditID: 42, Notes: []string{"still cooling down"}, At: 5500, RetryAfter: 9000},
+		{Round: 3, Kind: ReflexionKindArbiterWait, AuditID: 99, Notes: []string{"other audit"}, At: 6000, RetryAfter: 12000},
+	}
+	if !HasReviewReflexionForAudit(entries, 42) || HasReviewReflexionForAudit(entries, 99) {
+		t.Fatalf("HasReviewReflexionForAudit unexpected result")
+	}
+	if n, retry := CountArbiterWaits(entries, 42); n != 2 || retry != 9000 {
+		t.Fatalf("CountArbiterWaits(42) = (%d, %d), want (2, 9000)", n, retry)
+	}
+	// BuildStagePrompt must NOT leak arbiter_wait notes or emit an empty Feedback heading.
+	waitOnlyPrompt := BuildStagePrompt(StageRun{
+		StageName: "Plan",
+		State:     StateRevising,
+		Blind:     true,
+		Reflexion: []ReflexionEntry{{
+			Round: 3, Kind: ReflexionKindArbiterWait, AuditID: 42,
+			Notes: []string{"AI gateway asked to wait"}, RetryAfter: 5000,
+		}},
+	}, "WP-2521", 5)
+	if strings.Contains(waitOnlyPrompt, "gateway") || strings.Contains(waitOnlyPrompt, "Feedback To Resolve") {
+		t.Fatalf("arbiter_wait leaked into BuildStagePrompt:\n%s", waitOnlyPrompt)
+	}
+
+	// FailStage on batch 2 must NOT mutate a pending row in batch 1.
+	ctx := context.Background()
+	st, k, projID, issueID := openTestStore(t)
+	actor := kernel.SystemActor()
+	dec1, err := st.RecordDecision(ctx, actor, StrategyDecision{ProjectID: projID, IssueID: issueID, Strategy: StrategyStructured})
+	if err != nil {
+		t.Fatalf("record dec1: %v", err)
+	}
+	dec2, err := st.RecordDecision(ctx, actor, StrategyDecision{ProjectID: projID, IssueID: issueID, Strategy: StrategyStructured})
+	if err != nil {
+		t.Fatalf("record dec2: %v", err)
+	}
+	specs1 := []StageSpec{
+		{ID: "plan", Name: "Plan", Enabled: true, ReviewEnabled: true, MaxReviewRounds: 1},
+		{ID: "tdd", Name: "TDD", Enabled: true, ReviewEnabled: true, MaxReviewRounds: 2},
+		{ID: "implement", Name: "Implement", Enabled: true, ReviewEnabled: true, MaxReviewRounds: 2},
+		{ID: "ship", Name: "Ship", Enabled: true, ReviewEnabled: false},
+	}
+	specs2 := []StageSpec{
+		{ID: "plan", Name: "Plan", Enabled: true, ReviewEnabled: true, MaxReviewRounds: 1},
+		{ID: "ship", Name: "Ship", Enabled: true, ReviewEnabled: false},
+	}
+	runs1, _, err := st.InitStages(ctx, actor, projID, issueID, &dec1, "robin/app", specs1, "", "", nil)
+	if err != nil || len(runs1) != 4 {
+		t.Fatalf("init batch 1: %+v err=%v", runs1, err)
+	}
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "abort batch 1"); err != nil {
+		t.Fatalf("abort batch 1: %v", err)
+	}
+	runs2, _, err := st.InitStages(ctx, actor, projID, issueID, &dec2, "robin/app", specs2, "", "", nil)
+	if err != nil || len(runs2) != 2 {
+		t.Fatalf("init batch 2: %+v err=%v", runs2, err)
+	}
+	// Seed a stray pending row in batch 1 at stage_index=3 (outside batch 2's indices)
+	// so FailStage on batch 2 must not mutate batch 1.
+	if _, err := k.DB.W.ExecContext(ctx, `UPDATE structured_stage_runs SET state = ? WHERE id = ?`, StatePending, runs1[3].ID); err != nil {
+		t.Fatalf("seed batch 1 pending row: %v", err)
+	}
+	if ok, err := st.FailStage(ctx, actor, runs2[0], "failed batch 2", 1, 1, StateWorking); err != nil || !ok {
+		t.Fatalf("FailStage batch 2: ok=%v err=%v", ok, err)
+	}
+	var b1State, b2State string
+	if err := k.DB.R.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, runs1[3].ID).Scan(&b1State); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.DB.R.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, runs2[1].ID).Scan(&b2State); err != nil {
+		t.Fatal(err)
+	}
+	if b1State != StatePending {
+		t.Fatalf("FailStage on batch 2 mutated batch 1 row: got %q, want %q", b1State, StatePending)
+	}
+	if b2State != StateSkipped {
+		t.Fatalf("FailStage on batch 2 did not skip batch 2 pending row: got %q", b2State)
+	}
+}
