@@ -66,6 +66,7 @@ const (
 	KindPostTool      = "post-tool"
 	KindStop          = "stop"
 	KindSessionEnd    = "session-end"
+	KindProtectedDiff = "protected-diff"
 )
 
 // Capabilities describes what a harness's hook runtime natively supports so
@@ -101,6 +102,11 @@ type Capabilities struct {
 	// PostModelSwitch lifecycle hooks (so wp skips synthetic model-switch
 	// baseline tracking for it).
 	NativeModelSwitch bool
+	// StopSystemMessage reports whether the harness's Stop hook wire schema
+	// supports displaying a passive systemMessage while allowing the turn to
+	// stop. Harnesses without it (Antigravity) only support decision+reason
+	// when continuing, and receive tool-time warnings via DeferredContextHook.
+	StopSystemMessage bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.
@@ -195,13 +201,295 @@ type InstallOpts struct {
 
 // InstallResult reports what a hook install/check operation did.
 type InstallResult struct {
-	Path      string
-	Changed   bool
-	Present   bool
-	Disabled  bool
-	NoPrompts bool
-	Backup    string
-	Notes     []string
+	Path        string
+	Changed     bool
+	Present     bool
+	Disabled    bool
+	LegacyDrift bool
+	NoPrompts   bool
+	Backup      string
+	Notes       []string
+}
+
+// IsLegacyProtectFilesCommand reports whether a hook command invokes the
+// retired legacy Python protect_files.py script (WP-2517 / WP-ADR175).
+// Commands that merely mention protect_files.py as data (e.g. grep or echo)
+// return false.
+func IsLegacyProtectFilesCommand(cmd string) bool {
+	if !strings.Contains(cmd, "protect_files.py") {
+		return false
+	}
+	return legacyCommandInvokesProtectFiles(cmd, 0)
+}
+
+func legacyCommandInvokesProtectFiles(cmd string, depth int) bool {
+	if depth > 3 || !strings.Contains(cmd, "protect_files.py") {
+		return false
+	}
+	for _, seg := range splitLegacyShellSegments(cmd) {
+		if segmentInvokesProtectFiles(seg, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitLegacyShellSegments splits a shell command into segments separated by
+// command/subshell delimiters and tokenizes each segment while respecting
+// single/double quotes, backslash escapes, and redirections.
+func splitLegacyShellSegments(cmd string) [][]string {
+	var segs [][]string
+	var cur []string
+	var tok strings.Builder
+	inTok := false
+	skipRedirTarget := false
+	flushTok := func() {
+		if !inTok {
+			return
+		}
+		if skipRedirTarget {
+			skipRedirTarget = false
+		} else {
+			cur = append(cur, tok.String())
+		}
+		tok.Reset()
+		inTok = false
+	}
+	flushSeg := func() {
+		flushTok()
+		skipRedirTarget = false
+		if len(cur) > 0 {
+			segs = append(segs, cur)
+			cur = nil
+		}
+	}
+	var quote byte
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if quote != 0 {
+			if quote == '\'' {
+				if ch == '\'' {
+					quote = 0
+					continue
+				}
+				tok.WriteByte(ch)
+				inTok = true
+				continue
+			}
+			// Double quote.
+			if ch == '"' {
+				quote = 0
+				continue
+			}
+			if ch == '\\' && i+1 < len(cmd) {
+				i++
+				tok.WriteByte(cmd[i])
+				inTok = true
+				continue
+			}
+			tok.WriteByte(ch)
+			inTok = true
+			continue
+		}
+		switch ch {
+		case '\'', '"':
+			quote = ch
+			inTok = true
+		case '\\':
+			if i+1 < len(cmd) {
+				i++
+				tok.WriteByte(cmd[i])
+				inTok = true
+			}
+		case ' ', '\t', '\r':
+			flushTok()
+		case ';', '&', '|', '\n', '(', ')', '{', '}':
+			flushSeg()
+		case '>', '<':
+			// Treat leading digits (e.g. 2>/dev/null) as part of the redirection, not a command token.
+			if inTok && isAllDigits(tok.String()) {
+				tok.Reset()
+				inTok = false
+			} else {
+				flushTok()
+			}
+			if i+1 < len(cmd) && (cmd[i+1] == '>' || cmd[i+1] == '<' || cmd[i+1] == '&') {
+				i++
+			}
+			skipRedirTarget = true
+		default:
+			tok.WriteByte(ch)
+			inTok = true
+		}
+	}
+	flushSeg()
+	return segs
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isShellEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		b := tok[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func legacyCmdBase(tok string) string {
+	s := strings.TrimSpace(tok)
+	if i := strings.LastIndexAny(s, `/\`); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
+}
+
+func isPythonInterpreter(base string) bool {
+	b := strings.ToLower(strings.TrimSuffix(base, ".exe"))
+	if b == "py" || b == "python" || b == "pypy" || b == "pypy3" {
+		return true
+	}
+	for _, prefix := range []string{"python", "pypy"} {
+		if rest, ok := strings.CutPrefix(b, prefix); ok && len(rest) > 0 {
+			allVer := true
+			for i := 0; i < len(rest); i++ {
+				if (rest[i] < '0' || rest[i] > '9') && rest[i] != '.' {
+					allVer = false
+					break
+				}
+			}
+			if allVer {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func segmentInvokesProtectFiles(toks []string, depth int) bool {
+	i := 0
+	for i < len(toks) {
+		for i < len(toks) && isShellEnvAssignment(toks[i]) {
+			i++
+		}
+		if i >= len(toks) {
+			return false
+		}
+		base := legacyCmdBase(toks[i])
+		if base == "protect_files.py" {
+			return true
+		}
+		low := strings.ToLower(strings.TrimSuffix(base, ".exe"))
+		switch low {
+		case "env":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				i++
+				if (flag == "-u" || flag == "-C" || flag == "--unset" || flag == "--chdir") && i < len(toks) {
+					i++
+				}
+			}
+			continue
+		case "exec", "nohup", "command", "time":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				i++
+			}
+			continue
+		case "nice":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				i++
+				if flag == "-n" && i < len(toks) {
+					i++
+				}
+			}
+			continue
+		case "timeout":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				i++
+				if (flag == "-k" || flag == "-s" || flag == "--kill-after" || flag == "--signal") && i < len(toks) {
+					i++
+				}
+			}
+			if i < len(toks) {
+				i++ // skip duration argument
+			}
+			continue
+		case "uv", "poetry", "pipenv":
+			if i+1 < len(toks) && toks[i+1] == "run" {
+				i += 2
+				for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+					flag := toks[i]
+					i++
+					if (flag == "-p" || flag == "--python" || flag == "--with" || flag == "--directory") && i < len(toks) {
+						i++
+					}
+				}
+				continue
+			}
+			return false
+		case "sh", "bash", "zsh", "dash", "ksh":
+			i++
+			for i < len(toks) && strings.HasPrefix(toks[i], "-") {
+				flag := toks[i]
+				i++
+				if flag == "--" {
+					break
+				}
+				if !strings.HasPrefix(flag, "--") && strings.ContainsRune(flag, 'c') && i < len(toks) {
+					return legacyCommandInvokesProtectFiles(toks[i], depth+1)
+				}
+			}
+			return false
+		}
+		if isPythonInterpreter(base) {
+			i++
+			for i < len(toks) {
+				tok := toks[i]
+				if tok == "--" {
+					i++
+					break
+				}
+				if tok == "-c" || tok == "-m" || strings.HasPrefix(tok, "-c") || strings.HasPrefix(tok, "-m") {
+					return false
+				}
+				if tok == "-W" || tok == "-X" || tok == "-Q" {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					i++
+					continue
+				}
+				break
+			}
+			return i < len(toks) && legacyCmdBase(toks[i]) == "protect_files.py"
+		}
+		return false
+	}
+	return false
 }
 
 // Adapter translates between one coding-agent harness's wire/config protocol
