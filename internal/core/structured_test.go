@@ -3538,11 +3538,31 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 		if st, calls := runUnk(t, "", "gemini-4-neon"); st != StructuredStageFailed || calls != 0 {
 			t.Fatalf("unrecorded reviewer model must short-circuit fail-closed without burning a paid call, got state=%q calls=%d", st, calls)
 		}
+		if st, calls := runUnk(t, "opencode/openllms/review-verify", "gemini-4-neon"); st != StructuredStageFailed || calls != 0 {
+			t.Fatalf("openllms virtual-route reviewer model must short-circuit fail-closed for Claude author, got state=%q calls=%d", st, calls)
+		}
 		if st, _ := runUnk(t, "vendor/mystery-flagship-9", "grok-4.7-high"); st != StructuredStageFailed {
 			t.Fatalf("non-free unknown reviewer must reject Tier 2 arbiter, got %q", st)
 		}
 		if st, _ := runUnk(t, "vendor/mystery-flagship-9", "gemini-4-neon"); st != StructuredStageDone {
 			t.Fatalf("non-free unknown reviewer should allow Tier 3 flagship cross-family arbiter, got %q", st)
+		}
+		// Unrecognized arbiter model must fail closed even when reviewerModel is
+		// unrecorded ("" or "gateway/audit") and author is non-Claude (so the
+		// Claude-author apex short-circuit does not hide the post-check).
+		for _, revModel := range []string{"", "gateway/audit", "opencode/openllms/review-verify"} {
+			a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "gemini-4-neon")
+			e := a.env
+			llm := &stageArbiterMockLLM{
+				served: "vendor/unranked-arbiter",
+				answer: `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"ok","guidance":"","followups":[]}`,
+			}
+			configureArbiterReviewChain(t, e, llm, "vendor/unranked-arbiter")
+			runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+			verdict := e.s.adjudicateStageMaxRounds(e.ctx, a.p, iss.Issue, runs, 0, runs[0], revModel, audID, []string{"Bug"})
+			if verdict.decision != arbiterDecisionFail || !verdict.unchecked {
+				t.Fatalf("unranked arbiter against reviewer %q must fail closed, got %+v", revModel, verdict)
+			}
 		}
 	})
 

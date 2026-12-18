@@ -210,23 +210,11 @@ func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredSta
 // reviewer model and returns a concrete model identifier safe to pass as
 // gateway routing.weakest (never a gateway route or provider name).
 func arbiterWeakestModelName(reviewerModel string) string {
-	s := strings.TrimSpace(reviewerModel)
-	for {
-		head, rest, ok := strings.Cut(s, "/")
-		if !ok {
-			break
-		}
-		switch strings.ToLower(strings.TrimSpace(head)) {
-		case "gateway", "cursor", "claude", "anthropic", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
-			s = strings.TrimSpace(rest)
-			continue
-		}
-		break
-	}
+	s := strength.StripProviderPrefixes(reviewerModel)
 	if s == "" || !gatewayWeakestRE.MatchString(s) {
 		return ""
 	}
-	for _, route := range []string{"sonnet", "haiku", "opus", "grok", "claude", "anthropic", "audit", "review", "free", "fast", "best", "smart", "cheap"} {
+	for _, route := range []string{"sonnet", "haiku", "opus", "grok", "claude", "anthropic", "audit", "review", "review-verify", "verify", "code", "free", "fast", "best", "smart", "cheap"} {
 		if strings.EqualFold(s, route) {
 			return ""
 		}
@@ -234,45 +222,13 @@ func arbiterWeakestModelName(reviewerModel string) string {
 	return s
 }
 
-func isFreeUnrankedModel(name string) bool {
-	low := strings.ToLower(strings.TrimSpace(name))
-	return strings.HasSuffix(low, ":free") || strings.HasSuffix(low, "-free")
-}
-
 func stageArbiterBar(reviewerModel string) string {
 	trimmed := strings.TrimSpace(reviewerModel)
-	if trimmed != "" {
-		rev := currentVersion(strength.Parse(trimmed, ""))
-		if rev.Known() {
-			// If the reviewer is stronger than trustedAuditBar (e.g. default
-			// cursor/grok-4.7-high or a Tier 3 flagship like gemini-4-neon), ask
-			// the gateway for at least the reviewer's own concrete model so it
-			// never serves a weaker model that strength.Compare would reject.
-			trusted := currentVersion(strength.Parse(trustedAuditBar, ""))
-			if v, _ := strength.Compare(trusted, rev); v == strength.Weaker {
-				if bare := arbiterWeakestModelName(trimmed); bare != "" {
-					return bare
-				}
-			}
-			if v, _ := strength.Compare(rev, trusted); v == strength.Weaker {
-				// Tier-1 high/xhigh/max reviewers: ask for trustedAuditBar (Tier 2),
-				// which outranks Tier 1 at any effort without sending unrated
-				// effort-suffixed Tier-1 names to the gateway.
-				if rev.Effort != "" && rev.Effort != "minimal" && rev.Effort != "low" && rev.Effort != "medium" {
-					return trustedAuditBar
-				}
-				return reviewFloorBar
-			}
-			return trustedAuditBar
-		}
-		// Match adjudicateStageMaxRounds's Tier 3 baseline for recorded non-free
-		// unrecognized reviewers so the gateway does not serve a Tier 2 model
-		// that the post-check rejects.
-		if !strings.EqualFold(trimmed, "audit") && !isFreeUnrankedModel(trimmed) {
-			return "gemini-4-neon"
-		}
+	if strength.IsUnrecorded(trimmed) {
+		return trustedAuditBar
 	}
-	return trustedAuditBar
+	rev := currentVersion(strength.Parse(trimmed, ""))
+	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, "gemini-4-neon", arbiterWeakestModelName)
 }
 
 func stageArbiterRouting(stageID int64, reviewerModel string) *gatewayRouting {
@@ -382,10 +338,11 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
-	// An unrecorded reviewer ("audit") requires Tier 4 apex (fable/mythos, both Claude),
-	// which cross-family exclusion forbids for Claude authors: short-circuit before
-	// spending a paid arbiter call that strength.Compare would inevitably reject.
-	if strings.EqualFold(strings.TrimSpace(reviewerModel), "audit") &&
+	// An unrecorded reviewer ("", "audit", "gateway/audit", "unknown", or an
+	// OpenLLMs virtual route) requires Tier 4 apex (fable/mythos, both Claude),
+	// which cross-family exclusion forbids for Claude authors: short-circuit
+	// before spending a paid arbiter call that strength.Compare would reject.
+	if strength.IsUnrecorded(reviewerModel) &&
 		sameModelFamily(AgentModel{CLI: "claude", Model: "fable"}, authorModel) {
 		return stageArbiterVerdict{
 			decision:  arbiterDecisionFail,
@@ -429,38 +386,23 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
-	if reviewerModel != "" {
-		arbStrength := currentVersion(strength.Parse(used.Model, ""))
-		revStrength := currentVersion(strength.Parse(reviewerModel, ""))
-		if !arbStrength.Known() {
-			_, reason := strength.Compare(arbStrength, revStrength)
-			return stageArbiterVerdict{
-				decision:  arbiterDecisionFail,
-				model:     used.Model,
-				why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
-				unchecked: true,
-			}
+	arbStrength := currentVersion(strength.Parse(used.Model, ""))
+	revStrength := currentVersion(strength.Parse(reviewerModel, ""))
+	if !arbStrength.Known() {
+		_, reason := strength.Compare(arbStrength, revStrength)
+		return stageArbiterVerdict{
+			decision:  arbiterDecisionFail,
+			model:     used.Model,
+			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
+			unchecked: true,
 		}
-		// Unrecorded reviewer ("audit") stays strictly fail-closed per strength.Compare.
-		// For a recorded free unranked gateway model (e.g. muse-ember-1.1-free), hold
-		// the ranked cross-family arbiter to trustedAuditBar (Tier 2+). For any other
-		// recorded unrecognized model (which may be a newly released flagship), hold
-		// the arbiter to Tier 3 flagship (gemini-4-neon) instead of Claude-only apex.
-		baseline := revStrength
-		if !revStrength.Known() && !strings.EqualFold(strings.TrimSpace(reviewerModel), "audit") {
-			if isFreeUnrankedModel(reviewerModel) {
-				baseline = currentVersion(strength.Parse(trustedAuditBar, ""))
-			} else {
-				baseline = currentVersion(strength.Parse("gemini-4-neon", ""))
-			}
-		}
-		if v, reason := strength.Compare(arbStrength, baseline); v == strength.Weaker {
-			return stageArbiterVerdict{
-				decision:  arbiterDecisionFail,
-				model:     used.Model,
-				why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
-				unchecked: true,
-			}
+	}
+	if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
+		return stageArbiterVerdict{
+			decision:  arbiterDecisionFail,
+			model:     used.Model,
+			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
+			unchecked: true,
 		}
 	}
 	return ans.settle(used.Model, canRetry, canFallback)

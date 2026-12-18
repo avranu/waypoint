@@ -17,18 +17,20 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 const (
-	hookCommand = "hook claude-report"
-	hookResume  = "hook claude-resume"
-	hookEvent   = "hook claude-event"
-	hookNudge   = "hook claude-nudge"
-	hookGate    = "hook claude-gate"
-	hookBurn    = "hook claude-burn"
-	hookGuard   = "hook claude-guard"
-	hookPause   = "hook claude-pause"
-	hookSlash   = "hook claude-slash"
+	hookCommand       = "hook claude-report"
+	hookResume        = "hook claude-resume"
+	hookEvent         = "hook claude-event"
+	hookNudge         = "hook claude-nudge"
+	hookGate          = "hook claude-gate"
+	hookBurn          = "hook claude-burn"
+	hookGuard         = "hook claude-guard"
+	hookPause         = "hook claude-pause"
+	hookSlash         = "hook claude-slash"
+	hookProtectedDiff = "hook run --harness claude --kind protected-diff"
 )
 
 // hookSlashTimeout is the slash hook's timeout: /wp exe waits up to exeWait
@@ -101,10 +103,20 @@ var claudeHooks = []claudeHook{
 	{event: "PostToolUse", command: hookBurn, opts: hookOpts{timeout: 20}},
 	{event: "PostToolUse", command: hookPause, opts: hookOpts{async: true}},
 	{event: "PostToolUse", command: hookWait, opts: hookOpts{matcher: "Bash", timeout: hookWaitTimeout}},
+	{event: "PostToolUse", command: hookProtectedDiff, opts: hookOpts{matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit", timeout: 5}},
+	{event: "Stop", command: hookProtectedDiff, opts: hookOpts{timeout: 5}},
 }
 
-// hookMarker finds our entries when removing them, whichever of the hooks.
-const hookMarker = "hook claude-"
+// hookMarker and hookRunClaudeMarker find our entries when removing or
+// scanning them, whichever of the Claude hooks.
+const (
+	hookMarker          = "hook claude-"
+	hookRunClaudeMarker = "hook run --harness claude"
+)
+
+func isOurClaudeHookCommand(cmd string) bool {
+	return strings.Contains(cmd, hookMarker) || strings.Contains(cmd, hookRunClaudeMarker)
+}
 
 var hookCmd = &command{
 	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|all [--uninstall]",
@@ -224,7 +236,7 @@ rewrite Codex hooks automatically in the background.`,
 			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
 			examples: []string{"wp hook all", "wp hook all --uninstall"},
 			run:      hookAllCmd},
-		{name: "run", hidden: true, summary: "unified hook runner (run by non-Claude harnesses)",
+		{name: "run", hidden: true, summary: "unified hook runner (run by coding-agent harnesses)",
 			run: hookRunCmd},
 		{name: "model-switch", hidden: true, summary: "send an inferred PostModelSwitch for a non-Claude harness (WP-2283)",
 			run: func(c *cli, _ []string) error {
@@ -339,7 +351,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 20
+const hookSchema = 21
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour
@@ -364,12 +376,13 @@ type hookInstallOpts struct {
 
 // hookInstallResult says what installClaudeHooks did.
 type hookInstallResult struct {
-	path      string
-	changed   bool
-	present   bool
-	noPrompts bool
-	backup    string
-	notes     []string
+	path        string
+	changed     bool
+	present     bool
+	legacyDrift bool
+	noPrompts   bool
+	backup      string
+	notes       []string
 }
 
 // hookExe is the wp the hooks run: this one (tests swap it).
@@ -471,7 +484,7 @@ func installClaudeHooks(path string, o hookInstallOpts) (hookInstallResult, erro
 	for _, h := range claudeHooks {
 		var ch bool
 		if o.uninstall {
-			ch = removeHook(settings, h.event, hookMarker)
+			ch = removeHookFunc(settings, h.event, isOurClaudeHookCommand)
 		} else {
 			cmd := quoteArg(o.exe) + " " + h.command
 			if h.prompts && res.noPrompts {
@@ -483,11 +496,21 @@ func installClaudeHooks(path string, o hookInstallOpts) (hookInstallResult, erro
 		}
 		res.changed = res.changed || ch
 	}
+	if removeLegacyProtectFilesHooks(settings) {
+		res.changed = true
+		if o.uninstall {
+			res.notes = append(res.notes, "removed retired protect_files.py hook entry")
+		} else {
+			res.legacyDrift = true
+			res.notes = append(res.notes, "removed retired protect_files.py hook entry (replaced by wp hook run)")
+		}
+	}
 	ch, notes, err := installUsageIntegration(settings, o.exe, o.uninstall)
 	if err != nil {
 		return res, fmt.Errorf("%s: %w, so it was left alone", path, err)
 	}
-	res.changed, res.notes = res.changed || ch, notes
+	res.changed = res.changed || ch
+	res.notes = append(res.notes, notes...)
 	var keep bool
 	for name, body := range slashCommands {
 		ch, err := syncSlashCommand(filepath.Join(commandsDir, name), body, o.uninstall, o.dryRun)
@@ -598,7 +621,7 @@ func ourHookCommands(settings map[string]any, f func(cmd string)) {
 			entries, _ := gm["hooks"].([]any)
 			for _, h := range entries {
 				hm, _ := h.(map[string]any)
-				if cmd, ok := hm["command"].(string); ok && strings.Contains(cmd, hookMarker) {
+				if cmd, ok := hm["command"].(string); ok && isOurClaudeHookCommand(cmd) {
 					f(cmd)
 				}
 			}
@@ -766,6 +789,30 @@ func addHookOpts(settings map[string]any, event, command, marker string, o hookO
 // removeHook drops our command from hooks.<event> (and groups it leaves
 // empty). Anything it doesn't recognise is kept as it is.
 func removeHook(settings map[string]any, event, marker string) bool {
+	return removeHookFunc(settings, event, func(cmd string) bool {
+		return strings.Contains(cmd, marker)
+	})
+}
+
+func removeLegacyProtectFilesHooks(settings map[string]any) bool {
+	hooks, _ := settings["hooks"].(map[string]any)
+	if hooks == nil {
+		return false
+	}
+	events := make([]string, 0, len(hooks))
+	for ev := range hooks {
+		events = append(events, ev)
+	}
+	changed := false
+	for _, ev := range events {
+		if removeHookFunc(settings, ev, harness.IsLegacyProtectFilesCommand) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func removeHookFunc(settings map[string]any, event string, match func(string) bool) bool {
 	hooks, _ := settings["hooks"].(map[string]any)
 	groups, _ := hooks[event].([]any)
 	if groups == nil {
@@ -782,9 +829,11 @@ func removeHook(settings map[string]any, event, marker string) bool {
 		}
 		var rest []any
 		for _, h := range list {
-			if hm, ok := h.(map[string]any); ok && strings.Contains(fmt.Sprint(hm["command"]), marker) {
-				changed = true
-				continue
+			if hm, ok := h.(map[string]any); ok {
+				if cmd, ok := hm["command"].(string); ok && match(cmd) {
+					changed = true
+					continue
+				}
 			}
 			rest = append(rest, h)
 		}
