@@ -329,3 +329,75 @@ func TestUnparsableTestFileIsCompiled(t *testing.T) {
 		t.Errorf("an unparsable test file must still be compiled: %+v", sel)
 	}
 }
+
+func TestGoSelectionCommandsPreservesExplicitRunFlag(t *testing.T) {
+	sel := goSelection{
+		Whole:   []string{"./a"},
+		Heavy:   []heavyRun{{"./h1", []string{"TestX", "TestY"}}},
+		Compile: []string{"./h2"},
+	}
+	for _, tc := range []struct {
+		name  string
+		flags []string
+	}{
+		{"-run space value", []string{"-v", "-run", "TestX"}},
+		{"-run=value", []string{"-vet=off", "-run=TestX"}},
+		{"--run space value", []string{"--run", "TestX"}},
+		{"--run=value", []string{"--run=TestX"}},
+		{"-test.run=value", []string{"-test.run=TestX"}},
+		{"-run after value flag", []string{"-skip", "TestSlow", "-run", "TestX"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sel.commands(tc.flags)
+			want := [][]string{append(append([]string{"go", "test", "-count=1"}, tc.flags...), "./a", "./h1", "./h2")}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got  %v\nwant %v", got, want)
+			}
+		})
+	}
+
+	t.Run("non-run flags still narrow heavy and compile packages", func(t *testing.T) {
+		for _, flags := range [][]string{
+			{"-skip", "-run"},
+			{"-test.skip", "-run"},
+			{"-args", "-run", "TestX"},
+			{"--", "-run", "TestX"},
+			{"---run=TestX"},
+		} {
+			got := sel.commands(flags)
+			if len(got) != 3 {
+				t.Fatalf("flags %v: got %d commands (%v), want 3", flags, len(got), got)
+			}
+			if !strings.Contains(strings.Join(got[1], " "), "-run ^(TestX|TestY)$") {
+				t.Errorf("flags %v: heavy command lost -run narrowing: %v", flags, got[1])
+			}
+			if !strings.Contains(strings.Join(got[2], " "), "-run ^$") {
+				t.Errorf("flags %v: compile command lost -run ^$: %v", flags, got[2])
+			}
+		}
+	})
+
+	t.Run("args and unknown test-binary flags are placed after packages", func(t *testing.T) {
+		got := sel.commands([]string{"-v", "-args", "-run", "TestX"})
+		want := [][]string{
+			{"go", "test", "-count=1", "-v", "./a", "-args", "-run", "TestX"},
+			{"go", "test", "-count=1", "-v", "-run", "^(TestX|TestY)$", "./h1", "-args", "-run", "TestX"},
+			{"go", "test", "-count=1", "-v", "-run", "^$", "./h2", "-args", "-run", "TestX"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("-args placement:\ngot  %v\nwant %v", got, want)
+		}
+
+		got = sel.commands([]string{"-v", "-update", "-run", "TestX"})
+		want = [][]string{
+			{"go", "test", "-count=1", "-v", "./a", "./h1", "./h2", "-update", "-run", "TestX"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("unknown flag + -run placement:\ngot  %v\nwant %v", got, want)
+		}
+	})
+
+	if got := (goSelection{}).commands([]string{"-run", "TestX"}); len(got) != 0 {
+		t.Errorf("empty selection with -run: %v", got)
+	}
+}
