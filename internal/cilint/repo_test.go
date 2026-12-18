@@ -664,9 +664,6 @@ func TestRepoDockerfileGoVersion(t *testing.T) {
 // and `make ci-image` match actions/setup-go (WP-2330).
 func TestRepoCIImageBuildReadsToolchain(t *testing.T) {
 	skipWithoutForgejo(t)
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not in PATH")
-	}
 	script, err := os.ReadFile("../../.forgejo/ci-image/build.sh")
 	if err != nil {
 		t.Fatal(err)
