@@ -107,6 +107,9 @@ or person-only.`,
 		{name: "done", args: "CODE... [-m NOTE]", summary: "(people) mark a command or action done; an agent's own request is withdrawn", examples: []string{"wp request done R-12", "wp request done R-5, 6, 7"}, run: requestDecide("done")},
 		{name: "dismiss", args: "CODE... [-m NOTE]", summary: "(people) dismiss a request; the agent hears only with a -m NOTE; an agent's own is withdrawn", examples: []string{"wp request dismiss R-12"}, run: requestDecide("dismiss")},
 		{name: "snooze", args: "CODE... [--for 2h]", summary: "(people) hide an open request for a while", examples: []string{"wp request snooze R-12 --for 2h"}, run: requestSnooze},
+		{name: "promote", args: "CODE --to decision|glossary|instruction [--title T] [--term TERM] [--body TEXT] [-p PROJECT]", summary: "promote a decided request into a decision note, glossary term, or agent instruction",
+			examples: []string{"wp request promote R-12 --to decision", `wp request promote R-12 --to glossary --term "Claim"`, `wp request promote R-12 --to instruction --scope main`},
+			run:      requestPromote},
 	}
 }
 
@@ -440,13 +443,16 @@ func (c *cli) fileRequest(body map[string]any) error {
 	}
 	raw, err := c.call("POST", "/api/v1/requests", body)
 	if err != nil {
+		if handled, herr := c.handlePrecedentDeflection(err); handled {
+			return herr
+		}
 		return err
 	}
 	return c.emit(raw, func() string {
 		var r reqView
 		_ = json.Unmarshal(raw, &r)
 		if !r.New {
-			return fmt.Sprintf("Already filed as %s (%s).", r.Ref, r.State)
+			return fmt.Sprintf("Already filed as %s (%s): %s\nPass --new to file a separate request anyway.", r.Ref, r.State, r.Title)
 		}
 		return fmt.Sprintf("Filed %s: %s\nThe answer comes %s.", r.Ref, r.Title, followupPhrase(r.Followup, r.Blocking))
 	})
@@ -535,6 +541,8 @@ func requestAsk(c *cli, args []string) error {
 	details := fs.String("d", "", "why you ask (`MARKDOWN`)")
 	title := fs.String("title", "", "a shorter `TITLE` than the question")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")
+	forceNew := fs.Bool("new", false, "file a new request even if precedent or a similar open request matches")
+	force := fs.Bool("force", false, "alias for --new")
 	fu := addFollowupFlags(fs)
 	alias(fs, "details", "d")
 	alias(fs, "c", "choice")
@@ -567,6 +575,9 @@ func requestAsk(c *cli, args []string) error {
 	}
 	if err := fu.apply(body); err != nil {
 		return err
+	}
+	if *forceNew || *force {
+		body["force"] = true
 	}
 	return c.fileRequest(body)
 }
