@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -325,10 +326,84 @@ func (r collectorReading) reposText(now time.Time) string {
 	return strings.Join(parts, ", ")
 }
 
+// reachableEscapeRepos returns the lower-cased owner/name repos that at least
+// one recently active runner holds an allowed non-worktree checkout for.
+// hasInventory is false when no active runner has recorded repo checkouts yet
+// (e.g. a fresh install or test env), in which case callers fall back to
+// treating every waiting repo as potentially reachable.
+func (s *Service) reachableEscapeRepos(ctx context.Context, now time.Time) (repos map[string]bool, hasInventory bool, err error) {
+	cutoff := now.Add(-archiveWaitingWindow).UnixMilli()
+	rrows, err := s.db.R.QueryContext(ctx, `SELECT lower(name), allowed_dirs FROM runners WHERE online = 1 OR coalesce(last_seen_at, 0) >= ?`, cutoff)
+	if err != nil {
+		return nil, false, err
+	}
+	allowedByMachine := map[string][][]string{}
+	for rrows.Next() {
+		var name, dirsJSON string
+		if err := rrows.Scan(&name, &dirsJSON); err != nil {
+			_ = rrows.Close()
+			return nil, false, err
+		}
+		var dirs []string
+		if json.Unmarshal([]byte(dirsJSON), &dirs) != nil || len(dirs) == 0 {
+			continue
+		}
+		allowedByMachine[name] = append(allowedByMachine[name], dirs)
+	}
+	if err := errors.Join(rrows.Err(), rrows.Close()); err != nil {
+		return nil, false, err
+	}
+	if len(allowedByMachine) == 0 {
+		return nil, false, nil
+	}
+	srows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT lower(machine), lower(repo), cwd
+		FROM agent_sessions WHERE worktree = 0 AND cwd != '' AND repo != ''`)
+	if err != nil {
+		return nil, false, err
+	}
+	repos = map[string]bool{}
+	for srows.Next() {
+		var machine, repo, cwd string
+		if err := srows.Scan(&machine, &repo, &cwd); err != nil {
+			_ = srows.Close()
+			return nil, false, err
+		}
+		dirSets := allowedByMachine[machine]
+		if len(dirSets) == 0 {
+			continue
+		}
+		dir, ok := cleanDir(cwd)
+		if !ok {
+			continue
+		}
+		for _, dirs := range dirSets {
+			if dirAllowed(dir, dirs) {
+				repos[repo] = true
+				break
+			}
+		}
+	}
+	if err := errors.Join(srows.Err(), srows.Close()); err != nil {
+		return nil, false, err
+	}
+	return repos, len(repos) > 0, nil
+}
+
 // stalledRepos reads c's per-repo waiting and output: the repos with
 // something waiting past the cutoff and no output since, longest waiting first.
+// For escape traces and fix proofs, repos that no active runner holds a local
+// checkout of (once runner checkout inventory exists) are unmounted rather than
+// stalled, so they do not permanently stall the whole collector (WP-2516).
 func (s *Service) stalledRepos(ctx context.Context, c collector, now time.Time) ([]repoWait, error) {
 	cutoff := now.Add(-collectorStallAfter).UnixMilli()
+	var reachable map[string]bool
+	var hasInventory bool
+	if c.name == "escape traces" || c.name == "fix proofs" {
+		var err error
+		if reachable, hasInventory, err = s.reachableEscapeRepos(ctx, now); err != nil {
+			return nil, fmt.Errorf("reachable repos: %w", err)
+		}
+	}
 	fresh := map[string]bool{}
 	out, err := s.db.R.QueryContext(ctx, c.repoOutput, cutoff)
 	if err != nil {
@@ -360,6 +435,9 @@ func (s *Service) stalledRepos(ctx context.Context, c collector, now time.Time) 
 		}
 		w.oldest = oldest.Int64
 		if w.oldest > 0 && w.oldest < cutoff && !fresh[w.key] {
+			if hasInventory && !reachable[w.key] {
+				continue
+			}
 			stalled = append(stalled, w)
 		}
 	}

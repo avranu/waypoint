@@ -310,6 +310,22 @@ func evalHookGuard(c *cli, in hookEventInput) (harness.Reply, func()) {
 			c.countNudge(kind, hookCountWait(hookGuardTimeout))
 		}
 	}
+	if protRep, ok := evalProtectedPreTool(in); ok {
+		if protRep.Decision == "deny" {
+			return protRep, nil
+		}
+		// Warn mode: still run unattended guardCheck below so hard guard
+		// refusals aren't masked, and combine any advisory context.
+		if mode != "off" && c.guardActive(in.SessionID) {
+			if h := c.guardCheck(in); h != nil {
+				post := func() { c.logGuard(in, mode, h, hookCountWait(hookGuardTimeout)) }
+				c.claimWait(in)
+				return harness.Reply{Event: harness.EventPreToolUse, Context: joinParts(protRep.Context, h.message())}, post
+			}
+		}
+		c.claimWait(in)
+		return protRep, nil
+	}
 	if mode == "off" || !c.guardActive(in.SessionID) {
 		c.claimWait(in)
 		return harness.Reply{}, nil

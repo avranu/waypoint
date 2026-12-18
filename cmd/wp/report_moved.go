@@ -87,8 +87,7 @@ func notBuilt(name, instead string) *command {
 }
 
 var (
-	reportTasksCmd    = notBuilt("tasks", "wp ls, wp report activity")
-	reportRequestsCmd = notBuilt("requests", "wp request ls --open")
+	reportTasksCmd = notBuilt("tasks", "wp ls, wp report activity")
 )
 
 // takeSubs removes the named subcommands from cmd and returns them.

@@ -621,3 +621,92 @@ func lintMemoryProblems(src []byte) []string {
 	}
 	return out
 }
+
+func effectiveGoVersion(goMod []byte) string {
+	if m := regexp.MustCompile(`(?m)^toolchain go([0-9][0-9.]*)\s*$`).FindSubmatch(goMod); m != nil {
+		return string(m[1])
+	}
+	if m := regexp.MustCompile(`(?m)^go ([0-9][0-9.]*)\s*$`).FindSubmatch(goMod); m != nil {
+		return string(m[1])
+	}
+	return ""
+}
+
+// TestRepoDockerfileGoVersion guards deploy/Dockerfile against silently building
+// production images with a cached older Go patch release: docker-library/golang
+// sets GOTOOLCHAIN=local, so a floating minor tag (golang:1.27-alpine) ignores a
+// go.mod toolchain bump when the deploy host already has that tag cached (WP-2330).
+func TestRepoDockerfileGoVersion(t *testing.T) {
+	goMod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := effectiveGoVersion(goMod)
+	if want == "" {
+		t.Fatal("go.mod has no go or toolchain version")
+	}
+	df, err := os.ReadFile("../../deploy/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^FROM\s+golang:(\S+)`).FindSubmatch(df)
+	if m == nil {
+		t.Fatal("deploy/Dockerfile has no FROM golang:... line")
+	}
+	wantTag := want + "-alpine"
+	if got := string(m[1]); got != wantTag {
+		t.Errorf("deploy/Dockerfile uses golang:%s, want golang:%s (matches go.mod effective Go %s)", got, wantTag, want)
+	}
+}
+
+// TestRepoCIImageBuildReadsToolchain ensures .forgejo/ci-image/build.sh reads
+// go.mod's toolchain directive ahead of the go directive so stale-image checks
+// and `make ci-image` match actions/setup-go (WP-2330).
+func TestRepoCIImageBuildReadsToolchain(t *testing.T) {
+	skipWithoutForgejo(t)
+	script, err := os.ReadFile("../../.forgejo/ci-image/build.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?ms)^go_version\(\)\s*\{.*?^\}`).Find(script)
+	if m == nil {
+		t.Fatal(".forgejo/ci-image/build.sh has no go_version() function")
+	}
+	runGoVersion := func(dir string) string {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", string(m)+"\ngo_version\n")
+		cmd.Dir = dir
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go_version() in %s: %v", dir, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	goMod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := runGoVersion("../.."), effectiveGoVersion(goMod); got != want {
+		t.Errorf("repo go_version() = %q, want %q", got, want)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		goMod string
+		want  string
+	}{
+		{name: "toolchain overrides go", goMod: "module x\n\ngo 1.27.4\n\ntoolchain go1.27.5\n", want: "1.27.5"},
+		{name: "go only", goMod: "module x\n\ngo 1.27.5\n", want: "1.27.5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(tc.goMod), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := runGoVersion(dir); got != tc.want {
+				t.Errorf("go_version() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
