@@ -44,9 +44,8 @@ func (be *bsEnv) heldCITasks() map[string]int {
 func TestHeldSharedCIFixIsSplitOutAndThePRRests(t *testing.T) {
 	be, pr, job := protHeldEnv(t)
 	raw, _ := json.Marshal(map[string]any{"decision": heldSplitCI, "weakens": false, "in_scope": false, "claims_verified": true,
-		"policy_category": "",
-		"reason":          "The shard runs out of memory on every pull request; this one's change doesn't cause it.",
-		"ci_task_title":   "gotest shards run out of memory", "ci_task_summary": "Lower the shard's parallelism."})
+		"reason":        "The shard runs out of memory on every pull request; this one's change doesn't cause it.",
+		"ci_task_title": "gotest shards run out of memory", "ci_task_summary": "Lower the shard's parallelism."})
 	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = string(raw)
 	be.finishHeldPatch(job, heldSharedScript, heldScriptPatch("go test -p 2 ./..."))
 	h := be.heldOf()

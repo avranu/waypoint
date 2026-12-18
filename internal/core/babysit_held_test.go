@@ -610,17 +610,35 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
-		cat     string
+		answer  string
 		wantWhy string
 	}{
-		{name: "uncategorized escalate_policy rejected back to round", cat: "", wantWhy: "without a policy category"},
-		{name: "technical escalate_policy rejected back to round", cat: "technical_verification", wantWhy: "non-policy category"},
+		{
+			name:    "uncategorized escalate_policy rejected back to round",
+			answer:  heldSaysPolicy(heldEscalate, false, true, true, "", "Please confirm whether the test shard flag is safe."),
+			wantWhy: "without a policy category",
+		},
+		{
+			name:    "technical escalate_policy rejected back to round",
+			answer:  heldSaysPolicy(heldEscalate, false, true, true, "technical_verification", "Please confirm whether the test shard flag is safe."),
+			wantWhy: "non-policy category",
+		},
+		{
+			// Audit #4935.1: plain-JSON-mode models may omit policy_category altogether;
+			// checkAnswer must not discard the verdict as heldUnchecked before settle().
+			name:    "omitted policy_category escalate_policy rejected back to round",
+			answer:  `{"decision":"escalate_policy","weakens":false,"in_scope":true,"claims_verified":true,"reason":"Please confirm whether the test shard flag is safe.","ci_task_title":"","ci_task_summary":""}`,
+			wantWhy: "without a policy category",
+		},
+		{
+			name:    "null policy_category escalate_policy rejected back to round",
+			answer:  `{"decision":"escalate_policy","weakens":false,"in_scope":true,"claims_verified":true,"policy_category":null,"reason":"Please confirm whether the test shard flag is safe.","ci_task_title":"","ci_task_summary":""}`,
+			wantWhy: "without a policy category",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			be, pr, job := protHeldEnv(t)
-			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSaysPolicy(
-				heldEscalate, false, true, true, tc.cat, "Please confirm whether the test shard flag is safe.",
-			)
+			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = tc.answer
 			be.finishHeld(job, protHeldCI, false)
 			h := be.heldOf()
 			if h == nil || h.State != heldDeclined {
@@ -637,6 +655,31 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 			prompt := babysitPrompt(pr, b, next, &PRTodo{}, nil)
 			if !strings.Contains(prompt, "were not pushed, and why") || !strings.Contains(prompt, h.Why) {
 				t.Errorf("next round prompt missing rejection feedback:\n%s", prompt)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		answer string
+	}{
+		{
+			// Audit #4935.1: non-escalate verdicts omitting policy_category still apply cleanly.
+			name:   "allow omitting policy_category lands",
+			answer: `{"decision":"allow","weakens":false,"in_scope":true,"claims_verified":true,"reason":"Verified safe and in scope.","ci_task_title":"","ci_task_summary":""}`,
+		},
+		{
+			name:   "allow with null policy_category lands",
+			answer: `{"decision":"allow","weakens":false,"in_scope":true,"claims_verified":true,"policy_category":null,"reason":"Verified safe and in scope.","ci_task_title":"","ci_task_summary":""}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be, _, job := protHeldEnv(t)
+			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = tc.answer
+			be.finishHeld(job, protHeldCI, false)
+			h := be.heldOf()
+			if h == nil || h.State != heldApplying || len(be.heldJobs()) != 1 || be.heldRequests() != 0 {
+				t.Fatalf("held=%+v jobs=%v requests=%d, want applying with 1 job and 0 requests", h, be.heldJobs(), be.heldRequests())
 			}
 		})
 	}
