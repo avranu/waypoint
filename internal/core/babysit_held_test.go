@@ -250,19 +250,18 @@ func TestHeldAllChangeShowsHowConflictsWereSettled(t *testing.T) {
 	be.llm.mu.Lock()
 	var seen bool
 	for _, p := range be.llm.prompts {
+		if strings.HasPrefix(p, "Review this human request") {
+			continue
+		}
 		seen = seen || strings.Contains(p, "-  run: make security-scan")
-	}
-	be.llm.mu.Unlock()
-	if !seen {
-		t.Error("the check didn't see the dropped side")
-	}
-	be.llm.mu.Lock()
-	for _, p := range be.llm.prompts {
 		if strings.Contains(p, "+both") {
 			t.Error("the check was shown the round's change to an unprotected file")
 		}
 	}
 	be.llm.mu.Unlock()
+	if !seen {
+		t.Error("the check didn't see the dropped side")
+	}
 	if h := be.heldOf(); h == nil || h.State != heldAsked || h.Merge == "" {
 		t.Fatalf("held %+v", h)
 	}

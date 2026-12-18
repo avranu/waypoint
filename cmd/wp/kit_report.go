@@ -255,6 +255,11 @@ func harnessHooksCheck(a harness.Adapter, home string) machineCheck {
 	switch {
 	case err != nil:
 		ch.State, ch.Note = "fail", "couldn't read "+path+": "+err.Error()
+	case res.LegacyDrift:
+		ch.State, ch.Note = "warn", "drifted legacy protect_files.py hook: run wp hook "+a.Name()
+		if a.Caps().RequiresHookTrust {
+			ch.Note += ", then approve in /hooks"
+		}
 	case res.Disabled:
 		ch.State, ch.Note = "warn", "installed but disabled: run wp hook "+a.Name()
 	case !res.Changed:
@@ -292,6 +297,8 @@ func hooksCheck() machineCheck {
 	switch {
 	case err != nil:
 		ch.State, ch.Note = "fail", "couldn't read "+path+": "+err.Error()
+	case res.legacyDrift:
+		ch.State, ch.Note = "warn", "drifted legacy protect_files.py hook: run wp hook claude"
 	case !res.changed:
 		ch.State = "ok"
 	case res.present:
