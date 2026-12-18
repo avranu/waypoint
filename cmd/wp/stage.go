@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
 var stageCmd = &command{
@@ -206,7 +207,7 @@ func defaultStageGitPush(dir, branch string) error {
 	}
 	out, err := exec.Command("git", "-C", dir, "push", "--set-upstream", "origin", branch).CombinedOutput() // #nosec G204 -- fixed git subcommand
 	if err != nil {
-		return fmt.Errorf("git push origin %s failed: %s (%w)", branch, strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("git push origin %s failed: %s (push the branch yourself or re-run with --no-push if already pushed: %w)", branch, strings.TrimSpace(string(out)), err)
 	}
 	return nil
 }
@@ -236,7 +237,7 @@ func cmdStageStatus(c *cli, args []string) error {
 	}
 	return c.emit(raw, func() string {
 		if len(resp.Stages) == 0 {
-			return fmt.Sprintf("%s: no structured workflow stages active.", key)
+			return fmt.Sprintf("%s: no structured workflow stages active (ship directly with `wp ship %s` or start one with `wp stage start %s`).", key, key, key)
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "%s structured stages (%d):\n", key, len(resp.Stages))
@@ -255,6 +256,9 @@ func cmdStageStatus(c *cli, args []string) error {
 			if st.LastSummary != "" {
 				fmt.Fprintf(&b, "     %s\n", st.LastSummary)
 			}
+		}
+		if guide := stages.StatusGuidance(resp.Stages, key); guide != "" {
+			fmt.Fprintf(&b, "%s\n", guide)
 		}
 		return b.String()
 	})

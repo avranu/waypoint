@@ -159,6 +159,7 @@ type BabysitRound struct {
 	// Ran is the model its job ran on when Waypoint raised it from Model, and
 	// EscalatedReason why (WP-2405); the ladder goes by Model.
 	Ran             string `json:"ran,omitempty"`
+	Fallback        bool   `json:"fallback,omitempty"` // non-assessor round that targeted Antigravity fallback (WP-2514)
 	EscalatedReason string `json:"escalated_reason,omitempty"`
 	Answer          string `json:"answer,omitempty"`   // how its agent ended, shortened
 	Diff            string `json:"diff,omitempty"`     // what it pushed, as the runner reported it (capped)
@@ -1014,9 +1015,27 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	}
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
-			// A round that counts ends its own CLI's limits in a row; it says
-			// nothing about another CLI's.
-			delete(b.limits, s.roundJobCLI(ctx, b.Rounds[i]))
+			// A round that counts ends its own CLI/pool's limits in a row; it
+			// says nothing about another CLI or independent Antigravity pool.
+			doneCLI := s.roundJobCLI(ctx, b.Rounds[i])
+			doneModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
+			if doneCLI == assessorCLI {
+				pool := quotaPoolForCLI(doneCLI, doneModel)
+				if pool == QuotaPoolAntigravity3P {
+					delete(b.limits, QuotaPoolAntigravity3P)
+				} else {
+					delete(b.limits, assessorCLI)
+					delete(b.limits, QuotaPoolAntigravityGemini)
+				}
+				if job.State == "done" {
+					s.auditSpent.clear(b.ownerID, assessorCLI, cmp(doneModel, assessorModel))
+				}
+			} else {
+				delete(b.limits, doneCLI)
+				if job.State == "done" && doneCLI == claudeCLI {
+					s.auditSpent.clearCLI(b.ownerID, claudeCLI)
+				}
+			}
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
 			if e, ok := escalationOf(job.Input); ok {
 				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
@@ -1688,6 +1707,20 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 						return
 					}
 				}
+				var qin struct {
+					CLI string `json:"cli"`
+				}
+				_ = json.Unmarshal(job.Input, &qin)
+				if qin.CLI == "" {
+					if idx := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == b.JobID }); idx >= 0 {
+						qin.CLI = roundRanCLI(b.Rounds[idx])
+					}
+				}
+				if qin.CLI == claudeCLI && s.claudeQuotaExhausted(ctx, b) {
+					if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: Claude quota is exhausted.", babysitRoundsWithdrawn) {
+						goto afterQueuedJob
+					}
+				}
 			}
 			s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, b.Round, b.JobID))
 			return
@@ -1698,6 +1731,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		}
 		b.JobID = 0
 	}
+afterQueuedJob:
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {
 		s.parkBabysit(ctx, b, pr, closingWhy(r), r.Question, r.Checks, r.Conflict, r.Comments, r.Findings)
 		return
@@ -2309,7 +2343,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 				if ok {
 					recoveringSession = true
 					recoveredFromRound = last.N
-					recoveredAssessor = roundNeededCLI(last) == assessorCLI
+					recoveredAssessor = roundNeededCLI(last) == assessorCLI && !last.Fallback && last.Ran == ""
 				} else {
 					s.setState(ctx, b, pr, BabysitNeedsPerson, s.strandedSessionWait(ctx, b, pr, last))
 					return
@@ -2389,7 +2423,8 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	// wait and the dispatch gate read b.ownerID (WP-2152).
 	plannedCLI := roundCLI(plan.rung)
 	s.maybeRecoverBabysitOwner(ctx, b, pr, plannedCLI)
-	wait := s.roundRunnerWait(ctx, b, pr, plannedCLI)
+	effectiveCLI, effectiveModel, fbWait, _ := s.resolveRoundFallback(ctx, b, pr, plan.rung)
+	wait := cmp(fbWait, s.roundRunnerWaitFor(ctx, b, pr, effectiveCLI, effectiveModel))
 	var jobID int64
 	var why string
 	var recoverable bool
@@ -2442,6 +2477,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		round.To, round.Job = "runner", jobID
 	} else {
 		round.To, round.Why, round.Recoverable, round.CLI = "session", why, recoverable, needCLI
+		if (needCLI == assessorCLI || needCLI == "opencode") && plan.rung != rungAssessor {
+			round.Fallback = true
+		}
 		if round.Ledger == nil {
 			if packet, err := s.workPacket(ctx, SystemActor(), pr, false); err == nil {
 				s.classifyLiveRound(ctx, b, pr, packet, &round)
@@ -2838,14 +2876,18 @@ const babysitRunnerGrace = 30 * time.Minute
 // over at once: that won't change by itself, and neither will a pull request
 // the dispatch gate refuses.
 func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest, cli string) string {
+	return s.roundRunnerWaitFor(ctx, b, pr, cli, "")
+}
+
+func (s *Service) roundRunnerWaitFor(ctx context.Context, b *Babysit, pr *PullRequest, cli, model string) string {
 	if wait := s.faultWait(ctx, b); wait != "" {
 		return wait
 	}
+	primaryLimit := s.limitWaitFor(ctx, b, cli, model)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
-	primaryReady := err == nil && slices.ContainsFunc(runners, cliReady(cli))
-	primaryLimit := s.limitWait(ctx, b, cli)
+	primaryReady := err == nil && slices.ContainsFunc(runners, runnerReadyForCLI(cli))
 	primaryExhausted := cli == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)
-	hasOpenLLMsOnline := err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady)
+	hasOpenLLMsOnline := cli != "opencode" && err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady)
 	var opencodeLimit string
 	if hasOpenLLMsOnline {
 		opencodeLimit = s.limitWait(ctx, b, "opencode")
@@ -2860,10 +2902,10 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 	if openLLMsReadyNow {
 		return ""
 	}
-	// If either the primary CLI or the opencode fallback has an active limit
-	// wait while the primary cannot run, wait for the soonest limit to lift
-	// rather than falling through to runner-grace handover or spending
-	// exhausted/guard-held Claude quota (WP-2538).
+	// If either the primary CLI or the online opencode fallback has an active
+	// limit wait while the primary cannot run, wait for the soonest limit to
+	// lift rather than falling through to runner-grace handover or spending
+	// exhausted/guard-held Claude quota (WP-2514, WP-2538).
 	if primaryLimit != "" || opencodeLimit != "" {
 		switch {
 		case primaryLimit == "":
@@ -2888,8 +2930,8 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 		return ""
 	}
 	if err == nil {
-		hasPrimary := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, cli) })
-		hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
+		hasPrimary := slices.ContainsFunc(runners, runnerHasForCLI(cli))
+		hasOpenLLMs := cli != "opencode" && slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
 		if !hasPrimary && !hasOpenLLMs {
 			return ""
 		}
@@ -2950,15 +2992,14 @@ type dispatched struct {
 // babysit's model like the first round (WP-2394).
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
-	cli := roundCLI(plan.rung)
-	runners, runnerErr := s.ownerRunners(ctx, b.ownerID)
-	hasOpenLLMsOnline := runnerErr == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady)
-	opencodeLimit := s.limitWait(ctx, b, "opencode")
-	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
-	// A hold already noted on this head goes first when no OpenLLMs fallback
-	// runner can take the round, so a sweep every minute doesn't read the forge
-	// for the gate (WP-2460, WP-2538).
-	if cli == claudeCLI && restsOnQuota(b, pr) && !openLLMsReadyNow {
+	fb := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
+	cli, fallbackModel, fbWait, fellBack := fb.cli, fb.model, fb.fallbackWait, fb.fellBack
+	if fbWait != "" {
+		return dispatched{why: fbWait, wait: fbWait, cli: cli}
+	}
+	// A hold already noted on this head goes first when still targeting Claude,
+	// so a sweep every minute doesn't read the forge for the gate (WP-2460).
+	if cli == claudeCLI && restsOnQuota(b, pr) {
 		if hold := s.babysitHeld(ctx, b, pr); hold != nil {
 			return dispatched{quotaHold: hold}
 		}
@@ -2968,51 +3009,35 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
 		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli}
 	}
-	// Before the runner check: a held round falls back to an online
-	// opencode+OpenLLMs runner when available (WP-2538), else waits for the
-	// quota rather than a Claude runner and isn't handed over for want of one
-	// (WP-2460). A round the ledger raises to Antigravity was raised already
-	// (raiseWhileHeld).
-	var claudeHold *claudeQuotaHold
+	// Before the runner check: a held Claude round with no fallback waits for
+	// the quota rather than a Claude runner and isn't handed over for want of
+	// one (WP-2460). A round the ledger raises to Antigravity was raised
+	// already (raiseWhileHeld).
 	if cli == claudeCLI {
 		if hold := s.babysitHeld(ctx, b, pr); hold != nil {
-			if !openLLMsReadyNow {
-				return dispatched{quotaHold: hold}
-			}
-			claudeHold = hold
+			return dispatched{quotaHold: hold}
 		}
 	}
-	if runnerErr != nil {
-		return dispatched{why: runnerErr.Error(), cli: cli}
-	}
-	shouldUseOpenLLMs := func(forCLI string) bool {
-		if !openLLMsReadyNow {
-			return false
+	var runners []*Runner
+	var err error
+	switch {
+	case fb.runnersErr != nil:
+		return dispatched{why: fb.runnersErr.Error(), cli: cli}
+	case fb.hasRunners:
+		runners = fb.runners
+	default:
+		runners, err = s.ownerRunners(ctx, b.ownerID)
+		if err != nil {
+			return dispatched{why: err.Error(), cli: cli}
 		}
-		if !slices.ContainsFunc(runners, cliReady(forCLI)) || s.limitWait(ctx, b, forCLI) != "" {
-			return true
-		}
-		return forCLI == claudeCLI && (claudeHold != nil || s.claudeQuotaUnavailable(ctx, b.ownerID))
 	}
-	// If primary is quota-exhausted/guard-held and the OpenLLMs fallback runner
-	// is currently in its own limit backoff, wait on opencode instead of
-	// falling back onto the exhausted/guard-held Claude account (WP-2538).
-	if cli == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID) && hasOpenLLMsOnline && opencodeLimit != "" {
-		return dispatched{why: opencodeLimit, wait: opencodeLimit, cli: "opencode"}
-	}
-	// noRunner is why no runner of the owner can take a round on cli, or "".
+	// noRunner is why no runner of the owner can take a round on forCLI, or "".
 	noRunner := func(forCLI string) string {
-		if slices.ContainsFunc(runners, cliReady(forCLI)) || openLLMsReadyNow {
+		if slices.ContainsFunc(runners, runnerReadyForCLI(forCLI)) {
 			return ""
 		}
-		diagCLI := forCLI
-		hasPrimary := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, forCLI) })
-		hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
-		if !hasPrimary && hasOpenLLMs {
-			diagCLI = "opencode"
-		}
-		why := runnerUnavailableWhy(diagCLI, cmp(b.Owner.DisplayName, "its owner"), runners)
-		if hasPrimary || hasOpenLLMs {
+		why := runnerUnavailableWhy(forCLI, cmp(b.Owner.DisplayName, "its owner"), runners)
+		if slices.ContainsFunc(runners, runnerHasForCLI(forCLI)) {
 			why += fmt.Sprintf(" (waited %d minutes for one)", int(babysitRunnerGrace.Minutes()))
 		}
 		return why
@@ -3021,7 +3046,6 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: why, recoverable: true, cli: cli}
 	}
 	var packet *PRTodo
-	var err error
 	if plan.rung == rungAssessor {
 		packet, err = s.assessorPacket(ctx, pr)
 	} else {
@@ -3033,38 +3057,61 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	s.classifyLiveRound(ctx, b, pr, packet, round)
 	planned := plan.rung
 	if *plan = raiseForLedger(b, *plan, round); plan.rung == rungAssessor {
-		cli = assessorCLI
 		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
 			*plan = roundPlan{rung: rungPark, why: why}
 		} else if planned != rungAssessor {
 			// The ledger raised it after the caller's wait and the check above
-			// were made for Claude Code: Antigravity has its own limit and
-			// its own runners.
-			if wait := s.roundRunnerWait(ctx, b, pr, assessorCLI); wait != "" {
-				// The next sweeps wait on Antigravity without reading the
-				// ledger again (raiseWhileHeld).
+			// were made for Claude Code: Antigravity (or OpenLLMs fallback) has
+			// its own limit and its own runners.
+			fb2 := s.resolveRoundFallbackInfo(ctx, b, pr, rungAssessor)
+			cli, fallbackModel, fbWait, fellBack = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fellBack
+			if fb2.hasRunners {
+				runners = fb2.runners
+			}
+			wait := cmp(fbWait, s.roundRunnerWaitFor(ctx, b, pr, cli, fallbackModel))
+			if wait != "" {
+				// The next sweeps wait without reading the ledger again (raiseWhileHeld).
 				raised := *plan
 				s.heldLooked.Store(pr.ID, heldLook{work: heldWork(b, pr, round, planned), at: s.now(), raised: &raised})
-				return dispatched{why: wait, wait: wait, cli: assessorCLI}
+				return dispatched{why: wait, wait: wait, cli: cli}
 			}
-			if why := noRunner(assessorCLI); why != "" {
-				return dispatched{why: why, recoverable: true, cli: assessorCLI}
+			if fb2.runnersErr != nil {
+				return dispatched{why: fb2.runnersErr.Error(), cli: cli}
+			}
+			if why := noRunner(cli); why != "" {
+				return dispatched{why: why, recoverable: true, cli: cli}
 			}
 		}
 	}
 	if plan.rung == rungPark {
 		return dispatched{park: plan.why}
 	}
+	if plan.rung != planned && plan.rung != rungAssessor {
+		fb2 := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
+		cli, fallbackModel, fbWait, fellBack = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fellBack
+		if fbWait != "" {
+			return dispatched{why: fbWait, wait: fbWait, cli: cli}
+		}
+		if fb2.runnersErr != nil {
+			return dispatched{why: fb2.runnersErr.Error(), cli: cli}
+		}
+		if fb2.hasRunners {
+			runners = fb2.runners
+		}
+		if why := noRunner(cli); why != "" {
+			return dispatched{why: why, recoverable: true, cli: cli}
+		}
+	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
 		return dispatched{why: err.Error(), cli: cli}
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
-	model, effort, timeout := b.Model, babysitEffort, babysitJobTimeout
-	if planningModel(model) {
-		model = babysitModel
+	baseModel := b.Model
+	if planningModel(baseModel) {
+		baseModel = babysitModel
 	}
-	round.Effort = effort
+	model, effort, timeout := baseModel, babysitEffort, babysitJobTimeout
 	if isDependencyUpdateBranch(pr.HeadRef) && !pr.Outside {
 		s.loadPRFiles(ctx, pr)
 	}
@@ -3073,31 +3120,35 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	var prompt string
 	switch plan.rung {
 	case rungAssessor:
-		cli, model, effort, timeout = assessorCLI, assessorModel, assessorEffort, assessorJobTimeout
-		round.Model, round.Assessor, round.Effort = assessorModel, true, assessorEffort
+		model, effort, timeout = assessorModel, assessorEffort, assessorJobTimeout
 		prompt = s.assessorPrompt(ctx, b, pr, round, packet, plan.why)
 		commit = fmt.Sprintf("Assess and fix what the babysitting rounds left (round %d)", n)
 	case rungStrong:
-		round.Strong, round.Model = true, model
 		prompt = babysitPrompt(pr, b, round, packet, plan.prev)
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
+	complexWhy := complexRound(plan.rung, b.Model)
 	var gatewayWeakest, gatewayPaid string
-	if shouldUseOpenLLMs(cli) {
-		cli = "opencode"
+	isOpenLLMsFallback := fellBack && cli == "opencode"
+	isAntigravityFallback := fellBack && cli == assessorCLI && plan.rung != rungAssessor
+	switch {
+	case isOpenLLMsFallback:
 		model = opencode.OpenLLMsCode
 		effort = ""
+		complexWhy = ""
 		gatewayPaid = "fallback"
 		if plan.rung == rungStrong || plan.rung == rungAssessor {
 			gatewayWeakest = babysitStrongBar
 		} else {
 			gatewayWeakest = babysitFloorBar
 		}
-		round.Model = model
-		round.Effort = ""
+	case isAntigravityFallback:
+		model, effort = fallbackModel, assessorEffort
+		complexWhy = ""
+	case plan.rung == rungAssessor:
+		cli = assessorCLI
 	}
-	round.CLI = cli
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true,
 		GatewayWeakest: gatewayWeakest, GatewayPaid: gatewayPaid}
@@ -3110,12 +3161,33 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: "its project couldn't be read", cli: cli}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
-		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexRound(plan.rung, b.Model)})
+		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexWhy})
 	if err != nil {
 		if errors.Is(err, ErrNoRunner) {
 			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true, cli: cli}
 		}
 		return dispatched{why: err.Error(), cli: cli}
+	}
+	// Mutate round metadata only after EnqueueRunnerJob succeeds so a failed
+	// enqueue never hands a session round tagged with a model that never ran.
+	round.CLI, round.Effort = cli, effort
+	switch plan.rung {
+	case rungAssessor:
+		round.Model, round.Assessor = assessorModel, true
+	case rungStrong:
+		round.Strong, round.Model = true, baseModel
+	}
+	switch {
+	case isOpenLLMsFallback:
+		round.Model = opencode.OpenLLMsCode
+		round.Effort = ""
+		if plan.rung != rungAssessor {
+			round.Fallback = true
+		}
+		s.log.InfoContext(ctx, "babysit round fell back to OpenLLMs capability bar", "repo", pr.Repo, "number", pr.Number, "round", round.N, "bar", gatewayWeakest)
+	case isAntigravityFallback:
+		round.Ran, round.Fallback = fallbackModel, true
+		s.log.InfoContext(ctx, "babysit round fell back to Antigravity: Claude quota exhausted", "repo", pr.Repo, "number", pr.Number, "round", round.N, "model", fallbackModel)
 	}
 	return dispatched{job: job.ID}
 }

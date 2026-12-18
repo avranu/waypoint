@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // runnerWaitPrefix starts the wait message while a babysit waits for an
@@ -61,6 +64,280 @@ func roundCLI(r rung) string {
 	return claudeCLI
 }
 
+// claudeQuotaExhausted reports whether b's owner's Claude Code quota is known
+// exhausted right now (recorded Claude usage limit on b, in-memory auditSpent
+// from a recent babysit/audit/session plan limit, or >=99% quota sample whose
+// reset hasn't passed). Temporary WP-2460 burst/pace holds (babysitHeld below
+// 99%) are left to WP-2460's resting flow rather than triggering Antigravity
+// fallback (WP-2514).
+func (s *Service) claudeQuotaExhausted(ctx context.Context, b *Babysit) bool {
+	return s.claudeQuotaExhaustedAt(ctx, b, s.now())
+}
+
+func (s *Service) claudeQuotaExhaustedAt(ctx context.Context, b *Babysit, now time.Time) bool {
+	if s.limitWaitAt(ctx, b, claudeCLI, now) != "" {
+		return true
+	}
+	return s.auditModelSpent(ctx, b.ownerID, AgentModel{CLI: claudeCLI}, now)
+}
+
+type roundFallback struct {
+	cli          string
+	model        string
+	fallbackWait string
+	fellBack     bool
+	runners      []*Runner
+	hasRunners   bool
+	runnersErr   error
+}
+
+// resolveRoundFallback returns the effective CLI, fallback model, and optional
+// wait message for a planned round when Claude Code quota is exhausted or the
+// owner only has Antigravity runners (WP-2514). When falling back to
+// Antigravity:
+//   - rungBase prefers Antigravity Claude Sonnet 5.5 (antigravity:3p) and falls
+//     through to Antigravity Gemini 4 Neon (antigravity:gemini) if 3P is full
+//     or usage-limited.
+//   - rungStrong prefers Antigravity Gemini 4 Neon and falls through to
+//     Antigravity Claude Sonnet 5.5 if Gemini is full or usage-limited.
+//
+// If Claude quota is exhausted and no Antigravity runner is ready:
+//   - when the owner has a Claude runner and WP-2460 babysitHeld is active,
+//     returns plannedCLI with fallbackWait="" so dispatchRound enters
+//     BabysitResting with the quota hold;
+//   - when the owner has a Claude runner without a WP-2460 hold, returns a
+//     Claude quota/limit wait so a doomed Claude job is never enqueued;
+//   - when the owner has only an Antigravity runner (currently offline),
+//     returns assessorCLI with fallbackWait="" so runner-grace waits on
+//     Antigravity instead of handing over for Claude.
+//
+// If an Antigravity runner IS ready but every eligible Antigravity pool is
+// limited or full, fallbackWait holds cleanly until the earliest lift across
+// eligible CLIs (never falling through to Claude). If reading the owner's
+// runners fails, the round waits to retry (or holds on Claude quota when
+// exhausted) instead of assuming no Antigravity runner exists.
+func (s *Service) resolveRoundFallback(ctx context.Context, b *Babysit, pr *PullRequest, r rung) (cli, model, fallbackWait string, fellBack bool) {
+	res := s.resolveRoundFallbackInfo(ctx, b, pr, r)
+	return res.cli, res.model, res.fallbackWait, res.fellBack
+}
+
+// resolveRoundFallbackInfo decides the effective CLI, fallback model, and
+// optional wait message for a planned round (WP-2514, WP-2538):
+//  1. When the primary CLI is ready, not limited, and (for Claude) not
+//     quota-exhausted:
+//     - If Claude is held by a WP-2460 pace/burst hold AND an opencode+OpenLLMs
+//     runner is online and not limited, divert to opencode/openllms/code.
+//     - Otherwise return plannedCLI untouched so normal dispatch and WP-2460
+//     resting behave identically to main.
+//  2. When the primary CLI cannot run (missing/offline runner, active limit, or
+//     Claude quota exhaustion):
+//     - Primary smart fallback: opencode + openllms/code (capability-bar routed)
+//     whenever an opencode+OpenLLMs runner is online and not in limit backoff.
+//     - Client-side local fallback (Claude exhausted only, when OpenLLMs is not
+//     ready now): Antigravity (3P Sonnet then Gemini Neon on rungBase; Gemini
+//     Neon then 3P Sonnet on rungStrong), or hold until the earliest lift
+//     across eligible CLIs (never falling through to exhausted Claude).
+//     - Otherwise hold on the earliest active limit (ignoring unrelated opencode
+//     backoffs when no OpenLLMs runner is online), or fall through to runner
+//     grace / handover.
+func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *PullRequest, r rung) roundFallback {
+	plannedCLI := roundCLI(r)
+	plannedModel := ""
+	if r == rungAssessor {
+		plannedModel = assessorModel
+	}
+	now := s.now()
+	ownerName := cmp(b.Owner.DisplayName, "its owner")
+	claudeExhausted := plannedCLI == claudeCLI && s.claudeQuotaExhaustedAt(ctx, b, now)
+	runners, err := s.ownerRunners(ctx, b.ownerID)
+
+	var earliest time.Time
+	var earliestWait string
+	var anyWait string
+	consider := func(at time.Time, wait string) {
+		if wait == "" {
+			return
+		}
+		if anyWait == "" {
+			anyWait = wait
+		}
+		if !at.After(now) {
+			return
+		}
+		if earliest.IsZero() || at.Before(earliest) {
+			earliest, earliestWait = at, wait
+		}
+	}
+	considerClaude := func() {
+		if claudeWait := s.limitWaitAt(ctx, b, claudeCLI, now); claudeWait != "" {
+			consider(msTime(b.limits[claudeCLI].Until), claudeWait)
+		}
+		if !s.claudeQuotaLimitsOffQ(ctx, s.db.R, b.ownerID, now) {
+			if until := s.quotaFullUntil(ctx, b.ownerID, now); until.After(now) {
+				consider(until, fmt.Sprintf("%s's %s quota is full; the next round goes after %s", ownerName, cliLabel(claudeCLI), formatQuotaWait(until, now)))
+			}
+		}
+		if until := s.auditSpent.untilCLI(now, b.ownerID, claudeCLI); until.After(now) {
+			consider(until, fmt.Sprintf("%s's %s usage limit is active; the next round goes after %s", ownerName, cliLabel(claudeCLI), formatQuotaWait(until, now)))
+		}
+		if pr != nil {
+			if hold := s.babysitHeld(ctx, b, pr); hold != nil && hold.Until.After(now) {
+				consider(hold.Until, babysitQuotaWaitText(hold, now))
+			}
+		}
+	}
+	claudeHoldOrWait := func(runners []*Runner, hasRunners bool, runnersErr error) roundFallback {
+		// Let WP-2460's resting flow hold the babysit when a quota hold is
+		// active; otherwise hold with an explicit Claude wait so a doomed
+		// Claude job is never enqueued.
+		if pr != nil && s.babysitHeld(ctx, b, pr) != nil {
+			return roundFallback{cli: plannedCLI, runners: runners, hasRunners: hasRunners, runnersErr: runnersErr}
+		}
+		considerClaude()
+		fallback := fmt.Sprintf("%s's %s quota is exhausted; waiting to retry", ownerName, cliLabel(claudeCLI))
+		return roundFallback{
+			cli:          plannedCLI,
+			fallbackWait: cmp(earliestWait, cmp(anyWait, fallback)),
+			runners:      runners,
+			hasRunners:   hasRunners,
+			runnersErr:   runnersErr,
+		}
+	}
+
+	if err != nil {
+		if claudeExhausted {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read runners for babysit fallback", "babysit", b.ID, "owner", b.ownerID, "err", err)
+			}
+			if retryWait := s.gateRetryWait(b, "couldn't read runners: "+err.Error()); retryWait != "" {
+				return roundFallback{cli: plannedCLI, fallbackWait: retryWait, runnersErr: err}
+			}
+			return claudeHoldOrWait(nil, false, err)
+		}
+		return roundFallback{cli: plannedCLI, runnersErr: err}
+	}
+
+	primaryReady := slices.ContainsFunc(runners, cliReady(plannedCLI))
+	primaryLimit := s.limitWaitFor(ctx, b, plannedCLI, plannedModel)
+	hasOpenLLMsOnline := slices.ContainsFunc(runners, opencodeOpenLLMsReady)
+	var opencodeLimit string
+	if hasOpenLLMsOnline {
+		opencodeLimit = s.limitWaitAt(ctx, b, "opencode", now)
+	}
+	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
+
+	// Primary CLI can run right now (ready, not limited, not quota-exhausted).
+	if primaryReady && primaryLimit == "" && !claudeExhausted {
+		if plannedCLI == claudeCLI && openLLMsReadyNow && pr != nil && s.babysitHeld(ctx, b, pr) != nil {
+			return roundFallback{cli: "opencode", model: opencode.OpenLLMsCode, fellBack: true, runners: runners, hasRunners: true}
+		}
+		return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
+	}
+
+	// Tier 1 fallback: OpenLLMs capability-bar routing via opencode.
+	if openLLMsReadyNow {
+		return roundFallback{cli: "opencode", model: opencode.OpenLLMsCode, fellBack: true, runners: runners, hasRunners: true}
+	}
+
+	if opencodeLimit != "" {
+		consider(msTime(b.limits["opencode"].Until), opencodeLimit)
+	}
+
+	// Tier 2 fallback (exhausted Claude): Antigravity local fallback.
+	if claudeExhausted {
+		hasClaude := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, claudeCLI) })
+		hasAG := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, assessorCLI) })
+		hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
+		agReady := slices.ContainsFunc(runners, cliReady(assessorCLI))
+
+		if !agReady {
+			if opencodeLimit != "" {
+				if hasClaude {
+					considerClaude()
+				}
+				return roundFallback{cli: "opencode", fallbackWait: cmp(earliestWait, cmp(anyWait, opencodeLimit)), runners: runners, hasRunners: true}
+			}
+			if !hasClaude && hasOpenLLMs {
+				return roundFallback{cli: "opencode", runners: runners, hasRunners: true}
+			}
+			if !hasClaude && hasAG {
+				return roundFallback{cli: assessorCLI, runners: runners, hasRunners: true}
+			}
+			if !hasClaude {
+				return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
+			}
+			return claudeHoldOrWait(runners, true, nil)
+		}
+		if hasClaude {
+			considerClaude()
+		}
+
+		candidates := []string{assessorModel, antigravitySonnetAuditModel.Model}
+		if r == rungBase {
+			candidates = []string{antigravitySonnetAuditModel.Model, assessorModel}
+		}
+		for _, m := range candidates {
+			pool := quotaPoolForCLI(assessorCLI, m)
+			if pool == QuotaPoolAntigravityGemini {
+				if agWait := s.limitWaitAt(ctx, b, assessorCLI, now); agWait != "" {
+					consider(msTime(b.limits[assessorCLI].Until), agWait)
+					continue
+				}
+			}
+			if pool != "" {
+				if pWait := s.limitWaitAt(ctx, b, pool, now); pWait != "" {
+					consider(msTime(b.limits[pool].Until), pWait)
+					continue
+				}
+				if until := s.auditSpent.untilModel(now, b.ownerID, assessorCLI, m); until.After(now) {
+					consider(until, fmt.Sprintf("%s's %s usage limit is active; the next round goes after %s", ownerName, cliLabel(assessorCLI), formatQuotaWait(until, now)))
+					continue
+				}
+				if until := s.quotaFullUntilPool(ctx, b.ownerID, pool, now); until.After(now) {
+					if hasClaude {
+						consider(until, fmt.Sprintf("%s's %s and %s quotas are full; the next round goes after %s",
+							ownerName, cliLabel(claudeCLI), cliLabel(assessorCLI), formatQuotaWait(until, now)))
+					} else {
+						consider(until, fmt.Sprintf("%s's %s quota is full; the next round goes after %s",
+							ownerName, cliLabel(assessorCLI), formatQuotaWait(until, now)))
+					}
+					continue
+				}
+			}
+			return roundFallback{cli: assessorCLI, model: m, fellBack: true, runners: runners, hasRunners: true}
+		}
+		agLimited := fmt.Sprintf("%s's %s quota is limited; waiting to retry", ownerName, cliLabel(assessorCLI))
+		return roundFallback{cli: assessorCLI, fallbackWait: cmp(earliestWait, cmp(anyWait, agLimited)), runners: runners, hasRunners: true}
+	}
+
+	// Non-exhausted primary (assessor or unexhausted Claude) without OpenLLMs ready.
+	if primaryLimit != "" {
+		if plannedCLI == assessorCLI {
+			if w := s.limitWaitAt(ctx, b, assessorCLI, now); w != "" {
+				consider(msTime(b.limits[assessorCLI].Until), w)
+			}
+			if w := s.limitWaitAt(ctx, b, QuotaPoolAntigravityGemini, now); w != "" {
+				consider(msTime(b.limits[QuotaPoolAntigravityGemini].Until), w)
+			}
+		} else {
+			consider(msTime(b.limits[plannedCLI].Until), primaryLimit)
+		}
+	}
+	if earliestWait != "" || anyWait != "" {
+		waitCLI := plannedCLI
+		if primaryLimit == "" {
+			waitCLI = "opencode"
+		}
+		return roundFallback{cli: waitCLI, fallbackWait: cmp(earliestWait, anyWait), runners: runners, hasRunners: true}
+	}
+	hasPrimary := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, plannedCLI) })
+	hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
+	if !hasPrimary && hasOpenLLMs {
+		return roundFallback{cli: "opencode", runners: runners, hasRunners: true}
+	}
+	return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
+}
+
 // roundRanCLI returns the CLI that executed historical round r. Pre-WP-2394
 // assessor rounds stored Model=="opus" with an empty CLI and ran on Claude
 // Code, so maker-family checks and usage-limit attribution treat them as
@@ -91,14 +368,28 @@ func roundNeededCLI(r BabysitRound) string {
 
 // cliLabel is a CLI's name as the unavailable and wait texts say it.
 func cliLabel(cli string) string {
-	switch cli {
-	case assessorCLI:
+	switch {
+	case cli == assessorCLI || strings.HasPrefix(cli, assessorCLI+":"):
 		return "Antigravity"
-	case "opencode":
+	case cli == "opencode":
 		return "OpenCode"
 	default:
 		return "Claude Code"
 	}
+}
+
+func runnerReadyForCLI(cli string) func(*Runner) bool {
+	if cli == "opencode" {
+		return opencodeOpenLLMsReady
+	}
+	return cliReady(cli)
+}
+
+func runnerHasForCLI(cli string) func(*Runner) bool {
+	if cli == "opencode" {
+		return runnerHasOpenLLMsOpencode
+	}
+	return func(r *Runner) bool { return runnerHasCLI(r, cli) }
 }
 
 // opencodeOpenLLMsReady reports whether r is online with opencode installed and
@@ -625,10 +916,19 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 		return false, err
 	}
 	needed := roundNeededCLI(last)
-	if slices.ContainsFunc(runners, cliReady(needed)) && s.limitWait(ctx, b, needed) == "" && (needed != claudeCLI || !s.claudeQuotaUnavailable(ctx, b.ownerID)) {
+	if slices.ContainsFunc(runners, runnerReadyForCLI(needed)) && s.limitWait(ctx, b, needed) == "" && (needed != claudeCLI || !s.claudeQuotaExhausted(ctx, b)) {
 		return true, nil
 	}
-	return slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == "", nil
+	if slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == "" {
+		return true, nil
+	}
+	if needed == claudeCLI && !last.Assessor && s.claudeQuotaExhausted(ctx, b) {
+		fb := s.resolveRoundFallbackInfo(ctx, b, pr, rungBase)
+		if fb.fellBack && fb.fallbackWait == "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // strandedSessionWait builds a clear needs_person wait message when a round
@@ -641,7 +941,7 @@ func (s *Service) strandedSessionWait(ctx context.Context, b *Babysit, pr *PullR
 			if readFault(err) {
 				s.log.WarnContext(ctx, "read runners for stranded babysit wait", "babysit", b.ID, "owner", b.ownerID, "err", err)
 			}
-		} else if cli := roundNeededCLI(last); !slices.ContainsFunc(runners, cliReady(cli)) && !slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
+		} else if cli := roundNeededCLI(last); !slices.ContainsFunc(runners, runnerReadyForCLI(cli)) && !slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
 			reason = runnerUnavailableWhy(cli, cmp(b.Owner.DisplayName, "its owner"), runners)
 		}
 	}

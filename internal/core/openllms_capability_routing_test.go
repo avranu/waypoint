@@ -28,7 +28,15 @@ func registerOpencodeOpenLLMsRunner(t *testing.T, s *Service, actor *Actor, name
 func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T) {
 	t.Run("claude mid-turn limit falls back immediately to opencode openllms/code with capability bar", func(t *testing.T) {
 		be := newBabysitEnv(t)
-		be.runnerOnline()
+		yes := true
+		if _, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "claude-box",
+			Version:  "test",
+			CLIs:     []RunnerCLI{{Name: "claude", SignedIn: &yes}},
+			Features: []string{FeatureAudit, FeatureConfine},
+		}); err != nil {
+			t.Fatalf("RegisterRunner(claude-box): %v", err)
+		}
 		registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-box")
 		pr := be.open()
 		be.start(pr)
@@ -91,6 +99,40 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 		}
 		if ok, err := be.s.canRecoverSessionRound(be.ctx, b, pr, BabysitRound{N: 1, Recoverable: true}, false); err != nil || ok {
 			t.Fatalf("canRecoverSessionRound during active opencode+claude exhaustion = (%v, %v), want false", ok, err)
+		}
+	})
+
+	t.Run("3-tier fallback cascades claude -> opencode/openllms -> antigravity when openllms hits no_model_at_bar", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline() // claude + antigravity
+		registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-box")
+		pr := be.open()
+		be.start(pr)
+		be.ci("7777777aaaa", CheckFailed)
+
+		b := be.babysit()
+		if j1 := agentJobForID(t, be.s, b.JobID); j1.CLI != claudeCLI {
+			t.Fatalf("tier 0 job CLI = %q, want claude", j1.CLI)
+		}
+		// Tier 1: Claude hits weekly limit -> falls back to OpenLLMs capability bar first.
+		be.failWith(b.JobID, "claude reported an error: You've hit your weekly limit · resets 5pm (UTC)")
+		be.step()
+		b = be.babysit()
+		if b.JobID == 0 {
+			t.Fatalf("expected OpenLLMs tier-1 fallback job, got state=%s wait=%q", b.State, b.Wait)
+		}
+		if j2 := agentJobForID(t, be.s, b.JobID); j2.CLI != "opencode" || j2.Model != opencode.OpenLLMsCode {
+			t.Fatalf("tier 1 job = %s/%s, want opencode/%s", j2.CLI, j2.Model, opencode.OpenLLMsCode)
+		}
+		// Tier 2: OpenLLMs hits no_model_at_bar -> falls back to client-side Antigravity.
+		be.failWith(b.JobID, "opencode's model refused: no_model_at_bar: nothing at the quality bar")
+		be.step()
+		b = be.babysit()
+		if b.JobID == 0 {
+			t.Fatalf("expected Antigravity tier-2 fallback job after OpenLLMs failure, got state=%s wait=%q", b.State, b.Wait)
+		}
+		if j3 := agentJobForID(t, be.s, b.JobID); j3.CLI != assessorCLI {
+			t.Fatalf("tier 2 job = %s/%s, want %s", j3.CLI, j3.Model, assessorCLI)
 		}
 	})
 

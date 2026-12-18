@@ -408,6 +408,27 @@ func (f heldMakerFamily) excludeGlobs() []string {
 	return out
 }
 
+// heldMakerForRound returns the model family that authored round r's changes,
+// checking the concrete model that ran before falling back to the CLI so an
+// Antigravity Claude Sonnet fallback round is treated as Claude, not Gemini
+// (WP-2514, WP-ADR169).
+func heldMakerForRound(r BabysitRound) heldMakerFamily {
+	return heldMakerForRoundWithCLI(r, roundRanCLI(r))
+}
+
+func heldMakerForRoundWithCLI(r BabysitRound, ranCLI string) heldMakerFamily {
+	switch modelFamilyOf(cmp(r.Ran, r.Model)) {
+	case "claude":
+		return heldMakerClaude
+	case "gemini":
+		return heldMakerGemini
+	}
+	if ranCLI == assessorCLI {
+		return heldMakerGemini
+	}
+	return heldMakerClaude
+}
+
 // verifyHeld asks another model than the round's (Claude Code, or Gemini via
 // Antigravity for the assessor) what to do with a held change (WP-ADR169):
 // the review chain without the round's family, with the gateway told to
@@ -439,10 +460,7 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 		// (WP-ADR169, WP-2538).
 		return reject("held edits from an OpenLLMs-routed opencode round require a person to review because the authoring model family is routed dynamically")
 	}
-	fam := heldMakerClaude
-	if ranCLI == assessorCLI {
-		fam = heldMakerGemini
-	}
+	fam := heldMakerForRoundWithCLI(*r, ranCLI)
 	maker, makerName, exclude := fam.matches, fam.name, fam.excludeGlobs()
 	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return maker(m.Model + " " + m.CLI) })
 	if len(chain) == 0 {
