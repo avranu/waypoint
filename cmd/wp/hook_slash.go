@@ -76,11 +76,21 @@ func wpReviewKey(rest string) string {
 	return ""
 }
 
-// isSessionCommand: the prompt is a /wp command or /keep, so it is no work
-// on a task and nothing for the agent.
+// isSessionCommand: the prompt is a /wp command, /keep, or a /ralph|/do
+// control subcommand (status, stop, cancel, clear, help), so it is no work on
+// a task and nothing for the agent.
 func isSessionCommand(prompt string) bool {
 	if _, _, _, ok := parseWpCommand(prompt); ok {
 		return true
+	}
+	if _, rest, ok := parseLoopSlashCommand(prompt); ok {
+		first, tail := splitNextShellToken(rest)
+		switch strings.ToLower(first) {
+		case "":
+			return true
+		case "help", "-h", "--help", "status", "stop", "cancel", "clear":
+			return tail == ""
+		}
 	}
 	return strings.EqualFold(strings.TrimSpace(prompt), "/keep")
 }
@@ -290,6 +300,15 @@ func evalHookSlash(c *cli, in hookEventInput) harness.Reply {
 	}
 	in.Prompt = core.UnwrapPasted(in.Prompt)
 	p := strings.TrimSpace(in.Prompt)
+	if mode, rest, ok := parseLoopSlashCommand(p); ok {
+		rep := c.handleLoopSlash(in, mode, rest)
+		if !rep.StopTurn {
+			if note := c.takeNotes(in.SessionID, in.TranscriptPath); note != "" {
+				rep.Context = joinParts(note, rep.Context)
+			}
+		}
+		return rep
+	}
 	cmd, word, rest, ok := parseWpCommand(p)
 	if !ok {
 		if strings.EqualFold(p, "/keep") || core.IsKeepWarmPing(p) || p == "/compact" {
