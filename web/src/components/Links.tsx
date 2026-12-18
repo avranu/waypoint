@@ -11,9 +11,11 @@ import {
   FileText,
   GitCommit,
   GitPullRequest,
+  HelpCircle,
   Lightbulb,
   Link2,
   Plus,
+  ScrollText,
   Search,
   X,
 } from 'lucide-react'
@@ -53,6 +55,8 @@ import { BlockTitle } from './knowledge'
 const GROUPS: { type: KItem['type']; label: string }[] = [
   { type: 'design', label: 'Design notes' },
   { type: 'glossary', label: 'Glossary' },
+  { type: 'instruction', label: 'Instructions' },
+  { type: 'request', label: 'Requests' },
   { type: 'issue', label: 'Issues' },
   { type: 'page', label: 'Pages' },
   { type: 'file', label: 'Files' },
@@ -84,6 +88,10 @@ export function ItemIcon({ item, className }: { item: KItem; className?: string 
       return <BookA className={c} />
     case 'design':
       return <Lightbulb className={c} />
+    case 'instruction':
+      return <ScrollText className={c} />
+    case 'request':
+      return <HelpCircle className={c} />
     case 'file':
       return <FileCode className={c} />
   }
@@ -98,7 +106,9 @@ export function ItemTitle({ item }: { item: KItem }) {
   const href = itemHref(item)
   const label = (
     <>
-      {item.type === 'issue' && item.key && <span className="text-subtle">{item.key} </span>}
+      {(item.type === 'issue' || item.type === 'request') && item.key && (
+        <span className="text-subtle">{item.key} </span>
+      )}
       <span
         className={clsx(
           item.type === 'file' && 'font-mono text-[12px]',
@@ -292,11 +302,12 @@ function LinkRow({
     >
       <ItemIcon item={l.item} />
       <ItemTitle item={l.item} />
-      {l.item.type === 'design' && l.item.state === 'proposed' && (
-        <span className="shrink-0 rounded bg-warn/15 px-1 text-[10px] font-medium text-warn">
-          proposed
-        </span>
-      )}
+      {(l.item.type === 'design' || l.item.type === 'instruction') &&
+        l.item.state === 'proposed' && (
+          <span className="shrink-0 rounded bg-warn/15 px-1 text-[10px] font-medium text-warn">
+            proposed
+          </span>
+        )}
       {l.item.type === 'design' && l.item.kind && (
         <span className="hidden shrink-0 text-[11px] text-subtle sm:inline">
           {DESIGN_KIND_LABEL[l.item.kind as DesignKind] ?? l.item.kind}

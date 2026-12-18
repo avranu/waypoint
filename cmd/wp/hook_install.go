@@ -141,6 +141,9 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		if res.NoPrompts {
 			c.println("Prompts are not sent.")
 		}
+		for _, n := range res.Notes {
+			c.println("Also: " + n + ".")
+		}
 	}
 	return nil
 }
