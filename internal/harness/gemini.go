@@ -319,6 +319,10 @@ func installGroupedJSONHooks(path string, opts InstallOpts, spec groupedInstallS
 				res.Changed = true
 			}
 		}
+		if stripGroupedLegacyProtectFiles(hooks) {
+			res.Changed = true
+			res.Notes = append(res.Notes, "removed retired protect_files.py hook entry")
+		}
 		if spec.wrapHooks && len(hooks) == 0 {
 			delete(doc, "hooks")
 		}

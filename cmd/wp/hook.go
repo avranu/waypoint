@@ -496,10 +496,14 @@ func installClaudeHooks(path string, o hookInstallOpts) (hookInstallResult, erro
 		}
 		res.changed = res.changed || ch
 	}
-	if !o.uninstall && removeLegacyProtectFilesHooks(settings) {
-		res.legacyDrift = true
+	if removeLegacyProtectFilesHooks(settings) {
 		res.changed = true
-		res.notes = append(res.notes, "removed retired protect_files.py hook entry (replaced by wp hook run)")
+		if o.uninstall {
+			res.notes = append(res.notes, "removed retired protect_files.py hook entry")
+		} else {
+			res.legacyDrift = true
+			res.notes = append(res.notes, "removed retired protect_files.py hook entry (replaced by wp hook run)")
+		}
 	}
 	ch, notes, err := installUsageIntegration(settings, o.exe, o.uninstall)
 	if err != nil {

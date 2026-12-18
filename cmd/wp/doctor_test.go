@@ -292,4 +292,27 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	if strings.Contains(cleanOut, "protect_files.py") {
 		t.Errorf("clean doctor still mentions protect_files.py:\n%s", cleanOut)
 	}
+
+	// 4. Uninstalling Claude hooks also strips legacy protect_files.py entries
+	//    while preserving unrelated user hooks that mention protect_files.py
+	//    (4945.8, 4945.9), so doctor does not report LegacyDrift after uninstall.
+	claudePath := filepath.Join(home, ".claude", "settings.json")
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/protect_files.py"},{"type":"command","command":"grep -n protect_files.py /tmp/hooks.log"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := installClaudeHooks(claudePath, hookInstallOpts{exe: "/usr/local/bin/wp", uninstall: true})
+	if err != nil || !res.changed {
+		t.Fatalf("claude uninstall = %+v (%v), want changed=true", res, err)
+	}
+	afterUninstall := readSettings(t, claudePath)
+	if strings.Contains(afterUninstall, "python3 ~/.claude/hooks/protect_files.py") {
+		t.Fatalf("legacy protect_files.py remained after claude uninstall:\n%s", afterUninstall)
+	}
+	if !strings.Contains(afterUninstall, "grep -n protect_files.py /tmp/hooks.log") {
+		t.Fatalf("unrelated user hook was stripped by claude uninstall:\n%s", afterUninstall)
+	}
+	dryAfterUninstall, err := installClaudeHooks(claudePath, hookInstallOpts{exe: "/usr/local/bin/wp", keepNoPrompts: true, dryRun: true})
+	if err != nil || dryAfterUninstall.legacyDrift {
+		t.Fatalf("claude dry-run after uninstall should have legacyDrift=false: %+v (%v)", dryAfterUninstall, err)
+	}
 }

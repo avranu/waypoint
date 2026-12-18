@@ -909,6 +909,11 @@ func TestIsLegacyProtectFilesCommand(t *testing.T) {
 		"python3 ~/.claude/hooks/protect_files.py>/tmp/log",
 		"python3 ~/.claude/hooks/protect_files.py\n",
 		"(python3 ~/.claude/hooks/protect_files.py)",
+		"FOO=1 /usr/bin/env python3 -u .claude/hooks/protect_files.py",
+		"uv run --quiet .claude/hooks/protect_files.py",
+		"cd /repo && python3 .claude/hooks/protect_files.py",
+		"sh -c 'python3 .claude/hooks/protect_files.py'",
+		"timeout 5 python3.12 -B .claude/hooks/protect_files.py",
 	} {
 		if !IsLegacyProtectFilesCommand(yes) {
 			t.Errorf("expected IsLegacyProtectFilesCommand(%q) = true", yes)
@@ -919,6 +924,10 @@ func TestIsLegacyProtectFilesCommand(t *testing.T) {
 		"/usr/local/bin/wp hook run --harness codex --kind pre-tool",
 		"python3 ~/.claude/hooks/pre_tool_guard.py",
 		"echo my_protect_files.py.bak",
+		"echo protect_files.py",
+		"grep -n protect_files.py .claude/hooks.log",
+		"cat .claude/hooks/protect_files.py",
+		`python3 -c 'print("protect_files.py")'`,
 	} {
 		if IsLegacyProtectFilesCommand(no) {
 			t.Errorf("expected IsLegacyProtectFilesCommand(%q) = false", no)
@@ -993,6 +1002,70 @@ func TestAdaptersCleanLegacyProtectFilesHooks(t *testing.T) {
 			again, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true})
 			if err != nil || again.Changed || again.LegacyDrift {
 				t.Fatalf("%s second dry run = %+v (%v), want clean", name, again, err)
+			}
+		})
+	}
+}
+
+// 4945.8 & 4945.9: uninstalling hooks must also remove retired protect_files.py
+// entries (even when no canonical Waypoint group is present) while preserving
+// unrelated user hooks that merely mention protect_files.py.
+func TestAdaptersUninstallCleansLegacyProtectFiles(t *testing.T) {
+	t.Run("antigravity legacy-only uninstall", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "hooks.json")
+		seed := `{
+  "legacy_only": {
+    "enabled": true,
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/protect_files.py"}]}]
+  },
+  "user_mentions": {
+    "enabled": true,
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "grep -n protect_files.py /tmp/log"}]}]
+  }
+}`
+		if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := ByName("antigravity")
+		res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true})
+		if err != nil || !res.Changed {
+			t.Fatalf("antigravity uninstall = %+v (%v), want Changed=true", res, err)
+		}
+		doc, raw := readJSON(t, path)
+		if _, exists := doc["legacy_only"]; exists {
+			t.Fatalf("legacy_only group remained after uninstall: %s", raw)
+		}
+		if !strings.Contains(string(raw), "grep -n protect_files.py /tmp/log") {
+			t.Fatalf("unrelated user hook mentioning protect_files.py was stripped: %s", raw)
+		}
+		dry, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true})
+		if err != nil || dry.LegacyDrift {
+			t.Fatalf("dry run after uninstall should have LegacyDrift=false: %+v (%v)", dry, err)
+		}
+	})
+
+	for _, name := range []string{"gemini-cli", "codex"} {
+		t.Run(name+" uninstall", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hooks.json")
+			seed := `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"},{"type":"command","command":"echo protect_files.py"}]}]}}`
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a := ByName(name)
+			res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true})
+			if err != nil || !res.Changed {
+				t.Fatalf("%s uninstall = %+v (%v), want Changed=true", name, res, err)
+			}
+			_, raw := readJSON(t, path)
+			if strings.Contains(string(raw), "python3 .claude/hooks/protect_files.py") {
+				t.Fatalf("%s legacy hook remained after uninstall: %s", name, raw)
+			}
+			if !strings.Contains(string(raw), "echo protect_files.py") {
+				t.Fatalf("%s unrelated echo hook was stripped: %s", name, raw)
+			}
+			dry, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true})
+			if err != nil || dry.LegacyDrift {
+				t.Fatalf("%s dry run after uninstall should have LegacyDrift=false: %+v (%v)", name, dry, err)
 			}
 		})
 	}

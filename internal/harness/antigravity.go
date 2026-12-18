@@ -488,11 +488,14 @@ func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult,
 	}
 
 	if opts.Uninstall {
-		if !present {
-			return res, nil
+		if present {
+			delete(doc, antigravityHookKey)
+			res.Changed = true
 		}
-		delete(doc, antigravityHookKey)
-		res.Changed = true
+		if stripAntigravityLegacyProtectFiles(doc) {
+			res.Changed = true
+			res.Notes = append(res.Notes, "removed retired protect_files.py hook entry")
+		}
 	} else {
 		want := antigravityWaypointEntry(opts.Exe, res.NoPrompts)
 		// Preserve an explicit `"enabled": false` when refreshing or running
