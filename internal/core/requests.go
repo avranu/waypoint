@@ -230,6 +230,9 @@ type Request struct {
 	// Refused: what the classifier refused in its session in the hour
 	// before it was filed (WP-232), for the person deciding it.
 	Refused []*ToolRefusal `json:"refused,omitempty"`
+	// AdversarialReview: asynchronous OpenLLMs adversarial review of this
+	// request's appropriateness and root-cause fit (WP-2499).
+	AdversarialReview *RequestAdversarialReview `json:"adversarial_review,omitempty"`
 	// Rules: the allow rules a person may add with an approval of an open
 	// permission request, narrowest first, to RuleRepo's
 	// .claude/settings.json (WP-233); none when no rule covers the call
@@ -734,7 +737,10 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 			}
 		}
 	}
-	return s.fillWatches(ctx, ids, byID)
+	if err := s.fillWatches(ctx, ids, byID); err != nil {
+		return err
+	}
+	return s.fillRequestReviews(ctx, ids, byID)
 }
 
 // canDecide: a person (never an agent) may decide a request when it is

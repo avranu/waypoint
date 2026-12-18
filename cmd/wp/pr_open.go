@@ -498,6 +498,10 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	}
 	// What the agent's turn is still wanted for, read once for the wait and
 	// for the end of the ship below.
+	// A PR was opened or updated at HEAD: satisfy any active verification loop's
+	// ship gate regardless of --draft / --no-arm / --no-babysit / shared PR, and
+	// before waitShipChecks may return early.
+	c.recordLoopShip(c.thisSession(), cwdCheckout())
 	var turn shipTurn
 	if armed || babysat {
 		turn = readShipTurn(o)

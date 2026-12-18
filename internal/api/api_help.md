@@ -420,6 +420,7 @@ push notification.
                  editor rights); by default the runner if one is online, else a PR.
     POST /requests/{ref}/snooze {"until"|"minutes"}   hide an open request until then (none: bring it back)
     POST /requests/{ref}/withdraw {"note"}   the asking agent (or person) takes back an open request; note: why, for the person
+    POST /requests/{ref}/review   trigger or retry the async OpenLLMs adversarial review on an open request (humans only)
     POST /requests/{ref}/cells/{n}/run {"command"}   run a command cell on the person's runner on the session's machine
                  (the command may be edited first); output (256 KB), exit code and time are saved, runs are kept
     GET  /refusals?project=KEY&agent=SPEC&days=30&session=ID&before=ID&limit=50   the refused-calls log (WP-232,
