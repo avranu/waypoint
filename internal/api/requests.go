@@ -78,6 +78,7 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) (any, err
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(in.ToolUseID)), "auto:") {
 		return nil, &core.InvalidError{Msg: "tool_use_id cannot use the reserved auto: prefix"}
 	}
+	in.CheckPrecedent = !in.Force
 	req, created, err := s.svc.CreateRequest(r.Context(), actorFrom(r), in)
 	if err != nil {
 		var perr *core.PrecedentMatchError
@@ -264,7 +265,7 @@ func (s *Server) mcpRequests(ctx context.Context, actor *core.Actor, name string
 	switch name {
 	case "create_request":
 		in := core.RequestInput{Kind: args.str("kind"), Title: args.str("title"), Body: args.str("body"), Project: args.str("project"), Issue: args.str("issue"),
-			Message: args.str("message"), Followup: args.str("followup"), FollowupOn: args.list("followup_on"), Blocking: args["blocking"] == true, Force: args["force"] == true, ClosesWhen: parseClosesWhen(args.list("closes_when"))}
+			Message: args.str("message"), Followup: args.str("followup"), FollowupOn: args.list("followup_on"), Blocking: args["blocking"] == true, Force: args["force"] == true, CheckPrecedent: args["force"] != true, ClosesWhen: parseClosesWhen(args.list("closes_when"))}
 		if choices := args.list("choices"); len(choices) > 0 || in.Kind == core.RequestQuestion {
 			q := core.Question{Question: in.Title, Multi: args["multi"] == true}
 			if in.Body != "" {

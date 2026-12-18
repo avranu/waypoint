@@ -2,7 +2,7 @@ package precedent
 
 import (
 	"fmt"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -88,10 +88,12 @@ type RankOptions struct {
 	MaxHits          int
 	MinScore         float64
 	MaxChars         int
-	IncludeSameIssue bool // surface same-issue/parent answered requests without token overlap (for wp brief / wp next)
+	IncludeSameIssue bool // advisory context retrieval (wp brief / wp next); never blocks
 }
 
-var stopwords = map[string]bool{
+// retrievalStopwords are stripped only when building FTS search terms and
+// advisory context overlap (wp brief / wp next). Never used to hard-block asks.
+var retrievalStopwords = map[string]bool{
 	"the": true, "a": true, "an": true, "is": true, "are": true,
 	"to": true, "for": true, "of": true, "in": true, "on": true,
 	"with": true, "should": true, "we": true, "can": true, "do": true,
@@ -99,51 +101,25 @@ var stopwords = map[string]bool{
 	"or": true, "and": true, "if": true, "please": true, "how": true,
 	"what": true, "which": true, "when": true, "where": true, "why": true,
 	"from": true, "by": true, "at": true, "as": true, "about": true,
-	"into": true, "have": true, "has": true, "not": true, "use": true,
-	"using": true, "our": true, "your": true, "my": true, "you": true,
-	"i": true, "will": true, "would": true, "could": true, "may": true,
-	"might": true, "need": true, "want": true, "there": true, "here": true,
-	"any": true, "some": true, "all": true, "no": true, "yes": true,
-	"than": true, "then": true, "so": true, "but": true, "now": true,
+	"into": true, "have": true, "has": true, "use": true, "using": true,
+	"our": true, "your": true, "my": true, "you": true, "i": true,
+	"will": true, "would": true, "could": true, "may": true, "might": true,
+	"need": true, "want": true, "there": true, "here": true, "any": true,
+	"some": true, "all": true, "than": true, "then": true, "so": true,
+	"but": true, "now": true,
 }
 
-var definitionCueTokens = map[string]bool{
-	"define": true, "definition": true, "mean": true, "meaning": true,
-	"explain": true, "terminology": true, "glossary": true, "term": true,
-	"stand": true, "refer": true,
-}
-
-var (
-	anchorIssueRE    = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,9})-(\d+)\b`)
-	anchorHyphenIDRE = regexp.MustCompile(`(?i)\b([A-Z][A-Z0-9]{1,9})-(\d+)\b`)
-	anchorADRRE      = regexp.MustCompile(`(?i)\b(?:[A-Z][A-Z0-9]{1,9}-)?ADR-?(\d+)\b`)
-	anchorReqRE      = regexp.MustCompile(`(?i)\b(?:[A-Z0-9]+:)?R-?(\d+)\b`)
-	anchorPRRE       = regexp.MustCompile(`(?i)(?:\bPR\s*#?|\B#)(\d+)\b`)
-	anchorVerRE      = regexp.MustCompile(`(?i)\bv(\d+(?:\.\d+)*)\b`)
-	anchorNumRE      = regexp.MustCompile(`\b(\d+)\b`)
-)
-
-// nonIssuePrefixes are common technical standards, encodings, hashes, protocols,
-// and hardware/model identifiers written as PREFIX-NUMBER (e.g. UTF-8, SHA-256,
-// RFC-9110, ISO-8601) that must never be treated as issue-key anchors.
-var nonIssuePrefixes = map[string]bool{
-	"utf": true, "iso": true, "rfc": true, "sha": true, "md": true,
-	"aes": true, "rsa": true, "des": true, "ecdsa": true, "ed": true,
-	"hmac": true, "tls": true, "ssl": true, "http": true, "https": true,
-	"grpc": true, "json": true, "yaml": true, "xml": true, "html": true,
-	"css": true, "sql": true, "ieee": true, "posix": true, "ansi": true,
-	"ascii": true, "base": true, "oauth": true, "oidc": true, "jwt": true,
-	"saml": true, "fips": true, "nist": true, "cve": true, "cwe": true,
-	"owasp": true, "arm": true, "x86": true, "amd": true, "ec": true,
-	"k8s": true, "ipv": true, "tcp": true, "udp": true, "pkcs": true,
-	"pbkdf": true, "hkdf": true, "crc": true, "xxh": true, "es": true,
-	"pep": true, "wcag": true, "soc": true, "pci": true, "gpt": true,
-	"llama": true, "claude": true, "gemini": true, "qwen": true, "mistral": true,
-	"e2e": true, "i18n": true, "l10n": true, "a11y": true, "mp": true,
-	"h264": true, "x509": true, "p50": true, "p90": true, "p95": true,
-	"p99": true, "q1": true, "q2": true, "q3": true, "q4": true,
-	"b2b": true, "b2c": true, "l1": true, "l2": true, "l3": true,
-	"m1": true, "m2": true, "m3": true, "m4": true, "s3": true,
+// questionFramingWords are strictly neutral interrogative/article/auxiliary
+// words that cannot negate meaning or add scope qualifiers when comparing a
+// question against an approved decision title. Negations ("not", "no", "never",
+// "without"), prepositions/qualifiers ("in", "for", "on", "only", "when", ...),
+// and all domain words are intentionally preserved.
+var questionFramingWords = map[string]bool{
+	"a": true, "an": true, "the": true,
+	"is": true, "are": true, "be": true,
+	"what": true, "which": true,
+	"should": true, "we": true, "do": true, "does": true, "can": true,
+	"our": true, "use": true, "using": true,
 }
 
 // Normalize lowercases s, strips markdown and punctuation, and collapses whitespace.
@@ -163,8 +139,8 @@ func Normalize(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// Tokens extracts normalized, deduplicated content tokens from s, stripping
-// common English stopwords and applying light plural stemming.
+// Tokens extracts normalized, deduplicated content tokens from s for FTS
+// candidate retrieval and advisory brief ranking.
 func Tokens(s string) []string {
 	norm := Normalize(s)
 	if norm == "" {
@@ -174,14 +150,14 @@ func Tokens(s string) []string {
 	out := make([]string, 0, len(fields))
 	seen := make(map[string]bool, len(fields))
 	for _, f := range fields {
-		if stopwords[f] {
+		if retrievalStopwords[f] {
 			continue
 		}
 		if len(f) == 1 && !isAllDigits(f) {
 			continue
 		}
 		tok := stemLight(f)
-		if tok == "" || stopwords[tok] || seen[tok] {
+		if tok == "" || retrievalStopwords[tok] || seen[tok] {
 			continue
 		}
 		seen[tok] = true
@@ -222,164 +198,20 @@ func stemLight(w string) string {
 	return w
 }
 
-type anchorSet struct {
-	byKind       map[string]map[string]bool
-	strong       map[string]bool
-	strongTokens map[string]bool
-	all          map[string]bool
-}
-
-func extractAnchors(s string) anchorSet {
-	as := anchorSet{
-		byKind:       map[string]map[string]bool{},
-		strong:       map[string]bool{},
-		strongTokens: map[string]bool{},
-		all:          map[string]bool{},
-	}
-	add := func(kind, val, raw string, strong bool) {
-		if as.byKind[kind] == nil {
-			as.byKind[kind] = map[string]bool{}
-		}
-		as.byKind[kind][val] = true
-		as.all[kind+":"+val] = true
-		if strong {
-			as.strong[kind+":"+val] = true
-			for _, tok := range Tokens(raw) {
-				as.strongTokens[tok] = true
-			}
-		}
-	}
-	// Strip matched strong spans so their embedded digits are not re-counted as plain numbers.
-	masked := s
-	for _, m := range anchorADRRE.FindAllStringSubmatch(s, -1) {
-		add("adr", m[1], m[0], true)
-	}
-	masked = anchorADRRE.ReplaceAllString(masked, " ")
-	for _, m := range anchorReqRE.FindAllStringSubmatch(masked, -1) {
-		add("req", m[1], m[0], true)
-	}
-	masked = anchorReqRE.ReplaceAllString(masked, " ")
-	for _, m := range anchorIssueRE.FindAllStringSubmatch(masked, -1) {
-		pref := strings.ToLower(m[1])
-		if nonIssuePrefixes[pref] {
-			continue
-		}
-		add("issue", pref+"-"+m[2], m[0], true)
-	}
-	// Mask all hyphenated PREFIX-NUMBER spans (including non-issue standards like
-	// UTF-8, ISO-8601, SHA-256, RFC-9110) so their embedded digits are not
-	// re-extracted as plain numeric anchors.
-	masked = anchorHyphenIDRE.ReplaceAllString(masked, " ")
-	for _, m := range anchorPRRE.FindAllStringSubmatch(masked, -1) {
-		add("pr", m[1], m[0], true)
-	}
-	masked = anchorPRRE.ReplaceAllString(masked, " ")
-	for _, m := range anchorVerRE.FindAllStringSubmatch(masked, -1) {
-		add("ver", strings.ToLower(m[1]), m[0], false)
-	}
-	masked = anchorVerRE.ReplaceAllString(masked, " ")
-	for _, m := range anchorNumRE.FindAllStringSubmatch(masked, -1) {
-		add("num", m[1], m[0], false)
-	}
-	return as
-}
-
-// HasConflictingAnchors reports whether a and b both contain explicit entity or
-// numeric anchors (PR #680 vs #681, WP-10 vs WP-11, Decision item 0 vs 1, v1 vs v2)
-// that are disjoint. When true, the two texts refer to distinct entities/items
-// and must not be deduplicated as the same request.
-func HasConflictingAnchors(a, b string) bool {
-	return anchorsConflict(extractAnchors(a), extractAnchors(b))
-}
-
-func anchorsConflict(aa, ab anchorSet) bool {
-	if len(aa.all) == 0 || len(ab.all) == 0 {
-		return false
-	}
-	// If both texts have anchors in the same category and share none in that category,
-	// they name distinct items (e.g., PR #680 vs PR #681 on the same issue).
-	for kind, setA := range aa.byKind {
-		setB := ab.byKind[kind]
-		if len(setB) == 0 {
-			continue
-		}
-		if !setsOverlap(setA, setB) {
-			return true
-		}
-	}
-	return false
-}
-
-func withoutToken(set map[string]bool, tok string) map[string]bool {
-	if !set[tok] {
-		return set
-	}
-	cp := make(map[string]bool, len(set)-1)
-	for k := range set {
-		if k != tok {
-			cp[k] = true
-		}
-	}
-	return cp
-}
-
-func isDefinitionQuery(norm string) bool {
+func framingTokens(s string) []string {
+	norm := Normalize(s)
 	if norm == "" {
-		return false
+		return nil
 	}
-	for _, p := range []string{
-		"what is ", "what are ", "what s ", "whats ",
-		"define ", "definition of ", "meaning of ",
-		"what does ", "what do ", "explain ",
-	} {
-		if strings.HasPrefix(norm, p) {
-			if p == "what does " || p == "what do " {
-				return strings.Contains(norm, " mean") || strings.Contains(norm, " stand for") || strings.Contains(norm, " refer to")
-			}
-			return true
-		}
-	}
-	padded := " " + norm + " "
-	for _, kw := range []string{" mean ", " means ", " meaning ", " define ", " definition ", " terminology ", " glossary "} {
-		if strings.Contains(padded, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-func extraNonDefinitionTokens(qToks, titleToks map[string]bool) int {
-	extra := 0
-	for t := range qToks {
-		if titleToks[t] || definitionCueTokens[t] {
+	fields := strings.Fields(norm)
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if questionFramingWords[f] {
 			continue
 		}
-		extra++
+		out = append(out, f)
 	}
-	return extra
-}
-
-func countNonAnchorShared(qToks, cToks map[string]bool, qa, ca anchorSet) int {
-	n := 0
-	for t := range qToks {
-		if !cToks[t] {
-			continue
-		}
-		if qa.strongTokens[t] && ca.strongTokens[t] {
-			continue
-		}
-		n++
-	}
-	return n
-}
-
-func setsOverlap(a, b map[string]bool) bool {
-	for k := range a {
-		if b[k] {
-			return true
-		}
-	}
-	return false
+	return out
 }
 
 func tokenSet(toks []string) map[string]bool {
@@ -390,9 +222,9 @@ func tokenSet(toks []string) map[string]bool {
 	return m
 }
 
-func overlapMetrics(a, b map[string]bool) (shared int, jaccard, containment float64) {
+func overlapMetrics(a, b map[string]bool) (shared int, jaccard float64) {
 	if len(a) == 0 || len(b) == 0 {
-		return 0, 0, 0
+		return 0, 0
 	}
 	for t := range a {
 		if b[t] {
@@ -400,36 +232,45 @@ func overlapMetrics(a, b map[string]bool) (shared int, jaccard, containment floa
 		}
 	}
 	if shared == 0 {
-		return 0, 0, 0
+		return 0, 0
 	}
 	union := len(a) + len(b) - shared
-	minLen := len(a)
-	if len(b) < minLen {
-		minLen = len(b)
-	}
-	return shared, float64(shared) / float64(union), float64(shared) / float64(minLen)
-}
-
-func queryPrimaryText(q Query) string {
-	t := strings.TrimSpace(q.Title)
-	qs := strings.TrimSpace(q.Question)
-	switch {
-	case t == "":
-		return qs
-	case qs == "" || strings.EqualFold(t, qs):
-		return t
-	default:
-		return t + " " + qs
-	}
+	return shared, float64(shared) / float64(union)
 }
 
 func queryFullText(q Query) string {
-	base := queryPrimaryText(q)
-	if b := strings.TrimSpace(q.Body); b != "" && !strings.Contains(strings.ToLower(base), strings.ToLower(b)) {
+	t := strings.TrimSpace(q.Title)
+	qs := strings.TrimSpace(q.Question)
+	b := strings.TrimSpace(q.Body)
+	tNorm := Normalize(t)
+	qNorm := Normalize(qs)
+	bNorm := Normalize(b)
+
+	// MCP create_request combines Title + "\n\n" + Body into Question[0].
+	if t != "" && b != "" && qNorm != "" && qNorm == Normalize(t+" "+b) {
+		return t + " " + b
+	}
+
+	var base string
+	switch {
+	case t == "":
+		base = qs
+	case qs == "" || tNorm == qNorm:
+		base = t
+	default:
+		tFrame := framingTokens(t)
+		if len(tFrame) >= 2 && slices.Equal(tFrame, framingTokens(qs)) {
+			base = qs
+		} else {
+			base = t + " " + qs
+		}
+	}
+
+	if bNorm != "" && bNorm != Normalize(base) && bNorm != tNorm && bNorm != qNorm {
 		if base == "" {
 			return b
 		}
-		return base + " " + TruncRunes(b, 400)
+		return base + " " + b
 	}
 	return base
 }
@@ -440,68 +281,99 @@ func candidateMatchText(c Candidate) string {
 	if b == "" {
 		return t
 	}
-	if t == "" {
-		return TruncRunes(b, 400)
+	bNorm := Normalize(b)
+	if bNorm == "" || bNorm == Normalize(t) {
+		return t
 	}
-	return t + " " + TruncRunes(b, 400)
+	if t == "" {
+		return b
+	}
+	return t + " " + b
 }
 
-// MatchOpenDuplicate checks whether q duplicates an already-open question request
-// in the exact same issue scope. Returns nil when no high-confidence duplicate is found.
+func stripLeadingArticle(s string) string {
+	for _, art := range []string{"the ", "a ", "an "} {
+		if strings.HasPrefix(s, art) {
+			return strings.TrimPrefix(s, art)
+		}
+	}
+	return s
+}
+
+func matchGlossaryDeflection(qNormFull, termNorm string) bool {
+	if qNormFull == "" || termNorm == "" {
+		return false
+	}
+	if qNormFull == termNorm {
+		return true
+	}
+	for _, p := range []string{
+		"what is ", "what are ", "what s ", "whats ",
+		"define ", "definition of ", "meaning of ", "explain ",
+	} {
+		if strings.HasPrefix(qNormFull, p) {
+			rest := strings.TrimPrefix(qNormFull, p)
+			if rest == termNorm || stripLeadingArticle(rest) == termNorm {
+				return true
+			}
+		}
+	}
+	for _, p := range []string{"what does ", "what do "} {
+		if !strings.HasPrefix(qNormFull, p) {
+			continue
+		}
+		after := strings.TrimPrefix(qNormFull, p)
+		for _, suf := range []string{" mean", " stand for", " refer to"} {
+			if strings.HasSuffix(after, suf) {
+				rest := strings.TrimSuffix(after, suf)
+				if rest == termNorm || stripLeadingArticle(rest) == termNorm {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// sameCoreQuestion reports whether two full normalized texts are identical or
+// differ only by neutral question framing words (e.g. "What ..." vs "Which ...",
+// "Should we squash the migrations?" vs "Squash migrations?") with at least 2
+// preserved tokens in the exact same order.
+func sameCoreQuestion(qNorm string, qFrame []string, cNorm string, cFrame []string) bool {
+	if qNorm == "" || cNorm == "" {
+		return false
+	}
+	if qNorm == cNorm {
+		return true
+	}
+	return len(cFrame) >= 2 && slices.Equal(qFrame, cFrame)
+}
+
+// MatchOpenDuplicate checks whether q duplicates an already-open question
+// request in the exact same issue scope (including body and question details).
 func MatchOpenDuplicate(q Query, open []Candidate) *Hit {
 	qFull := queryFullText(q)
 	qNorm := Normalize(qFull)
 	if qNorm == "" {
 		return nil
 	}
-	qToksBase := tokenSet(Tokens(qFull))
-	qAnchors := extractAnchors(qFull)
+	qFrame := framingTokens(qFull)
 	var best *Hit
 	var bestUpdated int64
 	var bestID int64
 
 	for _, c := range open {
-		// Open dedup must stay within the exact same issue scope (both unscoped, or same issue).
 		if q.IssueID != c.IssueID {
 			continue
 		}
-		cText := candidateMatchText(c)
-		cNorm := Normalize(cText)
-		if cNorm == "" {
+		cFull := candidateMatchText(c)
+		cNorm := Normalize(cFull)
+		if !sameCoreQuestion(qNorm, qFrame, cNorm, framingTokens(cFull)) {
 			continue
 		}
-		cAnchors := extractAnchors(cText)
-		if anchorsConflict(qAnchors, cAnchors) {
-			continue
-		}
-
-		score := 0.0
+		score := 0.95
 		if qNorm == cNorm {
 			score = 1.0
-		} else {
-			cToks := tokenSet(Tokens(cText))
-			qToks := qToksBase
-			// When both sides share a PR anchor (e.g. "PR #680" vs "#680"), drop the
-			// redundant literal "pr" prefix token so identical asks match cleanly.
-			if setsOverlap(qAnchors.byKind["pr"], cAnchors.byKind["pr"]) {
-				qToks = withoutToken(qToksBase, "pr")
-				cToks = withoutToken(cToks, "pr")
-			}
-			shared, _, _ := overlapMetrics(qToks, cToks)
-			qOnly := len(qToks) - shared
-			cOnly := len(cToks) - shared
-
-			// Only dedup fuzzy rephrasings when content tokens are identical (differing
-			// only by stopwords/punctuation/pluralization). Never collapse a question
-			// that adds or swaps content words (e.g. "...before shipping" vs
-			// "...before shipping to production", "sessions" vs "cookies").
-			if shared >= 2 && qOnly == 0 && cOnly == 0 {
-				score = 0.95
-			}
-		}
-
-		if score <= 0 {
-			continue
 		}
 		if best == nil || score > best.Score || (score == best.Score && (c.UpdatedAt > bestUpdated || (c.UpdatedAt == bestUpdated && c.ID > bestID))) {
 			h := buildHit(c, KindOpenRequest, score)
@@ -513,8 +385,16 @@ func MatchOpenDuplicate(q Query, open []Candidate) *Hit {
 	return best
 }
 
-// RankPrecedents deterministically scores answered requests, active decisions,
-// and glossary entries against q, returning at most MaxHits high-confidence hits.
+// RankPrecedents scores candidates against q.
+//
+// When opts.IncludeSameIssue is true (advisory context retrieval for wp brief /
+// wp next), it surfaces same-issue, parent-issue, and topic-overlapping
+// answered requests without blocking anything.
+//
+// When opts.IncludeSameIssue is false (pre-ask deflection), it applies strict
+// deterministic matching across the full query text (including Body) so
+// narrower follow-ups, body details, different issues, and ordinary questions
+// mentioning glossary/decision terms are never falsely deflected.
 func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
 	maxHits := opts.MaxHits
 	if maxHits <= 0 {
@@ -524,19 +404,87 @@ func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
 	if minScore <= 0 {
 		minScore = DefaultMinScore
 	}
+	if opts.IncludeSameIssue {
+		return rankAdvisoryAnswered(q, cands, maxHits, minScore)
+	}
+	return rankDeflectionPrecedents(q, cands, maxHits)
+}
 
-	qAll := queryFullText(q)
-	qPrimary := queryPrimaryText(q)
-	qToks := tokenSet(Tokens(qAll))
-	qPrimaryToks := tokenSet(Tokens(qPrimary))
-	allowIssueOnly := opts.IncludeSameIssue
-	if len(qToks) == 0 && (!allowIssueOnly || (q.IssueID <= 0 && q.ParentIssueID <= 0)) {
+func rankAdvisoryAnswered(q Query, cands []Candidate, maxHits int, minScore float64) []Hit {
+	qToks := tokenSet(Tokens(queryFullText(q)))
+	if len(qToks) == 0 && q.IssueID <= 0 && q.ParentIssueID <= 0 {
 		return nil
 	}
-	qNormPrimary := Normalize(qPrimary)
-	qAnchors := extractAnchors(qAll)
-	qPrimaryAnchors := extractAnchors(qPrimary)
-	qIsDef := isDefinitionQuery(qNormPrimary)
+
+	type scoredHit struct {
+		hit       Hit
+		updatedAt int64
+	}
+	byKey := map[string]scoredHit{}
+
+	for _, c := range cands {
+		if c.Kind != KindAnsweredRequest {
+			continue
+		}
+		sameIssue := q.IssueID > 0 && c.IssueID == q.IssueID
+		sameParent := q.ParentIssueID > 0 && c.IssueID == q.ParentIssueID
+		cToks := tokenSet(Tokens(c.Title + " " + c.Body + " " + c.Answer))
+		shared, jacc := overlapMetrics(qToks, cToks)
+
+		var score float64
+		switch {
+		case sameIssue:
+			score = 0.90 + jacc*0.10
+		case sameParent:
+			score = 0.75 + jacc*0.10
+		case shared >= 2:
+			score = 0.35 + jacc*0.50
+		default:
+			continue
+		}
+		if score > 1.0 {
+			score = 1.0
+		}
+		if score < minScore {
+			continue
+		}
+		h := buildHit(c, c.Kind, score)
+		k := fmt.Sprintf("%s:%d", h.Kind, h.ID)
+		if prev, ok := byKey[k]; !ok || h.Score > prev.hit.Score {
+			byKey[k] = scoredHit{hit: h, updatedAt: c.UpdatedAt}
+		}
+	}
+
+	list := make([]scoredHit, 0, len(byKey))
+	for _, s := range byKey {
+		list = append(list, s)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].hit.Score != list[j].hit.Score {
+			return list[i].hit.Score > list[j].hit.Score
+		}
+		if list[i].updatedAt != list[j].updatedAt {
+			return list[i].updatedAt > list[j].updatedAt
+		}
+		return list[i].hit.ID > list[j].hit.ID
+	})
+	if len(list) > maxHits {
+		list = list[:maxHits]
+	}
+	out := make([]Hit, len(list))
+	for i, s := range list {
+		out[i] = s.hit
+	}
+	return out
+}
+
+func rankDeflectionPrecedents(q Query, cands []Candidate, maxHits int) []Hit {
+	qFull := queryFullText(q)
+	qNormFull := Normalize(qFull)
+	if qNormFull == "" {
+		return nil
+	}
+	qFrameToks := framingTokens(qFull)
 
 	type scoredHit struct {
 		hit       Hit
@@ -548,139 +496,60 @@ func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
 		if c.Kind == KindOpenRequest {
 			continue
 		}
-		cText := c.Title + " " + c.Body
-		cAnchors := extractAnchors(cText)
-		if c.Kind == KindAnsweredRequest && len(qPrimaryToks) > 0 && anchorsConflict(qPrimaryAnchors, cAnchors) {
-			continue
-		}
-
-		cTitleNorm := Normalize(c.Title)
-		cTitleToks := tokenSet(Tokens(c.Title))
-		cBodyToks := tokenSet(Tokens(c.Body + " " + c.Answer))
-		cAllToks := make(map[string]bool, len(cTitleToks)+len(cBodyToks))
-		for t := range cTitleToks {
-			cAllToks[t] = true
-		}
-		for t := range cBodyToks {
-			cAllToks[t] = true
-		}
-		qToksEff := qToks
-		qPrimaryToksEff := qPrimaryToks
-		if setsOverlap(qAnchors.byKind["pr"], cAnchors.byKind["pr"]) {
-			qToksEff = withoutToken(qToks, "pr")
-			qPrimaryToksEff = withoutToken(qPrimaryToks, "pr")
-			cTitleToks = withoutToken(cTitleToks, "pr")
-			cAllToks = withoutToken(cAllToks, "pr")
-		}
-
-		titleShared, titleJacc, titleCont := overlapMetrics(qToksEff, cTitleToks)
-		bodyShared, _, bodyCont := overlapMetrics(qToksEff, cBodyToks)
-		allShared, allJacc, _ := overlapMetrics(qToksEff, cAllToks)
-		primTitleShared, primJacc, _ := overlapMetrics(qPrimaryToksEff, cTitleToks)
-		primAllShared, _, _ := overlapMetrics(qPrimaryToksEff, cAllToks)
-
-		exactTitle := cTitleNorm != "" && qNormPrimary != "" && qNormPrimary == cTitleNorm
-
-		glossaryDefMatch := false
-		if c.Kind == KindGlossary {
-			glossaryDefMatch = qIsDef && titleShared > 0 && titleShared == len(cTitleToks) && extraNonDefinitionTokens(qPrimaryToks, cTitleToks) == 0
-			glossaryQualified := exactTitle || glossaryDefMatch || (primJacc >= 0.75 && titleShared > 0) || (bodyShared >= 2 && allShared >= 3)
-			if !glossaryQualified {
+		var score float64
+		switch c.Kind {
+		case KindAnsweredRequest:
+			if !strings.EqualFold(q.ProjectKey, c.ProjectKey) {
 				continue
 			}
-		}
-
-		sameIssue := c.Kind == KindAnsweredRequest && q.IssueID > 0 && c.IssueID == q.IssueID
-		sameParent := c.Kind == KindAnsweredRequest && q.ParentIssueID > 0 && c.IssueID == q.ParentIssueID
-		issueOnlyMatch := allowIssueOnly && (sameIssue || sameParent)
-		strongAnchor := setsOverlap(qAnchors.strong, cAnchors.strong)
-		nonAnchorShared := countNonAnchorShared(qToks, cAllToks, qAnchors, cAnchors)
-		nonAnchorOK := !strongAnchor || nonAnchorShared >= 1
-
-		qualified := false
-		switch c.Kind {
-		case KindGlossary:
-			qualified = true
-		case KindAnsweredRequest:
-			if exactTitle || issueOnlyMatch {
-				qualified = true
-			} else if allowIssueOnly {
-				// Context retrieval (wp brief / wp next): allow broader topic overlap.
-				qualified = allShared >= 2 && nonAnchorOK
-			} else if len(qPrimaryToksEff) > 0 && nonAnchorOK {
-				// Deflection mode: require the answered question's title tokens to be
-				// present in the new question AND every content token of the new
-				// question to be covered by the answered request (title/body/answer),
-				// so swapping or adding an unaddressed qualifier (e.g. "eviction" vs
-				// "invalidation", or "...in tests") never deflects a distinct follow-up.
-				qPrimMissing := len(qPrimaryToksEff) - primAllShared
-				cTitleMissing := len(cTitleToks) - primTitleShared
-				minTitleShared := 2
-				if len(qPrimaryToksEff) == 1 && len(cTitleToks) == 1 && !strongAnchor {
-					minTitleShared = 1
+			sameIssue := q.IssueID > 0 && c.IssueID == q.IssueID
+			sameParent := q.ParentIssueID > 0 && c.IssueID == q.ParentIssueID
+			projectWide := c.IssueID == 0
+			if q.IssueID > 0 {
+				if !sameIssue && !sameParent && !projectWide {
+					continue
 				}
-				qualified = qPrimMissing == 0 && cTitleMissing == 0 && primTitleShared >= minTitleShared
+			} else if !projectWide {
+				continue
 			}
+			cFull := candidateMatchText(c)
+			cNormFull := Normalize(cFull)
+			if !sameCoreQuestion(qNormFull, qFrameToks, cNormFull, framingTokens(cFull)) {
+				continue
+			}
+			switch {
+			case sameIssue:
+				score = 1.0
+			case sameParent:
+				score = 0.95
+			default:
+				score = 0.90
+			}
+
+		case KindDecision:
+			if c.ProjectKey != "" && !strings.EqualFold(q.ProjectKey, c.ProjectKey) {
+				continue
+			}
+			cTitleNorm := Normalize(c.Title)
+			if !sameCoreQuestion(qNormFull, qFrameToks, cTitleNorm, framingTokens(c.Title)) {
+				continue
+			}
+			if qNormFull == cTitleNorm {
+				score = 0.95
+			} else {
+				score = 0.85
+			}
+
+		case KindGlossary:
+			if c.ProjectKey != "" && !strings.EqualFold(q.ProjectKey, c.ProjectKey) {
+				continue
+			}
+			if !matchGlossaryDeflection(qNormFull, Normalize(c.Title)) {
+				continue
+			}
+			score = 0.90
+
 		default:
-			// Decisions / principles: require exact title, all tokens of a multi-word
-			// decision title appearing in the query, or strong multi-token title overlap.
-			qualified = exactTitle ||
-				(nonAnchorOK && ((titleShared >= 3 && titleCont >= 0.60) ||
-					(len(cTitleToks) >= 2 && titleShared == len(cTitleToks) && allShared >= 2)))
-		}
-		if !qualified {
-			continue
-		}
-
-		// Weighted deterministic score: title overlap (2x weight) + body/answer overlap (1x weight).
-		// Require at least 2 tokens on both sides before applying containment so a 1-word title
-		// mentioned incidentally in a longer question does not score 0.50+ on containment alone.
-		effTitleCont := 0.0
-		if len(cTitleToks) >= 2 && len(qToks) >= 2 {
-			effTitleCont = titleCont * 0.65
-		}
-		titleSignal := maxFloat(titleJacc, maxFloat(effTitleCont, primJacc))
-		bodySignal := bodyCont * 0.5
-		score := (2.0*titleSignal + 1.0*bodySignal) / 3.0
-		score += allJacc * 0.25
-
-		if exactTitle {
-			score += 0.35
-		}
-		if glossaryDefMatch {
-			score += 0.45
-		}
-		if sameIssue {
-			if allowIssueOnly {
-				score += 0.45
-			} else {
-				score += 0.15
-			}
-		} else if sameParent {
-			if allowIssueOnly {
-				score += 0.36
-			} else {
-				score += 0.10
-			}
-		}
-		if strongAnchor && nonAnchorShared >= 1 {
-			score += 0.15
-		}
-		if c.FTSRank > 0 {
-			bonus := c.FTSRank * 0.05
-			if bonus > 0.10 {
-				bonus = 0.10
-			}
-			score += bonus
-		}
-		if score > 1.0 {
-			score = 1.0
-		}
-		if score < minScore {
-			continue
-		}
-		// Require at least 1 meaningful body/title overlap unless issue-only context retrieval is requested.
-		if titleShared == 0 && bodyShared == 0 && !issueOnlyMatch {
 			continue
 		}
 
@@ -712,13 +581,6 @@ func RankPrecedents(q Query, cands []Candidate, opts RankOptions) []Hit {
 		out[i] = s.hit
 	}
 	return out
-}
-
-func maxFloat(a, b float64) float64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func buildHit(c Candidate, kind string, score float64) Hit {
@@ -935,7 +797,8 @@ func formatHitLine(h Hit, titleCap, summaryCap int) string {
 }
 
 // FormatAnsweredBlock renders up to maxItems compact answered requests under
-// header, strictly bounded to at most maxChars bytes (default 500).
+// header, strictly bounded to at most maxChars bytes (default 500). Returns ""
+// if no entry fits within maxChars (never returns a bare header with zero entries).
 func FormatAnsweredBlock(header string, items []AnsweredSummary, maxItems, maxChars int) string {
 	if len(items) == 0 {
 		return ""
@@ -955,7 +818,7 @@ func FormatAnsweredBlock(header string, items []AnsweredSummary, maxItems, maxCh
 			header += "\n"
 		}
 		if len(header) >= maxChars {
-			return truncBytes(header, maxChars)
+			return ""
 		}
 		b.WriteString(header)
 	}

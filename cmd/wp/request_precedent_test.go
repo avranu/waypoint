@@ -61,6 +61,12 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 		t.Fatalf("expected precedent deflection:\n%s", deflectOut)
 	}
 
+	// 5087.1: Same title with -d details that narrow/change the question must NOT deflect.
+	bodyOut := s.wp("request", "ask", "Which cache eviction strategy should we use?", "--issue", iss.Key, "-d", "for unit tests only")
+	if !strings.Contains(bodyOut, "Filed ") {
+		t.Fatalf("ask with -d details should not deflect:\n%s", bodyOut)
+	}
+
 	// Re-running with --new overrides precedent and files anyway.
 	overrideOut := s.wp("request", "ask", "--new", "Which cache eviction strategy should we use?", "--issue", iss.Key)
 	if !strings.Contains(overrideOut, "Filed ") {
@@ -141,12 +147,18 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 	}
 }
 
-func TestCheckAskPrecedentErrorHandling(t *testing.T) {
-	// 5040.9: 500 or invalid JSON from /api/v1/requests/precedent must fail closed (return error),
-	// whereas 404 from an older server degrades gracefully.
+func TestFileRequestPrecedentDeflectionAndErrors(t *testing.T) {
+	// Single-round-trip POST /api/v1/requests handling:
+	// - 409 precedent_match prints hints and exits nil (both text and --json)
+	// - 500 or invalid JSON fails closed (returns error)
+	var hits int
 	status := http.StatusInternalServerError
 	body := `{"error":"boom"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.URL.Path != "/api/v1/requests" {
+			t.Errorf("unexpected extra request to %s %s; wp request ask must use a single POST /api/v1/requests", r.Method, r.URL.Path)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
@@ -159,24 +171,39 @@ func TestCheckAskPrecedentErrorHandling(t *testing.T) {
 
 	var outB, errB strings.Builder
 	c := &cli{out: &outB, err: &errB}
-	reqBody := map[string]any{"title": "Which cache?", "body": ""}
+	reqBody := map[string]any{"kind": "question", "title": "Which cache?", "body": ""}
 
 	// 500 -> fail closed
-	if deflected, err := c.checkAskPrecedent(reqBody); err == nil || deflected {
-		t.Fatalf("500 response: deflected=%v err=%v, want non-nil error", deflected, err)
+	if err := c.fileRequest(reqBody); err == nil {
+		t.Fatalf("500 response: want non-nil error")
 	}
 
-	// 200 with invalid JSON -> fail closed
-	status = http.StatusOK
-	body = `{not-json`
-	if deflected, err := c.checkAskPrecedent(reqBody); err == nil || deflected {
-		t.Fatalf("invalid JSON response: deflected=%v err=%v, want non-nil error", deflected, err)
+	// 409 precedent_match with invalid JSON -> fail closed
+	status = http.StatusConflict
+	body = `{"code":"precedent_match","hint_text":"- [answered] WP:R-1 Which cache? -> LRU"}`
+	outB.Reset()
+	if err := c.fileRequest(reqBody); err != nil {
+		t.Fatalf("409 precedent_match text: %v", err)
+	}
+	if !strings.Contains(outB.String(), "Existing precedent matches") || !strings.Contains(outB.String(), "WP:R-1") || !strings.Contains(outB.String(), "--new") {
+		t.Fatalf("unexpected text deflection output:\n%s", outB.String())
 	}
 
-	// 404 (older server) -> degrade gracefully
-	status = http.StatusNotFound
-	body = `{"error":"not found"}`
-	if deflected, err := c.checkAskPrecedent(reqBody); err != nil || deflected {
-		t.Fatalf("404 response: deflected=%v err=%v, want (false, nil)", deflected, err)
+	// 409 precedent_match with --json
+	c.asJSON = true
+	outB.Reset()
+	if err := c.fileRequest(reqBody); err != nil {
+		t.Fatalf("409 precedent_match json: %v", err)
+	}
+	var deflected map[string]any
+	if err := json.Unmarshal([]byte(outB.String()), &deflected); err != nil {
+		t.Fatalf("decode json deflection: %v\n%s", err, outB.String())
+	}
+	if deflected["deflected"] != true || deflected["filed"] != false {
+		t.Fatalf("unexpected json deflection payload: %+v", deflected)
+	}
+
+	if hits != 3 {
+		t.Fatalf("expected exactly 3 single-round-trip POST /api/v1/requests calls, got %d", hits)
 	}
 }

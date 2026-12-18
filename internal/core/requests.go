@@ -321,7 +321,12 @@ type RequestInput struct {
 	Blocking bool `json:"blocking"`
 	// ClosesWhen: conditions that close the request when one holds (WP-126).
 	ClosesWhen []WatchInput `json:"closes_when"`
-	// Force skips pre-ask open-request dedup (WP-2515).
+	// CheckPrecedent runs pre-ask open-request dedup and precedent deflection
+	// before filing a question request (WP-2515). Set by agent-facing API/MCP
+	// entry points; internal system workflows (fan-outs, babysitters, CI faults,
+	// automations) leave it false so system approval gates are never deflected.
+	CheckPrecedent bool `json:"-"`
+	// Force skips pre-ask open-request dedup and precedent deflection (WP-2515).
 	Force   bool   `json:"force,omitempty"`
 	Source  string `json:"-"` // requestAuto: filed by Waypoint from the end of a turn (WP-96)
 	envRead *EnvReadAsk
@@ -949,20 +954,16 @@ func (s *Service) CreateRequest(ctx context.Context, actor *Actor, in RequestInp
 	if err := actor.CanWrite(); err != nil {
 		return nil, false, err
 	}
-	if strings.TrimSpace(in.Kind) == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" &&
+	if in.CheckPrecedent && strings.TrimSpace(in.Kind) == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" &&
 		strings.TrimSpace(in.Title) != "" && len(in.Body) <= maxRequestBody && actor.Need(PermRequestsCreate) == nil {
 		if _, qerr := checkQuestions(in.Questions); qerr == nil {
-			qText := ""
-			if len(in.Questions) > 0 {
-				qText = in.Questions[0].Question
-			}
 			// Run deterministic answered/decision/glossary precedent lookup before filing.
 			// Fail closed on lookup errors so transient DB/FTS failures do not silently
 			// bypass precedent deflection. When an open duplicate exists, let
 			// createRequestTx handle open dedup authoritatively.
 			res, lerr := s.LookupPrecedent(ctx, actor, PrecedentLookupInput{
 				Title:       in.Title,
-				Question:    qText,
+				Question:    joinQuestionsText(in.Questions),
 				Body:        in.Body,
 				Project:     in.Project,
 				Issue:       in.Issue,
@@ -1142,7 +1143,7 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			return 0, false, err
 		}
 	}
-	if in.Kind == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" {
+	if in.CheckPrecedent && in.Kind == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" {
 		if dupID, ok, err := s.findOpenDuplicateQuestionTx(ctx, t, actor, projectID, issueID, in, at); err != nil {
 			return 0, false, err
 		} else if ok {

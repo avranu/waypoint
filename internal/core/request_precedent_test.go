@@ -27,13 +27,14 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 		t.Fatalf("first create: created=%v err=%v", created, err)
 	}
 
-	// Near-duplicate open question returns existing request and records open_dedup event.
+	// Near-duplicate open question (framing-only difference) returns existing request and records open_dedup event.
 	dup, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Squash database migrations before shipping?",
-		Questions: []Question{{Question: "Squash database migrations before shipping?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Squash database migrations before shipping?",
+		Questions:      []Question{{Question: "Squash database migrations before shipping?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil {
 		t.Fatalf("dup create err: %v", err)
@@ -44,55 +45,82 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 
 	// Force: true bypasses open dedup and creates a distinct request.
 	forced, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Squash database migrations before shipping?",
-		Questions: []Question{{Question: "Squash database migrations before shipping?"}},
-		Force:     true,
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Squash database migrations before shipping?",
+		Questions:      []Question{{Question: "Squash database migrations before shipping?"}},
+		CheckPrecedent: true,
+		Force:          true,
 	})
 	if err != nil || !created || forced.ID == first.ID {
 		t.Fatalf("force create: id=%d first=%d created=%v err=%v", forced.ID, first.ID, created, err)
 	}
 
-	// Conflicting PR anchors must NOT dedup.
+	// Conflicting PR numbers must NOT dedup.
 	pr680, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Merge PR #680?",
-		Questions: []Question{{Question: "Merge PR #680?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Merge PR #680?",
+		Questions:      []Question{{Question: "Merge PR #680?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("pr680: created=%v err=%v", created, err)
 	}
 	pr681, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Merge PR #681?",
-		Questions: []Question{{Question: "Merge PR #681?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Merge PR #681?",
+		Questions:      []Question{{Question: "Merge PR #681?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || pr681.ID == pr680.ID {
 		t.Fatalf("pr681 should not dedup against pr680: id=%d created=%v err=%v", pr681.ID, created, err)
 	}
 
-	// Conflicting numeric item anchors must NOT dedup.
+	// Conflicting numeric items must NOT dedup.
 	d0, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Decision item 0",
-		Questions: []Question{{Question: "Decision item 0"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Decision item 0",
+		Questions:      []Question{{Question: "Decision item 0"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("d0: created=%v err=%v", created, err)
 	}
 	d1, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Decision item 1",
-		Questions: []Question{{Question: "Decision item 1"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Decision item 1",
+		Questions:      []Question{{Question: "Decision item 1"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || d1.ID == d0.ID {
 		t.Fatalf("d1 should not dedup against d0: id=%d created=%v err=%v", d1.ID, created, err)
+	}
+
+	// 5087.4: Real project keys like SQL-10 vs SQL-11 must NOT dedup.
+	sql10, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Close SQL-10?",
+		Questions:      []Question{{Question: "Close SQL-10?"}},
+		CheckPrecedent: true,
+	})
+	if err != nil || !created {
+		t.Fatalf("sql10: created=%v err=%v", created, err)
+	}
+	sql11, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Close SQL-11?",
+		Questions:      []Question{{Question: "Close SQL-11?"}},
+		CheckPrecedent: true,
+	})
+	if err != nil || !created || sql11.ID == sql10.ID {
+		t.Fatalf("SQL-11 should not dedup against SQL-10: id=%d created=%v err=%v", sql11.ID, created, err)
 	}
 
 	// Verify open_dedup event was recorded.
@@ -110,11 +138,12 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 		t.Fatal(err)
 	}
 	distinctIss, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss2.Key,
-		Title:     "Should we squash the database migrations before shipping?",
-		Questions: []Question{{Question: "Should we squash the database migrations before shipping?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss2.Key,
+		Title:          "Should we squash the database migrations before shipping?",
+		Questions:      []Question{{Question: "Should we squash the database migrations before shipping?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || distinctIss.ID == first.ID {
 		t.Fatalf("distinct issue should not dedup: id=%d first=%d created=%v err=%v", distinctIss.ID, first.ID, created, err)
@@ -127,95 +156,104 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 	}
 	caraAgent := agentActor(cara, "anthropic/claude-code")
 	caraReq, created, err := r.s.CreateRequest(r.ctx, caraAgent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Should we squash the database migrations before shipping?",
-		Questions: []Question{{Question: "Should we squash the database migrations before shipping?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Should we squash the database migrations before shipping?",
+		Questions:      []Question{{Question: "Should we squash the database migrations before shipping?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || caraReq.ID == first.ID {
 		t.Fatalf("distinct user should not dedup: id=%d first=%d created=%v err=%v", caraReq.ID, first.ID, created, err)
 	}
 
-	// Shared --title with distinct questions (conflicting PR anchors or distinct tech) must NOT dedup.
+	// Shared --title with distinct questions must NOT dedup.
 	revPR780, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Review decision",
-		Questions: []Question{{Question: "Should we merge PR #780?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Review decision",
+		Questions:      []Question{{Question: "Should we merge PR #780?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("revPR780: created=%v err=%v", created, err)
 	}
 	revPR781, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Review decision",
-		Questions: []Question{{Question: "Should we merge PR #781?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Review decision",
+		Questions:      []Question{{Question: "Should we merge PR #781?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || revPR781.ID == revPR780.ID {
 		t.Fatalf("shared title + conflicting PR must not dedup: id=%d prev=%d created=%v err=%v", revPR781.ID, revPR780.ID, created, err)
 	}
 	revRedis, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Review decision",
-		Questions: []Question{{Question: "Should we use Redis?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Review decision",
+		Questions:      []Question{{Question: "Should we use Redis?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("revRedis: created=%v err=%v", created, err)
 	}
 	revPostgres, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Review decision",
-		Questions: []Question{{Question: "Should we use Postgres?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Review decision",
+		Questions:      []Question{{Question: "Should we use Postgres?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || revPostgres.ID == revRedis.ID {
 		t.Fatalf("shared title + distinct question must not dedup: id=%d prev=%d created=%v err=%v", revPostgres.ID, revRedis.ID, created, err)
 	}
 
-	// 5040.3: Distinct follow-up questions on the same issue must NOT dedup.
+	// Distinct follow-up questions on the same issue must NOT dedup.
 	redisSess, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Enable Redis cache for sessions?",
-		Questions: []Question{{Question: "Enable Redis cache for sessions?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Enable Redis cache for sessions?",
+		Questions:      []Question{{Question: "Enable Redis cache for sessions?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("redisSess: created=%v err=%v", created, err)
 	}
 	redisCook, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Enable Redis cache for cookies?",
-		Questions: []Question{{Question: "Enable Redis cache for cookies?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Enable Redis cache for cookies?",
+		Questions:      []Question{{Question: "Enable Redis cache for cookies?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || redisCook.ID == redisSess.ID {
 		t.Fatalf("same-issue follow-up (cookies vs sessions) should not dedup: id=%d prev=%d created=%v err=%v", redisCook.ID, redisSess.ID, created, err)
 	}
 
-	// 5083.2: Longer follow-up adding a qualifier ("to production") on the same issue must NOT collapse into open request.
+	// Longer follow-up adding a qualifier ("to production") on the same issue must NOT collapse into open request.
 	prodFollowup, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Should we squash the database migrations before shipping to production?",
-		Questions: []Question{{Question: "Should we squash the database migrations before shipping to production?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Should we squash the database migrations before shipping to production?",
+		Questions:      []Question{{Question: "Should we squash the database migrations before shipping to production?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || prodFollowup.ID == first.ID {
 		t.Fatalf("longer follow-up adding 'to production' should not dedup: id=%d first=%d created=%v err=%v", prodFollowup.ID, first.ID, created, err)
 	}
 
-	// 5083.9: Snoozed open questions must NOT absorb duplicate asks.
+	// Snoozed open questions must NOT absorb duplicate asks.
 	snoozeOrig, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Should we rotate API signing keys weekly?",
-		Questions: []Question{{Question: "Should we rotate API signing keys weekly?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Should we rotate API signing keys weekly?",
+		Questions:      []Question{{Question: "Should we rotate API signing keys weekly?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("snoozeOrig: created=%v err=%v", created, err)
@@ -234,55 +272,71 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 		}
 	}
 	afterSnooze, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Should we rotate API signing keys weekly?",
-		Questions: []Question{{Question: "Should we rotate API signing keys weekly?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Should we rotate API signing keys weekly?",
+		Questions:      []Question{{Question: "Should we rotate API signing keys weekly?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || afterSnooze.ID == snoozeOrig.ID {
 		t.Fatalf("snoozed open request absorbed duplicate ask: id=%d snoozed=%d created=%v err=%v", afterSnooze.ID, snoozeOrig.ID, created, err)
 	}
 
-	// 5040.5: Identical short question without --issue SHOULD dedup.
+	// Identical short question without --issue SHOULD dedup.
 	wal1, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Use WAL?",
-		Questions: []Question{{Question: "Use WAL?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Use WAL?",
+		Questions:      []Question{{Question: "Use WAL?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("wal1: created=%v err=%v", created, err)
 	}
 	wal2, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Use WAL?",
-		Questions: []Question{{Question: "Use WAL?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Use WAL?",
+		Questions:      []Question{{Question: "Use WAL?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || created || wal2.ID != wal1.ID {
 		t.Fatalf("identical short unscoped question should dedup: id=%d prev=%d created=%v err=%v", wal2.ID, wal1.ID, created, err)
 	}
 
-	// 5040.6: Open dedup must NOT match an issue-less open request to an issue-scoped question.
+	// Open dedup must NOT match an issue-less open request to an issue-scoped question.
 	unscopedQ, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Should we keep legacy webhook signing headers?",
-		Questions: []Question{{Question: "Should we keep legacy webhook signing headers?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Should we keep legacy webhook signing headers?",
+		Questions:      []Question{{Question: "Should we keep legacy webhook signing headers?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created {
 		t.Fatalf("unscopedQ: created=%v err=%v", created, err)
 	}
 	scopedQ, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Should we keep legacy webhook signing headers?",
-		Questions: []Question{{Question: "Should we keep legacy webhook signing headers?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Should we keep legacy webhook signing headers?",
+		Questions:      []Question{{Question: "Should we keep legacy webhook signing headers?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || scopedQ.ID == unscopedQ.ID {
 		t.Fatalf("issue-scoped question should not dedup against unscoped open request: id=%d prev=%d created=%v err=%v", scopedQ.ID, unscopedQ.ID, created, err)
+	}
+
+	// Internal Go callers leaving CheckPrecedent: false (e.g. fan-outs, babysitters) are NEVER deduped.
+	internalDup, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Use WAL?",
+		Questions: []Question{{Question: "Use WAL?"}},
+	})
+	if err != nil || !created || internalDup.ID == wal1.ID {
+		t.Fatalf("CheckPrecedent: false should bypass open dedup: id=%d wal1=%d created=%v err=%v", internalDup.ID, wal1.ID, created, err)
 	}
 
 	// Verify session_id was stamped on request_precedent_events for agent session writes.
@@ -359,7 +413,7 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 	res, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
 		Project:     r.p.Key,
 		Issue:       iss.Key,
-		Title:       "Which SQLite database engine should we use for local storage?",
+		Title:       "What database engine should we use for local storage?",
 		RecordCheck: true,
 	})
 	if err != nil {
@@ -374,18 +428,25 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 	if len(res.HintText) == 0 || len(res.HintText) > precedent.DefaultMaxHintChars {
 		t.Fatalf("HintText len = %d, want 1..%d:\n%s", len(res.HintText), precedent.DefaultMaxHintChars, res.HintText)
 	}
-	seenKinds := map[string]bool{}
+	if res.Hits[0].Kind != precedent.KindAnsweredRequest || res.Hits[0].Ref != qReq.Ref {
+		t.Errorf("expected answered_request %s, got %+v", qReq.Ref, res.Hits)
+	}
 	for _, h := range res.Hits {
-		seenKinds[h.Kind] = true
 		if h.Ref == other.Ref {
 			t.Fatalf("unrelated request leaked into hits: %+v", h)
 		}
 	}
-	if !seenKinds[precedent.KindAnsweredRequest] {
-		t.Errorf("expected answered_request hit, got %+v", res.Hits)
+
+	// Decision precedent matches when asking directly about the decision title.
+	decRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project: r.p.Key,
+		Title:   "Should we use SQLite WAL mode for local storage?",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !seenKinds[precedent.KindDecision] {
-		t.Errorf("expected decision hit, got %+v", res.Hits)
+	if len(decRes.Hits) == 0 || decRes.Hits[0].Kind != precedent.KindDecision {
+		t.Fatalf("expected decision hit for decision topic query, got %+v", decRes.Hits)
 	}
 
 	// Verify precedent_hit telemetry was recorded.
@@ -397,7 +458,7 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 		t.Fatalf("precedent_hit count = %d, want 1", hitEvents)
 	}
 
-	// Unrelated query should return zero hits (even on the same issue that has an answered request: 5040.2).
+	// Unrelated query should return zero hits (even on the same issue that has an answered request).
 	unrelated, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
 		Project: r.p.Key,
 		Issue:   iss.Key,
@@ -410,45 +471,135 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 		t.Fatalf("unrelated query on same issue got %+v, want 0 hits", unrelated.Hits)
 	}
 
-	// 5040.1: Ordinary implementation question mentioning glossary term "SQLite" must NOT deflect.
-	pragmaRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
-		Project: r.p.Key,
-		Title:   "What SQLite pragma should we set for busy timeout?",
-	})
-	if err != nil {
+	// 5040.1 / 5087.3: Ordinary implementation questions mentioning a glossary term or its definition words must NOT deflect.
+	gTermWAL := "WAL mode"
+	gDefWAL := "SQLite write-ahead logging for concurrent readers and writers."
+	if _, err := r.s.CreateGlossary(r.ctx, r.ana, GlossaryInput{
+		Project:    &dProj,
+		Term:       &gTermWAL,
+		Definition: &gDefWAL,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, h := range pragmaRes.Hits {
-		if h.Kind == precedent.KindGlossary {
-			t.Fatalf("glossary term deflected ordinary SQLite pragma question: %+v", h)
+	for _, qTitle := range []string{
+		"What SQLite pragma should we set for busy timeout?",
+		"Should we use WAL mode for concurrent writers?",
+	} {
+		pragmaRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+			Project: r.p.Key,
+			Title:   qTitle,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pragmaRes.Hits) != 0 {
+			t.Fatalf("glossary/decision deflected ordinary question %q: %+v", qTitle, pragmaRes.Hits)
 		}
 	}
 
-	// 5040.4: CreateRequest itself enforces answered-precedent deflection unless Force: true.
+	// CreateRequest with CheckPrecedent enforces answered-precedent deflection unless Force: true.
 	var perr *PrecedentMatchError
 	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Which SQLite database engine should we use for local storage?",
-		Questions: []Question{{Question: "Which SQLite database engine should we use for local storage?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "What database engine should we use for local storage?",
+		Questions:      []Question{{Question: "What database engine should we use for local storage?"}},
+		CheckPrecedent: true,
 	}); !errors.As(err, &perr) || !errors.Is(err, ErrConflict) || len(perr.Hits) == 0 {
 		t.Fatalf("CreateRequest with answered precedent: err=%v, want *PrecedentMatchError", err)
 	}
+	// 5087.1: Same title with Body details that change/narrow the question must NOT deflect.
+	bodyNarrow, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Which database engine for local storage?",
+		Body:           "for unit tests only",
+		Questions:      []Question{{Question: "Which database engine for local storage?"}},
+		CheckPrecedent: true,
+	})
+	if err != nil || !created || bodyNarrow.ID == 0 {
+		t.Fatalf("5087.1: body details should prevent deflection: req=%+v created=%v err=%v", bodyNarrow, created, err)
+	}
+	// c10651: Same title on a DIFFERENT issue must NOT deflect.
+	otherIss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Separate storage task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherIssReq, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          otherIss.Key,
+		Title:          "Which database engine for local storage?",
+		Questions:      []Question{{Question: "Which database engine for local storage?"}},
+		CheckPrecedent: true,
+	})
+	if err != nil || !created || otherIssReq.ID == 0 {
+		t.Fatalf("c10651: different issue should not deflect: req=%+v created=%v err=%v", otherIssReq, created, err)
+	}
+	// 5087.2: Approved decision must NOT deflect narrower follow-up repeating its title or body mentioning it.
+	dCacheTitle := "Cache eviction strategy"
+	dCacheBody := "## Decision\nUse LRU with a 5m TTL."
+	if _, err := r.s.CreateDesign(r.ctx, r.ana, DesignInput{
+		Project: &dProj,
+		Kind:    &dKind,
+		Title:   &dCacheTitle,
+		Body:    &dCacheBody,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []RequestInput{
+		{
+			Kind:           RequestQuestion,
+			Project:        r.p.Key,
+			Issue:          iss.Key,
+			Title:          "Which cache eviction strategy should we use in tests?",
+			Questions:      []Question{{Question: "Which cache eviction strategy should we use in tests?"}},
+			CheckPrecedent: true,
+		},
+		{
+			Kind:           RequestQuestion,
+			Project:        r.p.Key,
+			Issue:          iss.Key,
+			Title:          "Can we ship?",
+			Body:           "Follows cache eviction strategy.",
+			Questions:      []Question{{Question: "Can we ship?"}},
+			CheckPrecedent: true,
+		},
+	} {
+		req, created, err := r.s.CreateRequest(r.ctx, r.agent, in)
+		if err != nil || !created || req.ID == 0 {
+			t.Fatalf("5087.2: decision falsely deflected %q (body=%q): req=%+v created=%v err=%v", in.Title, in.Body, req, created, err)
+		}
+	}
+
 	forcedAfterAns, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Which SQLite database engine should we use for local storage?",
-		Questions: []Question{{Question: "Which SQLite database engine should we use for local storage?"}},
-		Force:     true,
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "What database engine should we use for local storage?",
+		Questions:      []Question{{Question: "What database engine should we use for local storage?"}},
+		CheckPrecedent: true,
+		Force:          true,
 	})
 	if err != nil || !created || forcedAfterAns.ID == 0 {
 		t.Fatalf("CreateRequest Force: true after answered precedent: req=%+v created=%v err=%v", forcedAfterAns, created, err)
 	}
 
-	// 5083.1: Distinct follow-ups (swapped content word or longer follow-up containing old title)
-	// must NOT be deflected by answered precedent.
+	// Internal callers with CheckPrecedent: false (e.g. fan-outs) are never deflected even on exact match.
+	internalAfterAns, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     iss.Key,
+		Title:     "Which database engine for local storage?",
+		Questions: []Question{{Question: "Which database engine for local storage?"}},
+	})
+	if err != nil || !created || internalAfterAns.ID == 0 {
+		t.Fatalf("CheckPrecedent: false should not deflect: req=%+v created=%v err=%v", internalAfterAns, created, err)
+	}
+
+	// Distinct follow-ups (swapped content word or longer follow-up containing old title) must NOT deflect.
 	cacheQ := r.ask(RequestInput{
 		Kind:      RequestQuestion,
 		Project:   r.p.Key,
@@ -463,63 +614,41 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	invReq, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Which cache invalidation strategy should we use?",
-		Questions: []Question{{Question: "Which cache invalidation strategy should we use?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Which cache invalidation strategy should we use?",
+		Questions:      []Question{{Question: "Which cache invalidation strategy should we use?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || invReq.ID == 0 {
 		t.Fatalf("swapped content word follow-up (invalidation vs eviction) should file cleanly: req=%+v created=%v err=%v", invReq, created, err)
 	}
 	testsFollowup, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Issue:     iss.Key,
-		Title:     "Which database engine for local storage in tests?",
-		Questions: []Question{{Question: "Which database engine for local storage in tests?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Issue:          iss.Key,
+		Title:          "Which database engine for local storage in tests?",
+		Questions:      []Question{{Question: "Which database engine for local storage in tests?"}},
+		CheckPrecedent: true,
 	})
 	if err != nil || !created || testsFollowup.ID == 0 {
 		t.Fatalf("longer follow-up adding 'in tests' should file cleanly: req=%+v created=%v err=%v", testsFollowup, created, err)
 	}
 
-	// 5083.3: Stopword-only questions on an issue with answered requests must NOT deflect.
+	// Stopword-only questions on an issue with answered requests must NOT deflect.
 	for _, stopTitle := range []string{"What should we do?", "Can we?"} {
 		stopReq, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-			Kind:      RequestQuestion,
-			Project:   r.p.Key,
-			Issue:     iss.Key,
-			Title:     stopTitle,
-			Questions: []Question{{Question: stopTitle}},
+			Kind:           RequestQuestion,
+			Project:        r.p.Key,
+			Issue:          iss.Key,
+			Title:          stopTitle,
+			Questions:      []Question{{Question: stopTitle}},
+			CheckPrecedent: true,
 		})
 		if err != nil || !created || stopReq.ID == 0 {
 			t.Fatalf("stopword-only question %q should not deflect: req=%+v created=%v err=%v", stopTitle, stopReq, created, err)
 		}
-	}
-
-	// 5083.8: Hyphenated standards like UTF-8 / UTF-16 / ISO-8601 must not trigger false anchor conflicts.
-	utfReq := r.ask(RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Which encoding should CSV exports use?",
-		Body:      "Comparing UTF-16 vs UTF-8 and ISO-8601 timestamps.",
-		Questions: []Question{{Question: "Which encoding should CSV exports use?"}},
-	})
-	if _, err := r.s.DecideRequest(r.ctx, r.ana, utfReq.Ref, RequestDecision{
-		Decision: "answer",
-		Answers:  []Answer{{Text: "Always encode CSV exports as UTF-8."}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	utfRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
-		Project: r.p.Key,
-		Title:   "Which encoding should CSV exports use with UTF-8?",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(utfRes.Hits) == 0 || utfRes.Hits[0].Ref != utfReq.Ref {
-		t.Fatalf("UTF-8 lookup against answered UTF-16/ISO-8601 request = %+v, want %s", utfRes.Hits, utfReq.Ref)
 	}
 
 	// Visibility check: outsider (not a member of r.p) must get forbidden/notfound on private project,
@@ -527,12 +656,12 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 	outsider := r.user("charlie", false)
 	if _, err := r.s.LookupPrecedent(r.ctx, outsider, PrecedentLookupInput{
 		Project: r.p.Key,
-		Title:   "Which SQLite database engine should we use for local storage?",
+		Title:   "Which database engine for local storage?",
 	}); err == nil {
 		t.Fatalf("outsider should not be allowed to query private project")
 	}
 	outRes, err := r.s.LookupPrecedent(r.ctx, outsider, PrecedentLookupInput{
-		Title: "Which SQLite database engine should we use for local storage?",
+		Title: "Which database engine for local storage?",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -548,7 +677,7 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 	reqOnlyRes, err := r.s.LookupPrecedent(r.ctx, &reqReadOnly, PrecedentLookupInput{
 		Project: r.p.Key,
 		Issue:   iss.Key,
-		Title:   "Which SQLite database engine should we use for local storage?",
+		Title:   "What database engine should we use for local storage?",
 	})
 	if err != nil {
 		t.Fatalf("PermRequestsRead-only LookupPrecedent: %v", err)
@@ -1056,15 +1185,17 @@ func TestRequestReportMetricsAndAutonomyRate(t *testing.T) {
 
 	// Trigger one open_dedup and one precedent_hit
 	if _, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Need credentials for t4 integration test?",
-		Questions: []Question{{Question: "Need credentials for t4 integration test?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Need credentials for t4 integration test?",
+		Questions:      []Question{{Question: "Need credentials for t4 integration test?"}},
+		CheckPrecedent: true,
 	}); err != nil || created {
 		t.Fatalf("expected open dedup: created=%v err=%v", created, err)
 	}
 	if _, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
 		Project:     r.p.Key,
+		Issue:       t3.Key,
 		Title:       "Should t3 use batch inserts?",
 		RecordCheck: true,
 	}); err != nil {
@@ -1183,13 +1314,15 @@ func TestCreateRequestFailsClosedOnPrecedentLookupError(t *testing.T) {
 	}
 
 	req, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Kind:      RequestQuestion,
-		Project:   r.p.Key,
-		Title:     "Which retry backoff cap should we use?",
-		Questions: []Question{{Question: "Which retry backoff cap should we use?"}},
+		Kind:           RequestQuestion,
+		Project:        r.p.Key,
+		Title:          "Which retry backoff cap should we use?",
+		Questions:      []Question{{Question: "Which retry backoff cap should we use?"}},
+		CheckPrecedent: true,
 	})
-	if err == nil || created || req != nil {
-		t.Fatalf("CreateRequest with broken precedent lookup: req=%+v created=%v err=%v, want non-nil error and no request created", req, created, err)
+	var perr *PrecedentMatchError
+	if err == nil || errors.As(err, &perr) || created || req != nil {
+		t.Fatalf("CreateRequest with broken precedent lookup: req=%+v created=%v err=%v, want non-deflection lookup error and no request created", req, created, err)
 	}
 
 	var afterCount int

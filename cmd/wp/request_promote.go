@@ -101,66 +101,44 @@ func requestPromote(c *cli, args []string) error {
 	})
 }
 
-// checkAskPrecedent queries the server for existing answered requests, decisions,
-// or glossary entries before filing a new question request (WP-2515).
-// Returns deflected=true when high-confidence precedent was printed and the
-// question should not be filed. Degrades silently against older servers.
-func (c *cli) checkAskPrecedent(body map[string]any) (bool, error) {
-	reqBody := map[string]any{
-		"title":        body["title"],
-		"body":         body["body"],
-		"record_check": true,
-	}
-	if p, ok := body["project"]; ok {
-		reqBody["project"] = p
-	}
-	if iss, ok := body["issue"]; ok {
-		reqBody["issue"] = iss
-	}
-	if qs, ok := body["questions"].([]any); ok && len(qs) > 0 {
-		if q0, ok := qs[0].(map[string]any); ok {
-			if qText, ok := q0["question"].(string); ok {
-				reqBody["question"] = qText
-			}
-		}
-	}
-	raw, err := c.call("POST", "/api/v1/requests/precedent", reqBody)
-	if err != nil {
-		var ae *apiError
-		if errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusMethodNotAllowed || ae.status == http.StatusNotImplemented) {
-			// Gracefully degrade on older servers that don't expose /requests/precedent.
-			return false, nil
-		}
-		return false, err
-	}
-	var res precedent.LookupResult
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return false, fmt.Errorf("decode precedent lookup response: %w", err)
-	}
-	// If an open duplicate exists, let POST /api/v1/requests handle open dedup
-	// authoritatively (so open_dedup is recorded once and the open ref is printed).
-	if res.OpenDuplicate != nil || len(res.Hits) == 0 {
+// handlePrecedentDeflection formats an HTTP 409 precedent_match response from
+// POST /api/v1/requests so wp request ask prints compact precedent hints in a
+// single server round-trip (WP-2515).
+func (c *cli) handlePrecedentDeflection(err error) (bool, error) {
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.status != http.StatusConflict || ae.code != "precedent_match" {
 		return false, nil
 	}
-	hints := res.HintText
+	var payload struct {
+		Filed      bool            `json:"filed"`
+		Deflected  bool            `json:"deflected"`
+		Precedents []precedent.Hit `json:"precedents"`
+		HintText   string          `json:"hint_text"`
+	}
+	if jerr := json.Unmarshal([]byte(ae.body), &payload); jerr != nil {
+		return true, fmt.Errorf("decode precedent deflection response: %w", jerr)
+	}
+	hints := payload.HintText
 	if hints == "" {
-		hints = precedent.FormatHints(res.Hits, precedent.DefaultMaxHits, precedent.DefaultMaxHintChars)
+		hints = precedent.FormatHints(payload.Precedents, precedent.DefaultMaxHits, precedent.DefaultMaxHintChars)
 	}
 	if c.asJSON {
-		out, err := json.MarshalIndent(map[string]any{
+		out, merr := json.MarshalIndent(map[string]any{
 			"filed":      false,
 			"deflected":  true,
-			"precedents": res.Hits,
+			"precedents": payload.Precedents,
 			"hint_text":  hints,
 		}, "", "  ")
-		if err != nil {
-			return false, err
+		if merr != nil {
+			return true, merr
 		}
 		c.println(string(out))
 		return true, nil
 	}
 	c.println("Existing precedent matches this question (not filed):")
-	c.println(hints)
+	if hints != "" {
+		c.println(hints)
+	}
 	c.println("Apply the precedent above, or re-run with --new to file a new request anyway.")
 	return true, nil
 }

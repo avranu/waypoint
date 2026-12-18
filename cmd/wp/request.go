@@ -368,6 +368,9 @@ func (c *cli) fileRequest(body map[string]any) error {
 	}
 	raw, err := c.call("POST", "/api/v1/requests", body)
 	if err != nil {
+		if handled, herr := c.handlePrecedentDeflection(err); handled {
+			return herr
+		}
 		return err
 	}
 	return c.emit(raw, func() string {
@@ -500,10 +503,6 @@ func requestAsk(c *cli, args []string) error {
 	}
 	if *forceNew || *force {
 		body["force"] = true
-	} else if deflected, err := c.checkAskPrecedent(body); err != nil {
-		return err
-	} else if deflected {
-		return nil
 	}
 	return c.fileRequest(body)
 }

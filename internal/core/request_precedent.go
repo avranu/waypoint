@@ -211,7 +211,32 @@ func (s *Service) canEditInstructionSource(ctx context.Context, q queryer, actor
 	return ptrInt(projID), nil
 }
 
-func extractFirstQuestion(payload string) string {
+func joinQuestionsText(qs []Question) string {
+	if len(qs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(qs))
+	for _, q := range qs {
+		txt := strings.TrimSpace(q.Question)
+		if len(q.Choices) > 0 {
+			labels := make([]string, 0, len(q.Choices))
+			for _, ch := range q.Choices {
+				if l := strings.TrimSpace(ch.Label); l != "" {
+					labels = append(labels, l)
+				}
+			}
+			if len(labels) > 0 {
+				txt = strings.TrimSpace(txt + " [" + strings.Join(labels, ", ") + "]")
+			}
+		}
+		if txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func extractQuestionsText(payload string) string {
 	if payload == "" {
 		return ""
 	}
@@ -219,20 +244,22 @@ func extractFirstQuestion(payload string) string {
 	if json.Unmarshal([]byte(payload), &p) != nil || len(p.Questions) == 0 {
 		return ""
 	}
-	return strings.TrimSpace(p.Questions[0].Question)
+	return joinQuestionsText(p.Questions)
 }
 
 func mergeQuestionBody(title, body, payload string) string {
-	q0 := extractFirstQuestion(payload)
-	if q0 == "" || strings.EqualFold(q0, title) {
+	q0 := extractQuestionsText(payload)
+	if q0 == "" || precedent.Normalize(q0) == precedent.Normalize(title) {
 		return body
 	}
 	trimmed := strings.TrimSpace(body)
 	switch {
 	case trimmed == "":
 		return q0
-	case strings.Contains(strings.ToLower(q0), strings.ToLower(trimmed)):
-		return q0
+	case precedent.Normalize(q0) == precedent.Normalize(trimmed):
+		return body
+	case precedent.Normalize(q0) == precedent.Normalize(title+" "+trimmed):
+		return body
 	default:
 		return q0 + "\n" + body
 	}
@@ -294,13 +321,9 @@ func (s *Service) findOpenDuplicateQuestionTx(ctx context.Context, t *tx, actor 
 	if len(openCands) == 0 {
 		return 0, false, nil
 	}
-	qText := ""
-	if len(in.Questions) > 0 {
-		qText = in.Questions[0].Question
-	}
 	q := precedent.Query{
 		Title:    in.Title,
-		Question: qText,
+		Question: joinQuestionsText(in.Questions),
 		Body:     in.Body,
 		IssueID:  issueID.Int64,
 	}
