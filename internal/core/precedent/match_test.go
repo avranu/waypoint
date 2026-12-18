@@ -3,6 +3,7 @@ package precedent
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestNormalizeAndTokens(t *testing.T) {
@@ -86,6 +87,21 @@ func TestMatchOpenDuplicate(t *testing.T) {
 	// Unrelated question must NOT dedup
 	if hit := MatchOpenDuplicate(Query{Title: "Configure Redis TLS certificate"}, open); hit != nil {
 		t.Fatalf("unrelated question should not dedup, got %+v", hit)
+	}
+
+	// Shared generic --title with distinct questions must NOT dedup (conflicting PR anchors or distinct topics).
+	sharedTitleOpen := []Candidate{
+		{ID: 4, Ref: "WP:R-4", Title: "Review decision", Body: "Should we merge PR #680?", UpdatedAt: 400},
+		{ID: 5, Ref: "WP:R-5", Title: "Review decision", Body: "Should we use Redis?", UpdatedAt: 500},
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Review decision", Question: "Should we merge PR #681?"}, sharedTitleOpen); hit != nil {
+		t.Fatalf("shared title with conflicting PR anchor must not dedup, got %+v", hit)
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Review decision", Question: "Should we use Postgres?"}, sharedTitleOpen); hit != nil {
+		t.Fatalf("shared title with distinct question must not dedup, got %+v", hit)
+	}
+	if hit := MatchOpenDuplicate(Query{Title: "Review decision", Question: "Should we use Redis?"}, sharedTitleOpen); hit == nil || hit.ID != 5 {
+		t.Fatalf("shared title with identical question should dedup to 5, got %+v", hit)
 	}
 }
 
@@ -205,5 +221,11 @@ func TestRankPrecedentsAndBudgets(t *testing.T) {
 	}
 	if strings.Contains(block, "WP:R-4") {
 		t.Fatalf("FormatAnsweredBlock exceeded maxItems=3:\n%s", block)
+	}
+
+	// Small maxChars with multi-byte UTF-8 header must always produce valid UTF-8 within maxChars.
+	tiny := FormatAnsweredBlock("日本語", items, 3, 2)
+	if !utf8.ValidString(tiny) || len(tiny) > 2 {
+		t.Fatalf("FormatAnsweredBlock tiny UTF-8 = %q (valid=%v len=%d)", tiny, utf8.ValidString(tiny), len(tiny))
 	}
 }

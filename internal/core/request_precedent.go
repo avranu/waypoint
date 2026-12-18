@@ -397,17 +397,20 @@ func (s *Service) LookupPrecedent(ctx context.Context, actor *Actor, in Preceden
 	if !in.AnsweredOnly {
 		ftsQ := buildPrecedentFTSQuery(toks)
 		if ftsQ != "" {
-			designCands, err := s.gatherDesignPrecedentCandidates(ctx, actor, projectKey, ftsQ)
-			if err != nil {
-				return nil, err
+			if actor.Need(PermDesignRead) == nil {
+				designCands, err := s.gatherDesignPrecedentCandidates(ctx, actor, projectKey, ftsQ)
+				if err != nil {
+					return nil, err
+				}
+				cands = append(cands, designCands...)
 			}
-			cands = append(cands, designCands...)
-
-			glossCands, err := s.gatherGlossaryPrecedentCandidates(ctx, actor, projectKey, ftsQ)
-			if err != nil {
-				return nil, err
+			if actor.Need(PermGlossaryRead) == nil {
+				glossCands, err := s.gatherGlossaryPrecedentCandidates(ctx, actor, projectKey, ftsQ)
+				if err != nil {
+					return nil, err
+				}
+				cands = append(cands, glossCands...)
 			}
-			cands = append(cands, glossCands...)
 		}
 	}
 
@@ -758,7 +761,8 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 	if err != nil {
 		return nil, err
 	}
-	list, err := s.loadRequests(ctx, actor, true, `r.id = ?`, id)
+	vis, vargs := requestVisible(actor, "r")
+	list, err := s.loadRequests(ctx, actor, true, `r.id = ? AND `+vis, append([]any{id}, vargs...)...)
 	if err != nil {
 		return nil, err
 	}

@@ -136,6 +136,44 @@ func TestOpenDuplicateQuestionDedupAndForce(t *testing.T) {
 	if err != nil || !created || caraReq.ID == first.ID {
 		t.Fatalf("distinct user should not dedup: id=%d first=%d created=%v err=%v", caraReq.ID, first.ID, created, err)
 	}
+
+	// Shared --title with distinct questions (conflicting PR anchors or distinct tech) must NOT dedup.
+	revPR780, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Review decision",
+		Questions: []Question{{Question: "Should we merge PR #780?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("revPR780: created=%v err=%v", created, err)
+	}
+	revPR781, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Review decision",
+		Questions: []Question{{Question: "Should we merge PR #781?"}},
+	})
+	if err != nil || !created || revPR781.ID == revPR780.ID {
+		t.Fatalf("shared title + conflicting PR must not dedup: id=%d prev=%d created=%v err=%v", revPR781.ID, revPR780.ID, created, err)
+	}
+	revRedis, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Review decision",
+		Questions: []Question{{Question: "Should we use Redis?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("revRedis: created=%v err=%v", created, err)
+	}
+	revPostgres, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Review decision",
+		Questions: []Question{{Question: "Should we use Postgres?"}},
+	})
+	if err != nil || !created || revPostgres.ID == revRedis.ID {
+		t.Fatalf("shared title + distinct question must not dedup: id=%d prev=%d created=%v err=%v", revPostgres.ID, revRedis.ID, created, err)
+	}
 }
 
 func TestLookupPrecedentAndVisibility(t *testing.T) {
@@ -269,6 +307,27 @@ func TestLookupPrecedentAndVisibility(t *testing.T) {
 	}
 	if len(outRes.Hits) != 0 {
 		t.Fatalf("outsider saw private project precedent: %+v", outRes.Hits)
+	}
+
+	// Token with PermRequestsRead only (no PermDesignRead / PermGlossaryRead) gets answered requests
+	// but ZERO decision or glossary hits.
+	reqReadOnly := *r.agent
+	reqReadOnly.Permissions = PermissionSet{PermRequestsRead: true, PermIssuesRead: true}
+	reqOnlyRes, err := r.s.LookupPrecedent(r.ctx, &reqReadOnly, PrecedentLookupInput{
+		Project: r.p.Key,
+		Issue:   iss.Key,
+		Title:   "Which SQLite database engine should we use for local storage?",
+	})
+	if err != nil {
+		t.Fatalf("PermRequestsRead-only LookupPrecedent: %v", err)
+	}
+	if len(reqOnlyRes.Hits) == 0 {
+		t.Fatalf("expected answered_request hit for PermRequestsRead-only token")
+	}
+	for _, h := range reqOnlyRes.Hits {
+		if h.Kind == precedent.KindDecision || h.Kind == precedent.KindGlossary {
+			t.Fatalf("PermRequestsRead-only token leaked %s hit: %+v", h.Kind, h)
+		}
 	}
 }
 
@@ -630,6 +689,41 @@ func TestPromoteRequest(t *testing.T) {
 	restricted.Permissions = PermissionSet{PermRequestsRead: true, PermLinksWrite: true}
 	if _, err := r.s.PromoteRequest(r.ctx, &restricted, openReq.Ref, PromoteRequestInput{To: "decision"}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("restricted token promote: err=%v, want ErrForbidden", err)
+	}
+
+	// Project-scoped token must NOT be able to promote an out-of-scope personal me:R-N request,
+	// AND must NOT create any design note in the target project before failing.
+	meReq := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Project:   "me",
+		Title:     "Personal secret preference?",
+		Questions: []Question{{Question: "Personal secret preference?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, meReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Secret personal answer."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeNotes, err := r.s.ListDesign(r.ctx, r.ana, DesignQuery{Project: r.p.Key, Own: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := *r.ana
+	scoped.Scope = map[int64]int{r.p.ID: RoleEditor}
+	if _, err := r.s.PromoteRequest(r.ctx, &scoped, meReq.Ref, PromoteRequestInput{
+		To:      "decision",
+		Project: r.p.Key,
+		Title:   "Leaked personal preference",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("project-scoped promote of %s: err=%v, want ErrNotFound", meReq.Ref, err)
+	}
+	afterNotes, err := r.s.ListDesign(r.ctx, r.ana, DesignQuery{Project: r.p.Key, Own: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterNotes) != len(beforeNotes) {
+		t.Fatalf("project-scoped promote created %d design note(s) despite failing", len(afterNotes)-len(beforeNotes))
 	}
 }
 

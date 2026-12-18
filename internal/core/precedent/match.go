@@ -350,11 +350,11 @@ func candidateMatchText(c Candidate) string {
 func MatchOpenDuplicate(q Query, open []Candidate) *Hit {
 	qPrimary := queryPrimaryText(q)
 	qNorm := Normalize(qPrimary)
-	qTitleNorm := Normalize(q.Title)
-	if qNorm == "" && qTitleNorm == "" {
+	if qNorm == "" {
 		return nil
 	}
 	qToks := tokenSet(Tokens(qPrimary))
+	qHasDistinctQuestion := strings.TrimSpace(q.Question) != "" && !strings.EqualFold(strings.TrimSpace(q.Title), strings.TrimSpace(q.Question))
 	var best *Hit
 	var bestUpdated int64
 	var bestID int64
@@ -367,17 +367,17 @@ func MatchOpenDuplicate(q Query, open []Candidate) *Hit {
 		cText := candidateMatchText(c)
 		cPrimaryNorm := Normalize(cText)
 
+		if HasConflictingAnchors(qPrimary, cText) {
+			continue
+		}
+
 		score := 0.0
-		exact := (qTitleNorm != "" && qTitleNorm == cTitleNorm) ||
-			(qNorm != "" && (qNorm == cTitleNorm || qNorm == cPrimaryNorm))
+		exact := qNorm == cPrimaryNorm || (qNorm == cTitleNorm && strings.TrimSpace(c.Body) == "")
 		if exact && (len(cTitleNorm) >= 8 || len(qNorm) >= 8 || (q.IssueID > 0 && q.IssueID == c.IssueID)) {
 			score = 1.0
 		} else {
-			if HasConflictingAnchors(qPrimary, cText) {
-				continue
-			}
 			cToks := tokenSet(Tokens(c.Title))
-			if len(cToks) < 2 && c.Body != "" {
+			if strings.TrimSpace(c.Body) != "" || qHasDistinctQuestion || len(cToks) < 2 {
 				cToks = tokenSet(Tokens(cText))
 			}
 			shared, jaccard, containment := overlapMetrics(qToks, cToks)
@@ -838,7 +838,11 @@ func truncBytes(s string, maxBytes int) string {
 	}
 	ellipsis := "…"
 	if maxBytes <= len(ellipsis) {
-		return s[:maxBytes]
+		limit := maxBytes
+		for limit > 0 && !utf8.RuneStart(s[limit]) {
+			limit--
+		}
+		return s[:limit]
 	}
 	limit := maxBytes - len(ellipsis)
 	for limit > 0 && !utf8.RuneStart(s[limit]) {
