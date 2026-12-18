@@ -182,6 +182,9 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		return nil, 0, false
 	}
 	for _, candidate := range localReviewFallbackCLIs {
+		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, s.now()) {
+			continue
+		}
 		var ready, sawDraining bool
 		for _, r := range runners {
 			if !r.Online || !runnerCanTake(r, jobNeeds{kind: JobReview, cli: candidate.CLI}) {

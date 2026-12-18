@@ -785,7 +785,7 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 	// Post-reset review efficacy within 24h after quota reset: the reviews of
 	// the user whose quota ran out, in the project where it did (3254.9).
 	if projectID != 0 {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.found, w.fixed, w.rejected
+		rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, coalesce(w.found, 0), coalesce(w.fixed, 0), coalesce(w.rejected, 0)
 			FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id
 			WHERE w.kind = 'review' AND coalesce(w.project_id, i.project_id) = ? AND w.user_id = ?
 				AND w.ended_at IS NOT NULL AND w.ended_at >= ? AND w.ended_at < ?`,
