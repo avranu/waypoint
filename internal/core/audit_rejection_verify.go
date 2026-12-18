@@ -1,0 +1,397 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/auditreject"
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
+)
+
+// rejectionVerifySchema is registered in schema_strict_test.go (wplint
+// schemachain).
+var rejectionVerifySchema = auditreject.Schema
+
+const (
+	maxCrossFamilyBatchVerify  = 10
+	rejectionVerifyPerCallTime = 90 * time.Second
+	rejectionVerifyDiffMax     = 8 << 10
+)
+
+type rejectionVerifyItem struct {
+	ref    findingRef
+	finder strength.Model
+	bar    strength.Model
+	reason string
+}
+
+// expandLinkedFindings expands multi-model council sibling links
+// bidirectionally on q, returning all linked refs and which ones were
+// propagated (not directly requested).
+func expandLinkedFindings(ctx context.Context, q queryer, refs []findingRef) ([]findingRef, map[findingRef]bool, error) {
+	allRefs := slices.Clone(refs)
+	propagated := map[findingRef]bool{}
+	addLinked := func(sqlQ string, fid int64) error {
+		rows, qerr := q.QueryContext(ctx, sqlQ, fid)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sr findingRef
+			if err := rows.Scan(&sr.audit, &sr.n); err != nil {
+				return err
+			}
+			if !slices.Contains(allRefs, sr) {
+				allRefs = append(allRefs, sr)
+				propagated[sr] = true
+			}
+		}
+		return rows.Err()
+	}
+	for _, r := range refs {
+		var fid int64
+		if qerr := q.QueryRowContext(ctx, `SELECT id FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).Scan(&fid); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				continue
+			}
+			return nil, nil, qerr
+		}
+		if err := addLinked(`SELECT sf.audit_id, sf.ordinal
+			FROM code_audit_finding_links l
+			JOIN code_audit_findings sf ON sf.id = l.sibling_finding_id
+			WHERE l.canonical_finding_id = ?`, fid); err != nil {
+			return nil, nil, err
+		}
+		if err := addLinked(`SELECT f.audit_id, f.ordinal
+			FROM code_audit_finding_links l0
+			JOIN code_audit_findings f ON f.id = l0.canonical_finding_id
+				OR f.id IN (SELECT l1.sibling_finding_id FROM code_audit_finding_links l1 WHERE l1.canonical_finding_id = l0.canonical_finding_id)
+			WHERE l0.sibling_finding_id = ?`, fid); err != nil {
+			return nil, nil, err
+		}
+	}
+	return allRefs, propagated, nil
+}
+
+// rejectionGatewayExclude returns the gateway exclude globs that prevent the
+// rejecting agent's own model family from verifying its own rejection.
+func rejectionGatewayExclude(rejecterModel string) []string {
+	out := gatewayExcludeFor(rejecterModel)
+	if modelFamilyOf(rejecterModel) == "gpt" {
+		for _, g := range gatewayGPTOSeriesGlobs {
+			if !slices.Contains(out, g) {
+				out = append(out, g)
+			}
+		}
+	}
+	return out
+}
+
+// crossFamilyRejectionChain returns the configured review chain with every
+// entry from rejecterModel's family removed, and skipping non-gateway concrete
+// free/unranked models that cannot satisfy VerifierMeetsStrength.
+func (s *Service) crossFamilyRejectionChain(ctx context.Context, rejecterModel string) ([]ChainModel, int64, error) {
+	rawChain, err := s.taskChain(ctx, "review")
+	if err != nil || len(rawChain) == 0 {
+		return nil, 0, err
+	}
+	gwID := s.gatewayID(ctx)
+	chain := make([]ChainModel, 0, len(rawChain))
+	for _, m := range rawChain {
+		if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, rejecterModel) {
+			continue
+		}
+		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
+		if !isGateway && strength.IsFreeModel(m.Model) {
+			continue
+		}
+		chain = append(chain, m)
+	}
+	return chain, gwID, nil
+}
+
+// filterChainForItem drops non-gateway entries whose concrete ranked model
+// cannot meet VerifierMeetsStrength for item, so multi-entry chains skip known
+// weak models (e.g. gemini-flash, haiku) and reach stronger entries or the
+// gateway directly instead of spending a call that post-verification discards.
+func filterChainForItem(chain []ChainModel, gwID int64, item rejectionVerifyItem) []ChainModel {
+	out := make([]ChainModel, 0, len(chain))
+	for _, m := range chain {
+		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
+		if !isGateway {
+			parsed := currentVersion(strength.Parse(m.Model, ""))
+			if parsed.Known() {
+				if ok, _ := auditreject.VerifierMeetsStrength(parsed, item.finder, item.bar); !ok {
+					continue
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// prepareAgentRejections runs OUTSIDE the SQLite write transaction (WP-2564,
+// wplint writeclosure): it checks whether any finding in refs (plus linked
+// council siblings) needs independent cross-family verification, and if so
+// verifies each one against the code using a trusted model from a separate
+// model family with read-only repo tools.
+func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, note, evidence string) (map[findingRef]verifiedRejection, int, error) {
+	allRefs, propagated, err := expandLinkedFindings(ctx, s.db.R, refs)
+	if err != nil {
+		return nil, 0, err
+	}
+	var rejecter *strength.Model
+	var pending []rejectionVerifyItem
+	missingDirect := false
+	for _, r := range allRefs {
+		var key string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				if !propagated[r] {
+					missingDirect = true
+				}
+				continue
+			}
+			return nil, 0, err
+		}
+		if own, err := rejectsOwnRound(ctx, s.db.R, actor, r.audit, key); err != nil || own {
+			if err != nil {
+				return nil, 0, err
+			}
+			continue
+		}
+		finder, bar, err := findingFinder(ctx, s.db.R, r.audit, r.n)
+		if errors.Is(err, sql.ErrNoRows) {
+			if !propagated[r] {
+				missingDirect = true
+			}
+			continue
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		id := fmt.Sprintf("%d.%d", r.audit, r.n)
+		if evidence == "" {
+			return nil, len(allRefs), kernel.Invalid("rejecting a finding of a pull request you aren't working on takes evidence: wp audit mark %s rejected -m WHY --evidence \"the file and line, or the command output, that shows it\"", id)
+		}
+		if rejecter == nil {
+			m, err := rejecterModel(ctx, s.db.R, actor)
+			if err != nil {
+				return nil, 0, err
+			}
+			rejecter = &m
+		}
+		verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
+		if verdict == strength.Weaker {
+			pending = append(pending, rejectionVerifyItem{ref: r, finder: finder, bar: bar, reason: reason})
+		}
+	}
+	if len(pending) == 0 || missingDirect {
+		return nil, 0, nil
+	}
+	firstID := fmt.Sprintf("%d.%d", pending[0].ref.audit, pending[0].ref.n)
+	if rejecter.Name == "" || modelFamilyOf(rejecter.Name) == "" {
+		return nil, len(allRefs), rejectionRefusal(*rejecter, pending[0].finder, firstID, pending[0].reason)
+	}
+	chain, gwID, err := s.crossFamilyRejectionChain(ctx, rejecter.Name)
+	if err != nil {
+		return nil, len(allRefs), kernel.Forbidden("cross-family verification couldn't load the review chain (%s): retry later or use a stronger agent — do not ask a person to run wp audit mark rejected on your behalf", kernel.Excerpt(err.Error(), 160))
+	}
+	if len(chain) == 0 {
+		return nil, len(allRefs), rejectionRefusal(*rejecter, pending[0].finder, firstID, pending[0].reason)
+	}
+	if len(pending) > maxCrossFamilyBatchVerify {
+		return nil, len(allRefs), kernel.Invalid("at most %d findings can be cross-family verified in one mark call; split into smaller batches", maxCrossFamilyBatchVerify)
+	}
+	verified := make(map[findingRef]verifiedRejection, len(pending))
+	for _, item := range pending {
+		itemChain := filterChainForItem(chain, gwID, item)
+		if len(itemChain) == 0 {
+			itemID := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
+			return nil, len(allRefs), rejectionRefusal(*rejecter, item.finder, itemID, item.reason)
+		}
+		vr, verr := s.verifyFindingRejection(ctx, item, *rejecter, note, evidence, itemChain)
+		if verr != nil {
+			return nil, len(allRefs), verr
+		}
+		verified[item.ref] = vr
+	}
+	return verified, 0, nil
+}
+
+type rejectionAuditMeta struct {
+	id      int64
+	forgeID int64
+	prID    sql.NullInt64
+	repo    string
+	target  string
+	ref     string
+	base    string
+	toSHA   string
+	model   string
+	weakest string
+}
+
+type rejectionFindingMeta struct {
+	title    string
+	severity string
+	path     string
+	line     int
+	problem  string
+	confirm  string
+}
+
+func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVerifyItem, rejecter strength.Model, note, evidence string, chain []ChainModel) (verifiedRejection, error) {
+	id := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
+	var am rejectionAuditMeta
+	var fm rejectionFindingMeta
+	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.forge_id, a.pr_id, a.repo, a.target, a.ref, a.base, a.to_sha, a.model, a.weakest,
+			f.title, f.severity, f.path, f.line, f.problem, f.confirm
+		FROM code_audit_findings f
+		JOIN code_audits a ON a.id = f.audit_id
+		WHERE f.audit_id = ? AND f.ordinal = ?`, item.ref.audit, item.ref.n).
+		Scan(&am.id, &am.forgeID, &am.prID, &am.repo, &am.target, &am.ref, &am.base, &am.toSHA, &am.model, &am.weakest,
+			&fm.title, &fm.severity, &fm.path, &fm.line, &fm.problem, &fm.confirm)
+	if err != nil {
+		return verifiedRejection{}, err
+	}
+
+	tc, snippet, diffExcerpt, auditedRef, prHeadRef := s.rejectionVerifierRepoContext(ctx, am, fm)
+	fc := auditreject.FindingContext{
+		FindingID:      id,
+		Severity:       fm.severity,
+		Title:          fm.title,
+		Path:           fm.path,
+		Line:           fm.line,
+		Problem:        fm.problem,
+		Confirm:        fm.confirm,
+		AuditTarget:    am.target,
+		Repo:           am.repo,
+		AuditedRef:     auditedRef,
+		PRHeadRef:      prHeadRef,
+		FinderModel:    item.finder.Name,
+		AuditBar:       item.bar.Name,
+		RejecterModel:  rejecter.Name,
+		RejecterEffort: rejecter.Effort,
+		AgentNote:      note,
+		AgentEvidence:  evidence,
+		FileSnippet:    snippet,
+		DiffExcerpt:    diffExcerpt,
+	}
+	prompt := auditreject.BuildPrompt(fc)
+
+	barName := strength.VerifierBar(item.finder, item.bar, trustedAuditBar, trustedAuditBar, "gemini-4-neon", arbiterWeakestModelName)
+	callCtx := withGatewayExclude(
+		withGatewayRouting(aiContext(ctx, "rejection_verify"), &gatewayRouting{
+			prefix:  fmt.Sprintf("wp-reject-verify-%d-%d", item.ref.audit, item.ref.n),
+			paid:    "allowed",
+			weakest: barName,
+		}),
+		rejectionGatewayExclude(rejecter.Name),
+	)
+	if tc != nil {
+		callCtx = withNoToolSystem(withLLMTools(callCtx, tc), auditreject.SystemPrompt)
+	}
+
+	var ans auditreject.Answer
+	used, _, err := s.runChain(callCtx, chain, auditreject.SystemPrompt, prompt, rejectionVerifySchema, &ans, rejectionVerifyPerCallTime)
+	if err != nil {
+		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+			fmt.Sprintf("cross-family verification is temporarily unavailable (%s; retry later)", kernel.Excerpt(err.Error(), 200)))
+	}
+	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, rejecter.Name) {
+		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+			fmt.Sprintf("cross-family verification answered from the rejecting agent's own model family (%s) and doesn't count", used.Model))
+	}
+	verifierStrength := currentVersion(strength.Parse(used.Model, ""))
+	if ok, why := auditreject.VerifierMeetsStrength(verifierStrength, item.finder, item.bar); !ok {
+		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+			fmt.Sprintf("cross-family verification failed strength check (%s)", why))
+	}
+	verdict := ans.Settle(used.Model)
+	if !verdict.Accepted {
+		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+			fmt.Sprintf("cross-family verifier (%s) disagreed: %s", used.Model, verdict.Reason))
+	}
+	s.log.InfoContext(ctx, "audit finding rejection verified cross-family",
+		"finding", id, "rejecter", rejecter.Name, "verifier", used.Model, "finder", item.finder.Name)
+	return verifiedRejection{
+		rejecterName:   rejecter.Name,
+		rejecterEffort: rejecter.Effort,
+		finderName:     item.finder.Name,
+		barName:        item.bar.Name,
+		record: rejectionRecord{
+			model:    rejecter.Name,
+			effort:   rejecter.Effort,
+			strength: verdict.DecidedStrength,
+		},
+	}, nil
+}
+
+// rejectionVerifierRepoContext builds read-only repo tools (when ToolLLM and
+// ForgePRs are available), a numbered file snippet around the finding's line,
+// and an optional PR diff excerpt for the finding's file, respecting
+// privatePaths so private content never leaks to external models.
+func (s *Service) rejectionVerifierRepoContext(ctx context.Context, am rejectionAuditMeta, fm rejectionFindingMeta) (tc *llmToolConfig, snippet, diffExcerpt, auditedRef, prHeadRef string) {
+	auditedRef = kernel.FirstNonEmpty(auditTargetSHA(am.toSHA, am.ref), strings.TrimSpace(am.ref))
+	var pr *PullRequest
+	if am.prID.Valid && am.prID.Int64 != 0 {
+		if p, err := s.prByID(ctx, s.db.R, am.prID.Int64); err == nil && p != nil {
+			pr = p
+			prHeadRef = p.HeadSHA
+			if auditedRef == "" {
+				auditedRef = p.HeadSHA
+			}
+		}
+	}
+	cl, ok := s.Forges.(ForgePRs)
+	if !ok || am.forgeID == 0 || am.repo == "" || auditedRef == "" {
+		return nil, "", "", auditedRef, prHeadRef
+	}
+	f, err := s.forgeByID(ctx, am.forgeID)
+	if err != nil {
+		return nil, "", "", auditedRef, prHeadRef
+	}
+	baseRef := am.base
+	if baseRef == "" && pr != nil {
+		baseRef = pr.BaseRef
+	}
+	private, err := s.privatePaths(ctx, cl, f, am.repo, auditedRef, baseRef)
+	if err != nil {
+		// Fail closed on private-path lookup: never risk leaking private files.
+		return nil, "", "", auditedRef, prHeadRef
+	}
+	var files []fileDiff
+	if pr != nil {
+		if diff, derr := cl.PRDiff(ctx, f, am.repo, &ForgePR{Number: pr.Number, HeadSHA: auditedRef, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}); derr == nil && strings.TrimSpace(diff) != "" {
+			files = splitDiff(diff)
+			if fm.path != "" && !private.match(fm.path) {
+				for _, fd := range files {
+					if fd.path == fm.path {
+						diffExcerpt = kernel.TruncateBytes(fd.text, rejectionVerifyDiffMax)
+						break
+					}
+				}
+			}
+		}
+	}
+	hf := newHeadFiles(ctx, cl, f, am.repo, auditedRef)
+	if fm.path != "" && !private.match(fm.path) {
+		if content, ferr := hf.getWithErr(fm.path); ferr == nil && strings.TrimSpace(content) != "" {
+			snippet = numbered(content, fm.line, 50)
+		}
+	}
+	if _, ok := s.LLM.(ToolLLM); ok {
+		rt := newRepoTools(hf, cl, f, am.repo, auditedRef, files, private)
+		tc = &llmToolConfig{tools: rt.defs(), exec: rt.exec, toolSystem: auditreject.SystemPromptWithTools}
+	}
+	return tc, snippet, diffExcerpt, auditedRef, prHeadRef
+}

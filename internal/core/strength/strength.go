@@ -16,7 +16,16 @@ import (
 // Efforts are the reasoning levels, weakest first.
 var Efforts = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
 
-// tiers are the ranked families, weakest first; families within a tier are
+// Tier ranks for ranked model families, weakest first.
+const (
+	TierUnknown  = 0
+	TierFast     = 1
+	TierMid      = 2
+	TierFlagship = 3
+	TierApex     = 4
+)
+
+// Tiers and ranked families, weakest first; families within a tier are
 // treated as comparable in capability (with version compared only within the
 // same provider lineage, and reasoning effort compared across any pair in the
 // same tier).
@@ -259,6 +268,73 @@ func hasWord(low, word string) bool { return wordIndex(low, word) >= 0 }
 // Known says whether the family is one of the ordered ones.
 func (m Model) Known() bool { return m.Family != "" }
 
+// Tier returns the 1-based tier rank (TierFast..TierApex), or TierUnknown (0)
+// when m is unranked.
+func (m Model) Tier() int {
+	if !m.Known() {
+		return TierUnknown
+	}
+	return rank[m.Family]
+}
+
+// IsFreeModel reports whether name identifies a free-tier model by its
+// standard ":free" or "-free" suffix (after stripping trailing effort/context
+// suffixes).
+func IsFreeModel(name string) bool {
+	base, _ := SplitEffort(name)
+	return strings.HasSuffix(base, ":free") || strings.HasSuffix(base, "-free")
+}
+
+// IsUnrecorded reports whether name carries no concrete finder model identity
+// (empty string or generic placeholder such as "audit" or "unknown").
+func IsUnrecorded(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "" || low == "audit" || low == "unknown"
+}
+
+// StripProviderPrefixes removes leading CLI, gateway, and vendor routing
+// prefixes (such as "gateway/", "opencode/openllms/", "cursor/", "anthropic/")
+// from a recorded model string, returning the bare model segment.
+func StripProviderPrefixes(model string) string {
+	s := strings.TrimSpace(model)
+	for {
+		head, rest, ok := strings.Cut(s, "/")
+		if !ok {
+			break
+		}
+		switch strings.ToLower(strings.TrimSpace(head)) {
+		case "gateway", "openllms", "cursor", "claude", "anthropic", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
+			s = strings.TrimSpace(rest)
+			continue
+		}
+		break
+	}
+	return s
+}
+
+// EffectiveFinderTier returns the tier baseline required to unilaterally reject
+// a finding from m (given optional recorded audit capability bar):
+//   - Known ranked model: m.Tier()
+//   - Unrecorded finder ("", "audit", "unknown"): TierApex
+//   - Unranked free model, or unranked model with a known recorded bar: max(TierMid, bar.Tier())
+//   - Other recorded unranked model without a known bar: TierFlagship
+func (m Model) EffectiveFinderTier(bar Model) int {
+	if m.Known() {
+		return m.Tier()
+	}
+	if IsUnrecorded(m.Name) {
+		return TierApex
+	}
+	if IsFreeModel(m.Name) || bar.Known() {
+		t := TierMid
+		if bar.Known() && bar.Tier() > t {
+			t = bar.Tier()
+		}
+		return t
+	}
+	return TierFlagship
+}
+
 // String is "sonnet 5.5 (high)", leaving out what is unknown; a model of no
 // known family is its name.
 func (m Model) String() string {
@@ -290,14 +366,24 @@ const (
 	Weaker  Verdict = "weaker"
 )
 
-// Compare says whether rejecter is as strong as finder, and why. Tier rank
-// decides first, then version (when both belong to the same lineage), then
-// effort; a version or effort unknown on either side counts as equal for that
-// part. Nothing is known of a model outside the ordered families, so neither
-// side gets the benefit of it: a rejecter outside them is weaker, and a finder
-// outside them (an unranked model, or one whose model wasn't recorded) counts
-// as the strongest tier, which only that tier may reject.
+// Compare says whether rejecter is as strong as finder, and why. Equivalent to
+// CompareWithBar(rejecter, finder, Model{}).
 func Compare(rejecter, finder Model) (Verdict, string) {
+	return CompareWithBar(rejecter, finder, Model{})
+}
+
+// CompareWithBar says whether rejecter is as strong as finder (optionally
+// bounded by the audit's recorded capability bar), and why.
+//
+// Tier rank decides first, then version (when both belong to the same
+// lineage), then effort; a version or effort unknown on either side counts as
+// equal for that part. An unranked or unknown rejecter is always weaker (never
+// self-certified). For an unranked finder:
+//   - Unrecorded ("", "audit", "unknown"): requires TierApex unilaterally.
+//   - Free-tier suffix (":free", "-free"): requires at least TierMid and >= bar.
+//   - Recorded unranked model with a known audit bar: requires at least TierMid and >= bar.
+//   - Other recorded unranked model without a known bar: requires TierFlagship+.
+func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 	if !rejecter.Known() {
 		if rejecter.Name != "" {
 			return Weaker, fmt.Sprintf("%s isn't a model Waypoint ranks", rejecter.Name)
@@ -305,11 +391,37 @@ func Compare(rejecter, finder Model) (Verdict, string) {
 		return Weaker, "Waypoint doesn't know which model this session runs"
 	}
 	if !finder.Known() {
-		top := strings.Join(tiers[len(tiers)-1], " or ")
-		if rank[rejecter.Family] < len(tiers) {
-			return Weaker, fmt.Sprintf("%s isn't a model Waypoint ranks, so only %s may reject its findings", finder, top)
+		if IsUnrecorded(finder.Name) {
+			top := strings.Join(tiers[len(tiers)-1], " or ")
+			if rank[rejecter.Family] < TierApex {
+				return Weaker, fmt.Sprintf("%s has no recorded model, so unilateral rejection requires %s", finder, top)
+			}
+			return AtLeast, fmt.Sprintf("%s has no recorded model, and %s is the strongest family", finder, rejecter.Family)
 		}
-		return AtLeast, fmt.Sprintf("%s isn't a model Waypoint ranks, and %s is the strongest family", finder, rejecter.Family)
+		if IsFreeModel(finder.Name) {
+			if bar.Known() {
+				if v, reason := Compare(rejecter, bar); v == Weaker {
+					return Weaker, fmt.Sprintf("%s is below audit bar %s (%s)", rejecter, bar, reason)
+				}
+			}
+			if rank[rejecter.Family] < TierMid {
+				return Weaker, fmt.Sprintf("%s is below trusted tier for unranked free model %s", rejecter.Family, finder)
+			}
+			return AtLeast, fmt.Sprintf("%s is a trusted ranked model rejecting unranked free model %s", rejecter, finder)
+		}
+		if bar.Known() {
+			if v, reason := Compare(rejecter, bar); v == Weaker {
+				return Weaker, fmt.Sprintf("%s is below audit bar %s (%s)", rejecter, bar, reason)
+			}
+			if rank[rejecter.Family] < TierMid {
+				return Weaker, fmt.Sprintf("%s is below trusted tier for unranked model %s (audit bar %s)", rejecter.Family, finder, bar)
+			}
+			return AtLeast, fmt.Sprintf("%s meets audit bar %s for unranked model %s", rejecter, bar, finder)
+		}
+		if rank[rejecter.Family] < TierFlagship {
+			return Weaker, fmt.Sprintf("%s isn't a model Waypoint ranks, so unilateral rejection requires a flagship model", finder)
+		}
+		return AtLeast, fmt.Sprintf("%s is a flagship model rejecting unranked model %s", rejecter, finder)
 	}
 	if r, f := rank[rejecter.Family], rank[finder.Family]; r != f {
 		if r < f {
@@ -333,4 +445,63 @@ func Compare(rejecter, finder Model) (Verdict, string) {
 		}
 	}
 	return AtLeast, fmt.Sprintf("%s is as strong as %s", rejecter, finder)
+}
+
+// VerifierBar chooses the gateway routing.weakest model bar needed for an
+// independent verifier or stage arbiter to be at least as strong as finder
+// (given optional recorded audit bar). bareModel turns a model name into a
+// concrete gateway-safe model identifier (or "" when none applies).
+func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, bareModel func(string) string) string {
+	trusted := Parse(trustedBar, "")
+	if finder.Known() {
+		if v, _ := Compare(trusted, finder); v == Weaker {
+			if bareModel != nil {
+				if bare := bareModel(finder.Name); bare != "" {
+					return bare
+				}
+			}
+			if finder.Tier() >= TierFlagship {
+				return flagshipBar
+			}
+			return trustedBar
+		}
+		if v, _ := Compare(finder, trusted); v == Weaker {
+			// Tier-1 high/xhigh/max finders ask for trustedBar (Tier 2),
+			// which outranks Tier 1 at any effort without sending unrated
+			// effort-suffixed Tier-1 names to the gateway.
+			if finder.Effort != "" && finder.Effort != "minimal" && finder.Effort != "low" && finder.Effort != "medium" {
+				return trustedBar
+			}
+			if floorBar != "" {
+				return floorBar
+			}
+			return trustedBar
+		}
+		return trustedBar
+	}
+	if IsUnrecorded(finder.Name) {
+		if flagshipBar != "" {
+			return flagshipBar
+		}
+		return trustedBar
+	}
+	if IsFreeModel(finder.Name) || bar.Known() {
+		if bar.Known() {
+			if v, _ := Compare(trusted, bar); v == Weaker {
+				if bareModel != nil {
+					if bare := bareModel(bar.Name); bare != "" {
+						return bare
+					}
+				}
+				if bar.Tier() >= TierFlagship {
+					return flagshipBar
+				}
+			}
+		}
+		return trustedBar
+	}
+	if flagshipBar != "" {
+		return flagshipBar
+	}
+	return trustedBar
 }

@@ -4135,6 +4135,18 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
+	var verified map[ref]verifiedRejection
+	if state == "rejected" && asAgent {
+		var verr error
+		var refused int
+		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
+		if verr != nil {
+			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
+				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
+			}
+			return nil, verr
+		}
+	}
 	var refusedFindings int
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
@@ -4189,7 +4201,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}

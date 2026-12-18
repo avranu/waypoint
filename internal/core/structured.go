@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/auditreject"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
@@ -1215,7 +1216,8 @@ func isDirectPerson(actor *Actor) bool {
 // the stage author (WP-2353). Fails closed when the stage author or their model
 // family is unknown.
 func isVerifiedIndependentStageRejection(f CodeAuditFinding, authorAgent, authorModel, claimedBy string) bool {
-	if !strings.HasPrefix(f.DecidedStrength, string(strength.AtLeast)+": ") {
+	if !strings.HasPrefix(f.DecidedStrength, string(strength.AtLeast)+": ") &&
+		!strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": ") {
 		return false
 	}
 	if strings.TrimSpace(f.Evidence) == "" || strings.TrimSpace(f.DecidedModel) == "" || strings.TrimSpace(f.DecidedAgent) == "" {
@@ -1911,7 +1913,7 @@ func sameModelFamily(m AgentModel, authorModel string) bool {
 	}
 	name := strings.ToLower(m.CLI + "/" + m.Model)
 	has := func(text string) func(string) bool {
-		return func(w string) bool { return strings.Contains(text, w) }
+		return func(w string) bool { return familyWordIn(text, w) }
 	}
 	for _, f := range gatewayFamilies {
 		if slices.ContainsFunc(f.words, has(author)) && slices.ContainsFunc(f.words, has(name)) {
