@@ -286,11 +286,16 @@ func IsFreeModel(name string) bool {
 }
 
 // IsUnrecorded reports whether name carries no concrete finder model identity
-// (empty string or a generic/route placeholder such as "audit", "review",
-// "unknown", "gateway/audit", or "opencode/openllms/audit").
+// (empty string or a generic/virtual route placeholder such as "audit",
+// "review", "review-verify", "verify", "code", "free", "unknown",
+// "gateway/audit", or "opencode/openllms/review-verify").
 func IsUnrecorded(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(StripProviderPrefixes(name)))
-	return low == "" || low == "audit" || low == "review" || low == "unknown"
+	switch low {
+	case "", "audit", "review", "review-verify", "verify", "code", "free", "unknown":
+		return true
+	}
+	return false
 }
 
 // StripProviderPrefixes removes leading CLI, gateway, and vendor routing
@@ -304,7 +309,7 @@ func StripProviderPrefixes(model string) string {
 			break
 		}
 		switch strings.ToLower(strings.TrimSpace(head)) {
-		case "gateway", "openllms", "cursor", "claude", "anthropic", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
+		case "gateway", "openllms", "cursor", "claude", "anthropic", "anthropic-credits", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
 			s = strings.TrimSpace(rest)
 			continue
 		}

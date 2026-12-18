@@ -214,7 +214,7 @@ func arbiterWeakestModelName(reviewerModel string) string {
 	if s == "" || !gatewayWeakestRE.MatchString(s) {
 		return ""
 	}
-	for _, route := range []string{"sonnet", "haiku", "opus", "grok", "claude", "anthropic", "audit", "review", "free", "fast", "best", "smart", "cheap"} {
+	for _, route := range []string{"sonnet", "haiku", "opus", "grok", "claude", "anthropic", "audit", "review", "review-verify", "verify", "code", "free", "fast", "best", "smart", "cheap"} {
 		if strings.EqualFold(s, route) {
 			return ""
 		}
@@ -338,11 +338,11 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
-	// An unrecorded reviewer ("audit", "gateway/audit", "unknown") requires Tier 4
-	// apex (fable/mythos, both Claude), which cross-family exclusion forbids for
-	// Claude authors: short-circuit before spending a paid arbiter call that
-	// strength.Compare would inevitably reject.
-	if strings.TrimSpace(reviewerModel) != "" && strength.IsUnrecorded(reviewerModel) &&
+	// An unrecorded reviewer ("", "audit", "gateway/audit", "unknown", or an
+	// OpenLLMs virtual route) requires Tier 4 apex (fable/mythos, both Claude),
+	// which cross-family exclusion forbids for Claude authors: short-circuit
+	// before spending a paid arbiter call that strength.Compare would reject.
+	if strength.IsUnrecorded(reviewerModel) &&
 		sameModelFamily(AgentModel{CLI: "claude", Model: "fable"}, authorModel) {
 		return stageArbiterVerdict{
 			decision:  arbiterDecisionFail,
@@ -386,16 +386,23 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
-	if reviewerModel != "" {
-		arbStrength := currentVersion(strength.Parse(used.Model, ""))
-		revStrength := currentVersion(strength.Parse(reviewerModel, ""))
-		if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
-			return stageArbiterVerdict{
-				decision:  arbiterDecisionFail,
-				model:     used.Model,
-				why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
-				unchecked: true,
-			}
+	arbStrength := currentVersion(strength.Parse(used.Model, ""))
+	revStrength := currentVersion(strength.Parse(reviewerModel, ""))
+	if !arbStrength.Known() {
+		_, reason := strength.Compare(arbStrength, revStrength)
+		return stageArbiterVerdict{
+			decision:  arbiterDecisionFail,
+			model:     used.Model,
+			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
+			unchecked: true,
+		}
+	}
+	if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
+		return stageArbiterVerdict{
+			decision:  arbiterDecisionFail,
+			model:     used.Model,
+			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
+			unchecked: true,
 		}
 	}
 	return ans.settle(used.Model, canRetry, canFallback)

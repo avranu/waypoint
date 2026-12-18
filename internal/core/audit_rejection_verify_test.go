@@ -464,3 +464,41 @@ func TestIsVerifiedIndependentStageRejectionChecksCrossFamilyVerifier(t *testing
 		t.Fatal("rejected cross-family rejection verified by a genuinely independent third family")
 	}
 }
+
+func TestCrossFamilyVerificationMissingDirectFindingReturnsNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  func(re *rejectionEnv) []string
+	}{
+		{"valid_then_missing", func(re *rejectionEnv) []string { return []string{re.id(1), re.id(99)} }},
+		{"missing_then_valid", func(re *rejectionEnv) []string { return []string{re.id(99), re.id(1)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := newRejectionEnv(t, "claude/sonnet")
+			g := &fakeGateway{
+				answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"verified"}`,
+				served: "gemini-4-neon",
+			}
+			configureRejectionGateway(t, re, g)
+
+			_, err := re.s.MarkAuditFindings(re.ctx, re.session("claude-haiku-5-5", "high"), MarkFindings{
+				IDs:      tc.ids(re),
+				State:    "rejected",
+				Note:     "false positive",
+				Evidence: "a.go:4 acquires mu.Lock()",
+			})
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("expected ErrNotFound for missing direct ref, got %v", err)
+			}
+			g.mu.Lock()
+			calls := len(g.bodies)
+			g.mu.Unlock()
+			if calls != 0 {
+				t.Fatalf("expected 0 verifier LLM calls when direct ref is missing, got %d", calls)
+			}
+			if f := re.finding(1); f.State != "open" {
+				t.Fatalf("valid finding mutated on missing-ref batch: state=%q", f.State)
+			}
+		})
+	}
+}

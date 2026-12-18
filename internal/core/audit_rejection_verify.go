@@ -156,13 +156,14 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	}
 	var rejecter *strength.Model
 	var pending []rejectionVerifyItem
-	missingDirect := false
+	var missingRef *findingRef
 	for _, r := range allRefs {
 		var key string
 		if err := s.db.R.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				if !propagated[r] {
-					missingDirect = true
+				if !propagated[r] && missingRef == nil {
+					rc := r
+					missingRef = &rc
 				}
 				continue
 			}
@@ -176,8 +177,9 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 		}
 		finder, bar, err := findingFinder(ctx, s.db.R, r.audit, r.n)
 		if errors.Is(err, sql.ErrNoRows) {
-			if !propagated[r] {
-				missingDirect = true
+			if !propagated[r] && missingRef == nil {
+				rc := r
+				missingRef = &rc
 			}
 			continue
 		}
@@ -200,7 +202,10 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 			pending = append(pending, rejectionVerifyItem{ref: r, finder: finder, bar: bar, reason: reason})
 		}
 	}
-	if len(pending) == 0 || missingDirect {
+	if missingRef != nil {
+		return nil, 0, notFound(fmt.Sprintf("finding %d.%d", missingRef.audit, missingRef.n))
+	}
+	if len(pending) == 0 {
 		return nil, 0, nil
 	}
 	firstID := fmt.Sprintf("%d.%d", pending[0].ref.audit, pending[0].ref.n)

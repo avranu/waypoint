@@ -213,6 +213,9 @@ func TestCompareWithBar(t *testing.T) {
 		{"unrecorded finder ignores bar and still requires apex unilaterally", "gemini-4-neon-high", "", "deepseek-v4.1-flash", Weaker},
 		{"gateway/audit placeholder ignores floor bar and still requires apex unilaterally", "claude-sonnet-5-5", "gateway/audit", "deepseek-v4.1-flash", Weaker},
 		{"opencode/openllms/audit placeholder ignores floor bar", "gemini-4-neon-high", "opencode/openllms/audit", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/review-verify virtual route ignores floor bar", "gemini-4-neon-high", "opencode/openllms/review-verify", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/code virtual route ignores floor bar", "gemini-4-neon-high", "opencode/openllms/code", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/free virtual route ignores floor bar", "gemini-4-neon-high", "opencode/openllms/free", "deepseek-v4.1-flash", Weaker},
 	} {
 		got, reason := CompareWithBar(Parse(c.rejecter, ""), Parse(c.finder, ""), Parse(c.bar, ""))
 		if got != c.want {
@@ -223,11 +226,12 @@ func TestCompareWithBar(t *testing.T) {
 
 func TestStripProviderPrefixesAndEffectiveFinderTier(t *testing.T) {
 	for in, want := range map[string]string{
-		"opencode/openllms/google/gemini-4-neon":         "gemini-4-neon",
-		"gateway/crowllm/muse-ember-1-1:free":            "crowllm/muse-ember-1-1:free",
-		"cursor/grok-4.7-high":                           "grok-4.7-high",
-		"anthropic/claude-sonnet-5-5":                    "claude-sonnet-5-5",
-		"opencode/openllms/deepseek/deepseek-v4.1-flash": "deepseek-v4.1-flash",
+		"opencode/openllms/google/gemini-4-neon":                "gemini-4-neon",
+		"gateway/crowllm/muse-ember-1-1:free":                   "crowllm/muse-ember-1-1:free",
+		"cursor/grok-4.7-high":                                  "grok-4.7-high",
+		"anthropic/claude-sonnet-5-5":                           "claude-sonnet-5-5",
+		"opencode/openllms/deepseek/deepseek-v4.1-flash":        "deepseek-v4.1-flash",
+		"opencode/openllms/anthropic-credits/claude-sonnet-5-5": "claude-sonnet-5-5",
 	} {
 		if got := StripProviderPrefixes(in); got != want {
 			t.Errorf("StripProviderPrefixes(%q) = %q, want %q", in, got, want)
