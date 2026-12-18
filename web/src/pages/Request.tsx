@@ -48,6 +48,7 @@ import { DiffFile } from '@/components/Diff'
 import { requestIcon } from '@/components/request-icons'
 import { Attachments } from '@/components/attachments/Attachments'
 import { RefusedBefore } from '@/pages/agents/Refused'
+import { RequestAdversarialReviewSection } from '@/components/RequestAdversarialReview'
 import { pickedRule, RuleChoice, ruleNone, ruleOwn } from '@/components/RuleChoice'
 
 const toneClass = {
@@ -113,7 +114,9 @@ export function RequestSheet({ code, onClose }: { code: string; onClose: () => v
 
 const active = (r?: WRequest) =>
   !!r?.cells?.some((c) => c.runs.some((x) => x.state === 'queued' || x.state === 'running')) ||
-  r?.state === 'applying'
+  r?.state === 'applying' ||
+  (r?.state === 'open' &&
+    (r.adversarial_review?.status === 'pending' || r.adversarial_review?.status === 'running'))
 
 export function RequestView({
   code,
@@ -229,6 +232,7 @@ function RequestBody({ r, mode, back }: { r: WRequest; mode: 'page' | 'sheet'; b
       )}
 
       <RefusedBefore list={r.refused} />
+      <RequestAdversarialReviewSection r={r} />
       <Outcome r={r} />
       <div className="mt-5">
         <Attachments target={`request:${r.id}`} editable={r.can_decide} />

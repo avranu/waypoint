@@ -41,7 +41,7 @@ WEBDEPS = { [ -x node_modules/.bin/tsc ] || npm ci --no-audit --no-fund; }
 # golangci-lint v2.16.0, --concurrency=2, CPUQuota=150%, GODEBUG=gctrace=1):
 # live heap peaks at 2.38-2.63 GB on ./internal/core (2.93 GB on ./cmd/wp
 # ./internal/core), so 2GiB fell below live heap and GC-thrashed (43% GC CPU,
-# >10m timeout; 23-33m live on chiron) and 3500MiB (which CI uses in its
+# >10m timeout; 23-33m live on a busy runner host) and 3500MiB (which CI uses in its
 # tighter-RAM, unthrottled container) still spent 25% GC CPU under local 150%
 # slot contention (>10m timeout); 4GiB completed cleanly in 9m26s (16% GC CPU,
 # 3.99 GiB Max RSS, 4 major faults) vs unbounded 9m37s (13% GC CPU, 5.54 GiB
