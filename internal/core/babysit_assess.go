@@ -215,13 +215,13 @@ func heldWork(b *Babysit, pr *PullRequest, round *BabysitRound, planned rung) st
 }
 
 // raiseWhileHeld is raiseForLedger for a round its planned CLI can't take now
-// (a usage limit, no runner ready), before anything waits on that CLI or picks
-// an owner by it: the ledger may send the round to the assessor, which runs on
-// another CLI, or park it, and neither has that CLI to wait for. A round that
-// can go now, or that a fault holds on every CLI, is left to dispatchRound,
-// unless a heldLook (its own or dispatchRound's) already says the ledger
-// raises it. A park isn't kept: it ends the wait, and a person's answer
-// changes what the ledger says.
+// (a usage limit, a Claude quota hold, no runner ready), before anything waits
+// on that CLI or picks an owner by it: the ledger may send the round to the
+// assessor, which runs on another CLI, or park it, and neither has that CLI to
+// wait for. A round that can go now, or that a fault holds on every CLI, is
+// left to dispatchRound, unless a heldLook (its own or dispatchRound's) already
+// says the ledger raises it. A park isn't kept: it ends the wait, and a
+// person's answer changes what the ledger says.
 func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan roundPlan) roundPlan {
 	// Only the fix of a strong or an assessor round coming back changes the
 	// CLI or parks (raiseForLedger).
@@ -245,7 +245,8 @@ func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullReques
 		s.log.WarnContext(ctx, "read runners to classify a held round", "pr", pr.ID, "owner", b.ownerID, "err", err)
 		return plan
 	}
-	if slices.ContainsFunc(runners, cliReady(cli)) && s.limitWait(ctx, b, cli) == "" {
+	if slices.ContainsFunc(runners, cliReady(cli)) && s.limitWait(ctx, b, cli) == "" &&
+		(cli != claudeCLI || s.babysitHeld(ctx, b, pr) == nil) {
 		return plan
 	}
 	var packet *PRTodo
@@ -1537,6 +1538,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		dependencyAgeRule+"\n"+
 		followUpTaskRule+"\n"+
 		noPollLoopRule+"\n"+
+		targetedReadRule+"\n"+
 		"What the code, its tests and a reviewer can settle is yours to settle: fix it, defer a finding to a follow-up task, reject a comment with a reason, take one side of a conflict. "+
 		"You don't have to settle what you can't or shouldn't, and a change you doubt is worse than none. Two other ways to end:\n"+
 		"- What holds it up is outside the pull request and nothing you can change (a broken CI image, a service that is down, another change that has to land first): "+

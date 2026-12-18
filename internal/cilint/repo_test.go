@@ -443,3 +443,181 @@ exec "$real_go" "$@"
 		}
 	}
 }
+
+// TestRepoLintBoundsGolangciMemory checks that CI's lint workflow sets a
+// bounded GOMEMLIMIT (explicit MiB/GiB literal or cgroup-derived fallback in
+// [1 GiB, 5 GiB]) on its golangci-lint invocation (WP-2490), and exercises the
+// checker's error branches against negative fixtures.
+func TestRepoLintBoundsGolangciMemory(t *testing.T) {
+	skipWithoutForgejo(t)
+	src, err := os.ReadFile("../../.forgejo/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range lintMemoryProblems(src) {
+		t.Error(p)
+	}
+
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "missing lint job",
+			yaml:    "jobs:\n  other:\n    steps: []\n",
+			wantErr: "no lint job",
+		},
+		{
+			name:    "missing golangci-lint step",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: noop\n        run: echo ok\n",
+			wantErr: "no step running golangci-lint run",
+		},
+		{
+			name:    "unbounded invocation",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: golangci-lint run ./...\n",
+			wantErr: "without GOMEMLIMIT",
+		},
+		{
+			name:    "commented out GOMEMLIMIT ignored",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: |\n          # GOMEMLIMIT=3500MiB golangci-lint run ./...\n          golangci-lint run ./...\n",
+			wantErr: "without GOMEMLIMIT",
+		},
+		{
+			name:    "bare integer rejected",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: GOMEMLIMIT=3500 golangci-lint run ./...\n",
+			wantErr: "invalid GOMEMLIMIT",
+		},
+		{
+			name:    "invalid unit rejected",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: GOMEMLIMIT=4G golangci-lint run ./...\n",
+			wantErr: "invalid GOMEMLIMIT",
+		},
+		{
+			name:    "too large rejected",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: GOMEMLIMIT=8GiB golangci-lint run ./...\n",
+			wantErr: "outside [1GiB, 5GiB]",
+		},
+		{
+			name:    "too small rejected",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: GOMEMLIMIT=512MiB golangci-lint run ./...\n",
+			wantErr: "outside [1GiB, 5GiB]",
+		},
+		{
+			name:    "inline overrides job env with bad value",
+			yaml:    "jobs:\n  lint:\n    env:\n      GOMEMLIMIT: 3GiB\n    steps:\n      - name: lint\n        run: GOMEMLIMIT=99GiB golangci-lint run ./...\n",
+			wantErr: "outside [1GiB, 5GiB]",
+		},
+		{
+			name: "export on prior line accepted",
+			yaml: "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: |\n          export GOMEMLIMIT=3GiB\n          golangci-lint run ./...\n",
+		},
+		{
+			name: "step env accepted",
+			yaml: "jobs:\n  lint:\n    steps:\n      - name: lint\n        env:\n          GOMEMLIMIT: 3500MiB\n        run: golangci-lint run ./...\n",
+		},
+		{
+			name: "cgroup variable with valid fallback accepted",
+			yaml: "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: |\n          mem_mib=3500\n          GOMEMLIMIT=\"${mem_mib}MiB\" golangci-lint run ./...\n",
+		},
+		{
+			name:    "cgroup variable with out-of-range fallback rejected",
+			yaml:    "jobs:\n  lint:\n    steps:\n      - name: lint\n        run: |\n          mem_mib=8192\n          GOMEMLIMIT=\"${mem_mib}MiB\" golangci-lint run ./...\n",
+			wantErr: "outside [1GiB, 5GiB]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			probs := lintMemoryProblems([]byte(tc.yaml))
+			if tc.wantErr == "" {
+				if len(probs) != 0 {
+					t.Errorf("want no problems, got %v", probs)
+				}
+				return
+			}
+			for _, p := range probs {
+				if strings.Contains(p, tc.wantErr) {
+					return
+				}
+			}
+			t.Errorf("want problem containing %q, got %v", tc.wantErr, probs)
+		})
+	}
+}
+
+func lintMemoryProblems(src []byte) []string {
+	var wf struct {
+		Jobs map[string]struct {
+			Env   map[string]string `yaml:"env"`
+			Steps []struct {
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(src, &wf); err != nil {
+		return []string{err.Error()}
+	}
+	lintJob, ok := wf.Jobs["lint"]
+	if !ok {
+		return []string{"ci.yml has no lint job"}
+	}
+	exportMem := regexp.MustCompile(`(?m)^[^#\n]*\bexport\s+GOMEMLIMIT=(\S+)`)
+	inlineMem := regexp.MustCompile(`(?m)^[^#\n]*\bGOMEMLIMIT=(\S+)[^\n]*\bgolangci-lint\s+run\b`)
+	varAssign := regexp.MustCompile(`(?m)^[^#\n]*\b([A-Za-z_][A-Za-z0-9_]*)=([0-9]+)\b`)
+	memVal := regexp.MustCompile(`^([1-9][0-9]*)(MiB|GiB)$`)
+	varRef := regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(MiB|GiB)$`)
+
+	var out []string
+	found := false
+	for _, s := range lintJob.Steps {
+		if !strings.Contains(s.Run, "golangci-lint run") {
+			continue
+		}
+		found = true
+		val := lintJob.Env["GOMEMLIMIT"]
+		if v := s.Env["GOMEMLIMIT"]; v != "" {
+			val = v
+		}
+		if m := exportMem.FindStringSubmatch(s.Run); m != nil {
+			val = m[1]
+		}
+		if m := inlineMem.FindStringSubmatch(s.Run); m != nil {
+			val = m[1]
+		}
+		val = strings.Trim(val, `"'`)
+		if val == "" {
+			out = append(out, fmt.Sprintf("lint step %q runs golangci-lint without GOMEMLIMIT (WP-2490)", s.Name))
+			continue
+		}
+		if m := varRef.FindStringSubmatch(val); m != nil {
+			// Resolve fallback assignment like `mem_mib=3500` in the same step.
+			resolved := ""
+			for _, am := range varAssign.FindAllStringSubmatch(s.Run, -1) {
+				if am[1] == m[1] {
+					resolved = am[2] + m[2]
+					break
+				}
+			}
+			val = resolved
+		}
+		m := memVal.FindStringSubmatch(val)
+		if m == nil {
+			out = append(out, fmt.Sprintf("lint step %q sets invalid GOMEMLIMIT=%q (want explicit MiB or GiB like 3500MiB or 4GiB)", s.Name, val))
+			continue
+		}
+		n, _ := strconv.Atoi(m[1])
+		mib := n
+		if m[2] == "GiB" {
+			mib = n * 1024
+		}
+		if mib < 1024 || mib > 5*1024 {
+			out = append(out, fmt.Sprintf("lint step %q sets GOMEMLIMIT=%s (%d MiB), outside [1GiB, 5GiB]", s.Name, val, mib))
+		}
+	}
+	if !found {
+		out = append(out, "lint job in ci.yml has no step running golangci-lint run")
+	}
+	return out
+}

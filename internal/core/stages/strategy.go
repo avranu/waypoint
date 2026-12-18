@@ -242,10 +242,11 @@ func BuildStagePrompt(stage StageRun, issueKey string, totalStages int) string {
 
 	// Inject private Reflexion ledger entries during revision rounds so every
 	// finding from earlier review rounds is addressed without repeating mistakes.
-	if stage.State == StateRevising && len(stage.Reflexion) > 0 {
+	// Internal transient backoff entries ("arbiter_wait") never reach prompts.
+	if stage.State == StateRevising && hasDeliverableReflexion(stage.Reflexion) {
 		b.WriteString("\n### Feedback To Resolve Before Completing\n")
 		for _, entry := range stage.Reflexion {
-			if len(entry.Notes) == 0 {
+			if entry.Kind == "arbiter_wait" || len(entry.Notes) == 0 {
 				continue
 			}
 			var header, label string
