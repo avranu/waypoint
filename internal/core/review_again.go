@@ -2953,8 +2953,10 @@ const checkGatewayQueueMax = 5 * time.Minute
 //     LLM gateway supports tasks and owner has an online gateway-audit runner.
 //  2. opencode + openllms/review-verify (with reviewFloorBar capability floor)
 //     when an online runner of owner has opencode and OpenLLMs configured.
-//  3. Local claude/haiku fallback unless Claude quota is unavailable AND an
-//     online opencode+OpenLLMs runner is already in the chain as fallback.
+//  3. Local claude/haiku fallback when no OpenLLMs route is available or when
+//     automated Claude audit jobs are not held by Claude quota (omitted once an
+//     OpenLLMs route is in the chain and Claude quota holds automated jobs, so
+//     an unclaimable haiku slot cannot stall AuditCheck for checkPatience).
 func (s *Service) checkAuditChain(ctx context.Context, owner int64) []AgentModel {
 	var chain []AgentModel
 	var runners []*Runner
@@ -2973,7 +2975,7 @@ func (s *Service) checkAuditChain(ctx context.Context, owner int64) []AgentModel
 	if hasOpencodeOpenLLMs {
 		chain = append(chain, AgentModel{CLI: "opencode", Model: opencode.OpenLLMsVerify})
 	}
-	if owner == 0 || !s.claudeQuotaUnavailable(ctx, owner) || !hasOpencodeOpenLLMs {
+	if len(chain) == 0 || owner == 0 || !s.claudeAuditJobHeld(ctx, owner, 0) {
 		chain = append(chain, checkChain...)
 	}
 	return chain

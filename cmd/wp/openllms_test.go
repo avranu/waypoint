@@ -449,3 +449,27 @@ echo '{"type":"step_finish","part":{"tokens":{"input":5,"output":2},"cost":0}}'
 		t.Fatalf("result[served_model] = %v, want openllms/kilo-vpn/meta/muse-ember-1.1:free", res["served_model"])
 	}
 }
+
+func TestOpenLLMsProxyErrorBodyIsValidJSON(t *testing.T) {
+	rec := httptest.NewRecorder()
+	// Include quotes, backslashes, control bytes, and invalid UTF-8 bytes that
+	// fmt %q would escape as \x.. (invalid JSON, review c10647).
+	writeOpenLLMsProxyError(rec, http.StatusBadGateway, "bad \"upstream\" \x01\xff error")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var env struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("proxy error body is not valid JSON (%v): %s", err, rec.Body.String())
+	}
+	if !strings.Contains(env.Error.Message, `bad "upstream"`) {
+		t.Fatalf("decoded message = %q", env.Error.Message)
+	}
+}

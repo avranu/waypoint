@@ -324,3 +324,105 @@ func TestHelpersClaudeUnavailableAndMidRunQuotaFailoverToOpenLLMs(t *testing.T) 
 		t.Fatalf("without fallback claude was called %d times, want 1 (circuit breaker)", got)
 	}
 }
+
+// TestHelpersOpencodeSignedOutAndVerifyModelAttribution proves:
+//  1. opencode Zen SignedIn=false does NOT block OpenLLMs helpers (c10646).
+//  2. verify() never attributes Claude-executed verification calls to
+//     openllms/review-verify if useOpenLLMs flips mid-run (c10648), and records
+//     both models accurately when a verify stage actually splits across Claude
+//     and OpenLLMs.
+func TestHelpersOpencodeSignedOutAndVerifyModelAttribution(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "kilo-vpn/meta/muse-ember-1.1:free")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"1","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+	t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+	fakeCLI(t, "opencode", `#!/bin/sh
+if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
+  echo 'Usage: opencode run [--format json]'
+  exit 0
+fi
+python3 - "$OPENCODE_CONFIG_CONTENT" <<'PY'
+import json, sys, urllib.request
+cfg = json.loads(sys.argv[1])
+opts = cfg["provider"]["openllms"]["options"]
+req = urllib.request.Request(
+    opts["baseURL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "review-verify", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Authorization": "Bearer " + opts["apiKey"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    resp.read()
+PY
+printf '{"type":"text","part":{"text":"{\"verdict\":\"confirmed\",\"evidence\":\"ok\"}"}}\n'
+`)
+
+	// 1. opencode reported as SignedIn=false (Zen signed out) still runs OpenLLMs helpers.
+	no := false
+	p := newTestProc(t)
+	p.clis = []runnerCLI{{Name: "claude", SignedIn: &no}, {Name: "opencode", SignedIn: &no}}
+	hDirect := &auditHelpers{CLI: "opencode", Model: "openllms/review-verify", Weakest: core.ReviewFloorBar, Verify: true}
+	if e := p.newHelpers(newRun(time.Minute), hDirect, t.TempDir()); e.skip != "" || e.openLLMsBin == "" {
+		t.Fatalf("direct opencode helper blocked by Zen SignedIn=false: skip=%q bin=%q", e.skip, e.openLLMsBin)
+	}
+	hFallback := &auditHelpers{CLI: "claude", Model: "haiku", FallbackCLI: "opencode", FallbackModel: "openllms/review-verify", Weakest: core.ReviewFloorBar, Verify: true}
+	if e := p.newHelpers(newRun(time.Minute), hFallback, t.TempDir()); e.skip != "" || !e.useOpenLLMs.Load() {
+		t.Fatalf("fallback opencode helper blocked by Zen SignedIn=false: skip=%q useOpenLLMs=%v", e.skip, e.useOpenLLMs.Load())
+	}
+
+	// 2. verify() runs on Claude; even if useOpenLLMs flips true after Claude runs,
+	// r.Model must record "haiku", NOT "openllms/review-verify".
+	yes := true
+	fakeCLI(t, "claude", `#!/bin/sh
+printf '{"type":"result","subtype":"success","is_error":false,"result":"{\"verdict\":\"confirmed\",\"evidence\":\"verified by claude\"}","structured_output":{"verdict":"confirmed","evidence":"verified by claude"},"session_id":"s1","total_cost_usd":0.001}\n'
+`)
+	p.clis = []runnerCLI{{Name: "claude", SignedIn: &yes}, {Name: "opencode", SignedIn: &no}}
+	eClaude := p.newHelpers(newRun(time.Minute), hFallback, t.TempDir())
+	if eClaude.skip != "" {
+		t.Fatalf("newHelpers skipped: %q", eClaude.skip)
+	}
+	resDoc := map[string]any{
+		"structured": map[string]any{
+			"summary": "one finding",
+			"findings": []any{
+				map[string]any{"title": "Bug", "path": "a.go", "line": 10, "severity": "high", "problem": "p"},
+			},
+		},
+	}
+	// Flip useOpenLLMs concurrently only via a mock? Better: run real Claude verify
+	// where claude succeeds, then also verify mixed Claude+OpenLLMs failover.
+	eClaude.verify(context.Background(), resDoc, 0)
+	if len(eClaude.runs) != 1 || eClaude.runs[0].Model != "haiku" {
+		t.Fatalf("claude verify run = %+v, want Model=haiku", eClaude.runs)
+	}
+
+	// 3. Deterministic mixed-model failover inside verify(): finding returns
+	// "refuted" on Claude in pass 1, then pass 2's confirmation call hits
+	// Claude quota and fails over to OpenLLMs -> both models are recorded.
+	claudeCountFile := filepath.Join(t.TempDir(), "claude-count")
+	fakeCLI(t, "claude", "#!/bin/sh\necho x >> "+claudeCountFile+"\nN=$(wc -l < "+claudeCountFile+")\nif [ \"$N\" -eq 1 ]; then\n  printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"verdict\\\":\\\"refuted\\\",\\\"evidence\\\":\\\"first check\\\"}\",\"structured_output\":{\"verdict\":\"refuted\",\"evidence\":\"first check\"},\"session_id\":\"s1\",\"total_cost_usd\":0.001}\\n'\n  exit 0\nfi\nprintf '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"weekly limit reached\"}\\n'\nexit 1\n")
+	eMixed := p.newHelpers(newRun(time.Minute), hFallback, t.TempDir())
+	resMixed := map[string]any{
+		"structured": map[string]any{
+			"summary": "one finding refuted then confirmed on failover",
+			"findings": []any{
+				map[string]any{"title": "Bug 1", "path": "a.go", "line": 10, "severity": "critical", "problem": "p1"},
+			},
+		},
+	}
+	eMixed.verify(context.Background(), resMixed, 0)
+	if len(eMixed.runs) != 1 {
+		t.Fatalf("mixed verify runs = %+v, want 1", eMixed.runs)
+	}
+	gotModel := eMixed.runs[0].Model
+	if gotModel != "haiku+openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+		t.Fatalf("mixed verify Model = %q, want haiku+openllms/kilo-vpn/meta/muse-ember-1.1:free", gotModel)
+	}
+}

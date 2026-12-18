@@ -234,24 +234,35 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		}
 	})
 
-	t.Run("exhausted Claude quota keeps claude/haiku when no opencode OpenLLMs runner is online (5073.1)", func(t *testing.T) {
+	t.Run("exhausted or held Claude quota omits unclaimable claude/haiku when gateway/audit is in chain (5085.1)", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 		r1 := e.review("Merge loses an update")
 		e.mark(r1, "rejected")
 
-		// Seed 100% Claude quota right before AuditCheck starts.
+		// Seed 92% seven_day quota (above default 90% autopilot cap so
+		// claudeQuotaHoldFor holds automated Claude jobs, even below 99%).
 		week := e.clockNow().Add(48 * time.Hour)
-		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 92, ?, 's')`,
 			e.admin.User.ID, e.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		// e.box has FeatureGatewayAudit + claude, but NO opencode OpenLLMs runner is registered.
-		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
-		if len(chain) != 2 || chain[0].CLI != GatewayCLI || chain[1].CLI != "claude" || chain[1].Model != "haiku" {
-			t.Fatalf("checkAuditChain with gateway runner + no OpenLLMs opencode = %+v, want [gateway/audit, claude/haiku]", chain)
+		// e.box has FeatureGatewayAudit + claude, NO opencode OpenLLMs runner.
+		// claude/haiku must NOT be appended because claudeQuotaHoldFor would hold
+		// it unclaimable until checkPatience (30m) expires.
+		chain92 := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		if len(chain92) != 1 || chain92[0].CLI != GatewayCLI || chain92[0].Model != gatewayAuditModel {
+			t.Fatalf("checkAuditChain at 92%% quota with gateway runner = %+v, want [gateway/audit]", chain92)
 		}
 
-		// Failing gateway/audit advances to claude/haiku instead of stranding the mark check.
+		// Also at 100% seven_day quota: failing gateway/audit must settle the
+		// AuditCheck cleanly instead of queuing an unclaimable claude/haiku slot.
+		if _, err := e.s.db.W.Exec(`UPDATE quota_samples SET percent = 100 WHERE user_id = ?`, e.admin.User.ID); err != nil {
+			t.Fatal(err)
+		}
+		chain := e.s.checkAuditChain(e.ctx, e.admin.User.ID)
+		if len(chain) != 1 || chain[0].CLI != GatewayCLI || chain[0].Model != gatewayAuditModel {
+			t.Fatalf("checkAuditChain at 100%% quota with gateway runner = %+v, want [gateway/audit]", chain)
+		}
 		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
@@ -261,22 +272,23 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		if w1.Job == nil || agentJobOf(t, w1.Job).CLI != GatewayCLI {
 			t.Fatalf("slot 0 job = %+v, want gateway/audit", w1.Job)
 		}
+		var checkAuditID int64
+		if err := e.s.db.R.QueryRow(`SELECT coalesce(source_id, 0) FROM runner_jobs WHERE id = ?`, w1.Job.ID).Scan(&checkAuditID); err != nil || checkAuditID == 0 {
+			t.Fatalf("checkAuditID = %d, %v", checkAuditID, err)
+		}
 		e.finishAudit(w1.Job, "failed")
 		e.s.Wait()
-		// With QuotaOffUntil lifted, e.box claims the claude/haiku fallback job that checkAuditChain kept.
-		offUntil := e.clockNow().Add(time.Hour)
-		if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
+		// AuditCheck settled immediately as failed (no stranded unclaimable claude/haiku job).
+		var checkStatus string
+		if err := e.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, checkAuditID).Scan(&checkStatus); err != nil {
 			t.Fatal(err)
 		}
-		w2 := e.poll(e.admin, e.box, RunnerPoll{})
-		if w2.Job == nil {
-			t.Fatal("expected claude/haiku fallback job after gateway/audit failed")
-		}
-		if j2 := agentJobOf(t, w2.Job); j2.CLI != "claude" || j2.Model != "haiku" {
-			t.Fatalf("slot 1 job = %s/%s, want claude/haiku", j2.CLI, j2.Model)
+		if checkStatus != AuditFailed {
+			t.Fatalf("check audit status after gateway/audit failed at 100%% Claude quota = %q, want %q", checkStatus, AuditFailed)
 		}
 
-		// When owner has NO runner with FeatureGatewayAudit, gateway/audit is not added.
+		// When owner has NO runner with FeatureGatewayAudit (and no opencode OpenLLMs),
+		// chain has no OpenLLMs route and falls back to [claude/haiku] rather than empty.
 		if _, err := e.s.db.W.Exec(`UPDATE runners SET features = '["audit"]' WHERE id = ?`, e.box.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -571,12 +583,177 @@ func TestQuotaOffUntilOverridesClaudeQuotaUnavailable(t *testing.T) {
 		t.Fatalf("resolveAuditHelpersForRunner with QuotaOffUntil active = %+v, want claude", resolved)
 	}
 
-	// Live quota guard hold STILL overrides QuotaOffUntil and diverts to OpenLLMs.
+	// Live quota guard hold STILL overrides QuotaOffUntil and diverts AuditCheck,
+	// audit helpers, and babysit rounds to OpenLLMs (c10649).
 	seedGuardHold(t, be.s, be.admin.User.ID, be.clockNow(), be.clockNow().Add(time.Hour), "burst spend")
 	if !be.s.claudeQuotaUnavailable(be.ctx, be.admin.User.ID) {
 		t.Fatal("expected live guard hold to keep claudeQuotaUnavailable=true despite QuotaOffUntil")
 	}
-	_ = openLLMsBox
+	heldChain := be.s.checkAuditChain(be.ctx, be.admin.User.ID)
+	if slices.ContainsFunc(heldChain, func(m AgentModel) bool { return m.CLI == "claude" }) {
+		t.Fatalf("checkAuditChain under live guard hold = %+v, must omit claude/haiku", heldChain)
+	}
+	if !slices.ContainsFunc(heldChain, func(m AgentModel) bool { return m.CLI == "opencode" && m.Model == opencode.OpenLLMsVerify }) {
+		t.Fatalf("checkAuditChain under live guard hold = %+v, want opencode/%s", heldChain, opencode.OpenLLMsVerify)
+	}
+	heldHelpers := be.s.resolveAuditHelpersForRunner(be.ctx, be.admin.User.ID, bothBox, base)
+	if heldHelpers.CLI != "opencode" {
+		t.Fatalf("resolveAuditHelpersForRunner under live guard hold = %+v, want opencode", heldHelpers)
+	}
+	// Finish the active Claude round and trigger a new CI failure -> babysit
+	// diverts to opencode/openllms/code and openLLMsBox claims it.
+	be.failWith(b.JobID, "round stopped")
+	be.ci(pr.HeadSHA, CheckFailed)
+	b = be.babysit()
+	if b.JobID == 0 {
+		t.Fatalf("expected OpenLLMs fallback round under live guard hold, got state=%s wait=%q", b.State, b.Wait)
+	}
+	if j := agentJobForID(t, be.s, b.JobID); j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode {
+		t.Fatalf("babysit job under live guard hold = %s/%s, want opencode/%s", j.CLI, j.Model, opencode.OpenLLMsCode)
+	}
+	zero := 0.0
+	wGuard, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wGuard.Job == nil || wGuard.Job.ID != b.JobID {
+		t.Fatalf("openLLMsBox poll under live guard hold = %+v, want babysit job #%d", wGuard.Job, b.JobID)
+	}
+}
+
+// TestClaimTxRechecksOpenLLMsHelperDeferral proves that if an OpenLLMs runner
+// comes online between claimable() and claimRunnerJob()'s write transaction,
+// the Claude-only runner still defers the audit inside the transaction so the
+// OpenLLMs runner claims it with OpenLLMs helpers (audit #5085.3).
+func TestClaimTxRechecksOpenLLMsHelperDeferral(t *testing.T) {
+	be := newBabysitEnv(t)
+	yes := true
+	claudeBox, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "claude-toctou-box",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "claude", SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayAudit},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openLLMsBox := registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-toctou-box")
+	// Start with openLLMsBox offline so claimable() sees no OpenLLMs runner.
+	if _, err := be.s.db.W.Exec(`UPDATE runners SET online = 0, last_seen_at = 0 WHERE id = ?`, openLLMsBox.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	week := be.clockNow().Add(48 * time.Hour)
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+		be.admin.User.ID, be.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+	raw, _ := json.Marshal(AgentJob{
+		CLI:        GatewayCLI,
+		Model:      gatewayAuditModel,
+		Prompt:     "Review diff",
+		Repo:       "https://git.example.com/me/app.git",
+		Base:       "main",
+		ReadOnly:   true,
+		Permission: AgentRead,
+		Helpers:    helpers,
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAudit,
+		OwnerID: be.admin.User.ID,
+		Input:   raw,
+		Source:  auditSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob: %v", err)
+	}
+
+	// Bring openLLMsBox online right before claimRunnerJob's write transaction.
+	hookRan := false
+	be.s.runners.claimBeforeWrite = func(attempt int) {
+		if attempt == 0 && !hookRan {
+			hookRan = true
+			_, _ = be.s.db.W.Exec(`UPDATE runners SET online = 1, last_seen_at = ? WHERE id = ?`, be.clockNow().UnixMilli(), openLLMsBox.ID)
+		}
+	}
+	t.Cleanup(func() { be.s.runners.claimBeforeWrite = nil })
+
+	zero := 0.0
+	wClaude, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hookRan {
+		t.Fatal("expected claimBeforeWrite hook to run")
+	}
+	if wClaude.Job != nil {
+		t.Fatalf("claude-only runner claimed audit #%d despite OpenLLMs runner coming online before write tx", wClaude.Job.ID)
+	}
+
+	wOpen, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wOpen.Job == nil || wOpen.Job.ID != job.ID {
+		t.Fatalf("openLLMsBox poll = %+v, want job #%d", wOpen.Job, job.ID)
+	}
+	claimed := agentJobOf(t, wOpen.Job)
+	if claimed.Helpers == nil || claimed.Helpers.CLI != "opencode" {
+		t.Fatalf("claimed helpers = %+v, want opencode", claimed.Helpers)
+	}
+}
+
+// TestOpencodeSignedOutDoesNotBlockOpenLLMsRunner proves that an opencode
+// runner reporting Zen SignedIn=false but advertising FeatureOpenLLMs is still
+// ready for and able to claim OpenLLMs capability-bar jobs (review c10646).
+func TestOpencodeSignedOutDoesNotBlockOpenLLMsRunner(t *testing.T) {
+	be := newBabysitEnv(t)
+	no := false
+	openLLMsBox, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "openllms-zen-signed-out",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &no}},
+		Features: []string{FeatureAudit, FeatureOpenLLMs},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opencodeOpenLLMsReady(openLLMsBox) {
+		t.Fatal("expected opencodeOpenLLMsReady=true even when opencode Zen SignedIn=false")
+	}
+	raw, _ := json.Marshal(AgentJob{
+		CLI:            "opencode",
+		Model:          opencode.OpenLLMsCode,
+		Prompt:         "fix",
+		Repo:           "https://git.example.com/me/app.git",
+		Base:           "feat",
+		Branch:         "feat",
+		Push:           true,
+		Permission:     AgentEditRun,
+		GatewayWeakest: babysitFloorBar,
+		GatewayPaid:    "fallback",
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: be.admin.User.ID,
+		Input:   raw,
+		Source:  babysitSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob: %v", err)
+	}
+	zero := 0.0
+	w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Job == nil || w.Job.ID != job.ID {
+		t.Fatalf("openLLMsBox poll = %+v, want job #%d", w.Job, job.ID)
+	}
 }
 
 // TestOpenLLMsServedModelRecordedOnAuditAndBabysit proves that when the runner

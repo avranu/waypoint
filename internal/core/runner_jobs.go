@@ -784,7 +784,11 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 }
 
 func (s *Service) ownerRunners(ctx context.Context, owner int64) ([]*Runner, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id WHERE r.owner_id = ? ORDER BY r.id`, owner)
+	return s.ownerRunnersQ(ctx, s.db.R, owner)
+}
+
+func (s *Service) ownerRunnersQ(ctx context.Context, q queryer, owner int64) ([]*Runner, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id WHERE r.owner_id = ? ORDER BY r.id`, owner)
 	if err != nil {
 		return nil, err
 	}

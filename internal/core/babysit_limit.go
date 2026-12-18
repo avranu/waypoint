@@ -168,14 +168,22 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 // are turned off via quotaOffUntil) or held by the live quota guard, so
 // automated work should route through OpenLLMs instead (WP-2538).
 func (s *Service) claudeQuotaUnavailable(ctx context.Context, uid int64) bool {
+	return s.claudeQuotaUnavailableQ(ctx, s.db.R, uid)
+}
+
+func (s *Service) claudeQuotaUnavailableQ(ctx context.Context, q queryer, uid int64) bool {
 	if uid == 0 {
 		return false
 	}
-	if s.guardHoldFor(ctx, uid) != nil {
+	now := s.now()
+	if h, err := s.guardHoldForQ(ctx, q, uid); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read live quota guard hold", "user", uid, "err", err)
+		}
+	} else if h != nil && h.Until.After(now) {
 		return true
 	}
-	now := s.now()
-	if rows, err := s.autopilotRows(ctx, s.db.R, uid); err != nil {
+	if rows, err := s.autopilotRows(ctx, q, uid); err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read autopilot quota override", "user", uid, "err", err)
 		}
@@ -183,7 +191,7 @@ func (s *Service) claudeQuotaUnavailable(ctx context.Context, uid int64) bool {
 		return false
 	}
 	for _, sp := range quotaSpans {
-		l, err := s.currentQuota(ctx, uid, sp.span, now)
+		l, err := currentQuotaForPoolQ(ctx, q, uid, QuotaPoolClaude, sp.span, now)
 		if err != nil {
 			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)
 			continue
@@ -191,6 +199,26 @@ func (s *Service) claudeQuotaUnavailable(ctx context.Context, uid int64) bool {
 		if l != nil && l.Last().Pct >= 99 && msTime(l.Reset).After(now) {
 			return true
 		}
+	}
+	return false
+}
+
+// claudeAuditJobHeld reports whether an automated Claude audit job for ownerID
+// (in projectID, or owner defaults when 0) would be held from runner claims by
+// claudeQuotaHoldFor or is already quota-exhausted (WP-2538).
+func (s *Service) claudeAuditJobHeld(ctx context.Context, ownerID, projectID int64) bool {
+	if ownerID == 0 {
+		return false
+	}
+	if s.claudeQuotaUnavailable(ctx, ownerID) {
+		return true
+	}
+	if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, ownerID, projectID); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota hold for audit routing", "owner", ownerID, "project", projectID, "err", err)
+		}
+	} else if hold != nil {
+		return true
 	}
 	return false
 }

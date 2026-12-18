@@ -330,14 +330,11 @@ func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *help
 	e := &helperEnv{run: run, h: h, work: work, p: p}
 
 	if h.CLI == "opencode" || h.FallbackCLI == "opencode" {
+		// OpenLLMs routes disable OpenCode's Zen provider and authenticate with
+		// the OpenLLMs gateway API key, so opencode's Zen sign-in state does not
+		// block OpenLLMs helpers (WP-2538).
 		if path, err := exec.LookPath(cliBinaries["opencode"]); err == nil {
-			signedOut := false
-			if c := p.cliInfo("opencode"); c != nil && c.SignedIn != nil && !*c.SignedIn {
-				signedOut = true
-			}
-			if !signedOut {
-				e.openLLMsBin = path
-			}
+			e.openLLMsBin = path
 		}
 		if _, err := resolveOpenLLMsConfig(); err == nil {
 			e.openLLMsConfigured = true
@@ -1591,20 +1588,27 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 	stage, cancel := context.WithTimeout(ctx, budget(ctx, helperVerifyBudget, after))
 	defer cancel()
 	type verifyItem struct {
-		verdict  string
-		note     string
-		model    string
-		tokens   tokenUse
-		calls    int
-		sessions []string
-		err      error
-		err2     error
+		verdict       string
+		note          string
+		claudeModel   string
+		openLLMsModel string
+		tokens        tokenUse
+		calls         int
+		sessions      []string
+		err           error
+		err2          error
 	}
 	items := make([]verifyItem, len(order))
 	addCall := func(k int, t tokenUse, sessionID, model string, calls int) {
 		items[k].tokens.add(t)
 		items[k].calls += calls
-		items[k].model = preferServedOpenLLMsModel(items[k].model, model)
+		if m := strings.TrimSpace(model); m != "" {
+			if opencode.IsOpenLLMs(m) {
+				items[k].openLLMsModel = preferServedOpenLLMsModel(items[k].openLLMsModel, m)
+			} else if items[k].claudeModel == "" {
+				items[k].claudeModel = m
+			}
+		}
 		if sessionID != "" && !slices.Contains(items[k].sessions, sessionID) {
 			items[k].sessions = append(items[k].sessions, sessionID)
 		}
@@ -1704,14 +1708,20 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		}
 	})
 	r := helperRun{Check: helperVerifyName, State: "done", MS: time.Since(start).Milliseconds()}
-	var verifyModel string
+	var verifyClaudeModel, verifyOpenLLMsModel string
 	for k := range order {
-		verifyModel = preferServedOpenLLMsModel(verifyModel, items[k].model)
+		if verifyClaudeModel == "" && items[k].claudeModel != "" {
+			verifyClaudeModel = items[k].claudeModel
+		}
+		verifyOpenLLMsModel = preferServedOpenLLMsModel(verifyOpenLLMsModel, items[k].openLLMsModel)
 	}
-	if opencode.IsOpenLLMs(verifyModel) {
-		r.Model = verifyModel
-	} else if e.useOpenLLMs.Load() {
-		r.Model = opencode.OpenLLMsVerify
+	switch {
+	case verifyClaudeModel != "" && verifyOpenLLMsModel != "":
+		r.Model = verifyClaudeModel + "+" + verifyOpenLLMsModel
+	case verifyOpenLLMsModel != "":
+		r.Model = verifyOpenLLMsModel
+	case verifyClaudeModel != "":
+		r.Model = verifyClaudeModel
 	}
 	for _, x := range findings {
 		if f, ok := x.(map[string]any); ok {

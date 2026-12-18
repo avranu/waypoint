@@ -101,10 +101,12 @@ func cliLabel(cli string) string {
 	}
 }
 
-// opencodeOpenLLMsReady reports whether r is online with opencode ready and
+// opencodeOpenLLMsReady reports whether r is online with opencode installed and
 // OpenLLMs capability-bar routing configured (FeatureOpenLLMs, WP-2538).
+// OpenLLMs routes disable OpenCode Zen and authenticate with the gateway API
+// key, so opencode's Zen sign-in state does not block them.
 func opencodeOpenLLMsReady(r *Runner) bool {
-	return runnerCLIReady(r, "opencode") && slices.Contains(r.Features, FeatureOpenLLMs)
+	return r.Online && runnerHasCLI(r, "opencode") && slices.Contains(r.Features, FeatureOpenLLMs)
 }
 
 func runnerHasOpenLLMsOpencode(r *Runner) bool {

@@ -283,8 +283,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		if path, err = exec.LookPath(bin); err != nil {
 			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't installed on this machine.", bin), Result: faultResult("cli")}
 		}
-		if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
-			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't signed in on this machine: run %s", bin, signInHint(in.CLI)), Result: faultResult("cli")}
+		openLLMsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
+		if !openLLMsOpencode {
+			if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
+				return outcome{State: "failed", Error: fmt.Sprintf("%s isn't signed in on this machine: run %s", bin, signInHint(in.CLI)), Result: faultResult("cli")}
+			}
 		}
 	}
 	ctx, cancel, clock := p.jobClock(ctx, run, in.WorkTimeout)

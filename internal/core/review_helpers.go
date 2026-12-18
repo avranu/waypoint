@@ -193,6 +193,10 @@ func auditHelpersFor(in AuditInput, prContext string) *AuditHelpers {
 // only when r itself advertises opencode + FeatureOpenLLMs (WP-2538). Returns a
 // copy and never mutates h.
 func (s *Service) resolveAuditHelpersForRunner(ctx context.Context, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
+	return s.resolveAuditHelpersForRunnerQ(ctx, s.db.R, ownerID, r, h)
+}
+
+func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
 	if h == nil {
 		return nil
 	}
@@ -204,7 +208,7 @@ func (s *Service) resolveAuditHelpersForRunner(ctx context.Context, ownerID int6
 		c.JudgeWeakest = elevatedAuditBar
 	}
 	if c.CLI == helperCLI && r != nil && opencodeOpenLLMsReady(r) {
-		if !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailable(ctx, ownerID) {
+		if !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) {
 			c.CLI = helperFallbackCLI
 			c.Model = cmp(c.FallbackModel, helperFallbackModel)
 			c.FallbackCLI = ""
@@ -214,10 +218,10 @@ func (s *Service) resolveAuditHelpersForRunner(ctx context.Context, ownerID int6
 	return &c
 }
 
-// applyAuditHelpersForRunner rewrites the helpers block of a claimed JobAudit
-// input JSON for runner r when resolveAuditHelpersForRunner switches helpers
+// applyAuditHelpersForRunnerQ rewrites the helpers block of a claimed JobAudit
+// input JSON for runner r when resolveAuditHelpersForRunnerQ switches helpers
 // onto OpenLLMs (WP-2538).
-func (s *Service) applyAuditHelpersForRunner(ctx context.Context, ownerID int64, r *Runner, raw json.RawMessage) json.RawMessage {
+func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 || r == nil {
 		return raw
 	}
@@ -225,7 +229,7 @@ func (s *Service) applyAuditHelpersForRunner(ctx context.Context, ownerID int64,
 	if json.Unmarshal(raw, &in) != nil || in.Helpers == nil {
 		return raw
 	}
-	resolved := s.resolveAuditHelpersForRunner(ctx, ownerID, r, in.Helpers)
+	resolved := s.resolveAuditHelpersForRunnerQ(ctx, q, ownerID, r, in.Helpers)
 	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI {
 		return raw
 	}
@@ -237,18 +241,18 @@ func (s *Service) applyAuditHelpersForRunner(ctx context.Context, ownerID int64,
 	return updated
 }
 
-// openLLMsHelperRunnersFor returns r.Owner's other online runners that can run
+// openLLMsHelperRunnersForQ returns r.Owner's other online runners that can run
 // audit helpers via OpenLLMs when r itself cannot run OpenLLMs helpers and
 // cannot run Claude helpers (Claude quota unavailable or Claude CLI not ready).
 // Returning nil signals that r does not need to defer audit jobs for helpers.
-func (s *Service) openLLMsHelperRunnersFor(ctx context.Context, r *Runner) []*Runner {
+func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *Runner) []*Runner {
 	if r == nil || r.Owner.ID == 0 || opencodeOpenLLMsReady(r) {
 		return nil
 	}
-	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailable(ctx, r.Owner.ID) {
+	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailableQ(ctx, q, r.Owner.ID) {
 		return nil
 	}
-	runners, err := s.ownerRunners(ctx, r.Owner.ID)
+	runners, err := s.ownerRunnersQ(ctx, q, r.Owner.ID)
 	if err != nil {
 		return nil
 	}
@@ -259,6 +263,31 @@ func (s *Service) openLLMsHelperRunnersFor(ctx context.Context, r *Runner) []*Ru
 		}
 	}
 	return out
+}
+
+func (s *Service) openLLMsHelperRunnersFor(ctx context.Context, r *Runner) []*Runner {
+	return s.openLLMsHelperRunnersForQ(ctx, s.db.R, r)
+}
+
+func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCLIVal string, needs jobNeeds, openLLMsRunners []*Runner) bool {
+	if target.Valid && target.Int64 == r.ID {
+		return false
+	}
+	if helperCLIVal != helperCLI || fallbackCLIVal != helperFallbackCLI {
+		return false
+	}
+	for _, other := range openLLMsRunners {
+		if other.ID == r.ID {
+			continue
+		}
+		if target.Valid && target.Int64 != other.ID {
+			continue
+		}
+		if runnerCanTake(other, needs) {
+			return true
+		}
+	}
+	return false
 }
 
 // auditHelperDefersToOpenLLMsRunner reports whether runner r should defer
@@ -280,24 +309,29 @@ func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q query
 	if err != nil {
 		return false
 	}
-	if target.Valid && target.Int64 == r.ID {
+	return auditHelperDefers(r, target, helperCLIVal, fallbackCLIVal, needs, openLLMsRunners)
+}
+
+// auditHelperDefersToOpenLLMsRunnerByID rechecks OpenLLMs helper deferral inside
+// claimRunnerJob's write transaction so a runner that came online after
+// claimable() scanned the queue still receives the audit job (WP-2538).
+func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, r *Runner, jobID int64, openLLMsRunners []*Runner) bool {
+	if r == nil || len(openLLMsRunners) == 0 || opencodeOpenLLMsReady(r) {
 		return false
 	}
-	if helperCLIVal != helperCLI || fallbackCLIVal != helperFallbackCLI {
+	var n jobNeeds
+	var target sql.NullInt64
+	var helperCLIVal, fallbackCLIVal string
+	// #nosec G202 -- jobFeatureCol is a fixed SQL expression; values are bound
+	err := q.QueryRowContext(ctx, `SELECT kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id,
+		coalesce(json_extract(input, '$.helpers.cli'), ''),
+		coalesce(json_extract(input, '$.helpers.fallback_cli'), '')
+		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(
+		&n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &helperCLIVal, &fallbackCLIVal)
+	if err != nil || n.kind != JobAudit || n.source != auditSource {
 		return false
 	}
-	for _, other := range openLLMsRunners {
-		if other.ID == r.ID {
-			continue
-		}
-		if target.Valid && target.Int64 != other.ID {
-			continue
-		}
-		if runnerCanTake(other, needs) {
-			return true
-		}
-	}
-	return false
+	return auditHelperDefers(r, target, helperCLIVal, fallbackCLIVal, n, openLLMsRunners)
 }
 
 // helpersJSON is how code_audits.helpers keeps them (” none).

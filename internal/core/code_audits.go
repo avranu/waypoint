@@ -1286,8 +1286,8 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		}
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
 			now := s.now()
-			if m.CLI == "claude" && s.claudeQuotaUnavailable(ctx, a.ownerID) && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
-				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " skipped while Claude quota is exhausted; moving to the next model", At: s.nowMS()})
+			if m.CLI == "claude" && s.claudeAuditJobHeld(ctx, a.ownerID, a.projectID) && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " skipped while Claude quota is held or exhausted; moving to the next model", At: s.nowMS()})
 				a.Slot++
 				continue
 			}

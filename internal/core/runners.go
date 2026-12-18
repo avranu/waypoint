@@ -1037,7 +1037,8 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	}
 	if n.cli != "" {
 		i := slices.IndexFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == n.cli })
-		if i < 0 || (r.CLIs[i].SignedIn != nil && !*r.CLIs[i].SignedIn) {
+		openLLMsOpencode := n.cli == "opencode" && slices.Contains(strings.Split(n.feature, ","), FeatureOpenLLMs)
+		if i < 0 || (!openLLMsOpencode && r.CLIs[i].SignedIn != nil && !*r.CLIs[i].SignedIn) {
 			return false
 		}
 	}
@@ -1376,6 +1377,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			txNudgePRs = nil
 			inTx := s.panelDeferralsQ(t)
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
+			inTxOpenLLMs := s.openLLMsHelperRunnersForQ(ctx, t, r)
 			for _, id := range ids {
 				if held, err := s.jobQuotaHeldQ(ctx, t, inTxHold, id); err == nil && held {
 					deferred = true
@@ -1385,6 +1387,11 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if inTx.defers(ctx, id) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
+					continue
+				}
+				if len(inTxOpenLLMs) > 0 && s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, r, id, inTxOpenLLMs) {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring audit claim to online OpenLLMs helper runner", "job", id, "runner", r.ID)
 					continue
 				}
 				if prID, deferring := s.claimDeferredByLiveSession(ctx, t, id); deferring {
@@ -1424,7 +1431,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					if !slices.Contains(r.Features, FeatureTieredHelpers) {
 						updated = stripTieredJudgeChecks(updated)
 					}
-					updated = s.applyAuditHelpersForRunner(ctx, r.Owner.ID, r, updated)
+					updated = s.applyAuditHelpersForRunnerQ(ctx, t, r.Owner.ID, r, updated)
 					c.Input = updated
 				}
 				if !slices.Contains(r.Features, FeatureWorkClock) {
