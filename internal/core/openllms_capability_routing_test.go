@@ -81,6 +81,16 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 		if waitDur > limitRetry+time.Minute || waitDur < limitRetry-time.Minute {
 			t.Fatalf("opencode limit wait = %v, want ~%v (must not inherit 48h Claude weekly reset)", waitDur, limitRetry)
 		}
+		// While Claude quota is 100% exhausted and opencode is in its own 30m limit wait,
+		// stepping again must NOT fall back onto exhausted Claude or oscillate into NeedsPerson.
+		be.step()
+		b = be.babysit()
+		if b.JobID != 0 || b.State != BabysitWatching {
+			t.Fatalf("expected babysit to remain watching on opencode limit wait, got state=%s job=%d wait=%q", b.State, b.JobID, b.Wait)
+		}
+		if ok, err := be.s.canRecoverSessionRound(be.ctx, b, pr, BabysitRound{N: 1, Recoverable: true}, false); err != nil || ok {
+			t.Fatalf("canRecoverSessionRound during active opencode+claude exhaustion = (%v, %v), want false", ok, err)
+		}
 	})
 
 	t.Run("escalated assessor round falls back to opencode with strong bar when assessor CLI hits limit", func(t *testing.T) {
@@ -211,32 +221,118 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 
 func TestAuditHelpersResolveToOpenLLMsWhenClaudeExhausted(t *testing.T) {
 	be := newBabysitEnv(t)
-	be.runnerOnline()
-	registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-box")
+	yes := true
+	claudeBox, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "claude-box",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "claude", SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayAudit},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openLLMsBox := registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-box")
 
 	base := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check goals"}}}}, "PR")
 	if base.CLI != "claude" || base.Model != "haiku" || base.FallbackCLI != "opencode" || base.FallbackModel != opencode.OpenLLMsVerify || base.Weakest != reviewFloorBar || base.JudgeWeakest != elevatedAuditBar {
 		t.Fatalf("auditHelpersFor = %+v", base)
 	}
 
-	// Healthy Claude quota keeps primary claude/haiku with OpenLLMs failover metadata.
-	healthy := be.s.resolveAuditHelpers(be.ctx, be.admin.User.ID, base)
+	// Healthy Claude quota keeps primary claude/haiku with OpenLLMs failover metadata on both runners.
+	healthy := be.s.resolveAuditHelpersForRunner(be.ctx, be.admin.User.ID, claudeBox, base)
 	if healthy.CLI != "claude" || healthy.Model != "haiku" || healthy.FallbackCLI != "opencode" {
-		t.Fatalf("healthy resolveAuditHelpers = %+v, want primary claude with opencode fallback", healthy)
+		t.Fatalf("healthy resolveAuditHelpersForRunner(claudeBox) = %+v, want primary claude with opencode fallback", healthy)
 	}
 
-	// At 100% Claude quota, server proactively resolves helpers directly to opencode + OpenLLMs.
+	// At 100% Claude quota:
+	// - A claiming runner WITH opencode+FeatureOpenLLMs gets helpers routed directly to OpenLLMs.
+	// - A claiming runner WITHOUT opencode+FeatureOpenLLMs keeps claude (never broken opencode).
 	week := be.clockNow().Add(48 * time.Hour)
 	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
 		be.admin.User.ID, be.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	exhausted := be.s.resolveAuditHelpers(be.ctx, be.admin.User.ID, base)
-	if exhausted.CLI != "opencode" || exhausted.Model != opencode.OpenLLMsVerify || exhausted.Weakest != reviewFloorBar || exhausted.JudgeWeakest != elevatedAuditBar || exhausted.FallbackCLI != "" {
-		t.Fatalf("exhausted resolveAuditHelpers = %+v, want opencode/%s with capability bars", exhausted, opencode.OpenLLMsVerify)
+	exhaustedOpenLLMs := be.s.resolveAuditHelpersForRunner(be.ctx, be.admin.User.ID, openLLMsBox, base)
+	if exhaustedOpenLLMs.CLI != "opencode" || exhaustedOpenLLMs.Model != opencode.OpenLLMsVerify || exhaustedOpenLLMs.Weakest != reviewFloorBar || exhaustedOpenLLMs.JudgeWeakest != elevatedAuditBar || exhaustedOpenLLMs.FallbackCLI != "" {
+		t.Fatalf("exhausted resolveAuditHelpersForRunner(openLLMsBox) = %+v, want opencode/%s with capability bars", exhaustedOpenLLMs, opencode.OpenLLMsVerify)
+	}
+	exhaustedClaudeOnly := be.s.resolveAuditHelpersForRunner(be.ctx, be.admin.User.ID, claudeBox, base)
+	if exhaustedClaudeOnly.CLI != "claude" {
+		t.Fatalf("exhausted resolveAuditHelpersForRunner(claudeBox) = %+v, must not rewrite to opencode for runner without FeatureOpenLLMs", exhaustedClaudeOnly)
 	}
 	if base.CLI != "claude" {
-		t.Fatalf("resolveAuditHelpers mutated input helpers: %+v", base)
+		t.Fatalf("resolveAuditHelpersForRunner mutated input helpers: %+v", base)
+	}
+}
+
+// TestOpenLLMsFeatureRequiredAtClaimTime proves that an opencode runner lacking
+// FeatureOpenLLMs cannot claim a queued opencode/openllms/* job carrying
+// capability-bar routing (jobFeatureCol / jobFeatureColJ enforcement, WP-2538).
+func TestOpenLLMsFeatureRequiredAtClaimTime(t *testing.T) {
+	be := newBabysitEnv(t)
+	plainOpencode, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "plain-opencode",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureAudit},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openLLMsBox := registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-cap-box")
+
+	raw, _ := json.Marshal(AgentJob{
+		CLI:            "opencode",
+		Model:          opencode.OpenLLMsCode,
+		Prompt:         "fix failing test",
+		Repo:           "https://git.example.com/me/app.git",
+		Base:           "feat",
+		Branch:         "feat",
+		Push:           true,
+		Permission:     AgentEditRun,
+		GatewayWeakest: babysitFloorBar,
+		GatewayPaid:    "fallback",
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: be.admin.User.ID,
+		Input:   raw,
+		Source:  babysitSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob: %v", err)
+	}
+
+	// Plain opencode runner without FeatureOpenLLMs must NOT claim it.
+	zero := 0.0
+	w1, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: plainOpencode.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w1.Job != nil {
+		t.Fatalf("runner without FeatureOpenLLMs claimed barred openllms job #%d", w1.Job.ID)
+	}
+
+	// Runner advertising FeatureOpenLLMs claims it cleanly.
+	w2, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w2.Job == nil || w2.Job.ID != job.ID {
+		t.Fatalf("FeatureOpenLLMs runner poll = %+v, want job #%d", w2.Job, job.ID)
+	}
+}
+
+// TestVerifyHeldRejectsOpenLLMsOpencodeRound proves held protected-file edits
+// from an opencode/openllms/code round fail closed for human review because
+// OpenLLMs routes the authoring model family dynamically (WP-ADR169, WP-2538).
+func TestVerifyHeldRejectsOpenLLMsOpencodeRound(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	v := be.s.verifyHeld(be.ctx, pr, &BabysitRound{N: 1, CLI: "opencode", Model: opencode.OpenLLMsCode}, &HeldEdit{Files: []string{".github/workflows/ci.yml"}, Patch: "diff"}, false)
+	if v.decision != heldReject || !strings.Contains(v.why, "OpenLLMs") {
+		t.Fatalf("verifyHeld(opencode) = %+v, want heldReject naming OpenLLMs", v)
 	}
 }
 

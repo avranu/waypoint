@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +45,7 @@ func TestHelpersOpenLLMsPrimaryPanelSecondReadJudgeAndVerify(t *testing.T) {
 		reqs = append(reqs, seenReq{Model: body.Model, Weakest: body.Routing.Weakest, Paid: body.Routing.Paid})
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "kilo-vpn/meta/muse-ember-1.1:free")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -161,6 +164,56 @@ printf '{"type":"step_finish","part":{"tokens":{"input":10,"output":5},"cost":0.
 	}
 	if !foundPanelDone || !foundVerifyDone {
 		t.Fatalf("expected panel and verify runs to finish done; got %+v", e.runs)
+	}
+	for _, r := range e.runs {
+		if r.Check == "correct_by_construction" {
+			if r.Model != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+				t.Errorf("panel run Model = %q, want served OpenLLMs model", r.Model)
+			}
+			if r.JudgeModel != "openllms/kilo-vpn/meta/muse-ember-1.1:free" {
+				t.Errorf("panel run JudgeModel = %q, want served OpenLLMs model (not sonnet)", r.JudgeModel)
+			}
+		}
+		if r.Check == helperVerifyName && r.Model != "openllms/review-verify" {
+			t.Errorf("verify run Model = %q, want openllms/review-verify", r.Model)
+		}
+	}
+
+	// Verify batched schemas (readBatchSchema, verifyBatchSchema) also route to openllms/review-verify.
+	for _, tc := range []struct {
+		name   string
+		schema string
+		want   string
+	}{
+		{"single read", readSchema, "openllms/review-verify"},
+		{"batched read", readBatchSchema, "openllms/review-verify"},
+		{"single verify", verifySchema, "openllms/review-verify"},
+		{"batched verify", verifyBatchSchema, "openllms/review-verify"},
+		{"panel check", panelLeadSchema, "openllms/review"},
+	} {
+		route, bar := e.openLLMsRouteAndBar("haiku", tc.schema)
+		if route != tc.want || bar != core.ReviewFloorBar {
+			t.Errorf("%s: openLLMsRouteAndBar = (%q, %q), want (%q, %q)", tc.name, route, bar, tc.want, core.ReviewFloorBar)
+		}
+	}
+
+	// Per-bar circuit breaker: exhausting JudgeWeakest ("claude haiku") must not block ReviewFloorBar.
+	e.noteOpenLLMsBarFailure(core.ElevatedAuditBar)
+	e.noteOpenLLMsBarFailure(core.ElevatedAuditBar)
+	if !e.openLLMsBarExhausted(core.ElevatedAuditBar) {
+		t.Fatalf("expected %q bar to be exhausted after 2 failures", core.ElevatedAuditBar)
+	}
+	if e.openLLMsBarExhausted(core.ReviewFloorBar) {
+		t.Fatalf("exhausting %q bar must not block %q floor bar", core.ElevatedAuditBar, core.ReviewFloorBar)
+	}
+
+	// Timeout error whose trace mentions "quota" file path must NOT trip isHelperUsageLimitError.
+	timeoutWithQuotaPath := fmt.Errorf("%w (7m0s, or the stage's; 2 turns, 2 tool calls, last: Read internal/core/review_quota_skip.go)", errHelperTimedOut)
+	if isHelperUsageLimitError(timeoutWithQuotaPath) {
+		t.Errorf("timeout trace mentioning review_quota_skip.go falsely matched isHelperUsageLimitError")
+	}
+	if isHelperUsageLimitError(errors.New("write failed: disk quota exceeded")) {
+		t.Errorf("disk quota error falsely matched isHelperUsageLimitError")
 	}
 }
 

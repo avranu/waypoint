@@ -208,10 +208,11 @@ type openLLMsRoutingProxy struct {
 	baseURL  string
 	token    string
 	srv      *http.Server
-	stopCtx  func() bool
 	closeOne sync.Once
 
 	mu           sync.Mutex
+	closed       bool
+	stopCtx      func() bool
 	lastModel    string
 	lastBar      string
 	lastErrMsg   string
@@ -286,7 +287,8 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 			bodyBytes = b
 		}
 
-		if req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath) && len(bodyBytes) > 0 {
+		inference := req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath)
+		if inference && len(bodyBytes) > 0 {
 			if injected, ok := injectOpenLLMsRouting(bodyBytes, routing); ok {
 				bodyBytes = injected
 			}
@@ -316,7 +318,9 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 				http.Error(w, `{"error":{"message":"request cancelled"}}`, http.StatusGatewayTimeout)
 				return
 			}
-			px.noteError(http.StatusBadGateway, "", err.Error())
+			if inference {
+				px.noteError(http.StatusBadGateway, "", err.Error())
+			}
 			http.Error(w, fmt.Sprintf(`{"error":{"message":%q}}`, err.Error()), http.StatusBadGateway)
 			return
 		}
@@ -336,9 +340,14 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 
 		if resp.StatusCode >= 400 {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			px.noteHTTPFailure(resp.StatusCode, errBody)
+			if inference {
+				px.noteHTTPFailure(resp.StatusCode, errBody)
+			}
 			_, _ = w.Write(errBody)
 			return
+		}
+		if inference {
+			px.clearError()
 		}
 
 		flusher, _ := w.(http.Flusher)
@@ -367,7 +376,15 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 		_ = px.srv.Serve(ln)
 	}()
 	if ctx != nil {
-		px.stopCtx = context.AfterFunc(ctx, px.Close)
+		stop := context.AfterFunc(ctx, px.Close)
+		px.mu.Lock()
+		if px.closed {
+			px.mu.Unlock()
+			stop()
+		} else {
+			px.stopCtx = stop
+			px.mu.Unlock()
+		}
 	}
 	return px, nil
 }
@@ -377,13 +394,38 @@ func (p *openLLMsRoutingProxy) Close() {
 		return
 	}
 	p.closeOne.Do(func() {
-		if p.stopCtx != nil {
-			p.stopCtx()
+		p.mu.Lock()
+		p.closed = true
+		stop := p.stopCtx
+		p.stopCtx = nil
+		p.mu.Unlock()
+		if stop != nil {
+			stop()
 		}
 		if p.srv != nil {
 			_ = p.srv.Close()
 		}
 	})
+}
+
+func (p *openLLMsRoutingProxy) clearError() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastHTTPCode = 0
+	p.lastErrCode = ""
+	p.lastErrMsg = ""
+}
+
+func (p *openLLMsRoutingProxy) servedModel() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastModel
 }
 
 func (p *openLLMsRoutingProxy) noteHeaders(h http.Header) {
@@ -456,6 +498,9 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool) {
 	routingMap := map[string]any{}
 	if existing, ok := doc["routing"]; ok && len(existing) > 0 {
 		_ = json.Unmarshal(existing, &routingMap)
+		if routingMap == nil {
+			routingMap = map[string]any{}
+		}
 	}
 	if w := strings.TrimSpace(r.Weakest); w != "" {
 		routingMap["weakest"] = w

@@ -1206,6 +1206,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 				}
 				routingProxy = px
 				d.close = px.Close
+				d.servedModel = px.servedModel
 				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
 			}
 			gateway = &cfg
@@ -1312,11 +1313,11 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
 		answer := strings.TrimSpace(strings.Join(texts, "\n"))
 		if answer == "" {
-			if pErr := routingProxy.lastErrorSummary(); pErr != "" {
-				return "", nil, tokens, fmt.Errorf("opencode reported an error: %s", excerpt(pErr, 300))
-			}
 			if lastStreamErr != "" {
 				return "", nil, tokens, fmt.Errorf("opencode reported an error: %s", excerpt(lastStreamErr, 300))
+			}
+			if pErr := routingProxy.lastErrorSummary(); pErr != "" {
+				return "", nil, tokens, fmt.Errorf("opencode reported an error: %s", excerpt(pErr, 300))
 			}
 			return "", nil, tokens, errors.New("opencode ended without an answer")
 		}

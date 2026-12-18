@@ -1037,12 +1037,23 @@ var claimOrder = []string{
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037).
-const jobFeatureCol = `CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ELSE '' END`
+// session's kickoff (WP-1037) or OpenLLMs capability-bar routing on opencode
+// (WP-2538).
+const jobFeatureCol = `CASE ` +
+	`WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ` +
+	`WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
+	`AND (coalesce(json_extract(input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(input, '$.gateway_exclude')), 0) > 0) ` +
+	`THEN '` + FeatureOpenLLMs + `' ` +
+	`ELSE '' END`
 
 // jobFeatureColJ is jobFeatureCol for queries that name the job j (jobCols),
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
-const jobFeatureColJ = `CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ELSE '' END`
+const jobFeatureColJ = `CASE ` +
+	`WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ` +
+	`WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
+	`AND (coalesce(json_extract(j.input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(j.input, '$.gateway_exclude')), 0) > 0) ` +
+	`THEN '` + FeatureOpenLLMs + `' ` +
+	`ELSE '' END`
 
 func isBabysitPushJob(source, kind string) bool {
 	return (source == babysitSource || source == babysitHeldSource) && kind != JobAudit
@@ -1376,6 +1387,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					if !slices.Contains(r.Features, FeatureTieredHelpers) {
 						updated = stripTieredJudgeChecks(updated)
 					}
+					updated = s.applyAuditHelpersForRunner(ctx, r.Owner.ID, r, updated)
 					c.Input = updated
 				}
 				if !slices.Contains(r.Features, FeatureWorkClock) {

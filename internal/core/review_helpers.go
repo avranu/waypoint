@@ -186,12 +186,13 @@ func auditHelpersFor(in AuditInput, prContext string) *AuditHelpers {
 	return h
 }
 
-// resolveAuditHelpers adjusts a dispatched audit job's helper CLI/model when
-// the owner's Claude Code quota is exhausted or no Claude runner is online,
-// routing panel checks, second reads, and finding verification directly
-// through OpenLLMs capability bars whenever an OpenLLMs-configured opencode
-// runner is online (WP-2538). Returns a copy and never mutates h.
-func (s *Service) resolveAuditHelpers(ctx context.Context, ownerID int64, h *AuditHelpers) *AuditHelpers {
+// resolveAuditHelpersForRunner adjusts a claimed audit job's helper CLI/model
+// for the specific claiming runner r when the owner's Claude Code quota is
+// exhausted or r does not have Claude Code ready, routing panel checks, second
+// reads, and finding verification directly through OpenLLMs capability bars
+// only when r itself advertises opencode + FeatureOpenLLMs (WP-2538). Returns a
+// copy and never mutates h.
+func (s *Service) resolveAuditHelpersForRunner(ctx context.Context, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
 	if h == nil {
 		return nil
 	}
@@ -202,17 +203,38 @@ func (s *Service) resolveAuditHelpers(ctx context.Context, ownerID int64, h *Aud
 	if c.JudgeWeakest == "" {
 		c.JudgeWeakest = elevatedAuditBar
 	}
-	if c.CLI == helperCLI && ownerID != 0 {
-		if runners, err := s.ownerRunners(ctx, ownerID); err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
-			if !slices.ContainsFunc(runners, cliReady(claudeCLI)) || s.claudeQuotaUnavailable(ctx, ownerID) {
-				c.CLI = helperFallbackCLI
-				c.Model = cmp(c.FallbackModel, helperFallbackModel)
-				c.FallbackCLI = ""
-				c.FallbackModel = ""
-			}
+	if c.CLI == helperCLI && r != nil && opencodeOpenLLMsReady(r) {
+		if !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailable(ctx, ownerID) {
+			c.CLI = helperFallbackCLI
+			c.Model = cmp(c.FallbackModel, helperFallbackModel)
+			c.FallbackCLI = ""
+			c.FallbackModel = ""
 		}
 	}
 	return &c
+}
+
+// applyAuditHelpersForRunner rewrites the helpers block of a claimed JobAudit
+// input JSON for runner r when resolveAuditHelpersForRunner switches helpers
+// onto OpenLLMs (WP-2538).
+func (s *Service) applyAuditHelpersForRunner(ctx context.Context, ownerID int64, r *Runner, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || r == nil {
+		return raw
+	}
+	var in AgentJob
+	if json.Unmarshal(raw, &in) != nil || in.Helpers == nil {
+		return raw
+	}
+	resolved := s.resolveAuditHelpersForRunner(ctx, ownerID, r, in.Helpers)
+	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI {
+		return raw
+	}
+	in.Helpers = resolved
+	updated, err := json.Marshal(in)
+	if err != nil {
+		return raw
+	}
+	return updated
 }
 
 // helpersJSON is how code_audits.helpers keeps them (” none).
@@ -1262,6 +1284,9 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 	if s.auditSpent.active(s.now(), a.ownerID, claudeSonnetAuditModel.CLI, claudeSonnetAuditModel.Model) {
 		return false
 	}
+	if s.claudeQuotaUnavailable(ctx, a.ownerID) {
+		return false
+	}
 	if !s.auditHasUnansweredConfirmedLeads(ctx, a) {
 		return false
 	}
@@ -1661,12 +1686,19 @@ func (s *Service) promoteConfirmedPanelOnFailureTx(ctx context.Context, t *tx, a
 			Lead:        strings.Join(item.leadIDs, ","),
 		})
 	}
-	summary := fmt.Sprintf("Reviewing model %s (%s); promoted %d confirmed Haiku panel finding%s.",
-		status, excerpt(strings.TrimSpace(why), 200), len(findings), plural(len(findings)))
-	a.Model = "claude/haiku"
+	promotedModel, promotedLabel := "claude/haiku", "Haiku"
+	for _, r := range runs {
+		if opencode.IsOpenLLMs(r.Model) {
+			promotedModel, promotedLabel = strings.TrimSpace(r.Model), "OpenLLMs"
+			break
+		}
+	}
+	summary := fmt.Sprintf("Reviewing model %s (%s); promoted %d confirmed %s panel finding%s.",
+		status, excerpt(strings.TrimSpace(why), 200), len(findings), promotedLabel, plural(len(findings)))
+	a.Model = promotedModel
 	a.Summary = summary
-	s.log.InfoContext(ctx, "audit terminated without reviewer answer; promoted confirmed Haiku panel leads as findings",
-		"audit", a.ID, "orig_status", status, "findings", len(findings))
+	s.log.InfoContext(ctx, "audit terminated without reviewer answer; promoted confirmed panel leads as findings",
+		"audit", a.ID, "orig_status", status, "model", promotedModel, "findings", len(findings))
 	return &auditAnswer{Summary: summary, Findings: findings, raised: len(findings)}, existingRows
 }
 

@@ -51,17 +51,18 @@ func (t *tokenUse) add(o tokenUse) {
 
 // cliDriver is how one CLI is run and its output read.
 type cliDriver struct {
-	args      []string
-	stdin     string
-	keepKeys  bool
-	env       map[string]string
-	line      func(line []byte, out *logSink)
-	finish    func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
-	isStream  bool
-	errLine   func(line []byte) error
-	sessionID string
-	calls     *callClock
-	close     func()
+	args        []string
+	stdin       string
+	keepKeys    bool
+	env         map[string]string
+	line        func(line []byte, out *logSink)
+	finish      func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
+	isStream    bool
+	errLine     func(line []byte) error
+	sessionID   string
+	calls       *callClock
+	close       func()
+	servedModel func() string
 }
 
 // runnerCacheDir is where clones and work trees live.

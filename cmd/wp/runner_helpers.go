@@ -243,12 +243,13 @@ const combineSchema = `{"type":"object","required":["findings","same"],"properti
 	`"same":{"type":"array","items":{"type":"object","required":["lead","finding"],"properties":{` +
 	`"lead":{"type":"string","description":"A problem's id."},"finding":{"type":"string","description":"The reviewer's finding it is the same defect as, R1."}}}}}}`
 
-// helperCallResult carries the JSON answer plus exact token/cache telemetry
-// and session ID from one helper invocation (WP-2404).
+// helperCallResult carries the JSON answer plus exact token/cache telemetry,
+// session ID, and executed model from one helper invocation (WP-2404, WP-2538).
 type helperCallResult struct {
 	out       json.RawMessage
 	tokens    tokenUse
 	sessionID string
+	model     string
 }
 
 // helperEnv runs one job's helpers.
@@ -271,8 +272,9 @@ type helperEnv struct {
 	openLLMsConfigured   bool
 	useOpenLLMs          atomic.Bool
 	claudeExhausted      atomic.Bool
-	openLLMsExhausted    atomic.Bool
-	openLLMsLimitHits    atomic.Int32
+	openLLMsBarMu        sync.Mutex
+	openLLMsBarHits      map[string]int
+	openLLMsBarBlocked   map[string]bool
 	openLLMsFailoverOnce sync.Once
 }
 
@@ -563,6 +565,9 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		if err == nil {
 			callRes, err = e.callHelper(stage, model, base+"## Your question\n\n"+c.Ask+"\n", panelLeadSchema, helperPanelEach)
 			r.addMetrics(callRes.tokens, callRes.sessionID, 1)
+			if callRes.model != "" {
+				r.Model = callRes.model
+			}
 		}
 		if err == nil {
 			var got struct {
@@ -1697,6 +1702,9 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		}
 	})
 	r := helperRun{Check: helperVerifyName, State: "done", MS: time.Since(start).Milliseconds()}
+	if e.useOpenLLMs.Load() {
+		r.Model = opencode.OpenLLMsVerify
+	}
 	for _, x := range findings {
 		if f, ok := x.(map[string]any); ok {
 			delete(f, "verdict")
@@ -1891,6 +1899,11 @@ func verifyPrompt(f map[string]any) string {
 // not by any time limit: recorded as stopped, not failed.
 var errHelperStopped = errors.New("stopped: the job was cancelled")
 
+// errHelperTimedOut marks a helper run cut off by its time limit so timeout
+// diagnostics (which include file paths read by the helper) are never
+// misclassified as account quota exhaustion (WP-2538).
+var errHelperTimedOut = errors.New("stopped at its time limit")
+
 // haikuRun runs one helper: claude -p on the helpers' model, read only in
 // the checkout, answering JSON to schema. It returns the answer and its
 // cost.
@@ -1994,7 +2007,7 @@ func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, 
 		return helperCallResult{}, errors.New("claude helper skipped: Claude usage limit already reached in this job")
 	}
 	res, err := e.claudeRunModelMetrics(parent, model, prompt, schema, limit)
-	if err != nil && isHelperUsageLimitError(err) {
+	if err != nil && !errors.Is(err, errHelperTimedOut) && !errors.Is(err, errHelperStopped) && parent.Err() == nil && isHelperUsageLimitError(err) {
 		e.claudeExhausted.Store(true)
 		if e.canFallbackToOpenLLMs() {
 			e.useOpenLLMs.Store(true)
@@ -2016,7 +2029,7 @@ func (e *helperEnv) claudeRunModelMetrics(parent context.Context, model, prompt,
 	defer cancel()
 	drv, err := claudeDriver(agentJob{CLI: "claude", Model: model, Effort: helperEffortFor(model), ReadOnly: true, Permission: "read", JSONSchema: schema}, prompt, e.work)
 	if err != nil {
-		return helperCallResult{}, err
+		return helperCallResult{model: model}, err
 	}
 	if e.p != nil && e.p.claudeExcludeDynamic() {
 		drv.args = append(drv.args, "--exclude-dynamic-system-prompt-sections")
@@ -2044,15 +2057,15 @@ func (e *helperEnv) claudeRunModelMetrics(parent context.Context, model, prompt,
 	}
 	if ctx.Err() != nil {
 		if errors.Is(parent.Err(), context.Canceled) {
-			return helperCallResult{sessionID: drv.sessionID}, errHelperStopped
+			return helperCallResult{sessionID: drv.sessionID, model: model}, errHelperStopped
 		}
 		if diag := trace.summary(); diag != "" {
-			return helperCallResult{sessionID: drv.sessionID}, fmt.Errorf("stopped at its time limit (%s, or the stage's; %s)", limit.Round(time.Second), diag)
+			return helperCallResult{sessionID: drv.sessionID, model: model}, fmt.Errorf("%w (%s, or the stage's; %s)", errHelperTimedOut, limit.Round(time.Second), diag)
 		}
-		return helperCallResult{sessionID: drv.sessionID}, fmt.Errorf("stopped at its time limit (%s, or the stage's)", limit.Round(time.Second))
+		return helperCallResult{sessionID: drv.sessionID, model: model}, fmt.Errorf("%w (%s, or the stage's)", errHelperTimedOut, limit.Round(time.Second))
 	}
 	_, structured, tokens, err := drv.finish(nil)
-	res := helperCallResult{out: structured, tokens: tokens, sessionID: drv.sessionID}
+	res := helperCallResult{out: structured, tokens: tokens, sessionID: drv.sessionID, model: model}
 	if err != nil {
 		if runErr != nil && stderr.String() != "" {
 			err = fmt.Errorf("%v (%s)", err, excerpt(stderr.String(), 200))
@@ -2083,7 +2096,7 @@ func (e *helperEnv) openLLMsRouteAndBar(model, schema string) (route, bar string
 	m := strings.TrimSpace(model)
 	low := strings.ToLower(m)
 	switch {
-	case schema == verifySchema || schema == readSchema:
+	case schema == verifySchema || schema == verifyBatchSchema || schema == readSchema || schema == readBatchSchema:
 		route, bar = opencode.OpenLLMsVerify, weakest
 	case schema == judgeSchema || strings.Contains(low, "sonnet") || strings.Contains(low, "opus"):
 		route, bar = opencode.OpenLLMsReview, judgeWeakest
@@ -2096,13 +2109,43 @@ func (e *helperEnv) openLLMsRouteAndBar(model, schema string) (route, bar string
 	return route, bar
 }
 
+func (e *helperEnv) openLLMsBarExhausted(bar string) bool {
+	key := strings.ToLower(strings.TrimSpace(bar))
+	e.openLLMsBarMu.Lock()
+	defer e.openLLMsBarMu.Unlock()
+	return e.openLLMsBarBlocked[key]
+}
+
+func (e *helperEnv) noteOpenLLMsBarFailure(bar string) {
+	key := strings.ToLower(strings.TrimSpace(bar))
+	e.openLLMsBarMu.Lock()
+	defer e.openLLMsBarMu.Unlock()
+	if e.openLLMsBarHits == nil {
+		e.openLLMsBarHits = map[string]int{}
+		e.openLLMsBarBlocked = map[string]bool{}
+	}
+	e.openLLMsBarHits[key]++
+	if e.openLLMsBarHits[key] >= 2 {
+		e.openLLMsBarBlocked[key] = true
+	}
+}
+
+func (e *helperEnv) noteOpenLLMsBarSuccess(bar string) {
+	key := strings.ToLower(strings.TrimSpace(bar))
+	e.openLLMsBarMu.Lock()
+	defer e.openLLMsBarMu.Unlock()
+	if e.openLLMsBarHits != nil {
+		e.openLLMsBarHits[key] = 0
+	}
+}
+
 // openLLMsRunModelMetrics runs a helper check read-only in e.work through
 // opencode routed to OpenLLMs with a capability bar (WP-2538).
 func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
-	if e.openLLMsExhausted.Load() {
-		return helperCallResult{}, errors.New("opencode/openllms helper skipped: OpenLLMs limit or capability-bar exhaustion already reached in this job")
-	}
 	route, bar := e.openLLMsRouteAndBar(model, schema)
+	if e.openLLMsBarExhausted(bar) {
+		return helperCallResult{model: route}, fmt.Errorf("opencode/openllms helper skipped: OpenLLMs limit or capability-bar (%s) exhaustion already reached in this job", bar)
+	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	runCtx, stop := context.WithCancelCause(ctx)
@@ -2122,7 +2165,7 @@ func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, promp
 		GatewayPaid:    "fallback",
 	}, prompt, e.openLLMsBin, e.work)
 	if err != nil {
-		return helperCallResult{}, err
+		return helperCallResult{model: route}, err
 	}
 	if drv.close != nil {
 		defer drv.close()
@@ -2158,27 +2201,37 @@ func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, promp
 	if errLines != nil {
 		errLines.flush()
 	}
+	usedModel := route
+	if drv.servedModel != nil {
+		if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+			if opencode.IsOpenLLMs(sm) {
+				usedModel = sm
+			} else {
+				usedModel = openLLMsProviderPrefix + sm
+			}
+		}
+	}
 	if ctx.Err() != nil {
 		if errors.Is(parent.Err(), context.Canceled) {
-			return helperCallResult{}, errHelperStopped
+			return helperCallResult{model: usedModel}, errHelperStopped
 		}
-		return helperCallResult{}, fmt.Errorf("stopped at its time limit (%s, or the stage's)", limit.Round(time.Second))
+		return helperCallResult{model: usedModel}, fmt.Errorf("%w (%s, or the stage's)", errHelperTimedOut, limit.Round(time.Second))
 	}
 	if runCtx.Err() != nil {
 		cause := context.Cause(runCtx)
-		if isOpenLLMsExhaustionError(cause) && e.openLLMsLimitHits.Add(1) >= 2 {
-			e.openLLMsExhausted.Store(true)
+		if isOpenLLMsExhaustionError(cause) {
+			e.noteOpenLLMsBarFailure(bar)
 		}
-		return helperCallResult{}, cause
+		return helperCallResult{model: usedModel}, cause
 	}
 	_, structured, tokens, ferr := drv.finish(stdout.Bytes())
-	res := helperCallResult{out: structured, tokens: tokens}
+	res := helperCallResult{out: structured, tokens: tokens, model: usedModel}
 	if ferr != nil {
 		if runErr != nil && stderr.String() != "" {
 			ferr = fmt.Errorf("%v (%s)", ferr, excerpt(stderr.String(), 200))
 		}
-		if isOpenLLMsExhaustionError(ferr) && e.openLLMsLimitHits.Add(1) >= 2 {
-			e.openLLMsExhausted.Store(true)
+		if isOpenLLMsExhaustionError(ferr) {
+			e.noteOpenLLMsBarFailure(bar)
 		}
 		res.out = nil
 		return res, ferr
@@ -2186,16 +2239,16 @@ func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, promp
 	if len(structured) == 0 {
 		return res, errors.New("opencode/openllms answered no JSON")
 	}
-	e.openLLMsLimitHits.Store(0)
+	e.noteOpenLLMsBarSuccess(bar)
 	return res, nil
 }
 
 // isHelperUsageLimitError reports whether err indicates account/plan quota or
-// credit exhaustion (not a transient single-request rate limit), so the job
-// circuit-breaker trips and fails over to OpenLLMs without aborting sibling
-// checks on a transient hiccup (WP-2538).
+// credit exhaustion (not a transient single-request rate limit or disk quota),
+// so the job circuit-breaker trips and fails over to OpenLLMs without aborting
+// sibling checks on a transient hiccup (WP-2538).
 func isHelperUsageLimitError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, errHelperTimedOut) || errors.Is(err, errHelperStopped) {
 		return false
 	}
 	msg := err.Error()
@@ -2203,6 +2256,9 @@ func isHelperUsageLimitError(err error) bool {
 		return true
 	}
 	low := strings.ToLower(msg)
+	if strings.Contains(low, "disk quota") {
+		return false
+	}
 	for _, w := range []string{"usage limit", "out of usage", "quota", "spend limit", "credit balance", "insufficient balance", "insufficient credits"} {
 		if strings.Contains(low, w) {
 			return true
@@ -2316,6 +2372,9 @@ func (e *helperEnv) combine(ctx context.Context, findings []any, leads []panelLe
 		callRes, err = e.callHelper(ctx, e.h.Model, combinePrompt(findings, leads), combineSchema, min(limit, helperCombineEach))
 		raw = callRes.out
 		run.addMetrics(callRes.tokens, callRes.sessionID, 1)
+		if callRes.model != "" {
+			run.Model = callRes.model
+		}
 	}
 	var got combineAnswer
 	if err == nil {
@@ -2698,6 +2757,9 @@ func (e *helperEnv) runJudgeStage(ctx context.Context, c panelCheck, candidates 
 	b.WriteString("</candidates>\n")
 
 	res, err = e.callHelper(ctx, judgeModel, b.String(), judgeSchema, helperJudgeEach)
+	if res.model != "" {
+		judgeModel = res.model
+	}
 	if err != nil {
 		return nil, nil, 0, judgeModel, res, err
 	}

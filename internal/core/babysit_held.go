@@ -426,8 +426,15 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return reject("no other model could check it: " + err.Error())
 	}
+	ranCLI := roundRanCLI(*r)
+	if ranCLI == "opencode" {
+		// OpenLLMs routes opencode/openllms/code dynamically across model
+		// families, so Waypoint cannot guarantee cross-family independence
+		// for auto-approving a protected-file edit (WP-ADR169, WP-2538).
+		return reject("held edits from an OpenLLMs-routed opencode round require a person to review because the authoring model family is routed dynamically")
+	}
 	fam := heldMakerClaude
-	if roundRanCLI(*r) == assessorCLI {
+	if ranCLI == assessorCLI {
 		fam = heldMakerGemini
 	}
 	maker, makerName, exclude := fam.matches, fam.name, fam.excludeGlobs()

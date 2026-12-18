@@ -1170,8 +1170,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 			}
 		}
-		in := auditJob(a, repo, m)
-		in.Helpers = s.resolveAuditHelpers(ctx, a.ownerID, in.Helpers)
+		in := auditJobForSlot(a, repo, m)
 		timeout := auditTimeout + a.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
@@ -1284,20 +1283,6 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				qMax = checkGatewayQueueMax
 			}
 			in.GatewayQueueMax = int64(qMax / time.Second)
-		} else if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
-			if a.Weakest != "" {
-				in.GatewayWeakest = a.Weakest
-				in.GatewayPaid = "fallback"
-			}
-			if a.targetFamily != "" {
-				for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
-					if !slices.Contains(in.GatewayExclude, g) && len(in.GatewayExclude) < 32 {
-						in.GatewayExclude = append(in.GatewayExclude, g)
-					}
-				}
-			} else if ex := authorFamilyExclude(a); len(ex) > 0 {
-				in.GatewayExclude = slices.Clone(ex)
-			}
 		}
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
 			now := s.now()
@@ -4485,12 +4470,36 @@ func (s *Service) hasRunnableOtherCLI(ctx context.Context, a *CodeAudit, repo *s
 		} else if s.auditSpent.active(now, a.ownerID, x.CLI, x.Model) {
 			continue
 		}
-		raw, _ := json.Marshal(auditJob(a, repo, x))
+		raw, _ := json.Marshal(auditJobForSlot(a, repo, x))
 		if s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
 			return true
 		}
 	}
 	return false
+}
+
+// auditJobForSlot builds the AgentJob for audit slot m, including OpenLLMs
+// capability-bar and family-exclusion fields on opencode/openllms/* slots so
+// both advanceAuditNow and hasRunnableOtherCLI validate the exact same
+// runner feature requirements (FeatureOpenLLMs, WP-2538).
+func auditJobForSlot(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
+	in := auditJob(a, repo, m)
+	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+		if a.Weakest != "" {
+			in.GatewayWeakest = a.Weakest
+			in.GatewayPaid = "fallback"
+		}
+		if a.targetFamily != "" {
+			for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
+				if !slices.Contains(in.GatewayExclude, g) && len(in.GatewayExclude) < 32 {
+					in.GatewayExclude = append(in.GatewayExclude, g)
+				}
+			}
+		} else if ex := authorFamilyExclude(a); len(ex) > 0 {
+			in.GatewayExclude = slices.Clone(ex)
+		}
+	}
+	return in
 }
 
 type auditModelSpentKey struct {

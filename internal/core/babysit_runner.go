@@ -622,7 +622,11 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(runners, cliReady(roundNeededCLI(last))) || slices.ContainsFunc(runners, opencodeOpenLLMsReady), nil
+	needed := roundNeededCLI(last)
+	if slices.ContainsFunc(runners, cliReady(needed)) && s.limitWait(ctx, b, needed) == "" && !(needed == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)) {
+		return true, nil
+	}
+	return slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == "", nil
 }
 
 // strandedSessionWait builds a clear needs_person wait message when a round

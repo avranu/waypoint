@@ -282,7 +282,7 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 
 	// Upstream 503 no_model_at_bar is surfaced cleanly by drv.finish when opencode outputs no text.
 	failBar = true
-	req2, _ := http.NewRequest(http.MethodPost, proxyBase+"/chat/completions", bytes.NewReader([]byte(`{"model":"code"}`)))
+	req2, _ := http.NewRequest(http.MethodPost, proxyBase+"/chat/completions", bytes.NewReader([]byte(`{"model":"code","routing":null}`)))
 	req2.Header.Set("Authorization", "Bearer "+proxyTok)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
@@ -296,6 +296,27 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 		t.Fatalf("drv.finish error = %v, want opencode reported an error with no_model_at_bar", ferr)
 	}
 
+	// Subsequent 200 OK clears stale proxy error, and in-band stream error takes precedence over proxy errors.
+	failBar = false
+	reqOK, _ := http.NewRequest(http.MethodPost, proxyBase+"/chat/completions", bytes.NewReader([]byte(`{"model":"code","routing":null}`)))
+	reqOK.Header.Set("Authorization", "Bearer "+proxyTok)
+	respOK, err := http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatalf("200 recovery request: %v", err)
+	}
+	_, _ = io.ReadAll(respOK.Body)
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("status after recovery = %d, want 200", respOK.StatusCode)
+	}
+	if drv.servedModel == nil || drv.servedModel() != "kilo-vpn/meta/muse-ember-1.1:free" {
+		t.Errorf("servedModel = %q, want kilo-vpn/meta/muse-ember-1.1:free", drv.servedModel())
+	}
+	drv.line([]byte(`{"type":"error","error":{"data":{"message":"context length exceeded"}}}`), newLogSink())
+	if _, _, _, ferr := drv.finish(nil); ferr == nil || !strings.Contains(ferr.Error(), "context length exceeded") {
+		t.Fatalf("drv.finish after recovery + stream error = %v, want context length exceeded", ferr)
+	}
+
 	// Closing the driver shuts down the loopback listener.
 	drv.close()
 	req3, _ := http.NewRequest(http.MethodGet, proxyBase+"/models", nil)
@@ -304,6 +325,15 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 		_ = r3.Body.Close()
 		t.Fatalf("proxy still accepted connection after drv.close()")
 	}
+
+	// Already-cancelled context must not race on stopCtx in startOpenLLMsRoutingProxy.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	px2, err := startOpenLLMsRoutingProxy(cancelledCtx, openLLMsConfig{BaseURL: upstream.URL + "/v1", APIKey: realSecret}, openLLMsRouting{Weakest: core.ReviewFloorBar})
+	if err != nil {
+		t.Fatalf("startOpenLLMsRoutingProxy with cancelled ctx: %v", err)
+	}
+	px2.Close()
 }
 
 func TestRunnerFeatureListAdvertisesOpenLLMsWhenConfigured(t *testing.T) {

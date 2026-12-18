@@ -2835,14 +2835,35 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 		return wait
 	}
 	runners, err := s.ownerRunners(ctx, b.ownerID)
-	openLLMsReadyNow := err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == ""
-	if wait := s.limitWait(ctx, b, cli); wait != "" {
-		// When cli (Claude or Antigravity) hit a usage limit and an
-		// opencode+OpenLLMs runner is online and not itself limited, fall back
-		// to OpenLLMs capability-bar routing instead of freezing until reset
-		// (WP-2538).
-		if !openLLMsReadyNow {
-			return wait
+	primaryReady := err == nil && slices.ContainsFunc(runners, cliReady(cli))
+	primaryLimit := s.limitWait(ctx, b, cli)
+	primaryExhausted := cli == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)
+	hasOpenLLMsOnline := err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady)
+	opencodeLimit := s.limitWait(ctx, b, "opencode")
+	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
+
+	// Primary CLI is ready and neither limited nor quota-exhausted.
+	if primaryReady && primaryLimit == "" && !primaryExhausted {
+		return ""
+	}
+	// Primary cannot run now, but opencode+OpenLLMs fallback is ready and not limited.
+	if openLLMsReadyNow {
+		return ""
+	}
+	// If either the primary CLI or the opencode fallback has an active limit
+	// wait while the primary cannot run, wait for the soonest limit to lift
+	// rather than falling through to runner-grace handover or spending
+	// exhausted/guard-held Claude quota (WP-2538).
+	if primaryLimit != "" || opencodeLimit != "" {
+		switch {
+		case primaryLimit == "":
+			return opencodeLimit
+		case opencodeLimit == "":
+			return primaryLimit
+		case b.limits["opencode"].Until > 0 && b.limits["opencode"].Until < b.limits[cli].Until:
+			return opencodeLimit
+		default:
+			return primaryLimit
 		}
 	}
 	if cli == claudeCLI && restsOnQuota(b, pr) && !openLLMsReadyNow {
@@ -2852,15 +2873,19 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 		return ""
 	}
 	if err == nil {
-		if openLLMsReadyNow {
+		hasPrimary := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, cli) })
+		hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
+		if !hasPrimary && !hasOpenLLMs {
 			return ""
 		}
-		has := func(r *Runner) bool {
-			return runnerHasCLI(r, cli) || runnerHasOpenLLMsOpencode(r)
-		}
-		if !slices.ContainsFunc(runners, has) || slices.ContainsFunc(runners, cliReady(cli)) {
+		if primaryReady {
 			return ""
 		}
+		waitCLI := cli
+		if !hasPrimary && hasOpenLLMs {
+			waitCLI = "opencode"
+		}
+		return s.runnerWaitFor(b, runners, waitCLI)
 	}
 	if cli == claudeCLI && s.babysitHeld(ctx, b, pr) != nil {
 		// dispatchRound reports the hold: it spends no runner grace and hands
@@ -2940,7 +2965,9 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if err != nil {
 		return dispatched{why: err.Error(), cli: cli}
 	}
-	openLLMsReadyNow := slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == ""
+	hasOpenLLMsOnline := slices.ContainsFunc(runners, opencodeOpenLLMsReady)
+	opencodeLimit := s.limitWait(ctx, b, "opencode")
+	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
 	shouldUseOpenLLMs := func(forCLI string) bool {
 		if !openLLMsReadyNow {
 			return false
@@ -2950,13 +2977,25 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		}
 		return forCLI == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)
 	}
+	// If primary is quota-exhausted/guard-held and the OpenLLMs fallback runner
+	// is currently in its own limit backoff, wait on opencode instead of
+	// falling back onto the exhausted/guard-held Claude account (WP-2538).
+	if cli == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID) && hasOpenLLMsOnline && opencodeLimit != "" {
+		return dispatched{why: opencodeLimit, wait: opencodeLimit, cli: "opencode"}
+	}
 	// noRunner is why no runner of the owner can take a round on cli, or "".
 	noRunner := func(forCLI string) string {
 		if slices.ContainsFunc(runners, cliReady(forCLI)) || openLLMsReadyNow {
 			return ""
 		}
-		why := runnerUnavailableWhy(forCLI, cmp(b.Owner.DisplayName, "its owner"), runners)
-		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, forCLI) || runnerHasOpenLLMsOpencode(r) }) {
+		diagCLI := forCLI
+		hasPrimary := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, forCLI) })
+		hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
+		if !hasPrimary && hasOpenLLMs {
+			diagCLI = "opencode"
+		}
+		why := runnerUnavailableWhy(diagCLI, cmp(b.Owner.DisplayName, "its owner"), runners)
+		if hasPrimary || hasOpenLLMs {
 			why += fmt.Sprintf(" (waited %d minutes for one)", int(babysitRunnerGrace.Minutes()))
 		}
 		return why
