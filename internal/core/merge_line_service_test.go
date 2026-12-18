@@ -2223,3 +2223,87 @@ func TestLineMarkReadyFailureRecordsReadyFailed(t *testing.T) {
 		t.Errorf("cand 0: ended=%v reason=%q note=%q, want %q", sts[0].Ended, sts[0].EndReason, sts[0].Note, endReadyFailed)
 	}
 }
+
+// Audit #5080.3: candPrefixOutside only upgrades base_moved to
+// front_merged_outside when a leading merged prefix is positively proven to
+// have merged outside; deep histories without merge_sha and transient forge
+// errors in stackParents stay conservatively base_moved, while a proven
+// squash/outside merge still records front_merged_outside.
+func TestLineBaseMovedPrefixVerificationAudit5080(t *testing.T) {
+	t.Run("beyond 20 commits without merge_sha stays base_moved", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		se.sg.sm.Lock()
+		se.sg.parents["merge7"] = []string{"tip-1", head7s}
+		prev := "merge7"
+		for i := 1; i <= 25; i++ {
+			c := fmt.Sprintf("unrelated-%02d", i)
+			se.sg.parents[c] = []string{prev}
+			prev = c
+		}
+		se.sg.baseTip = prev
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endFrontMergedOutside {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, endFrontMergedOutside)
+		}
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endBaseMoved)
+		}
+	})
+
+	t.Run("stackParents error during lineChangedWhy without merge_sha stays base_moved", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		se.sg.sm.Lock()
+		// unrelated-top has a single parent so candMerged returns -1 cleanly;
+		// missing-parent is absent so stackParents fails during lineChangedWhy.
+		se.sg.parents["unrelated-top"] = []string{"missing-parent"}
+		se.sg.baseTip = "unrelated-top"
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endBaseMoved)
+		}
+	})
+
+	t.Run("proven squash merge_sha beyond 20 commits still records front_merged_outside", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		se.sg.sm.Lock()
+		se.sg.parents["squash7"] = []string{"tip-1"}
+		prev := "squash7"
+		for i := 1; i <= 25; i++ {
+			c := fmt.Sprintf("unrelated-%02d", i)
+			se.sg.parents[c] = []string{prev}
+			prev = c
+		}
+		se.sg.baseTip = prev
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merge_sha = 'squash7', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[1].Ended || sts[1].EndReason != endFrontMergedOutside {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endFrontMergedOutside)
+		}
+	})
+}

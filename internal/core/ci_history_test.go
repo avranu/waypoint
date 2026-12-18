@@ -386,8 +386,11 @@ func TestCIHistoryHealthRates(t *testing.T) {
 	addRun(2, "push", "main", "sha2", "Break build", "", "failure", 18)
 	addJob(102, 2, "sha2", "failure", 18)
 
-	// sha2 cancelled run on main: excluded from main green rate & first-attempt rate
+	// sha2 verified plain-cancelled run on main (step_failed=0): excluded from
+	// main green rate & first-attempt rate
 	addRun(3, "push", "refs/heads/main", "sha2", "Break build", "", "cancelled", 17)
+	exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+		VALUES (?, 'acme/app', 103, 3, 'ci.yml', 'backend', 'push', 'main', 'sha2', '', 'cancelled', ?, ?, 0)`, f.ID, ts(17), ts(17)+60000)
 
 	// sha3: red-to-green repair merge (first-attempt pass)
 	addPR(12, "Fix build", "sha3", 16)
@@ -719,13 +722,17 @@ func TestCIHistoryHealthRatesAudit5042(t *testing.T) {
 			(?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'PR 1', '', 'cancelled', ?),
 			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha2', 'Direct push', '', 'success', ?)`,
 			f.ID, ts(6), f.ID, ts(4))
+		// Verified plain cancel (step_failed=0) on sha1: excluded from MainRuns,
+		// while sha1 still counts as a landing on main.
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+			VALUES (?, 'acme/app', 1, 1, 'ci.yml', 'backend', 'push', 'main', 'sha1', '', 'cancelled', ?, ?, 0)`, f.ID, ts(6), ts(6)+60000)
 
 		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if h.Now.MainLandings != 1 || h.Now.MainRuns != 1 || h.Now.MainRunsPassed != 1 {
-			t.Errorf("got landings=%d main=%d/%d, want 1 and 1/1", h.Now.MainLandings, h.Now.MainRunsPassed, h.Now.MainRuns)
+		if h.Now.MainLandings != 2 || h.Now.MainRuns != 1 || h.Now.MainRunsPassed != 1 {
+			t.Errorf("got landings=%d main=%d/%d, want 2 and 1/1", h.Now.MainLandings, h.Now.MainRunsPassed, h.Now.MainRuns)
 		}
 	})
 
@@ -743,6 +750,167 @@ func TestCIHistoryHealthRatesAudit5042(t *testing.T) {
 		}
 		if h.Now.Runs != 0 || h.Now.FirstAttemptTotal != 0 || h.Now.MainRuns != 0 {
 			t.Errorf("draft-tier runs leaked: runs=%d first=%d main=%d, want 0/0/0", h.Now.Runs, h.Now.FirstAttemptTotal, h.Now.MainRuns)
+		}
+	})
+}
+
+// Audit #5080 regressions:
+//   - 5080.1: fail-fast Forgejo runs ending status='cancelled' count as failures
+//     in CI health rates (MainRuns, FirstAttemptTotal, MainLandings, MainRepairs,
+//     Reverts) and disqualify later passing runs on the same workflow+SHA.
+//   - 5080.2: non-main/master default branches (e.g., develop, trunk) work even
+//     when ci_coverage is empty, via forge DefaultBranch and server_settings cache.
+func TestCIHistoryHealthRatesAudit5080(t *testing.T) {
+	setup := func(t *testing.T) (*env, *apiFake, *Forge, *httpForgeClient, time.Time, func(string, ...any)) {
+		t.Helper()
+		e := newEnv(t)
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		a, _, cl := newAPIFake(t, "forgejo")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		return e, a, f, cl, now, exec
+	}
+
+	t.Run("fail-fast cancelled main push counts as red, landing, revert, and triggers repair (5080.1)", func(t *testing.T) {
+		e, _, f, _, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		// Run 1: Forgejo fail-fast failure on main (status='cancelled', cancelled job with NULL step_failed)
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'Revert "Bad change"', '', 'cancelled', ?)`, f.ID, ts(6))
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+			VALUES (?, 'acme/app', 101, 1, 'ci.yml', 'browser', 'push', 'main', 'sha1', '', 'cancelled', ?, ?, NULL)`, f.ID, ts(6), ts(6)+60000)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.MainRuns != 1 || h.Now.MainRunsPassed != 0 || h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 0 || h.Now.MainLandings != 1 || h.Now.Reverts != 1 {
+			t.Fatalf("fail-fast main run omitted: main=%d/%d first=%d/%d landings=%d reverts=%d, want 0/1, 0/1, 1, 1",
+				h.Now.MainRunsPassed, h.Now.MainRuns, h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal, h.Now.MainLandings, h.Now.Reverts)
+		}
+
+		// Run 2: later passing run on the SAME sha1 -> must NOT count as first-attempt pass or repair
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha1', 'Revert "Bad change"', '', 'success', ?)`, f.ID, ts(5))
+		// Run 3: next push sha2 passes -> counts as first-attempt pass, main landing, and red-to-green? No, sha1 already turned green on run 2.
+		// Run 4: sha3 fails fail-fast on main, Run 5: sha4 passes -> sha4 IS a red-to-green repair!
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 3, 'ci.yml', 'push', 'main', 'sha3', 'Break main', '', 'cancelled', ?),
+			(?, 'acme/app', 4, 'ci.yml', 'push', 'main', 'sha4', 'Fix main', '', 'success', ?)`, f.ID, ts(4), f.ID, ts(3))
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+			VALUES (?, 'acme/app', 103, 3, 'ci.yml', 'browser', 'push', 'main', 'sha3', '', 'cancelled', ?, ?, NULL)`, f.ID, ts(4), ts(4)+60000)
+
+		h, err = e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// MainRuns: run 1 (fail), run 2 (pass), run 3 (fail), run 4 (pass) = 2/4
+		// FirstAttempt: sha1 (0/1, run 2 doesn't pass or double-count), sha3 (0/1), sha4 (1/1) = 1/3
+		// Landings: sha1, sha3, sha4 = 3; Reverts: sha1 = 1; MainRepairs: sha4 = 1
+		if h.Now.MainRuns != 4 || h.Now.MainRunsPassed != 2 {
+			t.Errorf("main green = %d/%d, want 2/4", h.Now.MainRunsPassed, h.Now.MainRuns)
+		}
+		if h.Now.FirstAttemptTotal != 3 || h.Now.FirstAttemptPassed != 1 {
+			t.Errorf("first-attempt = %d/%d, want 1/3", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+		if h.Now.MainLandings != 3 || h.Now.Reverts != 1 || h.Now.MainRepairs != 1 {
+			t.Errorf("landings/reverts/repairs = %d/%d/%d, want 3/1/1", h.Now.MainLandings, h.Now.Reverts, h.Now.MainRepairs)
+		}
+	})
+
+	t.Run("fail-fast cancelled PR run counts and disqualifies later pass, while cancelled stack does not (5080.1)", func(t *testing.T) {
+		e, _, f, _, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		// PR 1: fail-fast cancelled run with step_failed=1, followed by a passing run on the same SHA
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 10, 'ci.yml', 'pull_request', 'refs/pull/10/merge', 'pr10', 'PR 10', '', 'cancelled', ?),
+			(?, 'acme/app', 11, 'ci.yml', 'pull_request', 'refs/pull/10/merge', 'pr10', 'PR 10', '', 'success', ?)`,
+			f.ID, ts(6), f.ID, ts(5))
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+			VALUES (?, 'acme/app', 201, 10, 'ci.yml', 'backend', 'pull_request', 'refs/pull/10/merge', 'pr10', '', 'cancelled', ?, ?, 1)`,
+			f.ID, ts(6), ts(6)+60000)
+
+		// PR 2: fail-fast cancelled run proven by ci_checks failedThenStopped
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 12, 'ci.yml', 'pull_request', 'refs/pull/12/merge', 'pr12', 'PR 12', '', 'cancelled', ?)`, f.ID, ts(4))
+		exec(`INSERT INTO ci_heads(id, forge_id, repo, sha, state, seen_at, settled_at, manual_reruns)
+			VALUES (50, ?, 'acme/app', 'pr12', 'failed', ?, ?, 0)`, f.ID, ts(4), ts(4))
+		exec(`INSERT INTO ci_checks(head_id, name, state, description, updated_at)
+			VALUES (50, 'ci / backend', 'failed', ?, ?)`, failedThenStopped, ts(4))
+
+		// Merge-line candidate cancelled by Waypoint (base moved): must NOT count as a failure
+		exec(`INSERT INTO pull_requests(id, forge_id, repo, number, url, base_ref, state, created_at, updated_at)
+			VALUES (300, ?, 'acme/app', 30, 'u30', 'main', 'open', 0, 0)`, f.ID)
+		exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, created_at)
+			VALUES (?, 'acme/app', 'main', 300, 'base1', '[]', 0, 'wp-queue/main/30-1', 'cand30', 'cancelled', ?)`, f.ID, ts(3))
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 13, 'ci.yml', 'push', 'wp-queue/main/30-1', 'cand30', 'cand', '', 'cancelled', ?)`, f.ID, ts(3))
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+			VALUES (?, 'acme/app', 202, 13, 'ci.yml', 'backend', 'push', 'wp-queue/main/30-1', 'cand30', '', 'cancelled', ?, ?, NULL)`,
+			f.ID, ts(3), ts(3)+60000)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 2 || h.Now.FirstAttemptPassed != 0 {
+			t.Errorf("first-attempt = %d/%d, want 0/2", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+	})
+
+	t.Run("non-main/master default branch works without ci_coverage via forge DefaultBranch (5080.2)", func(t *testing.T) {
+		e, a, f, cl, now, exec := setup(t)
+		e.s.Forges = cl
+		a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "develop"}
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'push', 'develop', 'd1', 'Break develop', '', 'failure', ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'develop', 'd2', 'Revert "Break develop"', '', 'success', ?),
+			(?, 'acme/app', 3, 'ci.yml', 'push', 'main', 'm1', 'Side branch named main', '', 'failure', ?)`,
+			f.ID, ts(6), f.ID, ts(4), f.ID, ts(2))
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.MainRuns != 2 || h.Now.MainRunsPassed != 1 || h.Now.MainLandings != 2 || h.Now.MainRepairs != 1 || h.Now.Reverts != 1 {
+			t.Errorf("develop default branch missed: main=%d/%d landings=%d repairs=%d reverts=%d, want 1/2, 2, 1, 1",
+				h.Now.MainRunsPassed, h.Now.MainRuns, h.Now.MainLandings, h.Now.MainRepairs, h.Now.Reverts)
+		}
+	})
+
+	t.Run("RecordCIHistory caches non-main default branch in server_settings for offline CIHistory (5080.2)", func(t *testing.T) {
+		e, a, f, cl, now, exec := setup(t)
+		e.s.Forges = cl
+		a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "trunk"}
+		a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{}}
+		a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{}}
+		e.s.RecordCIHistory(e.ctx)
+
+		// Now drop Forges and keep ci_coverage empty; CIHistory must still use cached "trunk".
+		e.s.Forges = nil
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 1, 'ci.yml', 'push', 'trunk', 't1', 'Land on trunk', '', 'success', ?)`, f.ID, ts(3))
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.MainRuns != 1 || h.Now.MainRunsPassed != 1 || h.Now.MainLandings != 1 {
+			t.Errorf("cached trunk default branch missed: main=%d/%d landings=%d, want 1/1, 1",
+				h.Now.MainRunsPassed, h.Now.MainRuns, h.Now.MainLandings)
 		}
 	})
 }

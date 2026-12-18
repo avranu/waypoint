@@ -1187,13 +1187,28 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 		return "", "", "", false
 	}
 	if st.Merged < 0 {
-		// Skip any strict prefix of st.Heads that already merged cleanly onto
-		// st.BaseSHA before an unrelated commit moved the base (Audit #4967.5,
-		// #5042.4, #5042.8). A single-head candidate has no proper prefix.
-		start := s.candCleanPrefix(ctx, ls.f, st, ls.tip, lookupPR)
-		for _, h := range st.Heads[start:] {
+		// Count the leading strict prefix of st.Heads that are merged (at most
+		// len(st.Heads)-1: a single-head candidate or one whose own final head
+		// merged while st.Merged < 0 has no proper prefix to excuse).
+		mergedPrefix := 0
+		for mergedPrefix < len(st.Heads)-1 {
+			if state, _, _, ok := lookupPR(st.Heads[mergedPrefix].PRID); !ok || state != "merged" {
+				break
+			}
+			mergedPrefix++
+		}
+		for _, h := range st.Heads[mergedPrefix:] {
 			if state, _, _, ok := lookupPR(h.PRID); ok && state == "merged" {
 				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", h.Number)
+			}
+		}
+		// Only upgrade base_moved to front_merged_outside for a leading merged
+		// prefix when we positively prove a head merged outside the chain;
+		// forge errors or deep histories without merge_sha stay base_moved
+		// (Audit #4967.5, #5042.4, #5042.8, #5080.3).
+		if mergedPrefix > 0 {
+			if outside := s.candPrefixOutside(ctx, ls.f, st, ls.tip, mergedPrefix, lookupPR); outside != nil {
+				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", outside.Number)
 			}
 		}
 		return endBaseMoved, "base moved under the candidate"
@@ -1225,46 +1240,77 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 	return reason, why
 }
 
-// candCleanPrefix finds the largest strict prefix (1..len(st.Heads)-1) of
-// st.Heads that merged cleanly onto st.BaseSHA before an unrelated commit
-// moved the base past that chain. It checks each merged head's recorded
-// merge_sha directly first (independent of how many later commits landed) and
-// falls back to a bounded first-parent walk from tip when merge_sha is empty.
-func (s *Service) candCleanPrefix(ctx context.Context, f *Forge, st *queueStack, tip string, lookupPR func(int64) (state, headSHA, mergeSHA string, ok bool)) int {
-	if len(st.Heads) <= 1 {
-		return 0
-	}
-	for m := len(st.Heads) - 1; m >= 1; m-- {
-		state, _, mergeSHA, ok := lookupPR(st.Heads[m-1].PRID)
-		if !ok || state != "merged" || mergeSHA == "" {
+// candPrefixOutside checks whether the leading merged prefix st.Heads[:prefixLen]
+// (1 <= prefixLen < len(st.Heads)) is positively proven to have merged outside
+// st's clean chain onto st.BaseSHA. It returns the offending head only when
+// proven (a recorded merge_sha fails stackChainN with no error, or the
+// first-parent walk from tip reaches st.BaseSHA without passing through the
+// clean chain). Clean prefixes, forge errors, and histories deeper than the
+// walk cap without merge_sha return nil so the caller keeps base_moved.
+func (s *Service) candPrefixOutside(ctx context.Context, f *Forge, st *queueStack, tip string, prefixLen int, lookupPR func(int64) (state, headSHA, mergeSHA string, ok bool)) *stackHead {
+	clean := 0
+	for m := prefixLen; m >= 1; m-- {
+		_, _, mergeSHA, ok := lookupPR(st.Heads[m-1].PRID)
+		if !ok || mergeSHA == "" {
 			continue
 		}
-		if ok, err := s.stackChainN(ctx, f, st, mergeSHA, m); err == nil && ok {
-			return m
+		okChain, err := s.stackChainN(ctx, f, st, mergeSHA, m)
+		if err != nil {
+			return nil
 		}
+		if okChain {
+			if m == prefixLen {
+				return nil
+			}
+			clean = m
+			break
+		}
+		for earlier := 1; earlier < m; earlier++ {
+			if _, _, esha, ok := lookupPR(st.Heads[earlier-1].PRID); ok && esha != "" {
+				if okE, errE := s.stackChainN(ctx, f, st, esha, earlier); errE == nil && !okE {
+					h := st.Heads[earlier-1]
+					return &h
+				}
+			}
+		}
+		h := st.Heads[m-1]
+		return &h
 	}
 	if tip == "" {
-		return 0
+		return nil
 	}
 	cur := tip
 	limit := len(st.Heads) + 20
 	for step := 0; step < limit; step++ {
 		ps, err := s.stackParents(ctx, f, st.Repo, cur)
 		if err != nil || len(ps) == 0 {
-			return 0
+			return nil
 		}
 		parent := ps[0]
 		if sameSHA(parent, st.BaseSHA) {
-			return 0
+			h := st.Heads[clean]
+			return &h
 		}
-		for m := len(st.Heads) - 1; m >= 1; m-- {
-			if ok, err := s.stackChainN(ctx, f, st, parent, m); err == nil && ok {
-				return m
+		okChain, err := s.stackChainN(ctx, f, st, parent, prefixLen)
+		if err != nil {
+			return nil
+		}
+		if okChain {
+			return nil
+		}
+		for m := prefixLen - 1; m > clean; m-- {
+			okM, errM := s.stackChainN(ctx, f, st, parent, m)
+			if errM != nil {
+				return nil
+			}
+			if okM {
+				clean = m
+				break
 			}
 		}
 		cur = parent
 	}
-	return 0
+	return nil
 }
 
 // candStart makes a candidate for heads (the line's first places): a branch
