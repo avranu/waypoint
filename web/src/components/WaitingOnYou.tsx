@@ -18,6 +18,7 @@ import {
 } from '@/lib/requests'
 import { dateTime, plural, relativeTime } from '@/lib/format'
 import { requestIcon } from '@/components/request-icons'
+import { RequestSafetyBadge } from '@/components/RequestSafetyNotice'
 import { AdversarialReviewBadge } from '@/components/RequestAdversarialReview'
 import { assistantsQuery } from '@/lib/assistant'
 
@@ -91,6 +92,7 @@ export function WaitingOnYou({
                   )}
                 </span>
               </span>
+              <RequestSafetyBadge safety={r.safety} />
               <AdversarialReviewBadge review={r.adversarial_review} open={r.state === 'open'} />
               <RequestAge r={r} />
               <ChevronRight className="size-4 shrink-0 text-subtle" />

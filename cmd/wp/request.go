@@ -184,9 +184,22 @@ type reqView struct {
 		Rule   string `json:"rule"`
 		Covers string `json:"covers"`
 	} `json:"rules"`
-	RuleRepo string `json:"rule_repo"`
+	RuleRepo string     `json:"rule_repo"`
+	Safety   *reqSafety `json:"safety"`
 	// Asynchronous OpenLLMs adversarial review of appropriateness (WP-2499).
 	AdversarialReview *reqAdversarialReview `json:"adversarial_review,omitempty"`
+}
+
+// reqSafety is the advisory safety assessment attached to a request (WP-2498).
+type reqSafety struct {
+	Verdict   string   `json:"verdict"`
+	Flags     []string `json:"flags"`
+	Rules     []string `json:"rules"`
+	Reason    string   `json:"reason"`
+	Model     string   `json:"model"`
+	Error     string   `json:"error"`
+	Current   bool     `json:"current"`
+	Truncated bool     `json:"truncated"`
 }
 
 type reqAdversarialReview struct {
@@ -255,6 +268,9 @@ func (r *reqView) text(diffs bool) string {
 	b.WriteString("\n")
 	if r.Body != "" {
 		b.WriteString("\n" + strings.TrimSpace(r.Body) + "\n")
+	}
+	if st := r.safetyText(); st != "" {
+		b.WriteString("\n" + st)
 	}
 	for i, q := range r.Questions {
 		if len(r.Questions) > 1 || q.Question != r.Title {
@@ -402,6 +418,69 @@ func (r *reqView) text(diffs bool) string {
 		fmt.Fprintf(&b, "\nNot applied: %s\n", r.Error)
 	case "expired":
 		fmt.Fprintf(&b, "\nExpired: %s\n", r.Result.Reason)
+	}
+	return b.String()
+}
+
+// safetyText renders a concise advisory safety notice for terminal output.
+func (r *reqView) safetyText() string {
+	s := r.Safety
+	if s == nil || (s.Verdict == "pending" && r.State != "open") {
+		return ""
+	}
+	stale := ""
+	if r.State != "open" && !s.Current {
+		stale = " (stale: content changed since check)"
+	}
+	var b strings.Builder
+	switch s.Verdict {
+	case "flagged":
+		reason := strings.TrimSpace(s.Reason)
+		if reason == "" && len(s.Rules) > 0 {
+			reason = strings.Join(s.Rules, "; ")
+		}
+		if reason == "" {
+			reason = "flagged"
+		}
+		fmt.Fprintf(&b, "Safety notice (advisory): %s", reason)
+		if len(s.Flags) > 0 {
+			fmt.Fprintf(&b, " [flags: %s]", strings.Join(s.Flags, ", "))
+		}
+		b.WriteString(stale + "\n")
+		var extra []string
+		for _, rule := range s.Rules {
+			if !strings.Contains(reason, rule) {
+				extra = append(extra, rule)
+			}
+		}
+		if len(extra) > 0 {
+			fmt.Fprintf(&b, "  rules: %s\n", strings.Join(extra, "; "))
+		}
+		if s.Error != "" {
+			fmt.Fprintf(&b, "  model check unavailable (%s); showing deterministic rules\n", s.Error)
+		}
+		if s.Truncated {
+			b.WriteString("  note: large content was truncated before screening\n")
+		}
+	case "clear":
+		switch {
+		case s.Truncated && s.Model != "":
+			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload) (%s)%s\n", s.Model, stale)
+		case s.Truncated:
+			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s\n", stale)
+		case s.Model == "":
+			fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured)%s\n", stale)
+		default:
+			fmt.Fprintf(&b, "Safety: clear (%s)%s\n", s.Model, stale)
+		}
+	case "pending":
+		b.WriteString("Safety: pending (advisory — does not block)\n")
+	case "error":
+		if s.Error != "" {
+			fmt.Fprintf(&b, "Safety: unavailable (%s)%s\n", s.Error, stale)
+		} else {
+			fmt.Fprintf(&b, "Safety: unavailable%s\n", stale)
+		}
 	}
 	return b.String()
 }
@@ -1157,7 +1236,11 @@ func requestLs(c *cli, args []string) error {
 			if r.Project != nil && len(refs) == 1 && refs[0] == "" {
 				where = "  [" + r.Project.Key + "]"
 			}
-			fmt.Fprintf(&b, "%-10s %-9s %-10s %s%s\n", r.Ref, r.State, r.Kind, strings.ReplaceAll(r.Title, "…?", "…"), where)
+			flag := ""
+			if r.Safety != nil && r.Safety.Verdict == "flagged" {
+				flag = "  [safety: flagged]"
+			}
+			fmt.Fprintf(&b, "%-10s %-9s %-10s %s%s%s\n", r.Ref, r.State, r.Kind, strings.ReplaceAll(r.Title, "…?", "…"), where, flag)
 		}
 		if *answered {
 			b.WriteString("\nwp request show CODE reads one (and counts as being told).\n")
