@@ -623,7 +623,7 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 		return false, err
 	}
 	needed := roundNeededCLI(last)
-	if slices.ContainsFunc(runners, cliReady(needed)) && s.limitWait(ctx, b, needed) == "" && !(needed == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)) {
+	if slices.ContainsFunc(runners, cliReady(needed)) && s.limitWait(ctx, b, needed) == "" && (needed != claudeCLI || !s.claudeQuotaUnavailable(ctx, b.ownerID)) {
 		return true, nil
 	}
 	return slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == "", nil
