@@ -319,8 +319,9 @@ func TestStackedQueueBaseConflictWaitsOutALimit(t *testing.T) {
 	se.draftGreen(head8s, 7)
 	se.draftGreen(head9s, 9)
 	se.step()
-	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE babysits SET cli_limits = json_object('claude', json_object('until', ?)) WHERE id = ?`,
-		se.s.nowMS()+time.Hour.Milliseconds(), se.babysitOf(8).ID); err != nil {
+	until := se.s.nowMS() + time.Hour.Milliseconds()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE babysits SET cli_limits = json_object('claude', json_object('until', ?), 'antigravity', json_object('until', ?), 'antigravity:3p', json_object('until', ?)) WHERE id = ?`,
+		until, until, until, se.babysitOf(8).ID); err != nil {
 		t.Fatal(err)
 	}
 	i := se.candEndingAt(8)
