@@ -146,6 +146,29 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 			t.Fatalf("job = %s/%s weakest=%q", j.CLI, j.Model, j.GatewayWeakest)
 		}
 	})
+
+	t.Run("claude quota over-pace hold falls back to opencode openllms/code when online", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		be.runnerOnline()
+		registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-box")
+		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
+
+		pr := be.open()
+		be.start(pr)
+		be.ci(pr.HeadSHA, CheckFailed)
+
+		b := be.babysit()
+		if b.JobID == 0 {
+			t.Fatalf("expected OpenLLMs fallback during Claude quota hold, got state=%s wait=%q", b.State, b.Wait)
+		}
+		j := agentJobForID(t, be.s, b.JobID)
+		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitFloorBar || j.GatewayPaid != "fallback" {
+			t.Fatalf("job = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=fallback",
+				j.CLI, j.Model, j.GatewayWeakest, j.GatewayPaid, opencode.OpenLLMsCode, babysitFloorBar)
+		}
+	})
 }
 
 func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) {

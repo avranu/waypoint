@@ -2872,6 +2872,11 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" && !transient {
 		return ""
 	}
+	if cli == claudeCLI && !openLLMsReadyNow && s.babysitHeld(ctx, b, pr) != nil {
+		// dispatchRound reports the hold: it spends no runner grace and hands
+		// nothing over.
+		return ""
+	}
 	if err == nil {
 		hasPrimary := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, cli) })
 		hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
@@ -2886,11 +2891,6 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 			waitCLI = "opencode"
 		}
 		return s.runnerWaitFor(b, runners, waitCLI)
-	}
-	if cli == claudeCLI && s.babysitHeld(ctx, b, pr) != nil {
-		// dispatchRound reports the hold: it spends no runner grace and hands
-		// nothing over.
-		return ""
 	}
 	return s.runnerWaitFor(b, runners, cli)
 }
@@ -2941,9 +2941,14 @@ type dispatched struct {
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
 	cli := roundCLI(plan.rung)
-	// A hold already noted on this head goes first, so a sweep every minute
-	// doesn't read the forge for the gate (WP-2460).
-	if cli == claudeCLI && restsOnQuota(b, pr) {
+	runners, runnerErr := s.ownerRunners(ctx, b.ownerID)
+	hasOpenLLMsOnline := runnerErr == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady)
+	opencodeLimit := s.limitWait(ctx, b, "opencode")
+	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
+	// A hold already noted on this head goes first when no OpenLLMs fallback
+	// runner can take the round, so a sweep every minute doesn't read the forge
+	// for the gate (WP-2460, WP-2538).
+	if cli == claudeCLI && restsOnQuota(b, pr) && !openLLMsReadyNow {
 		if hold := s.babysitHeld(ctx, b, pr); hold != nil {
 			return dispatched{quotaHold: hold}
 		}
@@ -2953,21 +2958,23 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
 		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli}
 	}
-	// Before the runner check: a held round waits for the quota, not for a
-	// runner, and isn't handed over for want of one. A round the ledger raises
-	// to Antigravity was raised already (raiseWhileHeld).
+	// Before the runner check: a held round falls back to an online
+	// opencode+OpenLLMs runner when available (WP-2538), else waits for the
+	// quota rather than a Claude runner and isn't handed over for want of one
+	// (WP-2460). A round the ledger raises to Antigravity was raised already
+	// (raiseWhileHeld).
+	var claudeHold *claudeQuotaHold
 	if cli == claudeCLI {
 		if hold := s.babysitHeld(ctx, b, pr); hold != nil {
-			return dispatched{quotaHold: hold}
+			if !openLLMsReadyNow {
+				return dispatched{quotaHold: hold}
+			}
+			claudeHold = hold
 		}
 	}
-	runners, err := s.ownerRunners(ctx, b.ownerID)
-	if err != nil {
-		return dispatched{why: err.Error(), cli: cli}
+	if runnerErr != nil {
+		return dispatched{why: runnerErr.Error(), cli: cli}
 	}
-	hasOpenLLMsOnline := slices.ContainsFunc(runners, opencodeOpenLLMsReady)
-	opencodeLimit := s.limitWait(ctx, b, "opencode")
-	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
 	shouldUseOpenLLMs := func(forCLI string) bool {
 		if !openLLMsReadyNow {
 			return false
@@ -2975,7 +2982,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		if !slices.ContainsFunc(runners, cliReady(forCLI)) || s.limitWait(ctx, b, forCLI) != "" {
 			return true
 		}
-		return forCLI == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)
+		return forCLI == claudeCLI && (claudeHold != nil || s.claudeQuotaUnavailable(ctx, b.ownerID))
 	}
 	// If primary is quota-exhausted/guard-held and the OpenLLMs fallback runner
 	// is currently in its own limit backoff, wait on opencode instead of
@@ -3004,6 +3011,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: why, recoverable: true, cli: cli}
 	}
 	var packet *PRTodo
+	var err error
 	if plan.rung == rungAssessor {
 		packet, err = s.assessorPacket(ctx, pr)
 	} else {
