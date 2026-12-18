@@ -23,8 +23,48 @@ import (
 // slotWaitNotice is how long run waits before saying it is waiting.
 var slotWaitNotice = 5 * time.Second
 
-// slotPoll is how often a waiting run retries the locks.
-var slotPoll = 100 * time.Millisecond
+// slotPoll is the initial interval a waiting run sleeps between lock retries.
+// Waits back off exponentially up to slotPollCeiling() (20*slotPoll = 2s by
+// default, or slotPollMax when overridden) so long-queued waiters stay well
+// under slotWaiterStale (10s) without spinning 10 times/second (WP-2548).
+var (
+	slotPoll    = 100 * time.Millisecond
+	slotPollMax time.Duration // 0 => 20*slotPoll (2s at default 100ms)
+)
+
+const defaultSlotPollMaxRatio = 20
+
+func slotPollCeiling() time.Duration {
+	ceil := slotPollMax
+	if ceil <= 0 {
+		ceil = slotPoll * defaultSlotPollMaxRatio
+	}
+	return max(slotPoll, ceil)
+}
+
+// nextSlotPoll doubles cur up to slotPollCeiling().
+func nextSlotPoll(cur time.Duration) time.Duration {
+	ceil := slotPollCeiling()
+	if cur <= 0 {
+		return slotPoll
+	}
+	if cur >= ceil {
+		return ceil
+	}
+	return min(cur*2, ceil)
+}
+
+// waitSlotPoll sleeps for d or returns ctx.Err() immediately on cancellation.
+func waitSlotPoll(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // slotKillGrace is how long waitSlotCmd waits after SIGTERM before sending
 // SIGKILL to the command's process group (WP-2040). Kept well below the
@@ -189,6 +229,7 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 		})
 	}
 	defer wf.close()
+	poll := slotPoll
 	for {
 		slotTouchWaiter(dir, name)
 		blocked := slotBlockedSlotsFor(dir, name, myRepo, me.UnixNano(), time.Now())
@@ -219,11 +260,10 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 				notify()
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(slotPoll):
+		if err := waitSlotPoll(ctx, poll); err != nil {
+			return nil, err
 		}
+		poll = nextSlotPoll(poll)
 	}
 }
 
