@@ -245,7 +245,7 @@ func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullReques
 		s.log.WarnContext(ctx, "read runners to classify a held round", "pr", pr.ID, "owner", b.ownerID, "err", err)
 		return plan
 	}
-	if slices.ContainsFunc(runners, cliReady(cli)) && s.limitWait(ctx, b, cli) == "" &&
+	if slices.ContainsFunc(runners, cliReady(cli)) && s.limitWaitFor(ctx, b, cli, "") == "" &&
 		(cli != claudeCLI || s.babysitHeld(ctx, b, pr) == nil) {
 		return plan
 	}

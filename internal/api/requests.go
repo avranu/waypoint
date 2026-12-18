@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -24,7 +25,9 @@ func (s *Server) requestRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/requests/{ref}/snooze", a(s.snoozeRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/withdraw", a(s.withdrawRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/watch", a(s.watchRequest))
+	mux.HandleFunc("POST /api/v1/requests/{ref}/review", a(s.reviewRequest))
 	mux.HandleFunc("POST /api/v1/requests/{ref}/cells/{n}/run", a(s.runRequestCell))
+	s.registerRequestPrecedentRoutes(mux)
 }
 
 func (s *Server) waitingOnYou(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -76,8 +79,21 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) (any, err
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(in.ToolUseID)), "auto:") {
 		return nil, &core.InvalidError{Msg: "tool_use_id cannot use the reserved auto: prefix"}
 	}
+	in.CheckPrecedent = !in.Force
 	req, created, err := s.svc.CreateRequest(r.Context(), actorFrom(r), in)
 	if err != nil {
+		var perr *core.PrecedentMatchError
+		if errors.As(err, &perr) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":      perr.Error(),
+				"code":       "precedent_match",
+				"filed":      false,
+				"deflected":  true,
+				"precedents": perr.Hits,
+				"hint_text":  perr.HintText,
+			})
+			return handled{}, nil
+		}
 		return nil, err
 	}
 	return struct {
@@ -108,6 +124,12 @@ func (s *Server) watchRequest(w http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	return s.svc.AddRequestWatch(r.Context(), actorFrom(r), r.PathValue("ref"), in)
+}
+
+// reviewRequest triggers or retries the asynchronous adversarial review on an
+// open human request (WP-2499).
+func (s *Server) reviewRequest(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.ReviewRequest(r.Context(), actorFrom(r), r.PathValue("ref"))
 }
 
 func (s *Server) decideRequest(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -232,7 +254,8 @@ var requestTools = []mcpTool{
 			"closes_when": strList("Conditions that close the request by themselves when one holds, each KIND=TARGET: pr-merged=owner/repo#15 (or #15), issue-done=WP-12, url-ok=https://…"),
 			"followup":    str("any (default: any decision wakes you), never (it waits for your next prompt; read it with get_request) or on (only the followup_on answers wake you)"),
 			"followup_on": strList("followup on: the choices (or approved, denied, done, dismissed) that wake you"),
-			"blocking":    map[string]any{"type": "boolean", "description": "true only when you can't go on with other work until it is answered: an answer then wakes you within minutes, instead of waiting to share a wake-up with your other news"}})},
+			"blocking":    map[string]any{"type": "boolean", "description": "true only when you can't go on with other work until it is answered: an answer then wakes you within minutes, instead of waiting to share a wake-up with your other news"},
+			"force":       map[string]any{"type": "boolean", "description": "question: bypass open-duplicate and precedent checks to file a new request anyway"}})},
 	{Name: "list_requests", Title: "List requests", Annotations: readOnly,
 		Description: "Your requests. state: open (default), answered (decided, you haven't been told), decided, snoozed or all.",
 		InputSchema: obj(nil, map[string]any{"state": str("open, answered, decided, snoozed or all"), "limit": map[string]any{"type": "integer"}})},
@@ -249,7 +272,7 @@ func (s *Server) mcpRequests(ctx context.Context, actor *core.Actor, name string
 	switch name {
 	case "create_request":
 		in := core.RequestInput{Kind: args.str("kind"), Title: args.str("title"), Body: args.str("body"), Project: args.str("project"), Issue: args.str("issue"),
-			Message: args.str("message"), Followup: args.str("followup"), FollowupOn: args.list("followup_on"), Blocking: args["blocking"] == true, ClosesWhen: parseClosesWhen(args.list("closes_when"))}
+			Message: args.str("message"), Followup: args.str("followup"), FollowupOn: args.list("followup_on"), Blocking: args["blocking"] == true, Force: args["force"] == true, CheckPrecedent: args["force"] != true, ClosesWhen: parseClosesWhen(args.list("closes_when"))}
 		if choices := args.list("choices"); len(choices) > 0 || in.Kind == core.RequestQuestion {
 			q := core.Question{Question: in.Title, Multi: args["multi"] == true}
 			if in.Body != "" {
@@ -271,9 +294,16 @@ func (s *Server) mcpRequests(ctx context.Context, actor *core.Actor, name string
 				in.Files = append(in.Files, fi)
 			}
 		}
-		req, _, err := svc.CreateRequest(ctx, actor, in)
+		req, created, err := svc.CreateRequest(ctx, actor, in)
 		if err != nil {
+			var perr *core.PrecedentMatchError
+			if errors.As(err, &perr) {
+				return fmt.Sprintf("Existing precedent matches this question (not filed):\n%s\nApply the precedent above, or re-run create_request with force: true to file a new request anyway.", perr.HintText), true, nil
+			}
 			return "", true, err
+		}
+		if !created {
+			return fmt.Sprintf("Already filed as %s (%s): %s. Pass force: true to file a separate request anyway.", req.Ref, req.State, req.Title), true, nil
 		}
 		return fmt.Sprintf("Filed %s. The decision reaches you when you next stop, or with your next prompt or session start if followup is never.", req.Ref), true, nil
 	case "list_requests":

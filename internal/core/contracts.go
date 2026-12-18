@@ -242,6 +242,15 @@ type AgentJob struct {
 	Branch   string `json:"branch,omitempty"` // create this branch
 	Push     bool   `json:"push,omitempty"`
 	ReadOnly bool   `json:"read_only,omitempty"`
+	// NoTools marks a read-only job meant to finish in one turn (e.g. thread
+	// reply or audit combine) that needs no checkout tools: Claude Code
+	// disables built-in tools (--tools "") and prompt caching
+	// (DISABLE_PROMPT_CACHING=1) so unshared 1-shot prompts do not pay
+	// tool-schema overhead or a cache-write surcharge that is never read
+	// back. The empty tool list is what keeps it single-turn; no turn cap is
+	// set. opencode denies all tools via OPENCODE_PERMISSION; other CLIs stay
+	// read-only with their checkout tools (WP-2488).
+	NoTools bool `json:"no_tools,omitempty"`
 	// Permission is what the agent may do in its checkout: AgentRead (look,
 	// change nothing), AgentEdit (the default: change files) or AgentEditRun
 	// (change files and run commands such as the tests). ReadOnly is the
@@ -337,21 +346,32 @@ type AgentJob struct {
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.
 	Helpers *AuditHelpers `json:"helpers,omitempty"`
+	// HelpersOmitted records why Helpers were intentionally omitted at dispatch
+	// (e.g. "quota" when Claude Code quota is exhausted) for diagnostics and
+	// telemetry (WP-2514).
+	HelpersOmitted string `json:"helpers_omitted,omitempty"`
 }
 
-// AuditHelpers are the Haiku checks around an audit's model: Panel, checks
+// AuditHelpers are the checks around an audit's model: Panel, checks
 // run before it, whose leads (pruned) are added to its prompt, with
 // Context (the task, the person's words, the goals) in theirs; and Verify,
 // a check of each of its findings against the code after it. Model is the
-// helpers' model on CLI (claude/haiku).
+// helpers' primary model on CLI (claude/haiku, or opencode/openllms/* when
+// Claude is exhausted/unavailable). FallbackCLI/FallbackModel/Weakest allow
+// runners to fail over mid-run to OpenLLMs capability-bar routing when local
+// Claude Code is unavailable or hits a usage limit (WP-2538).
 type AuditHelpers struct {
-	Panel       []PanelCheck `json:"panel,omitempty"`
-	Context     string       `json:"context,omitempty"`
-	Verify      bool         `json:"verify,omitempty"`
-	CLI         string       `json:"cli"`
-	Model       string       `json:"model"`
-	MaxFindings int          `json:"max_findings,omitempty"`
-	DiffType    string       `json:"diff_type,omitempty"`
+	Panel         []PanelCheck `json:"panel,omitempty"`
+	Context       string       `json:"context,omitempty"`
+	Verify        bool         `json:"verify,omitempty"`
+	CLI           string       `json:"cli"`
+	Model         string       `json:"model"`
+	FallbackCLI   string       `json:"fallback_cli,omitempty"`
+	FallbackModel string       `json:"fallback_model,omitempty"`
+	Weakest       string       `json:"weakest,omitempty"`
+	JudgeWeakest  string       `json:"judge_weakest,omitempty"`
+	MaxFindings   int          `json:"max_findings,omitempty"`
+	DiffType      string       `json:"diff_type,omitempty"`
 	// Prior are done, unanswered panel runs of the round's reviewer audits, from an attempt
 	// that failed, with the range each read (Row: its record). The runner
 	// takes a run whose range is its own as it is and runs the other

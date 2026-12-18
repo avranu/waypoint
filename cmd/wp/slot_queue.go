@@ -514,6 +514,7 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 			treeEnd = time.Now()
 		}
 	}()
+	poll := slotPoll
 	for {
 		ok, lerr := slotTryLock(tf)
 		if lerr != nil {
@@ -538,12 +539,11 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 			notified = true
 			c.ownRunNotice(holder, class)
 		}
-		select {
-		case <-ctx.Done():
+		if err := waitSlotPoll(ctx, poll); err != nil {
 			_ = tf.Close()
-			return nil, ctx.Err()
-		case <-time.After(slotPoll):
+			return nil, err
 		}
+		poll = nextSlotPoll(poll)
 	}
 	treeEnd = time.Now()
 	q.BehindOwn = false

@@ -17,12 +17,17 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
-// helperCLI and helperModel run every helper.
+// helperCLI and helperModel run every helper by default; helperFallbackCLI and
+// helperFallbackModel route helpers through OpenLLMs capability bars when local
+// Claude Code is exhausted or unavailable (WP-2538).
 const (
-	helperCLI   = "claude"
-	helperModel = "haiku"
+	helperCLI           = "claude"
+	helperModel         = "haiku"
+	helperFallbackCLI   = "opencode"
+	helperFallbackModel = opencode.OpenLLMsVerify
 )
 
 // Helper verdicts on a finding.
@@ -173,10 +178,160 @@ func auditHelpersFor(in AuditInput, prContext string) *AuditHelpers {
 		h = &c
 	}
 	h.CLI, h.Model = helperCLI, helperModel
+	h.FallbackCLI, h.FallbackModel = helperFallbackCLI, helperFallbackModel
+	h.Weakest, h.JudgeWeakest = reviewFloorBar, elevatedAuditBar
 	if len(h.Panel) > 0 && prContext != "" {
 		h.Context = strings.TrimSpace(h.Context + "\n\n" + prContext)
 	}
 	return h
+}
+
+// resolveAuditHelpersForRunner adjusts a claimed audit job's helper CLI/model
+// for the specific claiming runner r when the owner's Claude Code quota is
+// exhausted or r does not have Claude Code ready, routing panel checks, second
+// reads, and finding verification directly through OpenLLMs capability bars
+// only when r itself advertises opencode + FeatureOpenLLMs (WP-2538). Returns a
+// copy and never mutates h.
+func (s *Service) resolveAuditHelpersForRunner(ctx context.Context, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
+	return s.resolveAuditHelpersForRunnerQ(ctx, s.db.R, ownerID, r, h)
+}
+
+func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	if c.Weakest == "" {
+		c.Weakest = reviewFloorBar
+	}
+	if c.JudgeWeakest == "" {
+		c.JudgeWeakest = elevatedAuditBar
+	}
+	if c.CLI == helperCLI && r != nil && opencodeOpenLLMsReady(r) {
+		if !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) {
+			c.CLI = helperFallbackCLI
+			c.Model = cmp(c.FallbackModel, helperFallbackModel)
+			c.FallbackCLI = ""
+			c.FallbackModel = ""
+		}
+	}
+	return &c
+}
+
+// applyAuditHelpersForRunnerQ rewrites the helpers block of a claimed JobAudit
+// input JSON for runner r when resolveAuditHelpersForRunnerQ switches helpers
+// onto OpenLLMs (WP-2538).
+func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || r == nil {
+		return raw
+	}
+	var in AgentJob
+	if json.Unmarshal(raw, &in) != nil || in.Helpers == nil {
+		return raw
+	}
+	resolved := s.resolveAuditHelpersForRunnerQ(ctx, q, ownerID, r, in.Helpers)
+	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI {
+		return raw
+	}
+	in.Helpers = resolved
+	updated, err := json.Marshal(in)
+	if err != nil {
+		return raw
+	}
+	return updated
+}
+
+// openLLMsHelperRunnersForQ returns r.Owner's other online runners that can run
+// audit helpers via OpenLLMs when r itself cannot run OpenLLMs helpers and
+// cannot run Claude helpers (Claude quota unavailable or Claude CLI not ready).
+// Returning nil signals that r does not need to defer audit jobs for helpers.
+func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *Runner) []*Runner {
+	if r == nil || r.Owner.ID == 0 || opencodeOpenLLMsReady(r) {
+		return nil
+	}
+	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailableQ(ctx, q, r.Owner.ID) {
+		return nil
+	}
+	runners, err := s.ownerRunnersQ(ctx, q, r.Owner.ID)
+	if err != nil {
+		return nil
+	}
+	var out []*Runner
+	for _, other := range runners {
+		if other.ID != r.ID && opencodeOpenLLMsReady(other) {
+			out = append(out, other)
+		}
+	}
+	return out
+}
+
+func (s *Service) openLLMsHelperRunnersFor(ctx context.Context, r *Runner) []*Runner {
+	return s.openLLMsHelperRunnersForQ(ctx, s.db.R, r)
+}
+
+func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCLIVal string, needs jobNeeds, openLLMsRunners []*Runner) bool {
+	if target.Valid && target.Int64 == r.ID {
+		return false
+	}
+	if helperCLIVal != helperCLI || fallbackCLIVal != helperFallbackCLI {
+		return false
+	}
+	for _, other := range openLLMsRunners {
+		if other.ID == r.ID {
+			continue
+		}
+		if target.Valid && target.Int64 != other.ID {
+			continue
+		}
+		if runnerCanTake(other, needs) {
+			return true
+		}
+	}
+	return false
+}
+
+// auditHelperDefersToOpenLLMsRunner reports whether runner r should defer
+// claiming queued audit job jobID so an online OpenLLMs-capable runner in
+// openLLMsRunners can claim it and run its helpers through OpenLLMs instead of
+// failing on unavailable/exhausted Claude (WP-2538). Never defers if the job
+// explicitly targets r, has no Claude->OpenLLMs fallback helpers, or if no
+// runner in openLLMsRunners can take the job's own requirements.
+func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, r *Runner, jobID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
+	if r == nil || len(openLLMsRunners) == 0 || opencodeOpenLLMsReady(r) {
+		return false
+	}
+	var target sql.NullInt64
+	var helperCLIVal, fallbackCLIVal string
+	err := q.QueryRowContext(ctx, `SELECT target_runner_id,
+		coalesce(json_extract(input, '$.helpers.cli'), ''),
+		coalesce(json_extract(input, '$.helpers.fallback_cli'), '')
+		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(&target, &helperCLIVal, &fallbackCLIVal)
+	if err != nil {
+		return false
+	}
+	return auditHelperDefers(r, target, helperCLIVal, fallbackCLIVal, needs, openLLMsRunners)
+}
+
+// auditHelperDefersToOpenLLMsRunnerByID rechecks OpenLLMs helper deferral inside
+// claimRunnerJob's write transaction so a runner that came online after
+// claimable() scanned the queue still receives the audit job (WP-2538).
+func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, r *Runner, jobID int64, openLLMsRunners []*Runner) bool {
+	if r == nil || len(openLLMsRunners) == 0 || opencodeOpenLLMsReady(r) {
+		return false
+	}
+	var n jobNeeds
+	var target sql.NullInt64
+	var helperCLIVal, fallbackCLIVal string
+	// #nosec G202 -- jobFeatureCol is a fixed SQL expression; values are bound
+	err := q.QueryRowContext(ctx, `SELECT kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id,
+		coalesce(json_extract(input, '$.helpers.cli'), ''),
+		coalesce(json_extract(input, '$.helpers.fallback_cli'), '')
+		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(
+		&n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &helperCLIVal, &fallbackCLIVal)
+	if err != nil || n.kind != JobAudit || n.source != auditSource {
+		return false
+	}
+	return auditHelperDefers(r, target, helperCLIVal, fallbackCLIVal, n, openLLMsRunners)
 }
 
 // helpersJSON is how code_audits.helpers keeps them (” none).
@@ -773,10 +928,13 @@ func (s *Service) roundPanelHeldElsewhereQ(ctx context.Context, q queryer, audit
 	}), nil
 }
 
-// ranWithoutPanel reports whether a's current job ran without the Haiku
-// panel its audit asks for: a runner took it while another audit of the
-// round held the panel, and the claim recorded the input it ran
-// (roundPanelHeldElsewhereQ, claimRunnerJob).
+// ranWithoutPanel reports whether a's current job ran without the Haiku panel
+// its audit asks for: either a runner took it while another audit of the round
+// held the panel (roundPanelHeldElsewhereQ, claimRunnerJob), or dispatch
+// omitted Claude helpers for exhausted quota (helpers_omitted="quota",
+// WP-2514). All callers (planReview, planByReviewer, bareAuditShipHold,
+// reviewedRound) read the truthful job state so confirmed leads aren't dropped
+// and put-off notes aren't assumed checked.
 func (s *Service) ranWithoutPanel(ctx context.Context, a *CodeAudit) (bool, error) {
 	if a == nil || a.Helpers == nil || len(a.Helpers.Panel) == 0 || a.JobID == nil {
 		return false, nil
@@ -880,8 +1038,12 @@ func (s *Service) bareAuditNext(ctx context.Context, st *stepRow, review *roundR
 	if rv != nil {
 		answers := false
 		if rv.Status == AuditQueued || rv.Status == AuditRunning {
-			next.fault, err = s.reviewerFault(ctx, rv, review.createdAt, now)
-			answers = next.fault == ""
+			if reviewerIdle(rv) && s.auditModelSpent(ctx, st.userID, claudeSonnetAuditModel, s.now()) {
+				next.fault = "Claude quota is exhausted"
+			} else {
+				next.fault, err = s.reviewerFault(ctx, rv, review.createdAt, now)
+				answers = next.fault == ""
+			}
 		} else {
 			answers, err = s.reviewerStands(ctx, rv)
 		}
@@ -1185,24 +1347,25 @@ func (s *Service) roundHasActiveModelSibling(ctx context.Context, a *CodeAudit, 
 	return false
 }
 
-// isPanelSynthesizerSlot reports whether slot a.Slot (model m) is the local
-// claude/sonnet fallback appended by tryPanelSynthesizerFallback to synthesize
-// unanswered confirmed Haiku panel leads, so advanceAuditNow does not skip it
-// over an already-done sibling that finished without those leads (WP-2391).
+// isPanelSynthesizerSlot reports whether slot a.Slot (model m) is a local
+// fallback appended by tryPanelSynthesizerFallback to synthesize unanswered
+// confirmed Haiku panel leads, so advanceAuditNow does not skip it over an
+// already-done sibling that finished without those leads (WP-2391, WP-2514).
 func (s *Service) isPanelSynthesizerSlot(ctx context.Context, a *CodeAudit, m AgentModel) bool {
-	return a != nil && m == claudeSonnetAuditModel && a.Slot == len(a.chain)-1 && fellBack(a) &&
+	return a != nil && slices.Contains(localAuditFallbackCandidates, m) && a.Slot == len(a.chain)-1 && fellBack(a) &&
 		s.auditHasUnansweredConfirmedLeads(ctx, a) && !s.roundHasActiveModelSibling(ctx, a, auditModelName(m))
 }
 
 // tryPanelSynthesizerFallback hands off a review-round audit with confirmed
-// unanswered Haiku panel leads to local claude/sonnet when its reviewing model
-// failed, rate-limited, or skipped, so confirmed leads are carried via
-// priorPanel and synthesized immediately instead of stranded across retry
-// backoffs (WP-2391, Audit #4473, #4582.1). Non-round audits (where priorPanel
-// returns nil) skip this handoff so their stored leads are instead preserved
-// by promoteConfirmedPanelOnFailureTx if the audit ends failed/limited.
-// Respects council family isolation, model bar floor, Claude quota exhaustion,
-// and active sibling deduplication.
+// unanswered Haiku panel leads to a local fallback (claude/sonnet, or
+// Antigravity when Claude is spent, WP-2514) when its reviewing model failed,
+// rate-limited, or skipped, so confirmed leads are carried via priorPanel and
+// synthesized immediately instead of stranded across retry backoffs (WP-2391,
+// Audit #4473, #4582.1). Non-round audits (where priorPanel returns nil) skip
+// this handoff so their stored leads are instead preserved by
+// promoteConfirmedPanelOnFailureTx if the audit ends failed/limited.
+// Respects council family isolation, model bar floor, quota exhaustion, and
+// active sibling deduplication.
 func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
 	if a == nil || len(a.Attempts) == 0 || len(a.chain) == 0 || len(a.chain) >= auditMaxModels {
 		return false
@@ -1216,36 +1379,38 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 	if !sonnetMeetsBar(a.Weakest) {
 		return false
 	}
-	if slices.Contains(a.chain, claudeSonnetAuditModel) {
-		return false
-	}
-	last := &a.Attempts[len(a.Attempts)-1]
-	if last.Outcome == "spent" && isClaudeModel(last.Model) {
-		return false
-	}
-	if s.auditSpent.active(s.now(), a.ownerID, claudeSonnetAuditModel.CLI, claudeSonnetAuditModel.Model) {
-		return false
-	}
 	if !s.auditHasUnansweredConfirmedLeads(ctx, a) {
 		return false
 	}
-	name := auditModelName(claudeSonnetAuditModel)
-	if s.roundHasActiveModelSibling(ctx, a, name) {
-		s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
+	if s.reviewAuditLocalFallbackBlocked(ctx, a) {
 		return false
 	}
-	if repo == nil {
-		f, err := s.forgeByID(ctx, a.forgeID)
-		if err != nil {
-			s.log.WarnContext(ctx, "read forge for panel synthesizer fallback", "audit", a.ID, "repo", a.Repo, "err", err)
-			return false
+	last := &a.Attempts[len(a.Attempts)-1]
+	now := s.now()
+	var chosen AgentModel
+	found := false
+	for _, cand := range localAuditFallbackCandidates {
+		if cand.CLI == claudeCLI && last.Outcome == "spent" && isClaudeModel(last.Model) {
+			continue
 		}
-		repo = &stepRepo{Forge: f, Repo: a.Repo}
+		name := auditModelName(cand)
+		if cand.CLI == assessorCLI && gatewayExcludes(authorFamilyExclude(a), name) {
+			continue
+		}
+		if s.roundHasActiveModelSibling(ctx, a, name) {
+			s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
+			continue
+		}
+		if !s.localAuditCandidateReady(ctx, a, &repo, cand, now) {
+			continue
+		}
+		chosen, found = cand, true
+		break
 	}
-	raw, _ := json.Marshal(auditJob(a, repo, claudeSonnetAuditModel))
-	if !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
+	if !found {
 		return false
 	}
+	name := auditModelName(chosen)
 	last.FellBackTo = name
 	const note = "synthesizing confirmed Haiku panel leads on local fallback"
 	if last.Error != "" {
@@ -1254,7 +1419,7 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 		last.Error = note
 	}
 	slot := len(a.chain)
-	a.chain = append(a.chain, claudeSonnetAuditModel)
+	a.chain = append(a.chain, chosen)
 	a.Models = append(a.Models, name)
 	s.log.InfoContext(ctx, "primary audit failed with confirmed Haiku panel leads; handing off to local synthesizer", "audit", a.ID, "fallback", name)
 	s.requeueAudit(ctx, a, slot, a.Retries, nil)
@@ -1625,12 +1790,23 @@ func (s *Service) promoteConfirmedPanelOnFailureTx(ctx context.Context, t *tx, a
 			Lead:        strings.Join(item.leadIDs, ","),
 		})
 	}
-	summary := fmt.Sprintf("Reviewing model %s (%s); promoted %d confirmed Haiku panel finding%s.",
-		status, excerpt(strings.TrimSpace(why), 200), len(findings), plural(len(findings)))
-	a.Model = "claude/haiku"
+	promotedModel, promotedLabel := "claude/haiku", "Haiku"
+	for _, r := range runs {
+		m := strings.TrimSpace(r.Model)
+		if !opencode.IsOpenLLMs(m) {
+			continue
+		}
+		promotedModel, promotedLabel = m, "OpenLLMs"
+		if !opencode.IsOpenLLMsVirtualRoute(m) {
+			break
+		}
+	}
+	summary := fmt.Sprintf("Reviewing model %s (%s); promoted %d confirmed %s panel finding%s.",
+		status, excerpt(strings.TrimSpace(why), 200), len(findings), promotedLabel, plural(len(findings)))
+	a.Model = promotedModel
 	a.Summary = summary
-	s.log.InfoContext(ctx, "audit terminated without reviewer answer; promoted confirmed Haiku panel leads as findings",
-		"audit", a.ID, "orig_status", status, "findings", len(findings))
+	s.log.InfoContext(ctx, "audit terminated without reviewer answer; promoted confirmed panel leads as findings",
+		"audit", a.ID, "orig_status", status, "model", promotedModel, "findings", len(findings))
 	return &auditAnswer{Summary: summary, Findings: findings, raised: len(findings)}, existingRows
 }
 
