@@ -523,23 +523,24 @@ type CIHistoryStats struct {
 	// OpenMergeP50 is opened to merged, whole: what a pull request waited
 	// from its opening, `wp pr flow` splits it by stage (WP-1910).
 	OpenMergeP50 *int64 `json:"open_merge_p50"`
-	// First-attempt CI pass rate: completed full-tier runs (including fail-fast
-	// cancelled failures, excluding plain/external cancels) that passed without
-	// any prior failure or rerun (ci_jobs failure/cancel, prior failed run on
-	// the same workflow+SHA, ci_heads.manual_reruns, or queue_stacks.reran)
-	// (WP-2520).
+	// First-attempt CI pass rate: completed full-tier runs (excluding
+	// unverified cancels; including proven fail-fast cancelled failures) that
+	// passed on their first attempt without any prior failure or rerun
+	// (full-tier ci_jobs failure/cancel, prior failed run on the same
+	// workflow+SHA, ci_heads.manual_reruns, or queue_stacks.reran) (WP-2520).
 	FirstAttemptTotal  int      `json:"first_attempt_total,omitempty"`
 	FirstAttemptPassed int      `json:"first_attempt_passed,omitempty"`
 	FirstAttemptRate   *float64 `json:"first_attempt_rate,omitempty"`
 	// Main-branch green rate: completed full-tier push runs on the default
-	// branch (including fail-fast cancelled failures, excluding verified plain
-	// cancels) that passed (WP-2520).
+	// branch (excluding unverified cancels; including proven fail-fast
+	// cancelled failures) that passed (WP-2520).
 	MainRuns       int      `json:"main_runs,omitempty"`
 	MainRunsPassed int      `json:"main_runs_passed,omitempty"`
 	MainGreenRate  *float64 `json:"main_green_rate,omitempty"`
 	// Revert / main-repair rate on the default branch: distinct revert
 	// commits/PRs and red-to-green repair merges over default-branch push
-	// landings (WP-2520).
+	// landings (including pushes whose CI run was superseded/cancelled, since
+	// the commit still landed on the default branch) (WP-2520).
 	MainLandings     int      `json:"main_landings,omitempty"`
 	Reverts          int      `json:"reverts,omitempty"`
 	MainRepairs      int      `json:"main_repairs,omitempty"`
@@ -574,7 +575,6 @@ type ciStatsAcc struct {
 	mainRunKeys              map[string]bool
 	revertKeys               map[string]bool
 	repairKeys               map[string]bool
-	failedWFSHA              map[string]bool
 }
 
 func newCIStatsAcc(from, to time.Time) *ciStatsAcc {
@@ -583,7 +583,6 @@ func newCIStatsAcc(from, to time.Time) *ciStatsAcc {
 		mainRunKeys: map[string]bool{},
 		revertKeys:  map[string]bool{},
 		repairKeys:  map[string]bool{},
-		failedWFSHA: map[string]bool{},
 	}
 }
 
@@ -799,6 +798,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	coverageDefault := map[string]string{}
 	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, ref FROM ci_coverage WHERE on_default = 1 ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
@@ -811,8 +811,8 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			return nil, err
 		}
 		rk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo)
-		if _, ok := defaultBranches[rk]; !ok && ref != "" {
-			defaultBranches[rk] = strings.TrimPrefix(ref, "refs/heads/")
+		if _, ok := coverageDefault[rk]; !ok && ref != "" {
+			coverageDefault[rk] = strings.TrimPrefix(ref, "refs/heads/")
 		}
 	}
 	rows.Close()
@@ -828,6 +828,9 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 					defaultBranches[rk] = d
 				}
 			}
+			if defaultBranches[rk] == "" && coverageDefault[rk] != "" {
+				defaultBranches[rk] = coverageDefault[rk]
+			}
 		}
 		return onDefaultBranch(strings.TrimPrefix(ref, "refs/heads/"), defaultBranches[rk])
 	}
@@ -839,10 +842,8 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		durs, before []float64
 	}
 	type runJobSummary struct {
-		hadPriorFailure  bool
-		failed           bool
-		hasCancelled     bool
-		unverifiedCancel bool
+		hadPriorFailure bool
+		failed          bool
 	}
 	jobs := map[string]*jobAcc{}
 	runJobs := map[string]*runJobSummary{}
@@ -864,27 +865,22 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			continue
 		}
 		rk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo)
-		if runNum > 0 {
+		if tier == "" && runNum > 0 {
 			rjk := rk + "|" + strconv.FormatInt(runNum, 10)
 			js := runJobs[rjk]
 			if js == nil {
 				js = &runJobSummary{}
 				runJobs[rjk] = js
 			}
-			// Any failed or cancelled non-skipped job on a run means a later
-			// status='success' on that run came from a rerun (including
-			// fail-fast cancelled jobs before or after readStepFailed runs).
+			// Any failed or cancelled non-skipped full-tier job on a run means
+			// a later status='success' on that run came from an in-place rerun
+			// (including fail-fast cancelled jobs before or after
+			// readStepFailed runs).
 			if status == "failure" || status == "cancelled" {
 				js.hadPriorFailure = true
 			}
 			if status == "failure" || (stepFailed.Valid && stepFailed.Int64 == 1) {
 				js.failed = true
-			}
-			if status == "cancelled" {
-				js.hasCancelled = true
-				if !stepFailed.Valid || stepFailed.Int64 != 0 {
-					js.unverifiedCancel = true
-				}
 			}
 		}
 		start := msTime(started)
@@ -1002,9 +998,8 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 
 	candReruns := map[string]bool{}
 	failedStacks := map[string]bool{}
-	cancelledStacks := map[string]bool{}
 	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, commit_sha, state, reran
-		FROM queue_stacks WHERE (reran > 0 OR state IN (?, ?)) AND created_at >= ?`, stackFailed, stackCancelled, headSince)
+		FROM queue_stacks WHERE (reran > 0 OR state = ?) AND created_at >= ?`, stackFailed, headSince)
 	if err != nil {
 		return nil, err
 	}
@@ -1022,11 +1017,8 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		if reran > 0 {
 			candReruns[sk] = true
 		}
-		switch state {
-		case stackFailed:
+		if state == stackFailed {
 			failedStacks[sk] = true
-		case stackCancelled:
-			cancelledStacks[sk] = true
 		}
 	}
 	rows.Close()
@@ -1064,16 +1056,15 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		js := runJobs[rk+"|"+strconv.FormatInt(num, 10)]
 		mainPush := event == "push" && isDefault(rk, ref)
 
-		// On Forgejo, fail-fast workflows end with status='cancelled' after the
-		// first job failure (WP-424, forge_rerun.go). Treat a cancelled run as
-		// failed when a job/check/stack proves failure, or on a default-branch
-		// push unless readStepFailed explicitly verified every cancelled job
-		// had step_failed=0 (matching ci_doctor doctorMains and ci_base_fault
-		// redTip).
+		// On Forgejo, fail-fast workflows end with status='cancelled' after a
+		// job fails (WP-424, forge_rerun.go). Only treat a cancelled run as
+		// failed when recorded evidence proves failure (a failed full-tier job
+		// or step_failed=1 from readStepFailed, a failedThenStopped check, or a
+		// failed queue stack); unverified cancels (step_failed IS NULL/0/-1,
+		// e.g. superseded pushes or older/backfilled runs) stay excluded as
+		// cancelled (0120_ci_job_stopped.sql).
 		provenFailed := (js != nil && js.failed) || (sk != "" && (selfStoppedSHA[sk] || failedStacks[sk]))
-		provenPlainCancel := !provenFailed && js != nil && js.hasCancelled && !js.unverifiedCancel
-		stackCancel := (sk != "" && cancelledStacks[sk]) || strings.HasPrefix(strings.TrimPrefix(ref, "refs/heads/"), stackPrefix)
-		effectiveFailed := status == "failure" || (status == "cancelled" && (provenFailed || (mainPush && !provenPlainCancel && !stackCancel)))
+		effectiveFailed := status == "failure" || (status == "cancelled" && provenFailed)
 		counted := status == "success" || effectiveFailed
 
 		wfSHAKey := ""
@@ -1081,7 +1072,10 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			wfSHAKey = rk + "|" + workflow + "|" + strings.ToLower(sha)
 		}
 		hadPriorWFSHAFailure := wfSHAKey != "" && priorFailedWFSHA[wfSHAKey]
-		if effectiveFailed && wfSHAKey != "" {
+		firstPass := status == "success" && !hadPriorWFSHAFailure &&
+			(js == nil || !js.hadPriorFailure) &&
+			(sk == "" || (manualReruns[sk] == 0 && !candReruns[sk]))
+		if counted && !firstPass && wfSHAKey != "" {
 			priorFailedWFSHA[wfSHAKey] = true
 		}
 
@@ -1089,7 +1083,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		isRepair := false
 		if mainPush && counted {
 			wfKey := rk + "|" + workflow
-			if prev, ok := prevMain[wfKey]; ok && prev.red && status == "success" && (prev.sha == "" || sha == "" || !sameSHA(prev.sha, sha)) {
+			if prev, ok := prevMain[wfKey]; ok && prev.red && status == "success" && prev.sha != "" && sha != "" && !sameSHA(prev.sha, sha) {
 				isRepair = true
 			}
 			prevMain[wfKey] = mainPrev{red: effectiveFailed, sha: sha}
@@ -1104,19 +1098,11 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 				a.runs = append(a.runs, float64(stopped.Int64-created)/1000)
 			}
 		}
-		if counted {
-			firstPass := status == "success" && !hadPriorWFSHAFailure &&
-				(js == nil || !js.hadPriorFailure) &&
-				(sk == "" || (manualReruns[sk] == 0 && !candReruns[sk]))
+		if counted && !hadPriorWFSHAFailure {
 			for _, a := range buckets {
-				if wfSHAKey != "" && a.failedWFSHA[wfSHAKey] {
-					continue
-				}
 				a.st.FirstAttemptTotal++
 				if firstPass {
 					a.st.FirstAttemptPassed++
-				} else if effectiveFailed && wfSHAKey != "" {
-					a.failedWFSHA[wfSHAKey] = true
 				}
 			}
 		}
