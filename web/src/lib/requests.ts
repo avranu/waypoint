@@ -89,6 +89,10 @@ export interface RequestCell {
   allow_cmd?: string
   runner_id?: number
   can_allow?: boolean
+  /** what that runner allows now and whether it is online: the cell's
+   * machine can be another than the request's runner */
+  allowed_dirs?: string[]
+  runner_online?: boolean
   /** newest first */
   runs: CellRun[]
 }

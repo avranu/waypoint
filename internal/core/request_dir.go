@@ -291,6 +291,9 @@ func (s *Service) fillRunsIn(ctx context.Context, actor *Actor, list []*Request)
 					c.AllowCmd = allowCmd
 					c.RunnerID = runnerID
 					c.CanAllow = canAllow
+					c.AllowedDirs = slices.Clone(rn.AllowedDirs)
+					online := rn.Online
+					c.RunnerOnline = &online
 				}
 			}
 		}

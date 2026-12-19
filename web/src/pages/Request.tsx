@@ -864,14 +864,16 @@ function Cell({ r, cell }: { r: WRequest; cell: RequestCell }) {
       </div>
       {canRun && cell.allow_cmd && cell.allow_dir && (
         <div className="px-3 pb-2.5">
+          {/* All of it is the cell's own runner's: the request's runner
+              (r.runner) can be another machine. */}
           <RunnerAllowBox
-            machine={cell.machine || r.runner?.machine || 'the runner'}
+            machine={cell.machine || 'the runner'}
             dir={cell.allow_dir}
             cmd={cell.allow_cmd}
-            allowedDirs={r.runner?.allowed_dirs}
-            runnerId={cell.runner_id || r.runner?.id}
+            allowedDirs={cell.allowed_dirs}
+            runnerId={cell.runner_id}
             canAllow={cell.can_allow}
-            online={r.runner?.online}
+            online={cell.runner_online}
           />
         </div>
       )}

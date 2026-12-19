@@ -161,13 +161,17 @@ type RequestCell struct {
 	// AllowDir, AllowCmd, RunnerID, and CanAllow are set when the directory
 	// Run would use is outside the machine's runner --allow roots (and is not
 	// a temporary runner job worktree), so the UI can show the exact fix
-	// command or allow it directly (WP-904).
-	AllowDir string     `json:"allow_dir,omitempty"`
-	AllowCmd string     `json:"allow_cmd,omitempty"`
-	RunnerID int64      `json:"runner_id,omitempty"`
-	CanAllow bool       `json:"can_allow,omitempty"`
-	Runs     []*CellRun `json:"runs"`
-	id       int64
+	// command or allow it directly (WP-904). AllowedDirs and RunnerOnline
+	// are that runner's then: the cell's machine can be another than the
+	// request's (Request.Runner), whose facts would be the wrong ones.
+	AllowDir     string     `json:"allow_dir,omitempty"`
+	AllowCmd     string     `json:"allow_cmd,omitempty"`
+	RunnerID     int64      `json:"runner_id,omitempty"`
+	CanAllow     bool       `json:"can_allow,omitempty"`
+	AllowedDirs  []string   `json:"allowed_dirs,omitempty"`
+	RunnerOnline *bool      `json:"runner_online,omitempty"`
+	Runs         []*CellRun `json:"runs"`
+	id           int64
 }
 
 // RequestResult is what applying or deciding produced.

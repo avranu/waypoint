@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +127,28 @@ func TestDisallowedDirReportsExactFixCommandAndFallsBackToPR(t *testing.T) {
 		gotCmd.Cells[0].AllowCmd != "wp runner allow /srv/acme/router" ||
 		gotCmd.Cells[0].RunnerID != rn.ID || !gotCmd.Cells[0].CanAllow {
 		t.Fatalf("command cell allow info: %+v", gotCmd.Cells[0])
+	}
+	if c := gotCmd.Cells[0]; !slices.Equal(c.AllowedDirs, []string{"/projects"}) || c.RunnerOnline == nil || !*c.RunnerOnline {
+		t.Fatalf("command cell should carry its runner's allowed dirs and online state: %+v", c)
+	}
+	// A cell on another machine than the request's carries that machine's
+	// runner, not the request's (c10762).
+	other := r.env.runner(r.ana, "otherbox", func(reg *RunnerRegistration) {
+		reg.AllowedDirs = []string{"/data"}
+	})
+	if _, err := r.s.db.W.Exec(`UPDATE request_cells SET machine = 'otherbox' WHERE request_id = (SELECT id FROM requests ORDER BY id DESC LIMIT 1)`); err != nil {
+		t.Fatal(err)
+	}
+	gotOther, err := r.s.GetRequest(r.ctx, r.ana, cmdReq.Ref, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := gotOther.Cells[0]; c.RunnerID != other.ID || !slices.Equal(c.AllowedDirs, []string{"/data"}) || c.CanAllow ||
+		gotOther.Runner == nil || gotOther.Runner.ID != rn.ID || !slices.Equal(gotOther.Runner.AllowedDirs, []string{"/projects"}) {
+		t.Fatalf("cell on otherbox: cell=%+v runner=%+v", c, gotOther.Runner)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE request_cells SET machine = 'runner1' WHERE request_id = (SELECT id FROM requests ORDER BY id DESC LIMIT 1)`); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := r.s.RunCell(r.ctx, r.ana, cmdReq.Ref, 1, ""); !IsInvalid(err) ||
 		!strings.Contains(err.Error(), "no runner allows /srv/acme/router") ||
