@@ -46,6 +46,7 @@ import { MenuList, Popover, usePopover } from '@/components/ui/popover'
 import { useEscapeLayer } from '@/components/ui/layers'
 import { DiffFile } from '@/components/Diff'
 import { requestIcon } from '@/components/request-icons'
+import { RequestSafetyNotice } from '@/components/RequestSafetyNotice'
 import { Attachments } from '@/components/attachments/Attachments'
 import { RefusedBefore } from '@/pages/agents/Refused'
 import { RequestAdversarialReviewSection } from '@/components/RequestAdversarialReview'
@@ -116,7 +117,9 @@ const active = (r?: WRequest) =>
   !!r?.cells?.some((c) => c.runs.some((x) => x.state === 'queued' || x.state === 'running')) ||
   r?.state === 'applying' ||
   (r?.state === 'open' &&
-    (r.adversarial_review?.status === 'pending' || r.adversarial_review?.status === 'running'))
+    (r.safety?.verdict === 'pending' ||
+      r.adversarial_review?.status === 'pending' ||
+      r.adversarial_review?.status === 'running'))
 
 export function RequestView({
   code,
@@ -207,6 +210,17 @@ function RequestBody({ r, mode, back }: { r: WRequest; mode: 'page' | 'sheet'; b
 
       {html && (
         <div className="prose-wp mt-4 text-[14px]" dangerouslySetInnerHTML={{ __html: html }} />
+      )}
+
+      {r.safety && (r.safety.verdict !== 'pending' || open) && (
+        <div className="mt-4 space-y-3" data-testid="request-advisories">
+          <RequestSafetyNotice
+            safety={r.safety}
+            requestRef={r.ref}
+            open={open}
+            canDecide={r.can_decide}
+          />
+        </div>
       )}
 
       <div className="mt-5 space-y-4">

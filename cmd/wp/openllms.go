@@ -1,12 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
@@ -169,4 +180,393 @@ func opencodeConfigJSON(gateway *openLLMsConfig, modelID string) (string, error)
 		return "", err
 	}
 	return string(raw), nil
+}
+
+// openLLMsRouting specifies OpenLLMs capability-bar routing options injected
+// into outgoing OpenAI-compatible chat/responses JSON bodies by the runner's
+// loopback proxy when opencode runs an openllms/* route (WP-2538).
+type openLLMsRouting struct {
+	Weakest  string
+	Paid     string
+	Priority string
+	Exclude  []string
+}
+
+func (r openLLMsRouting) active() bool {
+	return strings.TrimSpace(r.Weakest) != "" ||
+		strings.TrimSpace(r.Paid) != "" ||
+		strings.TrimSpace(r.Priority) != "" ||
+		len(r.Exclude) > 0
+}
+
+// openLLMsRoutingProxy is an ephemeral loopback HTTP proxy that injects
+// OpenLLMs routing fields (routing.weakest, routing.paid, routing.priority,
+// exclude) into POST /v1/chat/completions and /v1/responses requests made by
+// opencode, forwards them to the real OpenLLMs gateway with the real API key,
+// and streams responses back without buffering.
+type openLLMsRoutingProxy struct {
+	baseURL     string
+	token       string
+	upstreamURL *url.URL
+	apiKey      string
+	routing     openLLMsRouting
+	client      *http.Client
+	srv         *http.Server
+	closeOne    sync.Once
+
+	mu           sync.Mutex
+	closed       bool
+	stopCtx      func() bool
+	lastModel    string
+	lastBar      string
+	lastErrMsg   string
+	lastErrCode  string
+	lastHTTPCode int
+}
+
+const openLLMsProxyBodyLimit = 64 << 20
+
+func writeOpenLLMsProxyError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}{
+		Error: struct {
+			Message string `json:"message"`
+		}{Message: msg},
+	})
+}
+
+func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, routing openLLMsRouting) (*openLLMsRoutingProxy, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("listen for OpenLLMs routing proxy: %w", err)
+	}
+	var rawTok [24]byte
+	if _, err := rand.Read(rawTok[:]); err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("generate OpenLLMs proxy token: %w", err)
+	}
+	tok := hex.EncodeToString(rawTok[:])
+	upstreamBase := strings.TrimRight(upstream.BaseURL, "/")
+	upstreamURL, err := url.Parse(upstreamBase)
+	if err != nil || (upstreamURL.Scheme != "http" && upstreamURL.Scheme != "https") || upstreamURL.Host == "" {
+		_ = ln.Close()
+		return nil, fmt.Errorf("invalid OpenLLMs upstream base URL %q", upstream.BaseURL)
+	}
+
+	px := &openLLMsRoutingProxy{
+		baseURL:     "http://" + ln.Addr().String() + "/v1",
+		token:       tok,
+		upstreamURL: upstreamURL,
+		apiKey:      upstream.APIKey,
+		routing:     routing,
+		client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+	px.srv = &http.Server{
+		Handler:           http.HandlerFunc(px.serveHTTP),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	go func() {
+		_ = px.srv.Serve(ln)
+	}()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, px.Close)
+		px.mu.Lock()
+		if px.closed {
+			px.mu.Unlock()
+			stop()
+		} else {
+			px.stopCtx = stop
+			px.mu.Unlock()
+		}
+	}
+	return px, nil
+}
+
+func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Request) {
+	auth := req.Header.Get("Authorization")
+	wantAuth := "Bearer " + p.token
+	if len(auth) != len(wantAuth) || subtle.ConstantTimeCompare([]byte(auth), []byte(wantAuth)) != 1 {
+		writeOpenLLMsProxyError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	subPath := req.URL.Path
+	if strings.HasPrefix(subPath, "/v1/") {
+		subPath = strings.TrimPrefix(subPath, "/v1")
+	} else if subPath == "/v1" {
+		subPath = ""
+	}
+	if subPath != "" && (!strings.HasPrefix(subPath, "/") || strings.Contains(subPath, "..") || strings.ContainsAny(subPath, "@\\")) {
+		writeOpenLLMsProxyError(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	if !isOpenLLMsAllowedRequest(req.Method, subPath) {
+		writeOpenLLMsProxyError(w, http.StatusNotFound, "not found")
+		return
+	}
+	target := *p.upstreamURL
+	target.Path = strings.TrimRight(p.upstreamURL.Path, "/") + subPath
+	target.RawPath = ""
+	target.RawQuery = req.URL.RawQuery
+	targetURL := target.String()
+
+	var bodyBytes []byte
+	if req.Body != nil {
+		b, rerr := io.ReadAll(io.LimitReader(req.Body, openLLMsProxyBodyLimit+1))
+		if rerr != nil {
+			writeOpenLLMsProxyError(w, http.StatusBadRequest, "read request body failed")
+			return
+		}
+		if int64(len(b)) > openLLMsProxyBodyLimit {
+			writeOpenLLMsProxyError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		bodyBytes = b
+	}
+
+	inference := req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath)
+	if inference && len(bodyBytes) > 0 {
+		if injected, ok := injectOpenLLMsRouting(bodyBytes, p.routing); ok {
+			bodyBytes = injected
+		}
+	}
+
+	upReq, err := http.NewRequestWithContext(req.Context(), req.Method, targetURL, bytes.NewReader(bodyBytes)) // #nosec G704 -- configured OpenLLMs gateway URL with fixed scheme and host
+	if err != nil {
+		writeOpenLLMsProxyError(w, http.StatusBadGateway, "build upstream request failed")
+		return
+	}
+	if ct := req.Header.Get("Content-Type"); ct != "" {
+		upReq.Header.Set("Content-Type", ct)
+	} else if len(bodyBytes) > 0 {
+		upReq.Header.Set("Content-Type", "application/json")
+	}
+	if accept := req.Header.Get("Accept"); accept != "" {
+		upReq.Header.Set("Accept", accept)
+	}
+	if ua := req.Header.Get("User-Agent"); ua != "" {
+		upReq.Header.Set("User-Agent", ua)
+	}
+	upReq.Header.Set("Authorization", "Bearer "+p.apiKey)
+
+	resp, err := p.client.Do(upReq) // #nosec G704 -- configured OpenLLMs gateway URL with fixed scheme and host
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			writeOpenLLMsProxyError(w, http.StatusGatewayTimeout, "request cancelled")
+			return
+		}
+		if inference {
+			p.noteError(http.StatusBadGateway, "", err.Error())
+		}
+		writeOpenLLMsProxyError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if inference {
+		p.noteHeaders(resp.Header)
+	}
+	for k, vals := range resp.Header {
+		switch strings.ToLower(k) {
+		case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length":
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if inference {
+			p.noteHTTPFailure(resp.StatusCode, errBody)
+		}
+		_, _ = w.Write(errBody)
+		return
+	}
+	if inference {
+		p.clearError()
+	}
+
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+func (p *openLLMsRoutingProxy) Close() {
+	if p == nil {
+		return
+	}
+	p.closeOne.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		stop := p.stopCtx
+		p.stopCtx = nil
+		p.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		if p.srv != nil {
+			_ = p.srv.Close()
+		}
+	})
+}
+
+func (p *openLLMsRoutingProxy) clearError() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastHTTPCode = 0
+	p.lastErrCode = ""
+	p.lastErrMsg = ""
+}
+
+func (p *openLLMsRoutingProxy) servedModel() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastModel
+}
+
+func (p *openLLMsRoutingProxy) noteHeaders(h http.Header) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m := strings.TrimSpace(h.Get("X-OpenLLMs-Model")); m != "" {
+		p.lastModel = m
+	}
+	if b := strings.TrimSpace(h.Get("X-OpenLLMs-Bar")); b != "" {
+		p.lastBar = b
+	}
+}
+
+func (p *openLLMsRoutingProxy) noteError(status int, code, msg string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastHTTPCode = status
+	p.lastErrCode = strings.TrimSpace(code)
+	p.lastErrMsg = strings.TrimSpace(msg)
+}
+
+func (p *openLLMsRoutingProxy) noteHTTPFailure(status int, body []byte) {
+	var env struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &env) == nil && (env.Error.Code != "" || env.Error.Message != "") {
+		p.noteError(status, env.Error.Code, env.Error.Message)
+		return
+	}
+	p.noteError(status, "", strings.TrimSpace(string(body)))
+}
+
+func (p *openLLMsRoutingProxy) lastErrorSummary() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastErrCode == "" && p.lastErrMsg == "" {
+		return ""
+	}
+	if p.lastErrCode != "" && p.lastErrMsg != "" && !strings.Contains(strings.ToLower(p.lastErrMsg), strings.ToLower(p.lastErrCode)) {
+		return p.lastErrCode + ": " + p.lastErrMsg
+	}
+	if p.lastErrMsg != "" {
+		return p.lastErrMsg
+	}
+	return p.lastErrCode
+}
+
+func isOpenLLMsInferencePath(subPath string) bool {
+	p := strings.TrimRight(strings.TrimSpace(subPath), "/")
+	return p == "/chat/completions" || p == "/responses"
+}
+
+func isOpenLLMsAllowedRequest(method, subPath string) bool {
+	p := strings.TrimRight(strings.TrimSpace(subPath), "/")
+	switch {
+	case method == http.MethodPost && isOpenLLMsInferencePath(p):
+		return true
+	case method == http.MethodGet && p == "/models":
+		return true
+	default:
+		return false
+	}
+}
+
+func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
+		return nil, false
+	}
+	routingMap := map[string]any{}
+	if existing, ok := doc["routing"]; ok && len(existing) > 0 {
+		_ = json.Unmarshal(existing, &routingMap)
+		if routingMap == nil {
+			routingMap = map[string]any{}
+		}
+	}
+	if w := strings.TrimSpace(r.Weakest); w != "" {
+		routingMap["weakest"] = w
+	}
+	if p := strings.TrimSpace(r.Paid); p != "" {
+		routingMap["paid"] = p
+	}
+	if pr := strings.TrimSpace(r.Priority); pr != "" {
+		routingMap["priority"] = pr
+	}
+	if len(routingMap) > 0 {
+		raw, err := json.Marshal(routingMap)
+		if err != nil {
+			return nil, false
+		}
+		doc["routing"] = raw
+	}
+	if len(r.Exclude) > 0 {
+		raw, err := json.Marshal(r.Exclude)
+		if err != nil {
+			return nil, false
+		}
+		doc["exclude"] = raw
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }

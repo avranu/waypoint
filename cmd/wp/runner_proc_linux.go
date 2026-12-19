@@ -75,7 +75,6 @@ func jobScopeEnv(baseEnv []string, tag, busDir string) (scopedEnv, plainEnv []st
 	if base == nil {
 		base = os.Environ()
 	}
-	plainEnv = make([]string, 0, len(base)+1)
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.EqualFold(k, runnerJobTagEnv) || strings.EqualFold(k, jobUnsetXDGEnv) {
