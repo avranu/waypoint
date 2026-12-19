@@ -265,6 +265,7 @@ type Request struct {
 	Error        string         `json:"error,omitempty"`
 	CanDecide    bool           `json:"can_decide"`
 	Runner       *RequestRunner `json:"runner,omitempty"`
+	Safety       *RequestSafety `json:"safety,omitempty"`
 	CreatedAt    time.Time      `json:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at"`
 	URL          string         `json:"url"`
@@ -745,6 +746,9 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 		}
 	}
 	if err := s.fillWatches(ctx, ids, byID); err != nil {
+		return err
+	}
+	if err := s.fillRequestSafety(ctx, list); err != nil {
 		return err
 	}
 	return s.fillRequestReviews(ctx, ids, byID)

@@ -4405,6 +4405,18 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
+	var verified map[ref]verifiedRejection
+	if state == "rejected" && asAgent {
+		var verr error
+		var refused int
+		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
+		if verr != nil {
+			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
+				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
+			}
+			return nil, verr
+		}
+	}
 	var refusedFindings int
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
@@ -4413,53 +4425,15 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		// through siblings (M1), and OpenLLMs /feedback receives exact verdicts
 		// for every family the gateway served (a Cursor fallback has no gateway
 		// task to report on) (WP-2067, WP-ADR167).
-		allRefs := slices.Clone(refs)
-		propagated := map[ref]bool{}
-		addLinked := func(q string, fid int64) error {
-			rows, qerr := t.QueryContext(ctx, q, fid)
-			if qerr != nil {
-				return qerr
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var sr ref
-				if err := rows.Scan(&sr.audit, &sr.n); err != nil {
-					return err
-				}
-				if !slices.Contains(allRefs, sr) {
-					allRefs = append(allRefs, sr)
-					propagated[sr] = true
-				}
-			}
-			return rows.Err()
-		}
-		for _, r := range refs {
-			var fid int64
-			if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).Scan(&fid); qerr != nil {
-				if errors.Is(qerr, sql.ErrNoRows) {
-					continue
-				}
-				return qerr
-			}
-			if err := addLinked(`SELECT sf.audit_id, sf.ordinal
-				FROM code_audit_finding_links l
-				JOIN code_audit_findings sf ON sf.id = l.sibling_finding_id
-				WHERE l.canonical_finding_id = ?`, fid); err != nil {
-				return err
-			}
-			if err := addLinked(`SELECT f.audit_id, f.ordinal
-				FROM code_audit_finding_links l0
-				JOIN code_audit_findings f ON f.id = l0.canonical_finding_id
-					OR f.id IN (SELECT l1.sibling_finding_id FROM code_audit_finding_links l1 WHERE l1.canonical_finding_id = l0.canonical_finding_id)
-				WHERE l0.sibling_finding_id = ?`, fid); err != nil {
-				return err
-			}
+		allRefs, propagated, err := expandLinkedFindings(ctx, t, refs)
+		if err != nil {
+			return err
 		}
 
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}

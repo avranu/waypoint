@@ -13,18 +13,21 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // Both spellings of a doctor are one tool, so a guess at either costs no
 // error (WP-797), and a doctor added under any command joins by itself.
 func TestDoctorBothWays(t *testing.T) {
-	oldCLIs, oldClaude, oldAgy, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, runnerServiceFn
+	oldCLIs, oldClaude, oldAgy, oldOpenCode, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn, runnerServiceFn
 	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
+	opencodeInstalledFn = func() bool { return false }
 	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
 	t.Cleanup(func() {
-		detectCLIsFn, claudeInstalled, antigravityInstalled, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldSvc
+		detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldOpenCode, oldSvc
 	})
 	e := newEnv(t)
 	e.login()
@@ -72,13 +75,16 @@ func TestDoctorBothWays(t *testing.T) {
 }
 
 func TestSetupDoctor(t *testing.T) {
-	oldCLIs, oldClaude, oldAgy := detectCLIsFn, claudeInstalled, antigravityInstalled
+	oldCLIs, oldClaude, oldAgy, oldOpenCode := detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn
 	detectCLIsFn = func(context.Context) []runnerCLI {
 		return []runnerCLI{{Name: "claude", SignedIn: boolp(true)}, {Name: "codex", SignedIn: boolp(false)}, {Name: "cursor", Detail: probeUnfinished}}
 	}
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
-	t.Cleanup(func() { detectCLIsFn, claudeInstalled, antigravityInstalled = oldCLIs, oldClaude, oldAgy })
+	opencodeInstalledFn = func() bool { return false }
+	t.Cleanup(func() {
+		detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn = oldCLIs, oldClaude, oldAgy, oldOpenCode
+	})
 	t.Setenv("HOME", t.TempDir())
 	t.Chdir(t.TempDir())
 
@@ -174,5 +180,139 @@ func TestCheckVersion(t *testing.T) {
 		if len(got) != 1 || got[0].State != tc.state || !strings.Contains(got[0].Detail, tc.want) {
 			t.Errorf("wp %s, server %q: %+v", tc.wp, tc.server, got)
 		}
+	}
+}
+
+func TestDoctorCrossHarnessHookDrift(t *testing.T) {
+	oldCLIs, oldClaude, oldAgy, oldHarness, oldOpenCode, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, opencodeInstalledFn, runnerServiceFn
+	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
+	claudeInstalled = func() bool { return true }
+	antigravityInstalled = func() bool { return true }
+	harnessInstalledFn = func(harness.Adapter) bool { return true }
+	opencodeInstalledFn = func() bool { return true }
+	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
+	t.Cleanup(func() {
+		detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, opencodeInstalledFn, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldHarness, oldOpenCode, oldSvc
+	})
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	t.Setenv("WP_CLAUDE_SETTINGS", filepath.Join(home, ".claude", "settings.json"))
+	t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(home, ".gemini", "config", "hooks.json"))
+	t.Setenv("WP_GEMINI_SETTINGS", filepath.Join(home, ".gemini", "settings.json"))
+	t.Setenv("WP_CODEX_HOOKS", filepath.Join(home, ".codex", "hooks.json"))
+	swapHookExe(t, "/opt/wp/bin/wp")
+
+	repo := initProtectedTestRepo(t)
+	t.Chdir(repo)
+
+	e := newEnv(t)
+	e.login()
+
+	// 1. Missing hooks across all harnesses -> doctor warns on each.
+	out := e.wp("doctor", "setup")
+	for _, want := range []string{
+		"warn  hooks",
+		"warn  antigravity hooks",
+		"warn  gemini-cli hooks",
+		"warn  codex hooks",
+		"warn  opencode hooks",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in doctor output:\n%s", want, out)
+		}
+	}
+
+	// 2. Seed drifted legacy protect_files.py hooks in every harness config + repo.
+	writeJSONFile := func(p, body string) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeJSONFile(filepath.Join(home, ".claude", "settings.json"),
+		`{"hooks":{"PreToolUse":[{"matcher":"Edit|Write|Bash","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/protect_files.py"},{"type":"command","command":"my-custom-hook"}]}]}}`)
+	writeJSONFile(filepath.Join(home, ".claude", "hooks", "protect_files.py"), "#!/usr/bin/env python3\n")
+	writeJSONFile(filepath.Join(home, ".gemini", "config", "hooks.json"),
+		`{"legacy":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"python3 /home/u/.claude/hooks/protect_files.py"}]}]},"user":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"pre_tool_guard.py"}]}]}}`)
+	writeJSONFile(filepath.Join(home, ".gemini", "settings.json"),
+		`{"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"}]}]}}`)
+	writeJSONFile(filepath.Join(home, ".codex", "hooks.json"),
+		`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"}]}]}}`)
+	writeJSONFile(filepath.Join(repo, ".claude", "hooks", "protect_files.py"), "#!/usr/bin/env python3\n")
+	writeJSONFile(filepath.Join(repo, ".claude", "settings.json"),
+		`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"}]}]}}`)
+
+	driftOut := e.wp("doctor", "setup")
+	for _, want := range []string{
+		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".claude", "settings.json"),
+		"warn  legacy hook",
+		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".gemini", "config", "hooks.json"),
+		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".gemini", "settings.json"),
+		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".codex", "hooks.json"),
+		"retired " + filepath.Join(repo, ".claude", "hooks", "protect_files.py"),
+		"drifted legacy protect_files.py hook registered in " + filepath.Join(repo, ".claude", "settings.json"),
+	} {
+		if !strings.Contains(driftOut, want) {
+			t.Errorf("drift check missing %q in:\n%s", want, driftOut)
+		}
+	}
+
+	// 3. Running `wp hook all` installs canonical `wp hook run` across all harnesses
+	//    and strips legacy protect_files.py entries while keeping user hooks.
+	e.wp("hook", "all")
+	_ = os.Remove(filepath.Join(home, ".claude", "hooks", "protect_files.py"))
+	_ = os.Remove(filepath.Join(repo, ".claude", "hooks", "protect_files.py"))
+	_ = os.Remove(filepath.Join(repo, ".claude", "settings.json"))
+
+	claudeSettings := readSettings(t, filepath.Join(home, ".claude", "settings.json"))
+	if strings.Contains(claudeSettings, "protect_files.py") || !strings.Contains(claudeSettings, "hook run --harness claude --kind protected-diff") || !strings.Contains(claudeSettings, "my-custom-hook") {
+		t.Fatalf("claude settings after wp hook all:\n%s", claudeSettings)
+	}
+	agyHooks := readSettings(t, filepath.Join(home, ".gemini", "config", "hooks.json"))
+	if strings.Contains(agyHooks, "protect_files.py") || !strings.Contains(agyHooks, "hook run --harness antigravity") || !strings.Contains(agyHooks, "pre_tool_guard.py") {
+		t.Fatalf("antigravity hooks after wp hook all:\n%s", agyHooks)
+	}
+
+	cleanOut := e.wp("doctor", "setup")
+	for _, want := range []string{
+		"ok    hooks",
+		"ok    antigravity hooks",
+		"ok    gemini-cli hooks",
+		"ok    codex hooks",
+		"(wp hook run",
+	} {
+		if !strings.Contains(cleanOut, want) {
+			t.Errorf("clean doctor missing %q in:\n%s", want, cleanOut)
+		}
+	}
+	if strings.Contains(cleanOut, "protect_files.py") {
+		t.Errorf("clean doctor still mentions protect_files.py:\n%s", cleanOut)
+	}
+
+	// 4. Uninstalling Claude hooks also strips legacy protect_files.py entries
+	//    while preserving unrelated user hooks that mention protect_files.py
+	//    (4945.8, 4945.9), so doctor does not report LegacyDrift after uninstall.
+	claudePath := filepath.Join(home, ".claude", "settings.json")
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/protect_files.py"},{"type":"command","command":"grep -n protect_files.py /tmp/hooks.log"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := installClaudeHooks(claudePath, hookInstallOpts{exe: "/usr/local/bin/wp", uninstall: true})
+	if err != nil || !res.changed {
+		t.Fatalf("claude uninstall = %+v (%v), want changed=true", res, err)
+	}
+	afterUninstall := readSettings(t, claudePath)
+	if strings.Contains(afterUninstall, "python3 ~/.claude/hooks/protect_files.py") {
+		t.Fatalf("legacy protect_files.py remained after claude uninstall:\n%s", afterUninstall)
+	}
+	if !strings.Contains(afterUninstall, "grep -n protect_files.py /tmp/hooks.log") {
+		t.Fatalf("unrelated user hook was stripped by claude uninstall:\n%s", afterUninstall)
+	}
+	dryAfterUninstall, err := installClaudeHooks(claudePath, hookInstallOpts{exe: "/usr/local/bin/wp", keepNoPrompts: true, dryRun: true})
+	if err != nil || dryAfterUninstall.legacyDrift {
+		t.Fatalf("claude dry-run after uninstall should have legacyDrift=false: %+v (%v)", dryAfterUninstall, err)
 	}
 }
