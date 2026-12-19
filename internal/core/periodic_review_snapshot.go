@@ -87,14 +87,24 @@ func (s *Service) buildHealthSnapshot(ctx context.Context, projectID int64, proj
 	collect := func(name string, fn func(ctx context.Context)) {
 		cctx, cancel := context.WithTimeout(ctx, s.snapshots.perCollector())
 		defer cancel()
+		start := time.Now()
 		fn(cctx)
-		if err := cctx.Err(); err != nil {
+		err := cctx.Err()
+		if err != nil {
 			recordErr("snapshot."+name, fmt.Errorf("collector stopped: %w", err))
+		}
+		if d := time.Since(start); d >= 5*time.Second || err != nil {
+			s.log.InfoContext(ctx, "periodic review snapshot collector", "collector", name, "ms", d.Milliseconds(), "err", err)
 		}
 	}
 
+	// The CI board read waits on the forge for up to ciReadTimeout, longer than
+	// a collector's deadline; it runs before the CI collector's clock starts so
+	// a slow forge doesn't leave the collector's statements no time.
+	runningRuns, runningErr := s.ciRunningRuns(ctx, projectID)
+
 	collect("ci", func(ctx context.Context) {
-		s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, &snap.CI, recordErr)
+		s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, runningRuns, runningErr, &snap.CI, recordErr)
 	})
 	collect("problems", func(ctx context.Context) {
 		s.collectProblemsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Problems, &snap.Usage, recordErr)
@@ -148,6 +158,7 @@ func (s *Service) buildHealthSnapshot(ctx context.Context, projectID int64, proj
 func (s *Service) collectCISnapshot(
 	ctx context.Context,
 	projectID, nowMS, cutoffMS, cutoff24hMS int64,
+	runningRuns int, runningErr error,
 	out *periodicreview.CISnapshot,
 	recordErr func(string, error),
 ) {
@@ -165,9 +176,10 @@ func (s *Service) collectCISnapshot(
 	recordErr("ci.queued_runs", err)
 
 	// What runs now, however long ago it started, comes from the CI board's read
-	// of the forge: ci_runs keeps finished runs only (recordCIRuns).
-	out.RunningRuns, err = s.ciRunningRuns(ctx, projectID)
-	recordErr("ci.running_runs", err)
+	// of the forge (ciRunningRuns, read by the caller): ci_runs keeps finished
+	// runs only (recordCIRuns).
+	out.RunningRuns = runningRuns
+	recordErr("ci.running_runs", runningErr)
 
 	// Finished runs of the last 24h, and how many of them failed.
 	err = s.db.R.QueryRowContext(ctx, `
@@ -661,7 +673,7 @@ func (s *Service) collectDuplicatesSnapshot(
 	// names its pull request by url or by repo and number; each is looked up by
 	// its own index (an OR in the join made SQLite scan pull_requests per link).
 	rows, err = s.db.R.QueryContext(ctx, `
-		SELECT p.key || '-' || i.number, COUNT(*), group_concat(m.number)
+		SELECT p.key || '-' || i.number, COUNT(*), group_concat(DISTINCT m.number)
 		FROM issues i
 		JOIN projects p ON p.id = i.project_id
 		JOIN (
@@ -1958,26 +1970,49 @@ func (s *Service) latestPeriodicSnapshot(ctx context.Context, projectID int64, c
 	}
 	done := periodicreview.StatusDone
 	args = append(args, done, periodicreview.StatusQuiet, done, done)
-	var raw string
 	// #nosec G202 -- cadenceCond is a fixed condition; values are bound
-	err := s.db.R.QueryRowContext(ctx, `
+	rows, err := s.db.R.QueryContext(ctx, `
 		SELECT snapshot_json
 		FROM periodic_review_runs
 		WHERE project_id = ?`+cadenceCond+` AND status IN (?, ?)
 		ORDER BY status = ? DESC,
 			CASE WHEN status = ? THEN -started_at ELSE started_at END,
 			id DESC
-		LIMIT 1`,
+		LIMIT 5`,
 		args...,
-	).Scan(&raw)
-	if err != nil || strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+	)
+	if err != nil {
 		return nil
 	}
+	defer func() { _ = rows.Close() }()
 	var snap periodicreview.Snapshot
-	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
-		return nil
+	found := false
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil
+		}
+		if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+			continue
+		}
+		var cand periodicreview.Snapshot
+		if err := json.Unmarshal([]byte(raw), &cand); err != nil {
+			continue
+		}
+		if cand.CapturedAt.IsZero() && cand.ProjectKey == "" {
+			continue
+		}
+		// A snapshot cut by a deadline holds zero or partial counts; as a
+		// baseline it would report real counts as new (WP-2608).
+		if slices.ContainsFunc(cand.Errors, func(ce periodicreview.CheckError) bool {
+			return strings.HasPrefix(ce.Source, "snapshot")
+		}) {
+			continue
+		}
+		snap, found = cand, true
+		break
 	}
-	if snap.CapturedAt.IsZero() && snap.ProjectKey == "" {
+	if !found {
 		return nil
 	}
 	if !includeServerWide {
