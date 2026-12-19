@@ -291,6 +291,26 @@ func TestCursorQuotaPaceStandaloneSelfCalibration(t *testing.T) {
 		}
 	})
 
+	t.Run("completed Cursor audit without token counts declines to estimate", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		uid := se.admin.User.ID
+		c1 := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 20_000_000, nil, c1)
+		spentAt := time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "gateway/grok", 0, []AuditAttempt{
+			{Model: "cursor/grok-4.7-high", Outcome: "spent", At: spentAt.UnixMilli()},
+			{Model: "gateway/grok", Outcome: "answered", At: spentAt.Add(time.Minute).UnixMilli()},
+		}, spentAt.Add(time.Minute))
+		c2 := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 2_000_000, nil, c2)
+		now := c2.Add(15 * 24 * time.Hour)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 0, nil, now.Add(-time.Hour))
+		p := se.s.CursorQuotaPace(se.ctx, uid, now)
+		if p.Kind != PoolPaceUnknown {
+			t.Fatalf("unweighted done audit must make the estimate Unknown, got %+v", p)
+		}
+	})
+
 	t.Run("multi-cycle EWMA adapts to plan capacity changes", func(t *testing.T) {
 		se := newShipEnv(t, "forgejo")
 		uid := se.admin.User.ID
