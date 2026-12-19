@@ -364,6 +364,13 @@ func copySkillDir(srcDir, dstDir, plugin, commit string) error {
 			_ = os.RemoveAll(tmp)
 		}
 	}()
+	// Read through an os.Root so a symlink swapped in during the walk cannot
+	// redirect a read outside srcDir (gosec G122, CWE-367).
+	root, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
 	err = filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -389,7 +396,7 @@ func copySkillDir(srcDir, dstDir, plugin, commit string) error {
 		if err != nil {
 			return err
 		}
-		in, err := os.Open(path) // #nosec G304 -- skill file inside kit marketplace
+		in, err := root.Open(rel)
 		if err != nil {
 			return err
 		}
