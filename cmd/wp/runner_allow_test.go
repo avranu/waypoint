@@ -275,6 +275,27 @@ func TestRunnerProcRunAllowOpsEnforcesHostInvariants(t *testing.T) {
 	if len(done) != 1 || done[0].Error == "" || slices.Contains(p.allowedDirs(), dirC) {
 		t.Fatalf("register failure should roll back and report error: done=%+v allowed=%v", done, p.allowedDirs())
 	}
+	// The failed op leaves nothing saved for the state watcher to apply later (c10761).
+	st := readRunnerState(p.c)
+	if st == nil || slices.Contains(st.AllowAdded, dirC) || slices.Contains(st.Allow, dirC) || !slices.Contains(st.AllowAdded, dirB) {
+		t.Fatalf("register failure must take the saved directory back and keep earlier ones: state=%+v", st)
+	}
+	p.syncAllowedFromState(context.Background())
+	if slices.Contains(p.allowedDirs(), dirC) {
+		t.Fatalf("a failed live allow took effect on the next state sync: allowed=%v", p.allowedDirs())
+	}
+	// The server is told the list again once it answers, in case it took the failed registration.
+	if !p.allowAnnounceDue.Load() {
+		t.Fatal("a failed registration should be due again")
+	}
+	failReg.Store(false)
+	p.retryAnnounceAllowed(context.Background())
+	mu.Lock()
+	lastReg := slices.Clone(regDirs[len(regDirs)-1])
+	mu.Unlock()
+	if p.allowAnnounceDue.Load() || slices.Contains(lastReg, filepath.ToSlash(dirC)) || !slices.Contains(lastReg, filepath.ToSlash(dirB)) {
+		t.Fatalf("retry should register the rolled-back list: due=%v last=%v", p.allowAnnounceDue.Load(), lastReg)
+	}
 
 	// 5. Concurrent runAllowOps calls are serialized safely without racing (#10576).
 	failReg.Store(false)

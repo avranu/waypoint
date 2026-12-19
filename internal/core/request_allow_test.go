@@ -370,3 +370,119 @@ func TestAllowRunnerDirSecurityAndLiveDelivery(t *testing.T) {
 		t.Fatalf("runner symlink poll: %v", pollErr)
 	}
 }
+
+// WP-904 / c10763: a poll whose claim fails keeps the live-allow ops it would
+// have carried, so the runner's next poll still gets them.
+func TestRunnerPollKeepsAllowOpsWhenClaimFails(t *testing.T) {
+	r := newReqEnv(t)
+	rn := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
+		reg.AllowedDirs = []string{"/projects"}
+		reg.Features = []string{FeatureLiveAllow}
+	})
+	r.env.enqueue(r.ana, RunnerJobInput{Kind: JobCommand, Input: cmdInput("true", "/projects")})
+	op := r.s.enqueueAllowOp(rn.ID, "/srv/acme")
+	defer r.s.removeAllowOp(op)
+
+	ctx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+	hooked := false
+	r.s.runners.claimBeforeWrite = func(int) { hooked = true; cancel() }
+	zero := 0.0
+	_, err := r.s.RunnerPoll(ctx, r.ana, RunnerPoll{Runner: rn.ID, Wait: &zero})
+	r.s.runners.claimBeforeWrite = nil
+	if err == nil || !hooked {
+		t.Fatalf("expected the claim to fail: err=%v hooked=%v", err, hooked)
+	}
+	if r.s.allowOpSent(op) {
+		t.Fatal("a poll that failed marked its allow op sent, so the runner never gets it")
+	}
+	w, err := r.s.RunnerPoll(r.ctx, r.ana, RunnerPoll{Runner: rn.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.Allow) != 1 || w.Allow[0].ID != op.id || !r.s.allowOpSent(op) {
+		t.Fatalf("next poll should carry the allow op: %+v", w.Allow)
+	}
+}
+
+// WP-904 / c10761: what AllowRunnerDir says matches what happened. An op the
+// runner never got changes nothing; one it has may still land; a symlink's
+// real path that the runner allowed is audited though the answer is an error.
+func TestAllowRunnerDirSaysWhatHappened(t *testing.T) {
+	oldWait := runnerAllowWait
+	runnerAllowWait = 150 * time.Millisecond
+	t.Cleanup(func() { runnerAllowWait = oldWait })
+
+	r := newReqEnv(t)
+	rn := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
+		reg.AllowedDirs = []string{"/projects"}
+		reg.Features = []string{FeatureLiveAllow}
+	})
+	audits := func() (n int) {
+		t.Helper()
+		if err := r.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'runner.allow'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Never polled: the op is dropped with the answer.
+	_, err := r.s.AllowRunnerDir(r.ctx, r.ana, rn.ID, "/srv/acme")
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "nothing changed") {
+		t.Fatalf("unsent op timeout = %v", err)
+	}
+	zero := 0.0
+	if w := r.env.poll(r.ana, rn, RunnerPoll{Wait: &zero}); len(w.Allow) != 0 {
+		t.Fatalf("a timed-out op was still delivered: %+v", w.Allow)
+	}
+
+	// Polled but not confirmed: the answer says it may still be allowed.
+	go func() {
+		wait := 1.0
+		_, _ = r.s.RunnerPoll(r.ctx, r.ana, RunnerPoll{Runner: rn.ID, Wait: &wait})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	_, err = r.s.AllowRunnerDir(r.ctx, r.ana, rn.ID, "/srv/acme")
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "may still allow it") {
+		t.Fatalf("sent op timeout = %v", err)
+	}
+
+	// Symlink: the runner allowed the real path, which is audited.
+	runnerAllowWait = 2 * time.Second
+	before := audits()
+	symDone := make(chan error, 1)
+	go func() {
+		wait := 1.5
+		w, err := r.s.RunnerPoll(r.ctx, r.ana, RunnerPoll{Runner: rn.ID, Wait: &wait})
+		if err != nil || len(w.Allow) != 1 {
+			symDone <- invalid("expected allow op, got %+v (%v)", w, err)
+			return
+		}
+		if _, err = r.s.RegisterRunner(r.ctx, r.ana, RunnerRegistration{
+			Name: rn.Name, AllowedDirs: []string{"/projects", "/data/projects"}, Features: []string{FeatureLiveAllow},
+		}); err != nil {
+			symDone <- err
+			return
+		}
+		_, err = r.s.RunnerPoll(context.Background(), r.ana, RunnerPoll{
+			Runner: rn.ID, Wait: &zero,
+			AllowDone: []RunnerAllowResult{{ID: w.Allow[0].ID, Resolved: "/data/projects"}},
+		})
+		symDone <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	_, err = r.s.AllowRunnerDir(r.ctx, r.ana, rn.ID, "/home/me/projects")
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "/data/projects is now allowed") {
+		t.Fatalf("symlink answer = %v", err)
+	}
+	if pollErr := <-symDone; pollErr != nil {
+		t.Fatalf("runner symlink poll: %v", pollErr)
+	}
+	if got := audits(); got != before+1 {
+		t.Fatalf("the real path the runner allowed should be audited once: before=%d after=%d", before, got)
+	}
+	var detail string
+	if err := r.s.db.R.QueryRow(`SELECT detail FROM audit_log WHERE action = 'runner.allow' ORDER BY id DESC LIMIT 1`).Scan(&detail); err != nil || !strings.Contains(detail, "/data/projects") {
+		t.Fatalf("audit detail = %q (%v)", detail, err)
+	}
+}

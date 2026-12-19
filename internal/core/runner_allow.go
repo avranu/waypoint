@@ -105,28 +105,42 @@ func (s *Service) AllowRunnerDir(ctx context.Context, actor *Actor, runnerID int
 		if err != nil {
 			return nil, err
 		}
-		if !dirAllowed(dir, updated.AllowedDirs) {
-			if out.resolved != "" && out.resolved != dir {
-				return nil, invalid("%s is a symlink to %s on %s; %s is now allowed, but requests must target the real path %s", dir, out.resolved, r.Name, out.resolved, out.resolved)
+		// Every directory the runner came to allow is audited, also when the
+		// answer is an error about the path it was asked by.
+		audit := func(allowed string) {
+			if err := s.write(ctx, actor, func(t *tx) error {
+				t.audit(AuditEntry{
+					Action:     "runner.allow",
+					Category:   AuditControl,
+					TargetType: "runner",
+					TargetID:   r.ID,
+					Target:     r.Name,
+					Detail:     "allowed " + allowed + " on " + r.Name,
+				})
+				return nil
+			}); err != nil {
+				s.log.WarnContext(ctx, "audit runner.allow failed", "runner", r.ID, "dir", allowed, "err", err)
 			}
-			return nil, invalid("%s resolved %s to a different symlink target; allow and target its real path instead", r.Name, dir)
 		}
-		if err := s.write(ctx, actor, func(t *tx) error {
-			t.audit(AuditEntry{
-				Action:     "runner.allow",
-				Category:   AuditControl,
-				TargetType: "runner",
-				TargetID:   r.ID,
-				Target:     r.Name,
-				Detail:     "allowed " + dir + " on " + r.Name,
-			})
-			return nil
-		}); err != nil {
-			s.log.WarnContext(ctx, "audit runner.allow failed", "runner", r.ID, "dir", dir, "err", err)
+		if dirAllowed(dir, updated.AllowedDirs) {
+			audit(dir)
+			return updated, nil
 		}
-		return updated, nil
+		if res, ok := cleanDir(out.resolved); ok && res != dir && dirAllowed(res, updated.AllowedDirs) {
+			if !dirAllowed(res, r.AllowedDirs) {
+				audit(res)
+			}
+			return nil, invalid("%s is a symlink to %s on %s; %s is now allowed, but requests must target the real path %s", dir, res, r.Name, res, res)
+		}
+		return nil, invalid("%s resolved %s to a different symlink target; allow and target its real path instead", r.Name, dir)
 	case <-timer.C:
-		return nil, invalid("%s didn't confirm allowing %s in time; on %s, run: %s", r.Name, dir, r.Name, RunnerAllowCommand(dir))
+		if !s.allowOpSent(op) {
+			// Never handed to the runner, and removed from its queue on
+			// return: nothing will change.
+			return nil, invalid("%s didn't pick up the request to allow %s in time, so nothing changed; on %s, run: %s", r.Name, dir, r.Name, RunnerAllowCommand(dir))
+		}
+		// The runner has the op and may still finish it after this answer.
+		return nil, invalid("%s didn't confirm allowing %s in time, and may still allow it: check its allowed directories before trying again; if it isn't there, on %s, run: %s", r.Name, dir, r.Name, RunnerAllowCommand(dir))
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -169,6 +183,13 @@ func (s *Service) removeAllowOp(op *pendingAllowOp) {
 	} else {
 		s.runners.allowOps[op.runnerID] = list
 	}
+}
+
+// allowOpSent reports whether op went out to its runner in a poll answer.
+func (s *Service) allowOpSent(op *pendingAllowOp) bool {
+	s.runners.mu.Lock()
+	defer s.runners.mu.Unlock()
+	return op.sent
 }
 
 func (s *Service) takeAllowOps(runnerID int64) []RunnerAllowOp {

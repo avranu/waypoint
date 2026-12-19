@@ -301,6 +301,9 @@ type runnerProc struct {
 	sb              sandboxState
 	allowOpMu       sync.Mutex
 	allowDone       []core.RunnerAllowResult
+	// allowAnnounceDue: a registration of the allowed directories failed, so
+	// the server's copy may be wrong until watchAllowedState sends it again.
+	allowAnnounceDue atomic.Bool
 }
 
 type activeJob struct {

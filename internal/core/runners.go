@@ -786,17 +786,20 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		if err != nil {
 			return nil, err
 		}
-		allowOps := s.takeAllowOps(r.ID)
+		// Live-allow ops are taken (marked sent) only where the answer that
+		// carries them is certain: one taken before a step that then fails
+		// would never reach the runner, and its owner would wait out
+		// AllowRunnerDir for nothing (c10763).
 		if supportsStagger && in.WantDrain && !alreadyDraining && !holdDrain {
 			// Drain permission was just granted: return immediately without
 			// handing this runner a new job so it can transition to draining.
-			return &RunnerWork{Cancel: cancel, Sandbox: ops, Allow: allowOps}, nil
+			return &RunnerWork{Cancel: cancel, Sandbox: ops, Allow: s.takeAllowOps(r.ID)}, nil
 		}
 		if supportsStagger && alreadyDraining && holdDrain {
 			// Another runner is also draining (e.g. an older binary that did not
 			// request permission): return immediately so this runner can resume
 			// taking jobs without waiting out a heartbeat poll.
-			return &RunnerWork{Cancel: cancel, Sandbox: ops, Allow: allowOps, HoldDrain: true}, nil
+			return &RunnerWork{Cancel: cancel, Sandbox: ops, Allow: s.takeAllowOps(r.ID), HoldDrain: true}, nil
 		}
 		var claim *RunnerClaim
 		if free > 0 && len(cancel) == 0 {
@@ -804,6 +807,7 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 				return nil, err
 			}
 		}
+		allowOps := s.takeAllowOps(r.ID)
 		if claim != nil || len(cancel) > 0 || len(ops) > 0 || len(allowOps) > 0 || wait == 0 {
 			return &RunnerWork{Job: claim, Cancel: cancel, Sandbox: ops, Allow: allowOps, HoldDrain: holdDrain}, nil
 		}
