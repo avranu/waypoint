@@ -279,131 +279,142 @@ func cloneRunnerInstalled(r *runnerInstalled) *runnerInstalled {
 	return &cp
 }
 
+// setRunnerAllow copies from's saved allowed directories onto to.
+func setRunnerAllow(to, from *runnerInstalled) {
+	to.Allow = slices.Clone(from.Allow)
+	to.AllowManaged = from.AllowManaged
+	to.AllowAdded = slices.Clone(from.AllowAdded)
+	to.AllowRemoved = slices.Clone(from.AllowRemoved)
+}
+
+// nextRunnerAllow is the saved runner settings cur after adding and removing
+// directories. managed says the result holds the runner's whole list (an
+// installed or already managed runner) rather than changes to the --allow
+// flags of one started in a terminal.
+func nextRunnerAllow(cur, svc *runnerInstalled, add, remove []string) (next *runnerInstalled, managed bool, err error) {
+	if svc != nil || (cur != nil && (cur.AllowManaged || cur.Name != "" || len(cur.Allow) > 0)) {
+		next = cloneRunnerInstalled(cur)
+		if next == nil {
+			next = cloneRunnerInstalled(svc)
+		}
+		var base []string
+		switch {
+		case next.AllowManaged:
+			base = next.Allow
+		case len(next.Allow) > 0:
+			base = next.Allow
+		case svc != nil:
+			base = svc.Allow
+		}
+		merged := mergeAllowedDirs(base, add, remove)
+		if len(merged) > maxRunnerAllowedDirs {
+			return nil, false, fmt.Errorf("a runner can allow at most %d directories (would have %d); remove one with wp runner disallow DIR first", maxRunnerAllowedDirs, len(merged))
+		}
+		next.Allow = merged
+		next.AllowManaged = true
+		next.AllowAdded = nil
+		next.AllowRemoved = nil
+		return next, true, nil
+	}
+	// Foreground terminal runner with no installed service: record deltas so
+	// the runner's startup --allow flags are never dropped.
+	next = &runnerInstalled{MaxJobs: 1}
+	if cur != nil {
+		next = cloneRunnerInstalled(cur)
+	}
+	added := mergeAllowedDirs(next.AllowAdded, add, remove)
+	if len(added) > maxRunnerAllowedDirs {
+		return nil, false, fmt.Errorf("a runner can allow at most %d directories", maxRunnerAllowedDirs)
+	}
+	next.AllowAdded = added
+	next.AllowRemoved = mergeAllowedDirs(next.AllowRemoved, remove, add)
+	return next, false, nil
+}
+
 // applyRunnerAllowState persists updated allowed directories to state.json and,
 // when a runner service is installed, updates its ExecStart --allow flags on
 // disk in-place (preserving every other line in the unit file) without
 // restarting the running runner (WP-904).
 //
-// It saves all of the change or none of it: an error leaves state.json and the
-// service file as they were, so a running runner (which watches state.json)
-// never picks up a change its caller was told failed. The one exception is an
-// error that says the change couldn't be taken back.
+// It saves all of the change or none of it. state.json, which a running
+// runner watches, is written last, once the service file is rewritten and
+// reloaded, so a runner never picks up a change its caller is told failed;
+// the service file is put back when a later step fails.
 func applyRunnerAllowState(c *cli, add, remove []string) (allowSaved, error) {
-	svc := installedService()
-	var res allowSaved
-	var prev, next *runnerInstalled // s.Runner before and after
-	var edit *serviceAllowEdit
-	var changeErr error
-	err := c.updateState(func(s *State) {
-		prev = cloneRunnerInstalled(s.Runner)
-		isManaged := svc != nil || (s.Runner != nil && (s.Runner.AllowManaged || s.Runner.Name != "" || len(s.Runner.Allow) > 0))
-		if isManaged {
-			cur := cloneRunnerInstalled(s.Runner)
-			if cur == nil {
-				cur = cloneRunnerInstalled(svc)
-			}
-			var base []string
-			switch {
-			case cur.AllowManaged:
-				base = cur.Allow
-			case len(cur.Allow) > 0:
-				base = cur.Allow
-			case svc != nil:
-				base = svc.Allow
-			}
-			merged := mergeAllowedDirs(base, add, remove)
-			if len(merged) > maxRunnerAllowedDirs {
-				changeErr = fmt.Errorf("a runner can allow at most %d directories (would have %d); remove one with wp runner disallow DIR first", maxRunnerAllowedDirs, len(merged))
-				return
-			}
-			cur.Allow = merged
-			cur.AllowManaged = true
-			cur.AllowAdded = nil
-			cur.AllowRemoved = nil
-			// The service file first, under the state lock: when it can't be
-			// written, the state is left alone.
-			if res.updatedUnit, edit, changeErr = rewriteInstalledServiceAllow(cur); changeErr != nil {
-				return
-			}
-			s.Runner = cur
-			next = cloneRunnerInstalled(cur)
-			res.managed = true
-			res.all = slices.Clone(cur.Allow)
-			return
+	for try := 0; ; try++ {
+		saved, raced, err := applyRunnerAllowOnce(c, add, remove)
+		if err != nil || !raced {
+			return saved, err
 		}
-		// Foreground terminal runner with no installed service: record deltas so
-		// the runner's startup --allow flags are never dropped.
-		cur := &runnerInstalled{MaxJobs: 1}
-		if s.Runner != nil {
-			cur = cloneRunnerInstalled(s.Runner)
+		if try == 2 {
+			return allowSaved{}, errors.New("the runner's saved settings kept changing meanwhile; nothing was saved, run this again")
 		}
-		nextAdded := mergeAllowedDirs(cur.AllowAdded, add, remove)
-		if len(nextAdded) > maxRunnerAllowedDirs {
-			changeErr = fmt.Errorf("a runner can allow at most %d directories", maxRunnerAllowedDirs)
-			return
-		}
-		cur.AllowAdded = nextAdded
-		cur.AllowRemoved = mergeAllowedDirs(cur.AllowRemoved, remove, add)
-		s.Runner = cur
-		next = cloneRunnerInstalled(cur)
-	})
-	if err == nil {
-		err = changeErr
 	}
+}
+
+// applyRunnerAllowOnce is one try of applyRunnerAllowState. raced says the
+// saved settings changed between reading and writing them, and nothing was
+// saved.
+func applyRunnerAllowOnce(c *cli, add, remove []string) (res allowSaved, raced bool, err error) {
+	prev := readRunnerState(c)
+	next, managed, err := nextRunnerAllow(prev, installedService(), add, remove)
 	if err != nil {
-		// The state wasn't saved: put the service file back as it was.
-		if edit != nil {
-			if rerr := edit.restore(); rerr != nil {
-				err = fmt.Errorf("%w (and restoring the runner service configuration failed: %v)", err, rerr)
-			}
-		}
-		return allowSaved{}, err
+		return allowSaved{}, false, err
 	}
-	undoSaved := func() error {
-		conflict, restored := false, false
-		var restoreErr error
+	var edit *serviceAllowEdit
+	if managed {
+		res.managed, res.all = true, slices.Clone(next.Allow)
+		if res.updatedUnit, edit, err = rewriteInstalledServiceAllow(next); err != nil {
+			return allowSaved{}, false, err
+		}
+		if err := edit.reload(); err != nil {
+			return allowSaved{}, false, edit.takeBack(err, false)
+		}
+	}
+	err = c.updateState(func(s *State) {
+		if !sameRunnerAllow(s.Runner, prev) {
+			raced = true
+			return
+		}
+		cur := cloneRunnerInstalled(s.Runner)
+		if cur == nil {
+			cur = cloneRunnerInstalled(next)
+		}
+		setRunnerAllow(cur, next)
+		s.Runner = cur
+	})
+	if err != nil {
+		return allowSaved{}, false, edit.takeBack(err, true)
+	}
+	if raced {
+		return allowSaved{}, true, edit.takeBack(nil, true)
+	}
+	res.undo = func() error {
+		conflict := false
 		if err := c.updateState(func(s *State) {
 			if !sameRunnerAllow(s.Runner, next) {
 				conflict = true
 				return
 			}
-			if edit != nil {
-				if restoreErr = edit.restore(); restoreErr != nil {
-					return
-				}
-				restored = true
+			if prev == nil {
+				s.Runner = nil
+				return
 			}
-			s.Runner = cloneRunnerInstalled(prev)
+			cur := cloneRunnerInstalled(s.Runner)
+			setRunnerAllow(cur, prev)
+			s.Runner = cur
 		}); err != nil {
-			if restored {
-				// The state kept the change, so the service file keeps it too.
-				_ = writeServiceFile(edit.path, edit.after)
-			}
-			return err
+			return fmt.Errorf("it stays in the runner's saved settings, so a running runner will allow it: %w", err)
 		}
 		if conflict {
-			return errors.New("the runner's saved settings changed again meanwhile")
+			return errors.New("the runner's saved settings changed again meanwhile and were left as they are")
 		}
-		return restoreErr
-	}
-	if edit != nil {
-		if err := edit.reload(); err != nil {
-			if uerr := undoSaved(); uerr != nil {
-				return allowSaved{}, fmt.Errorf("%w\nThe change is saved all the same and a running runner will pick it up, because taking it back failed: %v", err, uerr)
-			}
-			return allowSaved{}, err
-		}
-	}
-	res.undo = func() error {
-		if err := undoSaved(); err != nil {
-			return err
-		}
-		if edit != nil {
-			return edit.reload()
+		if err := edit.takeBack(nil, true); err != nil {
+			return fmt.Errorf("the saved settings are back as they were, but the runner service configuration is not (wp runner install writes it again): %w", err)
 		}
 		return nil
 	}
-	return res, nil
+	return res, false, nil
 }
 
 // replaceExecStartAllow replaces only --allow flags in a systemd ExecStart line,
@@ -433,6 +444,20 @@ func replaceExecStartAllow(execStart string, allow []string) string {
 		quoted[i] = systemdQuote(w)
 	}
 	return strings.Join(quoted, " ")
+}
+
+// replaceUnitAllow replaces only the --allow flags of a systemd unit's
+// ExecStart= line, leaving every other line as it is. ok is false when the
+// unit has no such line.
+func replaceUnitAllow(unit string, allow []string) (string, bool) {
+	lines := strings.Split(unit, "\n")
+	for i, line := range lines {
+		if rest, ok := strings.CutPrefix(line, "ExecStart="); ok {
+			lines[i] = "ExecStart=" + replaceExecStartAllow(rest, allow)
+			return strings.Join(lines, "\n"), true
+		}
+	}
+	return "", false
 }
 
 // replacePlistAllow replaces only --allow entries inside ProgramArguments'
@@ -537,10 +562,31 @@ func (e *serviceAllowEdit) restore() error {
 	return nil
 }
 
+// takeBack restores the service file after a later step of the change failed
+// with cause (nil when there is none to report), and has systemd read it
+// again when reload is set. It returns cause, saying so when the file
+// couldn't be put back. A nil edit wrote nothing and has nothing to restore.
+func (e *serviceAllowEdit) takeBack(cause error, reload bool) error {
+	if e == nil {
+		return cause
+	}
+	err := e.restore()
+	if err == nil && reload {
+		err = e.reload()
+	}
+	switch {
+	case err == nil:
+		return cause
+	case cause == nil:
+		return err
+	}
+	return fmt.Errorf("%w (and restoring the runner service configuration failed: %v)", cause, err)
+}
+
 // reload has systemd read the unit file again (launchd reads its plist when
 // the service loads, so there is nothing to tell it).
 func (e *serviceAllowEdit) reload() error {
-	if !e.systemd {
+	if e == nil || !e.systemd {
 		return nil
 	}
 	if _, err := lookPath("systemctl"); err != nil {
@@ -566,36 +612,20 @@ func rewriteInstalledServiceAllow(saved *runnerInstalled) (updated bool, edit *s
 	if saved == nil {
 		return false, nil, nil
 	}
+	// Each step is called by name, never through a function value: gosec's
+	// taint analysis takes a call through one to reach every function of
+	// that type, and reports the file's content as a path all over cmd/wp.
 	var path string
-	var rewrite func(raw string) (string, error)
 	switch runtime.GOOS {
 	case "linux":
-		if path, err = unitPath(); err != nil {
-			return false, nil, err
-		}
-		rewrite = func(raw string) (string, error) {
-			lines := strings.Split(raw, "\n")
-			for i, line := range lines {
-				if rest, ok := strings.CutPrefix(line, "ExecStart="); ok {
-					lines[i] = "ExecStart=" + replaceExecStartAllow(rest, saved.Allow)
-					return strings.Join(lines, "\n"), nil
-				}
-			}
-			return "", fmt.Errorf("no ExecStart= line in %s", path)
-		}
+		path, err = unitPath()
 	case "darwin":
-		if path, err = plistPath(); err != nil {
-			return false, nil, err
-		}
-		rewrite = func(raw string) (string, error) {
-			next, ok := replacePlistAllow(raw, saved.Allow)
-			if !ok {
-				return "", fmt.Errorf("no ProgramArguments array in %s", path)
-			}
-			return next, nil
-		}
+		path, err = plistPath()
 	default:
 		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
 	}
 	raw, err := os.ReadFile(path) // #nosec G304 -- our own unit or plist file
 	if errors.Is(err, os.ErrNotExist) {
@@ -604,9 +634,17 @@ func rewriteInstalledServiceAllow(saved *runnerInstalled) (updated bool, edit *s
 	if err != nil {
 		return false, nil, fmt.Errorf("reading %s: %w", path, err)
 	}
-	next, err := rewrite(string(raw))
-	if err != nil {
-		return false, nil, err
+	var next string
+	if runtime.GOOS == "linux" {
+		var ok bool
+		if next, ok = replaceUnitAllow(string(raw), saved.Allow); !ok {
+			return false, nil, fmt.Errorf("no ExecStart= line in %s", path)
+		}
+	} else {
+		var ok bool
+		if next, ok = replacePlistAllow(string(raw), saved.Allow); !ok {
+			return false, nil, fmt.Errorf("no ProgramArguments array in %s", path)
+		}
 	}
 	if next == string(raw) {
 		return true, nil, nil
@@ -772,7 +810,7 @@ func (p *runnerProc) runAllowOps(ctx context.Context, ops []core.RunnerAllowOp) 
 			res.Error = fmt.Sprintf("re-registering runner failed: %v", err)
 			if saved.undo != nil {
 				if uerr := saved.undo(); uerr != nil {
-					res.Error += fmt.Sprintf("; the directory stays in this runner's saved settings and it will allow it once it can register, because taking it back failed: %v", uerr)
+					res.Error += fmt.Sprintf("; taking the saved change back failed too: %v", uerr)
 				}
 			}
 			p.logf("Refused live allow %s: %s", op.Dir, res.Error)

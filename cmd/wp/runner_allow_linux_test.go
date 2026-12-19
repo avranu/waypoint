@@ -235,3 +235,57 @@ func TestRunnerAllowFailureLeavesNothingSaved(t *testing.T) {
 	}
 	unchanged("second allow with failing daemon-reload", want)
 }
+
+// WP-904: a change saved by another wp between reading the settings and
+// writing them is kept: the save starts again from it rather than writing a
+// list that leaves it out.
+func TestRunnerAllowKeepsAConcurrentChange(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("WAYPOINT_SESSION", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("CLAUDECODE", "")
+	dirA, dirB, dirC := t.TempDir(), t.TempDir(), t.TempDir()
+
+	uPath, err := unitPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(uPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uPath, []byte("[Service]\nExecStart=/usr/local/bin/wp runner --name runner1 --allow "+dirA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	c := &cli{dir: cfgDir, out: &out, err: &out, cfg: Config{Server: "https://wp.example"}}
+	oldRun, oldLook := sysRun, lookPath
+	t.Cleanup(func() { sysRun, lookPath = oldRun, oldLook })
+	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+	reloads := 0
+	sysRun = func(name string, args ...string) (string, error) {
+		if reloads++; reloads == 1 {
+			// Another wp allows dirC while this one is between its read and its write.
+			if err := c.updateState(func(s *State) {
+				s.Runner = &runnerInstalled{Name: "runner1", Allow: []string{dirA, dirC}, AllowManaged: true}
+			}); err != nil {
+				t.Error(err)
+			}
+		}
+		return "", nil
+	}
+	if err := cmdRunnerAllow(c, []string{dirB}); err != nil {
+		t.Fatalf("cmdRunnerAllow: %v", err)
+	}
+	st := readRunnerState(c)
+	if st == nil || !slices.Equal(st.Allow, []string{dirA, dirC, dirB}) {
+		t.Fatalf("state should keep the concurrent change and add to it: %+v", st)
+	}
+	raw, _ := os.ReadFile(uPath)
+	for _, d := range []string{dirA, dirB, dirC} {
+		if !strings.Contains(string(raw), "--allow "+d) {
+			t.Fatalf("unit should list %s:\n%s", d, raw)
+		}
+	}
+}
