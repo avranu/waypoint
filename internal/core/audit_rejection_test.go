@@ -285,19 +285,27 @@ func TestHelperPanelFindingCountsAsHaikus(t *testing.T) {
 	}
 }
 
-// Nothing is known of a finder outside the ordered families, so it counts as
-// the strongest family (WP-1825, WP-2228).
-func TestOtherFamilyFindingTakesTheStrongestFamily(t *testing.T) {
+// A recorded non-free unranked finder without a recorded capability bar
+// requires a Tier 3+ flagship model (opus, gemini-4-neon, gpt-5+, etc.) to
+// reject unilaterally (or cross-family verification when a review verifier is
+// configured); Tier 2 models cannot unilaterally reject it (WP-2564).
+func TestUnrankedNonFreeFinderRequiresFlagshipUnilaterally(t *testing.T) {
 	re := newRejectionEnv(t, "opencode/muse-spark-1.3")
-	err := re.reject(re.session("claude-opus-5-5", "max"), 1, "a.go:1")
-	if err == nil || !strings.Contains(err.Error(), "only fable or mythos may reject") {
-		t.Fatalf("opus against unranked finding: %v", err)
+	err := re.reject(re.session("claude-sonnet-5-5", "max"), 1, "a.go:1")
+	if err == nil || !strings.Contains(err.Error(), "requires a flagship model") || strings.Contains(err.Error(), "only fable or mythos") {
+		t.Fatalf("sonnet against unranked non-free finding: %v", err)
 	}
-	if err := re.reject(re.session("claude-fable-5-2", ""), 1, "a.go:1"); err != nil {
-		t.Fatal(err)
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1"); err != nil {
+		t.Fatalf("opus against unranked non-free finding: %v", err)
 	}
 	if f := re.finding(1); !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
 		t.Errorf("strength = %q", f.DecidedStrength)
+	}
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 2, "b.go:2"); err != nil {
+		t.Fatalf("gemini-4-neon against unranked non-free finding: %v", err)
+	}
+	if err := re.reject(re.session("gpt-5.2-codex", ""), 3, "c.go:3"); err != nil {
+		t.Fatalf("gpt-5.2-codex against unranked non-free finding: %v", err)
 	}
 }
 

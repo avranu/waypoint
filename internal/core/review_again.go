@@ -20,6 +20,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -2938,20 +2939,76 @@ const (
 	holdMarks = "marks"
 )
 
-// checkChain is the check's default model: Claude Code's Haiku on the person's
-// runner, read-only, as the round's Claude reviewer runs (roundStakes.reviewer).
+// checkChain is the local Claude fallback model for AuditCheck when OpenLLMs
+// is not configured or unavailable: Claude Code's Haiku on the person's runner.
 var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
 
-// checkChainFor returns the mark-check model chain for owner: single-slot
-// claude/haiku when Claude is healthy and owner has a Claude audit runner
-// (preserving unreadable-answer retries), or available Antigravity fallbacks
-// (preferring non-spent pools) when Claude is spent or owner has only
-// Antigravity audit runners (WP-2514).
-func (s *Service) checkChainFor(ctx context.Context, owner int64) ([]AgentModel, error) {
-	now := s.now()
-	runners, err := s.ownerRunners(ctx, owner)
+// checkGatewayQueueMax caps how long an AuditCheck waits in OpenLLMs's queue
+// when a fallback slot follows, so a busy queue falls back well before
+// checkPatience (30m) expires (WP-2538).
+const checkGatewayQueueMax = 5 * time.Minute
+
+// checkAuditChain builds the model chain for an AuditCheck (WP-2514, WP-2538):
+//  1. OpenLLMs gateway/audit (with reviewFloorBar capability floor) when the
+//     LLM gateway supports tasks and owner has an online gateway-audit runner.
+//  2. opencode + openllms/review-verify (with reviewFloorBar capability floor)
+//     when an online runner of owner has opencode and OpenLLMs configured.
+//  3. Local fallback when OpenLLMs is unavailable or as fallback behind
+//     OpenLLMs:
+//     - When OpenLLMs routes are present: include claude/haiku iff
+//     claudeQuotaHoldFor would not hold an automated Claude audit job from
+//     runner claims (single source of truth with claimRunnerJob and
+//     advanceAuditNow: claimable haiku stays behind OpenLLMs, while held
+//     haiku is omitted so it cannot stall AuditCheck for checkPatience).
+//     - When no OpenLLMs route is available: use claude/haiku when Claude is
+//     healthy and owner has a Claude audit runner, or available Antigravity
+//     fallbacks (preferring non-spent pools) when Claude is spent or owner
+//     has only Antigravity audit runners.
+func (s *Service) checkAuditChain(ctx context.Context, owner, projectID int64) []AgentModel {
+	chain, err := s.checkAuditChainErr(ctx, owner, projectID)
 	if err != nil {
-		return nil, err
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read runners for check audit chain", "owner", owner, "project", projectID, "err", err)
+		}
+		return checkChain
+	}
+	return chain
+}
+
+func (s *Service) checkAuditChainErr(ctx context.Context, owner, projectID int64) ([]AgentModel, error) {
+	now := s.now()
+	var chain []AgentModel
+	var runners []*Runner
+	if owner != 0 {
+		rs, err := s.ownerRunners(ctx, owner)
+		if err != nil {
+			return checkChain, err
+		}
+		runners = rs
+	}
+	hasGatewayRunner := owner == 0 || slices.ContainsFunc(runners, func(r *Runner) bool {
+		return r.Online && slices.Contains(r.Features, FeatureGatewayAudit)
+	})
+	if _, _, why := s.gatewayTasksLLM(ctx); why == "" && hasGatewayRunner {
+		chain = append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	}
+	if slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
+		chain = append(chain, AgentModel{CLI: "opencode", Model: opencode.OpenLLMsVerify})
+	}
+	if owner == 0 {
+		chain = append(chain, checkChain...)
+		return chain, nil
+	}
+	if len(chain) > 0 {
+		if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, owner, projectID); err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read Claude quota hold for check audit chain", "owner", owner, "project", projectID, "err", err)
+			}
+			chain = append(chain, checkChain...)
+		} else if hold == nil {
+			chain = append(chain, checkChain...)
+		}
+		return chain, nil
 	}
 	hasCLI := func(cli string) bool {
 		return slices.ContainsFunc(runners, func(r *Runner) bool {
@@ -2975,6 +3032,12 @@ func (s *Service) checkChainFor(ctx context.Context, owner int64) ([]AgentModel,
 		return all, nil
 	}
 	return checkChain, nil
+}
+
+// checkChainFor is the local-only mark-check chain helper retained for tests
+// exercising checkAuditChain with projectID=0 (WP-2514).
+func (s *Service) checkChainFor(ctx context.Context, owner int64) ([]AgentModel, error) {
+	return s.checkAuditChainErr(ctx, owner, 0)
 }
 
 // shortCheckSHA normalizes sha to a 7..12-char lowercase hex prefix for
@@ -3366,14 +3429,22 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 	if g != nil && g.x != nil {
 		model = g.x.Model
 	}
-	chain, err := s.checkChainFor(ctx, owner)
+	var projectID int64
+	if g != nil {
+		projectID = g.pid
+	}
+	chain, err := s.checkAuditChainErr(ctx, owner, projectID)
 	if err != nil {
 		return nil, "", due, err
 	}
 	off := false
+	var weakest string
+	if chainHasOpenLLMsBar(chain) {
+		weakest = reviewFloorBar
+	}
 	a, err = s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
 		Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
-		requestKey: requestKey, purpose: AuditCheck, chain: chain, owner: owner, authorModel: model, claims: claims})
+		requestKey: requestKey, purpose: AuditCheck, chain: chain, weakest: weakest, noOpenLLMsFeedback: true, owner: owner, authorModel: model, claims: claims})
 	if err != nil {
 		return nil, "", due, err
 	}

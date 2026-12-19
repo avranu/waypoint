@@ -451,7 +451,7 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			retryNote = ""
 		}
 		if p.ID == gwID {
-			if w := s.askParked(p.ID, names, priorityOf(ctx)); w != nil && (!isReask(ctx) || priorityOf(ctx) == prioritySurplus) {
+			if w := s.askParkedTask(p.ID, names, priorityOf(ctx), aiTaskOf(ctx)); w != nil && (!isReask(ctx) || priorityOf(ctx) == prioritySurplus) {
 				if !retrying {
 					attempts = append(attempts, unresolved...)
 				}

@@ -14,6 +14,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -203,6 +204,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = true
 		}
+		openllmsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
 		if kind == JobAudit {
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = slices.Contains(reviewCLIs, in.CLI)
@@ -231,6 +233,24 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					in.GatewayTargetFamily = fam
 				}
 				in.GatewayQueueMax = max(in.GatewayQueueMax, 0)
+			} else if openllmsOpencode {
+				var err error
+				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
+					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				}
+				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
+					return n, "", nil, invalid("gateway priority must be normal or surplus")
+				}
+				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
+					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
+				}
+				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", "", false, 0
+				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
+					addJobFeature(&n.feature, FeatureOpenLLMs)
+				}
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
 				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", false, 0
@@ -270,12 +290,32 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				in.ResumeSession, in.WarmTTLSecs = "", 0
 			}
 		} else {
-			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude, in.GatewayExclude, in.GatewayWeakest = "", 0, nil, nil, nil, ""
+			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
 			in.DiffOver, in.OverPrompt = "", ""
-			in.GatewayPriority, in.GatewayPaid, in.GatewayArm, in.GatewayQueueMax = "", "", "", 0
+			in.GatewayArm, in.GatewayQueueMax = "", 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
 			in.WarmKey, in.ResumeSession, in.WarmTTLSecs = "", "", 0
+			if openllmsOpencode {
+				var err error
+				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
+					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				}
+				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
+					return n, "", nil, invalid("gateway priority must be normal or surplus")
+				}
+				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
+					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
+				}
+				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
+					addJobFeature(&n.feature, FeatureOpenLLMs)
+				}
+			} else {
+				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid = nil, "", "", ""
+			}
 		}
 		// The escalation is Waypoint's to write too (EnqueueRunnerJob and
 		// escalateClaim do).
@@ -292,6 +332,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			in.ReadOnly, in.Permission = true, AgentRead
 		} else if in.Permission == "" {
 			in.Permission = AgentEdit
+		}
+		if in.NoTools && !in.ReadOnly {
+			return n, "", nil, invalid("a no-tools job must be read-only")
 		}
 		if in.ReadOnly && (in.Push || in.Branch != "") {
 			return n, "", nil, invalid("a read-only job can't push or make a branch")
@@ -312,7 +355,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		}
 		n.cli, v = in.CLI, in
 		if in.Unreported {
-			n.feature = FeatureUnreported
+			addJobFeature(&n.feature, FeatureUnreported)
 		}
 		if patch {
 			n.cli = ""
@@ -761,7 +804,11 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 }
 
 func (s *Service) ownerRunners(ctx context.Context, owner int64) ([]*Runner, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id WHERE r.owner_id = ? ORDER BY r.id`, owner)
+	return s.ownerRunnersQ(ctx, s.db.R, owner)
+}
+
+func (s *Service) ownerRunnersQ(ctx context.Context, q queryer, owner int64) ([]*Runner, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id WHERE r.owner_id = ? ORDER BY r.id`, owner)
 	if err != nil {
 		return nil, err
 	}
