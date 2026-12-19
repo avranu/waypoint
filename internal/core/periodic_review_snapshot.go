@@ -56,7 +56,7 @@ func (s *Service) HealthSnapshot(ctx context.Context, actor *Actor, projectRef s
 	}, nil
 }
 
-func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, projectKey string, windowDays int, includeServerWide bool) periodicreview.Snapshot {
+func (s *Service) buildHealthSnapshot(ctx context.Context, projectID int64, projectKey string, windowDays int, includeServerWide bool) periodicreview.Snapshot {
 	now := s.now()
 	nowMS := now.UnixMilli()
 	if windowDays <= 0 {
@@ -81,33 +81,65 @@ func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, pr
 		}
 	}
 
-	s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, &snap.CI, recordErr)
-	s.collectProblemsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Problems, &snap.Usage, recordErr)
-	s.collectDuplicatesSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Duplicates, recordErr)
-	s.collectStrandedSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Stranded, recordErr)
-	s.collectForgeSyncSnapshot(ctx, projectID, nowMS, includeServerWide, &snap.ForgeSync, recordErr)
-	s.collectReviewsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Reviews, recordErr)
+	// Each collector runs under its own deadline, derived from the snapshot's.
+	// A statement that hits it fails through recordErr; the rest still run, and
+	// the snapshot returns what it has once its own deadline passes.
+	collect := func(name string, fn func(ctx context.Context)) {
+		cctx, cancel := context.WithTimeout(ctx, s.snapshots.perCollector())
+		defer cancel()
+		fn(cctx)
+		if err := cctx.Err(); err != nil {
+			recordErr("snapshot."+name, fmt.Errorf("collector stopped: %w", err))
+		}
+	}
+
+	collect("ci", func(ctx context.Context) {
+		s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, &snap.CI, recordErr)
+	})
+	collect("problems", func(ctx context.Context) {
+		s.collectProblemsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Problems, &snap.Usage, recordErr)
+	})
+	collect("duplicates", func(ctx context.Context) {
+		s.collectDuplicatesSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Duplicates, recordErr)
+	})
+	collect("stranded", func(ctx context.Context) {
+		s.collectStrandedSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Stranded, recordErr)
+	})
+	collect("forge_sync", func(ctx context.Context) {
+		s.collectForgeSyncSnapshot(ctx, projectID, nowMS, includeServerWide, &snap.ForgeSync, recordErr)
+	})
+	collect("reviews", func(ctx context.Context) {
+		s.collectReviewsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Reviews, recordErr)
+	})
 	if snap.ForgeSync.StaleWaypointRepos > snap.Reviews.ForgeSyncLagging {
 		snap.Reviews.ForgeSyncLagging = snap.ForgeSync.StaleWaypointRepos
 	}
-	s.collectRequestsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Requests, recordErr)
+	collect("requests", func(ctx context.Context) {
+		s.collectRequestsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Requests, recordErr)
+	})
 	if includeServerWide {
-		s.collectResourcesSnapshot(ctx, &snap.Resources)
+		collect("resources", func(ctx context.Context) { s.collectResourcesSnapshot(ctx, &snap.Resources) })
 	}
-	s.collectUsageSnapshot(ctx, projectID, nowMS, cutoffMS, windowDays, includeServerWide, &snap.Usage, recordErr)
-	s.collectBacklogSnapshot(ctx, projectID, nowMS, &snap.Backlog, recordErr)
+	collect("usage", func(ctx context.Context) {
+		s.collectUsageSnapshot(ctx, projectID, nowMS, cutoffMS, windowDays, includeServerWide, &snap.Usage, recordErr)
+	})
+	collect("backlog", func(ctx context.Context) {
+		s.collectBacklogSnapshot(ctx, projectID, nowMS, &snap.Backlog, recordErr)
+	})
 
-	cfg, _, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, projectID)
-	if cfgErr != nil {
-		recordErr("heartbeats", cfgErr)
-	} else {
+	collect("heartbeats", func(ctx context.Context) {
+		cfg, _, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, projectID)
+		if cfgErr != nil {
+			recordErr("heartbeats", cfgErr)
+			return
+		}
 		hbs, hbErr := s.collectPeriodicHeartbeats(ctx, projectID, cfg, now)
 		if hbErr != nil {
 			recordErr("heartbeats", hbErr)
 		} else {
 			snap.Heartbeats = hbs
 		}
-	}
+	})
 
 	periodicreview.DetectAnomalies(&snap)
 	return snap
@@ -625,19 +657,31 @@ func (s *Service) collectDuplicatesSnapshot(
 		}
 	}
 
-	// Issues linked to >1 open/draft pull_requests via external_links.
+	// Issues linked to >1 open/draft pull_requests via external_links. A link
+	// names its pull request by url or by repo and number; each is looked up by
+	// its own index (an OR in the join made SQLite scan pull_requests per link).
 	rows, err = s.db.R.QueryContext(ctx, `
-		SELECT p.key || '-' || i.number, COUNT(DISTINCT pr.id), group_concat(DISTINCT pr.number)
-		FROM external_links el
-		JOIN issues i ON i.id = el.issue_id
+		SELECT p.key || '-' || i.number, COUNT(*), group_concat(m.number)
+		FROM issues i
 		JOIN projects p ON p.id = i.project_id
-		JOIN pull_requests pr ON el.kind = 'pull'
-			AND (el.url = pr.url OR (lower(el.repo) = lower(pr.repo) AND el.number = pr.number))
-		WHERE i.project_id = ? AND pr.state IN ('open', 'draft')
+		JOIN (
+			SELECT el.issue_id AS issue_id, pr.id AS pr_id, pr.number AS number
+			FROM issues i2
+			JOIN external_links el ON el.issue_id = i2.id AND el.kind = 'pull'
+			JOIN pull_requests pr ON pr.url = el.url
+			WHERE i2.project_id = ? AND pr.state IN ('open', 'draft')
+			UNION
+			SELECT el.issue_id, pr.id, pr.number
+			FROM issues i2
+			JOIN external_links el ON el.issue_id = i2.id AND el.kind = 'pull'
+			JOIN pull_requests pr ON pr.repo = el.repo COLLATE NOCASE AND pr.number = el.number
+			WHERE i2.project_id = ? AND pr.state IN ('open', 'draft')
+		) m ON m.issue_id = i.id
+		WHERE i.project_id = ?
 		GROUP BY i.id
-		HAVING COUNT(DISTINCT pr.id) > 1
-		ORDER BY COUNT(DISTINCT pr.id) DESC, i.number ASC`,
-		projectID,
+		HAVING COUNT(*) > 1
+		ORDER BY COUNT(*) DESC, i.number ASC`,
+		projectID, projectID, projectID,
 	)
 	if err != nil {
 		recordErr("duplicates.prs", err)
@@ -1113,9 +1157,15 @@ func (s *Service) collectReviewsSnapshot(
 			AND NOT EXISTS (SELECT 1 FROM work_log wl WHERE wl.issue_id = i.id AND wl.kind = 'review')
 			AND NOT EXISTS (
 				SELECT 1 FROM external_links el
-				JOIN pull_requests p ON el.kind = 'pull' AND (el.url = p.url OR (lower(el.repo) = lower(p.repo) AND el.number = p.number))
+				JOIN pull_requests p ON p.url = el.url
 				JOIN code_audits ca ON ca.pr_id = p.id
-				WHERE el.issue_id = i.id
+				WHERE el.issue_id = i.id AND el.kind = 'pull'
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM external_links el
+				JOIN pull_requests p ON p.repo = el.repo COLLATE NOCASE AND p.number = el.number
+				JOIN code_audits ca ON ca.pr_id = p.id
+				WHERE el.issue_id = i.id AND el.kind = 'pull'
 			)`,
 		projectID, cutoffMS,
 	).Scan(&out.Adversarial.ActiveTasksNoReview)
