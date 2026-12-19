@@ -498,6 +498,14 @@ func (s *Service) candFlakeChecks(ctx context.Context, f *Forge, st *queueStack,
 			}
 		}
 		if cancelledCheck(c.Description) && !stepFailedLog(log) {
+			// Only its log tells a job that failed first from one that was
+			// only stopped. With none to read it is left out all the same (a
+			// flake filed on a job that was only stopped sends someone after
+			// a test that isn't flaky), but said: nothing proved it stopped.
+			if log == "" {
+				s.log.InfoContext(ctx, "a candidate's cancelled check has no log to read: left out of its flake, unverified",
+					"repo", st.Repo, "candidate", st.ID, "sha", short(st.CommitSHA), "check", c.Name)
+			}
 			return flakeCheck{}, false
 		}
 		if log != "" {

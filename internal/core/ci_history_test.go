@@ -969,6 +969,12 @@ func TestCIHistoryHealthRatesAudit5089(t *testing.T) {
 		if h.Now.MainLandings != 3 || h.Now.MainRepairs != 0 {
 			t.Errorf("landings/repairs = %d/%d, want 3/0", h.Now.MainLandings, h.Now.MainRepairs)
 		}
+		// Run 1 ran a job whose log is unread, so it is shown as unverified
+		// rather than dropped unseen (5096.1); run 2 never started, so it
+		// was only stopped.
+		if h.Now.MainRunsUnverified != 1 || h.Now.FirstAttemptUnverified != 1 {
+			t.Errorf("unverified main/first = %d/%d, want 1/1", h.Now.MainRunsUnverified, h.Now.FirstAttemptUnverified)
+		}
 	})
 
 	t.Run("cross-window rerun pass is not counted as a failed first attempt (5089.2)", func(t *testing.T) {
@@ -1058,4 +1064,157 @@ func TestCIHistoryHealthRatesAudit5089(t *testing.T) {
 				h.Now.MainRunsPassed, h.Now.MainRuns, h.Now.MainRepairs)
 		}
 	})
+}
+
+// Audit #5096.1: a cancelled run whose proof was never collected is neither
+// counted as a failure (5089.1) nor dropped unseen (5080.1): it is counted
+// as unverified, the read that collects the proof reaches as far back as
+// the history is reported, and once it has, the run counts as what it was.
+func TestCIHistoryHealthRatesAudit5096(t *testing.T) {
+	setup := func(t *testing.T) (*env, *apiFake, *Forge, time.Time, func(string, ...any)) {
+		t.Helper()
+		e := newEnv(t)
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		a, _, cl := newAPIFake(t, "forgejo")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.Forges = cl
+		if f, err = e.s.forgeByID(e.ctx, f.ID); err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		exec(`INSERT INTO server_settings(key, value) VALUES (?, 'main')`, ciDefaultBranchKey+strconv.FormatInt(f.ID, 10)+"|acme/app")
+		return e, a, f, now, exec
+	}
+	history := func(t *testing.T, e *env, days int) CIHistoryStats {
+		t.Helper()
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: days})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Now
+	}
+
+	t.Run("an unread fail-fast cancel is unverified, then a failure once its log is read, however old", func(t *testing.T) {
+		e, a, f, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		// Five days ago (past the doctor's two days): main run 1 failed fast,
+		// so the forge calls it and its job cancelled; nothing read its log,
+		// no check and no stack say more. The same commit then passed on a
+		// second run, and the next commit passed.
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at, stopped_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'Break main', '', 'cancelled', ?, ?, ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha1', 'Break main', '', 'success', ?, ?, ?),
+			(?, 'acme/app', 3, 'ci.yml', 'push', 'main', 'sha3', 'Fix main', '', 'success', ?, ?, ?)`,
+			f.ID, ts(120), ts(120), ts(119), f.ID, ts(118), ts(118), ts(117), f.ID, ts(100), ts(100), ts(99))
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+			VALUES (?, 'acme/app', 101, 1, 'ci.yml', 'backend', 'push', 'main', 'sha1', '', 'cancelled', ?, ?, NULL)`, f.ID, ts(120), ts(119))
+
+		st := history(t, e, 7)
+		if st.MainRuns != 2 || st.MainRunsPassed != 2 || st.MainRunsUnverified != 1 {
+			t.Errorf("unread: main = %d/%d, %d unverified, want 2/2 and 1", st.MainRunsPassed, st.MainRuns, st.MainRunsUnverified)
+		}
+		// The pass on sha1 came after a first attempt nothing vouches for: it
+		// is no first-attempt pass. Only sha3 is.
+		if st.FirstAttemptTotal != 1 || st.FirstAttemptPassed != 1 || st.FirstAttemptUnverified != 1 {
+			t.Errorf("unread: first-attempt = %d/%d, %d unverified, want 1/1 and 1", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+		}
+
+		// The history pass reads the job's log, five days old as it is.
+		a.reply["GET /repos/acme/app/actions/runs?run_number=1&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 9001, "index_in_repo": 1}}}
+		a.reply["GET /repos/acme/app/actions/runs/9001/jobs"] = []map[string]any{{"id": 77, "run_id": 9001, "name": "backend", "task_id": 101, "status": "cancelled"}}
+		a.reply["GET /repos/acme/app/actions/jobs/77/logs"] = "--- FAIL: TestThing\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n"
+		if err := e.s.readStepFailed(e.ctx, f, "acme/app"); err != nil {
+			t.Fatal(err)
+		}
+		st = history(t, e, 7)
+		if st.MainRuns != 3 || st.MainRunsPassed != 2 || st.MainRunsUnverified != 0 {
+			t.Errorf("read: main = %d/%d, %d unverified, want 2/3 and 0", st.MainRunsPassed, st.MainRuns, st.MainRunsUnverified)
+		}
+		if st.FirstAttemptTotal != 2 || st.FirstAttemptPassed != 1 || st.FirstAttemptUnverified != 0 {
+			t.Errorf("read: first-attempt = %d/%d, %d unverified, want 1/2 and 0", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+		}
+		// sha1 itself went green on its second run, so sha3 repaired nothing.
+		if st.MainRepairs != 0 {
+			t.Errorf("read: repairs = %d, want 0", st.MainRepairs)
+		}
+	})
+
+	t.Run("a cancel read as only stopped, or one that never started, is neither a failure nor unverified", func(t *testing.T) {
+		e, _, f, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at, stopped_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'Stopped by a person', '', 'cancelled', ?, ?, ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha2', 'Stopped while waiting', '', 'cancelled', ?, NULL, ?),
+			(?, 'acme/app', 3, 'ci.yml', 'push', 'main', 'sha3', 'One log read, one gone', '', 'cancelled', ?, ?, ?),
+			(?, 'acme/app', 4, 'ci.yml', 'push', 'main', 'sha1', 'Stopped by a person', '', 'success', ?, ?, ?)`,
+			f.ID, ts(100), ts(100), ts(99), f.ID, ts(90), ts(89), f.ID, ts(80), ts(80), ts(79), f.ID, ts(70), ts(70), ts(69))
+		exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed) VALUES
+			(?, 'acme/app', 101, 1, 'ci.yml', 'backend', 'push', 'main', 'sha1', '', 'cancelled', ?, ?, 0),
+			(?, 'acme/app', 102, 1, 'ci.yml', 'browser', 'push', 'main', 'sha1', '', 'cancelled', ?, ?, 0),
+			(?, 'acme/app', 103, 3, 'ci.yml', 'backend', 'push', 'main', 'sha3', '', 'cancelled', ?, ?, 0),
+			(?, 'acme/app', 104, 3, 'ci.yml', 'browser', 'push', 'main', 'sha3', '', 'cancelled', ?, ?, -1)`,
+			f.ID, ts(100), ts(99), f.ID, ts(100), ts(99), f.ID, ts(80), ts(79), f.ID, ts(80), ts(79))
+
+		st := history(t, e, 7)
+		// Run 4 passes sha1 after a run that was only stopped: a first attempt.
+		if st.MainRuns != 1 || st.MainRunsPassed != 1 || st.FirstAttemptTotal != 1 || st.FirstAttemptPassed != 1 {
+			t.Errorf("main = %d/%d first = %d/%d, want 1/1 and 1/1", st.MainRunsPassed, st.MainRuns, st.FirstAttemptPassed, st.FirstAttemptTotal)
+		}
+		// Run 3: one of its two cancelled jobs has no readable log, so
+		// nothing says it didn't fail first.
+		if st.MainRunsUnverified != 1 || st.FirstAttemptUnverified != 1 {
+			t.Errorf("unverified main/first = %d/%d, want 1/1 (run 3 alone)", st.MainRunsUnverified, st.FirstAttemptUnverified)
+		}
+	})
+
+	t.Run("a check read as failed-then-stopped proves the failure on a head first seen long before the window", func(t *testing.T) {
+		e, _, f, now, exec := setup(t)
+		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at, stopped_at)
+			VALUES (?, 'acme/app', 12, 'ci.yml', 'pull_request', 'refs/pull/12/merge', 'pr12', 'PR 12', '', 'cancelled', ?, ?, ?)`, f.ID, ts(4), ts(4), ts(3))
+		exec(`INSERT INTO ci_heads(id, forge_id, repo, sha, state, seen_at, settled_at, manual_reruns)
+			VALUES (50, ?, 'acme/app', 'pr12', 'failed', ?, ?, 0)`, f.ID, ts(20*24), ts(3))
+		exec(`INSERT INTO ci_checks(head_id, name, state, description, updated_at)
+			VALUES (50, 'ci / backend', 'failed', ?, ?)`, failedThenStopped, ts(3))
+
+		st := history(t, e, 7)
+		if st.FirstAttemptTotal != 1 || st.FirstAttemptPassed != 0 || st.FirstAttemptUnverified != 0 {
+			t.Errorf("first-attempt = %d/%d, %d unverified, want 0/1 and 0", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+		}
+	})
+}
+
+func TestCancelledRunFate(t *testing.T) {
+	for _, c := range []struct {
+		name                          string
+		js                            *ciRunJobs
+		started, failedProof, dropped bool
+		want                          int
+	}{
+		{"a job failed", &ciRunJobs{failed: true, cancelled: 2, onlyStopped: 1}, true, false, false, ciCancelFailed},
+		{"proof of its commit, no job kept", nil, true, true, false, ciCancelFailed},
+		{"a failure outranks the line dropping it", &ciRunJobs{failed: true}, true, false, true, ciCancelFailed},
+		{"the line dropped it", &ciRunJobs{cancelled: 1}, true, false, true, ciCancelStopped},
+		{"never started, no job kept", nil, false, false, false, ciCancelStopped},
+		{"no start kept but a job ran unread", &ciRunJobs{cancelled: 1}, false, false, false, ciCancelUnverified},
+		{"every cancelled job read as stopped", &ciRunJobs{cancelled: 2, onlyStopped: 2}, true, false, false, ciCancelStopped},
+		{"one cancelled job unread", &ciRunJobs{cancelled: 2, onlyStopped: 1}, true, false, false, ciCancelUnverified},
+		{"started, no job kept", nil, true, false, false, ciCancelUnverified},
+		{"started, jobs kept, none cancelled", &ciRunJobs{}, true, false, false, ciCancelUnverified},
+	} {
+		if got := cancelledRunFate(c.js, c.started, c.failedProof, c.dropped); got != c.want {
+			t.Errorf("%s: fate = %d, want %d", c.name, got, c.want)
+		}
+	}
 }

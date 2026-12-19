@@ -8,7 +8,10 @@ import (
 // A cancelled job that Waypoint's check recording never read (a main push,
 // say) counts as failed once its own log, read on the history pass, shows a
 // step failed; a plain cancel, a replaced attempt and a job still settling
-// don't, and each log is read once (WP-513).
+// don't, and each log is read once (WP-513). A job older than the doctor's
+// two days is read too, as far back as CI history is reported: one the
+// forge no longer has is kept as unreadable, one older than that is left
+// alone (audit 5096.1).
 func TestStepFailedVerdicts(t *testing.T) {
 	e := newEnv(t)
 	e.setClock(time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC))
@@ -37,6 +40,8 @@ func TestStepFailedVerdicts(t *testing.T) {
 	job(5, 791, "juno-browser", "ccc", "cancelled", -1)
 	job(6, 700, "juno-browser", "ddd", "cancelled", -3*24*60)
 	job(7, 786, "juno-e2e", "0005bf7", "success", -35)
+	job(8, 600, "juno-browser", "eee", "cancelled", -10*24*60)
+	job(9, 1, "juno-browser", "fff", "cancelled", -(ciHistoryMaxDays+1)*24*60)
 
 	a.reply["GET /repos/Robin/Juno/actions/runs?run_number=786&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 5786, "index_in_repo": 786}}}
 	a.reply["GET /repos/Robin/Juno/actions/runs/5786/jobs"] = []map[string]any{
@@ -52,6 +57,13 @@ func TestStepFailedVerdicts(t *testing.T) {
 	a.reply["GET /repos/Robin/Juno/actions/runs?run_number=790&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 5790, "index_in_repo": 790}}}
 	a.reply["GET /repos/Robin/Juno/actions/runs/5790/jobs"] = []map[string]any{{"id": 81, "run_id": 5790, "name": "juno-browser", "task_id": 40, "status": "success"}}
 
+	// Run 700, three days old, is gone from the forge; run 600, ten days
+	// old, is still there with its log.
+	a.reply["GET /repos/Robin/Juno/actions/runs?run_number=700&limit=1"] = map[string]any{"workflow_runs": []map[string]any{}}
+	a.reply["GET /repos/Robin/Juno/actions/runs?run_number=600&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 5600, "index_in_repo": 600}}}
+	a.reply["GET /repos/Robin/Juno/actions/runs/5600/jobs"] = []map[string]any{{"id": 91, "run_id": 5600, "name": "juno-browser", "task_id": 8, "status": "cancelled"}}
+	a.reply["GET /repos/Robin/Juno/actions/jobs/91/logs"] = "--- FAIL: TestOld\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n"
+
 	if err := e.s.readStepFailed(e.ctx, f, "Robin/Juno"); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +78,7 @@ func TestStepFailedVerdicts(t *testing.T) {
 		}
 		return *v
 	}
-	for task, want := range map[int64]any{1: 1, 2: 0, 3: 0, 4: -1, 5: nil, 6: nil, 7: nil} {
+	for task, want := range map[int64]any{1: 1, 2: 0, 3: 0, 4: -1, 5: nil, 6: -1, 7: nil, 8: 1, 9: nil} {
 		if got := verdict(task); got != want {
 			t.Errorf("task %d: step_failed = %v, want %v", task, got, want)
 		}

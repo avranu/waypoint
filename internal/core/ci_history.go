@@ -523,20 +523,29 @@ type CIHistoryStats struct {
 	// OpenMergeP50 is opened to merged, whole: what a pull request waited
 	// from its opening, `wp pr flow` splits it by stage (WP-1910).
 	OpenMergeP50 *int64 `json:"open_merge_p50"`
-	// First-attempt CI pass rate: completed full-tier runs (excluding
-	// unverified cancels; including proven fail-fast cancelled failures) that
-	// passed on their first attempt without any prior failure or rerun
-	// (full-tier ci_jobs failure/cancel, prior failed run on the same
-	// workflow+SHA, ci_heads.manual_reruns, or queue_stacks.reran) (WP-2520).
+	// First-attempt CI pass rate: full-tier runs with a verdict (passed,
+	// failed, or cancelled and known to have failed first: cancelledRunFate)
+	// that passed on their first attempt without any prior failure or rerun
+	// (full-tier ci_jobs failure/cancel, an earlier run of the same
+	// workflow+SHA that didn't pass, ci_heads.manual_reruns, or
+	// queue_stacks.reran) (WP-2520).
 	FirstAttemptTotal  int      `json:"first_attempt_total,omitempty"`
 	FirstAttemptPassed int      `json:"first_attempt_passed,omitempty"`
 	FirstAttemptRate   *float64 `json:"first_attempt_rate,omitempty"`
-	// Main-branch green rate: completed full-tier push runs on the default
-	// branch (excluding unverified cancels; including proven fail-fast
-	// cancelled failures) that passed (WP-2520).
+	// FirstAttemptUnverified are the first attempts that ended cancelled
+	// with nothing kept to say whether a step failed first (a fail-fast
+	// failure) or they were only stopped: the log isn't read yet, or the
+	// forge no longer has it. They are in neither side of the rate, and are
+	// counted here so the rate is never read as covering them.
+	FirstAttemptUnverified int `json:"first_attempt_unverified,omitempty"`
+	// Main-branch green rate: full-tier push runs on the default branch
+	// with a verdict (as above) that passed (WP-2520).
 	MainRuns       int      `json:"main_runs,omitempty"`
 	MainRunsPassed int      `json:"main_runs_passed,omitempty"`
 	MainGreenRate  *float64 `json:"main_green_rate,omitempty"`
+	// MainRunsUnverified are the default-branch push runs that ended
+	// cancelled with no verdict kept, as FirstAttemptUnverified.
+	MainRunsUnverified int `json:"main_runs_unverified,omitempty"`
 	// Revert / main-repair rate on the default branch: distinct revert
 	// commits/PRs and red-to-green repair merges over default-branch push
 	// landings (including pushes whose CI run was superseded/cancelled, since
@@ -622,6 +631,59 @@ func (a *ciStatsAcc) done() CIHistoryStats {
 		st.RevertRepairRate = &v
 	}
 	return st
+}
+
+// ciRunJobs is what a run's full-tier jobs (ci_jobs) say of it.
+type ciRunJobs struct {
+	// hadPriorFailure: a job of it failed or was cancelled, so a pass came
+	// from a re-run in place.
+	hadPriorFailure bool
+	// failed: a job failed, or was cancelled after a step of its own failed
+	// (step_failed = 1).
+	failed bool
+	// cancelled jobs, and those of them whose log, read, shows they were
+	// only stopped (step_failed = 0).
+	cancelled, onlyStopped int
+}
+
+// What a cancelled run was.
+const (
+	// ciCancelFailed: a job failed first and stopped the run (fail-fast).
+	ciCancelFailed = iota
+	// ciCancelStopped: nothing failed. A newer push, a person or the merge
+	// line stopped it.
+	ciCancelStopped
+	// ciCancelUnverified: nothing kept says which.
+	ciCancelUnverified
+)
+
+// cancelledRunFate says what a cancelled full-tier run was, from what is
+// kept of it. On Forgejo a run that fails fast ends cancelled like one that
+// was only stopped, and only a job's log tells the two apart
+// (0120_ci_job_stopped.sql), so neither is the default:
+//
+//   - failed, when a job of it failed or its log shows a step failed first
+//     (js.failed), or proof says so of its commit: a check Waypoint read as
+//     failed-then-stopped, or the merge line's candidate there failed;
+//   - stopped, when the merge line dropped its candidate at that commit, it
+//     never started (the forge gives it no start and no job of it is kept:
+//     nothing ran, so nothing failed), or every cancelled job's log was
+//     read and shows it was only stopped;
+//   - unverified otherwise: a log not read yet (readStepFailed reads the
+//     newest first, then back through the history kept), or one the forge
+//     no longer has. Counting those as failures would call every stopped
+//     run red, and dropping them silently would hide every fail-fast
+//     failure whose log is gone, so they are counted apart.
+func cancelledRunFate(js *ciRunJobs, started, failedProof, lineDropped bool) int {
+	switch {
+	case failedProof || (js != nil && js.failed):
+		return ciCancelFailed
+	case lineDropped || (!started && js == nil):
+		return ciCancelStopped
+	case js != nil && js.cancelled > 0 && js.onlyStopped == js.cancelled:
+		return ciCancelStopped
+	}
+	return ciCancelUnverified
 }
 
 // isRevertTitle reports whether a pull request or commit title describes a
@@ -841,12 +903,8 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		CIHistoryJobDiff
 		durs, before []float64
 	}
-	type runJobSummary struct {
-		hadPriorFailure bool
-		failed          bool
-	}
 	jobs := map[string]*jobAcc{}
-	runJobs := map[string]*runJobSummary{}
+	runJobs := map[string]*ciRunJobs{}
 	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, run_number, workflow, name, tier, status, started_at, ended_at, wait_s, step_failed
 		FROM ci_jobs WHERE started_at >= ? AND status != 'skipped'`, lookback.UnixMilli())
 	if err != nil {
@@ -869,7 +927,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			rjk := rk + "|" + strconv.FormatInt(runNum, 10)
 			js := runJobs[rjk]
 			if js == nil {
-				js = &runJobSummary{}
+				js = &ciRunJobs{}
 				runJobs[rjk] = js
 			}
 			// Any failed or cancelled non-skipped full-tier job on a run means
@@ -881,6 +939,12 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			}
 			if status == "failure" || (stepFailed.Valid && stepFailed.Int64 == 1) {
 				js.failed = true
+			}
+			if status == "cancelled" {
+				js.cancelled++
+				if stepFailed.Valid && stepFailed.Int64 == 0 {
+					js.onlyStopped++
+				}
 			}
 		}
 		start := msTime(started)
@@ -972,10 +1036,12 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		return nil, err
 	}
 
+	// Every head still kept, whenever it was first seen: a run of the window
+	// may be of a head followed long before it (a long-lived pull request).
 	selfStoppedSHA := map[string]bool{}
 	rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT h.forge_id, h.repo, h.sha
 		FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
-		WHERE c.description = ? AND h.seen_at >= ?`, failedThenStopped, headSince)
+		WHERE c.description = ?`, failedThenStopped)
 	if err != nil {
 		return nil, err
 	}
@@ -998,8 +1064,9 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 
 	candReruns := map[string]bool{}
 	failedStacks := map[string]bool{}
+	droppedStacks := map[string]bool{}
 	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, commit_sha, state, reran
-		FROM queue_stacks WHERE (reran > 0 OR state = ?) AND created_at >= ?`, stackFailed, headSince)
+		FROM queue_stacks WHERE (reran > 0 OR state IN (?, ?)) AND created_at >= ?`, stackFailed, stackCancelled, headSince)
 	if err != nil {
 		return nil, err
 	}
@@ -1017,8 +1084,11 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		if reran > 0 {
 			candReruns[sk] = true
 		}
-		if state == stackFailed {
+		switch state {
+		case stackFailed:
 			failedStacks[sk] = true
+		case stackCancelled:
+			droppedStacks[sk] = true
 		}
 	}
 	rows.Close()
@@ -1032,16 +1102,16 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	}
 	prevMain := map[string]mainPrev{}
 	priorFailedWFSHA := map[string]bool{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, workflow, event, ref, sha, title, status, created_at, stopped_at FROM ci_runs
+	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, workflow, event, ref, sha, title, status, created_at, started_at, stopped_at FROM ci_runs
 		WHERE created_at >= ? AND tier = '' AND status IN ('success', 'failure', 'cancelled') ORDER BY created_at, number`, lookback.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var fid, num, created int64
-		var stopped sql.NullInt64
+		var began, stopped sql.NullInt64
 		var repo, workflow, event, ref, sha, title, status string
-		if err := rows.Scan(&fid, &repo, &num, &workflow, &event, &ref, &sha, &title, &status, &created, &stopped); err != nil {
+		if err := rows.Scan(&fid, &repo, &num, &workflow, &event, &ref, &sha, &title, &status, &created, &began, &stopped); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1056,26 +1126,37 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		js := runJobs[rk+"|"+strconv.FormatInt(num, 10)]
 		mainPush := event == "push" && isDefault(rk, ref)
 
-		// On Forgejo, fail-fast workflows end with status='cancelled' after a
-		// job fails (WP-424, forge_rerun.go). Only treat a cancelled run as
-		// failed when recorded evidence proves failure (a failed full-tier job
-		// or step_failed=1 from readStepFailed, a failedThenStopped check, or a
-		// failed queue stack); unverified cancels (step_failed IS NULL/0/-1,
-		// e.g. superseded pushes or older/backfilled runs) stay excluded as
-		// cancelled (0120_ci_job_stopped.sql).
-		provenFailed := (js != nil && js.failed) || (sk != "" && (selfStoppedSHA[sk] || failedStacks[sk]))
-		effectiveFailed := status == "failure" || (status == "cancelled" && provenFailed)
+		// On Forgejo a workflow that fails fast ends cancelled, its failed
+		// job with it (WP-424), so a cancelled run is one of three things, and
+		// which is asked of what is kept, never assumed (cancelledRunFate).
+		// One with no verdict is in neither side of a rate: it is counted as
+		// unverified beside them.
+		effectiveFailed, unverified := status == "failure", false
+		if status == "cancelled" {
+			switch cancelledRunFate(js, began.Valid && began.Int64 > 0,
+				sk != "" && (selfStoppedSHA[sk] || failedStacks[sk]), sk != "" && droppedStacks[sk]) {
+			case ciCancelFailed:
+				effectiveFailed = true
+			case ciCancelUnverified:
+				unverified = true
+			}
+		}
 		counted := status == "success" || effectiveFailed
 
 		wfSHAKey := ""
 		if sha != "" {
 			wfSHAKey = rk + "|" + workflow + "|" + strings.ToLower(sha)
 		}
+		// The first attempt of a workflow at a commit is its first run that
+		// wasn't only stopped. Once that one didn't pass (it failed, a re-run
+		// made it pass, or nothing says how it ended), no later run of the
+		// two is a first attempt: a pass after an unverified cancel isn't
+		// credited as one, as it isn't after a failure.
 		hadPriorWFSHAFailure := wfSHAKey != "" && priorFailedWFSHA[wfSHAKey]
 		firstPass := status == "success" && !hadPriorWFSHAFailure &&
 			(js == nil || !js.hadPriorFailure) &&
 			(sk == "" || (manualReruns[sk] == 0 && !candReruns[sk]))
-		if counted && !firstPass && wfSHAKey != "" {
+		if ((counted && !firstPass) || unverified) && wfSHAKey != "" {
 			priorFailedWFSHA[wfSHAKey] = true
 		}
 
@@ -1098,11 +1179,16 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 				a.runs = append(a.runs, float64(stopped.Int64-created)/1000)
 			}
 		}
-		if counted && !hadPriorWFSHAFailure {
+		if !hadPriorWFSHAFailure {
 			for _, a := range buckets {
-				a.st.FirstAttemptTotal++
-				if firstPass {
-					a.st.FirstAttemptPassed++
+				switch {
+				case counted:
+					a.st.FirstAttemptTotal++
+					if firstPass {
+						a.st.FirstAttemptPassed++
+					}
+				case unverified:
+					a.st.FirstAttemptUnverified++
 				}
 			}
 		}
@@ -1113,11 +1199,14 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			}
 			revert := isRevertTitle(title)
 			for _, a := range buckets {
-				if counted {
+				switch {
+				case counted:
 					a.st.MainRuns++
 					if status == "success" {
 						a.st.MainRunsPassed++
 					}
+				case unverified:
+					a.st.MainRunsUnverified++
 				}
 				a.mainRunKeys[commitKey] = true
 				if revert {

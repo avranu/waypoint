@@ -71,6 +71,14 @@ func ciHistoryText(h *core.CIHistory, verbose bool) string {
 	row("opened to merged p50", dur(n.OpenMergeP50), dur(b.OpenMergeP50))
 	row("first-attempt pass", rate(n.FirstAttemptPassed, n.FirstAttemptTotal, n.FirstAttemptRate), rate(b.FirstAttemptPassed, b.FirstAttemptTotal, b.FirstAttemptRate))
 	row("main green rate", rate(n.MainRunsPassed, n.MainRuns, n.MainGreenRate), rate(b.MainRunsPassed, b.MainRuns, b.MainGreenRate))
+	// Cancelled runs nothing kept says failed or were only stopped: in
+	// neither rate above, so they are shown rather than left out unseen.
+	if n.FirstAttemptUnverified+n.MainRunsUnverified+b.FirstAttemptUnverified+b.MainRunsUnverified > 0 {
+		unverified := func(st core.CIHistoryStats) string {
+			return fmt.Sprintf("%d (%d main)", st.FirstAttemptUnverified, st.MainRunsUnverified)
+		}
+		row("cancelled, no verdict", unverified(n), unverified(b))
+	}
 	row("revert / main repair", rate(n.RevertRepair, n.MainLandings, n.RevertRepairRate), rate(b.RevertRepair, b.MainLandings, b.RevertRepairRate))
 
 	layout := "Jan 02"
