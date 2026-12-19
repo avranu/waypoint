@@ -824,3 +824,20 @@ func TestOpenPullRequestReshipModifiedBaseAndEmptyIssue(t *testing.T) {
 		t.Fatalf("re-ship stacking onto sibling with empty issue should succeed, got res=%+v err=%v", res, err)
 	}
 }
+
+// Audit #4963.1: a superseded statement inside a fenced block (including a
+// single-line fence) is code, not a claim, and must not be matched.
+func TestExtractSupersededRefSkipsFencedCode(t *testing.T) {
+	for _, body := range []string{
+		"```superseded by #123```",
+		"```\nsuperseded by #123\n```",
+		"~~~\nSuperseded by #123\n~~~",
+	} {
+		if ref, ok := extractSupersededRef(body); ok {
+			t.Errorf("extractSupersededRef(%q) = %+v, want no match", body, ref)
+		}
+	}
+	if ref, ok := extractSupersededRef("```\ncode\n```\nSuperseded by #123."); !ok || ref.number != 123 {
+		t.Errorf("text after a closed fence should match, got %+v %v", ref, ok)
+	}
+}
