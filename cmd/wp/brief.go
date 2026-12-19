@@ -479,7 +479,10 @@ func (l *compactBriefLoader) codeFiles(rem outputBudget) (string, bool) {
 	if cb == nil || len(cb.Files) == 0 {
 		return "", false
 	}
-	full := l.ix.RenderBrief(cb, 300)
+	// Render with room for every section: the omitted watch-outs, docs, and
+	// named symbols are stripped below and must not spend the budget the
+	// Tests line needs. The tool-limit budget is applied to the kept lines.
+	full := l.ix.RenderBrief(cb, 4*codeindex.CompactBriefBudget)
 	if full == "" {
 		return "", false
 	}
@@ -559,7 +562,8 @@ func (l *compactBriefLoader) nitpicks(rem outputBudget) (string, bool) {
 
 // prep renders task prep at L1 (top symbols/files/tests) or L2 (full compact
 // prep). Fetches /prep?shown=1 lazily at most once and never fetches when room
-// is below minPrepBytes/minPrepLines, so omitted prep is never marked shown.
+// is below minPrepBytes/minPrepLines. It fetches without marking the prep shown;
+// markPrepShown does that once the prep is in the output.
 func (l *compactBriefLoader) prep(rem outputBudget, topOnly bool) (text string, items []shownItem, trimmed bool) {
 	if l == nil {
 		return "", nil, false
@@ -569,7 +573,17 @@ func (l *compactBriefLoader) prep(rem outputBudget, topOnly bool) (text string, 
 	}
 	if !l.prepLoaded {
 		l.prepLoaded = true
-		l.prepView = l.c.fetchPrep(l.key, true)
+		// Fetch without recording it as shown: the cascade may still drop it.
+		// markPrepShown records it once it is known to be in the output.
+		if raw := l.c.fetchPrepAny(l.key, false); raw != nil {
+			if raw.Notes != nil {
+				l.prepView = raw
+			} else if raw.State == "ready" {
+				// Held out: the agent is given nothing, so what the cascade
+				// keeps cannot change whether it counts as shown.
+				l.c.fetchPrepAny(l.key, true)
+			}
+		}
 	}
 	if l.prepView == nil {
 		return "", nil, false
@@ -597,6 +611,14 @@ func (l *compactBriefLoader) prep(rem outputBudget, topOnly bool) (text string, 
 		out = fitted
 	}
 	return out, prepShownItems(l.key, l.prepView, out, true), trimmed
+}
+
+// markPrepShown tells the server the prep was given to the agent, once it is
+// known to be in the printed output.
+func (l *compactBriefLoader) markPrepShown() {
+	if l != nil && l.prepView != nil {
+		l.c.fetchPrepAny(l.key, true)
+	}
 }
 
 // takenHere says whether key is the task taken with wp next in this

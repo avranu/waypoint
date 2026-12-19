@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -679,5 +680,39 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 	peekOut := s.wp("next", "--peek", "-p", s.project.Key)
 	if strings.Contains(peekOut, "wp show  for") || strings.Contains(peekOut, "`wp graph `") {
 		t.Errorf("--peek emitted malformed empty-key hint:\n%s", peekOut)
+	}
+}
+
+// TestNextClippedChunksLeaveEssentialsRoom checks that a giant description
+// (and so a giant header) clipped to a tight budget still leaves the closing
+// instructions, and that the helper caps never spend the reserve.
+func TestNextClippedChunksLeaveEssentialsRoom(t *testing.T) {
+	// reserveAxisCap: soft reserve kept when the chunk still gets its floor.
+	if got := reserveAxisCap(3000, 1000, 400, 256); got != 2000 {
+		t.Errorf("reserveAxisCap soft = %d, want 2000", got)
+	}
+	// Soft reserve would starve it: fall back to the hard reserve, floor-sized.
+	if got := reserveAxisCap(1200, 1100, 400, 256); got != 256 {
+		t.Errorf("reserveAxisCap floor = %d, want 256", got)
+	}
+	// Not even the hard reserve fits: no room, never a share of the reserve.
+	if got := reserveAxisCap(300, 900, 400, 256); got != -1 {
+		t.Errorf("reserveAxisCap none = %d, want -1", got)
+	}
+	if got := reserveAxisCap(0, 900, 400, 256); got != 0 {
+		t.Errorf("reserveAxisCap unlimited = %d, want 0", got)
+	}
+
+	// clipBodyHard must fit maxBytes even when the cut drops the suffix.
+	text := strings.Repeat("x", 500)
+	if got := clipBodyHard(text, 40, 0, "\n… truncated, see the full text in wp show WP-1234\n"); len(got) > 40 {
+		t.Errorf("clipBodyHard returned %d bytes for a 40 byte cap: %q", len(got), got)
+	}
+
+	// Objective judge text with a blank line stays inside the header block.
+	obj := &core.Objective{Key: "WP-1", State: core.ObjectiveActive, Round: 1, Summary: "s", Judge: "first para\n\nsecond para"}
+	txt := core.ObjectiveText(obj, true, time.Now())
+	if strings.Contains(txt, "\n\n") {
+		t.Errorf("judge text left a blank line in the objective block:\n%q", txt)
 	}
 }

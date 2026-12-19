@@ -339,14 +339,24 @@ func (p *runnerProc) prepTasks(ctx context.Context) {
 
 // fetchPrep loads a task's prep notes (returning nil when none exist or held out).
 func (c *cli) fetchPrep(key string, shown bool) *prepView {
+	p := c.fetchPrepAny(key, shown)
+	// Keep showing existing notes while a background refresh is pending or if a
+	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
+	if p == nil || p.Notes == nil {
+		return nil
+	}
+	return p
+}
+
+// fetchPrepAny is fetchPrep that also returns a prep with no notes (held out,
+// or not made yet). shown asks the server to record it as shown to an agent.
+func (c *cli) fetchPrepAny(key string, shown bool) *prepView {
 	path := "/api/v1/issues/" + esc(key) + "/prep"
 	if shown {
 		path += "?shown=1"
 	}
 	var p prepView
-	// Keep showing existing notes while a background refresh is pending or if a
-	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
-	if c.do("GET", path, nil, &p) != nil || p.Notes == nil {
+	if c.do("GET", path, nil, &p) != nil {
 		return nil
 	}
 	return &p

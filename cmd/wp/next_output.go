@@ -322,6 +322,35 @@ type ratedItem struct {
 	apply func(trial *nextDoc, rem outputBudget) (ok bool, omitHint string)
 }
 
+// minClipBytes/minClipLines are the smallest share a clipped head or
+// description is given when reserving room for essentials would leave it less.
+const (
+	minClipBytes = 256
+	minClipLines = 6
+)
+
+// reserveAxisCap caps one axis (bytes or lines) of a clippable chunk. It
+// leaves soft free when that still leaves floor; otherwise it leaves only hard
+// free, giving the chunk at most floor. 0 means unlimited; -1 means no room.
+func reserveAxisCap(room, soft, hard, floor int) int {
+	if room <= 0 {
+		return room
+	}
+	if v := room - soft; v >= floor {
+		return v
+	}
+	v := room - hard
+	if v <= 0 {
+		return -1
+	}
+	return min(floor, v)
+}
+
+// preTaskHeading is the shared heading of the pre-task notes block. Its room
+// is already charged to rem (by the critical notes, or by containerOverhead),
+// so fit checks on baseline notes alone must not count it again.
+const preTaskHeading = "Pre-task notes:\n"
+
 const (
 	omissionReserveBytes = 180
 	omissionReserveLines = 2
@@ -363,27 +392,44 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 	// blocking warnings, checkout core, goal, or closing instructions on an
 	// unusually tight budget. (Stage prompts can be arbitrarily large so they
 	// reserve at most a bounded share rather than starving the description.)
-	essentialReserveBytes, essentialReserveLines := 0, 0
+	// hard* is the room for items that must survive (goal, worktree cd,
+	// checkout core, blocking notes, closing); soft* adds the bounded share
+	// held for a stage prompt. Clippable chunks (head, description) are capped
+	// to leave the soft reserve free, and fall back to leaving only the hard
+	// reserve free on a very tight budget, so they never starve it.
+	hardResB, hardResL, softResB, softResL := 0, 0, 0, 0
 	addReserve := func(s string, extraBytes, extraLines int) {
 		if s == "" {
 			return
 		}
-		essentialReserveBytes += len(s) + extraBytes
-		essentialReserveLines += countTextLines(s) + extraLines
+		hardResB += len(s) + extraBytes
+		hardResL += countTextLines(s) + extraLines
 	}
+	descFloorB, descFloorL := 0, 0
 	for _, ch := range chunks {
 		switch ch.kind {
 		case chunkGoal:
 			addReserve(ch.raw, 0, 0)
 		case chunkStage:
-			essentialReserveBytes += min(len(ch.raw), 1200)
-			essentialReserveLines += min(countTextLines(ch.raw), 25)
+			softResB += min(len(ch.raw), 1200)
+			softResL += min(countTextLines(ch.raw), 25)
+		case chunkDesc:
+			descFloorB += min(len(ch.raw), minClipBytes)
+			descFloorL += min(countTextLines(ch.raw), minClipLines)
 		}
 	}
 	addReserve(ck.worktree, 1, 1)
 	addReserve(ck.reportCore, 1, 1)
 	addReserve(renderPreTaskNotes(ck.criticalNotes), 0, 0)
 	addReserve(closing, 2, 2)
+	softResB += hardResB
+	softResL += hardResL
+	// clipCaps returns the byte/line caps for a clippable chunk given the
+	// room left and an extra amount to keep free for later chunks.
+	clipCaps := func(rem outputBudget, extraB, extraL int) (int, int) {
+		return reserveAxisCap(rem.maxBytes, softResB+extraB, hardResB+extraB, minClipBytes),
+			reserveAxisCap(rem.maxLines, softResL+extraL, hardResL+extraL, minClipLines)
+	}
 
 	var items []ratedItem
 	add := func(slot string, level, imp int, apply func(trial *nextDoc, rem outputBudget) (bool, string)) {
@@ -398,13 +444,23 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		switch chunk.kind {
 		case chunkHead:
 			add(slot, 1, impTaskHead, func(d *nextDoc, rem outputBudget) (bool, string) {
-				if !rem.limited() || rem.fits(chunk.raw) {
+				if !rem.limited() {
 					d.bodyChunks[i] = chunk.raw
 					return true, ""
 				}
-				clipped := fitTextLines(chunk.raw, rem.maxBytes, rem.maxLines, "")
+				// Cap the header so a very long objective diagnosis cannot
+				// starve the description, worktree, notes, or closing.
+				capBytes, capLines := clipCaps(rem, descFloorB, descFloorL)
+				if capBytes < 0 || capLines < 0 || rem.maxBytes < 0 || rem.maxLines < 0 {
+					return false, omitHintKey("task header", "wp show", displayKey)
+				}
+				if (capBytes == 0 || len(chunk.raw) <= capBytes) && (capLines == 0 || countTextLines(chunk.raw) <= capLines) {
+					d.bodyChunks[i] = chunk.raw
+					return true, ""
+				}
+				clipped := fitTextLines(chunk.raw, capBytes, capLines, "")
 				if clipped == "" {
-					clipped = clipBodyHard(chunk.raw, rem.maxBytes, rem.maxLines, "")
+					clipped = clipBodyHard(chunk.raw, capBytes, capLines, "")
 				}
 				if clipped == "" {
 					return false, omitHintKey("task header", "wp show", displayKey)
@@ -429,24 +485,13 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				// Reserve room for fixed essential operational sections so a
 				// giant description clips cleanly instead of starving closing/worktree,
 				// while never passing negative/exhausted caps to fitTextLines.
-				avail := rem.sub(essentialReserveBytes, essentialReserveLines)
-				if avail.fits(chunk.raw) {
+				capBytes, capLines := clipCaps(rem, 0, 0)
+				if capBytes < 0 || capLines < 0 {
+					return false, omitHintKey("description", "wp show", displayKey)
+				}
+				if (capBytes == 0 || len(chunk.raw) <= capBytes) && (capLines == 0 || countTextLines(chunk.raw) <= capLines) {
 					d.bodyChunks[i] = chunk.raw
 					return true, ""
-				}
-				capBytes := avail.maxBytes
-				if rem.maxBytes > 0 {
-					if capBytes < 256 {
-						capBytes = min(rem.maxBytes, max(256, rem.maxBytes/2))
-					}
-					capBytes = min(capBytes, rem.maxBytes)
-				}
-				capLines := avail.maxLines
-				if rem.maxLines > 0 {
-					if capLines < 6 {
-						capLines = min(rem.maxLines, max(6, rem.maxLines/2))
-					}
-					capLines = min(capLines, rem.maxLines)
 				}
 				suf := "\n… (truncated to fit tool output; wp show " + displayKey + " has the full task)\n"
 				if displayKey == "" {
@@ -678,7 +723,7 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				}
 				trial := append(slices.Clone(kept), n)
 				d.baselineNotes = trial
-				if !rem.limited() || rem.fits(renderPreTaskNotes(trial)) {
+				if !rem.limited() || rem.fits(strings.TrimPrefix(renderPreTaskNotes(trial), preTaskHeading)) {
 					kept = trial
 				}
 			}
@@ -919,6 +964,7 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 	}
 	if len(prepShown) > 0 {
 		c.noteShown("prep", prepShown)
+		loader.markPrepShown()
 	}
 
 	// Build a concise deduplicated omission notice if anything was trimmed/dropped.
@@ -1089,9 +1135,11 @@ func clipBodyHard(s string, maxBytes, maxLines int, suffix string) string {
 		}
 	}
 	if maxBytes > 0 {
-		room := maxBytes - len(suffix)
+		// Keep a byte for the trailing newline ensureTrailingNL adds, so a
+		// cut that ends mid-line still fits maxBytes.
+		room := maxBytes - len(suffix) - 1
 		if room < 32 {
-			room = max(0, maxBytes)
+			room = max(0, maxBytes-1)
 			suffix = ""
 		}
 		if len(s) > room {
