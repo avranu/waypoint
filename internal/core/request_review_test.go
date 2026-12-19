@@ -43,6 +43,19 @@ func setupRequestReviewGateway(t *testing.T, r *reqEnv, handler func(w http.Resp
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		reqID := req.Header.Get("X-Request-ID")
+		// Background request safety screening (WP-2498) shares the test gateway
+		// when a request is filed; answer its decide and task_safety calls
+		// cleanly while forwarding request_review and other test calls (e.g.
+		// EstimateIssue) to handler.
+		if strings.HasPrefix(reqID, "wp-alignment") {
+			writeChatJSON(w, "test/safety-decide", map[string]any{"answers": []any{}})
+			return
+		}
+		if len(body.Messages) >= 2 && strings.HasPrefix(body.Messages[1].Content, "Review this human request") {
+			writeChatJSON(w, "test/safety", map[string]any{"flags": []string{}, "reason": ""})
+			return
+		}
 		handler(w, body)
 	}))
 	t.Cleanup(ts.Close)

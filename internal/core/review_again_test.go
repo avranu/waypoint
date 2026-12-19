@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // At the wp ship that ends a task's first review before its pull request,
@@ -361,8 +363,29 @@ func (a *apEnv) shipChecked(box *Runner, key string) (*OpenPRResult, error) {
 	return a.ship(key, ShipPR)
 }
 
-// endCheck runs a round's check of its marks, a Claude Code Haiku job
-// on the box, and ends it as endAudit does.
+// validCheckJob reports whether job is one of AuditCheck's valid models:
+// OpenLLMs gateway/audit (with reviewFloorBar), opencode/openllms/review-verify,
+// or local claude/haiku fallback (WP-2538).
+func validCheckJob(job AgentJob) bool {
+	if !job.ReadOnly {
+		return false
+	}
+	switch job.CLI {
+	case GatewayCLI:
+		return job.Model == gatewayAuditModel && job.GatewayWeakest == reviewFloorBar
+	case "opencode":
+		return job.Model == opencode.OpenLLMsVerify && job.GatewayWeakest == reviewFloorBar
+	case "claude":
+		return job.Model == "haiku"
+	default:
+		return false
+	}
+}
+
+// endCheck runs a round's check of its marks on the box and ends it as
+// endAudit does. When state is "failed", any fallback slot the chain advances
+// to for the same check audit is also failed so tests simulating total check
+// failure settle cleanly.
 func (a *apEnv) endCheck(box *Runner, state string, titles ...string) {
 	a.t.Helper()
 	a.s.Wait()
@@ -370,10 +393,30 @@ func (a *apEnv) endCheck(box *Runner, state string, titles ...string) {
 	if w.Job == nil || w.Job.Kind != JobAudit {
 		a.t.Fatalf("no check job: %+v", w.Job)
 	}
-	if job := agentJobOf(a.t, w.Job); job.CLI != "claude" || job.Model != "haiku" || !job.ReadOnly {
-		a.t.Fatalf("the check's job = %s/%s (read-only %v)", job.CLI, job.Model, job.ReadOnly)
+	if job := agentJobOf(a.t, w.Job); !validCheckJob(job) {
+		a.t.Fatalf("the check's job = %s/%s (read-only %v, weakest %q)", job.CLI, job.Model, job.ReadOnly, job.GatewayWeakest)
 	}
+	var auditID int64
+	_ = a.s.db.R.QueryRow(`SELECT coalesce(source_id, 0) FROM runner_jobs WHERE id = ?`, w.Job.ID).Scan(&auditID)
 	a.finishAudit(w.Job, state, titles...)
+	if state == "failed" {
+		for range 4 {
+			a.s.Wait()
+			next := a.poll(a.admin, box, RunnerPoll{})
+			if next.Job == nil {
+				break
+			}
+			var nextAuditID int64
+			_ = a.s.db.R.QueryRow(`SELECT coalesce(source_id, 0) FROM runner_jobs WHERE id = ?`, next.Job.ID).Scan(&nextAuditID)
+			if next.Job.Kind != JobAudit || nextAuditID != auditID {
+				a.t.Fatalf("unexpected follow-up job %+v (audit %d) while failing check audit %d", next.Job, nextAuditID, auditID)
+			}
+			if job := agentJobOf(a.t, next.Job); !validCheckJob(job) {
+				a.t.Fatalf("the check's fallback job = %s/%s (read-only %v, weakest %q)", job.CLI, job.Model, job.ReadOnly, job.GatewayWeakest)
+			}
+			a.finishAudit(next.Job, "failed")
+		}
+	}
 }
 
 // endCheckText ends the check's job done but answered in text, out of the
@@ -385,8 +428,8 @@ func (a *apEnv) endCheckText(box *Runner, text string) {
 	if w.Job == nil || w.Job.Kind != JobAudit {
 		a.t.Fatalf("no check job: %+v", w.Job)
 	}
-	if job := agentJobOf(a.t, w.Job); job.CLI != "claude" || job.Model != "haiku" {
-		a.t.Fatalf("the check's retry = %s/%s", job.CLI, job.Model)
+	if job := agentJobOf(a.t, w.Job); !validCheckJob(job) {
+		a.t.Fatalf("the check's retry = %s/%s (weakest %q)", job.CLI, job.Model, job.GatewayWeakest)
 	}
 	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{State: "done", Result: []byte(mustJSON(map[string]any{"answer": text}))}); err != nil {
 		a.t.Fatal(err)

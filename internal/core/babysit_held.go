@@ -13,6 +13,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -412,13 +413,17 @@ func (f heldMakerFamily) excludeGlobs() []string {
 // Antigravity Claude Sonnet fallback round is treated as Claude, not Gemini
 // (WP-2514, WP-ADR169).
 func heldMakerForRound(r BabysitRound) heldMakerFamily {
+	return heldMakerForRoundWithCLI(r, roundRanCLI(r))
+}
+
+func heldMakerForRoundWithCLI(r BabysitRound, ranCLI string) heldMakerFamily {
 	switch modelFamilyOf(cmp(r.Ran, r.Model)) {
 	case "claude":
 		return heldMakerClaude
 	case "gemini":
 		return heldMakerGemini
 	}
-	if roundRanCLI(r) == assessorCLI {
+	if ranCLI == assessorCLI {
 		return heldMakerGemini
 	}
 	return heldMakerClaude
@@ -443,7 +448,19 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return reject("no other model could check it: " + err.Error())
 	}
-	fam := heldMakerForRound(*r)
+	ranCLI := roundRanCLI(*r)
+	if r.Job != 0 {
+		ranCLI = s.roundJobCLI(ctx, *r)
+	}
+	if ranCLI == "opencode" || opencode.IsOpenLLMs(r.Model) || opencode.IsOpenLLMs(r.Ran) {
+		// OpenLLMs routes opencode/openllms/code dynamically across model
+		// families over multiple turns (while Ran only captures the last
+		// response header), so Waypoint cannot guarantee cross-family
+		// independence for auto-approving a protected-file edit
+		// (WP-ADR169, WP-2538).
+		return reject("held edits from an OpenLLMs-routed opencode round require a person to review because the authoring model family is routed dynamically")
+	}
+	fam := heldMakerForRoundWithCLI(*r, ranCLI)
 	maker, makerName, exclude := fam.matches, fam.name, fam.excludeGlobs()
 	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return maker(m.Model + " " + m.CLI) })
 	if len(chain) == 0 {

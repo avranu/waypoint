@@ -65,6 +65,17 @@ func (c *cli) call(method, path string, body any) ([]byte, error) {
 
 // callCtx is call that stops when ctx ends (the runner's long polls).
 func (c *cli) callCtx(ctx context.Context, method, path string, body any) ([]byte, error) {
+	return c.callCtxTimeout(ctx, 0, method, path, body)
+}
+
+// callTimeout is call with an explicit per-request HTTP timeout (for calls
+// such as cross-family audit rejection verification that may take longer than
+// the default 60s client timeout).
+func (c *cli) callTimeout(timeout time.Duration, method, path string, body any) ([]byte, error) {
+	return c.callCtxTimeout(context.Background(), timeout, method, path, body)
+}
+
+func (c *cli) callCtxTimeout(ctx context.Context, timeout time.Duration, method, path string, body any) ([]byte, error) {
 	var rd io.Reader
 	ct := ""
 	if body != nil {
@@ -74,7 +85,7 @@ func (c *cli) callCtx(ctx context.Context, method, path string, body any) ([]byt
 		}
 		rd, ct = bytes.NewReader(b), "application/json"
 	}
-	return c.send(ctx, method, path, ct, rd)
+	return c.sendTimeout(ctx, timeout, method, path, ct, rd)
 }
 
 // callRaw is call with a body sent as it is (a file), not as JSON.
