@@ -129,8 +129,16 @@ type OpenPRResult struct {
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
 	// HeadMoved is set to the new branch tip when expectedHeadSHA didn't match
-	// the forge right before CreatePR, so zero pull request was opened (WP-2546).
+	// the forge right before CreatePR, so no pull request was opened (WP-2546).
+	// Pull is then set only for one already open from the branch on the forge,
+	// which is recorded with Merge automatically declined.
 	HeadMoved string `json:"-"`
+	// HeadUnverified says the ship was pinned to a reviewed commit
+	// (expectedHeadSHA) and the forge didn't say the pull request is at it: it
+	// named another commit, or none. The recorded head_sha is not asked, since
+	// recordPR keeps an older one when the forge names none (audit 5093.1); the
+	// caller must not arm it.
+	HeadUnverified bool `json:"-"`
 }
 
 // OpenPullRequest opens a pull request from a branch already pushed to the
@@ -252,6 +260,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	tagged := ""
 	linked := false
+	// headAsked: the forge's own answer about the pull request's head was
+	// compared with expectedHeadSHA.
+	headAsked := false
 	if existing == 0 && in.Title == "" {
 		return nil, invalid("the pull request needs a title")
 	}
@@ -342,20 +353,28 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.taskUrgent(ctx, actor, task) {
 			in.Urgent, tagged = true, task
 		}
-		if in.expectedHeadSHA != "" {
-			if kr, ok := s.Forges.(ForgeKitReader); ok {
-				tip, tipErr := kr.BranchHead(fctx, f, pick.Repo, in.Head)
-				if tipErr != nil {
-					return nil, fmt.Errorf("read %s tip before opening pull request: %w", in.Head, tipErr)
+		tip, err := s.pinnedTip(fctx, f, pick.Repo, in)
+		if err != nil {
+			return nil, err
+		}
+		if tip != "" && !sameSHA(tip, in.expectedHeadSHA) {
+			// Nothing is opened for a commit the review didn't read. One the
+			// forge already has open from the branch (not recorded open here,
+			// so openFrom missed it) is at that commit: it is recorded with
+			// Merge automatically declined, as the race during CreatePR below
+			// is, so no later read of it arms it (reviews c10615, c10616).
+			moved := &OpenPRResult{HeadMoved: tip}
+			if open := s.openOnForge(fctx, f, pick.Repo, in.Head, base); open != nil {
+				id, err := s.recordOpened(ctx, actor, p.ID, f, pick.Repo, open, true, stackedOn, true)
+				if err != nil {
+					return nil, err
 				}
-				tip = strings.TrimSpace(tip)
-				if tip == "" {
-					return nil, fmt.Errorf("forge returned empty tip for %s before opening pull request", in.Head)
-				}
-				if !sameSHA(tip, in.expectedHeadSHA) {
-					return &OpenPRResult{HeadMoved: tip}, nil
+				moved.Existing, moved.HeadUnverified = true, true
+				if moved.Pull, err = s.GetPullRequest(ctx, actor, id); err != nil {
+					return nil, err
 				}
 			}
+			return moved, nil
 		}
 		managed := actor.AgentName() != "" && !in.Draft && !in.Ready && s.draftFirstRepo(fctx, f, pick.Repo, base)
 		if managed {
@@ -404,6 +423,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch); err != nil {
 				return nil, err
 			}
+			res.HeadUnverified, headAsked = headMismatch, true
 			if !res.Existing {
 				s.queuePRBody(ctx, existing, in.Issue, in.Body, in.BodyInputs)
 				if in.Issue != "" {
@@ -416,6 +436,22 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				}
 			}
 		}
+	}
+	if in.expectedHeadSHA != "" && !headAsked {
+		// The pull request was recorded before (open from the start, or found
+		// after CreatePR failed), so no forge answer about its head is in
+		// hand: its head is the branch's tip, which is asked, not the record
+		// (a push's webhook may not be in yet). A tip the forge can't say is
+		// an error, never a match (audit 5093.1).
+		f, err := s.forgeByID(ctx, pick.ForgeID)
+		if err != nil {
+			return nil, err
+		}
+		tip, err := s.pinnedTip(fctx, f, pick.Repo, in)
+		if err != nil {
+			return nil, err
+		}
+		res.HeadUnverified = tip != "" && !sameSHA(tip, in.expectedHeadSHA)
 	}
 	if in.stillMay != nil {
 		if why := in.stillMay(ctx); why != "" {
@@ -615,10 +651,34 @@ func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID
 			label, plural1(blocking, "critical or high finding"), pr.Repo, pr.Number), "/agents?tab=autopilot")
 }
 
+// pinnedTip is the tip of in.Head on the forge, for a ship pinned to the
+// commit its review read (expectedHeadSHA): "" when nothing is pinned or the
+// forge client can't read a tip. A tip the forge can't say is an error, never
+// a match, so nothing is opened or armed on it (WP-2546).
+func (s *Service) pinnedTip(ctx context.Context, f *Forge, repo string, in OpenPRInput) (string, error) {
+	if in.expectedHeadSHA == "" {
+		return "", nil
+	}
+	kr, ok := s.Forges.(ForgeKitReader)
+	if !ok {
+		return "", nil
+	}
+	tip, err := kr.BranchHead(ctx, f, repo, in.Head)
+	if err != nil {
+		return "", fmt.Errorf("read %s tip before opening pull request: %w", in.Head, err)
+	}
+	if tip = strings.TrimSpace(tip); tip == "" {
+		return "", fmt.Errorf("forge returned empty tip for %s before opening pull request", in.Head)
+	}
+	return tip, nil
+}
+
 // declineAutoArmAfter marks a pull request so Merge automatically will not arm
 // it, and disarms any existing arm except an explicit human arm placed at or
 // after afterMS (afterMS == 0 disarms every existing arm, including pre-existing
-// human arms on unreviewed releases, WP-1908 / Audit #2817.1).
+// human arms on unreviewed releases, WP-1908 / Audit #2817.1). An arm the
+// actor couldn't take off is taken off as Waypoint, whatever the refusal: the
+// caller's commits must not merge by themselves (audit 5093.2).
 func (s *Service) declineAutoArmAfter(ctx context.Context, actor *Actor, prID, afterMS int64) error {
 	cur, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
@@ -629,7 +689,7 @@ func (s *Service) declineAutoArmAfter(ctx context.Context, actor *Actor, prID, a
 	}
 	if cur.ArmedAt != nil {
 		derr := s.DisarmMerge(ctx, actor, prID)
-		if errors.Is(derr, ErrForbidden) {
+		if derr != nil {
 			derr = s.DisarmMerge(ctx, SystemActor(), prID)
 		}
 		return derr

@@ -40,7 +40,7 @@ func (f *headRaceForge) CreatePR(ctx context.Context, fg *Forge, repo string, in
 	}
 	if f.emptyCreateHead {
 		pr.HeadSHA = ""
-		f.shipForge.setPR(fg, repo, *pr, sampleDiff)
+		f.setPR(fg, repo, *pr, sampleDiff)
 	}
 	if f.onAfterCreate != nil {
 		f.onAfterCreate(pr)
@@ -530,4 +530,331 @@ func TestStopShipWithFallsBackToActiveProjectOwner(t *testing.T) {
 			t.Fatalf("sent %d notices to active project owner after project key rename, want 1", ownerNotices)
 		}
 	})
+}
+
+// heldReviewedRound ships branch at sha from a new task of the session and
+// returns the task and its held round, with a finished review of sha.
+func heldReviewedRound(t *testing.T, a *apEnv, branch, sha, title string) (*IssueDetail, int64) {
+	t.Helper()
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: title, Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Head = branch
+		in.HeadSHA = sha
+		in.Title = task.Title
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("initial ship = %+v, %v; want held", res, err)
+	}
+	roundID := a.heldRound()
+	seedDoneRoundAudit(t, a, roundID, branch, sha)
+	return task, roundID
+}
+
+// firstForge is the forge firstEnv made.
+func firstForge(t *testing.T, a *apEnv) *Forge {
+	t.Helper()
+	var id int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM forges ORDER BY id LIMIT 1`).Scan(&id); err != nil {
+		t.Fatalf("read forge id: %v", err)
+	}
+	f, err := a.s.forgeByID(a.ctx, id)
+	if err != nil {
+		t.Fatalf("read forge: %v", err)
+	}
+	return f
+}
+
+// prArmState is a pull request's arm as recorded, by its branch.
+func prArmState(t *testing.T, a *apEnv, branch string) (id int64, armed bool, declined int) {
+	t.Helper()
+	var armedAt sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT id, armed_at, arm_declined FROM pull_requests WHERE head_ref = ?`, branch).Scan(&id, &armedAt, &declined); err != nil {
+		t.Fatalf("read the pull request of %s: %v", branch, err)
+	}
+	return id, armedAt.Valid, declined
+}
+
+// roundRestartedAlone fails unless the round ended as restarted with no
+// successor pre-PR round after it (startOverAfterMove's opened != "" guard).
+func roundRestartedAlone(t *testing.T, a *apEnv, roundID int64) {
+	t.Helper()
+	var state, reason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundInterrupted || reason != roundRestarted {
+		t.Fatalf("round = (%s, %q), want (interrupted, %q)", state, reason, roundRestarted)
+	}
+	var newer int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND id > ?`, roundID).Scan(&newer); err != nil {
+		t.Fatal(err)
+	}
+	if newer != 0 {
+		t.Fatalf("%d successor pre-PR rounds with a pull request already open, want 0", newer)
+	}
+}
+
+// TestShipAdoptedPREmptyForgeHeadStaysUnarmed proves audit 5093.1: a pull
+// request the forge lists open with no head, whose record (closed before)
+// still carries the reviewed commit, is not armed. recordPR keeps the older
+// head_sha when the forge names none, so the record matching the pin says
+// nothing about where the pull request is.
+func TestShipAdoptedPREmptyForgeHeadStaysUnarmed(t *testing.T) {
+	const (
+		branch      = "wp-empty-adopt"
+		shaReviewed = "7777777777777777777777777777777777777777"
+	)
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Adopted with no head")
+
+	f := firstForge(t, a)
+	fp := ForgePR{Number: 55, Title: "Adopted with no head", URL: "https://git.example.com/acme/app/pulls/55", State: "closed",
+		Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaReviewed}
+	if _, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, false); err != nil {
+		t.Fatalf("record the closed pull request: %v", err)
+	}
+	fp.State, fp.HeadSHA = "open", ""
+	g.setPR(f, "acme/app", fp, sampleDiff)
+
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("CreatePR called %d times with one already open on the forge, want 0", len(created))
+	}
+	prID, armed, declined := prArmState(t, a, branch)
+	var head, state string
+	if err := a.s.db.R.QueryRow(`SELECT head_sha, state FROM pull_requests WHERE id = ?`, prID).Scan(&head, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "open" || !sameSHA(head, shaReviewed) {
+		t.Fatalf("recorded (%s, %q): the test needs the record open and still at the reviewed commit", state, head)
+	}
+	if armed || declined != 1 {
+		t.Fatalf("PR #%d armed=%v arm_declined=%d with no head from the forge, want unarmed with arm_declined=1", prID, armed, declined)
+	}
+	var arms int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'pr.arm' AND target_id = ?`, prID).Scan(&arms); err != nil {
+		t.Fatal(err)
+	}
+	if arms != 0 {
+		t.Fatalf("PR #%d was armed %d times with no head from the forge", prID, arms)
+	}
+	roundRestartedAlone(t, a, roundID)
+}
+
+// TestOpenPRPreCreateHeadMovedDeclinesPROpenOnForge proves reviews c10615 and
+// c10616: when the branch moved before CreatePR and the forge already has a
+// pull request open from it (not recorded here), nothing is created, and that
+// one is recorded with Merge automatically declined, so a later read of it
+// can't arm the commit the review didn't see.
+func TestOpenPRPreCreateHeadMovedDeclinesPROpenOnForge(t *testing.T) {
+	const (
+		branch      = "wp-precreate-open"
+		shaReviewed = "8888888888888888888888888888888888888888"
+		shaMoved    = "9999999999999999999999999999999999999999"
+	)
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
+		if b == branch && call >= 2 {
+			return shaMoved, nil
+		}
+		return shaReviewed, nil
+	}}
+	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Open on the forge, then moved")
+
+	f := firstForge(t, a)
+	g.setPR(f, "acme/app", ForgePR{Number: 56, Title: "Open on the forge, then moved", URL: "https://git.example.com/acme/app/pulls/56", State: "open",
+		Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app"}, sampleDiff)
+
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("CreatePR called %d times after the branch moved, want 0", len(created))
+	}
+	prID, armed, declined := prArmState(t, a, branch)
+	if armed || declined != 1 {
+		t.Fatalf("PR #%d armed=%v arm_declined=%d after its branch moved, want unarmed with arm_declined=1", prID, armed, declined)
+	}
+	if a.s.autoArm(a.ctx, prID) {
+		t.Fatalf("Merge automatically armed PR #%d at a commit the review didn't see", prID)
+	}
+	roundRestartedAlone(t, a, roundID)
+}
+
+// recordedOpenPR records a pull request open from branch at sha, on the forge
+// too, linked to task and armed: by the session's agent, or by a person when
+// byPerson.
+func recordedOpenPR(t *testing.T, a *apEnv, g *shipForge, task *IssueDetail, branch, sha string, byPerson bool) int64 {
+	t.Helper()
+	f := firstForge(t, a)
+	fp := ForgePR{Number: 57, Title: task.Title, URL: "https://git.example.com/acme/app/pulls/57", State: "open",
+		Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: sha, HeadRepo: "acme/app"}
+	g.setPR(f, "acme/app", fp, sampleDiff)
+	pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, false)
+	if err != nil {
+		t.Fatalf("record the open pull request: %v", err)
+	}
+	if _, err := a.s.AddLink(a.ctx, a.admin, task.Key, fp.URL, ""); err != nil {
+		t.Fatalf("link the pull request: %v", err)
+	}
+	// Armed after the recorded head arrived: only an arm that knew of the
+	// push the record hasn't seen could be kept, and nobody's did.
+	at := a.clockNow().UnixMilli() + 1000
+	if byPerson {
+		a.exec2(`UPDATE pull_requests SET armed_at = ?, armed_by = ?, armed_agent = '' WHERE id = ?`, at, a.admin.User.ID, pr.ID)
+	} else {
+		a.exec2(`UPDATE pull_requests SET armed_at = ?, armed_by = ?, armed_agent = 'claude' WHERE id = ?`, at, a.admin.User.ID, pr.ID)
+	}
+	return pr.ID
+}
+
+// TestShipRecordedPRMovedOnForgeIsDisarmed proves the recorded-pull-request
+// side of audit 5093.1: with one open and recorded at the reviewed commit, a
+// push whose webhook isn't in yet leaves the record matching the pin. The
+// branch's tip on the forge is what is asked, so the pull request is disarmed
+// instead of armed, whoever armed it before the push was known.
+func TestShipRecordedPRMovedOnForgeIsDisarmed(t *testing.T) {
+	const (
+		branch      = "wp-recorded-move"
+		shaReviewed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		shaMoved    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	for _, tc := range []struct {
+		name     string
+		byPerson bool
+	}{{"armed by the agent", false}, {"armed by a person", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+			g.tips = map[string]string{branch: shaReviewed}
+			g.heads[branch] = shaReviewed
+			a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
+				if b == branch && call >= 2 {
+					return shaMoved, nil
+				}
+				return shaReviewed, nil
+			}}
+			task, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Recorded, then moved")
+			prID := recordedOpenPR(t, a, g, task, branch, shaReviewed, tc.byPerson)
+
+			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+				t.Fatalf("shipReviewed: %v", err)
+			}
+			if _, armed, declined := prArmState(t, a, branch); armed || declined != 1 {
+				t.Fatalf("PR #%d armed=%v arm_declined=%d after its branch moved on the forge, want disarmed with arm_declined=1", prID, armed, declined)
+			}
+			roundRestartedAlone(t, a, roundID)
+		})
+	}
+}
+
+// TestShipDisarmFailureAfterHeadMoveIsTheShipsError proves audit 5093.2: when
+// the arm of a pull request whose head moved can't be taken off, the ship
+// fails and the round stays as it was, so it is tried again; it doesn't end
+// as restarted with the arm still on.
+func TestShipDisarmFailureAfterHeadMoveIsTheShipsError(t *testing.T) {
+	const (
+		branch      = "wp-disarm-fails"
+		shaReviewed = "cccccccccccccccccccccccccccccccccccccccc"
+		shaMoved    = "dddddddddddddddddddddddddddddddddddddddd"
+	)
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
+		if b == branch && call >= 2 {
+			return shaMoved, nil
+		}
+		return shaReviewed, nil
+	}}
+	task, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Disarm fails")
+	prID := recordedOpenPR(t, a, g, task, branch, shaReviewed, false)
+	var before string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	a.exec2(`CREATE TRIGGER nodisarm BEFORE UPDATE OF armed_at ON pull_requests WHEN NEW.armed_at IS NULL AND OLD.armed_at IS NOT NULL
+		BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+
+	err := a.s.shipReviewed(a.ctx, roundID)
+	if err == nil || !strings.Contains(err.Error(), "take merge when ready off") || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("shipReviewed err = %v, want the failed disarm", err)
+	}
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != before {
+		t.Fatalf("round went from %s to %s with PR #%d still armed, want it left for another try", before, state, prID)
+	}
+
+	// The next try finds the branch moved as it starts (shipAuthorize), and
+	// takes the arm off there before the round starts over.
+	a.exec2(`DROP TRIGGER nodisarm`)
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed, tried again: %v", err)
+	}
+	if _, armed, declined := prArmState(t, a, branch); armed || declined != 1 {
+		t.Fatalf("PR #%d armed=%v arm_declined=%d after the second try, want disarmed with arm_declined=1", prID, armed, declined)
+	}
+	var reason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundInterrupted || reason != roundRestarted {
+		t.Fatalf("round = (%s, %q) after the second try, want (interrupted, %q)", state, reason, roundRestarted)
+	}
+}
+
+// TestShipBranchMovedBeforeShipDisarmsOpenPR proves review c10616 where the
+// move is seen first: the branch moved before the ship began (shipAuthorize),
+// the task's pull request is already open from it and armed, and its record
+// hasn't heard of the push. The arm comes off, a failure to take it off is
+// the ship's error, and the round starts over as it did.
+func TestShipBranchMovedBeforeShipDisarmsOpenPR(t *testing.T) {
+	const (
+		branch      = "wp-moved-early"
+		shaReviewed = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		shaMoved    = "ffffffffffffffffffffffffffffffffffffffff"
+	)
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	task, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Moved before the ship")
+	prID := recordedOpenPR(t, a, g, task, branch, shaReviewed, true)
+	g.sm.Lock()
+	g.tips[branch] = shaMoved
+	g.sm.Unlock()
+
+	a.exec2(`CREATE TRIGGER nodisarm BEFORE UPDATE OF armed_at ON pull_requests WHEN NEW.armed_at IS NULL AND OLD.armed_at IS NOT NULL
+		BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	if err := a.s.shipReviewed(a.ctx, roundID); err == nil || !strings.Contains(err.Error(), "take merge when ready off") {
+		t.Fatalf("shipReviewed err = %v, want the failed disarm", err)
+	}
+	a.exec2(`DROP TRIGGER nodisarm`)
+
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	if _, armed, declined := prArmState(t, a, branch); armed || declined != 1 {
+		t.Fatalf("PR #%d armed=%v arm_declined=%d after its branch moved, want disarmed with arm_declined=1", prID, armed, declined)
+	}
+	var state, reason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundInterrupted || reason != roundRestarted {
+		t.Fatalf("round = (%s, %q), want (interrupted, %q)", state, reason, roundRestarted)
+	}
 }

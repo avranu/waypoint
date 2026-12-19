@@ -356,7 +356,8 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 	if why != "" {
 		return true, s.stopShip(ctx, r, in, why)
 	}
-	if id := s.openPROfBranch(ctx, bp); id != 0 {
+	id := s.openPROfBranch(ctx, bp)
+	if id != 0 {
 		var repo string
 		var number int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT repo, number FROM pull_requests WHERE id = ?`, id).Scan(&repo, &number); err != nil {
@@ -408,6 +409,15 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 			if tip != "" && bp.ShippedHeadSHA != "" && sameSHA(tip, bp.ShippedHeadSHA) && s.checkDidntRun(ctx, r.id) != "" {
 				sh.holdOnly, sh.holdHead = true, tip
 				return false, nil
+			}
+			// The task's pull request already open from the branch is at
+			// that commit too: an arm placed before it doesn't carry it to
+			// a merge (review c10616). The round still starts over.
+			if id != 0 {
+				sh.pin = s.reviewedHead(ctx, r, bp)
+				if err := s.disarmMovedHead(ctx, sh, id, true); err != nil {
+					return true, err
+				}
 			}
 			return true, s.startOverAfterMove(ctx, r, in, bp, "", tip)
 		}
@@ -738,7 +748,17 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, err
 	}
 	if res.HeadMoved != "" {
-		return true, s.startOverAfterMove(ctx, r, in, bp, "", res.HeadMoved)
+		// Nothing was opened; one the forge already had open from the branch
+		// came back recorded, and is left unarmed as one opened in the race
+		// is (reviews c10615, c10616).
+		opened := ""
+		if res.Pull != nil {
+			if err := s.disarmMovedHead(ctx, sh, res.Pull.ID, res.Existing); err != nil {
+				return true, err
+			}
+			opened = fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number)
+		}
+		return true, s.startOverAfterMove(ctx, r, in, bp, opened, res.HeadMoved)
 	}
 	if sh.holdOnly && res.Held == "" {
 		if res.Stopped != "" {
@@ -747,17 +767,17 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, s.startOverAfterMove(ctx, r, in, bp, "", sh.holdHead)
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
-	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
-		keepAfter := int64(0)
-		if res.Existing {
-			if curPR, perr := s.prByID(ctx, s.db.R, res.Pull.ID); perr == nil && curPR != nil && curPR.headAt != nil {
-				keepAfter = curPR.headAt.UnixMilli()
-			}
+	// The pull request isn't at the commit the review read: the forge said so
+	// (HeadUnverified, which a recorded head_sha the forge named no successor
+	// for can't answer, audit 5093.1) or the record does. It is disarmed
+	// whether or not the ship goes on, and never reaches shipArm.
+	if reviewed && res.Pull != nil && res.Held == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || res.HeadUnverified || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
+		if err := s.disarmMovedHead(ctx, sh, res.Pull.ID, res.Existing); err != nil {
+			return true, err
 		}
-		if derr := s.declineAutoArmAfter(ctx, actor, res.Pull.ID, keepAfter); derr != nil {
-			s.log.WarnContext(ctx, "disarm PR after head moved during open", "round", r.id, "pr", res.Pull.ID, "err", derr)
+		if res.Stopped == "" {
+			return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
 		}
-		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
 	}
 	if res.Stopped != "" && res.Pull != nil {
 		body := fmt.Sprintf("Waypoint opened %s#%d, then stopped: %s. It is recorded, not armed and not watched; the task was left as it is.", res.Pull.Repo, res.Pull.Number, res.Stopped)
@@ -771,6 +791,29 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	}
 	sh.res = res
 	return false, nil
+}
+
+// disarmMovedHead keeps Merge automatically off the pull request of a reviewed
+// ship whose head isn't the commit the review read (sh.pin), and takes off an
+// arm placed before that head was known. A person's arm is kept only on one
+// open before this ship (existing) whose record itself shows the moved head,
+// when they armed after it arrived: a record still at the reviewed commit, or
+// at none, doesn't know when the branch moved. A failure is the ship's
+// error, so it is tried again and the round doesn't end with the arm still
+// on (audit 5093.2).
+func (s *Service) disarmMovedHead(ctx context.Context, sh *shipRun, prID int64, existing bool) error {
+	cur, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		return fmt.Errorf("read the pull request whose head moved after its review: %w", err)
+	}
+	keepAfter := int64(0)
+	if existing && cur.headAt != nil && cur.HeadSHA != "" && sh.pin != "" && !sameSHA(cur.HeadSHA, sh.pin) {
+		keepAfter = cur.headAt.UnixMilli()
+	}
+	if err := s.declineAutoArmAfter(ctx, sh.actor, prID, keepAfter); err != nil {
+		return fmt.Errorf("take merge when ready off %s#%d, whose head moved after its review: %w", cur.Repo, cur.Number, err)
+	}
+	return nil
 }
 
 // shipArm arms the pull request, babysits it, posts the ship's message on
