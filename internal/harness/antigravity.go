@@ -37,6 +37,7 @@ func (antigravityAdapter) Caps() Capabilities {
 		PreToolContext:      false, // PreToolUse only carries decision/reason
 		PostToolContext:     false, // PostToolUse expects {}
 		DeferredContextHook: true,  // PreInvocation injects deferred notes via injectSteps
+		StopSystemMessage:   false, // Stop wire schema only accepts decision+reason on "continue"
 	}
 }
 
@@ -277,8 +278,11 @@ func (antigravityAdapter) Encode(r Reply) []byte {
 			})
 			return append(b, '\n')
 		}
-		// Antigravity requires `decision` on Stop; any value other than
-		// "continue" allows the loop to stop cleanly.
+		// Antigravity's Stop contract only accepts `decision` and (when
+		// continuing) `reason`; it has no passive `systemMessage` field
+		// (StopSystemMessage == false). Any decision other than "continue"
+		// allows the loop to stop cleanly; tool-time warnings are delivered
+		// via PreInvocation deferred notes instead.
 		return []byte(`{"decision":"allow"}` + "\n")
 	default:
 		return []byte("{}\n")
@@ -352,6 +356,110 @@ func antigravityHasNoPrompts(entry any) bool {
 	return false
 }
 
+func antigravityHasLegacyProtectFiles(entry any) bool {
+	switch v := entry.(type) {
+	case map[string]any:
+		if c, ok := v["command"].(string); ok && IsLegacyProtectFilesCommand(c) {
+			return true
+		}
+		for _, x := range v {
+			if antigravityHasLegacyProtectFiles(x) {
+				return true
+			}
+		}
+	case []any:
+		for _, x := range v {
+			if antigravityHasLegacyProtectFiles(x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stripAntigravityLegacyProtectFiles removes retired protect_files.py hook
+// entries from non-Waypoint hook groups in Antigravity's hooks.json while
+// preserving all other user hooks.
+func stripAntigravityLegacyProtectFiles(doc map[string]any) bool {
+	changed := false
+	for groupName, rawGroup := range doc {
+		if groupName == antigravityHookKey {
+			continue
+		}
+		gm, ok := rawGroup.(map[string]any)
+		if !ok {
+			continue
+		}
+		groupChanged := false
+		for ev, rawList := range gm {
+			if ev == "enabled" {
+				continue
+			}
+			list, ok := rawList.([]any)
+			if !ok {
+				continue
+			}
+			evChanged := false
+			var keep []any
+			for _, item := range list {
+				im, ok := item.(map[string]any)
+				if !ok {
+					keep = append(keep, item)
+					continue
+				}
+				if subHooks, ok := im["hooks"].([]any); ok {
+					var rest []any
+					for _, h := range subHooks {
+						if hm, ok := h.(map[string]any); ok {
+							if cmd, ok := hm["command"].(string); ok && IsLegacyProtectFilesCommand(cmd) {
+								evChanged = true
+								continue
+							}
+						}
+						rest = append(rest, h)
+					}
+					if len(rest) == len(subHooks) {
+						keep = append(keep, item)
+					} else if len(rest) > 0 {
+						im["hooks"] = rest
+						keep = append(keep, im)
+					}
+					continue
+				}
+				if cmd, ok := im["command"].(string); ok && IsLegacyProtectFilesCommand(cmd) {
+					evChanged = true
+					continue
+				}
+				keep = append(keep, item)
+			}
+			if !evChanged {
+				continue
+			}
+			groupChanged = true
+			if len(keep) == 0 {
+				delete(gm, ev)
+			} else {
+				gm[ev] = keep
+			}
+		}
+		if !groupChanged {
+			continue
+		}
+		changed = true
+		hasEvents := false
+		for k := range gm {
+			if k != "enabled" {
+				hasEvents = true
+				break
+			}
+		}
+		if !hasEvents {
+			delete(doc, groupName)
+		}
+	}
+	return changed
+}
+
 func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult, error) {
 	res := InstallResult{Path: path, NoPrompts: opts.NoPrompts}
 	path = configTarget(path)
@@ -384,11 +492,14 @@ func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult,
 	}
 
 	if opts.Uninstall {
-		if !present {
-			return res, nil
+		if present {
+			delete(doc, antigravityHookKey)
+			res.Changed = true
 		}
-		delete(doc, antigravityHookKey)
-		res.Changed = true
+		if stripAntigravityLegacyProtectFiles(doc) {
+			res.Changed = true
+			res.Notes = append(res.Notes, "removed retired protect_files.py hook entry")
+		}
 	} else {
 		want := antigravityWaypointEntry(opts.Exe, res.NoPrompts)
 		// Preserve an explicit `"enabled": false` when refreshing or running
@@ -405,9 +516,17 @@ func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult,
 		wb, _ := json.Marshal(want)
 		var wantNorm any
 		_ = json.Unmarshal(wb, &wantNorm)
+		if present && antigravityHasLegacyProtectFiles(existing) {
+			res.LegacyDrift = true
+		}
 		if !present || !reflect.DeepEqual(existing, wantNorm) {
 			doc[antigravityHookKey] = want
 			res.Changed = true
+		}
+		if stripAntigravityLegacyProtectFiles(doc) {
+			res.LegacyDrift = true
+			res.Changed = true
+			res.Notes = append(res.Notes, "removed retired protect_files.py hook entry (replaced by wp hook run)")
 		}
 	}
 

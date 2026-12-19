@@ -1553,7 +1553,7 @@ func (s *Service) DismissGoalMatch(ctx context.Context, actor *Actor, item LinkE
 	}
 	var src KItem
 	err := s.write(ctx, actor, func(t *tx) error {
-		typ, id, _, err := s.end(ctx, t, item, nil)
+		typ, id, _, err := s.end(ctx, t, actor, item, nil)
 		if err != nil {
 			return err
 		}

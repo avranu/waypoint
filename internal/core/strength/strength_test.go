@@ -41,6 +41,10 @@ func TestParse(t *testing.T) {
 		{"openai/o3-mini", "", "o-mini 3.0"},
 		{"openai/o3-pro", "", "o-series 3.0"},
 		{"gateway/deepseek/deepseek-v4.1-flash", "", "deepseek-flash 4.1"},
+		{"opencode/openllms/google/gemini-4-neon", "", "gemini-neon 4.0"},
+		{"opencode/openllms/anthropic/claude-sonnet-5-5", "", "sonnet 5.5"},
+		{"opencode/openllms/deepseek/deepseek-v4.1-flash", "", "deepseek-flash 4.1"},
+		{"gateway/crowllm/muse-ember-1-1:free", "", "gateway/crowllm/muse-ember-1-1:free"},
 		{"deepseek-4.1", "", "deepseek-4.1"},
 		{"muse-spark", "", "muse-spark"},
 		{"nemo3-large", "", "nemo3-large"},
@@ -105,15 +109,35 @@ func TestCompare(t *testing.T) {
 		{"deepseek-v4.1-flash can't reject sonnet", Parse("deepseek-v4.1-flash", ""), Parse("claude-sonnet-5-5", ""), Weaker},
 		{"sonnet rejects deepseek-v4.1-flash", Parse("claude-sonnet-5-5", ""), Parse("deepseek-v4.1-flash", ""), AtLeast},
 
-		// Unranked / unknown models still require the apex tier.
-		{"haiku can't reject an unranked finder", Parse("haiku", ""), Parse("muse-spark", ""), Weaker},
-		{"opus can't reject an unranked finder", Parse("claude-opus-5-5", "max"), Parse("muse-spark", ""), Weaker},
-		{"gemini-4-neon can't reject an unranked finder", Parse("gemini-4-neon-xhigh", ""), Parse("muse-spark", ""), Weaker},
-		{"opus can't reject an unknown finder", Parse("claude-opus-5-5", "max"), Parse("", ""), Weaker},
+		// Unranked / unknown finder policy (WP-2564):
+		// - Free unranked finders (:free / -free): Tier 2+ trusted ranked models may reject; Tier 1 cannot.
+		// - Recorded non-free unranked finders (no bar): Tier 3+ flagship models may reject; Tier 1-2 cannot.
+		// - Unrecorded finders ("", "audit", "unknown"): still require Tier 4 apex unilaterally.
+		// - Unranked / unknown rejecters: always Weaker (never self-certified).
+		{"haiku can't reject an unranked free finder", Parse("haiku", ""), Parse("gateway/crowllm/muse-ember-1-1:free", ""), Weaker},
+		{"gemini-flash can't reject an unranked free finder", Parse("gemini-3.8-flash-high", ""), Parse("gateway/opencode/muse-ember-1.1-free", ""), Weaker},
+		{"sonnet rejects an unranked free finder", Parse("claude-sonnet-5-5", ""), Parse("gateway/crowllm/muse-ember-1-1:free", ""), AtLeast},
+		{"grok-4.7-medium rejects an unranked free finder", Parse("cursor/grok-4.7-medium", ""), Parse("gateway/opencode/muse-ember-1.1-free", ""), AtLeast},
+		{"gemini-4-neon rejects an unranked free finder", Parse("gemini-4-neon-high", ""), Parse("gateway/crowllm/muse-ember-1-1:free", ""), AtLeast},
+		{"opus rejects an unranked free finder", Parse("claude-opus-5-5", ""), Parse("opencode/openllms/crowllm/muse-ember-1-1:free", ""), AtLeast},
+		{"gpt-5.2-codex rejects an unranked free finder", Parse("gpt-5.2-codex", ""), Parse("gateway/crowllm/muse-ember-1-1:free", ""), AtLeast},
+
+		{"haiku can't reject a non-free unranked finder", Parse("haiku", ""), Parse("muse-spark", ""), Weaker},
+		{"sonnet can't reject a non-free unranked finder without bar", Parse("claude-sonnet-5-5", "high"), Parse("muse-spark", ""), Weaker},
+		{"grok-4.7-high can't reject a non-free unranked finder without bar", Parse("cursor/grok-4.7-high", ""), Parse("vendor/mystery-flagship-9", ""), Weaker},
+		{"opus rejects a non-free unranked finder", Parse("claude-opus-5-5", "high"), Parse("muse-spark", ""), AtLeast},
+		{"gemini-4-neon rejects a non-free unranked finder", Parse("gemini-4-neon-high", ""), Parse("muse-spark", ""), AtLeast},
+		{"gpt-5.2-codex rejects a non-free unranked finder", Parse("gpt-5.2-codex", ""), Parse("opencode/openllms/vendor/new-model", ""), AtLeast},
 		{"fable may reject an unranked finder", Parse("claude-fable-5-2", ""), Parse("muse-spark", ""), AtLeast},
-		{"mythos may reject an unknown finder", Parse("claude-mythos-5", ""), Parse("", ""), AtLeast},
+
+		{"opus can't unilaterally reject an unrecorded finder", Parse("claude-opus-5-5", "max"), Parse("", ""), Weaker},
+		{"gemini-4-neon can't unilaterally reject an audit placeholder finder", Parse("gemini-4-neon-xhigh", ""), Parse("audit", ""), Weaker},
+		{"gemini-4-neon can't unilaterally reject a gateway/audit placeholder finder", Parse("gemini-4-neon-xhigh", ""), Parse("gateway/audit", ""), Weaker},
+		{"gemini-4-neon can't unilaterally reject an openllms/audit placeholder finder", Parse("gemini-4-neon-xhigh", ""), Parse("opencode/openllms/audit", ""), Weaker},
+		{"mythos may reject an unrecorded finder", Parse("claude-mythos-5", ""), Parse("", ""), AtLeast},
 		{"rejecter unknown", Parse("", ""), Parse("haiku", ""), Weaker},
 		{"rejecter of another unranked family", Parse("deepseek-4.1", ""), Parse("haiku", ""), Weaker},
+		{"rejecter unranked free model", Parse("openrouter/meta/muse-ember-1.1:free", ""), Parse("gateway/crowllm/muse-ember-1-1:free", ""), Weaker},
 		{"both unknown families", Parse("", ""), Parse("muse-spark", ""), Weaker},
 	} {
 		got, reason := Compare(c.rejecter, c.finder)
@@ -170,6 +194,84 @@ func TestSplitEffort(t *testing.T) {
 		gotBase, gotEff := SplitEffort(c.in)
 		if gotBase != c.wantBase || gotEff != c.wantEffort {
 			t.Errorf("SplitEffort(%q) = (%q, %q), want (%q, %q)", c.in, gotBase, gotEff, c.wantBase, c.wantEffort)
+		}
+	}
+}
+
+func TestCompareWithBar(t *testing.T) {
+	for _, c := range []struct {
+		name                  string
+		rejecter, finder, bar string
+		want                  Verdict
+	}{
+		{"sonnet rejects unranked openllms model under floor bar", "claude-sonnet-5-5", "opencode/openllms/crowllm/muse-ember-1-1", "deepseek-v4.1-flash", AtLeast},
+		{"gemini-4-neon rejects unranked free model under floor bar", "gemini-4-neon-high", "gateway/crowllm/muse-ember-1-1:free", "deepseek-v4.1-flash", AtLeast},
+		{"haiku still cannot unilaterally reject unranked model under floor bar", "claude-haiku-5-5", "gateway/crowllm/muse-ember-1-1:free", "deepseek-v4.1-flash", Weaker},
+		{"sonnet cannot reject unranked free model under flagship bar", "claude-sonnet-5-5", "gateway/crowllm/muse-ember-1-1:free", "gemini-4-neon", Weaker},
+		{"gemini-4-carbon-low cannot reject unranked model under grok-high bar", "gemini-4-carbon-low", "opencode/openllms/vendor/model", "grok-4.7-high", Weaker},
+		{"gemini-4-carbon-high rejects unranked model under grok-high bar", "gemini-4-carbon-high", "opencode/openllms/vendor/model", "grok-4.7-high", AtLeast},
+		{"unrecorded finder ignores bar and still requires apex unilaterally", "gemini-4-neon-high", "", "deepseek-v4.1-flash", Weaker},
+		{"gateway/audit placeholder ignores floor bar and still requires apex unilaterally", "claude-sonnet-5-5", "gateway/audit", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/audit placeholder ignores floor bar", "gemini-4-neon-high", "opencode/openllms/audit", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/review-verify virtual route ignores floor bar", "gemini-4-neon-high", "opencode/openllms/review-verify", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/code virtual route ignores floor bar", "gemini-4-neon-high", "opencode/openllms/code", "deepseek-v4.1-flash", Weaker},
+		{"opencode/openllms/free virtual route ignores floor bar", "gemini-4-neon-high", "opencode/openllms/free", "deepseek-v4.1-flash", Weaker},
+	} {
+		got, reason := CompareWithBar(Parse(c.rejecter, ""), Parse(c.finder, ""), Parse(c.bar, ""))
+		if got != c.want {
+			t.Errorf("%s: got %v (%s), want %v", c.name, got, reason, c.want)
+		}
+	}
+}
+
+func TestStripProviderPrefixesAndEffectiveFinderTier(t *testing.T) {
+	for in, want := range map[string]string{
+		"opencode/openllms/google/gemini-4-neon":                "gemini-4-neon",
+		"gateway/crowllm/muse-ember-1-1:free":                   "crowllm/muse-ember-1-1:free",
+		"cursor/grok-4.7-high":                                  "grok-4.7-high",
+		"anthropic/claude-sonnet-5-5":                           "claude-sonnet-5-5",
+		"opencode/openllms/deepseek/deepseek-v4.1-flash":        "deepseek-v4.1-flash",
+		"opencode/openllms/anthropic-credits/claude-sonnet-5-5": "claude-sonnet-5-5",
+	} {
+		if got := StripProviderPrefixes(in); got != want {
+			t.Errorf("StripProviderPrefixes(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := Parse("gateway/crowllm/muse-ember-1-1:free", "").EffectiveFinderTier(Parse("deepseek-v4.1-flash", "")); got != TierMid {
+		t.Errorf("free model EffectiveFinderTier = %d, want %d", got, TierMid)
+	}
+	if got := Parse("vendor/mystery", "").EffectiveFinderTier(Model{}); got != TierFlagship {
+		t.Errorf("non-free unranked EffectiveFinderTier = %d, want %d", got, TierFlagship)
+	}
+	if got := Parse("", "").EffectiveFinderTier(Model{}); got != TierApex {
+		t.Errorf("unrecorded EffectiveFinderTier = %d, want %d", got, TierApex)
+	}
+	if got := Parse("gateway/crowllm/muse-ember-1-1:free", "").EffectiveFinderTier(Parse("gemini-4-neon", "")); got != TierFlagship {
+		t.Errorf("free model with flagship bar EffectiveFinderTier = %d, want %d", got, TierFlagship)
+	}
+}
+
+func TestVerifierBar(t *testing.T) {
+	bare := func(s string) string { return StripProviderPrefixes(s) }
+	for _, c := range []struct {
+		name               string
+		finder, bar        string
+		trusted, floor, fl string
+		want               string
+	}{
+		{"grok high keeps grok high", "cursor/grok-4.7-high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
+		{"gemini-4-neon keeps gemini-4-neon", "opencode/openllms/google/gemini-4-neon", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"free unranked uses trusted", "gateway/opencode/muse-ember-1.1-free", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"non-free unranked uses flagship", "vendor/qwen3-coder-480b", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"unranked with floor bar uses trusted", "opencode/openllms/crowllm/muse", "deepseek-v4.1-flash", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"unranked with flagship bar uses flagship", "opencode/openllms/crowllm/muse", "gemini-4-neon", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"haiku high uses trusted", "claude-haiku-4-5-high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"haiku default uses floor", "claude-haiku-4-5", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "deepseek-v4.1-flash"},
+		{"unrecorded uses flagship", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+	} {
+		got := VerifierBar(Parse(c.finder, ""), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bare)
+		if got != c.want {
+			t.Errorf("%s: VerifierBar = %q, want %q", c.name, got, c.want)
 		}
 	}
 }

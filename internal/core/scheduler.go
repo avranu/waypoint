@@ -186,6 +186,8 @@ func (s *Service) schedule() []scheduled {
 		scheduled{name: "request conditions", every: minute, run: s.CheckRequestWatches},
 		scheduled{name: "hold conditions", every: minute, run: s.CheckHoldConditions},
 		scheduled{name: "safety screens", every: minute, run: s.sweepScreens},
+		scheduled{name: "request safety screens", every: minute, run: s.sweepRequestScreens},
+		scheduled{name: "request reviews", every: minute, run: s.sweepRequestReviews},
 		scheduled{name: "quota guard watch", every: minute, run: s.RunGuardWatch},
 		scheduled{name: "autopilot", every: minute, run: s.RunAutopilot},
 		scheduled{name: "deferred offers", every: minute, run: s.deferredSweep},

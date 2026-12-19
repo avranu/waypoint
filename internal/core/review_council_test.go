@@ -1652,7 +1652,7 @@ func TestMultiModelCouncilAudit2493Regressions(t *testing.T) {
 		dsAuditID, _ := sibRes.LastInsertId()
 		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, origin_audit_id)
 			VALUES (?, 1, 'Promoted finding', 'internal/z.go', 7, 'high', 'Bug.', 'open', ?)`, otherID, dsAuditID)
-		gotFinder, ferr := findingFinder(a.ctx, a.s.db.R, otherID, 1)
+		gotFinder, _, ferr := findingFinder(a.ctx, a.s.db.R, otherID, 1)
 		if ferr != nil {
 			t.Fatal(ferr)
 		}

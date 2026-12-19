@@ -237,6 +237,7 @@ export function startLive(qc: QueryClient): () => void {
     'page.updated',
     'request.created',
     'request.updated',
+    'request.safety',
     'session.started',
     'session.ended',
     'session.waiting',

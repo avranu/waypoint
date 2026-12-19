@@ -107,6 +107,9 @@ or person-only.`,
 		{name: "done", args: "CODE... [-m NOTE]", summary: "(people) mark a command or action done; an agent's own request is withdrawn", examples: []string{"wp request done R-12", "wp request done R-5, 6, 7"}, run: requestDecide("done")},
 		{name: "dismiss", args: "CODE... [-m NOTE]", summary: "(people) dismiss a request; the agent hears only with a -m NOTE; an agent's own is withdrawn", examples: []string{"wp request dismiss R-12"}, run: requestDecide("dismiss")},
 		{name: "snooze", args: "CODE... [--for 2h]", summary: "(people) hide an open request for a while", examples: []string{"wp request snooze R-12 --for 2h"}, run: requestSnooze},
+		{name: "promote", args: "CODE --to decision|glossary|instruction [--title T] [--term TERM] [--body TEXT] [-p PROJECT]", summary: "promote a decided request into a decision note, glossary term, or agent instruction",
+			examples: []string{"wp request promote R-12 --to decision", `wp request promote R-12 --to glossary --term "Claim"`, `wp request promote R-12 --to instruction --scope main`},
+			run:      requestPromote},
 	}
 }
 
@@ -181,7 +184,43 @@ type reqView struct {
 		Rule   string `json:"rule"`
 		Covers string `json:"covers"`
 	} `json:"rules"`
-	RuleRepo string `json:"rule_repo"`
+	RuleRepo string     `json:"rule_repo"`
+	Safety   *reqSafety `json:"safety"`
+	// Asynchronous OpenLLMs adversarial review of appropriateness (WP-2499).
+	AdversarialReview *reqAdversarialReview `json:"adversarial_review,omitempty"`
+}
+
+// reqSafety is the advisory safety assessment attached to a request (WP-2498).
+type reqSafety struct {
+	Verdict   string   `json:"verdict"`
+	Flags     []string `json:"flags"`
+	Rules     []string `json:"rules"`
+	Reason    string   `json:"reason"`
+	Model     string   `json:"model"`
+	Error     string   `json:"error"`
+	Current   bool     `json:"current"`
+	Truncated bool     `json:"truncated"`
+}
+
+type reqAdversarialReview struct {
+	Status               string `json:"status"`
+	Verdict              string `json:"verdict,omitempty"`
+	Summary              string `json:"summary,omitempty"`
+	SuggestedAlternative string `json:"suggested_alternative,omitempty"`
+	Model                string `json:"model,omitempty"`
+	SameFamily           bool   `json:"same_family,omitempty"`
+	Truncated            bool   `json:"truncated,omitempty"`
+	Error                string `json:"error,omitempty"`
+	Findings             []struct {
+		Severity string `json:"severity"`
+		Category string `json:"category"`
+		Title    string `json:"title"`
+		Detail   string `json:"detail"`
+	} `json:"findings,omitempty"`
+}
+
+func (rv *reqAdversarialReview) hasAssessment() bool {
+	return rv != nil && strings.TrimSpace(rv.Verdict) != ""
 }
 
 // followupPhrase says in a sentence when a decision reaches the agent.
@@ -230,6 +269,9 @@ func (r *reqView) text(diffs bool) string {
 	if r.Body != "" {
 		b.WriteString("\n" + strings.TrimSpace(r.Body) + "\n")
 	}
+	if st := r.safetyText(); st != "" {
+		b.WriteString("\n" + st)
+	}
 	for i, q := range r.Questions {
 		if len(r.Questions) > 1 || q.Question != r.Title {
 			fmt.Fprintf(&b, "\n%d. %s\n", i+1, q.Question)
@@ -240,6 +282,58 @@ func (r *reqView) text(diffs bool) string {
 	}
 	if len(r.Watches) > 0 {
 		b.WriteString("\nWatching:\n" + watchLines(r.Watches))
+	}
+	if rv := r.AdversarialReview; rv != nil && rv.Status != "" {
+		hasAssessment := rv.hasAssessment()
+		if rv.Status != "skipped" || hasAssessment {
+			b.WriteString("\nAdversarial review: ")
+			if hasAssessment {
+				b.WriteString(rv.Verdict)
+				var meta []string
+				if rv.Model != "" {
+					meta = append(meta, rv.Model)
+				}
+				if rv.SameFamily {
+					meta = append(meta, "same family")
+				}
+				if rv.Truncated {
+					meta = append(meta, "diff truncated")
+				}
+				switch rv.Status {
+				case "pending", "running":
+					meta = append(meta, "re-run "+rv.Status)
+				case "error":
+					meta = append(meta, "re-run unavailable: "+cmpStr(rv.Error, "gateway error"))
+				case "skipped":
+					meta = append(meta, "previous assessment")
+				}
+				if len(meta) > 0 {
+					fmt.Fprintf(&b, " (%s)", strings.Join(meta, "; "))
+				}
+				b.WriteByte('\n')
+				if rv.Summary != "" {
+					b.WriteString("  " + strings.TrimSpace(rv.Summary) + "\n")
+				}
+				for _, f := range rv.Findings {
+					cat := strings.ReplaceAll(f.Category, "_", " ")
+					fmt.Fprintf(&b, "  - [%s · %s] %s", f.Severity, cat, f.Title)
+					if f.Detail != "" {
+						fmt.Fprintf(&b, ": %s", f.Detail)
+					}
+					b.WriteByte('\n')
+				}
+				if rv.SuggestedAlternative != "" {
+					fmt.Fprintf(&b, "  Suggested alternative: %s\n", strings.TrimSpace(rv.SuggestedAlternative))
+				}
+			} else {
+				switch rv.Status {
+				case "pending", "running":
+					fmt.Fprintf(&b, "%s (running in background; does not block deciding)\n", rv.Status)
+				case "error":
+					fmt.Fprintf(&b, "unavailable (%s)\n", cmpStr(rv.Error, "gateway error"))
+				}
+			}
+		}
 	}
 	if r.Answer != "" {
 		b.WriteString("\nAnswer:\n" + r.Answer + "\n")
@@ -328,6 +422,69 @@ func (r *reqView) text(diffs bool) string {
 	return b.String()
 }
 
+// safetyText renders a concise advisory safety notice for terminal output.
+func (r *reqView) safetyText() string {
+	s := r.Safety
+	if s == nil || (s.Verdict == "pending" && r.State != "open") {
+		return ""
+	}
+	stale := ""
+	if r.State != "open" && !s.Current {
+		stale = " (stale: content changed since check)"
+	}
+	var b strings.Builder
+	switch s.Verdict {
+	case "flagged":
+		reason := strings.TrimSpace(s.Reason)
+		if reason == "" && len(s.Rules) > 0 {
+			reason = strings.Join(s.Rules, "; ")
+		}
+		if reason == "" {
+			reason = "flagged"
+		}
+		fmt.Fprintf(&b, "Safety notice (advisory): %s", reason)
+		if len(s.Flags) > 0 {
+			fmt.Fprintf(&b, " [flags: %s]", strings.Join(s.Flags, ", "))
+		}
+		b.WriteString(stale + "\n")
+		var extra []string
+		for _, rule := range s.Rules {
+			if !strings.Contains(reason, rule) {
+				extra = append(extra, rule)
+			}
+		}
+		if len(extra) > 0 {
+			fmt.Fprintf(&b, "  rules: %s\n", strings.Join(extra, "; "))
+		}
+		if s.Error != "" {
+			fmt.Fprintf(&b, "  model check unavailable (%s); showing deterministic rules\n", s.Error)
+		}
+		if s.Truncated {
+			b.WriteString("  note: large content was truncated before screening\n")
+		}
+	case "clear":
+		switch {
+		case s.Truncated && s.Model != "":
+			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload) (%s)%s\n", s.Model, stale)
+		case s.Truncated:
+			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s\n", stale)
+		case s.Model == "":
+			fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured)%s\n", stale)
+		default:
+			fmt.Fprintf(&b, "Safety: clear (%s)%s\n", s.Model, stale)
+		}
+	case "pending":
+		b.WriteString("Safety: pending (advisory — does not block)\n")
+	case "error":
+		if s.Error != "" {
+			fmt.Fprintf(&b, "Safety: unavailable (%s)%s\n", s.Error, stale)
+		} else {
+			fmt.Fprintf(&b, "Safety: unavailable%s\n", stale)
+		}
+	}
+	return b.String()
+}
+
 // requestProject is the project a request goes into when it isn't the
 // session's: -p, else the git repo's project when no session knows better.
 func (c *cli) requestProject(sf scopeFlags) string {
@@ -365,13 +522,16 @@ func (c *cli) fileRequest(body map[string]any) error {
 	}
 	raw, err := c.call("POST", "/api/v1/requests", body)
 	if err != nil {
+		if handled, herr := c.handlePrecedentDeflection(err); handled {
+			return herr
+		}
 		return err
 	}
 	return c.emit(raw, func() string {
 		var r reqView
 		_ = json.Unmarshal(raw, &r)
 		if !r.New {
-			return fmt.Sprintf("Already filed as %s (%s).", r.Ref, r.State)
+			return fmt.Sprintf("Already filed as %s (%s): %s\nPass --new to file a separate request anyway.", r.Ref, r.State, r.Title)
 		}
 		return fmt.Sprintf("Filed %s: %s\nThe answer comes %s.", r.Ref, r.Title, followupPhrase(r.Followup, r.Blocking))
 	})
@@ -460,6 +620,8 @@ func requestAsk(c *cli, args []string) error {
 	details := fs.String("d", "", "why you ask (`MARKDOWN`)")
 	title := fs.String("title", "", "a shorter `TITLE` than the question")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")
+	forceNew := fs.Bool("new", false, "file a new request even if precedent or a similar open request matches")
+	force := fs.Bool("force", false, "alias for --new")
 	fu := addFollowupFlags(fs)
 	alias(fs, "details", "d")
 	alias(fs, "c", "choice")
@@ -492,6 +654,9 @@ func requestAsk(c *cli, args []string) error {
 	}
 	if err := fu.apply(body); err != nil {
 		return err
+	}
+	if *forceNew || *force {
+		body["force"] = true
 	}
 	return c.fileRequest(body)
 }
@@ -1071,7 +1236,11 @@ func requestLs(c *cli, args []string) error {
 			if r.Project != nil && len(refs) == 1 && refs[0] == "" {
 				where = "  [" + r.Project.Key + "]"
 			}
-			fmt.Fprintf(&b, "%-10s %-9s %-10s %s%s\n", r.Ref, r.State, r.Kind, strings.ReplaceAll(r.Title, "…?", "…"), where)
+			flag := ""
+			if r.Safety != nil && r.Safety.Verdict == "flagged" {
+				flag = "  [safety: flagged]"
+			}
+			fmt.Fprintf(&b, "%-10s %-9s %-10s %s%s%s\n", r.Ref, r.State, r.Kind, strings.ReplaceAll(r.Title, "…?", "…"), where, flag)
 		}
 		if *answered {
 			b.WriteString("\nwp request show CODE reads one (and counts as being told).\n")
