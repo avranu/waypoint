@@ -401,9 +401,13 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		emitAll()
 		e.s.CheckJobHealth(e.ctx)
 	}
-	// Five problems are persistent but a digest lists four (jobDigestMaxItems),
-	// so the fifth, the 499 streak, was left out of the first digest and is told
-	// in the next one the 6h cooldown allows (WP-2516): notice #2.
+	// Five problems are persistent but a digest lists jobDigestMaxItems of them,
+	// so the one sorted last (the requests-source 499 streak; problemsToTell
+	// orders by source) was left out of the first digest and is told in the
+	// next one the 6h cooldown allows (WP-2516): notice #2.
+	if persistent := 5; persistent != jobDigestMaxItems+1 {
+		t.Fatalf("test assumes exactly one persistent problem beyond the digest cap: 5 problems, jobDigestMaxItems=%d; adjust the notice numbering below", jobDigestMaxItems)
+	}
 	if got := e.serverNotices(e.admin); len(got) != 2 || !strings.Contains(got[1], "GET /api/v1/tasks") {
 		t.Fatalf("expected notice #2 for the problem the first digest left out, got %d: %v", len(got), got)
 	}
@@ -441,7 +445,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 
 	// Advance past the 6h cooldown: 7d reminder fires (notice #4) AND permanent
 	// 404/410 problems are auto-acked right after it.
-	e.pass(5 * time.Hour) // t = 201h (7h since notice #2)
+	e.pass(5 * time.Hour) // t = 201h (7h since notice #3)
 	emitAll()
 	e.s.CheckJobHealth(e.ctx)
 	notices := e.serverNotices(e.admin)
