@@ -402,7 +402,7 @@ func TestRunnerPollKeepsAllowOpsWhenClaimFails(t *testing.T) {
 		reg.AllowedDirs = []string{"/projects"}
 		reg.Features = []string{FeatureLiveAllow}
 	})
-	r.env.enqueue(r.ana, RunnerJobInput{Kind: JobCommand, Input: cmdInput("true", "/projects")})
+	r.enqueue(r.ana, RunnerJobInput{Kind: JobCommand, Input: cmdInput("true", "/projects")})
 	op := r.s.enqueueAllowOp(rn.ID, "/srv/acme")
 	defer r.s.removeAllowOp(op)
 
@@ -455,7 +455,7 @@ func TestAllowRunnerDirSaysWhatHappened(t *testing.T) {
 		t.Fatalf("unsent op timeout = %v", err)
 	}
 	zero := 0.0
-	if w := r.env.poll(r.ana, rn, RunnerPoll{Wait: &zero}); len(w.Allow) != 0 {
+	if w := r.poll(r.ana, rn, RunnerPoll{Wait: &zero}); len(w.Allow) != 0 {
 		t.Fatalf("a timed-out op was still delivered: %+v", w.Allow)
 	}
 
