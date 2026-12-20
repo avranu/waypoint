@@ -125,11 +125,8 @@ func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, pr
 // ownerID (in projectID, or owner saved defaults when 0) should be held due to
 // an active live quota guard hold or a quotaPaused pace/ceiling hold (WP-2617).
 func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, projectID int64, pool string) (*claudeQuotaHold, error) {
-	if ownerID == 0 {
+	if ownerID == 0 || pool == "" {
 		return nil, nil
-	}
-	if pool == "" {
-		pool = QuotaPoolClaude
 	}
 	now := s.now()
 	// The live quota guard tracks Claude Code spend/burst only (WP-2403), so

@@ -1334,13 +1334,14 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// unreadable retries on this audit in an earlier pass (e.g. when a
 			// busy gateway/audit triggers retry rounds; WP-2617).
 			if totalUnreadableTries(a, name) > auditUnreadableRetries {
+				s.log.InfoContext(ctx, "skipping audit slot: unreadable retries exhausted", "audit", a.ID, "model", name, "round", a.Retries)
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: name + " already returned unreadable output in an earlier pass; skipping", At: s.nowMS()})
 				a.Slot++
 				continue
 			}
 			var poolHold *claudeQuotaHold
-			pool := quotaPoolForCLI(m.CLI, m.Model)
-			if pool != "" && (strings.EqualFold(m.CLI, claudeCLI) || strings.EqualFold(m.CLI, assessorCLI)) {
+			pool := auditQuotaPool(m)
+			if pool != "" {
 				// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
 				if hold, qerr := s.poolQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID, pool); qerr != nil {
 					if readFault(qerr) {
@@ -1373,8 +1374,13 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			if pool == QuotaPoolClaude {
 				poolLabel = "Claude"
 			}
+			// An appended fallback was added opportunistically when gateway failed;
+			// if its pool becomes quota-held on a later retry pass, skip it
+			// unconditionally so endAuditChain re-schedules the gateway chain
+			// instead of burning held local quota (WP-2617).
 			isAppendedFallback := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == name })
 			if poolHold != nil && (isAppendedFallback || (a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now))) {
+				s.log.InfoContext(ctx, "skipping audit slot: quota held", "audit", a.ID, "model", name, "pool", pool, "kind", poolHold.Kind, "appended_fallback", isAppendedFallback)
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: poolLabel + " quota held (" + excerpt(poolHold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
 				a.Slot++
 				continue
@@ -2152,11 +2158,22 @@ func (s *Service) reviewAuditLocalFallbackBlocked(ctx context.Context, a *CodeAu
 	return s.claudeGateFor(ctx, &stepRow{userID: a.ownerID, projectID: pid}).paused()
 }
 
+// auditQuotaPool returns the tracked quota pool subject to poolQuotaHoldFor
+// gating for audit model m (Claude Code or Antigravity Gemini/3P; empty for
+// unpaced CLIs; WP-2617).
+func auditQuotaPool(m AgentModel) string {
+	if !strings.EqualFold(m.CLI, claudeCLI) && !strings.EqualFold(m.CLI, assessorCLI) {
+		return ""
+	}
+	return quotaPoolForCLI(strings.ToLower(m.CLI), m.Model)
+}
+
 // localAuditCandidateReady reports whether cand is eligible to run on an online
 // runner of a.ownerID right now: not already in a.chain, meets the bar floor
-// (for Antigravity), not spent, not held by Claude quota (for Claude), and
-// backed by an online audit runner that can take the job. Shared by
-// localAuditFallbackModelAllowed and tryPanelSynthesizerFallback (WP-2514).
+// (for Antigravity), not spent, not held by its quota pool (for Claude and
+// Antigravity), and backed by an online audit runner that can take the job.
+// Shared by localAuditFallbackModelAllowed and tryPanelSynthesizerFallback
+// (WP-2514, WP-2617).
 func (s *Service) localAuditCandidateReady(ctx context.Context, a *CodeAudit, repo **stepRepo, cand AgentModel, now time.Time) bool {
 	if slices.Contains(a.chain, cand) {
 		return false
@@ -2167,7 +2184,7 @@ func (s *Service) localAuditCandidateReady(ctx context.Context, a *CodeAudit, re
 	if s.auditModelSpent(ctx, a.ownerID, cand, now) {
 		return false
 	}
-	if pool := quotaPoolForCLI(cand.CLI, cand.Model); pool != "" && (cand.CLI == claudeCLI || cand.CLI == assessorCLI) {
+	if pool := auditQuotaPool(cand); pool != "" {
 		// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
 		if hold, qerr := s.poolQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID, pool); qerr != nil {
 			if readFault(qerr) {
@@ -2633,7 +2650,7 @@ func parseAuditAnswer(result map[string]any) (*auditAnswer, error) {
 			Leads []string `json:"leads"`
 		} `json:"findings"`
 	}
-	err := decodeRunnerAnswer(result, &out)
+	err := decodeRunnerAnswerFit(result, &out, func() bool { return out.Findings != nil })
 	if err == nil && out.Findings == nil {
 		err = errNoFindingsList
 	}
@@ -4733,7 +4750,7 @@ func (s *Service) hasRunnableOtherSlot(ctx context.Context, a *CodeAudit, repo *
 			if s.auditModelSpent(ctx, a.ownerID, x, now) {
 				continue
 			}
-			if pool := quotaPoolForCLI(x.CLI, x.Model); pool != "" && (x.CLI == claudeCLI || x.CLI == assessorCLI) {
+			if pool := auditQuotaPool(x); pool != "" {
 				if hold, qerr := s.poolQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID, pool); qerr == nil && hold != nil {
 					continue
 				}

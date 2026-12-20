@@ -475,10 +475,12 @@ func TestAntigravityReadJobGuard(t *testing.T) {
 	// Read/search tools and structured-output submission (agy's --json-schema
 	// finish tool; WP-2617) are allowed; unknown/missing/malformed calls are denied.
 	for tool, args := range map[string]map[string]any{
-		"view_file":    {"AbsolutePath": filepath.Join(cwd, "a.go")},
-		"grep_search":  {"Query": "foo"},
-		"find_by_name": {"SearchDirectory": cwd},
-		"finish":       {"summary": "Audited diff", "findings": "[]"},
+		"view_file":         {"AbsolutePath": filepath.Join(cwd, "a.go")},
+		"grep_search":       {"Query": "foo"},
+		"find_by_name":      {"SearchDirectory": cwd},
+		"finish":            {"summary": "Audited diff", "findings": "[]"},
+		"structured_output": {"summary": "Audited diff", "findings": "[]"},
+		"StructuredOutput":  {"summary": "Audited diff", "findings": "[]"},
 	} {
 		if got := decide(tool, args); got == "deny" {
 			t.Errorf("read job: %s denied", tool)

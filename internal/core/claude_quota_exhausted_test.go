@@ -1057,6 +1057,76 @@ func TestLocalAuditFallbackRespectsAntigravityGeminiQuotaHold(t *testing.T) {
 	if e.s.hasRunnableOtherSlot(e.ctx, heldChain, repo, claudeSonnetAuditModel, now.Add(time.Minute)) {
 		t.Fatal("hasRunnableOtherSlot = true for unreadable-exhausted antigravity slot, want false")
 	}
+
+	// Verify antigravity:3p and Claude pool holds behave the same way once quotaOffUntil is cleared (5252.4, 5252.5).
+	zero := time.Time{}
+	if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{QuotaOffUntil: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	gemAuthored := makeAudit()
+	gemAuthored.authorModel = "gemini-4-neon"
+	if !e.s.localAuditFallbackModelAllowed(e.ctx, gemAuthored, repo, "", antigravitySonnetAuditModel) {
+		t.Fatal("control failed: antigravity:3p fallback blocked when 3p quota is unknown")
+	}
+	t2 := now.Add(2 * time.Minute)
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, t2.UnixMilli(), QuotaPoolAntigravity3P, "seven_day", 60.0, t2.Add(6*24*time.Hour).UnixMilli(), "ag-quota-box"); err != nil {
+		t.Fatal(err)
+	}
+	e.setClock(t2)
+	if e.s.localAuditFallbackModelAllowed(e.ctx, gemAuthored, repo, "", antigravitySonnetAuditModel) {
+		t.Fatal("antigravity:3p fallback allowed while antigravity:3p quota is over even pace")
+	}
+	// Claude-pool hold in hasRunnableOtherSlot (seedGuardHold from earlier is still active on QuotaPoolClaude).
+	claudeNext := &CodeAudit{
+		ID:        997,
+		ownerID:   e.admin.User.ID,
+		projectID: e.p.ID,
+		forgeID:   e.f.ID,
+		Repo:      "me/app",
+		Target:    "branch",
+		Ref:       "feat",
+		Base:      "main",
+		Slot:      0,
+		chain:     []AgentModel{antigravityAuditModel, claudeSonnetAuditModel},
+	}
+	if e.s.hasRunnableOtherSlot(e.ctx, claudeNext, repo, antigravityAuditModel, t2) {
+		t.Fatal("hasRunnableOtherSlot = true for guard-held Claude slot, want false")
+	}
+	// Empty pool must return nil hold without falling back to Claude's guard hold (5252.12).
+	if h, err := e.s.poolQuotaHoldFor(e.ctx, e.s.db.R, e.admin.User.ID, e.p.ID, ""); err != nil || h != nil {
+		t.Fatalf("poolQuotaHoldFor(empty) = (%+v, %v), want (nil, nil)", h, err)
+	}
+}
+
+// WP-2617 (5252.7, 5252.8): unreadableTries counts across all rounds for local
+// CLIs (including claude) while keeping per-round counting for gateway/audit.
+func TestUnreadableTriesScopeLocalVsGateway(t *testing.T) {
+	localAudit := &CodeAudit{
+		Slot:    0,
+		Retries: 1,
+		chain:   []AgentModel{claudeSonnetAuditModel},
+		Attempts: []AuditAttempt{
+			{Model: auditModelName(claudeSonnetAuditModel), Round: 0, Outcome: "unreadable"},
+			{Model: auditModelName(claudeSonnetAuditModel), Round: 0, Outcome: "unreadable"},
+		},
+	}
+	if got := unreadableTries(localAudit); got != 2 {
+		t.Fatalf("unreadableTries(claude across passes) = %d, want 2", got)
+	}
+	gwAudit := &CodeAudit{
+		Slot:    0,
+		Retries: 1,
+		chain:   []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+		Attempts: []AuditAttempt{
+			{Model: "gateway/audit", Round: 0, Outcome: "unreadable"},
+			{Model: "gateway/audit", Round: 0, Outcome: "unreadable"},
+			{Model: "gateway/audit", Round: 1, Outcome: "unreadable"},
+		},
+	}
+	if got := unreadableTries(gwAudit); got != 1 {
+		t.Fatalf("unreadableTries(gateway per-round) = %d, want 1", got)
+	}
 }
 
 // WP-2617: When an Antigravity fallback slot was appended on round 0 and
@@ -1164,5 +1234,9 @@ func TestAdvanceAuditSkipsHeldAppendedAntigravityFallback(t *testing.T) {
 	}
 	if !foundHoldSkip {
 		t.Fatalf("round 1 did not skip held appended antigravity fallback with Outage=true: %+v", got.Attempts)
+	}
+	// Skipping the held appended fallback must re-schedule the gateway chain for retry 2 (5252.6).
+	if got.Status != AuditQueued || got.Retries != 2 || got.RetryAt == nil {
+		t.Fatalf("after skipping held appended fallback: status=%s retries=%d retryAt=%v, want queued retry 2", got.Status, got.Retries, got.RetryAt)
 	}
 }
