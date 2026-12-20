@@ -526,15 +526,20 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		blockRound = in.facts.uncheckedPostCheck
 		blockReason = "the follow-up mark check on the post-fix commit could not run (carried to the PR review gate)"
 	default:
+		if !in.byWaypoint && in.Review == ShipSkip {
+			if cerr := s.clearMovedHeadHold(ctx, pick.Repo, in.Head); cerr != nil {
+				s.log.WarnContext(ctx, "clear moved-head hold for explicit --skip-review", "repo", pick.Repo, "branch", in.Head, "err", cerr)
+			}
+		}
 		if rID, blk, why, cerr := s.branchUnarmedBlock(ctx, pick.Repo, in.Head, existing); cerr != nil {
 			s.log.WarnContext(ctx, "read branch unarmed hold state", "repo", pick.Repo, "branch", in.Head, "err", cerr)
 			res.UnarmedReason = "couldn't read the branch's pre-PR review hold state; kept unarmed"
 			if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
 				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold read error", "pr", existing, "err", derr)
 			}
-		} else if why == quotaSkipArmHold {
-			// The skipped head's hold (audit 4123.4): nothing of the round
-			// is carried, a review gate has no findings of it to take.
+		} else if why == quotaSkipArmHold || why == movedHeadArmHold {
+			// The skipped or moved head's hold (audit 4123.4, WP-2546): nothing
+			// of the round is carried, a review gate has no findings of it to take.
 			blockRound, blockReason, quotaHold = rID, why, true
 		} else if rID != 0 && why != "" {
 			blockRound = rID
@@ -600,7 +605,13 @@ func (s *Service) roundDecidedAt(ctx context.Context, roundID int64) int64 {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&at); err == nil && at > 0 {
 		return at
 	}
-	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, updated_at, 0) FROM work_log WHERE id = ?`, roundID).Scan(&at)
+	var movedAt int64
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, updated_at, 0),
+		coalesce(CASE WHEN before_pr != '' AND json_valid(before_pr) THEN json_extract(before_pr, '$.moved_head_at') END, 0)
+		FROM work_log WHERE id = ?`, roundID).Scan(&at, &movedAt)
+	if movedAt > at {
+		return movedAt
+	}
 	return at
 }
 
@@ -759,42 +770,29 @@ const openPRBudget = 50 * time.Second
 // openOnForge is the open pull request from head into base the forge
 // lists, or nil: one opened by an attempt whose answer never came.
 func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base string) *ForgePR {
-	prs, err := s.openBranchPRsOnForge(ctx, f, repo, head)
-	if err != nil {
+	var prs []*ForgePR
+	if hf, ok := s.Forges.(ForgeHeadPRFinder); ok {
+		list, err := hf.OpenPRsFromHead(ctx, f, repo, head)
+		if err != nil {
+			return nil
+		}
+		prs = list
+	} else if pl, ok := s.Forges.(ForgePRLister); ok {
+		list, err := pl.ListPRs(ctx, f, repo)
+		if err != nil {
+			return nil
+		}
+		prs = list
+	} else {
 		return nil
 	}
 	for _, fp := range prs {
-		if fp.BaseRef == base {
+		if fp.HeadRef == head && fp.BaseRef == base && (fp.State == "open" || fp.State == "draft") &&
+			!isForkPR(fp, repo) {
 			return fp
 		}
 	}
 	return nil
-}
-
-// openBranchPRsOnForge lists every open or draft same-repo pull request on the
-// forge whose head branch is head (regardless of base). A forge client that
-// cannot list pull requests returns nil, nil; a forge error is returned so
-// moved-head disarm paths fail closed and retry instead of missing an open PR.
-func (s *Service) openBranchPRsOnForge(ctx context.Context, f *Forge, repo, head string) ([]*ForgePR, error) {
-	var list []*ForgePR
-	var err error
-	if hf, ok := s.Forges.(ForgeHeadPRFinder); ok {
-		list, err = hf.OpenPRsFromHead(ctx, f, repo, head)
-	} else if pl, ok := s.Forges.(ForgePRLister); ok {
-		list, err = pl.ListPRs(ctx, f, repo)
-	} else {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var out []*ForgePR
-	for _, fp := range list {
-		if fp.HeadRef == head && (fp.State == "open" || fp.State == "draft") && !isForkPR(fp, repo) {
-			out = append(out, fp)
-		}
-	}
-	return out, nil
 }
 
 // unreviewedRelease says whether in opens a pull request whose pre-PR
@@ -839,9 +837,20 @@ func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo st
 // trusts the one and distrusts the other (agentOpenRecord). unarmed keeps
 // Merge automatically off it.
 func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int, unarmed bool) (int64, error) {
-	pr, err := s.recordPR(ctx, f, repo, fp, true)
+	rec := fp
+	if unarmed {
+		cp := *fp
+		cp.declineArm = true
+		rec = &cp
+	}
+	pr, err := s.recordPR(ctx, f, repo, rec, true)
 	if err != nil {
 		return 0, err
+	}
+	if unarmed {
+		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
+			return 0, err
+		}
 	}
 	agent := actor.AgentName()
 	if agent != "" && adopted && fp.Author != "" {
@@ -879,11 +888,6 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			return nil
 		})
 		if err != nil {
-			return 0, err
-		}
-	}
-	if unarmed {
-		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
 			return 0, err
 		}
 	}

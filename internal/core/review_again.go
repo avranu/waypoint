@@ -1994,17 +1994,193 @@ func normalizeFindingPath(p string) string {
 // WP-2120 / Audit #2815.1). Lifted by a newer clean review round or once the
 // round's audit was carried to a different merged PR. With neither, a head
 // whose pre-PR review was skipped for low Claude quota holds too
-// (quotaSkipArmHold), with blocking 0.
+// (quotaSkipArmHold), or whose branch moved onto an unreviewed commit after a
+// pre-PR review (movedHeadArmHold), both with blocking 0.
 func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, reason string, err error) {
 	roundID, blocking, reason, err = s.branchReviewHold(ctx, repo, branch, prID)
 	if err != nil || reason != "" {
 		return roundID, blocking, reason, err
 	}
 	held, roundID, err := s.prQuotaSkipArmHold(ctx, prID)
-	if err != nil || !held {
+	if err != nil {
 		return 0, 0, "", err
 	}
-	return roundID, 0, quotaSkipArmHold, nil
+	if held {
+		return roundID, 0, quotaSkipArmHold, nil
+	}
+	roundID, reason, err = s.branchMovedHeadHold(ctx, repo, branch, prID)
+	if err != nil || reason != "" {
+		return roundID, 0, reason, err
+	}
+	return 0, 0, "", nil
+}
+
+// movedHeadArmHold is branchUnarmedBlock's reason when a branch moved onto an
+// unreviewed commit after its pre-PR review and no newer pre-PR review or PR
+// audit has verified the head yet (WP-2546). Like quotaSkipArmHold, no
+// post-fix verifying audit of the interrupted round's checks applies.
+const movedHeadArmHold = "the branch moved onto an unreviewed commit after its pre-PR review and no audit of its head has finished"
+
+// markMovedHeadHold records on roundID that its branch moved onto an
+// unreviewed commit so branchUnarmedBlock keeps Merge automatically, the
+// automerge label, and agent MergePR off every PR from (repo, branch) —
+// whether already recorded or synced later from the forge — until a newer
+// pre-PR review or PR audit verifies the head (WP-2546).
+func (s *Service) markMovedHeadHold(ctx context.Context, roundID int64, repo, sha string) error {
+	if roundID == 0 {
+		return nil
+	}
+	now := s.nowMS()
+	repo = strings.TrimSpace(repo)
+	sha = strings.TrimSpace(sha)
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log
+			SET before_pr = json_set(before_pr,
+				'$.repo',
+				CASE WHEN coalesce(json_extract(before_pr, '$.repo'), '') = '' AND ? != ''
+					THEN ? ELSE coalesce(json_extract(before_pr, '$.repo'), '') END,
+				'$.moved_head_at',
+				CASE WHEN coalesce(json_extract(before_pr, '$.moved_head_at'), 0) > 0
+						AND (? = '' OR lower(coalesce(json_extract(before_pr, '$.moved_head_sha'), '')) = lower(?))
+					THEN json_extract(before_pr, '$.moved_head_at')
+					ELSE ? END,
+				'$.moved_head_sha',
+				CASE WHEN ? != '' THEN ? ELSE coalesce(json_extract(before_pr, '$.moved_head_sha'), '') END)
+			WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`,
+			repo, repo, sha, sha, now, sha, sha, roundID)
+		return err
+	})
+}
+
+// clearMovedHeadHold lifts moved-head holds on (repo, branch) when an agent
+// explicitly ships with --skip-review (WP-ADR176, WP-2546).
+func (s *Service) clearMovedHeadHold(ctx context.Context, repo, branch string) error {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
+		return nil
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log
+			SET before_pr = json_remove(before_pr, '$.moved_head_at', '$.moved_head_sha')
+			WHERE kind = 'review' AND before_pr != '' AND json_valid(before_pr)
+				AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
+				AND coalesce(json_extract(before_pr, '$.branch'), '') = ?
+				AND coalesce(json_extract(before_pr, '$.moved_head_at'), 0) > 0`, repo, branch)
+		return err
+	})
+}
+
+// branchMovedHeadHold reports whether (repo, branch) has an unresolved
+// moved-head hold from a pre-PR review round whose branch moved onto an
+// unreviewed commit. Lifts once a finished PR audit verifies pr.HeadSHA after
+// the move, a newer settled pre-PR review round verifies the head, or a
+// different PR from the branch merges.
+func (s *Service) branchMovedHeadHold(ctx context.Context, repo, branch string, prID int64) (roundID int64, reason string, err error) {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
+		return 0, "", nil
+	}
+	var movedAt int64
+	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, coalesce(json_extract(w.before_pr, '$.moved_head_at'), 0)
+		FROM work_log w
+		WHERE w.kind = 'review' AND w.before_pr != '' AND json_valid(w.before_pr)
+			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+			AND coalesce(json_extract(w.before_pr, '$.moved_head_at'), 0) > 0
+		ORDER BY w.id DESC LIMIT 1`, repo, branch).Scan(&roundID, &movedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("read whether the branch moved onto an unreviewed commit: %w", err)
+	}
+	var pr *PullRequest
+	if prID != 0 {
+		var perr error
+		pr, perr = s.prByID(ctx, s.db.R, prID)
+		if perr != nil && !errors.Is(perr, ErrNotFound) {
+			return 0, "", perr
+		}
+	}
+	if pr != nil {
+		if pr.HeadSHA != "" {
+			var audited bool
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits a
+				WHERE a.pr_id = ? AND a.status = ? AND coalesce(a.commit_count, -1) != 0
+					AND lower(a.ref) = lower(?) AND a.created_at >= ?)`,
+				pr.ID, AuditDone, pr.HeadSHA, movedAt).Scan(&audited); qerr != nil {
+				return 0, "", qerr
+			}
+			if audited {
+				return 0, "", nil
+			}
+		}
+		if aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, roundID); aerr == nil && aid != 0 {
+			var attachedPR int64
+			var prState string
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(a.pr_id, 0), coalesce(p.state, '')
+				FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
+				WHERE a.id = ?`, aid).Scan(&attachedPR, &prState); qerr == nil {
+				if attachedPR != 0 && attachedPR != prID && prState == "merged" {
+					return 0, "", nil
+				}
+			}
+		}
+		var mergedOther bool
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests
+			WHERE id != ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state = 'merged'
+				AND coalesce(merged_at, 0) >= ?)`,
+			prID, repo, branch, movedAt).Scan(&mergedOther); qerr != nil {
+			return 0, "", qerr
+		}
+		if mergedOther {
+			return 0, "", nil
+		}
+	}
+	var newerID int64
+	var newerBPRaw string
+	qerr := s.db.R.QueryRowContext(ctx, `SELECT w.id, w.before_pr
+		FROM work_log w
+		WHERE w.id > ? AND w.kind = 'review' AND w.state = 'done'
+			AND w.before_pr != '' AND json_valid(w.before_pr)
+			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+			AND w.audit_note NOT LIKE ?
+			AND coalesce(json_extract(w.before_pr, '$.moved_head_at'), 0) = 0
+			AND coalesce(json_extract(w.before_pr, '$.cap_blocking'), 0) = 0
+			AND coalesce(json_extract(w.before_pr, '$.unchecked_post_check'), 0) = 0
+			AND NOT EXISTS (SELECT 1 FROM review_quota_events e WHERE e.round_id = w.id AND e.strategy = ?)
+			AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id AND d.arm IN (?, ?, ?))
+		ORDER BY w.id DESC LIMIT 1`,
+		roundID, repo, branch, "%"+quotaSkippedNote+"%", QuotaStrategySkipped, AgainReview, AgainProbe, AgainCap).Scan(&newerID, &newerBPRaw)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return 0, "", fmt.Errorf("read newer pre-PR review round for moved-head hold: %w", qerr)
+	}
+	if qerr == nil && newerID != 0 {
+		aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, newerID)
+		if aerr != nil {
+			return 0, "", aerr
+		}
+		if aid != 0 {
+			ca, cerr := s.auditRow(ctx, aid)
+			if cerr != nil {
+				return 0, "", cerr
+			}
+			if ca != nil && ca.Status == AuditDone && !ca.readNothing() {
+				if lerr := s.loadFindings(ctx, ca); lerr != nil {
+					return 0, "", lerr
+				}
+				if len(s.roundTodo(ctx, ca)) == 0 {
+					var newerBP beforePR
+					if json.Unmarshal([]byte(newerBPRaw), &newerBP) == nil {
+						reviewed := s.reviewedHead(ctx, &roundRow{id: newerID}, &newerBP)
+						if pr == nil || (pr.HeadSHA != "" && reviewed != "" && sameSHA(reviewed, pr.HeadSHA)) {
+							return 0, "", nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return roundID, movedHeadArmHold, nil
 }
 
 // quotaSkipArmHold is branchUnarmedBlock's reason for a pull request whose
@@ -2372,7 +2548,7 @@ func (s *Service) uncheckedPostCheckNeedsAudit(ctx context.Context, pr *PullRequ
 		return false, 0, nil
 	}
 	roundID, blk, why, err := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID)
-	if err != nil || why == "" || why == quotaSkipArmHold || blk != 0 || roundID == 0 {
+	if err != nil || why == "" || why == quotaSkipArmHold || why == movedHeadArmHold || blk != 0 || roundID == 0 {
 		return false, 0, err
 	}
 	st, err := s.roundPostCheckState(ctx, pr, roundID)
@@ -3871,6 +4047,7 @@ func (bp *beforePR) clearShip() {
 	bp.CapNotified = false
 	bp.UncheckedPostCheck = false
 	bp.DecidedHeadSHA = ""
+	bp.MovedHeadAt, bp.MovedHeadSHA = 0, ""
 	bp.LoopEscalation = nil
 	bp.facts = nil
 }
