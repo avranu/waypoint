@@ -22,8 +22,8 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // tokenUse is what a CLI reports about its use, when it reports.
@@ -51,16 +51,18 @@ func (t *tokenUse) add(o tokenUse) {
 
 // cliDriver is how one CLI is run and its output read.
 type cliDriver struct {
-	args      []string
-	stdin     string
-	keepKeys  bool
-	env       map[string]string
-	line      func(line []byte, out *logSink)
-	finish    func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
-	isStream  bool
-	errLine   func(line []byte) error
-	sessionID string
-	calls     *callClock
+	args        []string
+	stdin       string
+	keepKeys    bool
+	env         map[string]string
+	line        func(line []byte, out *logSink)
+	finish      func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
+	isStream    bool
+	errLine     func(line []byte) error
+	sessionID   string
+	calls       *callClock
+	close       func()
+	servedModel func() string
 }
 
 // runnerCacheDir is where clones and work trees live.
@@ -275,6 +277,9 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		}
 		return res
 	}
+	if drv.close != nil {
+		defer drv.close()
+	}
 	raised := ""
 	if in.EscalatedFrom != "" {
 		raised = fmt.Sprintf("Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
@@ -340,6 +345,15 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 			}
 			if n := drv.calls.TotalPollCalls(); n > 0 {
 				res["poll_calls"] = n
+			}
+		}
+		if drv.servedModel != nil {
+			if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+				if opencode.IsOpenLLMs(sm) {
+					res["served_model"] = sm
+				} else {
+					res["served_model"] = openLLMsProviderPrefix + sm
+				}
 			}
 		}
 		if preConflict != nil && len(preConflict.files) > 0 {
@@ -462,8 +476,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		if path, err = exec.LookPath(bin); err != nil {
 			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't installed on this machine.", bin), Result: faultResult("cli")}
 		}
-		if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
-			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't signed in on this machine: run %s", bin, signInHint(in.CLI)), Result: faultResult("cli")}
+		openLLMsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
+		if !openLLMsOpencode {
+			if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
+				return outcome{State: "failed", Error: fmt.Sprintf("%s isn't signed in on this machine: run %s", bin, signInHint(in.CLI)), Result: faultResult("cli")}
+			}
 		}
 	}
 	ctx, cancel, clock := p.jobClock(ctx, run, in.WorkTimeout)
@@ -752,6 +769,15 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		}
 		if n := drv.calls.TotalPollCalls(); n > 0 {
 			result["poll_calls"] = n
+		}
+	}
+	if drv != nil && drv.servedModel != nil {
+		if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+			if opencode.IsOpenLLMs(sm) {
+				result["served_model"] = sm
+			} else {
+				result["served_model"] = openLLMsProviderPrefix + sm
+			}
 		}
 	}
 	if preConflict != nil && len(preConflict.files) > 0 {
