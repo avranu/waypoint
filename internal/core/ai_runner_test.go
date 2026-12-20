@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -602,5 +603,32 @@ func TestBotReviewSkipsRemovedAndDisabledRunnerOwner(t *testing.T) {
 	cmdRuns, err := ae.s.ListAutomationRuns(ae.ctx, ae.admin, cmdAuto.ID, 5, 0)
 	if err != nil || len(cmdRuns) != 1 || ae.runStatus(cmdRuns[0]).Status != RunFailed {
 		t.Fatalf("removed saver run_command runs = %+v (err=%v), want 1 failed run", cmdRuns, err)
+	}
+}
+
+// WP-2566 / WP-2617: repeated JSON blocks or prose braces still decode to the
+// last fitting top-level JSON object.
+func TestDecodeRunnerAnswerRepeated(t *testing.T) {
+	var got struct {
+		Summary string `json:"summary"`
+	}
+	text := "{\"findings\":[],\"summary\":\"first\"} ```json { \"summary\": \"second\" } ``` Blocked: finish denied. ```json { \"summary\": \"last\" } ```"
+	if err := decodeRunnerAnswer(map[string]any{"answer": text}, &got); err != nil || got.Summary != "last" {
+		t.Errorf("repeated answer: %v, summary %q, want last", err, got.Summary)
+	}
+	got.Summary = ""
+	if err := decodeRunnerAnswer(map[string]any{"answer": "Here it is: {\"summary\":\"one\"}"}, &got); err != nil || got.Summary != "one" {
+		t.Errorf("one document: %v, summary %q", err, got.Summary)
+	}
+	if err := decodeRunnerAnswer(map[string]any{"answer": "nothing { here"}, &got); err == nil {
+		t.Error("no JSON read as an answer")
+	}
+	split := map[string]any{"answer": "{\"findings\":[{\"title\":\"t\",\"path\":\"a.go\",\"severity\":\"low\",\"problem\":\"p\"}]} ```json { \"summary\": \"s\" } ```"}
+	a, err := parseAuditAnswer(split)
+	if err != nil || a == nil || a.raised != 1 {
+		t.Errorf("split answer: %v, %+v, want its one finding", err, a)
+	}
+	if _, err := parseAuditAnswer(map[string]any{"answer": "{\"summary\":\"a\"} and {\"summary\":\"b\"}"}); !errors.Is(err, errNoFindingsList) {
+		t.Errorf("no findings list anywhere: %v, want errNoFindingsList", err)
 	}
 }

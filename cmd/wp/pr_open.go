@@ -43,6 +43,7 @@ type prOpenFlags struct {
 	sf                                          scopeFlags
 	title, body, file, issue, repo, base, check *string
 	draft, ready, noPush, urgent                *bool
+	allowDuplicate                              *bool
 	review, pr, force                           *bool
 	skipReview                                  *string
 	skipGiven                                   *bool
@@ -58,23 +59,24 @@ func addPROpenFlags(fs *flag.FlagSet) prOpenFlags {
 	fs.Var(&funcFlag{func(v string) error { *skip, *skipGiven = v, true; return nil }},
 		"skip-review", "open the pull request without the task's review, for this `REASON`")
 	f := prOpenFlags{
-		sf:         addScopeFlags(fs),
-		title:      fs.String("title", "", "the `TITLE` (default: from the issue or commits)"),
-		body:       fs.String("body", "", "your own description instead of Waypoint's (`MARKDOWN`); rarely needed"),
-		file:       fs.String("file", "", "read your own description from `FILE` (- for stdin); rarely needed"),
-		issue:      fs.String("issue", "", "link this issue `KEY`"),
-		repo:       fs.String("repo", "", "the `REPO` (owner/name; default: the git remote)"),
-		base:       fs.String("base", "", "open it into `BRANCH` (default: the repo's default; the branch of an open pull request this is built on)"),
-		check:      fs.String("checks", "", "the \"Checks run\" `TEXT`"),
-		draft:      fs.Bool("draft", false, "open a draft (ship: not armed or babysat)"),
-		ready:      fs.Bool("ready", false, "open ready, not as a \"WIP:\" draft"),
-		noPush:     fs.Bool("no-push", false, "don't push the branch first"),
-		urgent:     fs.Bool("urgent", false, "skip the CI line, which slows every repo's CI on that machine: almost never; for cases like a fix to stuck CI, not an issue's priority"),
-		review:     fs.Bool("review", false, "push and schedule the task's adversarial review; the pull request opens after it"),
-		pr:         fs.Bool("pr", false, "same as plain wp ship (kept for older prompts)"),
-		force:      fs.Bool("force", false, "with --review: review again, even with nothing committed since the last review"),
-		skipReview: skip,
-		skipGiven:  skipGiven,
+		sf:             addScopeFlags(fs),
+		title:          fs.String("title", "", "the `TITLE` (default: from the issue or commits)"),
+		body:           fs.String("body", "", "your own description instead of Waypoint's (`MARKDOWN`); rarely needed"),
+		file:           fs.String("file", "", "read your own description from `FILE` (- for stdin); rarely needed"),
+		issue:          fs.String("issue", "", "link this issue `KEY`"),
+		repo:           fs.String("repo", "", "the `REPO` (owner/name; default: the git remote)"),
+		base:           fs.String("base", "", "open it into `BRANCH` (default: the repo's default; the branch of an open pull request this is built on)"),
+		check:          fs.String("checks", "", "the \"Checks run\" `TEXT`"),
+		draft:          fs.Bool("draft", false, "open a draft (ship: not armed or babysat)"),
+		ready:          fs.Bool("ready", false, "open ready, not as a \"WIP:\" draft"),
+		noPush:         fs.Bool("no-push", false, "don't push the branch first"),
+		urgent:         fs.Bool("urgent", false, "skip the CI line, which slows every repo's CI on that machine: almost never; for cases like a fix to stuck CI, not an issue's priority"),
+		allowDuplicate: fs.Bool("allow-duplicate", false, "allow opening/arming even if this issue already has another non-stacked open pull request in the same repo"),
+		review:         fs.Bool("review", false, "push and schedule the task's adversarial review; the pull request opens after it"),
+		pr:             fs.Bool("pr", false, "same as plain wp ship (kept for older prompts)"),
+		force:          fs.Bool("force", false, "with --review: review again, even with nothing committed since the last review"),
+		skipReview:     skip,
+		skipGiven:      skipGiven,
 	}
 	short(fs, "f", "file")
 	hideFlags(fs, "checks", "no-push")
@@ -437,7 +439,11 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	case (d.State == "draft" && !d.WipAuto) || *f.draft:
 		note("draft, not armed")
 	default:
-		raw, err := c.call("POST", fmt.Sprintf("/api/v1/pulls/%d/merge", d.ID), map[string]any{"when_ready": true})
+		mergeReq := map[string]any{"when_ready": true}
+		if f.allowDuplicate != nil && *f.allowDuplicate {
+			mergeReq["allow_duplicate"] = true
+		}
+		raw, err := c.call("POST", fmt.Sprintf("/api/v1/pulls/%d/merge", d.ID), mergeReq)
 		if err != nil {
 			return false, fmt.Errorf("opened %s but couldn't arm it: %w", d.URL, err)
 		}
@@ -794,7 +800,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		stacked = stackBranches(parents)
 	}
 	req := map[string]any{"stacked_on": stacked, "head": branch, "base": *f.base, "title": text, "body": body, "draft": *f.draft, "ready": *f.ready, "issue": key, "for": f.finishing, "also": f.also, "repo": repo, "urgent": *f.urgent,
-		"review": intent, "reason": strings.TrimSpace(*f.skipReview), "force": *f.force}
+		"allow_duplicate": f.allowDuplicate != nil && *f.allowDuplicate, "review": intent, "reason": strings.TrimSpace(*f.skipReview), "force": *f.force}
 	f.addShipWords(req)
 	if ct, err := localGit("log", "-1", "--format=%ct", "HEAD"); err == nil {
 		if t, err := strconv.ParseInt(strings.TrimSpace(ct), 10, 64); err == nil {

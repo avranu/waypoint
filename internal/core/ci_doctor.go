@@ -92,7 +92,7 @@ type CIBottleneck struct {
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
 	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow
+	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow
 	Repo   string `json:"repo,omitempty"`
 	PR     int    `json:"pr,omitempty"`
 	Title  string `json:"title"`
@@ -397,11 +397,11 @@ type CIWorkPR struct {
 // the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
 // Whole. A variable so the tests can shorten it.
 var ciDoctorBudgets = struct {
-	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn, VerifyHolds time.Duration
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn, VerifyHolds, Duplicates time.Duration
 }{
 	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
 	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
-	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second, VerifyHolds: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second, VerifyHolds: 10 * time.Second, Duplicates: 10 * time.Second,
 }
 
 // doctorSteps times the doctor's steps and keeps what each couldn't read.
@@ -679,11 +679,24 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 		})
 	})
 	var verifyFindings []CIFinding
+	var dupFindings []CIFinding
 	side(func() {
 		t.step(s, ctx, "verify_holds", "the stuck pull request audit holds", bud.VerifyHolds, func(c context.Context) error {
 			var err error
 			verifyFindings, err = s.doctorVerifyAuditHolds(c, now, visibleIn(c))
 			return err
+		})
+	})
+	side(func() {
+		t.step(s, ctx, "duplicates", "duplicate and unclosed superseded pull requests", bud.Duplicates, func(c context.Context) error {
+			vis := visibleIn(c)
+			issueDups, err1 := s.doctorDuplicateIssuePRs(c, vis)
+			clashDups, err2 := s.doctorRenumberClashes(c, vis)
+			unclosedSup, err3 := s.doctorUnclosedSupersededPRs(c, vis)
+			dupFindings = append(dupFindings, issueDups...)
+			dupFindings = append(dupFindings, clashDups...)
+			dupFindings = append(dupFindings, unclosedSup...)
+			return firstErr(err1, err2, err3)
 		})
 	})
 	wg.Wait()
@@ -700,6 +713,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	extra = append(extra, auditFindings...)
 	extra = append(extra, churnFindings...)
 	extra = append(extra, verifyFindings...)
+	extra = append(extra, dupFindings...)
 	if len(t.missing) > 0 {
 		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
 			Detail: "What follows is what was read; what is missing is not reported as fine.", Next: "wp ci doctor, again in a minute"})

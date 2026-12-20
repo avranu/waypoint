@@ -35,7 +35,7 @@ func (h *hookReceiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func TestWebhookDeliveryLogAndReplay(t *testing.T) {
 	e := newEnv(t)
-	e.s.http = EgressPolicy{AllowLoopback: true}.client(0)
+	e.s.http = EgressPolicy{AllowLoopback: true}.Client(0)
 	rec := &hookReceiver{status: 400}
 	srv := httptest.NewServer(rec)
 	defer srv.Close()
@@ -94,7 +94,7 @@ func TestWebhookDeliveryLogAndReplay(t *testing.T) {
 
 func TestWebhookDeliveryAccess(t *testing.T) {
 	e := newEnv(t)
-	e.s.http = EgressPolicy{AllowLoopback: true}.client(0)
+	e.s.http = EgressPolicy{AllowLoopback: true}.Client(0)
 	rec := &hookReceiver{status: 200}
 	srv := httptest.NewServer(rec)
 	defer srv.Close()

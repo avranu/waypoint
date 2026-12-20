@@ -112,7 +112,10 @@ type ExternalLink struct {
 	// Via is how a forge link was made (WP-379): "added" (by hand, or wp
 	// ship), or the place in the item's text naming it as the issue's own
 	// work (branch, title, body, subject); "" for links from before.
-	Via     string `json:"via,omitempty"`
+	Via string `json:"via,omitempty"`
+	// Warning carries non-fatal notices from AddLink (e.g., linking a second
+	// non-stacked open pull request in the same repo to an issue; WP-2511).
+	Warning string `json:"warning,omitempty"`
 	forgeID int64
 }
 
@@ -827,6 +830,24 @@ func (s *Service) AddLink(ctx context.Context, actor *Actor, issueRef, rawURL, t
 	})
 	if err != nil {
 		return nil, err
+	}
+	if l.Kind == "pull" && l.URL != "" && l.Repo != "" && l.Number != nil {
+		var prID int64
+		_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM (
+			SELECT p.id FROM pull_requests p WHERE p.url = ? AND p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.outside = 0
+			UNION
+			SELECT p.id FROM pull_requests p JOIN forges f ON f.id = p.forge_id
+				WHERE p.repo = ? COLLATE NOCASE AND p.number = ? AND p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.outside = 0
+				  AND f.base_url != '' AND instr(lower(?), lower(rtrim(f.base_url, '/')) || '/') = 1
+		) ORDER BY id DESC LIMIT 1`,
+			l.URL, l.Repo, *l.Number, l.URL).Scan(&prID)
+		if prID != 0 {
+			if pr, perr := s.prByID(ctx, s.db.R, prID); perr == nil {
+				if conflicts, derr := s.duplicateIssueConflicts(ctx, ctx, pr.ForgeID, pr.Repo, pr.ID, pr.HeadRef, pr.BaseRef, nil, []int64{issueID}, false); derr == nil && len(conflicts) > 0 {
+					l.Warning = formatDuplicateLinkWarning(pr.Repo, pr.Number, conflicts)
+				}
+			}
+		}
 	}
 	if l.Number != nil && l.Provider != "url" {
 		s.goBG(func() {

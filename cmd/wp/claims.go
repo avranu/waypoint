@@ -291,7 +291,17 @@ func cmdPRLink(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	return c.emit(raw, func() string { return fmt.Sprintf("Linked %s#%d to %s", d.Repo, d.Number, key) })
+	var res struct {
+		Warning string `json:"warning"`
+	}
+	_ = jsonInto(raw, &res)
+	return c.emit(raw, func() string {
+		s := fmt.Sprintf("Linked %s#%d to %s", d.Repo, d.Number, key)
+		if res.Warning != "" {
+			s += "\nWarning: " + res.Warning
+		}
+		return s
+	})
 }
 
 func cmdPRUnlink(c *cli, args []string) error {

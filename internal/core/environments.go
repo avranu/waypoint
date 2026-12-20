@@ -263,17 +263,6 @@ func validEnvURL(what, raw string) error {
 	return nil
 }
 
-// validDevEnvURL checks a project's dev environment pattern.
-func validDevEnvURL(pattern string) error {
-	if pattern == "" {
-		return nil
-	}
-	if !strings.Contains(pattern, "{name}") {
-		return invalid("the dev environment address needs {name} in it, like https://{name}.dev.example.com")
-	}
-	return validEnvURL("the dev environment address", strings.ReplaceAll(pattern, "{name}", "x"))
-}
-
 func devEnvURL(pattern, name string) string {
 	if pattern == "" {
 		return ""

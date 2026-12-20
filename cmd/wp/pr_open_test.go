@@ -407,7 +407,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 
 	claimAt(dir, want.Key)
 	branch("no-key-2")
-	out = e.wp("pr", "open")
+	out = e.wp("pr", "open", "--allow-duplicate")
 	if !strings.Contains(out, "Linked to "+want.Key+" (claim)") {
 		t.Errorf("claim not used:\n%s", out)
 	} else if !strings.Contains(out, "the task taken here") {
@@ -418,7 +418,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "main")
 	sh(t, dir, "checkout", "-q", "-b", "no-key-2b")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix "+want.Key+" properly")
-	out = e.wp("pr", "open")
+	out = e.wp("pr", "open", "--allow-duplicate")
 	if !strings.Contains(out, "Linked to "+want.Key+" (commit)") || strings.Contains(out, stale.Key) {
 		t.Errorf("a stale claim outranked the commits:\n%s", out)
 	}
@@ -426,7 +426,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "main")
 	sh(t, dir, "checkout", "-q", "-b", "no-key-2c")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Also "+stale.Key+" and "+want.Key)
-	if out = e.wp("pr", "open"); !strings.Contains(out, "Linked to "+want.Key+" (claim)") {
+	if out = e.wp("pr", "open", "--allow-duplicate"); !strings.Contains(out, "Linked to "+want.Key+" (claim)") {
 		t.Errorf("a claim named in the commits wasn't used:\n%s", out)
 	}
 
@@ -476,7 +476,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "main")
 	sh(t, dir, "checkout", "-q", "-b", "no-key-7")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Part of "+want.Key)
-	if out = e.wp("pr", "open"); !strings.Contains(out, "Linked to "+want.Key+" (commit)") {
+	if out = e.wp("pr", "open", "--allow-duplicate"); !strings.Contains(out, "Linked to "+want.Key+" (commit)") {
 		t.Errorf("commit key not used:\n%s", out)
 	}
 	claimAt(dir, want.Key)
@@ -485,7 +485,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Merge pull request 'Other work ("+stale.Key+")'")
 	branch("no-key-7b")
 	sh(t, dir, "merge", "-q", "--no-ff", "forge-main", "-m", "Merge branch 'main' into no-key-7b")
-	if out = e.wp("pr", "open"); !strings.Contains(out, "Linked to "+want.Key+" (claim)") || strings.Contains(out, stale.Key) {
+	if out = e.wp("pr", "open", "--allow-duplicate"); !strings.Contains(out, "Linked to "+want.Key+" (claim)") || strings.Contains(out, stale.Key) {
 		t.Errorf("a key from merged-in main commits was linked:\n%s", out)
 	}
 
@@ -585,7 +585,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	branch("no-key-9")
 	first := prNum(e.wp("ship"))
 	branch("no-key-10")
-	second := prNum(e.wp("pr", "open", "--issue", two.Key))
+	second := prNum(e.wp("pr", "open", "--issue", two.Key, "--allow-duplicate"))
 	e.wp("pr", "link", first, task.Key)
 	for _, k := range []string{task.Key, two.Key} {
 		if out = e.wp("pr", "unlink", first, k); !strings.Contains(out, "Unlinked robin/waypoint#"+first+" from "+k) || strings.Count(out, "Unlinked") != 1 {
@@ -642,7 +642,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "main")
 	sh(t, dir, "checkout", "-q", "-b", "stack-parent")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Parent work for "+want.Key)
-	e.wp("pr", "open")
+	e.wp("pr", "open", "--allow-duplicate")
 	sh(t, dir, "checkout", "-q", "-b", "stack-child")
 	opened := len(fg.created)
 	if out, code := e.run("pr", "open"); code != 2 || !strings.Contains(out, "no commits of its own") || !strings.Contains(out, "origin/stack-parent") || len(fg.created) != opened {

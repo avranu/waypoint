@@ -16,7 +16,7 @@ const tokenAnswer = `{"points": 3, "confidence": "high", "reason": "small"}`
 func tokenEnv(t *testing.T, kind, base string) (*env, []ChainModel) {
 	t.Helper()
 	e := newEnv(t)
-	e.s.LLM = &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(10 * time.Second)}
+	e.s.LLM = &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
 	name := "tokens " + kind
 	p, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{Name: &name, Kind: &kind, BaseURL: &base})
 	if err != nil {

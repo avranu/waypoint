@@ -127,21 +127,24 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 		s.applyOutside(ctx, actor, r, files, machine, choice)
 		return
 	}
-	canPR := false
-	if r.projectID.Valid {
-		role, rerr := s.projectRole(ctx, s.db.R, actor, r.projectID.Int64)
-		if rerr != nil {
-			if readFault(rerr) {
-				s.log.WarnContext(ctx, "project role failed", "projectid", r.projectID.Int64, "err", rerr)
-			}
-		}
-		canPR = role >= RoleEditor
-	}
+	canPR := s.canOpenPR(ctx, s.db.R, actor, r)
+	rn := s.runnerOnMachine(ctx, actor.ID(), machine)
+	cleanCwd, isWT := isJobWorktree(cwd, rn)
 	auto := choice == ""
 	path := choice
 	if auto {
 		path = "pr"
-		if cwd != "" && runnerOnline(ctx, s, actor.ID(), machine) {
+		canRun := cwd != "" && !isWT && runnerOnline(ctx, s, actor.ID(), machine)
+		if canRun && rn != nil && canPR {
+			checkDir := cwd
+			if cleanCwd != "" {
+				checkDir = cleanCwd
+			}
+			if !dirAllowed(checkDir, rn.AllowedDirs) {
+				canRun = false
+			}
+		}
+		if canRun {
 			path = "runner"
 		}
 	}
@@ -153,6 +156,16 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 		if cwd == "" {
 			if !auto || !canPR {
 				fail(RequestFailed, "This request has no worktree to apply in (it didn't come from a session); open a PR instead", RequestResult{})
+				return
+			}
+			path = "pr"
+		} else if isWT {
+			if !canPR {
+				fail(RequestFailed, jobWorktreeNoPRMessage(cleanCwd, machine), RequestResult{})
+				return
+			}
+			if !auto {
+				fail(RequestFailed, fmt.Sprintf("This change was filed from temporary runner job worktree %s, which is removed when the job ends; open a PR instead", cleanCwd), RequestResult{})
 				return
 			}
 			path = "pr"
@@ -180,6 +193,10 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 		}
 	}
 	if !canPR {
+		if isWT {
+			fail(RequestFailed, jobWorktreeNoPRMessage(cleanCwd, machine), RequestResult{})
+			return
+		}
 		fail(RequestFailed, "You need to edit the project to open a PR for this; connect a runner instead", RequestResult{})
 		return
 	}
@@ -200,6 +217,26 @@ func (s *Service) applyChange(ctx context.Context, actor *Actor, id int64, choic
 	}
 }
 
+// canOpenPR is whether actor can have the change r opened as a pull request:
+// its files are in a repository, and actor can edit the project it belongs to.
+func (s *Service) canOpenPR(ctx context.Context, q queryer, actor *Actor, r *Request) bool {
+	if !r.projectID.Valid || (len(r.files) > 0 && r.files[0].Outside) {
+		return false
+	}
+	role, err := s.projectRole(ctx, q, actor, r.projectID.Int64)
+	if err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "project role failed", "projectid", r.projectID.Int64, "err", err)
+	}
+	return role >= RoleEditor
+}
+
+// jobWorktreeNoPRMessage is why a change filed from a runner job's worktree
+// can't be applied at all: the worktree is gone, and no pull request can be
+// opened for it either.
+func jobWorktreeNoPRMessage(dir, machine string) string {
+	return fmt.Sprintf("This change was filed from temporary runner job worktree %s (removed when the job ends), so it can't be applied on %s; you need edit access to a project with a repository attached to open a PR instead", dir, cmp(machine, "the runner"))
+}
+
 // applyOutside applies a change to files outside any git repository: only
 // through a runner on the machine that asked, as a plain write.
 func (s *Service) applyOutside(ctx context.Context, actor *Actor, r *Request, files []FileChange, machine, choice string) {
@@ -215,6 +252,10 @@ func (s *Service) applyOutside(ctx context.Context, actor *Actor, r *Request, fi
 		return
 	}
 	dir := path.Dir(r.files[0].Path)
+	if clean, isWT := isJobWorktree(dir, s.runnerOnMachine(ctx, actor.ID(), machine)); isWT {
+		fail(fmt.Sprintf("This change targets temporary runner job worktree %s, which is removed when the job ends", clean))
+		return
+	}
 	for i := range files {
 		files[i].Path = path.Base(files[i].Path)
 	}
