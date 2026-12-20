@@ -527,18 +527,19 @@ type CIHistoryStats struct {
 	OpenMergeP50 *int64 `json:"open_merge_p50"`
 	// First-attempt CI pass rate: full-tier runs with a verdict (passed,
 	// failed, or cancelled and known to have failed first: cancelledRunFate)
-	// that passed on their first attempt without any prior failure or rerun
-	// (full-tier ci_jobs failure/cancel, an earlier run of the same
-	// workflow+SHA that didn't pass, ci_heads.manual_reruns, or
-	// queue_stacks.reran) (WP-2520).
+	// that passed on their first attempt: no job of the run failed before a
+	// re-run in place (passedRunEarlier), no earlier run of the same
+	// workflow+SHA didn't pass, and nothing re-ran its failed jobs
+	// (ci_heads.manual_reruns, queue_stacks.reran) (WP-2520).
 	FirstAttemptTotal  int      `json:"first_attempt_total,omitempty"`
 	FirstAttemptPassed int      `json:"first_attempt_passed,omitempty"`
 	FirstAttemptRate   *float64 `json:"first_attempt_rate,omitempty"`
 	// FirstAttemptUnverified are the first attempts that ended cancelled
-	// with nothing kept to say whether a step failed first (a fail-fast
-	// failure) or they were only stopped: the log isn't read yet, or the
-	// forge no longer has it. They are in neither side of the rate, and are
-	// counted here so the rate is never read as covering them.
+	// (the run, or the attempt a re-run in place then replaced) with nothing
+	// kept to say whether a step failed first (a fail-fast failure) or they
+	// were only stopped: the log isn't read yet, or the forge no longer has
+	// it. They are in neither side of the rate, and are counted here so the
+	// rate is never read as covering them.
 	FirstAttemptUnverified int `json:"first_attempt_unverified,omitempty"`
 	// Main-branch green rate: full-tier push runs on the default branch
 	// with a verdict (as above) that passed (WP-2520).
@@ -635,11 +636,9 @@ func (a *ciStatsAcc) done() CIHistoryStats {
 	return st
 }
 
-// ciRunJobs is what a run's full-tier jobs (ci_jobs) say of it.
+// ciRunJobs is what a run's full-tier jobs (ci_jobs) say of it. A re-run in
+// place keeps the jobs of the attempt before it, so they are every attempt's.
 type ciRunJobs struct {
-	// hadPriorFailure: a job of it failed or was cancelled, so a pass came
-	// from a re-run in place.
-	hadPriorFailure bool
 	// failed: a job failed, or was cancelled after a step of its own failed
 	// (step_failed = 1).
 	failed bool
@@ -679,9 +678,10 @@ const (
 //     is waited for, nothing answers in its place; one older than that window
 //     may stay unverified;
 //   - failed, when no log of its own is left to ask (none kept, or the forge
-//     no longer has them) and proof says a job failed first at its commit
-//     (commitFailed): a check Waypoint read as failed-then-stopped, or the
-//     merge line's candidate there failed;
+//     no longer has them) and proof says a job of it failed first
+//     (commitFailed): a check Waypoint read as failed-then-stopped at its
+//     commit, or the merge line's candidate there failed, and no other run
+//     there can be the one that proof is of (ciCommitProofOwners);
 //   - unverified otherwise. Counting those as failures would call every
 //     stopped run red, and dropping them silently would hide every fail-fast
 //     failure whose log is gone, so they are counted apart.
@@ -702,6 +702,50 @@ func cancelledRunFate(js *ciRunJobs, started, commitFailed bool) int {
 		return ciCancelFailed
 	}
 	return ciCancelUnverified
+}
+
+// commitProofWanted: nothing of a cancelled run's own says how it ended, so
+// only proof of a failure at its commit could call it failed.
+func commitProofWanted(js *ciRunJobs, started bool) bool {
+	return cancelledRunFate(js, started, false) == ciCancelUnverified &&
+		cancelledRunFate(js, started, true) == ciCancelFailed
+}
+
+// ciCommitProof is who, of the runs at one commit, proof of a failure there
+// can be of.
+type ciCommitProof struct {
+	// own: a run there failed by its own word (it ended failed, or a job of
+	// it did), so the proof is of that run.
+	own bool
+	// wanting: the cancelled runs there with no word of their own
+	// (commitProofWanted).
+	wanting int
+}
+
+// sole: the proof is of the one run there that wants it. With a run that
+// failed on its own it is that run's, and with several wanting it nothing
+// says which of them failed and which were stopped with it, so none of them
+// is called failed on it: they stay unverified.
+func (p *ciCommitProof) sole() bool {
+	return p != nil && !p.own && p.wanting == 1
+}
+
+// passedRunEarlier says what came before the pass of a run that ended
+// passed, from its own jobs: failed, when a job of it failed or was
+// cancelled after a step of its own failed, so a re-run in place made it
+// pass; unverified, when a job of it was cancelled and its log isn't read
+// yet or the forge no longer has it, so nothing says whether the attempt
+// before the re-run failed or was only stopped. Neither when no job of it
+// was cancelled, or every one that was is read as only stopped: that attempt
+// was no attempt, as a run that was only stopped is none (cancelledRunFate).
+func passedRunEarlier(js *ciRunJobs) (failed, unverified bool) {
+	switch {
+	case js == nil:
+		return false, false
+	case js.failed:
+		return true, false
+	}
+	return false, js.cancelled > js.onlyStopped
 }
 
 // isRevertTitle reports whether a pull request or commit title describes a
@@ -929,13 +973,10 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 				js = &ciRunJobs{}
 				runJobs[rjk] = js
 			}
-			// Any failed or cancelled non-skipped full-tier job on a run means
-			// a later status='success' on that run came from an in-place rerun
-			// (including fail-fast cancelled jobs before or after
-			// readStepFailed runs).
-			if status == "failure" || status == "cancelled" {
-				js.hadPriorFailure = true
-			}
+			// A failed job, or one cancelled after a step of its own failed,
+			// on a run that then passed is an attempt a re-run in place
+			// replaced; a cancelled one says so only once its log is read
+			// (passedRunEarlier, cancelledRunFate).
 			if status == "failure" || (stepFailed.Valid && stepFailed.Int64 == 1) {
 				js.failed = true
 			}
@@ -1073,6 +1114,30 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		return nil, err
 	}
 
+	// Proof of a failure at a commit is of one run there, never of each
+	// (cancelledRunFate).
+	commitProof := map[string]*ciCommitProof{}
+	for _, r := range ciRuns {
+		if r.sk == "" {
+			continue
+		}
+		js := runJobs[r.rk+"|"+strconv.FormatInt(r.num, 10)]
+		own := r.status == "failure" || (js != nil && js.failed)
+		wants := !own && r.status == "cancelled" && commitProofWanted(js, r.began.Valid && r.began.Int64 > 0)
+		if !own && !wants {
+			continue
+		}
+		p := commitProof[r.sk]
+		if p == nil {
+			p = &ciCommitProof{}
+			commitProof[r.sk] = p
+		}
+		p.own = p.own || own
+		if wants {
+			p.wanting++
+		}
+	}
+
 	type mainPrev struct {
 		red bool
 		sha string
@@ -1095,7 +1160,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		effectiveFailed, unverified := status == "failure", false
 		if status == "cancelled" {
 			switch cancelledRunFate(js, began.Valid && began.Int64 > 0,
-				sk != "" && (aux.selfStoppedSHA[sk] || aux.failedStacks[sk])) {
+				sk != "" && (aux.selfStoppedSHA[sk] || aux.failedStacks[sk]) && commitProof[sk].sole()) {
 			case ciCancelFailed:
 				effectiveFailed = true
 			case ciCancelUnverified:
@@ -1113,10 +1178,22 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		// made it pass, or nothing says how it ended), no later run of the
 		// two is a first attempt: a pass after an unverified cancel isn't
 		// credited as one, as it isn't after a failure.
+		//
+		// A run that passed after a re-run in place is asked the same of the
+		// attempt before it, never assumed: its failed jobs, or a re-run of
+		// failed jobs recorded for its commit, say the first attempt failed;
+		// a cancelled job whose log is read as only stopped says there was
+		// none before the pass; one with no log read is unverified, in
+		// neither side of the rate like a cancelled run with no verdict.
 		hadPriorWFSHAFailure := wfSHAKey != "" && priorFailedWFSHA[wfSHAKey]
+		earlierFailed, earlierUnverified := false, false
+		if status == "success" {
+			earlierFailed, earlierUnverified = passedRunEarlier(js)
+		}
+		reran := sk != "" && (aux.manualReruns[sk] > 0 || aux.candReruns[sk])
 		firstPass := status == "success" && !hadPriorWFSHAFailure &&
-			(js == nil || !js.hadPriorFailure) &&
-			(sk == "" || (aux.manualReruns[sk] == 0 && !aux.candReruns[sk]))
+			!earlierFailed && !earlierUnverified && !reran
+		firstUnverified := unverified || (earlierUnverified && !earlierFailed && !reran)
 		if ((counted && !firstPass) || unverified) && wfSHAKey != "" {
 			priorFailedWFSHA[wfSHAKey] = true
 		}
@@ -1143,13 +1220,13 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		if !hadPriorWFSHAFailure {
 			for _, a := range buckets {
 				switch {
+				case firstUnverified:
+					a.st.FirstAttemptUnverified++
 				case counted:
 					a.st.FirstAttemptTotal++
 					if firstPass {
 						a.st.FirstAttemptPassed++
 					}
-				case unverified:
-					a.st.FirstAttemptUnverified++
 				}
 			}
 		}

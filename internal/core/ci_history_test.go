@@ -611,7 +611,7 @@ func TestCIHistoryHealthRatesAudit4967(t *testing.T) {
 // Audit #5042 & c10634 regressions for single-source CIHistory health rates:
 // - 5042.3: empty merge_sha with revert run title lacking (#N) does not double-count reverts
 // - 5042.5: a later commit mentioning (#N) does not attach the wrong SHA or corrupt landings/reverts
-// - 5042.6: a cancelled job with step_failed IS NULL immediately disqualifies first-attempt pass
+// - 5042.6: a cancelled job with step_failed IS NULL is no first-attempt pass, and no failure either until its log says which (c10849)
 // - 5042.7: cancelled ci_runs + ci_heads does not leak or distort first-attempt counts; real full-tier runs count cleanly
 // - 5042.9: unlinked PRs with cancelled/missing runs do not collapse or distort MainLandings
 // - c10634: draft-tier runs are excluded from FirstAttemptTotal and MainRuns
@@ -673,7 +673,7 @@ func TestCIHistoryHealthRatesAudit5042(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled job with NULL step_failed immediately disqualifies first-attempt pass (5042.6)", func(t *testing.T) {
+	t.Run("a passed run's cancelled job is no first-attempt pass, nor a failure before its log is read (5042.6, c10849)", func(t *testing.T) {
 		e, f, now, exec := setup(t)
 		t0 := now.Add(-3 * time.Hour).UnixMilli()
 		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
@@ -687,8 +687,40 @@ func TestCIHistoryHealthRatesAudit5042(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 0 {
-			t.Errorf("NULL step_failed cancelled job counted as first-attempt pass: %d/%d, want 0/1", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		// Unread: the attempt before the re-run in place may have failed fast
+		// or been only stopped. It is neither a pass nor a failure.
+		if h.Now.FirstAttemptTotal != 0 || h.Now.FirstAttemptPassed != 0 || h.Now.FirstAttemptUnverified != 1 {
+			t.Errorf("unread: first-attempt = %d/%d, %d unverified, want 0/0 and 1", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal, h.Now.FirstAttemptUnverified)
+		}
+		for _, c := range []struct {
+			name                    string
+			stepFailed              int
+			passed, total, unverify int
+		}{
+			{"a step failed first: the first attempt failed", 1, 0, 1, 0},
+			{"only stopped: the pass is the first attempt", 0, 1, 1, 0},
+			{"its log is gone: nothing says which", -1, 0, 0, 1},
+		} {
+			exec(`UPDATE ci_jobs SET step_failed = ? WHERE task_id = 1`, c.stepFailed)
+			h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.Now.FirstAttemptPassed != c.passed || h.Now.FirstAttemptTotal != c.total || h.Now.FirstAttemptUnverified != c.unverify {
+				t.Errorf("%s: first-attempt = %d/%d, %d unverified, want %d/%d and %d", c.name,
+					h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal, h.Now.FirstAttemptUnverified, c.passed, c.total, c.unverify)
+			}
+		}
+		// A re-run of failed jobs recorded for its commit is word enough that
+		// the first attempt failed, whatever is left of the log.
+		exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, settled_at, manual_reruns)
+			VALUES (?, 'acme/app', 's20', 'passed', ?, ?, 1)`, f.ID, t0, t0)
+		h, err = e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 0 || h.Now.FirstAttemptUnverified != 0 {
+			t.Errorf("re-run recorded: first-attempt = %d/%d, %d unverified, want 0/1 and 0", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal, h.Now.FirstAttemptUnverified)
 		}
 	})
 
@@ -1279,12 +1311,32 @@ func TestCIHistoryCandidateStateIsNoRunVerdict(t *testing.T) {
 		t.Errorf("read: first-attempt = %d/%d, %d unverified, want 0/2 (runs 1 and 2) and 0", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
 	}
 
-	// A log the forge no longer has leaves the candidate's failure as the
-	// only word on run 3: it counts. The drop still says nothing of run 1.
+	// Logs the forge no longer has: the candidate's failure is run 2's, which
+	// failed by its own word, so it says nothing of run 3 that the line
+	// stopped with it (c10849). The drop still says nothing of run 1.
 	exec(`UPDATE ci_jobs SET step_failed = -1 WHERE task_id IN (101, 103)`)
 	st = history()
-	if st.FirstAttemptTotal != 2 || st.FirstAttemptPassed != 0 || st.FirstAttemptUnverified != 1 {
-		t.Errorf("logs gone: first-attempt = %d/%d, %d unverified, want 0/2 (runs 2 and 3) and 1 (run 1)", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+	if st.FirstAttemptTotal != 1 || st.FirstAttemptPassed != 0 || st.FirstAttemptUnverified != 2 {
+		t.Errorf("logs gone: first-attempt = %d/%d, %d unverified, want 0/1 (run 2) and 2 (runs 1 and 3)", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+	}
+
+	// Run 2's own failure gone too (a fail-fast the forge calls cancelled,
+	// its log gone): two runs at the commit could be the one that failed,
+	// and nothing says which, so neither is called failed.
+	exec(`UPDATE ci_runs SET status = 'cancelled' WHERE number = 2`)
+	exec(`UPDATE ci_jobs SET status = 'cancelled', step_failed = -1 WHERE task_id = 102`)
+	st = history()
+	if st.FirstAttemptTotal != 0 || st.FirstAttemptUnverified != 3 {
+		t.Errorf("two runs with no word of their own: first-attempt = %d/%d, %d unverified, want 0/0 and 3", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+	}
+
+	// Alone at its commit with no word of its own, the candidate's failure
+	// is that run's.
+	exec(`DELETE FROM ci_runs WHERE number = 3`)
+	exec(`DELETE FROM ci_jobs WHERE task_id = 103`)
+	st = history()
+	if st.FirstAttemptTotal != 1 || st.FirstAttemptPassed != 0 || st.FirstAttemptUnverified != 1 {
+		t.Errorf("one run with no word of its own: first-attempt = %d/%d, %d unverified, want 0/1 (run 2) and 1 (run 1)", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
 	}
 }
 
