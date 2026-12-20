@@ -337,12 +337,13 @@ type CodeAuditFinding struct {
 
 // AuditAttempt is one model's go at an audit.
 type AuditAttempt struct {
-	Model   string `json:"model"`         // as the chain names it
-	Ran     string `json:"ran,omitempty"` // what it ran on when Waypoint raised it from Model (WP-2405)
-	Job     int64  `json:"job,omitempty"`
-	Round   int    `json:"round"`   // 0, then 1… for each retry of a busy chain
-	Outcome string `json:"outcome"` // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
-	Error   string `json:"error,omitempty"`
+	Model        string `json:"model"`                   // as the chain names it
+	Ran          string `json:"ran,omitempty"`           // what it ran on when Waypoint raised it from Model (WP-2405)
+	Job          int64  `json:"job,omitempty"`
+	Round        int    `json:"round"`                   // 0, then 1… for each retry of a busy chain
+	Outcome      string `json:"outcome"`                 // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
+	GatewayError string `json:"gateway_error,omitempty"` // gateway_error kind from a gateway job result, when set
+	Error        string `json:"error,omitempty"`
 	// Outage: the model gave no answer because its provider, its allowance
 	// or a runner for it was out, not because it did the work badly. It is
 	// set where the attempt is recorded, from what is known there, so nothing
@@ -1779,6 +1780,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	default:
 		att.Outcome, att.Error = auditFailureKind(j), excerpt(jobWhy(j), 300)
 		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && kind != "" {
+			att.GatewayError = kind
 			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
@@ -1843,10 +1845,11 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	hasGW := slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI })
 	localFallbackNext := (m.CLI == claudeCLI && att.Outcome == "spent") ||
 		(m == antigravitySonnetAuditModel && (hasGW || fellBack(a)) && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "unavailable"))
-	if localFallbackNext && waiver == "" {
+	demotedCursorAfterGW := demotedCursorAfterFailedGW(a)
+	if (localFallbackNext || demotedCursorAfterGW) && waiver == "" {
 		waiver = priorGatewayWaiver(a)
 	}
-	fallbackEligible := gatewayFault || localFallbackNext
+	fallbackEligible := gatewayFault || localFallbackNext || demotedCursorAfterGW
 	switch {
 	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
 		if fallbackEligible && s.tryLocalAuditFallback(ctx, a, nil, waiver) {
@@ -1929,10 +1932,10 @@ func priorGatewayWaiver(a *CodeAudit) familyWaiver {
 		if x.Round != a.Retries || !isGatewayAttempt(x) {
 			continue
 		}
-		if strings.Contains(x.Error, gatewayNoModelAtBar) && !isRound && sonnetMeetsBar(a.Weakest) {
+		if (x.GatewayError == gatewayNoModelAtBar || strings.Contains(x.Error, gatewayNoModelAtBar)) && !isRound && sonnetMeetsBar(a.Weakest) {
 			return waiverNoModelAtBar
 		}
-		if x.Outcome != "unavailable" && !strings.Contains(x.Error, gatewayExcludedModel) && crossFamilyRetriesFailed(a) {
+		if x.Outcome != "unavailable" && x.GatewayError != gatewayExcludedModel && !strings.Contains(x.Error, gatewayExcludedModel) && crossFamilyRetriesFailed(a) {
 			return waiverCrossFamily
 		}
 		return ""
@@ -2192,23 +2195,93 @@ func (s *Service) localAuditCandidateReady(ctx context.Context, a *CodeAudit, re
 	return s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw)
 }
 
+// gatewayAttemptFallbackEligible reports whether a gateway attempt in the
+// current retry round failed in a way that permits local fallback (matching
+// settleAuditMode's gatewayFault and advanceAuditNow's gatewaySkip /
+// EnqueueRunnerJob failure paths).
+func gatewayAttemptFallbackEligible(a *CodeAudit, x AuditAttempt) bool {
+	if a == nil || x.Round != a.Retries || !isGatewayAttempt(x) || x.Outcome == "answered" {
+		return false
+	}
+	isRound := roundOfKey(a.requestKey) != 0
+	noBar := !isRound && sonnetMeetsBar(a.Weakest)
+	if x.GatewayError != "" {
+		return x.GatewayError != gatewayNoModelAtBar || noBar
+	}
+	if x.Job == 0 {
+		if x.Outcome != "unavailable" && x.Outcome != "busy" && x.Outcome != "spent" {
+			return false
+		}
+		if strings.Contains(x.Error, gatewayNoModelAtBar) {
+			return noBar
+		}
+		return true
+	}
+	return x.Outcome == "unavailable"
+}
+
+// demotedCursorAfterFailedGW reports whether a's chain ends in one or more
+// demoted direct-Cursor slots after a gateway entry (as routeAuditChain
+// produces when Cursor is exhausted, ahead of pace, or cold-rotated behind
+// gateway/audit), AND in this retry round the gateway failed with a
+// fallback-eligible fault AND every trailing Cursor slot after it has already
+// been skipped or failed (WP-2573).
+func demotedCursorAfterFailedGW(a *CodeAudit) bool {
+	if a == nil || len(a.chain) < 2 {
+		return false
+	}
+	gwIdx := -1
+	for i := len(a.chain) - 1; i >= 0; i-- {
+		if a.chain[i].CLI == GatewayCLI {
+			gwIdx = i
+			break
+		}
+	}
+	if gwIdx < 0 || gwIdx >= len(a.chain)-1 {
+		return false
+	}
+	for _, trailing := range a.chain[gwIdx+1:] {
+		if !strings.EqualFold(trailing.CLI, "cursor") {
+			return false
+		}
+	}
+	if !slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+		return gatewayAttemptFallbackEligible(a, x)
+	}) {
+		return false
+	}
+	for _, trailing := range a.chain[gwIdx+1:] {
+		want := auditModelName(trailing)
+		tried := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+			return x.Round == a.Retries && strings.EqualFold(x.Model, want) && x.Outcome != "" && x.Outcome != "answered"
+		})
+		if !tried {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver, cand AgentModel) bool {
 	n := len(a.chain)
 	if n == 0 || n >= auditMaxModels || slices.Contains(a.chain, cand) {
 		return false
 	}
-	// Allow fallback from a chain ending at gateway/audit, from an already
-	// appended local fallback after gateway/audit, or from a chain ending at a
-	// spent Claude slot (including AuditCheck, Claude-only chains, and
-	// AllowClaudeSonnet without gateway, or an Antigravity Sonnet fallback
-	// appended after a spent Claude slot; WP-2514).
+	// Allow fallback from a chain ending at gateway/audit, from a routed chain
+	// where gateway/audit failed and every trailing demoted Cursor slot was
+	// skipped or failed (WP-2573), from an already appended local fallback
+	// after gateway/audit, or from a chain ending at a spent Claude slot
+	// (including AuditCheck, Claude-only chains, and AllowClaudeSonnet without
+	// gateway, or an Antigravity Sonnet fallback appended after a spent Claude
+	// slot; WP-2514).
 	endsAtGW := a.chain[n-1].CLI == GatewayCLI
+	endsAtDemotedCursorAfterGW := demotedCursorAfterFailedGW(a)
 	endsAtLocalAfterGW := cand != claudeSonnetAuditModel && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == GatewayCLI }) &&
 		slices.Contains(localAuditFallbackCandidates, a.chain[n-1])
 	endsAtSpentClaude := cand.CLI == assessorCLI && len(a.Attempts) > 0 &&
 		((a.chain[n-1].CLI == claudeCLI && a.Attempts[len(a.Attempts)-1].Outcome == "spent") ||
 			(a.chain[n-1] == antigravitySonnetAuditModel && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == claudeCLI })))
-	if !endsAtGW && !endsAtLocalAfterGW && !endsAtSpentClaude {
+	if !endsAtGW && !endsAtDemotedCursorAfterGW && !endsAtLocalAfterGW && !endsAtSpentClaude {
 		return false
 	}
 	if s.reviewAuditLocalFallbackBlocked(ctx, a) {

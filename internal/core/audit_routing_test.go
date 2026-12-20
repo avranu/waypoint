@@ -807,3 +807,182 @@ func TestReviewRoundWarmCacheAffinityAndColdRotation(t *testing.T) {
 			in3.CLI, in3.GatewayPurpose, in3.GatewayWarmKey, in3.GatewayPriorFamilies, in3.GatewayExclude)
 	}
 }
+
+// TestRoutedDemotedCursorLocalFallback verifies the narrow local-fallback
+// contract when routeAuditChain reorders a default chain from
+// [cursor/grok-4.7-medium, gateway/audit] to [gateway/audit, cursor/grok-4.7-medium]
+// (WP-2573):
+//  1. Non-spent demoted Cursor is tried first after gateway fails, and local
+//     claude/sonnet fallback runs only after Cursor also fails.
+//  2. Gateway no_model_at_bar in a review round (where noBar is false) does
+//     NOT silently fall back to local claude/sonnet when trailing Cursor is skipped.
+//  3. Gateway unreadable answers (non-gatewayFault) do NOT fall back to local
+//     claude/sonnet when trailing Cursor is skipped.
+//  4. Chains ending in a non-Cursor CLI after gateway (e.g. non-spent claude or
+//     codex) are NOT matched by demotedCursorAfterFailedGW.
+func TestRoutedDemotedCursorLocalFallback(t *testing.T) {
+	t.Run("non-spent demoted cursor runs before local fallback and falls back if cursor also fails", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		gw := ae.gatewayBox()
+
+		// Seed a finished cold branch audit on cursor/grok so the next audit
+		// rotates cold to [gateway/audit, cursor/grok-4.7-medium] while Cursor
+		// is NOT spent.
+		nowMS := ae.clockNow().UnixMilli()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, base, status, model, instructions, owner_id, purpose, created_at, finished_at)
+			VALUES (?, ?, 'me/app', 'branch', 'feat', 'main', 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?)`,
+			ae.p.ID, ae.f.ID, DefaultAuditInstructions, ae.admin.User.ID, nowMS-1000, nowMS-1000); err != nil {
+			t.Fatal(err)
+		}
+
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Target: "branch", Ref: "feat", Base: "main"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(a.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("routed models = %v, want [gateway/audit cursor/grok-4.7-medium]", a.Models)
+		}
+
+		// Slot 0: gateway/audit fails with a gateway fault.
+		gwJob := ae.takeOn(gw)
+		if job := agentJobOf(t, gwJob); job.CLI != GatewayCLI {
+			t.Fatalf("slot 0 job = %+v, want gateway", job)
+		}
+		ae.finish(gwJob.ID, "failed", map[string]any{"gateway_error": "model"}, "gateway model crashed")
+
+		// Slot 1: non-spent demoted Cursor MUST be tried before any local fallback.
+		curJob := ae.takeOn(ae.box)
+		if job := agentJobOf(t, curJob); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
+			t.Fatalf("slot 1 job = %+v, want cursor/grok-4.7-medium before local fallback", job)
+		}
+		ae.finish(curJob.ID, "failed", map[string]any{}, "ActionRequiredError: You're out of usage.")
+
+		// Now that both gateway and demoted Cursor failed, local claude/sonnet fallback runs.
+		fbJob := ae.takeOn(ae.box)
+		if job := agentJobOf(t, fbJob); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("slot 2 fallback job = %+v, want claude/sonnet", job)
+		}
+		ae.finish(fbJob.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("audit = %s model=%q attempts=%+v, want done claude/sonnet", got.Status, got.Model, got.Attempts)
+		}
+	})
+
+	t.Run("review round no_model_at_bar does not fall back to local claude/sonnet", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		gw := ae.gatewayBox()
+
+		// Spend cursor so routeAuditChain produces [gateway/audit, cursor/grok-4.7-medium].
+		ae.s.auditSpent.note(ae.clockNow(), ae.admin.User.ID, "cursor", "grok-4.7-medium")
+
+		issue, err := ae.s.CreateIssue(ae.ctx, ae.admin, IssueInput{Project: ae.p.Key, Title: "Review round no_model_at_bar"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowMS := ae.clockNow().UnixMilli()
+		res, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at) VALUES (?, ?, 'review', 'pending', ?, ?)`,
+			issue.ID, ae.p.ID, nowMS, nowMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundID, _ := res.LastInsertId()
+
+		a, err := ae.s.RequestAudit(ae.ctx, SystemActor(), AuditInput{
+			Project:    ae.p.Key,
+			Repo:       "me/app",
+			Target:     "branch",
+			Ref:        "feat",
+			Base:       "main",
+			Via:        "system",
+			owner:      ae.admin.User.ID,
+			purpose:    AuditReview,
+			requestKey: fmt.Sprintf(reviewAuditKey, roundID),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(a.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("routed review models = %v, want [gateway/audit cursor/grok-4.7-medium]", a.Models)
+		}
+		gwJob := ae.takeOn(gw)
+		ae.finish(gwJob.ID, "failed", map[string]any{"gateway_error": gatewayNoModelAtBar}, "HTTP 503: no model at the quality bar")
+		ae.work()
+		if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+			t.Fatalf("review round no_model_at_bar must not fall back to local runner, got %+v", agentJobOf(t, w.Job))
+		}
+		if got := ae.audit(a.ID); got.Status != AuditFailed {
+			t.Fatalf("review round no_model_at_bar status = %s attempts=%+v, want failed", got.Status, got.Attempts)
+		}
+	})
+
+	t.Run("gateway unreadable output does not fall back to local claude/sonnet", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		gw := ae.gatewayBox()
+
+		ae.s.auditSpent.note(ae.clockNow(), ae.admin.User.ID, "cursor", "grok-4.7-medium")
+
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(a.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("routed models = %v, want [gateway/audit cursor/grok-4.7-medium]", a.Models)
+		}
+		// Return unreadable (non-gateway_error) output on gateway; slot 1 spent
+		// cursor is skipped and local claude/sonnet fallback must NOT fire.
+		gwJob := ae.takeOn(gw)
+		ae.finish(gwJob.ID, "done", map[string]any{"answer": "not json"}, "")
+		ae.work()
+		if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+			t.Fatalf("gateway unreadable must not fall back to local runner, got %+v", agentJobOf(t, w.Job))
+		}
+		if got := ae.audit(a.ID); got.Status != AuditFailed {
+			t.Fatalf("gateway unreadable status = %s attempts=%+v, want failed", got.Status, got.Attempts)
+		}
+	})
+
+	t.Run("non-cursor trailing slot after gateway is rejected by demotedCursorAfterFailedGW", func(t *testing.T) {
+		aClaude := &CodeAudit{
+			chain: []AgentModel{
+				{CLI: GatewayCLI, Model: gatewayAuditModel},
+				claudeSonnetAuditModel,
+			},
+			Attempts: []AuditAttempt{
+				{Model: "gateway/audit", Job: 1, Round: 0, Outcome: "model", GatewayError: "model", Error: "gateway crashed"},
+				{Model: "claude/sonnet", Job: 2, Round: 0, Outcome: "error", Error: "claude crashed"},
+			},
+		}
+		if demotedCursorAfterFailedGW(aClaude) {
+			t.Fatal("demotedCursorAfterFailedGW = true for trailing non-spent claude slot, want false")
+		}
+		aCodex := &CodeAudit{
+			chain: []AgentModel{
+				{CLI: GatewayCLI, Model: gatewayAuditModel},
+				{CLI: "codex", Model: "gpt-5"},
+			},
+			Attempts: []AuditAttempt{
+				{Model: "gateway/audit", Job: 1, Round: 0, Outcome: "model", GatewayError: "model", Error: "gateway crashed"},
+				{Model: "codex/gpt-5", Job: 2, Round: 0, Outcome: "skipped", Error: "spent"},
+			},
+		}
+		if demotedCursorAfterFailedGW(aCodex) {
+			t.Fatal("demotedCursorAfterFailedGW = true for trailing codex slot, want false")
+		}
+		aUntriedCursor := &CodeAudit{
+			chain: []AgentModel{
+				{CLI: GatewayCLI, Model: gatewayAuditModel},
+				{CLI: "cursor", Model: "grok-4.7-medium"},
+			},
+			Attempts: []AuditAttempt{
+				{Model: "gateway/audit", Job: 1, Round: 0, Outcome: "model", GatewayError: "model", Error: "gateway crashed"},
+			},
+		}
+		if demotedCursorAfterFailedGW(aUntriedCursor) {
+			t.Fatal("demotedCursorAfterFailedGW = true when trailing cursor slot has not been tried/skipped yet, want false")
+		}
+	})
+}
