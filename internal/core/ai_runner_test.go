@@ -604,3 +604,22 @@ func TestBotReviewSkipsRemovedAndDisabledRunnerOwner(t *testing.T) {
 		t.Fatalf("removed saver run_command runs = %+v (err=%v), want 1 failed run", cmdRuns, err)
 	}
 }
+
+// An answer pasted several times with prose between the copies (WP-2566) is
+// read as its last object; one document still reads as before.
+func TestDecodeRunnerAnswerRepeated(t *testing.T) {
+	var got struct {
+		Summary string `json:"summary"`
+	}
+	text := "{\"findings\":[],\"summary\":\"first\"} ```json { \"summary\": \"second\" } ``` Blocked: finish is denied. ```json { \"summary\": \"last\" } ```"
+	if err := decodeRunnerAnswer(map[string]any{"answer": text}, &got); err != nil || got.Summary != "last" {
+		t.Errorf("repeated answer: %v, summary %q, want last", err, got.Summary)
+	}
+	got.Summary = ""
+	if err := decodeRunnerAnswer(map[string]any{"answer": "Here it is: {\"summary\":\"one\"}"}, &got); err != nil || got.Summary != "one" {
+		t.Errorf("one document: %v, summary %q", err, got.Summary)
+	}
+	if err := decodeRunnerAnswer(map[string]any{"answer": "nothing { here"}, &got); err == nil {
+		t.Error("no JSON read as an answer")
+	}
+}

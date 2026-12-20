@@ -482,6 +482,13 @@ func TestAntigravityReadJobGuard(t *testing.T) {
 			t.Errorf("read job: %s denied", tool)
 		}
 	}
+	// agy hands a --json-schema job's answer over as a call to finish (WP-2566).
+	if got := decide("finish", map[string]any{"summary": "s", "findings": []any{}}); got == "deny" {
+		t.Error("read job: finish, which carries the answer, denied")
+	}
+	if readJobAnswerTool("claude", "finish") || readJobAnswerTool("antigravity", "mcp_x_finish") || readJobAnswerTool("antigravity", "Finish") {
+		t.Error("only agy's own finish tool is the answer tool")
+	}
 	var out bytes.Buffer
 	hookAntigravityGuard(c, strings.NewReader(`{"conversationId":"conv-read-1","hookEventName":"PreToolUse"}`), &out)
 	if !strings.Contains(out.String(), `"deny"`) {

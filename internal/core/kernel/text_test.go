@@ -49,3 +49,25 @@ func TestMarkdownFence(t *testing.T) {
 		}
 	}
 }
+
+func TestLastJSONObject(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, want string
+	}{
+		{"none", "no answer here", ""},
+		{"one", `{"a":1}`, `{"a":1}`},
+		{"prose around", `Here: {"a":1} done.`, `{"a":1}`},
+		// The shape of audit 5216's answer: the object, then fenced repeats with prose between.
+		{"repeated", "{\"findings\":[],\"summary\":\"s\"} ```json { \"summary\": \"s\", \"findings\": [] } ``` Blocked: the hook denies `finish`. ```json { \"summary\": \"last\", \"findings\": [] } ```", `{ "summary": "last", "findings": [] }`},
+		{"nested is not picked", `{"a":{"b":2}} tail`, `{"a":{"b":2}}`},
+		{"braces that are no JSON", `func f() { return } {"a":1}`, `{"a":1}`},
+		{"brace in a string", `{"a":"}{"}`, `{"a":"}{"}`},
+		{"cut short", `{"a":1} {"b":`, `{"a":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(LastJSONObject(tc.text)); got != tc.want {
+				t.Errorf("LastJSONObject = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

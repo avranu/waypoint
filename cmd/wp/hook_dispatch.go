@@ -466,7 +466,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				writeAdapterReply(stdout, adapter, rep)
 				return
 			}
-			if !readJobTool(in.ToolName) {
+			if !readJobTool(in.ToolName) && !readJobAnswerTool(adapter.Name(), ev.RawToolName) {
 				rep.Decision = "deny"
 				rep.Reason = "This is a read-only job: only reading and searching files is allowed, not " + cmpStr(ev.RawToolName, in.ToolName) + "."
 				writeAdapterReply(stdout, adapter, rep)

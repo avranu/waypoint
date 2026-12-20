@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // reviewCLIs are the coding-agent CLIs a review may run, because they are the
@@ -545,6 +547,12 @@ func decodeRunnerAnswer(result map[string]any, out any) error {
 		if err := json.Unmarshal([]byte(text[i:j+1]), out); err == nil {
 			return nil
 		}
+	}
+	// An agent that repeats its answer, with prose or fences between the
+	// copies, leaves no single document to read: its last object is the
+	// answer (WP-2566).
+	if b := kernel.LastJSONObject(text); b != nil && json.Unmarshal(b, out) == nil {
+		return nil
 	}
 	return errors.New("its answer isn't the JSON asked for")
 }

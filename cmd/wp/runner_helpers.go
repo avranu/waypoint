@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -1916,6 +1917,12 @@ func findingsDoc(result map[string]any) map[string]any {
 	if i, j := strings.Index(text, "{"), strings.LastIndex(text, "}"); i >= 0 && j > i {
 		var doc map[string]any
 		if json.Unmarshal([]byte(text[i:j+1]), &doc) == nil && doc != nil {
+			return doc
+		}
+	}
+	if b := kernel.LastJSONObject(text); b != nil {
+		var doc map[string]any
+		if json.Unmarshal(b, &doc) == nil && doc != nil {
 			return doc
 		}
 	}

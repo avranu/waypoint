@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -101,4 +102,30 @@ func MarkdownFence(content string) string {
 		}
 	}
 	return strings.Repeat("`", max(3, longest+1))
+}
+
+// LastJSONObject is the last complete JSON object written at the top level
+// of text, without the prose, code fences and earlier objects around it; nil
+// when text holds none. An agent that could not hand its answer over the
+// usual way repeats it, so the last copy is the one it meant (WP-2566). An
+// object inside another is never returned: the scan goes on after each
+// object it reads.
+func LastJSONObject(text string) []byte {
+	var last []byte
+	for i := 0; i < len(text); {
+		j := strings.IndexByte(text[i:], '{')
+		if j < 0 {
+			break
+		}
+		i += j
+		dec := json.NewDecoder(strings.NewReader(text[i:]))
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			i++
+			continue
+		}
+		last = raw
+		i += int(dec.InputOffset())
+	}
+	return last
 }

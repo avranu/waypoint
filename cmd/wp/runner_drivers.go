@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -1785,6 +1786,10 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		}
 		if structured == nil && in.JSONSchema != "" {
 			structured = jsonAnswer(res.Response)
+			if structured == nil {
+				// Several copies of the answer with prose between: the last one (WP-2566).
+				structured = kernel.LastJSONObject(res.Response)
+			}
 		}
 		return res.Response, structured, t, nil
 	}

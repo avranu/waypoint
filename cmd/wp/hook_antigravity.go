@@ -33,6 +33,16 @@ func readJobTool(name string) bool {
 	return name == harness.ToolRead || name == harness.ToolGrep || name == harness.ToolGlob
 }
 
+// readJobAnswerTool says the call is how the harness takes a job's answer,
+// not work: agy, given --json-schema, takes the structured answer as a call
+// to its own finish tool, which ends the turn and changes nothing. Denied, it
+// left structured_output empty and the answer pasted several times into the
+// text, which no reader took for the JSON asked for (WP-2566). agy names an
+// MCP server's tool mcp_SERVER_TOOL, so the bare name is only its own.
+func readJobAnswerTool(harnessName, rawTool string) bool {
+	return harnessName == "antigravity" && rawTool == "finish"
+}
+
 // Legacy `wp hook antigravity-*` forwarding shims keep hooks.json entries
 // written before unified `wp hook run --harness antigravity --kind ...`
 // working seamlessly until the next Stop hook refreshes hooks.json.
