@@ -419,3 +419,26 @@ func TestIncidentAndSnapshotTextSanitizesUntrustedFields(t *testing.T) {
 		t.Errorf("incident prompt has %d </deterministic_snapshot> closers, want only the real one", n)
 	}
 }
+
+func TestFrontWaitingSeverityIgnoresLinesNotListed(t *testing.T) {
+	sev := func(lines ...MergeLineStatus) string {
+		snap := Snapshot{CI: CISnapshot{MergeLines: lines}}
+		DetectAnomalies(&snap)
+		for _, a := range snap.Anomalies {
+			if a.Code == "merge_line_front_waiting" {
+				return a.Severity
+			}
+		}
+		return ""
+	}
+	waiting := MergeLineStatus{Repo: "o/a", FrontPR: 1, FrontWaiting: true, FrontWaitSec: 7200, Moving: 1, Armed: 2}
+	// Stalled line with 2 moving PRs is listed as stalled, so must not escalate the waiting line.
+	stalled := MergeLineStatus{Repo: "o/b", FrontPR: 2, Stalled: true, FrontWaiting: true, AtFrontSec: 40000, Moving: 3, Armed: 4}
+	if got := sev(waiting, stalled); got != "medium" {
+		t.Errorf("severity = %q, want medium", got)
+	}
+	waiting.Moving = 2
+	if got := sev(waiting); got != "high" {
+		t.Errorf("severity = %q, want high", got)
+	}
+}

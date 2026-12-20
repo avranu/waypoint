@@ -520,6 +520,7 @@ func DetectAnomalies(s *Snapshot) {
 			fmt.Sprintf("%d", s.CI.StalledMerges))
 	}
 	var stalledLines, frozenLines, waitingLines, noBabysitterLines []string
+	waitingHigh := false
 	inspectLines := func(lines []MergeLineStatus) {
 		for _, l := range lines {
 			where := l.Repo
@@ -532,6 +533,9 @@ func DetectAnomalies(s *Snapshot) {
 				frozenLines = append(frozenLines, fmt.Sprintf("%s (%d armed, 0 moving, resting=%d)", where, l.Armed, l.Resting))
 			} else if l.FrontWaiting && l.FrontPR > 0 {
 				waitingLines = append(waitingLines, fmt.Sprintf("%s#%d (%s, %d moving)", where, l.FrontPR, formatStallDuration(l.FrontWaitSec), l.Moving))
+				if l.Moving >= 2 {
+					waitingHigh = true
+				}
 			}
 			if l.NoBabysitterCount > 0 {
 				noBabysitterLines = append(noBabysitterLines, fmt.Sprintf("%s (%d)", where, l.NoBabysitterCount))
@@ -552,15 +556,8 @@ func DetectAnomalies(s *Snapshot) {
 	}
 	if len(waitingLines) > 0 {
 		sev := "medium"
-		for _, l := range s.CI.MergeLines {
-			if l.FrontWaiting && l.Moving >= 2 {
-				sev = "high"
-			}
-		}
-		for _, l := range s.CI.FleetMergeLines {
-			if l.FrontWaiting && l.Moving >= 2 {
-				sev = "high"
-			}
+		if waitingHigh {
+			sev = "high"
 		}
 		add("merge_line_front_waiting", "operations", sev,
 			fmt.Sprintf("%d merge line front(s) waiting abnormally long: %s", len(waitingLines), strings.Join(waitingLines, "; ")),
