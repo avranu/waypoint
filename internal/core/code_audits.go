@@ -297,6 +297,7 @@ type CodeAudit struct {
 	authorModel              string
 	targetFamily             string
 	noOpenLLMsFeedback       bool
+	explicitModels           bool
 	reviewText, roundContext string
 	claims                   string
 }
@@ -553,6 +554,7 @@ type preparedAudit struct {
 	authorModel        string
 	targetFamily       string
 	noOpenLLMsFeedback bool
+	explicitModels     bool
 	minCreatedAt       int64
 }
 
@@ -661,6 +663,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 	}
 	explicitChain := len(chain) > 0
+	explicitModels := in.chain == nil && len(chain) > 0 && !s.isStaticDefaultAuditModels(ctx, auditModelNames(chain))
 	if len(chain) > auditMaxModels {
 		return nil, nil, invalid("an audit can try at most %d models", auditMaxModels)
 	}
@@ -961,7 +964,8 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		projectID: p.ID, forgeID: repo.Forge.ID, owner: owner, by: by, agent: agent, via: via,
 		auto: auto, session: session, blocking: in.Blocking, requestKey: in.requestKey, prID: prID, pr: known,
 		audit: a, modelsJSON: string(models), sinceAt: sinceAt, authorModel: excerpt(strings.TrimSpace(in.authorModel), 100),
-		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback, minCreatedAt: in.minCreatedAt,
+		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback,
+		explicitModels: explicitModels, minCreatedAt: in.minCreatedAt,
 	}, nil, nil
 }
 
@@ -975,11 +979,11 @@ func (s *Service) insertAuditTx(ctx context.Context, t *tx, prep *preparedAudit)
 	var id int64
 	if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, instructions, prompt, models,
 		post_comment, fix, owner_id, requested_by, requested_agent, requested_via, automation_id, session_id, blocking, request_key, created_at,
-		since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+		since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback, explicit_models)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 		prep.projectID, prep.forgeID, a.Repo, a.Target, a.Ref, a.Base, prep.prID, a.PRNumber, a.Title, a.Instructions, a.prompt, prep.modelsJSON,
 		a.PostComment, a.Fix, prep.owner, prep.by, prep.agent, prep.via, prep.auto, prep.session, prep.blocking, key, createdAt,
-		a.Since, prep.sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, prep.authorModel, a.Weakest, helpersJSON(a.Helpers), a.overRef, prep.targetFamily, prep.noOpenLLMsFeedback).Scan(&id); err != nil {
+		a.Since, prep.sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, prep.authorModel, a.Weakest, helpersJSON(a.Helpers), a.overRef, prep.targetFamily, prep.noOpenLLMsFeedback, prep.explicitModels).Scan(&id); err != nil {
 		return 0, err
 	}
 	t.emit(&Event{Kind: EvCodeAudit, ProjectID: prep.projectID, New: AuditQueued, Data: map[string]any{"audit": id, "title": a.Title}})
@@ -1445,16 +1449,25 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				spent = false
 			}
 			if spent {
-				hasEarlierRan := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-					return x.Round == a.Retries && x.Outcome != "unavailable" && x.Outcome != "skipped"
-				})
-				if (a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now)) || hasEarlierRan {
+				if a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: name + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
 				}
 				if m.CLI == claudeCLI || m.CLI == assessorCLI {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "spent", Error: name + " skipped: usage limit is active", Outage: true, At: s.nowMS()})
+					a.Slot++
+					continue
+				}
+				// When an earlier gateway attempt already ran in this round
+				// (e.g. routeAuditChain demoted a spent Cursor slot behind
+				// gateway/audit), skip this trailing spent slot instead of
+				// launching a doomed job, without bypassing Claude/assessor's
+				// own Outcome:"spent" path above (review c10868).
+				if slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+					return x.Round == a.Retries && isGatewayAttempt(x) && x.Outcome != "unavailable" && x.Outcome != "skipped"
+				}) {
+					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: name + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
 				}
@@ -2437,7 +2450,7 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 	}
 	pairedSecondGW := a.Purpose == "" && isPRAuditSecondKey(a.requestKey)
 	asked := askedModels(a)
-	if !endsAtSpentClaude && (len(st.Models) > 0 || (!s.isDefaultAuditModels(ctx, asked) && !pairedSecondGW && !isDefaultFootprintModels(a.Purpose, asked))) {
+	if !endsAtSpentClaude && (len(st.Models) > 0 || (a.explicitModels && !pairedSecondGW) || (!s.isDefaultAuditModels(ctx, asked) && !pairedSecondGW && !isDefaultFootprintModels(a.Purpose, asked))) {
 		return false
 	}
 	return s.localAuditCandidateReady(ctx, a, &repo, cand, s.now())
@@ -3532,7 +3545,7 @@ const auditCols = `a.id, a.project_id, p.key, p.name, a.forge_id, a.repo, a.targ
 	a.prompt, a.models, a.post_comment, a.fix, a.status, a.slot, a.job_id, coalesce(j.state, ''), a.attempts, a.retries, a.retry_at, a.model, a.summary, a.answer,
 	a.error, a.tokens, a.comment_url, coalesce(a.fix_issue_id, 0), coalesce(fp.key || '-' || fi.number, ''), a.owner_id, coalesce(a.requested_by, 0),
 	a.requested_agent, a.requested_via, coalesce(a.automation_id, 0), coalesce(au.name, ''), coalesce(a.session_id, 0), a.blocking, a.created_at, a.started_at, a.finished_at,
-	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as, a.warm_session, a.warm_until`
+	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as, a.warm_session, a.warm_until, a.explicit_models`
 
 const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 	LEFT JOIN pull_requests pr ON pr.id = a.pr_id
@@ -3550,7 +3563,7 @@ func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 		&a.Instructions, &a.prompt, &models, &a.PostComment, &a.Fix, &a.Status, &a.Slot, &jobID, &a.JobState, &attempts, &a.Retries, &retryAt, &a.Model,
 		&a.Summary, &a.Answer, &a.Error, &tokens, &a.CommentURL, &a.fixIssueID, &a.FixIssue, &a.ownerID, &a.requestedBy, &a.Agent, &a.Via, &a.automationID,
 		&a.Automation, &a.sessionID, &a.blocking, &created, &started, &finished,
-		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs, &a.WarmSession, &a.WarmUntil)
+		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs, &a.WarmSession, &a.WarmUntil, &a.explicitModels)
 	if err != nil {
 		return nil, err
 	}
@@ -4253,7 +4266,7 @@ func (s *Service) rerunAuditInput(ctx context.Context, a *CodeAudit, via string)
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: askedModels(a), Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest,
 		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback}
-	if s.isDefaultAuditModels(ctx, in.Models) || isDefaultFootprintModels(a.Purpose, in.Models) {
+	if !a.explicitModels && (s.isDefaultAuditModels(ctx, in.Models) || isDefaultFootprintModels(a.Purpose, in.Models)) {
 		in.Models = nil
 	}
 	if a.Agent == leftoverAgent {

@@ -54,6 +54,18 @@ var (
 	gatewayPurposeRE = lazyre.New(`^[a-z][a-z0-9_-]{0,39}$`)
 )
 
+// ValidWarmKey reports whether s is a valid warm audit reuse key. Shared by
+// core and cmd/wp so runner validation never drifts from server validation.
+func ValidWarmKey(s string) bool {
+	return warmKeyRE.MatchString(s)
+}
+
+// ValidWarmSessionID reports whether s is a valid CLI session/chat ID safe to
+// pass to --resume (alphanumeric start so a CLI can never parse it as an option).
+func ValidWarmSessionID(s string) bool {
+	return warmSessionRE.MatchString(s)
+}
+
 // validBranch: a name `git check-ref-format --branch` accepts and git can't
 // take for an option (the first character is alphanumeric).
 func validBranch(b string) bool {

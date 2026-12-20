@@ -141,7 +141,10 @@ var legacyCursorAuditChain = []AgentModel{
 	{CLI: "cursor", Model: "grok-4.7-medium"},
 }
 
-func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
+// isStaticDefaultAuditModels reports whether models matches the unrouted
+// built-in, legacy, or currently resolved default audit chain (for example when
+// the web UI or a caller submits AuditDefaults.Models unchanged).
+func (s *Service) isStaticDefaultAuditModels(ctx context.Context, models []string) bool {
 	if len(models) == 0 {
 		return true
 	}
@@ -153,6 +156,14 @@ func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) boo
 			return true
 		}
 	}
+	return slices.Equal(models, auditModelNames(s.resolvedAuditChain(ctx)))
+}
+
+func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
+	if s.isStaticDefaultAuditModels(ctx, models) {
+		return true
+	}
+	gw := auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
 	for _, tc := range trustedCursorAuditModels {
 		name := auditModelName(tc)
 		if slices.Equal(models, []string{name, gw}) || slices.Equal(models, []string{gw, name}) {
@@ -160,9 +171,6 @@ func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) boo
 		}
 	}
 	resolved := auditModelNames(s.resolvedAuditChain(ctx))
-	if slices.Equal(models, resolved) {
-		return true
-	}
 	// When no custom admin st.Models chain is configured, also recognize
 	// routing permutations and adaptive Cursor effort variants of resolved so
 	// local fallbacks and reruns treat routed default chains as default

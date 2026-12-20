@@ -37,19 +37,14 @@ var (
 	// shutdown cleanup can reap orphans without touching ephemeral or
 	// gateway-handoff job<id>-<rand> checkouts.
 	warmWorktreeNameRE = lazyre.New(`^(?:job[0-9]+-warm-|warm-)`)
-	// warmKeyRE matches valid warm workspace/session reuse keys.
-	warmKeyRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$`)
-	// warmResumeSessionRE matches CLI session/chat IDs safe to pass to --resume
-	// (alphanumeric start so a CLI can never interpret one as an option).
-	warmResumeSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
 
 func validWarmKey(s string) bool {
-	return warmKeyRE.MatchString(s)
+	return core.ValidWarmKey(s)
 }
 
 func validResumeSessionID(s string) bool {
-	return warmResumeSessionRE.MatchString(s)
+	return core.ValidWarmSessionID(s)
 }
 
 func warmAuditCLISupported(cli string) bool {

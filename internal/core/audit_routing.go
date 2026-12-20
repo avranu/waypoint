@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -82,69 +83,45 @@ func auditGatewayPurpose(a *CodeAudit) string {
 	return p
 }
 
-// sanitizeWarmKey normalizes raw into a key accepted by warmKeyRE, returning
-// "" if nothing valid remains.
-func sanitizeWarmKey(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(min(len(raw), 200))
-	for _, r := range raw {
-		if b.Len() >= 200 {
-			break
-		}
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("._:/@-", r) {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	s := strings.TrimLeftFunc(b.String(), func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9')
-	})
-	if len(s) > 200 {
-		s = s[:200]
-	}
-	if !warmKeyRE.MatchString(s) {
-		return ""
-	}
-	return s
+// branchWarmKey builds a collision-free, opaque warm-cache reuse key for a
+// branch audit from the raw (prefix, projectID, repo, branch) tuple. Hashing
+// the raw inputs directly (128-bit SHA-256) avoids both lossy character-mapping
+// / truncation collisions (e.g. "feat/a b" vs "feat/a-b", long prefixes) and
+// leaking private branch names or internal project IDs to external gateways.
+func branchWarmKey(prefix string, projectID int64, repo, ref string) string {
+	h := sha256.New()
+	h.Write([]byte(prefix))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.FormatInt(projectID, 10)))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.ToLower(strings.TrimSpace(repo))))
+	h.Write([]byte{0})
+	h.Write([]byte(ref))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return prefix + hex.EncodeToString(sum[:16])
 }
 
-// gatewayWarmKey returns the warm key as it is sent to the external OpenLLMs
-// gateway. Branch keys embed the raw branch name, which can be private, so
-// they're replaced by a stable opaque digest; PR and round keys carry only
-// internal numeric IDs and pass through unchanged (Audit #5306.4).
-func gatewayWarmKey(key string) string {
-	for _, prefix := range []string{"branch-review:", "branch:"} {
-		if strings.HasPrefix(key, prefix) {
-			sum := sha256.Sum256([]byte(key))
-			return prefix + hex.EncodeToString(sum[:8])
-		}
-	}
-	return key
-}
-
-// auditWarmKeyFor builds a stable purpose-scoped warm-cache reuse key for PR
-// audits ("pr:<prID>"), review-round audits ("round:<issueID>" or
-// "pr-review:<prID>"), or branch audits ("branch:<projectID>:<branch>" /
-// "branch-review:<projectID>:<branch>"). Scoping by purpose prevents a PR
-// follow-up from resuming a review-round session with compactWarmFollowUpPrompt
-// (Audit #5295.7). Auxiliary checks return "".
-func auditWarmKeyFor(prID, issueID, projectID int64, target, ref, purpose string) string {
+// auditWarmKeyFor builds a stable, collision-free, purpose-scoped warm-cache
+// reuse key for PR audits ("pr:<prID>"), review-round audits ("round:<issueID>"
+// or "pr-review:<prID>"), or branch audits ("branch:<digest>" /
+// "branch-review:<digest>"). Scoping by purpose prevents a PR follow-up from
+// resuming a review-round session with compactWarmFollowUpPrompt (Audit
+// #5295.7). Every returned key is opaque and satisfies ValidWarmKey by
+// construction. Auxiliary checks return "".
+func auditWarmKeyFor(prID, issueID, projectID int64, repo, target, ref, purpose string) string {
 	if !isPrimaryOrReviewAuditPurpose(purpose) {
 		return ""
 	}
+	trimmedRef := strings.TrimSpace(ref)
 	if purpose == AuditReview {
 		switch {
 		case issueID > 0:
 			return fmt.Sprintf("round:%d", issueID)
 		case prID > 0:
 			return fmt.Sprintf("pr-review:%d", prID)
-		case target == "branch" && projectID > 0 && strings.TrimSpace(ref) != "":
-			return sanitizeWarmKey(fmt.Sprintf("branch-review:%d:%s", projectID, strings.TrimSpace(ref)))
+		case target == "branch" && projectID > 0 && trimmedRef != "":
+			return branchWarmKey("branch-review:", projectID, repo, trimmedRef)
 		default:
 			return ""
 		}
@@ -154,23 +131,21 @@ func auditWarmKeyFor(prID, issueID, projectID int64, target, ref, purpose string
 		return fmt.Sprintf("pr:%d", prID)
 	case issueID > 0:
 		return fmt.Sprintf("round:%d", issueID)
-	case target == "branch" && projectID > 0 && strings.TrimSpace(ref) != "":
-		return sanitizeWarmKey(fmt.Sprintf("branch:%d:%s", projectID, strings.TrimSpace(ref)))
+	case target == "branch" && projectID > 0 && trimmedRef != "":
+		return branchWarmKey("branch:", projectID, repo, trimmedRef)
 	default:
 		return ""
 	}
 }
 
-// reviewRoundKeyMatchSQL returns the SQL predicate matching all review-round
-// audit request keys for work_log alias w, derived from the canonical key
-// constants in review_audit.go (Audit #5295.16).
-func reviewRoundKeyMatchSQL() string {
-	return "(a.id = w.audit_id" +
-		" OR a.request_key = printf('" + reviewAuditKey + "', w.id)" +
-		" OR a.request_key = printf('" + reviewOtherAuditKey + "', w.id)" +
-		" OR a.request_key = printf('" + reviewerAuditKey + "', w.id)" +
-		" OR a.request_key LIKE printf('" + reviewAuditKey + ":family:%%', w.id))"
-}
+// reviewRoundKeyMatchSQL matches all review-round audit request keys for
+// work_log alias w, derived from the canonical key constants in review_audit.go
+// (Audit #5295.16). Kept as a compile-time constant so SQL queries stay static.
+const reviewRoundKeyMatchSQL = "(a.id = w.audit_id" +
+	" OR a.request_key = printf('" + reviewAuditKey + "', w.id)" +
+	" OR a.request_key = printf('" + reviewOtherAuditKey + "', w.id)" +
+	" OR a.request_key = printf('" + reviewerAuditKey + "', w.id)" +
+	" OR a.request_key LIKE printf('" + reviewAuditKey + ":family:%%', w.id))"
 
 func (s *Service) auditIssueID(ctx context.Context, a *CodeAudit) int64 {
 	if a == nil {
@@ -198,7 +173,6 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 	if !isPrimaryOrReviewAuditPurpose(rc.purpose) {
 		return auditPriorState{}
 	}
-	roundMatch := reviewRoundKeyMatchSQL()
 	var rows *sql.Rows
 	var err error
 	switch {
@@ -211,7 +185,7 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 				OR EXISTS (
 					SELECT 1 FROM work_log w
 					WHERE w.kind = 'review' AND w.issue_id = ?
-					  AND `+roundMatch+`
+					  AND `+reviewRoundKeyMatchSQL+`
 				)
 			  )
 			ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC
@@ -226,7 +200,7 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT a.id, a.purpose, a.model, a.warm_session, a.warm_until, coalesce(a.finished_at, a.created_at) AS at
 			FROM code_audits a
 			JOIN work_log w ON w.kind = 'review' AND w.issue_id = ?
-			  AND `+roundMatch+`
+			  AND `+reviewRoundKeyMatchSQL+`
 			WHERE a.status = ? AND a.purpose IN ('', ?) AND a.model != '' AND a.id != ?
 			ORDER BY at DESC, a.id DESC
 			LIMIT 32`, rc.issueID, AuditDone, AuditReview, rc.excludeAuditID)
@@ -306,31 +280,32 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 	sinceMS := now.Add(-adaptiveCursorWindow).UnixMilli()
 	nowMS := now.UnixMilli()
 
-	// Derive the SQL model filter directly from trustedCursorAuditModels so
-	// future trusted Cursor variants are counted automatically (Audit #5295.17).
-	placeholders := make([]string, len(trustedCursorAuditModels))
-	args := make([]any, 0, 5+len(trustedCursorAuditModels))
-	args = append(args, AuditDone)
+	// Derive the SQL model filter directly from trustedCursorAuditModels via a
+	// JSON parameter (json_each) so future trusted Cursor variants are counted
+	// automatically without dynamic SQL string concatenation (Audit #5295.17).
+	trustedNames := make([]string, len(trustedCursorAuditModels))
 	for i, cand := range trustedCursorAuditModels {
-		placeholders[i] = "?"
-		args = append(args, strings.ToLower(auditModelName(cand)))
+		trustedNames[i] = strings.ToLower(auditModelName(cand))
 	}
-	args = append(args, sinceMS, nowMS, ownerID, ownerID)
+	modelsJSON, err := json.Marshal(trustedNames)
+	if err != nil {
+		return def
+	}
 
-	query := `SELECT a.id, lower(a.model), a.tokens,
+	const query = `SELECT a.id, lower(a.model), a.tokens,
 			coalesce(sum(CASE WHEN f.state IN ('confirmed', 'fixed') THEN 1 ELSE 0 END), 0)
 		FROM code_audits a
 		LEFT JOIN code_audit_findings f ON f.audit_id = a.id
 			AND (f.origin_audit_id IS NULL OR f.origin_audit_id = a.id)
 		WHERE a.status = ?
-		  AND lower(a.model) IN (` + strings.Join(placeholders, ", ") + `)
+		  AND lower(a.model) IN (SELECT value FROM json_each(?))
 		  AND coalesce(a.finished_at, a.created_at) >= ?
 		  AND coalesce(a.finished_at, a.created_at) <= ?
 		  AND (? = 0 OR a.owner_id = ?)
 		GROUP BY a.id
 		HAVING coalesce(sum(CASE WHEN f.state = 'open' THEN 1 ELSE 0 END), 0) = 0`
 
-	rows, err := s.db.R.QueryContext(ctx, query, args...)
+	rows, err := s.db.R.QueryContext(ctx, query, AuditDone, string(modelsJSON), sinceMS, nowMS, ownerID, ownerID)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "audit routing: read adaptive cursor metrics", "owner", ownerID, "err", err)
@@ -502,6 +477,27 @@ func chainHasCLI(chain []AgentModel, cli string) bool {
 	})
 }
 
+// warmLeasePoolAllowed reports whether m's provider pool is allowed to resume
+// a warm lease right now (not spent, Cursor not ahead/exhausted, Claude not
+// quota-held). Shared by warmLeaseEligible and applyAuditJobRouting so routing
+// and job-dispatch eligibility never diverge.
+func (s *Service) warmLeasePoolAllowed(ctx context.Context, ownerID, projectID int64, m AgentModel, cursorPace PoolPace, now time.Time) bool {
+	if s.auditModelSpent(ctx, ownerID, m, now) {
+		return false
+	}
+	if strings.EqualFold(m.CLI, "cursor") {
+		if cursorPace.Kind == PoolPaceAhead || cursorPace.Kind == PoolPaceExhausted {
+			return false
+		}
+	}
+	if strings.EqualFold(m.CLI, claudeCLI) && ownerID != 0 {
+		if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, ownerID, projectID); err == nil && hold != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // warmLeaseEligible reports whether a prior warm CLI lease may be prioritized
 // and resumed for this audit pass.
 func (s *Service) warmLeaseEligible(ctx context.Context, wl auditWarmLease, chain []AgentModel, rc auditRoutingContext, cursorPace PoolPace, now time.Time) bool {
@@ -516,18 +512,8 @@ func (s *Service) warmLeaseEligible(ctx context.Context, wl auditWarmLease, chai
 	if gatewayExcludes(auditFamilyExclude(rc.weakest, rc.authorModel), auditModelName(wl.model)) {
 		return false
 	}
-	if s.auditModelSpent(ctx, rc.ownerID, wl.model, now) {
+	if !s.warmLeasePoolAllowed(ctx, rc.ownerID, rc.projectID, wl.model, cursorPace, now) {
 		return false
-	}
-	if wl.model.CLI == "cursor" {
-		if cursorPace.Kind == PoolPaceAhead || cursorPace.Kind == PoolPaceExhausted {
-			return false
-		}
-	}
-	if strings.EqualFold(wl.model.CLI, claudeCLI) && rc.ownerID != 0 {
-		if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, rc.ownerID, rc.projectID); err == nil && hold != nil {
-			return false
-		}
 	}
 	if rc.ownerID != 0 && s.auditRunnersWhy(ctx, rc.ownerID, []AgentModel{wl.model}) != "" {
 		return false
@@ -853,7 +839,7 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 		prID = *a.PRID
 	}
 	issueID := s.auditIssueID(ctx, a)
-	warmKey := auditWarmKeyFor(prID, issueID, a.projectID, a.Target, a.Ref, a.Purpose)
+	warmKey := auditWarmKeyFor(prID, issueID, a.projectID, a.Repo, a.Target, a.Ref, a.Purpose)
 	rc := auditRoutingContext{
 		ownerID:        a.ownerID,
 		projectID:      a.projectID,
@@ -873,21 +859,23 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 
 	if m.CLI == GatewayCLI {
 		in.GatewayPurpose = auditGatewayPurpose(a)
-		in.GatewayWarmKey = gatewayWarmKey(warmKey)
+		in.GatewayWarmKey = warmKey
 		if isPrimaryOrReviewAuditPurpose(a.Purpose) {
 			prior := s.loadAuditPriorState(ctx, rc, nowMS)
 			// Forward a warm session only when the same eligibility gate the
 			// non-gateway path applies still holds (pool not spent, Cursor
 			// not ahead/exhausted, Claude not held, runner available), so the
 			// gateway is never hinted to resume on a withheld model.
-			if len(prior.warmLeases) > 0 {
-				var cursorPace PoolPace
-				if prior.warmLeases[0].model.CLI == "cursor" {
+			var cursorPace PoolPace
+			var cursorPaceLoaded bool
+			for _, wl := range prior.warmLeases {
+				if strings.EqualFold(wl.model.CLI, "cursor") && !cursorPaceLoaded {
 					cursorPace = s.CursorQuotaPace(ctx, a.ownerID, now)
+					cursorPaceLoaded = true
 				}
-				wl := prior.warmLeases[0]
 				if s.warmLeaseEligible(ctx, wl, []AgentModel{wl.model}, rc, cursorPace, now) {
 					in.GatewayWarmSession = wl.warmSession
+					break
 				}
 			}
 			if len(prior.priorFamilies) > 0 {
@@ -926,19 +914,12 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 	// A warm lease exists for this model: if the server withholds resume (pool
 	// spent, Cursor ahead/exhausted, or Claude quota held), also omit WarmKey
 	// so the runner cannot silently resume the rejected lease (Audit #5295.8).
-	if s.auditModelSpent(ctx, a.ownerID, m, now) {
-		return
-	}
+	var cursorPace PoolPace
 	if strings.EqualFold(m.CLI, "cursor") {
-		pace := s.CursorQuotaPace(ctx, a.ownerID, now)
-		if pace.Kind == PoolPaceAhead || pace.Kind == PoolPaceExhausted {
-			return
-		}
+		cursorPace = s.CursorQuotaPace(ctx, a.ownerID, now)
 	}
-	if strings.EqualFold(m.CLI, claudeCLI) && a.ownerID != 0 {
-		if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); err == nil && hold != nil {
-			return
-		}
+	if !s.warmLeasePoolAllowed(ctx, a.ownerID, a.projectID, m, cursorPace, now) {
+		return
 	}
 	in.WarmKey = warmKey
 	in.ResumeSession = matchingLease.warmSession

@@ -174,7 +174,7 @@ func TestWarmAuditLeasePersistenceAndAffinity(t *testing.T) {
 		}
 		claim := ae.takeOn(box)
 		in := agentJobOf(t, claim)
-		wantKey := fmt.Sprintf("branch:%d:feat", ae.p.ID)
+		wantKey := auditWarmKeyFor(0, 0, ae.p.ID, "me/app", "branch", "feat", "")
 		if in.WarmKey != wantKey {
 			t.Fatalf("branch warm_key = %q, want %q", in.WarmKey, wantKey)
 		}
@@ -1196,7 +1196,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 
 	t.Run("5295.7_5295.8_5295.9_purpose_scoped_warm_keys_ttl_gateway_warm_session_and_omit_key_on_withhold", func(t *testing.T) {
 		// 5295.7: purpose-scoped warm keys prevent PR follow-up from colliding with AuditReview.
-		if kPR, kRev := auditWarmKeyFor(42, 0, 1, "pr", "sha", ""), auditWarmKeyFor(42, 0, 1, "pr", "sha", AuditReview); kPR == kRev {
+		if kPR, kRev := auditWarmKeyFor(42, 0, 1, "me/app", "pr", "sha", ""), auditWarmKeyFor(42, 0, 1, "me/app", "pr", "sha", AuditReview); kPR == kRev {
 			t.Fatalf("PR and AuditReview warm keys must differ, both = %q", kPR)
 		}
 
@@ -1344,18 +1344,91 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 	})
 }
 
-func TestGatewayWarmKeyHidesBranchName(t *testing.T) {
+func TestBranchWarmKeyOpaqueAndCollisionFree(t *testing.T) {
 	for _, purpose := range []string{"", AuditReview} {
-		k := auditWarmKeyFor(0, 0, 7, "branch", "secret/feature-x", purpose)
-		g := gatewayWarmKey(k)
-		if k == "" || strings.Contains(g, "secret") || !warmKeyRE.MatchString(g) || g == k {
-			t.Fatalf("purpose %q: key %q -> gateway %q", purpose, k, g)
+		k1 := auditWarmKeyFor(0, 0, 7, "me/app", "branch", "secret/feature-x", purpose)
+		if k1 == "" || strings.Contains(k1, "secret") || strings.Contains(k1, "feature") || strings.Contains(k1, ":7:") || !ValidWarmKey(k1) {
+			t.Fatalf("purpose %q: opaque branch key invalid or leaked input: %q", purpose, k1)
 		}
-		if g != gatewayWarmKey(k) {
-			t.Fatal("gateway warm key must be stable")
+		if k1 != auditWarmKeyFor(0, 0, 7, "ME/APP", "branch", "secret/feature-x", purpose) {
+			t.Fatal("branch warm key must be stable and repo-case-insensitive")
+		}
+		// Distinct disallowed vs literal hyphenated branch names must never collide (c10867).
+		kSpace := auditWarmKeyFor(0, 0, 7, "me/app", "branch", "feat/a b", purpose)
+		kHyphen := auditWarmKeyFor(0, 0, 7, "me/app", "branch", "feat/a-b", purpose)
+		if kSpace == kHyphen || !ValidWarmKey(kSpace) || !ValidWarmKey(kHyphen) {
+			t.Fatalf("purpose %q: feat/a b (%q) collided with feat/a-b (%q)", purpose, kSpace, kHyphen)
+		}
+		// Long branch names sharing a >200-byte prefix must never collide (c10867).
+		prefix := "feat/" + strings.Repeat("a", 210)
+		kLongA := auditWarmKeyFor(0, 0, 7, "me/app", "branch", prefix+"-one", purpose)
+		kLongB := auditWarmKeyFor(0, 0, 7, "me/app", "branch", prefix+"-two", purpose)
+		if kLongA == kLongB || !ValidWarmKey(kLongA) || !ValidWarmKey(kLongB) {
+			t.Fatalf("purpose %q: long branch names collided: %q vs %q", purpose, kLongA, kLongB)
+		}
+		// Different repos in the same project must not share a branch warm key.
+		kOtherRepo := auditWarmKeyFor(0, 0, 7, "me/other", "branch", "secret/feature-x", purpose)
+		if kOtherRepo == k1 {
+			t.Fatalf("purpose %q: distinct repos shared branch key %q", purpose, k1)
 		}
 	}
-	if got := gatewayWarmKey("pr:42"); got != "pr:42" {
-		t.Fatalf("pr key changed: %q", got)
+	if kPR, kRev := auditWarmKeyFor(0, 0, 7, "me/app", "branch", "feat/x", ""), auditWarmKeyFor(0, 0, 7, "me/app", "branch", "feat/x", AuditReview); kPR == kRev {
+		t.Fatalf("branch primary and review warm keys collided: %q", kPR)
+	}
+	if got := auditWarmKeyFor(42, 0, 7, "me/app", "pr", "sha", ""); got != "pr:42" {
+		t.Fatalf("pr key = %q, want pr:42", got)
+	}
+}
+
+// TestSpentTrailingClaudePreservesSpentOutcome verifies review c10868: a spent
+// trailing claude/sonnet slot after an earlier failed attempt in the round
+// records Outcome "spent" (preserving AuditLimited / Antigravity fallback
+// classification) rather than being short-circuited as "skipped".
+func TestSpentTrailingClaudePreservesSpentOutcome(t *testing.T) {
+	ae := newAgentEnv(t)
+	box := ae.runner(ae.admin, "clbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	ae.s.auditSpent.note(ae.clockNow(), ae.admin.User.ID, "claude", "sonnet")
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project: ae.p.Key,
+		Models:  []string{"cursor/grok-4.7-medium", "claude/sonnet"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "cursor crashed")
+	got := ae.audit(a.ID)
+	if got.Status != AuditLimited || len(got.Attempts) != 2 || got.Attempts[1].Outcome != "spent" {
+		t.Fatalf("audit = %s attempts=%+v, want AuditLimited with trailing claude Outcome=spent", got.Status, got.Attempts)
+	}
+}
+
+// TestExplicitAuditModelsNotTreatedAsDefault verifies that explicitly requested
+// chains matching a routed default shape (e.g. cursor/grok-4.7-high +
+// gateway/audit) never silently append local claude/sonnet fallback and retain
+// their explicit Models on RerunAudit.
+func TestExplicitAuditModelsNotTreatedAsDefault(t *testing.T) {
+	ae := newAgentEnv(t)
+	taskGateway(t, ae.s)
+	gw := ae.gatewayBox()
+	ae.s.auditSpent.note(ae.clockNow(), ae.admin.User.ID, "cursor", "grok-4.7-high")
+	asked := []string{"cursor/grok-4.7-high", "gateway/audit"}
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: asked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.finish(ae.takeOn(gw).ID, "failed", map[string]any{"gateway_error": "server"}, "every provider failed")
+	got := ae.audit(a.ID)
+	if got.Status != AuditFailed || len(got.Attempts) != 2 {
+		t.Fatalf("explicit chain fell back unexpectedly: status=%s attempts=%+v", got.Status, got.Attempts)
+	}
+	rerun, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rerun.Models, asked) {
+		t.Fatalf("rerun of explicit chain = %v, want %v", rerun.Models, asked)
 	}
 }

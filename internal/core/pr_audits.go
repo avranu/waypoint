@@ -2003,7 +2003,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		noOpenLLMsFeedback: failed.noOpenLLMsFeedback,
 		minCreatedAt:       minCreatedAt,
 	}
-	if len(failed.chain) > 0 && (failed.targetFamily != "" || !s.isDefaultAuditModels(ctx, askedModels(failed))) {
+	if len(failed.chain) > 0 && (failed.targetFamily != "" || failed.explicitModels || !s.isDefaultAuditModels(ctx, askedModels(failed))) {
 		in.chain = slices.Clone(failed.chain)
 	}
 	if !in.noOpenLLMsFeedback {
@@ -2129,8 +2129,8 @@ func (s *Service) handedBranchAuditHeadSHA(ctx context.Context, auditID int64, r
 // head's change (a footprint check or mark check isn't one). Handed-over pre-PR
 // branch audits (target='branch', purpose=”, pr_id set) are recognized via
 // coalesce(nullif(to_sha, ”), ref) and, while still queued/running with empty
-// to_sha, via their round's before_pr.head_sha or active branch match
-// (WP-2570, WP-ADR178). A review round's audit handed to the pull request that
+// to_sha, via their round's recorded before_pr.head_sha (WP-2570, WP-ADR178;
+// never by branch name alone, since a branch ref does not identify a commit). A review round's audit handed to the pull request that
 // ended without an answer doesn't count: it was the change's review, and
 // nothing else would replace it (WP-1250). An audit Waypoint auto-cancelled as
 // superseded by a push also doesn't count, so a branch reset back to that
@@ -2199,8 +2199,6 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 				if slices.ContainsFunc(heads, func(h string) bool { return sameSHA(bpSHA, h) }) {
 					return true, nil
 				}
-			} else if pr.HeadRef != "" && strings.TrimSpace(c.ref) == pr.HeadRef {
-				return true, nil
 			}
 		}
 	}
