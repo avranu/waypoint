@@ -392,10 +392,17 @@ func (s *Service) GetSessionHandoff(ctx context.Context, actor *Actor, ref strin
 		return nil, err
 	}
 	agent := agentLabel(actor, "")
-	return s.buildHandoffState(ctx, s.db.R, actor, issue, agent, actor.Session, HandoffTriggerManual, sanitizeHandoffCheckout(checkout), maxChars)
+	st, err := s.buildHandoffState(ctx, s.db.R, issue, agent, actor.Session, HandoffTriggerManual, sanitizeHandoffCheckout(checkout), maxChars)
+	if err != nil {
+		return nil, err
+	}
+	s.filterHandoffForActor(ctx, s.db.R, actor, st, maxChars)
+	return st, nil
 }
 
-// SaveSessionHandoff builds and persists an on-demand deterministic handoff snapshot.
+// SaveSessionHandoff builds and persists an on-demand deterministic handoff
+// snapshot. The row stored is the whole state, whoever saves it; what comes
+// back is that state as actor may read it.
 func (s *Service) SaveSessionHandoff(ctx context.Context, actor *Actor, in SessionHandoffInput) (*SessionHandoffState, error) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return nil, ErrUnauthorized
@@ -421,7 +428,7 @@ func (s *Service) SaveSessionHandoff(ctx context.Context, actor *Actor, in Sessi
 	if err != nil {
 		return nil, err
 	}
-	st, err := s.buildHandoffState(ctx, s.db.R, actor, issue, agent, actor.Session, trigger, co, in.MaxChars)
+	st, err := s.buildHandoffState(ctx, s.db.R, issue, agent, actor.Session, trigger, co, in.MaxChars)
 	if err != nil {
 		return nil, err
 	}
@@ -441,6 +448,7 @@ func (s *Service) SaveSessionHandoff(ctx context.Context, actor *Actor, in Sessi
 		return nil, err
 	}
 	st.ID = savedID
+	s.filterHandoffForActor(ctx, s.db.R, actor, st, in.MaxChars)
 	return st, nil
 }
 
@@ -462,13 +470,17 @@ func (s *Service) LatestSessionHandoff(ctx context.Context, actor *Actor, ref st
 	if err != nil || st == nil {
 		return st, err
 	}
-	s.filterHandoffForActor(ctx, s.db.R, actor, st)
+	s.filterHandoffForActor(ctx, s.db.R, actor, st, SessionHandoffMaxChars)
 	return st, nil
 }
 
-// filterHandoffForActor redacts persisted cross-project linked tasks, drafts,
-// private design notes, or PR/finding sections that actor may not read.
-func (s *Service) filterHandoffForActor(ctx context.Context, q queryer, actor *Actor, st *SessionHandoffState) {
+// filterHandoffForActor redacts cross-project linked tasks, drafts, private
+// design notes, or PR/finding sections that actor may not read. A snapshot is
+// built and stored whole, whoever's pause, release or lapse wrote it, so the
+// next reader's view never depends on what the writer's token could see
+// (review c10866); this is the one place visibility is applied, and every
+// path that hands a snapshot to a caller goes through it (audit #5345.1).
+func (s *Service) filterHandoffForActor(ctx context.Context, q queryer, actor *Actor, st *SessionHandoffState, maxChars int) {
 	if actor == nil || st == nil {
 		return
 	}
@@ -515,7 +527,7 @@ func (s *Service) filterHandoffForActor(ctx context.Context, q queryer, actor *A
 		st.LinkedTasks = kept
 	}
 	if changed {
-		st.CompactText, st.Truncated = st.FormatCompact(SessionHandoffMaxChars)
+		st.CompactText, st.Truncated = st.FormatCompact(maxChars)
 	}
 }
 
@@ -589,8 +601,7 @@ func (s *Service) resolveHandoffIssue(ctx context.Context, q queryer, actor *Act
 }
 
 // insertHandoffStateTx writes an already-built snapshot and prunes older rows
-// beyond handoffKeepPerIssue. Kept to two short statements so the SQLite write
-// lock is never held across buildHandoffState's multi-table read queries.
+// beyond handoffKeepPerIssue.
 func (s *Service) insertHandoffStateTx(ctx context.Context, t *tx, projectID, issueID int64, st *SessionHandoffState, raw []byte) (int64, error) {
 	now := s.nowMS()
 	var sid any
@@ -615,41 +626,51 @@ func (s *Service) insertHandoffStateTx(ctx context.Context, t *tx, projectID, is
 	return id, nil
 }
 
-// captureLifecycleHandoff builds and persists a deterministic handoff snapshot
-// outside the caller's lifecycle write transaction (AgentPause, AgentRelease,
-// agentResume, and expireRuns). Handoff snapshots are advisory cross-session
-// context, so any read or persistence error is logged and never rolls back or
-// aborts the lifecycle transition. If building succeeds but persistence fails,
-// the built snapshot is still returned so AgentResume can inject its summary.
-func (s *Service) captureLifecycleHandoff(ctx context.Context, actor *Actor, issueID int64, agent string, sessionID int64, trigger string) *SessionHandoffState {
-	issue, err := s.issueByID(ctx, s.db.R, issueID, false)
-	if err != nil {
-		s.log.WarnContext(ctx, "handoff: load issue for snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
+// snapshotHandoffTx builds and stores a handoff snapshot inside the write
+// transaction that makes the lifecycle change it records (AgentPause,
+// AgentRelease, agentResume, expireLapsedClaims), so the snapshot commits with
+// that change or not at all: rows land in the order the changes did, and none
+// describes a change that never happened (audit #5345.2). Snapshots are
+// advisory, so it runs under a savepoint and a failure to build or store one
+// is logged and undone without failing the change (audit #5310.1). A snapshot
+// that was built but not stored is still returned (ID 0) for AgentResume to
+// show. What it returns is the whole state: filterHandoffForActor before
+// handing it to a caller.
+func (s *Service) snapshotHandoffTx(ctx context.Context, t *tx, issueID int64, agent string, sessionID int64, trigger string) *SessionHandoffState {
+	if _, err := t.ExecContext(ctx, `SAVEPOINT handoff_snapshot`); err != nil {
+		s.log.WarnContext(ctx, "handoff: begin snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
 		return nil
 	}
-	st, err := s.buildHandoffState(ctx, s.db.R, actor, issue, agent, sessionID, trigger, nil, SessionHandoffMaxChars)
-	if err != nil {
-		s.log.WarnContext(ctx, "handoff: build snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
+	var st *SessionHandoffState
+	err := func() error {
+		issue, err := s.issueByID(ctx, t, issueID, false)
+		if err != nil {
+			return fmt.Errorf("load issue: %w", err)
+		}
+		st, err = s.buildHandoffState(ctx, t, issue, agent, sessionID, trigger, nil, SessionHandoffMaxChars)
+		if err != nil {
+			return fmt.Errorf("build: %w", err)
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			return fmt.Errorf("marshal: %w", err)
+		}
+		id, err := s.insertHandoffStateTx(ctx, t, issue.ProjectID, issue.ID, st, raw)
+		if err != nil {
+			return fmt.Errorf("persist: %w", err)
+		}
+		st.ID = id
 		return nil
-	}
-	raw, err := json.Marshal(st)
+	}()
 	if err != nil {
-		s.log.WarnContext(ctx, "handoff: marshal snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
-		return st
+		s.log.WarnContext(ctx, "handoff: snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
+		if _, rerr := t.ExecContext(ctx, `ROLLBACK TO SAVEPOINT handoff_snapshot`); rerr != nil {
+			s.log.WarnContext(ctx, "handoff: undo snapshot", "issue_id", issueID, "trigger", trigger, "err", rerr)
+		}
 	}
-	writeActor := actor
-	if writeActor == nil {
-		writeActor = SystemActor()
+	if _, err := t.ExecContext(ctx, `RELEASE SAVEPOINT handoff_snapshot`); err != nil {
+		s.log.WarnContext(ctx, "handoff: end snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
 	}
-	var savedID int64
-	if err := s.write(ctx, writeActor, func(t *tx) error {
-		savedID, err = s.insertHandoffStateTx(ctx, t, issue.ProjectID, issue.ID, st, raw)
-		return err
-	}); err != nil {
-		s.log.WarnContext(ctx, "handoff: persist snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
-		return st
-	}
-	st.ID = savedID
 	return st
 }
 
@@ -694,7 +715,9 @@ func (s *Service) sessionBelongsToIssue(ctx context.Context, q queryer, sessionI
 
 // buildHandoffState assembles a deterministic, zero-LLM handoff state from
 // authoritative DB tables plus any caller-supplied/session/prior checkout facts.
-func (s *Service) buildHandoffState(ctx context.Context, q queryer, actor *Actor, issue *Issue, agent string, sessionID int64, trigger string, checkout *HandoffCheckout, maxChars int) (*SessionHandoffState, error) {
+// It is the whole state, the same whoever asks: filterHandoffForActor cuts it
+// to what a reader may see.
+func (s *Service) buildHandoffState(ctx context.Context, q queryer, issue *Issue, agent string, sessionID int64, trigger string, checkout *HandoffCheckout, maxChars int) (*SessionHandoffState, error) {
 	effectiveSession := int64(0)
 	if sessionID > 0 {
 		ok, err := s.sessionBelongsToIssue(ctx, q, sessionID, issue.ID)
@@ -727,23 +750,21 @@ func (s *Service) buildHandoffState(ctx context.Context, q queryer, actor *Actor
 	}
 	s.fillHandoffCheckout(ctx, q, issue.ID, effectiveSession, checkout, prev, st)
 
-	// Linked PRs and open review/audit findings (only when actor allows pulls.read).
-	if actor == nil || actor.Allows(PermPullsRead) {
-		prs, prIDs, err := s.handoffPRs(ctx, q, issue, st.Repo, st.Branch)
-		if err != nil {
-			return nil, err
-		}
-		st.PullRequests = prs
+	// Linked PRs and open review/audit findings.
+	prs, prIDs, err := s.handoffPRs(ctx, q, issue, st.Repo, st.Branch)
+	if err != nil {
+		return nil, err
+	}
+	st.PullRequests = prs
 
-		findings, byPR, err := s.handoffOpenFindings(ctx, q, issue.ID, prIDs)
-		if err != nil {
-			return nil, err
-		}
-		st.OpenFindings = findings
-		for idx := range st.PullRequests {
-			if idx < len(prIDs) {
-				st.PullRequests[idx].OpenFindings = byPR[prIDs[idx]]
-			}
+	findings, byPR, err := s.handoffOpenFindings(ctx, q, issue.ID, prIDs)
+	if err != nil {
+		return nil, err
+	}
+	st.OpenFindings = findings
+	for idx := range st.PullRequests {
+		if idx < len(prIDs) {
+			st.PullRequests[idx].OpenFindings = byPR[prIDs[idx]]
 		}
 	}
 
@@ -755,19 +776,17 @@ func (s *Service) buildHandoffState(ctx context.Context, q queryer, actor *Actor
 	st.TestEvidence = te
 
 	// Linked tasks (issue_relations + session-created issues) and linked decisions.
-	linked, err := s.handoffLinkedTasks(ctx, q, actor, issue.ID, st.SessionID)
+	linked, err := s.handoffLinkedTasks(ctx, q, issue.ID, st.SessionID)
 	if err != nil {
 		return nil, err
 	}
 	st.LinkedTasks = linked
 
-	if actor == nil || actor.Allows(PermDesignRead) {
-		decisions, err := s.handoffDecisions(ctx, q, actor, issue.ID)
-		if err != nil {
-			return nil, err
-		}
-		st.Decisions = decisions
+	decisions, err := s.handoffDecisions(ctx, q, issue.ID)
+	if err != nil {
+		return nil, err
 	}
+	st.Decisions = decisions
 
 	st.CompactText, st.Truncated = st.FormatCompact(maxChars)
 	return st, nil
@@ -1056,17 +1075,11 @@ func (s *Service) handoffTestEvidence(ctx context.Context, q queryer, projectID,
 	return out, nil
 }
 
-func (s *Service) handoffLinkedTasks(ctx context.Context, q queryer, actor *Actor, issueID, sessionID int64) ([]HandoffLinkedTask, error) {
-	vis, vargs := visibleSQL("i.project_id", actor)
-	draftCond := ""
-	if actor != nil && actor.HidesDrafts() {
-		draftCond = " AND i.draft = 0"
-	}
+func (s *Service) handoffLinkedTasks(ctx context.Context, q queryer, issueID, sessionID int64) ([]HandoffLinkedTask, error) {
 	seen := map[string]bool{}
 	var out []HandoffLinkedTask
 
 	// 1. Explicit relations in issue_relations (both directions).
-	args := append([]any{issueID, issueID, issueID, issueID}, vargs...)
 	rows, err := q.QueryContext(ctx, `SELECT p.key || '-' || i.number, i.title,
 		CASE WHEN r.source_id = ? THEN r.kind
 		     WHEN r.kind = 'blocks' THEN 'blocked_by'
@@ -1079,8 +1092,8 @@ func (s *Service) handoffLinkedTasks(ctx context.Context, q queryer, actor *Acto
 		JOIN issues i ON i.id = CASE WHEN r.source_id = ? THEN r.target_id ELSE r.source_id END
 		JOIN projects p ON p.id = i.project_id
 		LEFT JOIN statuses st ON st.id = i.status_id
-		WHERE (r.source_id = ? OR r.target_id = ?) AND `+vis+draftCond+`
-		ORDER BY r.id DESC LIMIT ?`, append(args, handoffMaxLinked)...)
+		WHERE (r.source_id = ? OR r.target_id = ?)
+		ORDER BY r.id DESC LIMIT ?`, issueID, issueID, issueID, issueID, handoffMaxLinked)
 	if err != nil {
 		return nil, err
 	}
@@ -1113,14 +1126,12 @@ func (s *Service) handoffLinkedTasks(ctx context.Context, q queryer, actor *Acto
 			cond = `(i.session_id = ? OR i.session_issue_id = ? OR i.origin_issue_id = ?)`
 			sargs = []any{sessionID, issueID, issueID}
 		}
-		sargs = append(sargs, issueID)
-		sargs = append(sargs, vargs...)
-		sargs = append(sargs, rem)
+		sargs = append(sargs, issueID, rem)
 		srows, err := q.QueryContext(ctx, `SELECT p.key || '-' || i.number, i.title, coalesce(st.name, '')
 			FROM issues i
 			JOIN projects p ON p.id = i.project_id
 			LEFT JOIN statuses st ON st.id = i.status_id
-			WHERE `+cond+` AND i.id != ? AND `+vis+draftCond+`
+			WHERE `+cond+` AND i.id != ?
 			ORDER BY i.id DESC LIMIT ?`, sargs...)
 		if err != nil {
 			return nil, err
@@ -1148,8 +1159,8 @@ func (s *Service) handoffLinkedTasks(ctx context.Context, q queryer, actor *Acto
 	return out, nil
 }
 
-func (s *Service) handoffDecisions(ctx context.Context, q queryer, actor *Actor, issueID int64) ([]HandoffDecision, error) {
-	rows, err := q.QueryContext(ctx, `SELECT DISTINCT n.id, n.project_id, n.kind, n.title, n.approved_at, n.number
+func (s *Service) handoffDecisions(ctx context.Context, q queryer, issueID int64) ([]HandoffDecision, error) {
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT n.id, n.kind, n.title, n.approved_at, n.number
 		FROM design_notes n
 		WHERE n.requested_issue_id = ?
 		   OR n.id IN (
@@ -1158,26 +1169,23 @@ func (s *Service) handoffDecisions(ctx context.Context, q queryer, actor *Actor,
 				WHERE (src_type = 'design' AND dst_type = 'issue' AND dst_id = ?)
 				   OR (src_type = 'issue' AND src_id = ? AND dst_type = 'design')
 		   )
-		ORDER BY n.id DESC LIMIT ?`, issueID, issueID, issueID, handoffMaxDecisions*2)
+		ORDER BY n.id DESC LIMIT ?`, issueID, issueID, issueID, handoffMaxDecisions)
 	if err != nil {
 		return nil, err
 	}
-	type rawNote struct {
-		id         int64
-		projectID  sql.NullInt64
-		kind       string
-		title      string
-		approvedAt sql.NullInt64
-		number     sql.NullInt64
-	}
-	var notes []rawNote
+	var out []HandoffDecision
 	for rows.Next() {
-		var r rawNote
-		if err := rows.Scan(&r.id, &r.projectID, &r.kind, &r.title, &r.approvedAt, &r.number); err != nil {
+		var (
+			d          HandoffDecision
+			approvedAt sql.NullInt64
+			number     sql.NullInt64
+		)
+		if err := rows.Scan(&d.ID, &d.Kind, &d.Title, &approvedAt, &number); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		notes = append(notes, r)
+		d.Code, d.Approved = designCodeOf(number), approvedAt.Valid
+		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -1186,66 +1194,48 @@ func (s *Service) handoffDecisions(ctx context.Context, q queryer, actor *Actor,
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	var out []HandoffDecision
-	for _, r := range notes {
-		if len(out) >= handoffMaxDecisions {
-			break
-		}
-		if actor != nil {
-			role, err := s.scopeRole(ctx, q, actor, ptrInt(r.projectID))
-			if err != nil || role < RoleViewer {
-				continue
-			}
-		}
-		out = append(out, HandoffDecision{
-			ID:       r.id,
-			Code:     designCodeOf(r.number),
-			Kind:     r.kind,
-			Title:    r.title,
-			Approved: r.approvedAt.Valid,
-		})
-	}
 	return out, nil
 }
 
-// captureLapsedHandoffs persists a deterministic "lapsed" handoff snapshot for
-// each issue whose claim is about to expire in expireRuns.
-func (s *Service) captureLapsedHandoffs(ctx context.Context, now int64) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.claimed_by,
-		coalesce((SELECT r.session_id FROM agent_runs r WHERE r.issue_id = i.id AND r.agent = i.claimed_by ORDER BY r.id DESC LIMIT 1), 0)
-		FROM issues i
-		WHERE i.claimed_by != '' AND i.claimed_until IS NOT NULL AND i.claimed_until <= ?
-		  AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE agent_runs.issue_id = i.id AND agent_runs.agent = i.claimed_by AND agent_runs.ended_at IS NULL AND `+runHeldForReview+`)`, now)
-	if err != nil {
-		s.log.WarnContext(ctx, "handoff: list lapsed claims", "err", err)
-		return
-	}
-	type lapsedItem struct {
-		issueID   int64
-		agent     string
-		sessionID int64
-	}
-	var items []lapsedItem
-	for rows.Next() {
-		var it lapsedItem
-		if err := rows.Scan(&it.issueID, &it.agent, &it.sessionID); err != nil {
-			s.log.WarnContext(ctx, "handoff: scan lapsed claim", "err", err)
-			_ = rows.Close()
-			return
+// expireLapsedClaims clears every claim that lapsed by now, storing a "lapsed"
+// handoff snapshot for each in the same write transaction: the claims it
+// snapshots are the ones it clears, so a claim renewed meanwhile gets neither
+// (audit #5345.2). A snapshot that can't be built or stored is skipped; the
+// claim is cleared all the same.
+func (s *Service) expireLapsedClaims(ctx context.Context, now int64) error {
+	const lapsed = `claimed_by != '' AND claimed_until IS NOT NULL AND claimed_until <= ?
+		AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE agent_runs.issue_id = issues.id AND agent_runs.agent = issues.claimed_by AND agent_runs.ended_at IS NULL AND ` + runHeldForReview + `)`
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		type lapsedItem struct {
+			issueID   int64
+			agent     string
+			sessionID int64
 		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		s.log.WarnContext(ctx, "handoff: iterate lapsed claims", "err", err)
-		_ = rows.Close()
-		return
-	}
-	_ = rows.Close()
-	if len(items) == 0 {
-		return
-	}
-	sys := SystemActor()
-	for _, it := range items {
-		s.captureLifecycleHandoff(ctx, sys, it.issueID, it.agent, it.sessionID, HandoffTriggerLapsed)
-	}
+		items, err := func() ([]lapsedItem, error) {
+			rows, err := t.QueryContext(ctx, `SELECT id, claimed_by,
+				coalesce((SELECT r.session_id FROM agent_runs r WHERE r.issue_id = issues.id AND r.agent = issues.claimed_by ORDER BY r.id DESC LIMIT 1), 0)
+				FROM issues WHERE `+lapsed, now)
+			if err != nil {
+				return nil, err
+			}
+			var items []lapsedItem
+			for rows.Next() {
+				var it lapsedItem
+				if err := rows.Scan(&it.issueID, &it.agent, &it.sessionID); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				items = append(items, it)
+			}
+			return items, errors.Join(rows.Err(), rows.Close())
+		}()
+		if err != nil {
+			s.log.WarnContext(ctx, "handoff: list lapsed claims", "err", err)
+		}
+		for _, it := range items {
+			s.snapshotHandoffTx(ctx, t, it.issueID, it.agent, it.sessionID, HandoffTriggerLapsed)
+		}
+		_, err = t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE `+lapsed, now)
+		return err
+	})
 }

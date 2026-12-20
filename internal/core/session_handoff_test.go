@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -686,10 +687,10 @@ func TestSessionHandoffRefusesToGuessAmongHeldTasks(t *testing.T) {
 	}
 }
 
-// Handoff snapshots are advisory context built outside the core lifecycle write
-// transactions: a failure while building or persisting a snapshot must never
-// roll back AgentResume (leaving a lapsed claim re-taken with no open run or
-// timer), AgentPause, or AgentRelease (audit #5310.1).
+// Handoff snapshots are advisory context, written under a savepoint inside the
+// lifecycle write transaction: a failure while building or persisting one must
+// never roll back AgentResume (leaving a lapsed claim re-taken with no open run
+// or timer), AgentPause, or AgentRelease (audit #5310.1).
 func TestLifecycleMutationsSurviveHandoffFailure(t *testing.T) {
 	t.Run("build failure does not abort lapsed resume, pause, or release", func(t *testing.T) {
 		e := newEnv(t)
@@ -825,4 +826,273 @@ func TestLifecycleMutationsSurviveHandoffFailure(t *testing.T) {
 			t.Fatalf("AgentResume should still return built compact handoff when insert fails, got:\n%s", msg)
 		}
 	})
+}
+
+// A snapshot is stored whole, whoever's pause, release or lapse wrote it, and
+// cut to what each reader may see when it is read: a pause by a token without
+// pulls.read or design.read used to store a snapshot without the PRs, findings
+// and decisions, which the next full-permission reader then never saw (review
+// c10866), and what a lapse stores is no more than any reader is shown of it
+// (audit #5345.1).
+func TestSessionHandoffStoredWholeShownPerReader(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	e.s.SetClock(func() time.Time { return now })
+
+	pub := e.project(e.admin, "Public", "")
+	priv := e.project(e.admin, "Private", "")
+	member, err := e.s.CreateUser(e.ctx, SystemActor(), CreateUserInput{
+		Username: "member1", Email: "m1@example.com", Password: "correct-horse-battery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetMember(e.ctx, e.admin, pub.Key, member.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	memberActor := &Actor{User: member}
+
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Whole snapshot", Agent: "claude"})
+	privTask := e.issue(e.admin, IssueInput{Project: priv.Key, Title: "Private Task"})
+	if err := e.s.AddRelation(e.ctx, e.admin, task.Key, "relates", privTask.Key); err != nil {
+		t.Fatal(err)
+	}
+	dec, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{
+		Project: ptr(pub.Key), Kind: ptr("decision"), Title: ptr("Public ADR"), Body: ptr("body"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddItemLink(e.ctx, e.admin, LinkInput{From: LinkEnd{Type: KDesign, ID: dec.ID}, To: LinkEnd{Type: KIssue, Key: task.Key}, Rel: "relates"}); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := e.s.nowMS()
+	var forgeID int64
+	if err := e.s.db.W.QueryRowContext(e.ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh3', 'github', 'https://git3.example.test', ?) RETURNING id`, nowMS).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at) VALUES (?, 'acme/app', 77, 'PR 77', 'opus', 'https://git3.example.test/acme/app/pull/77', 'main', 'feat/whole', 'sha-w1', 'open', ?, ?)`, forgeID, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO external_links(issue_id, kind, url, repo, number, title, state, created_at) VALUES (?, 'pull', 'https://git3.example.test/acme/app/pull/77', 'acme/app', 77, 'PR 77', 'open', ?)`, task.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := sessionAgent(t, e, ag, "cli-whole", "/work/whole", func(h *HookEvent) {
+		h.Branch = "feat/whole"
+		h.Repo = "acme/app"
+	})
+	if _, err := e.s.AgentTake(e.ctx, sess, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The same session on a token that may read neither pull requests nor
+	// design notes.
+	narrow := *sess
+	narrow.Permissions = permissionSet([]Permission{PermIssuesRead, PermIssuesEdit})
+
+	whole := func(when string) {
+		t.Helper()
+		st, err := e.s.LatestSessionHandoff(e.ctx, e.admin, task.Key)
+		if err != nil || st == nil {
+			t.Fatalf("%s: latest for the admin: %+v, %v", when, st, err)
+		}
+		linked := false
+		for _, lt := range st.LinkedTasks {
+			linked = linked || lt.Key == privTask.Key
+		}
+		if len(st.PullRequests) != 1 || len(st.Decisions) != 1 || !linked {
+			t.Errorf("%s: the stored snapshot is not whole: prs=%+v decisions=%+v linked=%+v", when, st.PullRequests, st.Decisions, st.LinkedTasks)
+		}
+		if !strings.Contains(st.CompactText, "#77") || !strings.Contains(st.CompactText, "Public ADR") || !strings.Contains(st.CompactText, privTask.Key) {
+			t.Errorf("%s: the stored summary is not whole:\n%s", when, st.CompactText)
+		}
+	}
+	cut := func(when string, st *SessionHandoffState, text string) {
+		t.Helper()
+		if st != nil && (len(st.PullRequests) != 0 || len(st.OpenFindings) != 0 || len(st.Decisions) != 0) {
+			t.Errorf("%s: the narrow token was handed prs=%+v findings=%+v decisions=%+v", when, st.PullRequests, st.OpenFindings, st.Decisions)
+		}
+		if strings.Contains(text, "#77") || strings.Contains(text, "Public ADR") {
+			t.Errorf("%s: the narrow token was shown what it may not read:\n%s", when, text)
+		}
+	}
+
+	if _, err := e.s.AgentPause(e.ctx, &narrow, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	whole("pause by the narrow token")
+
+	msg, err := e.s.AgentResume(e.ctx, &narrow, task.Key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "Session handoff ("+task.Key+", resume):") {
+		t.Fatalf("the narrow token's resume carries no handoff:\n%s", msg)
+	}
+	cut("resume", nil, msg)
+	whole("resume by the narrow token")
+
+	saved, err := e.s.SaveSessionHandoff(e.ctx, &narrow, SessionHandoffInput{IssueKey: task.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut("save", saved, saved.CompactText)
+	whole("save by the narrow token")
+	got, err := e.s.GetSessionHandoff(e.ctx, &narrow, task.Key, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut("get", got, got.CompactText)
+
+	if _, err := e.s.AgentRelease(e.ctx, &narrow, task.Key, ReleaseInput{Comment: "back later"}); err != nil {
+		t.Fatal(err)
+	}
+	whole("release by the narrow token")
+
+	// A lapse stores the same whole snapshot, and each reader is shown their
+	// own cut of it.
+	if _, err := e.s.AgentTake(e.ctx, sess, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(ClaimLease + 5*time.Minute)
+	if err := e.s.expireRuns(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	whole("lapse")
+	latest, err := e.s.LatestSessionHandoff(e.ctx, &narrow, task.Key)
+	if err != nil || latest == nil || latest.Trigger != HandoffTriggerLapsed {
+		t.Fatalf("latest for the narrow token after the lapse: %+v, %v", latest, err)
+	}
+	cut("lapsed", latest, latest.CompactText)
+	forMember, err := e.s.LatestSessionHandoff(e.ctx, memberActor, task.Key)
+	if err != nil || forMember == nil {
+		t.Fatalf("latest for the member after the lapse: %+v, %v", forMember, err)
+	}
+	for _, lt := range forMember.LinkedTasks {
+		if lt.Key == privTask.Key {
+			t.Errorf("the member was handed the private linked task %s", privTask.Key)
+		}
+	}
+	if strings.Contains(forMember.CompactText, privTask.Key) {
+		t.Errorf("the member was shown the private linked task:\n%s", forMember.CompactText)
+	}
+	if len(forMember.PullRequests) != 1 || len(forMember.Decisions) != 1 {
+		t.Errorf("the member lost what they may read: prs=%+v decisions=%+v", forMember.PullRequests, forMember.Decisions)
+	}
+}
+
+// A lifecycle snapshot commits with the change it records or not at all, so
+// rows land in the order the changes did and none describes a change that
+// never happened: written after the commit, a pause's row could land behind
+// the next resume's, and a claim renewed during the lapse sweep still got a
+// "lapsed" row (audit #5345.2).
+func TestSessionHandoffCommitsWithItsLifecycleChange(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	e.s.SetClock(func() time.Time { return now })
+
+	p := e.project(e.admin, "App", "")
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Atomic snapshot", Agent: "claude"})
+	sess := sessionAgent(t, e, ag, "cli-atomic", "/work/atomic", func(h *HookEvent) {
+		h.Branch = "feat/atomic"
+		h.Repo = "acme/app"
+	})
+	if _, err := e.s.AgentTake(e.ctx, sess, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	triggers := func() []string {
+		t.Helper()
+		rows, err := e.s.db.R.QueryContext(e.ctx, `SELECT trigger FROM session_handoff_states WHERE issue_id = ? ORDER BY created_at, id`, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, s)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	claimedBy := func() string {
+		t.Helper()
+		var by string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT claimed_by FROM issues WHERE id = ?`, task.ID).Scan(&by); err != nil {
+			t.Fatal(err)
+		}
+		return by
+	}
+	// Refuse to clear the claim: the release and the lapse both fail after
+	// their snapshot was written inside the transaction.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TRIGGER keep_claim BEFORE UPDATE OF claimed_by ON issues
+		WHEN NEW.claimed_by = '' AND OLD.claimed_by != ''
+		BEGIN SELECT RAISE(ABORT, 'injected claim clear failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.s.AgentRelease(e.ctx, sess, task.Key, ReleaseInput{Comment: "giving it back"}); err == nil {
+		t.Fatal("the release went through with the claim clear refused")
+	}
+	if got := triggers(); len(got) != 0 || claimedBy() == "" {
+		t.Fatalf("a release that failed left snapshots %v (claimed by %q)", got, claimedBy())
+	}
+
+	now = now.Add(ClaimLease + 5*time.Minute)
+	if err := e.s.expireRuns(e.ctx); err == nil {
+		t.Fatal("the lapse sweep went through with the claim clear refused")
+	}
+	if got := triggers(); len(got) != 0 || claimedBy() == "" {
+		t.Fatalf("a lapse sweep that failed left snapshots %v (claimed by %q)", got, claimedBy())
+	}
+
+	// A claim renewed before the sweep is neither cleared nor snapshotted.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `DROP TRIGGER keep_claim`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AgentResume(e.ctx, sess, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.expireRuns(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := triggers(); len(got) != 1 || got[0] != HandoffTriggerResume || claimedBy() == "" {
+		t.Fatalf("after a renewed claim's sweep: snapshots %v (claimed by %q), want [resume] and the claim kept", got, claimedBy())
+	}
+
+	// Each change's row lands with it, in the order the changes were made.
+	if _, err := e.s.AgentPause(e.ctx, sess, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AgentResume(e.ctx, sess, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AgentRelease(e.ctx, sess, task.Key, ReleaseInput{Comment: "done for now"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{HandoffTriggerResume, HandoffTriggerPause, HandoffTriggerResume, HandoffTriggerRelease}
+	if got := triggers(); !slices.Equal(got, want) {
+		t.Fatalf("snapshots in order = %v, want %v", got, want)
+	}
 }
