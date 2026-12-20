@@ -451,7 +451,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if err != nil {
 			return nil, err
 		}
-		res.HeadUnverified = tip != "" && !sameSHA(tip, in.expectedHeadSHA)
+		res.HeadUnverified = !sameSHA(tip, in.expectedHeadSHA)
 	}
 	if in.stillMay != nil {
 		if why := in.stillMay(ctx); why != "" {
@@ -652,16 +652,17 @@ func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID
 }
 
 // pinnedTip is the tip of in.Head on the forge, for a ship pinned to the
-// commit its review read (expectedHeadSHA): "" when nothing is pinned or the
-// forge client can't read a tip. A tip the forge can't say is an error, never
-// a match, so nothing is opened or armed on it (WP-2546).
+// commit its review read (expectedHeadSHA): "" only when nothing is pinned. A
+// tip the forge can't say, or a forge client that can't read one, is an
+// error, never a match, so nothing is opened or armed on it (WP-2546, review
+// c10774).
 func (s *Service) pinnedTip(ctx context.Context, f *Forge, repo string, in OpenPRInput) (string, error) {
 	if in.expectedHeadSHA == "" {
 		return "", nil
 	}
 	kr, ok := s.Forges.(ForgeKitReader)
 	if !ok {
-		return "", nil
+		return "", fmt.Errorf("this forge client can't say where %s is, so Waypoint didn't open its pull request at the commit its review read", in.Head)
 	}
 	tip, err := kr.BranchHead(ctx, f, repo, in.Head)
 	if err != nil {

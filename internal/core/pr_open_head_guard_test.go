@@ -858,3 +858,48 @@ func TestShipBranchMovedBeforeShipDisarmsOpenPR(t *testing.T) {
 		t.Fatalf("round = (%s, %q), want (interrupted, %q)", state, reason, roundRestarted)
 	}
 }
+
+// TestOpenPRPinnedHeadNeedsAForgeThatReadsTips proves review c10774: a ship
+// pinned to the commit its review read fails closed when the forge client
+// can't read a branch's tip, before CreatePR and for a pull request already
+// recorded open alike, rather than taking the unread tip as a match.
+func TestOpenPRPinnedHeadNeedsAForgeThatReadsTips(t *testing.T) {
+	const sha = "5555555555555555555555555555555555555555"
+	a, _, g := firstEnv(t)
+	g.heads["wp-no-tip"] = sha
+	in := OpenPRInput{Project: a.p.Key, Repo: "acme/app", Head: "wp-no-tip", Title: "No tip", Ready: true}
+	opened, err := a.s.OpenPullRequest(a.ctx, a.admin, in)
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("open unpinned = %+v, %v; want a pull request", opened, err)
+	}
+
+	// The client is the same forge without ForgeKitReader's methods.
+	a.s.Forges = struct {
+		ForgeClient
+		ForgeCommitter
+	}{g, g}
+	if _, ok := a.s.Forges.(ForgeKitReader); ok {
+		t.Fatal("the wrapped client still reads tips")
+	}
+	const want = "can't say where"
+	in.expectedHeadSHA = sha
+	if res, err := a.s.OpenPullRequest(a.ctx, a.admin, in); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("pinned open of a recorded pull request = %+v, %v; want an error with %q", res, err, want)
+	}
+	in.Head, in.Title = "wp-no-tip-new", "No tip, new"
+	g.sm.Lock()
+	g.heads[in.Head] = sha
+	g.sm.Unlock()
+	if res, err := a.s.OpenPullRequest(a.ctx, a.admin, in); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("pinned open of a new pull request = %+v, %v; want an error with %q", res, err, want)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("CreatePR called %d times, want only the unpinned open", len(created))
+	}
+
+	// Nothing pinned asks for no tip, so such a client still opens one.
+	in.expectedHeadSHA = ""
+	if res, err := a.s.OpenPullRequest(a.ctx, a.admin, in); err != nil || res.Pull == nil {
+		t.Fatalf("unpinned open with no tip reader = %+v, %v; want a pull request", res, err)
+	}
+}
