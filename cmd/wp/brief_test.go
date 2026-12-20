@@ -1132,11 +1132,12 @@ func TestClipTokensNeverExceedsBudget(t *testing.T) {
 	}
 }
 
-// What a brief tells the server it showed is what it printed: the prep is
-// read without marking it, and marked shown (with the terms printed) only
-// once the text that carries it is returned. A budget that leaves no room for
-// a pointer marks nothing (audit 5289.1).
-func TestBriefRecordsPrepShownOnlyAfterPrinting(t *testing.T) {
+// The glossary terms a brief tells the server it showed are the ones in the
+// text it returns: a budget with no room for them records none. That the
+// agent took the task with this prep's arm is told with the read (?shown=1),
+// once, whatever the budget prints: the server counts it for every arm,
+// the held-out one too (audit 5289.1).
+func TestBriefRecordsOnlyPrintedPrepTermsAsShown(t *testing.T) {
 	repoDir := codeRepo(t)
 	var prepReqs, shownVia []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1192,8 +1193,8 @@ func TestBriefRecordsPrepShownOnlyAfterPrinting(t *testing.T) {
 	if !strings.Contains(text, "\n    Gate: what holds a merge") {
 		t.Fatalf("the compact brief should print the prep's term:\n%s", text)
 	}
-	if want := []string{"/api/v1/issues/WP-1/prep", "/api/v1/issues/WP-1/prep?shown=1"}; fmt.Sprint(prepReqs) != fmt.Sprint(want) {
-		t.Errorf("prep requests = %q, want it read first and marked shown after: %q", prepReqs, want)
+	if fmt.Sprint(prepReqs) != "[/api/v1/issues/WP-1/prep?shown=1]" {
+		t.Errorf("prep requests = %q, want one read that says the task was taken", prepReqs)
 	}
 	if fmt.Sprint(shownVia) != "[prep glossary:Gate@WP]" {
 		t.Errorf("recorded %q, want the printed term", shownVia)
@@ -1208,8 +1209,8 @@ func TestBriefRecordsPrepShownOnlyAfterPrinting(t *testing.T) {
 	if strings.Contains(text, "core/merge.go — ") || strings.Contains(text, "Gate: ") {
 		t.Fatalf("a 12-token brief should have no room for the prep's pointers:\n%s", text)
 	}
-	if fmt.Sprint(prepReqs) != "[/api/v1/issues/WP-1/prep]" {
-		t.Errorf("prep requests = %q, want it read and never marked shown", prepReqs)
+	if fmt.Sprint(prepReqs) != "[/api/v1/issues/WP-1/prep?shown=1]" {
+		t.Errorf("prep requests = %q, want one read that says the task was taken", prepReqs)
 	}
 	if len(shownVia) != 0 {
 		t.Errorf("recorded %q for a prep that was not printed", shownVia)

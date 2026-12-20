@@ -156,17 +156,14 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		}
 		return rem
 	}
-	// What the brief shows is told to the server only by a return that gives
-	// the text to print: a section the budget dropped or clipped away, or a
-	// brief that fails after it, was not shown (audits 5263.20, 5289.1).
-	var govShown []shownItem
-	var prepFrom *prepView
-	var prepPrinted string
+	// The notes and terms the brief shows are told to the server only by a
+	// return that gives the text to print: what the budget dropped or clipped
+	// away, or a brief that fails after it, was not shown (audits 5263.20,
+	// 5289.1).
+	var govShown, prepShown []shownItem
 	noteShownSections := func() {
 		c.noteShown("brief", govShown)
-		if prepPrinted != "" {
-			c.notePrepShown(key, prepFrom, prepPrinted, compact, compact || c.takenHere(key))
-		}
+		c.noteShown("prep", prepShown)
 	}
 	if key != "" && !compact {
 		if ts := c.taskSection(iss, comments, min(budget*30/100, remaining())); ts != "" {
@@ -204,16 +201,16 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 	if key != "" {
 		if prepBudget := min(budget*25/100, remaining()-1); prepBudget > 0 {
-			if prep, from := c.prepSection(ix, key, prepBudget, compact); prep != "" {
+			if prep, from := c.prepSection(ix, key, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
 				if appendWithinBudget(&sb, budget, "\n"+prep) {
-					prepFrom, prepPrinted = from, prep
+					prepShown = prepTermsShown(key, from, prep, compact)
 				} else if avail := remaining() - 1; avail > 2 {
 					if clipped := clipTokens(prep, avail-2); clipped != "" {
 						if !strings.HasSuffix(clipped, "\n") {
 							clipped += "\n"
 						}
 						if appendWithinBudget(&sb, budget, "\n"+clipped) {
-							prepFrom, prepPrinted = from, clipped
+							prepShown = prepTermsShown(key, from, clipped, compact)
 						}
 					}
 				}
