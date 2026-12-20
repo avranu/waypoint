@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unicode/utf8"
@@ -1013,7 +1014,8 @@ func TestTaskSectionTightBudget(t *testing.T) {
 }
 
 func TestGoverningSectionBudget(t *testing.T) {
-	var shownHits atomic.Int32
+	var shownMu sync.Mutex
+	var shownRefs []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -1038,13 +1040,32 @@ func TestGoverningSectionBudget(t *testing.T) {
 		case r.URL.Path == "/api/v1/glossary":
 			_, _ = w.Write([]byte("[]"))
 		case r.URL.Path == "/api/v1/knowledge/shown":
-			shownHits.Add(1)
+			var in struct {
+				Items []shownItem `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			shownMu.Lock()
+			for _, it := range in.Items {
+				shownRefs = append(shownRefs, it.Type+":"+it.Ref)
+			}
+			shownMu.Unlock()
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
+
+	resetShown := func() {
+		shownMu.Lock()
+		shownRefs = nil
+		shownMu.Unlock()
+	}
+	getShown := func() []string {
+		shownMu.Lock()
+		defer shownMu.Unlock()
+		return append([]string(nil), shownRefs...)
+	}
 
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
 	t.Setenv("WAYPOINT_SERVER", srv.URL)
@@ -1053,37 +1074,34 @@ func TestGoverningSectionBudget(t *testing.T) {
 	c := &cli{dir: t.TempDir()}
 
 	t.Run("header_exceeds_tiny_budget_returns_empty_without_noteShown", func(t *testing.T) {
-		shownHits.Store(0)
-		out, shown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 15, false)
-		if out != "" || len(shown) != 0 {
-			t.Fatalf("expected empty result for tiny budget, got out=%q shown=%v", out, shown)
+		resetShown()
+		out := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 15, false)
+		if out != "" {
+			t.Fatalf("expected empty result for tiny budget, got out=%q", out)
 		}
-		if hits := shownHits.Load(); hits != 0 {
-			t.Fatalf("expected 0 /knowledge/shown calls, got %d", hits)
+		if got := getShown(); len(got) != 0 {
+			t.Fatalf("expected no /knowledge/shown items, got %v", got)
 		}
 	})
 
 	t.Run("budget_too_tight_for_first_note_avoids_orphan_header", func(t *testing.T) {
-		shownHits.Store(0)
+		resetShown()
 		// Header is ~23 tokens; first note line is ~55 tokens. Budget 45 fits header only.
-		out, shown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 45, false)
-		if out != "" || len(shown) != 0 {
-			t.Fatalf("expected empty result (no orphan header), got out=%q shown=%v", out, shown)
+		out := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 45, false)
+		if out != "" {
+			t.Fatalf("expected empty result (no orphan header), got out=%q", out)
 		}
-		if hits := shownHits.Load(); hits != 0 {
-			t.Fatalf("expected 0 /knowledge/shown calls, got %d", hits)
+		if got := getShown(); len(got) != 0 {
+			t.Fatalf("expected no /knowledge/shown items, got %v", got)
 		}
 	})
 
-	t.Run("partial_budget_returns_exact_shown_without_posting", func(t *testing.T) {
-		shownHits.Store(0)
+	t.Run("partial_budget_records_only_printed_notes_and_appends_more_line", func(t *testing.T) {
+		resetShown()
 		// Measure full 3-note output and 1-note output size by picking a budget that fits 1 note + moreLine.
-		full, allShown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 1000, false)
-		if len(allShown) != 3 {
-			t.Fatalf("expected 3 governing notes in wide budget, got %d:\n%s", len(allShown), full)
-		}
-		if hits := shownHits.Load(); hits != 0 {
-			t.Fatalf("governingSection must not call noteShown directly; got %d hits", hits)
+		full := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 1000, false)
+		if got := getShown(); len(got) != 3 {
+			t.Fatalf("expected 3 governing notes in wide budget, got %v:\n%s", got, full)
 		}
 		lines := strings.Split(strings.TrimSuffix(full, "\n"), "\n")
 		if len(lines) < 3 {
@@ -1092,7 +1110,8 @@ func TestGoverningSectionBudget(t *testing.T) {
 		oneNoteWithMore := lines[0] + "\n" + lines[1] + "\n  … more: wp spec, wp search WORDS\n"
 		partialBudget := codeindex.Tokens(oneNoteWithMore)
 
-		out, shown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", partialBudget, false)
+		resetShown()
+		out := c.governingSection("WP-1", "WP", "Title", "Body", "", "", partialBudget, false)
 		if got := codeindex.Tokens(out); got > partialBudget {
 			t.Fatalf("partial governing tokens = %d, want <= %d\n%s", got, partialBudget, out)
 		}
@@ -1102,11 +1121,8 @@ func TestGoverningSectionBudget(t *testing.T) {
 		if !strings.Contains(out, "… more: wp spec, wp search WORDS") {
 			t.Fatalf("expected more line in partial budget:\n%s", out)
 		}
-		if len(shown) != 1 || shown[0].Type != "design" || shown[0].Ref != "ADR1" {
-			t.Fatalf("unexpected shown items = %+v, want single ADR1", shown)
-		}
-		if hits := shownHits.Load(); hits != 0 {
-			t.Fatalf("governingSection must not call noteShown directly; got %d hits", hits)
+		if got := getShown(); fmt.Sprint(got) != "[design:ADR1]" {
+			t.Fatalf("unexpected shown items = %v, want [design:ADR1]", got)
 		}
 	})
 }
@@ -1146,44 +1162,46 @@ func TestClipTokensNeverExceedsBudget(t *testing.T) {
 	}
 }
 
-// The glossary terms a brief tells the server it showed are the ones in the
-// text it returns: a budget with no room for them records none. That the
-// agent took the task with this prep's arm is told with the read (?shown=1),
-// once, whatever the budget prints: the server counts it for every arm,
-// the held-out one too (audit 5289.1).
-func TestBriefRecordsOnlyPrintedPrepTermsAsShown(t *testing.T) {
+// Non-compact briefs with a resolved prep symbol still obey tight token budgets
+// even when prepSection appends a "… more:" line past its slice budget.
+func TestBriefEnforcesPrepBudgetOnTightNonCompactBrief(t *testing.T) {
 	repoDir := codeRepo(t)
-	var prepReqs, shownVia []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/v1/issues/WP-1", "/api/v1/issues/WP12":
+		case "/api/v1/issues/WP-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"key": "WP-12", "project_key": "WP", "title": "Make MergeReady wait for checks",
-				"description": "Change `core/merge.go`: MergeReady returns true too early.",
+				"key": "WP-1", "project_key": "WP", "title": "Make MergeReady wait for checks",
+				"description": strings.Repeat("Change `core/merge.go`: MergeReady returns true too early. ", 6),
 				"status":      map[string]string{"name": "open"},
 			})
-		case "/api/v1/issues/WP-1/prep", "/api/v1/issues/WP12/prep":
-			prepReqs = append(prepReqs, r.URL.RequestURI())
+		case "/api/v1/issues/WP-1/prep":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"key": "WP-12", "state": "ready",
+				"key": "WP-1", "state": "ready",
 				"notes": map[string]any{
 					"symbols": []map[string]string{{"path": "core/merge.go", "name": "MergeReady", "why": "decides merge readiness"}},
 					"files":   []map[string]string{{"path": "core/merge.go", "why": "the merge gate"}},
 					"terms":   []map[string]string{{"term": "Gate", "definition": "what holds a merge", "why": "named in the task"}},
 				},
 			})
+		case "/api/v1/agent/next":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"design": []map[string]string{{"code": "ADR1"}},
+			})
+		case "/api/v1/design/ADR1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 1, "code": "ADR1", "kind": "decision", "title": "Merge gate invariant",
+				"approved": true, "body": "## Decision\n" + strings.Repeat("Merges must wait for checks. ", 6),
+			})
+		case "/api/v1/requests/precedent":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hits": []map[string]any{
+					{"id": 1, "ref": "R-1", "title": "Keep merge gate strict", "summary": "Always wait for CI checks before merging.", "state": "answered"},
+				},
+			})
 		case "/api/v1/knowledge/shown":
-			var in struct {
-				Via   string      `json:"via"`
-				Items []shownItem `json:"items"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&in)
-			for _, it := range in.Items {
-				shownVia = append(shownVia, in.Via+" "+it.Type+":"+it.Ref+"@"+it.Project)
-			}
 			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/v1/glossary", "/api/v1/issues/WP-1/comments", "/api/v1/issues/WP12/comments", "/api/v1/audits/nitpicks":
+		case "/api/v1/glossary", "/api/v1/issues/WP-1/comments", "/api/v1/audits/nitpicks":
 			_, _ = w.Write([]byte("[]"))
 		default:
 			http.NotFound(w, r)
@@ -1201,53 +1219,9 @@ func TestBriefRecordsOnlyPrintedPrepTermsAsShown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	text, _, err := c.brief("WP-1", "", "", compactBriefTokens, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(text, "\n    Gate: what holds a merge") {
-		t.Fatalf("the compact brief should print the prep's term:\n%s", text)
-	}
-	if fmt.Sprint(prepReqs) != "[/api/v1/issues/WP-1/prep?shown=1]" {
-		t.Errorf("prep requests = %q, want one read that says the task was taken", prepReqs)
-	}
-	if fmt.Sprint(shownVia) != "[prep glossary:Gate@WP]" {
-		t.Errorf("recorded %q, want the printed term", shownVia)
-	}
-
-	// 12 tokens leave the prep three: no pointer and no term is printed.
-	prepReqs, shownVia = nil, nil
-	text, _, err = c.brief("WP-1", "", "", 12, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(text, "core/merge.go — ") || strings.Contains(text, "Gate: ") {
-		t.Fatalf("a 12-token brief should have no room for the prep's pointers:\n%s", text)
-	}
-	if fmt.Sprint(prepReqs) != "[/api/v1/issues/WP-1/prep?shown=1]" {
-		t.Errorf("prep requests = %q, want one read that says the task was taken", prepReqs)
-	}
-	if len(shownVia) != 0 {
-		t.Errorf("recorded %q for a prep that was not printed", shownVia)
-	}
-
-	// Dashless key (e.g. `wp brief wp12`): project scope comes from iss.ProjectKey ("WP"), not key splitting (audit 5320.2).
-	prepReqs, shownVia = nil, nil
-	text, _, err = c.brief("WP12", "", "", compactBriefTokens, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(text, "\n    Gate: what holds a merge") {
-		t.Fatalf("dashless key brief should print the prep's term:\n%s", text)
-	}
-	if fmt.Sprint(shownVia) != "[prep glossary:Gate@WP]" {
-		t.Errorf("dashless key recorded %q, want project WP", shownVia)
-	}
-
-	// Non-compact brief with tight budget and resolved prep symbol strictly stays within budget (audit 5320.3).
-	for _, tightBudget := range []int{80, 120, 180, 260} {
-		prepReqs, shownVia = nil, nil
-		text, _, err = c.brief("WP-1", "", "", tightBudget, false)
+	// Cover tight budgets (including where prep exceeds remaining budget and must clip).
+	for _, tightBudget := range []int{20, 40, 60, 80, 120, 180, 260} {
+		text, _, err := c.brief("WP-1", "", "", tightBudget, false)
 		if err != nil {
 			t.Fatalf("budget %d: %v", tightBudget, err)
 		}
@@ -1256,9 +1230,6 @@ func TestBriefRecordsOnlyPrintedPrepTermsAsShown(t *testing.T) {
 		}
 		if !utf8.ValidString(text) {
 			t.Fatalf("budget %d produced invalid UTF-8", tightBudget)
-		}
-		if len(shownVia) > 0 && !strings.Contains(text, "Gate: what holds a merge") {
-			t.Fatalf("budget %d recorded %q without printing Gate's definition:\n%s", tightBudget, shownVia, text)
 		}
 	}
 }

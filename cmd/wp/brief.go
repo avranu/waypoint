@@ -24,7 +24,9 @@ const (
 	nitpickBriefMaxItems      = 6
 	nitpickBriefCompactTokens = 300
 	nitpickBriefFullTokens    = 450
-	bugReportBriefHeader      = "Open bug reports touching these files (unverified leads — run `wp bug show REF` before acting):\n"
+	// bugReportBriefHeader is the WP-ADR172 §4 header staged in Wave 1 (WP-2529)
+	// for Wave 2's `wp bug` / brief() wiring (WP-2532).
+	bugReportBriefHeader = "Open bug reports touching these files (unverified leads — run `wp bug show REF` before acting):\n"
 )
 
 var briefCmd = &command{
@@ -149,14 +151,6 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 
 	buf := briefBuf{budget: budget}
-	// The notes and terms the brief shows are told to the server only by a
-	// return that gives the text to print: what the budget dropped or a brief
-	// that fails after it was not shown (audits 5263.20, 5289.1).
-	var govShown, prepShown []shownItem
-	noteShownSections := func() {
-		c.noteShown("brief", govShown)
-		c.noteShown("prep", prepShown)
-	}
 	if key != "" && !compact {
 		if taskBudget := min(budget*30/100, buf.remaining()); taskBudget > 0 {
 			if ts := c.taskSection(iss, comments, taskBudget); ts != "" {
@@ -166,19 +160,10 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 	project := iss.ProjectKey
 	if project == "" {
-		if i := strings.LastIndex(iss.Key, "-"); i > 0 {
-			project = iss.Key[:i]
-		}
-	}
-	if project == "" {
 		project = c.homeProject()
 	}
 	if govBudget := buf.sectionBudget(budget * 22 / 100); govBudget > 0 {
-		if gov, shown := c.governingSection(key, project, title, body, extra, question, govBudget, compact); gov != "" {
-			if buf.appendSection(gov) {
-				govShown = shown
-			}
-		}
+		buf.appendSection(c.governingSection(key, project, title, body, extra, question, govBudget, compact))
 	}
 	if !compact {
 		if ansBudget := buf.sectionBudget(min(budget*12/100, 150)); ansBudget > 0 {
@@ -194,23 +179,28 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 	if key != "" {
 		if prepBudget := buf.sectionBudget(budget * 25 / 100); prepBudget > 0 {
-			if prep, shown := c.prepSection(ix, key, project, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
-				if buf.appendSection(prep) {
-					prepShown = shown
+			if prep := c.prepSection(ix, key, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
+				if !buf.appendSection(prep) {
+					if avail := buf.sectionBudget(0); avail > 1 {
+						if clipped := clipTokens(prep, avail-1); clipped != "" {
+							if !strings.HasSuffix(clipped, "\n") {
+								clipped += "\n"
+							}
+							buf.appendSection(clipped)
+						}
+					}
 				}
 			}
 		}
 	}
 	if ix == nil {
 		if compact {
-			noteShownSections()
 			return buf.sb.String(), nil, nil
 		}
 		if buf.sb.Len() == 0 {
 			return "", nil, err
 		}
 		buf.appendSection("Code: not available here (" + err.Error() + ")\n")
-		noteShownSections()
 		return buf.sb.String(), nil, nil
 	}
 	cb, err := ix.Brief(context.Background(), body, codeindex.BriefOptions{Title: title, Extra: extra, Key: key, Compact: compact})
@@ -256,7 +246,6 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 			return formatNitpickSection(nitpicks, avail)
 		})
 	}
-	noteShownSections()
 	return buf.sb.String(), cb, nil
 }
 
@@ -503,6 +492,11 @@ func formatBugReportLeadLine(lead bugReportBriefLead) (string, bool) {
 	return fmt.Sprintf("- %s %s [%s]\n", lead.Ref, loc, meta), true
 }
 
+// formatBugReportBriefLines formats validated structural-only bug-report leads
+// within maxItems (default bugReportBriefMaxItems=4) and maxTokens (default
+// bugReportBriefMaxTokens=150). It is staged in Wave 1 (WP-2529) as the
+// reusable tail formatter ready for Wave 2 (WP-2532), which adds the
+// /api/v1/bug-reports/matching endpoint, `wp bug` CLI, and brief() wiring.
 func formatBugReportBriefLines(leads []bugReportBriefLead, maxItems, maxTokens int) string {
 	if maxItems <= 0 {
 		maxItems = bugReportBriefMaxItems
@@ -717,9 +711,9 @@ type govNote struct {
 // with the command that opens it: the design notes linked to the task, the
 // codes and [[terms]] it names, glossary terms it uses, linked pages. For a
 // question it adds the best search hits. Needs the server; empty without it.
-func (c *cli) governingSection(key, project, title, body, extra, question string, budget int, compact bool) (string, []shownItem) {
+func (c *cli) governingSection(key, project, title, body, extra, question string, budget int, compact bool) string {
 	if key == "" && question == "" {
-		return "", nil
+		return ""
 	}
 	text := title + "\n" + body + "\n" + extra
 	var lines []string
@@ -848,11 +842,11 @@ func (c *cli) governingSection(key, project, title, body, extra, question string
 		}
 	}
 	if len(lines) == 0 {
-		return "", nil
+		return ""
 	}
 	out := "Governs this (read the spec before changing what it covers; proposed notes are suggestions):\n"
 	if budget-codeindex.Tokens(out) <= 0 {
-		return "", nil
+		return ""
 	}
 	const moreLine = "  … more: wp spec, wp search WORDS\n"
 	var printed []shownItem
@@ -872,9 +866,10 @@ func (c *cli) governingSection(key, project, title, body, extra, question string
 		printed = append(printed, ref)
 	}
 	if len(printed) == 0 {
-		return "", nil
+		return ""
 	}
-	return out, printed
+	c.noteShown("brief", printed)
+	return out
 }
 
 // glossaryFor finds the glossary terms the text uses (or links with

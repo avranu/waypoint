@@ -338,15 +338,10 @@ func (p *runnerProc) prepTasks(ctx context.Context) {
 }
 
 // prepSection is the prep printed in a brief: for the agent taking the task
-// (shown tells the server it took it with this prep's arm, which it counts
-// whether the arm gives notes or holds them out, so it goes with the read
-// and not with what is printed), with each picked symbol resolved in ix.
-// Empty when there are no notes, they are held out, or nothing fits in
-// budget. Notes from a prep that is pending, failed or stale still print,
-// marked as prior notes. The glossary terms that actually fit in the
-// rendered text come back alongside it under project, so the brief reports
-// them only when it returns the text (WP-ADR145, audit 5289.1).
-func (c *cli) prepSection(ix *codeindex.Index, key, project string, budget int, compact, shown bool) (string, []shownItem) {
+// (shown records that it was shown), with each picked symbol resolved in ix.
+// Empty when there are no notes, or they are held out. Notes from a prep
+// that is pending, failed or stale still print, marked as prior notes.
+func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, shown bool) string {
 	path := "/api/v1/issues/" + esc(key) + "/prep"
 	if shown {
 		path += "?shown=1"
@@ -355,12 +350,28 @@ func (c *cli) prepSection(ix *codeindex.Index, key, project string, budget int, 
 	// Keep showing existing notes while a background refresh is pending or if a
 	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
 	if c.do("GET", path, nil, &p) != nil || p.Notes == nil {
-		return "", nil
+		return ""
 	}
-	if project == "" {
-		project = key[:max(strings.LastIndex(key, "-"), 0)]
+	return c.renderPrepShown(key, &p, prepIndex(ix, p.Repo), budget, compact)
+}
+
+// renderPrepShown is renderPrepNotes for an agent: the glossary terms it
+// printed (not the ones the compact form or the budget left out) are told to
+// the server as shown, whether or not this is the task it took (WP-ADR145).
+func (c *cli) renderPrepShown(key string, p *prepView, ix *codeindex.Index, budget int, compact bool) string {
+	out := renderPrepNotes(p, ix, budget, compact)
+	var items []shownItem
+	project := key[:max(strings.LastIndex(key, "-"), 0)]
+	for i, t := range p.Notes.Terms {
+		if i == prepTermLimit(compact) {
+			break
+		}
+		if strings.Contains(out, "\n    "+t.Term+": ") {
+			items = append(items, shownItem{Type: "glossary", Ref: t.Term, Project: project})
+		}
 	}
-	return renderPrepNotesWithShown(&p, prepIndex(ix, p.Repo), project, budget, compact)
+	c.noteShown("prep", items)
+	return out
 }
 
 // prepTermLimit is how many of a prep's terms renderPrepNotes prints.
@@ -422,36 +433,21 @@ func prepModelName(m string) string {
 	return strings.TrimSpace(m)
 }
 
-// renderPrepNotes prints a prep's notes within budget tokens: where to
+// renderPrepNotes prints a prep's notes in about budget tokens: where to
 // look first, then earlier tasks, terms and what the task leaves open. With
 // an index, each symbol is printed where it is now (and, in the full form,
 // the first ones' lines); a pick the index no longer has is left out.
 func renderPrepNotes(p *prepView, ix *codeindex.Index, budget int, compact bool) string {
-	out, _ := renderPrepNotesWithShown(p, ix, "", budget, compact)
-	return out
-}
-
-// renderPrepNotesWithShown is renderPrepNotes plus the glossary terms whose
-// full lines fit within budget, scoped to project. Every section enforces
-// budget directly so output never exceeds budget tokens and terms are never
-// recorded from truncated stubs or re-parsed from rendered text.
-func renderPrepNotesWithShown(p *prepView, ix *codeindex.Index, project string, budget int, compact bool) (string, []shownItem) {
-	if p == nil || p.Notes == nil || budget <= 0 {
-		return "", nil
-	}
 	n := p.Notes
+	var b strings.Builder
 	staleTag := ""
 	if p.Stale || (p.State != "" && p.State != "ready") {
 		staleTag = " (prior notes; refresh pending or task changed)"
 	}
-	var header string
 	if m := prepModelName(p.Model); m != "" {
-		header = fmt.Sprintf("A weaker model, `%s`, suggested these places to start%s.\n", m, staleTag)
+		fmt.Fprintf(&b, "A weaker model, `%s`, suggested these places to start%s.\n", m, staleTag)
 	} else {
-		header = fmt.Sprintf("A weaker model suggested these places to start%s.\n", staleTag)
-	}
-	if codeindex.Tokens(header) > budget {
-		return "", nil
+		fmt.Fprintf(&b, "A weaker model suggested these places to start%s.\n", staleTag)
 	}
 	type resolved struct {
 		pick prepPick
@@ -475,76 +471,30 @@ func renderPrepNotesWithShown(p *prepView, ix *codeindex.Index, project string, 
 		}
 		return full
 	}
-
-	var b strings.Builder
-	b.WriteString(header)
-	hasItems := len(syms) > 0 || len(n.Files) > 0 || len(n.Tests) > 0 || len(n.Related) > 0 || len(n.Terms) > 0 || len(n.Questions) > 0
-	addedAny := false
-	truncated := false
-	addLine := func(line string) bool {
-		if appendWithinBudget(&b, budget, line) {
-			addedAny = true
-			return true
-		}
-		truncated = true
-		return false
-	}
-	addGroup := func(groupHeader string, items []string, onAdd func(int)) {
-		if truncated || len(items) == 0 {
-			return
-		}
-		var gb strings.Builder
-		gb.WriteString(b.String())
-		gb.WriteString(groupHeader)
-		if codeindex.Tokens(gb.String()) > budget {
-			truncated = true
-			return
-		}
-		added := 0
-		for i, line := range items {
-			if !appendWithinBudget(&gb, budget, line) {
-				truncated = true
+	if len(syms) > 0 {
+		for i, s := range syms {
+			if i == limit(8, 6) {
 				break
 			}
-			added++
-			if onAdd != nil {
-				onAdd(i)
+			where := s.pick.Path + ":" + s.pick.Name
+			if s.res != nil {
+				blk := s.res.Blocks[0]
+				where = fmt.Sprintf("%s:%d-%d %s", blk.Path, blk.Start, blk.End+blk.Omitted, s.pick.Name)
 			}
-		}
-		if added > 0 {
-			b.WriteString(gb.String()[b.Len():])
-			addedAny = true
+			fmt.Fprintf(&b, "  %s — %s\n", where, s.pick.Why)
 		}
 	}
-
-	for i, s := range syms {
-		if i == limit(8, 6) {
+	for i, f := range n.Files {
+		if i == limit(8, 5) {
 			break
 		}
-		where := s.pick.Path + ":" + s.pick.Name
-		if s.res != nil {
-			blk := s.res.Blocks[0]
-			where = fmt.Sprintf("%s:%d-%d %s", blk.Path, blk.Start, blk.End+blk.Omitted, s.pick.Name)
-		}
-		if !addLine(fmt.Sprintf("  %s — %s\n", where, s.pick.Why)) {
-			break
-		}
+		fmt.Fprintf(&b, "  %s — %s\n", f.Path, f.Why)
 	}
-	if !truncated {
-		for i, f := range n.Files {
-			if i == limit(8, 5) {
-				break
-			}
-			if !addLine(fmt.Sprintf("  %s — %s\n", f.Path, f.Why)) {
-				break
-			}
-		}
+	if len(n.Tests) > 0 {
+		b.WriteString("  Tests: " + strings.Join(n.Tests, ", ") + "\n")
 	}
-	if !truncated && len(n.Tests) > 0 {
-		addLine("  Tests: " + strings.Join(n.Tests, ", ") + "\n")
-	}
-	if !truncated && len(n.Related) > 0 {
-		relLines := make([]string, 0, min(len(n.Related), limit(5, 3)))
+	if len(n.Related) > 0 {
+		b.WriteString("  Earlier tasks:\n")
 		for i, r := range n.Related {
 			if i == limit(5, 3) {
 				break
@@ -556,53 +506,42 @@ func renderPrepNotesWithShown(p *prepView, ix *codeindex.Index, project string, 
 			if len(r.Files) > 0 {
 				facts = append(facts, "changed "+strings.Join(r.Files[:min(len(r.Files), 3)], ", "))
 			}
-			relLines = append(relLines, fmt.Sprintf("    %s %s [%s] — %s\n", r.Key, r.Title, strings.Join(facts, "; "), r.Why))
+			fmt.Fprintf(&b, "    %s %s [%s] — %s\n", r.Key, r.Title, strings.Join(facts, "; "), r.Why)
 		}
-		addGroup("  Earlier tasks:\n", relLines, nil)
 	}
-	var shown []shownItem
-	if !truncated && len(n.Terms) > 0 {
-		termLines := make([]string, 0, min(len(n.Terms), prepTermLimit(compact)))
+	if len(n.Terms) > 0 {
+		b.WriteString("  Terms (wp define TERM):\n")
 		for i, t := range n.Terms {
 			if i == prepTermLimit(compact) {
 				break
 			}
-			termLines = append(termLines, fmt.Sprintf("    %s: %s — %s\n", t.Term, t.Definition, t.Why))
+			fmt.Fprintf(&b, "    %s: %s — %s\n", t.Term, t.Definition, t.Why)
 		}
-		addGroup("  Terms (wp define TERM):\n", termLines, func(i int) {
-			shown = append(shown, shownItem{Type: "glossary", Ref: n.Terms[i].Term, Project: project})
-		})
 	}
-	if !truncated && len(n.Questions) > 0 {
-		qLines := make([]string, 0, min(len(n.Questions), limit(4, 3)))
+	if len(n.Questions) > 0 {
+		b.WriteString("  Open in the task text:\n")
 		for i, q := range n.Questions {
 			if i == limit(4, 3) {
 				break
 			}
-			qLines = append(qLines, fmt.Sprintf("    - %s\n", q))
+			fmt.Fprintf(&b, "    - %s\n", q)
 		}
-		addGroup("  Open in the task text:\n", qLines, nil)
 	}
-	if hasItems && !addedAny {
-		return "", nil
+	out := clipTokens(b.String(), budget)
+	if compact || ix == nil {
+		return out
 	}
-	if compact || ix == nil || truncated {
-		return b.String(), shown
-	}
+	left := budget - codeindex.Tokens(out)
 	for _, s := range syms {
 		if s.res == nil {
 			continue
 		}
-		left := budget - codeindex.Tokens(b.String()) - 1
-		if left <= 0 {
-			appendWithinBudget(&b, budget, "  … more: wp code show "+s.pick.Path+":"+s.pick.Name+"\n")
-			break
-		}
 		r := s.res.Render(min(left, 900))
-		if r == "" || !appendWithinBudget(&b, budget, "\n"+r) {
-			appendWithinBudget(&b, budget, "  … more: wp code show "+s.pick.Path+":"+s.pick.Name+"\n")
+		if left -= codeindex.Tokens(r); left < 0 {
+			out += "  … more: wp code show " + s.pick.Path + ":" + s.pick.Name + "\n"
 			break
 		}
+		out += "\n" + r
 	}
-	return b.String(), shown
+	return out
 }
