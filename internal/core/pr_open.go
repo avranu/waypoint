@@ -310,11 +310,6 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return hr, nil
 			}
 			res.Notice = joinNotes(res.Notice, notice)
-			// Before the open records or arms anything, and only for a pull
-			// request that is this task's own (audit 5365.5).
-			if len(s.otherTasks(ctx, actor, existing, task)) == 0 {
-				s.clearMovedHeadHoldForSkip(ctx, in, pick.Repo)
-			}
 		}
 	} else {
 		cl, ok := s.Forges.(ForgeCommitter)
@@ -362,9 +357,6 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return &OpenPRResult{}, nil
 		}
 		res.Notice = joinNotes(stackNote, notice)
-		// Before CreatePR, so the pull request's own record and auto-arm see
-		// the lifted hold (audit 5365.5).
-		s.clearMovedHeadHoldForSkip(ctx, in, pick.Repo)
 		if id, err := s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); err == nil && in.Review != ShipSkip && actor.Session != 0 {
 			if run, err := s.openRunIn(ctx, s.db.R, actor.Session, id); err != nil {
 				s.log.WarnContext(ctx, "read the session's open run", "session", actor.Session, "err", err)
@@ -540,9 +532,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
 				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold read error", "pr", existing, "err", derr)
 			}
-		} else if why == quotaSkipArmHold || why == movedHeadArmHold {
-			// The skipped or moved head's hold (audit 4123.4, WP-2546): nothing
-			// of the round is carried, a review gate has no findings of it to take.
+		} else if why == quotaSkipArmHold {
+			// The skipped head's hold (audit 4123.4): nothing of the round
+			// is carried, a review gate has no findings of it to take.
 			blockRound, blockReason, quotaHold = rID, why, true
 		} else if rID != 0 && why != "" {
 			blockRound = rID
@@ -582,17 +574,6 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	return res, nil
 }
 
-// clearMovedHeadHoldForSkip lifts the branch's moved-head hold for an agent's
-// explicit --skip-review (WP-ADR176, WP-2546); Waypoint's own ships never do.
-func (s *Service) clearMovedHeadHoldForSkip(ctx context.Context, in OpenPRInput, repo string) {
-	if in.byWaypoint || in.Review != ShipSkip {
-		return
-	}
-	if cerr := s.clearMovedHeadHold(ctx, repo, in.Head); cerr != nil {
-		s.log.WarnContext(ctx, "clear moved-head hold for explicit --skip-review", "repo", repo, "branch", in.Head, "err", cerr)
-	}
-}
-
 // humanArmedPR reports whether a person explicitly armed pr (as opposed to an
 // agent, Merge automatically, an automation, or the automerge label).
 func humanArmedPR(pr *PullRequest) bool {
@@ -616,19 +597,10 @@ func (s *Service) roundDecidedAt(ctx context.Context, roundID int64) int64 {
 		return 0
 	}
 	var at int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&at); err != nil || at <= 0 {
-		at = 0
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, updated_at, 0) FROM work_log WHERE id = ?`, roundID).Scan(&at)
+	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&at); err == nil && at > 0 {
+		return at
 	}
-	// A moved-head hold is newer than the round's decision: an arm placed
-	// before the branch moved onto an unreviewed commit doesn't survive it
-	// (audit 5365.4).
-	var movedAt int64
-	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(CASE WHEN before_pr != '' AND json_valid(before_pr) THEN json_extract(before_pr, '$.moved_head_at') END, 0)
-		FROM work_log WHERE id = ?`, roundID).Scan(&movedAt)
-	if movedAt > at {
-		return movedAt
-	}
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, updated_at, 0) FROM work_log WHERE id = ?`, roundID).Scan(&at)
 	return at
 }
 

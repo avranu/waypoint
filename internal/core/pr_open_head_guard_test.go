@@ -656,63 +656,6 @@ func TestShipAdoptedPREmptyForgeHeadStaysUnarmed(t *testing.T) {
 	roundRestartedAlone(t, a, roundID)
 }
 
-// TestOpenPRPreCreateHeadMovedDeclinesPROpenOnForge proves reviews c10615 and
-// c10616: when the branch moved before CreatePR and the forge already has a
-// pull request open from it (not recorded here), nothing is created, and that
-// one is recorded with Merge automatically declined, so a later read of it
-// TestOpenPRPreCreateHeadMovedDeclinesPROpenOnForge proves that when a branch
-// moves before CreatePR and an unrecorded PR is already open on the forge,
-// shipReviewed opens 0 PRs and records a branch-level moved-head hold so when
-// forge sync later records that PR (even with the automerge label), neither
-// armByLabel nor autoArm nor agent MergePR can arm the unreviewed commit.
-func TestOpenPRPreCreateHeadMovedDeclinesPROpenOnForge(t *testing.T) {
-	const (
-		branch      = "wp-precreate-open"
-		shaReviewed = "8888888888888888888888888888888888888888"
-		shaMoved    = "9999999999999999999999999999999999999999"
-	)
-	a, _, g := firstEnv(t)
-	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-	g.tips = map[string]string{branch: shaReviewed}
-	g.heads[branch] = shaReviewed
-	a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
-		if b == branch && call >= 2 {
-			return shaMoved, nil
-		}
-		return shaReviewed, nil
-	}}
-	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Open on the forge, then moved")
-
-	f := firstForge(t, a)
-	fp := ForgePR{Number: 56, Title: "Open on the forge, then moved", URL: "https://git.example.com/acme/app/pulls/56", State: "open",
-		Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-		Labels: []string{automergeLabel}}
-	g.setPR(f, "acme/app", fp, sampleDiff)
-
-	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-		t.Fatalf("shipReviewed: %v", err)
-	}
-	if created, _, _, _ := g.snapshot(); len(created) != 0 {
-		t.Fatalf("CreatePR called %d times after the branch moved, want 0", len(created))
-	}
-	// When forge sync later records #56 (even with the automerge label), the
-	// branch-level moved-head hold keeps it unarmed.
-	pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-	if err != nil {
-		t.Fatalf("sync recordPR: %v", err)
-	}
-	if pr.ArmedAt != nil {
-		t.Fatalf("armByLabel armed PR #%d on unreviewed moved commit", pr.Number)
-	}
-	if a.s.autoArm(a.ctx, pr.ID) {
-		t.Fatalf("Merge automatically armed PR #%d at a commit the review didn't see", pr.ID)
-	}
-	mr, err := a.s.MergePR(a.ctx, &Actor{User: a.admin.User, Agent: "claude"}, pr.ID, MergeInput{WhenReady: true})
-	if err != nil || mr.Armed || !mr.ByHand {
-		t.Fatalf("agent MergePR = %+v, %v; want ByHand=true (unarmed)", mr, err)
-	}
-}
-
 // recordedOpenPR records a pull request open from branch at sha, on the forge
 // too, linked to task and armed: by the session's agent, or by a person when
 // byPerson.
@@ -1038,53 +981,6 @@ func TestShipHoldOnlyDisarmsPRRecordedBetweenAuthorizeAndOpen(t *testing.T) {
 	roundRestartedAlone(t, a, roundID)
 }
 
-// TestShipHoldOnlyDeclinesPROpenedOnForgeBetweenAuthorizeAndOpen proves the
-// forge-only counterpart: no PR exists when shipAuthorize runs, then an
-// unrecorded PR appears on the forge during/after holdOnly mode. Because
-// shipAuthorize persisted the branch-level moved-head hold, when forge sync
-// records the PR (even with the automerge label), armByLabel and autoArm both
-// refuse to arm the unchecked commit.
-func TestShipHoldOnlyDeclinesPROpenedOnForgeBetweenAuthorizeAndOpen(t *testing.T) {
-	const (
-		branch      = "wp-holdonly-forge-race"
-		shaReviewed = "1313131313131313131313131313131313131313"
-		shaMoved    = "2424242424242424242424242424242424242424"
-	)
-	a, _, g := firstEnv(t)
-	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-	g.tips = map[string]string{branch: shaReviewed}
-	g.heads[branch] = shaReviewed
-	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "HoldOnly forge race PR")
-	seedHoldOnlyState(t, a, roundID, shaMoved)
-
-	f := firstForge(t, a)
-	a.s.Forges = &holdOnlyForgeRace{shipForge: g, tip: shaMoved}
-
-	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-		t.Fatalf("shipReviewed: %v", err)
-	}
-	if created, _, _, _ := g.snapshot(); len(created) != 0 {
-		t.Fatalf("CreatePR called %d times, want 0", len(created))
-	}
-	fp := ForgePR{
-		Number: 60, Title: "HoldOnly forge race PR",
-		URL: "https://git.example.com/acme/app/pulls/60", State: "open",
-		Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-		Labels: []string{automergeLabel},
-	}
-	g.setPR(f, "acme/app", fp, sampleDiff)
-	pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-	if err != nil {
-		t.Fatalf("sync recordPR: %v", err)
-	}
-	if pr.ArmedAt != nil {
-		t.Fatalf("armByLabel armed raced forge PR #%d on unchecked holdOnly commit", pr.Number)
-	}
-	if a.s.autoArm(a.ctx, pr.ID) {
-		t.Fatalf("autoArm armed raced forge PR #%d on unchecked holdOnly commit", pr.ID)
-	}
-}
-
 type holdOnlyForgeRace struct {
 	*shipForge
 	tip       string
@@ -1101,126 +997,6 @@ func (f *holdOnlyForgeRace) ListPRs(ctx context.Context, fg *Forge, repo string)
 		f.onListPRs()
 	}
 	return prs, err
-}
-
-// TestShipBranchMovedBeforeShipDeclinesUnrecordedPROpenOnForge proves that
-// when the branch moved before shipAuthorize (both normal moved and holdOnly
-// moved) and the forge has an unrecorded open PR from the branch (into any
-// base), the branch-level moved-head hold prevents a later sync (even with
-// automerge label) or autoArm from arming the unreviewed commit.
-func TestShipBranchMovedBeforeShipDeclinesUnrecordedPROpenOnForge(t *testing.T) {
-	const (
-		shaReviewed = "9090909090909090909090909090909090909090"
-		shaMoved    = "abababababababababababababababababababab"
-	)
-	for _, tc := range []struct {
-		name     string
-		branch   string
-		base     string
-		holdOnly bool
-	}{
-		{name: "normal moved same base", branch: "wp-early-unrec-main", base: "main", holdOnly: false},
-		{name: "normal moved other base", branch: "wp-early-unrec-rel", base: "release", holdOnly: false},
-		{name: "holdOnly moved same base", branch: "wp-early-unrec-hold", base: "main", holdOnly: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, _, g := firstEnv(t)
-			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-			g.tips = map[string]string{tc.branch: shaReviewed}
-			g.heads[tc.branch] = shaReviewed
-			_, roundID := heldReviewedRound(t, a, tc.branch, shaReviewed, "Early unrecorded "+tc.name)
-
-			f := firstForge(t, a)
-			fp := ForgePR{
-				Number: 58, Title: "Early unrecorded " + tc.name,
-				URL: "https://git.example.com/acme/app/pulls/58", State: "open",
-				Author: "wp-bot", BaseRef: tc.base, HeadRef: tc.branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-				Labels: []string{automergeLabel},
-			}
-			g.setPR(f, "acme/app", fp, sampleDiff)
-			g.sm.Lock()
-			g.tips[tc.branch] = shaMoved
-			g.sm.Unlock()
-			if tc.holdOnly {
-				seedHoldOnlyState(t, a, roundID, shaMoved)
-			}
-
-			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-				t.Fatalf("shipReviewed: %v", err)
-			}
-			if created, _, _, _ := g.snapshot(); len(created) != 0 {
-				t.Fatalf("CreatePR called %d times, want 0", len(created))
-			}
-			// Unrecorded forge PR is not speculatively imported during shipReviewed,
-			// and remains blocked by branchMovedHeadHold once forge sync records it.
-			var cnt int
-			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE number = 58`).Scan(&cnt); err != nil {
-				t.Fatal(err)
-			}
-			if cnt != 0 {
-				t.Fatalf("shipReviewed speculatively imported unrecorded PR #58 (%d rows), want 0", cnt)
-			}
-			pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-			if err != nil {
-				t.Fatalf("sync recordPR: %v", err)
-			}
-			if pr.ArmedAt != nil {
-				t.Fatalf("armByLabel armed PR #%d at unreviewed commit", pr.Number)
-			}
-			if a.s.autoArm(a.ctx, pr.ID) {
-				t.Fatalf("autoArm armed PR #%d at unreviewed commit", pr.ID)
-			}
-		})
-	}
-}
-
-// TestOpenPRPreCreateHeadMovedDeclinesOtherBasePROpenOnForge proves that when
-// the branch moves between shipAuthorize and CreatePR and the forge has an
-// unrecorded open PR from the branch into a different base, the branch-level
-// moved-head hold keeps it unarmed when forge sync records it.
-func TestOpenPRPreCreateHeadMovedDeclinesOtherBasePROpenOnForge(t *testing.T) {
-	const (
-		branch      = "wp-precreate-other-base"
-		shaReviewed = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
-		shaMoved    = "efefefefefefefefefefefefefefefefefefefef"
-	)
-	a, _, g := firstEnv(t)
-	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-	g.tips = map[string]string{branch: shaReviewed}
-	g.heads[branch] = shaReviewed
-	a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
-		if b == branch && call >= 2 {
-			return shaMoved, nil
-		}
-		return shaReviewed, nil
-	}}
-	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Other base open on forge")
-
-	f := firstForge(t, a)
-	fp := ForgePR{
-		Number: 59, Title: "Other base open on forge",
-		URL: "https://git.example.com/acme/app/pulls/59", State: "open",
-		Author: "wp-bot", BaseRef: "release", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-		Labels: []string{automergeLabel},
-	}
-	g.setPR(f, "acme/app", fp, sampleDiff)
-
-	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-		t.Fatalf("shipReviewed: %v", err)
-	}
-	if created, _, _, _ := g.snapshot(); len(created) != 0 {
-		t.Fatalf("CreatePR called %d times, want 0", len(created))
-	}
-	pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-	if err != nil {
-		t.Fatalf("sync recordPR: %v", err)
-	}
-	if pr.ArmedAt != nil {
-		t.Fatalf("armByLabel armed other-base PR #%d at unreviewed commit", pr.Number)
-	}
-	if a.s.autoArm(a.ctx, pr.ID) {
-		t.Fatalf("autoArm armed other-base PR #%d at unreviewed commit", pr.ID)
-	}
 }
 
 type whoAmIHeadRaceForge struct {
@@ -1375,155 +1151,6 @@ func TestMovedHeadAndHoldOnlyDoNotAdoptForeignForgePR(t *testing.T) {
 		assertPRNotRecorded(t, a, 63)
 		assertSuccessorScheduled(t, a, roundID)
 	})
-
-	t.Run("owned unrecorded forge PR is held unarmed without adopting agent", func(t *testing.T) {
-		const branch = "wp-5256-1-no-adopt-agent"
-		a, _, g := firstEnv(t)
-		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-		g.tips = map[string]string{branch: shaReviewed}
-		g.heads[branch] = shaReviewed
-		a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
-			if b == branch && call >= 2 {
-				return shaMoved, nil
-			}
-			return shaReviewed, nil
-		}}
-		_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Owned unrecorded without adoption")
-		f := firstForge(t, a)
-		prior := ForgePR{
-			Number: 40, Title: "Prior agent PR", URL: "https://git.example.com/acme/app/pulls/40", State: "closed",
-			Author: "wp-bot", BaseRef: "main", HeadRef: "other-branch", HeadSHA: shaReviewed, HeadRepo: "acme/app",
-		}
-		priorPR, err := a.s.recordPR(a.ctx, f, "acme/app", &prior, false)
-		if err != nil {
-			t.Fatalf("seed prior PR: %v", err)
-		}
-		a.exec2(`UPDATE pull_requests SET agent = 'claude', forge_author = 'wp-bot' WHERE id = ?`, priorPR.ID)
-
-		fp := ForgePR{
-			Number: 64, Title: "Owned unrecorded PR", URL: "https://git.example.com/acme/app/pulls/64", State: "open",
-			Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-		}
-		g.setPR(f, "acme/app", fp, sampleDiff)
-
-		if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-			t.Fatalf("shipReviewed: %v", err)
-		}
-		// Not speculatively recorded during shipReviewed; when forge sync
-		// later records it, agent is empty, no pr.adopt is audited, and
-		// branchMovedHeadHold blocks autoArm.
-		assertPRNotRecorded(t, a, 64)
-		pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-		if err != nil {
-			t.Fatalf("sync recordPR: %v", err)
-		}
-		if pr.Agent != "" {
-			t.Fatalf("sync recorded agent=%q on PR #%d; want empty (no adoption)", pr.Agent, pr.Number)
-		}
-		if a.s.autoArm(a.ctx, pr.ID) {
-			t.Fatalf("autoArm armed PR #%d on unreviewed moved commit", pr.Number)
-		}
-		var adopts int
-		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'pr.adopt' AND target_id = ?`, pr.ID).Scan(&adopts); err != nil {
-			t.Fatal(err)
-		}
-		if adopts != 0 {
-			t.Fatalf("wrote %d pr.adopt audit entries for PR #%d, want 0", adopts, pr.ID)
-		}
-	})
-}
-
-// TestShipMovedHeadWithRecordedPRAlsoDeclinesUnrecordedOtherBaseForgePR proves
-// audit 5256.2: when a branch has BOTH a recorded open PR (into main) AND an
-// unrecorded forge-only open PR (into release), moving the branch before
-// shipAuthorize disarms the recorded PR and persists the branch-level hold so
-// the release PR cannot auto-arm or label-arm once forge sync records it.
-func TestShipMovedHeadWithRecordedPRAlsoDeclinesUnrecordedOtherBaseForgePR(t *testing.T) {
-	const (
-		shaReviewed = "3636363636363636363636363636363636363636"
-		shaMoved    = "4747474747474747474747474747474747474747"
-	)
-	for _, tc := range []struct {
-		name     string
-		branch   string
-		holdOnly bool
-	}{
-		{name: "normal moved", branch: "wp-5256-2-normal", holdOnly: false},
-		{name: "holdOnly moved", branch: "wp-5256-2-holdonly", holdOnly: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, _, g := firstEnv(t)
-			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-			g.tips = map[string]string{tc.branch: shaReviewed}
-			g.heads[tc.branch] = shaReviewed
-			task, roundID := heldReviewedRound(t, a, tc.branch, shaReviewed, "Recorded main + forge release "+tc.name)
-
-			// PR #57: recorded open into main, linked to task, armed.
-			prMainID := recordedOpenPR(t, a, g, task, tc.branch, shaReviewed, false)
-
-			// PR #65: unrecorded forge-only open PR from the SAME branch into release.
-			f := firstForge(t, a)
-			relFP := ForgePR{
-				Number: 65, Title: "Release backport PR", URL: "https://git.example.com/acme/app/pulls/65", State: "open",
-				Author: "wp-bot", BaseRef: "release", HeadRef: tc.branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-				Labels: []string{automergeLabel},
-			}
-			g.setPR(f, "acme/app", relFP, sampleDiff)
-
-			g.sm.Lock()
-			g.tips[tc.branch] = shaMoved
-			g.sm.Unlock()
-			if tc.holdOnly {
-				seedHoldOnlyState(t, a, roundID, shaMoved)
-			}
-
-			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-				t.Fatalf("shipReviewed: %v", err)
-			}
-
-			// Verify PR #57 (main) was disarmed.
-			var mainArmed sql.NullInt64
-			var mainDeclined int
-			if err := a.s.db.R.QueryRow(`SELECT armed_at, arm_declined FROM pull_requests WHERE id = ?`, prMainID).Scan(&mainArmed, &mainDeclined); err != nil {
-				t.Fatal(err)
-			}
-			if mainArmed.Valid || mainDeclined != 1 {
-				t.Fatalf("main PR #%d armed=%v arm_declined=%d, want disarmed with arm_declined=1", prMainID, mainArmed.Valid, mainDeclined)
-			}
-
-			// Verify PR #65 (release) cannot arm via automerge label or autoArm
-			// when forge sync records it, without stamping agent.
-			relPR, err := a.s.recordPR(a.ctx, f, "acme/app", &relFP, true)
-			if err != nil {
-				t.Fatalf("sync recordPR #65: %v", err)
-			}
-			if relPR.ArmedAt != nil {
-				t.Fatalf("armByLabel armed release PR #65 at unreviewed commit")
-			}
-			if relPR.Agent != "" {
-				t.Fatalf("release PR #65 stamped agent=%q, want empty", relPR.Agent)
-			}
-			if a.s.autoArm(a.ctx, relPR.ID) {
-				t.Fatalf("autoArm armed release PR #65 at unreviewed commit")
-			}
-			roundRestartedAlone(t, a, roundID)
-		})
-	}
-}
-
-// unreadLoginForge is a forge whose tokens' accounts can't be read while down
-// is set: the lookup tokenLogin keeps an hour as "couldn't say".
-type unreadLoginForge struct {
-	*shipForge
-	down  bool
-	login string
-}
-
-func (f *unreadLoginForge) TokenLogin(context.Context, *Forge) (string, error) {
-	if f.down {
-		return "", errors.New("forge is down")
-	}
-	return f.login, nil
 }
 
 // TestShipMovedHeadDeclinesBranchPRASyncRecordedFirst proves audit 5311.1 for
@@ -1617,82 +1244,6 @@ func TestShipMovedHeadDeclinesBranchPRASyncRecordedFirst(t *testing.T) {
 	}
 }
 
-// TestShipMovedHeadDeclinesWhenItsOwnAccountIsUnread proves audit 5311.1 for
-// the author check: an unrecorded pull request from the ship's branch whose
-// author is on no People list is someone else's only when Waypoint knows
-// which account is its own. While the forge can't say (a failed lookup, or a
-// client that can't ask), the author may be Waypoint's bot, which a later
-// sync would know and arm: it is recorded and declined.
-func TestShipMovedHeadDeclinesWhenItsOwnAccountIsUnread(t *testing.T) {
-	const (
-		shaReviewed = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
-		shaMoved    = "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
-	)
-	for _, tc := range []struct {
-		name   string
-		branch string
-		known  bool
-	}{
-		{name: "lookup failed", branch: "wp-5311-1-unread"},
-		{name: "lookup answered another account", branch: "wp-5311-1-read", known: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, _, g := firstEnv(t)
-			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-			g.tips = map[string]string{tc.branch: shaReviewed}
-			g.heads[tc.branch] = shaReviewed
-			_, roundID := heldReviewedRound(t, a, tc.branch, shaReviewed, "Own account "+tc.name)
-			uf := &unreadLoginForge{shipForge: g, down: !tc.known, login: "waypoint-bot"}
-			a.s.Forges = uf
-			a.s.botLogins.Clear()
-
-			f := firstForge(t, a)
-			bot := ForgePR{Number: 67, Title: "Bot's release PR", URL: "https://git.example.com/acme/app/pulls/67", State: "open",
-				Author: "agent-bot", BaseRef: "release", HeadRef: tc.branch, HeadSHA: shaMoved, HeadRepo: "acme/app"}
-			g.setPR(f, "acme/app", bot, sampleDiff)
-			g.sm.Lock()
-			g.tips[tc.branch] = shaMoved
-			g.sm.Unlock()
-
-			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-				t.Fatalf("shipReviewed: %v", err)
-			}
-			var n int
-			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE number = 67`).Scan(&n); err != nil {
-				t.Fatal(err)
-			}
-			if n != 0 {
-				t.Fatalf("unrecorded forge PR #67 was speculatively recorded (%d rows), want 0", n)
-			}
-			if tc.known {
-				pr, err := a.s.recordPR(a.ctx, f, "acme/app", &bot, false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !pr.Outside || a.s.autoArm(a.ctx, pr.ID) {
-					t.Fatalf("an unlisted author's pull request: outside=%v, want from outside and not armed by the setting", pr.Outside)
-				}
-				return
-			}
-			// The forge answers again and the account turns out to be
-			// Waypoint's bot: a sync takes it in, and the branch-level hold
-			// still keeps it unarmed.
-			uf.down, uf.login = false, "agent-bot"
-			a.s.botLogins.Clear()
-			pr, err := a.s.recordPR(a.ctx, f, "acme/app", &bot, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if pr.Outside {
-				t.Fatal("the bot's pull request still counts as from outside once its account is known; the test proves nothing")
-			}
-			if pr.ArmedAt != nil || a.s.autoArm(a.ctx, pr.ID) {
-				t.Fatalf("PR #%d was armed at the commit no review read", pr.ID)
-			}
-		})
-	}
-}
-
 // TestRecordPRDeclinesArmInItsTransaction proves audit 5311.2: a pull request
 // recorded for a head no review read is declined as it is stored, so it is
 // never an open row Merge automatically could arm before the decline.
@@ -1725,32 +1276,8 @@ func TestRecordPRDeclinesArmInItsTransaction(t *testing.T) {
 	}
 }
 
-type twoTokenLoginForge struct {
-	*shipForge
-	ownToken string
-	botToken string
-	ownLogin string
-	botLogin string
-	botDown  bool
-}
-
-func (f *twoTokenLoginForge) TokenLogin(_ context.Context, fg *Forge) (string, error) {
-	if fg.token == f.botToken {
-		if f.botDown {
-			return "", errors.New("bot token lookup failed")
-		}
-		return f.botLogin, nil
-	}
-	return f.ownLogin, nil
-}
-
-// TestAudit5342Regressions proves both findings in Audit #5342 fail before the
-// structural fix and pass after it:
-//  1. 5342.1: recordPR with declineArm=true and automerge label must not arm in
-//     the same transaction, and recordOpened(unarmed=true) must commit
-//     arm_declined=1 and unarmed state in recordPR's own transaction.
-//  2. 5342.2: two-token forge with unread bot_token and synced PRs carrying
-//     body-inferred codingAgent names must not bypass moved-head protection.
+// TestAudit5342Regressions proves atomic declineArm in recordPR/recordOpened
+// and DB-recorded codingAgent PR disarming on moved heads.
 func TestAudit5342Regressions(t *testing.T) {
 	t.Run("5342.1a recordPR declineArm blocks automerge label in-transaction", func(t *testing.T) {
 		a, _, g := firstEnv(t)
@@ -1822,67 +1349,6 @@ func TestAudit5342Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("5342.2a two-token forge with unread bot_token stays unarmed after sync recovers", func(t *testing.T) {
-		const (
-			branch      = "wp-5342-2-twotoken"
-			shaReviewed = "1111111111111111111111111111111111111111"
-			shaMoved    = "2222222222222222222222222222222222222222"
-		)
-		a, _, g := firstEnv(t)
-		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-		g.tips = map[string]string{branch: shaReviewed}
-		g.heads[branch] = shaReviewed
-		_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Two-token moved head")
-
-		f := firstForge(t, a)
-		if _, err := a.s.UpdateForge(a.ctx, a.admin, f.ID, ForgeInput{BotToken: str("bot-secret-tok")}); err != nil {
-			t.Fatal(err)
-		}
-		f = firstForge(t, a)
-		tf := &twoTokenLoginForge{
-			shipForge: g,
-			ownToken:  f.token,
-			botToken:  f.botToken,
-			ownLogin:  "robin",
-			botLogin:  "agent-bot",
-			botDown:   true,
-		}
-		a.s.Forges = tf
-		a.s.botLogins.Clear()
-
-		botPR := ForgePR{
-			Number: 75, Title: "Bot token release PR",
-			URL: "https://git.example.com/acme/app/pulls/75", State: "open",
-			Author: "agent-bot", BaseRef: "release", HeadRef: branch,
-			HeadSHA: shaMoved, HeadRepo: "acme/app",
-			Labels: []string{automergeLabel},
-		}
-		g.setPR(f, "acme/app", botPR, sampleDiff)
-		g.sm.Lock()
-		g.tips[branch] = shaMoved
-		g.sm.Unlock()
-
-		if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-			t.Fatalf("shipReviewed: %v", err)
-		}
-		// Now bot_token lookup recovers and forge sync records #75.
-		tf.botDown = false
-		a.s.botLogins.Clear()
-		pr, err := a.s.recordPR(a.ctx, f, "acme/app", &botPR, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pr.Outside {
-			t.Fatal("bot PR still outside after bot_token recovered; test proves nothing")
-		}
-		if pr.ArmedAt != nil {
-			t.Fatalf("PR #%d was armed by automerge label on unreviewed moved head", pr.Number)
-		}
-		if a.s.autoArm(a.ctx, pr.ID) {
-			t.Fatalf("autoArm armed PR #%d on unreviewed moved head after two-token lookup recovered", pr.Number)
-		}
-	})
-
 	t.Run("5342.2b synced PR with body-inferred codingAgent is still disarmed", func(t *testing.T) {
 		const (
 			branch      = "wp-5342-2-coding-agent"
@@ -1939,54 +1405,16 @@ func TestAudit5342Regressions(t *testing.T) {
 	})
 }
 
-// TestMovedHeadHoldLiftPaths verifies that a branch-level moved-head hold
-// lifts cleanly once the unreviewed head is verified (by a finished PR audit
-// or a newer settled pre-PR review round) or explicitly skipped by an agent
-// (--skip-review per WP-ADR176).
-func TestMovedHeadHoldLiftPaths(t *testing.T) {
+// TestMovedHeadRecoveryOpensAndArms verifies that after a moved-head abort,
+// either a newer clean pre-PR review round on the moved head or an explicit
+// agent --skip-review (WP-ADR176) opens and arms the PR cleanly.
+func TestMovedHeadRecoveryOpensAndArms(t *testing.T) {
 	const (
 		shaReviewed = "5555555555555555555555555555555555555555"
 		shaMoved    = "6666666666666666666666666666666666666666"
 	)
 
-	t.Run("lifts after finished PR audit on moved head", func(t *testing.T) {
-		const branch = "wp-lift-pr-audit"
-		a, _, g := firstEnv(t)
-		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-		g.tips = map[string]string{branch: shaReviewed}
-		g.heads[branch] = shaReviewed
-		_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Lift via PR audit")
-		g.sm.Lock()
-		g.tips[branch] = shaMoved
-		g.sm.Unlock()
-		if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-			t.Fatalf("shipReviewed: %v", err)
-		}
-		f := firstForge(t, a)
-		fp := ForgePR{
-			Number: 80, Title: "Lift via PR audit",
-			URL: "https://git.example.com/acme/app/pulls/80", State: "open",
-			Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-		}
-		g.setPR(f, "acme/app", fp, sampleDiff)
-		pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if a.s.autoArm(a.ctx, pr.ID) {
-			t.Fatal("autoArm armed PR before any PR audit finished on moved head")
-		}
-		// Seed a finished PR audit on shaMoved created at or after the move.
-		now := a.clockNow().UnixMilli() + 1000
-		a.exec2(`INSERT INTO code_audits(project_id, forge_id, owner_id, pr_id, repo, target, ref, base, title, instructions, models, status, to_sha, commit_count, created_at, finished_at)
-			VALUES (?, ?, ?, ?, 'acme/app', 'pr', ?, 'main', 'review', ?, '[]', ?, ?, 1, ?, ?)`,
-			a.p.ID, f.ID, a.admin.User.ID, pr.ID, shaMoved, DefaultAuditInstructions, AuditDone, shaMoved, now, now)
-		if !a.s.autoArm(a.ctx, pr.ID) {
-			t.Fatal("autoArm stayed blocked after finished PR audit verified moved head")
-		}
-	})
-
-	t.Run("lifts after newer settled pre-PR review round on moved head", func(t *testing.T) {
+	t.Run("newer settled pre-PR review round on moved head", func(t *testing.T) {
 		const branch = "wp-lift-newer-round"
 		a, _, g := firstEnv(t)
 		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
@@ -2016,7 +1444,7 @@ func TestMovedHeadHoldLiftPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("lifts on explicit agent --skip-review per WP-ADR176", func(t *testing.T) {
+	t.Run("explicit agent --skip-review per WP-ADR176", func(t *testing.T) {
 		const branch = "wp-lift-skip-review"
 		a, _, g := firstEnv(t)
 		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
@@ -2047,129 +1475,4 @@ func TestMovedHeadHoldLiftPaths(t *testing.T) {
 			t.Fatalf("MergePR after --skip-review = %+v, %v; want Armed=true", mr, err)
 		}
 	})
-}
-
-// movedHeadPR moves branch onto shaMoved after a held round and records an
-// open PR there, returning the PR and the moved-head round id.
-func movedHeadPR(t *testing.T, a *apEnv, g *shipForge, branch string, number int, base string) (*PullRequest, int64) {
-	t.Helper()
-	const (
-		shaReviewed = "5555555555555555555555555555555555555555"
-		shaMoved    = "6666666666666666666666666666666666666666"
-	)
-	g.tips = map[string]string{branch: shaReviewed}
-	g.heads[branch] = shaReviewed
-	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Moved "+branch)
-	g.sm.Lock()
-	g.tips[branch] = shaMoved
-	g.sm.Unlock()
-	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
-		t.Fatalf("shipReviewed: %v", err)
-	}
-	f := firstForge(t, a)
-	fp := ForgePR{
-		Number: number, Title: "Moved " + branch,
-		URL: fmt.Sprintf("https://git.example.com/acme/app/pulls/%d", number), State: "open",
-		Author: "wp-bot", BaseRef: base, HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
-	}
-	g.setPR(f, "acme/app", fp, sampleDiff)
-	pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pr, roundID
-}
-
-// Audit 5365.2: only a full defect audit of the head lifts the moved-head hold.
-func TestMovedHeadHoldNotLiftedByNarrowAudits(t *testing.T) {
-	const shaMoved = "6666666666666666666666666666666666666666"
-	for name, cols := range map[string]struct{ extra, attempts string }{
-		"footprint":    {`purpose = 'footprint'`, ``},
-		"read nothing": {`commit_count = -1`, `[{"outcome":"nothing"}]`},
-		"narrow paths": {`paths = '["README.md"]'`, ``},
-		"own report":   {`model = '` + ownReportModel + `'`, ``},
-	} {
-		t.Run(name, func(t *testing.T) {
-			a, _, g := firstEnv(t)
-			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-			pr, _ := movedHeadPR(t, a, g, "wp-narrow-"+strings.ReplaceAll(name, " ", "-"), 81, "main")
-			f := firstForge(t, a)
-			now := a.clockNow().UnixMilli() + 1000
-			id := a.exec2(`INSERT INTO code_audits(project_id, forge_id, owner_id, pr_id, repo, target, ref, base, title, instructions, models, status, to_sha, commit_count, created_at, finished_at)
-				VALUES (?, ?, ?, ?, 'acme/app', 'pr', ?, 'main', 'review', ?, '[]', ?, ?, 1, ?, ?)`,
-				a.p.ID, f.ID, a.admin.User.ID, pr.ID, shaMoved, DefaultAuditInstructions, AuditDone, shaMoved, now, now)
-			a.exec2(`UPDATE code_audits SET `+cols.extra+` WHERE id = ?`, id)
-			if cols.attempts != "" {
-				a.exec2(`UPDATE code_audits SET attempts = ? WHERE id = ?`, cols.attempts, id)
-			}
-			if a.s.autoArm(a.ctx, pr.ID) {
-				t.Fatalf("autoArm armed on a %s audit", name)
-			}
-		})
-	}
-}
-
-// Audit 5365.3: a sibling PR on another base merging doesn't lift the hold.
-func TestMovedHeadHoldNotLiftedBySiblingMerge(t *testing.T) {
-	a, _, g := firstEnv(t)
-	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-	const branch = "wp-sibling-merge"
-	main, _ := movedHeadPR(t, a, g, branch, 57, "main")
-	f := firstForge(t, a)
-	fp := ForgePR{
-		Number: 65, Title: "Moved release", URL: "https://git.example.com/acme/app/pulls/65", State: "open",
-		Author: "wp-bot", BaseRef: "release", HeadRef: branch, HeadSHA: "6666666666666666666666666666666666666666", HeadRepo: "acme/app",
-	}
-	g.setPR(f, "acme/app", fp, sampleDiff)
-	rel, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.exec2(`UPDATE pull_requests SET state = 'merged', merged_at = ?, opened_at = ? WHERE id = ?`, a.clockNow().UnixMilli()+5000, a.clockNow().UnixMilli(), main.ID)
-	a.exec2(`UPDATE pull_requests SET opened_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), rel.ID)
-	if _, why, err := a.s.branchMovedHeadHold(a.ctx, "acme/app", branch, rel.ID); err != nil || why != movedHeadArmHold {
-		t.Fatalf("hold on the sibling = %q, %v; want it held", why, err)
-	}
-	// A pull request opened after the merge is a later one.
-	a.exec2(`UPDATE pull_requests SET opened_at = ? WHERE id = ?`, a.clockNow().UnixMilli()+9000, rel.ID)
-	if _, why, err := a.s.branchMovedHeadHold(a.ctx, "acme/app", branch, rel.ID); err != nil || why != "" {
-		t.Fatalf("hold on a PR opened after the merge = %q, %v; want lifted", why, err)
-	}
-}
-
-// Audit 5365.1: a newer round that is done but undecided doesn't lift the hold.
-func TestMovedHeadHoldNotLiftedByUndecidedNewerRound(t *testing.T) {
-	const shaMoved = "6666666666666666666666666666666666666666"
-	a, _, g := firstEnv(t)
-	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
-	const branch = "wp-undecided-newer"
-	pr, roundID := movedHeadPR(t, a, g, branch, 82, "main")
-	var nextID int64
-	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND id > ? ORDER BY id DESC LIMIT 1`, roundID).Scan(&nextID); err != nil {
-		t.Fatalf("find successor round: %v", err)
-	}
-	seedDoneRoundAudit(t, a, nextID, branch, shaMoved)
-	var auditID int64
-	if err := a.s.db.R.QueryRow(`SELECT audit_id FROM work_log WHERE id = ?`, nextID).Scan(&auditID); err != nil {
-		t.Fatal(err)
-	}
-	a.exec2(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
-		VALUES (?, 1, 't', 'a.go', 1, 'critical', 'p', 'rejected')`, auditID)
-	if _, why, err := a.s.branchMovedHeadHold(a.ctx, "acme/app", branch, pr.ID); err != nil || why != movedHeadArmHold {
-		t.Fatalf("hold with an undecided newer round = %q, %v; want held", why, err)
-	}
-	if a.s.autoArm(a.ctx, pr.ID) {
-		t.Fatal("autoArm armed past an undecided newer round")
-	}
-}
-
-// Audit 5365.4: a decision older than the move doesn't keep a pre-move arm.
-func TestRoundDecidedAtIsNoEarlierThanTheMove(t *testing.T) {
-	a, _, g := firstEnv(t)
-	_, roundID := movedHeadPR(t, a, g, "wp-decided-at", 83, "main")
-	a.exec2(`UPDATE work_log SET before_pr = json_set(before_pr, '$.moved_head_at', 4000) WHERE id = ?`, roundID)
-	a.exec2(`INSERT INTO review_again_decisions(round_id, arm, created_at) VALUES (?, ?, 1000)`, roundID, AgainEnough)
-	if got := a.s.roundDecidedAt(a.ctx, roundID); got != 4000 {
-		t.Fatalf("roundDecidedAt = %d, want 4000 (the move)", got)
-	}
 }

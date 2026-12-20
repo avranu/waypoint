@@ -403,16 +403,16 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 		// The newest pull request open from the branch isn't the ship's, and
 		// the ship stops there. One of its own may be open from it too (into
 		// another base, recorded earlier): on a branch that moved after the
-		// review that one is at the unreviewed commit, and is disarmed (and
-		// the branch hold recorded) before the stop (WP-2546).
+		// review that one is at the unreviewed commit, and is disarmed before
+		// the stop (WP-2546).
 		if reviewed {
-			moved, tip, err := s.branchMovedSinceReview(ctx, actor, r, bp)
+			moved, _, err := s.branchMovedSinceReview(ctx, actor, r, bp)
 			if err != nil {
 				return true, err
 			}
 			if moved {
 				sh.pin = s.reviewedHead(ctx, r, bp)
-				if _, err := s.disarmMovedBranchPRs(ctx, sh, tip); err != nil {
+				if _, err := s.disarmMovedBranchPRs(ctx, sh); err != nil {
 					return true, err
 				}
 			}
@@ -425,11 +425,11 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 			return true, err
 		}
 		if moved {
-			// Record the branch-level moved-head hold and disarm any recorded
-			// open PRs on the branch that do not belong to another task before
-			// either holdOnly or startOverAfterMove runs (WP-2546).
+			// Disarm any recorded open PRs on the branch that do not belong to
+			// another task before either holdOnly or startOverAfterMove runs
+			// (WP-2546).
 			sh.pin = s.reviewedHead(ctx, r, bp)
-			opened, err := s.disarmMovedBranchPRs(ctx, sh, tip)
+			opened, err := s.disarmMovedBranchPRs(ctx, sh)
 			if err != nil {
 				return true, err
 			}
@@ -771,16 +771,16 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, err
 	}
 	if res.HeadMoved != "" {
-		// Nothing was opened; record the branch moved-head hold and disarm any
-		// recorded open pull requests on the branch before restarting (WP-2546).
-		opened, err := s.disarmMovedBranchPRs(ctx, sh, res.HeadMoved)
+		// Nothing was opened; disarm any recorded open pull requests on the
+		// branch before restarting (WP-2546).
+		opened, err := s.disarmMovedBranchPRs(ctx, sh)
 		if err != nil {
 			return true, err
 		}
 		return true, s.startOverAfterMove(ctx, r, in, bp, opened, res.HeadMoved)
 	}
 	if sh.holdOnly {
-		opened, err := s.disarmMovedBranchPRs(ctx, sh, sh.holdHead)
+		opened, err := s.disarmMovedBranchPRs(ctx, sh)
 		if err != nil {
 			return true, err
 		}
@@ -800,7 +800,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		if err := s.disarmMovedHead(ctx, sh, res.Pull.ID, res.Existing); err != nil {
 			return true, err
 		}
-		if _, err := s.disarmMovedBranchPRs(ctx, sh, res.Pull.HeadSHA); err != nil {
+		if _, err := s.disarmMovedBranchPRs(ctx, sh); err != nil {
 			return true, err
 		}
 		if res.Stopped == "" {
@@ -844,17 +844,14 @@ func (s *Service) disarmMovedHead(ctx context.Context, sh *shipRun, prID int64, 
 	return nil
 }
 
-// disarmMovedBranchPRs records the branch-level moved-head hold on sh.r (so
-// branchUnarmedBlock keeps Merge automatically, the automerge label, and agent
-// MergePR off every PR from (bp.Repo, bp.Branch) — including unrecorded forge
-// PRs and other-base PRs synced later — until a newer pre-PR review or PR
-// audit verifies the head) and disarms every already-recorded open or draft
-// same-repo pull request on the branch that does not belong to another task
-// (WP-2546).
+// disarmMovedBranchPRs disarms every already-recorded open or draft same-repo
+// pull request on (bp.Repo, bp.Branch) that does not belong to another task
+// (WP-2546). Unrecorded forge-only PRs synced later are tracked separately in
+// WP-2638.
 //
 // Returns "repo#number" for the first recorded pull request disarmed for this
 // ship, or "" when none is recorded.
-func (s *Service) disarmMovedBranchPRs(ctx context.Context, sh *shipRun, movedSHA string) (string, error) {
+func (s *Service) disarmMovedBranchPRs(ctx context.Context, sh *shipRun) (string, error) {
 	r, bp := sh.r, sh.bp
 	repo := bp.Repo
 	if repo == "" && bp.Project != "" {
@@ -865,9 +862,6 @@ func (s *Service) disarmMovedBranchPRs(ctx context.Context, sh *shipRun, movedSH
 		if len(repos) == 1 {
 			repo = repos[0].Repo
 		}
-	}
-	if err := s.markMovedHeadHold(ctx, r.id, repo, movedSHA); err != nil {
-		return "", err
 	}
 	if repo == "" || bp.Branch == "" {
 		return "", nil
@@ -941,30 +935,27 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 		notes = append(notes, "that branch's pull request belongs to "+strings.Join(res.OtherTasks, ", ")+", so it wasn't armed")
 	} else {
 		if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
-			// A quota-skipped or moved-head hold stays unarmed whether this
-			// ship hit it or an earlier one did (audit 4123.4, WP-2546).
+			// A quota-skipped head stays unarmed whether this ship skipped
+			// it or an earlier one did (prQuotaSkipArmHold, audit 4123.4).
 			quotaHeld := sh.quotaSkipped || res.UnarmedReason == quotaSkipArmHold
-			movedHeld := res.UnarmedReason == movedHeadArmHold
-			capUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold && res.UnarmedReason != movedHeadArmHold
+			capUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold
 			if !capUnarmed {
 				if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
 					capUnarmed = true
 				}
 			}
-			if !reviewed || capUnarmed || quotaHeld || movedHeld {
+			if !reviewed || capUnarmed || quotaHeld {
 				// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121, WP-1081):
 				// an unreviewed/timed-out pre-PR review, a round cap with
-				// standing critical/high defects, a low-quota skipped review,
-				// or a moved-head hold never arms auto-merge — and disarms any
-				// existing non-human arm on the branch's PR.
+				// standing critical/high defects, or a low-quota skipped review
+				// opens the PR so work isn't lost, but never arms auto-merge —
+				// and disarms any existing non-human arm on the branch's PR.
 				if capUnarmed {
 					s.carryAudits(ctx, r.id, pr.ID, pr.Number)
 				}
 				whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
 				if capUnarmed {
 					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
-				} else if movedHeld {
-					whyUnarmed = movedHeadArmHold + " — review it and arm or merge by hand"
 				} else if quotaHeld {
 					whyUnarmed = "its pre-PR adversarial review was skipped for low Claude quota — review it and arm or merge by hand"
 					if sh.retroKey != "" {
@@ -972,15 +963,8 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					}
 				}
 				keepAfter := int64(0)
-				if reviewed && (capUnarmed || quotaHeld || movedHeld) {
+				if reviewed && (capUnarmed || quotaHeld) {
 					keepAfter = s.roundDecidedAt(ctx, r.id)
-					if movedHeld {
-						// The hold belongs to the round whose branch moved,
-						// not necessarily the round being shipped (audit 5365.4).
-						if holdRound, _, herr := s.branchMovedHeadHold(ctx, pr.Repo, pr.HeadRef, pr.ID); herr == nil && holdRound != 0 {
-							keepAfter = max(keepAfter, s.roundDecidedAt(ctx, holdRound))
-						}
-					}
 				}
 				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
 					armed = true
@@ -991,7 +975,7 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 					}
 				} else {
-					if capUnarmed || quotaHeld || movedHeld {
+					if capUnarmed || quotaHeld {
 						if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
 							s.log.WarnContext(ctx, "decline auto-merge after unarmed ship", "pr", pr.ID, "err", err)
 						}

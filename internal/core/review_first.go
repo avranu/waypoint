@@ -141,8 +141,6 @@ type beforePR struct {
 	QuotaFollowup      string               `json:"quota_followup,omitempty"`
 	QuotaDeferred      bool                 `json:"quota_deferred,omitempty"`
 	DecidedHeadSHA     string               `json:"decided_head_sha,omitempty"`
-	MovedHeadAt        int64                `json:"moved_head_at,omitempty"`
-	MovedHeadSHA       string               `json:"moved_head_sha,omitempty"`
 	LoopEscalation     *prePRLoopEscalation `json:"loop_escalation,omitempty"`
 }
 
