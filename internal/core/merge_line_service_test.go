@@ -2309,6 +2309,74 @@ func TestLineBaseMovedPrefixVerificationAudit5080(t *testing.T) {
 	})
 }
 
+// Review c10850: front_merged_outside for a merged prefix is said only of a
+// history read whole. The first-parent path alone is not that: what a commit
+// on it merged in may hold the candidate's chain, unless it is a head the
+// candidate recorded.
+func TestLineFrontMergedOutsideNeedsWholeHistory(t *testing.T) {
+	setup := func(t *testing.T, tip string, parents map[string][]string) []*queueStack {
+		t.Helper()
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		if len(se.made) != 2 {
+			t.Fatalf("candidates made: %v", se.madeHeads())
+		}
+		se.sg.sm.Lock()
+		for c, ps := range parents {
+			se.sg.parents[c] = ps
+		}
+		se.sg.baseTip = tip
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		return se.stacks()
+	}
+
+	t.Run("the chain on a second parent's side stays base_moved", func(t *testing.T) {
+		// #7 merged as the chain's commit (merge7). Main was then pushed as
+		// a merge of it into local work cut from the old tip: the first
+		// parents run local, tip-1, and never pass merge7.
+		sts := setup(t, "foxtrot", map[string][]string{
+			"merge7":  {"tip-1", head7s},
+			"local":   {"tip-1"},
+			"foxtrot": {"local", "merge7"},
+		})
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endBaseMoved)
+		}
+	})
+
+	t.Run("another branch merged on the way stays base_moved", func(t *testing.T) {
+		// Nothing says what other9 holds, so #7's squash isn't proven the
+		// only way it reached main.
+		sts := setup(t, "merge9", map[string][]string{
+			"squash7": {"tip-1"},
+			"merge9":  {"squash7", "other9"},
+		})
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endBaseMoved)
+		}
+	})
+
+	t.Run("its own head merged onto a moved base is front_merged_outside", func(t *testing.T) {
+		// #7 merged by hand after main moved: a merge commit of its head,
+		// but on another tip than the candidate's base. The head it merged
+		// in is the one the candidate recorded, so the history is whole.
+		sts := setup(t, "hand7", map[string][]string{
+			"moved": {"tip-1"},
+			"hand7": {"moved", head7s},
+		})
+		if !sts[1].Ended || sts[1].EndReason != endFrontMergedOutside || !strings.Contains(sts[1].Note, "#7 merged outside") {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endFrontMergedOutside)
+		}
+	})
+}
+
 // Review c10796 / Audit #5230.2: candFlakeProven must persist Filed = true on
 // queue_stacks BEFORE filing the flake issue/comment so neither a failing
 // UPDATE nor concurrent callers (mergeNow -> candMergedOn racing lineStep ->

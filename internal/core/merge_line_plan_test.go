@@ -93,6 +93,11 @@ func TestPlanLine(t *testing.T) {
 		{name: "head moved ahead: multi-head candidate ends with head_moved_ahead", snap: lineSnap{
 			Entries: []lineEntry{{PRID: 10, Number: 1, Head: "other"}, e(2)},
 			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadMovedAhead), {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}}}, {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}, {PRID: 20, Number: 2, SHA: "h2"}}}}},
+		// c10851: a head ahead that left the line is passed over, not the end
+		// of the search: the candidate's own head that moved is still found.
+		{name: "own head moved while one ahead left the line: head_moved", snap: lineSnap{
+			Entries: []lineEntry{{PRID: 20, Number: 2, Head: "other"}},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadMoved), {Kind: lineStart, Heads: []stackHead{{PRID: 20, Number: 2, SHA: "other"}}}}},
 		{name: "head added ahead: candidate ends with head_added_ahead", snap: lineSnap{
 			Entries: []lineEntry{e(3), e(1), e(2)},
 			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadAddedAhead), start(3), start(3, 1), start(3, 1, 2)}},

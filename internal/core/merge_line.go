@@ -1192,11 +1192,20 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 		// merged while st.Merged < 0 has no proper prefix to excuse).
 		mergedPrefix := 0
 		for mergedPrefix < len(st.Heads)-1 {
-			if state, _, _, ok := lookupPR(st.Heads[mergedPrefix].PRID); !ok || state != "merged" {
+			state, _, _, ok := lookupPR(st.Heads[mergedPrefix].PRID)
+			if !ok {
+				// A head that can't be read is not one known unmerged: nothing
+				// after it is proven to have merged out of order.
+				return endBaseMoved, "base moved under the candidate"
+			}
+			if state != "merged" {
 				break
 			}
 			mergedPrefix++
 		}
+		// A head merged while one ahead of it hasn't (the chain merges in
+		// order), or the last head of a candidate still live (its own merge
+		// would have ended it, candMergedOn): neither is the candidate's doing.
 		for _, h := range st.Heads[mergedPrefix:] {
 			if state, _, _, ok := lookupPR(h.PRID); ok && state == "merged" {
 				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", h.Number)
@@ -1204,8 +1213,9 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 		}
 		// Only upgrade base_moved to front_merged_outside for a leading merged
 		// prefix when we positively prove a head merged outside the chain;
-		// forge errors or deep histories without merge_sha stay base_moved
-		// (Audit #4967.5, #5042.4, #5042.8, #5080.3).
+		// forge errors, deep histories without merge_sha, and histories the
+		// chain may be hidden in stay base_moved (Audit #4967.5, #5042.4,
+		// #5042.8, #5080.3, c10850).
 		if mergedPrefix > 0 {
 			if outside := s.candPrefixOutside(ctx, ls.f, st, ls.tip, mergedPrefix, lookupPR); outside != nil {
 				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", outside.Number)
@@ -1242,11 +1252,26 @@ func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueSt
 
 // candPrefixOutside checks whether the leading merged prefix st.Heads[:prefixLen]
 // (1 <= prefixLen < len(st.Heads)) is positively proven to have merged outside
-// st's clean chain onto st.BaseSHA. It returns the offending head only when
-// proven (a recorded merge_sha fails stackChainN with no error, or the
-// first-parent walk from tip reaches st.BaseSHA without passing through the
-// clean chain). Clean prefixes, forge errors, and histories deeper than the
-// walk cap without merge_sha return nil so the caller keeps base_moved.
+// st's clean chain onto st.BaseSHA: as anything but the chain's merge commit
+// of that head (a squash, a rebase, a merge onto another tip). The head's
+// work being on the base is no part of the question: it is, the pull request
+// merged. It returns the offending head only when proven:
+//
+//   - a recorded merge_sha that is not the chain's commit (stackChainN fails
+//     with no error), or
+//   - the whole history of tip down to st.BaseSHA read, with no chain commit
+//     of the prefix in it. The chain's commits descend from st.BaseSHA, so
+//     that history is the first-parent path and what each commit on it
+//     merged in. The path is walked; a commit merged in is known free of the
+//     chain only when it is a head st recorded: that head was there before
+//     st was made, so no merge made on st is behind it. Anything else merged
+//     in (a base pushed as a merge of its old tip into local work puts the
+//     chain on the second parent's side) may hold the chain, and proves
+//     nothing.
+//
+// Clean prefixes, forge errors, histories deeper than the walk cap without
+// merge_sha, and histories not read whole return nil so the caller keeps
+// base_moved.
 func (s *Service) candPrefixOutside(ctx context.Context, f *Forge, st *queueStack, tip string, prefixLen int, lookupPR func(int64) (state, headSHA, mergeSHA string, ok bool)) *stackHead {
 	clean := 0
 	for m := prefixLen; m >= 1; m-- {
@@ -1285,6 +1310,11 @@ func (s *Service) candPrefixOutside(ctx context.Context, f *Forge, st *queueStac
 		ps, err := s.stackParents(ctx, f, st.Repo, cur)
 		if err != nil || len(ps) == 0 {
 			return nil
+		}
+		for _, side := range ps[1:] {
+			if !slices.ContainsFunc(st.Heads, func(h stackHead) bool { return sameSHA(h.SHA, side) }) {
+				return nil
+			}
 		}
 		parent := ps[0]
 		if sameSHA(parent, st.BaseSHA) {
