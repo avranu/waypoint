@@ -705,8 +705,13 @@ func TestNextClippedChunksLeaveEssentialsRoom(t *testing.T) {
 
 	// clipBodyHard must fit maxBytes even when the cut drops the suffix.
 	text := strings.Repeat("x", 500)
-	if got := clipBodyHard(text, 40, 0, "\n… truncated, see the full text in wp show WP-1234\n"); len(got) > 40 {
+	got := clipBodyHard(text, 40, 0, "\n… truncated, see the full text in wp show WP-1234\n")
+	if len(got) > 40 {
 		t.Errorf("clipBodyHard returned %d bytes for a 40 byte cap: %q", len(got), got)
+	}
+	// ...and keep the head of the text rather than dropping it.
+	if !strings.HasPrefix(got, strings.Repeat("x", 20)) {
+		t.Errorf("clipBodyHard dropped the text instead of clipping it: %q", got)
 	}
 
 	// Objective judge text with a blank line stays inside the header block.
