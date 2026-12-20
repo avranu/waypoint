@@ -3266,3 +3266,38 @@ func TestAuditCursorPoolSpentSkipsLaterCursorModel(t *testing.T) {
 		t.Fatalf("audit status = %s, want limited; attempts=%+v", got.Status, got.Attempts)
 	}
 }
+
+// WP-2570: with the Cursor pool already cooling down, a Cursor model that
+// failed some other way than a usage limit doesn't stand for the pool being
+// spent: the next Cursor model is still asked, and the audit that then fails
+// ends failed, not limited.
+func TestAuditCursorNonLimitFailureStillAsksLaterCursorModel(t *testing.T) {
+	ae := newAgentEnv(t)
+	box := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, "cursor", "grok-4.7-high")
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ae.takeOn(box)
+	if job := agentJobOf(t, c); job.Model != "grok-4.7-high" {
+		t.Fatalf("first job = %+v", job)
+	}
+	ae.finish(c.ID, "failed", map[string]any{}, "timed out")
+	c2 := ae.takeOn(box)
+	if job := agentJobOf(t, c2); job.Model != "grok-4.7-medium" {
+		t.Fatalf("second job = %+v, want grok-4.7-medium probed after a timeout", job)
+	}
+	ae.finish(c2.ID, "failed", map[string]any{}, "timed out")
+	ae.work()
+	got := ae.audit(a.ID)
+	if got.Status != AuditFailed {
+		t.Fatalf("audit status = %s, want failed; attempts=%+v", got.Status, got.Attempts)
+	}
+	if slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool { return x.Outcome == "spent" }) {
+		t.Fatalf("a timeout was recorded as a usage limit: %+v", got.Attempts)
+	}
+}

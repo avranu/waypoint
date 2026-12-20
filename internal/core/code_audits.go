@@ -1403,12 +1403,15 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 					a.Slot++
 					continue
 				}
-				// A Cursor model after another Cursor model that already ran
-				// (and spent the shared pool) this pass isn't asked again.
-				cursorPoolTried := m.CLI == "cursor" && slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-					return x.Round == a.Retries && strings.HasPrefix(x.Model, "cursor/") && x.Outcome != "skipped" && x.Outcome != "unavailable"
+				// A Cursor model after another Cursor model that hit the shared
+				// pool's usage limit this pass isn't asked again. An earlier
+				// Cursor attempt that failed some other way (timed out, an
+				// error, unreadable, busy) says nothing of the pool: this model
+				// is still probed, and the audit doesn't end as limited.
+				cursorPoolSpent := m.CLI == "cursor" && slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+					return x.Round == a.Retries && strings.HasPrefix(x.Model, "cursor/") && x.Outcome == "spent"
 				})
-				if m.CLI == claudeCLI || m.CLI == assessorCLI || cursorPoolTried {
+				if m.CLI == claudeCLI || m.CLI == assessorCLI || cursorPoolSpent {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "spent", Error: name + " skipped: usage limit is active", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
