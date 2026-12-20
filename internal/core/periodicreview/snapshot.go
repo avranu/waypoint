@@ -490,8 +490,11 @@ func DetectAnomalies(s *Snapshot) {
 			Code:     code,
 			Category: category,
 			Severity: severity,
-			Summary:  summary,
-			Value:    value,
+			// Summaries embed forge- and babysitter-supplied text (repo and
+			// branch names, stall reasons, collector errors) and are rendered
+			// one per line in the reviewer snapshot.
+			Summary: sanitizeUntrustedLine(summary),
+			Value:   value,
 		})
 	}
 
@@ -1286,6 +1289,7 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 				if l.Base != "" && l.Base != "main" {
 					where += " (" + l.Base + ")"
 				}
+				where = sanitizeUntrustedLine(where)
 				fmt.Fprintf(&b, "  - `%s` [%s]: armed=%d, moving=%d, resting=%d, needs_person=%d, gave_up=%d, no_babysitter=%d, merges_24h=%d",
 					where, status, l.Armed, l.Moving, l.Resting, l.NeedsPersonCount, l.GaveUpCount, l.NoBabysitterCount, l.Merges24h)
 				if l.FrontPR > 0 {
@@ -1294,7 +1298,7 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 						draftTag = " [draft]"
 					}
 					fmt.Fprintf(&b, " | front=#%d%s (%s, at_front=%s, wait=%s: %s)",
-						l.FrontPR, draftTag, l.FrontState, formatStallDuration(l.AtFrontSec), formatStallDuration(l.FrontWaitSec), cmpStr(l.FrontWait, "none"))
+						l.FrontPR, draftTag, sanitizeUntrustedLine(l.FrontState), formatStallDuration(l.AtFrontSec), formatStallDuration(l.FrontWaitSec), cmpStr(sanitizeUntrustedLine(l.FrontWait), "none"))
 				}
 				b.WriteByte('\n')
 			}
@@ -1349,7 +1353,7 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 			fmt.Fprintf(&b, ", oldest_paused=%s", formatStallDuration(bh.OldestPausedSec))
 		}
 		if len(bh.PausedCLIs) > 0 {
-			fmt.Fprintf(&b, ", paused_clis=%s", strings.Join(bh.PausedCLIs, ","))
+			fmt.Fprintf(&b, ", paused_clis=%s", sanitizeUntrustedLine(strings.Join(bh.PausedCLIs, ",")))
 		}
 		b.WriteByte('\n')
 	}
