@@ -641,9 +641,11 @@ type ciRunJobs struct {
 	// failed: a job failed, or was cancelled after a step of its own failed
 	// (step_failed = 1).
 	failed bool
-	// cancelled jobs, and those of them whose log, read, shows they were
-	// only stopped (step_failed = 0).
-	cancelled, onlyStopped int
+	// cancelled jobs; those of them whose log, read, shows they were only
+	// stopped (step_failed = 0); and those whose log is still to be read
+	// (step_failed NULL). The rest have a log the forge no longer serves
+	// (step_failed = -1).
+	cancelled, onlyStopped, unread int
 }
 
 // What a cancelled run was.
@@ -660,28 +662,41 @@ const (
 // cancelledRunFate says what a cancelled full-tier run was, from what is
 // kept of it. On Forgejo a run that fails fast ends cancelled like one that
 // was only stopped, and only a job's log tells the two apart
-// (0120_ci_job_stopped.sql), so neither is the default:
+// (0120_ci_job_stopped.sql). So the run's own jobs are asked first, and what
+// is known only of its commit never stands in for a log of its own, read or
+// still to be read: a commit has other runs (another workflow, a re-run),
+// which the merge line stops when its candidate there ends, whichever way.
 //
 //   - failed, when a job of it failed or its log shows a step failed first
-//     (js.failed), or proof says so of its commit: a check Waypoint read as
-//     failed-then-stopped, or the merge line's candidate there failed;
-//   - stopped, when the merge line dropped its candidate at that commit, it
-//     never started (the forge gives it no start and no job of it is kept:
-//     nothing ran, so nothing failed), or every cancelled job's log was
-//     read and shows it was only stopped;
-//   - unverified otherwise: a log not read yet (readStepFailed reads the
-//     newest first, then back through the history kept), or one the forge
-//     no longer has. Counting those as failures would call every stopped
-//     run red, and dropping them silently would hide every fail-fast
+//     (js.failed);
+//   - stopped, when every cancelled job's log was read and shows it was only
+//     stopped, or it never started (the forge gives it no start and no job
+//     of it is kept: nothing ran, so nothing failed);
+//   - unverified while a cancelled job's log is still to be read
+//     (readStepFailed reads the newest first, then back through the history
+//     kept): the log is waited for, nothing answers in its place;
+//   - failed, when no log of its own is left to ask (none kept, or the forge
+//     no longer has them) and proof says a job failed first at its commit
+//     (commitFailed): a check Waypoint read as failed-then-stopped, or the
+//     merge line's candidate there failed;
+//   - unverified otherwise. Counting those as failures would call every
+//     stopped run red, and dropping them silently would hide every fail-fast
 //     failure whose log is gone, so they are counted apart.
-func cancelledRunFate(js *ciRunJobs, started, failedProof, lineDropped bool) int {
+//
+// That the merge line dropped the candidate at its commit is no verdict: it
+// says who stopped the run, not that no job of it had failed first.
+func cancelledRunFate(js *ciRunJobs, started, commitFailed bool) int {
 	switch {
-	case failedProof || (js != nil && js.failed):
+	case js != nil && js.failed:
 		return ciCancelFailed
-	case lineDropped || (!started && js == nil):
-		return ciCancelStopped
 	case js != nil && js.cancelled > 0 && js.onlyStopped == js.cancelled:
 		return ciCancelStopped
+	case js != nil && js.unread > 0:
+		return ciCancelUnverified
+	case js == nil && !started:
+		return ciCancelStopped
+	case commitFailed:
+		return ciCancelFailed
 	}
 	return ciCancelUnverified
 }
@@ -942,7 +957,10 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			}
 			if status == "cancelled" {
 				js.cancelled++
-				if stepFailed.Valid && stepFailed.Int64 == 0 {
+				switch {
+				case !stepFailed.Valid:
+					js.unread++
+				case stepFailed.Int64 == 0:
 					js.onlyStopped++
 				}
 			}
@@ -1062,11 +1080,12 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		return nil, err
 	}
 
+	// A candidate the line dropped (stackCancelled) is not read: its state
+	// says the line stopped its runs, not how they stood (cancelledRunFate).
 	candReruns := map[string]bool{}
 	failedStacks := map[string]bool{}
-	droppedStacks := map[string]bool{}
 	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, commit_sha, state, reran
-		FROM queue_stacks WHERE (reran > 0 OR state IN (?, ?)) AND created_at >= ?`, stackFailed, stackCancelled, headSince)
+		FROM queue_stacks WHERE (reran > 0 OR state = ?) AND created_at >= ?`, stackFailed, headSince)
 	if err != nil {
 		return nil, err
 	}
@@ -1084,11 +1103,8 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		if reran > 0 {
 			candReruns[sk] = true
 		}
-		switch state {
-		case stackFailed:
+		if state == stackFailed {
 			failedStacks[sk] = true
-		case stackCancelled:
-			droppedStacks[sk] = true
 		}
 	}
 	rows.Close()
@@ -1134,7 +1150,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		effectiveFailed, unverified := status == "failure", false
 		if status == "cancelled" {
 			switch cancelledRunFate(js, began.Valid && began.Int64 > 0,
-				sk != "" && (selfStoppedSHA[sk] || failedStacks[sk]), sk != "" && droppedStacks[sk]) {
+				sk != "" && (selfStoppedSHA[sk] || failedStacks[sk])) {
 			case ciCancelFailed:
 				effectiveFailed = true
 			case ciCancelUnverified:

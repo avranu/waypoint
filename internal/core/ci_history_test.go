@@ -841,8 +841,9 @@ func TestCIHistoryHealthRatesAudit5080(t *testing.T) {
 			f.ID, ts(6), ts(6)+60000)
 
 		// PR 2: fail-fast cancelled run proven by ci_checks failedThenStopped
-		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
-			VALUES (?, 'acme/app', 12, 'ci.yml', 'pull_request', 'refs/pull/12/merge', 'pr12', 'PR 12', '', 'cancelled', ?)`, f.ID, ts(4))
+		// (it ran: a run the forge never started has no job to fail first)
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at)
+			VALUES (?, 'acme/app', 12, 'ci.yml', 'pull_request', 'refs/pull/12/merge', 'pr12', 'PR 12', '', 'cancelled', ?, ?)`, f.ID, ts(4), ts(4))
 		exec(`INSERT INTO ci_heads(id, forge_id, repo, sha, state, seen_at, settled_at, manual_reruns)
 			VALUES (50, ?, 'acme/app', 'pr12', 'failed', ?, ?, 0)`, f.ID, ts(4), ts(4))
 		exec(`INSERT INTO ci_checks(head_id, name, state, description, updated_at)
@@ -865,6 +866,11 @@ func TestCIHistoryHealthRatesAudit5080(t *testing.T) {
 		}
 		if h.Now.FirstAttemptTotal != 2 || h.Now.FirstAttemptPassed != 0 {
 			t.Errorf("first-attempt = %d/%d, want 0/2", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+		// The dropped candidate's job log isn't read yet: the drop doesn't
+		// say it was only stopped either (5200.1), so it has no verdict.
+		if h.Now.FirstAttemptUnverified != 1 {
+			t.Errorf("first-attempt unverified = %d, want 1 (the dropped candidate's unread run)", h.Now.FirstAttemptUnverified)
 		}
 	})
 
@@ -1195,25 +1201,123 @@ func TestCIHistoryHealthRatesAudit5096(t *testing.T) {
 	})
 }
 
+// A merge-line candidate's state is of its commit, not of a run there: the
+// line stops every run still going when the candidate ends, dropped or
+// failed. So neither state answers for a run's own job logs (5200.1).
+func TestCIHistoryCandidateStateIsNoRunVerdict(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	e.setClock(now)
+	p := e.project(e.admin, "Alpha", "kanban")
+	a, _, cl := newAPIFake(t, "forgejo")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Forges = cl
+	if f, err = e.s.forgeByID(e.ctx, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+	exec(`INSERT INTO server_settings(key, value) VALUES (?, 'main')`, ciDefaultBranchKey+strconv.FormatInt(f.ID, 10)+"|acme/app")
+	ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
+	history := func() CIHistoryStats {
+		t.Helper()
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Now
+	}
+	exec(`INSERT INTO pull_requests(id, forge_id, repo, number, url, base_ref, state, created_at, updated_at) VALUES
+		(300, ?, 'acme/app', 30, 'u30', 'main', 'open', 0, 0), (310, ?, 'acme/app', 31, 'u31', 'main', 'open', 0, 0)`, f.ID, f.ID)
+
+	// Candidate 30: its run failed fast (the forge calls run and job
+	// cancelled), and the line dropped it for a moved base before it polled
+	// the failure and before the job's log was read.
+	exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, created_at)
+		VALUES (?, 'acme/app', 'main', 300, 'base1', '[]', 0, 'wp-queue/main/30-1', 'cand30', ?, ?)`, f.ID, stackCancelled, ts(10))
+	exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at, stopped_at)
+		VALUES (?, 'acme/app', 1, 'ci.yml', 'push', 'wp-queue/main/30-1', 'cand30', 'cand', '', 'cancelled', ?, ?, ?)`, f.ID, ts(10), ts(10), ts(9))
+	exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed)
+		VALUES (?, 'acme/app', 101, 1, 'ci.yml', 'backend', 'push', 'wp-queue/main/30-1', 'cand30', '', 'cancelled', ?, ?, NULL)`, f.ID, ts(10), ts(9))
+
+	// Candidate 31 failed on its ci.yml run (2). Ending it, the line stopped
+	// the two other runs still going at its commit: e2e.yml (3), whose log is
+	// still to be read, and docs.yml (4), which hadn't started.
+	exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, created_at)
+		VALUES (?, 'acme/app', 'main', 310, 'base1', '[]', 0, 'wp-queue/main/31-1', 'cand31', ?, ?)`, f.ID, stackFailed, ts(8))
+	exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at, stopped_at) VALUES
+		(?, 'acme/app', 2, 'ci.yml', 'push', 'wp-queue/main/31-1', 'cand31', 'cand', '', 'failure', ?, ?, ?),
+		(?, 'acme/app', 3, 'e2e.yml', 'push', 'wp-queue/main/31-1', 'cand31', 'cand', '', 'cancelled', ?, ?, ?),
+		(?, 'acme/app', 4, 'docs.yml', 'push', 'wp-queue/main/31-1', 'cand31', 'cand', '', 'cancelled', ?, NULL, ?)`,
+		f.ID, ts(8), ts(8), ts(7), f.ID, ts(8), ts(8), ts(7), f.ID, ts(8), ts(7))
+	exec(`INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at, step_failed) VALUES
+		(?, 'acme/app', 102, 2, 'ci.yml', 'backend', 'push', 'wp-queue/main/31-1', 'cand31', '', 'failure', ?, ?, NULL),
+		(?, 'acme/app', 103, 3, 'e2e.yml', 'browser', 'push', 'wp-queue/main/31-1', 'cand31', '', 'cancelled', ?, ?, NULL)`,
+		f.ID, ts(8), ts(7), f.ID, ts(8), ts(7))
+
+	// Before any log is read: only run 2 is a failure. Runs 1 and 3 wait for
+	// their logs, whatever their candidates' states; run 4 never ran.
+	st := history()
+	if st.FirstAttemptTotal != 1 || st.FirstAttemptPassed != 0 || st.FirstAttemptUnverified != 2 {
+		t.Errorf("unread: first-attempt = %d/%d, %d unverified, want 0/1 and 2", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+	}
+
+	// The logs are read: the dropped candidate's job had failed first, the
+	// failed candidate's other run was only stopped.
+	a.reply["GET /repos/acme/app/actions/runs?run_number=1&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 9001, "index_in_repo": 1}}}
+	a.reply["GET /repos/acme/app/actions/runs/9001/jobs"] = []map[string]any{{"id": 71, "run_id": 9001, "name": "backend", "task_id": 101, "status": "cancelled"}}
+	a.reply["GET /repos/acme/app/actions/jobs/71/logs"] = "--- FAIL: TestThing\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n"
+	a.reply["GET /repos/acme/app/actions/runs?run_number=3&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 9003, "index_in_repo": 3}}}
+	a.reply["GET /repos/acme/app/actions/runs/9003/jobs"] = []map[string]any{{"id": 73, "run_id": 9003, "name": "browser", "task_id": 103, "status": "cancelled"}}
+	a.reply["GET /repos/acme/app/actions/jobs/73/logs"] = "running tests\ncontext canceled\n"
+	if err := e.s.readStepFailed(e.ctx, f, "acme/app"); err != nil {
+		t.Fatal(err)
+	}
+	st = history()
+	if st.FirstAttemptTotal != 2 || st.FirstAttemptPassed != 0 || st.FirstAttemptUnverified != 0 {
+		t.Errorf("read: first-attempt = %d/%d, %d unverified, want 0/2 (runs 1 and 2) and 0", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+	}
+
+	// A log the forge no longer has leaves the candidate's failure as the
+	// only word on run 3: it counts. The drop still says nothing of run 1.
+	exec(`UPDATE ci_jobs SET step_failed = -1 WHERE task_id IN (101, 103)`)
+	st = history()
+	if st.FirstAttemptTotal != 2 || st.FirstAttemptPassed != 0 || st.FirstAttemptUnverified != 1 {
+		t.Errorf("logs gone: first-attempt = %d/%d, %d unverified, want 0/2 (runs 2 and 3) and 1 (run 1)", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
+	}
+}
+
 func TestCancelledRunFate(t *testing.T) {
 	for _, c := range []struct {
-		name                          string
-		js                            *ciRunJobs
-		started, failedProof, dropped bool
-		want                          int
+		name                  string
+		js                    *ciRunJobs
+		started, commitFailed bool
+		want                  int
 	}{
-		{"a job failed", &ciRunJobs{failed: true, cancelled: 2, onlyStopped: 1}, true, false, false, ciCancelFailed},
-		{"proof of its commit, no job kept", nil, true, true, false, ciCancelFailed},
-		{"a failure outranks the line dropping it", &ciRunJobs{failed: true}, true, false, true, ciCancelFailed},
-		{"the line dropped it", &ciRunJobs{cancelled: 1}, true, false, true, ciCancelStopped},
-		{"never started, no job kept", nil, false, false, false, ciCancelStopped},
-		{"no start kept but a job ran unread", &ciRunJobs{cancelled: 1}, false, false, false, ciCancelUnverified},
-		{"every cancelled job read as stopped", &ciRunJobs{cancelled: 2, onlyStopped: 2}, true, false, false, ciCancelStopped},
-		{"one cancelled job unread", &ciRunJobs{cancelled: 2, onlyStopped: 1}, true, false, false, ciCancelUnverified},
-		{"started, no job kept", nil, true, false, false, ciCancelUnverified},
-		{"started, jobs kept, none cancelled", &ciRunJobs{}, true, false, false, ciCancelUnverified},
+		{"a job failed", &ciRunJobs{failed: true, cancelled: 2, onlyStopped: 1}, true, false, ciCancelFailed},
+		{"a job failed, another unread", &ciRunJobs{failed: true, cancelled: 2, unread: 1}, true, false, ciCancelFailed},
+		{"every cancelled job read as stopped", &ciRunJobs{cancelled: 2, onlyStopped: 2}, true, false, ciCancelStopped},
+		{"read as stopped, though its commit failed", &ciRunJobs{cancelled: 2, onlyStopped: 2}, true, true, ciCancelStopped},
+		{"one cancelled job unread", &ciRunJobs{cancelled: 2, onlyStopped: 1, unread: 1}, true, false, ciCancelUnverified},
+		{"unread, though its commit failed", &ciRunJobs{cancelled: 1, unread: 1}, true, true, ciCancelUnverified},
+		{"no start kept but a job ran unread", &ciRunJobs{cancelled: 1, unread: 1}, false, false, ciCancelUnverified},
+		{"never started, no job kept", nil, false, false, ciCancelStopped},
+		{"never started, though its commit failed", nil, false, true, ciCancelStopped},
+		{"its commit failed, no job kept", nil, true, true, ciCancelFailed},
+		{"its commit failed, its log gone", &ciRunJobs{cancelled: 2, onlyStopped: 1}, true, true, ciCancelFailed},
+		{"its log gone", &ciRunJobs{cancelled: 2, onlyStopped: 1}, true, false, ciCancelUnverified},
+		{"started, no job kept", nil, true, false, ciCancelUnverified},
+		{"started, jobs kept, none cancelled", &ciRunJobs{}, true, false, ciCancelUnverified},
 	} {
-		if got := cancelledRunFate(c.js, c.started, c.failedProof, c.dropped); got != c.want {
+		if got := cancelledRunFate(c.js, c.started, c.commitFailed); got != c.want {
 			t.Errorf("%s: fate = %d, want %d", c.name, got, c.want)
 		}
 	}
