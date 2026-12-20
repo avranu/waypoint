@@ -401,8 +401,14 @@ func TestWithdrawSnoozeAndWaiting(t *testing.T) {
 		t.Fatalf("snooze into the past: %v", err)
 	}
 
-	if _, err := r.s.WithdrawRequest(r.ctx, r.admin, a.Ref, ""); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("someone else withdrew: %v", err)
+	cara := r.user("cara", false)
+	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "cara", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	// A non-owner editor cannot withdraw another user's request (WP-1983 allows
+	// project owners and global admins, not editors).
+	if _, err := r.s.WithdrawRequest(r.ctx, cara, a.Ref, ""); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-owner editor withdrew: %v", err)
 	}
 	got, err := r.s.WithdrawRequest(r.ctx, r.agent, a.Ref, "")
 	if err != nil || got.State != RequestWithdrawn {
@@ -413,10 +419,6 @@ func TestWithdrawSnoozeAndWaiting(t *testing.T) {
 	}
 	if res := r.stop(); len(res.Deliver) != 0 {
 		t.Fatal("a withdrawn request was delivered")
-	}
-	cara := r.user("cara", false)
-	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "cara", "editor"); err != nil {
-		t.Fatal(err)
 	}
 	if got, err := r.s.DecideRequest(r.ctx, cara, b.Ref, RequestDecision{Decision: "done"}); err != nil || got.DecidedBy.Username != "cara" {
 		t.Fatalf("editor decides: %v", err)
