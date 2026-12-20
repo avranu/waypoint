@@ -996,6 +996,20 @@ func TestTaskSectionTightBudget(t *testing.T) {
 			t.Fatalf("tight mid-loop overrun: %d > %d\n%s", got, tightMidBudget, outTightMid)
 		}
 	})
+
+	t.Run("tiny_budget_clips_long_title_within_budget", func(t *testing.T) {
+		iss := makeIssue("Long description.", false)
+		iss.Title = strings.Repeat("Investigate merge gate check ordering failure ", 8)
+		for _, budget := range []int{0, 1, 2, 10, 15, 25} {
+			out := c.taskSection(iss, nil, budget)
+			if got := codeindex.Tokens(out); got > budget {
+				t.Errorf("budget %d overrun: got %d tokens\n%s", budget, got, out)
+			}
+			if !utf8.ValidString(out) {
+				t.Errorf("budget %d produced invalid UTF-8: %q", budget, out)
+			}
+		}
+	})
 }
 
 func TestGoverningSectionBudget(t *testing.T) {
@@ -1143,19 +1157,20 @@ func TestBriefRecordsOnlyPrintedPrepTermsAsShown(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/v1/issues/WP-1":
+		case "/api/v1/issues/WP-1", "/api/v1/issues/WP12":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"key": "WP-1", "project_key": "WP", "title": "Make MergeReady wait for checks",
+				"key": "WP-12", "project_key": "WP", "title": "Make MergeReady wait for checks",
 				"description": "Change `core/merge.go`: MergeReady returns true too early.",
 				"status":      map[string]string{"name": "open"},
 			})
-		case "/api/v1/issues/WP-1/prep":
+		case "/api/v1/issues/WP-1/prep", "/api/v1/issues/WP12/prep":
 			prepReqs = append(prepReqs, r.URL.RequestURI())
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"key": "WP-1", "state": "ready",
+				"key": "WP-12", "state": "ready",
 				"notes": map[string]any{
-					"files": []map[string]string{{"path": "core/merge.go", "why": "the merge gate"}},
-					"terms": []map[string]string{{"term": "Gate", "definition": "what holds a merge", "why": "named in the task"}},
+					"symbols": []map[string]string{{"path": "core/merge.go", "name": "MergeReady", "why": "decides merge readiness"}},
+					"files":   []map[string]string{{"path": "core/merge.go", "why": "the merge gate"}},
+					"terms":   []map[string]string{{"term": "Gate", "definition": "what holds a merge", "why": "named in the task"}},
 				},
 			})
 		case "/api/v1/knowledge/shown":
@@ -1168,7 +1183,7 @@ func TestBriefRecordsOnlyPrintedPrepTermsAsShown(t *testing.T) {
 				shownVia = append(shownVia, in.Via+" "+it.Type+":"+it.Ref+"@"+it.Project)
 			}
 			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/v1/glossary", "/api/v1/issues/WP-1/comments", "/api/v1/audits/nitpicks":
+		case "/api/v1/glossary", "/api/v1/issues/WP-1/comments", "/api/v1/issues/WP12/comments", "/api/v1/audits/nitpicks":
 			_, _ = w.Write([]byte("[]"))
 		default:
 			http.NotFound(w, r)
@@ -1214,5 +1229,36 @@ func TestBriefRecordsOnlyPrintedPrepTermsAsShown(t *testing.T) {
 	}
 	if len(shownVia) != 0 {
 		t.Errorf("recorded %q for a prep that was not printed", shownVia)
+	}
+
+	// Dashless key (e.g. `wp brief wp12`): project scope comes from iss.ProjectKey ("WP"), not key splitting (audit 5320.2).
+	prepReqs, shownVia = nil, nil
+	text, _, err = c.brief("WP12", "", "", compactBriefTokens, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, "\n    Gate: what holds a merge") {
+		t.Fatalf("dashless key brief should print the prep's term:\n%s", text)
+	}
+	if fmt.Sprint(shownVia) != "[prep glossary:Gate@WP]" {
+		t.Errorf("dashless key recorded %q, want project WP", shownVia)
+	}
+
+	// Non-compact brief with tight budget and resolved prep symbol strictly stays within budget (audit 5320.3).
+	for _, tightBudget := range []int{80, 120, 180, 260} {
+		prepReqs, shownVia = nil, nil
+		text, _, err = c.brief("WP-1", "", "", tightBudget, false)
+		if err != nil {
+			t.Fatalf("budget %d: %v", tightBudget, err)
+		}
+		if got := codeindex.Tokens(text); got > tightBudget {
+			t.Fatalf("non-compact tight brief budget %d overrun: got %d tokens\n%s", tightBudget, got, text)
+		}
+		if !utf8.ValidString(text) {
+			t.Fatalf("budget %d produced invalid UTF-8", tightBudget)
+		}
+		if len(shownVia) > 0 && !strings.Contains(text, "Gate: what holds a merge") {
+			t.Fatalf("budget %d recorded %q without printing Gate's definition:\n%s", tightBudget, shownVia, text)
+		}
 	}
 }

@@ -512,7 +512,7 @@ func TestPreTaskAudit2455PrepSectionStackNoteAndSetupPreservesTrust(t *testing.T
 		t.Setenv("WAYPOINT_SERVER", srv.URL)
 		t.Setenv("WAYPOINT_TOKEN", "tok")
 		c := &cli{dir: t.TempDir()}
-		sec, _ := c.prepSection(nil, "APP-2", 4000, false, false)
+		sec, _ := c.prepSection(nil, "APP-2", "APP", 4000, false, false)
 		shown := c.showPrep("APP-2")
 		srv.Close()
 		if !strings.Contains(sec, "internal/core/pipeline_pretask.go") {

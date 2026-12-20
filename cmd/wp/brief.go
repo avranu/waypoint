@@ -148,48 +148,41 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		body = question
 	}
 
-	var sb strings.Builder
-	remaining := func() int {
-		rem := budget - codeindex.Tokens(sb.String())
-		if rem < 0 {
-			return 0
-		}
-		return rem
-	}
+	buf := briefBuf{budget: budget}
 	// The notes and terms the brief shows are told to the server only by a
-	// return that gives the text to print: what the budget dropped or clipped
-	// away, or a brief that fails after it, was not shown (audits 5263.20,
-	// 5289.1).
+	// return that gives the text to print: what the budget dropped or a brief
+	// that fails after it was not shown (audits 5263.20, 5289.1).
 	var govShown, prepShown []shownItem
 	noteShownSections := func() {
 		c.noteShown("brief", govShown)
 		c.noteShown("prep", prepShown)
 	}
 	if key != "" && !compact {
-		if ts := c.taskSection(iss, comments, min(budget*30/100, remaining())); ts != "" {
-			if !appendWithinBudget(&sb, budget, ts) {
-				if avail := remaining(); avail > 2 {
-					appendWithinBudget(&sb, budget, clipTokens(ts, avail-2)+"\n")
-				}
+		if taskBudget := min(budget*30/100, buf.remaining()); taskBudget > 0 {
+			if ts := c.taskSection(iss, comments, taskBudget); ts != "" {
+				appendWithinBudget(&buf.sb, budget, ts)
 			}
 		}
 	}
 	project := iss.ProjectKey
 	if project == "" {
+		if i := strings.LastIndex(iss.Key, "-"); i > 0 {
+			project = iss.Key[:i]
+		}
+	}
+	if project == "" {
 		project = c.homeProject()
 	}
-	if govBudget := min(budget*22/100, remaining()-1); govBudget > 0 {
+	if govBudget := buf.sectionBudget(budget * 22 / 100); govBudget > 0 {
 		if gov, shown := c.governingSection(key, project, title, body, extra, question, govBudget, compact); gov != "" {
-			if appendWithinBudget(&sb, budget, "\n"+gov) {
+			if buf.appendSection(gov) {
 				govShown = shown
 			}
 		}
 	}
 	if !compact {
-		if ansBudget := min(min(budget*12/100, 150), remaining()-1); ansBudget > 0 {
-			if ans := c.answeredRequestsSection(key, project, title, question, ansBudget); ans != "" {
-				appendWithinBudget(&sb, budget, "\n"+ans)
-			}
+		if ansBudget := buf.sectionBudget(min(budget*12/100, 150)); ansBudget > 0 {
+			buf.appendSection(c.answeredRequestsSection(key, project, title, question, ansBudget))
 		}
 	}
 
@@ -200,19 +193,10 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		defer func() { _ = ix.Close() }()
 	}
 	if key != "" {
-		if prepBudget := min(budget*25/100, remaining()-1); prepBudget > 0 {
-			if prep, from := c.prepSection(ix, key, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
-				if appendWithinBudget(&sb, budget, "\n"+prep) {
-					prepShown = prepTermsShown(key, from, prep, compact)
-				} else if avail := remaining() - 1; avail > 2 {
-					if clipped := clipTokens(prep, avail-2); clipped != "" {
-						if !strings.HasSuffix(clipped, "\n") {
-							clipped += "\n"
-						}
-						if appendWithinBudget(&sb, budget, "\n"+clipped) {
-							prepShown = prepTermsShown(key, from, clipped, compact)
-						}
-					}
+		if prepBudget := buf.sectionBudget(budget * 25 / 100); prepBudget > 0 {
+			if prep, shown := c.prepSection(ix, key, project, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
+				if buf.appendSection(prep) {
+					prepShown = shown
 				}
 			}
 		}
@@ -220,14 +204,14 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	if ix == nil {
 		if compact {
 			noteShownSections()
-			return sb.String(), nil, nil
+			return buf.sb.String(), nil, nil
 		}
-		if sb.Len() == 0 {
+		if buf.sb.Len() == 0 {
 			return "", nil, err
 		}
-		appendWithinBudget(&sb, budget, "\nCode: not available here ("+err.Error()+")\n")
+		buf.appendSection("Code: not available here (" + err.Error() + ")\n")
 		noteShownSections()
-		return sb.String(), nil, nil
+		return buf.sb.String(), nil, nil
 	}
 	cb, err := ix.Brief(context.Background(), body, codeindex.BriefOptions{Title: title, Extra: extra, Key: key, Compact: compact})
 	if err != nil {
@@ -245,10 +229,10 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 	var nitpicks []openNitpick
 	tailReserve := 0
-	if key != "" && project != "" && len(cb.Files) > 0 && remaining() >= briefTailMinRemaining {
+	if key != "" && project != "" && len(cb.Files) > 0 && buf.remaining() >= briefTailMinRemaining {
 		nitpicks = c.fetchOpenNitpicks(project, cb)
 		if len(nitpicks) > 0 {
-			if reserveCap := min(nitpickCap, remaining()-1-briefMinCodeReserve); reserveCap > 0 {
+			if reserveCap := min(nitpickCap, buf.remaining()-1-briefMinCodeReserve); reserveCap > 0 {
 				if preview := formatNitpickSection(nitpicks, reserveCap); preview != "" {
 					tailReserve = codeindex.Tokens(preview) + 1
 				}
@@ -256,24 +240,57 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		}
 	}
 	var code string
-	if codeBudget := remaining() - 1 - tailReserve; codeBudget > 0 {
+	if codeBudget := buf.remaining() - 1 - tailReserve; codeBudget > 0 {
 		code = ix.RenderBrief(cb, codeBudget)
 	}
-	codeWritten := code != "" && appendWithinBudget(&sb, budget, "\n"+code)
+	codeWritten := buf.appendSection(code)
 	if !codeWritten && !compact {
 		if len(cb.Files) == 0 {
-			appendWithinBudget(&sb, budget, "\nCode: nothing in the index matches this text (wp code find WORDS searches it).\n")
+			buf.appendSection("Code: nothing in the index matches this text (wp code find WORDS searches it).\n")
 		} else {
-			appendWithinBudget(&sb, budget, "\nCode: omitted (budget; run wp brief --budget N or wp code find)\n")
+			buf.appendSection("Code: omitted (budget; run wp brief --budget N or wp code find)\n")
 		}
 	}
 	if len(nitpicks) > 0 {
-		appendTailSection(&sb, budget, nitpickCap, func(avail int) string {
+		appendTailSection(&buf.sb, budget, nitpickCap, func(avail int) string {
 			return formatNitpickSection(nitpicks, avail)
 		})
 	}
 	noteShownSections()
-	return sb.String(), cb, nil
+	return buf.sb.String(), cb, nil
+}
+
+// briefBuf accumulates brief sections while enforcing a hard token budget.
+type briefBuf struct {
+	sb     strings.Builder
+	budget int
+}
+
+func (b *briefBuf) remaining() int {
+	if rem := b.budget - codeindex.Tokens(b.sb.String()); rem > 0 {
+		return rem
+	}
+	return 0
+}
+
+// sectionBudget returns the token budget available for a section capped at
+// capTokens, reserving 1 token for the leading newline separator.
+func (b *briefBuf) sectionBudget(capTokens int) int {
+	avail := b.remaining() - 1
+	if capTokens > 0 && capTokens < avail {
+		avail = capTokens
+	}
+	if avail < 0 {
+		return 0
+	}
+	return avail
+}
+
+func (b *briefBuf) appendSection(s string) bool {
+	if s == "" {
+		return false
+	}
+	return appendWithinBudget(&b.sb, b.budget, "\n"+s)
 }
 
 func appendWithinBudget(b *strings.Builder, budget int, s string) bool {
@@ -530,8 +547,21 @@ func (c *cli) compactBrief(key string) {
 }
 
 func (c *cli) taskSection(iss issueForBrief, comments []commentForBrief, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Task %s [%s] %s\n", iss.Key, iss.Status.Name, iss.Title)
+	header := fmt.Sprintf("Task %s [%s] %s\n", iss.Key, iss.Status.Name, iss.Title)
+	if !appendWithinBudget(&b, budget, header) {
+		if budget <= 2 {
+			return ""
+		}
+		clipped := clipTokens(strings.TrimSuffix(header, "\n"), budget-1) + "\n"
+		if !appendWithinBudget(&b, budget, clipped) {
+			return ""
+		}
+		return b.String()
+	}
 	used := codeindex.Tokens(b.String())
 	avail := budget - used
 	if d := strings.TrimSpace(iss.Description); d != "" && avail > 10 {
