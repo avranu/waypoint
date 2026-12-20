@@ -166,6 +166,24 @@ func nullUserID(id int64) any {
 	return id
 }
 
+func positiveIDPtr(p *int64) *int64 {
+	if p == nil || *p <= 0 {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// actorAgent returns actor's provenance agent label clipped to MaxAgent so it
+// never violates SQLite's CHECK(length(...) <= 120) and remains consistent
+// between stored columns and isFilingActor / sighterKey comparisons.
+func actorAgent(actor *kernel.Actor) string {
+	if actor == nil {
+		return ""
+	}
+	return kernel.ClipRunes(actor.CreditAgent(), MaxAgent)
+}
+
 func decodeStringSlice(raw string) []string {
 	if raw == "" || raw == "[]" {
 		return nil
@@ -247,7 +265,7 @@ func isFilingActor(actor *kernel.Actor, rep *Report) bool {
 	if actor.ActsAsPerson() {
 		return true
 	}
-	if rep.ReporterAgent != actor.CreditAgent() {
+	if rep.ReporterAgent != actorAgent(actor) {
 		return false
 	}
 	if rep.SourceSessionID != nil {
@@ -297,7 +315,7 @@ func auditActorLabel(actor *kernel.Actor) string {
 	case actor.Automation != nil:
 		return cmp.Or(actor.Automation.Name, "automation")
 	case actor.User.ID == 0:
-		return cmp.Or(actor.CreditAgent(), "system")
+		return cmp.Or(actorAgent(actor), "system")
 	default:
 		return ""
 	}
@@ -307,7 +325,7 @@ func formatAuditDetail(action string, actor *kernel.Actor, model, effort, reason
 	var parts []string
 	parts = append(parts, action)
 	if actor != nil {
-		if ag := actor.CreditAgent(); ag != "" {
+		if ag := actorAgent(actor); ag != "" {
 			parts = append(parts, "agent="+ag)
 		} else if isSystemActor(actor) {
 			parts = append(parts, "actor=system")
@@ -741,7 +759,11 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 	if err != nil {
 		return nil, err
 	}
-	reporterAgent := actor.CreditAgent()
+	in.SourceIssueID = positiveIDPtr(in.SourceIssueID)
+	in.SourcePRID = positiveIDPtr(in.SourcePRID)
+	in.SourceRequestID = positiveIDPtr(in.SourceRequestID)
+	in.OriginIssueID = positiveIDPtr(in.OriginIssueID)
+	reporterAgent := actorAgent(actor)
 
 	// Server-derived fingerprint only; only internal system actors may supply
 	// an explicit "sys:" dedupe key (WP-ADR172 §6).
@@ -1035,6 +1057,8 @@ func (st *Store) AddSighting(ctx context.Context, actor *kernel.Actor, projectID
 	in.Branch = branch
 	in.Environment = env
 	in.EvidenceExcerpt = excerpt
+	in.SourceIssueID = positiveIDPtr(in.SourceIssueID)
+	in.SourcePRID = positiveIDPtr(in.SourcePRID)
 
 	var out *SightingResult
 	nowMS := st.k.NowMS()
@@ -1095,7 +1119,7 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 		}
 	}
 
-	reporterAgent := actor.CreditAgent()
+	reporterAgent := actorAgent(actor)
 	reporterModel := in.ReporterModel
 	reporterEffort := in.ReporterEffort
 	sightingVerdict := SafetyPending
@@ -1301,23 +1325,23 @@ func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int6
 	if err != nil {
 		return nil, err
 	}
-	decidedAgent := actor.CreditAgent()
+	decidedAgent := actorAgent(actor)
 
 	// Only persist link columns that belong to targetState.
 	var resIssueID, fixedPRID *int64
 	var storeFixedSHA string
 	switch targetState {
 	case StateConfirmed:
-		if in.ResolutionIssueID == nil || *in.ResolutionIssueID <= 0 {
+		resIssueID = positiveIDPtr(in.ResolutionIssueID)
+		if resIssueID == nil {
 			return nil, kernel.Invalid("confirmed settlement requires resolution_issue_id")
 		}
-		resIssueID = in.ResolutionIssueID
 	case StateFixed:
-		if fixedSHA == "" && (in.FixedPRID == nil || *in.FixedPRID <= 0) {
+		fixedPRID = positiveIDPtr(in.FixedPRID)
+		if fixedSHA == "" && fixedPRID == nil {
 			return nil, kernel.Invalid("fixed settlement requires fixed_commit_sha or fixed_pr_id")
 		}
 		storeFixedSHA = fixedSHA
-		fixedPRID = in.FixedPRID
 	case StateDuplicate:
 		if (in.DuplicateOfID == nil || *in.DuplicateOfID <= 0) && strings.TrimSpace(in.DuplicateOfRef) == "" {
 			return nil, kernel.Invalid("duplicate settlement requires duplicate_of_id or duplicate_of_ref")
@@ -1477,11 +1501,14 @@ func (st *Store) checkDuplicateCycleTx(ctx context.Context, t *kernel.Tx, source
 		}
 		var next sql.NullInt64
 		err := t.QueryRowContext(ctx, `SELECT duplicate_of_id FROM bug_reports WHERE id = ?`, cur).Scan(&next)
-		if errors.Is(err, sql.ErrNoRows) || !next.Valid {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if !next.Valid {
+			return nil
 		}
 		cur = next.Int64
 	}
@@ -1536,7 +1563,7 @@ func (st *Store) Withdraw(ctx context.Context, actor *kernel.Actor, projectID in
 	if err != nil {
 		return nil, err
 	}
-	decidedAgent := actor.CreditAgent()
+	decidedAgent := actorAgent(actor)
 	var updated *Report
 	nowMS := st.k.NowMS()
 	err = st.k.Write(ctx, actor, func(t *kernel.Tx) error {

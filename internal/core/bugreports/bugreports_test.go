@@ -1367,12 +1367,16 @@ func TestAudit5277ConcurrentCollapseSQLConstraintsAndPriorTerminalStates(t *test
 
 	// 5277.21: concurrent CreateBugReport calls with same fingerprint collapse atomically into 1 row.
 	const workers = 8
-	var wg sync.WaitGroup
-	errs := make(chan error, workers)
-	ids := make(chan int64, workers)
+	actors := make([]*kernel.Actor, workers)
 	for i := range workers {
 		u := h.env.User(fmt.Sprintf("conc_%d", i), false)
 		h.setRole(pid, u.ID(), kernel.RoleEditor)
+		actors[i] = u
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	ids := make(chan int64, workers)
+	for _, u := range actors {
 		wg.Add(1)
 		go func(a *kernel.Actor) {
 			defer wg.Done()
@@ -1830,5 +1834,141 @@ func TestScreenNeitherReleasesNorOverridesARelease(t *testing.T) {
 	}
 	if err := h.st.SetSightingSafety(h.env.Ctx, sys, s.Sighting.ID, SafetyClear, nil, s.Sighting.SafetyHash); err != nil {
 		t.Errorf("a screen clearing a sighting: %v", err)
+	}
+}
+
+// Audit 5297.1: checkDuplicateCycleTx must propagate DB/Scan errors instead of
+// treating !next.Valid as "no cycle" and letting Settle succeed.
+func TestDuplicateCycleCheckPropagatesDBErrors(t *testing.T) {
+	h := newHarness(t)
+	pid := h.addProject(t, "WP")
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
+
+	r1, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "symptom one", Paths: []Path{{Path: "a.go"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "symptom two", Paths: []Path{{Path: "b.go"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "symptom three", Paths: []Path{{Path: "c.go"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// r2 -> r3 via normal settlement.
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", r2.Report.Code, SettleInput{
+		State:         StateDuplicate,
+		DuplicateOfID: &r3.Report.ID,
+	}); err != nil {
+		t.Fatalf("settle r2 -> r3: %v", err)
+	}
+	// Inject an unscannable duplicate_of_id on r3 (the second hop of r1 -> r2 -> r3)
+	// so getByNumber(r1) and getByIDTx(r2) succeed, and checkDuplicateCycleTx hits
+	// a real Scan error while walking r3.
+	if _, err := h.env.K.DB.W.ExecContext(h.env.Ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = h.env.K.DB.W.ExecContext(h.env.Ctx, `PRAGMA foreign_keys = ON`)
+	})
+	if _, err := h.env.K.DB.W.ExecContext(h.env.Ctx, `UPDATE bug_reports SET duplicate_of_id = 'corrupt' WHERE id = ?`, r3.Report.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.env.K.DB.W.ExecContext(h.env.Ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", r1.Report.Code, SettleInput{
+		State:         StateDuplicate,
+		DuplicateOfID: &r2.Report.ID,
+	}); err == nil {
+		t.Fatalf("SettleBugReport succeeded despite Scan error in duplicate cycle check; want error")
+	}
+	got, err := h.svc.GetBugReport(h.env.Ctx, robin, "WP", r1.Report.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != StateOpen {
+		t.Fatalf("r1 state = %q after failed cycle check, want open", got.State)
+	}
+}
+
+// Audit 5297.2: long actor.CreditAgent() values (> 120 chars) must be clipped
+// consistently to MaxAgent so SQLite CHECK(length(...) <= 120) never fails on
+// Create, Sighting, Settle, or Withdraw, and filing-actor checks still match.
+func TestLongAgentNameClippedConsistently(t *testing.T) {
+	h := newHarness(t)
+	pid := h.addProject(t, "WP")
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
+
+	longName := strings.Repeat("a", 130)
+	sess := h.addSession(t, robin.ID(), "anthropic/claude-sonnet-5-5")
+	longAgent := agentActor(robin, longName, sess)
+
+	// Create succeeds without hitting CHECK(length(reporter_agent) <= 120).
+	created, err := h.svc.CreateBugReport(h.env.Ctx, longAgent, CreateInput{
+		ProjectKey: "WP",
+		Symptom:    "long agent create",
+		Paths:      []Path{{Path: "long_agent.go"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateBugReport with 130-char agent: %v", err)
+	}
+	if gotLen := len([]rune(created.Report.ReporterAgent)); gotLen != MaxAgent {
+		t.Fatalf("ReporterAgent rune len = %d, want %d", gotLen, MaxAgent)
+	}
+
+	// Filing-actor check still recognizes the same long-named agent on pending Get and Withdraw.
+	if _, err := h.svc.GetBugReport(h.env.Ctx, longAgent, "WP", created.Report.Code); err != nil {
+		t.Fatalf("GetBugReport own pending report with long agent: %v", err)
+	}
+
+	// Corroborating sighting succeeds without hitting bug_report_sightings CHECK.
+	h.env.Advance(SightingCooldown + time.Minute)
+	sRes, err := h.svc.AddBugReportSighting(h.env.Ctx, longAgent, "WP", created.Report.Code, SightingInput{
+		EvidenceExcerpt: "long agent sighting",
+	})
+	if err != nil || sRes.Sighting == nil {
+		t.Fatalf("AddBugReportSighting with long agent: %+v err=%v", sRes, err)
+	}
+	if gotLen := len([]rune(sRes.Sighting.ReporterAgent)); gotLen != MaxAgent {
+		t.Fatalf("Sighting.ReporterAgent rune len = %d, want %d", gotLen, MaxAgent)
+	}
+
+	// Withdraw succeeds without hitting CHECK(length(decided_agent) <= 120).
+	withdrawn, err := h.svc.WithdrawBugReport(h.env.Ctx, longAgent, "WP", created.Report.Code, "withdrawing")
+	if err != nil || withdrawn.State != StateWithdrawn {
+		t.Fatalf("WithdrawBugReport with long agent: %+v err=%v", withdrawn, err)
+	}
+	if gotLen := len([]rune(withdrawn.DecidedAgent)); gotLen != MaxAgent {
+		t.Fatalf("DecidedAgent rune len on withdraw = %d, want %d", gotLen, MaxAgent)
+	}
+
+	// Settle succeeds without hitting CHECK(length(decided_agent) <= 120).
+	r2, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{
+		ProjectKey: "WP",
+		Symptom:    "person report settled by long agent",
+		Paths:      []Path{{Path: "long_settle.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := int64(0)
+	settled, err := h.svc.SettleBugReport(h.env.Ctx, longAgent, "WP", r2.Report.Code, SettleInput{
+		State:          StateFixed,
+		FixedCommitSHA: "abcdef1",
+		FixedPRID:      &zero, // non-positive optional FK must not fail foreign_keys
+	})
+	if err != nil || settled.State != StateFixed {
+		t.Fatalf("SettleBugReport with long agent: %+v err=%v", settled, err)
+	}
+	if gotLen := len([]rune(settled.DecidedAgent)); gotLen != MaxAgent {
+		t.Fatalf("DecidedAgent rune len on settle = %d, want %d", gotLen, MaxAgent)
+	}
+	if settled.FixedPRID != nil {
+		t.Fatalf("FixedPRID = %v, want nil for non-positive input", settled.FixedPRID)
 	}
 }

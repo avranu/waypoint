@@ -36,6 +36,7 @@ const (
 	MaxBranch             = 200
 	MaxReleaseVersion     = 100
 	MaxRepo               = 200
+	MaxAgent              = 120
 	MaxModel              = 120
 	MaxEffort             = 20
 	MaxSystemDedupeKey    = 200
