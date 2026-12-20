@@ -2101,16 +2101,16 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 				if in.ApplyPath == "pr" && len(r.files) > 0 && r.files[0].Outside {
 					return invalid("%s changes files outside any git repository, so there is no pull request to open; approve it with --apply runner", r.Code)
 				}
-				if in.ApplyPath == "runner" {
-					dir, outside := changeTargetDir(r)
-					var machine string
+				// A job worktree is gone when its job ends, so the runner can
+				// never apply there. Refuse that choice only while a pull
+				// request can be opened instead: with nowhere else to send the
+				// person, the approval is recorded and applying fails with the
+				// reason, which the agent is told (audit 5211.1).
+				if in.ApplyPath == "runner" && s.canOpenPR(ctx, t, actor, r) {
+					var machine, dir string
 					if r.sessionID.Valid {
-						var cwd string
-						if err := t.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&machine, &cwd); err != nil && !errors.Is(err, sql.ErrNoRows) {
+						if err := t.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&machine, &dir); err != nil && !errors.Is(err, sql.ErrNoRows) {
 							return err
-						}
-						if !outside && dir == "" {
-							dir = cwd
 						}
 					}
 					var rn *Runner
@@ -2118,9 +2118,6 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 						rn = s.runnerOnMachine(ctx, actor.ID(), machine)
 					}
 					if clean, isWT := isJobWorktree(dir, rn); isWT {
-						if outside {
-							return invalid("%s targets temporary runner job worktree %s, which is removed when the job ends and can't be applied on a runner", r.Code, clean)
-						}
 						return invalid("%s was filed from temporary runner job worktree %s, which is removed when the job ends; open a pull request instead (--apply pr)", r.Code, clean)
 					}
 				}

@@ -538,6 +538,32 @@ async function run(width, scheme) {
     ok(await page.getByText(/doesn’t allow \/srv\/acme\/router/i).isVisible(), `${tag} disallowed dir explains why Apply on runner1 is disabled`);
     await shot("disallowed-dir-change");
     await overflow("disallowed-dir-change");
+
+    // Audit 5211.1: with no project there is no pull request either, so
+    // neither way is usable. Approving still works: it is recorded, applying
+    // fails with the reason, and it can be tried again.
+    await call("POST", "/sessions/hook", {
+      events: [{ event: "SessionStart", session_id: `nop-${width}-${scheme}`, machine: "runner1", cwd: "/srv/acme/router", repo: "nobody/unattached", branch: "main" }],
+    }, runner1Agent);
+    const noWay = await call("POST", "/requests", {
+      kind: "change",
+      title: "Tune the router timeouts",
+      files: [{ path: "router.conf", content: "timeout 30\n" }],
+    }, { ...runner1Agent, "X-Waypoint-Session": `nop-${width}-${scheme}` }).then((r) => r.json());
+    await page.goto(base + `/requests/${noWay.ref}`);
+    await page.getByRole("heading", { name: "Tune the router timeouts" }).waitFor();
+    ok(await page.getByRole("radio", { name: /^Apply on runner1/ }).isDisabled(), `${tag} no way to apply: Apply on runner1 is disabled`);
+    ok(await page.getByRole("radio", { name: /^Open a pull request/ }).isDisabled(), `${tag} no way to apply: Open a pull request is disabled`);
+    ok(await page.getByText(/You can still approve/).isVisible(), `${tag} no way to apply: says approving still works`);
+    const approve = page.getByRole("button", { name: "Approve and apply", exact: true });
+    ok(await approve.isEnabled(), `${tag} no way to apply: Approve and apply is enabled`);
+    await shot("no-way-change");
+    await overflow("no-way-change");
+    await approve.click();
+    await page.getByText("Applying failed").waitFor();
+    ok(await page.getByText(/runner1 allows \/projects/).first().isVisible(), `${tag} no way to apply: the failure says what runner1 allows`);
+    ok(await page.getByRole("button", { name: "Try again", exact: true }).isEnabled(), `${tag} no way to apply: it can be tried again`);
+    await overflow("no-way-failed");
   } finally {
     await api("DELETE", `/runners/${rn.id}`);
   }

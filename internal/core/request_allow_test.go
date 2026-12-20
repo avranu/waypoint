@@ -10,7 +10,8 @@ import (
 
 // WP-904: a change request filed from a runner job's temporary worktree
 // reports job_worktree=true, refuses explicit runner apply before mutating
-// state, and automatically opens a pull request instead of failing on --allow.
+// state while a pull request can be opened instead, and automatically opens
+// that pull request instead of failing on --allow.
 func TestChangeFromRunnerJobWorktreeDefaultsToPRAndRefusesRunner(t *testing.T) {
 	r := newReqEnv(t)
 	rn := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
@@ -92,24 +93,70 @@ func TestChangeFromRunnerJobWorktreeDefaultsToPRAndRefusesRunner(t *testing.T) {
 		t.Fatalf("job worktree under allowed parent should still be refused: %+v", gotParent.Runner)
 	}
 
-	// Outside-file change targeting a job worktree is refused explicitly and on auto apply.
-	outWT, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{
-		Kind:  RequestChange,
-		Title: "Edit file in job worktree",
-		Files: []RequestFileInput{{Path: "/home/claude/.cache/waypoint/runner/work/job22121-4112851049/notes.txt", Outside: true, Content: "x\n"}},
+	// An outside-file change targeting a job worktree has no pull request to
+	// fall back on, so approving it is recorded and applying fails with the
+	// reason, on the runner the person picked and on auto apply alike.
+	for _, choice := range []string{"runner", ""} {
+		outWT, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{
+			Kind:  RequestChange,
+			Title: "Edit file in job worktree " + choice,
+			Files: []RequestFileInput{{Path: "/home/claude/.cache/waypoint/runner/work/job22121-4112851049/notes.txt", Outside: true, Content: "x\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.s.DecideRequest(r.ctx, r.ana, outWT.Ref, RequestDecision{Decision: "approve", ApplyPath: choice})
+		if err != nil {
+			t.Fatalf("outside job worktree apply %q: %v", choice, err)
+		}
+		if got.State != RequestFailed || got.Decision != "approve" || !strings.Contains(got.Error, "targets temporary runner job worktree") {
+			t.Fatalf("outside job worktree apply %q: state=%s decision=%q err=%q", choice, got.State, got.Decision, got.Error)
+		}
+	}
+}
+
+// Audit 5211.1: a change that can be applied neither on the runner nor as a
+// pull request (no project) can still be approved. The decision is recorded,
+// applying fails with the reason, and it can be tried again.
+func TestChangeWithNoWayToApplyCanStillBeApproved(t *testing.T) {
+	r := newReqEnv(t)
+	r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
+		reg.AllowedDirs = []string{"/projects"}
+		reg.WorkDir = "/home/claude/.cache/waypoint/runner/work"
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.s.DecideRequest(r.ctx, r.ana, outWT.Ref, RequestDecision{Decision: "approve", ApplyPath: "runner"}); !IsInvalid(err) || !strings.Contains(err.Error(), "targets temporary runner job worktree") {
-		t.Fatalf("outside job worktree explicit runner apply: %v", err)
-	}
-	autoOutWT, err := r.s.DecideRequest(r.ctx, r.ana, outWT.Ref, RequestDecision{Decision: "approve"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if autoOutWT.State != RequestFailed || !strings.Contains(autoOutWT.Error, "targets temporary runner job worktree") {
-		t.Fatalf("outside job worktree auto apply: state=%s err=%q", autoOutWT.State, autoOutWT.Error)
+	file := []RequestFileInput{{Path: "notes.md", Content: "x\n"}}
+	for _, c := range []struct{ name, cwd, want string }{
+		{"job worktree", "/home/claude/.cache/waypoint/runner/work/job22121-4112851049", "temporary runner job worktree"},
+		{"dir not allowed", "/srv/acme/router", "runner1 allows /projects"},
+	} {
+		// A session in a repository no project has attached: no pull request.
+		ag := r.jobAgent("runner1", c.cwd, "nobody/unattached")
+		for _, choice := range []string{"runner", "pr", ""} {
+			q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{Kind: RequestChange, Title: c.name + " " + choice, Files: file})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if q.Project != nil {
+				t.Fatalf("%s: the change has a project: %+v", c.name, q.Project)
+			}
+			got, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "approve", ApplyPath: choice})
+			if err != nil {
+				t.Fatalf("%s, apply %q: approving was refused: %v", c.name, choice, err)
+			}
+			if got.State != RequestFailed || got.Decision != "approve" || got.Error == "" {
+				t.Fatalf("%s, apply %q: state=%s decision=%q err=%q", c.name, choice, got.State, got.Decision, got.Error)
+			}
+			if choice == "runner" && !strings.Contains(got.Error, c.want) {
+				t.Fatalf("%s, apply runner: error %q doesn't say %q", c.name, got.Error, c.want)
+			}
+			if strings.Contains(got.Error, "open a PR instead") && !strings.Contains(got.Error, "you need edit access") {
+				t.Fatalf("%s, apply %q: error %q points at a pull request that can't be opened", c.name, choice, got.Error)
+			}
+			// And it can be tried again.
+			if again, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "approve", ApplyPath: choice}); err != nil || again.State != RequestFailed {
+				t.Fatalf("%s, apply %q: trying again: %v", c.name, choice, err)
+			}
+		}
 	}
 }
 

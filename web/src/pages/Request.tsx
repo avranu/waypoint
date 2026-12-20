@@ -1112,11 +1112,20 @@ function Actions({ r }: { r: WRequest }) {
   const picked = pickedRule(rule, ownRule)
   const n = note.trim() || undefined
   const pending = (d: string) => decide.isPending && decide.variables?.decision === d
-  const applyDisabled = (path === 'runner' && !runnerOK) || (path === 'pr' && !prOK)
+  // With neither way usable the button still works, as it always has: the
+  // approval is recorded, applying fails with the reason, the agent is told,
+  // and the person can try again once a way opens up (audit 5211.1).
+  const noWay = !runnerOK && !prOK
   if (r.kind === 'question') return null
   return (
     <div className="mt-6 space-y-3">
       {r.kind === 'change' && <ApplyPath r={r} value={path} onChange={setPath} />}
+      {r.kind === 'change' && r.state === 'open' && noWay && (
+        <p className="text-[13px] text-muted">
+          Neither way is available right now. You can still approve: your decision is recorded and
+          the agent is told, but applying will fail until one of them is.
+        </p>
+      )}
       {r.kind === 'permission' && r.state === 'open' && r.tool && (
         <RuleChoice
           rules={r.rules ?? []}
@@ -1136,7 +1145,6 @@ function Actions({ r }: { r: WRequest }) {
             <Button
               variant="primary"
               loading={pending('approve')}
-              disabled={applyDisabled}
               icon={<Check className="size-4" />}
               onClick={() => decide.mutate({ decision: 'approve', apply_path: path, note: n })}
             >
