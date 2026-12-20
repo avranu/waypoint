@@ -77,10 +77,9 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 	var p strings.Builder
 
 	if mode == ModeExecutePlan && ctx.PriorDecision != nil {
-		fmt.Fprintf(&p, "Execute the architectural reconciliation plan for overlapping PRs #%d and #%d in %s.\n",
-			ctx.PRA.Number, ctx.PRB.Number, cleanInline(ctx.Repo))
-		writeFenced(&p, "Target Branches", fmt.Sprintf("base: %s\nchecked_out (PR #%d): %s\nother (PR #%d): %s",
-			cleanInline(ctx.BaseRef), ctx.CheckedOutPR, cleanInline(ctx.CheckedOutBranch), ctx.OtherPR, cleanInline(ctx.OtherBranch)), untrustedFn)
+		fmt.Fprintf(&p, "Execute the architectural reconciliation plan for overlapping PRs #%d and #%d (repository and branches in Target Branches below).\n",
+			ctx.PRA.Number, ctx.PRB.Number)
+		writeTargetBranches(&p, ctx, untrustedFn)
 		p.WriteString("\n## Approved Reconciliation Plan to Execute\n")
 		fmt.Fprintf(&p, "- Action: %s\n", ctx.PriorDecision.Action)
 		if ctx.PriorDecision.ParentPRNumber > 0 && ctx.PriorDecision.ChildPRNumber > 0 {
@@ -98,10 +97,9 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("4. Commit your reconciled changes cleanly (Waypoint pushes your commits on exit).\n")
 		fmt.Fprintf(&p, "5. Return the structured JSON decision confirming `implemented_on_branch` set to PR #%d's checked-out branch name and `conflicts_resolved` = true.\n\n", ctx.CheckedOutPR)
 	} else {
-		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d in %s (both currently targeting the same base branch unstacked).\n",
-			ctx.PRA.Number, ctx.PRB.Number, cleanInline(ctx.Repo))
-		writeFenced(&p, "Target Branches", fmt.Sprintf("base: %s\nchecked_out (PR #%d): %s\nother (PR #%d): %s",
-			cleanInline(ctx.BaseRef), ctx.CheckedOutPR, cleanInline(ctx.CheckedOutBranch), ctx.OtherPR, cleanInline(ctx.OtherBranch)), untrustedFn)
+		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d (both currently targeting the same base branch unstacked; repository and branches in Target Branches below).\n",
+			ctx.PRA.Number, ctx.PRB.Number)
+		writeTargetBranches(&p, ctx, untrustedFn)
 		fmt.Fprintf(&p, "\nYou are in READ-ONLY assessment mode on PR #%d's checked-out branch; the other PR is #%d.\n",
 			ctx.CheckedOutPR, ctx.OtherPR)
 		p.WriteString("Do NOT edit files, merge, commit, or push during this assessment stage; Waypoint will automatically retarget bases and execute the chosen branch integration in Stage 2.\n\n")
@@ -173,28 +171,33 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 	} else {
 		p.WriteString("Project goals are the authoritative statement of what the project aims to achieve. Prefer the combined architecture that best advances these goals:\n")
 		for _, g := range ctx.Goals {
-			label := fmt.Sprintf("Goal %s: %s", g.Code, cleanInline(g.Title))
+			// The label holds only what Waypoint generated (code, id, issue
+			// keys). Titles are people's words, so they go inside the fence.
+			label := "Goal " + g.Code
 			if g.Code == "" {
-				label = fmt.Sprintf("Goal #%d: %s", g.ID, cleanInline(g.Title))
+				label = fmt.Sprintf("Goal #%d", g.ID)
 			}
 			if len(g.LinkedIssues) > 0 {
 				label += " (directly linked to: " + strings.Join(g.LinkedIssues, ", ") + ")"
 			}
-			if len(g.ParentChain) > 0 {
-				label += " [parent goals: " + strings.Join(g.ParentChain, " -> ") + "]"
+			var parents []string
+			for _, t := range g.ParentChain {
+				if t = cleanInline(t); t != "" {
+					parents = append(parents, t)
+				}
 			}
-			body := capText(strings.TrimSpace(g.Body), maxGoalBodyChars)
-			if body == "" {
-				body = g.Title
-			}
-			writeFenced(&p, label, body, untrustedFn)
+			writeFenced(&p, label, titledBody(g.Title, strings.Join(parents, " -> "), capText(strings.TrimSpace(g.Body), maxGoalBodyChars)), untrustedFn)
 		}
 		p.WriteString("\n")
 	}
 	if len(ctx.Decisions) > 0 {
 		p.WriteString("### Relevant Approved Architectural Decisions\n")
 		for _, d := range ctx.Decisions {
-			writeFenced(&p, fmt.Sprintf("Decision %s: %s", d.Code, cleanInline(d.Title)), capText(strings.TrimSpace(d.Body), maxDecisionChars), untrustedFn)
+			label := "Decision " + d.Code
+			if d.Code == "" {
+				label = fmt.Sprintf("Decision #%d", d.ID)
+			}
+			writeFenced(&p, label, titledBody(d.Title, "", capText(strings.TrimSpace(d.Body), maxDecisionChars)), untrustedFn)
 		}
 		p.WriteString("\n")
 	}
@@ -208,7 +211,7 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 
 func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, untrustedFn func(string) string) {
 	fmt.Fprintf(p, "## %s: #%d (state: %s", heading, pr.Number, pr.State)
-	if pr.HeadSHA != "" {
+	if isHex(pr.HeadSHA) {
 		fmt.Fprintf(p, ", head: %s", pr.HeadSHA[:min(len(pr.HeadSHA), 12)])
 	}
 	if pr.CIState != "" {
@@ -233,11 +236,11 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 			if iss.Type != "" {
 				meta += " (" + iss.Type + ")"
 			}
-			if iss.GoalTitle != "" {
-				meta += fmt.Sprintf(" [serves goal: %s]", cleanInline(iss.GoalTitle))
-			}
 			var body strings.Builder
 			body.WriteString(strings.TrimSpace(iss.Title))
+			if goal := cleanInline(iss.GoalTitle); goal != "" {
+				body.WriteString("\nServes goal: " + goal)
+			}
 			if desc := strings.TrimSpace(iss.Description); desc != "" {
 				body.WriteString("\n\nTask description / prompt:\n")
 				body.WriteString(capText(desc, maxIssueDescChars))
@@ -254,6 +257,46 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 		}
 	}
 	p.WriteString("\n")
+}
+
+// writeTargetBranches writes the repository and branch names, all of them the
+// forge's words, inside one fence.
+func writeTargetBranches(p *strings.Builder, ctx ReconcileContext, untrustedFn func(string) string) {
+	writeFenced(p, "Target Branches", fmt.Sprintf("repository: %s\nbase: %s\nchecked_out (PR #%d): %s\nother (PR #%d): %s",
+		cleanInline(ctx.Repo), cleanInline(ctx.BaseRef), ctx.CheckedOutPR, cleanInline(ctx.CheckedOutBranch), ctx.OtherPR, cleanInline(ctx.OtherBranch)), untrustedFn)
+}
+
+// titledBody is a goal's or decision's fenced text: its title and parent
+// goals lead the body, so none of a person's words sit in the label outside
+// the fence.
+func titledBody(title, parents, body string) string {
+	var b strings.Builder
+	if title = cleanInline(title); title != "" {
+		b.WriteString("Title: " + title + "\n")
+	}
+	if parents != "" {
+		b.WriteString("Parent goals: " + parents + "\n")
+	}
+	if body != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(body)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// isHex reports whether s is a non-empty run of hex digits, as a commit SHA is.
+func isHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func writeFenced(p *strings.Builder, label, text string, untrustedFn func(string) string) {
