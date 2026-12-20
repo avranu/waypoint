@@ -1442,3 +1442,151 @@ func TestCIHistoryHealthRatesAudit5230(t *testing.T) {
 		}
 	})
 }
+
+// Audit #5244.1: CIHistory must never scan unbounded growing tables (ci_heads,
+// ci_checks, queue_stacks, ci_coverage). Auxiliary lookups must be scoped to
+// the window's ci_runs SHAs via indexes while still matching long-lived PR
+// heads/stacks whose seen_at/created_at predates the lookback window.
+func TestCIHistoryHealthRatesAudit5244(t *testing.T) {
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	e := newEnv(t)
+	e.setClock(now)
+	p := e.project(e.admin, "Alpha", "kanban")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("f"), BaseURL: ptr("http://forge.test"), Token: ptr("t")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+	exec(`INSERT INTO server_settings(key, value) VALUES (?, 'main')`, ciDefaultBranchKey+strconv.FormatInt(f.ID, 10)+"|acme/app")
+
+	// Seed a PR for queue_stacks FK and 200 historical rows in ci_heads,
+	// ci_checks, queue_stacks, and ci_coverage far outside the 7-day window.
+	oldAt := now.Add(-120 * 24 * time.Hour).UnixMilli()
+	res, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, state, opened_at, created_at, updated_at)
+		VALUES (?, 'acme/app', 1, 'u1', 'Old PR', 'main', 'open', ?, ?, ?)`, f.ID, oldAt, oldAt, oldAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prID, _ := res.LastInsertId()
+
+	for i := 0; i < 200; i++ {
+		sha := "oldsha-" + strconv.Itoa(i)
+		r, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, checked_at, manual_reruns)
+			VALUES (?, 'acme/app', ?, 'passed', ?, ?, 2)`, f.ID, sha, oldAt, oldAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hid, _ := r.LastInsertId()
+		exec(`INSERT INTO ci_checks(head_id, name, state, description, updated_at)
+			VALUES (?, 'ci / backend', 'failed', ?, ?)`, hid, failedThenStopped, oldAt)
+		exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, reran, created_at, ended_at)
+			VALUES (?, 'acme/app', 'main', ?, 'base0', '[]', 0, ?, ?, ?, 1, ?, ?)`,
+			f.ID, prID, "wp-queue/main/old-"+strconv.Itoa(i), sha, stackFailed, oldAt, oldAt)
+		if i < 50 {
+			exec(`INSERT INTO ci_coverage(forge_id, repo, sha, ref, event, on_default, shards, complete, stmts, covered, updated_at)
+				VALUES (?, 'acme/app', ?, 'main', 'push', 1, 1, 1, 10, 8, ?)`, f.ID, sha, oldAt+int64(i))
+		}
+	}
+	exec(`ANALYZE`)
+
+	plan := func(t *testing.T, query string, args ...any) string {
+		t.Helper()
+		rows, err := e.s.db.R.QueryContext(e.ctx, "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("explain %q: %v", query, err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, detail)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	t.Run("query plans use indexes and never full-scan auxiliary tables", func(t *testing.T) {
+		checks := []struct {
+			name      string
+			query     string
+			args      []any
+			wantIndex string
+			forbid    string
+		}{
+			{
+				name:      "ci_heads by window SHAs",
+				query:     ciHistoryHeadsBySHASQL(2),
+				args:      []any{"win-sha-1", "win-sha-2"},
+				wantIndex: "ci_heads_sha",
+				forbid:    "SCAN ci_heads",
+			},
+			{
+				name:      "ci_checks by cancelled head_ids",
+				query:     ciHistorySelfStoppedChecksSQL(2),
+				args:      []any{int64(1), int64(2), failedThenStopped},
+				wantIndex: "SEARCH ci_checks USING",
+				forbid:    "SCAN ci_checks",
+			},
+			{
+				name:      "queue_stacks by window SHAs",
+				query:     ciHistoryStacksBySHASQL(2),
+				args:      []any{"win-sha-1", "win-sha-2", stackFailed},
+				wantIndex: "queue_stacks_commit",
+				forbid:    "SCAN queue_stacks",
+			},
+			{
+				name:      "ci_coverage lazy default fallback",
+				query:     ciHistoryCoverageDefaultSQL,
+				args:      []any{f.ID, "acme/app"},
+				wantIndex: "ci_coverage_updated",
+				forbid:    "SCAN ci_coverage",
+			},
+		}
+		for _, tc := range checks {
+			p := plan(t, tc.query, tc.args...)
+			if !strings.Contains(p, tc.wantIndex) {
+				t.Errorf("%s: expected %q in plan:\n%s", tc.name, tc.wantIndex, p)
+			}
+			if strings.Contains(p, tc.forbid) {
+				t.Errorf("%s: forbidden %q in plan:\n%s", tc.name, tc.forbid, p)
+			}
+		}
+	})
+
+	t.Run("long-lived PR head, self-stopped check, and failed stack still match window runs", func(t *testing.T) {
+		runAt := now.Add(-2 * time.Hour).UnixMilli()
+		// Reuse three of the 120-day-old SHAs in current-window ci_runs:
+		// 1) oldsha-0 passed on a PR run, but its 120-day-old ci_heads row has manual_reruns=2 -> not first-attempt pass.
+		// 2) oldsha-1 cancelled on a main push with no ci_jobs, proven failed by its 120-day-old ci_checks failedThenStopped -> red main run, not unverified.
+		// 3) fresh-sha passed cleanly with no aux rows -> first-attempt pass and green main run.
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at, started_at) VALUES
+			(?, 'acme/app', 1, 'ci.yml', 'pull_request', 'feat', 'oldsha-0', 'Long-lived PR', '', 'success', ?, ?),
+			(?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'oldsha-1', 'Fail-fast main', '', 'cancelled', ?, ?),
+			(?, 'acme/app', 3, 'ci.yml', 'push', 'main', 'fresh-sha', 'Clean main', '', 'success', ?, ?)`,
+			f.ID, runAt, runAt,
+			f.ID, runAt+1000, runAt+1000,
+			f.ID, runAt+2000, runAt+2000)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 3 || h.Now.FirstAttemptPassed != 1 || h.Now.FirstAttemptUnverified != 0 {
+			t.Errorf("Now first-attempt = %d/%d (%d unverified), want 1/3 (0 unverified)",
+				h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal, h.Now.FirstAttemptUnverified)
+		}
+		if h.Now.MainRuns != 2 || h.Now.MainRunsPassed != 1 || h.Now.MainRunsUnverified != 0 {
+			t.Errorf("Now main = %d/%d (%d unverified), want 1/2 (0 unverified)",
+				h.Now.MainRunsPassed, h.Now.MainRuns, h.Now.MainRunsUnverified)
+		}
+	})
+}

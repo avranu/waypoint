@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 const (
@@ -876,27 +878,6 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	coverageDefault := map[string]string{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, ref FROM ci_coverage WHERE on_default = 1 ORDER BY updated_at DESC`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var fid int64
-		var repo, ref string
-		if err := rows.Scan(&fid, &repo, &ref); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo)
-		if _, ok := coverageDefault[rk]; !ok && ref != "" {
-			coverageDefault[rk] = strings.TrimPrefix(ref, "refs/heads/")
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
 	defaultChecked := map[string]bool{}
 	isDefault := func(rk, ref string) bool {
 		if defaultBranches[rk] == "" && !defaultChecked[rk] {
@@ -904,10 +885,12 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			if r, ok := visible[rk]; ok {
 				if d := strings.TrimPrefix(s.defaultBranchOf(ctx, r.forge, r.repo), "refs/heads/"); d != "" {
 					defaultBranches[rk] = d
+				} else {
+					var covRef string
+					if err := s.db.R.QueryRowContext(ctx, ciHistoryCoverageDefaultSQL, r.forge.ID, r.repo).Scan(&covRef); err == nil && covRef != "" {
+						defaultBranches[rk] = strings.TrimPrefix(covRef, "refs/heads/")
+					}
 				}
-			}
-			if defaultBranches[rk] == "" && coverageDefault[rk] != "" {
-				defaultBranches[rk] = coverageDefault[rk]
 			}
 		}
 		return onDefaultBranch(strings.TrimPrefix(ref, "refs/heads/"), defaultBranches[rk])
@@ -1030,92 +1013,62 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		h.Jobs = h.Jobs[:ciHistoryJobsMax]
 	}
 
-	// Every head still kept with a manual rerun, whenever it was first seen:
-	// a run of the window may be of a head followed long before it (a
-	// long-lived pull request).
-	manualReruns := map[string]int{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, sha, manual_reruns
-		FROM ci_heads WHERE manual_reruns > 0`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var fid int64
-		var repo, sha string
-		var manual int
-		if err := rows.Scan(&fid, &repo, &sha, &manual); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if _, ok := want(fid, repo); !ok || sha == "" {
-			continue
-		}
-		manualReruns[strconv.FormatInt(fid, 10)+"|"+strings.ToLower(repo)+"|"+strings.ToLower(sha)] = manual
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	// Every head still kept, whenever it was first seen: a run of the window
-	// may be of a head followed long before it (a long-lived pull request).
-	selfStoppedSHA := map[string]bool{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT h.forge_id, h.repo, h.sha
-		FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
-		WHERE c.description = ?`, failedThenStopped)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var fid int64
-		var repo, sha string
-		if err := rows.Scan(&fid, &repo, &sha); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if _, ok := want(fid, repo); !ok || sha == "" {
-			continue
-		}
-		selfStoppedSHA[strconv.FormatInt(fid, 10)+"|"+strings.ToLower(repo)+"|"+strings.ToLower(sha)] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	// A candidate the line dropped (stackCancelled) is not read: its state
-	// says the line stopped its runs, not how they stood (cancelledRunFate).
-	candReruns := map[string]bool{}
-	failedStacks := map[string]bool{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, commit_sha, state, reran
-		FROM queue_stacks WHERE reran > 0 OR state = ?`, stackFailed)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var fid, reran int64
-		var repo, sha, state string
-		if err := rows.Scan(&fid, &repo, &sha, &state, &reran); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if _, ok := want(fid, repo); !ok || sha == "" {
-			continue
-		}
-		sk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo) + "|" + strings.ToLower(sha)
-		if reran > 0 {
-			candReruns[sk] = true
-		}
-		if state == stackFailed {
-			failedStacks[sk] = true
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
 	revertMergeSHAs, err := s.ciHistoryMerges(ctx, from, lookback, want, isDefault, into)
+	if err != nil {
+		return nil, err
+	}
+
+	type ciRunRow struct {
+		fid, num, created            int64
+		began, stopped               sql.NullInt64
+		rk, sk, workflow, event, ref string
+		sha, title, status           string
+	}
+	var ciRuns []ciRunRow
+	shaSeen := map[string]bool{}
+	var runSHAs []string
+	cancelledSHAs := map[string]bool{}
+	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, workflow, event, ref, sha, title, status, created_at, started_at, stopped_at FROM ci_runs
+		WHERE created_at >= ? AND tier = '' AND status IN ('success', 'failure', 'cancelled') ORDER BY created_at, number`, lookback.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var r ciRunRow
+		var repo string
+		if err := rows.Scan(&r.fid, &repo, &r.num, &r.workflow, &r.event, &r.ref, &r.sha, &r.title, &r.status, &r.created, &r.began, &r.stopped); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if _, ok := want(r.fid, repo); !ok {
+			continue
+		}
+		r.rk = strconv.FormatInt(r.fid, 10) + "|" + strings.ToLower(repo)
+		if r.sha != "" {
+			lo := strings.ToLower(r.sha)
+			r.sk = r.rk + "|" + lo
+			if r.status == "success" || r.status == "cancelled" {
+				if !shaSeen[r.sha] {
+					shaSeen[r.sha] = true
+					runSHAs = append(runSHAs, r.sha)
+				}
+				if lo != r.sha && !shaSeen[lo] {
+					shaSeen[lo] = true
+					runSHAs = append(runSHAs, lo)
+				}
+				if r.status == "cancelled" {
+					cancelledSHAs[r.sk] = true
+				}
+			}
+		}
+		ciRuns = append(ciRuns, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	aux, err := s.ciHistoryRunAux(ctx, runSHAs, cancelledSHAs, want)
 	if err != nil {
 		return nil, err
 	}
@@ -1126,27 +1079,11 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	}
 	prevMain := map[string]mainPrev{}
 	priorFailedWFSHA := map[string]bool{}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, workflow, event, ref, sha, title, status, created_at, started_at, stopped_at FROM ci_runs
-		WHERE created_at >= ? AND tier = '' AND status IN ('success', 'failure', 'cancelled') ORDER BY created_at, number`, lookback.UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var fid, num, created int64
-		var began, stopped sql.NullInt64
-		var repo, workflow, event, ref, sha, title, status string
-		if err := rows.Scan(&fid, &repo, &num, &workflow, &event, &ref, &sha, &title, &status, &created, &began, &stopped); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if _, ok := want(fid, repo); !ok {
-			continue
-		}
-		rk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo)
-		sk := ""
-		if sha != "" {
-			sk = rk + "|" + strings.ToLower(sha)
-		}
+	for _, r := range ciRuns {
+		rk, sk := r.rk, r.sk
+		num, created := r.num, r.created
+		began, stopped := r.began, r.stopped
+		workflow, event, ref, sha, title, status := r.workflow, r.event, r.ref, r.sha, r.title, r.status
 		js := runJobs[rk+"|"+strconv.FormatInt(num, 10)]
 		mainPush := event == "push" && isDefault(rk, ref)
 
@@ -1158,7 +1095,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		effectiveFailed, unverified := status == "failure", false
 		if status == "cancelled" {
 			switch cancelledRunFate(js, began.Valid && began.Int64 > 0,
-				sk != "" && (selfStoppedSHA[sk] || failedStacks[sk])) {
+				sk != "" && (aux.selfStoppedSHA[sk] || aux.failedStacks[sk])) {
 			case ciCancelFailed:
 				effectiveFailed = true
 			case ciCancelUnverified:
@@ -1179,7 +1116,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		hadPriorWFSHAFailure := wfSHAKey != "" && priorFailedWFSHA[wfSHAKey]
 		firstPass := status == "success" && !hadPriorWFSHAFailure &&
 			(js == nil || !js.hadPriorFailure) &&
-			(sk == "" || (manualReruns[sk] == 0 && !candReruns[sk]))
+			(sk == "" || (aux.manualReruns[sk] == 0 && !aux.candReruns[sk]))
 		if ((counted && !firstPass) || unverified) && wfSHAKey != "" {
 			priorFailedWFSHA[wfSHAKey] = true
 		}
@@ -1242,16 +1179,151 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			}
 		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
 
 	for i, a := range accs {
 		h.Points = append(h.Points, CIHistoryPoint{At: accs[i].st.From, CIHistoryStats: a.done()})
 	}
 	h.Now, h.Before = nowAcc.done(), beforeAcc.done()
 	return h, nil
+}
+
+const ciHistoryCoverageDefaultSQL = `SELECT ref FROM ci_coverage
+	WHERE forge_id = ? AND repo = ? AND on_default = 1 ORDER BY updated_at DESC LIMIT 1`
+
+const ciHistoryAuxChunk = 500
+
+func ciHistoryHeadsBySHASQL(n int) string {
+	// #nosec G202 -- placeholders only; values are bound
+	return `SELECT id, forge_id, repo, sha, manual_reruns FROM ci_heads WHERE sha IN (` + kernel.Placeholders(n) + `)`
+}
+
+func ciHistorySelfStoppedChecksSQL(n int) string {
+	// #nosec G202 -- placeholders only; values are bound
+	return `SELECT DISTINCT head_id FROM ci_checks WHERE head_id IN (` + kernel.Placeholders(n) + `) AND description = ?`
+}
+
+func ciHistoryStacksBySHASQL(n int) string {
+	// #nosec G202 -- placeholders only; values are bound
+	return `SELECT forge_id, repo, commit_sha, state, reran FROM queue_stacks WHERE commit_sha IN (` + kernel.Placeholders(n) + `) AND (reran > 0 OR state = ?)`
+}
+
+type ciHistoryAux struct {
+	manualReruns   map[string]int
+	selfStoppedSHA map[string]bool
+	candReruns     map[string]bool
+	failedStacks   map[string]bool
+}
+
+// ciHistoryRunAux loads manual rerun, failed-then-stopped check, and merge-line
+// stack evidence strictly for the commit SHAs present in the window's ci_runs.
+// Looking up by SHA via indexes (ci_heads_sha, ci_checks PK, queue_stacks_commit)
+// covers long-lived PR heads/stacks whose seen_at/created_at predates lookback
+// without scanning growing tables.
+func (s *Service) ciHistoryRunAux(ctx context.Context, shas []string, cancelledSHAs map[string]bool, want func(int64, string) (string, bool)) (ciHistoryAux, error) {
+	aux := ciHistoryAux{
+		manualReruns:   map[string]int{},
+		selfStoppedSHA: map[string]bool{},
+		candReruns:     map[string]bool{},
+		failedStacks:   map[string]bool{},
+	}
+	if len(shas) == 0 {
+		return aux, nil
+	}
+	headSK := map[int64]string{}
+	var cancelledHeadIDs []int64
+	for start := 0; start < len(shas); start += ciHistoryAuxChunk {
+		chunk := shas[start:min(start+ciHistoryAuxChunk, len(shas))]
+		args := make([]any, len(chunk))
+		for i, sha := range chunk {
+			args[i] = sha
+		}
+		// #nosec G202 -- placeholders only; values are bound
+		rows, err := s.db.R.QueryContext(ctx, ciHistoryHeadsBySHASQL(len(chunk)), args...)
+		if err != nil {
+			return aux, err
+		}
+		for rows.Next() {
+			var headID, fid int64
+			var repo, sha string
+			var manual int
+			if err := rows.Scan(&headID, &fid, &repo, &sha, &manual); err != nil {
+				rows.Close()
+				return aux, err
+			}
+			if _, ok := want(fid, repo); !ok || sha == "" {
+				continue
+			}
+			sk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo) + "|" + strings.ToLower(sha)
+			if manual > 0 {
+				aux.manualReruns[sk] = manual
+			}
+			if cancelledSHAs[sk] {
+				if _, seen := headSK[headID]; !seen {
+					headSK[headID] = sk
+					cancelledHeadIDs = append(cancelledHeadIDs, headID)
+				}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return aux, err
+		}
+
+		// A candidate the line dropped (stackCancelled) is not read: its state
+		// says the line stopped its runs, not how they stood (cancelledRunFate).
+		stackArgs := append(args, stackFailed)
+		// #nosec G202 -- placeholders only; values are bound
+		rows, err = s.db.R.QueryContext(ctx, ciHistoryStacksBySHASQL(len(chunk)), stackArgs...)
+		if err != nil {
+			return aux, err
+		}
+		for rows.Next() {
+			var fid, reran int64
+			var repo, sha, state string
+			if err := rows.Scan(&fid, &repo, &sha, &state, &reran); err != nil {
+				rows.Close()
+				return aux, err
+			}
+			if _, ok := want(fid, repo); !ok || sha == "" {
+				continue
+			}
+			sk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo) + "|" + strings.ToLower(sha)
+			if reran > 0 {
+				aux.candReruns[sk] = true
+			}
+			if state == stackFailed {
+				aux.failedStacks[sk] = true
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return aux, err
+		}
+	}
+	for start := 0; start < len(cancelledHeadIDs); start += ciHistoryAuxChunk {
+		chunk := cancelledHeadIDs[start:min(start+ciHistoryAuxChunk, len(cancelledHeadIDs))]
+		args := append(kernel.Int64Args(chunk), failedThenStopped)
+		// #nosec G202 -- placeholders only; values are bound
+		rows, err := s.db.R.QueryContext(ctx, ciHistorySelfStoppedChecksSQL(len(chunk)), args...)
+		if err != nil {
+			return aux, err
+		}
+		for rows.Next() {
+			var headID int64
+			if err := rows.Scan(&headID); err != nil {
+				rows.Close()
+				return aux, err
+			}
+			if sk, ok := headSK[headID]; ok {
+				aux.selfStoppedSHA[sk] = true
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return aux, err
+		}
+	}
+	return aux, nil
 }
 
 // ciHistoryMerges buckets merged pull requests and returns the set of

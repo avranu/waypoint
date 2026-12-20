@@ -320,14 +320,31 @@ func checkBaseName(name string) string {
 }
 
 // flakeProven: the head whose failed checks were re-run has passed, so they
-// were flaky. Files the bug (or adds to the open one) once, and tells the
-// babysit's session not to fix it in the pull request.
+// were flaky. Claims Filed = true on babysits and files the bug (or adds to
+// the open one) in one write transaction, then tells the babysit's session
+// not to fix it in the pull request.
 func (s *Service) flakeProven(ctx context.Context, b *Babysit, pr *PullRequest) {
-	fr := parseFlakeRerun(b.flakeRerun)
-	if fr.Filed || fr.Cannot || fr.SHA == "" || !sameSHA(fr.SHA, pr.HeadSHA) || pr.CIState != CIPassed || !sameSHA(pr.ciSHA, pr.HeadSHA) {
+	orig := b.flakeRerun
+	fr := parseFlakeRerun(orig)
+	if fr.Filed || fr.Cannot || fr.SHA == "" || !sameSHA(fr.SHA, pr.HeadSHA) || pr.CIState != CIPassed || !sameSHA(pr.ciSHA, pr.HeadSHA) || len(fr.Checks) == 0 {
 		return
 	}
-	key, err := s.fileFlake(ctx, b, pr, fr)
+	claimed := fr
+	claimed.Filed = true
+	raw, err := json.Marshal(claimed)
+	if err != nil {
+		return
+	}
+	claimedRaw := string(raw)
+	now := s.now()
+	key, err := s.fileFlakeAt(ctx, b.ownerID, pr.ForgeID, pr.Repo, fr, flakeSighting(pr, fr, now), func(t *tx) (bool, error) {
+		res, err := t.ExecContext(ctx, `UPDATE babysits SET flake_rerun = ?, updated_at = ? WHERE id = ? AND flake_rerun = ?`, claimedRaw, now.UnixMilli(), b.ID, orig)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		return err == nil && n > 0, err
+	})
 	if err != nil {
 		s.log.WarnContext(ctx, "file a flaky check", "pr", pr.ID, "err", err)
 		return
@@ -335,10 +352,7 @@ func (s *Service) flakeProven(ctx context.Context, b *Babysit, pr *PullRequest) 
 	if key == "" {
 		return
 	}
-	fr.Filed = true
-	if err := s.saveFlakeRerun(ctx, b, fr); err != nil {
-		s.log.WarnContext(ctx, "save a filed flake", "pr", pr.ID, "err", err)
-	}
+	b.flakeRerun = claimedRaw
 	var names []string
 	for _, c := range fr.Checks {
 		names = append(names, c.Name)
@@ -350,13 +364,16 @@ func (s *Service) flakeProven(ctx context.Context, b *Babysit, pr *PullRequest) 
 // fileFlake files a flake in the project the repo is attached to: a new bug,
 // or a comment on the open one with the same title. It returns the bug's key.
 func (s *Service) fileFlake(ctx context.Context, b *Babysit, pr *PullRequest, fr flakeRerun) (string, error) {
-	return s.fileFlakeAt(ctx, b.ownerID, pr.ForgeID, pr.Repo, fr, flakeSighting(pr, fr, s.now()))
+	return s.fileFlakeAt(ctx, b.ownerID, pr.ForgeID, pr.Repo, fr, flakeSighting(pr, fr, s.now()), nil)
 }
 
 // fileFlakeAt files or appends a flake sighting in the project attached to
 // (forgeID, repo) on behalf of ownerID, deduplicating against any open bug
-// with the same title.
-func (s *Service) fileFlakeAt(ctx context.Context, ownerID, forgeID int64, repo string, fr flakeRerun, seen string) (string, error) {
+// with the same title. When claim is non-nil, claim and the issue/comment
+// write run inside one Service.write transaction so they commit or roll back
+// together (never leaving Filed set without a sighting or a sighting without
+// Filed).
+func (s *Service) fileFlakeAt(ctx context.Context, ownerID, forgeID int64, repo string, fr flakeRerun, seen string, claim func(*tx) (bool, error)) (string, error) {
 	if len(fr.Checks) == 0 || ownerID == 0 {
 		return "", nil
 	}
@@ -376,28 +393,49 @@ func (s *Service) fileFlakeAt(ctx context.Context, ownerID, forgeID int64, repo 
 	}
 	writer := Actor{User: owner}
 	writer.TextAgent = "waypoint"
-	title := flakeTitle(fr.Checks)
-	var open string
-	err = s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-		WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, projectID, title).Scan(&open)
-	if err == nil {
-		_, err = s.AddComment(ctx, &writer, open, "Flaky again. "+seen)
-		return open, err
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err := writer.CanWrite(); err != nil {
 		return "", err
 	}
-	in := IssueInput{Project: itoa64(projectID), Type: "bug", Agent: "claude", Priority: "high", Labels: []string{"flaky"},
-		Title: title,
-		Description: "A check failed and then passed when Waypoint re-ran it on the same commit, so the failure isn't the pull request's: the test is flaky. " +
-			"While it is, every merge-queue front it hits loses a full run and its place in the queue.\n\n" +
-			"Fix it on main, in its own pull request. A fix inside another pull request's branch reaches nobody else until that one merges, " +
-			"so the next front fails the same way. Each sighting is added here as a comment.\n\n" + flakeRepro(fr.Checks) + seen}
-	made, err := s.CreateIssue(ctx, &writer, in)
+	title := flakeTitle(fr.Checks)
+	commentBody := strings.TrimSpace("Flaky again. " + seen)
+	var key string
+	err = s.write(ctx, &writer, func(t *tx) error {
+		if claim != nil {
+			ok, err := claim(t)
+			if err != nil || !ok {
+				return err
+			}
+		}
+		var open string
+		err := t.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
+			WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, projectID, title).Scan(&open)
+		if err == nil {
+			i, _, err := s.getIssueFor(ctx, t, &writer, open, RoleViewer, false)
+			if err != nil {
+				return err
+			}
+			if _, err := s.addComment(ctx, t, &writer, i, commentBody); err != nil {
+				return err
+			}
+			key = open
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		in := IssueInput{Project: itoa64(projectID), Type: "bug", Agent: "claude", Priority: "high", Labels: []string{"flaky"},
+			Title: title,
+			Description: "A check failed and then passed when Waypoint re-ran it on the same commit, so the failure isn't the pull request's: the test is flaky. " +
+				"While it is, every merge-queue front it hits loses a full run and its place in the queue.\n\n" +
+				"Fix it on main, in its own pull request. A fix inside another pull request's branch reaches nobody else until that one merges, " +
+				"so the next front fails the same way. Each sighting is added here as a comment.\n\n" + flakeRepro(fr.Checks) + seen}
+		_, key, err = s.createIssueIn(ctx, t, &writer, in)
+		return err
+	})
 	if err != nil {
 		return "", err
 	}
-	return made.Key, nil
+	return key, nil
 }
 
 // flakeRepro is the command that reproduces the flaky Go tests here, and
@@ -554,11 +592,9 @@ func (s *Service) candFlakeOwner(ctx context.Context, st *queueStack) int64 {
 // candFlakeProven files a flake once when a merge-line candidate whose failed
 // jobs were re-run by candRerun subsequently passes (WP-2520).
 //
-// It claims Filed = true on queue_stacks with a conditional UPDATE before
-// calling fileFlakeAt so neither a failed UPDATE nor concurrent calls
-// (mergeNow -> candMergedOn racing lineStep -> lineCands) can file duplicate
-// sightings. If fileFlakeAt errors or files nothing, the claim is reverted
-// best-effort.
+// The conditional Filed = true UPDATE on queue_stacks and the issue/comment
+// write run inside one Service.write transaction (fileFlakeAt), so concurrent
+// callers file at most once and any failure rolls back both atomically.
 func (s *Service) candFlakeProven(ctx context.Context, st *queueStack) {
 	if st == nil || st.RerunAt == 0 || st.FlakeRerun == "" {
 		return
@@ -579,30 +615,21 @@ func (s *Service) candFlakeProven(ctx context.Context, st *queueStack) {
 		return
 	}
 	claimedRaw := string(raw)
-	res, err := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET flake_rerun = ? WHERE id = ? AND flake_rerun = ?`, claimedRaw, st.ID, orig)
-	if err != nil {
-		s.log.WarnContext(ctx, "claim a candidate flake before filing", "candidate", st.ID, "err", err)
-		return
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n == 0 {
-		return
-	}
-	st.FlakeRerun = claimedRaw
-	revertClaim := func() {
-		if _, rerr := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET flake_rerun = ? WHERE id = ? AND flake_rerun = ?`, orig, st.ID, claimedRaw); rerr == nil {
-			st.FlakeRerun = orig
+	key, err := s.fileFlakeAt(ctx, ownerID, st.ForgeID, st.Repo, fr, candFlakeSighting(st, fr, s.now()), func(t *tx) (bool, error) {
+		res, err := t.ExecContext(ctx, `UPDATE queue_stacks SET flake_rerun = ? WHERE id = ? AND flake_rerun = ?`, claimedRaw, st.ID, orig)
+		if err != nil {
+			return false, err
 		}
-	}
-	key, err := s.fileFlakeAt(ctx, ownerID, st.ForgeID, st.Repo, fr, candFlakeSighting(st, fr, s.now()))
+		n, err := res.RowsAffected()
+		return err == nil && n > 0, err
+	})
 	if err != nil {
 		s.log.WarnContext(ctx, "file a merge-line candidate flake", "candidate", st.ID, "err", err)
-		revertClaim()
 		return
 	}
 	if key == "" {
-		revertClaim()
 		return
 	}
+	st.FlakeRerun = claimedRaw
 	s.log.InfoContext(ctx, "filed flaky check from merge-line rerun", "repo", st.Repo, "candidate", st.ID, "issue", key)
 }

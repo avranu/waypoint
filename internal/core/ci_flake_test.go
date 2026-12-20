@@ -486,3 +486,107 @@ func TestFlakeRerunForgeErrorIsNotCannot(t *testing.T) {
 		t.Errorf("not asked again after the error: %v", be.retries())
 	}
 }
+
+// Audit #5244.2 (babysit sibling of candFlakeProven): flakeProven must claim
+// babysits.flake_rerun and file the flake issue/comment in one transaction so
+// neither a failing babysits UPDATE nor a failing issue/comment insert can
+// duplicate sightings or strand Filed = true without a sighting.
+func TestFlakeProvenAtomicClaimAndFiling(t *testing.T) {
+	setupPassed := func(t *testing.T) (*bsEnv, *Babysit, *PullRequest) {
+		t.Helper()
+		be, pr, _ := parkedOnNamedComment(t)
+		be.sg.sm.Lock()
+		be.sg.logs[pr.HeadSHA+" ci / test"] = "--- FAIL: TestFlakyBabysit (0.01s)\n    a_test.go:10: boom\nFAIL\n"
+		be.sg.sm.Unlock()
+		be.checks(pr.HeadSHA, restFailing)
+		be.step()
+		if fr := parseFlakeRerun(be.babysit().flakeRerun); !sameSHA(fr.SHA, pr.HeadSHA) || len(fr.Checks) == 0 {
+			t.Fatalf("expected flake rerun marker: %+v", fr)
+		}
+		be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+		// Mark CI passed directly in DB so we can invoke flakeProven directly
+		// under controlled failure/concurrency conditions.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		freshPR, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return be, be.babysit(), freshPR
+	}
+
+	t.Run("failed babysits UPDATE files no issue", func(t *testing.T) {
+		be, b, pr := setupPassed(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `CREATE TRIGGER fail_bs_flake_update BEFORE UPDATE OF flake_rerun ON babysits
+			BEGIN SELECT RAISE(ABORT, 'simulated babysits update failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		be.s.flakeProven(be.ctx, b, pr)
+		be.s.flakeProven(be.ctx, b, pr)
+		if got := be.flakeBugs(); len(got) != 0 {
+			t.Fatalf("expected 0 flake bugs when babysits UPDATE fails, got %v", got)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DROP TRIGGER fail_bs_flake_update`); err != nil {
+			t.Fatal(err)
+		}
+		be.s.flakeProven(be.ctx, be.babysit(), pr)
+		if got := be.flakeBugs(); len(got) != 1 {
+			t.Fatalf("expected 1 flake bug after recovery, got %v", got)
+		}
+	})
+
+	t.Run("failed issue insert rolls back babysits claim atomically", func(t *testing.T) {
+		be, b, pr := setupPassed(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `CREATE TRIGGER fail_bs_issue_insert BEFORE INSERT ON issues
+			BEGIN SELECT RAISE(ABORT, 'simulated issue insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		be.s.flakeProven(be.ctx, b, pr)
+		if parseFlakeRerun(b.flakeRerun).Filed {
+			t.Fatalf("in-memory babysit flakeRerun marked Filed on error: %s", b.flakeRerun)
+		}
+		if parseFlakeRerun(be.babysit().flakeRerun).Filed {
+			t.Fatalf("DB babysits.flake_rerun stayed Filed after failed issue insert")
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DROP TRIGGER fail_bs_issue_insert`); err != nil {
+			t.Fatal(err)
+		}
+		be.s.flakeProven(be.ctx, be.babysit(), pr)
+		if !parseFlakeRerun(be.babysit().flakeRerun).Filed {
+			t.Fatalf("DB babysits.flake_rerun not marked Filed after recovery")
+		}
+		if got := be.flakeBugs(); len(got) != 1 {
+			t.Fatalf("expected 1 flake bug after recovery, got %v", got)
+		}
+	})
+
+	t.Run("failed comment insert rolls back babysits claim atomically", func(t *testing.T) {
+		be, b, pr := setupPassed(t)
+		fr := parseFlakeRerun(b.flakeRerun)
+		existing, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{
+			Project: itoa64(be.p.ID), Type: "bug", Title: flakeTitle(fr.Checks),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `CREATE TRIGGER fail_bs_comment_insert BEFORE INSERT ON comments
+			BEGIN SELECT RAISE(ABORT, 'simulated comment insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		be.s.flakeProven(be.ctx, b, pr)
+		if parseFlakeRerun(be.babysit().flakeRerun).Filed {
+			t.Fatalf("DB babysits.flake_rerun stayed Filed after failed comment insert")
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DROP TRIGGER fail_bs_comment_insert`); err != nil {
+			t.Fatal(err)
+		}
+		be.s.flakeProven(be.ctx, be.babysit(), pr)
+		if !parseFlakeRerun(be.babysit().flakeRerun).Filed {
+			t.Fatalf("DB babysits.flake_rerun not marked Filed after recovery")
+		}
+		if cs, err := be.s.ListComments(be.ctx, be.admin, existing.Key); err != nil || len(cs) != 1 {
+			t.Fatalf("expected 1 sighting comment after recovery, got %v %+v", err, cs)
+		}
+	})
+}

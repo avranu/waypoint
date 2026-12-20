@@ -2397,4 +2397,72 @@ func TestLineCandFlakeProvenClaimBeforeFiling(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("failed issue insert rolls back queue_stacks claim atomically without a revert UPDATE (5244.2)", func(t *testing.T) {
+		se, st := setupPassedRerun(t)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `CREATE TRIGGER fail_flake_issue_insert BEFORE INSERT ON issues
+			BEGIN SELECT RAISE(ABORT, 'simulated issue insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		// Even if a second UPDATE to revert flake_rerun would fail, SQLite's
+		// single-transaction rollback restores flake_rerun without any revert UPDATE.
+		se.s.candFlakeProven(se.ctx, st)
+		if parseFlakeRerun(st.FlakeRerun).Filed {
+			t.Fatalf("in-memory FlakeRerun marked Filed after failed issue insert: %s", st.FlakeRerun)
+		}
+		if parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun stayed Filed after failed issue insert: %s", se.stacks()[0].FlakeRerun)
+		}
+		if bugs := se.flakeBugs(); len(bugs) != 0 {
+			t.Fatalf("expected 0 flake bugs on failed insert, got %v", bugs)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `DROP TRIGGER fail_flake_issue_insert`); err != nil {
+			t.Fatal(err)
+		}
+		// Once the failure clears, the next call files exactly once.
+		se.s.candFlakeProven(se.ctx, se.stacks()[0])
+		if !parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun not marked Filed after recovery")
+		}
+		if bugs := se.flakeBugs(); len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug after recovery, got %v", bugs)
+		}
+	})
+
+	t.Run("failed comment insert rolls back queue_stacks claim atomically (5244.2)", func(t *testing.T) {
+		se, st := setupPassedRerun(t)
+		// Pre-create an open flake bug with the same title so candFlakeProven
+		// takes the addComment path.
+		fr := parseFlakeRerun(st.FlakeRerun)
+		existing, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{
+			Project: itoa64(se.p.ID), Type: "bug", Title: flakeTitle(fr.Checks),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `CREATE TRIGGER fail_flake_comment_insert BEFORE INSERT ON comments
+			BEGIN SELECT RAISE(ABORT, 'simulated comment insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		se.s.candFlakeProven(se.ctx, st)
+		if parseFlakeRerun(st.FlakeRerun).Filed {
+			t.Fatalf("in-memory FlakeRerun marked Filed after failed comment insert: %s", st.FlakeRerun)
+		}
+		if parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun stayed Filed after failed comment insert: %s", se.stacks()[0].FlakeRerun)
+		}
+		if cs, err := se.s.ListComments(se.ctx, se.admin, existing.Key); err != nil || len(cs) != 0 {
+			t.Fatalf("unexpected comments after failed insert: %v %+v", err, cs)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `DROP TRIGGER fail_flake_comment_insert`); err != nil {
+			t.Fatal(err)
+		}
+		se.s.candFlakeProven(se.ctx, se.stacks()[0])
+		if !parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun not marked Filed after recovery")
+		}
+		if cs, err := se.s.ListComments(se.ctx, se.admin, existing.Key); err != nil || len(cs) != 1 {
+			t.Fatalf("expected exactly 1 sighting comment after recovery, got %v %+v", err, cs)
+		}
+	})
 }
