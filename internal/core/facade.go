@@ -7,13 +7,18 @@ package core
 import (
 	"context"
 
+	"git.jmann.me/claude/waypoint/internal/core/egress"
 	"git.jmann.me/claude/waypoint/internal/core/email"
+	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/project"
+	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
+	"git.jmann.me/claude/waypoint/internal/core/views"
 )
 
 // MeaningHealth is the meaning service's health snapshot, re-exported so
@@ -397,3 +402,101 @@ const (
 // PipelineCommandDigest returns the canonical SHA-256 hex digest of a custom
 // pre-task command (WP-2075, C2).
 func PipelineCommandDigest(cmd string) string { return pipeline.CommandDigest(cmd) }
+
+// Opt and its constructors live in internal/core/kernel (WP-2497).
+type Opt[T any] = kernel.Opt[T]
+
+func Some[T any](v T) Opt[T] { return kernel.Some(v) }
+func Null[T any]() Opt[T]    { return kernel.Null[T]() }
+
+// Outbound egress policy and error types live in internal/core/egress (WP-2497).
+type (
+	EgressPolicy    = egress.Policy
+	HTTPStatusError = egress.HTTPStatusError
+)
+
+var ErrEgressBlocked = egress.ErrBlocked
+
+func PublicError(err error) string { return egress.PublicError(err) }
+
+// The project domain's types, constants and helpers (internal/core/project, WP-2497).
+type (
+	Project         = project.Project
+	ProjectSettings = project.Settings
+	ProjectInput    = project.Input
+	Status          = project.Status
+	StatusInput     = project.StatusInput
+	Label           = project.Label
+	LabelInput      = project.LabelInput
+	Member          = project.Member
+	TagUse          = project.TagUse
+	Sprint          = project.Sprint
+	StallPolicy     = project.StallPolicy
+)
+
+const (
+	CatBacklog    = project.CatBacklog
+	CatTodo       = project.CatTodo
+	CatInProgress = project.CatInProgress
+	CatDone       = project.CatDone
+	CatCanceled   = project.CatCanceled
+
+	LookAuto      = project.LookAuto
+	LookGenerated = project.LookGenerated
+	LookCustom    = project.LookCustom
+	LookPlain     = project.LookPlain
+)
+
+var (
+	DefaultTags        = project.DefaultTags
+	DefaultStallPolicy = project.DefaultStallPolicy
+)
+
+func SuggestKey(name string) string { return project.SuggestKey(name) }
+
+// The views domain's types (internal/core/views, WP-2497).
+type (
+	View      = views.View
+	ViewInput = views.Input
+)
+
+// The escape domain's types and functions (internal/core/escape, WP-2497).
+type (
+	EscapeDue          = escape.EscapeDue
+	FixIntroducerInput = escape.FixIntroducerInput
+	FixFileInput       = escape.FixFileInput
+	FixTraceInput      = escape.FixTraceInput
+	EscapeIntroducer   = escape.EscapeIntroducer
+	Escape             = escape.Escape
+	EscapeQuery        = escape.EscapeQuery
+	EscapeWeek         = escape.EscapeWeek
+	EscapeGroup        = escape.EscapeGroup
+	EscapeStats        = escape.EscapeStats
+	EscapeFile         = escape.EscapeFile
+	EscapeFiles        = escape.EscapeFiles
+	ProofDue           = escape.ProofDue
+	FixProofInput      = escape.FixProofInput
+	EscapeProof        = escape.EscapeProof
+)
+
+func EscapeShortDays(d *float64) string      { return escape.EscapeShortDays(d) }
+func ClassifyNoBuildNote(note string) string { return escape.ClassifyNoBuildNote(note) }
+func ProofText(outcome string, failed []string, intro, check, note string) string {
+	return escape.ProofText(outcome, failed, intro, check, note)
+}
+
+// The slot domain's types and constants (internal/core/slot, WP-2497).
+const (
+	SlotHoldsMax        = slot.HoldsMax
+	SlotHoldsReadMax    = slot.HoldsReadMax
+	EvSlotHoldsRecorded = slot.EvHoldsRecorded
+)
+
+type (
+	SlotHolder      = slot.Holder
+	SlotWaiter      = slot.Waiter
+	SlotHold        = slot.Hold
+	SlotHoldsIn     = slot.HoldsIn
+	SlotHoldsResult = slot.HoldsResult
+	SlotHoldsFilter = slot.HoldsFilter
+)

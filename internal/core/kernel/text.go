@@ -1,6 +1,8 @@
 package kernel
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -101,4 +103,59 @@ func MarkdownFence(content string) string {
 		}
 	}
 	return strings.Repeat("`", max(3, longest+1))
+}
+
+// JSONObjects returns every complete top-level JSON object in text, in order,
+// ignoring surrounding prose and code fences. Objects nested inside another
+// valid object are not listed separately (WP-2566, WP-2617).
+func JSONObjects(text string) [][]byte {
+	var all [][]byte
+	for i := 0; i < len(text); {
+		j := strings.IndexByte(text[i:], '{')
+		if j < 0 {
+			break
+		}
+		i += j
+		dec := json.NewDecoder(strings.NewReader(text[i:]))
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			i++
+			continue
+		}
+		all = append(all, raw)
+		off := int(dec.InputOffset())
+		if off <= 0 {
+			off = 1
+		}
+		i += off
+	}
+	return all
+}
+
+// LastJSONObject returns the last top-level JSON object in text that contains
+// every listed key with a non-null value (or the last object when no keys are
+// specified), or nil when none matches (WP-2566, WP-2617).
+func LastJSONObject(text string, keys ...string) []byte {
+	all := JSONObjects(text)
+	for i := len(all) - 1; i >= 0; i-- {
+		if len(keys) == 0 {
+			return all[i]
+		}
+		var doc map[string]json.RawMessage
+		if json.Unmarshal(all[i], &doc) != nil {
+			continue
+		}
+		has := true
+		for _, key := range keys {
+			v, ok := doc[key]
+			if !ok || string(bytes.TrimSpace(v)) == "null" {
+				has = false
+				break
+			}
+		}
+		if has {
+			return all[i]
+		}
+	}
+	return nil
 }

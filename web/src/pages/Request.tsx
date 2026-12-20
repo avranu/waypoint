@@ -254,7 +254,7 @@ function RequestBody({ r, mode, back }: { r: WRequest; mode: 'page' | 'sheet'; b
         </p>
       )}
       {(canAct || (r.state === 'failed' && r.kind === 'change' && r.can_decide)) && (
-        <Actions r={r} />
+        <Actions key={r.ref} r={r} />
       )}
     </div>
   )
@@ -500,6 +500,20 @@ function Change({ r }: { r: WRequest }) {
   )
 }
 
+function canApplyOnRunner(r: WRequest): boolean {
+  const outside = !!r.files?.[0]?.outside
+  const hasWorktree = outside ? !!r.session : !!r.session?.cwd
+  return hasWorktree && !!r.runner?.online && !r.runner?.job_worktree && r.runner?.allowed !== false
+}
+
+function defaultApplyPath(r: WRequest): 'runner' | 'pr' {
+  const outside = !!r.files?.[0]?.outside
+  if (outside) return 'runner'
+  if (canApplyOnRunner(r)) return 'runner'
+  if (r.project) return 'pr'
+  return 'runner'
+}
+
 /** How an approved change gets applied; shown with the buttons. */
 function ApplyPath({
   r,
@@ -514,6 +528,8 @@ function ApplyPath({
   const online = !!r.runner?.online
   const outside = !!r.files?.[0]?.outside
   const hasWorktree = outside ? !!r.session : !!r.session?.cwd
+  const jobWorktree = !!r.runner?.job_worktree
+  const notAllowed = r.runner?.allowed === false && !jobWorktree
   const canPR = !!r.project && !outside
   const opts: { v: 'runner' | 'pr'; title: string; hint: string; off?: string }[] = [
     {
@@ -526,9 +542,21 @@ function ApplyPath({
         ? outside
           ? 'This request doesn’t say which machine asked.'
           : 'This request has no worktree.'
-        : !online
-          ? `No runner online on ${machine}; connect one or open a PR instead.`
-          : undefined,
+        : jobWorktree
+          ? outside
+            ? 'Targets a temporary runner job worktree, which is removed when the job ends and can’t be applied.'
+            : canPR
+              ? 'Filed from a temporary runner job worktree, which is removed when the job ends. Open a pull request instead.'
+              : 'Filed from a temporary runner job worktree, which is removed when the job ends and can’t be applied without a project.'
+          : !online
+            ? `No runner online on ${machine}; connect one or open a PR instead.`
+            : notAllowed
+              ? `${machine} doesn’t allow ${r.runner?.dir || 'this directory'} (${
+                  r.runner?.allowed_dirs?.length
+                    ? `allows ${r.runner.allowed_dirs.join(', ')}`
+                    : 'allows no directories'
+                }). ${canPR ? 'Open a pull request or start the runner with --allow.' : 'Start the runner with --allow.'}`
+              : undefined,
     },
     {
       v: 'pr',
@@ -570,7 +598,7 @@ function ApplyPath({
             </span>
             <span className="min-w-0 text-[13px]">
               <span className="block font-medium">{o.title}</span>
-              <span className="block text-muted">{o.off ?? o.hint}</span>
+              <span className="block break-words text-muted">{o.off ?? o.hint}</span>
             </span>
           </button>
         )
@@ -904,7 +932,14 @@ function Outcome({ r }: { r: WRequest }) {
     return (
       <div className="mt-5 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px]">
         <div className="font-medium">Applying failed</div>
-        <p className="text-muted">{r.error || 'No reason was given.'}</p>
+        <p className="break-words text-muted">{r.error || 'No reason was given.'}</p>
+        {r.runner?.job_worktree && r.project && !r.files?.[0]?.outside && (
+          <p className="mt-1 text-muted">
+            This change came from a temporary runner job worktree, so it can only be applied as a
+            pull request. Choose <strong>Open a pull request</strong> below and click{' '}
+            <strong>Try again</strong>.
+          </p>
+        )}
       </div>
     )
   return null
@@ -1062,18 +1097,35 @@ function SnoozeButton({ r }: { r: WRequest }) {
 function Actions({ r }: { r: WRequest }) {
   const decide = useDecide(r.ref)
   const [note, setNote] = useState('')
-  const [path, setPath] = useState<'runner' | 'pr'>(
-    r.runner?.online || r.files?.[0]?.outside ? 'runner' : r.project ? 'pr' : 'runner',
-  )
+  const runnerOK = canApplyOnRunner(r)
+  const prOK = !!r.project && !r.files?.[0]?.outside
+  const [path, setPath] = useState<'runner' | 'pr'>(() => defaultApplyPath(r))
+  useEffect(() => {
+    setPath((cur) => {
+      if (cur === 'runner' && !runnerOK && prOK) return 'pr'
+      if (cur === 'pr' && !prOK && runnerOK) return 'runner'
+      return cur
+    })
+  }, [r.ref, runnerOK, prOK])
   const [rule, setRule] = useState(ruleNone)
   const [ownRule, setOwnRule] = useState('')
   const picked = pickedRule(rule, ownRule)
   const n = note.trim() || undefined
   const pending = (d: string) => decide.isPending && decide.variables?.decision === d
+  // With neither way usable the button still works, as it always has: the
+  // approval is recorded, applying fails with the reason, the agent is told,
+  // and the person can try again once a way opens up (audit 5211.1).
+  const noWay = !runnerOK && !prOK
   if (r.kind === 'question') return null
   return (
     <div className="mt-6 space-y-3">
       {r.kind === 'change' && <ApplyPath r={r} value={path} onChange={setPath} />}
+      {r.kind === 'change' && r.state === 'open' && noWay && (
+        <p className="text-[13px] text-muted">
+          Neither way is available right now. You can still approve: your decision is recorded and
+          the agent is told, but applying will fail until one of them is.
+        </p>
+      )}
       {r.kind === 'permission' && r.state === 'open' && r.tool && (
         <RuleChoice
           rules={r.rules ?? []}

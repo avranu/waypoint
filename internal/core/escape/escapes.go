@@ -1,15 +1,22 @@
-package core
+// Package escape is Waypoint's bug-escape ledger: tracing merged bug fixes back
+// to the changes that introduced them and recording regression-test proofs.
+// It imports only kernel, project, lazyre, and the standard library (WP-ADR151, WP-2497).
+package escape
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -24,6 +31,12 @@ const (
 	contextWeight    = 0.4
 )
 
+// Event kinds read from the events table (matching core.EvIssueCreated / core.EvIssueStatus).
+const (
+	evIssueCreated = "issue.created"
+	evIssueStatus  = "issue.status_changed"
+)
+
 // Where a bug was found.
 const (
 	foundReview  = "review"
@@ -35,30 +48,64 @@ const (
 	foundUse     = "use"
 )
 
-const issueIsBugSQL = `(i.type = 'bug' OR i.category = 'bugfix')`
+// IssueIsBugSQL matches issue rows i that represent bugs or bugfixes.
+const IssueIsBugSQL = `(i.type = 'bug' OR i.category = 'bugfix')`
 
-// pullLinkSQL joins a pull request p to a link el. Only for queries whose other
+// PullLinkSQL joins a pull request p to a link el. Only for queries whose other
 // predicates pick the rows first; the two forms below are for ones that start
 // from p or from el.
-const pullLinkSQL = `el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number))`
+const PullLinkSQL = `el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number))`
 
-// pullLinkFromPullSQL is pullLinkSQL for queries that start from the pull
+// PullLinkFromPullSQL is PullLinkSQL for queries that start from the pull
 // request p (CROSS JOIN external_links el ON ...): SQLite 3.53 scanned every
 // link per pull request with the OR form (WP-999).
-const pullLinkFromPullSQL = `el.id IN (SELECT id FROM external_links WHERE kind = 'pull' AND url = p.url
+const PullLinkFromPullSQL = `el.id IN (SELECT id FROM external_links WHERE kind = 'pull' AND url = p.url
 	UNION SELECT id FROM external_links WHERE kind = 'pull' AND repo = p.repo COLLATE NOCASE AND number = p.number)`
 
-// pullLinkFromLinkSQL is pullLinkSQL for queries that start from the link el
+// PullLinkFromLinkSQL is PullLinkSQL for queries that start from the link el
 // (CROSS JOIN pull_requests p ON ...). The OR form made SQLite 3.53 scan every
 // pull request per link; this one looks p up by primary key from two index
 // searches (WP-999).
-const pullLinkFromLinkSQL = `el.kind = 'pull' AND p.id IN (SELECT id FROM pull_requests WHERE url = el.url
+const PullLinkFromLinkSQL = `el.kind = 'pull' AND p.id IN (SELECT id FROM pull_requests WHERE url = el.url
 	UNION SELECT id FROM pull_requests WHERE repo = el.repo COLLATE NOCASE AND number = el.number)`
 
-// fixUntracedSQL says pull request p still needs a trace: it has none, or the
+// FixUntracedSQL says pull request p still needs a trace: it has none, or the
 // last one couldn't place the fix and the merge commit it looked for has
 // since changed (a forge can report it after the runner's first look).
-const fixUntracedSQL = `NOT EXISTS (SELECT 1 FROM fix_traces ft WHERE ft.pr_id = p.id AND (ft.fix_sha != '' OR ft.tried_merge = p.merge_sha))`
+const FixUntracedSQL = `NOT EXISTS (SELECT 1 FROM fix_traces ft WHERE ft.pr_id = p.id AND (ft.fix_sha != '' OR ft.tried_merge = p.merge_sha))`
+
+// MachinePlace is an allowed runner checkout on a machine for a project and repo.
+type MachinePlace struct {
+	ProjectID int64
+	Repo      string
+	Dir       string
+}
+
+// Hooks are what the escape domain needs of domains above it (WP-ADR151 §3).
+// A nil hook is skipped (treated as no places). An event won't do because
+// EscapesDue and EscapeProofsDue synchronously read a user's runner checkouts
+// when filtering due fixes by machine.
+type Hooks struct {
+	// MachinePlaces returns a user's allowed runner checkouts on machine so
+	// EscapesDue and EscapeProofsDue can filter fixes to mounted repos on that
+	// machine.
+	MachinePlaces func(ctx context.Context, userID int64, machine string) ([]MachinePlace, error)
+}
+
+// Service is the checked escape-ledger operations; core.Service embeds it, so
+// every exported method takes *kernel.Actor and Service has no exported fields.
+type Service struct {
+	k        *kernel.Kernel
+	projects *project.Store
+	projSvc  *project.Service
+	hooks    Hooks
+}
+
+// New returns the checked escape-ledger operations backed by k, projects,
+// projSvc, and hooks.
+func New(k *kernel.Kernel, projects *project.Store, projSvc *project.Service, hooks Hooks) *Service {
+	return &Service{k: k, projects: projects, projSvc: projSvc, hooks: hooks}
+}
 
 // EscapeDue is a merged fix waiting for its trace.
 type EscapeDue struct {
@@ -83,26 +130,10 @@ type escapePlace struct {
 	dir     string
 }
 
-const escapeMachinePlacesSQL = `SELECT s.pid, s.repo, s.cwd
-	FROM (
-		SELECT project_id AS pid, repo, cwd, last_seen_at
-		FROM agent_sessions
-		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND lower(machine) = lower(?) AND project_id IS NOT NULL
-		UNION ALL
-		SELECT i.project_id AS pid, y.repo, y.cwd, y.last_seen_at
-		FROM agent_sessions y
-		JOIN agent_runs r ON r.session_id = y.id
-		JOIN issues i ON i.id = r.issue_id
-		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND lower(y.machine) = lower(?)
-	) s
-	GROUP BY s.pid, lower(s.repo), s.cwd
-	ORDER BY max(s.last_seen_at) DESC
-	LIMIT 500`
-
-func (s *Service) escapeDuePlaces(ctx context.Context, a *Actor, machine string) ([]escapePlace, error) {
+func (s *Service) escapeDuePlaces(ctx context.Context, a *kernel.Actor, machine string) ([]escapePlace, error) {
 	var out []escapePlace
 	if machine == "" {
-		projects, err := s.ListProjects(ctx, a, false)
+		projects, err := s.projSvc.ListProjects(ctx, a, false)
 		if err != nil {
 			return nil, err
 		}
@@ -111,54 +142,20 @@ func (s *Service) escapeDuePlaces(ctx context.Context, a *Actor, machine string)
 		}
 		return out, nil
 	}
-	runners, err := s.ownerRunners(ctx, a.User.ID)
-	if err != nil || len(runners) == 0 {
-		return out, err
-	}
-	var matching []*Runner
-	for _, r := range runners {
-		if strings.EqualFold(r.Name, machine) {
-			matching = append(matching, r)
-		}
-	}
-	if len(matching) == 0 {
+	if s.hooks.MachinePlaces == nil {
 		return out, nil
 	}
-	rows, err := s.db.R.QueryContext(ctx, escapeMachinePlacesSQL, a.User.ID, machine, a.User.ID, machine)
+	places, err := s.hooks.MachinePlaces(ctx, a.User.ID, machine)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	hasTaggedRepo := map[int64]bool{}
-	for rows.Next() {
-		var pid int64
-		var repo, cwd string
-		if err := rows.Scan(&pid, &repo, &cwd); err != nil {
-			return nil, err
-		}
-		dir, ok := cleanDir(cwd)
-		if !ok {
-			continue
-		}
-		needs := jobNeeds{dir: dir}
-		allowed := false
-		for _, r := range matching {
-			if runnerCanTake(r, needs) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			continue
-		}
-		repo = strings.TrimSpace(repo)
+	for _, pl := range places {
+		repo := strings.TrimSpace(pl.Repo)
 		if repo != "" {
-			hasTaggedRepo[pid] = true
+			hasTaggedRepo[pl.ProjectID] = true
 		}
-		out = append(out, escapePlace{project: pid, repo: repo, dir: dir})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		out = append(out, escapePlace{project: pl.ProjectID, repo: repo, dir: pl.Dir})
 	}
 	// If a project has repo-tagged checkouts on this machine, drop legacy
 	// repo-less session rows for that project so historical records cannot
@@ -180,7 +177,7 @@ func (s *Service) escapeDuePlaces(ctx context.Context, a *Actor, machine string)
 // checkout to use) or for one repo (a person running it in a checkout). Each
 // repo gets its own slots: a project attaching a repo no runner has must not
 // use up the round.
-func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string, limit int) ([]*EscapeDue, error) {
+func (s *Service) EscapesDue(ctx context.Context, a *kernel.Actor, machine, repo string, limit int) ([]*EscapeDue, error) {
 	out := []*EscapeDue{}
 	if err := a.RequireHuman("tracing fixes on a machine"); err != nil {
 		return nil, err
@@ -196,7 +193,7 @@ func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string
 	var nPlaces, nDue int
 	defer func() {
 		if total := time.Since(began); total > escapesDueSlow {
-			s.log.WarnContext(ctx, "escapes due slow", "total", total.Round(time.Millisecond), "late", tLate.Round(time.Millisecond),
+			s.k.Log.WarnContext(ctx, "escapes due slow", "total", total.Round(time.Millisecond), "late", tLate.Round(time.Millisecond),
 				"places", tPlaces.Round(time.Millisecond), "due_queries", tDue.Round(time.Millisecond), "may_trace", tTrace.Round(time.Millisecond),
 				"place_rows", nPlaces, "due_rows", nDue, "out_rows", len(out), "machine", machine, "repo", repo)
 		}
@@ -214,7 +211,7 @@ func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string
 	tPlaces = time.Since(mark)
 	seen := map[int64]*EscapeDue{}
 	for _, pl := range places {
-		if s.requireProjectRole(ctx, s.db.R, a, pl.project, RoleEditor) != nil {
+		if s.projects.RequireRole(ctx, s.k.DB.R, a, pl.project, kernel.RoleEditor) != nil {
 			continue
 		}
 		wantRepo := repo
@@ -260,14 +257,14 @@ func (s *Service) EscapesDue(ctx context.Context, a *Actor, machine, repo string
 }
 
 const mayTraceFixSQL = `SELECT DISTINCT i.project_id FROM pull_requests p
-	CROSS JOIN external_links el ON ` + pullLinkFromPullSQL + ` JOIN issues i ON i.id = el.issue_id
-	WHERE p.id = ? AND ` + issueIsBugSQL
+	CROSS JOIN external_links el ON ` + PullLinkFromPullSQL + ` JOIN issues i ON i.id = el.issue_id
+	WHERE p.id = ? AND ` + IssueIsBugSQL
 
 // mayTraceFix says whether a may record this fix's trace. Its result becomes
 // the ledger of every project with a bug task on the fix, so a must be able
 // to edit them all.
-func (s *Service) mayTraceFix(ctx context.Context, a *Actor, pr int64) (bool, error) {
-	rows, err := s.db.R.QueryContext(ctx, mayTraceFixSQL, pr)
+func (s *Service) mayTraceFix(ctx context.Context, a *kernel.Actor, pr int64) (bool, error) {
+	rows, err := s.k.DB.R.QueryContext(ctx, mayTraceFixSQL, pr)
 	if err != nil {
 		return false, err
 	}
@@ -284,7 +281,7 @@ func (s *Service) mayTraceFix(ctx context.Context, a *Actor, pr int64) (bool, er
 		return false, err
 	}
 	for _, id := range projects {
-		if s.requireProjectRole(ctx, s.db.R, a, id, RoleEditor) != nil {
+		if s.projects.RequireRole(ctx, s.k.DB.R, a, id, kernel.RoleEditor) != nil {
 			return false, nil
 		}
 	}
@@ -308,21 +305,21 @@ func escapesDueSQL(repoSQL string) string {
 		SELECT p.id, p.repo, p.number, p.merge_sha, p.head_sha, p.base_ref, COALESCE(p.commits, 0) AS commits, MAX(i.created_at) AS filed,
 			COALESCE(p.merged_at, p.landed_at, p.updated_at) AS at
 		FROM issues i CROSS JOIN external_links el ON el.issue_id = i.id
-		CROSS JOIN pull_requests p ON ` + pullLinkFromLinkSQL + `
-		WHERE i.project_id = ? AND ` + issueIsBugSQL + ` AND (p.state = 'merged' OR p.landed_at IS NOT NULL)` + repoSQL + `
-			AND ` + fixUntracedSQL + `
-		GROUP BY p.id)) WHERE rn <= ` + itoa(escapesDuePerRep) + ` ORDER BY rn, id DESC`
+		CROSS JOIN pull_requests p ON ` + PullLinkFromLinkSQL + `
+		WHERE i.project_id = ? AND ` + IssueIsBugSQL + ` AND (p.state = 'merged' OR p.landed_at IS NOT NULL)` + repoSQL + `
+			AND ` + FixUntracedSQL + `
+		GROUP BY p.id)) WHERE rn <= ` + strconv.Itoa(escapesDuePerRep) + ` ORDER BY rn, id DESC`
 }
 
-func (s *Service) escapesDueIn(ctx context.Context, project int64, repo string) ([]*EscapeDue, error) {
-	args := []any{project}
+func (s *Service) escapesDueIn(ctx context.Context, projectID int64, repo string) ([]*EscapeDue, error) {
+	args := []any{projectID}
 	repoSQL := ""
 	if repo != "" {
 		repoSQL = escapeRepoSQL
 		args = append(args, repo)
 	}
 	// #nosec G202 -- repoSQL is fixed text and the cap a constant; values are bound
-	rows, err := s.db.R.QueryContext(ctx, escapesDueSQL(repoSQL), args...)
+	rows, err := s.k.DB.R.QueryContext(ctx, escapesDueSQL(repoSQL), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -373,22 +370,22 @@ func (in *FixTraceInput) validate() error {
 	switch in.Method {
 	case "szz", "context", "none":
 	default:
-		return invalid("method must be szz, context or none")
+		return kernel.Invalid("method must be szz, context or none")
 	}
 	if len(in.Introducers) > 50 || len(in.Files) > 1000 || len(in.Note) > 2000 || len(in.Machine) > 200 || len(in.Commit) > 64 || len(in.TriedMerge) > 64 {
-		return invalid("trace is too large")
+		return kernel.Invalid("trace is too large")
 	}
 	if in.Lines < 0 || in.Dropped < 0 {
-		return invalid("lines can't be negative")
+		return kernel.Invalid("lines can't be negative")
 	}
 	for _, it := range in.Introducers {
 		if it.Merge == "" || len(it.Merge) > 64 || len(it.Commit) > 64 || it.Lines < 0 || it.Share < 0 || it.Share > 1 || it.At < 0 {
-			return invalid("introducers has an invalid entry")
+			return kernel.Invalid("introducers has an invalid entry")
 		}
 	}
 	for _, f := range in.Files {
 		if f.Path == "" || len(f.Path) > 1024 || f.Lines < 0 {
-			return invalid("files has an invalid entry")
+			return kernel.Invalid("files has an invalid entry")
 		}
 	}
 	return nil
@@ -396,7 +393,7 @@ func (in *FixTraceInput) validate() error {
 
 // RecordFixTrace stores a runner's trace and the escapes it completes. A
 // later upload replaces an earlier one and the escapes made from it.
-func (s *Service) RecordFixTrace(ctx context.Context, a *Actor, in FixTraceInput) error {
+func (s *Service) RecordFixTrace(ctx context.Context, a *kernel.Actor, in FixTraceInput) error {
 	if err := a.RequireHuman("recording a fix's trace"); err != nil {
 		return err
 	}
@@ -408,13 +405,13 @@ func (s *Service) RecordFixTrace(ctx context.Context, a *Actor, in FixTraceInput
 		return err
 	}
 	if !allowed {
-		return notFound("pull request")
+		return kernel.NotFound("pull request")
 	}
 	tags, err := json.Marshal(escapeTags(in.Files))
 	if err != nil {
 		return err
 	}
-	return s.write(ctx, a, func(t *tx) error {
+	return s.k.Write(ctx, a, func(t *kernel.Tx) error {
 		var forge int64
 		var repo string
 		if err := t.QueryRowContext(ctx, `SELECT forge_id, repo FROM pull_requests WHERE id = ?`, in.PR).Scan(&forge, &repo); err != nil {
@@ -430,7 +427,7 @@ func (s *Service) RecordFixTrace(ctx context.Context, a *Actor, in FixTraceInput
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO fix_traces(pr_id, fix_sha, tried_merge, landed_at, method, note, lines, dropped, tags, machine, traced_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, in.PR, in.Commit, in.TriedMerge, in.LandedAt, in.Method, in.Note, in.Lines, in.Dropped, string(tags), in.Machine, s.nowMS()); err != nil {
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, in.PR, in.Commit, in.TriedMerge, in.LandedAt, in.Method, in.Note, in.Lines, in.Dropped, string(tags), in.Machine, s.k.NowMS()); err != nil {
 			return err
 		}
 		for _, it := range in.Introducers {
@@ -455,13 +452,13 @@ func (s *Service) RecordFixTrace(ctx context.Context, a *Actor, in FixTraceInput
 		if err := applyProof(ctx, t, in.PR); err != nil {
 			return err
 		}
-		return fillEscapes(ctx, t, s.nowMS(), in.PR)
+		return fillEscapes(ctx, t, s.k.NowMS(), in.PR)
 	})
 }
 
 // findIntroPR finds the pull request behind a candidate: by what it merged
 // as, else by the number in the commit's subject.
-func findIntroPR(ctx context.Context, t *tx, fix, forge int64, repo string, it FixIntroducerInput) (any, error) {
+func findIntroPR(ctx context.Context, t *kernel.Tx, fix, forge int64, repo string, it FixIntroducerInput) (any, error) {
 	var id int64
 	err := t.QueryRowContext(ctx, `SELECT id FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND merge_sha = ? LIMIT 1`, forge, repo, it.Merge).Scan(&id)
 	if err == sql.ErrNoRows && it.PR > 0 {
@@ -484,7 +481,8 @@ type missingEscape struct {
 	fixedAt, filedAt         int64
 }
 
-type rowQueryer interface {
+// RowQueryer is the minimal read-query surface shared by *sql.DB and *kernel.Tx.
+type RowQueryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
@@ -492,15 +490,15 @@ func missingEscapesSQL(prSQL string) string {
 	return `SELECT DISTINCT i.id, i.project_id, p.id, i.text_agent, i.reporter_agent, i.outside, i.title, i.description,
 			COALESCE(p.merged_at, p.landed_at, NULLIF(ft.landed_at, 0), ft.traced_at), i.created_at
 		FROM fix_traces ft CROSS JOIN pull_requests p ON p.id = ft.pr_id
-		CROSS JOIN external_links el ON ` + pullLinkFromPullSQL + ` JOIN issues i ON i.id = el.issue_id
-		WHERE ft.fix_sha != '' AND ` + issueIsBugSQL + prSQL + `
+		CROSS JOIN external_links el ON ` + PullLinkFromPullSQL + ` JOIN issues i ON i.id = el.issue_id
+		WHERE ft.fix_sha != '' AND ` + IssueIsBugSQL + prSQL + `
 			AND NOT EXISTS (SELECT 1 FROM escapes e WHERE e.issue_id = i.id AND e.pr_id = p.id)
-		LIMIT ` + itoa(escapeLateMax)
+		LIMIT ` + strconv.Itoa(escapeLateMax)
 }
 
 // missingEscapes are bug-task links to traced fixes with no escape yet. pr 0
 // means any fix.
-func missingEscapes(ctx context.Context, q rowQueryer, pr int64) ([]*missingEscape, error) {
+func missingEscapes(ctx context.Context, q RowQueryer, pr int64) ([]*missingEscape, error) {
 	args := []any{}
 	prSQL := ""
 	if pr != 0 {
@@ -524,8 +522,8 @@ func missingEscapes(ctx context.Context, q rowQueryer, pr int64) ([]*missingEsca
 	return out, rows.Err()
 }
 
-func (s *Service) fillLateEscapes(ctx context.Context, a *Actor) error {
-	late, err := missingEscapes(ctx, s.db.R, 0)
+func (s *Service) fillLateEscapes(ctx context.Context, a *kernel.Actor) error {
+	late, err := missingEscapes(ctx, s.k.DB.R, 0)
 	if err != nil || len(late) == 0 {
 		return err
 	}
@@ -547,9 +545,9 @@ func (s *Service) fillLateEscapes(ctx context.Context, a *Actor) error {
 	if len(prs) == 0 {
 		return nil
 	}
-	return s.write(ctx, a, func(t *tx) error {
+	return s.k.Write(ctx, a, func(t *kernel.Tx) error {
 		for _, pr := range prs {
-			if err := fillEscapes(ctx, t, s.nowMS(), pr); err != nil {
+			if err := fillEscapes(ctx, t, s.k.NowMS(), pr); err != nil {
 				return err
 			}
 		}
@@ -558,7 +556,7 @@ func (s *Service) fillLateEscapes(ctx context.Context, a *Actor) error {
 }
 
 // fillEscapes adds the escapes a trace (or a late link to one) completes.
-func fillEscapes(ctx context.Context, t *tx, now, pr int64) error {
+func fillEscapes(ctx context.Context, t *kernel.Tx, now, pr int64) error {
 	todo, err := missingEscapes(ctx, t, pr)
 	if err != nil {
 		return err
@@ -596,7 +594,7 @@ func fillEscapes(ctx context.Context, t *tx, now, pr int64) error {
 	return nil
 }
 
-func findingFactsOf(ctx context.Context, t *tx, m *missingEscape) (findingFacts, error) {
+func findingFactsOf(ctx context.Context, t *kernel.Tx, m *missingEscape) (findingFacts, error) {
 	f := findingFacts{textAgent: m.textAgent, reporterAgent: m.reporterAgent, outside: m.outside, title: m.title, description: m.description}
 	rows, err := t.QueryContext(ctx, `SELECT l.name FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = ?`, m.issue)
 	if err != nil {
@@ -616,7 +614,7 @@ func findingFactsOf(ctx context.Context, t *tx, m *missingEscape) (findingFacts,
 	}
 	var name sql.NullString
 	err = t.QueryRowContext(ctx, `SELECT a.name FROM events e JOIN automations a ON a.id = e.via_automation
-		WHERE e.issue_id = ? AND e.kind = ? ORDER BY e.id LIMIT 1`, m.issue, EvIssueCreated).Scan(&name)
+		WHERE e.issue_id = ? AND e.kind = ? ORDER BY e.id LIMIT 1`, m.issue, evIssueCreated).Scan(&name)
 	if err != nil && err != sql.ErrNoRows {
 		return f, err
 	}
@@ -759,18 +757,21 @@ type EscapeQuery struct {
 	Limit   int
 }
 
-func (s *Service) escapeProjects(ctx context.Context, a *Actor, key string) ([]int64, error) {
+func (s *Service) escapeProjects(ctx context.Context, a *kernel.Actor, key string) ([]int64, error) {
 	if key != "" {
-		p, err := s.projectByKey(ctx, key)
+		p, err := s.projects.ByKey(ctx, s.k.DB.R, key)
 		if err != nil {
-			return nil, notFound("project")
+			if errors.Is(err, kernel.ErrNotFound) {
+				return nil, kernel.NotFound("project")
+			}
+			return nil, err
 		}
-		if err := s.requireProjectRole(ctx, s.db.R, a, p.ID, RoleViewer); err != nil {
+		if err := s.projects.RequireRole(ctx, s.k.DB.R, a, p.ID, kernel.RoleViewer); err != nil {
 			return nil, err
 		}
 		return []int64{p.ID}, nil
 	}
-	projects, err := s.ListProjects(ctx, a, true)
+	projects, err := s.projSvc.ListProjects(ctx, a, true)
 	if err != nil {
 		return nil, err
 	}
@@ -783,7 +784,7 @@ func (s *Service) escapeProjects(ctx context.Context, a *Actor, key string) ([]i
 
 // escapeRows loads the ledger, newest first. A task since retyped away from
 // bug drops out, and each project is the reader's to see.
-func (s *Service) escapeRows(ctx context.Context, a *Actor, q EscapeQuery) ([]*Escape, error) {
+func (s *Service) escapeRows(ctx context.Context, a *kernel.Actor, q EscapeQuery) ([]*Escape, error) {
 	ids, err := s.escapeProjects(ctx, a, q.Project)
 	if err != nil || len(ids) == 0 {
 		return nil, err
@@ -799,7 +800,7 @@ func (s *Service) escapeRows(ctx context.Context, a *Actor, q EscapeQuery) ([]*E
 	if limit <= 0 || limit > escapeRowsMax {
 		limit = escapeRowsMax
 	}
-	args := append(int64Args(ids), s.now().AddDate(0, 0, -days).UnixMilli())
+	args := append(kernel.Int64Args(ids), s.k.Now().AddDate(0, 0, -days).UnixMilli())
 	where := ""
 	if q.Repo != "" {
 		where += ` AND p.repo = ? COLLATE NOCASE`
@@ -808,14 +809,14 @@ func (s *Service) escapeRows(ctx context.Context, a *Actor, q EscapeQuery) ([]*E
 	if q.Key != "" {
 		cut := strings.LastIndex(q.Key, "-")
 		if cut < 1 {
-			return nil, invalid("key must look like WP-12")
+			return nil, kernel.Invalid("key must look like WP-12")
 		}
 		where += ` AND pj.key = ? AND i.number = ?`
 		args = append(args, q.Key[:cut], q.Key[cut+1:])
 	}
 	args = append(args, limit)
 	// #nosec G202 -- where is built from fixed conditions; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT e.issue_id, e.pr_id, pj.key || '-' || i.number, i.title, p.repo, p.number, e.stage, e.detector,
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT e.issue_id, e.pr_id, pj.key || '-' || i.number, i.title, p.repo, p.number, e.stage, e.detector,
 			COALESCE(ft.method, ''), COALESCE(ft.note, ''), COALESCE(ft.tags, '[]'), e.intro_merge, COALESCE(e.intro_pr_id, 0),
 			COALESCE(ip.number, (SELECT fi.intro_number FROM fix_trace_introducers fi WHERE fi.pr_id = e.pr_id AND fi.merge_sha = e.intro_merge), 0),
 			e.confidence, e.days_lived, e.fixed_at, COALESCE(fp.outcome, ''), COALESCE(fp.failed, '[]'),
@@ -823,7 +824,7 @@ func (s *Service) escapeRows(ctx context.Context, a *Actor, q EscapeQuery) ([]*E
 		FROM escapes e JOIN issues i ON i.id = e.issue_id JOIN projects pj ON pj.id = e.project_id
 		JOIN pull_requests p ON p.id = e.pr_id LEFT JOIN fix_traces ft ON ft.pr_id = e.pr_id
 		LEFT JOIN pull_requests ip ON ip.id = e.intro_pr_id LEFT JOIN fix_proofs fp ON fp.pr_id = e.pr_id
-		WHERE e.project_id IN (`+placeholders(len(ids))+`) AND `+issueIsBugSQL+` AND e.fixed_at >= ?`+where+`
+		WHERE e.project_id IN (`+kernel.Placeholders(len(ids))+`) AND `+IssueIsBugSQL+` AND e.fixed_at >= ?`+where+`
 		ORDER BY e.fixed_at DESC, e.id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
@@ -856,7 +857,7 @@ func (s *Service) escapeRows(ctx context.Context, a *Actor, q EscapeQuery) ([]*E
 
 // EscapeList is the ledger's rows, with every candidate cause when asked for
 // one task.
-func (s *Service) EscapeList(ctx context.Context, a *Actor, q EscapeQuery) ([]*Escape, error) {
+func (s *Service) EscapeList(ctx context.Context, a *kernel.Actor, q EscapeQuery) ([]*Escape, error) {
 	if q.Key != "" && q.Days <= 0 {
 		q.Days = escapeDaysMax
 	}
@@ -868,7 +869,7 @@ func (s *Service) EscapeList(ctx context.Context, a *Actor, q EscapeQuery) ([]*E
 		return list, err
 	}
 	for _, e := range list {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT merge_sha, commit_sha, COALESCE((SELECT p.number FROM pull_requests p WHERE p.id = fi.intro_pr_id), fi.intro_number),
+		rows, err := s.k.DB.R.QueryContext(ctx, `SELECT merge_sha, commit_sha, COALESCE((SELECT p.number FROM pull_requests p WHERE p.id = fi.intro_pr_id), fi.intro_number),
 			lines, share, confidence, at FROM fix_trace_introducers fi WHERE fi.pr_id = ? ORDER BY confidence DESC, at DESC`, e.pr)
 		if err != nil {
 			return nil, err
@@ -1010,7 +1011,7 @@ func escapeChains(rows []*Escape) (int, [][]string) {
 }
 
 // EscapeSummary is the ledger's numbers over the last q.Days days.
-func (s *Service) EscapeSummary(ctx context.Context, a *Actor, q EscapeQuery) (*EscapeStats, error) {
+func (s *Service) EscapeSummary(ctx context.Context, a *kernel.Actor, q EscapeQuery) (*EscapeStats, error) {
 	q.Key, q.Limit = "", escapeRowsMax
 	if q.Days <= 0 {
 		q.Days = 90
@@ -1084,11 +1085,11 @@ func (s *Service) escapeReopens(ctx context.Context, rows []*Escape) (int, error
 	for id := range first {
 		ids = append(ids, id)
 	}
-	args := append([]any{EvIssueStatus, CatDone, CatCanceled, CatDone, CatCanceled}, int64Args(ids)...)
+	args := append([]any{evIssueStatus, project.CatDone, project.CatCanceled, project.CatDone, project.CatCanceled}, kernel.Int64Args(ids)...)
 	// #nosec G202 -- only placeholders are added
-	res, err := s.db.R.QueryContext(ctx, `SELECT issue_id, created_at FROM events WHERE kind = ?
+	res, err := s.k.DB.R.QueryContext(ctx, `SELECT issue_id, created_at FROM events WHERE kind = ?
 		AND json_extract(data, '$.old_category') IN (?, ?) AND json_extract(data, '$.new_category') NOT IN (?, ?)
-		AND issue_id IN (`+placeholders(len(ids))+`)`, args...)
+		AND issue_id IN (`+kernel.Placeholders(len(ids))+`)`, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -1109,17 +1110,17 @@ func (s *Service) escapeReopens(ctx context.Context, rows []*Escape) (int, error
 // escapesPendingSQL counts the fixes escapesDueSQL would list, in n projects.
 func escapesPendingSQL(n int, repoSQL string) string {
 	return `SELECT COUNT(DISTINCT p.id) FROM issues i CROSS JOIN external_links el ON el.issue_id = i.id
-		CROSS JOIN pull_requests p ON ` + pullLinkFromLinkSQL + `
-		WHERE i.project_id IN (` + placeholders(n) + `) AND ` + issueIsBugSQL + ` AND (p.state = 'merged' OR p.landed_at IS NOT NULL)` + repoSQL + `
-			AND ` + fixUntracedSQL
+		CROSS JOIN pull_requests p ON ` + PullLinkFromLinkSQL + `
+		WHERE i.project_id IN (` + kernel.Placeholders(n) + `) AND ` + IssueIsBugSQL + ` AND (p.state = 'merged' OR p.landed_at IS NOT NULL)` + repoSQL + `
+			AND ` + FixUntracedSQL
 }
 
-func (s *Service) escapesPending(ctx context.Context, a *Actor, q EscapeQuery) (int, error) {
+func (s *Service) escapesPending(ctx context.Context, a *kernel.Actor, q EscapeQuery) (int, error) {
 	ids, err := s.escapeProjects(ctx, a, q.Project)
 	if err != nil || len(ids) == 0 {
 		return 0, err
 	}
-	args := int64Args(ids)
+	args := kernel.Int64Args(ids)
 	repo := ""
 	if q.Repo != "" {
 		repo = escapeRepoSQL
@@ -1127,7 +1128,7 @@ func (s *Service) escapesPending(ctx context.Context, a *Actor, q EscapeQuery) (
 	}
 	n := 0
 	// #nosec G202 -- repo is fixed text; values are bound
-	err = s.db.R.QueryRowContext(ctx, escapesPendingSQL(len(ids), repo), args...).Scan(&n)
+	err = s.k.DB.R.QueryRowContext(ctx, escapesPendingSQL(len(ids), repo), args...).Scan(&n)
 	return n, err
 }
 
@@ -1146,9 +1147,9 @@ type EscapeFiles struct {
 }
 
 // EscapeFilesFor reports the ledger's per-file counts for one repo.
-func (s *Service) EscapeFilesFor(ctx context.Context, a *Actor, repo string) (*EscapeFiles, error) {
+func (s *Service) EscapeFilesFor(ctx context.Context, a *kernel.Actor, repo string) (*EscapeFiles, error) {
 	if repo == "" {
-		return nil, invalid("repo is required")
+		return nil, kernel.Invalid("repo is required")
 	}
 	out := &EscapeFiles{Files: []EscapeFile{}}
 	ids, err := s.escapeProjects(ctx, a, "")
@@ -1156,14 +1157,14 @@ func (s *Service) EscapeFilesFor(ctx context.Context, a *Actor, repo string) (*E
 		return out, err
 	}
 	base := `FROM escapes e JOIN issues i ON i.id = e.issue_id JOIN pull_requests p ON p.id = e.pr_id
-		WHERE e.project_id IN (` + placeholders(len(ids)) + `) AND ` + issueIsBugSQL + ` AND p.repo = ? COLLATE NOCASE`
-	args := append(int64Args(ids), repo)
-	if err := s.db.R.QueryRowContext(ctx, `SELECT COUNT(DISTINCT e.pr_id) `+base+`
+		WHERE e.project_id IN (` + kernel.Placeholders(len(ids)) + `) AND ` + IssueIsBugSQL + ` AND p.repo = ? COLLATE NOCASE`
+	args := append(kernel.Int64Args(ids), repo)
+	if err := s.k.DB.R.QueryRowContext(ctx, `SELECT COUNT(DISTINCT e.pr_id) `+base+`
 		AND EXISTS (SELECT 1 FROM fix_trace_files tf WHERE tf.pr_id = e.pr_id)`, args...).Scan(&out.Total); err != nil {
 		return nil, err
 	}
 	// #nosec G202 -- only placeholders and the fixed bug condition are added; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.path, COUNT(DISTINCT e.pr_id), MAX(e.fixed_at) FROM fix_trace_files f
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT f.path, COUNT(DISTINCT e.pr_id), MAX(e.fixed_at) FROM fix_trace_files f
 		JOIN (SELECT e.pr_id, e.fixed_at `+base+`) e ON e.pr_id = f.pr_id GROUP BY f.path`, args...)
 	if err != nil {
 		return nil, err

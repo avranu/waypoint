@@ -492,6 +492,13 @@ func (s *Service) autoArm(ctx context.Context, prID int64) bool {
 		} else if whyBlock != "" {
 			return false
 		}
+		if conflicts, derr := s.duplicateConflictsForPR(ctx, ctx, pr, false); derr != nil {
+			s.log.WarnContext(ctx, "auto-arm: check duplicate issue PRs; failing closed", "pr", pr.ID, "err", derr)
+			return false
+		} else if len(conflicts) > 0 {
+			s.log.InfoContext(ctx, "auto-arm: skipped duplicate issue PR", "repo", pr.Repo, "number", pr.Number, "issue", conflicts[0].IssueKey)
+			return false
+		}
 		return s.armBySetting(ctx, pr)
 	}
 	return pr.ArmedAt != nil

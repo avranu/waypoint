@@ -20,9 +20,11 @@ wp ship opens one, arms it and babysits it: Waypoint merges it when CI and
 the review gate (waypoint/review) are green, and sends a fresh session for
 failures and review comments. wp pr wait N exits 0 ready/merged, 1 check
 failed, 2 conflicts, 3 review, 4 timeout. A false-positive finding: wp pr
-dismiss ID -m WHY.`,
+dismiss ID -m WHY. Replacing a PR: wp pr supersede N --by M (atomic — never
+comment "superseded" and close separately on the forge).`,
 	examples: []string{"wp pr", "wp pr show 12", "wp pr check 12", "wp pr log 12", "wp pr wait 12 --merge", "wp pr todo 12", `wp pr ack c3 --reject -m "the caller validates it"`,
 		"wp pr fixed c4", "wp pr comments 12", `wp pr reply c5 -m "done in 3f2a9c1"`, `wp pr resolve c5 -m "done in 3f2a9c1"`, "wp pr merge 12 --when-ready --style squash", "wp pr merge 12",
+		"wp pr supersede 12 --by 15",
 		`wp pr dismiss 280 -m "the browser loads it as a subresource; the CSP only applies to documents"`},
 	run: cmdPRList,
 }
@@ -597,6 +599,7 @@ func cmdPRMerge(c *cli, args []string) error {
 	repo := fs.String("repo", "", "the `REPO` (owner/name), if the number is ambiguous")
 	whenReady := fs.Bool("when-ready", false, "merge as soon as it is ready")
 	disarm := fs.Bool("disarm", false, "take merge when ready off")
+	allowDuplicate := fs.Bool("allow-duplicate", false, "arm even if a linked issue already has another non-stacked open pull request in the same repo")
 	style := fs.String("style", "", "`STYLE`: merge, squash or rebase (default: the repo's)")
 	keep := fs.Bool("keep-branch", false, "don't delete the branch afterwards")
 	msg := fs.String("message", "", "the commit `MESSAGE` body")
@@ -618,7 +621,7 @@ func cmdPRMerge(c *cli, args []string) error {
 			c.println(fmt.Sprintf("%s#%d no longer merges when ready.", d.Repo, d.Number))
 			return nil
 		}
-		body := map[string]any{"when_ready": *whenReady, "style": *style, "title": *title, "message": *msg}
+		body := map[string]any{"when_ready": *whenReady, "allow_duplicate": *allowDuplicate, "style": *style, "title": *title, "message": *msg}
 		if *keep {
 			body["delete_branch"] = false
 		}

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // PR is an open pull request as the rule sees it.
@@ -31,6 +32,18 @@ type Move struct {
 	From, To string
 	Why      Reason
 	By       int // the pull request whose number it clashes with (WhyPR, WhyLine)
+}
+
+// Duplicate is a numbered file whose (directory, non-numeric suffix) already
+// exists on the base branch or in an earlier open pull request (WP-2512).
+// Plan does not emit a Move for it so identically-suffixed migrations across
+// duplicate PRs are surfaced rather than silently renumbered.
+type Duplicate struct {
+	PR       int64
+	File     string // clashing file path in PR
+	Existing string // matching file path on base or in the earlier pull request
+	Why      Reason // WhyBase or WhyPR
+	By       int    // conflicting pull request number (0 when Why == WhyBase)
 }
 
 type Reason int
@@ -55,6 +68,31 @@ func FileNumber(p string) (n, width int, ok bool) {
 	return n, width, true
 }
 
+// FileSuffix returns the cleaned directory and lower-cased non-numeric suffix
+// of a numbered file (e.g. "internal/db/migrations", "_periodic_reviews.sql").
+// It returns ok=false when p is not a numbered file or has no descriptive stem
+// beyond its leading digits and file extension (e.g. "0007.sql").
+func FileSuffix(p string) (dir, suffix string, ok bool) {
+	_, width, numOK := FileNumber(p)
+	if !numOK {
+		return "", "", false
+	}
+	b := path.Base(p)
+	rest := b[width:]
+	stem := strings.TrimSuffix(rest, path.Ext(b))
+	hasWord := false
+	for _, r := range stem {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasWord = true
+			break
+		}
+	}
+	if !hasWord {
+		return "", "", false
+	}
+	return path.Dir(p), strings.ToLower(rest), true
+}
+
 // withNumber is p with its number replaced by n, in the width it had; false
 // when n needs more digits, which would put the file after others in the
 // sort that names give.
@@ -69,19 +107,36 @@ func withNumber(p string, n int) (string, bool) {
 
 // Plan says which files to rename. base lists the numbered files on
 // the base's tip. Pull requests are taken in the merge line's order, then those
-// outside it, the Fixed ones first, each group by number. A file breaks the
-// rule when its number is not above the base's highest, is one an earlier pull
-// request adds, or (in the line) is not above the highest a line member ahead
-// adds. It and the pull request's later files
-// move to numbers above everything on the base and in open pull requests, so a
-// rename never makes a pull request outside the line break the rule. A file
-// whose new number would not fit its width is not moved, nor are the pull
-// request's later files: stuck lists them.
-func Plan(base []string, prs []PR) (moves []Move, stuck []string) {
+// outside it, the Fixed ones first, each group by number. A file whose
+// (directory, non-numeric suffix) already exists on the base or in an earlier
+// open pull request is never renumbered and is reported in dups instead
+// (WP-2512). Otherwise a file breaks the rule when its number is not above the
+// base's highest, is one an earlier pull request adds, or (in the line) is not
+// above the highest a line member ahead adds. It and the pull request's later
+// non-duplicate files move to numbers above everything on the base and in open
+// pull requests, so a rename never makes a pull request outside the line break
+// the rule. A file whose new number would not fit its width is not moved, nor
+// are the pull request's later files: stuck lists them.
+func Plan(base []string, prs []PR) (moves []Move, stuck []string, dups []Duplicate) {
+	type suffixKey struct {
+		dir, suffix string
+	}
+	type suffixOwner struct {
+		path string
+		why  Reason
+		by   int
+	}
+	seenSuffix := map[suffixKey]suffixOwner{}
 	maxBase := 0
 	for _, p := range base {
 		if n, _, ok := FileNumber(p); ok {
 			maxBase = max(maxBase, n)
+			if dir, suf, sok := FileSuffix(p); sok {
+				k := suffixKey{dir, suf}
+				if _, exists := seenSuffix[k]; !exists {
+					seenSuffix[k] = suffixOwner{path: p, why: WhyBase}
+				}
+			}
 		}
 	}
 	top := maxBase
@@ -124,10 +179,27 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string) {
 	})
 	taken := map[int]int{} // number → the pull request (number) of the earlier one that adds it
 	lineMax, lineBy := 0, 0
+	type suffixClaim struct {
+		k    suffixKey
+		path string
+	}
 	for _, pr := range order {
 		fs := adds[pr.ID]
+		var prSuffixes []suffixClaim
+		inPRSuffix := map[suffixKey]string{}
 		if pr.Fixed {
 			for _, f := range fs {
+				if dir, suf, sok := FileSuffix(f.path); sok {
+					k := suffixKey{dir, suf}
+					if owner, exists := seenSuffix[k]; exists {
+						dups = append(dups, Duplicate{PR: pr.ID, File: f.path, Existing: owner.path, Why: owner.why, By: owner.by})
+					} else if prev, dupInPR := inPRSuffix[k]; dupInPR {
+						dups = append(dups, Duplicate{PR: pr.ID, File: f.path, Existing: prev, Why: WhyPR, By: pr.Number})
+					} else {
+						inPRSuffix[k] = f.path
+						prSuffixes = append(prSuffixes, suffixClaim{k: k, path: f.path})
+					}
+				}
 				if _, ok := taken[f.n]; !ok {
 					taken[f.n] = pr.Number
 				}
@@ -135,11 +207,31 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string) {
 					lineMax, lineBy = f.n, pr.Number
 				}
 			}
+			for _, sc := range prSuffixes {
+				if _, exists := seenSuffix[sc.k]; !exists {
+					seenSuffix[sc.k] = suffixOwner{path: sc.path, why: WhyPR, by: pr.Number}
+				}
+			}
 			continue
 		}
 		moved, blocked := false, false
 		var final []int
 		for _, f := range fs {
+			if dir, suf, sok := FileSuffix(f.path); sok {
+				k := suffixKey{dir, suf}
+				if owner, exists := seenSuffix[k]; exists {
+					dups = append(dups, Duplicate{PR: pr.ID, File: f.path, Existing: owner.path, Why: owner.why, By: owner.by})
+					final = append(final, f.n) // keep its number unmoved
+					continue
+				}
+				if prev, dupInPR := inPRSuffix[k]; dupInPR {
+					dups = append(dups, Duplicate{PR: pr.ID, File: f.path, Existing: prev, Why: WhyPR, By: pr.Number})
+					final = append(final, f.n) // keep its number unmoved
+					continue
+				}
+				inPRSuffix[k] = f.path
+				prSuffixes = append(prSuffixes, suffixClaim{k: k, path: f.path})
+			}
 			n, why, by := f.n, WhyAfter, 0
 			if !moved {
 				t, dup := taken[n]
@@ -174,6 +266,11 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string) {
 				lineMax, lineBy = n, pr.Number
 			}
 		}
+		for _, sc := range prSuffixes {
+			if _, exists := seenSuffix[sc.k]; !exists {
+				seenSuffix[sc.k] = suffixOwner{path: sc.path, why: WhyPR, by: pr.Number}
+			}
+		}
 	}
-	return moves, stuck
+	return moves, stuck, dups
 }

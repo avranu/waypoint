@@ -193,10 +193,15 @@ type RequestSession struct {
 }
 
 // RequestRunner says whether a runner of the person looking is online on the
-// request's machine (WP-D17), so the page can offer it.
+// request's machine (WP-D17) and, for changes, whether it can apply in the
+// request's directory so the page can choose the right default (WP-904).
 type RequestRunner struct {
-	Machine string `json:"machine"`
-	Online  bool   `json:"online"`
+	Machine     string   `json:"machine"`
+	Online      bool     `json:"online"`
+	Dir         string   `json:"dir,omitempty"`
+	Allowed     *bool    `json:"allowed,omitempty"`
+	JobWorktree bool     `json:"job_worktree,omitempty"`
+	AllowedDirs []string `json:"allowed_dirs,omitempty"`
 }
 
 // Request is something an agent asks of a person.
@@ -940,12 +945,46 @@ func (s *Service) getRequest(ctx context.Context, actor *Actor, ref string, wait
 	}
 }
 
-// fillRunner says whether the actor has a runner online on the request's machine.
+// fillRunner says whether the actor has a runner online on the request's
+// machine and, for changes, whether the target directory is allowed or a
+// temporary runner job worktree (WP-904).
 func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 	if r.Session == nil || (r.Kind != RequestChange && r.Kind != RequestCommand && r.Kind != RequestAction) || !r.CanDecide {
 		return
 	}
-	r.Runner = &RequestRunner{Machine: r.Session.Machine, Online: runnerOnline(ctx, s, actor.ID(), r.Session.Machine)}
+	rn := s.runnerOnMachine(ctx, actor.ID(), r.Session.Machine)
+	online := rn != nil && rn.Online
+	if rn == nil {
+		// Tests may stub runnerOnline without registering a runner row.
+		online = runnerOnline(ctx, s, actor.ID(), r.Session.Machine)
+	}
+	rr := &RequestRunner{
+		Machine: r.Session.Machine,
+		Online:  online,
+	}
+	if rn != nil {
+		rr.AllowedDirs = rn.AllowedDirs
+	}
+	if r.Kind == RequestChange {
+		dir, _ := changeTargetDir(r)
+		rr.Dir = dir
+		if clean, isWT := isJobWorktree(dir, rn); isWT {
+			f := false
+			rr.Dir = clean
+			rr.Allowed = &f
+			rr.JobWorktree = true
+		} else if rn != nil && dir != "" {
+			if clean, valid := cleanDir(dir); valid {
+				rr.Dir = clean
+				ok := dirAllowed(clean, rn.AllowedDirs)
+				rr.Allowed = &ok
+			} else {
+				ok := dirAllowed(dir, rn.AllowedDirs)
+				rr.Allowed = &ok
+			}
+		}
+	}
+	r.Runner = rr
 }
 
 var toolNameRE = lazyre.New(`^[A-Za-z0-9_.:*-]{1,100}$`)
@@ -2061,6 +2100,31 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 				}
 				if in.ApplyPath == "pr" && len(r.files) > 0 && r.files[0].Outside {
 					return invalid("%s changes files outside any git repository, so there is no pull request to open; approve it with --apply runner", r.Code)
+				}
+				// A job worktree is gone when its job ends, so the runner can
+				// never apply there, and an online runner that doesn't allow
+				// the directory can't either (audit 5211.2). Refuse that
+				// choice only while a pull request can be opened instead: with
+				// nowhere else to send the person, the approval is recorded
+				// and applying fails with the reason, which the agent is told
+				// (audit 5211.1).
+				if in.ApplyPath == "runner" && s.canOpenPR(ctx, t, actor, r) {
+					var machine, dir string
+					if r.sessionID.Valid {
+						if err := t.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&machine, &dir); err != nil && !errors.Is(err, sql.ErrNoRows) {
+							return err
+						}
+					}
+					var rn *Runner
+					if machine != "" {
+						rn = s.runnerOnMachine(ctx, actor.ID(), machine)
+					}
+					if clean, isWT := isJobWorktree(dir, rn); isWT {
+						return invalid("%s was filed from temporary runner job worktree %s, which is removed when the job ends; open a pull request instead (--apply pr)", r.Code, clean)
+					}
+					if rn != nil && rn.Online && dir != "" && !dirAllowed(dir, rn.AllowedDirs) {
+						return invalid("%s can't be applied on %s, whose runner doesn't allow %s (it allows %s); open a pull request instead (--apply pr), or start the runner with --allow and approve again", r.Code, rn.Name, dir, orNone(rn.AllowedDirs))
+					}
 				}
 			}
 		case "deny":

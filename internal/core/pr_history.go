@@ -301,6 +301,16 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 			if r, ok := parseRelay(a.Body); ok && isCodeRabbitBotLogin(r.author) {
 				row.body = r.header
 			}
+		} else if a.kind == "commented" {
+			// Preserve only a canonical, sanitized superseded marker (never raw
+			// prose) when a trusted internal commenter not listed in
+			// forge_people (e.g., active project editor, PR's own internal
+			// author, or trusted bot) posts a superseded comment (WP-2513).
+			if ref, ok := extractSupersededRef(a.Body); ok {
+				if trusted, terr := s.isTrustedSupersedeCommenter(ctx, f, projectID, pr, a.Author, row.own); terr == nil && trusted {
+					row.body = formatCanonicalSupersededNote(ref)
+				}
+			}
 		}
 	}
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
