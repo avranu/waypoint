@@ -268,7 +268,29 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	if existing != 0 {
 		if in.holdOnly {
-			return &OpenPRResult{Existing: true}, nil
+			pr, err := s.GetPullRequest(ctx, actor, existing)
+			if err != nil {
+				return nil, err
+			}
+			return &OpenPRResult{Existing: true, Pull: pr}, nil
+		}
+		if in.expectedHeadSHA != "" {
+			f, err := s.forgeByID(ctx, pick.ForgeID)
+			if err != nil {
+				return nil, err
+			}
+			tip, err := s.pinnedTip(fctx, f, pick.Repo, in)
+			if err != nil {
+				return nil, err
+			}
+			headAsked = true
+			if !sameSHA(tip, in.expectedHeadSHA) {
+				pr, err := s.GetPullRequest(ctx, actor, existing)
+				if err != nil {
+					return nil, err
+				}
+				return &OpenPRResult{Existing: true, Pull: pr, HeadMoved: tip, HeadUnverified: true}, nil
+			}
 		}
 		res.Existing = true
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
@@ -326,6 +348,17 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true
 		}
+		if in.holdOnly {
+			// A pull request already open on the forge (not recorded open here
+			// yet) is at the unchecked holdOnly commit too: record it with
+			// Merge automatically declined and return it so shipOpen can
+			// disarm and avoid scheduling a stray pre-PR round (audit 5239.1).
+			if pr, err := s.recordOpenBranchPRsOnForge(ctx, fctx, actor, p.ID, f, pick.Repo, in.Head, base, stackedOn); err != nil {
+				return nil, err
+			} else if pr != nil {
+				return &OpenPRResult{Existing: true, Pull: pr}, nil
+			}
+		}
 		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, 0)
 		if err != nil {
 			return nil, err
@@ -358,21 +391,19 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return nil, err
 		}
 		if tip != "" && !sameSHA(tip, in.expectedHeadSHA) {
-			// Nothing is opened for a commit the review didn't read. One the
-			// forge already has open from the branch (not recorded open here,
-			// so openFrom missed it) is at that commit: it is recorded with
-			// Merge automatically declined, as the race during CreatePR below
-			// is, so no later read of it arms it (reviews c10615, c10616).
+			// Nothing is opened for a commit the review didn't read. Any pull
+			// request the forge already has open from the branch (not recorded
+			// open here, so openFrom missed it) is at that commit: it is
+			// recorded with Merge automatically declined, as the race during
+			// CreatePR below is, so no later read of it arms it (reviews c10615,
+			// c10616).
 			moved := &OpenPRResult{HeadMoved: tip}
-			if open := s.openOnForge(fctx, f, pick.Repo, in.Head, base); open != nil {
-				id, err := s.recordOpened(ctx, actor, p.ID, f, pick.Repo, open, true, stackedOn, true)
-				if err != nil {
-					return nil, err
-				}
-				moved.Existing, moved.HeadUnverified = true, true
-				if moved.Pull, err = s.GetPullRequest(ctx, actor, id); err != nil {
-					return nil, err
-				}
+			pr, err := s.recordOpenBranchPRsOnForge(ctx, fctx, actor, p.ID, f, pick.Repo, in.Head, base, stackedOn)
+			if err != nil {
+				return nil, err
+			}
+			if pr != nil {
+				moved.Existing, moved.HeadUnverified, moved.Pull = true, true, pr
 			}
 			return moved, nil
 		}
@@ -745,29 +776,65 @@ const openPRBudget = 50 * time.Second
 // openOnForge is the open pull request from head into base the forge
 // lists, or nil: one opened by an attempt whose answer never came.
 func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base string) *ForgePR {
-	var prs []*ForgePR
-	if hf, ok := s.Forges.(ForgeHeadPRFinder); ok {
-		list, err := hf.OpenPRsFromHead(ctx, f, repo, head)
-		if err != nil {
-			return nil
-		}
-		prs = list
-	} else if pl, ok := s.Forges.(ForgePRLister); ok {
-		list, err := pl.ListPRs(ctx, f, repo)
-		if err != nil {
-			return nil
-		}
-		prs = list
-	} else {
+	prs, err := s.openBranchPRsOnForge(ctx, f, repo, head)
+	if err != nil {
 		return nil
 	}
 	for _, fp := range prs {
-		if fp.HeadRef == head && fp.BaseRef == base && (fp.State == "open" || fp.State == "draft") &&
-			!isForkPR(fp, repo) {
+		if fp.BaseRef == base {
 			return fp
 		}
 	}
 	return nil
+}
+
+// openBranchPRsOnForge lists every open or draft same-repo pull request on the
+// forge whose head branch is head (regardless of base). A forge client that
+// cannot list pull requests returns nil, nil; a forge error is returned so
+// moved-head disarm paths fail closed and retry instead of missing an open PR.
+func (s *Service) openBranchPRsOnForge(ctx context.Context, f *Forge, repo, head string) ([]*ForgePR, error) {
+	var list []*ForgePR
+	var err error
+	if hf, ok := s.Forges.(ForgeHeadPRFinder); ok {
+		list, err = hf.OpenPRsFromHead(ctx, f, repo, head)
+	} else if pl, ok := s.Forges.(ForgePRLister); ok {
+		list, err = pl.ListPRs(ctx, f, repo)
+	} else {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []*ForgePR
+	for _, fp := range list {
+		if fp.HeadRef == head && (fp.State == "open" || fp.State == "draft") && !isForkPR(fp, repo) {
+			out = append(out, fp)
+		}
+	}
+	return out, nil
+}
+
+// recordOpenBranchPRsOnForge records every open or draft same-repo pull
+// request on the forge from head with Merge automatically declined, returning
+// the one matching base (or the first recorded), or nil if none is open.
+func (s *Service) recordOpenBranchPRsOnForge(ctx, fctx context.Context, actor *Actor, projectID int64, f *Forge, repo, head, base string, stackedOn int) (*PRDetail, error) {
+	prs, err := s.openBranchPRsOnForge(fctx, f, repo, head)
+	if err != nil {
+		return nil, err
+	}
+	var picked *PRDetail
+	for _, open := range prs {
+		id, err := s.recordOpened(ctx, actor, projectID, f, repo, open, true, stackedOn, true)
+		if err != nil {
+			return nil, err
+		}
+		if picked == nil || (base != "" && open.BaseRef == base) {
+			if picked, err = s.GetPullRequest(ctx, actor, id); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return picked, nil
 }
 
 // unreviewedRelease says whether in opens a pull request whose pre-PR

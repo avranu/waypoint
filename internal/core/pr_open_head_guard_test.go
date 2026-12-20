@@ -903,3 +903,290 @@ func TestOpenPRPinnedHeadNeedsAForgeThatReadsTips(t *testing.T) {
 		t.Fatalf("unpinned open with no tip reader = %+v, %v; want a pull request", res, err)
 	}
 }
+
+// seedHoldOnlyState configures roundID so branchMovedSinceReview sees tip ==
+// bp.ShippedHeadSHA == shaMoved while checkDidntRun returns non-empty, causing
+// shipAuthorize to take the holdOnly path.
+func seedHoldOnlyState(t *testing.T, a *apEnv, roundID int64, shaMoved string) {
+	t.Helper()
+	a.exec2(`UPDATE work_log
+		SET before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.check_err', 'runner timed out')
+		WHERE id = ?`, shaMoved, roundID)
+}
+
+// TestShipHoldOnlyDisarmsExistingOpenPR proves audit 5239.1: when the branch
+// moved to bp.ShippedHeadSHA and checkDidntRun is non-empty, shipAuthorize
+// takes the holdOnly path and MUST still disarm an already-open armed PR
+// (failing closed on disarm error) instead of leaving it armed on the
+// unchecked commit.
+func TestShipHoldOnlyDisarmsExistingOpenPR(t *testing.T) {
+	const (
+		branch      = "wp-holdonly-disarm"
+		shaReviewed = "1212121212121212121212121212121212121212"
+		shaMoved    = "3434343434343434343434343434343434343434"
+	)
+	for _, tc := range []struct {
+		name     string
+		byPerson bool
+	}{{"armed by the agent", false}, {"armed by a person", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+			g.tips = map[string]string{branch: shaReviewed}
+			g.heads[branch] = shaReviewed
+			task, roundID := heldReviewedRound(t, a, branch, shaReviewed, "HoldOnly existing open PR")
+			prID := recordedOpenPR(t, a, g, task, branch, shaReviewed, tc.byPerson)
+
+			// Branch moves to ShippedHeadSHA with a failed mark check -> holdOnly path.
+			g.sm.Lock()
+			g.tips[branch] = shaMoved
+			g.sm.Unlock()
+			seedHoldOnlyState(t, a, roundID, shaMoved)
+
+			// Disarm failure must fail closed and leave the round retryable.
+			a.exec2(`CREATE TRIGGER nodisarm BEFORE UPDATE OF armed_at ON pull_requests WHEN NEW.armed_at IS NULL AND OLD.armed_at IS NOT NULL
+				BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+			if err := a.s.shipReviewed(a.ctx, roundID); err == nil || !strings.Contains(err.Error(), "take merge when ready off") {
+				t.Fatalf("shipReviewed err = %v, want failed disarm", err)
+			}
+			a.exec2(`DROP TRIGGER nodisarm`)
+
+			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+				t.Fatalf("shipReviewed: %v", err)
+			}
+			if _, armed, declined := prArmState(t, a, branch); armed || declined != 1 {
+				t.Fatalf("PR #%d armed=%v arm_declined=%d on holdOnly moved head, want disarmed with arm_declined=1", prID, armed, declined)
+			}
+			if a.s.autoArm(a.ctx, prID) {
+				t.Fatalf("autoArm armed PR #%d on unchecked holdOnly commit", prID)
+			}
+			roundRestartedAlone(t, a, roundID)
+		})
+	}
+}
+
+// TestShipHoldOnlyDisarmsPRRecordedBetweenAuthorizeAndOpen proves the race
+// counterpart to audit 5239.1: no PR is recorded when shipAuthorize runs, then
+// a webhook records and arms an open PR before OpenPullRequest runs in
+// holdOnly mode. OpenPullRequest returns the existing PR and shipOpen disarms
+// it rather than leaving it armed on the unchecked commit.
+func TestShipHoldOnlyDisarmsPRRecordedBetweenAuthorizeAndOpen(t *testing.T) {
+	const (
+		branch      = "wp-holdonly-race"
+		shaReviewed = "5656565656565656565656565656565656565656"
+		shaMoved    = "7878787878787878787878787878787878787878"
+	)
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	task, roundID := heldReviewedRound(t, a, branch, shaReviewed, "HoldOnly race recorded PR")
+	seedHoldOnlyState(t, a, roundID, shaMoved)
+
+	var racedPR int64
+	var once sync.Once
+	a.s.Forges = &headRaceForge{
+		shipForge: g,
+		onBranchHead: func(call int, b string) (string, error) {
+			if b == branch {
+				// Simulate a webhook recording and arming an open PR right after
+				// shipAuthorize saw id==0 and read the moved tip.
+				once.Do(func() {
+					racedPR = recordedOpenPR(t, a, g, task, branch, shaReviewed, false)
+				})
+				return shaMoved, nil
+			}
+			return shaReviewed, nil
+		},
+	}
+
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	if racedPR == 0 {
+		t.Fatal("race hook did not record the PR")
+	}
+	if _, armed, declined := prArmState(t, a, branch); armed || declined != 1 {
+		t.Fatalf("raced PR #%d armed=%v arm_declined=%d in holdOnly mode, want disarmed with arm_declined=1", racedPR, armed, declined)
+	}
+	if a.s.autoArm(a.ctx, racedPR) {
+		t.Fatalf("autoArm armed raced PR #%d on unchecked holdOnly commit", racedPR)
+	}
+	roundRestartedAlone(t, a, roundID)
+}
+
+// TestShipHoldOnlyDeclinesPROpenedOnForgeBetweenAuthorizeAndOpen proves the
+// forge-only counterpart: no PR exists when shipAuthorize runs, then an
+// unrecorded PR appears on the forge before OpenPullRequest runs in holdOnly
+// mode. OpenPullRequest records it with Merge automatically declined and
+// returns it so autoArm cannot arm the unchecked commit.
+func TestShipHoldOnlyDeclinesPROpenedOnForgeBetweenAuthorizeAndOpen(t *testing.T) {
+	const (
+		branch      = "wp-holdonly-forge-race"
+		shaReviewed = "1313131313131313131313131313131313131313"
+		shaMoved    = "2424242424242424242424242424242424242424"
+	)
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "HoldOnly forge race PR")
+	seedHoldOnlyState(t, a, roundID, shaMoved)
+
+	f := firstForge(t, a)
+	var listCalls int
+	a.s.Forges = &holdOnlyForgeRace{
+		shipForge: g,
+		tip:       shaMoved,
+		onListPRs: func() {
+			listCalls++
+			// First ListPRs (inside shipAuthorize's declineUnrecordedOpenPRsOnForge)
+			// sees no PR yet; right after, an open PR appears on the forge before
+			// OpenPullRequest runs in holdOnly mode.
+			if listCalls == 1 {
+				g.setPR(f, "acme/app", ForgePR{
+					Number: 60, Title: "HoldOnly forge race PR",
+					URL: "https://git.example.com/acme/app/pulls/60", State: "open",
+					Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+				}, sampleDiff)
+			}
+		},
+	}
+
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("CreatePR called %d times, want 0", len(created))
+	}
+	prID, armed, declined := prArmState(t, a, branch)
+	if armed || declined != 1 {
+		t.Fatalf("raced forge PR #%d armed=%v arm_declined=%d in holdOnly mode, want unarmed with arm_declined=1", prID, armed, declined)
+	}
+	if a.s.autoArm(a.ctx, prID) {
+		t.Fatalf("autoArm armed raced forge PR #%d on unchecked holdOnly commit", prID)
+	}
+	roundRestartedAlone(t, a, roundID)
+}
+
+type holdOnlyForgeRace struct {
+	*shipForge
+	tip       string
+	onListPRs func()
+}
+
+func (f *holdOnlyForgeRace) BranchHead(ctx context.Context, fg *Forge, repo, branch string) (string, error) {
+	return f.tip, nil
+}
+
+func (f *holdOnlyForgeRace) ListPRs(ctx context.Context, fg *Forge, repo string) ([]*ForgePR, error) {
+	prs, err := f.shipForge.ListPRs(ctx, fg, repo)
+	if f.onListPRs != nil {
+		f.onListPRs()
+	}
+	return prs, err
+}
+
+// TestShipBranchMovedBeforeShipDeclinesUnrecordedPROpenOnForge proves that
+// when the branch moved before shipAuthorize (both normal moved and holdOnly
+// moved) and the forge already has an open PR from the branch that isn't
+// recorded in DB yet (even targeting another base), shipAuthorize records it
+// with Merge automatically declined so a later sync/autoArm cannot arm the
+// unreviewed commit.
+func TestShipBranchMovedBeforeShipDeclinesUnrecordedPROpenOnForge(t *testing.T) {
+	const (
+		shaReviewed = "9090909090909090909090909090909090909090"
+		shaMoved    = "abababababababababababababababababababab"
+	)
+	for _, tc := range []struct {
+		name     string
+		branch   string
+		base     string
+		holdOnly bool
+	}{
+		{name: "normal moved same base", branch: "wp-early-unrec-main", base: "main", holdOnly: false},
+		{name: "normal moved other base", branch: "wp-early-unrec-rel", base: "release", holdOnly: false},
+		{name: "holdOnly moved same base", branch: "wp-early-unrec-hold", base: "main", holdOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+			g.tips = map[string]string{tc.branch: shaReviewed}
+			g.heads[tc.branch] = shaReviewed
+			_, roundID := heldReviewedRound(t, a, tc.branch, shaReviewed, "Early unrecorded "+tc.name)
+
+			f := firstForge(t, a)
+			g.setPR(f, "acme/app", ForgePR{
+				Number: 58, Title: "Early unrecorded " + tc.name,
+				URL: "https://git.example.com/acme/app/pulls/58", State: "open",
+				Author: "wp-bot", BaseRef: tc.base, HeadRef: tc.branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+			}, sampleDiff)
+			g.sm.Lock()
+			g.tips[tc.branch] = shaMoved
+			g.sm.Unlock()
+			if tc.holdOnly {
+				seedHoldOnlyState(t, a, roundID, shaMoved)
+			}
+
+			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+				t.Fatalf("shipReviewed: %v", err)
+			}
+			if created, _, _, _ := g.snapshot(); len(created) != 0 {
+				t.Fatalf("CreatePR called %d times, want 0", len(created))
+			}
+			prID, armed, declined := prArmState(t, a, tc.branch)
+			if armed || declined != 1 {
+				t.Fatalf("PR #%d armed=%v arm_declined=%d, want unarmed with arm_declined=1", prID, armed, declined)
+			}
+			if a.s.autoArm(a.ctx, prID) {
+				t.Fatalf("autoArm armed PR #%d at unreviewed commit", prID)
+			}
+			roundRestartedAlone(t, a, roundID)
+		})
+	}
+}
+
+// TestOpenPRPreCreateHeadMovedDeclinesOtherBasePROpenOnForge proves that when
+// the branch moves between shipAuthorize and CreatePR and the forge already has
+// an unrecorded open PR from the branch into a different base, it is still
+// recorded with Merge automatically declined.
+func TestOpenPRPreCreateHeadMovedDeclinesOtherBasePROpenOnForge(t *testing.T) {
+	const (
+		branch      = "wp-precreate-other-base"
+		shaReviewed = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+		shaMoved    = "efefefefefefefefefefefefefefefefefefefef"
+	)
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
+		if b == branch && call >= 2 {
+			return shaMoved, nil
+		}
+		return shaReviewed, nil
+	}}
+	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Other base open on forge")
+
+	f := firstForge(t, a)
+	g.setPR(f, "acme/app", ForgePR{
+		Number: 59, Title: "Other base open on forge",
+		URL: "https://git.example.com/acme/app/pulls/59", State: "open",
+		Author: "wp-bot", BaseRef: "release", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+	}, sampleDiff)
+
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("CreatePR called %d times, want 0", len(created))
+	}
+	prID, armed, declined := prArmState(t, a, branch)
+	if armed || declined != 1 {
+		t.Fatalf("PR #%d armed=%v arm_declined=%d, want unarmed with arm_declined=1", prID, armed, declined)
+	}
+	if a.s.autoArm(a.ctx, prID) {
+		t.Fatalf("autoArm armed PR #%d at unreviewed commit", prID)
+	}
+	roundRestartedAlone(t, a, roundID)
+}
