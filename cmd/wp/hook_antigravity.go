@@ -28,9 +28,10 @@ func antigravityHooksPath() (string, error) {
 	return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
 }
 
-// readJobTool says a read job may use the tool: it only reads, searches, or
-// submits the structured output answer required by --json-schema (e.g. agy's
-// finish tool, normalized to ToolStructuredOutput; WP-2617).
+// readJobTool says a read-only runner job may use the tool: it only reads,
+// searches, or submits a structured output answer for --json-schema (e.g.
+// Claude Code's StructuredOutput or agy's finish tool, normalized to
+// ToolStructuredOutput; WP-2617).
 func readJobTool(name string) bool {
 	return name == harness.ToolRead || name == harness.ToolGrep || name == harness.ToolGlob || name == harness.ToolStructuredOutput
 }

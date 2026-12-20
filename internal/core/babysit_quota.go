@@ -132,16 +132,20 @@ func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, proj
 		pool = QuotaPoolClaude
 	}
 	now := s.now()
-	h, err := s.guardHoldForQ(ctx, q, ownerID)
-	if err != nil {
-		return nil, err
-	}
-	if h != nil && h.Until.After(now) {
-		return &claudeQuotaHold{
-			Kind:   PauseGuard,
-			Reason: guardPausePrefix + h.Reason,
-			Until:  h.Until,
-		}, nil
+	// The live quota guard tracks Claude Code spend/burst only (WP-2403), so
+	// a Claude burst hold must not disable independent Antigravity fallback pools.
+	if pool == QuotaPoolClaude {
+		h, err := s.guardHoldForQ(ctx, q, ownerID)
+		if err != nil {
+			return nil, err
+		}
+		if h != nil && h.Until.After(now) {
+			return &claudeQuotaHold{
+				Kind:   PauseGuard,
+				Reason: guardPausePrefix + h.Reason,
+				Until:  h.Until,
+			}, nil
+		}
 	}
 	rows, err := s.autopilotRows(ctx, q, ownerID)
 	if err != nil {

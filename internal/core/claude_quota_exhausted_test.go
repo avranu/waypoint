@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -990,13 +991,25 @@ func TestLocalAuditFallbackRespectsAntigravityGeminiQuotaHold(t *testing.T) {
 		}
 	}
 
-	// Control: with healthy Antigravity Gemini quota, fallback is allowed.
+	// Control 1: with no Antigravity Gemini quota samples (QuotaUnknown), fallback is allowed.
+	if !e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
+		t.Fatal("control failed: antigravity/gemini-4-neon-high fallback blocked when quota is unknown")
+	}
+
+	// Control 2: with healthy Antigravity Gemini quota, fallback is allowed.
 	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
 		e.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 10.0, now.Add(5*24*time.Hour).UnixMilli(), "ag-quota-box"); err != nil {
 		t.Fatal(err)
 	}
 	if !e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
 		t.Fatal("control failed: antigravity/gemini-4-neon-high fallback blocked with healthy 10% quota")
+	}
+
+	// A Claude-only live quota guard burst hold must NOT block the independent
+	// antigravity:gemini fallback pool.
+	seedGuardHold(t, e.s, e.admin.User.ID, now, now.Add(time.Hour), "claude burst hold")
+	if !e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
+		t.Fatal("antigravity/gemini-4-neon-high fallback blocked by Claude-only live guard hold")
 	}
 
 	// Over even pace: 60% used with 6 days remaining in the 7-day window (~14% even pace -> +46 ahead).
@@ -1009,6 +1022,23 @@ func TestLocalAuditFallbackRespectsAntigravityGeminiQuotaHold(t *testing.T) {
 		t.Fatal("antigravity/gemini-4-neon-high fallback allowed while antigravity:gemini quota is over even pace")
 	}
 
+	// hasRunnableOtherSlot must treat a quota-held or unreadable-exhausted Antigravity slot as not runnable.
+	heldChain := &CodeAudit{
+		ID:        998,
+		ownerID:   e.admin.User.ID,
+		projectID: e.p.ID,
+		forgeID:   e.f.ID,
+		Repo:      "me/app",
+		Target:    "branch",
+		Ref:       "feat",
+		Base:      "main",
+		Slot:      0,
+		chain:     []AgentModel{claudeSonnetAuditModel, antigravityAuditModel},
+	}
+	if e.s.hasRunnableOtherSlot(e.ctx, heldChain, repo, claudeSonnetAuditModel, now.Add(time.Minute)) {
+		t.Fatal("hasRunnableOtherSlot = true for quota-held antigravity:gemini slot, want false")
+	}
+
 	// Owner turning quota limits off via quotaOffUntil lifts the pacing hold.
 	offUntil := now.Add(2 * time.Hour)
 	if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
@@ -1017,10 +1047,122 @@ func TestLocalAuditFallbackRespectsAntigravityGeminiQuotaHold(t *testing.T) {
 	if !e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
 		t.Fatal("antigravity/gemini-4-neon-high fallback still blocked after quotaOffUntil override")
 	}
+	if !e.s.hasRunnableOtherSlot(e.ctx, heldChain, repo, claudeSonnetAuditModel, now.Add(time.Minute)) {
+		t.Fatal("hasRunnableOtherSlot = false for runnable antigravity:gemini slot after quotaOffUntil, want true")
+	}
+	heldChain.Attempts = []AuditAttempt{
+		{Model: auditModelName(antigravityAuditModel), Round: 0, Outcome: "unreadable"},
+		{Model: auditModelName(antigravityAuditModel), Round: 0, Outcome: "unreadable"},
+	}
+	if e.s.hasRunnableOtherSlot(e.ctx, heldChain, repo, claudeSonnetAuditModel, now.Add(time.Minute)) {
+		t.Fatal("hasRunnableOtherSlot = true for unreadable-exhausted antigravity slot, want false")
+	}
+}
 
-	// An active live quota guard hold still blocks Antigravity fallback even with quotaOffUntil.
-	seedGuardHold(t, e.s, e.admin.User.ID, now.Add(time.Minute), now.Add(time.Hour), "burst hold")
-	if e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
-		t.Fatal("antigravity/gemini-4-neon-high fallback allowed during active live quota guard hold")
+// WP-2617: When an Antigravity fallback slot was appended on round 0 and
+// antigravity:gemini quota becomes held before a busy-gateway retry round,
+// advanceAuditNow skips the held appended fallback instead of running it.
+func TestAdvanceAuditSkipsHeldAppendedAntigravityFallback(t *testing.T) {
+	e := newBabysitEnv(t)
+	taskGateway(t, e.s)
+	now := e.clockNow()
+	yes := true
+	box := e.runner(e.admin, "ag-held-advance-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+	})
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(48*time.Hour).UnixMilli(), "ag-held-advance-box"); err != nil {
+		t.Fatal(err)
+	}
+	e.s.auditSpent.noteUntil(now, now.Add(24*time.Hour), e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+
+	chain := e.s.defaultAuditChain(e.ctx)
+	audit, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+		Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-held-fb", Base: "main",
+		Instructions: "find bugs", Models: auditModelNames(chain), owner: e.admin.User.ID,
+		authorModel: "claude-sonnet-5-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	// Round 0: gateway busy -> appends antigravity/gemini-4-neon-high -> antigravity times out -> retry 1 scheduled.
+	gw1 := e.env.poll(e.admin, box, RunnerPoll{})
+	if gw1.Job == nil {
+		t.Fatal("expected round 0 gateway job")
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gw1.Job.ID, RunnerFinish{
+		State:  "failed",
+		Error:  "The gateway didn't take the audit (unavailable): HTTP 502",
+		Result: json.RawMessage(`{"gateway_error":"unavailable"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	e.s.Wait()
+
+	ag1 := e.env.poll(e.admin, box, RunnerPoll{})
+	if ag1.Job == nil {
+		t.Fatal("expected round 0 antigravity fallback job")
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, ag1.Job.ID, RunnerFinish{
+		State: "failed",
+		Error: "timed out",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	e.s.Wait()
+
+	got, err := e.s.GetAudit(e.ctx, e.admin, audit.ID)
+	if err != nil || got.Status != AuditQueued || got.Retries != 1 || got.RetryAt == nil {
+		t.Fatalf("after round 0 timeout: status=%s retries=%d retryAt=%v err=%v", got.Status, got.Retries, got.RetryAt, err)
+	}
+
+	// Before round 1 runs, antigravity:gemini goes over even pace (60% with 6 days left).
+	t1 := got.RetryAt.Add(time.Second)
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, t1.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 60.0, t1.Add(6*24*time.Hour).UnixMilli(), "ag-held-advance-box"); err != nil {
+		t.Fatal(err)
+	}
+	e.setClock(t1)
+	e.s.CheckAudits(e.ctx)
+	e.s.Wait()
+
+	// Round 1: gateway busy again -> appended antigravity slot must be skipped (Outage:true), NOT queued.
+	gw2 := e.env.poll(e.admin, box, RunnerPoll{})
+	if gw2.Job == nil {
+		t.Fatal("expected round 1 gateway job")
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gw2.Job.ID, RunnerFinish{
+		State:  "failed",
+		Error:  "The gateway didn't take the audit (unavailable): HTTP 502",
+		Result: json.RawMessage(`{"gateway_error":"unavailable"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	e.s.Wait()
+
+	if w := e.env.poll(e.admin, box, RunnerPoll{}); w.Job != nil {
+		t.Fatalf("round 1 unexpectedly queued held antigravity fallback job %d", w.Job.ID)
+	}
+	got, err = e.s.GetAudit(e.ctx, e.admin, audit.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundHoldSkip := false
+	for _, att := range got.Attempts {
+		if att.Round == 1 && att.Model == auditModelName(antigravityAuditModel) && att.Outcome == "skipped" && att.Outage && strings.Contains(att.Error, "quota held") {
+			foundHoldSkip = true
+		}
+	}
+	if !foundHoldSkip {
+		t.Fatalf("round 1 did not skip held appended antigravity fallback with Outage=true: %+v", got.Attempts)
 	}
 }
