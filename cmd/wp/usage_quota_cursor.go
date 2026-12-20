@@ -39,7 +39,10 @@ var runCursorUsage = func(ctx context.Context) ([]byte, error) {
 		for _, args := range [][]string{{"usage", "--format", "json"}, {"usage", "--json"}} {
 			cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204 -- fixed usage command of cursor-agent
 			cmd.Env = env
-			if out, err := cmd.Output(); err == nil && len(out) > 0 {
+			// Only a report this probe can read ends the search: a CLI that
+			// ignores the flag and prints text (or JSON with no usage in it)
+			// must not stop the next form or the `about` fallback from running.
+			if out, err := cmd.Output(); err == nil && cursorOutputHasQuota(out) {
 				return out, nil
 			}
 		}
@@ -51,6 +54,13 @@ var runCursorUsage = func(ctx context.Context) ([]byte, error) {
 	aboutCmd := exec.CommandContext(ctx, bin, "about", "--format", "json") // #nosec G204 -- fixed metadata command of cursor-agent
 	aboutCmd.Env = env
 	return aboutCmd.Output()
+}
+
+// cursorOutputHasQuota reports whether out is JSON carrying a usage percent
+// and reset time that parseCursorUsageQuota can read.
+func cursorOutputHasQuota(out []byte) bool {
+	sample, err := parseCursorUsageQuota(out)
+	return err == nil && sample != nil
 }
 
 // cursorHelpHasUsageSubcommand reports whether `cursor-agent --help` lists a
