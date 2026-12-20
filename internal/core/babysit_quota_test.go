@@ -1224,7 +1224,8 @@ func heldRoundExpiry(t *testing.T, unread bool) {
 
 // TestBabysitEndCancelsItsHeldRound: a round queued before Claude quota was
 // held doesn't outlive its babysit, to run stale once the hold clears (WP-2460,
-// audit 4752.2). One a runner is on is left to it, as before.
+// audit 4752.2). One a runner is on is cancelled too, so its agent stops at
+// once and posts nothing stale (WP-2620).
 func TestBabysitEndCancelsItsHeldRound(t *testing.T) {
 	for _, tc := range []struct {
 		name, pr, state string
@@ -1232,7 +1233,8 @@ func TestBabysitEndCancelsItsHeldRound(t *testing.T) {
 	}{
 		{name: "merged", pr: "merged", state: "cancelled"},
 		{name: "closed", pr: "closed", state: "cancelled"},
-		{name: "merged, a runner is on it", pr: "merged", running: true, state: "running"},
+		{name: "merged, a runner is on it", pr: "merged", running: true, state: "cancelled"},
+		{name: "closed, a runner is on it", pr: "closed", running: true, state: "cancelled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1256,9 +1258,15 @@ func TestBabysitEndCancelsItsHeldRound(t *testing.T) {
 			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = ? WHERE id = ?`, tc.pr, pr.ID); err != nil {
 				t.Fatal(err)
 			}
+			wake := be.s.runnerWake()
 			be.step()
 			if b := be.babysit(); b.Active {
 				t.Fatalf("babysit still %s on a %s pull request", b.State, tc.pr)
+			}
+			select {
+			case <-wake:
+			default:
+				t.Error("runners weren't kicked to stop the cancelled round")
 			}
 			j, err := be.s.GetRunnerJob(be.ctx, be.admin, jobs[0], -1)
 			if err != nil {

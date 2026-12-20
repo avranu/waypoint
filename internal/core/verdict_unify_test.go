@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -254,7 +255,15 @@ func TestFindingNumberNamesItsComments(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Verdict != VerdictFixed {
 		t.Fatalf("FixedReviewComments(%s) = %+v %v", ref, list, err)
 	}
-	if _, err := se.s.FixedReviewComments(se.ctx, agent, FixedInput{IDs: []string{"#999999"}}); !IsInvalid(err) {
-		t.Errorf("a finding with no comment: %v", err)
+	if _, err := se.s.FixedReviewComments(se.ctx, agent, FixedInput{IDs: []string{"#999999"}}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown finding #999999: %v, want ErrNotFound", err)
+	}
+	// An existing finding with no review comment on the forge tells the caller
+	// to dismiss the finding itself instead of leaking across projects.
+	if _, err := se.s.db.W.Exec(`DELETE FROM review_comments WHERE finding_id = ?`, fnd.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.FixedReviewComments(se.ctx, agent, FixedInput{IDs: []string{ref}}); !IsInvalid(err) {
+		t.Errorf("existing finding with no comment: %v, want invalid", err)
 	}
 }

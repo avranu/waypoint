@@ -560,6 +560,11 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	if err != nil {
 		return nil, err
 	}
+	if actor.IsAgent() && (pr.State == "merged" || pr.State == "closed") {
+		// A babysit round still running when its pull request merged or closed
+		// would otherwise settle findings nobody reads any more (WP-2620).
+		return nil, invalid("pull request #%d is already %s; finding #%d was not changed", pr.Number, pr.State, id)
+	}
 	if to == FindingOpen && fnd.State != FindingDismissed && fnd.State != FindingWithdrawn && fnd.State != FindingResolved {
 		return nil, invalid("only a dismissed, withdrawn or resolved finding can be reopened")
 	}
@@ -619,6 +624,11 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 			}
 			s.checkPR(bg, pr.ID, "dismiss")
 		})
+		if to == FindingDismissed {
+			// Dismissing the last open finding may leave a babysit round with
+			// nothing to do.
+			s.nudgeBabysitSettled(pr.ID, actor.RunnerJob)
+		}
 	}
 	out, err := s.findingByID(ctx, s.db.R, id)
 	if err != nil {

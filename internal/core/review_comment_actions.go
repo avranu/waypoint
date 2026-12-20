@@ -137,8 +137,8 @@ func (s *Service) postReply(ctx context.Context, pr *PullRequest, rc *PRReviewCo
 		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE id = ?`, id, rc.id); err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at)
-			VALUES (?,?,?,'',1,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS()); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at, runner_job_id)
+			VALUES (?,?,?,'',1,?,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS(), by.runnerJob); err != nil {
 			return err
 		}
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
@@ -231,7 +231,7 @@ func (s *Service) ResolveReviewComments(ctx context.Context, actor *Actor, in Re
 			return nil, err
 		}
 	}
-	s.afterCommentChange(ctx, prs)
+	s.afterCommentChange(ctx, actor, prs)
 	if refused != nil {
 		return nil, refused
 	}
@@ -251,7 +251,7 @@ func (s *Service) UnresolveReviewComments(ctx context.Context, actor *Actor, ids
 			return nil, err
 		}
 	}
-	s.afterCommentChange(ctx, prs)
+	s.afterCommentChange(ctx, actor, prs)
 	return list, nil
 }
 
@@ -305,7 +305,7 @@ func (s *Service) unresolveReviewComment(ctx context.Context, rc *PRReviewCommen
 			return err
 		}
 		if reopenFinding {
-			fb := findingBy(by)
+			fb := findingBy{kind: by.kind, name: by.name, userID: by.userID}
 			if fb.kind == "babysitter" {
 				fb.kind = "system"
 			}
@@ -361,8 +361,8 @@ func (s *Service) reopenFindingComments(ctx context.Context, t *tx, prID, findin
 }
 
 // afterCommentChange has the review gate and the babysit see what changed.
-func (s *Service) afterCommentChange(ctx context.Context, prs map[int64]*PullRequest) {
-	s.nudgeBabysits(prs)
+func (s *Service) afterCommentChange(ctx context.Context, actor *Actor, prs map[int64]*PullRequest) {
+	s.nudgeBabysitsFor(prs, actor.RunnerJob)
 	for id := range prs {
 		s.goBG(func() { s.checkPR(context.WithoutCancel(ctx), id, "comment") })
 	}

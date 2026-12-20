@@ -194,7 +194,7 @@ func botFindingRef(ref string) (int64, bool) {
 
 // commentIDs is the review comments a ref names: "c12" (or "12") one; "#280"
 // or "f280" the comments finding 280 is on the forge (not deleted).
-func (s *Service) commentIDs(ctx context.Context, ref string) ([]int64, error) {
+func (s *Service) commentIDs(ctx context.Context, actor *Actor, ref string) ([]int64, error) {
 	fid, ok := botFindingRef(ref)
 	if !ok {
 		id, err := commentRef(ref)
@@ -202,6 +202,17 @@ func (s *Service) commentIDs(ctx context.Context, ref string) ([]int64, error) {
 			return nil, err
 		}
 		return []int64{id}, nil
+	}
+	fnd, err := s.findingByID(ctx, s.db.R, fid)
+	if err != nil {
+		return nil, err
+	}
+	pr, err := s.prByID(ctx, s.db.R, fnd.prID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.prAuthority(ctx, actor, pr, RoleEditor); err != nil {
+		return nil, err
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, fid)
 	if err != nil {
@@ -893,8 +904,8 @@ func (s *Service) recordPostedReply(ctx context.Context, pr *PullRequest, rc *PR
 		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE id = ?`, replyID, rc.id); err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at)
-			VALUES (?,?,?,'',1,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS()); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at, runner_job_id)
+			VALUES (?,?,?,'',1,?,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS(), by.runnerJob); err != nil {
 			return err
 		}
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
@@ -965,11 +976,15 @@ func similarText(a, b string) bool {
 type rcBy struct {
 	kind, name string
 	userID     int64
+	// runnerJob is the runner job (a babysit round) the actor acts for, 0
+	// when none: a round that already fixed something isn't taken back when
+	// the rest is settled by someone else (WP-2620).
+	runnerJob int64
 }
 
 func rcByActor(a *Actor) rcBy {
 	if a.IsAgent() {
-		return rcBy{kind: "agent", name: cmp(a.Agent, "an agent"), userID: a.ID()}
+		return rcBy{kind: "agent", name: cmp(a.Agent, "an agent"), userID: a.ID(), runnerJob: a.RunnerJob}
 	}
 	if a.User == nil || a.User.ID == 0 {
 		return rcBy{kind: "babysitter", name: "waypoint"}
@@ -998,8 +1013,8 @@ func (s *Service) recordVerdict(ctx context.Context, t *tx, id, prID int64, to, 
 	if by.userID != 0 {
 		user = by.userID
 	}
-	_, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, reaction, by_kind, by_name, user_id, round, sha, note, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, id, prID, old, to, reaction, by.kind, by.name, user, round, fixSHA, excerpt(cmp(note, why), 2000), s.nowMS())
+	_, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, reaction, by_kind, by_name, user_id, round, sha, note, created_at, runner_job_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, prID, old, to, reaction, by.kind, by.name, user, round, fixSHA, excerpt(cmp(note, why), 2000), s.nowMS(), by.runnerJob)
 	return err
 }
 
@@ -1094,7 +1109,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 			}
 		}
 		if rc.FindingID != 0 && slices.Contains([]string{VerdictRejected, VerdictDismissed, VerdictResolved, VerdictDeferred}, to) && findingState == FindingOpen {
-			fb := findingBy(by)
+			fb := findingBy{kind: by.kind, name: by.name, userID: by.userID}
 			if fb.kind == "babysitter" {
 				fb.kind = "system"
 			}
@@ -1284,8 +1299,24 @@ func (s *Service) commentsFor(ctx context.Context, actor *Actor, ids []string) (
 	return s.loadComments(ctx, actor, ids, true)
 }
 
-// loadComments is commentsFor; guard keeps agents from changing what a person decided.
+// commentsToSettle is commentsFor for a verdict that settles or answers a
+// comment (an ack, a dismissal): an agent can't give one to a comment already
+// dealt with, which would clobber how it was settled, a person's or an
+// earlier round's; `wp pr reopen` first makes it owed again (WP-2620).
+func (s *Service) commentsToSettle(ctx context.Context, actor *Actor, ids []string) ([]*PRReviewComment, map[int64]*PullRequest, error) {
+	return s.loadCommentsOpt(ctx, actor, ids, true, true)
+}
+
+// loadComments is commentsFor; guard keeps agents from changing what a person
+// decided, and from giving a verdict on a pull request that merged or closed
+// (a babysit round still running when it did would post a stale one).
 func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, guard bool) ([]*PRReviewComment, map[int64]*PullRequest, error) {
+	return s.loadCommentsOpt(ctx, actor, ids, guard, false)
+}
+
+// loadCommentsOpt is loadComments; refuseDealt also keeps a guarded agent
+// from answering a comment already dealt with.
+func (s *Service) loadCommentsOpt(ctx context.Context, actor *Actor, ids []string, guard, refuseDealt bool) ([]*PRReviewComment, map[int64]*PullRequest, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, nil, err
 	}
@@ -1299,7 +1330,7 @@ func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, 
 	var out []*PRReviewComment
 	var cids []int64
 	for _, ref := range ids {
-		more, err := s.commentIDs(ctx, ref)
+		more, err := s.commentIDs(ctx, actor, ref)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1327,6 +1358,9 @@ func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, 
 		if rc.Gone {
 			return nil, nil, invalid("%s was deleted on the forge", rc.Ref)
 		}
+		if guard && actor.IsAgent() && (pr.State == "merged" || pr.State == "closed") {
+			return nil, nil, invalid("pull request #%d is already %s; no verdict recorded on %s", pr.Number, pr.State, rc.Ref)
+		}
 		byPerson := false
 		if guard && actor.IsAgent() {
 			if byPerson, err = s.verdictByPerson(ctx, s.db.R, rc.id); err != nil {
@@ -1335,6 +1369,9 @@ func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, 
 		}
 		if byPerson {
 			return nil, nil, invalid("%s waits for a person (%s); an agent can't change that", rc.Ref, rc.Verdict)
+		}
+		if refuseDealt && guard && actor.IsAgent() && rc.Dealt {
+			return nil, nil, invalid("%s is already settled (%s); skip it, or run wp pr reopen %s first to change it", rc.Ref, rc.Verdict, rc.Ref)
 		}
 		out = append(out, rc)
 	}
@@ -1489,13 +1526,13 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 	if in.Note == "" && slices.Contains(verdictsWithWhy, in.Verdict) {
 		return nil, invalid("say why (-m): a %s comment gets a reply", strings.ReplaceAll(in.Verdict, "_", " "))
 	}
-	list, prs, err := s.commentsFor(ctx, actor, in.IDs)
+	list, prs, err := s.commentsToSettle(ctx, actor, in.IDs)
 	if err != nil {
 		return nil, err
 	}
 	if in.Verdict == VerdictDeferred {
 		err := s.deferComments(ctx, actor, list, prs, in.Note)
-		s.nudgeBabysits(prs)
+		s.nudgeBabysitsFor(prs, actor.RunnerJob)
 		if err != nil {
 			return nil, err
 		}
@@ -1526,7 +1563,7 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 			return nil, err
 		}
 	}
-	s.nudgeBabysits(prs)
+	s.nudgeBabysitsFor(prs, actor.RunnerJob)
 	if refused != nil {
 		return nil, refused
 	}
@@ -1576,7 +1613,7 @@ func (s *Service) FixedReviewComments(ctx context.Context, actor *Actor, in Fixe
 			return nil, err
 		}
 	}
-	s.nudgeBabysits(prs)
+	s.nudgeBabysitsFor(prs, actor.RunnerJob)
 	if refused != nil {
 		return nil, refused
 	}
@@ -1604,7 +1641,7 @@ func (s *Service) DismissReviewComments(ctx context.Context, actor *Actor, ids [
 	if actor.IsAgent() && note == "" {
 		return nil, invalid("say why (note): agents dismiss with a reason")
 	}
-	list, prs, err := s.commentsFor(ctx, actor, ids)
+	list, prs, err := s.commentsToSettle(ctx, actor, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -1633,7 +1670,7 @@ func (s *Service) DismissReviewComments(ctx context.Context, actor *Actor, ids [
 			return nil, err
 		}
 	}
-	s.nudgeBabysits(prs)
+	s.nudgeBabysitsFor(prs, actor.RunnerJob)
 	if refused != nil {
 		return nil, refused
 	}
