@@ -298,13 +298,8 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 		dstDir := filepath.Join(destRoot, s.name)
 		// Never overwrite a user-authored skill that lacks our marker (even if
 		// previously tracked, e.g. user replaced a managed skill with their own).
-		if _, err := os.Stat(dstDir); err == nil {
-			_, hasMarker := os.Stat(filepath.Join(dstDir, antigravitySkillMarker))
-			oldSkill, readErr := os.ReadFile(filepath.Join(dstDir, "SKILL.md")) // #nosec G304 -- user's Antigravity skills dir
-			isHookStub := readErr == nil && strings.Contains(string(oldSkill), antigravityHookSkillMarker)
-			if hasMarker != nil && !isHookStub {
-				continue
-			}
+		if !antigravitySkillReplaceable(dstDir) {
+			continue
 		}
 		synced = append(synced, s.name)
 		if checkOnly {
@@ -352,6 +347,19 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 	return synced, errs
 }
 
+// antigravitySkillReplaceable reports whether dstDir may be replaced by a kit
+// skill: it is absent, carries our ownership marker, or is a hook stub.
+func antigravitySkillReplaceable(dstDir string) bool {
+	if _, err := os.Stat(dstDir); err != nil {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, antigravitySkillMarker)); err == nil {
+		return true
+	}
+	oldSkill, err := os.ReadFile(filepath.Join(dstDir, "SKILL.md")) // #nosec G304 -- user's Antigravity skills dir
+	return err == nil && strings.Contains(string(oldSkill), antigravityHookSkillMarker)
+}
+
 func copySkillDir(srcDir, dstDir, plugin, commit string) error {
 	parent := filepath.Dir(dstDir)
 	tmp, err := os.MkdirTemp(parent, ".wp-skill-*")
@@ -364,36 +372,55 @@ func copySkillDir(srcDir, dstDir, plugin, commit string) error {
 			_ = os.RemoveAll(tmp)
 		}
 	}()
-	err = filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+	// Enumerate and read through one os.Root so a symlink swapped in during the
+	// walk cannot redirect a read outside srcDir (gosec G122, CWE-367) and the
+	// listing and the opens see the same directory.
+	root, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil || rel == "." {
-			return err
+		if rel == "." {
+			return nil
 		}
 		if d.Name() == "__pycache__" || strings.HasPrefix(d.Name(), ".git") {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
-		target := filepath.Join(tmp, rel)
+		target := filepath.Join(tmp, filepath.FromSlash(rel))
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o700)
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		// Symlinks and special files (FIFOs, sockets) are not copied; opening a
+		// FIFO would block the sync forever.
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		in, err := os.Open(path) // #nosec G304 -- skill file inside kit marketplace
+		in, err := root.Open(filepath.FromSlash(rel))
 		if err != nil {
 			return err
 		}
 		defer func() { _ = in.Close() }()
+		// root.Open follows symlinks that stay inside srcDir: refuse an entry
+		// swapped since the walk checked it, or content the walk skips (.git)
+		// could be copied under this name.
+		opened, err := in.Stat()
+		if err != nil {
+			return err
+		}
+		if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+			return fmt.Errorf("%s changed while being copied", rel)
+		}
 		mode := info.Mode().Perm()
 		if mode == 0 {
 			mode = 0o600
@@ -414,6 +441,11 @@ func copySkillDir(srcDir, dstDir, plugin, commit string) error {
 	marker := fmt.Sprintf("plugin=%s\ncommit=%s\n", plugin, commit)
 	if err := os.WriteFile(filepath.Join(tmp, antigravitySkillMarker), []byte(marker), 0o600); err != nil {
 		return err
+	}
+	// The copy can take a while: recheck that the user has not replaced the
+	// managed skill with their own since the caller looked.
+	if !antigravitySkillReplaceable(dstDir) {
+		return fmt.Errorf("%s was replaced by a user-authored skill during the copy; leaving it alone", dstDir)
 	}
 	var backup string
 	if _, err := os.Lstat(dstDir); err == nil {
