@@ -556,8 +556,21 @@ func TestOpenPullRequestConcurrentDuplicateIssueGuard(t *testing.T) {
 		})
 		ch1 <- outcome{res, err}
 	}()
+	// A call that never reaches or leaves CreatePR must fail the test, not
+	// hang the package: release CreatePR when the test ends, and bound every
+	// wait below.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(pg.release) }) }
+	t.Cleanup(release)
+	const patience = 30 * time.Second
 	// Wait until goroutine 1 is inside CreatePR (holding issueOpenLocks).
-	<-pg.started
+	select {
+	case <-pg.started:
+	case o := <-ch1:
+		t.Fatalf("first concurrent open returned before reaching CreatePR: res=%+v err=%v", o.res, o.err)
+	case <-time.After(patience):
+		t.Fatalf("first concurrent open didn't reach CreatePR within %s", patience)
+	}
 	go func() {
 		res, err := e.s.OpenPullRequest(e.ctx, agent, OpenPRInput{
 			Project: p.Key, Head: "conc-b", Title: "Branch B", Body: "body", Issue: iss.Key, Ready: true,
@@ -566,9 +579,20 @@ func TestOpenPullRequestConcurrentDuplicateIssueGuard(t *testing.T) {
 	}()
 	// Give goroutine 2 a moment to pass the initial pre-lock check and block on issueOpenLocks.
 	time.Sleep(40 * time.Millisecond)
-	close(pg.release)
+	release()
 
-	o1, o2 := <-ch1, <-ch2
+	var o1, o2 outcome
+	for _, w := range []struct {
+		name string
+		ch   chan outcome
+		out  *outcome
+	}{{"first", ch1, &o1}, {"second", ch2, &o2}} {
+		select {
+		case *w.out = <-w.ch:
+		case <-time.After(patience):
+			t.Fatalf("%s concurrent open didn't return within %s", w.name, patience)
+		}
+	}
 	if o1.err != nil {
 		t.Fatalf("first concurrent open failed: %v", o1.err)
 	}
