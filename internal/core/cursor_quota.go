@@ -310,7 +310,10 @@ func (s *Service) cursorTokenEstimatePace(
 	}
 
 	targetPct := linearEvenPct(periodStart, periodEnd, now)
-	recentDBSpent := !latestPeriodSpent.IsZero() && now.Sub(latestPeriodSpent) < auditCLISpentCooldown
+	clearedAt := s.auditSpent.clearedAtCLI(ownerID, "cursor")
+	recentDBSpent := !latestPeriodSpent.IsZero() &&
+		now.Sub(latestPeriodSpent) < auditCLISpentCooldown &&
+		(clearedAt.IsZero() || clearedAt.Before(latestPeriodSpent))
 
 	if spentActive || recentDBSpent {
 		reason := fmt.Sprintf("Cursor pool hit usage limit (cooling down until %s)", spentUntil.UTC().Format("15:04 UTC"))

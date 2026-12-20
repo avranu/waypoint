@@ -1741,7 +1741,10 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			return
 		}
 		if m.CLI != "" && m.CLI != GatewayCLI && escalated == "" {
-			s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
+			now := s.now()
+			if j.StartedAt == 0 || !s.auditSpent.startedBeforeNote(now, a.ownerID, m.CLI, m.Model, msTime(j.StartedAt)) {
+				s.auditSpent.clearAt(now, a.ownerID, m.CLI, m.Model)
+			}
 		}
 		// If Claude Haiku helpers hit a plan usage limit during a done audit
 		// (including partial verify runs or second-read cuts), note Claude
@@ -5008,8 +5011,9 @@ type auditSpentEntry struct {
 }
 
 type auditSpentTracker struct {
-	mu    sync.Mutex
-	until map[auditSpentPoolMapKey]auditSpentEntry
+	mu      sync.Mutex
+	until   map[auditSpentPoolMapKey]auditSpentEntry
+	cleared map[auditSpentPoolMapKey]time.Time
 }
 
 // helperRunsHitPlanLimit reports whether any Claude helper run recorded a plan
@@ -5051,15 +5055,47 @@ func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, 
 		}
 	}
 	k := auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, model)}
+	delete(t.cleared, k)
 	if prev, ok := t.until[k]; !ok || until.After(prev.until) {
 		t.until[k] = auditSpentEntry{until: until, at: now, cli: strings.ToLower(strings.TrimSpace(cli))}
 	}
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
+	t.clearAt(time.Time{}, ownerID, cli, model)
+}
+
+func (t *auditSpentTracker) clearAt(now time.Time, ownerID int64, cli, model string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.until, auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, model)})
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, model)}
+	delete(t.until, k)
+	if !now.IsZero() {
+		if t.cleared == nil {
+			t.cleared = map[auditSpentPoolMapKey]time.Time{}
+		}
+		t.cleared[k] = now
+	}
+}
+
+func (t *auditSpentTracker) startedBeforeNote(now time.Time, ownerID int64, cli, model string, startedAt time.Time) bool {
+	if startedAt.IsZero() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, model)}
+	e, ok := t.until[k]
+	if !ok || !now.Before(e.until) {
+		return false
+	}
+	return startedAt.Before(e.at)
+}
+
+func (t *auditSpentTracker) clearedAtCLI(ownerID int64, cli string) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cleared[auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, "")}]
 }
 
 func (t *auditSpentTracker) clearCLI(ownerID int64, cli string) {
