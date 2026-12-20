@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1163,43 +1164,72 @@ func TestClipTokensNeverExceedsBudget(t *testing.T) {
 }
 
 // Non-compact briefs with a resolved prep symbol still obey tight token budgets
-// even when prepSection appends a "… more:" line past its slice budget.
+// even when prepSection appends a "… more:" line past its slice budget, and
+// fitting the brief never takes out what a section has already told the server
+// it showed (audits 5361.1, 5361.2): every glossary term the prep recorded and
+// every note the governing section recorded is still in the returned text.
 func TestBriefEnforcesPrepBudgetOnTightNonCompactBrief(t *testing.T) {
 	repoDir := codeRepo(t)
+	// A symbol so deep that the "… more" line naming it is longer than the
+	// room a brief leaves past the prep's slice, at budgets whose prep prints
+	// terms.
+	deepPath := "core/" + strings.Repeat("mergequeue/", 18) + "ready.go"
+	commitFiles(t, repoDir, map[string]string{
+		deepPath: "package mergequeue\n\n// QueueReady says whether the queue can take a pull request.\nfunc QueueReady(id int) bool {\n\treturn id > 0\n}\n",
+	})
+	var shownMu sync.Mutex
+	var shown []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/issues/WP-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"key": "WP-1", "project_key": "WP", "title": "Make MergeReady wait for checks",
-				"description": strings.Repeat("Change `core/merge.go`: MergeReady returns true too early. ", 6),
+				"description": strings.Repeat("Change `core/merge.go`: MergeReady returns true too early. ", 40),
 				"status":      map[string]string{"name": "open"},
 			})
 		case "/api/v1/issues/WP-1/prep":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"key": "WP-1", "state": "ready",
 				"notes": map[string]any{
-					"symbols": []map[string]string{{"path": "core/merge.go", "name": "MergeReady", "why": "decides merge readiness"}},
+					"symbols": []map[string]string{{"path": deepPath, "name": "QueueReady", "why": "the queue"}},
 					"files":   []map[string]string{{"path": "core/merge.go", "why": "the merge gate"}},
-					"terms":   []map[string]string{{"term": "Gate", "definition": "what holds a merge", "why": "named in the task"}},
+					"terms": []map[string]string{
+						{"term": "Gate", "definition": "what holds a merge", "why": "named in the task"},
+						{"term": "Check", "definition": "a CI run on a pull request", "why": "what the gate waits for"},
+						{"term": "Hold", "definition": "a reason a merge waits", "why": "what a failed check becomes"},
+					},
 				},
 			})
 		case "/api/v1/agent/next":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"design": []map[string]string{{"code": "ADR1"}},
+				"design": []map[string]string{{"code": "ADR1"}, {"code": "ADR2"}, {"code": "ADR3"}},
 			})
-		case "/api/v1/design/ADR1":
+		case "/api/v1/design/ADR1", "/api/v1/design/ADR2", "/api/v1/design/ADR3":
+			code := path.Base(r.URL.Path)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": 1, "code": "ADR1", "kind": "decision", "title": "Merge gate invariant",
-				"approved": true, "body": "## Decision\n" + strings.Repeat("Merges must wait for checks. ", 6),
+				"id": int(code[3] - '0'), "code": code, "kind": "decision", "title": "Merge gate invariant",
+				"approved": true, "body": "## Decision\nMerges must wait for checks.",
 			})
 		case "/api/v1/requests/precedent":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"hits": []map[string]any{
 					{"id": 1, "ref": "R-1", "title": "Keep merge gate strict", "summary": "Always wait for CI checks before merging.", "state": "answered"},
+					{"id": 2, "ref": "R-2", "title": "Keep merge gate strict", "summary": "Always wait for CI checks before merging.", "state": "answered"},
+					{"id": 3, "ref": "R-3", "title": "Keep merge gate strict", "summary": "Always wait for CI checks before merging.", "state": "answered"},
 				},
 			})
 		case "/api/v1/knowledge/shown":
+			var in struct {
+				Via   string      `json:"via"`
+				Items []shownItem `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			shownMu.Lock()
+			for _, it := range in.Items {
+				shown = append(shown, in.Via+" "+it.Type+":"+it.Ref)
+			}
+			shownMu.Unlock()
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/api/v1/glossary", "/api/v1/issues/WP-1/comments", "/api/v1/audits/nitpicks":
 			_, _ = w.Write([]byte("[]"))
@@ -1219,8 +1249,15 @@ func TestBriefEnforcesPrepBudgetOnTightNonCompactBrief(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cover tight budgets (including where prep exceeds remaining budget and must clip).
-	for _, tightBudget := range []int{20, 40, 60, 80, 120, 180, 260} {
+	// Budgets from one too small for any section up to one with room to spare:
+	// among them are the ones where the prep prints terms and comes back longer
+	// than the room left for it, so the brief has to cut it.
+	moreLine := "… more: wp code show " + deepPath + ":QueueReady\n"
+	termsShown, cut := 0, 0
+	for tightBudget := 20; tightBudget <= 620; tightBudget += 3 {
+		shownMu.Lock()
+		shown = nil
+		shownMu.Unlock()
 		text, _, err := c.brief("WP-1", "", "", tightBudget, false)
 		if err != nil {
 			t.Fatalf("budget %d: %v", tightBudget, err)
@@ -1231,5 +1268,59 @@ func TestBriefEnforcesPrepBudgetOnTightNonCompactBrief(t *testing.T) {
 		if !utf8.ValidString(text) {
 			t.Fatalf("budget %d produced invalid UTF-8", tightBudget)
 		}
+		shownMu.Lock()
+		recorded := append([]string(nil), shown...)
+		shownMu.Unlock()
+		for _, item := range recorded {
+			via, ref, _ := strings.Cut(item, " ")
+			_, name, _ := strings.Cut(ref, ":")
+			switch via {
+			case "prep":
+				termsShown++
+				if !strings.Contains(text, "\n    "+name+": ") {
+					t.Errorf("budget %d: the prep recorded term %q as shown, but the brief doesn't print it:\n%s", tightBudget, name, text)
+				}
+			case "brief":
+				if !strings.Contains(text, "  "+name+" ") {
+					t.Errorf("budget %d: the governing section recorded %q as shown, but the brief doesn't print it:\n%s", tightBudget, name, text)
+				}
+			default:
+				t.Errorf("budget %d: unexpected shown record %q", tightBudget, item)
+			}
+		}
+		if len(recorded) > 0 && strings.Contains(text, "\n    Gate: ") && !strings.Contains(text, moreLine) && !strings.Contains(text, "func QueueReady") {
+			cut++
+		}
+	}
+	if termsShown == 0 {
+		t.Fatal("no budget recorded a prep term as shown, so nothing was checked")
+	}
+	if cut == 0 {
+		t.Fatal("no budget cut a prep that printed terms, so the cut was never exercised")
+	}
+}
+
+// What the brief can't reach while its sections' shares leave room past the
+// prep's slice: with no room past it, the cut still keeps the whole slice,
+// the part whose terms were recorded as shown.
+func TestTrimPrepOverrunKeepsTheSlice(t *testing.T) {
+	notes := "A weaker model suggested these places to start.\n  Terms (wp define TERM):\n    Gate: what holds a merge — named in the task"
+	slice := codeindex.Tokens(notes)
+	for _, tail := range []string{"  … more: wp code show core/merge.go:MergeReady\n", "\n  core/merge.go:3-6\n  func MergeReady(id int) bool {\n", " é… more\n"} {
+		for room := slice; room <= slice+codeindex.Tokens(tail)+1; room++ {
+			got := trimPrepOverrun(notes+tail, slice, room)
+			if codeindex.Tokens(got) > room || !utf8.ValidString(got) {
+				t.Errorf("room %d: got %d tokens (valid UTF-8 %v) of %q", room, codeindex.Tokens(got), utf8.ValidString(got), got)
+			}
+			if !strings.HasPrefix(got, notes) {
+				t.Errorf("room %d: the cut went into the notes: %q", room, got)
+			}
+			if codeindex.Tokens(notes+tail) <= room && got != notes+tail {
+				t.Errorf("room %d: a prep that fits was changed: %q", room, got)
+			}
+		}
+	}
+	if got := trimPrepOverrun("", 10, 0); got != "" {
+		t.Errorf("an empty prep became %q", got)
 	}
 }

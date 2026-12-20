@@ -179,18 +179,8 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 	if key != "" {
 		if prepBudget := buf.sectionBudget(budget * 25 / 100); prepBudget > 0 {
-			if prep := c.prepSection(ix, key, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
-				if !buf.appendSection(prep) {
-					if avail := buf.sectionBudget(0); avail > 1 {
-						if clipped := clipTokens(prep, avail-1); clipped != "" {
-							if !strings.HasSuffix(clipped, "\n") {
-								clipped += "\n"
-							}
-							buf.appendSection(clipped)
-						}
-					}
-				}
-			}
+			prep := c.prepSection(ix, key, prepBudget, compact, compact || c.takenHere(key))
+			buf.appendSection(trimPrepOverrun(prep, prepBudget, buf.sectionBudget(0)))
 		}
 	}
 	if ix == nil {
@@ -280,6 +270,36 @@ func (b *briefBuf) appendSection(s string) bool {
 		return false
 	}
 	return appendWithinBudget(&b.sb, b.budget, "\n"+s)
+}
+
+// trimPrepOverrun cuts a prep that came back longer than the room tokens the
+// brief has left, without taking out anything prepSection has already told
+// the server it showed. A prep's notes, its terms among them, come back
+// within the slice tokens prepSection was given; only the symbol bodies and
+// the "… more" line a full brief adds after them can run past that (WP-2633).
+// So the first slice tokens always stay, and of what follows them the whole
+// lines that fit.
+func trimPrepOverrun(prep string, slice, room int) string {
+	if codeindex.Tokens(prep) <= room {
+		return prep
+	}
+	slice = min(slice, room)
+	if slice <= 0 {
+		return ""
+	}
+	if i := strings.LastIndexByte(prep[:room*4], '\n'); i+1 >= slice*4 {
+		return prep[:i+1]
+	}
+	// No line ends between the slice and the room: the cut falls inside a
+	// line of what was added, at a rune boundary.
+	end := slice * 4
+	for end > 0 && !utf8.RuneStart(prep[end]) {
+		end--
+	}
+	if out := prep[:end] + "\n"; codeindex.Tokens(out) <= room {
+		return out
+	}
+	return prep[:end]
 }
 
 func appendWithinBudget(b *strings.Builder, budget int, s string) bool {
