@@ -565,6 +565,14 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		// would otherwise settle findings nobody reads any more (WP-2620).
 		return nil, invalid("pull request #%d is already %s; finding #%d was not changed", pr.Number, pr.State, id)
 	}
+	if actor.IsAgent() && to == FindingDismissed {
+		if fnd.State != FindingOpen {
+			return nil, invalid("finding #%d is already %s; skip it, or run wp pr reopen %d first to change it", id, fnd.State, id)
+		}
+		if err := s.checkFindingPersonVerdict(ctx, id); err != nil {
+			return nil, err
+		}
+	}
 	if to == FindingOpen && fnd.State != FindingDismissed && fnd.State != FindingWithdrawn && fnd.State != FindingResolved {
 		return nil, invalid("only a dismissed, withdrawn or resolved finding can be reopened")
 	}
@@ -673,6 +681,44 @@ func (s *Service) dismissFindingComments(ctx context.Context, t *tx, prID, findi
 	return nil
 }
 
+// checkFindingPersonVerdict refuses an agent dismissing a finding whose linked
+// review comment carries a person's verdict (matching loadCommentsOpt).
+func (s *Service) checkFindingPersonVerdict(ctx context.Context, findingID int64) error {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, findingID)
+	if err != nil {
+		return err
+	}
+	type linked struct {
+		id      int64
+		verdict string
+	}
+	var comments []linked
+	for rows.Next() {
+		var c linked
+		if err := rows.Scan(&c.id, &c.verdict); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		comments = append(comments, c)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range comments {
+		byPerson, err := s.verdictByPerson(ctx, s.db.R, c.id)
+		if err != nil {
+			return err
+		}
+		if byPerson {
+			return invalid("finding #%d's comment c%d waits for a person (%s); an agent can't change that", findingID, c.id, c.verdict)
+		}
+	}
+	return nil
+}
+
 // reactToDismissedFinding puts the dismissal's emoji (👎, or 👀 for a note
 // that puts the finding off) on the forge comments of a dismissed finding,
 // beside the closing reply closeFindingThread posted, so a person reading the
@@ -680,7 +726,11 @@ func (s *Service) dismissFindingComments(ctx context.Context, t *tx, prID, findi
 // reopened since is left alone.
 func (s *Service) reactToDismissedFinding(ctx context.Context, pr *PullRequest, fnd *findingRow, note string) {
 	nt, ok := s.Forges.(ForgeReviewNotes)
-	if !ok || s.findingMovedOn(ctx, pr, fnd) {
+	if !ok {
+		return
+	}
+	defer s.lockThreads(pr.ID)()
+	if s.findingMovedOn(ctx, pr, fnd) {
 		return
 	}
 	list, err := s.reviewComments(ctx, s.db.R, pr.ID)

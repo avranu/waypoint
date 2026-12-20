@@ -265,4 +265,28 @@ func TestExternalBatchDismissRepliesReactsCancelsRoundAndBlocksStaleAck(t *testi
 	if !slices.Equal(be.sg.reacted(), reactedBefore) || len(be.sg.posted) != postedBefore {
 		t.Errorf("stale round mutated forge: reactions %v (was %v), posted %d (was %d)", be.sg.reacted(), reactedBefore, len(be.sg.posted), postedBefore)
 	}
+	// Fixed and Resolve also refuse overwriting an already-dismissed comment.
+	if _, err := be.s.FixedReviewComments(be.ctx, be.roundAgent(job), FixedInput{IDs: []string{alice.Ref}}); !IsInvalid(err) {
+		t.Errorf("stale round fixed an already-dismissed comment: %v, want invalid", err)
+	}
+	if _, err := be.s.ResolveReviewComments(be.ctx, be.roundAgent(job), ResolveInput{IDs: []string{alice.Ref}, Note: "done"}); !IsInvalid(err) {
+		t.Errorf("stale round resolved an already-dismissed comment: %v, want invalid", err)
+	}
+}
+
+// A running round that recorded VerdictPartial has in-flight partial fix work
+// and must NOT be cancelled when someone else settles the remaining comment.
+func TestRoundWithPartialFixIsNotCancelledByExternalSettlement(t *testing.T) {
+	be, job, alice, dave := settledRoundEnv(t)
+	be.takeRound(job)
+	if _, err := be.s.AckReviewComments(be.ctx, be.roundAgent(job), AckInput{IDs: []string{alice.Ref}, Verdict: VerdictPartial, Note: "Taking the nil guard."}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.DismissReviewComment(be.ctx, be.admin, dave.Ref, "Not for this pull request."); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if st := be.jobState(job); st != "running" {
+		t.Fatalf("job = %s after partial fix + external dismiss, want running", st)
+	}
 }

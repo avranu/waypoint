@@ -267,3 +267,55 @@ func TestFindingNumberNamesItsComments(t *testing.T) {
 		t.Errorf("existing finding with no comment: %v, want invalid", err)
 	}
 }
+
+// DismissFinding enforces the same agent guards as DismissReviewComment:
+// an agent cannot overwrite a person's verdict on the linked comment or
+// dismiss a finding that is already settled.
+func TestAgentDismissFindingGuardsPersonVerdictAndSettledState(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	fnd, rc := findingOnForge(t, se)
+	agent := agentActorFor(se.admin, "anthropic/claude-opus-5-5")
+
+	// Person accepts the linked comment -> agent cannot bypass via DismissFinding.
+	if _, err := se.s.AckReviewComments(se.ctx, se.admin, AckInput{IDs: []string{rc.Ref}, Verdict: VerdictAccepted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.DismissFinding(se.ctx, agent, fnd.ID, "false positive"); !IsInvalid(err) {
+		t.Fatalf("agent bypassed person verdict via DismissFinding: %v, want invalid", err)
+	}
+	if after := se.findings(5); after[0].State != FindingOpen {
+		t.Fatalf("finding = %s after refused dismiss, want open", after[0].State)
+	}
+
+	// Person dismisses the finding -> agent cannot re-dismiss an already-settled finding.
+	if _, err := se.s.DismissFinding(se.ctx, se.admin, fnd.ID, "not needed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.DismissFinding(se.ctx, agent, fnd.ID, "duplicate"); !IsInvalid(err) {
+		t.Fatalf("agent re-dismissed settled finding: %v, want invalid", err)
+	}
+}
+
+// Dismissing a blocking finding via its cNNN comment refreshes the review gate
+// immediately (afterCommentChange -> checkPR).
+func TestDismissReviewCommentsRefreshesReviewGate(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	_, rc := findingOnForge(t, se)
+	if pr := se.pr(5); pr.GateState == GateSuccess {
+		t.Fatalf("gate already green before dismissal: %s", pr.GateState)
+	}
+	agent := agentActorFor(se.admin, "anthropic/claude-opus-5-5")
+	if _, err := se.s.DismissReviewComments(se.ctx, agent, []string{rc.Ref}, "false positive"); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if pr := se.pr(5); pr.GateState != GateSuccess {
+		t.Fatalf("gate = %s after DismissReviewComments, want %s", pr.GateState, GateSuccess)
+	}
+}

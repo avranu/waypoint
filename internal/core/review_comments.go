@@ -1300,23 +1300,32 @@ func (s *Service) commentsFor(ctx context.Context, actor *Actor, ids []string) (
 }
 
 // commentsToSettle is commentsFor for a verdict that settles or answers a
-// comment (an ack, a dismissal): an agent can't give one to a comment already
-// dealt with, which would clobber how it was settled, a person's or an
-// earlier round's; `wp pr reopen` first makes it owed again (WP-2620).
+// comment (an ack, a dismissal, a resolve): an agent can't give one to a
+// comment already dealt with, which would clobber how it was settled, a
+// person's or an earlier round's; `wp pr reopen` first makes it owed again (WP-2620).
 func (s *Service) commentsToSettle(ctx context.Context, actor *Actor, ids []string) ([]*PRReviewComment, map[int64]*PullRequest, error) {
-	return s.loadCommentsOpt(ctx, actor, ids, true, true)
+	return s.loadCommentsOpt(ctx, actor, ids, true, true, false)
+}
+
+// commentsToFix is commentsToSettle for `wp pr fixed`: an agent still finishes
+// a comment it accepted or started fixing (even once a push made it outdated),
+// while refusing to overwrite an already-dismissed, rejected, fixed or resolved
+// comment.
+func (s *Service) commentsToFix(ctx context.Context, actor *Actor, ids []string) ([]*PRReviewComment, map[int64]*PullRequest, error) {
+	return s.loadCommentsOpt(ctx, actor, ids, true, true, true)
 }
 
 // loadComments is commentsFor; guard keeps agents from changing what a person
 // decided, and from giving a verdict on a pull request that merged or closed
 // (a babysit round still running when it did would post a stale one).
 func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, guard bool) ([]*PRReviewComment, map[int64]*PullRequest, error) {
-	return s.loadCommentsOpt(ctx, actor, ids, guard, false)
+	return s.loadCommentsOpt(ctx, actor, ids, guard, false, false)
 }
 
 // loadCommentsOpt is loadComments; refuseDealt also keeps a guarded agent
-// from answering a comment already dealt with.
-func (s *Service) loadCommentsOpt(ctx context.Context, actor *Actor, ids []string, guard, refuseDealt bool) ([]*PRReviewComment, map[int64]*PullRequest, error) {
+// from answering a comment already dealt with (unless allowFixProgress is true
+// and the comment is still accepted/fixing).
+func (s *Service) loadCommentsOpt(ctx context.Context, actor *Actor, ids []string, guard, refuseDealt, allowFixProgress bool) ([]*PRReviewComment, map[int64]*PullRequest, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, nil, err
 	}
@@ -1370,7 +1379,7 @@ func (s *Service) loadCommentsOpt(ctx context.Context, actor *Actor, ids []strin
 		if byPerson {
 			return nil, nil, invalid("%s waits for a person (%s); an agent can't change that", rc.Ref, rc.Verdict)
 		}
-		if refuseDealt && guard && actor.IsAgent() && rc.Dealt {
+		if refuseDealt && guard && actor.IsAgent() && rc.Dealt && !(allowFixProgress && (rc.Verdict == VerdictAccepted || rc.Verdict == VerdictPartial || rc.Verdict == VerdictFixing)) {
 			return nil, nil, invalid("%s is already settled (%s); skip it, or run wp pr reopen %s first to change it", rc.Ref, rc.Verdict, rc.Ref)
 		}
 		out = append(out, rc)
@@ -1532,7 +1541,7 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 	}
 	if in.Verdict == VerdictDeferred {
 		err := s.deferComments(ctx, actor, list, prs, in.Note)
-		s.nudgeBabysitsFor(prs, actor.RunnerJob)
+		s.afterCommentChange(ctx, actor, prs)
 		if err != nil {
 			return nil, err
 		}
@@ -1563,7 +1572,7 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 			return nil, err
 		}
 	}
-	s.nudgeBabysitsFor(prs, actor.RunnerJob)
+	s.afterCommentChange(ctx, actor, prs)
 	if refused != nil {
 		return nil, refused
 	}
@@ -1571,12 +1580,11 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 }
 
 // FixedReviewComments says review comments are fixed (`wp pr fixed`): 🎉,
-// the thread resolved, a reply only with a note (always on a finding with no
-// emoji of its own or a comment copied from GitHub, WP-442). A fix not pushed
-// yet is marked being fixed (🚀) and becomes fixed, with its reply, when the
-// next push arrives.
+// the thread resolved, a reply naming the commit (plus any note). A fix not
+// pushed yet is marked being fixed (🚀) and becomes fixed, with its reply,
+// when the next push arrives.
 func (s *Service) FixedReviewComments(ctx context.Context, actor *Actor, in FixedInput) ([]*PRReviewComment, error) {
-	list, prs, err := s.commentsFor(ctx, actor, in.IDs)
+	list, prs, err := s.commentsToFix(ctx, actor, in.IDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1613,7 +1621,7 @@ func (s *Service) FixedReviewComments(ctx context.Context, actor *Actor, in Fixe
 			return nil, err
 		}
 	}
-	s.nudgeBabysitsFor(prs, actor.RunnerJob)
+	s.afterCommentChange(ctx, actor, prs)
 	if refused != nil {
 		return nil, refused
 	}
@@ -1670,7 +1678,7 @@ func (s *Service) DismissReviewComments(ctx context.Context, actor *Actor, ids [
 			return nil, err
 		}
 	}
-	s.nudgeBabysitsFor(prs, actor.RunnerJob)
+	s.afterCommentChange(ctx, actor, prs)
 	if refused != nil {
 		return nil, refused
 	}

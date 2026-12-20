@@ -297,8 +297,8 @@ func cmdPRTodo(c *cli, args []string) error {
 func cmdPRAck(c *cli, args []string) error {
 	fs := c.flags()
 	accept := fs.Bool("accept", false, "right and worth doing (👍)")
-	reject := fs.Bool("reject", false, "wrong or not worth doing (👎, a reply saying why)")
-	dismiss := fs.Bool("dismiss", false, "same as --reject")
+	reject := fs.Bool("reject", false, "wrong or not worth doing (👎, a reply saying why, thread resolved)")
+	dismiss := fs.Bool("dismiss", false, "same as wp pr dismiss (👎, a reply saying why; leaves a person's thread open)")
 	partial := fs.Bool("partial", false, "partly right (😕, a reply saying what you take)")
 	deferIt := fs.Bool("defer", false, "real, but not this task's (👀, files a follow-up task and resolves the thread)")
 	person := fs.Bool("needs-person", false, "for a person: the assessor takes it next (😕, a reply saying what)")
@@ -313,13 +313,13 @@ func cmdPRAck(c *cli, args []string) error {
 	for _, v := range []struct {
 		on   bool
 		name string
-	}{{*accept, "accepted"}, {*reject || *dismiss, "rejected"}, {*partial, "partial"}, {*deferIt, "deferred"}, {*person, "needs_person"}, {*fixed, "fixed"}} {
+	}{{*accept, "accepted"}, {*reject, "rejected"}, {*dismiss, "dismissed"}, {*partial, "partial"}, {*deferIt, "deferred"}, {*person, "needs_person"}, {*fixed, "fixed"}} {
 		if v.on {
 			verdicts = append(verdicts, v.name)
 		}
 	}
 	if len(verdicts) != 1 {
-		return c.usage("give one of --accept, --reject (--dismiss), --partial, --defer, --needs-person, --fixed")
+		return c.usage("give one of --accept, --reject, --dismiss, --partial, --defer, --needs-person, --fixed")
 	}
 	verdict := verdicts[0]
 	if len(pos) == 0 {
@@ -329,48 +329,65 @@ func cmdPRAck(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	auditState := map[string]string{"accepted": "confirmed", "rejected": "rejected", "fixed": "fixed"}[verdict]
+	auditState := map[string]string{"accepted": "confirmed", "rejected": "rejected", "dismissed": "rejected", "fixed": "fixed"}[verdict]
 	if len(refs.audits) > 0 && auditState == "" {
-		return c.usage("an audit finding (%s) takes --accept, --reject or --fixed, not --%s", refs.audits[0], strings.ReplaceAll(strings.ReplaceAll(verdict, "_", "-"), "deferred", "defer"))
+		return c.usage("an audit finding (%s) takes --accept, --reject, --dismiss or --fixed, not --%s", refs.audits[0], strings.ReplaceAll(strings.ReplaceAll(verdict, "_", "-"), "deferred", "defer"))
 	}
 	if verdict != "accepted" && verdict != "fixed" && strings.TrimSpace(*note) == "" {
 		return c.usage("say why with -m: it is the reply on the comment")
 	}
-	var failed error
-	step := func(err error) {
-		if err == nil {
-			return
-		}
-		if failed == nil && len(refs.comments)+len(refs.findings)+len(refs.audits) == 1 {
-			failed = err
-			return
-		}
-		fmt.Fprintf(c.err, "wp pr ack: %v\n", err)
-		failed = exitCode(1)
-	}
-	if verdict == "rejected" {
+	var steps []cliStep
+	if verdict == "rejected" || verdict == "dismissed" {
 		// A bot's finding is dismissed itself: its comment, thread and the
 		// reviewer's feedback follow from that.
 		for _, id := range refs.findings {
-			step(c.dismissBotFinding(id, *note))
+			id := id
+			steps = append(steps, cliStep{
+				label: fmt.Sprintf("#%d", id),
+				run:   func() error { return c.dismissBotFinding(id, *note) },
+			})
 		}
 		refs.findings = nil
 	}
 	if ids := refs.serverIDs(); len(ids) > 0 {
-		if verdict == "fixed" {
-			step(c.markCommentsFixed(ids, *note))
-		} else {
-			raw, err := c.call("POST", "/api/v1/review-comments/ack", map[string]any{"ids": ids, "verdict": verdict, "note": *note})
-			if err == nil {
-				err = c.emit(raw, func() string { return commentsDone(raw) })
-			}
-			step(err)
+		switch verdict {
+		case "fixed":
+			steps = append(steps, cliStep{
+				label: strings.Join(ids, ", "),
+				run:   func() error { return c.markCommentsFixed(ids, *note) },
+			})
+		case "dismissed":
+			steps = append(steps, cliStep{
+				label: strings.Join(ids, ", "),
+				run: func() error {
+					raw, err := c.call("POST", "/api/v1/review-comments/dismiss", map[string]any{"ids": ids, "note": *note})
+					if err != nil {
+						return err
+					}
+					return c.emit(raw, func() string { return commentsDone(raw) })
+				},
+			})
+		default:
+			steps = append(steps, cliStep{
+				label: strings.Join(ids, ", "),
+				run: func() error {
+					raw, err := c.call("POST", "/api/v1/review-comments/ack", map[string]any{"ids": ids, "verdict": verdict, "note": *note})
+					if err != nil {
+						return err
+					}
+					return c.emit(raw, func() string { return commentsDone(raw) })
+				},
+			})
 		}
 	}
 	for _, ref := range refs.audits {
-		step(c.markAudit(ref, auditState, *note))
+		ref := ref
+		steps = append(steps, cliStep{
+			label: ref,
+			run:   func() error { return c.markAudit(ref, auditState, *note) },
+		})
 	}
-	return failed
+	return c.eachStep(steps)
 }
 
 func cmdPRFixed(c *cli, args []string) error {
@@ -388,26 +405,21 @@ func cmdPRFixed(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	var failed error
+	var steps []cliStep
 	if ids := refs.serverIDs(); len(ids) > 0 {
-		if err := c.markCommentsFixed(ids, *note); err != nil {
-			if len(refs.audits) == 0 {
-				return err
-			}
-			fmt.Fprintf(c.err, "wp pr fixed: %v\n", err)
-			failed = exitCode(1)
-		}
+		steps = append(steps, cliStep{
+			label: strings.Join(ids, ", "),
+			run:   func() error { return c.markCommentsFixed(ids, *note) },
+		})
 	}
 	for _, ref := range refs.audits {
-		if err := c.markAudit(ref, "fixed", *note); err != nil {
-			if len(refs.audits) == 1 && failed == nil && len(refs.serverIDs()) == 0 {
-				return err
-			}
-			fmt.Fprintf(c.err, "wp pr fixed: %s: %v\n", ref, err)
-			failed = exitCode(1)
-		}
+		ref := ref
+		steps = append(steps, cliStep{
+			label: ref,
+			run:   func() error { return c.markAudit(ref, "fixed", *note) },
+		})
 	}
-	return failed
+	return c.eachStep(steps)
 }
 
 // markAudit sets a carried audit finding's state and says so.

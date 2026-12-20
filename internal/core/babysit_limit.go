@@ -470,6 +470,18 @@ func (s *Service) withdrawRound(ctx context.Context, b *Babysit, pr *PullRequest
 		if err := t.QueryRowContext(wctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || !live(state) {
 			return err
 		}
+		if running && state == "running" {
+			// Re-check inside the write transaction so a concurrent accept/partial/
+			// fix from the running round cannot race with cancellation.
+			var acted int
+			if err := t.QueryRowContext(wctx, `SELECT count(*) FROM review_comment_events WHERE pr_id = ? AND runner_job_id = ? AND runner_job_id != 0 AND verdict IN (?, ?, ?, ?)`,
+				pr.ID, jobID, VerdictAccepted, VerdictPartial, VerdictFixing, VerdictFixed).Scan(&acted); err != nil {
+				return err
+			}
+			if acted > 0 {
+				return nil
+			}
+		}
 		res, err := t.ExecContext(wctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, wait_at = ?, updated_at = ? WHERE id = ? AND job_id = ?`,
 			nb.Round, nb.RoundSHA, string(rounds), string(st), now.UnixMilli(), now.UnixMilli(), b.ID, jobID)
 		if err != nil {

@@ -102,6 +102,79 @@ func (c *cli) each(targets []string, gap bool, do func(target string) error) err
 	return nil
 }
 
+type cliStep struct {
+	label string
+	run   func() error
+}
+
+// eachStep runs steps in turn like each, flattening JSON array outputs into
+// one valid JSON array under --json and preserving usageError exit codes.
+func (c *cli) eachStep(steps []cliStep) error {
+	if len(steps) == 0 {
+		return nil
+	}
+	if len(steps) == 1 {
+		return steps[0].run()
+	}
+	failed := 0
+	var results []json.RawMessage
+	realOut := c.out
+	if c.asJSON {
+		defer func() { c.out = realOut }()
+	}
+	for _, st := range steps {
+		var buf bytes.Buffer
+		if c.asJSON {
+			c.out = &buf
+		}
+		err := st.run()
+		if c.asJSON {
+			c.out = realOut
+			if b := bytes.TrimSpace(buf.Bytes()); len(b) > 0 {
+				if json.Valid(b) {
+					var arr []json.RawMessage
+					if b[0] == '[' && json.Unmarshal(b, &arr) == nil {
+						results = append(results, arr...)
+					} else {
+						results = append(results, json.RawMessage(b))
+					}
+				} else if q, merr := json.Marshal(string(b)); merr == nil {
+					results = append(results, q)
+				}
+			}
+		}
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errHelpShown) {
+			return err
+		}
+		var ue usageError
+		if errors.As(err, &ue) {
+			return err
+		}
+		failed++
+		var ec exitCode
+		if !errors.As(err, &ec) {
+			fmt.Fprintf(c.err, "wp %s: %s: %v\n", c.cur.path(), st.label, err)
+		}
+	}
+	if c.asJSON {
+		if results == nil {
+			results = []json.RawMessage{}
+		}
+		b, err := json.MarshalIndent(results, "", "  ")
+		if err != nil {
+			return err
+		}
+		c.println(string(b))
+	}
+	if failed > 0 {
+		return exitCode(1)
+	}
+	return nil
+}
+
 // currentKeys is currentKey for commands that take several issues: the
 // leading arguments that are issue keys (WP-12 WP-15, WP-12,15), else the
 // task taken here. The rest are the command's other arguments.

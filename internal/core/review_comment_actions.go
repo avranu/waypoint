@@ -186,14 +186,27 @@ func (s *Service) ReactToReviewComment(ctx context.Context, actor *Actor, ref, e
 }
 
 // recordReaction records in Waypoint an emoji the bot put on rc's forge
-// comment (a write that announces itself: EvBabysit). rc.Reactions is updated.
+// comment (a write that announces itself: EvBabysit). Re-reads reactions inside
+// the write so concurrent reactions cannot drop each other.
 func (s *Service) recordReaction(ctx context.Context, pr *PullRequest, rc *PRReviewComment, emoji string) error {
-	rc.Reactions = append(rc.Reactions, emoji)
-	b, _ := json.Marshal(rc.Reactions)
-	return s.write(ctx, SystemActor(), func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reactions = ? WHERE id = ?`, string(b), rc.id); err != nil {
+	var updated []string
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var raw string
+		if err := t.QueryRowContext(ctx, `SELECT reactions FROM review_comments WHERE id = ?`, rc.id).Scan(&raw); err != nil {
 			return err
 		}
+		var cur []string
+		if raw != "" {
+			_ = json.Unmarshal([]byte(raw), &cur)
+		}
+		if !slices.Contains(cur, emoji) {
+			cur = append(cur, emoji)
+			b, _ := json.Marshal(cur)
+			if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reactions = ? WHERE id = ?`, string(b), rc.id); err != nil {
+				return err
+			}
+		}
+		updated = cur
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
 		if err != nil {
 			return err
@@ -201,6 +214,10 @@ func (s *Service) recordReaction(ctx context.Context, pr *PullRequest, rc *PRRev
 		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "reaction", Data: map[string]any{"pr_id": pr.ID, "comment": rc.Ref}})
 		return nil
 	})
+	if err == nil {
+		rc.Reactions = updated
+	}
+	return err
 }
 
 // ResolveReviewComments resolves review comments (`wp pr resolve`): the
@@ -209,7 +226,7 @@ func (s *Service) recordReaction(ctx context.Context, pr *PullRequest, rc *PRRev
 // blocking the review gate.
 func (s *Service) ResolveReviewComments(ctx context.Context, actor *Actor, in ResolveInput) ([]*PRReviewComment, error) {
 	in.Note = strings.TrimSpace(in.Note)
-	list, prs, err := s.commentsFor(ctx, actor, in.IDs)
+	list, prs, err := s.commentsToSettle(ctx, actor, in.IDs)
 	if err != nil {
 		return nil, err
 	}

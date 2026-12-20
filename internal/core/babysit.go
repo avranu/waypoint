@@ -962,6 +962,11 @@ func (s *Service) retireSettledRound(ctx context.Context, b *Babysit, pr *PullRe
 	if len(r.Comments) == 0 && len(r.Findings) == 0 {
 		return false // a round for nothing in particular (the watchdog's) isn't judged by work
 	}
+	if running && len(r.Findings) > 0 {
+		// Audit findings don't record which runner job fixed them, so a running
+		// round given carried audit findings may have unpushed fixes for them.
+		return false
+	}
 	if going, _, err := s.babysitReviewGoing(ctx, pr); err != nil || going {
 		return false
 	}
@@ -984,14 +989,18 @@ func (s *Service) retireSettledRound(ctx context.Context, b *Babysit, pr *PullRe
 		return false
 	}
 	// The findings it was given count as work still, though auditRoundWork
-	// leaves them to the round.
-	if slices.ContainsFunc(s.auditTodo(ctx, pr.ID), func(f TodoFinding) bool { return f.startsRound() && slices.Contains(r.Findings, f.ID) }) {
+	// leaves them to the round. Fail closed on read error.
+	todo, err := s.auditTodoErr(ctx, pr.ID)
+	if err != nil {
+		return false
+	}
+	if slices.ContainsFunc(todo, func(f TodoFinding) bool { return f.startsRound() && slices.Contains(r.Findings, f.ID) }) {
 		return false
 	}
 	if running {
 		var n int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events WHERE pr_id = ? AND runner_job_id = ? AND verdict IN (?, ?, ?)`,
-			pr.ID, b.JobID, VerdictAccepted, VerdictFixing, VerdictFixed).Scan(&n); err != nil || n > 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events WHERE pr_id = ? AND runner_job_id = ? AND runner_job_id != 0 AND verdict IN (?, ?, ?, ?)`,
+			pr.ID, b.JobID, VerdictAccepted, VerdictPartial, VerdictFixing, VerdictFixed).Scan(&n); err != nil || n > 0 {
 			return false
 		}
 	}

@@ -722,47 +722,44 @@ func cmdPRDismiss(c *cli, args []string) error {
 	}
 	// Every review comment goes in one call, so the replies to their threads
 	// are one review on the forge, not one per comment.
-	var batchErr error
+	var steps []cliStep
 	if len(refs.comments) > 0 {
-		raw, err := c.call("POST", "/api/v1/review-comments/dismiss", map[string]any{"ids": refs.comments, "note": *note})
-		if err == nil {
-			err = c.emit(raw, func() string { return "Dismissed " + strings.Join(refs.comments, ", ") + "." })
-		}
-		if err != nil {
-			if len(refs.findings)+len(refs.audits) == 0 {
-				return err
-			}
-			fmt.Fprintf(c.err, "wp pr dismiss: %s: %v\n", strings.Join(refs.comments, ", "), err)
-			batchErr = exitCode(1)
-		}
+		comments := refs.comments
+		steps = append(steps, cliStep{
+			label: strings.Join(comments, ", "),
+			run: func() error {
+				raw, err := c.call("POST", "/api/v1/review-comments/dismiss", map[string]any{"ids": comments, "note": *note})
+				if err != nil {
+					return err
+				}
+				return c.emit(raw, func() string { return "Dismissed " + strings.Join(comments, ", ") + "." })
+			},
+		})
 	}
-	var rest []string
 	for _, arg := range list {
-		if !isCommentRef(arg) {
-			rest = append(rest, arg)
+		if isCommentRef(arg) {
+			continue
 		}
+		arg := arg
+		steps = append(steps, cliStep{
+			label: arg,
+			run: func() error {
+				if ref, ok := auditFindingRef(arg); ok {
+					raw, err := c.markAuditFinding(ref, "rejected", *note, *evidence)
+					if err != nil {
+						return err
+					}
+					return c.emit(raw, func() string { return fmt.Sprintf("Dismissed finding %s: it no longer blocks the gate.", ref) })
+				}
+				id, err := c.findingArg(arg)
+				if err != nil {
+					return err
+				}
+				return c.dismissBotFinding(id, *note)
+			},
+		})
 	}
-	if len(rest) == 0 {
-		return batchErr
-	}
-	err = c.each(rest, false, func(arg string) error {
-		if ref, ok := auditFindingRef(arg); ok {
-			raw, err := c.markAuditFinding(ref, "rejected", *note, *evidence)
-			if err != nil {
-				return err
-			}
-			return c.emit(raw, func() string { return fmt.Sprintf("Dismissed finding %s: it no longer blocks the gate.", ref) })
-		}
-		id, err := c.findingArg(arg)
-		if err != nil {
-			return err
-		}
-		return c.dismissBotFinding(id, *note)
-	})
-	if err == nil {
-		err = batchErr
-	}
-	return err
+	return c.eachStep(steps)
 }
 
 // dismissBotFinding dismisses a bot's finding by its number: the same

@@ -63,9 +63,9 @@ func TestPRVerdictVerbsTakeEveryKindOfID(t *testing.T) {
 		t.Errorf("wp pr reject c1: %+v", calls)
 	}
 
-	// --dismiss is --reject on ack, which records a comment as rejected.
+	// --dismiss on ack routes comments through /dismiss (same as wp pr dismiss).
 	do("pr", "ack", "c1", "--dismiss", "-m", "not a bug")
-	if len(calls) != 1 || calls[0].path != "/api/v1/review-comments/ack" || calls[0].body["verdict"] != "rejected" {
+	if len(calls) != 1 || calls[0].path != "/api/v1/review-comments/dismiss" || ids(calls[0]) != "c1" {
 		t.Errorf("wp pr ack c1 --dismiss: %+v", calls)
 	}
 
@@ -106,5 +106,18 @@ func TestPRVerdictVerbsTakeEveryKindOfID(t *testing.T) {
 	do("pr", "fixed", "c1", "280")
 	if len(calls) != 1 || calls[0].path != "/api/v1/review-comments/fixed" || ids(calls[0]) != "c1,f280" {
 		t.Errorf("wp pr fixed c1 280: %+v", calls)
+	}
+
+	// Mixed ids under --json emit one valid JSON array, never concatenated documents.
+	for _, argv := range [][]string{
+		{"pr", "dismiss", "c1", "280", "-m", "n", "--json"},
+		{"pr", "ack", "c1", "12.1", "--accept", "--json"},
+		{"pr", "fixed", "c1", "12.1", "--json"},
+	} {
+		out := do(argv...)
+		var arr []json.RawMessage
+		if err := json.Unmarshal([]byte(out), &arr); err != nil || len(arr) < 2 {
+			t.Errorf("wp %s: want one JSON array, got err=%v out=%q", strings.Join(argv, " "), err, out)
+		}
 	}
 }
