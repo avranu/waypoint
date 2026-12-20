@@ -876,7 +876,7 @@ func TestScheduleIsSound(t *testing.T) {
 		"quota guard", "quota guard baselines", "CI pruning", "merged branches", "CI history backfill", "CI history re-tier",
 		"instruction history backfill", "backup", "timed automations", "review feedback", "prep trials", "runners", "auto question notices",
 		"forge rechecks", "pull requests", "resume babysits", "forge sync", "armed heads", "CI history", "CI health", "review gates",
-		"pending checks", "system resources", "armed merges", "babysits", "audits", "objectives", "request conditions", "hold conditions", "safety screens", "request reviews",
+		"pending checks", "system resources", "armed merges", "babysits", "audits", "objectives", "request conditions", "hold conditions", "safety screens", "request safety screens", "request reviews",
 		"quota guard watch", "autopilot", "warm caches", "work logs", "PR descriptions", "fan-outs", "log secrets",
 		"stranded branches", "session facts", "periodic reviews", "PR overlaps", "front rounds", "deferred offers", "stale babysits", "merge lines", "renumber", "batched news", "CodeRabbit asks",
 	} {

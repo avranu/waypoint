@@ -24,7 +24,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 	loadRequestReviewSchema()
 	return map[string]map[string]any{
 		"estimate": estimateSchema, "breakdown": breakdownSchema, "title": titleSchema,
-		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema,
+		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema, "request_safety": requestSafetySchema,
 		"review": reviewSchema, "verify_new": verifyNewSchema, "verify": verifySchema,
 		"reply": replySchema, "review_count": reviewCountSchema, "goal_suggest": goalSuggestSchema,
 		"automation_text": textSchema, "audit": audit,
@@ -36,6 +36,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"periodic_review": periodicReviewSchema, "periodic_review_verify": periodicVerifySchema, "periodic_review_triage": periodicTriageSchema,
 		"alignment_classify": alignmentClassifierSchema, "alignment_judge": alignmentJudgeSchema,
 		"stage_arbiter":        stageArbiterSchema,
+		"rejection_verify":     rejectionVerifySchema,
 		"pr_overlap_reconcile": prOverlapDecisionSchema,
 		"request_review":       requestReviewSchema,
 	}

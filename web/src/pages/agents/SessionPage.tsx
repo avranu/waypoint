@@ -44,6 +44,7 @@ import { kindLabel, type WRequest } from '@/lib/requests'
 import { AppLink } from '@/components/AppLink'
 import { Attachments } from '@/components/attachments/Attachments'
 import { requestIcon } from '@/components/request-icons'
+import { RequestSafetyBadge } from '@/components/RequestSafetyNotice'
 import { RequestAge } from '@/components/WaitingOnYou'
 import { ContextSize, StatePill, modelLabel, sessionName } from '@/components/sessions'
 import { Badge, Empty, Section, Skeleton } from '@/components/ui/misc'
@@ -331,6 +332,7 @@ function RequestLine({ r, onOpen }: { r: WRequest; onOpen: (ref: string) => void
         <span className="block truncate font-medium">{r.title}</span>
         <span className="block truncate text-xs text-muted">{kindLabel[r.kind]}</span>
       </span>
+      <RequestSafetyBadge safety={r.safety} />
       <RequestAge r={r} />
     </button>
   )
@@ -360,6 +362,7 @@ function Requests({ sum, onOpen }: { sum: SessionSummary; onOpen: (ref: string) 
                     {r.code} · {kindLabel[r.kind]} · {relativeTime(r.created_at)}
                   </span>
                 </span>
+                <RequestSafetyBadge safety={r.safety} />
                 <StateBadge r={r} />
               </button>
             </li>
