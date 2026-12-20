@@ -417,7 +417,9 @@ push notification.
                  passes the same checks) to rule_repo's .claude/settings.json by pull request (WP-233).
                  Approving a change applies it: apply_path runner (the person's runner on the session's machine, in its
                  worktree, committing there) or pr (a new branch, one commit, a pull request through the forge; needs
-                 editor rights); by default the runner if one is online, else a PR.
+                 editor rights); by default the runner if one is online and can apply there, else a PR. While a PR
+                 can be opened, runner is refused (400) for a runner job's temporary worktree, or a directory the
+                 online runner doesn't allow.
     POST /requests/{ref}/snooze {"until"|"minutes"}   hide an open request until then (none: bring it back)
     POST /requests/{ref}/withdraw {"note"}   the asking agent (or person) takes back an open request; note: why, for the person
     POST /requests/{ref}/review   trigger or retry the async OpenLLMs adversarial review on an open request (humans only)

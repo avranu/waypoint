@@ -239,6 +239,15 @@ func TestDisallowedDirReportsAllowedRootsAndFallsBackToPR(t *testing.T) {
 	if gotRepo.Runner == nil || gotRepo.Runner.Allowed == nil || *gotRepo.Runner.Allowed || gotRepo.Runner.JobWorktree || gotRepo.Runner.Dir != "/srv/acme/router" {
 		t.Fatalf("disallowed repo change runner info: %+v", gotRepo.Runner)
 	}
+	// Picking the runner is refused before anything is recorded, saying what
+	// it allows and what to do instead (audit 5211.2).
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, repoChg.Ref, RequestDecision{Decision: "approve", ApplyPath: "runner"}); !IsInvalid(err) ||
+		!strings.Contains(err.Error(), "doesn't allow /srv/acme/router (it allows /projects)") || !strings.Contains(err.Error(), "--apply pr") {
+		t.Fatalf("explicit runner apply in a disallowed dir: %v", err)
+	}
+	if still, _ := r.s.GetRequest(r.ctx, r.ana, repoChg.Ref, 0); still.State != RequestOpen {
+		t.Fatalf("request state changed after refusal: %s", still.State)
+	}
 	applied, err := r.s.DecideRequest(r.ctx, r.ana, repoChg.Ref, RequestDecision{Decision: "approve"})
 	if err != nil {
 		t.Fatal(err)

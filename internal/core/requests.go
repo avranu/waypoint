@@ -2102,10 +2102,12 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 					return invalid("%s changes files outside any git repository, so there is no pull request to open; approve it with --apply runner", r.Code)
 				}
 				// A job worktree is gone when its job ends, so the runner can
-				// never apply there. Refuse that choice only while a pull
-				// request can be opened instead: with nowhere else to send the
-				// person, the approval is recorded and applying fails with the
-				// reason, which the agent is told (audit 5211.1).
+				// never apply there, and an online runner that doesn't allow
+				// the directory can't either (audit 5211.2). Refuse that
+				// choice only while a pull request can be opened instead: with
+				// nowhere else to send the person, the approval is recorded
+				// and applying fails with the reason, which the agent is told
+				// (audit 5211.1).
 				if in.ApplyPath == "runner" && s.canOpenPR(ctx, t, actor, r) {
 					var machine, dir string
 					if r.sessionID.Valid {
@@ -2119,6 +2121,9 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 					}
 					if clean, isWT := isJobWorktree(dir, rn); isWT {
 						return invalid("%s was filed from temporary runner job worktree %s, which is removed when the job ends; open a pull request instead (--apply pr)", r.Code, clean)
+					}
+					if rn != nil && rn.Online && dir != "" && !dirAllowed(dir, rn.AllowedDirs) {
+						return invalid("%s can't be applied on %s, whose runner doesn't allow %s (it allows %s); open a pull request instead (--apply pr), or start the runner with --allow and approve again", r.Code, rn.Name, dir, orNone(rn.AllowedDirs))
 					}
 				}
 			}
