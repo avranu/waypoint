@@ -490,6 +490,38 @@ func TestReviewCoverageReportEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("latest review_triage row decides the triage-skip reason, matching per-PR coverage", func(t *testing.T) {
+		se, now := newEnv(t)
+
+		bp, _ := json.Marshal(beforePR{Project: se.p.Key, Repo: "acme/gated", Branch: "feat-skip-then-run"})
+		res, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO work_log(
+				project_id, kind, state, reason, before_pr, created_at, updated_at)
+			VALUES (?, 'review', ?, 'run ended before it started', ?, ?, ?)`,
+			se.p.ID, RoundSkipped, string(bp), now-1500, now-1000)
+		if err != nil {
+			t.Fatalf("insert skipped round: %v", err)
+		}
+		roundID, _ := res.LastInsertId()
+		for i, action := range []string{"skip", "review"} {
+			if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO review_triage(
+					round_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
+				VALUES (?, ?, 'acme/gated', 'feat-skip-then-run', 'main', 'triage-v1', 0, ?, 'x', 'v1', '{}', ?)`,
+				roundID, se.p.ID, action, now-1500+int64(i)); err != nil {
+				t.Fatalf("insert review_triage %s: %v", action, err)
+			}
+		}
+
+		rep, err := se.s.GetReviewCoverageReport(se.ctx, se.admin, se.p.Key, 30, false)
+		if err != nil {
+			t.Fatalf("GetReviewCoverageReport: %v", err)
+		}
+		for _, rr := range rep.RoundReasons {
+			if rr.Reason == "triage skipped" {
+				t.Fatalf("an earlier skip triage row overrode the latest one: %+v", rep.RoundReasons)
+			}
+		}
+	})
+
 	t.Run("5043.3 carried and uncarried Haiku check audits never count as final-head coverage", func(t *testing.T) {
 		se, now := newEnv(t)
 

@@ -1084,7 +1084,7 @@ func (s *Service) populateRoundReasons(ctx context.Context, allowedPIDs []int64,
 	args := append(kernel.Int64Args(allowedPIDs), since)
 	// #nosec G202 -- only placeholder count and constant SQL
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.state, w.reason, w.audit_note,
-			EXISTS(SELECT 1 FROM review_triage t WHERE t.round_id = w.id AND t.action = 'skip')
+			coalesce((SELECT t.action = 'skip' FROM review_triage t WHERE t.id = (SELECT max(x.id) FROM review_triage x WHERE x.round_id = w.id)), 0)
 		FROM work_log w
 		LEFT JOIN issues i ON i.id = w.issue_id
 		WHERE coalesce(w.project_id, i.project_id) IN (`+kernel.Placeholders(len(allowedPIDs))+`)
