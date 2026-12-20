@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -149,8 +150,8 @@ func TestLineFrontFailsTwiceIsEjected(t *testing.T) {
 		t.Errorf("candidates made: %q", got)
 	}
 	for _, st := range sts[1:3] {
-		if !st.Ended || st.EndReason != endHeadMoved && st.EndReason != endLineChanged && st.EndReason != endBaseMoved {
-			t.Errorf("%s ended %q", st.name(), st.EndReason)
+		if !st.Ended || st.EndReason != endHeadLeftLine {
+			t.Errorf("%s ended %q (note %q), want %q", st.name(), st.EndReason, st.Note, endHeadLeftLine)
 		}
 	}
 }
@@ -1777,4 +1778,759 @@ func TestLineKeepsACandidateWhoseLaterHeadCouldNotBeMarkedReady(t *testing.T) {
 	if len(se.made) != 2 {
 		t.Errorf("candidates made: %v", se.madeHeads())
 	}
+}
+
+// WP-2520: every line/base mismatch persists its exact end_reason and a
+// specific note instead of collapsing into generic line_changed.
+func TestLineExactCancellationReasons(t *testing.T) {
+	t.Run("front_merged_outside", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		if len(se.made) != 2 {
+			t.Fatalf("candidates made: %v", se.madeHeads())
+		}
+		// #7 merged via squash/outside commit (not matching stackChainN), moving main.
+		se.sg.sm.Lock()
+		se.sg.parents["squash7"] = []string{"tip-1"}
+		se.sg.baseTip = "squash7"
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		for i, st := range sts[:2] {
+			if !st.Ended || st.EndReason != endFrontMergedOutside || !strings.Contains(st.Note, "#7 merged outside") {
+				t.Errorf("cand %d (%s): ended=%v reason=%q note=%q, want %q", i, st.name(), st.Ended, st.EndReason, st.Note, endFrontMergedOutside)
+			}
+		}
+	})
+
+	t.Run("base_moved", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// An unrelated push/commit moves main while #7 and #8 are still open.
+		se.sg.sm.Lock()
+		se.sg.parents["unrelated-tip"] = []string{"tip-1"}
+		se.sg.baseTip = "unrelated-tip"
+		se.sg.sm.Unlock()
+		se.line()
+		sts := se.stacks()
+		for i, st := range sts[:2] {
+			if !st.Ended || st.EndReason != endBaseMoved {
+				t.Errorf("cand %d (%s): ended=%v reason=%q note=%q, want %q", i, st.name(), st.Ended, st.EndReason, st.Note, endBaseMoved)
+			}
+		}
+	})
+
+	t.Run("head_moved_and_head_moved_ahead", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// #7 pushes a new head SHA (causing lineGather to drop #7 from ls.order).
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET head_sha = '7777777new1' WHERE id = ?`, se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endHeadMoved || !strings.Contains(sts[0].Note, "#7's head moved") {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endHeadMoved)
+		}
+		if !sts[1].Ended || sts[1].EndReason != endHeadMovedAhead || !strings.Contains(sts[1].Note, "#7 ahead of it moved") {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endHeadMovedAhead)
+		}
+	})
+
+	t.Run("head_left_line", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// #7 leaves the line at the same SHA (e.g. disarmed/un-queued).
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET queued_at = NULL WHERE id = ?`, se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		for i, st := range sts[:2] {
+			if !st.Ended || st.EndReason != endHeadLeftLine || !strings.Contains(st.Note, "#7 left the line") {
+				t.Errorf("cand %d (%s): ended=%v reason=%q note=%q, want %q", i, st.name(), st.Ended, st.EndReason, st.Note, endHeadLeftLine)
+			}
+		}
+	})
+
+	t.Run("head_added_ahead", func(t *testing.T) {
+		se := newStackEnv(t)
+		// Start with only #8 settled so candidate [#8] runs.
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		if got := strings.Join(se.madeHeads(), " "); got != "8" {
+			t.Fatalf("candidates made: %q", got)
+		}
+		// Now #7 (armed earlier) settles and joins ahead of #8.
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endHeadAddedAhead || !strings.Contains(sts[0].Note, "#7 joined the line ahead") {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endHeadAddedAhead)
+		}
+	})
+
+	t.Run("reordered", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		// #8 becomes ci-urgent, overtaking #7 so line reorders to [#8, #7].
+		lbl, _ := json.Marshal([]string{CIUrgentLabel})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lbl), se.pr(8).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endHeadAddedAhead {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endHeadAddedAhead)
+		}
+		if !sts[1].Ended || sts[1].EndReason != endReordered || !strings.Contains(sts[1].Note, "reordered") {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endReordered)
+		}
+	})
+}
+
+// WP-2520: a merge-line candidate that fails on a flaky test, gets rerun via
+// candRerun, and passes files a flake bug through fileFlake, never double-files
+// on subsequent steps, and appends a sighting comment on a second candidate.
+func TestLineCandRerunPassFilesFlakeAndDedups(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	if len(se.made) != 2 {
+		t.Fatalf("candidates made: %v", se.madeHeads())
+	}
+	h7, h8 := "7 "+head7s, "8 "+head8s
+	// Candidate 0 (#7) fails with a flaky Go test log.
+	se.stackRun(0, CheckFailed, treeA, h7)
+	se.sg.sm.Lock()
+	se.sg.logs[se.shas[0]+" ci / backend (push)"] = flakyLog
+	se.sg.logs[se.shas[0]+" ci / e2e (push)"] = "Error: a needed job ended as 'failure'\n"
+	se.sg.sm.Unlock()
+
+	se.line()
+	sts := se.stacks()
+	if sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+		t.Fatalf("candRerun did not capture flake_rerun: %+v", sts[0])
+	}
+	if bugs := se.flakeBugs(); len(bugs) != 0 {
+		t.Fatalf("flake filed before rerun passed: %v", bugs)
+	}
+
+	// Advance past settle and pass candidate 0 -> files flake bug once.
+	se.sg.trees = map[string]string{"3e7000000": treeA, "3e8000000": treeB}
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+
+	bugs := se.flakeBugs()
+	if len(bugs) != 1 {
+		t.Fatalf("expected 1 flake bug, got %v", bugs)
+	}
+	var key string
+	for k, title := range bugs {
+		key = k
+		if title != "Flaky in CI: TestAgentActivity" {
+			t.Errorf("title %q, want Flaky in CI: TestAgentActivity", title)
+		}
+	}
+	d, err := se.s.GetIssue(se.ctx, se.admin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Type != "bug" || !strings.Contains(d.Description, "merge-line candidate main + #7") || !strings.Contains(d.Description, "WARNING: DATA RACE") {
+		t.Errorf("unexpected bug: %+v\n%s", d.Issue, d.Description)
+	}
+	if fr := parseFlakeRerun(se.stacks()[0].FlakeRerun); !fr.Filed {
+		t.Errorf("flake_rerun not marked filed: %+v", fr)
+	}
+
+	// Another line step must NOT file a duplicate or comment again.
+	se.line()
+	cs, err := se.s.ListComments(se.ctx, se.admin, key)
+	if err != nil || len(cs) != 0 {
+		t.Fatalf("duplicate comment after repeated step: %v %+v", err, cs)
+	}
+
+	// Merge #7 on candidate 0 so candidate 1 (#7 + #8) becomes the active front candidate.
+	se.editSkipped(head7s, 30)
+	se.step()
+	if m := se.sg.merged(); len(m) != 1 || m[0].HeadSHA != head7s {
+		t.Fatalf("merges %+v (%q)", m, se.babysitOf(7).Wait)
+	}
+
+	// Candidate 1 (#7 + #8) hits the same flake, reruns, and passes ->
+	// deduplicates against the open bug and adds a sighting comment.
+	se.stackRun(1, CheckFailed, treeB, h7, h8)
+	se.sg.sm.Lock()
+	se.sg.logs[se.shas[1]+" ci / backend (push)"] = flakyLog
+	se.sg.sm.Unlock()
+	se.line()
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(1, CheckSuccess, treeB, h7, h8)
+	se.line()
+
+	if bugs := se.flakeBugs(); len(bugs) != 1 {
+		t.Fatalf("second sighting created duplicate bug: %v", bugs)
+	}
+	cs, err = se.s.ListComments(se.ctx, se.admin, key)
+	if err != nil || len(cs) != 1 || !strings.Contains(cs[0].Body, "Flaky again.") || !strings.Contains(cs[0].Body, "merge-line candidate main + #7 + #8") {
+		t.Fatalf("expected 1 deduped sighting comment, got %v %+v", err, cs)
+	}
+}
+
+// WP-2520: a candidate failure caused by a CI runner fault (not a test flake)
+// does not file a flaky-test bug even when candRerun passes.
+func TestLineCandRerunRunnerFaultDoesNotFileFlake(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	h7 := "7 " + head7s
+	se.stackRun(0, CheckFailed, treeA, h7)
+	se.sg.sm.Lock()
+	se.sg.logs[se.shas[0]+" ci / backend (push)"] = "write /tmp/x: no space left on device\n"
+	se.sg.logs[se.shas[0]+" ci / lint (push)"] = "Error: a needed job ended as 'failure'\n"
+	se.sg.logs[se.shas[0]+" ci / e2e (push)"] = "Error: a needed job ended as 'failure'\n"
+	se.sg.sm.Unlock()
+	se.line()
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+	if bugs := se.flakeBugs(); len(bugs) != 0 {
+		t.Errorf("runner fault was filed as a flaky test: %v", bugs)
+	}
+}
+
+// Audit #4967.4: a cancelled check on a merge-line candidate must not fall back
+// to poll.check and file a false flake bug when the rerun passes.
+func TestLineCandRerunCancelledCheckDoesNotFileFlake(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	h7 := "7 " + head7s
+	sha := se.shas[0]
+	se.sg.setChecks(sha, CommitCheck{
+		Name:        "ci / backend (push)",
+		State:       CheckFailed,
+		ID:          500,
+		Description: "Has been cancelled",
+		URL:         "https://forge/me/app/actions/runs/" + sha + "/jobs/0",
+	})
+	se.line()
+	if sts := se.stacks(); sts[0].RerunAt == 0 {
+		t.Fatalf("expected candRerun to run: %+v", sts[0])
+	}
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+	if bugs := se.flakeBugs(); len(bugs) != 0 {
+		t.Errorf("cancelled check was filed as a flaky test: %v", bugs)
+	}
+}
+
+// Audit #4967.5: after an earlier head (#7) merges cleanly onto main in [#7, #8],
+// an unrelated commit pushed onto main afterward must record base_moved, not
+// front_merged_outside.
+func TestLineBaseMovedAfterCleanEarlierHeadMerge(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	if len(se.made) != 2 {
+		t.Fatalf("candidates made: %v", se.madeHeads())
+	}
+	// #7 merges cleanly onto tip-1 as merge7 (parents ["tip-1", head7s]),
+	// then an unrelated commit is pushed on top of merge7.
+	se.sg.sm.Lock()
+	se.sg.parents["merge7"] = []string{"tip-1", head7s}
+	se.sg.parents["unrelated-after-7"] = []string{"merge7"}
+	se.sg.baseTip = "unrelated-after-7"
+	se.sg.sm.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+		t.Fatal(err)
+	}
+	se.line()
+	sts := se.stacks()
+	// Audit #5042.4: candidate 0 (#7 alone) has no proper prefix; its only head
+	// merged outside it, so it must record front_merged_outside.
+	if !sts[0].Ended || sts[0].EndReason != endFrontMergedOutside {
+		t.Errorf("cand 0 (%s): ended=%v reason=%q note=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, sts[0].Note, endFrontMergedOutside)
+	}
+	if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+		t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endBaseMoved)
+	}
+}
+
+// Audit #5042.8: when an earlier head's merge_sha is recorded, candCleanPrefix
+// detects the clean merge even after more than 20 unrelated commits land on top.
+func TestLineBaseMovedAfterCleanEarlierHeadMergeBeyond20Commits(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	if len(se.made) != 2 {
+		t.Fatalf("candidates made: %v", se.madeHeads())
+	}
+	se.sg.sm.Lock()
+	se.sg.parents["merge7"] = []string{"tip-1", head7s}
+	prev := "merge7"
+	for i := 1; i <= 25; i++ {
+		c := fmt.Sprintf("unrelated-%02d", i)
+		se.sg.parents[c] = []string{prev}
+		prev = c
+	}
+	se.sg.baseTip = prev
+	se.sg.sm.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merge_sha = 'merge7', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+		t.Fatal(err)
+	}
+	se.line()
+	sts := se.stacks()
+	if !sts[0].Ended || sts[0].EndReason != endFrontMergedOutside {
+		t.Errorf("cand 0 (%s): ended=%v reason=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, endFrontMergedOutside)
+	}
+	if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+		t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endBaseMoved)
+	}
+}
+
+// Audit #5042.1: a fail-fast job labelled "Has been cancelled" whose log shows
+// a step failure (stepFailedLog) IS captured for merge-line flake filing.
+func TestLineCandRerunFailFastCancelledCheckFilesFlake(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	h7 := "7 " + head7s
+	sha := se.shas[0]
+	se.sg.setChecks(sha, CommitCheck{
+		Name:        "ci / backend (push)",
+		State:       CheckFailed,
+		ID:          501,
+		Description: "Has been cancelled",
+		URL:         "https://forge/me/app/actions/runs/" + sha + "/jobs/0",
+	})
+	se.sg.sm.Lock()
+	se.sg.logs[sha+" ci / backend (push)"] = "--- FAIL: TestFailFastFlake (0.01s)\n[runner]: exitcode '1': failure\n"
+	se.sg.sm.Unlock()
+	se.line()
+	if sts := se.stacks(); sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+		t.Fatalf("expected candRerun to capture fail-fast flake check: %+v", sts[0])
+	}
+	se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+	se.stackRun(0, CheckSuccess, treeA, h7)
+	se.line()
+	if bugs := se.flakeBugs(); len(bugs) != 1 {
+		t.Fatalf("expected 1 flake bug for fail-fast cancelled check, got %v", bugs)
+	}
+}
+
+// Audit #5042.2: a candidate whose candRerun passed on the forge before every
+// head merged onto the tip still files its proven flake when lineCands ends it
+// as merged; if the rerun did NOT pass, merging heads does not file a flake.
+func TestLineCandRerunFilesFlakeWhenEndedAsMerged(t *testing.T) {
+	t.Run("passed rerun before merge files flake", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		h7 := "7 " + head7s
+		se.stackRun(0, CheckFailed, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.logs[se.shas[0]+" ci / backend (push)"] = "--- FAIL: TestMergedBeforePollFlake (0.01s)\n"
+		se.sg.sm.Unlock()
+		se.line()
+		if sts := se.stacks(); sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+			t.Fatalf("expected candRerun to store flake_rerun: %+v", sts[0])
+		}
+		// Rerun succeeds on the forge, AND #7 merges cleanly onto tip before the next line().
+		se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+		se.stackRun(0, CheckSuccess, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.parents["merge7"] = []string{"tip-1", head7s}
+		se.sg.baseTip = "merge7"
+		se.sg.sm.Unlock()
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].State != stackMerged {
+			t.Fatalf("expected candidate ended as merged: %+v", sts[0])
+		}
+		if bugs := se.flakeBugs(); len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug when rerun passed before merge, got %v", bugs)
+		}
+	})
+
+	t.Run("still-failing rerun before merge does not file flake", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		h7 := "7 " + head7s
+		se.stackRun(0, CheckFailed, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.logs[se.shas[0]+" ci / backend (push)"] = "--- FAIL: TestNotFlake (0.01s)\n"
+		se.sg.sm.Unlock()
+		se.line()
+		// Rerun is still failed; #7 merges onto tip anyway.
+		se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+		se.sg.sm.Lock()
+		se.sg.parents["merge7"] = []string{"tip-1", head7s}
+		se.sg.baseTip = "merge7"
+		se.sg.sm.Unlock()
+		se.line()
+		if bugs := se.flakeBugs(); len(bugs) != 0 {
+			t.Fatalf("expected 0 flake bugs when rerun did not pass, got %v", bugs)
+		}
+	})
+}
+
+// Review c10585: failing to mark the front ready on a passed candidate records
+// endReadyFailed ("ready_failed"), not endLineChanged.
+func TestLineMarkReadyFailureRecordsReadyFailed(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	se.stackRun(0, CheckSuccess, treeA, "7 "+head7s)
+	se.s.Forges = &failStackStatusOnce{shipForge: se.sg}
+	se.line()
+	sts := se.stacks()
+	if !sts[0].Ended || sts[0].EndReason != endReadyFailed {
+		t.Errorf("cand 0: ended=%v reason=%q note=%q, want %q", sts[0].Ended, sts[0].EndReason, sts[0].Note, endReadyFailed)
+	}
+}
+
+// Audit #5080.3: candPrefixOutside only upgrades base_moved to
+// front_merged_outside when a leading merged prefix is positively proven to
+// have merged outside; deep histories without merge_sha and transient forge
+// errors in stackParents stay conservatively base_moved, while a proven
+// squash/outside merge still records front_merged_outside.
+func TestLineBaseMovedPrefixVerificationAudit5080(t *testing.T) {
+	t.Run("beyond 20 commits without merge_sha stays base_moved", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		se.sg.sm.Lock()
+		se.sg.parents["merge7"] = []string{"tip-1", head7s}
+		prev := "merge7"
+		for i := 1; i <= 25; i++ {
+			c := fmt.Sprintf("unrelated-%02d", i)
+			se.sg.parents[c] = []string{prev}
+			prev = c
+		}
+		se.sg.baseTip = prev
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[0].Ended || sts[0].EndReason != endFrontMergedOutside {
+			t.Errorf("cand 0 (%s): ended=%v reason=%q, want %q", sts[0].name(), sts[0].Ended, sts[0].EndReason, endFrontMergedOutside)
+		}
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endBaseMoved)
+		}
+	})
+
+	t.Run("stackParents error during lineChangedWhy without merge_sha stays base_moved", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		se.sg.sm.Lock()
+		// unrelated-top has a single parent so candMerged returns -1 cleanly;
+		// missing-parent is absent so stackParents fails during lineChangedWhy.
+		se.sg.parents["unrelated-top"] = []string{"missing-parent"}
+		se.sg.baseTip = "unrelated-top"
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endBaseMoved)
+		}
+	})
+
+	t.Run("proven squash merge_sha beyond 20 commits still records front_merged_outside", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		se.sg.sm.Lock()
+		se.sg.parents["squash7"] = []string{"tip-1"}
+		prev := "squash7"
+		for i := 1; i <= 25; i++ {
+			c := fmt.Sprintf("unrelated-%02d", i)
+			se.sg.parents[c] = []string{prev}
+			prev = c
+		}
+		se.sg.baseTip = prev
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merge_sha = 'squash7', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		sts := se.stacks()
+		if !sts[1].Ended || sts[1].EndReason != endFrontMergedOutside {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endFrontMergedOutside)
+		}
+	})
+}
+
+// Review c10850: front_merged_outside for a merged prefix is said only of a
+// history read whole. The first-parent path alone is not that: what a commit
+// on it merged in may hold the candidate's chain, unless it is a head the
+// candidate recorded.
+func TestLineFrontMergedOutsideNeedsWholeHistory(t *testing.T) {
+	setup := func(t *testing.T, tip string, parents map[string][]string) []*queueStack {
+		t.Helper()
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		if len(se.made) != 2 {
+			t.Fatalf("candidates made: %v", se.madeHeads())
+		}
+		se.sg.sm.Lock()
+		for c, ps := range parents {
+			se.sg.parents[c] = ps
+		}
+		se.sg.baseTip = tip
+		se.sg.sm.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), se.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		se.line()
+		return se.stacks()
+	}
+
+	t.Run("the chain on a second parent's side stays base_moved", func(t *testing.T) {
+		// #7 merged as the chain's commit (merge7). Main was then pushed as
+		// a merge of it into local work cut from the old tip: the first
+		// parents run local, tip-1, and never pass merge7.
+		sts := setup(t, "foxtrot", map[string][]string{
+			"merge7":  {"tip-1", head7s},
+			"local":   {"tip-1"},
+			"foxtrot": {"local", "merge7"},
+		})
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endBaseMoved)
+		}
+	})
+
+	t.Run("another branch merged on the way stays base_moved", func(t *testing.T) {
+		// Nothing says what other9 holds, so #7's squash isn't proven the
+		// only way it reached main.
+		sts := setup(t, "merge9", map[string][]string{
+			"squash7": {"tip-1"},
+			"merge9":  {"squash7", "other9"},
+		})
+		if !sts[1].Ended || sts[1].EndReason != endBaseMoved {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endBaseMoved)
+		}
+	})
+
+	t.Run("its own head merged onto a moved base is front_merged_outside", func(t *testing.T) {
+		// #7 merged by hand after main moved: a merge commit of its head,
+		// but on another tip than the candidate's base. The head it merged
+		// in is the one the candidate recorded, so the history is whole.
+		sts := setup(t, "hand7", map[string][]string{
+			"moved": {"tip-1"},
+			"hand7": {"moved", head7s},
+		})
+		if !sts[1].Ended || sts[1].EndReason != endFrontMergedOutside || !strings.Contains(sts[1].Note, "#7 merged outside") {
+			t.Errorf("cand 1 (%s): ended=%v reason=%q note=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, sts[1].Note, endFrontMergedOutside)
+		}
+	})
+}
+
+// Review c10796 / Audit #5230.2: candFlakeProven must persist Filed = true on
+// queue_stacks BEFORE filing the flake issue/comment so neither a failing
+// UPDATE nor concurrent callers (mergeNow -> candMergedOn racing lineStep ->
+// lineCands) can post duplicate sightings.
+func TestLineCandFlakeProvenClaimBeforeFiling(t *testing.T) {
+	setupPassedRerun := func(t *testing.T) (*stackEnv, *queueStack) {
+		t.Helper()
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		h7 := "7 " + head7s
+		se.stackRun(0, CheckFailed, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.logs[se.shas[0]+" ci / backend (push)"] = flakyLog
+		se.sg.sm.Unlock()
+		se.line()
+		sts := se.stacks()
+		if sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+			t.Fatalf("expected candRerun to capture flake_rerun: %+v", sts[0])
+		}
+		// Advance past settle and mark the candidate passed directly in DB
+		// without filing yet, matching a passed rerun about to call candFlakeProven.
+		se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+		se.stackRun(0, CheckSuccess, treeA, h7)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET state = ?, tree = ? WHERE id = ?`, stackPassed, treeA, sts[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		return se, se.stacks()[0]
+	}
+
+	t.Run("failed queue_stacks UPDATE files nothing instead of spamming duplicates", func(t *testing.T) {
+		se, _ := setupPassedRerun(t)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `CREATE TRIGGER fail_qs_flake_update BEFORE UPDATE OF flake_rerun ON queue_stacks
+			BEGIN SELECT RAISE(ABORT, 'simulated update failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		// Repeated line steps while UPDATE fails must not file anything.
+		se.line()
+		se.line()
+		if bugs := se.flakeBugs(); len(bugs) != 0 {
+			t.Fatalf("flake filed despite failing queue_stacks UPDATE: %v", bugs)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `DROP TRIGGER fail_qs_flake_update`); err != nil {
+			t.Fatal(err)
+		}
+		// Once the UPDATE can succeed, the next step files exactly once.
+		se.line()
+		bugs := se.flakeBugs()
+		if len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug after UPDATE recovered, got %v", bugs)
+		}
+		for key := range bugs {
+			cs, err := se.s.ListComments(se.ctx, se.admin, key)
+			if err != nil || len(cs) != 0 {
+				t.Fatalf("unexpected duplicate comments: %v %+v", err, cs)
+			}
+		}
+	})
+
+	t.Run("concurrent callers with stale unfiled copies file exactly once", func(t *testing.T) {
+		se, st := setupPassedRerun(t)
+		c1 := *st
+		c2 := *st
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for _, copySt := range []*queueStack{&c1, &c2} {
+			go func(s *queueStack) {
+				defer wg.Done()
+				<-start
+				se.s.candFlakeProven(se.ctx, s)
+			}(copySt)
+		}
+		close(start)
+		wg.Wait()
+
+		bugs := se.flakeBugs()
+		if len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug from concurrent calls, got %v", bugs)
+		}
+		for key := range bugs {
+			cs, err := se.s.ListComments(se.ctx, se.admin, key)
+			if err != nil || len(cs) != 0 {
+				t.Fatalf("concurrent candFlakeProven posted duplicate sighting comments: %v %+v", err, cs)
+			}
+		}
+	})
+
+	t.Run("failed issue insert rolls back queue_stacks claim atomically without a revert UPDATE (5244.2)", func(t *testing.T) {
+		se, st := setupPassedRerun(t)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `CREATE TRIGGER fail_flake_issue_insert BEFORE INSERT ON issues
+			BEGIN SELECT RAISE(ABORT, 'simulated issue insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		// Even if a second UPDATE to revert flake_rerun would fail, SQLite's
+		// single-transaction rollback restores flake_rerun without any revert UPDATE.
+		se.s.candFlakeProven(se.ctx, st)
+		if parseFlakeRerun(st.FlakeRerun).Filed {
+			t.Fatalf("in-memory FlakeRerun marked Filed after failed issue insert: %s", st.FlakeRerun)
+		}
+		if parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun stayed Filed after failed issue insert: %s", se.stacks()[0].FlakeRerun)
+		}
+		if bugs := se.flakeBugs(); len(bugs) != 0 {
+			t.Fatalf("expected 0 flake bugs on failed insert, got %v", bugs)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `DROP TRIGGER fail_flake_issue_insert`); err != nil {
+			t.Fatal(err)
+		}
+		// Once the failure clears, the next call files exactly once.
+		se.s.candFlakeProven(se.ctx, se.stacks()[0])
+		if !parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun not marked Filed after recovery")
+		}
+		if bugs := se.flakeBugs(); len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug after recovery, got %v", bugs)
+		}
+	})
+
+	t.Run("failed comment insert rolls back queue_stacks claim atomically (5244.2)", func(t *testing.T) {
+		se, st := setupPassedRerun(t)
+		// Pre-create an open flake bug with the same title so candFlakeProven
+		// takes the addComment path.
+		fr := parseFlakeRerun(st.FlakeRerun)
+		existing, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{
+			Project: itoa64(se.p.ID), Type: "bug", Title: flakeTitle(fr.Checks),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `CREATE TRIGGER fail_flake_comment_insert BEFORE INSERT ON comments
+			BEGIN SELECT RAISE(ABORT, 'simulated comment insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		se.s.candFlakeProven(se.ctx, st)
+		if parseFlakeRerun(st.FlakeRerun).Filed {
+			t.Fatalf("in-memory FlakeRerun marked Filed after failed comment insert: %s", st.FlakeRerun)
+		}
+		if parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun stayed Filed after failed comment insert: %s", se.stacks()[0].FlakeRerun)
+		}
+		if cs, err := se.s.ListComments(se.ctx, se.admin, existing.Key); err != nil || len(cs) != 0 {
+			t.Fatalf("unexpected comments after failed insert: %v %+v", err, cs)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `DROP TRIGGER fail_flake_comment_insert`); err != nil {
+			t.Fatal(err)
+		}
+		se.s.candFlakeProven(se.ctx, se.stacks()[0])
+		if !parseFlakeRerun(se.stacks()[0].FlakeRerun).Filed {
+			t.Fatalf("DB queue_stacks.flake_rerun not marked Filed after recovery")
+		}
+		if cs, err := se.s.ListComments(se.ctx, se.admin, existing.Key); err != nil || len(cs) != 1 {
+			t.Fatalf("expected exactly 1 sighting comment after recovery, got %v %+v", err, cs)
+		}
+	})
 }
