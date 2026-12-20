@@ -652,6 +652,18 @@ func TestFormatBugReportBriefLinesValidationAndCaps(t *testing.T) {
 		}
 	})
 
+	// The brief's gate is a copy of core's unexported plainNameRE: a change
+	// to core's pattern has to reach it (audit 5262.3).
+	t.Run("plain_name_pattern_matches_core", func(t *testing.T) {
+		src, err := os.ReadFile(filepath.Join("..", "..", "internal", "core", "babysit_protected.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decl := "plainNameRE = lazyre.New(`" + briefPlainNameRE.String() + "`)"; !strings.Contains(string(src), decl) {
+			t.Fatalf("core's plainNameRE is no longer %s: bring briefPlainNameRE in cmd/wp/brief.go in line with it", briefPlainNameRE.String())
+		}
+	})
+
 	t.Run("rejects_invalid_and_non_plain_fields", func(t *testing.T) {
 		valid := bugReportBriefLead{
 			Ref: "B-1", Path: "core/merge.go", Kind: "crash", Severity: "high", Sightings: 1, Age: "1d",
