@@ -1032,13 +1032,74 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 			t.Fatalf("exploration at 10 medium / 0 high = %+v, want cursor/grok-4.7-high", got)
 		}
 
+		// 5371.1: that probe is one audit in ten however long its answer or its
+		// triage takes. While it is still queued (its chain names the variant,
+		// nothing has answered) the next audits go back to the default.
+		medium := AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}
+		high := AgentModel{CLI: "cursor", Model: "grok-4.7-high"}
+		pick := func() AgentModel {
+			t.Helper()
+			return ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now)
+		}
+		res, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, status, models, owner_id, created_at)
+			VALUES (?, ?, 'me/app', 'repo', 'main', 'queued', '[{"cli":"cursor","model":"grok-4.7-high"},{"cli":"gateway","model":"audit"}]', ?, ?)`,
+			ae.p.ID, ae.f.ID, ae.admin.User.ID, now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		probeID, _ := res.LastInsertId()
+		if got := pick(); got != medium {
+			t.Fatalf("with the probe still queued = %+v, want cursor/grok-4.7-medium (one probe in ten, not every audit)", got)
+		}
+		// It finishes with a finding nobody has triaged: no yield sample yet
+		// (5295.6), and still no second probe.
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE code_audits SET status = 'done', model = 'cursor/grok-4.7-high',
+				tokens = '{"input":100000,"output":0}', finished_at = ? WHERE id = ?`, now.UnixMilli(), probeID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audit_findings(
+				audit_id, ordinal, title, severity, problem, state)
+			VALUES (?, 1, 'Finding', 'high', 'Problem', 'open')`, probeID); err != nil {
+			t.Fatal(err)
+		}
+		// The audits asked for before triage lands follow the selection, as
+		// production does: eight more go to the default, then the tenth probes.
+		for i := range adaptiveCursorExploreEvery - 2 {
+			got := pick()
+			if got != medium {
+				t.Fatalf("audit %d after an untriaged probe = %+v, want cursor/grok-4.7-medium", i+1, got)
+			}
+			seed(auditModelName(got), now, 100000, 0, "confirmed")
+		}
+		if got := pick(); got != medium {
+			t.Fatalf("ninth audit after an untriaged probe = %+v, want cursor/grok-4.7-medium", got)
+		}
+		seed("cursor/grok-4.7-medium", now, 100000, 0, "confirmed")
+		if got := pick(); got != high {
+			t.Fatalf("tenth audit after an untriaged probe = %+v, want cursor/grok-4.7-high (the next probe is due)", got)
+		}
+		// A probe the variant never answered (Cursor failed, the gateway did)
+		// holds the next probe off the same way: a variant that keeps failing
+		// is retried one audit in ten, not on every audit.
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, status, model, models, tokens, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'me/app', 'repo', 'main', 'done', 'gateway/openai/gpt-x',
+				'[{"cli":"cursor","model":"grok-4.7-high"},{"cli":"gateway","model":"audit"}]', '{"input":100000,"output":0}', ?, ?, ?)`,
+			ae.p.ID, ae.f.ID, ae.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if got := pick(); got != medium {
+			t.Fatalf("after a probe the gateway answered = %+v, want cursor/grok-4.7-medium", got)
+		}
+
 		// 5295.6: untriaged ('open') audits on high must NOT count toward high's
-		// sample count or depress its yield in the denominator.
+		// sample count or depress its yield in the denominator: with five of
+		// them high has no measured yield, so the default still stands.
 		for i := range 5 {
 			seed("cursor/grok-4.7-high", now.Add(-time.Duration(i+1)*time.Minute), 100000, 0, "open")
 		}
-		// Still 10 triaged total (0 triaged high) -> exploration still sees high at 0 samples.
-		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+		if got := pick(); got != medium {
 			t.Fatalf("untriaged open findings should not count as samples, got %+v", got)
 		}
 
