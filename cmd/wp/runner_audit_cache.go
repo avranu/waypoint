@@ -6,10 +6,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -51,7 +53,7 @@ func validResumeSessionID(s string) bool {
 }
 
 func warmAuditCLISupported(cli string) bool {
-	return cli == "cursor" || cli == "claude"
+	return core.WarmAuditCLISupported(cli)
 }
 
 // warmAuditTTL resolves how long a warm audit lease should be retained after
@@ -445,10 +447,33 @@ func (p *runnerProc) sweepWarmAudits(ctx context.Context) {
 	}
 }
 
+// stampWarmOwnerPID writes this runner process's PID to a sibling sidecar file
+// (<work>.pid) so a second runner starting in the same cache directory never
+// mistakes this live checkout or retained lease for an orphan (Audit #5295.5).
+func stampWarmOwnerPID(work string) {
+	if work == "" {
+		return
+	}
+	_ = os.WriteFile(work+".pid", []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+}
+
+// warmWorktreeOwnedByOtherLiveProc reports whether work is owned by another
+// live runner process (via its <work>.pid sidecar) or currently has a live
+// process whose cwd is inside work (protecting older runners that predate the
+// .pid sidecar; Audit #5295.5).
+func warmWorktreeOwnedByOtherLiveProc(work string) bool {
+	if raw, err := os.ReadFile(work + ".pid"); err == nil { // #nosec G304 -- runner-owned worktree sidecar
+		if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 && pid != os.Getpid() && processAlive(pid) {
+			return true
+		}
+	}
+	return hasLiveWorkdirProc(work)
+}
+
 // reapOrphanedWarmWorktrees removes any leftover warm audit worktrees on disk
-// under <cacheDir>/work that are not owned by an active lease (for example
-// after a prior runner crash or hard stop). Plain ephemeral and gateway-handoff
-// job<id>-<rand> directories are left untouched.
+// under <cacheDir>/work that are not owned by an active lease or another live
+// runner process (for example after a prior runner crash or hard stop). Plain
+// ephemeral and gateway-handoff job<id>-<rand> directories are left untouched.
 func (p *runnerProc) reapOrphanedWarmWorktrees(ctx context.Context) int {
 	workRoot := filepath.Join(p.cacheDir(), "work")
 	entries, err := os.ReadDir(workRoot)
@@ -465,11 +490,23 @@ func (p *runnerProc) reapOrphanedWarmWorktrees(ctx context.Context) int {
 		if ctx != nil && ctx.Err() != nil {
 			break
 		}
-		if !e.IsDir() || !warmWorktreeNameRE.MatchString(e.Name()) {
+		if !e.IsDir() {
+			// Clean up stale orphan .pid sidecars whose warm worktree is already gone.
+			if strings.HasSuffix(e.Name(), ".pid") {
+				base := strings.TrimSuffix(e.Name(), ".pid")
+				if warmWorktreeNameRE.MatchString(base) {
+					if _, serr := os.Stat(filepath.Join(workRoot, base)); os.IsNotExist(serr) {
+						_ = os.Remove(filepath.Join(workRoot, e.Name()))
+					}
+				}
+			}
+			continue
+		}
+		if !warmWorktreeNameRE.MatchString(e.Name()) {
 			continue
 		}
 		full := filepath.Join(workRoot, e.Name())
-		if cache.ownsPath(full) {
+		if cache.ownsPath(full) || warmWorktreeOwnedByOtherLiveProc(full) {
 			continue
 		}
 		bare := warmWorktreeBareRepo(full, cacheRoot)

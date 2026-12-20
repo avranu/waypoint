@@ -264,6 +264,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayWarmKey != "" && !warmKeyRE.MatchString(in.GatewayWarmKey) {
 					return n, "", nil, invalid("gateway_warm_key %q isn't a valid warm audit key", in.GatewayWarmKey)
 				}
+				if in.GatewayWarmSession != "" && !warmSessionRE.MatchString(in.GatewayWarmSession) {
+					return n, "", nil, invalid("gateway_warm_session %q isn't a valid session id", in.GatewayWarmSession)
+				}
 			} else if openllmsOpencode {
 				var err error
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
@@ -279,14 +282,14 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
 				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", "", false, 0
-				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey = "", nil, ""
+				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
 					addJobFeature(&n.feature, FeatureOpenLLMs)
 				}
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
 				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", false, 0
-				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey = "", nil, ""
+				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			}
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
 			// does, for a job of the gateway's), never the caller's.
@@ -327,7 +330,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			in.DiffOver, in.OverPrompt = "", ""
 			in.GatewayArm, in.GatewayQueueMax = "", 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
-			in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey = "", nil, ""
+			in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
 			in.WarmKey, in.ResumeSession, in.WarmTTLSecs = "", "", 0
 			if openllmsOpencode {

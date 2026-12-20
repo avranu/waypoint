@@ -148,11 +148,13 @@ type gatewayTaskSpec struct {
 	// and a paid model only as the fallback); Arm labels the task for the
 	// gateway's comparisons. Name is the answer schema's name.
 	Priority, Paid, Arm, Name string
-	// Purpose, PriorFamilies, and WarmKey are optional routing hints forwarded
-	// under routing.* (purpose, prior_families, session_key; WP-2573, WP-ADR178).
+	// Purpose, PriorFamilies, WarmKey, and WarmSession are optional routing
+	// hints forwarded under routing.* (purpose, prior_families, session_key,
+	// warm_session; WP-2573, WP-ADR178).
 	Purpose       string
 	PriorFamilies []string
 	WarmKey       string
+	WarmSession   string
 }
 
 // gatewayTask is a task as the gateway describes it.
@@ -230,6 +232,9 @@ func (c *httpLLM) CreateTask(ctx context.Context, p *AIProvider, spec gatewayTas
 	}
 	if spec.WarmKey != "" {
 		routing["session_key"] = spec.WarmKey
+	}
+	if spec.WarmSession != "" {
+		routing["warm_session"] = spec.WarmSession
 	}
 	if spec.Arm != "" {
 		task["arm"] = spec.Arm
@@ -1028,7 +1033,7 @@ func (s *Service) StartGatewayTask(ctx context.Context, actor *Actor, jobID int6
 	defer cancel()
 	spec := gatewayTaskSpec{Model: j.in.Model, Prompt: prompt, Schema: j.in.JSONSchema, Timeout: run, Exclude: j.in.GatewayExclude, Weakest: j.in.GatewayWeakest,
 		Priority: j.in.GatewayPriority, Paid: j.in.GatewayPaid, Arm: j.in.GatewayArm,
-		Purpose: j.in.GatewayPurpose, PriorFamilies: j.in.GatewayPriorFamilies, WarmKey: j.in.GatewayWarmKey}
+		Purpose: j.in.GatewayPurpose, PriorFamilies: j.in.GatewayPriorFamilies, WarmKey: j.in.GatewayWarmKey, WarmSession: j.in.GatewayWarmSession}
 	if j.issueID != 0 {
 		spec.Name = "prep"
 	}

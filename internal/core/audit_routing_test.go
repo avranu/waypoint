@@ -986,3 +986,342 @@ func TestRoutedDemotedCursorLocalFallback(t *testing.T) {
 		}
 	})
 }
+
+// TestAudit5295RoutingFixes covers the behavioral regressions caught by Audit #5295:
+//   - 5295.2 / 5295.6 / 5295.21: adaptive Cursor exploration, no snap-back on
+//     aged-out default, untriaged 'open' findings excluded from denominator,
+//     and 10% switch margin hysteresis.
+//   - 5295.3: soft single-latest prior-family gateway exclude with automatic
+//     one-shot retry without soft exclude on excluded_model / no_model_at_bar.
+//   - 5295.4: ClaudeSonnetFirst respected; AllowClaudeSonnet never promotes
+//     author-family-excluded Claude to slot 0.
+//   - 5295.7 / 5295.8 / 5295.9: purpose-scoped warm keys, WarmTTLSecs &
+//     routing.warm_session forwarding, and omitting WarmKey when resume is
+//     withheld (failed-before or ahead-of-pace).
+//   - 5295.11: end-of-period surplus negative conjuncts (spent or family-excluded).
+func TestAudit5295RoutingFixes(t *testing.T) {
+	t.Run("5295.2_5295.6_5295.21_adaptive_exploration_no_snapback_untriaged_margin", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		now := ae.clockNow()
+		seed := func(model string, at time.Time, inTok, outTok int, states ...string) {
+			t.Helper()
+			tok := fmt.Sprintf(`{"input":%d,"output":%d}`, inTok, outTok)
+			res, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(
+					project_id, forge_id, repo, target, ref, status, model, tokens, owner_id, created_at, finished_at)
+				VALUES (?, ?, 'me/app', 'repo', 'main', 'done', ?, ?, ?, ?, ?)`,
+				ae.p.ID, ae.f.ID, model, tok, ae.admin.User.ID, at.UnixMilli(), at.UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			aid, _ := res.LastInsertId()
+			for i, st := range states {
+				if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audit_findings(
+						audit_id, ordinal, title, severity, problem, state)
+					VALUES (?, ?, 'Finding', 'high', 'Problem', ?)`, aid, i+1, st); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		// 5295.2: 10 medium audits and 0 high audits -> periodic exploration
+		// probes grok-4.7-high on the 10th audit so challengers get sampled.
+		for i := range 10 {
+			seed("cursor/grok-4.7-medium", now.Add(-time.Duration(i+1)*time.Hour), 100000, 0, "confirmed")
+		}
+		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+			t.Fatalf("exploration at 10 medium / 0 high = %+v, want cursor/grok-4.7-high", got)
+		}
+
+		// 5295.6: untriaged ('open') audits on high must NOT count toward high's
+		// sample count or depress its yield in the denominator.
+		for i := range 5 {
+			seed("cursor/grok-4.7-high", now.Add(-time.Duration(i+1)*time.Minute), 100000, 0, "open")
+		}
+		// Still 10 triaged total (0 triaged high) -> exploration still sees high at 0 samples.
+		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+			t.Fatalf("untriaged open findings should not count as samples, got %+v", got)
+		}
+
+		// 5295.21: hysteresis margin (10%). Medium has 10 audits, 10 confirmed over 1M tokens (yield 10/M).
+		// Seed 5 triaged high audits with 5% higher yield (10.5/M: 5*210k -> wait: 5 audits * 1 confirmed over 95000 tokens = 10.526/M, only +5.3% over medium).
+		for i := range 5 {
+			seed("cursor/grok-4.7-high", now.Add(-time.Duration(i+10)*time.Minute), 95000, 0, "confirmed")
+		}
+		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+			t.Fatalf("+5.3%% yield edge should not overcome 10%% hysteresis margin, got %+v", got)
+		}
+
+		// 5295.2: no snap-back when default ages out while high is active and winning.
+		// Advance 31 days (all old medium + high age out), seed 6 winning high audits only.
+		later := now.Add(31 * 24 * time.Hour)
+		for i := range 6 {
+			seed("cursor/grok-4.7-high", later.Add(-time.Duration(i+1)*time.Hour), 100000, 0, "fixed")
+		}
+		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, later); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+			t.Fatalf("aged-out default must not snap back when active high wins, got %+v", got)
+		}
+	})
+
+	t.Run("5295.3_soft_prior_family_exclude_non_cumulative_and_retries_without_park", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+		})
+		pr := be.openMine()
+
+		nowMS := be.clockNow().UnixMilli()
+		for i, model := range []string{"cursor/grok-4.7-medium", "gateway/anthropic/claude-sonnet", "gateway/openai/gpt-5", "gateway/google/gemini-4"} {
+			if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+					project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+				VALUES (?, ?, ?, 'pr', 'head1', ?, 'done', ?, ?, ?, '', ?, ?)`,
+				be.p.ID, pr.ForgeID, pr.Repo, pr.ID, model, DefaultAuditInstructions, be.admin.User.ID, nowMS-int64(4-i)*1000, nowMS-int64(4-i)*1000); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, PRID: pr.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		w1 := be.env.poll(be.admin, gw, RunnerPoll{})
+		if w1.Job == nil {
+			t.Fatal("expected try 1 gateway job")
+		}
+		var job1 AgentJob
+		if err := json.Unmarshal(w1.Job.Input, &job1); err != nil {
+			t.Fatal(err)
+		}
+		// Soft exclude carries ONLY the latest prior family (gemini) alongside
+		// mandatory author-family exclusion (*claude* from be.openMine), NOT
+		// cumulative older families (*grok*, *gpt*).
+		if !slices.Contains(job1.GatewayExclude, "*gemini*") {
+			t.Fatalf("try 1 gateway_exclude = %v, want latest prior family *gemini*", job1.GatewayExclude)
+		}
+		if slices.Contains(job1.GatewayExclude, "*grok*") || slices.Contains(job1.GatewayExclude, "*gpt*") {
+			t.Fatalf("try 1 gateway_exclude must not cumulatively exclude older families: %v", job1.GatewayExclude)
+		}
+		if !slices.Equal(job1.GatewayPriorFamilies, []string{"gemini", "gpt", "claude", "grok"}) {
+			t.Fatalf("try 1 gateway_prior_families = %v, want full soft hint list", job1.GatewayPriorFamilies)
+		}
+
+		// Gateway refuses with no_model_at_bar on the soft-excluded first try:
+		// must immediately retry WITHOUT *gemini* (keeping mandatory *claude*)
+		// and WITHOUT parking the gateway bar.
+		rawFail, _ := json.Marshal(map[string]any{"gateway_error": gatewayNoModelAtBar})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, w1.Job.ID, RunnerFinish{State: "failed", Result: rawFail, Error: "no model at bar"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if why := be.s.gatewayAuditWhyFor(be.ctx, gatewayAuditModel, ""); why != "" {
+			t.Fatalf("soft prior-family no_model_at_bar must not park gateway bar, got %q", why)
+		}
+		w2 := be.env.poll(be.admin, gw, RunnerPoll{})
+		if w2.Job == nil {
+			t.Fatal("expected try 2 gateway job without soft prior-family exclude")
+		}
+		var job2 AgentJob
+		if err := json.Unmarshal(w2.Job.Input, &job2); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(job2.GatewayExclude, "*gemini*") {
+			t.Fatalf("try 2 gateway_exclude must drop soft prior-family exclude: %v", job2.GatewayExclude)
+		}
+		if !slices.Contains(job2.GatewayExclude, "*claude*") {
+			t.Fatalf("try 2 gateway_exclude must preserve mandatory author-family exclude *claude*: %v", job2.GatewayExclude)
+		}
+		rawOK, _ := json.Marshal(auditResult("Clean."))
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, w2.Job.ID, RunnerFinish{State: "done", Result: rawOK}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		got, err := be.s.GetAudit(be.ctx, be.admin, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditDone {
+			t.Fatalf("audit status = %s attempts=%+v, want done", got.Status, got.Attempts)
+		}
+	})
+
+	t.Run("5295.4_claude_toggles_and_author_family_exclusion_respected", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		pr := be.openMine()
+		nowMS := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+			VALUES (?, ?, ?, 'pr', 'head1', ?, 'done', 'claude/sonnet', ?, ?, '', ?, ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, nowMS-1000, nowMS-1000); err != nil {
+			t.Fatal(err)
+		}
+
+		// With ClaudeSonnetFirst enabled, routeAuditChain must NOT demote claude/sonnet behind cursor/gateway.
+		tr, fl := true, false
+		if _, err := be.s.SetAuditModelSettings(be.ctx, be.admin, AuditModelSettingsInput{ClaudeSonnetFirst: &tr}); err != nil {
+			t.Fatal(err)
+		}
+		a1, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, PRID: pr.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a1.Models) == 0 || a1.Models[0] != "claude/sonnet" {
+			t.Fatalf("ClaudeSonnetFirst models = %v, want claude/sonnet first", a1.Models)
+		}
+
+		// With AllowClaudeSonnet on a Claude-authored branch after a prior grok audit,
+		// cold rotation must NOT promote author-family-excluded claude/sonnet to slot 0.
+		if _, err := be.s.SetAuditModelSettings(be.ctx, be.admin, AuditModelSettingsInput{ClaudeSonnetFirst: &fl, AllowClaudeSonnet: &tr}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, base, status, model, instructions, owner_id, purpose, created_at, finished_at)
+			VALUES (?, ?, ?, 'branch', 'feat2', 'main', 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, DefaultAuditInstructions, be.admin.User.ID, nowMS-1000, nowMS-1000); err != nil {
+			t.Fatal(err)
+		}
+		a2, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, Target: "branch", Ref: "feat2", Base: "main", authorModel: "claude-opus-5-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a2.Models) == 0 || a2.Models[0] != "gateway/audit" {
+			t.Fatalf("AllowClaudeSonnet on Claude-authored branch models = %v, want gateway/audit first (never excluded claude/sonnet)", a2.Models)
+		}
+	})
+
+	t.Run("5295.7_5295.8_5295.9_purpose_scoped_warm_keys_ttl_gateway_warm_session_and_omit_key_on_withhold", func(t *testing.T) {
+		// 5295.7: purpose-scoped warm keys prevent PR follow-up from colliding with AuditReview.
+		if kPR, kRev := auditWarmKeyFor(42, 0, 1, "pr", "sha", ""), auditWarmKeyFor(42, 0, 1, "pr", "sha", AuditReview); kPR == kRev {
+			t.Fatalf("PR and AuditReview warm keys must differ, both = %q", kPR)
+		}
+
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.runner(be.admin, "box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+		})
+		pr := be.openMine()
+		now := be.clockNow()
+		nowMS := now.UnixMilli()
+		// Seed a warm AuditReview lease on PR: a primary PR audit (purpose '') must NOT resume it.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at, warm_session, warm_until)
+			VALUES (?, ?, ?, 'pr', 'head1', ?, 'done', 'cursor/grok-4.7-medium', ?, ?, ?, ?, ?, 'rev-sess-91', ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, AuditReview, nowMS-1000, nowMS-1000, now.Add(15*time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		aPR, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, PRID: pr.ID, Models: []string{"cursor/grok-4.7-medium"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wPR := be.env.poll(be.admin, box, RunnerPoll{})
+		if wPR.Job == nil {
+			t.Fatal("expected PR cursor job")
+		}
+		var jPR AgentJob
+		if err := json.Unmarshal(wPR.Job.Input, &jPR); err != nil {
+			t.Fatal(err)
+		}
+		if jPR.ResumeSession != "" {
+			t.Fatalf("PR audit must not resume AuditReview warm lease, got resume_session=%q", jPR.ResumeSession)
+		}
+		// 5295.9: WarmTTLSecs must be populated explicitly on warm-eligible jobs.
+		if jPR.WarmKey != fmt.Sprintf("pr:%d", pr.ID) || jPR.WarmTTLSecs != WarmAuditDefaultTTLSecs("cursor") {
+			t.Fatalf("warm job = key:%q ttl:%d, want pr:%d / %d", jPR.WarmKey, jPR.WarmTTLSecs, pr.ID, WarmAuditDefaultTTLSecs("cursor"))
+		}
+		// Finish with an unreadable answer so slot 0 retries on the same audit:
+		// 5295.8: retry after failure (auditModelFailedBefore) must omit WarmKey so runner runs cold.
+		rawBad, _ := json.Marshal(map[string]any{"answer": "not json"})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wPR.Job.ID, RunnerFinish{State: "done", Result: rawBad}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wRetry := be.env.poll(be.admin, box, RunnerPoll{})
+		if wRetry.Job == nil {
+			t.Fatal("expected unreadable retry job")
+		}
+		var jRetry AgentJob
+		if err := json.Unmarshal(wRetry.Job.Input, &jRetry); err != nil {
+			t.Fatal(err)
+		}
+		if jRetry.WarmKey != "" || jRetry.ResumeSession != "" {
+			t.Fatalf("retry after failure must omit WarmKey and ResumeSession, got key:%q resume:%q", jRetry.WarmKey, jRetry.ResumeSession)
+		}
+		rawWarm, _ := json.Marshal(map[string]any{
+			"answer":       "Clean.",
+			"structured":   map[string]any{"summary": "Clean.", "findings": []any{}},
+			"warm_session": "pr-sess-91",
+			"warm_until":   now.Add(15 * time.Minute).UnixMilli(),
+		})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wRetry.Job.ID, RunnerFinish{State: "done", Result: rawWarm}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		// 5295.9: Gateway job on the same PR forwards GatewayWarmSession from the warm PR lease.
+		if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, PRID: pr.ID, Models: []string{"gateway/audit"}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wGW := be.env.poll(be.admin, gw, RunnerPoll{})
+		if wGW.Job == nil {
+			t.Fatal("expected gateway job")
+		}
+		var jGW AgentJob
+		if err := json.Unmarshal(wGW.Job.Input, &jGW); err != nil {
+			t.Fatal(err)
+		}
+		if jGW.GatewayWarmSession != "pr-sess-91" {
+			t.Fatalf("gateway job warm_session = %q, want pr-sess-91", jGW.GatewayWarmSession)
+		}
+		_ = aPR
+	})
+
+	t.Run("5295.11_end_of_period_surplus_negative_conjuncts", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		pr := be.openMine()
+		now := be.clockNow()
+		seedCursorQuotaSample(t, be.s, be.admin, now.Add(12*time.Hour), 40.0)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+			VALUES (?, ?, ?, 'pr', 'head1', ?, 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now.UnixMilli()-1000, now.UnixMilli()-1000); err != nil {
+			t.Fatal(err)
+		}
+
+		// Negative conjunct 1: author is Grok (excluded by auditFamilyExclude) ->
+		// cursorSurplus must be false so cold rotation puts gateway/audit first.
+		aExcl, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, PRID: pr.ID, authorModel: "grok-4.7-high"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(aExcl.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("surplus with excluded Grok author models = %v, want [gateway/audit cursor/grok-4.7-medium]", aExcl.Models)
+		}
+
+		// Negative conjunct 2: Cursor pool is spent -> must NOT promote Cursor even under surplus.
+		be.s.auditSpent.note(now, be.admin.User.ID, "cursor", "grok-4.7-medium")
+		aSpent, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, PRID: pr.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(aSpent.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("surplus with spent Cursor models = %v, want [gateway/audit cursor/grok-4.7-medium]", aSpent.Models)
+		}
+	})
+}

@@ -524,6 +524,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		if err != nil {
 			return failed("%v", err)
 		}
+		if warmEligible {
+			stampWarmOwnerPID(work)
+		}
 	}
 	pushed := false
 	handedOff := false
@@ -545,6 +548,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
 		_ = os.RemoveAll(work)
 		_ = os.Remove(work + ".schema.json")
+		_ = os.Remove(work + ".pid")
 		_, _ = p.git(bg, bare, "worktree", "prune")
 		if pushed && in.Branch != "" {
 			_, _ = p.git(bg, bare, "branch", "-D", "--", in.Branch)
@@ -720,6 +724,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			return failed("%v", mkErr)
 		}
 		work = newWork
+		stampWarmOwnerPID(work)
 		if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
 			if hx != nil {
 				hx.reviewerFailed()

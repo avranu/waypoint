@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -782,4 +783,111 @@ func mustReadFile(t *testing.T, path string) string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(b)
+}
+
+// TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner verifies Audit #5295.5:
+// a runner starting in a shared cache directory must NOT delete a warm worktree
+// owned by another live runner process (via its .pid sidecar) or one with a
+// live child process running inside it, while still reaping genuine orphans.
+func TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner(t *testing.T) {
+	p := newTestProc(t)
+	r := newFollowUpRepo(t)
+	sha := r.commit("f1.txt", "one\n")
+	bare, err := p.ensureClone(context.Background(), newRun(time.Minute), r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := p.cacheDir()
+	workRoot := filepath.Join(cacheDir, "work")
+	if err := os.MkdirAll(workRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	otherLive := filepath.Join(workRoot, "job101-warm-otherlive")
+	childLive := filepath.Join(workRoot, "job102-warm-childlive")
+	deadOrphan := filepath.Join(workRoot, "job103-warm-deadorphan")
+	for _, w := range []string{otherLive, childLive, deadOrphan} {
+		if _, err := p.git(context.Background(), bare, "worktree", "add", "--detach", "--quiet", w, sha); err != nil {
+			t.Fatalf("worktree add %s: %v", w, err)
+		}
+	}
+
+	// Start a live dummy process to act as another runner PID for otherLive's .pid sidecar.
+	otherRunner := exec.Command("sleep", "30")
+	if err := otherRunner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = otherRunner.Process.Kill()
+		_ = otherRunner.Wait()
+	})
+	if err := os.WriteFile(otherLive+".pid", []byte(fmt.Sprintf("%d\n", otherRunner.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a live child process whose cwd is inside childLive (no .pid sidecar,
+	// simulating an older runner binary before the .pid sidecar existed).
+	liveChild := exec.Command("sleep", "30")
+	liveChild.Dir = childLive
+	if err := liveChild.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = liveChild.Process.Kill()
+		_ = liveChild.Wait()
+	})
+
+	// Write a dead PID sidecar for deadOrphan (using a short-lived exited process).
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deadOrphan+".pid", []byte(fmt.Sprintf("%d\n", exited.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second runner starting on the same CacheDir reaps ONLY deadOrphan.
+	p2 := &runnerProc{opts: runnerOpts{CacheDir: cacheDir}}
+	if removed := p2.reapOrphanedWarmWorktrees(context.Background()); removed != 1 {
+		t.Fatalf("reapOrphanedWarmWorktrees = %d, want 1 (only deadOrphan)", removed)
+	}
+	if _, err := os.Stat(deadOrphan); !os.IsNotExist(err) {
+		t.Errorf("deadOrphan still exists")
+	}
+	if _, err := os.Stat(deadOrphan + ".pid"); !os.IsNotExist(err) {
+		t.Errorf("deadOrphan .pid sidecar still exists")
+	}
+	for _, kept := range []string{otherLive, childLive} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Errorf("live worktree %q was deleted by second runner: %v", kept, err)
+		}
+	}
+	// Verify liveChild is still alive (not SIGKILLed).
+	if !processAlive(liveChild.Process.Pid) {
+		t.Errorf("live child process in %q was killed by second runner", childLive)
+	}
+}
+
+// TestWarmAuditRetentionNegativeGates verifies Audit #5295.10: unsupported CLI
+// names, zero/negative TTLs, and non-read-only / gateway jobs retain no lease.
+func TestWarmAuditRetentionNegativeGates(t *testing.T) {
+	cache := newWarmAuditCache(4, time.Now, nil)
+	if _, ok := cache.retain(nil, "/bare/x.git", "pr:1", "codex", "gpt-5", "/work/job1-warm-x", "s1", "sha", time.Minute); ok {
+		t.Fatal("unsupported CLI codex must not retain a warm lease")
+	}
+	if _, ok := cache.retain(nil, "/bare/x.git", "pr:1", "gateway", "audit", "/work/job1-warm-x", "s1", "sha", time.Minute); ok {
+		t.Fatal("gateway CLI must not retain a warm lease")
+	}
+	if _, ok := cache.retain(nil, "/bare/x.git", "pr:1", "cursor", "grok-4.7-medium", "/work/job1-warm-x", "s1", "sha", 0); ok {
+		t.Fatal("zero TTL must not retain a warm lease")
+	}
+	if _, ok := cache.retain(nil, "/bare/x.git", "pr:1", "cursor", "grok-4.7-medium", "/work/job1-warm-x", "s1", "sha", -time.Second); ok {
+		t.Fatal("negative TTL must not retain a warm lease")
+	}
+	if got := warmAuditTTL("cursor", -1); got != 0 {
+		t.Fatalf("warmAuditTTL(cursor, -1) = %v, want 0", got)
+	}
+	if warmAuditCLISupported("codex") || warmAuditCLISupported("gateway") || !warmAuditCLISupported("CURSOR") || !warmAuditCLISupported(" claude ") {
+		t.Fatal("warmAuditCLISupported mismatch with core.WarmAuditCLISupported")
+	}
 }

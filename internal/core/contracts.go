@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/users"
@@ -344,13 +345,14 @@ type AgentJob struct {
 	// (GatewayQueueMax, WP-2101, WP-2362); when 0 (older servers), the runner
 	// enforces its own default (core.GatewayQueueMax).
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
-	// GatewayPurpose, GatewayPriorFamilies, and GatewayWarmKey are optional
-	// routing hints forwarded to OpenLLMs under routing.* so the gateway can
-	// own purpose-aware pacing, cross-family rotation, and warm-session reuse
-	// whenever available (WP-2573, WP-ADR178).
+	// GatewayPurpose, GatewayPriorFamilies, GatewayWarmKey, and
+	// GatewayWarmSession are optional routing hints forwarded to OpenLLMs under
+	// routing.* so the gateway can own purpose-aware pacing, cross-family
+	// rotation, and warm-session reuse whenever available (WP-2573, WP-ADR178).
 	GatewayPurpose       string   `json:"gateway_purpose,omitempty"`
 	GatewayPriorFamilies []string `json:"gateway_prior_families,omitempty"`
 	GatewayWarmKey       string   `json:"gateway_warm_key,omitempty"`
+	GatewayWarmSession   string   `json:"gateway_warm_session,omitempty"`
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.
 	Helpers *AuditHelpers `json:"helpers,omitempty"`
@@ -370,6 +372,28 @@ type AgentJob struct {
 	// worktree/session after completion; 0 uses a provider-aware default when
 	// WarmKey is non-empty (WP-2571).
 	WarmTTLSecs int `json:"warm_ttl_secs,omitempty"`
+}
+
+// WarmAuditCLISupported reports whether cli supports warm audit worktree and
+// CLI session reuse (single source of truth shared by server routing and
+// runner cache; WP-2571, WP-2573).
+func WarmAuditCLISupported(cli string) bool {
+	c := strings.ToLower(strings.TrimSpace(cli))
+	return c == "cursor" || c == claudeCLI
+}
+
+// WarmAuditDefaultTTLSecs returns the default warm-cache lease TTL in seconds
+// for cli (aligned with each provider's prompt-cache retention window;
+// WP-2571, WP-2573).
+func WarmAuditDefaultTTLSecs(cli string) int {
+	switch strings.ToLower(strings.TrimSpace(cli)) {
+	case "cursor":
+		return 20 * 60
+	case claudeCLI:
+		return 5 * 60
+	default:
+		return 10 * 60
+	}
 }
 
 // AuditHelpers are the checks around an audit's model: Panel, checks

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,10 +15,18 @@ const (
 	// adaptiveCursorWindow is the rolling lookback over which finished direct
 	// Cursor Grok audits are scored for yield-per-weighted-token (WP-2573, WP-ADR178).
 	adaptiveCursorWindow = 30 * 24 * time.Hour
-	// adaptiveCursorMinSamples is the minimum number of finished audits with
-	// non-zero token accounting required per effort variant before deviating
-	// from cursorAuditChain[0].
+	// adaptiveCursorMinSamples is the minimum number of finished triaged audits
+	// with non-zero token accounting required per effort variant before
+	// comparing yield against the default.
 	adaptiveCursorMinSamples = 5
+	// adaptiveCursorExploreEvery probes an under-sampled trusted Cursor variant
+	// once every N finished audits in the window so challengers accumulate real
+	// samples and aged-out defaults get re-measured (Audit #5295.2).
+	adaptiveCursorExploreEvery = 10
+	// adaptiveCursorSwitchMargin requires a non-default variant's yield to beat
+	// the default by at least 10% before switching away, preventing flip-flops
+	// on small-batch sampling noise (Audit #5295.21).
+	adaptiveCursorSwitchMargin = 0.10
 )
 
 type auditWarmLease struct {
@@ -48,11 +57,6 @@ type auditRoutingContext struct {
 	targetFamily   string
 	excludeAuditID int64
 	explicitChain  bool
-}
-
-func warmAuditCLISupportedCore(cli string) bool {
-	c := strings.ToLower(strings.TrimSpace(cli))
-	return c == "cursor" || c == claudeCLI
 }
 
 func isTrustedCursorModel(m AgentModel) bool {
@@ -107,12 +111,27 @@ func sanitizeWarmKey(raw string) string {
 	return s
 }
 
-// auditWarmKeyFor builds a stable warm-cache reuse key for PR audits
-// ("pr:<prID>"), review-round audits ("round:<issueID>"), or branch audits
-// ("branch:<projectID>:<branch>"). Auxiliary checks return "".
+// auditWarmKeyFor builds a stable purpose-scoped warm-cache reuse key for PR
+// audits ("pr:<prID>"), review-round audits ("round:<issueID>" or
+// "pr-review:<prID>"), or branch audits ("branch:<projectID>:<branch>" /
+// "branch-review:<projectID>:<branch>"). Scoping by purpose prevents a PR
+// follow-up from resuming a review-round session with compactWarmFollowUpPrompt
+// (Audit #5295.7). Auxiliary checks return "".
 func auditWarmKeyFor(prID, issueID, projectID int64, target, ref, purpose string) string {
 	if !isPrimaryOrReviewAuditPurpose(purpose) {
 		return ""
+	}
+	if purpose == AuditReview {
+		switch {
+		case issueID > 0:
+			return fmt.Sprintf("round:%d", issueID)
+		case prID > 0:
+			return fmt.Sprintf("pr-review:%d", prID)
+		case target == "branch" && projectID > 0 && strings.TrimSpace(ref) != "":
+			return sanitizeWarmKey(fmt.Sprintf("branch-review:%d:%s", projectID, strings.TrimSpace(ref)))
+		default:
+			return ""
+		}
 	}
 	switch {
 	case prID > 0:
@@ -124,6 +143,17 @@ func auditWarmKeyFor(prID, issueID, projectID int64, target, ref, purpose string
 	default:
 		return ""
 	}
+}
+
+// reviewRoundKeyMatchSQL returns the SQL predicate matching all review-round
+// audit request keys for work_log alias w, derived from the canonical key
+// constants in review_audit.go (Audit #5295.16).
+func reviewRoundKeyMatchSQL() string {
+	return "(a.id = w.audit_id" +
+		" OR a.request_key = printf('" + reviewAuditKey + "', w.id)" +
+		" OR a.request_key = printf('" + reviewOtherAuditKey + "', w.id)" +
+		" OR a.request_key = printf('" + reviewerAuditKey + "', w.id)" +
+		" OR a.request_key LIKE printf('" + reviewAuditKey + ":family:%%', w.id))"
 }
 
 func (s *Service) auditIssueID(ctx context.Context, a *CodeAudit) int64 {
@@ -146,16 +176,18 @@ func (s *Service) auditIssueID(ctx context.Context, a *CodeAudit) int64 {
 
 // loadAuditPriorState loads earlier finished primary/review audits for the
 // same PR, review issue, or branch, returning their unique canonical model
-// families and any unexpired warm session leases (newest first).
+// families (cross-purpose for cold-cache rotation) and any unexpired warm
+// session leases matching rc.purpose (newest first; Audit #5295.7, #5295.16).
 func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContext, nowMS int64) auditPriorState {
 	if !isPrimaryOrReviewAuditPurpose(rc.purpose) {
 		return auditPriorState{}
 	}
+	roundMatch := reviewRoundKeyMatchSQL()
 	var rows *sql.Rows
 	var err error
 	switch {
 	case rc.prID > 0 && rc.issueID > 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT a.id, a.model, a.warm_session, a.warm_until
+		rows, err = s.db.R.QueryContext(ctx, `SELECT a.id, a.purpose, a.model, a.warm_session, a.warm_until
 			FROM code_audits a
 			WHERE a.status = ? AND a.purpose IN ('', ?) AND a.model != '' AND a.id != ?
 			  AND (
@@ -163,35 +195,27 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 				OR EXISTS (
 					SELECT 1 FROM work_log w
 					WHERE w.kind = 'review' AND w.issue_id = ?
-					  AND (a.id = w.audit_id
-						OR a.request_key = printf('review-round:%d', w.id)
-						OR a.request_key = printf('review-round:%d:other', w.id)
-						OR a.request_key = printf('review-round:%d:sonnet', w.id)
-						OR a.request_key LIKE printf('review-round:%d:family:%%', w.id))
+					  AND `+roundMatch+`
 				)
 			  )
 			ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC
 			LIMIT 32`, AuditDone, AuditReview, rc.excludeAuditID, rc.prID, rc.issueID)
 	case rc.prID > 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT id, model, warm_session, warm_until
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, purpose, model, warm_session, warm_until
 			FROM code_audits
 			WHERE pr_id = ? AND status = ? AND purpose IN ('', ?) AND model != '' AND id != ?
 			ORDER BY coalesce(finished_at, created_at) DESC, id DESC
 			LIMIT 32`, rc.prID, AuditDone, AuditReview, rc.excludeAuditID)
 	case rc.issueID > 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT a.id, a.model, a.warm_session, a.warm_until, coalesce(a.finished_at, a.created_at) AS at
+		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT a.id, a.purpose, a.model, a.warm_session, a.warm_until, coalesce(a.finished_at, a.created_at) AS at
 			FROM code_audits a
 			JOIN work_log w ON w.kind = 'review' AND w.issue_id = ?
-			  AND (a.id = w.audit_id
-				OR a.request_key = printf('review-round:%d', w.id)
-				OR a.request_key = printf('review-round:%d:other', w.id)
-				OR a.request_key = printf('review-round:%d:sonnet', w.id)
-				OR a.request_key LIKE printf('review-round:%d:family:%%', w.id))
+			  AND `+roundMatch+`
 			WHERE a.status = ? AND a.purpose IN ('', ?) AND a.model != '' AND a.id != ?
 			ORDER BY at DESC, a.id DESC
 			LIMIT 32`, rc.issueID, AuditDone, AuditReview, rc.excludeAuditID)
 	case rc.target == "branch" && rc.projectID > 0 && rc.repo != "" && rc.ref != "":
-		rows, err = s.db.R.QueryContext(ctx, `SELECT id, model, warm_session, warm_until
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, purpose, model, warm_session, warm_until
 			FROM code_audits
 			WHERE project_id = ? AND repo = ? COLLATE NOCASE AND target = 'branch' AND ref = ?
 			  AND status = ? AND purpose IN ('', ?) AND model != '' AND id != ?
@@ -212,12 +236,12 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 	hasAtCol := rc.prID == 0 && rc.issueID > 0
 	for rows.Next() {
 		var id, warmUntil, ignoredAt int64
-		var model, warmSession string
+		var rowPurpose, model, warmSession string
 		var scanErr error
 		if hasAtCol {
-			scanErr = rows.Scan(&id, &model, &warmSession, &warmUntil, &ignoredAt)
+			scanErr = rows.Scan(&id, &rowPurpose, &model, &warmSession, &warmUntil, &ignoredAt)
 		} else {
-			scanErr = rows.Scan(&id, &model, &warmSession, &warmUntil)
+			scanErr = rows.Scan(&id, &rowPurpose, &model, &warmSession, &warmUntil)
 		}
 		if scanErr != nil {
 			continue
@@ -226,8 +250,8 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 			out.priorFamilies = append(out.priorFamilies, fam)
 		}
 		warmSession = strings.TrimSpace(warmSession)
-		if warmSession != "" && warmUntil > nowMS && warmSessionRE.MatchString(warmSession) {
-			if m, perr := parseAuditModel(model); perr == nil && warmAuditCLISupportedCore(m.CLI) {
+		if rowPurpose == rc.purpose && warmSession != "" && warmUntil > nowMS && warmSessionRE.MatchString(warmSession) {
+			if m, perr := parseAuditModel(model); perr == nil && WarmAuditCLISupported(m.CLI) {
 				out.warmLeases = append(out.warmLeases, auditWarmLease{
 					auditID:     id,
 					model:       m,
@@ -240,37 +264,62 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 	return out
 }
 
-// selectAdaptiveCursorModel chooses ONE direct-Cursor Grok effort variant from
+// selectAdaptiveCursorModel chooses ONE direct-Cursor effort variant from
 // trustedCursorAuditModels based on rolling measured effective yield per
 // weighted token: (confirmed + fixed findings) / weightedCursorTokens over the
 // last 30 days (WP-2573, WP-ADR178).
 //
-// Requires at least adaptiveCursorMinSamples finished audits with non-zero
-// token accounting for both the default (cursorAuditChain[0]) and a challenger
-// before switching away from default. Never cascades high -> medium.
+// Audits with still-untriaged ('open') findings are excluded until triaged so
+// pending triage does not depress yield (Audit #5295.6). Periodic exploration
+// probes under-sampled variants once every adaptiveCursorExploreEvery audits
+// so challengers accumulate real data and aged-out defaults get re-sampled
+// without snapping back blindly (Audit #5295.2). Leaving the default requires
+// beating its yield by adaptiveCursorSwitchMargin (Audit #5295.21). Never
+// cascades high -> medium.
 func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, now time.Time) AgentModel {
+	if len(cursorAuditChain) == 0 {
+		return AgentModel{}
+	}
 	def := cursorAuditChain[0]
+	if len(trustedCursorAuditModels) <= 1 {
+		return def
+	}
 	if now.IsZero() {
 		now = s.now()
 	}
 	sinceMS := now.Add(-adaptiveCursorWindow).UnixMilli()
 	nowMS := now.UnixMilli()
 
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, lower(a.model), a.tokens,
+	// Derive the SQL model filter directly from trustedCursorAuditModels so
+	// future trusted Cursor variants are counted automatically (Audit #5295.17).
+	placeholders := make([]string, len(trustedCursorAuditModels))
+	args := make([]any, 0, 5+len(trustedCursorAuditModels))
+	args = append(args, AuditDone)
+	for i, cand := range trustedCursorAuditModels {
+		placeholders[i] = "?"
+		args = append(args, strings.ToLower(auditModelName(cand)))
+	}
+	args = append(args, sinceMS, nowMS, ownerID, ownerID)
+
+	query := `SELECT a.id, lower(a.model), a.tokens,
 			coalesce(sum(CASE WHEN f.state IN ('confirmed', 'fixed') THEN 1 ELSE 0 END), 0)
 		FROM code_audits a
 		LEFT JOIN code_audit_findings f ON f.audit_id = a.id
 			AND (f.origin_audit_id IS NULL OR f.origin_audit_id = a.id)
 		WHERE a.status = ?
-		  AND lower(a.model) LIKE 'cursor/grok-4.7-%'
+		  AND lower(a.model) IN (` + strings.Join(placeholders, ", ") + `)
 		  AND coalesce(a.finished_at, a.created_at) >= ?
 		  AND coalesce(a.finished_at, a.created_at) <= ?
 		  AND (? = 0 OR a.owner_id = ?)
-		GROUP BY a.id`,
-		AuditDone, sinceMS, nowMS, ownerID, ownerID)
+		GROUP BY a.id
+		HAVING coalesce(sum(CASE WHEN f.state = 'open' THEN 1 ELSE 0 END), 0) = 0`
+
+	rows, err := s.db.R.QueryContext(ctx, query, args...)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "audit routing: read adaptive cursor metrics", "owner", ownerID, "err", err)
+		} else {
+			s.log.DebugContext(ctx, "audit routing: adaptive cursor metrics fallback to default", "owner", ownerID, "err", err)
 		}
 		return def
 	}
@@ -288,6 +337,7 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 		stats[key] = &stat{model: cand}
 	}
 
+	totalAudits := 0
 	for rows.Next() {
 		var id int64
 		var model, tokensStr string
@@ -306,15 +356,65 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 		st.audits++
 		st.effective += effective
 		st.weightedTokens += w
+		totalAudits++
+	}
+
+	// Periodic exploration: every adaptiveCursorExploreEvery finished audits in
+	// the window, probe the least-sampled under-sampled variant so challengers
+	// and aged-out defaults accumulate real samples (Audit #5295.2).
+	if totalAudits >= adaptiveCursorMinSamples && totalAudits%adaptiveCursorExploreEvery == 0 {
+		var probe *stat
+		for _, cand := range trustedCursorAuditModels {
+			st := stats[strings.ToLower(auditModelName(cand))]
+			if st == nil || st.audits >= adaptiveCursorMinSamples {
+				continue
+			}
+			if probe == nil || st.audits < probe.audits {
+				probe = st
+			}
+		}
+		if probe != nil {
+			s.log.DebugContext(ctx, "audit routing: probing under-sampled cursor variant", "owner", ownerID, "model", auditModelName(probe.model), "samples", probe.audits, "total", totalAudits)
+			return probe.model
+		}
 	}
 
 	defKey := strings.ToLower(auditModelName(def))
 	defStat := stats[defKey]
 	if defStat == nil || defStat.audits < adaptiveCursorMinSamples || defStat.weightedTokens <= 0 {
+		// If the default completely aged out (0 samples) while another variant
+		// has an active winning sample set, keep the active winner instead of
+		// snapping back blindly (Audit #5295.2); exploration above still
+		// periodically re-samples the default.
+		if defStat == nil || defStat.audits == 0 {
+			best := def
+			bestYield := 0.0
+			for _, cand := range trustedCursorAuditModels {
+				key := strings.ToLower(auditModelName(cand))
+				if key == defKey {
+					continue
+				}
+				st := stats[key]
+				if st == nil || st.audits < adaptiveCursorMinSamples || st.weightedTokens <= 0 || st.effective <= 0 {
+					continue
+				}
+				yield := float64(st.effective) / st.weightedTokens
+				if yield > bestYield {
+					best = cand
+					bestYield = yield
+				}
+			}
+			if best != def {
+				s.log.DebugContext(ctx, "audit routing: keeping active adaptive cursor variant with aged-out default", "owner", ownerID, "model", auditModelName(best), "yield", bestYield)
+				return best
+			}
+		}
 		return def
 	}
+	defYield := float64(defStat.effective) / defStat.weightedTokens
+	minChallengerYield := defYield * (1 + adaptiveCursorSwitchMargin)
 	best := def
-	bestYield := float64(defStat.effective) / defStat.weightedTokens
+	bestYield := minChallengerYield
 	for _, cand := range trustedCursorAuditModels {
 		key := strings.ToLower(auditModelName(cand))
 		if key == defKey {
@@ -330,41 +430,47 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 			bestYield = yield
 		}
 	}
+	if best != def {
+		s.log.DebugContext(ctx, "audit routing: selected adaptive cursor variant", "owner", ownerID, "model", auditModelName(best), "yield", bestYield, "default_yield", defYield)
+	}
 	return best
 }
 
 // adaptiveDefaultAuditChain returns defaultAuditChain(ctx) with the single
 // built-in Cursor slot substituted by selectAdaptiveCursorModel when no custom
-// admin st.Models chain is configured.
+// admin st.Models chain or ClaudeSonnetFirst toggle is configured.
 func (s *Service) adaptiveDefaultAuditChain(ctx context.Context, ownerID int64) []AgentModel {
 	chain := s.defaultAuditChain(ctx)
-	st, err := readAuditModelSettings(ctx, s.db.R)
-	if err != nil || len(st.Models) > 0 {
+	custom, err := s.hasCustomAdminAuditModels(ctx)
+	if err != nil || custom {
 		return chain
 	}
 	return s.applyAdaptiveCursorToChain(ctx, chain, ownerID, s.now())
 }
 
 func (s *Service) applyAdaptiveCursorToChain(ctx context.Context, chain []AgentModel, ownerID int64, now time.Time) []AgentModel {
+	if len(cursorAuditChain) == 0 {
+		return chain
+	}
 	cursorCount := 0
-	defaultIdx := -1
+	slotIdx := -1
 	for i, m := range chain {
-		if m.CLI == "cursor" {
+		if strings.EqualFold(m.CLI, "cursor") {
 			cursorCount++
-			if strings.EqualFold(m.Model, cursorAuditChain[0].Model) {
-				defaultIdx = i
+			if isTrustedCursorModel(m) {
+				slotIdx = i
 			}
 		}
 	}
-	if cursorCount != 1 || defaultIdx < 0 {
+	if cursorCount != 1 || slotIdx < 0 {
 		return chain
 	}
 	best := s.selectAdaptiveCursorModel(ctx, ownerID, now)
-	if strings.EqualFold(best.Model, chain[defaultIdx].Model) {
+	if best.CLI == "" || strings.EqualFold(best.Model, chain[slotIdx].Model) {
 		return chain
 	}
 	out := slices.Clone(chain)
-	out[defaultIdx] = best
+	out[slotIdx] = best
 	return out
 }
 
@@ -442,7 +548,7 @@ func (s *Service) hasOnlineAuditRunnerForModel(ctx context.Context, ownerID int6
 		return true
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
-	if err != nil || len(all) == 0 {
+	if err != nil || len(all) == 0 || !slices.ContainsFunc(all, func(r *Runner) bool { return r.Online }) {
 		return true
 	}
 	needs := jobNeeds{kind: JobAudit, cli: m.CLI}
@@ -491,9 +597,12 @@ func promoteCursorModels(chain []AgentModel) []AgentModel {
 }
 
 // rotateColdFamilies stably demotes models whose canonical family already
-// reviewed earlier heads of this PR/issue/branch behind fresh families (and
-// untargeted gateway/audit). Never leaves the chain empty.
-func rotateColdFamilies(chain []AgentModel, priorFamilies []string, keepCursorFirst bool) []AgentModel {
+// reviewed earlier heads of this PR/issue/branch behind fresh, eligible
+// families (and untargeted gateway/audit). A model that fails canPromote
+// (author-family exclusion, competence bar, spent/held quota, or offline
+// runner) is never promoted ahead of eligible models (Audit #5295.4). Never
+// leaves the chain empty.
+func rotateColdFamilies(chain []AgentModel, priorFamilies []string, keepCursorFirst bool, canPromote func(AgentModel) bool) []AgentModel {
 	if len(priorFamilies) == 0 || len(chain) <= 1 {
 		return chain
 	}
@@ -507,7 +616,8 @@ func rotateColdFamilies(chain []AgentModel, priorFamilies []string, keepCursorFi
 		if m.CLI != GatewayCLI || !isGatewayRouteModel(m) {
 			fam = modelFamilyOf(auditModelName(m))
 		}
-		if fam != "" && slices.Contains(priorFamilies, fam) {
+		eligible := canPromote == nil || canPromote(m)
+		if (fam != "" && slices.Contains(priorFamilies, fam)) || !eligible {
 			seen = append(seen, m)
 		} else {
 			fresh = append(fresh, m)
@@ -525,14 +635,14 @@ func rotateColdFamilies(chain []AgentModel, priorFamilies []string, keepCursorFi
 //  2. Warm-cache affinity on repeat passes when a prior reviewer's session is
 //     warm, competent, not spent, and not ahead-of-pace/exhausted.
 //  3. Cold-cache cross-family rotation on repeat passes when no warm session is
-//     eligible (demoting priorFamilies behind fresh competent families).
+//     eligible (demoting priorFamilies behind fresh competent eligible families).
 //  4. Pool-pace throttling via CursorQuotaPace (PoolPaceExhausted always demotes
 //     Cursor; PoolPaceAhead demotes Cursor on routine/follow-up/non-high-stakes
 //     passes; PoolPaceEndOfPeriodSurplus keeps Cursor prioritized).
 //
-// Explicit user --model chains, explicit admin st.Models chains, targeted
-// council chains, and auxiliary checks (AuditFootprint, AuditCheck, etc.) are
-// never overridden.
+// Explicit user --model chains, explicit admin st.Models / ClaudeSonnetFirst
+// chains, targeted council chains, and auxiliary checks (AuditFootprint,
+// AuditCheck, etc.) are never overridden.
 func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc auditRoutingContext) []AgentModel {
 	if len(chain) == 0 || rc.explicitChain || rc.targetFamily != "" || !isPrimaryOrReviewAuditPurpose(rc.purpose) {
 		return chain
@@ -555,37 +665,62 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 	if isRepeat && len(prior.warmLeases) > 0 {
 		for _, wl := range prior.warmLeases {
 			if s.warmLeaseEligible(ctx, wl, out, rc, cursorPace, now) {
-				return promoteWarmModel(out, wl.model)
+				res := promoteWarmModel(out, wl.model)
+				s.log.DebugContext(ctx, "audit routing: warm-cache affinity", "pr", rc.prID, "issue", rc.issueID, "model", auditModelName(wl.model))
+				return res
 			}
 		}
 	}
 
-	cursorSurplus := cursorPace.Kind == PoolPaceEndOfPeriodSurplus &&
+	exclude := auditFamilyExclude(rc.weakest, rc.authorModel)
+	canPromote := func(m AgentModel) bool {
+		if !modelMeetsCompetenceBar(m, rc.weakest) {
+			return false
+		}
+		if m.CLI != GatewayCLI {
+			if gatewayExcludes(exclude, auditModelName(m)) {
+				return false
+			}
+			if s.auditModelSpent(ctx, rc.ownerID, m, now) {
+				return false
+			}
+			if strings.EqualFold(m.CLI, claudeCLI) && rc.ownerID != 0 {
+				if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, rc.ownerID, rc.projectID); err == nil && hold != nil {
+					return false
+				}
+			}
+		}
+		return s.hasOnlineAuditRunnerForModel(ctx, rc.ownerID, m)
+	}
+
+	cursorSurplus := len(cursorAuditChain) > 0 &&
+		cursorPace.Kind == PoolPaceEndOfPeriodSurplus &&
 		!s.auditModelSpent(ctx, rc.ownerID, AgentModel{CLI: "cursor"}, now) &&
-		!gatewayExcludes(auditFamilyExclude(rc.weakest, rc.authorModel), auditModelName(cursorAuditChain[0]))
+		!gatewayExcludes(exclude, auditModelName(cursorAuditChain[0]))
 
 	// Cold-cache cross-family rotation on repeat passes when no warm session is
 	// eligible.
 	if isRepeat && len(prior.priorFamilies) > 0 {
-		out = rotateColdFamilies(out, prior.priorFamilies, cursorSurplus)
+		out = rotateColdFamilies(out, prior.priorFamilies, cursorSurplus, canPromote)
+		s.log.DebugContext(ctx, "audit routing: cold-cache rotation", "pr", rc.prID, "issue", rc.issueID, "prior_families", prior.priorFamilies)
 	}
 
 	// Pool-pace integration for direct-Cursor pools.
 	if chainHasCLI(out, "cursor") {
 		highStakesFirst := rc.weakest == trustedAuditBar && !isRepeat
-		canPromote := func(m AgentModel) bool {
-			return s.hasOnlineAuditRunnerForModel(ctx, rc.ownerID, m)
-		}
 		switch cursorPace.Kind {
 		case PoolPaceExhausted:
 			out = demoteCursorModels(out, rc.weakest, canPromote)
+			s.log.DebugContext(ctx, "audit routing: cursor exhausted demotion", "pr", rc.prID, "issue", rc.issueID)
 		case PoolPaceAhead:
 			if !highStakesFirst {
 				out = demoteCursorModels(out, rc.weakest, canPromote)
+				s.log.DebugContext(ctx, "audit routing: cursor ahead-of-pace demotion", "pr", rc.prID, "issue", rc.issueID)
 			}
 		case PoolPaceEndOfPeriodSurplus:
 			if cursorSurplus {
 				out = promoteCursorModels(out)
+				s.log.DebugContext(ctx, "audit routing: cursor end-of-period surplus promotion", "pr", rc.prID, "issue", rc.issueID)
 			}
 		}
 	}
@@ -593,12 +728,55 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 	return out
 }
 
+// hasCustomAdminAuditModels reports whether an admin configured an explicit
+// custom model list or pinned ClaudeSonnetFirst (which routing must not
+// override; Audit #5295.4).
 func (s *Service) hasCustomAdminAuditModels(ctx context.Context) (bool, error) {
 	st, err := readAuditModelSettings(ctx, s.db.R)
 	if err != nil {
 		return false, err
 	}
-	return len(st.Models) > 0, nil
+	return len(st.Models) > 0 || st.ClaudeSonnetFirst, nil
+}
+
+// hasGatewayAttemptInRound reports whether a already recorded a gateway
+// attempt in its current retry round (used to drop soft prior-family gateway
+// excludes on the immediate retry after no_model_at_bar/excluded_model;
+// Audit #5295.3).
+func hasGatewayAttemptInRound(a *CodeAudit) bool {
+	if a == nil {
+		return false
+	}
+	for _, x := range a.Attempts {
+		if x.Round == a.Retries && isGatewayAttempt(x) {
+			return true
+		}
+	}
+	return false
+}
+
+// jobHadSoftPriorFamilyExclude reports whether jobID's runner_jobs.input
+// carried at least one soft prior-family exclude glob beyond a's mandatory
+// author-family exclude list (Audit #5295.3).
+func (s *Service) jobHadSoftPriorFamilyExclude(ctx context.Context, jobID int64, a *CodeAudit) bool {
+	if jobID == 0 || a == nil {
+		return false
+	}
+	var raw string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(input, '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&raw); err != nil || raw == "" {
+		return false
+	}
+	var in AgentJob
+	if json.Unmarshal([]byte(raw), &in) != nil || len(in.GatewayPriorFamilies) == 0 || len(in.GatewayExclude) == 0 {
+		return false
+	}
+	mandatory := authorFamilyExclude(a)
+	for _, g := range gatewayExcludeForFamilies(in.GatewayPriorFamilies[:1]) {
+		if slices.Contains(in.GatewayExclude, g) && !slices.Contains(mandatory, g) {
+			return true
+		}
+	}
+	return false
 }
 
 func auditModelFailedBefore(a *CodeAudit, m AgentModel) bool {
@@ -682,31 +860,49 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 		in.GatewayWarmKey = warmKey
 		if isPrimaryOrReviewAuditPurpose(a.Purpose) {
 			prior := s.loadAuditPriorState(ctx, rc, nowMS)
+			if len(prior.warmLeases) > 0 {
+				in.GatewayWarmSession = prior.warmLeases[0].warmSession
+			}
 			if len(prior.priorFamilies) > 0 {
 				in.GatewayPriorFamilies = prior.priorFamilies
-				if exclude != nil && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel && a.Retries == 0 {
-					*exclude = mergeGatewayExcludeKeepingKnownFamily(*exclude, prior.priorFamilies)
+				// Only soft-exclude the single most recent prior family on the
+				// first gateway attempt in round 0 (never cumulatively across
+				// all historical passes), and retry without it if the gateway
+				// returns no_model_at_bar or excluded_model (Audit #5295.3).
+				if exclude != nil && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
+					*exclude = mergeGatewayExcludeKeepingKnownFamily(*exclude, prior.priorFamilies[:1])
 				}
 			}
 		}
 		return
 	}
 
-	if warmKey == "" {
-		return
-	}
-	in.WarmKey = warmKey
-	if !warmAuditCLISupportedCore(m.CLI) || auditModelFailedBefore(a, m) {
+	if warmKey == "" || !WarmAuditCLISupported(m.CLI) || auditModelFailedBefore(a, m) {
 		return
 	}
 	prior := s.loadAuditPriorState(ctx, rc, nowMS)
-	if len(prior.warmLeases) == 0 {
+	var matchingLease *auditWarmLease
+	for i := range prior.warmLeases {
+		wl := &prior.warmLeases[i]
+		if strings.EqualFold(wl.model.CLI, m.CLI) && strings.EqualFold(wl.model.Model, m.Model) {
+			matchingLease = wl
+			break
+		}
+	}
+	if matchingLease == nil {
+		// First pass (no unexpired warm lease for this model): pass WarmKey and
+		// explicit WarmTTLSecs so the runner retains a warm lease on success.
+		in.WarmKey = warmKey
+		in.WarmTTLSecs = WarmAuditDefaultTTLSecs(m.CLI)
 		return
 	}
+	// A warm lease exists for this model: if the server withholds resume (pool
+	// spent, Cursor ahead/exhausted, or Claude quota held), also omit WarmKey
+	// so the runner cannot silently resume the rejected lease (Audit #5295.8).
 	if s.auditModelSpent(ctx, a.ownerID, m, now) {
 		return
 	}
-	if m.CLI == "cursor" {
+	if strings.EqualFold(m.CLI, "cursor") {
 		pace := s.CursorQuotaPace(ctx, a.ownerID, now)
 		if pace.Kind == PoolPaceAhead || pace.Kind == PoolPaceExhausted {
 			return
@@ -717,10 +913,7 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 			return
 		}
 	}
-	for _, wl := range prior.warmLeases {
-		if strings.EqualFold(wl.model.CLI, m.CLI) && strings.EqualFold(wl.model.Model, m.Model) {
-			in.ResumeSession = wl.warmSession
-			return
-		}
-	}
+	in.WarmKey = warmKey
+	in.ResumeSession = matchingLease.warmSession
+	in.WarmTTLSecs = WarmAuditDefaultTTLSecs(m.CLI)
 }

@@ -1872,6 +1872,21 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 			return
 		}
+		// If a gateway/audit job carrying a soft prior-family cold-rotation
+		// exclude fails with no_model_at_bar or excluded_model on its first
+		// attempt in round 0, retry once immediately without the soft exclude
+		// (and without parking the gateway bar or granting waiverNoModelAtBar;
+		// Audit #5295.3).
+		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && (kind == gatewayNoModelAtBar || kind == gatewayExcludedModel) &&
+			a.Retries == 0 && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel &&
+			!hasGatewayAttemptInRound(a) && s.jobHadSoftPriorFamilyExclude(ctx, jobID, a) {
+			att.Outcome = "skipped"
+			att.GatewayError = ""
+			att.Error = "soft prior-family exclusion (" + kind + "); retrying gateway without prior-family exclude"
+			a.Attempts = append(a.Attempts, att)
+			s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
+			return
+		}
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
 			now := s.now()
 			if until, ok := limitResetIn(j.Error, now); ok {

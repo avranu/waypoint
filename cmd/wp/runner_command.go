@@ -90,11 +90,12 @@ type agentJob struct {
 	// wait queued at the gateway before the runner stops it, so Waypoint
 	// can go on to a local model (WP-2101); 0: as long as the job has.
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
-	// GatewayPurpose, GatewayPriorFamilies, and GatewayWarmKey carry optional
-	// OpenLLMs routing hints (WP-2573, WP-ADR178).
+	// GatewayPurpose, GatewayPriorFamilies, GatewayWarmKey, and
+	// GatewayWarmSession carry optional OpenLLMs routing hints (WP-2573, WP-ADR178).
 	GatewayPurpose       string   `json:"gateway_purpose,omitempty"`
 	GatewayPriorFamilies []string `json:"gateway_prior_families,omitempty"`
 	GatewayWarmKey       string   `json:"gateway_warm_key,omitempty"`
+	GatewayWarmSession   string   `json:"gateway_warm_session,omitempty"`
 	// GatewayExclude, GatewayWeakest, GatewayPriority, GatewayPaid carry
 	// OpenLLMs capability-bar routing for opencode-backed openllms/* jobs
 	// (WP-2538).
