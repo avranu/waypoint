@@ -299,7 +299,9 @@ func (s *Service) cursorTokenEstimatePace(
 				unweightedDone++
 			}
 			points = append(points, donePoint{at: ev.at, cum: usedTokens})
-			latestPeriodSpent = time.Time{}
+			if cursorAnsweredAfterSpent(ev.at, latestPeriodSpent) {
+				latestPeriodSpent = time.Time{}
+			}
 		}
 		if ev.spent {
 			latestPeriodSpent = ev.at
@@ -484,6 +486,15 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 	return events, nil
 }
 
+// cursorAnsweredAfterSpent reports whether a Cursor audit that finished at
+// doneAt shows the pool answering again after the usage-limit error at
+// spentAt. One that finishes within cursorResetMinGap of the error was already
+// in flight when the limit hit, so it neither ends the exhaustion nor starts a
+// new billing period.
+func cursorAnsweredAfterSpent(doneAt, spentAt time.Time) bool {
+	return !spentAt.IsZero() && doneAt.Sub(spentAt) >= cursorResetMinGap
+}
+
 type cursorCalibration struct {
 	capacity          float64
 	cycles            int
@@ -517,7 +528,7 @@ func calibrateCursorCycles(events []cursorAuditEvent) cursorCalibration {
 	const cursorCycleMaxSpan = 32 * 24 * time.Hour
 
 	for _, ev := range events {
-		if ev.done && cycleSpent && ev.at.Sub(lastSpentAt) >= cursorResetMinGap {
+		if ev.done && cycleSpent && cursorAnsweredAfterSpent(ev.at, lastSpentAt) {
 			// Observed spent -> done transition: previous cycle ended, new
 			// billing period began.
 			flushCycle()
