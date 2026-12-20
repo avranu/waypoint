@@ -959,11 +959,154 @@ func TestNextStageAndTightBudgetsPreserveEssentials(t *testing.T) {
 		t.Errorf("L1 task prep was printed (%d bytes) but never marked shown_at on server (5309.1):\n%s", len(l1Out), l1Out)
 	}
 
-	// 5. Older-server plain-text fallback cleanly splits head + body + closing.
-	plainRaw := []byte("WP-77 \"Legacy server\" by robin\nWritten 1m ago.\n\nBody text here.\n\n" + taskClosing + "\n")
-	secs, cl, pk := decodeTaskSections(plainRaw, func(s string) string { return s })
-	if pk != "WP-77" || cl != taskClosing || len(secs) != 2 || secs[0].Kind != "head_title" || secs[1].Kind != "desc" {
-		t.Errorf("legacy fallback unexpected: key=%q closing=%q secs=%+v", pk, cl, secs)
+}
+
+// An older server ignores X-Waypoint-Sections and answers in plain text, which
+// has no sections to rate. It prints whole, as it did before the cascade:
+// clipping it blind cut the stage prompt, the also-claimed tasks and the
+// session warnings as the tail of the description (5337.1).
+func TestNextOlderServerPlainTextPrintsWhole(t *testing.T) {
+	body := "WP-77 \"Legacy server\" by robin\nWritten 1m ago.\n" +
+		"Objective: keep it passing.\n  Judged against: first paragraph.\n\nsecond paragraph of the judge's bar.\n" +
+		"\nDESC_HEAD_77\n" + strings.Repeat("Legacy description sentence with detail. ", 60) + "\nDESC_TAIL_77\n" +
+		"\nComments, oldest first (they can change the task; read them):\n  [#1 robin 2m ago] LEGACY_COMMENT\n" +
+		"\n## Stage 1/2: Execute\nLEGACY_STAGE_MARKER\n" +
+		"\nAlso claimed for you:\n  WP-78 \"Second task\" [Todo]\n  WP-79 \"Third task\" [Todo]\n"
+	warning := "Note: WP-80 was not ready, and is claimed here anyway.\n"
+	plainRaw := []byte(body + "\n" + taskClosing + "\n" + warning)
+
+	secs, cl, pk, structured := decodeTaskSections(plainRaw, func(s string) string { return s })
+	if structured || pk != "WP-77" || cl != taskClosing || len(secs) != 1 || secs[0].Kind != "plain" || secs[0].Raw != body+warning {
+		t.Fatalf("older server's answer: structured=%v key=%q closing=%q secs=%+v", structured, pk, cl, secs)
+	}
+
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("CODEX_SANDBOX", "")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "1400")
+	var buf strings.Builder
+	c := &cli{out: &buf, err: &buf}
+	if err := c.compileAndPrintTask(plainRaw, "", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if want := body + warning + "\n" + taskClosing + "\n"; out != want {
+		t.Errorf("an older server's answer should print whole under a 1400-byte limit.\ngot:\n%s\nwant:\n%s", out, want)
+	}
+	for _, bad := range []string{"truncated to fit", "Omitted to fit", omittedNoticeBare} {
+		if strings.Contains(out, bad) {
+			t.Errorf("an older server's answer was clipped (%q):\n%s", bad, out)
+		}
+	}
+
+	// The same task in sections, under the same limit, is adapted: that is
+	// what the limit is for, and why the fallback is told apart by structure.
+	rawSec, err := json.Marshal(taskSectionsPayload{
+		Key:     "WP-77",
+		Closing: taskClosing,
+		Sections: []taskSection{
+			{Kind: "head_title", Raw: "WP-77 \"Legacy server\" by robin\nWritten 1m ago.\n"},
+			{Kind: "desc", Raw: "\nDESC_HEAD_77\n" + strings.Repeat("Legacy description sentence with detail. ", 60) + "\nDESC_TAIL_77\n"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := c.compileAndPrintTask(rawSec, "", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	out = buf.String()
+	if len(out) > 1400 {
+		t.Errorf("sectioned output %d > 1400:\n%s", len(out), out)
+	}
+	for _, want := range []string{"WP-77", "DESC_HEAD_77", taskClosing, "truncated to fit tool output"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sectioned output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// A slot whose content doesn't fit is named in the omission notice, also when
+// it never looks at the budget itself (closing, warnings, goal, worktree,
+// checkout, blocking pre-task notes): none of them vanishes silently (c10864).
+func TestNextNamesEveryOmittedSlot(t *testing.T) {
+	for _, slot := range []string{
+		"body:00:head_title", "body:01:head_meta", "body:02:goal", "body:03:desc", "body:04:comments",
+		"body:05:parent", "body:06:stage", "body:07:subtasks", "body:08:related", "body:09:pages_design",
+		"body:10:nearby", "body:11:batch", "body:12:warnings", "body:13:plain", "body:14:kind_of_a_newer_server",
+		"worktree", "checkout", "pretask_critical", "pretask_baseline", "closing", "delegation",
+		"gov_docs", "code", "prep", "glossary", "nitpicks", "a_slot_added_later",
+	} {
+		if fallbackHintForSlot(slot, "WP-1") == "" {
+			t.Errorf("slot %q has no omission label: it would be dropped silently", slot)
+		}
+	}
+
+	// A closing and a warning too long for what a small limit leaves: both
+	// are left out, and both are named.
+	rawSec, err := json.Marshal(taskSectionsPayload{
+		Key:     "WP-5",
+		Closing: taskClosing + " " + strings.Repeat("Long ship and hold instruction. ", 40),
+		Sections: []taskSection{
+			{Kind: "head_title", Raw: "WP-5 \"Tight\" by robin\nWritten 0m ago.\n"},
+			{Kind: "desc", Raw: "\nDESC_HEAD_5\n"},
+			{Kind: "warnings", Raw: strings.Repeat("Note: WP-6 was not ready, and is claimed here anyway. ", 20) + "\n"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("CODEX_SANDBOX", "")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "900")
+	var buf strings.Builder
+	c := &cli{out: &buf, err: &buf}
+	if err := c.compileAndPrintTask(rawSec, "", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if len(out) > 900 {
+		t.Errorf("output %d > 900:\n%s", len(out), out)
+	}
+	for _, want := range []string{"WP-5", "DESC_HEAD_5", "Omitted to fit tool output:", "closing instructions", "session warnings"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Long ship and hold instruction.") {
+		t.Errorf("the closing that didn't fit was printed:\n%s", out)
+	}
+}
+
+// The omission notice names as many pieces as fit, most important first, says
+// when there are more, and falls back to a bare line when not even one name
+// fits, so content is never left out without a word (c10865).
+func TestFormatOmittedNotice(t *testing.T) {
+	one := []string{"closing instructions"}
+	three := []string{"closing instructions", "comments (wp show WP-1)", "nitpicks (wp brief WP-1)"}
+	room := func(line string) outputBudget { return outputBudget{maxBytes: len(line) + 2} }
+	for name, tc := range map[string]struct {
+		omitted []string
+		rem     outputBudget
+		want    string
+	}{
+		"nothing omitted":       {nil, outputBudget{}, ""},
+		"no limit":              {three, outputBudget{}, "Omitted to fit tool output: closing instructions; comments (wp show WP-1); nitpicks (wp brief WP-1)."},
+		"one, exactly fits":     {one, room("Omitted to fit tool output: closing instructions."), "Omitted to fit tool output: closing instructions."},
+		"one, a byte short":     {one, outputBudget{maxBytes: len("Omitted to fit tool output: closing instructions.") + 1}, omittedNoticeBare},
+		"three, room for two":   {three, room("Omitted to fit tool output: closing instructions; comments (wp show WP-1); and more."), "Omitted to fit tool output: closing instructions; comments (wp show WP-1); and more."},
+		"three, room for one":   {three, room("Omitted to fit tool output: closing instructions; and more."), "Omitted to fit tool output: closing instructions; and more."},
+		"three, room for none":  {three, room(omittedNoticeBare), omittedNoticeBare},
+		"no room for the bare":  {three, outputBudget{maxBytes: len(omittedNoticeBare) + 1}, ""},
+		"one line left":         {three, outputBudget{maxLines: 1}, ""},
+		"exhausted":             {three, outputBudget{maxBytes: -1}, ""},
+		"two lines, bytes free": {one, outputBudget{maxLines: 2}, "Omitted to fit tool output: closing instructions."},
+	} {
+		if got := formatOmittedNotice(tc.omitted, tc.rem); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
 	}
 }
 

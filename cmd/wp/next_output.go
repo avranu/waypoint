@@ -121,10 +121,14 @@ func decodeTaskSectionsPayload(raw []byte) (taskSectionsPayload, bool) {
 	return p, true
 }
 
-// decodeTaskSections unpacks structured sections from the server when present,
-// or degrades safely to head + body on an older server's plain-text response
-// without heuristic prose parsing.
-func decodeTaskSections(raw []byte, rewrite func(string) string) (sections []taskSection, closing, key string) {
+// decodeTaskSections unpacks the sections a server sends for
+// X-Waypoint-Sections: 1. An older server ignores the header and answers in
+// plain text, whose sections can't be told apart without guessing at prose
+// (which line ends the header, where the stage prompt, the batch and the
+// warnings start). structured is false then, and the body comes back whole as
+// one "plain" section: the caller prints it as wp did before there were
+// sections, and never clips it as though it were all description (5337.1).
+func decodeTaskSections(raw []byte, rewrite func(string) string) (sections []taskSection, closing, key string, structured bool) {
 	if p, ok := decodeTaskSectionsPayload(raw); ok {
 		secs := make([]taskSection, len(p.Sections))
 		for i, s := range p.Sections {
@@ -134,21 +138,15 @@ func decodeTaskSections(raw []byte, rewrite func(string) string) (sections []tas
 			}
 			secs[i] = s
 		}
-		return secs, rewrite(p.Closing), p.Key
+		return secs, rewrite(p.Closing), p.Key, true
 	}
 	body, cl := splitClosing(rewrite(string(raw)))
 	body = ensureTrailingNL(body)
 	k := claimedKey(raw, false)
 	if body == "" {
-		return nil, cl, k
+		return nil, cl, k, false
 	}
-	if idx := strings.Index(body, "\n\n"); idx >= 0 {
-		return []taskSection{
-			{Kind: "head_title", Raw: body[:idx+1]},
-			{Kind: "desc", Raw: body[idx+1:]},
-		}, cl, k
-	}
-	return []taskSection{{Kind: "head_title", Raw: body}}, cl, k
+	return []taskSection{{Kind: "plain", Raw: body}}, cl, k, false
 }
 
 // outputBudget tracks remaining inline stdout budget for a calling shell tool.
@@ -495,13 +493,21 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		return c.emit(raw, func() string { return string(raw) })
 	}
 
-	sections, closing, payloadKey := decodeTaskSections(raw, c.absoluteAttachmentLinks)
+	sections, closing, payloadKey, structured := decodeTaskSections(raw, c.absoluteAttachmentLinks)
 	displayKey := key
 	if displayKey == "" {
 		displayKey = payloadKey
 	}
 	ck := c.collectCheckout(key, fetched)
 	limit := harness.ShellOutputLimit(os.Getenv)
+	if !structured {
+		// An older server's plain text has no sections to rate, and clipping
+		// it blind would cut the stage prompt, the also-claimed tasks and the
+		// session warnings as the tail of a description, under a note that
+		// `wp show` has them. Print everything, as wp did before the cascade:
+		// what the calling tool then truncates is no more than it always did.
+		limit = harness.OutputLimit{}
+	}
 
 	doc := nextDoc{bodyChunks: make([]string, len(sections))}
 
@@ -728,6 +734,8 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				return true, ""
 			})
 		default:
+			// A kind this wp doesn't know (a newer server's), or an older
+			// server's "plain" text: kept whole or not at all.
 			add(slot, 1, impWarnings, func(d *nextDoc, _ outputBudget) (bool, string) {
 				d.bodyChunks[i] = s.Raw
 				return true, ""
@@ -760,7 +768,10 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 			return true, ""
 		})
 		if ck.reportFull != "" && ck.reportFull != ck.reportCore {
-			add("checkout", 2, impCheckoutExtras, func(d *nextDoc, _ outputBudget) (bool, string) {
+			add("checkout", 2, impCheckoutExtras, func(d *nextDoc, rem outputBudget) (bool, string) {
+				if rem.limited() && !rem.fits(ck.reportFull) {
+					return false, "latest base commits and worktree count (git log, git worktree list)"
+				}
 				d.checkout = ck.reportFull
 				return true, ""
 			})
@@ -775,10 +786,12 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 	if len(ck.baselineNotes) > 0 {
 		add("pretask_baseline", 1, impPreTaskBaseline, func(d *nextDoc, rem outputBudget) (bool, string) {
 			var kept []string
+			total := 0
 			for _, n := range ck.baselineNotes {
 				if n = strings.TrimSpace(n); n == "" {
 					continue
 				}
+				total++
 				trial := append(slices.Clone(kept), n)
 				d.baselineNotes = trial
 				if !rem.limited() || rem.fits(strings.TrimPrefix(renderPreTaskNotes(trial), preTaskHeading)) {
@@ -786,9 +799,16 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				}
 			}
 			if len(kept) == 0 {
-				return false, ""
+				d.baselineNotes = nil
+				if total == 0 {
+					return false, ""
+				}
+				return false, omitHintKey("pre-task baseline notes", "wp pipeline pre-task", key)
 			}
 			d.baselineNotes = kept
+			if len(kept) < total {
+				return true, omitHintKey("some pre-task baseline notes", "wp pipeline pre-task", key)
+			}
 			return true, ""
 		})
 	}
@@ -998,6 +1018,11 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		if allocBudget.limited() && !allocBudget.fits(trial.render()) {
 			govDocShown, govGlossShown, prepShown = prevGovDocs, prevGovGloss, prevPrep
 			if hint == "" {
+				if it.level > 1 {
+					// The lower level stays in, and so does what it said it
+					// left out: an upgrade that didn't fit changes neither.
+					continue
+				}
 				hint = fallbackHintForSlot(it.slot, displayKey)
 			}
 			recordHint(it.slot, hint)
@@ -1048,31 +1073,59 @@ func omitHintKey(label, cmd, key string) string {
 	return label + " (" + cmd + " " + key + ")"
 }
 
+// fallbackHintForSlot names what was left out when a slot's content did not
+// fit and its apply gave no hint of its own. Most applies never look at the
+// budget (worktree, checkout, blocking pre-task notes, closing, goal,
+// warnings): without a name here they would vanish with no word in the
+// omission notice. Every slot gets one, so nothing is dropped silently.
 func fallbackHintForSlot(slot, key string) string {
 	if strings.HasPrefix(slot, "body:") {
-		parts := strings.SplitN(slot, ":", 3)
-		if len(parts) == 3 {
-			switch parts[2] {
-			case "comments":
-				return omitHintKey("comments", "wp show", key)
-			case "parent":
-				return omitHintKey("parent", "wp show", key)
-			case "subtasks":
-				return omitHintKey("sub-tasks", "wp show", key)
-			case "related":
-				return omitHintKey("related tasks", "wp show", key)
-			case "pages_design":
-				return omitHintKey("linked pages/design", "wp show", key)
-			case "nearby":
-				return omitHintKey("nearby work", "wp graph", key)
-			case "stage":
-				return omitHintKey("stage instructions", "wp show", key)
-			case "batch":
-				return "batch tasks (wp ls)"
-			}
+		kind := ""
+		if parts := strings.SplitN(slot, ":", 3); len(parts) == 3 {
+			kind = parts[2]
+		}
+		switch kind {
+		case "head_title", "head_meta":
+			return omitHintKey("task header", "wp show", key)
+		case "goal":
+			return omitHintKey("linked goal", "wp show", key)
+		case "desc":
+			return omitHintKey("description", "wp show", key)
+		case "comments":
+			return omitHintKey("comments", "wp show", key)
+		case "parent":
+			return omitHintKey("parent", "wp show", key)
+		case "subtasks":
+			return omitHintKey("sub-tasks", "wp show", key)
+		case "related":
+			return omitHintKey("related tasks", "wp show", key)
+		case "pages_design":
+			return omitHintKey("linked pages/design", "wp show", key)
+		case "nearby":
+			return omitHintKey("nearby work", "wp graph", key)
+		case "stage":
+			return omitHintKey("stage instructions", "wp show", key)
+		case "batch":
+			return "batch tasks (wp ls)"
+		case "warnings":
+			return "session warnings and answered requests (wp request ls --answered)"
+		default:
+			return omitHintKey("part of the task", "wp show", key)
 		}
 	}
 	switch slot {
+	case "worktree":
+		return "worktree path (git worktree list)"
+	case "checkout":
+		return "checkout state (git status)"
+	case "pretask_critical":
+		return omitHintKey("blocking pre-task notes", "wp pipeline pre-task", key)
+	case "pretask_baseline":
+		return omitHintKey("pre-task baseline notes", "wp pipeline pre-task", key)
+	case "closing":
+		return "closing instructions"
+	case "delegation":
+		return "delegation guidance"
 	case "gov_docs":
 		return omitHintKey("governing specs", "wp brief", key)
 	case "code":
@@ -1084,7 +1137,7 @@ func fallbackHintForSlot(slot, key string) string {
 	case "nitpicks":
 		return omitHintKey("nitpicks", "wp brief", key)
 	default:
-		return ""
+		return "some output"
 	}
 }
 
@@ -1160,22 +1213,33 @@ func containerOverhead(base nextDoc, slot string) (bytes, lines int) {
 	return bytes, lines
 }
 
+// formatOmittedNotice names what was left out, in the order given (the most
+// important first). When the whole list doesn't fit it names as many as do
+// and says there is more; when not even one name fits, a bare line still says
+// that something was left out. "" only when rem has no room for that either.
 func formatOmittedNotice(omitted []string, rem outputBudget) string {
 	if len(omitted) == 0 {
 		return ""
 	}
-	line := "Omitted to fit tool output: " + strings.Join(omitted, "; ") + "."
-	if rem.fits("\n" + line + "\n") {
-		return line
-	}
-	for i := len(omitted) - 1; i >= 1; i-- {
-		short := "Omitted to fit tool output: " + strings.Join(omitted[:i], "; ") + "."
-		if rem.fits("\n" + short + "\n") {
-			return short
+	const prefix = "Omitted to fit tool output: "
+	for i := len(omitted); i >= 1; i-- {
+		line := prefix + strings.Join(omitted[:i], "; ")
+		if i < len(omitted) {
+			line += "; and more"
 		}
+		line += "."
+		if rem.fits("\n" + line + "\n") {
+			return line
+		}
+	}
+	if rem.fits("\n" + omittedNoticeBare + "\n") {
+		return omittedNoticeBare
 	}
 	return ""
 }
+
+// omittedNoticeBare is the omission notice when no omitted piece's name fits.
+const omittedNoticeBare = "Some output omitted to fit tool output."
 
 // commentEntryCount returns how many real comments an entry represents: 1 for a
 // normal "[#ID ...]" comment, or N for a server elision line "  … N more between".
