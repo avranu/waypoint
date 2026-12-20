@@ -35,19 +35,22 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'robin', 'robin@example.com', 0, 0)`,
 		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'WP', 'Waypoint', 0, 0)`,
 		`INSERT INTO statuses(id, project_id, name, category) VALUES (1, 1, 'To Do', 'todo')`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, state, started_at, last_seen_at, ended_at) VALUES
-			(10, 1, 'box', 'sess-good-working', 'working', 0, ` + seen + `, NULL),
-			(11, 1, 'box', 'sess-bad', 'working', 0, ` + seen + `, NULL),
-			(12, 1, 'box', 'sess-bad-wrapped', 'working', 0, ` + seen + `, NULL),
-			(13, 1, 'box', 'sess-bad-plain', 'working', 0, ` + seen + `, NULL),
-			(14, 1, 'box', 'sess-good-mention', 'working', 0, ` + seen + `, NULL),
-			(15, 1, 'box', 'sess-good-idle', 'idle', 0, ` + seen + `, NULL),
-			(16, 1, 'box', 'sess-good-ended', 'ended', 0, ` + seen + `, 500),
-			(17, 1, 'box', 'sess-good-lapsed', 'working', 0, ` + lapsed + `, NULL),
-			(18, 1, 'box', 'sess-bad-timed-out', 'working', 0, ` + seen + `, NULL),
-			(19, 1, 'box', 'sess-good-lower', 'working', 0, ` + seen + `, NULL),
-			(20, 1, 'box', 'sess-good-quoted', 'working', 0, ` + seen + `, NULL),
-			(21, 1, 'box', 'sess-stopped-awaiting', 'idle', 0, ` + seen + `, NULL)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, state, kind, spawned_by, started_at, last_seen_at, ended_at) VALUES
+			(10, 1, 'box', 'sess-good-working', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(11, 1, 'box', 'sess-bad', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(12, 1, 'box', 'sess-bad-wrapped', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(13, 1, 'box', 'sess-bad-plain', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(14, 1, 'box', 'sess-good-mention', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(15, 1, 'box', 'sess-good-idle', 'idle', 'yours', '', 0, ` + seen + `, NULL),
+			(16, 1, 'box', 'sess-good-ended', 'ended', 'yours', '', 0, ` + seen + `, 500),
+			(17, 1, 'box', 'sess-good-lapsed', 'working', 'yours', '', 0, ` + lapsed + `, NULL),
+			(18, 1, 'box', 'sess-bad-timed-out', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(19, 1, 'box', 'sess-good-lower', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(20, 1, 'box', 'sess-good-quoted', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(21, 1, 'box', 'sess-stopped-awaiting', 'idle', 'yours', '', 0, ` + seen + `, NULL),
+			(22, 1, 'box', 'sess-working-cleared', 'working', 'yours', '', 0, ` + seen + `, NULL),
+			(23, 1, 'box', 'sess-task', 'working', 'task', '', 0, ` + seen + `, NULL),
+			(24, 1, 'box', 'sess-spawned', 'working', 'yours', 'runner', 0, ` + seen + `, NULL)`,
 		`INSERT INTO session_human_prompts(id, session_id, user_id, token_id, hook_key, harness, body, body_sha256, truncated, original_len, origin, created_at) VALUES
 			(1, 10, 1, 0, 'k1', 'antigravity', '` + genuinePrompt + `', 'sha-good', 0, 47, 'interactive_hook', 100),
 			(2, 11, 1, 0, 'k2', 'antigravity', '` + bogusWakeup + `', 'sha-bad', 0, 210, 'interactive_hook', 200),
@@ -58,7 +61,11 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 			(7, 19, 1, 0, 'k7', 'antigravity', '` + genuineLower + `', 'sha-good-lower', 0, 68, 'interactive_hook', 700),
 			(8, 20, 1, 0, 'k8', 'antigravity', '` + genuineQuoted + `', 'sha-good-quoted', 0, 104, 'interactive_hook', 800),
 			(9, 21, 1, 0, 'k9', 'antigravity', '` + genuinePrompt + `', 'sha-stopped', 0, 47, 'interactive_hook', 900),
-			(10, 21, 1, 0, 'k10', 'antigravity', '` + bogusWakeup + `', 'sha-stopped-wakeup', 0, 210, 'interactive_hook', 1000)`,
+			(10, 21, 1, 0, 'k10', 'antigravity', '` + bogusWakeup + `', 'sha-stopped-wakeup', 0, 210, 'interactive_hook', 1000),
+			(11, 11, 1, 0, 'k11', 'antigravity', '` + genuinePrompt + `', 'sha-earlier-bad', 0, 47, 'interactive_hook', 150),
+			(12, 22, 1, 0, 'k12', 'antigravity', '` + genuinePrompt + `', 'sha-cleared', 0, 47, 'interactive_hook', 1100),
+			(13, 23, 1, 0, 'k13', 'antigravity', '` + genuinePrompt + `', 'sha-task', 0, 47, 'interactive_hook', 1200),
+			(14, 24, 1, 0, 'k14', 'antigravity', '` + genuinePrompt + `', 'sha-spawned', 0, 47, 'interactive_hook', 1300)`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 1 WHERE id IN (10, 15, 16, 17)`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 6 WHERE id = 18`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 7 WHERE id = 19`,
@@ -67,6 +74,8 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 		`UPDATE agent_sessions SET active_human_prompt_id = 3 WHERE id = 12`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 4 WHERE id = 13`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 5 WHERE id = 14`,
+		`UPDATE agent_sessions SET active_human_prompt_id = 13 WHERE id = 23`,
+		`UPDATE agent_sessions SET active_human_prompt_id = 14 WHERE id = 24`,
 		`INSERT INTO issues(id, project_id, number, title, created_at, updated_at, status_id, rank, human_prompt_id) VALUES
 			(1, 1, 1, 'Good issue', 0, 0, 1, 'a', 1),
 			(2, 1, 2, 'Bad issue', 0, 0, 1, 'b', 2),
@@ -135,18 +144,25 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 	checkNull("agent_sessions", "active_human_prompt_id", 13, false, 0)
 	checkNull("agent_sessions", "active_human_prompt_id", 14, true, 5)
 
-	// Live sessions get delegation_human_prompt_id backfilled, a stopped one
-	// (Stop cleared its active prompt while it awaited a delegated child) from
-	// its latest prompt that isn't a wakeup; bogus and ended sessions do NOT
-	// (audit 5246.2).
+	// Strictly fail-closed backfill (audit 5329.1): ONLY live non-idle,
+	// non-task, non-spawned sessions whose active_human_prompt_id is still
+	// non-NULL get delegation_human_prompt_id backfilled. Sessions whose
+	// active_human_prompt_id is NULL (idle/stopped, cleared by a non-human
+	// prompt or Waypoint delivery or /clear or SessionEnd+resume, or cleared
+	// above as a bogus wakeup even if an earlier genuine row exists) MUST NOT
+	// resurrect historical rows from session_human_prompts.
 	checkNull("agent_sessions", "delegation_human_prompt_id", 10, true, 1)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 11, false, 0)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 12, false, 0)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 13, false, 0)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 14, true, 5)
-	checkNull("agent_sessions", "delegation_human_prompt_id", 15, true, 1)
+	checkNull("agent_sessions", "delegation_human_prompt_id", 15, false, 0)
 	checkNull("agent_sessions", "active_human_prompt_id", 21, false, 0)
-	checkNull("agent_sessions", "delegation_human_prompt_id", 21, true, 9)
+	checkNull("agent_sessions", "delegation_human_prompt_id", 21, false, 0)
+	checkNull("agent_sessions", "active_human_prompt_id", 22, false, 0)
+	checkNull("agent_sessions", "delegation_human_prompt_id", 22, false, 0)
+	checkNull("agent_sessions", "delegation_human_prompt_id", 23, false, 0)
+	checkNull("agent_sessions", "delegation_human_prompt_id", 24, false, 0)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 16, false, 0)
 	// A session not heard from in a day has ended, whatever its row says.
 	checkNull("agent_sessions", "active_human_prompt_id", 17, true, 1)
@@ -180,8 +196,8 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 
 	// Immutability preserved: all rows remain in session_human_prompts.
 	var count int
-	if err := w.QueryRowContext(ctx, `SELECT count(*) FROM session_human_prompts`).Scan(&count); err != nil || count != 10 {
-		t.Fatalf("session_human_prompts count = %d (err=%v), want 10", count, err)
+	if err := w.QueryRowContext(ctx, `SELECT count(*) FROM session_human_prompts`).Scan(&count); err != nil || count != 14 {
+		t.Fatalf("session_human_prompts count = %d (err=%v), want 14", count, err)
 	}
 
 	// The screens of the tasks that lost a link (their own or a comment's),

@@ -96,19 +96,23 @@ UPDATE design_revisions SET human_prompt_id = NULL WHERE human_prompt_id IN (SEL
 UPDATE pages SET human_prompt_id = NULL WHERE human_prompt_id IN (SELECT id FROM wp2536_wakeups);
 
 
--- Backfill delegation_human_prompt_id for live sessions so a delegated-task
--- wakeup right after upgrade restores the session's human prompt. A session
--- that already sent Stop to await its async children has had Stop clear
--- active_human_prompt_id, so for it (and for one whose active prompt was a
--- wakeup unlinked above) the prompt is the latest row the session recorded
--- that is not a wakeup. The wakeup handler re-verifies that row's session,
--- user, token and age before restoring it. A session not heard from in 24
--- hours has ended whatever its row says (sessionState), and gets none.
+-- Backfill delegation_human_prompt_id ONLY for live non-idle, non-task,
+-- non-spawned sessions whose active_human_prompt_id is still non-NULL after
+-- unlinking wakeups above. Pre-upgrade Waypoint did not keep a complete log
+-- of every event that clears active_human_prompt_id (SessionStart clear or
+-- startup on a non-ended session, empty prompts, 24h lapse resumes, trimmed
+-- events), so a NULL active_human_prompt_id cannot be distinguished safely
+-- from an interrupted, non-human, Waypoint-delivered, or cleared turn. Fail
+-- closed rather than resurrecting historical rows from session_human_prompts
+-- (audit 5329.1): a session already stopped before this one-time upgrade
+-- stays NULL, while in-flight working turns keep their verified prompt
+-- across Stop.
 UPDATE agent_sessions
-SET delegation_human_prompt_id = COALESCE(active_human_prompt_id,
-    (SELECT max(h.id) FROM session_human_prompts h
-     WHERE h.session_id = agent_sessions.id AND h.id NOT IN (SELECT id FROM wp2536_wakeups)))
-WHERE state != 'ended'
+SET delegation_human_prompt_id = active_human_prompt_id
+WHERE active_human_prompt_id IS NOT NULL
+  AND kind != 'task'
+  AND spawned_by = ''
+  AND state NOT IN ('idle', 'ended')
   AND ended_at IS NULL
   AND last_seen_at > CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 86400000;
 

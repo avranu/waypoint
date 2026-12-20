@@ -304,6 +304,7 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 			actor.TokenAgent != "" || actor.Restricted() || actor.RunnerJob != 0 ||
 			actor.MCP || actor.Automation != nil || actor.Prestart ||
 			x == nil || x.Kind == SessionTask || x.State == SessionEnded || x.stored == SessionEnded || x.EndedAt != nil ||
+			sessionState(x.stored, x.LastSeenAt.UnixMilli(), s.nowMS()) == SessionEnded ||
 			ev.PromptWithheld || ev.typed != "" ||
 			(posted.Valid && at-posted.Int64 <= postedEcho.Milliseconds()) ||
 			ev.Task != "" || ev.SpawnedBy != "" || ev.AgentID != "" ||
@@ -339,6 +340,14 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 				return false, err
 			}
 			if autoPrompted.Valid && (!hpCreatedAt.Valid || autoPrompted.Int64 >= hpCreatedAt.Int64) {
+				return false, nil
+			}
+			var endedAt sql.NullInt64
+			if err := t.QueryRowContext(ctx, `SELECT max(created_at) FROM session_events WHERE session_id = ? AND kind = 'ended'`,
+				x.ID).Scan(&endedAt); err != nil {
+				return false, err
+			}
+			if endedAt.Valid && (!hpCreatedAt.Valid || endedAt.Int64 > hpCreatedAt.Int64) {
 				return false, nil
 			}
 			return true, nil

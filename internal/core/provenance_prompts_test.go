@@ -2260,3 +2260,182 @@ func TestPushedPostForgetsThePromptADelegatedWakeupRestores(t *testing.T) {
 		}
 	})
 }
+
+// Migration 0377's backfill must never resurrect a cleared or stale human
+// prompt into delegation_human_prompt_id on live sessions whose
+// active_human_prompt_id is NULL (audit 5329.1), and verifyPrompt must also
+// fail closed if a SessionEnd event occurred after the prompt.
+func TestDelegatedTaskWakeupBackfillDoesNotResurrectClearedPrompts(t *testing.T) {
+	files, err := filepath.Glob("../db/migrations/*_human_prompt_delegation_wakeup.sql")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("migration glob: %v, err=%v", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "UPDATE agent_sessions\nSET delegation_human_prompt_id ="
+	_, rest, ok := strings.Cut(string(raw), marker)
+	if !ok {
+		t.Fatalf("%s missing backfill UPDATE", files[0])
+	}
+	stmt, _, ok := strings.Cut(marker+rest, ";")
+	if !ok {
+		t.Fatalf("%s backfill UPDATE not terminated", files[0])
+	}
+
+	const wakeup = `Delegated task node:delegated-task:command%3Amcp%3A5329 (Haiku fanout) in child thread thread:delegated-task:command%3Amcp%3A5329 [completed]. Use task_status with taskId "node:delegated-task:command%3Amcp%3A5329" to read the result.`
+
+	cases := []struct {
+		name  string
+		clear func(t *testing.T, e *env, ag *Actor, cliID string, sid int64)
+	}{
+		{
+			name: "non_human_t3_prompt",
+			clear: func(t *testing.T, e *env, ag *Actor, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: `[T3 Code: scheduled task] Check status.`},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "exit_command",
+			clear: func(t *testing.T, e *env, ag *Actor, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: `/exit`},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "stop_delivered_message",
+			clear: func(t *testing.T, e *env, ag *Actor, cliID string, sid int64) {
+				if _, err := e.s.storeMessage(e.ctx, sid, "CI failed on PR #1", "babysit:1", messageFrom{}, false); err != nil {
+					t.Fatal(err)
+				}
+				res, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Stopping"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(res.Messages) == 0 {
+					t.Fatal("expected queued message delivered on Stop")
+				}
+			},
+		},
+		{
+			name: "session_end_then_resume",
+			clear: func(t *testing.T, e *env, ag *Actor, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionEnd", EndReason: "quit"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "resume"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			admin := e.user("admin", true)
+			p := e.project(admin, "Backfill", "")
+			ag := &Actor{User: admin.User, TokenID: 77}
+			cliID := "cli-5329-" + tc.name
+
+			startRes, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+				{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+				{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: "Build the original feature."},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.clear(t, e, ag, cliID, startRes.Session)
+
+			// Simulate pre-upgrade state (column just added as NULL) and run
+			// the migration's backfill statement.
+			if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET delegation_human_prompt_id = NULL WHERE id = ?`, startRes.Session); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.s.db.W.Exec(stmt); err != nil {
+				t.Fatalf("backfill SQL: %v", err)
+			}
+			var deleg sql.NullInt64
+			if err := e.s.db.R.QueryRow(`SELECT delegation_human_prompt_id FROM agent_sessions WHERE id = ?`, startRes.Session).Scan(&deleg); err != nil {
+				t.Fatal(err)
+			}
+			if deleg.Valid {
+				t.Fatalf("migration backfill resurrected delegation_human_prompt_id=%d on cleared session", deleg.Int64)
+			}
+
+			// Delegated-task wakeup after upgrade must fail closed.
+			if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+				{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			inSess := *ag
+			inSess.Session = startRes.Session
+			inSess.SessionMachine = "box"
+			if iss := e.issue(&inSess, IssueInput{Project: p.Key, Title: "After cleared wakeup " + tc.name}); iss.HumanPrompt != nil {
+				t.Fatalf("stale human prompt resurrected after %s: %+v", tc.name, iss.HumanPrompt)
+			}
+		})
+	}
+
+	t.Run("verifyPrompt_rejects_prompt_preceding_ended_event", func(t *testing.T) {
+		e := newEnv(t)
+		admin := e.user("admin", true)
+		p := e.project(admin, "EndedDefense", "")
+		ag := &Actor{User: admin.User, TokenID: 88}
+		cliID := "cli-5329-ended-defense"
+
+		startRes, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: "Original human turn."},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var promptID int64
+		if err := e.s.db.R.QueryRow(`SELECT active_human_prompt_id FROM agent_sessions WHERE id = ?`, startRes.Session).Scan(&promptID); err != nil {
+			t.Fatal(err)
+		}
+		// Even if delegation_human_prompt_id were left populated across a
+		// SessionEnd + resume, verifyPrompt must reject it based on the
+		// intervening ended timeline event and clear delegation_human_prompt_id.
+		e.setClock(e.clockNow().Add(time.Minute))
+		if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionEnd", EndReason: "quit"},
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "resume"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET delegation_human_prompt_id = ? WHERE id = ?`, promptID, startRes.Session); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		inSess := *ag
+		inSess.Session = startRes.Session
+		inSess.SessionMachine = "box"
+		if iss := e.issue(&inSess, IssueInput{Project: p.Key, Title: "After ended event"}); iss.HumanPrompt != nil {
+			t.Fatalf("verifyPrompt restored prompt across ended event: %+v", iss.HumanPrompt)
+		}
+		var deleg sql.NullInt64
+		if err := e.s.db.R.QueryRow(`SELECT delegation_human_prompt_id FROM agent_sessions WHERE id = ?`, startRes.Session).Scan(&deleg); err != nil {
+			t.Fatal(err)
+		}
+		if deleg.Valid {
+			t.Fatalf("delegation_human_prompt_id was not cleared after ended-event rejection: %d", deleg.Int64)
+		}
+	})
+}
