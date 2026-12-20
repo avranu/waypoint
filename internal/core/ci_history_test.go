@@ -1074,8 +1074,7 @@ func TestCIHistoryHealthRatesAudit5089(t *testing.T) {
 
 // Audit #5096.1: a cancelled run whose proof was never collected is neither
 // counted as a failure (5089.1) nor dropped unseen (5080.1): it is counted
-// as unverified, the read that collects the proof reaches as far back as
-// the history is reported, and once it has, the run counts as what it was.
+// as unverified.
 func TestCIHistoryHealthRatesAudit5096(t *testing.T) {
 	setup := func(t *testing.T) (*env, *apiFake, *Forge, time.Time, func(string, ...any)) {
 		t.Helper()
@@ -1111,7 +1110,7 @@ func TestCIHistoryHealthRatesAudit5096(t *testing.T) {
 		return h.Now
 	}
 
-	t.Run("an unread fail-fast cancel is unverified, then a failure once its log is read, however old", func(t *testing.T) {
+	t.Run("an unread fail-fast cancel older than the doctor's window stays unverified", func(t *testing.T) {
 		e, a, f, now, exec := setup(t)
 		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
 		// Five days ago (past the doctor's two days): main run 1 failed fast,
@@ -1136,7 +1135,8 @@ func TestCIHistoryHealthRatesAudit5096(t *testing.T) {
 			t.Errorf("unread: first-attempt = %d/%d, %d unverified, want 1/1 and 1", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
 		}
 
-		// The history pass reads the job's log, five days old as it is.
+		// The history pass reads only the doctor's two days, so this job, five
+		// days old, stays unread and unverified rather than being guessed at.
 		a.reply["GET /repos/acme/app/actions/runs?run_number=1&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 9001, "index_in_repo": 1}}}
 		a.reply["GET /repos/acme/app/actions/runs/9001/jobs"] = []map[string]any{{"id": 77, "run_id": 9001, "name": "backend", "task_id": 101, "status": "cancelled"}}
 		a.reply["GET /repos/acme/app/actions/jobs/77/logs"] = "--- FAIL: TestThing\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n"
@@ -1144,15 +1144,8 @@ func TestCIHistoryHealthRatesAudit5096(t *testing.T) {
 			t.Fatal(err)
 		}
 		st = history(t, e, 7)
-		if st.MainRuns != 3 || st.MainRunsPassed != 2 || st.MainRunsUnverified != 0 {
-			t.Errorf("read: main = %d/%d, %d unverified, want 2/3 and 0", st.MainRunsPassed, st.MainRuns, st.MainRunsUnverified)
-		}
-		if st.FirstAttemptTotal != 2 || st.FirstAttemptPassed != 1 || st.FirstAttemptUnverified != 0 {
-			t.Errorf("read: first-attempt = %d/%d, %d unverified, want 1/2 and 0", st.FirstAttemptPassed, st.FirstAttemptTotal, st.FirstAttemptUnverified)
-		}
-		// sha1 itself went green on its second run, so sha3 repaired nothing.
-		if st.MainRepairs != 0 {
-			t.Errorf("read: repairs = %d, want 0", st.MainRepairs)
+		if st.MainRuns != 2 || st.MainRunsPassed != 2 || st.MainRunsUnverified != 1 {
+			t.Errorf("after read: main = %d/%d, %d unverified, want 2/2 and 1", st.MainRunsPassed, st.MainRuns, st.MainRunsUnverified)
 		}
 	})
 

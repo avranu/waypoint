@@ -673,8 +673,9 @@ const (
 //     stopped, or it never started (the forge gives it no start and no job
 //     of it is kept: nothing ran, so nothing failed);
 //   - unverified while a cancelled job's log is still to be read
-//     (readStepFailed reads the newest first, then back through the history
-//     kept): the log is waited for, nothing answers in its place;
+//     (readStepFailed reads the newest of the doctor's window first): the log
+//     is waited for, nothing answers in its place; one older than that window
+//     may stay unverified;
 //   - failed, when no log of its own is left to ask (none kept, or the forge
 //     no longer has them) and proof says a job failed first at its commit
 //     (commitFailed): a check Waypoint read as failed-then-stopped, or the

@@ -15,13 +15,6 @@ const (
 	// stepFailedSettle: a job's log may still be uploading just after the
 	// forge marks it cancelled.
 	stepFailedSettle = 2 * time.Minute
-	// stepFailedKeep is how far back an unread cancelled job is still read:
-	// as far as CI history is reported (ciHistoryMaxDays). The newest are
-	// read first, so the doctor's last two days never wait on older ones,
-	// and what a backfill brought in, or what a backlog or downtime left
-	// unread, is read on the passes after instead of staying unknown for
-	// good.
-	stepFailedKeep = ciHistoryMaxDays * 24 * time.Hour
 )
 
 // forgeStepFailed is what reading a cancelled job's verdict needs: its run
@@ -90,9 +83,7 @@ func (c *httpForgeClient) ActionJobStepFailed(ctx context.Context, f *Forge, rep
 }
 
 // readStepFailed reads the verdicts of a repo's newest unread cancelled
-// jobs, at most stepFailedReads logs a pass: the doctor's window first, then
-// back through the history kept (stepFailedKeep), each job once. A job whose
-// log the forge no longer has is kept as unreadable (-1), not asked again.
+// jobs of the doctor's window, at most stepFailedReads logs.
 func (s *Service) readStepFailed(ctx context.Context, f *Forge, repo string) error {
 	cl, ok := s.Forges.(forgeStepFailed)
 	if !ok || f.token == "" {
@@ -102,7 +93,7 @@ func (s *Service) readStepFailed(ctx context.Context, f *Forge, repo string) err
 	rows, err := s.db.R.QueryContext(ctx, `SELECT task_id, run_number, name FROM ci_jobs
 		WHERE forge_id = ? AND repo = ? AND status = 'cancelled' AND step_failed IS NULL AND ended_at >= ? AND ended_at < ?
 		ORDER BY ended_at DESC LIMIT ?`,
-		f.ID, repo, now.Add(-stepFailedKeep).UnixMilli(), now.Add(-stepFailedSettle).UnixMilli(), stepFailedReads)
+		f.ID, repo, now.Add(-2*ciHistoryWindow).UnixMilli(), now.Add(-stepFailedSettle).UnixMilli(), stepFailedReads)
 	if err != nil {
 		return err
 	}
