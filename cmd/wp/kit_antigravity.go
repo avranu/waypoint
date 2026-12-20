@@ -389,7 +389,7 @@ func copySkillDir(srcDir, dstDir, plugin, commit string) error {
 		if err != nil {
 			return err
 		}
-		in, err := os.Open(path) // #nosec G304 -- skill file inside kit marketplace
+		in, err := os.Open(path) // #nosec G304 G122 -- skill file inside kit marketplace
 		if err != nil {
 			return err
 		}
