@@ -162,52 +162,44 @@ func (c *warmAuditCache) reapExpired() int {
 	return len(expired)
 }
 
-// acquire looks up a non-expired, idle warm lease for (bare, warmKey, cli, model).
-// When found, it marks the lease inUse so no concurrent job can share the same
-// worktree. If requestedSession is non-empty, it is matched or adopted for
-// resume. Expired leases are reaped before lookup.
+// acquire looks up a non-expired, idle warm lease for (bare, warmKey, cli, model)
+// and marks it inUse so no concurrent job can share the same worktree. Expired
+// leases are reaped before lookup.
+//
+// Only the session the server names is resumed. The server decides whether a
+// follow-up may resume (it holds the audits' records and the pool's state) and
+// says so with requestedSession; warmKey alone asks for a cold run whose
+// session is then kept under the key. So with no requestedSession the lease is
+// not resumed, whatever this runner still holds: its session may be one the
+// server never recorded (the audit's answer was unreadable, the audit was
+// cancelled) or one it already counts as expired (Audit #5381.3). Likewise a
+// requestedSession other than the lease's own belongs to another runner or
+// audit and is not adopted: the job runs cold instead of paying for a doomed
+// resume (Audit #5306.2). A lease passed over stays idle until the cold run's
+// retain replaces it or its TTL reaps it.
 func (c *warmAuditCache) acquire(bare, warmKey, cli, model, requestedSession string) (lease *warmAuditLease, sessionID string, ok bool) {
 	if c == nil || warmKey == "" || bare == "" || !warmAuditCLISupported(cli) {
 		return nil, "", false
 	}
 	c.reapExpired()
+	if requestedSession == "" || !validResumeSessionID(requestedSession) {
+		return nil, "", false
+	}
 	cleanBare := filepath.Clean(bare)
 	key := warmAuditKey{bareRepo: cleanBare, warmKey: warmKey, cli: cli, model: model}
 	now := c.clock()
 
-	var drop []warmAuditTarget
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	l := c.leases[key]
 	if l == nil || l.inUse || l.bareRepo != cleanBare || !now.Before(l.expiresAt) {
-		c.mu.Unlock()
 		return nil, "", false
 	}
-	sid := l.sessionID
-	if requestedSession != "" {
-		if !validResumeSessionID(requestedSession) {
-			c.mu.Unlock()
-			return nil, "", false
-		}
-		// The server picks the session from its DB without knowing which
-		// runner holds the lease. A different ID belongs to another runner or
-		// audit: don't adopt it, run cold instead of paying for a doomed
-		// resume (Audit #5306.2). The idle lease stays for a later match.
-		if sid != "" && requestedSession != sid {
-			c.mu.Unlock()
-			return nil, "", false
-		}
-		sid = requestedSession
-	}
-	if sid == "" || !validResumeSessionID(sid) {
-		delete(c.leases, key)
-		drop = append(drop, warmAuditTarget{bare: l.bareRepo, work: l.worktreePath})
-		c.mu.Unlock()
-		c.removeTargets(drop)
+	if l.sessionID != requestedSession {
 		return nil, "", false
 	}
 	l.inUse = true
-	c.mu.Unlock()
-	return l, sid, true
+	return l, l.sessionID, true
 }
 
 // releaseIdle marks a previously acquired lease idle again without extending

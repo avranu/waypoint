@@ -307,21 +307,22 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
 		t.Fatalf("claude pass 1 result = %v", res1)
 	}
 
-	// Pass 2 with explicit WarmTTLSecs override (900s) and no ResumeSession (uses cached lease session).
+	// Pass 2 with explicit WarmTTLSecs override (900s), resuming the session the server names.
 	r.commit("b.go", "package a\n// second\n")
 	now = now.Add(2 * time.Minute)
 	o2 := p.execAgent(context.Background(), &jobRun{id: 202, timeout: time.Minute, out: newLogSink()}, "audit", agentJob{
-		CLI:         "claude",
-		Model:       "claude-sonnet-5-5",
-		Prompt:      "FULL_CLAUDE_PREAMBLE",
-		Repo:        r.dir,
-		Base:        "feature",
-		DiffFrom:    "main",
-		DiffOver:    c1,
-		OverPrompt:  "FOLLOWUP_CLAUDE",
-		JSONSchema:  `{"type":"object"}`,
-		WarmKey:     "round:11",
-		WarmTTLSecs: 900,
+		CLI:           "claude",
+		Model:         "claude-sonnet-5-5",
+		Prompt:        "FULL_CLAUDE_PREAMBLE",
+		Repo:          r.dir,
+		Base:          "feature",
+		DiffFrom:      "main",
+		DiffOver:      c1,
+		OverPrompt:    "FOLLOWUP_CLAUDE",
+		JSONSchema:    `{"type":"object"}`,
+		WarmKey:       "round:11",
+		ResumeSession: "cl-warm-1",
+		WarmTTLSecs:   900,
 	})
 	if o2.State != "done" {
 		t.Fatalf("claude pass 2: %+v", o2)
@@ -505,7 +506,7 @@ func TestWarmAuditTTLExpirationAndLRUEviction(t *testing.T) {
 
 	// Touch pr:1 so pr:2 becomes the least-recently-used idle lease.
 	now = now.Add(time.Minute)
-	l1, sid, ok := cache.acquire("/bare/a.git", "pr:1", "cursor", "m", "")
+	l1, sid, ok := cache.acquire("/bare/a.git", "pr:1", "cursor", "m", "s1")
 	if !ok || sid != "s1" {
 		t.Fatalf("acquire pr:1: ok=%v sid=%q", ok, sid)
 	}
@@ -526,7 +527,7 @@ func TestWarmAuditTTLExpirationAndLRUEviction(t *testing.T) {
 	}
 
 	// Mark pr:3 inUse so it must NOT be evicted or expired while active.
-	l3, _, ok := cache.acquire("/bare/a.git", "pr:3", "cursor", "m", "")
+	l3, _, ok := cache.acquire("/bare/a.git", "pr:3", "cursor", "m", "s3")
 	if !ok {
 		t.Fatal("acquire pr:3 failed")
 	}
@@ -889,6 +890,78 @@ func TestWarmAuditRetentionNegativeGates(t *testing.T) {
 	}
 	if warmAuditCLISupported("codex") || warmAuditCLISupported("gateway") || !warmAuditCLISupported("CURSOR") || !warmAuditCLISupported(" claude ") {
 		t.Fatal("warmAuditCLISupported mismatch with core.WarmAuditCLISupported")
+	}
+}
+
+// A job that carries WarmKey but names no ResumeSession asks for a cold run
+// whose session is kept under the key: the server has no lease on record for
+// it (the earlier audit's answer was unreadable, or its lease expired by the
+// server's clock). The lease this runner still holds is not resumed, and the
+// cold run's session takes its place (Audit #5381.3).
+func TestWarmAuditKeyAloneRunsCold(t *testing.T) {
+	rec := fakeCLI(t, "cursor-agent", `#!/bin/sh
+nfile="$FAKE_OUT/count"
+n=0
+if [ -f "$nfile" ]; then n=$(cat "$nfile"); fi
+n=$((n+1))
+echo "$n" > "$nfile"
+pwd > "$FAKE_OUT/pwd.$n"
+printf '%s\n' "$@" > "$FAKE_OUT/args.$n"
+for last; do true; done
+printf '%s' "$last" > "$FAKE_OUT/prompt.$n"
+printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-$n\"}"
+printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"sess-$n\",\"result\":\"{\\\"findings\\\":[]}\",\"usage\":{\"inputTokens\":100,\"outputTokens\":20}}"
+`)
+	r := newFollowUpRepo(t)
+	c1 := r.commit("f1.txt", "one\n")
+	p := newTestProc(t)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return now }
+	job := agentJob{CLI: "cursor", Model: "grok-4.7-medium", Prompt: "FULL_PREAMBLE", Repo: r.dir, Base: "feature", DiffFrom: "main", JSONSchema: `{"type":"object"}`, WarmKey: "pr:7"}
+
+	o1 := p.execAgent(context.Background(), &jobRun{id: 601, timeout: time.Minute, out: newLogSink()}, "audit", job)
+	if o1.State != "done" || o1.Result.(map[string]any)["warm_session"] != "sess-1" {
+		t.Fatalf("pass 1: %+v", o1)
+	}
+	pwd1 := strings.TrimSpace(mustReadFile(t, filepath.Join(rec, "pwd.1")))
+
+	// The follow-up names no session, well inside the lease's TTL here.
+	r.commit("f2.txt", "two\n")
+	now = now.Add(2 * time.Minute)
+	job.DiffOver, job.OverPrompt = c1, "FOLLOW-UP"
+	o2 := p.execAgent(context.Background(), &jobRun{id: 602, timeout: time.Minute, out: newLogSink()}, "audit", job)
+	if o2.State != "done" {
+		t.Fatalf("pass 2: %+v", o2)
+	}
+	res2 := o2.Result.(map[string]any)
+	if res2["warm_reused"] != false || res2["warm_session"] != "sess-2" {
+		t.Fatalf("pass 2 warm result = %v, want a cold run kept as sess-2", res2)
+	}
+	if args2 := mustReadFile(t, filepath.Join(rec, "args.2")); strings.Contains(args2, "--resume") {
+		t.Errorf("pass 2 resumed a session the server did not name:\n%s", args2)
+	}
+	if p2 := mustReadFile(t, filepath.Join(rec, "prompt.2")); !strings.Contains(p2, "FULL_PREAMBLE") {
+		t.Errorf("pass 2 ran cold on a compacted prompt:\n%s", p2)
+	}
+	pwd2 := strings.TrimSpace(mustReadFile(t, filepath.Join(rec, "pwd.2")))
+	if pwd2 == pwd1 {
+		t.Fatalf("pass 2 reused the unnamed lease's worktree %q", pwd1)
+	}
+	if _, err := os.Stat(pwd1); !os.IsNotExist(err) {
+		t.Errorf("the replaced lease's worktree %q is still on disk: %v", pwd1, err)
+	}
+	if n := p.warmCache().len(); n != 1 {
+		t.Fatalf("leases = %d, want the cold run's alone", n)
+	}
+
+	// The session the server now names (the cold run's) is resumed.
+	job.ResumeSession = "sess-2"
+	o3 := p.execAgent(context.Background(), &jobRun{id: 603, timeout: time.Minute, out: newLogSink()}, "audit", job)
+	if o3.State != "done" || o3.Result.(map[string]any)["warm_reused"] != true {
+		t.Fatalf("pass 3: %+v", o3)
+	}
+	if args3 := mustReadFile(t, filepath.Join(rec, "args.3")); !strings.Contains(args3, "--resume\nsess-2\n") {
+		t.Errorf("pass 3 args missing --resume sess-2:\n%s", args3)
 	}
 }
 

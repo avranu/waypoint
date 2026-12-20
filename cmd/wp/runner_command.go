@@ -108,7 +108,9 @@ type agentJob struct {
 	Helpers *auditHelpers `json:"helpers,omitempty"`
 	// WarmKey, ResumeSession, and WarmTTLSecs, for a read-only audit (WP-2571,
 	// WP-ADR178): reuse a warm worktree and CLI session while the provider's
-	// prompt cache is still warm, and reap it once cold.
+	// prompt cache is still warm, and reap it once cold. Only the session
+	// ResumeSession names is resumed; WarmKey alone is a cold run whose
+	// session is then kept under the key.
 	WarmKey       string `json:"warm_key,omitempty"`
 	ResumeSession string `json:"resume_session,omitempty"`
 	WarmTTLSecs   int    `json:"warm_ttl_secs,omitempty"`

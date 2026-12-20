@@ -986,15 +986,20 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 		}
 	}
 	if matchingLease == nil {
-		// First pass (no unexpired warm lease for this model): pass WarmKey and
-		// explicit WarmTTLSecs so the runner retains a warm lease on success.
+		// No unexpired warm lease on record for this model (a first pass, or
+		// the earlier one failed, was unreadable or has expired): pass WarmKey
+		// and explicit WarmTTLSecs with no ResumeSession, so the runner runs
+		// cold and retains a warm lease on success. It resumes nothing it
+		// still holds under the key unless ResumeSession names it (Audit
+		// #5381.3).
 		in.WarmKey = warmKey
 		in.WarmTTLSecs = WarmAuditDefaultTTLSecs(m.CLI)
 		return
 	}
 	// A warm lease exists for this model: if the server withholds resume (pool
-	// spent, Cursor ahead/exhausted, or Claude quota held), also omit WarmKey
-	// so the runner cannot silently resume the rejected lease (Audit #5295.8).
+	// spent, Cursor ahead/exhausted, or Claude quota held), send neither
+	// ResumeSession nor WarmKey, so the withheld run is not kept warm either
+	// (Audit #5295.8).
 	var cursorPace PoolPace
 	if strings.EqualFold(m.CLI, "cursor") {
 		cursorPace = s.CursorQuotaPace(ctx, a.ownerID, now)

@@ -365,8 +365,11 @@ type AgentJob struct {
 	// audits within the provider's prompt-cache window reuse both the git
 	// worktree and the CLI session instead of cold-starting every time.
 	WarmKey string `json:"warm_key,omitempty"`
-	// ResumeSession is an optional CLI session/chat ID from a previous warm
-	// audit to resume on the runner (WP-2571).
+	// ResumeSession is the CLI session/chat ID of a previous warm audit the
+	// runner is to resume (WP-2571). The runner resumes only the session
+	// named here, and only if it still holds it under WarmKey; with WarmKey
+	// alone it runs cold and keeps the new session under the key (Audit
+	// #5381.3).
 	ResumeSession string `json:"resume_session,omitempty"`
 	// WarmTTLSecs is how long (in seconds) the runner retains the warm
 	// worktree/session after completion; 0 uses a provider-aware default when
