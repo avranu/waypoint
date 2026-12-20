@@ -39,15 +39,17 @@ func TestMain(m *testing.M) {
 		os.Exit(hostGuard.report(run(os.Args[1:], os.Stdout, os.Stderr)))
 	}
 	testHome := isolateTestHostEnv()
-	// Also clear explicitly in TestMain for wplint's static check on prodEnv.
-	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
-		_ = os.Unsetenv(k)
-	}
 	runningTests = true
 	users.SetPasswordCostForTesting(1, 8)
 	processAge = func() time.Duration { return 0 }
 	snapshotProc = func() (string, int) { return "", 0 }
 	snapshotBudget = time.Minute
+	for _, k := range []string{"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APPDATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_THREAD_ID", "TMUX_PANE", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", noWorktreeEnv} {
+		_ = os.Unsetenv(k)
+	}
+	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
+		_ = os.Unsetenv(k)
+	}
 	_ = os.Setenv("WP_NO_GIT", "1")
 	_ = os.Setenv("WP_NO_BRIEF", "1")
 	_ = os.Setenv("WP_CODE_UPLOAD", "off")

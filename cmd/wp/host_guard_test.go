@@ -111,74 +111,19 @@ func installHostServiceGuard() {
 	stopScopeUnitFn = guardStopScopeUnit
 }
 
-// hostEnvDropPrefixes are env-var prefixes belonging to coding-agent harnesses,
-// Waypoint itself, and LLM gateways that must not leak from a host shell or
-// live runner into cmd/wp tests (WP-2554). Prefix scrubbing replaces brittle
-// hand-maintained denylists that miss newly added overrides.
-var hostEnvDropPrefixes = []string{
-	"CLAUDE",
-	"ANTIGRAVITY_",
-	"GEMINI_",
-	"CODEX_",
-	"OPENCODE",
-	"T3CODE_",
-	"WAYPOINT_",
-	"WP_",
-	"OPENLLMS_",
-	"LLM_GATEWAY_",
-}
+// hostXDGEnv are the XDG base directories TestMain unsets, so that they follow
+// HOME into the isolated test home. XDG_RUNTIME_DIR is left alone: the live
+// systemd-scope tests in runner_proc_linux_test.go find the user bus by it, and
+// tests that install the service set it themselves.
+var hostXDGEnv = []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"}
 
-// hostEnvKeep preserves explicit test-runner opt-in flags under WP_*.
-var hostEnvKeep = map[string]bool{
-	"WP_INIT_BIN":     true,
-	"WP_LIVE_CONFINE": true,
-	"WP_LIVE_COMPACT": true,
-	"WP_TRACE_DUMP":   true,
-}
-
-// hostEnvDropExact lists non-prefixed host variables that point at user
-// config/cache/state directories or interactive session markers.
-// XDG_RUNTIME_DIR is intentionally left untouched so live systemd-scope
-// integration tests in runner_proc_linux_test.go can detect the user bus;
-// unit tests that exercise service installation set XDG_RUNTIME_DIR explicitly.
-var hostEnvDropExact = map[string]bool{
-	"TMUX_PANE":         true,
-	"XDG_CONFIG_HOME":   true,
-	"XDG_CACHE_HOME":    true,
-	"XDG_STATE_HOME":    true,
-	"XDG_DATA_HOME":     true,
-	"CURL_HOME":         true,
-	"WGETRC":            true,
-	"HTTPIE_CONFIG_DIR": true,
-	"XH_CONFIG_DIR":     true,
-}
-
-func shouldDropHostEnv(key string) bool {
-	upper := strings.ToUpper(key)
-	if hostEnvKeep[upper] {
-		return false
-	}
-	if hostEnvDropExact[upper] {
-		return true
-	}
-	for _, prefix := range hostEnvDropPrefixes {
-		if strings.HasPrefix(upper, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func scrubHostEnvWith(environ func() []string, unset func(string) error) {
-	for _, kv := range environ() {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
-		}
-		if shouldDropHostEnv(k) {
-			_ = unset(k)
-		}
-	}
+// hostPathOverrideEnv are the variables that point wp at a config, cache or
+// state path directly, past HOME: one inherited from the host would send a
+// test's writes back out of the isolated home (WP-2554).
+var hostPathOverrideEnv = []string{
+	"WAYPOINT_CONFIG_DIR", "WAYPOINT_RUNNER_CACHE", "WAYPOINT_SLOT_DIR", "WAYPOINT_TESTOUT_DIR",
+	"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "T3CODE_HOME",
+	"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_DB",
 }
 
 // preserveGoCacheEnv pins Go's cache/module env vars to their host defaults
@@ -213,7 +158,8 @@ func preserveGoCacheEnv() {
 }
 
 // isolateTestHostEnv redirects home/profile directories into a fresh temp tree
-// and scrubs host agent, Waypoint, XDG, and tool config overrides (WP-2554).
+// and clears the host's XDG_* and path overrides that would lead back out of
+// it (WP-2554).
 func isolateTestHostEnv() string {
 	preserveGoCacheEnv()
 	testHome, err := os.MkdirTemp("", "wp-test-home-*")
@@ -223,7 +169,9 @@ func isolateTestHostEnv() string {
 	}
 	testIsolatedHome = testHome
 	passwdHome = func() string { return testHome }
-	scrubHostEnvWith(os.Environ, os.Unsetenv)
+	for _, k := range slices.Concat(hostXDGEnv, hostPathOverrideEnv) {
+		_ = os.Unsetenv(k)
+	}
 	_ = os.Setenv("HOME", testHome)
 	_ = os.Setenv("USERPROFILE", testHome)
 	_ = os.Setenv("AppData", filepath.Join(testHome, "AppData", "Roaming"))
@@ -269,76 +217,16 @@ func TestTestMainIsolatesHomeAndGuardsSysRun(t *testing.T) {
 		t.Fatalf("passwdHome() = %q, want %q", got, testIsolatedHome)
 	}
 
-	// Verify TestMain scrubbed every host variable matched by shouldDropHostEnv,
-	// leaving only the deterministic test defaults TestMain sets explicitly.
-	testMainSet := map[string]bool{
-		"WP_NO_GIT":      true,
-		"WP_NO_BRIEF":    true,
-		"WP_CODE_UPLOAD": true,
-		slotSendEnv:      true,
-		slotCPUEnv:       true,
-	}
-	for _, kv := range os.Environ() {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || v == "" {
-			continue
-		}
-		if shouldDropHostEnv(k) && !testMainSet[k] {
-			t.Fatalf("host env var %s=%q leaked past TestMain scrubbing", k, v)
+	for _, k := range hostXDGEnv {
+		if v := os.Getenv(k); v != "" {
+			t.Fatalf("%s = %q; TestMain must unset XDG_* so HOME-only redirects move XDG paths", k, v)
 		}
 	}
-
-	// Verify prefix + exact scrubbing drops newly added host overrides while
-	// preserving explicit test opt-ins and standard system variables.
-	t.Run("scrubHostEnvWith drops host overrides and keeps test opt-ins", func(t *testing.T) {
-		env := []string{
-			"PATH=/usr/bin",
-			"XDG_RUNTIME_DIR=/run/user/1000",
-			"WP_INIT_BIN=/tmp/wp",
-			"WP_LIVE_CONFINE=1",
-			"GEMINI_CLI_HOME=/host/gemini",
-			"WP_ANTIGRAVITY_SKILLS_DIR=/host/skills",
-			"WAYPOINT_CONFIG_DIR=/host/wp",
-			"WAYPOINT_RUNNER_JOB=1",
-			"CLAUDE_CONFIG_DIR=/host/claude",
-			"CODEX_HOME=/host/codex",
-			"T3CODE_HOME=/host/t3",
-			"OPENCODE_SESSION_ID=abc",
-			"OPENLLMS_API_KEY=secret",
-			"LLM_GATEWAY_URL=https://gw.example",
-			"XDG_CONFIG_HOME=/host/cfg",
-			"XDG_CACHE_HOME=/host/cache",
-			"XDG_STATE_HOME=/host/state",
-			"XDG_DATA_HOME=/host/data",
-			"CURL_HOME=/host/curl",
-			"WGETRC=/host/wgetrc",
-			"HTTPIE_CONFIG_DIR=/host/httpie",
-			"XH_CONFIG_DIR=/host/xh",
-			"TMUX_PANE=%1",
+	for _, k := range hostPathOverrideEnv {
+		if v := os.Getenv(k); v != "" {
+			t.Fatalf("%s = %q; TestMain must clear host path overrides", k, v)
 		}
-		dropped := map[string]bool{}
-		scrubHostEnvWith(func() []string { return env }, func(k string) error {
-			dropped[k] = true
-			return nil
-		})
-		for _, wantDrop := range []string{
-			"GEMINI_CLI_HOME", "WP_ANTIGRAVITY_SKILLS_DIR", "WAYPOINT_CONFIG_DIR",
-			"WAYPOINT_RUNNER_JOB", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME",
-			"OPENCODE_SESSION_ID", "OPENLLMS_API_KEY", "LLM_GATEWAY_URL",
-			"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
-			"CURL_HOME", "WGETRC", "HTTPIE_CONFIG_DIR", "XH_CONFIG_DIR", "TMUX_PANE",
-		} {
-			if !dropped[wantDrop] {
-				t.Errorf("expected %s to be scrubbed", wantDrop)
-			}
-		}
-		for _, wantKeep := range []string{"PATH", "XDG_RUNTIME_DIR", "WP_INIT_BIN", "WP_LIVE_CONFINE"} {
-			if dropped[wantKeep] {
-				t.Errorf("expected %s to be preserved", wantKeep)
-			}
-		}
-	})
-
+	}
 	if cfgDir, err := os.UserConfigDir(); err != nil {
 		t.Fatalf("os.UserConfigDir: %v", err)
 	} else {
