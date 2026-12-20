@@ -974,6 +974,13 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				keepAfter := int64(0)
 				if reviewed && (capUnarmed || quotaHeld || movedHeld) {
 					keepAfter = s.roundDecidedAt(ctx, r.id)
+					if movedHeld {
+						// The hold belongs to the round whose branch moved,
+						// not necessarily the round being shipped (audit 5365.4).
+						if holdRound, _, herr := s.branchMovedHeadHold(ctx, pr.Repo, pr.HeadRef, pr.ID); herr == nil && holdRound != 0 {
+							keepAfter = max(keepAfter, s.roundDecidedAt(ctx, holdRound))
+						}
+					}
 				}
 				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
 					armed = true

@@ -1979,8 +1979,8 @@ func TestMovedHeadHoldLiftPaths(t *testing.T) {
 		// Seed a finished PR audit on shaMoved created at or after the move.
 		now := a.clockNow().UnixMilli() + 1000
 		a.exec2(`INSERT INTO code_audits(project_id, forge_id, owner_id, pr_id, repo, target, ref, base, title, instructions, models, status, to_sha, commit_count, created_at, finished_at)
-			VALUES (?, ?, ?, ?, 'acme/app', 'pr', ?, 'main', 'review', 'review', '[]', ?, ?, 1, ?, ?)`,
-			a.p.ID, f.ID, a.admin.User.ID, pr.ID, shaMoved, AuditDone, shaMoved, now, now)
+			VALUES (?, ?, ?, ?, 'acme/app', 'pr', ?, 'main', 'review', ?, '[]', ?, ?, 1, ?, ?)`,
+			a.p.ID, f.ID, a.admin.User.ID, pr.ID, shaMoved, DefaultAuditInstructions, AuditDone, shaMoved, now, now)
 		if !a.s.autoArm(a.ctx, pr.ID) {
 			t.Fatal("autoArm stayed blocked after finished PR audit verified moved head")
 		}
@@ -2047,4 +2047,129 @@ func TestMovedHeadHoldLiftPaths(t *testing.T) {
 			t.Fatalf("MergePR after --skip-review = %+v, %v; want Armed=true", mr, err)
 		}
 	})
+}
+
+// movedHeadPR moves branch onto shaMoved after a held round and records an
+// open PR there, returning the PR and the moved-head round id.
+func movedHeadPR(t *testing.T, a *apEnv, g *shipForge, branch string, number int, base string) (*PullRequest, int64) {
+	t.Helper()
+	const (
+		shaReviewed = "5555555555555555555555555555555555555555"
+		shaMoved    = "6666666666666666666666666666666666666666"
+	)
+	g.tips = map[string]string{branch: shaReviewed}
+	g.heads[branch] = shaReviewed
+	_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Moved "+branch)
+	g.sm.Lock()
+	g.tips[branch] = shaMoved
+	g.sm.Unlock()
+	if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+		t.Fatalf("shipReviewed: %v", err)
+	}
+	f := firstForge(t, a)
+	fp := ForgePR{
+		Number: number, Title: "Moved " + branch,
+		URL: fmt.Sprintf("https://git.example.com/acme/app/pulls/%d", number), State: "open",
+		Author: "wp-bot", BaseRef: base, HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+	}
+	g.setPR(f, "acme/app", fp, sampleDiff)
+	pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pr, roundID
+}
+
+// Audit 5365.2: only a full defect audit of the head lifts the moved-head hold.
+func TestMovedHeadHoldNotLiftedByNarrowAudits(t *testing.T) {
+	const shaMoved = "6666666666666666666666666666666666666666"
+	for name, cols := range map[string]struct{ extra, attempts string }{
+		"footprint":    {`purpose = 'footprint'`, ``},
+		"read nothing": {`commit_count = -1`, `[{"outcome":"nothing"}]`},
+		"narrow paths": {`paths = '["README.md"]'`, ``},
+		"own report":   {`model = '` + ownReportModel + `'`, ``},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+			pr, _ := movedHeadPR(t, a, g, "wp-narrow-"+strings.ReplaceAll(name, " ", "-"), 81, "main")
+			f := firstForge(t, a)
+			now := a.clockNow().UnixMilli() + 1000
+			id := a.exec2(`INSERT INTO code_audits(project_id, forge_id, owner_id, pr_id, repo, target, ref, base, title, instructions, models, status, to_sha, commit_count, created_at, finished_at)
+				VALUES (?, ?, ?, ?, 'acme/app', 'pr', ?, 'main', 'review', ?, '[]', ?, ?, 1, ?, ?)`,
+				a.p.ID, f.ID, a.admin.User.ID, pr.ID, shaMoved, DefaultAuditInstructions, AuditDone, shaMoved, now, now)
+			a.exec2(`UPDATE code_audits SET `+cols.extra+` WHERE id = ?`, id)
+			if cols.attempts != "" {
+				a.exec2(`UPDATE code_audits SET attempts = ? WHERE id = ?`, cols.attempts, id)
+			}
+			if a.s.autoArm(a.ctx, pr.ID) {
+				t.Fatalf("autoArm armed on a %s audit", name)
+			}
+		})
+	}
+}
+
+// Audit 5365.3: a sibling PR on another base merging doesn't lift the hold.
+func TestMovedHeadHoldNotLiftedBySiblingMerge(t *testing.T) {
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	const branch = "wp-sibling-merge"
+	main, _ := movedHeadPR(t, a, g, branch, 57, "main")
+	f := firstForge(t, a)
+	fp := ForgePR{
+		Number: 65, Title: "Moved release", URL: "https://git.example.com/acme/app/pulls/65", State: "open",
+		Author: "wp-bot", BaseRef: "release", HeadRef: branch, HeadSHA: "6666666666666666666666666666666666666666", HeadRepo: "acme/app",
+	}
+	g.setPR(f, "acme/app", fp, sampleDiff)
+	rel, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.exec2(`UPDATE pull_requests SET state = 'merged', merged_at = ?, opened_at = ? WHERE id = ?`, a.clockNow().UnixMilli()+5000, a.clockNow().UnixMilli(), main.ID)
+	a.exec2(`UPDATE pull_requests SET opened_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), rel.ID)
+	if _, why, err := a.s.branchMovedHeadHold(a.ctx, "acme/app", branch, rel.ID); err != nil || why != movedHeadArmHold {
+		t.Fatalf("hold on the sibling = %q, %v; want it held", why, err)
+	}
+	// A pull request opened after the merge is a later one.
+	a.exec2(`UPDATE pull_requests SET opened_at = ? WHERE id = ?`, a.clockNow().UnixMilli()+9000, rel.ID)
+	if _, why, err := a.s.branchMovedHeadHold(a.ctx, "acme/app", branch, rel.ID); err != nil || why != "" {
+		t.Fatalf("hold on a PR opened after the merge = %q, %v; want lifted", why, err)
+	}
+}
+
+// Audit 5365.1: a newer round that is done but undecided doesn't lift the hold.
+func TestMovedHeadHoldNotLiftedByUndecidedNewerRound(t *testing.T) {
+	const shaMoved = "6666666666666666666666666666666666666666"
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	const branch = "wp-undecided-newer"
+	pr, roundID := movedHeadPR(t, a, g, branch, 82, "main")
+	var nextID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND id > ? ORDER BY id DESC LIMIT 1`, roundID).Scan(&nextID); err != nil {
+		t.Fatalf("find successor round: %v", err)
+	}
+	seedDoneRoundAudit(t, a, nextID, branch, shaMoved)
+	var auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT audit_id FROM work_log WHERE id = ?`, nextID).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.exec2(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+		VALUES (?, 1, 't', 'a.go', 1, 'critical', 'p', 'rejected')`, auditID)
+	if _, why, err := a.s.branchMovedHeadHold(a.ctx, "acme/app", branch, pr.ID); err != nil || why != movedHeadArmHold {
+		t.Fatalf("hold with an undecided newer round = %q, %v; want held", why, err)
+	}
+	if a.s.autoArm(a.ctx, pr.ID) {
+		t.Fatal("autoArm armed past an undecided newer round")
+	}
+}
+
+// Audit 5365.4: a decision older than the move doesn't keep a pre-move arm.
+func TestRoundDecidedAtIsNoEarlierThanTheMove(t *testing.T) {
+	a, _, g := firstEnv(t)
+	_, roundID := movedHeadPR(t, a, g, "wp-decided-at", 83, "main")
+	a.exec2(`UPDATE work_log SET before_pr = json_set(before_pr, '$.moved_head_at', 4000) WHERE id = ?`, roundID)
+	a.exec2(`INSERT INTO review_again_decisions(round_id, arm, created_at) VALUES (?, ?, 1000)`, roundID, AgainEnough)
+	if got := a.s.roundDecidedAt(a.ctx, roundID); got != 4000 {
+		t.Fatalf("roundDecidedAt = %d, want 4000 (the move)", got)
+	}
 }

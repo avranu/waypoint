@@ -2102,32 +2102,33 @@ func (s *Service) branchMovedHeadHold(ctx context.Context, repo, branch string, 
 	}
 	if pr != nil {
 		if pr.HeadSHA != "" {
-			var audited bool
-			if qerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits a
-				WHERE a.pr_id = ? AND a.status = ? AND coalesce(a.commit_count, -1) != 0
-					AND lower(a.ref) = lower(?) AND a.created_at >= ?)`,
-				pr.ID, AuditDone, pr.HeadSHA, movedAt).Scan(&audited); qerr != nil {
-				return 0, "", qerr
+			audited, aerr := s.prHeadFullyAudited(ctx, pr, movedAt)
+			if aerr != nil {
+				return 0, "", aerr
 			}
 			if audited {
 				return 0, "", nil
 			}
 		}
+		// A merge lifts the hold only for a pull request opened after it: a
+		// sibling open at the same time (another base) isn't verified by it
+		// (audit 5365.3).
 		if aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, roundID); aerr == nil && aid != 0 {
-			var attachedPR int64
+			var attachedPR, attachedMerged int64
 			var prState string
-			if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(a.pr_id, 0), coalesce(p.state, '')
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(a.pr_id, 0), coalesce(p.state, ''), coalesce(p.merged_at, 0)
 				FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
-				WHERE a.id = ?`, aid).Scan(&attachedPR, &prState); qerr == nil {
-				if attachedPR != 0 && attachedPR != prID && prState == "merged" {
+				WHERE a.id = ?`, aid).Scan(&attachedPR, &prState, &attachedMerged); qerr == nil {
+				if attachedPR != 0 && attachedPR != prID && prState == "merged" && s.prOpenedAtOrAfter(ctx, prID, attachedMerged) {
 					return 0, "", nil
 				}
 			}
 		}
 		var mergedOther bool
-		if qerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests
-			WHERE id != ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state = 'merged'
-				AND coalesce(merged_at, 0) >= ?)`,
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests m, pull_requests me
+			WHERE me.id = ? AND m.id != me.id AND m.repo = ? COLLATE NOCASE AND m.head_ref = ? AND m.state = 'merged'
+				AND coalesce(m.merged_at, 0) >= ?
+				AND coalesce(me.opened_at, me.created_at, 0) >= coalesce(m.merged_at, 0))`,
 			prID, repo, branch, movedAt).Scan(&mergedOther); qerr != nil {
 			return 0, "", qerr
 		}
@@ -2147,6 +2148,7 @@ func (s *Service) branchMovedHeadHold(ctx context.Context, repo, branch string, 
 			AND coalesce(json_extract(w.before_pr, '$.moved_head_at'), 0) = 0
 			AND coalesce(json_extract(w.before_pr, '$.cap_blocking'), 0) = 0
 			AND coalesce(json_extract(w.before_pr, '$.unchecked_post_check'), 0) = 0
+			AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 			AND NOT EXISTS (SELECT 1 FROM review_quota_events e WHERE e.round_id = w.id AND e.strategy = ?)
 			AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id AND d.arm IN (?, ?, ?))
 		ORDER BY w.id DESC LIMIT 1`,
@@ -2155,32 +2157,105 @@ func (s *Service) branchMovedHeadHold(ctx context.Context, repo, branch string, 
 		return 0, "", fmt.Errorf("read newer pre-PR review round for moved-head hold: %w", qerr)
 	}
 	if qerr == nil && newerID != 0 {
-		aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, newerID)
-		if aerr != nil {
-			return 0, "", aerr
+		settled, serr := s.newerRoundVerifiesHead(ctx, newerID, newerBPRaw, pr)
+		if serr != nil {
+			return 0, "", serr
 		}
-		if aid != 0 {
-			ca, cerr := s.auditRow(ctx, aid)
-			if cerr != nil {
-				return 0, "", cerr
-			}
-			if ca != nil && ca.Status == AuditDone && !ca.readNothing() {
-				if lerr := s.loadFindings(ctx, ca); lerr != nil {
-					return 0, "", lerr
-				}
-				if len(s.roundTodo(ctx, ca)) == 0 {
-					var newerBP beforePR
-					if json.Unmarshal([]byte(newerBPRaw), &newerBP) == nil {
-						reviewed := s.reviewedHead(ctx, &roundRow{id: newerID}, &newerBP)
-						if pr == nil || (pr.HeadSHA != "" && reviewed != "" && sameSHA(reviewed, pr.HeadSHA)) {
-							return 0, "", nil
-						}
-					}
-				}
-			}
+		if settled {
+			return 0, "", nil
 		}
 	}
 	return roundID, movedHeadArmHold, nil
+}
+
+// newerRoundVerifiesHead reports whether the settled pre-PR review round
+// newerID read the head (pr's, when given) with nothing left undecided
+// (WP-2546). A done round isn't settled: its mark check may still be running
+// or may disagree with the agent's marks, which leaves no decision row, so
+// only a round that was decided, or whose audit had no findings at all,
+// counts; an agent-disputed check finding, a stopped ship or the session's
+// own report never does (audit 5365.1).
+func (s *Service) newerRoundVerifiesHead(ctx context.Context, newerID int64, bpRaw string, pr *PullRequest) (bool, error) {
+	aid, err := s.effectiveRoundAuditID(ctx, s.db.R, newerID)
+	if err != nil || aid == 0 {
+		return false, err
+	}
+	ca, err := s.auditRow(ctx, aid)
+	if err != nil || ca == nil || ca.Status != AuditDone || ca.readNothing() || ca.Model == ownReportModel {
+		return false, err
+	}
+	if err := s.loadFindings(ctx, ca); err != nil {
+		return false, err
+	}
+	var decided bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, newerID).Scan(&decided); err != nil {
+		return false, err
+	}
+	if !decided && len(ca.Findings) > 0 {
+		return false, nil
+	}
+	if len(s.roundTodo(ctx, ca)) != 0 {
+		return false, nil
+	}
+	checks, err := s.allRoundCheckIDs(ctx, s.db.R, newerID, false)
+	if err != nil {
+		return false, err
+	}
+	if disputed, err := s.hasAgentDisputedCriticalHigh(ctx, checks); err != nil || disputed {
+		return false, err
+	}
+	var newerBP beforePR
+	if json.Unmarshal([]byte(bpRaw), &newerBP) != nil {
+		return false, nil
+	}
+	reviewed := s.reviewedHead(ctx, &roundRow{id: newerID}, &newerBP)
+	return pr == nil || (pr.HeadSHA != "" && reviewed != "" && sameSHA(reviewed, pr.HeadSHA)), nil
+}
+
+// prHeadFullyAudited reports whether a finished full defect audit of pr's
+// current head ran at or after movedAt: attached to the pull request, no
+// footprint or check purpose, no narrowed scope or custom instructions, a
+// model that read it (not the session's own report, not "nothing to read")
+// (audit 5365.2).
+func (s *Service) prHeadFullyAudited(ctx context.Context, pr *PullRequest, movedAt int64) (bool, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.to_sha, a.model, a.attempts FROM code_audits a
+		WHERE a.pr_id = ? AND a.status = ? AND coalesce(a.commit_count, -1) != 0
+			AND a.purpose = '' AND a.target IN ('pr', 'branch') AND a.model != ?
+			AND a.instructions IN ('', ?)
+			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
+			AND a.created_at >= ?`,
+		pr.ID, AuditDone, ownReportModel, DefaultAuditInstructions, movedAt)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ref, toSHA, model, attemptsJSON string
+		if err := rows.Scan(&ref, &toSHA, &model, &attemptsJSON); err != nil {
+			return false, err
+		}
+		if !prVerifierModelQualifies(model) || !sameSHA(auditTargetSHA(toSHA, ref), pr.HeadSHA) {
+			continue
+		}
+		if attemptsJSON != "" {
+			var va CodeAudit
+			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+				continue
+			}
+		}
+		return true, nil
+	}
+	return false, rows.Err()
+}
+
+// prOpenedAtOrAfter reports whether pull request prID was opened at or after
+// atMS (unix ms); one it can't read wasn't.
+func (s *Service) prOpenedAtOrAfter(ctx context.Context, prID, atMS int64) bool {
+	var opened int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(opened_at, created_at, 0) FROM pull_requests WHERE id = ?`, prID).Scan(&opened); err != nil {
+		return false
+	}
+	return opened >= atMS
 }
 
 // quotaSkipArmHold is branchUnarmedBlock's reason for a pull request whose
