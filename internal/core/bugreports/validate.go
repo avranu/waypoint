@@ -1,6 +1,7 @@
 package bugreports
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -10,20 +11,33 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/redact"
 )
 
 var (
-	// plainNameRE validates structural path/symbol/repo tokens safe for
-	// template and brief rendering (WP-ADR172 §2).
+	// plainNameRE validates structural path/symbol/repo/branch/version tokens
+	// safe for template and brief rendering (WP-ADR172 §2).
 	plainNameRE = lazyre.New(`^[A-Za-z0-9._/@+-]{1,200}$`)
+	// modelNameRE validates structural model identifiers (no whitespace/prose).
+	modelNameRE = lazyre.New(`^[A-Za-z0-9._/:@+-]{1,120}$`)
 	// refRE parses B-12 or KEY:B-12 (project keys are 2-10 alphanumeric chars).
 	refRE = lazyre.New(`(?i)^(?:([A-Z][A-Z0-9]{1,9}):)?B-(\d+)$`)
 	// shaRE validates git commit SHA strings.
 	shaRE = lazyre.New(`^[0-9a-fA-F]{7,64}$`)
-	// authHeaderRE catches raw Authorization/Bearer tokens in stderr/log excerpts.
-	authHeaderRE = lazyre.New(`(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+|bearer\s+)(\S+)`)
+
+	// Prose-safe redaction patterns (WP-ADR172 §5): unlike redact.Command, flag
+	// matching requires a leading start/whitespace/delimiter boundary so
+	// ordinary hyphenated prose ("per-session cooldown", "multi-key lookup")
+	// is preserved while inline secrets and CLI flags are scrubbed.
+	secretAssignRE   = lazyre.New(`([A-Za-z_][A-Za-z0-9_-]*)=('[^']*'|"(?:\\.|[^"\\])*"|\S*)`)
+	secretFlagRE     = lazyre.New(`(^|[\s(\['"` + "`" + `])(--?[A-Za-z][A-Za-z0-9_-]*)(\s+)('[^']*'|"(?:\\.|[^"\\])*"|[^\s-]\S*)`)
+	attachedHeaderRE = lazyre.New(`(^|\s)-H('[^']*'|"(?:\\.|[^"\\])*"|\S+)`)
+	attachedUserRE   = lazyre.New(`(^|\s)-u('[^']*'|"(?:\\.|[^"\\])*"|\S+)`)
+	authHeaderRE     = lazyre.New(`(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)(\S+)`)
+	bearerTokenRE    = lazyre.New(`(?i)\b(bearer\s+)([A-Za-z0-9._+/=-]{8,})`)
+	embeddedURLRE    = lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"` + "`" + `)\]}]+`)
 
 	// Error-class extraction patterns for server-derived fingerprinting.
 	panicRE      = lazyre.New(`(?i)\bpanic:\s*([^\n\r]{3,100})`)
@@ -89,70 +103,45 @@ func NormalizeRepo(repo string) string {
 	return strings.ToLower(s)
 }
 
-func validateKind(s string) (string, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
-		return KindUnknown, nil
+func validateEnum(noun, raw, def string, allowed ...string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" && def != "" {
+		return def, nil
 	}
-	switch s {
-	case KindLogic, KindCrash, KindFlaky, KindPerf, KindSecurity, KindData, KindInfra, KindUX, KindUnknown:
+	if slices.Contains(allowed, s) {
 		return s, nil
 	}
-	return "", kernel.Invalid("invalid bug report kind %q", s)
+	return "", kernel.Invalid("invalid %s %q", noun, s)
+}
+
+func validateKind(s string) (string, error) {
+	return validateEnum("bug report kind", s, KindUnknown,
+		KindLogic, KindCrash, KindFlaky, KindPerf, KindSecurity, KindData, KindInfra, KindUX, KindUnknown)
 }
 
 func validateSeverity(s string) (string, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
-		return SeverityMedium, nil
-	}
-	switch s {
-	case SeverityLow, SeverityMedium, SeverityHigh, SeverityCritical:
-		return s, nil
-	}
-	return "", kernel.Invalid("invalid bug report severity %q", s)
+	return validateEnum("bug report severity", s, SeverityMedium,
+		SeverityLow, SeverityMedium, SeverityHigh, SeverityCritical)
 }
 
 func validateConfidence(s string) (string, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
-		return ConfidenceMedium, nil
-	}
-	switch s {
-	case ConfidenceLow, ConfidenceMedium, ConfidenceHigh:
-		return s, nil
-	}
-	return "", kernel.Invalid("invalid bug report confidence %q", s)
+	return validateEnum("bug report confidence", s, ConfidenceMedium,
+		ConfidenceLow, ConfidenceMedium, ConfidenceHigh)
 }
 
 func validateEnvironment(s string) (string, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
-		return EnvUnknown, nil
-	}
-	switch s {
-	case EnvLocal, EnvCI, EnvProduction, EnvStaging, EnvUnknown:
-		return s, nil
-	}
-	return "", kernel.Invalid("invalid bug report environment %q", s)
+	return validateEnum("bug report environment", s, EnvUnknown,
+		EnvLocal, EnvCI, EnvProduction, EnvStaging, EnvUnknown)
 }
 
 func validateState(s string) (string, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case StateOpen, StateInvestigating, StateConfirmed, StateFixed, StateDuplicate, StateInvalid, StateStale, StateWithdrawn:
-		return s, nil
-	}
-	return "", kernel.Invalid("invalid bug report state %q", s)
+	return validateEnum("bug report state", s, "",
+		StateOpen, StateInvestigating, StateConfirmed, StateFixed, StateDuplicate, StateInvalid, StateStale, StateWithdrawn)
 }
 
 func validateSafetyVerdict(s string) (string, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case SafetyPending, SafetyClear, SafetyHold, SafetyReleased:
-		return s, nil
-	}
-	return "", kernel.Invalid("invalid safety verdict %q", s)
+	return validateEnum("safety verdict", s, "",
+		SafetyPending, SafetyClear, SafetyHold, SafetyReleased)
 }
 
 func isTerminalState(state string) bool {
@@ -172,6 +161,51 @@ func validateCommitSHA(field, sha string) (string, error) {
 		return "", kernel.Invalid("%s must be a 7-64 character hex commit SHA", field)
 	}
 	return strings.ToLower(s), nil
+}
+
+func validatePlainOptional(field, raw string, maxRunes int) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(s) > maxRunes || !IsPlainName(s) {
+		return "", kernel.Invalid("%s must be a plain identifier (<= %d chars, matching plainNameRE)", field, maxRunes)
+	}
+	return s, nil
+}
+
+func validateModelName(field, raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(s) > MaxModel || !modelNameRE.MatchString(s) {
+		return "", kernel.Invalid("%s must be a valid model identifier (<= %d chars, no whitespace)", field, MaxModel)
+	}
+	return s, nil
+}
+
+func validateEffort(field, raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(s) > MaxEffort || !slices.Contains(strength.Efforts, s) {
+		return "", kernel.Invalid("invalid %s %q", field, s)
+	}
+	return s, nil
+}
+
+func sortPaths(paths []Path) {
+	slices.SortFunc(paths, func(a, b Path) int {
+		if c := cmp.Compare(a.Repo, b.Repo); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Symbol, b.Symbol)
+	})
 }
 
 func validatePaths(in []Path) ([]Path, error) {
@@ -209,17 +243,38 @@ func validatePaths(in []Path) ([]Path, error) {
 			return nil, kernel.Invalid("at most %d paths are allowed per bug report", MaxPaths)
 		}
 	}
+	sortPaths(out)
 	return out, nil
 }
 
-// redactText strips secrets from free-text fields via internal/redact before
-// persistence (WP-ADR172 §5).
+// redactText strips secrets from free-text fields via internal/redact rules
+// before persistence without corrupting ordinary hyphenated prose (WP-ADR172 §5).
 func redactText(s string) string {
 	if s == "" {
 		return ""
 	}
-	s = redact.Command(s)
+	s = attachedHeaderRE.ReplaceAllString(s, "${1}-H"+redact.Placeholder)
+	s = attachedUserRE.ReplaceAllString(s, "${1}-u"+redact.Placeholder)
+	s = secretAssignRE.ReplaceAllStringFunc(s, func(m string) string {
+		sub := secretAssignRE.FindStringSubmatch(m)
+		if redact.SecretKeyRE.MatchString(sub[1]) || strings.EqualFold(sub[1], "header") {
+			return sub[1] + "=" + redact.Placeholder
+		}
+		return m
+	})
+	s = secretFlagRE.ReplaceAllStringFunc(s, func(m string) string {
+		sub := secretFlagRE.FindStringSubmatch(m)
+		flag := sub[2]
+		if redact.SecretKeyRE.MatchString(flag) || flag == "-H" || flag == "--header" || flag == "-u" || flag == "--user" {
+			return sub[1] + flag + sub[3] + redact.Placeholder
+		}
+		return m
+	})
 	s = authHeaderRE.ReplaceAllString(s, "${1}"+redact.Placeholder)
+	s = bearerTokenRE.ReplaceAllString(s, "${1}"+redact.Placeholder)
+	if strings.Contains(s, "://") {
+		s = embeddedURLRE.ReplaceAllStringFunc(s, redact.URL)
+	}
 	return s
 }
 
@@ -322,14 +377,25 @@ func scrubErrorFragment(s string) string {
 }
 
 // ComputeFingerprint derives a server-side deduplication key from normalized
-// (kind, repo, primary_path, primary_symbol, normalized_error_class)
-// (WP-ADR172 §6).
+// (kind, repo, primary_path, primary_symbol, normalized_error_class). The
+// primary path is chosen deterministically as the lexicographically smallest
+// normalized (repo, path, symbol) entry so caller path ordering cannot prevent
+// deduplication (WP-ADR172 §6).
 func ComputeFingerprint(kind string, paths []Path, title, symptom, evidence string) string {
 	var repo, primaryPath, primarySymbol string
 	if len(paths) > 0 {
-		repo = paths[0].Repo
-		primaryPath = paths[0].Path
-		primarySymbol = paths[0].Symbol
+		sorted := make([]Path, len(paths))
+		for i, p := range paths {
+			sorted[i] = Path{
+				Repo:   NormalizeRepo(p.Repo),
+				Path:   strings.TrimSpace(p.Path),
+				Symbol: strings.TrimSpace(p.Symbol),
+			}
+		}
+		sortPaths(sorted)
+		repo = sorted[0].Repo
+		primaryPath = sorted[0].Path
+		primarySymbol = sorted[0].Symbol
 	}
 	errClass := NormalizeErrorClass(title, symptom, evidence)
 	h := sha256.New()

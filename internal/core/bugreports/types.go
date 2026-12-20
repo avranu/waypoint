@@ -35,12 +35,23 @@ const (
 	MaxBranch             = 200
 	MaxReleaseVersion     = 100
 	MaxRepo               = 200
+	MaxModel              = 120
+	MaxEffort             = 20
 	MaxSystemDedupeKey    = 200
 
+	// Bounded sighting retention (WP-ADR172 §2): keep the first 3 sightings
+	// (preserving earliest reproduction context) plus the latest 7 sightings
+	// while keeping sighting_count and distinct_sighters monotonic.
 	SightingKeepFirst  = 3
 	SightingKeepLatest = 7
-	SightingCooldown   = 10 * time.Minute
+	// SightingCooldown suppresses repeat sightings from the same
+	// (user_id, session_id, report_id) so an agent loop cannot inflate ranking
+	// (WP-ADR172 §5; matches requests.go's 10m permissionDedupe window).
+	SightingCooldown = 10 * time.Minute
 
+	// Daily new distinct report caps per (user_id, project_id, UTC day)
+	// (WP-ADR172 §5): non-person callers without a verified agent session get
+	// the strictest bucket to prevent unattributed report floods.
 	DailyReportLimitSession   = 20
 	DailyReportLimitNoSession = 5
 
@@ -110,12 +121,14 @@ const (
 // RoleChecker is supplied by package core to enforce project membership and
 // cross-domain lookups without circular dependencies (WP-ADR151).
 type RoleChecker struct {
-	ProjectIDByKey       func(ctx context.Context, key string) (int64, error)
-	ProjectKeyByID       func(ctx context.Context, projectID int64) (string, error)
-	RequireRead          func(ctx context.Context, actor *kernel.Actor, projectID int64) error
-	RequireEdit          func(ctx context.Context, actor *kernel.Actor, projectID int64) error
-	RequireOwner         func(ctx context.Context, actor *kernel.Actor, projectID int64) error
-	VerifyIssueInProject func(ctx context.Context, projectID, issueID int64) error
+	ProjectIDByKey         func(ctx context.Context, key string) (int64, error)
+	ProjectKeyByID         func(ctx context.Context, projectID int64) (string, error)
+	RequireRead            func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	RequireEdit            func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	RequireOwner           func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	VerifyIssueInProject   func(ctx context.Context, projectID, issueID int64) error
+	VerifyPRInProject      func(ctx context.Context, projectID, prID int64) error
+	VerifyRequestInProject func(ctx context.Context, projectID, requestID int64) error
 }
 
 // Path anchors a bug report to a repository file and optional symbol.

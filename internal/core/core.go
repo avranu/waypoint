@@ -530,6 +530,25 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 			}
 			return err
 		},
+		VerifyPRInProject: func(ctx context.Context, projectID, prID int64) error {
+			var ok int
+			err := s.db.R.QueryRowContext(ctx,
+				`SELECT 1 FROM pull_requests pr
+				JOIN project_repos r ON r.forge_id = pr.forge_id AND lower(r.repo) = lower(pr.repo)
+				WHERE pr.id = ? AND r.project_id = ?`, prID, projectID).Scan(&ok)
+			if errors.Is(err, sql.ErrNoRows) {
+				return kernel.NotFound("pull request")
+			}
+			return err
+		},
+		VerifyRequestInProject: func(ctx context.Context, projectID, requestID int64) error {
+			var pid sql.NullInt64
+			err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM requests WHERE id = ?`, requestID).Scan(&pid)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && (!pid.Valid || pid.Int64 != projectID)) {
+				return kernel.NotFound("request")
+			}
+			return err
+		},
 	})
 	s.k.Persist(persistedKinds...)
 	s.k.OnEmit(noteSession)

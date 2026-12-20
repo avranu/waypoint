@@ -7,9 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
@@ -189,6 +190,10 @@ func encodeStringSlice(xs []string) string {
 	return string(b)
 }
 
+func sighterKey(userID int64, agent string) string {
+	return strconv.FormatInt(userID, 10) + ":" + agent
+}
+
 func isSystemActor(actor *kernel.Actor) bool {
 	return actor != nil && actor.User != nil && actor.User.ID == 0 && !actor.IsAgent() && actor.Automation == nil
 }
@@ -205,8 +210,8 @@ func isSafetyVisible(verdict string) bool {
 
 // isFilingActor reports whether actor is the reporter of rep. For non-person
 // actors (which often share one user account across concurrent sessions), the
-// agent identity and session binding must also match so another session cannot
-// read or withdraw a sibling session's pending/hold report.
+// agent identity and verified session binding must also match so another
+// session cannot read or withdraw a sibling session's pending/hold report.
 func isFilingActor(actor *kernel.Actor, rep *Report) bool {
 	if actor == nil || actor.User == nil || rep == nil {
 		return false
@@ -229,9 +234,10 @@ func isFilingActor(actor *kernel.Actor, rep *Report) bool {
 	return actor.Session == 0
 }
 
-// sanitizeUnscreenedDuplicate strips untrusted free-text fields from a
-// deduplicated report response when a non-person actor collided with another
-// actor's pending/hold report.
+// sanitizeUnscreenedDuplicate builds an intentional fail-closed structural
+// allowlist of a deduplicated report response when a non-person actor collided
+// with another actor's pending/hold report, so newly added free-text fields can
+// never leak across the safety gate.
 func sanitizeUnscreenedDuplicate(rep *Report) *Report {
 	if rep == nil {
 		return nil
@@ -259,14 +265,20 @@ func sanitizeUnscreenedDuplicate(rep *Report) *Report {
 	}
 }
 
+// auditActorLabel supplies AuditEntry.Actor whenever kernel.Auditable would
+// otherwise skip the row (User.ID == 0 or Automation != nil) so every
+// bug-report mutation writes audit_log unconditionally (WP-ADR172 §5).
 func auditActorLabel(actor *kernel.Actor) string {
-	if actor == nil || actor.User == nil || actor.User.ID == 0 {
+	switch {
+	case actor == nil || actor.User == nil || isSystemActor(actor):
 		return "system"
-	}
-	if actor.Automation != nil {
+	case actor.Automation != nil:
 		return cmp.Or(actor.Automation.Name, "automation")
+	case actor.User.ID == 0:
+		return cmp.Or(actor.CreditAgent(), "system")
+	default:
+		return ""
 	}
-	return ""
 }
 
 func formatAuditDetail(action string, actor *kernel.Actor, model, effort, reason string) string {
@@ -291,6 +303,58 @@ func formatAuditDetail(action string, actor *kernel.Actor, model, effort, reason
 		parts = append(parts, "reason="+kernel.Excerpt(reason, 160))
 	}
 	return strings.Join(parts, " ")
+}
+
+// resolveActorModelAndEffort binds an authenticated agent's model identity from
+// actor.AgentName() so a weaker agent cannot spoof a stronger model via input
+// fields. Only when actor.AgentName() is empty or generic "mcp" is the
+// validated caller-supplied model used.
+func resolveActorModelAndEffort(actor *kernel.Actor, rawModel, rawEffort, modelField, effortField string) (model, effort string, err error) {
+	eff, err := validateEffort(effortField, rawEffort)
+	if err != nil {
+		return "", "", err
+	}
+	if ag := actor.AgentName(); ag != "" && ag != "mcp" {
+		m, err := validateModelName(modelField, ag)
+		if err != nil {
+			// Preserve an agent identity safely clipped if it ever exceeds MaxModel.
+			m = kernel.ClipRunes(strings.Join(strings.Fields(ag), "-"), MaxModel)
+		}
+		if eff == "" {
+			_, suffEff := strength.SplitEffort(m)
+			eff = suffEff
+		}
+		return m, eff, nil
+	}
+	m, err := validateModelName(modelField, rawModel)
+	if err != nil {
+		return "", "", err
+	}
+	if m == "" {
+		m = actor.CreditAgent()
+	}
+	if eff == "" && m != "" {
+		_, suffEff := strength.SplitEffort(m)
+		eff = suffEff
+	}
+	return m, eff, nil
+}
+
+// strongerModel returns whichever of (curModel, curEffort) and (candModel,
+// candEffort) represents the stronger model baseline for the rejection seatbelt.
+func strongerModel(curModel, curEffort, candModel, candEffort string) (string, string) {
+	if curModel == "" && curEffort == "" {
+		return candModel, candEffort
+	}
+	if candModel == "" && candEffort == "" {
+		return curModel, curEffort
+	}
+	cur := strength.Parse(curModel, curEffort)
+	cand := strength.Parse(candModel, candEffort)
+	if v, _ := strength.Compare(cur, cand); v == strength.Weaker {
+		return candModel, candEffort
+	}
+	return curModel, curEffort
 }
 
 func (s *Service) resolveProjectRef(ctx context.Context, projectKey, ref string) (int64, string, int, error) {
@@ -327,6 +391,29 @@ func (s *Service) resolveProjectKey(ctx context.Context, projectKey string) (int
 	return pid, pk, nil
 }
 
+func (s *Service) verifyLinksInProject(ctx context.Context, projectID int64, issueIDs []*int64, prID, reqID *int64) error {
+	if s.roles.VerifyIssueInProject != nil {
+		for _, id := range issueIDs {
+			if id != nil && *id > 0 {
+				if err := s.roles.VerifyIssueInProject(ctx, projectID, *id); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if prID != nil && *prID > 0 && s.roles.VerifyPRInProject != nil {
+		if err := s.roles.VerifyPRInProject(ctx, projectID, *prID); err != nil {
+			return err
+		}
+	}
+	if reqID != nil && *reqID > 0 && s.roles.VerifyRequestInProject != nil {
+		if err := s.roles.VerifyRequestInProject(ctx, projectID, *reqID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // --- Actor-checked Service methods ---
 
 // CreateBugReport files a new bug report or atomically collapses it into a
@@ -344,6 +431,9 @@ func (s *Service) CreateBugReport(ctx context.Context, actor *kernel.Actor, in C
 		return nil, err
 	}
 	if err := s.roles.RequireEdit(ctx, actor, pid); err != nil {
+		return nil, err
+	}
+	if err := s.verifyLinksInProject(ctx, pid, []*int64{in.SourceIssueID, in.OriginIssueID}, in.SourcePRID, in.SourceRequestID); err != nil {
 		return nil, err
 	}
 	return s.st.Create(ctx, actor, pid, pk, in)
@@ -440,6 +530,9 @@ func (s *Service) AddBugReportSighting(ctx context.Context, actor *kernel.Actor,
 	if err := s.roles.RequireEdit(ctx, actor, pid); err != nil {
 		return nil, err
 	}
+	if err := s.verifyLinksInProject(ctx, pid, []*int64{in.SourceIssueID}, in.SourcePRID, nil); err != nil {
+		return nil, err
+	}
 	return s.st.AddSighting(ctx, actor, pid, pk, number, in)
 }
 
@@ -460,8 +553,15 @@ func (s *Service) SettleBugReport(ctx context.Context, actor *kernel.Actor, proj
 	if err := s.roles.RequireEdit(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	if in.State == StateConfirmed && in.ResolutionIssueID != nil && *in.ResolutionIssueID > 0 && s.roles.VerifyIssueInProject != nil {
-		if err := s.roles.VerifyIssueInProject(ctx, pid, *in.ResolutionIssueID); err != nil {
+	targetState := strings.ToLower(strings.TrimSpace(in.State))
+	in.State = targetState
+	switch targetState {
+	case StateConfirmed:
+		if err := s.verifyLinksInProject(ctx, pid, []*int64{in.ResolutionIssueID}, nil, nil); err != nil {
+			return nil, err
+		}
+	case StateFixed:
+		if err := s.verifyLinksInProject(ctx, pid, nil, in.FixedPRID, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -469,9 +569,13 @@ func (s *Service) SettleBugReport(ctx context.Context, actor *kernel.Actor, proj
 }
 
 // WithdrawBugReport withdraws an active bug report. Allowed for the filing
-// reporter (including their own pending/hold reports) or a project owner/admin.
+// reporter (including their own pending/hold reports) or a direct person who
+// is project owner/admin (never an agent running under an owner/admin account).
 func (s *Service) WithdrawBugReport(ctx context.Context, actor *kernel.Actor, projectKey, ref, note string) (*Report, error) {
 	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	if err := actor.Need(kernel.PermBugReportsCreate); err != nil {
 		return nil, err
 	}
 	pid, pk, number, err := s.resolveProjectRef(ctx, projectKey, ref)
@@ -481,17 +585,17 @@ func (s *Service) WithdrawBugReport(ctx context.Context, actor *kernel.Actor, pr
 	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	// Determine project ownership ahead of the write closure.
-	isOwnerOrAdmin := actor.IsAdmin()
-	if !isOwnerOrAdmin && s.roles.RequireOwner != nil {
-		isOwnerOrAdmin = s.roles.RequireOwner(ctx, actor, pid) == nil
-	}
-	if !isOwnerOrAdmin {
-		if err := actor.Need(kernel.PermBugReportsCreate); err != nil {
-			return nil, err
+	// Only a direct person (or internal system actor) gets owner/admin withdraw
+	// authority across other actors' reports; agents running under an owner/admin
+	// user account may withdraw ONLY their own filed reports (WP-ADR172 §5).
+	isDirectOwnerOrAdmin := isSystemActor(actor)
+	if !isDirectOwnerOrAdmin && actor.ActsAsPerson() {
+		isDirectOwnerOrAdmin = actor.IsAdmin()
+		if !isDirectOwnerOrAdmin && s.roles.RequireOwner != nil {
+			isDirectOwnerOrAdmin = s.roles.RequireOwner(ctx, actor, pid) == nil
 		}
 	}
-	return s.st.Withdraw(ctx, actor, pid, pk, number, note, isOwnerOrAdmin)
+	return s.st.Withdraw(ctx, actor, pid, pk, number, note, isDirectOwnerOrAdmin)
 }
 
 // ReleaseBugReportSafety allows a person acting directly to release a
@@ -566,15 +670,20 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 	if err != nil {
 		return nil, err
 	}
-	branch := strings.TrimSpace(in.Branch)
-	if utf8.RuneCountInString(branch) > MaxBranch {
-		return nil, kernel.Invalid("branch exceeds maximum length of %d characters", MaxBranch)
+	branch, err := validatePlainOptional("branch", in.Branch, MaxBranch)
+	if err != nil {
+		return nil, err
 	}
-	relVer := strings.TrimSpace(in.ReleaseVersion)
-	if utf8.RuneCountInString(relVer) > MaxReleaseVersion {
-		return nil, kernel.Invalid("release_version exceeds maximum length of %d characters", MaxReleaseVersion)
+	relVer, err := validatePlainOptional("release_version", in.ReleaseVersion, MaxReleaseVersion)
+	if err != nil {
+		return nil, err
 	}
 	paths, err := validatePaths(in.Paths)
+	if err != nil {
+		return nil, err
+	}
+	reporterAgent := actor.CreditAgent()
+	reporterModel, reporterEffort, err := resolveActorModelAndEffort(actor, in.ReporterModel, in.ReporterEffort, "reporter_model", "reporter_effort")
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +696,7 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 		if !isSystemActor(actor) {
 			return nil, kernel.Invalid("only internal system actors may supply a system dedupe key")
 		}
-		if !strings.HasPrefix(sysKey, "sys:") || len(sysKey) <= 4 || utf8.RuneCountInString(sysKey) > MaxSystemDedupeKey {
+		if !strings.HasPrefix(sysKey, "sys:") || len(sysKey) <= 4 || len(sysKey) > MaxSystemDedupeKey {
 			return nil, kernel.Invalid("system dedupe key must start with \"sys:\" and be 5-%d characters", MaxSystemDedupeKey)
 		}
 		fingerprint = sysKey
@@ -608,12 +717,6 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 		}
 	}
 	safetyHash := ReportSafetyHash(title, symptom, expected, evidence, repro, hypothesis)
-	reporterAgent := actor.CreditAgent()
-	reporterModel := strings.TrimSpace(in.ReporterModel)
-	if reporterModel == "" && reporterAgent != "" {
-		reporterModel = reporterAgent
-	}
-	reporterEffort := strings.TrimSpace(in.ReporterEffort)
 	originDepth := max(in.OriginDepth, 0)
 	if actor.ActsAsPerson() || isSystemActor(actor) {
 		originDepth = 0
@@ -750,6 +853,7 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 		if err := t.QueryRowContext(ctx, `SELECT coalesce(max(number), 0) + 1 FROM bug_reports WHERE project_id = ?`, projectID).Scan(&number); err != nil {
 			return err
 		}
+		seenSightersJSON := encodeStringSlice([]string{sighterKey(actor.ID(), reporterAgent)})
 		res, err := t.ExecContext(ctx, `INSERT INTO bug_reports(
 			project_id, number, fingerprint,
 			title, symptom, expected, evidence, repro, hypothesis,
@@ -760,7 +864,8 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 			origin_issue_id, origin_depth,
 			safety_verdict, safety_flags, safety_hash, safety_released_by, safety_released_at,
 			state, related_report_id,
-			sighting_count, distinct_sighters, first_seen_at, last_seen_at, last_seen_commit,
+			sighting_count, distinct_sighters, seen_sighters, strongest_model, strongest_effort,
+			first_seen_at, last_seen_at, last_seen_commit,
 			created_at, updated_at
 		) VALUES (
 			?,?,?,
@@ -773,6 +878,7 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 			?,'[]',?,?,?,
 			'open',?,
 			1,1,?,?,?,
+			?,?,?,
 			?,?
 		)`,
 			projectID, number, fingerprint,
@@ -784,6 +890,7 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 			kernel.NullInt(in.OriginIssueID), originDepth,
 			safetyVerdict, safetyHash, safetyRelBy, safetyRelAt,
 			relatedReportID,
+			seenSightersJSON, reporterModel, reporterEffort,
 			nowMS, nowMS, commitSHA,
 			nowMS, nowMS,
 		)
@@ -849,9 +956,9 @@ func (st *Store) AddSighting(ctx context.Context, actor *kernel.Actor, projectID
 	if err != nil {
 		return nil, err
 	}
-	branch := strings.TrimSpace(in.Branch)
-	if utf8.RuneCountInString(branch) > MaxBranch {
-		return nil, kernel.Invalid("branch exceeds maximum length of %d characters", MaxBranch)
+	branch, err := validatePlainOptional("branch", in.Branch, MaxBranch)
+	if err != nil {
+		return nil, err
 	}
 	env, err := validateEnvironment(in.Environment)
 	if err != nil {
@@ -861,10 +968,16 @@ func (st *Store) AddSighting(ctx context.Context, actor *kernel.Actor, projectID
 	if err != nil {
 		return nil, err
 	}
+	reporterModel, reporterEffort, err := resolveActorModelAndEffort(actor, in.ReporterModel, in.ReporterEffort, "reporter_model", "reporter_effort")
+	if err != nil {
+		return nil, err
+	}
 	in.CommitSHA = commitSHA
 	in.Branch = branch
 	in.Environment = env
 	in.EvidenceExcerpt = excerpt
+	in.ReporterModel = reporterModel
+	in.ReporterEffort = reporterEffort
 
 	var out *SightingResult
 	nowMS := st.k.NowMS()
@@ -895,11 +1008,11 @@ func (st *Store) AddSighting(ctx context.Context, actor *kernel.Actor, projectID
 }
 
 func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kernel.Actor, rep *Report, in SightingInput, nowMS int64, reopen bool) (*SightingResult, error) {
+	cutoff := nowMS - SightingCooldown.Milliseconds()
 	// Per-(user_id, session_id, report_id) cooldown prevents loops from
 	// inflating ranking (WP-ADR172 §5). Reopening a stale report bypasses
 	// cooldown because the report has aged into staleness.
 	if !reopen && !isSystemActor(actor) && actor.ID() > 0 {
-		cutoff := nowMS - SightingCooldown.Milliseconds()
 		hit, err := st.inSightingCooldownTx(ctx, t, rep, actor.ID(), in.SourceSessionID, cutoff)
 		if err != nil {
 			return nil, err
@@ -915,22 +1028,29 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 	}
 
 	reporterAgent := actor.CreditAgent()
-	reporterModel := strings.TrimSpace(in.ReporterModel)
-	if reporterModel == "" && reporterAgent != "" {
-		reporterModel = reporterAgent
-	}
-	reporterEffort := strings.TrimSpace(in.ReporterEffort)
+	reporterModel := in.ReporterModel
+	reporterEffort := in.ReporterEffort
 	sightingVerdict := SafetyPending
 	if actor.ActsAsPerson() || isSystemActor(actor) {
 		sightingVerdict = SafetyClear
 	}
 	sightingHash := SightingSafetyHash(in.EvidenceExcerpt)
 
-	// Check whether this sighter (user_id, reporter_agent) is new for this report.
-	newSighter, err := st.isNewSighterTx(ctx, t, rep, actor.ID(), reporterAgent)
-	if err != nil {
+	// Load pruning-resilient sighter set and strongest model trackers.
+	var seenJSON, curStrongModel, curStrongEffort string
+	if err := t.QueryRowContext(ctx,
+		`SELECT seen_sighters, strongest_model, strongest_effort FROM bug_reports WHERE id = ?`,
+		rep.ID).Scan(&seenJSON, &curStrongModel, &curStrongEffort); err != nil {
 		return nil, err
 	}
+	seenList := decodeStringSlice(seenJSON)
+	sk := sighterKey(actor.ID(), reporterAgent)
+	distinctIncr := 0
+	if !slices.Contains(seenList, sk) {
+		seenList = append(seenList, sk)
+		distinctIncr = 1
+	}
+	nextStrongModel, nextStrongEffort := strongerModel(curStrongModel, curStrongEffort, reporterModel, reporterEffort)
 
 	res, err := t.ExecContext(ctx, `INSERT INTO bug_report_sightings(
 		report_id, seen_at, commit_sha, branch, environment,
@@ -951,19 +1071,17 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 		return nil, err
 	}
 
-	// Prune detailed sighting rows to first 3 + latest 7 while keeping counters monotonic.
+	// Prune detailed sighting rows outside the active cooldown window to keep
+	// first 3 + latest 7 rows without evicting rows still needed by cooldown.
 	if _, err := t.ExecContext(ctx, `DELETE FROM bug_report_sightings
 		WHERE report_id = ?
+		  AND seen_at <= ?
 		  AND id NOT IN (SELECT id FROM bug_report_sightings WHERE report_id = ? ORDER BY id ASC LIMIT ?)
 		  AND id NOT IN (SELECT id FROM bug_report_sightings WHERE report_id = ? ORDER BY id DESC LIMIT ?)`,
-		rep.ID, rep.ID, SightingKeepFirst, rep.ID, SightingKeepLatest); err != nil {
+		rep.ID, cutoff, rep.ID, SightingKeepFirst, rep.ID, SightingKeepLatest); err != nil {
 		return nil, err
 	}
 
-	distinctIncr := 0
-	if newSighter {
-		distinctIncr = 1
-	}
 	nextCommit := rep.LastSeenCommit
 	if in.CommitSHA != "" {
 		nextCommit = in.CommitSHA
@@ -977,13 +1095,17 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 	if _, err := t.ExecContext(ctx, `UPDATE bug_reports
 		SET sighting_count = sighting_count + 1,
 		    distinct_sighters = distinct_sighters + ?,
+		    seen_sighters = ?,
+		    strongest_model = ?,
+		    strongest_effort = ?,
 		    last_seen_at = ?,
 		    last_seen_commit = ?,
 		    state = ?,
 		    stale_reason = ?,
 		    updated_at = ?
 		WHERE id = ?`,
-		distinctIncr, nowMS, nextCommit, nextState, nextStaleReason, nowMS, rep.ID); err != nil {
+		distinctIncr, encodeStringSlice(seenList), nextStrongModel, nextStrongEffort,
+		nowMS, nextCommit, nextState, nextStaleReason, nowMS, rep.ID); err != nil {
 		return nil, err
 	}
 
@@ -997,6 +1119,7 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 			Data: map[string]any{
 				"report_id":   rep.ID,
 				"ref":         rep.Ref,
+				"code":        rep.Code,
 				"sighting_id": sightingID,
 			},
 		})
@@ -1010,6 +1133,7 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 		Data: map[string]any{
 			"report_id":      rep.ID,
 			"ref":            rep.Ref,
+			"code":           rep.Code,
 			"sighting_id":    sightingID,
 			"safety_verdict": sightingVerdict,
 		},
@@ -1086,31 +1210,6 @@ func (st *Store) inSightingCooldownTx(ctx context.Context, t *kernel.Tx, rep *Re
 	return n > 0, nil
 }
 
-func (st *Store) isNewSighterTx(ctx context.Context, t *kernel.Tx, rep *Report, userID int64, agent string) (bool, error) {
-	var origUID int64
-	if rep.ReporterUserID != nil {
-		origUID = *rep.ReporterUserID
-	}
-	if origUID == userID && rep.ReporterAgent == agent {
-		return false, nil
-	}
-	var n int
-	var err error
-	if userID > 0 {
-		err = t.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM bug_report_sightings WHERE report_id = ? AND reporter_user_id = ? AND reporter_agent = ?`,
-			rep.ID, userID, agent).Scan(&n)
-	} else {
-		err = t.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM bug_report_sightings WHERE report_id = ? AND reporter_user_id IS NULL AND reporter_agent = ?`,
-			rep.ID, agent).Scan(&n)
-	}
-	if err != nil {
-		return false, err
-	}
-	return n == 0, nil
-}
-
 // Settle transitions an active bug report to confirmed, fixed, duplicate, or invalid.
 func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int64, projectKey string, number int, in SettleInput) (*Report, error) {
 	targetState := strings.ToLower(strings.TrimSpace(in.State))
@@ -1131,27 +1230,32 @@ func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int6
 	if err != nil {
 		return nil, err
 	}
+	decidedAgent := actor.CreditAgent()
+	decidedModel, decidedEffort, err := resolveActorModelAndEffort(actor, in.DecidedModel, in.DecidedEffort, "decided_model", "decided_effort")
+	if err != nil {
+		return nil, err
+	}
+
+	// Only persist link columns that belong to targetState.
+	var resIssueID, fixedPRID *int64
+	var storeFixedSHA string
 	switch targetState {
 	case StateConfirmed:
 		if in.ResolutionIssueID == nil || *in.ResolutionIssueID <= 0 {
 			return nil, kernel.Invalid("confirmed settlement requires resolution_issue_id")
 		}
+		resIssueID = in.ResolutionIssueID
 	case StateFixed:
 		if fixedSHA == "" && (in.FixedPRID == nil || *in.FixedPRID <= 0) {
 			return nil, kernel.Invalid("fixed settlement requires fixed_commit_sha or fixed_pr_id")
 		}
+		storeFixedSHA = fixedSHA
+		fixedPRID = in.FixedPRID
 	case StateDuplicate:
 		if (in.DuplicateOfID == nil || *in.DuplicateOfID <= 0) && strings.TrimSpace(in.DuplicateOfRef) == "" {
 			return nil, kernel.Invalid("duplicate settlement requires duplicate_of_id or duplicate_of_ref")
 		}
 	}
-
-	decidedAgent := actor.CreditAgent()
-	decidedModel := strings.TrimSpace(in.DecidedModel)
-	if decidedModel == "" && decidedAgent != "" {
-		decidedModel = decidedAgent
-	}
-	decidedEffort := strings.TrimSpace(in.DecidedEffort)
 
 	var updated *Report
 	nowMS := st.k.NowMS()
@@ -1167,7 +1271,7 @@ func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int6
 			return fmt.Errorf("bug report %s is already settled as %s: %w", rep.Ref, rep.State, kernel.ErrConflict)
 		}
 
-		// Resolve duplicate target within the same project.
+		// Resolve and validate duplicate target within the same project.
 		var dupOfID *int64
 		if targetState == StateDuplicate {
 			var target *Report
@@ -1192,15 +1296,29 @@ func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int6
 					return err
 				}
 			}
+			// Enforce safety visibility so agents cannot probe existence of
+			// pending/hold reports via duplicate settlement.
+			if !canSeeUnscreened(actor) && !isSafetyVisible(target.SafetyVerdict) && !isFilingActor(actor, target) {
+				return kernel.NotFound("duplicate target bug report")
+			}
 			if target.ID == rep.ID {
 				return kernel.Invalid("bug report %s cannot be marked a duplicate of itself", rep.Ref)
+			}
+			// Forbid marking a duplicate of an invalid/withdrawn report (prevents
+			// bypassing the invalid-rejection evidence and strength seatbelt).
+			if target.State == StateInvalid || target.State == StateWithdrawn {
+				return kernel.Invalid("cannot mark %s as duplicate of %s bug report %s", rep.Ref, target.State, target.Ref)
+			}
+			// Walk duplicate_of_id chain to prevent cycles.
+			if err := st.checkDuplicateCycleTx(ctx, t, rep.ID, target.ID); err != nil {
+				return err
 			}
 			dupOfID = &target.ID
 		}
 
 		// Model-strength seatbelt on invalid rejection (WP-ADR172 §5): people
 		// and system actors can always reject; agents must be at least as strong
-		// as the strongest reporter or sighting model.
+		// as the strongest reporter or sighting model (including pruned sightings).
 		if targetState == StateInvalid && !actor.ActsAsPerson() && !isSystemActor(actor) {
 			rejecter := strength.Parse(decidedModel, decidedEffort)
 			if err := st.checkRejectionStrengthTx(ctx, t, rep, rejecter); err != nil {
@@ -1224,10 +1342,10 @@ func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int6
 			    updated_at = ?
 			WHERE id = ?`,
 			targetState,
-			kernel.NullInt(in.ResolutionIssueID),
+			kernel.NullInt(resIssueID),
 			kernel.NullInt(dupOfID),
-			fixedSHA,
-			kernel.NullInt(in.FixedPRID),
+			storeFixedSHA,
+			kernel.NullInt(fixedPRID),
 			nullUserID(actor.ID()),
 			decidedAgent,
 			decidedModel,
@@ -1250,6 +1368,7 @@ func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int6
 			Data: map[string]any{
 				"report_id": rep.ID,
 				"ref":       rep.Ref,
+				"code":      rep.Code,
 				"outcome":   targetState,
 			},
 		})
@@ -1277,13 +1396,45 @@ func (st *Store) Settle(ctx context.Context, actor *kernel.Actor, projectID int6
 	return updated, nil
 }
 
+func (st *Store) checkDuplicateCycleTx(ctx context.Context, t *kernel.Tx, sourceID, targetID int64) error {
+	cur := targetID
+	for range 32 {
+		if cur == sourceID {
+			return kernel.Invalid("duplicate target would create a cycle")
+		}
+		var next sql.NullInt64
+		err := t.QueryRowContext(ctx, `SELECT duplicate_of_id FROM bug_reports WHERE id = ?`, cur).Scan(&next)
+		if errors.Is(err, sql.ErrNoRows) || !next.Valid {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		cur = next.Int64
+	}
+	return kernel.Invalid("duplicate chain is too deep or cyclic")
+}
+
 func (st *Store) checkRejectionStrengthTx(ctx context.Context, t *kernel.Tx, rep *Report, rejecter strength.Model) error {
-	// Check against the original reporter.
+	// 1. Check against the persisted strongest model tracker (survives sighting pruning).
+	var strongModel, strongEffort string
+	if err := t.QueryRowContext(ctx,
+		`SELECT strongest_model, strongest_effort FROM bug_reports WHERE id = ?`,
+		rep.ID).Scan(&strongModel, &strongEffort); err != nil {
+		return err
+	}
+	if strongModel != "" || strongEffort != "" {
+		m := strength.Parse(strongModel, strongEffort)
+		if v, reason := strength.Compare(rejecter, m); v == strength.Weaker {
+			return kernel.Forbidden("cannot reject %s as invalid: %s", rep.Ref, reason)
+		}
+	}
+	// 2. Check against the original reporter (also covers human-filed unrecorded model).
 	origModel := strength.Parse(cmp.Or(rep.ReporterModel, rep.ReporterAgent), rep.ReporterEffort)
 	if v, reason := strength.Compare(rejecter, origModel); v == strength.Weaker {
 		return kernel.Forbidden("cannot reject %s as invalid: %s", rep.Ref, reason)
 	}
-	// Check against every corroborating sighting's model.
+	// 3. Defense-in-depth: check against every retained corroborating sighting.
 	rows, err := t.QueryContext(ctx,
 		`SELECT reporter_agent, reporter_model, reporter_effort FROM bug_report_sightings WHERE report_id = ?`,
 		rep.ID)
@@ -1305,7 +1456,7 @@ func (st *Store) checkRejectionStrengthTx(ctx context.Context, t *kernel.Tx, rep
 }
 
 // Withdraw transitions an active bug report to withdrawn.
-func (st *Store) Withdraw(ctx context.Context, actor *kernel.Actor, projectID int64, projectKey string, number int, note string, isOwnerOrAdmin bool) (*Report, error) {
+func (st *Store) Withdraw(ctx context.Context, actor *kernel.Actor, projectID int64, projectKey string, number int, note string, isDirectOwnerOrAdmin bool) (*Report, error) {
 	cleanNote, err := validateAndRedact("resolution_note", note, MaxResolutionNote, false)
 	if err != nil {
 		return nil, err
@@ -1318,7 +1469,7 @@ func (st *Store) Withdraw(ctx context.Context, actor *kernel.Actor, projectID in
 		if err != nil {
 			return err
 		}
-		allowed := isOwnerOrAdmin || isFilingActor(actor, rep)
+		allowed := isDirectOwnerOrAdmin || isFilingActor(actor, rep)
 		if !allowed {
 			if !canSeeUnscreened(actor) && !isSafetyVisible(rep.SafetyVerdict) {
 				return kernel.NotFound("bug report " + rep.Ref)
@@ -1348,6 +1499,7 @@ func (st *Store) Withdraw(ctx context.Context, actor *kernel.Actor, projectID in
 			Data: map[string]any{
 				"report_id": rep.ID,
 				"ref":       rep.Ref,
+				"code":      rep.Code,
 			},
 		})
 		t.Audit(kernel.AuditEntry{
@@ -1374,7 +1526,8 @@ func (st *Store) Withdraw(ctx context.Context, actor *kernel.Actor, projectID in
 }
 
 // ReleaseSafety marks a bug report's safety_verdict as released after checking
-// optional expectedHash.
+// optional expectedHash. Records an approval audit entry without emitting a
+// state-reopen event (state did not change).
 func (st *Store) ReleaseSafety(ctx context.Context, actor *kernel.Actor, projectID int64, projectKey string, number int, expectedHash string) (*Report, error) {
 	var updated *Report
 	nowMS := st.k.NowMS()
@@ -1395,17 +1548,6 @@ func (st *Store) ReleaseSafety(ctx context.Context, actor *kernel.Actor, project
 			SafetyReleased, nullUserID(actor.ID()), nowMS, nowMS, rep.ID); err != nil {
 			return err
 		}
-		t.Emit(&kernel.Event{
-			Kind:      kernel.EvBugReportReopened,
-			ProjectID: rep.ProjectID,
-			Field:     "safety_verdict",
-			Old:       rep.SafetyVerdict,
-			New:       SafetyReleased,
-			Data: map[string]any{
-				"report_id": rep.ID,
-				"ref":       rep.Ref,
-			},
-		})
 		t.Audit(kernel.AuditEntry{
 			Action:     "bug_report.safety_release",
 			Category:   kernel.AuditApproval,
@@ -1644,8 +1786,12 @@ func (st *Store) SetReportSafety(ctx context.Context, actor *kernel.Actor, repor
 	nowMS := st.k.NowMS()
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var projectID int64
-		var curHash string
-		err := t.QueryRowContext(ctx, `SELECT project_id, safety_hash FROM bug_reports WHERE id = ?`, reportID).Scan(&projectID, &curHash)
+		var number int
+		var projKey, curHash string
+		err := t.QueryRowContext(ctx,
+			`SELECT r.project_id, r.number, p.key, r.safety_hash
+			FROM bug_reports r JOIN projects p ON p.id = r.project_id
+			WHERE r.id = ?`, reportID).Scan(&projectID, &number, &projKey, &curHash)
 		if errors.Is(err, sql.ErrNoRows) {
 			return kernel.NotFound("bug report")
 		}
@@ -1659,15 +1805,16 @@ func (st *Store) SetReportSafety(ctx context.Context, actor *kernel.Actor, repor
 			v, encodeStringSlice(flags), nowMS, reportID); err != nil {
 			return err
 		}
+		ref := FormatRef(projKey, number)
 		t.Audit(kernel.AuditEntry{
 			Action:     "bug_report.safety_screen",
 			Category:   kernel.AuditControl,
 			ProjectID:  projectID,
 			TargetType: "bug_report",
 			TargetID:   reportID,
-			Target:     fmt.Sprintf("bug_report#%d", reportID),
+			Target:     ref,
 			Actor:      auditActorLabel(actor),
-			Detail:     formatAuditDetail("screened "+v, actor, "", "", strings.Join(flags, ",")),
+			Detail:     formatAuditDetail("screened "+ref+" "+v, actor, "", "", strings.Join(flags, ",")),
 		})
 		return nil
 	})
@@ -1681,9 +1828,15 @@ func (st *Store) SetSightingSafety(ctx context.Context, actor *kernel.Actor, sig
 		return err
 	}
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		var reportID int64
-		var curHash string
-		err := t.QueryRowContext(ctx, `SELECT report_id, safety_hash FROM bug_report_sightings WHERE id = ?`, sightingID).Scan(&reportID, &curHash)
+		var reportID, projectID int64
+		var number int
+		var projKey, curHash string
+		err := t.QueryRowContext(ctx,
+			`SELECT s.report_id, r.project_id, r.number, p.key, s.safety_hash
+			FROM bug_report_sightings s
+			JOIN bug_reports r ON r.id = s.report_id
+			JOIN projects p ON p.id = r.project_id
+			WHERE s.id = ?`, sightingID).Scan(&reportID, &projectID, &number, &projKey, &curHash)
 		if errors.Is(err, sql.ErrNoRows) {
 			return kernel.NotFound("bug report sighting")
 		}
@@ -1697,12 +1850,14 @@ func (st *Store) SetSightingSafety(ctx context.Context, actor *kernel.Actor, sig
 			v, encodeStringSlice(flags), sightingID); err != nil {
 			return err
 		}
+		ref := FormatRef(projKey, number)
 		t.Audit(kernel.AuditEntry{
 			Action:     "bug_report_sighting.safety_screen",
 			Category:   kernel.AuditControl,
+			ProjectID:  projectID,
 			TargetType: "bug_report_sighting",
 			TargetID:   sightingID,
-			Target:     fmt.Sprintf("bug_report#%d/sighting#%d", reportID, sightingID),
+			Target:     fmt.Sprintf("%s/sighting#%d", ref, sightingID),
 			Actor:      auditActorLabel(actor),
 			Detail:     formatAuditDetail("screened sighting "+v, actor, "", "", strings.Join(flags, ",")),
 		})
@@ -1718,18 +1873,30 @@ func (st *Store) MarkInvestigating(ctx context.Context, actor *kernel.Actor, pro
 	}
 	nowMS := st.k.NowMS()
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var projKey string
+		if err := t.QueryRowContext(ctx, `SELECT key FROM projects WHERE id = ?`, projectID).Scan(&projKey); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return kernel.NotFound("project")
+			}
+			return err
+		}
 		for _, rid := range reportIDs {
-			res, err := t.ExecContext(ctx, `UPDATE bug_reports
-				SET state = ?, investigation_issue_id = ?, investigating_since = ?, updated_at = ?
-				WHERE id = ? AND project_id = ? AND state = ?`,
-				StateInvestigating, issueID, nowMS, nowMS, rid, projectID, StateOpen)
+			var number int
+			var state string
+			err := t.QueryRowContext(ctx, `SELECT number, state FROM bug_reports WHERE id = ? AND project_id = ?`, rid, projectID).Scan(&number, &state)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && state != StateOpen) {
+				return fmt.Errorf("bug report %d is not open in project %d: %w", rid, projectID, kernel.ErrConflict)
+			}
 			if err != nil {
 				return err
 			}
-			n, _ := res.RowsAffected()
-			if n == 0 {
-				return fmt.Errorf("bug report %d is not open in project %d: %w", rid, projectID, kernel.ErrConflict)
+			if _, err := t.ExecContext(ctx, `UPDATE bug_reports
+				SET state = ?, investigation_issue_id = ?, investigating_since = ?, updated_at = ?
+				WHERE id = ?`,
+				StateInvestigating, issueID, nowMS, nowMS, rid); err != nil {
+				return err
 			}
+			ref := FormatRef(projKey, number)
 			t.Emit(&kernel.Event{
 				Kind:      kernel.EvBugReportInvestigating,
 				ProjectID: projectID,
@@ -1739,6 +1906,8 @@ func (st *Store) MarkInvestigating(ctx context.Context, actor *kernel.Actor, pro
 				New:       StateInvestigating,
 				Data: map[string]any{
 					"report_id": rid,
+					"ref":       ref,
+					"code":      FormatCode(number),
 					"issue_id":  issueID,
 				},
 			})
@@ -1748,9 +1917,9 @@ func (st *Store) MarkInvestigating(ctx context.Context, actor *kernel.Actor, pro
 				ProjectID:  projectID,
 				TargetType: "bug_report",
 				TargetID:   rid,
-				Target:     fmt.Sprintf("bug_report#%d", rid),
+				Target:     ref,
 				Actor:      auditActorLabel(actor),
-				Detail:     formatAuditDetail(fmt.Sprintf("bound to investigation issue %d", issueID), actor, "", "", ""),
+				Detail:     formatAuditDetail(fmt.Sprintf("bound %s to investigation issue %d", ref, issueID), actor, "", "", ""),
 			})
 		}
 		return nil
@@ -1767,16 +1936,22 @@ func (st *Store) ReleaseInvestigation(ctx context.Context, actor *kernel.Actor, 
 	nowMS := st.k.NowMS()
 	err := st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		rows, err := t.QueryContext(ctx,
-			`SELECT id, project_id FROM bug_reports WHERE investigation_issue_id = ? AND state = ?`,
+			`SELECT r.id, r.project_id, r.number, p.key
+			FROM bug_reports r JOIN projects p ON p.id = r.project_id
+			WHERE r.investigation_issue_id = ? AND r.state = ?`,
 			issueID, StateInvestigating)
 		if err != nil {
 			return err
 		}
-		type item struct{ id, projectID int64 }
+		type item struct {
+			id, projectID int64
+			number        int
+			projKey       string
+		}
 		var items []item
 		for rows.Next() {
 			var it item
-			if err := rows.Scan(&it.id, &it.projectID); err != nil {
+			if err := rows.Scan(&it.id, &it.projectID, &it.number, &it.projKey); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -1798,6 +1973,7 @@ func (st *Store) ReleaseInvestigation(ctx context.Context, actor *kernel.Actor, 
 				StateOpen, nowMS, it.id); err != nil {
 				return err
 			}
+			ref := FormatRef(it.projKey, it.number)
 			t.Emit(&kernel.Event{
 				Kind:      kernel.EvBugReportReopened,
 				ProjectID: it.projectID,
@@ -1807,6 +1983,8 @@ func (st *Store) ReleaseInvestigation(ctx context.Context, actor *kernel.Actor, 
 				New:       StateOpen,
 				Data: map[string]any{
 					"report_id": it.id,
+					"ref":       ref,
+					"code":      FormatCode(it.number),
 					"issue_id":  issueID,
 				},
 			})
@@ -1816,9 +1994,9 @@ func (st *Store) ReleaseInvestigation(ctx context.Context, actor *kernel.Actor, 
 				ProjectID:  it.projectID,
 				TargetType: "bug_report",
 				TargetID:   it.id,
-				Target:     fmt.Sprintf("bug_report#%d", it.id),
+				Target:     ref,
 				Actor:      auditActorLabel(actor),
-				Detail:     formatAuditDetail(fmt.Sprintf("released from investigation issue %d", issueID), actor, "", "", ""),
+				Detail:     formatAuditDetail(fmt.Sprintf("released %s from investigation issue %d", ref, issueID), actor, "", "", ""),
 			})
 			released++
 		}
@@ -1833,8 +2011,12 @@ func (st *Store) MarkStale(ctx context.Context, actor *kernel.Actor, reportID in
 	nowMS := st.k.NowMS()
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var projectID int64
-		var state string
-		err := t.QueryRowContext(ctx, `SELECT project_id, state FROM bug_reports WHERE id = ?`, reportID).Scan(&projectID, &state)
+		var number int
+		var projKey, state string
+		err := t.QueryRowContext(ctx,
+			`SELECT r.project_id, r.number, p.key, r.state
+			FROM bug_reports r JOIN projects p ON p.id = r.project_id
+			WHERE r.id = ?`, reportID).Scan(&projectID, &number, &projKey, &state)
 		if errors.Is(err, sql.ErrNoRows) {
 			return kernel.NotFound("bug report")
 		}
@@ -1850,6 +2032,7 @@ func (st *Store) MarkStale(ctx context.Context, actor *kernel.Actor, reportID in
 			StateStale, cleanReason, nowMS, nowMS, reportID); err != nil {
 			return err
 		}
+		ref := FormatRef(projKey, number)
 		t.Emit(&kernel.Event{
 			Kind:      kernel.EvBugReportStale,
 			ProjectID: projectID,
@@ -1858,6 +2041,8 @@ func (st *Store) MarkStale(ctx context.Context, actor *kernel.Actor, reportID in
 			New:       StateStale,
 			Data: map[string]any{
 				"report_id": reportID,
+				"ref":       ref,
+				"code":      FormatCode(number),
 				"reason":    cleanReason,
 			},
 		})
@@ -1867,9 +2052,9 @@ func (st *Store) MarkStale(ctx context.Context, actor *kernel.Actor, reportID in
 			ProjectID:  projectID,
 			TargetType: "bug_report",
 			TargetID:   reportID,
-			Target:     fmt.Sprintf("bug_report#%d", reportID),
+			Target:     ref,
 			Actor:      auditActorLabel(actor),
-			Detail:     formatAuditDetail("marked stale", actor, "", "", cleanReason),
+			Detail:     formatAuditDetail("marked "+ref+" stale", actor, "", "", cleanReason),
 		})
 		return nil
 	})
@@ -1890,11 +2075,17 @@ func (st *Store) CountOpenInvestigatingForIssue(ctx context.Context, issueID int
 
 // --- Internal query helpers ---
 
+// resolveVerifiedSessionID returns the verified agent_sessions.id for actor.
+// Non-person actors are strictly bound to actor.Session and may never override
+// it with a caller-supplied explicit SourceSessionID (preventing rate-limit,
+// cooldown, and filing-actor spoofing across sibling sessions). Only direct
+// persons and SystemActor (e.g. Request->Bug conversion) may supply explicit.
 func resolveVerifiedSessionID(ctx context.Context, q kernel.Queryer, actor *kernel.Actor, explicit *int64) (*int64, error) {
 	var cand int64
-	if explicit != nil && *explicit > 0 {
+	switch {
+	case (actor.ActsAsPerson() || isSystemActor(actor)) && explicit != nil && *explicit > 0:
 		cand = *explicit
-	} else if actor != nil && actor.Session > 0 {
+	case actor != nil && actor.Session > 0:
 		cand = actor.Session
 	}
 	if cand <= 0 {
@@ -1908,7 +2099,7 @@ func resolveVerifiedSessionID(ctx context.Context, q kernel.Queryer, actor *kern
 	if err != nil {
 		return nil, err
 	}
-	if actor != nil && actor.ID() > 0 && ownerID != actor.ID() {
+	if actor != nil && actor.ID() > 0 && !actor.ActsAsPerson() && ownerID != actor.ID() {
 		return nil, nil
 	}
 	return &cand, nil
