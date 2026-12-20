@@ -2,6 +2,7 @@ package core
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -2146,4 +2147,116 @@ func TestT3DelegatedTaskWakeupPreservesHumanPromptAndFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// What Waypoint pushes to a session through the runner starts a turn of its
+// own, as what a hook hands over at a Stop does: a delegated-task wakeup after
+// it brings back no prompt from before, also when the prompt hook of the post
+// comes late or never (WP-2536, audit 4990.3).
+func TestPushedPostForgetsThePromptADelegatedWakeupRestores(t *testing.T) {
+	const wakeup = `Delegated task node:delegated-task:command%3Amcp%3A101 (Haiku fanout) in child thread thread:delegated-task:command%3Amcp%3A101 [completed]. Use task_status with taskId "node:delegated-task:command%3Amcp%3A101" to read the result.`
+	type pushEnv struct {
+		*fuEnv
+		box    *Runner
+		inSess *Actor
+		key    string
+	}
+	start := func(t *testing.T) *pushEnv {
+		t.Helper()
+		f := newFUEnv(t)
+		in := *f.ag
+		in.Session = f.sid
+		return &pushEnv{fuEnv: f, box: f.runner(f.admin, "box", nil), inSess: &in, key: f.project(f.admin, "Pushed", "").Key}
+	}
+	prompt := func(f *pushEnv, title string) *HumanPrompt {
+		return f.issue(f.inSess, IssueInput{Project: f.key, Title: title}).HumanPrompt
+	}
+	// post pushes a queued message to the stopped session, and returns the
+	// runner's job once the runner has taken it.
+	post := func(t *testing.T, f *pushEnv) *RunnerClaim {
+		t.Helper()
+		if _, err := f.s.storeMessage(f.ctx, f.sid, "CI failed on your pull request.", "babysit:99", messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		if !f.s.postToSession(f.ctx, f.sid, false) {
+			t.Fatal("nothing was posted to the idle session")
+		}
+		w := f.poll(f.admin, f.box, RunnerPoll{})
+		if w.Job == nil || w.Job.Kind != JobMessage {
+			t.Fatalf("job: %+v", w.Job)
+		}
+		return w.Job
+	}
+	finish := func(t *testing.T, f *pushEnv, job *RunnerClaim) {
+		t.Helper()
+		if _, err := f.s.FinishRunnerJob(f.ctx, f.admin, job.ID, RunnerFinish{State: "done", Result: json.RawMessage(`{"delivered":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		f.work()
+	}
+	// The wakeup comes after postedEcho, so only what the post recorded can
+	// have dropped the prompt.
+	wake := func(f *pushEnv) {
+		f.setClock(f.clockNow().Add(postedEcho + time.Minute))
+		f.hook("UserPromptSubmit", func(h *HookEvent) { h.Prompt = wakeup })
+	}
+
+	t.Run("a batch posted to the stopped session", func(t *testing.T) {
+		f := start(t)
+		f.stop("Launched the delegated children.", nothingPending())
+		finish(t, f, post(t, f))
+		wake(f)
+		if hp := prompt(f, "After the posted batch"); hp != nil {
+			t.Fatalf("the wakeup brought back the prompt from before the post: %+v", hp)
+		}
+	})
+
+	t.Run("a follow-up's message posted mid-turn", func(t *testing.T) {
+		f := start(t)
+		f.queue(step("tell_agent", map[string]any{"message": "Open a PR."}))
+		if _, err := f.s.RunFollowUpNow(f.ctx, f.admin, f.sid); err != nil {
+			t.Fatal(err)
+		}
+		f.work()
+		w := f.poll(f.admin, f.box, RunnerPoll{})
+		if w.Job == nil || w.Job.Kind != JobMessage {
+			t.Fatalf("job: %+v", w.Job)
+		}
+		finish(t, f, w.Job)
+		// The person's turn is still open: what it writes is still theirs.
+		if hp := prompt(f, "Still in the person's turn"); hp == nil || hp.Text != "build the parser" {
+			t.Fatalf("the open turn lost its prompt to the post: %+v", hp)
+		}
+		if res := f.stop("Launched the delegated children.", nothingPending()); res.Text != "" {
+			t.Fatalf("the stop delivered %q", res.Text)
+		}
+		wake(f)
+		if hp := prompt(f, "After the posted message"); hp != nil {
+			t.Fatalf("the wakeup brought back the prompt from before the post: %+v", hp)
+		}
+	})
+
+	t.Run("a prompt typed after the post stays", func(t *testing.T) {
+		f := start(t)
+		f.stop("Launched the delegated children.", nothingPending())
+		job := post(t, f)
+		f.setClock(f.clockNow().Add(postedEcho + time.Minute))
+		f.hook("UserPromptSubmit", func(h *HookEvent) { h.Prompt = "ship the parser" })
+		finish(t, f, job)
+		f.stop("Launched more delegated children.", nothingPending())
+		wake(f)
+		if hp := prompt(f, "After the later prompt"); hp == nil || hp.Text != "ship the parser" {
+			t.Fatalf("the person's later prompt = %+v, want it restored", hp)
+		}
+	})
+
+	// Without a post in between, the same stop and wakeup restore the prompt.
+	t.Run("no post", func(t *testing.T) {
+		f := start(t)
+		f.stop("Launched the delegated children.", nothingPending())
+		wake(f)
+		if hp := prompt(f, "After the wakeup"); hp == nil || hp.Text != "build the parser" {
+			t.Fatalf("the wakeup restored %+v, want the person's prompt", hp)
+		}
+	})
 }

@@ -455,6 +455,22 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 	return nil
 }
 
+// forgetPromptBeforePost drops the prompt a session remembers for its
+// delegated-task wakeups once Waypoint has posted to it through the runner (a
+// queued message, a decided request). What was posted starts a turn that is
+// Waypoint's, as what a hook hands over at a Stop does (settleStop,
+// takeMessages), so a wakeup after it must not bring back the prompt from
+// before (WP-2536, audit 4990.3). The prompt hook of the post drops it too,
+// but only when it comes inside postedEcho, and a busy T3 thread reads the
+// post when its turn ends. The turn still open keeps its own prompt until it
+// stops, and a prompt recorded after posted is a person's later one: it stays.
+func forgetPromptBeforePost(ctx context.Context, t *tx, sessionID, posted int64) error {
+	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET delegation_human_prompt_id = NULL
+		WHERE id = ? AND delegation_human_prompt_id IS NOT NULL AND NOT EXISTS (
+			SELECT 1 FROM session_human_prompts hp WHERE hp.id = agent_sessions.delegation_human_prompt_id AND hp.created_at > ?)`, sessionID, posted)
+	return err
+}
+
 // activeHumanPrompt returns the verified session_human_prompts.id bound to the
 // authenticated calling session for an agent write, or an invalid NullInt64
 // (failing closed) whenever verified interactive human origin cannot be proven.
