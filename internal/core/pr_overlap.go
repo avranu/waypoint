@@ -356,41 +356,40 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 
 // mergeOverlapHold reports whether an active reconciliation job or a
 // needs_person overlap escalation currently holds pr from auto-merging.
+//
+// A PR can overlap several others at once, so every holding row is weighed,
+// not only the newest: a row whose other PR has closed or merged holds
+// nothing and must not hide a live one behind it (updated_at moves on every
+// detection pass, so a stale row is often the newest). A needs_person hold is
+// named ahead of a running reconciliation, as the one that won't clear itself.
 func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string, error) {
 	if pr == nil {
 		return "", nil
 	}
-	r, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps
-		WHERE (low_pr_id = ? OR high_pr_id = ?)
+	var status string
+	var otherNum int
+	err := s.db.R.QueryRowContext(ctx, `SELECT o.status, other.number FROM pr_overlaps o
+		JOIN pull_requests other ON other.id = CASE WHEN o.low_pr_id = ? THEN o.high_pr_id ELSE o.low_pr_id END
+		WHERE (o.low_pr_id = ? OR o.high_pr_id = ?)
+		  AND other.state IN ('open', 'draft')
 		  AND (
-		      (runner_job_id IS NOT NULL AND status IN (?, ?, ?))
-		      OR status = ?
+		      (o.runner_job_id IS NOT NULL AND o.status IN (?, ?, ?))
+		      OR o.status = ?
 		  )
-		ORDER BY updated_at DESC LIMIT 1`,
-		pr.ID, pr.ID,
+		ORDER BY o.status = ? DESC, o.updated_at DESC, o.id DESC LIMIT 1`,
+		pr.ID, pr.ID, pr.ID,
 		proverlap.StatusQueued, proverlap.StatusRunning, proverlap.StatusApplying,
-		proverlap.StatusNeedsPerson))
+		proverlap.StatusNeedsPerson, proverlap.StatusNeedsPerson).Scan(&status, &otherNum)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	otherID := r.HighPRID
-	if otherID == pr.ID {
-		otherID = r.LowPRID
+	if status == proverlap.StatusNeedsPerson {
+		return fmt.Sprintf("PR overlap with #%d needs a person's decision", otherNum), nil
 	}
-	otherRef := "another pull request"
-	if other, oerr := s.prByID(ctx, s.db.R, otherID); oerr == nil {
-		if other.State != "open" && other.State != "draft" {
-			return "", nil
-		}
-		otherRef = fmt.Sprintf("#%d", other.Number)
-	}
-	if r.Status == proverlap.StatusNeedsPerson {
-		return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef), nil
-	}
-	return fmt.Sprintf("waiting for PR overlap reconciliation with %s", otherRef), nil
+	return fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum), nil
 }
 
 // reconcileJobLiveSessionQ reports whether queued pr_reconcile jobID is a push

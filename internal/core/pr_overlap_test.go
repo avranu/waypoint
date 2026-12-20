@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1491,5 +1492,59 @@ func TestPROverlapStackApplyRetargetFailureStaysRetryable(t *testing.T) {
 	}
 	if status != PROverlapStatusApplying || stage != "apply" || !retryAt.Valid {
 		t.Fatalf("row = %s/%s retry=%v, want applying/apply with a retry time (the sweep's retry query must find it)", status, stage, retryAt)
+	}
+}
+
+// A pull request can overlap several others. Its merge is held by any overlap
+// that still needs a person against a pull request that is still open, however
+// many newer rows against closed ones sit in front of it (comment 10785: only
+// the newest row was read, and updated_at moves on every detection pass).
+func TestPROverlapMergeHoldWeighsEveryOverlap(t *testing.T) {
+	be := newBabysitEnv(t) // reconciliation off: the rows below are the only overlaps
+	for _, n := range []int{40, 41, 42} {
+		be.pullHook("opened", ForgePR{
+			Number: n, Title: fmt.Sprintf("PR %d", n), Author: "claude",
+			Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: fmt.Sprintf("feat-%d", n), HeadRepo: "me/app", HeadSHA: fmt.Sprintf("%daaa", n), State: "open",
+		})
+		be.s.Wait()
+	}
+	pr40, pr41, pr42 := be.pr(40), be.pr(41), be.pr(42)
+	overlap := func(a, b *PullRequest, status string, updatedAt int64) {
+		t.Helper()
+		lo, hi := min(a.ID, b.ID), max(a.ID, b.ID)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_overlaps(forge_id, repo, base_ref, low_pr_id, high_pr_id, status, created_at, updated_at)
+			VALUES (?, 'me/app', 'main', ?, ?, ?, ?, ?)`, be.f.ID, lo, hi, status, updatedAt, updatedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold := func(pr *PullRequest) string {
+		t.Helper()
+		why, err := be.s.mergeOverlapHold(be.ctx, pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return why
+	}
+	now := be.s.nowMS()
+	// The newest row is against #41, which then closes; the older one against
+	// #42 is still live.
+	overlap(pr40, pr41, proverlap.StatusNeedsPerson, now)
+	overlap(pr40, pr42, proverlap.StatusNeedsPerson, now-60_000)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'closed' WHERE id = ?`, pr41.ID); err != nil {
+		t.Fatal(err)
+	}
+	if why := hold(pr40); !strings.Contains(why, "#42") || !strings.Contains(why, "needs a person's decision") {
+		t.Errorf("#40 is held by its overlap with open #42 behind the newer row against closed #41, got %q", why)
+	}
+	if why := hold(pr42); !strings.Contains(why, "#40") {
+		t.Errorf("#42 is held by the same overlap, got %q", why)
+	}
+	// An overlap whose other pull request is gone holds nothing by itself.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'merged' WHERE id = ?`, pr42.ID); err != nil {
+		t.Fatal(err)
+	}
+	if why := hold(pr40); why != "" {
+		t.Errorf("both of #40's overlaps are against ended pull requests, yet it is held: %q", why)
 	}
 }
