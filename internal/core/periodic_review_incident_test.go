@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -61,7 +62,7 @@ func TestPeriodicReviewArmedDraftStallAndFrozenLineDetection(t *testing.T) {
 	t.Run("armed_draft_prs_detected_in_stalled_merges_and_merge_lines", func(t *testing.T) {
 		pr1 := seedArmedDraftPR(t, ae, forgeID, repo, 822, threeHoursAgo, "draft")
 		pr2 := seedArmedDraftPR(t, ae, forgeID, repo, 823, threeHoursAgo+60_000, "draft")
-		seedActiveBabysit(t, ae, pr1, ae.admin.ID(), BabysitWatching, "Jess's Claude Code usage limit stopped a round", threeHoursAgo,
+		seedActiveBabysit(t, ae, pr1, ae.admin.ID(), BabysitWatching, "Robin's Claude Code usage limit stopped a round", threeHoursAgo,
 			`{"claude":{"until":`+jsonInt64(now.Add(12*time.Hour).UnixMilli())+`,"at":`+jsonInt64(threeHoursAgo)+`}}`)
 		seedActiveBabysit(t, ae, pr2, ae.admin.ID(), BabysitWatching, "waiting in merge line", threeHoursAgo+60_000, "{}")
 
@@ -722,7 +723,7 @@ func TestPeriodicReviewQuotaAndAuditHeadEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedActiveBabysit(t, ae, prDual, ae.admin.ID(), BabysitWatching,
-		"Jess's Claude Code and Antigravity quotas are full; the next round goes after 2h", fortyMinAgo, "{}")
+		"Robin's Claude Code and Antigravity quotas are full; the next round goes after 2h", fortyMinAgo, "{}")
 
 	// 2. BabysitWorking queued round "held for Claude quota" -> detected as QuotaPaused + usage_limit_wait.
 	prHeldWorking := seedArmedDraftPR(t, ae, forgeID, "me/app", 902, fortyMinAgo, "draft")
@@ -796,4 +797,25 @@ func TestPeriodicReviewQuotaAndAuditHeadEdgeCases(t *testing.T) {
 func jsonInt64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// A focused incident run is never a delta baseline, including for the
+// project-wide baseline (no cadence) that `wp report health` uses (WP-2568).
+func TestLatestPeriodicSnapshotSkipsIncidentRunsWithoutCadence(t *testing.T) {
+	ae := newAgentEnv(t)
+	insert := func(kind string, startedAt int64, key string) {
+		t.Helper()
+		snap := fmt.Sprintf(`{"project_key":%q,"captured_at":%q}`, ae.p.Key, time.UnixMilli(startedAt).UTC().Format(time.RFC3339))
+		if _, err := ae.s.db.W.Exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, snapshot_json, started_at)
+			VALUES (?, 'daily', ?, ?, 'done', 0, ?, ?)`, ae.p.ID, key, kind, snap, startedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := func(day int) int64 { return time.Date(2026, 10, day, 7, 0, 0, 0, time.UTC).UnixMilli() }
+	insert("scheduled", at(1), "2026-10-01")
+	insert(periodicreview.TriggerIncident, at(2), "incident-1")
+	snap := ae.s.latestPeriodicSnapshot(ae.ctx, ae.p.ID, "", false)
+	if snap == nil || snap.CapturedAt.UnixMilli() != at(1) {
+		t.Fatalf("project-wide baseline = %+v, want the scheduled run, not the incident run", snap)
+	}
 }

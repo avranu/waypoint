@@ -188,7 +188,7 @@ func EvaluateIncident(s *Snapshot) *IncidentAssessment {
 			Summary: fmt.Sprintf("ci-urgent PR %s#%d stalled (%s for %s)",
 				u.Repo, u.Number, cmpStr(u.Reason, "stalled"), formatStallDuration(u.WaitSec)),
 			Detail: fmt.Sprintf("#%d %s (babysit=%s, ci=%s, gate_open=%d): %s",
-				u.Number, u.Title, cmpStr(u.BabysitState, "none"), cmpStr(u.CIState, "none"), u.GateOpen, cmpStr(u.Detail, "stalled outside merge line")),
+				u.Number, sanitizeUntrustedLine(u.Title), cmpStr(u.BabysitState, "none"), cmpStr(u.CIState, "none"), u.GateOpen, cmpStr(u.Detail, "stalled outside merge line")),
 			Next: fmt.Sprintf("wp pr show %d -p %s && wp pr babysit %d -p %s --status", u.Number, u.Repo, u.Number, u.Repo),
 		})
 	}

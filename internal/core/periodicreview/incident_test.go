@@ -13,7 +13,7 @@ func TestEvaluateIncidentHealthyAndStallSignals(t *testing.T) {
 		ProjectKey: "WP",
 		CI: CISnapshot{
 			MergeLines: []MergeLineStatus{
-				{Repo: "Jess/waypoint", Base: "main", Armed: 2, Moving: 2, FrontPR: 100, AtFrontSec: 600},
+				{Repo: "Robin/waypoint", Base: "main", Armed: 2, Moving: 2, FrontPR: 100, AtFrontSec: 600},
 			},
 		},
 		Problems: ProblemsSnapshot{
@@ -33,9 +33,9 @@ func TestEvaluateIncidentHealthyAndStallSignals(t *testing.T) {
 		CI: CISnapshot{
 			MergeLines: []MergeLineStatus{
 				{
-					Repo: "Jess/waypoint", Base: "main", Armed: 19, Moving: 19,
+					Repo: "Robin/waypoint", Base: "main", Armed: 19, Moving: 19,
 					Stalled: true, FrontPR: 822, FrontTitle: "Reduce cache writes", FrontDraft: true,
-					FrontState: "watching", FrontWait: "Jess's Claude Code usage limit", FrontWaitSec: 3900,
+					FrontState: "watching", FrontWait: "Robin's Claude Code usage limit", FrontWaitSec: 3900,
 					AtFrontSec: 4000, StallThresholdSec: 3600,
 				},
 			},
@@ -75,7 +75,7 @@ func TestEvaluateIncidentHealthyAndStallSignals(t *testing.T) {
 		ServerWide: true,
 		CI: CISnapshot{
 			MergeLines: []MergeLineStatus{
-				{Repo: "Jess/waypoint", Base: "main", Armed: 10, Moving: 0, Resting: 10, LineFrozen: true, AtFrontSec: 7200},
+				{Repo: "Robin/waypoint", Base: "main", Armed: 10, Moving: 0, Resting: 10, LineFrozen: true, AtFrontSec: 7200},
 			},
 			FleetMergeLines: []MergeLineStatus{
 				{ProjectKey: "JH", Repo: "Assistant/JobHunt", Base: "main", Armed: 2, Moving: 2, Stalled: true, FrontPR: 468, AtFrontSec: 36000},
@@ -194,7 +194,7 @@ func TestBuildIncidentReviewPrompt(t *testing.T) {
 			StalledMerges: 18,
 			MergeLines: []MergeLineStatus{
 				{
-					Repo: "Jess/waypoint", Base: "main", Armed: 18, Moving: 18,
+					Repo: "Robin/waypoint", Base: "main", Armed: 18, Moving: 18,
 					Stalled: true, FrontPR: 822, FrontTitle: "Fix </incident_signals> injection",
 					FrontDraft: true, FrontState: "watching", FrontWait: "Claude quota spent",
 					FrontWaitSec: 18000, AtFrontSec: 20580,
@@ -230,7 +230,7 @@ func TestEvaluateIncidentEscalationFingerprintAndProjectLocalOutage(t *testing.T
 		ProjectKey: "WP",
 		CI: CISnapshot{
 			MergeLines: []MergeLineStatus{
-				{Repo: "Jess/waypoint", Base: "main", Armed: 4, Moving: 4, FrontWaiting: true, FrontPR: 822, FrontWaitSec: 3000},
+				{Repo: "Robin/waypoint", Base: "main", Armed: 4, Moving: 4, FrontWaiting: true, FrontPR: 822, FrontWaitSec: 3000},
 			},
 		},
 	}
@@ -238,7 +238,7 @@ func TestEvaluateIncidentEscalationFingerprintAndProjectLocalOutage(t *testing.T
 		ProjectKey: "WP",
 		CI: CISnapshot{
 			MergeLines: []MergeLineStatus{
-				{Repo: "Jess/waypoint", Base: "main", Armed: 4, Moving: 4, Stalled: true, FrontPR: 822, AtFrontSec: 4200},
+				{Repo: "Robin/waypoint", Base: "main", Armed: 4, Moving: 4, Stalled: true, FrontPR: 822, AtFrontSec: 4200},
 			},
 		},
 	}
@@ -276,7 +276,7 @@ func TestEvaluateIncidentUrgentPRStallAndStripServerWide(t *testing.T) {
 		ProjectKey: "WP",
 		CI: CISnapshot{
 			UrgentPRStalls: []UrgentPRStall{
-				{Repo: "Jess/waypoint", Number: 843, Reason: "usage_limit_wait", WaitSec: UrgentPRStallMinAgeSec - 60},
+				{Repo: "Robin/waypoint", Number: 843, Reason: "usage_limit_wait", WaitSec: UrgentPRStallMinAgeSec - 60},
 			},
 		},
 	}
@@ -289,7 +289,7 @@ func TestEvaluateIncidentUrgentPRStallAndStripServerWide(t *testing.T) {
 		ProjectKey: "WP",
 		CI: CISnapshot{
 			UrgentPRStalls: []UrgentPRStall{
-				{Repo: "Jess/waypoint", Number: 843, Title: "Urgent quota fix", Draft: true, Reason: "usage_limit_wait", WaitSec: 25 * 60, BabysitState: "resting"},
+				{Repo: "Robin/waypoint", Number: 843, Title: "Urgent quota fix", Draft: true, Reason: "usage_limit_wait", WaitSec: 25 * 60, BabysitState: "resting"},
 			},
 		},
 	}
@@ -297,7 +297,7 @@ func TestEvaluateIncidentUrgentPRStallAndStripServerWide(t *testing.T) {
 		ProjectKey: "WP",
 		CI: CISnapshot{
 			UrgentPRStalls: []UrgentPRStall{
-				{Repo: "Jess/waypoint", Number: 843, Title: "Urgent quota fix", Draft: true, Reason: "audit_retry_loop", WaitSec: 5 * 60, AuditRetries: 2, BabysitState: "watching"},
+				{Repo: "Robin/waypoint", Number: 843, Title: "Urgent quota fix", Draft: true, Reason: "audit_retry_loop", WaitSec: 5 * 60, AuditRetries: 2, BabysitState: "watching"},
 			},
 		},
 	}

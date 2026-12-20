@@ -1943,11 +1943,11 @@ func (s *Service) latestPeriodicSnapshot(ctx context.Context, projectID int64, c
 	// up. With none yet (wake_only_on_change and every run so far quiet), it is
 	// the first quiet run: "since we started watching", or no run would ever
 	// have a baseline to wake on.
-	cadenceCond, args := "", []any{projectID}
+	// Focused incident runs never become a baseline, with or without a cadence,
+	// so an out-of-band stall run never erases non-incident deltas (WP-2568).
+	cadenceCond, args := " AND trigger_kind != ?", []any{projectID, periodicreview.TriggerIncident}
 	if cadence != "" {
-		// Exclude focused incident runs from scheduled cadence baselines so an
-		// out-of-band stall run never erases non-incident daily deltas (WP-2568).
-		cadenceCond, args = " AND cadence = ? AND trigger_kind != ?", append(args, cadence, periodicreview.TriggerIncident)
+		cadenceCond, args = " AND cadence = ?"+cadenceCond, []any{projectID, cadence, periodicreview.TriggerIncident}
 	}
 	done := periodicreview.StatusDone
 	args = append(args, done, periodicreview.StatusQuiet, done, done)
