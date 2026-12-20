@@ -1190,3 +1190,290 @@ func TestOpenPRPreCreateHeadMovedDeclinesOtherBasePROpenOnForge(t *testing.T) {
 	}
 	roundRestartedAlone(t, a, roundID)
 }
+
+type whoAmIHeadRaceForge struct {
+	*headRaceForge
+	login string
+}
+
+func (f *whoAmIHeadRaceForge) TokenLogin(context.Context, *Forge) (string, error) {
+	return f.login, nil
+}
+
+// TestMovedHeadAndHoldOnlyDoNotAdoptForeignForgePR proves audit 5256.1: when
+// the branch moves (pre-CreatePR or holdOnly), an unrecorded open PR on the
+// forge belonging to another task or opened by another user must NOT be
+// recorded, adopted (agent stamped), disarmed, or counted as opened to
+// suppress the successor pre-PR review round. And an owned unrecorded PR is
+// declined without stamping agent / emitting pr.adopt.
+func TestMovedHeadAndHoldOnlyDoNotAdoptForeignForgePR(t *testing.T) {
+	const (
+		shaReviewed = "1414141414141414141414141414141414141414"
+		shaMoved    = "2525252525252525252525252525252525252525"
+	)
+
+	assertSuccessorScheduled := func(t *testing.T, a *apEnv, roundID int64) {
+		t.Helper()
+		var state, reason string
+		if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundInterrupted || reason != roundRestarted {
+			t.Fatalf("round = (%s, %q), want (interrupted, %q)", state, reason, roundRestarted)
+		}
+		var newer int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND id > ?`, roundID).Scan(&newer); err != nil {
+			t.Fatal(err)
+		}
+		if newer != 1 {
+			t.Fatalf("successor pre-PR rounds = %d, want 1 (foreign PR must not suppress successor round)", newer)
+		}
+	}
+
+	assertPRNotRecorded := func(t *testing.T, a *apEnv, number int) {
+		t.Helper()
+		var cnt int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE number = ?`, number).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("foreign forge PR #%d was recorded (%d rows); want 0 (must not adopt/disarm another owner's PR)", number, cnt)
+		}
+	}
+
+	t.Run("pre-CreatePR moved head skips other task's unrecorded forge PR", func(t *testing.T) {
+		const branch = "wp-5256-1-precreate-other-task"
+		a, _, g := firstEnv(t)
+		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+		g.tips = map[string]string{branch: shaReviewed}
+		g.heads[branch] = shaReviewed
+		a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
+			if b == branch && call >= 2 {
+				return shaMoved, nil
+			}
+			return shaReviewed, nil
+		}}
+		_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Task A pre-CreatePR move")
+		otherTask := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Task B owns #61", Agent: "claude"})
+		foreignURL := "https://git.example.com/acme/app/pulls/61"
+		if _, err := a.s.AddLink(a.ctx, a.admin, otherTask.Key, foreignURL, ""); err != nil {
+			t.Fatalf("link #61 to other task: %v", err)
+		}
+		f := firstForge(t, a)
+		g.setPR(f, "acme/app", ForgePR{
+			Number: 61, Title: "Task B PR", URL: foreignURL, State: "open",
+			Author: "wp-bot", BaseRef: "release", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+		}, sampleDiff)
+
+		if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+			t.Fatalf("shipReviewed: %v", err)
+		}
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("CreatePR called %d times, want 0", len(created))
+		}
+		assertPRNotRecorded(t, a, 61)
+		assertSuccessorScheduled(t, a, roundID)
+	})
+
+	t.Run("holdOnly skips other task's unrecorded forge PR", func(t *testing.T) {
+		const branch = "wp-5256-1-holdonly-other-task"
+		a, _, g := firstEnv(t)
+		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+		g.tips = map[string]string{branch: shaReviewed}
+		g.heads[branch] = shaReviewed
+		_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Task A holdOnly move")
+		seedHoldOnlyState(t, a, roundID, shaMoved)
+
+		otherTask := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Task B owns #62", Agent: "claude"})
+		foreignURL := "https://git.example.com/acme/app/pulls/62"
+		if _, err := a.s.AddLink(a.ctx, a.admin, otherTask.Key, foreignURL, ""); err != nil {
+			t.Fatalf("link #62 to other task: %v", err)
+		}
+		f := firstForge(t, a)
+		var listCalls int
+		a.s.Forges = &holdOnlyForgeRace{
+			shipForge: g,
+			tip:       shaMoved,
+			onListPRs: func() {
+				listCalls++
+				if listCalls == 1 {
+					g.setPR(f, "acme/app", ForgePR{
+						Number: 62, Title: "Task B holdOnly PR", URL: foreignURL, State: "open",
+						Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+					}, sampleDiff)
+				}
+			},
+		}
+
+		if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+			t.Fatalf("shipReviewed: %v", err)
+		}
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("CreatePR called %d times, want 0", len(created))
+		}
+		assertPRNotRecorded(t, a, 62)
+		assertSuccessorScheduled(t, a, roundID)
+	})
+
+	t.Run("pre-CreatePR moved head skips unrecorded forge PR opened by another user", func(t *testing.T) {
+		const branch = "wp-5256-1-other-author"
+		a, _, g := firstEnv(t)
+		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+		g.tips = map[string]string{branch: shaReviewed}
+		g.heads[branch] = shaReviewed
+		a.s.Forges = &whoAmIHeadRaceForge{
+			headRaceForge: &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
+				if b == branch && call >= 2 {
+					return shaMoved, nil
+				}
+				return shaReviewed, nil
+			}},
+			login: "wp-bot",
+		}
+		_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Task A other-author move")
+		f := firstForge(t, a)
+		g.setPR(f, "acme/app", ForgePR{
+			Number: 63, Title: "Alice manual PR", URL: "https://git.example.com/acme/app/pulls/63", State: "open",
+			Author: "alice", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+		}, sampleDiff)
+
+		if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+			t.Fatalf("shipReviewed: %v", err)
+		}
+		assertPRNotRecorded(t, a, 63)
+		assertSuccessorScheduled(t, a, roundID)
+	})
+
+	t.Run("owned unrecorded forge PR is declined without adopting agent", func(t *testing.T) {
+		const branch = "wp-5256-1-no-adopt-agent"
+		a, _, g := firstEnv(t)
+		a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+		g.tips = map[string]string{branch: shaReviewed}
+		g.heads[branch] = shaReviewed
+		a.s.Forges = &headRaceForge{shipForge: g, onBranchHead: func(call int, b string) (string, error) {
+			if b == branch && call >= 2 {
+				return shaMoved, nil
+			}
+			return shaReviewed, nil
+		}}
+		_, roundID := heldReviewedRound(t, a, branch, shaReviewed, "Owned unrecorded without adoption")
+		f := firstForge(t, a)
+		// Seed a prior PR by wp-bot with agent='claude' so recordOpened would
+		// have stamped agent='claude' and written a pr.adopt audit entry.
+		prior := ForgePR{
+			Number: 40, Title: "Prior agent PR", URL: "https://git.example.com/acme/app/pulls/40", State: "closed",
+			Author: "wp-bot", BaseRef: "main", HeadRef: "other-branch", HeadSHA: shaReviewed, HeadRepo: "acme/app",
+		}
+		priorPR, err := a.s.recordPR(a.ctx, f, "acme/app", &prior, false)
+		if err != nil {
+			t.Fatalf("seed prior PR: %v", err)
+		}
+		a.exec2(`UPDATE pull_requests SET agent = 'claude', forge_author = 'wp-bot' WHERE id = ?`, priorPR.ID)
+
+		g.setPR(f, "acme/app", ForgePR{
+			Number: 64, Title: "Owned unrecorded PR", URL: "https://git.example.com/acme/app/pulls/64", State: "open",
+			Author: "wp-bot", BaseRef: "main", HeadRef: branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+		}, sampleDiff)
+
+		if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+			t.Fatalf("shipReviewed: %v", err)
+		}
+		prID, armed, declined := prArmState(t, a, branch)
+		if armed || declined != 1 {
+			t.Fatalf("PR #%d armed=%v arm_declined=%d, want unarmed with arm_declined=1", prID, armed, declined)
+		}
+		var agent string
+		if err := a.s.db.R.QueryRow(`SELECT agent FROM pull_requests WHERE id = ?`, prID).Scan(&agent); err != nil {
+			t.Fatal(err)
+		}
+		if agent != "" {
+			t.Fatalf("moved-head decline stamped agent=%q on unrecorded PR #%d; want empty (no adoption)", agent, prID)
+		}
+		var adopts int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'pr.adopt' AND target_id = ?`, prID).Scan(&adopts); err != nil {
+			t.Fatal(err)
+		}
+		if adopts != 0 {
+			t.Fatalf("moved-head decline wrote %d pr.adopt audit entries for PR #%d, want 0", adopts, prID)
+		}
+		roundRestartedAlone(t, a, roundID)
+	})
+}
+
+// TestShipMovedHeadWithRecordedPRAlsoDeclinesUnrecordedOtherBaseForgePR proves
+// audit 5256.2: when a branch has BOTH a recorded open PR (into main) AND an
+// unrecorded forge-only open PR (into release) — or a second recorded open PR —
+// moving the branch before shipAuthorize disarms/declines ALL of them, not only
+// the first recorded PR.
+func TestShipMovedHeadWithRecordedPRAlsoDeclinesUnrecordedOtherBaseForgePR(t *testing.T) {
+	const (
+		shaReviewed = "3636363636363636363636363636363636363636"
+		shaMoved    = "4747474747474747474747474747474747474747"
+	)
+	for _, tc := range []struct {
+		name     string
+		branch   string
+		holdOnly bool
+	}{
+		{name: "normal moved", branch: "wp-5256-2-normal", holdOnly: false},
+		{name: "holdOnly moved", branch: "wp-5256-2-holdonly", holdOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+			g.tips = map[string]string{tc.branch: shaReviewed}
+			g.heads[tc.branch] = shaReviewed
+			task, roundID := heldReviewedRound(t, a, tc.branch, shaReviewed, "Recorded main + forge release "+tc.name)
+
+			// PR #57: recorded open into main, linked to task, armed.
+			prMainID := recordedOpenPR(t, a, g, task, tc.branch, shaReviewed, false)
+
+			// PR #65: unrecorded forge-only open PR from the SAME branch into release.
+			f := firstForge(t, a)
+			g.setPR(f, "acme/app", ForgePR{
+				Number: 65, Title: "Release backport PR", URL: "https://git.example.com/acme/app/pulls/65", State: "open",
+				Author: "wp-bot", BaseRef: "release", HeadRef: tc.branch, HeadSHA: shaMoved, HeadRepo: "acme/app",
+			}, sampleDiff)
+
+			g.sm.Lock()
+			g.tips[tc.branch] = shaMoved
+			g.sm.Unlock()
+			if tc.holdOnly {
+				seedHoldOnlyState(t, a, roundID, shaMoved)
+			}
+
+			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+				t.Fatalf("shipReviewed: %v", err)
+			}
+
+			// Verify PR #57 (main) was disarmed.
+			var mainArmed sql.NullInt64
+			var mainDeclined int
+			if err := a.s.db.R.QueryRow(`SELECT armed_at, arm_declined FROM pull_requests WHERE id = ?`, prMainID).Scan(&mainArmed, &mainDeclined); err != nil {
+				t.Fatal(err)
+			}
+			if mainArmed.Valid || mainDeclined != 1 {
+				t.Fatalf("main PR #%d armed=%v arm_declined=%d, want disarmed with arm_declined=1", prMainID, mainArmed.Valid, mainDeclined)
+			}
+
+			// Verify PR #65 (release) was ALSO recorded with arm_declined=1 and cannot auto-arm.
+			var relID int64
+			var relArmed sql.NullInt64
+			var relDeclined int
+			var relAgent string
+			if err := a.s.db.R.QueryRow(`SELECT id, armed_at, arm_declined, agent FROM pull_requests WHERE number = 65`).Scan(&relID, &relArmed, &relDeclined, &relAgent); err != nil {
+				t.Fatalf("release forge PR #65 not recorded/declined: %v", err)
+			}
+			if relArmed.Valid || relDeclined != 1 {
+				t.Fatalf("release PR #65 armed=%v arm_declined=%d, want unarmed with arm_declined=1", relArmed.Valid, relDeclined)
+			}
+			if relAgent != "" {
+				t.Fatalf("release PR #65 stamped agent=%q, want empty", relAgent)
+			}
+			if a.s.autoArm(a.ctx, relID) {
+				t.Fatalf("autoArm armed release PR #65 at unreviewed commit")
+			}
+			roundRestartedAlone(t, a, roundID)
+		})
+	}
+}

@@ -405,27 +405,22 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 			return true, err
 		}
 		if moved {
-			// Any pull request already open from the branch (recorded here, or
-			// only on the forge so far) is at that unreviewed commit too: an
-			// arm placed before the push must come off before either holdOnly
-			// or startOverAfterMove runs (review c10616, audit 5239.1).
+			// Any pull request already open from the branch that belongs to
+			// this ship (recorded here, or only on the forge so far, into any
+			// base) is at that unreviewed commit too: disarm/decline every one
+			// before either holdOnly or startOverAfterMove runs (reviews
+			// c10616, audits 5239.1, 5256.1, 5256.2).
 			sh.pin = s.reviewedHead(ctx, r, bp)
-			opened := ""
-			if id != 0 {
-				if err := s.disarmMovedHead(ctx, sh, id, true); err != nil {
-					return true, err
-				}
-				opened = fmt.Sprintf("%s#%d", openRepo, openNum)
-			} else {
-				if opened, err = s.declineUnrecordedOpenPRsOnForge(ctx, actor, r, bp); err != nil {
-					return true, err
-				}
+			opened, err := s.disarmMovedBranchPRs(ctx, sh)
+			if err != nil {
+				return true, err
 			}
-			// When the mark check failed on the commit the session shipped,
-			// route through reviewAgain in holdOnly mode so findings that need
-			// Round N+1 advance cleanly with lineage instead of restarting,
-			// while still refusing to create any PR on the unchecked commit.
-			if tip != "" && bp.ShippedHeadSHA != "" && sameSHA(tip, bp.ShippedHeadSHA) && s.checkDidntRun(ctx, r.id) != "" {
+			// When the mark check failed on the commit the session shipped and
+			// no owned PR is open yet, route through reviewAgain in holdOnly
+			// mode so findings that need Round N+1 advance cleanly with lineage
+			// instead of restarting, while still refusing to create any PR on
+			// the unchecked commit.
+			if opened == "" && tip != "" && bp.ShippedHeadSHA != "" && sameSHA(tip, bp.ShippedHeadSHA) && s.checkDidntRun(ctx, r.id) != "" {
 				sh.holdOnly, sh.holdHead = true, tip
 				return false, nil
 			}
@@ -758,25 +753,19 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, err
 	}
 	if res.HeadMoved != "" {
-		// Nothing was opened; one the forge already had open from the branch
-		// came back recorded, and is left unarmed as one opened in the race
-		// is (reviews c10615, c10616).
-		opened := ""
-		if res.Pull != nil {
-			if err := s.disarmMovedHead(ctx, sh, res.Pull.ID, res.Existing); err != nil {
-				return true, err
-			}
-			opened = fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number)
+		// Nothing was opened; disarm/decline every owned open pull request on
+		// the branch (recorded or forge-only) before restarting (reviews
+		// c10615, c10616, audits 5256.1, 5256.2).
+		opened, err := s.disarmMovedBranchPRs(ctx, sh)
+		if err != nil {
+			return true, err
 		}
 		return true, s.startOverAfterMove(ctx, r, in, bp, opened, res.HeadMoved)
 	}
 	if sh.holdOnly {
-		opened := ""
-		if res.Pull != nil {
-			if err := s.disarmMovedHead(ctx, sh, res.Pull.ID, res.Existing); err != nil {
-				return true, err
-			}
-			opened = fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number)
+		opened, err := s.disarmMovedBranchPRs(ctx, sh)
+		if err != nil {
+			return true, err
 		}
 		if res.Held == "" {
 			if res.Stopped != "" {
@@ -792,6 +781,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	// whether or not the ship goes on, and never reaches shipArm.
 	if reviewed && res.Pull != nil && res.Held == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || res.HeadUnverified || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
 		if err := s.disarmMovedHead(ctx, sh, res.Pull.ID, res.Existing); err != nil {
+			return true, err
+		}
+		if _, err := s.disarmMovedBranchPRs(ctx, sh); err != nil {
 			return true, err
 		}
 		if res.Stopped == "" {
@@ -835,55 +827,243 @@ func (s *Service) disarmMovedHead(ctx context.Context, sh *shipRun, prID int64, 
 	return nil
 }
 
-// declineUnrecordedOpenPRsOnForge checks the forge for open or draft same-repo
-// pull requests from bp.Branch that aren't recorded open here yet, and records
-// each one belonging to this task/ship with Merge automatically declined so a
-// later forge sync or auto-arm cannot arm an unreviewed commit (review c10616,
-// audit 5239.1). Returns "repo#num" for the first recorded PR, or "" if none.
-func (s *Service) declineUnrecordedOpenPRsOnForge(ctx context.Context, actor *Actor, r *roundRow, bp *beforePR) (string, error) {
-	p, err := s.projectByRef(ctx, s.db.R, bp.Project)
-	if err != nil {
-		return "", err
+// disarmMovedBranchPRs is the single moved-head protection path for a reviewed
+// ship whose branch moved onto an unreviewed commit (reviews c10615, c10616,
+// audits 5239.1, 5256.1, 5256.2). It protects every open or draft same-repo
+// pull request on (bp.Repo, bp.Branch) that belongs to this ship — across BOTH
+// pull requests already recorded in Waypoint's DB and any unrecorded ones open
+// on the forge (regardless of base branch).
+//
+// Pull requests belonging to another task, explicitly unlinked from this task,
+// or opened by another agent/user are never recorded, adopted, disarmed, or
+// counted as opened. Owned unrecorded forge pull requests are recorded via
+// recordPR + disarmMovedHead + afterPRRecorded (never recordOpened, so no
+// agent is stamped or pr.adopt audited).
+//
+// Returns "repo#number" for the first owned open pull request found, or "" if
+// none.
+func (s *Service) disarmMovedBranchPRs(ctx context.Context, sh *shipRun) (string, error) {
+	r, bp, in, actor := sh.r, sh.bp, sh.in, sh.actor
+	repo := bp.Repo
+	var pick *ProjectRepo
+	if bp.Project != "" {
+		repos, err := s.ListProjectRepos(ctx, actor, bp.Project)
+		if err != nil {
+			return "", err
+		}
+		for i := range repos {
+			if repo != "" && strings.EqualFold(repos[i].Repo, repo) {
+				pick = &repos[i]
+				break
+			}
+		}
+		if pick == nil && repo == "" && len(repos) == 1 {
+			pick = &repos[0]
+			repo = pick.Repo
+		}
 	}
-	repos, err := s.ListProjectRepos(ctx, actor, bp.Project)
-	if err != nil {
-		return "", err
-	}
-	i := slices.IndexFunc(repos, func(pr ProjectRepo) bool { return strings.EqualFold(pr.Repo, bp.Repo) })
-	if i < 0 {
+	if repo == "" || bp.Branch == "" {
 		return "", nil
 	}
-	f, err := s.forgeByID(ctx, repos[i].ForgeID)
+
+	// 1. Disarm every owned recorded open/draft same-repo PR on the branch.
+	type recPR struct {
+		id     int64
+		repo   string
+		number int
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, repo, number FROM pull_requests
+		WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft')
+			AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+		ORDER BY id DESC`, repo, bp.Branch)
+	if err != nil {
+		return "", err
+	}
+	var recorded []recPR
+	for rows.Next() {
+		var item recPR
+		if err := rows.Scan(&item.id, &item.repo, &item.number); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		recorded = append(recorded, item)
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	seen := make(map[int]bool, len(recorded))
+	opened := ""
+	for _, item := range recorded {
+		seen[item.number] = true
+		owned, err := s.shipOwnsRecordedPR(ctx, r, in, item.id, item.repo, item.number)
+		if err != nil {
+			return "", err
+		}
+		if !owned {
+			continue
+		}
+		if err := s.disarmMovedHead(ctx, sh, item.id, true); err != nil {
+			return "", err
+		}
+		if opened == "" {
+			opened = fmt.Sprintf("%s#%d", item.repo, item.number)
+		}
+	}
+
+	// 2. Always also check the forge for unrecorded open/draft same-repo PRs
+	// on the branch (e.g. targeting another base), failing closed on error.
+	if pick == nil {
+		return opened, nil
+	}
+	f, err := s.forgeByID(ctx, pick.ForgeID)
 	if err != nil {
 		return "", err
 	}
 	fctx, cancel := context.WithTimeout(forgePatient(ctx), openPRBudget)
 	defer cancel()
-	prs, err := s.openBranchPRsOnForge(fctx, f, bp.Repo, bp.Branch)
+	prs, err := s.openBranchPRsOnForge(fctx, f, repo, bp.Branch)
 	if err != nil {
 		return "", err
 	}
-	opened := ""
 	for _, fp := range prs {
-		keys, err := s.pullTaskKeys(ctx, bp.Repo, fp.Number)
+		if seen[fp.Number] {
+			continue
+		}
+		owned, prev, err := s.shipOwnsForgePR(ctx, fctx, f, r, in, repo, fp)
 		if err != nil {
 			return "", err
 		}
-		if r.issueID == 0 {
-			if len(keys) > 0 {
-				continue
-			}
-		} else if len(keys) > 0 && !slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+		if !owned {
 			continue
 		}
-		if _, err := s.recordOpened(ctx, actor, p.ID, f, bp.Repo, fp, true, 0, true); err != nil {
+		pr, err := s.recordPR(ctx, f, repo, fp, true)
+		if err != nil {
 			return "", err
 		}
+		if err := s.disarmMovedHead(ctx, sh, pr.ID, prev != nil); err != nil {
+			return "", err
+		}
+		s.afterPRRecorded(ctx, f, pr)
 		if opened == "" {
-			opened = fmt.Sprintf("%s#%d", bp.Repo, fp.Number)
+			opened = fmt.Sprintf("%s#%d", repo, fp.Number)
 		}
 	}
 	return opened, nil
+}
+
+// shipOwnsRecordedPR applies the same ownership boundary as shipAuthorize to a
+// recorded pull request: another task's, another agent's, or an unlinked
+// human/explicitly-unlinked PR is not this ship's to disarm or claim.
+func (s *Service) shipOwnsRecordedPR(ctx context.Context, r *roundRow, in shipRoundIn, prID int64, repo string, number int) (bool, error) {
+	keys, err := s.pullTaskKeys(ctx, repo, number)
+	if err != nil {
+		return false, err
+	}
+	var by string
+	var unlinked bool
+	if r.issueID != 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT p.agent, EXISTS (SELECT 1 FROM issue_unlinks u WHERE u.issue_id = ? AND u.url = p.url) FROM pull_requests p WHERE p.id = ?`, r.issueID, prID).Scan(&by, &unlinked); err != nil {
+			return false, err
+		}
+		if slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+			return true, nil
+		}
+		if len(keys) > 0 {
+			return false, nil
+		}
+		return by != "" && by == in.agent && !unlinked, nil
+	}
+	if len(keys) > 0 {
+		return false, nil
+	}
+	if err := s.db.R.QueryRowContext(ctx, `SELECT agent FROM pull_requests WHERE id = ?`, prID).Scan(&by); err != nil {
+		return false, err
+	}
+	return by == "" || by == in.agent, nil
+}
+
+// shipOwnsForgePR reports whether an open/draft forge pull request not already
+// in Waypoint's open DB set belongs to this ship (and returns any prior DB row,
+// e.g. previously closed). Foreign-task PRs, explicitly unlinked PRs, PRs
+// previously owned by another agent, person-only accounts, and PRs authored by
+// another forge account (when the forge reports its own/bot login) are skipped.
+func (s *Service) shipOwnsForgePR(ctx, fctx context.Context, f *Forge, r *roundRow, in shipRoundIn, repo string, fp *ForgePR) (bool, *PullRequest, error) {
+	keys, err := s.pullTaskKeysForURL(ctx, repo, fp.Number, fp.URL)
+	if err != nil {
+		return false, nil, err
+	}
+	if r.issueID == 0 {
+		if len(keys) > 0 {
+			return false, nil, nil
+		}
+	} else if len(keys) > 0 {
+		if !slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+			return false, nil, nil
+		}
+	}
+	if r.issueID != 0 && fp.URL != "" {
+		var unlinked bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, r.issueID, fp.URL).Scan(&unlinked); err != nil {
+			return false, nil, err
+		}
+		if unlinked {
+			return false, nil, nil
+		}
+	}
+	prev, err := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number)
+	if err != nil {
+		return false, nil, err
+	}
+	if prev != nil {
+		if prev.Agent != "" && prev.Agent != in.agent {
+			return false, prev, nil
+		}
+		if r.issueID != 0 && len(keys) == 0 && prev.Agent == "" {
+			return false, prev, nil
+		}
+		return true, prev, nil
+	}
+	if len(keys) > 0 {
+		// Explicitly linked to r.key.
+		return true, nil, nil
+	}
+	if author := strings.TrimSpace(fp.Author); author != "" {
+		if f.MirrorAccount != "" && strings.EqualFold(author, f.MirrorAccount) {
+			return false, nil, nil
+		}
+		own := s.forgeOwnLogin(fctx, f)
+		bot := s.forgeBotLogin(fctx, f)
+		if (own != "" && strings.EqualFold(author, own)) || (bot != "" && strings.EqualFold(author, bot)) {
+			return true, nil, nil
+		}
+		// Not the forge's own/bot login: accept only a forge agent account
+		// (user_id NULL) or a login mapped to the ship's own user. Outside
+		// users (not in forge_people) and logins belonging to a different
+		// Waypoint user are someone else's pull request.
+		var uid sql.NullInt64
+		err := s.db.R.QueryRowContext(ctx, `SELECT user_id FROM forge_people WHERE forge_id = ? AND login = ?`, f.ID, author).Scan(&uid)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil, nil
+		}
+		if err != nil {
+			return false, nil, err
+		}
+		if !uid.Valid {
+			return true, nil, nil
+		}
+		shipUserID := in.userID
+		if shipUserID == 0 && in.user != nil {
+			shipUserID = in.user.ID
+		}
+		if shipUserID == 0 || uid.Int64 != shipUserID {
+			return false, nil, nil
+		}
+	}
+	return true, nil, nil
 }
 
 // shipArm arms the pull request, babysits it, posts the ship's message on
@@ -1971,11 +2151,16 @@ func (s *Service) openPROfBranchErr(ctx context.Context, bp *beforePR) (int64, e
 // link counts by the pull request's address (a task linked by wp ship or by
 // hand) or as the forge's own pull link.
 func (s *Service) pullTaskKeys(ctx context.Context, repo string, number int) ([]string, error) {
+	return s.pullTaskKeysForURL(ctx, repo, number, "")
+}
+
+func (s *Service) pullTaskKeysForURL(ctx context.Context, repo string, number int, url string) ([]string, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.key || '-' || i.number FROM external_links el
 		JOIN issues i ON i.id = el.issue_id JOIN projects p ON p.id = i.project_id
 		WHERE (el.kind = 'pull' AND el.repo = ? COLLATE NOCASE AND el.number = ?)
 		   OR el.url IN (SELECT pr.url FROM pull_requests pr WHERE pr.repo = ? COLLATE NOCASE AND pr.number = ?)
-		ORDER BY 1`, repo, number, repo, number)
+		   OR (? != '' AND el.url = ?)
+		ORDER BY 1`, repo, number, repo, number, url, url)
 	if err != nil {
 		return nil, err
 	}

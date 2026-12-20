@@ -129,9 +129,9 @@ type OpenPRResult struct {
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
 	// HeadMoved is set to the new branch tip when expectedHeadSHA didn't match
-	// the forge right before CreatePR, so no pull request was opened (WP-2546).
-	// Pull is then set only for one already open from the branch on the forge,
-	// which is recorded with Merge automatically declined.
+	// the forge before mutating or opening a pull request, so no pull request
+	// was opened or changed (WP-2546). The caller handles disarming any owned
+	// open pull requests on the branch and scheduling any follow-up review.
 	HeadMoved string `json:"-"`
 	// HeadUnverified says the ship was pinned to a reviewed commit
 	// (expectedHeadSHA) and the forge didn't say the pull request is at it: it
@@ -268,11 +268,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	if existing != 0 {
 		if in.holdOnly {
-			pr, err := s.GetPullRequest(ctx, actor, existing)
-			if err != nil {
-				return nil, err
-			}
-			return &OpenPRResult{Existing: true, Pull: pr}, nil
+			return &OpenPRResult{Existing: true}, nil
 		}
 		if in.expectedHeadSHA != "" {
 			f, err := s.forgeByID(ctx, pick.ForgeID)
@@ -285,11 +281,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 			headAsked = true
 			if !sameSHA(tip, in.expectedHeadSHA) {
-				pr, err := s.GetPullRequest(ctx, actor, existing)
-				if err != nil {
-					return nil, err
-				}
-				return &OpenPRResult{Existing: true, Pull: pr, HeadMoved: tip, HeadUnverified: true}, nil
+				return &OpenPRResult{Existing: true, HeadMoved: tip, HeadUnverified: true}, nil
 			}
 		}
 		res.Existing = true
@@ -348,17 +340,6 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true
 		}
-		if in.holdOnly {
-			// A pull request already open on the forge (not recorded open here
-			// yet) is at the unchecked holdOnly commit too: record it with
-			// Merge automatically declined and return it so shipOpen can
-			// disarm and avoid scheduling a stray pre-PR round (audit 5239.1).
-			if pr, err := s.recordOpenBranchPRsOnForge(ctx, fctx, actor, p.ID, f, pick.Repo, in.Head, base, stackedOn); err != nil {
-				return nil, err
-			} else if pr != nil {
-				return &OpenPRResult{Existing: true, Pull: pr}, nil
-			}
-		}
 		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, 0)
 		if err != nil {
 			return nil, err
@@ -391,21 +372,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return nil, err
 		}
 		if tip != "" && !sameSHA(tip, in.expectedHeadSHA) {
-			// Nothing is opened for a commit the review didn't read. Any pull
-			// request the forge already has open from the branch (not recorded
-			// open here, so openFrom missed it) is at that commit: it is
-			// recorded with Merge automatically declined, as the race during
-			// CreatePR below is, so no later read of it arms it (reviews c10615,
-			// c10616).
-			moved := &OpenPRResult{HeadMoved: tip}
-			pr, err := s.recordOpenBranchPRsOnForge(ctx, fctx, actor, p.ID, f, pick.Repo, in.Head, base, stackedOn)
-			if err != nil {
-				return nil, err
-			}
-			if pr != nil {
-				moved.Existing, moved.HeadUnverified, moved.Pull = true, true, pr
-			}
-			return moved, nil
+			// Nothing is opened for a commit the review didn't read; the caller
+			// (shipOpen) disarms owned open PRs on the branch and restarts.
+			return &OpenPRResult{HeadMoved: tip}, nil
 		}
 		managed := actor.AgentName() != "" && !in.Draft && !in.Ready && s.draftFirstRepo(fctx, f, pick.Repo, base)
 		if managed {
@@ -812,29 +781,6 @@ func (s *Service) openBranchPRsOnForge(ctx context.Context, f *Forge, repo, head
 		}
 	}
 	return out, nil
-}
-
-// recordOpenBranchPRsOnForge records every open or draft same-repo pull
-// request on the forge from head with Merge automatically declined, returning
-// the one matching base (or the first recorded), or nil if none is open.
-func (s *Service) recordOpenBranchPRsOnForge(ctx, fctx context.Context, actor *Actor, projectID int64, f *Forge, repo, head, base string, stackedOn int) (*PRDetail, error) {
-	prs, err := s.openBranchPRsOnForge(fctx, f, repo, head)
-	if err != nil {
-		return nil, err
-	}
-	var picked *PRDetail
-	for _, open := range prs {
-		id, err := s.recordOpened(ctx, actor, projectID, f, repo, open, true, stackedOn, true)
-		if err != nil {
-			return nil, err
-		}
-		if picked == nil || (base != "" && open.BaseRef == base) {
-			if picked, err = s.GetPullRequest(ctx, actor, id); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return picked, nil
 }
 
 // unreviewedRelease says whether in opens a pull request whose pre-PR
