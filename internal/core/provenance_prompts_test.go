@@ -2,7 +2,10 @@ package core
 
 import (
 	"database/sql"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,10 +50,170 @@ func TestIsNonHumanPromptClassifiesAllNonHumanMarkers(t *testing.T) {
 		"Fix the bug in Waypoint autopilot scheduling.",
 		"Delegated task failed, please investigate",
 		"Can you check why Delegated task node:delegated-task:123 showed up on ADR172?",
+		// The header is one line, and its title's brackets close before
+		// " in child thread" (audit 5223.3).
+		"Delegated task #12 (auth) failed.\n\nPlease inspect why the log showed (retry) in child thread thr-1 [failed].",
+		"Delegated task #12 (auth) failed, and the log showed (retry) in child thread thr-1 [failed].",
+		"Delegated task #12 (auth\nnotes) in child thread thr-1 [failed]",
+		"Delegated task #12\n(auth) in child thread thr-1 [failed]",
+		"Delegated task handling broke in child thread #42 [completed] status",
+		"<user_request>\nDelegated task #12 (auth) failed.\n\nWhy did the log show (retry) in child thread thr-1 [failed]?\n</user_request>",
 	}
 	for _, p := range human {
 		if IsNonHumanPrompt(p) {
 			t.Errorf("IsNonHumanPrompt(%q) = true, want false", p)
+		}
+	}
+}
+
+// The migration that unlinks the wakeups recorded as prompts before WP-2536
+// reads a stored prompt as isDelegatedTaskWakeup does, in SQL: the two were
+// written apart and disagreed in both directions (audit 5223.4). Where they
+// may still differ, the migration is the one that leaves the row alone.
+func TestDelegatedTaskWakeupMigrationReadsAsGo(t *testing.T) {
+	files, err := filepath.Glob("../db/migrations/*_human_prompt_delegation_wakeup.sql")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("the migration: %v, err=%v", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const opens = "CREATE TEMP TABLE wp2536_wakeups AS"
+	_, list, ok := strings.Cut(string(raw), opens)
+	if !ok {
+		t.Fatalf("%s has no %q", files[0], opens)
+	}
+	list, _, ok = strings.Cut(list, ";")
+	if !ok {
+		t.Fatalf("%s: the statement that starts %q doesn't end", files[0], opens)
+	}
+
+	both := map[string]bool{
+		// Wakeups, in both forms, wrapped and not.
+		`Delegated task node:delegated-task:command%3Amcp%3A123 (Haiku fanout: verify ADR assumptions) in child thread thread:delegated-task:command%3Amcp%3A123 [completed]. Use task_status with taskId "node:delegated-task:command%3Amcp%3A123" to read the result.`: true,
+		"Delegated task node:delegated-task:command%3Amcp%3A456 (Adversarial review) in child thread thread:delegated-task:command%3Amcp%3A456 [failed]:\nRate limit":                                                                                                    true,
+		"Delegated task node:delegated-task:command%3Amcp%3A" + strings.Repeat("a", 260): true,
+		"Delegated task node:delegated-task:":                                            true,
+		"<user_request>\nDelegated task node:delegated-task:command%3Amcp%3A789 (Haiku fanout) in child thread thread:delegated-task:command%3Amcp%3A789 [completed].\n</user_request>":                                             true,
+		"<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\nDelegated task node:delegated-task:1 (x) in child thread thread:delegated-task:1 [completed].\n</user_request><runtime_info>info</runtime_info>": true,
+		"<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\n\nDelegated task task-42 (Check) in child thread thr-99 [failed]:\nboom":                                                                               true,
+		`Delegated task task-42 (Adversarial review) in child thread thr-99 [completed]. Use task_status to read the result.`:                                                                                                       true,
+		`Delegated task task-42 (Adversarial review (Sonnet v2): architecture) in child thread thr-99 [completed]. Use task_status with taskId "task-42" to read the result.`:                                                       true,
+		`Delegated task task-42 (a (b) c (d) e) in child thread thr-99 [completed]`:                                                                                                                                                 true,
+		`Delegated task task-42 () in child thread thr-99 [completed]`:                                                                                                                                                              true,
+		`Delegated task task-42 (why it broke in child thread 9) in child thread thr-99 [completed]`:                                                                                                                                true,
+		`Delegated task task-7 in child thread thr-1 [completed]`:                                                                                                                                                                   true,
+		`Delegated task t(1) in child thread thr-1 [done]`:                                                                                                                                                                          true,
+		`Delegated task task-7 (x) in child thread thr-1 [canceled]`:                                                                                                                                                                true,
+		`Delegated task task-7 (x) in child thread thr-1 [timed_out] after 30m`:                                                                                                                                                     true,
+		`Delegated task task-7 (x) in child thread thr-1 [in-progress]`:                                                                                                                                                             true,
+		`Delegated task task-7 (x) in child thread thr-1 [ERROR2]`:                                                                                                                                                                  true,
+		"Delegated task task-42 (x) in child thread thr-99 [failed]:\r\nboom":                                                                                                                                                       true,
+
+		// A person's prompts.
+		"Please run adversarial reviews and file an ADR.":                                                                false,
+		"Delegated task failed, please investigate":                                                                      false,
+		"Why did Delegated task node:delegated-task:123 appear?":                                                         false,
+		"<user_request>\nWhy did Delegated task node:delegated-task:123 appear?\n</user_request>":                        false,
+		"delegated task node:delegated-task:123 (x) in child thread thr-1 [completed]":                                   false,
+		"DELEGATED TASK task-7 (x) in child thread thr-1 [completed]":                                                    false,
+		"delegated task handling broke in child thread #42 [completed] status":                                           false,
+		"Delegated task handling broke in child thread #42 [completed] status":                                           false,
+		"Delegated task #12 (auth) failed.\n\nPlease inspect why the log showed (retry) in child thread thr-1 [failed].": false,
+		"Delegated task #12 (auth) failed, and the log showed (retry) in child thread thr-1 [failed].":                   false,
+		"Delegated task #12 (auth\nnotes) in child thread thr-1 [failed]":                                                false,
+		"Delegated task #12\n(auth) in child thread thr-1 [failed]":                                                      false,
+		"Delegated task #12 (auth) in child thread thr-1\n[failed]":                                                      false,
+		"Delegated task #12 (auth in child thread thr-1 [failed]":                                                        false,
+		"Delegated task #12 (a) (b) in child thread thr-1 [failed]":                                                      false,
+		"Delegated task #12 (a (b (c) d) e) in child thread thr-1 [failed]":                                              false,
+		"Delegated task #12 (a)) in child thread thr-1 [failed]":                                                         false,
+		"Delegated task #12 (a)in child thread thr-1 [failed]":                                                           false,
+		"Delegated task #12 (a) in child thread thr-1 [not done]":                                                        false,
+		"Delegated task #12 (a) in child thread thr-1 []":                                                                false,
+		"Delegated task #12 (a) in child thread thr-1 [failed":                                                           false,
+		"Delegated task #12 (a) in child thread thr-1 failed":                                                            false,
+		"Delegated task #12 (a) in child thread [failed]":                                                                false,
+		"Delegated task #12 (a) in child threads thr-1 [failed]":                                                         false,
+		"Delegated task  in child thread thr-1 [failed]":                                                                 false,
+		"Delegated task #12": false,
+		"Delegated task":     false,
+		"<user_request>\nDelegated task #12 (auth) failed.\n\nWhy did the log show (retry) in child thread thr-1 [failed]?\n</user_request>": false,
+	}
+	// Wakeups to Go, once it has normalised the line, that the migration
+	// leaves linked: it reads the text as stored.
+	left := []string{
+		"Delegated task  task-7 (x) in child thread thr-1 [completed]",
+		"Delegated task task-7\t(x) in child thread thr-1 [completed]",
+		"Delegated task task-7 (a\tb) in child thread thr-1 [completed]",
+		"Delegated task t\u00e4sk-7 (x) in child thread thr-1 [completed]",
+		"Delegated task task-7 (x) in child thread thr\u200b-1 [completed]",
+		"\x1b[1mDelegated task task-7 (x) in child thread thr-1 [completed]",
+	}
+
+	e := newEnv(t)
+	x, err := e.s.SessionHook(e.ctx, agentActor(e.admin, "google/antigravity"), []HookEvent{
+		{Machine: "box", SessionID: "reads-as-go", CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := e.s.db.W.Conn(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	bodies := map[int64]string{}
+	add := func(body string) {
+		t.Helper()
+		res, err := conn.ExecContext(e.ctx, `INSERT INTO session_human_prompts(session_id, user_id, token_id, hook_key, harness, body, body_sha256, truncated, original_len, origin, created_at)
+			VALUES (?, ?, 0, ?, 'antigravity', ?, '', 0, ?, ?, 0)`, x.Session, e.admin.User.ID, "k"+strconv.Itoa(len(bodies)), body, len(body), PromptOriginInteractiveHook)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		bodies[id] = body
+	}
+	for body := range both {
+		add(body)
+	}
+	for _, body := range left {
+		add(body)
+	}
+	if _, err := conn.ExecContext(e.ctx, opens+list); err != nil {
+		t.Fatalf("the migration's list of wakeups: %v", err)
+	}
+	defer func() { _, _ = conn.ExecContext(e.ctx, `DROP TABLE wp2536_wakeups`) }()
+	rows, err := conn.QueryContext(e.ctx, `SELECT id FROM wp2536_wakeups`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	listed := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		listed[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	for id, body := range bodies {
+		want, same := both[body]
+		goSays := isDelegatedTaskWakeup(body)
+		switch {
+		case same && (goSays != want || listed[id] != want):
+			t.Errorf("%q: a wakeup to Go = %v, to the migration = %v, want %v from both", body, goSays, listed[id], want)
+		case !same && (!goSays || listed[id]):
+			t.Errorf("%q: a wakeup to Go = %v, to the migration = %v, want true and false", body, goSays, listed[id])
+		}
+		// What Go calls a person's prompt, the migration never unlinks.
+		if listed[id] && !goSays {
+			t.Errorf("%q: the migration unlinks what Go reads as a person's prompt", body)
 		}
 	}
 }
@@ -1624,6 +1787,162 @@ func TestT3DelegatedTaskWakeupPreservesHumanPromptAndFailsClosed(t *testing.T) {
 			},
 		},
 		{
+			// Something else refreshes last_seen_at on the expired session
+			// before the wakeup comes (audit 5223.2).
+			name: "implicit_24h_expiry_then_idle_prompt_notification",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done for today"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Notification", NotificationType: "idle_prompt"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			// Something else refreshes last_seen_at on the expired session
+			// before the wakeup comes (audit 5223.2).
+			name: "implicit_24h_expiry_then_stop",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done for today"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Still here"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			// Something else refreshes last_seen_at on the expired session
+			// before the wakeup comes (audit 5223.2).
+			name: "implicit_24h_expiry_then_compact_start",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done for today"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "compact"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			// Something else refreshes last_seen_at on the expired session
+			// before the wakeup comes (audit 5223.2).
+			name: "implicit_24h_expiry_then_compact_command",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done for today"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: "/compact"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			// Something else refreshes last_seen_at on the expired session
+			// before the wakeup comes (audit 5223.2).
+			name: "implicit_24h_expiry_then_tool_use",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done for today"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "PostToolUse", Tool: "Bash"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			// Something else refreshes last_seen_at on the expired session
+			// before the wakeup comes (audit 5223.2).
+			name: "implicit_24h_expiry_mid_turn_then_notification",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Notification", NotificationType: "idle_prompt"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "implicit_24h_expiry_then_cli_write",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done for today"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				if got := e.s.EnsureCLISessionWithContext(e.ctx, agent, CLISessionContext{CLIID: cliID, Machine: "box", CLI: "antigravity"}); got != sid {
+					t.Fatalf("EnsureCLISessionWithContext = %d, want session %d", got, sid)
+				}
+			},
+		},
+		{
+			name: "implicit_24h_expiry_mid_turn_then_heartbeat",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+				if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, sid); err != nil {
+					t.Fatal(err)
+				}
+				inSess := *agent
+				inSess.Session = sid
+				if err := e.s.HeartbeatSession(e.ctx, &inSess, cliID, "box", "", ""); err != nil {
+					t.Fatal(err)
+				}
+				var seen int64
+				if err := e.s.db.R.QueryRow(`SELECT last_seen_at FROM agent_sessions WHERE id = ?`, sid).Scan(&seen); err != nil || seen != e.s.nowMS() {
+					t.Fatalf("last_seen_at after heartbeat = %d (err=%v), want %d", seen, err, e.s.nowMS())
+				}
+			},
+		},
+		{
 			name: "intervening_session_start_resume",
 			intervene: func(t *testing.T, cliID string, _ int64) {
 				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
@@ -1715,6 +2034,45 @@ func TestT3DelegatedTaskWakeupPreservesHumanPromptAndFailsClosed(t *testing.T) {
 			}
 		})
 	}
+
+	// 3a. A write from a session that lapsed mid-turn carries no prompt even
+	// before anything refreshes the session (audit 5223.2).
+	t.Run("implicit_24h_expiry_mid_turn_write", func(t *testing.T) {
+		inA := startFreshWithP1(t, "lapsed-write")
+		if got := e.issue(inA, IssueInput{Project: p.Key, Title: "Mid-turn write"}); got.HumanPrompt == nil {
+			t.Fatal("mid-turn write lost its HumanPrompt")
+		}
+		expiredAt := e.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+		if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, expiredAt, inA.Session); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.issue(inA, IssueInput{Project: p.Key, Title: "Write after lapsing"}); got.HumanPrompt != nil {
+			t.Fatalf("write from a lapsed session carried HumanPrompt: %+v", got.HumanPrompt)
+		}
+	})
+
+	// 3b. A person's prompt that starts like a wakeup and quotes the rest of
+	// its header paragraphs later is their prompt: recorded, and what the
+	// turn's writes carry, not the turn before's (audit 5223.3).
+	t.Run("human_prompt_quoting_wakeup_header", func(t *testing.T) {
+		const cliID = "quoted-header"
+		const quoting = "Delegated task #12 (auth) failed.\n\nPlease inspect why the log showed (retry) in child thread thr-1 [failed]."
+		inA := startFreshWithP1(t, cliID)
+		if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done"},
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: quoting},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := e.issue(inA, IssueInput{Project: p.Key, Title: "After a prompt quoting a wakeup header"})
+		if got.HumanPrompt == nil || got.HumanPrompt.Text != quoting {
+			t.Fatalf("HumanPrompt = %+v, want the person's own prompt %q", got.HumanPrompt, quoting)
+		}
+		var typed bool
+		if err := e.s.db.R.QueryRow(`SELECT prompt_typed FROM agent_sessions WHERE id = ?`, inA.Session).Scan(&typed); err != nil || !typed {
+			t.Fatalf("prompt_typed = %v (err=%v), want true for a person's prompt", typed, err)
+		}
+	})
 
 	// 4. Token mismatch on delegated-task wakeup fails closed and clears delegation_human_prompt_id.
 	tok1Str, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "ws-tok-1"})

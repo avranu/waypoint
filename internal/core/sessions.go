@@ -33,6 +33,23 @@ const (
 // SessionStates are the states a session list can be filtered by.
 var SessionStates = []string{SessionWorking, SessionWaiting, SessionIdle, SessionEnded}
 
+// seenSets are the assignments that say a session was heard from at at, for
+// every UPDATE that moves last_seen_at. A session that had ended by then, by
+// SessionEnd or by 24 hours of silence (sessionState), loses its verified
+// human prompts in the same statement: once last_seen_at moves, nothing later
+// can tell it had lapsed, and a delegated-task wakeup would bring back a
+// prompt from the session that ended (WP-2536, audit 5223.2). The CASEs read
+// the row as it was before the update.
+func seenSets(at int64) ([]string, []any) {
+	const lapsed = `state = 'ended' OR ended_at IS NOT NULL OR ? - last_seen_at >= ?`
+	ms := sessionEndedAfter.Milliseconds()
+	return []string{
+		"last_seen_at = max(last_seen_at, ?)",
+		"active_human_prompt_id = CASE WHEN " + lapsed + " THEN NULL ELSE active_human_prompt_id END",
+		"delegation_human_prompt_id = CASE WHEN " + lapsed + " THEN NULL ELSE delegation_human_prompt_id END",
+	}, []any{at, at, ms, at, ms}
+}
+
 // sessionState is the state people read: a session not heard from in 30
 // minutes reads as idle, in 24 hours as ended.
 func sessionState(stored string, lastSeenMS, nowMS int64) string {
@@ -581,8 +598,8 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 			recordedPane = existingPane
 			recordedBranch = existingBranch
 			recordedRepo = existingRepo
-			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
-			args := []any{at}
+			sets, args := seenSets(at)
+			sets = append(sets, "ended_at = NULL", "state = 'working'")
 			if cwd != "" && cwd != existingCwd {
 				sets = append(sets, "cwd = ?")
 				args = append(args, cwd)
@@ -958,7 +975,7 @@ func (s *Service) refreshWorkingSession(ctx context.Context, actor *Actor, sessi
 		if working = !ended.Valid && state == SessionWorking; !working {
 			return nil
 		}
-		sets, args := []string{"last_seen_at = max(last_seen_at, ?)"}, []any{now.UnixMilli()}
+		sets, args := seenSets(now.UnixMilli())
 		if branch != "" && branch != curBranch {
 			sets, args = append(sets, "branch = ?"), append(args, branch)
 			curBranch = branch
@@ -1998,7 +2015,8 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	}
 	// runner_job follows whoever runs the session now: a person who resumes a
 	// job's session takes it over.
-	sets, args := []string{"last_seen_at = max(last_seen_at, ?)", "runner_job = nullif(?, 0)"}, []any{at, actor.RunnerJob}
+	sets, args := seenSets(at)
+	sets, args = append(sets, "runner_job = nullif(?, 0)"), append(args, actor.RunnerJob)
 	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
 		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
 	}
