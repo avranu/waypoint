@@ -556,6 +556,18 @@ func (s *Service) evaluateUrgentPRStall(
 		}
 	}
 
+	// CI's result and the review gate's count are the head's only when they
+	// were worked out on it. Left over from an earlier head they say nothing
+	// yet: the babysitter and the merge read them as pending (babysit.go,
+	// merge.go), so they are no failed check and no open finding here either.
+	ciState, gateOpen := p.CIState, p.gateOpen
+	if ciState != "" && !sameSHA(p.ciSHA, p.HeadSHA) {
+		ciState = CIPending
+	}
+	if !sameSHA(p.gateSHA, p.HeadSHA) {
+		gateOpen = 0
+	}
+
 	base := periodicreview.UrgentPRStall{
 		ProjectKey: projectKey,
 		Repo:       p.Repo,
@@ -564,8 +576,8 @@ func (s *Service) evaluateUrgentPRStall(
 		URL:        p.URL,
 		Base:       p.BaseRef,
 		Draft:      p.State == "draft",
-		CIState:    p.CIState,
-		GateOpen:   p.gateOpen,
+		CIState:    ciState,
+		GateOpen:   gateOpen,
 	}
 	if b != nil {
 		base.BabysitState = b.State
@@ -692,17 +704,15 @@ func (s *Service) evaluateUrgentPRStall(
 		if cErr != nil {
 			return periodicreview.UrgentPRStall{}, false, cErr
 		}
-		openComments := 0
-		for _, rc := range comments {
-			if !rc.dealt() {
-				openComments++
-			}
-		}
+		// Only what holds the merge counts, as undealtComments has it: a late
+		// minor finding, a waived nitpick and a copied finding outside the
+		// diff stay undealt on purpose, start no round and block nothing.
+		openComments := len(s.holdingComments(ctx, p, b, comments, true))
 		openAuditFindings := len(s.auditRoundWork(ctx, b, p.ID))
-		if openComments > 0 || openAuditFindings > 0 || p.gateOpen > 0 {
+		if openComments > 0 || openAuditFindings > 0 || gateOpen > 0 {
 			base.Reason = "unaddressed_comment"
 			base.WaitSec = waitSec
-			base.GateOpen = max(p.gateOpen, openComments) + openAuditFindings
+			base.GateOpen = max(gateOpen, openComments) + openAuditFindings
 			var parts []string
 			if openComments > 0 {
 				parts = append(parts, fmt.Sprintf("%d unaddressed review comment(s)", openComments))
@@ -710,8 +720,8 @@ func (s *Service) evaluateUrgentPRStall(
 			if openAuditFindings > 0 {
 				parts = append(parts, fmt.Sprintf("%d open audit finding(s)", openAuditFindings))
 			}
-			if p.gateOpen > 0 {
-				parts = append(parts, fmt.Sprintf("%d open review gate finding(s)", p.gateOpen))
+			if gateOpen > 0 {
+				parts = append(parts, fmt.Sprintf("%d open review gate finding(s)", gateOpen))
 			}
 			base.Detail = fmt.Sprintf("%s with no active round (state=%s)", strings.Join(parts, ", "), b.State)
 			if w := strings.TrimSpace(b.Wait); w != "" {
@@ -722,7 +732,7 @@ func (s *Service) evaluateUrgentPRStall(
 	}
 
 	// 5. Failed CI checks with no active round.
-	if strings.EqualFold(p.CIState, "failed") && waitSec >= periodicreview.UrgentPRStallMinAgeSec {
+	if strings.EqualFold(ciState, CIFailed) && waitSec >= periodicreview.UrgentPRStallMinAgeSec {
 		base.Reason = "failed_check"
 		base.WaitSec = waitSec
 		base.Detail = fmt.Sprintf("CI failed with no active round (state=%s)", b.State)

@@ -642,7 +642,7 @@ func TestPeriodicReviewUrgentPRStallOutsideMergeLine(t *testing.T) {
 	}
 	seedActiveBabysit(t, ae, prComment, ae.admin.ID(), BabysitWatching, "waiting for review comment fix", thirtyMinAgo, "{}")
 
-	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'failed', head_sha = 'sha846' WHERE id = ?`, prFailed); err != nil {
+	if _, err := ae.s.db.W.Exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'failed', ci_sha = 'sha846', head_sha = 'sha846' WHERE id = ?`, prFailed); err != nil {
 		t.Fatal(err)
 	}
 	seedActiveBabysit(t, ae, prFailed, ae.admin.ID(), BabysitWatching, "required check failed", thirtyMinAgo, "{}")
@@ -698,6 +698,143 @@ func TestPeriodicReviewUrgentPRStallOutsideMergeLine(t *testing.T) {
 	}
 	if reqCount != 0 {
 		t.Fatalf("stalled ci-urgent detection must not escalate/park human requests, got %d requests", reqCount)
+	}
+}
+
+// TestPeriodicReviewUrgentPRStallCountsOnlyWhatHolds: a ci-urgent pull
+// request whose babysitter watches with nothing owed is no stall. What the
+// babysitter leaves undealt on purpose (a waived nitpick, a late minor bot
+// finding, a copied finding outside the diff) and what an earlier head left
+// behind (a failed CI result, the review gate's count) start no round and
+// hold no merge, so they raise no unaddressed_comment or failed_check
+// (audit 5351.1).
+func TestPeriodicReviewUrgentPRStallCountsOnlyWhatHolds(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+
+	var forgeID int64
+	if err := ae.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, ae.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := ae.s.db.W.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hourAgo := now.Add(-time.Hour).UnixMilli()
+	thirtyMinAgo := now.Add(-30 * time.Minute).UnixMilli()
+
+	// seed is an armed ci-urgent pull request, green on its head, whose
+	// babysitter has watched for 30 minutes.
+	seed := func(num int) (prID, babysitID int64) {
+		t.Helper()
+		sha := fmt.Sprintf("sha%d", num)
+		prID = seedArmedDraftPR(t, ae, forgeID, "me/app", num, hourAgo, "open")
+		exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', ci_state = 'passed', ci_sha = ?, head_sha = ? WHERE id = ?`, sha, sha, prID)
+		return prID, seedActiveBabysit(t, ae, prID, ae.admin.ID(), BabysitWatching, "waiting for checks", thirtyMinAgo, "{}")
+	}
+	comment := func(prID int64, kind, ext, path, body string, atMS int64) int64 {
+		t.Helper()
+		var id int64
+		if err := ae.s.db.W.QueryRow(`
+			INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, path, sha, body, verdict, created_at, updated_at, seen_at)
+			VALUES (?, ?, ?, 'coderabbitai', 1, ?, 'sha', ?, 'seen', ?, ?, ?) RETURNING id`,
+			prID, kind, ext, path, body, atMS, atMS, atMS).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	waive := func(prID, commentID int64, body string) {
+		t.Helper()
+		exec(`INSERT INTO review_comment_scores(comment_id, pr_id, score, body_hash, waived_at, scored_at) VALUES (?, ?, 2, ?, ?, ?)`,
+			commentID, prID, bodyHash(body), thirtyMinAgo, thirtyMinAgo)
+	}
+
+	// 901: a waived nitpick.
+	prWaived, _ := seed(901)
+	waive(prWaived, comment(prWaived, "inline", "rc-901", "a.go", "Nitpick: rename this", hourAgo), "Nitpick: rename this")
+
+	// 902: a minor bot finding that came after the first comment round.
+	prLate, bLate := seed(902)
+	rounds, err := json.Marshal([]BabysitRound{{N: 1, SHA: "sha902", At: now.Add(-50 * time.Minute), Comments: []string{"c1"}, To: "runner"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE babysits SET rounds = ?, round = 1 WHERE id = ?`, string(rounds), bLate)
+	comment(prLate, "inline", "rc-902", "a.go", "🟡 Minor: this could be simpler", now.Add(-40*time.Minute).UnixMilli())
+
+	// 903: a copied finding on a file the pull request doesn't change, its
+	// files kept for the head. 904: the same before the files are known,
+	// which holds the merge (and is never asked of the forge here).
+	files, err := json.Marshal(prFiles{Paths: []string{"internal/core/foo.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prElsewhere, _ := seed(903)
+	exec(`UPDATE pull_requests SET files = ?, files_sha = 'sha903' WHERE id = ?`, string(files), prElsewhere)
+	comment(prElsewhere, "relayed", "rc-903", "vendor/other.go", "Possible nil dereference", hourAgo)
+	prUnknown, _ := seed(904)
+	exec(`UPDATE pull_requests SET files = ?, files_sha = 'older' WHERE id = ?`, string(files), prUnknown)
+	comment(prUnknown, "relayed", "rc-904", "vendor/other.go", "Possible nil dereference", hourAgo)
+
+	// 905: CI failed on an earlier head. 906: on this one.
+	prStaleCI, _ := seed(905)
+	exec(`UPDATE pull_requests SET ci_state = 'failed', ci_sha = 'older' WHERE id = ?`, prStaleCI)
+	prFailedCI, _ := seed(906)
+	exec(`UPDATE pull_requests SET ci_state = 'failed' WHERE id = ?`, prFailedCI)
+
+	// 907: the review gate's count from an earlier head. 908: this head's.
+	prStaleGate, _ := seed(907)
+	exec(`UPDATE pull_requests SET gate_open = 2, gate_sha = 'older' WHERE id = ?`, prStaleGate)
+	prGate, _ := seed(908)
+	exec(`UPDATE pull_requests SET gate_open = 2, gate_sha = 'sha908' WHERE id = ?`, prGate)
+
+	// 909: a waived nitpick beside a comment still owed an answer: one counts.
+	prMixed, _ := seed(909)
+	waive(prMixed, comment(prMixed, "inline", "rc-909a", "a.go", "Nitpick: rename this", hourAgo), "Nitpick: rename this")
+	comment(prMixed, "inline", "rc-909b", "a.go", "Nil pointer dereference", hourAgo)
+
+	// The stall check and the merge agree on what is still owed.
+	for num, want := range map[int]int{901: 0, 902: 0, 903: 0, 909: 1} {
+		pr, err := ae.s.prByID(ae.ctx, ae.s.db.R, map[int]int64{901: prWaived, 902: prLate, 903: prElsewhere, 909: prMixed}[num])
+		if err != nil {
+			t.Fatal(err)
+		}
+		undealt, err := ae.s.undealtComments(ae.ctx, pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(undealt) != want {
+			t.Errorf("PR #%d: %d comments hold its merge, want %d (%+v)", num, len(undealt), want, undealt)
+		}
+	}
+
+	stalls, _, projErr, _ := ae.s.collectUrgentPRStalls(ae.ctx, ae.p.ID, now, false)
+	if projErr != nil {
+		t.Fatal(projErr)
+	}
+	got := map[int]periodicreview.UrgentPRStall{}
+	for _, st := range stalls {
+		got[st.Number] = st
+	}
+	for _, num := range []int{901, 902, 903, 905, 907} {
+		if st, ok := got[num]; ok {
+			t.Errorf("PR #%d owes nothing, but is a stall: %s (%s)", num, st.Reason, st.Detail)
+		}
+	}
+	for num, want := range map[int]string{904: "unaddressed_comment", 906: "failed_check", 908: "unaddressed_comment", 909: "unaddressed_comment"} {
+		if got[num].Reason != want {
+			t.Errorf("PR #%d reason = %q, want %q (%+v)", num, got[num].Reason, want, got[num])
+		}
+	}
+	if d := got[909].Detail; !strings.HasPrefix(d, "1 unaddressed review comment(s) ") {
+		t.Errorf("PR #909 detail = %q, want the one comment still owed, not the waived nitpick", d)
+	}
+	if st := got[909]; st.GateOpen != 1 {
+		t.Errorf("PR #909 gate_open = %d, want 1", st.GateOpen)
 	}
 }
 
