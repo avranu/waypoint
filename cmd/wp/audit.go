@@ -55,9 +55,13 @@ or low finding off to that open issue (critical/high cannot be deferred); fixed
 
 An agent rejecting a finding of a pull request it isn't working on (outside its
 own review round) also gives --evidence TEXT (file:line or command output, up to
-` + strconv.Itoa(core.MaxRejectionEvidence) + ` characters) and must run at least as strong a model, effort and version
-as the finder; only fable or mythos may reject an unranked model's finding.
-Otherwise leave it, or file a medium or low one. People are held to neither.`,
+` + strconv.Itoa(core.MaxRejectionEvidence) + ` characters). A known model at least as strong as the finder (or a trusted
+tier 2+ model for unranked free/bar-bounded gateway finders, tier 3+ flagship for
+other recorded unranked finders, or fable/mythos for unrecorded finders) may
+reject directly; otherwise Waypoint verifies the rejection independently via a
+trusted model from a separate model family (tier 3+ for unrecorded finders) with
+read-only repo access. Never ask a person to run wp audit mark rejected on an
+agent's behalf. People are held to neither.`,
 			examples: []string{"wp audit mark 12.1 12.3 confirmed", "wp audit mark 12.4 confirmed --issue WP-401", "wp audit mark 12.1 fixed -m \"checked in abc1234\"", `wp audit mark 12.2 rejected -m "the caller holds the lock" --evidence "internal/x.go:40 takes the lock before the call"`}, run: auditMark},
 		{name: "report", args: "[KEY] -f FILE | --none -m SUMMARY", summary: "record what the adversarial review you ran yourself found, as your task's review round",
 			about: `For an agent session whose review round was its own to run (wp ship
@@ -886,7 +890,13 @@ func auditMark(c *cli, args []string) error {
 	if state == "rejected" && *note == "" && utf8.RuneCountInString(*evidence) <= core.MaxFindingNote {
 		*note = *evidence
 	}
-	raw, err := c.call("POST", "/api/v1/audits/findings", map[string]any{"ids": ids, "state": state, "note": *note, "issue": *issue, "evidence": *evidence})
+	payload := map[string]any{"ids": ids, "state": state, "note": *note, "issue": *issue, "evidence": *evidence}
+	var raw []byte
+	if state == "rejected" {
+		raw, err = c.callTimeout(4*time.Minute, "POST", "/api/v1/audits/findings", payload)
+	} else {
+		raw, err = c.call("POST", "/api/v1/audits/findings", payload)
+	}
 	if err != nil {
 		return err
 	}

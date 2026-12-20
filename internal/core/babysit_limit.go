@@ -48,12 +48,13 @@ func (b *Babysit) backingOff(now int64) bool {
 }
 
 // agentFailure starts the error of a run its agent's CLI ended ("claude
-// reported an error: …", "codex exited with an error: …"). The runner's own
-// failures (a clone, a push, a protected file) name branches and paths,
-// which a limit's words can turn up in; and they come after the agent ran.
-var agentFailure = lazyre.New(`^[\w-]+ (?:reported|exited with) an error: `)
+// reported an error: …", "codex exited with an error: …", or "opencode's model
+// refused: …"). The runner's own failures (a clone, a push, a protected file)
+// name branches and paths, which a limit's words can turn up in; and they come
+// after the agent ran.
+var agentFailure = lazyre.New(`^(?:[\w-]+ (?:reported|exited with) an error: |opencode's model refused: )`)
 
-// roundLimited: the round's agent stopped on a usage or rate limit.
+// roundLimited: the round's agent stopped on a usage, rate, or capability-bar limit.
 func roundLimited(job *RunnerJob) bool {
 	if job.State != "failed" {
 		return false
@@ -65,7 +66,12 @@ func roundLimited(job *RunnerJob) bool {
 	if at == nil {
 		return false
 	}
-	return limitText(job.Error[at[1]:])
+	body := job.Error[at[1]:]
+	if limitText(body) {
+		return true
+	}
+	low := strings.ToLower(body)
+	return strings.Contains(low, gatewayNoModelAtBar) || strings.Contains(low, "nothing at the quality bar")
 }
 
 // roundJobCLI is the CLI round r's job ran on: as the job says, else as the
@@ -115,8 +121,8 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	if !escalated {
 		// Read reset times from the round's own quota pool (Claude for Claude
 		// rounds, antigravity:gemini for assessor/Gemini rounds, antigravity:3p
-		// for 3P Sonnet fallback rounds); an Antigravity round's limit is never
-		// read off Claude's quota (WP-2394, WP-2514).
+		// for 3P Sonnet fallback rounds); an Antigravity or opencode/OpenLLMs
+		// round's limit is never read off Claude's quota (WP-2394, WP-2514, WP-2538).
 		until, known = s.limitLiftsPool(ctx, b.ownerID, msg, limitPool)
 	}
 	tries := b.limits[limitKey].Tries
@@ -152,7 +158,7 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	if escalated {
 		return true
 	}
-	if PlanLimitText(msg) && !strings.Contains(strings.ToLower(msg), "rate limit") {
+	if jobCLI != "opencode" && PlanLimitText(msg) && !strings.Contains(strings.ToLower(msg), "rate limit") {
 		spentModel := cmp(r.Ran, r.Model)
 		if jobCLI == assessorCLI && spentModel == "" {
 			spentModel = assessorModel
@@ -171,6 +177,49 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		s.recordMidTurnQuotaExhaustion(ctx, b.ownerID, b.ownerProject, 0, 0, b.PRID, b.sessionID, prRepo, prBranch, r.SHA, QuotaTriggerBabysitRound, "", excerpt(msg, 300), resetMS)
 	}
 	return true
+}
+
+// claudeQuotaUnavailable reports whether uid's Claude Code quota is currently
+// exhausted (>=99% on an active window that has not reset, unless quota limits
+// are turned off via quotaOffUntil) or held by the live quota guard, so
+// automated work should route through OpenLLMs instead (WP-2538).
+func (s *Service) claudeQuotaUnavailable(ctx context.Context, uid int64) bool {
+	return s.claudeQuotaUnavailableQ(ctx, s.db.R, uid)
+}
+
+func (s *Service) claudeQuotaUnavailableQ(ctx context.Context, q queryer, uid int64) bool {
+	return s.claudeQuotaUnavailableAtQ(ctx, q, uid, s.now())
+}
+
+func (s *Service) claudeQuotaLimitsOffQ(ctx context.Context, q queryer, uid int64, now time.Time) bool {
+	if uid == 0 {
+		return false
+	}
+	rows, err := s.autopilotRows(ctx, q, uid)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read autopilot quota override", "user", uid, "err", err)
+		}
+		return false
+	}
+	return rows[0].quotaOffUntil > now.UnixMilli()
+}
+
+func (s *Service) claudeQuotaUnavailableAtQ(ctx context.Context, q queryer, uid int64, now time.Time) bool {
+	if uid == 0 {
+		return false
+	}
+	if h, err := s.guardHoldForQ(ctx, q, uid); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read live quota guard hold", "user", uid, "err", err)
+		}
+	} else if h != nil && h.Until.After(now) {
+		return true
+	}
+	if s.claudeQuotaLimitsOffQ(ctx, q, uid, now) {
+		return false
+	}
+	return s.quotaFullUntilPoolQ(ctx, q, uid, QuotaPoolClaude, now).After(now)
 }
 
 // restoreStreaks puts back the streaks from before round r, the last: it
@@ -245,16 +294,28 @@ func (s *Service) quotaFullUntil(ctx context.Context, uid int64, now time.Time) 
 // quotaFullUntilPool is the latest reset of a quota window in pool that last
 // read as full (>=99%), or the zero time when none is.
 func (s *Service) quotaFullUntilPool(ctx context.Context, uid int64, pool string, now time.Time) time.Time {
+	return s.quotaFullUntilPoolQ(ctx, s.db.R, uid, pool, now)
+}
+
+func (s *Service) quotaFullUntilPoolQ(ctx context.Context, q queryer, uid int64, pool string, now time.Time) time.Time {
+	return s.quotaThresholdUntilPoolQ(ctx, q, uid, pool, 99, now)
+}
+
+func (s *Service) quotaFullyExhausted(ctx context.Context, uid int64, pool string, now time.Time) bool {
+	return s.quotaThresholdUntilPoolQ(ctx, s.db.R, uid, pool, 100, now).After(now)
+}
+
+func (s *Service) quotaThresholdUntilPoolQ(ctx context.Context, q queryer, uid int64, pool string, minPct float64, now time.Time) time.Time {
 	if uid == 0 || pool == "" {
 		return time.Time{}
 	}
 	var until time.Time
 	for _, sp := range quotaSpans {
-		l, err := s.currentQuotaForPool(ctx, uid, pool, sp.span, now)
+		l, err := currentQuotaForPoolQ(ctx, q, uid, pool, sp.span, now)
 		if err != nil {
 			s.log.WarnContext(ctx, "read the quota", "user", uid, "pool", pool, "err", err)
 		}
-		if l == nil || l.Last().Pct < 99 {
+		if l == nil || l.Last().Pct < minPct {
 			continue
 		}
 		if t := msTime(l.Reset); t.After(now) && t.After(until) {
@@ -294,13 +355,41 @@ func (s *Service) limitWaitAt(ctx context.Context, b *Babysit, cli string, now t
 // (antigravity / antigravity:gemini) while keeping Gemini rounds aware of both
 // assessor and non-assessor Gemini pool limits (WP-2514).
 func (s *Service) limitWaitFor(ctx context.Context, b *Babysit, cli, model string) string {
+	wait, _ := s.limitWaitUntilFor(ctx, b, cli, model)
+	return wait
+}
+
+// limitWaitUntilFor returns the active limit wait and matching reset timestamp
+// (ms) for cli/model so callers comparing pool-specific limits against fallback
+// limits compare the actual active pool key rather than b.limits[cli] (c10692).
+func (s *Service) limitWaitUntilFor(ctx context.Context, b *Babysit, cli, model string) (string, int64) {
 	if cli == assessorCLI {
 		if model != "" && quotaPoolForCLI(assessorCLI, model) == QuotaPoolAntigravity3P {
-			return s.limitWait(ctx, b, QuotaPoolAntigravity3P)
+			if w := s.limitWait(ctx, b, QuotaPoolAntigravity3P); w != "" {
+				return w, b.limits[QuotaPoolAntigravity3P].Until
+			}
+			return "", 0
 		}
-		return cmp(s.limitWait(ctx, b, assessorCLI), s.limitWait(ctx, b, QuotaPoolAntigravityGemini))
+		w1 := s.limitWait(ctx, b, assessorCLI)
+		w2 := s.limitWait(ctx, b, QuotaPoolAntigravityGemini)
+		switch {
+		case w1 == "":
+			if w2 == "" {
+				return "", 0
+			}
+			return w2, b.limits[QuotaPoolAntigravityGemini].Until
+		case w2 == "":
+			return w1, b.limits[assessorCLI].Until
+		case b.limits[QuotaPoolAntigravityGemini].Until > b.limits[assessorCLI].Until:
+			return w2, b.limits[QuotaPoolAntigravityGemini].Until
+		default:
+			return w1, b.limits[assessorCLI].Until
+		}
 	}
-	return s.limitWait(ctx, b, cli)
+	if w := s.limitWait(ctx, b, cli); w != "" {
+		return w, b.limits[cli].Until
+	}
+	return "", 0
 }
 
 // limitWasReset: the Claude quota window of uid's that limit l waits for was

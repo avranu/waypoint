@@ -1,0 +1,504 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core/auditreject"
+)
+
+func configureRejectionGateway(t *testing.T, re *rejectionEnv, g http.Handler) {
+	t.Helper()
+	gw := httptest.NewServer(g)
+	t.Cleanup(gw.Close)
+	re.s.LLM = gatewayClient()
+	if err := re.s.EnsureLLMGateway(re.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatalf("EnsureLLMGateway: %v", err)
+	}
+	pid := re.s.gatewayID(re.ctx)
+	if err := re.s.SetAITask(re.ctx, re.admin, "review", pid, "review", nil); err != nil {
+		t.Fatalf("SetAITask review: %v", err)
+	}
+}
+
+func TestUnrankedGatewayFreeAndBarModelsRejectedByTrustedModels(t *testing.T) {
+	// 1. Exact WP:R-687 / Audit #4963 scenario: free OpenLLMs gateway model under floor bar.
+	re := newRejectionEnv(t, "gateway/crowllm/muse-ember-1-1:free")
+	re.exec(`UPDATE code_audits SET weakest = ? WHERE id = ?`, reviewFloorBar, re.audit)
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "ci_doctor_pulls.go:678 fence skip runs before regex"); err != nil {
+		t.Fatalf("gemini-4-neon against free unranked gateway finder: %v", err)
+	}
+	f1 := re.finding(1)
+	if f1.State != "rejected" || f1.DecidedModel != "gemini-4-neon-high" || !strings.HasPrefix(f1.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding 1 = %+v", f1)
+	}
+	var decidedBy sql.NullInt64
+	if err := re.s.db.R.QueryRow(`SELECT decided_by FROM code_audit_findings WHERE audit_id = ? AND ordinal = 1`, re.audit).Scan(&decidedBy); err != nil {
+		t.Fatal(err)
+	}
+	if decidedBy.Valid {
+		t.Fatalf("agent rejection set human decided_by = %d", decidedBy.Int64)
+	}
+
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 2, "ci_doctor_pulls.go:701 returns (false, nil)"); err != nil {
+		t.Fatalf("opus against free unranked gateway finder: %v", err)
+	}
+	if err := re.reject(re.session("claude-sonnet-5-5", "high"), 3, "c.go:3 verified"); err != nil {
+		t.Fatalf("sonnet against free unranked gateway finder: %v", err)
+	}
+
+	// 2. Non-free opencode/openllms unranked model with a recorded floor bar:
+	// Tier 2+ may reject directly; Tier 1 (haiku) is still refused without a verifier
+	// and never nudged to ask a person or fable/mythos.
+	re2 := newRejectionEnv(t, "opencode/openllms/crowllm/muse-ember-1-1")
+	re2.exec(`UPDATE code_audits SET weakest = ? WHERE id = ?`, reviewFloorBar, re2.audit)
+	if err := re2.reject(re2.session("claude-haiku-5-5", "high"), 1, "a.go:1"); err == nil {
+		t.Fatal("haiku unilaterally rejected unranked openllms finder without verifier")
+	} else if strings.Contains(err.Error(), "only fable or mythos") || strings.Contains(err.Error(), "or a person") {
+		t.Fatalf("refusal still contains old fable/person nudge: %v", err)
+	}
+	if err := re2.reject(re2.session("claude-sonnet-5-5", ""), 1, "a.go:1"); err != nil {
+		t.Fatalf("sonnet against bar-bounded openllms unranked finder: %v", err)
+	}
+	if err := re2.reject(re2.session("gpt-5.2-codex", ""), 2, "b.go:2"); err != nil {
+		t.Fatalf("gpt-5.2-codex against bar-bounded openllms unranked finder: %v", err)
+	}
+
+	// 3. Free unranked model with an explicit Tier 3 flagship bar still holds Tier 2 out.
+	re3 := newRejectionEnv(t, "gateway/crowllm/muse-ember-1-1:free")
+	re3.exec(`UPDATE code_audits SET weakest = 'gemini-4-neon' WHERE id = ?`, re3.audit)
+	if err := re3.reject(re3.session("claude-sonnet-5-5", "high"), 1, "a.go:1"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "audit bar") {
+		t.Fatalf("sonnet bypassed flagship audit bar: err = %v", err)
+	}
+	if err := re3.reject(re3.session("gemini-4-neon-high", ""), 1, "a.go:1"); err != nil {
+		t.Fatalf("gemini-4-neon against flagship audit bar: %v", err)
+	}
+}
+
+func setRejectionFile(re *rejectionEnv, path, content string) {
+	re.sg.sm.Lock()
+	defer re.sg.sm.Unlock()
+	if re.sg.fileAt == nil {
+		re.sg.fileAt = map[string]string{}
+	}
+	re.sg.fileAt["abc1234def:"+path] = content
+}
+
+func TestCrossFamilyVerificationApprovesValidRejectionWithHonestProvenance(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"a.go:4 acquires mu.Lock() before state mutation"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	haiku := re.session("claude-haiku-5-5", "high")
+	if err := re.reject(haiku, 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("cross-family verified rejection failed: %v", err)
+	}
+
+	// Verify honest provenance: proposing agent + model recorded, human decided_by is NULL,
+	// and decided_strength records the cross-family verifier and verdict.
+	f := re.finding(1)
+	if f.State != "rejected" {
+		t.Fatalf("state = %q, want rejected", f.State)
+	}
+	if f.DecidedAgent != "claude" || f.DecidedModel != "claude-haiku-5-5" || f.DecidedEffort != "high" {
+		t.Fatalf("proposing provenance = agent:%q model:%q effort:%q", f.DecidedAgent, f.DecidedModel, f.DecidedEffort)
+	}
+	if !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gemini-4-neon") {
+		t.Fatalf("decided_strength = %q", f.DecidedStrength)
+	}
+	var decidedBy sql.NullInt64
+	if err := re.s.db.R.QueryRow(`SELECT decided_by FROM code_audit_findings WHERE audit_id = ? AND ordinal = 1`, re.audit).Scan(&decidedBy); err != nil {
+		t.Fatal(err)
+	}
+	if decidedBy.Valid {
+		t.Fatalf("cross-family verified rejection falsified decided_by = %d", decidedBy.Int64)
+	}
+
+	// Verify gateway request enforced cross-family exclusion, trusted bar, and anti-passing-tests prompt.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.bodies) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(g.bodies))
+	}
+	body := g.bodies[0]
+	rt, _ := body["routing"].(map[string]any)
+	if rt["paid"] != "allowed" || rt["weakest"] != trustedAuditBar {
+		t.Fatalf("gateway routing = %+v, want paid=allowed weakest=%q", rt, trustedAuditBar)
+	}
+	var excludes []string
+	for _, raw := range sliceAny(body["exclude"]) {
+		if s, ok := raw.(string); ok {
+			excludes = append(excludes, s)
+		}
+	}
+	if !slices.Contains(excludes, "*claude*") {
+		t.Fatalf("gateway exclude = %v, want *claude*", excludes)
+	}
+	msgs := sliceAny(body["messages"])
+	var sysText, userText string
+	for _, m := range msgs {
+		mm, _ := m.(map[string]any)
+		role, _ := mm["role"].(string)
+		content, _ := mm["content"].(string)
+		switch role {
+		case "system":
+			sysText += content
+		case "user":
+			userText += content
+		}
+	}
+	if !strings.Contains(sysText, "covered by passing tests") {
+		t.Fatalf("verifier system prompt missing anti-passing-tests rule: %q", sysText)
+	}
+	if !strings.Contains(userText, "mu.Lock()") {
+		t.Fatalf("verifier prompt missing pre-read code snippet from a.go: %q", userText)
+	}
+}
+
+func sliceAny(v any) []any {
+	s, _ := v.([]any)
+	return s
+}
+
+func TestCrossFamilyVerificationDisagreesAndFailsClosed(t *testing.T) {
+	t.Run("verifier_disagrees_finding_valid", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		configureRejectionGateway(t, re, &fakeGateway{
+			answer: `{"accept_rejection":false,"claims_verified":true,"finding_valid":true,"tests_checked":true,"reason":"error return at a.go:12 leaks lock"}`,
+			served: "gemini-4-neon",
+		})
+		err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:4 holds lock")
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "disagreed") || !strings.Contains(err.Error(), "error return at a.go:12 leaks lock") {
+			t.Fatalf("err = %v", err)
+		}
+		if strings.Contains(err.Error(), "leave it for a stronger agent or a person") {
+			t.Fatalf("refusal nudged human escalation: %v", err)
+		}
+		if f := re.finding(1); f.State != "open" {
+			t.Fatalf("state = %q, want open", f.State)
+		}
+	})
+
+	t.Run("unverified_claims_fails_closed", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		configureRejectionGateway(t, re, &fakeGateway{
+			answer: `{"accept_rejection":true,"claims_verified":false,"finding_valid":false,"tests_checked":false,"reason":"file unreadable"}`,
+			served: "gemini-4-neon",
+		})
+		err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:1")
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "could not verify") {
+			t.Fatalf("err = %v", err)
+		}
+		if f := re.finding(1); f.State != "open" {
+			t.Fatalf("state = %q, want open", f.State)
+		}
+	})
+
+	t.Run("same_family_verifier_fails_closed", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		configureRejectionGateway(t, re, &fakeGateway{
+			answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+			served: "claude-opus-5-5",
+		})
+		err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:1")
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "own model family") {
+			t.Fatalf("err = %v", err)
+		}
+		if f := re.finding(1); f.State != "open" {
+			t.Fatalf("state = %q, want open", f.State)
+		}
+	})
+
+	t.Run("weaker_verifier_fails_closed", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/opus")
+		configureRejectionGateway(t, re, &fakeGateway{
+			answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+			served: "grok-4.7-medium",
+		})
+		err := re.reject(re.session("claude-sonnet-5-5", "high"), 1, "a.go:1")
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "failed strength check") {
+			t.Fatalf("err = %v", err)
+		}
+		if f := re.finding(1); f.State != "open" {
+			t.Fatalf("state = %q, want open", f.State)
+		}
+	})
+
+	t.Run("verifier_transient_error_fails_closed", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "upstream overloaded", http.StatusServiceUnavailable)
+		}))
+		err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:1")
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "temporarily unavailable") || !strings.Contains(err.Error(), "do not ask a person") {
+			t.Fatalf("err = %v", err)
+		}
+		if f := re.finding(1); f.State != "open" {
+			t.Fatalf("state = %q, want open", f.State)
+		}
+	})
+
+	t.Run("mixed_batch_atomic_on_verifier_disagreement", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/opus")
+		// Finding 1 is a panel (haiku) finding so sonnet can reject directly;
+		// Finding 2 is an opus finding so sonnet needs cross-family verification.
+		re.exec(`UPDATE code_audit_findings SET lead = 'tests.1' WHERE audit_id = ? AND ordinal = 1`, re.audit)
+		configureRejectionGateway(t, re, &fakeGateway{
+			answer: `{"accept_rejection":false,"claims_verified":true,"finding_valid":true,"tests_checked":true,"reason":"real bug"}`,
+			served: "gemini-4-neon",
+		})
+		_, err := re.s.MarkAuditFindings(re.ctx, re.session("claude-sonnet-5-5", "high"), MarkFindings{
+			IDs:      []string{re.id(1), re.id(2)},
+			State:    "rejected",
+			Note:     "wrong",
+			Evidence: "a.go:1 and b.go:2",
+		})
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("mixed batch err = %v", err)
+		}
+		if f1, f2 := re.finding(1), re.finding(2); f1.State != "open" || f2.State != "open" {
+			t.Fatalf("mixed batch mutated findings: f1=%s f2=%s", f1.State, f2.State)
+		}
+	})
+}
+
+type rejectionToolMockLLM struct {
+	mu          sync.Mutex
+	served      string
+	answer      string
+	toolCalled  bool
+	toolContent string
+	seenSystem  string
+	seenModels  []string
+}
+
+func (m *rejectionToolMockLLM) Models(ctx context.Context, p *AIProvider) ([]AIModel, error) {
+	return []AIModel{
+		{ID: "claude-haiku-5-5", Name: "Claude Haiku"},
+		{ID: "gemini-4-neon", Name: "Gemini 4 Neon"},
+		{ID: "gpt-5.2-codex", Name: "GPT 5.2 Codex"},
+	}, nil
+}
+
+func (m *rejectionToolMockLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seenModels = append(m.seenModels, model)
+	m.seenSystem = system
+	return json.RawMessage(m.answer), m.served, nil
+}
+
+func (m *rejectionToolMockLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model string, fallbacks []string, system, prompt string, schema map[string]any, tools []ToolDef, exec ToolExec) (json.RawMessage, string, error) {
+	m.mu.Lock()
+	m.seenModels = append(m.seenModels, model)
+	m.seenSystem = system
+	m.mu.Unlock()
+	// Exercise the read_file tool pinned to the audited commit.
+	out := exec(ctx, "read_file", json.RawMessage(`{"path":"a.go","start_line":1,"end_line":20}`))
+	m.mu.Lock()
+	m.toolCalled = true
+	m.toolContent = out
+	m.mu.Unlock()
+	return json.RawMessage(m.answer), m.served, nil
+}
+
+func TestCrossFamilyVerificationUsesRepoToolsAndWorksWithoutClaude(t *testing.T) {
+	re := newRejectionEnv(t, "cursor/grok-4.7-high")
+	setRejectionFile(re, "a.go", "package app\n\nfunc guarded() bool {\n\treturn true // fence check runs first\n}\n")
+
+	mock := &rejectionToolMockLLM{
+		served: "gpt-5.2-codex",
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"read a.go directly via read_file; fence check runs first"}`,
+	}
+	re.s.LLM = mock
+	name, kind, baseURL, apiKey := "OpenLLMs Mock", "openai", "http://127.0.0.1:1/v1", "k"
+	p, err := re.s.CreateAIProvider(re.ctx, re.admin, AIProviderInput{
+		Name: &name, Kind: &kind, BaseURL: &baseURL, APIKey: &apiKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configure review chain with same-family (gemini-4-neon), weak (claude-haiku-5-5),
+	// and non-gateway unranked (vendor/kimi-k2) entries ahead of gpt-5.2-codex:
+	// all ineligible entries must be skipped before calling gpt-5.2-codex.
+	if err := re.s.SetAITask(re.ctx, re.admin, "review", p.ID, "gemini-4-neon", []ChainModel{
+		{ProviderID: p.ID, Model: "claude-haiku-5-5"},
+		{ProviderID: p.ID, Model: "vendor/kimi-k2"},
+		{ProviderID: p.ID, Model: "gpt-5.2-codex"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// gemini-4-carbon-low (Tier 2 low) is weaker than grok-4.7-high (Tier 2 high) ->
+	// must route through cross-family tool-using verifier (gpt-5.2-codex, non-Gemini, non-Claude).
+	if err := re.reject(re.session("gemini-4-carbon-low", ""), 1, "a.go:4 returns true"); err != nil {
+		t.Fatalf("cross-family tool verification failed: %v", err)
+	}
+	if !slices.Equal(mock.seenModels, []string{"gpt-5.2-codex"}) {
+		t.Fatalf("seenModels = %v, want [gpt-5.2-codex] (same-family and known-weak entries must be skipped)", mock.seenModels)
+	}
+	if !mock.toolCalled || !strings.Contains(mock.toolContent, "fence check runs first") {
+		t.Fatalf("repo tool read_file not exercised properly: called=%v content=%q", mock.toolCalled, mock.toolContent)
+	}
+	if !strings.Contains(mock.seenSystem, "read_file") || !strings.Contains(mock.seenSystem, "covered by passing tests") {
+		t.Fatalf("tool system prompt missing expected instructions: %q", mock.seenSystem)
+	}
+	f := re.finding(1)
+	if f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v", f)
+	}
+}
+
+func TestCrossFamilyVerificationResolvesUnrecordedFinderWithFlagshipVerifier(t *testing.T) {
+	re := newRejectionEnv(t, ownReportModel)
+	re.exec(`UPDATE code_audits SET request_key = 'review-round:999999:own' WHERE id = ?`, re.audit)
+
+	// Tier 2 verifier cannot override an unrecorded finder even cross-family.
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"verified"}`,
+		served: "grok-4.7-medium",
+	})
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "below flagship tier") {
+		t.Fatalf("tier 2 verifier accepted unrecorded finder: err = %v", err)
+	}
+
+	// Tier 3 flagship cross-family verifier (gpt-5.2-codex, separate from Gemini) CAN verify it.
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"verified implementation directly"}`,
+		served: "gpt-5.2-codex",
+	})
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1"); err != nil {
+		t.Fatalf("flagship cross-family verifier for unrecorded finder: %v", err)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v", f)
+	}
+}
+
+func TestCrossFamilyVerificationFailsClosedWithoutRepoAccess(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"should never run without repo access"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+	// Remove forge client so neither repo tools nor file snippets can be read.
+	re.s.Forges = nil
+
+	err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "read access to the repository") {
+		t.Fatalf("expected fail-closed no-repo-access refusal, got %v", err)
+	}
+	g.mu.Lock()
+	calls := len(g.bodies)
+	g.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("verifier burned %d paid LLM call(s) with no repo access", calls)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+func TestCrossFamilyVerificationNormalizesPrivatePathsBeforeSnippetRead(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, ".forgejo/sync.toml", "private = [\"secrets/**\"]\n")
+	setRejectionFile(re, "secrets/prod.env", "SUPER_SECRET_TOKEN=leaked-value\n")
+	setRejectionFile(re, "./secrets/prod.env", "SUPER_SECRET_TOKEN=leaked-value\n")
+	re.exec(`UPDATE code_audit_findings SET path = './secrets/prod.env', line = 1 WHERE audit_id = ? AND ordinal = 1`, re.audit)
+
+	g := &fakeGateway{
+		answer: `{"accept_rejection":false,"claims_verified":false,"finding_valid":true,"tests_checked":false,"reason":"cannot read private file"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	_ = re.reject(re.session("claude-haiku-5-5", "high"), 1, "not a bug")
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, body := range g.bodies {
+		b, _ := json.Marshal(body)
+		if strings.Contains(string(b), "SUPER_SECRET_TOKEN") {
+			t.Fatalf("private file leaked into verifier prompt via unnormalized path")
+		}
+	}
+}
+
+func TestIsVerifiedIndependentStageRejectionChecksCrossFamilyVerifier(t *testing.T) {
+	base := CodeAuditFinding{
+		Evidence:     "a.go:1 checked",
+		DecidedAgent: "claude",
+		DecidedModel: "claude-haiku-5-5",
+	}
+	// Stage authored by gemini-4-neon; weak Claude agent proposed rejection and
+	// gemini-4-neon (the stage author's own family!) verified it -> MUST be rejected.
+	sameAuthorVerifier := base
+	sameAuthorVerifier.DecidedStrength = "verified_cross_family: verified by gemini-4-neon — looks fine"
+	if isVerifiedIndependentStageRejection(sameAuthorVerifier, "google/antigravity", "gemini-4-neon-high", "google/antigravity") {
+		t.Fatal("accepted cross-family rejection verified by the stage author's own model family")
+	}
+	// Missing/generic verifier model -> MUST fail closed.
+	missingVerifier := base
+	missingVerifier.DecidedStrength = "verified_cross_family: verified by cross-family verifier — looks fine"
+	if isVerifiedIndependentStageRejection(missingVerifier, "google/antigravity", "gemini-4-neon-high", "google/antigravity") {
+		t.Fatal("accepted cross-family rejection without a concrete verifier model")
+	}
+	// Verified by a third independent family (gpt-5.2-codex) -> allowed.
+	independentVerifier := base
+	independentVerifier.DecidedStrength = "verified_cross_family: verified by gpt-5.2-codex — verified against code"
+	if !isVerifiedIndependentStageRejection(independentVerifier, "google/antigravity", "gemini-4-neon-high", "google/antigravity") {
+		t.Fatal("rejected cross-family rejection verified by a genuinely independent third family")
+	}
+}
+
+func TestCrossFamilyVerificationMissingDirectFindingReturnsNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  func(re *rejectionEnv) []string
+	}{
+		{"valid_then_missing", func(re *rejectionEnv) []string { return []string{re.id(1), re.id(99)} }},
+		{"missing_then_valid", func(re *rejectionEnv) []string { return []string{re.id(99), re.id(1)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := newRejectionEnv(t, "claude/sonnet")
+			g := &fakeGateway{
+				answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"verified"}`,
+				served: "gemini-4-neon",
+			}
+			configureRejectionGateway(t, re, g)
+
+			_, err := re.s.MarkAuditFindings(re.ctx, re.session("claude-haiku-5-5", "high"), MarkFindings{
+				IDs:      tc.ids(re),
+				State:    "rejected",
+				Note:     "false positive",
+				Evidence: "a.go:4 acquires mu.Lock()",
+			})
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("expected ErrNotFound for missing direct ref, got %v", err)
+			}
+			g.mu.Lock()
+			calls := len(g.bodies)
+			g.mu.Unlock()
+			if calls != 0 {
+				t.Fatalf("expected 0 verifier LLM calls when direct ref is missing, got %d", calls)
+			}
+			if f := re.finding(1); f.State != "open" {
+				t.Fatalf("valid finding mutated on missing-ref batch: state=%q", f.State)
+			}
+		})
+	}
+}

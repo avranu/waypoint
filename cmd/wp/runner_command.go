@@ -46,8 +46,9 @@ type agentJob struct {
 	Branch          string `json:"branch"`
 	Push            bool   `json:"push"`
 	ReadOnly        bool   `json:"read_only"`
-	Permission      string `json:"permission"` // read, edit (the default), edit_run
-	Unreported      bool   `json:"unreported"` // its session isn't reported (runnerUnreportedEnv)
+	NoTools         bool   `json:"no_tools,omitempty"` // 1-shot read-only job with no tools or prompt caching (WP-2488)
+	Permission      string `json:"permission"`         // read, edit (the default), edit_run
+	Unreported      bool   `json:"unreported"`         // its session isn't reported (runnerUnreportedEnv)
 	JSONSchema      string `json:"json_schema"`
 	CommitMessage   string `json:"commit_message"`
 	// ProtectPaths are globs of files the commits may not touch.
@@ -94,6 +95,13 @@ type agentJob struct {
 	GatewayPurpose       string   `json:"gateway_purpose,omitempty"`
 	GatewayPriorFamilies []string `json:"gateway_prior_families,omitempty"`
 	GatewayWarmKey       string   `json:"gateway_warm_key,omitempty"`
+	// GatewayExclude, GatewayWeakest, GatewayPriority, GatewayPaid carry
+	// OpenLLMs capability-bar routing for opencode-backed openllms/* jobs
+	// (WP-2538).
+	GatewayExclude  []string `json:"gateway_exclude,omitempty"`
+	GatewayWeakest  string   `json:"gateway_weakest,omitempty"`
+	GatewayPriority string   `json:"gateway_priority,omitempty"`
+	GatewayPaid     string   `json:"gateway_paid,omitempty"`
 	// Helpers, for an audit: the Haiku checks run around its model in the
 	// same checkout (runner_helpers.go, WP-1320).
 	Helpers *auditHelpers `json:"helpers,omitempty"`
@@ -121,7 +129,7 @@ type agentJob struct {
 // commands such as the tests).
 func (j agentJob) perm() string {
 	switch {
-	case j.ReadOnly || j.Permission == "read":
+	case j.ReadOnly || j.NoTools || j.Permission == "read":
 		return "read"
 	case j.Permission == "edit_run":
 		return "edit_run"

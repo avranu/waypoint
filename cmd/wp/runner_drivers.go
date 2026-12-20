@@ -33,7 +33,7 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 		if err != nil {
 			return nil, err
 		}
-		if in.perm() == "read" && p.claudeExcludeDynamic() {
+		if p.claudeExcludeDynamicFor(in) {
 			d.args = append(d.args, "--exclude-dynamic-system-prompt-sections")
 		}
 		return d, nil
@@ -689,10 +689,12 @@ func (c *callClock) spent() string {
 
 // claudePromptCacheTTLEnv and claudeSubagentPromptCacheTTLEnv control Claude
 // Code's ephemeral prompt-cache TTL ("5m" vs "1h"). Short-lived read-only -p
-// runner jobs (reviews, audits, and Haiku panel/2nd-read/verify/combine helpers)
-// use "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
-// 1.25x input tokens; WP-2404). Edit/edit_run sessions that may pause >5m on
-// test slots keep the default TTL.
+// runner jobs (reviews, audits, and Haiku panel/2nd-read/verify helpers) use
+// "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
+// 1.25x input tokens; WP-2404). Guaranteed single-turn NoTools jobs (such as
+// combine and thread replies) set claudeDisablePromptCachingEnv so unshared
+// 1-call prompts pay 1.0x input instead of 1.25x cache write (WP-2488).
+// Edit/edit_run sessions that may pause >5m on test slots keep the default TTL.
 //
 // claudeDisableAutoMemoryEnv and claudeRunnerSettings strip interactive
 // scaffolding from headless `claude -p` runner jobs while keeping
@@ -710,6 +712,7 @@ const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 	claudeShortCacheTTL             = "5m"
+	claudeDisablePromptCachingEnv   = "DISABLE_PROMPT_CACHING"
 	claudeDisableAutoMemoryEnv      = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
 	claudeRunnerBaseSettings        = `{"permissions":{"deny":` + unattendedDenyJSON + `},"autoMemoryEnabled":false}`
 	claudeReadTools                 = "Read,Grep,Glob"
@@ -799,6 +802,14 @@ func (p *runnerProc) claudeExcludeDynamic() bool {
 	}
 	c := p.cliInfo("claude")
 	return c != nil && c.excludeDynamic
+}
+
+// claudeExcludeDynamicFor reports whether in should pass
+// --exclude-dynamic-system-prompt-sections: only tool-using read-only jobs
+// that use 5m prompt caching benefit from it (NoTools jobs disable caching,
+// WP-2488).
+func (p *runnerProc) claudeExcludeDynamicFor(in agentJob) bool {
+	return in.perm() == "read" && !in.NoTools && p.claudeExcludeDynamic()
 }
 
 type claudeEvent struct {
@@ -898,14 +909,19 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	}
 	switch in.perm() {
 	case "read":
-		more, err := claudeReadArgs(work)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, more...)
 		env[runnerReadJobEnv] = "1"
-		env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
-		env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
+		if in.NoTools {
+			args = append(args, "--tools", "", "--permission-mode", "dontAsk")
+			env[claudeDisablePromptCachingEnv] = "1"
+		} else {
+			more, err := claudeReadArgs(work)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, more...)
+			env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
+			env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
+		}
 	case "edit_run":
 		args = append(args, "--tools", claudeEditRunTools, "--permission-mode", "acceptEdits", "--allowedTools", claudeEditRunTools)
 	default:
@@ -1152,7 +1168,7 @@ func opencodeOutOfUsage(line []byte) error {
 
 // opencodeUsageWords mark a provider's refusal for want of usage or credit,
 // which waiting won't fix within the job.
-var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits"}
+var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "no_model_at_bar", "nothing at the quality bar"}
 
 func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) (*cliDriver, error) {
 	flags := p.opencodeFlags(ctx, path)
@@ -1184,7 +1200,11 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
 	switch in.perm() {
 	case "read":
-		d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
+		if in.NoTools {
+			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
+		} else {
+			d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
+		}
 	case "edit":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"deny","webfetch":"deny"}`
 	case "edit_run":
@@ -1194,10 +1214,27 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	// opencode picks its own default, and it may title a session with a small
 	// model of Zen's beside any other provider's.
 	var gateway *openLLMsConfig
+	var routingProxy *openLLMsRoutingProxy
 	if useOpenLLMs || model == "" {
 		cfg, err := resolveOpenLLMsConfig()
 		switch {
 		case err == nil:
+			routing := openLLMsRouting{
+				Weakest:  strings.TrimSpace(in.GatewayWeakest),
+				Paid:     strings.TrimSpace(in.GatewayPaid),
+				Priority: strings.TrimSpace(in.GatewayPriority),
+				Exclude:  in.GatewayExclude,
+			}
+			if useOpenLLMs && routing.active() {
+				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
+				if perr != nil {
+					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
+				}
+				routingProxy = px
+				d.close = px.Close
+				d.servedModel = px.servedModel
+				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
+			}
 			gateway = &cfg
 		case useOpenLLMs:
 			return nil, fmt.Errorf("openllms model %q: %w", model, err)
@@ -1205,6 +1242,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	}
 	cfgJSON, err := opencodeConfigJSON(gateway, openLLMsID)
 	if err != nil {
+		if routingProxy != nil {
+			routingProxy.Close()
+		}
 		return nil, fmt.Errorf("encode the config for opencode: %w", err)
 	}
 	d.env["OPENCODE_CONFIG_CONTENT"] = cfgJSON
@@ -1220,6 +1260,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		d.finish = func(stdout []byte) (string, json.RawMessage, tokenUse, error) {
 			text := strings.TrimSpace(ansiRE.ReplaceAllString(string(stdout), ""))
 			if text == "" {
+				if pErr := routingProxy.lastErrorSummary(); pErr != "" {
+					return "", nil, tokenUse{}, fmt.Errorf("opencode reported an error: %s", excerpt(pErr, 300))
+				}
 				return "", nil, tokenUse{}, errors.New("opencode ended without an answer")
 			}
 			return text, jsonAnswer(text), tokenUse{}, nil
@@ -1232,6 +1275,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	var texts []string
 	var tokens tokenUse
 	var callN int
+	var lastStreamErr string
 	d.line = func(line []byte, out *logSink) {
 		var ev struct {
 			Type string `json:"type"`
@@ -1286,12 +1330,21 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		case "step_finish":
 			tokens.add(tokenUse{Input: ev.Part.Tokens.Input, Output: ev.Part.Tokens.Output, CacheRead: ev.Part.Tokens.Cache.Read, CostUSD: ev.Part.Cost})
 		case "error":
+			if msg := strings.TrimSpace(ev.Error.Data.Message); msg != "" {
+				lastStreamErr = msg
+			}
 			fmt.Fprintf(out, "error: %s\n", ev.Error.Data.Message)
 		}
 	}
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
 		answer := strings.TrimSpace(strings.Join(texts, "\n"))
 		if answer == "" {
+			if lastStreamErr != "" {
+				return "", nil, tokens, fmt.Errorf("opencode reported an error: %s", excerpt(lastStreamErr, 300))
+			}
+			if pErr := routingProxy.lastErrorSummary(); pErr != "" {
+				return "", nil, tokens, fmt.Errorf("opencode reported an error: %s", excerpt(pErr, 300))
+			}
 			return "", nil, tokens, errors.New("opencode ended without an answer")
 		}
 		return answer, jsonAnswer(answer), tokens, nil

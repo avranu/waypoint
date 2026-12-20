@@ -173,6 +173,27 @@ func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind strin
 	return slices.ContainsFunc(all, func(r *Runner) bool { return r.Online && runnerCanTake(r, needs) })
 }
 
+// hasOnlineOpenLLMsAuditRunner reports whether ownerID has an online runner
+// that can take audit job in AND run its helpers via opencode/OpenLLMs
+// (WP-2514, WP-2538).
+func (s *Service) hasOnlineOpenLLMsAuditRunner(ctx context.Context, ownerID int64, in AgentJob) bool {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return false
+	}
+	needs, _, _, err := checkRunnerInput(JobAudit, raw)
+	if err != nil {
+		return false
+	}
+	all, err := s.ownerRunners(ctx, ownerID)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(all, func(r *Runner) bool {
+		return opencodeOpenLLMsReady(r) && runnerCanTake(r, needs)
+	})
+}
+
 // CodeAudit is an audit as callers see it.
 type CodeAudit struct {
 	ID           int64  `json:"id"`
@@ -892,7 +913,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 			a.chain = chain
 		}
 	}
-	if slices.ContainsFunc(chain, isGatewayRouteModel) {
+	if slices.ContainsFunc(chain, isGatewayRouteModel) || chainHasOpenLLMsBar(chain) {
 		if a.Weakest == "" {
 			a.Weakest = reviewFloorBar
 		}
@@ -1269,11 +1290,13 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 			}
 		}
-		in := auditJob(a, repo, m)
+		in := auditJobForSlot(a, repo, m)
 		if in.Helpers != nil && in.Helpers.CLI == claudeCLI && s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now()) {
-			s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota exhausted", "audit", a.ID, "model", auditModelName(m))
-			in.Helpers = nil
-			in.HelpersOmitted = "quota"
+			if in.Helpers.FallbackCLI != helperFallbackCLI || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in) {
+				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m))
+				in.Helpers = nil
+				in.HelpersOmitted = "quota"
+			}
 		}
 		timeout := auditTimeout + in.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
@@ -1383,12 +1406,34 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// unbounded queue wait lets wedged tasks sit for hours holding
 			// slots (WP-2362). Without a local fallback, queued_too_long maps
 			// to busy and requeues cleanly with backoff.
-			in.GatewayQueueMax = int64(GatewayQueueMax / time.Second)
+			qMax := GatewayQueueMax
+			if a.Purpose == AuditCheck && a.Slot < len(a.chain)-1 && checkGatewayQueueMax < qMax {
+				qMax = checkGatewayQueueMax
+			}
+			in.GatewayQueueMax = int64(qMax / time.Second)
 		}
 		if m.CLI != GatewayCLI {
 			s.applyAuditJobRouting(ctx, a, m, &in, nil)
 			now := s.now()
-			if s.auditModelSpent(ctx, a.ownerID, m, now) {
+			var claudeHold *claudeQuotaHold
+			if strings.EqualFold(m.CLI, "claude") {
+				// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+					if readFault(qerr) {
+						s.log.WarnContext(ctx, "read Claude quota while advancing audit", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+					}
+				} else {
+					claudeHold = hold
+				}
+			}
+			// Keep a claimable 99% week-end ramp Claude slot (claudeHold == nil
+			// and <100% physical usage, no active runtime auditSpent) so the
+			// remaining 1% can be used before reset (Goal #215, 5091.1/5091.2).
+			spent := s.auditModelSpent(ctx, a.ownerID, m, now)
+			if spent && m.CLI == claudeCLI && claudeHold == nil && !s.auditSpentClaudeActive(ctx, a.ownerID, now) && !s.quotaFullyExhausted(ctx, a.ownerID, QuotaPoolClaude, now) {
+				spent = false
+			}
+			if spent {
 				hasEarlierRan := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
 					return x.Round == a.Retries && x.Outcome != "unavailable" && x.Outcome != "skipped"
 				})
@@ -1403,17 +1448,10 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 					continue
 				}
 			}
-			if strings.EqualFold(m.CLI, "claude") {
-				// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
-				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
-					if readFault(qerr) {
-						s.log.WarnContext(ctx, "read Claude quota while advancing audit", "audit", a.ID, "owner", a.ownerID, "err", qerr)
-					}
-				} else if hold != nil && a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
-					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "Claude quota held (" + excerpt(hold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
-					a.Slot++
-					continue
-				}
+			if claudeHold != nil && a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "Claude quota held (" + excerpt(claudeHold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
+				a.Slot++
+				continue
 			}
 		}
 		raw, _ := json.Marshal(in)
@@ -1652,6 +1690,18 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	}
 	att.Ran = escalated
+	servedOpenLLMs := ""
+	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+		if sm := strings.TrimSpace(anyString(j.Result["served_model"])); sm != "" {
+			if !opencode.IsOpenLLMs(sm) {
+				sm = opencode.OpenLLMsPrefix + sm
+			}
+			servedOpenLLMs = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
+			if att.Ran == "" {
+				att.Ran = servedOpenLLMs
+			}
+		}
+	}
 	if m.CLI == GatewayCLI {
 		att.LeftOut = kernel.Excerpt(strings.TrimSpace(anyString(j.Result["left_out"])), 300)
 	}
@@ -1739,6 +1789,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			a.Model, a.Summary = cmp(escalated, auditModelName(m)), found.Summary
 			if m.CLI == GatewayCLI {
 				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
+			} else if servedOpenLLMs != "" && escalated == "" {
+				a.Model = servedOpenLLMs
 			}
 			if t, ok := j.Result["tokens"].(map[string]any); ok {
 				a.Tokens = t
@@ -1996,6 +2048,17 @@ func footprintFamilyExempt(a *CodeAudit) bool {
 	return a.Purpose == AuditFootprint && sonnetMeetsBar(a.Weakest)
 }
 
+// chainHasOpenLLMsBar reports whether chain contains a gateway/audit entry or
+// an opencode/openllms/* entry that carries a capability bar (WP-2538).
+func chainHasOpenLLMsBar(chain []AgentModel) bool {
+	for _, m := range chain {
+		if (m.CLI == GatewayCLI && m.Model == gatewayAuditModel) || (m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model)) {
+			return true
+		}
+	}
+	return false
+}
+
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
 // bar: all built-in bars (empty, reviewFloorBar, elevatedAuditBar,
 // trustedAuditBar) and any haiku/sonnet bar, but NOT custom bars explicitly
@@ -2079,19 +2142,31 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	return false
 }
 
+func (s *Service) auditSpentClaudeActive(ctx context.Context, owner int64, now time.Time) bool {
+	until, at, ok := s.auditSpent.activeEntryCLI(now, owner, claudeCLI)
+	if !ok {
+		return false
+	}
+	if owner != 0 && s.limitWasReset(ctx, owner, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}) {
+		s.auditSpent.clearCLI(owner, claudeCLI)
+		return false
+	}
+	return true
+}
+
 // auditModelSpent reports whether m is known to be usage-limited right now for
 // owner: either noted in auditSpent for m's exhaustion pool (claude, cursor,
 // antigravity:3p, antigravity:gemini; per cli/model for multi-provider CLIs
-// like opencode; WP-2570, WP-ADR178) or a quota window in m's pool reading
-// >=99% whose reset hasn't passed (WP-2514).
+// like opencode; WP-2570, WP-ADR178) or a quota window
+// in m's pool reading >=99% whose reset hasn't passed (unless the owner
+// explicitly turned Claude quota limits off via QuotaOffUntil; WP-2514, WP-2538).
 func (s *Service) auditModelSpent(ctx context.Context, owner int64, m AgentModel, now time.Time) bool {
 	if m.CLI == claudeCLI {
-		if until, at, ok := s.auditSpent.activeEntry(now, owner, m.CLI, m.Model); ok {
-			if owner != 0 && s.limitWasReset(ctx, owner, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}) {
-				s.auditSpent.clear(owner, m.CLI, m.Model)
-			} else {
-				return true
-			}
+		if s.auditSpentClaudeActive(ctx, owner, now) {
+			return true
+		}
+		if owner != 0 && s.claudeQuotaLimitsOffQ(ctx, s.db.R, owner, now) {
+			return false
 		}
 	} else if s.auditSpent.active(now, owner, m.CLI, m.Model) {
 		return true
@@ -4493,6 +4568,18 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
+	var verified map[ref]verifiedRejection
+	if state == "rejected" && asAgent {
+		var verr error
+		var refused int
+		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
+		if verr != nil {
+			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
+				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
+			}
+			return nil, verr
+		}
+	}
 	var refusedFindings int
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
@@ -4501,53 +4588,15 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		// through siblings (M1), and OpenLLMs /feedback receives exact verdicts
 		// for every family the gateway served (a Cursor fallback has no gateway
 		// task to report on) (WP-2067, WP-ADR167).
-		allRefs := slices.Clone(refs)
-		propagated := map[ref]bool{}
-		addLinked := func(q string, fid int64) error {
-			rows, qerr := t.QueryContext(ctx, q, fid)
-			if qerr != nil {
-				return qerr
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var sr ref
-				if err := rows.Scan(&sr.audit, &sr.n); err != nil {
-					return err
-				}
-				if !slices.Contains(allRefs, sr) {
-					allRefs = append(allRefs, sr)
-					propagated[sr] = true
-				}
-			}
-			return rows.Err()
-		}
-		for _, r := range refs {
-			var fid int64
-			if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).Scan(&fid); qerr != nil {
-				if errors.Is(qerr, sql.ErrNoRows) {
-					continue
-				}
-				return qerr
-			}
-			if err := addLinked(`SELECT sf.audit_id, sf.ordinal
-				FROM code_audit_finding_links l
-				JOIN code_audit_findings sf ON sf.id = l.sibling_finding_id
-				WHERE l.canonical_finding_id = ?`, fid); err != nil {
-				return err
-			}
-			if err := addLinked(`SELECT f.audit_id, f.ordinal
-				FROM code_audit_finding_links l0
-				JOIN code_audit_findings f ON f.id = l0.canonical_finding_id
-					OR f.id IN (SELECT l1.sibling_finding_id FROM code_audit_finding_links l1 WHERE l1.canonical_finding_id = l0.canonical_finding_id)
-				WHERE l0.sibling_finding_id = ?`, fid); err != nil {
-				return err
-			}
+		allRefs, propagated, err := expandLinkedFindings(ctx, t, refs)
+		if err != nil {
+			return err
 		}
 
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}
@@ -4835,7 +4884,7 @@ func (s *Service) hasRunnableOtherSlot(ctx context.Context, a *CodeAudit, repo *
 		} else if s.auditModelSpent(ctx, a.ownerID, x, now) {
 			continue
 		}
-		raw, _ := json.Marshal(auditJob(a, repo, x))
+		raw, _ := json.Marshal(auditJobForSlot(a, repo, x))
 		if s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
 			return true
 		}
@@ -4861,6 +4910,30 @@ func auditSpentPoolKey(cli, model string) string {
 	default:
 		return c + "/" + m
 	}
+}
+
+// auditJobForSlot builds the AgentJob for audit slot m, including OpenLLMs
+// capability-bar and family-exclusion fields on opencode/openllms/* slots so
+// both advanceAuditNow and hasRunnableOtherCLI validate the exact same
+// runner feature requirements (FeatureOpenLLMs, WP-2538).
+func auditJobForSlot(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
+	in := auditJob(a, repo, m)
+	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+		if a.Weakest != "" {
+			in.GatewayWeakest = a.Weakest
+			in.GatewayPaid = "fallback"
+		}
+		if a.targetFamily != "" {
+			for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
+				if !slices.Contains(in.GatewayExclude, g) && len(in.GatewayExclude) < 32 {
+					in.GatewayExclude = append(in.GatewayExclude, g)
+				}
+			}
+		} else if ex := authorFamilyExclude(a); len(ex) > 0 {
+			in.GatewayExclude = slices.Clone(ex)
+		}
+	}
+	return in
 }
 
 type auditSpentPoolMapKey struct {

@@ -164,12 +164,14 @@ func (s *Service) clearPRAuditDeferred(ctx context.Context, prID int64) {
 // prCIFailedOnHead reports whether CI on pr's current head is already known
 // to have failed (WP-2570, WP-ADR178). Draft PRs remain audited; only heads
 // whose CI has already failed defer routine PR audits until CI clears or a
-// new head is pushed.
+// new head is pushed. The failure only counts when the CI snapshot is known to
+// be for the current head: a record whose ciSHA is empty or still the
+// pre-push head carries a stale CIFailed, and must not defer the new head.
 func prCIFailedOnHead(pr *PullRequest) bool {
-	if pr == nil || pr.CIState != CIFailed {
+	if pr == nil || pr.CIState != CIFailed || pr.ciSHA == "" || pr.HeadSHA == "" {
 		return false
 	}
-	return pr.ciSHA == "" || sameSHA(pr.ciSHA, pr.HeadSHA)
+	return sameSHA(pr.ciSHA, pr.HeadSHA)
 }
 
 // requestPRAudit asks for the audit of a pull request's head, once. It runs

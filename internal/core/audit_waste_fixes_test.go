@@ -434,3 +434,24 @@ func TestAuditFootprintRoutesToNonScarceGatewayChain(t *testing.T) {
 		}
 	})
 }
+
+// A CIFailed snapshot that isn't known to be for the current head (empty
+// ciSHA, or still the pre-push head) must not defer the new head's audit.
+func TestPRCIFailedOnHeadIgnoresStaleSnapshot(t *testing.T) {
+	cases := []struct {
+		name string
+		pr   *PullRequest
+		want bool
+	}{
+		{"nil", nil, false},
+		{"failed on same head", &PullRequest{CIState: CIFailed, ciSHA: "aaaaaaa1", HeadSHA: "aaaaaaa1"}, true},
+		{"failed on old head after push", &PullRequest{CIState: CIFailed, ciSHA: "aaaaaaa1", HeadSHA: "bbbbbbb2"}, false},
+		{"failed with unknown ci sha", &PullRequest{CIState: CIFailed, HeadSHA: "bbbbbbb2"}, false},
+		{"passed", &PullRequest{CIState: CIPassed, ciSHA: "aaaaaaa1", HeadSHA: "aaaaaaa1"}, false},
+	}
+	for _, c := range cases {
+		if got := prCIFailedOnHead(c.pr); got != c.want {
+			t.Errorf("%s: prCIFailedOnHead = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
