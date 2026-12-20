@@ -464,8 +464,12 @@ func TestStopShipWithFallsBackToActiveProjectOwner(t *testing.T) {
 			t.Fatalf("stopShip: %v", err)
 		}
 		var disabledNotices, ownerNotices int
-		_ = a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, disabledActor.User.ID, NotifyAutopilot).Scan(&disabledNotices)
-		_ = a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices)
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, disabledActor.User.ID, NotifyAutopilot).Scan(&disabledNotices); err != nil {
+			t.Fatalf("count notices (disabledNotices): %v", err)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices); err != nil {
+			t.Fatalf("count notices (ownerNotices): %v", err)
+		}
 		if disabledNotices != 0 {
 			t.Fatalf("sent %d notices to disabled user, want 0", disabledNotices)
 		}
@@ -495,7 +499,9 @@ func TestStopShipWithFallsBackToActiveProjectOwner(t *testing.T) {
 			t.Fatalf("stopShip: %v", err)
 		}
 		var ownerNotices int
-		_ = a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%taskless stopped%'`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices)
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%taskless stopped%'`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices); err != nil {
+			t.Fatalf("count notices (ownerNotices): %v", err)
+		}
 		if ownerNotices != 1 {
 			t.Fatalf("sent %d notices to active project owner for taskless round, want 1", ownerNotices)
 		}
@@ -526,7 +532,9 @@ func TestStopShipWithFallsBackToActiveProjectOwner(t *testing.T) {
 			t.Fatalf("stopShip: %v", err)
 		}
 		var ownerNotices int
-		_ = a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%renamed project stopped%'`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices)
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%renamed project stopped%'`, a.admin.User.ID, NotifyAutopilot).Scan(&ownerNotices); err != nil {
+			t.Fatalf("count notices (ownerNotices): %v", err)
+		}
 		if ownerNotices != 1 {
 			t.Fatalf("sent %d notices to active project owner after project key rename, want 1", ownerNotices)
 		}
@@ -1835,7 +1843,7 @@ func TestAudit5342Regressions(t *testing.T) {
 			shipForge: g,
 			ownToken:  f.token,
 			botToken:  f.botToken,
-			ownLogin:  "jess",
+			ownLogin:  "robin",
 			botLogin:  "agent-bot",
 			botDown:   true,
 		}
