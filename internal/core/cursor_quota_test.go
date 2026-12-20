@@ -291,6 +291,62 @@ func TestCursorQuotaPaceStandaloneSelfCalibration(t *testing.T) {
 		}
 	})
 
+	// c10780: with no in-memory cooldown (a restart), the audit rows alone must
+	// keep the pool exhausted when a Cursor audit that was already running
+	// finishes just after the usage-limit error; one that finishes after
+	// cursorResetMinGap shows Cursor answering again.
+	t.Run("in-flight audit finishing after spent does not hide the exhaustion", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		uid := se.admin.User.ID
+		c1 := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 20_000_000, nil, c1)
+		spent1 := time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditLimited, "cursor/grok-4.7-high", 0, []AuditAttempt{
+			{Model: "cursor/grok-4.7-high", Outcome: "spent", At: spent1.UnixMilli()},
+		}, spent1)
+		c2 := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 2_000_000, nil, c2)
+
+		spent2 := c2.Add(15 * 24 * time.Hour)
+		insertCursorTestAudit(t, se, uid, AuditLimited, "cursor/grok-4.7-high", 0, []AuditAttempt{
+			{Model: "cursor/grok-4.7-high", Outcome: "spent", At: spent2.UnixMilli()},
+		}, spent2)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 1_000_000, nil, spent2.Add(5*time.Minute))
+		if _, _, active := se.s.auditSpent.activeEntryCLI(spent2.Add(10*time.Minute), uid, "cursor"); active {
+			t.Fatal("test invariant: no in-memory Cursor cooldown")
+		}
+		p := se.s.CursorQuotaPace(se.ctx, uid, spent2.Add(10*time.Minute))
+		if p.Kind != PoolPaceExhausted || p.Source != PoolPaceSourceTokenEstimate {
+			t.Fatalf("an in-flight audit finishing 5m after spent must leave the pool Exhausted, got %+v", p)
+		}
+
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 1_000_000, nil, spent2.Add(cursorResetMinGap+5*time.Minute))
+		p = se.s.CursorQuotaPace(se.ctx, uid, spent2.Add(cursorResetMinGap+10*time.Minute))
+		if p.Kind == PoolPaceExhausted || p.Kind == PoolPaceUnknown {
+			t.Fatalf("a Cursor audit answered %v after spent must end the exhaustion, got %+v", cursorResetMinGap+5*time.Minute, p)
+		}
+	})
+
+	t.Run("completed Cursor audit without token counts declines to estimate", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		uid := se.admin.User.ID
+		c1 := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 20_000_000, nil, c1)
+		spentAt := time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "gateway/grok", 0, []AuditAttempt{
+			{Model: "cursor/grok-4.7-high", Outcome: "spent", At: spentAt.UnixMilli()},
+			{Model: "gateway/grok", Outcome: "answered", At: spentAt.Add(time.Minute).UnixMilli()},
+		}, spentAt.Add(time.Minute))
+		c2 := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 2_000_000, nil, c2)
+		now := c2.Add(15 * 24 * time.Hour)
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 0, nil, now.Add(-time.Hour))
+		p := se.s.CursorQuotaPace(se.ctx, uid, now)
+		if p.Kind != PoolPaceUnknown {
+			t.Fatalf("unweighted done audit must make the estimate Unknown, got %+v", p)
+		}
+	})
+
 	t.Run("multi-cycle EWMA adapts to plan capacity changes", func(t *testing.T) {
 		se := newShipEnv(t, "forgejo")
 		uid := se.admin.User.ID

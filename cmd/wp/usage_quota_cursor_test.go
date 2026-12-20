@@ -6,6 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -194,5 +197,47 @@ func TestCursorUsageHandlesMissingBinaryAndMetadataOnly(t *testing.T) {
 	}
 	if n := syncCursorQuota(context.Background(), c, 0); n != 0 {
 		t.Fatalf("metadata-only about output sent = %d, want 0", n)
+	}
+}
+
+// c10779: a `usage` form that exits 0 without a readable usage report (text
+// from a CLI that ignores the flag, or JSON with no usage in it) does not end
+// the probe: the next form, then `about --format json`, still run.
+func TestCursorUsageProbeSkipsUnreadableUsageOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake cursor-agent is a shell script")
+	}
+	const help = "Usage: cursor-agent [options]\n\nCommands:\n  usage  Show plan usage\n  about  Show version\n"
+	const report = `{"autoPercentUsed": 42, "billingCycleEnd": "2099-01-10T00:00:00Z"}`
+	for _, tc := range []struct {
+		name, usageFormat, usageJSON, about string
+		wantPct                             float64
+	}{
+		{"text from --format json, report from --json", "Plan usage: 42%", report, `{"cliVersion":"1"}`, 42},
+		{"text from both usage forms, report from about", "Plan usage: 42%", "Plan usage: 42%", `{"autoPercentUsed": 17, "billingCycleEnd": "2099-01-10T00:00:00Z"}`, 17},
+		{"JSON without usage from both forms, report from about", `{"error":"unknown option"}`, `{}`, `{"autoPercentUsed": 9, "billingCycleEnd": "2099-01-10T00:00:00Z"}`, 9},
+		{"report from --format json wins", report, "Plan usage: 1%", `{"autoPercentUsed": 1, "billingCycleEnd": "2099-01-10T00:00:00Z"}`, 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := "#!/bin/sh\ncase \"$1 $2\" in\n" +
+				"'--help '*) printf '" + help + "' ;;\n" +
+				"'usage --format') echo '" + tc.usageFormat + "' ;;\n" +
+				"'usage --json') echo '" + tc.usageJSON + "' ;;\n" +
+				"'about --format') echo '" + tc.about + "' ;;\n" +
+				"*) exit 2 ;;\nesac\n"
+			if err := os.WriteFile(filepath.Join(dir, cliBinaries["cursor"]), []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			out, err := runCursorUsage(context.Background())
+			if err != nil {
+				t.Fatalf("runCursorUsage: %v", err)
+			}
+			sample, err := parseCursorUsageQuota(out)
+			if err != nil || sample == nil || sample.Monthly == nil || sample.Monthly.Percent != tc.wantPct {
+				t.Fatalf("probe output %q parsed to %+v (%v), want %v%%", out, sample, err, tc.wantPct)
+			}
+		})
 	}
 }

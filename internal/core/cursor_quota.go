@@ -239,6 +239,9 @@ type cursorAuditEvent struct {
 	done   bool
 	spent  bool
 	tokens float64
+	// unweighted marks a done audit whose token payload gave no usable weight,
+	// so its real quota use is unknown rather than zero.
+	unweighted bool
 }
 
 func (s *Service) cursorTokenEstimatePace(
@@ -286,14 +289,20 @@ func (s *Service) cursorTokenEstimatePace(
 	}
 	var points []donePoint
 	var latestPeriodSpent time.Time
+	unweightedDone := 0
 	for _, ev := range events {
 		if ev.at.Before(periodStart) || ev.at.After(now) {
 			continue
 		}
 		if ev.done {
 			usedTokens += ev.tokens
+			if ev.unweighted {
+				unweightedDone++
+			}
 			points = append(points, donePoint{at: ev.at, cum: usedTokens})
-			latestPeriodSpent = time.Time{}
+			if cursorAnsweredAfterSpent(ev.at, latestPeriodSpent) {
+				latestPeriodSpent = time.Time{}
+			}
 		}
 		if ev.spent {
 			latestPeriodSpent = ev.at
@@ -334,6 +343,23 @@ func (s *Service) cursorTokenEstimatePace(
 			PeriodEnd:   periodEnd,
 			Source:      PoolPaceSourceTokenEstimate,
 			Reason:      "no live Cursor quota reading or observed exhaustion cycle yet",
+			UsedTokens:  math.Round(usedTokens),
+		}
+	}
+
+	// A completed Cursor audit with no usable token payload consumed quota we
+	// cannot measure; reporting a low % would be wrong (and could open the
+	// surplus window), so decline to estimate.
+	if unweightedDone > 0 {
+		return PoolPace{
+			Pool:        QuotaPoolCursor,
+			Kind:        PoolPaceUnknown,
+			UsedPct:     0,
+			TargetPct:   round1(targetPct),
+			PeriodStart: periodStart,
+			PeriodEnd:   periodEnd,
+			Source:      PoolPaceSourceTokenEstimate,
+			Reason:      fmt.Sprintf("%d completed Cursor audit(s) this period have no usable token counts", unweightedDone),
 			UsedTokens:  math.Round(usedTokens),
 		}
 	}
@@ -406,11 +432,13 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 		}
 		rowAt := msTime(atMS)
 		if status == AuditDone && isCursorModel(model) {
+			w := weightedCursorTokens(tokensStr)
 			events = append(events, cursorAuditEvent{
-				id:     auditID,
-				at:     rowAt,
-				done:   true,
-				tokens: weightedCursorTokens(tokensStr),
+				id:         auditID,
+				at:         rowAt,
+				done:       true,
+				tokens:     w,
+				unweighted: w <= 0,
 			})
 		}
 		var attempts []AuditAttempt
@@ -426,7 +454,13 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 			sawCursorAttempt = true
 			if att.Outcome == "spent" {
 				spentAt := rowAt
-				if att.At > 0 && att.At <= nowMS {
+				if att.At > 0 {
+					if att.At < sinceMS || att.At > nowMS {
+						// Outside the history window: not evidence for this
+						// period, and must not read as a fresh reset.
+						spentRecorded = true
+						continue
+					}
 					spentAt = msTime(att.At)
 				}
 				events = append(events, cursorAuditEvent{id: auditID, at: spentAt, spent: true})
@@ -459,6 +493,15 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 		return 0
 	})
 	return events, nil
+}
+
+// cursorAnsweredAfterSpent reports whether a Cursor audit that finished at
+// doneAt shows the pool answering again after the usage-limit error at
+// spentAt. One that finishes within cursorResetMinGap of the error was already
+// in flight when the limit hit, so it neither ends the exhaustion nor starts a
+// new billing period.
+func cursorAnsweredAfterSpent(doneAt, spentAt time.Time) bool {
+	return !spentAt.IsZero() && doneAt.Sub(spentAt) >= cursorResetMinGap
 }
 
 type cursorCalibration struct {
@@ -494,7 +537,7 @@ func calibrateCursorCycles(events []cursorAuditEvent) cursorCalibration {
 	const cursorCycleMaxSpan = 32 * 24 * time.Hour
 
 	for _, ev := range events {
-		if ev.done && cycleSpent && ev.at.Sub(lastSpentAt) >= cursorResetMinGap {
+		if ev.done && cycleSpent && cursorAnsweredAfterSpent(ev.at, lastSpentAt) {
 			// Observed spent -> done transition: previous cycle ended, new
 			// billing period began.
 			flushCycle()
