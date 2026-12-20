@@ -136,7 +136,7 @@ func isEstimate(body map[string]any) bool {
 var namedGatewayModels = []string{"opencode/muse-spark-*", "opencode/nemotron-*-ultra-free", "opencode/space-bunny-free", "opencode/mimo-*-flash-free", "free"}
 
 func gatewayClient() *httpLLM {
-	return &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(10 * time.Second)}
+	return &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
 }
 
 func TestGatewayClient(t *testing.T) {
@@ -687,7 +687,7 @@ func TestGatewayLive(t *testing.T) {
 	if key == "" || base == "" {
 		t.Skip("LLM_GATEWAY_API_KEY or LLM_GATEWAY_URL not set")
 	}
-	c := &httpLLM{http: EgressPolicy{}.client(3 * time.Minute)}
+	c := &httpLLM{http: EgressPolicy{}.Client(3 * time.Minute)}
 	p := &AIProvider{Kind: "openai", BaseURL: gatewayBase(base), apiKey: key}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()

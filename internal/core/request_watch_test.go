@@ -88,7 +88,7 @@ func TestStaleRequestClosesWhenItsBranchMerges(t *testing.T) {
 
 func TestRequestClosesWhenIssueDoneAndURLAnswers(t *testing.T) {
 	be := newBabysitEnv(t)
-	be.s.envs.http = EgressPolicy{AllowLoopback: true}.client(5 * time.Second)
+	be.s.envs.http = EgressPolicy{AllowLoopback: true}.Client(5 * time.Second)
 	status := http.StatusServiceUnavailable
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
 	defer srv.Close()

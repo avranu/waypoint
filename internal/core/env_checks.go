@@ -43,7 +43,7 @@ type envRunner struct {
 }
 
 func newEnvRunner(p EgressPolicy) *envRunner {
-	return &envRunner{http: p.client(envCheckTimeout), kick: make(chan struct{}, 1)}
+	return &envRunner{http: p.Client(envCheckTimeout), kick: make(chan struct{}, 1)}
 }
 
 // kickEnvChecks wakes the worker: something changed that wants a look soon.
