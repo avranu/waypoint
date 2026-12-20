@@ -127,10 +127,22 @@ func ciLineReason(state, endReason, note string) string {
 		return "checks failed"
 	case endRefused:
 		return "refused by the forge"
+	case endReadyFailed:
+		return "couldn't mark ready"
 	case endNoMerge:
 		return "merge unverified"
 	case endHeadMoved:
 		return "head moved"
+	case endHeadMovedAhead:
+		return "head moved ahead"
+	case endHeadLeftLine:
+		return "head left line"
+	case endHeadAddedAhead:
+		return "head added ahead"
+	case endFrontMergedOutside:
+		return "front merged outside"
+	case endReordered:
+		return "reordered"
 	case endBaseMoved:
 		return "base moved"
 	case endLineChanged:
@@ -202,9 +214,10 @@ type ciLineAcc struct {
 }
 
 type ciLineRun struct {
-	day  string
-	rows int
-	used bool
+	day   string
+	rows  int
+	batch bool
+	used  bool
 }
 
 func newCILineDay(date string) CILineDay {
@@ -352,18 +365,25 @@ func (s *Service) CILine(ctx context.Context, actor *Actor, in CILineInput) (*CI
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	type liveCand struct {
+		r     stackRow
+		heads []stackHead
+		batch bool
+	}
+	var liveMulti []liveCand
 	for _, r := range stacks {
 		created := msTime(r.created)
+		var heads []stackHead
+		_ = json.Unmarshal([]byte(r.heads), &heads)
+		multi := r.pos >= 0 && len(heads) > 1
+		isBatch := rowsOf[strconv.FormatInt(r.forge, 10)+"|"+r.repo+"|"+r.branch] > 1 || multi
 		if !r.ended {
 			if p := byPR[r.prID]; p != nil && p.Stack == nil {
-				var heads []stackHead
-				_ = json.Unmarshal([]byte(r.heads), &heads)
-				name := cmp(r.base, "the base")
-				for _, h := range heads {
-					name += fmt.Sprintf(" + #%d", h.Number)
-				}
-				p.Stack = &CILineLive{Branch: r.branch, Heads: name, State: r.state, AgeSec: max(0, int64(now.Sub(created).Seconds())),
-					Batch: rowsOf[strconv.FormatInt(r.forge, 10)+"|"+r.repo+"|"+r.branch] > 1}
+				p.Stack = &CILineLive{Branch: r.branch, Heads: formatLineHeads(r.base, heads), State: r.state, AgeSec: max(0, int64(now.Sub(created).Seconds())),
+					Batch: isBatch}
+			}
+			if multi {
+				liveMulti = append(liveMulti, liveCand{r: r, heads: heads, batch: isBatch})
 			}
 		}
 		if created.Before(from) {
@@ -383,6 +403,7 @@ func (s *Service) CILine(ctx context.Context, actor *Actor, in CILineInput) (*CI
 			a.runs[r.branch] = run
 		}
 		run.rows++
+		run.batch = run.batch || multi
 		run.used = run.used || used
 		if r.ended {
 			reason := ciLineReason(r.state, r.endReason, r.note)
@@ -393,11 +414,25 @@ func (s *Service) CILine(ctx context.Context, actor *Actor, in CILineInput) (*CI
 			a.notes[reason][r.note]++
 		}
 	}
+	// Post-WP-1659 multi-head candidates have one row keyed by the last head's
+	// pr_id; attach the smallest covering live candidate to any earlier armed
+	// rider that has no candidate of its own.
+	slices.SortStableFunc(liveMulti, func(a, b liveCand) int { return len(a.heads) - len(b.heads) })
+	for _, c := range liveMulti {
+		created := msTime(c.r.created)
+		name := formatLineHeads(c.r.base, c.heads)
+		for _, h := range c.heads {
+			if p := byPR[h.PRID]; p != nil && p.Stack == nil {
+				p.Stack = &CILineLive{Branch: c.r.branch, Heads: name, State: c.r.state, AgeSec: max(0, int64(now.Sub(created).Seconds())),
+					Batch: c.batch}
+			}
+		}
+	}
 	for _, a := range accs {
 		for _, run := range a.runs {
 			day := a.byDate[run.day]
 			day.Runs++
-			if run.rows > 1 {
+			if run.rows > 1 || run.batch {
 				day.Batches++
 			}
 			if run.used {
@@ -539,6 +574,15 @@ type scanPlus struct {
 }
 
 func (p scanPlus) Scan(dest ...any) error { return p.sc.Scan(append(dest, p.extra...)...) }
+
+// formatLineHeads names a candidate's heads as "main + #7 + #8".
+func formatLineHeads(base string, heads []stackHead) string {
+	name := cmp(base, "the base")
+	for _, h := range heads {
+		name += fmt.Sprintf(" + #%d", h.Number)
+	}
+	return name
+}
 
 // finishCILineDay sets the ratios a day's counts give.
 func finishCILineDay(d *CILineDay) {
