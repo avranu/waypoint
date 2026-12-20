@@ -681,7 +681,7 @@ const (
 //     no longer has them) and proof says a job of it failed first
 //     (commitFailed): a check Waypoint read as failed-then-stopped at its
 //     commit, or the merge line's candidate there failed, and no other run
-//     there can be the one that proof is of (ciCommitProofOwners);
+//     there can be the one that proof is of (ciCommitProof);
 //   - unverified otherwise. Counting those as failures would call every
 //     stopped run red, and dropping them silently would hide every fail-fast
 //     failure whose log is gone, so they are counted apart.
@@ -1193,7 +1193,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		reran := sk != "" && (aux.manualReruns[sk] > 0 || aux.candReruns[sk])
 		firstPass := status == "success" && !hadPriorWFSHAFailure &&
 			!earlierFailed && !earlierUnverified && !reran
-		firstUnverified := unverified || (earlierUnverified && !earlierFailed && !reran)
+		firstUnverified := unverified || (earlierUnverified && !reran)
 		if ((counted && !firstPass) || unverified) && wfSHAKey != "" {
 			priorFailedWFSHA[wfSHAKey] = true
 		}
