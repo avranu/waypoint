@@ -323,6 +323,34 @@ func TestLabelsAndPublishEvent(t *testing.T) {
 	}
 }
 
+// A rename that collides is the caller's mistake (Invalid); any other failure
+// of the write is the store's and must reach the caller as it is.
+func TestUpdateLabelRenameErrors(t *testing.T) {
+	r := newRig(t, Hooks{})
+	p := r.createProject(t, r.admin, "Tags", "TAG")
+	a, b := "alpha", "beta"
+	la, err := r.svc.CreateLabel(r.Ctx, r.admin, p.Key, LabelInput{Name: &a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.svc.CreateLabel(r.Ctx, r.admin, p.Key, LabelInput{Name: &b}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.svc.UpdateLabel(r.Ctx, r.admin, la.ID, LabelInput{Name: &b}); !kernel.IsInvalid(err) {
+		t.Errorf("rename onto an existing label = %v, want Invalid", err)
+	}
+
+	if _, err := r.K.DB.W.ExecContext(r.Ctx, `CREATE TRIGGER labels_rename_fails BEFORE UPDATE OF name ON labels
+		BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`); err != nil {
+		t.Fatal(err)
+	}
+	c := "gamma"
+	err = r.svc.UpdateLabel(r.Ctx, r.admin, la.ID, LabelInput{Name: &c})
+	if err == nil || kernel.IsInvalid(err) || !strings.Contains(err.Error(), "disk on fire") {
+		t.Errorf("rename failing in the store = %v, want the store's own error", err)
+	}
+}
+
 func TestStallPolicyValidateAndSettings(t *testing.T) {
 	if err := DefaultStallPolicy.Validate(); err != nil {
 		t.Fatalf("DefaultStallPolicy invalid: %v", err)
