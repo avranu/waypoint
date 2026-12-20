@@ -771,6 +771,15 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			result["poll_calls"] = n
 		}
 	}
+	if drv != nil && drv.servedModel != nil {
+		if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+			if opencode.IsOpenLLMs(sm) {
+				result["served_model"] = sm
+			} else {
+				result["served_model"] = openLLMsProviderPrefix + sm
+			}
+		}
+	}
 	if preConflict != nil && len(preConflict.files) > 0 {
 		result["pre_round_conflicts"] = preConflict.files
 	}
