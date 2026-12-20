@@ -2225,8 +2225,10 @@ func decisionWord(decision, state string) string {
 // the caller's write transaction, recording convertedToRef in requests.result
 // JSON (WP-ADR172). Only a direct person who can decide the request may
 // convert it (WP-ADR96): agents, agent shells, sessions, scoped jobs, and
-// automations are always rejected. Callers should call s.tellDecision(ctx, r.ID)
-// after the write transaction commits so the asking session is notified.
+// automations are always rejected. This is the Wave 1 prerequisite consumed by
+// Service.ConvertRequestToBugReport (WP-2531); callers should invoke
+// s.tellDecision(ctx, r.ID) after the write transaction commits so the asking
+// session is notified.
 func (s *Service) markRequestConvertedTx(ctx context.Context, t *tx, actor *Actor, requestID int64, convertedToRef, note string) (*Request, error) {
 	if t == nil {
 		return nil, errors.New("markRequestConvertedTx requires a transaction")
@@ -2275,13 +2277,9 @@ func (s *Service) markRequestConvertedTx(ctx context.Context, t *tx, actor *Acto
 	r.Decision = RequestDecisionConvert
 	r.Note = note
 	r.Result = resObj
-	r.Quiet = r.quiet()
-	var delivered any
-	if r.Quiet {
-		delivered = now
-	}
-	res, err := t.ExecContext(ctx, `UPDATE requests SET state = ?, decision = ?, note = ?, result = ?, decided_by = ?, decided_at = ?, delivered_at = ?, snoozed_until = NULL, error = '', updated_at = ? WHERE id = ? AND state = 'open'`,
-		RequestConverted, RequestDecisionConvert, note, string(rawResult), actor.ID(), now, delivered, now, r.ID)
+	r.Quiet = false
+	res, err := t.ExecContext(ctx, `UPDATE requests SET state = ?, decision = ?, note = ?, result = ?, decided_by = ?, decided_at = ?, delivered_at = NULL, snoozed_until = NULL, error = '', updated_at = ? WHERE id = ? AND state = 'open'`,
+		RequestConverted, RequestDecisionConvert, note, string(rawResult), actor.ID(), now, now, r.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -2292,9 +2290,7 @@ func (s *Service) markRequestConvertedTx(ctx context.Context, t *tx, actor *Acto
 	r.DecidedBy = &decidedBy
 	decidedAt := msTime(now)
 	r.DecidedAt = &decidedAt
-	if r.Quiet {
-		r.DeliveredAt = &decidedAt
-	}
+	r.DeliveredAt = nil
 	r.SnoozedUntil = nil
 	r.Error = ""
 	r.UpdatedAt = decidedAt
@@ -2580,8 +2576,13 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 		if crossAgent && reason == "" {
 			return invalid("withdrawing another agent's moot question %s requires a reason (-m WHY)", r.Code)
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = CASE WHEN ? != '' THEN ? ELSE note END, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
-			reason, reason, now, now, r.ID); err != nil {
+		var decidedBy, decidedAt any
+		if ownerOverride {
+			decidedBy = actor.ID()
+			decidedAt = now
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = CASE WHEN ? != '' THEN ? ELSE note END, decided_by = ?, decided_at = ?, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
+			reason, reason, decidedBy, decidedAt, now, now, r.ID); err != nil {
 			return err
 		}
 		e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestWithdrawn, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
@@ -2589,7 +2590,7 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 		if crossAgent {
 			e.Data["withdrawn_by"] = actor.AgentName()
 		} else if ownerOverride && actor.User != nil && actor.User.Username != "" {
-			e.Data["withdrawn_by"] = actor.User.Username
+			e.Data["withdrawn_by_user"] = actor.User.Username
 		}
 		t.emit(e)
 		t.audit(AuditEntry{Action: "request.withdraw", Category: AuditApproval, ProjectID: derefInt(ptrInt(r.projectID)), TargetType: "request", TargetID: r.ID,

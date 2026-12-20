@@ -20,12 +20,34 @@ func TestWithdrawRequestOwnerAndAdminOrphaned(t *testing.T) {
 
 	owner := r.user("owner", false)
 	editor := r.user("editor", false)
+	otherProjOwner := r.user("otherowner", false)
 	outsider := r.user("outsider", false)
 	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "owner", "owner"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "editor", "editor"); err != nil {
 		t.Fatal(err)
+	}
+	otherProj := r.project(r.admin, "OtherProj", "kanban")
+	if err := r.s.SetMember(r.ctx, r.admin, otherProj.Key, "otherowner", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "otherowner", "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner withdrawal also works while the asking session is still live; it
+	// records DecidedBy for attribution and remains silent (not delivered on Stop).
+	liveQ := r.ask(RequestInput{Kind: RequestQuestion, Title: "Live session owner withdraw", Questions: choiceQ()})
+	gotLive, err := r.s.WithdrawRequest(r.ctx, owner, liveQ.Ref, "superseded while live")
+	if err != nil {
+		t.Fatalf("owner withdraw while session live: %v", err)
+	}
+	if gotLive.State != RequestWithdrawn || gotLive.DecidedBy == nil || gotLive.DecidedBy.Username != "owner" || gotLive.DecidedAt == nil {
+		t.Fatalf("live owner withdraw = state:%q decidedBy:%+v decidedAt:%v", gotLive.State, gotLive.DecidedBy, gotLive.DecidedAt)
+	}
+	if res := r.stop(); len(res.Deliver) != 0 {
+		t.Fatalf("owner-withdrawn request was delivered on Stop: %d", len(res.Deliver))
 	}
 
 	// File orphaned requests of several kinds (change, action, question) and
@@ -37,6 +59,10 @@ func TestWithdrawRequestOwnerAndAdminOrphaned(t *testing.T) {
 	})
 	act := r.ask(RequestInput{Kind: RequestAction, Title: "Orphaned action request"})
 	ownQ := r.ask(RequestInput{Kind: RequestQuestion, Title: "Agent self-withdraw empty reason", Questions: choiceQ()})
+	noteKeep := r.ask(RequestInput{Kind: RequestAction, Title: "Preserve existing note on empty withdraw"})
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET note = 'existing context' WHERE id = ?`, noteKeep.ID); err != nil {
+		t.Fatal(err)
+	}
 	personal, _, err := r.s.CreateRequest(r.ctx, agentActor(r.ana, "anthropic/claude-code"), RequestInput{
 		Kind:  RequestAction,
 		Title: "Personal orphaned action",
@@ -48,13 +74,29 @@ func TestWithdrawRequestOwnerAndAdminOrphaned(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Non-owner editor, outsider, and any non-direct-person identity on owner/admin
-	// accounts must remain forbidden from withdrawing ana's requests.
+	// Non-owner editor, owner of a DIFFERENT project (only editor here), outsider,
+	// and any non-direct-person identity on owner/admin accounts must remain
+	// forbidden from withdrawing ana's requests.
 	if _, err := r.s.WithdrawRequest(r.ctx, editor, chg.Ref, "cleanup"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("editor withdrew another user's request: got %v, want ErrForbidden", err)
 	}
+	if _, err := r.s.WithdrawRequest(r.ctx, otherProjOwner, chg.Ref, "cleanup"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("owner of another project withdrew r.p request: got %v, want ErrForbidden", err)
+	}
 	if _, err := r.s.WithdrawRequest(r.ctx, outsider, chg.Ref, "cleanup"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("outsider saw project request: got %v, want ErrNotFound", err)
+	}
+	// DecideRequest(done/dismiss) by non-person actors uses withdrawOwnOnly and
+	// must never allow owner/admin override.
+	adminShell := *r.admin
+	adminShell.AgentEnv = "anthropic/claude-code"
+	for _, op := range []string{"done", "dismiss"} {
+		if _, err := r.s.DecideRequest(r.ctx, &adminShell, chg.Ref, RequestDecision{Decision: op, Note: "nope"}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("admin agent-shell DecideRequest(%s) withdrew another user's request: got %v, want ErrForbidden", op, err)
+		}
+		if _, err := r.s.DecideRequest(r.ctx, agentActor(owner, "google/antigravity"), chg.Ref, RequestDecision{Decision: op, Note: "nope"}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("owner agent DecideRequest(%s) withdrew another user's request: got %v, want ErrForbidden", op, err)
+		}
 	}
 	for _, tc := range []struct {
 		name  string
@@ -85,7 +127,8 @@ func TestWithdrawRequestOwnerAndAdminOrphaned(t *testing.T) {
 	}
 
 	// Project owner (non-admin) withdraws orphaned change request with empty reason;
-	// event carries withdrawn_by and audit_log still records the withdrawal.
+	// request records DecidedBy/DecidedAt, event carries withdrawn_by_user (not
+	// agent-only withdrawn_by), and audit_log still records the withdrawal.
 	sub := r.s.Hub.Subscribe(r.ana.User.ID)
 	defer r.s.Hub.Unsubscribe(sub)
 
@@ -93,14 +136,16 @@ func TestWithdrawRequestOwnerAndAdminOrphaned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("project owner withdraw: %v", err)
 	}
-	if gotChg.State != RequestWithdrawn || gotChg.Decision != "withdraw" || gotChg.DeliveredAt == nil {
-		t.Fatalf("owner withdrawn request = %+v", gotChg)
+	if gotChg.State != RequestWithdrawn || gotChg.Decision != "withdraw" || gotChg.DeliveredAt == nil ||
+		gotChg.DecidedBy == nil || gotChg.DecidedBy.Username != "owner" || gotChg.DecidedAt == nil {
+		t.Fatalf("owner withdrawn request = %+v (decidedBy=%+v decidedAt=%v)", gotChg, gotChg.DecidedBy, gotChg.DecidedAt)
 	}
 	sawOwnerEvent := false
 	for {
 		select {
 		case ev := <-sub.C:
-			if ev.Kind == EvRequestUpdated && ev.Data["request"] == chg.ID && ev.Data["withdrawn_by"] == "owner" {
+			if ev.Kind == EvRequestUpdated && ev.Data["request"] == chg.ID &&
+				ev.Data["withdrawn_by_user"] == "owner" && ev.Data["withdrawn_by"] == nil {
 				sawOwnerEvent = true
 			}
 		default:
@@ -109,7 +154,7 @@ func TestWithdrawRequestOwnerAndAdminOrphaned(t *testing.T) {
 	}
 checkedOwnerEvent:
 	if !sawOwnerEvent {
-		t.Fatalf("EvRequestUpdated missing withdrawn_by=owner for request %d", chg.ID)
+		t.Fatalf("EvRequestUpdated missing withdrawn_by_user=owner (without agent withdrawn_by) for request %d", chg.ID)
 	}
 	var auditUserID int64
 	var auditAbout, auditDetail string
@@ -119,6 +164,12 @@ checkedOwnerEvent:
 	}
 	if auditUserID != owner.ID() || auditAbout != "anthropic/claude-code" || auditDetail != "" {
 		t.Fatalf("owner withdraw audit = user:%d about:%q detail:%q", auditUserID, auditAbout, auditDetail)
+	}
+
+	// Empty reason preserves any pre-existing note on the request (audit 836.1).
+	gotKeep, err := r.s.WithdrawRequest(r.ctx, owner, noteKeep.Ref, "")
+	if err != nil || gotKeep.Note != "existing context" {
+		t.Fatalf("empty-reason withdraw overwrote existing note: err=%v note=%q", err, gotKeep.Note)
 	}
 
 	// Global admin withdraws orphaned action request with a reason, and can also
@@ -399,6 +450,20 @@ checkedConvertEv:
 	// Second Stop does not redeliver already-delivered conversions.
 	if res2 := r.stop(); len(res2.Deliver) != 0 {
 		t.Fatalf("second Stop redelivered %d requests", len(res2.Deliver))
+	}
+
+	// Cover fallback formatting when ConvertedToRef is empty and decisionWord mapping.
+	fallback := DecisionsText([]*Request{{
+		Ref:   r.p.Key + ":R-99",
+		Kind:  RequestQuestion,
+		Title: "Fallback conversion",
+		State: RequestConverted,
+	}})
+	if !strings.Contains(fallback, "converted to a bug report for investigation by a person.") {
+		t.Fatalf("DecisionsText fallback = %q", fallback)
+	}
+	if decisionWord(RequestDecisionConvert, RequestConverted) != RequestConverted || decisionWord(RequestConverted, RequestConverted) != RequestConverted {
+		t.Fatalf("decisionWord for convert/converted = %q / %q", decisionWord(RequestDecisionConvert, RequestConverted), decisionWord(RequestConverted, RequestConverted))
 	}
 }
 
