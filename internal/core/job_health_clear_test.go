@@ -401,6 +401,16 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		emitAll()
 		e.s.CheckJobHealth(e.ctx)
 	}
+	// Five problems are persistent but a digest lists jobDigestMaxItems of them,
+	// so the one sorted last (the requests-source 499 streak; problemsToTell
+	// orders by source) was left out of the first digest and is told in the
+	// next one the 6h cooldown allows (WP-2516): notice #2.
+	if persistent := 5; persistent != jobDigestMaxItems+1 {
+		t.Fatalf("test assumes exactly one persistent problem beyond the digest cap: 5 problems, jobDigestMaxItems=%d; adjust the notice numbering below", jobDigestMaxItems)
+	}
+	if got := e.serverNotices(e.admin); len(got) != 2 || !strings.Contains(got[1], "GET /api/v1/tasks") {
+		t.Fatalf("expected notice #2 for the problem the first digest left out, got %d: %v", len(got), got)
+	}
 	for _, tgt := range []string{"Assistant/Tools", "Acme/android"} {
 		if p := e.problemOf("forge sync", "repo sync failed", tgt); p == nil || p.AckedAt != nil {
 			t.Fatalf("auto-acked too early for %s: %+v", tgt, p)
@@ -423,7 +433,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		e.s.log.WarnContext(ctx, "startup hiccup", "project", "WP", "err", errors.New("500"))
 	})
 	emitAll()
-	e.s.CheckJobHealth(e.ctx) // sends notice #2 for one-off, starts 6h cooldown
+	e.s.CheckJobHealth(e.ctx) // sends notice #3 for one-off, starts 6h cooldown
 	e.pass(2 * time.Hour)     // t = 196h (past 8d streak AND past 7d reminder, inside cooldown)
 	emitAll()
 	e.s.CheckJobHealth(e.ctx)
@@ -433,14 +443,14 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		}
 	}
 
-	// Advance past the 6h cooldown: 7d reminder fires (notice #3) AND permanent
+	// Advance past the 6h cooldown: 7d reminder fires (notice #4) AND permanent
 	// 404/410 problems are auto-acked right after it.
-	e.pass(5 * time.Hour) // t = 201h (7h since notice #2)
+	e.pass(5 * time.Hour) // t = 201h (7h since notice #3)
 	emitAll()
 	e.s.CheckJobHealth(e.ctx)
 	notices := e.serverNotices(e.admin)
-	if len(notices) != 3 || !strings.Contains(notices[2], "still unacknowledged") {
-		t.Fatalf("expected 7d reminder notice #3 before auto-ack, got %v", notices)
+	if len(notices) != 4 || !strings.Contains(notices[3], "still unacknowledged") {
+		t.Fatalf("expected 7d reminder notice #4 before auto-ack, got %v", notices)
 	}
 	for _, tgt := range []string{"Assistant/Tools", "Acme/android"} {
 		p := e.problemOf("forge sync", "repo sync failed", tgt)
@@ -469,7 +479,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	if p := e.problemOf("forge sync", "repo sync failed", "Assistant/Tools"); p == nil || p.AckedAt != nil || p.AckReason != "" {
 		t.Errorf("3525.5: auto-ack survived error class change to 500: %+v", p)
 	}
-	if got := e.serverNotices(e.admin); len(got) != 4 || !strings.Contains(got[3], "Assistant/Tools") {
+	if got := e.serverNotices(e.admin); len(got) != 5 || !strings.Contains(got[4], "Assistant/Tools") {
 		t.Errorf("3525.5: lifted auto-ack did not alert admins: %v", got)
 	}
 
