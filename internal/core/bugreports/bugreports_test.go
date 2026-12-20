@@ -1999,3 +1999,243 @@ func TestLongAgentNameClippedConsistently(t *testing.T) {
 		t.Fatalf("FixedPRID = %v, want nil for non-positive input", settled.FixedPRID)
 	}
 }
+
+// Audit 5372.1: pruning-resilient rejection bars must preserve unranked bars
+// (muse-spark, :free), stricter effort/version bars, and incomparable
+// cross-lineage bars across sighting pruning.
+func TestRejectionBarsSurvivePruningExactly(t *testing.T) {
+	h := newHarness(t)
+	pid := h.addProject(t, "WP")
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
+
+	mkAgent := func(model, effort string) *kernel.Actor {
+		t.Helper()
+		sid := h.addSession(t, robin.ID(), "test-agent")
+		if _, err := h.env.K.DB.W.ExecContext(h.env.Ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, model, sid); err != nil {
+			t.Fatal(err)
+		}
+		if effort != "" {
+			h.sessEffort[sid] = effort
+		}
+		return agentActor(robin, "test-agent", sid)
+	}
+	fileClear := func(a *kernel.Actor, path string) *Report {
+		t.Helper()
+		r, err := h.svc.CreateBugReport(h.env.Ctx, a, CreateInput{
+			ProjectKey: "WP",
+			Symptom:    "symptom for " + path,
+			Paths:      []Path{{Path: path}},
+		})
+		if err != nil {
+			t.Fatalf("create %s: %v", path, err)
+		}
+		if err := h.st.SetReportSafety(h.env.Ctx, kernel.SystemActor(), r.Report.ID, SafetyClear, nil, r.Report.SafetyHash); err != nil {
+			t.Fatal(err)
+		}
+		return r.Report
+	}
+	sight := func(a *kernel.Actor, code, text string) int64 {
+		t.Helper()
+		h.env.Advance(SightingCooldown + time.Minute)
+		res, err := h.svc.AddBugReportSighting(h.env.Ctx, a, "WP", code, SightingInput{EvidenceExcerpt: text})
+		if err != nil || res.Sighting == nil {
+			t.Fatalf("sighting %q on %s: %+v err=%v", text, code, res, err)
+		}
+		return res.Sighting.ID
+	}
+	assertPruned := func(sightingID int64) {
+		t.Helper()
+		var left int
+		if err := h.env.K.DB.R.QueryRowContext(h.env.Ctx, `SELECT COUNT(*) FROM bug_report_sightings WHERE id = ?`, sightingID).Scan(&left); err != nil || left != 0 {
+			t.Fatalf("sighting %d: left=%d err=%v, want pruned (0)", sightingID, left, err)
+		}
+	}
+
+	haiku := mkAgent("claude-haiku-5-5", "")
+	sonnet := mkAgent("claude-sonnet-5-5", "")
+	muse := mkAgent("muse-spark", "")
+	freeUnranked := mkAgent("acme-model:free", "")
+	opusBare := mkAgent("opus", "")
+	opus55 := mkAgent("claude-opus-5-5", "")
+	opus55Max := mkAgent("claude-opus-5-5", "max")
+	opus55Low := mkAgent("claude-opus-5-5", "low")
+	opus47 := mkAgent("claude-opus-4-7", "")
+	gpt52 := mkAgent("gpt-5.2-codex", "")
+	gpt50 := mkAgent("gpt-5.0-codex", "")
+	fable := mkAgent("claude-fable-5-2", "")
+
+	// 1. Unranked non-free sighting ("muse-spark", TierFlagship bar) must not be
+	// downgraded by subsequent haiku sightings and must block sonnet after pruning.
+	repMuse := fileClear(haiku, "prune_muse.go")
+	for i := range SightingKeepFirst {
+		sight(haiku, repMuse.Code, fmt.Sprintf("first %d", i))
+	}
+	museSID := sight(muse, repMuse.Code, "muse saw it")
+	for i := range SightingKeepLatest + 1 {
+		sight(haiku, repMuse.Code, fmt.Sprintf("later %d", i))
+	}
+	assertPruned(museSID)
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, sonnet, "WP", repMuse.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("sonnet rejecting pruned muse-spark sighting: err=%v, want ErrForbidden", err)
+	}
+	if s, err := h.svc.SettleBugReport(h.env.Ctx, opus55, "WP", repMuse.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.State != StateInvalid {
+		t.Fatalf("opus rejecting pruned muse-spark sighting: %+v err=%v", s, err)
+	}
+
+	// 2. Unranked ":free" sighting (TierMid bar) must not be downgraded by haiku
+	// sightings and must block haiku after pruning while allowing sonnet.
+	repFree := fileClear(haiku, "prune_free.go")
+	for i := range SightingKeepFirst {
+		sight(haiku, repFree.Code, fmt.Sprintf("first %d", i))
+	}
+	freeSID := sight(freeUnranked, repFree.Code, "free model saw it")
+	for i := range SightingKeepLatest + 1 {
+		sight(haiku, repFree.Code, fmt.Sprintf("later %d", i))
+	}
+	assertPruned(freeSID)
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, haiku, "WP", repFree.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("haiku rejecting pruned :free sighting: err=%v, want ErrForbidden", err)
+	}
+	if s, err := h.svc.SettleBugReport(h.env.Ctx, sonnet, "WP", repFree.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.State != StateInvalid {
+		t.Fatalf("sonnet rejecting pruned :free sighting: %+v err=%v", s, err)
+	}
+
+	// 3. Stricter effort sighting (opus 5.5 max on opus 5.5 empty-effort report)
+	// must survive pruning and block opus 5.5 low.
+	repEff := fileClear(opus55, "prune_effort.go")
+	for i := range SightingKeepFirst {
+		sight(haiku, repEff.Code, fmt.Sprintf("first %d", i))
+	}
+	effSID := sight(opus55Max, repEff.Code, "opus max saw it")
+	for i := range SightingKeepLatest + 1 {
+		sight(haiku, repEff.Code, fmt.Sprintf("later %d", i))
+	}
+	assertPruned(effSID)
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, opus55Low, "WP", repEff.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("opus low rejecting pruned opus max sighting: err=%v, want ErrForbidden", err)
+	}
+	if s, err := h.svc.SettleBugReport(h.env.Ctx, opus55Max, "WP", repEff.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.State != StateInvalid {
+		t.Fatalf("opus max rejecting pruned opus max sighting: %+v err=%v", s, err)
+	}
+
+	// 4. Stricter version sighting (claude-opus-5-5 on bare "opus" report) must
+	// survive pruning and block claude-opus-4-7.
+	repVer := fileClear(opusBare, "prune_version.go")
+	for i := range SightingKeepFirst {
+		sight(haiku, repVer.Code, fmt.Sprintf("first %d", i))
+	}
+	verSID := sight(opus55, repVer.Code, "opus 5.5 saw it")
+	for i := range SightingKeepLatest + 1 {
+		sight(haiku, repVer.Code, fmt.Sprintf("later %d", i))
+	}
+	assertPruned(verSID)
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, opus47, "WP", repVer.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("opus 4.7 rejecting pruned opus 5.5 sighting: err=%v, want ErrForbidden", err)
+	}
+
+	// 5. Incomparable cross-lineage sightings at the same tier (opus 5.5 + gpt-5.2-codex)
+	// must both survive pruning: neither opus 4.7 nor gpt-5.0-codex may reject.
+	repCross := fileClear(haiku, "prune_cross.go")
+	for i := range SightingKeepFirst {
+		sight(haiku, repCross.Code, fmt.Sprintf("first %d", i))
+	}
+	opusSID := sight(opus55, repCross.Code, "opus 5.5 saw it")
+	gptSID := sight(gpt52, repCross.Code, "gpt-5.2 saw it")
+	for i := range SightingKeepLatest + 1 {
+		sight(haiku, repCross.Code, fmt.Sprintf("later %d", i))
+	}
+	assertPruned(opusSID)
+	assertPruned(gptSID)
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, opus47, "WP", repCross.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("opus 4.7 rejecting pruned opus 5.5 + gpt-5.2 report: err=%v, want ErrForbidden", err)
+	}
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, gpt50, "WP", repCross.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("gpt-5.0 rejecting pruned opus 5.5 + gpt-5.2 report: err=%v, want ErrForbidden", err)
+	}
+	if s, err := h.svc.SettleBugReport(h.env.Ctx, fable, "WP", repCross.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.State != StateInvalid {
+		t.Fatalf("fable rejecting pruned opus 5.5 + gpt-5.2 report: %+v err=%v", s, err)
+	}
+}
+
+// Audit 5372.2: sightings from agent sessions with virtual/placeholder model
+// names (anything strength.IsUnrecorded returns true for) must not raise the
+// rejection bar to apex models, whether added via AddBugReportSighting or via
+// fingerprint collapse on CreateBugReport.
+func TestVirtualPlaceholderAgentSightingDoesNotRaiseRejectionBar(t *testing.T) {
+	h := newHarness(t)
+	pid := h.addProject(t, "WP")
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
+
+	haiku := agentActor(robin, "anthropic/claude-code", h.addSession(t, robin.ID(), "anthropic/claude-haiku-5-5"))
+	sonnet := agentActor(robin, "anthropic/claude-code", h.addSession(t, robin.ID(), "anthropic/claude-sonnet-5-5"))
+
+	placeholders := []string{
+		"unknown",
+		"free",
+		"code",
+		"audit",
+		"review",
+		"verify",
+		"review-verify",
+		"gateway/audit",
+		"opencode/openllms/free",
+	}
+
+	for i, modelName := range placeholders {
+		sid := h.addSession(t, robin.ID(), "virtual-agent")
+		if _, err := h.env.K.DB.W.ExecContext(h.env.Ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, modelName, sid); err != nil {
+			t.Fatal(err)
+		}
+		virt := agentActor(robin, "virtual-agent", sid)
+
+		// Path A: explicit AddBugReportSighting.
+		repA, err := h.svc.CreateBugReport(h.env.Ctx, haiku, CreateInput{
+			ProjectKey: "WP",
+			Symptom:    fmt.Sprintf("virtual sighting %d", i),
+			Paths:      []Path{{Path: fmt.Sprintf("virt_a_%d.go", i)}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.st.SetReportSafety(h.env.Ctx, kernel.SystemActor(), repA.Report.ID, SafetyClear, nil, repA.Report.SafetyHash); err != nil {
+			t.Fatal(err)
+		}
+		h.env.Advance(SightingCooldown + time.Minute)
+		if res, err := h.svc.AddBugReportSighting(h.env.Ctx, virt, "WP", repA.Report.Code, SightingInput{EvidenceExcerpt: "seen by " + modelName}); err != nil || res.Sighting == nil {
+			t.Fatalf("AddBugReportSighting(%q): %+v err=%v", modelName, res, err)
+		}
+		if s, err := h.svc.SettleBugReport(h.env.Ctx, sonnet, "WP", repA.Report.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.State != StateInvalid {
+			t.Fatalf("sonnet rejecting haiku report sighted by %q via AddSighting: %+v err=%v", modelName, s, err)
+		}
+
+		// Path B: fingerprint-colliding CreateBugReport.
+		pathB := fmt.Sprintf("virt_b_%d.go", i)
+		repB, err := h.svc.CreateBugReport(h.env.Ctx, haiku, CreateInput{
+			ProjectKey: "WP",
+			Symptom:    "panic: nil pointer dereference",
+			Kind:       KindCrash,
+			Paths:      []Path{{Path: pathB, Symbol: "Run"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.st.SetReportSafety(h.env.Ctx, kernel.SystemActor(), repB.Report.ID, SafetyClear, nil, repB.Report.SafetyHash); err != nil {
+			t.Fatal(err)
+		}
+		h.env.Advance(SightingCooldown + time.Minute)
+		collided, err := h.svc.CreateBugReport(h.env.Ctx, virt, CreateInput{
+			ProjectKey: "WP",
+			Symptom:    "panic: nil pointer dereference",
+			Kind:       KindCrash,
+			Paths:      []Path{{Path: pathB, Symbol: "Run"}},
+		})
+		if err != nil || !collided.Deduplicated {
+			t.Fatalf("colliding CreateBugReport(%q): %+v err=%v", modelName, collided, err)
+		}
+		if s, err := h.svc.SettleBugReport(h.env.Ctx, sonnet, "WP", repB.Report.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.State != StateInvalid {
+			t.Fatalf("sonnet rejecting haiku report sighted by %q via Create collision: %+v err=%v", modelName, s, err)
+		}
+	}
+}

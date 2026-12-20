@@ -209,6 +209,28 @@ func encodeStringSlice(xs []string) string {
 	return string(b)
 }
 
+func decodeFinderBars(raw string) ([]strength.Bar, error) {
+	if raw == "" || raw == "[]" {
+		return nil, nil
+	}
+	var out []strength.Bar
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("decode rejection_bars: %w", err)
+	}
+	return out, nil
+}
+
+func encodeFinderBars(bars []strength.Bar) (string, error) {
+	if len(bars) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(bars)
+	if err != nil {
+		return "", fmt.Errorf("encode rejection_bars: %w", err)
+	}
+	return string(b), nil
+}
+
 func sighterKey(userID int64, agent string) string {
 	return strconv.FormatInt(userID, 10) + ":" + agent
 }
@@ -345,13 +367,6 @@ func formatAuditDetail(action string, actor *kernel.Actor, model, effort, reason
 	return strings.Join(parts, " ")
 }
 
-// unrecordedModel is what the strongest-model tracker holds once a report or
-// one of its sightings came from an actor with no recorded model: a person, or
-// an agent the server can't place. strength.Compare reads it as an unrecorded
-// finder, which only an apex model may overrule, so the bar a pruned sighting
-// set is not lost with its row.
-const unrecordedModel = "unknown"
-
 // actorModel is the model and effort recorded for what actor writes, and that
 // model as the rejection seatbelt compares it. For a non-person actor it is
 // what the server has on record for its runner job or session
@@ -414,34 +429,16 @@ func (st *Store) sessionStamp(ctx context.Context, q kernel.Queryer, actor *kern
 	return st.roles.SessionStamp(ctx, q, actor)
 }
 
-// unplacedAgent reports whether actor is an agent the server can't place (model
-// is what actorModel gave for it, empty here). Its sighting is no evidence of
-// anyone's strength, so it neither raises the rejection bar nor counts against a
-// rejecter: otherwise one session-less agent could lock every open report in a
-// project to apex models. A person's sighting, and a report's own reporter,
-// still do (audit 5284.3).
+// unplacedAgent reports whether actor is an agent whose recorded model carries
+// no concrete model identity (empty or a virtual/placeholder route such as
+// "unknown", "free", "code", "audit", "gateway/audit", or
+// "opencode/openllms/free" — the exact set strength.IsUnrecorded defines). Its
+// sighting is no evidence of strength, so it neither raises the rejection bar
+// nor counts against a rejecter: otherwise one unplaced agent could lock every
+// open report in a project to apex models. A person's sighting, a system
+// sighting, and a report's own original reporter still set the bar.
 func unplacedAgent(actor *kernel.Actor, model string) bool {
-	return model == "" && !actor.ActsAsPerson() && !isSystemActor(actor)
-}
-
-// strongerModel returns whichever of (curModel, curEffort) and (candModel,
-// candEffort) represents the stronger model baseline for the rejection seatbelt.
-//
-// A side with no recorded model is the strongest there is, since only an apex
-// model may overrule it: it is kept as unrecordedModel, and nothing replaces it.
-func strongerModel(curModel, curEffort, candModel, candEffort string) (string, string) {
-	if curModel == unrecordedModel || candModel == "" {
-		return unrecordedModel, ""
-	}
-	if curModel == "" {
-		return candModel, candEffort
-	}
-	cur := strength.Parse(curModel, curEffort)
-	cand := strength.Parse(candModel, candEffort)
-	if v, _ := strength.Compare(cur, cand); v == strength.Weaker {
-		return candModel, candEffort
-	}
-	return curModel, curEffort
+	return !actor.ActsAsPerson() && !isSystemActor(actor) && strength.IsUnrecorded(model)
 }
 
 func (s *Service) resolveProjectRef(ctx context.Context, projectKey, ref string) (int64, string, int, error) {
@@ -946,7 +943,10 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 			return err
 		}
 		seenSightersJSON := encodeStringSlice([]string{sighterKey(actor.ID(), reporterAgent)})
-		strongModel, strongEffort := strongerModel("", "", reporterModel, reporterEffort)
+		rejectionBarsJSON, err := encodeFinderBars(strength.AddFinderBar(nil, strength.Parse(reporterModel, reporterEffort)))
+		if err != nil {
+			return err
+		}
 		stampSession, stampTask := st.sessionStamp(ctx, t, actor)
 		res, err := t.ExecContext(ctx, `INSERT INTO bug_reports(
 			project_id, number, fingerprint,
@@ -958,7 +958,7 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 			origin_issue_id, origin_depth, session_id, session_issue_id,
 			safety_verdict, safety_flags, safety_hash, safety_released_by, safety_released_at,
 			state, related_report_id,
-			sighting_count, distinct_sighters, seen_sighters, strongest_model, strongest_effort,
+			sighting_count, distinct_sighters, seen_sighters, rejection_bars,
 			first_seen_at, last_seen_at, last_seen_commit,
 			created_at, updated_at
 		) VALUES (
@@ -971,7 +971,7 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 			?,?,?,?,
 			?,'[]',?,?,?,
 			'open',?,
-			1,1,?,?,?,
+			1,1,?,?,
 			?,?,?,
 			?,?
 		)`,
@@ -984,7 +984,7 @@ func (st *Store) Create(ctx context.Context, actor *kernel.Actor, projectID int6
 			kernel.NullInt(in.OriginIssueID), originDepth, stampSession, stampTask,
 			safetyVerdict, safetyHash, safetyRelBy, safetyRelAt,
 			relatedReportID,
-			seenSightersJSON, strongModel, strongEffort,
+			seenSightersJSON, rejectionBarsJSON,
 			nowMS, nowMS, commitSHA,
 			nowMS, nowMS,
 		)
@@ -1138,11 +1138,11 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 	}
 	sightingHash := SightingSafetyHash(in.EvidenceExcerpt)
 
-	// Load pruning-resilient sighter set and strongest model trackers.
-	var seenJSON, curStrongModel, curStrongEffort string
+	// Load pruning-resilient sighter set and non-dominated finder rejection bars.
+	var seenJSON, barsJSON string
 	if err := t.QueryRowContext(ctx,
-		`SELECT seen_sighters, strongest_model, strongest_effort FROM bug_reports WHERE id = ?`,
-		rep.ID).Scan(&seenJSON, &curStrongModel, &curStrongEffort); err != nil {
+		`SELECT seen_sighters, rejection_bars FROM bug_reports WHERE id = ?`,
+		rep.ID).Scan(&seenJSON, &barsJSON); err != nil {
 		return nil, err
 	}
 	seenList := decodeStringSlice(seenJSON)
@@ -1152,9 +1152,16 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 		seenList = append(seenList, sk)
 		distinctIncr = 1
 	}
-	nextStrongModel, nextStrongEffort := curStrongModel, curStrongEffort
+	bars, err := decodeFinderBars(barsJSON)
+	if err != nil {
+		return nil, err
+	}
 	if !unplacedAgent(actor, reporterModel) {
-		nextStrongModel, nextStrongEffort = strongerModel(curStrongModel, curStrongEffort, reporterModel, reporterEffort)
+		bars = strength.AddFinderBar(bars, strength.Parse(reporterModel, reporterEffort))
+	}
+	nextBarsJSON, err := encodeFinderBars(bars)
+	if err != nil {
+		return nil, err
 	}
 
 	stampSession, stampTask := st.sessionStamp(ctx, t, actor)
@@ -1202,15 +1209,14 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 		SET sighting_count = sighting_count + 1,
 		    distinct_sighters = distinct_sighters + ?,
 		    seen_sighters = ?,
-		    strongest_model = ?,
-		    strongest_effort = ?,
+		    rejection_bars = ?,
 		    last_seen_at = ?,
 		    last_seen_commit = ?,
 		    state = ?,
 		    stale_reason = ?,
 		    updated_at = ?
 		WHERE id = ?`,
-		distinctIncr, encodeStringSlice(seenList), nextStrongModel, nextStrongEffort,
+		distinctIncr, encodeStringSlice(seenList), nextBarsJSON,
 		nowMS, nextCommit, nextState, nextStaleReason, nowMS, rep.ID); err != nil {
 		return nil, err
 	}
@@ -1529,16 +1535,19 @@ func (st *Store) checkDuplicateCycleTx(ctx context.Context, t *kernel.Tx, source
 }
 
 func (st *Store) checkRejectionStrengthTx(ctx context.Context, t *kernel.Tx, rep *Report, rejecter strength.Model) error {
-	// 1. Check against the persisted strongest model tracker (survives sighting pruning).
-	var strongModel, strongEffort string
+	// 1. Check against the persisted non-dominated finder bars (survives sighting pruning).
+	var barsJSON string
 	if err := t.QueryRowContext(ctx,
-		`SELECT strongest_model, strongest_effort FROM bug_reports WHERE id = ?`,
-		rep.ID).Scan(&strongModel, &strongEffort); err != nil {
+		`SELECT rejection_bars FROM bug_reports WHERE id = ?`,
+		rep.ID).Scan(&barsJSON); err != nil {
 		return err
 	}
-	if strongModel != "" || strongEffort != "" {
-		m := strength.Parse(strongModel, strongEffort)
-		if v, reason := strength.Compare(rejecter, m); v == strength.Weaker {
+	bars, err := decodeFinderBars(barsJSON)
+	if err != nil {
+		return err
+	}
+	if len(bars) > 0 {
+		if v, reason := strength.CheckFinderBars(rejecter, bars); v == strength.Weaker {
 			return kernel.Forbidden("cannot reject %s as invalid: %s", rep.Ref, reason)
 		}
 	}
@@ -1562,7 +1571,7 @@ func (st *Store) checkRejectionStrengthTx(ctx context.Context, t *kernel.Tx, rep
 		if err := rows.Scan(&mod, &eff, &agent); err != nil {
 			return err
 		}
-		if mod == "" && agent != "" { // an unplaced agent's sighting sets no bar
+		if agent != "" && strength.IsUnrecorded(mod) { // an unplaced agent's sighting sets no bar
 			continue
 		}
 		m := strength.Parse(mod, eff)
