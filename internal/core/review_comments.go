@@ -1379,7 +1379,8 @@ func (s *Service) loadCommentsOpt(ctx context.Context, actor *Actor, ids []strin
 		if byPerson {
 			return nil, nil, invalid("%s waits for a person (%s); an agent can't change that", rc.Ref, rc.Verdict)
 		}
-		if refuseDealt && guard && actor.IsAgent() && rc.Dealt && !(allowFixProgress && (rc.Verdict == VerdictAccepted || rc.Verdict == VerdictPartial || rc.Verdict == VerdictFixing)) {
+		inProgress := allowFixProgress && (rc.Verdict == VerdictAccepted || rc.Verdict == VerdictPartial || rc.Verdict == VerdictFixing)
+		if refuseDealt && guard && actor.IsAgent() && rc.Dealt && !inProgress {
 			return nil, nil, invalid("%s is already settled (%s); skip it, or run wp pr reopen %s first to change it", rc.Ref, rc.Verdict, rc.Ref)
 		}
 		out = append(out, rc)
