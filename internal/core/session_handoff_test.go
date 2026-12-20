@@ -641,3 +641,47 @@ func TestAgentResumeWithoutTransitionPersistsHandoff(t *testing.T) {
 		t.Errorf("AgentResume returned text diverging from persisted snapshot:\nmsg=%s\npersisted=%s", msg, latest.CompactText)
 	}
 }
+
+// With no key and no session of its own, a caller's task is the one its
+// agent holds; of two it is a guess, and a snapshot saved on a guess carries
+// the caller's checkout into another task's record (audit #5181.4).
+func TestSessionHandoffRefusesToGuessAmongHeldTasks(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "App", "")
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := e.issue(e.admin, IssueInput{Project: p.Key, Title: "First held"})
+	second := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Second held"})
+	if _, err := e.s.AgentTake(e.ctx, ag, first.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	co := &HandoffCheckout{Branch: "feat/first", Worktree: "/work/first", Files: []string{"M first.go"}, FileCount: 1, HasStatus: true}
+	st, err := e.s.SaveSessionHandoff(e.ctx, ag, SessionHandoffInput{Checkout: co})
+	if err != nil || st.IssueKey != first.Key {
+		t.Fatalf("the one held task: got %+v, %v; want %s", st, err, first.Key)
+	}
+
+	if _, err := e.s.AgentTake(e.ctx, ag, second.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.s.SaveSessionHandoff(e.ctx, ag, SessionHandoffInput{Checkout: co}); err == nil ||
+		!strings.Contains(err.Error(), first.Key) || !strings.Contains(err.Error(), second.Key) {
+		t.Fatalf("two held tasks and no key: got %+v, %v; want a refusal naming both", st, err)
+	}
+	if st, err := e.s.GetSessionHandoff(e.ctx, ag, "", co, 0); err == nil || !strings.Contains(err.Error(), "which task?") {
+		t.Fatalf("reading with two held tasks and no key: got %+v, %v; want a refusal", st, err)
+	}
+	if latest, err := e.s.LatestSessionHandoff(e.ctx, ag, second.Key); err != nil || latest != nil {
+		t.Fatalf("the refused save left a snapshot on %s: %+v, %v", second.Key, latest, err)
+	}
+	// Named, either is saved.
+	if st, err := e.s.SaveSessionHandoff(e.ctx, ag, SessionHandoffInput{IssueKey: second.Key, Checkout: co}); err != nil || st.IssueKey != second.Key {
+		t.Fatalf("named task: got %+v, %v", st, err)
+	}
+}

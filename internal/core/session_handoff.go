@@ -508,7 +508,8 @@ func (s *Service) filterHandoffForActor(ctx context.Context, q queryer, actor *A
 }
 
 // resolveHandoffIssue resolves ref, or falls back to the caller's active session
-// issue or currently claimed accessible issue when ref is empty.
+// issue or the one accessible issue its agent holds when ref is empty; with
+// several held and none the session's, it refuses rather than pick one.
 func (s *Service) resolveHandoffIssue(ctx context.Context, q queryer, actor *Actor, ref string, role int) (*Issue, error) {
 	if strings.TrimSpace(ref) != "" {
 		i, _, err := s.getIssueFor(ctx, q, actor, ref, role, false)
@@ -537,14 +538,39 @@ func (s *Service) resolveHandoffIssue(ctx context.Context, q queryer, actor *Act
 		if actor.HidesDrafts() {
 			cond += ` AND draft = 0`
 		}
-		var issueID int64
-		err := q.QueryRowContext(ctx, `SELECT id FROM issues WHERE `+cond+` ORDER BY claimed_at DESC, id DESC LIMIT 1`, args...).Scan(&issueID)
-		if err == nil && issueID > 0 {
-			i, _, err := s.getIssueFor(ctx, q, actor, itoa64(issueID), role, false)
-			return i, err
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// The one task the agent holds is its task. Of several, the newest is
+		// a guess, and a snapshot saved on a guess carries the caller's
+		// checkout into another task's record: the caller names it instead
+		// (audit #5181.4).
+		rows, err := q.QueryContext(ctx, `SELECT id FROM issues WHERE `+cond+` ORDER BY claimed_at DESC, id DESC LIMIT 2`, args...)
+		if err != nil {
 			return nil, err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			ids = append(ids, id)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+		var held []*Issue
+		for _, id := range ids {
+			i, _, err := s.getIssueFor(ctx, q, actor, itoa64(id), role, false)
+			if err != nil {
+				return nil, err
+			}
+			held = append(held, i)
+		}
+		switch len(held) {
+		case 1:
+			return held[0], nil
+		case 2:
+			return nil, invalid("which task? %s holds more than one (%s, %s among them) and this session has none of its own; pass a task key (e.g. `wp session state %s`)", id, held[0].Key, held[1].Key, held[0].Key)
 		}
 	}
 	return nil, invalid("no active task found for this session; pass a task key (e.g. `wp session state WP-123`)")

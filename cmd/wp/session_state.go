@@ -58,8 +58,22 @@ func cmdSessionState(c *cli, args []string) error {
 	var key string
 	if len(pos) == 1 {
 		key = strings.TrimSpace(pos[0])
-	} else if k, _, kerr := c.currentKey(nil); kerr == nil {
-		key = k
+	} else {
+		// The task taken here. With none on record the server answers for
+		// the session's own task; with several, which one this checkout's
+		// snapshot belongs to is the caller's to say, not a guess to save
+		// under (audit #5181.4).
+		keys := c.heldKeys()
+		if len(keys) > 1 {
+			keys = c.stillHeld(keys)
+		}
+		switch len(keys) {
+		case 0:
+		case 1:
+			key = keys[0]
+		default:
+			return c.usage("which issue? Give its KEY: you hold %s", strings.Join(keys, ", "))
+		}
 	}
 
 	cwd, _ := os.Getwd()
@@ -155,10 +169,16 @@ func localHandoffCheckout(cwd string) *core.HandoffCheckout {
 	if head, err := gitIn(top, "rev-parse", "HEAD"); err == nil {
 		co.HeadSHA = strings.TrimSpace(head)
 	}
+	// The tree the work is in now. When git can't write it, only a clean
+	// checkout is known to be HEAD's tree: with files uncommitted the tree is
+	// unknown, and HEAD's would mark evidence recorded on the commit as
+	// matching work it never ran on (audit #5181.2).
 	if tree := workingTree(); tree != "" {
 		co.TreeHash = tree
-	} else if tree, err := gitIn(top, "rev-parse", "HEAD^{tree}"); err == nil {
-		co.TreeHash = strings.TrimSpace(tree)
+	} else if cs.FileCount == 0 {
+		if tree, err := gitIn(top, "rev-parse", "HEAD^{tree}"); err == nil {
+			co.TreeHash = strings.TrimSpace(tree)
+		}
 	}
 	return co
 }
