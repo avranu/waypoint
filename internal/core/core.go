@@ -116,6 +116,9 @@ type Service struct {
 	// finding threads against the findings' state changes (lockThreads).
 	threadLocks keyedMutex
 
+	// snapshots shares periodic review health snapshot builds and holds their deadlines (WP-2608).
+	snapshots snapshotRuns
+
 	k              *kernel.Kernel
 	mailer         *email.Mailer        // no access checks: automation sends through it
 	users          *users.Store         // no access checks: sign-in, and what other domains need
