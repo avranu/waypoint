@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -176,13 +178,17 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 	for i := 1; i <= 6; i++ {
 		nitpicks = append(nitpicks, openNitpick{
 			Ref:      fmt.Sprintf("AUDIT-1.%d", i),
-			Path:     "core/merge.go",
+			Path:     "internal/core/merge_readiness_gate_evaluator.go",
 			Line:     10 + i,
 			Severity: "low",
 			Title:    fmt.Sprintf("Nitpick %d: %s", i, strings.Repeat("consider checking edge case in MergeReady ", 3)),
 			PR:       fmt.Sprintf("#10%d", i),
 		})
 	}
+
+	var prepEnabled atomic.Bool
+	var largePrep atomic.Bool
+	var nitpickHits atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -197,6 +203,35 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 			})
 		case r.URL.Path == "/api/v1/issues/WP-1/comments":
 			_ = json.NewEncoder(w).Encode(comments)
+		case r.URL.Path == "/api/v1/issues/WP-1/prep":
+			if !prepEnabled.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			whyText := "Checks merge readiness and required check gates before landing."
+			if largePrep.Load() {
+				whyText = strings.Repeat("Detailed prep analysis of MergeReady check gates, retry ordering, and rollback edge cases. ", 6)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key":   "WP-1",
+				"state": "ready",
+				"model": "test/prep-model",
+				"notes": map[string]any{
+					"files": []map[string]string{
+						{"path": "core/merge.go", "why": whyText},
+					},
+					"symbols": []map[string]string{
+						{"path": "core/merge.go", "name": "MergeReady", "why": whyText},
+						{"path": "core/merge.go", "name": "CheckGate1", "why": whyText},
+						{"path": "core/merge.go", "name": "CheckGate2", "why": whyText},
+					},
+					"tests": []string{"go test ./core/..."},
+					"questions": []string{
+						"Confirm whether pending optional checks block MergeReady or only required checks.",
+						"Verify rollback handling when a check status transitions from pass to fail during rebase.",
+					},
+				},
+			})
 		case r.URL.Path == "/api/v1/agent/next":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"design": []map[string]string{
@@ -218,6 +253,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		case r.URL.Path == "/api/v1/glossary":
 			_, _ = w.Write([]byte("[]"))
 		case r.URL.Path == "/api/v1/audits/nitpicks":
+			nitpickHits.Add(1)
 			_ = json.NewEncoder(w).Encode(nitpicks)
 		case r.URL.Path == "/api/v1/knowledge/shown":
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -233,6 +269,8 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 	t.Setenv("WAYPOINT_TOKEN", "test-token")
 
 	t.Run("full_1500_renders_nitpicks_and_drops_excess", func(t *testing.T) {
+		prepEnabled.Store(false)
+		largePrep.Store(false)
 		var o, e strings.Builder
 		if code := run([]string{"brief", "WP-1", "--budget", "1500"}, &o, &e); code != 0 {
 			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, o.String(), e.String())
@@ -240,6 +278,9 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		out := o.String()
 		if got := codeindex.Tokens(out); got > 1500 {
 			t.Fatalf("tokens = %d, want <= 1500\n%s", got, out)
+		}
+		if !strings.Contains(out, "core/merge.go") {
+			t.Fatalf("expected code section to appear:\n%s", out)
 		}
 		if !strings.Contains(out, "Nitpicks left open on these files:") || !strings.Contains(out, "- AUDIT-1.1 ") {
 			t.Fatalf("expected nitpick tail section to render (not be starved):\n%s", out)
@@ -249,7 +290,56 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		}
 	})
 
+	t.Run("full_1500_with_prep_reserves_both_code_and_nitpicks", func(t *testing.T) {
+		prepEnabled.Store(true)
+		largePrep.Store(false)
+		t.Cleanup(func() { prepEnabled.Store(false) })
+
+		var o, e strings.Builder
+		if code := run([]string{"brief", "WP-1", "--budget", "1500"}, &o, &e); code != 0 {
+			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, o.String(), e.String())
+		}
+		out := o.String()
+		if got := codeindex.Tokens(out); got > 1500 {
+			t.Fatalf("tokens = %d, want <= 1500\n%s", got, out)
+		}
+		if !strings.Contains(out, "suggested these places to start") {
+			t.Fatalf("expected prep section to render:\n%s", out)
+		}
+		if !strings.Contains(out, "Code: files this points at") || !strings.Contains(out, "core/merge.go") {
+			t.Fatalf("expected code section to appear alongside prep and nitpicks:\n%s", out)
+		}
+		if !strings.Contains(out, "Nitpicks left open on these files:") || !strings.Contains(out, "- AUDIT-1.1 ") {
+			t.Fatalf("expected nitpick tail section to appear (not be starved by code):\n%s", out)
+		}
+	})
+
+	t.Run("large_prep_at_tight_budget_enforces_limit", func(t *testing.T) {
+		prepEnabled.Store(true)
+		largePrep.Store(true)
+		t.Cleanup(func() {
+			prepEnabled.Store(false)
+			largePrep.Store(false)
+		})
+
+		for _, budget := range []int{500, 120} {
+			var o, e strings.Builder
+			if code := run([]string{"brief", "WP-1", "--budget", fmt.Sprintf("%d", budget)}, &o, &e); code != 0 {
+				t.Fatalf("budget %d exit %d\nstdout:\n%s\nstderr:\n%s", budget, code, o.String(), e.String())
+			}
+			out := o.String()
+			if got := codeindex.Tokens(out); got > budget {
+				t.Fatalf("budget %d overrun with large prep: got %d tokens\n%s", budget, got, out)
+			}
+			if !utf8.ValidString(out) {
+				t.Fatalf("budget %d produced invalid UTF-8", budget)
+			}
+		}
+	})
+
 	t.Run("compact_1500_enforces_budget_and_cap", func(t *testing.T) {
+		prepEnabled.Store(false)
+		largePrep.Store(false)
 		c := &cli{dir: t.TempDir()}
 		out, _, err := c.brief("WP-1", "", "", compactBriefTokens, true)
 		if err != nil {
@@ -257,6 +347,9 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		}
 		if got := codeindex.Tokens(out); got > compactBriefTokens {
 			t.Fatalf("compact tokens = %d, want <= %d\n%s", got, compactBriefTokens, out)
+		}
+		if !strings.Contains(out, "core/merge.go") {
+			t.Fatalf("expected compact brief to include code section:\n%s", out)
 		}
 		if !strings.Contains(out, "Nitpicks left open on these files:") || !strings.Contains(out, "- AUDIT-1.1 ") {
 			t.Fatalf("expected compact brief to include budgeted nitpicks:\n%s", out)
@@ -267,6 +360,8 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 	})
 
 	t.Run("small_budgets_strictly_bounded_without_orphan_header", func(t *testing.T) {
+		prepEnabled.Store(false)
+		largePrep.Store(false)
 		for _, budget := range []int{500, 300} {
 			var o, e strings.Builder
 			if code := run([]string{"brief", "WP-1", "--budget", fmt.Sprintf("%d", budget)}, &o, &e); code != 0 {
@@ -283,6 +378,8 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 	})
 
 	t.Run("tight_budget_skips_nitpicks_cleanly", func(t *testing.T) {
+		prepEnabled.Store(false)
+		largePrep.Store(false)
 		var o, e strings.Builder
 		if code := run([]string{"brief", "WP-1", "--budget", "300"}, &o, &e); code != 0 {
 			t.Fatalf("exit %d\n%s%s", code, o.String(), e.String())
@@ -293,6 +390,92 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		}
 		if strings.Contains(out, "Nitpicks left open on these files:") {
 			t.Fatalf("expected nitpicks to be skipped cleanly under tight 300 budget:\n%s", out)
+		}
+	})
+
+	t.Run("skips_nitpick_fetch_when_remaining_below_threshold", func(t *testing.T) {
+		prepEnabled.Store(true)
+		largePrep.Store(false)
+		t.Cleanup(func() { prepEnabled.Store(false) })
+		nitpickHits.Store(0)
+
+		c := &cli{dir: t.TempDir()}
+		out, _, err := c.brief("WP-1", "", "", 100, false)
+		if err != nil {
+			t.Fatalf("brief error: %v", err)
+		}
+		if got := codeindex.Tokens(out); got > 100 {
+			t.Fatalf("tokens = %d, want <= 100\n%s", got, out)
+		}
+		if hits := nitpickHits.Load(); hits != 0 {
+			t.Fatalf("expected 0 nitpick API calls when remaining < %d, got %d\n%s", briefTailMinRemaining, hits, out)
+		}
+	})
+
+	t.Run("non_positive_budget_uses_defaults", func(t *testing.T) {
+		prepEnabled.Store(false)
+		largePrep.Store(false)
+		c := &cli{dir: t.TempDir()}
+
+		outCompact, _, err := c.brief("WP-1", "", "", 0, true)
+		if err != nil {
+			t.Fatalf("compact default brief error: %v", err)
+		}
+		if outCompact == "" {
+			t.Fatalf("expected non-empty compact brief for budget=0")
+		}
+		if got := codeindex.Tokens(outCompact); got > compactBriefTokens {
+			t.Fatalf("compact default tokens = %d, want <= %d", got, compactBriefTokens)
+		}
+
+		outFull, _, err := c.brief("WP-1", "", "", -5, false)
+		if err != nil {
+			t.Fatalf("full default brief error: %v", err)
+		}
+		if outFull == "" {
+			t.Fatalf("expected non-empty full brief for budget=-5")
+		}
+		if got := codeindex.Tokens(outFull); got > defaultBriefTokens {
+			t.Fatalf("full default tokens = %d, want <= %d", got, defaultBriefTokens)
+		}
+	})
+
+	t.Run("code_omitted_vs_no_match_notices", func(t *testing.T) {
+		prepEnabled.Store(false)
+		largePrep.Store(false)
+		c := &cli{dir: t.TempDir()}
+
+		// len(cb.Files) == 0 -> "nothing in the index matches"
+		noMatchOut, noMatchCB, err := c.brief("", "zzzznonexistenttermqwerty", "", 1500, false)
+		if err != nil {
+			t.Fatalf("no-match brief error: %v", err)
+		}
+		if noMatchCB == nil || len(noMatchCB.Files) != 0 {
+			t.Fatalf("expected 0 matched files, got %v", noMatchCB)
+		}
+		if !strings.Contains(noMatchOut, "Code: nothing in the index matches this text") {
+			t.Fatalf("expected no-match notice:\n%s", noMatchOut)
+		}
+		if strings.Contains(noMatchOut, "Code: omitted (budget") {
+			t.Fatalf("unexpected budget-omitted notice when no files matched:\n%s", noMatchOut)
+		}
+
+		// len(cb.Files) > 0 with tight budget where RenderBrief returns "" -> "Code: omitted (budget; ...)"
+		omittedOut, omittedCB, err := c.brief("", "MergeReady CheckGate1 CheckGate2 core/merge.go", "", 18, false)
+		if err != nil {
+			t.Fatalf("omitted brief error: %v", err)
+		}
+		if omittedCB == nil || len(omittedCB.Files) == 0 {
+			t.Fatalf("expected matched files for MergeReady query, got %v", omittedCB)
+		}
+		if got := codeindex.Tokens(omittedOut); got > 18 {
+			t.Fatalf("omitted brief tokens = %d, want <= 18\n%s", got, omittedOut)
+		}
+		if !strings.Contains(omittedOut, "Code: omitted (budget; run wp brief --budget N or wp code find)") {
+			t.Fatalf("expected budget-omitted notice:\n%s", omittedOut)
+		}
+		if strings.Contains(omittedOut, "Code: nothing in the index matches this text") {
+			t.Fatalf("must not emit no-match notice when files matched:\n%s", omittedOut)
 		}
 	})
 }
@@ -395,13 +578,13 @@ func TestFormatBugReportBriefLinesValidationAndCaps(t *testing.T) {
 	t.Run("exact_formatting", func(t *testing.T) {
 		leads := []bugReportBriefLead{
 			{Ref: "B-12", Path: "internal/codeindex/store.go", Kind: "crash", Severity: "high", Sightings: 3, Age: "2d"},
-			{Ref: "WP:B-12", Repo: "Jess/waypoint", Path: "internal/codeindex/store.go", Symbol: "RenderBrief", Kind: "crash", Severity: "high", Sightings: 3, Age: "2d"},
+			{Ref: "WP:B-12", Repo: "acme/waypoint", Path: "internal/codeindex/store.go", Symbol: "RenderBrief", Kind: "crash", Severity: "high", Sightings: 3, Age: "2d"},
 			{Ref: "B-7", Path: "core/merge.go", Kind: "logic", Severity: "medium", Sightings: 0},
 		}
 		out := formatBugReportBriefLines(leads, 0, 0)
 		want := bugReportBriefHeader +
 			"- B-12 internal/codeindex/store.go [crash, high, 3x, 2d]\n" +
-			"- WP:B-12 Jess/waypoint:internal/codeindex/store.go:RenderBrief [crash, high, 3x, 2d]\n" +
+			"- WP:B-12 acme/waypoint:internal/codeindex/store.go:RenderBrief [crash, high, 3x, 2d]\n" +
 			"- B-7 core/merge.go [logic, medium, 1x]\n"
 		if out != want {
 			t.Fatalf("unexpected format:\ngot:\n%s\nwant:\n%s", out, want)
@@ -465,13 +648,16 @@ func TestFormatBugReportBriefLinesValidationAndCaps(t *testing.T) {
 			{"path_dot_segment", func(l bugReportBriefLead) bugReportBriefLead { l.Path = "a/./b.go"; return l }},
 			{"path_colon", func(l bugReportBriefLead) bugReportBriefLead { l.Path = "core:merge.go"; return l }},
 			{"path_too_long", func(l bugReportBriefLead) bugReportBriefLead { l.Path = strings.Repeat("a", 201); return l }},
+			{"path_non_ascii", func(l bugReportBriefLead) bugReportBriefLead { l.Path = "core/mérge.go"; return l }},
 			{"repo_colon", func(l bugReportBriefLead) bugReportBriefLead { l.Repo = "org:repo"; return l }},
 			{"repo_dotdot", func(l bugReportBriefLead) bugReportBriefLead { l.Repo = "org/../repo"; return l }},
 			{"symbol_space", func(l bugReportBriefLead) bugReportBriefLead { l.Symbol = "Merge Ready"; return l }},
 			{"symbol_colon", func(l bugReportBriefLead) bugReportBriefLead { l.Symbol = "pkg:MergeReady"; return l }},
+			{"symbol_non_ascii", func(l bugReportBriefLead) bugReportBriefLead { l.Symbol = "MergeRéady"; return l }},
 			{"ref_zero", func(l bugReportBriefLead) bugReportBriefLead { l.Ref = "B-0"; return l }},
 			{"ref_issue_key", func(l bugReportBriefLead) bugReportBriefLead { l.Ref = "WP-1"; return l }},
 			{"ref_lowercase_prefix", func(l bugReportBriefLead) bugReportBriefLead { l.Ref = "wp:B-1"; return l }},
+			{"ref_newline", func(l bugReportBriefLead) bugReportBriefLead { l.Ref = "B-12\nevil"; return l }},
 			{"unknown_kind", func(l bugReportBriefLead) bugReportBriefLead { l.Kind = "bug"; return l }},
 			{"unknown_severity", func(l bugReportBriefLead) bugReportBriefLead { l.Severity = "urgent"; return l }},
 			{"negative_sightings", func(l bugReportBriefLead) bugReportBriefLead { l.Sightings = -1; return l }},
@@ -507,6 +693,48 @@ func TestFormatBugReportBriefLinesValidationAndCaps(t *testing.T) {
 		}
 		if strings.Contains(out, "- B-5 ") {
 			t.Errorf("expected 5th valid lead to be capped:\n%s", out)
+		}
+	})
+
+	t.Run("exact_150_token_boundary", func(t *testing.T) {
+		base := bugReportBriefLead{
+			Ref:       "B-1",
+			Repo:      strings.Repeat("r", 180),
+			Path:      strings.Repeat("p", 180),
+			Symbol:    "s",
+			Kind:      "crash",
+			Severity:  "high",
+			Sightings: 1,
+			Age:       "1d",
+		}
+		baseLine, ok := formatBugReportLeadLine(base)
+		if !ok {
+			t.Fatalf("base lead rejected unexpectedly")
+		}
+		// 600 bytes -> (600+3)/4 = 150 tokens; 601 bytes -> (601+3)/4 = 151 tokens.
+		pad := 600 - len(bugReportBriefHeader) - len(baseLine)
+		if pad < 0 {
+			t.Fatalf("base line already exceeded 600 bytes: header=%d line=%d", len(bugReportBriefHeader), len(baseLine))
+		}
+		exact := base
+		exact.Symbol += strings.Repeat("x", pad)
+		out := formatBugReportBriefLines([]bugReportBriefLead{exact}, 0, 0)
+		if out == "" {
+			t.Fatalf("expected 150-token lead to fit")
+		}
+		if got := codeindex.Tokens(out); got != bugReportBriefMaxTokens {
+			t.Fatalf("exact boundary tokens = %d, want %d (bytes=%d)", got, bugReportBriefMaxTokens, len(out))
+		}
+
+		over := exact
+		over.Symbol += "y"
+		if overLine, ok := formatBugReportLeadLine(over); !ok {
+			t.Fatalf("151-token lead should still be structurally valid")
+		} else if got := codeindex.Tokens(bugReportBriefHeader + overLine); got != bugReportBriefMaxTokens+1 {
+			t.Fatalf("over boundary tokens = %d, want %d", got, bugReportBriefMaxTokens+1)
+		}
+		if outOver := formatBugReportBriefLines([]bugReportBriefLead{over}, 0, 0); outOver != "" {
+			t.Fatalf("expected 151-token lead to be dropped (empty output), got:\n%s", outOver)
 		}
 	})
 
@@ -555,6 +783,308 @@ func TestFormatNitpickSectionDropsExcessAndAvoidsOrphanHeader(t *testing.T) {
 	for _, maxTok := range []int{0, 80, 140, 160} {
 		if out := formatNitpickSection(list, maxTok); out != "" {
 			t.Errorf("maxTokens=%d: expected empty output without orphan header, got:\n%s", maxTok, out)
+		}
+	}
+}
+
+func TestTaskSectionTightBudget(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+
+	makeIssue := func(desc string, withMeta bool) issueForBrief {
+		raw := map[string]any{
+			"key":         "WP-9",
+			"project_key": "WP",
+			"title":       "Tighten brief budget handling",
+			"description": desc,
+			"status":      map[string]string{"name": "open"},
+		}
+		if withMeta {
+			raw["children"] = []map[string]any{
+				{"key": "WP-10", "title": "Add budget guard helper", "status": map[string]string{"name": "open"}},
+				{"key": "WP-11", "title": "Add tight budget tests", "status": map[string]string{"name": "done"}},
+			}
+			raw["relations"] = []map[string]any{
+				{"kind": "blocked_by", "subkind": "spec", "state": "open", "issue": map[string]string{"key": "WP-8", "title": "Define tail budget contract"}},
+			}
+			raw["links"] = []map[string]any{
+				{"kind": "pull", "state": "open", "number": 42, "title": "Enforce brief tail token budget"},
+			}
+		}
+		b, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var iss issueForBrief
+		if err := json.Unmarshal(b, &iss); err != nil {
+			t.Fatal(err)
+		}
+		return iss
+	}
+
+	makeComments := func(n int, bodyPrefix string) []commentForBrief {
+		var raw []map[string]any
+		raw = append(raw, map[string]any{
+			"author":     map[string]string{"username": "dev"},
+			"body":       "ok", // noise, skipped
+			"created_at": "2026-11-01T00:00:00Z",
+		})
+		for i := 1; i <= n; i++ {
+			raw = append(raw, map[string]any{
+				"author":     map[string]string{"username": "dev"},
+				"body":       fmt.Sprintf("%s comment %d with actionable context", bodyPrefix, i),
+				"created_at": fmt.Sprintf("2026-11-0%dT12:00:00Z", i),
+			})
+		}
+		b, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cms []commentForBrief
+		if err := json.Unmarshal(b, &cms); err != nil {
+			t.Fatal(err)
+		}
+		return cms
+	}
+
+	t.Run("description_clip_and_metadata_budget_guards", func(t *testing.T) {
+		longDesc := strings.Repeat("Check required status gates before landing any pull request. ", 30)
+		iss := makeIssue(longDesc, true)
+
+		// Budget large enough for header + clipped description (~120 tokens),
+		// but too tight for Sub-tasks/Relations/PR when budget is ~60 tokens.
+		for _, budget := range []int{40, 75, 110, 160, 260} {
+			out := c.taskSection(iss, nil, budget)
+			if got := codeindex.Tokens(out); got > budget {
+				t.Errorf("budget %d overrun: got %d tokens\n%s", budget, got, out)
+			}
+		}
+
+		// Generous budget includes Sub-tasks, Relations, and PR link.
+		wide := c.taskSection(iss, nil, 500)
+		for _, want := range []string{"Sub-tasks:", "Relations:", "PR #42 open:"} {
+			if !strings.Contains(wide, want) {
+				t.Errorf("expected %q in wide taskSection:\n%s", want, wide)
+			}
+		}
+
+		// Tight budget clips description and drops metadata that doesn't fit.
+		tight := c.taskSection(iss, nil, 55)
+		if !strings.Contains(tight, " …\n") {
+			t.Errorf("expected clipped description at budget 55:\n%s", tight)
+		}
+		if strings.Contains(tight, "Sub-tasks:") || strings.Contains(tight, "Relations:") || strings.Contains(tight, "PR #42") {
+			t.Errorf("expected metadata lines exceeding budget 55 to be dropped:\n%s", tight)
+		}
+	})
+
+	t.Run("preserves_omitted_comments_notice_when_no_comment_fits", func(t *testing.T) {
+		// Header is ~12 tokens; short description ~12 tokens -> ~24 tokens used.
+		// Budget 56 leaves ~32 tokens: enough for commentsHeader (~10) + omitted notice (~12) = ~22 tokens,
+		// while left = ~22 (> 20) or with budget 50 left = ~16 (<= 20). Test BOTH paths!
+		iss := makeIssue("Short task description about merge checks.", false)
+		longBody := strings.Repeat("Detailed review comment explaining edge cases in merge gating ", 4)
+		cms := makeComments(3, longBody)
+
+		// Path A: left <= 20 (budget leaves ~25 tokens after header+desc -> left ~15 <= 20, notice ~22 fits).
+		baseLen := codeindex.Tokens(c.taskSection(iss, nil, 200))
+		budgetLeftLE20 := baseLen + 26
+		outA := c.taskSection(iss, cms, budgetLeftLE20)
+		if got := codeindex.Tokens(outA); got > budgetLeftLE20 {
+			t.Fatalf("path A overrun: got %d > %d\n%s", got, budgetLeftLE20, outA)
+		}
+		if !strings.Contains(outA, "Comments (latest first, noise skipped):\n  … 3 earlier: wp show WP-9 has every comment\n") {
+			t.Fatalf("path A expected omitted-comments notice when left <= 20:\n%s", outA)
+		}
+
+		// Path B: left > 20, but first comment is too large to fit -> added == 0 -> still emits omitted notice.
+		// Pick budget leaving ~33 tokens after header+desc: left = ~23 > 20,
+		// comment prefix (5) + clipTokens(body, 23) (23) = 28 > 23 left -> first comment fails, added == 0!
+		budgetFirstTooBig := baseLen + 33
+		outB := c.taskSection(iss, cms, budgetFirstTooBig)
+		if got := codeindex.Tokens(outB); got > budgetFirstTooBig {
+			t.Fatalf("path B overrun: got %d > %d\n%s", got, budgetFirstTooBig, outB)
+		}
+		if !strings.Contains(outB, "Comments (latest first, noise skipped):\n  … 3 earlier: wp show WP-9 has every comment\n") {
+			t.Fatalf("path B expected omitted-comments notice when first comment fails to fit:\n%s", outB)
+		}
+
+		// Path C: too tight even for header + notice (leaves ~12 tokens) -> no orphan header.
+		budgetTooTight := baseLen + 12
+		outC := c.taskSection(iss, cms, budgetTooTight)
+		if got := codeindex.Tokens(outC); got > budgetTooTight {
+			t.Fatalf("path C overrun: got %d > %d\n%s", got, budgetTooTight, outC)
+		}
+		if strings.Contains(outC, "Comments (latest first, noise skipped):") {
+			t.Fatalf("path C must not emit orphan comments header:\n%s", outC)
+		}
+	})
+
+	t.Run("comment_loop_early_exits_respect_budget", func(t *testing.T) {
+		iss := makeIssue("Short description.", false)
+		cms := makeComments(6, "Update check logic for")
+
+		// Fits briefComments (4) + earlier notice for remaining 2.
+		outCap := c.taskSection(iss, cms, 400)
+		if got := codeindex.Tokens(outCap); got > 400 {
+			t.Fatalf("cap overrun: %d > 400", got)
+		}
+		if !strings.Contains(outCap, "… 2 earlier: wp show WP-9 has every comment") {
+			t.Fatalf("expected 2 earlier notice after briefComments cap:\n%s", outCap)
+		}
+
+		// Mid-loop exit when next comment doesn't fit (rem=14) but earlier notice (12 tokens) does.
+		baseLen := codeindex.Tokens(c.taskSection(iss, nil, 200))
+		midBudget := baseLen + 43
+		outMid := c.taskSection(iss, cms, midBudget)
+		if got := codeindex.Tokens(outMid); got > midBudget {
+			t.Fatalf("mid-loop overrun: %d > %d\n%s", got, midBudget, outMid)
+		}
+		if !strings.Contains(outMid, "comment 6") {
+			t.Fatalf("expected at least first comment on mid-loop exit:\n%s", outMid)
+		}
+		if !strings.Contains(outMid, "… 5 earlier: wp show WP-9 has every comment") {
+			t.Fatalf("expected earlier notice on mid-loop budget exit:\n%s", outMid)
+		}
+
+		// Tight mid-loop exit where rem <= 10 and even the notice doesn't fit: stays strictly within budget.
+		tightMidBudget := baseLen + 48
+		outTightMid := c.taskSection(iss, cms, tightMidBudget)
+		if got := codeindex.Tokens(outTightMid); got > tightMidBudget {
+			t.Fatalf("tight mid-loop overrun: %d > %d\n%s", got, tightMidBudget, outTightMid)
+		}
+	})
+}
+
+func TestGoverningSectionBudget(t *testing.T) {
+	var shownHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/agent/next":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"design": []map[string]string{
+					{"code": "ADR1"},
+					{"code": "ADR2"},
+					{"code": "ADR3"},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/design/ADR"):
+			code := strings.TrimPrefix(r.URL.Path, "/api/v1/design/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       int(code[len(code)-1]),
+				"code":     code,
+				"kind":     "decision",
+				"title":    "Merge gate invariant " + code,
+				"approved": true,
+				"body":     "## Decision\n" + strings.Repeat("Merges must wait until all required checks pass. ", 3),
+			})
+		case r.URL.Path == "/api/v1/glossary":
+			_, _ = w.Write([]byte("[]"))
+		case r.URL.Path == "/api/v1/knowledge/shown":
+			shownHits.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+	t.Setenv("CLAUDECODE", "1")
+	c := &cli{dir: t.TempDir()}
+
+	t.Run("header_exceeds_tiny_budget_returns_empty_without_noteShown", func(t *testing.T) {
+		shownHits.Store(0)
+		out, shown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 15, false)
+		if out != "" || len(shown) != 0 {
+			t.Fatalf("expected empty result for tiny budget, got out=%q shown=%v", out, shown)
+		}
+		if hits := shownHits.Load(); hits != 0 {
+			t.Fatalf("expected 0 /knowledge/shown calls, got %d", hits)
+		}
+	})
+
+	t.Run("budget_too_tight_for_first_note_avoids_orphan_header", func(t *testing.T) {
+		shownHits.Store(0)
+		// Header is ~23 tokens; first note line is ~55 tokens. Budget 45 fits header only.
+		out, shown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 45, false)
+		if out != "" || len(shown) != 0 {
+			t.Fatalf("expected empty result (no orphan header), got out=%q shown=%v", out, shown)
+		}
+		if hits := shownHits.Load(); hits != 0 {
+			t.Fatalf("expected 0 /knowledge/shown calls, got %d", hits)
+		}
+	})
+
+	t.Run("partial_budget_returns_exact_shown_without_posting", func(t *testing.T) {
+		shownHits.Store(0)
+		// Measure full 3-note output and 1-note output size by picking a budget that fits 1 note + moreLine.
+		full, allShown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", 1000, false)
+		if len(allShown) != 3 {
+			t.Fatalf("expected 3 governing notes in wide budget, got %d:\n%s", len(allShown), full)
+		}
+		if hits := shownHits.Load(); hits != 0 {
+			t.Fatalf("governingSection must not call noteShown directly; got %d hits", hits)
+		}
+		lines := strings.Split(strings.TrimSuffix(full, "\n"), "\n")
+		if len(lines) < 3 {
+			t.Fatalf("unexpected governing output lines:\n%s", full)
+		}
+		oneNoteWithMore := lines[0] + "\n" + lines[1] + "\n  … more: wp spec, wp search WORDS\n"
+		partialBudget := codeindex.Tokens(oneNoteWithMore)
+
+		out, shown := c.governingSection("WP-1", "WP", "Title", "Body", "", "", partialBudget, false)
+		if got := codeindex.Tokens(out); got > partialBudget {
+			t.Fatalf("partial governing tokens = %d, want <= %d\n%s", got, partialBudget, out)
+		}
+		if !strings.Contains(out, "ADR1") || strings.Contains(out, "ADR2") {
+			t.Fatalf("expected only ADR1 in partial budget:\n%s", out)
+		}
+		if !strings.Contains(out, "… more: wp spec, wp search WORDS") {
+			t.Fatalf("expected more line in partial budget:\n%s", out)
+		}
+		if len(shown) != 1 || shown[0].Type != "design" || shown[0].Ref != "ADR1" {
+			t.Fatalf("unexpected shown items = %+v, want single ADR1", shown)
+		}
+		if hits := shownHits.Load(); hits != 0 {
+			t.Fatalf("governingSection must not call noteShown directly; got %d hits", hits)
+		}
+	})
+}
+
+func TestClipTokensNeverExceedsBudget(t *testing.T) {
+	if got := clipTokens("hello world", 0); got != "" {
+		t.Fatalf("n=0: got %q, want empty", got)
+	}
+	if got := clipTokens("hello world", -5); got != "" {
+		t.Fatalf("n=-5: got %q, want empty", got)
+	}
+
+	inputs := []string{
+		"short",
+		strings.Repeat("word ", 40),
+		strings.Repeat("a", 120),
+		"First sentence here. Second sentence follows.\nThird line after newline with extra words for clipping.",
+		strings.Repeat("café résumé naïve ", 20),
+		strings.Repeat("日本語のテキスト処理テスト。", 15),
+		strings.Repeat("😀🚀🔥🎉✨", 15),
+		"a😀b🚀c🔥d🎉e✨f😀g🚀h🔥i🎉j✨",
+	}
+	budgets := []int{1, 2, 3, 4, 5, 7, 10, 15, 25, 50}
+	for _, s := range inputs {
+		for _, n := range budgets {
+			got := clipTokens(s, n)
+			if !utf8.ValidString(got) {
+				t.Errorf("n=%d s=%q: invalid UTF-8 result %q", n, s, got)
+			}
+			if tok := codeindex.Tokens(got); tok > n {
+				t.Errorf("n=%d s=%q: Tokens(%q) = %d > %d", n, s, got, tok, n)
+			}
+			if codeindex.Tokens(s) <= n && got != s {
+				t.Errorf("n=%d: short string modified: got %q, want %q", n, got, s)
+			}
 		}
 	}
 }

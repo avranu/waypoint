@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
 
@@ -17,6 +18,7 @@ const (
 	defaultBriefTokens        = 5000
 	compactBriefTokens        = 1500
 	briefTailMinRemaining     = 80
+	briefMinCodeReserve       = 250
 	bugReportBriefMaxItems    = 4
 	bugReportBriefMaxTokens   = 150
 	nitpickBriefMaxItems      = 6
@@ -154,19 +156,11 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		}
 		return rem
 	}
-	put := func(s string) {
-		if s == "" {
-			return
-		}
-		sb.WriteString(s)
-	}
 	if key != "" && !compact {
 		if ts := c.taskSection(iss, comments, min(budget*30/100, remaining())); ts != "" {
-			if codeindex.Tokens(sb.String()+ts) <= budget {
-				put(ts)
-			} else if avail := remaining(); avail > 2 {
-				if clipped := clipTokens(ts, avail-2) + "\n"; codeindex.Tokens(sb.String()+clipped) <= budget {
-					put(clipped)
+			if !appendWithinBudget(&sb, budget, ts) {
+				if avail := remaining(); avail > 2 {
+					appendWithinBudget(&sb, budget, clipTokens(ts, avail-2)+"\n")
 				}
 			}
 		}
@@ -176,18 +170,16 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		project = c.homeProject()
 	}
 	if govBudget := min(budget*22/100, remaining()-1); govBudget > 0 {
-		if gov := c.governingSection(key, project, title, body, extra, question, govBudget, compact); gov != "" {
-			if codeindex.Tokens(sb.String()+"\n"+gov) <= budget {
-				put("\n" + gov)
+		if gov, shown := c.governingSection(key, project, title, body, extra, question, govBudget, compact); gov != "" {
+			if appendWithinBudget(&sb, budget, "\n"+gov) {
+				c.noteShown("brief", shown)
 			}
 		}
 	}
 	if !compact {
 		if ansBudget := min(min(budget*12/100, 150), remaining()-1); ansBudget > 0 {
 			if ans := c.answeredRequestsSection(key, project, title, question, ansBudget); ans != "" {
-				if codeindex.Tokens(sb.String()+"\n"+ans) <= budget {
-					put("\n" + ans)
-				}
+				appendWithinBudget(&sb, budget, "\n"+ans)
 			}
 		}
 	}
@@ -201,18 +193,15 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	if key != "" {
 		if prepBudget := min(budget*25/100, remaining()-1); prepBudget > 0 {
 			if prep := c.prepSection(ix, key, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
-				if codeindex.Tokens(sb.String()+"\n"+prep) > budget {
+				if !appendWithinBudget(&sb, budget, "\n"+prep) {
 					if avail := remaining() - 1; avail > 2 {
-						prep = clipTokens(prep, avail-2)
-						if !strings.HasSuffix(prep, "\n") {
-							prep += "\n"
+						if clipped := clipTokens(prep, avail-2); clipped != "" {
+							if !strings.HasSuffix(clipped, "\n") {
+								clipped += "\n"
+							}
+							appendWithinBudget(&sb, budget, "\n"+clipped)
 						}
-					} else {
-						prep = ""
 					}
-				}
-				if prep != "" && codeindex.Tokens(sb.String()+"\n"+prep) <= budget {
-					put("\n" + prep)
 				}
 			}
 		}
@@ -224,10 +213,7 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		if sb.Len() == 0 {
 			return "", nil, err
 		}
-		msg := "\nCode: not available here (" + err.Error() + ")\n"
-		if codeindex.Tokens(sb.String()+msg) <= budget {
-			put(msg)
-		}
+		appendWithinBudget(&sb, budget, "\nCode: not available here ("+err.Error()+")\n")
 		return sb.String(), nil, nil
 	}
 	cb, err := ix.Brief(context.Background(), body, codeindex.BriefOptions{Title: title, Extra: extra, Key: key, Compact: compact})
@@ -249,8 +235,10 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	if key != "" && project != "" && len(cb.Files) > 0 && remaining() >= briefTailMinRemaining {
 		nitpicks = c.fetchOpenNitpicks(project, cb)
 		if len(nitpicks) > 0 {
-			if preview := formatNitpickSection(nitpicks, min(nitpickCap, remaining()/3)); preview != "" {
-				tailReserve = codeindex.Tokens(preview) + 1
+			if reserveCap := min(nitpickCap, remaining()-1-briefMinCodeReserve); reserveCap > 0 {
+				if preview := formatNitpickSection(nitpicks, reserveCap); preview != "" {
+					tailReserve = codeindex.Tokens(preview) + 1
+				}
 			}
 		}
 	}
@@ -258,15 +246,12 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	if codeBudget := remaining() - 1 - tailReserve; codeBudget > 0 {
 		code = ix.RenderBrief(cb, codeBudget)
 	}
-	switch {
-	case code != "":
-		if codeindex.Tokens(sb.String()+"\n"+code) <= budget {
-			put("\n" + code)
-		}
-	case !compact && len(cb.Files) == 0:
-		const noMatch = "\nCode: nothing in the index matches this text (wp code find WORDS searches it).\n"
-		if codeindex.Tokens(sb.String()+noMatch) <= budget {
-			put(noMatch)
+	codeWritten := code != "" && appendWithinBudget(&sb, budget, "\n"+code)
+	if !codeWritten && !compact {
+		if len(cb.Files) == 0 {
+			appendWithinBudget(&sb, budget, "\nCode: nothing in the index matches this text (wp code find WORDS searches it).\n")
+		} else {
+			appendWithinBudget(&sb, budget, "\nCode: omitted (budget; run wp brief --budget N or wp code find)\n")
 		}
 	}
 	if len(nitpicks) > 0 {
@@ -275,6 +260,14 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		})
 	}
 	return sb.String(), cb, nil
+}
+
+func appendWithinBudget(b *strings.Builder, budget int, s string) bool {
+	if s == "" || codeindex.Tokens(b.String()+s) > budget {
+		return false
+	}
+	b.WriteString(s)
+	return true
 }
 
 // appendTailSection appends a budgeted tail section to sb when enough budget
@@ -297,12 +290,7 @@ func appendTailSection(sb *strings.Builder, budget, maxTokens int, render func(a
 	if section == "" {
 		return false
 	}
-	if codeindex.Tokens(sb.String()+"\n"+section) > budget {
-		return false
-	}
-	sb.WriteByte('\n')
-	sb.WriteString(section)
-	return true
+	return appendWithinBudget(sb, budget, "\n"+section)
 }
 
 // formatBudgetedTailSection formats a tail section header and as many leading
@@ -332,10 +320,9 @@ func formatBudgetedTailSection(header string, items []string, maxItems, maxToken
 		if !strings.HasSuffix(line, "\n") {
 			line += "\n"
 		}
-		if codeindex.Tokens(b.String()+line) > maxTokens {
+		if !appendWithinBudget(&b, maxTokens, line) {
 			break
 		}
-		b.WriteString(line)
 		count++
 	}
 	if count == 0 {
@@ -406,6 +393,8 @@ type bugReportBriefLead struct {
 }
 
 var (
+	// briefPlainNameRE intentionally mirrors unexported plainNameRE / allPlain
+	// in internal/core/babysit_protected.go (matching WP-ADR172 §2.3).
 	briefPlainNameRE = lazyre.New(`^[A-Za-z0-9._/@+-]{1,200}$`)
 	bugReportRefRE   = lazyre.New(`^(?:[A-Z][A-Z0-9]{1,9}:)?B-[1-9][0-9]*$`)
 	bugReportAgeRE   = lazyre.New(`^[0-9]+(?:s|m|h|d|w|mo|y)$`)
@@ -533,7 +522,7 @@ func (c *cli) taskSection(iss issueForBrief, comments []commentForBrief, budget 
 	avail := budget - used
 	if d := strings.TrimSpace(iss.Description); d != "" && avail > 10 {
 		room := max(avail-250, min(avail-2, 300))
-		b.WriteString(clipTokens(d, room) + "\n")
+		appendWithinBudget(&b, budget, clipTokens(d, room)+"\n")
 	}
 	if len(iss.Children) > 0 && codeindex.Tokens(b.String()) < budget {
 		var sub strings.Builder
@@ -546,9 +535,7 @@ func (c *cli) taskSection(iss issueForBrief, comments []commentForBrief, budget 
 			fmt.Fprintf(&sub, " %s %q [%s];", ch.Key, truncRunes(ch.Title, 50), ch.Status.Name)
 		}
 		sub.WriteByte('\n')
-		if codeindex.Tokens(b.String()+sub.String()) <= budget {
-			b.WriteString(sub.String())
-		}
+		appendWithinBudget(&b, budget, sub.String())
 	}
 	if len(iss.Relations) > 0 && codeindex.Tokens(b.String()) < budget {
 		var rel strings.Builder
@@ -561,55 +548,48 @@ func (c *cli) taskSection(iss issueForBrief, comments []commentForBrief, budget 
 			fmt.Fprintf(&rel, " %s %s %q (%s);", kind, r.Issue.Key, truncRunes(r.Issue.Title, 50), r.State)
 		}
 		rel.WriteByte('\n')
-		if codeindex.Tokens(b.String()+rel.String()) <= budget {
-			b.WriteString(rel.String())
-		}
+		appendWithinBudget(&b, budget, rel.String())
 	}
 	for _, l := range iss.Links {
 		if l.Kind == "pull" {
 			line := fmt.Sprintf("PR #%d %s: %s\n", l.Number, l.State, truncRunes(l.Title, 80))
-			if codeindex.Tokens(b.String()+line) <= budget {
-				b.WriteString(line)
-			}
+			appendWithinBudget(&b, budget, line)
 		}
 	}
 	if cms := usefulComments(comments); len(cms) > 0 {
 		const commentsHeader = "Comments (latest first, noise skipped):\n"
-		left := budget - codeindex.Tokens(b.String()+commentsHeader)
-		if left > 20 {
+		added := 0
+		if left := budget - codeindex.Tokens(b.String()+commentsHeader); left > 20 {
 			var cb strings.Builder
+			cb.WriteString(b.String())
 			cb.WriteString(commentsHeader)
-			added := 0
 			for n, cm := range cms {
 				if n == briefComments {
-					notice := fmt.Sprintf("  … %d earlier: wp show %s has every comment\n", len(cms)-n, iss.Key)
-					if codeindex.Tokens(b.String()+cb.String()+notice) <= budget {
-						cb.WriteString(notice)
-					}
+					appendWithinBudget(&cb, budget, fmt.Sprintf("  … %d earlier: wp show %s has every comment\n", len(cms)-n, iss.Key))
 					break
 				}
-				rem := budget - codeindex.Tokens(b.String()+cb.String())
+				rem := budget - codeindex.Tokens(cb.String())
 				if rem <= 10 {
-					notice := fmt.Sprintf("  … %d earlier: wp show %s has every comment\n", len(cms)-n, iss.Key)
-					if added > 0 && codeindex.Tokens(b.String()+cb.String()+notice) <= budget {
-						cb.WriteString(notice)
+					if added > 0 {
+						appendWithinBudget(&cb, budget, fmt.Sprintf("  … %d earlier: wp show %s has every comment\n", len(cms)-n, iss.Key))
 					}
 					break
 				}
 				s := fmt.Sprintf("  [%s %s] %s\n", strings.SplitN(cm.CreatedAt, "T", 2)[0], commenter(cm), clipTokens(strings.ReplaceAll(strings.TrimSpace(cm.Body), "\n", " "), min(rem, 120)))
-				if codeindex.Tokens(b.String()+cb.String()+s) > budget {
-					notice := fmt.Sprintf("  … %d earlier: wp show %s has every comment\n", len(cms)-n, iss.Key)
-					if added > 0 && codeindex.Tokens(b.String()+cb.String()+notice) <= budget {
-						cb.WriteString(notice)
+				if !appendWithinBudget(&cb, budget, s) {
+					if added > 0 {
+						appendWithinBudget(&cb, budget, fmt.Sprintf("  … %d earlier: wp show %s has every comment\n", len(cms)-n, iss.Key))
 					}
 					break
 				}
-				cb.WriteString(s)
 				added++
 			}
 			if added > 0 {
-				b.WriteString(cb.String())
+				b.WriteString(cb.String()[b.Len():])
 			}
+		}
+		if added == 0 {
+			appendWithinBudget(&b, budget, commentsHeader+fmt.Sprintf("  … %d earlier: wp show %s has every comment\n", len(cms), iss.Key))
 		}
 	}
 	return b.String()
@@ -645,16 +625,28 @@ func usefulComments(all []commentForBrief) []commentForBrief {
 	return out
 }
 
-// clipTokens cuts s to about n tokens at a line or word boundary.
+// clipTokens cuts s to at most n tokens at a UTF-8 safe line or word boundary.
 func clipTokens(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if codeindex.Tokens(s) <= n {
 		return s
 	}
-	cut := s[:min(len(s), n*4)]
+	const ellipsis = " …"
+	maxBytes := n*4 - len(ellipsis)
+	if maxBytes <= 0 {
+		return "…"
+	}
+	end := min(len(s), maxBytes)
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	cut := s[:end]
 	if i := strings.LastIndexAny(cut, "\n. "); i > len(cut)/2 {
 		cut = cut[:i]
 	}
-	return strings.TrimRight(cut, " \n") + " …"
+	return strings.TrimRight(cut, " \n") + ellipsis
 }
 
 var (
@@ -681,9 +673,9 @@ type govNote struct {
 // with the command that opens it: the design notes linked to the task, the
 // codes and [[terms]] it names, glossary terms it uses, linked pages. For a
 // question it adds the best search hits. Needs the server; empty without it.
-func (c *cli) governingSection(key, project, title, body, extra, question string, budget int, compact bool) string {
+func (c *cli) governingSection(key, project, title, body, extra, question string, budget int, compact bool) (string, []shownItem) {
 	if key == "" && question == "" {
-		return ""
+		return "", nil
 	}
 	text := title + "\n" + body + "\n" + extra
 	var lines []string
@@ -812,11 +804,11 @@ func (c *cli) governingSection(key, project, title, body, extra, question string
 		}
 	}
 	if len(lines) == 0 {
-		return ""
+		return "", nil
 	}
 	out := "Governs this (read the spec before changing what it covers; proposed notes are suggestions):\n"
 	if budget-codeindex.Tokens(out) <= 0 {
-		return ""
+		return "", nil
 	}
 	const moreLine = "  … more: wp spec, wp search WORDS\n"
 	var printed []shownItem
@@ -836,10 +828,9 @@ func (c *cli) governingSection(key, project, title, body, extra, question string
 		printed = append(printed, ref)
 	}
 	if len(printed) == 0 {
-		return ""
+		return "", nil
 	}
-	c.noteShown("brief", printed)
-	return out
+	return out, printed
 }
 
 // glossaryFor finds the glossary terms the text uses (or links with
