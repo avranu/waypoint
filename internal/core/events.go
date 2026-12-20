@@ -118,9 +118,13 @@ const coalesceWindow = kernel.CoalesceWindow
 // about a draft issue, which hides it from people who may not see drafts.
 func stampEvent(t *kernel.Tx, e *Event) {
 	if e.IssueID != 0 && e.Kind != EvIssueDeleted {
-		if err := t.QueryRowContext(context.Background(), `SELECT draft FROM issues WHERE id = ?`, e.IssueID).Scan(&e.Draft); err != nil {
-			e.Draft = true
+		// A domain that already hid the event (a bug report not yet screened,
+		// WP-ADR172) keeps it hidden, whatever the issue it names is.
+		var draft bool
+		if err := t.QueryRowContext(context.Background(), `SELECT draft FROM issues WHERE id = ?`, e.IssueID).Scan(&draft); err != nil {
+			draft = true
 		}
+		e.Draft = e.Draft || draft
 	}
 }
 

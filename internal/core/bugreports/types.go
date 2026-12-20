@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 // ErrRateLimited is returned when an actor exceeds the daily new distinct
@@ -129,6 +130,16 @@ type RoleChecker struct {
 	VerifyIssueInProject   func(ctx context.Context, projectID, issueID int64) error
 	VerifyPRInProject      func(ctx context.Context, projectID, prID int64) error
 	VerifyRequestInProject func(ctx context.Context, projectID, requestID int64) error
+	// ActorModel is the model and effort the server has on record for a
+	// non-person actor: its runner job's, else its session's. It is the only
+	// source of an agent's model here, since what a client says of itself (an
+	// input field, the X-Waypoint-Agent header) is free for it to choose. Nil,
+	// or a zero Model, means the server can't place the actor.
+	ActorModel func(ctx context.Context, q kernel.Queryer, actor *kernel.Actor) (strength.Model, error)
+	// SessionStamp is the agent session behind actor and the task it held,
+	// for the session_id and session_issue_id columns of a row the actor
+	// writes (WP-ADR145 point 6); both nil when there is none.
+	SessionStamp func(ctx context.Context, q kernel.Queryer, actor *kernel.Actor) (session, task any)
 }
 
 // Path anchors a bug report to a repository file and optional symbol.

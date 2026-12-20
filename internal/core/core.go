@@ -31,6 +31,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/requestreview"
 	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/core/views"
 	"git.jmann.me/claude/waypoint/internal/db"
@@ -548,6 +549,15 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 				return kernel.NotFound("request")
 			}
 			return err
+		},
+		// The model an agent reports, sights and rejects as is the one the
+		// server recorded for its runner job or session, as for rejecting an
+		// audit finding (rejecterModel): not what it says of itself.
+		ActorModel: func(ctx context.Context, q kernel.Queryer, actor *kernel.Actor) (strength.Model, error) {
+			return rejecterModel(ctx, q, actor)
+		},
+		SessionStamp: func(ctx context.Context, q kernel.Queryer, actor *kernel.Actor) (session, task any) {
+			return sessionStamp(ctx, q, actor)
 		},
 	})
 	s.k.Persist(persistedKinds...)

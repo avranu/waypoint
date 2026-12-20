@@ -35,6 +35,10 @@ CREATE TABLE bug_reports (
     source_request_id     INTEGER REFERENCES requests(id) ON DELETE SET NULL,
     origin_issue_id       INTEGER REFERENCES issues(id) ON DELETE SET NULL,
     origin_depth          INTEGER NOT NULL DEFAULT 0,
+    -- The agent session that wrote the row and the task it held (WP-ADR145
+    -- point 6); NULL for a person or a client that sent no session.
+    session_id            INTEGER REFERENCES agent_sessions(id) ON DELETE SET NULL,
+    session_issue_id      INTEGER REFERENCES issues(id) ON DELETE SET NULL,
 
     -- Safety screening (WP-ADR10 / WP-ADR11).
     safety_verdict        TEXT    NOT NULL DEFAULT 'pending' CHECK(safety_verdict IN ('pending','clear','hold','released')),
@@ -70,7 +74,7 @@ CREATE TABLE bug_reports (
     first_seen_at         INTEGER NOT NULL,
     last_seen_at          INTEGER NOT NULL,
     last_seen_commit      TEXT    NOT NULL DEFAULT '' CHECK(length(last_seen_commit) <= 64),
-    stale_reason          TEXT    NOT NULL DEFAULT '',
+    stale_reason          TEXT    NOT NULL DEFAULT '' CHECK(length(stale_reason) <= 500),
     staleness_checked_at  INTEGER,
 
     created_at            INTEGER NOT NULL,
@@ -117,6 +121,8 @@ CREATE TABLE bug_report_sightings (
     source_session_id INTEGER REFERENCES agent_sessions(id) ON DELETE SET NULL,
     source_issue_id   INTEGER REFERENCES issues(id) ON DELETE SET NULL,
     source_pr_id      INTEGER REFERENCES pull_requests(id) ON DELETE SET NULL,
+    session_id        INTEGER REFERENCES agent_sessions(id) ON DELETE SET NULL,
+    session_issue_id  INTEGER REFERENCES issues(id) ON DELETE SET NULL,
     evidence_excerpt  TEXT    NOT NULL DEFAULT '' CHECK(length(evidence_excerpt) <= 1500),
     safety_verdict    TEXT    NOT NULL DEFAULT 'pending' CHECK(safety_verdict IN ('pending','clear','hold','released')),
     safety_flags      TEXT    NOT NULL DEFAULT '[]',
@@ -138,9 +144,9 @@ CREATE TABLE bug_report_paths (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     report_id  INTEGER NOT NULL REFERENCES bug_reports(id) ON DELETE CASCADE,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    repo       TEXT    NOT NULL DEFAULT '',
-    path       TEXT    NOT NULL,
-    symbol     TEXT    NOT NULL DEFAULT '',
+    repo       TEXT    NOT NULL DEFAULT '' CHECK(length(repo) <= 200),
+    path       TEXT    NOT NULL CHECK(length(path) BETWEEN 1 AND 200),
+    symbol     TEXT    NOT NULL DEFAULT '' CHECK(length(symbol) <= 200),
     UNIQUE(report_id, repo, path, symbol)
 );
 

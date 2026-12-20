@@ -1,7 +1,9 @@
 package core
 
 import (
+	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -94,5 +96,84 @@ func TestBugReportsCoreFacadeIntegration(t *testing.T) {
 		if !KnownPermission(p) {
 			t.Errorf("permission %q missing from KnownPermission catalog", p)
 		}
+	}
+}
+
+// What core wires into the bug-reports domain: the acting session stamps the
+// rows (WP-ADR145 point 6), an agent's model is the one its session has on
+// record rather than the one it names, and the project's activity keeps what
+// happened to an unscreened report from agents as Get and List do.
+func TestBugReportsSessionModelAndActivityGate(t *testing.T) {
+	e := newEnv(t)
+	alice := e.user("alice", false)
+	wp, err := e.s.CreateProject(e.ctx, alice, ProjectInput{Key: str("WP"), Name: str("Waypoint")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The agent names itself after a stronger model than its session runs.
+	agent := agentActor(alice, "claude-fable-5-2")
+	sess, err := e.s.SessionHook(e.ctx, agent, []HookEvent{hook("box", "bug-a", "SessionStart", nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Session = sess.Session
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET model = 'claude-haiku-5-5' WHERE id = ?`, sess.Session); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := e.s.CreateBugReport(e.ctx, agent, CreateBugReportInput{
+		ProjectKey:    "WP",
+		Symptom:       "panic: nil pointer dereference in the scheduler",
+		ReporterModel: "claude-fable-5-2",
+		Paths:         []BugReportPath{{Path: "internal/core/scheduler.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Report.SafetyVerdict != "pending" || created.Report.ReporterModel != "claude-haiku-5-5" {
+		t.Fatalf("verdict %q, reporter_model %q; want pending and the session's claude-haiku-5-5", created.Report.SafetyVerdict, created.Report.ReporterModel)
+	}
+	var stamped sql.NullInt64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT session_id FROM bug_reports WHERE id = ?`, created.Report.ID).Scan(&stamped); err != nil || stamped.Int64 != sess.Session {
+		t.Fatalf("bug_reports.session_id = %v (%v), want session %d", stamped, err, sess.Session)
+	}
+
+	bugEvents := func(a *Actor) int {
+		t.Helper()
+		evs, err := e.s.ProjectActivity(e.ctx, a, wp.Key, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, ev := range evs {
+			if strings.HasPrefix(ev.Kind, "bug_report.") {
+				n++
+			}
+		}
+		return n
+	}
+	other := agentActor(alice, "anthropic/claude-code")
+	if n := bugEvents(other); n != 0 {
+		t.Errorf("an agent's activity feed has %d events of a pending bug report, want none", n)
+	}
+	if n := bugEvents(alice); n != 1 {
+		t.Errorf("a person's activity feed has %d events of it, want 1", n)
+	}
+	if _, err := e.s.ReleaseBugReportSafety(e.ctx, alice, "WP", created.Report.Code, created.Report.SafetyHash); err != nil {
+		t.Fatal(err)
+	}
+	if n := bugEvents(other); n != 1 {
+		t.Errorf("once released, an agent's activity feed has %d events of it, want 1", n)
+	}
+
+	// The haiku session doesn't reject as the fable it says it is.
+	byPerson, err := e.s.CreateBugReport(e.ctx, alice, CreateBugReportInput{ProjectKey: "WP", Symptom: "a person saw this", ReporterModel: "claude-sonnet-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SettleBugReport(e.ctx, agent, "WP", byPerson.Report.Code, SettleBugReportInput{
+		State: BugReportStateInvalid, Note: "no", Evidence: "none", DecidedModel: "claude-fable-5-2", DecidedEffort: "max",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("a haiku session rejecting a sonnet report as fable: %v, want forbidden", err)
 	}
 }
