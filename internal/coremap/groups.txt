@@ -34,6 +34,7 @@ llm: llm.go llm_*.go
 contracts: contracts.go contracts_*.go
 audit: audit*.go
 users: users.go users_*.go
+bugreports: bugreports.go bugreports_*.go bug_reports.go bug_reports_*.go
 permissions: permissions.go permissions_*.go
 project: project*.go
 job: job_*.go

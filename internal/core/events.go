@@ -45,6 +45,14 @@ const (
 	EvRepoHook       = "project.repo_hook"
 	EvTimer          = "timer.changed"
 	EvNotification   = "notification"
+
+	EvBugReportCreated       = kernel.EvBugReportCreated
+	EvBugReportSighted       = kernel.EvBugReportSighted
+	EvBugReportInvestigating = kernel.EvBugReportInvestigating
+	EvBugReportSettled       = kernel.EvBugReportSettled
+	EvBugReportStale         = kernel.EvBugReportStale
+	EvBugReportReopened      = kernel.EvBugReportReopened
+	EvBugReportWithdrawn     = kernel.EvBugReportWithdrawn
 )
 
 // evNotificationStored carries a notification a write stored to dispatch
@@ -62,6 +70,8 @@ var persistedKinds = []string{
 	"pipeline.pretask.ran", "pipeline.pretask.custom_command",
 	EvIssueStep,
 	EvReviewQuotaSkipped, EvQuotaExhaustedMidTurn,
+	EvBugReportCreated, EvBugReportSighted, EvBugReportInvestigating,
+	EvBugReportSettled, EvBugReportStale, EvBugReportReopened, EvBugReportWithdrawn,
 }
 
 // pullRef names a pull request on a forge.
@@ -350,6 +360,27 @@ func eventText(e *Event) string {
 			return who + " removed " + e.Old + " from the project"
 		}
 		return who + " made " + e.Old + " " + e.New
+	case EvBugReportCreated:
+		ref, _ := e.Data["ref"].(string)
+		return who + " filed bug report " + ref
+	case EvBugReportSighted:
+		ref, _ := e.Data["ref"].(string)
+		return who + " recorded a sighting on " + ref
+	case EvBugReportInvestigating:
+		ref, _ := e.Data["ref"].(string)
+		return who + " started investigating " + ref
+	case EvBugReportSettled:
+		ref, _ := e.Data["ref"].(string)
+		return who + " settled " + ref + " as " + e.New
+	case EvBugReportStale:
+		ref, _ := e.Data["ref"].(string)
+		return "Bug report " + ref + " was marked stale"
+	case EvBugReportReopened:
+		ref, _ := e.Data["ref"].(string)
+		return who + " reopened bug report " + ref
+	case EvBugReportWithdrawn:
+		ref, _ := e.Data["ref"].(string)
+		return who + " withdrew bug report " + ref
 	}
 	if t := envEventText(e); t != "" {
 		return t
