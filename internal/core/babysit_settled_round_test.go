@@ -1,7 +1,10 @@
 package core
 
 import (
+	"context"
+	"encoding/json"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -288,5 +291,107 @@ func TestRoundWithPartialFixIsNotCancelledByExternalSettlement(t *testing.T) {
 	be.s.Wait()
 	if st := be.jobState(job); st != "running" {
 		t.Fatalf("job = %s after partial fix + external dismiss, want running", st)
+	}
+}
+
+// Directly exercises withdrawRound's in-transaction roundJobActed guard
+// (closing the TOCTOU window between retireSettledRound's read and the write
+// transaction, 5328.14).
+func TestWithdrawRoundInTxRefusesAlreadyActedJob(t *testing.T) {
+	be, job, alice, _ := settledRoundEnv(t)
+	be.takeRound(job)
+	if _, err := be.s.AckReviewComments(be.ctx, be.roundAgent(job), AckInput{IDs: []string{alice.Ref}, Verdict: VerdictAccepted}); err != nil {
+		t.Fatal(err)
+	}
+	b := be.babysit()
+	pr := be.pr(7)
+	if be.s.withdrawRound(be.ctx, b, pr, job, "test", nil, true) {
+		t.Fatalf("withdrawRound cancelled a running job that already acted")
+	}
+	if st := be.jobState(job); st != "running" {
+		t.Fatalf("job = %s, want running", st)
+	}
+}
+
+// A running round carrying audit findings is never retired on external comment
+// settlement because audit findings do not record runner_job_id (5328.15).
+func TestRunningRoundWithCarriedAuditFindingsIsNotRetired(t *testing.T) {
+	be, job, alice, dave := settledRoundEnv(t)
+	be.takeRound(job)
+	b := be.babysit()
+	b.Rounds[0].Findings = []string{"12.1"}
+	raw, err := json.Marshal(b.Rounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`UPDATE babysits SET rounds = ? WHERE id = ?`, string(raw), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.DismissReviewComments(be.ctx, be.admin, []string{alice.Ref, dave.Ref}, "Not for this PR."); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if st := be.jobState(job); st != "running" {
+		t.Fatalf("job = %s for running round with carried audit findings, want running", st)
+	}
+}
+
+// A DB error in auditTodoErr fails closed so retireSettledRound never cancels
+// a queued round on a transient read failure (5328.9).
+func TestRetireSettledRoundFailsClosedOnAuditDBError(t *testing.T) {
+	be, job, alice, dave := settledRoundEnv(t)
+	for _, rc := range []*PRReviewComment{alice, dave} {
+		if _, err := be.s.db.W.Exec(`UPDATE review_comments SET verdict = ? WHERE id = ?`, VerdictDismissed, rc.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Dropping code_audits forces auditTodoErr (via newestAudits) to return a DB error.
+	if _, err := be.s.db.W.Exec(`DROP TABLE code_audits`); err != nil {
+		t.Fatal(err)
+	}
+	b := be.babysit()
+	pr := be.pr(7)
+	rj, err := lookupRunnerJob(be.ctx, be.s, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(be.ctx, settledKey{}, int64(0))
+	if be.s.retireSettledRound(ctx, b, pr, rj) {
+		t.Fatalf("retireSettledRound retired round despite auditTodoErr DB error")
+	}
+	if st := be.jobState(job); st != "queued" {
+		t.Fatalf("job = %s after audit DB error, want queued", st)
+	}
+}
+
+// Concurrent external dismiss and running-round accept must remain race-free
+// and leave a consistent final state (5328.8).
+func TestConcurrentExternalDismissAndRoundAcceptRace(t *testing.T) {
+	be, job, alice, dave := settledRoundEnv(t)
+	be.takeRound(job)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = be.s.DismissReviewComments(be.ctx, be.agent, []string{alice.Ref, dave.Ref}, "False positive.")
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = be.s.AckReviewComments(be.ctx, be.roundAgent(job), AckInput{IDs: []string{alice.Ref}, Verdict: VerdictAccepted})
+	}()
+	wg.Wait()
+	be.s.Wait()
+	// Either the round acted before dismiss (job stays running) or dismiss
+	// settled both comments before accept (job cancelled, both dismissed).
+	st := be.jobState(job)
+	if st != "running" && st != "cancelled" {
+		t.Fatalf("job state = %s, want running or cancelled", st)
+	}
+	if st == "cancelled" {
+		for _, ext := range []string{"501", "511"} {
+			if got := be.comment(ext); !got.Dealt {
+				t.Errorf("job cancelled while comment %s was still undealt (%s)", ext, got.Verdict)
+			}
+		}
 	}
 }

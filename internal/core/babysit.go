@@ -937,6 +937,17 @@ func settledBy(ctx context.Context) (job int64, ok bool) {
 	return job, ok
 }
 
+// roundJobActed reports whether runner job jobID has already recorded an
+// accepted, partial, fixing or fixed review-comment verdict on prID (5328.19).
+// Shared by retireSettledRound and withdrawRound's write transaction so the
+// pre-check and in-transaction guard cannot drift.
+func roundJobActed(ctx context.Context, q queryer, prID, jobID int64) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events WHERE pr_id = ? AND runner_job_id = ? AND runner_job_id != 0 AND verdict IN (?, ?, ?, ?)`,
+		prID, jobID, VerdictAccepted, VerdictPartial, VerdictFixing, VerdictFixed).Scan(&n)
+	return n > 0, err
+}
+
 // retireSettledRound takes back the round of b's job when the work it was
 // given is all settled: a queued round at any step, and a running one only
 // when this step follows someone else settling the last of it, and the round
@@ -998,9 +1009,7 @@ func (s *Service) retireSettledRound(ctx context.Context, b *Babysit, pr *PullRe
 		return false
 	}
 	if running {
-		var n int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events WHERE pr_id = ? AND runner_job_id = ? AND runner_job_id != 0 AND verdict IN (?, ?, ?, ?)`,
-			pr.ID, b.JobID, VerdictAccepted, VerdictPartial, VerdictFixing, VerdictFixed).Scan(&n); err != nil || n > 0 {
+		if acted, err := roundJobActed(ctx, s.db.R, pr.ID, b.JobID); err != nil || acted {
 			return false
 		}
 	}
@@ -3569,9 +3578,9 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 // post verdicts nobody reads (WP-2620). A job already ended is left as it is,
 // so ending twice cancels nothing twice.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
-	cancelled := false
+	var cancelledJob int64
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		cancelled = false
+		cancelledJob = 0
 		now := s.nowMS()
 		var active int64
 		err := t.QueryRowContext(ctx, `SELECT j.id FROM babysits b JOIN runner_jobs j ON j.id = b.job_id WHERE b.id = ? AND j.state IN ('queued', 'running')`, b.ID).Scan(&active)
@@ -3582,7 +3591,7 @@ func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, s
 			if err := t.finishRunnerJob(ctx, active, "cancelled", nil, nil, "The babysit ended: "+reason+"."); err != nil {
 				return err
 			}
-			cancelled = true
+			cancelledJob = active
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = '', end_reason = ?, job_id = NULL, updated_at = ?, wait_at = ?, ended_at = coalesce(ended_at, ?) WHERE id = ?`,
 			state, reason, now, now, now, b.ID); err != nil {
@@ -3605,7 +3614,8 @@ func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, s
 		b.State, b.EndReason = state, reason
 		return nil
 	})
-	if err == nil && cancelled {
+	if err == nil && cancelledJob != 0 {
+		s.log.InfoContext(ctx, "babysit ended; cancelled active round", "pr", pr.ID, "job", cancelledJob, "state", state, "reason", reason)
 		s.kickRunners() // a runner at work on the round stops its agent now
 	}
 	return err

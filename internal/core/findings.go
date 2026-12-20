@@ -627,8 +627,12 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 			if to == FindingDismissed {
 				closed := *fnd
 				closed.State = FindingDismissed
-				s.closeFindingThread(bg, pr, &closed, msg, true)
-				s.reactToDismissedFinding(bg, pr, &closed, note)
+				if closed.threadID != "" {
+					s.closeFindingThread(bg, pr, &closed, msg, true)
+					s.reactToDismissedFinding(bg, pr, &closed, note)
+				} else {
+					s.postBodyFindingDismissal(bg, pr, &closed, msg)
+				}
 			}
 			s.checkPR(bg, pr.ID, "dismiss")
 		})
@@ -756,6 +760,37 @@ func (s *Service) reactToDismissedFinding(ctx context.Context, pr *PullRequest, 
 		if err := s.recordReaction(ctx, pr, rc, emoji); err != nil {
 			s.log.WarnContext(ctx, "record a reaction on a dismissed finding's comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
 		}
+	}
+}
+
+// postBodyFindingDismissal posts the dismissal explanation as a pull request
+// comment for a body-placed bot finding that has no inline thread, so
+// dismissing by finding number matches dismissing by its cNNN comment (5328.2).
+func (s *Service) postBodyFindingDismissal(ctx context.Context, pr *PullRequest, fnd *findingRow, msg string) {
+	prc, ok := s.Forges.(ForgePRs)
+	if !ok || msg == "" {
+		return
+	}
+	defer s.lockThreads(pr.ID)()
+	if s.findingMovedOn(ctx, pr, fnd) || s.findingReplyPosted(ctx, fnd, msg) {
+		return
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
+	}
+	body := fmt.Sprintf("On `%s`:\n\n%s\n<!-- waypoint-reply -->", findingPlace(fnd), msg)
+	c, err := prc.PostPRComment(ctx, botForge(f), pr.Repo, pr.Number, body)
+	if err != nil {
+		s.log.WarnContext(ctx, "post dismissal comment for body finding", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
+		return
+	}
+	id := "posted"
+	if c != nil && c.ID != "" {
+		id = c.ID
+	}
+	if err := s.recordFindingReply(ctx, pr, fnd, id, msg, s.roundOf(ctx, pr.ID)); err != nil {
+		s.log.WarnContext(ctx, "record dismissal comment for body finding", "pr", pr.ID, "finding", fnd.ID, "reply", id, "err", err)
 	}
 }
 

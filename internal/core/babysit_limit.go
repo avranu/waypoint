@@ -473,12 +473,11 @@ func (s *Service) withdrawRound(ctx context.Context, b *Babysit, pr *PullRequest
 		if running && state == "running" {
 			// Re-check inside the write transaction so a concurrent accept/partial/
 			// fix from the running round cannot race with cancellation.
-			var acted int
-			if err := t.QueryRowContext(wctx, `SELECT count(*) FROM review_comment_events WHERE pr_id = ? AND runner_job_id = ? AND runner_job_id != 0 AND verdict IN (?, ?, ?, ?)`,
-				pr.ID, jobID, VerdictAccepted, VerdictPartial, VerdictFixing, VerdictFixed).Scan(&acted); err != nil {
+			acted, err := roundJobActed(wctx, t, pr.ID, jobID)
+			if err != nil {
 				return err
 			}
-			if acted > 0 {
+			if acted {
 				return nil
 			}
 		}

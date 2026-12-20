@@ -151,6 +151,11 @@ func (c *cli) eachStep(steps []cliStep) error {
 		}
 		var ue usageError
 		if errors.As(err, &ue) {
+			if c.asJSON && len(results) > 0 {
+				if b, merr := json.MarshalIndent(results, "", "  "); merr == nil {
+					c.println(string(b))
+				}
+			}
 			return err
 		}
 		failed++

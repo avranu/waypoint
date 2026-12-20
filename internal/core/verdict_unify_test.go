@@ -319,3 +319,35 @@ func TestDismissReviewCommentsRefreshesReviewGate(t *testing.T) {
 		t.Fatalf("gate = %s after DismissReviewComments, want %s", pr.GateState, GateSuccess)
 	}
 }
+
+// Dismissing a body-placed bot finding (no inline thread) by its number still
+// posts the explanation on the pull request, matching dismissal by cNNN (5328.2).
+func TestDismissBodyFindingByNumberPostsPRComment(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	fs := se.findings(5)
+	if len(fs) != 1 {
+		t.Fatalf("findings = %+v", fs)
+	}
+	if _, err := se.s.db.W.Exec(`UPDATE bot_findings SET placement = 'body', thread_id = '', comment_id = '' WHERE id = ?`, fs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.syncReviewComments(se.ctx, se.pr(5)); err != nil {
+		t.Fatal(err)
+	}
+	before := len(se.sg.posted)
+	agent := agentActorFor(se.admin, "anthropic/claude-opus-5-5")
+	if _, err := se.s.DismissFinding(se.ctx, agent, fs[0].ID, "body finding is false positive"); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if len(se.sg.posted) <= before {
+		t.Fatalf("expected PR comment for dismissed body finding; posted = %v", se.sg.posted)
+	}
+	got := se.sg.posted[len(se.sg.posted)-1]
+	if !strings.Contains(got, "body finding is false positive") {
+		t.Fatalf("posted PR comment = %q, want explanation note", got)
+	}
+}
