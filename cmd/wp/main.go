@@ -266,7 +266,7 @@ var commonSyntax = []string{
 	`wp ls [WORDS] [-s S] [--parent KEY] [--any-status] [-n N] [-A] · wp new [bug|story|subtask] "TITLE" -d "TEXT" [-f FILE] [--parent KEY] [--blocks KEY] [--follows KEY] [--priority P]`,
 	`wp show CODE... [-p PROJECT] (KEY, R-N, ADRn, PLn, #N, AUDIT.N) · wp comment KEY "TEXT" · wp edit KEY... [--status S] [--title T] [-m COMMENT]`,
 	`wp pr show|check|log|todo N... · wp pr wait N · wp pr merge N... --when-ready · wp pr supersede N --by M`,
-	`wp pr ack ID... --accept|--reject|--fixed -m WHY · wp pr fixed ID... · wp pr dismiss ID... -m NOTE [--evidence TEXT] · wp pr reply ID -m TEXT`,
+	`wp pr fixed ID... [-m NOTE] · wp pr dismiss|reject ID... -m WHY [--evidence TEXT] · wp pr ack ID... --accept|--reject|--dismiss|--fixed -m WHY (ID: c12 comment, 280 finding, 12.1 audit finding; one command reacts, replies, resolves) · wp pr reply ID -m TEXT`,
 	`wp audit ls [-n N] · wp audit show ID... · wp audit mark ID.N... fixed|confirmed|rejected -m WHY [--issue KEY] [--evidence TEXT]`,
 	`wp code find QUERY · wp code show REF... [--callers] · wp ci status [-v] · wp ci log SHA|--run N [--job NAME] [--full]`,
 	`wp design ls [--kind K] [TEXT] · wp design show ID... [--raw] [-o FILE] · wp design edit ID -f FILE · wp design new decision "TITLE" -f FILE --for KEY`,

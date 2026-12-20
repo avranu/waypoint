@@ -560,6 +560,19 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	if err != nil {
 		return nil, err
 	}
+	if actor.IsAgent() && (pr.State == "merged" || pr.State == "closed") {
+		// A babysit round still running when its pull request merged or closed
+		// would otherwise settle findings nobody reads any more (WP-2620).
+		return nil, invalid("pull request #%d is already %s; finding #%d was not changed", pr.Number, pr.State, id)
+	}
+	if actor.IsAgent() && to == FindingDismissed {
+		if fnd.State != FindingOpen {
+			return nil, invalid("finding #%d is already %s; skip it, or run wp pr reopen %d first to change it", id, fnd.State, id)
+		}
+		if err := s.checkFindingPersonVerdict(ctx, id); err != nil {
+			return nil, err
+		}
+	}
 	if to == FindingOpen && fnd.State != FindingDismissed && fnd.State != FindingWithdrawn && fnd.State != FindingResolved {
 		return nil, invalid("only a dismissed, withdrawn or resolved finding can be reopened")
 	}
@@ -586,6 +599,11 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 				return err
 			}
 		}
+		if to == FindingDismissed {
+			if err := s.dismissFindingComments(ctx, t, pr.ID, id, note, rcByActor(actor), round); err != nil {
+				return err
+			}
+		}
 		verb := map[string]string{FindingDismissed: "dismissed", FindingOpen: "reopened"}[to]
 		detail := fmt.Sprintf("%s a %s finding at %s", verb, fnd.Severity, findingPlace(fnd))
 		if note != "" {
@@ -609,16 +627,172 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 			if to == FindingDismissed {
 				closed := *fnd
 				closed.State = FindingDismissed
-				s.closeFindingThread(bg, pr, &closed, msg, true)
+				if closed.threadID != "" {
+					s.closeFindingThread(bg, pr, &closed, msg, true)
+					s.reactToDismissedFinding(bg, pr, &closed, note)
+				} else {
+					s.postBodyFindingDismissal(bg, pr, &closed, msg)
+				}
 			}
 			s.checkPR(bg, pr.ID, "dismiss")
 		})
+		if to == FindingDismissed {
+			// Dismissing the last open finding may leave a babysit round with
+			// nothing to do.
+			s.nudgeBabysitSettled(pr.ID, actor.RunnerJob)
+		}
 	}
 	out, err := s.findingByID(ctx, s.db.R, id)
 	if err != nil {
 		return nil, err
 	}
 	return &out.BotFinding, nil
+}
+
+// dismissFindingComments gives the review comments a dismissed finding is
+// the dismissal's verdict, in the finding's own write: dismissing it by its
+// number (`wp pr dismiss 280`) leaves its comment recorded as dismissed with
+// the note, as dismissing the comment (`wp pr dismiss c10806`) does. A
+// comment already settled keeps its verdict (WP-2619).
+func (s *Service) dismissFindingComments(ctx context.Context, t *tx, prID, findingID int64, note string, by rcBy, round int) error {
+	rows, err := t.QueryContext(ctx, `SELECT id, verdict, note FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, findingID)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var verdict, existingNote string
+		if err := rows.Scan(&id, &verdict, &existingNote); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		settled := slices.Contains(settlingVerdicts, verdict) && (verdict != VerdictPartial || existingNote != "")
+		if !settled {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := s.recordVerdict(ctx, t, id, prID, VerdictDismissed, note, "", "", by, round, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkFindingPersonVerdict refuses an agent dismissing a finding whose linked
+// review comment carries a person's verdict (matching loadCommentsOpt).
+func (s *Service) checkFindingPersonVerdict(ctx context.Context, findingID int64) error {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, findingID)
+	if err != nil {
+		return err
+	}
+	type linked struct {
+		id      int64
+		verdict string
+	}
+	var comments []linked
+	for rows.Next() {
+		var c linked
+		if err := rows.Scan(&c.id, &c.verdict); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		comments = append(comments, c)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range comments {
+		byPerson, err := s.verdictByPerson(ctx, s.db.R, c.id)
+		if err != nil {
+			return err
+		}
+		if byPerson {
+			return invalid("finding #%d's comment c%d waits for a person (%s); an agent can't change that", findingID, c.id, c.verdict)
+		}
+	}
+	return nil
+}
+
+// reactToDismissedFinding puts the dismissal's emoji (👎, or 👀 for a note
+// that puts the finding off) on the forge comments of a dismissed finding,
+// beside the closing reply closeFindingThread posted, so a person reading the
+// thread sees the same marks as for a dismissed comment (WP-2619). A finding
+// reopened since is left alone.
+func (s *Service) reactToDismissedFinding(ctx context.Context, pr *PullRequest, fnd *findingRow, note string) {
+	nt, ok := s.Forges.(ForgeReviewNotes)
+	if !ok {
+		return
+	}
+	defer s.lockThreads(pr.ID)()
+	if s.findingMovedOn(ctx, pr, fnd) {
+		return
+	}
+	list, err := s.reviewComments(ctx, s.db.R, pr.ID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read comments to react to a dismissed finding", "pr", pr.ID, "finding", fnd.ID, "err", err)
+		return
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
+	}
+	emoji := verdictReaction(VerdictDismissed, note)
+	for _, rc := range list {
+		if rc.FindingID != fnd.ID || rc.Gone || rc.Verdict != VerdictDismissed || rc.Kind == "finding" || rc.Kind == "relayed" || slices.Contains(rc.Reactions, emoji) {
+			continue
+		}
+		if err := nt.ReactTo(ctx, botForge(f), pr.Repo, pr.Number, rc.Kind, rc.extID, emoji); err != nil {
+			if !errors.Is(err, ErrUnsupported) {
+				s.log.WarnContext(ctx, "react to a dismissed finding's comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
+			}
+			continue
+		}
+		if err := s.recordReaction(ctx, pr, rc, emoji); err != nil {
+			s.log.WarnContext(ctx, "record a reaction on a dismissed finding's comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
+		}
+	}
+}
+
+// postBodyFindingDismissal posts the dismissal explanation as a pull request
+// comment for a body-placed bot finding that has no inline thread, so
+// dismissing by finding number matches dismissing by its cNNN comment (5328.2).
+func (s *Service) postBodyFindingDismissal(ctx context.Context, pr *PullRequest, fnd *findingRow, msg string) {
+	prc, ok := s.Forges.(ForgePRs)
+	if !ok || msg == "" {
+		return
+	}
+	defer s.lockThreads(pr.ID)()
+	if s.findingMovedOn(ctx, pr, fnd) || s.findingReplyPosted(ctx, fnd, msg) {
+		return
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
+	}
+	body := fmt.Sprintf("On `%s`:\n\n%s\n<!-- waypoint-reply -->", findingPlace(fnd), msg)
+	c, err := prc.PostPRComment(ctx, botForge(f), pr.Repo, pr.Number, body)
+	if err != nil {
+		s.log.WarnContext(ctx, "post dismissal comment for body finding", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
+		return
+	}
+	id := "posted"
+	if c != nil && c.ID != "" {
+		id = c.ID
+	}
+	if err := s.recordFindingReply(ctx, pr, fnd, id, msg, s.roundOf(ctx, pr.ID)); err != nil {
+		s.log.WarnContext(ctx, "record dismissal comment for body finding", "pr", pr.ID, "finding", fnd.ID, "reply", id, "err", err)
+	}
 }
 
 // lockThreads serialises, for one pull request, resolving and unresolving

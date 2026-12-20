@@ -906,10 +906,114 @@ func (s *Service) nudgeBabysitIfIdle(prID int64) {
 	})
 }
 
-func (s *Service) nudgeBabysits(prs map[int64]*PullRequest) {
+// settledKey marks a babysit step that someone settled review comments or
+// findings just before: it carries the runner job that did (0 for a person
+// or a plain session).
+type settledKey struct{}
+
+// nudgeBabysitsFor nudges the babysits of prs after review comments or findings were
+// settled by an actor (runnerJob is the babysit round job it acts for, or 0):
+// the step may take back a round whose work that left none of, but never the
+// round that settled it itself (WP-2620).
+func (s *Service) nudgeBabysitsFor(prs map[int64]*PullRequest, runnerJob int64) {
 	for id := range prs {
-		s.nudgeBabysit(id, false)
+		s.nudgeBabysitSettled(id, runnerJob)
 	}
+}
+
+// nudgeBabysitSettled is nudgeBabysit for one pull request, after something on
+// it was settled by an actor (see nudgeBabysitsFor).
+func (s *Service) nudgeBabysitSettled(prID, runnerJob int64) {
+	s.goBG(func() {
+		ctx := context.WithValue(withForgeSource(context.Background(), "babysit step"), settledKey{}, runnerJob)
+		s.babysitStep(ctx, prID, false)
+	})
+}
+
+// settledBy reports whether this step follows an actor settling work, and
+// the runner job it acted for.
+func settledBy(ctx context.Context) (job int64, ok bool) {
+	job, ok = ctx.Value(settledKey{}).(int64)
+	return job, ok
+}
+
+// roundJobActed reports whether runner job jobID has already recorded an
+// accepted, partial, fixing or fixed review-comment verdict on prID (5328.19).
+// Shared by retireSettledRound and withdrawRound's write transaction so the
+// pre-check and in-transaction guard cannot drift.
+func roundJobActed(ctx context.Context, q queryer, prID, jobID int64) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events WHERE pr_id = ? AND runner_job_id = ? AND runner_job_id != 0 AND verdict IN (?, ?, ?, ?)`,
+		prID, jobID, VerdictAccepted, VerdictPartial, VerdictFixing, VerdictFixed).Scan(&n)
+	return n > 0, err
+}
+
+// retireSettledRound takes back the round of b's job when the work it was
+// given is all settled: a queued round at any step, and a running one only
+// when this step follows someone else settling the last of it, and the round
+// itself has not accepted, started or finished a fix (it may be about to
+// push). It reports whether the round was taken back, with b changed (WP-2620).
+func (s *Service) retireSettledRound(ctx context.Context, b *Babysit, pr *PullRequest, job *RunnerJob) bool {
+	running := job.State == "running"
+	by, settled := settledBy(ctx)
+	if settled && by == b.JobID || running && !settled {
+		return false // its own agent settling, or a plain step, never takes a running round back
+	}
+	i := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == b.JobID })
+	if i < 0 {
+		return false
+	}
+	r := b.Rounds[i]
+	if r.Assessor {
+		return false // its comments are the ones held for a person, which stepWorkFor leaves out
+	}
+	if r.Conflict || r.ChurnHold || len(r.Checks) > 0 {
+		return false // these are found by their own steps (readyCatchUp, churn, CI), which would only send the round again
+	}
+	if len(r.Comments) == 0 && len(r.Findings) == 0 {
+		return false // a round for nothing in particular (the watchdog's) isn't judged by work
+	}
+	if running && len(r.Findings) > 0 {
+		// Audit findings don't record which runner job fixed them, so a running
+		// round given carried audit findings may have unpushed fixes for them.
+		return false
+	}
+	if going, _, err := s.babysitReviewGoing(ctx, pr); err != nil || going {
+		return false
+	}
+	checks, err := s.prChecks(ctx, pr)
+	if err != nil {
+		return false
+	}
+	comments, err := s.reviewComments(ctx, s.db.R, pr.ID)
+	if err != nil {
+		return false
+	}
+	// Late minors ride along with a round without counting as work; one the
+	// round was given and nobody has settled is still the round's to do.
+	if slices.ContainsFunc(comments, func(rc *PRReviewComment) bool { return !rc.Dealt && slices.Contains(r.Comments, rc.Ref) }) {
+		return false
+	}
+	// Comments left for a person aren't work, but they are the assessor's to
+	// take up, not a reason to take the round back.
+	if rn := s.stepWorkFor(ctx, b, pr, checks, comments, false); !rn.idle() || len(rn.person) > 0 {
+		return false
+	}
+	// The findings it was given count as work still, though auditRoundWork
+	// leaves them to the round. Fail closed on read error.
+	todo, err := s.auditTodoErr(ctx, pr.ID)
+	if err != nil {
+		return false
+	}
+	if slices.ContainsFunc(todo, func(f TodoFinding) bool { return f.startsRound() && slices.Contains(r.Findings, f.ID) }) {
+		return false
+	}
+	if running {
+		if acted, err := roundJobActed(ctx, s.db.R, pr.ID, b.JobID); err != nil || acted {
+			return false
+		}
+	}
+	return s.withdrawRound(ctx, b, pr, b.JobID, "Withdrawn: all work on this pull request is already settled.", babysitRoundsWithdrawn, running)
 }
 
 // babysitJobFinished records what a round's agent did and moves on.
@@ -1700,6 +1804,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			return
 		}
 		if err == nil && job != nil && (job.State == "queued" || job.State == "running") {
+			if s.retireSettledRound(ctx, b, pr, job) {
+				goto afterQueuedJob
+			}
 			if job.State == "queued" {
 				if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 					if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: live session "+who+" is active on the branch.", babysitLiveSessionWithdrawals) {
@@ -1825,39 +1932,14 @@ afterQueuedJob:
 	}
 	// Taken up now, whether a round goes or something below waits.
 	s.markSeen(ctx, b, pr, comments, b.Round)
-	var failed, cancelled []string
-	if pr.CIState == CIFailed {
-		if !sameSHA(b.RoundSHA, pr.HeadSHA) {
-			if _, moved := s.headSuperseded(ctx, pr); moved {
-				return
-			}
-		}
-		for _, c := range checks {
-			switch {
-			case c.State != CheckFailed:
-			case cancelledCheck(c.Description):
-				cancelled = append(cancelled, c.Name)
-			default:
-				failed = append(failed, c.Name)
-			}
-		}
-		if len(failed) == 0 && len(cancelled) == 0 {
-			failed = []string{"checks"}
+	if pr.CIState == CIFailed && !sameSHA(b.RoundSHA, pr.HeadSHA) {
+		if _, moved := s.headSuperseded(ctx, pr); moved {
+			return
 		}
 	}
-	conflict := s.roundConflict(ctx, pr)
-	findings := s.auditRoundWork(ctx, b, pr.ID)
-	work, late, person := s.roundComments(ctx, b, pr, checks, comments, failed, findings)
-	// What a round would be started for, before late minors ride along: they
-	// have no round of their own, so a failed head with only late minors takes
-	// the runner-fault wait, the shared-timeout wait and the flake re-run below
-	// as one with none (WP-1853).
-	ownWork := len(work)
-	if len(failed) > 0 || len(work) > 0 {
-		work = append(work, late...)
-	} else if pr.ArmedAt == nil {
-		work = unoffered(b, late)
-	}
+	rw := s.stepWorkFor(ctx, b, pr, checks, comments, true)
+	failed, cancelled, conflict, findings := rw.failed, rw.cancelled, rw.conflict, rw.findings
+	work, person, ownWork := rw.work, rw.person, rw.ownWork
 	if len(failed) > 0 && s.authorHolds(ctx, b, pr) {
 		return
 	}
@@ -1918,26 +2000,8 @@ afterQueuedJob:
 	if len(failed) > 0 && !conflict && ownWork == 0 && len(findings) == 0 && s.handToAuthor(ctx, b, pr, failed, timeLimitNote) {
 		return
 	}
-	var churn *PRChurnStatus
-	churnHold := false
-	if pr.ArmedAt != nil && len(failed) == 0 && !conflict && len(work) == 0 && len(findings) == 0 && len(cancelled) == 0 {
-		var agentHeld []string
-		if len(person) > 0 {
-			agentHeld = s.heldByAgent(ctx, b, pr)
-		}
-		if len(person) == 0 || len(agentHeld) > 0 {
-			if ch := s.prChurnStatus(ctx, pr); ch != nil && ch.HoldActive && ch.Report.Tripped {
-				churn, churnHold = ch, true
-				if len(late) > 0 {
-					work = append(work, late...)
-				}
-				if len(agentHeld) > 0 {
-					work = append(work, agentHeld...)
-				}
-			}
-		}
-	}
-	if len(failed) > 0 || conflict || len(work) > 0 || len(findings) > 0 || churnHold {
+	churn := rw.churn
+	if !rw.idle() {
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 			s.deferToLiveSession(ctx, b, pr, "step", who)
 			return
@@ -2050,6 +2114,83 @@ afterQueuedJob:
 	default:
 		s.setState(ctx, b, pr, BabysitWatching, rd.Reasons[0])
 	}
+}
+
+// stepWork is what a step would hand a round for pr's head, as
+// stepWorkFor reads it.
+type stepWork struct {
+	failed, cancelled []string // checks that failed, and ones a cancel ended
+	conflict          bool
+	findings          []string // audit findings that start a round
+	work, late        []string // review comments to fix, and late minors
+	person            []string // review comments waiting for a person
+	ownWork           int      // len(work) before late minors ride along
+	churn             *PRChurnStatus
+	churnHold         bool
+}
+
+// idle reports that nothing is left to hand a round: the step goes on to
+// wait, or to merge, instead of starting one.
+func (w *stepWork) idle() bool {
+	return len(w.failed) == 0 && !w.conflict && len(w.work) == 0 && len(w.findings) == 0 && !w.churnHold
+}
+
+// stepWorkFor sorts what is left on pr's head into what a round is for
+// (the step's own read of it, which a queued or running round is judged
+// against too). With triage false the comments are sorted without answering
+// or closing any of them: a round's agent may be at work on them, so only a
+// step that would hand out a round itself triages them.
+func (s *Service) stepWorkFor(ctx context.Context, b *Babysit, pr *PullRequest, checks []PRCheck, comments []*PRReviewComment, triage bool) stepWork {
+	var w stepWork
+	if pr.CIState == CIFailed {
+		for _, c := range checks {
+			switch {
+			case c.State != CheckFailed:
+			case cancelledCheck(c.Description):
+				w.cancelled = append(w.cancelled, c.Name)
+			default:
+				w.failed = append(w.failed, c.Name)
+			}
+		}
+		if len(w.failed) == 0 && len(w.cancelled) == 0 {
+			w.failed = []string{"checks"}
+		}
+	}
+	w.conflict = s.roundConflict(ctx, pr)
+	w.findings = s.auditRoundWork(ctx, b, pr.ID)
+	if triage {
+		w.work, w.late, w.person = s.roundComments(ctx, b, pr, checks, comments, w.failed, w.findings)
+	} else {
+		w.work, w.late, w.person = s.commentWork(ctx, pr, b, comments)
+	}
+	// What a round would be started for, before late minors ride along: they
+	// have no round of their own, so a failed head with only late minors takes
+	// the runner-fault wait, the shared-timeout wait and the flake re-run below
+	// as one with none (WP-1853).
+	w.ownWork = len(w.work)
+	if len(w.failed) > 0 || len(w.work) > 0 {
+		w.work = append(w.work, w.late...)
+	} else if pr.ArmedAt == nil {
+		w.work = unoffered(b, w.late)
+	}
+	if pr.ArmedAt != nil && len(w.failed) == 0 && !w.conflict && len(w.work) == 0 && len(w.findings) == 0 && len(w.cancelled) == 0 {
+		var agentHeld []string
+		if len(w.person) > 0 {
+			agentHeld = s.heldByAgent(ctx, b, pr)
+		}
+		if len(w.person) == 0 || len(agentHeld) > 0 {
+			if ch := s.prChurnStatus(ctx, pr); ch != nil && ch.HoldActive && ch.Report.Tripped {
+				w.churn, w.churnHold = ch, true
+				if len(w.late) > 0 {
+					w.work = append(w.work, w.late...)
+				}
+				if len(agentHeld) > 0 {
+					w.work = append(w.work, agentHeld...)
+				}
+			}
+		}
+	}
+	return w
 }
 
 // roundConflict says whether a round for pr is to merge its base: the forge
@@ -3472,21 +3613,27 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 	}
 }
 
-// endBabysit ends a babysit in a final state. A round no runner has taken is
-// cancelled with it: left queued (by a Claude quota hold, WP-2460), it would
-// run once the hold clears, on a pull request nobody babysits any more.
+// endBabysit ends a babysit in a final state. Its round's job is cancelled
+// with it, whether no runner has taken it or one is at work: left queued (by
+// a Claude quota hold, WP-2460), it would run once the hold clears, and left
+// running it would burn tokens on a pull request nobody babysits any more and
+// post verdicts nobody reads (WP-2620). A job already ended is left as it is,
+// so ending twice cancels nothing twice.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
-	return s.write(ctx, SystemActor(), func(t *tx) error {
+	var cancelledJob int64
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		cancelledJob = 0
 		now := s.nowMS()
-		var queued int64
-		err := t.QueryRowContext(ctx, `SELECT j.id FROM babysits b JOIN runner_jobs j ON j.id = b.job_id WHERE b.id = ? AND j.state = 'queued'`, b.ID).Scan(&queued)
+		var active int64
+		err := t.QueryRowContext(ctx, `SELECT j.id FROM babysits b JOIN runner_jobs j ON j.id = b.job_id WHERE b.id = ? AND j.state IN ('queued', 'running')`, b.ID).Scan(&active)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if queued != 0 {
-			if err := t.finishRunnerJob(ctx, queued, "cancelled", nil, nil, "The babysit ended: "+reason+"."); err != nil {
+		if active != 0 {
+			if err := t.finishRunnerJob(ctx, active, "cancelled", nil, nil, "The babysit ended: "+reason+"."); err != nil {
 				return err
 			}
+			cancelledJob = active
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = '', end_reason = ?, job_id = NULL, updated_at = ?, wait_at = ?, ended_at = coalesce(ended_at, ?) WHERE id = ?`,
 			state, reason, now, now, now, b.ID); err != nil {
@@ -3509,6 +3656,11 @@ func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, s
 		b.State, b.EndReason = state, reason
 		return nil
 	})
+	if err == nil && cancelledJob != 0 {
+		s.log.InfoContext(ctx, "babysit ended; cancelled active round", "pr", pr.ID, "job", cancelledJob, "state", state, "reason", reason)
+		s.kickRunners() // a runner at work on the round stops its agent now
+	}
+	return err
 }
 
 // babysitQuiet: news the agent needn't act on (the pull request merged, was

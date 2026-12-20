@@ -506,6 +506,7 @@ var routePermissions = map[string]core.Permission{
 	"DELETE /api/v1/pulls/{id}/supersede":                         core.PermPullsWrite,
 	"POST /api/v1/review-comments/ack":                            core.PermPullsWrite,
 	"POST /api/v1/review-comments/fixed":                          core.PermPullsWrite,
+	"POST /api/v1/review-comments/dismiss":                        core.PermPullsWrite,
 	"POST /api/v1/review-comments/{id}/dismiss":                   core.PermPullsWrite,
 	"POST /api/v1/review-comments/{id}/reply":                     core.PermPullsWrite,
 	"POST /api/v1/review-comments/{id}/react":                     core.PermPullsWrite,

@@ -76,9 +76,25 @@ func TestVerdictReply(t *testing.T) {
 			}
 		}
 	}
-	for _, to := range []string{VerdictAccepted, VerdictFixed, VerdictDismissed, VerdictFixing, VerdictSeen, VerdictVerified} {
+	for _, to := range []string{VerdictAccepted, VerdictDismissed, VerdictFixing, VerdictSeen, VerdictVerified} {
 		if got := verdictReply(inline, to, "", sha, sha); got != "" {
 			t.Errorf("%s on a person's thread with no note: %q", to, got)
+		}
+	}
+	// A fix always names its commit; a dismissal with a reason says it (WP-2619).
+	for to, want := range map[string]string{VerdictFixed: "Fixed in `8888888`."} {
+		if got := verdictReply(inline, to, "", sha, sha); got != want {
+			t.Errorf("%s on a person's thread with no note: %q, want %q", to, got, want)
+		}
+	}
+	for _, c := range []struct{ to, note, want string }{
+		{VerdictFixed, "validated upstream", "Fixed in `8888888`: validated upstream"},
+		{VerdictDismissed, "the caller checks it", "Not changing this: the caller checks it"},
+		{VerdictDismissed, "filed as WP-512", "Out of scope here: filed as WP-512"},
+		{VerdictRejected, "the caller checks it", "Not changing this: the caller checks it"},
+	} {
+		if got := verdictReply(inline, c.to, c.note, sha, sha); got != c.want {
+			t.Errorf("%s %q on a person's thread: %q, want %q", c.to, c.note, got, c.want)
 		}
 	}
 	for _, to := range []string{VerdictFixing, VerdictSeen, VerdictVerified} {

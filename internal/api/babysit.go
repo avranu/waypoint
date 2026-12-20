@@ -22,6 +22,7 @@ func (s *Server) babysitRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/babysit/rounds", a(s.babysitRounds))
 	mux.HandleFunc("POST /api/v1/review-comments/ack", a(s.ackComments))
 	mux.HandleFunc("POST /api/v1/review-comments/fixed", a(s.fixedComments))
+	mux.HandleFunc("POST /api/v1/review-comments/dismiss", a(s.dismissComments))
 	mux.HandleFunc("POST /api/v1/review-comments/{id}/dismiss", a(s.dismissComment))
 	s.commentRoutes(mux)
 }
@@ -112,6 +113,19 @@ func (s *Server) dismissComment(w http.ResponseWriter, r *http.Request) (any, er
 		return nil, err
 	}
 	return s.svc.DismissReviewComment(r.Context(), actorFrom(r), r.PathValue("id"), in.Note)
+}
+
+// dismissComments dismisses several review comments with one note, their
+// inline replies in one forge review (WP-2619).
+func (s *Server) dismissComments(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		IDs  []string `json:"ids"`
+		Note string   `json:"note"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.DismissReviewComments(r.Context(), actorFrom(r), in.IDs, in.Note)
 }
 
 func (s *Server) pullOverlaps(w http.ResponseWriter, r *http.Request) (any, error) {

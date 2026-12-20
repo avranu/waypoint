@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func promptEvent(t *testing.T, ds *dropServer, prompt string, noPrompts bool) sessionEvent {
@@ -166,6 +168,40 @@ func TestHookNoPromptsFlagsDelegatedWithoutLeakingText(t *testing.T) {
 	ev = promptEvent(t, ds, `<teammate-message from="worker">Done</teammate-message>`, true)
 	if ev.Prompt != "" || !ev.PromptWithheld || !ev.NonHumanPrompt {
 		t.Fatalf("teammate-message --no-prompts: %+v", ev)
+	}
+}
+
+func TestHookNoPromptsAndAttendanceForT3DelegatedTaskWakeup(t *testing.T) {
+	dropEnv(t)
+	ds := &dropServer{}
+	ds.start(t)
+
+	wantMark := core.T3DelegatedTaskMark
+	if wantMark != "Delegated task node:delegated-task:" {
+		t.Fatalf("core.T3DelegatedTaskMark = %q, want %q", wantMark, "Delegated task node:delegated-task:")
+	}
+	wakeups := []string{
+		`Delegated task node:delegated-task:command%3Amcp%3Asecret-id (Secret task title) in child thread thread:delegated-task:command%3Amcp%3Asecret-id [completed]. Use task_status with taskId "node:delegated-task:command%3Amcp%3Asecret-id" to read the result.`,
+		"<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\nDelegated task node:delegated-task:command%3Amcp%3Asecret-id (Secret task title) in child thread thread:delegated-task:command%3Amcp%3Asecret-id [failed]:\nsecret failure body\n</user_request>",
+		`Delegated task task-42 (Secret review (Sonnet v2): details) in child thread thr-99 [completed]. Use task_status with taskId "task-42" to read the result.`,
+	}
+	for _, w := range wakeups {
+		ev := promptEvent(t, ds, w, true)
+		if ev.Prompt != wantMark || ev.PromptWithheld {
+			t.Errorf("delegated-task wakeup --no-prompts:\n  in:   %q\n  got:  prompt=%q withheld=%v\n  want: prompt=%q withheld=false", w, ev.Prompt, ev.PromptWithheld, wantMark)
+		}
+		if strings.Contains(ev.Prompt, "Secret") || strings.Contains(ev.Prompt, "secret") || strings.Contains(ev.Prompt, "task-42") {
+			t.Errorf("delegated-task wakeup --no-prompts leaked sensitive text: %q", ev.Prompt)
+		}
+	}
+
+	c := &cli{dir: t.TempDir()}
+	c.state.Unattended = map[string]time.Time{"s-wake": time.Now()}
+	for _, w := range wakeups {
+		c.noteAttendanceKind(hookEventInput{SessionID: "s-wake", Prompt: w}, "", false)
+		if !c.state.autopilotDriven("s-wake") {
+			t.Fatalf("T3 delegated-task wakeup %q cleared unattended mark", w)
+		}
 	}
 }
 

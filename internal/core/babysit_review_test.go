@@ -126,7 +126,9 @@ func TestFixedReplySaysOnlyItsOwnNote(t *testing.T) {
 	be.sg.sm.Lock()
 	replies := strings.Join(be.sg.replies, "\n")
 	be.sg.sm.Unlock()
-	if strings.Count(replies, "nil can't happen") != 1 || strings.Contains(replies, "Fixed") {
+	// The fix names its commit with no note of its own, and doesn't repeat the
+	// partial acceptance's (WP-2619).
+	if strings.Count(replies, "nil can't happen") != 1 || strings.Count(replies, "Fixed in `7777777`.") != 1 || strings.Contains(replies, "Fixed in `7777777`:") {
 		t.Errorf("replies = %q", replies)
 	}
 	if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error {
