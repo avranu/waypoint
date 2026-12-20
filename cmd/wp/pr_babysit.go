@@ -33,21 +33,25 @@ and audit findings with wp audit mark.`,
 var prAckCmd = &command{
 	name: "ack", args: "ID… --accept|--reject|--partial|--defer|--needs-person|--fixed [-m WHY]",
 	summary: "give a verdict on review comments (accept, reject, partial, defer, needs person, fixed)",
-	about: `Ids come from wp pr todo. --reject and --partial post -m and unblock merge;
---defer files a follow-up task and resolves the thread; --needs-person escalates
-to the assessor; --fixed marks committed fixes in one step (same as wp pr fixed).`,
+	about: `Ids: c12 (a review comment), 280 or #280 (a bot's finding), 12.1 (a carried
+audit finding; takes --accept, --reject or --fixed). Each verdict reacts, replies,
+resolves the thread and tells the reviewer in this one command.
+--reject (--dismiss) and --partial post -m and unblock merge; --defer files a
+follow-up task and resolves the thread; --needs-person escalates to the
+assessor; --fixed marks committed fixes (same as wp pr fixed).`,
 	examples: []string{"wp pr ack c12 c13 --accept", "wp pr ack c12 --fixed -m \"fixed in abc1234\"", `wp pr ack c14 --reject -m "the cache is per request, so it can't go stale"`,
-		`wp pr ack c15 --defer -m "a retry policy for every forge call is its own change"`},
+		`wp pr ack 280 --dismiss -m "the caller validates it"`, `wp pr ack c15 --defer -m "a retry policy for every forge call is its own change"`},
 	run: cmdPRAck,
 }
 
 var prFixedCmd = &command{
 	name: "fixed", args: "ID… [-m NOTE]",
-	summary: "mark review comments fixed (no wp pr ack --accept needed first)",
-	about: `Marks review comments fixed and resolves their threads where the forge allows.
-Commit the fix first (refused with uncommitted changes); -m posts a reply.
-Works directly without running wp pr ack --accept first.`,
-	examples: []string{"wp pr fixed c12 c13", `wp pr fixed c12 -m "validated in handler"`},
+	summary: "mark review comments, findings or audit findings fixed (no wp pr ack --accept needed first)",
+	about: `Marks fixed what you committed: 🎉 and a reply naming the commit, the thread
+resolved where the forge allows. Ids: c12 (a review comment), 280 or #280 (a
+bot's finding), 12.1 (a carried audit finding). Commit the fix first (refused with
+uncommitted changes); -m adds a note to the reply.`,
+	examples: []string{"wp pr fixed c12 c13", `wp pr fixed c12 -m "validated in handler"`, "wp pr fixed 280 12.1"},
 	run:      cmdPRFixed,
 }
 
@@ -294,6 +298,7 @@ func cmdPRAck(c *cli, args []string) error {
 	fs := c.flags()
 	accept := fs.Bool("accept", false, "right and worth doing (👍)")
 	reject := fs.Bool("reject", false, "wrong or not worth doing (👎, a reply saying why)")
+	dismiss := fs.Bool("dismiss", false, "same as --reject")
 	partial := fs.Bool("partial", false, "partly right (😕, a reply saying what you take)")
 	deferIt := fs.Bool("defer", false, "real, but not this task's (👀, files a follow-up task and resolves the thread)")
 	person := fs.Bool("needs-person", false, "for a person: the assessor takes it next (😕, a reply saying what)")
@@ -308,33 +313,69 @@ func cmdPRAck(c *cli, args []string) error {
 	for _, v := range []struct {
 		on   bool
 		name string
-	}{{*accept, "accepted"}, {*reject, "rejected"}, {*partial, "partial"}, {*deferIt, "deferred"}, {*person, "needs_person"}, {*fixed, "fixed"}} {
+	}{{*accept, "accepted"}, {*reject || *dismiss, "rejected"}, {*partial, "partial"}, {*deferIt, "deferred"}, {*person, "needs_person"}, {*fixed, "fixed"}} {
 		if v.on {
 			verdicts = append(verdicts, v.name)
 		}
 	}
 	if len(verdicts) != 1 {
-		return c.usage("give one of --accept, --reject, --partial, --defer, --needs-person, --fixed")
+		return c.usage("give one of --accept, --reject (--dismiss), --partial, --defer, --needs-person, --fixed")
 	}
+	verdict := verdicts[0]
 	if len(pos) == 0 {
 		return c.usage("name the review comments (like c12; wp pr todo lists them)")
 	}
-	if verdicts[0] == "fixed" {
-		return c.markCommentsFixed(pos, *note)
-	}
-	if verdicts[0] != "accepted" && strings.TrimSpace(*note) == "" {
-		return c.usage("say why with -m: it is the reply on the comment")
-	}
-	raw, err := c.call("POST", "/api/v1/review-comments/ack", map[string]any{"ids": pos, "verdict": verdicts[0], "note": *note})
+	refs, err := c.reviewRefs(listArgs(pos))
 	if err != nil {
 		return err
 	}
-	return c.emit(raw, func() string { return commentsDone(raw) })
+	auditState := map[string]string{"accepted": "confirmed", "rejected": "rejected", "fixed": "fixed"}[verdict]
+	if len(refs.audits) > 0 && auditState == "" {
+		return c.usage("an audit finding (%s) takes --accept, --reject or --fixed, not --%s", refs.audits[0], strings.ReplaceAll(strings.ReplaceAll(verdict, "_", "-"), "deferred", "defer"))
+	}
+	if verdict != "accepted" && verdict != "fixed" && strings.TrimSpace(*note) == "" {
+		return c.usage("say why with -m: it is the reply on the comment")
+	}
+	var failed error
+	step := func(err error) {
+		if err == nil {
+			return
+		}
+		if failed == nil && len(refs.comments)+len(refs.findings)+len(refs.audits) == 1 {
+			failed = err
+			return
+		}
+		fmt.Fprintf(c.err, "wp pr ack: %v\n", err)
+		failed = exitCode(1)
+	}
+	if verdict == "rejected" {
+		// A bot's finding is dismissed itself: its comment, thread and the
+		// reviewer's feedback follow from that.
+		for _, id := range refs.findings {
+			step(c.dismissBotFinding(id, *note))
+		}
+		refs.findings = nil
+	}
+	if ids := refs.serverIDs(); len(ids) > 0 {
+		if verdict == "fixed" {
+			step(c.markCommentsFixed(ids, *note))
+		} else {
+			raw, err := c.call("POST", "/api/v1/review-comments/ack", map[string]any{"ids": ids, "verdict": verdict, "note": *note})
+			if err == nil {
+				err = c.emit(raw, func() string { return commentsDone(raw) })
+			}
+			step(err)
+		}
+	}
+	for _, ref := range refs.audits {
+		step(c.markAudit(ref, auditState, *note))
+	}
+	return failed
 }
 
 func cmdPRFixed(c *cli, args []string) error {
 	fs := c.flags()
-	note := fs.String("message", "", "a reply (`NOTE`)")
+	note := fs.String("message", "", "a note added to the reply (`NOTE`)")
 	short(fs, "m", "message")
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -343,7 +384,39 @@ func cmdPRFixed(c *cli, args []string) error {
 	if len(pos) == 0 {
 		return c.usage("name the review comments (like c12; wp pr todo lists them)")
 	}
-	return c.markCommentsFixed(pos, *note)
+	refs, err := c.reviewRefs(listArgs(pos))
+	if err != nil {
+		return err
+	}
+	var failed error
+	if ids := refs.serverIDs(); len(ids) > 0 {
+		if err := c.markCommentsFixed(ids, *note); err != nil {
+			if len(refs.audits) == 0 {
+				return err
+			}
+			fmt.Fprintf(c.err, "wp pr fixed: %v\n", err)
+			failed = exitCode(1)
+		}
+	}
+	for _, ref := range refs.audits {
+		if err := c.markAudit(ref, "fixed", *note); err != nil {
+			if len(refs.audits) == 1 && failed == nil && len(refs.serverIDs()) == 0 {
+				return err
+			}
+			fmt.Fprintf(c.err, "wp pr fixed: %s: %v\n", ref, err)
+			failed = exitCode(1)
+		}
+	}
+	return failed
+}
+
+// markAudit sets a carried audit finding's state and says so.
+func (c *cli) markAudit(ref, state, note string) error {
+	raw, err := c.markAuditFinding(ref, state, note, "")
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string { return fmt.Sprintf("Marked %s %s.", ref, state) })
 }
 
 func (c *cli) markCommentsFixed(ids []string, note string) error {

@@ -46,7 +46,17 @@ const (
 var verdictEmoji = map[string]string{
 	VerdictSeen: "eyes", VerdictAccepted: "+1", VerdictRejected: "-1", VerdictPartial: "confused",
 	VerdictNeedsPerson: "confused", VerdictFixing: "rocket", VerdictFixed: "hooray", VerdictVerified: "heart",
-	VerdictDeferred: "eyes",
+	VerdictDeferred: "eyes", VerdictDismissed: "-1",
+}
+
+// verdictReaction is the emoji verdict `to` puts on the forge for a note: a
+// dismissal that puts the comment off (deferredRE) is 👀 like a deferral, any
+// other is 👎 like a rejection.
+func verdictReaction(to, note string) string {
+	if to == VerdictDismissed && deferredRE.MatchString(note) {
+		return "eyes"
+	}
+	return verdictEmoji[to]
 }
 
 // ackVerdicts are what `wp pr ack` records; the ones that need a reason.
@@ -169,6 +179,50 @@ func (rc *PRReviewComment) crAddressed() bool {
 		return false
 	}
 	return addressedRE.MatchString(rc.Body)
+}
+
+// botFindingRef parses "f280" or "#280": a Waypoint bot finding's number, which
+// stands for the review comments that finding is (WP-2619).
+func botFindingRef(ref string) (int64, bool) {
+	r := strings.ToLower(strings.TrimSpace(ref))
+	if !strings.HasPrefix(r, "f") && !strings.HasPrefix(r, "#") {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(r[1:], 10, 64)
+	return n, err == nil && n > 0
+}
+
+// commentIDs is the review comments a ref names: "c12" (or "12") one; "#280"
+// or "f280" the comments finding 280 is on the forge (not deleted).
+func (s *Service) commentIDs(ctx context.Context, ref string) ([]int64, error) {
+	fid, ok := botFindingRef(ref)
+	if !ok {
+		id, err := commentRef(ref)
+		if err != nil {
+			return nil, err
+		}
+		return []int64{id}, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, fid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, invalid("finding #%d has no review comment on the forge to mark (`wp pr dismiss %d` settles the finding itself)", fid, fid)
+	}
+	return ids, nil
 }
 
 // commentRef parses "c12" or "12".
@@ -932,8 +986,12 @@ func (s *Service) recordVerdict(ctx context.Context, t *tx, id, prID int64, to, 
 	if to == VerdictSeen && old != VerdictNew {
 		return nil
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE review_comments SET verdict = ?, note = CASE WHEN ? != '' THEN ? ELSE note END,
-		fix_sha = CASE WHEN ? != '' THEN ? ELSE fix_sha END WHERE id = ?`, to, note, excerpt(note, 2000), fixSHA, fixSHA, id); err != nil {
+	// A rejection or partial acceptance with no note of its own drops an older
+	// verdict's note: dealt() counts those verdicts only with a note, which must
+	// be this one's (a dismissal is dealt either way, WP-2619).
+	clearNote := to == VerdictRejected || to == VerdictPartial
+	if _, err := t.ExecContext(ctx, `UPDATE review_comments SET verdict = ?, note = CASE WHEN ? != '' THEN ? WHEN ? THEN '' ELSE note END,
+		fix_sha = CASE WHEN ? != '' THEN ? ELSE fix_sha END WHERE id = ?`, to, note, excerpt(note, 2000), clearNote, fixSHA, fixSHA, id); err != nil {
 		return err
 	}
 	var user any
@@ -977,7 +1035,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 	}
 	bot := botForge(f)
 	text := note
-	emoji := verdictEmoji[to]
+	emoji := verdictReaction(to, note)
 	replyID := preReplyID
 	sha := cmp(cmp(fixSHA, rc.FixSHA), pr.HeadSHA)
 	if replyID == "" {
@@ -1127,12 +1185,14 @@ func verdictReply(rc *PRReviewComment, to, note, fixSHA, markerSHA string) strin
 	case VerdictFixed:
 		bare = "Fixed."
 		if fixSHA != "" {
+			// A fix always names its commit: where the forge can't resolve the
+			// thread (Forgejo 17), the 🎉 alone points nowhere.
 			lead, bare = "Fixed in `"+short(fixSHA)+"`: ", "Fixed in `"+short(fixSHA)+"`."
+			always = true
 		}
 	case VerdictDismissed:
-		if !always {
-			return ""
-		}
+		// A dismissal with a reason says it, like a rejection; a bare one (a
+		// person's click) leaves the 👎 to speak unless the comment has no emoji.
 		lead, bare = "Not changing this: ", "Not changing this."
 		if deferredRE.MatchString(note) {
 			lead, bare = "Out of scope here: ", "Out of scope here."
@@ -1237,11 +1297,19 @@ func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, 
 	}
 	prs := map[int64]*PullRequest{}
 	var out []*PRReviewComment
+	var cids []int64
 	for _, ref := range ids {
-		id, err := commentRef(ref)
+		more, err := s.commentIDs(ctx, ref)
 		if err != nil {
 			return nil, nil, err
 		}
+		for _, id := range more {
+			if !slices.Contains(cids, id) {
+				cids = append(cids, id)
+			}
+		}
+	}
+	for _, id := range cids {
 		rc, err := s.reviewComment(ctx, s.db.R, id)
 		if err != nil {
 			return nil, nil, err
@@ -1520,20 +1588,56 @@ var shaRE = lazyre.New(`^[0-9a-fA-F]{7,64}$`)
 // DismissReviewComment says a comment needs nothing done (a person, or an
 // agent saying why; only a person changes a person's own verdict).
 func (s *Service) DismissReviewComment(ctx context.Context, actor *Actor, ref, note string) (*PRReviewComment, error) {
+	list, err := s.DismissReviewComments(ctx, actor, []string{ref}, note)
+	if err != nil {
+		return nil, err
+	}
+	return list[0], nil
+}
+
+// DismissReviewComments dismisses several comments in one call: each gets 👎
+// (👀 for a note that puts it off) and its reply, and the replies on one pull
+// request's inline threads go out as a single review (WP-2619). A person's
+// inline thread stays open; a Waypoint finding's is resolved (WP-2379).
+func (s *Service) DismissReviewComments(ctx context.Context, actor *Actor, ids []string, note string) ([]*PRReviewComment, error) {
 	note = strings.TrimSpace(note)
 	if actor.IsAgent() && note == "" {
 		return nil, invalid("say why (note): agents dismiss with a reason")
 	}
-	list, prs, err := s.commentsFor(ctx, actor, []string{ref})
+	list, prs, err := s.commentsFor(ctx, actor, ids)
 	if err != nil {
 		return nil, err
 	}
-	rc := list[0]
-	if err := s.markComment(ctx, prs[rc.prID], rc, VerdictDismissed, note, "", rcByActor(actor), s.roundOf(ctx, rc.prID)); err != nil {
-		return nil, err
+	by := rcByActor(actor)
+	var batchIn []struct {
+		pr     *PullRequest
+		rc     *PRReviewComment
+		to     string
+		note   string
+		fixSHA string
+	}
+	for _, rc := range list {
+		batchIn = append(batchIn, struct {
+			pr     *PullRequest
+			rc     *PRReviewComment
+			to     string
+			note   string
+			fixSHA string
+		}{pr: prs[rc.prID], rc: rc, to: VerdictDismissed, note: note})
+	}
+	replied := s.preBatchVerdictReplies(ctx, batchIn)
+	var refused error
+	for _, rc := range list {
+		pr := prs[rc.prID]
+		if err := s.markCommentWithReply(ctx, pr, rc, VerdictDismissed, note, "", replied[rc.id], by, s.roundOf(ctx, pr.ID)); keepReopened(&refused, err) {
+			return nil, err
+		}
 	}
 	s.nudgeBabysits(prs)
-	return rc, nil
+	if refused != nil {
+		return nil, refused
+	}
+	return list, nil
 }
 
 // promoteFixing marks comments being fixed as fixed once a push arrives
@@ -1914,11 +2018,10 @@ func (t *PRTodo) render() string {
 }
 
 // commentsHowTo is how to answer review comments, said once above them.
-const commentsHowTo = `Weigh what the PR is for. Give each a verdict: wp pr ack ID --accept | --reject -m WHY | --partial -m WHAT | --defer -m WHY | --needs-person -m WHAT.
---defer: real, but the PR doesn't need it; files a follow-up task instead of widening the PR.
---reject: wrong, or its worst case is the safe side (a check that runs when it could skip).
---needs-person: only product calls, credentials, policy or scope; the assessor takes it next.
-wp pr fixed ID… once their fixes are committed. wp pr reply ID -m TEXT answers without a verdict; wp pr resolve ID -m TEXT closes one that needs none.
+const commentsHowTo = `Weigh what the PR is for. Each of these does everything in one command (reaction, reply, thread, feedback to the reviewer); ID is cNN, a finding's number, or an audit finding like 12.1:
+wp pr fixed ID… once the fix is committed (-m adds a note). wp pr dismiss ID… -m WHY (or wp pr reject, wp pr ack ID --reject|--dismiss -m WHY): wrong, or its worst case is the safe side (a check that runs when it could skip).
+wp pr ack ID --accept | --partial -m WHAT | --defer -m WHY | --needs-person -m WHAT. --defer: real, but the PR doesn't need it; files a follow-up task. --needs-person: only product calls, credentials, policy or scope; the assessor takes it next.
+wp pr reply ID -m TEXT answers without a verdict; wp pr resolve ID -m TEXT closes one that needs none.
 `
 
 // packetBody is a comment's text for the packet: no markers, and on

@@ -178,13 +178,29 @@ func (s *Service) ReactToReviewComment(ctx context.Context, actor *Actor, ref, e
 			}
 			return nil, err
 		}
-		rc.Reactions = append(rc.Reactions, emoji)
-		b, _ := json.Marshal(rc.Reactions)
-		if _, err := s.db.W.ExecContext(ctx, `UPDATE review_comments SET reactions = ? WHERE id = ?`, string(b), rc.id); err != nil {
+		if err := s.recordReaction(ctx, pr, rc, emoji); err != nil {
 			return nil, err
 		}
 	}
 	return rc, nil
+}
+
+// recordReaction records in Waypoint an emoji the bot put on rc's forge
+// comment (a write that announces itself: EvBabysit). rc.Reactions is updated.
+func (s *Service) recordReaction(ctx context.Context, pr *PullRequest, rc *PRReviewComment, emoji string) error {
+	rc.Reactions = append(rc.Reactions, emoji)
+	b, _ := json.Marshal(rc.Reactions)
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reactions = ? WHERE id = ?`, string(b), rc.id); err != nil {
+			return err
+		}
+		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
+		if err != nil {
+			return err
+		}
+		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "reaction", Data: map[string]any{"pr_id": pr.ID, "comment": rc.Ref}})
+		return nil
+	})
 }
 
 // ResolveReviewComments resolves review comments (`wp pr resolve`): the
