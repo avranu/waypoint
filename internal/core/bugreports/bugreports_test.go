@@ -1619,6 +1619,33 @@ func TestUnrecordedSightingBarSurvivesPruning(t *testing.T) {
 	}
 }
 
+// A sighting from an agent the server can't place is no evidence of strength:
+// it must not lock rejection to apex models (audit 5358.1).
+func TestUnplacedAgentSightingDoesNotRaiseRejectionBar(t *testing.T) {
+	h := newHarness(t)
+	pid := h.addProject(t, "WP")
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
+	haiku := agentActor(robin, "anthropic/claude-code", h.addSession(t, robin.ID(), "anthropic/claude-haiku-5-5"))
+	sonnet := agentActor(robin, "anthropic/claude-code", h.addSession(t, robin.ID(), "anthropic/claude-sonnet-5-5"))
+	unplaced := agentActor(robin, "some-agent", 0)
+
+	rep, err := h.svc.CreateBugReport(h.env.Ctx, haiku, CreateInput{ProjectKey: "WP", Symptom: "unplaced sighter", Paths: []Path{{Path: "q.go"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.SetReportSafety(h.env.Ctx, kernel.SystemActor(), rep.Report.ID, SafetyClear, nil, rep.Report.SafetyHash); err != nil {
+		t.Fatal(err)
+	}
+	h.env.Advance(SightingCooldown + time.Minute)
+	if res, err := h.svc.AddBugReportSighting(h.env.Ctx, unplaced, "WP", rep.Report.Code, SightingInput{EvidenceExcerpt: "me too"}); err != nil || res.Sighting == nil {
+		t.Fatalf("unplaced sighting: %+v, %v", res, err)
+	}
+	if s, err := h.svc.SettleBugReport(h.env.Ctx, sonnet, "WP", rep.Report.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.State != StateInvalid {
+		t.Fatalf("sonnet rejecting a haiku report an unplaced agent also saw: %+v, %v", s, err)
+	}
+}
+
 // An agent's session is its own: naming a sibling's in the input moves neither
 // the stored session nor the cooldown bucket, and the row is stamped with the
 // acting session (audit 5284.2, WP-ADR145 point 6).

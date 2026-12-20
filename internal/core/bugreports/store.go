@@ -414,6 +414,16 @@ func (st *Store) sessionStamp(ctx context.Context, q kernel.Queryer, actor *kern
 	return st.roles.SessionStamp(ctx, q, actor)
 }
 
+// unplacedAgent reports whether actor is an agent the server can't place (model
+// is what actorModel gave for it, empty here). Its sighting is no evidence of
+// anyone's strength, so it neither raises the rejection bar nor counts against a
+// rejecter: otherwise one session-less agent could lock every open report in a
+// project to apex models. A person's sighting, and a report's own reporter,
+// still do (audit 5284.3).
+func unplacedAgent(actor *kernel.Actor, model string) bool {
+	return model == "" && !actor.ActsAsPerson() && !isSystemActor(actor)
+}
+
 // strongerModel returns whichever of (curModel, curEffort) and (candModel,
 // candEffort) represents the stronger model baseline for the rejection seatbelt.
 //
@@ -1142,7 +1152,10 @@ func (st *Store) recordSightingTx(ctx context.Context, t *kernel.Tx, actor *kern
 		seenList = append(seenList, sk)
 		distinctIncr = 1
 	}
-	nextStrongModel, nextStrongEffort := strongerModel(curStrongModel, curStrongEffort, reporterModel, reporterEffort)
+	nextStrongModel, nextStrongEffort := curStrongModel, curStrongEffort
+	if !unplacedAgent(actor, reporterModel) {
+		nextStrongModel, nextStrongEffort = strongerModel(curStrongModel, curStrongEffort, reporterModel, reporterEffort)
+	}
 
 	stampSession, stampTask := st.sessionStamp(ctx, t, actor)
 	res, err := t.ExecContext(ctx, `INSERT INTO bug_report_sightings(
@@ -1538,16 +1551,19 @@ func (st *Store) checkRejectionStrengthTx(ctx context.Context, t *kernel.Tx, rep
 	}
 	// 3. Defense-in-depth: check against every retained corroborating sighting.
 	rows, err := t.QueryContext(ctx,
-		`SELECT reporter_model, reporter_effort FROM bug_report_sightings WHERE report_id = ?`,
+		`SELECT reporter_model, reporter_effort, reporter_agent FROM bug_report_sightings WHERE report_id = ?`,
 		rep.ID)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var mod, eff string
-		if err := rows.Scan(&mod, &eff); err != nil {
+		var mod, eff, agent string
+		if err := rows.Scan(&mod, &eff, &agent); err != nil {
 			return err
+		}
+		if mod == "" && agent != "" { // an unplaced agent's sighting sets no bar
+			continue
 		}
 		m := strength.Parse(mod, eff)
 		if v, reason := strength.Compare(rejecter, m); v == strength.Weaker {
