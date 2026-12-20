@@ -487,6 +487,87 @@ async function run(width, scheme) {
   ok((await page.getByRole("button", { name: "Send answer", exact: true }).count()) === 0, `${tag} and can't be answered any more`);
   await shot("expired");
   await overflow("expired");
+
+  // WP-904: runner job worktree change and disallowed real dir change disable
+  // Apply on runner1, explain why, and default to Open a pull request.
+  const rn = await api("POST", "/runner/register", {
+    name: "runner1",
+    hostname: "runner1",
+    os: "linux",
+    arch: "amd64",
+    version: "v0.195.0",
+    labels: [],
+    allowed_dirs: ["/projects"],
+    work_dir: "/home/claude/.cache/waypoint/runner/work",
+    clis: [],
+    features: [],
+    max_jobs: 2,
+  });
+  try {
+    const runner1Agent = { ...agent, "X-Waypoint-Machine": "runner1" };
+    await call("POST", "/sessions/hook", {
+      events: [{ event: "SessionStart", session_id: `wt-${width}-${scheme}`, machine: "runner1", cwd: "/home/claude/.cache/waypoint/runner/work/job22121-4112851049", repo: "acme/app", branch: "main", worktree: true }],
+    }, runner1Agent);
+    const wtChange = await call("POST", "/requests", {
+      kind: "change",
+      project: KEY,
+      title: "Bound golangci-lint memory in CI",
+      files: [{ path: "CLAUDE.md", base_sha: sha(CLAUDE_MD), base: CLAUDE_MD, content: CLAUDE_MD + "\nBound memory.\n" }],
+    }, { ...runner1Agent, "X-Waypoint-Session": `wt-${width}-${scheme}` }).then((r) => r.json());
+    await page.goto(base + `/requests/${wtChange.ref}`);
+    await page.getByRole("heading", { name: "Bound golangci-lint memory in CI" }).waitFor();
+    ok(await page.getByRole("radio", { name: /^Apply on runner1/ }).isDisabled(), `${tag} job worktree disables Apply on runner1`);
+    ok((await page.getByRole("radio", { name: /^Open a pull request/ }).getAttribute("aria-checked")) === "true", `${tag} job worktree defaults to Open a pull request`);
+    ok(await page.getByText(/temporary runner job worktree/i).isVisible(), `${tag} job worktree explains why Apply on runner1 is disabled`);
+    await shot("job-worktree-change");
+    await overflow("job-worktree-change");
+
+    await call("POST", "/sessions/hook", {
+      events: [{ event: "SessionStart", session_id: `dis-${width}-${scheme}`, machine: "runner1", cwd: "/srv/acme/router", repo: "acme/app", branch: "main" }],
+    }, runner1Agent);
+    const disChange = await call("POST", "/requests", {
+      kind: "change",
+      project: KEY,
+      title: "Update router config",
+      files: [{ path: "CLAUDE.md", base_sha: sha(CLAUDE_MD), base: CLAUDE_MD, content: CLAUDE_MD + "\nRouter update.\n" }],
+    }, { ...runner1Agent, "X-Waypoint-Session": `dis-${width}-${scheme}` }).then((r) => r.json());
+    await page.goto(base + `/requests/${disChange.ref}`);
+    await page.getByRole("heading", { name: "Update router config" }).waitFor();
+    ok(await page.getByRole("radio", { name: /^Apply on runner1/ }).isDisabled(), `${tag} disallowed dir disables Apply on runner1`);
+    ok((await page.getByRole("radio", { name: /^Open a pull request/ }).getAttribute("aria-checked")) === "true", `${tag} disallowed dir defaults to Open a pull request`);
+    ok(await page.getByText(/doesn’t allow \/srv\/acme\/router/i).isVisible(), `${tag} disallowed dir explains why Apply on runner1 is disabled`);
+    await shot("disallowed-dir-change");
+    await overflow("disallowed-dir-change");
+
+    // Audit 5211.1: with no project there is no pull request either, so
+    // neither way is usable. Approving still works: it is recorded, applying
+    // fails with the reason, and it can be tried again.
+    await call("POST", "/sessions/hook", {
+      events: [{ event: "SessionStart", session_id: `nop-${width}-${scheme}`, machine: "runner1", cwd: "/srv/acme/router", repo: "nobody/unattached", branch: "main" }],
+    }, runner1Agent);
+    const noWay = await call("POST", "/requests", {
+      kind: "change",
+      title: "Tune the router timeouts",
+      files: [{ path: "router.conf", content: "timeout 30\n" }],
+    }, { ...runner1Agent, "X-Waypoint-Session": `nop-${width}-${scheme}` }).then((r) => r.json());
+    await page.goto(base + `/requests/${noWay.ref}`);
+    await page.getByRole("heading", { name: "Tune the router timeouts" }).waitFor();
+    ok(await page.getByRole("radio", { name: /^Apply on runner1/ }).isDisabled(), `${tag} no way to apply: Apply on runner1 is disabled`);
+    ok(await page.getByRole("radio", { name: /^Open a pull request/ }).isDisabled(), `${tag} no way to apply: Open a pull request is disabled`);
+    ok(await page.getByText(/You can still approve/).isVisible(), `${tag} no way to apply: says approving still works`);
+    const approve = page.getByRole("button", { name: "Approve and apply", exact: true });
+    ok(await approve.isEnabled(), `${tag} no way to apply: Approve and apply is enabled`);
+    await shot("no-way-change");
+    await overflow("no-way-change");
+    await approve.click();
+    await page.getByText("Applying failed").waitFor();
+    ok(await page.getByText(/runner1 allows \/projects/).first().isVisible(), `${tag} no way to apply: the failure says what runner1 allows`);
+    ok(await page.getByRole("button", { name: "Try again", exact: true }).isEnabled(), `${tag} no way to apply: it can be tried again`);
+    await overflow("no-way-failed");
+  } finally {
+    await api("DELETE", `/runners/${rn.id}`);
+  }
+
   await ctx.close();
 }
 

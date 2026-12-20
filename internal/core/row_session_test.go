@@ -183,7 +183,6 @@ var sessionExempt = map[string]string{
 	"device_logins":       "not written by an agent session on its own behalf (a session, token, mirror, log or setting)",
 	"environments":        "not written by an agent session on its own behalf (a session, token, mirror, log or setting)",
 	"prep_assignments":    "not written by an agent session on its own behalf (a session, token, mirror, log or setting)",
-	"pull_requests":       "not written by an agent session on its own behalf (a session, token, mirror, log or setting)",
 	"push_subscriptions":  "not written by an agent session on its own behalf (a session, token, mirror, log or setting)",
 	"sessions":            "not written by an agent session on its own behalf (a session, token, mirror, log or setting)",
 	"attachments":         "agent-written, not yet stamped: WP-1477",

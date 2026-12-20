@@ -70,6 +70,10 @@ type OpenPRInput struct {
 	// BodyInputs: Waypoint rendered Body from these, so a model may reword
 	// its Summary (WP-55); nil for a description the opener wrote.
 	BodyInputs *PRBodyInputs
+	// AllowDuplicate opts in to opening a second non-stacked pull request in
+	// the same repository for an issue that already has an open/draft PR
+	// (WP-2511).
+	AllowDuplicate bool
 }
 
 // OpenPRResult is the pull request, whether it was already open, and a
@@ -256,6 +260,23 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return &OpenPRResult{Existing: true}, nil
 		}
 		res.Existing = true
+		if !in.AllowDuplicate {
+			cur, perr := s.prByID(ctx, s.db.R, existing)
+			if perr != nil {
+				return nil, perr
+			}
+			candRefs := append([]string{in.Issue, in.For}, in.Also...)
+			linkedIDs, lerr := s.prLinkedIssueIDs(ctx, cur)
+			if lerr != nil {
+				return nil, lerr
+			}
+			effBase := cmp(strings.TrimSpace(in.Base), cur.BaseRef)
+			if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, existing, cur.HeadRef, effBase, candRefs, linkedIDs, true); derr != nil {
+				return nil, derr
+			} else if len(conflicts) > 0 {
+				return nil, formatDuplicateArmError(cur, conflicts)
+			}
+		}
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
 			return nil, err
 		}
@@ -308,6 +329,14 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if base == in.Head {
 			return nil, invalid("%s is the base branch; open the pull request from a feature branch", base)
 		}
+		if !in.AllowDuplicate {
+			candRefs := append([]string{in.Issue, in.For}, in.Also...)
+			if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, 0, in.Head, base, candRefs, nil, true); derr != nil {
+				return nil, derr
+			} else if len(conflicts) > 0 {
+				return nil, formatDuplicateOpenError(pick.Repo, conflicts)
+			}
+		}
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true
 		}
@@ -345,6 +374,22 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		np := NewPR{Title: in.Title, Body: in.Body, Head: in.Head, Base: base, Draft: in.Draft || managed}
 		if in.Urgent {
 			np.Labels = []string{CIUrgentLabel}
+		}
+		if !in.AllowDuplicate {
+			candRefs := append([]string{in.Issue, in.For}, in.Also...)
+			lockIDs, lerr := s.resolveCandidateIssueIDs(ctx, s.db.R, candRefs)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if len(lockIDs) > 0 {
+				unlockIssues := s.lockIssueOpens(pick.ForgeID, pick.Repo, lockIDs)
+				defer unlockIssues()
+				if conflicts, derr := s.duplicateIssueConflicts(ctx, fctx, pick.ForgeID, pick.Repo, 0, in.Head, base, nil, lockIDs, true); derr != nil {
+					return nil, derr
+				} else if len(conflicts) > 0 {
+					return nil, formatDuplicateOpenError(pick.Repo, conflicts)
+				}
+			}
 		}
 		start := time.Now()
 		var fp *ForgePR
@@ -751,6 +796,11 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET agent = ? WHERE id = ? AND agent = ''`, agent, pr.ID)
 			if err != nil {
 				return err
+			}
+			if !adopted && actor != nil && actor.Session != 0 {
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET session_id = coalesce(session_id, ?) WHERE id = ?`, actor.Session, pr.ID); err != nil {
+					return err
+				}
 			}
 			action := "pr.open"
 			if adopted {

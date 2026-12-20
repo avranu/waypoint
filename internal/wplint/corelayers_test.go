@@ -51,7 +51,7 @@ func TestCoreOrderMatchesCoremapGroups(t *testing.T) {
 		}
 		lastPos, lastName = pos, dom
 	}
-	for _, extracted := range []string{"users", "email"} {
+	for _, extracted := range []string{"egress", "users", "project", "email", "escape", "views", "slot"} {
 		if !slices.Contains(coreOrder, extracted) {
 			t.Errorf("extracted domain %q missing from coreOrder", extracted)
 		}

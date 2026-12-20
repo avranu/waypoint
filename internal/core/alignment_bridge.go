@@ -864,7 +864,7 @@ func (s *Service) SetAlignmentDeps(deps alignment.Deps) {
 }
 
 func (s *Service) initAlignment(forgeEgress EgressPolicy) {
-	s.decideHTTP = forgeEgress.client(alignmentCallTimeout)
+	s.decideHTTP = forgeEgress.Client(alignmentCallTimeout)
 	s.alignmentSlots = make(chan struct{}, alignmentMaxSlots)
 	s.alignmentStore = alignment.NewStore(s.k, alignment.Deps{
 		Decider:  &alignmentDecisionClient{s: s},

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 
@@ -62,6 +63,61 @@ func orNone(dirs []string) string {
 		return "no directories"
 	}
 	return strings.Join(dirs, ", ")
+}
+
+// isJobWorktree reports whether dir is inside a temporary runner job worktree
+// (either under rn.WorkDir when rn is known, or the default .../runner/work/job* layout).
+func isJobWorktree(dir string, rn *Runner) (clean string, ok bool) {
+	c, valid := cleanDir(dir)
+	if !valid {
+		return "", false
+	}
+	var work []string
+	if rn != nil && rn.WorkDir != "" {
+		work = []string{rn.WorkDir}
+	}
+	if _, job := jobWorktreeSubdir(c, work...); job {
+		return c, true
+	}
+	return c, false
+}
+
+// changeTargetDir returns the directory a change request applies to on a runner
+// and whether the change targets files outside a git repository.
+func changeTargetDir(r *Request) (dir string, outside bool) {
+	if len(r.files) > 0 && r.files[0].Outside {
+		return path.Dir(r.files[0].Path), true
+	}
+	if r.Session != nil {
+		return r.Session.Cwd, false
+	}
+	return "", false
+}
+
+// dirNotAllowedError explains why no candidate runner allows dir, naming what
+// the candidate runner(s) currently allow—except for temporary runner job
+// worktrees, which are removed when jobs end and must not be added to --allow
+// (WP-904).
+func dirNotAllowedError(dir string, candidates []*Runner) error {
+	var work []string
+	for _, r := range candidates {
+		if r.WorkDir != "" {
+			work = append(work, r.WorkDir)
+		}
+	}
+	if c, ok := cleanDir(dir); ok {
+		if _, job := jobWorktreeSubdir(c, work...); job {
+			return invalid("no runner allows %s: it is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
+		}
+	}
+	if len(candidates) == 0 {
+		return invalid("no runner allows %s (start the runner with --allow)", dir)
+	}
+	parts := make([]string, 0, len(candidates))
+	for _, r := range candidates {
+		parts = append(parts, fmt.Sprintf("%s allows %s", r.Name, orNone(r.AllowedDirs)))
+	}
+	return invalid("no runner allows %s (%s; start the runner with --allow)", dir, strings.Join(parts, "; "))
 }
 
 // jobWorktreeSubdir reports whether the clean absolute, slash-separated dir

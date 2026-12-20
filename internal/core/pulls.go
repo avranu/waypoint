@@ -107,6 +107,9 @@ type PullRequest struct {
 	SupersededAt   *time.Time `json:"superseded_at,omitempty"`
 	supersededBy   []SupersededRef
 	SupersededNote string `json:"superseded_note,omitempty"`
+	// sessionID is the agent session that opened this PR via Waypoint (WP-2519),
+	// 0 when opened outside a session or adopted from the forge.
+	sessionID int64
 }
 
 // SupersededRef names a pull request that replaces another (WP-2157).
@@ -152,13 +155,13 @@ const prCols = `id, forge_id, repo, number, title, author, url, base_ref, head_r
 	mergeable, gate_state, gate_note, gate_sha, gate_open, ci_state, ci_sha, ci_announced_sha, armed_at, armed_by, armed_agent, armed_style, armed_label, armed_note,
 	head_repo, head_at, arm_declined, mergeable_read_at, mergeable_since, merge_retry_n, merge_retry_sha,
 	wip_auto, ready_at, ready_sha, ready_status_id, ready_checks, queued_at, outside, forge_author, merge_sha, ready_skipped, carried_sha, carried_from_sha, carried_at,
-	superseded_at, superseded_by, superseded_note`
+	superseded_at, superseded_by, superseded_note, session_id`
 
 func scanPR(sc interface{ Scan(...any) error }) (*PullRequest, error) {
 	var p PullRequest
 	var labels string
 	var up int64
-	var opened, merged, closed, adds, dels, files, commits, mergeable, armedAt, armedBy, headAt, readAt, since, carriedAt, supersededAt sql.NullInt64
+	var opened, merged, closed, adds, dels, files, commits, mergeable, armedAt, armedBy, headAt, readAt, since, carriedAt, supersededAt, sessionID sql.NullInt64
 	var armedLabel, wipAuto int
 	var readyAt, queuedAt sql.NullInt64
 	var readyChecks, readySkipped, supersededBy string
@@ -169,9 +172,10 @@ func scanPR(sc interface{ Scan(...any) error }) (*PullRequest, error) {
 		&armedAt, &armedBy, &p.ArmedAgent, &p.ArmedStyle, &armedLabel, &p.armedNote,
 		&p.headRepo, &headAt, &p.armDeclined, &readAt, &since, &p.mergeRetryN, &p.mergeRetrySHA,
 		&wipAuto, &readyAt, &p.readySHA, &p.readyStatusID, &readyChecks, &queuedAt, &p.Outside, &p.forgeAuthor, &p.MergeSHA, &readySkipped, &p.carriedSHA, &p.carriedFromSHA, &carriedAt,
-		&supersededAt, &supersededBy, &p.SupersededNote); err != nil {
+		&supersededAt, &supersededBy, &p.SupersededNote, &sessionID); err != nil {
 		return nil, err
 	}
+	p.sessionID = sessionID.Int64
 	p.ArmedLabel, p.labelOff = armedLabel == 1, armedLabel == 2
 	p.WipAuto, p.ReadyAt, p.QueuedAt = wipAuto == 1, ptrTime(readyAt), ptrTime(queuedAt)
 	p.SupersededAt = ptrTime(supersededAt)

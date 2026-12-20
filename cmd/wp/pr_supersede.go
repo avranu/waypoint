@@ -13,7 +13,8 @@ replacement pull requests M... (WP-2157). Waypoint immediately disarms
 auto-merge, leaves the merge queue, stops babysitting (cancelling any active
 round), cancels queued/running PR audits and review runs, skips future bot
 runs, posts a comment naming the replacements, and closes the pull request on
-the forge unless --keep-open is set.
+the forge unless --keep-open is set. Always use this command when replacing a
+PR — never post a raw "Closing as superseded" comment separately from closing.
 
 M is a number in the same repo, or owner/repo#M in another repo on the same
 forge; pass comma-separated values or repeat --by. A person may clear the

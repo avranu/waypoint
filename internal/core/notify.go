@@ -351,7 +351,7 @@ func (s *Service) SendGotify(ctx context.Context, baseURL, token, title, message
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return &HTTPStatusError{resp.StatusCode}
+		return &HTTPStatusError{Code: resp.StatusCode}
 	}
 	return nil
 }

@@ -417,7 +417,9 @@ push notification.
                  passes the same checks) to rule_repo's .claude/settings.json by pull request (WP-233).
                  Approving a change applies it: apply_path runner (the person's runner on the session's machine, in its
                  worktree, committing there) or pr (a new branch, one commit, a pull request through the forge; needs
-                 editor rights); by default the runner if one is online, else a PR.
+                 editor rights); by default the runner if one is online and can apply there, else a PR. While a PR
+                 can be opened, runner is refused (400) for a runner job's temporary worktree, or a directory the
+                 online runner doesn't allow.
     POST /requests/{ref}/snooze {"until"|"minutes"}   hide an open request until then (none: bring it back)
     POST /requests/{ref}/withdraw {"note"}   the asking agent (or person) takes back an open request; note: why, for the person
     POST /requests/{ref}/review   trigger or retry the async OpenLLMs adversarial review on an open request (humans only)
@@ -1030,7 +1032,7 @@ steers or clears one in effect.
     past lag_alert_m minutes); env.updated is live-only. Webhooks can subscribe to env.*.
 ## Review gate, CI and merging (WP-D21)
 
-    POST /projects/{key}/pulls {repo, head, base, title, body, body_inputs, draft, ready, issue, for, also, urgent, review, reason, force, head_time, message, summary, stacked_on}
+    POST /projects/{key}/pulls {repo, head, base, title, body, body_inputs, draft, ready, issue, for, also, urgent, review, reason, force, head_time, message, summary, stacked_on, allow_duplicate}
                                      open a pull request from a pushed branch (wp pr open, wp ship). Without
                                      base, the first of stacked_on (the branches head was built on, nearest
                                      first) with a pull request open is the base, else the default branch; the
@@ -1078,13 +1080,13 @@ steers or clears one in effect.
                                      checking: the forge said "no" to mergeable but is still working it out after a
                                      push or a base move (WP-138); not a conflict until a read 90 s or more after
                                      the change repeats it (or 15 min pass)
-    POST /pulls/{id}/merge {style, delete_branch, title, message, when_ready, head}
+    POST /pulls/{id}/merge {style, delete_branch, title, message, when_ready, allow_duplicate, head}
                                      merge a ready pull request (style merge|squash|rebase, default the
                                      repo's; delete_branch defaults to true; the head it checked is passed to
                                      the forge; with head, only if that is still its head). With when_ready it
                                      is armed instead and merged the moment it is ready. → {merged, armed,
                                      reasons[], sha}. Editors (agents too) may arm with when_ready; agents
-                                     merge immediately only pull requests they wrote. Audited
+                                     merge immediately only pull requests they wrote or own. Audited
     DELETE /pulls/{id}/merge         take merge-when-ready off (editors, agents too)
     POST|DELETE /pulls/{id}/after/{number}?repo=owner/name
                                      merge only after pull request {number} (its own repo by default, same
@@ -1149,6 +1151,10 @@ steers or clears one in effect.
     GET /worklog/quota-skips?project=KEY&days=30&rows=1
                                      low-quota adversarial review skips, disabled-repo fallbacks, and mid-turn
                                      quota exhaustion impact metrics (WP-1081)
+    GET /worklog/coverage?project=KEY&days=30&rows=1
+                                     merged-PR final-head review coverage by stakes tier, grouped skipped/
+                                     interrupted/failed review round reasons, and per-repo review_gate config
+                                     (WP-2519)
     PATCH /projects/{key}/repos/{id} {auto_merge: bool, required_checks: [..], review_wait_minutes: 0..1440,
                                      quiet_minutes: 0..1440, external_reviewers: [login|context],
                                      line_candidates: bool (the merge line tests on a candidate branch)} (owners;
