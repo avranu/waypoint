@@ -127,10 +127,15 @@ func TestBabysitAPI(t *testing.T) {
 		{"/api/v1/review-comments/ack", map[string]any{"ids": []string{"c1"}, "verdict": "maybe"}, 400},
 		{"/api/v1/review-comments/fixed", map[string]any{"ids": []string{}}, 400},
 		{"/api/v1/review-comments/c99/dismiss", map[string]any{"note": "x"}, 404},
+		{"/api/v1/review-comments/dismiss", map[string]any{"ids": []string{"c99"}, "note": "x"}, 404},
+		{"/api/v1/review-comments/dismiss", map[string]any{"ids": []string{}, "note": "x"}, 400},
 	} {
 		if code, out := robin.do("POST", c.path, c.body); code != c.code {
 			t.Errorf("%s %v: %d %s", c.path, c.body, code, out)
 		}
+	}
+	if code, out := readPulls.do("POST", "/api/v1/review-comments/dismiss", map[string]any{"ids": []string{"c1"}, "note": "x"}); code != 403 {
+		t.Errorf("dismiss without pulls.write: %d %s", code, out)
 	}
 	if code, out := readPulls.do("POST", "/api/v1/review-comments/ack", map[string]any{"ids": []string{"c1"}, "verdict": "accepted"}); code != 403 {
 		t.Errorf("ack without pulls.write: %d %s", code, out)

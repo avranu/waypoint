@@ -443,8 +443,17 @@ func (s *Service) withdrawQueuedRound(ctx context.Context, b *Babysit, pr *PullR
 }
 
 func (s *Service) withdrawQueuedRoundWhy(ctx context.Context, b *Babysit, pr *PullRequest, jobID int64, why string, counter prometheus.Counter) bool {
+	return s.withdrawRound(ctx, b, pr, jobID, why, counter, false)
+}
+
+// withdrawRound is withdrawQueuedRoundWhy that, with running, also takes back
+// a round a runner already has: its job is cancelled (the runner stops the
+// agent at its next poll), for a round whose work was settled by someone else
+// while it ran (WP-2620).
+func (s *Service) withdrawRound(ctx context.Context, b *Babysit, pr *PullRequest, jobID int64, why string, counter prometheus.Counter, running bool) bool {
 	var state string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || state != "queued" {
+	live := func(st string) bool { return st == "queued" || running && st == "running" }
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || !live(state) {
 		return false
 	}
 	nb := &Babysit{Rounds: slices.Clone(b.Rounds), Round: b.Round, RoundSHA: b.RoundSHA, streaks: maps.Clone(b.streaks), prevStreaks: b.prevStreaks}
@@ -458,8 +467,19 @@ func (s *Service) withdrawQueuedRoundWhy(ctx context.Context, b *Babysit, pr *Pu
 	wctx := context.WithoutCancel(ctx)
 	err := s.write(wctx, SystemActor(), func(t *tx) error {
 		cancelled = false
-		if err := t.QueryRowContext(wctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || state != "queued" {
+		if err := t.QueryRowContext(wctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || !live(state) {
 			return err
+		}
+		if running && state == "running" {
+			// Re-check inside the write transaction so a concurrent accept/partial/
+			// fix from the running round cannot race with cancellation.
+			acted, err := roundJobActed(wctx, t, pr.ID, jobID)
+			if err != nil {
+				return err
+			}
+			if acted {
+				return nil
+			}
 		}
 		res, err := t.ExecContext(wctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, wait_at = ?, updated_at = ? WHERE id = ? AND job_id = ?`,
 			nb.Round, nb.RoundSHA, string(rounds), string(st), now.UnixMilli(), now.UnixMilli(), b.ID, jobID)
@@ -489,7 +509,7 @@ func (s *Service) withdrawQueuedRoundWhy(ctx context.Context, b *Babysit, pr *Pu
 	if counter != nil {
 		counter.Inc()
 	}
-	s.log.Info("queued babysit round withdrawn", "pr", pr.ID, "job", jobID, "old_head", short(oldHead), "new_head", short(pr.HeadSHA), "why", why)
+	s.log.Info("babysit round withdrawn", "state", state, "pr", pr.ID, "job", jobID, "old_head", short(oldHead), "new_head", short(pr.HeadSHA), "why", why)
 	s.kickRunners()
 	return true
 }
