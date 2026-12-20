@@ -234,11 +234,27 @@ func cmpTool(name string, input json.RawMessage) cmpEvent {
 	return e
 }
 
+// cmpAssistantMsg is an assistant line's message. Its id, model and usage
+// must read, or the line is no call; its content is read as far as it reads.
 type cmpAssistantMsg struct {
-	ID      string              `json:"id"`
-	Model   string              `json:"model"`
-	Usage   *rawUsage           `json:"usage"`
-	Content []cmpAssistantBlock `json:"content"`
+	ID      string             `json:"id"`
+	Model   string             `json:"model"`
+	Usage   *rawUsage          `json:"usage"`
+	Content cmpAssistantBlocks `json:"content"`
+}
+
+// cmpAssistantBlocks is a message's content blocks, as many as read as
+// blocks: content that is a string, or a block with a field of another type,
+// costs the blocks and fields that don't read and never the message, whose
+// call and usage count whatever it said (audit #5181.3).
+type cmpAssistantBlocks []cmpAssistantBlock
+
+func (v *cmpAssistantBlocks) UnmarshalJSON(raw []byte) error {
+	var blocks []cmpAssistantBlock
+	// The error is the first field that didn't fit; the rest is decoded.
+	_ = json.Unmarshal(raw, &blocks)
+	*v = blocks
+	return nil
 }
 
 type cmpAssistantBlock struct {
@@ -269,7 +285,8 @@ func (v *cmpUserContentVal) UnmarshalJSON(raw []byte) error {
 		return nil
 	}
 	if raw[0] == '"' {
-		return json.Unmarshal(raw, &v.Text)
+		_ = json.Unmarshal(raw, &v.Text)
+		return nil
 	}
 	if raw[0] != '[' {
 		return nil
@@ -281,9 +298,9 @@ func (v *cmpUserContentVal) UnmarshalJSON(raw []byte) error {
 		IsError   bool            `json:"is_error"`
 		Content   cmpResultLenVal `json:"content"`
 	}
-	if err := json.Unmarshal(raw, &blocks); err != nil {
-		return err
-	}
+	// As with an assistant's blocks: what doesn't read is left out, and the
+	// text and results that do are kept.
+	_ = json.Unmarshal(raw, &blocks)
 	var b strings.Builder
 	for _, blk := range blocks {
 		switch blk.Type {
@@ -885,13 +902,14 @@ func (sc *compactScanner) readStream(r io.Reader) ([]cmpEvent, error) {
 				case 's':
 					b := cmpEvent{kind: 'b', ts: parseTS(unquoteFastJSONString(f.timestamp)), summaryChars: pendingSummary}
 					if len(f.compactMetadata) > 0 && f.compactMetadata[0] == '{' {
+						// The fields that read are kept: one of another type
+						// (a fractional duration) doesn't cost the trigger.
 						var m cmpCompactMetaVal
-						if json.Unmarshal(f.compactMetadata, &m) == nil {
-							b.trigger, b.pre, b.durMs = m.Trigger, m.PreTokens, m.DurationMs
-							if m.PreservedMessages != nil {
-								for _, u := range m.PreservedMessages.UUIDs {
-									b.kept = append(b.kept, sc.byLine[u]...)
-								}
+						_ = json.Unmarshal(f.compactMetadata, &m)
+						b.trigger, b.pre, b.durMs = m.Trigger, m.PreTokens, m.DurationMs
+						if m.PreservedMessages != nil {
+							for _, u := range m.PreservedMessages.UUIDs {
+								b.kept = append(b.kept, sc.byLine[u]...)
 							}
 						}
 					}

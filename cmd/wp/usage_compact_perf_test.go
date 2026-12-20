@@ -297,6 +297,60 @@ func TestCompactScanIgnoresNullMessageAndTruncatedLines(t *testing.T) {
 	}
 }
 
+// A message is a call whatever its content looks like: content that is a
+// string, or a block with a field of another type, costs only what doesn't
+// read as a block, as it did before the scanner (audit #5181.3: the whole
+// call, its usage and its tools' results were dropped).
+func TestCompactScanKeepsCallsWhoseContentIsNotAllBlocks(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "content.jsonl")
+	lines := strings.Join([]string{
+		// Content that is a string.
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"id":"m1","model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":10},"content":"hello"}}`,
+		// A block whose text is no string, among blocks that read.
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"id":"m2","model":"claude-sonnet-5-5","usage":{"input_tokens":200,"output_tokens":20},"content":[{"type":"text","text":5},{"type":"text","text":"abc"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/r/a.go"}}]}}`,
+		// The same in the user line that answers it.
+		`{"type":"user","timestamp":"2026-01-01T00:00:02Z","message":{"content":[{"type":"text","text":5},{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"no such file"}]}}`,
+		// A boundary whose duration is no whole number.
+		`{"type":"system","subtype":"compact_boundary","timestamp":"2026-01-01T00:00:03Z","compactMetadata":{"trigger":"manual","preTokens":150000,"durationMs":1234.5}}`,
+		// An id that is no string: the message itself doesn't read, as before.
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:04Z","message":{"id":7,"model":"claude-sonnet-5-5","usage":{"input_tokens":900},"content":[]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := readCompactFile(p)
+	if err != nil {
+		t.Fatalf("readCompactFile error: %v", err)
+	}
+	var calls, tools, bounds []cmpEvent
+	for _, e := range ev {
+		switch e.kind {
+		case 'c':
+			calls = append(calls, e)
+		case 'b':
+			bounds = append(bounds, e)
+		case 'p':
+		default:
+			tools = append(tools, e)
+		}
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d, want the two whose message reads: %+v", len(calls), ev)
+	}
+	if c := calls[0]; c.in != 100 || c.out != 10 || c.model != "claude-sonnet-5-5" {
+		t.Errorf("string content: call = %+v, want its usage (100 in, 10 out)", c)
+	}
+	if c := calls[1]; c.in != 200 || c.out != 20 || c.chars != len("abc") {
+		t.Errorf("mistyped block: call = %+v, want its usage and the text that reads", c)
+	}
+	if len(tools) != 1 || !tools[0].failed || tools[0].resultChars != len("no such file") {
+		t.Errorf("tools = %+v, want the Read with its failed result", tools)
+	}
+	if len(bounds) != 1 || bounds[0].trigger != "manual" || bounds[0].pre != 150000 {
+		t.Errorf("boundaries = %+v, want one manual at 150000 tokens", bounds)
+	}
+}
+
 func TestCompactCachePruneKeepsNewest(t *testing.T) {
 	c := &compactCache{
 		Version: compactCacheVersion,
