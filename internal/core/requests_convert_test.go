@@ -1,0 +1,457 @@
+package core
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
+)
+
+// TestWithdrawRequestOwnerAndAdminOrphaned verifies WP-1983 / WP-ADR172 §3:
+// project owners and global admins acting directly as people may withdraw
+// orphaned open requests even after the asking agent/session is gone, every
+// withdrawal writes an audit_log row (even with an empty reason, WP-2053), and
+// non-owner editors and agents remain strictly blocked.
+func TestWithdrawRequestOwnerAndAdminOrphaned(t *testing.T) {
+	r := newReqEnv(t)
+
+	owner := r.user("owner", false)
+	editor := r.user("editor", false)
+	outsider := r.user("outsider", false)
+	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "owner", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "editor", "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	// File orphaned requests of several kinds (change, action, question) and
+	// delete the asking session row so the asking agent/session is completely gone.
+	chg := r.ask(RequestInput{
+		Kind:  RequestChange,
+		Title: "Orphaned change request",
+		Files: []RequestFileInput{{Path: "AGENTS.md", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}},
+	})
+	act := r.ask(RequestInput{Kind: RequestAction, Title: "Orphaned action request"})
+	ownQ := r.ask(RequestInput{Kind: RequestQuestion, Title: "Agent self-withdraw empty reason", Questions: choiceQ()})
+	personal, _, err := r.s.CreateRequest(r.ctx, agentActor(r.ana, "anthropic/claude-code"), RequestInput{
+		Kind:  RequestAction,
+		Title: "Personal orphaned action",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`PRAGMA foreign_keys = OFF; DELETE FROM agent_sessions WHERE id = ?; PRAGMA foreign_keys = ON`, r.session); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-owner editor, outsider, and any non-direct-person identity on owner/admin
+	// accounts must remain forbidden from withdrawing ana's requests.
+	if _, err := r.s.WithdrawRequest(r.ctx, editor, chg.Ref, "cleanup"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("editor withdrew another user's request: got %v, want ErrForbidden", err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, outsider, chg.Ref, "cleanup"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("outsider saw project request: got %v, want ErrNotFound", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		actor *Actor
+	}{
+		{"owner-agent", agentActor(owner, "google/antigravity")},
+		{"admin-agent", agentActor(r.admin, "google/antigravity")},
+		{"owner-mcp", func() *Actor { a := *owner; a.MCP = true; return &a }()},
+		{"admin-agent-env", func() *Actor { a := *r.admin; a.AgentEnv = "anthropic/claude-code"; return &a }()},
+		{"admin-session", func() *Actor { a := *r.admin; a.Session = 999; return &a }()},
+		{"owner-restricted", func() *Actor {
+			a := *owner
+			a.Permissions = PermissionSet{PermRequestsRead: true, PermRequestsCreate: true}
+			return &a
+		}()},
+		{"admin-automation", func() *Actor { a := *r.admin; a.Automation = &AutomationRef{ID: 7, Name: "bot"}; return &a }()},
+		{"owner-scoped-job", func() *Actor {
+			a := *owner
+			a.RunnerJob = 42
+			a.Scope = map[int64]int{r.p.ID: RoleOwner}
+			return &a
+		}()},
+		{"different-agent-same-user", agentActor(r.ana, "openai/codex")},
+	} {
+		if _, err := r.s.WithdrawRequest(r.ctx, tc.actor, chg.Ref, "cleanup"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s withdrew %s: got %v, want ErrForbidden", tc.name, chg.Ref, err)
+		}
+	}
+
+	// Project owner (non-admin) withdraws orphaned change request with empty reason;
+	// event carries withdrawn_by and audit_log still records the withdrawal.
+	sub := r.s.Hub.Subscribe(r.ana.User.ID)
+	defer r.s.Hub.Unsubscribe(sub)
+
+	gotChg, err := r.s.WithdrawRequest(r.ctx, owner, chg.Ref, "")
+	if err != nil {
+		t.Fatalf("project owner withdraw: %v", err)
+	}
+	if gotChg.State != RequestWithdrawn || gotChg.Decision != "withdraw" || gotChg.DeliveredAt == nil {
+		t.Fatalf("owner withdrawn request = %+v", gotChg)
+	}
+	sawOwnerEvent := false
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Kind == EvRequestUpdated && ev.Data["request"] == chg.ID && ev.Data["withdrawn_by"] == "owner" {
+				sawOwnerEvent = true
+			}
+		default:
+			goto checkedOwnerEvent
+		}
+	}
+checkedOwnerEvent:
+	if !sawOwnerEvent {
+		t.Fatalf("EvRequestUpdated missing withdrawn_by=owner for request %d", chg.ID)
+	}
+	var auditUserID int64
+	var auditAbout, auditDetail string
+	if err := r.s.db.R.QueryRow(`SELECT user_id, about_agent, detail FROM audit_log WHERE action = 'request.withdraw' AND target_id = ? ORDER BY id DESC LIMIT 1`, chg.ID).
+		Scan(&auditUserID, &auditAbout, &auditDetail); err != nil {
+		t.Fatalf("audit row for empty-reason owner withdraw: %v", err)
+	}
+	if auditUserID != owner.ID() || auditAbout != "anthropic/claude-code" || auditDetail != "" {
+		t.Fatalf("owner withdraw audit = user:%d about:%q detail:%q", auditUserID, auditAbout, auditDetail)
+	}
+
+	// Global admin withdraws orphaned action request with a reason, and can also
+	// withdraw a personal (project-less) request by numeric id.
+	gotAct, err := r.s.WithdrawRequest(r.ctx, r.admin, act.Ref, "Orphaned after agent exit")
+	if err != nil {
+		t.Fatalf("admin withdraw project request: %v", err)
+	}
+	if gotAct.State != RequestWithdrawn || gotAct.Note != "Orphaned after agent exit" {
+		t.Fatalf("admin withdrawn action = %+v", gotAct)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT user_id, about_agent, detail FROM audit_log WHERE action = 'request.withdraw' AND target_id = ? ORDER BY id DESC LIMIT 1`, act.ID).
+		Scan(&auditUserID, &auditAbout, &auditDetail); err != nil {
+		t.Fatalf("audit row for admin withdraw: %v", err)
+	}
+	if auditUserID != r.admin.ID() || auditDetail != "Orphaned after agent exit" {
+		t.Fatalf("admin withdraw audit = user:%d detail:%q", auditUserID, auditDetail)
+	}
+
+	// Project owner cannot withdraw another user's personal (no-project) request.
+	if _, err := r.s.WithdrawRequest(r.ctx, owner, strconv.FormatInt(personal.ID, 10), "cleanup"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("project owner withdrew personal request: got %v, want ErrNotFound", err)
+	}
+	gotPersonal, err := r.s.WithdrawRequest(r.ctx, r.admin, strconv.FormatInt(personal.ID, 10), "")
+	if err != nil || gotPersonal.State != RequestWithdrawn {
+		t.Fatalf("admin withdraw personal request: %v %+v", err, gotPersonal)
+	}
+
+	// Asking agent withdrawing its own request with empty reason ALSO writes an audit row (WP-2053).
+	gotOwn, err := r.s.WithdrawRequest(r.ctx, r.agent, ownQ.Ref, "")
+	if err != nil || gotOwn.State != RequestWithdrawn {
+		t.Fatalf("agent self-withdraw: %v %+v", err, gotOwn)
+	}
+	var selfAgent string
+	if err := r.s.db.R.QueryRow(`SELECT user_id, agent, about_agent FROM audit_log WHERE action = 'request.withdraw' AND target_id = ? ORDER BY id DESC LIMIT 1`, ownQ.ID).
+		Scan(&auditUserID, &selfAgent, &auditAbout); err != nil {
+		t.Fatalf("audit row for empty-reason self-withdraw: %v", err)
+	}
+	if auditUserID != r.ana.ID() || selfAgent != "anthropic/claude-code" || auditAbout != "anthropic/claude-code" {
+		t.Fatalf("self-withdraw audit = user:%d agent:%q about:%q", auditUserID, selfAgent, auditAbout)
+	}
+}
+
+// TestRequestConvertedStateAndDelivery verifies WP-ADR172 §3:
+// person-only markRequestConvertedTx, hard agent rejection, requests.result JSON
+// storage of converted_to_ref, takeDecisions/DecisionsText delivery respecting
+// followup rules, ListRequests filtering, stale/expire sweep immunity, and
+// audit_log recording.
+func TestRequestConvertedStateAndDelivery(t *testing.T) {
+	r := newReqEnv(t)
+
+	editor := r.user("editor", false)
+	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "editor", "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	convert := func(actor *Actor, reqID int64, bugRef, note string) (*Request, error) {
+		var out *Request
+		err := r.s.write(r.ctx, actor, func(tx *tx) error {
+			var err error
+			out, err = r.s.markRequestConvertedTx(r.ctx, tx, actor, reqID, bugRef, note)
+			return err
+		})
+		return out, err
+	}
+
+	q := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Parser crashes on empty payload",
+		Questions: choiceQ(),
+	})
+	qNever := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Flaky test under load",
+		Questions: choiceQ(),
+		Followup:  "never",
+	})
+	qOnConverted := r.ask(RequestInput{
+		Kind:       RequestQuestion,
+		Title:      "Wake on converted",
+		Questions:  choiceQ(),
+		Followup:   "on",
+		FollowupOn: []string{"converted"},
+	})
+	qOnApproved := r.ask(RequestInput{
+		Kind:       RequestQuestion,
+		Title:      "Wake only on approved",
+		Questions:  choiceQ(),
+		Followup:   "on",
+		FollowupOn: []string{"approved"},
+	})
+
+	// Hard person-only boundary: agents, agent shells, sessions, MCP, restricted
+	// tokens, automations, scoped jobs, and viewers are always blocked.
+	for _, tc := range []struct {
+		name  string
+		actor *Actor
+	}{
+		{"asking-agent", r.agent},
+		{"other-agent", agentActor(r.ana, "google/antigravity")},
+		{"admin-agent", agentActor(r.admin, "google/antigravity")},
+		{"mcp", func() *Actor { a := *r.ana; a.MCP = true; return &a }()},
+		{"agent-env-shell", func() *Actor { a := *r.ana; a.AgentEnv = "anthropic/claude-code"; return &a }()},
+		{"session-bound", func() *Actor { a := *r.ana; a.Session = r.session; return &a }()},
+		{"restricted-token", func() *Actor {
+			a := *r.ana
+			a.Permissions = PermissionSet{PermRequestsAnswer: true, PermRequestsRead: true}
+			return &a
+		}()},
+		{"automation", func() *Actor { a := *r.ana; a.Automation = &AutomationRef{ID: 3, Name: "triage"}; return &a }()},
+		{"scoped-job", func() *Actor {
+			a := *r.admin
+			a.RunnerJob = 11
+			a.Scope = map[int64]int{r.p.ID: RoleOwner}
+			return &a
+		}()},
+		{"viewer", r.bob},
+		{"read-only-person", func() *Actor { a := *r.ana; a.ReadOnly = true; return &a }()},
+	} {
+		if _, err := convert(tc.actor, q.ID, r.p.Key+":B-1", "move to bug"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s converted request: got %v, want ErrForbidden", tc.name, err)
+		}
+	}
+
+	// DecideRequest must not allow converting directly without creating a bug report.
+	for _, dec := range []string{"convert", "converted"} {
+		if _, err := r.s.DecideRequest(r.ctx, r.agent, q.Ref, RequestDecision{Decision: dec}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("agent DecideRequest(%q): got %v, want ErrForbidden", dec, err)
+		}
+		if _, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: dec}); !IsInvalid(err) {
+			t.Fatalf("person DecideRequest(%q): got %v, want invalid", dec, err)
+		}
+	}
+
+	// Invalid bug report refs are rejected.
+	for _, badRef := range []string{"", "   ", "WP:B-1\nforged"} {
+		if _, err := convert(r.ana, q.ID, badRef, ""); !IsInvalid(err) {
+			t.Fatalf("bad ref %q: got %v, want invalid", badRef, err)
+		}
+	}
+
+	// Convert the non-waking followup variants FIRST and verify Stop does NOT wake
+	// for followup=never or followup=on:[approved], while UserPromptSubmit
+	// (bundled) delivers both with the converted-to message.
+	if _, err := convert(r.ana, qNever.ID, r.p.Key+":B-14", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := convert(r.ana, qOnApproved.ID, r.p.Key+":B-16", ""); err != nil {
+		t.Fatal(err)
+	}
+	if res := r.stop(); len(res.Deliver) != 0 {
+		t.Fatalf("Stop woke for non-waking followup conversions: %d (%q)", len(res.Deliver), res.Text)
+	}
+	promptRes, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{
+		hook("box", "cli-1", "UserPromptSubmit", nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(promptRes.Deliver) != 2 {
+		t.Fatalf("UserPromptSubmit delivered %d requests, want 2 (qNever and qOnApproved)", len(promptRes.Deliver))
+	}
+	for _, ref := range []string{r.p.Key + ":B-14", r.p.Key + ":B-16"} {
+		want := "converted to " + ref + " for investigation"
+		if !strings.Contains(promptRes.Text, want) {
+			t.Fatalf("UserPromptSubmit text missing %q:\n%s", want, promptRes.Text)
+		}
+	}
+
+	// Direct person (project editor) converts q to ACME:B-12 with a note.
+	sub := r.s.Hub.Subscribe(r.ana.User.ID)
+	defer r.s.Hub.Unsubscribe(sub)
+
+	bugRef := r.p.Key + ":B-12"
+	got, err := convert(editor, q.ID, bugRef, "Tracked as a sighting for investigation.")
+	if err != nil {
+		t.Fatalf("editor convert: %v", err)
+	}
+	if got.State != RequestConverted || got.Decision != RequestDecisionConvert || got.Result.ConvertedToRef != bugRef {
+		t.Fatalf("converted request = state:%q decision:%q result:%+v", got.State, got.Decision, got.Result)
+	}
+	if got.DecidedBy == nil || got.DecidedBy.Username != "editor" || got.DecidedAt == nil || got.DeliveredAt != nil {
+		t.Fatalf("converted metadata = decidedBy:%+v decidedAt:%v deliveredAt:%v", got.DecidedBy, got.DecidedAt, got.DeliveredAt)
+	}
+	if !got.IsDecided() {
+		t.Fatalf("converted request IsDecided() = false, want true")
+	}
+
+	// Re-converting a converted request fails as invalid (one-way terminal state).
+	if _, err := convert(r.ana, q.ID, r.p.Key+":B-13", ""); !IsInvalid(err) {
+		t.Fatalf("second convert: got %v, want invalid", err)
+	}
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "dismiss"}); !IsInvalid(err) {
+		t.Fatalf("decide converted request: got %v, want invalid", err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, r.admin, q.Ref, "cleanup"); !IsInvalid(err) {
+		t.Fatalf("withdraw converted request: got %v, want invalid", err)
+	}
+
+	// Event and audit_log row are recorded.
+	sawConvertEv := false
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Kind == EvRequestUpdated && ev.Data["request"] == q.ID &&
+				ev.Data["state"] == RequestConverted &&
+				ev.Data["decision"] == RequestConverted &&
+				ev.Data["converted_to_ref"] == bugRef {
+				sawConvertEv = true
+			}
+		default:
+			goto checkedConvertEv
+		}
+	}
+checkedConvertEv:
+	if !sawConvertEv {
+		t.Fatalf("EvRequestUpdated missing converted state/ref for request %d", q.ID)
+	}
+	var auditUserID int64
+	var auditAbout, auditDetail string
+	if err := r.s.db.R.QueryRow(`SELECT user_id, about_agent, detail FROM audit_log WHERE action = 'request.convert' AND target_id = ? ORDER BY id DESC LIMIT 1`, q.ID).
+		Scan(&auditUserID, &auditAbout, &auditDetail); err != nil {
+		t.Fatalf("audit row for convert: %v", err)
+	}
+	if auditUserID != editor.ID() || auditAbout != "anthropic/claude-code" || !strings.Contains(auditDetail, bugRef) {
+		t.Fatalf("convert audit = user:%d about:%q detail:%q", auditUserID, auditAbout, auditDetail)
+	}
+
+	// Reload from DB (PeekRequest leaves delivered_at NULL) and verify JSON persistence.
+	reloaded, err := r.s.PeekRequest(r.ctx, r.ana, q.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.State != RequestConverted || reloaded.Result.ConvertedToRef != bugRef {
+		t.Fatalf("reloaded request = state:%q result:%+v", reloaded.State, reloaded.Result)
+	}
+
+	// Convert qOnConverted (followup=on:[converted]).
+	if _, err := convert(r.ana, qOnConverted.ID, r.p.Key+":B-15", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// ListRequests & WaitingOnYou treat converted as terminal (not open/snoozed),
+	// while state=converted, decided, answered (undelivered), and all include them.
+	if p, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{State: "open"}); err != nil || p.Total != 0 {
+		t.Fatalf("open list after converts: err=%v total=%d", err, p.Total)
+	}
+	if w, err := r.s.WaitingOnYou(r.ctx, r.ana); err != nil || len(w.Requests) != 0 {
+		t.Fatalf("waiting after converts: err=%v len=%d", err, len(w.Requests))
+	}
+	if p, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{State: RequestConverted}); err != nil || p.Total != 4 {
+		t.Fatalf("converted list: err=%v total=%d", err, p.Total)
+	}
+	if p, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{State: "decided"}); err != nil || p.Total != 4 {
+		t.Fatalf("decided list: err=%v total=%d", err, p.Total)
+	}
+	if p, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{State: "answered"}); err != nil || p.Total != 2 {
+		t.Fatalf("undelivered answered list: err=%v total=%d (want 2 undelivered)", err, p.Total)
+	}
+
+	// Stop hook wakes for q (followup=any) and qOnConverted (followup=on:converted).
+	res := r.stop()
+	if len(res.Deliver) != 2 {
+		t.Fatalf("Stop delivered %d requests (%+v), want 2 (q and qOnConverted)", len(res.Deliver), res.Deliver)
+	}
+	wantText := "converted to " + bugRef + " for investigation"
+	if !strings.Contains(res.Text, wantText) {
+		t.Fatalf("Stop delivery text missing %q:\n%s", wantText, res.Text)
+	}
+	if !strings.Contains(res.Text, "Tracked as a sighting for investigation.") {
+		t.Fatalf("Stop delivery text missing note:\n%s", res.Text)
+	}
+	wantOnText := "converted to " + r.p.Key + ":B-15 for investigation"
+	if !strings.Contains(res.Text, wantOnText) {
+		t.Fatalf("Stop delivery text missing %q:\n%s", wantOnText, res.Text)
+	}
+
+	// Second Stop does not redeliver already-delivered conversions.
+	if res2 := r.stop(); len(res2.Deliver) != 0 {
+		t.Fatalf("second Stop redelivered %d requests", len(res2.Deliver))
+	}
+}
+
+// TestConvertedRequestIgnoredByStaleAndExpireSweeps verifies that converted
+// requests are terminal and never overwritten by ExpireRequests or
+// closeStaleRequests even when their linked issue resolves or session ends.
+func TestConvertedRequestIgnoredByStaleAndExpireSweeps(t *testing.T) {
+	r := newReqEnv(t)
+
+	iss, err := r.s.CreateIssue(r.ctx, r.admin, IssueInput{Project: r.p.Key, Title: "Investigate flaky parser"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Auto-expirable question linked to issue",
+		Issue:     iss.Key,
+		Questions: choiceQ(),
+		ToolUseID: "tool-convert-1",
+	})
+	err = r.s.write(r.ctx, r.ana, func(tx *tx) error {
+		_, err := r.s.markRequestConvertedTx(r.ctx, tx, r.ana, q.ID, r.p.Key+":B-99", "")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance clock, end the session, and mark the linked issue done.
+	r.setClock(r.clockNow().Add(time.Minute))
+	if _, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{
+		hook("box", "cli-1", "SessionEnd", nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doneStatus := "done"
+	if _, err := r.s.UpdateIssue(r.ctx, r.admin, iss.Key, IssuePatch{Status: &doneStatus}); err != nil {
+		t.Fatal(err)
+	}
+	r.setClock(r.clockNow().Add(48 * time.Hour))
+
+	if n, err := r.s.ExpireRequests(r.ctx); err != nil || n != 0 {
+		t.Fatalf("ExpireRequests touched converted request: n=%d err=%v", n, err)
+	}
+	if n := r.s.closeStaleRequests(r.ctx); n != 0 {
+		t.Fatalf("closeStaleRequests touched converted request: n=%d", n)
+	}
+
+	got, err := r.s.PeekRequest(r.ctx, r.ana, q.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != RequestConverted || got.Result.ConvertedToRef != r.p.Key+":B-99" {
+		t.Fatalf("after sweeps: state=%q result=%+v, want converted %s:B-99", got.State, got.Result, r.p.Key)
+	}
+}

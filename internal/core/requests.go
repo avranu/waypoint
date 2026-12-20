@@ -37,6 +37,7 @@ const (
 	RequestDenied    = "denied"
 	RequestDone      = "done"
 	RequestDismissed = "dismissed"
+	RequestConverted = "converted"
 	RequestWithdrawn = "withdrawn"
 	RequestApplying  = "applying"
 	RequestApplied   = "applied"
@@ -45,8 +46,12 @@ const (
 	RequestExpired   = "expired"
 )
 
+// RequestDecisionConvert is the decision verb recorded when a person converts
+// an open request into a bug report (WP-ADR172).
+const RequestDecisionConvert = "convert"
+
 // decidedStates are the states an agent is told about.
-var decidedStates = []string{RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestApplied, RequestFailed, RequestConflict}
+var decidedStates = []string{RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestConverted, RequestApplied, RequestFailed, RequestConflict}
 
 const (
 	maxRequestBody = 40_000
@@ -179,6 +184,9 @@ type RequestResult struct {
 	// it was already there. A rule picked that couldn't be added leaves it
 	// unset, and Reason says why.
 	Rule string `json:"rule,omitempty"`
+	// ConvertedToRef is the bug report ref (e.g. "WP:B-12") created when a
+	// person converted this request into a bug report (WP-ADR172).
+	ConvertedToRef string `json:"converted_to_ref,omitempty"`
 }
 
 // RequestSession is the session a request came from, in brief.
@@ -762,6 +770,10 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 // canDecide: a person (never an agent) may decide a request when it is
 // theirs, or they edit its project.
 func (s *Service) canDecide(ctx context.Context, actor *Actor, r *Request, roles map[int64]int) bool {
+	return s.canDecideWith(ctx, s.db.R, actor, r, roles)
+}
+
+func (s *Service) canDecideWith(ctx context.Context, q queryer, actor *Actor, r *Request, roles map[int64]int) bool {
 	if actor == nil || actor.User == nil || actor.IsAgent() || actor.ReadOnly {
 		return false
 	}
@@ -774,13 +786,15 @@ func (s *Service) canDecide(ctx context.Context, actor *Actor, r *Request, roles
 	role, ok := roles[r.projectID.Int64]
 	if !ok {
 		var rerr error
-		role, rerr = s.projectRole(ctx, s.db.R, actor, r.projectID.Int64)
+		role, rerr = s.projectRole(ctx, q, actor, r.projectID.Int64)
 		if rerr != nil {
 			if readFault(rerr) {
 				s.log.WarnContext(ctx, "project role failed", "projectid", r.projectID.Int64, "err", rerr)
 			}
 		}
-		roles[r.projectID.Int64] = role
+		if roles != nil {
+			roles[r.projectID.Int64] = role
+		}
 	}
 	return role >= RoleEditor
 }
@@ -833,7 +847,7 @@ func (s *Service) ListRequests(ctx context.Context, actor *Actor, q RequestQuery
 		}
 	case "all":
 	default:
-		if !slices.Contains([]string{RequestOpen, RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestWithdrawn, RequestApplying, RequestApplied, RequestFailed, RequestConflict, RequestExpired}, q.State) {
+		if !slices.Contains([]string{RequestOpen, RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestConverted, RequestWithdrawn, RequestApplying, RequestApplied, RequestFailed, RequestConflict, RequestExpired}, q.State) {
 			return nil, invalid("state must be open, answered, decided, snoozed, all, or one request state")
 		}
 		where, args = append(where, "r.state = ?"), append(args, q.State)
@@ -1824,6 +1838,12 @@ func DecisionsText(list []*Request) string {
 			fmt.Fprintf(&b, "%s did it.\n", who)
 		case RequestDismissed:
 			fmt.Fprintf(&b, "%s dismissed it; no answer needed.\n", who)
+		case RequestConverted:
+			if r.Result.ConvertedToRef != "" {
+				fmt.Fprintf(&b, "converted to %s for investigation by %s.\n", r.Result.ConvertedToRef, who)
+			} else {
+				fmt.Fprintf(&b, "converted to a bug report for investigation by %s.\n", who)
+			}
 		case RequestApplied:
 			switch {
 			case r.Result.NoChange:
@@ -2195,8 +2215,118 @@ func decisionWord(decision, state string) string {
 		return "denied"
 	case "done":
 		return "done"
+	case RequestDecisionConvert, RequestConverted:
+		return RequestConverted
 	}
 	return "dismissed"
+}
+
+// markRequestConvertedTx transitions an open request to RequestConverted inside
+// the caller's write transaction, recording convertedToRef in requests.result
+// JSON (WP-ADR172). Only a direct person who can decide the request may
+// convert it (WP-ADR96): agents, agent shells, sessions, scoped jobs, and
+// automations are always rejected. Callers should call s.tellDecision(ctx, r.ID)
+// after the write transaction commits so the asking session is notified.
+func (s *Service) markRequestConvertedTx(ctx context.Context, t *tx, actor *Actor, requestID int64, convertedToRef, note string) (*Request, error) {
+	if t == nil {
+		return nil, errors.New("markRequestConvertedTx requires a transaction")
+	}
+	if actor == nil || actor.User == nil {
+		return nil, ErrUnauthorized
+	}
+	if err := actor.Need(PermRequestsAnswer); err != nil {
+		return nil, err
+	}
+	if err := actor.RequirePersonDirect("converting a request"); err != nil {
+		return nil, err
+	}
+	if actor.Scope != nil || actor.RunnerJob != 0 {
+		return nil, kernel.Forbidden("converting a request is for people, not scoped jobs")
+	}
+	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	convertedToRef = strings.TrimSpace(convertedToRef)
+	if convertedToRef == "" || len(convertedToRef) > 100 || strings.ContainsAny(convertedToRef, " \t\r\n") || hasControlChar(convertedToRef) {
+		return nil, invalid("converting a request needs a valid bug report reference")
+	}
+	note = strings.TrimSpace(note)
+	if len(note) > 2000 {
+		return nil, invalid("a note can be at most 2000 characters")
+	}
+	r, err := s.loadRequestsTx(ctx, t, actor, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if !s.canDecideWith(ctx, t, actor, r, map[int64]int{}) {
+		return nil, fmt.Errorf("only %s or an editor of the project can decide this: %w", userName(r.User), ErrForbidden)
+	}
+	if r.State != RequestOpen {
+		return nil, invalid("%s is already %s", r.Code, r.State)
+	}
+	resObj := r.Result
+	resObj.ConvertedToRef = convertedToRef
+	rawResult, err := json.Marshal(resObj)
+	if err != nil {
+		return nil, err
+	}
+	now := s.nowMS()
+	r.State = RequestConverted
+	r.Decision = RequestDecisionConvert
+	r.Note = note
+	r.Result = resObj
+	r.Quiet = r.quiet()
+	var delivered any
+	if r.Quiet {
+		delivered = now
+	}
+	res, err := t.ExecContext(ctx, `UPDATE requests SET state = ?, decision = ?, note = ?, result = ?, decided_by = ?, decided_at = ?, delivered_at = ?, snoozed_until = NULL, error = '', updated_at = ? WHERE id = ? AND state = 'open'`,
+		RequestConverted, RequestDecisionConvert, note, string(rawResult), actor.ID(), now, delivered, now, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, invalid("%s is no longer open", r.Code)
+	}
+	decidedBy := actor.User.Ref()
+	r.DecidedBy = &decidedBy
+	decidedAt := msTime(now)
+	r.DecidedAt = &decidedAt
+	if r.Quiet {
+		r.DeliveredAt = &decidedAt
+	}
+	r.SnoozedUntil = nil
+	r.Error = ""
+	r.UpdatedAt = decidedAt
+	e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestConverted, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
+	e.Data["decision"] = RequestConverted
+	e.Data["converted_to_ref"] = convertedToRef
+	t.emit(e)
+	detail := convertedToRef
+	if note != "" {
+		detail = convertedToRef + " — " + note
+	}
+	t.audit(AuditEntry{
+		Action:     "request.convert",
+		Category:   AuditApproval,
+		ProjectID:  derefInt(ptrInt(r.projectID)),
+		TargetType: "request",
+		TargetID:   r.ID,
+		Target:     r.Ref + " " + r.Title,
+		URL:        r.URL,
+		Detail:     excerpt(detail, 200),
+		About:      r.Agent,
+	})
+	return r, nil
+}
+
+func hasControlChar(s string) bool {
+	for _, c := range s {
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // loadRequestsTx loads one request inside a transaction (so it sees the
@@ -2363,14 +2493,35 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 	return endedAt.Valid || sessionState(state, lastSeen, now) == SessionEnded, nil
 }
 
-// WithdrawRequest takes back an open request: the agent that asked, or the
-// person it is for, no longer needs the answer. Another unrestricted agent on
-// the same user's account may also withdraw a moot agent-filed question once
+// canWithdrawOwnerOrAdmin reports whether actor is a direct person who is a
+// global admin or an owner of r's project (WP-1983, WP-ADR172). Agents, agent
+// shells, sessions, scoped jobs, and automations are always rejected.
+func (s *Service) canWithdrawOwnerOrAdmin(ctx context.Context, t *tx, actor *Actor, r *Request) (bool, error) {
+	if actor == nil || actor.User == nil || !actor.ActsAsPerson() || actor.Scope != nil || actor.RunnerJob != 0 {
+		return false, nil
+	}
+	if actor.IsAdmin() {
+		return true, nil
+	}
+	if !r.projectID.Valid {
+		return false, nil
+	}
+	role, err := s.projectRole(ctx, t, actor, r.projectID.Int64)
+	if err != nil {
+		return false, err
+	}
+	return role >= RoleOwner, nil
+}
+
+// WithdrawRequest takes back an open request: the agent that asked, the person
+// it is for, or a project owner / global admin acting directly as a person
+// (WP-1983, WP-ADR172) no longer needs the answer. Another unrestricted agent
+// on the same user's account may also withdraw a moot agent-filed question once
 // its asking session has ended, supplying a non-empty reason (stored on the
 // request note and audited for the person to review, WP-2459); change,
 // permission, command, action, env-vouch, and server-filed requests remain
-// forbidden. reason, if given, is kept as the request's note for the person
-// to read (WP-198).
+// forbidden for other agents. reason, if given, is kept as the request's note
+// for the person to read (WP-198).
 func (s *Service) WithdrawRequest(ctx context.Context, actor *Actor, ref, reason string) (*Request, error) {
 	return s.withdrawRequest(ctx, actor, ref, reason, withdrawEndedMootAsk)
 }
@@ -2397,10 +2548,20 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 		}
 		now := s.nowMS()
 		crossAgent := false
+		ownerOverride := false
 		if r.userID != actor.ID() {
-			return fmt.Errorf("only the agent that asked can withdraw %s: %w", r.Code, ErrForbidden)
-		}
-		if (actor.Restricted() || actor.AgentName() != "") && r.Agent != actor.AgentName() {
+			ok := false
+			if scope == withdrawEndedMootAsk {
+				ok, err = s.canWithdrawOwnerOrAdmin(ctx, t, actor, r)
+				if err != nil {
+					return err
+				}
+			}
+			if !ok {
+				return fmt.Errorf("only the agent that asked, the person it is for, a project owner, or an admin can withdraw %s: %w", r.Code, ErrForbidden)
+			}
+			ownerOverride = true
+		} else if (actor.Restricted() || actor.AgentName() != "") && r.Agent != actor.AgentName() {
 			ok := false
 			if scope == withdrawEndedMootAsk {
 				ok, err = s.canWithdrawEndedAsk(ctx, t, actor, r, now)
@@ -2409,7 +2570,7 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 				}
 			}
 			if !ok {
-				return fmt.Errorf("only the agent that asked can withdraw %s: %w", r.Code, ErrForbidden)
+				return fmt.Errorf("only the agent that asked, the person it is for, a project owner, or an admin can withdraw %s: %w", r.Code, ErrForbidden)
 			}
 			crossAgent = true
 		}
@@ -2419,20 +2580,20 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 		if crossAgent && reason == "" {
 			return invalid("withdrawing another agent's moot question %s requires a reason (-m WHY)", r.Code)
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = ?, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
-			reason, now, now, r.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = CASE WHEN ? != '' THEN ? ELSE note END, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
+			reason, reason, now, now, r.ID); err != nil {
 			return err
 		}
 		e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestWithdrawn, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
 		e.Data["decision"] = "withdrawn"
 		if crossAgent {
 			e.Data["withdrawn_by"] = actor.AgentName()
+		} else if ownerOverride && actor.User != nil && actor.User.Username != "" {
+			e.Data["withdrawn_by"] = actor.User.Username
 		}
 		t.emit(e)
-		if reason != "" {
-			t.audit(AuditEntry{Action: "request.withdraw", Category: AuditApproval, ProjectID: derefInt(ptrInt(r.projectID)), TargetType: "request", TargetID: r.ID,
-				Target: r.Ref + " " + r.Title, URL: r.URL, Detail: excerpt(reason, 200), About: r.Agent})
-		}
+		t.audit(AuditEntry{Action: "request.withdraw", Category: AuditApproval, ProjectID: derefInt(ptrInt(r.projectID)), TargetType: "request", TargetID: r.ID,
+			Target: r.Ref + " " + r.Title, URL: r.URL, Detail: excerpt(reason, 200), About: r.Agent})
 		return nil
 	})
 	if err != nil {
