@@ -34,7 +34,7 @@ type envT struct {
 func newEnvT(t *testing.T) *envT {
 	t.Helper()
 	e := newEnv(t)
-	e.s.envs.http = EgressPolicy{AllowLoopback: true}.client(5 * time.Second)
+	e.s.envs.http = EgressPolicy{AllowLoopback: true}.Client(5 * time.Second)
 	x := &envT{env: e, p: e.project(e.admin, "Alpha", "kanban")}
 	x.editor, x.viewer, x.nobody = e.user("eddie", false), e.user("vera", false), e.user("nobody", false)
 	for u, role := range map[*Actor]string{x.editor: "editor", x.viewer: "viewer"} {
@@ -401,7 +401,7 @@ func TestTLSExpiryWarning(t *testing.T) {
 	if days := e.TLSExpiresAt.Sub(x.clockNow()).Hours() / 24; days < 4.9 || days > 5.1 {
 		t.Errorf("expires in %.1f days", days)
 	}
-	x.s.envs.http = EgressPolicy{}.client(time.Second)
+	x.s.envs.http = EgressPolicy{}.Client(time.Second)
 	if e = x.check(d.ID); e.TLSExpiresAt == nil {
 		t.Error("a failed check cleared the certificate expiry")
 	}
@@ -933,7 +933,7 @@ func TestEnvironmentWebhookDelivery(t *testing.T) {
 	}))
 	t.Cleanup(hook.Close)
 	x.s.cfg.Egress.AllowLoopback = true
-	x.s.http = x.s.cfg.Egress.client(5 * time.Second)
+	x.s.http = x.s.cfg.Egress.Client(5 * time.Second)
 	if _, err := x.s.CreateWebhook(x.ctx, x.admin, x.p.Key, WebhookInput{URL: ptr(hook.URL), Events: ptr("env.*")}); err != nil {
 		t.Fatal(err)
 	}

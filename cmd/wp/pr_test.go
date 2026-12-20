@@ -56,7 +56,7 @@ func TestCLIPullRequests(t *testing.T) {
 		e.svc.Wait()
 	}
 	hook(3, "A person's change.", "sam")
-	hook(4, "Generated with [Claude Code](https://claude.com/claude-code)", "robin")
+	hook(4, "Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>", "robin")
 	gitRepo(t, "git@git.example.com:robin/waypoint.git")
 
 	out := e.wp("pr")
@@ -90,7 +90,7 @@ func TestCLIPullRequests(t *testing.T) {
 	if out, code := e.run("pr", "show", "abc"); code != 2 || !strings.Contains(out, "isn't a pull request number") {
 		t.Errorf("bad number: %d %s", code, out)
 	}
-	// Immediate merge still requires matching the PR's author family.
+	// Immediate merge still requires owning or having authored the PR.
 	if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "agents merge only the pull requests they wrote") {
 		t.Errorf("an agent immediately merged a person's pull request: %d %s", code, out)
 	}

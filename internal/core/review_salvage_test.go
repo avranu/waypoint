@@ -83,7 +83,7 @@ func cutAnswerServer(t *testing.T, content string) *AIProvider {
 func TestCompleteSalvagesOnlyWhenAsked(t *testing.T) {
 	cut := `{"findings":[{"file":"a.go","claim":"one"},{"file":"b.go","claim":"tw`
 	p := cutAnswerServer(t, cut)
-	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(10 * time.Second)}
+	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
 	if _, _, err := c.Complete(context.Background(), p, "m", "sys", "prompt", reviewSchema); err == nil {
 		t.Fatal("a cut answer passed without salvage")
 	}
@@ -151,7 +151,7 @@ func TestEachProviderKindSalvages(t *testing.T) {
 		w.Write(b)
 	}))
 	t.Cleanup(srv.Close)
-	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(10 * time.Second)}
+	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
 	for _, kind := range []string{"ollama", "opencode"} {
 		p := &AIProvider{Kind: kind, BaseURL: srv.URL, apiKey: "k"}
 		ctx, note := withSalvage(context.Background())

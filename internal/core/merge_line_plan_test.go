@@ -56,7 +56,7 @@ func TestPlanLine(t *testing.T) {
 		want []lineAction
 	}{
 		{name: "stale tip decides nothing", snap: lineSnap{TipStale: true, Entries: []lineEntry{e(1)}}},
-		{name: "empty line ends its candidates", snap: lineSnap{Cands: []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endLineChanged)}},
+		{name: "empty line ends its candidates", snap: lineSnap{Cands: []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endHeadLeftLine)}},
 		{name: "empty line and nothing live", snap: lineSnap{}},
 		{name: "front on the tip with a full pass merges without a candidate", snap: lineSnap{Entries: []lineEntry{onTip(e(1), true, false), e(2)}}, want: []lineAction{merge(1, 0)}},
 		{name: "a passed candidate of place 1 merges", snap: lineSnap{Entries: []lineEntry{e(1), e(2)}, Cands: []lineCand{cand(5, candPassed, 1)}}, want: []lineAction{merge(1, 5)}},
@@ -89,12 +89,23 @@ func TestPlanLine(t *testing.T) {
 		{name: "lost ends and starts afresh", snap: lineSnap{Entries: []lineEntry{e(1)}, Cands: []lineCand{cand(5, candLost, 1)}}, want: []lineAction{ends(5, endLost), start(1)}},
 		{name: "head moved: candidate ends", snap: lineSnap{
 			Entries: []lineEntry{{PRID: 10, Number: 1, Head: "other"}},
-			Cands:   []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endLineChanged), {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}}}}},
+			Cands:   []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endHeadMoved), {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}}}}},
+		{name: "head moved ahead: multi-head candidate ends with head_moved_ahead", snap: lineSnap{
+			Entries: []lineEntry{{PRID: 10, Number: 1, Head: "other"}, e(2)},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadMovedAhead), {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}}}, {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}, {PRID: 20, Number: 2, SHA: "h2"}}}}},
+		// c10851: a head ahead that left the line is passed over, not the end
+		// of the search: the candidate's own head that moved is still found.
+		{name: "own head moved while one ahead left the line: head_moved", snap: lineSnap{
+			Entries: []lineEntry{{PRID: 20, Number: 2, Head: "other"}},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadMoved), {Kind: lineStart, Heads: []stackHead{{PRID: 20, Number: 2, SHA: "other"}}}}},
+		{name: "head added ahead: candidate ends with head_added_ahead", snap: lineSnap{
+			Entries: []lineEntry{e(3), e(1), e(2)},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadAddedAhead), start(3), start(3, 1), start(3, 1, 2)}},
 		{name: "order changed: candidate ends", snap: lineSnap{
 			Entries: []lineEntry{e(2), e(1)},
-			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endLineChanged), start(2), start(2, 1)}},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endReordered), start(2), start(2, 1)}},
 		{name: "tip is something else (merged -1): candidate ends", snap: lineSnap{
-			Entries: []lineEntry{e(1)}, Cands: []lineCand{withMerged(cand(5, candRunning, 1), -1)}}, want: []lineAction{ends(5, endLineChanged), start(1)}},
+			Entries: []lineEntry{e(1)}, Cands: []lineCand{withMerged(cand(5, candRunning, 1), -1)}}, want: []lineAction{ends(5, endBaseMoved), start(1)}},
 		{name: "merged 1 keeps a 3-head candidate valid for the remaining two", snap: lineSnap{
 			Entries: []lineEntry{e(2), e(3)},
 			Cands:   []lineCand{withMerged(cand(5, candPassed, 1, 2, 3), 1)}}, want: []lineAction{merge(2, 5)}},

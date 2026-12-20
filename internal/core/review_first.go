@@ -40,11 +40,12 @@ type beforePR struct {
 	Title string `json:"title,omitempty"`
 	// Also are the other tasks the ship is for (wp ship A B): the round is
 	// A's, and the review is given each one's description (WP-1426).
-	Also   []string `json:"also,omitempty"`
-	Body   string   `json:"body,omitempty"`
-	Draft  bool     `json:"draft,omitempty"`
-	Ready  bool     `json:"ready,omitempty"`
-	Urgent bool     `json:"urgent,omitempty"`
+	Also           []string `json:"also,omitempty"`
+	Body           string   `json:"body,omitempty"`
+	Draft          bool     `json:"draft,omitempty"`
+	Ready          bool     `json:"ready,omitempty"`
+	Urgent         bool     `json:"urgent,omitempty"`
+	AllowDuplicate bool     `json:"allow_duplicate,omitempty"`
 	// PRID is the already-open pull request when wp ship scheduled this review
 	// round against an existing PR (existingPR != 0), so urgent audit queueing
 	// follows that PR's live ci-urgent label (WP-2287).
@@ -795,7 +796,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		bpPaths = tf.Paths
 		bpDomains = tf.Domains
 	}
-	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
+	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, AllowDuplicate: in.AllowDuplicate, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
 	s.carryDeferredBeforePR(ctx, &bp, existing, g.issueID)
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	if existing {

@@ -46,7 +46,17 @@ const (
 var verdictEmoji = map[string]string{
 	VerdictSeen: "eyes", VerdictAccepted: "+1", VerdictRejected: "-1", VerdictPartial: "confused",
 	VerdictNeedsPerson: "confused", VerdictFixing: "rocket", VerdictFixed: "hooray", VerdictVerified: "heart",
-	VerdictDeferred: "eyes",
+	VerdictDeferred: "eyes", VerdictDismissed: "-1",
+}
+
+// verdictReaction is the emoji verdict `to` puts on the forge for a note: a
+// dismissal that puts the comment off (deferredRE) is 👀 like a deferral, any
+// other is 👎 like a rejection.
+func verdictReaction(to, note string) string {
+	if to == VerdictDismissed && deferredRE.MatchString(note) {
+		return "eyes"
+	}
+	return verdictEmoji[to]
 }
 
 // ackVerdicts are what `wp pr ack` records; the ones that need a reason.
@@ -169,6 +179,61 @@ func (rc *PRReviewComment) crAddressed() bool {
 		return false
 	}
 	return addressedRE.MatchString(rc.Body)
+}
+
+// botFindingRef parses "f280" or "#280": a Waypoint bot finding's number, which
+// stands for the review comments that finding is (WP-2619).
+func botFindingRef(ref string) (int64, bool) {
+	r := strings.ToLower(strings.TrimSpace(ref))
+	if !strings.HasPrefix(r, "f") && !strings.HasPrefix(r, "#") {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(r[1:], 10, 64)
+	return n, err == nil && n > 0
+}
+
+// commentIDs is the review comments a ref names: "c12" (or "12") one; "#280"
+// or "f280" the comments finding 280 is on the forge (not deleted).
+func (s *Service) commentIDs(ctx context.Context, actor *Actor, ref string) ([]int64, error) {
+	fid, ok := botFindingRef(ref)
+	if !ok {
+		id, err := commentRef(ref)
+		if err != nil {
+			return nil, err
+		}
+		return []int64{id}, nil
+	}
+	fnd, err := s.findingByID(ctx, s.db.R, fid)
+	if err != nil {
+		return nil, err
+	}
+	pr, err := s.prByID(ctx, s.db.R, fnd.prID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.prAuthority(ctx, actor, pr, RoleEditor); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, fid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, invalid("finding #%d has no review comment on the forge to mark (`wp pr dismiss %d` settles the finding itself)", fid, fid)
+	}
+	return ids, nil
 }
 
 // commentRef parses "c12" or "12".
@@ -839,8 +904,8 @@ func (s *Service) recordPostedReply(ctx context.Context, pr *PullRequest, rc *PR
 		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE id = ?`, replyID, rc.id); err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at)
-			VALUES (?,?,?,'',1,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS()); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at, runner_job_id)
+			VALUES (?,?,?,'',1,?,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS(), by.runnerJob); err != nil {
 			return err
 		}
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
@@ -911,11 +976,15 @@ func similarText(a, b string) bool {
 type rcBy struct {
 	kind, name string
 	userID     int64
+	// runnerJob is the runner job (a babysit round) the actor acts for, 0
+	// when none: a round that already fixed something isn't taken back when
+	// the rest is settled by someone else (WP-2620).
+	runnerJob int64
 }
 
 func rcByActor(a *Actor) rcBy {
 	if a.IsAgent() {
-		return rcBy{kind: "agent", name: cmp(a.Agent, "an agent"), userID: a.ID()}
+		return rcBy{kind: "agent", name: cmp(a.Agent, "an agent"), userID: a.ID(), runnerJob: a.RunnerJob}
 	}
 	if a.User == nil || a.User.ID == 0 {
 		return rcBy{kind: "babysitter", name: "waypoint"}
@@ -932,16 +1001,20 @@ func (s *Service) recordVerdict(ctx context.Context, t *tx, id, prID int64, to, 
 	if to == VerdictSeen && old != VerdictNew {
 		return nil
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE review_comments SET verdict = ?, note = CASE WHEN ? != '' THEN ? ELSE note END,
-		fix_sha = CASE WHEN ? != '' THEN ? ELSE fix_sha END WHERE id = ?`, to, note, excerpt(note, 2000), fixSHA, fixSHA, id); err != nil {
+	// A rejection or partial acceptance with no note of its own drops an older
+	// verdict's note: dealt() counts those verdicts only with a note, which must
+	// be this one's (a dismissal is dealt either way, WP-2619).
+	clearNote := to == VerdictRejected || to == VerdictPartial
+	if _, err := t.ExecContext(ctx, `UPDATE review_comments SET verdict = ?, note = CASE WHEN ? != '' THEN ? WHEN ? THEN '' ELSE note END,
+		fix_sha = CASE WHEN ? != '' THEN ? ELSE fix_sha END WHERE id = ?`, to, note, excerpt(note, 2000), clearNote, fixSHA, fixSHA, id); err != nil {
 		return err
 	}
 	var user any
 	if by.userID != 0 {
 		user = by.userID
 	}
-	_, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, reaction, by_kind, by_name, user_id, round, sha, note, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, id, prID, old, to, reaction, by.kind, by.name, user, round, fixSHA, excerpt(cmp(note, why), 2000), s.nowMS())
+	_, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, reaction, by_kind, by_name, user_id, round, sha, note, created_at, runner_job_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, prID, old, to, reaction, by.kind, by.name, user, round, fixSHA, excerpt(cmp(note, why), 2000), s.nowMS(), by.runnerJob)
 	return err
 }
 
@@ -977,7 +1050,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 	}
 	bot := botForge(f)
 	text := note
-	emoji := verdictEmoji[to]
+	emoji := verdictReaction(to, note)
 	replyID := preReplyID
 	sha := cmp(cmp(fixSHA, rc.FixSHA), pr.HeadSHA)
 	if replyID == "" {
@@ -1036,7 +1109,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 			}
 		}
 		if rc.FindingID != 0 && slices.Contains([]string{VerdictRejected, VerdictDismissed, VerdictResolved, VerdictDeferred}, to) && findingState == FindingOpen {
-			fb := findingBy(by)
+			fb := findingBy{kind: by.kind, name: by.name, userID: by.userID}
 			if fb.kind == "babysitter" {
 				fb.kind = "system"
 			}
@@ -1127,12 +1200,14 @@ func verdictReply(rc *PRReviewComment, to, note, fixSHA, markerSHA string) strin
 	case VerdictFixed:
 		bare = "Fixed."
 		if fixSHA != "" {
+			// A fix always names its commit: where the forge can't resolve the
+			// thread (Forgejo 17), the 🎉 alone points nowhere.
 			lead, bare = "Fixed in `"+short(fixSHA)+"`: ", "Fixed in `"+short(fixSHA)+"`."
+			always = true
 		}
 	case VerdictDismissed:
-		if !always {
-			return ""
-		}
+		// A dismissal with a reason says it, like a rejection; a bare one (a
+		// person's click) leaves the 👎 to speak unless the comment has no emoji.
 		lead, bare = "Not changing this: ", "Not changing this."
 		if deferredRE.MatchString(note) {
 			lead, bare = "Out of scope here: ", "Out of scope here."
@@ -1224,8 +1299,33 @@ func (s *Service) commentsFor(ctx context.Context, actor *Actor, ids []string) (
 	return s.loadComments(ctx, actor, ids, true)
 }
 
-// loadComments is commentsFor; guard keeps agents from changing what a person decided.
+// commentsToSettle is commentsFor for a verdict that settles or answers a
+// comment (an ack, a dismissal, a resolve): an agent can't give one to a
+// comment already dealt with, which would clobber how it was settled, a
+// person's or an earlier round's; `wp pr reopen` first makes it owed again (WP-2620).
+func (s *Service) commentsToSettle(ctx context.Context, actor *Actor, ids []string) ([]*PRReviewComment, map[int64]*PullRequest, error) {
+	return s.loadCommentsOpt(ctx, actor, ids, true, true, false)
+}
+
+// commentsToFix is commentsToSettle for `wp pr fixed`: an agent still finishes
+// a comment it accepted or started fixing (even once a push made it outdated),
+// while refusing to overwrite an already-dismissed, rejected, fixed or resolved
+// comment.
+func (s *Service) commentsToFix(ctx context.Context, actor *Actor, ids []string) ([]*PRReviewComment, map[int64]*PullRequest, error) {
+	return s.loadCommentsOpt(ctx, actor, ids, true, true, true)
+}
+
+// loadComments is commentsFor; guard keeps agents from changing what a person
+// decided, and from giving a verdict on a pull request that merged or closed
+// (a babysit round still running when it did would post a stale one).
 func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, guard bool) ([]*PRReviewComment, map[int64]*PullRequest, error) {
+	return s.loadCommentsOpt(ctx, actor, ids, guard, false, false)
+}
+
+// loadCommentsOpt is loadComments; refuseDealt also keeps a guarded agent
+// from answering a comment already dealt with (unless allowFixProgress is true
+// and the comment is still accepted/fixing).
+func (s *Service) loadCommentsOpt(ctx context.Context, actor *Actor, ids []string, guard, refuseDealt, allowFixProgress bool) ([]*PRReviewComment, map[int64]*PullRequest, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, nil, err
 	}
@@ -1237,11 +1337,19 @@ func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, 
 	}
 	prs := map[int64]*PullRequest{}
 	var out []*PRReviewComment
+	var cids []int64
 	for _, ref := range ids {
-		id, err := commentRef(ref)
+		more, err := s.commentIDs(ctx, actor, ref)
 		if err != nil {
 			return nil, nil, err
 		}
+		for _, id := range more {
+			if !slices.Contains(cids, id) {
+				cids = append(cids, id)
+			}
+		}
+	}
+	for _, id := range cids {
 		rc, err := s.reviewComment(ctx, s.db.R, id)
 		if err != nil {
 			return nil, nil, err
@@ -1259,6 +1367,9 @@ func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, 
 		if rc.Gone {
 			return nil, nil, invalid("%s was deleted on the forge", rc.Ref)
 		}
+		if guard && actor.IsAgent() && (pr.State == "merged" || pr.State == "closed") {
+			return nil, nil, invalid("pull request #%d is already %s; no verdict recorded on %s", pr.Number, pr.State, rc.Ref)
+		}
 		byPerson := false
 		if guard && actor.IsAgent() {
 			if byPerson, err = s.verdictByPerson(ctx, s.db.R, rc.id); err != nil {
@@ -1267,6 +1378,10 @@ func (s *Service) loadComments(ctx context.Context, actor *Actor, ids []string, 
 		}
 		if byPerson {
 			return nil, nil, invalid("%s waits for a person (%s); an agent can't change that", rc.Ref, rc.Verdict)
+		}
+		inProgress := allowFixProgress && (rc.Verdict == VerdictAccepted || rc.Verdict == VerdictPartial || rc.Verdict == VerdictFixing)
+		if refuseDealt && guard && actor.IsAgent() && rc.Dealt && !inProgress {
+			return nil, nil, invalid("%s is already settled (%s); skip it, or run wp pr reopen %s first to change it", rc.Ref, rc.Verdict, rc.Ref)
 		}
 		out = append(out, rc)
 	}
@@ -1421,13 +1536,13 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 	if in.Note == "" && slices.Contains(verdictsWithWhy, in.Verdict) {
 		return nil, invalid("say why (-m): a %s comment gets a reply", strings.ReplaceAll(in.Verdict, "_", " "))
 	}
-	list, prs, err := s.commentsFor(ctx, actor, in.IDs)
+	list, prs, err := s.commentsToSettle(ctx, actor, in.IDs)
 	if err != nil {
 		return nil, err
 	}
 	if in.Verdict == VerdictDeferred {
 		err := s.deferComments(ctx, actor, list, prs, in.Note)
-		s.nudgeBabysits(prs)
+		s.afterCommentChange(ctx, actor, prs)
 		if err != nil {
 			return nil, err
 		}
@@ -1458,7 +1573,7 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 			return nil, err
 		}
 	}
-	s.nudgeBabysits(prs)
+	s.afterCommentChange(ctx, actor, prs)
 	if refused != nil {
 		return nil, refused
 	}
@@ -1466,12 +1581,11 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 }
 
 // FixedReviewComments says review comments are fixed (`wp pr fixed`): 🎉,
-// the thread resolved, a reply only with a note (always on a finding with no
-// emoji of its own or a comment copied from GitHub, WP-442). A fix not pushed
-// yet is marked being fixed (🚀) and becomes fixed, with its reply, when the
-// next push arrives.
+// the thread resolved, a reply naming the commit (plus any note). A fix not
+// pushed yet is marked being fixed (🚀) and becomes fixed, with its reply,
+// when the next push arrives.
 func (s *Service) FixedReviewComments(ctx context.Context, actor *Actor, in FixedInput) ([]*PRReviewComment, error) {
-	list, prs, err := s.commentsFor(ctx, actor, in.IDs)
+	list, prs, err := s.commentsToFix(ctx, actor, in.IDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1508,7 +1622,7 @@ func (s *Service) FixedReviewComments(ctx context.Context, actor *Actor, in Fixe
 			return nil, err
 		}
 	}
-	s.nudgeBabysits(prs)
+	s.afterCommentChange(ctx, actor, prs)
 	if refused != nil {
 		return nil, refused
 	}
@@ -1520,20 +1634,56 @@ var shaRE = lazyre.New(`^[0-9a-fA-F]{7,64}$`)
 // DismissReviewComment says a comment needs nothing done (a person, or an
 // agent saying why; only a person changes a person's own verdict).
 func (s *Service) DismissReviewComment(ctx context.Context, actor *Actor, ref, note string) (*PRReviewComment, error) {
+	list, err := s.DismissReviewComments(ctx, actor, []string{ref}, note)
+	if err != nil {
+		return nil, err
+	}
+	return list[0], nil
+}
+
+// DismissReviewComments dismisses several comments in one call: each gets 👎
+// (👀 for a note that puts it off) and its reply, and the replies on one pull
+// request's inline threads go out as a single review (WP-2619). A person's
+// inline thread stays open; a Waypoint finding's is resolved (WP-2379).
+func (s *Service) DismissReviewComments(ctx context.Context, actor *Actor, ids []string, note string) ([]*PRReviewComment, error) {
 	note = strings.TrimSpace(note)
 	if actor.IsAgent() && note == "" {
 		return nil, invalid("say why (note): agents dismiss with a reason")
 	}
-	list, prs, err := s.commentsFor(ctx, actor, []string{ref})
+	list, prs, err := s.commentsToSettle(ctx, actor, ids)
 	if err != nil {
 		return nil, err
 	}
-	rc := list[0]
-	if err := s.markComment(ctx, prs[rc.prID], rc, VerdictDismissed, note, "", rcByActor(actor), s.roundOf(ctx, rc.prID)); err != nil {
-		return nil, err
+	by := rcByActor(actor)
+	var batchIn []struct {
+		pr     *PullRequest
+		rc     *PRReviewComment
+		to     string
+		note   string
+		fixSHA string
 	}
-	s.nudgeBabysits(prs)
-	return rc, nil
+	for _, rc := range list {
+		batchIn = append(batchIn, struct {
+			pr     *PullRequest
+			rc     *PRReviewComment
+			to     string
+			note   string
+			fixSHA string
+		}{pr: prs[rc.prID], rc: rc, to: VerdictDismissed, note: note})
+	}
+	replied := s.preBatchVerdictReplies(ctx, batchIn)
+	var refused error
+	for _, rc := range list {
+		pr := prs[rc.prID]
+		if err := s.markCommentWithReply(ctx, pr, rc, VerdictDismissed, note, "", replied[rc.id], by, s.roundOf(ctx, pr.ID)); keepReopened(&refused, err) {
+			return nil, err
+		}
+	}
+	s.afterCommentChange(ctx, actor, prs)
+	if refused != nil {
+		return nil, refused
+	}
+	return list, nil
 }
 
 // promoteFixing marks comments being fixed as fixed once a push arrives
@@ -1914,11 +2064,10 @@ func (t *PRTodo) render() string {
 }
 
 // commentsHowTo is how to answer review comments, said once above them.
-const commentsHowTo = `Weigh what the PR is for. Give each a verdict: wp pr ack ID --accept | --reject -m WHY | --partial -m WHAT | --defer -m WHY | --needs-person -m WHAT.
---defer: real, but the PR doesn't need it; files a follow-up task instead of widening the PR.
---reject: wrong, or its worst case is the safe side (a check that runs when it could skip).
---needs-person: only product calls, credentials, policy or scope; the assessor takes it next.
-wp pr fixed ID… once their fixes are committed. wp pr reply ID -m TEXT answers without a verdict; wp pr resolve ID -m TEXT closes one that needs none.
+const commentsHowTo = `Weigh what the PR is for. Each of these does everything in one command (reaction, reply, thread, feedback to the reviewer); ID is cNN, a finding's number, or an audit finding like 12.1:
+wp pr fixed ID… once the fix is committed (-m adds a note). wp pr dismiss ID… -m WHY (or wp pr reject, wp pr ack ID --reject|--dismiss -m WHY): wrong, or its worst case is the safe side (a check that runs when it could skip).
+wp pr ack ID --accept | --partial -m WHAT | --defer -m WHY | --needs-person -m WHAT. --defer: real, but the PR doesn't need it; files a follow-up task. --needs-person: only product calls, credentials, policy or scope; the assessor takes it next.
+wp pr reply ID -m TEXT answers without a verdict; wp pr resolve ID -m TEXT closes one that needs none.
 `
 
 // packetBody is a comment's text for the packet: no markers, and on

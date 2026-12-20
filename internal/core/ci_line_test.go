@@ -15,8 +15,13 @@ func TestCILineReason(t *testing.T) {
 		{stackMerged, endMerged, "merged as 3e70000", "merged on it"},
 		{stackMerged, endMerged, "every head merged", "merged outside its stack"},
 		{stackCancelled, endLineChanged, "the line or the base changed under it", "line changed"},
-		{stackCancelled, endBaseMoved, "the line or the base changed under it", "base moved"},
+		{stackCancelled, endBaseMoved, "base moved under the candidate", "base moved"},
 		{stackCancelled, endHeadMoved, "#7's head moved", "head moved"},
+		{stackCancelled, endHeadMovedAhead, "#7 ahead of it moved", "head moved ahead"},
+		{stackCancelled, endHeadLeftLine, "#7 left the line", "head left line"},
+		{stackCancelled, endHeadAddedAhead, "#6 joined the line ahead of it", "head added ahead"},
+		{stackCancelled, endFrontMergedOutside, "#7 merged outside the candidate", "front merged outside"},
+		{stackCancelled, endReordered, "the line was reordered (#8 moved ahead of #7)", "reordered"},
 		{stackCancelled, endDuplicate, "another candidate tests the same places", "duplicate"},
 		{stackCancelled, endBatchSplit, "split", "batch split"},
 		{stackCancelled, endBaseRed, "base red", "base red"},
@@ -24,6 +29,7 @@ func TestCILineReason(t *testing.T) {
 		{stackFailed, endLost, "no job log of its run could be read after 120 minutes", "no CI status"},
 		{stackFailed, endNoMerge, "the run's log didn't record the merged heads", "merge unverified"},
 		{stackFailed, endRefused, "the forge refused the merge: 405", "refused by the forge"},
+		{stackCancelled, endReadyFailed, "couldn't mark it ready: 502", "couldn't mark ready"},
 		{stackCancelled, endUnreadable, "row could not be read", "row unreadable"},
 		{stackCancelled, "", "#7's head moved", "head moved"},
 		{stackCancelled, "", "#9 merged at another head", "head moved"},
@@ -180,5 +186,71 @@ func TestCILine(t *testing.T) {
 	today2 := rep2.Lines[0].Days[6]
 	if today2.Reasons["line changed"] != 1 || today2.Reasons["base moved"] != 0 {
 		t.Errorf("line_changed misclassified: %+v", today2.Reasons)
+	}
+}
+
+// WP-2520: post-WP-1659 multi-head candidates have one row per candidate with
+// their own unique wp-queue/<base>/<n>-<time> branch and pos = len(heads)-1.
+// CILine counts them as batches (and attaches live covering batches to earlier
+// armed riders that have no solo candidate) while single-head candidates stay
+// non-batch.
+func TestCILineCountsMultiHeadCandidatesAsBatches(t *testing.T) {
+	se := newStackEnv(t)
+	now := se.clockNow()
+	day := func(h int) int64 {
+		return time.Date(now.Year(), now.Month(), now.Day(), h, 0, 0, 0, time.UTC).UnixMilli()
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := se.s.db.W.ExecContext(se.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	se.s.Wait()
+	exec(`UPDATE pull_requests SET queued_at = ? WHERE id = ?`, now.Add(-time.Hour).UnixMilli(), se.pr(7).ID)
+	exec(`UPDATE pull_requests SET queued_at = ? WHERE id = ?`, now.Add(-45*time.Minute).UnixMilli(), se.pr(8).ID)
+	exec(`UPDATE pull_requests SET queued_at = ? WHERE id = ?`, now.Add(-30*time.Minute).UnixMilli(), se.pr(9).ID)
+	heads := func(ns ...int) string {
+		var hs []stackHead
+		for _, n := range ns {
+			hs = append(hs, stackHead{PRID: se.pr(n).ID, Number: n, SHA: "abc1234"})
+		}
+		b, _ := json.Marshal(hs)
+		return string(b)
+	}
+	addCand := func(prNum int, ns []int, branch, state, endReason string, created int64, ended bool) {
+		t.Helper()
+		var end any
+		if ended {
+			end = created + 60000
+		}
+		exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, end_reason, note, created_at, ended_at)
+			VALUES (?, ?, 'main', ?, 'tip', ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+			se.pr(7).ForgeID, se.pr(7).Repo, se.pr(prNum).ID, heads(ns...), len(ns)-1, branch, branch, state, endReason, created, end)
+	}
+	// Single-head candidate (pos=0, len=1) -> NOT a batch.
+	addCand(7, []int{7}, "wp-queue/main/7-100", stackCancelled, endHeadLeftLine, day(1), true)
+	// Ended 2-head candidate on its own unique branch (pos=1, len=2) -> batch #1.
+	addCand(8, []int{7, 8}, "wp-queue/main/8-200", stackMerged, endMerged, day(2), true)
+	// Live 3-head saturated batch on its own unique branch (pos=2, len=3) -> batch #2.
+	addCand(9, []int{7, 8, 9}, "wp-queue/main/9-300", stackRunning, "", day(3), false)
+
+	rep, err := se.s.CILine(se.ctx, se.admin, CILineInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Lines) != 1 {
+		t.Fatalf("lines: %+v", rep.Lines)
+	}
+	l := rep.Lines[0]
+	today := l.Days[len(l.Days)-1]
+	if today.Runs != 3 || today.Batches != 2 || l.Totals.Batches != 2 {
+		t.Fatalf("today runs=%d batches=%d total batches=%d, want 3 runs and 2 batches", today.Runs, today.Batches, l.Totals.Batches)
+	}
+	// All three armed PRs riding the live 3-head batch should show it as a batch.
+	for _, p := range l.Armed {
+		if p.Stack == nil || !p.Stack.Batch || p.Stack.Branch != "wp-queue/main/9-300" {
+			t.Errorf("#%d live stack: %+v, want live batch wp-queue/main/9-300", p.Number, p.Stack)
+		}
 	}
 }

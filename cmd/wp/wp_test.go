@@ -30,12 +30,15 @@ import (
 // realRunWpNext is runWpNext as wp has it; TestMain stubs that one.
 var realRunWpNext func(context.Context, string, []string, string, string) (string, error)
 
-// TestMain keeps the agent detection out of the tests: they may run
-// inside a coding agent's shell.
+// TestMain keeps the agent detection, real user home/config, and host service
+// managers out of the tests: they may run inside a coding agent's shell on a
+// live runner host (WP-2554).
 func TestMain(m *testing.M) {
+	installHostServiceGuard()
 	if os.Getenv("WP_TEST_MAIN") == "1" {
-		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+		os.Exit(hostGuard.report(run(os.Args[1:], os.Stdout, os.Stderr)))
 	}
+	testHome := isolateTestHostEnv()
 	runningTests = true
 	users.SetPasswordCostForTesting(1, 8)
 	processAge = func() time.Duration { return 0 }
@@ -58,7 +61,10 @@ func TestMain(m *testing.M) {
 	runWpNext = func(context.Context, string, []string, string, string) (string, error) {
 		return "", errors.New("wp next isn't run in tests")
 	}
-	os.Exit(testnet.Report(m.Run()))
+	code := m.Run()
+	_ = os.RemoveAll(testHome)
+	code = hostGuard.report(code)
+	os.Exit(testnet.Report(code))
 }
 
 // interactiveSession makes the hooks under test see a session a person drives,

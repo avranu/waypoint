@@ -114,7 +114,7 @@ merge: merge*.go renumber.go
 permission: permission.go permission_*.go
 typed: typed.go typed_*.go
 cache: cache.go cache_*.go
-quota: quota*.go
+quota: quota*.go cursor_quota.go
 delegation: delegation.go delegation_*.go
 branch: branch.go branch_*.go
 babysit: babysit*.go
@@ -158,5 +158,5 @@ dashboard: dashboard.go dashboard_*.go
 catch: catch.go catch_*.go
 autopush: autopush.go autopush_*.go
 pipeline: pipeline.go pipeline_*.go
-periodic: periodic_review.go periodic_review_*.go
+periodic: periodic_review.go periodic_review_*.go snapshot_flight.go
 alignment: alignment_*.go

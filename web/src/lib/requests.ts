@@ -221,7 +221,14 @@ export interface WRequest {
   /** Advisory async safety screen result (WP-2498). */
   safety?: RequestSafety
   can_decide: boolean
-  runner?: { machine: string; online: boolean }
+  runner?: {
+    machine: string
+    online: boolean
+    dir?: string
+    allowed?: boolean
+    job_worktree?: boolean
+    allowed_dirs?: string[]
+  }
   created_at: string
   updated_at: string
   url: string
