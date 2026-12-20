@@ -848,7 +848,7 @@ func (s *Service) ListRequests(ctx context.Context, actor *Actor, q RequestQuery
 	case "all":
 	default:
 		if !slices.Contains([]string{RequestOpen, RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestConverted, RequestWithdrawn, RequestApplying, RequestApplied, RequestFailed, RequestConflict, RequestExpired}, q.State) {
-			return nil, invalid("state must be open, answered, decided, snoozed, all, or one request state")
+			return nil, invalid("state must be open, answered, decided, snoozed, converted, all, or one request state")
 		}
 		where, args = append(where, "r.state = ?"), append(args, q.State)
 	}
