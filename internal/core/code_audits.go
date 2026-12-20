@@ -358,8 +358,8 @@ type CodeAuditFinding struct {
 
 // AuditAttempt is one model's go at an audit.
 type AuditAttempt struct {
-	Model        string `json:"model"`                   // as the chain names it
-	Ran          string `json:"ran,omitempty"`           // what it ran on when Waypoint raised it from Model (WP-2405)
+	Model        string `json:"model"`         // as the chain names it
+	Ran          string `json:"ran,omitempty"` // what it ran on when Waypoint raised it from Model (WP-2405)
 	Job          int64  `json:"job,omitempty"`
 	Round        int    `json:"round"`                   // 0, then 1… for each retry of a busy chain
 	Outcome      string `json:"outcome"`                 // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
