@@ -375,3 +375,65 @@ new file mode 100644
 		t.Fatalf("zero-width insert at line 0 vs line 4 should not conflict, got %+v", hc)
 	}
 }
+
+// A diff's a/ and b/ are header prefixes, not part of a path: a file list is
+// plain repo-relative paths and keeps a real top-level a/ or b/ directory, and
+// a header loses only its own side's prefix, once (comment 10786).
+func TestOverlapPathsKeepTopLevelABDirs(t *testing.T) {
+	// Different files that only looked alike once "a/" and "b/" were stripped.
+	a := PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-a", Files: []string{"a/x.go", "a/b/foo.go"}}
+	b := PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-b", Files: []string{"x.go", "foo.go", "b/x.go"}}
+	if sig := DetectOverlap(a, b, nil, "", ""); sig != nil {
+		t.Errorf("a/x.go, a/b/foo.go share nothing with x.go, foo.go, b/x.go; got %+v", sig)
+	}
+	// The same file under a top-level a/ is shared, and named in full.
+	b.Files = []string{"a/b/foo.go"}
+	sig := DetectOverlap(a, b, nil, "", "")
+	if sig == nil || len(sig.SharedFiles) != 1 || sig.SharedFiles[0] != "a/b/foo.go" {
+		t.Fatalf("a/b/foo.go is shared under its own name, got %+v", sig)
+	}
+
+	inAB := "diff --git a/a/b/foo.go b/a/b/foo.go\n--- a/a/b/foo.go\n+++ b/a/b/foo.go\n@@ -10,2 +10,3 @@\n ctx\n+new\n ctx\n"
+	inB := "diff --git a/b/foo.go b/b/foo.go\n--- a/b/foo.go\n+++ b/b/foo.go\n@@ -10,2 +10,3 @@\n ctx\n+new\n ctx\n"
+	top := "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -10,2 +10,3 @@\n ctx\n+new\n ctx\n"
+	for name, pair := range map[string][2]string{"a/b/foo.go vs b/foo.go": {inAB, inB}, "a/b/foo.go vs foo.go": {inAB, top}, "b/foo.go vs foo.go": {inB, top}} {
+		if hc := DetectHunkConflicts(pair[0], pair[1]); len(hc) != 0 {
+			t.Errorf("%s are different files, got %+v", name, hc)
+		}
+	}
+	if hc := DetectHunkConflicts(inAB, inAB); len(hc) != 1 || hc[0].Path != "a/b/foo.go" {
+		t.Errorf("the same hunk of a/b/foo.go conflicts under its full path, got %+v", hc)
+	}
+	// A deleted file keeps its old side's name; one with a space ends at git's tab.
+	deleted := "diff --git a/b/gone.go b/b/gone.go\ndeleted file mode 100644\n--- a/b/gone.go\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n"
+	spaced := "diff --git a/my file.go b/my file.go\n--- a/my file.go\t\n+++ b/my file.go\t\n@@ -3 +3 @@\n-x\n+y\n"
+	quoted := "diff --git \"a/caf\\303\\251.go\" \"b/caf\\303\\251.go\"\n--- \"a/caf\\303\\251.go\"\n+++ \"b/caf\\303\\251.go\"\n@@ -3 +3 @@\n-x\n+y\n"
+	for want, diff := range map[string]string{"b/gone.go": deleted, "my file.go": spaced, "café.go": quoted} {
+		got := parseDiffHunks(diff)
+		if len(got) != 1 || len(got[want]) != 1 {
+			t.Errorf("want one hunk under %q, got %+v", want, got)
+		}
+	}
+}
+
+// A changed line that itself starts "--- " or "+++ " is hunk body, not the
+// header of another file: the hunks after it stay with the file they are in.
+func TestParseDiffHunksCountsHunkBodies(t *testing.T) {
+	diff := "diff --git a/db/schema.sql b/db/schema.sql\n--- a/db/schema.sql\n+++ b/db/schema.sql\n" +
+		"@@ -5,3 +5,3 @@\n ctx\n--- a/old.sql comment\n+++ b/other.go\n ctx\n" +
+		"@@ -40,2 +40,3 @@\n ctx\n+added\n ctx\n" +
+		"diff --git a/next.go b/next.go\n--- a/next.go\n+++ b/next.go\n@@ -7 +7 @@\n-x\n+y\n"
+	got := parseDiffHunks(diff)
+	if len(got) != 2 || len(got["db/schema.sql"]) != 2 || len(got["next.go"]) != 1 {
+		t.Fatalf("want 2 hunks of db/schema.sql and 1 of next.go, got %+v", got)
+	}
+	if sp := got["db/schema.sql"][1]; sp.start != 40 || sp.end != 41 {
+		t.Errorf("second hunk of db/schema.sql spans L40-L41, got %+v", sp)
+	}
+	// A hunk cut short of its count ends at the next file's header.
+	cut := "diff --git a/one.go b/one.go\n--- a/one.go\n+++ b/one.go\n@@ -1,9 +1,9 @@\n ctx\n" +
+		"diff --git a/two.go b/two.go\n--- a/two.go\n+++ b/two.go\n@@ -3 +3 @@\n-x\n+y\n"
+	if got := parseDiffHunks(cut); len(got["one.go"]) != 1 || len(got["two.go"]) != 1 {
+		t.Errorf("want one hunk each of one.go and two.go, got %+v", got)
+	}
+}

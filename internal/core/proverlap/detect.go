@@ -222,20 +222,24 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 	return b.ID, a.ID, fmt.Sprintf("#%d has the earlier PR number", b.Number)
 }
 
+// sharedPaths is the files both pull requests change. The lists are plain
+// repo-relative paths (PRSummary.Files), so nothing is stripped from them: a
+// diff's a/ and b/ prefixes belong to diff headers only, and a real top-level
+// a/ or b/ directory keeps its name.
 func sharedPaths(a, b []string) []string {
 	if len(a) == 0 || len(b) == 0 {
 		return nil
 	}
 	set := make(map[string]bool, len(a))
 	for _, p := range a {
-		if p = cleanPath(p); p != "" {
+		if p = strings.TrimSpace(p); p != "" {
 			set[p] = true
 		}
 	}
 	var out []string
 	seen := map[string]bool{}
 	for _, p := range b {
-		p = cleanPath(p)
+		p = strings.TrimSpace(p)
 		if p != "" && set[p] && !seen[p] {
 			seen[p] = true
 			out = append(out, p)
@@ -245,11 +249,29 @@ func sharedPaths(a, b []string) []string {
 	return out
 }
 
-func cleanPath(p string) string {
-	p = strings.TrimSpace(p)
-	p = strings.TrimPrefix(p, "a/")
-	p = strings.TrimPrefix(p, "b/")
-	return p
+// diffSidePath is the repo-relative path a "--- a/P" or "+++ b/P" header
+// names, given what follows the marker and that side's prefix ("a/" or "b/").
+// Only that one prefix comes off, once, so a/b/foo.go under "--- " stays
+// b/foo.go. It returns "" for /dev/null, the side a created or deleted file
+// doesn't have.
+func diffSidePath(rest, prefix string) string {
+	p := strings.TrimRight(rest, "\r")
+	if strings.HasPrefix(p, `"`) {
+		// git quotes a name holding a tab, newline, quote or non-ASCII byte.
+		if end := strings.LastIndexByte(p, '"'); end > 0 {
+			if un, err := strconv.Unquote(p[:end+1]); err == nil {
+				p = un
+			}
+		}
+	} else if i := strings.IndexByte(p, '\t'); i >= 0 {
+		// A tab ends an unquoted name: git adds one after a name with a space
+		// in it, and plain diff puts the file's timestamp after one.
+		p = p[:i]
+	}
+	if p == "/dev/null" {
+		return ""
+	}
+	return strings.TrimPrefix(p, prefix)
 }
 
 type lineSpan struct {
@@ -311,27 +333,54 @@ func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 	return out
 }
 
+// parseDiffHunks maps each file of a unified diff to the base-file line spans
+// its hunks change. It counts every hunk's body off against its header, so a
+// changed line that itself starts "--- " or "+++ " (a removed SQL comment, an
+// added "++ ..." line) is never read as the header of another file.
 func parseDiffHunks(diff string) map[string][]lineSpan {
 	out := map[string][]lineSpan{}
 	var curFile string
+	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
 	for line := range strings.SplitSeq(diff, "\n") {
+		if oldLeft > 0 || newLeft > 0 {
+			body := true
+			switch {
+			case line == "" || line[0] == ' ':
+				oldLeft--
+				newLeft--
+			case line[0] == '-':
+				oldLeft--
+			case line[0] == '+':
+				newLeft--
+			case line[0] == '\\': // "\ No newline at end of file"
+			default:
+				// Not a body line: the hunk was cut short, and this is a header.
+				body = false
+				oldLeft, newLeft = 0, 0
+			}
+			if body {
+				oldLeft, newLeft = max(oldLeft, 0), max(newLeft, 0)
+				continue
+			}
+		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
-			curFile = parseGitDiffPath(line)
-		case strings.HasPrefix(line, "+++ "):
-			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
-			if p != "/dev/null" {
-				curFile = cleanPath(p)
-			}
+			// The "--- " and "+++ " lines that precede any hunk name the file.
+			curFile = ""
 		case strings.HasPrefix(line, "--- "):
-			if curFile == "" {
-				p := strings.TrimSpace(strings.TrimPrefix(line, "--- "))
-				if p != "/dev/null" {
-					curFile = cleanPath(p)
-				}
+			curFile = diffSidePath(line[4:], "a/")
+		case strings.HasPrefix(line, "+++ "):
+			// A deleted file has no new side, and keeps the name of its old one.
+			if p := diffSidePath(line[4:], "b/"); p != "" {
+				curFile = p
 			}
-		case strings.HasPrefix(line, "@@ ") && curFile != "":
-			if sp, ok := parseHunkOldSpan(line); ok {
+		case strings.HasPrefix(line, "@@ "):
+			sp, ok := parseHunkOldSpan(line)
+			if !ok {
+				continue
+			}
+			oldLeft, newLeft = hunkBodyCounts(line)
+			if curFile != "" {
 				out[curFile] = append(out[curFile], sp)
 			}
 		}
@@ -339,14 +388,25 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 	return out
 }
 
-func parseGitDiffPath(header string) string {
-	// diff --git a/foo/bar.go b/foo/bar.go
-	rest := strings.TrimPrefix(header, "diff --git ")
-	idx := strings.Index(rest, " b/")
-	if idx < 0 {
-		return ""
+// hunkBodyCounts is how many old-side and new-side lines follow a hunk header
+// "@@ -oldStart[,oldCount] +newStart[,newCount] @@"; an omitted count is 1.
+func hunkBodyCounts(header string) (oldCount, newCount int) {
+	fields := strings.Fields(header)
+	if len(fields) < 3 {
+		return 0, 0
 	}
-	return cleanPath(rest[idx+3:])
+	count := func(side string) int {
+		_, c, has := strings.Cut(side, ",")
+		if !has {
+			return 1
+		}
+		n, err := strconv.Atoi(c)
+		if err != nil || n < 0 {
+			return 0
+		}
+		return n
+	}
+	return count(fields[1]), count(fields[2])
 }
 
 func parseHunkOldSpan(line string) (lineSpan, bool) {
