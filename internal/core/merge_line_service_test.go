@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -2304,6 +2305,96 @@ func TestLineBaseMovedPrefixVerificationAudit5080(t *testing.T) {
 		sts := se.stacks()
 		if !sts[1].Ended || sts[1].EndReason != endFrontMergedOutside {
 			t.Errorf("cand 1 (%s): ended=%v reason=%q, want %q", sts[1].name(), sts[1].Ended, sts[1].EndReason, endFrontMergedOutside)
+		}
+	})
+}
+
+// Review c10796 / Audit #5230.2: candFlakeProven must persist Filed = true on
+// queue_stacks BEFORE filing the flake issue/comment so neither a failing
+// UPDATE nor concurrent callers (mergeNow -> candMergedOn racing lineStep ->
+// lineCands) can post duplicate sightings.
+func TestLineCandFlakeProvenClaimBeforeFiling(t *testing.T) {
+	setupPassedRerun := func(t *testing.T) (*stackEnv, *queueStack) {
+		t.Helper()
+		se := newStackEnv(t)
+		se.draftGreen(head7s, 5)
+		se.step()
+		se.line()
+		h7 := "7 " + head7s
+		se.stackRun(0, CheckFailed, treeA, h7)
+		se.sg.sm.Lock()
+		se.sg.logs[se.shas[0]+" ci / backend (push)"] = flakyLog
+		se.sg.sm.Unlock()
+		se.line()
+		sts := se.stacks()
+		if sts[0].RerunAt == 0 || sts[0].FlakeRerun == "" {
+			t.Fatalf("expected candRerun to capture flake_rerun: %+v", sts[0])
+		}
+		// Advance past settle and mark the candidate passed directly in DB
+		// without filing yet, matching a passed rerun about to call candFlakeProven.
+		se.setClock(se.clockNow().Add(lineRerunSettle + time.Minute))
+		se.stackRun(0, CheckSuccess, treeA, h7)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET state = ?, tree = ? WHERE id = ?`, stackPassed, treeA, sts[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		return se, se.stacks()[0]
+	}
+
+	t.Run("failed queue_stacks UPDATE files nothing instead of spamming duplicates", func(t *testing.T) {
+		se, _ := setupPassedRerun(t)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `CREATE TRIGGER fail_qs_flake_update BEFORE UPDATE OF flake_rerun ON queue_stacks
+			BEGIN SELECT RAISE(ABORT, 'simulated update failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		// Repeated line steps while UPDATE fails must not file anything.
+		se.line()
+		se.line()
+		if bugs := se.flakeBugs(); len(bugs) != 0 {
+			t.Fatalf("flake filed despite failing queue_stacks UPDATE: %v", bugs)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `DROP TRIGGER fail_qs_flake_update`); err != nil {
+			t.Fatal(err)
+		}
+		// Once the UPDATE can succeed, the next step files exactly once.
+		se.line()
+		bugs := se.flakeBugs()
+		if len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug after UPDATE recovered, got %v", bugs)
+		}
+		for key := range bugs {
+			cs, err := se.s.ListComments(se.ctx, se.admin, key)
+			if err != nil || len(cs) != 0 {
+				t.Fatalf("unexpected duplicate comments: %v %+v", err, cs)
+			}
+		}
+	})
+
+	t.Run("concurrent callers with stale unfiled copies file exactly once", func(t *testing.T) {
+		se, st := setupPassedRerun(t)
+		c1 := *st
+		c2 := *st
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for _, copySt := range []*queueStack{&c1, &c2} {
+			go func(s *queueStack) {
+				defer wg.Done()
+				<-start
+				se.s.candFlakeProven(se.ctx, s)
+			}(copySt)
+		}
+		close(start)
+		wg.Wait()
+
+		bugs := se.flakeBugs()
+		if len(bugs) != 1 {
+			t.Fatalf("expected 1 flake bug from concurrent calls, got %v", bugs)
+		}
+		for key := range bugs {
+			cs, err := se.s.ListComments(se.ctx, se.admin, key)
+			if err != nil || len(cs) != 0 {
+				t.Fatalf("concurrent candFlakeProven posted duplicate sighting comments: %v %+v", err, cs)
+			}
 		}
 	})
 }

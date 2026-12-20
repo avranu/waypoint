@@ -1030,10 +1030,12 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		h.Jobs = h.Jobs[:ciHistoryJobsMax]
 	}
 
+	// Every head still kept with a manual rerun, whenever it was first seen:
+	// a run of the window may be of a head followed long before it (a
+	// long-lived pull request).
 	manualReruns := map[string]int{}
-	headSince := lookback.UnixMilli()
 	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, sha, manual_reruns
-		FROM ci_heads WHERE manual_reruns > 0 AND (seen_at >= ? OR settled_at >= ?)`, headSince, from.UnixMilli())
+		FROM ci_heads WHERE manual_reruns > 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -1086,7 +1088,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	candReruns := map[string]bool{}
 	failedStacks := map[string]bool{}
 	rows, err = s.db.R.QueryContext(ctx, `SELECT forge_id, repo, commit_sha, state, reran
-		FROM queue_stacks WHERE (reran > 0 OR state = ?) AND created_at >= ?`, stackFailed, headSince)
+		FROM queue_stacks WHERE reran > 0 OR state = ?`, stackFailed)
 	if err != nil {
 		return nil, err
 	}
@@ -1110,6 +1112,11 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	revertMergeSHAs, err := s.ciHistoryMerges(ctx, from, lookback, want, isDefault, into)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1214,7 +1221,7 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 			if sha != "" {
 				commitKey = rk + "|sha|" + strings.ToLower(sha)
 			}
-			revert := isRevertTitle(title)
+			revert := isRevertTitle(title) || revertMergeSHAs[commitKey]
 			for _, a := range buckets {
 				switch {
 				case counted:
@@ -1240,10 +1247,6 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 		return nil, err
 	}
 
-	if err := s.ciHistoryMerges(ctx, from, want, isDefault, into); err != nil {
-		return nil, err
-	}
-
 	for i, a := range accs {
 		h.Points = append(h.Points, CIHistoryPoint{At: accs[i].st.From, CIHistoryStats: a.done()})
 	}
@@ -1251,26 +1254,35 @@ func (s *Service) CIHistory(ctx context.Context, actor *Actor, in CIHistoryInput
 	return h, nil
 }
 
-func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func(int64, string) (string, bool), isDefault func(string, string) bool, into func(time.Time) []*ciStatsAcc) error {
+// ciHistoryMerges buckets merged pull requests and returns the set of
+// default-branch revert merge SHAs across [lookback, now] (keyed like
+// ci_runs's commitKey) so CIHistory attributes each revert to the bucket
+// holding its push run even when merged_at and created_at straddle a bucket
+// or window boundary.
+func (s *Service) ciHistoryMerges(ctx context.Context, from, lookback time.Time, want func(int64, string) (string, bool), isDefault func(string, string) bool, into func(time.Time) []*ciStatsAcc) (map[string]bool, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT p.forge_id, p.repo, p.base_ref, p.title, p.merge_sha, p.merged_at,
 		  coalesce((SELECT min(b.created_at) FROM babysits b WHERE b.pr_id = p.id), 0), coalesce(p.opened_at, p.updated_at)
 		FROM pull_requests p WHERE p.state = 'merged' AND p.merged_at >= ?
-		ORDER BY p.merged_at`, from.Add(-7*24*time.Hour).UnixMilli())
+		ORDER BY p.merged_at`, lookback.UnixMilli())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	last := map[string]int64{}
+	revertMergeSHAs := map[string]bool{}
 	for rows.Next() {
 		var fid, merged, start, opened int64
 		var repo, base, title, mergeSHA string
 		if err := rows.Scan(&fid, &repo, &base, &title, &mergeSHA, &merged, &start, &opened); err != nil {
-			return err
+			return nil, err
 		}
 		if _, ok := want(fid, repo); !ok {
 			continue
 		}
 		rk := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo)
+		if mergeSHA != "" && isDefault(rk, base) && isRevertTitle(title) {
+			revertMergeSHAs[rk+"|sha|"+strings.ToLower(mergeSHA)] = true
+		}
 		line := rk + "|" + base
 		openedAt := opened
 		begin := stdcmp.Or(start, opened)
@@ -1282,10 +1294,6 @@ func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func
 		if at.Before(from) {
 			continue
 		}
-		shaKey := ""
-		if mergeSHA != "" && isDefault(rk, base) && isRevertTitle(title) {
-			shaKey = rk + "|sha|" + strings.ToLower(mergeSHA)
-		}
 		for _, a := range into(at) {
 			a.st.Merges++
 			if merged > begin {
@@ -1294,12 +1302,9 @@ func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func
 			if merged > openedAt {
 				a.open = append(a.open, float64(merged-openedAt)/1000)
 			}
-			if shaKey != "" && a.mainRunKeys[shaKey] {
-				a.revertKeys[shaKey] = true
-			}
 		}
 	}
-	return rows.Err()
+	return revertMergeSHAs, rows.Err()
 }
 
 // ciWholeKey + forge id|repo in server_settings is "from|to" (ms; 0 for

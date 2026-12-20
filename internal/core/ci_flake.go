@@ -553,11 +553,18 @@ func (s *Service) candFlakeOwner(ctx context.Context, st *queueStack) int64 {
 
 // candFlakeProven files a flake once when a merge-line candidate whose failed
 // jobs were re-run by candRerun subsequently passes (WP-2520).
+//
+// It claims Filed = true on queue_stacks with a conditional UPDATE before
+// calling fileFlakeAt so neither a failed UPDATE nor concurrent calls
+// (mergeNow -> candMergedOn racing lineStep -> lineCands) can file duplicate
+// sightings. If fileFlakeAt errors or files nothing, the claim is reverted
+// best-effort.
 func (s *Service) candFlakeProven(ctx context.Context, st *queueStack) {
 	if st == nil || st.RerunAt == 0 || st.FlakeRerun == "" {
 		return
 	}
-	fr := parseFlakeRerun(st.FlakeRerun)
+	orig := st.FlakeRerun
+	fr := parseFlakeRerun(orig)
 	if fr.Filed || fr.Cannot || fr.SHA == "" || !sameSHA(fr.SHA, st.CommitSHA) || len(fr.Checks) == 0 {
 		return
 	}
@@ -565,23 +572,37 @@ func (s *Service) candFlakeProven(ctx context.Context, st *queueStack) {
 	if ownerID == 0 {
 		return
 	}
+	claimed := fr
+	claimed.Filed = true
+	raw, err := json.Marshal(claimed)
+	if err != nil {
+		return
+	}
+	claimedRaw := string(raw)
+	res, err := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET flake_rerun = ? WHERE id = ? AND flake_rerun = ?`, claimedRaw, st.ID, orig)
+	if err != nil {
+		s.log.WarnContext(ctx, "claim a candidate flake before filing", "candidate", st.ID, "err", err)
+		return
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return
+	}
+	st.FlakeRerun = claimedRaw
+	revertClaim := func() {
+		if _, rerr := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET flake_rerun = ? WHERE id = ? AND flake_rerun = ?`, orig, st.ID, claimedRaw); rerr == nil {
+			st.FlakeRerun = orig
+		}
+	}
 	key, err := s.fileFlakeAt(ctx, ownerID, st.ForgeID, st.Repo, fr, candFlakeSighting(st, fr, s.now()))
 	if err != nil {
 		s.log.WarnContext(ctx, "file a merge-line candidate flake", "candidate", st.ID, "err", err)
+		revertClaim()
 		return
 	}
 	if key == "" {
+		revertClaim()
 		return
 	}
-	fr.Filed = true
-	raw, err := json.Marshal(fr)
-	if err != nil {
-		return
-	}
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET flake_rerun = ? WHERE id = ?`, string(raw), st.ID); err != nil {
-		s.log.WarnContext(ctx, "save a filed candidate flake", "candidate", st.ID, "err", err)
-		return
-	}
-	st.FlakeRerun = string(raw)
 	s.log.InfoContext(ctx, "filed flaky check from merge-line rerun", "repo", st.Repo, "candidate", st.ID, "issue", key)
 }

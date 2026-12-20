@@ -1315,3 +1315,130 @@ func TestCancelledRunFate(t *testing.T) {
 		}
 	}
 }
+
+// Audit #5230.1 / c10772: a revert PR whose merged_at falls in a different
+// bucket (or just before nowFrom/from) than its default-branch push run still
+// counts as a revert in the bucket holding that push run; and a long-lived PR
+// head with manual_reruns seen before the lookback window still disqualifies a
+// first-attempt pass.
+func TestCIHistoryHealthRatesAudit5230(t *testing.T) {
+	setup := func(t *testing.T, now time.Time) (*env, *Forge, func(string, ...any)) {
+		t.Helper()
+		e := newEnv(t)
+		e.setClock(now)
+		p := e.project(e.admin, "Alpha", "kanban")
+		f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("f"), BaseURL: ptr("http://forge.test"), Token: ptr("t")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
+		exec(`INSERT INTO server_settings(key, value) VALUES (?, 'main')`, ciDefaultBranchKey+strconv.FormatInt(f.ID, 10)+"|acme/app")
+		return e, f, exec
+	}
+
+	t.Run("revert PR merged on previous UTC day still marks next day's push run", func(t *testing.T) {
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e, f, exec := setup(t, now)
+		mergedAt := time.Date(2026, 11, 8, 23, 59, 59, 0, time.UTC)
+		runAt := time.Date(2026, 11, 9, 0, 0, 1, 0, time.UTC)
+
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, state, merge_sha, opened_at, merged_at, created_at, updated_at)
+			VALUES (?, 'acme/app', 10, 'u10', 'Revert "Add feature"', 'main', 'merged', 'sha1', ?, ?, ?, ?)`,
+			f.ID, mergedAt.Add(-time.Hour).UnixMilli(), mergedAt.UnixMilli(), mergedAt.Add(-time.Hour).UnixMilli(), mergedAt.UnixMilli())
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha1', 'Restore baseline', '', 'success', ?)`,
+			f.ID, runAt.UnixMilli())
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.MainLandings != 1 || h.Now.Reverts != 1 || h.Now.RevertRepair != 1 {
+			t.Errorf("Now: landings=%d reverts=%d revert_repair=%d, want 1/1/1", h.Now.MainLandings, h.Now.Reverts, h.Now.RevertRepair)
+		}
+		var day8, day9 *CIHistoryStats
+		for i := range h.Points {
+			switch h.Points[i].At.Format("2006-01-02") {
+			case "2026-11-08":
+				day8 = &h.Points[i].CIHistoryStats
+			case "2026-11-09":
+				day9 = &h.Points[i].CIHistoryStats
+			}
+		}
+		if day8 == nil || day9 == nil {
+			t.Fatalf("missing day buckets: %+v", h.Points)
+		}
+		if day8.Merges != 1 || day8.MainLandings != 0 || day8.Reverts != 0 {
+			t.Errorf("2026-11-08: merges=%d landings=%d reverts=%d, want 1/0/0", day8.Merges, day8.MainLandings, day8.Reverts)
+		}
+		if day9.MainLandings != 1 || day9.Reverts != 1 || day9.RevertRepair != 1 || day9.RevertRepairRate == nil || *day9.RevertRepairRate != 1.0 {
+			t.Errorf("2026-11-09: landings=%d reverts=%d revert_repair=%d rate=%v, want 1/1/1 and 1.0",
+				day9.MainLandings, day9.Reverts, day9.RevertRepair, day9.RevertRepairRate)
+		}
+	})
+
+	t.Run("revert PR merged just before nowFrom or from still marks its push run", func(t *testing.T) {
+		now := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+		nowFrom := now.Add(-7 * 24 * time.Hour)
+		beforeFrom := now.Add(-14 * 24 * time.Hour)
+		e, f, exec := setup(t, now)
+
+		// Straddles nowFrom: merged 1s before nowFrom, push run 1s after nowFrom.
+		m1 := nowFrom.Add(-time.Second)
+		r1 := nowFrom.Add(time.Second)
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, state, merge_sha, opened_at, merged_at, created_at, updated_at)
+			VALUES (?, 'acme/app', 11, 'u11', 'Revert "Break now"', 'main', 'merged', 'sha-now', ?, ?, ?, ?)`,
+			f.ID, m1.Add(-time.Hour).UnixMilli(), m1.UnixMilli(), m1.Add(-time.Hour).UnixMilli(), m1.UnixMilli())
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 1, 'ci.yml', 'push', 'main', 'sha-now', 'Restore baseline', '', 'success', ?)`,
+			f.ID, r1.UnixMilli())
+
+		// Straddles from (= beforeFrom for Days=7): merged 1s before from, push run 1s after from.
+		m2 := beforeFrom.Add(-time.Second)
+		r2 := beforeFrom.Add(time.Second)
+		exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, base_ref, state, merge_sha, opened_at, merged_at, created_at, updated_at)
+			VALUES (?, 'acme/app', 12, 'u12', 'Revert "Break before"', 'main', 'merged', 'sha-before', ?, ?, ?, ?)`,
+			f.ID, m2.Add(-time.Hour).UnixMilli(), m2.UnixMilli(), m2.Add(-time.Hour).UnixMilli(), m2.UnixMilli())
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 2, 'ci.yml', 'push', 'main', 'sha-before', 'Restore older', '', 'success', ?)`,
+			f.ID, r2.UnixMilli())
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.MainLandings != 1 || h.Now.Reverts != 1 {
+			t.Errorf("Now: landings=%d reverts=%d, want 1/1", h.Now.MainLandings, h.Now.Reverts)
+		}
+		if h.Before.MainLandings != 1 || h.Before.Reverts != 1 {
+			t.Errorf("Before: landings=%d reverts=%d, want 1/1", h.Before.MainLandings, h.Before.Reverts)
+		}
+	})
+
+	t.Run("long-lived PR head with manual_reruns seen before lookback disqualifies first-attempt pass", func(t *testing.T) {
+		now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+		e, f, exec := setup(t, now)
+		oldSeen := now.Add(-45 * 24 * time.Hour).UnixMilli()
+		runAt := now.Add(-2 * time.Hour).UnixMilli()
+
+		exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, checked_at, manual_reruns)
+			VALUES (?, 'acme/app', 'oldsha', 'passed', ?, ?, 1)`, f.ID, oldSeen, runAt)
+		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at)
+			VALUES (?, 'acme/app', 1, 'ci.yml', 'pull_request', 'feature', 'oldsha', 'Long lived PR', '', 'success', ?)`,
+			f.ID, runAt)
+
+		h, err := e.s.CIHistory(e.ctx, e.admin, CIHistoryInput{Days: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Now.FirstAttemptTotal != 1 || h.Now.FirstAttemptPassed != 0 {
+			t.Errorf("Now first-attempt = %d/%d, want 0/1", h.Now.FirstAttemptPassed, h.Now.FirstAttemptTotal)
+		}
+	})
+}
