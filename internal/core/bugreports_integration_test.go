@@ -29,7 +29,7 @@ func TestBugReportsCoreFacadeIntegration(t *testing.T) {
 		Symptom:    "SQLITE_BUSY on concurrent write",
 		Kind:       BugReportKindData,
 		Severity:   BugReportSeverityHigh,
-		Paths:      []BugReportPath{{Repo: "jess/waypoint", Path: "internal/core/core.go", Symbol: "New"}},
+		Paths:      []BugReportPath{{Repo: "robin/waypoint", Path: "internal/core/core.go", Symbol: "New"}},
 	})
 	if err != nil {
 		t.Fatalf("CreateBugReport via core.Service: %v", err)

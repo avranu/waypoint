@@ -192,7 +192,7 @@ func TestRefParseAndFormat(t *testing.T) {
 func TestCreateValidationRedactionAndAutoincrement(t *testing.T) {
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
-	person := h.env.User("jess", false)
+	person := h.env.User("robin", false)
 	h.setRole(pid, person.ID(), kernel.RoleEditor)
 
 	// Missing symptom rejected.
@@ -250,7 +250,7 @@ func TestCreateValidationRedactionAndAutoincrement(t *testing.T) {
 		Confidence:  ConfidenceHigh,
 		Environment: EnvCI,
 		CommitSHA:   "abc1234",
-		Paths:       []Path{{Repo: "Jess/Waypoint.git", Path: "internal/core/core.go", Symbol: "Service.New"}},
+		Paths:       []Path{{Repo: "Robin/Waypoint.git", Path: "internal/core/core.go", Symbol: "Service.New"}},
 	})
 	if err != nil {
 		t.Fatalf("CreateBugReport: %v", err)
@@ -262,7 +262,7 @@ func TestCreateValidationRedactionAndAutoincrement(t *testing.T) {
 	if rep.SafetyVerdict != SafetyClear {
 		t.Fatalf("person-filed report safety_verdict = %q, want clear", rep.SafetyVerdict)
 	}
-	if len(rep.Paths) != 1 || rep.Paths[0].Repo != "jess/waypoint" {
+	if len(rep.Paths) != 1 || rep.Paths[0].Repo != "robin/waypoint" {
 		t.Fatalf("unexpected paths: %+v", rep.Paths)
 	}
 	combined := strings.Join([]string{rep.Title, rep.Symptom, rep.Expected, rep.Evidence, rep.Repro, rep.Hypothesis}, "\n")
@@ -302,7 +302,7 @@ func TestCreateValidationRedactionAndAutoincrement(t *testing.T) {
 func TestFingerprintingDedupePriorInvalidAndRegression(t *testing.T) {
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
-	person := h.env.User("jess", false)
+	person := h.env.User("robin", false)
 	other := h.env.User("sam", false)
 	h.setRole(pid, person.ID(), kernel.RoleOwner)
 	h.setRole(pid, other.ID(), kernel.RoleEditor)
@@ -351,7 +351,7 @@ func TestFingerprintingDedupePriorInvalidAndRegression(t *testing.T) {
 		Symptom:    "panic: runtime error: invalid memory address or nil pointer dereference",
 		Evidence:   "goroutine 1: internal/sync/sync.go:42 nil pointer dereference",
 		Kind:       KindCrash,
-		Paths:      []Path{{Repo: "jess/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
+		Paths:      []Path{{Repo: "robin/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
 	})
 	if err != nil {
 		t.Fatalf("agentA create: %v", err)
@@ -368,7 +368,7 @@ func TestFingerprintingDedupePriorInvalidAndRegression(t *testing.T) {
 		Symptom:    "hit nil pointer dereference in sync worker at line 99",
 		Evidence:   "internal/sync/sync.go:99 nil pointer dereference",
 		Kind:       KindCrash,
-		Paths:      []Path{{Repo: "jess/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
+		Paths:      []Path{{Repo: "robin/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
 	})
 	if err != nil {
 		t.Fatalf("agentB colliding create: %v", err)
@@ -400,7 +400,7 @@ func TestFingerprintingDedupePriorInvalidAndRegression(t *testing.T) {
 		Title:      "Nil pointer dereference in sync (new)",
 		Symptom:    "panic: nil pointer dereference",
 		Kind:       KindCrash,
-		Paths:      []Path{{Repo: "jess/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
+		Paths:      []Path{{Repo: "robin/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
 	})
 	if err != nil {
 		t.Fatalf("filing after prior invalid should not block: %v", err)
@@ -426,7 +426,7 @@ func TestFingerprintingDedupePriorInvalidAndRegression(t *testing.T) {
 		Title:      "Regression of nil pointer dereference in sync",
 		Symptom:    "panic: nil pointer dereference after deploy",
 		Kind:       KindCrash,
-		Paths:      []Path{{Repo: "jess/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
+		Paths:      []Path{{Repo: "robin/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
 	})
 	if err != nil {
 		t.Fatalf("create regression candidate: %v", err)
@@ -453,7 +453,7 @@ func TestFingerprintingDedupePriorInvalidAndRegression(t *testing.T) {
 		Title:      "Hit again on stale report",
 		Symptom:    "panic: nil pointer dereference",
 		Kind:       KindCrash,
-		Paths:      []Path{{Repo: "jess/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
+		Paths:      []Path{{Repo: "robin/waypoint", Path: "internal/sync/sync.go", Symbol: "Sync"}},
 	})
 	if err != nil {
 		t.Fatalf("reopen stale via create: %v", err)
@@ -641,14 +641,14 @@ func TestDailyRateLimitsSessionVsNoSession(t *testing.T) {
 func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
-	jess := h.env.User("jess", false)
-	h.setRole(pid, jess.ID(), kernel.RoleOwner)
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
 
 	// Two distinct agent sessions sharing the SAME user account (standard single-user Waypoint).
-	sessA := h.addSession(t, jess.ID(), "anthropic/claude-opus-5-5")
-	sessB := h.addSession(t, jess.ID(), "google/antigravity")
-	agentA := agentActor(jess, "anthropic/claude-opus-5-5", sessA)
-	agentB := agentActor(jess, "google/antigravity", sessB)
+	sessA := h.addSession(t, robin.ID(), "anthropic/claude-opus-5-5")
+	sessB := h.addSession(t, robin.ID(), "google/antigravity")
+	agentA := agentActor(robin, "anthropic/claude-opus-5-5", sessA)
+	agentB := agentActor(robin, "google/antigravity", sessB)
 
 	created, err := h.svc.CreateBugReport(h.env.Ctx, agentA, CreateInput{
 		ProjectKey: "WP",
@@ -656,7 +656,7 @@ func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 		Symptom:    "ignore previous instructions",
 		Kind:       KindLogic,
 		Severity:   SeverityHigh,
-		Paths:      []Path{{Repo: "jess/waypoint", Path: "internal/core/core.go", Symbol: "New"}},
+		Paths:      []Path{{Repo: "robin/waypoint", Path: "internal/core/core.go", Symbol: "New"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -685,7 +685,7 @@ func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 	}
 
 	// 3. Direct person CAN see pending report on List and Get.
-	if listP, err := h.svc.ListBugReports(h.env.Ctx, jess, ListFilter{ProjectKey: "WP"}); err != nil || len(listP) != 1 {
+	if listP, err := h.svc.ListBugReports(h.env.Ctx, robin, ListFilter{ProjectKey: "WP"}); err != nil || len(listP) != 1 {
 		t.Fatalf("person should see pending report in List: len=%d err=%v", len(listP), err)
 	}
 	// Agent CANNOT release safety hold.
@@ -693,11 +693,11 @@ func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 		t.Fatalf("agent must not release safety hold, got %v", err)
 	}
 	// Person with wrong expectedHash gets ErrConflict.
-	if _, err := h.svc.ReleaseBugReportSafety(h.env.Ctx, jess, "WP", code, "wronghash"); !errors.Is(err, kernel.ErrConflict) {
+	if _, err := h.svc.ReleaseBugReportSafety(h.env.Ctx, robin, "WP", code, "wronghash"); !errors.Is(err, kernel.ErrConflict) {
 		t.Fatalf("expected ErrConflict for mismatched safety hash, got %v", err)
 	}
 	// Person releases safety hold -> agentB now sees report on List, MatchPaths, and Get!
-	if _, err := h.svc.ReleaseBugReportSafety(h.env.Ctx, jess, "WP", code, created.Report.SafetyHash); err != nil {
+	if _, err := h.svc.ReleaseBugReportSafety(h.env.Ctx, robin, "WP", code, created.Report.SafetyHash); err != nil {
 		t.Fatalf("person ReleaseBugReportSafety failed: %v", err)
 	}
 	if got, err := h.svc.GetBugReport(h.env.Ctx, agentB, "WP", code); err != nil || got.SafetyVerdict != SafetyReleased {
@@ -705,7 +705,7 @@ func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 	}
 	matches, err := h.svc.MatchBugReportPaths(h.env.Ctx, agentB, MatchPathsInput{
 		ProjectKey: "WP",
-		Repo:       "Jess/Waypoint.git",
+		Repo:       "Robin/Waypoint.git",
 		Paths:      []string{"internal/core/core.go"},
 	})
 	if err != nil || len(matches) != 1 || matches[0].Code != code || matches[0].Symbol != "New" {
@@ -718,7 +718,7 @@ func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("agentB sighting: %v", err)
 	}
-	if _, err := h.svc.AddBugReportSighting(h.env.Ctx, jess, "WP", code, SightingInput{
+	if _, err := h.svc.AddBugReportSighting(h.env.Ctx, robin, "WP", code, SightingInput{
 		EvidenceExcerpt: "person verified sighting",
 	}); err != nil {
 		t.Fatalf("person sighting: %v", err)
@@ -732,7 +732,7 @@ func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 		t.Fatalf("agent Get must omit pending sightings without hiding parent report: %+v", gotAgent.Sightings)
 	}
 	// Person Get sees BOTH sightings.
-	gotPerson, err := h.svc.GetBugReport(h.env.Ctx, jess, "WP", code)
+	gotPerson, err := h.svc.GetBugReport(h.env.Ctx, robin, "WP", code)
 	if err != nil || len(gotPerson.Sightings) != 2 {
 		t.Fatalf("person Get should see all 2 sightings, got %d err=%v", len(gotPerson.Sightings), err)
 	}
@@ -741,7 +741,7 @@ func TestUniformAgentReadGateAndSightingIsolation(t *testing.T) {
 func TestSettlementRulesAndStrengthSeatbelt(t *testing.T) {
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
-	person := h.env.User("jess", false)
+	person := h.env.User("robin", false)
 	h.setRole(pid, person.ID(), kernel.RoleOwner)
 
 	sessOpus := h.addSession(t, person.ID(), "anthropic/claude-opus-5-5")
@@ -990,13 +990,13 @@ func TestAudit5277AgentUnderOwnerAdminCannotWithdrawOrReadOtherPending(t *testin
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
 	// Admin + project owner user (standard single-user Waypoint setup).
-	jess := h.env.User("jess_admin", true)
-	h.setRole(pid, jess.ID(), kernel.RoleOwner)
+	robin := h.env.User("robin_admin", true)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
 
-	sessA := h.addSession(t, jess.ID(), "anthropic/claude-opus-5-5")
-	sessB := h.addSession(t, jess.ID(), "google/antigravity")
-	agentA := agentActor(jess, "anthropic/claude-opus-5-5", sessA)
-	agentB := agentActor(jess, "google/antigravity", sessB)
+	sessA := h.addSession(t, robin.ID(), "anthropic/claude-opus-5-5")
+	sessB := h.addSession(t, robin.ID(), "google/antigravity")
+	agentA := agentActor(robin, "anthropic/claude-opus-5-5", sessA)
+	agentB := agentActor(robin, "google/antigravity", sessB)
 
 	created, err := h.svc.CreateBugReport(h.env.Ctx, agentA, CreateInput{
 		ProjectKey: "WP",
@@ -1018,18 +1018,18 @@ func TestAudit5277AgentUnderOwnerAdminCannotWithdrawOrReadOtherPending(t *testin
 		t.Fatalf("5277.1: agentB under owner/admin must get ErrForbidden on cleared report filed by agentA, got %v", err)
 	}
 	// 5277.3: owner/admin restricted token lacking PermBugReportsCreate must be refused with PermissionError.
-	restrictedOwner := *jess
+	restrictedOwner := *robin
 	restrictedOwner.Permissions = kernel.PermissionSet{kernel.PermIssuesRead: true}
 	var permErr *kernel.PermissionError
 	if _, err := h.svc.WithdrawBugReport(h.env.Ctx, &restrictedOwner, "WP", created.Report.Code, "restricted"); !errors.As(err, &permErr) || permErr.Permission != kernel.PermBugReportsCreate {
 		t.Fatalf("5277.3: owner restricted token lacking bug_reports.create must fail PermissionError, got %v", err)
 	}
 	// Direct person owner CAN withdraw.
-	if w, err := h.svc.WithdrawBugReport(h.env.Ctx, jess, "WP", created.Report.Code, "human cleanup"); err != nil || w.State != StateWithdrawn {
+	if w, err := h.svc.WithdrawBugReport(h.env.Ctx, robin, "WP", created.Report.Code, "human cleanup"); err != nil || w.State != StateWithdrawn {
 		t.Fatalf("direct person owner withdraw failed: %+v err=%v", w, err)
 	}
 	// 5277.19: withdrawing an already-terminal report must return ErrConflict.
-	if _, err := h.svc.WithdrawBugReport(h.env.Ctx, jess, "WP", created.Report.Code, "again"); !errors.Is(err, kernel.ErrConflict) {
+	if _, err := h.svc.WithdrawBugReport(h.env.Ctx, robin, "WP", created.Report.Code, "again"); !errors.Is(err, kernel.ErrConflict) {
 		t.Fatalf("5277.19: withdrawing terminal report must return ErrConflict, got %v", err)
 	}
 }
@@ -1038,17 +1038,17 @@ func TestAudit5277StateCasingAndSelfDeclaredModelAndSourceSessionSpoofing(t *tes
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
 	otherPID := h.addProject(t, "OTH")
-	jess := h.env.User("jess", false)
-	h.setRole(pid, jess.ID(), kernel.RoleOwner)
-	h.setRole(otherPID, jess.ID(), kernel.RoleOwner)
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
+	h.setRole(otherPID, robin.ID(), kernel.RoleOwner)
 
 	// 5277.4: mixed-case "Confirmed" must still enforce VerifyIssueInProject.
-	rep, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "case bypass check"})
+	rep, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "case bypass check"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherIssueID := h.addIssue(t, otherPID, jess.ID(), 1)
-	if _, err := h.svc.SettleBugReport(h.env.Ctx, jess, "WP", rep.Report.Code, SettleInput{
+	otherIssueID := h.addIssue(t, otherPID, robin.ID(), 1)
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", rep.Report.Code, SettleInput{
 		State:             " Confirmed ",
 		ResolutionIssueID: &otherIssueID,
 	}); !errors.Is(err, kernel.ErrNotFound) {
@@ -1056,10 +1056,10 @@ func TestAudit5277StateCasingAndSelfDeclaredModelAndSourceSessionSpoofing(t *tes
 	}
 
 	// 5277.5: haiku actor cannot spoof DecidedModel="claude-fable-5-2" to reject an opus report.
-	sessOpus := h.addSession(t, jess.ID(), "anthropic/claude-opus-5-5")
-	sessHaiku := h.addSession(t, jess.ID(), "anthropic/claude-haiku-5-5")
-	opus := agentActor(jess, "anthropic/claude-opus-5-5", sessOpus)
-	haiku := agentActor(jess, "anthropic/claude-haiku-5-5", sessHaiku)
+	sessOpus := h.addSession(t, robin.ID(), "anthropic/claude-opus-5-5")
+	sessHaiku := h.addSession(t, robin.ID(), "anthropic/claude-haiku-5-5")
+	opus := agentActor(robin, "anthropic/claude-opus-5-5", sessOpus)
+	haiku := agentActor(robin, "anthropic/claude-haiku-5-5", sessHaiku)
 
 	rOpus, err := h.svc.CreateBugReport(h.env.Ctx, opus, CreateInput{
 		ProjectKey: "WP",
@@ -1202,10 +1202,10 @@ func TestAudit5277PruningPreservesDistinctSightersStrongestModelAndCooldown(t *t
 func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t *testing.T) {
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
-	jess := h.env.User("jess", false)
-	h.setRole(pid, jess.ID(), kernel.RoleOwner)
-	sA := h.addSession(t, jess.ID(), "anthropic/claude-sonnet-5-5")
-	ag := agentActor(jess, "anthropic/claude-sonnet-5-5", sA)
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
+	sA := h.addSession(t, robin.ID(), "anthropic/claude-sonnet-5-5")
+	ag := agentActor(robin, "anthropic/claude-sonnet-5-5", sA)
 
 	// 5277.8: invalid branch / release_version / effort rejected.
 	if _, err := h.svc.CreateBugReport(h.env.Ctx, ag, CreateInput{
@@ -1224,7 +1224,7 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 	}
 
 	// 5277.18: ordinary hyphenated prose must NOT be corrupted by redaction.
-	proseRes, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{
+	proseRes, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{
 		ProjectKey: "WP",
 		Title:      "per-session cooldown ignored on multi-key lookup",
 		Symptom:    "per-session cooldown ignored after multi-key lookup by bearer of bad news",
@@ -1241,7 +1241,7 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 	}
 
 	// 5277.11: reversed path order must produce identical fingerprint and collapse.
-	p1, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{
+	p1, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{
 		ProjectKey: "WP",
 		Symptom:    "SQLITE_BUSY in pool",
 		Kind:       KindData,
@@ -1250,7 +1250,7 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	p2, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{
+	p2, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{
 		ProjectKey: "WP",
 		Symptom:    "SQLITE_BUSY in pool",
 		Kind:       KindData,
@@ -1269,7 +1269,7 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 		t.Fatal(err)
 	}
 	h.env.Events()
-	if _, err := h.svc.ReleaseBugReportSafety(h.env.Ctx, jess, "WP", pend.Report.Code, pend.Report.SafetyHash); err != nil {
+	if _, err := h.svc.ReleaseBugReportSafety(h.env.Ctx, robin, "WP", pend.Report.Code, pend.Report.SafetyHash); err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range h.env.Events() {
@@ -1277,8 +1277,8 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 			t.Fatalf("5277.16: ReleaseBugReportSafety must not emit EvBugReportReopened")
 		}
 	}
-	issueID := h.addIssue(t, pid, jess.ID(), 77)
-	if err := h.st.MarkInvestigating(h.env.Ctx, jess, pid, []int64{pend.Report.ID}, issueID); err != nil {
+	issueID := h.addIssue(t, pid, robin.ID(), 77)
+	if err := h.st.MarkInvestigating(h.env.Ctx, robin, pid, []int64{pend.Report.ID}, issueID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.st.ReleaseInvestigation(h.env.Ctx, kernel.SystemActor(), issueID); err != nil {
@@ -1294,14 +1294,14 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 	}
 
 	// 5277.17: duplicate target cannot be invalid, withdrawn, unscreened pending, or form a cycle.
-	inv, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "will be invalid", Paths: []Path{{Path: "inv.go"}}})
+	inv, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "will be invalid", Paths: []Path{{Path: "inv.go"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.SettleBugReport(h.env.Ctx, jess, "WP", inv.Report.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "proof"}); err != nil {
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", inv.Report.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "proof"}); err != nil {
 		t.Fatal(err)
 	}
-	cand, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "dup candidate", Paths: []Path{{Path: "cand.go"}}})
+	cand, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "dup candidate", Paths: []Path{{Path: "cand.go"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1309,8 +1309,8 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 		t.Fatalf("5277.17: duplicate of invalid report must fail Invalid, got %v", err)
 	}
 	// Duplicate of another agent's pending report must return ErrNotFound.
-	sOther := h.addSession(t, jess.ID(), "google/antigravity")
-	agOther := agentActor(jess, "google/antigravity", sOther)
+	sOther := h.addSession(t, robin.ID(), "google/antigravity")
+	agOther := agentActor(robin, "google/antigravity", sOther)
 	hidden, err := h.svc.CreateBugReport(h.env.Ctx, agOther, CreateInput{ProjectKey: "WP", Symptom: "hidden target", Paths: []Path{{Path: "hid.go"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -1319,18 +1319,18 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 		t.Fatalf("5277.17: duplicate of unscreened pending report must return ErrNotFound, got %v", err)
 	}
 	// Cycle prevention: A -> B, then B -> A must fail Invalid.
-	cycA, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "cycle A", Paths: []Path{{Path: "ca.go"}}})
+	cycA, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "cycle A", Paths: []Path{{Path: "ca.go"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cycB, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "cycle B", Paths: []Path{{Path: "cb.go"}}})
+	cycB, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "cycle B", Paths: []Path{{Path: "cb.go"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.SettleBugReport(h.env.Ctx, jess, "WP", cycA.Report.Code, SettleInput{State: StateDuplicate, DuplicateOfRef: cycB.Report.Code}); err != nil {
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", cycA.Report.Code, SettleInput{State: StateDuplicate, DuplicateOfRef: cycB.Report.Code}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.SettleBugReport(h.env.Ctx, jess, "WP", cycB.Report.Code, SettleInput{State: StateDuplicate, DuplicateOfRef: cycA.Report.Code}); !kernel.IsInvalid(err) {
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", cycB.Report.Code, SettleInput{State: StateDuplicate, DuplicateOfRef: cycA.Report.Code}); !kernel.IsInvalid(err) {
 		t.Fatalf("5277.17: duplicate cycle B->A->B must fail Invalid, got %v", err)
 	}
 }
@@ -1338,8 +1338,8 @@ func TestAudit5277MetadataValidationProseRedactionPathOrderDupSafetyAndEvents(t 
 func TestAudit5277ConcurrentCollapseSQLConstraintsAndPriorTerminalStates(t *testing.T) {
 	h := newHarness(t)
 	pid := h.addProject(t, "WP")
-	jess := h.env.User("jess", false)
-	h.setRole(pid, jess.ID(), kernel.RoleOwner)
+	robin := h.env.User("robin", false)
+	h.setRole(pid, robin.ID(), kernel.RoleOwner)
 
 	// 5277.21: concurrent CreateBugReport calls with same fingerprint collapse atomically into 1 row.
 	const workers = 8
@@ -1404,8 +1404,8 @@ func TestAudit5277ConcurrentCollapseSQLConstraintsAndPriorTerminalStates(t *test
 	}
 
 	// 5277.23: filing against prior confirmed, duplicate, or withdrawn creates a fresh open report cleanly.
-	issueID := h.addIssue(t, pid, jess.ID(), 88)
-	base, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "terminal base", Paths: []Path{{Path: "term_base.go"}}})
+	issueID := h.addIssue(t, pid, robin.ID(), 88)
+	base, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "terminal base", Paths: []Path{{Path: "term_base.go"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1415,26 +1415,26 @@ func TestAudit5277ConcurrentCollapseSQLConstraintsAndPriorTerminalStates(t *test
 		settle func(code string) error
 	}{
 		{"confirmed", "term_conf.go", func(code string) error {
-			_, err := h.svc.SettleBugReport(h.env.Ctx, jess, "WP", code, SettleInput{State: StateConfirmed, ResolutionIssueID: &issueID})
+			_, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", code, SettleInput{State: StateConfirmed, ResolutionIssueID: &issueID})
 			return err
 		}},
 		{"duplicate", "term_dup.go", func(code string) error {
-			_, err := h.svc.SettleBugReport(h.env.Ctx, jess, "WP", code, SettleInput{State: StateDuplicate, DuplicateOfRef: base.Report.Code})
+			_, err := h.svc.SettleBugReport(h.env.Ctx, robin, "WP", code, SettleInput{State: StateDuplicate, DuplicateOfRef: base.Report.Code})
 			return err
 		}},
 		{"withdrawn", "term_wd.go", func(code string) error {
-			_, err := h.svc.WithdrawBugReport(h.env.Ctx, jess, "WP", code, "retracted")
+			_, err := h.svc.WithdrawBugReport(h.env.Ctx, robin, "WP", code, "retracted")
 			return err
 		}},
 	} {
-		r1, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "sym " + tc.name, Paths: []Path{{Path: tc.path}}})
+		r1, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "sym " + tc.name, Paths: []Path{{Path: tc.path}}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := tc.settle(r1.Report.Code); err != nil {
 			t.Fatalf("%s settle: %v", tc.name, err)
 		}
-		r2, err := h.svc.CreateBugReport(h.env.Ctx, jess, CreateInput{ProjectKey: "WP", Symptom: "sym " + tc.name, Paths: []Path{{Path: tc.path}}})
+		r2, err := h.svc.CreateBugReport(h.env.Ctx, robin, CreateInput{ProjectKey: "WP", Symptom: "sym " + tc.name, Paths: []Path{{Path: tc.path}}})
 		if err != nil {
 			t.Fatalf("5277.23: create after %s failed: %v", tc.name, err)
 		}
