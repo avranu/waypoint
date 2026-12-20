@@ -651,9 +651,11 @@ func (s *Service) sessionMessageJobFinished(ctx context.Context, e *Event) {
 				}
 				t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m, "via": via}))
 			}
-			_, err = t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL
-				WHERE id = ? AND (finished_at IS NULL OR finished_at < ?)`, x.ID, posted)
-			return err
+			if _, err = t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL
+				WHERE id = ? AND (finished_at IS NULL OR finished_at < ?)`, x.ID, posted); err != nil {
+				return err
+			}
+			return forgetPromptBeforePost(ctx, t, x.ID, posted)
 		})
 		if err != nil {
 			s.log.WarnContext(ctx, "record a posted batch", "batch", id, "err", err)

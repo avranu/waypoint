@@ -129,7 +129,7 @@ func (s *Service) settleStop(ctx context.Context, t *tx, x *AgentSession, ev *Ho
 	}
 	switch {
 	case delivered:
-		return set(`state = 'working', wait_reason = '', pending = '', finished_at = NULL`)
+		return set(`state = 'working', wait_reason = '', pending = '', finished_at = NULL, active_human_prompt_id = NULL, delegation_human_prompt_id = NULL`)
 	case ev.Pending == nil:
 		return set(`pending = '?', finished_at = NULL`)
 	}
@@ -905,7 +905,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 		}
 	}
 	if via != "prompt" {
-		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL, active_human_prompt_id = NULL WHERE id = ?`, x.ID)
+		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL, active_human_prompt_id = NULL, delegation_human_prompt_id = NULL WHERE id = ?`, x.ID)
 		return out, err
 	}
 	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL WHERE id = ?`, x.ID)
