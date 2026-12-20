@@ -98,6 +98,11 @@ func TestSupersedePullRequestDisarmsStopsBabysitCancelsWorkAndBlocksMerge(t *tes
 	if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &rep2, false); err != nil {
 		t.Fatal(err)
 	}
+	// recordPR sweeps stale bot runs in the background (skipStaleRuns). Let
+	// those sweeps finish while #7 is still live: one that ran after #7 was
+	// marked superseded would end the queued run as "skipped" before the
+	// supersede cancelled and counted it.
+	be.s.Wait()
 
 	// An agent supersedes #7 by #8 and #9 with KeepOpen=true.
 	res, err := be.s.SupersedePullRequest(be.ctx, be.agent, oldPR.ID, SupersedePRInput{
