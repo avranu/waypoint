@@ -53,6 +53,9 @@ const RequestDecisionConvert = "convert"
 // decidedStates are the states an agent is told about.
 var decidedStates = []string{RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestConverted, RequestApplied, RequestFailed, RequestConflict}
 
+// allRequestStates is the full set of persisted request states accepted by ListRequests.
+var allRequestStates = []string{RequestOpen, RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestConverted, RequestWithdrawn, RequestApplying, RequestApplied, RequestFailed, RequestConflict, RequestExpired}
+
 const (
 	maxRequestBody = 40_000
 	// maxRequestTitle: a longer title is split into a summary and the details.
@@ -847,7 +850,7 @@ func (s *Service) ListRequests(ctx context.Context, actor *Actor, q RequestQuery
 		}
 	case "all":
 	default:
-		if !slices.Contains([]string{RequestOpen, RequestAnswered, RequestApproved, RequestDenied, RequestDone, RequestDismissed, RequestConverted, RequestWithdrawn, RequestApplying, RequestApplied, RequestFailed, RequestConflict, RequestExpired}, q.State) {
+		if !slices.Contains(allRequestStates, q.State) {
 			return nil, invalid("state must be open, answered, decided, snoozed, converted, all, or one request state")
 		}
 		where, args = append(where, "r.state = ?"), append(args, q.State)
@@ -2239,11 +2242,8 @@ func (s *Service) markRequestConvertedTx(ctx context.Context, t *tx, actor *Acto
 	if err := actor.Need(PermRequestsAnswer); err != nil {
 		return nil, err
 	}
-	if err := actor.RequirePersonDirect("converting a request"); err != nil {
+	if err := requireUnscopedDirectPerson(actor, "converting a request"); err != nil {
 		return nil, err
-	}
-	if actor.Scope != nil || actor.RunnerJob != 0 {
-		return nil, kernel.Forbidden("converting a request is for people, not scoped jobs")
 	}
 	if err := actor.CanWrite(); err != nil {
 		return nil, err
@@ -2295,7 +2295,7 @@ func (s *Service) markRequestConvertedTx(ctx context.Context, t *tx, actor *Acto
 	r.Error = ""
 	r.UpdatedAt = decidedAt
 	e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestConverted, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
-	e.Data["decision"] = RequestConverted
+	e.Data["decision"] = decisionWord(RequestDecisionConvert, RequestConverted)
 	e.Data["converted_to_ref"] = convertedToRef
 	t.emit(e)
 	detail := convertedToRef
@@ -2489,11 +2489,27 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 	return endedAt.Valid || sessionState(state, lastSeen, now) == SessionEnded, nil
 }
 
+// requireUnscopedDirectPerson enforces that actor is a signed-in person acting
+// directly, not an agent, permission token, agent shell, session, automation,
+// or scoped runner job (WP-ADR96).
+func requireUnscopedDirectPerson(actor *Actor, what string) error {
+	if actor == nil || actor.User == nil {
+		return ErrUnauthorized
+	}
+	if err := actor.RequirePersonDirect(what); err != nil {
+		return err
+	}
+	if actor.Scope != nil || actor.RunnerJob != 0 {
+		return kernel.Forbidden("%s is for people, not scoped jobs", what)
+	}
+	return nil
+}
+
 // canWithdrawOwnerOrAdmin reports whether actor is a direct person who is a
 // global admin or an owner of r's project (WP-1983, WP-ADR172). Agents, agent
 // shells, sessions, scoped jobs, and automations are always rejected.
 func (s *Service) canWithdrawOwnerOrAdmin(ctx context.Context, t *tx, actor *Actor, r *Request) (bool, error) {
-	if actor == nil || actor.User == nil || !actor.ActsAsPerson() || actor.Scope != nil || actor.RunnerJob != 0 {
+	if requireUnscopedDirectPerson(actor, "withdrawing another user's request") != nil {
 		return false, nil
 	}
 	if actor.IsAdmin() {

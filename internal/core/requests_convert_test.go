@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -294,6 +295,16 @@ func TestRequestConvertedStateAndDelivery(t *testing.T) {
 		}
 	}
 
+	// Isolate actor.Need(PermRequestsAnswer): a token missing PermRequestsAnswer
+	// fails specifically with *PermissionError on PermRequestsAnswer before
+	// RequirePersonDirect runs.
+	missingPerm := *r.ana
+	missingPerm.Permissions = PermissionSet{PermRequestsRead: true}
+	var permErr *PermissionError
+	if _, err := convert(&missingPerm, q.ID, r.p.Key+":B-1", ""); !errors.As(err, &permErr) || permErr.Permission != PermRequestsAnswer {
+		t.Fatalf("missing PermRequestsAnswer: got %v, want *PermissionError(%s)", err, PermRequestsAnswer)
+	}
+
 	// DecideRequest must not allow converting directly without creating a bug report.
 	for _, dec := range []string{"convert", "converted"} {
 		if _, err := r.s.DecideRequest(r.ctx, r.agent, q.Ref, RequestDecision{Decision: dec}); !errors.Is(err, ErrForbidden) {
@@ -304,11 +315,15 @@ func TestRequestConvertedStateAndDelivery(t *testing.T) {
 		}
 	}
 
-	// Invalid bug report refs are rejected.
-	for _, badRef := range []string{"", "   ", "WP:B-1\nforged"} {
+	// Invalid bug report refs (empty, whitespace, newline, control char, >100 chars)
+	// and overly long notes (>2000 chars) are rejected.
+	for _, badRef := range []string{"", "   ", "WP:B-1\nforged", "WP:B-1\x00nul", "WP:B-1\x1fctl", strings.Repeat("A", 101)} {
 		if _, err := convert(r.ana, q.ID, badRef, ""); !IsInvalid(err) {
 			t.Fatalf("bad ref %q: got %v, want invalid", badRef, err)
 		}
+	}
+	if _, err := convert(r.ana, q.ID, r.p.Key+":B-1", strings.Repeat("x", 2001)); !IsInvalid(err) {
+		t.Fatalf("2001-char note: got %v, want invalid", err)
 	}
 
 	// Convert the non-waking followup variants FIRST and verify Stop does NOT wake
@@ -464,6 +479,77 @@ checkedConvertEv:
 	}
 	if decisionWord(RequestDecisionConvert, RequestConverted) != RequestConverted || decisionWord(RequestConverted, RequestConverted) != RequestConverted {
 		t.Fatalf("decisionWord for convert/converted = %q / %q", decisionWord(RequestDecisionConvert, RequestConverted), decisionWord(RequestConverted, RequestConverted))
+	}
+
+	// Converting a non-blocking permission request does not wake on Stop
+	// (matching wakes()'s non-blocking permission policy) and is delivered on
+	// UserPromptSubmit; FollowupOn:["convert"] (decision verb) does wake on Stop.
+	permNonBlocking := r.ask(RequestInput{
+		Kind:      RequestPermission,
+		Title:     "Non-blocking permission request",
+		Tool:      "Bash",
+		ToolInput: json.RawMessage(`{"command":"ls"}`),
+	})
+	if _, err := convert(r.ana, permNonBlocking.ID, r.p.Key+":B-18", ""); err != nil {
+		t.Fatal(err)
+	}
+	if resPerm := r.stop(); len(resPerm.Deliver) != 0 {
+		t.Fatalf("Stop woke for non-blocking permission convert: %d (%q)", len(resPerm.Deliver), resPerm.Text)
+	}
+	promptPerm, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{
+		hook("box", "cli-1", "UserPromptSubmit", nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(promptPerm.Deliver) != 1 || !strings.Contains(promptPerm.Text, r.p.Key+":B-18") {
+		t.Fatalf("UserPromptSubmit for non-blocking perm = %d (%q), want B-18", len(promptPerm.Deliver), promptPerm.Text)
+	}
+
+	qOnConvertVerb := r.ask(RequestInput{
+		Kind:       RequestQuestion,
+		Title:      "Wake on convert verb",
+		Questions:  choiceQ(),
+		Followup:   "on",
+		FollowupOn: []string{RequestDecisionConvert},
+	})
+	if _, err := convert(r.ana, qOnConvertVerb.ID, r.p.Key+":B-17", ""); err != nil {
+		t.Fatal(err)
+	}
+	resVerb := r.stop()
+	if len(resVerb.Deliver) != 1 || !strings.Contains(resVerb.Text, r.p.Key+":B-17") {
+		t.Fatalf("Stop for on:[convert] = %d (%q), want B-17", len(resVerb.Deliver), resVerb.Text)
+	}
+
+	// Non-open states (answered, dismissed, withdrawn, expired) are all rejected.
+	qAns := r.ask(RequestInput{Kind: RequestQuestion, Title: "Already answered", Questions: choiceQ()})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, qAns.Ref, RequestDecision{Decision: "answer", Text: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	qDis := r.ask(RequestInput{Kind: RequestQuestion, Title: "Already dismissed", Questions: choiceQ()})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, qDis.Ref, RequestDecision{Decision: "dismiss"}); err != nil {
+		t.Fatal(err)
+	}
+	qWith := r.ask(RequestInput{Kind: RequestQuestion, Title: "Already withdrawn", Questions: choiceQ()})
+	if _, err := r.s.WithdrawRequest(r.ctx, r.agent, qWith.Ref, ""); err != nil {
+		t.Fatal(err)
+	}
+	qExp := r.ask(RequestInput{Kind: RequestQuestion, Title: "Already expired", Questions: choiceQ()})
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET state = ? WHERE id = ?`, RequestExpired, qExp.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		id   int64
+	}{
+		{"answered", qAns.ID},
+		{"dismissed", qDis.ID},
+		{"withdrawn", qWith.ID},
+		{"expired", qExp.ID},
+	} {
+		if _, err := convert(r.ana, tc.id, r.p.Key+":B-90", ""); !IsInvalid(err) {
+			t.Fatalf("convert %s request: got %v, want invalid", tc.name, err)
+		}
 	}
 }
 
