@@ -60,9 +60,6 @@ func (s *Service) AgentRelease(ctx context.Context, actor *Actor, ref string, in
 				return err
 			}
 		}
-		if _, err := s.persistHandoffStateTx(ctx, t, actor, i, id, actor.Session, HandoffTriggerRelease, nil, SessionHandoffMaxChars); err != nil {
-			return err
-		}
 		if until != nil || in.conditional() {
 			when, err := s.holdWhenFor(ctx, t, actor, i, in.HoldInput)
 			if err != nil {
@@ -105,6 +102,7 @@ func (s *Service) AgentRelease(ctx context.Context, actor *Actor, ref string, in
 		return nil, err
 	}
 	if issueID > 0 {
+		s.captureLifecycleHandoff(ctx, actor, issueID, id, actor.Session, HandoffTriggerRelease)
 		s.recordReleasedOutcome(ctx, issueID)
 		if s.stages != nil && actor != nil && actor.Session > 0 {
 			if err := s.stages.UnbindSession(ctx, SystemActor(), issueID, actor.Session); err != nil {

@@ -1511,13 +1511,17 @@ func (s *Service) AgentPause(ctx context.Context, actor *Actor, ref, agent strin
 		return "", err
 	}
 	var key string
+	var issueID int64
+	var paused bool
 	var timerPaused *Event
 	err = s.write(ctx, actor, func(t *tx) error {
+		timerPaused = nil
+		paused = false
 		i, _, err := s.getIssueFor(ctx, t, actor, ref, RoleEditor, false)
 		if err != nil {
 			return err
 		}
-		key = i.Key
+		key, issueID = i.Key, i.ID
 		now := s.nowMS()
 		if i.ClaimedBy != id || i.ClaimedUntil == nil || i.ClaimedUntil.UnixMilli() <= now {
 			return invalid("%s isn't claimed by %s", i.Key, id)
@@ -1544,15 +1548,14 @@ func (s *Service) AgentPause(ctx context.Context, actor *Actor, ref, agent strin
 			t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "claim", New: id})
 			t.emit(&Event{Kind: EvTimer, UserID: actor.ID()})
 		}
-		if pausedN > 0 || timerPaused != nil {
-			if _, err := s.persistHandoffStateTx(ctx, t, actor, i, id, actor.Session, HandoffTriggerPause, nil, SessionHandoffMaxChars); err != nil {
-				return err
-			}
-		}
+		paused = pausedN > 0 || timerPaused != nil
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	if paused {
+		s.captureLifecycleHandoff(ctx, actor, issueID, id, actor.Session, HandoffTriggerPause)
 	}
 	if timerPaused != nil {
 		s.automate(ctx, actor, timerPaused)
@@ -1618,7 +1621,7 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 			return "", err
 		}
 	}
-	var handoff *SessionHandoffState
+	var transitioned bool
 	err = s.write(ctx, actor, func(t *tx) error {
 		opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,?
 			WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
@@ -1651,25 +1654,17 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 		if _, err := t.ExecContext(ctx, `UPDATE time_entries SET paused = 0 WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1`, actor.ID(), id, i.ID); err != nil {
 			return err
 		}
-		transitioned := !held || openedN > 0 || resumedTimer
-		if transitioned || !onlyOwn {
-			cur, err := s.issueByID(ctx, t, i.ID, false)
-			if err != nil {
-				return err
-			}
-			handoff, err = s.persistHandoffStateTx(ctx, t, actor, cur, id, actor.Session, HandoffTriggerResume, nil, SessionHandoffMaxChars)
-			if err != nil {
-				return err
-			}
-		}
+		transitioned = !held || openedN > 0 || resumedTimer
 		t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "claim", New: id})
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	if handoff != nil && handoff.CompactText != "" {
-		return i.Key + " resumed.\n\n" + handoff.CompactText, nil
+	if transitioned || !onlyOwn {
+		if handoff := s.captureLifecycleHandoff(ctx, actor, i.ID, id, actor.Session, HandoffTriggerResume); handoff != nil && handoff.CompactText != "" {
+			return i.Key + " resumed.\n\n" + handoff.CompactText, nil
+		}
 	}
 	return i.Key + " resumed.", nil
 }

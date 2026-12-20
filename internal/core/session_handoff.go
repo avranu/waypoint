@@ -417,18 +417,30 @@ func (s *Service) SaveSessionHandoff(ctx context.Context, actor *Actor, in Sessi
 	}
 	agent := agentLabel(actor, "")
 	co := sanitizeHandoffCheckout(in.Checkout)
-	var st *SessionHandoffState
-	err := s.write(ctx, actor, func(t *tx) error {
-		issue, err := s.resolveHandoffIssue(ctx, t, actor, in.IssueKey, RoleEditor)
-		if err != nil {
+	issue, err := s.resolveHandoffIssue(ctx, s.db.R, actor, in.IssueKey, RoleEditor)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.buildHandoffState(ctx, s.db.R, actor, issue, agent, actor.Session, trigger, co, in.MaxChars)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return nil, fmt.Errorf("marshal session handoff state: %w", err)
+	}
+	var savedID int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		if _, _, err := s.getIssueFor(ctx, t, actor, itoa64(issue.ID), RoleEditor, false); err != nil {
 			return err
 		}
-		st, err = s.persistHandoffStateTx(ctx, t, actor, issue, agent, actor.Session, trigger, co, in.MaxChars)
+		savedID, err = s.insertHandoffStateTx(ctx, t, issue.ProjectID, issue.ID, st, raw)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	st.ID = savedID
 	return st, nil
 }
 
@@ -576,17 +588,10 @@ func (s *Service) resolveHandoffIssue(ctx context.Context, q queryer, actor *Act
 	return nil, invalid("no active task found for this session; pass a task key (e.g. `wp session state WP-123`)")
 }
 
-// persistHandoffStateTx builds and stores a deterministic handoff snapshot inside
-// an existing write transaction, keeping at most handoffKeepPerIssue rows per issue.
-func (s *Service) persistHandoffStateTx(ctx context.Context, t *tx, actor *Actor, issue *Issue, agent string, sessionID int64, trigger string, checkout *HandoffCheckout, maxChars int) (*SessionHandoffState, error) {
-	st, err := s.buildHandoffState(ctx, t, actor, issue, agent, sessionID, trigger, checkout, maxChars)
-	if err != nil {
-		return nil, err
-	}
-	raw, err := json.Marshal(st)
-	if err != nil {
-		return nil, fmt.Errorf("marshal session handoff state: %w", err)
-	}
+// insertHandoffStateTx writes an already-built snapshot and prunes older rows
+// beyond handoffKeepPerIssue. Kept to two short statements so the SQLite write
+// lock is never held across buildHandoffState's multi-table read queries.
+func (s *Service) insertHandoffStateTx(ctx context.Context, t *tx, projectID, issueID int64, st *SessionHandoffState, raw []byte) (int64, error) {
 	now := s.nowMS()
 	var sid any
 	if st.SessionID > 0 {
@@ -595,21 +600,57 @@ func (s *Service) persistHandoffStateTx(ctx context.Context, t *tx, actor *Actor
 	res, err := t.ExecContext(ctx, `INSERT INTO session_handoff_states
 		(project_id, issue_id, session_id, agent, trigger, branch, worktree, head_sha, tree_hash, state_json, compact_text, created_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		issue.ProjectID, issue.ID, sid, st.Agent, st.Trigger, st.Branch, st.Worktree, st.HeadSHA, st.TreeHash, string(raw), st.CompactText, now)
+		projectID, issueID, sid, st.Agent, st.Trigger, st.Branch, st.Worktree, st.HeadSHA, st.TreeHash, string(raw), st.CompactText, now)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	if id, err := res.LastInsertId(); err == nil {
-		st.ID = id
-	}
+	id, _ := res.LastInsertId()
 	// Prune older snapshots for this issue beyond handoffKeepPerIssue.
 	if _, err := t.ExecContext(ctx, `DELETE FROM session_handoff_states
 		WHERE issue_id = ? AND id NOT IN (
 			SELECT id FROM session_handoff_states WHERE issue_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
-		)`, issue.ID, issue.ID, handoffKeepPerIssue); err != nil {
-		return nil, err
+		)`, issueID, issueID, handoffKeepPerIssue); err != nil {
+		return 0, err
 	}
-	return st, nil
+	return id, nil
+}
+
+// captureLifecycleHandoff builds and persists a deterministic handoff snapshot
+// outside the caller's lifecycle write transaction (AgentPause, AgentRelease,
+// agentResume, and expireRuns). Handoff snapshots are advisory cross-session
+// context, so any read or persistence error is logged and never rolls back or
+// aborts the lifecycle transition. If building succeeds but persistence fails,
+// the built snapshot is still returned so AgentResume can inject its summary.
+func (s *Service) captureLifecycleHandoff(ctx context.Context, actor *Actor, issueID int64, agent string, sessionID int64, trigger string) *SessionHandoffState {
+	issue, err := s.issueByID(ctx, s.db.R, issueID, false)
+	if err != nil {
+		s.log.WarnContext(ctx, "handoff: load issue for snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
+		return nil
+	}
+	st, err := s.buildHandoffState(ctx, s.db.R, actor, issue, agent, sessionID, trigger, nil, SessionHandoffMaxChars)
+	if err != nil {
+		s.log.WarnContext(ctx, "handoff: build snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
+		return nil
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		s.log.WarnContext(ctx, "handoff: marshal snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
+		return st
+	}
+	writeActor := actor
+	if writeActor == nil {
+		writeActor = SystemActor()
+	}
+	var savedID int64
+	if err := s.write(ctx, writeActor, func(t *tx) error {
+		savedID, err = s.insertHandoffStateTx(ctx, t, issue.ProjectID, issue.ID, st, raw)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "handoff: persist snapshot", "issue_id", issueID, "trigger", trigger, "err", err)
+		return st
+	}
+	st.ID = savedID
+	return st
 }
 
 // loadLatestHandoffState loads the most recent persisted snapshot for issueID.
@@ -1205,16 +1246,6 @@ func (s *Service) captureLapsedHandoffs(ctx context.Context, now int64) {
 	}
 	sys := SystemActor()
 	for _, it := range items {
-		err := s.write(ctx, sys, func(t *tx) error {
-			issue, err := s.issueByID(ctx, t, it.issueID, false)
-			if err != nil {
-				return err
-			}
-			_, err = s.persistHandoffStateTx(ctx, t, sys, issue, it.agent, it.sessionID, HandoffTriggerLapsed, nil, SessionHandoffMaxChars)
-			return err
-		})
-		if err != nil {
-			s.log.WarnContext(ctx, "handoff: persist lapsed snapshot", "issue_id", it.issueID, "err", err)
-		}
+		s.captureLifecycleHandoff(ctx, sys, it.issueID, it.agent, it.sessionID, HandoffTriggerLapsed)
 	}
 }

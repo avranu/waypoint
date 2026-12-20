@@ -685,3 +685,144 @@ func TestSessionHandoffRefusesToGuessAmongHeldTasks(t *testing.T) {
 		t.Fatalf("named task: got %+v, %v", st, err)
 	}
 }
+
+// Handoff snapshots are advisory context built outside the core lifecycle write
+// transactions: a failure while building or persisting a snapshot must never
+// roll back AgentResume (leaving a lapsed claim re-taken with no open run or
+// timer), AgentPause, or AgentRelease (audit #5310.1).
+func TestLifecycleMutationsSurviveHandoffFailure(t *testing.T) {
+	t.Run("build failure does not abort lapsed resume, pause, or release", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+		e.s.SetClock(func() time.Time { return now })
+
+		p := e.project(e.admin, "App", "")
+		tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag, err := e.s.TokenActor(e.ctx, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Survive handoff read failure", Agent: "claude"})
+		sess := sessionAgent(t, e, ag, "cli-fail-read", "/work/fail-read", func(h *HookEvent) {
+			h.Branch = "feat/fail-read"
+			h.Repo = "acme/app"
+		})
+		if _, err := e.s.AgentTake(e.ctx, sess, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		// Start an agent timer and pause it so we also verify timer resume survives.
+		if _, err := e.s.db.W.ExecContext(e.ctx,
+			`INSERT INTO time_entries(user_id, agent, issue_id, project_id, note, started_at, ended_at, paused, created_at)
+			 VALUES (?, ?, ?, ?, 'work', ?, ?, 1, ?)`,
+			sess.ID(), "anthropic/claude-opus-5-5", task.ID, p.ID, now.UnixMilli()-1000, now.UnixMilli(), now.UnixMilli()-1000); err != nil {
+			t.Fatal(err)
+		}
+		// Expire the claim so AgentResume hits the lapsed-claim path (claimIssue + resume tx).
+		now = now.Add(ClaimLease + 5*time.Minute)
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Break buildHandoffState by dropping session_handoff_states.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `DROP TABLE session_handoff_states`); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. AgentResume on a lapsed claim must still succeed, keep the claim,
+		// open an agent_runs row, and restart the paused timer.
+		msg, err := e.s.AgentResume(e.ctx, sess, task.Key, "")
+		if err != nil {
+			t.Fatalf("AgentResume failed when handoff build failed: %v", err)
+		}
+		if msg != task.Key+" resumed." {
+			t.Errorf("AgentResume fallback message = %q, want %q", msg, task.Key+" resumed.")
+		}
+		var openRuns, openTimers int
+		var claimedBy string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT claimed_by FROM issues WHERE id = ?`, task.ID).Scan(&claimedBy); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL`, task.ID).Scan(&openRuns); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM time_entries WHERE issue_id = ? AND ended_at IS NULL`, task.ID).Scan(&openTimers); err != nil {
+			t.Fatal(err)
+		}
+		if claimedBy == "" || openRuns != 1 || openTimers != 1 {
+			t.Fatalf("after lapsed AgentResume: claimed_by=%q openRuns=%d openTimers=%d, want non-empty/1/1", claimedBy, openRuns, openTimers)
+		}
+
+		// 2. AgentPause must still succeed and pause both run and timer.
+		if _, err := e.s.AgentPause(e.ctx, sess, task.Key, ""); err != nil {
+			t.Fatalf("AgentPause failed when handoff build failed: %v", err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL`, task.ID).Scan(&openRuns); err != nil {
+			t.Fatal(err)
+		}
+		if openRuns != 0 {
+			t.Fatalf("after AgentPause: openRuns=%d, want 0", openRuns)
+		}
+
+		// 3. AgentResume on a paused claim must still reopen the run.
+		if _, err := e.s.AgentResume(e.ctx, sess, task.Key, ""); err != nil {
+			t.Fatalf("AgentResume on paused claim failed when handoff build failed: %v", err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL`, task.ID).Scan(&openRuns); err != nil {
+			t.Fatal(err)
+		}
+		if openRuns != 1 {
+			t.Fatalf("after paused AgentResume: openRuns=%d, want 1", openRuns)
+		}
+
+		// 4. AgentRelease must still succeed and clear the claim.
+		if _, err := e.s.AgentRelease(e.ctx, sess, task.Key, ReleaseInput{Comment: "releasing"}); err != nil {
+			t.Fatalf("AgentRelease failed when handoff build failed: %v", err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT claimed_by FROM issues WHERE id = ?`, task.ID).Scan(&claimedBy); err != nil {
+			t.Fatal(err)
+		}
+		if claimedBy != "" {
+			t.Fatalf("after AgentRelease: claimed_by=%q, want empty", claimedBy)
+		}
+	})
+
+	t.Run("insert failure still returns built handoff on AgentResume", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.project(e.admin, "App", "")
+		tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag, err := e.s.TokenActor(e.ctx, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Survive handoff write failure", Agent: "claude"})
+		sess := sessionAgent(t, e, ag, "cli-fail-write", "/work/fail-write", func(h *HookEvent) {
+			h.Branch = "feat/fail-write"
+			h.Repo = "acme/app"
+		})
+		if _, err := e.s.AgentTake(e.ctx, sess, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.AgentPause(e.ctx, sess, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		// Inject a write-only failure on session_handoff_states so build succeeds but INSERT fails.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TRIGGER fail_handoff_insert BEFORE INSERT ON session_handoff_states
+			BEGIN SELECT RAISE(ABORT, 'injected handoff insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+
+		msg, err := e.s.AgentResume(e.ctx, sess, task.Key, "")
+		if err != nil {
+			t.Fatalf("AgentResume failed when handoff insert failed: %v", err)
+		}
+		if !strings.Contains(msg, "Session handoff ("+task.Key+", resume):") || !strings.Contains(msg, "branch=feat/fail-write") {
+			t.Fatalf("AgentResume should still return built compact handoff when insert fails, got:\n%s", msg)
+		}
+	})
+}
