@@ -39,6 +39,10 @@ func TestMain(m *testing.M) {
 		os.Exit(hostGuard.report(run(os.Args[1:], os.Stdout, os.Stderr)))
 	}
 	testHome := isolateTestHostEnv()
+	// Also clear explicitly in TestMain for wplint's static check on prodEnv.
+	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
+		_ = os.Unsetenv(k)
+	}
 	runningTests = true
 	users.SetPasswordCostForTesting(1, 8)
 	processAge = func() time.Duration { return 0 }
