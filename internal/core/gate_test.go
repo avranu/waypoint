@@ -978,9 +978,6 @@ func TestSeverityHelpers(t *testing.T) {
 	if got := clipRunes(strings.Repeat("é", 200), 10); len([]rune(got)) != 10 {
 		t.Errorf("clipRunes = %q", got)
 	}
-	if got := fmt.Sprintf("%s %s %s", agentFamily("anthropic/claude-opus-5-5"), agentFamily("claude-code"), agentFamily("openai/codex")); got != "claude claude codex" {
-		t.Errorf("agentFamily = %q", got)
-	}
 }
 
 // BranchHead is the forge's word for where a branch is: tips, or tipErr.

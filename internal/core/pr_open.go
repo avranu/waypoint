@@ -797,6 +797,11 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			if err != nil {
 				return err
 			}
+			if !adopted && actor != nil && actor.Session != 0 {
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET session_id = coalesce(session_id, ?) WHERE id = ?`, actor.Session, pr.ID); err != nil {
+					return err
+				}
+			}
 			action := "pr.open"
 			if adopted {
 				// One its description already named is left as it was.

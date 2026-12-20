@@ -1086,7 +1086,7 @@ steers or clears one in effect.
                                      the forge; with head, only if that is still its head). With when_ready it
                                      is armed instead and merged the moment it is ready. → {merged, armed,
                                      reasons[], sha}. Editors (agents too) may arm with when_ready; agents
-                                     merge immediately only pull requests they wrote. Audited
+                                     merge immediately only pull requests they wrote or own. Audited
     DELETE /pulls/{id}/merge         take merge-when-ready off (editors, agents too)
     POST|DELETE /pulls/{id}/after/{number}?repo=owner/name
                                      merge only after pull request {number} (its own repo by default, same
@@ -1151,6 +1151,10 @@ steers or clears one in effect.
     GET /worklog/quota-skips?project=KEY&days=30&rows=1
                                      low-quota adversarial review skips, disabled-repo fallbacks, and mid-turn
                                      quota exhaustion impact metrics (WP-1081)
+    GET /worklog/coverage?project=KEY&days=30&rows=1
+                                     merged-PR final-head review coverage by stakes tier, grouped skipped/
+                                     interrupted/failed review round reasons, and per-repo review_gate config
+                                     (WP-2519)
     PATCH /projects/{key}/repos/{id} {auto_merge: bool, required_checks: [..], review_wait_minutes: 0..1440,
                                      quiet_minutes: 0..1440, external_reviewers: [login|context],
                                      line_candidates: bool (the merge line tests on a candidate branch)} (owners;
