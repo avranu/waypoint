@@ -1329,38 +1329,53 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		}
 		if m.CLI != GatewayCLI {
 			now := s.now()
-			var claudeHold *claudeQuotaHold
-			if strings.EqualFold(m.CLI, "claude") {
+			name := auditModelName(m)
+			// Never re-run a local CLI model that already exhausted its
+			// unreadable retries on this audit in an earlier pass (e.g. when a
+			// busy gateway/audit triggers retry rounds; WP-2617).
+			if totalUnreadableTries(a, name) > auditUnreadableRetries {
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: name + " already returned unreadable output in an earlier pass; skipping", At: s.nowMS()})
+				a.Slot++
+				continue
+			}
+			var poolHold *claudeQuotaHold
+			pool := quotaPoolForCLI(m.CLI, m.Model)
+			if pool != "" && (strings.EqualFold(m.CLI, claudeCLI) || strings.EqualFold(m.CLI, assessorCLI)) {
 				// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
-				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+				if hold, qerr := s.poolQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID, pool); qerr != nil {
 					if readFault(qerr) {
-						s.log.WarnContext(ctx, "read Claude quota while advancing audit", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+						s.log.WarnContext(ctx, "read quota pool while advancing audit", "audit", a.ID, "owner", a.ownerID, "pool", pool, "err", qerr)
 					}
 				} else {
-					claudeHold = hold
+					poolHold = hold
 				}
 			}
-			// Keep a claimable 99% week-end ramp Claude slot (claudeHold == nil
+			// Keep a claimable 99% week-end ramp Claude slot (poolHold == nil
 			// and <100% physical usage, no active runtime auditSpent) so the
 			// remaining 1% can be used before reset (Goal #215, 5091.1/5091.2).
 			spent := s.auditModelSpent(ctx, a.ownerID, m, now)
-			if spent && m.CLI == claudeCLI && claudeHold == nil && !s.auditSpentClaudeActive(ctx, a.ownerID, now) && !s.quotaFullyExhausted(ctx, a.ownerID, QuotaPoolClaude, now) {
+			if spent && m.CLI == claudeCLI && poolHold == nil && !s.auditSpentClaudeActive(ctx, a.ownerID, now) && !s.quotaFullyExhausted(ctx, a.ownerID, QuotaPoolClaude, now) {
 				spent = false
 			}
 			if spent {
 				if a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
-					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
+					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: name + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
 				}
 				if m.CLI == claudeCLI || m.CLI == assessorCLI {
-					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "spent", Error: auditModelName(m) + " skipped: usage limit is active", Outage: true, At: s.nowMS()})
+					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "spent", Error: name + " skipped: usage limit is active", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
 				}
 			}
-			if claudeHold != nil && a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
-				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "Claude quota held (" + excerpt(claudeHold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
+			poolLabel := pool
+			if pool == QuotaPoolClaude {
+				poolLabel = "Claude"
+			}
+			isAppendedFallback := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == name })
+			if poolHold != nil && (isAppendedFallback || (a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now))) {
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: poolLabel + " quota held (" + excerpt(poolHold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
 				a.Slot++
 				continue
 			}
@@ -2152,14 +2167,14 @@ func (s *Service) localAuditCandidateReady(ctx context.Context, a *CodeAudit, re
 	if s.auditModelSpent(ctx, a.ownerID, cand, now) {
 		return false
 	}
-	if cand.CLI == claudeCLI {
+	if pool := quotaPoolForCLI(cand.CLI, cand.Model); pool != "" && (cand.CLI == claudeCLI || cand.CLI == assessorCLI) {
 		// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
-		if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+		if hold, qerr := s.poolQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID, pool); qerr != nil {
 			if readFault(qerr) {
-				s.log.WarnContext(ctx, "read Claude quota for local audit fallback", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+				s.log.WarnContext(ctx, "read quota pool for local audit fallback", "audit", a.ID, "owner", a.ownerID, "pool", pool, "err", qerr)
 			}
 		} else if hold != nil {
-			s.log.InfoContext(ctx, "skipping local Claude audit fallback: Claude quota held", "audit", a.ID, "owner", a.ownerID, "kind", hold.Kind)
+			s.log.InfoContext(ctx, "skipping local audit fallback: quota held", "audit", a.ID, "owner", a.ownerID, "pool", pool, "kind", hold.Kind)
 			return false
 		}
 	}
@@ -2284,11 +2299,29 @@ func askedModels(a *CodeAudit) []string {
 	return out
 }
 
-// unreadableTries counts the audit's answers out of form at its current
-// model in this pass of the chain.
-func unreadableTries(a *CodeAudit) int {
+// totalUnreadableTries counts the audit's answers out of form for model name
+// across every pass of the chain (WP-2617).
+func totalUnreadableTries(a *CodeAudit, name string) int {
 	n := 0
-	name := auditModelName(a.chain[a.Slot])
+	for _, x := range a.Attempts {
+		if !refusedEscalation(x) && x.Outcome == "unreadable" && x.Model == name {
+			n++
+		}
+	}
+	return n
+}
+
+// unreadableTries counts the audit's answers out of form at its current model:
+// across all passes for local CLIs (so busy-gateway retries cannot multiply a
+// broken local CLI into 2×4 attempts; WP-2617), and in the current pass for
+// gateway/audit where OpenLLMs rotates upstream models between passes.
+func unreadableTries(a *CodeAudit) int {
+	m := a.chain[a.Slot]
+	name := auditModelName(m)
+	if m.CLI != GatewayCLI {
+		return totalUnreadableTries(a, name)
+	}
+	n := 0
 	for _, x := range a.Attempts {
 		if x.Round == a.Retries && x.Outcome == "unreadable" && x.Model == name {
 			n++
@@ -4693,8 +4726,18 @@ func (s *Service) hasRunnableOtherSlot(ctx context.Context, a *CodeAudit, repo *
 			if _, why := s.gatewaySkip(ctx, a, x); why != "" {
 				continue
 			}
-		} else if s.auditModelSpent(ctx, a.ownerID, x, now) {
-			continue
+		} else {
+			if totalUnreadableTries(a, auditModelName(x)) > auditUnreadableRetries {
+				continue
+			}
+			if s.auditModelSpent(ctx, a.ownerID, x, now) {
+				continue
+			}
+			if pool := quotaPoolForCLI(x.CLI, x.Model); pool != "" && (x.CLI == claudeCLI || x.CLI == assessorCLI) {
+				if hold, qerr := s.poolQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID, pool); qerr == nil && hold != nil {
+					continue
+				}
+			}
 		}
 		raw, _ := json.Marshal(auditJobForSlot(a, repo, x))
 		if s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {

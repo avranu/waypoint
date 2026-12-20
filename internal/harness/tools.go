@@ -171,6 +171,8 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 		return ToolAgent, marshalCanonical(out, rawArgs)
 	case "ask_question":
 		return ToolAskUserQuestion, normalizeAntigravityQuestions(rawArgs)
+	case "finish", "structuredoutput", "structured_output":
+		return ToolStructuredOutput, rawArgs
 	default:
 		return rawTool, rawArgs
 	}

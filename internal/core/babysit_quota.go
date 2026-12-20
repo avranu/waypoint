@@ -117,8 +117,19 @@ func (s *Service) guardHoldForQ(ctx context.Context, q queryer, uid int64) (*Gua
 // spend holds arrive via guardHoldForQ above, while quotaPaused enforces
 // five-hour and weekly quota-pool pacing.
 func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, projectID int64) (*claudeQuotaHold, error) {
+	return s.poolQuotaHoldFor(ctx, q, ownerID, projectID, QuotaPoolClaude)
+}
+
+// poolQuotaHoldFor checks whether automated work on quota pool (e.g.
+// QuotaPoolClaude, QuotaPoolAntigravityGemini, QuotaPoolAntigravity3P) for
+// ownerID (in projectID, or owner saved defaults when 0) should be held due to
+// an active live quota guard hold or a quotaPaused pace/ceiling hold (WP-2617).
+func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, projectID int64, pool string) (*claudeQuotaHold, error) {
 	if ownerID == 0 {
 		return nil, nil
+	}
+	if pool == "" {
+		pool = QuotaPoolClaude
 	}
 	now := s.now()
 	h, err := s.guardHoldForQ(ctx, q, ownerID)
@@ -145,13 +156,13 @@ func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, pr
 			lim = lim.over(p.limits)
 		}
 	}
-	p, err := s.readQuotaPoolQ(ctx, q, ownerID, QuotaPoolClaude, now)
+	p, err := s.readQuotaPoolQ(ctx, q, ownerID, pool, now)
 	if err != nil {
 		return nil, err
 	}
 	m := &AutopilotMeter{
 		MeasuredAt:   now,
-		ActivePool:   QuotaPoolClaude,
+		ActivePool:   pool,
 		WeekPercent:  p.WeekPercent,
 		WeekEven:     p.WeekEven,
 		WeekResetsAt: p.WeekResetsAt,

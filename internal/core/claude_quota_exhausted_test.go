@@ -798,3 +798,229 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 		}
 	})
 }
+
+// WP-2617: When gateway/audit is busy and the audit falls back to a local CLI
+// (e.g. antigravity/gemini-4-neon-high) whose output is unreadable twice, later
+// busy-gateway retry passes must retry gateway/audit without re-running the
+// already-exhausted unreadable local CLI model (preventing 2×4 = 8× burn).
+func TestUnreadableLocalFallbackNotReRunAcrossBusyGatewayRetries(t *testing.T) {
+	e := newBabysitEnv(t)
+	taskGateway(t, e.s)
+	now := e.clockNow()
+	yes := true
+	box := e.runner(e.admin, "ag-unreadable-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+	})
+	// Exhaust Claude Code and antigravity:3p so antigravity/gemini-4-neon-high is the only local fallback.
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(48*time.Hour).UnixMilli(), "ag-unreadable-box"); err != nil {
+		t.Fatal(err)
+	}
+	e.s.auditSpent.noteUntil(now, now.Add(24*time.Hour), e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+
+	chain := e.s.defaultAuditChain(e.ctx)
+	audit, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+		Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-unreadable", Base: "main",
+		Instructions: "find bugs", Models: auditModelNames(chain), owner: e.admin.User.ID,
+		authorModel: "claude-sonnet-5-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	claimJob := func() (int64, AgentJob) {
+		t.Helper()
+		w := e.env.poll(e.admin, box, RunnerPoll{})
+		if w.Job == nil {
+			t.Fatalf("expected queued runner job, got nil")
+		}
+		var raw string
+		if err := e.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, w.Job.ID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var in AgentJob
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			t.Fatal(err)
+		}
+		return w.Job.ID, in
+	}
+
+	// Round 0: gateway/audit fails busy -> falls back to antigravity/gemini-4-neon-high.
+	gwID, gwIn := claimJob()
+	if gwIn.CLI != GatewayCLI {
+		t.Fatalf("round 0 first job CLI = %q, want %q", gwIn.CLI, GatewayCLI)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gwID, RunnerFinish{
+		State:  "failed",
+		Error:  "The gateway didn't take the audit (unavailable): HTTP 502: no reason given",
+		Result: json.RawMessage(`{"gateway_error":"unavailable"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	e.s.Wait()
+
+	// Both antigravity/gemini-4-neon-high attempts return unreadable output (1 initial + 1 retry).
+	agRuns := 0
+	for i := 0; i < auditUnreadableRetries+1; i++ {
+		id, in := claimJob()
+		if in.CLI != assessorCLI || in.Model != assessorModel {
+			t.Fatalf("antigravity unreadable attempt %d = %s/%s, want %s/%s", i, in.CLI, in.Model, assessorCLI, assessorModel)
+		}
+		agRuns++
+		if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, id, RunnerFinish{
+			State:  "done",
+			Result: json.RawMessage(`{"answer":"Blocked: finish is denied by the pre-tool hook."}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		e.s.Wait()
+	}
+
+	got, err := e.s.GetAudit(e.ctx, e.admin, audit.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditQueued || got.Retries != 1 || got.RetryAt == nil {
+		t.Fatalf("after round 0 busy+unreadable: status=%s retries=%d retryAt=%v attempts=%+v", got.Status, got.Retries, got.RetryAt, got.Attempts)
+	}
+
+	// Round 1 (after retry backoff): gateway/audit fails busy again; antigravity
+	// must be SKIPPED instead of running a 3rd/4th time.
+	e.setClock(got.RetryAt.Add(time.Second))
+	e.s.CheckAudits(e.ctx)
+	e.s.Wait()
+
+	gwID2, gwIn2 := claimJob()
+	if gwIn2.CLI != GatewayCLI {
+		t.Fatalf("round 1 first job CLI = %q, want %q", gwIn2.CLI, GatewayCLI)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gwID2, RunnerFinish{
+		State:  "failed",
+		Error:  "The gateway didn't take the audit (unavailable): HTTP 502: no reason given",
+		Result: json.RawMessage(`{"gateway_error":"unavailable"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	e.s.Wait()
+
+	// No antigravity job may be queued in round 1; the audit advances straight to retry 2.
+	if w := e.env.poll(e.admin, box, RunnerPoll{}); w.Job != nil {
+		t.Fatalf("round 1 unexpectedly queued another runner job %d after antigravity already exhausted unreadable retries", w.Job.ID)
+	}
+	got, err = e.s.GetAudit(e.ctx, e.admin, audit.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditQueued || got.Retries != 2 || got.RetryAt == nil {
+		t.Fatalf("after round 1 busy+skipped unreadable: status=%s retries=%d retryAt=%v attempts=%+v", got.Status, got.Retries, got.RetryAt, got.Attempts)
+	}
+	skippedUnreadable := false
+	for _, att := range got.Attempts {
+		if att.Round == 1 && att.Model == auditModelName(antigravityAuditModel) && att.Outcome == "skipped" {
+			skippedUnreadable = true
+		}
+	}
+	if !skippedUnreadable {
+		t.Fatalf("round 1 did not record skipped attempt for exhausted unreadable antigravity model: %+v", got.Attempts)
+	}
+	if agRuns != auditUnreadableRetries+1 {
+		t.Fatalf("antigravity runs = %d, want %d", agRuns, auditUnreadableRetries+1)
+	}
+
+	// Round 2: gateway/audit recovers and answers cleanly -> AuditDone.
+	e.setClock(got.RetryAt.Add(time.Second))
+	e.s.CheckAudits(e.ctx)
+	e.s.Wait()
+	gwID3, gwIn3 := claimJob()
+	if gwIn3.CLI != GatewayCLI {
+		t.Fatalf("round 2 first job CLI = %q, want %q", gwIn3.CLI, GatewayCLI)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gwID3, RunnerFinish{
+		State:  "done",
+		Result: json.RawMessage(`{"structured":{"summary":"No bugs","findings":[]}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	got, err = e.s.GetAudit(e.ctx, e.admin, audit.ID)
+	if err != nil || got.Status != AuditDone {
+		t.Fatalf("after round 2 gateway recovery: status=%s err=%q readErr=%v", got.Status, got.Error, err)
+	}
+}
+
+// WP-2617: Local fallback to antigravity/gemini-4-neon-high must respect
+// antigravity:gemini quota pacing holds (week_ahead / week_max / live guard),
+// just like claude/sonnet respects claudeQuotaHoldFor.
+func TestLocalAuditFallbackRespectsAntigravityGeminiQuotaHold(t *testing.T) {
+	e := newBabysitEnv(t)
+	taskGateway(t, e.s)
+	now := e.clockNow()
+	yes := true
+	e.runner(e.admin, "ag-quota-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+	})
+	chain := e.s.defaultAuditChain(e.ctx)
+	repo := &stepRepo{Forge: e.f, Repo: "me/app"}
+	makeAudit := func() *CodeAudit {
+		return &CodeAudit{
+			ID:          999,
+			ownerID:     e.admin.User.ID,
+			projectID:   e.p.ID,
+			forgeID:     e.f.ID,
+			Repo:        "me/app",
+			Target:      "branch",
+			Ref:         "feat",
+			Base:        "main",
+			authorModel: "claude-sonnet-5-5",
+			chain:       chain,
+			Models:      auditModelNames(chain),
+			Attempts:    []AuditAttempt{{Model: "gateway/audit", Round: 0, Outcome: "busy"}},
+		}
+	}
+
+	// Control: with healthy Antigravity Gemini quota, fallback is allowed.
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 10.0, now.Add(5*24*time.Hour).UnixMilli(), "ag-quota-box"); err != nil {
+		t.Fatal(err)
+	}
+	if !e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
+		t.Fatal("control failed: antigravity/gemini-4-neon-high fallback blocked with healthy 10% quota")
+	}
+
+	// Over even pace: 60% used with 6 days remaining in the 7-day window (~14% even pace -> +46 ahead).
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, now.Add(time.Minute).UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 60.0, now.Add(6*24*time.Hour).UnixMilli(), "ag-quota-box"); err != nil {
+		t.Fatal(err)
+	}
+	e.setClock(now.Add(time.Minute))
+	if e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
+		t.Fatal("antigravity/gemini-4-neon-high fallback allowed while antigravity:gemini quota is over even pace")
+	}
+
+	// Owner turning quota limits off via quotaOffUntil lifts the pacing hold.
+	offUntil := now.Add(2 * time.Hour)
+	if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
+		t.Fatal("antigravity/gemini-4-neon-high fallback still blocked after quotaOffUntil override")
+	}
+
+	// An active live quota guard hold still blocks Antigravity fallback even with quotaOffUntil.
+	seedGuardHold(t, e.s, e.admin.User.ID, now.Add(time.Minute), now.Add(time.Hour), "burst hold")
+	if e.s.localAuditFallbackModelAllowed(e.ctx, makeAudit(), repo, "", antigravityAuditModel) {
+		t.Fatal("antigravity/gemini-4-neon-high fallback allowed during active live quota guard hold")
+	}
+}
