@@ -337,41 +337,58 @@ func (p *runnerProc) prepTasks(ctx context.Context) {
 	}
 }
 
-// prepSection is the prep printed in a brief: for the agent taking the task
-// (shown records that it was shown), with each picked symbol resolved in ix.
-// Empty when there are no notes, or they are held out. Notes from a prep
-// that is pending, failed or stale still print, marked as prior notes.
-func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, shown bool) string {
-	path := "/api/v1/issues/" + esc(key) + "/prep"
-	if shown {
-		path += "?shown=1"
-	}
+// prepSection is the prep printed in a brief, with each picked symbol
+// resolved in ix, and the prep it was rendered from. Empty when there are no
+// notes, or they are held out. Notes from a prep that is pending, failed or
+// stale still print, marked as prior notes. Nothing is recorded here: the
+// brief may still drop or clip the text for its budget, so it tells the
+// server with notePrepShown once it knows what it printed (audit 5289.1).
+func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact bool) (string, *prepView) {
 	var p prepView
 	// Keep showing existing notes while a background refresh is pending or if a
 	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
-	if c.do("GET", path, nil, &p) != nil || p.Notes == nil {
-		return ""
+	if c.do("GET", "/api/v1/issues/"+esc(key)+"/prep", nil, &p) != nil || p.Notes == nil {
+		return "", nil
 	}
-	return c.renderPrepShown(key, &p, prepIndex(ix, p.Repo), budget, compact)
+	return renderPrepNotes(&p, prepIndex(ix, p.Repo), budget, compact), &p
 }
 
-// renderPrepShown is renderPrepNotes for an agent: the glossary terms it
-// printed (not the ones the compact form or the budget left out) are told to
-// the server as shown, whether or not this is the task it took (WP-ADR145).
-func (c *cli) renderPrepShown(key string, p *prepView, ix *codeindex.Index, budget int, compact bool) string {
-	out := renderPrepNotes(p, ix, budget, compact)
+// notePrepShown tells the server what a brief printed of a prep: printed is
+// the prep's text as it went out, after the brief's budget dropped or clipped
+// it. taken records that the agent taking the task was shown the prep; the
+// glossary terms printed (not the ones the compact form or a budget left out)
+// are told as shown whether or not this is the task it took (WP-ADR145).
+// Nothing printed records nothing, and neither does the opening line alone:
+// a budget that cut every pointer showed the agent no prep.
+func (c *cli) notePrepShown(key string, p *prepView, printed string, compact, taken bool) {
+	if p == nil || !strings.Contains(printed, "\n  ") {
+		return
+	}
+	if taken {
+		if err := c.do("GET", "/api/v1/issues/"+esc(key)+"/prep?shown=1", nil, nil); err != nil {
+			fmt.Fprintln(os.Stderr, "wp: could not record that the prep was shown:", err)
+		}
+	}
+	c.noteShown("prep", prepTermsShown(key, p, printed, compact))
+}
+
+// prepTermsShown is the glossary terms of p that printed, a prep text or
+// what a budget left of one, lists.
+func prepTermsShown(key string, p *prepView, printed string, compact bool) []shownItem {
+	if p == nil || p.Notes == nil {
+		return nil
+	}
 	var items []shownItem
 	project := key[:max(strings.LastIndex(key, "-"), 0)]
 	for i, t := range p.Notes.Terms {
 		if i == prepTermLimit(compact) {
 			break
 		}
-		if strings.Contains(out, "\n    "+t.Term+": ") {
+		if strings.Contains(printed, "\n    "+t.Term+": ") {
 			items = append(items, shownItem{Type: "glossary", Ref: t.Term, Project: project})
 		}
 	}
-	c.noteShown("prep", items)
-	return out
+	return items
 }
 
 // prepTermLimit is how many of a prep's terms renderPrepNotes prints.

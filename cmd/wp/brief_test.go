@@ -1088,3 +1088,87 @@ func TestClipTokensNeverExceedsBudget(t *testing.T) {
 		}
 	}
 }
+
+// What a brief tells the server it showed is what it printed: the prep is
+// read without marking it, and marked shown (with the terms printed) only
+// once the text that carries it is returned. A budget that leaves no room for
+// a pointer marks nothing (audit 5289.1).
+func TestBriefRecordsPrepShownOnlyAfterPrinting(t *testing.T) {
+	repoDir := codeRepo(t)
+	var prepReqs, shownVia []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/issues/WP-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key": "WP-1", "project_key": "WP", "title": "Make MergeReady wait for checks",
+				"description": "Change `core/merge.go`: MergeReady returns true too early.",
+				"status":      map[string]string{"name": "open"},
+			})
+		case "/api/v1/issues/WP-1/prep":
+			prepReqs = append(prepReqs, r.URL.RequestURI())
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key": "WP-1", "state": "ready",
+				"notes": map[string]any{
+					"files": []map[string]string{{"path": "core/merge.go", "why": "the merge gate"}},
+					"terms": []map[string]string{{"term": "Gate", "definition": "what holds a merge", "why": "named in the task"}},
+				},
+			})
+		case "/api/v1/knowledge/shown":
+			var in struct {
+				Via   string      `json:"via"`
+				Items []shownItem `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			for _, it := range in.Items {
+				shownVia = append(shownVia, in.Via+" "+it.Type+":"+it.Ref+"@"+it.Project)
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/v1/glossary", "/api/v1/issues/WP-1/comments", "/api/v1/audits/nitpicks":
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Chdir(repoDir)
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-code")
+	c, err := newCLI(&strings.Builder{}, &strings.Builder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	text, _, err := c.brief("WP-1", "", "", compactBriefTokens, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, "\n    Gate: what holds a merge") {
+		t.Fatalf("the compact brief should print the prep's term:\n%s", text)
+	}
+	if want := []string{"/api/v1/issues/WP-1/prep", "/api/v1/issues/WP-1/prep?shown=1"}; fmt.Sprint(prepReqs) != fmt.Sprint(want) {
+		t.Errorf("prep requests = %q, want it read first and marked shown after: %q", prepReqs, want)
+	}
+	if fmt.Sprint(shownVia) != "[prep glossary:Gate@WP]" {
+		t.Errorf("recorded %q, want the printed term", shownVia)
+	}
+
+	// 12 tokens leave the prep three: no pointer and no term is printed.
+	prepReqs, shownVia = nil, nil
+	text, _, err = c.brief("WP-1", "", "", 12, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(text, "core/merge.go — ") || strings.Contains(text, "Gate: ") {
+		t.Fatalf("a 12-token brief should have no room for the prep's pointers:\n%s", text)
+	}
+	if fmt.Sprint(prepReqs) != "[/api/v1/issues/WP-1/prep]" {
+		t.Errorf("prep requests = %q, want it read and never marked shown", prepReqs)
+	}
+	if len(shownVia) != 0 {
+		t.Errorf("recorded %q for a prep that was not printed", shownVia)
+	}
+}

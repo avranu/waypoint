@@ -156,6 +156,18 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 		}
 		return rem
 	}
+	// What the brief shows is told to the server only by a return that gives
+	// the text to print: a section the budget dropped or clipped away, or a
+	// brief that fails after it, was not shown (audits 5263.20, 5289.1).
+	var govShown []shownItem
+	var prepFrom *prepView
+	var prepPrinted string
+	noteShownSections := func() {
+		c.noteShown("brief", govShown)
+		if prepPrinted != "" {
+			c.notePrepShown(key, prepFrom, prepPrinted, compact, compact || c.takenHere(key))
+		}
+	}
 	if key != "" && !compact {
 		if ts := c.taskSection(iss, comments, min(budget*30/100, remaining())); ts != "" {
 			if !appendWithinBudget(&sb, budget, ts) {
@@ -172,7 +184,7 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	if govBudget := min(budget*22/100, remaining()-1); govBudget > 0 {
 		if gov, shown := c.governingSection(key, project, title, body, extra, question, govBudget, compact); gov != "" {
 			if appendWithinBudget(&sb, budget, "\n"+gov) {
-				c.noteShown("brief", shown)
+				govShown = shown
 			}
 		}
 	}
@@ -192,14 +204,16 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 	if key != "" {
 		if prepBudget := min(budget*25/100, remaining()-1); prepBudget > 0 {
-			if prep := c.prepSection(ix, key, prepBudget, compact, compact || c.takenHere(key)); prep != "" {
-				if !appendWithinBudget(&sb, budget, "\n"+prep) {
-					if avail := remaining() - 1; avail > 2 {
-						if clipped := clipTokens(prep, avail-2); clipped != "" {
-							if !strings.HasSuffix(clipped, "\n") {
-								clipped += "\n"
-							}
-							appendWithinBudget(&sb, budget, "\n"+clipped)
+			if prep, from := c.prepSection(ix, key, prepBudget, compact); prep != "" {
+				if appendWithinBudget(&sb, budget, "\n"+prep) {
+					prepFrom, prepPrinted = from, prep
+				} else if avail := remaining() - 1; avail > 2 {
+					if clipped := clipTokens(prep, avail-2); clipped != "" {
+						if !strings.HasSuffix(clipped, "\n") {
+							clipped += "\n"
+						}
+						if appendWithinBudget(&sb, budget, "\n"+clipped) {
+							prepFrom, prepPrinted = from, clipped
 						}
 					}
 				}
@@ -208,12 +222,14 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	}
 	if ix == nil {
 		if compact {
+			noteShownSections()
 			return sb.String(), nil, nil
 		}
 		if sb.Len() == 0 {
 			return "", nil, err
 		}
 		appendWithinBudget(&sb, budget, "\nCode: not available here ("+err.Error()+")\n")
+		noteShownSections()
 		return sb.String(), nil, nil
 	}
 	cb, err := ix.Brief(context.Background(), body, codeindex.BriefOptions{Title: title, Extra: extra, Key: key, Compact: compact})
@@ -259,6 +275,7 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 			return formatNitpickSection(nitpicks, avail)
 		})
 	}
+	noteShownSections()
 	return sb.String(), cb, nil
 }
 
