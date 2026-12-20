@@ -75,7 +75,7 @@ func (p *runnerProc) planWorktree(ctx context.Context, rl *relaunch) string {
 	if len(wts) == 0 || wts[0].bare {
 		return "no worktree for this session: the repository has no main checkout to start from"
 	}
-	root, err := p.resolveDir(wts[0].path)
+	root, err := resolveDir(wts[0].path, p.allowed)
 	if err != nil {
 		return "no worktree for this session: " + err.Error()
 	}

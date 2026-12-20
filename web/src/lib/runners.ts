@@ -1,7 +1,7 @@
 import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api, qs } from './api'
 import type { UserRef } from './types'
-import { toast, toastError } from '@/components/ui/toast'
+import { toastError } from '@/components/ui/toast'
 
 export interface RunnerCLI {
   name: string
@@ -245,27 +245,6 @@ export function useRunCommand() {
       }),
     onError: toastError,
     onSettled: () => invalidate(qc),
-  })
-}
-
-/** Add an allowed directory to an online runner live without restarting (WP-904). */
-export function useAllowRunnerDir() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (v: { id: number; dir: string; machine?: string }) =>
-      api.post<Runner>(`/runners/${v.id}/allow`, { dir: v.dir }),
-    onSuccess: (r, v) => {
-      toast(`Allowed ${v.dir} on ${r.name || v.machine || 'the runner'}`)
-    },
-    onError: toastError,
-    onSettled: () => {
-      invalidate(qc)
-      qc.invalidateQueries({ queryKey: ['request'] })
-      qc.invalidateQueries({ queryKey: ['requests'] })
-      qc.invalidateQueries({ queryKey: ['waiting'] })
-      qc.invalidateQueries({ queryKey: ['sessions'] })
-      qc.invalidateQueries({ queryKey: ['session'] })
-    },
   })
 }
 

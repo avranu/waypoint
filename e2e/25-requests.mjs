@@ -488,8 +488,8 @@ async function run(width, scheme) {
   await shot("expired");
   await overflow("expired");
 
-  // WP-904: runner job worktree change defaults to PR and disables runner apply;
-  // disallowed real dir shows exact wp runner allow command + one-click Allow button.
+  // WP-904: runner job worktree change and disallowed real dir change disable
+  // Apply on runner1, explain why, and default to Open a pull request.
   const rn = await api("POST", "/runner/register", {
     name: "runner1",
     hostname: "runner1",
@@ -500,7 +500,7 @@ async function run(width, scheme) {
     allowed_dirs: ["/projects"],
     work_dir: "/home/claude/.cache/waypoint/runner/work",
     clis: [],
-    features: ["live_allow"],
+    features: [],
     max_jobs: 2,
   });
   try {
@@ -518,43 +518,26 @@ async function run(width, scheme) {
     await page.getByRole("heading", { name: "Bound golangci-lint memory in CI" }).waitFor();
     ok(await page.getByRole("radio", { name: /^Apply on runner1/ }).isDisabled(), `${tag} job worktree disables Apply on runner1`);
     ok((await page.getByRole("radio", { name: /^Open a pull request/ }).getAttribute("aria-checked")) === "true", `${tag} job worktree defaults to Open a pull request`);
-    ok((await page.getByTestId("runner-allow-box").count()) === 0, `${tag} job worktree never shows --allow remediation`);
+    ok(await page.getByText(/temporary runner job worktree/i).isVisible(), `${tag} job worktree explains why Apply on runner1 is disabled`);
     await shot("job-worktree-change");
     await overflow("job-worktree-change");
 
     await call("POST", "/sessions/hook", {
       events: [{ event: "SessionStart", session_id: `dis-${width}-${scheme}`, machine: "runner1", cwd: "/srv/acme/router", repo: "acme/app", branch: "main" }],
     }, runner1Agent);
-    const outChange = await call("POST", "/requests", {
+    const disChange = await call("POST", "/requests", {
       kind: "change",
       project: KEY,
       title: "Update router config",
-      files: [{ path: "/srv/acme/router/config.yaml", outside: true, content: "ok: true\n" }],
+      files: [{ path: "CLAUDE.md", base_sha: sha(CLAUDE_MD), base: CLAUDE_MD, content: CLAUDE_MD + "\nRouter update.\n" }],
     }, { ...runner1Agent, "X-Waypoint-Session": `dis-${width}-${scheme}` }).then((r) => r.json());
-    await page.goto(base + `/requests/${outChange.ref}`);
+    await page.goto(base + `/requests/${disChange.ref}`);
     await page.getByRole("heading", { name: "Update router config" }).waitFor();
-    const allowBox = page.getByTestId("runner-allow-box");
-    await allowBox.waitFor();
-    ok(await allowBox.getByText("wp runner allow /srv/acme/router").isVisible(), `${tag} disallowed dir shows exact wp runner allow command`);
-    ok(await allowBox.getByRole("button", { name: "Allow on runner1" }).isVisible(), `${tag} disallowed dir shows one-click Allow on runner1 button`);
-    await shot("runner-allow-box");
-    await overflow("runner-allow-box");
-    const pollDone = (async () => {
-      const work = await api("POST", "/runner/poll", { runner: rn.id, free: 0, wait: 5.0 });
-      if (work.allow?.length === 1 && work.allow[0].dir === "/srv/acme/router") {
-        await api("POST", "/runner/register", {
-          name: "runner1", hostname: "runner1", os: "linux", arch: "amd64", version: "v0.195.0",
-          labels: [], allowed_dirs: ["/projects", "/srv/acme/router"],
-          work_dir: "/home/claude/.cache/waypoint/runner/work", clis: [], features: ["live_allow"], max_jobs: 2,
-        });
-        return true;
-      }
-      return false;
-    })();
-    await allowBox.getByRole("button", { name: "Allow on runner1" }).click();
-    ok(await pollDone, `${tag} clicking Allow on runner1 delivers live allow op to runner`);
-    await allowBox.waitFor({ state: "hidden" });
-    ok(!(await page.getByRole("radio", { name: /^Apply on runner1/ }).isDisabled()), `${tag} Apply on runner1 unlocks after live allow`);
+    ok(await page.getByRole("radio", { name: /^Apply on runner1/ }).isDisabled(), `${tag} disallowed dir disables Apply on runner1`);
+    ok((await page.getByRole("radio", { name: /^Open a pull request/ }).getAttribute("aria-checked")) === "true", `${tag} disallowed dir defaults to Open a pull request`);
+    ok(await page.getByText(/doesn’t allow \/srv\/acme\/router/i).isVisible(), `${tag} disallowed dir explains why Apply on runner1 is disabled`);
+    await shot("disallowed-dir-change");
+    await overflow("disallowed-dir-change");
   } finally {
     await api("DELETE", `/runners/${rn.id}`);
   }

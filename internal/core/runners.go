@@ -171,11 +171,6 @@ const FeatureStaggerDrain = "stagger_drain"
 // keeps its own.
 const FeatureEscalatedModel = "escalated_model"
 
-// FeatureLiveAllow: the runner's wp accepts owner-initiated live allow-dir
-// updates on POST /api/v1/runner/poll (when it already has at least one local
-// --allow directory) and reloads without restarting (WP-904).
-const FeatureLiveAllow = "live_allow"
-
 // FeatureOpenLLMs: the runner's wp has OpenLLMs configured (URL + API key) and
 // supports capability-bar routing (routing.weakest / routing.paid) for
 // opencode-backed openllms/* jobs and audit helpers (WP-2538).
@@ -186,7 +181,7 @@ const FeatureOpenLLMs = "openllms"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureLiveAllow, FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -197,9 +192,6 @@ type runnerState struct {
 	pruned           time.Time
 	capacity         map[int64]RunnerCapacity
 	drainLeases      map[int64]drainLease
-	nextAllowOp      int64
-	allowOps         map[int64][]*pendingAllowOp
-	allowByID        map[int64]*pendingAllowOp
 	claimBeforeWrite func(attempt int) // test-only hook before claimRunnerJob enters s.write
 }
 
@@ -493,7 +485,6 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 	}
 	s.clearCapacity(id)
 	s.releaseDrainLease(actor.User.ID, id)
-	s.settleAllowOpsOnRegister(id, reg.AllowedDirs)
 	s.kickRunners()
 	return s.runnerByID(ctx, s.db.R, id)
 }
@@ -599,7 +590,6 @@ func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) erro
 	if err == nil {
 		s.clearCapacity(id)
 		s.releaseDrainLease(r.Owner.ID, id)
-		s.cancelAllowOps(id, "the runner was removed")
 	}
 	s.kickRunners()
 	return err
@@ -631,8 +621,6 @@ type RunnerPoll struct {
 	// WantDrain says the runner has an updated wp on disk past its wait and is
 	// asking to stop taking new jobs until its running work finishes (WP-2154).
 	WantDrain bool `json:"want_drain,omitempty"`
-	// AllowDone reports outcomes of owner-initiated live allow-dir ops (WP-904).
-	AllowDone []RunnerAllowResult `json:"allow_done,omitempty"`
 }
 
 // RunnerWork is what a poll returns: a job to start, and jobs to kill.
@@ -642,9 +630,6 @@ type RunnerWork struct {
 	// Sandbox are actions for the machine's sandbox helper that a person
 	// asked for (WP-448), each with its signed spec.
 	Sandbox []RunnerSandboxOp `json:"sandbox,omitempty"`
-	// Allow are owner-initiated live allow-dir updates for runners that
-	// advertise FeatureLiveAllow and already have local --allow roots (WP-904).
-	Allow []RunnerAllowOp `json:"allow,omitempty"`
 	// HoldDrain tells a runner that wants to drain to keep taking jobs because
 	// another online runner of the same owner is already draining (WP-2154).
 	HoldDrain bool `json:"hold_drain,omitempty"`
@@ -720,9 +705,6 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	if err := s.runnerSeen(ctx, actor, r, in); err != nil {
 		return nil, err
 	}
-	if len(in.AllowDone) > 0 {
-		s.finishAllowOps(r.ID, in.AllowDone)
-	}
 	if in.CLIs != nil {
 		if r, err = s.pollRunnerByID(ctx, r.ID, actor.User.ID); err != nil {
 			return nil, err
@@ -786,20 +768,16 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		if err != nil {
 			return nil, err
 		}
-		// Live-allow ops are taken (marked sent) only where the answer that
-		// carries them is certain: one taken before a step that then fails
-		// would never reach the runner, and its owner would wait out
-		// AllowRunnerDir for nothing (c10763).
 		if supportsStagger && in.WantDrain && !alreadyDraining && !holdDrain {
 			// Drain permission was just granted: return immediately without
 			// handing this runner a new job so it can transition to draining.
-			return &RunnerWork{Cancel: cancel, Sandbox: ops, Allow: s.takeAllowOps(r.ID)}, nil
+			return &RunnerWork{Cancel: cancel, Sandbox: ops}, nil
 		}
 		if supportsStagger && alreadyDraining && holdDrain {
 			// Another runner is also draining (e.g. an older binary that did not
 			// request permission): return immediately so this runner can resume
 			// taking jobs without waiting out a heartbeat poll.
-			return &RunnerWork{Cancel: cancel, Sandbox: ops, Allow: s.takeAllowOps(r.ID), HoldDrain: true}, nil
+			return &RunnerWork{Cancel: cancel, Sandbox: ops, HoldDrain: true}, nil
 		}
 		var claim *RunnerClaim
 		if free > 0 && len(cancel) == 0 {
@@ -807,9 +785,8 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 				return nil, err
 			}
 		}
-		allowOps := s.takeAllowOps(r.ID)
-		if claim != nil || len(cancel) > 0 || len(ops) > 0 || len(allowOps) > 0 || wait == 0 {
-			return &RunnerWork{Job: claim, Cancel: cancel, Sandbox: ops, Allow: allowOps, HoldDrain: holdDrain}, nil
+		if claim != nil || len(cancel) > 0 || len(ops) > 0 || wait == 0 {
+			return &RunnerWork{Job: claim, Cancel: cancel, Sandbox: ops, HoldDrain: holdDrain}, nil
 		}
 		select {
 		case <-wake:

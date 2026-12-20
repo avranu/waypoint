@@ -66,7 +66,7 @@ var bgIDRE = lazyre.New(`backgrounded\W+(` + core.AttachIDShape + `)`)
 // execSession runs `claude --bg` in an allowed directory. The new session's
 // hooks see WAYPOINT_FOLLOWUP (this job) and link it in Waypoint.
 func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob) outcome {
-	dir, err := p.resolveDir(in.Dir)
+	dir, err := resolveDir(in.Dir, p.allowed)
 	if err != nil {
 		return failed("%v", err)
 	}

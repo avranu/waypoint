@@ -156,22 +156,10 @@ type RequestCell struct {
 	// the directory it names (Dir, else its session's cwd): that one is a
 	// runner job's worktree, removed when the job ended. CantRunIn says why
 	// there is nowhere to run it instead (WP-2279).
-	RunsIn    string `json:"runs_in,omitempty"`
-	CantRunIn string `json:"cant_run_in,omitempty"`
-	// AllowDir, AllowCmd, RunnerID, and CanAllow are set when the directory
-	// Run would use is outside the machine's runner --allow roots (and is not
-	// a temporary runner job worktree), so the UI can show the exact fix
-	// command or allow it directly (WP-904). AllowedDirs and RunnerOnline
-	// are that runner's then: the cell's machine can be another than the
-	// request's (Request.Runner), whose facts would be the wrong ones.
-	AllowDir     string     `json:"allow_dir,omitempty"`
-	AllowCmd     string     `json:"allow_cmd,omitempty"`
-	RunnerID     int64      `json:"runner_id,omitempty"`
-	CanAllow     bool       `json:"can_allow,omitempty"`
-	AllowedDirs  []string   `json:"allowed_dirs,omitempty"`
-	RunnerOnline *bool      `json:"runner_online,omitempty"`
-	Runs         []*CellRun `json:"runs"`
-	id           int64
+	RunsIn    string     `json:"runs_in,omitempty"`
+	CantRunIn string     `json:"cant_run_in,omitempty"`
+	Runs      []*CellRun `json:"runs"`
+	id        int64
 }
 
 // RequestResult is what applying or deciding produced.
@@ -205,19 +193,15 @@ type RequestSession struct {
 }
 
 // RequestRunner says whether a runner of the person looking is online on the
-// request's machine (WP-D17) and whether it can apply/run in the request's
-// directory, so the page can choose the right default and show remediation
-// when a path isn't allowed (WP-904).
+// request's machine (WP-D17) and, for changes, whether it can apply in the
+// request's directory so the page can choose the right default (WP-904).
 type RequestRunner struct {
-	ID          int64    `json:"id,omitempty"`
 	Machine     string   `json:"machine"`
 	Online      bool     `json:"online"`
 	Dir         string   `json:"dir,omitempty"`
 	Allowed     *bool    `json:"allowed,omitempty"`
 	JobWorktree bool     `json:"job_worktree,omitempty"`
 	AllowedDirs []string `json:"allowed_dirs,omitempty"`
-	AllowCmd    string   `json:"allow_cmd,omitempty"`
-	CanAllow    bool     `json:"can_allow,omitempty"`
 }
 
 // Request is something an agent asks of a person.
@@ -979,9 +963,7 @@ func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 		Online:  online,
 	}
 	if rn != nil {
-		rr.ID = rn.ID
 		rr.AllowedDirs = rn.AllowedDirs
-		rr.CanAllow = canRemoteAllow(rn)
 	}
 	if r.Kind == RequestChange {
 		dir, _ := changeTargetDir(r)
@@ -991,25 +973,14 @@ func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 			rr.Dir = clean
 			rr.Allowed = &f
 			rr.JobWorktree = true
-			rr.CanAllow = false
 		} else if rn != nil && dir != "" {
-			if allowDir, allowCmd, runnerID, canAllow, blocked := allowRemediation(rn, dir); blocked {
-				f := false
-				rr.Dir = allowDir
-				rr.Allowed = &f
-				rr.AllowCmd = allowCmd
-				rr.ID = runnerID
-				rr.CanAllow = canAllow
-			} else if clean, valid := cleanDir(dir); valid {
-				t := true
+			if clean, valid := cleanDir(dir); valid {
 				rr.Dir = clean
-				rr.Allowed = &t
+				ok := dirAllowed(clean, rn.AllowedDirs)
+				rr.Allowed = &ok
 			} else {
 				ok := dirAllowed(dir, rn.AllowedDirs)
 				rr.Allowed = &ok
-				if !ok {
-					rr.AllowCmd = RunnerAllowCommand(dir)
-				}
 			}
 		}
 	}

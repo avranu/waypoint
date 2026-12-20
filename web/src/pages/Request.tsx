@@ -10,8 +10,6 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
-  Copy,
-  FolderPlus,
   GitBranch,
   GitPullRequest,
   HardDrive,
@@ -20,12 +18,9 @@ import {
   X,
 } from 'lucide-react'
 import { ApiError } from '@/lib/api'
-import { copyText } from '@/lib/clipboard'
 import { dateTime, duration, relativeTime } from '@/lib/format'
 import { renderMarkdown } from '@/lib/markdown'
 import { refsQuery } from '@/lib/knowledge'
-import { useAllowRunnerDir } from '@/lib/runners'
-import { toast, toastError } from '@/components/ui/toast'
 import {
   kindLabel,
   requestQuery,
@@ -259,7 +254,7 @@ function RequestBody({ r, mode, back }: { r: WRequest; mode: 'page' | 'sheet'; b
         </p>
       )}
       {(canAct || (r.state === 'failed' && r.kind === 'change' && r.can_decide)) && (
-        <Actions r={r} />
+        <Actions key={r.ref} r={r} />
       )}
     </div>
   )
@@ -519,96 +514,6 @@ function defaultApplyPath(r: WRequest): 'runner' | 'pr' {
   return 'runner'
 }
 
-/** Shows the exact CLI command to allow a directory on a runner, plus a one-click button when live allow is available (WP-904). */
-function RunnerAllowBox({
-  machine,
-  dir,
-  cmd,
-  allowedDirs,
-  runnerId,
-  canAllow,
-  online,
-  onAllowed,
-}: {
-  machine: string
-  dir?: string
-  cmd: string
-  allowedDirs?: string[]
-  runnerId?: number
-  canAllow?: boolean
-  online?: boolean
-  onAllowed?: () => void
-}) {
-  const allow = useAllowRunnerDir()
-  const [copied, setCopied] = useState(false)
-  const copy = async () => {
-    try {
-      await copyText(cmd)
-      setCopied(true)
-      toast('Copied command')
-      setTimeout(() => setCopied(false), 1800)
-    } catch (e) {
-      toastError(e)
-    }
-  }
-  return (
-    <div
-      data-testid="runner-allow-box"
-      className="space-y-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2.5 text-[13px]"
-    >
-      <div className="space-y-0.5">
-        <div className="font-medium">
-          {machine} doesn’t allow <code className="break-all font-mono text-[12px]">{dir}</code>
-        </div>
-        <p className="text-xs text-muted">
-          {allowedDirs && allowedDirs.length > 0 ? (
-            <>
-              Currently allows:{' '}
-              <span className="break-all font-mono">{allowedDirs.join(', ')}</span>.
-            </>
-          ) : (
-            <>
-              {machine} currently allows no directories, so the first one must be added on {machine}{' '}
-              itself.
-            </>
-          )}{' '}
-          {canAllow
-            ? `Allow it on ${machine} below, or run this command on ${machine}:`
-            : online === false
-              ? `${machine} is offline. Run this command on ${machine}:`
-              : `Run this command on ${machine}:`}
-        </p>
-      </div>
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <code className="min-w-0 flex-1 break-all rounded-md border border-line bg-sunken px-2.5 py-1.5 font-mono text-[12px]">
-          {cmd}
-        </code>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-            onClick={copy}
-          >
-            {copied ? 'Copied' : 'Copy'}
-          </Button>
-          {canAllow && runnerId && dir && (
-            <Button
-              size="sm"
-              variant="primary"
-              loading={allow.isPending}
-              icon={<FolderPlus className="size-3.5" />}
-              onClick={() => allow.mutate({ id: runnerId, dir, machine }, { onSuccess: onAllowed })}
-            >
-              Allow on {machine}
-            </Button>
-          )}
-        </div>
-      </div>
-    </div>
-  )
-}
-
 /** How an approved change gets applied; shown with the buttons. */
 function ApplyPath({
   r,
@@ -646,7 +551,11 @@ function ApplyPath({
           : !online
             ? `No runner online on ${machine}; connect one or open a PR instead.`
             : notAllowed
-              ? `${machine} doesn’t allow ${r.runner?.dir || 'this directory'}.`
+              ? `${machine} doesn’t allow ${r.runner?.dir || 'this directory'} (${
+                  r.runner?.allowed_dirs?.length
+                    ? `allows ${r.runner.allowed_dirs.join(', ')}`
+                    : 'allows no directories'
+                }). ${canPR ? 'Open a pull request or start the runner with --allow.' : 'Start the runner with --allow.'}`
               : undefined,
     },
     {
@@ -661,53 +570,39 @@ function ApplyPath({
     },
   ]
   return (
-    <div className="space-y-2">
-      <div role="radiogroup" aria-label="How to apply" className="grid gap-1.5 sm:grid-cols-2">
-        {opts.map((o) => {
-          const on = value === o.v
-          return (
-            <button
-              key={o.v}
-              type="button"
-              role="radio"
-              aria-checked={on}
-              disabled={!!o.off}
-              onClick={() => onChange(o.v)}
+    <div role="radiogroup" aria-label="How to apply" className="grid gap-1.5 sm:grid-cols-2">
+      {opts.map((o) => {
+        const on = value === o.v
+        return (
+          <button
+            key={o.v}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            disabled={!!o.off}
+            onClick={() => onChange(o.v)}
+            className={clsx(
+              'flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left disabled:cursor-not-allowed',
+              on ? 'border-accent/60 bg-accent-soft' : 'border-line bg-panel',
+              !on && !o.off && 'hover:bg-hover',
+              o.off && 'opacity-60',
+            )}
+          >
+            <span
               className={clsx(
-                'flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left disabled:cursor-not-allowed',
-                on ? 'border-accent/60 bg-accent-soft' : 'border-line bg-panel',
-                !on && !o.off && 'hover:bg-hover',
-                o.off && 'opacity-60',
+                'mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border',
+                on ? 'border-accent bg-accent text-accent-fg' : 'border-line-strong',
               )}
             >
-              <span
-                className={clsx(
-                  'mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border',
-                  on ? 'border-accent bg-accent text-accent-fg' : 'border-line-strong',
-                )}
-              >
-                {on && <Check className="size-3" />}
-              </span>
-              <span className="min-w-0 text-[13px]">
-                <span className="block font-medium">{o.title}</span>
-                <span className="block break-words text-muted">{o.off ?? o.hint}</span>
-              </span>
-            </button>
-          )
-        })}
-      </div>
-      {notAllowed && r.runner?.allow_cmd && (
-        <RunnerAllowBox
-          machine={machine}
-          dir={r.runner.dir}
-          cmd={r.runner.allow_cmd}
-          allowedDirs={r.runner.allowed_dirs}
-          runnerId={r.runner.id}
-          canAllow={r.runner.can_allow}
-          online={online}
-          onAllowed={() => onChange('runner')}
-        />
-      )}
+              {on && <Check className="size-3" />}
+            </span>
+            <span className="min-w-0 text-[13px]">
+              <span className="block font-medium">{o.title}</span>
+              <span className="block break-words text-muted">{o.off ?? o.hint}</span>
+            </span>
+          </button>
+        )
+      })}
     </div>
   )
 }
@@ -862,21 +757,6 @@ function Cell({ r, cell }: { r: WRequest; cell: RequestCell }) {
           </span>
         )}
       </div>
-      {canRun && cell.allow_cmd && cell.allow_dir && (
-        <div className="px-3 pb-2.5">
-          {/* All of it is the cell's own runner's: the request's runner
-              (r.runner) can be another machine. */}
-          <RunnerAllowBox
-            machine={cell.machine || 'the runner'}
-            dir={cell.allow_dir}
-            cmd={cell.allow_cmd}
-            allowedDirs={cell.allowed_dirs}
-            runnerId={cell.runner_id}
-            canAllow={cell.can_allow}
-            online={cell.runner_online}
-          />
-        </div>
-      )}
       {latest && <RunOutput run={latest} />}
       {cell.runs.length > 1 && <History runs={cell.runs.slice(1)} />}
     </div>

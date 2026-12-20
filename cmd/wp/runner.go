@@ -24,7 +24,7 @@ import (
 )
 
 var runnerCmd = &command{
-	name: "runner", group: "Setup", args: "[install|uninstall|restart|allow|disallow|status] [FLAGS]",
+	name: "runner", group: "Setup", args: "[install|uninstall|restart|status] [FLAGS]",
 	summary: "run Waypoint's jobs on this machine",
 	about: `Runs in the foreground, registers this machine and takes jobs from
 Waypoint. Only jobs you started (or a rule you own) run on your runners.
@@ -82,10 +82,6 @@ to run it from inside a Waypoint runner job.`,
 			examples: []string{"wp runner restart"}, run: cmdRunnerRestart},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
-		{name: "allow", args: "DIR [DIR...]", summary: "add allowed directories to this runner without restarting or dropping existing roots",
-			examples: []string{"wp runner allow ~/projects/acme", "wp runner allow /srv/a /srv/b"}, run: cmdRunnerAllow},
-		{name: "disallow", args: "DIR [DIR...]", summary: "remove allowed directories from this runner without restarting",
-			examples: []string{"wp runner disallow ~/projects/old"}, run: cmdRunnerDisallow},
 		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",
 			summary:  "manage local machine trust for custom pre-task commands",
 			examples: []string{"wp runner trust-pretask --list", "wp runner trust-pretask --repo owner/app --digest <sha256>", "wp runner trust-pretask --repo owner/app --all-commands", "wp runner trust-pretask --revoke --repo owner/app"},
@@ -210,29 +206,20 @@ func runRunner(ctx context.Context, c *cli, o runnerOpts) error {
 	if o.Name == "" {
 		return c.usage("no host name found; give the runner a --name")
 	}
-	cliAllowed := slices.Clone(allowed)
-	if c.dir != "" {
-		if st := readRunnerState(c); st != nil {
-			allowed = effectiveAllowedFromState(cliAllowed, o.Name, st, func(format string, a ...any) {
-				fmt.Fprintf(c.err, "warning: "+format+"\n", a...)
-			})
-		}
-	}
 	reportCtx, reportStop := context.WithCancel(context.Background())
 	defer reportStop()
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	defer stopCancel()
-	p := &runnerProc{c: c, opts: o, allowed: allowed, cliAllowed: cliAllowed, host: host, jobs: map[int64]*activeJob{}, freed: make(chan struct{}, 1), reportCtx: reportCtx, stopCtx: stopCtx, stopCancel: stopCancel}
+	p := &runnerProc{c: c, opts: o, allowed: allowed, host: host, jobs: map[int64]*activeJob{}, freed: make(chan struct{}, 1), reportCtx: reportCtx, stopCtx: stopCtx, stopCancel: stopCancel}
 	return p.run(ctx, reportStop)
 }
 
 type runnerProc struct {
-	c          *cli
-	opts       runnerOpts
-	allowed    []string
-	cliAllowed []string
-	host       string
-	id         int64
+	c       *cli
+	opts    runnerOpts
+	allowed []string
+	host    string
+	id      int64
 
 	serverVersion  string
 	updateTriedFor string
@@ -267,8 +254,6 @@ type runnerProc struct {
 	noDrainingForVer                  string
 	noWantDrain                       bool // server rejected want_drain (older/rolled-back server)
 	noWantDrainVer                    string
-	noAllowDone                       bool // server rejected allow_done (older/rolled-back server)
-	noAllowDoneVer                    string
 	restartClaimed                    []*activeJob     // parked gateway jobs claimed for handoff across restart
 	now                               func() time.Time // tests swap it; nil: runnerClock
 	updating                          bool             // a download runs beside the loop
@@ -299,11 +284,6 @@ type runnerProc struct {
 	ocLowerLogLevel bool
 	logMu           sync.Mutex
 	sb              sandboxState
-	allowOpMu       sync.Mutex
-	allowDone       []core.RunnerAllowResult
-	// allowAnnounceDue: a registration of the allowed directories failed, so
-	// the server's copy may be wrong until watchAllowedState sends it again.
-	allowAnnounceDue atomic.Bool
 }
 
 type activeJob struct {
@@ -356,8 +336,6 @@ type pollAnswer struct {
 	ServerVersion string      `json:"server_version"`
 	// Sandbox are helper actions a person asked for (WP-448).
 	Sandbox []sandboxOp `json:"sandbox"`
-	// Allow are owner-initiated live allow-dir updates (WP-904).
-	Allow []core.RunnerAllowOp `json:"allow"`
 	// HoldDrain tells this runner to stay active because another online runner
 	// of the same owner is already draining (WP-2154).
 	HoldDrain bool `json:"hold_drain"`
@@ -473,28 +451,17 @@ func (r *notFoundRun) hit(limit int) bool {
 
 func (r *notFoundRun) reset() { r.n = 0 }
 
-func (p *runnerProc) registerBody() map[string]any {
-	return map[string]any{
-		"name": p.opts.Name, "hostname": p.host, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version,
-		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowedDirs()), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
-		"features": runnerFeatureList(),
-	}
-}
-
-// announceAllowed re-sends the runner's registration payload (with updated
-// allowed_dirs) without touching p.id or p.serverVersion, which belong to the
-// main poll goroutine (WP-904).
-func (p *runnerProc) announceAllowed(ctx context.Context) error {
-	return p.c.callInto(ctx, "POST", "/api/v1/runner/register", p.registerBody(), nil)
-}
-
 // register tells the server what this machine is, retrying while it can't
 // be reached.
 func (p *runnerProc) register(ctx context.Context) error {
 	if p.clis == nil {
 		p.setCLIs(detectCLIsFn(ctx))
 	}
-	body := p.registerBody()
+	body := map[string]any{
+		"name": p.opts.Name, "hostname": p.host, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version,
+		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
+		"features": runnerFeatureList(),
+	}
 	delay := registerRetryDelay
 	var generic404s notFoundRun
 	for {
@@ -635,25 +602,8 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	if len(done) > 0 {
 		body["sandbox_done"] = done
 	}
-	allowDone, allowDoneFailed := p.takeAllowDone()
-	sentAllowDone := false
-	if len(allowDone) > 0 && (!p.noAllowDone || p.noAllowDoneVer != p.serverVersion) {
-		body["allow_done"] = allowDone
-		sentAllowDone = true
-	}
 	var a pollAnswer
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
-	if err != nil && sentAllowDone && isBadRequest(err) {
-		delete(body, "allow_done")
-		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
-			p.noAllowDone = true
-			p.noAllowDoneVer = p.serverVersion
-			sentAllowDone = false
-			err = nil
-		} else {
-			err = retryErr
-		}
-	}
 	if err != nil && sentWantDrain && isBadRequest(err) {
 		// Older or rolled-back servers decode RunnerPoll with
 		// DisallowUnknownFields() and reject want_drain with 400. Retry
@@ -686,9 +636,6 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	if err != nil {
 		sbFailed()
 		doneFailed()
-		if sentAllowDone {
-			allowDoneFailed()
-		}
 		if dirty {
 			p.mu.Lock()
 			p.clisDirty = true
@@ -729,9 +676,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 		}
 		return err
 	}
-	allowedNow := p.allowedDirs()
-	p.logf("Runner %q is connected to %s (%d allowed %s, up to %d job%s at once)", p.opts.Name, p.c.server(), len(allowedNow), pluralWord(len(allowedNow), "directory", "directories"), p.opts.MaxJobs, pluralS(p.opts.MaxJobs))
-	go p.watchAllowedState(ctx)
+	p.logf("Runner %q is connected to %s (%d allowed %s, up to %d job%s at once)", p.opts.Name, p.c.server(), len(p.allowed), pluralWord(len(p.allowed), "directory", "directories"), p.opts.MaxJobs, pluralS(p.opts.MaxJobs))
 	for _, cl := range p.snapshotCLIs() {
 		state := "sign-in unknown"
 		if cl.SignedIn != nil {
@@ -820,9 +765,6 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 		}
 		if len(ans.Sandbox) > 0 {
 			go p.runSandboxOps(ctx, ans.Sandbox)
-		}
-		if len(ans.Allow) > 0 {
-			go p.runAllowOps(ctx, ans.Allow)
 		}
 		if ans.Job != nil {
 			p.start(ctx, ans.Job)

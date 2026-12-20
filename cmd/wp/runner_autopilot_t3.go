@@ -174,7 +174,7 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 	if len(wts) == 0 || wts[0].bare {
 		return held("no_worktree", "no worktree for this session: the repository has no main checkout to start from")
 	}
-	root, err := p.resolveDir(wts[0].path)
+	root, err := resolveDir(wts[0].path, p.allowed)
 	if err != nil {
 		return held("no_worktree", "no worktree for this session: %v", err)
 	}

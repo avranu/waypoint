@@ -392,9 +392,6 @@ type runnerInstalled struct {
 	Name              string   `json:"name,omitempty"`
 	Labels            []string `json:"labels,omitempty"`
 	Allow             []string `json:"allow,omitempty"`
-	AllowManaged      bool     `json:"allow_managed,omitempty"`
-	AllowAdded        []string `json:"allow_added,omitempty"`
-	AllowRemoved      []string `json:"allow_removed,omitempty"`
 	Env               []string `json:"env,omitempty"`
 	TrustPreTaskRepos []string `json:"trust_pretask_repos,omitempty"`
 	MaxJobs           int      `json:"max_jobs,omitempty"`

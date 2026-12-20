@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // parseAllowed turns --allow values into absolute, symlink-resolved
@@ -60,14 +58,6 @@ func inside(path, dir string) bool {
 // directory, and (once symlinks are resolved) inside an allowed one. It
 // returns the resolved path to run in.
 func resolveDir(dir string, allowed []string) (string, error) {
-	return resolveDirInCache(dir, allowed, "")
-}
-
-func (p *runnerProc) resolveDir(dir string) (string, error) {
-	return resolveDirInCache(dir, p.allowedDirs(), p.cacheDir())
-}
-
-func resolveDirInCache(dir string, allowed []string, cacheDir string) (string, error) {
 	dir = filepath.FromSlash(dir)
 	if !filepath.IsAbs(dir) {
 		return "", errors.New("the directory must be an absolute path")
@@ -78,10 +68,7 @@ func resolveDirInCache(dir string, allowed []string, cacheDir string) (string, e
 		}
 	}
 	if len(allowed) == 0 {
-		if isRunnerWorkPath(filepath.Clean(dir), cacheDir) {
-			return "", fmt.Errorf("%s is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
-		}
-		return "", fmt.Errorf("this runner allows no directories; run: %s", core.RunnerAllowCommand(dir))
+		return "", errors.New("this runner allows no directories (start it with --allow DIR)")
 	}
 	real, err := filepath.EvalSymlinks(filepath.Clean(dir))
 	if err != nil {
@@ -95,10 +82,7 @@ func resolveDirInCache(dir string, allowed []string, cacheDir string) (string, e
 			return real, nil
 		}
 	}
-	if isRunnerWorkPath(real, cacheDir) {
-		return "", fmt.Errorf("%s is a temporary runner job worktree that is removed when the job ends (use a persistent checkout or open a pull request instead)", dir)
-	}
-	return "", fmt.Errorf("%s is outside the directories this runner allows (currently allows %s); run: %s", dir, strings.Join(allowed, ", "), core.RunnerAllowCommand(dir))
+	return "", fmt.Errorf("%s is outside the directories this runner allows", dir)
 }
 
 // withinDir resolves rel (a path from a job, slash separated) under root and

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -95,50 +94,10 @@ func changeTargetDir(r *Request) (dir string, outside bool) {
 	return "", false
 }
 
-// RunnerAllowCommand formats the copy-pasteable command that adds dir to a
-// runner's allowed directories without restarting or dropping existing roots.
-func RunnerAllowCommand(dir string) string {
-	if dir == "" {
-		return "wp runner allow DIR"
-	}
-	if strings.ContainsAny(dir, " \t\n'\"\\$`!&|;()<>*?[]{}~#") {
-		return "wp runner allow " + shQuote(dir)
-	}
-	return "wp runner allow " + dir
-}
-
-// allowRemediation returns the remediation fields for a directory that rn does
-// not allow (excluding temporary runner job worktrees, which must never be
-// added to --allow). Shared by fillRunsIn and fillRunner (WP-904).
-func allowRemediation(rn *Runner, dir string) (allowDir, allowCmd string, runnerID int64, canAllow bool, blocked bool) {
-	if rn == nil || dir == "" {
-		return "", "", 0, false, false
-	}
-	clean, valid := cleanDir(dir)
-	if !valid {
-		return "", "", 0, false, false
-	}
-	if dirAllowed(clean, rn.AllowedDirs) {
-		return "", "", 0, false, false
-	}
-	if _, job := jobWorktreeSubdir(clean, rn.WorkDir); job {
-		return "", "", 0, false, false
-	}
-	return clean, RunnerAllowCommand(clean), rn.ID, canRemoteAllow(rn), true
-}
-
-// canRemoteAllow reports whether a runner's owner can add an allowed directory
-// from Waypoint. Requires an online runner that supports live allow and already
-// has at least one locally-configured --allow directory, so a checkout-only
-// runner with zero --allow dirs can never be unlocked remotely.
-func canRemoteAllow(r *Runner) bool {
-	return r != nil && r.Online && len(r.AllowedDirs) > 0 && slices.Contains(r.Features, FeatureLiveAllow)
-}
-
 // dirNotAllowedError explains why no candidate runner allows dir, naming what
-// the candidate runner(s) currently allow and the exact command to fix it—
-// except for temporary runner job worktrees, which must never be added to
-// --allow (WP-904).
+// the candidate runner(s) currently allow—except for temporary runner job
+// worktrees, which are removed when jobs end and must not be added to --allow
+// (WP-904).
 func dirNotAllowedError(dir string, candidates []*Runner) error {
 	var work []string
 	for _, r := range candidates {
@@ -152,20 +111,13 @@ func dirNotAllowedError(dir string, candidates []*Runner) error {
 		}
 	}
 	if len(candidates) == 0 {
-		return invalid("no runner allows %s (run: %s)", dir, RunnerAllowCommand(dir))
-	}
-	pick := candidates[0]
-	for _, r := range candidates {
-		if r.Online {
-			pick = r
-			break
-		}
+		return invalid("no runner allows %s (start the runner with --allow)", dir)
 	}
 	parts := make([]string, 0, len(candidates))
 	for _, r := range candidates {
 		parts = append(parts, fmt.Sprintf("%s allows %s", r.Name, orNone(r.AllowedDirs)))
 	}
-	return invalid("no runner allows %s (%s). On %s, run: %s", dir, strings.Join(parts, "; "), pick.Name, RunnerAllowCommand(dir))
+	return invalid("no runner allows %s (%s; start the runner with --allow)", dir, strings.Join(parts, "; "))
 }
 
 // jobWorktreeSubdir reports whether the clean absolute, slash-separated dir
@@ -275,26 +227,14 @@ func (s *Service) fillRunsIn(ctx context.Context, actor *Actor, list []*Request)
 				}
 				loaded = true
 			}
-			rn := runnerNamed(all, c.Machine)
-			got, err := s.commandDirOn(ctx, actor.ID(), rn, dir, repo)
+			got, err := s.commandDirOn(ctx, actor.ID(), runnerNamed(all, c.Machine), dir, repo)
 			switch {
 			case errors.Is(err, ErrNoRunner):
 				// The page says there is no runner there already.
 			case err != nil:
 				c.CantRunIn = err.Error()
-			default:
-				if got != dir {
-					c.RunsIn = got
-				}
-				if allowDir, allowCmd, runnerID, canAllow, blocked := allowRemediation(rn, got); blocked {
-					c.AllowDir = allowDir
-					c.AllowCmd = allowCmd
-					c.RunnerID = runnerID
-					c.CanAllow = canAllow
-					c.AllowedDirs = slices.Clone(rn.AllowedDirs)
-					online := rn.Online
-					c.RunnerOnline = &online
-				}
+			case got != dir:
+				c.RunsIn = got
 			}
 		}
 	}

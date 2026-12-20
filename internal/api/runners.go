@@ -29,7 +29,6 @@ func (s *Server) runnersRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/gateway/cancel", a(s.runnerGatewayCancel))
 	mux.HandleFunc("GET /api/v1/runners", a(s.listRunners))
 	mux.HandleFunc("GET /api/v1/runners/{id}", a(s.getRunner))
-	mux.HandleFunc("POST /api/v1/runners/{id}/allow", a(s.allowRunnerDir))
 	mux.HandleFunc("DELETE /api/v1/runners/{id}", a(s.deleteRunner))
 	mux.HandleFunc("GET /api/v1/runner-jobs", a(s.listRunnerJobs))
 	mux.HandleFunc("POST /api/v1/runner-jobs", a(s.enqueueRunnerJob))
@@ -139,20 +138,6 @@ func (s *Server) getRunner(w http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, err
 	}
 	return s.svc.GetRunner(r.Context(), actorFrom(r), id)
-}
-
-func (s *Server) allowRunnerDir(w http.ResponseWriter, r *http.Request) (any, error) {
-	id, err := pathID(r, "id")
-	if err != nil {
-		return nil, err
-	}
-	var in struct {
-		Dir string `json:"dir"`
-	}
-	if err := decode(r, &in); err != nil {
-		return nil, err
-	}
-	return s.svc.AllowRunnerDir(r.Context(), actorFrom(r), id, in.Dir)
 }
 
 func (s *Server) deleteRunner(w http.ResponseWriter, r *http.Request) (any, error) {

@@ -84,15 +84,6 @@ export interface RequestCell {
   runs_in?: string
   /** why there is nowhere to run it, then */
   cant_run_in?: string
-  /** directory outside the runner's --allow roots, with exact fix command (WP-904) */
-  allow_dir?: string
-  allow_cmd?: string
-  runner_id?: number
-  can_allow?: boolean
-  /** what that runner allows now and whether it is online: the cell's
-   * machine can be another than the request's runner */
-  allowed_dirs?: string[]
-  runner_online?: boolean
   /** newest first */
   runs: CellRun[]
 }
@@ -231,15 +222,12 @@ export interface WRequest {
   safety?: RequestSafety
   can_decide: boolean
   runner?: {
-    id?: number
     machine: string
     online: boolean
     dir?: string
     allowed?: boolean
     job_worktree?: boolean
     allowed_dirs?: string[]
-    allow_cmd?: string
-    can_allow?: boolean
   }
   created_at: string
   updated_at: string
