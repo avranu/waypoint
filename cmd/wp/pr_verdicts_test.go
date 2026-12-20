@@ -108,23 +108,27 @@ func TestPRVerdictVerbsTakeEveryKindOfID(t *testing.T) {
 		t.Errorf("wp pr fixed c1 280: %+v", calls)
 	}
 
-	// Mixed ids under --json emit one valid JSON array, never concatenated documents.
+	// Mixed ids under --json emit one valid JSON array of object elements (5327.8).
 	for _, argv := range [][]string{
 		{"pr", "dismiss", "c1", "280", "-m", "n", "--json"},
 		{"pr", "ack", "c1", "12.1", "--accept", "--json"},
 		{"pr", "fixed", "c1", "12.1", "--json"},
 	} {
 		out := do(argv...)
-		var arr []json.RawMessage
-		if err := json.Unmarshal([]byte(out), &arr); err != nil || len(arr) < 2 {
-			t.Errorf("wp %s: want one JSON array, got err=%v out=%q", strings.Join(argv, " "), err, out)
+		var arr []map[string]any
+		if err := json.Unmarshal([]byte(out), &arr); err != nil || len(arr) < 2 || arr[0]["id"] != "c1" {
+			t.Errorf("wp %s: want JSON array of objects starting with c1, got err=%v out=%q", strings.Join(argv, " "), err, out)
 		}
 	}
 
-	// Audit-finding ack states & bot-finding ack/fixed paths (5328.16, 5328.24).
+	// Audit-finding ack states & bot-finding ack/fixed paths (5328.16, 5328.24, 5327.10).
 	do("pr", "ack", "12.1", "--accept")
 	if len(calls) != 1 || calls[0].path != "/api/v1/audits/findings" || calls[0].body["state"] != "confirmed" {
 		t.Errorf("wp pr ack 12.1 --accept: %+v", calls)
+	}
+	do("pr", "ack", "12.1", "--dismiss", "-m", "false positive")
+	if len(calls) != 1 || calls[0].path != "/api/v1/audits/findings" || calls[0].body["state"] != "rejected" {
+		t.Errorf("wp pr ack 12.1 --dismiss: %+v", calls)
 	}
 	do("pr", "ack", "280", "--accept")
 	if len(calls) != 1 || calls[0].path != "/api/v1/review-comments/ack" || ids(calls[0]) != "f280" || calls[0].body["verdict"] != "accepted" {

@@ -655,19 +655,20 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 // the note, as dismissing the comment (`wp pr dismiss c10806`) does. A
 // comment already settled keeps its verdict (WP-2619).
 func (s *Service) dismissFindingComments(ctx context.Context, t *tx, prID, findingID int64, note string, by rcBy, round int) error {
-	rows, err := t.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, findingID)
+	rows, err := t.QueryContext(ctx, `SELECT id, verdict, note FROM review_comments WHERE finding_id = ? AND gone_at IS NULL ORDER BY id`, findingID)
 	if err != nil {
 		return err
 	}
 	var ids []int64
 	for rows.Next() {
 		var id int64
-		var verdict string
-		if err := rows.Scan(&id, &verdict); err != nil {
+		var verdict, existingNote string
+		if err := rows.Scan(&id, &verdict, &existingNote); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		if !slices.Contains([]string{VerdictFixed, VerdictVerified, VerdictDismissed, VerdictRejected, VerdictResolved, VerdictDeferred}, verdict) {
+		settled := slices.Contains(settlingVerdicts, verdict) && (verdict != VerdictPartial || existingNote != "")
+		if !settled {
 			ids = append(ids, id)
 		}
 	}

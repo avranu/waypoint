@@ -299,6 +299,26 @@ func TestAgentDismissFindingGuardsPersonVerdictAndSettledState(t *testing.T) {
 	}
 }
 
+// DismissFinding preserves an already-settled VerdictPartial comment (5327.3).
+func TestDismissFindingPreservesPartialCommentVerdict(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	fnd, rc := findingOnForge(t, se)
+	agent := agentActorFor(se.admin, "anthropic/claude-opus-5-5")
+	if _, err := se.s.AckReviewComments(se.ctx, agent, AckInput{IDs: []string{rc.Ref}, Verdict: VerdictPartial, Note: "Taking the nil guard."}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.DismissFinding(se.ctx, se.admin, fnd.ID, "rest is fine"); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if got := se.comment(rc.Ref); got.Verdict != VerdictPartial || got.Note != "Taking the nil guard." {
+		t.Errorf("comment after dismissing finding with partial verdict = %s (%q), want partial preserved", got.Verdict, got.Note)
+	}
+}
+
 // Dismissing a blocking finding via its cNNN comment refreshes the review gate
 // immediately (afterCommentChange -> checkPR).
 func TestDismissReviewCommentsRefreshesReviewGate(t *testing.T) {

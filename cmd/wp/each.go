@@ -46,60 +46,12 @@ func numberPrefix(s string) string {
 // rest: it is reported on stderr with the target, and the command exits 1
 // at the end. gap puts a blank line between long outputs (wp show's).
 func (c *cli) each(targets []string, gap bool, do func(target string) error) error {
-	if len(targets) == 1 {
-		return do(targets[0])
-	}
-	failed := 0
-	var results []json.RawMessage
-	realOut := c.out
-	if c.asJSON {
-		defer func() { c.out = realOut }()
-	}
+	steps := make([]cliStep, len(targets))
 	for i, t := range targets {
-		if gap && i > 0 && !c.asJSON {
-			c.println()
-		}
-		var buf bytes.Buffer
-		if c.asJSON {
-			c.out = &buf
-		}
-		err := do(t)
-		if c.asJSON {
-			c.out = realOut
-			if b := bytes.TrimSpace(buf.Bytes()); len(b) > 0 {
-				if json.Valid(b) {
-					results = append(results, json.RawMessage(b))
-				} else if q, merr := json.Marshal(string(b)); merr == nil {
-					results = append(results, q)
-				}
-			}
-		}
-		if err == nil {
-			continue
-		}
-		if errors.Is(err, errHelpShown) {
-			return err
-		}
-		failed++
-		var ec exitCode
-		if !errors.As(err, &ec) {
-			fmt.Fprintf(c.err, "wp %s: %s: %v\n", c.cur.path(), t, err)
-		}
+		t := t
+		steps[i] = cliStep{label: t, run: func() error { return do(t) }}
 	}
-	if c.asJSON {
-		if results == nil {
-			results = []json.RawMessage{}
-		}
-		b, err := json.MarshalIndent(results, "", "  ")
-		if err != nil {
-			return err
-		}
-		c.println(string(b))
-	}
-	if failed > 0 {
-		return exitCode(1)
-	}
-	return nil
+	return c.runSteps(steps, gap, false)
 }
 
 type cliStep struct {
@@ -107,9 +59,14 @@ type cliStep struct {
 	run   func() error
 }
 
-// eachStep runs steps in turn like each, flattening JSON array outputs into
-// one valid JSON array under --json and preserving usageError exit codes.
+// eachStep runs heterogeneous steps in turn, flattening JSON array outputs into
+// one valid JSON array under --json. Callers validate usage errors up front
+// before invoking eachStep so no partial state is mutated before failing.
 func (c *cli) eachStep(steps []cliStep) error {
+	return c.runSteps(steps, false, true)
+}
+
+func (c *cli) runSteps(steps []cliStep, gap, flatten bool) error {
 	if len(steps) == 0 {
 		return nil
 	}
@@ -122,7 +79,10 @@ func (c *cli) eachStep(steps []cliStep) error {
 	if c.asJSON {
 		defer func() { c.out = realOut }()
 	}
-	for _, st := range steps {
+	for i, st := range steps {
+		if gap && i > 0 && !c.asJSON {
+			c.println()
+		}
 		var buf bytes.Buffer
 		if c.asJSON {
 			c.out = &buf
@@ -133,7 +93,7 @@ func (c *cli) eachStep(steps []cliStep) error {
 			if b := bytes.TrimSpace(buf.Bytes()); len(b) > 0 {
 				if json.Valid(b) {
 					var arr []json.RawMessage
-					if b[0] == '[' && json.Unmarshal(b, &arr) == nil {
+					if flatten && b[0] == '[' && json.Unmarshal(b, &arr) == nil {
 						results = append(results, arr...)
 					} else {
 						results = append(results, json.RawMessage(b))
@@ -147,15 +107,6 @@ func (c *cli) eachStep(steps []cliStep) error {
 			continue
 		}
 		if errors.Is(err, errHelpShown) {
-			return err
-		}
-		var ue usageError
-		if errors.As(err, &ue) {
-			if c.asJSON && len(results) > 0 {
-				if b, merr := json.MarshalIndent(results, "", "  "); merr == nil {
-					c.println(string(b))
-				}
-			}
 			return err
 		}
 		failed++

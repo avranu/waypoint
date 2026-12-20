@@ -336,6 +336,12 @@ func cmdPRAck(c *cli, args []string) error {
 	if verdict != "accepted" && verdict != "fixed" && strings.TrimSpace(*note) == "" {
 		return c.usage("say why with -m: it is the reply on the comment")
 	}
+	var fixSHA string
+	if verdict == "fixed" && len(refs.serverIDs()) > 0 {
+		if fixSHA, err = c.fixHeadSHA(); err != nil {
+			return err
+		}
+	}
 	var steps []cliStep
 	if verdict == "rejected" || verdict == "dismissed" {
 		// A bot's finding is dismissed itself: its comment, thread and the
@@ -354,7 +360,7 @@ func cmdPRAck(c *cli, args []string) error {
 		case "fixed":
 			steps = append(steps, cliStep{
 				label: strings.Join(ids, ", "),
-				run:   func() error { return c.markCommentsFixed(ids, *note) },
+				run:   func() error { return c.markCommentsFixed(ids, *note, fixSHA) },
 			})
 		case "dismissed":
 			steps = append(steps, cliStep{
@@ -405,11 +411,18 @@ func cmdPRFixed(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
+	ids := refs.serverIDs()
+	var fixSHA string
+	if len(ids) > 0 {
+		if fixSHA, err = c.fixHeadSHA(); err != nil {
+			return err
+		}
+	}
 	var steps []cliStep
-	if ids := refs.serverIDs(); len(ids) > 0 {
+	if len(ids) > 0 {
 		steps = append(steps, cliStep{
 			label: strings.Join(ids, ", "),
-			run:   func() error { return c.markCommentsFixed(ids, *note) },
+			run:   func() error { return c.markCommentsFixed(ids, *note, fixSHA) },
 		})
 	}
 	for _, ref := range refs.audits {
@@ -431,12 +444,17 @@ func (c *cli) markAudit(ref, state, note string) error {
 	return c.emit(raw, func() string { return fmt.Sprintf("Marked %s %s.", ref, state) })
 }
 
-func (c *cli) markCommentsFixed(ids []string, note string) error {
+// fixHeadSHA checks that tracked changes are committed and returns HEAD.
+func (c *cli) fixHeadSHA() (string, error) {
 	sha, _ := localGit("rev-parse", "HEAD")
 	if dirty, err := localGit("status", "--porcelain", "--untracked-files=no"); err == nil && strings.TrimSpace(dirty) != "" {
-		return c.usage("commit the fix first: there are uncommitted changes here")
+		return "", c.usage("commit the fix first: there are uncommitted changes here")
 	}
-	raw, err := c.call("POST", "/api/v1/review-comments/fixed", map[string]any{"ids": ids, "note": note, "sha": strings.TrimSpace(sha)})
+	return strings.TrimSpace(sha), nil
+}
+
+func (c *cli) markCommentsFixed(ids []string, note, sha string) error {
+	raw, err := c.call("POST", "/api/v1/review-comments/fixed", map[string]any{"ids": ids, "note": note, "sha": sha})
 	if err != nil {
 		return err
 	}
