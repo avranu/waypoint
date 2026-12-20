@@ -56,7 +56,7 @@ func (s *Service) HealthSnapshot(ctx context.Context, actor *Actor, projectRef s
 	}, nil
 }
 
-func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, projectKey string, windowDays int, includeServerWide bool) periodicreview.Snapshot {
+func (s *Service) buildHealthSnapshot(ctx context.Context, projectID int64, projectKey string, windowDays int, includeServerWide bool) periodicreview.Snapshot {
 	now := s.now()
 	nowMS := now.UnixMilli()
 	if windowDays <= 0 {
@@ -81,33 +81,75 @@ func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, pr
 		}
 	}
 
-	s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, includeServerWide, &snap.CI, recordErr)
-	s.collectProblemsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Problems, &snap.Usage, recordErr)
-	s.collectDuplicatesSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Duplicates, recordErr)
-	s.collectStrandedSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Stranded, recordErr)
-	s.collectForgeSyncSnapshot(ctx, projectID, nowMS, includeServerWide, &snap.ForgeSync, recordErr)
-	s.collectReviewsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Reviews, recordErr)
+	// Each collector runs under its own deadline, derived from the snapshot's.
+	// A statement that hits it fails through recordErr; the rest still run, and
+	// the snapshot returns what it has once its own deadline passes.
+	collect := func(name string, fn func(ctx context.Context)) {
+		cctx, cancel := context.WithTimeout(ctx, s.snapshots.perCollector())
+		defer cancel()
+		start := time.Now()
+		fn(cctx)
+		err := cctx.Err()
+		if err != nil {
+			recordErr("snapshot."+name, fmt.Errorf("collector stopped: %w", err))
+		}
+		if d := time.Since(start); d >= 5*time.Second || err != nil {
+			s.log.InfoContext(ctx, "periodic review snapshot collector", "collector", name, "ms", d.Milliseconds(), "err", err)
+		}
+	}
+
+	// The CI board read waits on the forge for up to ciReadTimeout, longer than
+	// a collector's deadline; it runs before the CI collector's clock starts so
+	// a slow forge doesn't leave the collector's statements no time.
+	runningRuns, runningErr := s.ciRunningRuns(ctx, projectID)
+
+	collect("ci", func(ctx context.Context) {
+		s.collectCISnapshot(ctx, projectID, nowMS, cutoffMS, cutoff24hMS, includeServerWide, runningRuns, runningErr, &snap.CI, recordErr)
+	})
+	collect("problems", func(ctx context.Context) {
+		s.collectProblemsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Problems, &snap.Usage, recordErr)
+	})
+	collect("duplicates", func(ctx context.Context) {
+		s.collectDuplicatesSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Duplicates, recordErr)
+	})
+	collect("stranded", func(ctx context.Context) {
+		s.collectStrandedSnapshot(ctx, projectID, nowMS, cutoff24hMS, &snap.Stranded, recordErr)
+	})
+	collect("forge_sync", func(ctx context.Context) {
+		s.collectForgeSyncSnapshot(ctx, projectID, nowMS, includeServerWide, &snap.ForgeSync, recordErr)
+	})
+	collect("reviews", func(ctx context.Context) {
+		s.collectReviewsSnapshot(ctx, projectID, nowMS, cutoffMS, includeServerWide, &snap.Reviews, recordErr)
+	})
 	if snap.ForgeSync.StaleWaypointRepos > snap.Reviews.ForgeSyncLagging {
 		snap.Reviews.ForgeSyncLagging = snap.ForgeSync.StaleWaypointRepos
 	}
-	s.collectRequestsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Requests, recordErr)
+	collect("requests", func(ctx context.Context) {
+		s.collectRequestsSnapshot(ctx, projectID, nowMS, cutoffMS, &snap.Requests, recordErr)
+	})
 	if includeServerWide {
-		s.collectResourcesSnapshot(ctx, &snap.Resources)
+		collect("resources", func(ctx context.Context) { s.collectResourcesSnapshot(ctx, &snap.Resources) })
 	}
-	s.collectUsageSnapshot(ctx, projectID, nowMS, cutoffMS, windowDays, includeServerWide, &snap.Usage, recordErr)
-	s.collectBacklogSnapshot(ctx, projectID, nowMS, &snap.Backlog, recordErr)
+	collect("usage", func(ctx context.Context) {
+		s.collectUsageSnapshot(ctx, projectID, nowMS, cutoffMS, windowDays, includeServerWide, &snap.Usage, recordErr)
+	})
+	collect("backlog", func(ctx context.Context) {
+		s.collectBacklogSnapshot(ctx, projectID, nowMS, &snap.Backlog, recordErr)
+	})
 
-	cfg, _, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, projectID)
-	if cfgErr != nil {
-		recordErr("heartbeats", cfgErr)
-	} else {
+	collect("heartbeats", func(ctx context.Context) {
+		cfg, _, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, projectID)
+		if cfgErr != nil {
+			recordErr("heartbeats", cfgErr)
+			return
+		}
 		hbs, hbErr := s.collectPeriodicHeartbeats(ctx, projectID, cfg, now)
 		if hbErr != nil {
 			recordErr("heartbeats", hbErr)
 		} else {
 			snap.Heartbeats = hbs
 		}
-	}
+	})
 
 	periodicreview.DetectAnomalies(&snap)
 	return snap
@@ -117,6 +159,7 @@ func (s *Service) collectCISnapshot(
 	ctx context.Context,
 	projectID, nowMS, cutoffMS, cutoff24hMS int64,
 	includeServerWide bool,
+	runningRuns int, runningErr error,
 	out *periodicreview.CISnapshot,
 	recordErr func(string, error),
 ) {
@@ -134,9 +177,10 @@ func (s *Service) collectCISnapshot(
 	recordErr("ci.queued_runs", err)
 
 	// What runs now, however long ago it started, comes from the CI board's read
-	// of the forge: ci_runs keeps finished runs only (recordCIRuns).
-	out.RunningRuns, err = s.ciRunningRuns(ctx, projectID)
-	recordErr("ci.running_runs", err)
+	// of the forge (ciRunningRuns, read by the caller): ci_runs keeps finished
+	// runs only (recordCIRuns).
+	out.RunningRuns = runningRuns
+	recordErr("ci.running_runs", runningErr)
 
 	// Finished runs of the last 24h, and how many of them failed.
 	err = s.db.R.QueryRowContext(ctx, `
@@ -657,19 +701,31 @@ func (s *Service) collectDuplicatesSnapshot(
 		}
 	}
 
-	// Issues linked to >1 open/draft pull_requests via external_links.
+	// Issues linked to >1 open/draft pull_requests via external_links. A link
+	// names its pull request by url or by repo and number; each is looked up by
+	// its own index (an OR in the join made SQLite scan pull_requests per link).
 	rows, err = s.db.R.QueryContext(ctx, `
-		SELECT p.key || '-' || i.number, COUNT(DISTINCT pr.id), group_concat(DISTINCT pr.number)
-		FROM external_links el
-		JOIN issues i ON i.id = el.issue_id
+		SELECT p.key || '-' || i.number, COUNT(*), group_concat(DISTINCT m.number)
+		FROM issues i
 		JOIN projects p ON p.id = i.project_id
-		JOIN pull_requests pr ON el.kind = 'pull'
-			AND (el.url = pr.url OR (lower(el.repo) = lower(pr.repo) AND el.number = pr.number))
-		WHERE i.project_id = ? AND pr.state IN ('open', 'draft')
+		JOIN (
+			SELECT el.issue_id AS issue_id, pr.id AS pr_id, pr.number AS number
+			FROM issues i2
+			JOIN external_links el ON el.issue_id = i2.id AND el.kind = 'pull'
+			JOIN pull_requests pr ON pr.url = el.url
+			WHERE i2.project_id = ? AND pr.state IN ('open', 'draft')
+			UNION
+			SELECT el.issue_id, pr.id, pr.number
+			FROM issues i2
+			JOIN external_links el ON el.issue_id = i2.id AND el.kind = 'pull'
+			JOIN pull_requests pr ON pr.repo = el.repo COLLATE NOCASE AND pr.number = el.number
+			WHERE i2.project_id = ? AND pr.state IN ('open', 'draft')
+		) m ON m.issue_id = i.id
+		WHERE i.project_id = ?
 		GROUP BY i.id
-		HAVING COUNT(DISTINCT pr.id) > 1
-		ORDER BY COUNT(DISTINCT pr.id) DESC, i.number ASC`,
-		projectID,
+		HAVING COUNT(*) > 1
+		ORDER BY COUNT(*) DESC, i.number ASC`,
+		projectID, projectID, projectID,
 	)
 	if err != nil {
 		recordErr("duplicates.prs", err)
@@ -1146,9 +1202,15 @@ func (s *Service) collectReviewsSnapshot(
 			AND NOT EXISTS (SELECT 1 FROM work_log wl WHERE wl.issue_id = i.id AND wl.kind = 'review')
 			AND NOT EXISTS (
 				SELECT 1 FROM external_links el
-				JOIN pull_requests p ON el.kind = 'pull' AND (el.url = p.url OR (lower(el.repo) = lower(p.repo) AND el.number = p.number))
+				JOIN pull_requests p ON p.url = el.url
 				JOIN code_audits ca ON ca.pr_id = p.id
-				WHERE el.issue_id = i.id
+				WHERE el.issue_id = i.id AND el.kind = 'pull'
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM external_links el
+				JOIN pull_requests p ON p.repo = el.repo COLLATE NOCASE AND p.number = el.number
+				JOIN code_audits ca ON ca.pr_id = p.id
+				WHERE el.issue_id = i.id AND el.kind = 'pull'
 			)`,
 		projectID, cutoffMS,
 	).Scan(&out.Adversarial.ActiveTasksNoReview)
@@ -1951,26 +2013,49 @@ func (s *Service) latestPeriodicSnapshot(ctx context.Context, projectID int64, c
 	}
 	done := periodicreview.StatusDone
 	args = append(args, done, periodicreview.StatusQuiet, done, done)
-	var raw string
 	// #nosec G202 -- cadenceCond is a fixed condition; values are bound
-	err := s.db.R.QueryRowContext(ctx, `
+	rows, err := s.db.R.QueryContext(ctx, `
 		SELECT snapshot_json
 		FROM periodic_review_runs
 		WHERE project_id = ?`+cadenceCond+` AND status IN (?, ?)
 		ORDER BY status = ? DESC,
 			CASE WHEN status = ? THEN -started_at ELSE started_at END,
 			id DESC
-		LIMIT 1`,
+		LIMIT 5`,
 		args...,
-	).Scan(&raw)
-	if err != nil || strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+	)
+	if err != nil {
 		return nil
 	}
+	defer func() { _ = rows.Close() }()
 	var snap periodicreview.Snapshot
-	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
-		return nil
+	found := false
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil
+		}
+		if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+			continue
+		}
+		var cand periodicreview.Snapshot
+		if err := json.Unmarshal([]byte(raw), &cand); err != nil {
+			continue
+		}
+		if cand.CapturedAt.IsZero() && cand.ProjectKey == "" {
+			continue
+		}
+		// A snapshot cut by a deadline holds zero or partial counts; as a
+		// baseline it would report real counts as new (WP-2608).
+		if slices.ContainsFunc(cand.Errors, func(ce periodicreview.CheckError) bool {
+			return strings.HasPrefix(ce.Source, "snapshot")
+		}) {
+			continue
+		}
+		snap, found = cand, true
+		break
 	}
-	if snap.CapturedAt.IsZero() && snap.ProjectKey == "" {
+	if !found {
 		return nil
 	}
 	if !includeServerWide {

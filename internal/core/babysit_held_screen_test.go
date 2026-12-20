@@ -23,8 +23,9 @@ func TestHeldSettle(t *testing.T) {
 		{heldAnswer{Decision: heldAllow, Weakens: true, InScope: true, ClaimsVerified: true}, heldReject},
 		{heldAnswer{Decision: heldSplitCI, ClaimsVerified: true, CITaskTitle: "x"}, heldSplitCI},
 		{heldAnswer{Decision: heldSplitCI, CITaskTitle: "x"}, heldReject},
-		{heldAnswer{Decision: heldEscalate, Weakens: true, ClaimsVerified: true}, heldEscalate},
-		{heldAnswer{Decision: heldEscalate, Weakens: true}, heldReject},
+		{heldAnswer{Decision: heldEscalate, Weakens: true, ClaimsVerified: true, PolicyCategory: heldPolicyRemoveRequiredCheck}, heldEscalate},
+		{heldAnswer{Decision: heldEscalate, Weakens: true, ClaimsVerified: true}, heldReject},
+		{heldAnswer{Decision: heldEscalate, Weakens: true, PolicyCategory: heldPolicyRemoveRequiredCheck}, heldReject},
 		{heldAnswer{Decision: heldReject, ClaimsVerified: true, InScope: true}, heldReject},
 		{heldAnswer{Decision: "push", ClaimsVerified: true, InScope: true}, heldReject},
 	} {

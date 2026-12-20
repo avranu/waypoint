@@ -1,4 +1,4 @@
-package core
+package egress
 
 import (
 	"context"
@@ -13,14 +13,14 @@ import (
 	"git.jmann.me/claude/waypoint/internal/tracing"
 )
 
-// EgressPolicy says which addresses outbound requests may reach.
-type EgressPolicy struct {
+// Policy says which addresses outbound requests may reach.
+type Policy struct {
 	BlockPrivate  bool // RFC 1918, ULA, CGNAT (Tailscale) ranges
 	AllowLoopback bool // for tests and single-host setups
 }
 
-// ErrEgressBlocked is returned when a URL resolves to a refused address.
-var ErrEgressBlocked = errors.New("address not allowed")
+// ErrBlocked is returned when a URL resolves to a refused address.
+var ErrBlocked = errors.New("address not allowed")
 
 var (
 	cgnat = netip.MustParsePrefix("100.64.0.0/10")
@@ -45,9 +45,10 @@ func embeddedIPv4(ip netip.Addr) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func (p EgressPolicy) allowed(ip netip.Addr) bool {
+// Allowed reports whether outbound requests may dial ip under p.
+func (p Policy) Allowed(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	if v4, ok := embeddedIPv4(ip); ok && !p.allowed(v4) {
+	if v4, ok := embeddedIPv4(ip); ok && !p.Allowed(v4) {
 		return false
 	}
 	switch {
@@ -62,19 +63,19 @@ func (p EgressPolicy) allowed(ip netip.Addr) bool {
 	return true
 }
 
-// client returns an HTTP client that checks every address it dials (after
+// Client returns an HTTP client that checks every address it dials (after
 // DNS, so rebinding can't sneak past) and never follows redirects. A request
 // has timeout for all of it, the body included.
-func (p EgressPolicy) client(timeout time.Duration) *http.Client {
+func (p Policy) Client(timeout time.Duration) *http.Client {
 	return p.newClient(timeout, timeout)
 }
 
-// streamClient is client for calls whose body may stream for longer than
+// StreamClient is Client for calls whose body may stream for longer than
 // any fixed limit, a model's answer: the response's headers must come
 // within headers, and the request's context bounds the rest, so every
 // request needs a deadline. The dial and TLS limits, the address checks and
-// the refused redirects are client's.
-func (p EgressPolicy) streamClient(headers time.Duration) *http.Client {
+// the refused redirects are Client's.
+func (p Policy) StreamClient(headers time.Duration) *http.Client {
 	return p.newClient(0, headers)
 }
 
@@ -87,13 +88,13 @@ const (
 	egressHTTP2PingTimeout     = 15 * time.Second
 )
 
-func (p EgressPolicy) newClient(timeout, headers time.Duration) *http.Client {
+func (p Policy) newClient(timeout, headers time.Duration) *http.Client {
 	d := &net.Dialer{
 		Timeout: 10 * time.Second,
 		Control: func(network, address string, _ syscall.RawConn) error {
 			ap, err := netip.ParseAddrPort(address)
-			if err != nil || !p.allowed(ap.Addr()) {
-				return ErrEgressBlocked
+			if err != nil || !p.Allowed(ap.Addr()) {
+				return ErrBlocked
 			}
 			return nil
 		},
@@ -134,7 +135,7 @@ func PublicError(err error) string {
 	var dnsErr *net.DNSError
 	var netErr net.Error
 	switch {
-	case errors.Is(err, ErrEgressBlocked):
+	case errors.Is(err, ErrBlocked):
 		return "that address is not allowed"
 	case errors.As(err, &dnsErr):
 		return "host not found"

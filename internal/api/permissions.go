@@ -118,6 +118,7 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/worklog/triage":                                      core.PermIssuesRead,
 	"GET /api/v1/worklog/stakes":                                      core.PermIssuesRead,
 	"GET /api/v1/worklog/quota-skips":                                 core.PermIssuesRead,
+	"GET /api/v1/worklog/coverage":                                    core.PermIssuesRead,
 	"GET /api/v1/tags":                                                core.PermIssuesRead,
 	"GET /api/v1/projects":                                            core.PermIssuesRead,
 	"GET /api/v1/projects/{key}":                                      core.PermIssuesRead,

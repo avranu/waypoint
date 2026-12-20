@@ -154,3 +154,64 @@ func TestCLIPRSupersede(t *testing.T) {
 		t.Fatalf("expected forge ClosePR called once, got %d", closedCount)
 	}
 }
+
+func TestCLIPRDuplicateMergeAndLinkWarning(t *testing.T) {
+	e := newEnv(t)
+	me := e.login()
+	fg := &supersedeForge{}
+	e.svc.Forges = fg
+	prRepo(t, e, me)
+	ctx := context.Background()
+	forges, err := e.svc.ListForges(ctx, me)
+	if err != nil || len(forges) == 0 {
+		t.Fatalf("forges: %v %v", forges, err)
+	}
+	if _, err := e.svc.SetForgePeople(ctx, me, forges[0].ID, []core.ForgePersonInput{{Login: "robin", User: me.User.Username}}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed sibling PR #4 on a distinct non-stacked branch into main.
+	payload, _ := json.Marshal(map[string]any{"action": "opened", "repository": map[string]any{"full_name": "robin/waypoint"},
+		"pull_request": map[string]any{"number": 4, "title": "Sibling 4", "state": "open",
+			"html_url": "https://git.example.com/robin/waypoint/pulls/4", "user": map[string]string{"login": "robin"},
+			"head": map[string]string{"ref": "b4", "sha": "abc1234def"}, "base": map[string]string{"ref": "main"}}})
+	secret, _ := e.svc.ForgeSecret(ctx, me, forges[0].ID)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(payload)
+	h := http.Header{}
+	h.Set("X-Forgejo-Event", "pull_request")
+	h.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	if err := e.svc.HandleForgeWebhook(ctx, forges[0].ID, h, payload); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+	gitRepo(t, "git@git.example.com:robin/waypoint.git")
+
+	iss, err := e.svc.CreateIssue(ctx, me, core.IssueInput{Project: "WAYP", Title: "Duplicate CLI test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Link #3 cleanly (no warning).
+	out1 := e.wp("pr", "link", "3", iss.Key)
+	if strings.Contains(out1, "Warning:") {
+		t.Fatalf("first link had unexpected warning: %q", out1)
+	}
+	// Link #4 via `wp link KEY URL` also surfaces the duplicate warning (Audit #4950.9).
+	outLink := e.wp("link", iss.Key, "https://git.example.com/robin/waypoint/pulls/4")
+	if !strings.Contains(outLink, "Warning:") || !strings.Contains(outLink, "wp pr supersede 3 --by 4") {
+		t.Fatalf("wp link missing duplicate warning: %q", outLink)
+	}
+	// Link #4 via `wp pr link` -> warns about duplicate sibling #3 with wp pr supersede hint.
+	out2 := e.wp("pr", "link", "4", iss.Key)
+	if !strings.Contains(out2, "Warning:") || !strings.Contains(out2, "wp pr supersede 3 --by 4") {
+		t.Fatalf("second link missing duplicate warning: %q", out2)
+	}
+	// Arming #4 without --allow-duplicate is refused.
+	if out, code := e.run("pr", "merge", "4", "--when-ready"); code != 1 || !strings.Contains(out, "wp pr supersede 3 --by 4") || !strings.Contains(out, "--allow-duplicate") {
+		t.Fatalf("duplicate merge --when-ready: code=%d out=%q", code, out)
+	}
+	// Arming #4 with --allow-duplicate succeeds.
+	armOut := e.wp("pr", "merge", "4", "--when-ready", "--allow-duplicate")
+	if !strings.Contains(armOut, "will merge when it is ready") {
+		t.Fatalf("merge --when-ready --allow-duplicate output: %q", armOut)
+	}
+}

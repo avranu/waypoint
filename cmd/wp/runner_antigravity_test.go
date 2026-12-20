@@ -117,3 +117,45 @@ func TestAntigravityDriverErrorAndSizeLimit(t *testing.T) {
 		t.Errorf("expected error when agy exits without a result event")
 	}
 }
+
+// WP-2566 / WP-2617: repeated JSON blocks or prose braces still produce a
+// schema-matching structured answer from the last complete object.
+func TestAntigravityDriverRepeatedAnswer(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "job3-work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := agyReadGuard
+	t.Cleanup(func() { agyReadGuard = old })
+	agyReadGuard = func() error { return nil }
+	d, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", JSONSchema: `{"type":"object","required":["summary","findings"]}`}, "hi", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := "{\"findings\":[],\"summary\":\"first\"} ```json { \"summary\": \"second\", \"findings\": [] } ``` Blocked: finish denied. ```json { \"summary\": \"last\", \"findings\": [] } ```"
+	line, _ := json.Marshal(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "c", "status": "SUCCESS", "response": resp, "structured_output": nil}})
+	d.line(line, newLogSink())
+	_, structured, _, err := d.finish(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Summary  string `json:"summary"`
+		Findings []any  `json:"findings"`
+	}
+	if err := json.Unmarshal(structured, &got); err != nil || got.Summary != "last" {
+		t.Errorf("structured = %s (%v), want the last object", structured, err)
+	}
+	for resp, want := range map[string]string{
+		"{\"findings\":[],\"summary\":\"whole\"} then {\"summary\":\"tail\"}": "whole",
+		"{\"findings\":[]} then {\"summary\":\"tail\"}":                       "",
+	} {
+		line, _ := json.Marshal(map[string]any{"event": "result", "result": map[string]any{"status": "SUCCESS", "response": resp}})
+		d.line(line, newLogSink())
+		_, structured, _, err := d.finish(nil)
+		got.Summary = ""
+		if err != nil || (want == "") != (structured == nil) || (structured != nil && (json.Unmarshal(structured, &got) != nil || got.Summary != want)) {
+			t.Errorf("%s: structured = %s (%v), want summary %q", resp, structured, err, want)
+		}
+	}
+}

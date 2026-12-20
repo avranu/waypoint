@@ -100,6 +100,12 @@ type agentJob struct {
 	// Helpers, for an audit: the Haiku checks run around its model in the
 	// same checkout (runner_helpers.go, WP-1320).
 	Helpers *auditHelpers `json:"helpers,omitempty"`
+	// WarmKey, ResumeSession, and WarmTTLSecs, for a read-only audit (WP-2571,
+	// WP-ADR178): reuse a warm worktree and CLI session while the provider's
+	// prompt cache is still warm, and reap it once cold.
+	WarmKey       string `json:"warm_key,omitempty"`
+	ResumeSession string `json:"resume_session,omitempty"`
+	WarmTTLSecs   int    `json:"warm_ttl_secs,omitempty"`
 	// WorkTimeout (seconds) is how long the agent may work, not counting
 	// the time its commands wait for a machine-wide slot; the claim's
 	// timeout limits the whole run. 0: no separate limit (WP-1618).

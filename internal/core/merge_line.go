@@ -635,6 +635,11 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		}
 		st.Merged = m
 		if m == len(st.Heads) {
+			if st.RerunAt != 0 && st.FlakeRerun != "" {
+				if st.State == stackPassed || st.State == stackReady || (st.State == stackRunning && s.pollCand(ctx, ls.f, st).state == candPassed) {
+					s.candFlakeProven(ctx, st)
+				}
+			}
 			if err := s.candEnd(ctx, ls.f, st, stackMerged, endMerged, "every head merged"); err != nil {
 				return fmt.Errorf("end a merged candidate: %w", err)
 			}
@@ -643,6 +648,9 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0}
 		switch st.State {
 		case stackPassed, stackReady:
+			if st.RerunAt != 0 && st.FlakeRerun != "" {
+				s.candFlakeProven(ctx, st)
+			}
 			if s.now().Sub(st.CreatedAt) >= stackMergeCeiling {
 				ls.polls[st.ID] = candPoll{state: candLost, reason: endLost, note: "it passed but hadn't merged " + fmtMinutes(stackMergeCeiling) + " after it was made"}
 				c.State = candLost
@@ -837,13 +845,17 @@ func (s *Service) pollCand(ctx context.Context, f *Forge, st *queueStack) candPo
 	case why != "":
 		return candPoll{state: candLost, reason: endNoMerge, note: why}
 	}
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET state = ?, tree = ?, run_url = ? WHERE id = ? AND state = ? AND ended_at IS NULL`,
-		stackPassed, tree, runURL, st.ID, stackRunning); err != nil {
+	res, err := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET state = ?, tree = ?, run_url = ? WHERE id = ? AND state = ? AND ended_at IS NULL`,
+		stackPassed, tree, runURL, st.ID, stackRunning)
+	if err != nil {
 		s.log.WarnContext(ctx, "record a passed candidate", "candidate", st.ID, "err", err)
 		return running
 	}
 	st.Tree, st.RunURL = tree, runURL
 	s.log.InfoContext(ctx, "candidate passed", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(st.Heads))
+	if n, err := res.RowsAffected(); (err != nil || n > 0) && st.RerunAt != 0 && st.FlakeRerun != "" {
+		s.candFlakeProven(ctx, st)
+	}
 	return candPoll{state: candPassed}
 }
 
@@ -993,6 +1005,9 @@ func (s *Service) readyCand(ctx context.Context, pr *PullRequest, tip string) *q
 // the chain the candidate's run vouches for; the candidate ends when its last
 // head merged.
 func (s *Service) candMergedOn(ctx context.Context, f *Forge, pr *PullRequest, st *queueStack, merged string) {
+	if st.RerunAt != 0 && st.FlakeRerun != "" && (st.State == stackPassed || st.State == stackReady) {
+		s.candFlakeProven(ctx, st)
+	}
 	last := st.Merged == len(st.Heads)-1
 	defer func() {
 		if last {
@@ -1082,21 +1097,24 @@ func (s *Service) lineAct(ctx context.Context, ls *lineState, a lineAction) erro
 		s.candStart(ctx, ls, a.Heads)
 	case lineEnd:
 		if st := ls.rows[a.Cand]; st != nil {
-			reason := a.End
-			if reason == endLineChanged {
-				reason = s.lineChangedWhy(ls, st)
-			}
+			reason, note := a.End, a.Why
 			state := stackCancelled
-			switch reason {
-			case endLineChanged, endHeadMoved, endBaseMoved:
+			if isLineChangeEnd(reason) {
 				if s.restMerged(ctx, st) {
+					if st.RerunAt != 0 && st.FlakeRerun != "" && (st.State == stackPassed || st.State == stackReady || ls.polls[st.ID].state == candPassed) {
+						s.candFlakeProven(ctx, st)
+					}
 					reason, state = endMerged, stackMerged
+				} else {
+					reason, note = s.lineChangedWhy(ctx, ls, st, reason, note)
 				}
+			}
+			switch reason {
 			case endLost:
 				state = stackCancelled
 				if p, ok := ls.polls[st.ID]; ok && p.reason != "" {
 					reason = p.reason
-					a.Why = p.note
+					note = p.note
 				}
 			case endBatchSplit:
 				state = stackFailed
@@ -1105,7 +1123,7 @@ func (s *Service) lineAct(ctx context.Context, ls *lineState, a lineAction) erro
 			if reason == endBaseRed {
 				rk = s.candRedOnTip(ls, st)
 			}
-			return s.candEndAs(ctx, ls.f, st, state, reason, a.Why, rk)
+			return s.candEndAs(ctx, ls.f, st, state, reason, note, rk)
 		}
 	case lineRerun:
 		s.candRerun(ctx, ls, a)
@@ -1149,18 +1167,180 @@ func (s *Service) restMerged(ctx context.Context, st *queueStack) bool {
 	return true
 }
 
-// lineChangedWhy says which of a candidate's reasons for ending fit: the
-// base moved under it, or a head of it did.
-func (s *Service) lineChangedWhy(ls *lineState, st *queueStack) string {
-	if st.Merged < 0 {
-		return endBaseMoved
+// lineChangedWhy refines a line/base mismatch end reason using pull-request
+// state that the pure planner snapshot doesn't carry: a front merged outside
+// the candidate's chain (front_merged_outside), or a head that left the line
+// because its SHA moved (head_moved_ahead / head_moved) (WP-2520).
+func (s *Service) lineChangedWhy(ctx context.Context, ls *lineState, st *queueStack, reason, why string) (string, string) {
+	lookupPR := func(prID int64) (state, headSHA, mergeSHA string, ok bool) {
+		if p := ls.prs[prID]; p != nil {
+			return p.State, p.HeadSHA, p.MergeSHA, true
+		}
+		for _, p := range ls.dropped {
+			if p.ID == prID {
+				return p.State, p.HeadSHA, p.MergeSHA, true
+			}
+		}
+		if err := s.db.R.QueryRowContext(ctx, `SELECT state, head_sha, merge_sha FROM pull_requests WHERE id = ?`, prID).Scan(&state, &headSHA, &mergeSHA); err == nil {
+			return state, headSHA, mergeSHA, true
+		}
+		return "", "", "", false
 	}
-	for _, h := range st.Heads[st.Merged:] {
-		if p := ls.prs[h.PRID]; p != nil && !sameSHA(p.HeadSHA, h.SHA) {
-			return endHeadMoved
+	if st.Merged < 0 {
+		// Count the leading strict prefix of st.Heads that are merged (at most
+		// len(st.Heads)-1: a single-head candidate or one whose own final head
+		// merged while st.Merged < 0 has no proper prefix to excuse).
+		mergedPrefix := 0
+		for mergedPrefix < len(st.Heads)-1 {
+			state, _, _, ok := lookupPR(st.Heads[mergedPrefix].PRID)
+			if !ok {
+				// A head that can't be read is not one known unmerged: nothing
+				// after it is proven to have merged out of order.
+				return endBaseMoved, "base moved under the candidate"
+			}
+			if state != "merged" {
+				break
+			}
+			mergedPrefix++
+		}
+		// A head merged while one ahead of it hasn't (the chain merges in
+		// order), or the last head of a candidate still live (its own merge
+		// would have ended it, candMergedOn): neither is the candidate's doing.
+		for _, h := range st.Heads[mergedPrefix:] {
+			if state, _, _, ok := lookupPR(h.PRID); ok && state == "merged" {
+				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", h.Number)
+			}
+		}
+		// Only upgrade base_moved to front_merged_outside for a leading merged
+		// prefix when we positively prove a head merged outside the chain;
+		// forge errors, deep histories without merge_sha, and histories the
+		// chain may be hidden in stay base_moved (Audit #4967.5, #5042.4,
+		// #5042.8, #5080.3, c10850).
+		if mergedPrefix > 0 {
+			if outside := s.candPrefixOutside(ctx, ls.f, st, ls.tip, mergedPrefix, lookupPR); outside != nil {
+				return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", outside.Number)
+			}
+		}
+		return endBaseMoved, "base moved under the candidate"
+	}
+	if st.Merged >= len(st.Heads) {
+		return reason, why
+	}
+	rest := st.Heads[st.Merged:]
+	var ownMoved *stackHead
+	for i, h := range rest {
+		state, sha, _, ok := lookupPR(h.PRID)
+		if !ok {
+			continue
+		}
+		if state == "merged" {
+			return endFrontMergedOutside, fmt.Sprintf("#%d merged outside the candidate", h.Number)
+		}
+		if sha != "" && !sameSHA(sha, h.SHA) {
+			if i < len(rest)-1 {
+				return endHeadMovedAhead, fmt.Sprintf("#%d ahead of it moved", h.Number)
+			}
+			hh := h
+			ownMoved = &hh
 		}
 	}
-	return endLineChanged
+	if ownMoved != nil {
+		return endHeadMoved, fmt.Sprintf("#%d's head moved", ownMoved.Number)
+	}
+	return reason, why
+}
+
+// candPrefixOutside checks whether the leading merged prefix st.Heads[:prefixLen]
+// (1 <= prefixLen < len(st.Heads)) is positively proven to have merged outside
+// st's clean chain onto st.BaseSHA: as anything but the chain's merge commit
+// of that head (a squash, a rebase, a merge onto another tip). The head's
+// work being on the base is no part of the question: it is, the pull request
+// merged. It returns the offending head only when proven:
+//
+//   - a recorded merge_sha that is not the chain's commit (stackChainN fails
+//     with no error), or
+//   - the whole history of tip down to st.BaseSHA read, with no chain commit
+//     of the prefix in it. The chain's commits descend from st.BaseSHA, so
+//     that history is the first-parent path and what each commit on it
+//     merged in. The path is walked; a commit merged in is known free of the
+//     chain only when it is a head st recorded: that head was there before
+//     st was made, so no merge made on st is behind it. Anything else merged
+//     in (a base pushed as a merge of its old tip into local work puts the
+//     chain on the second parent's side) may hold the chain, and proves
+//     nothing.
+//
+// Clean prefixes, forge errors, histories deeper than the walk cap without
+// merge_sha, and histories not read whole return nil so the caller keeps
+// base_moved.
+func (s *Service) candPrefixOutside(ctx context.Context, f *Forge, st *queueStack, tip string, prefixLen int, lookupPR func(int64) (state, headSHA, mergeSHA string, ok bool)) *stackHead {
+	clean := 0
+	for m := prefixLen; m >= 1; m-- {
+		_, _, mergeSHA, ok := lookupPR(st.Heads[m-1].PRID)
+		if !ok || mergeSHA == "" {
+			continue
+		}
+		okChain, err := s.stackChainN(ctx, f, st, mergeSHA, m)
+		if err != nil {
+			return nil
+		}
+		if okChain {
+			if m == prefixLen {
+				return nil
+			}
+			clean = m
+			break
+		}
+		for earlier := 1; earlier < m; earlier++ {
+			if _, _, esha, ok := lookupPR(st.Heads[earlier-1].PRID); ok && esha != "" {
+				if okE, errE := s.stackChainN(ctx, f, st, esha, earlier); errE == nil && !okE {
+					h := st.Heads[earlier-1]
+					return &h
+				}
+			}
+		}
+		h := st.Heads[m-1]
+		return &h
+	}
+	if tip == "" {
+		return nil
+	}
+	cur := tip
+	limit := len(st.Heads) + 20
+	for step := 0; step < limit; step++ {
+		ps, err := s.stackParents(ctx, f, st.Repo, cur)
+		if err != nil || len(ps) == 0 {
+			return nil
+		}
+		for _, side := range ps[1:] {
+			if !slices.ContainsFunc(st.Heads, func(h stackHead) bool { return sameSHA(h.SHA, side) }) {
+				return nil
+			}
+		}
+		parent := ps[0]
+		if sameSHA(parent, st.BaseSHA) {
+			h := st.Heads[clean]
+			return &h
+		}
+		okChain, err := s.stackChainN(ctx, f, st, parent, prefixLen)
+		if err != nil {
+			return nil
+		}
+		if okChain {
+			return nil
+		}
+		for m := prefixLen - 1; m > clean; m-- {
+			okM, errM := s.stackChainN(ctx, f, st, parent, m)
+			if errM != nil {
+				return nil
+			}
+			if okM {
+				clean = m
+				break
+			}
+		}
+		cur = parent
+	}
+	return nil
 }
 
 // candStart makes a candidate for heads (the line's first places): a branch
@@ -1228,14 +1408,19 @@ func (s *Service) candRerun(ctx context.Context, ls *lineState, a lineAction) {
 		return
 	}
 	s.rerunRefusedAt.Delete(st.ID)
+	retried := 0
+	var checks []flakeCheck
 	if cl, ok := s.Forges.(ForgeCIRetry); ok {
 		can, err := cl.CanRetryChecks(ctx, ls.f)
 		asked := err == nil
 		n := 0
 		if err == nil && can {
+			checks = s.candFlakeChecks(ctx, ls.f, st, ls.polls[st.ID])
+			s.keepFailedEvidence(ctx, ls.f, st.Repo, st.CommitSHA)
 			s.noteCIActive(ls.f.ID, st.Repo)
 			n, err = cl.RetryChecks(ctx, ls.f, st.Repo, st.CommitSHA)
 		}
+		retried = n
 		if err != nil {
 			if asked {
 				s.log.WarnContext(ctx, "run a candidate's failed jobs again", "candidate", st.ID, "err", err)
@@ -1249,11 +1434,18 @@ func (s *Service) candRerun(ctx context.Context, ls *lineState, a lineAction) {
 		}
 	}
 	now := s.nowMS()
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET reran = ? WHERE id = ? AND ended_at IS NULL`, now, st.ID); err != nil {
+	flakeJSON := ""
+	if retried > 0 && len(checks) > 0 {
+		if raw, err := json.Marshal(flakeRerun{SHA: st.CommitSHA, At: now, Checks: checks}); err == nil {
+			flakeJSON = string(raw)
+		}
+	}
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE queue_stacks SET reran = ?, flake_rerun = ? WHERE id = ? AND ended_at IS NULL`, now, flakeJSON, st.ID); err != nil {
 		s.log.WarnContext(ctx, "record a candidate's re-run", "candidate", st.ID, "err", err)
 		return
 	}
 	st.RerunAt = now
+	st.FlakeRerun = flakeJSON
 	s.log.InfoContext(ctx, "candidate rerun", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(st.Heads))
 }
 
@@ -1289,7 +1481,7 @@ func (s *Service) lineMergeAct(ctx context.Context, ls *lineState, a lineAction)
 					}
 					s.postStackFailure(ctx, ls.f, pr, st, "Waypoint couldn't mark it ready on the candidate")
 					//wplint:ignore blankerr candEndAs logs a failed end; it returns here either way, and the candidate, live and not ready, is planned again next step
-					_ = s.candEnd(ctx, ls.f, st, stackCancelled, endLineChanged, "couldn't mark it ready: "+excerpt(err.Error(), 120))
+					_ = s.candEnd(ctx, ls.f, st, stackCancelled, endReadyFailed, "couldn't mark it ready: "+excerpt(err.Error(), 120))
 					return
 				}
 			}

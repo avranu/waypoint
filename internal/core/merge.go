@@ -499,16 +499,6 @@ func (s *Service) prShipping(ctx context.Context, actor *Actor, pr *PullRequest)
 	return sh, nil
 }
 
-// agentFamily is the part of an agent identity that names the model line:
-// "anthropic/claude-opus-5-5" is claude.
-func agentFamily(identity string) string {
-	if _, rest, ok := strings.Cut(identity, "/"); ok {
-		identity = rest
-	}
-	fam, _, _ := strings.Cut(strings.ToLower(identity), "-")
-	return fam
-}
-
 // mayEditPRIn says whether the actor may adjust a pull request (reorder it,
 // disarm it, toggle ci-urgent, re-run failed checks, edit its title, body or
 // base) and returns the first project that has its repo and gives them editor
@@ -523,7 +513,7 @@ func (s *Service) mayEditPRIn(ctx context.Context, actor *Actor, pr *PullRequest
 
 // mayMerge says whether the actor may merge or arm a pull request: editors
 // of a project that has its repo, and agents only for pull requests they
-// wrote.
+// wrote or own.
 func (s *Service) mayMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
 	_, err := s.mayMergeIn(ctx, actor, pr)
 	return err
@@ -537,9 +527,12 @@ func (s *Service) mayMergeIn(ctx context.Context, actor *Actor, pr *PullRequest)
 		return 0, err
 	}
 	if actor.IsAgent() {
-		own := actor.Agent != "" && pr.Agent != "" && agentFamily(actor.Agent) == agentFamily(pr.Agent)
+		own, err := s.agentOwnsPR(ctx, actor, pr)
+		if err != nil {
+			return 0, err
+		}
 		if !own {
-			return 0, forbidden("agents merge only the pull requests they wrote")
+			return 0, forbidden("agents merge only the pull requests they wrote or own")
 		}
 	}
 	return pid, nil
@@ -552,6 +545,10 @@ type MergeInput struct {
 	Title        string
 	Message      string
 	WhenReady    bool // arm the pull request instead of merging now
+	// AllowDuplicate opts in to arming a pull request even when a linked issue
+	// already has another non-stacked, non-superseded open/draft pull request
+	// in the same repository (WP-2511).
+	AllowDuplicate bool
 	// Head, when set, is the only head to merge: if the pull request's
 	// head moved since (wp pr wait --merge waited on it), it isn't merged.
 	Head   string
@@ -627,7 +624,7 @@ func (s *Service) refuseDiagnoseMerge(ctx context.Context, pr *PullRequest) erro
 // MergePR merges a pull request that is ready, or with WhenReady arms it to
 // merge when it becomes ready (at once if it already is). Any editor (agents
 // included) may arm a pull request to merge when ready; agents merge
-// immediately only the pull requests they wrote. Merges are audited.
+// immediately only the pull requests they wrote or own. Merges are audited.
 func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in MergeInput) (res *MergeResult, err error) {
 	if err := actor.Need(PermPullsMerge); err != nil {
 		return nil, err
@@ -739,7 +736,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		if in.Head != "" && !sameSHA(pr.HeadSHA, in.Head) {
 			return nil, invalid("its head is %s, not %s; not armed", short(pr.HeadSHA), short(in.Head))
 		}
-		return s.armMerge(ctx, actor, pr, in.Style)
+		return s.armMerge(ctx, actor, pr, in.Style, in.AllowDuplicate)
 	}
 	if actor.IsAgent() {
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
@@ -790,12 +787,30 @@ func (s *Service) DisarmMerge(ctx context.Context, actor *Actor, prID int64) err
 	})
 }
 
-func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, style string) (*MergeResult, error) {
+func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, style string, allowDuplicate bool) (*MergeResult, error) {
 	projectID, err := s.prAuthority(ctx, actor, pr, RoleEditor)
 	if err != nil {
 		return nil, err
 	}
+	if !allowDuplicate {
+		fctx, cancel := context.WithTimeout(forgePatient(ctx), stillOpenBudget)
+		conflicts, derr := s.duplicateConflictsForPR(ctx, fctx, pr, true)
+		cancel()
+		if derr != nil {
+			return nil, derr
+		}
+		if len(conflicts) > 0 {
+			return nil, formatDuplicateArmError(pr, conflicts)
+		}
+	}
 	err = s.write(ctx, actor, func(t *tx) error {
+		if !allowDuplicate {
+			if conflicts, derr := s.duplicateConflictsForPRTx(ctx, t, pr); derr != nil {
+				return derr
+			} else if len(conflicts) > 0 {
+				return formatDuplicateArmError(pr, conflicts)
+			}
+		}
 		agent := actor.AgentName()
 		if agent == "" && actor.Automation != nil {
 			agent = automationAgentPrefix + actor.Automation.Name
@@ -879,6 +894,20 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 					return uerr
 				}
 				s.log.InfoContext(ctx, "automerge label held by pre-PR review block", "pr", pr.ID, "why", why)
+			}
+			return nil
+		}
+		if conflicts, derr := s.duplicateConflictsForPRTx(ctx, t, pr); derr != nil {
+			s.log.WarnContext(ctx, "armByLabel: check duplicate issue PRs; failing closed", "pr", pr.ID, "err", derr)
+			return derr
+		} else if len(conflicts) > 0 {
+			note := formatDuplicateLabelNote(pr, conflicts)
+			if pr.armedNote != note {
+				pr.armedNote = note
+				if _, uerr := t.ExecContext(ctx, `UPDATE pull_requests SET armed_note = ? WHERE id = ?`, note, pr.ID); uerr != nil {
+					return uerr
+				}
+				s.log.InfoContext(ctx, "automerge label held by duplicate open issue PR", "pr", pr.ID, "issue", conflicts[0].IssueKey)
 			}
 			return nil
 		}

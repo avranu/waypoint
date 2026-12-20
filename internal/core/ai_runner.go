@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // reviewCLIs are the coding-agent CLIs a review may run, because they are the
@@ -532,6 +535,15 @@ func classifyRunnerJob(j *stepJob) string {
 // decodeRunnerAnswer reads a job's answer into out: the CLI's structured
 // output, else JSON in its text (a fence or prose around it is dropped).
 func decodeRunnerAnswer(result map[string]any, out any) error {
+	return decodeRunnerAnswerFit(result, out, nil)
+}
+
+// decodeRunnerAnswerFit is decodeRunnerAnswer for a caller that can distinguish
+// a complete answer from a fragment: when the text contains multiple JSON
+// objects (e.g. repeated turns or prose braces), out is populated from the last
+// top-level object for which fits returns true, falling back to the last
+// decodable object when none fits (WP-2566, WP-2617).
+func decodeRunnerAnswerFit(result map[string]any, out any, fits func() bool) error {
 	if st, ok := result["structured"]; ok && st != nil {
 		if b, err := json.Marshal(st); err == nil && json.Unmarshal(b, out) == nil {
 			return nil
@@ -542,9 +554,32 @@ func decodeRunnerAnswer(result map[string]any, out any) error {
 		return errors.New("the agent ended without an answer")
 	}
 	if i, j := strings.Index(text, "{"), strings.LastIndex(text, "}"); i >= 0 && j > i {
-		if err := json.Unmarshal([]byte(text[i:j+1]), out); err == nil {
+		if err := json.Unmarshal([]byte(text[i:j+1]), out); err == nil && (fits == nil || fits()) {
 			return nil
 		}
+	}
+	all := kernel.JSONObjects(text)
+	zero := func() {
+		if v := reflect.ValueOf(out); v.Kind() == reflect.Pointer && !v.IsNil() {
+			v.Elem().SetZero()
+		}
+	}
+	var decodes []byte
+	for i := len(all) - 1; i >= 0; i-- {
+		zero()
+		if json.Unmarshal(all[i], out) != nil {
+			continue
+		}
+		if fits == nil || fits() {
+			return nil
+		}
+		if decodes == nil {
+			decodes = all[i]
+		}
+	}
+	zero()
+	if decodes != nil {
+		return json.Unmarshal(decodes, out)
 	}
 	return errors.New("its answer isn't the JSON asked for")
 }

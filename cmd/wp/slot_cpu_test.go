@@ -224,6 +224,9 @@ func fakeSystemdScope(t *testing.T, ok bool, cpuMax string) (log string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	oldStop := stopScopeUnitFn
+	stopScopeUnitFn = func(context.Context, string, string, string) {}
+	t.Cleanup(func() { stopScopeUnitFn = oldStop })
 	return log
 }
 

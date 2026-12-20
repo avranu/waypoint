@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -116,6 +117,15 @@ func askForJSON(prompt, schema string) string {
 }
 
 var fenceRE = lazyre.New("(?s)^\\s*```(?:json)?\\s*(.*?)\\s*```\\s*$")
+
+// schemaRequired returns the top-level required property names declared by a JSON schema.
+func schemaRequired(schema string) []string {
+	var s struct {
+		Required []string `json:"required"`
+	}
+	_ = json.Unmarshal([]byte(schema), &s)
+	return s.Required
+}
 
 // jsonAnswer is the JSON value in text (bare or in a code fence), if it is one.
 func jsonAnswer(text string) json.RawMessage {
@@ -897,6 +907,12 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
 	}
+	if in.perm() == "read" && in.ResumeSession != "" {
+		if !validResumeSessionID(in.ResumeSession) {
+			return nil, fmt.Errorf("invalid resume session id %q", in.ResumeSession)
+		}
+		args = append(args, "--resume", in.ResumeSession)
+	}
 	env := map[string]string{
 		runnerJobEnv:               "1",
 		claudeDisableAutoMemoryEnv: "1",
@@ -1437,11 +1453,14 @@ func cursorOtherJobs(real string) ([]string, error) {
 // twice, started and completed, as a protobuf message in JSON: its tool is the
 // one key that ends in ToolCall, beside plain fields such as toolCallId.
 type cursorEvent struct {
-	Type     string                     `json:"type"`
-	Subtype  string                     `json:"subtype"`
-	CallID   string                     `json:"call_id"`
-	ToolCall map[string]json.RawMessage `json:"tool_call"`
-	Message  struct {
+	Type      string                     `json:"type"`
+	Subtype   string                     `json:"subtype"`
+	SessionID string                     `json:"session_id"`
+	ChatID    string                     `json:"chat_id"`
+	ChatIDCam string                     `json:"chatId"`
+	CallID    string                     `json:"call_id"`
+	ToolCall  map[string]json.RawMessage `json:"tool_call"`
+	Message   struct {
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -1520,6 +1539,12 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	} else {
 		args = append(args, "--force")
 	}
+	if in.ReadOnly && in.ResumeSession != "" {
+		if !validResumeSessionID(in.ResumeSession) {
+			return nil, fmt.Errorf("invalid resume session id %q", in.ResumeSession)
+		}
+		args = append(args, "--resume", in.ResumeSession)
+	}
 	args = append(args, "--", prompt)
 	var res cursorEvent
 	d := &cliDriver{args: args, isStream: true, calls: &callClock{}}
@@ -1529,6 +1554,9 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if json.Unmarshal(line, &ev) != nil {
 			fmt.Fprintf(out, "%s\n", line)
 			return
+		}
+		if sid := orStr(ev.SessionID, orStr(ev.ChatID, ev.ChatIDCam)); sid != "" {
+			d.sessionID = sid
 		}
 		switch ev.Type {
 		case "assistant":
@@ -1785,6 +1813,12 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		}
 		if structured == nil && in.JSONSchema != "" {
 			structured = jsonAnswer(res.Response)
+			if structured == nil {
+				// Multiple JSON objects or prose braces: take the last object
+				// carrying all schema-required keys; otherwise leave structured
+				// nil for the server's decodeRunnerAnswerFit (WP-2566, WP-2617).
+				structured = kernel.LastJSONObject(res.Response, schemaRequired(in.JSONSchema)...)
+			}
 		}
 		return res.Response, structured, t, nil
 	}

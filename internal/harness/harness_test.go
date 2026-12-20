@@ -1078,3 +1078,16 @@ func TestAdaptersUninstallCleansLegacyProtectFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityNormalizeFinishTool(t *testing.T) {
+	raw := json.RawMessage(`{"summary":"clean","findings":"[]"}`)
+	for _, name := range []string{"finish", "Finish", "structured_output", "StructuredOutput"} {
+		gotTool, gotArgs := NormalizeTool("antigravity", name, raw)
+		if gotTool != ToolStructuredOutput {
+			t.Errorf("NormalizeTool(antigravity, %q) tool = %q, want %q", name, gotTool, ToolStructuredOutput)
+		}
+		if string(gotArgs) != string(raw) {
+			t.Errorf("NormalizeTool(antigravity, %q) args = %s, want %s", name, gotArgs, raw)
+		}
+	}
+}

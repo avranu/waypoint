@@ -284,6 +284,7 @@ type runnerProc struct {
 	ocLowerLogLevel bool
 	logMu           sync.Mutex
 	sb              sandboxState
+	warmAudits      *warmAuditCache
 }
 
 type activeJob struct {
@@ -697,9 +698,11 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 		go p.traceFixes(ctx)
 		go p.proveFixes(ctx)
 		go p.watchStalled(ctx)
+		go p.sweepWarmAudits(ctx)
 	}
 	if !p.opts.Once {
 		p.reapInterruptedStarts(ctx)
+		p.reapOrphanedWarmWorktrees(ctx)
 		p.resumeGatewayHandoffs(ctx)
 	}
 	// A one-job runner watches too: memory stops its agent jobs, and its
@@ -787,6 +790,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	} else {
 		p.stopAll(reportStop)
 	}
+	p.warmCache().closeAll()
 	return err
 }
 
@@ -1383,6 +1387,7 @@ func (p *runnerProc) syncUsage(ctx context.Context) {
 			}
 		}
 		syncAntigravityQuota(ctx, p.c, 0)
+		syncCursorQuota(ctx, p.c, 0)
 		if !sleepCtx(ctx, every) {
 			return
 		}

@@ -145,7 +145,7 @@ func (c *httpLLM) call(ctx context.Context, p *AIProvider, method, path string, 
 const maxAnswer = 8 << 20
 
 // llmHeaderTimeout is how long a provider has to start its response. The
-// rest is the call's context's to bound (EgressPolicy.streamClient), so
+// rest is the call's context's to bound (EgressPolicy.StreamClient), so
 // every call to a provider has a deadline.
 const llmHeaderTimeout = 6 * time.Minute
 
