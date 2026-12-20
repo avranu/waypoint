@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -1475,5 +1476,225 @@ func TestShipMovedHeadWithRecordedPRAlsoDeclinesUnrecordedOtherBaseForgePR(t *te
 			}
 			roundRestartedAlone(t, a, roundID)
 		})
+	}
+}
+
+// unreadLoginForge is a forge whose tokens' accounts can't be read while down
+// is set: the lookup tokenLogin keeps an hour as "couldn't say".
+type unreadLoginForge struct {
+	*shipForge
+	down  bool
+	login string
+}
+
+func (f *unreadLoginForge) TokenLogin(context.Context, *Forge) (string, error) {
+	if f.down {
+		return "", errors.New("forge is down")
+	}
+	return f.login, nil
+}
+
+// TestShipMovedHeadDeclinesBranchPRASyncRecordedFirst proves audit 5311.1 for
+// a recorded pull request: one from the ship's branch that a sync recorded
+// (no agent named on it, no task linked) is the same pull request the ship
+// declines while only the forge lists it, so it is declined too, not skipped
+// and left for Merge automatically to arm at the commit no review read.
+func TestShipMovedHeadDeclinesBranchPRASyncRecordedFirst(t *testing.T) {
+	const (
+		shaReviewed = "5858585858585858585858585858585858585858"
+		shaMoved    = "6969696969696969696969696969696969696969"
+	)
+	for _, tc := range []struct {
+		name       string
+		branch     string
+		holdOnly   bool
+		syncedLast bool
+	}{
+		{name: "normal moved", branch: "wp-5311-1-synced", holdOnly: false},
+		{name: "holdOnly moved", branch: "wp-5311-1-synced-hold", holdOnly: true},
+		// Recorded after the task's own, it is the newest open from the
+		// branch and shipAuthorize stops the ship on it (no task is linked to
+		// it): the task's own armed one is still disarmed before that stop.
+		{name: "synced last stops the ship", branch: "wp-5311-1-synced-last", syncedLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+			g.tips = map[string]string{tc.branch: shaReviewed}
+			g.heads[tc.branch] = shaReviewed
+			task, roundID := heldReviewedRound(t, a, tc.branch, shaReviewed, "Synced release PR "+tc.name)
+
+			// #66 into release, opened by hand as the ship's own account: a
+			// sync records it before the ship looks.
+			f := firstForge(t, a)
+			rel := ForgePR{Number: 66, Title: "Release backport PR", URL: "https://git.example.com/acme/app/pulls/66", State: "open",
+				Author: "wp-bot", BaseRef: "release", HeadRef: tc.branch, HeadSHA: shaReviewed, HeadRepo: "acme/app"}
+			g.setPR(f, "acme/app", rel, sampleDiff)
+			var prMainID int64
+			if tc.syncedLast {
+				prMainID = recordedOpenPR(t, a, g, task, tc.branch, shaReviewed, false)
+			}
+			relPR, err := a.s.recordPR(a.ctx, f, "acme/app", &rel, false)
+			if err != nil {
+				t.Fatalf("record the release pull request: %v", err)
+			}
+			if !tc.syncedLast {
+				// #57 into main: the task's, recorded after it.
+				prMainID = recordedOpenPR(t, a, g, task, tc.branch, shaReviewed, false)
+			}
+
+			g.sm.Lock()
+			g.tips[tc.branch] = shaMoved
+			g.sm.Unlock()
+			if tc.holdOnly {
+				seedHoldOnlyState(t, a, roundID, shaMoved)
+			}
+			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+				t.Fatalf("shipReviewed: %v", err)
+			}
+			for _, id := range []int64{prMainID, relPR.ID} {
+				var armed sql.NullInt64
+				var declined int
+				var agent string
+				if err := a.s.db.R.QueryRow(`SELECT armed_at, arm_declined, agent FROM pull_requests WHERE id = ?`, id).Scan(&armed, &declined, &agent); err != nil {
+					t.Fatal(err)
+				}
+				if armed.Valid || declined != 1 {
+					t.Fatalf("pull request %d armed=%v arm_declined=%d, want unarmed with arm_declined=1", id, armed.Valid, declined)
+				}
+				if agent != "" {
+					t.Fatalf("pull request %d was given agent %q by the decline, want none", id, agent)
+				}
+				if a.s.autoArm(a.ctx, id) {
+					t.Fatalf("autoArm armed pull request %d at the commit no review read", id)
+				}
+			}
+			if tc.syncedLast {
+				var state string
+				var newer int
+				if err := a.s.db.R.QueryRow(`SELECT state, (SELECT count(*) FROM work_log n WHERE n.kind = 'review' AND n.id > w.id) FROM work_log w WHERE w.id = ?`, roundID).Scan(&state, &newer); err != nil {
+					t.Fatal(err)
+				}
+				if state == RoundRunning || newer != 0 {
+					t.Fatalf("round is %s with %d successor rounds, want it stopped on the pull request that isn't the task's, with none", state, newer)
+				}
+				return
+			}
+			roundRestartedAlone(t, a, roundID)
+		})
+	}
+}
+
+// TestShipMovedHeadDeclinesWhenItsOwnAccountIsUnread proves audit 5311.1 for
+// the author check: an unrecorded pull request from the ship's branch whose
+// author is on no People list is someone else's only when Waypoint knows
+// which account is its own. While the forge can't say (a failed lookup, or a
+// client that can't ask), the author may be Waypoint's bot, which a later
+// sync would know and arm: it is recorded and declined.
+func TestShipMovedHeadDeclinesWhenItsOwnAccountIsUnread(t *testing.T) {
+	const (
+		shaReviewed = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+		shaMoved    = "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
+	)
+	for _, tc := range []struct {
+		name   string
+		branch string
+		known  bool
+	}{
+		{name: "lookup failed", branch: "wp-5311-1-unread"},
+		{name: "lookup answered another account", branch: "wp-5311-1-read", known: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+			g.tips = map[string]string{tc.branch: shaReviewed}
+			g.heads[tc.branch] = shaReviewed
+			_, roundID := heldReviewedRound(t, a, tc.branch, shaReviewed, "Own account "+tc.name)
+			uf := &unreadLoginForge{shipForge: g, down: !tc.known, login: "waypoint-bot"}
+			a.s.Forges = uf
+			a.s.botLogins.Clear()
+
+			f := firstForge(t, a)
+			bot := ForgePR{Number: 67, Title: "Bot's release PR", URL: "https://git.example.com/acme/app/pulls/67", State: "open",
+				Author: "agent-bot", BaseRef: "release", HeadRef: tc.branch, HeadSHA: shaMoved, HeadRepo: "acme/app"}
+			g.setPR(f, "acme/app", bot, sampleDiff)
+			g.sm.Lock()
+			g.tips[tc.branch] = shaMoved
+			g.sm.Unlock()
+
+			if err := a.s.shipReviewed(a.ctx, roundID); err != nil {
+				t.Fatalf("shipReviewed: %v", err)
+			}
+			var n int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE number = 67`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if tc.known {
+				// Waypoint knows its account and this isn't it: someone else's,
+				// left alone (audit 5256.1), and from outside once recorded.
+				if n != 0 {
+					t.Fatalf("another account's pull request was recorded (%d rows), want 0", n)
+				}
+				pr, err := a.s.recordPR(a.ctx, f, "acme/app", &bot, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !pr.Outside || a.s.autoArm(a.ctx, pr.ID) {
+					t.Fatalf("an unlisted author's pull request: outside=%v, want from outside and not armed by the setting", pr.Outside)
+				}
+				return
+			}
+			prID, armed, declined := prArmState(t, a, tc.branch)
+			if armed || declined != 1 {
+				t.Fatalf("PR #%d armed=%v arm_declined=%d, want unarmed with arm_declined=1", prID, armed, declined)
+			}
+			// The forge answers again and the account turns out to be
+			// Waypoint's bot: a sync takes it in, and still nothing arms it.
+			uf.down, uf.login = false, "agent-bot"
+			a.s.botLogins.Clear()
+			pr, err := a.s.recordPR(a.ctx, f, "acme/app", &bot, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pr.Outside {
+				t.Fatal("the bot's pull request still counts as from outside once its account is known; the test proves nothing")
+			}
+			if a.s.autoArm(a.ctx, pr.ID) {
+				t.Fatalf("autoArm armed PR #%d at the commit no review read", pr.ID)
+			}
+			roundRestartedAlone(t, a, roundID)
+		})
+	}
+}
+
+// TestRecordPRDeclinesArmInItsTransaction proves audit 5311.2: a pull request
+// recorded for a head no review read is declined as it is stored, so it is
+// never an open row Merge automatically could arm before the decline.
+func TestRecordPRDeclinesArmInItsTransaction(t *testing.T) {
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	f := firstForge(t, a)
+	for _, tc := range []struct {
+		number  int
+		decline bool
+	}{{71, false}, {72, true}} {
+		fp := ForgePR{Number: tc.number, Title: "Recorded", URL: fmt.Sprintf("https://git.example.com/acme/app/pulls/%d", tc.number), State: "open",
+			Author: "wp-bot", BaseRef: "main", HeadRef: fmt.Sprintf("wp-5311-2-%d", tc.number), HeadSHA: "9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c", HeadRepo: "acme/app"}
+		g.setPR(f, "acme/app", fp, sampleDiff)
+		fp.declineArm = tc.decline
+		pr, err := a.s.recordPR(a.ctx, f, "acme/app", &fp, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var declined int
+		if err := a.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, pr.ID).Scan(&declined); err != nil {
+			t.Fatal(err)
+		}
+		if want := map[bool]int{false: 0, true: 1}[tc.decline]; declined != want || pr.armDeclined != want {
+			t.Fatalf("#%d recorded with arm_declined=%d (returned %d), want %d", tc.number, declined, pr.armDeclined, want)
+		}
+		if armed := a.s.autoArm(a.ctx, pr.ID); armed == tc.decline {
+			t.Fatalf("#%d: autoArm = %v with declineArm = %v", tc.number, armed, tc.decline)
+		}
 	}
 }

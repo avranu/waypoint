@@ -681,27 +681,41 @@ func (s *Service) pinnedTip(ctx context.Context, f *Forge, repo string, in OpenP
 // actor couldn't take off is taken off as Waypoint, whatever the refusal: the
 // caller's commits must not merge by themselves (audit 5093.2).
 func (s *Service) declineAutoArmAfter(ctx context.Context, actor *Actor, prID, afterMS int64) error {
-	cur, err := s.prByID(ctx, s.db.R, prID)
-	if err != nil {
-		return err
-	}
-	if humanArmedAfter(cur, afterMS) {
-		return nil
-	}
-	if cur.ArmedAt != nil {
-		derr := s.DisarmMerge(ctx, actor, prID)
-		if derr != nil {
-			derr = s.DisarmMerge(ctx, SystemActor(), prID)
+	// An arm can land between the read and the decline (a sync's autoArm, a
+	// webhook): the decline then changes no row, so the pull request is read
+	// again and that arm taken off, never left on (audit 5311.2).
+	for try := 0; try < 3; try++ {
+		cur, err := s.prByID(ctx, s.db.R, prID)
+		if err != nil {
+			return err
 		}
-		return derr
+		if humanArmedAfter(cur, afterMS) {
+			return nil
+		}
+		if cur.ArmedAt != nil {
+			derr := s.DisarmMerge(ctx, actor, prID)
+			if derr != nil {
+				derr = s.DisarmMerge(ctx, SystemActor(), prID)
+			}
+			return derr
+		}
+		if cur.armDeclined == 1 {
+			return nil
+		}
+		var declined int64
+		err = s.write(ctx, SystemActor(), func(t *tx) error {
+			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, prID)
+			if err != nil {
+				return err
+			}
+			declined, err = res.RowsAffected()
+			return err
+		})
+		if err != nil || declined > 0 {
+			return err
+		}
 	}
-	if cur.armDeclined == 1 {
-		return nil
-	}
-	return s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, prID)
-		return err
-	})
+	return fmt.Errorf("pull request %d was armed again each time Waypoint declined merge when ready on it", prID)
 }
 
 // disarmBlocked takes merge when ready off the open pull request of a branch
