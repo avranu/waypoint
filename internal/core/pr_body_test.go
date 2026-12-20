@@ -32,7 +32,7 @@ func TestPRBodies(t *testing.T) {
 	open := func(head, msg string, inputs bool) *OpenPRResult {
 		t.Helper()
 		body := "## Summary\n\n" + msg + "\n\n## Checks run\n\n- Tests on this tree: 3 passed"
-		in := OpenPRInput{Project: p.Key, Head: head, Title: "Fix the loop", Body: body, Issue: iss.Key, Ready: true}
+		in := OpenPRInput{Project: p.Key, Head: head, Title: "Fix the loop", Body: body, Issue: iss.Key, Ready: true, AllowDuplicate: true}
 		if inputs {
 			in.BodyInputs = &PRBodyInputs{Summary: msg, Message: msg, Commits: []string{msg}, Tested: "Tests on this tree: 3 passed"}
 		}

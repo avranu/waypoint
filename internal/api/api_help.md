@@ -1032,7 +1032,7 @@ steers or clears one in effect.
     past lag_alert_m minutes); env.updated is live-only. Webhooks can subscribe to env.*.
 ## Review gate, CI and merging (WP-D21)
 
-    POST /projects/{key}/pulls {repo, head, base, title, body, body_inputs, draft, ready, issue, for, also, urgent, review, reason, force, head_time, message, summary, stacked_on}
+    POST /projects/{key}/pulls {repo, head, base, title, body, body_inputs, draft, ready, issue, for, also, urgent, review, reason, force, head_time, message, summary, stacked_on, allow_duplicate}
                                      open a pull request from a pushed branch (wp pr open, wp ship). Without
                                      base, the first of stacked_on (the branches head was built on, nearest
                                      first) with a pull request open is the base, else the default branch; the
@@ -1080,7 +1080,7 @@ steers or clears one in effect.
                                      checking: the forge said "no" to mergeable but is still working it out after a
                                      push or a base move (WP-138); not a conflict until a read 90 s or more after
                                      the change repeats it (or 15 min pass)
-    POST /pulls/{id}/merge {style, delete_branch, title, message, when_ready, head}
+    POST /pulls/{id}/merge {style, delete_branch, title, message, when_ready, allow_duplicate, head}
                                      merge a ready pull request (style merge|squash|rebase, default the
                                      repo's; delete_branch defaults to true; the head it checked is passed to
                                      the forge; with head, only if that is still its head). With when_ready it
