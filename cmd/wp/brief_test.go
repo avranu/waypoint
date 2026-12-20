@@ -412,6 +412,26 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		}
 	})
 
+	// A question has no task, so no nitpicks are fetched for its files and
+	// no tail section is printed for them (audit 5262.7).
+	t.Run("question_only_skips_nitpicks", func(t *testing.T) {
+		nitpickHits.Store(0)
+		var o, e strings.Builder
+		if code := run([]string{"brief", "where does MergeReady decide a merge?"}, &o, &e); code != 0 {
+			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, o.String(), e.String())
+		}
+		out := o.String()
+		if !strings.Contains(out, "core/merge.go") {
+			t.Fatalf("expected the question's code section:\n%s", out)
+		}
+		if hits := nitpickHits.Load(); hits != 0 {
+			t.Fatalf("a question fetched nitpicks %d times, want 0", hits)
+		}
+		if strings.Contains(out, "Nitpicks left open") || strings.Contains(out, "Open bug reports") {
+			t.Fatalf("a question's brief printed a task's tail section:\n%s", out)
+		}
+	})
+
 	t.Run("non_positive_budget_uses_defaults", func(t *testing.T) {
 		prepEnabled.Store(false)
 		largePrep.Store(false)
@@ -777,6 +797,17 @@ func TestFormatNitpickSectionDropsExcessAndAvoidsOrphanHeader(t *testing.T) {
 	fullOut := formatNitpickSection(list, nitpickBriefFullTokens)
 	if got := codeindex.Tokens(fullOut); got > nitpickBriefFullTokens {
 		t.Fatalf("full nitpick tokens = %d, want <= %d", got, nitpickBriefFullTokens)
+	}
+
+	// A title of multi-byte runes is cut at 120 runes, not bytes, and stays
+	// valid UTF-8 (audit 5262.8).
+	wide := []openNitpick{{Ref: "AUDIT-9.7", Path: "internal/core/merge.go", Severity: "low", PR: "#207", Title: strings.Repeat("é日", 100)}}
+	wideOut := formatNitpickSection(wide, nitpickBriefFullTokens)
+	if !utf8.ValidString(wideOut) {
+		t.Fatalf("a clipped multi-byte title is not valid UTF-8:\n%q", wideOut)
+	}
+	if want := fmt.Sprintf("bot wrote %q\n", strings.Repeat("é日", 60)); !strings.HasSuffix(wideOut, want) {
+		t.Fatalf("expected the title cut to 120 runes:\n%s", wideOut)
 	}
 
 	// Too small for header (~139 tokens) + 1 item (~48 tokens): must return "".
