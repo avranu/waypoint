@@ -128,7 +128,7 @@ func TestAntigravityDriverRepeatedAnswer(t *testing.T) {
 	old := agyReadGuard
 	t.Cleanup(func() { agyReadGuard = old })
 	agyReadGuard = func() error { return nil }
-	d, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", JSONSchema: `{"type":"object"}`}, "hi", work)
+	d, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", JSONSchema: `{"type":"object","required":["summary","findings"]}`}, "hi", work)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,5 +145,19 @@ func TestAntigravityDriverRepeatedAnswer(t *testing.T) {
 	}
 	if err := json.Unmarshal(structured, &got); err != nil || got.Summary != "last" {
 		t.Errorf("structured = %s (%v), want the last object", structured, err)
+	}
+	// A later object without what the schema requires is passed over; with no
+	// whole answer, nothing is called structured and the server reads the text.
+	for resp, want := range map[string]string{
+		"{\"findings\":[],\"summary\":\"whole\"} then {\"summary\":\"piece\"}": "whole",
+		"{\"findings\":[]} then {\"summary\":\"piece\"}":                       "",
+	} {
+		line, _ := json.Marshal(map[string]any{"event": "result", "result": map[string]any{"status": "SUCCESS", "response": resp}})
+		d.line(line, newLogSink())
+		_, structured, _, err := d.finish(nil)
+		got.Summary = ""
+		if err != nil || (want == "") != (structured == nil) || (structured != nil && (json.Unmarshal(structured, &got) != nil || got.Summary != want)) {
+			t.Errorf("%s: structured = %s (%v), want summary %q", resp, structured, err, want)
+		}
 	}
 }

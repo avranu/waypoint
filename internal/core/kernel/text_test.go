@@ -70,4 +70,16 @@ func TestLastJSONObject(t *testing.T) {
 			}
 		})
 	}
+	// Asked for keys, a later object without them is passed over (the shape
+	// WP-2566 reports of audit 5114: the findings, then a summary alone).
+	split := "{\"findings\":[{\"title\":\"t\"}]} ```json { \"summary\": \"s\" } ```"
+	if got := string(LastJSONObject(split, "findings")); got != `{"findings":[{"title":"t"}]}` {
+		t.Errorf("with a key: %q", got)
+	}
+	if got := LastJSONObject(split, "findings", "summary"); got != nil {
+		t.Errorf("no object has both keys, got %q", got)
+	}
+	if got := JSONObjects(split); len(got) != 2 {
+		t.Errorf("JSONObjects = %q, want 2", got)
+	}
 }

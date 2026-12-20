@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -621,5 +622,16 @@ func TestDecodeRunnerAnswerRepeated(t *testing.T) {
 	}
 	if err := decodeRunnerAnswer(map[string]any{"answer": "nothing { here"}, &got); err == nil {
 		t.Error("no JSON read as an answer")
+	}
+	// The findings, then a summary alone (what WP-2566 reports of audit
+	// 5114): an audit reads the object that has the findings list.
+	split := map[string]any{"answer": "{\"findings\":[{\"title\":\"t\",\"path\":\"a.go\",\"severity\":\"low\",\"problem\":\"p\"}]} ```json { \"summary\": \"s\" } ```"}
+	a, err := parseAuditAnswer(split)
+	if err != nil || a == nil || a.raised != 1 {
+		t.Errorf("split answer: %v, %+v, want its one finding", err, a)
+	}
+	// With no object that fits, the last that decodes is kept and the caller says what is missing.
+	if _, err := parseAuditAnswer(map[string]any{"answer": "{\"summary\":\"a\"} and {\"summary\":\"b\"}"}); !errors.Is(err, errNoFindingsList) {
+		t.Errorf("no findings list anywhere: %v, want errNoFindingsList", err)
 	}
 }

@@ -1920,7 +1920,12 @@ func findingsDoc(result map[string]any) map[string]any {
 			return doc
 		}
 	}
-	if b := kernel.LastJSONObject(text); b != nil {
+	// Not one document: the last object with a findings list, else the last (WP-2566).
+	b := kernel.LastJSONObject(text, "findings")
+	if b == nil {
+		b = kernel.LastJSONObject(text)
+	}
+	if b != nil {
 		var doc map[string]any
 		if json.Unmarshal(b, &doc) == nil && doc != nil {
 			return doc

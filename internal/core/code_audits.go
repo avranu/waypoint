@@ -2600,7 +2600,7 @@ func parseAuditAnswer(result map[string]any) (*auditAnswer, error) {
 			Leads []string `json:"leads"`
 		} `json:"findings"`
 	}
-	err := decodeRunnerAnswer(result, &out)
+	err := decodeRunnerAnswerFit(result, &out, func() bool { return out.Findings != nil })
 	if err == nil && out.Findings == nil {
 		err = errNoFindingsList
 	}

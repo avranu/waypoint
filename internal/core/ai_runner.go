@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -534,6 +535,14 @@ func classifyRunnerJob(j *stepJob) string {
 // decodeRunnerAnswer reads a job's answer into out: the CLI's structured
 // output, else JSON in its text (a fence or prose around it is dropped).
 func decodeRunnerAnswer(result map[string]any, out any) error {
+	return decodeRunnerAnswerFit(result, out, nil)
+}
+
+// decodeRunnerAnswerFit is decodeRunnerAnswer for a caller that can tell an
+// answer from a piece of one: when the text is not one document, out is
+// filled from the last of its objects that fits says holds the answer (the
+// last that decodes, when none fits or fits is nil). out is a pointer.
+func decodeRunnerAnswerFit(result map[string]any, out any, fits func() bool) error {
 	if st, ok := result["structured"]; ok && st != nil {
 		if b, err := json.Marshal(st); err == nil && json.Unmarshal(b, out) == nil {
 			return nil
@@ -548,11 +557,31 @@ func decodeRunnerAnswer(result map[string]any, out any) error {
 			return nil
 		}
 	}
-	// An agent that repeats its answer, with prose or fences between the
-	// copies, leaves no single document to read: its last object is the
-	// answer (WP-2566).
-	if b := kernel.LastJSONObject(text); b != nil && json.Unmarshal(b, out) == nil {
-		return nil
+	// An agent that repeats its answer, whole or in pieces with prose or
+	// fences between, leaves no single document to read: the last object
+	// that holds the answer is it (WP-2566).
+	all := kernel.JSONObjects(text)
+	zero := func() {
+		if v := reflect.ValueOf(out); v.Kind() == reflect.Pointer && !v.IsNil() {
+			v.Elem().SetZero()
+		}
+	}
+	var decodes []byte
+	for i := len(all) - 1; i >= 0; i-- {
+		zero()
+		if json.Unmarshal(all[i], out) != nil {
+			continue
+		}
+		if fits == nil || fits() {
+			return nil
+		}
+		if decodes == nil {
+			decodes = all[i]
+		}
+	}
+	zero()
+	if decodes != nil {
+		return json.Unmarshal(decodes, out)
 	}
 	return errors.New("its answer isn't the JSON asked for")
 }

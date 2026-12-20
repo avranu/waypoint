@@ -118,6 +118,15 @@ func askForJSON(prompt, schema string) string {
 
 var fenceRE = lazyre.New("(?s)^\\s*```(?:json)?\\s*(.*?)\\s*```\\s*$")
 
+// schemaRequired is the top-level keys a JSON schema requires.
+func schemaRequired(schema string) []string {
+	var s struct {
+		Required []string `json:"required"`
+	}
+	_ = json.Unmarshal([]byte(schema), &s)
+	return s.Required
+}
+
 // jsonAnswer is the JSON value in text (bare or in a code fence), if it is one.
 func jsonAnswer(text string) json.RawMessage {
 	t := strings.TrimSpace(text)
@@ -1787,8 +1796,10 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if structured == nil && in.JSONSchema != "" {
 			structured = jsonAnswer(res.Response)
 			if structured == nil {
-				// Several copies of the answer with prose between: the last one (WP-2566).
-				structured = kernel.LastJSONObject(res.Response)
+				// Several copies or pieces of the answer with prose between:
+				// the last object with what the schema requires. With none,
+				// the server reads the text (WP-2566).
+				structured = kernel.LastJSONObject(res.Response, schemaRequired(in.JSONSchema)...)
 			}
 		}
 		return res.Response, structured, t, nil
