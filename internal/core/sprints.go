@@ -9,25 +9,6 @@ import (
 	"time"
 )
 
-// Sprint is a time-boxed set of issues.
-type Sprint struct {
-	ID              int64      `json:"id"`
-	ProjectID       int64      `json:"project_id"`
-	Name            string     `json:"name"`
-	Goal            string     `json:"goal"`
-	State           string     `json:"state"` // planned, active, closed
-	StartDate       *string    `json:"start_date"`
-	EndDate         *string    `json:"end_date"`
-	StartedAt       *time.Time `json:"started_at"`
-	ClosedAt        *time.Time `json:"closed_at"`
-	CommittedPoints *float64   `json:"committed_points"`
-	CompletedPoints *float64   `json:"completed_points"`
-	IssueCount      int        `json:"issue_count"`
-	OpenCount       int        `json:"open_count"`
-	Points          float64    `json:"points"`
-	DonePoints      float64    `json:"done_points"`
-}
-
 const sprintSelect = `SELECT s.id, s.project_id, s.name, s.goal, s.state, s.start_date, s.end_date, s.started_at, s.closed_at,
 	s.committed_points, s.completed_points,
 	(SELECT count(*) FROM issues i WHERE i.sprint_id = s.id),

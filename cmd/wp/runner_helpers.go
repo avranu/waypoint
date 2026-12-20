@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -1916,6 +1917,18 @@ func findingsDoc(result map[string]any) map[string]any {
 	if i, j := strings.Index(text, "{"), strings.LastIndex(text, "}"); i >= 0 && j > i {
 		var doc map[string]any
 		if json.Unmarshal([]byte(text[i:j+1]), &doc) == nil && doc != nil {
+			return doc
+		}
+	}
+	// Multiple JSON objects or prose braces: pick the last object with a
+	// non-null findings list, else the last decodable object (WP-2566, WP-2617).
+	b := kernel.LastJSONObject(text, "findings")
+	if b == nil {
+		b = kernel.LastJSONObject(text)
+	}
+	if b != nil {
+		var doc map[string]any
+		if json.Unmarshal(b, &doc) == nil && doc != nil {
 			return doc
 		}
 	}

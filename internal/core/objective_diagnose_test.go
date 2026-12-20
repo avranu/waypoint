@@ -895,7 +895,7 @@ func TestObjectiveDiagnoseAgentMergeIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	prID := rec.ID
-	if _, err := o.s.db.W.ExecContext(o.ctx, `UPDATE pull_requests SET agent = ? WHERE id = ?`, o.ag.Agent, prID); err != nil {
+	if _, err := o.s.db.W.ExecContext(o.ctx, `UPDATE pull_requests SET agent = ?, session_id = ? WHERE id = ?`, o.ag.Agent, o.ag.Session, prID); err != nil {
 		t.Fatal(err)
 	}
 	for _, when := range []bool{false, true} {

@@ -520,7 +520,7 @@ func (s *Service) post(ctx context.Context, url, secret, kind string, body []byt
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	d := sent{status: resp.StatusCode, response: strings.ToValidUTF8(string(head), "")}
 	if resp.StatusCode >= 300 {
-		d.err = &HTTPStatusError{resp.StatusCode}
+		d.err = &HTTPStatusError{Code: resp.StatusCode}
 	}
 	return d
 }

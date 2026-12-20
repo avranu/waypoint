@@ -22,12 +22,16 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/alignment"
 	"git.jmann.me/claude/waypoint/internal/core/decide"
 	"git.jmann.me/claude/waypoint/internal/core/email"
+	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/requestreview"
+	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
+	"git.jmann.me/claude/waypoint/internal/core/views"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
 
@@ -92,18 +96,34 @@ type emailService = email.Service
 // usersService is the users domain's operations, embedded the same way.
 type usersService = users.Service
 
+// projectService is the project domain's operations, embedded the same way.
+type projectService = project.Service
+
 // pipelineService is the quality pipeline domain's operations, embedded the same way.
 type pipelineService = pipeline.Service
 
 // alignmentService is the behavioral alignment domain's operations, embedded the same way.
 type alignmentService = alignment.Service
 
+// viewsService is the saved-views domain's operations, embedded the same way.
+type viewsService = views.Service
+
+// escapeService is the escape-ledger domain's operations, embedded the same way.
+type escapeService = escape.Service
+
+// slotService is the slot-holds domain's operations, embedded the same way.
+type slotService = slot.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
 	*usersService
+	*projectService
 	*pipelineService
 	*alignmentService
+	*viewsService
+	*escapeService
+	*slotService
 
 	db       *db.DB
 	cfg      Config
@@ -116,9 +136,13 @@ type Service struct {
 	// finding threads against the findings' state changes (lockThreads).
 	threadLocks keyedMutex
 
+	// snapshots shares periodic review health snapshot builds and holds their deadlines (WP-2608).
+	snapshots snapshotRuns
+
 	k              *kernel.Kernel
 	mailer         *email.Mailer        // no access checks: automation sends through it
 	users          *users.Store         // no access checks: sign-in, and what other domains need
+	projects       *project.Store       // no access checks: project lookups and role checks
 	pipelines      *pipeline.Store      // no access checks: review rounds & efficacy sync
 	stages         *stages.Store        // no access checks: structured multi-stage workflows (WP-2076)
 	alignmentStore *alignment.Store     // no access checks: behavioral alignment engine & telemetry (WP-2277)
@@ -321,6 +345,7 @@ type Service struct {
 	heldLooked       sync.Map // by pull request id, its last heldLook (raiseWhileHeld, dispatchRound)
 	shipLocks        keyedLocks
 	branchLocks      namedLocks
+	issueOpenLocks   namedLocks
 	objectiveLocks   keyedLocks
 	objectiveWatched atomic.Int64
 	heldChecks       sync.Map
@@ -351,7 +376,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s := &Service{
 		db:          d,
 		cfg:         cfg,
-		http:        cfg.Egress.client(15 * time.Second),
+		http:        cfg.Egress.Client(15 * time.Second),
 		Hub:         NewHub(),
 		prSyncDelay: prSyncDelay,
 	}
@@ -368,6 +393,71 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		BeforeDelete: s.handOverProjects,
 	})
 	s.usersService = users.New(s.users)
+	s.projects = project.NewStore(s.k, s.users, project.Hooks{
+		CreateDefaultAutomations: func(ctx context.Context, t *kernel.Tx, projectID int64) error {
+			return s.createDefaultAutomations(ctx, &tx{Tx: t, s: s}, projectID)
+		},
+		GuestOpenCount: func(ctx context.Context, actor *kernel.Actor, key string) (int, error) {
+			res, err := s.Search(ctx, actor, SearchParams{Query: "is:open", Project: key, Limit: 1})
+			if err != nil {
+				return 0, err
+			}
+			return res.Total, nil
+		},
+		ListSprints: s.listSprints,
+		MoveStatusIssues: func(ctx context.Context, t *kernel.Tx, actor *kernel.Actor, statusID int64, targetName string) error {
+			ids, err := kernel.QueryIDs(ctx, t, `SELECT id FROM issues WHERE status_id = ?`, statusID)
+			if err != nil {
+				return err
+			}
+			wt := &tx{Tx: t, s: s}
+			for _, id := range ids {
+				i, err := s.issueByID(ctx, wt, id, false)
+				if err != nil {
+					return err
+				}
+				if err := s.applyPatch(ctx, wt, actor, i, IssuePatch{Status: &targetName}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		BeforeDeleteProject: func(ctx context.Context, t *kernel.Tx, projectID int64) error {
+			rows, err := t.QueryContext(ctx, `SELECT forge_id, repo, hook_id FROM project_repos WHERE project_id = ? AND hook_id != ''`, projectID)
+			if err != nil {
+				return err
+			}
+			var hooks []*repoHookJob
+			for rows.Next() {
+				var forgeID int64
+				j := &repoHookJob{}
+				if err := rows.Scan(&forgeID, &j.repo, &j.hookID); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				if f, err := s.forgeByID(ctx, forgeID); err == nil {
+					j.remove = f
+					hooks = append(hooks, j)
+				}
+			}
+			rerr := rows.Err()
+			_ = rows.Close()
+			if rerr != nil {
+				return rerr
+			}
+			for _, j := range hooks {
+				t.Emit(withHint(&Event{Kind: EvRepoHook}, j))
+			}
+			return nil
+		},
+		PublishEvent: s.Hub.Publish,
+	})
+	s.projectService = project.New(s.projects)
+	s.viewsService = views.New(s.k, s.projects)
+	s.escapeService = escape.New(s.k, s.projects, s.projectService, escape.Hooks{
+		MachinePlaces: s.escapeMachinePlaces,
+	})
+	s.slotService = slot.New(s.k)
 	s.stages = stages.NewStore(s.k)
 	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
@@ -424,14 +514,14 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		}
 		s.log.Warn("sqlite: WAL checkpoint blocked by active reader", "busy", ev.Busy, "log_pages", ev.LogPages, "checkpointed", ev.Checkpointed)
 	})
-	s.Forges = &httpForgeClient{http: forgeEgress.client(forgeTimeout), patient: forgeEgress.client(forgePatientTimeout)}
-	s.LLM = &httpLLM{http: forgeEgress.streamClient(llmHeaderTimeout)}
+	s.Forges = &httpForgeClient{http: forgeEgress.Client(forgeTimeout), patient: forgeEgress.Client(forgePatientTimeout)}
+	s.LLM = &httpLLM{http: forgeEgress.StreamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)
 	s.reqReviews = requestreview.NewStore(s.k)
 	s.reqReviewSlots = make(chan struct{}, 2)
 	s.reqReviewing = map[int64]context.CancelFunc{}
 	if strings.TrimSpace(cfg.MeaningURL) != "" {
-		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.client(meaning.Timeout), s.log, func() time.Time { return s.now() })
+		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.Client(meaning.Timeout), s.log, func() time.Time { return s.now() })
 	}
 	s.envs = newEnvRunner(cfg.Egress)
 	s.botKick = make(chan struct{}, 1)
@@ -450,7 +540,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.Hub.observe = s.onGoalEvent
 	pushEgress := cfg.Egress
 	pushEgress.BlockPrivate = true
-	s.pushHTTP = pushEgress.client(15 * time.Second)
+	s.pushHTTP = pushEgress.Client(15 * time.Second)
 	return s
 }
 
@@ -513,24 +603,6 @@ func (s *Service) write(ctx context.Context, actor *Actor, f func(t *tx) error) 
 	return s.k.WriteSkip(ctx, actor, 1, func(kt *kernel.Tx) error { return f(&tx{Tx: kt, s: s}) })
 }
 
-// queryIDs runs a query returning one integer column.
-func queryIDs(ctx context.Context, q queryer, query string, args ...any) ([]int64, error) {
-	rows, err := q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
-}
-
 // nullUser is a user id column value; the system actor (id 0) is NULL.
 func nullUser(id int64) any {
 	if id == 0 {
@@ -553,56 +625,70 @@ func nullFloat(v *float64) any {
 	return *v
 }
 
-func ptrInt(n sql.NullInt64) *int64 {
-	if !n.Valid {
-		return nil
-	}
-	v := n.Int64
-	return &v
-}
-
-func ptrStr(n sql.NullString) *string {
-	if !n.Valid {
-		return nil
-	}
-	v := n.String
-	return &v
-}
-
-func ptrFloat(n sql.NullFloat64) *float64 {
-	if !n.Valid {
-		return nil
-	}
-	v := n.Float64
-	return &v
-}
-
-// Opt is a JSON field that distinguishes "absent" from "null": Set is true
-// when the field was present, and Value is nil when it was null.
-type Opt[T any] struct {
-	Set   bool
-	Value *T
-}
-
-func (o *Opt[T]) UnmarshalJSON(b []byte) error {
-	o.Set = true
-	if string(b) == "null" {
-		o.Value = nil
-		return nil
-	}
-	var v T
-	if err := jsonUnmarshal(b, &v); err != nil {
-		return err
-	}
-	o.Value = &v
-	return nil
-}
-
-// Some returns a set Opt holding v.
-func Some[T any](v T) Opt[T] { return Opt[T]{Set: true, Value: &v} }
-
-// Null returns a set Opt holding null.
-func Null[T any]() Opt[T] { return Opt[T]{Set: true} }
-
 // Log returns the service's logger.
 func (s *Service) Log() *slog.Logger { return s.log }
+
+const escapeMachinePlacesSQL = `SELECT s.pid, s.repo, s.cwd
+	FROM (
+		SELECT project_id AS pid, repo, cwd, last_seen_at
+		FROM agent_sessions
+		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND lower(machine) = lower(?) AND project_id IS NOT NULL
+		UNION ALL
+		SELECT i.project_id AS pid, y.repo, y.cwd, y.last_seen_at
+		FROM agent_sessions y
+		JOIN agent_runs r ON r.session_id = y.id
+		JOIN issues i ON i.id = r.issue_id
+		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND lower(y.machine) = lower(?)
+	) s
+	GROUP BY s.pid, lower(s.repo), s.cwd
+	ORDER BY max(s.last_seen_at) DESC
+	LIMIT 500`
+
+func (s *Service) escapeMachinePlaces(ctx context.Context, userID int64, machine string) ([]escape.MachinePlace, error) {
+	var out []escape.MachinePlace
+	runners, err := s.ownerRunners(ctx, userID)
+	if err != nil || len(runners) == 0 {
+		return out, err
+	}
+	var matching []*Runner
+	for _, r := range runners {
+		if strings.EqualFold(r.Name, machine) {
+			matching = append(matching, r)
+		}
+	}
+	if len(matching) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, escapeMachinePlacesSQL, userID, machine, userID, machine)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var pid int64
+		var repo, cwd string
+		if err := rows.Scan(&pid, &repo, &cwd); err != nil {
+			return nil, err
+		}
+		dir, ok := cleanDir(cwd)
+		if !ok {
+			continue
+		}
+		needs := jobNeeds{dir: dir}
+		allowed := false
+		for _, r := range matching {
+			if runnerCanTake(r, needs) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			continue
+		}
+		out = append(out, escape.MachinePlace{ProjectID: pid, Repo: strings.TrimSpace(repo), Dir: dir})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

@@ -44,18 +44,19 @@ const (
 
 // Canonical tool names used by Waypoint's guard, nudge, gate, and event rules.
 const (
-	ToolBash            = "Bash"
-	ToolRead            = "Read"
-	ToolGrep            = "Grep"
-	ToolGlob            = "Glob"
-	ToolEdit            = "Edit"
-	ToolWrite           = "Write"
-	ToolMultiEdit       = "MultiEdit"
-	ToolNotebookEdit    = "NotebookEdit"
-	ToolAgent           = "Agent"
-	ToolTask            = "Task"
-	ToolAskUserQuestion = "AskUserQuestion"
-	ToolMonitor         = "Monitor"
+	ToolBash             = "Bash"
+	ToolRead             = "Read"
+	ToolGrep             = "Grep"
+	ToolGlob             = "Glob"
+	ToolEdit             = "Edit"
+	ToolWrite            = "Write"
+	ToolMultiEdit        = "MultiEdit"
+	ToolNotebookEdit     = "NotebookEdit"
+	ToolAgent            = "Agent"
+	ToolTask             = "Task"
+	ToolAskUserQuestion  = "AskUserQuestion"
+	ToolMonitor          = "Monitor"
+	ToolStructuredOutput = "StructuredOutput"
 )
 
 // HookKind names the logical Waypoint hook handler invoked by `wp hook run`.

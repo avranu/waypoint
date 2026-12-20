@@ -284,7 +284,12 @@ func dirInside(dir, allowed string) bool {
 	return strings.HasPrefix(dir, strings.TrimRight(allowed, "/")+"/")
 }
 
+// dirAllowed is whether dir, cleaned first (a Windows session's cwd arrives
+// with backslashes), is inside any allowed directory.
 func dirAllowed(dir string, allowed []string) bool {
+	if c, ok := cleanDir(dir); ok {
+		dir = c
+	}
 	return slices.ContainsFunc(allowed, func(a string) bool { return dirInside(dir, a) })
 }
 
