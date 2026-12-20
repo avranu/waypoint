@@ -70,7 +70,7 @@ func linkPRToIssue(t *testing.T, be *bsEnv, issueID int64, pr *PullRequest) {
 //  4. Automatic stacking (forge base retarget + DB update + Stage-2 branch
 //     integration push + stack merge wait active).
 func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	// Create parent goal + child goal (approved) and link to tasks.
@@ -361,7 +361,7 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 // on #10), Waypoint retargets #10 onto feat-11 and dispatches Stage 2 (apply)
 // on feat-10 with Target=feat-11 and the Stage-1 architectural plan injected.
 func TestPROverlapTwoStageFlippedStackOrder(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	diff := `diff --git a/internal/core/foo.go b/internal/core/foo.go
@@ -449,7 +449,7 @@ func TestPROverlapTwoStageFlippedStackOrder(t *testing.T) {
 //  3. Protected-file hold (`held_all: true, pushed: false` with non-empty `commits`)
 //     NEVER closes close_pr and escalates cleanly to needs_person!
 func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 	be.sharedLogins()
 
@@ -550,7 +550,7 @@ func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 	// Stage 1 catches agentSupersedeRule immediately and escalates to needs_person
 	// without dispatching Stage 2.
 	t.Run("human_pr_escalates_instead_of_closing", func(t *testing.T) {
-		be2 := newBabysitEnv(t)
+		be2 := newOverlapEnv(t)
 		be2.runnerOnline()
 		setOverlapDiff(be2, "22aaa", diff)
 		setOverlapDiff(be2, "23bbb", diff)
@@ -618,7 +618,7 @@ func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 	// Case 3: holdProtected returns pushed=false with non-empty commits + held_all=true.
 	// Consolidation MUST NOT treat len(commits)>0 as pushed and MUST NOT close closePR!
 	t.Run("hold_protected_never_closes_pr", func(t *testing.T) {
-		be3 := newBabysitEnv(t)
+		be3 := newOverlapEnv(t)
 		be3.runnerOnline()
 		be3.sharedLogins()
 		setOverlapDiff(be3, "24aaa", diff)
@@ -673,7 +673,7 @@ func TestPROverlapConsolidateAndHumanSafety(t *testing.T) {
 // TestPROverlapKeepSeparateEscalateAndDismiss verifies keep_separate ordering,
 // escalate filing a request, and DismissPROverlap cancelling queued work.
 func TestPROverlapKeepSeparateEscalateAndDismiss(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	diff := `diff --git a/internal/core/alpha.go b/internal/core/alpha.go
@@ -725,7 +725,7 @@ func TestPROverlapKeepSeparateEscalateAndDismiss(t *testing.T) {
 
 	// Test DismissPROverlap on a fresh isolated pair.
 	t.Run("dismiss_cancels_and_stays_dismissed", func(t *testing.T) {
-		be2 := newBabysitEnv(t)
+		be2 := newOverlapEnv(t)
 		be2.runnerOnline()
 		setOverlapDiff(be2, "40aaa", diff)
 		setOverlapDiff(be2, "41bbb", diff)
@@ -768,7 +768,7 @@ func TestPROverlapKeepSeparateEscalateAndDismiss(t *testing.T) {
 // quota-held and a non-Claude runner (codex) is online, reconciliation picks
 // the non-Claude CLI instead of blocking on Claude quota.
 func TestPROverlapQuotaAwareFallbackToNonClaudeCLI(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	yes := true
 	be.runner(be.admin, "codex-box", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{
@@ -813,7 +813,7 @@ func TestPROverlapQuotaAwareFallbackToNonClaudeCLI(t *testing.T) {
 // session_human_prompts never leak into an agent prompt, while the runner
 // owner's own prompt IS injected.
 func TestPROverlapPromptVisibilityWP2352(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	// Create a second non-admin user (alice) in the project.
@@ -904,7 +904,7 @@ func TestPROverlapPromptVisibilityWP2352(t *testing.T) {
 //  2. reconcileJobLiveSessionQ prevents claiming a queued Stage-2 push job while
 //     a live interactive session is active on the target PR's branch.
 func TestPROverlapLiveSessionDeferralAndClaimGuard(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 	runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
 	if err != nil || len(runners) == 0 {
@@ -1002,7 +1002,7 @@ func TestPROverlapLiveSessionDeferralAndClaimGuard(t *testing.T) {
 //  2. Adding an explicit follows relation via AddRelation (EvIssueUpdated/relation)
 //     re-triggers overlap reconciliation even on a previously keep_separate pair.
 func TestPROverlapRebaseNoLoopAndRelationRetrigger(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	diff := `diff --git a/internal/core/loop.go b/internal/core/loop.go
@@ -1068,7 +1068,7 @@ func TestPROverlapRebaseNoLoopAndRelationRetrigger(t *testing.T) {
 	// Subtest: adding an explicit follows relation via AddRelation re-triggers a
 	// previously keep_separate (StatusResolved) pair on unchanged heads!
 	t.Run("add_relation_retriggers_resolved_overlap", func(t *testing.T) {
-		be2 := newBabysitEnv(t)
+		be2 := newOverlapEnv(t)
 		be2.runnerOnline()
 		iss82, err := be2.s.CreateIssue(be2.ctx, be2.admin, IssueInput{Project: be2.p.Key, Type: "task", Title: "Task 82"})
 		if err != nil {
@@ -1131,7 +1131,7 @@ func TestPROverlapRebaseNoLoopAndRelationRetrigger(t *testing.T) {
 //  2. CheckPROverlaps recovers a finished runner_job whose finish event was missed
 //     and retries a deferred StageApply row even when attempts == 3.
 func TestPROverlapStaleCancelRecoveryAndStageApplyRetries(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	diff := `diff --git a/internal/core/recov.go b/internal/core/recov.go
@@ -1235,7 +1235,7 @@ func TestPROverlapStaleCancelRecoveryAndStageApplyRetries(t *testing.T) {
 //     decision is discarded instead of marking the new heads resolved.
 //  3. A fresh assessment job is automatically scheduled for the new heads.
 func TestPROverlapPushDuringRunningAssessmentRequeuesFreshHeads(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	diff1 := `diff --git a/internal/core/stale.go b/internal/core/stale.go
@@ -1333,7 +1333,7 @@ func TestPROverlapPushDuringRunningAssessmentRequeuesFreshHeads(t *testing.T) {
 // if closePR receives new commits while StageApply consolidation is running on
 // keepPR, Waypoint refuses to supersede closePR and immediately re-checks.
 func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 	be.sharedLogins()
 
@@ -1441,7 +1441,7 @@ func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing
 // retry sweep looks (applying+apply), not detected+apply, which nothing
 // ever picks up.
 func TestPROverlapStackApplyRetargetFailureStaysRetryable(t *testing.T) {
-	be := newBabysitEnv(t)
+	be := newOverlapEnv(t)
 	be.runnerOnline()
 
 	diff := `diff --git a/internal/core/foo.go b/internal/core/foo.go
