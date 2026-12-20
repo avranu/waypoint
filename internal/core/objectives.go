@@ -932,7 +932,7 @@ func ObjectiveText(o *Objective, forAgent bool, now time.Time) string {
 		b.WriteString("  Keeps passing: `" + h + "`.\n")
 	}
 	if o.Judge != "" {
-		b.WriteString("  Judged (anything of " + barWords(o.JudgeBar) + " keeps it open) against: " + indentContinuation(o.Judge) + "\n")
+		b.WriteString("  Judged (anything of " + barWords(o.JudgeBar) + " keeps it open) against: " + strings.TrimSpace(o.Judge) + "\n")
 	}
 	for _, r := range o.Rounds {
 		if r.Outcome == RoundReading {
@@ -2220,12 +2220,4 @@ func (s *Service) objectiveTakeRefusal(ctx context.Context, t *tx, actor *Actor,
 		return errAlreadyClaimed
 	}
 	return invalid("%s can't be taken now. %s", i.Key, w.detail())
-}
-
-// indentContinuation trims s and indents every line after the first, so
-// free text with line breaks (and blank lines) stays inside its indented
-// block instead of ending the task header that wp next parses by blank line.
-func indentContinuation(s string) string {
-	s = strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n")
-	return strings.ReplaceAll(s, "\n", "\n    ")
 }

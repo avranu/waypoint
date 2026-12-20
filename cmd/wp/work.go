@@ -177,7 +177,9 @@ func take(c *cli, which string, args []string) error {
 		c.claims = c.heldHere()
 		fetched = c.fetchHere(!*noGit)
 	}
+	c.wantSections = !c.asJSON
 	raw, err := c.call(method, path, payload)
+	c.wantSections = false
 	if err != nil {
 		return err
 	}
@@ -432,7 +434,9 @@ func (c *cli) takeKey(sf scopeFlags, ref, crossProject string, brief, gitState b
 	if len(params) > 0 {
 		path += "?" + params.Encode()
 	}
+	c.wantSections = !c.asJSON
 	raw, err := c.call("POST", path, body)
+	c.wantSections = false
 	if err != nil {
 		return err
 	}
@@ -462,6 +466,9 @@ func claimedKey(raw []byte, isJSON bool) string {
 func assignedKey(raw []byte, isJSON bool) string {
 	if isJSON {
 		return claimedKey(raw, true)
+	}
+	if p, ok := decodeTaskSectionsPayload(raw); ok && p.Key != "" {
+		return p.Key
 	}
 	lines := strings.Split(string(raw), "\n")
 	for _, line := range lines {
@@ -507,6 +514,15 @@ func claimedKeys(raw []byte, isJSON bool) []string {
 			keys = append(keys, r.Key)
 		}
 		return keys
+	}
+	if p, ok := decodeTaskSectionsPayload(raw); ok {
+		if len(p.Keys) > 0 {
+			return p.Keys
+		}
+		if p.Key != "" {
+			return []string{p.Key}
+		}
+		return nil
 	}
 	var keys []string
 	also := false

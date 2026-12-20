@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -166,7 +166,8 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 		t.Errorf("--json output broken under Antigravity limit: %v\n%s", err, rawJSON)
 	}
 
-	// 4. Claude Code default (28,000 bytes): keeps everything (including task prep).
+	// 4. Claude Code default (28,000 bytes): keeps everything (including task prep)
+	// and marks the printed task prep as shown even when it has no glossary terms (5309.1).
 	t.Setenv("ANTIGRAVITY_AGENT", "")
 	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "")
@@ -175,6 +176,14 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 		if !strings.Contains(claudeFull, want) {
 			t.Errorf("claude default output lacks %q:\n%s", want, claudeFull)
 		}
+	}
+	prepJSONAfter := s.wp("prep", "show", issue2.Key, "--json")
+	var pvAfter prepView
+	if err := json.Unmarshal([]byte(prepJSONAfter), &pvAfter); err != nil {
+		t.Fatalf("unmarshal prep json after full print: %v\n%s", err, prepJSONAfter)
+	}
+	if pvAfter.ShownAt == nil {
+		t.Errorf("printed task prep (with no glossary terms) was not marked shown_at on server")
 	}
 
 	// 5. Claude Code with a tight BASH_MAX_OUTPUT_LENGTH adapts to that exact budget,
@@ -405,18 +414,10 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	}
 	s.svc.Wait()
 
-	// Verify lossless parseTaskBody round-trip on the full human output.
+	// Full human output includes all sections verbatim.
 	t.Setenv("CLAUDECODE", "")
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "")
 	fullOut := s.wp("next", issue.Key)
-	bodyOnly, _ := splitClosing(fullOut)
-	var rejoined strings.Builder
-	for _, ch := range parseTaskBody(bodyOnly) {
-		rejoined.WriteString(ch.raw)
-	}
-	if rejoined.String() != bodyOnly {
-		t.Errorf("parseTaskBody did not round-trip losslessly:\ngot len=%d want len=%d", rejoined.Len(), len(bodyOnly))
-	}
 	for _, want := range []string{
 		descMarker,
 		"CI stays green without manual reruns",
@@ -549,47 +550,51 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 		t.Errorf("trimCommentsChunk exceeded 420 bytes: %d", len(gotC))
 	}
 
-	// 3. parseTaskBody preserves prose lines matching "Design:", "Related:",
-	// "Part of ..." inside descriptions, and peels TaskSessionWarning cleanly
-	// so parent L1 collapse cannot erase it.
-	sampleBody := "WP-5 \"Fix drawer\" by robin\n" +
-		"Written 0m ago.\n" +
-		"\n" +
-		"Design: use a collapsible drawer.\n" +
-		"Related:\n" +
-		"See prose below.\n" +
-		"Part of WP-10 notes:\n" +
-		"ACCEPTANCE_CRITERIA_STAY_IN_DESC\n" +
-		"\n" +
-		"Part of WP-1 \"Parent Epic\":\n" +
-		strings.Repeat("Parent epic background.\n", 10) +
-		"\n" +
-		"Note: this session was started for WP-99, and WP-5 isn't part of that work (claimed here anyway; wp start WP-5 --bg gives it its own session).\n"
-	chunks := parseTaskBody(sampleBody)
-	var rejoined strings.Builder
-	var descText, parentText, warnText string
-	for _, ch := range chunks {
-		rejoined.WriteString(ch.raw)
-		switch ch.kind {
-		case chunkDesc:
-			descText += ch.raw
-		case chunkParent:
-			parentText += ch.raw
-		case chunkWarnings:
-			warnText += ch.raw
+	// 3. Prose containing server-like headings ("Design:", "Related:",
+	// "Part of ...", "## Deliverable: ...", "## Stage ...") in a task's own
+	// description or its parent's description is never misclassified because the
+	// server emits structured sections directly (5309.4).
+	sProse := newSessionEnv(t)
+	sProse.asAgent()
+	ctxProse := context.Background()
+	t.Setenv("WP_NO_BRIEF", "1")
+	t.Setenv("WP_NO_GIT", "1")
+	t.Setenv("WP_TASK", "")
+	t.Setenv(noWorktreeEnv, "1")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("CLAUDECODE", "1")
+
+	proseParent, err := sProse.svc.CreateIssue(ctxProse, sProse.me, core.IssueInput{
+		Project: sProse.project.Key,
+		Title:   "Epic with stage-like heading",
+		Description: "Parent intro.\n\n## Deliverable: Rollout\n" +
+			"PARENT_STAGE_PROSE_MARKER " + strings.Repeat("Parent rollout narrative that must collapse with parent. ", 30),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proseChild, err := sProse.svc.CreateIssue(ctxProse, sProse.me, core.IssueInput{
+		Project: sProse.project.Key,
+		Title:   "Child with prose headings",
+		Parent:  proseParent.Key,
+		Description: "Design: use a collapsible drawer.\nRelated:\nSee prose below.\nPart of WP-10 notes:\n\n" +
+			"## Stage 2/3: Fake heading in description\nACCEPTANCE_CRITERIA_STAY_IN_DESC\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Under a tight budget where parent collapses to its L1 pointer, parent
+	// prose after "## Deliverable: Rollout" must NOT be promoted to stage text,
+	// while child prose headings stay intact in the description.
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "1400")
+	proseOut := sProse.wp("next", proseChild.Key)
+	if strings.Contains(proseOut, "PARENT_STAGE_PROSE_MARKER") {
+		t.Errorf("parent prose after stage-like heading was promoted instead of collapsing with parent:\n%s", proseOut)
+	}
+	for _, want := range []string{"Design: use a collapsible drawer.", "ACCEPTANCE_CRITERIA_STAY_IN_DESC", "wp show " + proseParent.Key, taskClosing} {
+		if !strings.Contains(proseOut, want) {
+			t.Errorf("child prose or parent pointer dropped:\n%s", proseOut)
 		}
-	}
-	if rejoined.String() != sampleBody {
-		t.Fatalf("parseTaskBody not lossless")
-	}
-	if !strings.Contains(descText, "Design: use a collapsible drawer.") || !strings.Contains(descText, "ACCEPTANCE_CRITERIA_STAY_IN_DESC") {
-		t.Errorf("prose inside description was split out of chunkDesc:\n%q", descText)
-	}
-	if strings.Contains(parentText, "this session was started for WP-99") {
-		t.Errorf("TaskSessionWarning was swallowed by chunkParent:\n%q", parentText)
-	}
-	if !strings.Contains(warnText, "this session was started for WP-99") {
-		t.Errorf("TaskSessionWarning missing from chunkWarnings:\n%q", warnText)
 	}
 
 	// 4. End-to-end: tiny budget (BASH_MAX_OUTPUT_LENGTH=350 -> 150B < 180 reserve)
@@ -660,7 +665,7 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 	}
 
 	// 4c. Ultra-tiny budget (BASH_MAX_OUTPUT_LENGTH=350 -> MaxBytes=150 < 180)
-	// still prints non-empty output within limit.
+	// preserves the task key and title (imp 100) without priority inversion (5309.3).
 	t.Setenv("ANTIGRAVITY_AGENT", "")
 	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "350")
@@ -671,8 +676,8 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 	if len(tinyOut) > 150 {
 		t.Errorf("ultra-tiny output %d > 150:\n%s", len(tinyOut), tinyOut)
 	}
-	if !strings.Contains(tinyOut, issue.Key) {
-		t.Errorf("ultra-tiny output lacks task key %s:\n%s", issue.Key, tinyOut)
+	if !strings.Contains(tinyOut, issue.Key) || !strings.Contains(tinyOut, "Comments and ten governing ADRs") {
+		t.Errorf("ultra-tiny output dropped task key or title (5309.3):\n%s", tinyOut)
 	}
 
 	// 4d. --peek under a tight budget never prints malformed "wp show  for titles".
@@ -683,41 +688,299 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 	}
 }
 
-// TestNextClippedChunksLeaveEssentialsRoom checks that a giant description
-// (and so a giant header) clipped to a tight budget still leaves the closing
-// instructions, and that the helper caps never spend the reserve.
-func TestNextClippedChunksLeaveEssentialsRoom(t *testing.T) {
-	// reserveAxisCap: soft reserve kept when the chunk still gets its floor.
-	if got := reserveAxisCap(3000, 1000, 400, 256); got != 2000 {
-		t.Errorf("reserveAxisCap soft = %d, want 2000", got)
+// TestNextStageAndTightBudgetsPreserveEssentials verifies the two-phase
+// essential cascade and strict fitTextLines bounds:
+//   - Large stage/workflow instructions never starve blocking STOP notes,
+//     closing instructions, checkout core, or linked goals (5309.2).
+//   - Tight budgets never invert priority by dropping task title/key (5309.3).
+//   - L1 task prep (which strips glossary terms) still marks prep shown on the
+//     server when printed (5309.1).
+//   - fitTextLines strictly obeys BOTH maxBytes and maxLines, dropping suffix
+//     when either axis is too tight (5309.5).
+func TestNextStageAndTightBudgetsPreserveEssentials(t *testing.T) {
+	// 1. Exhaustive fitTextLines invariants across bytes, lines, suffixes, and UTF-8.
+	cases := []struct {
+		name   string
+		input  string
+		suffix string
+	}{
+		{"single_long_line", strings.Repeat("x", 500), "\n… truncated, see the full text in wp show WP-1234\n"},
+		{"multi_line", "line1\nline2\nline3\nline4\nline5\n", "\n… (truncated)\n"},
+		{"leading_nl", "\nline1\nline2\nline3\nline4\n", "\n… (truncated)\n"},
+		{"utf8_multibyte", strings.Repeat("日本語テスト ", 40) + "\n", "\n… (cut)\n"},
 	}
-	// Soft reserve would starve it: fall back to the hard reserve, floor-sized.
-	if got := reserveAxisCap(1200, 1100, 400, 256); got != 256 {
-		t.Errorf("reserveAxisCap floor = %d, want 256", got)
+	byteCaps := []int{-1, 0, 1, 2, 10, 31, 32, 40, 60, 120, 500}
+	lineCaps := []int{-1, 0, 1, 2, 3, 5}
+	for _, tc := range cases {
+		for _, maxB := range byteCaps {
+			for _, maxL := range lineCaps {
+				got := fitTextLines(tc.input, maxB, maxL, tc.suffix)
+				if maxB < 0 || maxL < 0 {
+					if got != "" {
+						t.Errorf("%s (%dB,%dL): got %q, want empty on negative cap", tc.name, maxB, maxL, got)
+					}
+					continue
+				}
+				if got == "" {
+					continue
+				}
+				if maxB > 0 && len(got) > maxB {
+					t.Errorf("%s (%dB,%dL): len=%d > maxB: %q", tc.name, maxB, maxL, len(got), got)
+				}
+				if maxL > 0 && countTextLines(got) > maxL {
+					t.Errorf("%s (%dB,%dL): lines=%d > maxL: %q", tc.name, maxB, maxL, countTextLines(got), got)
+				}
+				if !utf8.ValidString(got) {
+					t.Errorf("%s (%dB,%dL): invalid UTF-8: %q", tc.name, maxB, maxL, got)
+				}
+				if strings.TrimSpace(got) == "" {
+					t.Errorf("%s (%dB,%dL): returned whitespace-only string %q", tc.name, maxB, maxL, got)
+				}
+			}
+		}
 	}
-	// Not even the hard reserve fits: no room, never a share of the reserve.
-	if got := reserveAxisCap(300, 900, 400, 256); got != -1 {
-		t.Errorf("reserveAxisCap none = %d, want -1", got)
+	// Specific 5309.5 & c10640 checks: keep real content instead of empty return.
+	if got := fitTextLines("line1\nline2\nline3\n", 500, 2, "\n… (truncated)\n"); countTextLines(got) != 2 || !strings.Contains(got, "line1") {
+		t.Errorf("5309.5 line cap=2 got %d lines: %q", countTextLines(got), got)
 	}
-	if got := reserveAxisCap(0, 900, 400, 256); got != 0 {
-		t.Errorf("reserveAxisCap unlimited = %d, want 0", got)
+	if got := fitTextLines(strings.Repeat("x", 500), 40, 0, "\n… truncated, see the full text in wp show WP-1234\n"); len(got) > 40 || !strings.HasPrefix(got, strings.Repeat("x", 20)) {
+		t.Errorf("c10640 byte cap=40 got %d bytes: %q", len(got), got)
 	}
 
-	// clipBodyHard must fit maxBytes even when the cut drops the suffix.
-	text := strings.Repeat("x", 500)
-	got := clipBodyHard(text, 40, 0, "\n… truncated, see the full text in wp show WP-1234\n")
-	if len(got) > 40 {
-		t.Errorf("clipBodyHard returned %d bytes for a 40 byte cap: %q", len(got), got)
+	// 2. Large workflow step / stage instructions (~3,800B) alongside a 3,800B
+	// description, checkout, linked goal, and closing under Antigravity (8,800B)
+	// must NOT starve closing, checkout, or goal (5309.2).
+	s := newSessionEnv(t)
+	s.asAgent()
+	ctx := context.Background()
+	t.Setenv("WP_NO_BRIEF", "1")
+	t.Setenv("WP_NO_GIT", "")
+	t.Setenv("WP_TASK", "")
+	t.Setenv(noWorktreeEnv, "1")
+	commitFiles(t, s.repo, map[string]string{"main.go": "package main\n"})
+
+	steps := []core.WorkflowStep{{
+		Name:          "Implement carefully",
+		Instructions:  "STAGE_START_MARKER\n" + strings.Repeat("Detailed stage requirement and prior-round checklist item. ", 66),
+		DoneCondition: "All behavioral tests pass and no regressions remain across edge cases. " + strings.Repeat("Verify each invariant. ", 18),
+	}}
+	wf, err := s.svc.CreateWorkflow(ctx, s.me, s.project.Key, core.WorkflowInput{
+		Name:  ptr("StageFlow"),
+		Steps: &steps,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// ...and keep the head of the text rather than dropping it.
-	if !strings.HasPrefix(got, strings.Repeat("x", 20)) {
-		t.Errorf("clipBodyHard dropped the text instead of clipping it: %q", got)
+	goal, err := s.svc.CreateDesign(ctx, s.me, core.DesignInput{
+		Title:   ptr("STAGE_GOAL_MARKER: Essentials never starve"),
+		Kind:    ptr("goal"),
+		Body:    ptr("Operational instructions always survive truncation."),
+		Project: &s.project.Key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageIssue, err := s.svc.CreateIssue(ctx, s.me, core.IssueInput{
+		Project:     s.project.Key,
+		Title:       "Task with large description and large stage prompt",
+		Description: "STAGE_DESC_START\n" + strings.Repeat("Task specification detail line explaining behavior. ", 74) + "\nSTAGE_DESC_END",
+		Workflow:    wf.Name,
+		Agent:       "google/antigravity",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.svc.AddItemLink(ctx, s.me, core.LinkInput{
+		From: core.LinkEnd{Type: core.KIssue, Key: stageIssue.Key},
+		To:   core.LinkEnd{Type: core.KDesign, ID: goal.ID},
+		Rel:  "serves",
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	// Objective judge text with a blank line stays inside the header block.
-	obj := &core.Objective{Key: "WP-1", State: core.ObjectiveActive, Round: 1, Summary: "s", Judge: "first para\n\nsecond para"}
-	txt := core.ObjectiveText(obj, true, time.Now())
-	if strings.Contains(txt, "\n\n") {
-		t.Errorf("judge text left a blank line in the objective block:\n%q", txt)
+	// Verify full human output exceeds Antigravity's 8,800B limit so stage clipping triggers.
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "")
+	stageHumanOut := s.wp("next", stageIssue.Key)
+	if len(stageHumanOut) <= 8800 {
+		t.Fatalf("stage fixture too small: %d bytes, want > 8800", len(stageHumanOut))
 	}
+
+	t.Setenv("ANTIGRAVITY_AGENT", "1")
+	stageOut := s.wp("next", stageIssue.Key)
+	if len(stageOut) > 8800 {
+		t.Errorf("antigravity stage output %d > 8800", len(stageOut))
+	}
+	for _, want := range []string{
+		stageIssue.Key,
+		"STAGE_DESC_START",
+		"STAGE_DESC_END",
+		"STAGE_START_MARKER",
+		"STAGE_GOAL_MARKER",
+		"Checkout",
+		taskClosing,
+	} {
+		if !strings.Contains(stageOut, want) {
+			t.Errorf("stage output starved essential %q (5309.2):\n%s", want, stageOut)
+		}
+	}
+
+	// 2b. Blocking pre-task STOP note + worktree + closing + checkout + goal
+	// must survive a 4,500B stage prompt + 3,500B desc on Antigravity (8,800B),
+	// exercising compileAndPrintTask with pretask_critical directly.
+	rawSec, err := json.Marshal(taskSectionsPayload{
+		Key:     "WP-99",
+		Keys:    []string{"WP-99"},
+		Closing: taskClosing + " When done, run `wp ship WP-99`.",
+		Sections: []taskSection{
+			{Kind: "head_title", Raw: "WP-99 \"Big stage with STOP note\" by robin\nWritten 0m ago.\n"},
+			{Kind: "goal", Raw: "Goal: STOP_GOAL_MARKER (read with `wp spec 1`)\n"},
+			{Kind: "desc", Raw: "\nDESC_HEAD_99\n" + strings.Repeat("Detailed requirement for the task. ", 100) + "\nDESC_TAIL_99\n"},
+			{Kind: "stage", Raw: "\n## Stage 1/2: Execute\nSTAGE_HEAD_99\n" + strings.Repeat("Stage instruction detail with prior-round notes. ", 90) + "\n"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run with a real server-backed checkout? Verify via older-server fallback
+	// decodeTaskSections too, and verify pre-task critical note survival by
+	// triggering a missing blocking stack base via planFetchWarning (--no-git off,
+	// unreachable server for pre-task plan -> planFetchWarning in criticalNotes).
+	var buf strings.Builder
+	stubCLI := &cli{out: &buf, err: &buf}
+	t.Setenv("ANTIGRAVITY_AGENT", "1")
+	t.Setenv("WP_NO_GIT", "1")
+	if err := stubCLI.compileAndPrintTask(rawSec, "WP-99", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	stubOut := buf.String()
+	if len(stubOut) > 8800 {
+		t.Errorf("stub antigravity stage output %d > 8800", len(stubOut))
+	}
+	for _, want := range []string{"WP-99", "STOP_GOAL_MARKER", "DESC_HEAD_99", "DESC_TAIL_99", "STAGE_HEAD_99", "Pre-task notes:", "pre-task plan", taskClosing} {
+		if !strings.Contains(stubOut, want) {
+			t.Errorf("stub stage output starved essential %q (5309.2):\n%s", want, stubOut)
+		}
+	}
+
+	// 3. Tight ~1,000B budget on the same task never drops the task key/title (5309.3).
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "1200")
+	t.Setenv("WP_NO_GIT", "")
+	tightStageOut := s.wp("next", stageIssue.Key)
+	if len(tightStageOut) > 1000 {
+		t.Errorf("tight stage output %d > 1000", len(tightStageOut))
+	}
+	if !strings.Contains(tightStageOut, stageIssue.Key) || !strings.Contains(tightStageOut, "Task with large description") {
+		t.Errorf("tight budget dropped task key/title (5309.3):\n%s", tightStageOut)
+	}
+	if !strings.Contains(tightStageOut, "STAGE_DESC_START") {
+		t.Errorf("tight budget dropped description floor (5309.3):\n%s", tightStageOut)
+	}
+
+	// 4. L1 task prep (impTaskPrepTop, which strips glossary terms via
+	// renderPrepTopOnly) still marks the prep as shown on the server (5309.1).
+	sPrep := newSessionEnv(t)
+	sPrep.asAgent()
+	t.Setenv("WP_NO_BRIEF", "")
+	t.Setenv("WP_NO_GIT", "1")
+	t.Setenv("WP_TASK", "")
+	t.Setenv(noWorktreeEnv, "1")
+	sPrep.svc.LLM = prepModelWithTermsAndQuestions{}
+	if err := sPrep.svc.EnsureDefaultAI(ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sPrep.svc.CreateGlossary(ctx, sPrep.me, core.GlossaryInput{
+		Project:    &sPrep.project.Key,
+		Term:       ptr("MergeGate"),
+		Definition: ptr("The required-check gate before merge."),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	commitFiles(t, sPrep.repo, map[string]string{
+		"merge.go":      "package core\n\nfunc MergeReady(id int) bool { return id > 0 }\n",
+		"merge_test.go": "package core\n\nimport \"testing\"\n\nfunc TestMergeReady(t *testing.T) {}\n",
+	})
+	// Calibrate on a twin issue first so l1Issue starts with ShownAt == nil.
+	calibIssue, err := sPrep.svc.CreateIssue(ctx, sPrep.me, core.IssueInput{
+		Project:     sPrep.project.Key,
+		Title:       "Check L1 prep shown tracking",
+		Description: "Update MergeReady in merge.go.",
+		Agent:       "anthropic/claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := sPrep.wp("prep", calibIssue.Key); !strings.Contains(out, "sent ") {
+		t.Fatalf("wp prep calib failed: %s", out)
+	}
+	sPrep.svc.Wait()
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "")
+	fullCalib := sPrep.wp("next", calibIssue.Key)
+	if !strings.Contains(fullCalib, "LONG_OPEN_QUESTION_ONLY_IN_L2") {
+		t.Fatalf("calibration output lacks L2 prep question:\n%s", fullCalib)
+	}
+
+	l1Issue, err := sPrep.svc.CreateIssue(ctx, sPrep.me, core.IssueInput{
+		Project:     sPrep.project.Key,
+		Title:       "Check L1 prep shown tracking",
+		Description: "Update MergeReady in merge.go.",
+		Agent:       "anthropic/claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := sPrep.wp("prep", l1Issue.Key); !strings.Contains(out, "sent ") {
+		t.Fatalf("wp prep l1 failed: %s", out)
+	}
+	sPrep.svc.Wait()
+	// Budget allocBudget = len(fullCalib)-100 (adding 180B omission reserve +
+	// 200B Claude margin -> raw = len(fullCalib)+280) fits L1 prep while
+	// shedding L2's long open questions & glossary terms.
+	t.Setenv("CLAUDECODE", "1")
+	targetRaw := len(fullCalib) + 280
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", fmt.Sprintf("%d", targetRaw))
+	l1Out := sPrep.wp("next", l1Issue.Key)
+	if !strings.Contains(l1Out, "A weaker model") {
+		t.Fatalf("expected L1 task prep to print at budget %d:\n%s", targetRaw, l1Out)
+	}
+	if strings.Contains(l1Out, "LONG_OPEN_QUESTION_ONLY_IN_L2") {
+		t.Fatalf("expected L2 open question to be shed so L1-only is tested (full=%d, target=%d):\n%s", len(fullCalib), targetRaw, l1Out)
+	}
+	var pvL1 prepView
+	if err := json.Unmarshal([]byte(sPrep.wp("prep", "show", l1Issue.Key, "--json")), &pvL1); err != nil {
+		t.Fatal(err)
+	}
+	if pvL1.ShownAt == nil {
+		t.Errorf("L1 task prep was printed (%d bytes) but never marked shown_at on server (5309.1):\n%s", len(l1Out), l1Out)
+	}
+
+	// 5. Older-server plain-text fallback cleanly splits head + body + closing.
+	plainRaw := []byte("WP-77 \"Legacy server\" by robin\nWritten 1m ago.\n\nBody text here.\n\n" + taskClosing + "\n")
+	secs, cl, pk := decodeTaskSections(plainRaw, func(s string) string { return s })
+	if pk != "WP-77" || cl != taskClosing || len(secs) != 2 || secs[0].Kind != "head_title" || secs[1].Kind != "desc" {
+		t.Errorf("legacy fallback unexpected: key=%q closing=%q secs=%+v", pk, cl, secs)
+	}
+}
+
+type prepModelWithTermsAndQuestions struct{}
+
+func (prepModelWithTermsAndQuestions) Models(ctx context.Context, p *core.AIProvider) ([]core.AIModel, error) {
+	return []core.AIModel{{ID: "opencode/big-pickle", Name: "Big Pickle", Free: true}}, nil
+}
+
+func (prepModelWithTermsAndQuestions) Complete(ctx context.Context, p *core.AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
+	if !strings.HasPrefix(prompt, "Task ") {
+		return json.RawMessage(`{"points": 3, "confidence": "high", "reason": "Small."}`), "", nil
+	}
+	return json.RawMessage(`{"files": [{"path": "merge.go", "why": "the gate"}],
+		"symbols": [{"path": "merge.go", "name": "MergeReady", "why": "decides"}],
+		"tests": ["merge_test.go"],
+		"related": [],
+		"terms": [{"term": "MergeGate", "why": "gate"}],
+		"questions": ["LONG_OPEN_QUESTION_ONLY_IN_L2: Does MergeGate also block draft pull requests when required checks have already succeeded on an earlier commit?"]}`), "", nil
 }
