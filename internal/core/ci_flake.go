@@ -320,31 +320,14 @@ func checkBaseName(name string) string {
 }
 
 // flakeProven: the head whose failed checks were re-run has passed, so they
-// were flaky. Claims Filed = true on babysits and files the bug (or adds to
-// the open one) in one write transaction, then tells the babysit's session
-// not to fix it in the pull request.
+// were flaky. Files the bug (or adds to the open one) once, and tells the
+// babysit's session not to fix it in the pull request.
 func (s *Service) flakeProven(ctx context.Context, b *Babysit, pr *PullRequest) {
-	orig := b.flakeRerun
-	fr := parseFlakeRerun(orig)
-	if fr.Filed || fr.Cannot || fr.SHA == "" || !sameSHA(fr.SHA, pr.HeadSHA) || pr.CIState != CIPassed || !sameSHA(pr.ciSHA, pr.HeadSHA) || len(fr.Checks) == 0 {
+	fr := parseFlakeRerun(b.flakeRerun)
+	if fr.Filed || fr.Cannot || fr.SHA == "" || !sameSHA(fr.SHA, pr.HeadSHA) || pr.CIState != CIPassed || !sameSHA(pr.ciSHA, pr.HeadSHA) {
 		return
 	}
-	claimed := fr
-	claimed.Filed = true
-	raw, err := json.Marshal(claimed)
-	if err != nil {
-		return
-	}
-	claimedRaw := string(raw)
-	now := s.now()
-	key, err := s.fileFlakeAt(ctx, b.ownerID, pr.ForgeID, pr.Repo, fr, flakeSighting(pr, fr, now), func(t *tx) (bool, error) {
-		res, err := t.ExecContext(ctx, `UPDATE babysits SET flake_rerun = ?, updated_at = ? WHERE id = ? AND flake_rerun = ?`, claimedRaw, now.UnixMilli(), b.ID, orig)
-		if err != nil {
-			return false, err
-		}
-		n, err := res.RowsAffected()
-		return err == nil && n > 0, err
-	})
+	key, err := s.fileFlake(ctx, b, pr, fr)
 	if err != nil {
 		s.log.WarnContext(ctx, "file a flaky check", "pr", pr.ID, "err", err)
 		return
@@ -352,7 +335,10 @@ func (s *Service) flakeProven(ctx context.Context, b *Babysit, pr *PullRequest) 
 	if key == "" {
 		return
 	}
-	b.flakeRerun = claimedRaw
+	fr.Filed = true
+	if err := s.saveFlakeRerun(ctx, b, fr); err != nil {
+		s.log.WarnContext(ctx, "save a filed flake", "pr", pr.ID, "err", err)
+	}
 	var names []string
 	for _, c := range fr.Checks {
 		names = append(names, c.Name)
