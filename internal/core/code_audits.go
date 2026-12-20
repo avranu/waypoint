@@ -1374,11 +1374,19 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			if pool == QuotaPoolClaude {
 				poolLabel = "Claude"
 			}
-			// An appended fallback was added opportunistically when gateway failed;
-			// if its pool becomes quota-held on a later retry pass, skip it
-			// unconditionally so endAuditChain re-schedules the gateway chain
-			// instead of burning held local quota (WP-2617).
-			isAppendedFallback := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == name })
+			// A model that was asked for is passed over for a hold only when a
+			// later slot can run. A fallback Waypoint appended is passed over
+			// whenever its pool is held, as localAuditCandidateReady would not
+			// have added it under that hold: on a later pass of the chain it
+			// is no more ready than it would be then. Nothing else stops an
+			// Antigravity job from spending held quota (only Claude's jobs
+			// are held when claimed, isAutomatedClaudeJob), and a held Claude
+			// job would park the audit until the hold clears. The chain then
+			// ends as it would without the fallback: another fallback that is
+			// ready, the whole chain again when a model was busy
+			// (endAuditChain), else the audit's end on what the chain met
+			// (WP-2617, audit 5252.14).
+			isAppendedFallback := appendedFallback(a, name)
 			if poolHold != nil && (isAppendedFallback || (a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now))) {
 				s.log.InfoContext(ctx, "skipping audit slot: quota held", "audit", a.ID, "model", name, "pool", pool, "kind", poolHold.Kind, "appended_fallback", isAppendedFallback)
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: poolLabel + " quota held (" + excerpt(poolHold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
@@ -2306,11 +2314,19 @@ func fellBack(a *CodeAudit) bool {
 	return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo != "" })
 }
 
+// appendedFallback says whether the model named name is in a's chain because
+// Waypoint added it as a local fallback, not because it was asked for: the
+// attempt it was added after names it in AuditAttempt.FellBackTo
+// (tryLocalAuditFallback, tryPanelSynthesizerFallback).
+func appendedFallback(a *CodeAudit, name string) bool {
+	return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == name })
+}
+
 // askedModels is a's chain as it was asked for: without any trailing local
 // fallback(s) Waypoint added.
 func askedModels(a *CodeAudit) []string {
 	out := a.Models
-	for len(out) > 0 && slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == out[len(out)-1] }) {
+	for len(out) > 0 && appendedFallback(a, out[len(out)-1]) {
 		out = out[:len(out)-1]
 	}
 	return out

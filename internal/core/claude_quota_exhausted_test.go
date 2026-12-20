@@ -1129,114 +1129,152 @@ func TestUnreadableTriesScopeLocalVsGateway(t *testing.T) {
 	}
 }
 
-// WP-2617: When an Antigravity fallback slot was appended on round 0 and
-// antigravity:gemini quota becomes held before a busy-gateway retry round,
-// advanceAuditNow skips the held appended fallback instead of running it.
-func TestAdvanceAuditSkipsHeldAppendedAntigravityFallback(t *testing.T) {
-	e := newBabysitEnv(t)
-	taskGateway(t, e.s)
-	now := e.clockNow()
-	yes := true
-	box := e.runner(e.admin, "ag-held-advance-box", func(r *RunnerRegistration) {
-		r.CLIs = []RunnerCLI{
-			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
-			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
-		}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
-	})
-	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
-		e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(48*time.Hour).UnixMilli(), "ag-held-advance-box"); err != nil {
-		t.Fatal(err)
-	}
-	e.s.auditSpent.noteUntil(now, now.Add(24*time.Hour), e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+// WP-2617: When a local fallback slot was appended on round 0 and its quota
+// pool becomes held before a busy-gateway retry round, advanceAuditNow skips
+// the held appended fallback instead of queueing it, though it is the chain's
+// last slot, and the chain is tried again as it would be without the
+// fallback. That holds for the Antigravity pools, whose jobs nothing else
+// holds back, and for Claude's, whose queued job would otherwise park the
+// audit until the hold clears (audit 5252.14).
+func TestAdvanceAuditSkipsHeldAppendedFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// clis are the runner's besides the gateway's audit feature.
+		clis []string
+		// claudeSpent: Claude Code and antigravity:3p are out, so the
+		// fallback is antigravity/gemini-4-neon-high.
+		claudeSpent bool
+		authorModel string
+		fallback    AgentModel
+		pool        string
+		wantError   string
+	}{
+		{name: "antigravity gemini", clis: []string{claudeCLI, assessorCLI}, claudeSpent: true, authorModel: "claude-sonnet-5-5",
+			fallback: antigravityAuditModel, pool: QuotaPoolAntigravityGemini, wantError: QuotaPoolAntigravityGemini + " quota held"},
+		{name: "claude", clis: []string{claudeCLI},
+			fallback: claudeSonnetAuditModel, pool: QuotaPoolClaude, wantError: "Claude quota held"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newBabysitEnv(t)
+			taskGateway(t, e.s)
+			now := e.clockNow()
+			yes := true
+			const machine = "held-advance-box"
+			box := e.runner(e.admin, machine, func(r *RunnerRegistration) {
+				r.CLIs = nil
+				for _, cli := range tc.clis {
+					r.CLIs = append(r.CLIs, RunnerCLI{Name: cli, Version: "2.1", SignedIn: &yes})
+				}
+				r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			})
+			if tc.claudeSpent {
+				if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+					e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(48*time.Hour).UnixMilli(), machine); err != nil {
+					t.Fatal(err)
+				}
+				e.s.auditSpent.noteUntil(now, now.Add(24*time.Hour), e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+			}
 
-	chain := e.s.defaultAuditChain(e.ctx)
-	audit, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
-		Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-held-fb", Base: "main",
-		Instructions: "find bugs", Models: auditModelNames(chain), owner: e.admin.User.ID,
-		authorModel: "claude-sonnet-5-5",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.s.Wait()
+			chain := e.s.defaultAuditChain(e.ctx)
+			audit, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+				Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-held-fb", Base: "main",
+				Instructions: "find bugs", Models: auditModelNames(chain), owner: e.admin.User.ID,
+				authorModel: tc.authorModel,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.s.Wait()
 
-	// Round 0: gateway busy -> appends antigravity/gemini-4-neon-high -> antigravity times out -> retry 1 scheduled.
-	gw1 := e.env.poll(e.admin, box, RunnerPoll{})
-	if gw1.Job == nil {
-		t.Fatal("expected round 0 gateway job")
-	}
-	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gw1.Job.ID, RunnerFinish{
-		State:  "failed",
-		Error:  "The gateway didn't take the audit (unavailable): HTTP 502",
-		Result: json.RawMessage(`{"gateway_error":"unavailable"}`),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	e.s.Wait()
-	e.s.Wait()
+			claim := func(what string) (int64, AgentJob) {
+				t.Helper()
+				w := e.env.poll(e.admin, box, RunnerPoll{})
+				if w.Job == nil {
+					t.Fatalf("expected %s job", what)
+				}
+				var raw string
+				if err := e.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, w.Job.ID).Scan(&raw); err != nil {
+					t.Fatal(err)
+				}
+				var in AgentJob
+				if err := json.Unmarshal([]byte(raw), &in); err != nil {
+					t.Fatal(err)
+				}
+				return w.Job.ID, in
+			}
+			gatewayBusy := func(what string) {
+				t.Helper()
+				id, in := claim(what)
+				if in.CLI != GatewayCLI {
+					t.Fatalf("%s job is %s/%s, want the gateway's", what, in.CLI, in.Model)
+				}
+				if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, id, RunnerFinish{
+					State:  "failed",
+					Error:  "The gateway didn't take the audit (unavailable): HTTP 502",
+					Result: json.RawMessage(`{"gateway_error":"unavailable"}`),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				e.s.Wait()
+				e.s.Wait()
+			}
 
-	ag1 := e.env.poll(e.admin, box, RunnerPoll{})
-	if ag1.Job == nil {
-		t.Fatal("expected round 0 antigravity fallback job")
-	}
-	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, ag1.Job.ID, RunnerFinish{
-		State: "failed",
-		Error: "timed out",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	e.s.Wait()
-	e.s.Wait()
+			// Round 0: gateway busy -> appends the fallback -> it times out -> retry 1 scheduled.
+			gatewayBusy("round 0 gateway")
+			fbID, fbIn := claim("round 0 fallback")
+			if fbIn.CLI != tc.fallback.CLI || fbIn.Model != tc.fallback.Model {
+				t.Fatalf("round 0 fallback job is %s/%s, want %s", fbIn.CLI, fbIn.Model, auditModelName(tc.fallback))
+			}
+			if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, fbID, RunnerFinish{
+				State: "failed",
+				Error: "timed out",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.s.Wait()
+			e.s.Wait()
 
-	got, err := e.s.GetAudit(e.ctx, e.admin, audit.ID)
-	if err != nil || got.Status != AuditQueued || got.Retries != 1 || got.RetryAt == nil {
-		t.Fatalf("after round 0 timeout: status=%s retries=%d retryAt=%v err=%v", got.Status, got.Retries, got.RetryAt, err)
-	}
+			got, err := e.s.GetAudit(e.ctx, e.admin, audit.ID)
+			if err != nil || got.Status != AuditQueued || got.Retries != 1 || got.RetryAt == nil {
+				t.Fatalf("after round 0 timeout: status=%s retries=%d retryAt=%v err=%v", got.Status, got.Retries, got.RetryAt, err)
+			}
 
-	// Before round 1 runs, antigravity:gemini goes over even pace (60% with 6 days left).
-	t1 := got.RetryAt.Add(time.Second)
-	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
-		e.admin.User.ID, t1.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 60.0, t1.Add(6*24*time.Hour).UnixMilli(), "ag-held-advance-box"); err != nil {
-		t.Fatal(err)
-	}
-	e.setClock(t1)
-	e.s.CheckAudits(e.ctx)
-	e.s.Wait()
+			// Before round 1 runs, the fallback's pool goes over even pace (60% with 6 days left).
+			t1 := got.RetryAt.Add(time.Second)
+			if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+				e.admin.User.ID, t1.UnixMilli(), tc.pool, "seven_day", 60.0, t1.Add(6*24*time.Hour).UnixMilli(), machine); err != nil {
+				t.Fatal(err)
+			}
+			e.setClock(t1)
+			e.s.CheckAudits(e.ctx)
+			e.s.Wait()
 
-	// Round 1: gateway busy again -> appended antigravity slot must be skipped (Outage:true), NOT queued.
-	gw2 := e.env.poll(e.admin, box, RunnerPoll{})
-	if gw2.Job == nil {
-		t.Fatal("expected round 1 gateway job")
-	}
-	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gw2.Job.ID, RunnerFinish{
-		State:  "failed",
-		Error:  "The gateway didn't take the audit (unavailable): HTTP 502",
-		Result: json.RawMessage(`{"gateway_error":"unavailable"}`),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	e.s.Wait()
-	e.s.Wait()
-
-	if w := e.env.poll(e.admin, box, RunnerPoll{}); w.Job != nil {
-		t.Fatalf("round 1 unexpectedly queued held antigravity fallback job %d", w.Job.ID)
-	}
-	got, err = e.s.GetAudit(e.ctx, e.admin, audit.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundHoldSkip := false
-	for _, att := range got.Attempts {
-		if att.Round == 1 && att.Model == auditModelName(antigravityAuditModel) && att.Outcome == "skipped" && att.Outage && strings.Contains(att.Error, "quota held") {
-			foundHoldSkip = true
-		}
-	}
-	if !foundHoldSkip {
-		t.Fatalf("round 1 did not skip held appended antigravity fallback with Outage=true: %+v", got.Attempts)
-	}
-	// Skipping the held appended fallback must re-schedule the gateway chain for retry 2 (5252.6).
-	if got.Status != AuditQueued || got.Retries != 2 || got.RetryAt == nil {
-		t.Fatalf("after skipping held appended fallback: status=%s retries=%d retryAt=%v, want queued retry 2", got.Status, got.Retries, got.RetryAt)
+			// Round 1: gateway busy again -> appended fallback slot must be skipped (Outage:true), NOT queued.
+			gatewayBusy("round 1 gateway")
+			if w := e.env.poll(e.admin, box, RunnerPoll{}); w.Job != nil {
+				t.Fatalf("round 1 unexpectedly queued held fallback job %d", w.Job.ID)
+			}
+			var queued int
+			if err := e.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = ? AND source_id = ? AND state IN ('queued', 'running')`, auditSource, audit.ID).Scan(&queued); err != nil || queued != 0 {
+				t.Fatalf("round 1 left %d jobs of the audit queued or running (%v), want none", queued, err)
+			}
+			got, err = e.s.GetAudit(e.ctx, e.admin, audit.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundHoldSkip := false
+			for _, att := range got.Attempts {
+				if att.Round == 1 && att.Model == auditModelName(tc.fallback) && att.Outcome == "skipped" && att.Outage && strings.Contains(att.Error, tc.wantError) {
+					foundHoldSkip = true
+				}
+			}
+			if !foundHoldSkip {
+				t.Fatalf("round 1 did not skip held appended fallback with Outage=true and %q: %+v", tc.wantError, got.Attempts)
+			}
+			// Skipping the held appended fallback must re-schedule the gateway chain for retry 2 (5252.6).
+			if got.Status != AuditQueued || got.Retries != 2 || got.RetryAt == nil {
+				t.Fatalf("after skipping held appended fallback: status=%s retries=%d retryAt=%v, want queued retry 2", got.Status, got.Retries, got.RetryAt)
+			}
+		})
 	}
 }
