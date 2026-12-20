@@ -2098,7 +2098,7 @@ func (s *Service) handedBranchAuditHeadSHA(ctx context.Context, auditID int64, r
 // head's change (a footprint check or mark check isn't one). Handed-over pre-PR
 // branch audits (target='branch', purpose=”, pr_id set) are recognized via
 // coalesce(nullif(to_sha, ”), ref) and, while still queued/running with empty
-// to_sha, via their round's before_pr.head_sha or active branch match
+// to_sha, via their round's before_pr.head_sha
 // (WP-2570, WP-ADR178). A review round's audit handed to the pull request that
 // ended without an answer doesn't count: it was the change's review, and
 // nothing else would replace it (WP-1250). An audit Waypoint auto-cancelled as
@@ -2163,12 +2163,12 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 		if slices.ContainsFunc(heads, func(h string) bool { return sameSHA(sha, h) }) {
 			return true, nil
 		}
-		if c.target == "branch" && strings.TrimSpace(c.toSHA) == "" && (c.status == AuditQueued || c.status == AuditRunning) {
-			if bpSHA := s.handedBranchAuditHeadSHA(ctx, c.id, c.reqKey); bpSHA != "" {
-				if slices.ContainsFunc(heads, func(h string) bool { return sameSHA(bpSHA, h) }) {
-					return true, nil
-				}
-			} else if pr.HeadRef != "" && strings.TrimSpace(c.ref) == pr.HeadRef {
+		// A handed-over branch audit with no to_sha yet (or cancelled before it
+		// had one) only covers the head its round recorded; the branch name
+		// alone may now name a newer head the audit never read.
+		if c.target == "branch" && strings.TrimSpace(c.toSHA) == "" && (c.status == AuditQueued || c.status == AuditRunning || c.status == AuditCancelled) {
+			if bpSHA := s.handedBranchAuditHeadSHA(ctx, c.id, c.reqKey); bpSHA != "" &&
+				slices.ContainsFunc(heads, func(h string) bool { return sameSHA(bpSHA, h) }) {
 				return true, nil
 			}
 		}

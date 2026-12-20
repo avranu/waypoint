@@ -260,3 +260,19 @@ func TestRefuseMarkAfterCheckAllowsDeferOpenAndEndedRounds(t *testing.T) {
 		t.Errorf("carried: open->rejected: %v", err)
 	}
 }
+
+func TestIsDefaultAuditModelsLegacySonnetChains(t *testing.T) {
+	e := newEnv(t)
+	for _, m := range [][]string{
+		{"cursor/grok-4.7-high", "cursor/grok-4.7-medium", "claude/sonnet", "gateway/audit"},
+		{"claude/sonnet", "cursor/grok-4.7-high", "cursor/grok-4.7-medium", "gateway/audit"},
+		{"cursor/grok-4.7-high", "cursor/grok-4.7-medium", "claude/sonnet"},
+	} {
+		if !e.s.isDefaultAuditModels(e.ctx, m) {
+			t.Fatalf("isDefaultAuditModels(%v) = false, want true", m)
+		}
+	}
+	if e.s.isDefaultAuditModels(e.ctx, []string{"cursor/grok-4.7-high", "claude/opus"}) {
+		t.Fatal("a custom chain counted as default")
+	}
+}
