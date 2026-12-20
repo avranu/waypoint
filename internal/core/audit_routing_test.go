@@ -1284,6 +1284,24 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		if jGW.GatewayWarmSession != "pr-sess-91" {
 			t.Fatalf("gateway job warm_session = %q, want pr-sess-91", jGW.GatewayWarmSession)
 		}
+		// Audit c10857: once the lease's pool is spent the server withholds the
+		// warm session from gateway jobs too.
+		be.s.auditSpent.note(now, be.admin.User.ID, "cursor", "grok-4.7-medium")
+		if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, PRID: pr.ID, Models: []string{"gateway/audit"}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wGW2 := be.env.poll(be.admin, gw, RunnerPoll{})
+		if wGW2.Job == nil {
+			t.Fatal("expected second gateway job")
+		}
+		var jGW2 AgentJob
+		if err := json.Unmarshal(wGW2.Job.Input, &jGW2); err != nil {
+			t.Fatal(err)
+		}
+		if jGW2.GatewayWarmSession != "" {
+			t.Fatalf("gateway job must not carry warm_session for a spent pool, got %q", jGW2.GatewayWarmSession)
+		}
 		_ = aPR
 	})
 
@@ -1324,4 +1342,20 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 			t.Fatalf("surplus with spent Cursor models = %v, want [gateway/audit cursor/grok-4.7-medium]", aSpent.Models)
 		}
 	})
+}
+
+func TestGatewayWarmKeyHidesBranchName(t *testing.T) {
+	for _, purpose := range []string{"", AuditReview} {
+		k := auditWarmKeyFor(0, 0, 7, "branch", "secret/feature-x", purpose)
+		g := gatewayWarmKey(k)
+		if k == "" || strings.Contains(g, "secret") || !warmKeyRE.MatchString(g) || g == k {
+			t.Fatalf("purpose %q: key %q -> gateway %q", purpose, k, g)
+		}
+		if g != gatewayWarmKey(k) {
+			t.Fatal("gateway warm key must be stable")
+		}
+	}
+	if got := gatewayWarmKey("pr:42"); got != "pr:42" {
+		t.Fatalf("pr key changed: %q", got)
+	}
 }

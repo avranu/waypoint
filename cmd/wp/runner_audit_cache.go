@@ -58,7 +58,9 @@ func warmAuditCLISupported(cli string) bool {
 
 // warmAuditTTL resolves how long a warm audit lease should be retained after
 // completion. Positive ttlSecs overrides the provider default up to
-// warmAuditMaxTTL; 0 uses a provider-aware default; negative disables retention.
+// warmAuditMaxTTL; 0 uses a provider-aware default. Negative values disable
+// retention here, though job input never carries one (checkJobRefs rejects
+// a negative warm_ttl_secs).
 func warmAuditTTL(cli string, ttlSecs int) time.Duration {
 	if ttlSecs < 0 {
 		return 0
@@ -188,6 +190,14 @@ func (c *warmAuditCache) acquire(bare, warmKey, cli, model, requestedSession str
 	sid := l.sessionID
 	if requestedSession != "" {
 		if !validResumeSessionID(requestedSession) {
+			c.mu.Unlock()
+			return nil, "", false
+		}
+		// The server picks the session from its DB without knowing which
+		// runner holds the lease. A different ID belongs to another runner or
+		// audit: don't adopt it, run cold instead of paying for a doomed
+		// resume (Audit #5306.2). The idle lease stays for a later match.
+		if sid != "" && requestedSession != sid {
 			c.mu.Unlock()
 			return nil, "", false
 		}

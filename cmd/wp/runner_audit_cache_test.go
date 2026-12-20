@@ -891,3 +891,105 @@ func TestWarmAuditRetentionNegativeGates(t *testing.T) {
 		t.Fatal("warmAuditCLISupported mismatch with core.WarmAuditCLISupported")
 	}
 }
+
+// A server-supplied ResumeSession that differs from the lease's own session
+// belongs to another runner or audit: acquire must decline (cold run) and leave
+// the idle lease intact (Audit #5306.2).
+func TestWarmAuditAcquireRejectsMismatchedSession(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cache := newWarmAuditCache(3, func() time.Time { return now }, func(string, string) {})
+	if _, ok := cache.retain(nil, "/bare/a.git", "pr:1", "cursor", "m", "/work/job1-warm-a", "cur-sess-1", "sha1", 5*time.Minute); !ok {
+		t.Fatal("retain failed")
+	}
+	if _, _, ok := cache.acquire("/bare/a.git", "pr:1", "cursor", "m", "other-id"); ok {
+		t.Fatal("acquire adopted a mismatched requested session")
+	}
+	l, sid, ok := cache.acquire("/bare/a.git", "pr:1", "cursor", "m", "cur-sess-1")
+	if !ok || sid != "cur-sess-1" || l == nil {
+		t.Fatalf("matching session: ok=%v sid=%q", ok, sid)
+	}
+}
+
+func TestWarmAuditTTLBoundaries(t *testing.T) {
+	cases := []struct {
+		cli  string
+		secs int
+		want time.Duration
+	}{
+		{"cursor", -5, 0},
+		{"cursor", 0, warmAuditDefaultCursorTTL},
+		{"claude", 0, warmAuditDefaultClaudeTTL},
+		{"other", 0, warmAuditDefaultOtherTTL},
+		{"cursor", 900, 15 * time.Minute},
+		{"cursor", int((warmAuditMaxTTL + time.Hour) / time.Second), warmAuditMaxTTL},
+	}
+	for _, c := range cases {
+		if got := warmAuditTTL(c.cli, c.secs); got != c.want {
+			t.Errorf("warmAuditTTL(%q, %d) = %v, want %v", c.cli, c.secs, got, c.want)
+		}
+	}
+}
+
+func TestExtractAuditLedgerBranches(t *testing.T) {
+	cases := map[string]struct{ in, want string }{
+		"pr ledger with end marker": {
+			"head\nPoints already raised on this change:\n- a\nThe list narrows nothing you read or report.\ntail",
+			"Points already raised on this change:\n- a\nThe list narrows nothing you read or report.",
+		},
+		"pr ledger cut at next section": {
+			"head\nPoints already raised on this change:\n- a\n## Diff\nbody",
+			"Points already raised on this change:\n- a",
+		},
+		"pr ledger to end": {
+			"head\nPoints already raised on this change:\n- a\n",
+			"Points already raised on this change:\n- a",
+		},
+		"earlier rounds with end marker": {
+			"x\nEarlier review rounds of this change raised these:\n- b\n</earlier>\nmore",
+			"Earlier review rounds of this change raised these:\n- b\n</earlier>",
+		},
+		"earlier rounds cut at next section": {
+			"x\nEarlier review rounds of this change raised these:\n- b\n## Diff\nz",
+			"Earlier review rounds of this change raised these:\n- b",
+		},
+		"earlier rounds to end": {
+			"x\nEarlier review rounds of this change raised these:\n- b\n",
+			"Earlier review rounds of this change raised these:\n- b",
+		},
+		"no ledger": {"just a prompt", ""},
+	}
+	for name, c := range cases {
+		if got := extractAuditLedger(c.in); got != c.want {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+func TestWarmWorktreeBareRepoPathEscape(t *testing.T) {
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	outside := t.TempDir()
+	mk := func(bare string) string {
+		gd := filepath.Join(bare, "worktrees", "w1")
+		if err := os.MkdirAll(gd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, ".git"), []byte("gitdir: "+gd+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return work
+	}
+	inside := filepath.Join(root, "repos", "a.git")
+	if got := warmWorktreeBareRepo(mk(inside), root); got != inside {
+		t.Fatalf("inside cacheRoot: got %q, want %q", got, inside)
+	}
+	if got := warmWorktreeBareRepo(mk(filepath.Join(outside, "evil.git")), root); got != "" {
+		t.Fatalf("gitdir outside cacheRoot must be rejected, got %q", got)
+	}
+	if got := warmWorktreeBareRepo(t.TempDir(), root); got != "" {
+		t.Fatalf("missing .git: got %q", got)
+	}
+}

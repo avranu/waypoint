@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,6 +111,20 @@ func sanitizeWarmKey(raw string) string {
 		return ""
 	}
 	return s
+}
+
+// gatewayWarmKey returns the warm key as it is sent to the external OpenLLMs
+// gateway. Branch keys embed the raw branch name, which can be private, so
+// they're replaced by a stable opaque digest; PR and round keys carry only
+// internal numeric IDs and pass through unchanged (Audit #5306.4).
+func gatewayWarmKey(key string) string {
+	for _, prefix := range []string{"branch-review:", "branch:"} {
+		if strings.HasPrefix(key, prefix) {
+			sum := sha256.Sum256([]byte(key))
+			return prefix + hex.EncodeToString(sum[:8])
+		}
+	}
+	return key
 }
 
 // auditWarmKeyFor builds a stable purpose-scoped warm-cache reuse key for PR
@@ -857,11 +873,22 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 
 	if m.CLI == GatewayCLI {
 		in.GatewayPurpose = auditGatewayPurpose(a)
-		in.GatewayWarmKey = warmKey
+		in.GatewayWarmKey = gatewayWarmKey(warmKey)
 		if isPrimaryOrReviewAuditPurpose(a.Purpose) {
 			prior := s.loadAuditPriorState(ctx, rc, nowMS)
+			// Forward a warm session only when the same eligibility gate the
+			// non-gateway path applies still holds (pool not spent, Cursor
+			// not ahead/exhausted, Claude not held, runner available), so the
+			// gateway is never hinted to resume on a withheld model.
 			if len(prior.warmLeases) > 0 {
-				in.GatewayWarmSession = prior.warmLeases[0].warmSession
+				var cursorPace PoolPace
+				if prior.warmLeases[0].model.CLI == "cursor" {
+					cursorPace = s.CursorQuotaPace(ctx, a.ownerID, now)
+				}
+				wl := prior.warmLeases[0]
+				if s.warmLeaseEligible(ctx, wl, []AgentModel{wl.model}, rc, cursorPace, now) {
+					in.GatewayWarmSession = wl.warmSession
+				}
 			}
 			if len(prior.priorFamilies) > 0 {
 				in.GatewayPriorFamilies = prior.priorFamilies
