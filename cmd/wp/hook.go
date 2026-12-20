@@ -204,7 +204,7 @@ report. Without a server answer a prompt reads as a person's. --uninstall remove
 			}},
 		{name: "claude-resume", hidden: true, summary: "the prompt hook (run by Claude Code): restarts the task's clock",
 			run: func(c *cli, args []string) error {
-				hookClaudeResume(c, os.Stdin)
+				hookClaudeResume(c, os.Stdin, c.out)
 				c.refreshHooks()
 				return nil
 			}},
@@ -1109,29 +1109,52 @@ func (c *cli) pauseTaskClock(sessionID, cwd string) {
 }
 
 // resumeTaskClock restarts the clock of any task claimed in cwd when a real
-// user prompt starts a turn.
-func (c *cli) resumeTaskClock(sessionID, cwd, prompt string) {
+// user prompt starts a turn. It returns the session handoff the server
+// answers with when the prompt really restarted the work (a paused clock, a
+// lapsed claim, a run closed since): the caller owes it to the agent as
+// context. The server sends none on a turn that changed nothing, so "" is the
+// usual answer and a caller that passes the text on stays silent then (audit
+// #5181.1).
+func (c *cli) resumeTaskClock(sessionID, cwd, prompt string) string {
 	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
-		return
+		return ""
 	}
 	prompt = core.UnwrapPasted(prompt)
 	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
-		return
+		return ""
 	}
 	_, cl := c.state.claimFor(cwd)
 	if cl == nil {
-		return
+		return ""
 	}
 	c.session = sessionID
-	_, _ = c.clockWith("resume", cl.Key, map[string]any{"only_own": true})
+	raw, err := c.clockWith("resume", cl.Key, map[string]any{"only_own": true})
+	if err != nil {
+		return ""
+	}
+	return resumeHandoff(raw)
+}
+
+// resumeHandoff is the session handoff in the server's answer to a resume
+// ("KEY resumed.", a blank line, then the handoff: core.AgentResume), ""
+// when it sent none.
+func resumeHandoff(raw []byte) string {
+	_, handoff, ok := strings.Cut(strings.TrimSpace(string(raw)), "\n\n")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(handoff)
 }
 
 // hookClaudeResume handles UserPromptSubmit: the session in a directory
 // where a task was taken is working again, so the task's clock restarts.
 // The directory's claim may be one another session there took and left:
 // the server resumes it only if this session was working on it (WP-720).
-// Silent, and never an error.
-func hookClaudeResume(c *cli, stdin io.Reader) {
+// Never an error, and silent unless the prompt really restarted the work:
+// the session handoff the server then answers with is printed as context for
+// the agent, which is what a resumed session reads instead of rediscovering
+// where it left off (WP-2522).
+func hookClaudeResume(c *cli, stdin io.Reader, stdout io.Writer) {
 	var in struct {
 		SessionID string `json:"session_id"`
 		Cwd       string `json:"cwd"`
@@ -1140,5 +1163,7 @@ func hookClaudeResume(c *cli, stdin io.Reader) {
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil {
 		return
 	}
-	c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
+	if handoff := c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt); handoff != "" {
+		_, _ = stdout.Write(hookContext("UserPromptSubmit", c.cutHookContext("UserPromptSubmit", handoff)))
+	}
 }

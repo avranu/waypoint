@@ -191,6 +191,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	switch kind {
 	case harness.KindEvent:
 		var slashRep harness.Reply
+		// resumeCtx: the handoff the server answers a real restart of the
+		// task's clock with (WP-2522); "" on every other prompt.
+		var resumeCtx string
 		var modelPost func()
 		if in.HookEventName == harness.EventSessionStart {
 			// A subagent's conversation is no session of its own: it is reported on
@@ -252,12 +255,18 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				runPostWrite(modelPost)
 				return
 			}
-			c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
+			resumeCtx = c.cutHookContext(harness.EventUserPromptSubmit, c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt))
 		}
 		rep, post := evalHookEvent(c, in, noPrompts)
+		if in.HookEventName == harness.EventUserPromptSubmit && rep.StopTurn && resumeCtx != "" {
+			// The prompt is stopped, but the clock did restart and the
+			// server answers a restart with its handoff once: keep it for
+			// the prompt that does start a turn.
+			c.addDeferredHookNote(in.SessionID, resumeCtx)
+		}
 		if in.HookEventName == harness.EventUserPromptSubmit && !rep.StopTurn {
 			deferred := c.takeDeferredHookNotes(in.SessionID)
-			combined := joinParts(slashRep.Context, joinParts(rep.Context, deferred))
+			combined := joinParts(slashRep.Context, resumeCtx, rep.Context, deferred)
 			if combined != "" {
 				rep.Event, rep.RawEvent, rep.Context = harness.EventUserPromptSubmit, in.RawEvent, combined
 			}
@@ -396,15 +405,17 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				runPostWrite(postFns...)
 				return
 			}
-			c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
+			// The handoff the server answers a real restart with (WP-2522).
+			resumeCtx := c.cutHookContext(harness.EventPreInvocation, c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt))
 			evRep, evPost := evalHookEvent(c, promptIn, noPrompts)
 			if evPost != nil {
 				postFns = append(postFns, evPost)
 			}
 			if evRep.StopTurn {
-				// Preserve any flushed SessionStart context and /wp btw/exe
-				// note consumed by evalHookSlash when evalHookEvent stops the turn.
-				if keep := joinParts(flushedSessionCtx, slashRep.Context); keep != "" {
+				// Preserve any flushed SessionStart context, /wp btw/exe
+				// note consumed by evalHookSlash and resume handoff when
+				// evalHookEvent stops the turn.
+				if keep := joinParts(flushedSessionCtx, slashRep.Context, resumeCtx); keep != "" {
 					c.addDeferredHookNote(in.SessionID, keep)
 				}
 				c.markHarnessTurnEnded(in.SessionID)
@@ -420,6 +431,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 			if slashRep.Context != "" {
 				parts = append(parts, slashRep.Context)
+			}
+			if resumeCtx != "" {
+				parts = append(parts, resumeCtx)
 			}
 			if evRep.Context != "" {
 				parts = append(parts, evRep.Context)

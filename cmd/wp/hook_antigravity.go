@@ -103,7 +103,11 @@ func hookAntigravityResume(c *cli, stdin io.Reader, stdout io.Writer) {
 	if err != nil || ev.SessionID == "" {
 		return
 	}
-	c.resumeTaskClock(ev.SessionID, ev.Cwd, ev.Prompt)
+	// This shim's own reply carries no context: the handoff of a real resume
+	// waits for the next PreInvocation, which delivers deferred notes.
+	if handoff := c.resumeTaskClock(ev.SessionID, ev.Cwd, ev.Prompt); handoff != "" {
+		c.addDeferredHookNote(ev.SessionID, handoff)
+	}
 }
 
 func hookAntigravitySync(c *cli, stdin io.Reader, stdout io.Writer) {
