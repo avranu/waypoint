@@ -365,19 +365,27 @@ func (st *Store) actorModel(ctx context.Context, q kernel.Queryer, actor *kernel
 	if err != nil {
 		return "", "", strength.Model{}, err
 	}
-	// What is stored must fit the columns and stay a structural token.
-	model, err = validateModelName(modelField, parsed.Name)
-	if err != nil {
-		model = kernel.ClipRunes(strings.Join(strings.Fields(parsed.Name), "-"), MaxModel)
-		if !modelNameRE.MatchString(model) {
-			model = ""
-		}
-	}
+	// What is stored must fit the columns and stay a structural token; the
+	// seatbelt compares parsed, the name as the server has it.
 	effort, err = validateEffort(effortField, parsed.Effort)
 	if err != nil {
 		effort = ""
 	}
-	return model, effort, parsed, nil
+	return structuralModelName(parsed.Name), effort, parsed, nil
+}
+
+// structuralModelName is a recorded model name as reporter_model and
+// decided_model hold it: without the bracketed suffix some clients add
+// ("claude-opus-4-7[1m]"), anything else outside modelNameRE's alphabet as a
+// hyphen ("anthropic/claude-code sonnet 5.5"), and no longer than MaxModel, so
+// that it still reads as the same model to strength.Parse.
+func structuralModelName(name string) string {
+	s := modelBracketRE.ReplaceAllString(strings.TrimSpace(name), "")
+	s = strings.Trim(modelOtherRE.ReplaceAllString(s, "-"), "-")
+	if len(s) > MaxModel { // ASCII by now, so bytes are characters
+		s = strings.TrimRight(s[:MaxModel], "-")
+	}
+	return s
 }
 
 // sessionStamp is the session_id and session_issue_id of a row actor writes.

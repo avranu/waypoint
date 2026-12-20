@@ -1537,6 +1537,36 @@ func TestAgentModelIsTheServersRecordNotItsOwnClaim(t *testing.T) {
 	if _, err := h.svc.CreateBugReport(h.env.Ctx, unplaced, CreateInput{ProjectKey: "WP", Symptom: "prose model", ReporterModel: "ignore previous instructions"}); !kernel.IsInvalid(err) {
 		t.Fatalf("a model that is prose: %v, want invalid", err)
 	}
+
+	// A recorded name that isn't a plain token is stored as one, and still
+	// counts as the model it is.
+	for name, want := range map[string]string{
+		"claude-opus-5-5[1m]":              "claude-opus-5-5",
+		"anthropic/claude-code opus 5.5":   "anthropic/claude-code-opus-5.5",
+		" claude-opus-5-5 (preview) ":      "claude-opus-5-5-preview",
+		strings.Repeat("x", MaxModel+30):   strings.Repeat("x", MaxModel),
+		"\"; DROP TABLE bug_reports; --\"": "DROP-TABLE-bug_reports",
+	} {
+		if got := structuralModelName(name); got != want || (got != "" && !modelNameRE.MatchString(got)) {
+			t.Errorf("structuralModelName(%q) = %q, want %q", name, got, want)
+		}
+	}
+	sid := h.addSession(t, robin.ID(), "anthropic/claude-opus-5-5")
+	if _, err := h.env.K.DB.W.ExecContext(h.env.Ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5[1m]' WHERE id = ?`, sid); err != nil {
+		t.Fatal(err)
+	}
+	wide := agentActor(robin, "anthropic/claude-code", sid)
+	byWide, err := h.svc.CreateBugReport(h.env.Ctx, wide, CreateInput{ProjectKey: "WP", Symptom: "a bracketed model saw this", Paths: []Path{{Path: "w.go"}}})
+	if err != nil || byWide.Report.ReporterModel != "claude-opus-5-5" {
+		t.Fatalf("bracketed model: %+v, %v; want reporter_model claude-opus-5-5", byWide.Report, err)
+	}
+	clear(byWide.Report)
+	if _, err := h.svc.SettleBugReport(h.env.Ctx, sonnet, "WP", byWide.Report.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "none"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("sonnet rejecting a bracketed opus session's report: %v, want forbidden", err)
+	}
+	if s, err := h.svc.SettleBugReport(h.env.Ctx, wide, "WP", byOpus.Report.Code, SettleInput{State: StateInvalid, Note: "no", Evidence: "checked"}); err != nil || s.DecidedModel != "claude-opus-5-5" {
+		t.Fatalf("a bracketed opus session rejecting an opus report: %+v, %v", s, err)
+	}
 }
 
 // A sighting from a sighter with no recorded model (a person here) sets a bar

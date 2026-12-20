@@ -22,6 +22,10 @@ var (
 	plainNameRE = lazyre.New(`^[A-Za-z0-9._/@+-]{1,200}$`)
 	// modelNameRE validates structural model identifiers (no whitespace/prose).
 	modelNameRE = lazyre.New(`^[A-Za-z0-9._/:@+-]{1,120}$`)
+	// modelBracketRE and modelOtherRE are what structuralModelName takes out
+	// of a recorded model name to make it one modelNameRE accepts.
+	modelBracketRE = lazyre.New(`\[[^\]]*\]`)
+	modelOtherRE   = lazyre.New(`[^A-Za-z0-9._/:@+-]+`)
 	// refRE parses B-12 or KEY:B-12 (project keys are 2-10 alphanumeric chars).
 	refRE = lazyre.New(`(?i)^(?:([A-Z][A-Z0-9]{1,9}):)?B-(\d+)$`)
 	// shaRE validates git commit SHA strings.
