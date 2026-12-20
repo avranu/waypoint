@@ -1,7 +1,9 @@
 package core
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -1431,5 +1433,63 @@ func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing
 	}
 	if after.Status != PROverlapStatusQueued || after.Stage != proverlap.StageAssess || after.HighHeadSHA != "112ddd" {
 		t.Fatalf("expected fresh StageAssess queued for updated closePR head 112ddd, got status=%q stage=%q highSHA=%q", after.Status, after.Stage, after.HighHeadSHA)
+	}
+}
+
+// TestPROverlapStackApplyRetargetFailureStaysRetryable pins that a forge
+// retarget failure after the stage-2 push parks the row where the step-3
+// retry sweep looks (applying+apply), not detected+apply, which nothing
+// ever picks up.
+func TestPROverlapStackApplyRetargetFailureStaysRetryable(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+
+	diff := `diff --git a/internal/core/foo.go b/internal/core/foo.go
+--- a/internal/core/foo.go
++++ b/internal/core/foo.go
+@@ -10,4 +10,5 @@ func foo() {
++	x()
+`
+	setOverlapDiff(be, "10aaa", diff)
+	setOverlapDiff(be, "11bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 10, Title: "PR Ten", HeadRef: "feat-10", HeadSHA: "10aaa"},
+		{Number: 11, Title: "PR Eleven", HeadRef: "feat-11", HeadSHA: "11bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = p.Title + "\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+	dec := PROverlapDecision{
+		Action: PROverlapActionStack, ParentPRNumber: 11, ChildPRNumber: 10,
+		GoalAlignment: "g", ArchitecturePlan: "plan", Summary: "stack #10 onto #11",
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+	jobs = overlapReconcileJobs(t, be)
+	if len(jobs) != 2 {
+		t.Fatalf("expected Stage-2 job, got %d", len(jobs))
+	}
+
+	// The forge base slips back (someone retargeted it) and the forge now
+	// refuses to move it again once the stage-2 push has landed.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main' WHERE id = ?`, be.pr(10).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.sg.baseErr = errors.New("forge down")
+	dec.ImplementedOnBranch = "feat-10"
+	be.endRound(jobs[1], "done", "", map[string]any{"structured": dec, "pushed": true, "commit": "m", "commits": []string{"m"}})
+
+	var status, stage string
+	var retryAt sql.NullInt64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage, next_retry_at FROM pr_overlaps LIMIT 1`).Scan(&status, &stage, &retryAt); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusApplying || stage != "apply" || !retryAt.Valid {
+		t.Fatalf("row = %s/%s retry=%v, want applying/apply with a retry time (the sweep's retry query must find it)", status, stage, retryAt)
 	}
 }

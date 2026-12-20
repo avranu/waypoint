@@ -884,7 +884,7 @@ func TestScheduleIsSound(t *testing.T) {
 			t.Errorf("no job %q", name)
 		}
 	}
-	if len(at) != 76 {
+	if len(at) != 77 {
 		t.Errorf("%d jobs: one was added or removed; name it above", len(at))
 	}
 	if !jobs[at["PR overlaps"]].atStart {

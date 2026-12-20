@@ -1853,11 +1853,18 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			if row.Attempts < maxAttemptsForStage(row.Stage) {
 				retryAt := s.now().Add(prReconcileRetryDelay)
 				note := fmt.Sprintf("retargeting #%d base to %s failed (will retry): %v", childPR.Number, parentPR.HeadRef, err)
+				// Park the row in the status the step-3 retry sweep looks for at
+				// this stage (detected+assess, applying+apply); detected+apply is
+				// never picked up.
+				retryStatus := proverlap.StatusDetected
+				if row.Stage == proverlap.StageApply {
+					retryStatus = proverlap.StatusApplying
+				}
 				if werr := s.write(ctx, SystemActor(), func(t *tx) error {
 					_, uerr := t.ExecContext(ctx, `UPDATE pr_overlaps
 						SET status = ?, runner_job_id = NULL, outcome_note = ?, next_retry_at = ?, updated_at = ?
 						WHERE id = ?`,
-						proverlap.StatusDetected, excerpt(note, 500), retryAt.UnixMilli(), s.nowMS(), row.ID)
+						retryStatus, excerpt(note, 500), retryAt.UnixMilli(), s.nowMS(), row.ID)
 					return uerr
 				}); werr != nil {
 					s.log.WarnContext(ctx, "defer retry after retarget error", "overlap", row.ID, "err", werr)
