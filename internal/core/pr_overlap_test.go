@@ -1447,6 +1447,91 @@ func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing
 	}
 }
 
+// 5379.1: when every EditPRBase retry fails after the stage-2 push, the row must
+// escalate to needs_person (with a request) rather than fail, so the child keeps
+// its merge hold and the sweep never drops it with a raw UPDATE.
+func TestPROverlapRetargetExhaustionEscalatesAndKeepsHold(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff := `diff --git a/internal/core/foo.go b/internal/core/foo.go
+--- a/internal/core/foo.go
++++ b/internal/core/foo.go
+@@ -10,4 +10,5 @@ func foo() {
++	x()
+`
+	setOverlapDiff(be, "10aaa", diff)
+	setOverlapDiff(be, "11bbb", diff)
+	setOverlapDiff(be, "m", diff)
+	for _, p := range []ForgePR{
+		{Number: 10, Title: "PR Ten", HeadRef: "feat-10", HeadSHA: "10aaa"},
+		{Number: 11, Title: "PR Eleven", HeadRef: "feat-11", HeadSHA: "11bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = p.Title + "\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+	dec := PROverlapDecision{
+		Action: PROverlapActionStack, ParentPRNumber: 11, ChildPRNumber: 10,
+		GoalAlignment: "g", ArchitecturePlan: "plan", Summary: "stack #10 onto #11",
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+	jobs = overlapReconcileJobs(t, be)
+	if len(jobs) != 2 {
+		t.Fatalf("expected Stage-2 job, got %d", len(jobs))
+	}
+
+	// The forge base slips back (someone retargeted it) and the forge now
+	// refuses to move it again once the stage-2 push has landed.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main' WHERE id = ?`, be.pr(10).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.sg.baseErr = errors.New("forge down")
+	dec.ImplementedOnBranch = "feat-10"
+	be.endRound(jobs[1], "done", "", map[string]any{"structured": dec, "pushed": true, "commit": "m", "commits": []string{"m"}})
+
+	// The webhook for our own pushed commit syncs the PR head without resetting the row.
+	be.pullHook("synchronize", ForgePR{
+		Number: 10, Title: "PR Ten", Author: "claude",
+		Body:    "PR Ten\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-10", HeadRepo: "me/app", HeadSHA: "m", State: "open",
+	})
+	be.s.Wait()
+	var status, stage string
+	for i := 0; i < prReconcileApplyMaxAttempts+2; i++ {
+		// The post-push forge refresh can report the stacked base; keep the child unstacked locally.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main' WHERE id = ?`, be.pr(10).ID); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(prReconcileRetryDelay + time.Minute))
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage FROM pr_overlaps LIMIT 1`).Scan(&status, &stage); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusApplying {
+			break
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why == "" {
+			t.Fatalf("iteration %d: expected merge hold while retrying, got why=%q err=%v", i, why, err)
+		}
+	}
+	if status != PROverlapStatusNeedsPerson {
+		t.Fatalf("status after exhausted retarget retries = %q (stage %q), want needs_person", status, stage)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why == "" {
+		t.Fatalf("expected merge hold on #10 after escalation, got why=%q err=%v", why, err)
+	}
+	if got := overlapReconcileJobs(t, be); len(got) != 2 {
+		t.Fatalf("retarget retries enqueued extra runner jobs: got %d, want 2", len(got))
+	}
+}
+
 // TestPROverlapStackApplyRetargetFailureStaysRetryable pins that a forge
 // retarget failure after the stage-2 push:
 //  1. Parks the row in applying/retarget with pushedSHA recorded (5360.5).

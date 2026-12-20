@@ -615,8 +615,9 @@ func (s *Service) resolveOverlapAndCancelJobLocked(ctx context.Context, overlapI
 //  3. Scans open/draft PRs in repos with >=2 open/draft PRs on the same base
 //     (deduplicating unordered pairs and skipping unchanged heads without forge calls).
 //  4. Retries pending detected/assess, applying/apply, and applying/retarget
-//     overlaps whose retry window elapsed (and fails any applying row whose
-//     attempts were exhausted so it cannot hold auto-merge forever).
+//     overlaps whose retry window elapsed (dispatch fails any exhausted applying/apply
+//     row; exhausted retarget rows are escalated to needs_person by the retry
+//     itself so the child keeps its merge hold).
 func (s *Service) CheckPROverlaps(ctx context.Context) {
 	// 1. Recover any active overlap whose runner job already ended.
 	fRows, err := s.db.R.QueryContext(ctx, `SELECT o.runner_job_id FROM pr_overlaps o
@@ -683,30 +684,25 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 	}
 
 	// 4. Retry pending detected/assess, applying/apply, and applying/retarget
-	// overlaps whose retry window elapsed. Fail any applying row with exhausted
-	// attempts so it cannot hold auto-merge indefinitely.
+	// overlaps whose retry window elapsed. Dispatch handles exhaustion under the
+	// overlap lock with a CAS: exhausted apply-stage rows are failed (so they cannot
+	// hold auto-merge indefinitely), while retarget rows escalate to needs_person
+	// because Stage 2 already pushed merged commits to the child.
 	now := s.nowMS()
-	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
-			SET status = ?, next_retry_at = NULL, updated_at = ?, resolved_at = ?
-			WHERE status = ? AND runner_job_id IS NULL AND attempts >= ?`,
-			proverlap.StatusFailed, now, now, proverlap.StatusApplying, prReconcileApplyMaxAttempts)
-		return err
-	}); err != nil {
-		s.log.WarnContext(ctx, "fail exhausted applying PR overlaps", "err", err)
-	}
 
 	pRows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pr_overlaps
 		WHERE runner_job_id IS NULL
 		  AND (
 		      (status = ? AND stage = ? AND attempts < ?)
-		      OR (status = ? AND stage IN (?, ?) AND attempts < ?)
+		      OR (status = ? AND stage = ?)
+		      OR (status = ? AND stage = ?)
 		  )
 		  AND (next_retry_at IS NULL OR next_retry_at <= ?)
 		ORDER BY updated_at
 		LIMIT 50`,
 		proverlap.StatusDetected, proverlap.StageAssess, prReconcileMaxAttempts,
-		proverlap.StatusApplying, proverlap.StageApply, proverlap.StageRetarget, prReconcileApplyMaxAttempts,
+		proverlap.StatusApplying, proverlap.StageApply,
+		proverlap.StatusApplying, proverlap.StageRetarget,
 		now)
 	if err != nil {
 		return

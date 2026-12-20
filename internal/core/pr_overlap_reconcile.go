@@ -161,7 +161,7 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 	if proverlap.IsTerminal(row.Status) {
 		return nil
 	}
-	if row.Attempts >= maxAttemptsForStage(row.Stage) {
+	if row.Attempts >= maxAttemptsForStage(row.Stage) && row.Stage != proverlap.StageRetarget {
 		if row.Status == proverlap.StatusApplying {
 			return s.markOverlapResolvedCAS(ctx, snapshotOf(row), proverlap.StatusFailed, cmp(row.OutcomeNote, "reconciliation attempts exhausted"))
 		}
@@ -474,10 +474,18 @@ func (s *Service) retryOverlapRetargetLocked(ctx context.Context, row *prOverlap
 			Summary:        fmt.Sprintf("Stack #%d onto #%d", childPR.Number, parentPR.Number),
 		}
 	}
+	if row.Attempts >= maxAttemptsForStage(row.Stage) {
+		// Retries were exhausted (e.g. rows from before escalation existed): escalate
+		// instead of failing so the child keeps its merge hold.
+		s.escalateExhaustedRetarget(ctx, f, projectID, snap, 0, prA, prB, parentPR, childPR, dec,
+			cmp(row.OutcomeNote, "retarget retries exhausted"))
+		return nil
+	}
 	if err := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, dec.Summary); err != nil {
 		if row.Attempts+1 >= maxAttemptsForStage(row.Stage) {
-			return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
+			s.escalateExhaustedRetarget(ctx, f, projectID, snap, 0, prA, prB, parentPR, childPR, dec,
 				fmt.Sprintf("retargeting #%d base to %s failed: %v", childPR.Number, parentPR.HeadRef, err))
+			return nil
 		}
 		return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
 			fmt.Sprintf("retargeting #%d base to %s failed (will retry): %v", childPR.Number, parentPR.HeadRef, err), true)
@@ -488,6 +496,24 @@ func (s *Service) retryOverlapRetargetLocked(ctx context.Context, row *prOverlap
 		s.nudgeBabysit(prB.ID, false)
 	}
 	return nil
+}
+
+// escalateExhaustedRetarget hands an overlap whose forge retarget retries ran out
+// to a person (needs_person + request) instead of failing it. Stage 2 already
+// pushed merged commits onto the child, so the row must keep holding the child
+// from auto-merging on the shared base until someone resolves it. With jobID != 0
+// the CAS is against that runner job, otherwise against snap.
+func (s *Service) escalateExhaustedRetarget(ctx context.Context, f *Forge, projectID int64, snap overlapSnapshot, jobID int64, prA, prB, parentPR, childPR *PullRequest, dec *proverlap.ReconcileDecision, note string) {
+	reason := fmt.Sprintf("stacked #%d onto #%d and pushed merged commits, but retargeting the base failed repeatedly; human action needed (%s)",
+		childPR.Number, parentPR.Number, excerpt(note, 200))
+	d := *dec
+	d.NeedsHumanReason = cmp(d.NeedsHumanReason, reason)
+	reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d)
+	if s.finalizeReconciliationCAS(ctx, f, projectID, snap, jobID, prA, prB, &d, proverlap.StatusNeedsPerson,
+		parentPR.ID, childPR.ID, 0, 0, reqID, 0, "", reason, true) {
+		s.nudgeBabysit(prA.ID, false)
+		s.nudgeBabysit(prB.ID, false)
+	}
 }
 
 func (s *Service) finalizeRetargetAlreadyDoneLocked(ctx context.Context, fresh *prOverlapRow, prA, prB *PullRequest) {
@@ -909,7 +935,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 				}
 				return
 			}
-			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusFailed,
+			s.escalateExhaustedRetarget(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec,
 				fmt.Sprintf("retargeting #%d base to %s failed: %v", childPR.Number, parentPR.HeadRef, err))
 			return
 		}
