@@ -13,6 +13,8 @@ const (
 	maxIssueDescChars = 8000
 	maxHumanPromptCap = 4000
 	maxPRBodyChars    = 6000
+	maxPRDiffChars    = 24000
+	maxPRFilesListed  = 100
 	maxGoalBodyChars  = 4000
 	maxDecisionChars  = 3000
 	outsideRedacted   = "(text omitted: written from outside, not yet approved by a person)"
@@ -102,10 +104,11 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		writeTargetBranches(&p, ctx, untrustedFn)
 		fmt.Fprintf(&p, "\nYou are in READ-ONLY assessment mode on PR #%d's checked-out branch; the other PR is #%d.\n",
 			ctx.CheckedOutPR, ctx.OtherPR)
+		p.WriteString("You have read-only file/search tools on PR #" + fmt.Sprintf("%d", ctx.CheckedOutPR) + "'s working tree and do NOT have shell or git execution in this stage.\n")
 		p.WriteString("Do NOT edit files, merge, commit, or push during this assessment stage; Waypoint will automatically retarget bases and execute the chosen branch integration in Stage 2.\n\n")
 		p.WriteString("## Your Job: Goal-Aware Architectural Reconciliation Assessment\n")
-		p.WriteString("All linked task prompts, permitted human prompts, PR descriptions, and project goals are provided below so you do not need to search for them.\n")
-		p.WriteString("1. Inspect both branches (`git diff`, `git merge-tree --write-tree`) against the original task prompts and the project's long-term goals below.\n")
+		p.WriteString("Both PRs' diffs, modified file lists, hunk conflict ranges, linked task prompts, permitted human prompts, PR descriptions, and project goals are provided directly below so you do not need to run git commands or search for them.\n")
+		fmt.Fprintf(&p, "1. Review both PRs' diffs and hunk conflicts below (using read-only file search/read tools on PR #%d's checked-out repository for any surrounding codebase context) against the original task prompts and the project's long-term goals.\n", ctx.CheckedOutPR)
 		p.WriteString("2. Assess which features and architectural approaches from each PR best serve the project's long-term goals, and design the cleanest combined architecture that satisfies both tasks cleanly.\n")
 		p.WriteString("3. Choose the single best action:\n")
 		p.WriteString("   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number`. Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests.\n")
@@ -202,14 +205,15 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("\n")
 	}
 
-	// Section 3: Full context for PR A and PR B (including task prompts & human prompts)
-	writePRSection(&p, "PR A", ctx.PRA, ctx.IssuesA, untrustedFn)
-	writePRSection(&p, "PR B", ctx.PRB, ctx.IssuesB, untrustedFn)
+	// Section 3: Full context for PR A and PR B (including task prompts, human prompts, files, and Stage-1 diffs)
+	includeDiff := mode != ModeExecutePlan
+	writePRSection(&p, "PR A", ctx.PRA, ctx.IssuesA, ctx.DiffA, includeDiff, ctx.Signal.ConflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	writePRSection(&p, "PR B", ctx.PRB, ctx.IssuesB, ctx.DiffB, includeDiff, ctx.Signal.ConflictFiles, ctx.Signal.SharedFiles, untrustedFn)
 
 	return p.String()
 }
 
-func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, untrustedFn func(string) string) {
+func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, diff string, includeDiff bool, conflictFiles, sharedFiles []string, untrustedFn func(string) string) {
 	fmt.Fprintf(p, "## %s: #%d (state: %s", heading, pr.Number, pr.State)
 	if isHex(pr.HeadSHA) {
 		fmt.Fprintf(p, ", head: %s", pr.HeadSHA[:min(len(pr.HeadSHA), 12)])
@@ -225,6 +229,29 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 	writeFenced(p, fmt.Sprintf("PR #%d Title", pr.Number), pr.Title, untrustedFn)
 	if strings.TrimSpace(pr.Description) != "" {
 		writeFenced(p, fmt.Sprintf("PR #%d Description", pr.Number), capText(strings.TrimSpace(pr.Description), maxPRBodyChars), untrustedFn)
+	}
+	if len(pr.Files) > 0 {
+		var fb strings.Builder
+		shown := pr.Files
+		if len(shown) > maxPRFilesListed {
+			shown = shown[:maxPRFilesListed]
+		}
+		for _, f := range shown {
+			fb.WriteString("- ")
+			fb.WriteString(f)
+			fb.WriteByte('\n')
+		}
+		if len(pr.Files) > len(shown) {
+			fmt.Fprintf(&fb, "… (%d more modified files)\n", len(pr.Files)-len(shown))
+		}
+		writeFenced(p, fmt.Sprintf("PR #%d Modified Files", pr.Number), strings.TrimRight(fb.String(), "\n"), untrustedFn)
+	}
+	if includeDiff {
+		if prioritized := prioritizeDiff(diff, conflictFiles, sharedFiles, maxPRDiffChars); prioritized != "" {
+			writeFenced(p, fmt.Sprintf("PR #%d Diff", pr.Number), prioritized, untrustedFn)
+		} else {
+			fmt.Fprintf(p, "\nPR #%d Diff: (unavailable from forge)\n", pr.Number)
+		}
 	}
 	if len(issues) > 0 {
 		for _, iss := range issues {
@@ -444,4 +471,120 @@ func capText(s string, maxChars int) string {
 		cut--
 	}
 	return s[:cut] + "\n… (truncated)"
+}
+
+type diffSection struct {
+	path string
+	text string
+}
+
+// prioritizeDiff orders a unified diff so conflicting files come first, other
+// shared files come second, and remaining files follow, capping total size at
+// maxChars so Stage-1 read-only assessments always see overlapping hunks even
+// on large PRs.
+func prioritizeDiff(diff string, conflictFiles, sharedFiles []string, maxChars int) string {
+	diff = strings.TrimSpace(diff)
+	if diff == "" {
+		return ""
+	}
+	sections := splitDiffSections(diff)
+	if len(sections) <= 1 {
+		return capText(diff, maxChars)
+	}
+	conflictSet := make(map[string]bool, len(conflictFiles))
+	for _, f := range conflictFiles {
+		conflictSet[strings.TrimSpace(f)] = true
+	}
+	sharedSet := make(map[string]bool, len(sharedFiles))
+	for _, f := range sharedFiles {
+		sharedSet[strings.TrimSpace(f)] = true
+	}
+	var tier0, tier1, tier2 []diffSection
+	for _, sec := range sections {
+		switch {
+		case sec.path != "" && conflictSet[sec.path]:
+			tier0 = append(tier0, sec)
+		case sec.path != "" && sharedSet[sec.path]:
+			tier1 = append(tier1, sec)
+		default:
+			tier2 = append(tier2, sec)
+		}
+	}
+	ordered := make([]diffSection, 0, len(sections))
+	ordered = append(ordered, tier0...)
+	ordered = append(ordered, tier1...)
+	ordered = append(ordered, tier2...)
+
+	var b strings.Builder
+	omitted := 0
+	for i, sec := range ordered {
+		text := strings.TrimRight(sec.text, "\n")
+		if text == "" {
+			continue
+		}
+		sep := 0
+		if b.Len() > 0 {
+			sep = 1
+		}
+		if maxChars > 0 && b.Len()+sep+len(text) > maxChars {
+			rem := maxChars - b.Len() - sep
+			if rem >= 256 || b.Len() == 0 {
+				if sep > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(capText(text, max(rem, 256)))
+				omitted = len(ordered) - i - 1
+			} else {
+				omitted = len(ordered) - i
+			}
+			break
+		}
+		if sep > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(text)
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "\n… (%d more file diff(s) omitted — see Modified Files list above)", omitted)
+	}
+	return b.String()
+}
+
+func splitDiffSections(diff string) []diffSection {
+	var sections []diffSection
+	var cur strings.Builder
+	var curPath string
+	inHeader := false
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		sections = append(sections, diffSection{path: curPath, text: cur.String()})
+		cur.Reset()
+		curPath = ""
+		inHeader = false
+	}
+	for line := range strings.SplitSeq(diff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			flush()
+			inHeader = true
+		} else if inHeader {
+			switch {
+			case strings.HasPrefix(line, "--- "):
+				if p := diffSidePath(line[4:], "a/"); p != "" {
+					curPath = p
+				}
+			case strings.HasPrefix(line, "+++ "):
+				if p := diffSidePath(line[4:], "b/"); p != "" {
+					curPath = p
+				}
+			case strings.HasPrefix(line, "@@ "):
+				inHeader = false
+			}
+		}
+		cur.WriteString(line)
+		cur.WriteByte('\n')
+	}
+	flush()
+	return sections
 }

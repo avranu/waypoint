@@ -23,8 +23,9 @@ const (
 
 // Stages of the reconciliation pipeline.
 const (
-	StageAssess = "assess"
-	StageApply  = "apply"
+	StageAssess   = "assess"
+	StageApply    = "apply"
+	StageRetarget = "retarget"
 )
 
 // Overlap severity levels.
@@ -172,6 +173,8 @@ type ReconcileContext struct {
 	CheckedOutBranch string             `json:"checked_out_branch"`
 	OtherPR          int                `json:"other_pr"`
 	OtherBranch      string             `json:"other_branch"`
+	DiffA            string             `json:"diff_a,omitempty"`
+	DiffB            string             `json:"diff_b,omitempty"`
 	PriorDecision    *ReconcileDecision `json:"prior_decision,omitempty"`
 }
 
@@ -238,7 +241,7 @@ func IsActive(status string) bool {
 // its current head pair.
 func IsTerminal(status string) bool {
 	switch status {
-	case StatusReconciled, StatusResolved, StatusDismissed, StatusNeedsPerson:
+	case StatusReconciled, StatusResolved, StatusDismissed, StatusNeedsPerson, StatusFailed:
 		return true
 	default:
 		return false

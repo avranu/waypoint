@@ -533,3 +533,45 @@ func TestParseDiffHunksCountsHunkBodies(t *testing.T) {
 		t.Errorf("want one hunk each of one.go and two.go, got %+v", got)
 	}
 }
+
+func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing.T) {
+	if !IsTerminal(StatusFailed) {
+		t.Fatal("StatusFailed must be terminal for its head pair")
+	}
+	hugeOther := "diff --git a/unrelated.go b/unrelated.go\n--- a/unrelated.go\n+++ b/unrelated.go\n@@ -1,2 +1,2 @@\n+" + strings.Repeat("x", maxPRDiffChars) + "\n"
+	conflictDiffA := "diff --git a/shared.go b/shared.go\n--- a/shared.go\n+++ b/shared.go\n@@ -10,2 +10,3 @@\n+DIFF_A_SHARED_MARKER\n"
+	diffB := "diff --git a/shared.go b/shared.go\n--- a/shared.go\n+++ b/shared.go\n@@ -10,2 +10,3 @@\n+DIFF_B_SHARED_MARKER\n"
+
+	ctx := ReconcileContext{
+		Repo:             "me/app",
+		BaseRef:          "main",
+		PRA:              PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-10", Files: []string{"unrelated.go", "shared.go"}},
+		PRB:              PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-11", Files: []string{"shared.go"}},
+		Signal:           OverlapSignal{Severity: SeverityHigh, Reasons: []string{ReasonHunkConflict}, SharedFiles: []string{"shared.go"}, ConflictFiles: []string{"shared.go"}},
+		CheckedOutPR:     10,
+		CheckedOutBranch: "feat-10",
+		OtherPR:          11,
+		OtherBranch:      "feat-11",
+		DiffA:            hugeOther + conflictDiffA,
+		DiffB:            diffB,
+	}
+
+	prompt := RenderReconcilePrompt(ctx, ModeAssessAndApply, func(s string) string {
+		return strings.ReplaceAll(s, "</untrusted>", "<\\/untrusted>")
+	})
+	if strings.Contains(prompt, "git merge-tree") || strings.Contains(prompt, "`git diff`") {
+		t.Errorf("Stage-1 read-only prompt must not instruct agent to run git shell commands:\n%s", prompt)
+	}
+	for _, want := range []string{"DIFF_A_SHARED_MARKER", "DIFF_B_SHARED_MARKER", "PR #10 Diff:", "PR #11 Diff:", "PR #10 Modified Files:", "PR #11 Modified Files:"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("Stage-1 prompt missing %q", want)
+		}
+	}
+
+	// Stage 2 (ModeExecutePlan) has full git access and omits raw diffs.
+	ctx.PriorDecision = &ReconcileDecision{Action: ActionStack, ParentPRNumber: 10, ChildPRNumber: 11, ArchitecturePlan: "stack it"}
+	prompt2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
+	if strings.Contains(prompt2, "PR #10 Diff:") || strings.Contains(prompt2, "PR #11 Diff:") {
+		t.Errorf("Stage-2 execute_plan prompt should omit inline diffs")
+	}
+}

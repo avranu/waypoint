@@ -1,11 +1,14 @@
 package core
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,12 +248,19 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		"APPROVED_ADR_TEXT",
 		"PR_845_BODY",
 		"PR_841_BODY",
+		"fallbackCLI()",
+		"openLLMsBarCLI()",
+		"PR #845 Diff:",
+		"PR #841 Diff:",
 		"internal/core/babysit.go",
 		iss2.Key + " (PR #841) follows " + iss1.Key + " (PR #845)",
 	} {
 		if !strings.Contains(aj.Prompt, want) {
 			t.Errorf("reconciliation prompt missing automatically injected context %q", want)
 		}
+	}
+	if strings.Contains(aj.Prompt, "git merge-tree") || strings.Contains(aj.Prompt, "`git diff`") {
+		t.Errorf("Stage-1 read-only prompt must not instruct agent to run git shell commands")
 	}
 
 	// Verify auto-merge readiness holds BOTH PRs while reconciliation is active!
@@ -1438,9 +1448,12 @@ func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing
 }
 
 // TestPROverlapStackApplyRetargetFailureStaysRetryable pins that a forge
-// retarget failure after the stage-2 push parks the row where the step-3
-// retry sweep looks (applying+apply), not detected+apply, which nothing
-// ever picks up.
+// retarget failure after the stage-2 push:
+//  1. Parks the row in applying/retarget with pushedSHA recorded (5360.5).
+//  2. Keeps mergeOverlapHold active while runner_job_id is NULL (5360.3).
+//  3. Does not reset to Stage 1 when the push webhook for pushedSHA arrives (5360.5).
+//  4. Retries ONLY EditPRBase on CheckPROverlaps and finalizes as reconciled
+//     without enqueuing any additional runner job (5360.5).
 func TestPROverlapStackApplyRetargetFailureStaysRetryable(t *testing.T) {
 	be := newOverlapEnv(t)
 	be.runnerOnline()
@@ -1453,6 +1466,7 @@ func TestPROverlapStackApplyRetargetFailureStaysRetryable(t *testing.T) {
 `
 	setOverlapDiff(be, "10aaa", diff)
 	setOverlapDiff(be, "11bbb", diff)
+	setOverlapDiff(be, "m", diff)
 	for _, p := range []ForgePR{
 		{Number: 10, Title: "PR Ten", HeadRef: "feat-10", HeadSHA: "10aaa"},
 		{Number: 11, Title: "PR Eleven", HeadRef: "feat-11", HeadSHA: "11bbb"},
@@ -1485,20 +1499,67 @@ func TestPROverlapStackApplyRetargetFailureStaysRetryable(t *testing.T) {
 	dec.ImplementedOnBranch = "feat-10"
 	be.endRound(jobs[1], "done", "", map[string]any{"structured": dec, "pushed": true, "commit": "m", "commits": []string{"m"}})
 
-	var status, stage string
+	var status, stage, lowSHA string
 	var retryAt sql.NullInt64
-	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage, next_retry_at FROM pr_overlaps LIMIT 1`).Scan(&status, &stage, &retryAt); err != nil {
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage, low_head_sha, next_retry_at FROM pr_overlaps LIMIT 1`).Scan(&status, &stage, &lowSHA, &retryAt); err != nil {
 		t.Fatal(err)
 	}
-	if status != PROverlapStatusApplying || stage != "apply" || !retryAt.Valid {
-		t.Fatalf("row = %s/%s retry=%v, want applying/apply with a retry time (the sweep's retry query must find it)", status, stage, retryAt)
+	if status != PROverlapStatusApplying || stage != proverlap.StageRetarget || lowSHA != "m" || !retryAt.Valid {
+		t.Fatalf("row = %s/%s low_sha=%q retry=%v, want applying/retarget low_sha=m with a retry time", status, stage, lowSHA, retryAt)
+	}
+
+	// 5360.3: auto-merge must stay held while applying/retarget has runner_job_id NULL.
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why == "" {
+		t.Fatalf("expected mergeOverlapHold on #10 during applying/retarget with NULL job, got why=%q err=%v", why, err)
+	}
+
+	// 5360.5: incoming push webhook for our own pushed commit "m" must NOT reset
+	// the row back to detected/assess or enqueue another Stage-1 job.
+	be.pullHook("synchronize", ForgePR{
+		Number: 10, Title: "PR Ten", Author: "claude",
+		Body:    "PR Ten\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-10", HeadRepo: "me/app", HeadSHA: "m", State: "open",
+	})
+	be.s.Wait()
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage FROM pr_overlaps LIMIT 1`).Scan(&status, &stage); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusApplying || stage != proverlap.StageRetarget {
+		t.Fatalf("push webhook for own pushedSHA reset row to %s/%s, want applying/retarget", status, stage)
+	}
+	if got := overlapReconcileJobs(t, be); len(got) != 2 {
+		t.Fatalf("push webhook enqueued extra runner jobs: got %d, want 2", len(got))
+	}
+
+	// 5360.5: once forge recovers and retry window elapses, CheckPROverlaps retries
+	// ONLY EditPRBase, finalizes as reconciled, and enqueues ZERO new agent jobs.
+	be.sg.baseErr = nil
+	be.setClock(be.clockNow().Add(prReconcileRetryDelay + time.Minute))
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+
+	if got := be.pr(10).BaseRef; got != "feat-11" {
+		t.Fatalf("PR #10 base_ref = %q, want feat-11 after retarget retry", got)
+	}
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status FROM pr_overlaps LIMIT 1`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusReconciled {
+		t.Fatalf("status after retarget retry = %q, want reconciled", status)
+	}
+	if got := overlapReconcileJobs(t, be); len(got) != 2 {
+		t.Fatalf("retarget retry enqueued a 3rd runner job: got %d, want 2", len(got))
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why != "" {
+		t.Fatalf("expected mergeOverlapHold to lift after retarget finalized, got why=%q err=%v", why, err)
 	}
 }
 
 // A pull request can overlap several others. Its merge is held by any overlap
 // that still needs a person against a pull request that is still open, however
-// many newer rows against closed ones sit in front of it (comment 10785: only
-// the newest row was read, and updated_at moves on every detection pass).
+// many newer rows against closed ones sit in front of it (comment 10785), and
+// cleared immediately if the other PR is stacked, retargeted, or superseded
+// while still open (5360.2).
 func TestPROverlapMergeHoldWeighsEveryOverlap(t *testing.T) {
 	be := newBabysitEnv(t) // reconciliation off: the rows below are the only overlaps
 	for _, n := range []int{40, 41, 42} {
@@ -1540,11 +1601,483 @@ func TestPROverlapMergeHoldWeighsEveryOverlap(t *testing.T) {
 	if why := hold(pr42); !strings.Contains(why, "#40") {
 		t.Errorf("#42 is held by the same overlap, got %q", why)
 	}
-	// An overlap whose other pull request is gone holds nothing by itself.
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'merged' WHERE id = ?`, pr42.ID); err != nil {
+
+	// 5360.2: stacking #42 onto #40 clears the needs_person hold on #40.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'feat-40' WHERE id = ?`, pr42.ID); err != nil {
 		t.Fatal(err)
 	}
-	if why := hold(pr40); why != "" {
+	if why := hold(be.pr(40)); why != "" {
+		t.Errorf("#42 is now stacked onto #40, yet #40 is still held: %q", why)
+	}
+
+	// 5360.2: retargeting #42 to a different base clears the needs_person hold.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'release-1' WHERE id = ?`, pr42.ID); err != nil {
+		t.Fatal(err)
+	}
+	if why := hold(be.pr(40)); why != "" {
+		t.Errorf("#42 targets release-1 (not main), yet #40 is still held: %q", why)
+	}
+
+	// 5360.2: superseding #42 while still open clears the needs_person hold.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main', superseded_at = ? WHERE id = ?`, now, pr42.ID); err != nil {
+		t.Fatal(err)
+	}
+	if why := hold(be.pr(40)); why != "" {
+		t.Errorf("#42 was superseded while open, yet #40 is still held: %q", why)
+	}
+
+	// Restore #42 active and then merge it: ended PR holds nothing.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET superseded_at = NULL, state = 'merged' WHERE id = ?`, pr42.ID); err != nil {
+		t.Fatal(err)
+	}
+	if why := hold(be.pr(40)); why != "" {
 		t.Errorf("both of #40's overlaps are against ended pull requests, yet it is held: %q", why)
+	}
+}
+
+// overlapHookForge wraps *shipForge to count PRDiff calls and optionally pause
+// PRDiff mid-flight so concurrent dismiss/head-change races can be tested deterministically.
+type overlapHookForge struct {
+	*shipForge
+	diffCalls atomic.Int64
+	mu        sync.Mutex
+	onDiff    func(sha string)
+}
+
+func (f *overlapHookForge) PRDiff(ctx context.Context, fg *Forge, repo string, pr *ForgePR) (string, error) {
+	f.diffCalls.Add(1)
+	f.mu.Lock()
+	hook := f.onDiff
+	f.mu.Unlock()
+	if hook != nil {
+		hook(pr.HeadSHA)
+	}
+	return f.shipForge.PRDiff(ctx, fg, repo, pr)
+}
+
+// 5360.1: Even when an overlap is detected purely via an explicit issue relation
+// with 0 shared files, Stage-1 read-only assessment fetches and injects BOTH PRs'
+// diffs directly into the prompt so AgentRead CLIs can inspect both implementations.
+func TestPROverlapStage1InjectsBothDiffsForRelationOnlyOverlap(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	issA, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Type: "task", Title: "Base feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issB, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Type: "task", Title: "Follow-on feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.AddRelation(be.ctx, be.admin, issB.Key, "follows", issA.Key); err != nil {
+		t.Fatal(err)
+	}
+
+	diffA := "diff --git a/internal/alpha.go b/internal/alpha.go\n--- a/internal/alpha.go\n+++ b/internal/alpha.go\n@@ -1,2 +1,3 @@\n+func AlphaUniqueImpl() {}\n"
+	diffB := "diff --git a/internal/beta.go b/internal/beta.go\n--- a/internal/beta.go\n+++ b/internal/beta.go\n@@ -1,2 +1,3 @@\n+func BetaUniqueImpl() {}\n"
+	setOverlapDiff(be, "120aaa", diffA)
+	setOverlapDiff(be, "121bbb", diffB)
+
+	be.pullHook("opened", ForgePR{Number: 120, Title: "Alpha", Author: "claude", Body: "🤖 Generated with [Claude Code](https://claude.com/claude-code)", BaseRef: "main", HeadRef: "feat-120", HeadRepo: "me/app", HeadSHA: "120aaa", State: "open"})
+	be.s.Wait()
+	linkPRToIssue(t, be, issA.ID, be.pr(120))
+
+	be.pullHook("opened", ForgePR{Number: 121, Title: "Beta", Author: "claude", Body: "🤖 Generated with [Claude Code](https://claude.com/claude-code)", BaseRef: "main", HeadRef: "feat-121", HeadRepo: "me/app", HeadSHA: "121bbb", State: "open"})
+	be.s.Wait()
+	linkPRToIssue(t, be, issB.ID, be.pr(121))
+
+	ovs, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(121).ID)
+	be.s.Wait()
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected queued Stage-1 overlap job, got err=%v ovs=%+v", err, ovs)
+	}
+	aj := overlapJobInput(t, be, ovs[0].RunnerJobID)
+	for _, want := range []string{"AlphaUniqueImpl", "BetaUniqueImpl", "internal/alpha.go", "internal/beta.go"} {
+		if !strings.Contains(aj.Prompt, want) {
+			t.Errorf("Stage-1 prompt for relation-only overlap missing %q", want)
+		}
+	}
+}
+
+// 5360.2: Stale overlaps (including needs_person and queued StageApply push jobs)
+// are proactively resolved and their stale jobs cancelled when PRs are stacked,
+// retargeted, superseded, or pushed with non-overlapping files.
+func TestPROverlapStaleCleanupOnStackRetargetSupersedeAndConflictRemoval(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	be.sharedLogins()
+
+	sharedDiff := "diff --git a/internal/shared.go b/internal/shared.go\n--- a/internal/shared.go\n+++ b/internal/shared.go\n@@ -10,2 +10,3 @@\n+func shared() {}\n"
+	disjointDiff := "diff --git a/internal/only_a.go b/internal/only_a.go\n--- a/internal/only_a.go\n+++ b/internal/only_a.go\n@@ -1,2 +1,3 @@\n+func onlyA() {}\n"
+	setOverlapDiff(be, "130aaa", sharedDiff)
+	setOverlapDiff(be, "131bbb", sharedDiff)
+	setOverlapDiff(be, "130clean", disjointDiff)
+
+	for _, p := range []ForgePR{
+		{Number: 130, Title: "PR 130", HeadRef: "feat-130", HeadSHA: "130aaa"},
+		{Number: 131, Title: "PR 131", HeadRef: "feat-131", HeadSHA: "131bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+	// Transition to a queued Stage-2 apply job (consolidate, Push: true).
+	dec := PROverlapDecision{
+		Action: PROverlapActionConsolidate, KeepPRNumber: 130, ClosePRNumber: 131,
+		GoalAlignment: "g", ArchitecturePlan: "combine", Summary: "consolidate",
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+	jobs = overlapReconcileJobs(t, be)
+	if len(jobs) != 2 {
+		t.Fatalf("expected Stage-2 apply job queued, got %d", len(jobs))
+	}
+	stage2JobID := jobs[1]
+
+	// Push commit on #130 that removes all shared files -> overlap no longer exists.
+	be.pullHook("synchronize", ForgePR{
+		Number: 130, Title: "PR 130", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-130", HeadRepo: "me/app", HeadSHA: "130clean", State: "open",
+	})
+	be.s.Wait()
+
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(130).ID)
+	if err != nil || len(ovs) != 1 {
+		t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+	}
+	if ovs[0].Status != PROverlapStatusResolved || ovs[0].RunnerJobID != 0 {
+		t.Fatalf("expected stale overlap resolved after conflict removal, got status=%q job=%d", ovs[0].Status, ovs[0].RunnerJobID)
+	}
+	var jState string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, stage2JobID).Scan(&jState); err != nil {
+		t.Fatal(err)
+	}
+	if jState != "cancelled" {
+		t.Fatalf("stale queued Stage-2 push job state = %q, want cancelled", jState)
+	}
+
+	// Now verify needs_person row clears when PRs are stacked on the forge.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ?, resolved_at = NULL WHERE id = ?`, proverlap.StatusNeedsPerson, ovs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'feat-130' WHERE id = ?`, be.pr(131).ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.DetectPROverlaps(be.ctx, be.pr(131).ID); err != nil {
+		t.Fatal(err)
+	}
+	ovAfterStack, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil || ovAfterStack.Status != PROverlapStatusResolved {
+		t.Fatalf("expected needs_person cleared on stacking, got err=%v status=%q", err, ovAfterStack.Status)
+	}
+
+	// Verify needs_person row clears when one PR is superseded while open.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main', superseded_at = ? WHERE id = ?`, be.s.nowMS(), be.pr(131).ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ?, resolved_at = NULL WHERE id = ?`, proverlap.StatusNeedsPerson, ovs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckPROverlaps(be.ctx)
+	ovAfterSup, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil || ovAfterSup.Status != PROverlapStatusResolved {
+		t.Fatalf("expected needs_person cleared on supersede, got err=%v status=%q", err, ovAfterSup.Status)
+	}
+}
+
+// 5360.3: When Stage 1 decides consolidate and Stage 2 dispatch defers (leaving
+// status=applying, stage=apply, runner_job_id=NULL), mergeOverlapHold must keep
+// holding both keepPR and closePR so closePR cannot auto-merge before Stage 2 runs.
+func TestPROverlapMergeHoldActiveDuringDeferredStageApply(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	be.sharedLogins()
+
+	diff := "diff --git a/internal/merge_hold.go b/internal/merge_hold.go\n--- a/internal/merge_hold.go\n+++ b/internal/merge_hold.go\n@@ -5,2 +5,3 @@\n+func hold() {}\n"
+	setOverlapDiff(be, "140aaa", diff)
+	setOverlapDiff(be, "141bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 140, Title: "Keep PR", HeadRef: "feat-140", HeadSHA: "140aaa"},
+		{Number: 141, Title: "Close PR", HeadRef: "feat-141", HeadSHA: "141bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+
+	// Take runner offline before Stage 1 finishes so Stage 2 defers with runner_job_id=NULL.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	dec := PROverlapDecision{
+		Action: PROverlapActionConsolidate, KeepPRNumber: 140, ClosePRNumber: 141,
+		GoalAlignment: "g", ArchitecturePlan: "combine", Summary: "consolidate",
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(141).ID)
+	if err != nil || len(ovs) != 1 {
+		t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+	}
+	if ovs[0].Status != PROverlapStatusApplying || ovs[0].Stage != proverlap.StageApply || ovs[0].RunnerJobID != 0 {
+		t.Fatalf("expected deferred applying/apply with runner_job_id=0, got status=%q stage=%q job=%d", ovs[0].Status, ovs[0].Stage, ovs[0].RunnerJobID)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(141)); err != nil || why == "" {
+		t.Fatalf("expected mergeOverlapHold on closePR #141 during deferred StageApply, got why=%q err=%v", why, err)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(140)); err != nil || why == "" {
+		t.Fatalf("expected mergeOverlapHold on keepPR #140 during deferred StageApply, got why=%q err=%v", why, err)
+	}
+}
+
+// 5360.4: dispatchPROverlapReconcile uses strict SQL CAS after slow forge I/O
+// so a concurrent DismissPROverlap is never resurrected and a concurrent head
+// push during StageApply dispatch is never clobbered with a stale Stage-2 job.
+func TestPROverlapDispatchCASPreventsDismissResurrectionAndHeadClobber(t *testing.T) {
+	t.Run("dismiss during PRDiff", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		hf := &overlapHookForge{shipForge: be.sg}
+		be.s.Forges = hf
+
+		diff := "diff --git a/internal/cas.go b/internal/cas.go\n--- a/internal/cas.go\n+++ b/internal/cas.go\n@@ -1,2 +1,3 @@\n+func cas() {}\n"
+		setOverlapDiff(be, "150aaa", diff)
+		setOverlapDiff(be, "151bbb", diff)
+
+		// Pause runner availability during initial open so we control dispatch explicitly.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []ForgePR{
+			{Number: 150, Title: "PR 150", HeadRef: "feat-150", HeadSHA: "150aaa"},
+			{Number: 151, Title: "PR 151", HeadRef: "feat-151", HeadSHA: "151bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(150).ID)
+		if err != nil || len(ovs) != 1 {
+			t.Fatalf("expected 1 overlap, got err=%v len=%d", err, len(ovs))
+		}
+		ovID := ovs[0].ID
+
+		// Bring runner back online and block PRDiff inside dispatchPROverlapReconcile.
+		be.runnerOnline()
+		inDiff := make(chan struct{})
+		releaseDiff := make(chan struct{})
+		var once sync.Once
+		hf.mu.Lock()
+		hf.onDiff = func(string) {
+			once.Do(func() {
+				close(inDiff)
+				<-releaseDiff
+			})
+		}
+		hf.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- be.s.dispatchPROverlapReconcile(be.ctx, ovID)
+		}()
+		select {
+		case <-inDiff:
+		case err := <-done:
+			t.Fatalf("dispatchPROverlapReconcile returned before PRDiff hook fired: err=%v", err)
+		}
+
+		// Dismiss while dispatch is blocked in PRDiff.
+		if _, err := be.s.DismissPROverlap(be.ctx, be.admin, ovID, "not needed"); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseDiff)
+		if err := <-done; err != nil {
+			t.Fatalf("dispatchPROverlapReconcile: %v", err)
+		}
+
+		got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != PROverlapStatusDismissed || got.RunnerJobID != 0 {
+			t.Fatalf("dismissed overlap was resurrected: status=%q job=%d", got.Status, got.RunnerJobID)
+		}
+		for _, jid := range overlapReconcileJobs(t, be) {
+			var st string
+			_ = be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st)
+			if st != "cancelled" {
+				t.Errorf("racing runner job #%d state = %q, want cancelled", jid, st)
+			}
+		}
+	})
+
+	t.Run("head push during StageApply PRDiff", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		be.sharedLogins()
+		hf := &overlapHookForge{shipForge: be.sg}
+		be.s.Forges = hf
+
+		diff := "diff --git a/internal/cas2.go b/internal/cas2.go\n--- a/internal/cas2.go\n+++ b/internal/cas2.go\n@@ -1,2 +1,3 @@\n+func cas2() {}\n"
+		setOverlapDiff(be, "160aaa", diff)
+		setOverlapDiff(be, "161bbb", diff)
+		setOverlapDiff(be, "161ccc", diff)
+
+		for _, p := range []ForgePR{
+			{Number: 160, Title: "PR 160", HeadRef: "feat-160", HeadSHA: "160aaa"},
+			{Number: 161, Title: "PR 161", HeadRef: "feat-161", HeadSHA: "161bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		jobs := overlapReconcileJobs(t, be)
+		if len(jobs) != 1 {
+			t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+		}
+		// Pause runner so Stage 1 transitions to applying/apply with runner_job_id=NULL.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		dec := PROverlapDecision{
+			Action: PROverlapActionConsolidate, KeepPRNumber: 160, ClosePRNumber: 161,
+			GoalAlignment: "g", ArchitecturePlan: "combine", Summary: "consolidate",
+		}
+		be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(160).ID)
+		if err != nil || len(ovs) != 1 {
+			t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+		}
+		ovID := ovs[0].ID
+
+		be.runnerOnline()
+		inDiff := make(chan struct{})
+		releaseDiff := make(chan struct{})
+		var once sync.Once
+		hf.mu.Lock()
+		hf.onDiff = func(sha string) {
+			if sha == "160aaa" || sha == "161bbb" {
+				once.Do(func() {
+					close(inDiff)
+					<-releaseDiff
+				})
+			}
+		}
+		hf.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- be.s.dispatchPROverlapReconcile(be.ctx, ovID)
+		}()
+		select {
+		case <-inDiff:
+		case err := <-done:
+			t.Fatalf("dispatchPROverlapReconcile returned before PRDiff hook fired: err=%v", err)
+		}
+
+		// Push new commit to #161 while Stage-2 dispatch is blocked in PRDiff,
+		// resetting the row directly via recordDetectedOverlap to detected/assess on 161ccc.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_sha = '161ccc' WHERE id = ?`, be.pr(161).ID); err != nil {
+			t.Fatal(err)
+		}
+		sig := &proverlap.OverlapSignal{Severity: proverlap.SeverityHigh, Reasons: []string{proverlap.ReasonHunkConflict}, SharedFiles: []string{"internal/cas2.go"}, ConflictFiles: []string{"internal/cas2.go"}}
+		if _, _, err := be.s.recordDetectedOverlap(be.ctx, be.p.ID, be.pr(160), be.pr(161), sig, false); err != nil {
+			t.Fatal(err)
+		}
+
+		close(releaseDiff)
+		if err := <-done; err != nil {
+			t.Fatalf("dispatchPROverlapReconcile: %v", err)
+		}
+
+		got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != PROverlapStatusDetected || got.Stage != proverlap.StageAssess || got.HighHeadSHA != "161ccc" || got.RunnerJobID != 0 {
+			t.Fatalf("stale Stage-2 dispatch clobbered head reset: status=%q stage=%q high_sha=%q job=%d",
+				got.Status, got.Stage, got.HighHeadSHA, got.RunnerJobID)
+		}
+	})
+}
+
+// 5360.6: StatusFailed rows with unchanged heads are skipped by detectPROverlaps's
+// fast-path with zero Forge PRDiff calls and zero SQLite writes on repeated sweeps,
+// while forceRecheck (TriggerPROverlapCheck) or a new push still re-triggers them.
+func TestPROverlapFailedFastPathSkipsDiffAndDBWrites(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	hf := &overlapHookForge{shipForge: be.sg}
+	be.s.Forges = hf
+
+	diff := "diff --git a/internal/failfast.go b/internal/failfast.go\n--- a/internal/failfast.go\n+++ b/internal/failfast.go\n@@ -1,2 +1,3 @@\n+func failfast() {}\n"
+	setOverlapDiff(be, "170aaa", diff)
+	setOverlapDiff(be, "171bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 170, Title: "PR 170", HeadRef: "feat-170", HeadSHA: "170aaa"},
+		{Number: 171, Title: "PR 171", HeadRef: "feat-171", HeadSHA: "171bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+	// Finish with invalid JSON -> row becomes StatusFailed.
+	be.endRound(jobs[0], "done", "", map[string]any{"answer": "not json"})
+
+	var ovID, updatedBefore int64
+	var status string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, status, updated_at FROM pr_overlaps LIMIT 1`).Scan(&ovID, &status, &updatedBefore); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusFailed {
+		t.Fatalf("status = %q, want failed", status)
+	}
+
+	// Reset diff counter, advance clock, and sweep twice: must make 0 PRDiff calls
+	// and perform 0 writes to pr_overlaps.
+	hf.diffCalls.Store(0)
+	be.setClock(be.clockNow().Add(5 * time.Minute))
+	be.s.CheckPROverlaps(be.ctx)
+	be.setClock(be.clockNow().Add(5 * time.Minute))
+	be.s.CheckPROverlaps(be.ctx)
+	if _, err := be.s.DetectPROverlaps(be.ctx, be.pr(170).ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if calls := hf.diffCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 PRDiff calls for unchanged StatusFailed overlap, got %d", calls)
+	}
+	var updatedAfter int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT updated_at FROM pr_overlaps WHERE id = ?`, ovID).Scan(&updatedAfter); err != nil {
+		t.Fatal(err)
+	}
+	if updatedAfter != updatedBefore {
+		t.Fatalf("StatusFailed row updated_at changed from %d to %d on unchanged sweep", updatedBefore, updatedAfter)
+	}
+
+	// Explicit forceRecheck (TriggerPROverlapCheck) still re-dispatches a failed row.
+	be.runnerOnline()
+	ovs, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(170).ID)
+	be.s.Wait()
+	if err != nil || len(ovs) != 1 || ovs[0].Status != PROverlapStatusQueued || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected TriggerPROverlapCheck to re-dispatch StatusFailed row, got err=%v ovs=%+v", err, ovs)
 	}
 }
