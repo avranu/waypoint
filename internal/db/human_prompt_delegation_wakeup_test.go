@@ -9,7 +9,7 @@ import (
 
 func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 	ctx := context.Background()
-	w, body := migrateBefore(ctx, t, "0377_human_prompt_delegation_wakeup.sql")
+	w, body := migrateBefore(ctx, t, "0388_human_prompt_delegation_wakeup.sql")
 
 	const (
 		genuinePrompt   = "Please run adversarial reviews and file an ADR."
@@ -116,7 +116,7 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 		}
 	}
 
-	if err := apply(ctx, w, "0377_human_prompt_delegation_wakeup.sql", body); err != nil {
+	if err := apply(ctx, w, "0388_human_prompt_delegation_wakeup.sql", body); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 
