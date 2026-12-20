@@ -61,19 +61,20 @@ func (s *Service) promptedAfterDone(ctx context.Context, q queryer, sessionID, r
 // promptedSince: a person prompted the session after since (0: ever), as
 // promptedAfterDone counts them.
 func (s *Service) promptedSince(ctx context.Context, q queryer, sessionID, since int64) (bool, error) {
-	rows, err := q.QueryContext(ctx, `SELECT detail, typed_kind FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at > ?`, sessionID, since)
+	rows, err := q.QueryContext(ctx, `SELECT detail, data, typed_kind FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at > ?`, sessionID, since)
 	if err != nil {
 		return false, err
 	}
-	type prompt struct{ text, typed string }
+	type prompt struct{ text, full, typed string }
 	var prompts []prompt
 	for rows.Next() {
-		var d, typed string
-		if err := rows.Scan(&d, &typed); err != nil {
+		var d, data, typed string
+		if err := rows.Scan(&d, &data, &typed); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
-		prompts = append(prompts, prompt{d, typed})
+		full, _ := parsePromptEventData(d, data)
+		prompts = append(prompts, prompt{d, full, typed})
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil || len(prompts) == 0 {
@@ -98,7 +99,7 @@ func (s *Service) promptedSince(ctx context.Context, q queryer, sessionID, since
 	}
 	for _, pr := range prompts {
 		p := pasteText(strings.TrimSpace(strings.TrimSuffix(pr.text, "…")))
-		own := ownPrompt(p, pr.typed)
+		own := ownPrompt(pasteText(strings.TrimSpace(pr.full)), pr.typed)
 		for _, b := range bodies {
 			if strings.HasPrefix(b, p) {
 				own = true

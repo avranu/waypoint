@@ -1896,7 +1896,7 @@ func authorClaimsBlock(bp *beforePR) string {
 // (not autopilot's or Claude Code's own, ownPrompt), oldest first, the
 // newest kept when they run past helperPromptsMax.
 func (s *Service) personPrompts(ctx context.Context, sessionID, since int64) string {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, typed_kind FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at >= ? ORDER BY created_at DESC, id DESC`, sessionID, since)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, data, typed_kind FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at >= ? ORDER BY created_at DESC, id DESC`, sessionID, since)
 	if err != nil {
 		return ""
 	}
@@ -1904,8 +1904,12 @@ func (s *Service) personPrompts(ctx context.Context, sessionID, since int64) str
 	var list []string
 	size := 0
 	for rows.Next() {
-		var d, typed string
-		if rows.Scan(&d, &typed) != nil || ownPrompt(d, typed) || strings.TrimSpace(d) == "" {
+		var d, data, typed string
+		if rows.Scan(&d, &data, &typed) != nil {
+			continue
+		}
+		d, _ = parsePromptEventData(d, data)
+		if ownPrompt(d, typed) || strings.TrimSpace(d) == "" {
 			continue
 		}
 		item := "- " + driftEscape(clipText(strings.TrimSpace(d), 3000)) + "\n"

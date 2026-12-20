@@ -46,7 +46,8 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 			(17, 1, 'box', 'sess-good-lapsed', 'working', 0, ` + lapsed + `, NULL),
 			(18, 1, 'box', 'sess-bad-timed-out', 'working', 0, ` + seen + `, NULL),
 			(19, 1, 'box', 'sess-good-lower', 'working', 0, ` + seen + `, NULL),
-			(20, 1, 'box', 'sess-good-quoted', 'working', 0, ` + seen + `, NULL)`,
+			(20, 1, 'box', 'sess-good-quoted', 'working', 0, ` + seen + `, NULL),
+			(21, 1, 'box', 'sess-stopped-awaiting', 'idle', 0, ` + seen + `, NULL)`,
 		`INSERT INTO session_human_prompts(id, session_id, user_id, token_id, hook_key, harness, body, body_sha256, truncated, original_len, origin, created_at) VALUES
 			(1, 10, 1, 0, 'k1', 'antigravity', '` + genuinePrompt + `', 'sha-good', 0, 47, 'interactive_hook', 100),
 			(2, 11, 1, 0, 'k2', 'antigravity', '` + bogusWakeup + `', 'sha-bad', 0, 210, 'interactive_hook', 200),
@@ -55,7 +56,9 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 			(5, 14, 1, 0, 'k5', 'antigravity', '` + genuineMention + `', 'sha-good-mention', 0, 85, 'interactive_hook', 500),
 			(6, 18, 1, 0, 'k6', 'antigravity', '` + bogusTimedOut + `', 'sha-bad-timed-out', 0, 100, 'interactive_hook', 600),
 			(7, 19, 1, 0, 'k7', 'antigravity', '` + genuineLower + `', 'sha-good-lower', 0, 68, 'interactive_hook', 700),
-			(8, 20, 1, 0, 'k8', 'antigravity', '` + genuineQuoted + `', 'sha-good-quoted', 0, 104, 'interactive_hook', 800)`,
+			(8, 20, 1, 0, 'k8', 'antigravity', '` + genuineQuoted + `', 'sha-good-quoted', 0, 104, 'interactive_hook', 800),
+			(9, 21, 1, 0, 'k9', 'antigravity', '` + genuinePrompt + `', 'sha-stopped', 0, 47, 'interactive_hook', 900),
+			(10, 21, 1, 0, 'k10', 'antigravity', '` + bogusWakeup + `', 'sha-stopped-wakeup', 0, 210, 'interactive_hook', 1000)`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 1 WHERE id IN (10, 15, 16, 17)`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 6 WHERE id = 18`,
 		`UPDATE agent_sessions SET active_human_prompt_id = 7 WHERE id = 19`,
@@ -132,14 +135,18 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 	checkNull("agent_sessions", "active_human_prompt_id", 13, false, 0)
 	checkNull("agent_sessions", "active_human_prompt_id", 14, true, 5)
 
-	// In-flight live working sessions get delegation_human_prompt_id backfilled;
-	// bogus, idle, and ended sessions do NOT.
+	// Live sessions get delegation_human_prompt_id backfilled, a stopped one
+	// (Stop cleared its active prompt while it awaited a delegated child) from
+	// its latest prompt that isn't a wakeup; bogus and ended sessions do NOT
+	// (audit 5246.2).
 	checkNull("agent_sessions", "delegation_human_prompt_id", 10, true, 1)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 11, false, 0)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 12, false, 0)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 13, false, 0)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 14, true, 5)
-	checkNull("agent_sessions", "delegation_human_prompt_id", 15, false, 0)
+	checkNull("agent_sessions", "delegation_human_prompt_id", 15, true, 1)
+	checkNull("agent_sessions", "active_human_prompt_id", 21, false, 0)
+	checkNull("agent_sessions", "delegation_human_prompt_id", 21, true, 9)
 	checkNull("agent_sessions", "delegation_human_prompt_id", 16, false, 0)
 	// A session not heard from in a day has ended, whatever its row says.
 	checkNull("agent_sessions", "active_human_prompt_id", 17, true, 1)
@@ -173,8 +180,8 @@ func TestHumanPromptDelegationWakeupMigration(t *testing.T) {
 
 	// Immutability preserved: all rows remain in session_human_prompts.
 	var count int
-	if err := w.QueryRowContext(ctx, `SELECT count(*) FROM session_human_prompts`).Scan(&count); err != nil || count != 8 {
-		t.Fatalf("session_human_prompts count = %d (err=%v), want 8", count, err)
+	if err := w.QueryRowContext(ctx, `SELECT count(*) FROM session_human_prompts`).Scan(&count); err != nil || count != 10 {
+		t.Fatalf("session_human_prompts count = %d (err=%v), want 10", count, err)
 	}
 
 	// The screens of the tasks that lost a link (their own or a comment's),
