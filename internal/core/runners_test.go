@@ -1073,3 +1073,70 @@ func TestRunnerWarmAuditInputValidation(t *testing.T) {
 		t.Errorf("non-audit job kept warm fields: got=%+v err=%v", got, err)
 	}
 }
+
+func TestRunnerJobGitRefAndBranchValidation(t *testing.T) {
+	e := newEnv(t)
+	yes := true
+	e.runner(e.admin, "box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		r.Features = []string{FeatureAudit}
+	})
+	enqueue := func(kind string, in AgentJob) error {
+		in.CLI = cmp(in.CLI, "claude")
+		in.Prompt = cmp(in.Prompt, "Check")
+		in.Repo = cmp(in.Repo, "https://git.example.com/homelab/infrastructure.git")
+		raw, _ := json.Marshal(in)
+		_, err := e.s.EnqueueRunnerJob(e.ctx, e.admin, RunnerJobInput{Kind: kind, Input: raw})
+		return err
+	}
+
+	// Valid git branch names and refs (including Renovate grouped branches with
+	// parentheses, plus signs, commas, and scoped @ names) are accepted across
+	// Base, Branch, Target, DiffFrom, and DiffOver.
+	for _, ref := range []string{
+		"renovate/rclone-(binary-+-image)",
+		"renovate/@types/node-22.x",
+		"renovate/group-(a,-b)",
+		"release/v1.0.0+build.1",
+	} {
+		if err := enqueue(JobAgent, AgentJob{Base: ref, Branch: ref, Target: "main", Push: true}); err != nil {
+			t.Errorf("valid agent ref/branch %q rejected: %v", ref, err)
+		}
+		if err := enqueue(JobAudit, AgentJob{Base: ref, DiffFrom: "main", DiffOver: ref, OverPrompt: "diff"}); err != nil {
+			t.Errorf("valid audit ref %q rejected: %v", ref, err)
+		}
+	}
+	if err := enqueue(JobAgent, AgentJob{Base: "HEAD~1", Target: "main"}); err != nil {
+		t.Errorf("valid revspec Base HEAD~1 rejected: %v", err)
+	}
+
+	// Unsafe or git-invalid refs/branches are rejected as invalid runner input.
+	for _, tc := range []struct {
+		name string
+		kind string
+		in   AgentJob
+	}{
+		{"option base", JobAgent, AgentJob{Base: "--upload-pack=evil"}},
+		{"range base", JobAgent, AgentJob{Base: "main..other"}},
+		{"shell semicolon base", JobAgent, AgentJob{Base: "main;rm -rf /"}},
+		{"command sub base", JobAgent, AgentJob{Base: "foo$(id)"}},
+		{"space base", JobAgent, AgentJob{Base: "foo bar"}},
+		{"double slash base", JobAgent, AgentJob{Base: "foo//bar"}},
+		{"dot segment base", JobAgent, AgentJob{Base: "foo/.bar"}},
+		{"trailing dot base", JobAgent, AgentJob{Base: "foo."}},
+		{"trailing slash base", JobAgent, AgentJob{Base: "foo/"}},
+		{"option target", JobAgent, AgentJob{Base: "main", Target: "--bad"}},
+		{"range diff_from", JobAudit, AgentJob{Base: "main", DiffFrom: "a..b"}},
+		{"shell diff_over", JobAudit, AgentJob{Base: "main", DiffFrom: "main", DiffOver: "a;b", OverPrompt: "x"}},
+		{"tilde branch", JobAgent, AgentJob{Base: "main", Branch: "HEAD~1"}},
+		{"reflog branch", JobAgent, AgentJob{Base: "main", Branch: "main@{0}"}},
+		{"lock suffix branch", JobAgent, AgentJob{Base: "main", Branch: "feat/a.lock"}},
+		{"dotdot branch", JobAgent, AgentJob{Base: "main", Branch: "a..b"}},
+		{"shell branch", JobAgent, AgentJob{Base: "main", Branch: "foo$(whoami)"}},
+	} {
+		err := enqueue(tc.kind, tc.in)
+		if !IsInvalid(err) || !isInvalidRunnerInput(err) {
+			t.Errorf("%s: err = %v, want IsInvalid && isInvalidRunnerInput", tc.name, err)
+		}
+	}
+}

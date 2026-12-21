@@ -1133,3 +1133,93 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 	}
 	be.s.Wait()
 }
+
+// A valid git branch name containing parentheses and plus signs (such as
+// Renovate grouped branches like renovate/rclone-(binary-+-image)) must pass
+// ref/branch validation and enqueue a babysitter runner job cleanly (WP-2640).
+func TestBabysitBranchWithParenthesesEnqueuesJob(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	branch := "renovate/rclone-(binary-+-image)"
+	prHook := bsPR
+	prHook.HeadRef = branch
+	prHook.BaseRef = "main"
+	be.pullHook("opened", prHook)
+	be.s.Wait()
+	be.drain()
+	pr := be.pr(7)
+	be.start(pr)
+	be.ci(pr.HeadSHA, CheckFailed)
+
+	b := be.babysit()
+	jobs := be.jobs()
+	if b.State != BabysitWorking || b.Round != 1 || len(jobs) != 1 || b.JobID != jobs[0] {
+		t.Fatalf("branch %q failed to enqueue babysit job: state=%q wait=%q round=%d jobs=%v", branch, b.State, b.Wait, b.Round, jobs)
+	}
+	in := be.jobInput(jobs[0])
+	if in.Base != branch || in.Branch != branch || in.Target != "main" || !in.Push {
+		t.Fatalf("job input = %+v, want Base=%q Branch=%q Target=main Push=true", in, branch, branch)
+	}
+}
+
+// Permanent runner-job validation errors (e.g. a malformed branch name that
+// checkRunnerInput rejects) must surface directly as needs_person without
+// burning rounds, blaming a missing live session, or looping on sweeps or
+// watchdog revivals; a push on a valid branch clears the wait (WP-2640).
+func TestBabysitPermanentEnqueueValidationErrorDoesNotLoop(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	prHook := bsPR
+	prHook.HeadRef = "bad..branch"
+	prHook.BaseRef = "main"
+	be.pullHook("opened", prHook)
+	be.s.Wait()
+	be.drain()
+	pr := be.pr(7)
+	be.start(pr)
+	be.ci(pr.HeadSHA, CheckFailed)
+
+	b := be.babysit()
+	if b.State != BabysitNeedsPerson {
+		t.Fatalf("state = %q (wait=%q), want %q", b.State, b.Wait, BabysitNeedsPerson)
+	}
+	if b.Round != 0 || len(b.Rounds) != 0 {
+		t.Fatalf("permanent validation error burned rounds: round=%d rounds=%+v", b.Round, b.Rounds)
+	}
+	if len(be.jobs()) != 0 {
+		t.Fatalf("unexpected jobs enqueued: %v", be.jobs())
+	}
+	if !isInvalidJobWait(b.Wait) || !strings.Contains(b.Wait, "bad..branch") {
+		t.Fatalf("wait = %q, want invalid-job wait mentioning branch", b.Wait)
+	}
+	if strings.Contains(b.Wait, "no live session") {
+		t.Fatalf("wait = %q, must not blame missing live session", b.Wait)
+	}
+
+	// Repeat sweeps and watchdog revival after babysitStaleAfter must not
+	// loop, burn rounds, or enqueue jobs.
+	be.step()
+	be.step()
+	be.rested(babysitStaleAfter + time.Hour)
+	if be.s.reviveRound(be.ctx, pr.ID) {
+		t.Fatal("reviveRound should not request check re-read for permanent invalid-job wait")
+	}
+	be.s.Wait()
+	b = be.babysit()
+	if b.State != BabysitNeedsPerson || b.Round != 0 || len(b.Rounds) != 0 || len(be.jobs()) != 0 {
+		t.Fatalf("after sweeps + watchdog: state=%q wait=%q round=%d rounds=%d jobs=%v", b.State, b.Wait, b.Round, len(b.Rounds), be.jobs())
+	}
+
+	// A new push on a valid branch clears the invalid-job wait and enqueues.
+	prHook.HeadRef = "renovate/rclone-(binary-+-image)"
+	prHook.HeadSHA = "8888888bbbb"
+	be.pullHook("synchronize", prHook)
+	be.s.Wait()
+	be.drain()
+	be.ci(prHook.HeadSHA, CheckFailed)
+	b = be.babysit()
+	jobs := be.jobs()
+	if b.State != BabysitWorking || b.Round != 1 || len(jobs) != 1 {
+		t.Fatalf("after valid push: state=%q wait=%q round=%d jobs=%v", b.State, b.Wait, b.Round, jobs)
+	}
+}

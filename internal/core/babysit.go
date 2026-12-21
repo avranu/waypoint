@@ -135,7 +135,20 @@ const targetedReadRule = "Keep context lean: start with `git diff --stat` and sc
 const (
 	outsidePRWaitPrefix = "from outside;"
 	outsidePRWait       = outsidePRWaitPrefix + " waiting for a person to approve it"
+	// invalidJobWaitPrefix starts the wait message when runner job validation
+	// permanently refuses a babysit round's input (WP-2640). It begins with
+	// "waiting for a person" so the watchdog does not revive it into a loop
+	// and does not misreport it as a missing live session.
+	invalidJobWaitPrefix = "waiting for a person: can't start a runner job: "
 )
+
+func invalidJobWait(why string) string {
+	return invalidJobWaitPrefix + excerpt(oneLine(why), 200)
+}
+
+func isInvalidJobWait(wait string) bool {
+	return strings.HasPrefix(wait, invalidJobWaitPrefix)
+}
 
 // BabysitRound is one round: the head it was for, what it was given, who
 // got it and what came of it.
@@ -1776,7 +1789,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		b.liveDeferSHA = ""
 		b.liveDeferAt = 0
 		b.liveCapReleased = false
-		if isLiveSessionWait(b.Wait) {
+		if isLiveSessionWait(b.Wait) || isInvalidJobWait(b.Wait) {
 			s.setState(ctx, b, pr, BabysitWatching, "new head "+short(pr.HeadSHA))
 		}
 		s.settleHandoffs(ctx, b, pr, "")
@@ -2443,6 +2456,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
 		return
 	}
+	if forced == nil && b.State == BabysitNeedsPerson && sameSHA(b.HeadSHA, pr.HeadSHA) && isInvalidJobWait(b.Wait) {
+		return
+	}
 	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 		if b.early != nil {
 			if !isLiveSessionWait(b.Wait) {
@@ -2569,11 +2585,12 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	var jobID int64
 	var why string
 	var recoverable bool
+	var permanent bool
 	var needCLI string
 	var quotaHold *claudeQuotaHold
 	if wait == "" {
 		d := s.dispatchRound(ctx, b, pr, &round, &plan, churn)
-		jobID, why, recoverable, needCLI, quotaHold = d.job, d.why, d.recoverable, d.cli, d.quotaHold
+		jobID, why, recoverable, permanent, needCLI, quotaHold = d.job, d.why, d.recoverable, d.permanent, d.cli, d.quotaHold
 		switch {
 		case d.park != "":
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
@@ -2588,6 +2605,21 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 			// a runner wait does, rather than watch forever.
 			wait = s.gateRetryWait(b, d.why)
 		}
+	}
+	if permanent {
+		// A permanent job-input validation error won't clear on retry or a
+		// session handover: leave the merge line and surface the reason
+		// directly without burning a round or blaming a missing live session
+		// (WP-2640).
+		invalidWait := invalidJobWait(why)
+		s.stepOutOfLine(ctx, pr, false, invalidWait)
+		s.log.WarnContext(ctx, "babysit runner job rejected as invalid", "repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "err", why)
+		s.setState(ctx, b, pr, BabysitNeedsPerson, invalidWait)
+		msg := fmt.Sprintf(
+			"%s#%d needs work (%s), and Waypoint couldn't enqueue a runner job: %s. `wp pr todo %d` has the work packet; Waypoint carries on from the next push.",
+			pr.Repo, pr.Number, what, why, pr.Number)
+		s.babysitTell(ctx, b, pr, "invalid@"+pr.HeadSHA, msg)
+		return
 	}
 	if wait != "" && b.early != nil {
 		// No round can move the head yet, so its run goes on: it keeps its
@@ -3122,6 +3154,7 @@ type dispatched struct {
 	cli         string // CLI that failed the runner gate on a session handover
 	transient   bool
 	recoverable bool
+	permanent   bool
 	park        string
 	quotaHold   *claudeQuotaHold
 }
@@ -3306,6 +3339,9 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if err != nil {
 		if errors.Is(err, ErrNoRunner) {
 			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true, cli: cli}
+		}
+		if isInvalidRunnerInput(err) {
+			return dispatched{why: err.Error(), permanent: true, cli: cli}
 		}
 		return dispatched{why: err.Error(), cli: cli}
 	}
