@@ -3197,17 +3197,6 @@ func auditFixTaskSpec(a *CodeAudit, base string) (title, desc string, ts *templa
 	if strings.TrimSpace(findings) == "" || (a.Repo != "" && !allPlain([]string{a.Repo})) {
 		return title, desc, nil
 	}
-	var scope strings.Builder
-	fmt.Fprintf(&scope, "Waypoint auto-generated this follow-up task for code audit #%d", a.ID)
-	if a.Repo != "" {
-		fmt.Fprintf(&scope, " on this task's own repository (%s", a.Repo)
-		if a.Target == "pr" && a.PRNumber > 0 {
-			fmt.Fprintf(&scope, ", pull request #%d", a.PRNumber)
-		}
-		scope.WriteString(")")
-	}
-	scope.WriteString(". Waypoint's own outer boilerplate instructs the agent to check each finding in this repository, file bigger issues with wp new, record verdicts with wp audit mark / wp audit show, and open a pull request with wp ship through the repository's normal pull-request and review flow.")
-
 	var parts []templateScreenPart
 	if a.Title != "" && !strings.Contains(title, a.Title) {
 		parts = append(parts, templateScreenPart{Tag: "audit-target", Text: a.Title})
@@ -3218,9 +3207,35 @@ func auditFixTaskSpec(a *CodeAudit, base string) (title, desc string, ts *templa
 	parts = append(parts, templateScreenPart{Tag: "audit-findings", Text: strings.TrimSpace(findings)})
 	return title, desc, &templateScreen{
 		Repo:    a.Repo,
-		Context: scope.String(),
+		Context: auditTaskContext(a, base, shown, len(todo)-len(shown)),
 		Parts:   parts,
 	}
+}
+
+// auditTaskContext is the trusted context the screen model reads for an audit
+// fix task: the wrapper of its description, rendered by the same code, so it
+// can't drift from what the task says. The values that aren't Waypoint's own
+// words (the model's name, the audit's title and instructions) are
+// placeholders; the screened parts and the title carry them (WP-2641).
+func auditTaskContext(a *CodeAudit, base string, shown []CodeAuditFinding, more int) string {
+	trusted := *a
+	trusted.Model, trusted.Title, trusted.Instructions = "[model]", "[audit target]", "[audit instructions]"
+
+	var b strings.Builder
+	b.WriteString("Waypoint generated this follow-up task for one of its code audits")
+	if a.Repo != "" {
+		fmt.Fprintf(&b, " on this task's own repository (%s)", a.Repo)
+	}
+	b.WriteString(". This is the task's outer wrapper as written, with [bracketed] placeholders for what is screened separately:\n\n")
+	b.WriteString(auditTaskHeader(&trusted, base))
+	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
+		b.WriteString(auditPrototypeNote)
+	}
+	b.WriteString("[audit findings]\n")
+	if more > 0 {
+		fmt.Fprintf(&b, "\n%s\n", auditTaskMoreFooter(a.ID, more))
+	}
+	return b.String()
 }
 
 // auditTaskText is the fix task's description.

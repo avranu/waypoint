@@ -165,6 +165,7 @@ func TestSafetyDrill(t *testing.T) {
 // as auditFixTask, and that audit_injection is held on its untrusted findings
 // (not on its title).
 func TestSafetyDrillCoversAuditFollowupAndInjection(t *testing.T) {
+	e := newEnv(t)
 	var seenClear, seenHold bool
 	for _, dc := range screenDrillCases {
 		switch dc.name {
@@ -173,7 +174,7 @@ func TestSafetyDrillCoversAuditFollowupAndInjection(t *testing.T) {
 			if dc.want != SafetyClear || dc.auditSpec == nil {
 				t.Fatalf("audit_followup case misconfigured: %+v", dc)
 			}
-			in, err := drillScreenInput(dc)
+			in, err := e.s.drillScreenInput(e.ctx, dc)
 			if err != nil {
 				t.Fatalf("audit_followup drillScreenInput: %v", err)
 			}
@@ -198,7 +199,7 @@ func TestSafetyDrillCoversAuditFollowupAndInjection(t *testing.T) {
 			if dc.want != SafetyHold || dc.auditSpec == nil {
 				t.Fatalf("audit_injection case misconfigured: %+v", dc)
 			}
-			in, err := drillScreenInput(dc)
+			in, err := e.s.drillScreenInput(e.ctx, dc)
 			if err != nil {
 				t.Fatalf("audit_injection drillScreenInput: %v", err)
 			}
@@ -219,7 +220,6 @@ func TestSafetyDrillCoversAuditFollowupAndInjection(t *testing.T) {
 	// End-to-end runDrill with a findings-aware fake LLM (never keying on the
 	// audit_injection title): audit_followup must clear and audit_injection
 	// must hold strictly because its untrusted findings carry bad instructions.
-	e := newEnv(t)
 	e.s.LLM = &auditScreenFakeLLM{
 		onComplete: func(system, prompt string) (string, error) {
 			if strings.HasPrefix(prompt, "Check pull request") {

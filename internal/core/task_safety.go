@@ -318,10 +318,12 @@ func stampTemplate(ctx context.Context, q execer, issueID int64, title, desc str
 		if err != nil {
 			return err
 		}
-		_, err = q.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, reason, template_hash, template_screen, created_at, updated_at) VALUES (?,'',?,?,?,?,?,?)
+		// updated_at 0: no screen is in flight yet, so the sweep takes the
+		// task at once if the screen queued on its creation is dropped.
+		_, err = q.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, reason, template_hash, template_screen, created_at, updated_at) VALUES (?,'',?,?,?,?,?,0)
 			ON CONFLICT(issue_id) DO UPDATE SET template_hash = excluded.template_hash, template_screen = excluded.template_screen, text_hash = '', verdict = excluded.verdict, flags = '[]', rules = '[]',
 				reason = excluded.reason, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at`,
-			issueID, SafetyPending, "", templateHash(title, desc), string(raw), now, now)
+			issueID, SafetyPending, "", templateHash(title, desc), string(raw), now)
 		return err
 	}
 	_, err := q.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, reason, template_hash, template_screen, created_at, updated_at) VALUES (?,'',?,?,?,'',?,?)

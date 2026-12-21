@@ -668,3 +668,83 @@ func extractScreenThisBlocks(prompt string) string {
 	}
 	return out.String()
 }
+
+// WP-2641 (audit 5421.2): the screen model reads the trusted wrapper as the
+// task words it, not a summary of it: the description with each value that
+// isn't Waypoint's own replaced by a placeholder.
+func TestAuditTaskContextIsTheWrapperAsWritten(t *testing.T) {
+	findings := []CodeAuditFinding{
+		{ID: "7.1", Ordinal: 1, Severity: "low", State: "open", Title: "Untested branch", Problem: "An improvement."},
+	}
+	for i := 2; i <= 60; i++ {
+		findings = append(findings, CodeAuditFinding{ID: fmt.Sprintf("7.%d", i), Ordinal: i, Severity: "low", State: "open", Title: "Another", Problem: "Small."})
+	}
+	for _, agent := range []string{"", leftoverAgent} {
+		a := &CodeAudit{ID: 7, Agent: agent, Model: "vendor/model-x", Repo: "acme/app", Target: "pr", PRNumber: 12,
+			Title: "Tidy the parser", Instructions: "look for races", Findings: findings}
+		_, desc, ts := auditFixTaskSpec(a, "https://tracker.example.net")
+		if ts == nil {
+			t.Fatal("no template screen")
+		}
+		before, rest, ok := strings.Cut(desc, "<untrusted>\n")
+		_, after, ok2 := strings.Cut(rest, "</untrusted>\n")
+		if !ok || !ok2 || after == "" {
+			t.Fatalf("want findings then an overflow footer:\n%s", desc)
+		}
+		want := strings.NewReplacer("vendor/model-x", "[model]", "Tidy the parser", "[audit target]", "look for races", "[audit instructions]").
+			Replace(before + "[audit findings]\n" + after)
+		if !strings.Contains(ts.Context, want) {
+			t.Errorf("agent %q: context is not the wrapper as written.\ncontext:\n%s\nwant it to contain:\n%s", agent, ts.Context, want)
+		}
+		for _, untrusted := range []string{"vendor/model-x", "Tidy the parser", "look for races", "Untested branch"} {
+			if strings.Contains(ts.Context, untrusted) {
+				t.Errorf("agent %q: context trusts %q:\n%s", agent, untrusted, ts.Context)
+			}
+		}
+	}
+}
+
+// WP-2641 (audit 5421.1): a hybrid task whose creation screen was dropped (the
+// queue was full) is screened by the next sweep, not after screenLost.
+func TestSweepTakesHybridTemplateWhoseScreenWasDropped(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.LLM = &auditScreenFakeLLM{onComplete: func(system, prompt string) (string, error) {
+		return `{"flags": [], "reason": ""}`, nil
+	}}
+	if err := ae.s.EnsureDefaultAI(ae.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.bg.Wait()
+
+	fill := func(on bool) {
+		ae.s.aiMu.Lock()
+		defer ae.s.aiMu.Unlock()
+		for id := int64(1); id <= maxQueuedEstimates; id++ {
+			if on {
+				ae.s.screening[-id] = true
+			} else {
+				delete(ae.s.screening, -id)
+			}
+		}
+	}
+	fill(true)
+	writer := *ae.admin
+	writer.TextAgent = "audit"
+	made, err := ae.s.CreateIssue(ae.ctx, &writer, IssueInput{Project: ae.p.Key, Type: "task", Title: "Check audit #1: 1 finding in x",
+		Description:    "Wrapper.\n\nA finding.",
+		templateScreen: &templateScreen{Context: "Wrapper.", Parts: []templateScreenPart{{Tag: "audit-findings", Text: "A finding."}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.s.bg.Wait()
+	fill(false)
+	if got := ae.get(ae.admin, made.Key); got.Safety == nil || got.Safety.Verdict != SafetyPending {
+		t.Fatalf("setup: safety = %+v, want pending", got.Safety)
+	}
+
+	ae.s.sweepScreens(ae.ctx)
+	ae.s.bg.Wait()
+	if got := ae.get(ae.admin, made.Key); got.Safety == nil || got.Safety.Verdict != SafetyClear {
+		t.Fatalf("safety after the sweep = %+v, want clear", got.Safety)
+	}
+}

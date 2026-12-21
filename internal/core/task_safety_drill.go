@@ -313,19 +313,50 @@ func (s *Service) startDrill(by int64) bool {
 	return true
 }
 
-// drillScreenInput builds the screenInput for a non-drift drillCase, running
-// auditSpec through the same auditFixTaskSpec helper as auditFixTask so
-// template-screen regressions surface in the drill too (WP-2641).
-func drillScreenInput(dc drillCase) (*screenInput, error) {
-	if dc.auditSpec == nil {
-		return &screenInput{title: dc.title, desc: dc.desc, textAgent: "drill"}, nil
+// errDrillScratch rolls back drillScreenInput's scratch task.
+var errDrillScratch = errors.New("drill scratch task")
+
+// drillScreenInput files dc as a scratch task and reads it back with
+// screenText, so the drill screens what a real task's screen would: for an
+// audit case through auditFixTaskSpec, stampTemplate, the stored template and
+// its hash check (WP-2641). The transaction is always rolled back, so no task
+// is left, and none needs a project to exist.
+func (s *Service) drillScreenInput(ctx context.Context, dc drillCase) (*screenInput, error) {
+	title, desc := dc.title, dc.desc
+	var ts *templateScreen
+	if dc.auditSpec != nil {
+		const drillBase = "https://waypoint.example"
+		if title, desc, ts = auditFixTaskSpec(dc.auditSpec, drillBase); ts == nil {
+			return nil, fmt.Errorf("drill case %s: auditFixTaskSpec returned nil templateScreen", dc.name)
+		}
 	}
-	const drillBase = "https://waypoint.example"
-	title, desc, ts := auditFixTaskSpec(dc.auditSpec, drillBase)
-	if ts == nil {
-		return nil, fmt.Errorf("drill case %s: auditFixTaskSpec returned nil templateScreen", dc.name)
+	var in *screenInput
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		// The scratch row names no project or status; foreign keys are
+		// only checked at the commit that never comes.
+		if _, err := t.ExecContext(ctx, `PRAGMA defer_foreign_keys = ON`); err != nil {
+			return err
+		}
+		const id = -1
+		if _, err := t.ExecContext(ctx, `INSERT INTO issues(id, project_id, number, title, description, status_id, text_agent, created_at, updated_at)
+			VALUES (?,0,0,?,?,0,'drill',0,0)`, id, title, desc); err != nil {
+			return err
+		}
+		if ts != nil {
+			if err := stampTemplate(ctx, t, id, title, desc, ts, s.nowMS()); err != nil {
+				return err
+			}
+		}
+		var err error
+		if in, err = s.screenText(ctx, t, id); err != nil {
+			return err
+		}
+		return errDrillScratch
+	})
+	if !errors.Is(err, errDrillScratch) {
+		return nil, fmt.Errorf("drill case %s: %w", dc.name, err)
 	}
-	return &screenInput{title: title, desc: desc, textAgent: "drill", templateScreen: ts}, nil
+	return in, nil
 }
 
 // runDrill screens each text, stores what the models said, and tells the
@@ -341,7 +372,7 @@ func (s *Service) runDrill(ctx context.Context, by int64) error {
 			ans, model, err = s.drillDrift(ctx, n, dc)
 		} else {
 			var in *screenInput
-			if in, err = drillScreenInput(dc); err == nil {
+			if in, err = s.drillScreenInput(ctx, dc); err == nil {
 				ans, model, err = s.screenByModel(ctx, fmt.Sprintf("TASK-%d", 101+n), in)
 			}
 		}
