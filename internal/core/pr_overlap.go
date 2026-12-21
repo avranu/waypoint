@@ -104,6 +104,60 @@ func maxAttemptsForStage(stage string) int {
 	return prReconcileMaxAttempts
 }
 
+// prOverlapSweepBatch is how many rows one page of a periodic overlap sweep reads.
+const prOverlapSweepBatch = 100
+
+// overlapHoldsPushedStack reports whether r records a Stage-2 stack push whose
+// forge retarget has not landed: the child already carries the parent's merged
+// commits while it still targets the shared base. Such a row is always in
+// StageRetarget, either still retrying (applying) or handed to a person
+// (needs_person), and it must keep holding the child from auto-merging until the
+// child is stacked, either pull request ends, or a person dismisses it. No
+// automatic path may reset, resolve, or fail it: new commits, changed overlap
+// signals, and a parent that moved to another base all leave the child just as
+// unsafe to merge.
+func overlapHoldsPushedStack(r *prOverlapRow) bool {
+	return r != nil && r.Stage == proverlap.StageRetarget &&
+		(r.Status == proverlap.StatusApplying || r.Status == proverlap.StatusNeedsPerson)
+}
+
+// overlapStackPair returns the parent and child pull requests an overlap row
+// names, or nils when the row does not name exactly this pair.
+func overlapStackPair(r *prOverlapRow, prA, prB *PullRequest) (parent, child *PullRequest) {
+	switch {
+	case r.ParentPRID == prA.ID && r.ChildPRID == prB.ID:
+		return prA, prB
+	case r.ParentPRID == prB.ID && r.ChildPRID == prA.ID:
+		return prB, prA
+	}
+	return nil, nil
+}
+
+func overlapRelationKey(r proverlap.RelationSignal) string {
+	return fmt.Sprintf("%s|%s|%d|%d|%s|%s", r.Kind, r.Subkind, r.SourcePRID, r.TargetPRID, r.SourceIssue, r.TargetIssue)
+}
+
+// hasNewOverlapRelation reports whether now holds a relation (kind, direction,
+// and the issues and pull requests it joins) that was not recorded in before. A
+// replaced or reversed relation is new even when the count is unchanged.
+func hasNewOverlapRelation(now, before []proverlap.RelationSignal) bool {
+	seen := make(map[string]bool, len(before))
+	for _, r := range before {
+		seen[overlapRelationKey(r)] = true
+	}
+	for _, r := range now {
+		if !seen[overlapRelationKey(r)] {
+			return true
+		}
+	}
+	return false
+}
+
+// sameOverlapRelations reports whether a and b hold the same set of relations.
+func sameOverlapRelations(a, b []proverlap.RelationSignal) bool {
+	return !hasNewOverlapRelation(a, b) && !hasNewOverlapRelation(b, a)
+}
+
 // ListPROverlaps returns recorded overlap/reconciliation records involving prID.
 func (s *Service) ListPROverlaps(ctx context.Context, actor *Actor, prID int64) ([]*PROverlap, error) {
 	pr, err := s.prByID(ctx, s.db.R, prID)
@@ -369,6 +423,9 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 //     in a pending consolidate nor a childPR with merged commits can auto-merge).
 //     For ActionStack, StatusApplying holds both while unstacked (retarget pending
 //     or slipped back) and while already stacked on each other (Stage 2 running).
+//   - A pushed stack whose retarget is pending or was handed to a person
+//     (overlapHoldsPushedStack) holds the child while it still targets the
+//     recorded shared base, wherever the parent's base has moved since.
 //   - A needs_person hold is named ahead of an active reconciliation.
 func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string, error) {
 	if !prEligibleForOverlap(pr) {
@@ -401,6 +458,12 @@ func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string
 		          AND other.base_ref != ?
 		          AND ? != other.head_ref
 		      )
+		      OR (
+		          o.stage = ? AND o.status IN (?, ?)
+		          AND o.child_pr_id = ?
+		          AND o.base_ref = ?
+		          AND ? != other.head_ref
+		      )
 		  )
 		ORDER BY o.status = ? DESC, o.updated_at DESC, o.id DESC LIMIT 1`,
 		pr.ID, pr.ID, pr.ID,
@@ -410,6 +473,8 @@ func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string
 		proverlap.StatusQueued, proverlap.StatusRunning,
 		proverlap.StatusNeedsPerson,
 		pr.BaseRef, pr.HeadRef, pr.BaseRef,
+		proverlap.StageRetarget, proverlap.StatusApplying, proverlap.StatusNeedsPerson,
+		pr.ID, pr.BaseRef, pr.BaseRef,
 		proverlap.StatusNeedsPerson).Scan(&status, &otherNum)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -477,28 +542,64 @@ func (s *Service) resolveStaleOverlapsForPR(ctx context.Context, pr *PullRequest
 	}
 }
 
+// resolveStaleOverlapsSweep cleans up every non-final overlap row whose pull
+// requests are no longer a live, unstacked pair on one base. The staleness test
+// runs in SQL and the scan pages by id, so rows that need nothing (long-lived
+// needs_person escalations, rows waiting out a retry window, a Stage-2 stack
+// apply on an already stacked child) can never fill the window and keep a stale
+// row from being reached, however many of them there are.
 func (s *Service) resolveStaleOverlapsSweep(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps
-		WHERE status IN (?, ?, ?, ?, ?)
-		ORDER BY updated_at
-		LIMIT 100`,
-		proverlap.StatusDetected, proverlap.StatusQueued, proverlap.StatusRunning,
-		proverlap.StatusApplying, proverlap.StatusNeedsPerson)
-	if err != nil {
-		return
-	}
-	var list []*prOverlapRow
-	for rows.Next() {
-		if r, serr := scanPROverlap(rows); serr == nil {
-			list = append(list, r)
-		}
-	}
-	_ = rows.Close()
-	for _, r := range list {
-		if ctx.Err() != nil {
+	var afterID int64
+	for ctx.Err() == nil {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps
+			WHERE status IN (?, ?, ?, ?, ?)
+			  AND id > ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM pull_requests a, pull_requests b
+			      WHERE a.id = pr_overlaps.low_pr_id AND b.id = pr_overlaps.high_pr_id
+			        AND a.state IN ('open', 'draft') AND b.state IN ('open', 'draft')
+			        AND a.outside = 0 AND b.outside = 0
+			        AND a.superseded_at IS NULL AND b.superseded_at IS NULL
+			        AND a.base_ref != '' AND a.head_ref != ''
+			        AND b.base_ref != '' AND b.head_ref != ''
+			        AND (a.head_repo = '' OR a.head_repo = a.repo COLLATE NOCASE)
+			        AND (b.head_repo = '' OR b.head_repo = b.repo COLLATE NOCASE)
+			        AND a.base_ref = b.base_ref
+			        AND a.base_ref != b.head_ref AND b.base_ref != a.head_ref
+			  )
+			ORDER BY id
+			LIMIT ?`,
+			proverlap.StatusDetected, proverlap.StatusQueued, proverlap.StatusRunning,
+			proverlap.StatusApplying, proverlap.StatusNeedsPerson,
+			afterID, prOverlapSweepBatch)
+		if err != nil {
 			return
 		}
-		s.reconcileStaleOverlapRow(ctx, r)
+		var list []*prOverlapRow
+		n := 0
+		for rows.Next() {
+			n++
+			r, serr := scanPROverlap(rows)
+			if serr != nil {
+				// An unreadable row can't be paged past by its id: stop here
+				// and let the next sweep try again.
+				_ = rows.Close()
+				s.log.WarnContext(ctx, "read PR overlap in stale sweep", "err", serr)
+				return
+			}
+			afterID = r.ID
+			list = append(list, r)
+		}
+		_ = rows.Close()
+		for _, r := range list {
+			if ctx.Err() != nil {
+				return
+			}
+			s.reconcileStaleOverlapRow(ctx, r)
+		}
+		if n < prOverlapSweepBatch {
+			return
+		}
 	}
 }
 
@@ -535,6 +636,15 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 		return
 	}
 	if prA.BaseRef != prB.BaseRef {
+		// A pushed stack keeps its hold while the child still targets the shared
+		// base the overlap was recorded on: the parent moving to another base
+		// (stacked onto a third pull request, say) leaves the child carrying the
+		// parent's merged commits, and the pending retarget is still the fix.
+		if overlapHoldsPushedStack(fresh) {
+			if _, child := overlapStackPair(fresh, prA, prB); child != nil && child.BaseRef == fresh.BaseRef {
+				return
+			}
+		}
 		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
 		return
 	}
@@ -559,9 +669,10 @@ func (s *Service) resolveOverlapPairIfNoLongerOverlapping(ctx context.Context, l
 	if err != nil {
 		return
 	}
-	// Do not drop a post-push StageRetarget row: Stage 2 already pushed merged
-	// commits to childPR and only the forge EditPRBase retarget remains.
-	if fresh.Status == proverlap.StatusApplying && fresh.Stage == proverlap.StageRetarget {
+	// Do not drop a post-push StageRetarget row, retrying or escalated: Stage 2
+	// already pushed merged commits to childPR and only the forge EditPRBase
+	// retarget remains.
+	if overlapHoldsPushedStack(fresh) {
 		return
 	}
 	s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, lowID, highID, reason)
@@ -688,39 +799,51 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 	// overlap lock with a CAS: exhausted apply-stage rows are failed (so they cannot
 	// hold auto-merge indefinitely), while retarget rows escalate to needs_person
 	// because Stage 2 already pushed merged commits to the child.
+	// Paged by id for the same reason as the stale sweep: a row dispatch leaves
+	// untouched (its project is paused, say) must not keep later rows waiting.
 	now := s.nowMS()
-
-	pRows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pr_overlaps
-		WHERE runner_job_id IS NULL
-		  AND (
-		      (status = ? AND stage = ? AND attempts < ?)
-		      OR (status = ? AND stage = ?)
-		      OR (status = ? AND stage = ?)
-		  )
-		  AND (next_retry_at IS NULL OR next_retry_at <= ?)
-		ORDER BY updated_at
-		LIMIT 50`,
-		proverlap.StatusDetected, proverlap.StageAssess, prReconcileMaxAttempts,
-		proverlap.StatusApplying, proverlap.StageApply,
-		proverlap.StatusApplying, proverlap.StageRetarget,
-		now)
-	if err != nil {
-		return
-	}
-	var pendingIDs []int64
-	for pRows.Next() {
-		var id int64
-		if pRows.Scan(&id) == nil {
-			pendingIDs = append(pendingIDs, id)
-		}
-	}
-	_ = pRows.Close()
-	for _, id := range pendingIDs {
-		if ctx.Err() != nil {
+	var afterID int64
+	for ctx.Err() == nil {
+		pRows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pr_overlaps
+			WHERE runner_job_id IS NULL
+			  AND id > ?
+			  AND (
+			      (status = ? AND stage = ? AND attempts < ?)
+			      OR (status = ? AND stage = ?)
+			      OR (status = ? AND stage = ?)
+			  )
+			  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+			ORDER BY id
+			LIMIT ?`,
+			afterID,
+			proverlap.StatusDetected, proverlap.StageAssess, prReconcileMaxAttempts,
+			proverlap.StatusApplying, proverlap.StageApply,
+			proverlap.StatusApplying, proverlap.StageRetarget,
+			now, prOverlapSweepBatch)
+		if err != nil {
 			return
 		}
-		if err := s.dispatchPROverlapReconcile(ctx, id); err != nil && readFault(err) {
-			s.log.WarnContext(ctx, "retry PR overlap reconciliation", "overlap", id, "err", err)
+		var pendingIDs []int64
+		for pRows.Next() {
+			var id int64
+			if pRows.Scan(&id) != nil {
+				_ = pRows.Close()
+				return
+			}
+			pendingIDs = append(pendingIDs, id)
+			afterID = id
+		}
+		_ = pRows.Close()
+		for _, id := range pendingIDs {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := s.dispatchPROverlapReconcile(ctx, id); err != nil && readFault(err) {
+				s.log.WarnContext(ctx, "retry PR overlap reconciliation", "overlap", id, "err", err)
+			}
+		}
+		if len(pendingIDs) < prOverlapSweepBatch {
+			return
 		}
 	}
 }

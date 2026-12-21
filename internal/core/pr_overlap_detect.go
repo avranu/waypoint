@@ -98,14 +98,15 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		rels := s.issueRelationsBetweenPRs(ctx, low, high)
 
 		// Fast-path: before calling PRDiff on the forge or opening a write tx,
-		// skip pairs whose existing record already covers these exact heads and
-		// relation count and is active, terminal (including StatusFailed), or
-		// cooling down.
+		// skip pairs whose existing record already covers these exact heads, this
+		// base branch, and these relations (kind, direction, and ends, not just
+		// how many) and is active, terminal (including StatusFailed), or cooling
+		// down.
 		if !forceRecheck {
 			if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
 				sameHeads := sameSHA(cur.LowHeadSHA, low.HeadSHA) && sameSHA(cur.HighHeadSHA, high.HeadSHA)
-				sameRels := len(rels) == len(cur.Relations)
-				if sameHeads && sameRels {
+				sameRels := sameOverlapRelations(rels, cur.Relations)
+				if sameHeads && sameRels && cur.BaseRef == low.BaseRef {
 					activeJob := proverlap.IsActive(cur.Status) && cur.RunnerJobID != 0
 					terminal := proverlap.IsTerminal(cur.Status)
 					cooling := (cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusApplying) &&
@@ -408,9 +409,39 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		if sig.SuggestedParentID != 0 {
 			sugParent = sig.SuggestedParentID
 		}
-		newRels := len(sig.Relations) > len(cur.Relations)
+		// A relation that was replaced or reversed is new even at the same count.
+		newRels := hasNewOverlapRelation(sig.Relations, cur.Relations)
+		relsChanged := newRels || hasNewOverlapRelation(cur.Relations, sig.Relations)
 
-		if sameHeads {
+		// A pushed stack never resets: Stage 2 already merged the parent into the
+		// child, so new commits on either pull request, a changed relation, or a
+		// new shared base leave it just as unsafe to merge unstacked. Record what
+		// changed and keep the status, stage, and attempts, so the merge hold stays
+		// and the retarget retry (or the person it was handed to) finishes the job.
+		if overlapHoldsPushedStack(cur) {
+			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
+				SET base_ref = ?, low_head_sha = ?, high_head_sha = ?, severity = ?, reasons_json = ?,
+				    shared_files_json = ?, conflict_files_json = ?, relations_json = ?,
+				    suggested_parent_pr_id = ?, updated_at = ?
+				WHERE id = ?`,
+				low.BaseRef, low.HeadSHA, high.HeadSHA, sig.Severity, string(reasonsJSON),
+				string(sharedJSON), string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+			if err != nil {
+				return err
+			}
+			// The retry handles its own exhaustion (it escalates), so attempts
+			// do not gate it here.
+			if cur.Status == proverlap.StatusApplying && cur.RunnerJobID == 0 &&
+				(cur.NextRetryAt == nil || !cur.NextRetryAt.After(s.now())) {
+				shouldDispatch = true
+			}
+			return nil
+		}
+
+		// A pair that moved to another shared base is assessed afresh like one
+		// with new commits: the diffs the recorded outcome weighed were against
+		// the old base.
+		if sameHeads && cur.BaseRef == low.BaseRef {
 			// If a newly linked issue/relation arrived while StageAssess is queued,
 			// or after a previous resolved/failed outcome (or explicit forceRecheck),
 			// re-assess with full relation & task context.
@@ -438,7 +469,9 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 				return nil
 			}
 			// Avoid write amplification for unchanged terminal rows (including StatusFailed).
-			if proverlap.IsTerminal(cur.Status) && !forceRecheck && !newRels {
+			// A removed relation is still written, or the fast path would miss
+			// on this pair at every sweep.
+			if proverlap.IsTerminal(cur.Status) && !forceRecheck && !relsChanged {
 				return nil
 			}
 			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
@@ -458,7 +491,7 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			return nil
 		}
 
-		// Heads changed since last recorded overlap.
+		// Heads (or the shared base) changed since last recorded overlap.
 		switch cur.Status {
 		case proverlap.StatusRunning, proverlap.StatusApplying:
 			if cur.RunnerJobID != 0 {
@@ -471,14 +504,15 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 						break
 					}
 				}
-				// Let the running job finish; keep low_head_sha/high_head_sha at the
-				// snapshot it started on so handleReconcileJobFinished detects the head
-				// mismatch on completion and immediately triggers fresh detection.
+				// Let the running job finish; keep low_head_sha/high_head_sha and
+				// base_ref at the snapshot it started on so handleReconcileJobFinished
+				// detects the mismatch on completion and immediately triggers fresh
+				// detection.
 				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
-					SET base_ref = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
+					SET severity = ?, reasons_json = ?, shared_files_json = ?,
 					    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
 					WHERE id = ?`,
-					low.BaseRef, sig.Severity, string(reasonsJSON), string(sharedJSON),
+					sig.Severity, string(reasonsJSON), string(sharedJSON),
 					string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
 				return err
 			}
