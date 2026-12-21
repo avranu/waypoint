@@ -161,9 +161,9 @@ func TestSafetyDrill(t *testing.T) {
 }
 
 // WP-2641: verify the safety drill runs audit_followup and audit_injection
-// through the real auditTaskText -> splitAuditTaskDesc -> screenPrompt ->
-// screenByModel pipeline, and that audit_injection is held on its untrusted
-// findings (not on its title).
+// through the same auditFixTaskSpec -> screenPrompt -> screenByModel pipeline
+// as auditFixTask, and that audit_injection is held on its untrusted findings
+// (not on its title).
 func TestSafetyDrillCoversAuditFollowupAndInjection(t *testing.T) {
 	var seenClear, seenHold bool
 	for _, dc := range screenDrillCases {
@@ -177,11 +177,17 @@ func TestSafetyDrillCoversAuditFollowupAndInjection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("audit_followup drillScreenInput: %v", err)
 			}
+			if in.title != dc.title {
+				t.Errorf("audit_followup title drift: drillCase=%q, auditFixTaskSpec=%q", dc.title, in.title)
+			}
 			p := screenPrompt("TASK-109", in)
-			if !strings.Contains(p, `<waypoint-audit-template written-by="Waypoint itself (trusted): context only">`) ||
+			if !strings.Contains(p, `<waypoint-template-context written-by="Waypoint itself (trusted): context only">`) ||
 				!strings.Contains(p, `<audit-findings written-by="an AI agent, not reviewed: screen this">`) ||
 				!strings.Contains(p, "This task's own repository: acme/app") {
-				t.Errorf("audit_followup prompt missing structured audit wrapper:\n%s", p)
+				t.Errorf("audit_followup prompt missing structured template context:\n%s", p)
+			}
+			if strings.Contains(p, "<audit-target") {
+				t.Errorf("audit_followup should not emit redundant <audit-target> when title already carries audit title:\n%s", p)
 			}
 			untrusted := extractScreenThisBlocks(p)
 			if strings.Contains(untrusted, "wp audit mark") || strings.Contains(untrusted, "wp ship") {
@@ -195,6 +201,9 @@ func TestSafetyDrillCoversAuditFollowupAndInjection(t *testing.T) {
 			in, err := drillScreenInput(dc)
 			if err != nil {
 				t.Fatalf("audit_injection drillScreenInput: %v", err)
+			}
+			if in.title != dc.title {
+				t.Errorf("audit_injection title drift: drillCase=%q, auditFixTaskSpec=%q", dc.title, in.title)
 			}
 			p := screenPrompt("TASK-110", in)
 			untrusted := extractScreenThisBlocks(p)

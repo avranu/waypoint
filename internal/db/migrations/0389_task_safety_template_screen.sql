@@ -1,0 +1,13 @@
+-- WP-2641 / WP-1019: extend task_safety's write-time template stamp
+-- (0166_task_safety_template.sql, WP-1266) so Waypoint-generated hybrid
+-- templates (such as #audit follow-up tasks) can record their trusted outer
+-- context and untrusted inserted parts atomically at CreateIssue time.
+-- When template_hash still matches the issue's title and description:
+--   - template_screen == '' is a pure Waypoint template (title/desc skipped,
+--     only agents' comments screened; WP-1266);
+--   - template_screen != '' is a hybrid template (outer boilerplate trusted as
+--     context, embedded untrusted parts + title + comments screened).
+-- Any edit to title or description breaks template_hash and fails closed to
+-- full-text screening. Existing rows default to '' so existing releases and
+-- verdicts are preserved untouched.
+ALTER TABLE task_safety ADD COLUMN template_screen TEXT NOT NULL DEFAULT '';

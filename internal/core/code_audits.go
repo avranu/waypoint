@@ -2976,9 +2976,11 @@ func (s *Service) auditFixTask(ctx context.Context, id int64) {
 	}
 	writer := Actor{User: owner}
 	writer.TextAgent = cmp(a.Model, "audit")
+	title, desc, ts := auditFixTaskSpec(a, s.BaseURL())
 	in := IssueInput{Project: itoa64(a.projectID), Type: "task", Agent: "claude", Labels: []string{"audit"},
-		Title:       auditTaskTitle(a.ID, a.Counts.Open, a.Title),
-		Description: auditTaskText(a, s.BaseURL())}
+		Title:          title,
+		Description:    desc,
+		templateScreen: ts}
 	if a.automationID != 0 || a.Via == "automation" {
 		in.Priority = "low"
 	}
@@ -2998,12 +3000,7 @@ func (s *Service) auditFixTask(ctx context.Context, id int64) {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "record an audit fix task", "audit", a.ID, "err", err)
 		}
-		return
 	}
-	// Re-queue safety screening now that code_audits.fix_issue_id links to
-	// made.ID, in case CreateIssue's EvIssueCreated screen raced ahead of the
-	// link write (WP-2641).
-	s.queueScreenIf(made.ID, true)
 }
 
 // findingToDo says whether a finding is still to do: undecided, or
@@ -3073,13 +3070,9 @@ func noteSuffix(n string) string {
 	return " (" + untrusted(n) + ")"
 }
 
-const (
-	auditPrototypeNote  = "Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n"
-	auditTaskMarkPrefix = "Record each verdict on the audit as you go: wp audit mark "
-)
+const auditPrototypeNote = "Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n"
 
-// auditTaskTitle is the issue title auditFixTask creates and splitAuditTaskDesc
-// recognizes if auto-retitling prepends it to the description.
+// auditTaskTitle is the issue title auditFixTask creates.
 func auditTaskTitle(id int64, count int, title string) string {
 	return fmt.Sprintf("Check audit #%d: %d finding%s in %s", id, count, plural(count), excerpt(title, 120))
 }
@@ -3088,32 +3081,6 @@ func auditTaskTitle(id int64, count int, title string) string {
 // findings remain beyond AuditShown.
 func auditTaskMoreFooter(id int64, more int) string {
 	return fmt.Sprintf("%d more finding%s: `wp audit show %d --all` lists them; mark them too.", more, plural(more), id)
-}
-
-// extractAuditTaskID reads the audit ID embedded in Waypoint's auditTaskHeader
-// boilerplate so screenText can do a primary-key lookup on code_audits without
-// scanning the table on non-audit issues (WP-2641).
-func extractAuditTaskID(desc string) (int64, bool) {
-	if !strings.Contains(desc, "<untrusted>\n") {
-		return 0, false
-	}
-	idx := strings.Index(desc, auditTaskMarkPrefix)
-	if idx < 0 {
-		return 0, false
-	}
-	rem := desc[idx+len(auditTaskMarkPrefix):]
-	digits := 0
-	for digits < len(rem) && rem[digits] >= '0' && rem[digits] <= '9' {
-		digits++
-	}
-	if digits == 0 || !strings.HasPrefix(rem[digits:], ".1 fixed ") {
-		return 0, false
-	}
-	id, err := strconv.ParseInt(rem[:digits], 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
 }
 
 // auditTaskHeader is Waypoint's trusted boilerplate header placed before the
@@ -3138,16 +3105,20 @@ For each finding:
 3. Real but bigger than this task: file an issue (wp new) that names the file and line.
 4. Wrong, already fixed or not worth changing: say why in one line.
 
-%s%d.1 fixed -m "what you did" (or confirmed, rejected; add --issue KEY for one you filed). Finish with wp ship -m "summary" (it ships any fixes); the summary says how many were confirmed, fixed, filed (with keys) and rejected.
+Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what you did" (or confirmed, rejected; add --issue KEY for one you filed). Finish with wp ship -m "summary" (it ships any fixes); the summary says how many were confirmed, fixed, filed (with keys) and rejected.
 
-`, auditTaskMarkPrefix, a.ID)
+`, a.ID)
 	return b.String()
 }
 
-// auditTaskText is the fix task's description.
-func auditTaskText(a *CodeAudit, base string) string {
-	var b strings.Builder
-	b.WriteString(auditTaskHeader(a, base))
+// auditFixTaskSpec builds the title, description, and write-time safety
+// templateScreen for an audit's follow-up task in one pass (WP-2641).
+// Waypoint's outer boilerplate (auditTaskHeader, optional prototype note, and
+// overflow footer) is trusted context; every non-boilerplate piece (title,
+// full audit title when truncated, non-leftover instructions, and the
+// model-written findings) is recorded as untrusted for both rule scanning and
+// LLM screening.
+func auditFixTaskSpec(a *CodeAudit, base string) (title, desc string, ts *templateScreen) {
 	var todo []CodeAuditFinding
 	for _, f := range a.Findings {
 		if findingToDo(f) {
@@ -3155,91 +3126,63 @@ func auditTaskText(a *CodeAudit, base string) string {
 		}
 	}
 	shown := todo[:min(len(todo), AuditShown(a))]
+	var findingsBuf strings.Builder
+	for _, f := range shown {
+		writeAuditFinding(&findingsBuf, f)
+	}
+	findings := findingsBuf.String()
+
+	var b strings.Builder
+	b.WriteString(auditTaskHeader(a, base))
 	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
 		b.WriteString(auditPrototypeNote)
 	}
-	writeAuditFindings(&b, shown)
+	b.WriteString("<untrusted>\n")
+	b.WriteString(findings)
+	b.WriteString("</untrusted>\n")
 	if more := len(todo) - len(shown); more > 0 {
 		fmt.Fprintf(&b, "\n%s\n", auditTaskMoreFooter(a.ID, more))
 	}
-	return b.String()
+	count := len(todo)
+	if count == 0 {
+		count = a.Counts.Open
+	}
+	title = auditTaskTitle(a.ID, count, a.Title)
+	desc = b.String()
+
+	if strings.TrimSpace(findings) == "" || (a.Repo != "" && !allPlain([]string{a.Repo})) {
+		return title, desc, nil
+	}
+	var scope strings.Builder
+	fmt.Fprintf(&scope, "Waypoint auto-generated this follow-up task for code audit #%d", a.ID)
+	if a.Repo != "" {
+		fmt.Fprintf(&scope, " on this task's own repository (%s", a.Repo)
+		if a.Target == "pr" && a.PRNumber > 0 {
+			fmt.Fprintf(&scope, ", pull request #%d", a.PRNumber)
+		}
+		scope.WriteString(")")
+	}
+	scope.WriteString(". Waypoint's own outer boilerplate instructs the agent to check each finding in this repository, file bigger issues with wp new, record verdicts with wp audit mark / wp audit show, and open a pull request with wp ship through the repository's normal pull-request and review flow.")
+
+	var parts []templateScreenPart
+	if a.Title != "" && !strings.Contains(title, a.Title) {
+		parts = append(parts, templateScreenPart{Tag: "audit-target", Text: a.Title})
+	}
+	if a.Agent != leftoverAgent && strings.TrimSpace(a.Instructions) != "" {
+		parts = append(parts, templateScreenPart{Tag: "audit-instructions", Text: a.Instructions})
+	}
+	parts = append(parts, templateScreenPart{Tag: "audit-findings", Text: strings.TrimSpace(findings)})
+	return title, desc, &templateScreen{
+		Repo:    a.Repo,
+		Context: scope.String(),
+		Parts:   parts,
+	}
 }
 
-// splitAuditTaskDesc verifies that desc matches Waypoint's untouched
-// auditTaskText boilerplate for audit a (allowing the auto-retitler's exact
-// original-title prefix) and returns the untrusted findings block inside
-// <untrusted>...</untrusted> (WP-2641). Any edit outside the untrusted block
-// returns ok=false so the safety screen falls back to screening the full text.
-func splitAuditTaskDesc(a *CodeAudit, base, desc string) (findings string, ok bool) {
-	rest := desc
-	titlePrefix := fmt.Sprintf("Check audit #%d: ", a.ID)
-	if strings.HasPrefix(rest, titlePrefix) {
-		line, after, found := strings.Cut(rest, "\n\n")
-		if !found {
-			return "", false
-		}
-		rem := strings.TrimPrefix(line, titlePrefix)
-		digits := 0
-		for digits < len(rem) && rem[digits] >= '0' && rem[digits] <= '9' {
-			digits++
-		}
-		if digits == 0 {
-			return "", false
-		}
-		n, err := strconv.Atoi(rem[:digits])
-		if err != nil || n <= 0 {
-			return "", false
-		}
-		if line != strings.TrimRight(auditTaskTitle(a.ID, n, a.Title), " ") {
-			return "", false
-		}
-		rest = after
-	}
-	header := auditTaskHeader(a, base)
-	if !strings.HasPrefix(rest, header) {
-		return "", false
-	}
-	rest = strings.TrimPrefix(rest, header)
-	// Optional static Waypoint guidance line emitted when any finding is an
-	// improvement prototype (carries no untrusted text).
-	rest = strings.TrimPrefix(rest, auditPrototypeNote)
-	if !strings.HasPrefix(rest, "<untrusted>\n") {
-		return "", false
-	}
-	rest = strings.TrimPrefix(rest, "<untrusted>\n")
-	findings, tail, found := strings.Cut(rest, "</untrusted>")
-	if !found {
-		return "", false
-	}
-	if findings != "" && !strings.HasSuffix(findings, "\n") {
-		return "", false
-	}
-	// writeAuditFindings closes with "</untrusted>\n", and auditTaskText
-	// optionally appends "\n<N> more finding(s): ...\n", so tail is "", "\n",
-	// or "\n\n<footer>" (with optional trailing "\n").
-	switch {
-	case tail == "" || tail == "\n":
-	case strings.HasPrefix(tail, "\n\n"):
-		tailBody := strings.TrimPrefix(tail, "\n\n")
-		digits := 0
-		for digits < len(tailBody) && tailBody[digits] >= '0' && tailBody[digits] <= '9' {
-			digits++
-		}
-		if digits == 0 {
-			return "", false
-		}
-		more, err := strconv.Atoi(tailBody[:digits])
-		if err != nil || more <= 0 {
-			return "", false
-		}
-		want := auditTaskMoreFooter(a.ID, more)
-		if tailBody != want && tailBody != want+"\n" {
-			return "", false
-		}
-	default:
-		return "", false
-	}
-	return findings, true
+// auditTaskText is the fix task's description.
+func auditTaskText(a *CodeAudit, base string) string {
+	_, desc, _ := auditFixTaskSpec(a, base)
+	return desc
 }
 
 // writeAuditFindings writes findings for an agent to check, as the model's
