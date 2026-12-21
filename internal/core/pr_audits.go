@@ -1636,7 +1636,7 @@ func (s *Service) failedHeadAudits(ctx context.Context, pr *PullRequest) ([]int6
 // refused the task, or was passed over, says nothing either way. Nor does
 // Fable being out (refusedEscalation): the model the chain names ran next.
 // Historical pre-WP-2457 outage attempts are backfilled once at upgrade time
-// (migration 0389, WP-2643) so runtime code reads only AuditAttempt.Outage.
+// (migration 0397, WP-2643) so runtime code reads only AuditAttempt.Outage.
 func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	if status == AuditLimited {
 		return true

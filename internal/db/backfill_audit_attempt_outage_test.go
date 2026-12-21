@@ -16,7 +16,7 @@ type backfillAttempt struct {
 	Outage  bool   `json:"outage,omitempty"`
 }
 
-// 0389 backfills AuditAttempt.Outage on pre-WP-2457 failed PR audits once at
+// 0397 backfills AuditAttempt.Outage on pre-WP-2457 failed PR audits once at
 // upgrade time so verifyAuditOutage reads only the structured Outage flag
 // without runtime string heuristics or a hard-coded deploy timestamp (WP-2643).
 func TestBackfillAuditAttemptOutage(t *testing.T) {
@@ -32,7 +32,7 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'WP', 'Waypoint', 0, 0)`,
 		`INSERT INTO forges(id, kind, name, base_url, created_at) VALUES (1, 'forgejo', 'f', 'https://f', 0)`,
 		`INSERT INTO pull_requests(id, forge_id, repo, number, title, head_sha, base_ref, head_ref, state, created_at, updated_at)
-			VALUES (10, 1, 'Jess/ImageInn', 34, 'PR', 'abc', 'main', 'feat', 'open', 0, 0)`,
+			VALUES (10, 1, 'robin/photos', 34, 'PR', 'abc', 'main', 'feat', 'open', 0, 0)`,
 		// Live runner_jobs rows: job 101 is a gateway server outage; job 102 is a non-server gateway model error.
 		`INSERT INTO runner_jobs(id, owner_id, kind, state, input, result, timeout, created_at) VALUES
 			(101, 1, 'audit', 'failed', '{}', '{"gateway_error":"server"}', 60, 0),
@@ -54,13 +54,13 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 	insertAudit := func(id int64, prID any, purpose, status string, finishedAt int64, attempts []backfillAttempt) {
 		t.Helper()
 		if _, err := d.W.ExecContext(ctx, `INSERT INTO code_audits(id, project_id, forge_id, repo, target, pr_id, pr_number, purpose, status, owner_id, attempts, created_at, finished_at)
-			VALUES (?, 1, 1, 'Jess/ImageInn', 'pr', ?, 34, ?, ?, 1, ?, ?, ?)`,
+			VALUES (?, 1, 1, 'robin/photos', 'pr', ?, 34, ?, ?, 1, ?, ?, ?)`,
 			id, prID, purpose, status, mustJSON(attempts), finishedAt-1000, finishedAt); err != nil {
 			t.Fatalf("insert audit %d: %v", id, err)
 		}
 	}
 
-	// 1: Exact ImageInn#34 #4340 shape with a post-2026-12-17 timestamp (proves no deploy-date cutoff).
+	// 1: Exact reported verifying-audit shape with a post-2026-12-17 timestamp (proves no deploy-date cutoff).
 	insertAudit(1, 10, "", "failed", 1797600000000, []backfillAttempt{
 		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "skipped", Error: "cursor/grok-4.7-high hit a usage limit recently; skipping to the next model"},
 		{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "The audit through the gateway failed (server): provider inferx is cooling down until 2026-12-14T03:30:11Z"},
@@ -102,7 +102,7 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
-		t.Fatalf("run migration 0389: %v", err)
+		t.Fatalf("run migration 0397: %v", err)
 	}
 
 	readAttempts := func(id int64) []backfillAttempt {
