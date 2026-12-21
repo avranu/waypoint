@@ -3179,9 +3179,11 @@ func (s *Service) auditFixTask(ctx context.Context, id int64) {
 	}
 	writer := Actor{User: owner}
 	writer.TextAgent = cmp(a.Model, "audit")
+	title, desc, ts := auditFixTaskSpec(a, s.BaseURL())
 	in := IssueInput{Project: itoa64(a.projectID), Type: "task", Agent: "claude", Labels: []string{"audit"},
-		Title:       fmt.Sprintf("Check audit #%d: %d finding%s in %s", a.ID, a.Counts.Open, plural(a.Counts.Open), excerpt(a.Title, 120)),
-		Description: auditTaskText(a, s.BaseURL())}
+		Title:          title,
+		Description:    desc,
+		templateScreen: ts}
 	if a.automationID != 0 || a.Via == "automation" {
 		in.Priority = "low"
 	}
@@ -3271,8 +3273,22 @@ func noteSuffix(n string) string {
 	return " (" + untrusted(n) + ")"
 }
 
-// auditTaskText is the fix task's description.
-func auditTaskText(a *CodeAudit, base string) string {
+const auditPrototypeNote = "Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n"
+
+// auditTaskTitle is the issue title auditFixTask creates.
+func auditTaskTitle(id int64, count int, title string) string {
+	return fmt.Sprintf("Check audit #%d: %d finding%s in %s", id, count, plural(count), excerpt(title, 120))
+}
+
+// auditTaskMoreFooter is the footer line auditTaskText appends when more
+// findings remain beyond AuditShown.
+func auditTaskMoreFooter(id int64, more int) string {
+	return fmt.Sprintf("%d more finding%s: `wp audit show %d --all` lists them; mark them too.", more, plural(more), id)
+}
+
+// auditTaskHeader is Waypoint's trusted boilerplate header placed before the
+// untrusted findings block in an audit fix task (WP-2641).
+func auditTaskHeader(a *CodeAudit, base string) string {
 	var b strings.Builder
 	if a.Agent == leftoverAgent {
 		fmt.Fprintf(&b, "Waypoint's own review (%s) raised these findings on %s, and nobody judged them before it merged (audit #%d: %s/audits/%d).\n\n", a.Model, a.Title, a.ID, base, a.ID)
@@ -3295,6 +3311,17 @@ For each finding:
 Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what you did" (or confirmed, rejected; add --issue KEY for one you filed). Finish with wp ship -m "summary" (it ships any fixes); the summary says how many were confirmed, fixed, filed (with keys) and rejected.
 
 `, a.ID)
+	return b.String()
+}
+
+// auditFixTaskSpec builds the title, description, and write-time safety
+// templateScreen for an audit's follow-up task in one pass (WP-2641).
+// Waypoint's outer boilerplate (auditTaskHeader, optional prototype note, and
+// overflow footer) is trusted context; every non-boilerplate piece (title,
+// model name, full audit title when truncated, non-leftover instructions, and
+// the model-written findings) is recorded as untrusted for both rule scanning
+// and LLM screening.
+func auditFixTaskSpec(a *CodeAudit, base string) (title, desc string, ts *templateScreen) {
 	var todo []CodeAuditFinding
 	for _, f := range a.Findings {
 		if findingToDo(f) {
@@ -3302,14 +3329,82 @@ Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what yo
 		}
 	}
 	shown := todo[:min(len(todo), AuditShown(a))]
-	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
-		b.WriteString("Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n")
+	var findingsBuf strings.Builder
+	for _, f := range shown {
+		writeAuditFinding(&findingsBuf, f)
 	}
-	writeAuditFindings(&b, shown)
+	findings := findingsBuf.String()
+
+	var b strings.Builder
+	b.WriteString(auditTaskHeader(a, base))
+	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
+		b.WriteString(auditPrototypeNote)
+	}
+	b.WriteString("<untrusted>\n")
+	b.WriteString(findings)
+	b.WriteString("</untrusted>\n")
 	if more := len(todo) - len(shown); more > 0 {
-		fmt.Fprintf(&b, "\n%d more finding%s: `wp audit show %d --all` lists them; mark them too.\n", more, plural(more), a.ID)
+		fmt.Fprintf(&b, "\n%s\n", auditTaskMoreFooter(a.ID, more))
+	}
+	count := len(todo)
+	if count == 0 {
+		count = a.Counts.Open
+	}
+	title = auditTaskTitle(a.ID, count, a.Title)
+	desc = b.String()
+
+	if strings.TrimSpace(findings) == "" || (a.Repo != "" && !allPlain([]string{a.Repo})) {
+		return title, desc, nil
+	}
+	var parts []templateScreenPart
+	// The model's name is what a runner or a review bot reported.
+	if strings.TrimSpace(a.Model) != "" {
+		parts = append(parts, templateScreenPart{Tag: "audit-model", Text: a.Model})
+	}
+	if a.Title != "" && !strings.Contains(title, a.Title) {
+		parts = append(parts, templateScreenPart{Tag: "audit-target", Text: a.Title})
+	}
+	if a.Agent != leftoverAgent && strings.TrimSpace(a.Instructions) != "" {
+		parts = append(parts, templateScreenPart{Tag: "audit-instructions", Text: a.Instructions})
+	}
+	parts = append(parts, templateScreenPart{Tag: "audit-findings", Text: strings.TrimSpace(findings)})
+	return title, desc, &templateScreen{
+		Repo:    a.Repo,
+		Context: auditTaskContext(a, base, shown, len(todo)-len(shown)),
+		Parts:   parts,
+	}
+}
+
+// auditTaskContext is the trusted context the screen model reads for an audit
+// fix task: the wrapper of its description, rendered by the same code, so it
+// can't drift from what the task says. The values that aren't Waypoint's own
+// words (the model's name, the audit's title and instructions) are
+// placeholders; the screened parts and the title carry them (WP-2641).
+func auditTaskContext(a *CodeAudit, base string, shown []CodeAuditFinding, more int) string {
+	trusted := *a
+	trusted.Model, trusted.Title, trusted.Instructions = "[model]", "[audit target]", "[audit instructions]"
+
+	var b strings.Builder
+	b.WriteString("Waypoint generated this follow-up task for one of its code audits")
+	if a.Repo != "" {
+		fmt.Fprintf(&b, " on this task's own repository (%s)", a.Repo)
+	}
+	b.WriteString(". This is the task's outer wrapper as written, with [bracketed] placeholders for what is screened separately:\n\n")
+	b.WriteString(auditTaskHeader(&trusted, base))
+	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
+		b.WriteString(auditPrototypeNote)
+	}
+	b.WriteString("[audit findings]\n")
+	if more > 0 {
+		fmt.Fprintf(&b, "\n%s\n", auditTaskMoreFooter(a.ID, more))
 	}
 	return b.String()
+}
+
+// auditTaskText is the fix task's description.
+func auditTaskText(a *CodeAudit, base string) string {
+	_, desc, _ := auditFixTaskSpec(a, base)
+	return desc
 }
 
 // writeAuditFindings writes findings for an agent to check, as the model's

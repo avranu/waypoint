@@ -218,10 +218,10 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 			// Nothing unreviewed remains: drop stale safety rows (keeping any
 			// template stamp reset to clear) so an old held hash can never
 			// later match as released if an agent restores that text.
-			if _, err := t.ExecContext(ctx, `DELETE FROM task_safety WHERE issue_id = ? AND template_hash = ''`, i.ID); err != nil {
+			if _, err := t.ExecContext(ctx, `DELETE FROM task_safety WHERE issue_id = ? AND (template_hash = '' OR template_screen != '')`, i.ID); err != nil {
 				return 0, err
 			}
-			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET text_hash = '', verdict = ?, flags = '[]', rules = '[]', reason = ?, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = ? WHERE issue_id = ? AND template_hash != ''`,
+			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET text_hash = '', verdict = ?, flags = '[]', rules = '[]', reason = ?, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = ? WHERE issue_id = ? AND template_hash != '' AND template_screen = ''`,
 				SafetyClear, templateReason, now, i.ID); err != nil {
 				return 0, err
 			}

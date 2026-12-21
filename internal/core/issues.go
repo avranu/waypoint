@@ -843,11 +843,12 @@ type IssueInput struct {
 	// (WP-67). Very long titles get that without saying so.
 	TitleIsText bool `json:"title_is_text"`
 
-	madeParent   bool
-	outside      bool
-	outsideBy    string
-	outsideForge *int64
-	template     bool
+	madeParent     bool
+	outside        bool
+	outsideBy      string
+	outsideForge   *int64
+	template       bool
+	templateScreen *templateScreen
 }
 
 func parsePriorityAny(v any) (int, error) {
@@ -1167,8 +1168,8 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 			return err
 		}
 		id, _ = res.LastInsertId()
-		if in.template {
-			if err := stampTemplate(ctx, t, id, in.Title, in.Description, now); err != nil {
+		if in.template || in.templateScreen != nil {
+			if err := stampTemplate(ctx, t, id, in.Title, in.Description, in.templateScreen, now); err != nil {
 				return err
 			}
 		}
@@ -1188,7 +1189,7 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 			user: actor.ID(), agent: actor.AgentName()})
 		ev := &Event{Kind: EvIssueCreated, ProjectID: p.ID, IssueID: id, IssueKey: key, New: in.Title,
 			Data: map[string]any{"status_id": st.ID, "category": st.Category, "type": in.Type}}
-		if in.TitleIsText || longForTitle(in.Title) {
+		if !in.template && in.templateScreen == nil && (in.TitleIsText || longForTitle(in.Title)) {
 			kernel.Attach(ev, retitleHint{})
 		}
 		t.emit(ev)
