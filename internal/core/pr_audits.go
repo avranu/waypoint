@@ -447,16 +447,9 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 	if forceVerifying && minCreatedAt > 0 {
 		var priorID, priorCreated int64
 		var priorStatus string
-		var priorStanding bool
-		if qerr := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status, a.created_at,
-				EXISTS (
-					SELECT 1 FROM code_audit_findings f
-					WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
-						AND (f.state IN ('open', 'confirmed')
-							OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
-				)
-			FROM code_audits a WHERE a.request_key = ?`, VerdictRefuted, reqKey).Scan(&priorID, &priorStatus, &priorCreated, &priorStanding); qerr == nil &&
-			priorStatus == AuditDone && (priorCreated < minCreatedAt || priorStanding) {
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status, a.created_at
+			FROM code_audits a WHERE a.request_key = ?`, reqKey).Scan(&priorID, &priorStatus, &priorCreated); qerr == nil &&
+			priorStatus == AuditDone && priorCreated < minCreatedAt {
 			replacePriorID = priorID
 		}
 	}
@@ -1433,9 +1426,7 @@ func (s *Service) ensureVerifyingFollowUpAuditState(ctx context.Context, pr *Pul
 		return verifyAuditState{}
 	}
 	if pr.carriedSHA != "" && sameSHA(pr.carriedSHA, pr.HeadSHA) {
-		if fs, _, herr := s.unverifiedAuditHoldFindings(ctx, pr); herr == nil && len(fs) > 0 {
-			s.invalidateFalseCarry(ctx, pr)
-		}
+		s.invalidateFalseCarry(ctx, pr)
 	}
 	needed, maxDecidedAt, err := s.unverifiedFollowUpInfo(ctx, pr)
 	if err != nil {
@@ -1927,22 +1918,21 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 	}
 	// Only retry when no done, active, or plain-cancelled full PR audit already
 	// covers this head's change (for a verifying retry with maxDecidedAt > 0, an
-	// earlier done audit created at/before maxDecidedAt or carrying standing
-	// critical/high findings of its own cannot verify the fix).
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.status, a.created_at, coalesce(j.started_at, 0), a.model, a.instructions,
-			EXISTS (
-				SELECT 1 FROM code_audit_findings f
-				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
-					AND (f.state IN ('open', 'confirmed')
-						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
-			)
+	// earlier done audit created before minCreatedAt = maxDecidedAt+1 cannot
+	// verify the fix, while a done audit created at/after minCreatedAt already
+	// ran for this head and its own findings must not be overwritten).
+	minCreatedAt := int64(0)
+	if maxDecidedAt > 0 {
+		minCreatedAt = maxDecidedAt + 1
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.status, a.created_at, coalesce(j.started_at, 0), a.model, a.instructions
 		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
 		WHERE a.pr_id = ? AND a.purpose = ''
 		AND a.target = 'pr' AND a.paths = '[]' AND a.exclude = '[]'
 		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
 		AND NOT (a.status = ? AND a.error LIKE ?)
-		ORDER BY a.id DESC`, VerdictRefuted, pr.ID, AuditCancelled, supersededAuditPrefix+"%")
+		ORDER BY a.id DESC`, pr.ID, AuditCancelled, supersededAuditPrefix+"%")
 	if err != nil {
 		return 0, false, false
 	}
@@ -1952,8 +1942,7 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 	for rows.Next() {
 		var ref, st, model, instructions string
 		var createdAt, startedAt int64
-		var hasStanding bool
-		if err := rows.Scan(&ref, &st, &createdAt, &startedAt, &model, &instructions, &hasStanding); err != nil {
+		if err := rows.Scan(&ref, &st, &createdAt, &startedAt, &model, &instructions); err != nil {
 			if readFault(err) {
 				s.log.WarnContext(ctx, "scan pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 			}
@@ -1966,13 +1955,13 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 			continue
 		}
 		if st != AuditFailed && st != AuditLimited {
-			if maxDecidedAt > 0 && st == AuditDone && (createdAt <= maxDecidedAt || hasStanding) {
+			if minCreatedAt > 0 && st == AuditDone && createdAt < minCreatedAt {
 				continue
 			}
 			hasNonFailed = true
 			if st == AuditQueued || st == AuditRunning {
 				anchor := max(createdAt, startedAt)
-				if createdAt > maxDecidedAt && nowMS-anchor < auditWaitMax.Milliseconds() {
+				if (minCreatedAt == 0 || createdAt >= minCreatedAt) && nowMS-anchor < auditWaitMax.Milliseconds() {
 					waiting = true
 				}
 			}
@@ -2220,13 +2209,7 @@ func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreate
 	if err != nil {
 		return false, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), a.model, a.status, coalesce(a.request_key, ''), a.created_at,
-			EXISTS (
-				SELECT 1 FROM code_audit_findings f
-				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
-					AND (f.state IN ('open', 'confirmed')
-						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
-			)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), a.model, a.status, coalesce(a.request_key, ''), a.created_at
 		FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
 		AND a.target IN ('pr', 'branch') AND a.model != ? AND a.instructions IN ('', ?)
 		AND a.paths = '[]' AND a.exclude = '[]'
@@ -2235,7 +2218,7 @@ func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreate
 		AND NOT (a.status = ? AND a.error LIKE ?)
 		AND NOT (a.status IN (?, ?) AND a.request_key NOT LIKE 'pr-audit:%'
 			AND (a.request_key LIKE 'review-round:%'
-				OR EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id)))`, VerdictRefuted, pr.ID, ownReportModel, DefaultAuditInstructions, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
+				OR EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id)))`, pr.ID, ownReportModel, DefaultAuditInstructions, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
 	if err != nil {
 		return false, err
 	}
@@ -2243,12 +2226,11 @@ func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreate
 		id                                              int64
 		target, base, ref, toSHA, model, status, reqKey string
 		createdAt                                       int64
-		hasStanding                                     bool
 	}
 	var cands []cand
 	for rows.Next() {
 		var c cand
-		if err := rows.Scan(&c.id, &c.target, &c.base, &c.ref, &c.toSHA, &c.model, &c.status, &c.reqKey, &c.createdAt, &c.hasStanding); err != nil {
+		if err := rows.Scan(&c.id, &c.target, &c.base, &c.ref, &c.toSHA, &c.model, &c.status, &c.reqKey, &c.createdAt); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
@@ -2268,13 +2250,8 @@ func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreate
 		if !prVerifierModelQualifies(c.model) {
 			continue
 		}
-		if minCreatedAt > 0 {
-			if c.createdAt < minCreatedAt {
-				continue
-			}
-			if c.status == AuditDone && c.hasStanding {
-				continue
-			}
+		if minCreatedAt > 0 && c.createdAt < minCreatedAt {
+			continue
 		}
 		if c.target == "branch" && c.base != "" && pr.BaseRef != "" && c.base != pr.BaseRef {
 			continue
@@ -3267,7 +3244,9 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 }
 
 // unverifiedFixMaxRounds caps how many babysit rounds may handle one finding
-// marked fixed without advancing the PR head (its first + one recovery round).
+// marked fixed without advancing the PR head: 2 allows the original round that
+// marked it fixed without pushing plus one bounded recovery round (matching
+// footprint no-commit recovery) before stopping so the babysitter cannot spin.
 const unverifiedFixMaxRounds = 2
 
 func unverifiedFixRetryable(rounds []BabysitRound, f TodoFinding) bool {

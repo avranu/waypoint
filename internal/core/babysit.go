@@ -1953,9 +1953,7 @@ afterQueuedJob:
 	}
 	s.cancelStaleFootprints(ctx, pr)
 	if pr.carriedSHA != "" && sameSHA(pr.carriedSHA, pr.HeadSHA) {
-		if fs, _, herr := s.unverifiedAuditHoldFindings(ctx, pr); herr == nil && len(fs) > 0 {
-			s.invalidateFalseCarry(ctx, pr)
-		}
+		s.invalidateFalseCarry(ctx, pr)
 	}
 	checks, hold, ok := s.reviewsSettled(ctx, pr)
 	if !ok {

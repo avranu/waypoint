@@ -859,6 +859,7 @@ func (s *Store) RecoverableFailedStages(ctx context.Context) ([]StageRun, error)
 		JOIN statuses st ON st.id = i.status_id
 		WHERE s.state = ? AND s.stage_id != 'ship'
 			AND st.category NOT IN ('done', 'canceled')
+			AND s.reflexion_json LIKE '%arbiter did not complete:%' COLLATE NOCASE
 			AND s.id = (
 				SELECT s2.id FROM structured_stage_runs s2
 				WHERE s2.issue_id = s.issue_id AND s2.state = ?

@@ -124,17 +124,17 @@ func (s *Service) noteAuditHeadDiff(ctx context.Context, pr *PullRequest) {
 	if err != nil {
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	rctx, cancel := context.WithTimeout(ctx, falseCarryCheckTimeout)
 	defer cancel()
 	fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}
-	if cur, err := cl.GetPR(rctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
+	if !s.prDiffAtHead(rctx, cl, f, pr.Repo, pr.Number, pr.BaseRef, pr.HeadSHA, true) {
 		return
 	}
 	diff, err := cl.PRDiff(rctx, f, pr.Repo, fp)
 	if err != nil {
 		return
 	}
-	if cur, err := cl.GetPR(rctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
+	if !s.prDiffAtHead(rctx, cl, f, pr.Repo, pr.Number, pr.BaseRef, pr.HeadSHA, true) {
 		return
 	}
 	since := pr.UpdatedAt
@@ -191,16 +191,58 @@ func (s *Service) isRenumberCommit(ctx context.Context, prID int64, sha string) 
 // BaseRef means the forge didn't say, which is not a retarget.
 func baseRetargeted(was, now string) bool { return was != "" && now != "" && was != now }
 
+// falseCarryCheckTimeout bounds the forge reads used to verify a carry decision
+// or check an existing stored carry (matching carryDecision's 30s budget so
+// a slow forge never stalls webhook handling or babysit sweeps).
+const falseCarryCheckTimeout = 30 * time.Second
+
+// carryParentShape classifies headSHA relative to fromSHA from headSHA's
+// parents and (for single-parent non-direct children) commit ancestry.
+// Returns kind in {"merge", "renumber", "rebase"} when eligible to carry,
+// or ("", why) when the commit shape cannot be a carry.
+func (s *Service) carryParentShape(ctx context.Context, f *Forge, repo string, prID int64, fromSHA, headSHA string, ps []string) (kind, rejectWhy string, indeterminate bool) {
+	switch {
+	case len(ps) == 2 && sameSHA(ps[0], fromSHA):
+		return "merge", "", false
+	case len(ps) == 1 && sameSHA(ps[0], fromSHA):
+		if s.isRenumberCommit(ctx, prID, headSHA) {
+			return "renumber", "", false
+		}
+		return "", "single-parent follow-up commit on carried head", false
+	case len(ps) == 1:
+		// A rebase or amend rewrites the head onto history that does NOT
+		// contain fromSHA. A multi-commit forward push (old -> c1 -> c2,
+		// where fromSHA is an ancestor of headSHA) is new work and must
+		// never carry (WP-2567).
+		ac, ok := s.Forges.(commitAncestry)
+		if !ok {
+			return "", "", true
+		}
+		anc, aerr := ac.Contains(ctx, f, repo, fromSHA, headSHA)
+		if aerr != nil {
+			return "", "", true
+		}
+		if anc {
+			return "", "multi-commit forward push", false
+		}
+		return "rebase", "", false
+	default:
+		return "", "non-carry commit parent shape", false
+	}
+}
+
 // carryDecision says whether the push from old's head to fp's changed no
 // reviewable substance, so the earlier reviews and audits still hold:
 //   - a clean base merge (WP-1808): two parents whose first is old.HeadSHA,
 //     the pull request still targets the same BaseRef, every applicable review
 //     rule finished on old.HeadSHA, and udiff.ChangeHash matches; OR
-//   - a single-parent rebase or amend (WP-2455): one parent that isn't
-//     old.HeadSHA (a plain commit on the old head is new work, and a Waypoint
-//     renumber commit is handled below), the pull request still targets the same BaseRef, every
-//     applicable review rule finished on old.HeadSHA, and udiff.ChangeHash
-//     matches; OR
+//   - a single-parent rebase or amend (WP-2455, WP-2567): one parent that isn't
+//     old.HeadSHA AND old.HeadSHA is confirmed NOT to be an ancestor of
+//     fp.HeadSHA via commit ancestry (a plain commit or multi-commit forward
+//     push on the old head is new work, a Contains failure fails closed, and a
+//     Waypoint renumber commit is handled below), the pull request still
+//     targets the same BaseRef, every applicable review rule finished on
+//     old.HeadSHA, and udiff.ChangeHash matches; OR
 //   - a Waypoint merge-queue renumber commit (WP-2088): one parent equal to
 //     old.HeadSHA and recorded as a Waypoint renumber commit in pr_events.
 //     Its diff hash changes because Waypoint renamed files and rewrote the
@@ -221,41 +263,18 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	if baseRetargeted(old.BaseRef, fp.BaseRef) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, falseCarryCheckTimeout)
 	defer cancel()
 	ps, err := sc.CommitParents(ctx, f, repo, fp.HeadSHA)
 	if err != nil || len(ps) == 0 {
 		return nil
 	}
-	isMerge := len(ps) == 2 && sameSHA(ps[0], old.HeadSHA)
-	isRenumber := len(ps) == 1 && sameSHA(ps[0], old.HeadSHA) && s.isRenumberCommit(ctx, old.ID, fp.HeadSHA)
-	// A rebase or amend rewrites the head onto history that does NOT contain
-	// old.HeadSHA. Both a plain single-commit push (parent == old.HeadSHA) and
-	// a multi-commit forward push (old -> c1 -> c2, where old.HeadSHA is an
-	// ancestor of fp.HeadSHA) are new work and must never carry (WP-2567).
-	isRebase := len(ps) == 1 && !sameSHA(ps[0], old.HeadSHA)
-	if isRebase {
-		ac, ok := s.Forges.(commitAncestry)
-		if !ok {
-			return nil
-		}
-		anc, aerr := ac.Contains(ctx, f, repo, old.HeadSHA, fp.HeadSHA)
-		if aerr != nil || anc {
-			return nil
-		}
-	}
-	var kind string
-	switch {
-	case isMerge:
-		kind = "merge"
-	case isRenumber:
-		kind = "renumber"
-	case isRebase:
-		kind = "rebase"
-	default:
+	kind, _, _ := s.carryParentShape(ctx, f, repo, old.ID, old.HeadSHA, fp.HeadSHA, ps)
+	if kind == "" {
 		return nil
 	}
-	isSameDiff := isMerge || isRebase
+	isRenumber := kind == "renumber"
+	isSameDiff := kind == "merge" || kind == "rebase"
 	var n int
 	if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`, old.ID, fp.HeadSHA).Scan(&n) != nil || n > 0 {
 		return nil // a stale read bringing back a head it had
@@ -376,7 +395,10 @@ func (s *Service) prDiffAtHead(ctx context.Context, cl ForgePRs, f *Forge, repo 
 // (excluding Waypoint renumber commits) against the forge and clears the carry
 // when the commit history or live diff proves it was a false carry (e.g., a
 // multi-commit forward push recorded while Forgejo's /pulls/N.diff lagged,
-// WP-2567). Returns true when a stored carry was cleared.
+// WP-2567). Also invalidates any false-carry skipped bot_runs rows on that
+// head so the gate stops reporting "Reviewed: no issues found" and requeues
+// the review. Legitimate carries are memoized per (pr, head, from) once
+// positively verified so repeated ticks do not re-query the forge.
 func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) bool {
 	if pr == nil || pr.HeadSHA == "" || pr.carriedSHA == "" || !sameSHA(pr.carriedSHA, pr.HeadSHA) {
 		return false
@@ -399,33 +421,35 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 	if fromSHA == "" || sameSHA(fromSHA, pr.HeadSHA) {
 		return false
 	}
+	cacheKey := fmt.Sprintf("%d:%s:%s", pr.ID, strings.ToLower(pr.HeadSHA), strings.ToLower(fromSHA))
+	if _, ok := s.verifiedCarries.Load(cacheKey); ok {
+		return false
+	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
 		return false
 	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	rctx, cancel := context.WithTimeout(ctx, falseCarryCheckTimeout)
 	defer cancel()
 
 	falseCarry := false
 	why := ""
+	parentsVerified := false
 	if sc, ok := s.Forges.(commitParenter); ok {
 		if ps, perr := sc.CommitParents(rctx, f, pr.Repo, pr.HeadSHA); perr == nil && len(ps) > 0 {
+			kind, rejectWhy, indeterminate := s.carryParentShape(rctx, f, pr.Repo, pr.ID, fromSHA, pr.HeadSHA, ps)
 			switch {
-			case len(ps) == 1 && sameSHA(ps[0], fromSHA):
-				falseCarry, why = true, "single-parent follow-up commit on carried head"
-			case len(ps) == 1:
-				if ac, ok := s.Forges.(commitAncestry); ok {
-					if anc, aerr := ac.Contains(rctx, f, pr.Repo, fromSHA, pr.HeadSHA); aerr == nil && anc {
-						falseCarry, why = true, "multi-commit forward push"
-					}
-				}
-			case len(ps) == 2 && sameSHA(ps[0], fromSHA):
-				// Valid base-merge shape; verify live diff hash below.
-			default:
-				falseCarry, why = true, "non-carry commit parent shape"
+			case kind == "renumber":
+				s.verifiedCarries.Store(cacheKey, struct{}{})
+				return false
+			case kind != "":
+				parentsVerified = true
+			case !indeterminate && rejectWhy != "":
+				falseCarry, why = true, rejectWhy
 			}
 		}
 	}
+	diffVerified := storedHash == ""
 	if !falseCarry && storedHash != "" {
 		if cl, ok := s.Forges.(ForgePRs); ok {
 			fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}
@@ -434,15 +458,47 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 					s.prDiffAtHead(rctx, cl, f, pr.Repo, pr.Number, pr.BaseRef, pr.HeadSHA, true) {
 					if udiff.ChangeHash(diff) != storedHash {
 						falseCarry, why = true, "live diff hash differs from carried head"
+					} else {
+						diffVerified = true
 					}
 				}
 			}
 		}
 	}
 	if !falseCarry {
+		if parentsVerified && diffVerified {
+			s.verifiedCarries.Store(cacheKey, struct{}{})
+		}
 		return false
 	}
+	type requeueSpec struct {
+		projectID    int64
+		automationID *int64
+		opts         reviewOptions
+	}
+	var toRequeue []requeueSpec
+	if rows, qerr := s.db.R.QueryContext(ctx, `SELECT project_id, automation_id, options FROM bot_runs
+		WHERE pr_id = ? AND kind = 'review' AND lower(head_sha) = lower(?)
+			AND status = 'skipped' AND summary LIKE ? || '%'`, pr.ID, pr.HeadSHA, carriedPrefix); qerr == nil {
+		for rows.Next() {
+			var pid int64
+			var aid sql.NullInt64
+			var rawOpts string
+			if rows.Scan(&pid, &aid, &rawOpts) == nil {
+				spec := requeueSpec{projectID: pid}
+				if aid.Valid {
+					id := aid.Int64
+					spec.automationID = &id
+				}
+				_ = json.Unmarshal([]byte(rawOpts), &spec.opts)
+				toRequeue = append(toRequeue, spec)
+			}
+		}
+		_ = rows.Close()
+	}
 	cleared := false
+	invalidatedRuns := false
+	errMsg := "invalidated false carry (" + why + ")"
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE pull_requests
 			SET carried_sha = '', carried_from_sha = '', carried_at = NULL
@@ -457,16 +513,36 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 			WHERE pr_id = ? AND lower(head_sha) = lower(?) AND carried = 1`, pr.ID, pr.HeadSHA); err != nil {
 			return err
 		}
+		rres, err := t.ExecContext(ctx, `UPDATE bot_runs
+			SET status = 'failed', summary = '', error = ?
+			WHERE pr_id = ? AND kind = 'review' AND lower(head_sha) = lower(?)
+				AND status = 'skipped' AND summary LIKE ? || '%'`, errMsg, pr.ID, pr.HeadSHA, carriedPrefix)
+		if err != nil {
+			return err
+		}
+		if n, _ := rres.RowsAffected(); n > 0 {
+			invalidatedRuns = true
+		}
 		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "invalidate false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		return false
 	}
-	if cleared {
+	if cleared || invalidatedRuns {
 		pr.carriedSHA, pr.carriedFromSHA, pr.carriedAt = "", "", nil
-		s.log.InfoContext(ctx, "invalidated false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "head", short(pr.HeadSHA), "from", short(fromSHA), "why", why)
+		s.log.InfoContext(ctx, "invalidated false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "head", short(pr.HeadSHA), "from", short(fromSHA), "why", why, "requeued_reviews", len(toRequeue))
+		for _, spec := range toRequeue {
+			if _, rerr := s.enqueueBotRun(ctx, spec.projectID, spec.automationID, pr, "review", spec.opts, "pushed", ""); rerr != nil {
+				s.log.WarnContext(ctx, "requeue review after invalidating false carry", "pr", pr.ID, "head", short(pr.HeadSHA), "err", rerr)
+			}
+		}
+		if len(toRequeue) == 0 && invalidatedRuns {
+			if gerr := s.evalGate(ctx, pr.ID); gerr != nil && readFault(gerr) {
+				s.log.WarnContext(ctx, "refresh gate after invalidating false carry", "pr", pr.ID, "err", gerr)
+			}
+		}
 	}
-	return cleared
+	return cleared || invalidatedRuns
 }
 
 // applyCarry records, in the transaction that records the new head, that it

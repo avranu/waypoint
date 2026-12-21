@@ -183,6 +183,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		return nil, err
 	}
 	var shipIssueIDs []int64
+	var pendingStageRecoveries []*failedStageRecovery
 	seenShipIssue := map[int64]bool{}
 	var gateKeys []string
 	if taskKey := cmp(in.For, in.Issue); taskKey != "" {
@@ -197,18 +198,26 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return nil, ierr
 		}
 		if ierr == nil {
-			if _, blockMsg := s.tryRecoverFailedStageForShip(ctx, actor, p, iss, in.Review); blockMsg != "" {
+			rec, blockMsg := s.planFailedStageRecoveryForShip(ctx, actor, p, iss, in.Review)
+			if blockMsg != "" {
 				return nil, invalid("%s", blockMsg)
 			}
-			if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
-				return nil, invalid("%s", msg)
-			}
-			if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
-				if in.Review == ShipSkip {
-					return nil, invalid("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", iss.Key)
-				}
+			if rec != nil {
+				pendingStageRecoveries = append(pendingStageRecoveries, rec)
 				if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
 					in.Review = ShipReview
+				}
+			} else {
+				if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
+					return nil, invalid("%s", msg)
+				}
+				if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
+					if in.Review == ShipSkip {
+						return nil, invalid("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", iss.Key)
+					}
+					if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
+						in.Review = ShipReview
+					}
 				}
 			}
 			if !seenShipIssue[iss.ID] {
@@ -312,6 +321,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
 			return nil, err
 		}
+		if len(pendingStageRecoveries) > 0 {
+			if err := s.commitFailedStageRecoveries(ctx, pendingStageRecoveries); err != nil {
+				return nil, err
+			}
+		}
 		if in.Review == ShipReview || in.Review == ShipSkip {
 			pr, err := s.prByID(ctx, s.db.R, existing)
 			if err != nil {
@@ -371,6 +385,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true
+		}
+		if len(pendingStageRecoveries) > 0 {
+			if err := s.commitFailedStageRecoveries(ctx, pendingStageRecoveries); err != nil {
+				return nil, err
+			}
 		}
 		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, 0)
 		if err != nil {

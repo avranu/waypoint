@@ -892,10 +892,7 @@ func (s *Service) SettleStructuredStage(ctx context.Context, actor *Actor, proje
 	if idx < 0 {
 		return nil, kernel.Invalid("issue %s has no stage currently in reviewing state", iss.Key)
 	}
-	reviewer := "person"
-	if actor.User.Username != "" {
-		reviewer = "person:" + actor.User.Username
-	}
+	reviewer := stages.PersonReviewer(actor.User.Username)
 	var auditID int64
 	if runs[idx].AuditID != nil {
 		auditID = *runs[idx].AuditID
@@ -1000,7 +997,7 @@ func (s *Service) reconcileReviewingStages(ctx context.Context) {
 // gateway model, JOBH-1024 no_model_at_bar cooldown). Direct human failures and
 // substantive arbiter rejections return false.
 func isRecoverableUncheckedArbiterFailure(r StructuredStageRun) bool {
-	if r.State != stages.StateFailed || r.StageID == "ship" || stages.IsPersonStageFailure(r) {
+	if r.State != stages.StateFailed || stages.RequiresPersonOnFailure(r) {
 		return false
 	}
 	for i := len(r.Reflexion) - 1; i >= 0; i-- {
@@ -2619,18 +2616,35 @@ func (s *Service) stageBlocksTake(ctx context.Context, iss *Issue) bool {
 	return false
 }
 
-// tryRecoverFailedStageForShip lets an agent autonomously recover a failed
-// intermediate (non-ship) structured stage during `wp ship` by routing it to
-// StateFallback (forcing full pre-PR adversarial review) once all findings on
-// the failed stage's review audit are resolved. Direct person stage rejections
-// and failed final ship stages remain human-gated, and --skip-review is refused.
-func (s *Service) tryRecoverFailedStageForShip(ctx context.Context, actor *Actor, p *Project, iss *Issue, reviewMode string) (recovered bool, blockMsg string) {
-	if s.stages == nil || iss == nil || iss.ID == 0 || isDirectPerson(actor) {
-		return false, ""
+type failedStageRecovery struct {
+	p       *Project
+	iss     *Issue
+	runs    []StructuredStageRun
+	idx     int
+	cur     StructuredStageRun
+	auditID int64
+}
+
+// planFailedStageRecoveryForShip validates (without mutating state) whether
+// an agent may recover a failed intermediate (non-ship) structured stage
+// during `wp ship` by routing it to StateFallback (forcing full pre-PR
+// adversarial review) once all findings on the failed stage's review audit
+// are resolved. Requires iss to belong to p and actor to hold RoleEditor on p.
+// Direct person stage rejections and failed final ship stages remain
+// human-gated, and --skip-review is refused.
+func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Actor, p *Project, iss *Issue, reviewMode string) (*failedStageRecovery, string) {
+	if s.stages == nil || p == nil || iss == nil || iss.ID == 0 || isDirectPerson(actor) {
+		return nil, ""
+	}
+	if iss.ProjectID != p.ID {
+		return nil, ""
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, iss.ProjectID, RoleEditor); err != nil {
+		return nil, ""
 	}
 	runs, err := s.stages.ListStages(ctx, iss.ID)
 	if err != nil || len(runs) == 0 {
-		return false, ""
+		return nil, ""
 	}
 	idx := -1
 	for i := range runs {
@@ -2640,14 +2654,14 @@ func (s *Service) tryRecoverFailedStageForShip(ctx context.Context, actor *Actor
 		}
 	}
 	if idx < 0 {
-		return false, ""
+		return nil, ""
 	}
 	cur := runs[idx]
-	if cur.StageID == "ship" || stages.IsPersonStageFailure(cur) {
-		return false, ""
+	if stages.RequiresPersonOnFailure(cur) {
+		return nil, ""
 	}
 	if reviewMode == ShipSkip {
-		return false, fmt.Sprintf("Cannot ship %s with --skip-review after stage %q stopped: resolve any open findings and ship via `wp ship --review %s -m \"what you did\" --summary \"your reply\"`.", iss.Key, cur.StageName, iss.Key)
+		return nil, fmt.Sprintf("Cannot ship %s with --skip-review after stage %q stopped: resolve any open findings and ship via `wp ship --review %s -m \"what you did\" --summary \"your reply\"`.", iss.Key, cur.StageName, iss.Key)
 	}
 	// Collect the failed stage's audit ID (direct AuditID or newest review audit
 	// recorded in Reflexion) and verify no open findings remain before falling back.
@@ -2666,23 +2680,44 @@ func (s *Service) tryRecoverFailedStageForShip(ctx context.Context, actor *Actor
 	if auditID > 0 {
 		todo, terr := s.findingsToDo(ctx, auditID, false)
 		if terr != nil {
-			return false, fmt.Sprintf("Cannot ship %s yet: couldn't read review audit #%d for stopped stage %q; try again.", iss.Key, auditID, cur.StageName)
+			return nil, fmt.Sprintf("Cannot ship %s yet: couldn't read review audit #%d for stopped stage %q; try again.", iss.Key, auditID, cur.StageName)
 		}
 		if len(todo) > 0 {
 			ids := make([]string, 0, len(todo))
 			for _, f := range todo {
 				ids = append(ids, f.ID)
 			}
-			return false, fmt.Sprintf("Cannot ship %s yet: stage %q stopped with %d open review finding(s) (%s); fix or mark them with `wp audit mark ID fixed|rejected -m WHY`, then ship via `wp ship --review %s`.",
+			return nil, fmt.Sprintf("Cannot ship %s yet: stage %q stopped with %d open review finding(s) (%s); fix or mark them with `wp audit mark ID fixed|rejected -m WHY`, then ship via `wp ship --review %s`.",
 				iss.Key, cur.StageName, len(ids), strings.Join(ids, ", "), iss.Key)
 		}
 	}
-	why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", cur.StageName)
-	if _, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), p, iss, runs, idx, cur, auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed); ferr != nil {
-		s.log.WarnContext(ctx, "structured stage: recover failed stage on ship", "issue", iss.Key, "stage", cur.StageID, "err", ferr)
+	return &failedStageRecovery{p: p, iss: iss, runs: runs, idx: idx, cur: cur, auditID: auditID}, ""
+}
+
+// commitFailedStageRecoveries persists planned failed-stage recoveries after
+// all OpenPullRequest pre-flight checks have passed.
+func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*failedStageRecovery) error {
+	for _, rec := range plans {
+		why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", rec.cur.StageName)
+		if _, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), rec.p, rec.iss, rec.runs, rec.idx, rec.cur, rec.auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed); ferr != nil {
+			s.log.WarnContext(ctx, "structured stage: recover failed stage on ship", "issue", rec.iss.Key, "stage", rec.cur.StageID, "err", ferr)
+			return ferr
+		}
+		s.log.InfoContext(ctx, "structured stage: recovered failed stage on ship to fallback_ship", "issue", rec.iss.Key, "stage", rec.cur.StageID)
+	}
+	return nil
+}
+
+// tryRecoverFailedStageForShip plans and immediately commits failed-stage
+// recovery for callers/tests outside OpenPullRequest's multi-step validation.
+func (s *Service) tryRecoverFailedStageForShip(ctx context.Context, actor *Actor, p *Project, iss *Issue, reviewMode string) (recovered bool, blockMsg string) {
+	rec, blockMsg := s.planFailedStageRecoveryForShip(ctx, actor, p, iss, reviewMode)
+	if blockMsg != "" || rec == nil {
+		return false, blockMsg
+	}
+	if err := s.commitFailedStageRecoveries(ctx, []*failedStageRecovery{rec}); err != nil {
 		return false, ""
 	}
-	s.log.InfoContext(ctx, "structured stage: recovered failed stage on ship to fallback_ship", "issue", iss.Key, "stage", cur.StageID)
 	return true, ""
 }
 
@@ -3027,10 +3062,10 @@ func actorOverrideSource(actor *Actor) string {
 		}
 		return "agent"
 	}
-	if actor.User != nil && actor.User.Username != "" {
-		return "person:" + actor.User.Username
+	if actor.User != nil {
+		return stages.PersonReviewer(actor.User.Username)
 	}
-	return "person"
+	return stages.PersonReviewerDefault
 }
 
 func priorityName(p int) string {

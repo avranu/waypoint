@@ -3820,4 +3820,140 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 			t.Fatalf("expected fallback + working ship stage, got %q / %q", after[0].State, after[2].State)
 		}
 	})
+
+	// Audit #5491.5 & #5491.12: OpenPullRequest must NOT mutate a failed stage
+	// when the actor lacks editor access on the task's project or when a later
+	// pre-flight check (unattached repo / missing title) fails, and refusal
+	// branches (person failure, failed ship stage, no-audit recovery) behave safely.
+	t.Run("ship_recovery_access_and_preflight_and_refusals", func(t *testing.T) {
+		a, iss, author, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		llm := &stageArbiterMockLLM{
+			served: "gemini-4-neon",
+			answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Plan incomplete.","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "gemini-4-neon")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Incomplete"}},
+		})
+		e.s.Wait()
+		if _, err := e.s.MarkAuditFindings(e.ctx, author, MarkFindings{
+			IDs: []string{fmt.Sprintf("%d.1", audID)}, State: "fixed", Note: "fixed",
+		}); err != nil {
+			t.Fatalf("mark fixed: %v", err)
+		}
+
+		// A ship that fails pre-flight validation (unattached repo) must NOT mutate the stage.
+		if _, err := e.s.OpenPullRequest(e.ctx, author, OpenPRInput{
+			Project: a.p.Key, Repo: "other/unattached", Head: "feat/x", Title: "Fix",
+			Issue: iss.Key, For: iss.Key, Review: ShipReview,
+		}); err == nil {
+			t.Fatalf("expected unattached repo error")
+		}
+		runsAfterFail, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsAfterFail[0].State != StructuredStageFailed {
+			t.Fatalf("failed pre-flight OpenPullRequest mutated stage state to %q, want failed", runsAfterFail[0].State)
+		}
+
+		// A viewer on iss's project shipping in another project must NOT mutate iss's stage.
+		othKey, othName := "OTH", "Other"
+		otherProj, err := e.s.CreateProject(e.ctx, e.admin, ProjectInput{Key: &othKey, Name: &othName})
+		if err != nil {
+			t.Fatalf("create other project: %v", err)
+		}
+		viewerUser, err := e.s.CreateUser(e.ctx, e.admin, CreateUserInput{Username: "crossviewer", Email: "cv@example.com", Password: "password123"})
+		if err != nil {
+			t.Fatalf("create viewer: %v", err)
+		}
+		if err := e.s.SetMember(e.ctx, e.admin, a.p.Key, viewerUser.Username, "viewer"); err != nil {
+			t.Fatalf("add viewer: %v", err)
+		}
+		if err := e.s.SetMember(e.ctx, e.admin, otherProj.Key, viewerUser.Username, "editor"); err != nil {
+			t.Fatalf("add editor on OTH: %v", err)
+		}
+		crossActor := &Actor{User: viewerUser, Agent: "anthropic/claude-sonnet-5-5"}
+		if rec, _ := e.s.planFailedStageRecoveryForShip(e.ctx, crossActor, otherProj, iss.Issue, ShipReview); rec != nil {
+			t.Fatalf("cross-project viewer must not plan recovery for another project's task")
+		}
+		if _, err := e.s.OpenPullRequest(e.ctx, crossActor, OpenPRInput{
+			Project: otherProj.Key, Repo: "robin/app", Head: "feat/x", Title: "Fix",
+			For: iss.Key, Review: ShipReview,
+		}); err == nil {
+			t.Fatalf("expected cross-project OpenPullRequest to fail")
+		}
+		runsAfterCross, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsAfterCross[0].State != StructuredStageFailed {
+			t.Fatalf("cross-project viewer mutated stage state to %q, want failed", runsAfterCross[0].State)
+		}
+
+		// Refusal branch: person-failed stage is not recoverable by an agent.
+		ap, issP, authorP, _ := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		ep := ap.env
+		if _, err := ep.s.SettleStructuredStage(ep.ctx, ep.admin, ap.p.Key, issP.Key, []string{"Person rejected"}); err != nil {
+			t.Fatalf("person settle: %v", err)
+		}
+		if rec, _ := ep.s.planFailedStageRecoveryForShip(ep.ctx, authorP, ap.p, issP.Issue, ShipReview); rec != nil {
+			t.Fatalf("person-failed stage must not be recoverable by agent")
+		}
+
+		// Refusal branch: failed final ship stage is not recoverable by an agent.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET stage_id = 'ship' WHERE issue_id = ? AND stage_index = 0`, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if rec, _ := e.s.planFailedStageRecoveryForShip(e.ctx, author, a.p, iss.Issue, ShipReview); rec != nil {
+			t.Fatalf("failed ship stage must not be recoverable by agent")
+		}
+		// Restore stage_id and verify no-audit-ID stage recovery (5491.9) still plans fallback_ship.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET stage_id = 'plan', audit_id = NULL, reflexion_json = '[]' WHERE issue_id = ? AND stage_index = 0`, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if rec, msg := e.s.planFailedStageRecoveryForShip(e.ctx, author, a.p, iss.Issue, ShipReview); rec == nil || msg != "" {
+			t.Fatalf("no-audit failed plan stage should plan recovery, got (%v, %q)", rec, msg)
+		}
+	})
+
+	// Audit #5491.7: 50+ older non-recoverable failed stages on open issues must
+	// not starve RecoverableFailedStages from finding a newer unchecked failure.
+	t.Run("reconcile_not_starved_by_50_non_recoverable_failures", func(t *testing.T) {
+		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		// Insert 55 older substantive failed stages on separate open issues.
+		var openStatusID int64
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT status_id FROM issues WHERE id = ?`, iss.ID).Scan(&openStatusID); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 55 {
+			extra, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: a.p.Key, Title: fmt.Sprintf("Older failed %d", i)})
+			if err != nil {
+				t.Fatalf("create extra issue %d: %v", i, err)
+			}
+			ts := e.s.nowMS() - int64(100000-i*100)
+			if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO structured_stage_runs
+				(issue_id, project_id, stage_index, stage_id, stage_name, state, blind, max_rounds, reflexion_json, updated_at)
+				VALUES (?, ?, 0, 'plan', 'Plan', 'failed', 1, 1, '[{"kind":"arbiter","decision":"fail","notes":["Substantive defect"]}]', ?)`,
+				extra.ID, a.p.ID, ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Now fail iss's newer stage with an unchecked arbiter failure.
+		llm := &stageArbiterMockLLM{
+			served: "gemini-2-flash",
+			answer: `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"weak","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "gemini-2-flash")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "gateway/opencode/muse-ember-1.1-free"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Plan gap"}},
+		})
+		e.s.Wait()
+		e.s.reconcileReviewingStages(e.ctx)
+		e.s.Wait()
+		after, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if after[0].State != StructuredStageFallback {
+			t.Fatalf("reconcile was starved by 55 older non-recoverable failures: state=%q, want fallback_ship", after[0].State)
+		}
+	})
 }

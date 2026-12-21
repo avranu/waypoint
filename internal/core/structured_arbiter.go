@@ -223,13 +223,17 @@ func arbiterWeakestModelName(reviewerModel string) string {
 	return s
 }
 
+// strongVerifierBar is the Tier-3 flagship gateway bar used when a reviewer is
+// at/above trustedAuditBar or when a weaker gateway model answered below bar.
+const strongVerifierBar = "gemini-4-neon"
+
 func stageArbiterBar(reviewerModel string) string {
 	trimmed := strings.TrimSpace(reviewerModel)
 	if strength.IsUnrecorded(trimmed) {
 		return trustedAuditBar
 	}
 	rev := currentVersion(strength.Parse(trimmed, ""))
-	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, "gemini-4-neon", arbiterWeakestModelName)
+	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
 }
 
 func stageArbiterRouting(stageID int64, reviewerModel string) *gatewayRouting {
@@ -443,7 +447,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			// (e.g. Tier-1 deepseek-flash against trustedAuditBar), raise the
 			// gateway bar to Tier-3 flagship on retry so it selects a stronger model.
 			if routing.weakest == trustedAuditBar || routing.weakest == reviewFloorBar {
-				routing.weakest = "gemini-4-neon"
+				routing.weakest = strongVerifierBar
 			}
 		} else {
 			// Remove the static entry that answered weakly and try remaining entries.

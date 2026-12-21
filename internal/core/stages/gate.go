@@ -134,7 +134,7 @@ func SelectVisibleStage(runs []StageRun) (StageRun, bool) {
 // ReviewEnabled (WP-2521).
 func ComputeActionHint(runs []StageRun, visible StageRun) string {
 	if visible.State == StateFailed {
-		if IsPersonStageFailure(visible) || visible.StageID == "ship" {
+		if RequiresPersonOnFailure(visible) {
 			return ActionHintPersonStop
 		}
 		return ActionHintShipReview
@@ -191,6 +191,22 @@ func isFinalShipStage(r StageRun, totalStages int) bool {
 	return false
 }
 
+const (
+	// PersonReviewerDefault and PersonReviewerPrefix encode direct-human stage
+	// verdicts in ReflexionEntry.Model so both writers and gate checks share
+	// one format.
+	PersonReviewerDefault = "person"
+	PersonReviewerPrefix  = "person:"
+)
+
+// PersonReviewer formats the ReflexionEntry.Model label for a direct human.
+func PersonReviewer(username string) string {
+	if username != "" {
+		return PersonReviewerPrefix + username
+	}
+	return PersonReviewerDefault
+}
+
 // IsPersonStageFailure reports whether r was explicitly failed by a direct
 // human verdict (`wp stage settle` with findings) rather than an automated
 // review/arbiter stop.
@@ -200,7 +216,7 @@ func IsPersonStageFailure(r StageRun) bool {
 	}
 	for i := len(r.Reflexion) - 1; i >= 0; i-- {
 		e := r.Reflexion[i]
-		if e.Kind == "" && (e.Model == "person" || strings.HasPrefix(e.Model, "person:")) {
+		if e.Kind == "" && (e.Model == PersonReviewerDefault || strings.HasPrefix(e.Model, PersonReviewerPrefix)) {
 			return true
 		}
 		if e.Kind == "" || e.Kind == "arbiter" {
@@ -208,6 +224,12 @@ func IsPersonStageFailure(r StageRun) bool {
 		}
 	}
 	return false
+}
+
+// RequiresPersonOnFailure reports whether a failed stage must stay human-gated
+// (either an explicit direct-person rejection or a failed final ship stage).
+func RequiresPersonOnFailure(r StageRun) bool {
+	return r.StageID == "ship" || IsPersonStageFailure(r)
 }
 
 // EvaluateShipGate returns a refusal message when runs block `wp ship` or
@@ -241,7 +263,7 @@ func EvaluateShipGate(runs []StageRun, issueKey string, blindCaller bool) string
 			return fmt.Sprintf("Cannot ship %s yet: independent adversarial review for stage %q is still running (round %d/%d). Wait for the review to settle or have a person run `wp stage settle %s`.", issueKey, r.StageName, r.ReviewRound, r.MaxRounds, issueKey)
 		case StateFailed:
 			if r.Blind && blindCaller {
-				if IsPersonStageFailure(r) || r.StageID == "ship" {
+				if RequiresPersonOnFailure(r) {
 					return fmt.Sprintf("Cannot ship %s: deliverable %q was not accepted and the workflow is stopped. Run `wp stage status %s`; if human direction is needed, use `wp request ask` with concrete options (ship branch, revise approach, or drop) and include branch and test status.", issueKey, r.StageName, issueKey)
 				}
 				return fmt.Sprintf("Cannot ship %s yet: deliverable %q stopped with unresolved review findings. Resolve any open findings, verify tests pass, and ship via `wp ship --review %s -m \"what you did\" --summary \"your reply\"`.", issueKey, r.StageName, issueKey)
@@ -281,7 +303,7 @@ func FinishStageRefusal(runs []StageRun, issueKey string, blindCaller bool) stri
 	for _, r := range runs {
 		if r.State == StateFailed {
 			if r.Blind && blindCaller {
-				if IsPersonStageFailure(r) || r.StageID == "ship" {
+				if RequiresPersonOnFailure(r) {
 					return fmt.Sprintf("issue %s deliverable %q was not accepted and the workflow is stopped; run `wp stage status %s` and, if human direction is needed, use `wp request ask` with concrete options (ship branch, revise approach, or drop) and branch/test status", issueKey, r.StageName, issueKey)
 				}
 				return fmt.Sprintf("issue %s deliverable %q stopped; resolve any open review findings, finish verification, and ship via `wp ship --review %s -m \"what you did\" --summary \"your reply\"`", issueKey, r.StageName, issueKey)
@@ -349,7 +371,7 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 	for _, r := range runs {
 		if r.State == StateFailed {
 			if r.Blind {
-				if r.ActionHint == ActionHintPersonStop || IsPersonStageFailure(r) || r.StageID == "ship" {
+				if r.ActionHint == ActionHintPersonStop || RequiresPersonOnFailure(r) {
 					return fmt.Sprintf("Next: deliverable %q stopped; if human direction is needed, use `wp request ask` with concrete options (ship branch, revise approach, or drop) and include branch and test status.", r.StageName)
 				}
 				return fmt.Sprintf(`Next: deliverable %q stopped; resolve any open review findings, finish verification, and ship via `+"`"+`wp ship --review %s -m "what you did" --summary "your reply"`+"`"+` (pre-PR review required).`, r.StageName, issueKey)

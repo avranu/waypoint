@@ -270,7 +270,8 @@ type Service struct {
 	workLogReading           atomic.Bool
 	prBodyWriting            atomic.Bool
 
-	contains sync.Map
+	contains        sync.Map
+	verifiedCarries sync.Map // "prID:headSHA:fromSHA" -> positively verified legitimate carry (invalidateFalseCarry)
 
 	bg sync.WaitGroup
 
