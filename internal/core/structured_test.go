@@ -3761,6 +3761,138 @@ func TestStageArbiterRetriesWeakGatewayModelAndClassifiesCooldownErrors(t *testi
 		}
 	})
 
+	// Audit #5526.1: When runChainAt batches consecutive unpaid gateway routes
+	// (such as EnsureLLMGateway's default ["review", "free", ...] chain) and
+	// the gateway serves a weak model whose name is not in asked, dropping the
+	// weak gateway batch must drop all virtual routes together so a static
+	// fallback is reached within maxArbiterQualifyAttempts (never deleting an
+	// uncalled fallback while leaving "review" at index 0).
+	t.Run("batched_unpaid_gateway_routes_drop_together_and_reach_static_fallback", func(t *testing.T) {
+		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		var mu sync.Mutex
+		var asked []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			model, _ := body["model"].(string)
+			mu.Lock()
+			asked = append(asked, model)
+			mu.Unlock()
+			served := model
+			if model == "review" || model == "free" || model == "review-verify" {
+				served = "numes/deepseek/deepseek-v4.1-flash:free"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(servedModelHeader, served)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": served,
+				"choices": []map[string]any{{"message": map[string]any{
+					"content": `{"decision":"fallback_ship","claims_verified":true,"blocking_defects_remain":false,"reason":"r","guidance":"g","followups":[]}`,
+				}}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatalf("EnsureLLMGateway: %v", err)
+		}
+		gwID := e.s.gatewayID(e.ctx)
+		name, kind, base, key := "static-prov", "openai", srv.URL+"/v1", "sk-test"
+		prov, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{Name: &name, Kind: &kind, BaseURL: &base, APIKey: &key})
+		if err != nil {
+			t.Fatalf("CreateAIProvider: %v", err)
+		}
+		// Three consecutive unpaid gateway routes ahead of a static fallback.
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", gwID, "review", []ChainModel{
+			{ProviderID: gwID, Model: "free"},
+			{ProviderID: gwID, Model: "review-verify"},
+			{ProviderID: prov.ID, Model: "gemini-4-neon"},
+		}); err != nil {
+			t.Fatalf("SetAITask review: %v", err)
+		}
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "gateway/opencode/muse-ember-1.1-free"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Plan detail"}},
+		})
+		e.s.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if want := []string{"review", "review", "gemini-4-neon"}; !slices.Equal(asked, want) {
+			t.Fatalf("models asked = %v, want %v", asked, want)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].State != StructuredStageFallback {
+			t.Fatalf("stage = %q, want fallback_ship from static fallback", runs[0].State)
+		}
+	})
+
+	// Audit #5526.1: When a virtual gateway route is batched with a concrete
+	// strong gateway model ([gw:"review", gw:"gemini-4-neon"]) and "review"
+	// answers weakly, dropping the virtual route keeps the concrete gateway
+	// fallback so it runs standalone instead of being deleted.
+	t.Run("batched_gateway_route_drops_to_concrete_gateway_fallback_standalone", func(t *testing.T) {
+		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		var mu sync.Mutex
+		var asked []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			model, _ := body["model"].(string)
+			mu.Lock()
+			asked = append(asked, model)
+			mu.Unlock()
+			served := model
+			if model == "review" {
+				served = "numes/deepseek/deepseek-v4.1-flash:free"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(servedModelHeader, served)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": served,
+				"choices": []map[string]any{{"message": map[string]any{
+					"content": `{"decision":"fallback_ship","claims_verified":true,"blocking_defects_remain":false,"reason":"r","guidance":"g","followups":[]}`,
+				}}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatalf("EnsureLLMGateway: %v", err)
+		}
+		gwID := e.s.gatewayID(e.ctx)
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", gwID, "review", []ChainModel{
+			{ProviderID: gwID, Model: "gemini-4-neon"},
+		}); err != nil {
+			t.Fatalf("SetAITask review: %v", err)
+		}
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "gateway/opencode/muse-ember-1.1-free"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Plan detail"}},
+		})
+		e.s.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if want := []string{"review", "review", "gemini-4-neon"}; !slices.Equal(asked, want) {
+			t.Fatalf("models asked = %v, want %v", asked, want)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].State != StructuredStageFallback {
+			t.Fatalf("stage = %q, want fallback_ship from standalone concrete gateway model", runs[0].State)
+		}
+	})
+
 	t.Run("streaming_no_model_at_bar_cooldown_is_transient_and_falls_back", func(t *testing.T) {
 		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
 		e := a.env
@@ -4078,6 +4210,111 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 		after, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
 		if after[0].State != StructuredStageFallback {
 			t.Fatalf("reconcile was starved by 55 older non-recoverable failures: state=%q, want fallback_ship", after[0].State)
+		}
+	})
+
+	// Audit #5526.2: A failed final stage whose StageID is not literally "ship"
+	// (such as "verify_ship" or custom [plan, implement]) must NOT be
+	// auto-recovered on reclaim or on wp ship, and its agent ActionHint must be
+	// person_stop.
+	t.Run("failed_non_ship_final_stage_stays_human_gated", func(t *testing.T) {
+		specs := []StructuredStageSpec{
+			{ID: "plan", Name: "Plan", Enabled: true, ReviewEnabled: true, MaxReviewRounds: 1, NonDiffReview: true, Blind: true},
+			{ID: "verify_ship", Name: "Verify & Ship", Enabled: true, ReviewEnabled: true, MaxReviewRounds: 1, Blind: true},
+		}
+		a, iss, author, _ := setupBlindMaxRound(t, specs, "claude-opus-5-5")
+		e := a.env
+		// Mark stage 0 (plan) done and stage 1 (verify_ship, final stage) failed automatically.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET state = 'done' WHERE issue_id = ? AND stage_index = 0`, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET state = 'failed', session_id = ?, audit_id = NULL, reflexion_json = '[]' WHERE issue_id = ? AND stage_index = 1`, a.session, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		// 1. planFailedStageRecoveryForShip must refuse recovery of the failed final stage.
+		if rec, _ := e.s.planFailedStageRecoveryForShip(e.ctx, author, a.p, iss.Issue, ShipReview); rec != nil {
+			t.Fatalf("failed non-ship final stage must not plan ship recovery")
+		}
+		// 2. staleFailedStageStatus must refuse auto-recovery on reclaim after session ends.
+		todo := *iss.Issue
+		todo.Status.Category, todo.ClaimedBy = CatTodo, ""
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, e.s.nowMS(), a.session); err != nil {
+			t.Fatal(err)
+		}
+		if has, recoverable, _ := e.s.staleFailedStageStatus(e.ctx, nil, "", &todo); !has || recoverable {
+			t.Fatalf("failed non-ship final stage on reclaim = (%v, %v), want (true, false)", has, recoverable)
+		}
+		// 3. Agent stage view carries ActionHintPersonStop, not ActionHintShipReview.
+		agentRuns, err := e.s.GetIssueStageRuns(e.ctx, author, a.p.Key, iss.Key)
+		if err != nil || len(agentRuns) != 1 || agentRuns[0].ActionHint != stages.ActionHintPersonStop {
+			t.Fatalf("agent view of failed final verify_ship stage = %+v (err=%v), want ActionHint=%q", agentRuns, err, stages.ActionHintPersonStop)
+		}
+	})
+
+	// Audit #5526.3: On an existing PR, if moveToBase fails (e.g. rejected base
+	// retarget), OpenPullRequest must return the error without committing the
+	// planned failed-stage recovery.
+	t.Run("existing_pr_failed_move_to_base_does_not_mutate_stage", func(t *testing.T) {
+		a, iss, author, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		llm := &stageArbiterMockLLM{
+			served: "gemini-4-neon",
+			answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Incomplete.","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "gemini-4-neon")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Incomplete"}},
+		})
+		e.s.Wait()
+		if _, err := e.s.MarkAuditFindings(e.ctx, author, MarkFindings{
+			IDs: []string{fmt.Sprintf("%d.1", audID)}, State: "fixed", Note: "fixed",
+		}); err != nil {
+			t.Fatalf("mark fixed: %v", err)
+		}
+
+		// Configure a fake forge with an existing open PR on feat/retarget -> main
+		// whose EditPRBase fails when retargeting to "release".
+		repos, err := e.s.ListProjectRepos(e.ctx, e.admin, a.p.Key)
+		if err != nil || len(repos) == 0 {
+			t.Fatalf("ListProjectRepos: %+v err=%v", repos, err)
+		}
+		if _, err := e.s.UpdateForge(e.ctx, e.admin, repos[0].ForgeID, ForgeInput{Token: str("tok")}); err != nil {
+			t.Fatalf("UpdateForge: %v", err)
+		}
+		f, err := e.s.forgeByID(e.ctx, repos[0].ForgeID)
+		if err != nil {
+			t.Fatalf("forgeByID: %v", err)
+		}
+		g := newShipForge()
+		g.baseErr = errors.New("base branch release does not exist")
+		fp := &ForgePR{
+			Number:  42,
+			Title:   "WIP",
+			State:   "open",
+			HeadRef: "feat/retarget",
+			HeadSHA: "aaa1111111111111111111111111111111111111",
+			BaseRef: "main",
+			URL:     "https://forge.test/robin/app/pulls/42",
+		}
+		g.prs[mk(f, "robin/app", fp.Number)] = fp
+		e.s.Forges = g
+		if _, err := e.s.recordPR(e.ctx, f, "robin/app", fp, false); err != nil {
+			t.Fatalf("recordPR: %v", err)
+		}
+		if _, err := e.s.OpenPullRequest(e.ctx, author, OpenPRInput{
+			Project: a.p.Key, Repo: "robin/app", Head: "feat/retarget", Base: "release",
+			Issue: iss.Key, For: iss.Key, Review: ShipReview,
+		}); err == nil || !strings.Contains(err.Error(), "moving it failed") {
+			t.Fatalf("expected moveToBase failure, got %v", err)
+		}
+		after, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if after[0].State != StructuredStageFailed {
+			t.Fatalf("failed moveToBase mutated stage 0 to %q, want failed", after[0].State)
+		}
+		if after[2].State == StructuredStageWorking {
+			t.Fatalf("failed moveToBase activated ship stage (state=%q)", after[2].State)
 		}
 	})
 }

@@ -974,13 +974,25 @@ func (s *Service) reconcileReviewingStages(ctx context.Context) {
 	s.reconcileUncheckedFailedStages(ctx)
 }
 
-// isRecoverableUncheckedArbiterFailure reports whether r stopped in StateFailed
-// solely because the stage arbiter hit a transient/model-routing/strength-mismatch
-// failure without ever completing a substantive judgment (e.g. JOBH-1022 weak
-// gateway model, JOBH-1024 no_model_at_bar cooldown). Direct human failures and
-// substantive arbiter rejections return false.
-func isRecoverableUncheckedArbiterFailure(r StructuredStageRun) bool {
-	if r.State != stages.StateFailed || stages.RequiresPersonOnFailure(r) {
+// isRecoverableUncheckedArbiterFailure reports whether runs[idx] stopped in
+// StateFailed solely because the stage arbiter hit a transient/model-routing/
+// strength-mismatch failure without ever completing a substantive judgment
+// (e.g. JOBH-1022 weak gateway model, JOBH-1024 no_model_at_bar cooldown).
+// Direct human failures, failed final stages, and substantive arbiter
+// rejections return false.
+func isRecoverableUncheckedArbiterFailure(runs []StructuredStageRun, idx int) bool {
+	if idx < 0 || idx >= len(runs) {
+		return false
+	}
+	r := runs[idx]
+	if r.State != stages.StateFailed || stages.RequiresPersonOnFailure(runs, idx) {
+		return false
+	}
+	return hasRecoverableUncheckedArbiterNote(r)
+}
+
+func hasRecoverableUncheckedArbiterNote(r StructuredStageRun) bool {
+	if r.State != stages.StateFailed || r.StageID == "ship" || stages.IsPersonStageFailure(r) {
 		return false
 	}
 	for i := len(r.Reflexion) - 1; i >= 0; i-- {
@@ -1028,7 +1040,7 @@ func (s *Service) reconcileUncheckedFailedStages(ctx context.Context) {
 	}
 	for i := range failed {
 		st := failed[i]
-		if !isRecoverableUncheckedArbiterFailure(st) {
+		if !hasRecoverableUncheckedArbiterNote(st) {
 			continue
 		}
 		runs, lerr := s.stages.ListStages(ctx, st.IssueID)
@@ -1042,7 +1054,7 @@ func (s *Service) reconcileUncheckedFailedStages(ctx context.Context) {
 				break
 			}
 		}
-		if idx < 0 || idx == len(runs)-1 {
+		if idx < 0 || !isRecoverableUncheckedArbiterFailure(runs, idx) {
 			continue
 		}
 		iss, ierr := s.issueByID(ctx, s.db.R, st.IssueID, false)
@@ -1478,7 +1490,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 						// on non-final intermediate stages (e.g. Plan), route cleanly to
 						// full pre-PR review (`wp ship --review`) instead of wedging the
 						// task on a human abort (WP-2521).
-						canFallback := cur.StageID != "ship" && idx != len(runs)-1
+						canFallback := !stages.IsFinalStage(runs, idx)
 						if canFallback {
 							why := fmt.Sprintf("stage arbiter transiently unavailable after %d attempts (%s); routed to full pre-PR review via wp ship --review", waits, verdict.why)
 							return s.fallbackStageToShipReview(ctx, actor, p, iss, runs, idx, cur, auditID, len(findings), why, "", verdict.model, now)
@@ -2481,10 +2493,12 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 	if err != nil || len(runs) == 0 {
 		return false, false, nil
 	}
+	failedIdx := -1
 	for i := range runs {
 		if runs[i].State == stages.StateFailed {
 			f := runs[i]
 			failed = &f
+			failedIdx = i
 			break
 		}
 	}
@@ -2494,10 +2508,10 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 	if iss.Status.Category != CatTodo {
 		return true, false, failed
 	}
-	// A direct person's rejection and a failed ship stage stay reserved for a
-	// person; any other automated failure (blind or visible) can be
+	// A direct person's rejection and any failed final stage stay reserved for
+	// a person; any other automated failure (blind or visible) can be
 	// auto-recovered on reclaim.
-	if stages.RequiresPersonOnFailure(*failed) {
+	if stages.RequiresPersonOnFailure(runs, failedIdx) {
 		return true, false, failed
 	}
 	adoptingReservation := false
@@ -2671,7 +2685,7 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 		return nil, ""
 	}
 	cur := runs[idx]
-	if stages.RequiresPersonOnFailure(cur) {
+	if stages.RequiresPersonOnFailure(runs, idx) {
 		return nil, ""
 	}
 	if err := stageHolderErr(actor, iss, cur); err != nil {
@@ -2711,13 +2725,9 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 	return &failedStageRecovery{p: p, iss: iss, runs: runs, idx: idx, cur: cur, auditID: auditID}, ""
 }
 
-// commitFailedStageRecoveries persists planned failed-stage recoveries after
-// all OpenPullRequest pre-flight checks have passed. repo and head are what is
-// being shipped: a stage that names another repository or feature branch isn't
-// recovered by it. A recovery that no longer applies (the workflow was aborted
-// or restarted since it was planned) is an error, so the ship, which skipped
-// the gate for it, stops.
-func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*failedStageRecovery, repo, head string) error {
+// validateFailedStageRecoveries checks that every planned recovery matches the
+// repository and feature branch being shipped, without mutating any state.
+func validateFailedStageRecoveries(plans []*failedStageRecovery, repo, head string) error {
 	for _, rec := range plans {
 		if r := stages.NormalizeRepo(repo); r != "" && rec.cur.Repo != "" && !strings.EqualFold(r, rec.cur.Repo) {
 			return kernel.Invalid("Cannot ship %s: its stopped stage %q is on repository %s, not %s", rec.iss.Key, rec.cur.StageName, rec.cur.Repo, r)
@@ -2725,6 +2735,19 @@ func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*fail
 		if b := rec.cur.Branch; b != "" && head != "" && !isDefaultBranchName(b) && b != head {
 			return kernel.Invalid("Cannot ship %s: its stopped stage %q is on branch %q, not %q", rec.iss.Key, rec.cur.StageName, b, head)
 		}
+	}
+	return nil
+}
+
+// commitFailedStageRecoveries persists planned failed-stage recoveries after
+// all OpenPullRequest pre-flight checks (including base retargeting) have
+// passed. repo and head are what is being shipped: a stage that names another
+// repository or feature branch isn't recovered by it. A recovery that no
+// longer applies (the workflow was aborted or restarted since it was planned)
+// is an error, so the ship, which skipped the gate for it, stops.
+func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*failedStageRecovery, repo, head string) error {
+	if err := validateFailedStageRecoveries(plans, repo, head); err != nil {
+		return err
 	}
 	for _, rec := range plans {
 		why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", rec.cur.StageName)

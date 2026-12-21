@@ -647,10 +647,10 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 			name: "blind_plan_failed_shows_agent_ship_review_recovery",
 			stages: []map[string]any{{
 				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
-				"state": "failed", "blind": true,
+				"state": "failed", "blind": true, "action_hint": "ship_review",
 			}},
 			wantSub:   []string{"Plan", "[failed]", "Next:", "wp ship --review WP-2521"},
-			forbidSub: []string{"Unblock the stage", "Verify & Ship", "wp request ask"},
+			forbidSub: []string{"Unblock the stage", "Verify & Ship", "wp request ask", "wp stage abort"},
 		},
 		{
 			name: "blind_plan_person_failed_shows_concrete_escalation_guidance",

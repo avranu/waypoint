@@ -925,6 +925,10 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if !strings.Contains(gateFailedPerson, "wp stage abort WP-2396") || strings.Contains(gateFailedPerson, "wp request ask") {
 		t.Fatalf("failed blind ship gate for direct person must show abort/restart, got %q", gateFailedPerson)
 	}
+	vis.ActionHint = ComputeActionHint(failedRuns, vis)
+	if vis.ActionHint != ActionHintShipReview {
+		t.Fatalf("R-675: automated blind failed intermediate stage must compute ActionHint=%q, got %q", ActionHintShipReview, vis.ActionHint)
+	}
 	guideFailed := StatusGuidance([]StageRun{vis}, "WP-2396")
 	if !strings.Contains(guideFailed, "wp ship --review WP-2396") || strings.Contains(guideFailed, "wp request ask") {
 		t.Fatalf("R-675: automated blind failed status guidance must direct to wp ship --review, got %q", guideFailed)
@@ -1127,5 +1131,42 @@ func TestStatusGuidanceBlindFailedStageByCaller(t *testing.T) {
 	failed.ActionHint = ActionHintPersonStop
 	if got := StatusGuidance([]StageRun{failed}, "WP-1"); !strings.Contains(got, "wp request ask") {
 		t.Fatalf("agent person-stop guidance = %q", got)
+	}
+}
+
+// Audit #5526.2: A failed final stage whose StageID is not literally "ship"
+// (such as "verify_ship" from FromWorkflowSteps or a custom [plan, implement]
+// workflow) must be treated as human-gated everywhere, never emitting
+// ship_review or telling an agent to run wp ship --review.
+func TestFailedNonShipFinalStageRequiresPerson(t *testing.T) {
+	runs := []StageRun{
+		{ID: 10, StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateDone, Blind: true, ReviewEnabled: true},
+		{ID: 11, StageIndex: 1, StageID: "verify_ship", StageName: "Verify & Ship", State: StateFailed, Blind: true, ReviewEnabled: true},
+	}
+	if !RequiresPersonOnFailure(runs, 1) {
+		t.Fatalf("final stage verify_ship must require a person on failure")
+	}
+	if RequiresPersonOnFailure([]StageRun{
+		{ID: 10, StageIndex: 0, StageID: "plan", StageName: "Plan", State: StateFailed, Blind: true, ReviewEnabled: true},
+		{ID: 11, StageIndex: 1, StageID: "verify_ship", StageName: "Verify & Ship", State: StateSkipped, Blind: true, ReviewEnabled: true},
+	}, 0) {
+		t.Fatalf("non-final stage plan with automated failure must not require a person")
+	}
+	if hint := ComputeActionHint(runs, runs[1]); hint != ActionHintPersonStop {
+		t.Fatalf("ComputeActionHint(final verify_ship failed) = %q, want %q", hint, ActionHintPersonStop)
+	}
+	if gate := EvaluateShipGate(runs, "WP-2567", true); !strings.Contains(gate, "wp request ask") || strings.Contains(gate, "wp ship --review") {
+		t.Fatalf("EvaluateShipGate(final verify_ship failed) = %q, want person stop", gate)
+	}
+	if ref := FinishStageRefusal(runs, "WP-2567", true); !strings.Contains(ref, "wp request ask") || strings.Contains(ref, "wp ship --review") {
+		t.Fatalf("FinishStageRefusal(final verify_ship failed) = %q, want person stop", ref)
+	}
+	if guide := StatusGuidance(runs, "WP-2567"); strings.Contains(guide, "wp ship --review") || !strings.Contains(guide, "wp stage abort") {
+		t.Fatalf("unsanitized StatusGuidance(final verify_ship failed) = %q, want abort/restart only", guide)
+	}
+	san := runs[1]
+	san.ActionHint = ComputeActionHint(runs, runs[1])
+	if guide := StatusGuidance([]StageRun{san}, "WP-2567"); !strings.Contains(guide, "wp request ask") || strings.Contains(guide, "wp ship --review") {
+		t.Fatalf("sanitized StatusGuidance(final verify_ship failed) = %q, want person stop", guide)
 	}
 }

@@ -340,14 +340,14 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 		if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, authorModel) {
 			continue
 		}
-		// Skip concrete static models already known to be weaker than the
-		// reviewer so a stronger fallback later in the chain gets a turn.
-		if gwID == 0 || m.ProviderID != gwID {
-			if parsed := currentVersion(strength.Parse(m.Model, "")); parsed.Known() {
-				if v, reason := strength.Compare(parsed, revStrength); v == strength.Weaker {
-					skippedWeakWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", m.Model, reviewerModel, reason)
-					continue
-				}
+		// Skip concrete models (static or gateway) already known to be weaker
+		// than the reviewer so a stronger fallback later in the chain gets a
+		// turn. Virtual gateway routes ("review", "free") have Known() == false
+		// and stay in the chain.
+		if parsed := currentVersion(strength.Parse(m.Model, "")); parsed.Known() {
+			if v, reason := strength.Compare(parsed, revStrength); v == strength.Weaker {
+				skippedWeakWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", m.Model, reviewerModel, reason)
+				continue
 			}
 		}
 		chain = append(chain, m)
@@ -377,7 +377,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 	}
 
 	canRetry := !hasArbiterRetry(cur.Reflexion)
-	canFallback := cur.StageID != "ship" && idx != len(runs)-1
+	canFallback := !stages.IsFinalStage(runs, idx)
 
 	prompt, diff := s.buildStageArbiterPrompt(ctx, p, iss, runs, idx, cur, reviewerModel, auditID, findings, canRetry, canFallback)
 
@@ -451,10 +451,14 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			}
 			continue
 		}
-		// Drop the entry that answered, by its place in the chain (the answer's
-		// name need not be the entry's), so a later one gets a turn. Earlier
-		// entries stay: they may only have failed for now.
-		activeChain = slices.Delete(activeChain, end-1, end)
+		// Drop the entry (or batched virtual gateway routes) that answered, by
+		// their span in activeChain, so a later entry or concrete fallback gets
+		// a turn. Earlier entries stay: they may only have failed for now.
+		from := end - 1
+		if len(attempts) > 0 {
+			from = attempts[len(attempts)-1].chainFrom
+		}
+		activeChain = pruneWeakArbiterSpan(activeChain, from, end, used)
 	}
 
 	verdict := stageArbiterVerdict{
@@ -468,6 +472,42 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 		verdict.retryAfter = s.now().UTC().Add(defaultArbiterRetryBackoff)
 	}
 	return verdict
+}
+
+// pruneWeakArbiterSpan removes the entries in chain[from:end] responsible for
+// a rejected (weak or same-family) arbiter answer. When runChainAt batched
+// consecutive unpaid gateway entries and a virtual route answered with an
+// unlisted model name, all virtual-route entries in the batch are dropped in
+// one step while untouched concrete models stay in the chain to run standalone.
+func pruneWeakArbiterSpan(chain []ChainModel, from, end int, used ChainModel) []ChainModel {
+	if from < 0 {
+		from = 0
+	}
+	if end > len(chain) {
+		end = len(chain)
+	}
+	if from >= end {
+		return chain
+	}
+	if end-from == 1 {
+		return slices.Delete(chain, from, end)
+	}
+	out := make([]ChainModel, 0, len(chain))
+	out = append(out, chain[:from]...)
+	dropped := 0
+	for _, m := range chain[from:end] {
+		parsed := currentVersion(strength.Parse(m.Model, ""))
+		if !parsed.Known() || sameModel(m.Model, used.Model) {
+			dropped++
+			continue
+		}
+		out = append(out, m)
+	}
+	if dropped == 0 {
+		return slices.Delete(chain, from, end)
+	}
+	out = append(out, chain[end:]...)
+	return out
 }
 
 func (s *Service) buildStageArbiterPrompt(ctx context.Context, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, reviewerModel string, auditID int64, findings []string, canRetry, canFallback bool) (string, string) {
