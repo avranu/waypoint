@@ -5,11 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"slices"
 	"strings"
-
-	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
 // PRFilter narrows a pull request automation. The zero value acts on every
@@ -230,12 +229,13 @@ func (pr *PullRequest) changedLines() (int, bool) {
 
 // prFiles is what a pull request's diff said at one head.
 type prFiles struct {
-	Paths      []string          `json:"paths"`
-	Additions  int               `json:"additions"`
-	Deletions  int               `json:"deletions"`
-	FileLines  map[string]int    `json:"file_lines,omitempty"`
-	FileHashes map[string]string `json:"file_hashes,omitempty"`
-	TooLarge   bool              `json:"too_large,omitempty"`
+	Paths     []string       `json:"paths"`
+	Additions int            `json:"additions"`
+	Deletions int            `json:"deletions"`
+	FileLines map[string]int `json:"file_lines,omitempty"`
+	// FileChanges is each file's changed lines as changedSince reads them.
+	FileChanges map[string]string `json:"file_changes,omitempty"`
+	TooLarge    bool              `json:"too_large,omitempty"`
 }
 
 // loadCachedPRFiles populates pr's files from the head-keyed cache stored in
@@ -288,7 +288,7 @@ func (pr *PullRequest) applyFiles(pf prFiles) {
 	}
 	pr.files, pr.filesKnown = pf.Paths, true
 	pr.fileLines = pf.FileLines
-	pr.fileHashes = pf.FileHashes
+	pr.fileChanges = pf.FileChanges
 	pr.diffLines = pf.Additions + pf.Deletions
 	if pr.Additions == nil || pr.Deletions == nil {
 		pr.Additions, pr.Deletions = ptr(pf.Additions), ptr(pf.Deletions)
@@ -336,12 +336,13 @@ func diffFiles(diff string) prFiles {
 		pf.Additions, pf.Deletions = diffAddDel(diff)
 		return pf
 	}
+	changes := map[string][]string{}
 	for _, fd := range fds {
 		adds, dels := diffAddDel(fd.text)
 		pf.Additions += adds
 		pf.Deletions += dels
 		n := adds + dels
-		h := udiff.ChangeHash(fd.text)[:16]
+		ids := changedLineIDs(fd.text)
 		var seen []string
 		for _, p := range []string{fd.oldPath, fd.path} {
 			if p == "" || slices.Contains(seen, p) {
@@ -357,17 +358,59 @@ func diffFiles(diff string) prFiles {
 				}
 				pf.FileLines[p] += n
 			}
-			if pf.FileHashes == nil {
-				pf.FileHashes = map[string]string{}
-			}
-			if prev := pf.FileHashes[p]; prev != "" {
-				pf.FileHashes[p] = udiff.ChangeHash(prev + "\n" + h)[:16]
-			} else {
-				pf.FileHashes[p] = h
-			}
+			changes[p] = append(changes[p], ids...)
 		}
 	}
+	for p, ids := range changes {
+		if pf.FileChanges == nil {
+			pf.FileChanges = map[string]string{}
+		}
+		slices.Sort(ids)
+		pf.FileChanges[p] = strings.Join(ids, "")
+	}
 	return pf
+}
+
+// lineIDLen is the width of one changed line's id in prFiles.FileChanges.
+const lineIDLen = 8
+
+// changedLineIDs is a short id of each added or deleted line inside a unified
+// diff's hunks, its sign included.
+func changedLineIDs(diff string) []string {
+	var ids []string
+	inHunk := false
+	for l := range strings.SplitSeq(diff, "\n") {
+		switch {
+		case strings.HasPrefix(l, "diff --git "):
+			inHunk = false
+		case strings.HasPrefix(l, "@@"):
+			inHunk = true
+		case inHunk && (strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-")):
+			h := fnv.New32a()
+			_, _ = h.Write([]byte(l))
+			ids = append(ids, fmt.Sprintf("%0*x", lineIDLen, h.Sum32()))
+		}
+	}
+	return ids
+}
+
+// changedSince counts the changed lines one file's diff against base has that
+// an earlier one hadn't, and the other way round: what differs in the file
+// between the two heads, without what both already changed. Both are
+// FileChanges values (sorted ids).
+func changedSince(was, is string) int {
+	n := 0
+	for len(was) >= lineIDLen && len(is) >= lineIDLen {
+		switch c := strings.Compare(was[:lineIDLen], is[:lineIDLen]); {
+		case c == 0:
+			was, is = was[lineIDLen:], is[lineIDLen:]
+		case c < 0:
+			was, n = was[lineIDLen:], n+1
+		default:
+			is, n = is[lineIDLen:], n+1
+		}
+	}
+	return n + (len(was)+len(is))/lineIDLen
 }
 
 // diffAddDel counts the added and deleted lines inside hunks of a unified diff.

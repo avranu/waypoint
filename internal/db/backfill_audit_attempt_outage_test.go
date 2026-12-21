@@ -84,6 +84,11 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "config error"},
 		{Model: "gateway/audit", Job: 102, Round: 0, Outcome: "model", Error: "The audit through the gateway failed (server): spoofed"},
 	})
+	// 7: One outage attempt beside an ordinary failure: only the former is marked.
+	insertAudit(7, 10, "", "failed", 1797100000000, []backfillAttempt{
+		{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate limited"},
+		{Model: "claude/sonnet", Round: 0, Outcome: "timeout", Error: "timed out"},
+	})
 	// 4: Already has outage:true on one attempt (post-WP-2457) -> row must stay untouched.
 	insertAudit(4, 10, "", "failed", 1797600000000, []backfillAttempt{
 		{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate limited", Outage: true},
@@ -102,7 +107,7 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
-		t.Fatalf("run migration 0397: %v", err)
+		t.Fatalf("run migration 0400: %v", err)
 	}
 
 	readAttempts := func(id int64) []backfillAttempt {
@@ -138,6 +143,10 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 		if a.Outage {
 			t.Errorf("audit 3[%d] (%+v) outage = true, want false", i, a)
 		}
+	}
+
+	if got7 := readAttempts(7); len(got7) != 2 || !got7[0].Outage || got7[1].Outage {
+		t.Errorf("audit 7 = %+v, want only the busy attempt marked", got7)
 	}
 
 	got4 := readAttempts(4)

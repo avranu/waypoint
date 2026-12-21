@@ -492,13 +492,13 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 				if readFault(herr) {
 					s.log.WarnContext(ctx, "read unverified audit hold for park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
 				}
-			} else if churnHold {
-				if len(openFindings) == 0 && len(fs) == 0 {
-					parkedChurn = true
-				}
 			} else if len(openComments) == 0 && len(fs) > 0 && allIn(openFindings, fs) {
 				unverifiedFindings, unverifiedAudits = fs, as
 			}
+			// A park can be over both holds: each is recorded, and it lifts
+			// when both have cleared. A failed read leaves fs empty, so only
+			// a round with no open finding is taken to be over the churn.
+			parkedChurn = churnHold && allIn(openFindings, unverifiedFindings)
 		}
 	}
 	about := parkSubject(failed, conflict, comments, findings)
@@ -1275,14 +1275,21 @@ func (s *Service) parkChecksPassed(ctx context.Context, pr *PullRequest, r *Baby
 		map[bool]string{true: "it", false: "them"}[len(r.ParkedChecks) == 1])
 }
 
-// parkChurnCleared is the reply when the active PR churn hold that alone a
-// park was over is no longer active, else "" (WP-2289).
+// parkChurnCleared is the reply when the active PR churn hold a park was over
+// is no longer active, and neither is the unverified audit hold it was also
+// over (ParkedAuditVerify), else "" (WP-2289).
 func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *BabysitRound) string {
 	if !r.ParkedChurn {
 		return ""
 	}
 	if held, err := s.churnHeld(ctx, pr); err != nil || held {
 		return ""
+	}
+	if r.ParkedAuditVerify {
+		if findings, _, err := s.unverifiedAuditHoldFindings(ctx, pr); err != nil || len(findings) > 0 {
+			return ""
+		}
+		return "The PR churn hold and the unverified agent-marked audit hold it was parked over have both cleared."
 	}
 	return "The PR churn hold it was parked over is no longer active."
 }
@@ -1339,6 +1346,10 @@ func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *Pu
 	}
 	if len(findings) > 0 {
 		s.ensureVerifyingFollowUpAuditState(ctx, pr)
+		return ""
+	}
+	// Over a churn hold too: parkChurnCleared lifts it once both have cleared.
+	if r.ParkedChurn {
 		return ""
 	}
 	s.log.InfoContext(ctx, "babysit unparked: unverified audit hold cleared", "repo", pr.Repo, "number", pr.Number, "round", r.N)
