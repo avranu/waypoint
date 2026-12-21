@@ -719,7 +719,8 @@ func TestFootprintDueForALotOfLinesInRounds(t *testing.T) {
 		be, job := shippedEnv(t, 100)
 		be.finishPushing(job, true, []string{"app/login.go"}, c.lines)
 		be.pushMine("8888888bbbb")
-		be.sizedDiff("8888888bbbb", 100+c.lines, "app/login.go")
+		// A rewrite: the pull request's net diff stays the size it was.
+		be.sizedDiff("8888888bbbb", 100, "app/login.go")
 		why := be.footprintWhy()
 		if (why != "") != c.due || c.due && !strings.Contains(why, "its fix-up rounds changed 200 lines (it was 100 before them)") {
 			t.Errorf("%d lines: why = %q", c.lines, why)
@@ -757,7 +758,7 @@ func TestFootprintCountsRoundsAfterTheLastCheck(t *testing.T) {
 	}
 	be.finishPushing(jobs[2], true, []string{"app/more.go"}, 5)
 	be.pushMine("aaaaaaadddd")
-	be.sizedDiff("aaaaaaadddd", c[0].Lines+9, "app/login.go", "app/more.go")
+	be.sizedDiff("aaaaaaadddd", 3, "app/login.go", "app/xlsx.go", "app/more.go")
 	if why := be.footprintWhy(); !strings.Contains(why, "touched 1 new file") {
 		t.Fatalf("not due for a new file after the check: %q", why)
 	}
@@ -873,6 +874,16 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 		be.step()
 		if got := be.audits(); len(got) != 0 {
 			t.Fatalf("queued footprint audit despite clean net diff: %v", got)
+		}
+	})
+
+	t.Run("unreadable net diff leaves the rounds' own measure", func(t *testing.T) {
+		be := setupChurn(t)
+		be.sg.mu.Lock()
+		be.sg.diffErr = map[string]error{"9999999cccc": errDiffTooLarge}
+		be.sg.mu.Unlock()
+		if why := be.footprintWhy(); !strings.Contains(why, "touched 3 new files") || !strings.Contains(why, "changed 400 lines") {
+			t.Fatalf("why = %q, want the rounds' unscoped churn", why)
 		}
 	})
 
@@ -1004,6 +1015,9 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 		if jobs = be.jobs(); len(jobs) != 3 {
 			t.Fatalf("expected recovery round 3 after non-pushing fixed mark, got %d jobs (babysit: %+v)", len(jobs), be.babysit())
 		}
+		if p := be.jobInput(jobs[2]).Prompt; !strings.Contains(p, itoa64(fid)+".1") || !strings.Contains(p, "[marked fixed without a new commit]") {
+			t.Errorf("recovery round's packet omits the finding it is for:\n%s", p)
+		}
 
 		// If the recovery round ALSO exits without pushing or rejecting, it
 		// must NOT loop forever.
@@ -1040,6 +1054,7 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 			t.Fatal(err)
 		}
 		be.s.parkBabysit(be.ctx, b, be.pr(7), "unverified footprint fix", b.Rounds[0].Question, nil, false, nil, nil)
+		req := be.parkRequest(1)
 		if b = be.babysit(); b.State != BabysitNeedsPerson || !lastRound(b).ParkedAuditVerify {
 			t.Fatalf("babysit = %s round=%+v, want ParkedAuditVerify=true", b.State, lastRound(b))
 		}
@@ -1051,6 +1066,9 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 		be.s.CheckBabysits(be.ctx)
 		if b = be.babysit(); b.State == BabysitNeedsPerson {
 			t.Fatalf("still parked after footprint unverified hold cleared: %q", b.Wait)
+		}
+		if got := be.request(req.ID); got.State != RequestWithdrawn {
+			t.Fatalf("park request = %q, want withdrawn", got.State)
 		}
 	})
 }

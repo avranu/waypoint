@@ -1286,12 +1286,19 @@ func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullReque
 			findings = append(findings, unverified...)
 		}
 	}
-	// Also include the failed/limited verifying follow-up audit ID named by
-	// unverifiedHold ("wp audit rerun <id>") so a park question referencing
-	// that audit matches namesUnverifiedAudit and self-heals on retry (WP-2643).
+	// Also include the failed/limited verifying follow-up audits that
+	// unverifiedHold names ("wp audit rerun <id>") so a park question
+	// referencing one matches namesUnverifiedAudit and self-heals (WP-2643),
+	// also once a retry has taken its place.
 	if len(findings) > 0 {
-		if plan, ok := s.verifyRetryPlanFor(ctx, pr); ok && plan.auditID != 0 && !slices.Contains(audits, plan.auditID) {
-			audits = append(audits, plan.auditID)
+		failed, ferr := s.failedHeadAudits(ctx, pr)
+		if ferr != nil {
+			return nil, nil, ferr
+		}
+		for _, id := range failed {
+			if !slices.Contains(audits, id) {
+				audits = append(audits, id)
+			}
 		}
 	}
 	return findings, audits, nil
@@ -1575,6 +1582,40 @@ type verifyRetryPlan struct {
 	notBeforeMS int64    // the earliest the next retry starts
 }
 
+// failedHeadAudits are the audits of pr's change that ended failed or limited,
+// those a retry has since taken over from included.
+func (s *Service) failedHeadAudits(ctx context.Context, pr *PullRequest) ([]int64, error) {
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]bool{}
+	for _, h := range heads {
+		if h != "" {
+			keys[fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(h))] = true
+		}
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, request_key FROM code_audits
+		WHERE pr_id = ? AND purpose = '' AND status IN (?, ?) AND request_key LIKE 'pr-audit:%'
+		ORDER BY id`, pr.ID, AuditFailed, AuditLimited)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		var key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		if base, _, _ := strings.Cut(key, ":verify-retry:"); keys[base] {
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
+}
+
 // verifyAuditOutage reports whether an audit that ended in status never got a
 // model to do the work, so trying again later is all there is to do: it ended
 // limited, or it failed and, in its last pass over its models, some were out
@@ -1604,8 +1645,9 @@ func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	return outage
 }
 
-// verifyOutageRecordedAtMS is when WP-2457 (v0.195.0, PR #812) deployed
-// structured AuditAttempt.Outage recording. Audits ended before this timestamp
+// verifyOutageRecordedAtMS is when WP-2457 (PR #812) deployed structured
+// AuditAttempt.Outage recording: about an hour after its release, v0.195.0, was
+// tagged (2026-12-17 13:52 UTC). Audits ended before this timestamp
 // never wrote the outage key, so verifyAuditOutageAt recognizes Waypoint's own
 // pre-WP-2457 outage attempt formats for them while keeping post-WP-2457 audits
 // strictly on AuditAttempt.Outage (WP-2643).
@@ -1653,8 +1695,9 @@ func legacyAttemptOutage(x AuditAttempt) bool {
 	case "unavailable":
 		return strings.HasPrefix(x.Error, "no runner ") || x.Error == runnerUntakenError || x.Error == runnerSilentError
 	case "model":
-		return strings.HasPrefix(x.Model, GatewayCLI+"/") &&
-			(strings.Contains(x.Error, "failed (server):") || strings.Contains(x.Error, "cooling down"))
+		// A gateway server error, the only gateway_error recorded as an
+		// outage since.
+		return strings.HasPrefix(x.Model, GatewayCLI+"/") && strings.Contains(x.Error, "failed (server):")
 	}
 	return false
 }
@@ -3037,6 +3080,10 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 	return out
 }
 
+// footprintUnverifiedRounds is how many rounds may be given one footprint
+// finding marked fixed without a commit: its first and one recovery round.
+const footprintUnverifiedRounds = 2
+
 // footprintUnverifiedRetryable allows at most one recovery round when an
 // earlier non-pushing round marked a footprint finding fixed without advancing
 // the PR head (WP-2642), capped so it can never loop.
@@ -3054,7 +3101,7 @@ func footprintUnverifiedRetryable(rounds []BabysitRound, f TodoFinding) bool {
 			return false
 		}
 	}
-	return seen < 2
+	return seen < footprintUnverifiedRounds
 }
 
 type verifierAudit struct {

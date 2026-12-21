@@ -419,12 +419,16 @@ func TestLegacyPreWP2457OutageVerifyingAuditRecoversAutomatically(t *testing.T) 
 	if verifyAuditOutageAt(AuditFailed, legacy4340, postWP2457At.UnixMilli()) {
 		t.Fatal("post-WP-2457 audit without Outage flag must not match legacy string fallback")
 	}
+	if verifyAuditOutageAt(AuditFailed, legacy4340, verifyOutageRecordedAtMS) ||
+		!verifyAuditOutageAt(AuditFailed, legacy4340, verifyOutageRecordedAtMS-1) {
+		t.Fatal("the legacy fallback must end where AuditAttempt.Outage recording began")
+	}
 	legacyMixed := append(slices.Clone(legacy4340), AuditAttempt{Model: "claude/sonnet", Round: 1, Outcome: "timeout", Error: "timed out"})
 	if verifyAuditOutageAt(AuditFailed, legacyMixed, legacyAt.UnixMilli()) {
 		t.Fatal("pre-WP-2457 audit with a timeout in the last round must stay an ordinary failure")
 	}
 
-	t.Run("babysit and sweep auto-retry legacy exhausted verifying audit", func(t *testing.T) {
+	t.Run("sweep auto-retries legacy exhausted verifying audit", func(t *testing.T) {
 		be, id := limitedVerifyEnv(t)
 		pr := be.pr(7)
 		baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
@@ -471,6 +475,13 @@ func TestLegacyPreWP2457OutageVerifyingAuditRecoversAutomatically(t *testing.T) 
 // unverifiedAuditHoldFindings, clarify that job tokens lack audits.run, and
 // auto-retry + auto-unpark once providers recover.
 func TestParkedLegacyOutageAuditNamingFailedAuditIDAutoUnparks(t *testing.T) {
+	// The two sweeps run on their own clocks: either may retry the audit.
+	for name, auditsFirst := range map[string]bool{"babysit sweep first": false, "audits sweep first": true} {
+		t.Run(name, func(t *testing.T) { testParkedLegacyOutageUnparks(t, auditsFirst) })
+	}
+}
+
+func testParkedLegacyOutageUnparks(t *testing.T, auditsFirst bool) {
 	be, verifyID := limitedVerifyEnv(t)
 	legacyAt := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
 	legacyAttempts := []AuditAttempt{
@@ -526,9 +537,13 @@ func TestParkedLegacyOutageAuditNamingFailedAuditIDAutoUnparks(t *testing.T) {
 
 	before := len(be.audits())
 	be.setClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+	if auditsFirst {
+		be.s.CheckAudits(be.ctx)
+		be.s.Wait()
+	}
 	be.s.CheckBabysits(be.ctx)
 	if got := be.audits(); len(got) != before+1 {
-		t.Fatalf("CheckBabysits did not auto-retry parked legacy outage audit: %v", got)
+		t.Fatalf("the sweeps did not auto-retry parked legacy outage audit: %v", got)
 	}
 	if b = be.babysit(); !lastRound(b).ParkedAuditVerify {
 		t.Fatalf("ParkedAuditVerify not backfilled on parked legacy outage PR: %+v", lastRound(b))
