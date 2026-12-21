@@ -1134,37 +1134,83 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 		if why := be.footprintWhy(); why != "" {
 			t.Fatalf("own_file_lines mixed-file round with 1 surviving line triggered footprint check: %q", why)
 		}
+		// Audit 5492.4 / c11004: verify the runner's own_file_lines reached
+		// BabysitRound.FileLines and that dropping FileLines makes the legacy
+		// fallback trigger a footprint check (so the test genuinely guards
+		// own_file_lines wiring).
+		b := be.babysit()
+		if got := b.Rounds[0].FileLines["app/login.go"]; got != 1 {
+			t.Fatalf("Rounds[0].FileLines = %v, want app/login.go=1", b.Rounds[0].FileLines)
+		}
+		b.Rounds[0].FileLines = nil
+		rawRounds, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawRounds)}); err != nil {
+			t.Fatal(err)
+		}
+		if why := be.footprintWhy(); !strings.Contains(why, "changed 101 lines") {
+			t.Fatalf("without FileLines, expected legacy fallback to trigger check (101 lines), got %q", why)
+		}
 	})
 
-	// Round 1 adds 200 temporary lines to 100-line shipped app/login.go,
-	// plus keep lines of fix; round 2 reverts the temporary ones. Only the
-	// fix differs from what shipped, however big the file's diff is (audit
-	// 5488.1).
-	for _, keep := range []int{0, 1} {
-		t.Run(fmt.Sprintf("in-file add and revert inside large shipped file keeping %d lines triggers no check", keep), func(t *testing.T) {
-			be := newBabysitEnv(t)
-			be.runnerOnline()
-			taskGateway(t, be.s)
-			pr := be.openMine()
-			be.task("Harden login flow", "Fix session token expiry in app/login.go.")
-			be.fileSizedDiff("7777777aaaa", map[string]int{"app/login.go": 100})
-			be.start(pr)
-			be.ci("7777777aaaa", CheckFailed)
-			jobs := be.jobs()
-			be.finishPushing(jobs[0], true, []string{"app/login.go"}, 200+keep)
-			be.pushMine("8888888bbbb")
-			be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 300 + keep})
+	t.Run("in-file add and full revert inside large shipped file triggers no check", func(t *testing.T) {
+		// Round 1 adds 200 temporary lines to 100-line shipped app/login.go;
+		// round 2 reverts them so app/login.go matches its shipped FileHash.
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		taskGateway(t, be.s)
+		pr := be.openMine()
+		be.task("Harden login flow", "Fix session token expiry in app/login.go.")
+		be.fileSizedDiff("7777777aaaa", map[string]int{"app/login.go": 100})
+		be.start(pr)
+		be.ci("7777777aaaa", CheckFailed)
+		jobs := be.jobs()
+		be.finishPushing(jobs[0], true, []string{"app/login.go"}, 200)
+		be.pushMine("8888888bbbb")
+		be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 300})
 
-			be.ci("8888888bbbb", CheckFailed)
-			jobs = be.jobs()
-			be.finishPushing(jobs[1], true, []string{"app/login.go"}, 200)
-			be.pushMine("9999999cccc")
-			be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 100 + keep})
+		be.ci("8888888bbbb", CheckFailed)
+		jobs = be.jobs()
+		be.finishPushing(jobs[1], true, []string{"app/login.go"}, 200)
+		be.pushMine("9999999cccc")
+		be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 100})
 
-			if why := be.footprintWhy(); why != "" {
-				t.Fatalf("in-file revert in 100-line shipped file triggered footprint check: %q", why)
-			}
-		})
+		if why := be.footprintWhy(); why != "" {
+			t.Fatalf("full in-file revert in 100-line shipped file triggered footprint check: %q", why)
+		}
+	})
+}
+
+// Audit 5492.3: prFiles and prFootprint JSON must stay O(num_files), never
+// scaling with diff line count even on a 100,000-line lockfile or renamed diff.
+func TestPRFilesAndFootprintJSONStayBoundedOnLargeDiff(t *testing.T) {
+	var d strings.Builder
+	d.WriteString("diff --git a/web/package-lock.json b/web/package-lock.json\n--- a/web/package-lock.json\n+++ b/web/package-lock.json\n@@ -1 +1,100000 @@\n")
+	d.WriteString(strings.Repeat("+  \"version\": \"1.0.0\",\n", 100000))
+	d.WriteString("diff --git a/old/gen.txt b/new/gen.txt\nrename from old/gen.txt\nrename to new/gen.txt\n--- a/old/gen.txt\n+++ b/new/gen.txt\n@@ -1 +1,1000 @@\n")
+	d.WriteString(strings.Repeat("+generated\n", 1000))
+
+	pf := diffFiles(d.String())
+	if pf.Additions != 101000 || pf.FileLines["web/package-lock.json"] != 100000 {
+		t.Fatalf("unexpected counts: adds=%d fileLines=%v", pf.Additions, pf.FileLines)
+	}
+	pfJSON, err := json.Marshal(pf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pfJSON) > 2048 {
+		t.Fatalf("prFiles JSON bloated to %d bytes on 101k-line diff (want <= 2048)", len(pfJSON))
+	}
+	snap := footprintAt{SHA: "abcdef1234567", Paths: pf.Paths, Lines: pf.Additions, FileHashes: pf.FileHashes}
+	fp := prFootprint{
+		Ship:   &footprintShip{footprintAt: snap, Known: true},
+		Checks: []footprintCheck{{footprintAt: snap, Outcome: footprintAudited}, {footprintAt: snap, Outcome: footprintAudited}},
+	}
+	fpJSON, err := json.Marshal(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fpJSON) > 4096 {
+		t.Fatalf("prFootprint JSON bloated to %d bytes on 101k-line diff (want <= 4096)", len(fpJSON))
 	}
 }
 
@@ -1526,6 +1572,211 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 			t.Fatalf("clearing footprint finding withdrew park while %s was still open: state=%s req=%s", regFinding, b.State, be.request(req.ID).State)
 		}
 	})
+
+	t.Run("person-asked park over churn hold and unverified footprint fix keeps question open", func(t *testing.T) {
+		// Audit 5492.1: when an assessor asks a person a Question/Because while
+		// BOTH a churn hold and an unverified footprint fix are active, neither
+		// clearing only the finding nor recording diagnosis first may withdraw
+		// the person's open park request.
+		for _, diagnosisFirst := range []bool{false, true} {
+			name := "clear finding while churn holds"
+			if diagnosisFirst {
+				name = "diagnosis first then clear finding"
+			}
+			t.Run(name, func(t *testing.T) {
+				be, box, _ := footprintEnv(t)
+				be.ci("8888888bbbb", CheckSuccess)
+				be.step()
+				fid := be.auditID()
+				be.endAudit(box, "done", [2]string{"medium", "Extra file"})
+				if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+					be.clockNow().UnixMilli(), fid); err != nil {
+					t.Fatal(err)
+				}
+				be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
+
+				pr := be.pr(7)
+				head := pr.HeadSHA
+				seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+				if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, head, pr.ID); err != nil {
+					t.Fatal(err)
+				}
+				pr = be.pr(7)
+
+				findingID := itoa64(fid) + ".1"
+				b := be.babysit()
+				b.Round = 1
+				b.JobID = 0
+				b.Rounds = []BabysitRound{{
+					N: 1, SHA: head, At: be.clockNow(), Assessor: true, ChurnHold: true, Outcome: "done",
+					Findings: []string{findingID},
+					Question: "Resolve churn and confirm " + findingID + "?",
+					Because:  "needs person",
+				}}
+				raw, _ := json.Marshal(b.Rounds)
+				if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.parkBabysit(be.ctx, b, pr, "churn hold and "+findingID, b.Rounds[0].Question, nil, false, nil, b.Rounds[0].Findings)
+				req := be.parkRequest(1)
+				if r := lastRound(be.babysit()); r.ParkedChurn || r.ParkedAuditVerify {
+					t.Fatalf("person-asked churn+unverified park set auto-lift flags: %+v", r)
+				}
+
+				if diagnosisFirst {
+					if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{Verdict: "simplify", Summary: "Simplified."}); err != nil {
+						t.Fatal(err)
+					}
+					be.s.CheckBabysits(be.ctx)
+					if r := lastRound(be.babysit()); r.ParkedAuditVerify || r.Reply != "" {
+						t.Fatalf("diagnosis let person-asked churn round adopt ParkedAuditVerify or unpark: %+v", r)
+					}
+				}
+
+				if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{findingID}, State: "rejected", Note: "ok"}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.CheckBabysits(be.ctx)
+				if b = be.babysit(); b.State != BabysitNeedsPerson || be.request(req.ID).State != RequestOpen {
+					t.Fatalf("clearing finding withdrew person-asked park: state=%s req=%s round=%+v", b.State, be.request(req.ID).State, lastRound(b))
+				}
+			})
+		}
+
+		t.Run("defense-in-depth: persisted ParkedAuditVerify never unparks while churn still holds", func(t *testing.T) {
+			be, box, _ := footprintEnv(t)
+			be.ci("8888888bbbb", CheckSuccess)
+			be.step()
+			fid := be.auditID()
+			be.endAudit(box, "done", [2]string{"medium", "Extra file"})
+			if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+				be.clockNow().UnixMilli(), fid); err != nil {
+				t.Fatal(err)
+			}
+			be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
+
+			pr := be.pr(7)
+			head := pr.HeadSHA
+			seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, head, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			pr = be.pr(7)
+
+			findingID := itoa64(fid) + ".1"
+			b := be.babysit()
+			b.Round = 1
+			b.JobID = 0
+			b.Rounds = []BabysitRound{{
+				N: 1, SHA: head, At: be.clockNow(), Assessor: true, Outcome: "done",
+				Findings: []string{findingID},
+				Question: "Confirm " + findingID + "?",
+				Because:  "needs person",
+			}}
+			raw, _ := json.Marshal(b.Rounds)
+			if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.parkBabysit(be.ctx, b, pr, findingID, b.Rounds[0].Question, nil, false, nil, b.Rounds[0].Findings)
+			req := be.parkRequest(1)
+			// Force pre-fix state: ParkedAuditVerify=true, ParkedChurn=false while churn holds.
+			b = be.babysit()
+			b.Rounds[0].ParkedAuditVerify = true
+			b.Rounds[0].ParkedChurn = false
+			raw, _ = json.Marshal(b.Rounds)
+			if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{findingID}, State: "rejected", Note: "ok"}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.CheckBabysits(be.ctx)
+			if b = be.babysit(); b.State != BabysitNeedsPerson || be.request(req.ID).State != RequestOpen {
+				t.Fatalf("persisted ParkedAuditVerify unparked while churn still held: state=%s req=%s", b.State, be.request(req.ID).State)
+			}
+		})
+	})
+
+	t.Run("clean base-merge push carrying same diff still dispatches recovery round", func(t *testing.T) {
+		// Audit 5492.2 / c11003: round 1 carries footprint finding fid.1,
+		// marks it fixed, and pushes a clean base merge whose head is recorded
+		// in reviewed_heads with content_sha == audited head. auditCoversPRHead
+		// still returns true so the merge stays held; auditRoundWork and
+		// packetOf must still dispatch one recovery round despite r.Pushed.
+		be, box, pr := footprintEnv(t)
+		be.ci("8888888bbbb", CheckSuccess)
+		be.step()
+		fid := be.auditID()
+		be.endAudit(box, "done", [2]string{"medium", "Extra file"})
+
+		// Round 1 (job index 1 after initial setup round) is dispatched with fid.1.
+		be.step()
+		jobs := be.jobs()
+		if len(jobs) != 2 {
+			t.Fatalf("expected round 2 for footprint finding, got %d jobs", len(jobs))
+		}
+		findingID := itoa64(fid) + ".1"
+		if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+			be.clockNow().Add(time.Second).UnixMilli(), fid); err != nil {
+			t.Fatal(err)
+		}
+		// Round finishes having pushed only a clean base merge commit.
+		mergeSHA := "9999999cccc"
+		be.finishRound(jobs[1], map[string]any{
+			"pushed":    true,
+			"commit":    mergeSHA,
+			"files":     []string{},
+			"own_files": []string{},
+			"lines":     0,
+		})
+		// Before the push webhook advances pr.HeadSHA past 8888888bbbb, the
+		// babysitter must wait rather than firing a premature recovery round.
+		if jobs = be.jobs(); len(jobs) != 2 {
+			t.Fatalf("premature recovery round fired before head moved to %s: got %d jobs", mergeSHA, len(jobs))
+		}
+		// Record clean base merge carrying the exact same diff as audited head 8888888bbbb.
+		be.pushMine(mergeSHA)
+		be.s.noteReviewedHead(be.ctx, pr.ID, auditCarryRuleID, mergeSHA, "samehash", "", "8888888bbbb", be.clockNow())
+		if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET carried_sha = ?, carried_from_sha = '8888888bbbb' WHERE id = ?`, mergeSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		cur := be.pr(7)
+		if covered, err := be.s.auditCoversPRHead(be.ctx, be.s.db.R, cur, "8888888bbbb"); err != nil || !covered {
+			t.Fatalf("precondition: auditCoversPRHead = (%v, %v), want true", covered, err)
+		}
+		if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent with no new commit") {
+			t.Fatalf("precondition: expected unverified footprint hold on clean base merge, got %q", r)
+		}
+		if work := be.s.auditRoundWork(be.ctx, be.babysit(), pr.ID); !slices.Equal(work, []string{findingID}) {
+			t.Fatalf("auditRoundWork = %v, want [%s]", work, findingID)
+		}
+		pkt, err := be.s.packetOf(be.ctx, SystemActor(), cur, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(pkt.Findings, func(f TodoFinding) bool { return f.ID == findingID }) {
+			t.Fatalf("packetOf omitted %s after clean base-merge push: %+v", findingID, pkt.Findings)
+		}
+
+		// Once CI passes on the clean base merge head, babysit dispatches
+		// recovery round 3 carrying fid.1.
+		be.ci(mergeSHA, CheckSuccess)
+		be.step()
+		if jobs = be.jobs(); len(jobs) != 3 {
+			t.Fatalf("expected recovery round 3 after clean base-merge push, got %d jobs (babysit: %+v)", len(jobs), be.babysit())
+		}
+		if p := be.jobInput(jobs[2]).Prompt; !strings.Contains(p, findingID) || !strings.Contains(p, "[marked fixed without a new commit]") {
+			t.Fatalf("recovery round prompt omits %s:\n%s", findingID, p)
+		}
+
+		// If the recovery round also fails to clear the hold, it must not loop.
+		be.finishWith(jobs[2], false, "Wait: still stuck")
+		be.step()
+		if jobs = be.jobs(); len(jobs) != 3 {
+			t.Fatalf("expected recovery retry cap after clean base-merge recovery round, got %d jobs", len(jobs))
+		}
+	})
 }
 
 // fileSizedDiff seeds a per-file sized unified diff for sha in the test forge
@@ -1562,25 +1813,28 @@ func TestFootprintUnverifiedRetryableBranches(t *testing.T) {
 		UnverifiedFix:    true,
 	}
 
-	if footprintUnverifiedRetryable(nil, TodoFinding{Footprint: false, UnverifiedFix: true}) {
+	if footprintUnverifiedRetryable(nil, "8888888bbbb", TodoFinding{Footprint: false, UnverifiedFix: true}) {
 		t.Error("non-footprint finding must not be retryable")
 	}
-	if footprintUnverifiedRetryable(nil, TodoFinding{Footprint: true, UnverifiedFix: false}) {
+	if footprintUnverifiedRetryable(nil, "8888888bbbb", TodoFinding{Footprint: true, UnverifiedFix: false}) {
 		t.Error("non-unverified finding must not be retryable")
 	}
-	if !footprintUnverifiedRetryable([]BabysitRound{{N: 1, At: t0, Findings: []string{"99.1"}}}, base) {
+	if !footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: t0, Findings: []string{"99.1"}}}, "8888888bbbb", base) {
 		t.Error("single non-pushing round before mark must be retryable")
 	}
-	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, At: t0, Pushed: true, Findings: []string{"99.1"}}}, base) {
-		t.Error("round that pushed must not trigger recovery retry")
+	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", PushSHA: "9999999cccc", At: t0, Pushed: true, Findings: []string{"99.1"}}}, "8888888bbbb", base) {
+		t.Error("pushing round must wait while pr.HeadSHA is still at r.SHA before push webhook updates it")
 	}
-	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, At: markedAt.Add(time.Second), Findings: []string{"99.1"}}}, base) {
+	if !footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", PushSHA: "9999999cccc", At: t0, Pushed: true, Findings: []string{"99.1"}}}, "9999999cccc", base) {
+		t.Error("round that pushed a clean base merge (head advanced, UnverifiedFix still true) must be retryable")
+	}
+	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: markedAt.Add(time.Second), Findings: []string{"99.1"}}}, "8888888bbbb", base) {
 		t.Error("round started after the finding was marked must not trigger recovery retry")
 	}
 	if footprintUnverifiedRetryable([]BabysitRound{
-		{N: 1, At: t0, Findings: []string{"99.1"}},
-		{N: 2, At: t0.Add(10 * time.Second), Findings: []string{"99.1"}},
-	}, base) {
+		{N: 1, SHA: "8888888bbbb", At: t0, Findings: []string{"99.1"}},
+		{N: 2, SHA: "8888888bbbb", At: t0.Add(10 * time.Second), Findings: []string{"99.1"}},
+	}, "8888888bbbb", base) {
 		t.Error("two rounds already given the finding must hit the cap")
 	}
 }

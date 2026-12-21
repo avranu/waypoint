@@ -397,8 +397,9 @@ func TestOutageRetryThatCannotStartStaysTheSameOutage(t *testing.T) {
 	})
 }
 
-// applyOutageBackfill runs migration 0397 against be's test DB, simulating an
-// upgrade on a database that holds pre-WP-2457 failed verifying audits.
+// applyOutageBackfill runs the outage backfill migration against be's test DB,
+// simulating an upgrade on a database that holds pre-WP-2457 failed verifying
+// audits.
 func applyOutageBackfill(t *testing.T, be *bsEnv) {
 	t.Helper()
 	sqlBytes, err := os.ReadFile("../db/migrations/0400_backfill_audit_attempt_outage.sql")
@@ -406,14 +407,14 @@ func applyOutageBackfill(t *testing.T, be *bsEnv) {
 		t.Fatal(err)
 	}
 	if _, err := be.s.db.W.Exec(string(sqlBytes)); err != nil {
-		t.Fatalf("apply migration 0397: %v", err)
+		t.Fatalf("apply outage backfill migration: %v", err)
 	}
 }
 
 // WP-2643: verifying follow-up audits that failed before an instance upgraded
 // to WP-2457 (such as ImageInn#34 audit #4340 on 2026-12-13, or a self-hosted
 // instance that upgraded on 2026-12-18) have AuditAttempt.Outage backfilled
-// once by migration 0397 so verifyAuditOutage stays strictly on Outage and
+// once by the outage backfill migration so verifyAuditOutage stays strictly on Outage and
 // CheckAudits retries them automatically without any human running wp audit rerun.
 func TestLegacyPreWP2457OutageVerifyingAuditRecoversAutomatically(t *testing.T) {
 	legacy4340 := []AuditAttempt{
@@ -453,12 +454,12 @@ func TestLegacyPreWP2457OutageVerifyingAuditRecoversAutomatically(t *testing.T) 
 				}
 			}
 
-			// Before migration 0397 runs, legacy records without Outage are exhausted.
+			// Before the backfill migration runs, legacy records without Outage are exhausted.
 			if plan, ok := be.s.verifyRetryPlanFor(be.ctx, be.pr(7)); !ok || plan.outage || !plan.exhausted {
 				t.Fatalf("before migration: plan = %+v (ok=%v), want outage=false exhausted=true", plan, ok)
 			}
 
-			// Applying migration 0397 backfills Outage regardless of finished_at timestamp.
+			// Applying the backfill migration sets Outage regardless of finished_at timestamp.
 			applyOutageBackfill(t, be)
 
 			plan, ok := be.s.verifyRetryPlanFor(be.ctx, be.pr(7))

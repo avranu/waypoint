@@ -537,12 +537,13 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	// A diagnosis answers neither a person's question nor a request.
 	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks
 	// A verifying follow-up audit or person confirmation answers a park over
-	// unverified agent-marked fixes: always for a rest, and for a person's
-	// question only when the question or reason names one of those unverified
-	// findings or audits so unrelated questions are never withdrawn (WP-2349,
-	// audit 4298.1).
+	// unverified agent-marked fixes: always for a rest (paired with ParkedChurn
+	// when a churn hold is also active), and for a person's question only when
+	// no churn hold is active and the question or reason names one of those
+	// unverified findings or audits so neither churn-held nor unrelated
+	// questions are ever withdrawn (WP-2349, audit 4298.1, audit 5492.1).
 	r.ParkedAuditVerify = len(unverifiedFindings) > 0 && len(r.WaitsOn) == 0 &&
-		(!asks || namesUnverifiedAudit(question+"\n"+why, unverifiedFindings, unverifiedAudits))
+		(!asks || (!churnHold && namesUnverifiedAudit(question+"\n"+why, unverifiedFindings, unverifiedAudits)))
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
 	}
@@ -1314,6 +1315,7 @@ func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *Pu
 	}
 	if !r.ParkedAuditVerify {
 		if len(findings) == 0 || r.Parked == "" || len(r.WaitsOn) > 0 || r.ParkedChurn ||
+			(r.ChurnHold && !resting(r)) ||
 			len(r.ParkedOn) > 0 || len(r.ParkedChecks) > 0 ||
 			len(r.Checks) > 0 || r.Conflict || len(r.Comments) > 0 {
 			return ""
@@ -1348,8 +1350,13 @@ func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *Pu
 		s.ensureVerifyingFollowUpAuditState(ctx, pr)
 		return ""
 	}
-	// Over a churn hold too: parkChurnCleared lifts it once both have cleared.
+	// Over a churn hold too: parkChurnCleared lifts a double-hold rest once
+	// both have cleared, and an active churn hold never lets an audit verify
+	// lift withdraw a park on its own (audit 5492.1).
 	if r.ParkedChurn {
+		return ""
+	}
+	if held, herr := s.churnHeld(ctx, pr); herr != nil || held {
 		return ""
 	}
 	s.log.InfoContext(ctx, "babysit unparked: unverified audit hold cleared", "repo", pr.Repo, "number", pr.Number, "round", r.N)

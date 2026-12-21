@@ -16,9 +16,10 @@ type backfillAttempt struct {
 	Outage  bool   `json:"outage,omitempty"`
 }
 
-// 0397 backfills AuditAttempt.Outage on pre-WP-2457 failed PR audits once at
-// upgrade time so verifyAuditOutage reads only the structured Outage flag
-// without runtime string heuristics or a hard-coded deploy timestamp (WP-2643).
+// The outage backfill migration sets AuditAttempt.Outage on pre-WP-2457 failed
+// PR audits once at upgrade time so verifyAuditOutage reads only the structured
+// Outage flag without runtime string heuristics or a hard-coded deploy
+// timestamp (WP-2643).
 func TestBackfillAuditAttemptOutage(t *testing.T) {
 	ctx := context.Background()
 	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "w.db"))

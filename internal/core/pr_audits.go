@@ -1636,7 +1636,8 @@ func (s *Service) failedHeadAudits(ctx context.Context, pr *PullRequest) ([]int6
 // refused the task, or was passed over, says nothing either way. Nor does
 // Fable being out (refusedEscalation): the model the chain names ran next.
 // Historical pre-WP-2457 outage attempts are backfilled once at upgrade time
-// (migration 0397, WP-2643) so runtime code reads only AuditAttempt.Outage.
+// (the outage backfill migration, WP-2643) so runtime code reads only
+// AuditAttempt.Outage.
 func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	if status == AuditLimited {
 		return true
@@ -3019,6 +3020,8 @@ func (s *Service) findingsToDo(ctx context.Context, id int64, footprint bool) ([
 func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []string {
 	var out []string
 	held := map[int64]bool{}
+	headSHA := ""
+	headLoaded := false
 	for _, f := range s.auditTodo(ctx, prID) {
 		if _, ok := held[f.Audit]; !ok {
 			held[f.Audit] = s.roundHoldsAudit(ctx, f.Audit)
@@ -3034,7 +3037,13 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 			continue
 		}
 		if f.Footprint && f.UnverifiedFix {
-			retryable := footprintUnverifiedRetryable(b.Rounds, f)
+			if !headLoaded {
+				headLoaded = true
+				if pr, err := s.prByID(ctx, s.db.R, prID); err == nil && pr != nil {
+					headSHA = pr.HeadSHA
+				}
+			}
+			retryable := footprintUnverifiedRetryable(b.Rounds, headSHA, f)
 			if retryable {
 				out = append(out, f.ID)
 			}
@@ -3053,9 +3062,15 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 const footprintUnverifiedRounds = 2
 
 // footprintUnverifiedRetryable allows at most one recovery round when an
-// earlier non-pushing round marked a footprint finding fixed without advancing
-// the PR head (WP-2642), capped so it can never loop.
-func footprintUnverifiedRetryable(rounds []BabysitRound, f TodoFinding) bool {
+// earlier round marked a footprint finding fixed without changing the PR diff
+// (no push, or a clean base merge whose head still carries the audited diff
+// via sameChangeHeads, WP-2642, audit 5492.2). When a round pushed, it waits
+// until headSHA advances past r.SHA so a push-webhook race before pr.HeadSHA
+// updates never fires a premature recovery round; once headSHA has moved on
+// and UnverifiedFix is still true (gated by auditCoversPRHead), recovery is
+// allowed. seen < footprintUnverifiedRounds and r.At.After(*f.At) bound
+// retries so it can never loop.
+func footprintUnverifiedRetryable(rounds []BabysitRound, headSHA string, f TodoFinding) bool {
 	if !f.Footprint || !f.UnverifiedFix {
 		return false
 	}
@@ -3065,7 +3080,10 @@ func footprintUnverifiedRetryable(rounds []BabysitRound, f TodoFinding) bool {
 			continue
 		}
 		seen++
-		if r.Pushed || (f.At != nil && r.At.After(*f.At)) {
+		if f.At != nil && r.At.After(*f.At) {
+			return false
+		}
+		if r.Pushed && (headSHA == "" || r.SHA == "" || kernel.SameSHA(headSHA, r.SHA)) {
 			return false
 		}
 	}
@@ -3580,7 +3598,7 @@ func renderFindings(b *strings.Builder, all []TodoFinding) {
 		fmt.Fprintf(b, "\n## Changes beyond the task (%d), from footprint check #%d\n", len(creep), creep[0].Audit)
 		b.WriteString("Fix-up rounds grew the PR past what it shipped with; a model says the task doesn't need these. Check each against the task and the PR's net diff against its base: undo it (file it with `wp new` if it's worth doing), commit the change, and `wp audit mark ID fixed`; if no code edit is needed (already reverted, already on the base branch, or needed by the task), run `wp audit mark ID rejected -m WHY --evidence TEXT` — only mark `fixed` when pushing a new commit.\n")
 		if slices.ContainsFunc(creep, func(f TodoFinding) bool { return f.UnverifiedFix }) {
-			b.WriteString("Findings marked `[marked fixed without a new commit]` are holding the merge because an agent marked them `fixed` without pushing a commit after the footprint check read this head: either commit and push the real undo, or re-mark each false positive/already-reverted finding with `wp audit mark ID rejected -m WHY --evidence TEXT`.\n")
+			b.WriteString("Findings marked `[marked fixed without a new commit]` are holding the merge because an agent marked them `fixed` without pushing a code change after the footprint check read this head (including clean base merges that leave the diff unchanged): either commit and push the real undo, or re-mark each false positive/already-reverted finding with `wp audit mark ID rejected -m WHY --evidence TEXT`.\n")
 		}
 		writeFindings(b, creep)
 	}

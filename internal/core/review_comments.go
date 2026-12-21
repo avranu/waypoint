@@ -1890,7 +1890,7 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 				// A footprint recovery round is for a finding an earlier round
 				// was given (WP-2642), as auditRoundWork offers it.
 				return f.startsRound() && slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) }) &&
-					!footprintUnverifiedRetryable(b.Rounds, f)
+					!footprintUnverifiedRetryable(b.Rounds, pr.HeadSHA, f)
 			})
 		}
 	}
