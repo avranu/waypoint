@@ -288,8 +288,7 @@ func classifyTransientArbiterError(err error, attempts []ModelAttempt, now time.
 						strings.Contains(m, "too many requests") || strings.Contains(m, "quota") ||
 						strings.Contains(m, "usage exceeded") || strings.Contains(m, "overloaded") ||
 						strings.Contains(m, "upstream request failed") || strings.Contains(m, "capacity") ||
-						strings.Contains(m, "bad gateway") || strings.Contains(m, "temporarily unavailable") ||
-						strings.Contains(m, "try again") || strings.Contains(m, "retry after"))) {
+						strings.Contains(m, "bad gateway") || strings.Contains(m, "temporarily unavailable"))) {
 				return true, now.Add(defaultArbiterRetryBackoff)
 			}
 		} else {
@@ -404,7 +403,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 		}
 
 		var ans stageArbiterAnswer
-		used, attempts, err := s.runChain(callCtx, activeChain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
+		used, end, attempts, err := s.runChainAt(callCtx, activeChain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
 		if err != nil {
 			transient, retryAfter := classifyTransientArbiterError(err, attempts, s.now().UTC())
 			if !transient && retriedWeakGateway {
@@ -440,8 +439,9 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 		if used.Model != "" && !slices.Contains(excludedExact, used.Model) {
 			excludedExact = append(excludedExact, used.Model)
 		}
-		fromGateway := gwID != 0 && used.ProviderID == gwID
-		if fromGateway {
+		// The gateway picks behind one entry, so ask it once more with a higher
+		// bar and the weak model excluded.
+		if gwID != 0 && used.ProviderID == gwID && !retriedWeakGateway {
 			retriedWeakGateway = true
 			// If the gateway served a model that Waypoint ranks below the bar
 			// (e.g. Tier-1 deepseek-flash against trustedAuditBar), raise the
@@ -449,22 +449,12 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			if routing.weakest == trustedAuditBar || routing.weakest == reviewFloorBar {
 				routing.weakest = strongVerifierBar
 			}
-		} else {
-			// Remove the static entry that answered weakly and try remaining entries.
-			next := activeChain[:0]
-			removed := false
-			for _, m := range activeChain {
-				if !removed && m.ProviderID == used.ProviderID && (m.Model == used.Model || strings.EqualFold(m.Model, used.Model)) {
-					removed = true
-					continue
-				}
-				next = append(next, m)
-			}
-			if !removed && len(next) > 0 {
-				next = next[1:]
-			}
-			activeChain = next
+			continue
 		}
+		// Drop the entry that answered, by its place in the chain (the answer's
+		// name need not be the entry's), so a later one gets a turn. Earlier
+		// entries stay: they may only have failed for now.
+		activeChain = slices.Delete(activeChain, end-1, end)
 	}
 
 	verdict := stageArbiterVerdict{

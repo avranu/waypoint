@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -3670,6 +3671,93 @@ func TestStageArbiterRetriesWeakGatewayModelAndClassifiesCooldownErrors(t *testi
 		rt2, _ := reqBodies[1]["routing"].(map[string]any)
 		if rt2["weakest"] != "gemini-4-neon" {
 			t.Fatalf("retry routing.weakest = %v, want gemini-4-neon", rt2["weakest"])
+		}
+		if ex := fmt.Sprint(rt2["exclude"], reqBodies[1]["exclude"]); !strings.Contains(ex, "deepseek-v4.1-flash") {
+			t.Fatalf("retry doesn't exclude the weak model: %v", reqBodies[1])
+		}
+	})
+
+	// A weak answer drops the entry that gave it, whatever name it answered
+	// under, and keeps one that only failed for now.
+	t.Run("weak_answer_under_another_name_keeps_the_entry_that_failed_for_now", func(t *testing.T) {
+		a, _, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		llm := &stageArbiterMockLLM{
+			served: "gemini-2-flash", // neither entry's name
+			errs:   []error{&llmError{status: http.StatusServiceUnavailable}},
+			answer: `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"ok","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "gemini-4-neon", "grok-4.7-high")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Plan detail"}},
+		})
+		e.s.Wait()
+		llm.mu.Lock()
+		defer llm.mu.Unlock()
+		want := []string{"gemini-4-neon", "grok-4.7-high", "gemini-4-neon"}
+		if !slices.Equal(llm.models, want) {
+			t.Fatalf("models asked = %v, want %v", llm.models, want)
+		}
+	})
+
+	t.Run("gateway_that_stays_weak_gives_way_to_a_later_entry", func(t *testing.T) {
+		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		var mu sync.Mutex
+		var asked []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			model, _ := body["model"].(string)
+			mu.Lock()
+			asked = append(asked, model)
+			mu.Unlock()
+			served := model
+			if model == "review" {
+				served = "numes/deepseek/deepseek-v4.1-flash:free"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(servedModelHeader, served)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": served,
+				"choices": []map[string]any{{"message": map[string]any{
+					"content": `{"decision":"fallback_ship","claims_verified":true,"blocking_defects_remain":false,"reason":"r","guidance":"g","followups":[]}`,
+				}}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatalf("EnsureLLMGateway: %v", err)
+		}
+		name, kind, base, key := "static-prov", "openai", srv.URL+"/v1", "sk-test"
+		prov, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{Name: &name, Kind: &kind, BaseURL: &base, APIKey: &key})
+		if err != nil {
+			t.Fatalf("CreateAIProvider: %v", err)
+		}
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", e.s.gatewayID(e.ctx), "review", []ChainModel{{ProviderID: prov.ID, Model: "gemini-4-neon"}}); err != nil {
+			t.Fatalf("SetAITask review: %v", err)
+		}
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "gateway/opencode/muse-ember-1.1-free"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Plan detail"}},
+		})
+		e.s.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if want := []string{"review", "review", "gemini-4-neon"}; !slices.Equal(asked, want) {
+			t.Fatalf("models asked = %v, want %v", asked, want)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].State != StructuredStageFallback {
+			t.Fatalf("stage = %q, want fallback_ship from the static entry", runs[0].State)
 		}
 	})
 
