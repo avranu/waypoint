@@ -1032,7 +1032,7 @@ steers or clears one in effect.
     past lag_alert_m minutes); env.updated is live-only. Webhooks can subscribe to env.*.
 ## Review gate, CI and merging (WP-D21)
 
-    POST /projects/{key}/pulls {repo, head, base, title, body, body_inputs, draft, ready, issue, for, also, urgent, review, reason, force, head_time, message, summary, stacked_on}
+    POST /projects/{key}/pulls {repo, head, base, title, body, body_inputs, draft, ready, issue, for, also, urgent, review, reason, force, head_time, message, summary, stacked_on, allow_duplicate}
                                      open a pull request from a pushed branch (wp pr open, wp ship). Without
                                      base, the first of stacked_on (the branches head was built on, nearest
                                      first) with a pull request open is the base, else the default branch; the
@@ -1080,13 +1080,13 @@ steers or clears one in effect.
                                      checking: the forge said "no" to mergeable but is still working it out after a
                                      push or a base move (WP-138); not a conflict until a read 90 s or more after
                                      the change repeats it (or 15 min pass)
-    POST /pulls/{id}/merge {style, delete_branch, title, message, when_ready, head}
+    POST /pulls/{id}/merge {style, delete_branch, title, message, when_ready, allow_duplicate, head}
                                      merge a ready pull request (style merge|squash|rebase, default the
                                      repo's; delete_branch defaults to true; the head it checked is passed to
                                      the forge; with head, only if that is still its head). With when_ready it
                                      is armed instead and merged the moment it is ready. → {merged, armed,
                                      reasons[], sha}. Editors (agents too) may arm with when_ready; agents
-                                     merge immediately only pull requests they wrote. Audited
+                                     merge immediately only pull requests they wrote or own. Audited
     DELETE /pulls/{id}/merge         take merge-when-ready off (editors, agents too)
     POST|DELETE /pulls/{id}/after/{number}?repo=owner/name
                                      merge only after pull request {number} (its own repo by default, same
@@ -1133,16 +1133,22 @@ steers or clears one in effect.
     GET /pulls/{id}/todo             the work packet: {checks[] (failed, with excerpts), conflict, rebase, comments[] (not dealt
                                      with, each with code: ±4 lines at the head), text}. Reads the review comments from the forge
     POST /review-comments/ack {ids, verdict, note}
-                                     a verdict on review comments: accepted 👍, rejected 👎, partial 😕, needs_person 😕 (note
-                                     required but for accepted; it is posted as a reply). Agents can't change a person's verdict
-                                     or one that needs a person. → the comments
+                                     a verdict on review comments (ids: c12, or #280/f280 for a bot finding's comments):
+                                     accepted 👍, rejected 👎, partial 😕, deferred 👀, needs_person 😕 (note required except
+                                     accepted; posted as a reply). Agents can't change a person's verdict, a merged/closed PR,
+                                     or an already-settled comment without reopening first. → the comments
     POST /review-comments/fixed {ids, note, sha}
-                                     they are fixed: 🎉, thread resolved, a reply only with a note (always on a relayed or body
-                                     finding, or a comment copied from GitHub). With sha not yet the head:
-                                     fixing 🚀 until the next push
+                                     they are fixed: 🎉, thread resolved, and a reply naming the commit (`Fixed in <sha>`)
+                                     plus any note. With sha not yet the head: fixing 🚀 until the next push. Agents can't
+                                     mark merged/closed PRs or overwrite settled comments (accepted/partial/fixing → fixed ok)
+    POST /review-comments/dismiss {ids, note}
+                                     batch dismissal (agents must give a note): 👎 (👀 if note defers), explanation reply
+                                     batched into one review, linked finding dismissed, person's inline thread left open
     POST /review-comments/{id}/dismiss {note}
-                                     nothing to do about it (agents must give a note)
-    POST /findings/{id}/dismiss {note}   a finding stops blocking the gate (agents must give a note; 👎 on the forge does too)
+                                     single-comment dismissal (same behaviour as POST /review-comments/dismiss)
+    POST /findings/{id}/dismiss {note}   a finding stops blocking the gate, syncs its linked comments, posts 👎 + reply on
+                                     inline threads or a PR comment for body-placed findings (agents require note; refused
+                                     on merged/closed PRs, settled findings, or person-held comments)
     POST /findings/{id}/reopen       undo a dismissal, withdrawal or resolution
     GET /branches?project=KEY        branches pushed in the last 30 days that no merged or closed pull request
                                      has finished: {repo, branch, head_sha, pushed_at, pusher, ci, pr{id,number,
@@ -1151,6 +1157,10 @@ steers or clears one in effect.
     GET /worklog/quota-skips?project=KEY&days=30&rows=1
                                      low-quota adversarial review skips, disabled-repo fallbacks, and mid-turn
                                      quota exhaustion impact metrics (WP-1081)
+    GET /worklog/coverage?project=KEY&days=30&rows=1
+                                     merged-PR final-head review coverage by stakes tier, grouped skipped/
+                                     interrupted/failed review round reasons, and per-repo review_gate config
+                                     (WP-2519)
     PATCH /projects/{key}/repos/{id} {auto_merge: bool, required_checks: [..], review_wait_minutes: 0..1440,
                                      quiet_minutes: 0..1440, external_reviewers: [login|context],
                                      line_candidates: bool (the merge line tests on a candidate branch)} (owners;

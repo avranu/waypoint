@@ -46,7 +46,7 @@ func TestTaskTagMakesPRUrgent(t *testing.T) {
 		t.Errorf("opened again after --off: %+v %v", again, err)
 	}
 
-	viaFor, err := e.s.OpenPullRequest(e.ctx, agent, OpenPRInput{Project: p.Key, Head: "fix-ci-2", Title: "Again", For: tagged.Key})
+	viaFor, err := e.s.OpenPullRequest(e.ctx, agent, OpenPRInput{Project: p.Key, Head: "fix-ci-2", Title: "Again", For: tagged.Key, AllowDuplicate: true})
 	if err != nil || !viaFor.Pull.Urgent {
 		t.Errorf("tagged task named by For: %+v %v", viaFor, err)
 	}

@@ -344,6 +344,7 @@ type Service struct {
 	heldLooked       sync.Map // by pull request id, its last heldLook (raiseWhileHeld, dispatchRound)
 	shipLocks        keyedLocks
 	branchLocks      namedLocks
+	issueOpenLocks   namedLocks
 	objectiveLocks   keyedLocks
 	objectiveWatched atomic.Int64
 	heldChecks       sync.Map

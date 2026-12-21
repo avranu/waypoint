@@ -356,23 +356,27 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 	if why != "" {
 		return true, s.stopShip(ctx, r, in, why)
 	}
-	if id := s.openPROfBranch(ctx, bp); id != 0 {
-		var repo string
-		var number int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT repo, number FROM pull_requests WHERE id = ?`, id).Scan(&repo, &number); err != nil {
+	id, err := s.openPROfBranchErr(ctx, bp)
+	if err != nil {
+		return true, err
+	}
+	var openRepo, notOurs string
+	var openNum int
+	if id != 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT repo, number FROM pull_requests WHERE id = ?`, id).Scan(&openRepo, &openNum); err != nil {
 			return true, err
 		}
-		keys, err := s.pullTaskKeys(ctx, repo, number)
+		keys, err := s.pullTaskKeys(ctx, openRepo, openNum)
 		if err != nil {
 			return true, err
 		}
 		if r.issueID == 0 {
 			if len(keys) > 0 {
-				return true, s.stopShip(ctx, r, in, fmt.Sprintf("%s#%d is already open from %s and is linked to %s, so Waypoint didn't arm or babysit it or take it over", repo, number, bp.Branch, strings.Join(keys, ", ")))
+				notOurs = fmt.Sprintf("%s#%d is already open from %s and is linked to %s, so Waypoint didn't arm or babysit it or take it over", openRepo, openNum, bp.Branch, strings.Join(keys, ", "))
 			}
 			var by string
-			if s.db.R.QueryRowContext(ctx, `SELECT agent FROM pull_requests WHERE id = ?`, id).Scan(&by) == nil && by != "" && by != in.agent {
-				return true, s.stopShip(ctx, r, in, fmt.Sprintf("%s#%d is already open from %s by %s, so Waypoint didn't arm or babysit it or take it over", repo, number, bp.Branch, by))
+			if notOurs == "" && s.db.R.QueryRowContext(ctx, `SELECT agent FROM pull_requests WHERE id = ?`, id).Scan(&by) == nil && by != "" && by != in.agent {
+				notOurs = fmt.Sprintf("%s#%d is already open from %s by %s, so Waypoint didn't arm or babysit it or take it over", openRepo, openNum, bp.Branch, by)
 			}
 		} else {
 			if len(keys) == 0 {
@@ -391,9 +395,29 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 				if len(keys) > 0 {
 					owner = "is linked to " + strings.Join(keys, ", ")
 				}
-				return true, s.stopShip(ctx, r, in, fmt.Sprintf("%s#%d is already open from %s and %s, not to %s, so Waypoint didn't arm or babysit it or take it over", repo, number, bp.Branch, owner, r.key))
+				notOurs = fmt.Sprintf("%s#%d is already open from %s and %s, not to %s, so Waypoint didn't arm or babysit it or take it over", openRepo, openNum, bp.Branch, owner, r.key)
 			}
 		}
+	}
+	if notOurs != "" {
+		// The newest pull request open from the branch isn't the ship's, and
+		// the ship stops there. One of its own may be open from it too (into
+		// another base, recorded earlier): on a branch that moved after the
+		// review that one is at the unreviewed commit, and is disarmed before
+		// the stop (WP-2546).
+		if reviewed {
+			moved, _, err := s.branchMovedSinceReview(ctx, actor, r, bp)
+			if err != nil {
+				return true, err
+			}
+			if moved {
+				sh.pin = s.reviewedHead(ctx, r, bp)
+				if _, err := s.disarmMovedBranchPRs(ctx, sh); err != nil {
+					return true, err
+				}
+			}
+		}
+		return true, s.stopShip(ctx, r, in, notOurs)
 	}
 	if reviewed {
 		moved, tip, err := s.branchMovedSinceReview(ctx, actor, r, bp)
@@ -401,15 +425,24 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 			return true, err
 		}
 		if moved {
-			// When the mark check failed on the commit the session shipped,
-			// route through reviewAgain in holdOnly mode so findings that need
-			// Round N+1 advance cleanly with lineage instead of restarting,
-			// while still refusing to create any PR on the unchecked commit.
-			if tip != "" && bp.ShippedHeadSHA != "" && sameSHA(tip, bp.ShippedHeadSHA) && s.checkDidntRun(ctx, r.id) != "" {
+			// Disarm any recorded open PRs on the branch that do not belong to
+			// another task before either holdOnly or startOverAfterMove runs
+			// (WP-2546).
+			sh.pin = s.reviewedHead(ctx, r, bp)
+			opened, err := s.disarmMovedBranchPRs(ctx, sh)
+			if err != nil {
+				return true, err
+			}
+			// When the mark check failed on the commit the session shipped and
+			// no owned PR is open yet, route through reviewAgain in holdOnly
+			// mode so findings that need Round N+1 advance cleanly with lineage
+			// instead of restarting, while still refusing to create any PR on
+			// the unchecked commit.
+			if opened == "" && tip != "" && bp.ShippedHeadSHA != "" && sameSHA(tip, bp.ShippedHeadSHA) && s.checkDidntRun(ctx, r.id) != "" {
 				sh.holdOnly, sh.holdHead = true, tip
 				return false, nil
 			}
-			return true, s.startOverAfterMove(ctx, r, in, bp, "", tip)
+			return true, s.startOverAfterMove(ctx, r, in, bp, opened, tip)
 		}
 	}
 	return false, nil
@@ -643,7 +676,8 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if bp.Stacked != "" {
 		base, stackedOn = bp.Asked, []string{bp.Stacked}
 	}
-	headSHA := s.reviewedHead(ctx, r, bp)
+	sh.pin = s.reviewedHead(ctx, r, bp)
+	headSHA := sh.pin
 	if sh.holdOnly && sh.holdHead != "" {
 		headSHA = sh.holdHead
 	}
@@ -689,8 +723,11 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
-		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
+		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent, AllowDuplicate: bp.AllowDuplicate,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
+	}
+	if reviewed && !sh.holdOnly && sh.pin != "" {
+		in2.expectedHeadSHA = sh.pin
 	}
 	if sh.quotaSkipped {
 		// Strictly zero tokens when shipping a low-quota skipped round (WP-1081).
@@ -733,15 +770,42 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if err != nil {
 		return true, err
 	}
-	if sh.holdOnly && res.Held == "" {
-		if res.Stopped != "" {
-			return true, s.stopShipWith(ctx, r, in, res.Stopped, "review loop hit cap without converging", "review cap reached on an unchecked commit")
+	if res.HeadMoved != "" {
+		// Nothing was opened; disarm any recorded open pull requests on the
+		// branch before restarting (WP-2546).
+		opened, err := s.disarmMovedBranchPRs(ctx, sh)
+		if err != nil {
+			return true, err
 		}
-		return true, s.startOverAfterMove(ctx, r, in, bp, "", sh.holdHead)
+		return true, s.startOverAfterMove(ctx, r, in, bp, opened, res.HeadMoved)
+	}
+	if sh.holdOnly {
+		opened, err := s.disarmMovedBranchPRs(ctx, sh)
+		if err != nil {
+			return true, err
+		}
+		if res.Held == "" {
+			if res.Stopped != "" {
+				return true, s.stopShipWith(ctx, r, in, res.Stopped, "review loop hit cap without converging", "review cap reached on an unchecked commit")
+			}
+			return true, s.startOverAfterMove(ctx, r, in, bp, opened, sh.holdHead)
+		}
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
-	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
-		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
+	// The pull request isn't at the commit the review read: the forge said so
+	// (HeadUnverified, which a recorded head_sha the forge named no successor
+	// for can't answer, audit 5093.1) or the record does. It is disarmed
+	// whether or not the ship goes on, and never reaches shipArm.
+	if reviewed && res.Pull != nil && res.Held == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || res.HeadUnverified || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
+		if err := s.disarmMovedHead(ctx, sh, res.Pull.ID, res.Existing); err != nil {
+			return true, err
+		}
+		if _, err := s.disarmMovedBranchPRs(ctx, sh); err != nil {
+			return true, err
+		}
+		if res.Stopped == "" {
+			return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
+		}
 	}
 	if res.Stopped != "" && res.Pull != nil {
 		body := fmt.Sprintf("Waypoint opened %s#%d, then stopped: %s. It is recorded, not armed and not watched; the task was left as it is.", res.Pull.Repo, res.Pull.Number, res.Stopped)
@@ -755,6 +819,107 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	}
 	sh.res = res
 	return false, nil
+}
+
+// disarmMovedHead keeps Merge automatically off the pull request of a reviewed
+// ship whose head isn't the commit the review read (sh.pin), and takes off an
+// arm placed before that head was known. A person's arm is kept only on one
+// open before this ship (existing) whose record itself shows the moved head,
+// when they armed after it arrived: a record still at the reviewed commit, or
+// at none, doesn't know when the branch moved. A failure is the ship's
+// error, so it is tried again and the round doesn't end with the arm still
+// on (audit 5093.2).
+func (s *Service) disarmMovedHead(ctx context.Context, sh *shipRun, prID int64, existing bool) error {
+	cur, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		return fmt.Errorf("read the pull request whose head moved after its review: %w", err)
+	}
+	keepAfter := int64(0)
+	if existing && cur.headAt != nil && cur.HeadSHA != "" && sh.pin != "" && !sameSHA(cur.HeadSHA, sh.pin) {
+		keepAfter = cur.headAt.UnixMilli()
+	}
+	if err := s.declineAutoArmAfter(ctx, sh.actor, prID, keepAfter); err != nil {
+		return fmt.Errorf("take merge when ready off %s#%d, whose head moved after its review: %w", cur.Repo, cur.Number, err)
+	}
+	return nil
+}
+
+// disarmMovedBranchPRs disarms every already-recorded open or draft same-repo
+// pull request on (bp.Repo, bp.Branch) that does not belong to another task
+// (WP-2546). Unrecorded forge-only PRs synced later are tracked separately in
+// WP-2638.
+//
+// Returns "repo#number" for the first recorded pull request disarmed for this
+// ship, or "" when none is recorded.
+func (s *Service) disarmMovedBranchPRs(ctx context.Context, sh *shipRun) (string, error) {
+	r, bp := sh.r, sh.bp
+	repo := bp.Repo
+	if repo == "" && bp.Project != "" {
+		repos, err := s.ListProjectRepos(ctx, sh.actor, bp.Project)
+		if err != nil {
+			return "", err
+		}
+		if len(repos) == 1 {
+			repo = repos[0].Repo
+		}
+	}
+	if repo == "" || bp.Branch == "" {
+		return "", nil
+	}
+	type recPR struct {
+		id     int64
+		repo   string
+		number int
+		url    string
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, repo, number, url FROM pull_requests
+		WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft')
+			AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+		ORDER BY id DESC`, repo, bp.Branch)
+	if err != nil {
+		return "", err
+	}
+	var recorded []recPR
+	for rows.Next() {
+		var item recPR
+		if err := rows.Scan(&item.id, &item.repo, &item.number, &item.url); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		recorded = append(recorded, item)
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	opened := ""
+	for _, item := range recorded {
+		keys, err := s.pullTaskKeysForURL(ctx, item.repo, item.number, item.url)
+		if err != nil {
+			return "", err
+		}
+		if len(keys) > 0 && (r.issueID == 0 || !slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) })) {
+			continue
+		}
+		if r.issueID != 0 && item.url != "" {
+			var unlinked bool
+			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, r.issueID, item.url).Scan(&unlinked); err != nil {
+				return "", err
+			}
+			if unlinked {
+				continue
+			}
+		}
+		if err := s.disarmMovedHead(ctx, sh, item.id, true); err != nil {
+			return "", err
+		}
+		if opened == "" {
+			opened = fmt.Sprintf("%s#%d", item.repo, item.number)
+		}
+	}
+	return opened, nil
 }
 
 // shipArm arms the pull request, babysits it, posts the ship's message on
@@ -817,7 +982,7 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					}
 					notes = append(notes, "wasn't armed because "+whyUnarmed)
 				}
-			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
+			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin, AllowDuplicate: bp.AllowDuplicate}); err != nil {
 				notes = append(notes, "couldn't arm it: "+err.Error())
 			} else if mr != nil && mr.ByHand {
 				notes = append(notes, "wasn't armed: "+strings.Join(mr.Reasons, "; "))
@@ -1842,11 +2007,16 @@ func (s *Service) openPROfBranchErr(ctx context.Context, bp *beforePR) (int64, e
 // link counts by the pull request's address (a task linked by wp ship or by
 // hand) or as the forge's own pull link.
 func (s *Service) pullTaskKeys(ctx context.Context, repo string, number int) ([]string, error) {
+	return s.pullTaskKeysForURL(ctx, repo, number, "")
+}
+
+func (s *Service) pullTaskKeysForURL(ctx context.Context, repo string, number int, url string) ([]string, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.key || '-' || i.number FROM external_links el
 		JOIN issues i ON i.id = el.issue_id JOIN projects p ON p.id = i.project_id
 		WHERE (el.kind = 'pull' AND el.repo = ? COLLATE NOCASE AND el.number = ?)
 		   OR el.url IN (SELECT pr.url FROM pull_requests pr WHERE pr.repo = ? COLLATE NOCASE AND pr.number = ?)
-		ORDER BY 1`, repo, number, repo, number)
+		   OR (? != '' AND el.url = ?)
+		ORDER BY 1`, repo, number, repo, number, url, url)
 	if err != nil {
 		return nil, err
 	}

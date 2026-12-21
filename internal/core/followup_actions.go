@@ -351,6 +351,9 @@ func (c *StepCtx) tellBySocket(x *AgentSession, m *SessionMessage) error {
 				WHERE id = ? AND (finished_at IS NULL OR finished_at < ?)`, x.ID, posted); err != nil {
 				return err
 			}
+			if err := forgetPromptBeforePost(c.Ctx, t, x.ID, posted); err != nil {
+				return err
+			}
 			t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m.ID, "via": via}))
 		}
 		return nil

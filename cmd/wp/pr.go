@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,9 +21,11 @@ wp ship opens one, arms it and babysits it: Waypoint merges it when CI and
 the review gate (waypoint/review) are green, and sends a fresh session for
 failures and review comments. wp pr wait N exits 0 ready/merged, 1 check
 failed, 2 conflicts, 3 review, 4 timeout. A false-positive finding: wp pr
-dismiss ID -m WHY.`,
+dismiss ID -m WHY. Replacing a PR: wp pr supersede N --by M (atomic — never
+comment "superseded" and close separately on the forge).`,
 	examples: []string{"wp pr", "wp pr show 12", "wp pr check 12", "wp pr log 12", "wp pr wait 12 --merge", "wp pr todo 12", `wp pr ack c3 --reject -m "the caller validates it"`,
 		"wp pr fixed c4", "wp pr comments 12", `wp pr reply c5 -m "done in 3f2a9c1"`, `wp pr resolve c5 -m "done in 3f2a9c1"`, "wp pr merge 12 --when-ready --style squash", "wp pr merge 12",
+		"wp pr supersede 12 --by 15",
 		`wp pr dismiss 280 -m "the browser loads it as a subresource; the CSP only applies to documents"`},
 	run: cmdPRList,
 }
@@ -59,8 +62,11 @@ func init() {
 		prAfterCmd,
 		prSupersedeCmd,
 		prDiagnoseCmd,
-		{name: "dismiss", args: "FINDING|ID... -m NOTE [--evidence TEXT]", summary: "dismiss a finding or comment so it stops blocking (281, AUDIT.N like 12.1, or c14)",
-			examples: []string{`wp pr dismiss 281 282 c14 -m "the caller validates it"`, `wp pr dismiss 12.1 -m "the caller holds the lock" --evidence "internal/x.go:40 takes the lock before the call"`}, run: cmdPRDismiss},
+		{name: "dismiss", aliases: []string{"reject"}, args: "ID... -m NOTE [--evidence TEXT]", summary: "dismiss (reject) findings or comments: 👎, a reply, the thread resolved, the reviewer told (281, AUDIT.N like 12.1, c14)",
+			about: `One command does it all: Waypoint reacts 👎, replies with your note, resolves a finding's thread where the forge allows
+and records the verdict, whichever id you give (c14 a review comment, 281 a bot's finding, 12.1 a carried audit finding).
+Several c ids go to the forge as one review. A person's own comment is answered and left open for them.`,
+			examples: []string{`wp pr dismiss 281 282 c14 c15 -m "the caller validates it"`, `wp pr reject c14 -m "out of scope: filed as WP-512"`, `wp pr dismiss 12.1 -m "the caller holds the lock" --evidence "internal/x.go:40 takes the lock before the call"`}, run: cmdPRDismiss},
 		{name: "reopen", args: "FINDING|ID...", summary: "reopen a dismissed or resolved finding or comment (280, AUDIT.N like 12.1, or c12)",
 			examples: []string{"wp pr reopen 280", "wp pr reopen 12.1", "wp pr reopen c12"}, run: cmdPRReopen},
 		prReviewCmd,
@@ -597,6 +603,7 @@ func cmdPRMerge(c *cli, args []string) error {
 	repo := fs.String("repo", "", "the `REPO` (owner/name), if the number is ambiguous")
 	whenReady := fs.Bool("when-ready", false, "merge as soon as it is ready")
 	disarm := fs.Bool("disarm", false, "take merge when ready off")
+	allowDuplicate := fs.Bool("allow-duplicate", false, "arm even if a linked issue already has another non-stacked open pull request in the same repo")
 	style := fs.String("style", "", "`STYLE`: merge, squash or rebase (default: the repo's)")
 	keep := fs.Bool("keep-branch", false, "don't delete the branch afterwards")
 	msg := fs.String("message", "", "the commit `MESSAGE` body")
@@ -618,7 +625,7 @@ func cmdPRMerge(c *cli, args []string) error {
 			c.println(fmt.Sprintf("%s#%d no longer merges when ready.", d.Repo, d.Number))
 			return nil
 		}
-		body := map[string]any{"when_ready": *whenReady, "style": *style, "title": *title, "message": *msg}
+		body := map[string]any{"when_ready": *whenReady, "allow_duplicate": *allowDuplicate, "style": *style, "title": *title, "message": *msg}
 		if *keep {
 			body["delete_branch"] = false
 		}
@@ -700,37 +707,112 @@ func cmdPRDismiss(c *cli, args []string) error {
 	if len(pos) == 0 {
 		return c.usage("give a finding number (280), carried audit finding (12.1), or review comment id (c14)")
 	}
-	return c.each(listArgs(pos), false, func(arg string) error {
-		if strings.HasPrefix(strings.ToLower(arg), "c") {
-			if *evidence != "" {
-				return c.usage("--evidence is for an audit finding (AUDIT.N, like 12.1); a review comment (%s) takes only -m", arg)
-			}
-			raw, err := c.call("POST", "/api/v1/review-comments/"+arg+"/dismiss", map[string]string{"note": *note})
+	list := listArgs(pos)
+	refs, err := c.reviewRefs(list)
+	if err != nil {
+		return err
+	}
+	if *evidence != "" {
+		if len(refs.comments) > 0 {
+			return c.usage("--evidence is for an audit finding (AUDIT.N, like 12.1); a review comment (%s) takes only -m", refs.comments[0])
+		}
+		if len(refs.findings) > 0 {
+			return c.usage("--evidence is for an audit finding (AUDIT.N, like 12.1); a bot's finding (%d) takes only -m", refs.findings[0])
+		}
+	}
+	// Every review comment goes in one call, so the replies to their threads
+	// are one review on the forge, not one per comment.
+	var steps []cliStep
+	if len(refs.comments) > 0 {
+		comments := refs.comments
+		steps = append(steps, cliStep{
+			label: strings.Join(comments, ", "),
+			run: func() error {
+				raw, err := c.call("POST", "/api/v1/review-comments/dismiss", map[string]any{"ids": comments, "note": *note})
+				if err != nil {
+					return err
+				}
+				return c.emit(raw, func() string { return "Dismissed " + strings.Join(comments, ", ") + "." })
+			},
+		})
+	}
+	for _, arg := range list {
+		if isCommentRef(arg) {
+			continue
+		}
+		arg := arg
+		steps = append(steps, cliStep{
+			label: arg,
+			run: func() error {
+				if ref, ok := auditFindingRef(arg); ok {
+					raw, err := c.markAuditFinding(ref, "rejected", *note, *evidence)
+					if err != nil {
+						return err
+					}
+					return c.emit(raw, func() string { return fmt.Sprintf("Dismissed finding %s: it no longer blocks the gate.", ref) })
+				}
+				id, err := c.findingArg(arg)
+				if err != nil {
+					return err
+				}
+				return c.dismissBotFinding(id, *note)
+			},
+		})
+	}
+	return c.eachStep(steps)
+}
+
+// dismissBotFinding dismisses a bot's finding by its number: the same
+// outcome as dismissing its review comment (👎, the reply, the verdict, the
+// feedback to the reviewer; WP-2619).
+func (c *cli) dismissBotFinding(id int64, note string) error {
+	raw, err := c.call("POST", fmt.Sprintf("/api/v1/findings/%d/dismiss", id), map[string]string{"note": note})
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string { return fmt.Sprintf("Dismissed finding #%d: it no longer blocks the gate.", id) })
+}
+
+// isCommentRef says whether an id names a review comment (c14).
+func isCommentRef(arg string) bool { return strings.HasPrefix(strings.ToLower(arg), "c") }
+
+// reviewRefs are the review items a command's ids name, by kind.
+type reviewRefs struct {
+	comments []string // review comments, as typed (c14)
+	findings []int64  // a bot's findings (280, #280)
+	audits   []string // carried audit findings (12.1)
+}
+
+// reviewRefs sorts ids by what they name: c14 is a review comment, 12.1 a
+// carried audit finding, 280 or #280 a bot's finding. wp pr dismiss, ack and
+// fixed all take any of them (WP-2619).
+func (c *cli) reviewRefs(ids []string) (reviewRefs, error) {
+	var r reviewRefs
+	for _, arg := range ids {
+		switch ref, ok := auditFindingRef(arg); {
+		case isCommentRef(arg):
+			r.comments = append(r.comments, arg)
+		case ok:
+			r.audits = append(r.audits, ref)
+		default:
+			id, err := c.findingArg(arg)
 			if err != nil {
-				return err
+				return r, err
 			}
-			return c.emit(raw, func() string { return fmt.Sprintf("Dismissed %s.", arg) })
+			r.findings = append(r.findings, id)
 		}
-		if ref, ok := auditFindingRef(arg); ok {
-			raw, err := c.markAuditFinding(ref, "rejected", *note, *evidence)
-			if err != nil {
-				return err
-			}
-			return c.emit(raw, func() string { return fmt.Sprintf("Dismissed finding %s: it no longer blocks the gate.", ref) })
-		}
-		id, err := c.findingArg(arg)
-		if err != nil {
-			return err
-		}
-		if *evidence != "" {
-			return c.usage("--evidence is for an audit finding (AUDIT.N, like 12.1); a bot's finding (%s) takes only -m", arg)
-		}
-		raw, err := c.call("POST", fmt.Sprintf("/api/v1/findings/%d/dismiss", id), map[string]string{"note": *note})
-		if err != nil {
-			return err
-		}
-		return c.emit(raw, func() string { return fmt.Sprintf("Dismissed finding #%d: it no longer blocks the gate.", id) })
-	})
+	}
+	return r, nil
+}
+
+// serverIDs are the ids the review-comment routes take: comments as typed,
+// bot findings as f280 (the comments that finding is).
+func (r reviewRefs) serverIDs() []string {
+	ids := slices.Clone(r.comments)
+	for _, f := range r.findings {
+		ids = append(ids, fmt.Sprintf("f%d", f))
+	}
+	return ids
 }
 
 func cmdPRReopen(c *cli, args []string) error {

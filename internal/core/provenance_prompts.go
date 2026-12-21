@@ -18,6 +18,10 @@ import (
 // a trusted interactive session UserPromptSubmit hook.
 const PromptOriginInteractiveHook = "interactive_hook"
 
+// T3DelegatedTaskMark is the canonical harness prefix for T3 Code's
+// delegated-task wakeup notifications (WP-2536).
+const T3DelegatedTaskMark = "Delegated task node:delegated-task:"
+
 // HumanPrompt is a server-verified, verbatim human prompt captured from an
 // interactive coding session and linked to an item an agent wrote during that
 // turn (WP-2352). It is attached strictly on the server from the calling
@@ -46,7 +50,17 @@ var (
 
 	// t3UserRequestWrapRE unwraps Antigravity/ACP's T3 Code wrapper around a
 	// verified human prompt once non-human headers have already been ruled out.
-	t3UserRequestWrapRE = lazyre.New(`(?s)^<t3_code_instructions>.*?</t3_code_instructions>\s*<user_request>\s*(.*?)\s*</user_request>(?:\s*<runtime_info>.*?</runtime_info>)?\s*$`)
+	t3UserRequestWrapRE = lazyre.New(`(?s)^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?<user_request>\s*(.*?)\s*</user_request>(?:\s*<runtime_info>.*?</runtime_info>)?\s*$`)
+
+	// t3DelegatedTaskWakeupRE matches the header T3 Code's parent-thread wakeup
+	// prompt starts with when an async delegate_task child completes or fails
+	// (WP-2536). It reads text whose lines are kept apart (promptLines), and
+	// the header is one line: the task's id, its title in brackets (which may
+	// hold one more pair, "(Review (v2): details)"), the child thread and a
+	// status. A person's prompt that starts "Delegated task #12 (auth) failed."
+	// and quotes ") in child thread thr-1 [failed]" paragraphs later is theirs,
+	// not a wakeup (audit 5223.3).
+	t3DelegatedTaskWakeupRE = lazyre.New(`^(?:<t3_code_instructions>(?s:.*?)</t3_code_instructions>\s*)?(?:<user_request>\s*)?(?:Delegated task node:delegated-task:|Delegated task \S+(?: \((?:[^()\n]|\([^()\n]*\))*\))? in child thread \S+ \[[a-zA-Z0-9_-]+\])`)
 
 	// extraNonHumanPromptPrefixes are harness/agent-to-agent/automation
 	// prompt prefixes beyond HarnessPromptMarks that must never be treated as
@@ -63,11 +77,55 @@ var (
 	}
 )
 
+// unwrapT3UserRequest strips any pasted_content wrapper and T3 Code's
+// optional <t3_code_instructions>/<user_request>/<runtime_info> envelope.
+func unwrapT3UserRequest(text string) string {
+	p := strings.TrimSpace(pasteText(text))
+	if p == "" {
+		return ""
+	}
+	if m := t3UserRequestWrapRE.FindStringSubmatch(p); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return p
+}
+
+// promptLines normalises text a line at a time (NormalisePrompt) and joins the
+// lines that aren't empty with "\n", so a pattern can tell what one line of a
+// prompt says from what a later paragraph says.
+func promptLines(text string) string {
+	lines := strings.Split(text, "\n")
+	out := lines[:0:0]
+	for _, l := range lines {
+		if l = NormalisePrompt(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// isDelegatedTaskWakeup reports whether text is a T3 Code delegated-task
+// wakeup notification delivered back to the parent thread when an async
+// delegate_task child completes or fails (WP-2536).
+func isDelegatedTaskWakeup(text string) bool {
+	p := promptLines(pasteText(text))
+	if p == "" {
+		return false
+	}
+	if t3DelegatedTaskWakeupRE.MatchString(p) {
+		return true
+	}
+	if inner := promptLines(unwrapT3UserRequest(text)); inner != "" && inner != p {
+		return t3DelegatedTaskWakeupRE.MatchString(inner)
+	}
+	return false
+}
+
 // isTransientBackgroundNotification reports whether prompt is a background
 // shell/task completion notification within the current turn rather than a
 // brand-new prompt from another agent or automation.
 func isTransientBackgroundNotification(text string) bool {
-	p := NormalisePrompt(pasteText(text))
+	p := NormalisePrompt(unwrapT3UserRequest(text))
 	return strings.HasPrefix(p, "<task-notification>")
 }
 
@@ -81,7 +139,7 @@ func IsNonHumanPrompt(text string) bool {
 	if p == "" {
 		return false
 	}
-	if IsDelegatedPrompt(p) || t3SystemPromptRE.MatchString(p) {
+	if IsDelegatedPrompt(p) || t3SystemPromptRE.MatchString(p) || isDelegatedTaskWakeup(p) {
 		return true
 	}
 	norm := NormalisePrompt(p)
@@ -93,9 +151,8 @@ func IsNonHumanPrompt(text string) bool {
 	}
 	// Strip leading <t3_code_instructions> / <user_request> wrapper to also
 	// catch autopilot/harness/agent markers delivered through T3 Code / ACP.
-	inner := p
-	if m := t3UserRequestWrapRE.FindStringSubmatch(p); len(m) == 2 {
-		inner = strings.TrimSpace(m[1])
+	inner := unwrapT3UserRequest(p)
+	if inner != p {
 		innerNorm := NormalisePrompt(inner)
 		if IsKeepWarmPing(innerNorm) || strings.HasPrefix(innerNorm, AutopilotPromptMark) || isHarnessPrompt(inner) {
 			return true
@@ -134,12 +191,9 @@ func isNonHumanHookPrompt(actor *Actor, ev *HookEvent) bool {
 // command (/compact, /exit, /keep, /wp ...) rather than a substantive human
 // instruction.
 func isSlashControlPrompt(text string) bool {
-	p := strings.TrimSpace(pasteText(text))
+	p := unwrapT3UserRequest(text)
 	if p == "" {
 		return false
-	}
-	if m := t3UserRequestWrapRE.FindStringSubmatch(p); len(m) == 2 {
-		p = strings.TrimSpace(m[1])
 	}
 	low := strings.ToLower(p)
 	return low == "/compact" || low == "/exit" || low == "/keep" || strings.HasPrefix(low, "/wp ") || SessionCommand(p) != ""
@@ -151,10 +205,7 @@ func isSlashControlPrompt(text string) bool {
 // the human's text in T3 Code's <t3_code_instructions>/<user_request> envelope,
 // it extracts the verbatim inner <user_request> text.
 func extractVerbatimHumanPrompt(raw string) (body, fullSHA string, truncated bool, origLen int) {
-	p := strings.TrimSpace(pasteText(raw))
-	if m := t3UserRequestWrapRE.FindStringSubmatch(p); len(m) == 2 {
-		p = strings.TrimSpace(m[1])
-	}
+	p := unwrapT3UserRequest(raw)
 	if p == "" {
 		return "", "", false, 0
 	}
@@ -209,7 +260,7 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 		if x == nil {
 			return nil
 		}
-		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = NULL WHERE id = ?`, x.ID)
+		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = NULL, delegation_human_prompt_id = NULL WHERE id = ?`, x.ID)
 		return err
 	}
 	if ev == nil {
@@ -220,21 +271,114 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 	if ev.typed == TypedCompact || ev.typed == TypedKeepWarm || IsKeepWarmPing(ev.Prompt) {
 		return nil
 	}
-	pTrim := strings.TrimSpace(ev.Prompt)
+	pTrim := unwrapT3UserRequest(ev.Prompt)
 	if strings.EqualFold(pTrim, "/compact") || strings.EqualFold(pTrim, "/keep") {
 		return nil
 	}
 	// Transient background-task notifications (<task-notification>) preserve
 	// the active human prompt ONLY while the human's turn is still open; if
-	// the turn already stopped (idle/ended), fail closed and clear.
+	// the turn already stopped (idle/ended or active_human_prompt_id cleared),
+	// fail closed and clear.
 	if isTransientBackgroundNotification(ev.Prompt) {
-		if x != nil && x.stored != SessionIdle && x.stored != SessionEnded {
-			return nil
+		if x == nil || x.State == SessionEnded || x.stored == SessionIdle || x.stored == SessionEnded || x.EndedAt != nil {
+			return clearActive("post_stop_task_notification")
 		}
-		return clearActive("post_stop_task_notification")
+		var activeID sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT active_human_prompt_id FROM agent_sessions WHERE id = ?`, x.ID).Scan(&activeID); err != nil {
+			return err
+		}
+		if !activeID.Valid {
+			return clearActive("post_stop_task_notification")
+		}
+		return nil
 	}
 	if strings.EqualFold(pTrim, "/exit") || ev.typed == TypedExit {
 		return clearActive("exit_command")
+	}
+	// T3 Code delegated-task wakeups arrive when an async delegate_task child
+	// completes or fails (WP-2536). Never record them in session_human_prompts;
+	// instead preserve (mid-turn) or restore (post-Stop) the session's
+	// uninterrupted verified human prompt after re-verifying all bindings.
+	if isDelegatedTaskWakeup(ev.Prompt) {
+		if actor == nil || actor.User == nil || actor.User.ID == 0 ||
+			actor.TokenAgent != "" || actor.Restricted() || actor.RunnerJob != 0 ||
+			actor.MCP || actor.Automation != nil || actor.Prestart ||
+			x == nil || x.Kind == SessionTask || x.State == SessionEnded || x.stored == SessionEnded || x.EndedAt != nil ||
+			sessionState(x.stored, x.LastSeenAt.UnixMilli(), s.nowMS()) == SessionEnded ||
+			ev.PromptWithheld || ev.typed != "" ||
+			(posted.Valid && at-posted.Int64 <= postedEcho.Milliseconds()) ||
+			ev.Task != "" || ev.SpawnedBy != "" || ev.AgentID != "" ||
+			isReviewAgentType(ev.AgentType) || ev.ReadOnly {
+			return clearActive("delegated_task_wakeup_ineligible")
+		}
+		var spawnedBy string
+		var activeID, delegID sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT spawned_by, active_human_prompt_id, delegation_human_prompt_id FROM agent_sessions WHERE id = ?`, x.ID).
+			Scan(&spawnedBy, &activeID, &delegID); err != nil {
+			return err
+		}
+		if spawnedBy != "" {
+			return clearActive("spawned_session")
+		}
+		verifyPrompt := func(promptID int64) (bool, error) {
+			var hpSessionID, hpUserID, hpCreatedAt sql.NullInt64
+			var hpTokenID int64
+			err := t.QueryRowContext(ctx, `SELECT session_id, user_id, token_id, created_at FROM session_human_prompts WHERE id = ?`, promptID).
+				Scan(&hpSessionID, &hpUserID, &hpTokenID, &hpCreatedAt)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if !hpSessionID.Valid || hpSessionID.Int64 != x.ID || !hpUserID.Valid || hpUserID.Int64 != actor.User.ID || hpTokenID != actor.TokenID {
+				return false, nil
+			}
+			var autoPrompted sql.NullInt64
+			if err := t.QueryRowContext(ctx, `SELECT max(created_at) FROM session_events WHERE session_id = ? AND kind = 'prompt' AND typed_kind != '' AND typed_kind NOT IN (?, ?)`,
+				x.ID, TypedCompact, TypedKeepWarm).Scan(&autoPrompted); err != nil {
+				return false, err
+			}
+			if autoPrompted.Valid && (!hpCreatedAt.Valid || autoPrompted.Int64 >= hpCreatedAt.Int64) {
+				return false, nil
+			}
+			var endedAt sql.NullInt64
+			if err := t.QueryRowContext(ctx, `SELECT max(created_at) FROM session_events WHERE session_id = ? AND kind = 'ended'`,
+				x.ID).Scan(&endedAt); err != nil {
+				return false, err
+			}
+			if endedAt.Valid && (!hpCreatedAt.Valid || endedAt.Int64 > hpCreatedAt.Int64) {
+				return false, nil
+			}
+			return true, nil
+		}
+		if activeID.Valid {
+			ok, err := verifyPrompt(activeID.Int64)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return clearActive("delegated_task_wakeup_mismatch")
+			}
+			return nil
+		}
+		if !delegID.Valid {
+			return nil
+		}
+		ok, err := verifyPrompt(delegID.Int64)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return clearActive("delegated_task_wakeup_mismatch")
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = ? WHERE id = ?`, delegID.Int64, x.ID); err != nil {
+			return err
+		}
+		if s.log != nil {
+			s.log.DebugContext(ctx, "human prompt provenance restored for delegated task wakeup", "session", x.ID, "prompt_id", delegID.Int64)
+		}
+		return nil
 	}
 
 	// Fail closed whenever authentic interactive human origin cannot be proven.
@@ -311,13 +455,29 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 			return err
 		}
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = ? WHERE id = ?`, promptID, x.ID); err != nil {
+	if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = ?, delegation_human_prompt_id = ? WHERE id = ?`, promptID, promptID, x.ID); err != nil {
 		return err
 	}
 	if s.log != nil {
 		s.log.DebugContext(ctx, "human prompt provenance recorded", "session", x.ID, "prompt_id", promptID, "harness", harnessName, "truncated", truncated)
 	}
 	return nil
+}
+
+// forgetPromptBeforePost drops the prompt a session remembers for its
+// delegated-task wakeups once Waypoint has posted to it through the runner (a
+// queued message, a decided request). What was posted starts a turn that is
+// Waypoint's, as what a hook hands over at a Stop does (settleStop,
+// takeMessages), so a wakeup after it must not bring back the prompt from
+// before (WP-2536, audit 4990.3). The prompt hook of the post drops it too,
+// but only when it comes inside postedEcho, and a busy T3 thread reads the
+// post when its turn ends. The turn still open keeps its own prompt until it
+// stops, and a prompt recorded after posted is a person's later one: it stays.
+func forgetPromptBeforePost(ctx context.Context, t *tx, sessionID, posted int64) error {
+	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET delegation_human_prompt_id = NULL
+		WHERE id = ? AND delegation_human_prompt_id IS NOT NULL AND NOT EXISTS (
+			SELECT 1 FROM session_human_prompts hp WHERE hp.id = agent_sessions.delegation_human_prompt_id AND hp.created_at > ?)`, sessionID, posted)
+	return err
 }
 
 // activeHumanPrompt returns the verified session_human_prompts.id bound to the
@@ -341,12 +501,13 @@ func (s *Service) activeHumanPrompt(ctx context.Context, q queryer, actor *Actor
 	var hpSessionID, hpUserID sql.NullInt64
 	var kind, spawnedBy, state, sessMachine string
 	var endedAt, hpCreatedAt sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT s.active_human_prompt_id, s.user_id, s.kind, s.spawned_by, s.state, s.machine, s.ended_at,
+	var lastSeen int64
+	err := q.QueryRowContext(ctx, `SELECT s.active_human_prompt_id, s.user_id, s.kind, s.spawned_by, s.state, s.machine, s.ended_at, s.last_seen_at,
 		hp.session_id, hp.user_id, hp.token_id, hp.created_at
 		FROM agent_sessions s
 		JOIN session_human_prompts hp ON hp.id = s.active_human_prompt_id
 		WHERE s.id = ? AND s.active_human_prompt_id IS NOT NULL`, actor.Session).
-		Scan(&promptID, &sessUserID, &kind, &spawnedBy, &state, &sessMachine, &endedAt, &hpSessionID, &hpUserID, &hpTokenID, &hpCreatedAt)
+		Scan(&promptID, &sessUserID, &kind, &spawnedBy, &state, &sessMachine, &endedAt, &lastSeen, &hpSessionID, &hpUserID, &hpTokenID, &hpCreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return none, nil
 	}
@@ -364,7 +525,9 @@ func (s *Service) activeHumanPrompt(ctx context.Context, q queryer, actor *Actor
 	if sessMachine != "" && ((actor.SessionMachine != "" && actor.SessionMachine != sessMachine) || (actor.TokenID != 0 && actor.SessionMachine == "")) {
 		return reject("machine_mismatch")
 	}
-	if kind == SessionTask || spawnedBy != "" || state == SessionIdle || state == SessionEnded || endedAt.Valid {
+	// A session not heard from in 24 hours has ended (sessionState) whatever
+	// its row still says, as recordSessionPromptProvenance and seenSets hold.
+	if kind == SessionTask || spawnedBy != "" || state == SessionIdle || endedAt.Valid || sessionState(state, lastSeen, s.nowMS()) == SessionEnded {
 		return reject("session_not_active_turn")
 	}
 	// Fail closed if any non-housekeeping Waypoint-typed prompt arrived at or

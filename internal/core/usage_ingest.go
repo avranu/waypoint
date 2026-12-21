@@ -502,12 +502,13 @@ type QuotaWindow struct {
 // UsageQuotaInput is one status line or CLI quota report.
 type UsageQuotaInput struct {
 	Machine    string       `json:"machine"`
-	Pool       string       `json:"pool,omitempty"` // claude (default), antigravity:gemini, antigravity:3p
+	Pool       string       `json:"pool,omitempty"` // claude (default), antigravity:gemini, antigravity:3p, cursor
 	Session    string       `json:"session,omitempty"`
 	Model      string       `json:"model,omitempty"`
 	ContextPct float64      `json:"context_pct,omitempty"`
 	FiveHour   *QuotaWindow `json:"five_hour,omitempty"`
 	SevenDay   *QuotaWindow `json:"seven_day,omitempty"`
+	Monthly    *QuotaWindow `json:"monthly,omitempty"`
 	At         int64        `json:"at,omitempty"` // ms; the server's clock when absent
 }
 
@@ -554,8 +555,9 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			name string
 			w    *QuotaWindow
 		}{
-			{"five_hour", in.FiveHour},
-			{"seven_day", in.SevenDay},
+			{QuotaSpanFiveHour, in.FiveHour},
+			{QuotaSpanSevenDay, in.SevenDay},
+			{QuotaSpanMonthly, in.Monthly},
 		} {
 			name, w := item.name, item.w
 			if w == nil || w.Percent < 0 || w.Percent > 1000 || w.ResetsAt <= 0 {
@@ -572,7 +574,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			// An unchanged window is not sampled again, but it is still
 			// exhausted: it counts toward the post's mid-turn hit once
 			// another window of the post changed (audit 4123.6).
-			if w.Percent >= quota.ExhaustedPct && w.ResetsAt > now && session != "" {
+			if pool == QuotaPoolClaude && w.Percent >= quota.ExhaustedPct && w.ResetsAt > now && session != "" {
 				if hit == nil {
 					hit = &exhaustedHit{span: name, pct: w.Percent, resetsAt: w.ResetsAt, session: session}
 				} else {

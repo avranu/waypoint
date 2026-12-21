@@ -177,7 +177,9 @@ func take(c *cli, which string, args []string) error {
 		c.claims = c.heldHere()
 		fetched = c.fetchHere(!*noGit)
 	}
+	c.wantSections = !c.asJSON
 	raw, err := c.call(method, path, payload)
+	c.wantSections = false
 	if err != nil {
 		return err
 	}
@@ -217,25 +219,7 @@ func splitClosing(text string) (body, closing string) {
 // printTask shows a task just taken: the answer, the checkout, the brief and
 // last what to do with it.
 func (c *cli) printTask(raw []byte, key string, fetched func() error, brief bool) error {
-	var closing string
-	if err := c.emit(raw, func() string {
-		var body string
-		body, closing = splitClosing(c.absoluteAttachmentLinks(string(raw)))
-		return body
-	}); err != nil {
-		return err
-	}
-	c.printCheckout(key, fetched)
-	if brief {
-		c.compactBrief(key)
-	}
-	if c.delegation != "" && !c.asJSON {
-		c.println("\n" + c.delegation)
-	}
-	if closing != "" {
-		c.println("\n" + closing)
-	}
-	return nil
+	return c.compileAndPrintTask(raw, key, fetched, brief)
 }
 
 // heldKeys are what wp done without a KEY could mean: the tasks taken in
@@ -450,7 +434,9 @@ func (c *cli) takeKey(sf scopeFlags, ref, crossProject string, brief, gitState b
 	if len(params) > 0 {
 		path += "?" + params.Encode()
 	}
+	c.wantSections = !c.asJSON
 	raw, err := c.call("POST", path, body)
+	c.wantSections = false
 	if err != nil {
 		return err
 	}
@@ -480,6 +466,9 @@ func claimedKey(raw []byte, isJSON bool) string {
 func assignedKey(raw []byte, isJSON bool) string {
 	if isJSON {
 		return claimedKey(raw, true)
+	}
+	if p, ok := decodeTaskSectionsPayload(raw); ok && p.Key != "" {
+		return p.Key
 	}
 	lines := strings.Split(string(raw), "\n")
 	for _, line := range lines {
@@ -525,6 +514,15 @@ func claimedKeys(raw []byte, isJSON bool) []string {
 			keys = append(keys, r.Key)
 		}
 		return keys
+	}
+	if p, ok := decodeTaskSectionsPayload(raw); ok {
+		if len(p.Keys) > 0 {
+			return p.Keys
+		}
+		if p.Key != "" {
+			return []string{p.Key}
+		}
+		return nil
 	}
 	var keys []string
 	also := false

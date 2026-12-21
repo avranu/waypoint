@@ -18,12 +18,12 @@ type UsageQuotaPoint struct {
 	ResetsAt time.Time `json:"resets_at"`
 }
 
-// UsageQuotaWindow is one window (five hours, seven days) as last seen,
-// with where it is heading.
+// UsageQuotaWindow is one window (five hours, seven days, or monthly) as last
+// seen, with where it is heading.
 type UsageQuotaWindow struct {
-	Pool      string     `json:"pool,omitempty"`       // claude, antigravity:gemini, antigravity:3p
-	PoolLabel string     `json:"pool_label,omitempty"` // Claude Code, Antigravity · Gemini, …
-	Span      string     `json:"span"`                 // five_hour, seven_day
+	Pool      string     `json:"pool,omitempty"`       // claude, antigravity:gemini, antigravity:3p, cursor
+	PoolLabel string     `json:"pool_label,omitempty"` // Claude Code, Antigravity · Gemini, Cursor · Auto / Grok, …
+	Span      string     `json:"span"`                 // five_hour, seven_day, monthly
 	Label     string     `json:"label"`
 	Seconds   int64      `json:"seconds"` // the window's length
 	Percent   float64    `json:"percent"`
@@ -56,9 +56,11 @@ var quotaSpans = []struct {
 }{
 	// A day's half-life takes in a whole day and night; the week before
 	// says how fast the person works when the window has only just begun.
-	{"seven_day", "7 days", quotaWeek, 24 * time.Hour, quotaWeek},
+	{QuotaSpanSevenDay, "7 days", quotaWeek, 24 * time.Hour, quotaWeek},
 	// A five-hour window starts when use does: what came before it was idle.
-	{"five_hour", "5 hours", 5 * time.Hour, time.Hour, 0},
+	{QuotaSpanFiveHour, "5 hours", 5 * time.Hour, time.Hour, 0},
+	// Monthly / billing-period window (e.g. Cursor Auto / Grok, WP-2572).
+	{QuotaSpanMonthly, "Monthly", quotaMonth, 3 * 24 * time.Hour, quotaMonth},
 }
 
 // quotaPace says where a window is heading: the use now, carried to the

@@ -666,7 +666,9 @@ func TestBabysitCommentsRound(t *testing.T) {
 	if c := be.comment("501"); c.Verdict != VerdictFixed {
 		t.Errorf("after the push = %+v", c)
 	}
-	if !slices.Contains(be.sg.reacted(), "inline:501:hooray") || !slices.Contains(be.sg.resolved, "T1") || len(be.sg.replies) != 0 {
+	// A fix names its commit in the thread even with no note (WP-2619).
+	if !slices.Contains(be.sg.reacted(), "inline:501:hooray") || !slices.Contains(be.sg.resolved, "T1") ||
+		len(be.sg.replies) != 1 || !strings.Contains(be.sg.replies[0], "Fixed in `8888888`.") {
 		t.Errorf("fixed: reactions %v resolved %v replies %v", be.sg.reacted(), be.sg.resolved, be.sg.replies)
 	}
 	be.ci("8888888bbbb", CheckSuccess)

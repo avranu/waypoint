@@ -93,16 +93,28 @@ const AutopilotPromptMark = "Waypoint autopilot"
 // "Another Claude session sent a message:", but the UserPromptSubmit hook gets
 // it without that line, starting at its <agent-message from="…"> tag (WP-823).
 // The hook's input has no other signal of where a prompt came from.
-var HarnessPromptMarks = []string{"<task-notification>", "Another Claude session sent a message:", `<agent-message from="`}
+var HarnessPromptMarks = []string{"<task-notification>", "Another Claude session sent a message:", `<agent-message from="`, T3DelegatedTaskMark}
 
 // HarnessPromptMark is the mark the prompt starts with once normalised
-// (NormalisePrompt), "" if none.
+// (NormalisePrompt) or unwrapped from T3 Code's user_request envelope, "" if
+// none.
 func HarnessPromptMark(prompt string) string {
 	p := NormalisePrompt(prompt)
 	for _, mark := range HarnessPromptMarks {
 		if strings.HasPrefix(p, mark) {
 			return mark
 		}
+	}
+	if inner := unwrapT3UserRequest(prompt); inner != "" {
+		innerNorm := NormalisePrompt(inner)
+		for _, mark := range HarnessPromptMarks {
+			if strings.HasPrefix(innerNorm, mark) {
+				return mark
+			}
+		}
+	}
+	if isDelegatedTaskWakeup(prompt) {
+		return T3DelegatedTaskMark
 	}
 	return ""
 }
@@ -113,19 +125,22 @@ func isHarnessPrompt(prompt string) bool { return HarnessPromptMark(prompt) != "
 // promptedAfterStop is when the timeline's last prompt after since that
 // isn't autopilot's or Claude Code's own came (0: none).
 func (s *Service) promptedAfterStop(ctx context.Context, sessionID, since int64) (int64, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, typed_kind, created_at FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at > ?`, sessionID, since)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, data, typed_kind, created_at FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at > ?`, sessionID, since)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = rows.Close() }()
 	var last int64
 	for rows.Next() {
-		var detail, typed string
+		var detail, data, typed string
 		var at int64
-		if err := rows.Scan(&detail, &typed, &at); err != nil {
+		if err := rows.Scan(&detail, &data, &typed, &at); err != nil {
 			return 0, err
 		}
-		if !ownPrompt(detail, typed) {
+		// The full text, when the excerpt is shorter: a wrapped wakeup's
+		// header can lie past it (audit 5246.1).
+		text, _ := parsePromptEventData(detail, data)
+		if !ownPrompt(text, typed) {
 			last = max(last, at)
 		}
 	}
@@ -558,20 +573,21 @@ func autopilotOwns(ctx context.Context, q queryer, sessionID int64) (bool, error
 // autopilotStartedUntouched: autopilot's prompt started the session, and
 // nothing a person typed came after it.
 func autopilotStartedUntouched(ctx context.Context, q queryer, sessionID int64) (bool, error) {
-	rows, err := q.QueryContext(ctx, `SELECT detail, typed_kind FROM session_events WHERE session_id = ? AND kind = 'prompt' ORDER BY created_at DESC, id DESC`, sessionID)
+	rows, err := q.QueryContext(ctx, `SELECT detail, data, typed_kind FROM session_events WHERE session_id = ? AND kind = 'prompt' ORDER BY created_at DESC, id DESC`, sessionID)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var detail, typed string
-		if err := rows.Scan(&detail, &typed); err != nil {
+		var detail, data, typed string
+		if err := rows.Scan(&detail, &data, &typed); err != nil {
 			return false, err
 		}
 		if typedAuto(typed) {
 			return true, nil
 		}
-		if !ownPrompt(detail, typed) {
+		text, _ := parsePromptEventData(detail, data)
+		if !ownPrompt(text, typed) {
 			return false, nil
 		}
 	}

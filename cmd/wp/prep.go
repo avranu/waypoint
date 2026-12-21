@@ -337,22 +337,41 @@ func (p *runnerProc) prepTasks(ctx context.Context) {
 	}
 }
 
-// prepSection is the prep printed in a brief: for the agent taking the task
-// (shown records that it was shown), with each picked symbol resolved in ix.
-// Empty when there are no notes, or they are held out. Notes from a prep
-// that is pending, failed or stale still print, marked as prior notes.
-func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, shown bool) string {
+// fetchPrep loads a task's prep notes (returning nil when none exist or held out).
+func (c *cli) fetchPrep(key string, shown bool) *prepView {
+	p := c.fetchPrepAny(key, shown)
+	// Keep showing existing notes while a background refresh is pending or if a
+	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
+	if p == nil || p.Notes == nil {
+		return nil
+	}
+	return p
+}
+
+// fetchPrepAny is fetchPrep that also returns a prep with no notes (held out,
+// or not made yet). shown asks the server to record it as shown to an agent.
+func (c *cli) fetchPrepAny(key string, shown bool) *prepView {
 	path := "/api/v1/issues/" + esc(key) + "/prep"
 	if shown {
 		path += "?shown=1"
 	}
 	var p prepView
-	// Keep showing existing notes while a background refresh is pending or if a
-	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
-	if c.do("GET", path, nil, &p) != nil || p.Notes == nil {
+	if c.do("GET", path, nil, &p) != nil {
+		return nil
+	}
+	return &p
+}
+
+// prepSection is the prep printed in a brief: for the agent taking the task
+// (shown records that it was shown), with each picked symbol resolved in ix.
+// Empty when there are no notes, or they are held out. Notes from a prep
+// that is pending, failed or stale still print, marked as prior notes.
+func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, shown bool) string {
+	p := c.fetchPrep(key, shown)
+	if p == nil {
 		return ""
 	}
-	return c.renderPrepShown(key, &p, prepIndex(ix, p.Repo), budget, compact)
+	return c.renderPrepShown(key, p, prepIndex(ix, p.Repo), budget, compact)
 }
 
 // renderPrepShown is renderPrepNotes for an agent: the glossary terms it
@@ -360,6 +379,15 @@ func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, 
 // the server as shown, whether or not this is the task it took (WP-ADR145).
 func (c *cli) renderPrepShown(key string, p *prepView, ix *codeindex.Index, budget int, compact bool) string {
 	out := renderPrepNotes(p, ix, budget, compact)
+	c.noteShown("prep", prepShownItems(key, p, out, compact))
+	return out
+}
+
+// prepShownItems returns the glossary terms from p that actually appear in out.
+func prepShownItems(key string, p *prepView, out string, compact bool) []shownItem {
+	if p == nil || p.Notes == nil || out == "" {
+		return nil
+	}
 	var items []shownItem
 	project := key[:max(strings.LastIndex(key, "-"), 0)]
 	for i, t := range p.Notes.Terms {
@@ -370,8 +398,20 @@ func (c *cli) renderPrepShown(key string, p *prepView, ix *codeindex.Index, budg
 			items = append(items, shownItem{Type: "glossary", Ref: t.Term, Project: project})
 		}
 	}
-	c.noteShown("prep", items)
-	return out
+	return items
+}
+
+// renderPrepTopOnly renders only the highest-value pointers of a prep (top
+// symbols, files, and tests, omitting earlier tasks, terms, and open questions)
+// for the compact L1 level of wp next's priority cascade.
+func renderPrepTopOnly(p *prepView, ix *codeindex.Index, budget int) string {
+	trimmed := *p
+	notes := *p.Notes
+	notes.Related = nil
+	notes.Terms = nil
+	notes.Questions = nil
+	trimmed.Notes = &notes
+	return renderPrepNotes(&trimmed, ix, budget, true)
 }
 
 // prepTermLimit is how many of a prep's terms renderPrepNotes prints.

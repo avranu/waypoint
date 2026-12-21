@@ -96,7 +96,7 @@ func TestBabysitLateMinorFindings(t *testing.T) {
 			if len(jobs) != 1 {
 				t.Fatalf("no round for carol's comment: %+v", be.babysit())
 			}
-			if _, err := be.s.AckReviewComments(be.ctx, be.agent, AckInput{IDs: []string{be.comment("601").Ref}, Verdict: VerdictRejected, Note: "Archived rows stay out, as the spec says."}); err != nil {
+			if _, err := be.s.AckReviewComments(be.ctx, be.roundAgent(jobs[0]), AckInput{IDs: []string{be.comment("601").Ref}, Verdict: VerdictRejected, Note: "Archived rows stay out, as the spec says."}); err != nil {
 				t.Fatal(err)
 			}
 			be.setClock(be.clockNow().Add(10 * time.Minute))
