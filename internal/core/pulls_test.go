@@ -552,7 +552,7 @@ func (pe *prEnv) pullHook(action string, pr ForgePR) {
 		"pull_request": map[string]any{
 			"number": pr.Number, "title": pr.Title, "body": pr.Body, "html_url": "https://git.example.com/me/app/pulls/" + fmt.Sprint(pr.Number),
 			"state": map[bool]string{true: "closed", false: "open"}[pr.State == "closed" || pr.State == "merged"], "merged": pr.State == "merged", "draft": pr.State == "draft",
-			"user": map[string]string{"login": pr.Author}, "head": map[string]any{"ref": pr.HeadRef, "sha": pr.HeadSHA, "repo": map[string]string{"full_name": headRepo}}, "base": map[string]string{"ref": "main"},
+			"user": map[string]string{"login": pr.Author}, "head": map[string]any{"ref": pr.HeadRef, "sha": pr.HeadSHA, "repo": map[string]string{"full_name": headRepo}}, "base": map[string]string{"ref": cmp(pr.BaseRef, "main")},
 		},
 		"repository": map[string]any{"full_name": "me/app"},
 	}

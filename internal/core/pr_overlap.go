@@ -19,7 +19,7 @@ const (
 	// relations (WP-2565).
 	EvPROverlapDetected = "pr.overlap_detected"
 	// EvPRReconciled is emitted when proactive PR overlap reconciliation
-	// applies a decision (stack, rebase, consolidate, keep_separate, escalate)
+	// applies a decision (stack, consolidate, keep_separate, escalate)
 	// or changes state (WP-2565).
 	EvPRReconciled = "pr.reconciled"
 
@@ -106,6 +106,12 @@ func maxAttemptsForStage(stage string) int {
 
 // prOverlapSweepBatch is how many rows one page of a periodic overlap sweep reads.
 const prOverlapSweepBatch = 100
+
+// runnerJobTerminal reports whether a runner_jobs.state value is a final state
+// (done, failed, cancelled, expired, etc. — anything other than queued/running).
+func runnerJobTerminal(state string) bool {
+	return state != "" && state != "queued" && state != "running"
+}
 
 // overlapHoldsPushedStack reports whether r records a Stage-2 stack push whose
 // forge retarget has not landed: the child already carries the parent's merged
@@ -426,10 +432,18 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 //   - A pushed stack whose retarget is pending or was handed to a person
 //     (overlapHoldsPushedStack) holds the child while it still targets the
 //     recorded shared base, wherever the parent's base has moved since.
+//   - A Stage-2 stack escalation (e.g. held protected-file changes) holds the
+//     stacked child while it sits on the parent until a person resolves it.
+//   - If the project opted out via NoPROverlapReconcile, no overlap holds merge.
 //   - A needs_person hold is named ahead of an active reconciliation.
 func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string, error) {
 	if !prEligibleForOverlap(pr) {
 		return "", nil
+	}
+	if projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil && projectID != 0 {
+		if proj, err := s.projectByID(ctx, s.db.R, projectID); err == nil && proj.Settings.NoPROverlapReconcile {
+			return "", nil
+		}
 	}
 	var status string
 	var otherNum int
@@ -464,6 +478,11 @@ func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string
 		          AND o.base_ref = ?
 		          AND ? != other.head_ref
 		      )
+		      OR (
+		          o.stage = ? AND o.status = ? AND o.action = ?
+		          AND o.child_pr_id = ?
+		          AND ? = other.head_ref
+		      )
 		  )
 		ORDER BY o.status = ? DESC, o.updated_at DESC, o.id DESC LIMIT 1`,
 		pr.ID, pr.ID, pr.ID,
@@ -475,6 +494,8 @@ func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string
 		pr.BaseRef, pr.HeadRef, pr.BaseRef,
 		proverlap.StageRetarget, proverlap.StatusApplying, proverlap.StatusNeedsPerson,
 		pr.ID, pr.BaseRef, pr.BaseRef,
+		proverlap.StageApply, proverlap.StatusNeedsPerson, proverlap.ActionStack,
+		pr.ID, pr.BaseRef,
 		proverlap.StatusNeedsPerson).Scan(&status, &otherNum)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -628,9 +649,18 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 	}
 	stacked := (prA.HeadRef != "" && prB.BaseRef == prA.HeadRef) || (prB.HeadRef != "" && prA.BaseRef == prB.HeadRef)
 	if stacked {
-		if fresh.Status == proverlap.StatusApplying && fresh.Action == proverlap.ActionStack {
-			// StageApply for ActionStack runs on an already-retargeted child PR.
-			return
+		if fresh.Action == proverlap.ActionStack {
+			if fresh.Status == proverlap.StatusApplying {
+				// StageApply for ActionStack runs on an already-retargeted child PR.
+				return
+			}
+			if fresh.Status == proverlap.StatusNeedsPerson && fresh.Stage == proverlap.StageApply {
+				// Stage-2 protected-file escalation on an already-stacked child stays
+				// held until a person dismisses it or either pull request ends.
+				if parent, child := overlapStackPair(fresh, prA, prB); parent != nil && child != nil && child.BaseRef == parent.HeadRef {
+					return
+				}
+			}
 		}
 		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests are now stacked")
 		return
@@ -766,12 +796,13 @@ func (s *Service) resolveOverlapAndCancelJobLocked(ctx context.Context, overlapI
 //     row; exhausted retarget rows are escalated to needs_person by the retry
 //     itself so the child keeps its merge hold).
 func (s *Service) CheckPROverlaps(ctx context.Context) {
-	// 1. Recover any active overlap whose runner job already ended.
+	// 1. Recover any active overlap whose runner job already ended (done, failed,
+	// cancelled, expired — any state other than queued/running).
 	fRows, err := s.db.R.QueryContext(ctx, `SELECT o.runner_job_id FROM pr_overlaps o
 		JOIN runner_jobs j ON j.id = o.runner_job_id
 		WHERE o.runner_job_id IS NOT NULL
 		  AND o.status IN (?, ?, ?)
-		  AND j.state IN ('done', 'failed', 'cancelled', 'timed_out')
+		  AND j.state NOT IN ('queued', 'running')
 		LIMIT 50`, proverlap.StatusQueued, proverlap.StatusRunning, proverlap.StatusApplying)
 	if err == nil {
 		var doneJobs []int64

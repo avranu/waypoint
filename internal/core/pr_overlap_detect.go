@@ -448,7 +448,7 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			reassessQueued := cur.Status == proverlap.StatusQueued &&
 				(newRels || (sig.SuggestedParentID != 0 && sig.SuggestedParentID != cur.SuggestedParentPRID))
 			reassessNewRel := newRels && (cur.Status == proverlap.StatusResolved || cur.Status == proverlap.StatusFailed)
-			reassessForced := forceRecheck && (cur.Status == proverlap.StatusFailed || cur.Status == proverlap.StatusDetected)
+			reassessForced := forceRecheck && (cur.Status == proverlap.StatusFailed || cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusQueued)
 			if reassessQueued || reassessNewRel || reassessForced {
 				if cur.Status == proverlap.StatusQueued && cur.RunnerJobID != 0 {
 					staleJobToCancel = cur.RunnerJobID

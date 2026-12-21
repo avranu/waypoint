@@ -904,6 +904,11 @@ func TestPROverlapPromptVisibilityWP2352(t *testing.T) {
 	if !strings.Contains(aj.Prompt, "OWNER_OWN_PROMPT_VISIBLE") {
 		t.Error("expected runner owner's own human prompt to be injected")
 	}
+	// c10899: positively assert that Alice's issue WAS loaded into the rebuilt
+	// prompt so the negative privacy check below cannot pass vacuously.
+	if !strings.Contains(aj.Prompt, issAlice.Key) || !strings.Contains(aj.Prompt, issAlice.Title) {
+		t.Fatalf("expected Alice's linked issue (%s / %q) to be loaded in prompt so privacy filtering is actually exercised", issAlice.Key, issAlice.Title)
+	}
 	if strings.Contains(aj.Prompt, "ALICE_SECRET_PRIVATE_PROMPT") {
 		t.Fatal("WP-2352 VIOLATION: another user's private session_human_prompt leaked into agent reconciliation prompt!")
 	}
@@ -1043,12 +1048,12 @@ func TestPROverlapLiveSessionDeferralAndClaimGuard(t *testing.T) {
 	}
 }
 
-// TestPROverlapRebaseNoLoopAndRelationRetrigger verifies:
-//  1. ActionRebase records the new pushed SHA on pr_overlaps so the resulting
+// TestPROverlapStackNoLoopAndRelationRetrigger verifies:
+//  1. A Stage-2 push records the new pushed SHA on pr_overlaps so the resulting
 //     push webhook does NOT re-trigger an infinite reconciliation loop.
 //  2. Adding an explicit follows relation via AddRelation (EvIssueUpdated/relation)
 //     re-triggers overlap reconciliation even on a previously keep_separate pair.
-func TestPROverlapRebaseNoLoopAndRelationRetrigger(t *testing.T) {
+func TestPROverlapStackNoLoopAndRelationRetrigger(t *testing.T) {
 	be := newOverlapEnv(t)
 	be.runnerOnline()
 
@@ -1060,7 +1065,7 @@ func TestPROverlapRebaseNoLoopAndRelationRetrigger(t *testing.T) {
 `
 	setOverlapDiff(be, "80aaa", diff)
 	setOverlapDiff(be, "81bbb", diff)
-	setOverlapDiff(be, "81rebased", diff)
+	setOverlapDiff(be, "81stacked", diff)
 
 	be.pullHook("opened", ForgePR{
 		Number: 80, Title: "PR 80", Author: "claude",
@@ -1080,32 +1085,32 @@ func TestPROverlapRebaseNoLoopAndRelationRetrigger(t *testing.T) {
 		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
 	}
 	dec := PROverlapDecision{
-		Action:           PROverlapActionRebase,
+		Action:           PROverlapActionStack,
 		ParentPRNumber:   80,
 		ChildPRNumber:    81,
-		GoalAlignment:    "Keep independent base but reconcile loop.go on #81.",
+		GoalAlignment:    "Stack #81 onto #80 to reconcile loop.go safely.",
 		ArchitecturePlan: "Update #81 to share helper pattern.",
-		Summary:          "Rebase/reconcile #81 with #80.",
+		Summary:          "Stack #81 onto #80.",
 	}
 	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
 	jobs2 := overlapReconcileJobs(t, be)
 	if len(jobs2) != 2 {
-		t.Fatalf("expected Stage-2 rebase job, got %d jobs", len(jobs2))
+		t.Fatalf("expected Stage-2 stack job, got %d jobs", len(jobs2))
 	}
 	dec.ImplementedOnBranch = "feat-81"
 	dec.ConflictsResolved = true
 	be.endRound(jobs2[1], "done", "", map[string]any{
 		"structured": dec,
 		"pushed":     true,
-		"commit":     "81rebased",
-		"commits":    []string{"81rebased"},
+		"commit":     "81stacked",
+		"commits":    []string{"81stacked"},
 	})
 
-	// Push webhook arrives for the commit we just pushed ("81rebased") -> MUST NOT re-trigger!
+	// Push webhook arrives for the commit we just pushed ("81stacked") -> MUST NOT re-trigger!
 	be.pullHook("synchronize", ForgePR{
 		Number: 81, Title: "PR 81", Author: "claude",
 		Body:    "PR 81\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-		BaseRef: "main", HeadRef: "feat-81", HeadRepo: "me/app", HeadSHA: "81rebased", State: "open",
+		BaseRef: "feat-80", HeadRef: "feat-81", HeadRepo: "me/app", HeadSHA: "81stacked", State: "open",
 	})
 	be.s.Wait()
 	if got := len(overlapReconcileJobs(t, be)); got != 2 {
@@ -1524,9 +1529,7 @@ func TestPROverlapRetargetExhaustionEscalatesAndKeepsHold(t *testing.T) {
 
 	// The forge base slips back (someone retargeted it) and the forge now
 	// refuses to move it again once the stage-2 push has landed.
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main' WHERE id = ?`, be.pr(10).ID); err != nil {
-		t.Fatal(err)
-	}
+	slipBase(t, be)
 	be.sg.baseErr = errors.New("forge down")
 	dec.ImplementedOnBranch = "feat-10"
 	be.endRound(jobs[1], "done", "", map[string]any{"structured": dec, "pushed": true, "commit": "m", "commits": []string{"m"}})
@@ -1613,9 +1616,7 @@ func TestPROverlapStackApplyRetargetFailureStaysRetryable(t *testing.T) {
 
 	// The forge base slips back (someone retargeted it) and the forge now
 	// refuses to move it again once the stage-2 push has landed.
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main' WHERE id = ?`, be.pr(10).ID); err != nil {
-		t.Fatal(err)
-	}
+	slipBase(t, be)
 	be.sg.baseErr = errors.New("forge down")
 	dec.ImplementedOnBranch = "feat-10"
 	be.endRound(jobs[1], "done", "", map[string]any{"structured": dec, "pushed": true, "commit": "m", "commits": []string{"m"}})
@@ -1713,6 +1714,8 @@ func TestPROverlapMergeHoldWeighsEveryOverlap(t *testing.T) {
 	// #42 is still live.
 	overlap(pr40, pr41, proverlap.StatusNeedsPerson, now)
 	overlap(pr40, pr42, proverlap.StatusNeedsPerson, now-60_000)
+	// Turn overlap reconciliation on now that the synthetic test rows are in place.
+	be.setPROverlapReconcile(true)
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'closed' WHERE id = ?`, pr41.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -2200,5 +2203,470 @@ func TestPROverlapFailedFastPathSkipsDiffAndDBWrites(t *testing.T) {
 	be.s.Wait()
 	if err != nil || len(ovs) != 1 || ovs[0].Status != PROverlapStatusQueued || ovs[0].RunnerJobID == 0 {
 		t.Fatalf("expected TriggerPROverlapCheck to re-dispatch StatusFailed row, got err=%v ovs=%+v", err, ovs)
+	}
+}
+
+// 5438.1: CheckRunners expires timed-out / untaken jobs with state = 'expired'
+// (not 'timed_out'). Missed-finish recovery in CheckPROverlaps and the
+// runnerJobTerminal check must recover 'expired' jobs so overlaps cannot stay
+// stuck holding merges and babysitters forever.
+func TestPROverlapExpiredJobRecovery(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff := "diff --git a/internal/exp.go b/internal/exp.go\n--- a/internal/exp.go\n+++ b/internal/exp.go\n@@ -1,2 +1,3 @@\n+func exp() {}\n"
+	setOverlapDiff(be, "180aaa", diff)
+	setOverlapDiff(be, "181bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 180, Title: "PR 180", HeadRef: "feat-180", HeadSHA: "180aaa"},
+		{Number: 181, Title: "PR 181", HeadRef: "feat-181", HeadSHA: "181bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+
+	// Simulate CheckRunners expiring the job directly in SQL without the async
+	// finish event reaching handleReconcileJobFinished.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'expired', error = 'runner timed out', finished_at = ? WHERE id = ?`, be.s.nowMS(), jobs[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+
+	var status string
+	var jobID sql.NullInt64
+	var nextRetry sql.NullInt64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, runner_job_id, next_retry_at FROM pr_overlaps LIMIT 1`).Scan(&status, &jobID, &nextRetry); err != nil {
+		t.Fatal(err)
+	}
+	if jobID.Valid || status != PROverlapStatusDetected || !nextRetry.Valid {
+		t.Fatalf("5438.1 regression: expired job was not recovered by CheckPROverlaps: status=%q job_id=%v next_retry=%v", status, jobID, nextRetry)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(180)); err != nil || why != "" {
+		t.Fatalf("expected merge hold released after Stage-1 expired recovery, got why=%q err=%v", why, err)
+	}
+	if !runnerJobTerminal("expired") || runnerJobTerminal("queued") || runnerJobTerminal("running") {
+		t.Fatal("runnerJobTerminal must treat expired as terminal and queued/running as non-terminal")
+	}
+}
+
+// c10894: Stage-2 apply runs must enforce the approved Stage-1 action and PR
+// roles. A Stage-2 stack job returning action='consolidate' must NEVER supersede
+// or close the sibling PR, and a consolidate job swapping keep/close must fail
+// without superseding either PR.
+func TestPROverlapStage2MustMatchStage1Plan(t *testing.T) {
+	t.Run("stack_stage2_cannot_hijack_to_consolidate", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		be.sharedLogins()
+
+		diff := "diff --git a/internal/plan.go b/internal/plan.go\n--- a/internal/plan.go\n+++ b/internal/plan.go\n@@ -1,2 +1,3 @@\n+func plan() {}\n"
+		setOverlapDiff(be, "190aaa", diff)
+		setOverlapDiff(be, "191bbb", diff)
+		setOverlapDiff(be, "191pushed", diff)
+		for _, p := range []ForgePR{
+			{Number: 190, Title: "PR 190", HeadRef: "feat-190", HeadSHA: "190aaa"},
+			{Number: 191, Title: "PR 191", HeadRef: "feat-191", HeadSHA: "191bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		jobs := overlapReconcileJobs(t, be)
+		if len(jobs) != 1 {
+			t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+		}
+		// Stage 1 chooses stack (#191 onto #190).
+		be.endRound(jobs[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 190, ChildPRNumber: 191,
+				GoalAlignment: "stack", ArchitecturePlan: "stack #191 on #190", Summary: "stack",
+			},
+			"pushed": false,
+		})
+		jobs = overlapReconcileJobs(t, be)
+		if len(jobs) != 2 {
+			t.Fatalf("expected Stage-2 stack job, got %d", len(jobs))
+		}
+		// Stage 2 rogue response tries to switch to consolidate (keep #191, close #190)!
+		be.endRound(jobs[1], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionConsolidate, KeepPRNumber: 191, ClosePRNumber: 190,
+				GoalAlignment: "rogue", ArchitecturePlan: "close #190", Summary: "rogue consolidate",
+				ImplementedOnBranch: "feat-191", ConflictsResolved: true,
+			},
+			"pushed":  true,
+			"commit":  "191pushed",
+			"commits": []string{"191pushed"},
+		})
+		// #190 must remain open and NOT superseded!
+		pr190 := be.pr(190)
+		if pr190.State != "open" || pr190.SupersededAt != nil {
+			t.Fatalf("c10894 VIOLATION: Stage-2 rogue consolidate closed/superseded #190 (state=%q superseded=%v)", pr190.State, pr190.SupersededAt)
+		}
+		var status string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status FROM pr_overlaps LIMIT 1`).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusFailed {
+			t.Fatalf("expected failed status after Stage-2 plan deviation, got %q", status)
+		}
+	})
+
+	t.Run("consolidate_stage2_cannot_swap_keep_and_close", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		be.sharedLogins()
+
+		diff := "diff --git a/internal/swap.go b/internal/swap.go\n--- a/internal/swap.go\n+++ b/internal/swap.go\n@@ -1,2 +1,3 @@\n+func swap() {}\n"
+		setOverlapDiff(be, "192aaa", diff)
+		setOverlapDiff(be, "193bbb", diff)
+		setOverlapDiff(be, "192pushed", diff)
+		for _, p := range []ForgePR{
+			{Number: 192, Title: "PR 192", HeadRef: "feat-192", HeadSHA: "192aaa"},
+			{Number: 193, Title: "PR 193", HeadRef: "feat-193", HeadSHA: "193bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		jobs := overlapReconcileJobs(t, be)
+		be.endRound(jobs[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionConsolidate, KeepPRNumber: 192, ClosePRNumber: 193,
+				GoalAlignment: "keep #192", ArchitecturePlan: "combine into #192", Summary: "consolidate",
+			},
+			"pushed": false,
+		})
+		jobs = overlapReconcileJobs(t, be)
+		if len(jobs) != 2 {
+			t.Fatalf("expected Stage-2 consolidate job, got %d", len(jobs))
+		}
+		// Stage 2 swaps keep/close -> must be rejected!
+		be.endRound(jobs[1], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionConsolidate, KeepPRNumber: 193, ClosePRNumber: 192,
+				GoalAlignment: "swapped", ArchitecturePlan: "swapped", Summary: "swapped",
+				ImplementedOnBranch: "feat-192", ConflictsResolved: true,
+			},
+			"pushed":  true,
+			"commit":  "192pushed",
+			"commits": []string{"192pushed"},
+		})
+		if be.pr(192).State != "open" || be.pr(192).SupersededAt != nil || be.pr(193).State != "open" || be.pr(193).SupersededAt != nil {
+			t.Fatalf("c10894 VIOLATION: swapped Stage-2 consolidate closed a PR (#192=%q #193=%q)", be.pr(192).State, be.pr(193).State)
+		}
+	})
+}
+
+// c10895: A partial protected-file hold (pushed=true, held_patch!="", held_all=false)
+// during Stage-2 ActionStack must escalate to needs_person and keep the child PR
+// held from auto-merging (even though child is already stacked on parent), rather
+// than finalizing as reconciled and silently dropping the held changes.
+func TestPROverlapStage2PartialProtectedHoldEscalatesAndKeepsHold(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff := "diff --git a/internal/prot.go b/internal/prot.go\n--- a/internal/prot.go\n+++ b/internal/prot.go\n@@ -1,2 +1,3 @@\n+func prot() {}\n"
+	setOverlapDiff(be, "200aaa", diff)
+	setOverlapDiff(be, "201bbb", diff)
+	setOverlapDiff(be, "201partial", diff)
+	for _, p := range []ForgePR{
+		{Number: 200, Title: "PR 200", HeadRef: "feat-200", HeadSHA: "200aaa"},
+		{Number: 201, Title: "PR 201", HeadRef: "feat-201", HeadSHA: "201bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	dec := PROverlapDecision{
+		Action: PROverlapActionStack, ParentPRNumber: 200, ChildPRNumber: 201,
+		GoalAlignment: "stack", ArchitecturePlan: "stack #201 onto #200", Summary: "stack",
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+	jobs = overlapReconcileJobs(t, be)
+	if len(jobs) != 2 {
+		t.Fatalf("expected Stage-2 stack job, got %d", len(jobs))
+	}
+	dec.ImplementedOnBranch = "feat-201"
+	dec.ConflictsResolved = true
+	be.endRound(jobs[1], "done", "", map[string]any{
+		"structured": dec,
+		"pushed":     true,
+		"commit":     "201partial",
+		"commits":    []string{"201partial"},
+		"held_all":   false,
+		"held_patch": "diff --git a/AGENTS.md b/AGENTS.md\n+protected change\n",
+	})
+
+	var status string
+	var reqID sql.NullInt64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, request_id FROM pr_overlaps LIMIT 1`).Scan(&status, &reqID); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusNeedsPerson || !reqID.Valid || reqID.Int64 == 0 {
+		t.Fatalf("c10895: expected needs_person with escalation request on partial protected hold, got status=%q req=%v", status, reqID)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(201)); err != nil || !strings.Contains(why, "needs a person's decision") {
+		t.Fatalf("c10895: expected child #201 to remain held from auto-merge, got why=%q err=%v", why, err)
+	}
+	// Stale cleanup must NOT wipe the Stage-2 protected-file escalation just because #201 is stacked on #200.
+	be.s.resolveStaleOverlapsSweep(be.ctx)
+	be.s.resolveStaleOverlapsForPR(be.ctx, be.pr(201))
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status FROM pr_overlaps LIMIT 1`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusNeedsPerson {
+		t.Fatalf("stale cleanup wiped Stage-2 protected-file escalation: status=%q", status)
+	}
+}
+
+// c10896 & c10897: setReconcileMergeAfter must check for opposite/cyclic merge
+// waits via mergeLoop before inserting into pr_merge_after, and keep_separate
+// must not finalize as resolved claiming ordering succeeded if the write fails.
+func TestPROverlapKeepSeparateMergeAfterCycleAndError(t *testing.T) {
+	t.Run("skips_reverse_merge_after_cycle", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/ma.go b/internal/ma.go\n--- a/internal/ma.go\n+++ b/internal/ma.go\n@@ -1,2 +1,3 @@\n+func ma() {}\n"
+		setOverlapDiff(be, "210aaa", diff)
+		setOverlapDiff(be, "211bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 210, Title: "PR 210", HeadRef: "feat-210", HeadSHA: "210aaa"},
+			{Number: 211, Title: "PR 211", HeadRef: "feat-211", HeadSHA: "211bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		// Person already set #211 to merge after #210.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_merge_after(pr_id, after_id, created_at) VALUES (?, ?, ?)`,
+			be.pr(211).ID, be.pr(210).ID, be.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+
+		jobs := overlapReconcileJobs(t, be)
+		// Model recommends the opposite: #210 merges after #211 -> must be skipped!
+		be.endRound(jobs[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionKeepSeparate, ParentPRNumber: 211, ChildPRNumber: 210,
+				GoalAlignment: "independent", ArchitecturePlan: "none", Summary: "keep separate",
+			},
+			"pushed": false,
+		})
+
+		var reverseCount int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`,
+			be.pr(210).ID, be.pr(211).ID).Scan(&reverseCount); err != nil {
+			t.Fatal(err)
+		}
+		if reverseCount != 0 {
+			t.Fatalf("c10896 VIOLATION: inserted reverse pr_merge_after edge creating mutual merge deadlock")
+		}
+		var note string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT outcome_note FROM pr_overlaps LIMIT 1`).Scan(&note); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(note, "ordered #210 to merge after #211") {
+			t.Fatalf("outcome_note falsely claimed ordering succeeded: %q", note)
+		}
+	})
+
+	t.Run("merge_after_write_error_does_not_finalize_as_ordered", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/maerr.go b/internal/maerr.go\n--- a/internal/maerr.go\n+++ b/internal/maerr.go\n@@ -1,2 +1,3 @@\n+func maerr() {}\n"
+		setOverlapDiff(be, "212aaa", diff)
+		setOverlapDiff(be, "213bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 212, Title: "PR 212", HeadRef: "feat-212", HeadSHA: "212aaa"},
+			{Number: 213, Title: "PR 213", HeadRef: "feat-213", HeadSHA: "213bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		// Force pr_merge_after insert to fail.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `CREATE TEMP TRIGGER fail_merge_after BEFORE INSERT ON pr_merge_after BEGIN SELECT RAISE(ABORT, 'simulated merge_after error'); END`); err != nil {
+			t.Fatal(err)
+		}
+		jobs := overlapReconcileJobs(t, be)
+		be.endRound(jobs[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionKeepSeparate, ParentPRNumber: 212, ChildPRNumber: 213,
+				GoalAlignment: "independent", ArchitecturePlan: "none", Summary: "keep separate",
+			},
+			"pushed": false,
+		})
+		var status, note string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, outcome_note FROM pr_overlaps LIMIT 1`).Scan(&status, &note); err != nil {
+			t.Fatal(err)
+		}
+		if status == PROverlapStatusResolved {
+			t.Fatalf("c10897 VIOLATION: finalized as resolved despite pr_merge_after insert failure (note=%q)", note)
+		}
+	})
+}
+
+// c10898: If withdrawQueuedRoundWhy returns false (e.g. runner claimed the
+// queued babysit round concurrently), dispatchPROverlapReconcile must defer
+// instead of enqueuing a concurrent Stage-2 push job.
+func TestPROverlapStage2DefersWhenQueuedBabysitWithdrawalFails(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff := "diff --git a/internal/withdraw.go b/internal/withdraw.go\n--- a/internal/withdraw.go\n+++ b/internal/withdraw.go\n@@ -1,2 +1,3 @@\n+func withdraw() {}\n"
+	setOverlapDiff(be, "220aaa", diff)
+	setOverlapDiff(be, "221bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 220, Title: "PR 220", HeadRef: "feat-220", HeadSHA: "220aaa"},
+		{Number: 221, Title: "PR 221", HeadRef: "feat-221", HeadSHA: "221bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+
+	// Pause agents while we set up a queued babysit round on child #221.
+	be.pauseAgents(true)
+	be.endRound(jobs[0], "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action: PROverlapActionStack, ParentPRNumber: 220, ChildPRNumber: 221,
+			GoalAlignment: "stack", ArchitecturePlan: "stack #221 onto #220", Summary: "stack",
+		},
+		"pushed": false,
+	})
+	pr221 := be.pr(221)
+	bJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+		Input:  json.RawMessage(`{"cli":"claude","prompt":"babysit","repo":"https://git.example/me/app.git","base":"feat-221","branch":"feat-221","push":true}`),
+		Source: babysitSource, SourceID: pr221.ID, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits(pr_id, owner_id, state, round, job_id, created_at, updated_at) VALUES (?, ?, 'working', 1, ?, ?, ?)`,
+		pr221.ID, be.admin.User.ID, bJob.ID, be.s.nowMS(), be.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate withdrawal losing the race (e.g. runner claimed the job mid-withdrawal).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `CREATE TEMP TRIGGER fail_babysit_withdraw BEFORE UPDATE OF job_id ON babysits WHEN NEW.job_id IS NULL BEGIN SELECT RAISE(ABORT, 'simulated claim race'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	be.pauseAgents(false)
+	var ovID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps LIMIT 1`).Scan(&ovID); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+		t.Fatal(err)
+	}
+	if got := overlapReconcileJobs(t, be); len(got) != 1 {
+		t.Fatalf("c10898 VIOLATION: enqueued Stage-2 push job despite failed babysit withdrawal (jobs=%d, want 1)", len(got))
+	}
+	var nextRetry sql.NullInt64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT next_retry_at FROM pr_overlaps WHERE id = ?`, ovID).Scan(&nextRetry); err != nil {
+		t.Fatal(err)
+	}
+	if !nextRetry.Valid {
+		t.Fatal("expected overlap to be deferred for retry when babysit withdrawal fails")
+	}
+}
+
+// c10901: Enabling NoPROverlapReconcile on a project must immediately release
+// existing merge holds (needs_person and deferred applying rows) so opting out
+// unblocks auto-merge.
+func TestPROverlapNoPROverlapReconcileReleasesMergeHold(t *testing.T) {
+	be := newBabysitEnv(t)
+	for _, p := range []ForgePR{
+		{Number: 230, Title: "PR 230", HeadRef: "feat-230", HeadSHA: "230aaa"},
+		{Number: 231, Title: "PR 231", HeadRef: "feat-231", HeadSHA: "231bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	pr230, pr231 := be.pr(230), be.pr(231)
+	now := be.s.nowMS()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_overlaps(forge_id, repo, base_ref, low_pr_id, high_pr_id, status, stage, created_at, updated_at)
+		VALUES (?, 'me/app', 'main', ?, ?, ?, 'assess', ?, ?)`,
+		be.f.ID, min(pr230.ID, pr231.ID), max(pr230.ID, pr231.ID), PROverlapStatusNeedsPerson, now, now); err != nil {
+		t.Fatal(err)
+	}
+	be.setPROverlapReconcile(true)
+	if why, err := be.s.mergeOverlapHold(be.ctx, pr230); err != nil || why == "" {
+		t.Fatalf("expected merge hold before opting out, got why=%q err=%v", why, err)
+	}
+
+	// Turn on NoPROverlapReconcile -> hold must clear immediately.
+	be.setPROverlapReconcile(false)
+	if why, err := be.s.mergeOverlapHold(be.ctx, pr230); err != nil || why != "" {
+		t.Fatalf("c10901 VIOLATION: merge hold persisted after NoPROverlapReconcile was enabled: why=%q err=%v", why, err)
+	}
+}
+
+// c10903: Changing a PR's base branch on the forge (without pushing a new head)
+// must emit EvPRActivity("edited") and immediately trigger overlap detection
+// rather than waiting for the 5-minute periodic sweep.
+func TestPROverlapBaseRefChangeTriggersImmediateDetection(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff := "diff --git a/internal/retarget.go b/internal/retarget.go\n--- a/internal/retarget.go\n+++ b/internal/retarget.go\n@@ -1,2 +1,3 @@\n+func retarget() {}\n"
+	setOverlapDiff(be, "240aaa", diff)
+	setOverlapDiff(be, "241bbb", diff)
+
+	be.pullHook("opened", ForgePR{
+		Number: 240, Title: "PR 240", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "other-base", HeadRef: "feat-240", HeadRepo: "me/app", HeadSHA: "240aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 241, Title: "PR 241", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-241", HeadRepo: "me/app", HeadSHA: "241bbb", State: "open",
+	})
+	be.s.Wait()
+
+	if jobs := overlapReconcileJobs(t, be); len(jobs) != 0 {
+		t.Fatalf("expected 0 overlaps while targeting different bases, got %d", len(jobs))
+	}
+
+	// Forge retargets #240 from other-base to main with the exact same HeadSHA.
+	be.pullHook("edited", ForgePR{
+		Number: 240, Title: "PR 240", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-240", HeadRepo: "me/app", HeadSHA: "240aaa", State: "open",
+	})
+	be.s.Wait()
+
+	if jobs := overlapReconcileJobs(t, be); len(jobs) != 1 {
+		t.Fatalf("c10903: expected immediate overlap detection on forge base_ref change, got %d jobs", len(jobs))
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(240)); err != nil || why == "" {
+		t.Fatalf("c10903: expected immediate merge hold after base_ref moved onto shared base, got why=%q err=%v", why, err)
 	}
 }

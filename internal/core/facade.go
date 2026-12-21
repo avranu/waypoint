@@ -95,7 +95,6 @@ const (
 	PROverlapStatusDismissed   = proverlap.StatusDismissed
 
 	PROverlapActionStack        = proverlap.ActionStack
-	PROverlapActionRebase       = proverlap.ActionRebase
 	PROverlapActionConsolidate  = proverlap.ActionConsolidate
 	PROverlapActionKeepSeparate = proverlap.ActionKeepSeparate
 	PROverlapActionEscalate     = proverlap.ActionEscalate
