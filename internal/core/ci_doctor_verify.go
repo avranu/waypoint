@@ -95,7 +95,7 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 			continue
 		}
 
-		needed, _, err := s.unverifiedFollowUpInfo(ctx, pr)
+		needed, maxDecidedAt, err := s.unverifiedFollowUpInfo(ctx, pr)
 		if err != nil {
 			if ctx.Err() != nil {
 				return out, ctx.Err()
@@ -108,7 +108,7 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 					retryWord = "retry"
 				}
 				until := "merge is held until a person intervenes or reruns it."
-				if note := s.verifyingRetryNote(ctx, pr, plan); note != "" {
+				if note := s.verifyingRetryNote(ctx, pr, plan, maxDecidedAt); note != "" {
 					until = "merge is held until a retry succeeds or a person intervenes: " + note + "."
 				}
 				detail := fmt.Sprintf("Verifying follow-up audit #%d %s after %d automatic %s; %s",

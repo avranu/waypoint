@@ -1291,3 +1291,36 @@ func TestInvalidateFalseCarryMemoChainedMergeAndNoteAuditLag(t *testing.T) {
 		}
 	})
 }
+
+// A renumber push seen while Forgejo's refs/pull/N/head still has the old
+// commit must not store the old diff's hash on the renumbered head.
+func TestRenumberRaceWithLaggingDiffRefStoresNoStaleHash(t *testing.T) {
+	pe := newPREnv(t, "forgejo")
+	pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+	pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+	// The lagging diff: the new head still reads the old one.
+	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": sampleDiff}
+	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa"}}
+
+	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+	pe.pullHook("opened", pr)
+	if got := pe.drain(); len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("first review: %+v", got)
+	}
+	prevRow, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pe.fg.diffHead = map[int]string{5: "1111111aaaa"}
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	pe.s.recordRenumber(pe.ctx, prevRow, "2222222bbbb", "0224.sql to 0228.sql")
+	pe.s.Wait()
+	var stale int
+	if err := pe.s.db.R.QueryRow(`SELECT count(*) FROM reviewed_heads WHERE head_sha = '2222222bbbb' AND diff_hash != ''`).Scan(&stale); err != nil {
+		t.Fatal(err)
+	}
+	if stale != 0 {
+		t.Fatalf("%d carried rows got a hash read through a lagging diff ref", stale)
+	}
+}

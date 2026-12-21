@@ -1856,7 +1856,7 @@ func (p verifyRetryPlan) scheduledNote(nowMS int64) string {
 // head) gets no promise of a retry (audit 4227.1). Its caller, auditHolds,
 // has found the unverified fixes; asking unverifiedFollowUpInfo here would
 // recurse into auditHolds through branchUnarmedBlock.
-func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest, p verifyRetryPlan) string {
+func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest, p verifyRetryPlan, maxDecidedAt int64) string {
 	if p.exhausted || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") {
 		return ""
 	}
@@ -1865,7 +1865,7 @@ func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest, p ver
 	if conflict, _ := pr.mergeState(s.now()); conflict {
 		return ""
 	}
-	if _, can, _ := s.verifyRetryGate(ctx, pr, 0); !can {
+	if _, can, _ := s.verifyRetryGate(ctx, pr, maxDecidedAt); !can {
 		return ""
 	}
 	return p.scheduledNote(s.nowMS())
@@ -1874,13 +1874,13 @@ func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest, p ver
 // unverifiedHold is the merge hold of findings (ids) of one audit, named by
 // subject, that an agent marked fixed and no follow-up audit has verified:
 // what is being done about it, and what else would lift it.
-func (s *Service) unverifiedHold(ctx context.Context, pr *PullRequest, subject string, ids []string) string {
+func (s *Service) unverifiedHold(ctx context.Context, pr *PullRequest, subject string, ids []string, maxDecidedAt int64) string {
 	hold := fmt.Sprintf("%s has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s)",
 		subject, len(ids), plural(len(ids)), strings.Join(ids, ", "))
 	var note string
 	p, ok := s.verifyRetryPlanFor(ctx, pr)
 	if ok {
-		note = s.verifyingRetryNote(ctx, pr, p)
+		note = s.verifyingRetryNote(ctx, pr, p, maxDecidedAt)
 	}
 	switch {
 	case ok && p.asks && note != "":
@@ -3664,12 +3664,12 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			held = append(held, fmt.Sprintf("audit #%d has %d "+what+" (%s): fix, or close with wp audit mark ID fixed|rejected -m WHY",
 				a.id, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
 		}
-		unverified, err := s.unverifiedAgentFixes(ctx, pr, a.id, false, check)
+		unverified, decidedMax, err := s.unverifiedAgentFixDetails(ctx, pr, a.id, false, check)
 		if err != nil {
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			held = append(held, s.unverifiedHold(ctx, pr, fmt.Sprintf("audit #%d", a.id), unverified))
+			held = append(held, s.unverifiedHold(ctx, pr, fmt.Sprintf("audit #%d", a.id), unverified, decidedMax))
 		}
 	}
 	for _, cid := range carried {
@@ -3688,12 +3688,12 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s nobody decided (%s): fix, or close with wp audit mark ID fixed|rejected -m WHY",
 				cid, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
 		}
-		unverified, err := s.unverifiedAgentFixes(ctx, pr, cid, false, check)
+		unverified, decidedMax, err := s.unverifiedAgentFixDetails(ctx, pr, cid, false, check)
 		if err != nil {
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			held = append(held, s.unverifiedHold(ctx, pr, fmt.Sprintf("audit #%d, carried from the review before the pull request opened,", cid), unverified))
+			held = append(held, s.unverifiedHold(ctx, pr, fmt.Sprintf("audit #%d, carried from the review before the pull request opened,", cid), unverified, decidedMax))
 		}
 	}
 	switch {
