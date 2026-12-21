@@ -137,8 +137,8 @@ func (s *Service) postReply(ctx context.Context, pr *PullRequest, rc *PRReviewCo
 		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE id = ?`, id, rc.id); err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at)
-			VALUES (?,?,?,'',1,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS()); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at, runner_job_id)
+			VALUES (?,?,?,'',1,?,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS(), by.runnerJob); err != nil {
 			return err
 		}
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
@@ -178,13 +178,46 @@ func (s *Service) ReactToReviewComment(ctx context.Context, actor *Actor, ref, e
 			}
 			return nil, err
 		}
-		rc.Reactions = append(rc.Reactions, emoji)
-		b, _ := json.Marshal(rc.Reactions)
-		if _, err := s.db.W.ExecContext(ctx, `UPDATE review_comments SET reactions = ? WHERE id = ?`, string(b), rc.id); err != nil {
+		if err := s.recordReaction(ctx, pr, rc, emoji); err != nil {
 			return nil, err
 		}
 	}
 	return rc, nil
+}
+
+// recordReaction records in Waypoint an emoji the bot put on rc's forge
+// comment (a write that announces itself: EvBabysit). Re-reads reactions inside
+// the write so concurrent reactions cannot drop each other.
+func (s *Service) recordReaction(ctx context.Context, pr *PullRequest, rc *PRReviewComment, emoji string) error {
+	var updated []string
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var raw string
+		if err := t.QueryRowContext(ctx, `SELECT reactions FROM review_comments WHERE id = ?`, rc.id).Scan(&raw); err != nil {
+			return err
+		}
+		var cur []string
+		if raw != "" {
+			_ = json.Unmarshal([]byte(raw), &cur)
+		}
+		if !slices.Contains(cur, emoji) {
+			cur = append(cur, emoji)
+			b, _ := json.Marshal(cur)
+			if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reactions = ? WHERE id = ?`, string(b), rc.id); err != nil {
+				return err
+			}
+		}
+		updated = cur
+		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
+		if err != nil {
+			return err
+		}
+		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "reaction", Data: map[string]any{"pr_id": pr.ID, "comment": rc.Ref}})
+		return nil
+	})
+	if err == nil {
+		rc.Reactions = updated
+	}
+	return err
 }
 
 // ResolveReviewComments resolves review comments (`wp pr resolve`): the
@@ -193,7 +226,7 @@ func (s *Service) ReactToReviewComment(ctx context.Context, actor *Actor, ref, e
 // blocking the review gate.
 func (s *Service) ResolveReviewComments(ctx context.Context, actor *Actor, in ResolveInput) ([]*PRReviewComment, error) {
 	in.Note = strings.TrimSpace(in.Note)
-	list, prs, err := s.commentsFor(ctx, actor, in.IDs)
+	list, prs, err := s.commentsToSettle(ctx, actor, in.IDs)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +248,7 @@ func (s *Service) ResolveReviewComments(ctx context.Context, actor *Actor, in Re
 			return nil, err
 		}
 	}
-	s.afterCommentChange(ctx, prs)
+	s.afterCommentChange(ctx, actor, prs)
 	if refused != nil {
 		return nil, refused
 	}
@@ -235,7 +268,7 @@ func (s *Service) UnresolveReviewComments(ctx context.Context, actor *Actor, ids
 			return nil, err
 		}
 	}
-	s.afterCommentChange(ctx, prs)
+	s.afterCommentChange(ctx, actor, prs)
 	return list, nil
 }
 
@@ -289,7 +322,7 @@ func (s *Service) unresolveReviewComment(ctx context.Context, rc *PRReviewCommen
 			return err
 		}
 		if reopenFinding {
-			fb := findingBy(by)
+			fb := findingBy{kind: by.kind, name: by.name, userID: by.userID}
 			if fb.kind == "babysitter" {
 				fb.kind = "system"
 			}
@@ -345,8 +378,8 @@ func (s *Service) reopenFindingComments(ctx context.Context, t *tx, prID, findin
 }
 
 // afterCommentChange has the review gate and the babysit see what changed.
-func (s *Service) afterCommentChange(ctx context.Context, prs map[int64]*PullRequest) {
-	s.nudgeBabysits(prs)
+func (s *Service) afterCommentChange(ctx context.Context, actor *Actor, prs map[int64]*PullRequest) {
+	s.nudgeBabysitsFor(prs, actor.RunnerJob)
 	for id := range prs {
 		s.goBG(func() { s.checkPR(context.WithoutCancel(ctx), id, "comment") })
 	}

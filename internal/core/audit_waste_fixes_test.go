@@ -114,13 +114,18 @@ func TestHandedOverBranchAuditRecognizedByHeadAuditedAndAuditedBefore(t *testing
 			t.Fatalf("headAudited after head moved past before_pr.head_sha = (%v, %v), want (false, nil)", read, err)
 		}
 
-		// If before_pr has no head_sha, an in-flight branch audit matching only
-		// pr.HeadRef must NOT satisfy headAudited (a branch name does not
-		// identify a commit; pushing again would leave the new head unaudited,
-		// review c10869).
+		// If before_pr has no head_sha, the audit's head is unknown: the branch
+		// name may already name a newer head, so it doesn't satisfy headAudited.
 		be.exec(fmt.Sprintf(`UPDATE work_log SET before_pr = '{"repo":"me/app","branch":"%s","base":"main"}' WHERE id = %d`, pr.HeadRef, roundID))
 		if read, err := be.s.headAudited(be.ctx, be.pr(7)); err != nil || read {
-			t.Fatalf("headAudited with in-flight branch audit lacking head_sha = (%v, %v), want (false, nil)", read, err)
+			t.Fatalf("headAudited with in-flight branch audit of unknown head = (%v, %v), want (false, nil)", read, err)
+		}
+
+		// Cancelled before it had a to_sha, it still covers the head its round recorded (waived, as any plain cancellation).
+		be.exec(fmt.Sprintf(`UPDATE work_log SET before_pr = '%s' WHERE id = %d`, strings.ReplaceAll(bp, "7777777aaaa", "9999999cccc"), roundID))
+		be.exec(fmt.Sprintf(`UPDATE code_audits SET status = 'cancelled' WHERE id = %d`, auditID))
+		if read, err := be.s.headAudited(be.ctx, be.pr(7)); err != nil || !read {
+			t.Fatalf("cancelled handed-over branch audit with recorded head = (%v, %v), want (true, nil)", read, err)
 		}
 
 		// If the handed-over branch audit fails, it no longer satisfies headAudited.

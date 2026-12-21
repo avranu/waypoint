@@ -916,6 +916,11 @@ func (s *Service) gatewaySkip(ctx context.Context, a *CodeAudit, m AgentModel) (
 		return "unavailable", why
 	}
 	for _, x := range a.Attempts {
+		// The free pool is separate from the paid audit route: gateway/free
+		// being busy or spent says nothing about gateway/audit (WP-2570).
+		if x.Model == auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayFreeModel}) && m.Model != gatewayFreeModel {
+			continue
+		}
 		if x.Round == a.Retries && strings.HasPrefix(x.Model, GatewayCLI+"/") && (x.Outcome == "busy" || x.Outcome == "spent") {
 			return x.Outcome, "The gateway was " + map[string]string{"busy": "busy", "spent": "out of allowance"}[x.Outcome] + " for " + x.Model + " just before"
 		}

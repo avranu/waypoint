@@ -46,8 +46,32 @@ func numberPrefix(s string) string {
 // rest: it is reported on stderr with the target, and the command exits 1
 // at the end. gap puts a blank line between long outputs (wp show's).
 func (c *cli) each(targets []string, gap bool, do func(target string) error) error {
-	if len(targets) == 1 {
-		return do(targets[0])
+	steps := make([]cliStep, len(targets))
+	for i, t := range targets {
+		t := t
+		steps[i] = cliStep{label: t, run: func() error { return do(t) }}
+	}
+	return c.runSteps(steps, gap, false)
+}
+
+type cliStep struct {
+	label string
+	run   func() error
+}
+
+// eachStep runs heterogeneous steps in turn, flattening JSON array outputs into
+// one valid JSON array under --json. Callers validate usage errors up front
+// before invoking eachStep so no partial state is mutated before failing.
+func (c *cli) eachStep(steps []cliStep) error {
+	return c.runSteps(steps, false, true)
+}
+
+func (c *cli) runSteps(steps []cliStep, gap, flatten bool) error {
+	if len(steps) == 0 {
+		return nil
+	}
+	if len(steps) == 1 {
+		return steps[0].run()
 	}
 	failed := 0
 	var results []json.RawMessage
@@ -55,7 +79,7 @@ func (c *cli) each(targets []string, gap bool, do func(target string) error) err
 	if c.asJSON {
 		defer func() { c.out = realOut }()
 	}
-	for i, t := range targets {
+	for i, st := range steps {
 		if gap && i > 0 && !c.asJSON {
 			c.println()
 		}
@@ -63,12 +87,17 @@ func (c *cli) each(targets []string, gap bool, do func(target string) error) err
 		if c.asJSON {
 			c.out = &buf
 		}
-		err := do(t)
+		err := st.run()
 		if c.asJSON {
 			c.out = realOut
 			if b := bytes.TrimSpace(buf.Bytes()); len(b) > 0 {
 				if json.Valid(b) {
-					results = append(results, json.RawMessage(b))
+					var arr []json.RawMessage
+					if flatten && b[0] == '[' && json.Unmarshal(b, &arr) == nil {
+						results = append(results, arr...)
+					} else {
+						results = append(results, json.RawMessage(b))
+					}
 				} else if q, merr := json.Marshal(string(b)); merr == nil {
 					results = append(results, q)
 				}
@@ -83,7 +112,7 @@ func (c *cli) each(targets []string, gap bool, do func(target string) error) err
 		failed++
 		var ec exitCode
 		if !errors.As(err, &ec) {
-			fmt.Fprintf(c.err, "wp %s: %s: %v\n", c.cur.path(), t, err)
+			fmt.Fprintf(c.err, "wp %s: %s: %v\n", c.cur.path(), st.label, err)
 		}
 	}
 	if c.asJSON {

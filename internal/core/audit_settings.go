@@ -155,6 +155,16 @@ func (s *Service) isStaticDefaultAuditModels(ctx context.Context, models []strin
 		if slices.Equal(models, cursor) || slices.Equal(models, withGW) {
 			return true
 		}
+		// Chains stored under AllowClaudeSonnet / ClaudeSonnetFirst: claude/sonnet
+		// after the Cursor entries or ahead of them, with or without the gateway.
+		sonnet := auditModelName(claudeSonnetAuditModel)
+		after := append(slices.Clone(cursor), sonnet)
+		first := append([]string{sonnet}, cursor...)
+		for _, v := range [][]string{after, first} {
+			if slices.Equal(models, v) || slices.Equal(models, append(slices.Clone(v), gw)) {
+				return true
+			}
+		}
 	}
 	return slices.Equal(models, auditModelNames(s.resolvedAuditChain(ctx)))
 }

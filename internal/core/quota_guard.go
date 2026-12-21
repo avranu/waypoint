@@ -1218,18 +1218,21 @@ func (s *Service) sessionOwners(ctx context.Context, uid int64, machine, cliID s
 		return nil, 0, err
 	}
 	line := ownerLine{{at: math.MinInt64, auto: started > 0}}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, typed_kind, created_at FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at < ? ORDER BY created_at, id`, sid, before)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, data, typed_kind, created_at FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at < ? ORDER BY created_at, id`, sid, before)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var detail, typed string
+		var detail, data, typed string
 		var at int64
-		if err := rows.Scan(&detail, &typed, &at); err != nil {
+		if err := rows.Scan(&detail, &data, &typed, &at); err != nil {
 			return nil, 0, err
 		}
-		auto, ok := promptOwner(detail, typed)
+		// Full prompt text when the excerpt is shorter: a wrapped wakeup's
+		// header can lie past it (audit 5090.1 / 5246.1).
+		text, _ := parsePromptEventData(detail, data)
+		auto, ok := promptOwner(text, typed)
 		if !ok || auto == line[len(line)-1].auto {
 			continue
 		}

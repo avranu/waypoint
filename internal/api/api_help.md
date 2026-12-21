@@ -1133,16 +1133,22 @@ steers or clears one in effect.
     GET /pulls/{id}/todo             the work packet: {checks[] (failed, with excerpts), conflict, rebase, comments[] (not dealt
                                      with, each with code: ±4 lines at the head), text}. Reads the review comments from the forge
     POST /review-comments/ack {ids, verdict, note}
-                                     a verdict on review comments: accepted 👍, rejected 👎, partial 😕, needs_person 😕 (note
-                                     required but for accepted; it is posted as a reply). Agents can't change a person's verdict
-                                     or one that needs a person. → the comments
+                                     a verdict on review comments (ids: c12, or #280/f280 for a bot finding's comments):
+                                     accepted 👍, rejected 👎, partial 😕, deferred 👀, needs_person 😕 (note required except
+                                     accepted; posted as a reply). Agents can't change a person's verdict, a merged/closed PR,
+                                     or an already-settled comment without reopening first. → the comments
     POST /review-comments/fixed {ids, note, sha}
-                                     they are fixed: 🎉, thread resolved, a reply only with a note (always on a relayed or body
-                                     finding, or a comment copied from GitHub). With sha not yet the head:
-                                     fixing 🚀 until the next push
+                                     they are fixed: 🎉, thread resolved, and a reply naming the commit (`Fixed in <sha>`)
+                                     plus any note. With sha not yet the head: fixing 🚀 until the next push. Agents can't
+                                     mark merged/closed PRs or overwrite settled comments (accepted/partial/fixing → fixed ok)
+    POST /review-comments/dismiss {ids, note}
+                                     batch dismissal (agents must give a note): 👎 (👀 if note defers), explanation reply
+                                     batched into one review, linked finding dismissed, person's inline thread left open
     POST /review-comments/{id}/dismiss {note}
-                                     nothing to do about it (agents must give a note)
-    POST /findings/{id}/dismiss {note}   a finding stops blocking the gate (agents must give a note; 👎 on the forge does too)
+                                     single-comment dismissal (same behaviour as POST /review-comments/dismiss)
+    POST /findings/{id}/dismiss {note}   a finding stops blocking the gate, syncs its linked comments, posts 👎 + reply on
+                                     inline threads or a PR comment for body-placed findings (agents require note; refused
+                                     on merged/closed PRs, settled findings, or person-held comments)
     POST /findings/{id}/reopen       undo a dismissal, withdrawal or resolution
     GET /branches?project=KEY        branches pushed in the last 30 days that no merged or closed pull request
                                      has finished: {repo, branch, head_sha, pushed_at, pusher, ci, pr{id,number,

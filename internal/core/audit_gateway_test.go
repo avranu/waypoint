@@ -2310,9 +2310,15 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			t.Fatalf("footprint audit GatewayQueueMax = %d, want %d", job.GatewayQueueMax, int64(GatewayQueueMax/time.Second))
 		}
 		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+		// The free pool being limited says nothing about gateway/audit: it is asked next (WP-2570).
+		gw2 := gatewayJob(ae, box)
+		if j2 := agentJobOf(t, gw2); j2.CLI != GatewayCLI || j2.Model != gatewayAuditModel {
+			t.Fatalf("expected gateway/audit after gateway/free was limited, got %+v", j2)
+		}
+		ae.finish(gw2.ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
 		local := ae.takeOn(box)
 		if ljob := agentJobOf(t, local); ljob.CLI != "claude" || ljob.Model != "sonnet" {
-			t.Fatalf("expected immediate claude/sonnet fallback for footprint audit, got %+v", ljob)
+			t.Fatalf("expected claude/sonnet fallback for footprint audit once the gateway failed, got %+v", ljob)
 		}
 		ae.finish(local.ID, "done", map[string]any{"answer": "In scope.", "structured": map[string]any{"summary": "In scope.", "findings": []any{}}}, "")
 		got := ae.audit(a.ID)
@@ -2338,6 +2344,7 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
 		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
 		noMoreJobs(ae, box)
 		if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
@@ -3264,4 +3271,65 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 			t.Fatalf("warns after cooldown = %d, want 1", warns)
 		}
 	})
+}
+
+// WP-2570: a Cursor model after another Cursor model that just spent the
+// shared pool isn't asked again in the same pass.
+func TestAuditCursorPoolSpentSkipsLaterCursorModel(t *testing.T) {
+	ae := newAgentEnv(t)
+	box := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ae.takeOn(box)
+	if job := agentJobOf(t, c); job.Model != "grok-4.7-high" {
+		t.Fatalf("first job = %+v", job)
+	}
+	ae.finish(c.ID, "failed", map[string]any{}, "out of usage")
+	ae.work()
+	if w := ae.rpoll(ae.admin, box); w.Job != nil {
+		t.Fatalf("a second Cursor job was claimed after the pool was spent: %+v", agentJobOf(t, w.Job))
+	}
+	if got := ae.audit(a.ID); got.Status != AuditLimited {
+		t.Fatalf("audit status = %s, want limited; attempts=%+v", got.Status, got.Attempts)
+	}
+}
+
+// WP-2570: with the Cursor pool already cooling down, a Cursor model that
+// failed some other way than a usage limit doesn't stand for the pool being
+// spent: the next Cursor model is still asked, and the audit that then fails
+// ends failed, not limited.
+func TestAuditCursorNonLimitFailureStillAsksLaterCursorModel(t *testing.T) {
+	ae := newAgentEnv(t)
+	box := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, "cursor", "grok-4.7-high")
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ae.takeOn(box)
+	if job := agentJobOf(t, c); job.Model != "grok-4.7-high" {
+		t.Fatalf("first job = %+v", job)
+	}
+	ae.finish(c.ID, "failed", map[string]any{}, "timed out")
+	c2 := ae.takeOn(box)
+	if job := agentJobOf(t, c2); job.Model != "grok-4.7-medium" {
+		t.Fatalf("second job = %+v, want grok-4.7-medium probed after a timeout", job)
+	}
+	ae.finish(c2.ID, "failed", map[string]any{}, "timed out")
+	ae.work()
+	got := ae.audit(a.ID)
+	if got.Status != AuditFailed {
+		t.Fatalf("audit status = %s, want failed; attempts=%+v", got.Status, got.Attempts)
+	}
+	if slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool { return x.Outcome == "spent" }) {
+		t.Fatalf("a timeout was recorded as a usage limit: %+v", got.Attempts)
+	}
 }
