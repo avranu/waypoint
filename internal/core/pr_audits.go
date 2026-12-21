@@ -3064,10 +3064,11 @@ const footprintUnverifiedRounds = 2
 // footprintUnverifiedRetryable allows at most one recovery round when an
 // earlier round marked a footprint finding fixed without changing the PR diff
 // (no push, or a clean base merge whose head still carries the audited diff
-// via sameChangeHeads, WP-2642, audit 5492.2). When a round pushed, it waits
-// until headSHA advances past r.SHA so a push-webhook race before pr.HeadSHA
-// updates never fires a premature recovery round; once headSHA has moved on
-// and UnverifiedFix is still true (gated by auditCoversPRHead), recovery is
+// via sameChangeHeads, WP-2642, audit 5492.2). When a round has an active held
+// protected-file change (review c11011), or pushed (directly or via an applied
+// held change) and headSHA has not yet advanced past r.SHA (push-webhook race),
+// it waits instead of firing a premature recovery round; once headSHA has moved
+// on and UnverifiedFix is still true (gated by auditCoversPRHead), recovery is
 // allowed. seen < footprintUnverifiedRounds and r.At.After(*f.At) bound
 // retries so it can never loop.
 func footprintUnverifiedRetryable(rounds []BabysitRound, headSHA string, f TodoFinding) bool {
@@ -3083,7 +3084,11 @@ func footprintUnverifiedRetryable(rounds []BabysitRound, headSHA string, f TodoF
 		if f.At != nil && r.At.After(*f.At) {
 			return false
 		}
-		if r.Pushed && (headSHA == "" || r.SHA == "" || kernel.SameSHA(headSHA, r.SHA)) {
+		if r.Held.active() {
+			return false
+		}
+		pushed := r.Pushed || (r.Held != nil && r.Held.State == heldApplied)
+		if pushed && (headSHA == "" || r.SHA == "" || kernel.SameSHA(headSHA, r.SHA)) {
 			return false
 		}
 	}

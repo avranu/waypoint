@@ -1064,9 +1064,12 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 	})
 
 	t.Run("mixed-file round editing large shipped file by 1 line plus reverted unrelated files triggers no check", func(t *testing.T) {
-		// Audit 5463.1 case 2: Round 1 edits 100-line shipped app/login.go by
-		// 1 line alongside 199 lines in unrelated files; Round 2 reverts the
-		// unrelated files. Only app/login.go's 1 line survives.
+		// Audit 5463.1 case 2 & c11004: PR ships with 100 lines in app/login.go,
+		// a non-round/external push adds 60 lines (so changedSince=61 > half of
+		// ref), Round 1 edits app/login.go by 1 line alongside 199 lines in
+		// unrelated files (with full r.Diff), and Round 2 reverts the unrelated
+		// files. Per-file r.Diff parsing isolates the 1 line; dropping r.Diff
+		// triggers the check (61 lines).
 		be := newBabysitEnv(t)
 		be.runnerOnline()
 		taskGateway(t, be.s)
@@ -1085,21 +1088,32 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 			"diff":      mixedDiff,
 		})
 		be.pushMine("8888888bbbb")
-		be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 101, reverted[0]: 199})
+		be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 161, reverted[0]: 199})
 
 		be.ci("8888888bbbb", CheckFailed)
 		jobs = be.jobs()
 		be.finishPushing(jobs[1], true, []string{reverted[0]}, 199)
 		be.pushMine("9999999cccc")
-		be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 101})
+		be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 161})
 
 		if why := be.footprintWhy(); why != "" {
 			t.Fatalf("mixed-file round with 1 surviving line triggered footprint check: %q", why)
 		}
+		// Prove r.Diff per-file parsing is what suppressed it (not changedSince alone).
+		b := be.babysit()
+		b.Rounds[0].Diff = ""
+		rawRounds, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawRounds)}); err != nil {
+			t.Fatal(err)
+		}
+		if why := be.footprintWhy(); !strings.Contains(why, "changed 61 lines") {
+			t.Fatalf("without r.Diff, expected legacy cap (61 lines) to trigger check, got %q", why)
+		}
 	})
 
 	t.Run("mixed-file round using runner own_file_lines with truncated diff triggers no check", func(t *testing.T) {
-		// Even when r.Diff is absent or truncated, per-file counts recorded by
+		// Even when r.Diff is absent or truncated and app/login.go also gained
+		// 60 lines outside rounds (changedSince=61), per-file counts recorded by
 		// the runner (own_file_lines -> BabysitRound.FileLines) isolate the
 		// 1 surviving line in app/login.go from the 199 reverted lines.
 		be := newBabysitEnv(t)
@@ -1118,7 +1132,7 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 			"lines":          200,
 		})
 		be.pushMine("8888888bbbb")
-		be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 101, reverted[0]: 199})
+		be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 161, reverted[0]: 199})
 
 		be.ci("8888888bbbb", CheckFailed)
 		jobs = be.jobs()
@@ -1129,7 +1143,7 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 			"lines":          199,
 		})
 		be.pushMine("9999999cccc")
-		be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 101})
+		be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 161})
 
 		if why := be.footprintWhy(); why != "" {
 			t.Fatalf("own_file_lines mixed-file round with 1 surviving line triggered footprint check: %q", why)
@@ -1137,7 +1151,7 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 		// Audit 5492.4 / c11004: verify the runner's own_file_lines reached
 		// BabysitRound.FileLines and that dropping FileLines makes the legacy
 		// fallback trigger a footprint check (so the test genuinely guards
-		// own_file_lines wiring).
+		// own_file_lines wiring even with changedSince active).
 		b := be.babysit()
 		if got := b.Rounds[0].FileLines["app/login.go"]; got != 1 {
 			t.Fatalf("Rounds[0].FileLines = %v, want app/login.go=1", b.Rounds[0].FileLines)
@@ -1147,60 +1161,81 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawRounds)}); err != nil {
 			t.Fatal(err)
 		}
-		if why := be.footprintWhy(); !strings.Contains(why, "changed 101 lines") {
-			t.Fatalf("without FileLines, expected legacy fallback to trigger check (101 lines), got %q", why)
+		if why := be.footprintWhy(); !strings.Contains(why, "changed 61 lines") {
+			t.Fatalf("without FileLines, expected legacy fallback to trigger check (61 lines), got %q", why)
 		}
 	})
 
-	t.Run("in-file add and full revert inside large shipped file triggers no check", func(t *testing.T) {
-		// Round 1 adds 200 temporary lines to 100-line shipped app/login.go;
-		// round 2 reverts them so app/login.go matches its shipped FileHash.
-		be := newBabysitEnv(t)
-		be.runnerOnline()
-		taskGateway(t, be.s)
-		pr := be.openMine()
-		be.task("Harden login flow", "Fix session token expiry in app/login.go.")
-		be.fileSizedDiff("7777777aaaa", map[string]int{"app/login.go": 100})
-		be.start(pr)
-		be.ci("7777777aaaa", CheckFailed)
-		jobs := be.jobs()
-		be.finishPushing(jobs[0], true, []string{"app/login.go"}, 200)
-		be.pushMine("8888888bbbb")
-		be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 300})
+	t.Run("in-file add and revert inside large shipped file triggers no check", func(t *testing.T) {
+		// Audit 5488.1 / 5528.1: round 1 adds 200 temporary lines (plus keep
+		// surviving lines) to 100-line shipped app/login.go; round 2 reverts
+		// the 200 temporary lines. Neither full revert (keep=0) nor a small
+		// surviving edit (keep=1) should trigger a footprint check.
+		for _, keep := range []int{0, 1} {
+			t.Run(fmt.Sprintf("keep=%d", keep), func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				taskGateway(t, be.s)
+				pr := be.openMine()
+				be.task("Harden login flow", "Fix session token expiry in app/login.go.")
+				be.fileSizedDiff("7777777aaaa", map[string]int{"app/login.go": 100})
+				be.start(pr)
+				be.ci("7777777aaaa", CheckFailed)
+				jobs := be.jobs()
+				be.finishPushing(jobs[0], true, []string{"app/login.go"}, 200+keep)
+				be.pushMine("8888888bbbb")
+				be.fileSizedDiff("8888888bbbb", map[string]int{"app/login.go": 300 + keep})
 
-		be.ci("8888888bbbb", CheckFailed)
-		jobs = be.jobs()
-		be.finishPushing(jobs[1], true, []string{"app/login.go"}, 200)
-		be.pushMine("9999999cccc")
-		be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 100})
+				be.ci("8888888bbbb", CheckFailed)
+				jobs = be.jobs()
+				be.finishPushing(jobs[1], true, []string{"app/login.go"}, 200)
+				be.pushMine("9999999cccc")
+				be.fileSizedDiff("9999999cccc", map[string]int{"app/login.go": 100 + keep})
 
-		if why := be.footprintWhy(); why != "" {
-			t.Fatalf("full in-file revert in 100-line shipped file triggered footprint check: %q", why)
+				if why := be.footprintWhy(); why != "" {
+					t.Fatalf("in-file revert (keep=%d) in 100-line shipped file triggered footprint check: %q", keep, why)
+				}
+			})
 		}
 	})
 }
 
-// Audit 5492.3: prFiles and prFootprint JSON must stay O(num_files), never
-// scaling with diff line count even on a 100,000-line lockfile or renamed diff.
+// Audit 5492.3 & 5528.1: prFiles and prFootprint JSON must stay strictly
+// bounded even on a 100,000-line lockfile or renamed diff, while smallest-first
+// admission still keeps normal source files in FileChanges.
 func TestPRFilesAndFootprintJSONStayBoundedOnLargeDiff(t *testing.T) {
 	var d strings.Builder
 	d.WriteString("diff --git a/web/package-lock.json b/web/package-lock.json\n--- a/web/package-lock.json\n+++ b/web/package-lock.json\n@@ -1 +1,100000 @@\n")
 	d.WriteString(strings.Repeat("+  \"version\": \"1.0.0\",\n", 100000))
 	d.WriteString("diff --git a/old/gen.txt b/new/gen.txt\nrename from old/gen.txt\nrename to new/gen.txt\n--- a/old/gen.txt\n+++ b/new/gen.txt\n@@ -1 +1,1000 @@\n")
 	d.WriteString(strings.Repeat("+generated\n", 1000))
+	d.WriteString("diff --git a/app/login.go b/app/login.go\n--- a/app/login.go\n+++ b/app/login.go\n@@ -1 +1,100 @@\n")
+	d.WriteString(strings.Repeat("+line\n", 100))
 
 	pf := diffFiles(d.String())
-	if pf.Additions != 101000 || pf.FileLines["web/package-lock.json"] != 100000 {
+	if pf.Additions != 101100 || pf.FileLines["web/package-lock.json"] != 100000 || pf.FileLines["app/login.go"] != 100 {
 		t.Fatalf("unexpected counts: adds=%d fileLines=%v", pf.Additions, pf.FileLines)
+	}
+	if _, hasLock := pf.FileChanges["web/package-lock.json"]; hasLock {
+		t.Fatalf("100k-line lockfile must be omitted from FileChanges")
+	}
+	if pf.FileHashes["web/package-lock.json"] == "" {
+		t.Fatalf("100k-line lockfile must still keep its O(1) FileHashes digest")
+	}
+	if pf.FileChanges["app/login.go"] == "" {
+		t.Fatalf("100-line code file must still be admitted into FileChanges despite large lockfile")
+	}
+	if _, ok := changedSince("!!!invalid!!!", pf.FileChanges["app/login.go"]); ok {
+		t.Fatalf("changedSince must reject malformed input")
 	}
 	pfJSON, err := json.Marshal(pf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pfJSON) > 2048 {
-		t.Fatalf("prFiles JSON bloated to %d bytes on 101k-line diff (want <= 2048)", len(pfJSON))
+	if len(pfJSON) > 8192 {
+		t.Fatalf("prFiles JSON bloated to %d bytes on 101k-line diff (want <= 8192)", len(pfJSON))
 	}
-	snap := footprintAt{SHA: "abcdef1234567", Paths: pf.Paths, Lines: pf.Additions, FileHashes: pf.FileHashes}
+	snap := footprintAt{SHA: "abcdef1234567", Paths: pf.Paths, Lines: pf.Additions, FileHashes: pf.FileHashes, FileChanges: pf.FileChanges}
 	fp := prFootprint{
 		Ship:   &footprintShip{footprintAt: snap, Known: true},
 		Checks: []footprintCheck{{footprintAt: snap, Outcome: footprintAudited}, {footprintAt: snap, Outcome: footprintAudited}},
@@ -1209,8 +1244,8 @@ func TestPRFilesAndFootprintJSONStayBoundedOnLargeDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fpJSON) > 4096 {
-		t.Fatalf("prFootprint JSON bloated to %d bytes on 101k-line diff (want <= 4096)", len(fpJSON))
+	if len(fpJSON) > 24576 {
+		t.Fatalf("prFootprint JSON bloated to %d bytes on 101k-line diff (want <= 24576)", len(fpJSON))
 	}
 }
 
@@ -1777,6 +1812,104 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 			t.Fatalf("expected recovery retry cap after clean base-merge recovery round, got %d jobs", len(jobs))
 		}
 	})
+
+	t.Run("held protected-file change waits instead of firing recovery round", func(t *testing.T) {
+		// Review c11011: round 2 marks footprint finding fid.1 fixed and its
+		// undo touches only protected files, so the push is held awaiting
+		// person approval (Held.State == heldAsked, Pushed == false).
+		// auditRoundWork and packetOf must not offer fid.1 while the held
+		// change is active, so babysit stays in heldWait rather than
+		// dispatching a premature recovery round.
+		be, box, pr := footprintEnv(t)
+		be.ci("8888888bbbb", CheckSuccess)
+		be.step()
+		fid := be.auditID()
+		be.endAudit(box, "done", [2]string{"medium", "Extra protected workflow edit"})
+
+		be.step()
+		jobs := be.jobs()
+		if len(jobs) != 2 {
+			t.Fatalf("expected round 2 for footprint finding, got %d jobs", len(jobs))
+		}
+		findingID := itoa64(fid) + ".1"
+		if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+			be.clockNow().Add(time.Second).UnixMilli(), fid); err != nil {
+			t.Fatal(err)
+		}
+		// Finish round 2 with nothing pushed and a held protected-file undo.
+		raw, _ := json.Marshal(map[string]any{
+			"pushed":     false,
+			"held_patch": "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n",
+			"held_files": []string{".github/workflows/ci.yml"},
+			"held_all":   true,
+			"answer":     "Undid protected file edit; waiting for approval.",
+		})
+		if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error { return t.finishRunnerJob(be.ctx, jobs[1], "done", nil, raw, "") }); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+		req, _, err := be.s.CreateRequest(be.ctx, be.admin, RequestInput{
+			Project: be.p.Key, Kind: RequestQuestion, Title: "Approve held protected file undo",
+			Body:      "Push the protected-file undo?",
+			Questions: []Question{{Question: "Push this change to the pull request?", Choices: []Choice{{Label: heldPush}, {Label: heldLeave}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		b.Rounds[len(b.Rounds)-1].Held = &HeldEdit{
+			All:     true,
+			State:   heldAsked,
+			Files:   []string{".github/workflows/ci.yml"},
+			Patch:   "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n",
+			Request: req.ID,
+		}
+		rawRounds, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawRounds)}); err != nil {
+			t.Fatal(err)
+		}
+
+		cur := be.pr(7)
+		if work := be.s.auditRoundWork(be.ctx, be.babysit(), pr.ID); len(work) != 0 {
+			t.Fatalf("auditRoundWork offered %v while held change is active (heldAsked)", work)
+		}
+		pkt, err := be.s.packetOf(be.ctx, SystemActor(), cur, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(pkt.Findings, func(f TodoFinding) bool { return f.ID == findingID }) {
+			t.Fatalf("packetOf included %s while held change is active (heldAsked)", findingID)
+		}
+		be.step()
+		if jobs = be.jobs(); len(jobs) != 2 {
+			t.Fatalf("dispatched premature recovery round while held change is active: got %d jobs", len(jobs))
+		}
+
+		// Once the held change is applied (heldApplied) but before pr.HeadSHA
+		// advances past r.SHA (push-webhook race), recovery must still wait.
+		b = be.babysit()
+		b.Rounds[len(b.Rounds)-1].Held.State = heldApplied
+		rawRounds, _ = json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawRounds)}); err != nil {
+			t.Fatal(err)
+		}
+		if work := be.s.auditRoundWork(be.ctx, be.babysit(), pr.ID); len(work) != 0 {
+			t.Fatalf("auditRoundWork offered %v while heldApplied head hasn't moved yet", work)
+		}
+
+		// If the held change is declined (heldDeclined), the finding is still
+		// held unverified with no push coming, so a recovery round is allowed.
+		b = be.babysit()
+		b.Rounds[len(b.Rounds)-1].Held.State = heldDeclined
+		rawRounds, _ = json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawRounds)}); err != nil {
+			t.Fatal(err)
+		}
+		if work := be.s.auditRoundWork(be.ctx, be.babysit(), pr.ID); !slices.Equal(work, []string{findingID}) {
+			t.Fatalf("auditRoundWork after heldDeclined = %v, want [%s]", work, findingID)
+		}
+	})
 }
 
 // fileSizedDiff seeds a per-file sized unified diff for sha in the test forge
@@ -1827,6 +1960,21 @@ func TestFootprintUnverifiedRetryableBranches(t *testing.T) {
 	}
 	if !footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", PushSHA: "9999999cccc", At: t0, Pushed: true, Findings: []string{"99.1"}}}, "9999999cccc", base) {
 		t.Error("round that pushed a clean base merge (head advanced, UnverifiedFix still true) must be retryable")
+	}
+	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: t0, Findings: []string{"99.1"}, Held: &HeldEdit{State: heldAsked}}}, "8888888bbbb", base) {
+		t.Error("round with an active held change (heldAsked) must wait instead of firing recovery")
+	}
+	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: t0, Findings: []string{"99.1"}, Held: &HeldEdit{State: heldJudging}}}, "8888888bbbb", base) {
+		t.Error("round with an active held change (heldJudging) must wait instead of firing recovery")
+	}
+	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: t0, Findings: []string{"99.1"}, Held: &HeldEdit{State: heldApplied}}}, "8888888bbbb", base) {
+		t.Error("round with heldApplied must wait while pr.HeadSHA is still at r.SHA")
+	}
+	if !footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: t0, Findings: []string{"99.1"}, Held: &HeldEdit{State: heldApplied}}}, "9999999cccc", base) {
+		t.Error("round with heldApplied whose new head still carries the same diff must be retryable")
+	}
+	if !footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: t0, Findings: []string{"99.1"}, Held: &HeldEdit{State: heldDeclined}}}, "8888888bbbb", base) {
+		t.Error("round with heldDeclined must allow recovery round")
 	}
 	if footprintUnverifiedRetryable([]BabysitRound{{N: 1, SHA: "8888888bbbb", At: markedAt.Add(time.Second), Findings: []string{"99.1"}}}, "8888888bbbb", base) {
 		t.Error("round started after the finding was marked must not trigger recovery retry")

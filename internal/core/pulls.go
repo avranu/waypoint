@@ -77,6 +77,7 @@ type PullRequest struct {
 	files          []string
 	fileLines      map[string]int
 	fileHashes     map[string]string
+	fileChanges    map[string]string
 	diffLines      int
 	filesKnown     bool
 	tooLarge       bool
