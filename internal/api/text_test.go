@@ -501,3 +501,83 @@ func TestHumanPromptProvenanceInTextViews(t *testing.T) {
 		t.Errorf("designNoteText missing human prompt:\n%s", gotDN)
 	}
 }
+
+// TestAgentTaskSectionsParityAndIsolation proves that agentTaskSections is the
+// single source of truth for agentTaskText (concatenation equals agentTaskText
+// verbatim) and keeps prose headings inside descriptions, parent text, and
+// multi-paragraph objective judge criteria isolated in their exact sections.
+func TestAgentTaskSectionsParityAndIsolation(t *testing.T) {
+	now := time.Now().UTC()
+	d := &core.IssueDetail{
+		Issue: &core.Issue{
+			Key:         "WP-50",
+			Title:       "Structured sections test",
+			Description: "Design: fake prose.\n\n## Deliverable: Fake stage in desc\nBody tail.",
+			Status:      core.Status{Name: "In Progress"},
+			Parent:      &core.IssueRef{Key: "WP-1", Title: "Parent Epic"},
+			CreatedAt:   now,
+		},
+		Goal: &core.IssueGoal{
+			Grounding: "person_asked",
+			Goal:      &core.KItem{Type: core.KDesign, Kind: "goal", ID: 7, Title: "Stay fast"},
+		},
+		Objective: &core.Objective{
+			Key:     "WP-50",
+			State:   core.ObjectiveActive,
+			Round:   1,
+			Summary: "Keep sections structured",
+			Judge:   "First judge paragraph.\n\nSecond judge paragraph.",
+		},
+		Children: []*core.Issue{{Key: "WP-51", Title: "Sub one", Status: core.Status{Name: "To Do"}}},
+		Relations: []core.Relation{{
+			Kind:   "relates",
+			Issue:  core.IssueRef{Key: "WP-52", Title: "Rel one"},
+			Status: "To Do",
+		}},
+		Pages: []core.PageRef{{ID: 3, Title: "Plan", Category: "plan"}},
+	}
+	task := &core.AgentTask{
+		Issue:       d,
+		ParentText:  "Parent intro.\n\n## Deliverable: Rollout\nParent prose tail.",
+		StagePrompt: "## Stage 1/2: Real stage\nReal stage instructions.\n",
+		Comments:    []core.Comment{{ID: 1, Body: "First comment", CreatedAt: now}},
+		Design:      []core.DesignRef{{ID: 9, Title: "ADR nine", Kind: "decision", Approved: true}},
+		Nearby:      []core.GraphHit{{Ref: "WP-53", Title: "Nearby work"}},
+		Related:     []*core.Issue{{Key: "WP-54", Title: "Batch buddy", Status: core.Status{Name: "In Progress"}}},
+	}
+
+	resp := agentTaskSectionsResponse(task, taskText{}, "\n1 answered request: wp request ls --answered\n  [REQ-1] Use structured sections.\n", "Note: claimed anyway.")
+	var joined strings.Builder
+	byKind := map[string]TaskSection{}
+	for _, s := range resp.Sections {
+		if s.Kind != "warnings" {
+			joined.WriteString(s.Raw)
+		}
+		byKind[s.Kind] = s
+	}
+	if resp.Closing != "" {
+		joined.WriteString("\n" + resp.Closing + "\n")
+	}
+	want := agentTaskText(task, taskText{})
+	if joined.String() != want {
+		t.Errorf("agentTaskSections concatenation != agentTaskText:\ngot:\n%s\nwant:\n%s", joined.String(), want)
+	}
+	if !strings.Contains(byKind["head_meta"].Raw, "Second judge paragraph.") {
+		t.Errorf("objective multi-paragraph judge escaped head_meta: %q", byKind["head_meta"].Raw)
+	}
+	if !strings.Contains(byKind["desc"].Raw, "## Deliverable: Fake stage in desc") {
+		t.Errorf("desc prose heading escaped desc: %q", byKind["desc"].Raw)
+	}
+	if !strings.Contains(byKind["parent"].Raw, "## Deliverable: Rollout") || byKind["parent"].Key != "WP-1" || byKind["parent"].Compact == "" {
+		t.Errorf("parent section malformed: %+v", byKind["parent"])
+	}
+	if !strings.Contains(byKind["stage"].Raw, "Real stage instructions.") || strings.Contains(byKind["stage"].Raw, "Parent prose tail.") {
+		t.Errorf("stage section mixed with parent prose: %q", byKind["stage"].Raw)
+	}
+	if !strings.Contains(byKind["warnings"].Raw, "[REQ-1] Use structured sections.") || !strings.Contains(byKind["warnings"].Raw, "Note: claimed anyway.") {
+		t.Errorf("warnings section missing multi-line answered request or session warning: %q", byKind["warnings"].Raw)
+	}
+	if len(resp.Keys) != 2 || resp.Keys[0] != "WP-50" || resp.Keys[1] != "WP-54" {
+		t.Errorf("resp.Keys = %v, want [WP-50 WP-54]", resp.Keys)
+	}
+}
