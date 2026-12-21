@@ -41,3 +41,4 @@ CREATE INDEX idx_pr_overlaps_low ON pr_overlaps(low_pr_id);
 CREATE INDEX idx_pr_overlaps_high ON pr_overlaps(high_pr_id);
 CREATE INDEX idx_pr_overlaps_status ON pr_overlaps(status, next_retry_at);
 CREATE INDEX idx_pr_overlaps_job ON pr_overlaps(runner_job_id) WHERE runner_job_id IS NOT NULL;
+CREATE INDEX idx_pr_overlaps_request ON pr_overlaps(request_id) WHERE request_id IS NOT NULL;

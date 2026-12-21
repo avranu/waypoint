@@ -1116,6 +1116,26 @@ func TestPROverlapStackNoLoopAndRelationRetrigger(t *testing.T) {
 	if got := len(overlapReconcileJobs(t, be)); got != 2 {
 		t.Fatalf("INFINITE LOOP REGRESSION: push webhook for reconciled SHA re-triggered job (%d -> %d)", 2, got)
 	}
+	// c10947: Verify the persisted row actually recorded "81stacked" (not just
+	// skipped because #81 is stacked): even if the pair were still unstacked on
+	// "main", the recorded pushed SHA prevents re-triggering on the same commit.
+	var storedLow, storedHigh string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT low_head_sha, high_head_sha FROM pr_overlaps LIMIT 1`).Scan(&storedLow, &storedHigh); err != nil {
+		t.Fatal(err)
+	}
+	if storedHigh != "81stacked" && storedLow != "81stacked" {
+		t.Fatalf("c10947: pushed SHA 81stacked was not persisted on pr_overlaps (low=%q high=%q)", storedLow, storedHigh)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'main' WHERE id = ?`, be.pr(81).ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.DetectPROverlaps(be.ctx, be.pr(81).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if got := len(overlapReconcileJobs(t, be)); got != 2 {
+		t.Fatalf("c10947: unstacked detection with persisted pushed SHA re-triggered job (%d -> %d)", 2, got)
+	}
 
 	// Subtest: adding an explicit follows relation via AddRelation re-triggers a
 	// previously keep_separate (StatusResolved) pair on unchanged heads!
@@ -2519,6 +2539,50 @@ func TestPROverlapKeepSeparateMergeAfterCycleAndError(t *testing.T) {
 		}
 		if status == PROverlapStatusResolved {
 			t.Fatalf("c10897 VIOLATION: finalized as resolved despite pr_merge_after insert failure (note=%q)", note)
+		}
+	})
+
+	// c10953: Verify keep_separate inserts pr_merge_after in the exact direction
+	// (pr_id = child, after_id = parent), never swapped.
+	t.Run("records_merge_after_direction_child_after_parent", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/madir.go b/internal/madir.go\n--- a/internal/madir.go\n+++ b/internal/madir.go\n@@ -1,2 +1,3 @@\n+func madir() {}\n"
+		setOverlapDiff(be, "214aaa", diff)
+		setOverlapDiff(be, "215bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 214, Title: "PR 214", HeadRef: "feat-214", HeadSHA: "214aaa"},
+			{Number: 215, Title: "PR 215", HeadRef: "feat-215", HeadSHA: "215bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		jobs := overlapReconcileJobs(t, be)
+		if len(jobs) != 1 {
+			t.Fatalf("expected 1 job, got %d", len(jobs))
+		}
+		// Parent = #214, Child = #215 => #215 must wait after #214 (pr_id=#215, after_id=#214).
+		be.endRound(jobs[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionKeepSeparate, ParentPRNumber: 214, ChildPRNumber: 215,
+				GoalAlignment: "independent", ArchitecturePlan: "none", Summary: "order #215 after #214",
+			},
+			"pushed": false,
+		})
+		var forward, reverse int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`,
+			be.pr(215).ID, be.pr(214).ID).Scan(&forward); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`,
+			be.pr(214).ID, be.pr(215).ID).Scan(&reverse); err != nil {
+			t.Fatal(err)
+		}
+		if forward != 1 || reverse != 0 {
+			t.Fatalf("c10953: pr_merge_after forward (#215 after #214)=%d reverse (#214 after #215)=%d, want 1 and 0", forward, reverse)
 		}
 	})
 }

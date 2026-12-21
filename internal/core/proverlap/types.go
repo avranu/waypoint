@@ -23,9 +23,10 @@ const (
 
 // Stages of the reconciliation pipeline.
 const (
-	StageAssess   = "assess"
-	StageApply    = "apply"
-	StageRetarget = "retarget"
+	StageAssess       = "assess"
+	StageApply        = "apply"
+	StageRetarget     = "retarget"
+	StageHeldRetarget = "retarget_held"
 )
 
 // Overlap severity levels.

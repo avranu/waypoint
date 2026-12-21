@@ -919,3 +919,190 @@ func TestValidateDecisionRejectsRemovedRebaseAction(t *testing.T) {
 		t.Fatal("expected removed 'rebase' action to be rejected by ValidateDecision")
 	}
 }
+
+// c10948: Lockfiles must not bypass IsLockfile via DetectHunkConflicts.
+func TestDetectOverlapIgnoresLockfileHunkConflicts(t *testing.T) {
+	lockDiffA := `diff --git a/go.sum b/go.sum
+--- a/go.sum
++++ b/go.sum
+@@ -10,2 +10,3 @@
++example.com/a v1.0.0 h1:aaa=
+`
+	lockDiffB := `diff --git a/go.sum b/go.sum
+--- a/go.sum
++++ b/go.sum
+@@ -10,2 +10,3 @@
++example.com/b v1.0.0 h1:bbb=
+`
+	a := PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "dep-a", Files: []string{"go.sum"}}
+	b := PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "dep-b", Files: []string{"go.sum"}}
+	if sig := DetectOverlap(a, b, nil, lockDiffA, lockDiffB); sig != nil {
+		t.Fatalf("c10948: lockfile-only hunk overlap must not trigger reconciliation, got %+v", sig)
+	}
+
+	// Sharing go.sum (conflicting lines) plus a non-conflicting source file must
+	// not classify go.sum as a conflict file or escalate to hunk_conflict.
+	srcDiffA := `diff --git a/pkg/a.go b/pkg/a.go
+--- a/pkg/a.go
++++ b/pkg/a.go
+@@ -5,1 +5,2 @@
++var a = 1
+`
+	srcDiffB := `diff --git a/pkg/a.go b/pkg/a.go
+--- a/pkg/a.go
++++ b/pkg/a.go
+@@ -50,1 +50,2 @@
++var b = 2
+`
+	a.Files = []string{"go.sum", "pkg/a.go"}
+	b.Files = []string{"go.sum", "pkg/a.go"}
+	sig := DetectOverlap(a, b, nil, lockDiffA+srcDiffA, lockDiffB+srcDiffB)
+	if sig == nil {
+		t.Fatal("expected file_overlap on pkg/a.go")
+	}
+	if len(sig.ConflictFiles) != 0 || slices.Contains(sig.Reasons, ReasonHunkConflict) {
+		t.Fatalf("c10948: go.sum must not appear in ConflictFiles/Reasons, got conflicts=%v reasons=%v", sig.ConflictFiles, sig.Reasons)
+	}
+}
+
+// c10949: Across different base blobs, shared non-removed bordering context
+// lines (such as `defer rows.Close()` or `t.Parallel()`) in unrelated functions
+// must not trigger false hunk conflicts.
+func TestDetectHunkConflictsCrossBlobIgnoresRepeatedContext(t *testing.T) {
+	diffA := `diff --git a/pkg/repo.go b/pkg/repo.go
+index aaa1111..bbb2222 100644
+--- a/pkg/repo.go
++++ b/pkg/repo.go
+@@ -18,4 +18,5 @@ func listUsers() {
+ 	rows, err := db.Query("SELECT id FROM users")
+ 	defer rows.Close()
++	logUsersQuery()
+ 	return scanUsers(rows)
+`
+	diffB := `diff --git a/pkg/repo.go b/pkg/repo.go
+index ddd4444..eee5555 100644
+--- a/pkg/repo.go
++++ b/pkg/repo.go
+@@ -118,4 +118,5 @@ func listProjects() {
+ 	rows, err := db.Query("SELECT id FROM projects")
+ 	defer rows.Close()
++	logProjectsQuery()
+ 	return scanProjects(rows)
+`
+	if hc := DetectHunkConflicts(diffA, diffB); len(hc) != 0 {
+		t.Fatalf("c10949: shared non-removed context `defer rows.Close()` in unrelated functions must not conflict, got %+v", hc)
+	}
+
+	// One side removing a single repeated line in one function while the other
+	// adds next to the same line in a different function also must not conflict.
+	diffBRemoveSingle := `diff --git a/pkg/repo.go b/pkg/repo.go
+index ddd4444..fff6666 100644
+--- a/pkg/repo.go
++++ b/pkg/repo.go
+@@ -118,4 +118,4 @@ func listProjects() {
+ 	rows, err := db.Query("SELECT id FROM projects")
+-	defer rows.Close()
++	defer func() { _ = rows.Close() }()
+ 	return scanProjects(rows)
+`
+	if hc := DetectHunkConflicts(diffA, diffBRemoveSingle); len(hc) != 0 {
+		t.Fatalf("c10949: single repeated boilerplate line removed in unrelated function must not conflict, got %+v", hc)
+	}
+
+	// One side removing a line in the SAME function (sharing both the removed
+	// line and surrounding distinctive context) DOES still conflict.
+	diffASameFuncRemove := `diff --git a/pkg/repo.go b/pkg/repo.go
+index ddd4444..9998888 100644
+--- a/pkg/repo.go
++++ b/pkg/repo.go
+@@ -60,4 +60,4 @@ func listUsers() {
+ 	rows, err := db.Query("SELECT id FROM users")
+-	defer rows.Close()
++	defer func() { _ = rows.Close() }()
+ 	return scanUsers(rows)
+`
+	if hc := DetectHunkConflicts(diffA, diffASameFuncRemove); len(hc) != 1 || !hc[0].Overlap {
+		t.Fatalf("expected shifted conflict in same function with shared distinctive context, got %+v", hc)
+	}
+}
+
+// c10950, c10954, c10951:
+//   - Stage-2 prompt tells the agent how to cleanly escalate on failure.
+//   - Large issue lists on PR A do not crowd out PR B's linked tasks.
+//   - External forge FormatPRComment omits LLM-generated prose derived from
+//     private Waypoint context while FormatEscalationBody keeps it internally.
+func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
+	bigText := strings.Repeat("requirement detail ", 800)
+	var issuesA, issuesB []IssueContext
+	for i := range 5 {
+		issuesA = append(issuesA, IssueContext{
+			ID: int64(i + 1), Key: fmt.Sprintf("WP-%d", 100+i), Title: fmt.Sprintf("PR A Task %d", i),
+			Description: bigText, Intent: bigText, HumanPrompt: bigText,
+		})
+		issuesB = append(issuesB, IssueContext{
+			ID: int64(i + 10), Key: fmt.Sprintf("WP-%d", 200+i), Title: fmt.Sprintf("PR B Task %d", i),
+			Description: bigText, Intent: bigText, HumanPrompt: bigText,
+		})
+	}
+	ctx := ReconcileContext{
+		Repo: "me/app", BaseRef: "main",
+		PRA:              PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-10", Description: bigText},
+		PRB:              PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-11", Description: bigText},
+		IssuesA:          issuesA,
+		IssuesB:          issuesB,
+		Signal:           OverlapSignal{Severity: SeverityHigh, Reasons: []string{ReasonFileOverlap}},
+		CheckedOutPR:     11,
+		CheckedOutBranch: "feat-11",
+		OtherPR:          10,
+		OtherBranch:      "feat-10",
+		DiffA:            "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+newA\n",
+		DiffB:            "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+newB\n",
+		PriorDecision:    &ReconcileDecision{Action: ActionStack, ParentPRNumber: 10, ChildPRNumber: 11, ArchitecturePlan: "stack cleanly"},
+	}
+
+	// c10954: PR B's linked tasks must all survive even when PR A has 5 huge issues.
+	p1 := RenderReconcilePrompt(ctx, ModeAssessAndApply, nil)
+	if len(p1) > maxReconcilePromptChars {
+		t.Fatalf("Stage-1 prompt = %d bytes, exceeds cap %d", len(p1), maxReconcilePromptChars)
+	}
+	for _, want := range []string{"WP-100", "WP-104", "WP-200", "WP-204"} {
+		if !strings.Contains(p1, want) {
+			t.Errorf("c10954: Stage-1 prompt dropped linked task %q", want)
+		}
+	}
+
+	// c10950: Stage-2 prompt must document clean escalate path on failure.
+	p2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
+	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(p2, "leave the working tree clean") {
+		t.Errorf("c10950: Stage-2 prompt missing escalate failure guidance:\n%s", p2[:min(len(p2), 2000)])
+	}
+	for _, want := range []string{"WP-100", "WP-200", "WP-204"} {
+		if !strings.Contains(p2, want) {
+			t.Errorf("c10954: Stage-2 prompt dropped linked task %q", want)
+		}
+	}
+
+	// c10951: External forge comment must NOT copy private LLM prose; internal
+	// escalation body keeps it for authorized Waypoint users.
+	dec := &ReconcileDecision{
+		Action:           ActionStack,
+		ParentPRNumber:   10,
+		ChildPRNumber:    11,
+		Summary:          "PRIVATE_SUMMARY_SECRET",
+		GoalAlignment:    "PRIVATE_GOAL_ALIGNMENT_SECRET",
+		ArchitecturePlan: "PRIVATE_ARCH_PLAN_SECRET",
+		NeedsHumanReason: "PRIVATE_HUMAN_REASON_SECRET",
+	}
+	forgeComment := FormatPRComment(dec, ctx.PRA, ctx.PRB, StatusNeedsPerson, "PRIVATE_HUMAN_REASON_SECRET")
+	for _, secret := range []string{"PRIVATE_SUMMARY_SECRET", "PRIVATE_GOAL_ALIGNMENT_SECRET", "PRIVATE_ARCH_PLAN_SECRET", "PRIVATE_HUMAN_REASON_SECRET"} {
+		if strings.Contains(forgeComment, secret) {
+			t.Errorf("c10951: external forge PR comment leaked private LLM text %q:\n%s", secret, forgeComment)
+		}
+	}
+	internalBody := FormatEscalationBody(dec, ctx.PRA, ctx.PRB, "awaiting human architectural decision")
+	for _, want := range []string{"PRIVATE_SUMMARY_SECRET", "PRIVATE_GOAL_ALIGNMENT_SECRET", "PRIVATE_ARCH_PLAN_SECRET", "PRIVATE_HUMAN_REASON_SECRET"} {
+		if !strings.Contains(internalBody, want) {
+			t.Errorf("internal escalation body missing %q:\n%s", want, internalBody)
+		}
+	}
+}

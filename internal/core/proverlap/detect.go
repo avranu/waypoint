@@ -79,9 +79,12 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 
 	var hunkConflicts []HunkConflict
 	var conflictFiles []string
-	if len(shared) > 0 && diffA != "" && diffB != "" {
-		hunkConflicts = DetectHunkConflicts(diffA, diffB)
-		for _, hc := range hunkConflicts {
+	if nonLockShared > 0 && diffA != "" && diffB != "" {
+		for _, hc := range DetectHunkConflicts(diffA, diffB) {
+			if IsLockfile(hc.Path) {
+				continue
+			}
+			hunkConflicts = append(hunkConflicts, hc)
 			if !slices.Contains(conflictFiles, hc.Path) {
 				conflictFiles = append(conflictFiles, hc.Path)
 			}
@@ -424,15 +427,30 @@ func distinctiveAnchor(line string) string {
 }
 
 func hunkAnchorsConflict(a, b parsedHunk) (overlap, matched bool) {
+	sharedTotal := 0
+	removedSideMatch := false
 	for line, aRemoved := range a.anchors {
-		if bRemoved, ok := b.anchors[line]; ok {
-			if aRemoved || bRemoved {
-				return true, true
-			}
-			matched = true
+		bRemoved, ok := b.anchors[line]
+		if !ok {
+			continue
+		}
+		sharedTotal++
+		if aRemoved && bRemoved {
+			return true, true
+		}
+		if aRemoved || bRemoved {
+			removedSideMatch = true
 		}
 	}
-	return false, matched
+	// Ignore context-only matches where neither side removed the line, so
+	// repeated lines like `defer rows.Close()` or `t.Parallel()` in unrelated
+	// functions never trigger false conflicts. When only one side removed a line
+	// that borders the other hunk, require at least two shared distinctive lines
+	// to confirm both hunks sit in the same code block.
+	if removedSideMatch && sharedTotal >= 2 {
+		return true, true
+	}
+	return false, false
 }
 
 type parsedHunk struct {

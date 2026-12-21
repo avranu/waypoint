@@ -104,7 +104,8 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		}
 		p.WriteString("3. Run targeted tests covering all modified packages to verify both features work cleanly together.\n")
 		p.WriteString("4. Commit your reconciled changes cleanly (Waypoint pushes your commits on exit).\n")
-		fmt.Fprintf(&p, "5. Return the structured JSON decision matching the approved `%s` plan above (with the same PR numbers), setting `implemented_on_branch` to PR #%d's checked-out branch name and `conflicts_resolved` = true.\n\n", ctx.PriorDecision.Action, ctx.CheckedOutPR)
+		fmt.Fprintf(&p, "5. Return the structured JSON decision matching the approved `%s` plan above (with the same PR numbers), setting `implemented_on_branch` to PR #%d's checked-out branch name and `conflicts_resolved` = true.\n", ctx.PriorDecision.Action, ctx.CheckedOutPR)
+		p.WriteString("6. If conflicts cannot be resolved cleanly, the two PRs contradict each other, or tests fail and cannot be fixed cleanly, do NOT commit broken or partial changes: leave the working tree clean and return `action`: `\"escalate\"` with `needs_human_reason` explaining what blocked integration (`implemented_on_branch`: `\"\"`, `conflicts_resolved`: false).\n\n")
 	} else {
 		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d (both currently targeting the same base branch unstacked; repository and branches in Target Branches below).\n",
 			ctx.PRA.Number, ctx.PRB.Number)
@@ -222,26 +223,17 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("\n")
 	}
 
-	// Section 3: Full context for PR A and PR B (including task prompts, human prompts, files, and Stage-1 diffs)
+	// Section 3: Full context for PR A and PR B (including task prompts, human
+	// prompts, files, and Stage-1 diffs). Budget each PR symmetrically so large
+	// task descriptions on PR A can never crowd out PR B's requirements or diff.
 	includeDiff := mode != ModeExecutePlan
-	diffBudget := maxPRDiffChars
-	if includeDiff {
-		// Ensure both PR diffs fit safely within maxReconcilePromptChars even
-		// when many issues, goals, and decisions are attached.
-		const reservePerPR = 4096
-		availForDiffs := maxReconcilePromptChars - p.Len() - 2*reservePerPR
-		if availForDiffs < 2*diffBudget {
-			diffBudget = max(availForDiffs/2, 2048)
-		}
-	}
-	writePRSection(&p, "PR A", ctx.PRA, ctx.IssuesA, ctx.DiffA, ctx.DiffB, includeDiff, diffBudget, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
-	if includeDiff {
-		availForB := maxReconcilePromptChars - p.Len() - 4096
-		if availForB < diffBudget {
-			diffBudget = max(availForB, 1024)
-		}
-	}
-	writePRSection(&p, "PR B", ctx.PRB, ctx.IssuesB, ctx.DiffB, ctx.DiffA, includeDiff, diffBudget, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	remaining := max(maxReconcilePromptChars-p.Len(), 4096)
+	halfBudget := remaining / 2
+	secA := buildPRSection("PR A", ctx.PRA, ctx.IssuesA, ctx.DiffA, ctx.DiffB, includeDiff, halfBudget, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	p.WriteString(secA)
+	budgetB := max(maxReconcilePromptChars-p.Len(), 2048)
+	secB := buildPRSection("PR B", ctx.PRB, ctx.IssuesB, ctx.DiffB, ctx.DiffA, includeDiff, budgetB, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	p.WriteString(secB)
 
 	return capPrompt(p.String(), maxReconcilePromptChars)
 }
@@ -267,25 +259,26 @@ func conflictPaths(sig OverlapSignal) []string {
 	return out
 }
 
-// writePRSection writes one pull request's context. otherDiff is the other pull
-// request's diff: when this one's is too long to show whole, it says which
-// hunks to keep.
-func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, diff, otherDiff string, includeDiff bool, diffBudget int, conflictFiles, sharedFiles []string, untrustedFn func(string) string) {
-	fmt.Fprintf(p, "## %s: #%d (state: %s", heading, pr.Number, pr.State)
+// buildPRSection renders one pull request's metadata, linked tasks, and
+// optional Stage-1 diff within sectionBudget bytes so neither PR can starve the
+// other's requirements or diff.
+func buildPRSection(heading string, pr PRSummary, issues []IssueContext, diff, otherDiff string, includeDiff bool, sectionBudget int, conflictFiles, sharedFiles []string, untrustedFn func(string) string) string {
+	var head strings.Builder
+	fmt.Fprintf(&head, "## %s: #%d (state: %s", heading, pr.Number, pr.State)
 	if isHex(pr.HeadSHA) {
-		fmt.Fprintf(p, ", head: %s", pr.HeadSHA[:min(len(pr.HeadSHA), 12)])
+		fmt.Fprintf(&head, ", head: %s", pr.HeadSHA[:min(len(pr.HeadSHA), 12)])
 	}
 	if pr.CIState != "" {
-		fmt.Fprintf(p, ", ci: %s", pr.CIState)
+		fmt.Fprintf(&head, ", ci: %s", pr.CIState)
 	}
 	if pr.GateState != "" {
-		fmt.Fprintf(p, ", review: %s", pr.GateState)
+		fmt.Fprintf(&head, ", review: %s", pr.GateState)
 	}
-	p.WriteString(")\n")
-	writeFenced(p, fmt.Sprintf("PR #%d Branches", pr.Number), fmt.Sprintf("head: %s\nbase: %s", cleanInline(pr.HeadRef), cleanInline(pr.BaseRef)), untrustedFn)
-	writeFenced(p, fmt.Sprintf("PR #%d Title", pr.Number), pr.Title, untrustedFn)
+	head.WriteString(")\n")
+	writeFenced(&head, fmt.Sprintf("PR #%d Branches", pr.Number), fmt.Sprintf("head: %s\nbase: %s", cleanInline(pr.HeadRef), cleanInline(pr.BaseRef)), untrustedFn)
+	writeFenced(&head, fmt.Sprintf("PR #%d Title", pr.Number), pr.Title, untrustedFn)
 	if strings.TrimSpace(pr.Description) != "" {
-		writeFenced(p, fmt.Sprintf("PR #%d Description", pr.Number), capText(strings.TrimSpace(pr.Description), maxPRBodyChars), untrustedFn)
+		writeFenced(&head, fmt.Sprintf("PR #%d Description", pr.Number), capText(strings.TrimSpace(pr.Description), maxPRBodyChars), untrustedFn)
 	}
 	if len(pr.Files) > 0 {
 		var fb strings.Builder
@@ -301,19 +294,16 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 		if len(pr.Files) > len(shown) {
 			fmt.Fprintf(&fb, "… (%d more modified files)\n", len(pr.Files)-len(shown))
 		}
-		writeFenced(p, fmt.Sprintf("PR #%d Modified Files", pr.Number), strings.TrimRight(fb.String(), "\n"), untrustedFn)
+		writeFenced(&head, fmt.Sprintf("PR #%d Modified Files", pr.Number), strings.TrimRight(fb.String(), "\n"), untrustedFn)
 	}
-	if includeDiff {
-		if prioritized := prioritizeDiff(diff, otherDiff, conflictFiles, sharedFiles, diffBudget); prioritized != "" {
-			writeFenced(p, fmt.Sprintf("PR #%d Diff", pr.Number), prioritized, untrustedFn)
-		} else {
-			fmt.Fprintf(p, "\nPR #%d Diff: (unavailable from forge)\n", pr.Number)
-		}
-	}
-	if len(issues) > 0 {
+
+	// Render linked tasks with per-issue caps scaled down only when the PR's
+	// metadata + issues would crowd out its own diff or exceed sectionBudget.
+	renderIssues := func(descCap, intentCap, hpCap int) string {
+		var ib strings.Builder
 		for _, iss := range issues {
 			if iss.Outside {
-				fmt.Fprintf(p, "\nLinked Task %s: %s\n", iss.Key, outsideRedacted)
+				fmt.Fprintf(&ib, "\nLinked Task %s: %s\n", iss.Key, outsideRedacted)
 				continue
 			}
 			meta := iss.Key
@@ -327,20 +317,46 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 			}
 			if desc := strings.TrimSpace(iss.Description); desc != "" {
 				body.WriteString("\n\nTask description / prompt:\n")
-				body.WriteString(capText(desc, maxIssueDescChars))
+				body.WriteString(capText(desc, descCap))
 			}
 			if intent := strings.TrimSpace(iss.Intent); intent != "" {
 				body.WriteString("\n\nRecorded intent:\n")
-				body.WriteString(capText(intent, 2000))
+				body.WriteString(capText(intent, intentCap))
 			}
 			if hp := strings.TrimSpace(iss.HumanPrompt); hp != "" {
 				body.WriteString("\n\nOriginal human prompt:\n")
-				body.WriteString(capText(hp, maxHumanPromptCap))
+				body.WriteString(capText(hp, hpCap))
 			}
-			writeFenced(p, "Linked Task "+meta, body.String(), untrustedFn)
+			writeFenced(&ib, "Linked Task "+meta, body.String(), untrustedFn)
+		}
+		return ib.String()
+	}
+
+	issuesText := renderIssues(maxIssueDescChars, 2000, maxHumanPromptCap)
+	minDiffReserve := 0
+	if includeDiff && strings.TrimSpace(diff) != "" {
+		minDiffReserve = min(maxPRDiffChars/2, sectionBudget/3)
+	}
+	nonDiffLimit := max(sectionBudget-minDiffReserve-256, 2048)
+	if head.Len()+len(issuesText) > nonDiffLimit && len(issues) > 0 {
+		availForIssues := max(nonDiffLimit-head.Len(), 1024)
+		perIssue := max(availForIssues/len(issues), 300)
+		issuesText = renderIssues(max(perIssue/2, 200), max(perIssue/5, 100), max(perIssue/4, 150))
+	}
+
+	var out strings.Builder
+	out.WriteString(head.String())
+	if includeDiff {
+		diffBudget := min(maxPRDiffChars, max(sectionBudget-head.Len()-len(issuesText)-128, 1024))
+		if prioritized := prioritizeDiff(diff, otherDiff, conflictFiles, sharedFiles, diffBudget); prioritized != "" {
+			writeFenced(&out, fmt.Sprintf("PR #%d Diff", pr.Number), prioritized, untrustedFn)
+		} else {
+			fmt.Fprintf(&out, "\nPR #%d Diff: (unavailable from forge)\n", pr.Number)
 		}
 	}
-	p.WriteString("\n")
+	out.WriteString(issuesText)
+	out.WriteString("\n")
+	return out.String()
 }
 
 // writeTargetBranches writes the repository and branch names, all of them the
@@ -451,32 +467,75 @@ func ValidateDecision(d *ReconcileDecision, prA, prB PRSummary) error {
 	return nil
 }
 
-// FormatPRComment renders a concise Markdown summary comment for forge PRs.
-func FormatPRComment(d *ReconcileDecision, prA, prB PRSummary, outcomeNote string) string {
+// FormatPRComment renders a deterministic Markdown summary comment for external
+// forge PRs. It intentionally omits all LLM-generated free text (summary, goal
+// alignment, architecture plan, human-decision reason) because the model read
+// Waypoint-private context (project goals, ADRs, linked task descriptions, and
+// human prompts) that must never be published verbatim to an external forge.
+func FormatPRComment(d *ReconcileDecision, prA, prB PRSummary, status, outcomeNote string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "### Proactive PR Overlap Reconciliation (#%d ↔ #%d)\n\n", prA.Number, prB.Number)
-	fmt.Fprintf(&b, "**Decision:** `%s`\n", d.Action)
-	switch d.Action {
-	case ActionStack:
-		fmt.Fprintf(&b, "**Stack order:** `#%d` (base) ← `#%d` (stacked)\n", d.ParentPRNumber, d.ChildPRNumber)
-	case ActionConsolidate:
-		fmt.Fprintf(&b, "**Consolidation:** keep `#%d`, supersede `#%d`\n", d.KeepPRNumber, d.ClosePRNumber)
+	if d != nil && d.Action != "" {
+		fmt.Fprintf(&b, "**Decision:** `%s`\n", d.Action)
+		switch d.Action {
+		case ActionStack:
+			if d.ParentPRNumber > 0 && d.ChildPRNumber > 0 {
+				fmt.Fprintf(&b, "**Stack order:** `#%d` (base) ← `#%d` (stacked)\n", d.ParentPRNumber, d.ChildPRNumber)
+			}
+		case ActionConsolidate:
+			if d.KeepPRNumber > 0 && d.ClosePRNumber > 0 {
+				fmt.Fprintf(&b, "**Consolidation:** keep `#%d`, supersede `#%d`\n", d.KeepPRNumber, d.ClosePRNumber)
+			}
+		}
+	}
+	switch status {
+	case StatusNeedsPerson:
+		b.WriteString("**Action taken:** Held for a person's decision in Waypoint (see the open Waypoint request for full rationale).\n")
+	default:
+		if outcomeNote != "" {
+			fmt.Fprintf(&b, "**Action taken:** %s\n", outcomeNote)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// FormatEscalationBody renders the full architectural rationale for an internal
+// Waypoint escalation Request (visible only to authorized project members inside
+// Waypoint, never posted to an external forge).
+func FormatEscalationBody(d *ReconcileDecision, prA, prB PRSummary, outcomeNote string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### Proactive PR Overlap Reconciliation (#%d ↔ #%d)\n\n", prA.Number, prB.Number)
+	if d != nil && d.Action != "" {
+		fmt.Fprintf(&b, "**Decision:** `%s`\n", d.Action)
+		switch d.Action {
+		case ActionStack:
+			if d.ParentPRNumber > 0 && d.ChildPRNumber > 0 {
+				fmt.Fprintf(&b, "**Stack order:** `#%d` (base) ← `#%d` (stacked)\n", d.ParentPRNumber, d.ChildPRNumber)
+			}
+		case ActionConsolidate:
+			if d.KeepPRNumber > 0 && d.ClosePRNumber > 0 {
+				fmt.Fprintf(&b, "**Consolidation:** keep `#%d`, supersede `#%d`\n", d.KeepPRNumber, d.ClosePRNumber)
+			}
+		}
 	}
 	if outcomeNote != "" {
-		fmt.Fprintf(&b, "**Action taken:** %s\n", outcomeNote)
+		fmt.Fprintf(&b, "**Status:** %s\n", outcomeNote)
 	}
-	if d.Summary != "" {
-		fmt.Fprintf(&b, "\n**Summary:** %s\n", d.Summary)
+	if d != nil {
+		if d.Summary != "" {
+			fmt.Fprintf(&b, "\n**Summary:** %s\n", d.Summary)
+		}
+		if d.GoalAlignment != "" {
+			fmt.Fprintf(&b, "\n**Goal alignment:** %s\n", d.GoalAlignment)
+		}
+		if d.ArchitecturePlan != "" {
+			fmt.Fprintf(&b, "\n**Combined architecture:** %s\n", d.ArchitecturePlan)
+		}
+		if d.NeedsHumanReason != "" {
+			fmt.Fprintf(&b, "\n**Human decision needed:** %s\n", d.NeedsHumanReason)
+		}
 	}
-	if d.GoalAlignment != "" {
-		fmt.Fprintf(&b, "\n**Goal alignment:** %s\n", d.GoalAlignment)
-	}
-	if d.ArchitecturePlan != "" {
-		fmt.Fprintf(&b, "\n**Combined architecture:** %s\n", d.ArchitecturePlan)
-	}
-	if d.NeedsHumanReason != "" {
-		fmt.Fprintf(&b, "\n**Human decision needed:** %s\n", d.NeedsHumanReason)
-	}
+	b.WriteString("\nAnswering or dismissing this request in Waypoint clears the overlap merge hold.")
 	return strings.TrimSpace(b.String())
 }
 
