@@ -775,3 +775,147 @@ func TestPromptNamesConflictFilesWithoutHunkRanges(t *testing.T) {
 		t.Errorf("want shared.go by its ranges and other.go named without:\n%s", got)
 	}
 }
+
+// 5438.2: prioritizeDiff, focusSection, and capHunk must never exceed maxChars
+// even on 120 conflicting files with full git headers and hot lines deep in each
+// hunk, and RenderReconcilePrompt must stay well below AgentJob.Prompt's 200 KB cap.
+func TestPrioritizeDiffAndPromptRespectHardByteCaps(t *testing.T) {
+	var diffA, diffB strings.Builder
+	var conflictFiles []string
+	for i := range 120 {
+		p := fmt.Sprintf("internal/core/subsystem/module_%03d.go", i)
+		conflictFiles = append(conflictFiles, p)
+		hdr := fmt.Sprintf("diff --git a/%s b/%s\nindex 1111111..2222222 100644\n--- a/%s\n+++ b/%s\n", p, p, p, p)
+		diffA.WriteString(hdr)
+		diffA.WriteString("@@ -10,12 +10,12 @@ func handleModule() {\n")
+		for k := range 8 {
+			fmt.Fprintf(&diffA, " \tctxLine%d := keepContextValue(%d)\n", k, k)
+		}
+		fmt.Fprintf(&diffA, "-\torigVal := computeA(%d)\n+\tnewVal := computeAUpdated(%d)\n", i, i)
+		diffA.WriteString(" \treturn newVal\n")
+
+		diffB.WriteString(hdr)
+		diffB.WriteString("@@ -18,2 +18,2 @@ func handleModule() {\n")
+		fmt.Fprintf(&diffB, "-\torigVal := computeA(%d)\n+\tnewVal := computeBUpdated(%d)\n", i, i)
+	}
+	got := prioritizeDiff(diffA.String(), diffB.String(), conflictFiles, conflictFiles, maxPRDiffChars)
+	if len(got) > maxPRDiffChars {
+		t.Fatalf("5438.2 regression: prioritizeDiff returned %d bytes, want <= %d", len(got), maxPRDiffChars)
+	}
+	if !strings.Contains(got, "module_000.go") {
+		t.Fatalf("expected prioritized diff to include first conflicting file:\n%s", got)
+	}
+
+	// Worst-case prompt with max issues, goals, decisions, PR bodies, and diffs
+	// must remain strictly below checkRunnerInput's 200 KB limit.
+	bigText := strings.Repeat("word ", 4000)
+	var issuesA, issuesB []IssueContext
+	for i := range 5 {
+		issuesA = append(issuesA, IssueContext{
+			ID: int64(i + 1), Key: fmt.Sprintf("WP-%d", i+1), Title: "Task A",
+			Description: bigText, Intent: bigText, HumanPrompt: bigText,
+		})
+		issuesB = append(issuesB, IssueContext{
+			ID: int64(i + 10), Key: fmt.Sprintf("WP-%d", i+10), Title: "Task B",
+			Description: bigText, Intent: bigText, HumanPrompt: bigText,
+		})
+	}
+	var goals []GoalContext
+	for i := range 8 {
+		goals = append(goals, GoalContext{ID: int64(i + 1), Code: fmt.Sprintf("G%d", i+1), Title: "Goal", Body: bigText})
+	}
+	var decisions []DecisionContext
+	for i := range 6 {
+		decisions = append(decisions, DecisionContext{ID: int64(i + 1), Code: fmt.Sprintf("ADR%d", i+1), Title: "Decision", Body: bigText})
+	}
+	prompt := RenderReconcilePrompt(ReconcileContext{
+		Repo: "me/app", BaseRef: "main",
+		PRA:              PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-10", Description: bigText, Files: conflictFiles},
+		PRB:              PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-11", Description: bigText, Files: conflictFiles},
+		IssuesA:          issuesA,
+		IssuesB:          issuesB,
+		Goals:            goals,
+		Decisions:        decisions,
+		Signal:           OverlapSignal{Severity: SeverityHigh, Reasons: []string{ReasonHunkConflict}, SharedFiles: conflictFiles, ConflictFiles: conflictFiles},
+		CheckedOutPR:     10,
+		CheckedOutBranch: "feat-10",
+		OtherPR:          11,
+		OtherBranch:      "feat-11",
+		DiffA:            diffA.String(),
+		DiffB:            diffB.String(),
+	}, ModeAssessAndApply, nil)
+	if len(prompt) > 200<<10 {
+		t.Fatalf("RenderReconcilePrompt returned %d bytes, exceeds 200 KB runner limit", len(prompt))
+	}
+}
+
+// c10900: DetectHunkConflicts checks git "index <old>..<new>" base blob hashes.
+// When both PRs forked from different versions of a shared file, unrelated code
+// at coincident shifted line numbers must NOT trigger a false hunk conflict,
+// while edits to the same shifted code ARE still caught via distinctive lines.
+func TestDetectHunkConflictsHandlesShiftedMergeBases(t *testing.T) {
+	// Different base blobs (aaa1111 vs ddd4444) editing unrelated functions that
+	// happen to sit at L20 in their respective merge bases -> NO false conflict.
+	diffAUnrelated := `diff --git a/pkg/service.go b/pkg/service.go
+index aaa1111..bbb2222 100644
+--- a/pkg/service.go
++++ b/pkg/service.go
+@@ -19,3 +19,3 @@ func alphaHandler() {
+ 	alphaSetup(ctx, req)
+-	alphaCompute(oldArgA)
++	alphaCompute(newArgA)
+ 	alphaFinish(ctx)
+`
+	diffBUnrelated := `diff --git a/pkg/service.go b/pkg/service.go
+index ddd4444..eee5555 100644
+--- a/pkg/service.go
++++ b/pkg/service.go
+@@ -19,3 +19,3 @@ func betaHandler() {
+ 	betaSetup(ctx, req)
+-	betaCompute(oldArgB)
++	betaCompute(newArgB)
+ 	betaFinish(ctx)
+`
+	if hc := DetectHunkConflicts(diffAUnrelated, diffBUnrelated); len(hc) != 0 {
+		t.Fatalf("c10900: unrelated edits on different base blobs should not report hunk conflict, got %+v", hc)
+	}
+
+	// Different base blobs editing the SAME function shifted by 45 lines ->
+	// MUST still detect the conflict via shared modified source line.
+	diffBShiftedSame := `diff --git a/pkg/service.go b/pkg/service.go
+index ddd4444..fff6666 100644
+--- a/pkg/service.go
++++ b/pkg/service.go
+@@ -64,3 +64,3 @@ func alphaHandler() {
+ 	alphaSetup(ctx, req)
+-	alphaCompute(oldArgA)
++	alphaCompute(otherArgA)
+ 	alphaFinish(ctx)
+`
+	if hc := DetectHunkConflicts(diffAUnrelated, diffBShiftedSame); len(hc) != 1 || !hc[0].Overlap {
+		t.Fatalf("c10900: shifted edit to the same code across different base blobs should conflict, got %+v", hc)
+	}
+
+	// Same base blob (matching prefix) -> direct line-number comparison works.
+	diffBSameBlob := `diff --git a/pkg/service.go b/pkg/service.go
+index aaa111199..ccc333399 100644
+--- a/pkg/service.go
++++ b/pkg/service.go
+@@ -20,1 +20,1 @@ func alphaHandler() {
+-	x = 1
++	x = 2
+`
+	if hc := DetectHunkConflicts(diffAUnrelated, diffBSameBlob); len(hc) != 1 || !hc[0].Overlap {
+		t.Fatalf("same base blob should compare line spans directly, got %+v", hc)
+	}
+}
+
+// c10902: ActionRebase was removed because merging a sibling PR's branch
+// without retargeting the base leaks unreviewed commits onto the shared base.
+func TestValidateDecisionRejectsRemovedRebaseAction(t *testing.T) {
+	prA := PRSummary{ID: 1, Number: 10}
+	prB := PRSummary{ID: 2, Number: 11}
+	if err := ValidateDecision(&ReconcileDecision{Action: "rebase", ParentPRNumber: 10, ChildPRNumber: 11}, prA, prB); err == nil {
+		t.Fatal("expected removed 'rebase' action to be rejected by ValidateDecision")
+	}
+}

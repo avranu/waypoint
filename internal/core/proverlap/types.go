@@ -47,7 +47,6 @@ const (
 // Architectural reconciliation actions decided by the reconciliation agent.
 const (
 	ActionStack        = "stack"
-	ActionRebase       = "rebase"
 	ActionConsolidate  = "consolidate"
 	ActionKeepSeparate = "keep_separate"
 	ActionEscalate     = "escalate"

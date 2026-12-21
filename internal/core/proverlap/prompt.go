@@ -10,14 +10,16 @@ import (
 )
 
 const (
-	maxIssueDescChars = 8000
-	maxHumanPromptCap = 4000
-	maxPRBodyChars    = 6000
-	maxPRDiffChars    = 24000
-	maxPRFilesListed  = 100
-	maxGoalBodyChars  = 4000
-	maxDecisionChars  = 3000
-	outsideRedacted   = "(text omitted: written from outside, not yet approved by a person)"
+	maxIssueDescChars       = 8000
+	maxHumanPromptCap       = 4000
+	maxPRBodyChars          = 6000
+	maxPRDiffChars          = 24000
+	maxPRFilesListed        = 100
+	maxGoalBodyChars        = 4000
+	maxDecisionChars        = 3000
+	maxReconcilePromptChars = 185 << 10 // safely under checkRunnerInput's 200 KB AgentJob.Prompt cap
+	outsideRedacted         = "(text omitted: written from outside, not yet approved by a person)"
+	truncatedSuffix         = "\n… (truncated)"
 )
 
 // DecisionSchemaMap returns the OpenAI-strict JSON schema for the
@@ -43,7 +45,7 @@ func DecisionSchemaMap() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type": "string",
-				"enum": []string{ActionStack, ActionRebase, ActionConsolidate, ActionKeepSeparate, ActionEscalate},
+				"enum": []string{ActionStack, ActionConsolidate, ActionKeepSeparate, ActionEscalate},
 			},
 			"parent_pr_number":      map[string]any{"type": "integer"},
 			"child_pr_number":       map[string]any{"type": "integer"},
@@ -94,10 +96,15 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		writeFenced(&p, "Combined architecture plan", ctx.PriorDecision.ArchitecturePlan, untrustedFn)
 		p.WriteString("\nInstructions:\n")
 		fmt.Fprintf(&p, "1. Fetch and inspect PR #%d's remote branch alongside your checked-out branch for PR #%d (using the branch names in Target Branches above).\n", ctx.OtherPR, ctx.CheckedOutPR)
-		fmt.Fprintf(&p, "2. Integrate PR #%d's remote branch into your checked-out branch (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), resolving all merge conflicts according to the combined architecture plan and both tasks' requirements.\n", ctx.OtherPR)
+		switch ctx.PriorDecision.Action {
+		case ActionConsolidate:
+			fmt.Fprintf(&p, "2. Integrate PR #%d's changes into your checked-out branch for PR #%d (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), combining both tasks cleanly per the architecture plan so PR #%d can be superseded.\n", ctx.OtherPR, ctx.CheckedOutPR, ctx.OtherPR)
+		default:
+			fmt.Fprintf(&p, "2. Merge parent PR #%d's remote branch into your stacked child PR #%d's checked-out branch (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), resolving all merge conflicts according to the combined architecture plan and both tasks' requirements.\n", ctx.OtherPR, ctx.CheckedOutPR)
+		}
 		p.WriteString("3. Run targeted tests covering all modified packages to verify both features work cleanly together.\n")
 		p.WriteString("4. Commit your reconciled changes cleanly (Waypoint pushes your commits on exit).\n")
-		fmt.Fprintf(&p, "5. Return the structured JSON decision confirming `implemented_on_branch` set to PR #%d's checked-out branch name and `conflicts_resolved` = true.\n\n", ctx.CheckedOutPR)
+		fmt.Fprintf(&p, "5. Return the structured JSON decision matching the approved `%s` plan above (with the same PR numbers), setting `implemented_on_branch` to PR #%d's checked-out branch name and `conflicts_resolved` = true.\n\n", ctx.PriorDecision.Action, ctx.CheckedOutPR)
 	} else {
 		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d (both currently targeting the same base branch unstacked; repository and branches in Target Branches below).\n",
 			ctx.PRA.Number, ctx.PRB.Number)
@@ -113,7 +120,6 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("3. Choose the single best action:\n")
 		p.WriteString("   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number`. Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests.\n")
 		p.WriteString("   - `consolidate`: When both PRs heavily duplicate or tightly entangle the same architectural change such that combining them into one PR is much cleaner and better aligned with project goals. Set `keep_pr_number` and `close_pr_number`. Waypoint will run Stage 2 on `keep_pr_number` to combine both tasks cleanly and will only close/supersede `close_pr_number` after `keep_pr_number` pushes cleanly.\n")
-		p.WriteString("   - `rebase`: When only a clean branch sync/reconciliation is needed without changing base branches (set `parent_pr_number`/`child_pr_number` if merge order matters; Stage 2 will run on the target branch).\n")
 		p.WriteString("   - `keep_separate`: When the shared files are genuinely independent and neither stacking nor consolidation is warranted (optionally set `parent_pr_number`/`child_pr_number` if merge ordering avoids churn).\n")
 		p.WriteString("   - `escalate`: Only when the two PRs fundamentally contradict each other or project goals and a human must decide (`needs_human_reason` required).\n")
 		p.WriteString("4. Always return the structured JSON decision matching the required schema (use 0 for unused PR number fields and \"\" for unused string fields, with `implemented_on_branch: \"\"` and `conflicts_resolved: false` in read-only assessment).\n\n")
@@ -218,10 +224,26 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 
 	// Section 3: Full context for PR A and PR B (including task prompts, human prompts, files, and Stage-1 diffs)
 	includeDiff := mode != ModeExecutePlan
-	writePRSection(&p, "PR A", ctx.PRA, ctx.IssuesA, ctx.DiffA, ctx.DiffB, includeDiff, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
-	writePRSection(&p, "PR B", ctx.PRB, ctx.IssuesB, ctx.DiffB, ctx.DiffA, includeDiff, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	diffBudget := maxPRDiffChars
+	if includeDiff {
+		// Ensure both PR diffs fit safely within maxReconcilePromptChars even
+		// when many issues, goals, and decisions are attached.
+		const reservePerPR = 4096
+		availForDiffs := maxReconcilePromptChars - p.Len() - 2*reservePerPR
+		if availForDiffs < 2*diffBudget {
+			diffBudget = max(availForDiffs/2, 2048)
+		}
+	}
+	writePRSection(&p, "PR A", ctx.PRA, ctx.IssuesA, ctx.DiffA, ctx.DiffB, includeDiff, diffBudget, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	if includeDiff {
+		availForB := maxReconcilePromptChars - p.Len() - 4096
+		if availForB < diffBudget {
+			diffBudget = max(availForB, 1024)
+		}
+	}
+	writePRSection(&p, "PR B", ctx.PRB, ctx.IssuesB, ctx.DiffB, ctx.DiffA, includeDiff, diffBudget, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
 
-	return p.String()
+	return capPrompt(p.String(), maxReconcilePromptChars)
 }
 
 // conflictPaths is every file the signal names as conflicting: those recorded
@@ -248,7 +270,7 @@ func conflictPaths(sig OverlapSignal) []string {
 // writePRSection writes one pull request's context. otherDiff is the other pull
 // request's diff: when this one's is too long to show whole, it says which
 // hunks to keep.
-func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, diff, otherDiff string, includeDiff bool, conflictFiles, sharedFiles []string, untrustedFn func(string) string) {
+func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, diff, otherDiff string, includeDiff bool, diffBudget int, conflictFiles, sharedFiles []string, untrustedFn func(string) string) {
 	fmt.Fprintf(p, "## %s: #%d (state: %s", heading, pr.Number, pr.State)
 	if isHex(pr.HeadSHA) {
 		fmt.Fprintf(p, ", head: %s", pr.HeadSHA[:min(len(pr.HeadSHA), 12)])
@@ -282,7 +304,7 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 		writeFenced(p, fmt.Sprintf("PR #%d Modified Files", pr.Number), strings.TrimRight(fb.String(), "\n"), untrustedFn)
 	}
 	if includeDiff {
-		if prioritized := prioritizeDiff(diff, otherDiff, conflictFiles, sharedFiles, maxPRDiffChars); prioritized != "" {
+		if prioritized := prioritizeDiff(diff, otherDiff, conflictFiles, sharedFiles, diffBudget); prioritized != "" {
 			writeFenced(p, fmt.Sprintf("PR #%d Diff", pr.Number), prioritized, untrustedFn)
 		} else {
 			fmt.Fprintf(p, "\nPR #%d Diff: (unavailable from forge)\n", pr.Number)
@@ -413,12 +435,6 @@ func ValidateDecision(d *ReconcileDecision, prA, prB PRSummary) error {
 			return fmt.Errorf("consolidate decision must name distinct keep and close PRs from {#%d, #%d}; got keep=%d close=%d",
 				prA.Number, prB.Number, d.KeepPRNumber, d.ClosePRNumber)
 		}
-	case ActionRebase:
-		if d.ParentPRNumber != 0 || d.ChildPRNumber != 0 {
-			if !validPair(d.ParentPRNumber) || !validPair(d.ChildPRNumber) || d.ParentPRNumber == d.ChildPRNumber {
-				return fmt.Errorf("rebase decision with ordering must name distinct parent and child from {#%d, #%d}", prA.Number, prB.Number)
-			}
-		}
 	case ActionKeepSeparate:
 		if d.ParentPRNumber != 0 || d.ChildPRNumber != 0 {
 			if !validPair(d.ParentPRNumber) || !validPair(d.ChildPRNumber) || d.ParentPRNumber == d.ChildPRNumber {
@@ -497,15 +513,38 @@ func cleanInline(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// capText trims s so that the returned string (including the truncation suffix)
+// is at most maxChars bytes on a valid UTF-8 rune boundary.
 func capText(s string, maxChars int) string {
 	if maxChars <= 0 || len(s) <= maxChars {
 		return s
 	}
-	cut := maxChars
+	if maxChars <= len(truncatedSuffix) {
+		cut := maxChars
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+	cut := maxChars - len(truncatedSuffix)
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "\n… (truncated)"
+	return s[:cut] + truncatedSuffix
+}
+
+// capPrompt guarantees the rendered prompt stays strictly within maxChars bytes
+// while closing any unclosed <untrusted> fence if truncation falls inside one.
+func capPrompt(s string, maxChars int) string {
+	if maxChars <= 0 || len(s) <= maxChars {
+		return s
+	}
+	const closeFence = "\n</untrusted>"
+	trimmed := capText(s, maxChars-len(closeFence))
+	if strings.Count(trimmed, "<untrusted>") > strings.Count(trimmed, "</untrusted>") {
+		return trimmed + closeFence
+	}
+	return trimmed
 }
 
 type diffSection struct {
@@ -515,21 +554,17 @@ type diffSection struct {
 
 // minDiffPiece is the least room worth giving one file or hunk of a diff that
 // is being cut to fit: under it, the piece is left out and counted instead.
-const minDiffPiece = 200
+const (
+	minDiffPiece     = 200
+	maxOmittedFooter = 76 // "\n… (99999 more file diff(s) omitted — see Modified Files list above)"
+	maxHunkOmitNote  = 40 // "\n… (9999 hunk(s) of this file omitted)"
+)
 
 // prioritizeDiff orders a unified diff so conflicting files come first, other
-// shared files come second, and remaining files follow, capping total size at
-// about maxChars so Stage-1 read-only assessments always see the conflicting
-// hunks even on large PRs. Stage 1 has no git and only the checked-out pull
-// request's tree, so what is cut from the other one's diff here it cannot get
-// back.
-//
-// A diff that fits is only reordered. One that doesn't is cut by where the
-// conflicts are, which otherDiff (the other pull request's diff) tells: the
-// conflicting files share the room between them, so a large one can't crowd
-// out the next, and within a file the hunks that conflict are kept ahead of
-// those that don't (focusSection). What room is left goes to the other files
-// in order.
+// shared files come second, and remaining files follow, strictly capping total
+// length at maxChars bytes (when maxChars > 0) so Stage-1 read-only assessments
+// always see the conflicting hunks even on large PRs without overflowing the
+// runner prompt limit.
 func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string, maxChars int) string {
 	diff = strings.TrimSpace(diff)
 	if diff == "" {
@@ -562,6 +597,9 @@ func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string,
 	var b strings.Builder
 	omitted := 0
 	write := func(text string) {
+		if text == "" {
+			return
+		}
 		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
@@ -574,10 +612,15 @@ func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string,
 	for _, sec := range rest {
 		total += len(sec.text)
 	}
+	bodyBudget := maxChars
+	if maxChars > 0 && total > maxChars && maxChars > maxOmittedFooter {
+		bodyBudget = maxChars - maxOmittedFooter
+	}
 	if maxChars > 0 && total > maxChars && len(tier0) > 0 {
-		// More conflicting files than there is room to say anything of: the
-		// first ones are shown and the others counted.
-		if most := max(maxChars/minDiffPiece, 1); len(tier0) > most {
+		// More conflicting files than there is room to show meaningfully: keep
+		// as many as fit at least minDiffPiece each (within bodyBudget) and
+		// count the rest.
+		if most := max(bodyBudget/minDiffPiece, 1); len(tier0) > most {
 			omitted += len(tier0) - most
 			tier0 = tier0[:most]
 		}
@@ -586,8 +629,17 @@ func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string,
 		for i, sec := range tier0 {
 			lens[i] = len(sec.text) + 1
 		}
-		for i, room := range fairShares(lens, maxChars) {
-			write(focusSection(tier0[i], other[tier0[i].path], room-1))
+		for i, room := range fairShares(lens, bodyBudget) {
+			sep := 0
+			if b.Len() > 0 {
+				sep = 1
+			}
+			avail := min(room, bodyBudget-b.Len()) - sep
+			if avail <= 0 {
+				omitted += len(tier0) - i
+				break
+			}
+			write(focusSection(tier0[i], other[tier0[i].path], avail))
 		}
 	} else {
 		for _, sec := range tier0 {
@@ -599,10 +651,10 @@ func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string,
 		if b.Len() > 0 {
 			sep = 1
 		}
-		if maxChars > 0 && b.Len()+sep+len(sec.text) > maxChars {
-			rem := maxChars - b.Len() - sep
-			if rem >= 256 || b.Len() == 0 {
-				write(capText(sec.text, max(rem, 256)))
+		if maxChars > 0 && b.Len()+sep+len(sec.text) > bodyBudget {
+			rem := bodyBudget - b.Len() - sep
+			if rem >= minDiffPiece || (b.Len() == 0 && rem > 0) {
+				write(capText(sec.text, rem))
 				omitted += len(rest) - i - 1
 			} else {
 				omitted += len(rest) - i
@@ -614,7 +666,11 @@ func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string,
 	if omitted > 0 {
 		fmt.Fprintf(&b, "\n… (%d more file diff(s) omitted — see Modified Files list above)", omitted)
 	}
-	return b.String()
+	out := b.String()
+	if maxChars > 0 && len(out) > maxChars {
+		return capText(out, maxChars)
+	}
+	return out
 }
 
 // fairShares divides room between pieces of the given lengths: a piece that
@@ -711,11 +767,15 @@ func (h *diffHunk) markConflicting(other []lineSpan) {
 	}
 }
 
-// capHunk cuts a hunk to room. A conflicting hunk too long for it keeps its
-// "@@" line and is shown from a few lines before its first conflicting line,
-// rather than from its top.
+// capHunk cuts a hunk to at most room bytes. A conflicting hunk too long for
+// room keeps its "@@" line and is shown from a few lines before its first
+// conflicting line, rather than from its top, whenever room accommodates the
+// header, omission notice, and hunk content.
 func capHunk(h diffHunk, room int) string {
 	const lead = 3 // lines kept ahead of the first conflicting one
+	if room <= 0 {
+		return ""
+	}
 	if len(h.text) <= room {
 		return h.text
 	}
@@ -728,16 +788,24 @@ func capHunk(h diffHunk, room int) string {
 		return capText(h.text, room)
 	}
 	const skipped = "… (earlier lines of this hunk omitted)"
-	return head + "\n" + skipped + "\n" + capText(h.text[from:], max(room-len(head)-len(skipped)-2, minDiffPiece))
+	prefix := head + "\n" + skipped + "\n"
+	avail := room - len(prefix)
+	if avail < 40 {
+		return capText(h.text, room)
+	}
+	return prefix + capText(h.text[from:], avail)
 }
 
-// focusSection cuts one conflicting file's diff to about room characters. The
-// hunks that conflict with the other pull request's changes (otherSpans) share
-// the room first; hunks that don't are added back, in order, while they fit.
-// Hunks left out are counted where they were. When no hunk can be told to
-// conflict (the other diff didn't come, or the file's conflict was recorded
-// against older commits), the file is cut from its top.
+// focusSection cuts one conflicting file's diff to strictly at most room bytes.
+// The hunks that conflict with the other pull request's changes (otherSpans)
+// share the remaining budget after reserving space for the file header and
+// omitted-hunk notices; non-conflicting hunks are added back in order while
+// they fit. When room cannot fit the header plus hot hunks, or no hunk can be
+// matched as conflicting, the file is cut cleanly from its top to room bytes.
 func focusSection(sec diffSection, otherSpans []lineSpan, room int) string {
+	if room <= 0 {
+		return ""
+	}
 	if len(sec.text) <= room {
 		return sec.text
 	}
@@ -750,11 +818,30 @@ func focusSection(sec diffSection, otherSpans []lineSpan, room int) string {
 		}
 	}
 	if len(hot) == 0 {
-		return capText(sec.text, max(room, minDiffPiece))
+		return capText(sec.text, room)
 	}
-	room -= len(header) + 1
-	if most := max(room/minDiffPiece, 1); len(hot) > most {
+	rem := room - len(header)
+	if rem < 64 {
+		return capText(sec.text, room)
+	}
+	if most := max(rem/(minDiffPiece+maxHunkOmitNote), 1); len(hot) > most {
 		hot = hot[:most]
+	}
+	// Count the worst-case number of omitted-hunk gap notices around hot hunks.
+	gapCount := 0
+	prev := -1
+	for _, idx := range hot {
+		if idx > prev+1 {
+			gapCount++
+		}
+		prev = idx
+	}
+	if prev < len(hunks)-1 {
+		gapCount++
+	}
+	hunkRoom := rem - gapCount*maxHunkOmitNote
+	if hunkRoom < 48 {
+		return capText(sec.text, room)
 	}
 	lens := make([]int, len(hot))
 	for n, i := range hot {
@@ -762,15 +849,21 @@ func focusSection(sec diffSection, otherSpans []lineSpan, room int) string {
 	}
 	shown := make([]string, len(hunks))
 	keep := make([]bool, len(hunks))
-	for n, share := range fairShares(lens, room) {
+	for n, share := range fairShares(lens, hunkRoom) {
 		i := hot[n]
-		shown[i], keep[i] = capHunk(hunks[i], max(share-1, minDiffPiece)), true
-		room -= len(shown[i]) + 1
+		avail := min(share, hunkRoom) - 1
+		if avail <= 0 {
+			continue
+		}
+		shown[i], keep[i] = capHunk(hunks[i], avail), true
+		hunkRoom -= len(shown[i]) + 1
 	}
 	for i, h := range hunks {
-		if !keep[i] && len(h.text)+1 <= room {
+		// Adding a non-hot hunk inside a gap can split one gap into two, so
+		// reserve one extra gap notice to stay strictly within room.
+		if !keep[i] && len(h.text)+1+maxHunkOmitNote <= hunkRoom {
 			shown[i], keep[i] = h.text, true
-			room -= len(h.text) + 1
+			hunkRoom -= len(h.text) + 1 + maxHunkOmitNote
 		}
 	}
 	var b strings.Builder
@@ -792,6 +885,9 @@ func focusSection(sec diffSection, otherSpans []lineSpan, room int) string {
 		b.WriteString(shown[i])
 	}
 	flush()
+	if b.Len() > room {
+		return capText(b.String(), room)
+	}
 	return b.String()
 }
 
