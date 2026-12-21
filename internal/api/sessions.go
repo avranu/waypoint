@@ -22,6 +22,8 @@ func (s *Server) sessionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sessions/pulse", a(s.sessionPulse))
 	mux.HandleFunc("POST /api/v1/sessions/heartbeat", a(s.sessionHeartbeat))
 	mux.HandleFunc("GET /api/v1/sessions/current", a(s.currentAgentSession))
+	mux.HandleFunc("GET /api/v1/sessions/state", a(s.getSessionState))
+	mux.HandleFunc("POST /api/v1/sessions/state", a(s.saveSessionState))
 	mux.HandleFunc("POST /api/v1/sessions/outstanding", a(s.sessionOutstanding))
 	mux.HandleFunc("POST /api/v1/sessions/outstanding/told", a(s.sessionOutstandingTold))
 	mux.HandleFunc("POST /api/v1/sessions/bundle", a(s.sessionBundle))
@@ -54,6 +56,52 @@ func (s *Server) getAgentSession(w http.ResponseWriter, r *http.Request) (any, e
 func (s *Server) currentAgentSession(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := r.URL.Query()
 	return s.svc.CurrentAgentSession(r.Context(), actorFrom(r), v.Get("cli_id"), v.Get("machine"))
+}
+
+// getSessionState returns a deterministic, zero-LLM handoff snapshot for a
+// task or the calling session without mutating server state (WP-2522).
+func (s *Server) getSessionState(w http.ResponseWriter, r *http.Request) (any, error) {
+	v := r.URL.Query()
+	var co *core.HandoffCheckout
+	hasStatus := v.Has("file_count") || v.Has("unpushed") || v.Has("file")
+	if v.Get("repo") != "" || v.Get("branch") != "" || v.Get("worktree") != "" || v.Get("head") != "" || v.Get("tree") != "" || hasStatus {
+		co = &core.HandoffCheckout{
+			Repo:      v.Get("repo"),
+			Branch:    v.Get("branch"),
+			Worktree:  v.Get("worktree"),
+			HeadSHA:   v.Get("head"),
+			TreeHash:  v.Get("tree"),
+			Files:     v["file"],
+			FileCount: queryInt(r, "file_count", 0),
+			Unpushed:  queryInt(r, "unpushed", 0),
+			HasStatus: hasStatus,
+		}
+	}
+	st, err := s.svc.GetSessionHandoff(r.Context(), actorFrom(r), v.Get("key"), co, queryInt(r, "max_chars", 0))
+	if err != nil {
+		return nil, err
+	}
+	if wantsText(r) {
+		return textResponse(st.CompactText + "\n"), nil
+	}
+	return st, nil
+}
+
+// saveSessionState captures and persists an on-demand deterministic handoff
+// snapshot for a task or the calling session (WP-2522).
+func (s *Server) saveSessionState(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in core.SessionHandoffInput
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	st, err := s.svc.SaveSessionHandoff(r.Context(), actorFrom(r), in)
+	if err != nil {
+		return nil, err
+	}
+	if wantsText(r) {
+		return textResponse(st.CompactText + "\n"), nil
+	}
+	return st, nil
 }
 
 // sessionOutstanding is the work the calling session can do while it waits on
