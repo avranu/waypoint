@@ -266,24 +266,33 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 //   - Yield samples: finished audits whose findings are all triaged. Audits
 //     with still-untriaged ('open') findings are left out until triaged so
 //     pending triage does not depress yield (Audit #5295.6).
-//   - Routing history: every audit routed to a trusted Cursor variant,
+//   - Routing history: every audit that went to a trusted Cursor variant,
 //     whatever became of it (queued, running, failed, finished, triaged or
 //     not). adaptiveCursorProbeDue paces exploration on this, so a probe is
 //     one audit in adaptiveCursorExploreEvery however long its answer or its
 //     triage takes; the yield samples alone stand still meanwhile and cannot
 //     pace anything.
 //
-// Periodic exploration probes under-sampled variants so challengers accumulate
-// real data and aged-out defaults get re-sampled without snapping back blindly
-// (Audit #5295.2). Leaving the default requires beating its yield by
-// adaptiveCursorSwitchMargin (Audit #5295.21). Never cascades high -> medium.
-func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, now time.Time) AgentModel {
+// It returns two choices, which the caller keeps apart (Audit #5381.2):
+//   - model: the variant audits run on by measured yield. Leaving the default
+//     requires beating its yield by adaptiveCursorSwitchMargin (Audit
+//     #5295.21); a default that aged out does not snap back blindly (Audit
+//     #5295.2). It does not depend on what was routed lately, so it is the
+//     same for an audit and for its fallback slots.
+//   - probe: an under-sampled variant due an exploration probe, so challengers
+//     accumulate real data and aged-out defaults get re-sampled (Audit
+//     #5295.2); the zero AgentModel when none is due. A probe is for an audit
+//     that runs Cursor first: placed in a slot the audit may never reach it
+//     explores nothing (routeAuditChain).
+//
+// Never cascades high -> medium.
+func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, now time.Time) (model, probe AgentModel) {
 	if len(cursorAuditChain) == 0 {
-		return AgentModel{}
+		return AgentModel{}, AgentModel{}
 	}
 	def := cursorAuditChain[0]
 	if len(trustedCursorAuditModels) <= 1 {
-		return def
+		return def, AgentModel{}
 	}
 	if now.IsZero() {
 		now = s.now()
@@ -300,7 +309,7 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 	}
 	modelsJSON, err := json.Marshal(trustedNames)
 	if err != nil {
-		return def
+		return def, AgentModel{}
 	}
 
 	const query = `SELECT a.id, lower(a.model), a.tokens,
@@ -323,7 +332,7 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 		} else {
 			s.log.DebugContext(ctx, "audit routing: adaptive cursor metrics fallback to default", "owner", ownerID, "err", err)
 		}
-		return def
+		return def, AgentModel{}
 	}
 	defer rows.Close()
 
@@ -365,26 +374,26 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 	// Periodic exploration: probe the least-sampled under-sampled variant so
 	// challengers and aged-out defaults accumulate real samples (Audit
 	// #5295.2), at most one audit in adaptiveCursorExploreEvery. Whether a
-	// probe is due is read from what audits were routed, not from the yield
+	// probe is due is read from what audits ran on, not from the yield
 	// samples: those do not move while a probe is running or its findings
 	// await triage, so pacing on them sent every audit to the probe until
 	// triage landed (Audit #5371.1).
-	var probe *stat
-	underSampled := make(map[string]bool, len(trustedCursorAuditModels))
+	var least *stat
+	var underSampled []string
 	for _, cand := range trustedCursorAuditModels {
 		key := strings.ToLower(auditModelName(cand))
 		st := stats[key]
 		if st == nil || st.audits >= adaptiveCursorMinSamples {
 			continue
 		}
-		underSampled[key] = true
-		if probe == nil || st.audits < probe.audits {
-			probe = st
+		underSampled = append(underSampled, key)
+		if least == nil || st.audits < least.audits {
+			least = st
 		}
 	}
-	if probe != nil && s.adaptiveCursorProbeDue(ctx, ownerID, sinceMS, nowMS, string(modelsJSON), underSampled) {
-		s.log.DebugContext(ctx, "audit routing: probing under-sampled cursor variant", "owner", ownerID, "model", auditModelName(probe.model), "samples", probe.audits)
-		return probe.model
+	if least != nil && s.adaptiveCursorProbeDue(ctx, ownerID, sinceMS, nowMS, string(modelsJSON), underSampled) {
+		s.log.DebugContext(ctx, "audit routing: under-sampled cursor variant due a probe", "owner", ownerID, "model", auditModelName(least.model), "samples", least.audits)
+		probe = least.model
 	}
 
 	defKey := strings.ToLower(auditModelName(def))
@@ -414,10 +423,10 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 			}
 			if best != def {
 				s.log.DebugContext(ctx, "audit routing: keeping active adaptive cursor variant with aged-out default", "owner", ownerID, "model", auditModelName(best), "yield", bestYield)
-				return best
+				return best, probe
 			}
 		}
-		return def
+		return def, probe
 	}
 	defYield := float64(defStat.effective) / defStat.weightedTokens
 	minChallengerYield := defYield * (1 + adaptiveCursorSwitchMargin)
@@ -441,42 +450,70 @@ func (s *Service) selectAdaptiveCursorModel(ctx context.Context, ownerID int64, 
 	if best != def {
 		s.log.DebugContext(ctx, "audit routing: selected adaptive cursor variant", "owner", ownerID, "model", auditModelName(best), "yield", bestYield, "default_yield", defYield)
 	}
-	return best
+	return best, probe
 }
 
-// adaptiveCursorProbeDue reports whether the next audit may probe an
-// under-sampled trusted Cursor variant: only when the adaptiveCursorExploreEvery-1
-// audits most recently routed to a trusted Cursor variant (in the window, for
-// this owner) exist and none of them was routed to an under-sampled variant.
+// adaptiveCursorRanOnSQL is true of a code_audits row a that went to one of
+// the models in a JSON list of lower-case names (bound three times):
+//   - one answered it;
+//   - one is the chain entry it is at (slot): the entry a queued or running
+//     audit is on, and the one a finished audit ended on;
+//   - one has an attempt on it that a runner job was queued for (not one
+//     passed over as spent, held or without a runner).
 //
-// An audit counts as routed to a variant from the moment it is requested (its
-// chain names the variant) and stays counted whatever happens to it: still
-// queued or running, failed over to another model, cancelled, or finished with
-// findings nobody has triaged yet. A probe therefore holds the next one off for
-// the following adaptiveCursorExploreEvery-1 audits even though it has not
+// A chain entry the audit never reached is none of these. A Cursor variant
+// demoted behind gateway/audit, which then answers, was named by the chain
+// and never ran (Audit #5381.2).
+const adaptiveCursorRanOnSQL = `(lower(a.model) IN (SELECT value FROM json_each(?))
+	OR EXISTS (
+		SELECT 1 FROM json_each(CASE WHEN json_valid(a.models) THEN a.models ELSE '[]' END) e
+		WHERE e.key = a.slot
+		  AND lower(coalesce(json_extract(e.value, '$.cli'), '') || '/' || coalesce(json_extract(e.value, '$.model'), ''))
+			IN (SELECT value FROM json_each(?)))
+	OR EXISTS (
+		SELECT 1 FROM json_each(CASE WHEN json_valid(a.attempts) THEN a.attempts ELSE '[]' END) t
+		WHERE coalesce(json_extract(t.value, '$.job'), 0) > 0
+		  AND lower(coalesce(json_extract(t.value, '$.model'), '')) IN (SELECT value FROM json_each(?))))`
+
+// adaptiveCursorProbeDue reports whether the next audit that runs Cursor first
+// may probe an under-sampled trusted Cursor variant: only when the
+// adaptiveCursorExploreEvery-1 audits that most recently went to a trusted
+// Cursor variant (in the window, for this owner) exist and none of them went
+// to an under-sampled one.
+//
+// An audit goes to a variant from the moment it is requested with the variant
+// first in its chain, or once it falls over to it, and stays counted whatever
+// happens to it: still queued or running, failed over to another model,
+// cancelled, or finished with findings nobody has triaged yet
+// (adaptiveCursorRanOnSQL). A probe therefore holds the next one off for the
+// following adaptiveCursorExploreEvery-1 such audits even though it has not
 // produced a yield sample, and a probe that never produces one (the variant
 // keeps failing, its findings are never triaged) is retried at that pace, not
-// on every audit (Audit #5371.1). While the variant audits normally run on is
-// itself under-sampled, nothing is probed: there is no measured yield to
-// compare a challenger with yet.
+// on every audit (Audit #5371.1). An audit whose chain names a variant only in
+// a slot it never reached, or passed over without queuing a job for it (the
+// pool spent or held, no runner for it), is not counted, as an audit or as a
+// probe: it spent nothing of the pool and explored nothing (Audit #5381.2).
+// While the variant audits normally run on is itself under-sampled, nothing is
+// probed: there is no measured yield to compare a challenger with yet.
 //
 // trustedJSON is the JSON list of lower-case trusted Cursor model names;
-// underSampled is keyed the same way.
-func (s *Service) adaptiveCursorProbeDue(ctx context.Context, ownerID, sinceMS, nowMS int64, trustedJSON string, underSampled map[string]bool) bool {
+// underSampled holds the under-sampled ones, named the same way.
+func (s *Service) adaptiveCursorProbeDue(ctx context.Context, ownerID, sinceMS, nowMS int64, trustedJSON string, underSampled []string) bool {
 	const need = adaptiveCursorExploreEvery - 1
+	underJSON, err := json.Marshal(underSampled)
+	if err != nil {
+		return false
+	}
 	// Newest first by id: ids rise with the order audits were requested in.
-	const query = `SELECT a.models, lower(a.model)
+	const query = `SELECT ` + adaptiveCursorRanOnSQL + `
 		FROM code_audits a
 		WHERE a.created_at >= ? AND a.created_at <= ?
 		  AND (? = 0 OR a.owner_id = ?)
-		  AND (lower(a.model) IN (SELECT value FROM json_each(?))
-		    OR EXISTS (
-			SELECT 1 FROM json_each(CASE WHEN json_valid(a.models) THEN a.models ELSE '[]' END) e
-			WHERE lower(coalesce(json_extract(e.value, '$.cli'), '') || '/' || coalesce(json_extract(e.value, '$.model'), ''))
-				IN (SELECT value FROM json_each(?))))
+		  AND ` + adaptiveCursorRanOnSQL + `
 		ORDER BY a.id DESC
 		LIMIT ?`
-	rows, err := s.db.R.QueryContext(ctx, query, sinceMS, nowMS, ownerID, ownerID, trustedJSON, trustedJSON, need)
+	under := string(underJSON)
+	rows, err := s.db.R.QueryContext(ctx, query, under, under, under, sinceMS, nowMS, ownerID, ownerID, trustedJSON, trustedJSON, trustedJSON, need)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "audit routing: read adaptive cursor routing history", "owner", ownerID, "err", err)
@@ -486,19 +523,9 @@ func (s *Service) adaptiveCursorProbeDue(ctx context.Context, ownerID, sinceMS, 
 	defer rows.Close()
 	seen := 0
 	for rows.Next() {
-		var modelsJSON, answered string
-		if rows.Scan(&modelsJSON, &answered) != nil {
+		var onUnderSampled bool
+		if rows.Scan(&onUnderSampled) != nil || onUnderSampled {
 			return false
-		}
-		if underSampled[answered] {
-			return false
-		}
-		var chain []AgentModel
-		_ = json.Unmarshal([]byte(modelsJSON), &chain)
-		for _, m := range chain {
-			if underSampled[strings.ToLower(auditModelName(m))] {
-				return false
-			}
 		}
 		seen++
 	}
@@ -508,21 +535,13 @@ func (s *Service) adaptiveCursorProbeDue(ctx context.Context, ownerID, sinceMS, 
 	return seen >= need
 }
 
-// adaptiveDefaultAuditChain returns defaultAuditChain(ctx) with the single
-// built-in Cursor slot substituted by selectAdaptiveCursorModel when no custom
-// admin st.Models chain or ClaudeSonnetFirst toggle is configured.
-func (s *Service) adaptiveDefaultAuditChain(ctx context.Context, ownerID int64) []AgentModel {
-	chain := s.defaultAuditChain(ctx)
-	custom, err := s.hasCustomAdminAuditModels(ctx)
-	if err != nil || custom {
-		return chain
-	}
-	return s.applyAdaptiveCursorToChain(ctx, chain, ownerID, s.now())
-}
-
-func (s *Service) applyAdaptiveCursorToChain(ctx context.Context, chain []AgentModel, ownerID int64, now time.Time) []AgentModel {
+// adaptiveCursorSlot is the index of chain's built-in Cursor slot, the one
+// selectAdaptiveCursorModel chooses the effort variant of: its only direct
+// Cursor entry, when that is a trusted variant. -1 when the chain has none, or
+// names Cursor models of its own.
+func adaptiveCursorSlot(chain []AgentModel) int {
 	if len(cursorAuditChain) == 0 {
-		return chain
+		return -1
 	}
 	cursorCount := 0
 	slotIdx := -1
@@ -534,16 +553,10 @@ func (s *Service) applyAdaptiveCursorToChain(ctx context.Context, chain []AgentM
 			}
 		}
 	}
-	if cursorCount != 1 || slotIdx < 0 {
-		return chain
+	if cursorCount != 1 {
+		return -1
 	}
-	best := s.selectAdaptiveCursorModel(ctx, ownerID, now)
-	if best.CLI == "" || strings.EqualFold(best.Model, chain[slotIdx].Model) {
-		return chain
-	}
-	out := slices.Clone(chain)
-	out[slotIdx] = best
-	return out
+	return slotIdx
 }
 
 func modelInChain(chain []AgentModel, m AgentModel) bool {
@@ -714,7 +727,9 @@ func rotateColdFamilies(chain []AgentModel, priorFamilies []string, keepCursorFi
 
 // routeAuditChain applies WP-2573 / WP-ADR178 routing to a default (non-explicit)
 // audit chain:
-//  1. Adaptive Cursor effort selection from measured yield-per-weighted-token.
+//  1. Adaptive Cursor effort selection from measured yield-per-weighted-token,
+//     and, for an audit that ends up running Cursor first, the periodic probe
+//     of an under-sampled effort variant.
 //  2. Warm-cache affinity on repeat passes when a prior reviewer's session is
 //     warm, competent, not spent, and not ahead-of-pace/exhausted.
 //  3. Cold-cache cross-family rotation on repeat passes when no warm session is
@@ -733,7 +748,17 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 	now := s.now()
 	nowMS := now.UnixMilli()
 
-	out := s.applyAdaptiveCursorToChain(ctx, slices.Clone(chain), rc.ownerID, now)
+	// The chain is routed with the variant audits run on by measured yield in
+	// its Cursor slot. A probe of an under-sampled variant is put in only at
+	// the end, and only if Cursor still runs first (probeCursorFirst).
+	out := slices.Clone(chain)
+	var probe AgentModel
+	if slot := adaptiveCursorSlot(out); slot >= 0 {
+		var best AgentModel
+		if best, probe = s.selectAdaptiveCursorModel(ctx, rc.ownerID, now); best.CLI != "" {
+			out[slot] = best
+		}
+	}
 
 	var cursorPace PoolPace
 	if chainHasCLI(out, "cursor") {
@@ -808,6 +833,23 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 		}
 	}
 
+	return probeCursorFirst(out, probe)
+}
+
+// probeCursorFirst puts probe, the under-sampled Cursor variant due an
+// exploration probe (selectAdaptiveCursorModel), in a routed chain's Cursor
+// slot when that slot runs first. Behind another model (cold-cache rotation,
+// an ahead-of-pace or exhausted pool) the slot keeps the variant audits
+// normally run on: the audit most likely never reaches it, so a probe there
+// would explore nothing, and it stays the right fallback if it is reached
+// (Audit #5381.2). A warm session is resumed on its own model and is not
+// probed either (routeAuditChain returns before this).
+func probeCursorFirst(chain []AgentModel, probe AgentModel) []AgentModel {
+	if probe.CLI == "" || adaptiveCursorSlot(chain) != 0 {
+		return chain
+	}
+	out := slices.Clone(chain)
+	out[0] = probe
 	return out
 }
 

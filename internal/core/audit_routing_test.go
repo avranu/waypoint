@@ -495,6 +495,130 @@ func TestAuditRoutingPoolPaceThrottling(t *testing.T) {
 	})
 }
 
+// adaptiveCursorFirst is the effort variant an audit that runs Cursor first
+// gets (routeAuditChain): the under-sampled one when a probe is due, else the
+// one audits run on by measured yield.
+func adaptiveCursorFirst(s *Service, ctx context.Context, ownerID int64, now time.Time) AgentModel {
+	model, probe := s.selectAdaptiveCursorModel(ctx, ownerID, now)
+	if probe.CLI != "" {
+		return probe
+	}
+	return model
+}
+
+// seedTriagedCursorAudits records n finished audits a Cursor model answered
+// for ownerID, each with one confirmed finding: yield samples, and audits that
+// ran on the model.
+func seedTriagedCursorAudits(t *testing.T, s *Service, ctx context.Context, projectID, forgeID, ownerID int64, model string, at time.Time, n int) {
+	t.Helper()
+	for range n {
+		res, err := s.db.W.ExecContext(ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, status, model, tokens, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'me/app', 'repo', 'main', 'done', ?, '{"input":100000,"output":0}', ?, ?, ?)`,
+			projectID, forgeID, model, ownerID, at.UnixMilli(), at.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		aid, _ := res.LastInsertId()
+		if _, err := s.db.W.ExecContext(ctx, `INSERT INTO code_audit_findings(
+				audit_id, ordinal, title, severity, problem, state)
+			VALUES (?, 1, 'Finding', 'high', 'Problem', 'confirmed')`, aid); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Audit #5381.2: a probe of an under-sampled Cursor variant is made by an
+// audit that runs Cursor first. An audit whose Cursor slot is demoted behind
+// gateway/audit keeps the variant audits run on there, and, answered by the
+// gateway without reaching Cursor, counts neither as the probe nor toward the
+// audits between probes.
+func TestAdaptiveCursorProbeRunsCursorFirst(t *testing.T) {
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+	})
+	pr := be.openMine()
+	now := be.clockNow()
+	uid := be.admin.User.ID
+	// Ahead of pace: routine audits run the gateway first, high-stakes first
+	// passes still run Cursor first.
+	seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+	if pace := be.s.CursorQuotaPace(be.ctx, uid, now); pace.Kind != PoolPaceAhead {
+		t.Fatalf("setup pace = %s (%s), want ahead", pace.Kind, pace.Reason)
+	}
+	// Ten triaged medium audits and none on high: a probe of high is due.
+	seedTriagedCursorAudits(t, be.s, be.ctx, be.p.ID, pr.ForgeID, uid, "cursor/grok-4.7-medium", now.Add(-time.Hour), adaptiveCursorExploreEvery)
+
+	gatewayAnswered := func(models string) {
+		t.Helper()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, status, model, models, attempts, tokens, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'me/app', 'repo', 'main', 'done', 'gateway/openai/gpt-x', ?,
+				'[{"model":"gateway/audit","job":8,"outcome":"answered"}]', '{"input":100000,"output":0}', ?, ?, ?)`,
+			be.p.ID, pr.ForgeID, models, uid, now.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	highStakes := func() []string {
+		t.Helper()
+		a, err := be.s.RequestAudit(be.ctx, SystemActor(), AuditInput{PRID: pr.ID, Via: "system", owner: uid, weakest: trustedAuditBar})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.Models
+	}
+
+	routine, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(routine.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+		t.Fatalf("demoted audit with a probe due = %v, want [gateway/audit cursor/grok-4.7-medium] (no probe behind the gateway)", routine.Models)
+	}
+	// One the gateway answered with the under-sampled variant behind it, as
+	// audits routed before this fix recorded: no probe ran.
+	gatewayAnswered(`[{"cli":"gateway","model":"audit"},{"cli":"cursor","model":"grok-4.7-high"}]`)
+
+	if got := highStakes(); !slices.Equal(got, []string{"cursor/grok-4.7-high", "gateway/audit"}) {
+		t.Fatalf("Cursor-first audit with a probe due = %v, want [cursor/grok-4.7-high gateway/audit]", got)
+	}
+	// That probe, still queued, holds the next one off.
+	if got := highStakes(); !slices.Equal(got, []string{"cursor/grok-4.7-medium", "gateway/audit"}) {
+		t.Fatalf("Cursor-first audit right after the probe = %v, want [cursor/grok-4.7-medium gateway/audit]", got)
+	}
+
+	// Audits the gateway answered without reaching Cursor are not among the
+	// nine between probes: four Cursor audits and five of those since the
+	// probe leave it not yet due.
+	seedTriagedCursorAudits(t, be.s, be.ctx, be.p.ID, pr.ForgeID, uid, "cursor/grok-4.7-medium", now, 3)
+	for range 5 {
+		gatewayAnswered(`[{"cli":"gateway","model":"audit"},{"cli":"cursor","model":"grok-4.7-medium"}]`)
+	}
+	if got := adaptiveCursorFirst(be.s, be.ctx, uid, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+		t.Fatalf("four Cursor audits after the probe = %+v, want cursor/grok-4.7-medium (unreached Cursor slots don't count)", got)
+	}
+	// One that fell over to Cursor after the gateway failed did run on it.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+			project_id, forge_id, repo, target, ref, status, models, slot, attempts, owner_id, created_at)
+		VALUES (?, ?, 'me/app', 'repo', 'main', 'running',
+			'[{"cli":"gateway","model":"audit"},{"cli":"cursor","model":"grok-4.7-medium"}]', 1,
+			'[{"model":"gateway/audit","job":8,"outcome":"error"}]', ?, ?)`,
+		be.p.ID, pr.ForgeID, uid, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	seedTriagedCursorAudits(t, be.s, be.ctx, be.p.ID, pr.ForgeID, uid, "cursor/grok-4.7-medium", now, 3)
+	if got := adaptiveCursorFirst(be.s, be.ctx, uid, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+		t.Fatalf("eight Cursor audits after the probe = %+v, want cursor/grok-4.7-medium", got)
+	}
+	seedTriagedCursorAudits(t, be.s, be.ctx, be.p.ID, pr.ForgeID, uid, "cursor/grok-4.7-medium", now, 1)
+	if got := adaptiveCursorFirst(be.s, be.ctx, uid, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+		t.Fatalf("nine Cursor audits after the probe = %+v, want cursor/grok-4.7-high (the next probe is due)", got)
+	}
+}
+
 // TestAdaptiveCursorEffortSelection verifies WP-2573 / WP-ADR178 adaptive effort
 // scoring: defaults to cursorAuditChain[0] (grok-4.7-medium) below min samples,
 // dynamically promotes grok-4.7-high when observed yield-per-weighted-token beats
@@ -531,7 +655,7 @@ func TestAdaptiveCursorEffortSelection(t *testing.T) {
 	}
 
 	// Below minimum sample size (0 audits): defaults to cursor/grok-4.7-medium.
-	if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+	if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
 		t.Fatalf("empty history = %+v, want cursor/grok-4.7-medium", got)
 	}
 
@@ -542,20 +666,20 @@ func TestAdaptiveCursorEffortSelection(t *testing.T) {
 	for i := range 5 {
 		seedAudit("cursor/grok-4.7-high", now.Add(-time.Duration(i+1)*time.Hour), 100000, 10000, "fixed", "confirmed")
 	}
-	if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+	if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
 		t.Fatalf("below min sample for medium = %+v, want cursor/grok-4.7-medium", got)
 	}
 
 	// Old (>30d) audit should not satisfy the 5th sample for medium.
 	seedAudit("cursor/grok-4.7-medium", now.Add(-35*24*time.Hour), 100000, 10000, "rejected")
-	if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+	if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
 		t.Fatalf("stale >30d sample counted: %+v", got)
 	}
 
 	// Add 5th recent medium audit (0 effective findings over 5*150k = 750k weighted tokens)
 	// vs high (10 effective findings over 5*150k = 750k weighted tokens) -> promotes high!
 	seedAudit("cursor/grok-4.7-medium", now.Add(-30*time.Minute), 100000, 10000, "rejected")
-	if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+	if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
 		t.Fatalf("high beats medium = %+v, want cursor/grok-4.7-high", got)
 	}
 
@@ -576,7 +700,7 @@ func TestAdaptiveCursorEffortSelection(t *testing.T) {
 	for i := range 5 {
 		seedAudit("cursor/grok-4.7-medium", now.Add(-time.Duration(i+1)*time.Minute), 20000, 2000, "fixed", "fixed", "confirmed", "fixed")
 	}
-	if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+	if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
 		t.Fatalf("shifted metrics favoring medium = %+v, want cursor/grok-4.7-medium", got)
 	}
 }
@@ -1028,7 +1152,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		for i := range 10 {
 			seed("cursor/grok-4.7-medium", now.Add(-time.Duration(i+1)*time.Hour), 100000, 0, "confirmed")
 		}
-		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+		if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
 			t.Fatalf("exploration at 10 medium / 0 high = %+v, want cursor/grok-4.7-high", got)
 		}
 
@@ -1039,7 +1163,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		high := AgentModel{CLI: "cursor", Model: "grok-4.7-high"}
 		pick := func() AgentModel {
 			t.Helper()
-			return ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now)
+			return adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now)
 		}
 		res, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(
 				project_id, forge_id, repo, target, ref, status, models, owner_id, created_at)
@@ -1083,9 +1207,11 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		// holds the next probe off the same way: a variant that keeps failing
 		// is retried one audit in ten, not on every audit.
 		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(
-				project_id, forge_id, repo, target, ref, status, model, models, tokens, owner_id, created_at, finished_at)
+				project_id, forge_id, repo, target, ref, status, model, models, slot, attempts, tokens, owner_id, created_at, finished_at)
 			VALUES (?, ?, 'me/app', 'repo', 'main', 'done', 'gateway/openai/gpt-x',
-				'[{"cli":"cursor","model":"grok-4.7-high"},{"cli":"gateway","model":"audit"}]', '{"input":100000,"output":0}', ?, ?, ?)`,
+				'[{"cli":"cursor","model":"grok-4.7-high"},{"cli":"gateway","model":"audit"}]', 1,
+				'[{"model":"cursor/grok-4.7-high","job":7,"outcome":"error"},{"model":"gateway/audit","job":8,"outcome":"answered"}]',
+				'{"input":100000,"output":0}', ?, ?, ?)`,
 			ae.p.ID, ae.f.ID, ae.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
@@ -1108,7 +1234,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		for i := range 5 {
 			seed("cursor/grok-4.7-high", now.Add(-time.Duration(i+10)*time.Minute), 95000, 0, "confirmed")
 		}
-		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
+		if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, now); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-medium"}) {
 			t.Fatalf("+5.3%% yield edge should not overcome 10%% hysteresis margin, got %+v", got)
 		}
 
@@ -1118,7 +1244,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		for i := range 6 {
 			seed("cursor/grok-4.7-high", later.Add(-time.Duration(i+1)*time.Hour), 100000, 0, "fixed")
 		}
-		if got := ae.s.selectAdaptiveCursorModel(ae.ctx, ae.admin.User.ID, later); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
+		if got := adaptiveCursorFirst(ae.s, ae.ctx, ae.admin.User.ID, later); got != (AgentModel{CLI: "cursor", Model: "grok-4.7-high"}) {
 			t.Fatalf("aged-out default must not snap back when active high wins, got %+v", got)
 		}
 	})

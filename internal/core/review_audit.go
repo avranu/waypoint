@@ -491,13 +491,19 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	// ask, not with Claude models the gate keeps it from. Under low quota an
 	// empty otherChain leaves nothing off Claude to try: swapOther would be
 	// refused, so the round goes to its fallback either way (review c10340).
+	//
+	// Which effort variant the chain's Cursor slot gets is the router's choice
+	// when an audit is asked for (routeAuditChain), and it moves with every
+	// audit requested, this round's own among them: it is not asked again here.
+	// The variants are one reviewer on one pool, so tried takes any of them as
+	// having asked all of them (auditAskedModel, Audit #5381.1).
 	var otherChain []AgentModel
 	if preferOffClaude {
-		otherChain = s.offClaudeOtherChain(ctx, st.userID, st.projectID, a.Repo, otherBar, s.adaptiveDefaultAuditChain(ctx, st.userID), a.Models)
+		otherChain = s.offClaudeOtherChain(ctx, st.userID, st.projectID, a.Repo, otherBar, s.defaultAuditChain(ctx), a.Models)
 	} else {
-		otherChain, _ = gate.chain(s.adaptiveDefaultAuditChain(ctx, st.userID))
+		otherChain, _ = gate.chain(s.defaultAuditChain(ctx))
 	}
-	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(auditModelNames(otherChain), func(m string) bool { return !slices.Contains(a.Models, m) })
+	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(otherChain, func(m AgentModel) bool { return !auditAskedModel(a.Models, m) })
 	tryOffClaude = func(why string, cancel bool) (reviewPlan, bool, error) {
 		if ra.alt != "" || tried || quotaSkipOnly(ctx) || len(otherChain) == 0 {
 			return reviewPlan{}, false, nil
