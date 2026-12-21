@@ -2,6 +2,8 @@ package proverlap
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +72,9 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 	diffBConflict := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
 --- a/internal/core/babysit.go
 +++ b/internal/core/babysit.go
-@@ -102,6 +102,9 @@ func dispatchRound() {
+@@ -98,6 +98,9 @@ func dispatchRound() {
+ 	ctx := context.Background()
+ 	defer cancel()
 -	cli := "claude"
 +	cli := pickOpenLLMsCLI()
 `
@@ -523,8 +527,11 @@ func TestParseDiffHunksCountsHunkBodies(t *testing.T) {
 	if len(got) != 2 || len(got["db/schema.sql"]) != 2 || len(got["next.go"]) != 1 {
 		t.Fatalf("want 2 hunks of db/schema.sql and 1 of next.go, got %+v", got)
 	}
-	if sp := got["db/schema.sql"][1]; sp.start != 40 || sp.end != 41 {
-		t.Errorf("second hunk of db/schema.sql spans L40-L41, got %+v", sp)
+	if sp := got["db/schema.sql"][0]; sp.start != 6 || sp.end != 6 {
+		t.Errorf("first hunk of db/schema.sql removes L6, got %+v", sp)
+	}
+	if sp := got["db/schema.sql"][1]; sp.start != 40 || sp.end != 40 {
+		t.Errorf("second hunk of db/schema.sql adds after L40, got %+v", sp)
 	}
 	// A hunk cut short of its count ends at the next file's header.
 	cut := "diff --git a/one.go b/one.go\n--- a/one.go\n+++ b/one.go\n@@ -1,9 +1,9 @@\n ctx\n" +
@@ -573,5 +580,198 @@ func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing
 	prompt2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
 	if strings.Contains(prompt2, "PR #10 Diff:") || strings.Contains(prompt2, "PR #11 Diff:") {
 		t.Errorf("Stage-2 execute_plan prompt should omit inline diffs")
+	}
+}
+
+// c10891: a hunk's range takes in the context lines around the change. Two
+// edits whose context meets, but which are far enough apart for git to merge
+// them cleanly, are not a conflict; the spans are those of the changed lines.
+func TestDetectHunkConflictsMeasuresChangedLinesNotContext(t *testing.T) {
+	hunk := func(start int, body ...string) string {
+		olds, news := 0, 0
+		for _, l := range body {
+			switch l[0] {
+			case ' ':
+				olds, news = olds+1, news+1
+			case '-':
+				olds++
+			case '+':
+				news++
+			}
+		}
+		return fmt.Sprintf("diff --git a/f.go b/f.go\n--- a/f.go\n+++ b/f.go\n@@ -%d,%d +%d,%d @@\n%s\n",
+			start, olds, start, news, strings.Join(body, "\n"))
+	}
+	ctx3 := []string{" c", " c", " c"}
+	edit := func(changeAt int, change ...string) string {
+		return hunk(changeAt-3, slices.Concat(ctx3, change, ctx3)...)
+	}
+
+	// L20 and L29 changed: the hunks span L17-L23 and L26-L32, three lines
+	// apart, which the header ranges plus hunkProximity called a conflict.
+	if hc := DetectHunkConflicts(edit(20, "-old", "+new"), edit(29, "-old", "+new")); len(hc) != 0 {
+		t.Errorf("edits eight unchanged lines apart are no conflict, got %+v", hc)
+	}
+	// L20 and L26: the context ranges (L17-L23, L23-L29) intersect, the edits don't.
+	if hc := DetectHunkConflicts(edit(20, "-old", "+new"), edit(26, "-old", "+new")); len(hc) != 0 {
+		t.Errorf("edits whose context lines meet are no conflict, got %+v", hc)
+	}
+	// Close edits are still reported, as adjacent rather than overlapping.
+	hc := DetectHunkConflicts(edit(20, "-old", "+new"), edit(22, "-old", "+new"))
+	if len(hc) != 1 || hc[0].Overlap || hc[0].RangeA != "L20" || hc[0].RangeB != "L22" {
+		t.Errorf("edits one line apart are an adjacent conflict at L20 and L22, got %+v", hc)
+	}
+	// The same lines changed overlap; a multi-line removal spans what it removes.
+	hc = DetectHunkConflicts(edit(20, "-a", "-b", "-c", "+new"), edit(22, "-old", "+new"))
+	if len(hc) != 1 || !hc[0].Overlap || hc[0].RangeA != "L20-L22" || hc[0].RangeB != "L22" {
+		t.Errorf("L20-L22 and L22 overlap, got %+v", hc)
+	}
+	// Lines added after L19 meet a change of L20, and one hunk with two edits
+	// is two spans: the far one doesn't conflict, the near one does.
+	two := hunk(17, " c", " c", " c", "+ins", " c", " c", " c", " c", " c", " c", " c", " c", "-old", "+new", " c")
+	if got := parseDiffHunks(two)["f.go"]; len(got) != 2 || got[0] != (lineSpan{19, 19}) || got[1] != (lineSpan{28, 28}) {
+		t.Errorf("want an insertion after L19 and a change of L28, got %+v", got)
+	}
+	if hc := DetectHunkConflicts(two, edit(20, "-old", "+new")); len(hc) != 1 || hc[0].RangeA != "L19" {
+		t.Errorf("an insertion after L19 conflicts with a change of L20, got %+v", hc)
+	}
+	// Pure additions with no context ("-N,0") land after base line N; two new
+	// files collide at the top.
+	if got := parseDiffHunks("--- a/f.go\n+++ b/f.go\n@@ -12,0 +13,2 @@\n+a\n+b\n")["f.go"]; len(got) != 1 || got[0] != (lineSpan{12, 12}) {
+		t.Errorf("want an insertion after L12, got %+v", got)
+	}
+	created := "--- /dev/null\n+++ b/n.go\n@@ -0,0 +1,2 @@\n+package n\n+var x = 1\n"
+	if hc := DetectHunkConflicts(created, created); len(hc) != 1 || !hc[0].Overlap {
+		t.Errorf("the same file created twice overlaps, got %+v", hc)
+	}
+	// A hunk whose body was cut off falls back to its whole range.
+	if got := parseDiffHunks("--- a/f.go\n+++ b/f.go\n@@ -30,7 +30,7 @@")["f.go"]; len(got) != 1 || got[0] != (lineSpan{30, 36}) {
+		t.Errorf("a hunk without a body spans its header range, got %+v", got)
+	}
+}
+
+// c10890: the pull request whose issue supersedes the other's goes first, ahead
+// of the progress heuristics, which would otherwise put the older, superseded
+// work underneath.
+func TestSuggestStackOrderSupersedes(t *testing.T) {
+	early := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	late := early.Add(48 * time.Hour)
+	old := PRSummary{ID: 1, Number: 10, State: "open", GateState: "approved", CIState: "success", OpenedAt: &early}
+	replacement := PRSummary{ID: 2, Number: 11, State: "draft", OpenedAt: &late}
+	rels := []RelationSignal{{Kind: "supersedes", SourcePRID: 2, TargetPRID: 1, Summary: "WP-2 (PR #11) supersedes WP-1 (PR #10)"}}
+	parent, child, why := SuggestStackOrder(old, replacement, rels)
+	if parent != 2 || child != 1 || why != rels[0].Summary {
+		t.Errorf("want the superseding #11 as parent, got parent=%d child=%d why=%q", parent, child, why)
+	}
+	if parent, _, _ := SuggestStackOrder(old, replacement, nil); parent != 1 {
+		t.Errorf("without the relation the approved, earlier #10 goes first, got parent=%d", parent)
+	}
+}
+
+// c10888: a diff too long to show whole is cut by where the conflicts are, not
+// from its top. Stage 1 can't fetch what is cut, so the conflicting hunk at the
+// end of a long file, and the conflicting file after it, must both survive.
+func TestPrioritizeDiffKeepsConflictingHunksWhenCut(t *testing.T) {
+	const room = 4000
+	filler := func(tag string, n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, "+%s filler line %04d of padding to take up room\n", tag, i)
+		}
+		return b.String()
+	}
+	fileHead := func(p string) string {
+		return fmt.Sprintf("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", p, p, p, p)
+	}
+	// big.go: ten long hunks nowhere near the other PR's change, then the one
+	// that conflicts with it at L5000. late.go conflicts too.
+	var big strings.Builder
+	big.WriteString(fileHead("big.go"))
+	for i := range 10 {
+		fmt.Fprintf(&big, "@@ -%d,0 +%d,40 @@\n%s", 100*(i+1), 100*(i+1), filler(fmt.Sprintf("cold%d", i), 40))
+	}
+	big.WriteString("@@ -5000,1 +5400,1 @@\n-old\n+BIG_CONFLICT_MARKER\n")
+	late := fileHead("late.go") + "@@ -7,1 +7,1 @@\n-old\n+LATE_CONFLICT_MARKER\n"
+	shared := fileHead("shared.go") + "@@ -1,0 +2,1 @@\n+SHARED_MARKER\n"
+	diff := fileHead("unrelated.go") + "@@ -1,0 +2,60 @@\n" + filler("unrelated", 60) + big.String() + late + shared
+	other := fileHead("big.go") + "@@ -5000,1 +5000,1 @@\n-old\n+theirs\n" + fileHead("late.go") + "@@ -8,1 +8,1 @@\n-old\n+theirs\n"
+
+	got := prioritizeDiff(diff, other, []string{"big.go", "late.go"}, []string{"big.go", "late.go", "shared.go"}, room)
+	for _, want := range []string{"BIG_CONFLICT_MARKER", "LATE_CONFLICT_MARKER", "+++ b/big.go", "@@ -5000,1 +5400,1 @@", "hunk(s) of this file omitted"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("cut diff is missing %q:\n%s", want, got)
+		}
+	}
+	if len(got) > room+minDiffPiece {
+		t.Errorf("cut diff is %d chars, want about %d", len(got), room)
+	}
+	if strings.Index(got, "+++ b/big.go") > strings.Index(got, "+++ b/late.go") {
+		t.Errorf("conflicting files keep their order:\n%s", got)
+	}
+	// What room the conflicts leave goes to the other shared files first.
+	if !strings.Contains(got, "SHARED_MARKER") || strings.Contains(got, "unrelated filler line 0059") {
+		t.Errorf("want the shared file ahead of the unrelated one in the room left:\n%s", got)
+	}
+
+	// One hunk longer than the room, its conflict near the end: the hunk is
+	// shown from just above the conflicting line.
+	early := strings.ReplaceAll(filler("early", 200), "+early", "-early")
+	huge := fileHead("big.go") + "@@ -10,203 +10,3 @@\n ctx\n" + early + " KEPT_CONTEXT\n-old line 212\n+HUGE_CONFLICT_MARKER\n"
+	got = prioritizeDiff(huge, fileHead("big.go")+"@@ -212,1 +212,1 @@\n-old line 212\n+theirs\n", []string{"big.go"}, []string{"big.go"}, room)
+	for _, want := range []string{"@@ -10,203 +10,3 @@", "earlier lines of this hunk omitted", "KEPT_CONTEXT", "HUGE_CONFLICT_MARKER"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("cut hunk is missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "early filler line 0000") || len(got) > room+minDiffPiece {
+		t.Errorf("cut hunk should start near its conflict and fit about %d chars, got %d:\n%s", room, len(got), got)
+	}
+
+	// Without the other diff nothing says which hunks conflict: cut from the top.
+	got = prioritizeDiff(diff, "", []string{"big.go", "late.go"}, nil, room)
+	if !strings.Contains(got, "cold0 filler line 0000") || !strings.Contains(got, "LATE_CONFLICT_MARKER") {
+		t.Errorf("without the other diff, want big.go from its top and late.go still shown:\n%s", got)
+	}
+
+	// A diff that fits is only reordered.
+	small := fileHead("unrelated.go") + "@@ -1 +1 @@\n-a\n+b\n" + late
+	got = prioritizeDiff(small, other, []string{"late.go"}, nil, room)
+	if want := strings.TrimSpace(late) + "\n" + strings.TrimSpace(fileHead("unrelated.go")+"@@ -1 +1 @@\n-a\n+b\n"); got != want {
+		t.Errorf("a diff that fits should be whole, conflicting file first:\n got %q\nwant %q", got, want)
+	}
+}
+
+// c10889: the files recorded as conflicting are named as conflicts even when
+// their line ranges could not be worked out again for the prompt (a diff
+// didn't come from the forge).
+func TestPromptNamesConflictFilesWithoutHunkRanges(t *testing.T) {
+	ctx := ReconcileContext{
+		Repo: "me/app", BaseRef: "main",
+		PRA: PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-10", Files: []string{"shared.go", "other.go"}},
+		PRB: PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-11", Files: []string{"shared.go", "other.go"}},
+		Signal: OverlapSignal{
+			Severity: SeverityHigh, Reasons: []string{ReasonHunkConflict},
+			SharedFiles: []string{"other.go", "shared.go"}, ConflictFiles: []string{"other.go", "shared.go"},
+		},
+		CheckedOutPR: 10, CheckedOutBranch: "feat-10", OtherPR: 11, OtherBranch: "feat-11",
+	}
+	ident := func(s string) string { return s }
+	evidence := func(prompt string) string {
+		_, after, _ := strings.Cut(prompt, "- Conflicting hunks detected in:\n")
+		block, _, _ := strings.Cut(after, "</untrusted>")
+		return block
+	}
+	got := evidence(RenderReconcilePrompt(ctx, ModeAssessAndApply, ident))
+	for _, want := range []string{"  - other.go (line ranges unavailable)\n", "  - shared.go (line ranges unavailable)\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("conflict evidence without hunk ranges is missing %q:\n%s", want, got)
+		}
+	}
+	// With ranges for one of them, that one is listed once, by its ranges.
+	ctx.Signal.HunkConflicts = []HunkConflict{{Path: "shared.go", RangeA: "L10", RangeB: "L11"}}
+	got = evidence(RenderReconcilePrompt(ctx, ModeAssessAndApply, ident))
+	if !strings.Contains(got, "  - shared.go (PR #10 L10 vs PR #11 L11, adjacent)\n") ||
+		!strings.Contains(got, "  - other.go (line ranges unavailable)\n") || strings.Count(got, "shared.go") != 1 {
+		t.Errorf("want shared.go by its ranges and other.go named without:\n%s", got)
 	}
 }

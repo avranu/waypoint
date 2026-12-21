@@ -994,9 +994,45 @@ func TestPROverlapLiveSessionDeferralAndClaimGuard(t *testing.T) {
 		t.Fatalf("expected claimRunnerJob to defer Stage-2 push job while live session is active, but claimed job %d", claimed.ID)
 	}
 
+	// c10892: the queue says what the deferred job waits for, and doesn't count
+	// it as ahead of a job that will be claimed before it.
+	later, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: rawPush,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlapRunners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+	if err != nil || len(overlapRunners) == 0 {
+		t.Fatalf("ownerRunners: %v, %d", err, len(overlapRunners))
+	}
+	queued := func(id int64) (why string, ahead int) {
+		t.Helper()
+		info, err := scanJob(be.s.db.R.QueryRowContext(be.ctx, `SELECT `+jobCols+` FROM runner_jobs j LEFT JOIN users cu ON cu.id = j.created_by WHERE j.id = ?`, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ahead, err = be.s.jobsAhead(be.ctx, info, overlapRunners); err != nil {
+			t.Fatal(err)
+		}
+		return be.s.queuedWhy(be.ctx, info), ahead
+	}
+	if why, _ := queued(j.ID); !strings.Contains(why, "agent session working on the branch this reconciliation pushes to") {
+		t.Errorf("deferred Stage-2 push job waits for %q, want the live session", why)
+	}
+	if why, ahead := queued(later.ID); ahead != 0 || !strings.Contains(why, "This job is next.") {
+		t.Errorf("deferred Stage-2 push job counts as ahead of a later job: %d, %q", ahead, why)
+	}
+
 	// End the live session -> claimRunnerJob can now claim the Stage-2 job!
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET state = 'ended', ended_at = ? WHERE id = ?`, now, sessID); err != nil {
 		t.Fatal(err)
+	}
+	if why, _ := queued(j.ID); strings.Contains(why, "agent session") {
+		t.Errorf("Stage-2 push job with no live session waits for %q", why)
+	}
+	if _, ahead := queued(later.ID); ahead != 1 {
+		t.Errorf("jobs ahead of the later job = %d, want the Stage-2 push job", ahead)
 	}
 	claimed2, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
 	if err != nil {

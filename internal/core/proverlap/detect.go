@@ -146,13 +146,13 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 	//   blocks: SourceIssue blocks TargetIssue  => SourcePRID should land first (parent)
 	//   follows: SourceIssue follows TargetIssue => TargetPRID should land first (parent)
 	//   parent: SourceIssue has parent TargetIssue => TargetPRID should land first (parent)
-	//   supersedes: SourceIssue supersedes TargetIssue => SourcePRID takes precedence
+	//   supersedes: SourceIssue supersedes TargetIssue => SourcePRID takes precedence (parent)
 	aFirstVotes, bFirstVotes := 0, 0
 	var aWhy, bWhy string
 	for _, r := range relations {
 		var wantParent int64
 		switch r.Kind {
-		case "blocks":
+		case "blocks", "supersedes":
 			wantParent = r.SourcePRID
 		case "follows", "parent":
 			wantParent = r.TargetPRID
@@ -291,8 +291,11 @@ func spansConflict(a, b lineSpan) bool {
 }
 
 // DetectHunkConflicts parses two unified diffs against a common base and
-// reports files where both PRs modify overlapping or near-adjacent base-file
-// line ranges (within hunkProximity lines). Pure Go, zero external git exec.
+// reports files where both PRs change overlapping or near-adjacent base-file
+// lines (within hunkProximity lines). The ranges are those of the changed lines
+// themselves, not of the hunks that carry them: a hunk's context lines are
+// unchanged, and two edits git merges cleanly must not read as a conflict
+// because their context meets. Pure Go, zero external git exec.
 func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 	hunksA := parseDiffHunks(diffA)
 	hunksB := parseDiffHunks(diffB)
@@ -333,14 +336,76 @@ func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 	return out
 }
 
+// hunkScan follows one hunk's body and collects the base-file line spans it
+// changes: each run of removed and added lines between context lines is one
+// span. A run that removes lines spans them; a run that only adds spans the base
+// line it adds after (0 at the top of a file, or in a new one).
+type hunkScan struct {
+	open       bool
+	header     lineSpan // the hunk's whole old-side range, context included
+	next       int      // base-file number of the next context or removed line
+	inRun      bool
+	runRemoves bool
+	run        lineSpan
+	found      []lineSpan
+}
+
+func (h *hunkScan) endRun() {
+	if h.inRun {
+		h.found = append(h.found, h.run)
+	}
+	h.inRun, h.runRemoves = false, false
+}
+
+func (h *hunkScan) context() {
+	h.endRun()
+	h.next++
+}
+
+func (h *hunkScan) removed() {
+	switch {
+	case !h.inRun || !h.runRemoves:
+		h.run = lineSpan{start: h.next, end: h.next}
+	default:
+		h.run.end = h.next
+	}
+	h.inRun, h.runRemoves = true, true
+	h.next++
+}
+
+func (h *hunkScan) added() {
+	if !h.inRun {
+		at := max(h.next-1, 0)
+		h.inRun, h.run = true, lineSpan{start: at, end: at}
+	}
+}
+
+// spans is what the hunk changed. A hunk whose body never came (a diff cut off
+// at its header) is taken to change its whole range: missing a real conflict is
+// worse than reporting a near one.
+func (h *hunkScan) spans() []lineSpan {
+	h.endRun()
+	if len(h.found) == 0 {
+		return []lineSpan{h.header}
+	}
+	return h.found
+}
+
 // parseDiffHunks maps each file of a unified diff to the base-file line spans
-// its hunks change. It counts every hunk's body off against its header, so a
-// changed line that itself starts "--- " or "+++ " (a removed SQL comment, an
-// added "++ ..." line) is never read as the header of another file.
+// it changes. It counts every hunk's body off against its header, so a changed
+// line that itself starts "--- " or "+++ " (a removed SQL comment, an added
+// "++ ..." line) is never read as the header of another file.
 func parseDiffHunks(diff string) map[string][]lineSpan {
 	out := map[string][]lineSpan{}
 	var curFile string
 	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
+	var hunk hunkScan
+	closeHunk := func() {
+		if hunk.open && curFile != "" {
+			out[curFile] = append(out[curFile], hunk.spans()...)
+		}
+		hunk = hunkScan{}
+	}
 	for line := range strings.SplitSeq(diff, "\n") {
 		if oldLeft > 0 || newLeft > 0 {
 			body := true
@@ -348,10 +413,13 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 			case line == "" || line[0] == ' ':
 				oldLeft--
 				newLeft--
+				hunk.context()
 			case line[0] == '-':
 				oldLeft--
+				hunk.removed()
 			case line[0] == '+':
 				newLeft--
+				hunk.added()
 			case line[0] == '\\': // "\ No newline at end of file"
 			default:
 				// Not a body line: the hunk was cut short, and this is a header.
@@ -360,8 +428,12 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 			}
 			if body {
 				oldLeft, newLeft = max(oldLeft, 0), max(newLeft, 0)
+				if oldLeft == 0 && newLeft == 0 {
+					closeHunk()
+				}
 				continue
 			}
+			closeHunk()
 		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
@@ -380,11 +452,18 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 				continue
 			}
 			oldLeft, newLeft = hunkBodyCounts(line)
-			if curFile != "" {
-				out[curFile] = append(out[curFile], sp)
+			// "-N,0" adds after base line N; otherwise N is the first body line.
+			first := sp.start
+			if oldLeft == 0 {
+				first++
+			}
+			hunk = hunkScan{open: true, header: sp, next: first}
+			if oldLeft == 0 && newLeft == 0 {
+				closeHunk()
 			}
 		}
 	}
+	closeHunk()
 	return out
 }
 

@@ -140,14 +140,25 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 			fmt.Fprintf(&p, "  - %s\n", cleanInline(r.Summary))
 		}
 	}
-	if len(ctx.Signal.ConflictFiles) > 0 {
+	conflictFiles := conflictPaths(ctx.Signal)
+	if len(conflictFiles) > 0 {
 		p.WriteString("- Conflicting hunks detected in:\n<untrusted>\n")
+		ranged := map[string]bool{}
 		for _, hc := range ctx.Signal.HunkConflicts {
 			kind := "adjacent"
 			if hc.Overlap {
 				kind = "overlapping"
 			}
+			ranged[strings.TrimSpace(hc.Path)] = true
 			fmt.Fprintf(&p, "  - %s (PR #%d %s vs PR #%d %s, %s)\n", untrustedFn(hc.Path), ctx.PRA.Number, hc.RangeA, ctx.PRB.Number, hc.RangeB, kind)
+		}
+		// A file recorded as conflicting when the overlap was detected, whose
+		// ranges could not be worked out again now (a diff didn't come), is
+		// still named as a conflict.
+		for _, f := range conflictFiles {
+			if !ranged[f] {
+				fmt.Fprintf(&p, "  - %s (line ranges unavailable)\n", untrustedFn(f))
+			}
 		}
 		p.WriteString("</untrusted>\n")
 	}
@@ -207,13 +218,37 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 
 	// Section 3: Full context for PR A and PR B (including task prompts, human prompts, files, and Stage-1 diffs)
 	includeDiff := mode != ModeExecutePlan
-	writePRSection(&p, "PR A", ctx.PRA, ctx.IssuesA, ctx.DiffA, includeDiff, ctx.Signal.ConflictFiles, ctx.Signal.SharedFiles, untrustedFn)
-	writePRSection(&p, "PR B", ctx.PRB, ctx.IssuesB, ctx.DiffB, includeDiff, ctx.Signal.ConflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	writePRSection(&p, "PR A", ctx.PRA, ctx.IssuesA, ctx.DiffA, ctx.DiffB, includeDiff, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
+	writePRSection(&p, "PR B", ctx.PRB, ctx.IssuesB, ctx.DiffB, ctx.DiffA, includeDiff, conflictFiles, ctx.Signal.SharedFiles, untrustedFn)
 
 	return p.String()
 }
 
-func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, diff string, includeDiff bool, conflictFiles, sharedFiles []string, untrustedFn func(string) string) {
+// conflictPaths is every file the signal names as conflicting: those recorded
+// when the overlap was detected and those of the hunk conflicts worked out
+// since, each once, in order.
+func conflictPaths(sig OverlapSignal) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(f string) {
+		if f = strings.TrimSpace(f); f != "" && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	for _, f := range sig.ConflictFiles {
+		add(f)
+	}
+	for _, hc := range sig.HunkConflicts {
+		add(hc.Path)
+	}
+	return out
+}
+
+// writePRSection writes one pull request's context. otherDiff is the other pull
+// request's diff: when this one's is too long to show whole, it says which
+// hunks to keep.
+func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []IssueContext, diff, otherDiff string, includeDiff bool, conflictFiles, sharedFiles []string, untrustedFn func(string) string) {
 	fmt.Fprintf(p, "## %s: #%d (state: %s", heading, pr.Number, pr.State)
 	if isHex(pr.HeadSHA) {
 		fmt.Fprintf(p, ", head: %s", pr.HeadSHA[:min(len(pr.HeadSHA), 12)])
@@ -247,7 +282,7 @@ func writePRSection(p *strings.Builder, heading string, pr PRSummary, issues []I
 		writeFenced(p, fmt.Sprintf("PR #%d Modified Files", pr.Number), strings.TrimRight(fb.String(), "\n"), untrustedFn)
 	}
 	if includeDiff {
-		if prioritized := prioritizeDiff(diff, conflictFiles, sharedFiles, maxPRDiffChars); prioritized != "" {
+		if prioritized := prioritizeDiff(diff, otherDiff, conflictFiles, sharedFiles, maxPRDiffChars); prioritized != "" {
 			writeFenced(p, fmt.Sprintf("PR #%d Diff", pr.Number), prioritized, untrustedFn)
 		} else {
 			fmt.Fprintf(p, "\nPR #%d Diff: (unavailable from forge)\n", pr.Number)
@@ -478,19 +513,29 @@ type diffSection struct {
 	text string
 }
 
+// minDiffPiece is the least room worth giving one file or hunk of a diff that
+// is being cut to fit: under it, the piece is left out and counted instead.
+const minDiffPiece = 200
+
 // prioritizeDiff orders a unified diff so conflicting files come first, other
 // shared files come second, and remaining files follow, capping total size at
-// maxChars so Stage-1 read-only assessments always see overlapping hunks even
-// on large PRs.
-func prioritizeDiff(diff string, conflictFiles, sharedFiles []string, maxChars int) string {
+// about maxChars so Stage-1 read-only assessments always see the conflicting
+// hunks even on large PRs. Stage 1 has no git and only the checked-out pull
+// request's tree, so what is cut from the other one's diff here it cannot get
+// back.
+//
+// A diff that fits is only reordered. One that doesn't is cut by where the
+// conflicts are, which otherDiff (the other pull request's diff) tells: the
+// conflicting files share the room between them, so a large one can't crowd
+// out the next, and within a file the hunks that conflict are kept ahead of
+// those that don't (focusSection). What room is left goes to the other files
+// in order.
+func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string, maxChars int) string {
 	diff = strings.TrimSpace(diff)
 	if diff == "" {
 		return ""
 	}
 	sections := splitDiffSections(diff)
-	if len(sections) <= 1 {
-		return capText(diff, maxChars)
-	}
 	conflictSet := make(map[string]bool, len(conflictFiles))
 	for _, f := range conflictFiles {
 		conflictSet[strings.TrimSpace(f)] = true
@@ -499,54 +544,254 @@ func prioritizeDiff(diff string, conflictFiles, sharedFiles []string, maxChars i
 	for _, f := range sharedFiles {
 		sharedSet[strings.TrimSpace(f)] = true
 	}
-	var tier0, tier1, tier2 []diffSection
+	var tier0, rest, tier2 []diffSection
 	for _, sec := range sections {
+		sec.text = strings.TrimRight(sec.text, "\n")
 		switch {
+		case sec.text == "":
 		case sec.path != "" && conflictSet[sec.path]:
 			tier0 = append(tier0, sec)
 		case sec.path != "" && sharedSet[sec.path]:
-			tier1 = append(tier1, sec)
+			rest = append(rest, sec)
 		default:
 			tier2 = append(tier2, sec)
 		}
 	}
-	ordered := make([]diffSection, 0, len(sections))
-	ordered = append(ordered, tier0...)
-	ordered = append(ordered, tier1...)
-	ordered = append(ordered, tier2...)
+	rest = append(rest, tier2...)
 
 	var b strings.Builder
 	omitted := 0
-	for i, sec := range ordered {
-		text := strings.TrimRight(sec.text, "\n")
-		if text == "" {
-			continue
-		}
-		sep := 0
+	write := func(text string) {
 		if b.Len() > 0 {
-			sep = 1
-		}
-		if maxChars > 0 && b.Len()+sep+len(text) > maxChars {
-			rem := maxChars - b.Len() - sep
-			if rem >= 256 || b.Len() == 0 {
-				if sep > 0 {
-					b.WriteByte('\n')
-				}
-				b.WriteString(capText(text, max(rem, 256)))
-				omitted = len(ordered) - i - 1
-			} else {
-				omitted = len(ordered) - i
-			}
-			break
-		}
-		if sep > 0 {
 			b.WriteByte('\n')
 		}
 		b.WriteString(text)
 	}
+	total := len(tier0) + len(rest) - 1 // the newlines between sections
+	for _, sec := range tier0 {
+		total += len(sec.text)
+	}
+	for _, sec := range rest {
+		total += len(sec.text)
+	}
+	if maxChars > 0 && total > maxChars && len(tier0) > 0 {
+		// More conflicting files than there is room to say anything of: the
+		// first ones are shown and the others counted.
+		if most := max(maxChars/minDiffPiece, 1); len(tier0) > most {
+			omitted += len(tier0) - most
+			tier0 = tier0[:most]
+		}
+		other := parseDiffHunks(otherDiff)
+		lens := make([]int, len(tier0))
+		for i, sec := range tier0 {
+			lens[i] = len(sec.text) + 1
+		}
+		for i, room := range fairShares(lens, maxChars) {
+			write(focusSection(tier0[i], other[tier0[i].path], room-1))
+		}
+	} else {
+		for _, sec := range tier0 {
+			write(sec.text)
+		}
+	}
+	for i, sec := range rest {
+		sep := 0
+		if b.Len() > 0 {
+			sep = 1
+		}
+		if maxChars > 0 && b.Len()+sep+len(sec.text) > maxChars {
+			rem := maxChars - b.Len() - sep
+			if rem >= 256 || b.Len() == 0 {
+				write(capText(sec.text, max(rem, 256)))
+				omitted += len(rest) - i - 1
+			} else {
+				omitted += len(rest) - i
+			}
+			break
+		}
+		write(sec.text)
+	}
 	if omitted > 0 {
 		fmt.Fprintf(&b, "\n… (%d more file diff(s) omitted — see Modified Files list above)", omitted)
 	}
+	return b.String()
+}
+
+// fairShares divides room between pieces of the given lengths: a piece that
+// fits its even share gets its length, and what it leaves over is shared by
+// the longer ones.
+func fairShares(lens []int, room int) []int {
+	order := make([]int, len(lens))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return lens[a] - lens[b] })
+	out := make([]int, len(lens))
+	for n, i := range order {
+		share := max(room, 0) / (len(order) - n)
+		out[i] = min(lens[i], share)
+		room -= out[i]
+	}
+	return out
+}
+
+// diffHunk is one hunk of a file's diff: its "@@" line and body.
+type diffHunk struct {
+	text string
+	// hot says the hunk changes lines that conflict with the other pull
+	// request's changes; focus is where in text the first such line starts.
+	hot   bool
+	focus int
+}
+
+// splitSectionHunks splits one file's diff into what precedes its first hunk
+// and its hunks. A body line always starts with ' ', '+', '-' or '\', so a line
+// starting "@@ " is a hunk's header.
+func splitSectionHunks(text string) (header string, hunks []diffHunk) {
+	start := -1
+	for off := 0; off < len(text); {
+		end := strings.IndexByte(text[off:], '\n')
+		if end < 0 {
+			end = len(text)
+		} else {
+			end += off
+		}
+		if strings.HasPrefix(text[off:end], "@@ ") {
+			if start < 0 {
+				header = strings.TrimRight(text[:off], "\n")
+			} else {
+				hunks = append(hunks, diffHunk{text: strings.TrimRight(text[start:off], "\n")})
+			}
+			start = off
+		}
+		off = end + 1
+	}
+	if start < 0 {
+		return text, nil
+	}
+	return header, append(hunks, diffHunk{text: strings.TrimRight(text[start:], "\n")})
+}
+
+// markConflicting sets hot and focus on a hunk from the base-file line spans
+// the other pull request changes in the same file, by the test
+// DetectHunkConflicts uses.
+func (h *diffHunk) markConflicting(other []lineSpan) {
+	head, _, _ := strings.Cut(h.text, "\n")
+	sp, ok := parseHunkOldSpan(head)
+	if !ok || len(other) == 0 {
+		return
+	}
+	next := sp.start
+	if oldCount, _ := hunkBodyCounts(head); oldCount == 0 {
+		next++
+	}
+	for off := len(head) + 1; off < len(h.text); {
+		end := strings.IndexByte(h.text[off:], '\n')
+		if end < 0 {
+			end = len(h.text)
+		} else {
+			end += off
+		}
+		line := h.text[off:end]
+		at := -1
+		switch {
+		case line == "" || line[0] == ' ':
+			next++
+		case line[0] == '-':
+			at = next
+			next++
+		case line[0] == '+':
+			at = max(next-1, 0)
+		}
+		if at >= 0 && slices.ContainsFunc(other, func(o lineSpan) bool { return spansConflict(lineSpan{at, at}, o) }) {
+			h.hot, h.focus = true, off
+			return
+		}
+		off = end + 1
+	}
+}
+
+// capHunk cuts a hunk to room. A conflicting hunk too long for it keeps its
+// "@@" line and is shown from a few lines before its first conflicting line,
+// rather than from its top.
+func capHunk(h diffHunk, room int) string {
+	const lead = 3 // lines kept ahead of the first conflicting one
+	if len(h.text) <= room {
+		return h.text
+	}
+	head, _, _ := strings.Cut(h.text, "\n")
+	from := h.focus
+	for n := 0; n < lead && from > len(head)+1; n++ {
+		from = strings.LastIndexByte(h.text[:from-1], '\n') + 1
+	}
+	if !h.hot || from <= len(head)+1 {
+		return capText(h.text, room)
+	}
+	const skipped = "… (earlier lines of this hunk omitted)"
+	return head + "\n" + skipped + "\n" + capText(h.text[from:], max(room-len(head)-len(skipped)-2, minDiffPiece))
+}
+
+// focusSection cuts one conflicting file's diff to about room characters. The
+// hunks that conflict with the other pull request's changes (otherSpans) share
+// the room first; hunks that don't are added back, in order, while they fit.
+// Hunks left out are counted where they were. When no hunk can be told to
+// conflict (the other diff didn't come, or the file's conflict was recorded
+// against older commits), the file is cut from its top.
+func focusSection(sec diffSection, otherSpans []lineSpan, room int) string {
+	if len(sec.text) <= room {
+		return sec.text
+	}
+	header, hunks := splitSectionHunks(sec.text)
+	var hot []int
+	for i := range hunks {
+		hunks[i].markConflicting(otherSpans)
+		if hunks[i].hot {
+			hot = append(hot, i)
+		}
+	}
+	if len(hot) == 0 {
+		return capText(sec.text, max(room, minDiffPiece))
+	}
+	room -= len(header) + 1
+	if most := max(room/minDiffPiece, 1); len(hot) > most {
+		hot = hot[:most]
+	}
+	lens := make([]int, len(hot))
+	for n, i := range hot {
+		lens[n] = len(hunks[i].text) + 1
+	}
+	shown := make([]string, len(hunks))
+	keep := make([]bool, len(hunks))
+	for n, share := range fairShares(lens, room) {
+		i := hot[n]
+		shown[i], keep[i] = capHunk(hunks[i], max(share-1, minDiffPiece)), true
+		room -= len(shown[i]) + 1
+	}
+	for i, h := range hunks {
+		if !keep[i] && len(h.text)+1 <= room {
+			shown[i], keep[i] = h.text, true
+			room -= len(h.text) + 1
+		}
+	}
+	var b strings.Builder
+	b.WriteString(header)
+	skipped := 0
+	flush := func() {
+		if skipped > 0 {
+			fmt.Fprintf(&b, "\n… (%d hunk(s) of this file omitted)", skipped)
+			skipped = 0
+		}
+	}
+	for i := range hunks {
+		if !keep[i] {
+			skipped++
+			continue
+		}
+		flush()
+		b.WriteByte('\n')
+		b.WriteString(shown[i])
+	}
+	flush()
 	return b.String()
 }
 

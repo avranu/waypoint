@@ -123,6 +123,11 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 	if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
 		return "Waiting for the agent session working on this pull request's branch to finish."
 	}
+	if j.Source == prReconcileSource {
+		if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
+			return "Waiting for the agent session working on the branch this reconciliation pushes to."
+		}
+	}
 	var busy []string
 	for _, r := range online {
 		why, err := s.runnerBusyWith(ctx, r, j)
@@ -513,6 +518,11 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		}
 		if c.isBabysit {
 			if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+				continue
+			}
+		}
+		if c.source == prReconcileSource {
+			if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
 				continue
 			}
 		}
