@@ -276,17 +276,12 @@ var trustedCursorAuditModels = []AgentModel{
 // audit that differs only in the variant would ask nothing new (Audit
 // #5381.1).
 func auditAskedModel(ran []string, m AgentModel) bool {
-	name := auditModelName(m)
-	trusted := isTrustedCursorModel(m)
+	names := []string{auditModelName(m)}
+	if isTrustedCursorModel(m) {
+		names = auditModelNames(trustedCursorAuditModels)
+	}
 	return slices.ContainsFunc(ran, func(r string) bool {
-		if strings.EqualFold(r, name) {
-			return true
-		}
-		if !trusted {
-			return false
-		}
-		rm, err := parseAuditModel(r)
-		return err == nil && isTrustedCursorModel(rm)
+		return slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(r, n) })
 	})
 }
 
