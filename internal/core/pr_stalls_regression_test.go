@@ -1572,6 +1572,32 @@ func TestBabysitRecoversAgentFixedFindingWithoutNewCommit(t *testing.T) {
 		t.Fatalf("babysit entered needs_person instead of dispatching recovery round: %+v", b)
 	}
 
+	// Audit #5505.1: simulate Round 1 carrying 1.1, marking it fixed without pushing,
+	// and ending; stepping the babysitter must queue Recovery Round 2 whose prompt
+	// includes 1.1 AND the "[marked fixed without a new commit]" guidance.
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'done', finished_at = %d WHERE id = %d`, be.s.nowMS(), jobs[0]))
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.runnerOnline()
+	be.step()
+	jobsAfter := be.jobs()
+	if len(jobsAfter) != 2 {
+		b := be.babysit()
+		t.Fatalf("expected Recovery Round 2 after Round 1 ended without push, got %d jobs (babysit=%s %q)", len(jobsAfter), b.State, b.Wait)
+	}
+	var rawInput string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobsAfter[1]).Scan(&rawInput); err != nil {
+		t.Fatalf("read Round 2 job input: %v", err)
+	}
+	var round2In struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal([]byte(rawInput), &round2In); err != nil {
+		t.Fatalf("unmarshal Round 2 job input: %v", err)
+	}
+	if !strings.Contains(round2In.Prompt, fmt.Sprintf("%d.1", firstID)) || !strings.Contains(round2In.Prompt, "[marked fixed without a new commit]") {
+		t.Fatalf("Recovery Round 2 prompt omitted unverified finding %d.1 or guidance:\n%s", firstID, round2In.Prompt)
+	}
+
 	// Audit #5491.10: verify unverifiedFixRetryable boundary conditions (seen=1, seen=2, pushed).
 	markAt := be.s.now()
 	tf := TodoFinding{CodeAuditFinding: CodeAuditFinding{ID: "1.1", At: &markAt}, UnverifiedFix: true}

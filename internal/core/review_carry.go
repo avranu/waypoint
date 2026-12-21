@@ -379,7 +379,7 @@ func (s *Service) prDiffAtHead(ctx context.Context, cl ForgePRs, f *Forge, repo 
 		return false
 	}
 	if checkDiffRef {
-		if dh, ok := s.Forges.(prDiffHeadChecker); ok {
+		if dh, ok := cl.(prDiffHeadChecker); ok {
 			refSHA, rerr := dh.PRDiffHead(ctx, f, repo, number)
 			if rerr != nil {
 				if !errors.Is(rerr, ErrUnsupported) {

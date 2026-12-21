@@ -376,6 +376,9 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 				}
 				return fmt.Sprintf(`Next: deliverable %q stopped; resolve any open review findings, finish verification, and ship via `+"`"+`wp ship --review %s -m "what you did" --summary "your reply"`+"`"+` (pre-PR review required).`, r.StageName, issueKey)
 			}
+			if RequiresPersonOnFailure(r) {
+				return fmt.Sprintf("Next: a person may abort with `wp stage abort %s -m \"reason\"` or restart with `wp stage start %s`.", issueKey, issueKey)
+			}
 			return fmt.Sprintf("Next: a person may abort with `wp stage abort %s -m \"reason\"` or restart with `wp stage start %s`, or an agent can resolve open findings and ship via `wp ship --review %s`.", issueKey, issueKey, issueKey)
 		}
 	}

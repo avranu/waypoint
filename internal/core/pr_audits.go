@@ -2930,7 +2930,11 @@ func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit
 	}
 
 	add(finishedAudit{id: id, status: status})
-	if peerKey := prAuditPeerKey(reqKey); peerKey != "" {
+	peerKey := prAuditPeerKey(reqKey)
+	if peerKey == "" && ref != "" && strings.Contains(reqKey, ":prior-verify:") {
+		peerKey = fmt.Sprintf(prAuditSecondKey, prID, strings.ToLower(ref))
+	}
+	if peerKey != "" {
 		var peer finishedAudit
 		err = s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a
 			WHERE a.pr_id = ? AND a.purpose = '' AND a.request_key = ? AND a.status IN ('done','failed','limited','cancelled')
