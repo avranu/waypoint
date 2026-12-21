@@ -101,6 +101,7 @@ func (g *shipForge) Branches(context.Context, *Forge, string) ([]ForgeBranch, er
 
 func (g *shipForge) EditPRBase(ctx context.Context, f *Forge, repo string, number int, base string) error {
 	g.sm.Lock()
+	g.baseTries++
 	if g.baseErr != nil {
 		defer g.sm.Unlock()
 		return g.baseErr

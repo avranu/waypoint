@@ -327,6 +327,14 @@ func (s *Service) TriggerPROverlapCheck(ctx context.Context, actor *Actor, prID 
 	return s.ListPROverlaps(ctx, actor, prID)
 }
 
+// overlapDetachClosedRequestSQL is a SET fragment (two placeholders, both the
+// open request state) that detaches a request which is no longer open (answered
+// or dismissed) and clears its throttle, leaving an open request in place. Used
+// when a held row changes stage so the sweep files a fresh request for what the
+// row still holds instead of leaving the old, already-decided one attached.
+const overlapDetachClosedRequestSQL = `next_retry_at = CASE WHEN request_id IS NOT NULL AND EXISTS (SELECT 1 FROM requests q WHERE q.id = pr_overlaps.request_id AND q.state != ?) THEN NULL ELSE next_retry_at END,
+		request_id = CASE WHEN request_id IS NOT NULL AND EXISTS (SELECT 1 FROM requests q WHERE q.id = pr_overlaps.request_id AND q.state != ?) THEN NULL ELSE request_id END`
+
 // DismissPROverlap marks an overlap record dismissed, cancelling any queued or
 // running reconciliation job, closing any open escalation request, and
 // unblocking babysitters and merges on both PRs. Only a person acting directly
@@ -357,10 +365,18 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 	now := s.nowMS()
 	var cancelJobID int64
 	var closeReqID int64
+	// Serialise with finalize / request handlers, which hold this lock.
+	unlock := s.overlapLocks.lock(id)
 	err = s.write(ctx, actor, func(t *tx) error {
 		cur, err := s.prOverlapByID(ctx, t, id)
 		if err != nil {
 			return err
+		}
+		// A final record (reconciled, resolved, failed, already dismissed) is an
+		// audit trail of what happened: only active rows and needs_person holds
+		// can be dismissed.
+		if proverlap.IsTerminal(cur.Status) && cur.Status != proverlap.StatusNeedsPerson {
+			return invalid("PR overlap #%d is already %s; only active or needs_person overlaps can be dismissed", id, cur.Status)
 		}
 		if proverlap.IsActive(cur.Status) && cur.RunnerJobID != 0 {
 			cancelJobID = cur.RunnerJobID
@@ -368,12 +384,15 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 		if cur.RequestID != 0 {
 			closeReqID = cur.RequestID
 		}
-		_, err = t.ExecContext(ctx, `UPDATE pr_overlaps
+		res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 			SET status = ?, runner_job_id = NULL, outcome_note = ?, next_retry_at = NULL, updated_at = ?, resolved_at = ?
-			WHERE id = ?`,
-			proverlap.StatusDismissed, cleanNote, now, now, id)
+			WHERE id = ? AND status = ?`,
+			proverlap.StatusDismissed, cleanNote, now, now, id, cur.Status)
 		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return invalid("PR overlap #%d changed while dismissing; retry", id)
 		}
 		t.audit(AuditEntry{
 			Action: "pr.reconcile", Category: AuditControl, ProjectID: projectID,
@@ -384,6 +403,7 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 			Data: map[string]any{"overlap_id": id, "low_pr_id": cur.LowPRID, "high_pr_id": cur.HighPRID}})
 		return nil
 	})
+	unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -582,20 +602,33 @@ func (s *Service) handleOverlapRequestResolved(ctx context.Context, reqID int64,
 								if cur.Decision != nil {
 									decSummary = cur.Decision.Summary
 								}
-								if rerr := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, decSummary); rerr == nil {
+								// Do not hold the overlap lock across forge I/O: the writes
+								// below are CASes on status/stage/request_id, so a concurrent
+								// finalize that wins the race simply makes them no-ops.
+								unlock()
+								rerr := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, decSummary)
+								unlock = s.overlapLocks.lock(id)
+								now = s.nowMS()
+								if rerr == nil {
 									noteOut := fmt.Sprintf("retargeted #%d onto #%d per request #%d; held protected-file changes still await review", childPR.Number, parentPR.Number, reqID)
+									// The request was answered, so detach it (and any throttle):
+									// the remaining protected-file hold needs a fresh request
+									// (re-filed by the sweep) rather than the decided one.
 									if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-										_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, outcome_note = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
-											proverlap.StageApply, excerpt(noteOut, 500), now, id, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget)
+										_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, request_id = NULL, next_retry_at = NULL, outcome_note = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ? AND request_id = ?`,
+											proverlap.StageApply, excerpt(noteOut, 500), now, id, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget, reqID)
 										return err
 									}); werr != nil {
 										s.log.WarnContext(ctx, "downgrade held-retarget stage after retarget", "overlap", id, "request", reqID, "err", werr)
 									}
 								} else {
 									noteOut := fmt.Sprintf("retarget retry per request #%d failed (hold kept): %v", reqID, rerr)
+									// Throttle: the answered request keeps matching the recovery
+									// sweep, so back off instead of retrying on every tick.
+									retryAt := s.now().Add(prReconcileRetryDelay).UnixMilli()
 									if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-										_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET outcome_note = ?, updated_at = ? WHERE id = ? AND status = ? AND request_id = ?`,
-											excerpt(noteOut, 500), now, id, proverlap.StatusNeedsPerson, reqID)
+										_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET outcome_note = ?, next_retry_at = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ? AND request_id = ?`,
+											excerpt(noteOut, 500), retryAt, now, id, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget, reqID)
 										return err
 									}); werr != nil {
 										s.log.WarnContext(ctx, "record held-retarget retry failure", "overlap", id, "request", reqID, "err", werr)
@@ -1227,8 +1260,8 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 		}
 		if fresh.Status == proverlap.StatusNeedsPerson && (!prEligibleForOverlap(parentPR) || (parentPR != nil && childPR.BaseRef == parentPR.HeadRef)) {
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
-				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
-					proverlap.StageApply, s.nowMS(), fresh.ID, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget)
+				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, `+overlapDetachClosedRequestSQL+`, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
+					proverlap.StageApply, RequestOpen, RequestOpen, s.nowMS(), fresh.ID, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget)
 				return err
 			}); err != nil {
 				s.log.WarnContext(ctx, "preserve held protected-file hold after stack/merge", "overlap", fresh.ID, "err", err)
@@ -1440,11 +1473,14 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 		  AND r.decided_by IS NOT NULL
 		  AND r.state = ?
 		  AND lower(trim(coalesce(r.answer, ''))) IN (?, ?)
+		  AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
+		ORDER BY o.id
 		LIMIT 50`,
 		proverlap.StatusNeedsPerson,
 		RequestAnswered,
 		strings.ToLower(overlapChoiceClearHold),
-		strings.ToLower(overlapChoiceRetryRetarget))
+		strings.ToLower(overlapChoiceRetryRetarget),
+		s.nowMS())
 	if err == nil {
 		type resolvedReq struct {
 			id    int64

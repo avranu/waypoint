@@ -1484,3 +1484,139 @@ func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
 		t.Fatalf("5525.7: heldWait overwrote overlap wait on heldVerified: got %q", b.Wait)
 	}
 }
+
+// heldRetargetNeedsPerson parks a StageHeldRetarget row in needs_person with an
+// open escalation request and returns the overlap and request ids.
+func heldRetargetNeedsPerson(t *testing.T, be *bsEnv, parentNum, childNum int) (ovID, reqID int64) {
+	t.Helper()
+	for _, p := range []ForgePR{
+		{Number: parentNum, Title: "Parent", HeadRef: fmt.Sprintf("feat-%d", parentNum), HeadSHA: fmt.Sprintf("%daaa", parentNum)},
+		{Number: childNum, Title: "Child", HeadRef: fmt.Sprintf("feat-%d", childNum), HeadSHA: fmt.Sprintf("%dbbb", childNum)},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	parent, child := be.pr(parentNum), be.pr(childNum)
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps
+		SET status = ?, stage = ?, action = ?, parent_pr_id = ?, child_pr_id = ?, target_pr_id = ?,
+		    runner_job_id = NULL, outcome_note = 'held protected-file changes', next_retry_at = ?, updated_at = ?
+		WHERE low_pr_id = ? AND high_pr_id = ?`,
+		PROverlapStatusApplying, proverlap.StageHeldRetarget, PROverlapActionStack,
+		parent.ID, child.ID, child.ID, now-1000, now, parent.ID, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	var status, stage string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, status, stage, coalesce(request_id, 0) FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, parent.ID, child.ID).Scan(&ovID, &status, &stage, &reqID); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusNeedsPerson || stage != proverlap.StageHeldRetarget || reqID == 0 {
+		t.Fatalf("setup: status=%q stage=%q req=%d, want needs_person/held_retarget with request", status, stage, reqID)
+	}
+	return ovID, reqID
+}
+
+// 5555.1: a failed "Retry base retarget" answer must back off, not hit the forge
+// on every sweep.
+func TestPROverlapHeldRetargetRetryFailureIsThrottled(t *testing.T) {
+	be := newOverlapEnv(t)
+	ovID, reqID := heldRetargetNeedsPerson(t, be, 320, 321)
+
+	be.sg.baseErr = errors.New("forge down")
+	before := be.sg.baseTries
+	if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", reqID), RequestDecision{Decision: "answer", Text: overlapChoiceRetryRetarget}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	afterAnswer := be.sg.baseTries
+	if afterAnswer == before {
+		t.Fatal("answering the retry choice never tried the retarget")
+	}
+	for i := 0; i < 5; i++ {
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+	}
+	if got := be.sg.baseTries; got != afterAnswer {
+		t.Fatalf("failed retry re-ran on %d sweeps within the backoff window", got-afterAnswer)
+	}
+	// After the window it may try again, once per sweep at most.
+	be.setClock(be.clockNow().Add(prReconcileRetryDelay + time.Minute))
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	if got := be.sg.baseTries; got != afterAnswer+1 {
+		t.Fatalf("tries after backoff = %d, want %d", got, afterAnswer+1)
+	}
+	var status, stage string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage FROM pr_overlaps WHERE id = ?`, ovID).Scan(&status, &stage); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusNeedsPerson || stage != proverlap.StageHeldRetarget {
+		t.Fatalf("after failed retries status=%q stage=%q, want needs_person/held_retarget", status, stage)
+	}
+}
+
+// 5555.2: after a successful retry retarget the row keeps holding the protected-file
+// changes, so it must get a fresh request instead of the already-decided one.
+func TestPROverlapHeldRetargetRetrySuccessRefilesRequest(t *testing.T) {
+	be := newOverlapEnv(t)
+	ovID, reqID := heldRetargetNeedsPerson(t, be, 322, 323)
+
+	if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", reqID), RequestDecision{Decision: "answer", Text: overlapChoiceRetryRetarget}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	var status, stage string
+	var newReq int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage, coalesce(request_id, 0) FROM pr_overlaps WHERE id = ?`, ovID).Scan(&status, &stage, &newReq); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusNeedsPerson || stage != proverlap.StageApply {
+		t.Fatalf("after retry retarget status=%q stage=%q, want needs_person/apply", status, stage)
+	}
+	if newReq == 0 || newReq == reqID {
+		t.Fatalf("request id = %d (old %d), want a freshly filed request", newReq, reqID)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(323)); err != nil || why == "" {
+		t.Fatalf("child lost merge hold: why=%q err=%v", why, err)
+	}
+}
+
+// 5555.3 / c11154: dismissing an already-final overlap must not overwrite it.
+func TestPROverlapDismissRejectsFinalRecords(t *testing.T) {
+	be := newOverlapEnv(t)
+	for _, p := range []ForgePR{
+		{Number: 324, Title: "PR 324", HeadRef: "feat-324", HeadSHA: "324aaa"},
+		{Number: 325, Title: "PR 325", HeadRef: "feat-325", HeadSHA: "325bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	var ovID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps LIMIT 1`).Scan(&ovID); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []string{PROverlapStatusReconciled, PROverlapStatusResolved, PROverlapStatusFailed, PROverlapStatusDismissed} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ?, runner_job_id = NULL, outcome_note = 'original outcome', resolved_at = 1234 WHERE id = ?`, st, ovID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.DismissPROverlap(be.ctx, be.admin, ovID, "late dismiss"); !IsInvalid(err) {
+			t.Fatalf("dismiss of %s overlap err=%v, want invalid", st, err)
+		}
+		var status, note string
+		var resolved int64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, outcome_note, coalesce(resolved_at, 0) FROM pr_overlaps WHERE id = ?`, ovID).Scan(&status, &note, &resolved); err != nil {
+			t.Fatal(err)
+		}
+		if status != st || note != "original outcome" || resolved != 1234 {
+			t.Fatalf("dismiss overwrote %s record: status=%q note=%q resolved=%d", st, status, note, resolved)
+		}
+	}
+}
