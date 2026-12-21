@@ -991,6 +991,99 @@ func (s *Service) reconcileReviewingStages(ctx context.Context) {
 			s.goBG(func() { s.settleStageFromAudit(withoutLineLocks(context.WithoutCancel(ctx)), &st, aid) })
 		}
 	}
+	s.reconcileUncheckedFailedStages(ctx)
+}
+
+// isRecoverableUncheckedArbiterFailure reports whether r stopped in StateFailed
+// solely because the stage arbiter hit a transient/model-routing/strength-mismatch
+// failure without ever completing a substantive judgment (e.g. JOBH-1022 weak
+// gateway model, JOBH-1024 no_model_at_bar cooldown). Direct human failures and
+// substantive arbiter rejections return false.
+func isRecoverableUncheckedArbiterFailure(r StructuredStageRun) bool {
+	if r.State != stages.StateFailed || r.StageID == "ship" || stages.IsPersonStageFailure(r) {
+		return false
+	}
+	for i := len(r.Reflexion) - 1; i >= 0; i-- {
+		e := r.Reflexion[i]
+		if e.Kind != "arbiter" {
+			continue
+		}
+		if e.Decision != arbiterDecisionFail {
+			return false
+		}
+		for _, n := range e.Notes {
+			low := strings.ToLower(n)
+			if !strings.Contains(low, "arbiter did not complete:") {
+				continue
+			}
+			if strings.Contains(low, "is weaker than reviewer") ||
+				strings.Contains(low, "nothing at the quality bar") ||
+				strings.Contains(low, gatewayNoModelAtBar) ||
+				strings.Contains(low, "cooling down") ||
+				strings.Contains(low, "at a limit") ||
+				strings.Contains(low, "rate limit") ||
+				strings.Contains(low, "too many requests") ||
+				strings.Contains(low, "usage exceeded") ||
+				strings.Contains(low, "temporarily unavailable") {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// reconcileUncheckedFailedStages routes non-final stages that previously failed
+// because of an unchecked arbiter routing/outage failure (such as JOBH-1022 and
+// JOBH-1024) to full pre-PR review (StateFallback) so they never stay stranded
+// waiting on a person to run wp stage abort.
+func (s *Service) reconcileUncheckedFailedStages(ctx context.Context) {
+	if s.stages == nil {
+		return
+	}
+	failed, err := s.stages.RecoverableFailedStages(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "structured stage: list recoverable failed stages", "err", err)
+		return
+	}
+	for i := range failed {
+		st := failed[i]
+		if !isRecoverableUncheckedArbiterFailure(st) {
+			continue
+		}
+		runs, lerr := s.stages.ListStages(ctx, st.IssueID)
+		if lerr != nil || len(runs) == 0 {
+			continue
+		}
+		idx := -1
+		for j := range runs {
+			if runs[j].ID == st.ID && runs[j].State == stages.StateFailed {
+				idx = j
+				break
+			}
+		}
+		if idx < 0 || idx == len(runs)-1 {
+			continue
+		}
+		iss, ierr := s.issueByID(ctx, s.db.R, st.IssueID, false)
+		if ierr != nil || iss == nil {
+			continue
+		}
+		p, perr := s.projectByID(ctx, s.db.R, st.ProjectID)
+		if perr != nil || p == nil {
+			continue
+		}
+		var aid int64
+		if runs[idx].AuditID != nil {
+			aid = *runs[idx].AuditID
+		}
+		why := "recovered from unchecked stage arbiter failure; routed to full pre-PR review via wp ship --review"
+		if _, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), p, iss, runs, idx, runs[idx], aid, 0, why, "", "", s.now().UTC(), stages.StateFailed); ferr != nil {
+			s.log.WarnContext(ctx, "structured stage: recover unchecked failed stage", "issue", iss.Key, "stage", st.StageID, "err", ferr)
+		} else {
+			s.log.InfoContext(ctx, "structured stage: auto-recovered unchecked failed stage to fallback_ship", "issue", iss.Key, "stage", st.StageID)
+		}
+	}
 }
 
 // orphanStageAuditAge is how long a queued stage review may go without a
@@ -1492,6 +1585,10 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 }
 
 func (s *Service) fallbackStageToShipReview(ctx context.Context, actor *Actor, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, auditID int64, findingsCount int, why, guidance, model string, now time.Time) (*StageFinishResult, error) {
+	return s.fallbackStageToShipReviewFrom(ctx, actor, p, iss, runs, idx, cur, auditID, findingsCount, why, guidance, model, now, stages.StateReviewing)
+}
+
+func (s *Service) fallbackStageToShipReviewFrom(ctx context.Context, actor *Actor, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, auditID int64, findingsCount int, why, guidance, model string, now time.Time, expectedState string) (*StageFinishResult, error) {
 	notes := []string{why}
 	if guidance != "" {
 		notes = append(notes, guidance)
@@ -1506,7 +1603,8 @@ func (s *Service) fallbackStageToShipReview(ctx context.Context, actor *Actor, p
 		At:       now.UnixMilli(),
 	})
 	var nextShipStage *StructuredStageRun
-	if lastIdx := len(runs) - 1; lastIdx > idx && (runs[lastIdx].StageID == "ship" || lastIdx == len(runs)-1) && !runs[lastIdx].ReviewEnabled && runs[lastIdx].State == stages.StatePending {
+	if lastIdx := len(runs) - 1; lastIdx > idx && (runs[lastIdx].StageID == "ship" || lastIdx == len(runs)-1) && !runs[lastIdx].ReviewEnabled &&
+		(runs[lastIdx].State == stages.StatePending || (expectedState == stages.StateFailed && runs[lastIdx].State == stages.StateSkipped)) {
 		ship := runs[lastIdx]
 		ship.State = stages.StateWorking
 		ship.Repo = kernel.FirstNonEmpty(ship.Repo, cur.Repo)
@@ -1521,9 +1619,10 @@ func (s *Service) fallbackStageToShipReview(ctx context.Context, actor *Actor, p
 			ship.SessionID = cur.SessionID
 		}
 		ship.StartedAt = &now
+		ship.FinishedAt = nil
 		nextShipStage = &ship
 	}
-	ok, err := s.stages.FallbackStage(ctx, actor, cur, nextShipStage, why, 1, findingsCount, stages.StateReviewing)
+	ok, err := s.stages.FallbackStage(ctx, actor, cur, nextShipStage, why, 1, findingsCount, expectedState)
 	if err != nil {
 		return nil, err
 	}
@@ -2411,8 +2510,9 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 	if iss.Status.Category != CatTodo {
 		return true, false, failed
 	}
-	// A blind failure is reserved for a person; an agent reclaim never clears it.
-	if failed.Blind {
+	// A direct person's explicit rejection stays reserved for a person; an
+	// automated stage failure (blind or visible) can be auto-recovered on reclaim.
+	if stages.IsPersonStageFailure(*failed) {
 		return true, false, failed
 	}
 	adoptingReservation := false
@@ -2517,6 +2617,73 @@ func (s *Service) stageBlocksTake(ctx context.Context, iss *Issue) bool {
 		}
 	}
 	return false
+}
+
+// tryRecoverFailedStageForShip lets an agent autonomously recover a failed
+// intermediate (non-ship) structured stage during `wp ship` by routing it to
+// StateFallback (forcing full pre-PR adversarial review) once all findings on
+// the failed stage's review audit are resolved. Direct person stage rejections
+// and failed final ship stages remain human-gated, and --skip-review is refused.
+func (s *Service) tryRecoverFailedStageForShip(ctx context.Context, actor *Actor, p *Project, iss *Issue, reviewMode string) (recovered bool, blockMsg string) {
+	if s.stages == nil || iss == nil || iss.ID == 0 || isDirectPerson(actor) {
+		return false, ""
+	}
+	runs, err := s.stages.ListStages(ctx, iss.ID)
+	if err != nil || len(runs) == 0 {
+		return false, ""
+	}
+	idx := -1
+	for i := range runs {
+		if runs[i].State == stages.StateFailed {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, ""
+	}
+	cur := runs[idx]
+	if cur.StageID == "ship" || stages.IsPersonStageFailure(cur) {
+		return false, ""
+	}
+	if reviewMode == ShipSkip {
+		return false, fmt.Sprintf("Cannot ship %s with --skip-review after stage %q stopped: resolve any open findings and ship via `wp ship --review %s -m \"what you did\" --summary \"your reply\"`.", iss.Key, cur.StageName, iss.Key)
+	}
+	// Collect the failed stage's audit ID (direct AuditID or newest review audit
+	// recorded in Reflexion) and verify no open findings remain before falling back.
+	var auditID int64
+	if cur.AuditID != nil && *cur.AuditID > 0 {
+		auditID = *cur.AuditID
+	}
+	if auditID == 0 {
+		for i := len(cur.Reflexion) - 1; i >= 0; i-- {
+			if cur.Reflexion[i].AuditID > 0 {
+				auditID = cur.Reflexion[i].AuditID
+				break
+			}
+		}
+	}
+	if auditID > 0 {
+		todo, terr := s.findingsToDo(ctx, auditID, false)
+		if terr != nil {
+			return false, fmt.Sprintf("Cannot ship %s yet: couldn't read review audit #%d for stopped stage %q; try again.", iss.Key, auditID, cur.StageName)
+		}
+		if len(todo) > 0 {
+			ids := make([]string, 0, len(todo))
+			for _, f := range todo {
+				ids = append(ids, f.ID)
+			}
+			return false, fmt.Sprintf("Cannot ship %s yet: stage %q stopped with %d open review finding(s) (%s); fix or mark them with `wp audit mark ID fixed|rejected -m WHY`, then ship via `wp ship --review %s`.",
+				iss.Key, cur.StageName, len(ids), strings.Join(ids, ", "), iss.Key)
+		}
+	}
+	why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", cur.StageName)
+	if _, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), p, iss, runs, idx, cur, auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed); ferr != nil {
+		s.log.WarnContext(ctx, "structured stage: recover failed stage on ship", "issue", iss.Key, "stage", cur.StageID, "err", ferr)
+		return false, ""
+	}
+	s.log.InfoContext(ctx, "structured stage: recovered failed stage on ship to fallback_ship", "issue", iss.Key, "stage", cur.StageID)
+	return true, ""
 }
 
 // checkStructuredShipGate blocks premature `wp ship` or `wp done` while an

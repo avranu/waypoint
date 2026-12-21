@@ -2,6 +2,8 @@ package core
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -1020,5 +1022,110 @@ func TestUnsavedReviewAgainForgetsTheHead(t *testing.T) {
 	got := pe.drain()
 	if len(got) != 1 || (got[0].Status == "skipped" && strings.HasPrefix(got[0].Summary, carriedPrefix)) || len(pe.llm.calls) == calls {
 		t.Fatalf("merge-only push carried the review: %+v, %d model calls", got, len(pe.llm.calls)-calls)
+	}
+}
+
+// WP-2567: a multi-commit forward push (old -> mid -> new) must never be
+// misclassified as a single-parent rebase carry even if the forge serves the
+// stale diff of the previous head right after the push.
+func TestMultiCommitForwardPushNeverCarriesEvenWithStaleDiff(t *testing.T) {
+	pe := newPREnv(t, "forgejo")
+	pr := reviewedFirst(t, pe)
+	// Simulate Forgejo serving the stale diff of 1111111aaaa for 2222222bbbb.
+	pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+	pe.fg.parents = map[string][]string{
+		"2222222bbbb": {"mid00001111"},
+		"mid00001111": {"1111111aaaa"},
+	}
+	calls := len(pe.llm.calls)
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	got := pe.settle()
+	if len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
+		t.Fatalf("multi-commit forward push carried unexpectedly: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+	}
+	if sha, _ := carriedAt(t, pe); sha != "" {
+		t.Errorf("carried_sha = %q, want empty on multi-commit forward push", sha)
+	}
+}
+
+// WP-2567: on Forgejo/Gitea, GET /pulls/{n}.diff reads refs/pull/{n}/head
+// which updates asynchronously behind GET /pulls/{n}. When refs/pull/{n}/head
+// still lags at the old head, neither a merge nor a genuine rebase may carry;
+// once the pull diff ref catches up, a clean same-diff carry succeeds.
+func TestForgejoStalePullDiffRefPreventsCarry(t *testing.T) {
+	for name, parents := range map[string][]string{
+		"merge":  {"1111111aaaa", "basebase01"},
+		"rebase": {"basebase01"},
+	} {
+		t.Run(name+" lagging ref does not carry", func(t *testing.T) {
+			pe := newPREnv(t, "forgejo")
+			pr := reviewedFirst(t, pe)
+			pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+			pe.fg.parents = map[string][]string{"2222222bbbb": parents}
+			pe.fg.diffHead = map[int]string{pr.Number: "1111111aaaa"} // refs/pull/N/head still stale
+			calls := len(pe.llm.calls)
+			pr.HeadSHA = "2222222bbbb"
+			pe.pullHook("synchronize", pr)
+			got := pe.settle()
+			if len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
+				t.Fatalf("%s with stale refs/pull/N/head carried unexpectedly: %+v", name, got)
+			}
+			if sha, _ := carriedAt(t, pe); sha != "" {
+				t.Errorf("%s carried_sha = %q, want empty while pull diff ref lags", name, sha)
+			}
+		})
+
+		t.Run(name+" fresh ref carries", func(t *testing.T) {
+			pe := newPREnv(t, "forgejo")
+			pr := reviewedFirst(t, pe)
+			pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+			pe.fg.parents = map[string][]string{"2222222bbbb": parents}
+			pe.fg.diffHead = map[int]string{pr.Number: "2222222bbbb"} // refs/pull/N/head caught up
+			calls := len(pe.llm.calls)
+			pr.HeadSHA = "2222222bbbb"
+			pe.pullHook("synchronize", pr)
+			got := pe.settle()
+			if len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") || len(pe.llm.calls) != calls {
+				t.Fatalf("%s with caught-up refs/pull/N/head did not carry: %+v, calls=%d", name, got, len(pe.llm.calls)-calls)
+			}
+			if sha, _ := carriedAt(t, pe); sha != "2222222bbbb" {
+				t.Errorf("%s carried_sha = %q, want 2222222bbbb", name, sha)
+			}
+		})
+	}
+}
+
+// TestPRDiffHeadParsesForgejoRef checks httpForgeClient.PRDiffHead against
+// Forgejo's /git/refs/pull/{n}/head array and object shapes and confirms
+// GitHub/GitLab return ErrUnsupported.
+func TestPRDiffHeadParsesForgejoRef(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/me/app/git/refs/pull/479/head" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	cl := &httpForgeClient{http: srv.Client()}
+	fj := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+	body = `[{"ref":"refs/pull/479/head","object":{"type":"commit","sha":"7506dec4d0ad8804a8621f6032815332d1ad9760"}}]`
+	got, err := cl.PRDiffHead(t.Context(), fj, "me/app", 479)
+	if err != nil || got != "7506dec4d0ad8804a8621f6032815332d1ad9760" {
+		t.Fatalf("PRDiffHead array = (%q, %v), want 7506dec...", got, err)
+	}
+
+	body = `{"ref":"refs/pull/479/head","object":{"type":"commit","sha":"cabc3a01111"}}`
+	got, err = cl.PRDiffHead(t.Context(), fj, "me/app", 479)
+	if err != nil || got != "cabc3a01111" {
+		t.Fatalf("PRDiffHead object = (%q, %v), want cabc3a01111", got, err)
+	}
+
+	if _, err := cl.PRDiffHead(t.Context(), &Forge{Kind: "github", BaseURL: srv.URL}, "me/app", 479); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("PRDiffHead github err = %v, want ErrUnsupported", err)
 	}
 }

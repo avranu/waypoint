@@ -571,9 +571,9 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 	trimmedReason := strings.TrimSpace(reason)
 	updated := false
 	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var prevState string
 		if len(expectedStates) > 0 {
-			var curState string
-			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&curState); err != nil {
+			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&prevState); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -581,7 +581,7 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 			}
 			matched := false
 			for _, es := range expectedStates {
-				if curState == es {
+				if prevState == es {
 					matched = true
 					break
 				}
@@ -604,7 +604,7 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, nextShipStage.ID).Scan(&nextCur); err != nil {
 				return err
 			}
-			if nextCur != StatePending {
+			if nextCur != StatePending && (prevState != StateFailed || nextCur != StateSkipped) {
 				return kernel.Invalid("next stage %q changed state concurrently", nextShipStage.StageName)
 			}
 			if st.DecisionID != nil {
@@ -628,10 +628,10 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 			}
 			nres, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 				state = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
-				reflexion_json = ?, session_id = ?, started_at = ?, updated_at = ?
+				reflexion_json = ?, session_id = ?, started_at = ?, finished_at = NULL, updated_at = ?
 				WHERE id = ? AND state = ?`,
 				StateWorking, NormalizeRepo(nextShipStage.Repo), strings.TrimSpace(nextShipStage.Branch), strings.TrimSpace(nextShipStage.Worktree),
-				strings.TrimSpace(nextShipStage.ArtifactRef), string(nextRefJSON), nextShipStage.SessionID, startedMS, now, nextShipStage.ID, StatePending)
+				strings.TrimSpace(nextShipStage.ArtifactRef), string(nextRefJSON), nextShipStage.SessionID, startedMS, now, nextShipStage.ID, nextCur)
 			if err != nil {
 				return err
 			}
@@ -664,6 +664,12 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 			}
 		}
 		if st.DecisionID != nil && *st.DecisionID > 0 {
+			if prevState == StateFailed {
+				if _, err := t.ExecContext(ctx, `UPDATE structured_decisions SET outcome = '', completed_at = NULL WHERE id = ? AND outcome = ?`,
+					*st.DecisionID, OutcomeFailed); err != nil {
+					return err
+				}
+			}
 			if err := updateDecisionOutcomeTx(ctx, t, *st.DecisionID, "", addRounds, addFindings, now); err != nil {
 				return err
 			}
@@ -837,6 +843,28 @@ func (s *Store) ReconcilableReviewingStages(ctx context.Context) ([]StageRun, er
 		JOIN code_audits a ON a.id = s.audit_id
 		WHERE s.state = ? AND s.audit_id IS NOT NULL AND a.status NOT IN ('queued', 'running')
 		ORDER BY s.updated_at ASC LIMIT 50`, StateReviewing)
+	if err != nil {
+		return nil, err
+	}
+	return scanStages(rows)
+}
+
+// RecoverableFailedStages returns non-ship stages currently in StateFailed on
+// open (non-done, non-canceled) issues so the reconciler can route unchecked
+// arbiter/infra failures to full pre-PR review instead of leaving tasks
+// stranded waiting on a person.
+func (s *Store) RecoverableFailedStages(ctx context.Context) ([]StageRun, error) {
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT `+prefixedStageCols+` FROM structured_stage_runs s
+		JOIN issues i ON i.id = s.issue_id
+		JOIN statuses st ON st.id = i.status_id
+		WHERE s.state = ? AND s.stage_id != 'ship'
+			AND st.category NOT IN ('done', 'canceled')
+			AND s.id = (
+				SELECT s2.id FROM structured_stage_runs s2
+				WHERE s2.issue_id = s.issue_id AND s2.state = ?
+				ORDER BY s2.id DESC LIMIT 1
+			)
+		ORDER BY s.updated_at ASC LIMIT 50`, StateFailed, StateFailed)
 	if err != nil {
 		return nil, err
 	}

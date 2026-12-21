@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -275,12 +276,16 @@ func classifyTransientArbiterError(err error, attempts []ModelAttempt, now time.
 		var me *modelError
 		if errors.As(err, &me) {
 			m := strings.ToLower(me.Error())
-			if !strings.Contains(m, "not found") && !strings.Contains(m, "unknown model") && !strings.Contains(m, "no such model") &&
-				(strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") ||
-					strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded") ||
-					strings.Contains(m, "overloaded") || strings.Contains(m, "upstream request failed") ||
-					strings.Contains(m, "capacity") || strings.Contains(m, "bad gateway") ||
-					strings.Contains(m, "temporarily unavailable")) {
+			if strings.EqualFold(me.code, gatewayNoModelAtBar) ||
+				(!strings.Contains(m, "not found") && !strings.Contains(m, "unknown model") && !strings.Contains(m, "no such model") &&
+					(strings.Contains(m, gatewayNoModelAtBar) || strings.Contains(m, "nothing at the quality bar") ||
+						strings.Contains(m, "no model at the") || strings.Contains(m, "cooling down") ||
+						strings.Contains(m, "at a limit") || strings.Contains(m, "rate limit") ||
+						strings.Contains(m, "too many requests") || strings.Contains(m, "quota") ||
+						strings.Contains(m, "usage exceeded") || strings.Contains(m, "overloaded") ||
+						strings.Contains(m, "upstream request failed") || strings.Contains(m, "capacity") ||
+						strings.Contains(m, "bad gateway") || strings.Contains(m, "temporarily unavailable") ||
+						strings.Contains(m, "try again") || strings.Contains(m, "retry after"))) {
 				return true, now.Add(defaultArbiterRetryBackoff)
 			}
 		} else {
@@ -324,17 +329,34 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
+	revStrength := currentVersion(strength.Parse(reviewerModel, ""))
+	gwID := s.gatewayID(ctx)
 	chain := make([]ChainModel, 0, len(rawChain))
+	var skippedWeakWhy string
 	for _, m := range rawChain {
 		if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, authorModel) {
 			continue
 		}
+		// Skip concrete static models already known to be weaker than the
+		// reviewer so a stronger fallback later in the chain gets a turn.
+		if gwID == 0 || m.ProviderID != gwID {
+			if parsed := currentVersion(strength.Parse(m.Model, "")); parsed.Known() {
+				if v, reason := strength.Compare(parsed, revStrength); v == strength.Weaker {
+					skippedWeakWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", m.Model, reviewerModel, reason)
+					continue
+				}
+			}
+		}
 		chain = append(chain, m)
 	}
 	if len(chain) == 0 {
+		why := "no cross-family arbiter model available in review chain"
+		if skippedWeakWhy != "" {
+			why = skippedWeakWhy
+		}
 		return stageArbiterVerdict{
 			decision:  arbiterDecisionFail,
-			why:       "no cross-family arbiter model available in review chain",
+			why:       why,
 			unchecked: true,
 		}
 	}
@@ -358,54 +380,100 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 
 	// Explicitly exclude the author's family at the gateway and set a strength
 	// floor so the gateway never serves an unranked free model (WP-2353, WP-2521).
-	callCtx := withGatewayExclude(
-		withGatewayRouting(aiContext(ctx, "stage_arbiter"), stageArbiterRouting(cur.ID, reviewerModel)),
-		gatewayExcludeFor(authorModel),
-	)
+	routing := stageArbiterRouting(cur.ID, reviewerModel)
+	baseCtx := withGatewayExclude(aiContext(ctx, "stage_arbiter"), gatewayExcludeFor(authorModel))
 	if tc := s.stageArbiterTools(ctx, p, cur, diff); tc != nil {
-		callCtx = withNoToolSystem(withLLMTools(callCtx, tc), stageArbiterSystem)
+		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), stageArbiterSystem)
 	}
 
-	var ans stageArbiterAnswer
-	used, attempts, err := s.runChain(callCtx, chain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
-	if err != nil {
-		transient, retryAfter := classifyTransientArbiterError(err, attempts, s.now().UTC())
-		return stageArbiterVerdict{
-			decision:   arbiterDecisionFail,
-			why:        "stage arbiter call failed: " + kernel.Excerpt(err.Error(), 200),
-			unchecked:  true,
-			transient:  transient,
-			retryAfter: retryAfter,
+	const maxArbiterQualifyAttempts = 4
+	activeChain := slices.Clone(chain)
+	var excludedExact []string
+	var lastRejectedModel, lastRejectedWhy string
+	retriedWeakGateway := false
+
+	for attempt := 0; attempt < maxArbiterQualifyAttempts && len(activeChain) > 0; attempt++ {
+		iterRouting := *routing
+		callCtx := withGatewayRouting(baseCtx, &iterRouting)
+		if len(excludedExact) > 0 {
+			callCtx = withGatewayExcludeExact(callCtx, excludedExact)
+		}
+
+		var ans stageArbiterAnswer
+		used, attempts, err := s.runChain(callCtx, activeChain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
+		if err != nil {
+			transient, retryAfter := classifyTransientArbiterError(err, attempts, s.now().UTC())
+			if !transient && retriedWeakGateway {
+				transient = true
+				retryAfter = s.now().UTC().Add(defaultArbiterRetryBackoff)
+			}
+			return stageArbiterVerdict{
+				decision:   arbiterDecisionFail,
+				why:        "stage arbiter call failed: " + kernel.Excerpt(err.Error(), 200),
+				unchecked:  true,
+				transient:  transient,
+				retryAfter: retryAfter,
+			}
+		}
+
+		rejectWhy := ""
+		if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, authorModel) {
+			rejectWhy = fmt.Sprintf("arbiter answered from author's model family (%s)", used.Model)
+		} else {
+			arbStrength := currentVersion(strength.Parse(used.Model, ""))
+			if !arbStrength.Known() {
+				_, reason := strength.Compare(arbStrength, revStrength)
+				rejectWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason)
+			} else if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
+				rejectWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason)
+			}
+		}
+		if rejectWhy == "" {
+			return ans.settle(used.Model, canRetry, canFallback)
+		}
+
+		lastRejectedModel, lastRejectedWhy = used.Model, rejectWhy
+		if used.Model != "" && !slices.Contains(excludedExact, used.Model) {
+			excludedExact = append(excludedExact, used.Model)
+		}
+		fromGateway := gwID != 0 && used.ProviderID == gwID
+		if fromGateway {
+			retriedWeakGateway = true
+			// If the gateway served a model that Waypoint ranks below the bar
+			// (e.g. Tier-1 deepseek-flash against trustedAuditBar), raise the
+			// gateway bar to Tier-3 flagship on retry so it selects a stronger model.
+			if routing.weakest == trustedAuditBar || routing.weakest == reviewFloorBar {
+				routing.weakest = "gemini-4-neon"
+			}
+		} else {
+			// Remove the static entry that answered weakly and try remaining entries.
+			next := activeChain[:0]
+			removed := false
+			for _, m := range activeChain {
+				if !removed && m.ProviderID == used.ProviderID && (m.Model == used.Model || strings.EqualFold(m.Model, used.Model)) {
+					removed = true
+					continue
+				}
+				next = append(next, m)
+			}
+			if !removed && len(next) > 0 {
+				next = next[1:]
+			}
+			activeChain = next
 		}
 	}
-	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, authorModel) {
-		return stageArbiterVerdict{
-			decision:  arbiterDecisionFail,
-			model:     used.Model,
-			why:       fmt.Sprintf("arbiter answered from author's model family (%s)", used.Model),
-			unchecked: true,
-		}
+
+	verdict := stageArbiterVerdict{
+		decision:  arbiterDecisionFail,
+		model:     lastRejectedModel,
+		why:       kernel.FirstNonEmpty(lastRejectedWhy, "no qualifying cross-family arbiter model answered"),
+		unchecked: true,
 	}
-	arbStrength := currentVersion(strength.Parse(used.Model, ""))
-	revStrength := currentVersion(strength.Parse(reviewerModel, ""))
-	if !arbStrength.Known() {
-		_, reason := strength.Compare(arbStrength, revStrength)
-		return stageArbiterVerdict{
-			decision:  arbiterDecisionFail,
-			model:     used.Model,
-			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
-			unchecked: true,
-		}
+	if retriedWeakGateway {
+		verdict.transient = true
+		verdict.retryAfter = s.now().UTC().Add(defaultArbiterRetryBackoff)
 	}
-	if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
-		return stageArbiterVerdict{
-			decision:  arbiterDecisionFail,
-			model:     used.Model,
-			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
-			unchecked: true,
-		}
-	}
-	return ans.settle(used.Model, canRetry, canFallback)
+	return verdict
 }
 
 func (s *Service) buildStageArbiterPrompt(ctx context.Context, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, reviewerModel string, auditID int64, findings []string, canRetry, canFallback bool) (string, string) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -910,11 +911,12 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 		t.Fatalf("post-ship fallback FinishStageRefusal must report already complete, got %q", msg)
 	}
 
-	// 3. R-675: Failed blind stage gate refusal gives concrete agent guidance for blind
-	// callers and direct person abort/restart commands for direct humans.
+	// 3. R-675: Failed blind intermediate stage gives agent-actionable ship --review
+	// recovery guidance (never forcing wp request ask for an automated stop), while
+	// direct human rejections keep person escalation and direct humans see abort/restart.
 	gateFailed := EvaluateShipGate(failedRuns, "WP-2396", true)
-	if !strings.Contains(gateFailed, "wp stage status WP-2396") || !strings.Contains(gateFailed, "wp request ask") {
-		t.Fatalf("R-675: failed blind ship gate must give concrete recovery guidance, got %q", gateFailed)
+	if !strings.Contains(gateFailed, "wp ship --review WP-2396") || strings.Contains(gateFailed, "wp request ask") {
+		t.Fatalf("R-675: failed blind ship gate must give agent-actionable wp ship --review guidance, got %q", gateFailed)
 	}
 	if strings.Contains(strings.ToLower(gateFailed), "unblock the stage") {
 		t.Fatalf("R-675: must never emit generic unblock ask: %q", gateFailed)
@@ -924,8 +926,21 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 		t.Fatalf("failed blind ship gate for direct person must show abort/restart, got %q", gateFailedPerson)
 	}
 	guideFailed := StatusGuidance([]StageRun{vis}, "WP-2396")
-	if !strings.Contains(guideFailed, "wp request ask") || !strings.Contains(guideFailed, "concrete options") {
-		t.Fatalf("R-675: blind failed status guidance must direct to concrete wp request ask, got %q", guideFailed)
+	if !strings.Contains(guideFailed, "wp ship --review WP-2396") || strings.Contains(guideFailed, "wp request ask") {
+		t.Fatalf("R-675: automated blind failed status guidance must direct to wp ship --review, got %q", guideFailed)
+	}
+	personFailedRuns := slices.Clone(failedRuns)
+	personFailedRuns[0].Reflexion = []ReflexionEntry{{Round: 3, Model: "person:jess", Findings: 1, Notes: []string{"Reject"}}}
+	personVis := personFailedRuns[0]
+	personVis.ActionHint = ComputeActionHint(personFailedRuns, personVis)
+	if personVis.ActionHint != ActionHintPersonStop {
+		t.Fatalf("direct human failed stage must compute ActionHint=%q, got %q", ActionHintPersonStop, personVis.ActionHint)
+	}
+	if pg := EvaluateShipGate(personFailedRuns, "WP-2396", true); !strings.Contains(pg, "wp request ask") {
+		t.Fatalf("direct human failed blind ship gate must require human direction, got %q", pg)
+	}
+	if pg := StatusGuidance([]StageRun{personVis}, "WP-2396"); !strings.Contains(pg, "wp request ask") || !strings.Contains(pg, "concrete options") {
+		t.Fatalf("direct human failed blind status guidance must direct to concrete wp request ask, got %q", pg)
 	}
 
 	// 4. Blind sanitized single-stage views with ActionHint match exact server gate semantics:
@@ -1001,8 +1016,11 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if msg := FinishStageRefusal(fbNoShip, "WP-2521", true); !strings.Contains(msg, "wp ship --review WP-2521") {
 		t.Fatalf("fallback FinishStageRefusal: %q", msg)
 	}
-	if msg := FinishStageRefusal(failedRuns, "WP-2521", true); !strings.Contains(msg, "wp stage status WP-2521") || !strings.Contains(msg, "wp request ask") {
+	if msg := FinishStageRefusal(failedRuns, "WP-2521", true); !strings.Contains(msg, "wp ship --review WP-2521") || strings.Contains(msg, "wp request ask") {
 		t.Fatalf("failed blind FinishStageRefusal: %q", msg)
+	}
+	if msg := FinishStageRefusal(personFailedRuns, "WP-2521", true); !strings.Contains(msg, "wp stage status WP-2521") || !strings.Contains(msg, "wp request ask") {
+		t.Fatalf("person-failed blind FinishStageRefusal: %q", msg)
 	}
 	if msg := FinishStageRefusal(skippedTerminalOnly, "WP-2521", true); !strings.Contains(msg, "wp ship WP-2521") {
 		t.Fatalf("completed/skipped FinishStageRefusal: %q", msg)

@@ -1011,7 +1011,7 @@ func (s *Service) unsettledParkWork(ctx context.Context, pr *PullRequest, commen
 	}
 	openFindings = findings
 	if len(findings) > 0 {
-		if todo, err := s.auditTodoErr(ctx, pr.ID); err == nil {
+		if todo, err := s.auditTodoWithUnverifiedErr(ctx, pr.ID); err == nil {
 			rows, rerr := s.db.R.QueryContext(ctx, `SELECT f.audit_id, f.ordinal FROM code_audit_findings f
 				JOIN code_audits a ON a.id = f.audit_id WHERE a.pr_id = ?`, pr.ID)
 			if rerr == nil {
@@ -1235,7 +1235,7 @@ func (s *Service) openAmong(ctx context.Context, pr *PullRequest, ids []string) 
 			open[rc.Ref] = true
 		}
 	}
-	todo, err := s.auditTodoErr(ctx, pr.ID)
+	todo, err := s.auditTodoWithUnverifiedErr(ctx, pr.ID)
 	if err != nil {
 		return nil, false
 	}

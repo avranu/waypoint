@@ -240,7 +240,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 	}
 	var findings []string
 	if auditHoldReason(b.Wait) {
-		for _, f := range s.auditTodo(ctx, pr.ID) {
+		for _, f := range s.auditTodoWithUnverified(ctx, pr.ID) {
 			findings = append(findings, f.ID)
 		}
 	}

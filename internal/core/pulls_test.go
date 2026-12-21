@@ -264,21 +264,24 @@ func TestPRHelpers(t *testing.T) {
 // prForge adds pull requests to memForge.
 type prForge struct {
 	*memForge
-	mu        sync.Mutex
-	prs       map[string]*ForgePR
-	diffs     map[string]string
-	diffErr   map[string]error
-	files     map[string]string
-	reviews   map[string][]ForgeComment
-	lines     [][]LineComment
-	reactions []string
-	refuse    bool
-	tokens    []string
-	listed    []*ForgePR
-	listErr   error
-	ownLogin  string
-	parents   map[string][]string
-	afterDiff func()
+	mu          sync.Mutex
+	prs         map[string]*ForgePR
+	diffs       map[string]string
+	diffErr     map[string]error
+	files       map[string]string
+	reviews     map[string][]ForgeComment
+	lines       [][]LineComment
+	reactions   []string
+	refuse      bool
+	tokens      []string
+	listed      []*ForgePR
+	listErr     error
+	ownLogin    string
+	parents     map[string][]string
+	containsErr error
+	diffHead    map[int]string
+	diffHeadErr error
+	afterDiff   func()
 }
 
 func (p *prForge) CommitParents(ctx context.Context, f *Forge, repo, sha string) ([]string, error) {
@@ -288,6 +291,38 @@ func (p *prForge) CommitParents(ctx context.Context, f *Forge, repo, sha string)
 		return append([]string(nil), ps...), nil
 	}
 	return nil, fmt.Errorf("no commit %s", sha)
+}
+
+func (p *prForge) Contains(ctx context.Context, f *Forge, repo, sha, headSHA string) (bool, error) {
+	p.mu.Lock()
+	cerr := p.containsErr
+	parents := make(map[string][]string, len(p.parents))
+	for k, v := range p.parents {
+		parents[k] = append([]string(nil), v...)
+	}
+	p.mu.Unlock()
+	if cerr != nil {
+		return false, cerr
+	}
+	return dagContains(parents)(sha, headSHA)
+}
+
+func (p *prForge) PRDiffHead(ctx context.Context, f *Forge, repo string, number int) (string, error) {
+	if f.Kind == "github" || f.Kind == "gitlab" {
+		return "", ErrUnsupported
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.diffHeadErr != nil {
+		return "", p.diffHeadErr
+	}
+	if sha, ok := p.diffHead[number]; ok {
+		return sha, nil
+	}
+	if pr := p.prs[mk(f, repo, number)]; pr != nil {
+		return pr.HeadSHA, nil
+	}
+	return "", fmt.Errorf("no pull ref for #%d", number)
 }
 
 func newPRForge() *prForge {

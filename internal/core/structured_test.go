@@ -3017,42 +3017,43 @@ func TestStructuredStaleFailedReclaimAndSurfacingWP2353(t *testing.T) {
 	})
 }
 
+func setupBlindMaxRound(t *testing.T, stageSpecs []StructuredStageSpec, authorModel string) (*apEnv, *IssueDetail, *Actor, int64) {
+	t.Helper()
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	attachTestRepo(t, e, a.p, "robin/app")
+	setSessionIdentity(t, e, a.session, "anthropic/"+authorModel, authorModel)
+
+	cfg := stages.DefaultConfig()
+	cfg.Stages = stageSpecs
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "WP-2521 stage test", Agent: "claude"})
+	author := &Actor{User: e.admin.User, Agent: "anthropic/" + authorModel, Session: a.session}
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, author, a.p.Key, iss.Key, "robin/app", "", ""); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := e.s.FinishStructuredStage(e.ctx, author, a.p.Key, iss.Key, StageFinishInput{PlanText: "## Plan\nConcrete steps.", Summary: "Plan ready"}); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	audID := activeStageAuditID(t, e, iss.ID)
+	e.s.Wait()
+	return a, iss, author, audID
+}
+
+func planShipSpecs() []StructuredStageSpec {
+	return []StructuredStageSpec{
+		{ID: "plan", Name: "Plan", Enabled: true, Blind: true, NonDiffReview: true, ReviewEnabled: true, MaxReviewRounds: 1},
+		{ID: "implement", Name: "Implement", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 2},
+		{ID: "ship", Name: "Verify & Ship", Enabled: true, Blind: true, ReviewEnabled: false},
+	}
+}
+
 // WP-2521: Behavioral regression tests reproducing live deadlocks R-671 (WP-1400),
 // R-672 (WP-2394), and R-675 (WP-2396) across the public structured stage surface.
 func TestWP2521StageGateDeadlocks(t *testing.T) {
-	setupBlindMaxRound := func(t *testing.T, stageSpecs []StructuredStageSpec, authorModel string) (*apEnv, *IssueDetail, *Actor, int64) {
-		t.Helper()
-		a := newAPEnv(t)
-		registerAuditRunner(a)
-		e := a.env
-		attachTestRepo(t, e, a.p, "robin/app")
-		setSessionIdentity(t, e, a.session, "anthropic/"+authorModel, authorModel)
-
-		cfg := stages.DefaultConfig()
-		cfg.Stages = stageSpecs
-		if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
-			t.Fatalf("save config: %v", err)
-		}
-		iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "WP-2521 stage test", Agent: "claude"})
-		author := &Actor{User: e.admin.User, Agent: "anthropic/" + authorModel, Session: a.session}
-		if _, err := e.s.StartStructuredWorkflow(e.ctx, author, a.p.Key, iss.Key, "robin/app", "", ""); err != nil {
-			t.Fatalf("start: %v", err)
-		}
-		if _, err := e.s.FinishStructuredStage(e.ctx, author, a.p.Key, iss.Key, StageFinishInput{PlanText: "## Plan\nConcrete steps.", Summary: "Plan ready"}); err != nil {
-			t.Fatalf("finish: %v", err)
-		}
-		audID := activeStageAuditID(t, e, iss.ID)
-		e.s.Wait()
-		return a, iss, author, audID
-	}
-
-	planShipSpecs := func() []StructuredStageSpec {
-		return []StructuredStageSpec{
-			{ID: "plan", Name: "Plan", Enabled: true, Blind: true, NonDiffReview: true, ReviewEnabled: true, MaxReviewRounds: 1},
-			{ID: "implement", Name: "Implement", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 2},
-			{ID: "ship", Name: "Verify & Ship", Enabled: true, Blind: true, ReviewEnabled: false},
-		}
-	}
 
 	// 1. R-672: When Plan fails on a blind workflow, agent GetIssueStageRuns must surface
 	// Plan [failed] (sanitized), NEVER "Verify & Ship [skipped]".
@@ -3079,8 +3080,8 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 			t.Fatalf("blind failed stage must still sanitize LastSummary, got %q", agentRuns[0].LastSummary)
 		}
 
-		// FinishStructuredStage when stopped must return concrete recovery guidance.
-		if _, err := e.s.FinishStructuredStage(e.ctx, author, a.p.Key, iss.Key, StageFinishInput{PlanText: "## Plan v2"}); err == nil || !strings.Contains(err.Error(), "wp stage status "+iss.Key) {
+		// FinishStructuredStage when stopped must return agent-actionable wp ship --review guidance.
+		if _, err := e.s.FinishStructuredStage(e.ctx, author, a.p.Key, iss.Key, StageFinishInput{PlanText: "## Plan v2"}); err == nil || !strings.Contains(err.Error(), "wp ship --review "+iss.Key) {
 			t.Fatalf("expected actionable refusal on failed stage finish, got %v", err)
 		}
 	})
@@ -3529,8 +3530,8 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 				if pMsg := e.s.checkStructuredShipGateFor(e.ctx, e.admin, iss.ID, iss.Key); !strings.Contains(pMsg, "wp stage abort "+iss.Key) || strings.Contains(pMsg, "wp request ask") {
 					t.Errorf("direct person ship gate on failed blind stage must show wp stage abort, got %q", pMsg)
 				}
-				if aMsg := e.s.checkStructuredShipGateFor(e.ctx, &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5"}, iss.ID, iss.Key); !strings.Contains(aMsg, "wp request ask") {
-					t.Errorf("agent ship gate on failed blind stage must show wp request ask, got %q", aMsg)
+				if aMsg := e.s.checkStructuredShipGateFor(e.ctx, &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5"}, iss.ID, iss.Key); !strings.Contains(aMsg, "wp ship --review "+iss.Key) {
+					t.Errorf("agent ship gate on automated failed blind stage must show wp ship --review, got %q", aMsg)
 				}
 			}
 			return runs[0].State, llm.calls
@@ -3592,6 +3593,231 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 		afterShip, err := e.s.GetIssueStageRuns(e.ctx, author, a.p.Key, iss.Key)
 		if err != nil || len(afterShip) != 1 || afterShip[0].StageID != "ship" || afterShip[0].State != StructuredStageDone {
 			t.Fatalf("post-ship fallback blind view must surface Verify & Ship [done], got %+v err=%v", afterShip, err)
+		}
+	})
+}
+
+// TestStageArbiterRetriesWeakGatewayModelAndClassifiesCooldownErrors reproduces
+// the JOBH-1022 and JOBH-1024 production failures:
+//   - JOBH-1022: gateway returns a Tier-1 model (deepseek-v4.1-flash:free) for
+//     an unranked free reviewer (muse-ember-1.1-free); the arbiter must exclude
+//     it, bump the gateway bar, and retry (or defer transiently -> fallback_ship)
+//     instead of permanently failing the stage.
+//   - JOBH-1024: streaming SSE error with code no_model_at_bar ("nothing at the
+//     quality bar ... cooling down or at a limit") must be classified transient,
+//     wait, and fall back to wp ship --review on non-final stages.
+func TestStageArbiterRetriesWeakGatewayModelAndClassifiesCooldownErrors(t *testing.T) {
+	t.Run("weak_gateway_model_retries_with_raised_bar_and_exclusion", func(t *testing.T) {
+		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		var mu sync.Mutex
+		var reqBodies []map[string]any
+		callNum := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			reqBodies = append(reqBodies, body)
+			n := callNum
+			callNum++
+			mu.Unlock()
+
+			served := "numes/deepseek/deepseek-v4.1-flash:free"
+			ans := `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"weak pass","guidance":"","followups":[]}`
+			if n >= 1 {
+				served = "gemini-4-neon"
+				ans = `{"decision":"fallback_ship","claims_verified":true,"blocking_defects_remain":false,"reason":"Route to full pre-PR review.","guidance":"Ship via wp ship --review.","followups":[]}`
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(servedModelHeader, served)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": served,
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": ans}},
+				},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatalf("EnsureLLMGateway: %v", err)
+		}
+		pid := e.s.gatewayID(e.ctx)
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", pid, "review", nil); err != nil {
+			t.Fatalf("SetAITask review: %v", err)
+		}
+
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "gateway/opencode/muse-ember-1.1-free"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Plan detail"}},
+		})
+		e.s.Wait()
+
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].State != StructuredStageFallback || runs[2].State != StructuredStageWorking {
+			t.Fatalf("JOBH-1022: expected retry to qualify gemini-4-neon and fallback_ship, got %q / %q", runs[0].State, runs[2].State)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(reqBodies) < 2 {
+			t.Fatalf("expected at least 2 gateway attempts, got %d", len(reqBodies))
+		}
+		rt2, _ := reqBodies[1]["routing"].(map[string]any)
+		if rt2["weakest"] != "gemini-4-neon" {
+			t.Fatalf("retry routing.weakest = %v, want gemini-4-neon", rt2["weakest"])
+		}
+	})
+
+	t.Run("streaming_no_model_at_bar_cooldown_is_transient_and_falls_back", func(t *testing.T) {
+		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		now := time.Date(2026, 12, 21, 8, 6, 0, 0, time.UTC)
+		e.s.k.SetClock(func() time.Time { return now })
+		me := &modelError{
+			name: "api_error",
+			code: gatewayNoModelAtBar,
+			msg:  "nothing at the quality bar (weakest=grok-4.7-medium) could answer; all 34 candidate models failed (1 tried, 33 skipped while cooling down or at a limit)",
+		}
+		if got := classifyModelError(me); got != "no_model_at_bar" {
+			t.Fatalf("classifyModelError(no_model_at_bar modelError) = %q, want no_model_at_bar", got)
+		}
+		llm := &stageArbiterMockLLM{
+			served: "gemini-4-neon",
+			errs:   []error{me, me, me},
+		}
+		configureArbiterReviewChain(t, e, llm, "gemini-4-neon")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "claude/sonnet"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "medium", Path: "a.go", Line: 1, Title: "TDD edge case"}},
+		})
+		e.s.Wait()
+
+		runsMid, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsMid[0].State != StructuredStageReviewing {
+			t.Fatalf("JOBH-1024: no_model_at_bar cooldown must defer in reviewing, got %q", runsMid[0].State)
+		}
+		for step := 0; step < 2; step++ {
+			now = now.Add(2 * time.Minute)
+			e.s.reconcileReviewingStages(e.ctx)
+			e.s.Wait()
+		}
+		runsFinal, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsFinal[0].State != StructuredStageFallback || runsFinal[2].State != StructuredStageWorking {
+			t.Fatalf("JOBH-1024: persistent cooldown must fall back to Verify & Ship, got %q / %q", runsFinal[0].State, runsFinal[2].State)
+		}
+	})
+}
+
+// TestFailedStageAutoRecoversOnReconcileAndOnShip proves:
+//   - Pre-existing stages stuck in StateFailed from unchecked arbiter routing or
+//     cooldown failures (JOBH-1022, JOBH-1024) auto-recover via reconcile to
+//     StateFallback + Verify & Ship [working] without human intervention.
+//   - When an automated non-ship stage stopped in StateFailed, an agent cannot
+//     ship while open audit findings remain or with --skip-review, but once the
+//     findings are resolved, OpenPullRequest recovers the stage to StateFallback
+//     (enforcing full pre-PR review) instead of requiring human wp stage abort.
+//   - Direct human stage failures remain human-gated.
+func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
+	t.Run("reconcile_recovers_unchecked_weak_arbiter_failure_and_preserves_person_failure", func(t *testing.T) {
+		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		// Simulate JOBH-1022 pre-deploy StateFailed row with unchecked weak arbiter note.
+		llm := &stageArbiterMockLLM{
+			served: "gemini-2-flash",
+			answer: `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"weak","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "gemini-2-flash")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "gateway/opencode/muse-ember-1.1-free"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Plan gap"}},
+		})
+		e.s.Wait()
+		before, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if before[0].State != StructuredStageFailed {
+			t.Fatalf("expected failed setup state, got %q", before[0].State)
+		}
+
+		// Reconcile must auto-recover the unchecked arbiter failure to fallback_ship.
+		e.s.reconcileReviewingStages(e.ctx)
+		e.s.Wait()
+		after, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if after[0].State != StructuredStageFallback || after[2].State != StructuredStageWorking {
+			t.Fatalf("reconcile did not auto-recover unchecked failed stage: %q / %q", after[0].State, after[2].State)
+		}
+
+		// A direct person's stage failure must NOT be auto-recovered by reconcile.
+		ap, issP, _, _ := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		ep := ap.env
+		if _, err := ep.s.SettleStructuredStage(ep.ctx, ep.admin, ap.p.Key, issP.Key, []string{"Person rejected plan"}); err != nil {
+			t.Fatalf("person settle: %v", err)
+		}
+		ep.s.reconcileReviewingStages(ep.ctx)
+		ep.s.Wait()
+		afterP, _ := ep.s.GetIssueStageRuns(ep.ctx, ep.admin, ap.p.Key, issP.Key)
+		if afterP[0].State != StructuredStageFailed {
+			t.Fatalf("direct person failed stage must stay failed across reconcile, got %q", afterP[0].State)
+		}
+	})
+
+	t.Run("agent_ship_recovers_failed_stage_after_resolving_findings_with_full_review", func(t *testing.T) {
+		a, iss, author, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+		e := a.env
+		// Substantive qualified arbiter failure on round 1/1 -> StateFailed with open finding 1.1.
+		llm := &stageArbiterMockLLM{
+			served: "gemini-4-neon",
+			answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Plan omitted migration rollback.","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "gemini-4-neon")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "plan.md", Line: 1, Title: "Missing rollback"}},
+		})
+		e.s.Wait()
+
+		// 1. While finding 1.1 is still open, OpenPullRequest must block naming 1.1.
+		if _, err := e.s.OpenPullRequest(e.ctx, author, OpenPRInput{
+			Project: a.p.Key, Repo: "robin/app", Head: "feat/recover", Title: "Fix",
+			Issue: iss.Key, For: iss.Key, Review: ShipReview,
+		}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%d.1", audID)) {
+			t.Fatalf("expected OpenPullRequest to name open finding %d.1, got %v", audID, err)
+		}
+
+		// 2. Mark finding 1.1 fixed; ShipSkip must still be refused.
+		if _, err := e.s.MarkAuditFindings(e.ctx, author, MarkFindings{
+			IDs: []string{fmt.Sprintf("%d.1", audID)}, State: "fixed", Note: "fixed in code + tests",
+		}); err != nil {
+			t.Fatalf("mark finding fixed: %v", err)
+		}
+		if _, err := e.s.OpenPullRequest(e.ctx, author, OpenPRInput{
+			Project: a.p.Key, Repo: "robin/app", Head: "feat/recover", Title: "Fix",
+			Issue: iss.Key, For: iss.Key, Review: ShipSkip, Reason: "skip",
+		}); err == nil || !strings.Contains(err.Error(), "wp ship --review") {
+			t.Fatalf("ShipSkip after failed stage must be refused, got %v", err)
+		}
+
+		// 3. tryRecoverFailedStageForShip transitions the failed stage to fallback_ship
+		// so full pre-PR review is required and shipping is unblocked.
+		recovered, blockMsg := e.s.tryRecoverFailedStageForShip(e.ctx, author, a.p, iss.Issue, ShipReview)
+		if !recovered || blockMsg != "" {
+			t.Fatalf("tryRecoverFailedStageForShip = (%v, %q), want (true, empty)", recovered, blockMsg)
+		}
+		if !e.s.structuredRequiresShipReview(e.ctx, iss.ID) {
+			t.Fatalf("recovered failed stage must enforce structuredRequiresShipReview")
+		}
+		if gate := e.s.checkStructuredShipGateFor(e.ctx, author, iss.ID, iss.Key); gate != "" {
+			t.Fatalf("ship gate should be clear after recovery, got %q", gate)
+		}
+		after, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if after[0].State != StructuredStageFallback || after[2].State != StructuredStageWorking {
+			t.Fatalf("expected fallback + working ship stage, got %q / %q", after[0].State, after[2].State)
 		}
 	})
 }

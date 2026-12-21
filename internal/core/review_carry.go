@@ -60,6 +60,19 @@ type commitParenter interface {
 	CommitParents(ctx context.Context, f *Forge, repo, sha string) ([]string, error)
 }
 
+// commitAncestry reports whether commit sha is contained in headSHA's history
+// (ForgeUpToDate has it, httpForgeClient implements it via compare).
+type commitAncestry interface {
+	Contains(ctx context.Context, f *Forge, repo, sha, headSHA string) (bool, error)
+}
+
+// prDiffHeadChecker returns the commit SHA that a forge's pull-request diff ref
+// (refs/pull/N/head on Forgejo/Gitea) currently points to, so carryDecision
+// never compares a stale diff right after a push (WP-2567).
+type prDiffHeadChecker interface {
+	PRDiffHead(ctx context.Context, f *Forge, repo string, number int) (string, error)
+}
+
 // headCarry is the decision to carry the reviews to a new head: one per
 // review rule that applies to the pull request.
 type headCarry struct {
@@ -216,10 +229,21 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	}
 	isMerge := len(ps) == 2 && sameSHA(ps[0], old.HeadSHA)
 	isRenumber := len(ps) == 1 && sameSHA(ps[0], old.HeadSHA) && s.isRenumberCommit(ctx, old.ID, fp.HeadSHA)
-	// A rebase or amend rewrites the head onto a parent that isn't the old head.
-	// A plain follow-up commit on the old head (parent == old.HeadSHA, not a
-	// renumber) is new work, so it is never a carry.
+	// A rebase or amend rewrites the head onto history that does NOT contain
+	// old.HeadSHA. Both a plain single-commit push (parent == old.HeadSHA) and
+	// a multi-commit forward push (old -> c1 -> c2, where old.HeadSHA is an
+	// ancestor of fp.HeadSHA) are new work and must never carry (WP-2567).
 	isRebase := len(ps) == 1 && !sameSHA(ps[0], old.HeadSHA)
+	if isRebase {
+		ac, ok := s.Forges.(commitAncestry)
+		if !ok {
+			return nil
+		}
+		anc, aerr := ac.Contains(ctx, f, repo, old.HeadSHA, fp.HeadSHA)
+		if aerr != nil || anc {
+			return nil
+		}
+	}
 	var kind string
 	switch {
 	case isMerge:
@@ -298,8 +322,11 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	}
 	// The diff is read by pull request, not by commit: the forge must have the
 	// pull request at the new head before the read too, or the diff may be the
-	// old head's, which hashes like the reviewed one.
-	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || baseRetargeted(old.BaseRef, cur.BaseRef) {
+	// old head's, which hashes like the reviewed one. On Forgejo/Gitea,
+	// GET /pulls/{n}.diff reads refs/pull/{n}/head which updates asynchronously
+	// behind GET /pulls/{n}, so also verify refs/pull/{n}/head matches
+	// fp.HeadSHA before and after reading the diff (WP-2567).
+	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, isSameDiff) {
 		return nil
 	}
 	diff, err := cl.PRDiff(ctx, f, repo, fp)
@@ -307,7 +334,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 		s.log.InfoContext(ctx, "no carry: the diff couldn't be read", "pr", old.ID, "head", short(fp.HeadSHA), "err", err)
 		return nil
 	}
-	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || baseRetargeted(old.BaseRef, cur.BaseRef) {
+	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, isSameDiff) {
 		return nil
 	}
 	gotHash := udiff.ChangeHash(diff)
@@ -320,6 +347,126 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	}
 	s.log.InfoContext(ctx, "carry review", "pr", old.ID, "kind", c.kind, "from", short(old.HeadSHA), "to", short(fp.HeadSHA))
 	return c
+}
+
+// prDiffAtHead verifies that the forge's pull request (and, on Forgejo/Gitea
+// for same-diff carries, its refs/pull/{n}/head diff ref) is at headSHA and
+// hasn't retargeted away from baseRef.
+func (s *Service) prDiffAtHead(ctx context.Context, cl ForgePRs, f *Forge, repo string, number int, baseRef, headSHA string, checkDiffRef bool) bool {
+	cur, err := cl.GetPR(ctx, f, repo, number)
+	if err != nil || cur == nil || !sameSHA(cur.HeadSHA, headSHA) || baseRetargeted(baseRef, cur.BaseRef) {
+		return false
+	}
+	if checkDiffRef && f.Kind != "github" && f.Kind != "gitlab" {
+		if dh, ok := s.Forges.(prDiffHeadChecker); ok {
+			refSHA, rerr := dh.PRDiffHead(ctx, f, repo, number)
+			if rerr != nil {
+				if !errors.Is(rerr, ErrUnsupported) {
+					return false
+				}
+			} else if !sameSHA(refSHA, headSHA) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// invalidateFalseCarry checks a PR whose current head carries an earlier head
+// (excluding Waypoint renumber commits) against the forge and clears the carry
+// when the commit history or live diff proves it was a false carry (e.g., a
+// multi-commit forward push recorded while Forgejo's /pulls/N.diff lagged,
+// WP-2567). Returns true when a stored carry was cleared.
+func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) bool {
+	if pr == nil || pr.HeadSHA == "" || pr.carriedSHA == "" || !sameSHA(pr.carriedSHA, pr.HeadSHA) {
+		return false
+	}
+	if s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA) {
+		return false
+	}
+	var fromSHA, storedHash string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT from_sha, diff_hash FROM reviewed_heads
+		WHERE pr_id = ? AND lower(head_sha) = lower(?) AND carried = 1
+		ORDER BY created_at DESC LIMIT 1`, pr.ID, pr.HeadSHA).Scan(&fromSHA, &storedHash); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read carried head before verifying carry", "pr", pr.ID, "head", short(pr.HeadSHA), "err", err)
+		}
+		return false
+	}
+	if fromSHA == "" {
+		fromSHA = pr.carriedFromSHA
+	}
+	if fromSHA == "" || sameSHA(fromSHA, pr.HeadSHA) {
+		return false
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	falseCarry := false
+	why := ""
+	if sc, ok := s.Forges.(commitParenter); ok {
+		if ps, perr := sc.CommitParents(rctx, f, pr.Repo, pr.HeadSHA); perr == nil && len(ps) > 0 {
+			switch {
+			case len(ps) == 1 && sameSHA(ps[0], fromSHA):
+				falseCarry, why = true, "single-parent follow-up commit on carried head"
+			case len(ps) == 1:
+				if ac, ok := s.Forges.(commitAncestry); ok {
+					if anc, aerr := ac.Contains(rctx, f, pr.Repo, fromSHA, pr.HeadSHA); aerr == nil && anc {
+						falseCarry, why = true, "multi-commit forward push"
+					}
+				}
+			case len(ps) == 2 && sameSHA(ps[0], fromSHA):
+				// Valid base-merge shape; verify live diff hash below.
+			default:
+				falseCarry, why = true, "non-carry commit parent shape"
+			}
+		}
+	}
+	if !falseCarry && storedHash != "" {
+		if cl, ok := s.Forges.(ForgePRs); ok {
+			fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}
+			if s.prDiffAtHead(rctx, cl, f, pr.Repo, pr.Number, pr.BaseRef, pr.HeadSHA, true) {
+				if diff, derr := cl.PRDiff(rctx, f, pr.Repo, fp); derr == nil &&
+					s.prDiffAtHead(rctx, cl, f, pr.Repo, pr.Number, pr.BaseRef, pr.HeadSHA, true) {
+					if udiff.ChangeHash(diff) != storedHash {
+						falseCarry, why = true, "live diff hash differs from carried head"
+					}
+				}
+			}
+		}
+	}
+	if !falseCarry {
+		return false
+	}
+	cleared := false
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE pull_requests
+			SET carried_sha = '', carried_from_sha = '', carried_at = NULL
+			WHERE id = ? AND lower(carried_sha) = lower(?)`, pr.ID, pr.HeadSHA)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			cleared = true
+		}
+		if _, err := t.ExecContext(ctx, `DELETE FROM reviewed_heads
+			WHERE pr_id = ? AND lower(head_sha) = lower(?) AND carried = 1`, pr.ID, pr.HeadSHA); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "invalidate false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		return false
+	}
+	if cleared {
+		pr.carriedSHA, pr.carriedFromSHA, pr.carriedAt = "", "", nil
+		s.log.InfoContext(ctx, "invalidated false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "head", short(pr.HeadSHA), "from", short(fromSHA), "why", why)
+	}
+	return cleared
 }
 
 // applyCarry records, in the transaction that records the new head, that it

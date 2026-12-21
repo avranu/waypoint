@@ -170,7 +170,11 @@ func classifyModelError(err error) string {
 	case errors.As(err, &me):
 		m := strings.ToLower(me.Error())
 		switch {
-		case strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") || strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded"):
+		case strings.EqualFold(me.code, gatewayNoModelAtBar) || strings.Contains(m, gatewayNoModelAtBar) ||
+			strings.Contains(m, "nothing at the quality bar") || strings.Contains(m, "no model at the"):
+			return "no_model_at_bar"
+		case strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") || strings.Contains(m, "quota") ||
+			strings.Contains(m, "usage exceeded") || strings.Contains(m, "cooling down") || strings.Contains(m, "at a limit"):
 			return "rate_limit"
 		case strings.Contains(m, "not found") || strings.Contains(m, "unknown model") || strings.Contains(m, "no such model"),
 			strings.Contains(m, "unavailable"), strings.Contains(m, "overloaded"), strings.Contains(m, "upstream request failed"),
