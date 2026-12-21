@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/alignment"
+	"git.jmann.me/claude/waypoint/internal/core/bugreports"
 	"git.jmann.me/claude/waypoint/internal/core/decide"
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/escape"
@@ -30,6 +31,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/requestreview"
 	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/core/views"
 	"git.jmann.me/claude/waypoint/internal/db"
@@ -114,6 +116,9 @@ type escapeService = escape.Service
 // slotService is the slot-holds domain's operations, embedded the same way.
 type slotService = slot.Service
 
+// bugreportsService is the bug-reports domain's operations, embedded the same way.
+type bugreportsService = bugreports.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
@@ -124,6 +129,7 @@ type Service struct {
 	*viewsService
 	*escapeService
 	*slotService
+	*bugreportsService
 
 	db       *db.DB
 	cfg      Config
@@ -144,6 +150,7 @@ type Service struct {
 	users          *users.Store         // no access checks: sign-in, and what other domains need
 	projects       *project.Store       // no access checks: project lookups and role checks
 	pipelines      *pipeline.Store      // no access checks: review rounds & efficacy sync
+	bugReports     *bugreports.Store    // no access checks: safety screening, clustering & sweeps (WP-ADR172)
 	stages         *stages.Store        // no access checks: structured multi-stage workflows (WP-2076)
 	alignmentStore *alignment.Store     // no access checks: behavioral alignment engine & telemetry (WP-2277)
 	reqReviews     *requestreview.Store // no access checks: async adversarial reviews on pending requests (WP-2499)
@@ -488,6 +495,71 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 				return 0, kernel.ErrNotFound
 			}
 			return iss.ID, nil
+		},
+	})
+	s.bugReports, s.bugreportsService = bugreports.New(s.k, bugreports.RoleChecker{
+		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
+			p, err := s.projectByKey(ctx, key)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return 0, ErrNotFound
+				}
+				return 0, err
+			}
+			return p.ID, nil
+		},
+		ProjectKeyByID: func(ctx context.Context, projectID int64) (string, error) {
+			var key string
+			err := s.db.R.QueryRowContext(ctx, `SELECT key FROM projects WHERE id = ?`, projectID).Scan(&key)
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", ErrNotFound
+			}
+			return key, err
+		},
+		RequireRead: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
+			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleViewer)
+		},
+		RequireEdit: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
+			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleEditor)
+		},
+		RequireOwner: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
+			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleOwner)
+		},
+		VerifyIssueInProject: func(ctx context.Context, projectID, issueID int64) error {
+			var pid int64
+			err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&pid)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && pid != projectID) {
+				return kernel.NotFound("resolution issue")
+			}
+			return err
+		},
+		VerifyPRInProject: func(ctx context.Context, projectID, prID int64) error {
+			var ok int
+			err := s.db.R.QueryRowContext(ctx,
+				`SELECT 1 FROM pull_requests pr
+				JOIN project_repos r ON r.forge_id = pr.forge_id AND lower(r.repo) = lower(pr.repo)
+				WHERE pr.id = ? AND r.project_id = ?`, prID, projectID).Scan(&ok)
+			if errors.Is(err, sql.ErrNoRows) {
+				return kernel.NotFound("pull request")
+			}
+			return err
+		},
+		VerifyRequestInProject: func(ctx context.Context, projectID, requestID int64) error {
+			var pid sql.NullInt64
+			err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM requests WHERE id = ?`, requestID).Scan(&pid)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && (!pid.Valid || pid.Int64 != projectID)) {
+				return kernel.NotFound("request")
+			}
+			return err
+		},
+		// The model an agent reports, sights and rejects as is the one the
+		// server recorded for its runner job or session, as for rejecting an
+		// audit finding (rejecterModel): not what it says of itself.
+		ActorModel: func(ctx context.Context, q kernel.Queryer, actor *kernel.Actor) (strength.Model, error) {
+			return rejecterModel(ctx, q, actor)
+		},
+		SessionStamp: func(ctx context.Context, q kernel.Queryer, actor *kernel.Actor) (session, task any) {
+			return sessionStamp(ctx, q, actor)
 		},
 	})
 	s.k.Persist(persistedKinds...)

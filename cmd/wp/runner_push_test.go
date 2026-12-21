@@ -138,3 +138,37 @@ func TestAgentJobFaultsBeforeTheAgentStarts(t *testing.T) {
 		t.Errorf("signed out: %v", res)
 	}
 }
+
+// End-to-end git checkout, commit, and push on a Renovate-style grouped branch
+// containing parentheses and plus signs (WP-2640).
+func TestAgentJobBranchWithParenthesesCheckoutAndPush(t *testing.T) {
+	fakeCLI(t, "claude", `#!/bin/sh
+cat > /dev/null
+echo "updated" > rclone.txt
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`)
+	remote := newGitRepo(t)
+	gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+	branch := "renovate/rclone-(binary-+-image)"
+	gitOut(t, remote, "branch", branch)
+	p := newTestProc(t)
+	run := newRun(time.Minute)
+	o := p.execAgent(context.Background(), run, "agent", agentJob{
+		CLI: "claude", Prompt: "Update rclone.", Repo: remote,
+		Base: branch, Branch: branch, Target: "main", Push: true,
+		CommitMessage: "Fix rclone check",
+	})
+	if o.State != "done" {
+		t.Fatalf("outcome = %+v\n%s", o, run.out.text())
+	}
+	res, _ := o.Result.(map[string]any)
+	if res["pushed"] != true || res["branch"] != branch {
+		t.Fatalf("result = %v, want pushed=true branch=%q", res, branch)
+	}
+	if got := gitOut(t, remote, "log", "-1", "--format=%s", branch); got != "Fix rclone check" {
+		t.Fatalf("remote branch %q tip subject = %q", branch, got)
+	}
+	if got := gitOut(t, remote, "show", branch+":rclone.txt"); got != "updated" {
+		t.Fatalf("remote branch %q rclone.txt = %q", branch, got)
+	}
+}

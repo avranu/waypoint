@@ -109,6 +109,9 @@ func (c *cli) newRequest(ctx context.Context, method, path, contentType string, 
 	}
 	req.Header.Set("X-Waypoint-Client", "wp")
 	req.Header.Set("User-Agent", "wp/"+version)
+	if c.wantSections {
+		req.Header.Set("X-Waypoint-Sections", "1")
+	}
 	if rd != nil {
 		req.Header.Set("Content-Type", contentType)
 	}

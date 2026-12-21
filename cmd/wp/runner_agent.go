@@ -518,7 +518,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if !warmReused {
 		prefix := fmt.Sprintf("job%d-", run.id)
 		if warmEligible {
-			prefix = fmt.Sprintf("job%d-warm-", run.id)
+			prefix = warmWorktreePrefix(run.id)
 		}
 		work, err = os.MkdirTemp(workRoot, prefix)
 		if err != nil {
@@ -711,7 +711,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		} else {
 			extraCleanupWorks = append(extraCleanupWorks, oldWork)
 		}
-		newWork, mkErr := os.MkdirTemp(workRoot, fmt.Sprintf("job%d-warm-", run.id))
+		newWork, mkErr := os.MkdirTemp(workRoot, warmWorktreePrefix(run.id))
 		if mkErr != nil {
 			work = ""
 			if hx != nil {

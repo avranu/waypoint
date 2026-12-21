@@ -725,9 +725,9 @@ func stackNoteForWorktree(pl *core.PipelinePreTaskPlan, stacked bool) string {
 		return ""
 	}
 	if pl.StackPRNumber > 0 {
-		return fmt.Sprintf("Worktree is stacked on origin/%s (%s) — ship with --base %s.", pl.RecommendedBase, pl.StackReason, pl.RecommendedBase)
+		return fmt.Sprintf("Worktree is stacked on origin/%s (%s) — ship with --base %s.", pl.RecommendedBase, pl.StackReason, shellJoin([]string{pl.RecommendedBase}))
 	}
-	return fmt.Sprintf("Worktree is stacked on origin/%s — ship with --base %s.", pl.RecommendedBase, pl.RecommendedBase)
+	return fmt.Sprintf("Worktree is stacked on origin/%s — ship with --base %s.", pl.RecommendedBase, shellJoin([]string{pl.RecommendedBase}))
 }
 
 // checkCustomCommandTrust validates C2 trust for blk strictly against the

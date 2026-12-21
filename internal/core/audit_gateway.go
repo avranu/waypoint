@@ -148,6 +148,13 @@ type gatewayTaskSpec struct {
 	// and a paid model only as the fallback); Arm labels the task for the
 	// gateway's comparisons. Name is the answer schema's name.
 	Priority, Paid, Arm, Name string
+	// Purpose, PriorFamilies, WarmKey, and WarmSession are optional routing
+	// hints forwarded under routing.* (purpose, prior_families, session_key,
+	// warm_session; WP-2573, WP-ADR178).
+	Purpose       string
+	PriorFamilies []string
+	WarmKey       string
+	WarmSession   string
 }
 
 // gatewayTask is a task as the gateway describes it.
@@ -216,6 +223,18 @@ func (c *httpLLM) CreateTask(ctx context.Context, p *AIProvider, spec gatewayTas
 	}
 	if spec.Priority != "" {
 		routing["priority"] = spec.Priority
+	}
+	if spec.Purpose != "" {
+		routing["purpose"] = spec.Purpose
+	}
+	if len(spec.PriorFamilies) > 0 {
+		routing["prior_families"] = spec.PriorFamilies
+	}
+	if spec.WarmKey != "" {
+		routing["session_key"] = spec.WarmKey
+	}
+	if spec.WarmSession != "" {
+		routing["warm_session"] = spec.WarmSession
 	}
 	if spec.Arm != "" {
 		task["arm"] = spec.Arm
@@ -897,6 +916,11 @@ func (s *Service) gatewaySkip(ctx context.Context, a *CodeAudit, m AgentModel) (
 		return "unavailable", why
 	}
 	for _, x := range a.Attempts {
+		// The free pool is separate from the paid audit route: gateway/free
+		// being busy or spent says nothing about gateway/audit (WP-2570).
+		if x.Model == auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayFreeModel}) && m.Model != gatewayFreeModel {
+			continue
+		}
 		if x.Round == a.Retries && strings.HasPrefix(x.Model, GatewayCLI+"/") && (x.Outcome == "busy" || x.Outcome == "spent") {
 			return x.Outcome, "The gateway was " + map[string]string{"busy": "busy", "spent": "out of allowance"}[x.Outcome] + " for " + x.Model + " just before"
 		}
@@ -1013,7 +1037,8 @@ func (s *Service) StartGatewayTask(ctx context.Context, actor *Actor, jobID int6
 	cctx, cancel := context.WithTimeout(ctx, gatewayUploadTimeout)
 	defer cancel()
 	spec := gatewayTaskSpec{Model: j.in.Model, Prompt: prompt, Schema: j.in.JSONSchema, Timeout: run, Exclude: j.in.GatewayExclude, Weakest: j.in.GatewayWeakest,
-		Priority: j.in.GatewayPriority, Paid: j.in.GatewayPaid, Arm: j.in.GatewayArm}
+		Priority: j.in.GatewayPriority, Paid: j.in.GatewayPaid, Arm: j.in.GatewayArm,
+		Purpose: j.in.GatewayPurpose, PriorFamilies: j.in.GatewayPriorFamilies, WarmKey: j.in.GatewayWarmKey, WarmSession: j.in.GatewayWarmSession}
 	if j.issueID != 0 {
 		spec.Name = "prep"
 	}

@@ -1052,11 +1052,11 @@ func TestGatewayAuditNoFindings(t *testing.T) {
 // no CLI on a runner is asked behind it.
 func TestAuditDefaultIsCursorThenTheGateway(t *testing.T) {
 	ae := newAgentEnv(t)
-	if d := ae.s.AuditDefaults(ae.ctx); strings.Join(d.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium" || d.Gateway {
+	if d := ae.s.AuditDefaults(ae.ctx); strings.Join(d.Models, " ") != "cursor/grok-4.7-medium" || d.Gateway {
 		t.Fatalf("with no gateway the default is %s (gateway offered: %v)", d.Models, d.Gateway)
 	}
 	taskGateway(t, ae.s)
-	const withGateway = "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit"
+	const withGateway = "cursor/grok-4.7-medium gateway/audit"
 	if d := ae.s.AuditDefaults(ae.ctx); strings.Join(d.Models, " ") != withGateway || !d.Gateway {
 		t.Fatalf("with the gateway the default is %s (gateway offered: %v)", d.Models, d.Gateway)
 	}
@@ -1069,11 +1069,10 @@ func TestAuditDefaultIsCursorThenTheGateway(t *testing.T) {
 		t.Fatalf("audit = %+v %v", a, err)
 	}
 	claim := ae.takeOn(box)
-	if job := agentJobOf(t, claim); claim.Kind != JobAudit || job.CLI != "cursor" || job.Model != "grok-4.7-high" {
+	if job := agentJobOf(t, claim); claim.Kind != JobAudit || job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
 		t.Fatalf("job = %s %+v", claim.Kind, job)
 	}
 	ae.finish(claim.ID, "failed", map[string]any{}, "the checkout could not be read")
-	ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "the checkout could not be read")
 	last := ae.takeOn(box)
 	if job := agentJobOf(t, last); job.CLI != GatewayCLI {
 		t.Fatalf("job = %+v", job)
@@ -1085,7 +1084,7 @@ func TestAuditDefaultIsCursorThenTheGateway(t *testing.T) {
 			t.Fatalf("%s was asked after the work failed: %+v", r.Name, agentJobOf(t, w.Job))
 		}
 	}
-	if got, err := ae.s.GetAudit(ae.ctx, ae.admin, a.ID); err != nil || got.Status != AuditFailed || len(got.Attempts) != 3 || got.Attempts[2].Outcome != "error" {
+	if got, err := ae.s.GetAudit(ae.ctx, ae.admin, a.ID); err != nil || got.Status != AuditFailed || len(got.Attempts) != 2 || got.Attempts[1].Outcome != "error" {
 		t.Fatalf("audit = %+v %v", got, err)
 	}
 
@@ -1111,7 +1110,7 @@ func TestRerunOfAnOldDefaultAudit(t *testing.T) {
 		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
 	})
 	old, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
-	if err != nil || strings.Join(old.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium" {
+	if err != nil || strings.Join(old.Models, " ") != "cursor/grok-4.7-medium" {
 		t.Fatalf("audit = %+v %v", old, err)
 	}
 	named, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Target: "branch", Ref: "wp-1", Models: []string{"cursor/grok-4.7-high"}})
@@ -1120,7 +1119,7 @@ func TestRerunOfAnOldDefaultAudit(t *testing.T) {
 	}
 	taskGateway(t, ae.s)
 	again, err := ae.s.RerunAudit(ae.ctx, ae.admin, old.ID, "cli")
-	if err != nil || strings.Join(again.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit" {
+	if err != nil || strings.Join(again.Models, " ") != "cursor/grok-4.7-medium gateway/audit" {
 		t.Fatalf("the rerun of the old default asks %+v %v", again, err)
 	}
 	again, err = ae.s.RerunAudit(ae.ctx, ae.admin, named.ID, "cli")
@@ -1142,7 +1141,7 @@ func TestPRAuditThroughTheGateway(t *testing.T) {
 	be.auditOn()
 	pr := be.openMine()
 	a, err := be.s.GetAudit(be.ctx, be.admin, be.auditID())
-	if err != nil || strings.Join(a.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit" {
+	if err != nil || strings.Join(a.Models, " ") != "cursor/grok-4.7-medium gateway/audit" {
 		t.Fatalf("audit = %+v %v", a, err)
 	}
 	be.s.Wait()
@@ -1202,14 +1201,14 @@ func TestWpReviewProgress(t *testing.T) {
 			}
 		}
 	}
-	has(a.command("/wp review").Block, first.Key+"'s adversarial review: stage 1 of 2", "Audit #1 (model 3 of 3 in its chain): queued", "Earlier tries: cursor/grok-4.7-high unavailable, cursor/grok-4.7-medium unavailable.", "the gateway runs 6 of Waypoint's audits at once, 0 running now, 0 queued ahead", "no recent runs to compare with")
+	has(a.command("/wp review").Block, first.Key+"'s adversarial review: stage 1 of 2", "Audit #1 (model 2 of 2 in its chain): queued", "Earlier tries: cursor/grok-4.7-medium unavailable.", "the gateway runs 6 of Waypoint's audits at once, 0 running now, 0 queued ahead", "no recent runs to compare with")
 
 	w := a.poll(a.admin, relay, RunnerPoll{})
 	if w.Job == nil || w.Job.Kind != JobAudit {
 		t.Fatalf("no audit job: %+v", w.Job)
 	}
 	job := agentJobOf(t, w.Job)
-	has(a.command("/wp review").Block, "Audit #1 (model 3 of 3 in its chain): running", "still cloning and packing")
+	has(a.command("/wp review").Block, "Audit #1 (model 2 of 2 in its chain): running", "still cloning and packing")
 	v, err := a.s.StartGatewayTask(a.ctx, a.admin, w.Job.ID, job.Prompt, strings.NewReader("tar"), 3)
 	if err != nil {
 		t.Fatal(err)
@@ -1248,7 +1247,7 @@ func TestWpReviewProgress(t *testing.T) {
 	}
 	a.tick(time.Minute)
 	got := a.command("/wp review").Block
-	has(got, "Audit #1 (model 3 of 3 in its chain): running 1m", "At the gateway: sent 1m ago, running; 41k tokens in, 1k out, last grew 1m ago; the runner last asked 1m ago",
+	has(got, "Audit #1 (model 2 of 2 in its chain): running 1m", "At the gateway: sent 1m ago, running; 41k tokens in, 1k out, last grew 1m ago; the runner last asked 1m ago",
 		"Audits like it: median 10m", "The session's part, once it starts: median 15m",
 		"Likely done in about 8m (the median)", "Findings back in roughly 23m")
 	if by := a.command("/wp review " + strings.ToLower(first.Key)).Block; !strings.HasPrefix(by, "Waypoint: "+first.Key+"'s adversarial review") {
@@ -1258,34 +1257,32 @@ func TestWpReviewProgress(t *testing.T) {
 }
 
 // With a gateway, a default audit goes to Grok through Cursor first and falls
-// through its medium effort to the gateway when each is spent (WP-1725).
+// through to the gateway when Cursor is spent (WP-1725, WP-2570).
 func TestDefaultAuditRunsOnCursorFirst(t *testing.T) {
 	ae := newAgentEnv(t)
 	taskGateway(t, ae.s)
 	gw := ae.gatewayBox()
 	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
-	if err != nil || strings.Join(a.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit" {
+	if err != nil || strings.Join(a.Models, " ") != "cursor/grok-4.7-medium gateway/audit" {
 		t.Fatalf("audit = %+v %v", a, err)
 	}
-	for _, want := range []string{"grok-4.7-high", "grok-4.7-medium"} {
-		claim := ae.takeOn(ae.box)
-		if job := agentJobOf(t, claim); job.CLI != "cursor" || job.Model != want {
-			t.Fatalf("job = %+v, want cursor/%s", job, want)
-		}
-		ae.finish(claim.ID, "failed", map[string]any{}, "You've hit your usage limit")
+	claim := ae.takeOn(ae.box)
+	if job := agentJobOf(t, claim); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
+		t.Fatalf("job = %+v, want cursor/grok-4.7-medium", job)
 	}
-	claim := ae.takeOn(gw)
+	ae.finish(claim.ID, "failed", map[string]any{}, "You've hit your usage limit")
+	claim = ae.takeOn(gw)
 	if job := agentJobOf(t, claim); job.CLI != GatewayCLI || job.Model != gatewayAuditModel {
 		t.Fatalf("the last job = %+v", job)
 	}
 	got := ae.audit(a.ID)
-	if len(got.Attempts) != 2 || got.Attempts[0].Outcome != "spent" || got.Attempts[1].Outcome != "spent" {
+	if len(got.Attempts) != 1 || got.Attempts[0].Outcome != "spent" {
 		t.Fatalf("attempts = %+v", got.Attempts)
 	}
 }
 
 // A runner that is registered but offline would hold a Cursor job for a day:
-// both Cursor entries are passed over and the gateway runs the audit.
+// the Cursor entry is passed over and the gateway runs the audit.
 func TestDefaultAuditSkipsCursorWithNoRunnerOnline(t *testing.T) {
 	ae := newAgentEnv(t)
 	taskGateway(t, ae.s)
@@ -1300,7 +1297,7 @@ func TestDefaultAuditSkipsCursorWithNoRunnerOnline(t *testing.T) {
 		t.Fatalf("job = %+v", job)
 	}
 	got := ae.audit(a.ID)
-	if len(got.Attempts) != 2 {
+	if len(got.Attempts) != 1 {
 		t.Fatalf("attempts = %+v", got.Attempts)
 	}
 	for _, x := range got.Attempts {
@@ -1341,17 +1338,15 @@ func TestDefaultAuditReachesTheGatewayAfterACursorError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"grok-4.7-high", "grok-4.7-medium"} {
-		claim := ae.takeOn(ae.box)
-		if job := agentJobOf(t, claim); job.CLI != "cursor" || job.Model != want {
-			t.Fatalf("job = %+v, want cursor/%s", job, want)
-		}
-		ae.finish(claim.ID, "failed", map[string]any{}, "cursor-agent exited 1")
+	claim := ae.takeOn(ae.box)
+	if job := agentJobOf(t, claim); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
+		t.Fatalf("job = %+v, want cursor/grok-4.7-medium", job)
 	}
+	ae.finish(claim.ID, "failed", map[string]any{}, "cursor-agent exited 1")
 	if job := agentJobOf(t, ae.takeOn(gw)); job.CLI != GatewayCLI {
 		t.Fatalf("the last job = %+v", job)
 	}
-	if got := ae.audit(a.ID); got.Status != AuditRunning || len(got.Attempts) != 2 || got.Attempts[0].Outcome != "error" {
+	if got := ae.audit(a.ID); got.Status != AuditRunning || len(got.Attempts) != 1 || got.Attempts[0].Outcome != "error" {
 		t.Fatalf("audit = %s %+v", got.Status, got.Attempts)
 	}
 
@@ -1393,8 +1388,7 @@ func TestDefaultAuditDoesNotWaitOnCursorsRunner(t *testing.T) {
 		t.Fatalf("job = %+v", job)
 	}
 	got := ae.audit(a.ID)
-	if len(got.Attempts) != 2 || got.Attempts[0].Outcome != "unavailable" || !strings.Contains(got.Attempts[0].Error, "no runner took it in") ||
-		!strings.Contains(got.Attempts[1].Error, "no runner with cursor is online") {
+	if len(got.Attempts) != 1 || got.Attempts[0].Outcome != "unavailable" || !strings.Contains(got.Attempts[0].Error, "no runner took it in") {
 		t.Fatalf("attempts = %+v", got.Attempts)
 	}
 	if info, err := ae.s.GetRunnerJob(ae.ctx, ae.admin, *first.JobID, -1); err != nil || info.State != "cancelled" {
@@ -1402,7 +1396,7 @@ func TestDefaultAuditDoesNotWaitOnCursorsRunner(t *testing.T) {
 	}
 	ae.setClock(ae.clockNow().Add(2 * auditRunnerWait))
 	ae.s.CheckAudits(ae.ctx)
-	if got := ae.audit(a.ID); got.Status != AuditRunning || len(got.Attempts) != 2 {
+	if got := ae.audit(a.ID); got.Status != AuditRunning || len(got.Attempts) != 1 {
 		t.Fatalf("the last entry didn't wait: %s %+v", got.Status, got.Attempts)
 	}
 
@@ -1421,7 +1415,7 @@ func TestDefaultAuditDoesNotWaitOnCursorsRunner(t *testing.T) {
 	}
 	ae.s.CheckAudits(ae.ctx)
 	ae.work()
-	if got := ae.audit(b.ID); got.Status != AuditRunning || len(got.Attempts) != 1 || got.Attempts[0].Model != "cursor/grok-4.7-high" || got.Attempts[0].Error != "no runner took it within a day" {
+	if got := ae.audit(b.ID); got.Status != AuditRunning || len(got.Attempts) != 1 || got.Attempts[0].Model != "cursor/grok-4.7-medium" || got.Attempts[0].Error != "no runner took it within a day" {
 		t.Fatalf("after the expiry: %s %+v", got.Status, got.Attempts)
 	}
 }
@@ -1453,21 +1447,21 @@ func TestPassQueuedAuditLeavesAClaimedJob(t *testing.T) {
 	}
 }
 
-// A default audit stored with today's three names is a default still when it
+// A default audit stored with today's default names is a default still when it
 // is run again: with the gateway gone it asks Cursor alone instead of being
 // refused for naming a gateway.
 func TestRerunOfTodaysDefaultAudit(t *testing.T) {
 	ae := newAgentEnv(t)
 	taskGateway(t, ae.s)
 	old, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
-	if err != nil || len(old.Models) != 3 {
+	if err != nil || len(old.Models) != 2 {
 		t.Fatalf("audit = %+v %v", old, err)
 	}
 	if _, err := ae.s.db.W.Exec(`DELETE FROM server_settings WHERE key = ?`, settingGatewayProvider); err != nil {
 		t.Fatal(err)
 	}
 	again, err := ae.s.RerunAudit(ae.ctx, ae.admin, old.ID, "cli")
-	if err != nil || strings.Join(again.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium" {
+	if err != nil || strings.Join(again.Models, " ") != "cursor/grok-4.7-medium" {
 		t.Fatalf("the rerun asks %+v %v", again, err)
 	}
 }
@@ -1816,8 +1810,7 @@ func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Cursor hits quota on high & medium.
-		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+		// Cursor hits quota.
 		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 		// The gateway task times out (the runner's job deadline; the runner
 		// stops no running task on its token counts).
@@ -1836,13 +1829,24 @@ func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
 		if got.Status != AuditDone || got.Model != "claude/sonnet" {
 			t.Fatalf("audit = %s model=%q attempts=%+v", got.Status, got.Model, got.Attempts)
 		}
-		// Run again, it takes the default order, not the one it fell back in.
+		// Run again: drops the local claude/sonnet fallback; while Cursor is
+		// still in its exhausted cooldown, pool-pace routing demotes Cursor
+		// behind gateway/audit (WP-2573), and once cooldown clears, the normal
+		// default order returns.
 		again, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(again.Models, a.Models) {
-			t.Fatalf("rerun asks %v, want %v", again.Models, a.Models)
+		if !slices.Equal(again.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("rerun while Cursor spent asks %v, want [gateway/audit cursor/grok-4.7-medium]", again.Models)
+		}
+		ae.setClock(ae.clockNow().Add(auditCLISpentCooldown + time.Minute))
+		afterCooldown, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(afterCooldown.Models, a.Models) {
+			t.Fatalf("rerun after cooldown asks %v, want %v", afterCooldown.Models, a.Models)
 		}
 	})
 
@@ -1858,7 +1862,6 @@ func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "The gateway is busy.")
 		got := ae.audit(a.ID)
@@ -1907,16 +1910,18 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		})
 		return ae, box
 	}
-	// gatewayJob fails the Cursor entries and answers the gateway's job.
+	// gatewayJob fails any leading Cursor entries and answers the gateway's job.
 	gatewayJob := func(ae *agentEnv, box *Runner) *RunnerClaim {
 		ae.t.Helper()
-		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
-		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
-		c := ae.takeOn(box)
-		if job := agentJobOf(ae.t, c); job.CLI != GatewayCLI {
-			ae.t.Fatalf("expected the gateway's job, got %+v", job)
+		for range 4 {
+			c := ae.takeOn(box)
+			if job := agentJobOf(ae.t, c); job.CLI == GatewayCLI {
+				return c
+			}
+			ae.finish(c.ID, "failed", map[string]any{}, "out of usage")
 		}
-		return c
+		ae.t.Fatal("did not reach a gateway job")
+		return nil
 	}
 	noMoreJobs := func(ae *agentEnv, box *Runner) {
 		ae.t.Helper()
@@ -2305,9 +2310,15 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			t.Fatalf("footprint audit GatewayQueueMax = %d, want %d", job.GatewayQueueMax, int64(GatewayQueueMax/time.Second))
 		}
 		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+		// The free pool being limited says nothing about gateway/audit: it is asked next (WP-2570).
+		gw2 := gatewayJob(ae, box)
+		if j2 := agentJobOf(t, gw2); j2.CLI != GatewayCLI || j2.Model != gatewayAuditModel {
+			t.Fatalf("expected gateway/audit after gateway/free was limited, got %+v", j2)
+		}
+		ae.finish(gw2.ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
 		local := ae.takeOn(box)
 		if ljob := agentJobOf(t, local); ljob.CLI != "claude" || ljob.Model != "sonnet" {
-			t.Fatalf("expected immediate claude/sonnet fallback for footprint audit, got %+v", ljob)
+			t.Fatalf("expected claude/sonnet fallback for footprint audit once the gateway failed, got %+v", ljob)
 		}
 		ae.finish(local.ID, "done", map[string]any{"answer": "In scope.", "structured": map[string]any{"summary": "In scope.", "findings": []any{}}}, "")
 		got := ae.audit(a.ID)
@@ -2333,6 +2344,7 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
 		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
 		noMoreJobs(ae, box)
 		if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
@@ -2374,7 +2386,6 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 					t.Fatal(err)
 				}
 				if !tc.fallback {
-					ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 					ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 					noMoreJobs(ae, box)
 					if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
@@ -2513,13 +2524,11 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			ae.setClock(ae.clockNow().Add(auditRetryStep + time.Minute))
 			ae.runnerSeen(box, true)
 			ae.s.CheckAudits(ae.ctx)
-			for range 2 {
-				c := ae.takeOn(box)
-				if job := agentJobOf(t, c); job.CLI != "cursor" {
-					t.Fatalf("retry 1 should run Cursor before the gateway, got %+v", job)
-				}
-				ae.finish(c.ID, "failed", map[string]any{}, "out of usage")
+			c := ae.takeOn(box)
+			if job := agentJobOf(t, c); job.CLI != "cursor" {
+				t.Fatalf("retry 1 should run Cursor before the gateway, got %+v", job)
 			}
+			ae.finish(c.ID, "failed", map[string]any{}, "out of usage")
 			noMoreJobs(ae, box)
 			got := ae.audit(a.ID)
 			if got.Status == AuditDone || got.Status == AuditQueued || slices.Contains(got.Models, "claude/sonnet") {
@@ -2576,7 +2585,6 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 			ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 			noMoreJobs(ae, box)
 			if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
@@ -2676,19 +2684,17 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 	taskGateway(t, ae.s)
 	gw := ae.gatewayBox()
 
-	// Audit 1: both cursor models fail with ActionRequiredError: out of usage;
+	// Audit 1: cursor model fails with ActionRequiredError: out of usage;
 	// gateway answers.
 	a1, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"grok-4.7-high", "grok-4.7-medium"} {
-		claim := ae.takeOn(ae.box)
-		if job := agentJobOf(t, claim); job.CLI != "cursor" || job.Model != want {
-			t.Fatalf("audit 1 job = %+v, want cursor/%s", job, want)
-		}
-		ae.finish(claim.ID, "failed", map[string]any{}, "cursor-agent ended without an answer (ActionRequiredError: You're out of usage.)")
+	claim := ae.takeOn(ae.box)
+	if job := agentJobOf(t, claim); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
+		t.Fatalf("audit 1 job = %+v, want cursor/grok-4.7-medium", job)
 	}
+	ae.finish(claim.ID, "failed", map[string]any{}, "cursor-agent ended without an answer (ActionRequiredError: You're out of usage.)")
 	gwClaim := ae.takeOn(gw)
 	if job := agentJobOf(t, gwClaim); job.CLI != GatewayCLI {
 		t.Fatalf("audit 1 fallback = %+v, want gateway", job)
@@ -2698,8 +2704,9 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 		t.Fatalf("audit 1 status = %s", got.Status)
 	}
 
-	// Audit 2 (within cooldown): cursor models are skipped immediately without
-	// enqueueing any cursor jobs; gateway takes it directly.
+	// Audit 2 (within cooldown): default routing proactively demotes the
+	// exhausted cursor pool behind gateway/audit so gateway takes slot 0
+	// directly without enqueueing any cursor jobs.
 	a2, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
 	if err != nil {
 		t.Fatal(err)
@@ -2714,10 +2721,30 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 	}
 	ae.finish(gwClaim2.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 	got2 := ae.audit(a2.ID)
-	if got2.Status != AuditDone || len(got2.Attempts) != 3 || got2.Attempts[0].Outcome != "skipped" || got2.Attempts[1].Outcome != "skipped" {
+	if got2.Status != AuditDone || len(got2.Attempts) != 1 || got2.Attempts[0].Model != "gateway/audit" || got2.Attempts[0].Outcome != "answered" {
 		t.Fatalf("audit 2 = %s attempts=%+v", got2.Status, got2.Attempts)
 	}
 	if cursorSpent(got2) {
+		t.Fatal("proactively demoted cursor pool must not report cursorSpent")
+	}
+
+	// Explicit chain placing cursor first during cooldown still skips cursor
+	// at runtime with a synthetic "skipped" attempt instead of wasting a job.
+	a2Explicit, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-medium", "gateway/audit"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Fatalf("explicit audit 2 wasted a cursor job during spent cooldown: %+v", agentJobOf(t, w.Job))
+	}
+	gwClaim2Exp := ae.takeOn(gw)
+	ae.finish(gwClaim2Exp.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	got2Exp := ae.audit(a2Explicit.ID)
+	if got2Exp.Status != AuditDone || len(got2Exp.Attempts) != 2 || got2Exp.Attempts[0].Outcome != "skipped" {
+		t.Fatalf("explicit audit 2 = %s attempts=%+v", got2Exp.Status, got2Exp.Attempts)
+	}
+	if cursorSpent(got2Exp) {
 		t.Fatal("synthetic cooldown skips must not report cursorSpent")
 	}
 
@@ -2729,17 +2756,17 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	cOffline := ae.takeOn(ae.box)
-	if job := agentJobOf(t, cOffline); job.CLI != "cursor" || job.Model != "grok-4.7-high" {
+	if job := agentJobOf(t, cOffline); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
 		t.Fatalf("offline gateway fallback should still try cursor, got %+v", job)
 	}
-	// Answering (even unreadable) clears cooldown for that model; finish clean here.
+	// Answering (even unreadable) clears cooldown for the cursor pool; finish clean here.
 	ae.finish(cOffline.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 	if got := ae.audit(aOffline.ID); got.Status != AuditDone {
 		t.Fatalf("offline-gateway audit status = %s", got.Status)
 	}
 	ae.runnerSeen(gw, true)
 
-	// Re-spend cursor/grok-4.7-high, then verify a synthetic skip followed by
+	// Re-spend cursor, then verify a synthetic skip followed by
 	// a gateway failure does NOT turn the audit into AuditLimited.
 	aSpend, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
 	if err != nil {
@@ -2769,7 +2796,7 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 	}
 
 	// Manual single-CLI audit during cooldown still runs (no other CLI in chain)
-	// and clears the cooldown for that model when it succeeds.
+	// and clears the cooldown for the cursor pool when it succeeds.
 	manual, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high"}})
 	if err != nil {
 		t.Fatal(err)
@@ -2794,8 +2821,9 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 		t.Fatalf("disk quota audit = %s", got.Status)
 	}
 
-	// Audit 3: cursor/grok-4.7-high was NOT cooled down by disk quota and is tried again immediately.
-	a3, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	// Audit 3: cursor pool was NOT cooled down by disk quota and is tried again immediately;
+	// exhausting grok-4.7-high in a custom chain skips grok-4.7-medium straight to gateway (pool-scoped).
+	a3, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium", "gateway/audit"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2804,17 +2832,17 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 		t.Fatalf("audit 3 after disk quota = %+v, want cursor/grok-4.7-high", job)
 	}
 	ae.finish(c3.ID, "failed", map[string]any{}, "out of usage")
-	// cursor/grok-4.7-medium is still in cooldown so audit 3 skips it straight to gateway.
+	// cursor/grok-4.7-medium shares the cursor pool so audit 3 skips it straight to gateway.
 	gwClaim3 := ae.takeOn(gw)
 	if job := agentJobOf(t, gwClaim3); job.CLI != GatewayCLI {
-		t.Fatalf("audit 3 should skip still-spent medium to gateway, got %+v", job)
+		t.Fatalf("audit 3 should skip pool-spent medium to gateway, got %+v", job)
 	}
 	ae.finish(gwClaim3.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 	if got := ae.audit(a3.ID); got.Status != AuditDone {
 		t.Fatalf("audit 3 status = %s", got.Status)
 	}
 
-	// After advancing clock past auditCLISpentCooldown, cursor/grok-4.7-high is probed again.
+	// After advancing clock past auditCLISpentCooldown, cursor is probed again.
 	ae.setClock(ae.clockNow().Add(time.Hour + time.Minute))
 	ae.runnerSeen(ae.box, true)
 	ae.runnerSeen(gw, true)
@@ -2823,11 +2851,11 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	c4 := ae.takeOn(ae.box)
-	if job := agentJobOf(t, c4); job.CLI != "cursor" || job.Model != "grok-4.7-high" {
-		t.Fatalf("audit 4 after cooldown expiry = %+v, want cursor/grok-4.7-high", job)
+	if job := agentJobOf(t, c4); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
+		t.Fatalf("audit 4 after cooldown expiry = %+v, want cursor/grok-4.7-medium", job)
 	}
 	ae.finish(c4.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
-	if got := ae.audit(a4.ID); got.Status != AuditDone || got.Model != "cursor/grok-4.7-high" {
+	if got := ae.audit(a4.ID); got.Status != AuditDone || got.Model != "cursor/grok-4.7-medium" {
 		t.Fatalf("audit 4 = %s model=%q", got.Status, got.Model)
 	}
 
@@ -3243,4 +3271,65 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 			t.Fatalf("warns after cooldown = %d, want 1", warns)
 		}
 	})
+}
+
+// WP-2570: a Cursor model after another Cursor model that just spent the
+// shared pool isn't asked again in the same pass.
+func TestAuditCursorPoolSpentSkipsLaterCursorModel(t *testing.T) {
+	ae := newAgentEnv(t)
+	box := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ae.takeOn(box)
+	if job := agentJobOf(t, c); job.Model != "grok-4.7-high" {
+		t.Fatalf("first job = %+v", job)
+	}
+	ae.finish(c.ID, "failed", map[string]any{}, "out of usage")
+	ae.work()
+	if w := ae.rpoll(ae.admin, box); w.Job != nil {
+		t.Fatalf("a second Cursor job was claimed after the pool was spent: %+v", agentJobOf(t, w.Job))
+	}
+	if got := ae.audit(a.ID); got.Status != AuditLimited {
+		t.Fatalf("audit status = %s, want limited; attempts=%+v", got.Status, got.Attempts)
+	}
+}
+
+// WP-2570: with the Cursor pool already cooling down, a Cursor model that
+// failed some other way than a usage limit doesn't stand for the pool being
+// spent: the next Cursor model is still asked, and the audit that then fails
+// ends failed, not limited.
+func TestAuditCursorNonLimitFailureStillAsksLaterCursorModel(t *testing.T) {
+	ae := newAgentEnv(t)
+	box := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, "cursor", "grok-4.7-high")
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ae.takeOn(box)
+	if job := agentJobOf(t, c); job.Model != "grok-4.7-high" {
+		t.Fatalf("first job = %+v", job)
+	}
+	ae.finish(c.ID, "failed", map[string]any{}, "timed out")
+	c2 := ae.takeOn(box)
+	if job := agentJobOf(t, c2); job.Model != "grok-4.7-medium" {
+		t.Fatalf("second job = %+v, want grok-4.7-medium probed after a timeout", job)
+	}
+	ae.finish(c2.ID, "failed", map[string]any{}, "timed out")
+	ae.work()
+	got := ae.audit(a.ID)
+	if got.Status != AuditFailed {
+		t.Fatalf("audit status = %s, want failed; attempts=%+v", got.Status, got.Attempts)
+	}
+	if slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool { return x.Outcome == "spent" }) {
+		t.Fatalf("a timeout was recorded as a usage limit: %+v", got.Attempts)
+	}
 }

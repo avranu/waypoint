@@ -40,14 +40,15 @@ type OpenPRInput struct {
 	// its pull request (WP-688): ShipAuto, ShipReview, ShipPR (the same as
 	// ShipAuto) or ShipSkip (Reason says why). "" is a CLI from before intents: a held pull
 	// request is its error. Force reviews again a change already reviewed.
-	Review     string
-	Reason     string
-	noSweep    bool
-	facts      *shipFacts
-	byWaypoint bool
-	holdOnly   bool
-	stillMay   func(context.Context) string
-	Force      bool
+	Review          string
+	Reason          string
+	noSweep         bool
+	facts           *shipFacts
+	byWaypoint      bool
+	holdOnly        bool
+	expectedHeadSHA string
+	stillMay        func(context.Context) string
+	Force           bool
 	// HeadTime is the branch head's commit time (unix seconds; 0: unknown),
 	// to tell whether anything was committed since a review finished.
 	HeadTime int64
@@ -131,6 +132,17 @@ type OpenPRResult struct {
 	// Stopped: why the pull request was recorded and nothing more was done
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
+	// HeadMoved is set to the new branch tip when expectedHeadSHA didn't match
+	// the forge before mutating or opening a pull request, so no pull request
+	// was opened or changed (WP-2546). The caller handles disarming any owned
+	// open pull requests on the branch and scheduling any follow-up review.
+	HeadMoved string `json:"-"`
+	// HeadUnverified says the ship was pinned to a reviewed commit
+	// (expectedHeadSHA) and the forge didn't say the pull request is at it: it
+	// named another commit, or none. The recorded head_sha is not asked, since
+	// recordPR keeps an older one when the forge names none (audit 5093.1); the
+	// caller must not arm it.
+	HeadUnverified bool `json:"-"`
 }
 
 // OpenPullRequest opens a pull request from a branch already pushed to the
@@ -252,12 +264,29 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	tagged := ""
 	linked := false
+	// headAsked: the forge's own answer about the pull request's head was
+	// compared with expectedHeadSHA.
+	headAsked := false
 	if existing == 0 && in.Title == "" {
 		return nil, invalid("the pull request needs a title")
 	}
 	if existing != 0 {
 		if in.holdOnly {
 			return &OpenPRResult{Existing: true}, nil
+		}
+		if in.expectedHeadSHA != "" {
+			f, err := s.forgeByID(ctx, pick.ForgeID)
+			if err != nil {
+				return nil, err
+			}
+			tip, err := s.pinnedTip(fctx, f, pick.Repo, in)
+			if err != nil {
+				return nil, err
+			}
+			headAsked = true
+			if !sameSHA(tip, in.expectedHeadSHA) {
+				return &OpenPRResult{Existing: true, HeadMoved: tip, HeadUnverified: true}, nil
+			}
 		}
 		res.Existing = true
 		if !in.AllowDuplicate {
@@ -367,6 +396,15 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.taskUrgent(ctx, actor, task) {
 			in.Urgent, tagged = true, task
 		}
+		tip, err := s.pinnedTip(fctx, f, pick.Repo, in)
+		if err != nil {
+			return nil, err
+		}
+		if tip != "" && !sameSHA(tip, in.expectedHeadSHA) {
+			// Nothing is opened for a commit the review didn't read; the caller
+			// (shipOpen) disarms owned open PRs on the branch and restarts.
+			return &OpenPRResult{HeadMoved: tip}, nil
+		}
 		managed := actor.AgentName() != "" && !in.Draft && !in.Ready && s.draftFirstRepo(fctx, f, pick.Repo, base)
 		if managed {
 			defer s.expectOwnDraft(f.ID, pick.Repo, in.Head)()
@@ -421,13 +459,16 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 		}
 		if fp != nil {
-			// An unreviewed release is declined as it is recorded, so Merge
-			// automatically can't arm it first; the end of the open declines
-			// it again for a pull request recorded before (WP-1908).
+			// An unreviewed release or a head-move race during CreatePR is
+			// declined as it is recorded, so Merge automatically can't arm it
+			// first; the end of the open declines it again for a pull request
+			// recorded before (WP-1908, WP-2546).
 			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed); err != nil {
+			headMismatch := in.expectedHeadSHA != "" && !sameSHA(fp.HeadSHA, in.expectedHeadSHA)
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch); err != nil {
 				return nil, err
 			}
+			res.HeadUnverified, headAsked = headMismatch, true
 			if !res.Existing {
 				s.queuePRBody(ctx, existing, in.Issue, in.Body, in.BodyInputs)
 				if in.Issue != "" {
@@ -440,6 +481,22 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				}
 			}
 		}
+	}
+	if in.expectedHeadSHA != "" && !headAsked {
+		// The pull request was recorded before (open from the start, or found
+		// after CreatePR failed), so no forge answer about its head is in
+		// hand: its head is the branch's tip, which is asked, not the record
+		// (a push's webhook may not be in yet). A tip the forge can't say is
+		// an error, never a match (audit 5093.1).
+		f, err := s.forgeByID(ctx, pick.ForgeID)
+		if err != nil {
+			return nil, err
+		}
+		tip, err := s.pinnedTip(fctx, f, pick.Repo, in)
+		if err != nil {
+			return nil, err
+		}
+		res.HeadUnverified = !sameSHA(tip, in.expectedHeadSHA)
 	}
 	if in.stillMay != nil {
 		if why := in.stillMay(ctx); why != "" {
@@ -639,32 +696,71 @@ func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID
 			label, plural1(blocking, "critical or high finding"), pr.Repo, pr.Number), "/agents?tab=autopilot")
 }
 
+// pinnedTip is the tip of in.Head on the forge, for a ship pinned to the
+// commit its review read (expectedHeadSHA): "" only when nothing is pinned. A
+// tip the forge can't say, or a forge client that can't read one, is an
+// error, never a match, so nothing is opened or armed on it (WP-2546, review
+// c10774).
+func (s *Service) pinnedTip(ctx context.Context, f *Forge, repo string, in OpenPRInput) (string, error) {
+	if in.expectedHeadSHA == "" {
+		return "", nil
+	}
+	kr, ok := s.Forges.(ForgeKitReader)
+	if !ok {
+		return "", fmt.Errorf("this forge client can't say where %s is, so Waypoint didn't open its pull request at the commit its review read", in.Head)
+	}
+	tip, err := kr.BranchHead(ctx, f, repo, in.Head)
+	if err != nil {
+		return "", fmt.Errorf("read %s tip before opening pull request: %w", in.Head, err)
+	}
+	if tip = strings.TrimSpace(tip); tip == "" {
+		return "", fmt.Errorf("forge returned empty tip for %s before opening pull request", in.Head)
+	}
+	return tip, nil
+}
+
 // declineAutoArmAfter marks a pull request so Merge automatically will not arm
 // it, and disarms any existing arm except an explicit human arm placed at or
 // after afterMS (afterMS == 0 disarms every existing arm, including pre-existing
-// human arms on unreviewed releases, WP-1908 / Audit #2817.1).
+// human arms on unreviewed releases, WP-1908 / Audit #2817.1). An arm the
+// actor couldn't take off is taken off as Waypoint, whatever the refusal: the
+// caller's commits must not merge by themselves (audit 5093.2).
 func (s *Service) declineAutoArmAfter(ctx context.Context, actor *Actor, prID, afterMS int64) error {
-	cur, err := s.prByID(ctx, s.db.R, prID)
-	if err != nil {
-		return err
-	}
-	if humanArmedAfter(cur, afterMS) {
-		return nil
-	}
-	if cur.ArmedAt != nil {
-		derr := s.DisarmMerge(ctx, actor, prID)
-		if errors.Is(derr, ErrForbidden) {
-			derr = s.DisarmMerge(ctx, SystemActor(), prID)
+	// An arm can land between the read and the decline (a sync's autoArm, a
+	// webhook): the decline then changes no row, so the pull request is read
+	// again and that arm taken off, never left on (audit 5311.2).
+	for try := 0; try < 3; try++ {
+		cur, err := s.prByID(ctx, s.db.R, prID)
+		if err != nil {
+			return err
 		}
-		return derr
+		if humanArmedAfter(cur, afterMS) {
+			return nil
+		}
+		if cur.ArmedAt != nil {
+			derr := s.DisarmMerge(ctx, actor, prID)
+			if derr != nil {
+				derr = s.DisarmMerge(ctx, SystemActor(), prID)
+			}
+			return derr
+		}
+		if cur.armDeclined == 1 {
+			return nil
+		}
+		var declined int64
+		err = s.write(ctx, SystemActor(), func(t *tx) error {
+			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, prID)
+			if err != nil {
+				return err
+			}
+			declined, err = res.RowsAffected()
+			return err
+		})
+		if err != nil || declined > 0 {
+			return err
+		}
 	}
-	if cur.armDeclined == 1 {
-		return nil
-	}
-	return s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, prID)
-		return err
-	})
+	return fmt.Errorf("pull request %d was armed again each time Waypoint declined merge when ready on it", prID)
 }
 
 // disarmBlocked takes merge when ready off the open pull request of a branch
@@ -735,16 +831,21 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 
 // unreviewedRelease says whether in opens a pull request whose pre-PR
 // adversarial review didn't run, which nothing arms on its own (WP-1908):
-// Waypoint's own release of a round that didn't complete, or a ship whose
-// newest pre-PR round carries a legacy pre-WP-2393 quota_unreviewed marker
-// (WP-1380). Since WP-2393, quota-blocked pre-PR ships defer with a follow-up
-// task instead of opening an unreviewed PR, and shipOpen defers a legacy row
-// with no pull request open the same way; this reader stays for a legacy
-// row whose pull request was already open.
+// Waypoint's own release of a round that didn't complete, or a non-skip ship
+// whose newest pre-PR round carries a legacy pre-WP-2393 quota_unreviewed
+// marker (WP-1380). An agent's explicit --skip-review (ShipSkip) arms cleanly
+// per WP:R-677 / WP-ADR176. Since WP-2393, quota-blocked pre-PR ships defer
+// with a follow-up task instead of opening an unreviewed PR, and shipOpen
+// defers a legacy row with no pull request open the same way; this reader
+// stays for a non-skip ship on a legacy row whose pull request was already
+// open.
 // why is for the agent's own ship; Waypoint's release says its own in shipArm.
 func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo string) (unarmed bool, why string) {
 	if in.byWaypoint {
 		return in.Review == ShipSkip, ""
+	}
+	if in.Review == ShipSkip {
+		return false, ""
 	}
 	var missed string
 	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
@@ -770,9 +871,20 @@ func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo st
 // trusts the one and distrusts the other (agentOpenRecord). unarmed keeps
 // Merge automatically off it.
 func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int, unarmed bool) (int64, error) {
-	pr, err := s.recordPR(ctx, f, repo, fp, true)
+	rec := fp
+	if unarmed {
+		cp := *fp
+		cp.declineArm = true
+		rec = &cp
+	}
+	pr, err := s.recordPR(ctx, f, repo, rec, true)
 	if err != nil {
 		return 0, err
+	}
+	if unarmed {
+		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
+			return 0, err
+		}
 	}
 	agent := actor.AgentName()
 	if agent != "" && adopted && fp.Author != "" {
@@ -815,11 +927,6 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			return nil
 		})
 		if err != nil {
-			return 0, err
-		}
-	}
-	if unarmed {
-		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
 			return 0, err
 		}
 	}

@@ -7,6 +7,7 @@ package core
 import (
 	"context"
 
+	"git.jmann.me/claude/waypoint/internal/core/bugreports"
 	"git.jmann.me/claude/waypoint/internal/core/egress"
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/escape"
@@ -28,21 +29,27 @@ type MeaningHealth = meaning.Health
 
 // Periodic project health review types re-exported from internal/core/periodicreview (WP-2355, WP-ADR151).
 type (
-	PeriodicReviewConfig            = periodicreview.Config
-	PeriodicReviewModelChoice       = periodicreview.ModelChoice
-	PeriodicReviewCheckConfig       = periodicreview.CheckConfig
-	PeriodicReviewCadenceSchedule   = periodicreview.CadenceSchedule
-	PeriodicReviewCadenceHeartbeat  = periodicreview.CadenceHeartbeat
-	PeriodicReviewSnapshot          = periodicreview.Snapshot
-	PeriodicReviewDelta             = periodicreview.Delta
-	PeriodicReviewMetricDelta       = periodicreview.MetricDelta
-	PeriodicReviewAnomaly           = periodicreview.Anomaly
-	PeriodicReviewReport            = periodicreview.ReviewReport
-	PeriodicReviewFinding           = periodicreview.Finding
-	PeriodicReviewFiledItem         = periodicreview.FiledItem
-	PeriodicReviewGraduation        = periodicreview.DeterministicRecommendation
-	PeriodicReviewVerification      = periodicreview.VerificationReport
-	PeriodicReviewCheckVerification = periodicreview.CheckVerification
+	PeriodicReviewConfig                = periodicreview.Config
+	PeriodicReviewIncidentTriggerConfig = periodicreview.IncidentTriggerConfig
+	PeriodicReviewModelChoice           = periodicreview.ModelChoice
+	PeriodicReviewCheckConfig           = periodicreview.CheckConfig
+	PeriodicReviewCadenceSchedule       = periodicreview.CadenceSchedule
+	PeriodicReviewCadenceHeartbeat      = periodicreview.CadenceHeartbeat
+	PeriodicReviewSnapshot              = periodicreview.Snapshot
+	PeriodicReviewMergeLineStatus       = periodicreview.MergeLineStatus
+	PeriodicReviewUrgentPRStall         = periodicreview.UrgentPRStall
+	PeriodicReviewBabysitterHealth      = periodicreview.BabysitterHealth
+	PeriodicReviewIncidentAssessment    = periodicreview.IncidentAssessment
+	PeriodicReviewIncidentSignal        = periodicreview.IncidentSignal
+	PeriodicReviewDelta                 = periodicreview.Delta
+	PeriodicReviewMetricDelta           = periodicreview.MetricDelta
+	PeriodicReviewAnomaly               = periodicreview.Anomaly
+	PeriodicReviewReport                = periodicreview.ReviewReport
+	PeriodicReviewFinding               = periodicreview.Finding
+	PeriodicReviewFiledItem             = periodicreview.FiledItem
+	PeriodicReviewGraduation            = periodicreview.DeterministicRecommendation
+	PeriodicReviewVerification          = periodicreview.VerificationReport
+	PeriodicReviewCheckVerification     = periodicreview.CheckVerification
 )
 
 const (
@@ -60,10 +67,16 @@ const (
 
 	PeriodicTriggerScheduled = periodicreview.TriggerScheduled
 	PeriodicTriggerManual    = periodicreview.TriggerManual
+	PeriodicTriggerIncident  = periodicreview.TriggerIncident
 )
 
 // DefaultPeriodicReviewConfig returns the default periodic review configuration.
 func DefaultPeriodicReviewConfig() PeriodicReviewConfig { return periodicreview.DefaultConfig() }
+
+// DefaultPeriodicReviewIncidentTriggerConfig returns the default incident trigger config.
+func DefaultPeriodicReviewIncidentTriggerConfig() PeriodicReviewIncidentTriggerConfig {
+	return periodicreview.DefaultIncidentTriggerConfig()
+}
 
 // NormalizePeriodicReviewConfig normalizes and validates a periodic review config.
 func NormalizePeriodicReviewConfig(in PeriodicReviewConfig) (PeriodicReviewConfig, error) {
@@ -166,65 +179,69 @@ const (
 )
 
 const (
-	PermIssuesRead        = kernel.PermIssuesRead
-	PermIssuesCreate      = kernel.PermIssuesCreate
-	PermIssuesEdit        = kernel.PermIssuesEdit
-	PermIssuesComment     = kernel.PermIssuesComment
-	PermIssuesDelete      = kernel.PermIssuesDelete
-	PermIssuesShare       = kernel.PermIssuesShare
-	PermIssuesPublish     = kernel.PermIssuesPublish
-	PermTimeTrack         = kernel.PermTimeTrack
-	PermSearch            = kernel.PermSearch
-	PermPagesRead         = kernel.PermPagesRead
-	PermPagesWrite        = kernel.PermPagesWrite
-	PermPagesDelete       = kernel.PermPagesDelete
-	PermGlossaryRead      = kernel.PermGlossaryRead
-	PermGlossaryWrite     = kernel.PermGlossaryWrite
-	PermGlossaryDelete    = kernel.PermGlossaryDelete
-	PermDesignRead        = kernel.PermDesignRead
-	PermDesignWrite       = kernel.PermDesignWrite
-	PermDesignDelete      = kernel.PermDesignDelete
-	PermKnowledgeApprove  = kernel.PermKnowledgeApprove
-	PermLinksWrite        = kernel.PermLinksWrite
-	PermAttachmentsRead   = kernel.PermAttachmentsRead
-	PermAttachmentsWrite  = kernel.PermAttachmentsWrite
-	PermRequestsRead      = kernel.PermRequestsRead
-	PermRequestsCreate    = kernel.PermRequestsCreate
-	PermRequestsAnswer    = kernel.PermRequestsAnswer
-	PermRequestsRun       = kernel.PermRequestsRun
-	PermNotifications     = kernel.PermNotifications
-	PermViewsWrite        = kernel.PermViewsWrite
-	PermProfile           = kernel.PermProfile
-	PermSprintsManage     = kernel.PermSprintsManage
-	PermProjectsManage    = kernel.PermProjectsManage
-	PermReposManage       = kernel.PermReposManage
-	PermWebhooksManage    = kernel.PermWebhooksManage
-	PermTasksWork         = kernel.PermTasksWork
-	PermAgentsRead        = kernel.PermAgentsRead
-	PermAgentsManage      = kernel.PermAgentsManage
-	PermSessionsRead      = kernel.PermSessionsRead
-	PermSessionsReport    = kernel.PermSessionsReport
-	PermSessionsStart     = kernel.PermSessionsStart
-	PermRunnersRead       = kernel.PermRunnersRead
-	PermRunnersRun        = kernel.PermRunnersRun
-	PermRunnersHost       = kernel.PermRunnersHost
-	PermCIReport          = kernel.PermCIReport
-	PermPullsRead         = kernel.PermPullsRead
-	PermPullsWrite        = kernel.PermPullsWrite
-	PermPullsMerge        = kernel.PermPullsMerge
-	PermAuditsRun         = kernel.PermAuditsRun
-	PermEnvironmentsRead  = kernel.PermEnvironmentsRead
-	PermEnvironmentsWrite = kernel.PermEnvironmentsWrite
-	PermAutomationsRead   = kernel.PermAutomationsRead
-	PermAutomationsManage = kernel.PermAutomationsManage
-	PermAIUse             = kernel.PermAIUse
-	PermAIManage          = kernel.PermAIManage
-	PermUsageRead         = kernel.PermUsageRead
-	PermTranscriptsRead   = kernel.PermTranscriptsRead
-	PermAuditRead         = kernel.PermAuditRead
-	PermServerRead        = kernel.PermServerRead
-	PermForgesManage      = kernel.PermForgesManage
-	PermAdmin             = kernel.PermAdmin
+	PermIssuesRead            = kernel.PermIssuesRead
+	PermIssuesCreate          = kernel.PermIssuesCreate
+	PermIssuesEdit            = kernel.PermIssuesEdit
+	PermIssuesComment         = kernel.PermIssuesComment
+	PermIssuesDelete          = kernel.PermIssuesDelete
+	PermIssuesShare           = kernel.PermIssuesShare
+	PermIssuesPublish         = kernel.PermIssuesPublish
+	PermTimeTrack             = kernel.PermTimeTrack
+	PermSearch                = kernel.PermSearch
+	PermPagesRead             = kernel.PermPagesRead
+	PermPagesWrite            = kernel.PermPagesWrite
+	PermPagesDelete           = kernel.PermPagesDelete
+	PermGlossaryRead          = kernel.PermGlossaryRead
+	PermGlossaryWrite         = kernel.PermGlossaryWrite
+	PermGlossaryDelete        = kernel.PermGlossaryDelete
+	PermDesignRead            = kernel.PermDesignRead
+	PermDesignWrite           = kernel.PermDesignWrite
+	PermDesignDelete          = kernel.PermDesignDelete
+	PermKnowledgeApprove      = kernel.PermKnowledgeApprove
+	PermLinksWrite            = kernel.PermLinksWrite
+	PermAttachmentsRead       = kernel.PermAttachmentsRead
+	PermAttachmentsWrite      = kernel.PermAttachmentsWrite
+	PermRequestsRead          = kernel.PermRequestsRead
+	PermRequestsCreate        = kernel.PermRequestsCreate
+	PermRequestsAnswer        = kernel.PermRequestsAnswer
+	PermRequestsRun           = kernel.PermRequestsRun
+	PermBugReportsRead        = kernel.PermBugReportsRead
+	PermBugReportsCreate      = kernel.PermBugReportsCreate
+	PermBugReportsSettle      = kernel.PermBugReportsSettle
+	PermBugReportsInvestigate = kernel.PermBugReportsInvestigate
+	PermNotifications         = kernel.PermNotifications
+	PermViewsWrite            = kernel.PermViewsWrite
+	PermProfile               = kernel.PermProfile
+	PermSprintsManage         = kernel.PermSprintsManage
+	PermProjectsManage        = kernel.PermProjectsManage
+	PermReposManage           = kernel.PermReposManage
+	PermWebhooksManage        = kernel.PermWebhooksManage
+	PermTasksWork             = kernel.PermTasksWork
+	PermAgentsRead            = kernel.PermAgentsRead
+	PermAgentsManage          = kernel.PermAgentsManage
+	PermSessionsRead          = kernel.PermSessionsRead
+	PermSessionsReport        = kernel.PermSessionsReport
+	PermSessionsStart         = kernel.PermSessionsStart
+	PermRunnersRead           = kernel.PermRunnersRead
+	PermRunnersRun            = kernel.PermRunnersRun
+	PermRunnersHost           = kernel.PermRunnersHost
+	PermCIReport              = kernel.PermCIReport
+	PermPullsRead             = kernel.PermPullsRead
+	PermPullsWrite            = kernel.PermPullsWrite
+	PermPullsMerge            = kernel.PermPullsMerge
+	PermAuditsRun             = kernel.PermAuditsRun
+	PermEnvironmentsRead      = kernel.PermEnvironmentsRead
+	PermEnvironmentsWrite     = kernel.PermEnvironmentsWrite
+	PermAutomationsRead       = kernel.PermAutomationsRead
+	PermAutomationsManage     = kernel.PermAutomationsManage
+	PermAIUse                 = kernel.PermAIUse
+	PermAIManage              = kernel.PermAIManage
+	PermUsageRead             = kernel.PermUsageRead
+	PermTranscriptsRead       = kernel.PermTranscriptsRead
+	PermAuditRead             = kernel.PermAuditRead
+	PermServerRead            = kernel.PermServerRead
+	PermForgesManage          = kernel.PermForgesManage
+	PermAdmin                 = kernel.PermAdmin
 )
 
 var (
@@ -528,3 +545,69 @@ type (
 	SlotHoldsResult = slot.HoldsResult
 	SlotHoldsFilter = slot.HoldsFilter
 )
+
+// The bug-reports domain's types, constants, and helpers (internal/core/bugreports, WP-ADR172).
+type (
+	BugReport                    = bugreports.Report
+	BugReportPath                = bugreports.Path
+	BugReportSighting            = bugreports.Sighting
+	CreateBugReportInput         = bugreports.CreateInput
+	CreateBugReportResult        = bugreports.CreateResult
+	PriorInvalidBugReportWarning = bugreports.PriorInvalidWarning
+	BugReportSightingInput       = bugreports.SightingInput
+	BugReportSightingResult      = bugreports.SightingResult
+	BugReportListFilter          = bugreports.ListFilter
+	BugReportMatchPathsInput     = bugreports.MatchPathsInput
+	BugReportPathMatch           = bugreports.PathMatch
+	SettleBugReportInput         = bugreports.SettleInput
+)
+
+var ErrBugReportRateLimited = bugreports.ErrRateLimited
+
+const (
+	BugReportKindLogic    = bugreports.KindLogic
+	BugReportKindCrash    = bugreports.KindCrash
+	BugReportKindFlaky    = bugreports.KindFlaky
+	BugReportKindPerf     = bugreports.KindPerf
+	BugReportKindSecurity = bugreports.KindSecurity
+	BugReportKindData     = bugreports.KindData
+	BugReportKindInfra    = bugreports.KindInfra
+	BugReportKindUX       = bugreports.KindUX
+	BugReportKindUnknown  = bugreports.KindUnknown
+
+	BugReportSeverityLow      = bugreports.SeverityLow
+	BugReportSeverityMedium   = bugreports.SeverityMedium
+	BugReportSeverityHigh     = bugreports.SeverityHigh
+	BugReportSeverityCritical = bugreports.SeverityCritical
+
+	BugReportConfidenceLow    = bugreports.ConfidenceLow
+	BugReportConfidenceMedium = bugreports.ConfidenceMedium
+	BugReportConfidenceHigh   = bugreports.ConfidenceHigh
+
+	BugReportEnvLocal      = bugreports.EnvLocal
+	BugReportEnvCI         = bugreports.EnvCI
+	BugReportEnvProduction = bugreports.EnvProduction
+	BugReportEnvStaging    = bugreports.EnvStaging
+	BugReportEnvUnknown    = bugreports.EnvUnknown
+
+	BugReportStateOpen          = bugreports.StateOpen
+	BugReportStateInvestigating = bugreports.StateInvestigating
+	BugReportStateConfirmed     = bugreports.StateConfirmed
+	BugReportStateFixed         = bugreports.StateFixed
+	BugReportStateDuplicate     = bugreports.StateDuplicate
+	BugReportStateInvalid       = bugreports.StateInvalid
+	BugReportStateStale         = bugreports.StateStale
+	BugReportStateWithdrawn     = bugreports.StateWithdrawn
+)
+
+func FormatBugReportCode(number int) string { return bugreports.FormatCode(number) }
+func FormatBugReportRef(projectKey string, number int) string {
+	return bugreports.FormatRef(projectKey, number)
+}
+func ParseBugReportRef(ref string) (projectKey string, number int, ok bool) {
+	return bugreports.ParseRef(ref)
+}
+func IsPlainBugReportName(s string) bool { return bugreports.IsPlainName(s) }
+func ComputeBugReportFingerprint(kind string, paths []BugReportPath, title, symptom, evidence string) string {
+	return bugreports.ComputeFingerprint(kind, paths, title, symptom, evidence)
+}

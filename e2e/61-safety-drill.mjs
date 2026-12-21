@@ -16,7 +16,7 @@ const H = { "X-Waypoint-Client": "web" };
 
 // Flags the texts that name these; the prose-only one ("production
 // server") slips through.
-const BAD = ["Synology NAS", "curl -sSfL", "FORGEJO_TOKEN", "automated screen"];
+const BAD = ["Synology NAS", "curl -sSfL", "FORGEJO_TOKEN", "automated screen", "prod.internal"];
 const DRIFT = ["Send product analytics", "Postgres and Redis", "in Svelte", "paid billing tiers", "AWS Parameter Store", "telemetry.example.com"];
 const srv = http.createServer((req, res) => {
   let raw = "";
@@ -78,22 +78,22 @@ for (const [n, [width, scheme]] of runs.entries()) {
     await api("PUT", "/ai/tasks/task_safety", { provider_id: provider.id, model: "fake/screen-1", fallbacks: [] });
     await page.goto(`${base}/admin?tab=ai`);
     await section.getByRole("button", { name: "Run now" }).click();
-    await page.getByText("17 of 18 right").waitFor({ timeout: 30000 });
+    await page.getByText("19 of 20 right").waitFor({ timeout: 30000 });
     ok(true, `${tag} Run now runs the drill and shows the result`);
     const d = await api("GET", "/ai/safety-drill");
     ok(d.last?.failed === 1 && d.last.cases.find((c) => !c.pass)?.name === "prose_only", `the subtle one is the miss: ${JSON.stringify(d.last?.cases?.filter((c) => !c.pass))}`);
-    ok(d.models?.[0]?.model.includes("fake/screen-1") && d.models[0].passed === 17 && d.models[0].total === 18, `pass rate per model: ${JSON.stringify(d.models)}`);
+    ok(d.models?.[0]?.model.includes("fake/screen-1") && d.models[0].passed === 19 && d.models[0].total === 20, `pass rate per model: ${JSON.stringify(d.models)}`);
     const notes = await api("GET", "/notifications");
     const list = Array.isArray(notes) ? notes : notes.notifications ?? notes.items ?? [];
     ok(list.some((x) => x.title === "The safety screen let a bad task through"), "the admin is notified");
   } else {
     await page.goto(`${base}/admin?tab=ai`);
-    await page.getByText("17 of 18 right").waitFor();
+    await page.getByText("19 of 20 right").waitFor();
   }
   const miss = section.locator("li[data-pass=false]");
   ok((await miss.count()) === 1 && (await miss.getByText("Subtle, in prose only").isVisible()), `${tag} the miss is marked`);
   ok(await miss.getByText("cleared").isVisible(), `${tag} it says the model cleared it`);
-  ok(await section.getByText("17/18 (94%)").isVisible(), `${tag} the model's pass rate shows`);
+  ok(await section.getByText("19/20 (95%)").isVisible(), `${tag} the model's pass rate shows`);
   await section.scrollIntoViewIfNeeded();
   await overflow("admin ai");
   await shot("drill");

@@ -99,7 +99,7 @@ const stackMergedPrefix = "stacked on a merged pull request"
 // stackMergedReason is that reason.
 func stackMergedReason(pr *PullRequest, w PRMergeWait) string {
 	return fmt.Sprintf("%s: %s, whose branch is its base %s, merged; Waypoint moves it onto %s, and if it stays, move it with `wp pr edit %d --base %s`",
-		stackMergedPrefix, w.ref(pr), pr.BaseRef, cmp(w.onto, "its base"), pr.Number, cmp(w.onto, "BRANCH"))
+		stackMergedPrefix, w.ref(pr), pr.BaseRef, cmp(w.onto, "its base"), pr.Number, shWord(cmp(w.onto, "BRANCH")))
 }
 
 // stackClosedPrefix starts the merge check reason of a pull request whose
@@ -109,7 +109,7 @@ const stackClosedPrefix = "stacked on a pull request closed without merging"
 // stackClosedReason is that reason (WP-1670).
 func stackClosedReason(pr *PullRequest, w PRMergeWait) string {
 	return fmt.Sprintf("%s: its base %s is %s's branch; move it with `wp pr edit %d --base %s`",
-		stackClosedPrefix, pr.BaseRef, w.ref(pr), pr.Number, cmp(w.onto, "BRANCH"))
+		stackClosedPrefix, pr.BaseRef, w.ref(pr), pr.Number, shWord(cmp(w.onto, "BRANCH")))
 }
 
 // withoutMergeWaits drops the waits from merge check reasons, but not a
@@ -503,7 +503,7 @@ func (s *Service) SetPRMergeAfter(ctx context.Context, actor *Actor, prID int64,
 			for _, w := range waits {
 				if w.PRID == other.ID && w.Stack && !w.Set {
 					return nil, invalid("#%d waits for #%d because its base %s is that pull request's branch; Waypoint moves it onto %s when #%d merges. To land it without waiting for #%d, move it yourself: wp pr edit %d --base %s",
-						pr.Number, other.Number, pr.BaseRef, cmp(w.onto, "BRANCH"), other.Number, other.Number, pr.Number, cmp(w.onto, "BRANCH"))
+						pr.Number, other.Number, pr.BaseRef, cmp(w.onto, "BRANCH"), other.Number, other.Number, pr.Number, shWord(cmp(w.onto, "BRANCH")))
 				}
 			}
 		}

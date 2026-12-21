@@ -32,7 +32,7 @@ func TestAuditModelSettingsAndDefaultChain(t *testing.T) {
 	if got.Custom || got.AllowClaudeSonnet || got.ClaudeSonnetFirst {
 		t.Fatalf("initial settings = %+v, want default", got)
 	}
-	wantDef := []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}
+	wantDef := []string{"cursor/grok-4.7-medium"}
 	if !slices.Equal(got.Default, wantDef) || !slices.Equal(got.Effective, wantDef) {
 		t.Fatalf("default=%v effective=%v, want %v", got.Default, got.Effective, wantDef)
 	}
@@ -42,7 +42,7 @@ func TestAuditModelSettingsAndDefaultChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantFallback := []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium", "claude/sonnet"}
+	wantFallback := []string{"cursor/grok-4.7-medium", "claude/sonnet"}
 	if !got.Custom || !got.AllowClaudeSonnet || got.ClaudeSonnetFirst || !slices.Equal(got.Effective, wantFallback) {
 		t.Fatalf("fallback settings = %+v, want effective %v", got, wantFallback)
 	}
@@ -55,7 +55,7 @@ func TestAuditModelSettingsAndDefaultChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantFirst := []string{"claude/sonnet", "cursor/grok-4.7-high", "cursor/grok-4.7-medium"}
+	wantFirst := []string{"claude/sonnet", "cursor/grok-4.7-medium"}
 	if !got.ClaudeSonnetFirst || !got.AllowClaudeSonnet || !slices.Equal(got.Effective, wantFirst) {
 		t.Fatalf("first settings = %+v, want effective %v", got, wantFirst)
 	}
@@ -96,7 +96,7 @@ func TestAuditModelSettingsPlacesClaudeSonnetBeforeGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium", "claude/sonnet", "gateway/audit"}
+	want := []string{"cursor/grok-4.7-medium", "claude/sonnet", "gateway/audit"}
 	if !slices.Equal(got.Effective, want) {
 		t.Fatalf("fallback with gateway = %v, want %v", got.Effective, want)
 	}
@@ -108,7 +108,7 @@ func TestAuditModelSettingsPlacesClaudeSonnetBeforeGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantFirst := []string{"claude/sonnet", "cursor/grok-4.7-high", "cursor/grok-4.7-medium", "gateway/audit"}
+	wantFirst := []string{"claude/sonnet", "cursor/grok-4.7-medium", "gateway/audit"}
 	if !slices.Equal(got.Effective, wantFirst) {
 		t.Fatalf("first with gateway = %v, want %v", got.Effective, wantFirst)
 	}
@@ -150,7 +150,7 @@ func TestAuditModelSettingsWithoutItsGateway(t *testing.T) {
 		want   []string
 	}{
 		{`{"models":["claude/sonnet","gateway/audit"]}`, []string{"claude/sonnet"}},
-		{`{"models":["gateway/audit"]}`, []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}},
+		{`{"models":["gateway/audit"]}`, []string{"cursor/grok-4.7-medium"}},
 	} {
 		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT OR REPLACE INTO server_settings(key, value) VALUES (?, ?)`, auditModelsSettingKey, tc.stored); err != nil {
 			t.Fatal(err)
@@ -258,5 +258,21 @@ func TestRefuseMarkAfterCheckAllowsDeferOpenAndEndedRounds(t *testing.T) {
 	}
 	if err := mark(carried, 2, "rejected", ""); err != nil {
 		t.Errorf("carried: open->rejected: %v", err)
+	}
+}
+
+func TestIsDefaultAuditModelsLegacySonnetChains(t *testing.T) {
+	e := newEnv(t)
+	for _, m := range [][]string{
+		{"cursor/grok-4.7-high", "cursor/grok-4.7-medium", "claude/sonnet", "gateway/audit"},
+		{"claude/sonnet", "cursor/grok-4.7-high", "cursor/grok-4.7-medium", "gateway/audit"},
+		{"cursor/grok-4.7-high", "cursor/grok-4.7-medium", "claude/sonnet"},
+	} {
+		if !e.s.isDefaultAuditModels(e.ctx, m) {
+			t.Fatalf("isDefaultAuditModels(%v) = false, want true", m)
+		}
+	}
+	if e.s.isDefaultAuditModels(e.ctx, []string{"cursor/grok-4.7-high", "claude/opus"}) {
+		t.Fatal("a custom chain counted as default")
 	}
 }

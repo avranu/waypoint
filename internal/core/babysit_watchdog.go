@@ -304,7 +304,7 @@ func (s *Service) noticeRest(ctx context.Context, b *Babysit, pr *PullRequest, i
 // personsWait: a wait a person owns or was already asked about.
 func personsWait(wait string) bool {
 	return strings.HasPrefix(wait, parkWait) || strings.HasPrefix(wait, "review gate: ") || strings.HasSuffix(wait, " asked for changes") ||
-		strings.Contains(wait, personCommentsWait) || strings.HasPrefix(wait, "waiting for a person")
+		strings.Contains(wait, personCommentsWait) || strings.HasPrefix(wait, "waiting for a person") || isInvalidJobWait(wait)
 }
 
 // handoffStall says why a protected-file handoff's task isn't moving the pull
@@ -369,7 +369,8 @@ func staleWaitRevivable(pr *PullRequest, wait string) bool {
 		!strings.HasPrefix(wait, mergeFailedNote) &&
 		!strings.HasPrefix(wait, cancelledChecksWait) &&
 		!isFullRunReason(wait) &&
-		!isBabysitQuotaWait(wait)
+		!isBabysitQuotaWait(wait) &&
+		!isInvalidJobWait(wait)
 }
 
 // refusedOutsideDiff: the babysit waits on a round's fix refused for
