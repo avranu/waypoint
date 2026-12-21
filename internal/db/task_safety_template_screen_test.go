@@ -9,7 +9,7 @@ import (
 // preserving existing human releases and pure-template stamps.
 func TestMigration0389TaskSafetyTemplateScreen(t *testing.T) {
 	ctx := context.Background()
-	w, body := migrateBefore(ctx, t, "0389_task_safety_template_screen.sql")
+	w, body := migrateBefore(ctx, t, "0398_task_safety_template_screen.sql")
 
 	// Seed a project, status, user, and two issues with pre-migration
 	// task_safety rows (one human-released, one pure template).
@@ -37,7 +37,7 @@ func TestMigration0389TaskSafetyTemplateScreen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := apply(ctx, w, "0389_task_safety_template_screen.sql", body); err != nil {
+	if err := apply(ctx, w, "0398_task_safety_template_screen.sql", body); err != nil {
 		t.Fatalf("apply 0389: %v", err)
 	}
 
