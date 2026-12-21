@@ -50,7 +50,7 @@ func TestCLIAudit(t *testing.T) {
 		t.Errorf("a bare word: %d %s", code, out)
 	}
 	out := e.wp("audit", "-m", "Look at the cache.")
-	if !strings.Contains(out, "Audit #1 of robin/waypoint cache-fix against main asked of cursor/grok-4.7-high, then cursor/grok-4.7-medium") ||
+	if !strings.Contains(out, "Audit #1 of robin/waypoint cache-fix against main asked of cursor/grok-4.7-medium") ||
 		!strings.Contains(out, "you'll hear when it ends") {
 		t.Errorf("wp audit:\n%s", out)
 	}
@@ -75,7 +75,7 @@ func TestCLIAudit(t *testing.T) {
 	e.svc.Wait()
 
 	out = e.wp("audit", "show", "1")
-	for _, want := range []string{"done by cursor/grok-4.7-high: 2 findings (1 high, 1 low), 2 to do", "Summary: Two problems in the cache.",
+	for _, want := range []string{"done by cursor/grok-4.7-medium: 2 findings (1 high, 1 low), 2 to do", "Summary: Two problems in the cache.",
 		"1.1", "cache.go:41: Stale entries survive a write", "To confirm: Write twice, read once.", "1.2", "/audits/1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("wp audit show lacks %q:\n%s", want, out)
@@ -404,7 +404,7 @@ func TestCLIAuditModels(t *testing.T) {
 
 	// Agent token from e.login() can read but cannot modify audit models.
 	out := e.wp("audit", "models")
-	if !strings.Contains(out, "(default)") || !strings.Contains(out, "cursor/grok-4.7-high") {
+	if !strings.Contains(out, "(default)") || !strings.Contains(out, "cursor/grok-4.7-medium") {
 		t.Fatalf("default output:\n%s", out)
 	}
 	if out, code := e.run("audit", "models", "--claude-sonnet", "first"); code == 0 || !strings.Contains(out, "not agents") {
@@ -420,7 +420,7 @@ func TestCLIAuditModels(t *testing.T) {
 	t.Setenv("WAYPOINT_AGENT", "none")
 
 	out = e.wp("audit", "models", "--claude-sonnet", "first")
-	if !strings.Contains(out, "(claude/sonnet first)") || !strings.Contains(out, "claude/sonnet -> cursor/grok-4.7-high") {
+	if !strings.Contains(out, "(claude/sonnet first)") || !strings.Contains(out, "claude/sonnet -> cursor/grok-4.7-medium") {
 		t.Fatalf("first output:\n%s", out)
 	}
 

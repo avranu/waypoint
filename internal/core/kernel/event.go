@@ -5,6 +5,17 @@ import (
 	"time"
 )
 
+// Bug report event kinds (WP-ADR172).
+const (
+	EvBugReportCreated       = "bug_report.created"
+	EvBugReportSighted       = "bug_report.sighted"
+	EvBugReportInvestigating = "bug_report.investigating"
+	EvBugReportSettled       = "bug_report.settled"
+	EvBugReportStale         = "bug_report.stale"
+	EvBugReportReopened      = "bug_report.reopened"
+	EvBugReportWithdrawn     = "bug_report.withdrawn"
+)
+
 // Event is something that happened. A write records Events with Tx.Emit; once
 // the transaction commits they go to whatever the owner of the Kernel runs
 // after commit.

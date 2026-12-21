@@ -48,6 +48,11 @@ const (
 	PermRequestsAnswer Permission = "requests.answer"
 	PermRequestsRun    Permission = "requests.run"
 
+	PermBugReportsRead        Permission = "bug_reports.read"
+	PermBugReportsCreate      Permission = "bug_reports.create"
+	PermBugReportsSettle      Permission = "bug_reports.settle"
+	PermBugReportsInvestigate Permission = "bug_reports.investigate"
+
 	PermNotifications Permission = "notifications"
 	PermViewsWrite    Permission = "views.write"
 	PermProfile       Permission = "profile"
@@ -138,6 +143,12 @@ var PermissionGroups = []PermissionGroup{
 		{PermProfile, "Your profile", "Change your name, avatar, calendar feed and push settings.", RiskCareful},
 		{PermRequestsAnswer, "Answer requests", "Answer or snooze requests as you, approving what agents asked for.", RiskDangerous},
 		{PermRequestsRun, "Run request commands", "Run the commands in a request.", RiskDangerous},
+	}},
+	{Key: "bug_reports", Label: "Bug reports", Permissions: []PermissionInfo{
+		{PermBugReportsRead, "Read bug reports", "Read unverified bug reports, sightings, and structural path matches.", RiskSafe},
+		{PermBugReportsCreate, "Report bugs", "File unverified bug reports, add corroborating sightings, and withdraw its own.", RiskSafe},
+		{PermBugReportsSettle, "Settle bug reports", "Confirm, mark fixed, mark duplicate, or reject bug reports.", RiskCareful},
+		{PermBugReportsInvestigate, "Investigate bug reports", "Claim and bundle bug reports into investigation tasks.", RiskCareful},
 	}},
 	{Key: "projects", Label: "Projects", Permissions: []PermissionInfo{
 		{PermSprintsManage, "Plan sprints", "Create, change, start and close sprints (deleting one needs Manage projects).", RiskCareful},

@@ -303,6 +303,12 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 			id := p.id
 			s.goBG(func() { s.maybeAutoMerge(withoutLineLocks(context.WithoutCancel(ctx)), id) })
 		}
+		if p.old == CIFailed && state != CIFailed && !p.outside {
+			if deferred, derr := s.prAuditDeferred(ctx, p.id); derr == nil && deferred {
+				id := p.id
+				s.goBG(func() { s.requestPRAudit(withoutLineLocks(context.WithoutCancel(ctx)), id) })
+			}
+		}
 	}
 	return nil
 }

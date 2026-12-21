@@ -322,10 +322,24 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 	if !cfg.Daily.TriageOnQuiet || cfg.AutoFixSafe || !cfg.AllowServerWideAutoFile {
 		t.Fatalf("new flags not persisted: daily=%+v auto_fix=%t sw_file=%t", cfg.Daily, cfg.AutoFixSafe, cfg.AllowServerWideAutoFile)
 	}
-	for _, want := range []string{"wake-on-change+triage", "auto-fix=off", "server-wide-file=on"} {
+	for _, want := range []string{"wake-on-change+triage", "auto-fix=off", "server-wide-file=on", "incident wake:   on"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("updated status output missing %q:\n%s", want, out)
 		}
+	}
+
+	// Config: exercise --no-incident-trigger and --incident-cooldown.
+	out, errb, code = runCLIWithMock(t, srv, "WP", "health-review", "config",
+		"--no-incident-trigger", "--incident-cooldown", "60",
+	)
+	if code != 0 {
+		t.Fatalf("incident config update failed: code=%d err=%s", code, errb)
+	}
+	if cfg.IncidentTrigger.Enabled || cfg.IncidentTrigger.CooldownMinutes != 60 {
+		t.Fatalf("incident trigger flags not persisted: %+v", cfg.IncidentTrigger)
+	}
+	if !strings.Contains(out, "incident wake:   off (cooldown=60m") {
+		t.Errorf("expected updated incident wake line:\n%s", out)
 	}
 
 	// Config: flip them back via --no-triage-on-quiet, --auto-fix, --no-server-wide-auto-file.

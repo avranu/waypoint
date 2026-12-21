@@ -237,7 +237,7 @@ func TestFirstHeadDualAuditsFallbackNeverDuplicatesPeerFamily(t *testing.T) {
 	}
 	a1 := audits[0]
 
-	// Claim both initial jobs: cursor/grok-4.7-high (a1) and gateway/audit (a2).
+	// Claim both initial jobs: cursor/grok-4.7-medium (a1) and gateway/audit (a2).
 	c1 := be.takeAudit(box)
 	c2 := be.takeAudit(box)
 	claim1, claim2 := c1, c2
@@ -245,24 +245,18 @@ func TestFirstHeadDualAuditsFallbackNeverDuplicatesPeerFamily(t *testing.T) {
 		claim1, claim2 = c2, c1
 	}
 
-	// Fail Audit 1's cursor/grok-4.7-high -> moves to cursor/grok-4.7-medium.
-	be.failJob(claim1, "cursor rate limit")
-	claim1Med := be.takeAudit(box)
-	if in := agentJobOf(t, claim1Med); in.CLI != "cursor" || in.Model != "grok-4.7-medium" {
-		t.Fatalf("expected cursor/grok-4.7-medium, got %s/%s", in.CLI, in.Model)
-	}
-	// Fail cursor/grok-4.7-medium -> Audit 1 reaches slot 2 (gateway/audit),
+	// Fail Audit 1's cursor/grok-4.7-medium -> Audit 1 reaches slot 1 (gateway/audit),
 	// while Audit 2's gateway job has NOT started a gateway task (no served_by) yet.
-	be.failJob(claim1Med, "cursor rate limit")
+	be.failJob(claim1, "cursor rate limit")
 
-	// Audit 1 must defer (stay queued with job_id=nil at slot 2) instead of
+	// Audit 1 must defer (stay queued with job_id=nil at slot 1) instead of
 	// launching a competing untargeted gateway/audit job.
 	cur1, err := be.s.auditRow(be.ctx, a1.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cur1.Status != AuditQueued || cur1.JobID != nil || cur1.Slot != 2 {
-		t.Fatalf("audit 1 should defer at slot 2 while peer has no served_by: status=%s job=%v slot=%d", cur1.Status, cur1.JobID, cur1.Slot)
+	if cur1.Status != AuditQueued || cur1.JobID != nil || cur1.Slot != 1 {
+		t.Fatalf("audit 1 should defer at slot 1 while peer has no served_by: status=%s job=%v slot=%d", cur1.Status, cur1.JobID, cur1.Slot)
 	}
 
 	// Now Audit 2 starts its gateway task (queued, no served_by yet), then the
@@ -573,9 +567,8 @@ func TestFirstHeadDualAuditsNonGatewayFallbackSkipsPeerFamily(t *testing.T) {
 			claim1 = c2
 		}
 
-		// Fail both Cursor slots of Audit 1 while Audit 2 is running claude/sonnet.
+		// Fail Audit 1's Cursor slot while Audit 2 is running claude/sonnet.
 		be.failJob(claim1, "cursor rate limit")
-		be.failJob(be.takeAudit(box), "cursor rate limit")
 
 		// Audit 1 must NOT enqueue a duplicate claude/sonnet job.
 		if w := be.env.poll(be.admin, box, RunnerPoll{}); w.Job != nil {
@@ -652,7 +645,7 @@ func TestFirstHeadDualAuditsRequeueSecondKeepsNarrowChainUnderClaudeSonnetFirst(
 		t.Fatalf("CancelAndRequeueAudit: %v", err)
 	}
 	be.s.Wait()
-	if strings.Join(repl.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium" {
+	if strings.Join(repl.Models, " ") != "cursor/grok-4.7-medium" {
 		t.Fatalf("requeued :2 models widened to %v, want cursor/grok chain only", repl.Models)
 	}
 	if j := be.auditJob(repl.ID); j.CLI != "cursor" {
@@ -733,11 +726,10 @@ func TestFirstHeadDualAuditsHoldPastQueueWaitAfterPeerFinishes(t *testing.T) {
 			t.Fatalf("arm PR = %+v %v", res, err)
 		}
 
-		// Advance clock > 15m (keeping runner online), fail Audit 1's Cursor slots so it defers behind Audit 2.
+		// Advance clock > 15m (keeping runner online), fail Audit 1's Cursor slot so it defers behind Audit 2.
 		be.setClock(be.clockNow().Add(auditQueueWait + 5*time.Minute))
 		be.env.poll(be.admin, box, RunnerPoll{})
 		be.failJob(claim1, "cursor error")
-		be.failJob(be.takeAudit(box), "cursor error")
 
 		// Audit 2 finishes clean -> Audit 1 wakes and MUST hold the armed PR.
 		be.finishAudit(claim2, "done")
@@ -780,7 +772,7 @@ func TestFirstHeadDualAuditsRequeueOldHeadSecondAfterPushPlansPrimary(t *testing
 	if replRow.requestKey != wantKey {
 		t.Fatalf("new-head requeue key = %q, want primary %q", replRow.requestKey, wantKey)
 	}
-	if strings.Join(replRow.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit" {
+	if strings.Join(replRow.Models, " ") != "cursor/grok-4.7-medium gateway/audit" {
 		t.Fatalf("new-head requeue models = %v, want full default chain", replRow.Models)
 	}
 	var secondID int64
@@ -1295,8 +1287,8 @@ func TestFirstHeadDualAuditsConcretePrimaryConsultsCouncilForSecondFamily(t *tes
 	if len(audits) != 2 {
 		t.Fatalf("expected 2 first-head audits using council second family, got %d", len(audits))
 	}
-	if audits[0].Models[0] != "cursor/grok-4.7-high" {
-		t.Fatalf("Audit 1 first model = %q, want cursor/grok-4.7-high", audits[0].Models[0])
+	if audits[0].Models[0] != "cursor/grok-4.7-medium" {
+		t.Fatalf("Audit 1 first model = %q, want cursor/grok-4.7-medium", audits[0].Models[0])
 	}
 	if len(audits[1].Models) != 1 || audits[1].Models[0] != "claude/sonnet" {
 		t.Fatalf("Audit 2 models = %v, want [claude/sonnet]", audits[1].Models)
@@ -1513,9 +1505,8 @@ func TestFirstHeadDualAuditsUnknownGatewayFamilyWakesAndExcludes(t *testing.T) {
 		claim1, claim2 = c2, c1
 	}
 
-	// Exhaust Audit 1's Cursor slots so it defers at slot 2 (gateway/audit).
+	// Exhaust Audit 1's Cursor slot so it defers at slot 1 (gateway/audit).
 	be.failJob(claim1, "cursor rate limit")
-	be.failJob(be.takeAudit(box), "cursor rate limit")
 
 	// Peer's gateway task reports served_by = "qwen/qwen3-max" (not in gatewayFamilies).
 	archive := bytes.NewReader([]byte("tar-archive-bytes"))

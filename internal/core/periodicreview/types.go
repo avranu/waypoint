@@ -39,6 +39,14 @@ const (
 const (
 	TriggerScheduled = "scheduled"
 	TriggerManual    = "manual"
+	TriggerIncident  = "incident"
+)
+
+// Default reactive incident-trigger anti-storm safeguards (WP-2568).
+const (
+	DefaultIncidentCooldownMin = 120
+	DefaultIncidentMinGapMin   = 30
+	DefaultIncidentMaxPerDay   = 6
 )
 
 // Coverage verification statuses for individual checks.
@@ -159,6 +167,27 @@ func (c *CadenceSchedule) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// IncidentTriggerConfig configures deterministic reactive admin review triggers
+// when merge lines, babysitters, or audits experience critical stalls (WP-2568).
+type IncidentTriggerConfig struct {
+	Enabled         bool `json:"enabled"`
+	CooldownMinutes int  `json:"cooldown_minutes,omitempty"`
+	MinGapMinutes   int  `json:"min_gap_minutes,omitempty"`
+	MaxPerDay       int  `json:"max_per_day,omitempty"`
+}
+
+// DefaultIncidentTriggerConfig returns the default anti-storm incident trigger
+// configuration: enabled with a 2h per-fingerprint cooldown, 30m minimum gap
+// between triggers, and a 6/24h hard cap.
+func DefaultIncidentTriggerConfig() IncidentTriggerConfig {
+	return IncidentTriggerConfig{
+		Enabled:         true,
+		CooldownMinutes: DefaultIncidentCooldownMin,
+		MinGapMinutes:   DefaultIncidentMinGapMin,
+		MaxPerDay:       DefaultIncidentMaxPerDay,
+	}
+}
+
 // Config stores the per-project periodic review configuration.
 type Config struct {
 	Enabled          bool          `json:"enabled"`
@@ -175,11 +204,12 @@ type Config struct {
 	// telemetry file tasks, comments and requests, which whoever joins the
 	// project later can read. Off, such a run's agent gets a read-only token
 	// and reports in its findings alone, which only admins read.
-	AllowServerWideAutoFile bool            `json:"allow_server_wide_auto_file,omitempty"`
-	Daily                   CadenceSchedule `json:"daily"`
-	Weekly                  CadenceSchedule `json:"weekly"`
-	Monthly                 CadenceSchedule `json:"monthly"`
-	Checks                  []CheckConfig   `json:"checks"`
+	AllowServerWideAutoFile bool                  `json:"allow_server_wide_auto_file,omitempty"`
+	IncidentTrigger         IncidentTriggerConfig `json:"incident_trigger"`
+	Daily                   CadenceSchedule       `json:"daily"`
+	Weekly                  CadenceSchedule       `json:"weekly"`
+	Monthly                 CadenceSchedule       `json:"monthly"`
+	Checks                  []CheckConfig         `json:"checks"`
 }
 
 // ServerWideReadOnly reports whether a run's reviewer must not write to
@@ -209,6 +239,11 @@ func DefaultConfig() Config {
 				Model:  "opus",
 				Effort: "high",
 			},
+			{
+				CLI:    "antigravity",
+				Model:  "claude-sonnet-5-5",
+				Effort: "high",
+			},
 		},
 		VerifyCoverage: true,
 		VerifyModel: ModelChoice{
@@ -219,6 +254,7 @@ func DefaultConfig() Config {
 		AutoFileRequests:        true,
 		AutoFixSafe:             true,
 		AllowServerWideAutoFile: false,
+		IncidentTrigger:         DefaultIncidentTriggerConfig(),
 		Daily: CadenceSchedule{
 			Enabled:          true,
 			At:               DefaultDailyAt,
@@ -345,6 +381,9 @@ func NormalizeConfig(in Config) (Config, error) {
 
 	// Schedules.
 	var err error
+	if out.IncidentTrigger, err = normalizeIncidentTrigger(out.IncidentTrigger); err != nil {
+		return Config{}, err
+	}
 	if out.Daily, err = normalizeSchedule(CadenceDaily, out.Daily, DefaultDailyAt); err != nil {
 		return Config{}, err
 	}
@@ -426,6 +465,29 @@ func NormalizeConfig(in Config) (Config, error) {
 	}
 	out.Checks = merged
 
+	return out, nil
+}
+
+func normalizeIncidentTrigger(in IncidentTriggerConfig) (IncidentTriggerConfig, error) {
+	out := in
+	if out.CooldownMinutes == 0 {
+		out.CooldownMinutes = DefaultIncidentCooldownMin
+	}
+	if out.CooldownMinutes < 5 || out.CooldownMinutes > 1440 {
+		return IncidentTriggerConfig{}, fmt.Errorf("incident_trigger.cooldown_minutes %d: must be between 5 and 1440", out.CooldownMinutes)
+	}
+	if out.MinGapMinutes == 0 {
+		out.MinGapMinutes = DefaultIncidentMinGapMin
+	}
+	if out.MinGapMinutes < 5 || out.MinGapMinutes > 1440 {
+		return IncidentTriggerConfig{}, fmt.Errorf("incident_trigger.min_gap_minutes %d: must be between 5 and 1440", out.MinGapMinutes)
+	}
+	if out.MaxPerDay == 0 {
+		out.MaxPerDay = DefaultIncidentMaxPerDay
+	}
+	if out.MaxPerDay < 1 || out.MaxPerDay > 48 {
+		return IncidentTriggerConfig{}, fmt.Errorf("incident_trigger.max_per_day %d: must be between 1 and 48", out.MaxPerDay)
+	}
 	return out, nil
 }
 
