@@ -340,18 +340,42 @@ func (s *Service) undealtComments(ctx context.Context, pr *PullRequest) ([]Undea
 	if err != nil {
 		return nil, err
 	}
-	late := map[string]bool{}
-	if b, err := s.latestBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil {
-		late = s.lateMinors(ctx, pr, b, list)
+	b, err := s.latestBabysit(ctx, s.db.R, pr.ID)
+	if err != nil {
+		b = nil
 	}
-	elsewhere := s.outsideDiff(ctx, pr, list)
 	var out []UndealtComment
-	for _, rc := range list {
-		if !rc.Dealt && !late[rc.Ref] && !elsewhere[rc.Ref] {
-			out = append(out, UndealtComment{ID: rc.Ref, Author: rc.Author, URL: rc.URL})
-		}
+	for _, rc := range s.holdingComments(ctx, pr, b, list, false) {
+		out = append(out, UndealtComment{ID: rc.Ref, Author: rc.Author, URL: rc.URL})
 	}
 	return out, nil
+}
+
+// holdingComments picks out of list, pr's review comments, the ones that
+// hold its merge under babysit b (nil when it has none): not dealt with, and
+// not one the babysitter leaves alone on purpose (a late minor finding or a
+// waived nitpick, lateMinors; a copied finding outside the diff,
+// outsideDiff). It is the one answer to "is this comment still owed
+// something" for the merge and for the stall checks, which read the diff's
+// files only as kept (cachedOnly) since they never ask the forge (WP-2568).
+func (s *Service) holdingComments(ctx context.Context, pr *PullRequest, b *Babysit, list []*PRReviewComment, cachedOnly bool) []*PRReviewComment {
+	late := map[string]bool{}
+	if b != nil {
+		late = s.lateMinors(ctx, pr, b, list)
+	}
+	var elsewhere map[string]bool
+	if cachedOnly {
+		elsewhere = s.outsideCachedDiff(ctx, pr, list)
+	} else {
+		elsewhere = s.outsideDiff(ctx, pr, list)
+	}
+	var out []*PRReviewComment
+	for _, rc := range list {
+		if !rc.Dealt && !late[rc.Ref] && !elsewhere[rc.Ref] {
+			out = append(out, rc)
+		}
+	}
+	return out
 }
 
 // rcIn is a review comment as the forge has it.
@@ -1839,7 +1863,7 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 	if s.packetConflict(pr) {
 		t.Conflict = true
 		base := cmp(pr.BaseRef, "main")
-		t.Rebase = fmt.Sprintf("git fetch origin %s && git merge FETCH_HEAD, resolve, commit; don't rebase, the push isn't forced", base)
+		t.Rebase = fmt.Sprintf("git fetch origin %s && git merge FETCH_HEAD, resolve, commit; don't rebase, the push isn't forced", shWord(base))
 	}
 	list, err := s.reviewComments(ctx, s.db.R, pr.ID)
 	if err != nil {

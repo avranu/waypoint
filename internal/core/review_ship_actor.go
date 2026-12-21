@@ -127,10 +127,44 @@ func (s *Service) stopShipWith(ctx context.Context, r *roundRow, in shipRoundIn,
 		if in.user != nil {
 			who = in.user.ID
 		}
-		if u, err := s.userByID(ctx, t, who); err != nil || u.Disabled {
-			who = 0
-			if r.issueID != 0 {
-				if err := t.QueryRowContext(ctx, `SELECT coalesce(reporter_id, 0) FROM issues WHERE id = ?`, r.issueID).Scan(&who); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if who != 0 {
+			if u, err := s.userByID(ctx, t, who); err != nil || u.Disabled {
+				who = 0
+			}
+		}
+		if who == 0 && r.issueID != 0 {
+			var rep int64
+			if err := t.QueryRowContext(ctx, `SELECT coalesce(reporter_id, 0) FROM issues WHERE id = ?`, r.issueID).Scan(&rep); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if rep != 0 {
+				if u, err := s.userByID(ctx, t, rep); err == nil && !u.Disabled {
+					who = rep
+				}
+			}
+		}
+		if who == 0 {
+			pid := r.projectID
+			if pid == 0 {
+				if err := t.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM work_log WHERE id = ?`, r.id).Scan(&pid); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if pid == 0 && r.issueID != 0 {
+				if err := t.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM issues WHERE id = ?`, r.issueID).Scan(&pid); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if pid == 0 {
+				if bp := roundBeforePR(ctx, t, r.id); bp != nil && bp.Project != "" {
+					if p, perr := s.projectByRef(ctx, t, bp.Project); perr == nil && p != nil {
+						pid = p.ID
+					}
+				}
+			}
+			if pid != 0 {
+				if err := t.QueryRowContext(ctx, `SELECT u.id FROM project_members m JOIN users u ON u.id = m.user_id
+					WHERE m.project_id = ? AND m.role = 'owner' AND u.disabled = 0 ORDER BY m.user_id LIMIT 1`, pid).Scan(&who); err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
 			}

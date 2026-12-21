@@ -234,10 +234,16 @@ func projectQuotaLine(lines []*quota.Line, cur *quota.Line, now time.Time, halfL
 }
 
 type cursorAuditEvent struct {
+	id     int64
 	at     time.Time
 	done   bool
 	spent  bool
 	tokens float64
+	// answered marks a Cursor CLI job that came back done (its answer read or
+	// not) at at, having been taken by a runner at started: the same thing
+	// that clears a usage-limit note while the server runs (settleAuditMode).
+	answered bool
+	started  time.Time
 	// unweighted marks a done audit whose token payload gave no usable weight,
 	// so its real quota use is unknown rather than zero.
 	unweighted bool
@@ -303,13 +309,26 @@ func (s *Service) cursorTokenEstimatePace(
 				latestPeriodSpent = time.Time{}
 			}
 		}
+		// A Cursor job a runner took after the usage-limit error and that came
+		// back done shows the pool answering again, however soon after: what
+		// settleAuditMode clears the live note on, read here from the attempts
+		// so a restart inside the cooldown doesn't bring the exhaustion back
+		// (Audit #5381.4).
+		if ev.answered && !latestPeriodSpent.IsZero() && !ev.started.Before(latestPeriodSpent) {
+			latestPeriodSpent = time.Time{}
+		}
 		if ev.spent {
 			latestPeriodSpent = ev.at
 		}
 	}
 
 	targetPct := linearEvenPct(periodStart, periodEnd, now)
-	recentDBSpent := !latestPeriodSpent.IsZero() && now.Sub(latestPeriodSpent) < auditCLISpentCooldown
+	// clearedAt covers the time between the live clear and the attempt
+	// reaching the audit's row (a transcript review can run in between).
+	clearedAt := s.auditSpent.clearedAtCLI(ownerID, "cursor")
+	recentDBSpent := !latestPeriodSpent.IsZero() &&
+		now.Sub(latestPeriodSpent) < auditCLISpentCooldown &&
+		(clearedAt.IsZero() || clearedAt.Before(latestPeriodSpent))
 
 	if spentActive || recentDBSpent {
 		reason := fmt.Sprintf("Cursor pool hit usage limit (cooling down until %s)", spentUntil.UTC().Format("15:04 UTC"))
@@ -404,7 +423,7 @@ func (s *Service) cursorTokenEstimatePace(
 }
 
 func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, nowMS int64) ([]cursorAuditEvent, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT status, model, tokens, attempts, coalesce(finished_at, created_at) AS at
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, status, model, tokens, attempts, coalesce(finished_at, created_at) AS at
 		FROM code_audits
 		WHERE owner_id = ?
 		  AND coalesce(finished_at, created_at) >= ?
@@ -413,6 +432,7 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 			(status = ? AND lower(model) LIKE 'cursor/%')
 			OR status = ?
 			OR attempts LIKE '%"spent"%'
+			OR attempts LIKE '%"cursor/%'
 		  )
 		ORDER BY at ASC, id ASC`,
 		ownerID, sinceMS, nowMS, AuditDone, AuditLimited)
@@ -423,15 +443,17 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 
 	var events []cursorAuditEvent
 	for rows.Next() {
+		var auditID int64
 		var status, model, tokensStr, attemptsStr string
 		var atMS int64
-		if err := rows.Scan(&status, &model, &tokensStr, &attemptsStr, &atMS); err != nil {
+		if err := rows.Scan(&auditID, &status, &model, &tokensStr, &attemptsStr, &atMS); err != nil {
 			return nil, err
 		}
 		rowAt := msTime(atMS)
 		if status == AuditDone && isCursorModel(model) {
 			w := weightedCursorTokens(tokensStr)
 			events = append(events, cursorAuditEvent{
+				id:         auditID,
 				at:         rowAt,
 				done:       true,
 				tokens:     w,
@@ -449,6 +471,15 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 				continue
 			}
 			sawCursorAttempt = true
+			// The job itself came back done on the model asked for, whether
+			// its answer could be read or not. One with no taken-at time
+			// (rows from before it was recorded) is left to
+			// cursorAnsweredAfterSpent: it may have been running already when
+			// the limit hit.
+			if (att.Outcome == "answered" || att.Outcome == "unreadable") && att.Ran == "" &&
+				att.TakenAt > 0 && att.At >= sinceMS && att.At <= nowMS {
+				events = append(events, cursorAuditEvent{id: auditID, at: msTime(att.At), answered: true, started: msTime(att.TakenAt)})
+			}
 			if att.Outcome == "spent" {
 				spentAt := rowAt
 				if att.At > 0 {
@@ -460,12 +491,12 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 					}
 					spentAt = msTime(att.At)
 				}
-				events = append(events, cursorAuditEvent{at: spentAt, spent: true})
+				events = append(events, cursorAuditEvent{id: auditID, at: spentAt, spent: true})
 				spentRecorded = true
 			}
 		}
 		if !spentRecorded && status == AuditLimited && (isCursorModel(model) || sawCursorAttempt) {
-			events = append(events, cursorAuditEvent{at: rowAt, spent: true})
+			events = append(events, cursorAuditEvent{id: auditID, at: rowAt, spent: true})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -474,6 +505,12 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 	slices.SortStableFunc(events, func(a, b cursorAuditEvent) int {
 		if c := a.at.Compare(b.at); c != 0 {
 			return c
+		}
+		if a.id != b.id {
+			if a.id < b.id {
+				return -1
+			}
+			return 1
 		}
 		if a.done && !b.done {
 			return -1
@@ -488,9 +525,11 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 
 // cursorAnsweredAfterSpent reports whether a Cursor audit that finished at
 // doneAt shows the pool answering again after the usage-limit error at
-// spentAt. One that finishes within cursorResetMinGap of the error was already
-// in flight when the limit hit, so it neither ends the exhaustion nor starts a
-// new billing period.
+// spentAt, when all that is known of it is when it finished. One that finishes
+// within cursorResetMinGap of the error is taken to have been in flight when
+// the limit hit, so it neither ends the exhaustion nor starts a new billing
+// period. An attempt that records when its job was taken needs no such guess
+// to end the exhaustion (cursorAuditEvent.answered).
 func cursorAnsweredAfterSpent(doneAt, spentAt time.Time) bool {
 	return !spentAt.IsZero() && doneAt.Sub(spentAt) >= cursorResetMinGap
 }

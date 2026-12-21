@@ -90,6 +90,12 @@ type agentJob struct {
 	// wait queued at the gateway before the runner stops it, so Waypoint
 	// can go on to a local model (WP-2101); 0: as long as the job has.
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
+	// GatewayPurpose, GatewayPriorFamilies, GatewayWarmKey, and
+	// GatewayWarmSession carry optional OpenLLMs routing hints (WP-2573, WP-ADR178).
+	GatewayPurpose       string   `json:"gateway_purpose,omitempty"`
+	GatewayPriorFamilies []string `json:"gateway_prior_families,omitempty"`
+	GatewayWarmKey       string   `json:"gateway_warm_key,omitempty"`
+	GatewayWarmSession   string   `json:"gateway_warm_session,omitempty"`
 	// GatewayExclude, GatewayWeakest, GatewayPriority, GatewayPaid carry
 	// OpenLLMs capability-bar routing for opencode-backed openllms/* jobs
 	// (WP-2538).
@@ -102,7 +108,9 @@ type agentJob struct {
 	Helpers *auditHelpers `json:"helpers,omitempty"`
 	// WarmKey, ResumeSession, and WarmTTLSecs, for a read-only audit (WP-2571,
 	// WP-ADR178): reuse a warm worktree and CLI session while the provider's
-	// prompt cache is still warm, and reap it once cold.
+	// prompt cache is still warm, and reap it once cold. Only the session
+	// ResumeSession names is resumed; WarmKey alone is a cold run whose
+	// session is then kept under the key.
 	WarmKey       string `json:"warm_key,omitempty"`
 	ResumeSession string `json:"resume_session,omitempty"`
 	WarmTTLSecs   int    `json:"warm_ttl_secs,omitempty"`

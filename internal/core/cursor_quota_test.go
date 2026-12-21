@@ -327,6 +327,64 @@ func TestCursorQuotaPaceStandaloneSelfCalibration(t *testing.T) {
 		}
 	})
 
+	// Audit #5381.4: the live usage-limit note is cleared as soon as a Cursor
+	// job taken after the error comes back done (settleAuditMode), answer read
+	// or not. With no in-memory state (a restart inside the cooldown) the
+	// audits' attempts must say the same, not bring the exhaustion back until
+	// cursorResetMinGap has passed.
+	t.Run("a Cursor job taken after spent ends the exhaustion across a restart", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			takenAt   time.Duration // after the spent error
+			outcome   string
+			exhausted bool
+		}{
+			{"answered", 5 * time.Minute, "answered", false},
+			{"unreadable answer", 5 * time.Minute, "unreadable", false},
+			{"taken before the error", -5 * time.Minute, "answered", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				se := newShipEnv(t, "forgejo")
+				uid := se.admin.User.ID
+				c1 := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
+				insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 20_000_000, nil, c1)
+				spent1 := time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC)
+				insertCursorTestAudit(t, se, uid, AuditLimited, "cursor/grok-4.7-high", 0, []AuditAttempt{
+					{Model: "cursor/grok-4.7-high", Outcome: "spent", At: spent1.UnixMilli()},
+				}, spent1)
+				c2 := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+				insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 2_000_000, nil, c2)
+
+				spent2 := c2.Add(15 * 24 * time.Hour)
+				insertCursorTestAudit(t, se, uid, AuditLimited, "cursor/grok-4.7-high", 0, []AuditAttempt{
+					{Model: "cursor/grok-4.7-high", Outcome: "spent", At: spent2.UnixMilli()},
+				}, spent2)
+				doneAt := spent2.Add(10 * time.Minute)
+				cursorAtt := AuditAttempt{Model: "cursor/grok-4.7-medium", Outcome: tc.outcome, TakenAt: spent2.Add(tc.takenAt).UnixMilli(), At: doneAt.UnixMilli()}
+				if tc.outcome == "unreadable" {
+					// The gateway answered the audit after Cursor's unreadable answer.
+					insertCursorTestAudit(t, se, uid, AuditDone, "gateway/grok", 0, []AuditAttempt{
+						cursorAtt,
+						{Model: "gateway/audit", Outcome: "answered", At: doneAt.Add(time.Minute).UnixMilli()},
+					}, doneAt.Add(time.Minute))
+				} else {
+					insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-medium", 1_000_000, []AuditAttempt{cursorAtt}, doneAt)
+				}
+				at := spent2.Add(15 * time.Minute)
+				if _, _, active := se.s.auditSpent.activeEntryCLI(at, uid, "cursor"); active || !se.s.auditSpent.clearedAtCLI(uid, "cursor").IsZero() {
+					t.Fatal("test invariant: no in-memory Cursor cooldown or clear")
+				}
+				p := se.s.CursorQuotaPace(se.ctx, uid, at)
+				if got := p.Kind == PoolPaceExhausted; got != tc.exhausted {
+					t.Fatalf("exhausted = %v, want %v: %+v", got, tc.exhausted, p)
+				}
+				if !tc.exhausted && p.Kind == PoolPaceUnknown {
+					t.Fatalf("pace = %+v, want an estimate", p)
+				}
+			})
+		}
+	})
+
 	t.Run("completed Cursor audit without token counts declines to estimate", func(t *testing.T) {
 		se := newShipEnv(t, "forgejo")
 		uid := se.admin.User.ID

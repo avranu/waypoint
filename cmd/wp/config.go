@@ -488,6 +488,7 @@ type cli struct {
 	wholeBody        int64 // when set, send's size limit, and a longer answer fails
 	contextTokens    int64
 	claims           string
+	wantSections     bool
 	noOwnWorktree    bool
 	takenKeys        []string
 	delegation       string

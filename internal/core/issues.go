@@ -843,11 +843,12 @@ type IssueInput struct {
 	// (WP-67). Very long titles get that without saying so.
 	TitleIsText bool `json:"title_is_text"`
 
-	madeParent   bool
-	outside      bool
-	outsideBy    string
-	outsideForge *int64
-	template     bool
+	madeParent     bool
+	outside        bool
+	outsideBy      string
+	outsideForge   *int64
+	template       bool
+	templateScreen *templateScreen
 }
 
 func parsePriorityAny(v any) (int, error) {
@@ -1167,8 +1168,8 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 			return err
 		}
 		id, _ = res.LastInsertId()
-		if in.template {
-			if err := stampTemplate(ctx, t, id, in.Title, in.Description, now); err != nil {
+		if in.template || in.templateScreen != nil {
+			if err := stampTemplate(ctx, t, id, in.Title, in.Description, in.templateScreen, now); err != nil {
 				return err
 			}
 		}
@@ -1188,7 +1189,7 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 			user: actor.ID(), agent: actor.AgentName()})
 		ev := &Event{Kind: EvIssueCreated, ProjectID: p.ID, IssueID: id, IssueKey: key, New: in.Title,
 			Data: map[string]any{"status_id": st.ID, "category": st.Category, "type": in.Type}}
-		if in.TitleIsText || longForTitle(in.Title) {
+		if !in.template && in.templateScreen == nil && (in.TitleIsText || longForTitle(in.Title)) {
 			kernel.Attach(ev, retitleHint{})
 		}
 		t.emit(ev)
@@ -3375,6 +3376,10 @@ func (s *Service) ProjectActivity(ctx context.Context, actor *Actor, projectRef 
 	where := `WHERE e.project_id = ?`
 	if actor.HidesDrafts() {
 		where += ` AND coalesce(i.draft, 0) = 0`
+		// Nor what happened to a bug report whose screen is pending or on
+		// hold, which an agent can't read either (WP-ADR172).
+		where += ` AND (e.kind NOT LIKE 'bug_report.%' OR NOT EXISTS (SELECT 1 FROM bug_reports br
+			WHERE br.id = json_extract(e.data, '$.report_id') AND br.safety_verdict NOT IN ('clear', 'released')))`
 	}
 	evs, err := s.queryEvents(ctx, where, []any{p.ID}, limit)
 	if err != nil {

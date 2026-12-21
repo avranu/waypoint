@@ -273,6 +273,8 @@ func quotaPoolForCLI(cli, model string) string {
 	switch cli {
 	case claudeCLI:
 		return QuotaPoolClaude
+	case "cursor":
+		return QuotaPoolCursor
 	case assessorCLI:
 		low := strings.ToLower(model)
 		if strings.HasPrefix(low, "claude-") || strings.HasPrefix(low, "gpt-") {

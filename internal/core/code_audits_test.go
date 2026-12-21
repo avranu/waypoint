@@ -40,13 +40,13 @@ func TestAuditOfAPullRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	if a.Target != "pr" || (a.Status != AuditQueued && a.Status != AuditRunning) || !a.PostComment || a.Fix || a.Instructions != DefaultAuditInstructions ||
-		strings.Join(a.Models, ",") != "cursor/grok-4.7-high,cursor/grok-4.7-medium" {
+		strings.Join(a.Models, ",") != "cursor/grok-4.7-medium" {
 		t.Fatalf("audit = %+v", a)
 	}
 	ae.work()
 	claim := ae.take()
 	in := agentJobOf(t, claim)
-	if claim.Kind != JobAudit || in.CLI != "cursor" || in.Model != "grok-4.7-high" || !in.ReadOnly || in.Permission != AgentRead || in.Base != "abc1234def" ||
+	if claim.Kind != JobAudit || in.CLI != "cursor" || in.Model != "grok-4.7-medium" || !in.ReadOnly || in.Permission != AgentRead || in.Base != "abc1234def" ||
 		in.DiffFrom != "main" || in.JSONSchema == "" || in.Branch != "" {
 		t.Fatalf("job = %s %+v", claim.Kind, in)
 	}
@@ -64,7 +64,7 @@ func TestAuditOfAPullRequest(t *testing.T) {
 		map[string]any{"title": "Reads /etc", "path": "/etc/passwd", "line": 1, "severity": "critical", "problem": "x"},
 	), "")
 	got := ae.audit(a.ID)
-	if got.Status != AuditDone || got.Model != "cursor/grok-4.7-high" || got.Summary != "Read the export." || got.Counts.Total != 3 || got.Counts.Open != 3 {
+	if got.Status != AuditDone || got.Model != "cursor/grok-4.7-medium" || got.Summary != "Read the export." || got.Counts.Total != 3 || got.Counts.Open != 3 {
 		t.Fatalf("done audit = %s %q %q %+v (%s)", got.Status, got.Model, got.Summary, got.Counts, got.Error)
 	}
 	if got.RequestedBy == nil {
@@ -117,7 +117,7 @@ func TestAuditOfAPullRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if task.Agent != "claude" || task.TextAgent != "cursor/grok-4.7-high" || !task.Unreviewed || len(task.Labels) != 1 || task.Labels[0].Name != "audit" ||
+	if task.Agent != "claude" || task.TextAgent != "cursor/grok-4.7-medium" || !task.Unreviewed || len(task.Labels) != 1 || task.Labels[0].Name != "audit" ||
 		!strings.Contains(task.Title, "2 findings") || strings.Contains(task.Description, "Reads /etc") || !strings.Contains(task.Description, "Confirmed by ") ||
 		!strings.Contains(task.Description, "wp audit mark "+itoa64(a.ID)+".1 fixed") || !strings.Contains(task.Description, "fix on its branch") {
 		t.Errorf("task = %q agent %q text %q unreviewed %v labels %+v\n%s", task.Title, task.Agent, task.TextAgent, task.Unreviewed, task.Labels, task.Description)
@@ -161,7 +161,7 @@ func TestAuditByAnAutomationUsesTheSaversRunners(t *testing.T) {
 // later; a spent plan ends it as limited.
 func TestAuditFallsBackAndWaitsOutBusyModels(t *testing.T) {
 	ae := newAgentEnv(t)
-	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Target: "branch", Ref: "wp-222-queue", Instructions: "races in the merge queue"})
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Target: "branch", Ref: "wp-222-queue", Instructions: "races in the merge queue", Models: []string{"cursor/grok-4.7-medium", "claude/sonnet"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestAuditFallsBackAndWaitsOutBusyModels(t *testing.T) {
 	ae.finish(claim.ID, "failed", map[string]any{}, "429 Too Many Requests: the model is at capacity")
 	ae.work()
 	claim = ae.take()
-	if in := agentJobOf(t, claim); in.Model != "grok-4.7-medium" {
+	if in := agentJobOf(t, claim); in.CLI != "claude" || in.Model != "sonnet" {
 		t.Fatalf("the fallback = %+v", in)
 	}
 	ae.finish(claim.ID, "failed", map[string]any{}, "rate limit exceeded")

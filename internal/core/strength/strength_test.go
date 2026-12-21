@@ -275,3 +275,113 @@ func TestVerifierBar(t *testing.T) {
 		}
 	}
 }
+
+// TestFinderDominatesExactEquivalence exhaustively checks that FinderDominates(a, b)
+// is equivalent to (∀ r: Compare(r, a) == AtLeast => Compare(r, b) == AtLeast)
+// across all combinations of tiers, lineages, versions, efforts, and unranked models.
+func TestFinderDominatesExactEquivalence(t *testing.T) {
+	bases := []string{
+		// Tier 1 (fast)
+		"haiku", "claude-haiku-4-5", "claude-haiku-5-5",
+		"gemini-flash", "gemini-3-flash",
+		// Tier 2 (mid)
+		"sonnet", "claude-sonnet-4-5", "claude-sonnet-5-5",
+		"grok", "grok-4.7",
+		// Tier 3 (flagship)
+		"opus", "claude-opus-4-7", "claude-opus-5-5",
+		"gemini-neon", "gemini-4-neon",
+		"o3", "gpt-5.2-codex",
+		// Tier 4 (apex)
+		"fable", "claude-fable-5-0", "claude-fable-5-2",
+		"mythos", "claude-mythos-5-0",
+		// Unranked (all 3 EffectiveFinderTier classes)
+		"", "unknown", "gateway/audit", "opencode/openllms/free",
+		"acme-model:free", "muse-spark", "deepseek-4.1",
+	}
+	efforts := []string{"", "minimal", "low", "max"}
+
+	var universe []Model
+	for _, b := range bases {
+		parsedBase := Parse(b, "")
+		if !parsedBase.Known() {
+			universe = append(universe, parsedBase)
+			continue
+		}
+		for _, e := range efforts {
+			universe = append(universe, Parse(b, e))
+		}
+	}
+
+	// Build a superset of rejecters that includes an older (v1.0) and newer (v99.0)
+	// witness for every known family in universe so version bounds on the oldest
+	// and newest models in universe are genuinely tested.
+	rejecters := append([]Model(nil), universe...)
+	seenFam := map[string]bool{}
+	for _, m := range universe {
+		if !m.Known() || seenFam[m.Family] {
+			continue
+		}
+		seenFam[m.Family] = true
+		for _, maj := range []int{1, 99} {
+			for _, e := range efforts {
+				rejecters = append(rejecters, Model{Name: m.Family, Family: m.Family, Major: maj, Effort: e})
+			}
+		}
+	}
+
+	// Verify FinderDominates(a, b) against semantic implication across all rejecters.
+	for _, a := range universe {
+		for _, b := range universe {
+			got := FinderDominates(a, b)
+			sem := true
+			var witness Model
+			for _, r := range rejecters {
+				va, _ := Compare(r, a)
+				if va != AtLeast {
+					continue
+				}
+				vb, _ := Compare(r, b)
+				if vb == Weaker {
+					sem = false
+					witness = r
+					break
+				}
+			}
+			if got != sem {
+				t.Fatalf("FinderDominates(%+v, %+v) = %v, want %v (witness rejecter=%+v)", a, b, got, sem, witness)
+			}
+		}
+	}
+
+	// Verify AddFinderBar + CheckFinderBars produces the exact same verdicts
+	// as checking every historical finder individually.
+	sequences := [][]Model{
+		{Parse("claude-haiku-5-5", ""), Parse("muse-spark", ""), Parse("claude-haiku-5-5", "")},
+		{Parse("claude-haiku-5-5", ""), Parse("acme-model:free", ""), Parse("claude-haiku-5-5", "")},
+		{Parse("claude-opus-5-5", ""), Parse("claude-opus-5-5", "max"), Parse("claude-haiku-5-5", "")},
+		{Parse("opus", ""), Parse("claude-opus-5-5", ""), Parse("claude-haiku-5-5", "")},
+		{Parse("claude-opus-5-5", "low"), Parse("claude-opus-4-7", "max"), Parse("gpt-5.2-codex", ""), Parse("gemini-4-neon", "medium")},
+		{Parse("opus", "max"), Parse("claude-opus-5-0", "max"), Parse("claude-opus-5-5", "low")},
+		{Parse("claude-opus-5-5", "max"), Parse("gpt-5.2-codex", ""), Parse("", ""), Parse("claude-haiku-5-5", "")},
+		{Parse("gateway/audit", ""), Parse("claude-fable-5-2", "high"), Parse("claude-opus-5-5", "max")},
+	}
+	for si, seq := range sequences {
+		var bars []Bar
+		for _, f := range seq {
+			bars = AddFinderBar(bars, f)
+		}
+		for _, r := range rejecters {
+			got, _ := CheckFinderBars(r, bars)
+			want := AtLeast
+			for _, f := range seq {
+				if v, _ := Compare(r, f); v == Weaker {
+					want = Weaker
+					break
+				}
+			}
+			if got != want {
+				t.Fatalf("seq[%d] bars=%+v rejecter=%+v: CheckFinderBars=%v, want %v", si, bars, r, got, want)
+			}
+		}
+	}
+}

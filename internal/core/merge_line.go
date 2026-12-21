@@ -1885,13 +1885,16 @@ func (s *Service) candEjectText(ctx context.Context, pr *PullRequest) string {
 	if k < 0 || !sameSHA(heads[k].SHA, pr.HeadSHA) {
 		return ""
 	}
-	base := cmp(pr.BaseRef, "its base")
+	base, fetch := "its base", "its base"
+	if pr.BaseRef != "" {
+		base, fetch = pr.BaseRef, shWord(pr.BaseRef)
+	}
 	onto := base + " at " + short(tip)
 	if k > 0 {
 		onto += " and the heads ahead of it (" + headNames(heads[:k])[len("the base + "):] + ")"
 	}
 	text := fmt.Sprintf("This head was tested on the merge line's candidate, not on its own branch: the check below failed with the head merged onto %s. "+
-		"It may not fail on the branch alone. Merge %s into the branch first (git fetch origin %s && git merge FETCH_HEAD), reproduce the failure there, then fix it.", onto, base, base)
+		"It may not fail on the branch alone. Merge %s into the branch first (git fetch origin %s && git merge FETCH_HEAD), reproduce the failure there, then fix it.", onto, base, fetch)
 	if run != "" {
 		text += " The candidate's run: " + run
 	}

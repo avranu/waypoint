@@ -204,8 +204,8 @@ func TestDriftGuardFootprintCheck(t *testing.T) {
 	if err != nil || a.Purpose != AuditFootprint || a.Target != "pr" {
 		t.Fatalf("audit = %+v %v", a, err)
 	}
-	if !slices.Equal(a.Models, auditModelNames([]AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CLI: "cursor", Model: "grok-4.7-medium"}, {CLI: GatewayCLI, Model: gatewayAuditModel}})) {
-		t.Errorf("the check's models = %v", a.Models)
+	if !slices.Equal(a.Models, auditModelNames(footprintGatewayChain)) || a.Weakest != reviewFloorBar {
+		t.Errorf("the check's models = %v weakest = %q, want %v at %q", a.Models, a.Weakest, auditModelNames(footprintGatewayChain), reviewFloorBar)
 	}
 	for _, want := range []string{"Check this pull request's footprint", "app/xlsx.go", "Task " + be.p.Key + "-", "+bounded the table", "only scope"} {
 		if !strings.Contains(a.prompt, want) {

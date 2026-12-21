@@ -99,21 +99,49 @@ func fetchRemote(top string) string {
 	return ""
 }
 
-// printCheckout waits for the fetch and prints the checkout report for the
-// task taken. It never fails the command.
-func (c *cli) printCheckout(key string, wait func() error) {
+// nextCheckout holds the pieces of checkout and pre-task state collected for
+// wp next so the output compiler can prioritize critical warnings and worktree
+// instructions ahead of decorative extras when the calling tool truncates stdout.
+type nextCheckout struct {
+	worktree      string
+	reportCore    string
+	reportFull    string
+	criticalNotes []string
+	baselineNotes []string
+}
+
+// collectCheckout waits for the fetch, sets up any task worktree, and gathers
+// the checkout report and pre-task notes without writing to stdout. Progress
+// notices from worktree setup still stream immediately to stderr via c.note.
+func (c *cli) collectCheckout(key string, wait func() error) nextCheckout {
+	var out nextCheckout
 	if key == "" {
-		return
+		return out
 	}
 	dir, err := os.Getwd()
 	if err != nil {
-		return
+		return out
 	}
 	if wait == nil {
 		// Git is off (--no-git, WP_NO_GIT): no worktree is made, but the plan
 		// needs no git, so the session still hears it (audit 2540.50).
-		c.printPreTaskNotesWithoutGit(dir, key)
-		return
+		plan, planErr := c.bestEffortPreTaskPlan(dir, key)
+		if planErr != nil {
+			out.criticalNotes = append(out.criticalNotes, planFetchWarning(planErr))
+		}
+		if plan == nil || os.Getenv("WP_PRETASK_HANDLED") != "" {
+			return out
+		}
+		out.baselineNotes = append(out.baselineNotes, plan.BaselineNotes...)
+		if stackBaseEnabled(plan) && plan.RecommendedBase != "" {
+			n := fmt.Sprintf("Warning: git is off here (--no-git or WP_NO_GIT), so nothing checked that this checkout is based on origin/%s (%s), which the pre-task plan builds on.", plan.RecommendedBase, plan.StackReason)
+			if hasBlockingStackBase(plan) {
+				n += fmt.Sprintf(" It is blocking: STOP and make sure your branch is based on origin/%s before making changes.", plan.RecommendedBase)
+			}
+			out.criticalNotes = append(out.criticalNotes, n)
+		}
+		out.criticalNotes = append(out.criticalNotes, leftToRunnerNote(plan, key)...)
+		return out
 	}
 	fetchErr := wait()
 	plan, planErr := c.bestEffortPreTaskPlan(dir, key)
@@ -123,13 +151,15 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	// one for key) rather than leaving it in the main checkout or another task's
 	// worktree, while emitting an unmistakable STOP warning when a blocking
 	// stack base ref is missing locally (audit 2503.3, 2516.7).
+	var wtBuf strings.Builder
+	origOut := c.out
+	c.out = &wtBuf
 	at := c.ownWorktree(dir, key, stackBase)
-	if text := checkoutReport(at, key, fetchErr); text != "" {
-		c.println()
-		c.print(text)
-	}
+	c.out = origOut
+	out.worktree = strings.TrimLeft(wtBuf.String(), "\n")
+	out.reportCore, out.reportFull = checkoutReportPair(at, key, fetchErr)
 	if planErr != nil {
-		c.printPreTaskNotes([]string{planFetchWarning(planErr)})
+		out.criticalNotes = append(out.criticalNotes, planFetchWarning(planErr))
 	}
 	// Autopilot runners append their own verified Pre-task preparation block
 	// directly to the kickoff prompt and set WP_PRETASK_HANDLED=1 so baseline
@@ -139,54 +169,52 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	// stacking --base note so the agent knows its branch is stacked (2541.10).
 	if plan != nil {
 		handled := os.Getenv("WP_PRETASK_HANDLED") != ""
-		var notes []string
 		if !handled {
-			notes = append(notes, plan.BaselineNotes...)
+			out.baselineNotes = append(out.baselineNotes, plan.BaselineNotes...)
 		}
 		if !handled || tidyReal(at) != tidyReal(dir) {
 			switch {
 			case blockingStackMissing:
-				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto origin/%s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
+				out.criticalNotes = append(out.criticalNotes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto %s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, shellJoin([]string{"origin/" + plan.RecommendedBase})))
 			case stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase):
 				// Only emit the stacking note when the active checkout actually sits on
 				// stackBase (audit 2455.7).
 				if note := stackNoteForWorktree(plan, true); note != "" {
-					notes = append(notes, note)
+					out.criticalNotes = append(out.criticalNotes, note)
 				}
 			case stackBase != "" && hasBlockingStackBase(plan):
-				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto origin/%s before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
+				out.criticalNotes = append(out.criticalNotes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto %s before making changes.", plan.RecommendedBase, plan.StackReason, at, shellJoin([]string{"origin/" + plan.RecommendedBase})))
 			}
 		}
 		if !handled {
-			notes = append(notes, leftToRunnerNote(plan, key)...)
+			out.criticalNotes = append(out.criticalNotes, leftToRunnerNote(plan, key)...)
 		}
-		c.printPreTaskNotes(notes)
+	}
+	return out
+}
+
+// printCheckout waits for the fetch and prints the full checkout report and
+// pre-task notes for key. Kept for direct callers/tests; wp next uses
+// collectCheckout through compileAndPrintTask for tool-budget-aware assembly.
+func (c *cli) printCheckout(key string, wait func() error) {
+	ck := c.collectCheckout(key, wait)
+	if ck.worktree != "" {
+		c.println()
+		c.print(ck.worktree)
+	}
+	if ck.reportFull != "" {
+		c.println()
+		c.print(ck.reportFull)
+	}
+	notes := append([]string(nil), ck.baselineNotes...)
+	notes = append(notes, ck.criticalNotes...)
+	if s := renderPreTaskNotes(notes); s != "" {
+		c.print(s)
 	}
 }
 
-// printPreTaskNotesWithoutGit is printCheckout's report when git is off: the
-// plan's notes, and the stack base it asks for, which nothing here checked.
-func (c *cli) printPreTaskNotesWithoutGit(dir, key string) {
-	plan, planErr := c.bestEffortPreTaskPlan(dir, key)
-	if planErr != nil {
-		c.printPreTaskNotes([]string{planFetchWarning(planErr)})
-	}
-	if plan == nil || os.Getenv("WP_PRETASK_HANDLED") != "" {
-		return
-	}
-	notes := append([]string(nil), plan.BaselineNotes...)
-	if stackBaseEnabled(plan) && plan.RecommendedBase != "" {
-		n := fmt.Sprintf("Warning: git is off here (--no-git or WP_NO_GIT), so nothing checked that this checkout is based on origin/%s (%s), which the pre-task plan builds on.", plan.RecommendedBase, plan.StackReason)
-		if hasBlockingStackBase(plan) {
-			n += fmt.Sprintf(" It is blocking: STOP and make sure your branch is based on origin/%s before making changes.", plan.RecommendedBase)
-		}
-		notes = append(notes, n)
-	}
-	c.printPreTaskNotes(append(notes, leftToRunnerNote(plan, key)...))
-}
-
-// printPreTaskNotes prints the non-empty notes under one heading.
-func (c *cli) printPreTaskNotes(notes []string) {
+// renderPreTaskNotes formats non-empty notes under one heading, or "" if none.
+func renderPreTaskNotes(notes []string) string {
 	var kept []string
 	for _, n := range notes {
 		if n = strings.TrimSpace(n); n != "" {
@@ -194,12 +222,14 @@ func (c *cli) printPreTaskNotes(notes []string) {
 		}
 	}
 	if len(kept) == 0 {
-		return
+		return ""
 	}
-	c.println("Pre-task notes:")
+	var b strings.Builder
+	b.WriteString("Pre-task notes:\n")
 	for _, n := range kept {
-		c.println("  - " + n)
+		b.WriteString("  - " + n + "\n")
 	}
+	return b.String()
 }
 
 func planFetchWarning(err error) string {
@@ -305,9 +335,17 @@ const (
 // files, the default branch's latest commits, branches and worktrees already
 // named for the task, and how many worktrees there are. "" outside a work tree.
 func checkoutReport(dir, key string, fetchErr error) string {
+	_, full := checkoutReportPair(dir, key, fetchErr)
+	return full
+}
+
+// checkoutReportPair builds the core checkout report (branch, ahead/behind,
+// uncommitted files, existing branches for key) and the full report (also
+// adding recent commits on base and total worktree count) in one pass over git.
+func checkoutReportPair(dir, key string, fetchErr error) (core, full string) {
 	top := gitTop(dir)
 	if top == "" {
-		return ""
+		return "", ""
 	}
 	git := func(args ...string) string {
 		out, err := gitIn(top, args...)
@@ -316,14 +354,18 @@ func checkoutReport(dir, key string, fetchErr error) string {
 		}
 		return out
 	}
-	var b strings.Builder
-	b.WriteString("Checkout")
-	if fetchErr != nil {
-		fmt.Fprintf(&b, " (fetch failed: %s; remote branches as of the last fetch)", fetchErr)
-	} else if fetchRemote(top) != "" {
-		b.WriteString(" (just fetched)")
+	var cb, fb strings.Builder
+	writeBoth := func(s string) {
+		cb.WriteString(s)
+		fb.WriteString(s)
 	}
-	b.WriteString(":\n")
+	writeBoth("Checkout")
+	if fetchErr != nil {
+		writeBoth(fmt.Sprintf(" (fetch failed: %s; remote branches as of the last fetch)", fetchErr))
+	} else if fetchRemote(top) != "" {
+		writeBoth(" (just fetched)")
+	}
+	writeBoth(":\n")
 
 	remote := fetchRemote(top)
 	base := checkoutBase(top, remote)
@@ -344,36 +386,36 @@ func checkoutReport(dir, key string, fetchErr error) string {
 			line += fmt.Sprintf("; %d commit%s not pushed to %s", n, plural(n), up)
 		}
 	}
-	b.WriteString(line + "\n")
+	writeBoth(line + "\n")
 	if base == "" && remote != "" {
-		b.WriteString("  Default branch not found on " + remote + "; comparison with it skipped\n")
+		writeBoth("  Default branch not found on " + remote + "; comparison with it skipped\n")
 	}
 
 	status, statusErr := gitOutput(top, "status", "--porcelain")
 	if statusErr != nil {
-		b.WriteString("  Uncommitted files unknown: git status failed: " + statusErr.Error() + "\n")
+		writeBoth("  Uncommitted files unknown: git status failed: " + statusErr.Error() + "\n")
 	} else if strings.TrimSpace(status) != "" {
 		files := strings.Split(status, "\n")
-		fmt.Fprintf(&b, "  Uncommitted (%d file%s):\n", len(files), plural(len(files)))
+		writeBoth(fmt.Sprintf("  Uncommitted (%d file%s):\n", len(files), plural(len(files))))
 		for i, f := range files {
 			if i == statusLines {
-				fmt.Fprintf(&b, "    +%d more (git status)\n", len(files)-statusLines)
+				writeBoth(fmt.Sprintf("    +%d more (git status)\n", len(files)-statusLines))
 				break
 			}
-			b.WriteString("    " + f + "\n")
+			writeBoth("    " + f + "\n")
 		}
 	}
 
 	if base != "" {
 		if log := git("log", "-"+strconv.Itoa(baseCommits), "--format=%h%x09%cr%x09%s", base); log != "" {
-			fmt.Fprintf(&b, "  Latest on %s:\n", base)
+			fmt.Fprintf(&fb, "  Latest on %s:\n", base)
 			for _, l := range strings.Split(log, "\n") {
 				if f := strings.SplitN(l, "\t", 3); len(f) == 3 {
 					subj := f[2]
 					if t := truncRunes(subj, 80); t != subj {
 						subj = strings.TrimSpace(t) + "…"
 					}
-					fmt.Fprintf(&b, "    %s %s (%s)\n", f[0], subj, f[1])
+					fmt.Fprintf(&fb, "    %s %s (%s)\n", f[0], subj, f[1])
 				}
 			}
 		}
@@ -391,12 +433,12 @@ func checkoutReport(dir, key string, fetchErr error) string {
 		if base != "" {
 			line += ", " + aheadBehind(top, base, ref)
 		}
-		b.WriteString(line + "\n")
+		writeBoth(line + "\n")
 	}
 	if nwt > 1 {
-		fmt.Fprintf(&b, "  %d worktrees of this repo (wp tidy lists the merged ones)\n", nwt)
+		fmt.Fprintf(&fb, "  %d worktrees of this repo (wp tidy lists the merged ones)\n", nwt)
 	}
-	return b.String()
+	return cb.String(), fb.String()
 }
 
 // checkoutBase is the default branch of the remote that was fetched

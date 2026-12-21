@@ -218,7 +218,7 @@ let auditID;
   const words = dlg.getByLabel("What to look for");
   await wait(async () => (await words.inputValue()).startsWith("Find the defects"), "the default wording");
   ok(true, `the wording starts as the default: “${await words.inputValue()}”`);
-  ok((await dlg.getByLabel("Model 1").inputValue()) === "grok-4.7-high", "Grok 4.7 high is the first model");
+  ok((await dlg.getByLabel("Model 1").inputValue()) === "grok-4.7-medium", "Grok 4.7 medium is the first model");
   ok(!(await dlg.getByText("Post the findings on the pull request").isVisible()), "no posting for a branch");
   ok(await dlg.getByText("Have Claude check and fix the findings").isVisible(), "Claude fixing is offered");
   await dlg.getByRole("button", { name: "Start audit" }).click();
@@ -239,7 +239,7 @@ let auditID;
   await page.screenshot({ path: `${out}/queued-1280.png` });
 
   const input = await answer(FINDINGS, "Read the rounding and the close handler. Three defects, one a hole.");
-  ok(input.read_only === true && input.cli === "cursor" && input.model === "grok-4.7-high", `a read-only job for Grok through Cursor: ${JSON.stringify({ cli: input.cli, model: input.model, read_only: input.read_only })}`);
+  ok(input.read_only === true && input.cli === "cursor" && input.model === "grok-4.7-medium", `a read-only job for Grok through Cursor: ${JSON.stringify({ cli: input.cli, model: input.model, read_only: input.read_only })}`);
   ok(JSON.stringify(input).includes("who may close a ledger"), "the job carries the edited wording");
   await page.getByText("Done", { exact: true }).first().waitFor({ timeout: 15000 });
   await page.locator('li[id^="finding-"]').nth(2).waitFor();
@@ -301,7 +301,7 @@ async function look(width, scheme) {
 
   await p.goto(`${base}/audits/${auditID}`);
   await p.getByText("Anyone can close another person's ledger").waitFor();
-  for (const t of ["What it was asked", "To look for", "grok-4.7-high", "Three defects, one a hole."])
+  for (const t of ["What it was asked", "To look for", "grok-4.7-medium", "Three defects, one a hole."])
     ok(await p.getByText(t).first().isVisible(), `${tag} the page shows “${t}”`);
   ok(await p.getByRole("button", { name: "Fix with Claude" }).isVisible(), `${tag} Fix with Claude is offered`);
   ok(await p.getByRole("button", { name: "Run again", exact: true }).isVisible(), `${tag} Run again is offered`);
@@ -396,7 +396,7 @@ for (const width of [1280, 390]) {
   await p.getByRole("link", { name: /comment/i }).first().waitFor();
   ok(true, "the audit links to its comment");
   await p.goto(`${base}/agents?tab=pulls&pr=${prID}`);
-  await section.getByRole("link", { name: /Audit by grok-4.7-high/ }).waitFor();
+  await section.getByRole("link", { name: /Audit by grok-4.7-medium/ }).waitFor();
   ok(await section.getByText("1 high").isVisible(), "the sheet lists it, with its severity");
   await section.scrollIntoViewIfNeeded();
   await p.waitForTimeout(300);

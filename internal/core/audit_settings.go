@@ -136,16 +136,73 @@ func (s *Service) resolvedAuditChain(ctx context.Context) []AgentModel {
 	return s.resolveAuditChain(ctx, st)
 }
 
-func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
+var legacyCursorAuditChain = []AgentModel{
+	{CLI: "cursor", Model: "grok-4.7-high"},
+	{CLI: "cursor", Model: "grok-4.7-medium"},
+}
+
+// isStaticDefaultAuditModels reports whether models matches the unrouted
+// built-in, legacy, or currently resolved default audit chain (for example when
+// the web UI or a caller submits AuditDefaults.Models unchanged).
+func (s *Service) isStaticDefaultAuditModels(ctx context.Context, models []string) bool {
 	if len(models) == 0 {
 		return true
 	}
-	cursor := auditModelNames(cursorAuditChain)
-	withGW := append(slices.Clone(cursor), auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}))
-	if slices.Equal(models, cursor) || slices.Equal(models, withGW) {
-		return true
+	gw := auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	for _, base := range [][]AgentModel{cursorAuditChain, legacyCursorAuditChain} {
+		cursor := auditModelNames(base)
+		withGW := append(slices.Clone(cursor), gw)
+		if slices.Equal(models, cursor) || slices.Equal(models, withGW) {
+			return true
+		}
+		// Chains stored under AllowClaudeSonnet / ClaudeSonnetFirst: claude/sonnet
+		// after the Cursor entries or ahead of them, with or without the gateway.
+		sonnet := auditModelName(claudeSonnetAuditModel)
+		after := append(slices.Clone(cursor), sonnet)
+		first := append([]string{sonnet}, cursor...)
+		for _, v := range [][]string{after, first} {
+			if slices.Equal(models, v) || slices.Equal(models, append(slices.Clone(v), gw)) {
+				return true
+			}
+		}
 	}
 	return slices.Equal(models, auditModelNames(s.resolvedAuditChain(ctx)))
+}
+
+func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
+	if s.isStaticDefaultAuditModels(ctx, models) {
+		return true
+	}
+	gw := auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	for _, tc := range trustedCursorAuditModels {
+		name := auditModelName(tc)
+		if slices.Equal(models, []string{name, gw}) || slices.Equal(models, []string{gw, name}) {
+			return true
+		}
+	}
+	resolved := auditModelNames(s.resolvedAuditChain(ctx))
+	// When no custom admin st.Models chain is configured, also recognize
+	// routing permutations and adaptive Cursor effort variants of resolved so
+	// local fallbacks and reruns treat routed default chains as default
+	// (WP-2573, WP-ADR178).
+	if st, err := readAuditModelSettings(ctx, s.db.R); err == nil && len(st.Models) == 0 && len(models) == len(resolved) {
+		norm := func(list []string) []string {
+			out := make([]string, len(list))
+			for i, v := range list {
+				if m, perr := parseAuditModel(v); perr == nil && isTrustedCursorModel(m) {
+					out[i] = auditModelName(cursorAuditChain[0])
+				} else {
+					out[i] = v
+				}
+			}
+			slices.Sort(out)
+			return out
+		}
+		if slices.Equal(norm(models), norm(resolved)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) auditModelSettingsView(ctx context.Context, st storedAuditModels) *AuditModelSettings {

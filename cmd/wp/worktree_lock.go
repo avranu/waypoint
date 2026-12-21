@@ -432,7 +432,7 @@ func continueFrom(ctx context.Context, repo *worktreeRepo, blocked *tidyWorktree
 // command is what to run, with the reason, for an agent that makes the
 // worktree itself.
 func (c continuation) command() string {
-	return fmt.Sprintf("`wp worktree %s --branch %s --from %s` continues %s's work on %s%s", c.slug, c.branch, c.from, c.from, c.branch, c.maps())
+	return fmt.Sprintf("`wp worktree %s --branch %s --from %s` continues %s's work on %s%s", shellJoin([]string{c.slug}), shellJoin([]string{c.branch}), shellJoin([]string{c.from}), c.from, c.branch, c.maps())
 }
 
 // maps says that the branch's name maps to the task, when it carries a key.

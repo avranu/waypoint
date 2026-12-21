@@ -45,6 +45,14 @@ const (
 	EvRepoHook       = "project.repo_hook"
 	EvTimer          = "timer.changed"
 	EvNotification   = "notification"
+
+	EvBugReportCreated       = kernel.EvBugReportCreated
+	EvBugReportSighted       = kernel.EvBugReportSighted
+	EvBugReportInvestigating = kernel.EvBugReportInvestigating
+	EvBugReportSettled       = kernel.EvBugReportSettled
+	EvBugReportStale         = kernel.EvBugReportStale
+	EvBugReportReopened      = kernel.EvBugReportReopened
+	EvBugReportWithdrawn     = kernel.EvBugReportWithdrawn
 )
 
 // evNotificationStored carries a notification a write stored to dispatch
@@ -62,6 +70,8 @@ var persistedKinds = []string{
 	"pipeline.pretask.ran", "pipeline.pretask.custom_command",
 	EvIssueStep,
 	EvReviewQuotaSkipped, EvQuotaExhaustedMidTurn,
+	EvBugReportCreated, EvBugReportSighted, EvBugReportInvestigating,
+	EvBugReportSettled, EvBugReportStale, EvBugReportReopened, EvBugReportWithdrawn,
 }
 
 // pullRef names a pull request on a forge.
@@ -108,9 +118,13 @@ const coalesceWindow = kernel.CoalesceWindow
 // about a draft issue, which hides it from people who may not see drafts.
 func stampEvent(t *kernel.Tx, e *Event) {
 	if e.IssueID != 0 && e.Kind != EvIssueDeleted {
-		if err := t.QueryRowContext(context.Background(), `SELECT draft FROM issues WHERE id = ?`, e.IssueID).Scan(&e.Draft); err != nil {
-			e.Draft = true
+		// A domain that already hid the event (a bug report not yet screened,
+		// WP-ADR172) keeps it hidden, whatever the issue it names is.
+		var draft bool
+		if err := t.QueryRowContext(context.Background(), `SELECT draft FROM issues WHERE id = ?`, e.IssueID).Scan(&draft); err != nil {
+			draft = true
 		}
+		e.Draft = e.Draft || draft
 	}
 }
 
@@ -350,6 +364,27 @@ func eventText(e *Event) string {
 			return who + " removed " + e.Old + " from the project"
 		}
 		return who + " made " + e.Old + " " + e.New
+	case EvBugReportCreated:
+		ref, _ := e.Data["ref"].(string)
+		return who + " filed bug report " + ref
+	case EvBugReportSighted:
+		ref, _ := e.Data["ref"].(string)
+		return who + " recorded a sighting on " + ref
+	case EvBugReportInvestigating:
+		ref, _ := e.Data["ref"].(string)
+		return who + " started investigating " + ref
+	case EvBugReportSettled:
+		ref, _ := e.Data["ref"].(string)
+		return who + " settled " + ref + " as " + e.New
+	case EvBugReportStale:
+		ref, _ := e.Data["ref"].(string)
+		return "Bug report " + ref + " was marked stale"
+	case EvBugReportReopened:
+		ref, _ := e.Data["ref"].(string)
+		return who + " reopened bug report " + ref
+	case EvBugReportWithdrawn:
+		ref, _ := e.Data["ref"].(string)
+		return who + " withdrew bug report " + ref
 	}
 	if t := envEventText(e); t != "" {
 		return t
