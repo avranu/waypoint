@@ -447,6 +447,7 @@ type AuditInput struct {
 	weakest                  string
 	targetFamily             string
 	noOpenLLMsFeedback       bool
+	explicitModels           bool
 	minCreatedAt             int64 // internal: floor for created_at so verifying audits queued immediately after a fixed mark are strictly newer than decided_at (WP-2274)
 	reviewText, roundContext string
 	claims                   string
@@ -663,7 +664,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 	}
 	explicitChain := len(chain) > 0
-	explicitModels := in.chain == nil && len(chain) > 0 && !s.isStaticDefaultAuditModels(ctx, auditModelNames(chain))
+	explicitModels := in.explicitModels || (in.chain == nil && len(chain) > 0 && !s.isStaticDefaultAuditModels(ctx, auditModelNames(chain)))
 	if len(chain) > auditMaxModels {
 		return nil, nil, invalid("an audit can try at most %d models", auditMaxModels)
 	}
@@ -4273,12 +4274,12 @@ func (s *Service) rerunAuditInput(ctx context.Context, a *CodeAudit, via string)
 	comment := a.PostComment
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: askedModels(a), Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest,
-		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback}
+		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback, explicitModels: a.explicitModels}
 	if !a.explicitModels && (s.isDefaultAuditModels(ctx, in.Models) || isDefaultFootprintModels(a.Purpose, in.Models)) {
 		in.Models = nil
 	}
 	if a.Agent == leftoverAgent {
-		in.Models, in.Instructions, in.Fix = nil, "", false
+		in.Models, in.Instructions, in.Fix, in.explicitModels = nil, "", false, false
 	}
 	switch a.Target {
 	case "pr":

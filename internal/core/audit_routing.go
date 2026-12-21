@@ -75,6 +75,37 @@ func isPrimaryOrReviewAuditPurpose(purpose string) bool {
 	return purpose == "" || purpose == AuditReview
 }
 
+// isReviewOtherAuditKey reports whether requestKey is a review round's :other
+// fallback audit ("review-round:<id>:other"), which explicitly asks for a
+// different reviewer than the round already tried.
+func isReviewOtherAuditKey(key string) bool {
+	id := roundOfKey(key)
+	return id > 0 && key == fmt.Sprintf(reviewOtherAuditKey, id)
+}
+
+// isReviewerAuditKey reports whether requestKey is a review round's stakes-chosen
+// Claude reviewer fallback ("review-round:<id>:reviewer").
+func isReviewerAuditKey(key string) bool {
+	id := roundOfKey(key)
+	return id > 0 && key == fmt.Sprintf(reviewerAuditKey, id)
+}
+
+// auditAllowsRouting reports whether an audit participates in default
+// warm-cache affinity, cold-cache rotation, and pool-pace reordering.
+// Excluded: auxiliary checks, family-targeted audits (council siblings or
+// targeted paired PR audits), review-round :other / :reviewer fallbacks, and
+// paired second first-head PR audits (:2), each of which requires a specific
+// or distinct reviewer rather than reusing or reordering against prior passes.
+func auditAllowsRouting(purpose, requestKey, targetFamily string) bool {
+	if !isPrimaryOrReviewAuditPurpose(purpose) || strings.TrimSpace(targetFamily) != "" {
+		return false
+	}
+	if isReviewOtherAuditKey(requestKey) || isReviewerAuditKey(requestKey) || isPRAuditSecondKey(requestKey) {
+		return false
+	}
+	return true
+}
+
 func auditGatewayPurpose(a *CodeAudit) string {
 	if a == nil || strings.TrimSpace(a.Purpose) == "" {
 		return "audit"
@@ -595,6 +626,9 @@ func (s *Service) warmLeasePoolAllowed(ctx context.Context, ownerID, projectID i
 // warmLeaseEligible reports whether a prior warm CLI lease may be prioritized
 // and resumed for this audit pass.
 func (s *Service) warmLeaseEligible(ctx context.Context, wl auditWarmLease, chain []AgentModel, rc auditRoutingContext, cursorPace PoolPace, now time.Time) bool {
+	if !auditAllowsRouting(rc.purpose, rc.requestKey, rc.targetFamily) {
+		return false
+	}
 	inChain := modelInChain(chain, wl.model)
 	equivCursor := wl.model.CLI == "cursor" && isTrustedCursorModel(wl.model) && chainHasCLI(chain, "cursor")
 	if !inChain && !equivCursor {
@@ -742,7 +776,7 @@ func rotateColdFamilies(chain []AgentModel, priorFamilies []string, keepCursorFi
 // chains, targeted council chains, and auxiliary checks (AuditFootprint,
 // AuditCheck, etc.) are never overridden.
 func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc auditRoutingContext) []AgentModel {
-	if len(chain) == 0 || rc.explicitChain || rc.targetFamily != "" || !isPrimaryOrReviewAuditPurpose(rc.purpose) {
+	if len(chain) == 0 || rc.explicitChain || !auditAllowsRouting(rc.purpose, rc.requestKey, rc.targetFamily) {
 		return chain
 	}
 	now := s.now()
@@ -980,42 +1014,45 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 		excludeAuditID: a.ID,
 	}
 
+	allowWarm := auditAllowsRouting(a.Purpose, a.requestKey, a.targetFamily)
+
 	if m.CLI == GatewayCLI {
 		in.GatewayPurpose = auditGatewayPurpose(a)
+		if !allowWarm {
+			return
+		}
 		in.GatewayWarmKey = warmKey
-		if isPrimaryOrReviewAuditPurpose(a.Purpose) {
-			prior := s.loadAuditPriorState(ctx, rc, nowMS)
-			// Forward a warm session only when the same eligibility gate the
-			// non-gateway path applies still holds (pool not spent, Cursor
-			// not ahead/exhausted, Claude not held, runner available), so the
-			// gateway is never hinted to resume on a withheld model.
-			var cursorPace PoolPace
-			var cursorPaceLoaded bool
-			for _, wl := range prior.warmLeases {
-				if strings.EqualFold(wl.model.CLI, "cursor") && !cursorPaceLoaded {
-					cursorPace = s.CursorQuotaPace(ctx, a.ownerID, now)
-					cursorPaceLoaded = true
-				}
-				if s.warmLeaseEligible(ctx, wl, []AgentModel{wl.model}, rc, cursorPace, now) {
-					in.GatewayWarmSession = wl.warmSession
-					break
-				}
+		prior := s.loadAuditPriorState(ctx, rc, nowMS)
+		// Forward a warm session only when the same eligibility gate the
+		// non-gateway path applies still holds (pool not spent, Cursor
+		// not ahead/exhausted, Claude not held, runner available), so the
+		// gateway is never hinted to resume on a withheld model.
+		var cursorPace PoolPace
+		var cursorPaceLoaded bool
+		for _, wl := range prior.warmLeases {
+			if strings.EqualFold(wl.model.CLI, "cursor") && !cursorPaceLoaded {
+				cursorPace = s.CursorQuotaPace(ctx, a.ownerID, now)
+				cursorPaceLoaded = true
 			}
-			if len(prior.priorFamilies) > 0 {
-				in.GatewayPriorFamilies = prior.priorFamilies
-				// Only soft-exclude the single most recent prior family on the
-				// first gateway attempt in round 0 (never cumulatively across
-				// all historical passes), and retry without it if the gateway
-				// returns no_model_at_bar or excluded_model (Audit #5295.3).
-				if exclude != nil && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
-					*exclude = mergeGatewayExcludeKeepingKnownFamily(*exclude, prior.priorFamilies[:1])
-				}
+			if s.warmLeaseEligible(ctx, wl, []AgentModel{wl.model}, rc, cursorPace, now) {
+				in.GatewayWarmSession = wl.warmSession
+				break
+			}
+		}
+		if len(prior.priorFamilies) > 0 {
+			in.GatewayPriorFamilies = prior.priorFamilies
+			// Only soft-exclude the single most recent prior family on the
+			// first gateway attempt in round 0 (never cumulatively across
+			// all historical passes), and retry without it if the gateway
+			// returns no_model_at_bar or excluded_model (Audit #5295.3).
+			if exclude != nil && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
+				*exclude = mergeGatewayExcludeKeepingKnownFamily(*exclude, prior.priorFamilies[:1])
 			}
 		}
 		return
 	}
 
-	if warmKey == "" || !WarmAuditCLISupported(m.CLI) || auditModelFailedBefore(a, m) {
+	if !allowWarm || warmKey == "" || !WarmAuditCLISupported(m.CLI) || auditModelFailedBefore(a, m) {
 		return
 	}
 	prior := s.loadAuditPriorState(ctx, rc, nowMS)

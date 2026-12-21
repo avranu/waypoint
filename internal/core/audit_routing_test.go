@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 // seedCursorQuotaSample records a live QuotaPoolCursor monthly sample for actor.
@@ -1617,5 +1619,358 @@ func TestExplicitAuditModelsNotTreatedAsDefault(t *testing.T) {
 	}
 	if !slices.Equal(rerun.Models, asked) {
 		t.Fatalf("rerun of explicit chain = %v, want %v", rerun.Models, asked)
+	}
+}
+
+// TestAuditRoutingBoundaryExcludesOtherSecondAndTargeted verifies 5456.1 /
+// c10925, 5456.2 / c10928, and the sibling diversity-seeking audit boundaries:
+//   - A review round's :other audit is never reordered by routeAuditChain
+//     (neither by warm-cache affinity nor by PoolPaceEndOfPeriodSurplus) and
+//     never receives WarmKey / ResumeSession / GatewayWarmSession.
+//   - Paired second PR audits (:2) and family-targeted audits (targetFamily)
+//     never inherit a primary audit's warm session or warm key.
+func TestAuditRoutingBoundaryExcludesOtherSecondAndTargeted(t *testing.T) {
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+	})
+	pr := be.openMine()
+	now := be.clockNow()
+	nowMS := now.UnixMilli()
+
+	// Pause Claude quota so auditForRound takes the offOnly -> offClaudeOtherChain path.
+	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
+		Machine:  "testbox",
+		Pool:     QuotaPoolClaude,
+		Session:  "claude-live",
+		SevenDay: &QuotaWindow{Percent: 99.0, ResetsAt: now.Add(5 * 24 * time.Hour).UnixMilli()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Also put Cursor in PoolPaceEndOfPeriodSurplus (final 24h, 40% used) so
+	// routeAuditChain would promote Cursor ahead of gateway/audit if called on :other.
+	seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*time.Hour), 40.0)
+	if pace := be.s.CursorQuotaPace(be.ctx, be.admin.User.ID, now); pace.Kind != PoolPaceEndOfPeriodSurplus {
+		t.Fatalf("setup cursor pace = %s, want end_of_period_surplus", pace.Kind)
+	}
+
+	issue, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Other boundary test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Link PR to the issue so roundOpenPR finds it.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO external_links(issue_id, kind, url, repo, number, created_at) VALUES (?, 'pull', ?, ?, ?, ?)`,
+		issue.ID, pr.URL, pr.Repo, pr.Number, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed finished round 1 review audit on cursor/grok-4.7-medium with an active warm lease.
+	r1Res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at) VALUES (?, ?, 'review', 'done', ?, ?)`,
+		issue.ID, be.p.ID, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round1ID, _ := r1Res.LastInsertId()
+	a1Res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+			project_id, forge_id, repo, target, ref, pr_id, pr_number, status, model, models, instructions, request_key, owner_id, purpose, created_at, finished_at, warm_session, warm_until)
+		VALUES (?, ?, 'me/app', 'pr', ?, ?, ?, 'done', 'cursor/grok-4.7-medium', '[{"cli":"cursor","model":"grok-4.7-medium"}]', ?, ?, ?, ?, ?, ?, 'warm-cur-1', ?)`,
+		be.p.ID, be.f.ID, pr.HeadSHA, pr.ID, pr.Number, DefaultAuditInstructions, fmt.Sprintf(reviewAuditKey, round1ID), be.admin.User.ID, AuditReview,
+		nowMS, nowMS, now.Add(20*time.Minute).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1ID, _ := a1Res.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE work_log SET audit_id = ? WHERE id = ?`, a1ID, round1ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start round 2 whose primary audit tried cursor/grok-4.7-medium and failed.
+	r2Res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at) VALUES (?, ?, 'review', 'pending', ?, ?)`,
+		issue.ID, be.p.ID, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round2ID, _ := r2Res.LastInsertId()
+	a2PrimRes, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+			project_id, forge_id, repo, target, ref, pr_id, pr_number, status, models, instructions, request_key, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, 'me/app', 'pr', ?, ?, ?, 'failed', '[{"cli":"cursor","model":"grok-4.7-medium"}]', ?, ?, ?, ?, ?, ?)`,
+		be.p.ID, be.f.ID, pr.HeadSHA, pr.ID, pr.Number, DefaultAuditInstructions, fmt.Sprintf(reviewAuditKey, round2ID), be.admin.User.ID, AuditReview, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2PrimID, _ := a2PrimRes.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE work_log SET audit_id = ? WHERE id = ?`, a2PrimID, round2ID); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &stepRow{userID: be.admin.User.ID, projectID: be.p.ID}
+	rev2 := &roundRow{id: round2ID, issueID: issue.ID, projectID: be.p.ID, createdAt: nowMS}
+
+	// Request :other on the PR path: untried gateway/audit MUST stay at slot 0
+	// despite the warm cursor lease AND PoolPaceEndOfPeriodSurplus.
+	otherID, err := be.s.auditForRound(be.ctx, st, rev2, nil, reviewOtherAuditKey)
+	if err != nil {
+		t.Fatalf("auditForRound(:other, PR): %v", err)
+	}
+	otherAudit, err := be.s.auditRow(be.ctx, otherID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(otherAudit.Models) < 2 || otherAudit.Models[0] != "gateway/audit" {
+		t.Fatalf(":other PR models = %v, want gateway/audit first (untried ahead of cursor)", otherAudit.Models)
+	}
+	otherJob := be.auditJob(otherID)
+	if otherJob.GatewayWarmSession != "" || otherJob.GatewayWarmKey != "" || otherJob.ResumeSession != "" || otherJob.WarmKey != "" {
+		t.Fatalf(":other PR job must not carry warm hints/session: %+v", otherJob)
+	}
+
+	// Same check on the pre-PR branch path with a fresh round 3.
+	r3Res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at) VALUES (?, ?, 'review', 'pending', ?, ?)`,
+		issue.ID, be.p.ID, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round3ID, _ := r3Res.LastInsertId()
+	a3PrimRes, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+			project_id, forge_id, repo, target, ref, base, status, models, instructions, request_key, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, 'me/app', 'branch', 'feat', 'main', 'failed', '[{"cli":"cursor","model":"grok-4.7-medium"}]', ?, ?, ?, ?, ?, ?)`,
+		be.p.ID, be.f.ID, DefaultAuditInstructions, fmt.Sprintf(reviewAuditKey, round3ID), be.admin.User.ID, AuditReview, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a3PrimID, _ := a3PrimRes.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE work_log SET audit_id = ? WHERE id = ?`, a3PrimID, round3ID); err != nil {
+		t.Fatal(err)
+	}
+	rev3 := &roundRow{id: round3ID, issueID: issue.ID, projectID: be.p.ID, createdAt: nowMS}
+	b := &beforePR{Project: be.p.Key, Repo: "me/app", Branch: "feat", Base: "main"}
+	otherBranchID, err := be.s.auditForRound(be.ctx, st, rev3, b, reviewOtherAuditKey)
+	if err != nil {
+		t.Fatalf("auditForRound(:other, branch): %v", err)
+	}
+	otherBranch, err := be.s.auditRow(be.ctx, otherBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(otherBranch.Models) < 2 || otherBranch.Models[0] != "gateway/audit" {
+		t.Fatalf(":other branch models = %v, want gateway/audit first", otherBranch.Models)
+	}
+	otherBranchJob := be.auditJob(otherBranchID)
+	if otherBranchJob.GatewayWarmSession != "" || otherBranchJob.GatewayWarmKey != "" || otherBranchJob.ResumeSession != "" || otherBranchJob.WarmKey != "" {
+		t.Fatalf(":other branch job must not carry warm hints/session: %+v", otherBranchJob)
+	}
+
+	// Sibling boundary check: paired second PR audit (:2) and family-targeted
+	// audit (targetFamily="gemini") must not inherit the PR's warm cursor lease.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+			project_id, forge_id, repo, target, ref, pr_id, pr_number, status, model, instructions, owner_id, purpose, created_at, finished_at, warm_session, warm_until)
+		VALUES (?, ?, 'me/app', 'pr', ?, ?, ?, 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?, 'pr-warm-1', ?)`,
+		be.p.ID, be.f.ID, pr.HeadSHA, pr.ID, pr.Number, DefaultAuditInstructions, be.admin.User.ID, nowMS, nowMS, now.Add(20*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	secAudit, err := be.s.RequestAudit(be.ctx, SystemActor(), AuditInput{
+		PRID:       pr.ID,
+		Via:        "system",
+		owner:      be.admin.User.ID,
+		requestKey: fmt.Sprintf(prAuditSecondKey, pr.ID, strings.ToLower(pr.HeadSHA)),
+		chain:      []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secJob := be.auditJob(secAudit.ID)
+	if secJob.GatewayWarmSession != "" || secJob.GatewayWarmKey != "" {
+		t.Fatalf("paired :2 PR audit job inherited warm session/key: %+v", secJob)
+	}
+
+	famAudit, err := be.s.RequestAudit(be.ctx, SystemActor(), AuditInput{
+		PRID:         pr.ID,
+		Via:          "system",
+		owner:        be.admin.User.ID,
+		purpose:      AuditReview,
+		targetFamily: "gemini",
+		chain:        []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	famJob := be.auditJob(famAudit.ID)
+	if famJob.GatewayWarmSession != "" || famJob.GatewayWarmKey != "" {
+		t.Fatalf("family-targeted audit job inherited warm session/key: %+v", famJob)
+	}
+}
+
+// TestExplicitModelsPreservedAcrossAutomationAndVerifyingRetry verifies 5456.3
+// / c10926 (automation audit step passing explicit models via in.chain) and
+// 5456.6 / c10930 (verifying-audit retry of an explicit --model audit):
+// explicit_models must persist as true so neither silently appends local
+// fallback nor drops the explicit chain on RerunAudit.
+func TestExplicitModelsPreservedAcrossAutomationAndVerifyingRetry(t *testing.T) {
+	t.Run("automation audit step explicit models persist explicit_models=1", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.runner(ae.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		// Without gateway, isDefaultAuditModels matches [cursor/grok-4.7-high]
+		// (as an adaptive variant of [cursor/grok-4.7-medium]).
+		auto := &Automation{ID: 7, ProjectID: ae.p.ID, Name: "explicit auto", savedBy: ae.admin.User.ID}
+		actor := &Actor{User: ae.admin.User, Automation: auto.ref()}
+		sc := &StepCtx{
+			S:          ae.s,
+			Ctx:        ae.ctx,
+			Actor:      actor,
+			Automation: auto,
+			Run:        &AutomationRun{ID: 9},
+			Event:      &Event{ProjectID: ae.p.ID},
+			Step:       &Action{Type: "audit"},
+			params: map[string]any{"models": []any{
+				map[string]any{"cli": "cursor", "model": "grok-4.7-high"},
+			}},
+			in:  map[string]any{},
+			out: map[string]any{},
+		}
+		in, err := sc.auditInput()
+		if err != nil {
+			t.Fatalf("auditInput: %v", err)
+		}
+		a, err := ae.s.RequestAudit(ae.ctx, actor, in)
+		if err != nil {
+			t.Fatalf("RequestAudit: %v", err)
+		}
+		row, err := ae.s.auditRow(ae.ctx, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !row.explicitModels {
+			t.Fatalf("automation explicit models row.explicitModels = false, want true")
+		}
+		// RerunAudit must keep the explicit models intact rather than dropping to default.
+		rerun, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "cli")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"cursor/grok-4.7-high"}
+		if !slices.Equal(rerun.Models, want) {
+			t.Fatalf("rerun of automation explicit audit = %v, want %v", rerun.Models, want)
+		}
+	})
+
+	t.Run("verifying retry of explicit --model audit keeps explicit_models=1", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		pr := be.openMine()
+		pr.armedBy = &be.admin.User.ID
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_by = ? WHERE id = ?`, be.admin.User.ID, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		now := be.clockNow()
+		// Create a failed verifying PR audit with explicit Models matching a routed default shape.
+		asked := []string{"cursor/grok-4.7-high", "gateway/audit"}
+		key := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+		orig, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+			PRID:       pr.ID,
+			Models:     asked,
+			Via:        "cli",
+			requestKey: key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		origRow, err := be.s.auditRow(be.ctx, orig.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !origRow.explicitModels {
+			t.Fatalf("original explicit --model audit explicitModels = false, want true")
+		}
+		// Mark it failed with an outage attempt so verifyRetryPlanFor retries it.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE code_audits SET status = ?, finished_at = ?, attempts = ? WHERE id = ?`,
+			AuditFailed, now.Add(-time.Hour).UnixMilli(),
+			`[{"model":"cursor/grok-4.7-high","round":0,"outcome":"unavailable","outage":true,"at":1},{"model":"gateway/audit","round":0,"outcome":"busy","outage":true,"at":2}]`,
+			orig.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Ensure verifyRetryGate sees an earlier decided finding and a newer head/audit.
+		st := be.s.retryFailedVerifyingAudit(be.ctx, pr, now.Add(-2*time.Hour).UnixMilli())
+		if !st.started {
+			t.Fatalf("retryFailedVerifyingAudit did not start retry: %+v", st)
+		}
+		var retryID int64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM code_audits WHERE request_key = ?`, key).Scan(&retryID); err != nil {
+			t.Fatal(err)
+		}
+		retryRow, err := be.s.auditRow(be.ctx, retryID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !retryRow.explicitModels {
+			t.Fatalf("verifying retry dropped explicitModels (got false, want true); models=%v", retryRow.Models)
+		}
+		if !slices.Equal(retryRow.Models, asked) {
+			t.Fatalf("verifying retry models = %v, want %v", retryRow.Models, asked)
+		}
+	})
+}
+
+// TestPlanFirstHeadPRAuditsAheadOfPaceMatchesRuntime verifies 5456.4 / c10927:
+// when Cursor is ahead of pace on a routine PR and routeAuditChain leaves
+// Cursor first because the only other model (claude/sonnet) is excluded by
+// author-family, planFirstHeadPRAudits must predict Audit 1 on Cursor (matching
+// advanceAuditNow) and still schedule Audit 2 on claude/sonnet rather than
+// mispredicting Audit 1 as Claude and dropping Audit 2.
+func TestPlanFirstHeadPRAuditsAheadOfPaceMatchesRuntime(t *testing.T) {
+	be := newBabysitEnv(t)
+	// Enable AllowClaudeSonnet with NO gateway: default chain is [cursor/grok-4.7-medium, claude/sonnet].
+	allow := true
+	if _, err := be.s.SetAuditModelSettings(be.ctx, be.admin, AuditModelSettingsInput{AllowClaudeSonnet: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	pr := be.openMine()
+	// Mark PR as authored by Claude so routeAuditChain will NOT promote claude/sonnet past Cursor.
+	pr.Agent = "claude-opus-5-5"
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'claude-opus-5-5' WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := be.clockNow()
+	seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+	if pace := be.s.CursorQuotaPace(be.ctx, be.admin.User.ID, now); pace.Kind != PoolPaceAhead {
+		t.Fatalf("setup cursor pace = %s, want ahead", pace.Kind)
+	}
+
+	firstIn := AuditInput{
+		PRID:       pr.ID,
+		Via:        "system",
+		owner:      be.admin.User.ID,
+		head:       pr.HeadSHA,
+		requestKey: fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
+	}
+	gotFirst, secondIn := be.s.planFirstHeadPRAudits(be.ctx, pr, be.admin.User.ID, firstIn, pipeline.MultiModelConfig{}, false)
+	if secondIn == nil {
+		t.Fatalf("planFirstHeadPRAudits dropped Audit 2 (secondIn == nil); Audit 1 runs Cursor so Audit 2 should run claude/sonnet")
+	}
+	if !slices.Equal(auditModelNames(secondIn.chain), []string{"claude/sonnet"}) {
+		t.Fatalf("Audit 2 chain = %v, want [claude/sonnet]", auditModelNames(secondIn.chain))
+	}
+	// Verify runtime actually dispatches Audit 1 on Cursor (matching planner prediction).
+	a1, err := be.s.RequestAudit(be.ctx, SystemActor(), gotFirst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j1 := be.auditJob(a1.ID)
+	if j1.CLI != "cursor" {
+		t.Fatalf("Audit 1 runtime job CLI = %q, want cursor (matching planner)", j1.CLI)
 	}
 }

@@ -185,7 +185,7 @@ func (c *StepCtx) auditInput() (AuditInput, error) {
 	}
 	comment := c.BoolDefault("comment", true)
 	in = AuditInput{Project: itoa64(pid), Repo: repo.Repo, Target: strings.ToLower(strings.TrimSpace(target)), Ref: strings.TrimSpace(ref), Base: strings.TrimSpace(base),
-		Instructions: what, chain: chain, Comment: &comment, Fix: c.Bool("fix"), Via: "automation",
+		Instructions: what, chain: chain, explicitModels: len(chain) > 0, Comment: &comment, Fix: c.Bool("fix"), Via: "automation",
 		Focus: splitList([]string{c.Str("focus")}), Paths: c.Strings("paths"), Exclude: c.Strings("exclude"), MinSeverity: c.Str("min_severity"),
 		MaxFindings: c.Int("max_findings", 0), requestKey: c.autoRequestKey(0)}
 	if in.Target == "recent" {

@@ -589,6 +589,7 @@ func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudi
 	p2.modelsJSON = string(models)
 	p2.targetFamily = strings.ToLower(strings.TrimSpace(in.targetFamily))
 	p2.noOpenLLMsFeedback = in.noOpenLLMsFeedback
+	p2.explicitModels = false
 	return &p2
 }
 
@@ -634,11 +635,14 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			explicitChain: false,
 		})
 	}
-	var cursorHeld bool
+	// cursorDeferSecond keeps ahead-of-pace / exhausted Cursor out of Audit 2
+	// when Audit 1 already runs another family, without pretending advanceAuditNow
+	// holds unspent ahead-of-pace Cursor when predicting Audit 1 (5456.4).
+	var cursorDeferSecond bool
 	if !customAdmin && owner != 0 && chainHasCLI(baseChain, "cursor") {
 		pace := s.CursorQuotaPace(ctx, owner, now)
 		if pace.Kind == PoolPaceExhausted || (pace.Kind == PoolPaceAhead && firstIn.weakest != trustedAuditBar) {
-			cursorHeld = true
+			cursorDeferSecond = true
 		}
 	}
 	var claudeHeld bool
@@ -652,8 +656,13 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			claudeHeld = true
 		}
 	}
+	// modelHeld mirrors runtime quota holds in advanceAuditNow (auditQuotaPool
+	// holds Claude/Antigravity, never unspent ahead-of-pace Cursor).
 	modelHeld := func(m AgentModel) bool {
-		return (claudeHeld && strings.EqualFold(m.CLI, "claude")) || (cursorHeld && strings.EqualFold(m.CLI, "cursor"))
+		return claudeHeld && strings.EqualFold(m.CLI, "claude")
+	}
+	secondModelHeld := func(m AgentModel) bool {
+		return modelHeld(m) || (cursorDeferSecond && strings.EqualFold(m.CLI, "cursor"))
 	}
 
 	probeOnline := func(m AgentModel) bool {
@@ -795,7 +804,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(fChain[0].Model, fam) {
 					continue
 				}
-			} else if s.auditRunnersWhy(ctx, owner, fChain) != "" || !slices.ContainsFunc(fChain, func(m AgentModel) bool { return !modelHeld(m) }) {
+			} else if s.auditRunnersWhy(ctx, owner, fChain) != "" || !slices.ContainsFunc(fChain, func(m AgentModel) bool { return !secondModelHeld(m) }) {
 				continue
 			}
 			p := councilFamPlan{fam: fam, chain: fChain, usesGW: usesGW}
@@ -843,7 +852,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(m.Model, "") {
 					continue
 				}
-			} else if s.auditModelSpent(ctx, owner, m, now) || modelHeld(m) || !cliRegistered(m) {
+			} else if s.auditModelSpent(ctx, owner, m, now) || secondModelHeld(m) || !cliRegistered(m) {
 				continue
 			}
 			online := probeOnline(m)
@@ -911,7 +920,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if !gwRunnable(m.Model, "") {
 				continue
 			}
-		} else if s.auditModelSpent(ctx, owner, m, now) || modelHeld(m) || !cliRegistered(m) {
+		} else if s.auditModelSpent(ctx, owner, m, now) || secondModelHeld(m) || !cliRegistered(m) {
 			continue
 		}
 		online := probeOnline(m)
@@ -2005,6 +2014,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	}
 	if len(failed.chain) > 0 && (failed.targetFamily != "" || failed.explicitModels || !s.isDefaultAuditModels(ctx, askedModels(failed))) {
 		in.chain = slices.Clone(failed.chain)
+		in.explicitModels = failed.explicitModels
 	}
 	if !in.noOpenLLMsFeedback {
 		if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil && pid != 0 {
