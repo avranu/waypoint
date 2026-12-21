@@ -1027,6 +1027,14 @@ func (s *Service) unsettledParkWork(ctx context.Context, pr *PullRequest, commen
 				if rows.Err() == nil {
 					open := map[string]bool{}
 					for _, f := range todo {
+						// Footprint findings marked fixed without a new commit are
+						// unverified fixes tracked by unverifiedAuditHoldFindings,
+						// not open findings; keeping them out of openFindings lets
+						// parkBabysit set ParkedAuditVerify so confirming or
+						// rejecting them unparks the pull request (WP-2642).
+						if f.UnverifiedFix {
+							continue
+						}
 						open[fmt.Sprintf("%d.%d", f.Audit, f.Ordinal)] = true
 					}
 					openFindings = slices.DeleteFunc(slices.Clone(findings), func(id string) bool {
@@ -1301,9 +1309,14 @@ func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *Pu
 	}
 	if !r.ParkedAuditVerify {
 		if len(findings) == 0 || r.Parked == "" || len(r.WaitsOn) > 0 || r.ParkedChurn ||
-			len(r.ParkedOn) > 0 || len(r.ParkNamed) > 0 || len(r.ParkedChecks) > 0 ||
-			len(r.Checks) > 0 || r.Conflict || len(r.Comments) > 0 || len(r.Findings) > 0 {
+			len(r.ParkedOn) > 0 || (resting(r) && len(r.ParkNamed) > 0) || len(r.ParkedChecks) > 0 ||
+			len(r.Checks) > 0 || r.Conflict || len(r.Comments) > 0 {
 			return ""
+		}
+		if len(r.Findings) > 0 {
+			if _, openFindings := s.unsettledParkWork(ctx, pr, nil, r.Findings); len(openFindings) > 0 {
+				return ""
+			}
 		}
 		if !resting(r) && !namesUnverifiedAudit(r.Question+"\n"+r.Parked, findings, audits) {
 			return ""

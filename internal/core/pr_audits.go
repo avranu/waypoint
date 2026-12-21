@@ -1248,21 +1248,34 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 // finding the hold doesn't name would never lift (audit 4330.1). Unlike
 // unverifiedFollowUpInfo, this includes findings on the current head so a
 // person's direct confirmation also clears it.
+// unverifiedFootprintFixes returns the newest done footprint check on pr and
+// any of its findings marked fixed by an agent while HEAD stayed at the
+// audited commit (WP-2642). Shared by unverifiedAuditHoldFindings and
+// auditTodoErr so both paths agree on footprint hold discovery.
+func (s *Service) unverifiedFootprintFixes(ctx context.Context, pr *PullRequest) (int64, []string, error) {
+	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return 0, nil, nil
+	}
+	fid, fstatus, err := s.newestOf(ctx, pr.ID, AuditFootprint)
+	if err != nil || fid == 0 || fstatus != AuditDone {
+		return 0, nil, err
+	}
+	unverified, err := s.unverifiedAgentFixes(ctx, pr, fid, true, false)
+	if err != nil || len(unverified) == 0 {
+		return 0, nil, err
+	}
+	return fid, unverified, nil
+}
+
 func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullRequest) (findings []string, audits []int64, err error) {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return nil, nil, nil
 	}
-	if fid, fstatus, ferr := s.newestOf(ctx, pr.ID, AuditFootprint); ferr != nil {
-		return nil, nil, ferr
-	} else if fid != 0 && fstatus == AuditDone {
-		unverified, uerr := s.unverifiedAgentFixes(ctx, pr, fid, true, false)
-		if uerr != nil {
-			return nil, nil, uerr
-		}
-		if len(unverified) > 0 {
-			audits = append(audits, fid)
-			findings = append(findings, unverified...)
-		}
+	if fid, unverified, uerr := s.unverifiedFootprintFixes(ctx, pr); uerr != nil {
+		return nil, nil, uerr
+	} else if len(unverified) > 0 {
+		audits = append(audits, fid)
+		findings = append(findings, unverified...)
 	}
 	newest, carried, err := s.mergeHoldAudits(ctx, pr.ID)
 	if err != nil {
@@ -1621,8 +1634,9 @@ func (s *Service) failedHeadAudits(ctx context.Context, pr *PullRequest) ([]int6
 // limited, or it failed and, in its last pass over its models, some were out
 // (AuditAttempt.Outage) and none ran and failed by itself. A model that
 // refused the task, or was passed over, says nothing either way. Nor does
-// Fable being out (refusedEscalation): the model the chain names ran next. An
-// audit from before Outage was recorded counts as an ordinary failure.
+// Fable being out (refusedEscalation): the model the chain names ran next.
+// Historical pre-WP-2457 outage attempts are backfilled once at upgrade time
+// (migration 0389, WP-2643) so runtime code reads only AuditAttempt.Outage.
 func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	if status == AuditLimited {
 		return true
@@ -1643,63 +1657,6 @@ func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 		}
 	}
 	return outage
-}
-
-// verifyOutageRecordedAtMS is when WP-2457 (PR #812) deployed structured
-// AuditAttempt.Outage recording: about an hour after its release, v0.195.0, was
-// tagged (2026-12-17 13:52 UTC). Audits ended before this timestamp
-// never wrote the outage key, so verifyAuditOutageAt recognizes Waypoint's own
-// pre-WP-2457 outage attempt formats for them while keeping post-WP-2457 audits
-// strictly on AuditAttempt.Outage (WP-2643).
-var verifyOutageRecordedAtMS = time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC).UnixMilli()
-
-// verifyAuditOutageAt is verifyAuditOutage with a bounded legacy fallback for
-// pre-WP-2457 audits whose attempts predate AuditAttempt.Outage.
-func verifyAuditOutageAt(status string, attempts []AuditAttempt, endedAtMS int64) bool {
-	if verifyAuditOutage(status, attempts) {
-		return true
-	}
-	if endedAtMS <= 0 || endedAtMS >= verifyOutageRecordedAtMS || len(attempts) == 0 {
-		return false
-	}
-	for _, x := range attempts {
-		if x.Outage {
-			return false
-		}
-	}
-	last, outage := attempts[len(attempts)-1].Round, false
-	for _, x := range attempts {
-		if x.Round != last || refusedEscalation(x) {
-			continue
-		}
-		switch {
-		case legacyAttemptOutage(x):
-			outage = true
-		case x.Outcome != "model" && x.Outcome != "skipped" && x.Outcome != "unavailable":
-			return false
-		}
-	}
-	return outage
-}
-
-// legacyAttemptOutage matches only the exact Waypoint-emitted outage attempt
-// markers from before WP-2457 added AuditAttempt.Outage.
-func legacyAttemptOutage(x AuditAttempt) bool {
-	switch x.Outcome {
-	case "busy", "spent":
-		return true
-	case "stopped":
-		return x.Error == runnerStoppedError
-	case "skipped":
-		return strings.Contains(x.Error, "hit a usage limit recently; skipping to the next model")
-	case "unavailable":
-		return strings.HasPrefix(x.Error, "no runner ") || x.Error == runnerUntakenError || x.Error == runnerSilentError
-	case "model":
-		// A gateway server error, the only gateway_error recorded as an
-		// outage since.
-		return strings.HasPrefix(x.Model, GatewayCLI+"/") && strings.Contains(x.Error, "failed (server):")
-	}
-	return false
 }
 
 // verifyOutageWait is how long after an outage the next retry waits, n
@@ -1774,7 +1731,7 @@ func (s *Service) readVerifyRetryPlan(ctx context.Context, pr *PullRequest) (p v
 		}
 		var attempts []AuditAttempt
 		_ = json.Unmarshal([]byte(raw), &attempts)
-		outage := verifyAuditOutageAt(status, attempts, ended)
+		outage := verifyAuditOutage(status, attempts)
 		switch {
 		case retried && outage:
 			outages++
@@ -2978,24 +2935,20 @@ func (s *Service) auditTodoErr(ctx context.Context, prID int64) ([]TodoFinding, 
 		if perr != nil && !errors.Is(perr, ErrNotFound) {
 			return out, perr
 		}
-		if pr != nil {
-			unverified, uerr := s.unverifiedAgentFixes(ctx, pr, fid, true, false)
-			if uerr != nil {
-				return out, uerr
+		if ufid, unverified, uerr := s.unverifiedFootprintFixes(ctx, pr); uerr != nil {
+			return out, uerr
+		} else if len(unverified) > 0 {
+			a := &CodeAudit{ID: ufid}
+			if lerr := s.loadFindings(ctx, a); lerr != nil {
+				return out, lerr
 			}
-			if len(unverified) > 0 {
-				a := &CodeAudit{ID: fid}
-				if lerr := s.loadFindings(ctx, a); lerr != nil {
-					return out, lerr
-				}
-				want := map[string]bool{}
-				for _, id := range unverified {
-					want[id] = true
-				}
-				for _, f := range a.Findings {
-					if want[f.ID] && !have[f.ID] {
-						out = append(out, TodoFinding{CodeAuditFinding: f, Audit: fid, Footprint: true, UnverifiedFix: true})
-					}
+			want := map[string]bool{}
+			for _, id := range unverified {
+				want[id] = true
+			}
+			for _, f := range a.Findings {
+				if want[f.ID] && !have[f.ID] {
+					out = append(out, TodoFinding{CodeAuditFinding: f, Audit: ufid, Footprint: true, UnverifiedFix: true})
 				}
 			}
 		}
@@ -3073,8 +3026,23 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 		if held[f.Audit] {
 			continue
 		}
-		if f.startsRound() && (!slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) }) || footprintUnverifiedRetryable(b.Rounds, f)) {
+		if !f.startsRound() {
+			continue
+		}
+		if !slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) }) {
 			out = append(out, f.ID)
+			continue
+		}
+		if f.Footprint && f.UnverifiedFix {
+			retryable := footprintUnverifiedRetryable(b.Rounds, f)
+			if retryable {
+				out = append(out, f.ID)
+			}
+			key := fmt.Sprintf("fp-unverified:%d:%s:%t", b.ID, f.ID, retryable)
+			if _, logged := s.footprintUnknown.LoadOrStore(key, true); !logged {
+				s.log.InfoContext(ctx, "footprint unverified fix recovery",
+					"pr", prID, "babysit", b.ID, "finding", f.ID, "retryable", retryable)
+			}
 		}
 	}
 	return out

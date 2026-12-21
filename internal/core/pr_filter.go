@@ -228,10 +228,11 @@ func (pr *PullRequest) changedLines() (int, bool) {
 
 // prFiles is what a pull request's diff said at one head.
 type prFiles struct {
-	Paths     []string `json:"paths"`
-	Additions int      `json:"additions"`
-	Deletions int      `json:"deletions"`
-	TooLarge  bool     `json:"too_large,omitempty"`
+	Paths     []string       `json:"paths"`
+	Additions int            `json:"additions"`
+	Deletions int            `json:"deletions"`
+	FileLines map[string]int `json:"file_lines,omitempty"`
+	TooLarge  bool           `json:"too_large,omitempty"`
 }
 
 // loadCachedPRFiles populates pr's files from the head-keyed cache stored in
@@ -283,6 +284,8 @@ func (pr *PullRequest) applyFiles(pf prFiles) {
 		return
 	}
 	pr.files, pr.filesKnown = pf.Paths, true
+	pr.fileLines = pf.FileLines
+	pr.diffLines = pf.Additions + pf.Deletions
 	if pr.Additions == nil || pr.Deletions == nil {
 		pr.Additions, pr.Deletions = ptr(pf.Additions), ptr(pf.Deletions)
 	}
@@ -321,16 +324,41 @@ func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bo
 }
 
 // diffFiles lists the files a unified diff touches and counts its added and
-// deleted lines.
+// deleted lines, both total and per file.
 func diffFiles(diff string) prFiles {
 	pf := prFiles{Paths: []string{}}
-	for _, fd := range splitDiff(diff) {
+	fds := splitDiff(diff)
+	if len(fds) == 0 {
+		pf.Additions, pf.Deletions = diffAddDel(diff)
+		return pf
+	}
+	for _, fd := range fds {
+		adds, dels := diffAddDel(fd.text)
+		pf.Additions += adds
+		pf.Deletions += dels
+		n := adds + dels
+		var seen []string
 		for _, p := range []string{fd.oldPath, fd.path} {
-			if p != "" && !slices.Contains(pf.Paths, p) {
+			if p == "" || slices.Contains(seen, p) {
+				continue
+			}
+			seen = append(seen, p)
+			if !slices.Contains(pf.Paths, p) {
 				pf.Paths = append(pf.Paths, p)
+			}
+			if n > 0 {
+				if pf.FileLines == nil {
+					pf.FileLines = map[string]int{}
+				}
+				pf.FileLines[p] += n
 			}
 		}
 	}
+	return pf
+}
+
+// diffAddDel counts the added and deleted lines inside hunks of a unified diff.
+func diffAddDel(diff string) (adds, dels int) {
 	inHunk := false
 	for l := range strings.SplitSeq(diff, "\n") {
 		switch {
@@ -340,10 +368,10 @@ func diffFiles(diff string) prFiles {
 			inHunk = true
 		case !inHunk:
 		case strings.HasPrefix(l, "+"):
-			pf.Additions++
+			adds++
 		case strings.HasPrefix(l, "-"):
-			pf.Deletions++
+			dels++
 		}
 	}
-	return pf
+	return adds, dels
 }
