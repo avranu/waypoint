@@ -438,6 +438,21 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if err != nil || pr == nil {
 			return cmpErr(err, notFound("pull request"))
 		}
+		if fp.declineArm && pr.ArmedAt == nil {
+			labeled := live && slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+			if pr.armDeclined != 1 || (labeled && !pr.labelOff) {
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests
+					SET arm_declined = 1,
+						armed_label = CASE WHEN ? AND armed_label = 0 THEN 2 ELSE armed_label END
+					WHERE id = ? AND armed_at IS NULL`, labeled, pr.ID); err != nil {
+					return err
+				}
+				pr.armDeclined = 1
+				if labeled {
+					pr.labelOff = true
+				}
+			}
+		}
 		switch {
 		case fp.State == "merged":
 			err = closeLineSpan(ctx, t, pr.ID, s.now(), "merged")

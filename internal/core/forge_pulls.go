@@ -47,6 +47,10 @@ type ForgePR struct {
 	requested         []string
 	wipAuto           bool
 	mergeMute         bool
+	// declineArm records the pull request with Merge automatically declined,
+	// in the transaction that stores it: a head no review read is never an
+	// open row the setting could arm first (audit 5311.2).
+	declineArm bool
 }
 
 // LineComment is one line comment of a review, on the new side of the diff.
