@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
 
 // 5455.1 & c10934: A Stage-2 stack partial protected-file escalation must keep
@@ -875,5 +877,57 @@ func TestPROverlapLiveSessionDeferralCappedAt30Minutes(t *testing.T) {
 	}
 	if _, deferring := be.s.reconcileJobLiveSessionQ(be.ctx, be.s.db.R, stage2JobID); deferring {
 		t.Fatal("c10952: Stage-2 push job kept deferring past liveSessionDeferMax (30m)")
+	}
+}
+
+// A StageHeldRetarget row left in StatusApplying (e.g. if a crash occurred
+// between parking and escalating after a partial protected-file push whose
+// retarget failed) must never be finalized as reconciled or dropped when the
+// parent merges or the child gets stacked; CheckPROverlaps must recover it to
+// needs_person with an escalation request and keep mergeOverlapHold active.
+func TestPROverlapHeldRetargetApplyingRecoversToNeedsPerson(t *testing.T) {
+	be := newOverlapEnv(t)
+	for _, p := range []ForgePR{
+		{Number: 290, Title: "Parent 290", HeadRef: "feat-290", HeadSHA: "290aaa"},
+		{Number: 291, Title: "Child 291", HeadRef: "feat-291", HeadSHA: "291bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	parent, child := be.pr(290), be.pr(291)
+	now := be.clockNow().UnixMilli()
+	res, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps
+		SET status = ?, stage = ?, action = ?, parent_pr_id = ?, child_pr_id = ?, target_pr_id = ?,
+		    runner_job_id = NULL, outcome_note = 'held protected-file changes', next_retry_at = ?, updated_at = ?
+		WHERE low_pr_id = ? AND high_pr_id = ?`,
+		PROverlapStatusApplying, proverlap.StageHeldRetarget, PROverlapActionStack,
+		parent.ID, child.ID, child.ID, now-1000, now, parent.ID, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("expected 1 overlap row to update, got %d", n)
+	}
+
+	// Even if the parent merges before recovery runs, stale cleanup must not
+	// resolve the row and CheckPROverlaps must recover it to needs_person.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'merged' WHERE id = ?`, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+
+	var status, stage string
+	var reqID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage, coalesce(request_id, 0) FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, parent.ID, child.ID).Scan(&status, &stage, &reqID); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusNeedsPerson || stage != proverlap.StageApply || reqID == 0 {
+		t.Fatalf("after recovery: status=%q stage=%q reqID=%d, want needs_person/apply with request", status, stage, reqID)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(291)); err != nil || why == "" {
+		t.Fatalf("child #291 lost merge hold after held-retarget recovery: why=%q err=%v", why, err)
 	}
 }

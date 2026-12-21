@@ -489,6 +489,9 @@ func (s *Service) retryOverlapRetargetLocked(ctx context.Context, row *prOverlap
 	if err != nil {
 		return err
 	}
+	if row.Stage == proverlap.StageHeldRetarget {
+		return s.recoverHeldRetargetLocked(ctx, row, snap, prA, prB)
+	}
 	if !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
 		return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "one or both pull requests are no longer open/eligible")
 	}
@@ -546,6 +549,61 @@ func (s *Service) retryOverlapRetargetLocked(ctx context.Context, row *prOverlap
 	if s.finalizeReconciliationCAS(ctx, f, projectID, snap, 0, prA, prB, dec, proverlap.StatusReconciled, parentPR.ID, childPR.ID, 0, 0, 0, childPR.ID, "", outcomeNote, true) {
 		s.nudgeBabysit(prA.ID, false)
 		s.nudgeBabysit(prB.ID, false)
+	}
+	return nil
+}
+
+// recoverHeldRetargetLocked finishes escalating a StageHeldRetarget row that
+// remained in StatusApplying (for example if the process restarted between
+// parking and escalating). Held protected-file changes always require a person's
+// decision, so this never finalizes as StatusReconciled or drops the hold while
+// the child PR is still open/eligible.
+func (s *Service) recoverHeldRetargetLocked(ctx context.Context, row *prOverlapRow, snap overlapSnapshot, prA, prB *PullRequest) error {
+	parentPR, childPR := overlapStackPair(row, prA, prB)
+	if childPR == nil {
+		switch row.TargetPRID {
+		case prA.ID:
+			childPR, parentPR = prA, prB
+		case prB.ID:
+			childPR, parentPR = prB, prA
+		}
+	}
+	if childPR != nil && !prEligibleForOverlap(childPR) {
+		return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "held pull request is no longer open/eligible")
+	}
+	if childPR == nil && !prEligibleForOverlap(prA) && !prEligibleForOverlap(prB) {
+		return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "one or both pull requests are no longer open/eligible")
+	}
+	projectID, err := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
+	if err != nil {
+		s.log.WarnContext(ctx, "read project for PR overlap held-retarget recovery", "overlap", row.ID, "err", err)
+	}
+	if projectID != 0 {
+		if proj, perr := s.projectByID(ctx, s.db.R, projectID); perr == nil && proj.Settings.NoPROverlapReconcile {
+			return nil
+		}
+	}
+	f, err := s.forgeByID(ctx, prA.ForgeID)
+	if err != nil {
+		return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge: "+err.Error(), true)
+	}
+	var parentID, childID int64
+	if parentPR != nil {
+		parentID = parentPR.ID
+	}
+	if childPR != nil {
+		childID = childPR.ID
+	}
+	reason := cmp(row.OutcomeNote, fmt.Sprintf("stacked #%d and #%d with held protected-file changes; human review needed", prA.Number, prB.Number))
+	s.escalatePushedStack(ctx, f, projectID, snap, prA, prB, parentID, childID, row.Decision, reason)
+	if childPR != nil && (!prEligibleForOverlap(parentPR) || (parentPR != nil && childPR.BaseRef == parentPR.HeadRef)) {
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
+				proverlap.StageApply, s.nowMS(), row.ID, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget)
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "preserve held protected-file hold after recovery", "overlap", row.ID, "err", err)
+		}
 	}
 	return nil
 }

@@ -891,6 +891,7 @@ func (s *Service) resolveStaleOverlapsSweep(ctx context.Context) {
 			        AND (a.head_repo = '' OR a.head_repo = a.repo COLLATE NOCASE)
 			        AND (b.head_repo = '' OR b.head_repo = b.repo COLLATE NOCASE)
 			        AND a.base_ref = b.base_ref
+			        AND (pr_overlaps.base_ref = '' OR a.base_ref = pr_overlaps.base_ref)
 			        AND a.base_ref != b.head_ref AND b.base_ref != a.head_ref
 			  )
 			ORDER BY id
@@ -982,10 +983,12 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 	}
 
 	// StageHeldRetarget has BOTH unretargeted pushed commits AND held
-	// protected-file changes: if the child itself ends, resolve; if the child
-	// gets stacked or the parent ends, downgrade to StageApply needs_person so
+	// protected-file changes: if the child itself ends, resolve; while the child
+	// is eligible, never drop the row or mark it reconciled even if it is still
+	// in StatusApplying awaiting escalation. Once escalated (StatusNeedsPerson),
+	// if the child gets stacked or the parent ends, downgrade to StageApply so
 	// the held protected-file changes still wait for a person.
-	if fresh.Status == proverlap.StatusNeedsPerson && fresh.Stage == proverlap.StageHeldRetarget {
+	if fresh.Stage == proverlap.StageHeldRetarget && (fresh.Status == proverlap.StatusNeedsPerson || fresh.Status == proverlap.StatusApplying) {
 		childID := fresh.ChildPRID
 		if childID == 0 {
 			childID = fresh.TargetPRID
@@ -1001,7 +1004,7 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 			s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "held pull request is no longer open/eligible")
 			return
 		}
-		if !prEligibleForOverlap(parentPR) || (parentPR != nil && childPR.BaseRef == parentPR.HeadRef) {
+		if fresh.Status == proverlap.StatusNeedsPerson && (!prEligibleForOverlap(parentPR) || (parentPR != nil && childPR.BaseRef == parentPR.HeadRef)) {
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
 				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
 					proverlap.StageApply, s.nowMS(), fresh.ID, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget)
@@ -1290,7 +1293,7 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 			  AND (
 			      (status = ? AND stage = ? AND attempts < ?)
 			      OR (status = ? AND stage = ?)
-			      OR (status = ? AND stage = ?)
+			      OR (status = ? AND stage IN (?, ?))
 			  )
 			  AND (next_retry_at IS NULL OR next_retry_at <= ?)
 			ORDER BY id
@@ -1298,7 +1301,7 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 			afterID,
 			proverlap.StatusDetected, proverlap.StageAssess, prReconcileMaxAttempts,
 			proverlap.StatusApplying, proverlap.StageApply,
-			proverlap.StatusApplying, proverlap.StageRetarget,
+			proverlap.StatusApplying, proverlap.StageRetarget, proverlap.StageHeldRetarget,
 			now, prOverlapSweepBatch)
 		if err != nil {
 			return
