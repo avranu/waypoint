@@ -1532,6 +1532,13 @@ func TestVerifyingFollowUpAuditNotBlockedByPriorDoneAuditOnSameHead(t *testing.T
 	if b := be.babysit(); b.State == BabysitNeedsPerson {
 		t.Fatalf("babysit entered needs_person instead of waiting for verifying audit: %+v", b)
 	}
+
+	// The verifying audit fails: the hold still says when it is retried, though
+	// the older done audit of this head (now rotated aside) predates the mark.
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = 'failed', error = 'plan spent', finished_at = %d WHERE id = (SELECT max(id) FROM code_audits)`, be.s.nowMS()))
+	if r := be.reasons(7); !strings.Contains(r, "Waypoint retries it") {
+		t.Fatalf("hold dropped the scheduled retry: %q", r)
+	}
 }
 
 // TestBabysitRecoversAgentFixedFindingWithoutNewCommit proves that if an agent
