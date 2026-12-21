@@ -849,7 +849,8 @@ func (s *Service) applyRenumberCarryTx(ctx context.Context, t *tx, prev *PullReq
 // recordRenumber carried to sha after the push webhook beat it, so a later
 // clean base merge carries too, as it does after carryDecision's renumber
 // carry. The diff is read by pull request, so only while the forge has the
-// pull request at sha; otherwise the hash stays empty and that merge reviews.
+// pull request and its diff ref at sha; otherwise the hash stays empty and
+// that merge reviews.
 func (s *Service) renumberedHash(ctx context.Context, pr *PullRequest, sha string) {
 	cl, ok := s.Forges.(ForgePRs)
 	if !ok {
@@ -861,23 +862,15 @@ func (s *Service) renumberedHash(ctx context.Context, pr *PullRequest, sha strin
 	}
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	// The forge's head for the pull request, "" when it has none.
-	forgeHead := func() (string, error) {
-		cur, err := cl.GetPR(rctx, f, pr.Repo, pr.Number)
-		if err != nil || cur == nil {
-			return "", err
-		}
-		return cur.HeadSHA, nil
+	atSHA := func() bool {
+		return s.prDiffAtHead(rctx, cl, f, pr.Repo, pr.Number, pr.BaseRef, sha, true)
 	}
-	if h, err := forgeHead(); err != nil || !sameSHA(h, sha) {
+	if !atSHA() {
 		return
 	}
 	diff, err := cl.PRDiff(rctx, f, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: sha, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef})
-	if err == nil {
-		var h string
-		if h, err = forgeHead(); err == nil && !sameSHA(h, sha) {
-			err = fmt.Errorf("the pull request moved on to %s", short(h))
-		}
+	if err == nil && !atSHA() {
+		err = errors.New("the pull request's head or diff ref moved")
 	}
 	if err != nil {
 		s.log.InfoContext(ctx, "a renumbered head carries without its diff hash", "pr", pr.ID, "head", short(sha), "err", err)

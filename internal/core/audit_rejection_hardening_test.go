@@ -298,9 +298,17 @@ func TestOlderFollowUpAuditDoesNotVerifyLaterAgentFixedMark(t *testing.T) {
 	be.setClock(be.clockNow().Add(time.Minute))
 	be.markFinding(itoa64(carriedID)+".1", "fixed")
 
-	// Audit #2 predates decided_at, so it must NOT clear the merge hold on 1.1.
-	if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent") {
+	// Audit #2 predates decided_at, so it must NOT clear the merge hold on 1.1:
+	// a new verifying audit of the same head is queued and waited for (WP-2567).
+	if r := be.reasons(7); !strings.Contains(r, "waiting for audit #") {
 		t.Fatalf("older audit #2 verified a later agent fixed mark: reasons = %q", r)
+	}
+	var verifying int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT max(id) FROM code_audits WHERE pr_id = ?`, pr.ID).Scan(&verifying); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET status = 'cancelled' WHERE id = ?`, verifying); err != nil {
+		t.Fatal(err)
 	}
 
 	// A paired audit that only audited the same old head (7777777aaaa), even

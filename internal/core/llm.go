@@ -239,7 +239,7 @@ func retryAfter(h string, now time.Time) (time.Duration, bool) {
 
 // modelError is a failure the model (or its provider) reported in its own
 // words, safe to show: "APIError: rate limited", "free tier …".
-type modelError struct{ name, msg string }
+type modelError struct{ name, code, msg string }
 
 func (e *modelError) Error() string { return e.name + ": " + e.msg }
 
@@ -648,7 +648,11 @@ func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string
 			if name == "" {
 				name = "error"
 			}
-			return "", served, &modelError{name: name, msg: excerpt(chunk.Error.Message, 300)}
+			var code string
+			if chunk.Error.Code != nil {
+				code = strings.TrimSpace(fmt.Sprint(chunk.Error.Code))
+			}
+			return "", served, &modelError{name: name, code: code, msg: excerpt(chunk.Error.Message, 300)}
 		}
 		if served == "" {
 			served = chunk.Model

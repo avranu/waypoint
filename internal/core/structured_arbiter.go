@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -222,13 +223,17 @@ func arbiterWeakestModelName(reviewerModel string) string {
 	return s
 }
 
+// strongVerifierBar is the Tier-3 flagship gateway bar used when a reviewer is
+// at/above trustedAuditBar or when a weaker gateway model answered below bar.
+const strongVerifierBar = "gemini-4-neon"
+
 func stageArbiterBar(reviewerModel string) string {
 	trimmed := strings.TrimSpace(reviewerModel)
 	if strength.IsUnrecorded(trimmed) {
 		return trustedAuditBar
 	}
 	rev := currentVersion(strength.Parse(trimmed, ""))
-	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, "gemini-4-neon", arbiterWeakestModelName)
+	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
 }
 
 func stageArbiterRouting(stageID int64, reviewerModel string) *gatewayRouting {
@@ -275,12 +280,15 @@ func classifyTransientArbiterError(err error, attempts []ModelAttempt, now time.
 		var me *modelError
 		if errors.As(err, &me) {
 			m := strings.ToLower(me.Error())
-			if !strings.Contains(m, "not found") && !strings.Contains(m, "unknown model") && !strings.Contains(m, "no such model") &&
-				(strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") ||
-					strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded") ||
-					strings.Contains(m, "overloaded") || strings.Contains(m, "upstream request failed") ||
-					strings.Contains(m, "capacity") || strings.Contains(m, "bad gateway") ||
-					strings.Contains(m, "temporarily unavailable")) {
+			if strings.EqualFold(me.code, gatewayNoModelAtBar) ||
+				(!strings.Contains(m, "not found") && !strings.Contains(m, "unknown model") && !strings.Contains(m, "no such model") &&
+					(strings.Contains(m, gatewayNoModelAtBar) || strings.Contains(m, "nothing at the quality bar") ||
+						strings.Contains(m, "no model at the") || strings.Contains(m, "cooling down") ||
+						strings.Contains(m, "at a limit") || strings.Contains(m, "rate limit") ||
+						strings.Contains(m, "too many requests") || strings.Contains(m, "quota") ||
+						strings.Contains(m, "usage exceeded") || strings.Contains(m, "overloaded") ||
+						strings.Contains(m, "upstream request failed") || strings.Contains(m, "capacity") ||
+						strings.Contains(m, "bad gateway") || strings.Contains(m, "temporarily unavailable"))) {
 				return true, now.Add(defaultArbiterRetryBackoff)
 			}
 		} else {
@@ -324,17 +332,34 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
+	revStrength := currentVersion(strength.Parse(reviewerModel, ""))
+	gwID := s.gatewayID(ctx)
 	chain := make([]ChainModel, 0, len(rawChain))
+	var skippedWeakWhy string
 	for _, m := range rawChain {
 		if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, authorModel) {
 			continue
 		}
+		// Skip concrete models (static or gateway) already known to be weaker
+		// than the reviewer so a stronger fallback later in the chain gets a
+		// turn. Virtual gateway routes ("review", "free") have Known() == false
+		// and stay in the chain.
+		if parsed := currentVersion(strength.Parse(m.Model, "")); parsed.Known() {
+			if v, reason := strength.Compare(parsed, revStrength); v == strength.Weaker {
+				skippedWeakWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", m.Model, reviewerModel, reason)
+				continue
+			}
+		}
 		chain = append(chain, m)
 	}
 	if len(chain) == 0 {
+		why := "no cross-family arbiter model available in review chain"
+		if skippedWeakWhy != "" {
+			why = skippedWeakWhy
+		}
 		return stageArbiterVerdict{
 			decision:  arbiterDecisionFail,
-			why:       "no cross-family arbiter model available in review chain",
+			why:       why,
 			unchecked: true,
 		}
 	}
@@ -352,60 +377,137 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 	}
 
 	canRetry := !hasArbiterRetry(cur.Reflexion)
-	canFallback := cur.StageID != "ship" && idx != len(runs)-1
+	canFallback := !stages.IsFinalStage(runs, idx)
 
 	prompt, diff := s.buildStageArbiterPrompt(ctx, p, iss, runs, idx, cur, reviewerModel, auditID, findings, canRetry, canFallback)
 
 	// Explicitly exclude the author's family at the gateway and set a strength
 	// floor so the gateway never serves an unranked free model (WP-2353, WP-2521).
-	callCtx := withGatewayExclude(
-		withGatewayRouting(aiContext(ctx, "stage_arbiter"), stageArbiterRouting(cur.ID, reviewerModel)),
-		gatewayExcludeFor(authorModel),
-	)
+	routing := stageArbiterRouting(cur.ID, reviewerModel)
+	baseCtx := withGatewayExclude(aiContext(ctx, "stage_arbiter"), gatewayExcludeFor(authorModel))
 	if tc := s.stageArbiterTools(ctx, p, cur, diff); tc != nil {
-		callCtx = withNoToolSystem(withLLMTools(callCtx, tc), stageArbiterSystem)
+		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), stageArbiterSystem)
 	}
 
-	var ans stageArbiterAnswer
-	used, attempts, err := s.runChain(callCtx, chain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
-	if err != nil {
-		transient, retryAfter := classifyTransientArbiterError(err, attempts, s.now().UTC())
-		return stageArbiterVerdict{
-			decision:   arbiterDecisionFail,
-			why:        "stage arbiter call failed: " + kernel.Excerpt(err.Error(), 200),
-			unchecked:  true,
-			transient:  transient,
-			retryAfter: retryAfter,
+	const maxArbiterQualifyAttempts = 4
+	activeChain := slices.Clone(chain)
+	var excludedExact []string
+	var lastRejectedModel, lastRejectedWhy string
+	retriedWeakGateway := false
+
+	for attempt := 0; attempt < maxArbiterQualifyAttempts && len(activeChain) > 0; attempt++ {
+		iterRouting := *routing
+		callCtx := withGatewayRouting(baseCtx, &iterRouting)
+		if len(excludedExact) > 0 {
+			callCtx = withGatewayExcludeExact(callCtx, excludedExact)
 		}
-	}
-	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, authorModel) {
-		return stageArbiterVerdict{
-			decision:  arbiterDecisionFail,
-			model:     used.Model,
-			why:       fmt.Sprintf("arbiter answered from author's model family (%s)", used.Model),
-			unchecked: true,
+
+		var ans stageArbiterAnswer
+		used, end, attempts, err := s.runChainAt(callCtx, activeChain, stageArbiterSystem, prompt, stageArbiterSchema, &ans, 2*time.Minute)
+		if err != nil {
+			transient, retryAfter := classifyTransientArbiterError(err, attempts, s.now().UTC())
+			if !transient && retriedWeakGateway {
+				transient = true
+				retryAfter = s.now().UTC().Add(defaultArbiterRetryBackoff)
+			}
+			return stageArbiterVerdict{
+				decision:   arbiterDecisionFail,
+				why:        "stage arbiter call failed: " + kernel.Excerpt(err.Error(), 200),
+				unchecked:  true,
+				transient:  transient,
+				retryAfter: retryAfter,
+			}
 		}
-	}
-	arbStrength := currentVersion(strength.Parse(used.Model, ""))
-	revStrength := currentVersion(strength.Parse(reviewerModel, ""))
-	if !arbStrength.Known() {
-		_, reason := strength.Compare(arbStrength, revStrength)
-		return stageArbiterVerdict{
-			decision:  arbiterDecisionFail,
-			model:     used.Model,
-			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
-			unchecked: true,
+
+		rejectWhy := ""
+		if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, authorModel) {
+			rejectWhy = fmt.Sprintf("arbiter answered from author's model family (%s)", used.Model)
+		} else {
+			arbStrength := currentVersion(strength.Parse(used.Model, ""))
+			if !arbStrength.Known() {
+				_, reason := strength.Compare(arbStrength, revStrength)
+				rejectWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason)
+			} else if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
+				rejectWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason)
+			}
 		}
-	}
-	if v, reason := strength.Compare(arbStrength, revStrength); v == strength.Weaker {
-		return stageArbiterVerdict{
-			decision:  arbiterDecisionFail,
-			model:     used.Model,
-			why:       fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason),
-			unchecked: true,
+		if rejectWhy == "" {
+			return ans.settle(used.Model, canRetry, canFallback)
 		}
+
+		lastRejectedModel, lastRejectedWhy = used.Model, rejectWhy
+		if used.Model != "" && !slices.Contains(excludedExact, used.Model) {
+			excludedExact = append(excludedExact, used.Model)
+		}
+		// The gateway picks behind one entry, so ask it once more with a higher
+		// bar and the weak model excluded.
+		if gwID != 0 && used.ProviderID == gwID && !retriedWeakGateway {
+			retriedWeakGateway = true
+			// If the gateway served a model that Waypoint ranks below the bar
+			// (e.g. Tier-1 deepseek-flash against trustedAuditBar), raise the
+			// gateway bar to Tier-3 flagship on retry so it selects a stronger model.
+			if routing.weakest == trustedAuditBar || routing.weakest == reviewFloorBar {
+				routing.weakest = strongVerifierBar
+			}
+			continue
+		}
+		// Drop the entry (or batched virtual gateway routes) that answered, by
+		// their span in activeChain, so a later entry or concrete fallback gets
+		// a turn. Earlier entries stay: they may only have failed for now.
+		from := end - 1
+		if len(attempts) > 0 {
+			from = attempts[len(attempts)-1].chainFrom
+		}
+		activeChain = pruneWeakArbiterSpan(activeChain, from, end, used)
 	}
-	return ans.settle(used.Model, canRetry, canFallback)
+
+	verdict := stageArbiterVerdict{
+		decision:  arbiterDecisionFail,
+		model:     lastRejectedModel,
+		why:       kernel.FirstNonEmpty(lastRejectedWhy, "no qualifying cross-family arbiter model answered"),
+		unchecked: true,
+	}
+	if retriedWeakGateway {
+		verdict.transient = true
+		verdict.retryAfter = s.now().UTC().Add(defaultArbiterRetryBackoff)
+	}
+	return verdict
+}
+
+// pruneWeakArbiterSpan removes the entries in chain[from:end] responsible for
+// a rejected (weak or same-family) arbiter answer. When runChainAt batched
+// consecutive unpaid gateway entries and a virtual route answered with an
+// unlisted model name, all virtual-route entries in the batch are dropped in
+// one step while untouched concrete models stay in the chain to run standalone.
+func pruneWeakArbiterSpan(chain []ChainModel, from, end int, used ChainModel) []ChainModel {
+	if from < 0 {
+		from = 0
+	}
+	if end > len(chain) {
+		end = len(chain)
+	}
+	if from >= end {
+		return chain
+	}
+	if end-from == 1 {
+		return slices.Delete(chain, from, end)
+	}
+	out := make([]ChainModel, 0, len(chain))
+	out = append(out, chain[:from]...)
+	dropped := 0
+	for _, m := range chain[from:end] {
+		parsed := currentVersion(strength.Parse(m.Model, ""))
+		if !parsed.Known() || sameModel(m.Model, used.Model) {
+			dropped++
+			continue
+		}
+		out = append(out, m)
+	}
+	if dropped == 0 {
+		return slices.Delete(chain, from, end)
+	}
+	out = append(out, chain[end:]...)
+	return out
 }
 
 func (s *Service) buildStageArbiterPrompt(ctx context.Context, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, reviewerModel string, auditID int64, findings []string, canRetry, canFallback bool) (string, string) {
