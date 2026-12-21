@@ -2977,7 +2977,7 @@ func (s *Service) auditFixTask(ctx context.Context, id int64) {
 	writer := Actor{User: owner}
 	writer.TextAgent = cmp(a.Model, "audit")
 	in := IssueInput{Project: itoa64(a.projectID), Type: "task", Agent: "claude", Labels: []string{"audit"},
-		Title:       fmt.Sprintf("Check audit #%d: %d finding%s in %s", a.ID, a.Counts.Open, plural(a.Counts.Open), excerpt(a.Title, 120)),
+		Title:       auditTaskTitle(a.ID, a.Counts.Open, a.Title),
 		Description: auditTaskText(a, s.BaseURL())}
 	if a.automationID != 0 || a.Via == "automation" {
 		in.Priority = "low"
@@ -3073,7 +3073,48 @@ func noteSuffix(n string) string {
 	return " (" + untrusted(n) + ")"
 }
 
-const auditPrototypeNote = "Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n"
+const (
+	auditPrototypeNote  = "Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n"
+	auditTaskMarkPrefix = "Record each verdict on the audit as you go: wp audit mark "
+)
+
+// auditTaskTitle is the issue title auditFixTask creates and splitAuditTaskDesc
+// recognizes if auto-retitling prepends it to the description.
+func auditTaskTitle(id int64, count int, title string) string {
+	return fmt.Sprintf("Check audit #%d: %d finding%s in %s", id, count, plural(count), excerpt(title, 120))
+}
+
+// auditTaskMoreFooter is the footer line auditTaskText appends when more
+// findings remain beyond AuditShown.
+func auditTaskMoreFooter(id int64, more int) string {
+	return fmt.Sprintf("%d more finding%s: `wp audit show %d --all` lists them; mark them too.", more, plural(more), id)
+}
+
+// extractAuditTaskID reads the audit ID embedded in Waypoint's auditTaskHeader
+// boilerplate so screenText can do a primary-key lookup on code_audits without
+// scanning the table on non-audit issues (WP-2641).
+func extractAuditTaskID(desc string) (int64, bool) {
+	if !strings.Contains(desc, "<untrusted>\n") {
+		return 0, false
+	}
+	idx := strings.Index(desc, auditTaskMarkPrefix)
+	if idx < 0 {
+		return 0, false
+	}
+	rem := desc[idx+len(auditTaskMarkPrefix):]
+	digits := 0
+	for digits < len(rem) && rem[digits] >= '0' && rem[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 || !strings.HasPrefix(rem[digits:], ".1 fixed ") {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rem[:digits], 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
 
 // auditTaskHeader is Waypoint's trusted boilerplate header placed before the
 // untrusted findings block in an audit fix task (WP-2641).
@@ -3097,9 +3138,9 @@ For each finding:
 3. Real but bigger than this task: file an issue (wp new) that names the file and line.
 4. Wrong, already fixed or not worth changing: say why in one line.
 
-Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what you did" (or confirmed, rejected; add --issue KEY for one you filed). Finish with wp ship -m "summary" (it ships any fixes); the summary says how many were confirmed, fixed, filed (with keys) and rejected.
+%s%d.1 fixed -m "what you did" (or confirmed, rejected; add --issue KEY for one you filed). Finish with wp ship -m "summary" (it ships any fixes); the summary says how many were confirmed, fixed, filed (with keys) and rejected.
 
-`, a.ID)
+`, auditTaskMarkPrefix, a.ID)
 	return b.String()
 }
 
@@ -3119,7 +3160,7 @@ func auditTaskText(a *CodeAudit, base string) string {
 	}
 	writeAuditFindings(&b, shown)
 	if more := len(todo) - len(shown); more > 0 {
-		fmt.Fprintf(&b, "\n%d more finding%s: `wp audit show %d --all` lists them; mark them too.\n", more, plural(more), a.ID)
+		fmt.Fprintf(&b, "\n%s\n", auditTaskMoreFooter(a.ID, more))
 	}
 	return b.String()
 }
@@ -3149,8 +3190,7 @@ func splitAuditTaskDesc(a *CodeAudit, base, desc string) (findings string, ok bo
 		if err != nil || n <= 0 {
 			return "", false
 		}
-		wantMid := strings.TrimRight(fmt.Sprintf(" finding%s in %s", plural(n), excerpt(a.Title, 120)), " ")
-		if rem[digits:] != wantMid {
+		if line != strings.TrimRight(auditTaskTitle(a.ID, n, a.Title), " ") {
 			return "", false
 		}
 		rest = after
@@ -3160,6 +3200,8 @@ func splitAuditTaskDesc(a *CodeAudit, base, desc string) (findings string, ok bo
 		return "", false
 	}
 	rest = strings.TrimPrefix(rest, header)
+	// Optional static Waypoint guidance line emitted when any finding is an
+	// improvement prototype (carries no untrusted text).
 	rest = strings.TrimPrefix(rest, auditPrototypeNote)
 	if !strings.HasPrefix(rest, "<untrusted>\n") {
 		return "", false
@@ -3172,17 +3214,13 @@ func splitAuditTaskDesc(a *CodeAudit, base, desc string) (findings string, ok bo
 	if findings != "" && !strings.HasSuffix(findings, "\n") {
 		return "", false
 	}
-	if tail != "" {
-		if !strings.HasPrefix(tail, "\n") {
-			return "", false
-		}
-		tail = strings.TrimPrefix(tail, "\n")
-	}
-	if tail != "" {
-		if !strings.HasPrefix(tail, "\n") {
-			return "", false
-		}
-		tailBody := strings.TrimPrefix(tail, "\n")
+	// writeAuditFindings closes with "</untrusted>\n", and auditTaskText
+	// optionally appends "\n<N> more finding(s): ...\n", so tail is "", "\n",
+	// or "\n\n<footer>" (with optional trailing "\n").
+	switch {
+	case tail == "" || tail == "\n":
+	case strings.HasPrefix(tail, "\n\n"):
+		tailBody := strings.TrimPrefix(tail, "\n\n")
 		digits := 0
 		for digits < len(tailBody) && tailBody[digits] >= '0' && tailBody[digits] <= '9' {
 			digits++
@@ -3194,10 +3232,12 @@ func splitAuditTaskDesc(a *CodeAudit, base, desc string) (findings string, ok bo
 		if err != nil || more <= 0 {
 			return "", false
 		}
-		wantTail := fmt.Sprintf(" more finding%s: `wp audit show %d --all` lists them; mark them too.", plural(more), a.ID)
-		if tailBody[digits:] != wantTail && tailBody[digits:] != wantTail+"\n" {
+		want := auditTaskMoreFooter(a.ID, more)
+		if tailBody != want && tailBody != want+"\n" {
 			return "", false
 		}
+	default:
+		return "", false
 	}
 	return findings, true
 }
