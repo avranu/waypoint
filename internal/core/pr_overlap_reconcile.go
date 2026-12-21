@@ -328,7 +328,11 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 				}
 			}
 		}
-		if s.hasActiveBabysitHeldJob(ctx, targetPR.ID) {
+		held, herr := s.hasActiveBabysitHeldJob(ctx, targetPR.ID)
+		if herr != nil {
+			return herr
+		}
+		if held {
 			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for protected-file push on #%d", targetPR.Number), false)
 		}
 	} else {
@@ -744,13 +748,19 @@ func (s *Service) markOverlapResolvedForJob(ctx context.Context, overlapID, jobI
 
 // hasActiveBabysitHeldJob reports whether prID currently has a queued or
 // running babysit_held protected-file push job.
-func (s *Service) hasActiveBabysitHeldJob(ctx context.Context, prID int64) bool {
+func (s *Service) hasActiveBabysitHeldJob(ctx context.Context, prID int64) (bool, error) {
 	var id int64
 	err := s.db.R.QueryRowContext(ctx, `SELECT j.id FROM runner_jobs j
 		JOIN babysits b ON b.id = j.source_id
 		WHERE j.source = ? AND b.pr_id = ? AND j.state IN ('queued', 'running')
 		LIMIT 1`, babysitHeldSource, prID).Scan(&id)
-	return err == nil && id != 0
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return id != 0, nil
 }
 
 // reconcileAgentActor returns an admin-scoped actor marked as an automated
