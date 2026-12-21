@@ -179,7 +179,7 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		if h.State != heldVerified {
 			return s.heldWait(ctx, b, pr, r)
 		}
-		if isLiveSessionWait(b.Wait) {
+		if isLiveSessionWait(b.Wait) || isPROverlapWait(b.Wait) {
 			return true
 		}
 		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was checked, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
@@ -207,7 +207,7 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			if h.State != heldAsked {
 				return s.heldWait(ctx, b, pr, r)
 			}
-			if isLiveSessionWait(b.Wait) {
+			if isLiveSessionWait(b.Wait) || isPROverlapWait(b.Wait) {
 				return true
 			}
 			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))

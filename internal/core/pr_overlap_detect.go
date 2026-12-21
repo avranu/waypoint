@@ -430,12 +430,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		newRels := hasNewOverlapRelation(sig.Relations, cur.Relations)
 		relsChanged := newRels || hasNewOverlapRelation(cur.Relations, sig.Relations)
 
-		// A pushed stack never resets: Stage 2 already merged the parent into the
-		// child, so new commits on either pull request, a changed relation, or a
-		// new shared base leave it just as unsafe to merge unstacked. Record what
-		// changed and keep the status, stage, and attempts, so the merge hold stays
-		// and the retarget retry (or the person it was handed to) finishes the job.
-		if overlapHoldsPushedStack(cur) {
+		// A human-held row (StatusNeedsPerson at any stage) or a pushed stack
+		// awaiting its forge retarget never resets automatically: new commits on
+		// either PR, a changed relation, a new shared base, or forceRecheck must
+		// keep status, stage, request_id, roles, and attempts intact so the merge
+		// hold cannot be dropped without a person deciding (c11093, 5525.1).
+		if overlapProtectedFromAutoReset(cur) {
 			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 				SET base_ref = ?, low_head_sha = ?, high_head_sha = ?, severity = ?, reasons_json = ?,
 				    shared_files_json = ?, conflict_files_json = ?, relations_json = ?,
@@ -446,9 +446,10 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			if err != nil {
 				return err
 			}
-			// The retry handles its own exhaustion (it escalates), so attempts
-			// do not gate it here.
-			if cur.Status == proverlap.StatusApplying && cur.RunnerJobID == 0 &&
+			// Pushed-stack retarget retries handle their own exhaustion (they
+			// escalate), so attempts do not gate them here; needs_person rows
+			// never auto-dispatch.
+			if overlapHoldsPushedStack(cur) && cur.Status == proverlap.StatusApplying && cur.RunnerJobID == 0 &&
 				(cur.NextRetryAt == nil || !cur.NextRetryAt.After(s.now())) {
 				shouldDispatch = true
 			}

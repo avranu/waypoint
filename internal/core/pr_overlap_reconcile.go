@@ -363,18 +363,59 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 	var diffA, diffB string
 	// Stage-1 read-only jobs run in AgentRead without shell/git access on 4/5 CLIs,
 	// so always fetch both PR diffs (even for relation-only overlaps with 0 shared
-	// files) and inject them directly into the Stage-1 prompt.
+	// files) and inject them directly into the Stage-1 prompt. Never dispatch a
+	// Stage-1 assessment blind when a transient forge diff error occurs (c11096, 5525.5).
 	if !isApply || len(row.SharedFiles) > 0 {
-		diffA, _ = s.readPRDiffForOverlap(ctx, prA)
-		diffB, _ = s.readPRDiffForOverlap(ctx, prB)
+		var okA, okB bool
+		diffA, okA = s.readPRDiffForOverlap(ctx, prA)
+		diffB, okB = s.readPRDiffForOverlap(ctx, prB)
+		if !isApply && (!okA || !okB) {
+			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
+				"failed to fetch PR diff from forge for assessment; will retry", false)
+		}
 	}
 	rctx, ctxSummary := s.buildPROverlapContext(ctx, row, prA, prB, projectID, pick.ownerID, targetPR, otherPR, diffA, diffB)
 	prompt := proverlap.RenderReconcilePrompt(rctx, mode, untrusted)
 
-	// Re-check before enqueuing a runner job if the row already changed during
-	// slow forge diff I/O (avoids creating an unnecessary job in the common race).
+	// Serialize the enqueue+commit section across overlapping pairs that share
+	// either PR in canonical ascending PR-ID order (prA.ID < prB.ID because
+	// low_pr_id < high_pr_id), eliminating the check-then-act race where two
+	// pairs sharing a PR both enqueue jobs concurrently (c11095).
+	unlockLowPR := s.overlapPRDispatchLocks.lock(prA.ID)
+	unlockHighPR := s.overlapPRDispatchLocks.lock(prB.ID)
+	prLocksHeld := true
+	releasePRLocks := func() {
+		if prLocksHeld {
+			prLocksHeld = false
+			unlockHighPR()
+			unlockLowPR()
+		}
+	}
+	defer releasePRLocks()
+
+	// Re-check under PR dispatch locks before enqueuing a runner job if the row
+	// changed or another pair sharing prA/prB acquired an active job during slow
+	// forge diff I/O.
 	if cur, cerr := s.prOverlapByID(ctx, s.db.R, row.ID); cerr != nil || !snap.matches(cur) {
 		return nil
+	}
+	if active, _ := s.activePROverlapFor(ctx, prA.ID); active != nil && active.ID != row.ID {
+		releasePRLocks()
+		return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prA.Number), false)
+	}
+	if active, _ := s.activePROverlapFor(ctx, prB.ID); active != nil && active.ID != row.ID {
+		releasePRLocks()
+		return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prB.Number), false)
+	}
+	if isApply {
+		held, herr := s.hasActiveBabysitHeldJob(ctx, targetPR.ID)
+		if herr != nil {
+			return herr
+		}
+		if held {
+			releasePRLocks()
+			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for protected-file push on #%d", targetPR.Number), false)
+		}
 	}
 
 	var aj AgentJob
@@ -426,7 +467,12 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		Timeout:   prReconcileTimeout,
 	})
 	if err != nil {
+		releasePRLocks()
 		return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "enqueue reconciliation job failed: "+err.Error(), false)
+	}
+
+	if hook := s.overlapBeforeDispatchCommitHook; hook != nil {
+		hook(row.ID, job.ID)
 	}
 
 	nextStatus := proverlap.StatusQueued
@@ -436,28 +482,54 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 	now := s.nowMS()
 	where, whereArgs := snap.guard()
 	var committed bool
+	var lostPRRace bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		args := append([]any{nextStatus, targetPR.ID, job.ID, ctxSummary, now}, whereArgs...)
+		args = append(args,
+			row.ID,
+			prA.ID, prB.ID, prA.ID, prB.ID,
+			proverlap.StatusQueued, proverlap.StatusRunning, proverlap.StatusApplying,
+		)
 		// #nosec G202 -- guard is a fixed SQL fragment; values are bound
 		res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 			SET status = ?, target_pr_id = ?, runner_job_id = ?, context_summary = ?,
 			    attempts = attempts + 1, next_retry_at = NULL, outcome_note = '', updated_at = ?
-			WHERE `+where,
-			append([]any{nextStatus, targetPR.ID, job.ID, ctxSummary, now}, whereArgs...)...)
+			WHERE `+where+`
+			  AND NOT EXISTS (
+			      SELECT 1 FROM pr_overlaps o2
+			      JOIN pull_requests l2 ON l2.id = o2.low_pr_id
+			      JOIN pull_requests h2 ON h2.id = o2.high_pr_id
+			      WHERE o2.id != ?
+			        AND (o2.low_pr_id IN (?, ?) OR o2.high_pr_id IN (?, ?))
+			        AND o2.runner_job_id IS NOT NULL
+			        AND o2.status IN (?, ?, ?)
+			        AND l2.state IN ('open', 'draft') AND l2.outside = 0 AND l2.superseded_at IS NULL
+			        AND h2.state IN ('open', 'draft') AND h2.outside = 0 AND h2.superseded_at IS NULL
+			  )`, args...)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			committed = true
+		} else if cur, cerr := s.prOverlapByID(ctx, t, row.ID); cerr == nil && snap.matches(cur) {
+			lostPRRace = true
 		}
 		return nil
 	}); err != nil {
+		releasePRLocks()
 		s.cancelStepJob(context.WithoutCancel(ctx), job.ID, "PR overlap dispatch DB update failed")
 		return err
 	}
+	releasePRLocks()
 	if !committed {
-		// Row was dismissed, resolved, or reset for fresh heads while we were
-		// performing forge I/O or enqueuing: abort the orphaned job immediately.
+		// Row was dismissed, resolved, reset for fresh heads, or another pair
+		// sharing one of these PRs claimed an active job first: abort the
+		// orphaned job immediately.
 		s.cancelStepJob(context.WithoutCancel(ctx), job.ID, "PR overlap state changed during dispatch")
+		if lostPRRace {
+			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
+				fmt.Sprintf("another reconciliation became active on #%d or #%d", prA.Number, prB.Number), false)
+		}
 		return nil
 	}
 
@@ -631,7 +703,7 @@ func (s *Service) escalatePushedStack(ctx context.Context, f *Forge, projectID i
 		d = proverlap.ReconcileDecision{Action: proverlap.ActionStack, Summary: fmt.Sprintf("Stack #%d and #%d", prA.Number, prB.Number)}
 	}
 	d.NeedsHumanReason = cmp(d.NeedsHumanReason, reason)
-	reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d)
+	reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d, true)
 	if s.finalizeReconciliationCAS(ctx, f, projectID, snap, 0, prA, prB, &d, proverlap.StatusNeedsPerson,
 		parentID, childID, 0, 0, reqID, 0, "", reason, true) {
 		s.nudgeBabysit(prA.ID, false)
@@ -1313,7 +1385,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			reason := fmt.Sprintf("stacked #%d onto #%d, but protected-file changes were held and not pushed; human review needed", childPR.Number, parentPR.Number)
 			dec.NeedsHumanReason = cmp(dec.NeedsHumanReason, reason)
-			reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec)
+			reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec, false)
 			if s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, dec, proverlap.StatusNeedsPerson, parentPR.ID, childPR.ID, 0, 0, reqID, childPR.ID, pushedSHA, reason, true) && pushed {
 				s.refreshFromForge(ctx, childPR.ID)
 				if pushedSHA == "" {
@@ -1385,7 +1457,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			reason := fmt.Sprintf("consolidation recommended keeping #%d and closing #%d, but #%d requires a person's approval to supersede", keepPR.Number, closePR.Number, closePR.Number)
 			dec.NeedsHumanReason = cmp(dec.NeedsHumanReason, reason)
-			reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec)
+			reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec, false)
 			s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, dec, proverlap.StatusNeedsPerson, 0, 0, keepPR.ID, closePR.ID, reqID, 0, "", reason, true)
 			return
 		}
@@ -1415,7 +1487,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			reason := fmt.Sprintf("consolidation onto #%d held protected-file changes back; #%d was left open for human review", keepPR.Number, closePR.Number)
 			dec.NeedsHumanReason = cmp(dec.NeedsHumanReason, reason)
-			reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec)
+			reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec, false)
 			s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, dec, proverlap.StatusNeedsPerson, 0, 0, keepPR.ID, closePR.ID, reqID, keepPR.ID, pushedSHA, reason, true)
 			return
 		}
@@ -1496,7 +1568,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			return
 		}
-		reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec)
+		reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec, false)
 		outcomeNote := cmp(dec.NeedsHumanReason, dec.Summary)
 		var parentID, childID, keepID, closeID int64
 		if row.Stage == proverlap.StageApply {
@@ -1890,7 +1962,7 @@ func (s *Service) copyPRIssueLinks(ctx context.Context, fromPR, toPR *PullReques
 	}
 }
 
-func (s *Service) askAboutPROverlap(ctx context.Context, projectID int64, prA, prB *PullRequest, dec *proverlap.ReconcileDecision) int64 {
+func (s *Service) askAboutPROverlap(ctx context.Context, projectID int64, prA, prB *PullRequest, dec *proverlap.ReconcileDecision, pushedStack bool) int64 {
 	ownerID, err := s.projectFallbackRunnerOwner(ctx, projectID, "")
 	if err != nil || ownerID == 0 {
 		owners := s.userIDsWhere(ctx, `SELECT m.user_id FROM project_members m JOIN users u ON u.id = m.user_id
@@ -1909,13 +1981,24 @@ func (s *Service) askAboutPROverlap(ctx context.Context, projectID int64, prA, p
 		projectKey = p.Key
 	}
 	question := fmt.Sprintf("How should overlapping PRs #%d and #%d in %s be reconciled?", prA.Number, prB.Number, prA.Repo)
+	choices := []Choice{
+		{Label: overlapChoiceClearHold},
+		{Label: overlapChoiceKeepHeld},
+	}
+	if pushedStack {
+		question = fmt.Sprintf("Child PR carries merged commits on shared base for #%d & #%d in %s; retry retargeting or keep held?", prA.Number, prB.Number, prA.Repo)
+		choices = []Choice{
+			{Label: overlapChoiceRetryRetarget},
+			{Label: overlapChoiceKeepHeld},
+		}
+	}
 	body := excerpt(proverlap.FormatEscalationBody(dec, prToSummary(prA), prToSummary(prB), "awaiting human architectural decision"), prOverlapMaxRequestBody)
 	in := RequestInput{
 		Project:   projectKey,
 		Kind:      RequestQuestion,
 		Title:     fmt.Sprintf("%s#%d & #%d: overlapping PRs need architectural decision", prA.Repo, prA.Number, prB.Number),
 		Body:      body,
-		Questions: []Question{{Question: question}},
+		Questions: []Question{{Question: question, Choices: choices}},
 		Followup:  "never",
 	}
 	req, _, err := s.CreateRequest(ctx, &Actor{User: u, Agent: "waypoint/pr-reconcile"}, in)

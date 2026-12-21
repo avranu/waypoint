@@ -99,13 +99,13 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	if len(conflictFiles) > 0 {
 		reasons = append(reasons, ReasonHunkConflict)
 	}
-	if nonLockShared > 0 || len(shared) >= 2 {
+	if nonLockShared > 0 {
 		reasons = append(reasons, ReasonFileOverlap)
 	} else if len(shared) > 0 && hasRelates {
 		reasons = append(reasons, ReasonRelatesOverlap)
 	}
 	forgeConflict := (a.Mergeable != nil && !*a.Mergeable) || (b.Mergeable != nil && !*b.Mergeable)
-	if forgeConflict && (len(shared) > 0 || len(explicitRels) > 0) {
+	if forgeConflict && (nonLockShared > 0 || len(explicitRels) > 0) {
 		reasons = append(reasons, ReasonForgeConflict)
 	}
 
@@ -115,7 +115,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 
 	sev := SeverityLow
 	switch {
-	case len(conflictFiles) > 0 || (len(explicitRels) > 0 && len(shared) > 0) || nonLockShared >= 3:
+	case len(conflictFiles) > 0 || (len(explicitRels) > 0 && nonLockShared > 0) || nonLockShared >= 3:
 		sev = SeverityHigh
 	case len(explicitRels) > 0 || nonLockShared >= 1 || forgeConflict:
 		sev = SeverityMedium
@@ -564,6 +564,53 @@ func (h *hunkScan) spans() []lineSpan {
 		return []lineSpan{h.header}
 	}
 	return h.found
+}
+
+// scanHunkText parses a single unified-diff hunk (starting with "@@ ...") using
+// the exact same hunkScan rules as parseDiffFiles, so diff trimming and conflict
+// detection agree on both line spans and cross-base anchors (c11098).
+func scanHunkText(text string) parsedHunk {
+	head, body, hasBody := strings.Cut(text, "\n")
+	sp, ok := parseHunkOldSpan(head)
+	if !ok {
+		return parsedHunk{}
+	}
+	oldLeft, newLeft := hunkBodyCounts(head)
+	first := sp.start
+	if oldLeft == 0 {
+		first++
+	}
+	hs := hunkScan{open: true, header: sp, next: first}
+	if hasBody {
+		for line := range strings.SplitSeq(body, "\n") {
+			if oldLeft <= 0 && newLeft <= 0 {
+				break
+			}
+			switch {
+			case line == "" || line[0] == ' ':
+				oldLeft--
+				newLeft--
+				bodyText := ""
+				if len(line) > 1 {
+					bodyText = line[1:]
+				}
+				hs.context(bodyText)
+			case line[0] == '-':
+				oldLeft--
+				hs.removed(line[1:])
+			case line[0] == '+':
+				newLeft--
+				hs.added()
+			case line[0] == '\\':
+			default:
+				oldLeft, newLeft = 0, 0
+			}
+		}
+	}
+	return parsedHunk{
+		spans:   hs.spans(),
+		anchors: hs.anchors,
+	}
 }
 
 // parseDiffHunks maps each file of a unified diff to the base-file line spans

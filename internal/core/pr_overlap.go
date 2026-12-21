@@ -34,6 +34,14 @@ const (
 	prOverlapMaxGoals           = 8
 	prOverlapMaxDecisions       = 6
 	prOverlapMaxRequestBody     = 32000
+
+	// Explicit choice labels for PR overlap escalation requests. Only choosing
+	// overlapChoiceClearHold clears a non-pushed-stack merge hold; free-form
+	// answers, "Keep held", or request dismissals leave the hold in place
+	// (matching babysit_held's explicit Choice pattern; 5525.2).
+	overlapChoiceClearHold     = "Clear hold (allow merge)"
+	overlapChoiceKeepHeld      = "Keep held (I'll handle manually)"
+	overlapChoiceRetryRetarget = "Retry base retarget"
 )
 
 // prOverlapDecisionSchema is registered in llmSchemas (schema_strict_test.go)
@@ -117,6 +125,12 @@ func runnerJobTerminal(state string) bool {
 	return state != "" && state != "queued" && state != "running"
 }
 
+// isPROverlapWait reports whether a babysit wait string was set because an
+// active PR overlap reconciliation is running on the PR (5525.7).
+func isPROverlapWait(wait string) bool {
+	return strings.HasPrefix(wait, "waiting for PR overlap reconciliation")
+}
+
 // overlapHoldsPushedStack reports whether r records a Stage-2 stack push whose
 // forge retarget has not landed: the child already carries the parent's merged
 // commits while it still targets the shared base. Such a row is always in
@@ -129,6 +143,15 @@ func runnerJobTerminal(state string) bool {
 func overlapHoldsPushedStack(r *prOverlapRow) bool {
 	return r != nil && overlapIsRetargetStage(r.Stage) &&
 		(r.Status == proverlap.StatusApplying || r.Status == proverlap.StatusNeedsPerson)
+}
+
+// overlapProtectedFromAutoReset reports whether r must never be reset,
+// auto-resolved, or overwritten by automatic detection, new pushes, shared-base
+// moves, or disappearing file/relation signals. This covers EVERY row awaiting
+// a person's decision (StatusNeedsPerson at any stage) as well as any pushed
+// stack awaiting its forge retarget (overlapHoldsPushedStack).
+func overlapProtectedFromAutoReset(r *prOverlapRow) bool {
+	return r != nil && (r.Status == proverlap.StatusNeedsPerson || overlapHoldsPushedStack(r))
 }
 
 // overlapStackPair returns the parent and child pull requests an overlap row
@@ -261,8 +284,9 @@ func (s *Service) filterOverlapRelationsForActor(ctx context.Context, actor *Act
 }
 
 // sanitizeOverlapForViewer strips cross-project issue relations actor cannot
-// view and redacts LLM-derived summary/decision prose when actor lacks viewer
-// access to the primary project that owns the repo's overlap context.
+// view and redacts LLM-derived summary/decision/outcome prose and primary
+// escalation request references when actor lacks viewer access to the primary
+// project that owns the repo's overlap context.
 func (s *Service) sanitizeOverlapForViewer(ctx context.Context, actor *Actor, pr *PullRequest, rec *proverlap.Record) {
 	if rec == nil {
 		return
@@ -271,6 +295,8 @@ func (s *Service) sanitizeOverlapForViewer(ctx context.Context, actor *Actor, pr
 	attachedPID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil || attachedPID == 0 || s.requireProjectRole(ctx, s.db.R, actor, attachedPID, RoleViewer) != nil {
 		rec.ContextSummary = ""
+		rec.OutcomeNote = ""
+		rec.RequestID = 0
 		if rec.Decision != nil {
 			cp := *rec.Decision
 			cp.Summary = ""
@@ -457,8 +483,17 @@ func overlapRequestResolvedState(state string) bool {
 	}
 }
 
-// handleOverlapRequestResolved clears a needs_person overlap hold when a person
-// answers, approves, or dismisses the linked escalation request in Waypoint.
+// handleOverlapRequestResolved acts on a person's explicit decision on an
+// overlap escalation request:
+//   - Non-pushed-stack rows (StageAssess, StageApply): ONLY selecting
+//     overlapChoiceClearHold clears the merge hold (StatusDismissed). Any other
+//     answer (e.g. "no, do not merge", overlapChoiceKeepHeld) or request
+//     dismissal records the note while keeping StatusNeedsPerson and the hold.
+//   - Pushed-stack rows (StageRetarget, StageHeldRetarget): NEVER clear the
+//     merge hold from a request answer (the child still carries the parent's
+//     commits on the shared base). Choosing overlapChoiceRetryRetarget retries
+//     the forge base retarget; any other answer keeps the hold until retargeted
+//     or explicitly dismissed via DismissPROverlap / `wp pr overlaps dismiss`.
 func (s *Service) handleOverlapRequestResolved(ctx context.Context, reqID int64, state string) {
 	if reqID == 0 || !overlapRequestResolvedState(state) {
 		return
@@ -483,18 +518,17 @@ func (s *Service) handleOverlapRequestResolved(ctx context.Context, reqID int64,
 	var answer, note string
 	var decidedBy sql.NullInt64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(answer, ''), coalesce(note, ''), decided_by FROM requests WHERE id = ?`, reqID).Scan(&answer, &note, &decidedBy); err != nil || !decidedBy.Valid || decidedBy.Int64 == 0 {
-		// Only a person's explicit decision (decided_by set) clears a needs_person
-		// overlap hold; automatic/stale request closures must never drop a hold.
+		// Only a person's explicit decision (decided_by set) may act on a
+		// needs_person overlap; automatic/stale closures must never drop a hold.
 		return
 	}
-	summary := strings.TrimSpace(answer)
+	ans := strings.TrimSpace(answer)
+	summary := ans
 	if summary == "" {
 		summary = strings.TrimSpace(note)
 	}
-	outcome := fmt.Sprintf("resolved via escalation request #%d (%s)", reqID, state)
-	if summary != "" {
-		outcome = fmt.Sprintf("resolved via escalation request #%d (%s): %s", reqID, state, excerpt(summary, 350))
-	}
+	wantClear := state == RequestAnswered && strings.EqualFold(ans, overlapChoiceClearHold)
+	wantRetryRetarget := state == RequestAnswered && strings.EqualFold(ans, overlapChoiceRetryRetarget)
 
 	now := s.nowMS()
 	for _, id := range ids {
@@ -504,12 +538,122 @@ func (s *Service) handleOverlapRequestResolved(ctx context.Context, reqID int64,
 		unlock := s.overlapLocks.lock(id)
 		var lowID, highID int64
 		var changed bool
+		var dispatchRetarget bool
+		cur, cerr := s.prOverlapByID(ctx, s.db.R, id)
+		if cerr != nil || cur.Status != proverlap.StatusNeedsPerson || cur.RequestID != reqID {
+			unlock()
+			continue
+		}
+
+		if overlapHoldsPushedStack(cur) {
+			if wantRetryRetarget {
+				switch cur.Stage {
+				case proverlap.StageRetarget:
+					outcome := fmt.Sprintf("retrying base retarget per escalation request #%d", reqID)
+					if err := s.write(ctx, SystemActor(), func(t *tx) error {
+						res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
+							SET status = ?, attempts = 0, request_id = NULL, outcome_note = ?, next_retry_at = NULL, resolved_at = NULL, updated_at = ?
+							WHERE id = ? AND status = ? AND stage = ? AND request_id = ?`,
+							proverlap.StatusApplying, outcome, now, id, proverlap.StatusNeedsPerson, proverlap.StageRetarget, reqID)
+						if err != nil {
+							return err
+						}
+						if n, _ := res.RowsAffected(); n > 0 {
+							dispatchRetarget = true
+						}
+						return nil
+					}); err != nil {
+						s.log.WarnContext(ctx, "re-queue retarget from overlap request", "overlap", id, "request", reqID, "err", err)
+					}
+				case proverlap.StageHeldRetarget:
+					// Attempt the base retarget; if it succeeds, downgrade to StageApply
+					// while keeping StatusNeedsPerson for the held protected-file changes.
+					prA, errA := s.prByID(ctx, s.db.R, cur.LowPRID)
+					prB, errB := s.prByID(ctx, s.db.R, cur.HighPRID)
+					if errA == nil && errB == nil {
+						parentPR, childPR := overlapStackPair(cur, prA, prB)
+						if parentPR != nil && childPR != nil && prEligibleForOverlap(parentPR) && prEligibleForOverlap(childPR) && !s.wouldCreateStackCycle(ctx, childPR, parentPR) {
+							projectID, perr := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
+							if perr != nil && readFault(perr) {
+								s.log.WarnContext(ctx, "read project for held-retarget retry", "overlap", id, "request", reqID, "err", perr)
+							}
+							if f, ferr := s.forgeByID(ctx, prA.ForgeID); ferr == nil {
+								decSummary := ""
+								if cur.Decision != nil {
+									decSummary = cur.Decision.Summary
+								}
+								if rerr := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, decSummary); rerr == nil {
+									noteOut := fmt.Sprintf("retargeted #%d onto #%d per request #%d; held protected-file changes still await review", childPR.Number, parentPR.Number, reqID)
+									if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+										_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, outcome_note = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
+											proverlap.StageApply, excerpt(noteOut, 500), now, id, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget)
+										return err
+									}); werr != nil {
+										s.log.WarnContext(ctx, "downgrade held-retarget stage after retarget", "overlap", id, "request", reqID, "err", werr)
+									}
+								} else {
+									noteOut := fmt.Sprintf("retarget retry per request #%d failed (hold kept): %v", reqID, rerr)
+									if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+										_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET outcome_note = ?, updated_at = ? WHERE id = ? AND status = ? AND request_id = ?`,
+											excerpt(noteOut, 500), now, id, proverlap.StatusNeedsPerson, reqID)
+										return err
+									}); werr != nil {
+										s.log.WarnContext(ctx, "record held-retarget retry failure", "overlap", id, "request", reqID, "err", werr)
+									}
+								}
+							}
+						}
+					}
+				}
+			} else if summary != "" {
+				noteOut := excerpt(fmt.Sprintf("escalation request #%d (%s; hold kept): %s", reqID, state, summary), 500)
+				if cur.OutcomeNote != noteOut {
+					if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+						_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET outcome_note = ?, updated_at = ? WHERE id = ? AND status = ? AND request_id = ?`,
+							noteOut, now, id, proverlap.StatusNeedsPerson, reqID)
+						return err
+					}); werr != nil {
+						s.log.WarnContext(ctx, "record overlap escalation note", "overlap", id, "request", reqID, "err", werr)
+					}
+				}
+			}
+			unlock()
+			if dispatchRetarget {
+				bg := withoutLineLocks(context.WithoutCancel(ctx))
+				s.goBG(func() {
+					if derr := s.dispatchPROverlapReconcile(bg, id); derr != nil && readFault(derr) {
+						s.log.WarnContext(bg, "dispatch retarget retry from request", "overlap", id, "err", derr)
+					}
+				})
+			}
+			continue
+		}
+
+		// Non-pushed-stack needs_person row: ONLY overlapChoiceClearHold releases the hold.
+		if !wantClear {
+			if summary != "" {
+				noteOut := excerpt(fmt.Sprintf("escalation request #%d (%s; hold kept): %s", reqID, state, summary), 500)
+				if cur.OutcomeNote != noteOut {
+					if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+						_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET outcome_note = ?, updated_at = ? WHERE id = ? AND status = ? AND request_id = ?`,
+							noteOut, now, id, proverlap.StatusNeedsPerson, reqID)
+						return err
+					}); werr != nil {
+						s.log.WarnContext(ctx, "record overlap escalation note", "overlap", id, "request", reqID, "err", werr)
+					}
+				}
+			}
+			unlock()
+			continue
+		}
+
+		outcome := fmt.Sprintf("cleared via escalation request #%d (%s)", reqID, overlapChoiceClearHold)
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
 			cur, err := s.prOverlapByID(ctx, t, id)
 			if err != nil {
 				return err
 			}
-			if cur.Status != proverlap.StatusNeedsPerson || cur.RequestID != reqID {
+			if cur.Status != proverlap.StatusNeedsPerson || cur.RequestID != reqID || overlapHoldsPushedStack(cur) {
 				return nil
 			}
 			res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
@@ -546,6 +690,81 @@ func (s *Service) handleOverlapRequestResolved(ctx context.Context, reqID int64,
 			s.nudgeBabysit(lowID, false)
 			s.nudgeBabysit(highID, false)
 		}
+	}
+}
+
+// ensureOverlapEscalationRequest re-files an escalation request for a
+// needs_person overlap that has no request_id (transient CreateRequest failure)
+// or whose request was auto-closed without a person deciding (decided_by IS
+// NULL). It never re-files when a person has already answered/dismissed the
+// request, and backs off via next_retry_at if filing fails.
+func (s *Service) ensureOverlapEscalationRequest(ctx context.Context, overlapID int64) {
+	unlock := s.overlapLocks.lock(overlapID)
+	defer unlock()
+
+	cur, err := s.prOverlapByID(ctx, s.db.R, overlapID)
+	if err != nil || cur.Status != proverlap.StatusNeedsPerson {
+		return
+	}
+	if cur.NextRetryAt != nil && cur.NextRetryAt.After(s.now()) {
+		return
+	}
+	if cur.RequestID != 0 {
+		var state string
+		var decidedBy sql.NullInt64
+		err := s.db.R.QueryRowContext(ctx, `SELECT state, decided_by FROM requests WHERE id = ?`, cur.RequestID).Scan(&state, &decidedBy)
+		if err == nil && (state == RequestOpen || (decidedBy.Valid && decidedBy.Int64 != 0)) {
+			return
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return
+		}
+	}
+	prA, errA := s.prByID(ctx, s.db.R, cur.LowPRID)
+	prB, errB := s.prByID(ctx, s.db.R, cur.HighPRID)
+	if errA != nil || errB != nil {
+		return
+	}
+	// Do not re-file if the row no longer actually holds either PR.
+	if overlapHoldReason(cur, prA, prB) == "" && overlapHoldReason(cur, prB, prA) == "" {
+		return
+	}
+	projectID, err := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
+	if err != nil || projectID == 0 {
+		return
+	}
+	if proj, perr := s.projectByID(ctx, s.db.R, projectID); perr == nil && proj.Settings.NoPROverlapReconcile {
+		return
+	}
+	var dec proverlap.ReconcileDecision
+	if cur.Decision != nil {
+		dec = *cur.Decision
+	} else {
+		dec = proverlap.ReconcileDecision{
+			Action:  cmp(cur.Action, proverlap.ActionEscalate),
+			Summary: fmt.Sprintf("PR overlap #%d between #%d and #%d needs a person's decision", cur.ID, prA.Number, prB.Number),
+		}
+	}
+	dec.NeedsHumanReason = cmp(dec.NeedsHumanReason, cur.OutcomeNote)
+	reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &dec, overlapHoldsPushedStack(cur))
+	now := s.nowMS()
+	if reqID == 0 {
+		retryAt := s.now().Add(prReconcileRetryDelay).UnixMilli()
+		if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET next_retry_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
+				retryAt, now, cur.ID, proverlap.StatusNeedsPerson)
+			return err
+		}); werr != nil {
+			s.log.WarnContext(ctx, "schedule PR overlap escalation request retry", "overlap", cur.ID, "err", werr)
+		}
+		return
+	}
+	if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET request_id = ?, next_retry_at = NULL, updated_at = ? WHERE id = ? AND status = ?`,
+			reqID, now, cur.ID, proverlap.StatusNeedsPerson)
+		return err
+	}); werr != nil {
+		s.log.WarnContext(ctx, "record re-filed PR overlap escalation request", "overlap", cur.ID, "request", reqID, "err", werr)
 	}
 }
 
@@ -641,6 +860,8 @@ func overlapHoldReason(r *prOverlapRow, pr, other *PullRequest) string {
 		((pr.HeadRef != "" && other.BaseRef == pr.HeadRef) ||
 			(other.HeadRef != "" && pr.BaseRef == other.HeadRef))
 
+	needsPersonMsg := fmt.Sprintf("PR overlap #%d with %s needs a person's decision (dismiss via `wp pr overlaps dismiss %d`)", r.ID, otherRef, r.ID)
+
 	switch r.Status {
 	case proverlap.StatusNeedsPerson:
 		switch r.Stage {
@@ -650,7 +871,7 @@ func overlapHoldReason(r *prOverlapRow, pr, other *PullRequest) string {
 			//  - The held target PR (child in stack, keep in consolidate) stays
 			//    held unconditionally while open/eligible — even after the other
 			//    PR merges and afterStackMerge retargets the child to main — until
-			//    a person answers/dismisses the escalation request.
+			//    a person clears/dismisses the hold.
 			//  - The sibling PR stays held while the target PR is open/eligible
 			//    and they remain on the same base or stacked on each other.
 			targetID := r.TargetPRID
@@ -659,15 +880,15 @@ func overlapHoldReason(r *prOverlapRow, pr, other *PullRequest) string {
 			}
 			if targetID != 0 {
 				if pr.ID == targetID {
-					return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef)
+					return needsPersonMsg
 				}
 				if otherLive && (sameBase || stacked) {
-					return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef)
+					return needsPersonMsg
 				}
 				return ""
 			}
 			if otherLive && (sameBase || stacked) {
-				return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef)
+				return needsPersonMsg
 			}
 			return ""
 		case proverlap.StageHeldRetarget:
@@ -678,7 +899,7 @@ func overlapHoldReason(r *prOverlapRow, pr, other *PullRequest) string {
 				heldID = r.TargetPRID
 			}
 			if heldID == 0 || pr.ID == heldID {
-				return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef)
+				return needsPersonMsg
 			}
 			return ""
 		case proverlap.StageRetarget:
@@ -688,17 +909,17 @@ func overlapHoldReason(r *prOverlapRow, pr, other *PullRequest) string {
 			parent, child := overlapStackPair(r, pr, other)
 			if parent == nil || child == nil {
 				if pushedStackStillHeld(r, other, pr) {
-					return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef)
+					return needsPersonMsg
 				}
 				return ""
 			}
 			if child.ID == pr.ID && pushedStackStillHeld(r, parent, child) {
-				return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef)
+				return needsPersonMsg
 			}
 			return ""
 		default:
-			if sameBase && (r.BaseRef == "" || pr.BaseRef == r.BaseRef) {
-				return fmt.Sprintf("PR overlap with %s needs a person's decision", otherRef)
+			if sameBase {
+				return needsPersonMsg
 			}
 			return ""
 		}
@@ -1037,11 +1258,17 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
 		return
 	}
-	// If both PRs moved together to a different shared base while a non-terminal
-	// row was queued/running/applying/needs_person on the old base, clear it so
-	// detection re-evaluates cleanly against the new base.
+	// If both PRs moved together to a different shared base while held in
+	// StatusNeedsPerson/StageAssess, keep the human hold intact and record the
+	// new shared base so the stale sweep does not re-select the row (c11093).
 	if fresh.BaseRef != "" && prA.BaseRef != fresh.BaseRef && fresh.Status == proverlap.StatusNeedsPerson && fresh.Stage == proverlap.StageAssess {
-		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests moved to a different base branch")
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET base_ref = ?, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
+				prA.BaseRef, s.nowMS(), fresh.ID, proverlap.StatusNeedsPerson, proverlap.StageAssess)
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "update shared base on needs_person PR overlap", "overlap", fresh.ID, "err", err)
+		}
 		return
 	}
 }
@@ -1094,13 +1321,15 @@ func (s *Service) reconcileStalePushedStackLocked(ctx context.Context, fresh *pr
 // resolveOverlapPairIfNoLongerOverlapping clears an existing non-final overlap
 // row (and cancels any queued/running job) when fresh file lists confirm two
 // same-base PRs no longer share overlapping files, conflicts, or relations.
+// Any row protected from auto-reset (StatusNeedsPerson at any stage, or a
+// pushed stack awaiting retarget) is never auto-resolved when signals disappear.
 func (s *Service) resolveOverlapPairIfNoLongerOverlapping(ctx context.Context, lowID, highID int64, reason string) {
 	cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps
 		WHERE low_pr_id = ? AND high_pr_id = ?
-		  AND status IN (?, ?, ?, ?, ?)`,
+		  AND status IN (?, ?, ?, ?)`,
 		lowID, highID,
 		proverlap.StatusDetected, proverlap.StatusQueued, proverlap.StatusRunning,
-		proverlap.StatusApplying, proverlap.StatusNeedsPerson))
+		proverlap.StatusApplying))
 	if err != nil {
 		return
 	}
@@ -1110,10 +1339,7 @@ func (s *Service) resolveOverlapPairIfNoLongerOverlapping(ctx context.Context, l
 	if err != nil {
 		return
 	}
-	// Do not drop a post-push StageRetarget row, retrying or escalated: Stage 2
-	// already pushed merged commits to childPR and only the forge EditPRBase
-	// retarget remains.
-	if overlapHoldsPushedStack(fresh) {
+	if overlapProtectedFromAutoReset(fresh) {
 		return
 	}
 	s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, lowID, highID, reason)
@@ -1206,16 +1432,19 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 		}
 	}
 
-	// 1b. Recover any needs_person overlap whose escalation request was already
-	// decided by a person (e.g. missed EvRequestUpdated across restart).
+	// 1b. Recover any needs_person overlap whose escalation request received an
+	// actionable human choice (e.g. missed EvRequestUpdated across restart).
 	rRows, err := s.db.R.QueryContext(ctx, `SELECT o.request_id, r.state FROM pr_overlaps o
 		JOIN requests r ON r.id = o.request_id
 		WHERE o.status = ? AND o.request_id IS NOT NULL
 		  AND r.decided_by IS NOT NULL
-		  AND r.state IN (?, ?, ?, ?)
+		  AND r.state = ?
+		  AND lower(trim(coalesce(r.answer, ''))) IN (?, ?)
 		LIMIT 50`,
 		proverlap.StatusNeedsPerson,
-		RequestAnswered, RequestDismissed, RequestApproved, RequestApplied)
+		RequestAnswered,
+		strings.ToLower(overlapChoiceClearHold),
+		strings.ToLower(overlapChoiceRetryRetarget))
 	if err == nil {
 		type resolvedReq struct {
 			id    int64
@@ -1234,6 +1463,38 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 				return
 			}
 			s.handleOverlapRequestResolved(ctx, rr.id, rr.state)
+		}
+	}
+
+	// 1c. Re-file escalation requests for needs_person overlaps that never got a
+	// request (transient CreateRequest failure) or whose request was auto-closed
+	// without a person deciding (decided_by IS NULL), throttled by next_retry_at.
+	nowRefile := s.nowMS()
+	mRows, err := s.db.R.QueryContext(ctx, `SELECT o.id FROM pr_overlaps o
+		LEFT JOIN requests r ON r.id = o.request_id
+		WHERE o.status = ?
+		  AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
+		  AND (
+		      o.request_id IS NULL
+		      OR r.id IS NULL
+		      OR (r.state != ? AND r.decided_by IS NULL)
+		  )
+		ORDER BY o.id
+		LIMIT 50`, proverlap.StatusNeedsPerson, nowRefile, RequestOpen)
+	if err == nil {
+		var missingIDs []int64
+		for mRows.Next() {
+			var id int64
+			if mRows.Scan(&id) == nil {
+				missingIDs = append(missingIDs, id)
+			}
+		}
+		_ = mRows.Close()
+		for _, id := range missingIDs {
+			if ctx.Err() != nil {
+				return
+			}
+			s.ensureOverlapEscalationRequest(ctx, id)
 		}
 	}
 

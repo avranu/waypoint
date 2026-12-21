@@ -92,10 +92,10 @@ func TestPROverlapPartialProtectedHoldSurvivesParentMergeAndResolvesOnRequest(t 
 		}
 	}
 
-	// c10934: Answering the escalation request as a person clears the hold!
+	// c10934 & 5525.2: Choosing the explicit clear-hold option as a person clears the hold!
 	if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", reqID), RequestDecision{
 		Decision: "answer",
-		Text:     "Reviewed and applied manually; proceed.",
+		Text:     overlapChoiceClearHold,
 	}); err != nil {
 		t.Fatalf("DecideRequest: %v", err)
 	}
@@ -929,5 +929,558 @@ func TestPROverlapHeldRetargetApplyingRecoversToNeedsPerson(t *testing.T) {
 	}
 	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(291)); err != nil || why == "" {
 		t.Fatalf("child #291 lost merge hold after held-retarget recovery: why=%q err=%v", why, err)
+	}
+}
+
+// c11093 & 5525.1: A new commit on either PR, a move of both PRs to a new
+// shared base, or a manual TriggerPROverlapCheck must NEVER reset a
+// needs_person hold back to detected/assess (at StageAssess or StageApply).
+func TestPROverlapNeedsPersonSurvivesPushAndSharedBaseMove(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff := "diff --git a/internal/sticky.go b/internal/sticky.go\n--- a/internal/sticky.go\n+++ b/internal/sticky.go\n@@ -1,2 +1,3 @@\n+func sticky() {}\n"
+	setOverlapDiff(be, "300aaa", diff)
+	setOverlapDiff(be, "300new", diff)
+	setOverlapDiff(be, "301bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 300, Title: "PR 300", HeadRef: "feat-300", HeadSHA: "300aaa"},
+		{Number: 301, Title: "PR 301", HeadRef: "feat-301", HeadSHA: "301bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action: PROverlapActionEscalate, NeedsHumanReason: "incompatible domain models",
+			GoalAlignment: "conflict", ArchitecturePlan: "human call", Summary: "escalate",
+		},
+		"pushed": false,
+	})
+	var ovID, reqID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, coalesce(request_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&ovID, &reqID); err != nil {
+		t.Fatal(err)
+	}
+	if reqID == 0 {
+		t.Fatal("expected open escalation request")
+	}
+
+	// Pause runners (as in 5525.1 repro), push a new commit on #300, and move
+	// both PRs together to a new shared base 'develop'.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	be.pullHook("synchronize", ForgePR{
+		Number: 300, Title: "PR 300", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-300", HeadRepo: "me/app", HeadSHA: "300new", State: "open",
+	})
+	be.s.Wait()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'develop' WHERE id IN (?, ?)`, be.pr(300).ID, be.pr(301).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckPROverlaps(be.ctx)
+	if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(300).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != PROverlapStatusNeedsPerson || got.RequestID != reqID {
+		t.Fatalf("c11093/5525.1: needs_person dropped after push/base-move: status=%q req=%d (want needs_person, req=%d)",
+			got.Status, got.RequestID, reqID)
+	}
+	for _, n := range []int{300, 301} {
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(n)); err != nil || why == "" {
+			t.Fatalf("c11093/5525.1: PR #%d lost merge hold after push/base-move: why=%q err=%v", n, why, err)
+		}
+	}
+	if len(overlapReconcileJobs(t, be)) != 1 {
+		t.Fatalf("c11093/5525.1: unexpected extra reconcile job dispatched while needs_person")
+	}
+}
+
+// c11094 & 5525.4: Disappearing file/relation signals must NEVER auto-resolve a
+// needs_person row (StageAssess or StageApply consolidate) or close its request.
+func TestPROverlapNeedsPersonSurvivesDisappearingSignals(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	be.sharedLogins()
+
+	diff := "diff --git a/internal/disappear.go b/internal/disappear.go\n--- a/internal/disappear.go\n+++ b/internal/disappear.go\n@@ -1,2 +1,3 @@\n+func dis() {}\n"
+	setOverlapDiff(be, "302aaa", diff)
+	setOverlapDiff(be, "303bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 302, Title: "PR 302", HeadRef: "feat-302", HeadSHA: "302aaa"},
+		{Number: 303, Title: "PR 303", HeadRef: "feat-303", HeadSHA: "303bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	dec := PROverlapDecision{
+		Action: PROverlapActionConsolidate, KeepPRNumber: 302, ClosePRNumber: 303,
+		GoalAlignment: "combine", ArchitecturePlan: "plan", Summary: "consolidate #303 into #302",
+	}
+	be.endRound(jobs[0], "done", "", map[string]any{"structured": dec, "pushed": false})
+	jobs = overlapReconcileJobs(t, be)
+	if len(jobs) != 2 {
+		t.Fatalf("expected Stage-2 consolidate job, got %d", len(jobs))
+	}
+	be.endRound(jobs[1], "done", "", map[string]any{
+		"structured": dec, "pushed": false, "held_all": true,
+		"held_patch": "diff --git a/AGENTS.md b/AGENTS.md\n+rule\n",
+	})
+
+	var ovID, reqID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, coalesce(request_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&ovID, &reqID); err != nil {
+		t.Fatal(err)
+	}
+	if reqID == 0 {
+		t.Fatal("expected open escalation request")
+	}
+
+	// Update #303's diff/file list so zero files are shared with #302.
+	disjointDiff := "diff --git a/internal/totally_other.go b/internal/totally_other.go\n--- a/internal/totally_other.go\n+++ b/internal/totally_other.go\n@@ -1,2 +1,3 @@\n+func other() {}\n"
+	setOverlapDiff(be, "303disjoint", disjointDiff)
+	be.pullHook("synchronize", ForgePR{
+		Number: 303, Title: "PR 303", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-303", HeadRepo: "me/app", HeadSHA: "303disjoint", State: "open",
+	})
+	be.s.Wait()
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != PROverlapStatusNeedsPerson {
+		t.Fatalf("c11094/5525.4: needs_person was resolved when signals disappeared: status=%q", got.Status)
+	}
+	var reqState string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM requests WHERE id = ?`, reqID).Scan(&reqState); err != nil {
+		t.Fatal(err)
+	}
+	if reqState != RequestOpen {
+		t.Fatalf("c11094/5525.4: escalation request #%d was auto-closed (state=%q)", reqID, reqState)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(302)); err != nil || why == "" {
+		t.Fatalf("c11094/5525.4: held PR #302 lost merge hold: why=%q err=%v", why, err)
+	}
+}
+
+// 5525.2: Free-text answers (e.g. "no, do not merge") or request dismissal
+// must NOT release a needs_person hold; only selecting overlapChoiceClearHold
+// clears a non-pushed-stack hold. For a pushed-stack StageRetarget escalation,
+// answering never drops the hold (overlapChoiceRetryRetarget retries the base
+// retarget instead).
+func TestPROverlapEscalationRequestAnswerChoices(t *testing.T) {
+	t.Run("free_text_and_dismiss_keep_hold", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		diff := "diff --git a/internal/ans.go b/internal/ans.go\n--- a/internal/ans.go\n+++ b/internal/ans.go\n@@ -1,2 +1,3 @@\n+func ans() {}\n"
+		setOverlapDiff(be, "304aaa", diff)
+		setOverlapDiff(be, "305bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 304, Title: "PR 304", HeadRef: "feat-304", HeadSHA: "304aaa"},
+			{Number: 305, Title: "PR 305", HeadRef: "feat-305", HeadSHA: "305bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		jobs := overlapReconcileJobs(t, be)
+		be.endRound(jobs[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionEscalate, NeedsHumanReason: "decide ordering",
+				GoalAlignment: "g", ArchitecturePlan: "p", Summary: "escalate",
+			},
+			"pushed": false,
+		})
+		var ovID, reqID int64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, coalesce(request_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&ovID, &reqID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Answer with free text instructing NOT to merge -> hold MUST stay active!
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", reqID), RequestDecision{
+			Decision: "answer",
+			Text:     "no, do not merge #305, stack it on #304",
+		}); err != nil {
+			t.Fatalf("DecideRequest: %v", err)
+		}
+		be.s.Wait()
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+
+		got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != PROverlapStatusNeedsPerson {
+			t.Fatalf("5525.2: free-text answer released hold: status=%q, want needs_person", got.Status)
+		}
+		for _, n := range []int{304, 305} {
+			if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(n)); err != nil || why == "" {
+				t.Fatalf("5525.2: PR #%d lost merge hold after 'no, do not merge' answer", n)
+			}
+		}
+		if len(overlapReconcileJobs(t, be)) != 1 {
+			t.Fatalf("5525.2: unexpected job started on free-text answer")
+		}
+	})
+
+	t.Run("pushed_stack_retarget_answer_never_drops_hold_and_retry_choice_retargets", func(t *testing.T) {
+		be, job, dec := pushedStackEnv(t)
+		be.sg.baseErr = errors.New("forge down")
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET attempts = ?`, prReconcileApplyMaxAttempts); err != nil {
+			t.Fatal(err)
+		}
+		be.endRound(job, "done", "", pushedResult(dec))
+		slipBase(t, be)
+		be.s.Wait()
+
+		var ovID, reqID int64
+		var status string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, status, coalesce(request_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&ovID, &status, &reqID); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusNeedsPerson || reqID == 0 {
+			t.Fatalf("expected needs_person with request, got status=%q req=%d", status, reqID)
+		}
+
+		// Answering "no, do not merge" keeps the hold and starts no retarget/job.
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", reqID), RequestDecision{
+			Decision: "answer",
+			Text:     "no, do not merge",
+		}); err != nil {
+			t.Fatalf("DecideRequest: %v", err)
+		}
+		be.s.Wait()
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why == "" {
+			t.Fatalf("5525.2: pushed-stack child #10 lost merge hold after 'no, do not merge' answer")
+		}
+		if got := be.pr(10).BaseRef; got != "main" {
+			t.Fatalf("5525.2: child #10 base_ref changed unexpectedly to %q", got)
+		}
+
+		// Now simulate a fresh escalation request and choose "Retry base retarget"
+		// once the forge recovers -> retargets child onto parent and reconciles.
+		be.sg.baseErr = nil
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET request_id = NULL, next_retry_at = NULL WHERE id = ?`, ovID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT coalesce(request_id, 0) FROM pr_overlaps WHERE id = ?`, ovID).Scan(&reqID); err != nil || reqID == 0 {
+			t.Fatalf("5525.6: CheckPROverlaps did not re-file missing escalation request: req=%d err=%v", reqID, err)
+		}
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", reqID), RequestDecision{
+			Decision: "answer",
+			Text:     overlapChoiceRetryRetarget,
+		}); err != nil {
+			t.Fatalf("DecideRequest retry retarget: %v", err)
+		}
+		be.s.Wait()
+		if got := be.pr(10).BaseRef; got != "feat-11" {
+			t.Fatalf("5525.2: retry base retarget choice did not retarget #10 onto feat-11 (got %q)", got)
+		}
+	})
+}
+
+// 5525.3: sanitizeOverlapForViewer must also redact outcome_note and request_id
+// for viewers who only have access to a secondary project attached to the repo.
+func TestPROverlapRedactsOutcomeNoteForNonPrimaryViewer(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	pub2Key, pub2Name := "SEC2", "Secondary"
+	pub2Proj, err := be.s.CreateProject(be.ctx, be.admin, ProjectInput{Key: &pub2Key, Name: &pub2Name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.AddProjectRepo(be.ctx, be.admin, pub2Proj.Key, be.f.ID, "me/app", false); err != nil {
+		t.Fatal(err)
+	}
+	viewerSec, err := be.s.CreateUser(be.ctx, be.admin, CreateUserInput{Username: "secview", Email: "secview@example.com", Password: "correct-horse-battery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.SetMember(be.ctx, be.admin, pub2Proj.Key, viewerSec.Email, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+
+	diff := "diff --git a/internal/red.go b/internal/red.go\n--- a/internal/red.go\n+++ b/internal/red.go\n@@ -1,2 +1,3 @@\n+func red() {}\n"
+	setOverlapDiff(be, "306aaa", diff)
+	setOverlapDiff(be, "307bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 306, Title: "PR 306", HeadRef: "feat-306", HeadSHA: "306aaa"},
+		{Number: 307, Title: "PR 307", HeadRef: "feat-307", HeadSHA: "307bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	jobs := overlapReconcileJobs(t, be)
+	be.endRound(jobs[0], "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action: PROverlapActionEscalate, NeedsHumanReason: "TOP_SECRET_PRIMARY_GOAL_REASON",
+			GoalAlignment: "SECRET_GOAL", ArchitecturePlan: "SECRET_ARCH", Summary: "SECRET_SUM",
+		},
+		"pushed": false,
+	})
+	var ovID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps LIMIT 1`).Scan(&ovID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Primary admin sees outcome_note and request_id.
+	gotAdmin, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+	if err != nil || !strings.Contains(gotAdmin.OutcomeNote, "TOP_SECRET_PRIMARY_GOAL_REASON") || gotAdmin.RequestID == 0 {
+		t.Fatalf("admin GetPROverlap = (%+v, %v), want outcome_note and request_id", gotAdmin, err)
+	}
+
+	// Secondary-project-only viewer MUST get empty OutcomeNote and RequestID=0.
+	gotSec, err := be.s.GetPROverlap(be.ctx, &Actor{User: viewerSec}, ovID)
+	if err != nil {
+		t.Fatalf("viewerSec GetPROverlap: %v", err)
+	}
+	if gotSec.OutcomeNote != "" || gotSec.RequestID != 0 {
+		t.Fatalf("5525.3: leaked outcome_note=%q request_id=%d to non-primary viewer", gotSec.OutcomeNote, gotSec.RequestID)
+	}
+	listSec, err := be.s.ListPROverlaps(be.ctx, &Actor{User: viewerSec}, be.pr(306).ID)
+	if err != nil || len(listSec) != 1 || listSec[0].OutcomeNote != "" || listSec[0].RequestID != 0 {
+		t.Fatalf("5525.3: ListPROverlaps leaked outcome_note/request_id: %+v err=%v", listSec, err)
+	}
+}
+
+// c11095: Two concurrent dispatches for overlap pairs that share a PR (#310,#311)
+// and (#310,#312) must never both enqueue/attach active jobs on #310.
+func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	hf := &overlapHookForge{shipForge: be.sg}
+	be.s.Forges = hf
+
+	diff := "diff --git a/internal/race.go b/internal/race.go\n--- a/internal/race.go\n+++ b/internal/race.go\n@@ -1,2 +1,3 @@\n+func race() {}\n"
+	setOverlapDiff(be, "310aaa", diff)
+	setOverlapDiff(be, "311bbb", diff)
+	setOverlapDiff(be, "312ccc", diff)
+	// Pause runners during open so both overlap rows sit in detected/assess.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []ForgePR{
+		{Number: 310, Title: "PR 310", HeadRef: "feat-310", HeadSHA: "310aaa"},
+		{Number: 311, Title: "PR 311", HeadRef: "feat-311", HeadSHA: "311bbb"},
+		{Number: 312, Title: "PR 312", HeadRef: "feat-312", HeadSHA: "312ccc"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+
+	var idAB, idAC int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, be.pr(310).ID, be.pr(311).ID).Scan(&idAB); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, be.pr(310).ID, be.pr(312).ID).Scan(&idAC); err != nil {
+		t.Fatal(err)
+	}
+
+	// Barrier inside PRDiff so BOTH dispatches pass the pre-I/O activePROverlapFor
+	// check simultaneously before entering the enqueue+commit section.
+	be.runnerOnline()
+	seen311 := make(chan struct{})
+	seen312 := make(chan struct{})
+	release := make(chan struct{})
+	hf.mu.Lock()
+	hf.onDiff = func(sha string) {
+		switch sha {
+		case "311bbb":
+			select {
+			case <-seen311:
+			default:
+				close(seen311)
+			}
+			<-release
+		case "312ccc":
+			select {
+			case <-seen312:
+			default:
+				close(seen312)
+			}
+			<-release
+		}
+	}
+	hf.mu.Unlock()
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAB) }()
+	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAC) }()
+	<-seen311
+	<-seen312
+	close(release)
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatalf("dispatchPROverlapReconcile: %v", err)
+		}
+	}
+
+	ovAB, err := be.s.GetPROverlap(be.ctx, be.admin, idAB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ovAC, err := be.s.GetPROverlap(be.ctx, be.admin, idAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeCount := 0
+	if ovAB.RunnerJobID != 0 {
+		activeCount++
+	}
+	if ovAC.RunnerJobID != 0 {
+		activeCount++
+	}
+	if activeCount != 1 {
+		t.Fatalf("c11095: expected exactly 1 active job across (#310,#311) and (#310,#312), got %d (AB job=%d, AC job=%d)",
+			activeCount, ovAB.RunnerJobID, ovAC.RunnerJobID)
+	}
+	var liveJobs int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM runner_jobs WHERE source = ? AND state IN ('queued', 'running')`, prReconcileSource).Scan(&liveJobs); err != nil {
+		t.Fatal(err)
+	}
+	if liveJobs != 1 {
+		t.Fatalf("c11095: live pr_reconcile runner_jobs = %d, want 1", liveJobs)
+	}
+}
+
+// c11096 & 5525.5: Stage-1 dispatch must defer (and never enqueue a blind
+// read-only job) when fetching either PR's diff from the forge fails.
+func TestPROverlapStage1DiffFetchErrorDefersInsteadOfBlindDispatch(t *testing.T) {
+	be := newOverlapEnv(t)
+	failDiff := false
+	df := &overlapErrDiffForge{shipForge: be.sg, failDiff: &failDiff}
+	be.s.Forges = df
+
+	diff := "diff --git a/internal/blind.go b/internal/blind.go\n--- a/internal/blind.go\n+++ b/internal/blind.go\n@@ -1,2 +1,3 @@\n+func blind() {}\n"
+	setOverlapDiff(be, "314aaa", diff)
+	setOverlapDiff(be, "315bbb", diff)
+	// No runner online yet so detection succeeds and parks row in detected/assess.
+	for _, p := range []ForgePR{
+		{Number: 314, Title: "PR 314", HeadRef: "feat-314", HeadSHA: "314aaa"},
+		{Number: 315, Title: "PR 315", HeadRef: "feat-315", HeadSHA: "315bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(314).ID)
+	if err != nil || len(ovs) != 1 {
+		t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+	}
+	ovID := ovs[0].ID
+
+	// Bring runner online while forge diff endpoint returns errors.
+	be.runnerOnline()
+	failDiff = true
+	if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+		t.Fatalf("dispatchPROverlapReconcile: %v", err)
+	}
+	if got := overlapReconcileJobs(t, be); len(got) != 0 {
+		t.Fatalf("c11096/5525.5: enqueued %d blind Stage-1 job(s) despite PRDiff failure", len(got))
+	}
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != PROverlapStatusDetected || got.NextRetryAt == nil {
+		t.Fatalf("c11096/5525.5: expected deferred detected row with next_retry_at, got status=%q next_retry=%v", got.Status, got.NextRetryAt)
+	}
+
+	// Once forge recovers and retry window passes, Stage-1 dispatches with diffs!
+	failDiff = false
+	be.setClock(be.clockNow().Add(prReconcileRetryDelay + time.Minute))
+	be.runnerOnline()
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected Stage-1 job once PRDiff recovered, got %d", len(jobs))
+	}
+	if aj := overlapJobInput(t, be, jobs[0]); !strings.Contains(aj.Prompt, "func blind()") {
+		t.Fatalf("Stage-1 prompt missing PR diff after recovery")
+	}
+}
+
+// 5525.7: When applyHeld defers a verified (or approved) protected-file push
+// because an overlap reconciliation job is active, heldWait must preserve
+// "waiting for PR overlap reconciliation" instead of overwriting it with
+// "owner's access can't be read".
+func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff := "diff --git a/internal/heldw.go b/internal/heldw.go\n--- a/internal/heldw.go\n+++ b/internal/heldw.go\n@@ -1,2 +1,3 @@\n+func heldw() {}\n"
+	setOverlapDiff(be, "316aaa", diff)
+	setOverlapDiff(be, "317bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 316, Title: "PR 316", HeadRef: "feat-316", HeadSHA: "316aaa"},
+		{Number: 317, Title: "PR 317", HeadRef: "feat-317", HeadSHA: "317bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	if len(overlapReconcileJobs(t, be)) != 1 {
+		t.Fatal("expected active overlap reconciliation job on #316/#317")
+	}
+
+	pr := be.pr(316)
+	now := be.s.nowMS()
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits(pr_id, owner_id, state, head_sha, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)`, pr.ID, be.admin.User.ID, BabysitWatching, pr.HeadSHA, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid, _ := res.LastInsertId()
+
+	b, err := be.s.activeBabysit(be.ctx, be.s.db.R, pr.ID)
+	if err != nil || b == nil {
+		t.Fatalf("activeBabysit: b=%v err=%v (bid=%d)", b, err, bid)
+	}
+	r := &BabysitRound{
+		N:   1,
+		SHA: pr.HeadSHA,
+		Held: &HeldEdit{
+			State: heldVerified,
+			Files: []string{"AGENTS.md"},
+			Patch: "diff --git a/AGENTS.md b/AGENTS.md\n+rule\n",
+		},
+	}
+	b.Rounds = []BabysitRound{*r}
+	if !be.s.heldWait(be.ctx, b, pr, &b.Rounds[0]) {
+		t.Fatal("expected heldWait to return true while overlap reconciliation is active")
+	}
+	if !strings.Contains(b.Wait, "waiting for PR overlap reconciliation") || strings.Contains(b.Wait, "owner's access") {
+		t.Fatalf("5525.7: heldWait overwrote overlap wait on heldVerified: got %q", b.Wait)
 	}
 }

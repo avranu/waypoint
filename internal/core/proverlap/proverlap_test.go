@@ -126,6 +126,86 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 	}
 }
 
+// c11097: Two or more shared lockfiles (without non-lockfile shared files or
+// explicit relations) must NOT trigger ReasonFileOverlap or ReasonForgeConflict.
+func TestDetectOverlapMultiLockfileOnlyIgnored(t *testing.T) {
+	unmergeable := false
+	a := PRSummary{
+		ID: 10, Number: 100, State: "open", BaseRef: "main", HeadRef: "dep-a",
+		Files:     []string{"go.sum", "web/package-lock.json", "Cargo.lock"},
+		Mergeable: &unmergeable,
+	}
+	b := PRSummary{
+		ID: 11, Number: 101, State: "open", BaseRef: "main", HeadRef: "dep-b",
+		Files: []string{"go.sum", "web/package-lock.json", "Cargo.lock"},
+	}
+	if got := DetectOverlap(a, b, nil, "", ""); got != nil {
+		t.Fatalf("c11097: multi-lockfile-only overlap triggered reconciliation: %+v", got)
+	}
+	// With an explicit relation and only lockfiles shared, severity stays medium (not high).
+	rels := []RelationSignal{{Kind: "follows", SourcePRID: b.ID, TargetPRID: a.ID, SourceIssue: "WP-2", TargetIssue: "WP-1"}}
+	got := DetectOverlap(a, b, rels, "", "")
+	if got == nil {
+		t.Fatal("expected explicit relation overlap")
+	}
+	if slices.Contains(got.Reasons, ReasonFileOverlap) {
+		t.Fatalf("c11097: lockfile-only pair got ReasonFileOverlap: %v", got.Reasons)
+	}
+	if got.Severity != SeverityMedium {
+		t.Fatalf("c11097: explicit relation + lockfiles only severity = %q, want medium", got.Severity)
+	}
+}
+
+// c11098: When two diffs for an oversized conflicting file have different base
+// blobs (shifted line numbers), prioritizeDiff must pick hot hunks using the
+// same anchor matcher DetectHunkConflicts uses, keeping the shifted conflicting
+// hunk rather than an unrelated hunk that merely shares raw line numbers.
+func TestPrioritizeDiffShiftedBaseUsesAnchorMatching(t *testing.T) {
+	padA := strings.Repeat("+	unrelatedPaddingAlphaLineForTestBudget := 1234567890\n", 18)
+	diffA := "diff --git a/internal/big.go b/internal/big.go\n" +
+		"index 1111111..aaaaaaa 100644\n" +
+		"--- a/internal/big.go\n" +
+		"+++ b/internal/big.go\n" +
+		"@@ -10,4 +10,22 @@ func unrelatedTopA() {\n" +
+		" 	topContextAlphaOne()\n" +
+		"-	oldTopUnrelatedAlphaCall()\n" +
+		"+	newTopUnrelatedAlphaCall()\n" +
+		padA +
+		"@@ -200,5 +218,5 @@ func targetBlock() {\n" +
+		" 	prepareSharedReconcileContext()\n" +
+		"-	computeSharedReconcileScore(alpha, beta)\n" +
+		"+	computeSharedReconcileScoreV2(alpha, beta)\n" +
+		" 	finishSharedReconcileContext()\n"
+
+	diffB := "diff --git a/internal/big.go b/internal/big.go\n" +
+		"index 2222222..bbbbbbb 100644\n" +
+		"--- a/internal/big.go\n" +
+		"+++ b/internal/big.go\n" +
+		"@@ -10,4 +10,4 @@ func completelyDifferentTopB() {\n" +
+		" 	topContextBetaOther()\n" +
+		"-	oldTopUnrelatedBetaCall()\n" +
+		"+	newTopUnrelatedBetaCall()\n" +
+		"@@ -240,5 +240,5 @@ func targetBlock() {\n" +
+		" 	prepareSharedReconcileContext()\n" +
+		"-	computeSharedReconcileScore(alpha, beta)\n" +
+		"+	computeSharedReconcileScoreV3(alpha, beta)\n" +
+		" 	finishSharedReconcileContext()\n"
+
+	hcs := DetectHunkConflicts(diffA, diffB)
+	if len(hcs) != 1 || hcs[0].Path != "internal/big.go" {
+		t.Fatalf("DetectHunkConflicts = %+v, want internal/big.go", hcs)
+	}
+
+	// Budget fits header + one hunk (~520 bytes), far smaller than full diffA (~1350 bytes).
+	trimmed := prioritizeDiff(diffA, diffB, []string{"internal/big.go"}, []string{"internal/big.go"}, 520)
+	if !strings.Contains(trimmed, "computeSharedReconcileScore(alpha, beta)") {
+		t.Fatalf("c11098: prioritizeDiff dropped shifted conflicting hunk:\n%s", trimmed)
+	}
+	if strings.Contains(trimmed, "newTopUnrelatedAlphaCall") {
+		t.Fatalf("c11098: prioritizeDiff kept unrelated top hunk by raw line number:\n%s", trimmed)
+	}
+}
+
 func TestRenderReconcilePromptInjectsFullContext(t *testing.T) {
 	ctx := ReconcileContext{
 		Repo:             "robin/waypoint",

@@ -535,7 +535,7 @@ func FormatEscalationBody(d *ReconcileDecision, prA, prB PRSummary, outcomeNote 
 			fmt.Fprintf(&b, "\n**Human decision needed:** %s\n", d.NeedsHumanReason)
 		}
 	}
-	b.WriteString("\nAnswering or dismissing this request in Waypoint clears the overlap merge hold.")
+	b.WriteString("\nSelect \"Clear hold (allow merge)\" to release the overlap hold, or \"Keep held (I'll handle manually)\" (or write custom instructions) to keep the hold until you stack/close the PRs or run `wp pr overlaps dismiss <id>`. For a pushed stack whose base retarget failed, select \"Retry base retarget\" to retry retargeting without dropping the hold.")
 	return strings.TrimSpace(b.String())
 }
 
@@ -683,7 +683,8 @@ func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string,
 			omitted += len(tier0) - most
 			tier0 = tier0[:most]
 		}
-		other := parseDiffHunks(otherDiff)
+		selfFiles := parseDiffFiles(diff)
+		otherFiles := parseDiffFiles(otherDiff)
 		lens := make([]int, len(tier0))
 		for i, sec := range tier0 {
 			lens[i] = len(sec.text) + 1
@@ -698,7 +699,7 @@ func prioritizeDiff(diff, otherDiff string, conflictFiles, sharedFiles []string,
 				omitted += len(tier0) - i
 				break
 			}
-			write(focusSection(tier0[i], other[tier0[i].path], avail))
+			write(focusSection(tier0[i], selfFiles[tier0[i].path], otherFiles[tier0[i].path], avail))
 		}
 	} else {
 		for _, sec := range tier0 {
@@ -787,10 +788,70 @@ func splitSectionHunks(text string) (header string, hunks []diffHunk) {
 	return header, append(hunks, diffHunk{text: strings.TrimRight(text[start:], "\n")})
 }
 
-// markConflicting sets hot and focus on a hunk from the base-file line spans
-// the other pull request changes in the same file, by the test
-// DetectHunkConflicts uses.
-func (h *diffHunk) markConflicting(other []lineSpan) {
+// markConflicting sets hot and focus on a hunk using the exact same conflict
+// rule DetectHunkConflicts uses: base-file line spans when the two diffs share
+// compatible base blobs, or cross-base distinctive anchor matching when the
+// base branch moved between their merge bases (c11098).
+func (h *diffHunk) markConflicting(selfBlob string, otherFile parsedDiffFile) {
+	if len(otherFile.hunks) == 0 {
+		return
+	}
+	if blobsCompatible(selfBlob, otherFile.oldBlob) {
+		var otherSpans []lineSpan
+		for _, oh := range otherFile.hunks {
+			otherSpans = append(otherSpans, oh.spans...)
+		}
+		h.markConflictingBySpan(otherSpans)
+		return
+	}
+	// Different base blobs: match using hunkAnchorsConflict just like
+	// detectFileHunkConflict, and focus on the first shared anchor line.
+	selfHunk := scanHunkText(h.text)
+	if len(selfHunk.anchors) == 0 {
+		return
+	}
+	var matchedHunk *parsedHunk
+	for i := range otherFile.hunks {
+		if _, matched := hunkAnchorsConflict(selfHunk, otherFile.hunks[i]); matched {
+			matchedHunk = &otherFile.hunks[i]
+			break
+		}
+	}
+	if matchedHunk == nil {
+		return
+	}
+	h.hot = true
+	head, _, _ := strings.Cut(h.text, "\n")
+	firstAny := -1
+	for off := len(head) + 1; off < len(h.text); {
+		end := strings.IndexByte(h.text[off:], '\n')
+		if end < 0 {
+			end = len(h.text)
+		} else {
+			end += off
+		}
+		line := h.text[off:end]
+		if len(line) > 1 && (line[0] == '-' || line[0] == ' ') {
+			if key := distinctiveAnchor(line[1:]); key != "" {
+				if otherRemoved, ok := matchedHunk.anchors[key]; ok {
+					if line[0] == '-' && otherRemoved {
+						h.focus = off
+						return
+					}
+					if firstAny < 0 {
+						firstAny = off
+					}
+				}
+			}
+		}
+		off = end + 1
+	}
+	if firstAny >= 0 {
+		h.focus = firstAny
+	}
+}
+
+func (h *diffHunk) markConflictingBySpan(other []lineSpan) {
 	head, _, _ := strings.Cut(h.text, "\n")
 	sp, ok := parseHunkOldSpan(head)
 	if !ok || len(other) == 0 {
@@ -861,7 +922,7 @@ func capHunk(h diffHunk, room int) string {
 // omitted-hunk notices; non-conflicting hunks are added back in order while
 // they fit. When room cannot fit the header plus hot hunks, or no hunk can be
 // matched as conflicting, the file is cut cleanly from its top to room bytes.
-func focusSection(sec diffSection, otherSpans []lineSpan, room int) string {
+func focusSection(sec diffSection, selfFile, otherFile parsedDiffFile, room int) string {
 	if room <= 0 {
 		return ""
 	}
@@ -871,7 +932,7 @@ func focusSection(sec diffSection, otherSpans []lineSpan, room int) string {
 	header, hunks := splitSectionHunks(sec.text)
 	var hot []int
 	for i := range hunks {
-		hunks[i].markConflicting(otherSpans)
+		hunks[i].markConflicting(selfFile.oldBlob, otherFile)
 		if hunks[i].hot {
 			hot = append(hot, i)
 		}

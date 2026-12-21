@@ -775,48 +775,102 @@ func TestPROverlapKeepSeparateEscalateAndDismiss(t *testing.T) {
 	})
 }
 
-// TestPROverlapQuotaAwareFallbackToNonClaudeCLI verifies that when Claude is
-// quota-held and a non-Claude runner (codex) is online, reconciliation picks
-// the non-Claude CLI instead of blocking on Claude quota.
+// TestPROverlapQuotaAwareFallbackToNonClaudeCLI verifies that:
+//  1. When ONLY Claude is online and Claude is under an active quota hold,
+//     dispatch defers with next_retry_at set to the quota hold's retryAfter
+//     instead of enqueuing a Claude job (c11099).
+//  2. When Claude is quota-held and a non-Claude runner (codex) is online,
+//     reconciliation picks the non-Claude CLI.
+//  3. When ONLY Claude is online and NOT quota-held, reconciliation dispatches
+//     on Claude.
 func TestPROverlapQuotaAwareFallbackToNonClaudeCLI(t *testing.T) {
-	be := newOverlapEnv(t)
-	yes := true
-	be.runner(be.admin, "codex-box", func(r *RunnerRegistration) {
-		r.CLIs = []RunnerCLI{
-			{Name: "claude", Version: "2.1", SignedIn: &yes},
-			{Name: "codex", Version: "1.0", SignedIn: &yes},
-		}
-	})
-
 	diff := `diff --git a/internal/core/beta.go b/internal/core/beta.go
 --- a/internal/core/beta.go
 +++ b/internal/core/beta.go
 @@ -1,2 +1,3 @@ package core
 +var b = 2
 `
-	setOverlapDiff(be, "50aaa", diff)
-	setOverlapDiff(be, "51bbb", diff)
-	be.pullHook("opened", ForgePR{
-		Number: 50, Title: "PR 50", Author: "claude",
-		Body:    "PR 50\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-		BaseRef: "main", HeadRef: "feat-50", HeadRepo: "me/app", HeadSHA: "50aaa", State: "open",
-	})
-	be.s.Wait()
-	be.pullHook("opened", ForgePR{
-		Number: 51, Title: "PR 51", Author: "claude",
-		Body:    "PR 51\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-		BaseRef: "main", HeadRef: "feat-51", HeadRepo: "me/app", HeadSHA: "51bbb", State: "open",
-	})
-	be.s.Wait()
+	openPair := func(be *bsEnv, nA, nB int, shaA, shaB string) {
+		setOverlapDiff(be, shaA, diff)
+		setOverlapDiff(be, shaB, diff)
+		for _, p := range []ForgePR{
+			{Number: nA, Title: fmt.Sprintf("PR %d", nA), HeadRef: fmt.Sprintf("feat-%d", nA), HeadSHA: shaA},
+			{Number: nB, Title: fmt.Sprintf("PR %d", nB), HeadRef: fmt.Sprintf("feat-%d", nB), HeadSHA: shaB},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+	}
 
-	jobs := overlapReconcileJobs(t, be)
-	if len(jobs) != 1 {
-		t.Fatalf("expected 1 reconcile job, got %d", len(jobs))
-	}
-	aj := overlapJobInput(t, be, jobs[0])
-	if aj.CLI != "codex" {
-		t.Fatalf("reconcile CLI = %q, want codex (avoiding Claude)", aj.CLI)
-	}
+	t.Run("claude_only_quota_held_defers_with_retry_after", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		yes := true
+		be.runner(be.admin, "claude-only-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
+		hold, err := be.s.claudeQuotaHoldFor(be.ctx, be.s.db.R, be.admin.User.ID, be.p.ID)
+		if err != nil || hold == nil || !hold.Until.After(now) {
+			t.Fatalf("expected active Claude quota hold, got hold=%+v err=%v", hold, err)
+		}
+
+		openPair(be, 50, 51, "50aaa", "51bbb")
+		if got := overlapReconcileJobs(t, be); len(got) != 0 {
+			t.Fatalf("c11099: enqueued %d job(s) despite active Claude quota hold", len(got))
+		}
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(50).ID)
+		if err != nil || len(ovs) != 1 {
+			t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+		}
+		if ovs[0].Status != PROverlapStatusDetected {
+			t.Fatalf("status = %q, want detected", ovs[0].Status)
+		}
+		if ovs[0].NextRetryAt == nil || !ovs[0].NextRetryAt.Equal(hold.Until.Truncate(time.Millisecond)) {
+			t.Fatalf("c11099: next_retry_at = %v, want quota hold Until %v", ovs[0].NextRetryAt, hold.Until)
+		}
+	})
+
+	t.Run("claude_quota_held_falls_back_to_codex", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		yes := true
+		be.runner(be.admin, "codex-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: "claude", Version: "2.1", SignedIn: &yes},
+				{Name: "codex", Version: "1.0", SignedIn: &yes},
+			}
+		})
+		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
+		openPair(be, 52, 53, "52aaa", "53bbb")
+		jobs := overlapReconcileJobs(t, be)
+		if len(jobs) != 1 {
+			t.Fatalf("expected 1 reconcile job, got %d", len(jobs))
+		}
+		if aj := overlapJobInput(t, be, jobs[0]); aj.CLI != "codex" {
+			t.Fatalf("reconcile CLI = %q, want codex", aj.CLI)
+		}
+	})
+
+	t.Run("claude_only_without_quota_hold_dispatches", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		yes := true
+		be.runner(be.admin, "claude-free-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		openPair(be, 54, 55, "54aaa", "55bbb")
+		jobs := overlapReconcileJobs(t, be)
+		if len(jobs) != 1 {
+			t.Fatalf("expected 1 reconcile job on claude when unheld, got %d", len(jobs))
+		}
+		if aj := overlapJobInput(t, be, jobs[0]); aj.CLI != "claude" {
+			t.Fatalf("reconcile CLI = %q, want claude", aj.CLI)
+		}
+	})
 }
 
 // TestPROverlapPromptVisibilityWP2352 verifies that reconciliation passes an
@@ -2154,6 +2208,121 @@ func TestPROverlapDispatchCASPreventsDismissResurrectionAndHeadClobber(t *testin
 		if got.Status != PROverlapStatusDetected || got.Stage != proverlap.StageAssess || got.HighHeadSHA != "161ccc" || got.RunnerJobID != 0 {
 			t.Fatalf("stale Stage-2 dispatch clobbered head reset: status=%q stage=%q high_sha=%q job=%d",
 				got.Status, got.Stage, got.HighHeadSHA, got.RunnerJobID)
+		}
+	})
+
+	// c11100: Exercise the actual SQL CAS guard AFTER EnqueueRunnerJob (past
+	// the pre-enqueue snap.matches check) so removing snap.guard() from the
+	// final UPDATE would fail both subtests.
+	t.Run("dismiss_after_enqueue_hits_sql_cas", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		diff := "diff --git a/internal/cas3.go b/internal/cas3.go\n--- a/internal/cas3.go\n+++ b/internal/cas3.go\n@@ -1,2 +1,3 @@\n+func cas3() {}\n"
+		setOverlapDiff(be, "162aaa", diff)
+		setOverlapDiff(be, "163bbb", diff)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []ForgePR{
+			{Number: 162, Title: "PR 162", HeadRef: "feat-162", HeadSHA: "162aaa"},
+			{Number: 163, Title: "PR 163", HeadRef: "feat-163", HeadSHA: "163bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(162).ID)
+		if err != nil || len(ovs) != 1 {
+			t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+		}
+		ovID := ovs[0].ID
+
+		be.runnerOnline()
+		var enqueuedJobID int64
+		be.s.overlapBeforeDispatchCommitHook = func(overlapID, jobID int64) {
+			enqueuedJobID = jobID
+			if _, derr := be.s.DismissPROverlap(be.ctx, be.admin, overlapID, "dismissed right before CAS"); derr != nil {
+				t.Errorf("DismissPROverlap in CAS hook: %v", derr)
+			}
+		}
+		defer func() { be.s.overlapBeforeDispatchCommitHook = nil }()
+
+		if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+			t.Fatalf("dispatchPROverlapReconcile: %v", err)
+		}
+		if enqueuedJobID == 0 {
+			t.Fatal("c11100: expected EnqueueRunnerJob to run before SQL CAS")
+		}
+		got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != PROverlapStatusDismissed || got.RunnerJobID != 0 {
+			t.Fatalf("c11100: SQL CAS allowed dismissed row resurrection: status=%q job=%d", got.Status, got.RunnerJobID)
+		}
+		var jState string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, enqueuedJobID).Scan(&jState); err != nil {
+			t.Fatal(err)
+		}
+		if jState != "cancelled" {
+			t.Fatalf("c11100: orphaned job #%d state = %q, want cancelled", enqueuedJobID, jState)
+		}
+	})
+
+	t.Run("head_reset_after_enqueue_hits_sql_cas", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		diff := "diff --git a/internal/cas4.go b/internal/cas4.go\n--- a/internal/cas4.go\n+++ b/internal/cas4.go\n@@ -1,2 +1,3 @@\n+func cas4() {}\n"
+		setOverlapDiff(be, "164aaa", diff)
+		setOverlapDiff(be, "165bbb", diff)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []ForgePR{
+			{Number: 164, Title: "PR 164", HeadRef: "feat-164", HeadSHA: "164aaa"},
+			{Number: 165, Title: "PR 165", HeadRef: "feat-165", HeadSHA: "165bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(164).ID)
+		if err != nil || len(ovs) != 1 {
+			t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+		}
+		ovID := ovs[0].ID
+
+		be.runnerOnline()
+		var enqueuedJobID int64
+		be.s.overlapBeforeDispatchCommitHook = func(overlapID, jobID int64) {
+			enqueuedJobID = jobID
+			if _, uerr := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET high_head_sha = '165ccc' WHERE id = ?`, overlapID); uerr != nil {
+				t.Errorf("update high_head_sha in CAS hook: %v", uerr)
+			}
+		}
+		defer func() { be.s.overlapBeforeDispatchCommitHook = nil }()
+
+		if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+			t.Fatalf("dispatchPROverlapReconcile: %v", err)
+		}
+		if enqueuedJobID == 0 {
+			t.Fatal("c11100: expected EnqueueRunnerJob to run before SQL CAS")
+		}
+		got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != PROverlapStatusDetected || got.HighHeadSHA != "165ccc" || got.RunnerJobID != 0 {
+			t.Fatalf("c11100: SQL CAS allowed head-reset clobber: status=%q high_sha=%q job=%d", got.Status, got.HighHeadSHA, got.RunnerJobID)
+		}
+		var jState string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, enqueuedJobID).Scan(&jState); err != nil {
+			t.Fatal(err)
+		}
+		if jState != "cancelled" {
+			t.Fatalf("c11100: orphaned job #%d state = %q, want cancelled", enqueuedJobID, jState)
 		}
 	})
 }

@@ -62,6 +62,7 @@ func init() {
 		prAfterCmd,
 		prSupersedeCmd,
 		prDiagnoseCmd,
+		prOverlapsCmd,
 		{name: "dismiss", aliases: []string{"reject"}, args: "ID... -m NOTE [--evidence TEXT]", summary: "dismiss (reject) findings or comments: 👎, a reply, the thread resolved, the reviewer told (281, AUDIT.N like 12.1, c14)",
 			about: `One command does it all: Waypoint reacts 👎, replies with your note, resolves a finding's thread where the forge allows
 and records the verdict, whichever id you give (c14 a review comment, 281 a bot's finding, 12.1 a carried audit finding).

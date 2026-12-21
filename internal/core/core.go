@@ -341,26 +341,28 @@ type Service struct {
 	ranker  rankerState
 	goals   goalState
 
-	sessCache        sessionCache
-	stopWaits        stopWaits
-	shipWaits        shipWaits
-	babysitLocks     keyedLocks
-	overlapLocks     keyedLocks
-	heldBeforeHook   func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads
-	babysitSweep     sweepMark                                                                                  // the babysit sweep that is running, if one is (CheckBabysits)
-	coverLooked      sync.Map
-	heldLooked       sync.Map // by pull request id, its last heldLook (raiseWhileHeld, dispatchRound)
-	shipLocks        keyedLocks
-	branchLocks      namedLocks
-	issueOpenLocks   namedLocks
-	objectiveLocks   keyedLocks
-	objectiveWatched atomic.Int64
-	heldChecks       sync.Map
-	auditLocks       keyedLocks
-	ciBoard          ciBoardCache
-	runnerFaults     runnerFaultLog
-	ciLimits         workflowLimitCache
-	envs             *envRunner
+	sessCache                       sessionCache
+	stopWaits                       stopWaits
+	shipWaits                       shipWaits
+	babysitLocks                    keyedLocks
+	overlapLocks                    keyedLocks
+	overlapPRDispatchLocks          keyedLocks
+	overlapBeforeDispatchCommitHook func(overlapID, jobID int64)                                                               // tests: runs after EnqueueRunnerJob and before the dispatch CAS UPDATE
+	heldBeforeHook                  func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads
+	babysitSweep                    sweepMark                                                                                  // the babysit sweep that is running, if one is (CheckBabysits)
+	coverLooked                     sync.Map
+	heldLooked                      sync.Map // by pull request id, its last heldLook (raiseWhileHeld, dispatchRound)
+	shipLocks                       keyedLocks
+	branchLocks                     namedLocks
+	issueOpenLocks                  namedLocks
+	objectiveLocks                  keyedLocks
+	objectiveWatched                atomic.Int64
+	heldChecks                      sync.Map
+	auditLocks                      keyedLocks
+	ciBoard                         ciBoardCache
+	runnerFaults                    runnerFaultLog
+	ciLimits                        workflowLimitCache
+	envs                            *envRunner
 
 	// Webhook-driven re-reads of a pull request, coalesced (pr_sync.go).
 	prSyncMu    sync.Mutex
