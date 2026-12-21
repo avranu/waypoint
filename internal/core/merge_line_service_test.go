@@ -875,6 +875,12 @@ func TestCandEjectTextNamesTheHeadsAhead(t *testing.T) {
 	if got := se.s.candEjectText(se.ctx, se.pr(7)); got == "" || strings.Contains(got, "heads ahead") {
 		t.Errorf("#7: %q", got)
 	}
+	// The base branch's name is one quoted word of the command (WP-2640).
+	hostile := se.pr(7)
+	hostile.BaseRef = "x;id"
+	if got := se.s.candEjectText(se.ctx, hostile); !strings.Contains(got, "git fetch origin 'x;id' && git merge FETCH_HEAD") {
+		t.Errorf("eject text doesn't quote the base: %q", got)
+	}
 }
 
 // What fails on the base can't be read: that is an error to the line's

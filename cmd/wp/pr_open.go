@@ -1182,12 +1182,12 @@ func (c *cli) mergeBaseIfForkedTwice(base string) {
 		return
 	}
 	if _, err := localGit("rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
-		_, _ = fmt.Fprintf(c.err, "Notice: this branch forks from %s at %d commits, so its diff will show other pull requests' changes, and a merge is already under way here. Finish it, then git merge %s if that merge wasn't of it.\n", base, n, base)
+		_, _ = fmt.Fprintf(c.err, "Notice: this branch forks from %s at %d commits, so its diff will show other pull requests' changes, and a merge is already under way here. Finish it, then git merge %s if that merge wasn't of it.\n", base, n, shellJoin([]string{base}))
 		return
 	}
 	if _, err := localGit("merge", "-q", "--no-edit", base); err != nil {
 		_, _ = localGit("merge", "--abort")
-		_, _ = fmt.Fprintf(c.err, "Notice: this branch forks from %s at %d commits, so its diff will show other pull requests' changes, and merging %s in failed (%v). Resolve that with git merge %s.\n", base, n, base, err, base)
+		_, _ = fmt.Fprintf(c.err, "Notice: this branch forks from %s at %d commits, so its diff will show other pull requests' changes, and merging %s in failed (%v). Resolve that with git merge %s.\n", base, n, base, err, shellJoin([]string{base}))
 		return
 	}
 	_, _ = fmt.Fprintf(c.err, "Merged %s in: this branch forked from it at %d commits, so its diff would have shown other pull requests' changes.\n", base, n)

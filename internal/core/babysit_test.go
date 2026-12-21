@@ -1363,3 +1363,33 @@ func TestBabysitNonInputEnqueueErrorIsNotPermanent(t *testing.T) {
 		t.Fatalf("round = %d, want 1 (normal non-permanent handover path)", b.Round)
 	}
 }
+
+// Git takes shell metacharacters in a base branch's name, so the command a
+// conflicted round's agent is given quotes it (WP-2640).
+func TestBabysitConflictPromptQuotesBaseRef(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	prHook := bsPR
+	prHook.BaseRef = "x;id"
+	be.pullHook("opened", prHook)
+	be.s.Wait()
+	be.drain()
+	pr := be.pr(7)
+	be.start(pr)
+	be.fg.mu.Lock()
+	be.fg.prs[mk(be.f, "me/app", 7)].BaseRef = prHook.BaseRef // a later read of the forge keeps it
+	be.fg.mu.Unlock()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET mergeable = 0, base_ref = ? WHERE id = ?`, prHook.BaseRef, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(mergeCheckingLimit))
+	be.ci(pr.HeadSHA, CheckFailed)
+
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %v: %+v", jobs, be.babysit())
+	}
+	if prompt := be.jobInput(jobs[0]).Prompt; !strings.Contains(prompt, "git fetch origin 'x;id' && git merge FETCH_HEAD") || strings.Contains(prompt, "git fetch origin x;id") {
+		t.Fatalf("prompt doesn't quote the base branch:\n%s", prompt)
+	}
+}

@@ -181,6 +181,20 @@ func refusedRound(b *Babysit, head string) *BabysitRound {
 	return nil
 }
 
+// shWord is v as one shell word of a command someone is told to run, bare when
+// it is plain. Every ref name put into such a command goes through it: whoever
+// pushes a branch chooses its name, and git takes `;`, `$`, `|` and quotes in
+// one (WP-2640).
+func shWord(v string) string {
+	plain := func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._-+:@%,=", r)
+	}
+	if v != "" && strings.IndexFunc(v, func(r rune) bool { return !plain(r) }) < 0 {
+		return v
+	}
+	return shSingleQuote(v)
+}
+
 // shSingleQuote quotes forge-supplied text (a branch name) as one shell word.
 func shSingleQuote(v string) string {
 	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"

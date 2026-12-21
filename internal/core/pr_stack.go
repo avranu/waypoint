@@ -50,11 +50,11 @@ func (s *Service) moveToBase(ctx context.Context, actor *Actor, prID int64, base
 	}
 	if others := s.otherTasks(ctx, actor, prID, task); others != nil {
 		return fmt.Sprintf("#%d is %s's work, so it stays open into %s. To move it anyway: `wp pr edit %d --base %s`.",
-			pr.Number, strings.Join(others, ", "), pr.BaseRef, pr.Number, want), nil
+			pr.Number, strings.Join(others, ", "), pr.BaseRef, pr.Number, shWord(want)), nil
 	}
 	if err := s.EditPullRequest(ctx, actor, pr.ID, EditPRInput{Base: &want}); err != nil {
 		return "", fmt.Errorf("%s#%d is open into %s, not %s, and moving it failed: %w; fix it with wp pr edit %d --base %s",
-			pr.Repo, pr.Number, pr.BaseRef, want, err, pr.Number, want)
+			pr.Repo, pr.Number, pr.BaseRef, want, err, pr.Number, shWord(want))
 	}
 	return fmt.Sprintf("#%d was open into %s; it is now open into %s.", pr.Number, pr.BaseRef, want), nil
 }
@@ -158,7 +158,7 @@ func (s *Service) stackBase(ctx, forgeCtx context.Context, repo *ProjectRepo, he
 			continue
 		}
 		return b, fmt.Sprintf("%s is built on %s, whose pull request #%d is open, so this one opens into %s and shows only its own change. To open it into %s instead: --base %s.",
-			head, b, pr.Number, b, def, def), pr.Number
+			head, b, pr.Number, b, def, shWord(def)), pr.Number
 	}
 	return def, "", 0
 }

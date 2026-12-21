@@ -146,7 +146,7 @@ func (c *cli) printCheckout(key string, wait func() error) {
 		if !handled || tidyReal(at) != tidyReal(dir) {
 			switch {
 			case blockingStackMissing:
-				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto origin/%s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
+				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto %s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, shellJoin([]string{"origin/" + plan.RecommendedBase})))
 			case stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase):
 				// Only emit the stacking note when the active checkout actually sits on
 				// stackBase (audit 2455.7).
@@ -154,7 +154,7 @@ func (c *cli) printCheckout(key string, wait func() error) {
 					notes = append(notes, note)
 				}
 			case stackBase != "" && hasBlockingStackBase(plan):
-				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto origin/%s before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
+				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto %s before making changes.", plan.RecommendedBase, plan.StackReason, at, shellJoin([]string{"origin/" + plan.RecommendedBase})))
 			}
 		}
 		if !handled {

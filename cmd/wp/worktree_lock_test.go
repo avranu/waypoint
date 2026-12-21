@@ -444,3 +444,16 @@ func TestNextLockedWorktree(t *testing.T) {
 	}
 
 }
+
+// The commands an agent is told to run quote a ref name, whose characters
+// whoever pushed the branch chose (WP-2640).
+func TestSuggestedCommandsQuoteRefNames(t *testing.T) {
+	got := continuation{slug: "s", branch: "x;id-2", from: "x;id"}.command()
+	if !strings.Contains(got, "`wp worktree s --branch 'x;id-2' --from 'x;id'`") {
+		t.Errorf("continuation command = %q", got)
+	}
+	pl := &core.PipelinePreTaskPlan{RecommendedBase: "x;id", StackReason: "why"}
+	if got := stackNoteForWorktree(pl, true); !strings.Contains(got, "ship with --base 'x;id'.") {
+		t.Errorf("stack note = %q", got)
+	}
+}
