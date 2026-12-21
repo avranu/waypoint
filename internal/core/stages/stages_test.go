@@ -930,7 +930,7 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 		t.Fatalf("R-675: automated blind failed status guidance must direct to wp ship --review, got %q", guideFailed)
 	}
 	personFailedRuns := slices.Clone(failedRuns)
-	personFailedRuns[0].Reflexion = []ReflexionEntry{{Round: 3, Model: "person:jess", Findings: 1, Notes: []string{"Reject"}}}
+	personFailedRuns[0].Reflexion = []ReflexionEntry{{Round: 3, Model: "person:robin", Findings: 1, Notes: []string{"Reject"}}}
 	personVis := personFailedRuns[0]
 	personVis.ActionHint = ComputeActionHint(personFailedRuns, personVis)
 	if personVis.ActionHint != ActionHintPersonStop {
