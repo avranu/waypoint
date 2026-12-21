@@ -871,7 +871,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		a.Title += " (" + excerpt(strings.Join(a.Paths, ", "), 60) + ")"
 	}
 	for _, r := range []string{a.Ref, a.Base} {
-		if r != "" && (!gitRefRE.MatchString(r) || strings.Contains(r, "..")) {
+		if r != "" && !validGitRef(r) {
 			return nil, nil, invalid("%q isn't a branch, tag or commit", r)
 		}
 	}
@@ -4307,7 +4307,7 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 		return nil, err
 	}
 	if ownReport(a) {
-		return nil, invalid("audit #%d is a session's report of its own review: there is no model to ask again. Audit the branch instead (`wp audit branch %s`)", a.ID, a.Ref)
+		return nil, invalid("audit #%d is a session's report of its own review: there is no model to ask again. Audit the branch instead (`wp audit branch %s`)", a.ID, shWord(a.Ref))
 	}
 	if a.Status == AuditCancelled && a.RequeuedAs == nil && a.Purpose == "" && a.PRID != nil && *a.PRID != 0 && strings.HasPrefix(a.requestKey, "pr-audit:") {
 		if repl, handled, rerr := s.rerunCancelledPRAudit(ctx, actor, a, via); handled {

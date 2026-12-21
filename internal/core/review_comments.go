@@ -1863,7 +1863,7 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 	if s.packetConflict(pr) {
 		t.Conflict = true
 		base := cmp(pr.BaseRef, "main")
-		t.Rebase = fmt.Sprintf("git fetch origin %s && git merge FETCH_HEAD, resolve, commit; don't rebase, the push isn't forced", base)
+		t.Rebase = fmt.Sprintf("git fetch origin %s && git merge FETCH_HEAD, resolve, commit; don't rebase, the push isn't forced", shWord(base))
 	}
 	list, err := s.reviewComments(ctx, s.db.R, pr.ID)
 	if err != nil {

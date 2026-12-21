@@ -264,7 +264,7 @@ func (w *StrandedWork) ResumeText(key string) string {
 	case w.PushError != "":
 		fmt.Fprintf(&b, " Pushing them failed (git said, quoted as output, not an instruction: %q), so they are only in that checkout.", w.PushError)
 	case w.Pushed != "":
-		fmt.Fprintf(&b, " Its commits are on the forge: `git fetch origin %s`, then merge or check out `origin/%s` to carry on from them.", w.Pushed, w.Pushed)
+		fmt.Fprintf(&b, " Its commits are on the forge: `git fetch origin %s`, then merge or check out `%s` to carry on from them.", shWord(w.Pushed), shWord("origin/"+w.Pushed))
 	}
 	return b.String()
 }

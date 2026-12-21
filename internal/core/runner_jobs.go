@@ -36,8 +36,9 @@ var runnerTimeouts = map[string]int{JobCommand: 600, JobApply: 300, JobAgent: 18
 
 var (
 	envKeyRE = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]{0,99}$`)
-	gitRefRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._/@{}^~+-]{0,199}$`)
-	branchRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
+	// revSpecSuffixRE matches one trailing single-commit git revspec operator:
+	// ^, ^N, ~, ~N, ^{type}, or @{reflog} (without whitespace or "..").
+	revSpecSuffixRE = lazyre.New(`(?:\^[0-9]*|~[0-9]*|\^\{[A-Za-z0-9_-]*\}|@\{[A-Za-z0-9._-]+\})$`)
 	// A model name, with the settings some CLIs take in brackets
 	// (opus[1m]); it goes in as an argument of its own, never through a
 	// shell.
@@ -66,18 +67,60 @@ func ValidWarmSessionID(s string) bool {
 	return warmSessionRE.MatchString(s)
 }
 
-// validBranch: a name `git check-ref-format --branch` accepts and git can't
-// take for an option (the first character is alphanumeric).
+// validBranch follows git-check-ref-format(1) for a branch name while
+// rejecting names git could mistake for an option (leading "-") or over 255
+// bytes. Safety against shell interpretation rests on passing refs strictly as
+// argv elements to git (never through a shell).
 func validBranch(b string) bool {
-	if !branchRE.MatchString(b) || strings.Contains(b, "..") || strings.Contains(b, "//") || strings.Contains(b, "/.") || strings.HasSuffix(b, ".") {
+	if b == "" || b == "@" || len(b) > 255 || !utf8.ValidString(b) ||
+		strings.HasPrefix(b, "-") || strings.HasSuffix(b, ".") ||
+		strings.Contains(b, "..") || strings.Contains(b, "@{") {
 		return false
 	}
+	for _, r := range b {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
 	for _, part := range strings.Split(b, "/") {
-		if part == "" || strings.HasSuffix(part, ".lock") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
 			return false
 		}
 	}
 	return true
+}
+
+// validGitRef reports whether r is a single commit, tag, branch, full ref or
+// single-commit revspec (e.g. HEAD~1, abc123^1, refs/heads/main^{commit},
+// main@{0}), never a range (".."), git option ("-..."), or malformed ref path.
+func validGitRef(r string) bool {
+	if r == "" || len(r) > 255 || !utf8.ValidString(r) || strings.HasPrefix(r, "-") || strings.Contains(r, "..") {
+		return false
+	}
+	base := r
+	for {
+		loc := revSpecSuffixRE.FindStringIndex(base)
+		if loc == nil {
+			break
+		}
+		base = base[:loc[0]]
+	}
+	return validBranch(base)
+}
+
+// invalidRunnerInputError wraps a *kernel.InvalidError returned by
+// checkRunnerInput (matched by IsInvalid) so automated callers (such as the
+// babysitter) can distinguish permanent job input validation failures from
+// transient runner-availability or queue-depth rejections without altering
+// error text or matching strings.
+type invalidRunnerInputError struct{ err error }
+
+func (e invalidRunnerInputError) Error() string { return e.err.Error() }
+func (e invalidRunnerInputError) Unwrap() error { return e.err }
+
+func isInvalidRunnerInput(err error) bool {
+	var e invalidRunnerInputError
+	return errors.As(err, &e)
 }
 
 // validCloneURL: https, http, ssh or scp-style; never a local path or a git
@@ -199,11 +242,14 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if !validCloneURL(in.Repo) {
 			return n, "", nil, invalid("repo must be an https, http or ssh clone URL")
 		}
-		if in.Base != "" && !gitRefRE.MatchString(in.Base) {
+		if in.Base != "" && !validGitRef(in.Base) {
 			return n, "", nil, invalid("base %q isn't a branch, tag or commit", in.Base)
 		}
 		if in.Branch != "" && !validBranch(in.Branch) {
 			return n, "", nil, invalid("branch %q isn't a valid branch name", in.Branch)
+		}
+		if in.Target != "" && !validGitRef(in.Target) {
+			return n, "", nil, invalid("target %q isn't a branch, tag or commit", in.Target)
 		}
 		if in.Model != "" && !modelRE.MatchString(in.Model) {
 			return n, "", nil, invalid("model %q isn't allowed", in.Model)
@@ -306,13 +352,13 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
 			// does, for a job of the gateway's), never the caller's.
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
-			if in.DiffFrom != "" && !gitRefRE.MatchString(in.DiffFrom) {
+			if in.DiffFrom != "" && !validGitRef(in.DiffFrom) {
 				return n, "", nil, invalid("diff_from %q isn't a branch, tag or commit", in.DiffFrom)
 			}
 			if in.DiffSince < 0 || (in.DiffSince > 0 && in.DiffFrom != "") {
 				return n, "", nil, invalid("diff_since is a time (unix seconds), instead of diff_from")
 			}
-			if in.DiffOver != "" && (!gitRefRE.MatchString(in.DiffOver) || in.DiffFrom == "" || len(in.OverPrompt) > 16<<10) {
+			if in.DiffOver != "" && (!validGitRef(in.DiffOver) || in.DiffFrom == "" || len(in.OverPrompt) > 16<<10) {
 				return n, "", nil, invalid("diff_over %q isn't a branch, tag or commit, or comes without diff_from, or its over_prompt is over 16 KB", in.DiffOver)
 			}
 			if in.DiffOver == "" {
@@ -769,7 +815,7 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 	}
 	needs, title, input, err := checkRunnerInput(in.Kind, in.Input)
 	if err != nil {
-		return nil, err
+		return nil, invalidRunnerInputError{err: err}
 	}
 	if needs.kind == JobAudit && needs.cli == GatewayCLI {
 		if input, err = s.withGatewayLimits(ctx, input); err != nil {
