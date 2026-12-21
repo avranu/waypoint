@@ -151,7 +151,7 @@ func TestReviewRoundAuditFirst(t *testing.T) {
 		t.Fatalf("step = %+v", st)
 	}
 	ra, au := a.roundAuditRow(roundID)
-	if got := strings.Join(au.Models, " "); got != "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit" {
+	if got := strings.Join(au.Models, " "); got != "cursor/grok-4.7-medium gateway/audit" {
 		t.Fatalf("the round's audit asks %s", got)
 	}
 	a.s.Wait()
@@ -243,21 +243,19 @@ func TestReviewRoundWithoutAGateway(t *testing.T) {
 	id := a.step().reviewID.Int64
 	a.tick(61 * time.Second)
 	ra, au := a.roundAuditRow(id)
-	if got := strings.Join(au.Models, " "); got != "cursor/grok-4.7-high cursor/grok-4.7-medium" {
+	if got := strings.Join(au.Models, " "); got != "cursor/grok-4.7-medium" {
 		t.Fatalf("the round's audit asks %s", got)
 	}
-	for range 2 {
-		a.s.Wait()
-		w := a.poll(a.admin, box, RunnerPoll{})
-		if w.Job == nil || w.Job.Kind != JobAudit {
-			t.Fatalf("no audit job: %+v", w.Job)
-		}
-		if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{State: "failed", Error: "cursor-agent reported an error: 502 Bad Gateway"}); err != nil {
-			t.Fatal(err)
-		}
-		a.s.Wait()
-		a.s.Wait()
+	a.s.Wait()
+	w := a.poll(a.admin, box, RunnerPoll{})
+	if w.Job == nil || w.Job.Kind != JobAudit {
+		t.Fatalf("no audit job: %+v", w.Job)
 	}
+	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{State: "failed", Error: "cursor-agent reported an error: 502 Bad Gateway"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	a.s.Wait()
 	a.tick(time.Second)
 	ra2, _ := a.roundAuditRow(id)
 	if ra2.id != ra.id || ra2.alt != "" || !strings.Contains(ra2.note, "Grok's audit #") {
@@ -384,7 +382,7 @@ func TestReviewRoundGatewayFails(t *testing.T) {
 	}
 	a.tick(time.Second)
 	ra, au := a.roundAuditRow(id)
-	if au.Status != AuditFailed || len(au.Attempts) != 3 || ra.alt != "" || !strings.Contains(ra.note, "Another model's audit #") {
+	if au.Status != AuditFailed || len(au.Attempts) != 2 || ra.alt != "" || !strings.Contains(ra.note, "Another model's audit #") {
 		t.Fatalf("round = %+v, audit = %s %+v", ra, au.Status, au.Attempts)
 	}
 	if len(a.jobs) != 0 {
@@ -950,8 +948,8 @@ func TestReviewRoundAfterACursorAudit(t *testing.T) {
 }
 
 // todaysDefaultModels is a stored audit's models when nobody named any, on a
-// Waypoint with a gateway (WP-1725).
-const todaysDefaultModels = `[{"cli":"cursor","model":"grok-4.7-high"},{"cli":"cursor","model":"grok-4.7-medium"},{"cli":"gateway","model":"audit"}]`
+// Waypoint with a gateway (WP-1725, WP-2570).
+const todaysDefaultModels = `[{"cli":"cursor","model":"grok-4.7-medium"},{"cli":"gateway","model":"audit"}]`
 
 // Whether a pull request's own audit that failed is followed by the round's
 // own: not when it asked every model the round's would, at the round's bar;
@@ -996,7 +994,7 @@ func TestReviewRoundAsksItsOwnAuditAfterAnother(t *testing.T) {
 			if again := ra.id != theirs; again != c.again {
 				t.Fatalf("the round's own audit asked: %v, want %v (round %+v)", again, c.again, ra)
 			}
-			if c.again && (au == nil || au.Purpose != AuditReview || strings.Join(au.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit") {
+			if c.again && (au == nil || au.Purpose != AuditReview || strings.Join(au.Models, " ") != "cursor/grok-4.7-medium gateway/audit") {
 				t.Fatalf("the round's own audit = %+v", au)
 			}
 		})
@@ -1023,25 +1021,23 @@ func TestReviewRoundAsksCursorFirst(t *testing.T) {
 	if st := a.step(); st.reason != WaitAudit || !strings.Contains(st.detail, "Grok's audit") {
 		t.Fatalf("step = %+v", st)
 	}
-	for _, want := range []string{"grok-4.7-high", "grok-4.7-medium"} {
-		w := a.poll(a.admin, cursor, RunnerPoll{})
-		if w.Job == nil || w.Job.Kind != JobAudit {
-			t.Fatalf("no audit job for Cursor (%s): %+v", want, w.Job)
-		}
-		if job := agentJobOf(t, w.Job); job.CLI != "cursor" || job.Model != want {
-			t.Fatalf("the round's job = %s/%s, want cursor/%s", job.CLI, job.Model, want)
-		}
-		if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{State: "failed", Error: "You've hit your usage limit"}); err != nil {
-			t.Fatal(err)
-		}
-		a.s.Wait()
-		a.s.Wait()
+	w := a.poll(a.admin, cursor, RunnerPoll{})
+	if w.Job == nil || w.Job.Kind != JobAudit {
+		t.Fatalf("no audit job for Cursor: %+v", w.Job)
 	}
-	w := a.poll(a.admin, box, RunnerPoll{})
+	if job := agentJobOf(t, w.Job); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
+		t.Fatalf("the round's job = %s/%s, want cursor/grok-4.7-medium", job.CLI, job.Model)
+	}
+	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{State: "failed", Error: "You've hit your usage limit"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	a.s.Wait()
+	w = a.poll(a.admin, box, RunnerPoll{})
 	if w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 		t.Fatalf("the gateway wasn't asked after Cursor: %+v", w.Job)
 	}
-	if _, au := a.roundAuditRow(id); au.Status != AuditRunning || len(au.Attempts) != 2 || au.Attempts[0].Outcome != "spent" {
+	if _, au := a.roundAuditRow(id); au.Status != AuditRunning || len(au.Attempts) != 1 || au.Attempts[0].Outcome != "spent" {
 		t.Fatalf("audit = %s %+v", au.Status, au.Attempts)
 	}
 }

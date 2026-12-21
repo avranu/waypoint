@@ -33,6 +33,14 @@ func textResponse(s string) rawResponse {
 
 func wantsJSON(r *http.Request) bool { return r.URL.Query().Get("format") == "json" }
 
+// wantsSections reports whether the CLI asked for structured task sections
+// instead of flat prose (X-Waypoint-Sections: 1). Older servers ignore the
+// header and return plain text; newer servers emit JSON sections directly so
+// the CLI never has to reverse-parse natural-language prose back into chunks.
+func wantsSections(r *http.Request) bool {
+	return !wantsJSON(r) && r.Header.Get("X-Waypoint-Sections") == "1"
+}
+
 func (s *Server) agentIndex(w http.ResponseWriter, r *http.Request) (any, error) {
 	t, _ := agentHelp("index")
 	return textResponse(t), nil
@@ -107,7 +115,11 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 	if t == nil {
 		return textResponse("Nothing to do: no open task for an agent like you.\n" + note), nil
 	}
-	return textResponse(agentTaskText(t, s.taskTextFor(r, t, !q.Peek && s.onlyClaim(r, t))) + note + warningText(warning)), nil
+	opts := s.taskTextFor(r, t, !q.Peek && s.onlyClaim(r, t))
+	if wantsSections(r) {
+		return agentTaskSectionsResponse(t, opts, note, warning), nil
+	}
+	return textResponse(agentTaskText(t, opts) + note + warningText(warning)), nil
 }
 
 // sessionHint reads what the CLI says about the session a take comes from
@@ -186,34 +198,100 @@ func (s *Server) taskTextFor(r *http.Request, t *core.AgentTask, keyless bool) t
 	return o
 }
 
+// TaskSection is one logical section of an agent task response, emitted
+// directly by the server so the CLI's output compiler never has to reverse-
+// parse serialized prose back into sections.
+type TaskSection struct {
+	Kind    string `json:"kind"`
+	Raw     string `json:"raw"`
+	Compact string `json:"compact,omitempty"`
+	Key     string `json:"key,omitempty"`
+}
+
+// taskSectionsPayload is the structured response sent when the CLI passes
+// X-Waypoint-Sections: 1 on /agent/next, /agent/batch, or /agent/take/{key}.
+type taskSectionsPayload struct {
+	Key      string        `json:"key"`
+	Keys     []string      `json:"keys,omitempty"`
+	Closing  string        `json:"closing,omitempty"`
+	Sections []TaskSection `json:"sections"`
+}
+
+func agentTaskSectionsResponse(t *core.AgentTask, o taskText, note, warning string) taskSectionsPayload {
+	secs, closing := agentTaskSections(t, o)
+	if w := note + warningText(warning); w != "" {
+		secs = append(secs, TaskSection{Kind: "warnings", Raw: w})
+	}
+	keys := make([]string, 0, 1+len(t.Related))
+	keys = append(keys, t.Issue.Key)
+	for _, r := range t.Related {
+		keys = append(keys, r.Key)
+	}
+	return taskSectionsPayload{
+		Key:      t.Issue.Key,
+		Keys:     keys,
+		Closing:  closing,
+		Sections: secs,
+	}
+}
+
 // agentTaskText is everything an agent needs to start, compactly.
+// Implemented by concatenating agentTaskSections so structured and plain-text
+// responses are guaranteed to stay byte-for-byte identical.
 func agentTaskText(t *core.AgentTask, o taskText) string {
-	d := t.Issue
+	secs, closing := agentTaskSections(t, o)
 	var b strings.Builder
+	for _, sec := range secs {
+		b.WriteString(sec.Raw)
+	}
+	if closing != "" {
+		b.WriteString("\n" + closing + "\n")
+	}
+	return b.String()
+}
+
+// agentTaskSections builds the ordered logical sections of an agent task
+// response plus its closing paragraph directly from structured domain data.
+func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, closing string) {
+	d := t.Issue
+	now := time.Now()
+	emit := func(sec TaskSection) {
+		if sec.Raw != "" {
+			sections = append(sections, sec)
+		}
+	}
+
+	// Core title/provenance/safety/risk block (small, always highest priority).
+	var titleBuf strings.Builder
 	for _, k := range t.Skipped {
-		fmt.Fprintf(&b, "(Passed over %s.)\n", k)
+		fmt.Fprintf(&titleBuf, "(Passed over %s.)\n", k)
 	}
 	switch {
 	case o.Assigned:
-		fmt.Fprintf(&b, "Autopilot assigned %s to you: %q %s\n", d.Key, d.Title, provenance(d, false))
+		fmt.Fprintf(&titleBuf, "Autopilot assigned %s to you: %q %s\n", d.Key, d.Title, provenance(d, false))
 	case o.StartedBy != "":
-		fmt.Fprintf(&b, "%s started this session for %s: %q %s\n", o.StartedBy, d.Key, d.Title, provenance(d, false))
+		fmt.Fprintf(&titleBuf, "%s started this session for %s: %q %s\n", o.StartedBy, d.Key, d.Title, provenance(d, false))
 	default:
 		if t.Resumed {
-			b.WriteString("(You already hold this task.)\n")
+			titleBuf.WriteString("(You already hold this task.)\n")
 		}
-		fmt.Fprintf(&b, "%s %q %s\n", d.Key, d.Title, provenance(d, false))
+		fmt.Fprintf(&titleBuf, "%s %q %s\n", d.Key, d.Title, provenance(d, false))
 	}
 	if o.Assigned {
-		b.WriteString(core.AutopilotSessionNote + "\n")
+		titleBuf.WriteString(core.AutopilotSessionNote + "\n")
 	}
-	b.WriteString(writtenLine(d, true, time.Now()))
+	titleBuf.WriteString(writtenLine(d, true, now))
 	// No release hash here: this answer clips the description and comments,
 	// and the hash says a person read all of them (WP-1361).
-	b.WriteString(safetyLine(d, false))
-	b.WriteString(riskLine(d, true))
-	b.WriteString(goalLine(d))
-	b.WriteString(crossLine(d))
+	titleBuf.WriteString(safetyLine(d, false))
+	titleBuf.WriteString(riskLine(d, true))
+	emit(TaskSection{Kind: "head_title", Raw: titleBuf.String()})
+
+	emit(TaskSection{Kind: "goal", Raw: goalLine(d)})
+
+	// Secondary header metadata, objective progress, resume info, attachments.
+	var metaBuf strings.Builder
+	metaBuf.WriteString(crossLine(d))
 	var meta []string
 	switch {
 	case t.Why != "" && t.Why != core.WhyBoardOrder:
@@ -244,52 +322,108 @@ func agentTaskText(t *core.AgentTask, o taskText) string {
 		meta = append(meta, fmt.Sprintf("part of: %s %s", d.Parent.Key, d.Parent.Title))
 	}
 	if len(meta) > 0 {
-		b.WriteString(strings.Join(meta, " · ") + "\n")
+		metaBuf.WriteString(strings.Join(meta, " · ") + "\n")
 	}
-	b.WriteString(core.ObjectiveText(d.Objective, true, time.Now()))
+	metaBuf.WriteString(core.ObjectiveText(d.Objective, true, now))
 	if t.Resume != nil {
-		b.WriteString(t.Resume.ResumeText(d.Key) + "\n")
+		metaBuf.WriteString(t.Resume.ResumeText(d.Key) + "\n")
 	}
 	if n := len(d.Files); n > 0 {
-		fmt.Fprintf(&b, "Attachments: %d — wp files %s saves them to view\n", n, d.Key)
+		fmt.Fprintf(&metaBuf, "Attachments: %d — wp files %s saves them to view\n", n, d.Key)
 	}
+	emit(TaskSection{Kind: "head_meta", Raw: metaBuf.String()})
+
 	own := 0
 	if desc := strings.TrimSpace(d.Description); desc != "" {
 		desc = core.ClipText(desc, 4000, "… (truncated; GET /api/v1/issues/"+d.Key+" for all)")
 		own = len(desc)
-		b.WriteString("\n" + desc + "\n")
+		emit(TaskSection{Kind: "desc", Raw: "\n" + desc + "\n"})
 	}
 	comments := taskComments(d.Key, t.Comments)
-	b.WriteString(comments)
-	b.WriteString(parentSection(d, t.ParentText, own+len(comments)))
+	emit(TaskSection{Kind: "comments", Raw: comments})
+
+	if parentRaw := parentSection(d, t.ParentText, own+len(comments)); parentRaw != "" {
+		compact := ""
+		if d.Parent != nil && !strings.Contains(parentRaw, "(Its description is in `wp show ") {
+			ptr := fmt.Sprintf("\nPart of %s %q:\n(Parent description omitted; `wp show %s` has it.)\n", d.Parent.Key, d.Parent.Title, d.Parent.Key)
+			if len(ptr) < len(parentRaw) {
+				compact = ptr
+			}
+		}
+		pKey := ""
+		if d.Parent != nil {
+			pKey = d.Parent.Key
+		}
+		emit(TaskSection{Kind: "parent", Raw: parentRaw, Compact: compact, Key: pKey})
+	}
+
+	var stageBuf strings.Builder
 	if t.StagePrompt != "" {
-		b.WriteString("\n" + t.StagePrompt)
+		stageBuf.WriteString("\n" + t.StagePrompt)
 	} else if t.Step != nil {
 		if t.Step.Blind {
-			fmt.Fprintf(&b, "\nDeliverable: %s\n", t.Step.Name)
+			fmt.Fprintf(&stageBuf, "\nDeliverable: %s\n", t.Step.Name)
 		} else {
-			fmt.Fprintf(&b, "\nStep %d/%d of %s: %s\n", t.StepNo, len(t.Workflow.Steps), t.Workflow.Name, t.Step.Name)
+			fmt.Fprintf(&stageBuf, "\nStep %d/%d of %s: %s\n", t.StepNo, len(t.Workflow.Steps), t.Workflow.Name, t.Step.Name)
 		}
 		if t.Step.Instructions != "" {
-			b.WriteString(t.Step.Instructions + "\n")
+			stageBuf.WriteString(t.Step.Instructions + "\n")
 		}
 		if t.Step.DoneCondition != "" {
-			b.WriteString("Done condition: " + t.Step.DoneCondition + "\n")
+			stageBuf.WriteString("Done condition: " + t.Step.DoneCondition + "\n")
 		}
 	}
+	emit(TaskSection{Kind: "stage", Raw: stageBuf.String()})
+
 	if len(d.Children) > 0 {
-		b.WriteString("\nSub-tasks:\n")
+		var subBuf strings.Builder
+		subBuf.WriteString("\nSub-tasks:\n")
+		childKeys := make([]string, 0, len(d.Children))
+		seen := map[string]bool{}
 		for _, c := range d.Children {
-			fmt.Fprintf(&b, "  %s %s [%s]\n", c.Key, c.Title, c.Status.Name)
+			fmt.Fprintf(&subBuf, "  %s %s [%s]\n", c.Key, c.Title, c.Status.Name)
+			if !seen[c.Key] {
+				seen[c.Key] = true
+				childKeys = append(childKeys, c.Key)
+			}
 		}
+		raw := subBuf.String()
+		compact := fmt.Sprintf("\nSub-tasks: %s (wp show %s for titles)\n", strings.Join(childKeys, ", "), d.Key)
+		if len(compact) >= len(raw) {
+			compact = ""
+		}
+		emit(TaskSection{Kind: "subtasks", Raw: raw, Compact: compact})
 	}
-	b.WriteString(relatedText(d.Relations, t.Named, time.Now()))
+
+	if relRaw := relatedText(d.Relations, t.Named, now); relRaw != "" {
+		var relKeys []string
+		seen := map[string]bool{}
+		for _, r := range d.Relations {
+			if !seen[r.Issue.Key] {
+				seen[r.Issue.Key] = true
+				relKeys = append(relKeys, r.Issue.Key)
+			}
+		}
+		for _, i := range t.Named {
+			if !seen[i.Key] {
+				seen[i.Key] = true
+				relKeys = append(relKeys, i.Key)
+			}
+		}
+		compact := fmt.Sprintf("\nRelated: %s (`wp show KEY1 KEY2...` for titles/details)\n", strings.Join(relKeys, ", "))
+		if len(compact) >= len(relRaw) {
+			compact = ""
+		}
+		emit(TaskSection{Kind: "related", Raw: relRaw, Compact: compact})
+	}
+
+	var pdBuf strings.Builder
 	if len(d.Pages) > 0 {
 		var pages []string
 		for _, p := range d.Pages {
 			pages = append(pages, pageRefText(p))
 		}
-		b.WriteString("Pages: " + strings.Join(pages, "; ") + "\n")
+		pdBuf.WriteString("Pages: " + strings.Join(pages, "; ") + "\n")
 	}
 	if len(t.Design) > 0 {
 		var notes []string
@@ -303,19 +437,40 @@ func agentTaskText(t *core.AgentTask, o taskText) string {
 			}
 			notes = append(notes, s)
 		}
-		b.WriteString("Design: " + strings.Join(notes, "; ") + "\n")
+		pdBuf.WriteString("Design: " + strings.Join(notes, "; ") + "\n")
 	}
-	b.WriteString(nearbyText(t.Nearby))
-	if len(t.Related) > 0 {
-		b.WriteString("\nAlso claimed for you:\n")
-		for _, i := range t.Related {
-			b.WriteString("  " + issueLine(i) + "\n")
+	emit(TaskSection{Kind: "pages_design", Raw: pdBuf.String()})
+
+	if nearRaw := nearbyText(t.Nearby); nearRaw != "" {
+		var nearKeys []string
+		seen := map[string]bool{}
+		for _, h := range t.Nearby {
+			k := oneLine(h.Ref)
+			if k != "" && !seen[k] {
+				seen[k] = true
+				nearKeys = append(nearKeys, k)
+			}
 		}
+		compact := fmt.Sprintf("\nIn progress nearby: %s (`wp graph %s` for details)\n", strings.Join(nearKeys, ", "), d.Key)
+		if len(compact) >= len(nearRaw) {
+			compact = ""
+		}
+		emit(TaskSection{Kind: "nearby", Raw: nearRaw, Compact: compact})
 	}
+
+	if len(t.Related) > 0 {
+		var batchBuf strings.Builder
+		batchBuf.WriteString("\nAlso claimed for you:\n")
+		for _, i := range t.Related {
+			batchBuf.WriteString("  " + issueLine(i) + "\n")
+		}
+		emit(TaskSection{Kind: "batch", Raw: batchBuf.String()})
+	}
+
 	if t.StructuredStage == nil || t.StructuredFinalStage {
-		b.WriteString("\n" + taskClosing(d, o, time.Now()) + "\n")
+		closing = taskClosing(d, o, now)
 	}
-	return b.String()
+	return sections, closing
 }
 
 // A sub-task's answer carries its parent's description after its own text

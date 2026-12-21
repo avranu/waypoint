@@ -42,7 +42,7 @@ func init() {
 			{Name: "base", Label: "Against", Type: PTemplate, Advanced: true, Placeholder: "main", Help: "What a branch is compared with (empty: the default branch)."},
 			{Name: "repo", Label: "Repository", Type: PRepo, Advanced: true, Placeholder: "owner/name", Help: "Leave empty for the project's repository."},
 			{Name: "instructions", Label: "Look for", Type: PTemplate, Default: DefaultAuditInstructions, Help: "A sentence is plenty. Wrap outside text in {{untrusted …}}."},
-			{Name: "models", Label: "CLI and model", Type: PAgents, Advanced: true, Help: "Tried in order when one is busy, out of usage or down. Empty: Grok 4.7 (high, then medium) through Cursor on a runner, then the model the gateway picks for audits; Grok through Cursor alone on a Waypoint with no LLM gateway."},
+			{Name: "models", Label: "CLI and model", Type: PAgents, Advanced: true, Help: "Tried in order when one is busy, out of usage or down. Empty: Grok 4.7 through Cursor on a runner, then the model the gateway picks for audits; Grok through Cursor alone on a Waypoint with no LLM gateway."},
 			{Name: "comment", Label: "Post a pull request's audit on it", Type: PBool, Default: true},
 			{Name: "fix", Label: "Have Claude check and fix the findings", Type: PBool, Default: false,
 				Help: "Makes a low-priority task for Claude to check each finding against the code and fix the real ones."},

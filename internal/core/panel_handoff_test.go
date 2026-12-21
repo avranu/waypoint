@@ -231,13 +231,15 @@ func TestPanelSynthesizerFallbackWhenGatewayRateLimitedWithConfirmedLeads(t *tes
 		})
 		gatewayJob := func() *RunnerClaim {
 			t.Helper()
-			ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
-			ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
-			c := ae.takeOn(box)
-			if job := agentJobOf(t, c); job.CLI != GatewayCLI {
-				t.Fatalf("expected gateway job, got %+v", job)
+			for range 4 {
+				c := ae.takeOn(box)
+				if job := agentJobOf(t, c); job.CLI == GatewayCLI {
+					return c
+				}
+				ae.finish(c.ID, "failed", map[string]any{}, "out of usage")
 			}
-			return c
+			t.Fatal("did not reach gateway job")
+			return nil
 		}
 		return ae, box, gatewayJob
 	}

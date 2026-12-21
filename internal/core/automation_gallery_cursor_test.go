@@ -27,7 +27,7 @@ func TestDailyGrokAuditBecomesATaskForClaude(t *testing.T) {
 	run := day(2)
 	claim := ae.take()
 	in := agentJobOf(t, claim)
-	if claim.Kind != JobAudit || in.CLI != "cursor" || in.Model != "grok-4.7-high" || in.Permission != AgentRead || in.Branch != "" || in.JSONSchema == "" ||
+	if claim.Kind != JobAudit || in.CLI != "cursor" || in.Model != "grok-4.7-medium" || in.Permission != AgentRead || in.Branch != "" || in.JSONSchema == "" ||
 		!strings.Contains(in.Prompt, "Focus: security: missing or wrong access checks") {
 		t.Fatalf("audit job = %s %+v", claim.Kind, in)
 	}
@@ -44,7 +44,7 @@ func TestDailyGrokAuditBecomesATaskForClaude(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(task.Title, "Check audit #") || task.Agent != "claude" || task.TextAgent != "cursor/grok-4.7-high" || !task.Unreviewed ||
+	if !strings.HasPrefix(task.Title, "Check audit #") || task.Agent != "claude" || task.TextAgent != "cursor/grok-4.7-medium" || !task.Unreviewed ||
 		PriorityName(task.Priority) != "low" || len(task.Labels) != 1 || task.Labels[0].Name != "audit" {
 		t.Errorf("task = %q agent %q text %q unreviewed %v priority %d labels %+v", task.Title, task.Agent, task.TextAgent, task.Unreviewed, task.Priority, task.Labels)
 	}
@@ -71,11 +71,9 @@ func TestDailyGrokAuditBecomesATaskForClaude(t *testing.T) {
 	}
 
 	run = day(4)
-	for range 2 {
-		claim = ae.take()
-		ae.finish(claim.ID, "failed", map[string]any{}, "cursor-agent reported an error: You've hit your usage limit for Cursor models")
-		ae.work()
-	}
+	claim = ae.take()
+	ae.finish(claim.ID, "failed", map[string]any{}, "cursor-agent reported an error: You've hit your usage limit for Cursor models")
+	ae.work()
 	got = ae.runStatus(run)
 	if a := stepByID(got, "audit"); a.Status != "failed" || a.Outputs["Limited"] != true {
 		t.Fatalf("Wednesday's audit = %+v", a)

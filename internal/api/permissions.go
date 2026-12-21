@@ -383,6 +383,8 @@ var routePermissions = map[string]core.Permission{
 	"POST /api/v1/fanouts/{id}/items/{key}/end":     core.PermSessionsStart,
 	"GET /api/v1/sessions":                          core.PermSessionsRead,
 	"GET /api/v1/sessions/current":                  core.PermSessionsRead,
+	"GET /api/v1/sessions/state":                    core.PermSessionsRead,
+	"POST /api/v1/sessions/state":                   core.PermSessionsReport,
 	"POST /api/v1/sessions/outstanding":             core.PermSessionsReport,
 	"POST /api/v1/sessions/outstanding/told":        core.PermSessionsReport,
 	"POST /api/v1/sessions/bundle":                  core.PermSessionsReport,

@@ -259,17 +259,26 @@ func roundOtherBar(bar string, gate claudeGate, first *beforePR) string {
 	return bar
 }
 
+// trustedCursorAuditModels are direct Cursor models recognized as meeting
+// trustedAuditBar for high-stakes reviews (WP-2393, WP-2570, WP-ADR178): both
+// grok-4.7-high and grok-4.7-medium qualify even though cursorAuditChain no
+// longer cascades high -> medium.
+var trustedCursorAuditModels = []AgentModel{
+	{CLI: "cursor", Model: "grok-4.7-high"},
+	{CLI: "cursor", Model: "grok-4.7-medium"},
+}
+
 // nonGatewayModelMeetsBar reports whether a non-gateway CLI audit model meets
 // the round's quality bar (WP-2393). Gateway models enforce bar via
 // GatewayWeakest (gatewayMeetsBar says whether one is there to meet it); for
 // non-gateway CLIs at trustedAuditBar (high-stakes), only models in
-// cursorAuditChain (Grok 4.7 high/medium) are accepted so unrated
+// trustedCursorAuditModels (Grok 4.7 high/medium) are accepted so unrated
 // family_targets CLI models never audit a high-stakes change below its bar.
 func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 	if m.CLI == GatewayCLI || bar == "" || bar != trustedAuditBar {
 		return true
 	}
-	return slices.ContainsFunc(cursorAuditChain, func(c AgentModel) bool {
+	return slices.ContainsFunc(trustedCursorAuditModels, func(c AgentModel) bool {
 		return strings.EqualFold(c.CLI, m.CLI) && strings.EqualFold(c.Model, m.Model)
 	})
 }

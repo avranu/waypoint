@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -80,7 +81,7 @@ func TestPastedKeepWarmIsNoWork(t *testing.T) {
 	c := &cli{dir: t.TempDir()}
 	c.state.Claims = map[string]*claim{dir: {Key: "WP-688", Session: "s1", Checked: true}}
 	in, _ := json.Marshal(map[string]string{"session_id": "s1", "cwd": dir, "prompt": wrapPaste(core.KeepWarmPing())})
-	hookClaudeResume(c, strings.NewReader(string(in)))
+	hookClaudeResume(c, strings.NewReader(string(in)), io.Discard)
 	if calls != 0 {
 		t.Fatalf("a wrapped keep-warm ping restarted the task's clock: %d calls", calls)
 	}

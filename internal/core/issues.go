@@ -3376,6 +3376,10 @@ func (s *Service) ProjectActivity(ctx context.Context, actor *Actor, projectRef 
 	where := `WHERE e.project_id = ?`
 	if actor.HidesDrafts() {
 		where += ` AND coalesce(i.draft, 0) = 0`
+		// Nor what happened to a bug report whose screen is pending or on
+		// hold, which an agent can't read either (WP-ADR172).
+		where += ` AND (e.kind NOT LIKE 'bug_report.%' OR NOT EXISTS (SELECT 1 FROM bug_reports br
+			WHERE br.id = json_extract(e.data, '$.report_id') AND br.safety_verdict NOT IN ('clear', 'released')))`
 	}
 	evs, err := s.queryEvents(ctx, where, []any{p.ID}, limit)
 	if err != nil {

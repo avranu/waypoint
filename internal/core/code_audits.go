@@ -79,18 +79,36 @@ var (
 // DefaultAuditInstructions is what an audit looks for when nobody says.
 const DefaultAuditInstructions = "Find the defects most likely to hurt the people who use or run this code: bugs, security holes, lost data and errors handled wrongly."
 
-// cursorAuditChain is what audits nobody named a model for ran on before the
-// LLM gateway could run them, and still do on a Waypoint without one:
-// Grok 4.7 at high effort and standard speed (the -fast slugs cost twice as
-// much of Cursor's pool), then at medium effort. cursor-agent names each
-// setting as its own slug (WP-347).
-var cursorAuditChain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CLI: "cursor", Model: "grok-4.7-medium"}}
+// cursorAuditChain is the default direct-Cursor entry when nobody names a
+// model (WP-347, WP-2570, WP-ADR178): effort is part of competence selection,
+// not a fallback ladder, so we do not cascade grok-4.7-high -> grok-4.7-medium
+// against the same Cursor pool. Adaptive effort scoring comes in WP-2573.
+var cursorAuditChain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-medium"}}
+
+// footprintGatewayChain is the non-scarce / abundant-pool chain preferred for
+// AuditFootprint when a gateway is configured and no explicit models are set
+// (WP-2570, WP-ADR178): prefer gateway/free at reviewFloorBar, then
+// gateway/audit at reviewFloorBar, preserving finite CLI pools.
+var footprintGatewayChain = []AgentModel{
+	{CLI: GatewayCLI, Model: gatewayFreeModel},
+	{CLI: GatewayCLI, Model: gatewayAuditModel},
+}
+
+// isGatewayRouteModel reports whether m is a gateway pool/purpose route (rather
+// than a single named model), so reviewFloorBar applies to it.
+func isGatewayRouteModel(m AgentModel) bool {
+	return m.CLI == GatewayCLI && (m.Model == gatewayAuditModel || m.Model == gatewayFreeModel)
+}
+
+func isDefaultFootprintModels(purpose string, models []string) bool {
+	return purpose == AuditFootprint && slices.Equal(models, auditModelNames(footprintGatewayChain))
+}
 
 // defaultAuditChain is the models of an audit nobody named any for: a pull
 // request's own audit, an automation's, a review round's, wp audit by hand.
-// With an LLM gateway it is Grok 4.7 through Cursor on a runner (high effort,
-// then medium), then the gateway's audit purpose: the Cursor plan is spent on
-// single-model adversarial audits (WP-1725, WP-ADR155), while multi-model
+// With an LLM gateway it is Grok 4.7 through Cursor on a runner, then the
+// gateway's audit purpose: the Cursor plan is spent on single-model
+// adversarial audits (WP-1725, WP-ADR155, WP-ADR178), while multi-model
 // councils route Grok gateway-first for OpenLLMs /feedback ranking (WP-2067,
 // after OPEN-153). The gateway (WP-871, WP-ADR84) still runs the audit when
 // Cursor can't: advanceAudit passes a Cursor entry over when no runner with
@@ -99,6 +117,24 @@ var cursorAuditChain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CL
 // asks Cursor on the runner alone.
 func (s *Service) defaultAuditChain(ctx context.Context) []AgentModel {
 	return s.resolvedAuditChain(ctx)
+}
+
+// defaultAuditChainFor resolves the default chain for purpose and owner.
+// Auxiliary scope checks (AuditFootprint) prefer a non-scarce gateway chain
+// (gateway/free -> gateway/audit at reviewFloorBar) when a gateway is
+// configured, a runner can send gateway tasks, and no explicit admin custom
+// model list is set; otherwise they fall back cleanly to defaultAuditChain
+// (WP-2570, WP-ADR178).
+func (s *Service) defaultAuditChainFor(ctx context.Context, purpose string, owner int64) []AgentModel {
+	if purpose == AuditFootprint {
+		st, err := readAuditModelSettings(ctx, s.db.R)
+		if err == nil && len(st.Models) == 0 {
+			if _, _, why := s.gatewayTasksLLM(ctx); why == "" && s.auditRunnersWhy(ctx, owner, footprintGatewayChain) == "" {
+				return slices.Clone(footprintGatewayChain)
+			}
+		}
+	}
+	return s.defaultAuditChain(ctx)
 }
 
 // auditRunnerWait is how long a model that isn't its chain's last waits for
@@ -618,9 +654,6 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 			chain = append(chain, m)
 		}
 	}
-	if len(chain) == 0 {
-		chain = s.defaultAuditChain(ctx)
-	}
 	if len(chain) > auditMaxModels {
 		return nil, nil, invalid("an audit can try at most %d models", auditMaxModels)
 	}
@@ -652,6 +685,12 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		if _, denied := s.runnerOwnerCheck(ctx, owner, p.ID); denied != "" {
 			return nil, nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
 		}
+	}
+	if len(chain) == 0 {
+		chain = s.defaultAuditChainFor(ctx, in.purpose, owner)
+	}
+	if len(chain) > auditMaxModels {
+		return nil, nil, invalid("an audit can try at most %d models", auditMaxModels)
 	}
 	if why := s.auditRunnersWhy(ctx, owner, chain); why != "" {
 		return nil, nil, invalid("%s", why)
@@ -829,7 +868,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	if target == "pr" && a.Purpose == "" {
 		a.overRef = in.over
 	}
-	if chainHasOpenLLMsBar(chain) {
+	if slices.ContainsFunc(chain, isGatewayRouteModel) || chainHasOpenLLMsBar(chain) {
 		if a.Weakest == "" {
 			a.Weakest = reviewFloorBar
 		}
@@ -1313,7 +1352,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			in.GatewayExclude = exclude
 			in.GatewayNoFeedback = a.noOpenLLMsFeedback
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
-			if a.Weakest != reviewFloorBar || m.Model == gatewayAuditModel {
+			if a.Weakest != reviewFloorBar || isGatewayRouteModel(m) {
 				in.GatewayWeakest = a.Weakest
 			}
 			// Always bound how long a gateway audit may wait queued at the
@@ -1364,7 +1403,15 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 					a.Slot++
 					continue
 				}
-				if m.CLI == claudeCLI || m.CLI == assessorCLI {
+				// A Cursor model after another Cursor model that hit the shared
+				// pool's usage limit this pass isn't asked again. An earlier
+				// Cursor attempt that failed some other way (timed out, an
+				// error, unreadable, busy) says nothing of the pool: this model
+				// is still probed, and the audit doesn't end as limited.
+				cursorPoolSpent := m.CLI == "cursor" && slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+					return x.Round == a.Retries && strings.HasPrefix(x.Model, "cursor/") && x.Outcome == "spent"
+				})
+				if m.CLI == claudeCLI || m.CLI == assessorCLI || cursorPoolSpent {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "spent", Error: name + " skipped: usage limit is active", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
@@ -1648,11 +1695,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			return
 		}
 		if m.CLI != "" && m.CLI != GatewayCLI && escalated == "" {
-			if m.CLI == claudeCLI {
-				s.auditSpent.clearCLI(a.ownerID, claudeCLI)
-			} else {
-				s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
-			}
+			s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
 		}
 		// If Claude Haiku helpers hit a plan usage limit during a done audit
 		// (including partial verify runs or second-read cuts), note Claude
@@ -1800,9 +1843,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	}
 	otherCLIIdx := -1
-	curPool := quotaPoolForCLI(m.CLI, m.Model)
+	curPool := auditSpentPoolKey(m.CLI, m.Model)
 	for k := next; k < len(a.chain); k++ {
-		if a.chain[k].CLI != m.CLI || quotaPoolForCLI(a.chain[k].CLI, a.chain[k].Model) != curPool {
+		if a.chain[k].CLI == GatewayCLI || auditSpentPoolKey(a.chain[k].CLI, a.chain[k].Model) != curPool {
 			otherCLIIdx = k
 			break
 		}
@@ -2084,9 +2127,9 @@ func (s *Service) auditSpentClaudeActive(ctx context.Context, owner int64, now t
 }
 
 // auditModelSpent reports whether m is known to be usage-limited right now for
-// owner: either noted in auditSpent (across any Claude model for claudeCLI,
-// since all Claude Code models share one account quota; per model for other
-// CLIs such as Antigravity's separate 3p and gemini pools) or a quota window
+// owner: either noted in auditSpent for m's exhaustion pool (claude, cursor,
+// antigravity:3p, antigravity:gemini; per cli/model for multi-provider CLIs
+// like opencode; WP-2570, WP-ADR178) or a quota window
 // in m's pool reading >=99% whose reset hasn't passed (unless the owner
 // explicitly turned Claude quota limits off via QuotaOffUntil; WP-2514, WP-2538).
 func (s *Service) auditModelSpent(ctx context.Context, owner int64, m AgentModel, now time.Time) bool {
@@ -2256,7 +2299,8 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 		return false
 	}
 	pairedSecondGW := a.Purpose == "" && isPRAuditSecondKey(a.requestKey)
-	if !endsAtSpentClaude && (len(st.Models) > 0 || (!s.isDefaultAuditModels(ctx, askedModels(a)) && !pairedSecondGW)) {
+	asked := askedModels(a)
+	if !endsAtSpentClaude && (len(st.Models) > 0 || (!s.isDefaultAuditModels(ctx, asked) && !pairedSecondGW && !isDefaultFootprintModels(a.Purpose, asked))) {
 		return false
 	}
 	return s.localAuditCandidateReady(ctx, a, &repo, cand, s.now())
@@ -4148,7 +4192,7 @@ func (s *Service) rerunAuditInput(ctx context.Context, a *CodeAudit, via string)
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: askedModels(a), Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest,
 		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback}
-	if s.isDefaultAuditModels(ctx, in.Models) {
+	if s.isDefaultAuditModels(ctx, in.Models) || isDefaultFootprintModels(a.Purpose, in.Models) {
 		in.Models = nil
 	}
 	if a.Agent == leftoverAgent {
@@ -4806,13 +4850,13 @@ func planUsageSpentError(j *stepJob) bool {
 }
 
 // hasRunnableOtherSlot reports whether a.chain after a.Slot has a model on a
-// different CLI or independent quota pool (e.g. antigravity:gemini after
-// antigravity:3p) that can run now: not refused by gatewaySkip, not itself
-// spent, and backed by an online runner (WP-2514).
+// different exhaustion pool (e.g. gateway, claude, cursor, antigravity:gemini
+// after antigravity:3p) that can run now: not refused by gatewaySkip, not
+// itself spent, and backed by an online runner (WP-2514, WP-2570, WP-ADR178).
 func (s *Service) hasRunnableOtherSlot(ctx context.Context, a *CodeAudit, repo *stepRepo, cur AgentModel, now time.Time) bool {
-	curPool := quotaPoolForCLI(cur.CLI, cur.Model)
+	curPool := auditSpentPoolKey(cur.CLI, cur.Model)
 	for _, x := range a.chain[a.Slot+1:] {
-		if x.CLI == cur.CLI && quotaPoolForCLI(x.CLI, x.Model) == curPool {
+		if x.CLI != GatewayCLI && auditSpentPoolKey(x.CLI, x.Model) == curPool {
 			continue
 		}
 		if x.CLI == GatewayCLI {
@@ -4840,6 +4884,26 @@ func (s *Service) hasRunnableOtherSlot(ctx context.Context, a *CodeAudit, repo *
 	return false
 }
 
+// auditSpentPoolKey maps (cli, model) to its shared exhaustion pool key for
+// auditSpentTracker (WP-2570, WP-ADR178). Shared CLI subscription pools
+// (claude, cursor, antigravity:3p, antigravity:gemini) cool down as a unit
+// when any model in the pool hits a usage limit; other CLIs (e.g. opencode,
+// which proxies unrelated upstream providers) stay scoped to cli/model.
+func auditSpentPoolKey(cli, model string) string {
+	c := strings.ToLower(strings.TrimSpace(cli))
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch c {
+	case claudeCLI:
+		return QuotaPoolClaude
+	case "cursor":
+		return "cursor"
+	case assessorCLI:
+		return quotaPoolForCLI(assessorCLI, m)
+	default:
+		return c + "/" + m
+	}
+}
+
 // auditJobForSlot builds the AgentJob for audit slot m, including OpenLLMs
 // capability-bar and family-exclusion fields on opencode/openllms/* slots so
 // both advanceAuditNow and hasRunnableOtherCLI validate the exact same
@@ -4864,20 +4928,20 @@ func auditJobForSlot(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
 	return in
 }
 
-type auditModelSpentKey struct {
+type auditSpentPoolMapKey struct {
 	ownerID int64
-	cli     string
-	model   string
+	pool    string
 }
 
 type auditSpentEntry struct {
 	until time.Time
 	at    time.Time
+	cli   string
 }
 
 type auditSpentTracker struct {
 	mu    sync.Mutex
-	until map[auditModelSpentKey]auditSpentEntry
+	until map[auditSpentPoolMapKey]auditSpentEntry
 }
 
 // helperRunsHitPlanLimit reports whether any Claude helper run recorded a plan
@@ -4911,30 +4975,31 @@ func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.until == nil {
-		t.until = map[auditModelSpentKey]auditSpentEntry{}
+		t.until = map[auditSpentPoolMapKey]auditSpentEntry{}
 	}
 	for k, e := range t.until {
 		if !now.Before(e.until) {
 			delete(t.until, k)
 		}
 	}
-	k := auditModelSpentKey{ownerID, cli, model}
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, model)}
 	if prev, ok := t.until[k]; !ok || until.After(prev.until) {
-		t.until[k] = auditSpentEntry{until: until, at: now}
+		t.until[k] = auditSpentEntry{until: until, at: now, cli: strings.ToLower(strings.TrimSpace(cli))}
 	}
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.until, auditModelSpentKey{ownerID, cli, model})
+	delete(t.until, auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, model)})
 }
 
 func (t *auditSpentTracker) clearCLI(ownerID int64, cli string) {
+	c := strings.ToLower(strings.TrimSpace(cli))
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for k := range t.until {
-		if k.ownerID == ownerID && k.cli == cli {
+	for k, e := range t.until {
+		if k.ownerID == ownerID && e.cli == c {
 			delete(t.until, k)
 		}
 	}
@@ -4944,19 +5009,24 @@ func (t *auditSpentTracker) active(now time.Time, ownerID int64, cli, model stri
 	return !t.untilModel(now, ownerID, cli, model).IsZero()
 }
 
-func (t *auditSpentTracker) untilModel(now time.Time, ownerID int64, cli, model string) time.Time {
+func (t *auditSpentTracker) activeEntry(now time.Time, ownerID int64, cli, model string) (until, at time.Time, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	k := auditModelSpentKey{ownerID, cli, model}
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: auditSpentPoolKey(cli, model)}
 	e, ok := t.until[k]
 	if !ok {
-		return time.Time{}
+		return time.Time{}, time.Time{}, false
 	}
 	if !now.Before(e.until) {
 		delete(t.until, k)
-		return time.Time{}
+		return time.Time{}, time.Time{}, false
 	}
-	return e.until
+	return e.until, e.at, true
+}
+
+func (t *auditSpentTracker) untilModel(now time.Time, ownerID int64, cli, model string) time.Time {
+	u, _, _ := t.activeEntry(now, ownerID, cli, model)
+	return u
 }
 
 func (t *auditSpentTracker) untilCLI(now time.Time, ownerID int64, cli string) time.Time {
@@ -4965,6 +5035,7 @@ func (t *auditSpentTracker) untilCLI(now time.Time, ownerID int64, cli string) t
 }
 
 func (t *auditSpentTracker) activeEntryCLI(now time.Time, ownerID int64, cli string) (until, at time.Time, ok bool) {
+	c := strings.ToLower(strings.TrimSpace(cli))
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for k, e := range t.until {
@@ -4972,7 +5043,7 @@ func (t *auditSpentTracker) activeEntryCLI(now time.Time, ownerID int64, cli str
 			delete(t.until, k)
 			continue
 		}
-		if k.ownerID == ownerID && k.cli == cli {
+		if k.ownerID == ownerID && e.cli == c {
 			if !ok || e.until.Before(until) {
 				until, at, ok = e.until, e.at, true
 			}

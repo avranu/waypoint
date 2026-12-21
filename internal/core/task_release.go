@@ -60,6 +60,7 @@ func (s *Service) AgentRelease(ctx context.Context, actor *Actor, ref string, in
 				return err
 			}
 		}
+		s.snapshotHandoffTx(ctx, t, i.ID, id, actor.Session, HandoffTriggerRelease)
 		if until != nil || in.conditional() {
 			when, err := s.holdWhenFor(ctx, t, actor, i, in.HoldInput)
 			if err != nil {
