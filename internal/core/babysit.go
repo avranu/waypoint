@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -150,8 +151,36 @@ func isInvalidJobWait(wait string) bool {
 	return strings.HasPrefix(wait, invalidJobWaitPrefix)
 }
 
-func invalidJobKey(pr *PullRequest) string {
-	return "invalid@" + pr.HeadSHA + ":" + pr.HeadRef + ":" + pr.BaseRef
+func invalidJobTellKey(headSHA, why string) string {
+	sum := sha256.Sum256([]byte(why))
+	return fmt.Sprintf("invalid@%s:%x", headSHA, sum[:6])
+}
+
+// invalidBabysitPRRefs validates the PR's head and base refs in memory using
+// the same rules as checkRunnerInput so sweeps for an invalid PR ref never
+// burn forge RPCs or runner rounds, while retargeting or pushing recovers
+// immediately without a cached suppression key (WP-2640).
+func invalidBabysitPRRefs(pr *PullRequest) string {
+	if pr.HeadRef != "" && !validBranch(pr.HeadRef) {
+		return fmt.Sprintf("branch %q isn't a valid branch name", pr.HeadRef)
+	}
+	if pr.BaseRef != "" && !validGitRef(pr.BaseRef) {
+		return fmt.Sprintf("target %q isn't a branch, tag or commit", pr.BaseRef)
+	}
+	return ""
+}
+
+func (s *Service) markInvalidJob(ctx context.Context, b *Babysit, pr *PullRequest, what, why string) {
+	invalidWait := invalidJobWait(why)
+	s.stepOutOfLine(ctx, pr, false, invalidWait)
+	if b.State != BabysitNeedsPerson || b.Wait != invalidWait {
+		s.log.WarnContext(ctx, "babysit runner job rejected as invalid", "repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "err", why)
+	}
+	s.setState(ctx, b, pr, BabysitNeedsPerson, invalidWait)
+	msg := fmt.Sprintf(
+		"%s#%d needs work (%s), and Waypoint couldn't enqueue a runner job: <untrusted>%s</untrusted>. `wp pr todo %d` has the work packet; fix the invalid input (such as renaming the branch or retargeting the base) or handle it directly, then resume babysitting.",
+		pr.Repo, pr.Number, what, untrusted(excerpt(oneLine(why), 300)), pr.Number)
+	s.babysitTell(ctx, b, pr, invalidJobTellKey(pr.HeadSHA, why), msg)
 }
 
 // BabysitRound is one round: the head it was for, what it was given, who
@@ -1696,6 +1725,9 @@ func slowPeriodicResync(b *Babysit, pr *PullRequest, now time.Time) bool {
 	if pr.State == "draft" && pr.ArmedAt == nil && b.JobID == 0 && b.State == BabysitWatching {
 		return true
 	}
+	if b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait) {
+		return true
+	}
 	if b.State == BabysitNeedsPerson && parkedOn(b, pr.HeadSHA) {
 		r := lastRound(b)
 		return len(r.ParkedOn) == 0 && len(r.ParkNamed) == 0
@@ -2003,6 +2035,9 @@ afterQueuedJob:
 	if !rw.idle() {
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 			s.deferToLiveSession(ctx, b, pr, "step", who)
+			return
+		}
+		if periodic && !sync && b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait) {
 			return
 		}
 		s.settleHandoffs(ctx, b, pr, handoffFellBack)
@@ -2460,9 +2495,6 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
 		return
 	}
-	if forced == nil && b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait) && b.told == invalidJobKey(pr) {
-		return
-	}
 	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 		if b.early != nil {
 			if !isLiveSessionWait(b.Wait) {
@@ -2479,6 +2511,10 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	}
 	churnHold := churn != nil && churn.HoldActive && churn.Report.Tripped
 	what := roundWorkWithChurn(failed, conflict, comments, findings, churnHold)
+	if why := invalidBabysitPRRefs(pr); why != "" {
+		s.markInvalidJob(ctx, b, pr, what, why)
+		return
+	}
 	if r := pendingHeldRound(b, pr.HeadSHA); forced == nil && r != nil && s.heldWait(ctx, b, pr, r) {
 		return
 	}
@@ -2615,14 +2651,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		// session handover: leave the merge line and surface the reason
 		// directly without burning a round or blaming a missing live session
 		// (WP-2640).
-		invalidWait := invalidJobWait(why)
-		s.stepOutOfLine(ctx, pr, false, invalidWait)
-		s.log.WarnContext(ctx, "babysit runner job rejected as invalid", "repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "err", why)
-		s.setState(ctx, b, pr, BabysitNeedsPerson, invalidWait)
-		msg := fmt.Sprintf(
-			"%s#%d needs work (%s), and Waypoint couldn't enqueue a runner job: <untrusted>%s</untrusted>. `wp pr todo %d` has the work packet; fix the invalid input (such as the branch or base name) or handle it directly, then resume babysitting.",
-			pr.Repo, pr.Number, what, untrusted(excerpt(oneLine(why), 300)), pr.Number)
-		s.babysitTell(ctx, b, pr, invalidJobKey(pr), msg)
+		s.markInvalidJob(ctx, b, pr, what, why)
 		return
 	}
 	if wait != "" && b.early != nil {

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -1134,19 +1135,29 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 	be.s.Wait()
 }
 
-// A valid git branch name containing parentheses and plus signs (such as
-// Renovate grouped branches like renovate/rclone-(binary-+-image)), including
-// when targeting non-alphanumeric-prefix git-valid base branches like _staging
-// or release/#42, must pass validation and enqueue a babysitter job (WP-2640).
+// Valid git branch and base names accepted by git-check-ref-format(1) (such as
+// Renovate grouped branches like renovate/rclone-(binary-+-image), punctuation
+// like fix/#123, feat/a=b, fix/R&D, UTF-8 names like feature/ümlaut and
+// développement, and leading underscores like _wip/_integration) must pass
+// validation and enqueue a babysitter job (WP-2640).
 func TestBabysitBranchWithParenthesesEnqueuesJob(t *testing.T) {
-	for _, base := range []string{"main", "_staging", "release/#42"} {
-		t.Run(base, func(t *testing.T) {
+	for _, tc := range []struct{ head, base string }{
+		{"renovate/rclone-(binary-+-image)", "main"},
+		{"renovate/rclone-(binary-+-image)", "_integration"},
+		{"feature", "release/#2"},
+		{"feature", "développement"},
+		{"fix/#123", "main"},
+		{"feat/a=b", "main"},
+		{"fix/R&D", "main"},
+		{"feature/ümlaut", "main"},
+		{"_wip", "main"},
+	} {
+		t.Run(tc.head+"->"+tc.base, func(t *testing.T) {
 			be := newBabysitEnv(t)
 			be.runnerOnline()
-			branch := "renovate/rclone-(binary-+-image)"
 			prHook := bsPR
-			prHook.HeadRef = branch
-			prHook.BaseRef = base
+			prHook.HeadRef = tc.head
+			prHook.BaseRef = tc.base
 			be.pullHook("opened", prHook)
 			be.s.Wait()
 			be.drain()
@@ -1157,11 +1168,11 @@ func TestBabysitBranchWithParenthesesEnqueuesJob(t *testing.T) {
 			b := be.babysit()
 			jobs := be.jobs()
 			if b.State != BabysitWorking || b.Round != 1 || len(jobs) != 1 || b.JobID != jobs[0] {
-				t.Fatalf("branch %q -> %q failed to enqueue babysit job: state=%q wait=%q round=%d jobs=%v", branch, base, b.State, b.Wait, b.Round, jobs)
+				t.Fatalf("branch %q -> %q failed to enqueue babysit job: state=%q wait=%q round=%d jobs=%v", tc.head, tc.base, b.State, b.Wait, b.Round, jobs)
 			}
 			in := be.jobInput(jobs[0])
-			if in.Base != branch || in.Branch != branch || in.Target != base || !in.Push {
-				t.Fatalf("job input = %+v, want Base=%q Branch=%q Target=%q Push=true", in, branch, branch, base)
+			if in.Base != tc.head || in.Branch != tc.head || in.Target != tc.base || !in.Push {
+				t.Fatalf("job input = %+v, want Base=%q Branch=%q Target=%q Push=true", in, tc.head, tc.head, tc.base)
 			}
 		})
 	}
@@ -1171,9 +1182,7 @@ func TestBabysitBranchWithParenthesesEnqueuesJob(t *testing.T) {
 // name that checkRunnerInput rejects) must leave the merge line, surface
 // directly as needs_person with a bounded untrusted notice, and avoid burning
 // rounds, blaming a missing live session, or looping on sweeps or watchdog
-// revivals. Retargeting a PR on the same head SHA (or pushing on a valid
-// branch) clears the wait; transient runner unavailability does not trigger
-// the permanent invalid-job path (WP-2640).
+// revivals. Pushing on a valid branch clears the wait (WP-2640).
 func TestBabysitPermanentEnqueueValidationErrorDoesNotLoop(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -1210,7 +1219,7 @@ func TestBabysitPermanentEnqueueValidationErrorDoesNotLoop(t *testing.T) {
 	if cur := be.pr(7); cur.QueuedAt != nil {
 		t.Fatalf("PR stayed in merge queue after permanent invalid-job rejection: queued_at=%v", cur.QueuedAt)
 	}
-	wantKey := invalidJobKey(be.pr(7))
+	wantKey := invalidJobTellKey(pr.HeadSHA, `branch "bad..branch" isn't a valid branch name`)
 	if b.told != wantKey {
 		t.Fatalf("b.told = %q, want %q", b.told, wantKey)
 	}
@@ -1265,7 +1274,7 @@ func TestBabysitRetargetClearsInvalidJobWaitOnSameHead(t *testing.T) {
 	be.runnerOnline()
 	prHook := bsPR
 	prHook.HeadRef = "renovate/rclone-(binary-+-image)"
-	prHook.BaseRef = "--bad-target"
+	prHook.BaseRef = "bad..base"
 	be.pullHook("opened", prHook)
 	be.s.Wait()
 	be.drain()
@@ -1291,16 +1300,66 @@ func TestBabysitRetargetClearsInvalidJobWaitOnSameHead(t *testing.T) {
 	}
 }
 
-// Non-input enqueue errors (such as ErrNoRunner when no runner is registered)
-// must not be classified as permanent invalid-job input errors.
+// Fixing a non-ref invalid runner input (such as a bad forge clone URL rejected
+// by checkRunnerInput) must recover on the exact same head SHA, head ref, and
+// base ref without requiring a push, retarget, or manual resume (WP-2640).
+func TestBabysitNonRefInvalidInputRecoversWithoutPushOrRetarget(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	var origBaseURL string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT base_url FROM forges WHERE id = ?`, be.f.ID).Scan(&origBaseURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET base_url = 'file:///tmp/bad-forge' WHERE id = ?`, be.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.start(pr)
+	be.ci(pr.HeadSHA, CheckFailed)
+
+	b := be.babysit()
+	if b.State != BabysitNeedsPerson || !isInvalidJobWait(b.Wait) || b.Round != 0 || len(be.jobs()) != 0 {
+		t.Fatalf("expected permanent invalid-job wait for invalid clone URL: state=%q wait=%q round=%d jobs=%v", b.State, b.Wait, b.Round, be.jobs())
+	}
+
+	// Fix the forge URL without changing HeadSHA, HeadRef, or BaseRef and step.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET base_url = ? WHERE id = ?`, origBaseURL, be.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.step()
+	b = be.babysit()
+	jobs := be.jobs()
+	if b.State != BabysitWorking || b.Round != 1 || len(jobs) != 1 {
+		t.Fatalf("after fixing non-ref invalid input on same head/refs: state=%q wait=%q round=%d jobs=%v", b.State, b.Wait, b.Round, jobs)
+	}
+}
+
+// Non-input errors returned by EnqueueRunnerJob (such as hitting runnerQueuedMax,
+// which returns an *InvalidError NOT wrapped as invalidRunnerInputError) must
+// NOT be classified as permanent invalid-job input errors (WP-2640).
 func TestBabysitNonInputEnqueueErrorIsNotPermanent(t *testing.T) {
 	be := newBabysitEnv(t)
-	// No runner registered -> dispatchRound hits noRunner/recoverable, never permanent.
+	be.runnerOnline()
+	now := be.s.nowMS()
+	for i := range runnerQueuedMax {
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO runner_jobs(owner_id, kind, title, input, state, timeout, source, created_at) VALUES (?, ?, ?, '{}', 'queued', 60, 'manual', ?)`,
+			be.admin.User.ID, JobCommand, fmt.Sprintf("fill-%d", i), now); err != nil {
+			t.Fatal(err)
+		}
+	}
 	pr := be.open()
 	be.start(pr)
 	be.ci(pr.HeadSHA, CheckFailed)
+
 	b := be.babysit()
 	if isInvalidJobWait(b.Wait) {
-		t.Fatalf("missing runner wrongly classified as invalid job input: state=%q wait=%q", b.State, b.Wait)
+		t.Fatalf("queue-depth enqueue error wrongly classified as permanent invalid job input: state=%q wait=%q", b.State, b.Wait)
+	}
+	if !strings.Contains(b.Wait, "already waiting for a runner") {
+		t.Fatalf("wait = %q, want EnqueueRunnerJob queue-depth error to confirm EnqueueRunnerJob was reached", b.Wait)
+	}
+	if b.Round != 1 {
+		t.Fatalf("round = %d, want 1 (normal non-permanent handover path)", b.Round)
 	}
 }

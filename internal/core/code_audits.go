@@ -821,7 +821,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		a.Title += " (" + excerpt(strings.Join(a.Paths, ", "), 60) + ")"
 	}
 	for _, r := range []string{a.Ref, a.Base} {
-		if r != "" && (!gitRefRE.MatchString(r) || strings.Contains(r, "..")) {
+		if r != "" && !validGitRef(r) {
 			return nil, nil, invalid("%q isn't a branch, tag or commit", r)
 		}
 	}
