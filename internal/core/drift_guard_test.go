@@ -958,19 +958,20 @@ func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
 		be := setupChurn(t)
 		// Rewrite the last round so it touched web/package.json (surviving) plus
 		// reverted files, and seed a legacy pull_requests.files cache row with
-		// Additions+Deletions=17 and no file_lines key.
+		// Additions+Deletions=98 and no file_lines key. The total is over
+		// footprintMinLines so that a lost fallback (a cap of 0) shows.
 		b := be.babysit()
 		b.Rounds[0].Files = append([]string{"web/package.json"}, reverted...)
 		rawRounds, _ := json.Marshal(b.Rounds)
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawRounds)}); err != nil {
 			t.Fatal(err)
 		}
-		legacyCache := `{"paths":["web/package.json","web/package-lock.json"],"additions":9,"deletions":8}`
+		legacyCache := `{"paths":["web/package.json","web/package-lock.json"],"additions":90,"deletions":8}`
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET files = ?, files_sha = '9999999cccc' WHERE id = ?`, legacyCache, be.pr(7).ID); err != nil {
 			t.Fatal(err)
 		}
-		if why := be.footprintWhy(); why != "" {
-			t.Fatalf("legacy cached prFiles triggered footprint check: %q", why)
+		if why := be.footprintWhy(); !strings.HasSuffix(why, "its fix-up rounds changed 98 lines (it was 18 before them)") {
+			t.Fatalf("legacy cached prFiles why = %q, want the rounds capped at the net total", why)
 		}
 	})
 
