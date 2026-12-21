@@ -141,7 +141,10 @@ var legacyCursorAuditChain = []AgentModel{
 	{CLI: "cursor", Model: "grok-4.7-medium"},
 }
 
-func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
+// isStaticDefaultAuditModels reports whether models matches the unrouted
+// built-in, legacy, or currently resolved default audit chain (for example when
+// the web UI or a caller submits AuditDefaults.Models unchanged).
+func (s *Service) isStaticDefaultAuditModels(ctx context.Context, models []string) bool {
 	if len(models) == 0 {
 		return true
 	}
@@ -164,6 +167,42 @@ func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) boo
 		}
 	}
 	return slices.Equal(models, auditModelNames(s.resolvedAuditChain(ctx)))
+}
+
+func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
+	if s.isStaticDefaultAuditModels(ctx, models) {
+		return true
+	}
+	gw := auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	for _, tc := range trustedCursorAuditModels {
+		name := auditModelName(tc)
+		if slices.Equal(models, []string{name, gw}) || slices.Equal(models, []string{gw, name}) {
+			return true
+		}
+	}
+	resolved := auditModelNames(s.resolvedAuditChain(ctx))
+	// When no custom admin st.Models chain is configured, also recognize
+	// routing permutations and adaptive Cursor effort variants of resolved so
+	// local fallbacks and reruns treat routed default chains as default
+	// (WP-2573, WP-ADR178).
+	if st, err := readAuditModelSettings(ctx, s.db.R); err == nil && len(st.Models) == 0 && len(models) == len(resolved) {
+		norm := func(list []string) []string {
+			out := make([]string, len(list))
+			for i, v := range list {
+				if m, perr := parseAuditModel(v); perr == nil && isTrustedCursorModel(m) {
+					out[i] = auditModelName(cursorAuditChain[0])
+				} else {
+					out[i] = v
+				}
+			}
+			slices.Sort(out)
+			return out
+		}
+		if slices.Equal(norm(models), norm(resolved)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) auditModelSettingsView(ctx context.Context, st storedAuditModels) *AuditModelSettings {

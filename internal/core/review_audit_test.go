@@ -355,6 +355,64 @@ func TestReviewRoundReadFails(t *testing.T) {
 // not its free models under another name. Sonnet reviews it in a new Claude
 // Code session (WP-1206, WP-ADR117), and the session that waits reviews it
 // itself only when that fails too.
+// Audit #5381.1: which effort variant the round's audit ran Cursor on is the
+// router's choice, and the choice moves once the audit itself is on record: a
+// probe of the under-sampled variant is followed by the usual one, and the
+// ninth audit on the usual one by a probe. A round whose audit failed on every
+// model must not take the other variant for a model it hasn't asked and send a
+// second audit to the same Cursor pool and gateway.
+func TestReviewRoundAuditOnAnotherCursorEffortIsNotAskedAgain(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		seeded int
+		models string
+	}{
+		{"the round's audit is the probe", adaptiveCursorExploreEvery, "cursor/grok-4.7-high gateway/audit"},
+		{"the round's audit makes a probe due", adaptiveCursorExploreEvery - 2, "cursor/grok-4.7-medium gateway/audit"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a, box := auditAPEnv(t)
+			first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+			a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
+			a.finish(first.Key)
+			a.grokPR(first.ID, 7, "aaa")
+			var forge int64
+			if err := a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 7`).Scan(&forge); err != nil {
+				t.Fatal(err)
+			}
+			seedTriagedCursorAudits(t, a.s, a.ctx, a.p.ID, forge, a.admin.User.ID, "cursor/grok-4.7-medium", a.clockNow().Add(-time.Hour), c.seeded)
+			a.stopWith("Shipped as #7.")
+			id := a.step().reviewID.Int64
+			a.tick(61 * time.Second)
+			a.s.Wait()
+			if _, au := a.roundAuditRow(id); strings.Join(au.Models, " ") != c.models {
+				t.Fatalf("the round's audit asks %v, want %s", au.Models, c.models)
+			}
+			w := a.poll(a.admin, box, RunnerPoll{})
+			if w.Job == nil || w.Job.Kind != JobAudit {
+				t.Fatalf("no audit job: %+v", w.Job)
+			}
+			if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{State: "failed", Error: "502 Bad Gateway"}); err != nil {
+				t.Fatal(err)
+			}
+			a.s.Wait()
+			a.s.Wait()
+			a.tick(time.Second)
+			ra, au := a.roundAuditRow(id)
+			if au.Status != AuditFailed || ra.alt != "" || !strings.Contains(ra.note, "Another model's audit #") {
+				t.Fatalf("round = %+v, audit = %s %v %+v", ra, au.Status, au.Models, au.Attempts)
+			}
+			// What runs next is the round's Claude reviewer, not a second
+			// audit on Cursor or the gateway.
+			if w := a.poll(a.admin, box, RunnerPoll{}); w.Job != nil {
+				if job := agentJobOf(t, w.Job); job.CLI != claudeCLI {
+					t.Fatalf("a second audit was asked on the other Cursor effort: %s/%s", job.CLI, job.Model)
+				}
+			}
+		})
+	}
+}
+
 func TestReviewRoundGatewayFails(t *testing.T) {
 	a, box := auditAPEnv(t)
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})

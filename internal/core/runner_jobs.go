@@ -50,7 +50,21 @@ var (
 	warmKeyRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$`)
 	// warmSessionRE: a CLI session/chat id passed to --resume (never option-like).
 	warmSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	// gatewayPurposeRE: an auxiliary audit routing purpose hint sent to OpenLLMs.
+	gatewayPurposeRE = lazyre.New(`^[a-z][a-z0-9_-]{0,39}$`)
 )
+
+// ValidWarmKey reports whether s is a valid warm audit reuse key. Shared by
+// core and cmd/wp so runner validation never drifts from server validation.
+func ValidWarmKey(s string) bool {
+	return warmKeyRE.MatchString(s)
+}
+
+// ValidWarmSessionID reports whether s is a valid CLI session/chat ID safe to
+// pass to --resume (alphanumeric start so a CLI can never parse it as an option).
+func ValidWarmSessionID(s string) bool {
+	return warmSessionRE.MatchString(s)
+}
 
 // validBranch: a name `git check-ref-format --branch` accepts and git can't
 // take for an option (the first character is alphanumeric).
@@ -233,6 +247,38 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					in.GatewayTargetFamily = fam
 				}
 				in.GatewayQueueMax = max(in.GatewayQueueMax, 0)
+				if in.GatewayPurpose != "" {
+					p := strings.ToLower(strings.TrimSpace(in.GatewayPurpose))
+					if !gatewayPurposeRE.MatchString(p) {
+						return n, "", nil, invalid("%q isn't a valid gateway purpose", in.GatewayPurpose)
+					}
+					in.GatewayPurpose = p
+				}
+				if len(in.GatewayPriorFamilies) > 16 {
+					return n, "", nil, invalid("at most 16 prior families can be listed")
+				}
+				if len(in.GatewayPriorFamilies) > 0 {
+					var fams []string
+					for _, rawFam := range in.GatewayPriorFamilies {
+						fam := strings.ToLower(strings.TrimSpace(rawFam))
+						if fam == "" {
+							continue
+						}
+						if !isKnownGatewayFamily(fam) {
+							return n, "", nil, invalid("%q isn't a known gateway model family", rawFam)
+						}
+						if !slices.Contains(fams, fam) {
+							fams = append(fams, fam)
+						}
+					}
+					in.GatewayPriorFamilies = fams
+				}
+				if in.GatewayWarmKey != "" && !warmKeyRE.MatchString(in.GatewayWarmKey) {
+					return n, "", nil, invalid("gateway_warm_key %q isn't a valid warm audit key", in.GatewayWarmKey)
+				}
+				if in.GatewayWarmSession != "" && !warmSessionRE.MatchString(in.GatewayWarmSession) {
+					return n, "", nil, invalid("gateway_warm_session %q isn't a valid session id", in.GatewayWarmSession)
+				}
 			} else if openllmsOpencode {
 				var err error
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
@@ -248,12 +294,14 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
 				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", "", false, 0
+				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
 					addJobFeature(&n.feature, FeatureOpenLLMs)
 				}
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
 				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", false, 0
+				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			}
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
 			// does, for a job of the gateway's), never the caller's.
@@ -294,6 +342,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			in.DiffOver, in.OverPrompt = "", ""
 			in.GatewayArm, in.GatewayQueueMax = "", 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
+			in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
 			in.WarmKey, in.ResumeSession, in.WarmTTLSecs = "", "", 0
 			if openllmsOpencode {

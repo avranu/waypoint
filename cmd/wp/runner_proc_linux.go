@@ -409,6 +409,39 @@ func reapWorkdirProcs(work string) {
 	})
 }
 
+// hasLiveWorkdirProc reports whether any non-zombie process owned by this user
+// (other than this process) currently has /proc/<pid>/cwd inside work
+// (Audit #5295.5).
+func hasLiveWorkdirProc(work string) bool {
+	roots := workdirRoots(work)
+	if len(roots) == 0 {
+		return false
+	}
+	entries, err := os.ReadDir(procRootDir)
+	if err != nil {
+		return false
+	}
+	self := os.Getpid()
+	uid := uint32(os.Getuid()) // #nosec G115 -- Linux UIDs are non-negative 32-bit integers
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || pid == self {
+			continue
+		}
+		pidDir := filepath.Join(procRootDir, e.Name())
+		if !procOwnedBy(pidDir, uid) || procIsZombie(pidDir) {
+			continue
+		}
+		if procInWorkdir(pidDir, roots) {
+			return true
+		}
+	}
+	return false
+}
+
 // sampleWorkdirProcs reads CPU ticks, I/O bytes, live process identities, and
 // Waypoint waiter detection for all non-zombie processes owned by this user
 // whose cwd is inside work or that descend from such a process (so children

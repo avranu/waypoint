@@ -268,6 +268,23 @@ var trustedCursorAuditModels = []AgentModel{
 	{CLI: "cursor", Model: "grok-4.7-medium"},
 }
 
+// auditAskedModel reports whether an audit whose chain named the models in ran
+// has asked m already: it named m, or m is a trusted direct-Cursor effort
+// variant and it named another. Those variants are the same reviewer on the
+// same pool at another effort, of which a chain only ever runs the one the
+// router chose (selectAdaptiveCursorModel; never high -> medium), so a second
+// audit that differs only in the variant would ask nothing new (Audit
+// #5381.1).
+func auditAskedModel(ran []string, m AgentModel) bool {
+	names := []string{auditModelName(m)}
+	if isTrustedCursorModel(m) {
+		names = auditModelNames(trustedCursorAuditModels)
+	}
+	return slices.ContainsFunc(ran, func(r string) bool {
+		return slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(r, n) })
+	})
+}
+
 // nonGatewayModelMeetsBar reports whether a non-gateway CLI audit model meets
 // the round's quality bar (WP-2393). Gateway models enforce bar via
 // GatewayWeakest (gatewayMeetsBar says whether one is there to meet it); for
@@ -433,6 +450,8 @@ func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int6
 // audit hasn't run (ran) first. planReview's tried is whether it holds
 // anything ran doesn't, and auditForRound asks it for the :other audit, so
 // "tried" means exactly that every competent model was asked (review c10340).
+// Both read ran through auditAskedModel: a Cursor effort variant other than
+// the one the round's audit ran is not a model it hasn't run.
 func (s *Service) offClaudeOtherChain(ctx context.Context, userID, projectID int64, repo, bar string, chain []AgentModel, ran []string) []AgentModel {
 	all := s.offClaudeChainFrom(ctx, userID, projectID, repo, bar, chain)
 	seen := map[string]bool{}
@@ -445,9 +464,7 @@ func (s *Service) offClaudeOtherChain(ctx context.Context, userID, projectID int
 			all = append(all, m)
 		}
 	}
-	isRan := func(m AgentModel) bool {
-		return slices.ContainsFunc(ran, func(r string) bool { return strings.EqualFold(r, auditModelName(m)) })
-	}
+	isRan := func(m AgentModel) bool { return auditAskedModel(ran, m) }
 	out := make([]AgentModel, 0, len(all))
 	for _, m := range all {
 		if !isRan(m) {

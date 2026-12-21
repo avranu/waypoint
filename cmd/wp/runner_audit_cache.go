@@ -6,10 +6,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -35,28 +37,28 @@ var (
 	// shutdown cleanup can reap orphans without touching ephemeral or
 	// gateway-handoff job<id>-<rand> checkouts.
 	warmWorktreeNameRE = lazyre.New(`^(?:job[0-9]+-warm-|warm-)`)
-	// warmKeyRE matches valid warm workspace/session reuse keys.
-	warmKeyRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$`)
-	// warmResumeSessionRE matches CLI session/chat IDs safe to pass to --resume
-	// (alphanumeric start so a CLI can never interpret one as an option).
-	warmResumeSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	// warmWorktreePIDRE extracts the owner runner PID embedded atomically in
+	// warm worktree directory names created by warmWorktreePrefix.
+	warmWorktreePIDRE = lazyre.New(`^(?:job[0-9]+-warm|warm)-p([0-9]+)-`)
 )
 
 func validWarmKey(s string) bool {
-	return warmKeyRE.MatchString(s)
+	return core.ValidWarmKey(s)
 }
 
 func validResumeSessionID(s string) bool {
-	return warmResumeSessionRE.MatchString(s)
+	return core.ValidWarmSessionID(s)
 }
 
 func warmAuditCLISupported(cli string) bool {
-	return cli == "cursor" || cli == "claude"
+	return core.WarmAuditCLISupported(cli)
 }
 
 // warmAuditTTL resolves how long a warm audit lease should be retained after
 // completion. Positive ttlSecs overrides the provider default up to
-// warmAuditMaxTTL; 0 uses a provider-aware default; negative disables retention.
+// warmAuditMaxTTL; 0 uses a provider-aware default. Negative values disable
+// retention here, though job input never carries one (checkJobRefs rejects
+// a negative warm_ttl_secs).
 func warmAuditTTL(cli string, ttlSecs int) time.Duration {
 	if ttlSecs < 0 {
 		return 0
@@ -163,44 +165,44 @@ func (c *warmAuditCache) reapExpired() int {
 	return len(expired)
 }
 
-// acquire looks up a non-expired, idle warm lease for (bare, warmKey, cli, model).
-// When found, it marks the lease inUse so no concurrent job can share the same
-// worktree. If requestedSession is non-empty, it is matched or adopted for
-// resume. Expired leases are reaped before lookup.
+// acquire looks up a non-expired, idle warm lease for (bare, warmKey, cli, model)
+// and marks it inUse so no concurrent job can share the same worktree. Expired
+// leases are reaped before lookup.
+//
+// Only the session the server names is resumed. The server decides whether a
+// follow-up may resume (it holds the audits' records and the pool's state) and
+// says so with requestedSession; warmKey alone asks for a cold run whose
+// session is then kept under the key. So with no requestedSession the lease is
+// not resumed, whatever this runner still holds: its session may be one the
+// server never recorded (the audit's answer was unreadable, the audit was
+// cancelled) or one it already counts as expired (Audit #5381.3). Likewise a
+// requestedSession other than the lease's own belongs to another runner or
+// audit and is not adopted: the job runs cold instead of paying for a doomed
+// resume (Audit #5306.2). A lease passed over stays idle until the cold run's
+// retain replaces it or its TTL reaps it.
 func (c *warmAuditCache) acquire(bare, warmKey, cli, model, requestedSession string) (lease *warmAuditLease, sessionID string, ok bool) {
 	if c == nil || warmKey == "" || bare == "" || !warmAuditCLISupported(cli) {
 		return nil, "", false
 	}
 	c.reapExpired()
+	if requestedSession == "" || !validResumeSessionID(requestedSession) {
+		return nil, "", false
+	}
 	cleanBare := filepath.Clean(bare)
 	key := warmAuditKey{bareRepo: cleanBare, warmKey: warmKey, cli: cli, model: model}
 	now := c.clock()
 
-	var drop []warmAuditTarget
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	l := c.leases[key]
 	if l == nil || l.inUse || l.bareRepo != cleanBare || !now.Before(l.expiresAt) {
-		c.mu.Unlock()
 		return nil, "", false
 	}
-	sid := l.sessionID
-	if requestedSession != "" {
-		if !validResumeSessionID(requestedSession) {
-			c.mu.Unlock()
-			return nil, "", false
-		}
-		sid = requestedSession
-	}
-	if sid == "" || !validResumeSessionID(sid) {
-		delete(c.leases, key)
-		drop = append(drop, warmAuditTarget{bare: l.bareRepo, work: l.worktreePath})
-		c.mu.Unlock()
-		c.removeTargets(drop)
+	if l.sessionID != requestedSession {
 		return nil, "", false
 	}
 	l.inUse = true
-	c.mu.Unlock()
-	return l, sid, true
+	return l, l.sessionID, true
 }
 
 // releaseIdle marks a previously acquired lease idle again without extending
@@ -445,10 +447,31 @@ func (p *runnerProc) sweepWarmAudits(ctx context.Context) {
 	}
 }
 
+// warmWorktreePrefix returns the os.MkdirTemp prefix for a warm audit worktree,
+// embedding this runner's PID directly in the directory name so ownership is
+// recorded atomically by mkdir with zero race window before a second runner's
+// startup reaper can inspect the directory (5456.5 / c10929).
+func warmWorktreePrefix(jobID int64) string {
+	return fmt.Sprintf("job%d-warm-p%d-", jobID, os.Getpid())
+}
+
+// warmWorktreeOwnedByOtherLiveProc reports whether work is owned by another
+// live runner process (via the -p<pid>- tag embedded in its directory name)
+// or currently has a live process whose cwd is inside work (protecting older
+// runners whose warm directories predate the -p<pid>- tag; Audit #5295.5).
+func warmWorktreeOwnedByOtherLiveProc(work string) bool {
+	if m := warmWorktreePIDRE.FindStringSubmatch(filepath.Base(work)); len(m) == 2 {
+		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 0 && pid != os.Getpid() && processAlive(pid) {
+			return true
+		}
+	}
+	return hasLiveWorkdirProc(work)
+}
+
 // reapOrphanedWarmWorktrees removes any leftover warm audit worktrees on disk
-// under <cacheDir>/work that are not owned by an active lease (for example
-// after a prior runner crash or hard stop). Plain ephemeral and gateway-handoff
-// job<id>-<rand> directories are left untouched.
+// under <cacheDir>/work that are not owned by an active lease or another live
+// runner process (for example after a prior runner crash or hard stop). Plain
+// ephemeral and gateway-handoff job<id>-<rand> directories are left untouched.
 func (p *runnerProc) reapOrphanedWarmWorktrees(ctx context.Context) int {
 	workRoot := filepath.Join(p.cacheDir(), "work")
 	entries, err := os.ReadDir(workRoot)
@@ -469,7 +492,7 @@ func (p *runnerProc) reapOrphanedWarmWorktrees(ctx context.Context) int {
 			continue
 		}
 		full := filepath.Join(workRoot, e.Name())
-		if cache.ownsPath(full) {
+		if cache.ownsPath(full) || warmWorktreeOwnedByOtherLiveProc(full) {
 			continue
 		}
 		bare := warmWorktreeBareRepo(full, cacheRoot)
