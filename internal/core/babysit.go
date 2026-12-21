@@ -1952,9 +1952,7 @@ afterQueuedJob:
 		s.depAgeOver(ctx, b)
 	}
 	s.cancelStaleFootprints(ctx, pr)
-	if pr.carriedSHA != "" && sameSHA(pr.carriedSHA, pr.HeadSHA) {
-		s.invalidateFalseCarry(ctx, pr)
-	}
+	s.invalidateFalseCarry(ctx, pr)
 	checks, hold, ok := s.reviewsSettled(ctx, pr)
 	if !ok {
 		return

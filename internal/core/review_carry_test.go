@@ -1201,3 +1201,86 @@ func TestPRDiffHeadParsesForgejoRef(t *testing.T) {
 		t.Fatalf("PRDiffHead github err = %v, want ErrUnsupported", err)
 	}
 }
+
+// Audit #5497.4, #5497.8, #5497.13, #5497.15:
+//   - noteAuditHeadDiff refuses to record a hash while Forgejo's refs/pull/N/head lags.
+//   - invalidateFalseCarry keeps a carry when CommitParents errors (without poisoning
+//     verifiedCarries), preserves a chained merge A->B->C when the carried=1 row is
+//     missing, and memoizes positively verified carries in verifiedCarries.
+func TestInvalidateFalseCarryMemoChainedMergeAndNoteAuditLag(t *testing.T) {
+	loadPR := func(t *testing.T, pe *prEnv) *PullRequest {
+		t.Helper()
+		var id int64
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		got, err := pe.s.prByID(pe.ctx, pe.s.db.R, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	t.Run("noteAuditHeadDiff skips lagging pull diff ref", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		pr := reviewedFirst(t, pe)
+		pe.fg.diffHead = map[int]string{pr.Number: "0000000old"}
+		stored := loadPR(t, pe)
+		pe.s.noteAuditHeadDiff(pe.ctx, stored)
+		var n int
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT count(*) FROM reviewed_heads WHERE pr_id = ? AND automation_id = ? AND head_sha = ?`,
+			stored.ID, auditCarryRuleID, stored.HeadSHA).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("noteAuditHeadDiff recorded diff hash while refs/pull/N/head lagged (rows=%d)", n)
+		}
+	})
+
+	t.Run("CommitParents error keeps carry without poisoning verifiedCarries memo", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		_ = reviewedFirst(t, pe)
+		stored := loadPR(t, pe)
+		stored.HeadSHA = "2222222bbbb"
+		stored.carriedSHA = "2222222bbbb"
+		stored.carriedFromSHA = "1111111aaaa"
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `UPDATE pull_requests SET head_sha = '2222222bbbb', carried_sha = '2222222bbbb', carried_from_sha = '1111111aaaa' WHERE id = ?`, stored.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Leave pe.fg.parents empty so CommitParents errors; no storedHash so diffVerified=true, parentsVerified=false.
+		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
+			t.Fatalf("CommitParents error should not clear carry")
+		}
+		if pe.s.verifiedCarriesCount.Load() != 0 {
+			t.Fatalf("CommitParents error poisoned verifiedCarriesCount=%d", pe.s.verifiedCarriesCount.Load())
+		}
+		// Once parents are available and confirm a valid base merge, verifiedCarries stores and hits.
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa", "basebase01"}}
+		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
+			t.Fatalf("legitimate base merge carry should not be cleared")
+		}
+		if pe.s.verifiedCarriesCount.Load() != 1 {
+			t.Fatalf("expected verifiedCarriesCount=1 after verifying legitimate carry, got %d", pe.s.verifiedCarriesCount.Load())
+		}
+	})
+
+	t.Run("chained merge with missing carried reviewed_heads row is preserved", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		_ = reviewedFirst(t, pe)
+		stored := loadPR(t, pe)
+		// Chain A(1111111aaaa) -> B(midmerge222) -> C(3333333cccc); carried=1 row missing, so fallback is A.
+		stored.HeadSHA = "3333333cccc"
+		stored.carriedSHA = "3333333cccc"
+		stored.carriedFromSHA = "1111111aaaa"
+		pe.fg.parents = map[string][]string{
+			"3333333cccc": {"midmerge222", "basebase02"},
+			"midmerge222": {"1111111aaaa", "basebase01"},
+		}
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `UPDATE pull_requests SET head_sha = '3333333cccc', carried_sha = '3333333cccc', carried_from_sha = '1111111aaaa' WHERE id = ?`, stored.ID); err != nil {
+			t.Fatal(err)
+		}
+		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
+			t.Fatalf("chained base merge with missing carried=1 row was falsely invalidated")
+		}
+	})
+}

@@ -1425,9 +1425,7 @@ func (s *Service) ensureVerifyingFollowUpAuditState(ctx context.Context, pr *Pul
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return verifyAuditState{}
 	}
-	if pr.carriedSHA != "" && sameSHA(pr.carriedSHA, pr.HeadSHA) {
-		s.invalidateFalseCarry(ctx, pr)
-	}
+	s.invalidateFalseCarry(ctx, pr)
 	needed, maxDecidedAt, err := s.unverifiedFollowUpInfo(ctx, pr)
 	if err != nil {
 		if readFault(err) {
@@ -1607,18 +1605,19 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 										AND c.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha))))
 				)
 				OR (
-					NOT EXISTS (SELECT 1 FROM code_audits c
-						WHERE c.pr_id = p.id AND c.purpose = ''
-							AND c.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha))
-					AND EXISTS (SELECT 1 FROM code_audits d JOIN code_audit_findings f ON f.audit_id = d.id
+					EXISTS (SELECT 1 FROM code_audits d JOIN code_audit_findings f ON f.audit_id = d.id
 						WHERE d.pr_id = p.id AND d.purpose = '' AND d.status = ?
 							AND f.state = 'fixed' AND f.decided_by IS NULL
 							AND (f.severity IN ('critical', 'high') OR d.request_key LIKE 'review-round:%:check%')
-							AND lower(coalesce(nullif(d.to_sha, ''), d.ref)) != lower(p.head_sha))
+							AND lower(coalesce(nullif(d.to_sha, ''), d.ref)) != lower(p.head_sha)
+							AND NOT EXISTS (SELECT 1 FROM code_audits c
+								WHERE c.pr_id = p.id AND c.purpose = ''
+									AND c.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
+									AND (c.status != ? OR c.created_at > coalesce(f.decided_at, 0))))
 				)
 			)
 		ORDER BY p.id ASC LIMIT ?`,
-		after, AuditFailed, AuditLimited, cutoff, AuditDone, verifySweepScanMax)
+		after, AuditFailed, AuditLimited, cutoff, AuditDone, AuditDone, verifySweepScanMax)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list failed verifying follow-up audits to retry", "err", err)
@@ -2944,6 +2943,31 @@ func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit
 		if err == nil {
 			add(peer)
 		}
+	}
+	// Preserve any same-head done audit rotated to :prior-verify:<id> so a
+	// clean verifying follow-up audit on the same head can never shadow or
+	// drop open findings discovered by the rotated audit (Audit #5497.1).
+	if ref != "" {
+		priorPrefix := fmt.Sprintf(prAuditKey, prID, strings.ToLower(ref)) + ":prior-verify:%"
+		rows, qerr := s.db.R.QueryContext(ctx, `SELECT a.id, a.status FROM code_audits a
+			WHERE a.pr_id = ? AND a.purpose = '' AND a.request_key LIKE ? AND a.status = ?`,
+			prID, priorPrefix, AuditDone)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var prior finishedAudit
+			if serr := rows.Scan(&prior.id, &prior.status); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			add(prior)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
 	}
 	if overRef != "" {
 		k1 := fmt.Sprintf(prAuditKey, prID, strings.ToLower(overRef))

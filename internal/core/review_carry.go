@@ -346,6 +346,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	// behind GET /pulls/{n}, so also verify refs/pull/{n}/head matches
 	// fp.HeadSHA before and after reading the diff (WP-2567).
 	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, isSameDiff) {
+		s.log.InfoContext(ctx, "no carry: pull request head or diff ref not ready", "pr", old.ID, "head", short(fp.HeadSHA))
 		return nil
 	}
 	diff, err := cl.PRDiff(ctx, f, repo, fp)
@@ -354,6 +355,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 		return nil
 	}
 	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, isSameDiff) {
+		s.log.InfoContext(ctx, "no carry: pull request head or diff ref changed during read", "pr", old.ID, "head", short(fp.HeadSHA))
 		return nil
 	}
 	gotHash := udiff.ChangeHash(diff)
@@ -376,7 +378,7 @@ func (s *Service) prDiffAtHead(ctx context.Context, cl ForgePRs, f *Forge, repo 
 	if err != nil || cur == nil || !sameSHA(cur.HeadSHA, headSHA) || baseRetargeted(baseRef, cur.BaseRef) {
 		return false
 	}
-	if checkDiffRef && f.Kind != "github" && f.Kind != "gitlab" {
+	if checkDiffRef {
 		if dh, ok := s.Forges.(prDiffHeadChecker); ok {
 			refSHA, rerr := dh.PRDiffHead(ctx, f, repo, number)
 			if rerr != nil {
@@ -391,14 +393,27 @@ func (s *Service) prDiffAtHead(ctx context.Context, cl ForgePRs, f *Forge, repo 
 	return true
 }
 
+const verifiedCarriesCap = 4096
+
+func (s *Service) rememberVerifiedCarry(key string) {
+	if s.verifiedCarriesCount.Load() >= verifiedCarriesCap {
+		s.verifiedCarries.Clear()
+		s.verifiedCarriesCount.Store(0)
+	}
+	if _, loaded := s.verifiedCarries.LoadOrStore(key, struct{}{}); !loaded {
+		s.verifiedCarriesCount.Add(1)
+	}
+}
+
 // invalidateFalseCarry checks a PR whose current head carries an earlier head
 // (excluding Waypoint renumber commits) against the forge and clears the carry
 // when the commit history or live diff proves it was a false carry (e.g., a
 // multi-commit forward push recorded while Forgejo's /pulls/N.diff lagged,
 // WP-2567). Also invalidates any false-carry skipped bot_runs rows on that
-// head so the gate stops reporting "Reviewed: no issues found" and requeues
-// the review. Legitimate carries are memoized per (pr, head, from) once
-// positively verified so repeated ticks do not re-query the forge.
+// head and atomically requeues their replacement review runs in the same
+// transaction so the gate stops reporting "Reviewed: no issues found".
+// Legitimate carries are memoized per (pr, head, from, storedHash) with a
+// bounded cap once positively verified so repeated ticks do not re-query the forge.
 func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) bool {
 	if pr == nil || pr.HeadSHA == "" || pr.carriedSHA == "" || !sameSHA(pr.carriedSHA, pr.HeadSHA) {
 		return false
@@ -415,13 +430,14 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 		}
 		return false
 	}
-	if fromSHA == "" {
+	hasImmediateFrom := fromSHA != ""
+	if !hasImmediateFrom {
 		fromSHA = pr.carriedFromSHA
 	}
 	if fromSHA == "" || sameSHA(fromSHA, pr.HeadSHA) {
 		return false
 	}
-	cacheKey := fmt.Sprintf("%d:%s:%s", pr.ID, strings.ToLower(pr.HeadSHA), strings.ToLower(fromSHA))
+	cacheKey := fmt.Sprintf("%d:%s:%s:%s", pr.ID, strings.ToLower(pr.HeadSHA), strings.ToLower(fromSHA), storedHash)
 	if _, ok := s.verifiedCarries.Load(cacheKey); ok {
 		return false
 	}
@@ -437,15 +453,24 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 	parentsVerified := false
 	if sc, ok := s.Forges.(commitParenter); ok {
 		if ps, perr := sc.CommitParents(rctx, f, pr.Repo, pr.HeadSHA); perr == nil && len(ps) > 0 {
-			kind, rejectWhy, indeterminate := s.carryParentShape(rctx, f, pr.Repo, pr.ID, fromSHA, pr.HeadSHA, ps)
-			switch {
-			case kind == "renumber":
-				s.verifiedCarries.Store(cacheKey, struct{}{})
-				return false
-			case kind != "":
+			// When the carried=1 reviewed_heads row is missing, fromSHA fell
+			// back to pr.carriedFromSHA (the original content SHA, not the
+			// immediate parent in a chained base merge A->B->C). Do not reject
+			// a 2-parent merge commit as "non-carry parent shape" in that case
+			// (Audit #5497.8).
+			if !hasImmediateFrom && len(ps) == 2 {
 				parentsVerified = true
-			case !indeterminate && rejectWhy != "":
-				falseCarry, why = true, rejectWhy
+			} else {
+				kind, rejectWhy, indeterminate := s.carryParentShape(rctx, f, pr.Repo, pr.ID, fromSHA, pr.HeadSHA, ps)
+				switch {
+				case kind == "renumber":
+					s.rememberVerifiedCarry(cacheKey)
+					return false
+				case kind != "":
+					parentsVerified = true
+				case !indeterminate && rejectWhy != "":
+					falseCarry, why = true, rejectWhy
+				}
 			}
 		}
 	}
@@ -467,39 +492,50 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 	}
 	if !falseCarry {
 		if parentsVerified && diffVerified {
-			s.verifiedCarries.Store(cacheKey, struct{}{})
+			s.rememberVerifiedCarry(cacheKey)
 		}
 		return false
 	}
 	type requeueSpec struct {
 		projectID    int64
 		automationID *int64
-		opts         reviewOptions
+		rawOpts      string
 	}
-	var toRequeue []requeueSpec
-	if rows, qerr := s.db.R.QueryContext(ctx, `SELECT project_id, automation_id, options FROM bot_runs
-		WHERE pr_id = ? AND kind = 'review' AND lower(head_sha) = lower(?)
-			AND status = 'skipped' AND summary LIKE ? || '%'`, pr.ID, pr.HeadSHA, carriedPrefix); qerr == nil {
+	cleared := false
+	invalidatedRuns := false
+	requeued := 0
+	errMsg := "invalidated false carry (" + why + ")"
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var toRequeue []requeueSpec
+		rows, qerr := t.QueryContext(ctx, `SELECT project_id, automation_id, options FROM bot_runs
+			WHERE pr_id = ? AND kind = 'review' AND lower(head_sha) = lower(?)
+				AND status = 'skipped' AND summary LIKE ? || '%'`, pr.ID, pr.HeadSHA, carriedPrefix)
+		if qerr != nil {
+			return qerr
+		}
 		for rows.Next() {
 			var pid int64
 			var aid sql.NullInt64
 			var rawOpts string
-			if rows.Scan(&pid, &aid, &rawOpts) == nil {
-				spec := requeueSpec{projectID: pid}
-				if aid.Valid {
-					id := aid.Int64
-					spec.automationID = &id
-				}
-				_ = json.Unmarshal([]byte(rawOpts), &spec.opts)
-				toRequeue = append(toRequeue, spec)
+			if serr := rows.Scan(&pid, &aid, &rawOpts); serr != nil {
+				_ = rows.Close()
+				return serr
 			}
+			spec := requeueSpec{projectID: pid, rawOpts: rawOpts}
+			if aid.Valid {
+				id := aid.Int64
+				spec.automationID = &id
+			}
+			toRequeue = append(toRequeue, spec)
 		}
-		_ = rows.Close()
-	}
-	cleared := false
-	invalidatedRuns := false
-	errMsg := "invalidated false carry (" + why + ")"
-	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return rerr
+		}
+		if cerr := rows.Close(); cerr != nil {
+			return cerr
+		}
+
 		res, err := t.ExecContext(ctx, `UPDATE pull_requests
 			SET carried_sha = '', carried_from_sha = '', carried_at = NULL
 			WHERE id = ? AND lower(carried_sha) = lower(?)`, pr.ID, pr.HeadSHA)
@@ -523,6 +559,33 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 		if n, _ := rres.RowsAffected(); n > 0 {
 			invalidatedRuns = true
 		}
+		// Atomically enqueue replacement review runs inside the same
+		// transaction so a failure or restart cannot lose them (Audit #5497.9).
+		nowMS := s.nowMS()
+		for _, spec := range toRequeue {
+			var existingID int64
+			qerr := t.QueryRowContext(ctx, `SELECT id FROM bot_runs
+				WHERE project_id = ? AND automation_id IS ? AND pr_id = ? AND kind = 'review'
+					AND head_sha = ? AND status IN ('queued','running')`,
+				spec.projectID, spec.automationID, pr.ID, pr.HeadSHA).Scan(&existingID)
+			if qerr == nil {
+				continue
+			} else if !errors.Is(qerr, sql.ErrNoRows) {
+				return qerr
+			}
+			if spec.rawOpts == "" {
+				spec.rawOpts = "{}"
+			}
+			ires, ierr := t.ExecContext(ctx, `INSERT INTO bot_runs(project_id, automation_id, pr_id, kind, head_sha, options, reason, comment_id, created_at)
+				VALUES (?,?,?,'review',?,?,?, '', ?)`,
+				spec.projectID, spec.automationID, pr.ID, pr.HeadSHA, spec.rawOpts, "pushed", nowMS)
+			if ierr != nil {
+				return ierr
+			}
+			runID, _ := ires.LastInsertId()
+			requeued++
+			t.emit(&Event{Kind: EvBotRun, ProjectID: spec.projectID, New: "queued", Data: prEventData(pr, map[string]any{"run_id": runID, "bot_run": runID})})
+		}
 		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "invalidate false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
@@ -530,13 +593,12 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 	}
 	if cleared || invalidatedRuns {
 		pr.carriedSHA, pr.carriedFromSHA, pr.carriedAt = "", "", nil
-		s.log.InfoContext(ctx, "invalidated false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "head", short(pr.HeadSHA), "from", short(fromSHA), "why", why, "requeued_reviews", len(toRequeue))
-		for _, spec := range toRequeue {
-			if _, rerr := s.enqueueBotRun(ctx, spec.projectID, spec.automationID, pr, "review", spec.opts, "pushed", ""); rerr != nil {
-				s.log.WarnContext(ctx, "requeue review after invalidating false carry", "pr", pr.ID, "head", short(pr.HeadSHA), "err", rerr)
-			}
+		s.log.InfoContext(ctx, "invalidated false review carry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "head", short(pr.HeadSHA), "from", short(fromSHA), "why", why, "requeued_reviews", requeued)
+		if requeued > 0 {
+			s.skipStaleRuns(ctx)
+			s.kickBots()
 		}
-		if len(toRequeue) == 0 && invalidatedRuns {
+		if requeued > 0 || invalidatedRuns {
 			if gerr := s.evalGate(ctx, pr.ID); gerr != nil && readFault(gerr) {
 				s.log.WarnContext(ctx, "refresh gate after invalidating false carry", "pr", pr.ID, "err", gerr)
 			}

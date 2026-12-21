@@ -318,13 +318,13 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return nil, formatDuplicateArmError(cur, conflicts)
 			}
 		}
-		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
-			return nil, err
-		}
 		if len(pendingStageRecoveries) > 0 {
 			if err := s.commitFailedStageRecoveries(ctx, pendingStageRecoveries); err != nil {
 				return nil, err
 			}
+		}
+		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
+			return nil, err
 		}
 		if in.Review == ShipReview || in.Review == ShipSkip {
 			pr, err := s.prByID(ctx, s.db.R, existing)

@@ -2716,7 +2716,7 @@ func (s *Service) tryRecoverFailedStageForShip(ctx context.Context, actor *Actor
 		return false, blockMsg
 	}
 	if err := s.commitFailedStageRecoveries(ctx, []*failedStageRecovery{rec}); err != nil {
-		return false, ""
+		return false, err.Error()
 	}
 	return true, ""
 }

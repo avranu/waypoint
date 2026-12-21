@@ -1407,6 +1407,79 @@ func TestVerifyingAuditWithOpenHighFindingNotOverwrittenOnSameHead(t *testing.T)
 	}
 }
 
+// Audit #5497.1 & #5497.7:
+//   - If V0 on head H was created BEFORE an agent marked an older finding fixed
+//     and V0 finishes with its own open high finding V0.1, rotating V0 to
+//     :prior-verify:<V0> to queue V1 on H must NEVER drop V0.1 from auditHolds
+//     or auditTodo even when V1 finishes clean.
+//   - sweepVerifyingFollowUpAudits must select a PR whose current head only has
+//     a done canonical audit created before the fix mark.
+func TestReplacedSameHeadAuditRetainsOpenHighFindingsAndSweepSelectsIt(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+	be.start(be.pr(7))
+
+	// Audit #1 on initial head is a carried review-round audit with a high defect.
+	be.endAudit(box, "done", [2]string{"high", "Original carried defect"})
+	firstID := be.auditID()
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = 'review-round:778:audit' WHERE id = %d`, firstID))
+
+	// Push head H and finish V0 on H WITH its own open high finding BEFORE marking 1.1 fixed.
+	pushed := p
+	pushed.HeadSHA = "9999999cccc"
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	be.s.requestPRAudit(be.ctx, be.pr(7).ID)
+	be.s.Wait()
+	be.endAudit(box, "done", [2]string{"high", "V0 new high defect on H"})
+	v0ID := be.auditID()
+
+	// Advance clock so decided_at is strictly after V0's created_at, then mark 1.1 fixed.
+	be.setClock(be.clockNow().Add(5 * time.Minute))
+	be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/claude-sonnet-5-5', decided_at = %d WHERE audit_id = %d AND ordinal = 1`,
+		be.s.nowMS(), firstID))
+
+	// sweepVerifyingFollowUpAudits must select this PR and queue V1 (replacing V0's key).
+	be.s.verifySweepAfter.Store(0)
+	be.s.sweepVerifyingFollowUpAudits(be.ctx)
+	be.s.Wait()
+	if got := be.audits(); len(got) < 3 {
+		t.Fatalf("sweepVerifyingFollowUpAudits did not queue V1 over predating done V0: %v", got)
+	}
+
+	// Finish V1 cleanly with zero findings.
+	be.endAudit(box, "done")
+	v1ID := be.auditID()
+	if v1ID == v0ID {
+		t.Fatalf("expected distinct V1 audit after rotating V0 #%d", v0ID)
+	}
+
+	// V0.1 MUST still appear in both auditTodo and merge holds (auditHolds).
+	wantID := fmt.Sprintf("%d.1", v0ID)
+	todo := be.s.auditTodo(be.ctx, be.pr(7).ID)
+	foundTodo := false
+	for _, f := range todo {
+		if f.ID == wantID {
+			foundTodo = true
+			break
+		}
+	}
+	if !foundTodo {
+		t.Fatalf("auditTodo dropped rotated V0 finding %s after clean V1 #%d: %+v", wantID, v1ID, todo)
+	}
+	if r := be.reasons(7); !strings.Contains(r, wantID) {
+		t.Fatalf("merge holds dropped rotated V0 finding %s after clean V1 #%d: %q", wantID, v1ID, r)
+	}
+}
+
 // TestVerifyingFollowUpAuditNotBlockedByPriorDoneAuditOnSameHead proves that a
 // done PR audit created before an agent marked a carried finding fixed cannot
 // block ensureVerifyingFollowUpAuditState from queueing a fresh verifying audit.

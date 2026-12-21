@@ -860,6 +860,22 @@ func (s *Store) RecoverableFailedStages(ctx context.Context) ([]StageRun, error)
 		WHERE s.state = ? AND s.stage_id != 'ship'
 			AND st.category NOT IN ('done', 'canceled')
 			AND s.reflexion_json LIKE '%arbiter did not complete:%' COLLATE NOCASE
+			AND (
+				s.reflexion_json LIKE '%is weaker than reviewer%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%nothing at the quality bar%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%no_model_at_bar%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%cooling down%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%at a limit%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%rate limit%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%too many requests%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%usage exceeded%' COLLATE NOCASE
+				OR s.reflexion_json LIKE '%temporarily unavailable%' COLLATE NOCASE
+			)
+			AND s.stage_index < (
+				SELECT max(s3.stage_index) FROM structured_stage_runs s3
+				WHERE s3.issue_id = s.issue_id
+					AND ((s.decision_id IS NULL AND s3.decision_id IS NULL) OR s3.decision_id = s.decision_id)
+			)
 			AND s.id = (
 				SELECT s2.id FROM structured_stage_runs s2
 				WHERE s2.issue_id = s.issue_id AND s2.state = ?
