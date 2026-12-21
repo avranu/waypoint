@@ -97,7 +97,7 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 		{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate limited"},
 	})
 
-	body, err := migrations.ReadFile("migrations/0397_backfill_audit_attempt_outage.sql")
+	body, err := migrations.ReadFile("migrations/0400_backfill_audit_attempt_outage.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
