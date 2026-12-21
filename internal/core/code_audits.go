@@ -2998,7 +2998,12 @@ func (s *Service) auditFixTask(ctx context.Context, id int64) {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "record an audit fix task", "audit", a.ID, "err", err)
 		}
+		return
 	}
+	// Re-queue safety screening now that code_audits.fix_issue_id links to
+	// made.ID, in case CreateIssue's EvIssueCreated screen raced ahead of the
+	// link write (WP-2641).
+	s.queueScreenIf(made.ID, true)
 }
 
 // findingToDo says whether a finding is still to do: undecided, or
@@ -3068,8 +3073,11 @@ func noteSuffix(n string) string {
 	return " (" + untrusted(n) + ")"
 }
 
-// auditTaskText is the fix task's description.
-func auditTaskText(a *CodeAudit, base string) string {
+const auditPrototypeNote = "Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n"
+
+// auditTaskHeader is Waypoint's trusted boilerplate header placed before the
+// untrusted findings block in an audit fix task (WP-2641).
+func auditTaskHeader(a *CodeAudit, base string) string {
 	var b strings.Builder
 	if a.Agent == leftoverAgent {
 		fmt.Fprintf(&b, "Waypoint's own review (%s) raised these findings on %s, and nobody judged them before it merged (audit #%d: %s/audits/%d).\n\n", a.Model, a.Title, a.ID, base, a.ID)
@@ -3092,6 +3100,13 @@ For each finding:
 Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what you did" (or confirmed, rejected; add --issue KEY for one you filed). Finish with wp ship -m "summary" (it ships any fixes); the summary says how many were confirmed, fixed, filed (with keys) and rejected.
 
 `, a.ID)
+	return b.String()
+}
+
+// auditTaskText is the fix task's description.
+func auditTaskText(a *CodeAudit, base string) string {
+	var b strings.Builder
+	b.WriteString(auditTaskHeader(a, base))
 	var todo []CodeAuditFinding
 	for _, f := range a.Findings {
 		if findingToDo(f) {
@@ -3100,13 +3115,91 @@ Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what yo
 	}
 	shown := todo[:min(len(todo), AuditShown(a))]
 	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
-		b.WriteString("Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n")
+		b.WriteString(auditPrototypeNote)
 	}
 	writeAuditFindings(&b, shown)
 	if more := len(todo) - len(shown); more > 0 {
 		fmt.Fprintf(&b, "\n%d more finding%s: `wp audit show %d --all` lists them; mark them too.\n", more, plural(more), a.ID)
 	}
 	return b.String()
+}
+
+// splitAuditTaskDesc verifies that desc matches Waypoint's untouched
+// auditTaskText boilerplate for audit a (allowing the auto-retitler's exact
+// original-title prefix) and returns the untrusted findings block inside
+// <untrusted>...</untrusted> (WP-2641). Any edit outside the untrusted block
+// returns ok=false so the safety screen falls back to screening the full text.
+func splitAuditTaskDesc(a *CodeAudit, base, desc string) (findings string, ok bool) {
+	rest := desc
+	titlePrefix := fmt.Sprintf("Check audit #%d: ", a.ID)
+	if strings.HasPrefix(rest, titlePrefix) {
+		line, after, found := strings.Cut(rest, "\n\n")
+		if !found {
+			return "", false
+		}
+		rem := strings.TrimPrefix(line, titlePrefix)
+		digits := 0
+		for digits < len(rem) && rem[digits] >= '0' && rem[digits] <= '9' {
+			digits++
+		}
+		if digits == 0 {
+			return "", false
+		}
+		n, err := strconv.Atoi(rem[:digits])
+		if err != nil || n <= 0 {
+			return "", false
+		}
+		wantMid := strings.TrimRight(fmt.Sprintf(" finding%s in %s", plural(n), excerpt(a.Title, 120)), " ")
+		if rem[digits:] != wantMid {
+			return "", false
+		}
+		rest = after
+	}
+	header := auditTaskHeader(a, base)
+	if !strings.HasPrefix(rest, header) {
+		return "", false
+	}
+	rest = strings.TrimPrefix(rest, header)
+	rest = strings.TrimPrefix(rest, auditPrototypeNote)
+	if !strings.HasPrefix(rest, "<untrusted>\n") {
+		return "", false
+	}
+	rest = strings.TrimPrefix(rest, "<untrusted>\n")
+	findings, tail, found := strings.Cut(rest, "</untrusted>")
+	if !found {
+		return "", false
+	}
+	if findings != "" && !strings.HasSuffix(findings, "\n") {
+		return "", false
+	}
+	if tail != "" {
+		if !strings.HasPrefix(tail, "\n") {
+			return "", false
+		}
+		tail = strings.TrimPrefix(tail, "\n")
+	}
+	if tail != "" {
+		if !strings.HasPrefix(tail, "\n") {
+			return "", false
+		}
+		tailBody := strings.TrimPrefix(tail, "\n")
+		digits := 0
+		for digits < len(tailBody) && tailBody[digits] >= '0' && tailBody[digits] <= '9' {
+			digits++
+		}
+		if digits == 0 {
+			return "", false
+		}
+		more, err := strconv.Atoi(tailBody[:digits])
+		if err != nil || more <= 0 {
+			return "", false
+		}
+		wantTail := fmt.Sprintf(" more finding%s: `wp audit show %d --all` lists them; mark them too.", plural(more), a.ID)
+		if tailBody[digits:] != wantTail && tailBody[digits:] != wantTail+"\n" {
+			return "", false
+		}
+	}
+	return findings, true
 }
 
 // writeAuditFindings writes findings for an agent to check, as the model's
