@@ -37,6 +37,9 @@ var (
 	// shutdown cleanup can reap orphans without touching ephemeral or
 	// gateway-handoff job<id>-<rand> checkouts.
 	warmWorktreeNameRE = lazyre.New(`^(?:job[0-9]+-warm-|warm-)`)
+	// warmWorktreePIDRE extracts the owner runner PID embedded atomically in
+	// warm worktree directory names created by warmWorktreePrefix.
+	warmWorktreePIDRE = lazyre.New(`^(?:job[0-9]+-warm|warm)-p([0-9]+)-`)
 )
 
 func validWarmKey(s string) bool {
@@ -444,23 +447,21 @@ func (p *runnerProc) sweepWarmAudits(ctx context.Context) {
 	}
 }
 
-// stampWarmOwnerPID writes this runner process's PID to a sibling sidecar file
-// (<work>.pid) so a second runner starting in the same cache directory never
-// mistakes this live checkout or retained lease for an orphan (Audit #5295.5).
-func stampWarmOwnerPID(work string) {
-	if work == "" {
-		return
-	}
-	_ = os.WriteFile(work+".pid", []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+// warmWorktreePrefix returns the os.MkdirTemp prefix for a warm audit worktree,
+// embedding this runner's PID directly in the directory name so ownership is
+// recorded atomically by mkdir with zero race window before a second runner's
+// startup reaper can inspect the directory (5456.5 / c10929).
+func warmWorktreePrefix(jobID int64) string {
+	return fmt.Sprintf("job%d-warm-p%d-", jobID, os.Getpid())
 }
 
 // warmWorktreeOwnedByOtherLiveProc reports whether work is owned by another
-// live runner process (via its <work>.pid sidecar) or currently has a live
-// process whose cwd is inside work (protecting older runners that predate the
-// .pid sidecar; Audit #5295.5).
+// live runner process (via the -p<pid>- tag embedded in its directory name)
+// or currently has a live process whose cwd is inside work (protecting older
+// runners whose warm directories predate the -p<pid>- tag; Audit #5295.5).
 func warmWorktreeOwnedByOtherLiveProc(work string) bool {
-	if raw, err := os.ReadFile(work + ".pid"); err == nil { // #nosec G304 -- runner-owned worktree sidecar
-		if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 && pid != os.Getpid() && processAlive(pid) {
+	if m := warmWorktreePIDRE.FindStringSubmatch(filepath.Base(work)); len(m) == 2 {
+		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 0 && pid != os.Getpid() && processAlive(pid) {
 			return true
 		}
 	}
@@ -487,19 +488,7 @@ func (p *runnerProc) reapOrphanedWarmWorktrees(ctx context.Context) int {
 		if ctx != nil && ctx.Err() != nil {
 			break
 		}
-		if !e.IsDir() {
-			// Clean up stale orphan .pid sidecars whose warm worktree is already gone.
-			if strings.HasSuffix(e.Name(), ".pid") {
-				base := strings.TrimSuffix(e.Name(), ".pid")
-				if warmWorktreeNameRE.MatchString(base) {
-					if _, serr := os.Stat(filepath.Join(workRoot, base)); os.IsNotExist(serr) {
-						_ = os.Remove(filepath.Join(workRoot, e.Name()))
-					}
-				}
-			}
-			continue
-		}
-		if !warmWorktreeNameRE.MatchString(e.Name()) {
+		if !e.IsDir() || !warmWorktreeNameRE.MatchString(e.Name()) {
 			continue
 		}
 		full := filepath.Join(workRoot, e.Name())

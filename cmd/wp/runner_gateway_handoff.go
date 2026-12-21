@@ -275,7 +275,6 @@ func (p *runnerProc) cleanupWorktree(bare, work string) {
 	}
 	_ = os.RemoveAll(work)
 	_ = os.Remove(work + ".schema.json")
-	_ = os.Remove(work + ".pid")
 }
 
 // resumeGatewayHandoffs loads any gateway/audit checkpoints saved before an

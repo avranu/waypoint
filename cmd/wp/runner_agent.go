@@ -518,14 +518,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if !warmReused {
 		prefix := fmt.Sprintf("job%d-", run.id)
 		if warmEligible {
-			prefix = fmt.Sprintf("job%d-warm-", run.id)
+			prefix = warmWorktreePrefix(run.id)
 		}
 		work, err = os.MkdirTemp(workRoot, prefix)
 		if err != nil {
 			return failed("%v", err)
-		}
-		if warmEligible {
-			stampWarmOwnerPID(work)
 		}
 	}
 	pushed := false
@@ -548,7 +545,6 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
 		_ = os.RemoveAll(work)
 		_ = os.Remove(work + ".schema.json")
-		_ = os.Remove(work + ".pid")
 		_, _ = p.git(bg, bare, "worktree", "prune")
 		if pushed && in.Branch != "" {
 			_, _ = p.git(bg, bare, "branch", "-D", "--", in.Branch)
@@ -715,7 +711,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		} else {
 			extraCleanupWorks = append(extraCleanupWorks, oldWork)
 		}
-		newWork, mkErr := os.MkdirTemp(workRoot, fmt.Sprintf("job%d-warm-", run.id))
+		newWork, mkErr := os.MkdirTemp(workRoot, warmWorktreePrefix(run.id))
 		if mkErr != nil {
 			work = ""
 			if hx != nil {
@@ -724,7 +720,6 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			return failed("%v", mkErr)
 		}
 		work = newWork
-		stampWarmOwnerPID(work)
 		if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
 			if hx != nil {
 				hx.reviewerFailed()

@@ -786,10 +786,13 @@ func mustReadFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-// TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner verifies Audit #5295.5:
-// a runner starting in a shared cache directory must NOT delete a warm worktree
-// owned by another live runner process (via its .pid sidecar) or one with a
-// live child process running inside it, while still reaping genuine orphans.
+// TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner verifies Audit #5295.5 and
+// 5456.5 / c10929: a runner starting in a shared cache directory must NOT
+// delete a warm worktree owned by another live runner process (encoded
+// atomically in the directory name via -p<pid>- so even a freshly created
+// empty directory before git worktree add is protected with zero race window)
+// or one with a live child process running inside it, while still reaping
+// genuine orphans from dead runners.
 func TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner(t *testing.T) {
 	p := newTestProc(t)
 	r := newFollowUpRepo(t)
@@ -804,16 +807,16 @@ func TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	otherLive := filepath.Join(workRoot, "job101-warm-otherlive")
-	childLive := filepath.Join(workRoot, "job102-warm-childlive")
-	deadOrphan := filepath.Join(workRoot, "job103-warm-deadorphan")
-	for _, w := range []string{otherLive, childLive, deadOrphan} {
-		if _, err := p.git(context.Background(), bare, "worktree", "add", "--detach", "--quiet", w, sha); err != nil {
-			t.Fatalf("worktree add %s: %v", w, err)
-		}
+	// Verify warmWorktreePrefix matches both the warm-name and owner-PID regexes.
+	prefix := warmWorktreePrefix(42)
+	if !warmWorktreeNameRE.MatchString(prefix + "abc") {
+		t.Fatalf("warmWorktreePrefix %q does not match warmWorktreeNameRE", prefix)
+	}
+	if m := warmWorktreePIDRE.FindStringSubmatch(prefix + "abc"); len(m) != 2 || m[1] != fmt.Sprintf("%d", os.Getpid()) {
+		t.Fatalf("warmWorktreePIDRE(%q) = %v, want pid %d", prefix+"abc", m, os.Getpid())
 	}
 
-	// Start a live dummy process to act as another runner PID for otherLive's .pid sidecar.
+	// Start a live dummy process to act as another runner PID.
 	otherRunner := exec.Command("sleep", "30")
 	if err := otherRunner.Start(); err != nil {
 		t.Fatal(err)
@@ -822,12 +825,29 @@ func TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner(t *testing.T) {
 		_ = otherRunner.Process.Kill()
 		_ = otherRunner.Wait()
 	})
-	if err := os.WriteFile(otherLive+".pid", []byte(fmt.Sprintf("%d\n", otherRunner.Process.Pid)), 0o600); err != nil {
+
+	// Freshly created empty directory (before git worktree add or any child
+	// process) with another live runner's PID embedded in its name: zero race window.
+	otherLiveEmpty := filepath.Join(workRoot, fmt.Sprintf("job101-warm-p%d-otherlive", otherRunner.Process.Pid))
+	if err := os.Mkdir(otherLiveEmpty, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	// Start a live child process whose cwd is inside childLive (no .pid sidecar,
-	// simulating an older runner binary before the .pid sidecar existed).
+	childLive := filepath.Join(workRoot, "job102-warm-childlive")
+	// Use a short-lived exited process to obtain a guaranteed dead PID.
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	deadOrphan := filepath.Join(workRoot, fmt.Sprintf("job103-warm-p%d-deadorphan", exited.Process.Pid))
+	for _, w := range []string{childLive, deadOrphan} {
+		if _, err := p.git(context.Background(), bare, "worktree", "add", "--detach", "--quiet", w, sha); err != nil {
+			t.Fatalf("worktree add %s: %v", w, err)
+		}
+	}
+
+	// Start a live child process whose cwd is inside childLive (no -p<pid>- tag,
+	// simulating an older runner binary before the PID-tagged naming).
 	liveChild := exec.Command("sleep", "30")
 	liveChild.Dir = childLive
 	if err := liveChild.Start(); err != nil {
@@ -838,15 +858,6 @@ func TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner(t *testing.T) {
 		_ = liveChild.Wait()
 	})
 
-	// Write a dead PID sidecar for deadOrphan (using a short-lived exited process).
-	exited := exec.Command("true")
-	if err := exited.Run(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(deadOrphan+".pid", []byte(fmt.Sprintf("%d\n", exited.Process.Pid)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	// A second runner starting on the same CacheDir reaps ONLY deadOrphan.
 	p2 := &runnerProc{opts: runnerOpts{CacheDir: cacheDir}}
 	if removed := p2.reapOrphanedWarmWorktrees(context.Background()); removed != 1 {
@@ -855,10 +866,7 @@ func TestReapOrphanedWarmWorktreesSkipsLiveOtherRunner(t *testing.T) {
 	if _, err := os.Stat(deadOrphan); !os.IsNotExist(err) {
 		t.Errorf("deadOrphan still exists")
 	}
-	if _, err := os.Stat(deadOrphan + ".pid"); !os.IsNotExist(err) {
-		t.Errorf("deadOrphan .pid sidecar still exists")
-	}
-	for _, kept := range []string{otherLive, childLive} {
+	for _, kept := range []string{otherLiveEmpty, childLive} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Errorf("live worktree %q was deleted by second runner: %v", kept, err)
 		}
