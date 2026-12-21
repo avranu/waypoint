@@ -1322,11 +1322,18 @@ func TestBabysitNonRefInvalidInputRecoversWithoutPushOrRetarget(t *testing.T) {
 		t.Fatalf("expected permanent invalid-job wait for invalid clone URL: state=%q wait=%q round=%d jobs=%v", b.State, b.Wait, b.Round, be.jobs())
 	}
 
-	// Fix the forge URL without changing HeadSHA, HeadRef, or BaseRef and step.
+	// Fix the forge URL without changing HeadSHA, HeadRef, or BaseRef. Nothing
+	// pushes or retargets, so the periodic sweep must retry once its slow
+	// resync is due.
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET base_url = ? WHERE id = ?`, origBaseURL, be.f.ID); err != nil {
 		t.Fatal(err)
 	}
-	be.step()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET synced_at = ?`, be.s.nowMS()-babysitRestResyncEvery.Milliseconds()); err != nil {
+		t.Fatal(err)
+	}
+	be.s.babysitStepHeld(be.ctx, pr.ID, false, true)
+	be.s.Wait()
+	be.drain()
 	b = be.babysit()
 	jobs := be.jobs()
 	if b.State != BabysitWorking || b.Round != 1 || len(jobs) != 1 {
