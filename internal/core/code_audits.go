@@ -3159,9 +3159,9 @@ Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what yo
 // templateScreen for an audit's follow-up task in one pass (WP-2641).
 // Waypoint's outer boilerplate (auditTaskHeader, optional prototype note, and
 // overflow footer) is trusted context; every non-boilerplate piece (title,
-// full audit title when truncated, non-leftover instructions, and the
-// model-written findings) is recorded as untrusted for both rule scanning and
-// LLM screening.
+// model name, full audit title when truncated, non-leftover instructions, and
+// the model-written findings) is recorded as untrusted for both rule scanning
+// and LLM screening.
 func auditFixTaskSpec(a *CodeAudit, base string) (title, desc string, ts *templateScreen) {
 	var todo []CodeAuditFinding
 	for _, f := range a.Findings {
@@ -3198,6 +3198,10 @@ func auditFixTaskSpec(a *CodeAudit, base string) (title, desc string, ts *templa
 		return title, desc, nil
 	}
 	var parts []templateScreenPart
+	// The model's name is what a runner or a review bot reported.
+	if strings.TrimSpace(a.Model) != "" {
+		parts = append(parts, templateScreenPart{Tag: "audit-model", Text: a.Model})
+	}
 	if a.Title != "" && !strings.Contains(title, a.Title) {
 		parts = append(parts, templateScreenPart{Tag: "audit-target", Text: a.Title})
 	}
