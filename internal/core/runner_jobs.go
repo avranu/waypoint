@@ -38,10 +38,11 @@ var (
 	envKeyRE = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]{0,99}$`)
 	// gitRefRE and branchRE allow characters git check-ref-format accepts in
 	// real-world refs (including Renovate grouped branches like
-	// renovate/rclone-(binary-+-image) and scoped packages with @) while
-	// rejecting options (first char alphanumeric), whitespace, control chars,
-	// and shell command/expansion characters. All runner git calls pass refs
-	// as argv elements without shell interpolation.
+	// renovate/rclone-(binary-+-image) and scoped packages with @). Safety
+	// against shell interpretation rests on passing refs exclusively as argv
+	// elements (never through a shell); these patterns also reject git options
+	// (first char alphanumeric), whitespace, control chars, and common command
+	// separators/substitutions.
 	gitRefRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._/@{}^~+(),-]{0,199}$`)
 	branchRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._/@+(),-]{0,199}$`)
 	// A model name, with the settings some CLIs take in brackets
@@ -58,17 +59,21 @@ var (
 	warmSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
 
+func hasBadRefPath(s string) bool {
+	return strings.Contains(s, "..") || strings.Contains(s, "//") || strings.Contains(s, "/.") || strings.HasSuffix(s, "/") || strings.HasSuffix(s, ".")
+}
+
 // validGitRef: a single commit, tag, branch or revspec (never a range with
 // "..", a malformed path with "//" or "/.", trailing "/" or ".", or an option
 // starting with "-").
 func validGitRef(r string) bool {
-	return gitRefRE.MatchString(r) && !strings.Contains(r, "..") && !strings.Contains(r, "//") && !strings.Contains(r, "/.") && !strings.HasSuffix(r, "/") && !strings.HasSuffix(r, ".")
+	return gitRefRE.MatchString(r) && !hasBadRefPath(r)
 }
 
 // validBranch: a name `git check-ref-format --branch` accepts and git can't
 // take for an option (the first character is alphanumeric).
 func validBranch(b string) bool {
-	if !branchRE.MatchString(b) || strings.Contains(b, "..") || strings.Contains(b, "//") || strings.Contains(b, "/.") || strings.Contains(b, "@{") || strings.HasSuffix(b, ".") {
+	if !branchRE.MatchString(b) || hasBadRefPath(b) {
 		return false
 	}
 	for _, part := range strings.Split(b, "/") {
@@ -79,10 +84,11 @@ func validBranch(b string) bool {
 	return true
 }
 
-// invalidRunnerInputError wraps an ErrInvalid returned by checkRunnerInput so
-// automated callers (such as the babysitter) can distinguish permanent job
-// input validation failures from transient runner-availability or queue-depth
-// rejections without altering error text or matching strings.
+// invalidRunnerInputError wraps a *kernel.InvalidError returned by
+// checkRunnerInput (matched by IsInvalid) so automated callers (such as the
+// babysitter) can distinguish permanent job input validation failures from
+// transient runner-availability or queue-depth rejections without altering
+// error text or matching strings.
 type invalidRunnerInputError struct{ err error }
 
 func (e invalidRunnerInputError) Error() string { return e.err.Error() }
@@ -218,8 +224,8 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if in.Branch != "" && !validBranch(in.Branch) {
 			return n, "", nil, invalid("branch %q isn't a valid branch name", in.Branch)
 		}
-		if in.Target != "" && !validGitRef(in.Target) {
-			return n, "", nil, invalid("target %q isn't a branch, tag or commit", in.Target)
+		if in.Target != "" && (strings.HasPrefix(in.Target, "-") || strings.ContainsFunc(in.Target, func(c rune) bool { return c <= ' ' || c == 0x7f })) {
+			return n, "", nil, invalid("target %q isn't a valid git name", in.Target)
 		}
 		if in.Model != "" && !modelRE.MatchString(in.Model) {
 			return n, "", nil, invalid("model %q isn't allowed", in.Model)

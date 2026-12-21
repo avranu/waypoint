@@ -150,6 +150,10 @@ func isInvalidJobWait(wait string) bool {
 	return strings.HasPrefix(wait, invalidJobWaitPrefix)
 }
 
+func invalidJobKey(pr *PullRequest) string {
+	return "invalid@" + pr.HeadSHA + ":" + pr.HeadRef + ":" + pr.BaseRef
+}
+
 // BabysitRound is one round: the head it was for, what it was given, who
 // got it and what came of it.
 type BabysitRound struct {
@@ -2456,7 +2460,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
 		return
 	}
-	if forced == nil && b.State == BabysitNeedsPerson && sameSHA(b.HeadSHA, pr.HeadSHA) && isInvalidJobWait(b.Wait) {
+	if forced == nil && b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait) && b.told == invalidJobKey(pr) {
 		return
 	}
 	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
@@ -2616,9 +2620,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.log.WarnContext(ctx, "babysit runner job rejected as invalid", "repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "err", why)
 		s.setState(ctx, b, pr, BabysitNeedsPerson, invalidWait)
 		msg := fmt.Sprintf(
-			"%s#%d needs work (%s), and Waypoint couldn't enqueue a runner job: %s. `wp pr todo %d` has the work packet; Waypoint carries on from the next push.",
-			pr.Repo, pr.Number, what, why, pr.Number)
-		s.babysitTell(ctx, b, pr, "invalid@"+pr.HeadSHA, msg)
+			"%s#%d needs work (%s), and Waypoint couldn't enqueue a runner job: <untrusted>%s</untrusted>. `wp pr todo %d` has the work packet; fix the invalid input (such as the branch or base name) or handle it directly, then resume babysitting.",
+			pr.Repo, pr.Number, what, untrusted(excerpt(oneLine(why), 300)), pr.Number)
+		s.babysitTell(ctx, b, pr, invalidJobKey(pr), msg)
 		return
 	}
 	if wait != "" && b.early != nil {
