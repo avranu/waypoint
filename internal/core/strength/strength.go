@@ -511,3 +511,98 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 	}
 	return trustedBar
 }
+
+// Bar is a compact serialized finder bar (structural model name and optional
+// effort) used to persist the rejection strength bar of a set of finders across
+// pruning without losing comparability across lineages, versions, efforts, or
+// unranked tiers.
+type Bar struct {
+	Model  string `json:"model"`
+	Effort string `json:"effort,omitempty"`
+}
+
+// effortFloor returns the effective effort constraint level of e (0 when e is
+// empty or "minimal", since no valid effort in Efforts ranks below index 0).
+func effortFloor(e string) int {
+	if e == "" {
+		return 0
+	}
+	return max(slices.Index(Efforts, e), 0)
+}
+
+// FinderDominates reports whether finder a is at least as strict a rejection
+// bar as finder b under Compare(rejecter, finder): for every rejecter r,
+// Compare(r, a) == AtLeast implies Compare(r, b) == AtLeast.
+func FinderDominates(a, b Model) bool {
+	ta := a.EffectiveFinderTier(Model{})
+	tb := b.EffectiveFinderTier(Model{})
+	if ta != tb {
+		return ta > tb
+	}
+	// Same effective tier: an unranked finder imposes only rejecter.Tier() >= T,
+	// so every finder at tier T dominates it.
+	if !b.Known() {
+		return true
+	}
+	// An unranked finder dominates a known finder at the same tier only when
+	// the known finder imposes no version or effort constraint.
+	if !a.Known() {
+		return b.Major == 0 && effortFloor(b.Effort) == 0
+	}
+	// Both are known at the same tier.
+	ea, eb := effortFloor(a.Effort), effortFloor(b.Effort)
+	if ea < eb {
+		return false
+	}
+	if b.Major == 0 {
+		// Unversioned b with no effort constraint imposes only tier T;
+		// unversioned b with an effort constraint is dominated only by
+		// unversioned a (a versioned a can be bypassed on effort by a newer
+		// same-lineage rejecter).
+		return eb == 0 || a.Major == 0
+	}
+	return a.Major > 0 &&
+		lineage[a.Family] == lineage[b.Family] &&
+		a.Major*100+a.Minor >= b.Major*100+b.Minor
+}
+
+// AddFinderBar merges cand into the minimal non-dominated set of finder bars,
+// preserving exact Compare equivalence against every rejecter. Unrecorded
+// finders (IsUnrecorded(cand.Name)) are canonicalized to Model "unknown" with
+// empty effort so they round-trip unambiguously as a TierApex bar.
+func AddFinderBar(bars []Bar, cand Model) []Bar {
+	var entry Bar
+	switch {
+	case !cand.Known() && IsUnrecorded(cand.Name):
+		cand = Model{Name: "unknown"}
+		entry = Bar{Model: "unknown"}
+	case !cand.Known():
+		cand = Model{Name: cand.Name}
+		entry = Bar{Model: cand.Name}
+	default:
+		entry = Bar{Model: cand.Name, Effort: cand.Effort}
+	}
+	for _, b := range bars {
+		if FinderDominates(Parse(b.Model, b.Effort), cand) {
+			return bars
+		}
+	}
+	out := make([]Bar, 0, len(bars)+1)
+	for _, b := range bars {
+		if !FinderDominates(cand, Parse(b.Model, b.Effort)) {
+			out = append(out, b)
+		}
+	}
+	return append(out, entry)
+}
+
+// CheckFinderBars reports whether rejecter is at least as strong as every bar
+// in bars under Compare. Returns (Weaker, reason) for the first failing bar.
+func CheckFinderBars(rejecter Model, bars []Bar) (Verdict, string) {
+	for _, b := range bars {
+		if v, reason := Compare(rejecter, Parse(b.Model, b.Effort)); v == Weaker {
+			return Weaker, reason
+		}
+	}
+	return AtLeast, ""
+}
