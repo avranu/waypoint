@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,6 +331,207 @@ func TestPROverlapPushedStackHeldWhenParentChangesBase(t *testing.T) {
 			t.Fatalf("#10 on release-1 is still held: why=%q err=%v", why, err)
 		}
 	})
+}
+
+// 5411.1: two pull requests are only "stacked" for a pushed-stack row when the
+// child sits on the parent. The parent stacked onto the child is the other way
+// round: the child is at the bottom, still on the shared base, carrying the
+// parent's merged commits, and nothing else holds it. Neither the pending
+// retarget nor the escalation its stack-cycle check ends in may be finalized or
+// resolved as "now stacked".
+func TestPROverlapPushedStackHeldWhenParentStacksOntoChild(t *testing.T) {
+	be, job, dec := pushedStackEnv(t)
+	be.sg.baseErr = errors.New("forge down")
+	be.endRound(job, "done", "", pushedResult(dec))
+	slipBase(t, be)
+	setBase := func(number int, base string) {
+		t.Helper()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = ? WHERE id = ?`, base, be.pr(number).ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleCleanup := func() {
+		t.Helper()
+		be.s.resolveStaleOverlapsSweep(be.ctx)
+		if _, err := be.s.DetectPROverlaps(be.ctx, be.pr(10).ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+	}
+	setBase(11, "feat-10")
+	staleCleanup()
+	wantPushedStackHeld(t, be, PROverlapStatusApplying, "with the parent stacked onto the child")
+
+	// The retry can't stack #10 onto #11 without a cycle: it hands the row to a
+	// person, and the stale cleanup leaves that escalation alone too.
+	be.sg.baseErr = nil
+	be.setClock(be.clockNow().Add(prReconcileRetryDelay + time.Minute))
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	wantPushedStackHeld(t, be, PROverlapStatusNeedsPerson, "after the retry refused the stack cycle")
+	staleCleanup()
+	wantPushedStackHeld(t, be, PROverlapStatusNeedsPerson, "after the stale cleanup of the escalation")
+	if got := be.pr(10).BaseRef; got != "main" {
+		t.Fatalf("#10 base_ref = %q, want main", got)
+	}
+
+	// Someone puts the stack the right way up: nothing is left to hold.
+	setBase(11, "main")
+	setBase(10, "feat-11")
+	staleCleanup()
+	if status, _ := overlapState(t, be); status != PROverlapStatusResolved {
+		t.Fatalf("status once #10 is stacked on #11 = %q, want resolved", status)
+	}
+}
+
+// 5411.2: detection records new heads on a pushed-stack row without the overlap
+// lock, so a push that lands while the retarget retry is in its forge call must
+// not make the retry's write miss: the attempt has to be counted, and an
+// escalation has to move the row along with the request it opened, or the next
+// dispatch opens another.
+func TestPROverlapRetargetRetryOutcomeSurvivesPushDuringForgeCall(t *testing.T) {
+	be, job, dec := pushedStackEnv(t)
+	be.sg.baseErr = errors.New("forge down")
+	be.endRound(job, "done", "", pushedResult(dec))
+	slipBase(t, be)
+	wantPushedStackHeld(t, be, PROverlapStatusApplying, "after the stage-2 push")
+	var id int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps LIMIT 1`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	// What the retry read before its forge call, then the push that arrives
+	// during it.
+	before := func() *prOverlapRow {
+		t.Helper()
+		row, err := be.s.prOverlapByID(be.ctx, be.s.db.R, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	retryWithPushDuring := func(row *prOverlapRow, number int, sha string) {
+		t.Helper()
+		be.pauseAgents(true)
+		be.overlapPush(number, sha)
+		be.pauseAgents(false)
+		if cur := before(); cur.LowHeadSHA != sha && cur.HighHeadSHA != sha {
+			t.Fatalf("row heads = %q/%q, want the pushed %q recorded", cur.LowHeadSHA, cur.HighHeadSHA, sha)
+		}
+		unlock := be.s.overlapLocks.lock(id)
+		defer unlock()
+		if err := be.s.retryOverlapRetargetLocked(be.ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	row := before()
+	retryWithPushDuring(row, 11, "11new")
+	after := before()
+	if after.Attempts != row.Attempts+1 || after.NextRetryAt == nil || !after.NextRetryAt.After(be.clockNow()) {
+		t.Fatalf("failed retarget was not recorded: attempts %d -> %d, next retry %v", row.Attempts, after.Attempts, after.NextRetryAt)
+	}
+	wantPushedStackHeld(t, be, PROverlapStatusApplying, "after a failed retry raced by a push")
+
+	// The last attempt: the escalation must land on the row.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET attempts = ? WHERE id = ?`, prReconcileApplyMaxAttempts-1, id); err != nil {
+		t.Fatal(err)
+	}
+	retryWithPushDuring(before(), 10, "10new")
+	wantPushedStackHeld(t, be, PROverlapStatusNeedsPerson, "after the final retry raced by a push")
+	var reqID int64
+	var requests int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT coalesce(request_id, 0) FROM pr_overlaps WHERE id = ?`, id).Scan(&reqID); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM requests WHERE title LIKE '%overlapping PRs%'`).Scan(&requests); err != nil {
+		t.Fatal(err)
+	}
+	if reqID == 0 || requests != 1 {
+		t.Fatalf("escalation request = %d with %d overlap request(s), want one request recorded on the row", reqID, requests)
+	}
+}
+
+// 5411.3: a pair that moves together to another shared base, heads unchanged,
+// is reset to detected/assess on the new base. A dispatch that was reading
+// diffs against the old base at that moment must not attach its job to the
+// reset row: the assessment would be of the wrong diffs, and nothing would
+// notice when it finished.
+func TestPROverlapDispatchAbortsWhenSharedBaseMovesDuringDiff(t *testing.T) {
+	be := newOverlapEnv(t)
+	hf := &overlapHookForge{shipForge: be.sg}
+	be.s.Forges = hf
+	diff := "diff --git a/internal/base.go b/internal/base.go\n--- a/internal/base.go\n+++ b/internal/base.go\n@@ -1,2 +1,3 @@\n+func base() {}\n"
+	setOverlapDiff(be, "170aaa", diff)
+	setOverlapDiff(be, "171bbb", diff)
+	// No runner yet: the row waits in detected/assess without a job.
+	for _, p := range []ForgePR{
+		{Number: 170, Title: "PR 170", HeadRef: "feat-170", HeadSHA: "170aaa"},
+		{Number: 171, Title: "PR 171", HeadRef: "feat-171", HeadSHA: "171bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(170).ID)
+	if err != nil || len(ovs) != 1 {
+		t.Fatalf("ListPROverlaps: err=%v len=%d", err, len(ovs))
+	}
+	ovID := ovs[0].ID
+	if ovs[0].Status != PROverlapStatusDetected || ovs[0].RunnerJobID != 0 || len(overlapReconcileJobs(t, be)) != 0 {
+		t.Fatalf("expected a waiting detected row without a job, got status=%q job=%d", ovs[0].Status, ovs[0].RunnerJobID)
+	}
+
+	be.runnerOnline()
+	inDiff := make(chan struct{})
+	releaseDiff := make(chan struct{})
+	var once sync.Once
+	hf.mu.Lock()
+	hf.onDiff = func(string) {
+		once.Do(func() {
+			close(inDiff)
+			<-releaseDiff
+		})
+	}
+	hf.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- be.s.dispatchPROverlapReconcile(be.ctx, ovID) }()
+	select {
+	case <-inDiff:
+	case err := <-done:
+		t.Fatalf("dispatchPROverlapReconcile returned before reading a diff: err=%v", err)
+	}
+
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'develop' WHERE id IN (?, ?)`, be.pr(170).ID, be.pr(171).ID); err != nil {
+		t.Fatal(err)
+	}
+	sig := &proverlap.OverlapSignal{Severity: proverlap.SeverityHigh, Reasons: []string{proverlap.ReasonHunkConflict}, SharedFiles: []string{"internal/base.go"}, ConflictFiles: []string{"internal/base.go"}}
+	if _, _, err := be.s.recordDetectedOverlap(be.ctx, be.p.ID, be.pr(170), be.pr(171), sig, false); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseDiff)
+	if err := <-done; err != nil {
+		t.Fatalf("dispatchPROverlapReconcile: %v", err)
+	}
+	be.s.Wait()
+
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != PROverlapStatusDetected || got.Stage != proverlap.StageAssess || got.BaseRef != "develop" || got.RunnerJobID != 0 {
+		t.Fatalf("a dispatch built on main's diffs took the row reset for develop: status=%q stage=%q base=%q job=%d",
+			got.Status, got.Stage, got.BaseRef, got.RunnerJobID)
+	}
+	for _, jid := range overlapReconcileJobs(t, be) {
+		var st string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		if st != "cancelled" {
+			t.Errorf("stale-base runner job #%d state = %q, want none left queued", jid, st)
+		}
+	}
 }
 
 // c10881 / 5400.3: rows that need nothing must not keep the stale sweep from

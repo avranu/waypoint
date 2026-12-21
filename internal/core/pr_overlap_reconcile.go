@@ -117,11 +117,12 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 
 // overlapSnapshot captures the pre-I/O row state used for strict SQL CAS so
 // slow forge HTTP calls or job enqueues can never resurrect a dismissed row or
-// clobber a concurrent head-change reset.
+// clobber a concurrent reset for new heads or a new shared base.
 type overlapSnapshot struct {
 	id          int64
 	status      string
 	stage       string
+	baseRef     string
 	lowHeadSHA  string
 	highHeadSHA string
 }
@@ -131,9 +132,43 @@ func snapshotOf(row *prOverlapRow) overlapSnapshot {
 		id:          row.ID,
 		status:      row.Status,
 		stage:       row.Stage,
+		baseRef:     row.BaseRef,
 		lowHeadSHA:  row.LowHeadSHA,
 		highHeadSHA: row.HighHeadSHA,
 	}
+}
+
+// guard is the WHERE clause, and its arguments, that matches the row only while
+// it is still what the snapshot saw and has no runner job.
+//
+// Detection (recordDetectedOverlap) writes without the overlap lock. It resets a
+// row for new heads or a new shared base by putting it back to detected/assess,
+// which the status and stage alone can't tell from a row that was already
+// there, so the heads and the base are part of the match. A StageRetarget row is
+// the exception: it is never reset, detection only records the new heads and
+// base on it in place, and whatever was decided for it under the lock (retarget
+// done, retry deferred, handed to a person) still holds for them. Matching the
+// heads there would drop that write whenever a push arrived during the forge
+// call.
+func (sn overlapSnapshot) guard() (string, []any) {
+	where := `id = ? AND status = ? AND stage = ? AND runner_job_id IS NULL`
+	args := []any{sn.id, sn.status, sn.stage}
+	if sn.stage == proverlap.StageRetarget {
+		return where, args
+	}
+	return where + ` AND base_ref = ? AND low_head_sha = ? AND high_head_sha = ?`,
+		append(args, sn.baseRef, sn.lowHeadSHA, sn.highHeadSHA)
+}
+
+// matches is guard for a row already read.
+func (sn overlapSnapshot) matches(cur *prOverlapRow) bool {
+	if cur == nil || cur.ID != sn.id || cur.Status != sn.status || cur.Stage != sn.stage || cur.RunnerJobID != 0 {
+		return false
+	}
+	if sn.stage == proverlap.StageRetarget {
+		return true
+	}
+	return cur.BaseRef == sn.baseRef && cur.LowHeadSHA == sn.lowHeadSHA && cur.HighHeadSHA == sn.highHeadSHA
 }
 
 // dispatchPROverlapReconcile advances a pending overlap record:
@@ -323,9 +358,7 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 
 	// Re-check before enqueuing a runner job if the row already changed during
 	// slow forge diff I/O (avoids creating an unnecessary job in the common race).
-	if cur, cerr := s.prOverlapByID(ctx, s.db.R, row.ID); cerr != nil ||
-		cur.Status != snap.status || cur.Stage != snap.stage || cur.RunnerJobID != 0 ||
-		!sameSHA(cur.LowHeadSHA, snap.lowHeadSHA) || !sameSHA(cur.HighHeadSHA, snap.highHeadSHA) {
+	if cur, cerr := s.prOverlapByID(ctx, s.db.R, row.ID); cerr != nil || !snap.matches(cur) {
 		return nil
 	}
 
@@ -386,19 +419,15 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		nextStatus = proverlap.StatusApplying
 	}
 	now := s.nowMS()
+	where, whereArgs := snap.guard()
 	var committed bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		// #nosec G202 -- guard is a fixed SQL fragment; values are bound
 		res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 			SET status = ?, target_pr_id = ?, runner_job_id = ?, context_summary = ?,
 			    attempts = attempts + 1, next_retry_at = NULL, outcome_note = '', updated_at = ?
-			WHERE id = ?
-			  AND status = ?
-			  AND stage = ?
-			  AND runner_job_id IS NULL
-			  AND low_head_sha = ?
-			  AND high_head_sha = ?`,
-			nextStatus, targetPR.ID, job.ID, ctxSummary, now,
-			snap.id, snap.status, snap.stage, snap.lowHeadSHA, snap.highHeadSHA)
+			WHERE `+where,
+			append([]any{nextStatus, targetPR.ID, job.ID, ctxSummary, now}, whereArgs...)...)
 		if err != nil {
 			return err
 		}
@@ -569,14 +598,21 @@ func (s *Service) parkPushedStackLocked(ctx context.Context, row *prOverlapRow, 
 	}
 }
 
-func (s *Service) finalizeRetargetAlreadyDoneLocked(ctx context.Context, fresh *prOverlapRow, prA, prB *PullRequest) {
+// finalizeRetargetAlreadyDoneLocked marks a parked applying/retarget row
+// reconciled once childPR is found stacked on parentPR without the retry having
+// done it (a person retargeted it, or the forge applied a call that had reported
+// an error). It does nothing unless the child's base is the parent's head: two
+// pull requests stacked the other way round are not this.
+func (s *Service) finalizeRetargetAlreadyDoneLocked(ctx context.Context, fresh *prOverlapRow, parentPR, childPR *PullRequest) {
 	if fresh == nil || fresh.Status != proverlap.StatusApplying || fresh.Stage != proverlap.StageRetarget || fresh.RunnerJobID != 0 {
 		return
 	}
-	parentPR, childPR := overlapStackPair(fresh, prA, prB)
-	if parentPR == nil || childPR == nil {
-		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, prA.ID, prB.ID, "pull requests are now stacked")
+	if parentPR == nil || childPR == nil || parentPR.HeadRef == "" || childPR.BaseRef != parentPR.HeadRef {
 		return
+	}
+	prA, prB := parentPR, childPR
+	if prB.ID < prA.ID {
+		prA, prB = prB, prA
 	}
 	projectID, perr := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
 	if perr != nil {
@@ -603,33 +639,28 @@ func (s *Service) finalizeRetargetAlreadyDoneLocked(ctx context.Context, fresh *
 
 func (s *Service) deferOverlapRetryCAS(ctx context.Context, snap overlapSnapshot, retryAt time.Time, note string, incAttempts bool) error {
 	now := s.nowMS()
+	where, whereArgs := snap.guard()
+	set := `outcome_note = ?, next_retry_at = ?, updated_at = ?`
+	if incAttempts {
+		set = `attempts = attempts + 1, ` + set
+	}
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		q := `UPDATE pr_overlaps
-			SET outcome_note = ?, next_retry_at = ?, updated_at = ?
-			WHERE id = ? AND status = ? AND stage = ? AND runner_job_id IS NULL
-			  AND low_head_sha = ? AND high_head_sha = ?`
-		if incAttempts {
-			q = `UPDATE pr_overlaps
-				SET attempts = attempts + 1, outcome_note = ?, next_retry_at = ?, updated_at = ?
-				WHERE id = ? AND status = ? AND stage = ? AND runner_job_id IS NULL
-				  AND low_head_sha = ? AND high_head_sha = ?`
-		}
-		_, err := t.ExecContext(ctx, q,
-			excerpt(note, 500), retryAt.UnixMilli(), now,
-			snap.id, snap.status, snap.stage, snap.lowHeadSHA, snap.highHeadSHA)
+		// #nosec G202 -- fixed SQL fragments; values are bound
+		_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET `+set+` WHERE `+where,
+			append([]any{excerpt(note, 500), retryAt.UnixMilli(), now}, whereArgs...)...)
 		return err
 	})
 }
 
 func (s *Service) markOverlapResolvedCAS(ctx context.Context, snap overlapSnapshot, status, note string) error {
 	now := s.nowMS()
+	where, whereArgs := snap.guard()
 	return s.write(ctx, SystemActor(), func(t *tx) error {
+		// #nosec G202 -- guard is a fixed SQL fragment; values are bound
 		_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 			SET status = ?, runner_job_id = NULL, outcome_note = ?, next_retry_at = NULL, updated_at = ?, resolved_at = ?
-			WHERE id = ? AND status = ? AND stage = ? AND runner_job_id IS NULL
-			  AND low_head_sha = ? AND high_head_sha = ?`,
-			status, excerpt(note, 500), now, now,
-			snap.id, snap.status, snap.stage, snap.lowHeadSHA, snap.highHeadSHA)
+			WHERE `+where,
+			append([]any{status, excerpt(note, 500), now, now}, whereArgs...)...)
 		return err
 	})
 }
@@ -961,7 +992,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			applySnap := overlapSnapshot{
 				id: row.ID, status: proverlap.StatusApplying, stage: proverlap.StageApply,
-				lowHeadSHA: row.LowHeadSHA, highHeadSHA: row.HighHeadSHA,
+				baseRef: row.BaseRef, lowHeadSHA: row.LowHeadSHA, highHeadSHA: row.HighHeadSHA,
 			}
 			if err := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, dec.Summary); err != nil {
 				if row.Attempts < prReconcileApplyMaxAttempts {
@@ -1296,14 +1327,13 @@ func (s *Service) parkOverlapRetarget(ctx context.Context, overlapID, jobID int6
 
 // finalizeReconciliationCAS commits a final overlap outcome using CAS:
 //   - when jobID != 0: guards WHERE id = ? AND runner_job_id = ? AND status != 'dismissed'
-//   - when jobID == 0: guards WHERE id = ? AND status = snap.status AND stage = snap.stage
-//     AND runner_job_id IS NULL AND low_head_sha = snap.lowHeadSHA AND high_head_sha = snap.highHeadSHA
+//   - when jobID == 0: guards on the snapshot (overlapSnapshot.guard)
 //
 // With a job, the row's head SHAs are set to the pull requests' current heads
 // (pushedSHA for the one the job pushed to). Without one the row keeps the SHAs
-// the CAS just matched: nothing was pushed since they were recorded, and
-// pull_requests may still hold a pre-push head (a failed forge refresh, a late
-// webhook) that would make the push's own webhook look like new commits.
+// it has: nothing was pushed by this step, and pull_requests may still hold a
+// pre-push head (a failed forge refresh, a late webhook) that would make the
+// push's own webhook look like new commits.
 func (s *Service) finalizeReconciliationCAS(ctx context.Context, f *Forge, projectID int64, snap overlapSnapshot, jobID int64, prA, prB *PullRequest, dec *proverlap.ReconcileDecision, status string, parentID, childID, keepID, closeID, reqID, pushedPRID int64, pushedSHA, outcomeNote string, commentOnForge bool) bool {
 	now := s.nowMS()
 	lowSHA, highSHA := prA.HeadSHA, prB.HeadSHA
@@ -1332,17 +1362,20 @@ func (s *Service) finalizeReconciliationCAS(ctx context.Context, f *Forge, proje
 				proverlap.RawDecision(dec), excerpt(outcomeNote, 500), nullID(reqID),
 				now, now, snap.id, jobID, proverlap.StatusDismissed)
 		} else {
+			where, whereArgs := snap.guard()
+			// #nosec G202 -- guard is a fixed SQL fragment; values are bound
 			res, err = t.ExecContext(ctx, `UPDATE pr_overlaps
 				SET status = ?, action = ?, runner_job_id = NULL,
 				    parent_pr_id = ?, child_pr_id = ?, keep_pr_id = ?, close_pr_id = ?,
 				    decision_json = ?, outcome_note = ?, request_id = ?,
 				    next_retry_at = NULL, updated_at = ?, resolved_at = ?
-				WHERE id = ? AND status = ? AND stage = ? AND runner_job_id IS NULL
-				  AND low_head_sha = ? AND high_head_sha = ?`,
-				status, dec.Action,
-				nullID(parentID), nullID(childID), nullID(keepID), nullID(closeID),
-				proverlap.RawDecision(dec), excerpt(outcomeNote, 500), nullID(reqID),
-				now, now, snap.id, snap.status, snap.stage, snap.lowHeadSHA, snap.highHeadSHA)
+				WHERE `+where,
+				append([]any{
+					status, dec.Action,
+					nullID(parentID), nullID(childID), nullID(keepID), nullID(closeID),
+					proverlap.RawDecision(dec), excerpt(outcomeNote, 500), nullID(reqID),
+					now, now,
+				}, whereArgs...)...)
 		}
 		if err != nil {
 			return err

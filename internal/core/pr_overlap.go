@@ -622,13 +622,13 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "one or both pull requests are no longer open/eligible")
 		return
 	}
+	if overlapHoldsPushedStack(fresh) {
+		s.reconcileStalePushedStackLocked(ctx, fresh, prA, prB)
+		return
+	}
 	stacked := (prA.HeadRef != "" && prB.BaseRef == prA.HeadRef) || (prB.HeadRef != "" && prA.BaseRef == prB.HeadRef)
 	if stacked {
 		if fresh.Status == proverlap.StatusApplying && fresh.Action == proverlap.ActionStack {
-			if fresh.Stage == proverlap.StageRetarget {
-				// The base retarget we were waiting to retry has already taken effect.
-				s.finalizeRetargetAlreadyDoneLocked(ctx, fresh, prA, prB)
-			}
 			// StageApply for ActionStack runs on an already-retargeted child PR.
 			return
 		}
@@ -636,17 +636,53 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 		return
 	}
 	if prA.BaseRef != prB.BaseRef {
-		// A pushed stack keeps its hold while the child still targets the shared
-		// base the overlap was recorded on: the parent moving to another base
-		// (stacked onto a third pull request, say) leaves the child carrying the
-		// parent's merged commits, and the pending retarget is still the fix.
-		if overlapHoldsPushedStack(fresh) {
-			if _, child := overlapStackPair(fresh, prA, prB); child != nil && child.BaseRef == fresh.BaseRef {
-				return
-			}
+		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
+		return
+	}
+}
+
+// pushedStackStillHeld reports whether child, which Stage 2 merged parent into,
+// still sits where that is unsafe to merge: not stacked on parent, and targeting
+// either the shared base the overlap was recorded on or whatever base parent
+// targets now (both moved together). Which way the two are stacked matters: a
+// parent stacked onto the child leaves the child at the bottom, on the shared
+// base, free to merge the parent's commits there.
+func pushedStackStillHeld(r *prOverlapRow, parent, child *PullRequest) bool {
+	if child.BaseRef == parent.HeadRef {
+		return false
+	}
+	return child.BaseRef == r.BaseRef || child.BaseRef == parent.BaseRef
+}
+
+// reconcileStalePushedStackLocked is reconcileStaleOverlapRow for a pushed-stack
+// row (overlapHoldsPushedStack) between two still eligible pull requests. The
+// row ends only when the child is stacked on the parent (the retarget it waited
+// for is done) or has left the shared base by itself; a parent that moved to
+// another base, or onto the child, leaves the pending retarget or the person it
+// was handed to as the fix, and the row holding. The caller holds the overlap
+// lock.
+func (s *Service) reconcileStalePushedStackLocked(ctx context.Context, fresh *prOverlapRow, prA, prB *PullRequest) {
+	parent, child := overlapStackPair(fresh, prA, prB)
+	if parent == nil || child == nil {
+		// The record lost which is stacked on which: hold while either could
+		// be the child carrying the other's commits.
+		if pushedStackStillHeld(fresh, prA, prB) || pushedStackStillHeld(fresh, prB, prA) {
+			return
 		}
 		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
 		return
+	}
+	switch {
+	case child.BaseRef == parent.HeadRef:
+		if fresh.Status == proverlap.StatusApplying {
+			// The base retarget we were waiting to retry has already taken effect.
+			s.finalizeRetargetAlreadyDoneLocked(ctx, fresh, parent, child)
+			return
+		}
+		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests are now stacked")
+	case pushedStackStillHeld(fresh, parent, child):
+	default:
+		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
 	}
 }
 
