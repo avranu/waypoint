@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
 // PRFilter narrows a pull request automation. The zero value acts on every
@@ -228,11 +230,12 @@ func (pr *PullRequest) changedLines() (int, bool) {
 
 // prFiles is what a pull request's diff said at one head.
 type prFiles struct {
-	Paths     []string       `json:"paths"`
-	Additions int            `json:"additions"`
-	Deletions int            `json:"deletions"`
-	FileLines map[string]int `json:"file_lines,omitempty"`
-	TooLarge  bool           `json:"too_large,omitempty"`
+	Paths      []string          `json:"paths"`
+	Additions  int               `json:"additions"`
+	Deletions  int               `json:"deletions"`
+	FileLines  map[string]int    `json:"file_lines,omitempty"`
+	FileHashes map[string]string `json:"file_hashes,omitempty"`
+	TooLarge   bool              `json:"too_large,omitempty"`
 }
 
 // loadCachedPRFiles populates pr's files from the head-keyed cache stored in
@@ -285,6 +288,7 @@ func (pr *PullRequest) applyFiles(pf prFiles) {
 	}
 	pr.files, pr.filesKnown = pf.Paths, true
 	pr.fileLines = pf.FileLines
+	pr.fileHashes = pf.FileHashes
 	pr.diffLines = pf.Additions + pf.Deletions
 	if pr.Additions == nil || pr.Deletions == nil {
 		pr.Additions, pr.Deletions = ptr(pf.Additions), ptr(pf.Deletions)
@@ -337,6 +341,7 @@ func diffFiles(diff string) prFiles {
 		pf.Additions += adds
 		pf.Deletions += dels
 		n := adds + dels
+		h := udiff.ChangeHash(fd.text)[:16]
 		var seen []string
 		for _, p := range []string{fd.oldPath, fd.path} {
 			if p == "" || slices.Contains(seen, p) {
@@ -351,6 +356,14 @@ func diffFiles(diff string) prFiles {
 					pf.FileLines = map[string]int{}
 				}
 				pf.FileLines[p] += n
+			}
+			if pf.FileHashes == nil {
+				pf.FileHashes = map[string]string{}
+			}
+			if prev := pf.FileHashes[p]; prev != "" {
+				pf.FileHashes[p] = udiff.ChangeHash(prev + "\n" + h)[:16]
+			} else {
+				pf.FileHashes[p] = h
 			}
 		}
 	}

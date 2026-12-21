@@ -948,8 +948,11 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		if len(mc.conflicted) == 0 {
 			heldOut = bad
 		}
-		if own, lines, ok := p.ownChanges(ctx, bare, work, env, in.Target, baseSHA, heldOut); ok {
+		if own, fileLines, lines, ok := p.ownChanges(ctx, bare, work, env, in.Target, baseSHA, heldOut); ok {
 			result["own_files"], result["lines"] = own, lines
+			if len(fileLines) > 0 {
+				result["own_file_lines"] = fileLines
+			}
 		} else {
 			fmt.Fprintf(run.out, "Couldn't measure the agent's own change\n")
 		}
@@ -1576,17 +1579,17 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 // with the merge git makes of from and the target's commit it has, so only
 // how a conflict was settled and the agent's edits count. Files in skip
 // aren't counted. ok is false when git can't say.
-func (p *runnerProc) ownChanges(ctx context.Context, bare, work string, env []string, target, from string, skip []string) (files []string, lines int, ok bool) {
+func (p *runnerProc) ownChanges(ctx context.Context, bare, work string, env []string, target, from string, skip []string) (files []string, fileLines map[string]int, lines int, ok bool) {
 	since, ok := p.withMerged(ctx, bare, work, env, target, from)
 	if !ok {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	out, err := p.gitRaw(ctx, work, nil, nil, "diff", "--numstat", "--no-renames", "-z", since, "HEAD")
 	if err != nil {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
-	files, lines = numstat(out, skip)
-	return files, lines, true
+	files, fileLines, lines = numstat(out, skip)
+	return files, fileLines, lines, true
 }
 
 // withMerged is from with what HEAD took of target since: from itself when it
@@ -1620,22 +1623,31 @@ func (p *runnerProc) withMerged(ctx context.Context, bare, work string, env []st
 }
 
 // numstat reads `git diff --numstat --no-renames -z`: the files, less those in
-// skip, and their lines added and removed. A binary file's "-" counts as none.
-func numstat(out string, skip []string) ([]string, int) {
+// skip, their per-file changed lines, and total lines added and removed. A
+// binary file's "-" counts as 0 lines.
+func numstat(out string, skip []string) ([]string, map[string]int, int) {
 	files, lines := []string{}, 0
+	var fileLines map[string]int
 	for _, rec := range strings.Split(out, "\x00") {
 		f := strings.SplitN(rec, "\t", 3)
 		if len(f) < 3 || slices.Contains(skip, f[2]) {
 			continue
 		}
 		files = append(files, f[2])
+		if fileLines == nil {
+			fileLines = map[string]int{}
+		}
 		add, err1 := strconv.Atoi(f[0])
 		del, err2 := strconv.Atoi(f[1])
 		if err1 == nil && err2 == nil {
-			lines += add + del
+			n := add + del
+			lines += n
+			fileLines[f[2]] += n
+		} else if _, exists := fileLines[f[2]]; !exists {
+			fileLines[f[2]] = 0
 		}
 	}
-	return files, lines
+	return files, fileLines, lines
 }
 
 // hexObjectID is a git object id (SHA-1 or SHA-256).

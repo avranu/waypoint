@@ -485,18 +485,19 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	parkedChurn := false
 	var unverifiedFindings []string
 	var unverifiedAudits []int64
-	if len(roundFailed) == 0 && !conflict && len(openFindings) == 0 {
+	if len(roundFailed) == 0 && !conflict {
 		if undealt, uerr := s.undealtComments(ctx, pr); uerr == nil && len(undealt) == 0 {
-			if churnHold {
-				parkedChurn = true
-			} else if len(openComments) == 0 {
-				if fs, as, herr := s.unverifiedAuditHoldFindings(ctx, pr); herr != nil {
-					if readFault(herr) {
-						s.log.WarnContext(ctx, "read unverified audit hold for park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
-					}
-				} else if len(fs) > 0 {
-					unverifiedFindings, unverifiedAudits = fs, as
+			fs, as, herr := s.unverifiedAuditHoldFindings(ctx, pr)
+			if herr != nil {
+				if readFault(herr) {
+					s.log.WarnContext(ctx, "read unverified audit hold for park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
 				}
+			} else if churnHold {
+				if len(openFindings) == 0 && len(fs) == 0 {
+					parkedChurn = true
+				}
+			} else if len(openComments) == 0 && len(fs) > 0 && allIn(openFindings, fs) {
+				unverifiedFindings, unverifiedAudits = fs, as
 			}
 		}
 	}
@@ -991,6 +992,11 @@ func namesAny(text string, checks []string) bool {
 	return slices.ContainsFunc(checks, func(c string) bool { return c != "" && strings.Contains(text, strings.ToLower(c)) })
 }
 
+// allIn reports whether every element of sub appears in set.
+func allIn(sub, set []string) bool {
+	return !slices.ContainsFunc(sub, func(id string) bool { return !slices.Contains(set, id) })
+}
+
 // unsettledParkWork filters out comments and audit findings that are confirmed
 // settled in the database (leaving unknown/unreadable IDs intact so callers
 // fail closed). Used by parkBabysit so a round that settled its review comments
@@ -1027,14 +1033,6 @@ func (s *Service) unsettledParkWork(ctx context.Context, pr *PullRequest, commen
 				if rows.Err() == nil {
 					open := map[string]bool{}
 					for _, f := range todo {
-						// Footprint findings marked fixed without a new commit are
-						// unverified fixes tracked by unverifiedAuditHoldFindings,
-						// not open findings; keeping them out of openFindings lets
-						// parkBabysit set ParkedAuditVerify so confirming or
-						// rejecting them unparks the pull request (WP-2642).
-						if f.UnverifiedFix {
-							continue
-						}
 						open[fmt.Sprintf("%d.%d", f.Audit, f.Ordinal)] = true
 					}
 					openFindings = slices.DeleteFunc(slices.Clone(findings), func(id string) bool {
@@ -1309,14 +1307,20 @@ func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *Pu
 	}
 	if !r.ParkedAuditVerify {
 		if len(findings) == 0 || r.Parked == "" || len(r.WaitsOn) > 0 || r.ParkedChurn ||
-			len(r.ParkedOn) > 0 || (resting(r) && len(r.ParkNamed) > 0) || len(r.ParkedChecks) > 0 ||
+			len(r.ParkedOn) > 0 || len(r.ParkedChecks) > 0 ||
 			len(r.Checks) > 0 || r.Conflict || len(r.Comments) > 0 {
 			return ""
 		}
+		if len(r.ParkNamed) > 0 && !allIn(r.ParkNamed, findings) {
+			return ""
+		}
 		if len(r.Findings) > 0 {
-			if _, openFindings := s.unsettledParkWork(ctx, pr, nil, r.Findings); len(openFindings) > 0 {
+			if _, openFindings := s.unsettledParkWork(ctx, pr, nil, r.Findings); !allIn(openFindings, findings) {
 				return ""
 			}
+		}
+		if held, herr := s.churnHeld(ctx, pr); herr != nil || held {
+			return ""
 		}
 		if !resting(r) && !namesUnverifiedAudit(r.Question+"\n"+r.Parked, findings, audits) {
 			return ""

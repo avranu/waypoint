@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -370,9 +371,10 @@ type prFootprint struct {
 // reference before it plus the files and lines of the rounds it covered (a
 // running total, not the head's size: the forge's is not relied on).
 type footprintAt struct {
-	SHA   string   `json:"sha"`
-	Paths []string `json:"paths"`
-	Lines int      `json:"lines"`
+	SHA        string            `json:"sha"`
+	Paths      []string          `json:"paths"`
+	Lines      int               `json:"lines"`
+	FileHashes map[string]string `json:"file_hashes,omitempty"`
 }
 
 type footprintShip struct {
@@ -451,7 +453,7 @@ func (s *Service) recordShip(ctx context.Context, b *Babysit, pr *PullRequest) {
 	}
 	s.loadPRFiles(ctx, pr)
 	lines, known := pr.changedLines()
-	fp.Ship = &footprintShip{footprintAt: footprintAt{SHA: pr.HeadSHA, Paths: pr.files, Lines: lines}, Known: pr.filesKnown && known,
+	fp.Ship = &footprintShip{footprintAt: footprintAt{SHA: pr.HeadSHA, Paths: pr.files, Lines: lines, FileHashes: maps.Clone(pr.fileHashes)}, Known: pr.filesKnown && known,
 		Body: clipLines(strings.TrimSpace(s.prBodyNow(ctx, pr)), intentBodyChars), At: s.now()}
 	s.saveFootprint(ctx, pr.ID, fp)
 }
@@ -467,55 +469,94 @@ type footprintRounds struct {
 	unknown []int // counted rounds whose own change can't be told
 }
 
+// allKeysIn reports whether every key of m appears in paths.
+func allKeysIn(m map[string]int, paths []string) bool {
+	for p := range m {
+		if !slices.Contains(paths, p) {
+			return false
+		}
+	}
+	return true
+}
+
 // roundChange is what reached the branch of a round's change: what it pushed,
-// and what was held of it and pushed later. known is false when its own push
-// can't be told: it reported nothing, or it was given a conflict and its
-// runner didn't separate what the merge brought in from its own change.
-func roundChange(r BabysitRound) (files []string, lines int, known bool) {
+// and what was held of it and pushed later. fileLines holds per-file changed
+// line counts when known (from runner numstat, a single-file round, or an
+// exact unified diff); nil means only the round's total lines is known. known
+// is false when its own push can't be told: it reported nothing, or it was
+// given a conflict and its runner didn't separate what the merge brought in
+// from its own change.
+func roundChange(r BabysitRound) (files []string, fileLines map[string]int, lines int, known bool) {
 	held := r.Held != nil && r.Held.State == heldApplied
 	all := held && r.Held.All // the held patch is the round's whole change
 	known = true
+	pushedEmpty := true
 	if r.Pushed || all {
+		pushedEmpty = false
 		switch {
 		case r.Measured:
 			files, lines = r.Files, r.Lines
+			switch {
+			case len(r.FileLines) > 0:
+				fileLines = maps.Clone(r.FileLines)
+			case len(files) == 1:
+				fileLines = map[string]int{files[0]: lines}
+			case len(files) > 1 && r.Diff != "" && !r.Conflict:
+				if pf := diffFiles(r.Diff); pf.Additions+pf.Deletions == lines && len(pf.FileLines) > 0 && allKeysIn(pf.FileLines, files) {
+					fileLines = pf.FileLines
+				}
+			}
 		case r.Conflict:
 			known = false
 		default:
 			// Recorded before WP-1939, or by an older runner: a capped diff
 			// is a lower bound.
+			pf := diffFiles(r.Diff)
 			if files = r.Files; len(files) == 0 {
-				files = diffFiles(r.Diff).Paths
+				files = pf.Paths
 			}
 			if lines = r.Lines; lines == 0 {
-				lines = diffLines(r.Diff)
+				lines = pf.Additions + pf.Deletions
+			}
+			switch {
+			case len(r.FileLines) > 0:
+				fileLines = maps.Clone(r.FileLines)
+			case len(files) == 1:
+				fileLines = map[string]int{files[0]: lines}
+			case pf.Additions+pf.Deletions == lines && len(pf.FileLines) > 0 && allKeysIn(pf.FileLines, files):
+				fileLines = pf.FileLines
 			}
 			known = len(files) > 0 || r.Diff != ""
 		}
 	}
 	if held && !all {
+		hpf := diffFiles(r.Held.Patch)
+		hLines := hpf.Additions + hpf.Deletions
 		files = append(slices.Clone(files), r.Held.Files...)
-		lines += diffLines(r.Held.Patch)
-	}
-	return files, lines, known
-}
-
-// diffLines counts the added and removed lines of a unified diff, not its
-// file headers.
-func diffLines(diff string) int {
-	n, header := 0, false
-	for _, l := range strings.Split(diff, "\n") {
-		switch {
-		case strings.HasPrefix(l, "diff --git "):
-			header = true
-		case strings.HasPrefix(l, "@@"):
-			header = false
-		case header:
-		case strings.HasPrefix(l, "+"), strings.HasPrefix(l, "-"):
-			n++
+		lines += hLines
+		if fileLines != nil || pushedEmpty {
+			if fileLines == nil && len(r.Held.Files) > 0 {
+				fileLines = map[string]int{}
+			}
+			switch {
+			case hLines == 0:
+				for _, p := range r.Held.Files {
+					if _, ok := fileLines[p]; !ok {
+						fileLines[p] = 0
+					}
+				}
+			case len(hpf.FileLines) > 0:
+				for p, n := range hpf.FileLines {
+					fileLines[p] += n
+				}
+			case len(r.Held.Files) == 1:
+				fileLines[r.Held.Files[0]] += hLines
+			default:
+				fileLines = nil
+			}
 		}
 	}
-	return n
+	return files, fileLines, lines, known
 }
 
 // measureRounds reads the rounds after round `after`, sent no earlier than
@@ -529,7 +570,7 @@ func measureRounds(rounds []BabysitRound, since time.Time, after int, ref footpr
 			continue
 		}
 		m.last = max(m.last, r.N)
-		files, lines, known := roundChange(r)
+		files, _, lines, known := roundChange(r)
 		m.lines += lines
 		if !known {
 			m.unknown = append(m.unknown, r.N)
@@ -619,7 +660,8 @@ func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest)
 	// landed on the base branch must not trigger a footprint check or phantom
 	// findings. Bounds are applied downward only, so stale-base bloat still
 	// cannot trigger one (WP-1939).
-	m = s.scopeFootprintToNetDiff(ctx, pr, ref, m)
+	var netFileHashes map[string]string
+	m, netFileHashes = s.scopeFootprintToNetDiff(ctx, pr, b.Rounds, since, covered, ref, m)
 	grew := m.grew(ref)
 	var why []string
 	if len(m.added) > 0 {
@@ -632,22 +674,23 @@ func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest)
 		return fp, "", false, nil
 	}
 	fp.upTo = m.last
-	fp.next = footprintAt{Paths: append(slices.Clone(ref.Paths), m.added...), Lines: ref.Lines + m.lines}
+	fp.next = footprintAt{Paths: append(slices.Clone(ref.Paths), m.added...), Lines: ref.Lines + m.lines, FileHashes: maps.Clone(netFileHashes)}
 	return fp, "its fix-up rounds " + strings.Join(why, " and "), true, nil
 }
 
-// prNetDiffAtHead returns the files and per-file/total changed lines of the
-// pull request's net diff at pr.HeadSHA (read once per head by loadPRFiles).
-// ok is false when the diff cannot be read or is too large.
-func (s *Service) prNetDiffAtHead(ctx context.Context, pr *PullRequest) (paths []string, fileLines map[string]int, totalLines int, ok bool) {
+// prNetDiffAtHead returns the files, per-file line counts, per-file normalized
+// diff hashes, and total changed lines of the pull request's net diff at
+// pr.HeadSHA (read once per head by loadPRFiles). ok is false when the diff
+// cannot be read or is too large.
+func (s *Service) prNetDiffAtHead(ctx context.Context, pr *PullRequest) (paths []string, fileLines map[string]int, fileHashes map[string]string, totalLines int, ok bool) {
 	if pr == nil || pr.HeadSHA == "" {
-		return nil, nil, 0, false
+		return nil, nil, nil, 0, false
 	}
 	s.loadPRFiles(ctx, pr)
 	if !pr.filesKnown || pr.tooLarge {
-		return nil, nil, 0, false
+		return nil, nil, nil, 0, false
 	}
-	return pr.files, pr.fileLines, pr.diffLines, true
+	return pr.files, pr.fileLines, pr.fileHashes, pr.diffLines, true
 }
 
 // inNetDiff keeps the paths of the net diff.
@@ -655,50 +698,93 @@ func inNetDiff(paths, net []string) []string {
 	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return !slices.Contains(net, p) })
 }
 
-// scopeFootprintToNetDiff bounds measured round churn by the pull request's
-// net diff at HEAD (WP-2642):
+// scopeFootprintToNetDiff scopes measured round churn against the pull
+// request's net diff at HEAD using per-round, per-file accounting (WP-2642):
 //   - Files absent from the net diff are dropped from m.added.
-//   - m.lines is bounded above by the net diff's changed lines across the files
-//     the rounds touched that still appear in the net diff (0 when none do;
-//     falling back to the net diff's total changed lines for older cache rows
-//     without per-file counts).
+//   - A file absent from the net diff, or whose normalized diff hash matches
+//     ref.FileHashes (reverted back to its shipped/checked diff), counts for
+//     0 lines.
+//   - Dead rounds (touching no surviving changed files) are dropped before
+//     summing lines so reverted rounds never pool into unrelated surviving files.
+//   - Rounds with per-file line counts (from runner numstat, single-file
+//     rounds, or exact unified diffs) contribute only their surviving changed
+//     files' lines, capped per file by that file's net diff lines.
+//   - Legacy multi-file rounds without per-file counts are capped individually
+//     by their own surviving changed files' net diff lines (or total net lines
+//     for older cache rows without per-file counts), never pooled across dead
+//     rounds.
 //
-// Bounding by surviving touched files' net lines (never net growth netLines -
-// ref.Lines, and never raising m.lines) keeps in-place rewrites above the
-// threshold while eliminating reverted unrelated, mixed-file, and small-PR
-// in-file churn, and preserves WP-1939 stale-base protection with zero extra
-// forge requests. Because PRDiff is against the base branch (and Forgejo's
-// compare endpoint concatenates per-commit diffs rather than computing a net
-// commit-to-commit diff), an in-file add+revert inside a file that already
-// holds more than half of a >30-line PR fails safe toward running one check
-// whose prompt judges only the net diff. With no readable net diff the rounds'
-// own measure stands.
-func (s *Service) scopeFootprintToNetDiff(ctx context.Context, pr *PullRequest, ref footprintAt, m footprintRounds) footprintRounds {
-	netPaths, fileLines, totalLines, ok := s.prNetDiffAtHead(ctx, pr)
+// Bounds are applied downward only (never raising m.lines), preserving WP-1939
+// stale-base safety and catching in-place rewrites with zero extra forge
+// requests. With no readable net diff the rounds' own measure stands.
+func (s *Service) scopeFootprintToNetDiff(ctx context.Context, pr *PullRequest, rounds []BabysitRound, since time.Time, after int, ref footprintAt, m footprintRounds) (footprintRounds, map[string]string) {
+	netPaths, fileLines, fileHashes, totalLines, ok := s.prNetDiffAtHead(ctx, pr)
 	if !ok {
 		if _, seen := s.footprintUnknown.LoadOrStore(fmt.Sprintf("net:%d:%s", pr.ID, pr.HeadSHA), true); !seen {
 			s.log.InfoContext(ctx, "footprint not scoped to the net diff: it can't be read or is too large", "repo", pr.Repo, "number", pr.Number, "head", short(pr.HeadSHA))
 		}
-		return m
+		return m, nil
 	}
 	rawAdded, rawLines := len(m.added), m.lines
 	m.added = inNetDiff(m.added, netPaths)
-	surviving := inNetDiff(m.files, netPaths)
-	if len(surviving) == 0 {
-		m.lines = 0
-	} else {
-		netCap := totalLines
-		if len(fileLines) > 0 {
+
+	survivingChanged := func(paths []string) []string {
+		var out []string
+		for _, p := range paths {
+			if !slices.Contains(netPaths, p) || slices.Contains(out, p) {
+				continue
+			}
+			if refH := ref.FileHashes[p]; refH != "" && fileHashes[p] == refH {
+				continue
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+
+	perFile := map[string]int{}
+	legacyLines := 0
+	for _, r := range rounds {
+		held := r.Held != nil && r.Held.State == heldApplied
+		if !r.Pushed && !held || r.At.Before(since) || r.N <= after {
+			continue
+		}
+		files, rFileLines, rLines, _ := roundChange(r)
+		surviving := survivingChanged(files)
+		if len(files) > 0 && len(surviving) == 0 {
+			continue
+		}
+		if rFileLines != nil {
+			for p, n := range rFileLines {
+				if slices.Contains(surviving, p) {
+					perFile[p] += n
+				}
+			}
+			continue
+		}
+		capLines := totalLines
+		if len(surviving) > 0 && len(fileLines) > 0 {
 			sum := 0
 			for _, p := range surviving {
 				sum += fileLines[p]
 			}
-			netCap = min(netCap, sum)
+			capLines = min(capLines, sum)
 		}
-		if m.lines > netCap {
-			m.lines = netCap
-		}
+		legacyLines += min(rLines, capLines)
 	}
+
+	scopedLines := legacyLines
+	for p, n := range perFile {
+		if len(fileLines) > 0 {
+			n = min(n, fileLines[p])
+		}
+		scopedLines += n
+	}
+	scopedLines = min(scopedLines, totalLines)
+	if scopedLines < m.lines {
+		m.lines = scopedLines
+	}
+
 	if dropped := rawAdded - len(m.added); dropped > 0 || m.lines < rawLines {
 		if _, seen := s.footprintUnknown.LoadOrStore(fmt.Sprintf("scoped:%d:%s", pr.ID, pr.HeadSHA), true); !seen {
 			s.log.InfoContext(ctx, "footprint scoped to the net diff",
@@ -707,7 +793,7 @@ func (s *Service) scopeFootprintToNetDiff(ctx context.Context, pr *PullRequest, 
 				"suppressed", len(m.added) == 0 && !m.grew(ref))
 		}
 	}
-	return m
+	return m, fileHashes
 }
 
 const followUpGoingSQL = `SELECT status, over_ref, followed_up FROM code_audits WHERE request_key = ?`
@@ -927,7 +1013,7 @@ func (s *Service) footprintContext(ctx context.Context, b *Babysit, pr *PullRequ
 		pr.Repo, pr.Number, untrusted(pr.Title), short(fp.Ship.SHA), len(fp.Ship.Paths), plural(len(fp.Ship.Paths)), fp.Ship.Lines,
 		short(pr.HeadSHA), why)
 	added := measureRounds(b.Rounds, fp.Ship.At, 0, fp.Ship.footprintAt).added
-	netPaths, _, _, netKnown := s.prNetDiffAtHead(ctx, pr)
+	netPaths, _, _, _, netKnown := s.prNetDiffAtHead(ctx, pr)
 	if netKnown {
 		added = inNetDiff(added, netPaths)
 	}

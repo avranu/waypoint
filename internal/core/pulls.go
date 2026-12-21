@@ -76,6 +76,7 @@ type PullRequest struct {
 	ciAnnouncedSHA string
 	files          []string
 	fileLines      map[string]int
+	fileHashes     map[string]string
 	diffLines      int
 	filesKnown     bool
 	tooLarge       bool

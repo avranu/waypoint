@@ -699,9 +699,18 @@ func TestExecPatch(t *testing.T) {
 // no lines, and a file held back isn't listed (WP-1939).
 func TestRoundResultNumstat(t *testing.T) {
 	out := "3\t1\tmain.go\x00-\t-\tlogo.png\x0010\t0\tdocs/a b.md\x007\t0\tci.yml\x00broken\x00"
-	files, lines := numstat(out, []string{"ci.yml"})
+	files, fileLines, lines := numstat(out, []string{"ci.yml"})
 	if want := []string{"main.go", "logo.png", "docs/a b.md"}; !slices.Equal(files, want) || lines != 14 {
 		t.Errorf("numstat = %q %d, want %q 14", files, lines, want)
+	}
+	wantPerFile := map[string]int{"main.go": 4, "logo.png": 0, "docs/a b.md": 10}
+	if len(fileLines) != len(wantPerFile) {
+		t.Fatalf("fileLines = %v, want %v", fileLines, wantPerFile)
+	}
+	for k, v := range wantPerFile {
+		if fileLines[k] != v {
+			t.Errorf("fileLines[%q] = %d, want %d", k, fileLines[k], v)
+		}
 	}
 }
 
@@ -727,6 +736,9 @@ func TestRoundResultLeavesOutWhatItMerged(t *testing.T) {
 	}
 	if own, _ := res["own_files"].([]string); !slices.Equal(own, []string{"fix.txt"}) || res["lines"] != 1 {
 		t.Errorf("own files %v lines %v, want fix.txt and 1", res["own_files"], res["lines"])
+	}
+	if fl, _ := res["own_file_lines"].(map[string]int); len(fl) != 1 || fl["fix.txt"] != 1 {
+		t.Errorf("own_file_lines = %v, want map[fix.txt:1]", res["own_file_lines"])
 	}
 	if files, _ := res["files"].([]string); len(files) != 3 {
 		t.Errorf("files = %v, want everything pushed", res["files"])

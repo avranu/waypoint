@@ -169,9 +169,10 @@ type BabysitRound struct {
 	// (WP-1939). Measured says the runner counted them; an older runner's
 	// Files include what it merged. Kept for a round that pushed, or whose
 	// whole change was held.
-	Files    []string `json:"files,omitempty"`
-	Lines    int      `json:"lines,omitempty"`
-	Measured bool     `json:"measured,omitempty"`
+	Files     []string       `json:"files,omitempty"`
+	FileLines map[string]int `json:"file_lines,omitempty"`
+	Lines     int            `json:"lines,omitempty"`
+	Measured  bool           `json:"measured,omitempty"`
 	// PushFailed: the runner's push of its commits was refused; the head
 	// is as the round found it, so what is left says nothing of its work.
 	PushFailed bool `json:"push_failed,omitempty"`
@@ -1062,9 +1063,10 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		Diff    string   `json:"diff"`
 		Files   []string `json:"files"`
 		// The agent's own files and lines; absent from an older runner.
-		OwnFiles []string `json:"own_files"`
-		Lines    *int     `json:"lines"`
-		Commit   string   `json:"commit"`
+		OwnFiles     []string       `json:"own_files"`
+		OwnFileLines map[string]int `json:"own_file_lines"`
+		Lines        *int           `json:"lines"`
+		Commit       string         `json:"commit"`
 		// What the runner held back of its agent's change to protected files.
 		HeldPatch string   `json:"held_patch"`
 		HeldFiles []string `json:"held_files"`
@@ -1170,7 +1172,7 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			if h := b.Rounds[i].Held; b.Rounds[i].Pushed || h != nil && h.All {
 				b.Rounds[i].Files = res.Files
 				if res.OwnFiles != nil && res.Lines != nil {
-					b.Rounds[i].Files, b.Rounds[i].Lines, b.Rounds[i].Measured = res.OwnFiles, *res.Lines, true
+					b.Rounds[i].Files, b.Rounds[i].FileLines, b.Rounds[i].Lines, b.Rounds[i].Measured = res.OwnFiles, res.OwnFileLines, *res.Lines, true
 				}
 			}
 			if !b.Rounds[i].Pushed && b.Rounds[i].Class != "" {
