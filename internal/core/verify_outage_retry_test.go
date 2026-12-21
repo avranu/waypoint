@@ -401,7 +401,7 @@ func TestOutageRetryThatCannotStartStaysTheSameOutage(t *testing.T) {
 // upgrade on a database that holds pre-WP-2457 failed verifying audits.
 func applyOutageBackfill(t *testing.T, be *bsEnv) {
 	t.Helper()
-	sqlBytes, err := os.ReadFile("../db/migrations/0389_backfill_audit_attempt_outage.sql")
+	sqlBytes, err := os.ReadFile("../db/migrations/0397_backfill_audit_attempt_outage.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
