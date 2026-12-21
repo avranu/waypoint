@@ -345,7 +345,8 @@ func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bo
 // fileChangesMaxLines caps total per-line hashes stored in prFiles.FileChanges
 // (4 raw bytes/line, base64-encoded => <= ~5.4 KiB across the entire map) so
 // large lockfile or generated diffs never bloat pull_requests.files or
-// pull_requests.footprint JSON rows (audit 5492.3).
+// pull_requests.footprint JSON rows (audit 5492.3). A renamed file's two paths
+// share one charge (audit 5542.1), so the map holds at most twice that.
 const fileChangesMaxLines = 1000
 
 // diffFiles lists the files a unified diff touches and counts its added and
@@ -360,6 +361,9 @@ func diffFiles(diff string) prFiles {
 	}
 	changes := map[string][]uint32{}
 	skippedChanges := map[string]bool{}
+	// twin is the other side of each rename: its two paths hold the same
+	// change ids, which spend the line budget once (audit 5542.1).
+	twin := map[string]string{}
 	for _, fd := range fds {
 		adds, dels := diffAddDel(fd.text)
 		pf.Additions += adds
@@ -369,6 +373,9 @@ func diffFiles(diff string) prFiles {
 		var ids []uint32
 		if n > 0 && n <= fileChangesMaxLines {
 			ids = changedLineIDs(fd.text)
+		}
+		if fd.oldPath != "" && fd.path != "" && fd.oldPath != fd.path {
+			twin[fd.oldPath], twin[fd.path] = fd.path, fd.oldPath
 		}
 		var seen []string
 		for _, p := range []string{fd.oldPath, fd.path} {
@@ -418,14 +425,22 @@ func diffFiles(diff string) prFiles {
 		used := 0
 		for _, p := range order {
 			ids := changes[p]
-			if used+len(ids) > fileChangesMaxLines {
+			enc := encodeChangedLineIDs(ids)
+			// A rename's second path repeats the first's ids: store both, charge once.
+			free := false
+			if t, ok := twin[p]; ok {
+				free = pf.FileChanges[t] != "" && pf.FileChanges[t] == enc
+			}
+			if !free && used+len(ids) > fileChangesMaxLines {
 				continue
 			}
 			if pf.FileChanges == nil {
 				pf.FileChanges = map[string]string{}
 			}
-			pf.FileChanges[p] = encodeChangedLineIDs(ids)
-			used += len(ids)
+			pf.FileChanges[p] = enc
+			if !free {
+				used += len(ids)
+			}
 		}
 	}
 	return pf

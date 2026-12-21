@@ -23,8 +23,10 @@ SET attempts = (
                 OR (
                     json_extract(je.value, '$.outcome') = 'unavailable'
                     AND (
-                        json_extract(je.value, '$.error') LIKE 'no runner %'
+                        json_extract(je.value, '$.error') LIKE 'no runner with % is online'
+                        OR json_extract(je.value, '$.error') LIKE 'no runner took it in %'
                         OR json_extract(je.value, '$.error') IN (
+                            'no runner can take it',
                             'no runner took it within a day',
                             'the runner that took it went silent and never reported back'
                         )
@@ -85,8 +87,10 @@ WHERE status = 'failed'
           OR (
               json_extract(je.value, '$.outcome') = 'unavailable'
               AND (
-                  json_extract(je.value, '$.error') LIKE 'no runner %'
+                  json_extract(je.value, '$.error') LIKE 'no runner with % is online'
+                  OR json_extract(je.value, '$.error') LIKE 'no runner took it in %'
                   OR json_extract(je.value, '$.error') IN (
+                      'no runner can take it',
                       'no runner took it within a day',
                       'the runner that took it went silent and never reported back'
                   )

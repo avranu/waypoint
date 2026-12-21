@@ -1998,3 +1998,26 @@ func TestPlanRoundStuckWithNoRounds(t *testing.T) {
 		t.Fatalf("planRound(stuck=true, empty rounds, worstN=3) = %+v, want rungAssessor", plan)
 	}
 }
+
+// Audit 5542.1: a renamed-and-edited file spends the FileChanges line budget
+// once, not once per path, so it doesn't push smaller files out of the map.
+func TestDiffFilesRenameSpendsLineBudgetOnce(t *testing.T) {
+	var d strings.Builder
+	d.WriteString("diff --git a/old/gen.go b/new/gen.go\nrename from old/gen.go\nrename to new/gen.go\n--- a/old/gen.go\n+++ b/new/gen.go\n@@ -1 +1,400 @@\n")
+	for i := range 400 {
+		fmt.Fprintf(&d, "+gen %d\n", i)
+	}
+	d.WriteString("diff --git a/app/big.go b/app/big.go\n--- a/app/big.go\n+++ b/app/big.go\n@@ -1 +1,500 @@\n")
+	for i := range 500 {
+		fmt.Fprintf(&d, "+big %d\n", i)
+	}
+	pf := diffFiles(d.String())
+	for _, p := range []string{"old/gen.go", "new/gen.go", "app/big.go"} {
+		if pf.FileChanges[p] == "" {
+			t.Errorf("FileChanges[%q] missing: the rename's two paths spent the budget twice (%d paths kept)", p, len(pf.FileChanges))
+		}
+	}
+	if pf.FileChanges["old/gen.go"] != pf.FileChanges["new/gen.go"] {
+		t.Errorf("a rename's two paths hold different changes")
+	}
+}

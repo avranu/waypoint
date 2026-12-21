@@ -494,6 +494,49 @@ func TestLegacyPreWP2457OutageVerifyingAuditRecoversAutomatically(t *testing.T) 
 			t.Fatalf("mixed timeout audit became outage: %+v (ok=%v)", plan, ok)
 		}
 	})
+
+	// Configuration failures also start with "no runner" but are recorded with
+	// Outage=false: the backfill must leave them ordinary failures (c11114).
+	for _, msg := range []string{
+		"no runner has cursor installed and signed in",
+		"no runner can run audits",
+		"no runner of yours has cursor-agent installed and signed in (on the runner's machine: install it and sign in, then the runner sees it within a minute)",
+	} {
+		t.Run("configuration failure stays ordinary after migration/"+msg[:24], func(t *testing.T) {
+			be, id := limitedVerifyEnv(t)
+			be.endVerify(id, AuditFailed)
+			cfg := []AuditAttempt{{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "unavailable", Error: msg}}
+			if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ? WHERE id = ?`, attemptsJSON(cfg), id); err != nil {
+				t.Fatal(err)
+			}
+			applyOutageBackfill(t, be)
+			got, err := be.s.auditRow(be.ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if verifyAuditOutage(AuditFailed, got.Attempts) {
+				t.Fatalf("%q was backfilled as an outage: %+v", msg, got.Attempts)
+			}
+		})
+	}
+	for _, msg := range []string{"no runner with cursor is online", "no runner took it in 5m", "no runner can take it"} {
+		t.Run("outage runner failure backfilled/"+msg, func(t *testing.T) {
+			be, id := limitedVerifyEnv(t)
+			be.endVerify(id, AuditFailed)
+			legacy := []AuditAttempt{{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "unavailable", Error: msg}}
+			if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ? WHERE id = ?`, attemptsJSON(legacy), id); err != nil {
+				t.Fatal(err)
+			}
+			applyOutageBackfill(t, be)
+			got, err := be.s.auditRow(be.ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !verifyAuditOutage(AuditFailed, got.Attempts) {
+				t.Fatalf("%q was not backfilled as an outage: %+v", msg, got.Attempts)
+			}
+		})
+	}
 }
 
 // WP-2643: a PR parked in needs_person over a question naming the failed
@@ -567,8 +610,8 @@ func testParkedLegacyOutageUnparks(t *testing.T, auditsFirst bool) {
 	b.JobID = 0
 	b.Rounds = []BabysitRound{{
 		N: 1, SHA: pr.HeadSHA, At: legacyAt.Add(time.Hour), Assessor: true, Outcome: "done",
-		Question: fmt.Sprintf("Can you run wp audit rerun %d?", verifyID),
-		Because:  "babysitter token lacks audits.run permission",
+		Question: fmt.Sprintf("Can you re-run verifying audit %d (wp audit rerun %d)?", verifyID, verifyID),
+		Because:  "babysitter token lacks permission",
 	}}
 	raw, _ := json.Marshal(b.Rounds)
 	if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
@@ -587,8 +630,11 @@ func testParkedLegacyOutageUnparks(t *testing.T, auditsFirst bool) {
 	// Verify assessorPrompt warns against asking a person to run wp audit rerun
 	// for an auto-retrying verifying audit, and unverifiedHold clarifies audits.run.
 	prompt := be.s.assessorPrompt(be.ctx, b, pr, &b.Rounds[0], &PRTodo{}, "test")
-	if !strings.Contains(prompt, "audits.run") || !strings.Contains(prompt, "wp audit rerun") {
-		t.Errorf("assessorPrompt lacks audits.run / wp audit rerun guidance:\n%s", prompt)
+	// The round's own text is chosen to contain neither phrase, so only the
+	// assessorPrompt guidance can supply them (c11115).
+	const guidance = "to run `wp audit rerun` on a verifying follow-up audit that Waypoint is already retrying automatically (job tokens intentionally lack `audits.run`"
+	if !strings.Contains(prompt, guidance) {
+		t.Errorf("assessorPrompt lacks the audits.run / wp audit rerun guidance:\n%s", prompt)
 	}
 
 	before := len(be.audits())
