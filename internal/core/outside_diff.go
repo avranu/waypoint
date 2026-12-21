@@ -22,14 +22,33 @@ import (
 // file the pull request changes (it may be about what the change does
 // there), nor any finding while the diff's files aren't known.
 func (s *Service) outsideDiff(ctx context.Context, pr *PullRequest, comments []*PRReviewComment) map[string]bool {
-	out := map[string]bool{}
-	copied := func(rc *PRReviewComment) bool {
-		return !rc.Dealt && rc.Verdict != VerdictNeedsPerson && rc.Kind == "relayed" && rc.Path != "" && rc.botComment()
-	}
-	if !slices.ContainsFunc(comments, copied) {
-		return out
+	if !slices.ContainsFunc(comments, copiedFinding) {
+		return map[string]bool{}
 	}
 	s.loadPRFiles(ctx, pr)
+	return outsideKnownDiff(pr, comments)
+}
+
+// outsideCachedDiff is outsideDiff from the files kept with the pull request
+// for its head, never asking the forge: for the checks that must not leave
+// SQLite (WP-2568). Until the babysitter has read the head's diff the files
+// aren't known, and no finding is one.
+func (s *Service) outsideCachedDiff(ctx context.Context, pr *PullRequest, comments []*PRReviewComment) map[string]bool {
+	if !slices.ContainsFunc(comments, copiedFinding) || !s.loadCachedPRFiles(ctx, pr) {
+		return map[string]bool{}
+	}
+	return outsideKnownDiff(pr, comments)
+}
+
+// copiedFinding: rc is a bot's finding a mirror copied, still open and not
+// waiting for a person.
+func copiedFinding(rc *PRReviewComment) bool {
+	return !rc.Dealt && rc.Verdict != VerdictNeedsPerson && rc.Kind == "relayed" && rc.Path != "" && rc.botComment()
+}
+
+// outsideKnownDiff is outsideDiff's answer from pr's files as loaded.
+func outsideKnownDiff(pr *PullRequest, comments []*PRReviewComment) map[string]bool {
+	out := map[string]bool{}
 	if !pr.filesKnown || pr.tooLarge || len(pr.files) == 0 {
 		return out
 	}
@@ -37,7 +56,7 @@ func (s *Service) outsideDiff(ctx context.Context, pr *PullRequest, comments []*
 		return out
 	}
 	for _, rc := range comments {
-		if !copied(rc) || slices.Contains(pr.files, rc.Path) {
+		if !copiedFinding(rc) || slices.Contains(pr.files, rc.Path) {
 			continue
 		}
 		names := slices.ContainsFunc(pr.files, func(f string) bool {

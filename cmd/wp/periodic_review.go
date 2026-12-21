@@ -225,6 +225,9 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	noAutoFix := fs.Bool("no-auto-fix", false, "disallow automatic remediation by the waking supervisor")
 	allowSWAutoFile := fs.Bool("allow-server-wide-auto-file", false, "let reviews that read admin-only server-wide telemetry file items anyone in the project can read (an admin's choice)")
 	noSWAutoFile := fs.Bool("no-server-wide-auto-file", false, "keep reviews that read server-wide telemetry read-only: they report to admins and file nothing")
+	incidentTrigger := fs.Bool("incident-trigger", false, "automatically wake an out-of-band review when merge-line, babysitter, or audit stalls occur")
+	noIncidentTrigger := fs.Bool("no-incident-trigger", false, "disable automatic out-of-band incident reviews on operational stalls")
+	incidentCooldown := fs.Int("incident-cooldown", 0, "`MINUTES`: base cooldown before re-triggering an unchanged stall fingerprint (5-1440)")
 	timezone := fs.String("timezone", "", "`TZ`: IANA time zone (e.g. UTC, America/Chicago)")
 
 	pos, err := c.parse(fs, args)
@@ -264,6 +267,9 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	}
 	if *allowSWAutoFile && *noSWAutoFile {
 		return c.usage("--allow-server-wide-auto-file and --no-server-wide-auto-file cannot be used together")
+	}
+	if *incidentTrigger && *noIncidentTrigger {
+		return c.usage("--incident-trigger and --no-incident-trigger cannot be used together")
 	}
 	if *checkID != "" && *addCheckID != "" {
 		return c.usage("--check and --add-check cannot be used together")
@@ -353,6 +359,21 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	}
 	if *noSWAutoFile {
 		cfg.AllowServerWideAutoFile = false
+		modified = true
+	}
+	if *incidentTrigger {
+		cfg.IncidentTrigger.Enabled = true
+		modified = true
+	}
+	if *noIncidentTrigger {
+		cfg.IncidentTrigger.Enabled = false
+		modified = true
+	}
+	if visited["incident-cooldown"] {
+		if *incidentCooldown < 5 || *incidentCooldown > 1440 {
+			return c.usage("--incident-cooldown must be between 5 and 1440 minutes")
+		}
+		cfg.IncidentTrigger.CooldownMinutes = *incidentCooldown
 		modified = true
 	}
 
@@ -709,6 +730,9 @@ func formatHealthReviewStatus(view core.PeriodicReviewConfigView, includeChecks 
 	fmt.Fprintf(&b, "  auto-filing:     tasks=%s, requests=%s, auto-fix=%s, server-wide-file=%s\n",
 		periodicOnOff(cfg.AutoFileTasks), periodicOnOff(cfg.AutoFileRequests),
 		periodicOnOff(cfg.AutoFixSafe), periodicOnOff(cfg.AllowServerWideAutoFile))
+	fmt.Fprintf(&b, "  incident wake:   %s (cooldown=%dm, min-gap=%dm, max-per-day=%d)\n",
+		periodicOnOff(cfg.IncidentTrigger.Enabled), cfg.IncidentTrigger.CooldownMinutes,
+		cfg.IncidentTrigger.MinGapMinutes, cfg.IncidentTrigger.MaxPerDay)
 
 	b.WriteString("\nSchedules:\n")
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)

@@ -23,7 +23,9 @@ func (s *Server) getPeriodicReviewConfig(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) updatePeriodicReviewConfig(w http.ResponseWriter, r *http.Request) (any, error) {
-	var cfg core.PeriodicReviewConfig
+	cfg := core.PeriodicReviewConfig{
+		IncidentTrigger: core.DefaultPeriodicReviewIncidentTriggerConfig(),
+	}
 	if err := decode(r, &cfg); err != nil {
 		return nil, err
 	}
