@@ -852,7 +852,9 @@ func (s *Store) ReconcilableReviewingStages(ctx context.Context) ([]StageRun, er
 // RecoverableFailedStages returns non-ship stages currently in StateFailed on
 // open (non-done, non-canceled) issues so the reconciler can route unchecked
 // arbiter/infra failures to full pre-PR review instead of leaving tasks
-// stranded waiting on a person.
+// stranded waiting on a person. It returns every candidate: the caller decides
+// which are recoverable, and a row it refuses never changes, so a LIMIT here
+// would let refused rows fill the window for good.
 func (s *Store) RecoverableFailedStages(ctx context.Context) ([]StageRun, error) {
 	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT `+prefixedStageCols+` FROM structured_stage_runs s
 		JOIN issues i ON i.id = s.issue_id
@@ -860,17 +862,6 @@ func (s *Store) RecoverableFailedStages(ctx context.Context) ([]StageRun, error)
 		WHERE s.state = ? AND s.stage_id != 'ship'
 			AND st.category NOT IN ('done', 'canceled')
 			AND s.reflexion_json LIKE '%arbiter did not complete:%' COLLATE NOCASE
-			AND (
-				s.reflexion_json LIKE '%is weaker than reviewer%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%nothing at the quality bar%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%no_model_at_bar%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%cooling down%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%at a limit%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%rate limit%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%too many requests%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%usage exceeded%' COLLATE NOCASE
-				OR s.reflexion_json LIKE '%temporarily unavailable%' COLLATE NOCASE
-			)
 			AND s.stage_index < (
 				SELECT max(s3.stage_index) FROM structured_stage_runs s3
 				WHERE s3.issue_id = s.issue_id
@@ -881,7 +872,7 @@ func (s *Store) RecoverableFailedStages(ctx context.Context) ([]StageRun, error)
 				WHERE s2.issue_id = s.issue_id AND s2.state = ?
 				ORDER BY s2.id DESC LIMIT 1
 			)
-		ORDER BY s.updated_at ASC LIMIT 50`, StateFailed, StateFailed)
+		ORDER BY s.updated_at ASC`, StateFailed, StateFailed)
 	if err != nil {
 		return nil, err
 	}

@@ -319,7 +319,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 		}
 		if len(pendingStageRecoveries) > 0 {
-			if err := s.commitFailedStageRecoveries(ctx, pendingStageRecoveries); err != nil {
+			if err := s.commitFailedStageRecoveries(ctx, pendingStageRecoveries, pick.Repo, in.Head); err != nil {
 				return nil, err
 			}
 		}
@@ -387,7 +387,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			in.Urgent, res.UrgentHeld = true, true
 		}
 		if len(pendingStageRecoveries) > 0 {
-			if err := s.commitFailedStageRecoveries(ctx, pendingStageRecoveries); err != nil {
+			if err := s.commitFailedStageRecoveries(ctx, pendingStageRecoveries, pick.Repo, in.Head); err != nil {
 				return nil, err
 			}
 		}

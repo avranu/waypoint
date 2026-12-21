@@ -1111,3 +1111,21 @@ func TestArbiterWaitReflexionAndFailStageDecisionScopeWP2521(t *testing.T) {
 		t.Fatalf("FailStage on batch 2 did not skip batch 2 pending row: got %q", b2State)
 	}
 }
+
+// A direct person gets a blind workflow unsanitized (no action hint) and can't
+// recover a stage by shipping, so status must show the commands that work for
+// them; an agent's sanitized view carries the hint and gets its own.
+func TestStatusGuidanceBlindFailedStageByCaller(t *testing.T) {
+	failed := StageRun{StageID: "plan", StageName: "Plan", State: StateFailed, Blind: true}
+	if got := StatusGuidance([]StageRun{failed}, "WP-1"); !strings.Contains(got, "wp stage abort WP-1") || !strings.Contains(got, "wp stage start WP-1") {
+		t.Fatalf("person guidance = %q", got)
+	}
+	failed.ActionHint = ActionHintShipReview
+	if got := StatusGuidance([]StageRun{failed}, "WP-1"); !strings.Contains(got, "wp ship --review WP-1") || strings.Contains(got, "wp stage abort") {
+		t.Fatalf("agent guidance = %q", got)
+	}
+	failed.ActionHint = ActionHintPersonStop
+	if got := StatusGuidance([]StageRun{failed}, "WP-1"); !strings.Contains(got, "wp request ask") {
+		t.Fatalf("agent person-stop guidance = %q", got)
+	}
+}

@@ -370,7 +370,10 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 	}
 	for _, r := range runs {
 		if r.State == StateFailed {
-			if r.Blind {
+			// A hint on a blind stage marks an agent's sanitized view; a direct
+			// person gets unsanitized runs, can't recover by shipping, and is
+			// shown their own commands below.
+			if r.Blind && r.ActionHint != "" {
 				if r.ActionHint == ActionHintPersonStop || RequiresPersonOnFailure(r) {
 					return fmt.Sprintf("Next: deliverable %q stopped; if human direction is needed, use `wp request ask` with concrete options (ship branch, revise approach, or drop) and include branch and test status.", r.StageName)
 				}

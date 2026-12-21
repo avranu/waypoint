@@ -551,26 +551,9 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 	origState := cur.State
 
 	// Only the bound session / claiming agent (or a direct human) may submit an
-	// active stage so another agent cannot consume rounds or hijack session_id (2547.10).
-	// An agent with no session (a token or MCP call) or no name proves
-	// nothing by its absence: it must be the bound session or hold the claim
-	// (2562.1).
-	if actor.IsAgent() {
-		bound := cur.SessionID != nil && *cur.SessionID > 0
-		holdsClaim := iss.ClaimedBy != "" && actor.AgentName() != "" && AgentMatches(iss.ClaimedBy, actor.AgentName())
-		switch {
-		case bound && actor.Session > 0:
-			if *cur.SessionID != actor.Session {
-				return nil, kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
-			}
-		case iss.ClaimedBy == "" && !bound && actor.Session > 0:
-			// An unbound stage of an unclaimed task binds to the first
-			// session that submits it (a person's restart leaves it so).
-		case iss.ClaimedBy == "":
-			return nil, kernel.Forbidden("stage %q on %s isn't this session's: take the task first (wp take %s)", cur.StageName, iss.Key, iss.Key)
-		case !holdsClaim:
-			return nil, kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, kernel.FirstNonEmpty(actor.AgentName(), "an unnamed agent"))
-		}
+	// active stage so another agent cannot consume rounds or hijack session_id.
+	if err := stageHolderErr(actor, iss, cur); err != nil {
+		return nil, err
 	}
 
 	// Prevent authoring agents from redirecting repo or branch once locked (2465.13).
@@ -1075,9 +1058,9 @@ func (s *Service) reconcileUncheckedFailedStages(ctx context.Context) {
 			aid = *runs[idx].AuditID
 		}
 		why := "recovered from unchecked stage arbiter failure; routed to full pre-PR review via wp ship --review"
-		if _, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), p, iss, runs, idx, runs[idx], aid, 0, why, "", "", s.now().UTC(), stages.StateFailed); ferr != nil {
+		if res, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), p, iss, runs, idx, runs[idx], aid, 0, why, "", "", s.now().UTC(), stages.StateFailed); ferr != nil {
 			s.log.WarnContext(ctx, "structured stage: recover unchecked failed stage", "issue", iss.Key, "stage", st.StageID, "err", ferr)
-		} else {
+		} else if res.Stage.State == stages.StateFallback {
 			s.log.InfoContext(ctx, "structured stage: auto-recovered unchecked failed stage to fallback_ship", "issue", iss.Key, "stage", st.StageID)
 		}
 	}
@@ -1619,7 +1602,11 @@ func (s *Service) fallbackStageToShipReviewFrom(ctx context.Context, actor *Acto
 		ship.FinishedAt = nil
 		nextShipStage = &ship
 	}
-	ok, err := s.stages.FallbackStage(ctx, actor, cur, nextShipStage, why, 1, findingsCount, expectedState)
+	rounds := 1
+	if expectedState == stages.StateFailed {
+		rounds = 0 // FailStage counted the round; recovery runs no review
+	}
+	ok, err := s.stages.FallbackStage(ctx, actor, cur, nextShipStage, why, rounds, findingsCount, expectedState)
 	if err != nil {
 		return nil, err
 	}
@@ -2507,9 +2494,10 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 	if iss.Status.Category != CatTodo {
 		return true, false, failed
 	}
-	// A direct person's explicit rejection stays reserved for a person; an
-	// automated stage failure (blind or visible) can be auto-recovered on reclaim.
-	if stages.IsPersonStageFailure(*failed) {
+	// A direct person's rejection and a failed ship stage stay reserved for a
+	// person; any other automated failure (blind or visible) can be
+	// auto-recovered on reclaim.
+	if stages.RequiresPersonOnFailure(*failed) {
 		return true, false, failed
 	}
 	adoptingReservation := false
@@ -2616,6 +2604,32 @@ func (s *Service) stageBlocksTake(ctx context.Context, iss *Issue) bool {
 	return false
 }
 
+// stageHolderErr refuses an agent that doesn't hold cur, so another agent
+// can't submit it or recover it (2547.10). An agent with no session (a token
+// or MCP call) or no name proves nothing by its absence: it must be the bound
+// session or hold the claim (2562.1).
+func stageHolderErr(actor *Actor, iss *Issue, cur StructuredStageRun) error {
+	if !actor.IsAgent() {
+		return nil
+	}
+	bound := cur.SessionID != nil && *cur.SessionID > 0
+	holdsClaim := iss.ClaimedBy != "" && actor.AgentName() != "" && AgentMatches(iss.ClaimedBy, actor.AgentName())
+	switch {
+	case bound && actor.Session > 0:
+		if *cur.SessionID != actor.Session {
+			return kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
+		}
+	case iss.ClaimedBy == "" && !bound && actor.Session > 0:
+		// An unbound stage of an unclaimed task binds to the first
+		// session that submits it (a person's restart leaves it so).
+	case iss.ClaimedBy == "":
+		return kernel.Forbidden("stage %q on %s isn't this session's: take the task first (wp take %s)", cur.StageName, iss.Key, iss.Key)
+	case !holdsClaim:
+		return kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, kernel.FirstNonEmpty(actor.AgentName(), "an unnamed agent"))
+	}
+	return nil
+}
+
 type failedStageRecovery struct {
 	p       *Project
 	iss     *Issue
@@ -2660,6 +2674,9 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 	if stages.RequiresPersonOnFailure(cur) {
 		return nil, ""
 	}
+	if err := stageHolderErr(actor, iss, cur); err != nil {
+		return nil, fmt.Sprintf("Cannot ship %s: %s", iss.Key, err)
+	}
 	if reviewMode == ShipSkip {
 		return nil, fmt.Sprintf("Cannot ship %s with --skip-review after stage %q stopped: resolve any open findings and ship via `wp ship --review %s -m \"what you did\" --summary \"your reply\"`.", iss.Key, cur.StageName, iss.Key)
 	}
@@ -2695,30 +2712,33 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 }
 
 // commitFailedStageRecoveries persists planned failed-stage recoveries after
-// all OpenPullRequest pre-flight checks have passed.
-func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*failedStageRecovery) error {
+// all OpenPullRequest pre-flight checks have passed. repo and head are what is
+// being shipped: a stage that names another repository or feature branch isn't
+// recovered by it. A recovery that no longer applies (the workflow was aborted
+// or restarted since it was planned) is an error, so the ship, which skipped
+// the gate for it, stops.
+func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*failedStageRecovery, repo, head string) error {
+	for _, rec := range plans {
+		if r := stages.NormalizeRepo(repo); r != "" && rec.cur.Repo != "" && !strings.EqualFold(r, rec.cur.Repo) {
+			return kernel.Invalid("Cannot ship %s: its stopped stage %q is on repository %s, not %s", rec.iss.Key, rec.cur.StageName, rec.cur.Repo, r)
+		}
+		if b := rec.cur.Branch; b != "" && head != "" && !isDefaultBranchName(b) && b != head {
+			return kernel.Invalid("Cannot ship %s: its stopped stage %q is on branch %q, not %q", rec.iss.Key, rec.cur.StageName, b, head)
+		}
+	}
 	for _, rec := range plans {
 		why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", rec.cur.StageName)
-		if _, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), rec.p, rec.iss, rec.runs, rec.idx, rec.cur, rec.auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed); ferr != nil {
+		res, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), rec.p, rec.iss, rec.runs, rec.idx, rec.cur, rec.auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed)
+		if ferr != nil {
 			s.log.WarnContext(ctx, "structured stage: recover failed stage on ship", "issue", rec.iss.Key, "stage", rec.cur.StageID, "err", ferr)
 			return ferr
+		}
+		if res.Stage.State != stages.StateFallback {
+			return kernel.Invalid("Cannot ship %s yet: stage %q changed while shipping; check `wp stage status %s` and run `wp ship` again", rec.iss.Key, rec.cur.StageName, rec.iss.Key)
 		}
 		s.log.InfoContext(ctx, "structured stage: recovered failed stage on ship to fallback_ship", "issue", rec.iss.Key, "stage", rec.cur.StageID)
 	}
 	return nil
-}
-
-// tryRecoverFailedStageForShip plans and immediately commits failed-stage
-// recovery for callers/tests outside OpenPullRequest's multi-step validation.
-func (s *Service) tryRecoverFailedStageForShip(ctx context.Context, actor *Actor, p *Project, iss *Issue, reviewMode string) (recovered bool, blockMsg string) {
-	rec, blockMsg := s.planFailedStageRecoveryForShip(ctx, actor, p, iss, reviewMode)
-	if blockMsg != "" || rec == nil {
-		return false, blockMsg
-	}
-	if err := s.commitFailedStageRecoveries(ctx, []*failedStageRecovery{rec}); err != nil {
-		return false, err.Error()
-	}
-	return true, ""
 }
 
 // checkStructuredShipGate blocks premature `wp ship` or `wp done` while an

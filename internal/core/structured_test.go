@@ -3805,9 +3805,25 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 
 		// 3. tryRecoverFailedStageForShip transitions the failed stage to fallback_ship
 		// so full pre-PR review is required and shipping is unblocked.
-		recovered, blockMsg := e.s.tryRecoverFailedStageForShip(e.ctx, author, a.p, iss.Issue, ShipReview)
-		if !recovered || blockMsg != "" {
-			t.Fatalf("tryRecoverFailedStageForShip = (%v, %q), want (true, empty)", recovered, blockMsg)
+		rec, blockMsg := e.s.planFailedStageRecoveryForShip(e.ctx, author, a.p, iss.Issue, ShipReview)
+		if rec == nil || blockMsg != "" {
+			t.Fatalf("planFailedStageRecoveryForShip = (%v, %q), want a plan", rec, blockMsg)
+		}
+		// Another agent's session can't recover it, and neither can a ship of
+		// another repository.
+		other := &Actor{User: e.admin.User, Agent: "openai/gpt-5.2-codex", Session: a.session + 1000}
+		if r, msg := e.s.planFailedStageRecoveryForShip(e.ctx, other, a.p, iss.Issue, ShipReview); r != nil || msg == "" {
+			t.Fatalf("another session planned recovery: (%v, %q)", r, msg)
+		}
+		if err := e.s.commitFailedStageRecoveries(e.ctx, []*failedStageRecovery{rec}, "robin/elsewhere", "feat/recover"); err == nil {
+			t.Fatalf("recovery committed for a ship of another repository")
+		}
+		if err := e.s.commitFailedStageRecoveries(e.ctx, []*failedStageRecovery{rec}, "robin/app", "feat/recover"); err != nil {
+			t.Fatalf("commit recovery: %v", err)
+		}
+		// The same plan no longer applies: the ship must stop, not carry on.
+		if err := e.s.commitFailedStageRecoveries(e.ctx, []*failedStageRecovery{rec}, "robin/app", "feat/recover"); err == nil {
+			t.Fatalf("a recovery that no longer applied reported success")
 		}
 		if !e.s.structuredRequiresShipReview(e.ctx, iss.ID) {
 			t.Fatalf("recovered failed stage must enforce structuredRequiresShipReview")
@@ -3874,6 +3890,12 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 			t.Fatalf("add editor on OTH: %v", err)
 		}
 		crossActor := &Actor{User: viewerUser, Agent: "anthropic/claude-sonnet-5-5"}
+		// The viewer passes as the stage's session, so only the role check stops it.
+		crossActor.Session = a.session
+		if rec, _ := e.s.planFailedStageRecoveryForShip(e.ctx, crossActor, a.p, iss.Issue, ShipReview); rec != nil {
+			t.Fatalf("viewer must not plan recovery")
+		}
+		crossActor.Session = 0
 		if rec, _ := e.s.planFailedStageRecoveryForShip(e.ctx, crossActor, otherProj, iss.Issue, ShipReview); rec != nil {
 			t.Fatalf("cross-project viewer must not plan recovery for another project's task")
 		}
@@ -3905,6 +3927,18 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 		if rec, _ := e.s.planFailedStageRecoveryForShip(e.ctx, author, a.p, iss.Issue, ShipReview); rec != nil {
 			t.Fatalf("failed ship stage must not be recoverable by agent")
 		}
+		// Nor does a fresh session's reclaim archive it, though no person rejected it.
+		todo := *iss.Issue
+		todo.Status.Category, todo.ClaimedBy = CatTodo, ""
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, e.s.nowMS(), a.session); err != nil {
+			t.Fatal(err)
+		}
+		if has, recoverable, _ := e.s.staleFailedStageStatus(e.ctx, nil, "", &todo); !has || recoverable {
+			t.Fatalf("failed ship stage on reclaim = (%v, %v), want (true, false)", has, recoverable)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET ended_at = NULL WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
 		// Restore stage_id and verify no-audit-ID stage recovery (5491.9) still plans fallback_ship.
 		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET stage_id = 'plan', audit_id = NULL, reflexion_json = '[]' WHERE issue_id = ? AND stage_index = 0`, iss.ID); err != nil {
 			t.Fatal(err)
@@ -3919,7 +3953,8 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 	t.Run("reconcile_not_starved_by_50_non_recoverable_failures", func(t *testing.T) {
 		a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
 		e := a.env
-		// Insert 55 older substantive failed stages on separate open issues.
+		// Insert 55 older stages the query selects but the reconciler refuses:
+		// an earlier arbiter outage, then a substantive rejection.
 		var openStatusID int64
 		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT status_id FROM issues WHERE id = ?`, iss.ID).Scan(&openStatusID); err != nil {
 			t.Fatal(err)
@@ -3932,8 +3967,9 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 			ts := e.s.nowMS() - int64(100000-i*100)
 			if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO structured_stage_runs
 				(issue_id, project_id, stage_index, stage_id, stage_name, state, blind, max_rounds, reflexion_json, updated_at)
-				VALUES (?, ?, 0, 'plan', 'Plan', 'failed', 1, 1, '[{"kind":"arbiter","decision":"fail","notes":["Substantive defect"]}]', ?)`,
-				extra.ID, a.p.ID, ts); err != nil {
+				VALUES (?, ?, 0, 'plan', 'Plan', 'failed', 1, 1, '[{"kind":"arbiter","decision":"fail","notes":["arbiter did not complete: rate limit"]},{"kind":"arbiter","decision":"fail","notes":["Substantive defect"]}]', ?),
+					(?, ?, 1, 'ship', 'Verify & Ship', 'pending', 1, 1, '[]', ?)`,
+				extra.ID, a.p.ID, ts, extra.ID, a.p.ID, ts); err != nil {
 				t.Fatal(err)
 			}
 		}
