@@ -832,6 +832,39 @@ func TestFormatNitpickSectionDropsExcessAndAvoidsOrphanHeader(t *testing.T) {
 	}
 }
 
+// wp next's compact brief bounds nitpicks by tool output room, and by the
+// compact token cap even when the tool has no output limit.
+func TestNitpickSectionBoundedKeepsCompactTokenCap(t *testing.T) {
+	list := make([]openNitpick, 0, nitpickBriefMaxItems)
+	for i := 1; i <= nitpickBriefMaxItems; i++ {
+		list = append(list, openNitpick{Ref: fmt.Sprintf("AUDIT-9.%d", i), Path: "internal/core/merge.go", Severity: "low", PR: "#207", Title: strings.Repeat("handle nil response cleanly ", 5)})
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(list)
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+	c := &cli{dir: t.TempDir()}
+	cb := &codeindex.Brief{Files: []codeindex.BriefFile{{Path: "internal/core/merge.go"}}}
+
+	for _, maxBytes := range []int{0, 100_000, 1000} {
+		out, trimmed := c.nitpickSectionBounded("WP", cb, maxBytes, 0)
+		limit := nitpickBriefCompactTokens * 4
+		if maxBytes > 0 {
+			limit = min(limit, maxBytes)
+		}
+		if len(out) > limit || !trimmed {
+			t.Errorf("maxBytes=%d: %d bytes (want <= %d), trimmed=%v", maxBytes, len(out), limit, trimmed)
+		}
+		if !strings.Contains(out, "- AUDIT-9.1 ") || !strings.Contains(out, " more (wp brief)\n") {
+			t.Errorf("maxBytes=%d: want leading rows and a count of the rest:\n%s", maxBytes, out)
+		}
+	}
+}
+
 func TestTaskSectionTightBudget(t *testing.T) {
 	c := &cli{dir: t.TempDir()}
 
