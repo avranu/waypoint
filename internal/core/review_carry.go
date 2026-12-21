@@ -345,7 +345,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	// GET /pulls/{n}.diff reads refs/pull/{n}/head which updates asynchronously
 	// behind GET /pulls/{n}, so also verify refs/pull/{n}/head matches
 	// fp.HeadSHA before and after reading the diff (WP-2567).
-	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, isSameDiff) {
+	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, true) {
 		s.log.InfoContext(ctx, "no carry: pull request head or diff ref not ready", "pr", old.ID, "head", short(fp.HeadSHA))
 		return nil
 	}
@@ -354,7 +354,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 		s.log.InfoContext(ctx, "no carry: the diff couldn't be read", "pr", old.ID, "head", short(fp.HeadSHA), "err", err)
 		return nil
 	}
-	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, isSameDiff) {
+	if !s.prDiffAtHead(ctx, cl, f, repo, fp.Number, old.BaseRef, fp.HeadSHA, true) {
 		s.log.InfoContext(ctx, "no carry: pull request head or diff ref changed during read", "pr", old.ID, "head", short(fp.HeadSHA))
 		return nil
 	}
@@ -459,7 +459,8 @@ func (s *Service) invalidateFalseCarry(ctx context.Context, pr *PullRequest) boo
 			// a 2-parent merge commit as "non-carry parent shape" in that case
 			// (Audit #5497.8).
 			if !hasImmediateFrom && len(ps) == 2 {
-				parentsVerified = true
+				// Do not reject as non-carry parent shape and do not memoize as
+				// verified; let live diff check decide if storedHash is present (Audit #5508.2).
 			} else {
 				kind, rejectWhy, indeterminate := s.carryParentShape(rctx, f, pr.Repo, pr.ID, fromSHA, pr.HeadSHA, ps)
 				switch {

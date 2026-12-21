@@ -1613,4 +1613,29 @@ func TestBabysitRecoversAgentFixedFindingWithoutNewCommit(t *testing.T) {
 	if unverifiedFixRetryable([]BabysitRound{{N: 1, At: markAt.Add(-time.Minute), Findings: []string{"1.1"}, Pushed: true}}, tf) {
 		t.Fatalf("pushed round must not retry")
 	}
+
+	// Audit #5508.1: a footprint audit finding marked fixed without a new commit
+	// must also appear in auditTodoWithUnverified so a recovery round is started.
+	be.exec(fmt.Sprintf(`INSERT INTO code_audits(project_id, forge_id, repo, pr_id, owner_id, purpose, target, ref, status, model, created_at, finished_at)
+		SELECT project_id, forge_id, repo, pr_id, owner_id, '%s', target, ref, 'done', model, created_at, finished_at FROM code_audits WHERE id = %d`,
+		AuditFootprint, firstID))
+	var fpID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT max(id) FROM code_audits WHERE pr_id = ? AND purpose = ?`, be.pr(7).ID, AuditFootprint).Scan(&fpID); err != nil {
+		t.Fatal(err)
+	}
+	be.exec(fmt.Sprintf(`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, problem, state, decided_agent, decided_at)
+		VALUES (%d, 1, 'Extra file outside task', 'medium', 'Unrelated edit', 'fixed', 'anthropic/claude-code', %d)`,
+		fpID, be.s.nowMS()))
+	todoWithFP := be.s.auditTodoWithUnverified(be.ctx, be.pr(7).ID)
+	wantFP := fmt.Sprintf("%d.1", fpID)
+	foundFP := false
+	for _, f := range todoWithFP {
+		if f.ID == wantFP && f.Footprint && f.UnverifiedFix {
+			foundFP = true
+			break
+		}
+	}
+	if !foundFP {
+		t.Fatalf("footprint finding %s marked fixed without commit missing from auditTodoWithUnverified: %+v", wantFP, todoWithFP)
+	}
 }

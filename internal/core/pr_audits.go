@@ -3080,19 +3080,19 @@ func (s *Service) auditTodoOpt(ctx context.Context, prID int64, includeUnverifie
 			return out, perr
 		}
 	}
-	appendUnverifiedAtHead := func(auditID int64) error {
+	appendUnverifiedAtHead := func(auditID int64, footprint bool) error {
 		if !includeUnverified || pr == nil || pr.HeadSHA == "" {
 			return nil
 		}
-		check := s.isCheckAudit(ctx, auditID)
-		fs, uerr := s.unverifiedStillAtHead(ctx, pr, auditID, check)
+		check := !footprint && s.isCheckAudit(ctx, auditID)
+		fs, uerr := s.unverifiedStillAtHead(ctx, pr, auditID, footprint, check)
 		if uerr != nil {
 			return uerr
 		}
 		for _, f := range fs {
 			if !have[f.ID] {
 				have[f.ID] = true
-				out = append(out, TodoFinding{CodeAuditFinding: f, Audit: auditID, UnverifiedFix: true})
+				out = append(out, TodoFinding{CodeAuditFinding: f, Audit: auditID, Footprint: footprint, UnverifiedFix: true})
 			}
 		}
 		return nil
@@ -3122,7 +3122,7 @@ func (s *Service) auditTodoOpt(ctx context.Context, prID int64, includeUnverifie
 			have[f.ID] = true
 			out = append(out, f)
 		}
-		if err := appendUnverifiedAtHead(a.id); err != nil {
+		if err := appendUnverifiedAtHead(a.id, false); err != nil {
 			return out, err
 		}
 	}
@@ -3139,6 +3139,9 @@ func (s *Service) auditTodoOpt(ctx context.Context, prID int64, includeUnverifie
 		for _, f := range todo {
 			have[f.ID] = true
 			out = append(out, TodoFinding{CodeAuditFinding: f, Audit: fid, Footprint: true})
+		}
+		if err := appendUnverifiedAtHead(fid, true); err != nil {
+			return out, err
 		}
 	}
 	carried, err := s.carriedAudits(ctx, prID)
@@ -3165,7 +3168,7 @@ func (s *Service) auditTodoOpt(ctx context.Context, prID int64, includeUnverifie
 			have[f.ID] = true
 			out = append(out, f)
 		}
-		if err := appendUnverifiedAtHead(id); err != nil {
+		if err := appendUnverifiedAtHead(id, false); err != nil {
 			return out, err
 		}
 	}
@@ -3175,8 +3178,9 @@ func (s *Service) auditTodoOpt(ctx context.Context, prID int64, includeUnverifie
 // unverifiedStillAtHead returns merge-holding findings of auditID that an
 // agent marked "fixed" while pr's head is still at the audited commit (so no
 // verifying follow-up audit can run until an agent pushes a commit or re-marks
-// them rejected).
-func (s *Service) unverifiedStillAtHead(ctx context.Context, pr *PullRequest, auditID int64, check bool) ([]CodeAuditFinding, error) {
+// them rejected). Mirrors unverifiedAgentFixDetails's predicate for both
+// regular/check audits and footprint audits (Audit #5508.1, #5508.6).
+func (s *Service) unverifiedStillAtHead(ctx context.Context, pr *PullRequest, auditID int64, footprint, check bool) ([]CodeAuditFinding, error) {
 	if pr == nil || pr.HeadSHA == "" {
 		return nil, nil
 	}
@@ -3201,7 +3205,7 @@ func (s *Service) unverifiedStillAtHead(ctx context.Context, pr *PullRequest, au
 	}
 	var out []CodeAuditFinding
 	for _, f := range a.Findings {
-		if f.State == "fixed" && !f.decidedByPerson && (auditHoldsMerge(f.Severity) || check) {
+		if f.State == "fixed" && !f.decidedByPerson && (footprint || auditHoldsMerge(f.Severity) || check) {
 			out = append(out, f)
 		}
 	}

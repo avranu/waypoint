@@ -1247,6 +1247,10 @@ func TestInvalidateFalseCarryMemoChainedMergeAndNoteAuditLag(t *testing.T) {
 		if _, err := pe.s.db.W.ExecContext(pe.ctx, `UPDATE pull_requests SET head_sha = '2222222bbbb', carried_sha = '2222222bbbb', carried_from_sha = '1111111aaaa' WHERE id = ?`, stored.ID); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
+			VALUES (?, -1, '2222222bbbb', '', '', '1111111aaaa', ?, 1, '1111111aaaa', ?)`, stored.ID, pe.s.nowMS(), pe.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
 		// Leave pe.fg.parents empty so CommitParents errors; no storedHash so diffVerified=true, parentsVerified=false.
 		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
 			t.Fatalf("CommitParents error should not clear carry")
@@ -1281,6 +1285,9 @@ func TestInvalidateFalseCarryMemoChainedMergeAndNoteAuditLag(t *testing.T) {
 		}
 		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
 			t.Fatalf("chained base merge with missing carried=1 row was falsely invalidated")
+		}
+		if pe.s.verifiedCarriesCount.Load() != 0 {
+			t.Fatalf("missing carried=1 row must not memoize 2-parent head as verified (count=%d)", pe.s.verifiedCarriesCount.Load())
 		}
 	})
 }
