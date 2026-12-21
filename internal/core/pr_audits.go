@@ -1252,6 +1252,18 @@ func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullReque
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return nil, nil, nil
 	}
+	if fid, fstatus, ferr := s.newestOf(ctx, pr.ID, AuditFootprint); ferr != nil {
+		return nil, nil, ferr
+	} else if fid != 0 && fstatus == AuditDone {
+		unverified, uerr := s.unverifiedAgentFixes(ctx, pr, fid, true, false)
+		if uerr != nil {
+			return nil, nil, uerr
+		}
+		if len(unverified) > 0 {
+			audits = append(audits, fid)
+			findings = append(findings, unverified...)
+		}
+	}
 	newest, carried, err := s.mergeHoldAudits(ctx, pr.ID)
 	if err != nil {
 		return nil, nil, err
@@ -1272,6 +1284,14 @@ func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullReque
 		if len(unverified) > 0 {
 			audits = append(audits, id)
 			findings = append(findings, unverified...)
+		}
+	}
+	// Also include the failed/limited verifying follow-up audit ID named by
+	// unverifiedHold ("wp audit rerun <id>") so a park question referencing
+	// that audit matches namesUnverifiedAudit and self-heals on retry (WP-2643).
+	if len(findings) > 0 {
+		if plan, ok := s.verifyRetryPlanFor(ctx, pr); ok && plan.auditID != 0 && !slices.Contains(audits, plan.auditID) {
+			audits = append(audits, plan.auditID)
 		}
 	}
 	return findings, audits, nil
@@ -1584,6 +1604,61 @@ func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	return outage
 }
 
+// verifyOutageRecordedAtMS is when WP-2457 (v0.195.0, PR #812) deployed
+// structured AuditAttempt.Outage recording. Audits ended before this timestamp
+// never wrote the outage key, so verifyAuditOutageAt recognizes Waypoint's own
+// pre-WP-2457 outage attempt formats for them while keeping post-WP-2457 audits
+// strictly on AuditAttempt.Outage (WP-2643).
+var verifyOutageRecordedAtMS = time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC).UnixMilli()
+
+// verifyAuditOutageAt is verifyAuditOutage with a bounded legacy fallback for
+// pre-WP-2457 audits whose attempts predate AuditAttempt.Outage.
+func verifyAuditOutageAt(status string, attempts []AuditAttempt, endedAtMS int64) bool {
+	if verifyAuditOutage(status, attempts) {
+		return true
+	}
+	if endedAtMS <= 0 || endedAtMS >= verifyOutageRecordedAtMS || len(attempts) == 0 {
+		return false
+	}
+	for _, x := range attempts {
+		if x.Outage {
+			return false
+		}
+	}
+	last, outage := attempts[len(attempts)-1].Round, false
+	for _, x := range attempts {
+		if x.Round != last || refusedEscalation(x) {
+			continue
+		}
+		switch {
+		case legacyAttemptOutage(x):
+			outage = true
+		case x.Outcome != "model" && x.Outcome != "skipped" && x.Outcome != "unavailable":
+			return false
+		}
+	}
+	return outage
+}
+
+// legacyAttemptOutage matches only the exact Waypoint-emitted outage attempt
+// markers from before WP-2457 added AuditAttempt.Outage.
+func legacyAttemptOutage(x AuditAttempt) bool {
+	switch x.Outcome {
+	case "busy", "spent":
+		return true
+	case "stopped":
+		return x.Error == runnerStoppedError
+	case "skipped":
+		return strings.Contains(x.Error, "hit a usage limit recently; skipping to the next model")
+	case "unavailable":
+		return strings.HasPrefix(x.Error, "no runner ") || x.Error == runnerUntakenError || x.Error == runnerSilentError
+	case "model":
+		return strings.HasPrefix(x.Model, GatewayCLI+"/") &&
+			(strings.Contains(x.Error, "failed (server):") || strings.Contains(x.Error, "cooling down"))
+	}
+	return false
+}
+
 // verifyOutageWait is how long after an outage the next retry waits, n
 // retries having met one already: 30m, 1h, 2h, 4h, then every
 // verifyLimitedRetryAfter.
@@ -1656,7 +1731,7 @@ func (s *Service) readVerifyRetryPlan(ctx context.Context, pr *PullRequest) (p v
 		}
 		var attempts []AuditAttempt
 		_ = json.Unmarshal([]byte(raw), &attempts)
-		outage := verifyAuditOutage(status, attempts)
+		outage := verifyAuditOutageAt(status, attempts, ended)
 		switch {
 		case retried && outage:
 			outages++
@@ -1761,9 +1836,9 @@ func (s *Service) unverifiedHold(ctx context.Context, pr *PullRequest, subject s
 	}
 	switch {
 	case ok && p.asks && note != "":
-		return fmt.Sprintf("%s; %s: if it can't wait, re-run it now with wp audit rerun %d, push a new commit, or have a person confirm", hold, note, p.auditID)
+		return fmt.Sprintf("%s; %s: Waypoint retries it automatically (a person with audits.run can re-run it sooner with wp audit rerun %d, or push a new commit or confirm)", hold, note, p.auditID)
 	case ok && p.asks:
-		return fmt.Sprintf("%s; automatic follow-up audit #%d %s after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
+		return fmt.Sprintf("%s; automatic follow-up audit #%d %s after %d retries: a person can re-run it with wp audit rerun %d (job tokens lack audits.run), push a new commit, or confirm",
 			hold, p.auditID, p.endedWhy(), p.retries, p.auditID)
 	case note != "":
 		return fmt.Sprintf("%s; %s: wait for it, push a new commit, or have a person confirm", hold, note)
@@ -2847,8 +2922,39 @@ func (s *Service) auditTodoErr(ctx context.Context, prID int64) ([]TodoFinding, 
 		if err != nil {
 			return out, err
 		}
+		have := map[string]bool{}
 		for _, f := range todo {
+			have[f.ID] = true
 			out = append(out, TodoFinding{CodeAuditFinding: f, Audit: fid, Footprint: true})
+		}
+		// Surface footprint findings marked fixed by an agent with no new
+		// commit (WP-2642): otherwise auditRoundWork sees zero work and the
+		// babysitter deadlocks in needs_person instead of running a recovery
+		// round to push the undo or re-mark false positives as rejected.
+		pr, perr := s.prByID(ctx, s.db.R, prID)
+		if perr != nil && !errors.Is(perr, ErrNotFound) {
+			return out, perr
+		}
+		if pr != nil {
+			unverified, uerr := s.unverifiedAgentFixes(ctx, pr, fid, true, false)
+			if uerr != nil {
+				return out, uerr
+			}
+			if len(unverified) > 0 {
+				a := &CodeAudit{ID: fid}
+				if lerr := s.loadFindings(ctx, a); lerr != nil {
+					return out, lerr
+				}
+				want := map[string]bool{}
+				for _, id := range unverified {
+					want[id] = true
+				}
+				for _, f := range a.Findings {
+					if want[f.ID] && !have[f.ID] {
+						out = append(out, TodoFinding{CodeAuditFinding: f, Audit: fid, Footprint: true, UnverifiedFix: true})
+					}
+				}
+			}
 		}
 	}
 	carried, err := s.carriedAudits(ctx, prID)
@@ -2924,11 +3030,31 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 		if held[f.Audit] {
 			continue
 		}
-		if f.startsRound() && !slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) }) {
+		if f.startsRound() && (!slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) }) || footprintUnverifiedRetryable(b.Rounds, f)) {
 			out = append(out, f.ID)
 		}
 	}
 	return out
+}
+
+// footprintUnverifiedRetryable allows at most one recovery round when an
+// earlier non-pushing round marked a footprint finding fixed without advancing
+// the PR head (WP-2642), capped so it can never loop.
+func footprintUnverifiedRetryable(rounds []BabysitRound, f TodoFinding) bool {
+	if !f.Footprint || !f.UnverifiedFix {
+		return false
+	}
+	seen := 0
+	for _, r := range rounds {
+		if !slices.Contains(r.Findings, f.ID) {
+			continue
+		}
+		seen++
+		if r.Pushed || (f.At != nil && r.At.After(*f.At)) {
+			return false
+		}
+	}
+	return seen < 2
 }
 
 type verifierAudit struct {
@@ -3387,6 +3513,9 @@ type TodoFinding struct {
 	// ran. Listed for whoever reads the packet; it holds nothing and starts
 	// no round.
 	Unchecked bool `json:"unchecked,omitempty"`
+	// UnverifiedFix: an agent marked this footprint finding fixed while the PR
+	// head stayed at the audited commit, so it still holds the merge (WP-2642).
+	UnverifiedFix bool `json:"unverified_fix,omitempty"`
 }
 
 // startsRound: still to do, it is work for a babysitting round.
@@ -3434,7 +3563,10 @@ func renderFindings(b *strings.Builder, all []TodoFinding) {
 	}
 	if len(creep) > 0 {
 		fmt.Fprintf(b, "\n## Changes beyond the task (%d), from footprint check #%d\n", len(creep), creep[0].Audit)
-		b.WriteString("Fix-up rounds grew the PR past what it shipped with; a model says the task doesn't need these. Check each against the task: undo it (file it with `wp new` if it's worth doing) and `wp audit mark ID fixed`, or `wp audit mark ID rejected -m WHY` if the task needs it.\n")
+		b.WriteString("Fix-up rounds grew the PR past what it shipped with; a model says the task doesn't need these. Check each against the task and the PR's net diff against its base: undo it (file it with `wp new` if it's worth doing), commit the change, and `wp audit mark ID fixed`; if no code edit is needed (already reverted, already on the base branch, or needed by the task), run `wp audit mark ID rejected -m WHY --evidence TEXT` — only mark `fixed` when pushing a new commit.\n")
+		if slices.ContainsFunc(creep, func(f TodoFinding) bool { return f.UnverifiedFix }) {
+			b.WriteString("Findings marked `[marked fixed without a new commit]` are holding the merge because an agent marked them `fixed` without pushing a commit after the footprint check read this head: either commit and push the real undo, or re-mark each false positive/already-reverted finding with `wp audit mark ID rejected -m WHY --evidence TEXT`.\n")
+		}
 		writeFindings(b, creep)
 	}
 }
@@ -3452,6 +3584,8 @@ func writeFindings(b *strings.Builder, list []TodoFinding) {
 		state := ""
 		if f.Unchecked {
 			state = " [rejected by the session, unchecked]"
+		} else if f.UnverifiedFix {
+			state = " [marked fixed without a new commit]"
 		} else if f.State != "open" {
 			state = " [" + f.State + "]"
 		}

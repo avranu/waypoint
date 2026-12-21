@@ -705,6 +705,7 @@ func TestFootprintDueForANewFileOfARound(t *testing.T) {
 	be, job := shippedEnv(t, 100)
 	be.finishPushing(job, true, []string{"app/login.go", "app/export.go"}, 5)
 	be.pushMine("8888888bbbb")
+	be.sizedDiff("8888888bbbb", 104, "app/login.go", "app/export.go")
 	if why := be.footprintWhy(); !strings.Contains(why, "its fix-up rounds touched 1 new file") {
 		t.Errorf("why = %q", why)
 	}
@@ -718,6 +719,7 @@ func TestFootprintDueForALotOfLinesInRounds(t *testing.T) {
 		be, job := shippedEnv(t, 100)
 		be.finishPushing(job, true, []string{"app/login.go"}, c.lines)
 		be.pushMine("8888888bbbb")
+		be.sizedDiff("8888888bbbb", 100+c.lines, "app/login.go")
 		why := be.footprintWhy()
 		if (why != "") != c.due || c.due && !strings.Contains(why, "its fix-up rounds changed 200 lines (it was 100 before them)") {
 			t.Errorf("%d lines: why = %q", c.lines, why)
@@ -755,7 +757,7 @@ func TestFootprintCountsRoundsAfterTheLastCheck(t *testing.T) {
 	}
 	be.finishPushing(jobs[2], true, []string{"app/more.go"}, 5)
 	be.pushMine("aaaaaaadddd")
-	be.sizedDiff("aaaaaaadddd", 3, "app/login.go")
+	be.sizedDiff("aaaaaaadddd", c[0].Lines+9, "app/login.go", "app/more.go")
 	if why := be.footprintWhy(); !strings.Contains(why, "touched 1 new file") {
 		t.Fatalf("not due for a new file after the check: %q", why)
 	}
@@ -818,4 +820,237 @@ func (be *bsEnv) finishRound(job int64, more map[string]any) {
 	}
 	be.s.Wait()
 	be.s.Wait()
+}
+
+// WP-2642: intermediate round churn that was later reverted (or already landed
+// on base) is absent from the pull request's net diff at HEAD and must neither
+// trigger a footprint check nor appear as added files in a footprint prompt.
+func TestFootprintSkipsRevertedRoundChurn(t *testing.T) {
+	reverted := []string{"deploy/docker/warm-opencode.sh", "tests/compat/config.yaml", "internal/config/golden_test.go"}
+	setupChurn := func(t *testing.T) *bsEnv {
+		t.Helper()
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		taskGateway(t, be.s)
+		be.runner(be.admin, "checkbox", func(r *RunnerRegistration) {
+			yes := true
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		pr := be.openMine()
+		be.task("Bump @tanstack/react-query", "Update @tanstack/react-query from 5.108.8 to 5.108.9.")
+		be.sizedDiff("7777777aaaa", 17, "web/package.json", "web/package-lock.json")
+		be.start(pr)
+		be.ci("7777777aaaa", CheckFailed)
+		jobs := be.jobs()
+		if len(jobs) != 1 {
+			t.Fatalf("no round: %+v", be.babysit())
+		}
+		// Round 1 touches unrelated files to work around broken CI on main.
+		be.finishPushing(jobs[0], true, reverted, 200)
+		be.pushMine("8888888bbbb")
+		be.sizedDiff("8888888bbbb", 215, append([]string{"web/package.json", "web/package-lock.json"}, reverted...)...)
+
+		// Round 2 reverts those unrelated files (or merges main which already landed
+		// them): the net PR diff against main is back to only web/package*.json (18 lines).
+		be.ci("8888888bbbb", CheckFailed)
+		jobs = be.jobs()
+		if len(jobs) != 2 {
+			t.Fatalf("no round 2: %+v", be.babysit())
+		}
+		be.finishPushing(jobs[1], true, reverted, 200)
+		be.pushMine("9999999cccc")
+		be.sizedDiff("9999999cccc", 17, "web/package.json", "web/package-lock.json")
+		return be
+	}
+
+	t.Run("full revert triggers no footprint check", func(t *testing.T) {
+		be := setupChurn(t)
+		if why := be.footprintWhy(); why != "" {
+			t.Fatalf("footprint check due on reverted round churn: %q", why)
+		}
+		be.ci("9999999cccc", CheckSuccess)
+		be.step()
+		if got := be.audits(); len(got) != 0 {
+			t.Fatalf("queued footprint audit despite clean net diff: %v", got)
+		}
+	})
+
+	t.Run("partial revert scopes check and prompt to net diff files only", func(t *testing.T) {
+		be := setupChurn(t)
+		be.ci("9999999cccc", CheckFailed)
+		jobs := be.jobs()
+		if len(jobs) != 3 {
+			t.Fatalf("no round 3: %+v", be.babysit())
+		}
+		be.finishPushing(jobs[2], true, []string{"web/extra.ts"}, 5)
+		be.pushMine("aaaaaaadddd")
+		be.sizedDiff("aaaaaaadddd", 21, "web/package.json", "web/package-lock.json", "web/extra.ts")
+
+		why := be.footprintWhy()
+		if !strings.Contains(why, "touched 1 new file") || strings.Contains(why, "changed ") {
+			t.Fatalf("partial revert why = %q, want only 1 new file (not reverted churn)", why)
+		}
+		be.ci("aaaaaaadddd", CheckSuccess)
+		be.step()
+		if len(be.audits()) != 1 {
+			t.Fatalf("audits = %v, want 1 footprint audit for web/extra.ts", be.audits())
+		}
+		a, err := be.s.GetAudit(be.ctx, be.admin, be.auditID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(a.prompt, "web/extra.ts") || !strings.Contains(a.prompt, "ignore any edit from an earlier fix-up round that was later reverted") {
+			t.Errorf("footprint prompt missing web/extra.ts or revert guidance:\n%s", a.prompt)
+		}
+		for _, gone := range reverted {
+			if strings.Contains(a.prompt, "- "+gone) {
+				t.Errorf("footprint prompt still listed reverted file %q as added:\n%s", gone, a.prompt)
+			}
+		}
+	})
+}
+
+// WP-2642: footprint findings marked fixed by an agent without a new commit
+// must not deadlock the babysitter in needs_person at round 0/25 (or after a
+// non-pushing round). The babysitter dispatches a recovery round with explicit
+// guidance to commit an undo or re-mark false positives as rejected, tracks
+// footprint unverified holds in unverifiedAuditHoldFindings, and caps retries
+// so it never loops.
+func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
+	t.Run("round 0/25 recovers automatically instead of deadlocking", func(t *testing.T) {
+		be, box, pr := footprintEnv(t)
+		be.ci("8888888bbbb", CheckSuccess)
+		be.step()
+		fid := be.auditID()
+		be.endAudit(box, "done", [2]string{"medium", "Phantom finding on reverted file"})
+
+		// Simulate an agent having marked the footprint finding fixed without
+		// advancing HEAD, then a babysit starting fresh at round 0/25.
+		if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+			be.clockNow().Add(-time.Minute).UnixMilli(), fid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.Exec(`UPDATE babysits SET round = 0, round_sha = '', job_id = NULL, rounds = '[]', state = ?, wait = '' WHERE pr_id = ?`, BabysitWatching, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
+
+		if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent with no new commit") {
+			t.Fatalf("precondition: hold = %q", r)
+		}
+		fs, as, err := be.s.unverifiedAuditHoldFindings(be.ctx, be.pr(7))
+		if err != nil || !slices.Equal(fs, []string{itoa64(fid) + ".1"}) || !slices.Equal(as, []int64{fid}) {
+			t.Fatalf("unverifiedAuditHoldFindings = %v / %v (%v), want footprint finding and audit", fs, as, err)
+		}
+
+		// Stepping the babysit must dispatch a recovery round rather than going
+		// straight to needs_person at round 0/25.
+		be.step()
+		b := be.babysit()
+		jobs := be.jobs()
+		if b.State == BabysitNeedsPerson || b.Round != 1 || len(jobs) != 1 {
+			t.Fatalf("after step: state=%s wait=%q round=%d jobs=%d, want recovery round 1", b.State, b.Wait, b.Round, len(jobs))
+		}
+		prompt := be.jobInput(jobs[0]).Prompt
+		if !strings.Contains(prompt, "[marked fixed without a new commit]") || !strings.Contains(prompt, "wp audit mark ID rejected -m WHY --evidence TEXT") {
+			t.Errorf("recovery round prompt lacks unverified-fix guidance:\n%s", prompt)
+		}
+
+		// The round re-marks the phantom finding as rejected with evidence.
+		roundActor := *be.admin
+		roundActor.Agent, roundActor.RunnerJob = "claude", jobs[0]
+		if _, err := be.s.MarkAuditFindings(be.ctx, &roundActor, MarkFindings{
+			IDs: []string{itoa64(fid) + ".1"}, State: "rejected", Note: "Reverted; absent from net diff", Evidence: "git diff shows file untouched",
+		}); err != nil {
+			t.Fatalf("round reject failed: %v", err)
+		}
+		be.finish(jobs[0], false)
+		be.step()
+		if r := be.reasons(7); strings.Contains(r, "audit #") {
+			t.Fatalf("hold remained after rejection: %q", r)
+		}
+		if b := be.babysit(); b.State == BabysitNeedsPerson {
+			t.Fatalf("babysit escalated to needs_person after recovery: %q", b.Wait)
+		}
+	})
+
+	t.Run("non-pushing round gets one recovery round and caps without looping", func(t *testing.T) {
+		be, box, _ := footprintEnv(t)
+		be.ci("8888888bbbb", CheckSuccess)
+		be.step()
+		fid := be.auditID()
+		be.endAudit(box, "done", [2]string{"medium", "Phantom finding"})
+
+		// Round 2 (the first round for the footprint finding) mistakenly marks
+		// fixed without pushing any commit.
+		jobs := be.jobs()
+		if len(jobs) != 2 {
+			t.Fatalf("expected 2 jobs, got %d", len(jobs))
+		}
+		roundActor := *be.admin
+		roundActor.Agent, roundActor.RunnerJob = "claude", jobs[1]
+		be.setClock(be.clockNow().Add(time.Second))
+		if _, err := be.s.MarkAuditFindings(be.ctx, &roundActor, MarkFindings{
+			IDs: []string{itoa64(fid) + ".1"}, State: "fixed", Note: "already clean",
+		}); err != nil {
+			t.Fatalf("round mark fixed failed: %v", err)
+		}
+		be.finish(jobs[1], false)
+
+		// Next step dispatches a recovery round (round 3) instead of deadlocking.
+		be.setClock(be.clockNow().Add(time.Second))
+		be.step()
+		if jobs = be.jobs(); len(jobs) != 3 {
+			t.Fatalf("expected recovery round 3 after non-pushing fixed mark, got %d jobs (babysit: %+v)", len(jobs), be.babysit())
+		}
+
+		// If the recovery round ALSO exits without pushing or rejecting, it
+		// must NOT loop forever.
+		be.finish(jobs[2], false)
+		be.setClock(be.clockNow().Add(time.Second))
+		be.step()
+		if jobs = be.jobs(); len(jobs) != 3 {
+			t.Fatalf("recovery looped past cap: got %d jobs", len(jobs))
+		}
+	})
+
+	t.Run("parked PR over footprint unverified fix auto-unparks when cleared", func(t *testing.T) {
+		be, box, pr := footprintEnv(t)
+		be.ci("8888888bbbb", CheckSuccess)
+		be.step()
+		fid := be.auditID()
+		be.endAudit(box, "done", [2]string{"medium", "Extra file"})
+		if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+			be.clockNow().UnixMilli(), fid); err != nil {
+			t.Fatal(err)
+		}
+		be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
+
+		b := be.babysit()
+		b.Round = 1
+		b.JobID = 0
+		b.Rounds = []BabysitRound{{
+			N: 1, SHA: pr.HeadSHA, At: be.clockNow(), Assessor: true, Outcome: "done",
+			Question: fmt.Sprintf("Can you confirm footprint finding %d.1?", fid),
+			Because:  "marked fixed without commit",
+		}}
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.parkBabysit(be.ctx, b, be.pr(7), "unverified footprint fix", b.Rounds[0].Question, nil, false, nil, nil)
+		if b = be.babysit(); b.State != BabysitNeedsPerson || !lastRound(b).ParkedAuditVerify {
+			t.Fatalf("babysit = %s round=%+v, want ParkedAuditVerify=true", b.State, lastRound(b))
+		}
+		if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{
+			IDs: []string{itoa64(fid) + ".1"}, State: "rejected", Note: "false positive",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		if b = be.babysit(); b.State == BabysitNeedsPerson {
+			t.Fatalf("still parked after footprint unverified hold cleared: %q", b.Wait)
+		}
+	})
 }

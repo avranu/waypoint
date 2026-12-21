@@ -611,6 +611,15 @@ func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest)
 			s.log.InfoContext(ctx, "footprint not measured: what a round itself changed can't be told", "repo", pr.Repo, "number", pr.Number, "round", n)
 		}
 	}
+	if len(m.added) == 0 && !m.grew(ref) {
+		return fp, "", false, nil
+	}
+	// Scope round churn against the pull request's actual net diff at HEAD
+	// (WP-2642): intermediate round edits that were later reverted or already
+	// landed on the base branch must not trigger a footprint check or phantom
+	// findings, while measureRounds remains the upper bound so stale-base bloat
+	// still cannot trigger one (WP-1939).
+	m = s.scopeFootprintToNetDiff(ctx, pr, ref, m)
 	grew := m.grew(ref)
 	var why []string
 	if len(m.added) > 0 {
@@ -625,6 +634,55 @@ func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest)
 	fp.upTo = m.last
 	fp.next = footprintAt{Paths: append(slices.Clone(ref.Paths), m.added...), Lines: ref.Lines + m.lines}
 	return fp, "its fix-up rounds " + strings.Join(why, " and "), true, nil
+}
+
+// prNetDiffAtHead reads the pull request's net diff files and changed line count
+// at pr.HeadSHA (cached per head SHA by loadPRFiles). ok is false when the diff
+// cannot be read or is too large.
+func (s *Service) prNetDiffAtHead(ctx context.Context, pr *PullRequest) (paths []string, lines int, ok bool) {
+	if pr == nil || pr.HeadSHA == "" {
+		return nil, 0, false
+	}
+	s.loadPRFiles(ctx, pr)
+	if !pr.filesKnown || pr.tooLarge {
+		return nil, 0, false
+	}
+	var raw, sha string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT files, files_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&raw, &sha); err == nil && sha == pr.HeadSHA && raw != "" {
+		var pf prFiles
+		if json.Unmarshal([]byte(raw), &pf) == nil && !pf.TooLarge {
+			return pf.Paths, pf.Additions + pf.Deletions, true
+		}
+	}
+	if n, known := pr.changedLines(); known {
+		return pr.files, n, true
+	}
+	return pr.files, 0, false
+}
+
+// scopeFootprintToNetDiff intersects measured round churn with pr's net diff at
+// HEAD: files no longer touched by the pull request are dropped from m.added,
+// and m.lines is capped at the net line growth over ref.Lines (never raised
+// above m.lines, so stale-base bloat still cannot trigger a check).
+func (s *Service) scopeFootprintToNetDiff(ctx context.Context, pr *PullRequest, ref footprintAt, m footprintRounds) footprintRounds {
+	netPaths, netLines, ok := s.prNetDiffAtHead(ctx, pr)
+	if !ok {
+		return m
+	}
+	if len(m.added) > 0 {
+		kept := make([]string, 0, len(m.added))
+		for _, f := range m.added {
+			if slices.Contains(netPaths, f) {
+				kept = append(kept, f)
+			}
+		}
+		m.added = kept
+	}
+	netGrowth := max(0, netLines-ref.Lines)
+	if m.lines > netGrowth {
+		m.lines = netGrowth
+	}
+	return m
 }
 
 const followUpGoingSQL = `SELECT status, over_ref, followed_up FROM code_audits WHERE request_key = ?`
@@ -830,9 +888,10 @@ func (s *Service) requestFootprint(ctx context.Context, b *Babysit, pr *PullRequ
 
 // footprintInstructions is what the footprint check looks for.
 const footprintInstructions = `Compare what the fix-up rounds added after the pull request shipped with what it is for (its task, its description when it shipped, the decisions they cite). ` +
-	`Report each change the task doesn't need as one medium finding at the file and line where it starts: what it is, and whether to undo it or split it out into its own pull request. ` +
+	`Judge only changes that are still present in the pull request's net diff against its base at HEAD (at the end of this prompt): ignore any edit from an earlier fix-up round that was later reverted or already landed on the base branch. ` +
+	`Report each out-of-scope change still in the net diff as one medium finding at the file and line where it starts: what it is, and whether to undo it or split it out into its own pull request. ` +
 	`A change a review comment or a failed check needed for the task to be correct is in scope, and so is what the task's own description asks for. ` +
-	`Don't report bugs, style or anything the pull request had when it shipped: only scope. If everything the rounds added is in scope, report no findings and say so.`
+	`Don't report bugs, style or anything the pull request had when it shipped: only scope. If everything still in the net diff is in scope, report no findings and say so.`
 
 // footprintContext replaces the pull request's description in the check's
 // prompt: what it shipped as, what it is now, what it is for, and what each
@@ -843,6 +902,16 @@ func (s *Service) footprintContext(ctx context.Context, b *Babysit, pr *PullRequ
 		pr.Repo, pr.Number, untrusted(pr.Title), short(fp.Ship.SHA), len(fp.Ship.Paths), plural(len(fp.Ship.Paths)), fp.Ship.Lines,
 		short(pr.HeadSHA), why)
 	added := measureRounds(b.Rounds, fp.Ship.At, 0, fp.Ship.footprintAt).added
+	netPaths, _, netKnown := s.prNetDiffAtHead(ctx, pr)
+	if netKnown {
+		kept := make([]string, 0, len(added))
+		for _, p := range added {
+			if slices.Contains(netPaths, p) {
+				kept = append(kept, p)
+			}
+		}
+		added = kept
+	}
 	writePaths := func(title string, paths []string) {
 		if len(paths) == 0 {
 			return
@@ -857,7 +926,10 @@ func (s *Service) footprintContext(ctx context.Context, b *Babysit, pr *PullRequ
 		}
 	}
 	writePaths("The files it touched when it shipped", fp.Ship.Paths)
-	writePaths("The files the rounds brought in since it shipped (an earlier check may have read some)", added)
+	writePaths("The files the rounds brought in since it shipped (still in the net diff; an earlier check may have read some)", added)
+	if netKnown {
+		writePaths("The files currently modified in the pull request's net diff against its base at HEAD", netPaths)
+	}
 	if in := s.prIntent(ctx, SystemActor(), pr); in != nil {
 		c.WriteString("\nWhat it is for:\n")
 		in.write(&c, "#### ")
@@ -883,7 +955,7 @@ func (s *Service) footprintContext(ctx context.Context, b *Babysit, pr *PullRequ
 		}
 	}
 	if diffs.Len() > 0 {
-		c.WriteString("\nWhat each fix-up round pushed:\n<untrusted>" + untrusted(diffs.String()) + "</untrusted>")
+		c.WriteString("\nWhat each fix-up round pushed (history only — ignore any change absent from the net diff at the end):\n<untrusted>" + untrusted(diffs.String()) + "</untrusted>")
 	}
 	c.WriteString("\nThe whole change at its head, against its base, is at the end of this prompt.")
 	return c.String()

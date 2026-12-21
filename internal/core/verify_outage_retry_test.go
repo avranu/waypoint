@@ -395,3 +395,150 @@ func TestOutageRetryThatCannotStartStaysTheSameOutage(t *testing.T) {
 		}
 	})
 }
+
+// WP-2643: verifying follow-up audits that failed before WP-2457 (v0.195.0)
+// recorded AuditAttempt.Outage (such as ImageInn#34 audit #4340 on 2026-12-13,
+// where Cursor hit usage limits and inferx was cooling down) must be recognized
+// as outages and retried automatically on the server instead of staying
+// permanently exhausted.
+func TestLegacyPreWP2457OutageVerifyingAuditRecoversAutomatically(t *testing.T) {
+	legacy4340 := []AuditAttempt{
+		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "skipped", Error: "cursor/grok-4.7-high hit a usage limit recently; skipping to the next model"},
+		{Model: "cursor/grok-4.7-medium", Round: 0, Outcome: "skipped", Error: "cursor/grok-4.7-medium hit a usage limit recently; skipping to the next model"},
+		{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "The audit through the gateway failed (server): none of the task's remaining models can run it"},
+		{Model: "cursor/grok-4.7-high", Round: 1, Outcome: "skipped", Error: "cursor/grok-4.7-high hit a usage limit recently; skipping to the next model"},
+		{Model: "cursor/grok-4.7-medium", Round: 1, Outcome: "skipped", Error: "cursor/grok-4.7-medium hit a usage limit recently; skipping to the next model"},
+		{Model: "gateway/audit", Round: 1, Outcome: "model", Error: "The audit through the gateway failed (server): provider inferx is cooling down until 2026-12-14T03:30:11Z (from inferx/deepseek-v4.1-flash-1017-basic)"},
+	}
+	legacyAt := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	postWP2457At := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	if !verifyAuditOutageAt(AuditFailed, legacy4340, legacyAt.UnixMilli()) {
+		t.Fatal("pre-WP-2457 #4340 outage attempts not recognized as outage")
+	}
+	if verifyAuditOutageAt(AuditFailed, legacy4340, postWP2457At.UnixMilli()) {
+		t.Fatal("post-WP-2457 audit without Outage flag must not match legacy string fallback")
+	}
+	legacyMixed := append(slices.Clone(legacy4340), AuditAttempt{Model: "claude/sonnet", Round: 1, Outcome: "timeout", Error: "timed out"})
+	if verifyAuditOutageAt(AuditFailed, legacyMixed, legacyAt.UnixMilli()) {
+		t.Fatal("pre-WP-2457 audit with a timeout in the last round must stay an ordinary failure")
+	}
+
+	t.Run("babysit and sweep auto-retry legacy exhausted verifying audit", func(t *testing.T) {
+		be, id := limitedVerifyEnv(t)
+		pr := be.pr(7)
+		baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+		// Mark the verifying audit as failed on 2026-12-13 with #4340's exact
+		// attempts (no Outage key), plus 2 earlier pre-WP-2457 :verify-retry:
+		// rows that would have exhausted ordinary verifyAuditMaxRetries (2).
+		be.endVerify(id, AuditFailed)
+		if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ?, created_at = ?, finished_at = ? WHERE id = ?`,
+			attemptsJSON(legacy4340), legacyAt.Add(-time.Hour).UnixMilli(), legacyAt.UnixMilli(), id); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= verifyAuditMaxRetries; i++ {
+			ts := legacyAt.Add(-time.Duration(i+1) * time.Hour).UnixMilli()
+			if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, request_key, attempts, created_at, finished_at)
+				VALUES (?, ?, ?, 'pr', ?, ?, 7, ?, ?, ?, ?, ?, ?)`,
+				be.p.ID, pr.ForgeID, pr.Repo, pr.HeadSHA, pr.ID, AuditFailed, be.admin.User.ID,
+				fmt.Sprintf("%s:verify-retry:%d", baseKey, 900+i), attemptsJSON(legacy4340), ts-60_000, ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		plan, ok := be.s.verifyRetryPlanFor(be.ctx, be.pr(7))
+		if !ok || !plan.outage || plan.exhausted {
+			t.Fatalf("plan = %+v (ok=%v), want outage=true exhausted=false", plan, ok)
+		}
+		if r := be.reasons(7); !strings.Contains(r, "Waypoint retries it") {
+			t.Fatalf("hold = %q, want automatic retry note", r)
+		}
+
+		// Server-side sweep automatically retries without any human running wp audit rerun.
+		before := len(be.audits())
+		be.setClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+		be.s.CheckAudits(be.ctx)
+		be.s.Wait()
+		if got := be.audits(); len(got) != before+1 {
+			t.Fatalf("CheckAudits did not auto-retry legacy outage audit: %v", got)
+		}
+		be.verifiedAndClear()
+	})
+}
+
+// WP-2643: a PR parked in needs_person over a question naming the failed
+// verifying audit ID (e.g. "wp audit rerun 4340") must match
+// unverifiedAuditHoldFindings, clarify that job tokens lack audits.run, and
+// auto-retry + auto-unpark once providers recover.
+func TestParkedLegacyOutageAuditNamingFailedAuditIDAutoUnparks(t *testing.T) {
+	be, verifyID := limitedVerifyEnv(t)
+	legacyAt := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	legacyAttempts := []AuditAttempt{
+		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "skipped", Error: "cursor/grok-4.7-high hit a usage limit recently; skipping to the next model"},
+		{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "The audit through the gateway failed (server): provider inferx is cooling down until 2026-12-14T03:30:11Z"},
+	}
+	be.endVerify(verifyID, AuditFailed)
+	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ?, created_at = ?, finished_at = ? WHERE id = ?`,
+		attemptsJSON(legacyAttempts), legacyAt.Add(-time.Hour).UnixMilli(), legacyAt.UnixMilli(), verifyID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm unverifiedAuditHoldFindings includes the failed verifying audit ID
+	// alongside the finding's audit ID so namesUnverifiedAudit matches questions
+	// naming "wp audit rerun <verifyID>".
+	pr := be.pr(7)
+	fs, as, err := be.s.unverifiedAuditHoldFindings(be.ctx, pr)
+	if err != nil || len(fs) == 0 || !slices.Contains(as, verifyID) {
+		t.Fatalf("unverifiedAuditHoldFindings = %v / %v (%v), want verifyID %d included", fs, as, err, verifyID)
+	}
+
+	// Simulate an existing pre-deploy park whose assessor asked a person to run
+	// `wp audit rerun <verifyID>` because its job token lacked audits.run
+	// (ParkedAuditVerify was false before this fix).
+	b := be.babysit()
+	b.Round = 1
+	b.JobID = 0
+	b.Rounds = []BabysitRound{{
+		N: 1, SHA: pr.HeadSHA, At: legacyAt.Add(time.Hour), Assessor: true, Outcome: "done",
+		Question: fmt.Sprintf("Can you run wp audit rerun %d?", verifyID),
+		Because:  "babysitter token lacks audits.run permission",
+	}}
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.parkBabysit(be.ctx, b, pr, "verifying audit failed", b.Rounds[0].Question, nil, false, nil, nil)
+	// Clear ParkedAuditVerify to also test pre-deploy backfill on CheckBabysits.
+	b = be.babysit()
+	b.Rounds[0].ParkedAuditVerify = false
+	raw, _ = json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	req := be.parkRequest(1)
+
+	// Verify assessorPrompt warns against asking a person to run wp audit rerun
+	// for an auto-retrying verifying audit, and unverifiedHold clarifies audits.run.
+	prompt := be.s.assessorPrompt(be.ctx, b, pr, &b.Rounds[0], &PRTodo{}, "test")
+	if !strings.Contains(prompt, "audits.run") || !strings.Contains(prompt, "wp audit rerun") {
+		t.Errorf("assessorPrompt lacks audits.run / wp audit rerun guidance:\n%s", prompt)
+	}
+
+	before := len(be.audits())
+	be.setClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+	be.s.CheckBabysits(be.ctx)
+	if got := be.audits(); len(got) != before+1 {
+		t.Fatalf("CheckBabysits did not auto-retry parked legacy outage audit: %v", got)
+	}
+	if b = be.babysit(); !lastRound(b).ParkedAuditVerify {
+		t.Fatalf("ParkedAuditVerify not backfilled on parked legacy outage PR: %+v", lastRound(b))
+	}
+	be.endAudit(be.auditBox(), "done")
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); b.State == BabysitNeedsPerson {
+		t.Fatalf("still parked after fresh verifying audit succeeded: %q", b.Wait)
+	}
+	if got := be.request(req.ID); got.State != RequestWithdrawn {
+		t.Fatalf("park request = %q, want withdrawn", got.State)
+	}
+}

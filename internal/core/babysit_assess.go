@@ -123,7 +123,7 @@ func planRound(b *Babysit, head string, stuck bool, worst string, worstN int, wh
 	}
 	var plan roundPlan
 	switch {
-	case stuck:
+	case stuck && len(b.Rounds) > 0:
 		last := b.Rounds[len(b.Rounds)-1]
 		why := fmt.Sprintf("round %d (%s) left %s on %s", last.N, cmp(last.Outcome, "no outcome"), what, short(head))
 		if onHead(func(r BabysitRound) bool { return roundIsStrong(r) || r.Assessor }) {
@@ -1545,7 +1545,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"end with one line `Wait: …` naming what has to change, and the IDs of the review comments or audit findings it is about, if any. Nobody is asked; it rests out of the merge line and is tried again, sooner when that changes.\n"+
 		"- A person has to settle it (it needs access or authority you don't have, it can't be undone, it would change what the task asks for, or anything else you judge isn't an agent's to decide): "+
 		"end with two lines, `Question: …` and `Because: …` (why no agent can settle it), in plain words they can answer without reading the pull request, naming any review comment it is about by its ID. "+
-		"Do not ask a person just to close or defer a medium/low audit finding that an open follow-up task already tracks (mark it `confirmed --issue KEY` yourself), to create a follow-up task on your behalf (file it yourself with `wp new`, omitting `--for`), or for a routine scoping decision you can settle by fixing it cleanly or filing a follow-up. "+
+		"Do not ask a person just to close or defer a medium/low audit finding that an open follow-up task already tracks (mark it `confirmed --issue KEY` yourself), to create a follow-up task on your behalf (file it yourself with `wp new`, omitting `--for`), to run `wp audit rerun` on a verifying follow-up audit that Waypoint is already retrying automatically (job tokens intentionally lack `audits.run`; end with `Wait: …` if an outage still holds the merge), or for a routine scoping decision you can settle by fixing it cleanly or filing a follow-up. "+
 		"Waypoint asks its owner and it waits for their answer. A question with no `Because:` line reaches nobody.\n\n", cmp(pr.BaseRef, "its base"))
 	writeEarlyCI(&p, round)
 	s.writeIntent(ctx, &p, b, pr)
