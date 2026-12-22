@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/scout"
 )
 
 // WP-2486: headless `claude -p` runner jobs strip interactive scaffolding
@@ -346,19 +349,15 @@ func TestDriversRelaxNullableRequiredSchemas(t *testing.T) {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	strict := `{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{` +
-		`"summary":{"type":"string"},` +
-		`"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","refers_to"],"properties":{` +
-		`"title":{"type":"string"},` +
-		`"refers_to":{"type":["string","null"]}}}}}}`
 
-	// Claude driver removes nullable refers_to from required while keeping it in properties.
-	cdrv, err := claudeDriver(agentJob{CLI: "claude", Permission: "read", JSONSchema: strict}, "audit", work)
+	// 1. Real core.AuditSchema: Claude driver removes nullable refers_to from required
+	// while keeping it in properties, and marks the read-only no-Bash env var.
+	cdrv, err := claudeDriver(agentJob{CLI: "claude", Permission: "read", JSONSchema: core.AuditSchema}, "audit", work)
 	if err != nil {
 		t.Fatalf("claudeDriver: %v", err)
 	}
-	if cdrv.env[runnerReadJobEnv] != "1" {
-		t.Errorf("claude read driver %s = %q, want 1", runnerReadJobEnv, cdrv.env[runnerReadJobEnv])
+	if cdrv.env[runnerReadJobEnv] != "1" || cdrv.env[runnerNoBashEnv] != "1" {
+		t.Errorf("claude read driver env: %s=%q %s=%q, want both 1", runnerReadJobEnv, cdrv.env[runnerReadJobEnv], runnerNoBashEnv, cdrv.env[runnerNoBashEnv])
 	}
 	idx := slices.Index(cdrv.args, "--json-schema")
 	if idx < 0 || idx+1 >= len(cdrv.args) {
@@ -385,19 +384,21 @@ func TestDriversRelaxNullableRequiredSchemas(t *testing.T) {
 	if slices.Contains(items.Required, "refers_to") {
 		t.Errorf("claudeDriver kept nullable refers_to in required: %v", items.Required)
 	}
-	if !slices.Contains(items.Required, "title") {
-		t.Errorf("claudeDriver dropped non-nullable title from required: %v", items.Required)
+	for _, wantReq := range []string{"title", "path", "line", "severity", "problem", "confirm"} {
+		if !slices.Contains(items.Required, wantReq) {
+			t.Errorf("claudeDriver dropped non-nullable %q from required: %v", wantReq, items.Required)
+		}
 	}
 	if _, ok := items.Properties["refers_to"]; !ok {
 		t.Errorf("claudeDriver dropped refers_to from properties")
 	}
 
-	// Antigravity driver also relaxes nullable required properties.
+	// 2. Real core.AuditSchema: Antigravity driver also relaxes refers_to out of required.
 	oldGuard := agyReadGuard
 	t.Cleanup(func() { agyReadGuard = oldGuard })
 	agyReadGuard = func() error { return nil }
 	agySchemaFile := filepath.Join(t.TempDir(), "agy.schema.json")
-	adrv, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", JSONSchema: strict, SchemaFile: agySchemaFile}, "audit", work)
+	adrv, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", JSONSchema: core.AuditSchema, SchemaFile: agySchemaFile}, "audit", work)
 	if err != nil {
 		t.Fatalf("antigravityDriver: %v", err)
 	}
@@ -415,20 +416,89 @@ func TestDriversRelaxNullableRequiredSchemas(t *testing.T) {
 		t.Errorf("antigravityDriver kept nullable refers_to in required: %v", parsed.Properties.Findings.Items.Required)
 	}
 
-	// Codex driver preserves OpenAI strict mode verbatim (refers_to stays in required).
+	// 3. Real core.AuditSchema: Codex driver preserves OpenAI strict mode verbatim
+	// (refers_to stays in required) and does NOT set runnerNoBashEnv.
 	codexSchemaFile := filepath.Join(t.TempDir(), "codex.schema.json")
-	if _, err := codexDriver(agentJob{CLI: "codex", ReadOnly: true, JSONSchema: strict, SchemaFile: codexSchemaFile}, "audit", work); err != nil {
+	xdrv, err := codexDriver(agentJob{CLI: "codex", ReadOnly: true, JSONSchema: core.AuditSchema, SchemaFile: codexSchemaFile}, "audit", work)
+	if err != nil {
 		t.Fatalf("codexDriver: %v", err)
+	}
+	if xdrv.env[runnerNoBashEnv] != "" || xdrv.env[runnerReadOnlyEnv] != "" {
+		t.Errorf("codex read driver must not set no-bash env markers: %v", xdrv.env)
 	}
 	rawCodex, err := os.ReadFile(codexSchemaFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(rawCodex) != strict {
-		t.Errorf("codexDriver mutated strict schema:\ngot:  %s\nwant: %s", rawCodex, strict)
+	if string(rawCodex) != core.AuditSchema {
+		t.Errorf("codexDriver mutated strict AuditSchema:\ngot:  %s\nwant: %s", rawCodex, core.AuditSchema)
 	}
 
-	// Schemas without nullable required fields pass through unchanged.
+	// 4. Scout schemas (LeafSchemaJSON, DedupSchemaJSON) MUST NOT be relaxed by
+	// claudeDriver or antigravityDriver because scout's decodeStrictObject requires
+	// every declared key even when null (Audit #5661.1).
+	for name, raw := range map[string]string{
+		"leaf":  scout.CompactSchema(scout.LeafSchemaJSON),
+		"dedup": scout.CompactSchema(scout.DedupSchemaJSON),
+	} {
+		t.Run("scout_"+name, func(t *testing.T) {
+			cd, err := claudeDriver(agentJob{CLI: "claude", Permission: "read", JSONSchema: raw}, "scout", work)
+			if err != nil {
+				t.Fatalf("claudeDriver: %v", err)
+			}
+			i := slices.Index(cd.args, "--json-schema")
+			if i < 0 || i+1 >= len(cd.args) || cd.args[i+1] != raw {
+				t.Errorf("claudeDriver mutated scout %s schema", name)
+			}
+			f := filepath.Join(t.TempDir(), "scout-"+name+".schema.json")
+			if _, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", JSONSchema: raw, SchemaFile: f}, "scout", work); err != nil {
+				t.Fatalf("antigravityDriver: %v", err)
+			}
+			gotAgy, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotAgy) != raw {
+				t.Errorf("antigravityDriver mutated scout %s schema", name)
+			}
+		})
+	}
+
+	// 5. relaxNullableRequired edge branches: all-nullable required deletion,
+	// combinator recursion (anyOf/oneOf/allOf), zero-properties guard, invalid JSON,
+	// and non-nullable passthrough.
+	allNullable := `{"type":"object","required":["opt"],"properties":{"opt":{"type":["string","null"]}}}`
+	var outAll map[string]any
+	if err := json.Unmarshal([]byte(relaxNullableRequired(allNullable)), &outAll); err != nil {
+		t.Fatalf("allNullable unmarshal: %v", err)
+	}
+	if _, hasReq := outAll["required"]; hasReq {
+		t.Errorf("all-nullable object retained empty required key: %v", outAll)
+	}
+
+	combinators := `{"anyOf":[{"type":"object","required":["a","b"],"properties":{"a":{"type":"string"},"b":{"type":["string","null"]}}}],` +
+		`"oneOf":[{"type":"object","required":["c"],"properties":{"c":{"type":["integer","null"]}}}],` +
+		`"allOf":[{"type":"object","required":["x"]}]}`
+	var outComb map[string]any
+	if err := json.Unmarshal([]byte(relaxNullableRequired(combinators)), &outComb); err != nil {
+		t.Fatalf("combinators unmarshal: %v", err)
+	}
+	anyObj := outComb["anyOf"].([]any)[0].(map[string]any)
+	if !slices.Equal(anyObj["required"].([]any), []any{"a"}) {
+		t.Errorf("anyOf required = %v, want [a]", anyObj["required"])
+	}
+	oneObj := outComb["oneOf"].([]any)[0].(map[string]any)
+	if _, hasReq := oneObj["required"]; hasReq {
+		t.Errorf("oneOf all-nullable retained required: %v", oneObj)
+	}
+	allObj := outComb["allOf"].([]any)[0].(map[string]any)
+	if !slices.Equal(allObj["required"].([]any), []any{"x"}) {
+		t.Errorf("allOf zero-properties guard broke required: %v", allObj["required"])
+	}
+
+	if bad := "{not-json"; relaxNullableRequired(bad) != bad {
+		t.Errorf("invalid JSON was mutated")
+	}
 	plain := `{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}`
 	if got := relaxNullableRequired(plain); got != plain {
 		t.Errorf("relaxNullableRequired mutated plain schema: %s", got)

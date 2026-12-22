@@ -405,21 +405,62 @@ func TestBigReadAndChainNudgeReadOnlyRunner(t *testing.T) {
 	if err := os.WriteFile(big, []byte("package p\n"+strings.Repeat("// line\n", 900)), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	small := filepath.Join(dir, "small.go")
+	if err := os.WriteFile(small, []byte("package p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
 
-	// Normal (interactive / writable) session still recommends grep -n / offset/limit.
-	t.Setenv(runnerReadJobEnv, "")
-	t.Setenv(runnerReadOnlyEnv, "")
-	kind, text := bigReadFor("Read", dir, "big.go", 0, "")
-	if kind != "big-read" || !strings.Contains(text, "grep -n") || !strings.Contains(text, "offset/limit") {
-		t.Fatalf("interactive bigReadFor = (%q, %q), want grep -n and offset/limit", kind, text)
+	seedChain := func(t *testing.T, sid string) string {
+		t.Helper()
+		cfgDir := t.TempDir()
+		chainFile := filepath.Join(cfgDir, "nudge", sid+".json")
+		if err := os.MkdirAll(filepath.Dir(chainFile), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(chainFile, []byte(`{"finds":3,"looks":3}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return cfgDir
 	}
 
-	// Read-only runner sessions (no Bash tool) must NOT suggest grep -n or wp code show.
-	for _, env := range []string{runnerReadJobEnv, runnerReadOnlyEnv} {
-		t.Run(env, func(t *testing.T) {
-			t.Setenv(runnerReadJobEnv, "")
+	// Normal (interactive / writable) session and Codex read-only jobs (which set
+	// runnerReadJobEnv only and keep a shell) still get grep -n / chainNudge hints.
+	for name, readJobVal := range map[string]string{"interactive": "", "codex_readonly_shell": "1"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(runnerNoBashEnv, "")
 			t.Setenv(runnerReadOnlyEnv, "")
+			t.Setenv(runnerReadJobEnv, readJobVal)
+
+			kind, text := bigReadFor("Read", dir, "big.go", 0, "")
+			if kind != "big-read" || !strings.Contains(text, "grep -n") || !strings.Contains(text, "offset/limit") {
+				t.Fatalf("%s bigReadFor = (%q, %q), want grep -n and offset/limit", name, kind, text)
+			}
+
+			// Positive control: seeded chain state emits chainText ("wp code find") when Bash is available.
+			cfgDir := seedChain(t, "sess-pos-chain")
+			inSmall, _ := json.Marshal(map[string]any{
+				"hook_event_name": "PreToolUse",
+				"tool_name":       "Read",
+				"cwd":             dir,
+				"session_id":      "sess-pos-chain",
+				"tool_input":      map[string]any{"file_path": "small.go"},
+			})
+			var out bytes.Buffer
+			hookClaudeNudge(&cli{dir: cfgDir}, bytes.NewReader(inSmall), &out)
+			if !strings.Contains(out.String(), "wp code find") {
+				t.Errorf("%s positive control did not emit chainNudge: %q", name, out.String())
+			}
+		})
+	}
+
+	// No-Bash read-only runner sessions (Claude --tools Read,Grep,Glob via runnerNoBashEnv,
+	// Antigravity via runnerReadOnlyEnv) must NOT suggest grep -n, wp code show, or wp code find.
+	for _, env := range []string{runnerNoBashEnv, runnerReadOnlyEnv} {
+		t.Run(env, func(t *testing.T) {
+			t.Setenv(runnerNoBashEnv, "")
+			t.Setenv(runnerReadOnlyEnv, "")
+			t.Setenv(runnerReadJobEnv, "")
 			t.Setenv(env, "1")
 
 			kind, text := bigReadFor("Read", dir, "big.go", 0, "")
@@ -457,19 +498,7 @@ func TestBigReadAndChainNudgeReadOnlyRunner(t *testing.T) {
 				}
 			}
 
-			// Pre-seeded search chain state must also not emit wp code find nudge in read-only runner.
-			cfgDir := t.TempDir()
-			chainFile := filepath.Join(cfgDir, "nudge", "sess-ro-chain.json")
-			if err := os.MkdirAll(filepath.Dir(chainFile), 0o750); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(chainFile, []byte(`{"finds":3,"looks":3}`), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			small := filepath.Join(dir, "small.go")
-			if err := os.WriteFile(small, []byte("package p\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			cfgDir := seedChain(t, "sess-ro-chain")
 			inSmall, _ := json.Marshal(map[string]any{
 				"hook_event_name": "PreToolUse",
 				"tool_name":       "Read",
@@ -480,7 +509,7 @@ func TestBigReadAndChainNudgeReadOnlyRunner(t *testing.T) {
 			out.Reset()
 			hookClaudeNudge(&cli{dir: cfgDir}, bytes.NewReader(inSmall), &out)
 			if strings.Contains(out.String(), "wp code") {
-				t.Errorf("read-only runner emitted chainNudge shell command: %q", out.String())
+				t.Errorf("no-Bash runner emitted chainNudge shell command: %q", out.String())
 			}
 		})
 	}

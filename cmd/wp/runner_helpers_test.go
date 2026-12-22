@@ -1491,6 +1491,30 @@ func TestSecondReadSchemaOptionalFieldsAndPrompts(t *testing.T) {
 		t.Errorf("cut reasons = [%q, %q]", runs[0].Cut[0].Why, runs[0].Cut[1].Why)
 	}
 
+	// Confirmed verdict omitting optional title/path/line/problem keeps the lead and
+	// falls back cleanly through readText to the check's original details (Audit #5661.5).
+	confirmEnv := &helperEnv{
+		work: work,
+		run:  &jobRun{out: newLogSink()},
+		h:    &auditHelpers{CLI: "claude", Model: "haiku"},
+		exec: func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+			return json.RawMessage(`{"verdict":"confirmed","evidence":"a.go:2 confirms it","severity":"high"}`), 0.01, nil
+		},
+	}
+	confirmRuns := []helperRun{{
+		Check: "goals",
+		State: "done",
+		Leads: []panelLead{{ID: "goals.1", Title: "Orig title", Path: "a.go", Line: 2, Severity: "medium", Problem: "Orig problem"}},
+	}}
+	confirmEnv.secondReads(context.Background(), confirmRuns)
+	if len(confirmRuns[0].Leads) != 1 || !confirmRuns[0].Leads[0].Confirmed {
+		t.Fatalf("confirmed omitted-fields lead = %+v", confirmRuns[0])
+	}
+	gotTitle, gotPath, gotLine, gotProblem := readText(confirmRuns[0].Leads[0])
+	if gotTitle != "Orig title" || gotPath != "a.go" || gotLine != 2 || gotProblem != "Orig problem" {
+		t.Errorf("readText fallback = (%q, %q, %d, %q), want original lead fields", gotTitle, gotPath, gotLine, gotProblem)
+	}
+
 	// 3. Prompt guidance: read-only tools only (no Bash), Glob fallback, external deps -> unsupported.
 	rp := readPrompt(panelLead{ID: "goals.1", Title: "T", Path: "a.go", Line: 1, Severity: "low", Problem: "P"})
 	rbp := readBatchPrompt([]panelLead{{ID: "goals.1", Title: "T", Path: "a.go", Line: 1, Severity: "low", Problem: "P"}})
@@ -1549,11 +1573,17 @@ func TestLeadPathBareBasenameResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(work, "other/pkgdir", "not a dir\n")
-	// Escaping symlink with unique basename -> must never match.
+	// Deleted changed file with a surviving namesake elsewhere must NOT resolve to
+	// the surviving namesake (Audit #5661.2).
+	writeFile(work, "pkg/b/deleted_handler.go", "surviving\n")
+	writeFile(work, auditChangeDir+"/diff/pkg/a/deleted_handler.go.diff", "-old\n")
+	// Escaping symlink with unique basename — also add a tier-1 diff entry so
+	// isRegularInRoot's root.Stat confinement guard is directly exercised (Audit #5661.8).
 	writeFile(outside, "secret.go", "secret\n")
 	if err := os.Symlink(filepath.Join(outside, "secret.go"), filepath.Join(work, "pkg/a/secret.go")); err != nil {
 		t.Fatal(err)
 	}
+	writeFile(work, auditChangeDir+"/diff/pkg/a/secret.go.diff", "+secret\n")
 
 	cases := []struct {
 		in      string
@@ -1564,6 +1594,7 @@ func TestLeadPathBareBasenameResolution(t *testing.T) {
 		{"./unique_file.go", "internal/core/unique_file.go", leadPathOK},
 		{"root_wins.go", "root_wins.go", leadPathOK},
 		{"changed_one.go", "pkg/b/changed_one.go", leadPathOK},
+		{"deleted_handler.go", "", leadPathMissing},
 		{"ambig.go", "", leadPathMissing},
 		{"both_changed.go", "", leadPathMissing},
 		{"pkgdir", "", leadPathMissing},

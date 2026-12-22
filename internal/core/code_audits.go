@@ -1106,8 +1106,12 @@ func oldAuditRunnerWhy(runners []*Runner, cli string) string {
 	return "no runner can run audits"
 }
 
-// auditSchema is the answer every model is asked for.
-const auditSchema = `{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{` +
+// AuditSchema is the answer every audit model is asked for. Every property is
+// listed in required with additionalProperties:false so OpenAI/Codex strict
+// mode accepts it; refers_to is nullable (["string","null"]) so checkAnswer
+// accepts omissions and non-strict CLI drivers (claudeDriver, antigravityDriver)
+// relax AuditSchema's nullable fields out of required (WP-2687).
+const AuditSchema = `{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{` +
 	`"summary":{"type":"string","description":"Two or three sentences: what you read and what you found."},` +
 	`"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","path","line","severity","problem","confirm","refers_to"],"properties":{` +
 	`"title":{"type":"string","description":"One line: the defect."},` +
@@ -1117,6 +1121,8 @@ const auditSchema = `{"type":"object","additionalProperties":false,"required":["
 	`"problem":{"type":"string","description":"What goes wrong, and when: the input or sequence of events that sets it off."},` +
 	`"confirm":{"type":"string","description":"How someone could confirm it: a test to write, an input to try, or the lines to read."},` +
 	`"refers_to":{"type":["string","null"],"description":"The id of the listed point this finding is about (a fix that did not hold, a wrong rejection); an empty string or null for a finding about anything else, and when the prompt lists no points."}}}}}}`
+
+const auditSchema = AuditSchema
 
 // codeAuditPrompt is what the model is asked: the rules every audit keeps, then
 // what the requester asked for. The runner adds the change's diff.

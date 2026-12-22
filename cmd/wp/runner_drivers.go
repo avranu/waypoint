@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -125,6 +126,33 @@ func schemaRequired(schema string) []string {
 	}
 	_ = json.Unmarshal([]byte(schema), &s)
 	return s.Required
+}
+
+// runnerNoBashEnv marks a read-only runner job whose CLI tool list excludes
+// shell/Bash (e.g. Claude Code launched with --tools Read,Grep,Glob or
+// --tools ""). Unlike runnerReadJobEnv (which also covers Codex --sandbox
+// read-only jobs that retain a shell), hooks use isNoBashRunnerJob to omit
+// shell suggestions such as grep -n and wp code show (WP-2687).
+const runnerNoBashEnv = "WAYPOINT_RUNNER_NO_BASH"
+
+// isNoBashRunnerJob reports whether this hook is running inside a read-only
+// runner job with no shell/Bash tool available (Claude read-only jobs marked
+// by runnerNoBashEnv, or Antigravity read-only jobs where runnerReadOnlyEnv
+// denies shell commands).
+func isNoBashRunnerJob() bool {
+	return os.Getenv(runnerNoBashEnv) != "" || os.Getenv(runnerReadOnlyEnv) != ""
+}
+
+// relaxAuditSchema relaxes nullable required fields ONLY for core.AuditSchema
+// on non-strict JSON Schema CLI drivers (Claude Code and Antigravity). Other
+// schemas (such as Scout's LeafSchemaJSON and DedupSchemaJSON, whose Go
+// validators require every declared key even when null) are returned verbatim
+// so their schema-to-validator contract stays exact (WP-2687).
+func relaxAuditSchema(schema string) string {
+	if schema != core.AuditSchema {
+		return schema
+	}
+	return relaxNullableRequired(schema)
 }
 
 // relaxNullableRequired returns a JSON schema with nullable properties (those
@@ -981,7 +1009,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--effort", in.Effort)
 	}
 	if in.JSONSchema != "" {
-		args = append(args, "--json-schema", relaxNullableRequired(in.JSONSchema))
+		args = append(args, "--json-schema", relaxAuditSchema(in.JSONSchema))
 	}
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
@@ -999,6 +1027,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	switch in.perm() {
 	case "read":
 		env[runnerReadJobEnv] = "1"
+		env[runnerNoBashEnv] = "1"
 		if in.NoTools {
 			args = append(args, "--tools", "", "--permission-mode", "dontAsk")
 			env[claudeDisablePromptCachingEnv] = "1"
@@ -1808,7 +1837,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if f == "" {
 			f = filepath.Join(work, "..", filepath.Base(work)+".schema.json")
 		}
-		if err := os.WriteFile(f, []byte(relaxNullableRequired(in.JSONSchema)), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
+		if err := os.WriteFile(f, []byte(relaxAuditSchema(in.JSONSchema)), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
 			return nil, err
 		}
 		args = append(args, "--json-schema", f)

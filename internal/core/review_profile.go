@@ -49,7 +49,7 @@ How to attack, in this order:
 
 Severity is what it costs when it happens: critical (data lost or exposed, a security hole, an outage), high (wrong results people will meet in ordinary use), medium (wrong in some cases), low (minor). Don't raise a severity to be heard.
 
-Verify before you report: open the file and read the code. Only run read-only shell commands or parallel subagents if those tools are available in this session; if you only have file read/search tools (Read, Grep, Glob), verify directly from the files in the checkout and do not attempt shell commands.
+Verify before you report: open the file and read the code. Only run read-only shell commands if a shell tool is available in this session; if you only have file read/search tools (Read, Grep, Glob), verify directly from the files in the checkout and do not attempt shell commands. If parallel subagents are available in this session, give each one slice of the change or one claim to check, and report only what survives the check.
 
 Not findings: style, naming, structure, "consider adding", and anything you would have done differently that works.`
 
