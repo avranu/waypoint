@@ -2870,12 +2870,8 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	return rt.trusts(name), nil
 }
 
-// againRecordOf is the name a reviewer's record is kept under; a runner's
-// short name ("claude/sonnet") is the model it stands for.
-func againRecordOf(rt reviewerTrust, model string) string {
-	return againRecordOfAt(rt, model, time.Time{})
-}
-
+// againRecordOfAt is the name a reviewer's record is kept under; a runner's
+// short name ("claude/sonnet") is the model it stood for at the time.
 func againRecordOfAt(rt reviewerTrust, model string, at time.Time) string {
 	name, _ := rt.recordOfAt(model, at)
 	if rt.resolveAlias != nil {

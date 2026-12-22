@@ -1198,13 +1198,13 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 				}
 			}
 			if sm := strings.TrimSpace(res.ServedModel); sm != "" {
-				s.observeModel(ctx, sm, "job", s.now())
+				if s.ownerSharesModels(ctx, b.ownerID) {
+					s.observeModel(ctx, sm, "job", s.now())
+				}
 				if opencode.IsOpenLLMs(b.Rounds[i].Model) {
 					if !opencode.IsOpenLLMs(sm) {
 						sm = opencode.OpenLLMsPrefix + sm
 					}
-					b.Rounds[i].Ran = sm
-				} else if b.Rounds[i].Ran == "" {
 					b.Rounds[i].Ran = sm
 				}
 			}

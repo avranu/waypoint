@@ -1734,23 +1734,29 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	}
 	att.Ran = escalated
 	servedModel := ""
+	// The alias history is shared by everyone: see ownerSharesModels.
+	shares := s.ownerSharesModels(ctx, a.ownerID)
 	if sm := strings.TrimSpace(anyString(j.Result["served_model"])); sm != "" {
 		if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
 			if !opencode.IsOpenLLMs(sm) {
 				sm = opencode.OpenLLMsPrefix + sm
 			}
 			servedModel = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
+			// Ran says the attempt ran on another model than its slot names (an
+			// escalation, or OpenLLMs' pick): refusedEscalation reads it so.
+			if att.Ran == "" {
+				att.Ran = servedModel
+			}
 		} else if m.CLI != "" && m.CLI != GatewayCLI {
 			servedModel = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
 		}
-		if servedModel != "" && att.Ran == "" {
-			att.Ran = servedModel
+		if shares {
+			s.observeModel(ctx, sm, "job", s.now())
 		}
-		s.observeModel(ctx, sm, "job", s.now())
 	}
 	// If a Claude headless runner reported per-model token usage + USD cost,
 	// observe those concrete models and empirically verify/learn unlisted prices.
-	if rawMU, ok := j.Result["model_usage"].(map[string]any); ok && m.CLI == claudeCLI {
+	if rawMU, ok := j.Result["model_usage"].(map[string]any); ok && m.CLI == claudeCLI && shares {
 		for mod, entry := range rawMU {
 			s.observeModel(ctx, mod, "job", s.now())
 			if em, ok := entry.(map[string]any); ok {
@@ -2277,9 +2283,14 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 	return s.localAuditFallbackModelAllowed(ctx, a, repo, waiver, claudeSonnetAuditModel)
 }
 
+// localAuditCandidates is localAuditFallbackCandidates with the newest
+// Antigravity Sonnet ownerID's runners offer.
+func (s *Service) localAuditCandidates(ctx context.Context, ownerID int64) []AgentModel {
+	return []AgentModel{claudeSonnetAuditModel, s.antigravitySonnetAuditModelFor(ctx, ownerID), antigravityAuditModel}
+}
+
 func (s *Service) pickLocalAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver) (AgentModel, bool) {
-	cands := []AgentModel{claudeSonnetAuditModel, s.antigravitySonnetAuditModelFor(ctx, a.ownerID), antigravityAuditModel}
-	for _, cand := range cands {
+	for _, cand := range s.localAuditCandidates(ctx, a.ownerID) {
 		if s.localAuditFallbackModelAllowed(ctx, a, repo, waiver, cand) {
 			return cand, true
 		}

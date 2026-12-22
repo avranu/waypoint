@@ -14,11 +14,16 @@ export const AGENT_CLIS: { value: string; label: string; models: string[] }[] = 
   { value: 'claude', label: 'Claude Code', models: ['sonnet', 'opus', 'haiku'] },
   { value: 'codex', label: 'Codex', models: ['gpt-5-codex'] },
   { value: 'opencode', label: 'opencode', models: ['openllms/free'] },
-  { value: 'cursor', label: 'Cursor', models: ['auto'] },
+  { value: 'cursor', label: 'Cursor', models: ['grok-4.7-high', 'grok-4.7-medium', 'auto'] },
   {
     value: 'antigravity',
     label: 'Antigravity',
-    models: ['gemini-4-neon-high', 'gemini-4-carbon-medium', 'gemini-3.8-flash-medium'],
+    models: [
+      'gemini-4-neon-high',
+      'gemini-4-carbon-medium',
+      'gemini-3.8-flash-medium',
+      'claude-sonnet-5-5-medium',
+    ],
   },
 ]
 

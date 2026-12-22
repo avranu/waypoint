@@ -120,14 +120,16 @@ func priceFamilyFallback(list []ModelPrice, bare string) (ModelPrice, bool) {
 		if !pm.Known() || pm.Family != want.Family {
 			continue
 		}
+		// Among rows of one version the model's own row wins over a variant's
+		// ("-fast", ":free"), so a new version never inherits a variant's rate.
 		v := pm.Major*100 + pm.Minor
-		if v > bestAnyVer || (v == bestAnyVer && len(p.Model) > len(bestAny.Model)) {
+		if v > bestAnyVer || (v == bestAnyVer && strength.BetterStandIn(p.Model, bestAny.Model)) {
 			bestAny, bestAnyVer = p, v
 		}
-		if v < minVer || (v == minVer && len(p.Model) > len(minRow.Model)) {
+		if v < minVer || (v == minVer && strength.BetterStandIn(p.Model, minRow.Model)) {
 			minRow, minVer = p, v
 		}
-		if want.Major > 0 && v <= wantVer && (v > bestLEVer || (v == bestLEVer && len(p.Model) > len(bestLE.Model))) {
+		if want.Major > 0 && v <= wantVer && (v > bestLEVer || (v == bestLEVer && strength.BetterStandIn(p.Model, bestLE.Model))) {
 			bestLE, bestLEVer = p, v
 		}
 	}
@@ -170,6 +172,24 @@ func MatchModelPrice(list []ModelPrice, model string) (row ModelPrice, exact boo
 	}
 	if p, found := priceFamilyFallback(list, ids[len(ids)-1]); found {
 		return p, false, true
+	}
+	// No family to inherit from: a row that prefixes the id still prices it
+	// (kimi-k2 for kimi-k2-5) rather than the model costing nothing.
+	for _, id := range ids {
+		var best ModelPrice
+		for _, p := range list {
+			prefix := strings.ToLower(p.Model)
+			if len(p.Model) <= len(best.Model) || !strings.HasPrefix(id, prefix) {
+				continue
+			}
+			if rest := id[len(prefix):]; rest != "" && rest[0] >= '0' && rest[0] <= '9' {
+				continue
+			}
+			best = p
+		}
+		if best.Model != "" {
+			return best, true, best.Input > 0 || best.Output > 0
+		}
 	}
 	return ModelPrice{}, false, false
 }
@@ -232,6 +252,9 @@ func (s *Service) SetModelPrice(ctx context.Context, actor *Actor, p ModelPrice)
 	now := s.nowMS()
 	p.Source = "admin"
 	err := s.write(ctx, actor, func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `DELETE FROM model_price_deletions WHERE model = ?`, p.Model); err != nil {
+			return err
+		}
 		_, err := t.ExecContext(ctx, `INSERT INTO model_prices(model, input, output, cache_write_5m, cache_write_1h, cache_read, source, updated_at, updated_by)
 			VALUES (?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(model) DO UPDATE SET input = excluded.input, output = excluded.output, cache_write_5m = excluded.cache_write_5m,
@@ -287,6 +310,14 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 			if !validAutoPrice(p) {
 				continue
 			}
+			p = withCacheRates(p)
+			var deleted bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_price_deletions WHERE model = ?)`, model).Scan(&deleted); err != nil {
+				return err
+			}
+			if deleted {
+				continue
+			}
 			var curSource string
 			var curUpdatedBy *int64
 			err := t.QueryRowContext(ctx, `SELECT source, updated_by FROM model_prices WHERE model = ?`, model).Scan(&curSource, &curUpdatedBy)
@@ -315,6 +346,22 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 	return changed, err
 }
 
+// withCacheRates fills the cache rates a source left out, so cache tokens are
+// never counted as free: reads at the input rate, writes at Anthropic's 1.25x
+// (5 minutes) and 2x (1 hour) of it.
+func withCacheRates(p ModelPrice) ModelPrice {
+	if p.CacheRead <= 0 {
+		p.CacheRead = p.Input
+	}
+	if p.CacheWrite5m <= 0 {
+		p.CacheWrite5m = p.Input * 1.25
+	}
+	if p.CacheWrite1h <= 0 {
+		p.CacheWrite1h = max(p.Input*2, p.CacheWrite5m)
+	}
+	return p
+}
+
 func validAutoPrice(p ModelPrice) bool {
 	if p.Input <= 0 && p.Output <= 0 {
 		return false
@@ -331,10 +378,25 @@ func canonicalPriceModelID(raw string) string {
 	s := strings.TrimSpace(strength.StripProviderPrefixes(raw))
 	s, _ = strength.SplitEffort(s)
 	s = strings.TrimSpace(s)
-	if s == "" || !modelRE.MatchString(s) {
+	if s == "" || !modelRE.MatchString(s) || !namesOneModel(s) {
 		return ""
 	}
 	return s
+}
+
+// namesOneModel refuses an id that, as a price row's prefix, would price a
+// whole vendor or family ("g", "claude-", "claude-opus"): it ends in a letter
+// or digit and carries a version number, or is a Gemini codename.
+func namesOneModel(id string) bool {
+	last := id[len(id)-1]
+	if !(last >= 'a' && last <= 'z' || last >= 'A' && last <= 'Z' || last >= '0' && last <= '9') {
+		return false
+	}
+	if strings.ContainsAny(id, "0123456789") {
+		return true
+	}
+	low := strings.ToLower(id)
+	return strings.HasPrefix(low, "gemini-") && strength.Parse(low, "").Known()
 }
 
 // DeleteModelPrice removes a price (the model's cost shows as unknown).
@@ -351,7 +413,8 @@ func (s *Service) DeleteModelPrice(ctx context.Context, actor *Actor, model stri
 		if n, _ := r.RowsAffected(); n == 0 {
 			return notFound("price")
 		}
-		return nil
+		_, err = t.ExecContext(ctx, `INSERT OR REPLACE INTO model_price_deletions(model, deleted_at) VALUES (?,?)`, model, s.nowMS())
+		return err
 	})
 }
 

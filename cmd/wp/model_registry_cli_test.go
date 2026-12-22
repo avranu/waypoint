@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -126,5 +129,104 @@ func TestParseAgyModelRowExtractsIDAndLabel(t *testing.T) {
 	id, label, ok := parseAgyModelRow("  gemini-helium    Gemini Helium  ")
 	if !ok || id != "gemini-helium" || label != "Gemini Helium" {
 		t.Fatalf("parseAgyModelRow = (%q, %q, %v), want (gemini-helium, Gemini Helium, true)", id, label, ok)
+	}
+}
+
+// A server that predates model discovery refuses its fields, clis[].models
+// among them: register and poll retry without any of them.
+func TestRunnerRegistersAndPollsAgainstAServerWithoutDiscovery(t *testing.T) {
+	type oldCLI struct {
+		Name     string `json:"name"`
+		SignedIn *bool  `json:"signed_in"`
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		calls++
+		bad := body["t3_models"] != nil || body["model_rates"] != nil
+		if raw := body["clis"]; raw != nil {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			var clis []oldCLI
+			bad = dec.Decode(&clis) != nil || bad
+		}
+		if bad {
+			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"server_version":"v0.1.0"}`))
+	}))
+	defer srv.Close()
+	oldT3, oldRates := detectT3ModelsFn, detectT3ModelRatesFn
+	detectT3ModelsFn = func() []core.RunnerT3Model { return nil }
+	detectT3ModelRatesFn = func() []core.ModelPrice { return nil }
+	t.Cleanup(func() { detectT3ModelsFn, detectT3ModelRatesFn = oldT3, oldRates })
+	out := &strings.Builder{}
+	p := &runnerProc{
+		c:    &cli{out: out, err: out, cfg: Config{Server: srv.URL, Token: "tok"}},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1},
+		clis: []runnerCLI{{Name: "antigravity", Models: []core.RunnerModel{{ID: "gemini-helium"}}}},
+		jobs: map[int64]*activeJob{}, freed: make(chan struct{}, 1),
+	}
+	if err := p.register(t.Context()); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("register took %d calls, want the refusal and one retry", calls)
+	}
+	p.clisDirty = true
+	if _, err := p.poll(t.Context(), 0, []string{}); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("poll took %d calls in all, want one that carries no discovery", calls)
+	}
+}
+
+// Only a bare family name is resolved, to the model itself at the newest
+// version and the effort asked for.
+func TestResolveT3ModelLeavesOtherSlugsAndPrefersTheBaseModel(t *testing.T) {
+	var models []core.RunnerT3Model
+	for _, id := range []string{"claude-opus-5-6", "claude-opus-5-6-fast", "claude-opus-5-6[1m]", "gemini-4-neon-high", "gemini-4-neon-medium", "grok-4.7"} {
+		prov := "claudeAgent"
+		if !strings.HasPrefix(id, "claude-") {
+			prov = "other"
+		}
+		models = append(models, core.RunnerT3Model{Provider: prov, ID: id})
+	}
+	for _, tc := range []struct{ prov, in, want string }{
+		{"claudeAgent", "opus", "claude-opus-5-6"},
+		{"claudeAgent", "opus[1m]", "claude-opus-5-6[1m]"},
+		{"claudeAgent", "opus-high", "opus-high"},
+		{"other", "gemini-neon", "gemini-4-neon-high"},
+		{"other", "gemini-neon-medium", "gemini-4-neon-medium"},
+		{"other", "grok-code-fast-1", "grok-code-fast-1"},
+	} {
+		if got := resolveT3ModelFromList(models, tc.prov, tc.in); got != tc.want {
+			t.Errorf("resolve(%s, %s) = %q, want %q", tc.prov, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestLiteLLMRatesPickTheFirstPartyEntryEveryTime(t *testing.T) {
+	raw := []byte(`{"openrouter/anthropic/claude-opus-5-7":{"input":9,"output":90},
+		"claude-opus-5-7":{"input":4,"output":20},"anthropic/claude-opus-5-7":{"input":5,"output":25}}`)
+	for range 20 {
+		if rates := parseLiteLLMRates(raw); len(rates) != 1 || rates[0].Input != 4 {
+			t.Fatalf("rates = %+v, want the unprefixed entry", rates)
+		}
+	}
+}
+
+// Only opencode's served model is an OpenLLMs route.
+func TestServedModelPrefixIsOpencodesAlone(t *testing.T) {
+	drv := &cliDriver{servedModel: func() string { return "claude-sonnet-5-6" }}
+	for cliName, want := range map[string]string{"claude": "claude-sonnet-5-6", "opencode": openLLMsProviderPrefix + "claude-sonnet-5-6"} {
+		res := map[string]any{}
+		setServedModel(res, drv, cliName)
+		if res["served_model"] != want {
+			t.Errorf("%s: served_model = %v, want %q", cliName, res["served_model"], want)
+		}
 	}
 }

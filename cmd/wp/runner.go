@@ -457,6 +457,26 @@ func (r *notFoundRun) hit(limit int) bool {
 
 func (r *notFoundRun) reset() { r.n = 0 }
 
+// Model discovery (t3_models, model_rates and clis[].models) is newer than
+// some servers, which refuse unknown fields: stripDiscovery takes all of it out
+// of a register or poll body for the retry.
+func stripDiscovery(body map[string]any) {
+	delete(body, "t3_models")
+	delete(body, "model_rates")
+	if clis, ok := body["clis"].([]runnerCLI); ok {
+		out := slices.Clone(clis)
+		for i := range out {
+			out[i].Models = nil
+		}
+		body["clis"] = out
+	}
+}
+
+func clisHaveModels(v any) bool {
+	clis, _ := v.([]runnerCLI)
+	return slices.ContainsFunc(clis, func(c runnerCLI) bool { return len(c.Models) > 0 })
+}
+
 // register tells the server what this machine is, retrying while it can't
 // be reached.
 func (p *runnerProc) register(ctx context.Context) error {
@@ -479,11 +499,9 @@ func (p *runnerProc) register(ctx context.Context) error {
 		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
 		"features": runnerFeatureList(),
 	}
-	sentDiscovery := false
-	if len(t3m) > 0 {
-		body["t3_models"] = t3m
-		sentDiscovery = true
-	}
+	// An empty manifest is sent too: it clears what the server holds.
+	body["t3_models"] = append([]core.RunnerT3Model{}, t3m...)
+	sentDiscovery := len(t3m) > 0 || clisHaveModels(body["clis"])
 	if len(rates) > 0 {
 		body["model_rates"] = rates
 		sentDiscovery = true
@@ -496,11 +514,12 @@ func (p *runnerProc) register(ctx context.Context) error {
 			ServerVersion string `json:"server_version"`
 		}
 		err := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r)
-		if err != nil && sentDiscovery && isBadRequest(err) {
-			delete(body, "t3_models")
-			delete(body, "model_rates")
-			sentDiscovery = false
+		if _, carried := body["t3_models"]; err != nil && carried && isBadRequest(err) {
+			stripDiscovery(body)
 			if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r); retryErr == nil {
+				if sentDiscovery {
+					p.logf("the server refuses model discovery fields; not sending them until it changes version")
+				}
 				p.noModelDiscovery = true
 				p.noModelDiscoveryVer = r.ServerVersion
 				err = nil
@@ -631,7 +650,8 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	}
 	p.mu.Lock()
 	dirty := p.clisDirty
-	mDirty := p.modelsDirty && (!p.noModelDiscovery || p.noModelDiscoveryVer != p.serverVersion)
+	discoveryRefused := p.noModelDiscovery && p.noModelDiscoveryVer == p.serverVersion
+	mDirty := p.modelsDirty && !discoveryRefused
 	var t3m []core.RunnerT3Model
 	var rates []core.ModelPrice
 	if mDirty {
@@ -642,11 +662,14 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	p.mu.Unlock()
 	if dirty {
 		body["clis"] = p.snapshotCLIs()
+		if discoveryRefused {
+			stripDiscovery(body)
+		}
 	}
-	sentDiscovery := false
+	sentDiscovery := clisHaveModels(body["clis"])
 	if mDirty {
-		if t3m != nil {
-			body["t3_models"] = t3m
+		body["t3_models"] = append([]core.RunnerT3Model{}, t3m...)
+		if len(t3m) > 0 {
 			sentDiscovery = true
 		}
 		if len(rates) > 0 {
@@ -664,11 +687,10 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	}
 	var a pollAnswer
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
-	if err != nil && sentDiscovery && isBadRequest(err) {
-		delete(body, "t3_models")
-		delete(body, "model_rates")
-		sentDiscovery = false
+	if err != nil && (sentDiscovery || mDirty) && isBadRequest(err) {
+		stripDiscovery(body)
 		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
+			p.logf("the server refuses model discovery fields; not sending them until it changes version")
 			p.noModelDiscovery = true
 			p.noModelDiscoveryVer = p.serverVersion
 			err = nil
@@ -713,7 +735,7 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 			p.clisDirty = true
 			p.mu.Unlock()
 		}
-		if sentDiscovery {
+		if mDirty {
 			p.mu.Lock()
 			p.modelsDirty = true
 			p.mu.Unlock()

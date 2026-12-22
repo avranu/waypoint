@@ -221,19 +221,6 @@ func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
 	return p, known
 }
 
-// burnPriceByPrefix is the row of any table with the longest prefix of
-// lowModel, the earlier table's on a tie.
-func burnPriceByPrefix(lowModel string, tables ...[]burnPrice) (best burnPrice, matched bool) {
-	for _, rows := range tables {
-		for _, p := range rows {
-			if len(p.Model) > len(best.Model) && core.PriceIDMatches(lowModel, strings.ToLower(p.Model)) {
-				best, matched = p, true
-			}
-		}
-	}
-	return best, matched
-}
-
 // burnFallbackByID is the fallback row with that id prefix.
 func burnFallbackByID(id string) burnPrice {
 	for _, p := range burnFallbackPrices {
@@ -354,7 +341,7 @@ type burnPricesFile struct {
 const burnPricesTTL = time.Hour
 
 // loadBurnPrices reads the cached price table (fallbacks when absent). With
-// fetch, it asks the server when the cache is older than a day; a failure
+// fetch, it asks the server when the cache is older than burnPricesTTL; a failure
 // keeps what there is.
 func (c *cli) loadBurnPrices(fetch bool) []burnPrice {
 	var f burnPricesFile
@@ -363,13 +350,13 @@ func (c *cli) loadBurnPrices(fetch bool) []burnPrice {
 		_ = readJSON(path, &f)
 	}
 	if fetch && c.dir != "" && c.server() != "" && c.token() != "" && time.Since(f.Fetched) > burnPricesTTL {
-		c.hookTimeout = hookHTTPTimeout
+		// A per-call timeout: the runner calls this beside goroutines that
+		// share c, so c.hookTimeout isn't written here.
 		var got []burnPrice
-		if err := c.do("GET", "/api/v1/usage/prices", nil, &got); err == nil && len(got) > 0 {
+		if b, err := c.callTimeout(hookHTTPTimeout, "GET", "/api/v1/usage/prices", nil); err == nil && json.Unmarshal(b, &got) == nil && len(got) > 0 {
 			f = burnPricesFile{Fetched: time.Now(), Prices: got}
 			_ = writeJSON(path, f)
 		}
-		c.hookTimeout = 0
 	}
 	return append(append([]burnPrice{}, f.Prices...), burnFallbackPrices...)
 }

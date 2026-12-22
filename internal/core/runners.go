@@ -466,7 +466,6 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 	clis, _ := json.Marshal(reg.CLIs)
 	features, _ := json.Marshal(reg.Features)
 	var id int64
-	aliasChanged := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		now := s.nowMS()
 		wasOnline := false
@@ -495,14 +494,12 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 			}
 		}
 		var t3Ptr *[]RunnerT3Model
-		if len(reg.T3Models) > 0 {
+		if reg.T3Models != nil {
 			m := reg.T3Models
 			t3Ptr = &m
 		}
-		if changed, derr := s.recordRunnerDiscoveryTx(ctx, t, id, reg.CLIs, t3Ptr, now); derr != nil {
-			return derr
-		} else if changed {
-			aliasChanged = true
+		if err := s.recordRunnerDiscoveryTx(ctx, t, id, reg.CLIs, t3Ptr, now); err != nil {
+			return err
 		}
 		if !wasOnline {
 			t.emit(runnerStatus(id, reg.Name, actor.User.ID, true))
@@ -512,10 +509,7 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 	if err != nil {
 		return nil, err
 	}
-	if aliasChanged {
-		s.invalidateAliasCache()
-	}
-	if len(reg.ModelRates) > 0 {
+	if len(reg.ModelRates) > 0 && actor.IsAdmin() {
 		if _, err := s.upsertAutoModelPrices(ctx, "runner", reg.ModelRates); err != nil && ctx.Err() == nil {
 			s.log.WarnContext(ctx, "sync runner model rates", "runner", id, "err", err)
 		}
@@ -910,7 +904,6 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in RunnerPoll) error {
 	now := s.nowMS()
 	var failedLost bool
-	aliasChanged := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		var cleanedCLIs []RunnerCLI
 		if in.CLIs != nil {
@@ -926,10 +919,8 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 			}
 		}
 		if cleanedCLIs != nil || in.T3Models != nil {
-			if changed, derr := s.recordRunnerDiscoveryTx(ctx, t, r.ID, cleanedCLIs, in.T3Models, now); derr != nil {
-				return derr
-			} else if changed {
-				aliasChanged = true
+			if err := s.recordRunnerDiscoveryTx(ctx, t, r.ID, cleanedCLIs, in.T3Models, now); err != nil {
+				return err
 			}
 		}
 		if in.Sandbox != nil {
@@ -976,10 +967,7 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 		return nil
 	})
 	if err == nil {
-		if aliasChanged {
-			s.invalidateAliasCache()
-		}
-		if len(in.ModelRates) > 0 {
+		if len(in.ModelRates) > 0 && actor.IsAdmin() {
 			if _, err := s.upsertAutoModelPrices(ctx, "runner", in.ModelRates); err != nil && ctx.Err() == nil {
 				s.log.WarnContext(ctx, "sync runner model rates", "runner", r.ID, "err", err)
 			}

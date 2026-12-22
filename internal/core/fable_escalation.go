@@ -35,6 +35,9 @@ import (
 // model.
 const (
 	tempFableModel = "claude-fable-5-2"
+	// fableModelPrefix is every Fable version's id: escalation launches the
+	// newest one seen, so refusals and siblings are matched on the family.
+	fableModelPrefix = "claude-fable"
 
 	complexStrongRound = "babysit strong rung"
 	complexReviewer    = "high-stakes Claude reviewer"
@@ -152,7 +155,7 @@ var modelGone = lazyre.New(`(?i)issue with the selected model|may not exist|not 
 // couldn't be had: a limit, or the plan has no such model. A runner's own
 // failure (a push, a clone) isn't one, whatever it names.
 func fableRefused(msg string) bool {
-	return escalationRefused(msg, claudeCLI, tempFableModel)
+	return escalationRefused(msg, claudeCLI, fableModelPrefix)
 }
 
 // escalationRefused reports whether an escalated job's failure means the
@@ -178,7 +181,7 @@ func fableMissing(msg string) bool {
 
 // fableUnavailable: what the agent said names Fable as a model it can't use.
 func fableUnavailable(said string) bool {
-	return (strings.Contains(said, tempFableModel) || strings.Contains(strings.ToLower(said), "claude-fable")) && modelGone.MatchString(said)
+	return strings.Contains(strings.ToLower(said), fableModelPrefix) && modelGone.MatchString(said)
 }
 
 // agentSaid is the part of msg its agent's CLI wrote, and whether msg is an
@@ -395,10 +398,10 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 	err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM code_audits a JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
 		WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
 		AND j.state IN ('running', 'done') AND (
-			(? = 'fable' AND j.cli = 'claude' AND json_valid(j.input) AND coalesce(json_extract(j.input, '$.escalated_from'), '') != '' AND coalesce(json_extract(j.input, '$.model'), '') = ?)
+			(? = 'fable' AND j.cli = 'claude' AND json_valid(j.input) AND coalesce(json_extract(j.input, '$.escalated_from'), '') != '' AND coalesce(json_extract(j.input, '$.model'), '') LIKE ?)
 			OR (? = 'gemini' AND (j.cli = ? OR lower(coalesce(a.model, '')) LIKE '%gemini%' OR lower(coalesce(a.target_family, '')) = 'gemini' OR (json_valid(j.input) AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE '%gemini%')))
 		))`,
-		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round), family, tempFableModel, family, assessorCLI).Scan(&taken)
+		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round), family, fableModelPrefix+"%", family, assessorCLI).Scan(&taken)
 	return taken, err
 }
 
@@ -415,7 +418,7 @@ const sqlEscalationRefusedQuery = `SELECT finished_at, error FROM runner_jobs
 // jobs it refused: when the error says the limit lifts, and at least
 // limitRetry after the job, as an escalated round it refused isn't counted.
 func (s *Service) fableRefusedUntil(ctx context.Context, q rowQueryer, owner int64) (time.Time, error) {
-	return s.escalationRefusedUntil(ctx, q, owner, claudeCLI, tempFableModel)
+	return s.escalationRefusedUntil(ctx, q, owner, claudeCLI, fableModelPrefix)
 }
 
 func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owner int64, cli, model string) (time.Time, error) {

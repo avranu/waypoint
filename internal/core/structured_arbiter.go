@@ -227,10 +227,6 @@ func arbiterWeakestModelName(reviewerModel string) string {
 // at/above trustedAuditBar or when a weaker gateway model answered below bar.
 const strongVerifierBar = "gemini-4-neon"
 
-func stageArbiterBar(reviewerModel string) string {
-	return stageArbiterBarWith(reviewerModel, currentVersion)
-}
-
 func stageArbiterBarWith(reviewerModel string, resolve func(strength.Model) strength.Model) string {
 	trimmed := strings.TrimSpace(reviewerModel)
 	if strength.IsUnrecorded(trimmed) {
@@ -238,10 +234,6 @@ func stageArbiterBarWith(reviewerModel string, resolve func(strength.Model) stre
 	}
 	rev := resolve(strength.Parse(trimmed, ""))
 	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
-}
-
-func stageArbiterRouting(stageID int64, reviewerModel string) *gatewayRouting {
-	return stageArbiterRoutingWith(stageID, reviewerModel, currentVersion)
 }
 
 func stageArbiterRoutingWith(stageID int64, reviewerModel string, resolve func(strength.Model) strength.Model) *gatewayRouting {

@@ -13,6 +13,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 const (
@@ -1413,6 +1414,19 @@ var (
 	}
 )
 
+// periodicSafetyModels is safety with its Antigravity Sonnet raised to the
+// newest one ownerID's runners offer, at the effort safety names (WP-2677).
+func (s *Service) periodicSafetyModels(ctx context.Context, ownerID int64, safety []periodicreview.ModelChoice) []periodicreview.ModelChoice {
+	sonnet, _ := strength.SplitEffort(s.antigravitySonnetAuditModelFor(ctx, ownerID).Model)
+	out := slices.Clone(safety)
+	for i := range out {
+		if isAntigravitySonnetModel(AgentModel{CLI: out[i].CLI, Model: out[i].Model}) {
+			out[i].Model = sonnet
+		}
+	}
+	return out
+}
+
 // periodicModelQuotaBlocked reports whether m is currently unavailable due to
 // exhausted provider quota or an active Claude quota guard/pause hold for
 // ownerID (WP-2568, reusing WP-2514 and WP-2460 primitives).
@@ -1458,11 +1472,7 @@ func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID i
 		}
 	}
 	if anyBlocked {
-		sonnetModel := s.latestDiscoveredModelForProvider(ctx, ownerID, "cli", assessorCLI, "sonnet")
-		for _, sf := range periodicQuotaSafetyPrimary {
-			if sonnetModel != "" && sf.CLI == assessorCLI && strings.HasPrefix(sf.Model, "claude-sonnet-") {
-				sf.Model = sonnetModel
-			}
+		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
 			add(sf)
 		}
 	}
@@ -1477,11 +1487,7 @@ func (s *Service) periodicVerifyChain(ctx context.Context, ownerID, projectID in
 	chain := []periodicreview.ModelChoice{cfg.VerifyModel}
 	seen := map[string]bool{cfg.VerifyModel.Label(): true}
 	if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, cfg.VerifyModel, now) {
-		sonnetModel := s.latestDiscoveredModelForProvider(ctx, ownerID, "cli", assessorCLI, "sonnet")
-		for _, sf := range periodicQuotaSafetyVerify {
-			if sonnetModel != "" && sf.CLI == assessorCLI && strings.HasPrefix(sf.Model, "claude-sonnet-") {
-				sf.Model = sonnetModel
-			}
+		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
 			lbl := sf.Label()
 			if !seen[lbl] {
 				seen[lbl] = true
@@ -1614,7 +1620,7 @@ func (s *Service) tryFallbackPeriodicVerify(
 			inChain[m.Label()] = true
 		}
 		if failedLabel != "" && !inChain[failedLabel] {
-			for _, sf := range periodicQuotaSafetyVerify {
+			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
 				if !inChain[sf.Label()] {
 					chain = append(chain, sf)
 					inChain[sf.Label()] = true

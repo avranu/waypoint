@@ -26,8 +26,7 @@ func isAntigravitySonnetModel(m AgentModel) bool {
 }
 
 // antigravitySonnetAuditModelFor returns the latest Claude Sonnet model
-// discovered on ownerID's Antigravity runners (with "-high" reasoning suffix
-// if not already effort-suffixed), falling back to antigravitySonnetAuditModel
+// discovered on ownerID's Antigravity runners at high effort, falling back to antigravitySonnetAuditModel
 // when no runner has reported one (WP-2677).
 func (s *Service) antigravitySonnetAuditModelFor(ctx context.Context, ownerID int64) AgentModel {
 	if s == nil || ownerID <= 0 {
@@ -40,10 +39,7 @@ func (s *Service) antigravitySonnetAuditModelFor(ctx context.Context, ownerID in
 	if id == "" {
 		return antigravitySonnetAuditModel
 	}
-	if _, eff := strength.SplitEffort(id); eff == "" {
-		id += "-high"
-	}
-	return AgentModel{CLI: assessorCLI, Model: id}
+	return AgentModel{CLI: assessorCLI, Model: id + "-high"}
 }
 
 // AuditModelSettings controls which models Waypoint tries for adversarial

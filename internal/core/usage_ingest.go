@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -210,8 +212,9 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	// usageBatchRows or usageBatchChunks, so only a single large transcript
 	// chunk overshoots). Work whose size the upload does not set, the
 	// expired-marker prune, runs after the commit in its own short writes.
+	var observed []UsageMessageRow
 	err = s.write(ctx, actor, func(t *tx) error {
-		res, landed = &UsageIngestResult{}, nil
+		res, landed, observed = &UsageIngestResult{}, nil, nil
 		var notable []UsageRisky
 		droppedOTLP := map[string]bool{}
 		for _, c := range in.Chunks {
@@ -224,6 +227,7 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 				continue
 			}
 			res.Accepted++
+			observed = append(observed, c.Messages...)
 			if err := t.applyUsageChunk(ctx, uid, in.Machine, c, maxHour, droppedOTLP); err != nil {
 				return err
 			}
@@ -252,22 +256,31 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range in.Chunks {
-		for _, msg := range c.Messages {
-			if msg.Model != "" {
-				var at time.Time
-				if msg.Hour > 0 {
-					at = msTime(msg.Hour)
-				}
-				s.observeModel(ctx, msg.Model, "usage", at)
-			}
-		}
+	if actor.IsAdmin() {
+		s.observeUsageModels(ctx, observed, maxHour)
 	}
 	if len(landed) > 0 {
 		s.taskTracesLanded(ctx, landed)
 	}
 	s.pruneUsageChunks(ctx, uid, now-usageChunkKeep.Milliseconds())
 	return res, nil
+}
+
+// observeUsageModels records the models of the rows an upload was accepted
+// with, once each at its earliest hour.
+func (s *Service) observeUsageModels(ctx context.Context, rows []UsageMessageRow, maxHour int64) {
+	earliest := map[string]int64{}
+	for _, m := range rows {
+		if m.Model == "" || rowSkip(m.Hour, maxHour, m.Session, m.Model, "model") != "" {
+			continue
+		}
+		if at, ok := earliest[m.Model]; !ok || m.Hour < at {
+			earliest[m.Model] = m.Hour
+		}
+	}
+	for _, model := range slices.Sorted(maps.Keys(earliest)) {
+		s.observeModel(ctx, model, "usage", msTime(earliest[model]))
+	}
 }
 
 // usagePruneBatch is how many expired dedup markers (usage_chunks,

@@ -3,10 +3,10 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"math"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/strength"
@@ -54,22 +54,8 @@ type RunnerT3Model struct {
 	Default  bool   `json:"default,omitempty"`
 }
 
-type modelAliasRow struct {
-	Alias       string
-	Model       string
-	FirstSeenAt int64
-	LastSeenAt  int64
-	Source      string
-}
-
-type modelRegistryState struct {
-	mu      sync.RWMutex
-	loaded  bool
-	aliases map[string][]modelAliasRow
-}
-
-// defaultAliasFallbacks is the pre-tracking baseline used only when the DB is
-// unavailable (e.g., nil Service in pure unit tests).
+// defaultAliasFallbacks is the pre-tracking baseline, used when the history
+// can't be read or has no row for a family.
 var defaultAliasFallbacks = map[string]string{
 	"opus":         "claude-opus-5-5",
 	"sonnet":       "claude-sonnet-5-5",
@@ -79,6 +65,7 @@ var defaultAliasFallbacks = map[string]string{
 	"neon":         "gemini-4-neon",
 	"hydrogen":     "gemini-4-hydrogen",
 	"carbon":       "gemini-4-carbon",
+	"helium":       "gemini-helium",
 	"argon":        "gemini-4-argon",
 	"orchestrator": "gemini-pro-orchestrator",
 }
@@ -97,6 +84,8 @@ func normalizeAliasKey(raw string) string {
 		return "fable"
 	case "mythos":
 		return "mythos"
+	case "helium", "gemini-helium":
+		return "helium"
 	case "neon", "gemini-neon":
 		return "neon"
 	case "hydrogen", "gemini-hydrogen":
@@ -112,24 +101,39 @@ func normalizeAliasKey(raw string) string {
 	}
 }
 
+// canonicalClaudeRE and canonicalGeminiRE are the only shapes of a concrete id
+// that the alias history keeps: a variant (-thinking, -fast, :free, @date) is
+// not what a bare family name stands for.
+var (
+	canonicalClaudeRE = lazyre.New(`^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:-\d{1,2})?$`)
+	canonicalGeminiRE = lazyre.New(`^gemini-\d{1,2}(?:\.\d{1,2})?-(?:neon|hydrogen|helium|carbon|argon|orchestrator)$`)
+	bedrockVersionRE  = lazyre.New(`-v\d+:\d+$`)
+)
+
 // canonicalObservedAliasModel extracts the family alias key and canonical
-// versioned concrete model ID from a raw model string. Bare aliases (Major == 0)
-// and unranked models return ok=false so they never pollute alias history.
+// versioned concrete model ID from a raw model string: provider and Bedrock
+// prefixes, effort and date suffixes are dropped and Claude's dot spelling
+// ("5.6") reads as "5-6". Bare aliases, variants and unranked models return
+// ok=false so they never pollute alias history.
 func canonicalObservedAliasModel(raw string) (alias, concrete string, ok bool) {
-	s := strings.TrimSpace(strength.StripProviderPrefixes(raw))
-	if s == "" {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if i := strings.LastIndex(s, "/"); i >= 0 {
+		s = s[i+1:]
+	}
+	if i := strings.Index(s, ".claude-"); i >= 0 {
+		s = s[i+1:]
+	}
+	s = bedrockVersionRE.ReplaceAllString(s, "")
+	// SplitEffort would also drop a context bracket, which marks a variant.
+	if strings.ContainsAny(s, "[:@") {
 		return "", "", false
 	}
 	base, _ := strength.SplitEffort(s)
-	base = strings.TrimSpace(aliasDateSuffixRE.ReplaceAllString(base, ""))
-	// Strip Bedrock suffixes like "-v1:0".
-	if idx := strings.Index(base, "-v"); idx > 0 && strings.Contains(base[idx:], ":") {
-		base = base[:idx]
+	base = aliasDateSuffixRE.ReplaceAllString(base, "")
+	if strings.HasPrefix(base, "claude-") {
+		base = strings.ReplaceAll(base, ".", "-")
 	}
-	if i := strings.Index(base, ".claude-"); i >= 0 {
-		base = base[i+1:]
-	}
-	if base == "" || !modelRE.MatchString(base) {
+	if !canonicalClaudeRE.MatchString(base) && !canonicalGeminiRE.MatchString(base) {
 		return "", "", false
 	}
 	m := strength.Parse(base, "")
@@ -143,79 +147,32 @@ func canonicalObservedAliasModel(raw string) (alias, concrete string, ok bool) {
 	return key, base, true
 }
 
-func (s *Service) invalidateAliasCache() {
-	if s == nil {
-		return
-	}
-	s.modelRegistry.mu.Lock()
-	s.modelRegistry.loaded = false
-	s.modelRegistry.aliases = nil
-	s.modelRegistry.mu.Unlock()
-}
-
-func (s *Service) loadAliasHistory(ctx context.Context) map[string][]modelAliasRow {
-	if s == nil || s.db == nil {
-		return nil
-	}
-	s.modelRegistry.mu.RLock()
-	if s.modelRegistry.loaded {
-		got := s.modelRegistry.aliases
-		s.modelRegistry.mu.RUnlock()
-		return got
-	}
-	s.modelRegistry.mu.RUnlock()
-
-	rows, err := s.db.R.QueryContext(ctx, `SELECT alias, model, first_seen_at, last_seen_at, source FROM model_alias_history`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	out := map[string][]modelAliasRow{}
-	for rows.Next() {
-		var r modelAliasRow
-		if err := rows.Scan(&r.Alias, &r.Model, &r.FirstSeenAt, &r.LastSeenAt, &r.Source); err != nil {
-			return nil
-		}
-		out[r.Alias] = append(out[r.Alias], r)
-	}
-	if rows.Err() != nil {
-		return nil
-	}
-	s.modelRegistry.mu.Lock()
-	s.modelRegistry.aliases = out
-	s.modelRegistry.loaded = true
-	s.modelRegistry.mu.Unlock()
-	return out
-}
-
-// aliasCacheCovers reports whether the in-memory cache already knows (alias,
-// model) with an equally early first_seen_at and a recent last_seen_at, letting
-// hot paths avoid redundant SQLite writes.
-func (s *Service) aliasCacheCovers(alias, model string, atMS int64) bool {
-	s.modelRegistry.mu.RLock()
-	defer s.modelRegistry.mu.RUnlock()
-	if !s.modelRegistry.loaded {
+// The alias history and the price table are shared by every user, so only an
+// administrator's sessions, uploads and runners (and the configured gateway,
+// for prices) change them. A job's scoped token is never an administrator.
+func (s *Service) ownerSharesModels(ctx context.Context, userID int64) bool {
+	var admin bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ?`, userID).Scan(&admin); err != nil {
 		return false
 	}
-	for _, r := range s.modelRegistry.aliases[alias] {
-		if r.Model != model {
-			continue
-		}
-		if r.FirstSeenAt > 0 && atMS > 0 && atMS < r.FirstSeenAt {
-			return false
-		}
-		if atMS-r.LastSeenAt > int64(time.Hour/time.Millisecond) {
-			return false
-		}
-		return true
+	return admin
+}
+
+// aliasRecorded reports whether the history already holds (alias, model) as
+// seen by atMS and recently, so hot paths need no write.
+func (s *Service) aliasRecorded(ctx context.Context, alias, model string, atMS int64) bool {
+	var first, last int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT first_seen_at, last_seen_at FROM model_alias_history WHERE alias = ? AND model = ?`,
+		alias, model).Scan(&first, &last); err != nil {
+		return false
 	}
-	return false
+	return (first == 0 || atMS >= first) && atMS-last <= int64(time.Hour/time.Millisecond)
 }
 
 // observeModel records that a concrete versioned model was observed at atTime
-// (defaulting to s.now()), keeping model_alias_history automatically current
-// whenever new model versions appear on runners, in sessions, in usage, or in
-// OpenLLMs (WP-2677).
+// (defaulting to s.now()), keeping model_alias_history current as new versions
+// appear in sessions, usage and jobs (WP-2677). The caller decides whether the
+// observer may change what every user's bare alias means.
 func (s *Service) observeModel(ctx context.Context, rawModel, source string, atTime time.Time) {
 	if s == nil || s.db == nil {
 		return
@@ -228,15 +185,14 @@ func (s *Service) observeModel(ctx context.Context, rawModel, source string, atT
 		atTime = s.now()
 	}
 	atMS := atTime.UnixMilli()
-	if s.aliasCacheCovers(alias, concrete, atMS) {
+	if s.aliasRecorded(ctx, alias, concrete, atMS) {
 		return
 	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		return observeModelTx(ctx, t, alias, concrete, source, atMS)
-	}); err != nil {
-		return
+	}); err != nil && ctx.Err() == nil {
+		s.log.WarnContext(ctx, "record observed model", "model", concrete, "source", source, "err", err)
 	}
-	s.invalidateAliasCache()
 }
 
 func observeModelTx(ctx context.Context, t *tx, alias, concrete, source string, atMS int64) error {
@@ -267,32 +223,46 @@ func (s *Service) ResolveModelAliasAt(ctx context.Context, alias string, atTime 
 	if key == "" {
 		return ""
 	}
-	byAlias := s.loadAliasHistory(ctx)
-	rows := byAlias[key]
-	if len(rows) == 0 {
-		return defaultAliasFallbacks[key]
-	}
 	var atMS int64
 	if !atTime.IsZero() {
 		atMS = atTime.UnixMilli()
 	}
+	if s != nil && s.db != nil {
+		if model := recordedAliasModel(ctx, s.db.R, key, atMS); model != "" {
+			return model
+		}
+	}
+	return defaultAliasFallbacks[key]
+}
+
+// recordedAliasModel is the highest version the history holds for key as of
+// atMS (any time when atMS <= 0), "" when none or unreadable.
+func recordedAliasModel(ctx context.Context, q queryer, key string, atMS int64) string {
+	rows, err := q.QueryContext(ctx, `SELECT model, first_seen_at, last_seen_at FROM model_alias_history WHERE alias = ?`, key)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
 	bestModel := ""
 	bestVer := -1
 	bestSeen := int64(-1)
-	for _, r := range rows {
-		if atMS > 0 && r.FirstSeenAt > atMS {
+	for rows.Next() {
+		var model string
+		var firstMS, lastMS int64
+		if err := rows.Scan(&model, &firstMS, &lastMS); err != nil {
+			return ""
+		}
+		if atMS > 0 && firstMS > atMS {
 			continue
 		}
-		m := strength.Parse(r.Model, "")
+		m := strength.Parse(model, "")
 		ver := m.Major*100 + m.Minor
-		if bestModel == "" || ver > bestVer || (ver == bestVer && r.LastSeenAt > bestSeen) || (ver == bestVer && r.LastSeenAt == bestSeen && r.Model > bestModel) {
-			bestModel = r.Model
-			bestVer = ver
-			bestSeen = r.LastSeenAt
+		if bestModel == "" || ver > bestVer || (ver == bestVer && lastMS > bestSeen) || (ver == bestVer && lastMS == bestSeen && model > bestModel) {
+			bestModel, bestVer, bestSeen = model, ver, lastMS
 		}
 	}
-	if bestModel == "" {
-		return defaultAliasFallbacks[key]
+	if rows.Err() != nil {
+		return ""
 	}
 	return bestModel
 }
@@ -322,79 +292,67 @@ func resolveStrengthAtQ(ctx context.Context, q queryer, m strength.Model, atMS i
 	if key == "" || q == nil {
 		return currentVersion(m)
 	}
-	rows, err := q.QueryContext(ctx, `SELECT model, first_seen_at, last_seen_at FROM model_alias_history WHERE alias = ?`, key)
-	if err != nil {
+	full := recordedAliasModel(ctx, q, key, atMS)
+	if full == "" {
 		return currentVersion(m)
 	}
-	defer rows.Close()
-	bestModel := ""
-	bestVer := -1
-	bestSeen := int64(-1)
-	for rows.Next() {
-		var model string
-		var firstMS, lastMS int64
-		if err := rows.Scan(&model, &firstMS, &lastMS); err != nil {
-			return currentVersion(m)
-		}
-		if atMS > 0 && firstMS > atMS {
-			continue
-		}
-		pm := strength.Parse(model, "")
-		ver := pm.Major*100 + pm.Minor
-		if bestModel == "" || ver > bestVer || (ver == bestVer && lastMS > bestSeen) || (ver == bestVer && lastMS == bestSeen && model > bestModel) {
-			bestModel = model
-			bestVer = ver
-			bestSeen = lastMS
-		}
-	}
-	if bestModel == "" {
-		return currentVersion(m)
-	}
-	a := strength.Parse(bestModel, m.Effort)
+	a := strength.Parse(full, m.Effort)
 	a.Name = m.Name
 	return a
 }
 
-// recordRunnerDiscoveryTx persists a runner's reported CLI models and T3
-// manifest models into discovered_models and observes every concrete model ID
-// into model_alias_history.
-func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID int64, clis []RunnerCLI, t3Models *[]RunnerT3Model, nowMS int64) (aliasChanged bool, err error) {
+// recordRunnerDiscoveryTx brings a runner's rows in discovered_models to what
+// it now reports: its CLIs' models when clis is non-nil (a CLI reporting none,
+// signed out or gone, loses its rows) and its T3 manifest when t3Models is
+// non-nil. An administrator's runner also advances the shared alias history.
+func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID int64, clis []RunnerCLI, t3Models *[]RunnerT3Model, nowMS int64) error {
 	if runnerID <= 0 {
-		return false, nil
+		return nil
 	}
-	// Persist CLI-probed models (e.g. `agy models`).
-	for _, c := range clis {
-		if len(c.Models) == 0 {
-			continue
+	advance := t.Actor.IsAdmin()
+	upsert := func(surface, provider, id, label string, isDefault bool) error {
+		if _, err := t.ExecContext(ctx, `INSERT INTO discovered_models(surface, provider, model_id, label, is_default, free, context_len, runner_id, first_seen_at, last_seen_at)
+			VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+			ON CONFLICT(surface, provider, model_id, runner_id) DO UPDATE SET
+				label = excluded.label, is_default = excluded.is_default, last_seen_at = excluded.last_seen_at`,
+			surface, provider, id, strings.TrimSpace(label), boolInt(isDefault), runnerID, nowMS, nowMS); err != nil {
+			return err
 		}
-		if _, err := t.ExecContext(ctx, `DELETE FROM discovered_models WHERE surface = 'cli' AND provider = ? AND runner_id = ?`, c.Name, runnerID); err != nil {
-			return aliasChanged, err
+		if alias, concrete, ok := canonicalObservedAliasModel(id); ok && advance {
+			return observeModelTx(ctx, t, alias, concrete, surface, nowMS)
 		}
-		for _, m := range c.Models {
-			id := strings.TrimSpace(m.ID)
-			if id == "" || len(id) > 120 || !modelRE.MatchString(id) {
-				continue
-			}
-			if _, err := t.ExecContext(ctx, `INSERT INTO discovered_models(surface, provider, model_id, label, is_default, free, context_len, runner_id, first_seen_at, last_seen_at)
-				VALUES ('cli', ?, ?, ?, ?, 0, 0, ?, ?, ?)
-				ON CONFLICT(surface, provider, model_id, runner_id) DO UPDATE SET
-					label = excluded.label, is_default = excluded.is_default, last_seen_at = excluded.last_seen_at`,
-				c.Name, id, strings.TrimSpace(m.Label), boolInt(m.Default), runnerID, nowMS, nowMS); err != nil {
-				return aliasChanged, err
-			}
-			if alias, concrete, ok := canonicalObservedAliasModel(id); ok {
-				if err := observeModelTx(ctx, t, alias, concrete, "cli", nowMS); err != nil {
-					return aliasChanged, err
+		return nil
+	}
+	// prune drops the surface's rows that are not in kept ("provider id").
+	prune := func(surface string, kept []string) error {
+		b, err := json.Marshal(kept)
+		if err != nil {
+			return err
+		}
+		_, err = t.ExecContext(ctx, `DELETE FROM discovered_models WHERE surface = ? AND runner_id = ?
+			AND provider || ' ' || model_id NOT IN (SELECT value FROM json_each(?))`, surface, runnerID, string(b))
+		return err
+	}
+	if clis != nil {
+		kept := []string{}
+		for _, c := range clis {
+			for _, m := range c.Models {
+				id := strings.TrimSpace(m.ID)
+				if id == "" || len(id) > 120 || !modelRE.MatchString(id) {
+					continue
 				}
-				aliasChanged = true
+				if err := upsert("cli", c.Name, id, m.Label, m.Default); err != nil {
+					return err
+				}
+				kept = append(kept, c.Name+" "+id)
 			}
 		}
-	}
-	// Persist T3 Code manifest models when reported.
-	if t3Models != nil {
-		if _, err := t.ExecContext(ctx, `DELETE FROM discovered_models WHERE surface = 't3' AND runner_id = ?`, runnerID); err != nil {
-			return aliasChanged, err
+		if err := prune("cli", kept); err != nil {
+			return err
 		}
+	}
+	if t3Models != nil {
+		kept := []string{}
 		for _, m := range *t3Models {
 			_, canonProv, _, perr := t3ProviderInfo(m.Provider)
 			if perr != nil {
@@ -404,28 +362,23 @@ func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID i
 			if id == "" || len(id) > 120 || !modelRE.MatchString(id) {
 				continue
 			}
-			if _, err := t.ExecContext(ctx, `INSERT INTO discovered_models(surface, provider, model_id, label, is_default, free, context_len, runner_id, first_seen_at, last_seen_at)
-				VALUES ('t3', ?, ?, ?, ?, 0, 0, ?, ?, ?)
-				ON CONFLICT(surface, provider, model_id, runner_id) DO UPDATE SET
-					label = excluded.label, is_default = excluded.is_default, last_seen_at = excluded.last_seen_at`,
-				canonProv, id, strings.TrimSpace(m.Label), boolInt(m.Default), runnerID, nowMS, nowMS); err != nil {
-				return aliasChanged, err
+			if err := upsert("t3", canonProv, id, m.Label, m.Default); err != nil {
+				return err
 			}
-			if alias, concrete, ok := canonicalObservedAliasModel(id); ok {
-				if err := observeModelTx(ctx, t, alias, concrete, "t3", nowMS); err != nil {
-					return aliasChanged, err
-				}
-				aliasChanged = true
-			}
+			kept = append(kept, canonProv+" "+id)
+		}
+		if err := prune("t3", kept); err != nil {
+			return err
 		}
 	}
-	return aliasChanged, nil
+	return nil
 }
 
 // SyncGatewayCatalog fetches /v1/models from the configured LLM gateway
-// (OpenLLMs), persists discovered gateway models, observes concrete model
-// versions into model_alias_history, and upserts any newly published model
-// prices into model_prices (never overwriting admin edits or verified seeds).
+// (OpenLLMs), persists discovered gateway models and upserts any newly
+// published model prices into model_prices (never overwriting admin edits or
+// verified seeds). A listing there does not move a bare alias: it says nothing
+// of what an agent CLI can run.
 func (s *Service) SyncGatewayCatalog(ctx context.Context) {
 	if s == nil || s.db == nil || s.LLM == nil {
 		return
@@ -447,11 +400,8 @@ func (s *Service) SyncGatewayCatalog(ctx context.Context) {
 	}
 	nowMS := s.nowMS()
 	var prices []ModelPrice
-	aliasChanged := false
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `DELETE FROM discovered_models WHERE surface = 'gateway' AND provider = 'gateway' AND runner_id = 0`); err != nil {
-			return err
-		}
+		kept := []string{}
 		for _, m := range ms {
 			id := strings.TrimSpace(m.ID)
 			if id == "" || len(id) > 120 {
@@ -464,23 +414,21 @@ func (s *Service) SyncGatewayCatalog(ctx context.Context) {
 				id, strings.TrimSpace(m.Name), boolInt(m.Free), m.ContextLength, nowMS, nowMS); err != nil {
 				return err
 			}
-			if alias, concrete, ok := canonicalObservedAliasModel(id); ok {
-				if err := observeModelTx(ctx, t, alias, concrete, "gateway", nowMS); err != nil {
-					return err
-				}
-				aliasChanged = true
-			}
+			kept = append(kept, id)
 			if m.Price != nil && !m.Free {
 				prices = append(prices, *m.Price)
 			}
 		}
-		return nil
+		b, err := json.Marshal(kept)
+		if err != nil {
+			return err
+		}
+		_, err = t.ExecContext(ctx, `DELETE FROM discovered_models WHERE surface = 'gateway' AND runner_id = 0
+			AND model_id NOT IN (SELECT value FROM json_each(?))`, string(b))
+		return err
 	})
 	if err != nil && ctx.Err() == nil {
 		s.log.WarnContext(ctx, "persist gateway model catalog", "err", err)
-	}
-	if aliasChanged {
-		s.invalidateAliasCache()
 	}
 	if len(prices) > 0 {
 		if n, err := s.upsertAutoModelPrices(ctx, "gateway", prices); err != nil && ctx.Err() == nil {
@@ -517,6 +465,7 @@ func (s *Service) verifyAndLearnClaudePrice(ctx context.Context, model string, i
 		return
 	}
 	if math.Abs(est-costUSD)/costUSD > 0.02 {
+		s.log.WarnContext(ctx, "a run's billed cost differs from the inherited price", "model", canon, "priced_as", matched.Model, "billed", costUSD, "estimated", est)
 		return
 	}
 	learned := matched
@@ -601,16 +550,17 @@ func dedupeDiscoveredModels(in []DiscoveredModel) []DiscoveredModel {
 	return out
 }
 
-// latestDiscoveredModelForProvider picks the highest-version discovered model
-// for (surface, provider) matching family (e.g. "opus", "sonnet", "haiku",
-// "fable", "gemini-neon"), returning "" when none is discovered.
+// latestDiscoveredModelForProvider picks the highest-version model of family
+// (e.g. "opus", "sonnet", "gemini-neon") that ownerID's online runners report
+// for (surface, provider), without its effort suffix, so a caller chooses the
+// effort. Variants (-thinking, -fast) don't stand for the family. "" when none.
 func (s *Service) latestDiscoveredModelForProvider(ctx context.Context, ownerID int64, surface, provider, family string) string {
 	if s == nil || s.db == nil {
 		return ""
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT d.model_id FROM discovered_models d
 		JOIN runners r ON r.id = d.runner_id
-		WHERE d.surface = ? AND d.provider = ? AND r.owner_id = ?`, surface, provider, ownerID)
+		WHERE d.surface = ? AND d.provider = ? AND r.owner_id = ? AND r.online = 1`, surface, provider, ownerID)
 	if err != nil {
 		return ""
 	}
@@ -627,13 +577,17 @@ func (s *Service) latestDiscoveredModelForProvider(ctx context.Context, ownerID 
 			return ""
 		}
 		pm := strength.Parse(id, "")
-		if !pm.Known() || pm.Family != wantFam {
+		if !pm.Known() || pm.Family != wantFam || strength.IsVariant(id) {
 			continue
 		}
+		base, _ := strength.SplitEffort(id)
 		ver := pm.Major*100 + pm.Minor
-		if bestID == "" || ver > bestVer || (ver == bestVer && id > bestID) {
-			bestID, bestVer = id, ver
+		if bestID == "" || ver > bestVer || (ver == bestVer && strength.BetterStandIn(base, bestID)) {
+			bestID, bestVer = base, ver
 		}
+	}
+	if rows.Err() != nil {
+		return ""
 	}
 	return bestID
 }
@@ -667,7 +621,7 @@ func (s *Service) ModelCatalog(ctx context.Context, actor *Actor) (*ModelCatalog
 		return nil, err
 	}
 	aliases := map[string]string{}
-	for _, k := range []string{"opus", "sonnet", "haiku", "fable", "mythos", "neon", "hydrogen", "carbon", "argon", "orchestrator"} {
+	for _, k := range []string{"opus", "sonnet", "haiku", "fable", "mythos", "neon", "hydrogen", "helium", "carbon", "argon", "orchestrator"} {
 		if v := s.CurrentModelAlias(ctx, k); v != "" {
 			aliases[k] = v
 		}

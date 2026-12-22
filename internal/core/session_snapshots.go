@@ -292,10 +292,12 @@ func (s *Service) observeValue(ctx context.Context, t *tx, sid, at int64, kind, 
 	if err != nil {
 		return err
 	}
-	if kind == "model" {
+	// The alias history is shared by everyone: see ownerSharesModels.
+	if kind == "model" && t.Actor.IsAdmin() {
 		if alias, concrete, ok := canonicalObservedAliasModel(value); ok {
-			_ = observeModelTx(ctx, t, alias, concrete, "session", at)
-			s.invalidateAliasCache()
+			if err := observeModelTx(ctx, t, alias, concrete, "session", at); err != nil {
+				return err
+			}
 		}
 	}
 	id, err := res.LastInsertId()

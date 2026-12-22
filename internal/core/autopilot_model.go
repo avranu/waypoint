@@ -279,7 +279,7 @@ func (s *Service) AutopilotModelOptions(ctx context.Context, a *Actor) (*Autopil
 		latestByFam := map[pfKey]DiscoveredModel{}
 		for _, dm := range dedup {
 			parsed := strength.Parse(dm.ModelID, "")
-			if !parsed.Known() || parsed.Major <= 0 {
+			if !parsed.Known() || parsed.Major <= 0 || strength.IsVariant(dm.ModelID) {
 				continue
 			}
 			switch parsed.Family {
@@ -342,6 +342,26 @@ func (s *Service) AutopilotModelOptions(ctx context.Context, a *Actor) (*Autopil
 				Surface:   "t3",
 				QuotaPool: spec.QuotaPool,
 				Available: onlineModel[pmKey{dm.Provider, dm.ModelID}] && hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
+			})
+		}
+		// A stale or partial manifest keeps the curated choices of the
+		// providers no online runner lists.
+		live := map[string]bool{}
+		for k := range onlineModel {
+			live[k.prov] = true
+		}
+		for _, m := range curatedT3AutopilotModels {
+			spec, _ := ParseAutopilotModel(m.value)
+			if live[spec.Provider] || seenVal[m.value] {
+				continue
+			}
+			out.T3 = append(out.T3, AutopilotModelOption{
+				Value:     m.value,
+				Label:     m.label,
+				Note:      m.note,
+				Surface:   "t3",
+				QuotaPool: spec.QuotaPool,
+				Available: hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
 			})
 		}
 	} else {

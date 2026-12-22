@@ -240,7 +240,7 @@ func (s *Service) ReviewModelOptions(ctx context.Context, a *Actor) (*ReviewMode
 			if !seen[c.Name] {
 				seen[c.Name] = true
 				models := runnerReviewModels[c.Name]
-				if len(models) == 0 && len(c.Models) == 0 {
+				if len(models) == 0 {
 					val := c.Name
 					if !seenVal[val] {
 						seenVal[val] = true

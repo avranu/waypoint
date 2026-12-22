@@ -150,9 +150,10 @@ func TestModelRegistryAutoSyncAndPrecedence(t *testing.T) {
 	if !ok || pNova.Input != 7 || pNova.Output != 35 || pNova.Source != "admin" {
 		t.Fatalf("claude-nova-6-0 admin price clobbered: %+v", pNova)
 	}
-	// 4. Current alias automatically advanced to claude-opus-5-7!
-	if got := s.CurrentModelAlias(ctx, "opus"); got != "claude-opus-5-7" {
-		t.Fatalf("CurrentModelAlias(opus) = %q, want claude-opus-5-7", got)
+	// 4. A gateway listing doesn't move a bare alias: no agent CLI has shown
+	//    it can run the model.
+	if got := s.CurrentModelAlias(ctx, "opus"); got != "claude-opus-5-5" {
+		t.Fatalf("CurrentModelAlias(opus) = %q, want claude-opus-5-5", got)
 	}
 	// 5. Verify empirical Claude price learning promotes unlisted 5.6 when
 	//    costUSD matches inherited 5.5 rate within 2%.
@@ -250,7 +251,7 @@ func TestRunnerDiscoveryDrivesAutopilotAndCatalogAndDelegation(t *testing.T) {
 	signedIn := true
 
 	_, err := s.RegisterRunner(ctx, me, RunnerRegistration{
-		Name:    "chiron",
+		Name:    "runner1",
 		Version: "v0.212.0",
 		CLIs: []RunnerCLI{
 			{Name: "claude", SignedIn: &signedIn},

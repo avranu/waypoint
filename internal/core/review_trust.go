@@ -43,12 +43,8 @@ type reviewerTrust struct {
 // live model_alias_history is loaded.
 var runnerAliases = map[string]string{"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
 
-// runnerModel is the model in a runner entry's name ("claude sonnet
+// runnerModelWith is the model in a runner entry's name ("claude sonnet
 // (runner)", runnerEntryName); any other name is already the model.
-func runnerModel(name string) string {
-	return runnerModelWith(name, nil, time.Time{})
-}
-
 func runnerModelWith(name string, resolve func(string, time.Time) string, at time.Time) string {
 	entry, ok := strings.CutSuffix(strings.TrimSpace(name), " (runner)")
 	if !ok {
@@ -110,10 +106,9 @@ func (t reviewerTrust) recordOfAt(model string, at time.Time) (string, bool) {
 			if !base.Known() || base.Family != cand.Family || base.Major <= 0 {
 				continue
 			}
-			// Guard against typo/synthetic minor numbers like grok-4.70 while
-			// accepting any real newer minor or major release (5.6, 5.7, 6.0).
-			newer := cand.Major > base.Major || (cand.Major == base.Major && cand.Minor > base.Minor && cand.Minor < 20)
-			if newer {
+			newer := cand.Major > base.Major || (cand.Major == base.Major && cand.Minor > base.Minor)
+			// A variant (-fast) earns trust by measurement, as a fast model does.
+			if newer && !strength.IsVariant(m) {
 				return canonicalTrustKey(m), true
 			}
 		}

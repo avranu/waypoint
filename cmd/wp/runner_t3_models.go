@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -193,7 +195,13 @@ func parseLiteLLMRates(raw []byte) []core.ModelPrice {
 	}
 	var out []core.ModelPrice
 	seen := map[string]bool{}
-	for model, val := range entries {
+	// Several providers' entries reduce to one model id: the first party's (the
+	// fewest prefixes) wins, the same one on every read.
+	ids := slices.SortedFunc(maps.Keys(entries), func(a, b string) int {
+		return cmp.Or(cmp.Compare(strings.Count(a, "/"), strings.Count(b, "/")), strings.Compare(a, b))
+	})
+	for _, model := range ids {
+		val := entries[model]
 		var e rateEntry
 		if json.Unmarshal(val, &e) != nil {
 			continue
@@ -257,42 +265,68 @@ func roundRate(v float64) float64 {
 	return math.Round(v*10000) / 10000
 }
 
-// resolveT3ModelForProvider turns a floating family alias (such as "opus",
-// "sonnet", "haiku", "fable", or "gemini-neon") into the highest-version
-// concrete model slug offered by provider in the runner's live T3 manifest
-// (WP-2677). Concrete versioned slugs pass through unchanged.
+// resolveT3ModelForProvider turns a bare family alias (such as "opus",
+// "sonnet-high", "opus[1m]" or "gemini-neon") into the highest-version concrete
+// model slug offered by provider in the runner's live T3 manifest (WP-2677).
+// Any other slug, versioned or not (grok-code-fast-1), passes through.
 func resolveT3ModelForProvider(provider, model string) string {
 	return resolveT3ModelFromList(detectT3ModelsFn(), provider, model)
 }
 
+var t3FamilyAliases = []string{"opus", "sonnet", "haiku", "fable", "mythos", "grok",
+	"gemini-neon", "gemini-hydrogen", "gemini-helium", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "gemini-flash"}
+
 func resolveT3ModelFromList(models []core.RunnerT3Model, provider, model string) string {
 	m := strings.TrimSpace(model)
-	if m == "" {
+	name, window, _ := strings.Cut(m, "[")
+	if window != "" {
+		window = "[" + window
+	}
+	name, effort := strength.SplitEffort(name)
+	if !slices.Contains(t3FamilyAliases, name) {
 		return m
 	}
-	parsed := strength.Parse(m, "")
-	if !parsed.Known() || parsed.Major > 0 {
-		return m
-	}
-	bestID := ""
+	family := strength.Parse(name, "").Family
+	var best core.RunnerT3Model
 	bestVer := -1
+	// Among one version's slugs: the requested effort, then the model itself
+	// over a variant, then the manifest's default.
+	better := func(a, b core.RunnerT3Model) bool {
+		_, ae := strength.SplitEffort(a.ID)
+		_, be := strength.SplitEffort(b.ID)
+		if effort != "" && (ae == effort) != (be == effort) {
+			return ae == effort
+		}
+		if av, bv := strength.IsVariant(a.ID), strength.IsVariant(b.ID); av != bv {
+			return bv
+		}
+		if a.Default != b.Default {
+			return a.Default
+		}
+		return strength.BetterStandIn(a.ID, b.ID)
+	}
 	for _, cand := range models {
 		if !strings.EqualFold(cand.Provider, provider) {
 			continue
 		}
 		cp := strength.Parse(cand.ID, "")
-		if !cp.Known() || cp.Family != parsed.Family {
+		if !cp.Known() || cp.Family != family {
 			continue
 		}
 		ver := cp.Major*100 + cp.Minor
-		if bestID == "" || ver > bestVer || (ver == bestVer && cand.ID > bestID) {
-			bestID, bestVer = cand.ID, ver
+		if ver > bestVer || (ver == bestVer && better(cand, best)) {
+			best, bestVer = cand, ver
 		}
 	}
-	if bestID != "" {
-		return bestID
+	if bestVer < 0 {
+		return m
 	}
-	return m
+	if _, got := strength.SplitEffort(best.ID); effort != "" && got != effort {
+		// No slug carries the effort asked for: keep the alias rather than
+		// drop it.
+		return m
+	}
+	return best.ID + window
 }
 
 // discoveredClaudeHaiku5Models returns all known Claude Haiku 5.x+ concrete

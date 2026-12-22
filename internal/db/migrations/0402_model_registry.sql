@@ -5,6 +5,12 @@
 
 ALTER TABLE model_prices ADD COLUMN source TEXT NOT NULL DEFAULT '';
 
+-- Models whose price an admin deleted: no automatic sync puts one back.
+CREATE TABLE model_price_deletions (
+    model      TEXT PRIMARY KEY,
+    deleted_at INTEGER NOT NULL
+);
+
 CREATE TABLE discovered_models (
     surface       TEXT NOT NULL, -- 't3', 'cli', 'gateway'
     provider      TEXT NOT NULL, -- e.g. 'claudeAgent', 'antigravity', 'codex', 'claude', 'cursor', 'gateway'
