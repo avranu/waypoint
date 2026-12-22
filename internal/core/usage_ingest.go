@@ -412,6 +412,11 @@ func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c U
 			clip(r.Reason, 200), clip(r.Source, 40), clip(r.Excerpt, 300)); err != nil {
 			return err
 		}
+		if r.Source == "classifier" || r.Source == "safety_check" {
+			if err := t.s.applyUsageToolRefusalSafetyEvent(ctx, t, uid, machine, r); err != nil {
+				return err
+			}
+		}
 	}
 	for _, r := range c.Sessions {
 		if r.Session == "" {

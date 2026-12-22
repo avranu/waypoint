@@ -174,11 +174,12 @@ type sessionEvent struct {
 	File             string                  `json:"file,omitempty"`
 	MemoryType       string                  `json:"memory_type,omitempty"`
 	LoadReason       string                  `json:"load_reason,omitempty"`
-	Snapshot         *hookSnapshot           `json:"snapshot,omitempty"`       // SessionStart, PostCompact, ConfigChange (WP-1468)
-	Drops            map[string]int64        `json:"drops,omitempty"`          // what the outbox dropped since the last send, "reason/event"
-	DropsID          string                  `json:"drops_id,omitempty"`       // names that report, so the server counts it once
-	Citations        []hookCitationCheck     `json:"citations,omitempty"`      // Stop: stateless local file:line verification (WP-2277)
-	SafetySignals    []core.HookSafetySignal `json:"safety_signals,omitempty"` // Stop: safety refusals / model mismatches from transcript tail (WP-2694)
+	Snapshot         *hookSnapshot           `json:"snapshot,omitempty"`        // SessionStart, PostCompact, ConfigChange (WP-1468)
+	Drops            map[string]int64        `json:"drops,omitempty"`           // what the outbox dropped since the last send, "reason/event"
+	DropsID          string                  `json:"drops_id,omitempty"`        // names that report, so the server counts it once
+	Citations        []hookCitationCheck     `json:"citations,omitempty"`       // Stop: stateless local file:line verification (WP-2277)
+	SafetySignals    []core.HookSafetySignal `json:"safety_signals,omitempty"`  // Stop: safety refusals / model mismatches from transcript tail (WP-2694)
+	RecentCommands   []string                `json:"recent_commands,omitempty"` // Stop: recent executed Bash commands from transcript tail (WP-2694)
 }
 
 // hookPending is core.HookPending: the background tasks, crons and wakeups
@@ -756,7 +757,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()
 	hookModel := in.Model
-	if in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop" {
+	if in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop" || in.HookEventName == "PermissionDenied" {
 		if hookModel == "" {
 			if m, eff := harnessSessionModel(cliName, in.SessionID, in.TranscriptPath); m != "" {
 				hookModel = m
@@ -834,6 +835,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	case "Notification":
 		ev.NotificationType, ev.Message = in.NotifType, in.Message
 	case "PermissionDenied":
+		if hookModel != "" {
+			ev.Model = hookModel
+		}
 		ev.Tool, ev.ToolInput, ev.ToolUseID, ev.Reason = in.ToolName, in.ToolInput, in.ToolUseID, in.Reason
 		c.watchSession(in.SessionID)
 	case "PreToolUse":
@@ -869,8 +873,15 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if !noPrompts && in.LastMessage != "" {
 			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
 		}
-		if sigs := extractRecentTranscriptSafetySignals(in.TranscriptPath); len(sigs) > 0 {
+		if sigs, cmds := extractRecentTranscriptTurnData(in.TranscriptPath); len(sigs) > 0 || len(cmds) > 0 {
 			ev.SafetySignals = sigs
+			if !noPrompts && len(cmds) > 0 {
+				known := []string{c.token()}
+				for i := range cmds {
+					cmds[i], _, _ = redactTextCounted(cmds[i], known)
+				}
+				ev.RecentCommands = cmds
+			}
 		}
 	case "SubagentStart", "SubagentStop":
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType

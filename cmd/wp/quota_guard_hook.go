@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -627,9 +628,10 @@ func (c *cli) pulse() bool {
 		return false
 	}
 	var r struct {
-		Pause   json.RawMessage `json:"pause"`
-		Guard   json.RawMessage `json:"guard"`
-		Pending []string        `json:"pending"`
+		Pause          json.RawMessage                        `json:"pause"`
+		Guard          json.RawMessage                        `json:"guard"`
+		Pending        []string                               `json:"pending"`
+		DowngradeStops map[string]core.HookDowngradeDirective `json:"downgrade_stops"`
 	}
 	if json.Unmarshal(b, &r) != nil {
 		return true
@@ -638,6 +640,10 @@ func (c *cli) pulse() bool {
 		c.savePause(r.Pause)
 	}
 	c.saveGuard(r.Guard)
+	for sid, dir := range r.DowngradeStops {
+		d := dir
+		c.saveDowngradeStop(sid, &d)
+	}
 	if r.Pending != nil {
 		sent := make([]string, 0, len(sessions))
 		for _, s := range sessions {

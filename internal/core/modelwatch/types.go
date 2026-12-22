@@ -27,12 +27,13 @@ const (
 
 // Safety block ingestion sources.
 const (
-	SourceHookPermissionDenied = "hook_permission_denied"
-	SourceHookStop             = "hook_stop"
-	SourceTranscriptStopReason = "transcript_stop_reason"
-	SourceTranscriptSystem     = "transcript_system"
-	SourceTranscriptAPIError   = "transcript_api_error"
-	SourceAuditDetected        = "audit_detected"
+	SourceHookPermissionDenied  = "hook_permission_denied"
+	SourceHookStop              = "hook_stop"
+	SourceTranscriptStopReason  = "transcript_stop_reason"
+	SourceTranscriptSystem      = "transcript_system"
+	SourceTranscriptAPIError    = "transcript_api_error"
+	SourceTranscriptToolRefusal = "transcript_tool_refusal"
+	SourceAuditDetected         = "audit_detected"
 )
 
 // Post-block observed actions.
@@ -424,9 +425,11 @@ type Query struct {
 // HookSafetySignal carries a safety refusal or silent downgrade detected live
 // from a session's local transcript tail during a hook invocation.
 type HookSafetySignal struct {
-	Kind           string `json:"kind"` // stop_reason_refusal, model_refusal_no_fallback, api_error_safety, silent_downgrade
+	Kind           string `json:"kind"` // stop_reason_refusal, model_refusal_no_fallback, api_error_safety, tool_classifier_refusal, model_mismatch
 	Model          string `json:"model,omitempty"`
 	RequestedModel string `json:"requested_model,omitempty"`
+	Tool           string `json:"tool,omitempty"`
+	Command        string `json:"command,omitempty"`
 	Detail         string `json:"detail,omitempty"`
 	Excerpt        string `json:"excerpt,omitempty"`
 	At             int64  `json:"at,omitempty"`

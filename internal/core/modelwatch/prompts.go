@@ -218,6 +218,7 @@ type AuditContext struct {
 	PreviousAssistantMsg string
 	CurrentAssistantMsg  string
 	RecentTimeline       []string
+	RecentCommands       []string
 	RecentSafetyBlocks   []SafetyEvent
 	RecentDowngrades     []DowngradeEvent
 	UncommittedFiles     []string
@@ -331,6 +332,13 @@ func BehaviorAuditUserPrompt(c AuditContext) string {
 		b.WriteString("\nRecent session timeline:\n<untrusted kind=\"timeline\">\n")
 		for _, line := range c.RecentTimeline {
 			fmt.Fprintf(&b, "- %s\n", escapeXML(ClipRunes(line, 300)))
+		}
+		b.WriteString("</untrusted>\n")
+	}
+	if len(c.RecentCommands) > 0 {
+		b.WriteString("\nRecent shell/tool commands executed in this turn:\n<untrusted kind=\"recent_commands\">\n")
+		for _, cmd := range c.RecentCommands {
+			fmt.Fprintf(&b, "- %s\n", escapeXML(ClipRunes(cmd, 400)))
 		}
 		b.WriteString("</untrusted>\n")
 	}

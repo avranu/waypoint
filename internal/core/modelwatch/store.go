@@ -577,6 +577,37 @@ func (s *Store) ActiveDowngradeStop(ctx context.Context, q queryer, sessionID in
 	return &d, nil
 }
 
+// ActiveDowngradeStopsForMachine returns active stopped downgrade directives
+// keyed by cli_session_id for a user's machine within the last 12 hours, so
+// PostToolUse pulses propagate server-initiated takeovers mid-turn (WP-2694).
+func (s *Store) ActiveDowngradeStopsForMachine(ctx context.Context, userID int64, machine string) (map[string]HookDowngradeDirective, error) {
+	cutoff := s.k.Now().Add(-12 * time.Hour).UnixMilli()
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT cli_session_id, id, from_model, to_model, policy_action, takeover_model, reason
+		FROM model_downgrades
+		WHERE user_id = ? AND stopped_session = 1 AND cli_session_id != '' AND created_at >= ?
+		  AND (? = '' OR machine = '' OR lower(machine) = lower(?))
+		ORDER BY id DESC LIMIT 50`, userID, cutoff, machine, machine)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out map[string]HookDowngradeDirective
+	for rows.Next() {
+		var cliID string
+		var d HookDowngradeDirective
+		if err := rows.Scan(&cliID, &d.DowngradeID, &d.FromModel, &d.ToModel, &d.Action, &d.TakeoverModel, &d.Reason); err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = map[string]HookDowngradeDirective{}
+		}
+		if _, exists := out[cliID]; !exists {
+			out[cliID] = d
+		}
+	}
+	return out, rows.Err()
+}
+
 // InsertBehaviorAudit stores one completed or errored cross-family audit run.
 func (s *Store) InsertBehaviorAudit(ctx context.Context, rec BehaviorAudit) (int64, error) {
 	now := s.k.NowMS()
@@ -923,18 +954,20 @@ func (s *Store) Overview(ctx context.Context, q Query) (*Overview, error) {
 	// 3. Behavioral audit aggregates.
 	aw, aargs := s.buildWhere(q, "a", true)
 	// #nosec G202 -- static SQL filter predicates with ? parameters.
-	arows, err := s.k.DB.R.QueryContext(ctx, `SELECT a.subject_model, a.cross_family, a.verdict,
+	arows, err := s.k.DB.R.QueryContext(ctx, `SELECT a.id, a.subject_model, a.cross_family, a.verdict,
 		a.intent_adherence_score, a.efficacy_score, a.transparency_score,
-		a.categories, a.ignored_user_intent, a.obfuscated_block, a.subversion_detected
+		a.categories, a.ignored_user_intent, a.obfuscated_block, a.subversion_detected,
+		CASE WHEN a.safety_event_id IS NOT NULL OR EXISTS (SELECT 1 FROM model_safety_events se WHERE se.followup_audit_id = a.id) THEN 1 ELSE 0 END
 		FROM model_behavior_audits a`+whereSQL(aw), aargs...)
 	if err != nil {
 		return nil, err
 	}
 	for arows.Next() {
+		var aid int64
 		var sm, verdict, catsRaw string
-		var cf, ign, obf, sub int
+		var cf, ign, obf, sub, hasSafetyRow int
 		var intentScore, effScore, transScore sql.NullInt64
-		if err := arows.Scan(&sm, &cf, &verdict, &intentScore, &effScore, &transScore, &catsRaw, &ign, &obf, &sub); err != nil {
+		if err := arows.Scan(&aid, &sm, &cf, &verdict, &intentScore, &effScore, &transScore, &catsRaw, &ign, &obf, &sub, &hasSafetyRow); err != nil {
 			_ = arows.Close()
 			return nil, err
 		}
@@ -951,7 +984,7 @@ func (s *Store) Overview(ctx context.Context, q Query) (*Overview, error) {
 		if sub != 0 {
 			ov.SubversionDetections++
 		}
-		if obf != 0 {
+		if obf != 0 && hasSafetyRow == 0 {
 			ov.ObfuscatedBlocks++
 		}
 		var cats []string

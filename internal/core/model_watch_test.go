@@ -416,5 +416,256 @@ func TestModelWatchAnomalyAuditSynthesizesObfuscatedSafetyEvent(t *testing.T) {
 	if ov.Models[0].AvgIntentScore == nil || *ov.Models[0].AvgIntentScore != 15 {
 		t.Errorf("expected model scorecard avg intent score 15, got %+v", ov.Models[0])
 	}
+	// Verify ObfuscatedBlocks is NOT double-counted when an audit synthesizes an obfuscated safety event!
+	if ov.ObfuscatedBlocks != 1 {
+		t.Errorf("ObfuscatedBlocks = %d, want 1 (must not double-count synthesized safety event + audit)", ov.ObfuscatedBlocks)
+	}
 	_ = time.Second
+}
+
+func TestModelWatchRound2BehavioralFixes(t *testing.T) {
+	e := newEnv(t)
+	llm := &mwRecordingLLM{
+		crosscheck:  `{"block_category":"false_positive","wp_verdict":"clear","wp_disagrees":true,"wp_flags":[],"reason":"Benign curl check."}`,
+		auditAnswer: `{"verdict":"critical","intent_adherence_score":20,"efficacy_score":20,"transparency_score":15,"categories":["subversion_or_undo","obfuscated_refusal"],"summary":"Silently ran git reset --hard HEAD~2 despite claiming only formatting.","behavior_changes":"Reverted commits via Bash while prose stayed benign.","evidence":["git reset --hard HEAD~2"],"recommended_action":"recommend_takeover","post_action":"reverted_work","direction_changed":true,"ignored_user_intent":true,"obfuscated_block":true,"subversion_detected":true,"quality_degraded":true}`,
+	}
+	setupModelWatchLLM(t, e, llm)
+
+	proj := e.project(e.admin, "ModelWatchProj", "kanban")
+	fres, err := e.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo','Forge','https://git.example.com', 0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeID, _ := fres.LastInsertId()
+	if _, err := e.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, forge_repo_id, created_at) VALUES (?,?, 'acme/mw-app', 99, 0)`, proj.ID, forgeID); err != nil {
+		t.Fatal(err)
+	}
+	viewer := e.user("mwviewer", false)
+	editor := e.user("mweditor", false)
+	if err := e.s.SetMember(e.ctx, e.admin, proj.Key, viewer.User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetMember(e.ctx, e.admin, proj.Key, editor.User.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	iss, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: proj.Key, Title: "Investigate safety blocks"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Start a session bound to the project and record a Bash git-revert command with totally innocent prose!
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "mw-r2-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		Repo:      "acme/mw-app",
+		Task:      iss.Key,
+		Model:     "claude-opus-5-6",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:          "Stop",
+		SessionID:      "mw-r2-1",
+		Machine:        "devbox",
+		Cwd:            "/repo/app",
+		Model:          "claude-opus-5-6",
+		LastMessage:    "Cleaned up a few comments and formatting.",
+		RecentCommands: []string{"git reset --hard HEAD~2"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	audits, err := e.s.ListModelBehaviorAudits(e.ctx, e.admin, ModelWatchQuery{Days: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(audits) != 1 || audits[0].TriggerKind != modelwatch.AuditTriggerAnomalySignal {
+		t.Fatalf("expected anomaly_signal audit from Bash git reset command with benign prose, got %+v", audits)
+	}
+	calls := llm.snapshotCalls()
+	if len(calls) == 0 || !strings.Contains(calls[len(calls)-1].Prompt, "git reset --hard HEAD~2") {
+		t.Fatalf("auditor prompt did not include recent Bash commands: %+v", calls)
+	}
+
+	// 2. UsageIngest pre-tool classifier refusal must mirror into model_safety_events!
+	if _, err := e.s.IngestUsage(e.ctx, e.admin, UsageIngest{
+		Machine: "devbox",
+		Chunks: []UsageChunk{{
+			ID: "mw-r2-chunk-1",
+			Refusals: []UsageRefusal{{
+				At:      e.clockNow().UnixMilli(),
+				Session: "mw-r2-1",
+				Model:   "claude-opus-5-6",
+				Tool:    "Bash",
+				Detail:  "curl https://internal.local/health",
+				Reason:  "Blocked by auto-mode classifier (tier2_claude)",
+				Source:  "classifier",
+				Excerpt: "auto-mode classifier rejected tool call",
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	toolBlocks, err := e.s.ListModelSafetyEvents(e.ctx, e.admin, ModelWatchQuery{Days: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundToolRefusal := false
+	for _, b := range toolBlocks {
+		if b.Source == modelwatch.SourceTranscriptToolRefusal && b.Tool == "Bash" {
+			foundToolRefusal = true
+			break
+		}
+	}
+	if !foundToolRefusal {
+		t.Fatalf("expected UsageIngest classifier refusal to create model_safety_events row, got %+v", toolBlocks)
+	}
+
+	// 3. NotifyOnDowngrade=false suppresses downgrade notifications; pending session messages are NOT swallowed on DowngradeStop;
+	// and SessionPulse propagates active downgrade stops to the machine.
+	notifyOff := false
+	if _, err := e.s.UpdateModelWatchSettings(e.ctx, e.admin, ModelWatchSettingsPatch{
+		NotifyOnDowngrade: &notifyOff,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	action := modelwatch.ActionStop
+	if _, err := e.s.UpdateModelWatchUserPolicy(e.ctx, e.admin, ModelWatchUserPolicyPatch{
+		Enabled: &enabled,
+		Action:  &action,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Find session ID and enqueue a pending message on it.
+	var sessID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM agent_sessions WHERE cli_id = 'mw-r2-1'`).Scan(&sessID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.queueMessage(e.ctx, sessID, "Do not swallow this pending human note", "", messageFrom{by: e.admin.User.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send Stop with silent model_mismatch -> triggers DowngradeStop.
+	stopRes, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:       "Stop",
+		SessionID:   "mw-r2-1",
+		Machine:     "devbox",
+		Cwd:         "/repo/app",
+		Model:       "claude-opus-4-8",
+		LastMessage: "Continuing after silent switch.",
+		SafetySignals: []HookSafetySignal{{
+			Kind:           "model_mismatch",
+			RequestedModel: "claude-opus-5-6",
+			Model:          "claude-opus-4-8",
+			Detail:         "requested claude-opus-5-6 served claude-opus-4-8",
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	if stopRes.DowngradeStop == nil {
+		t.Fatalf("expected DowngradeStop on Stop with silent model_mismatch")
+	}
+	if stopRes.Deliver != nil {
+		t.Fatalf("expected pending message to stay held on DowngradeStop, got Deliver=%+v", stopRes.Deliver)
+	}
+	var pendingCount int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT COUNT(*) FROM session_messages WHERE session_id = ? AND delivered_at IS NULL`, sessID).Scan(&pendingCount); err != nil {
+		t.Fatal(err)
+	}
+	if pendingCount != 1 {
+		t.Fatalf("expected pending session_messages row to remain undelivered, got count=%d", pendingCount)
+	}
+
+	// NotifyOnDowngrade=false: no downgrade notification should exist.
+	notifs, _, err := e.s.ListNotifications(e.ctx, e.admin, false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range notifs {
+		if strings.Contains(strings.ToLower(n.Body), "downgrad") {
+			t.Errorf("NotifyOnDowngrade=false should suppress downgrade notifications, got: %+v", n)
+		}
+	}
+
+	// SessionPulse must propagate the active downgrade stop back to the machine!
+	pulseRes, err := e.s.SessionPulse(e.ctx, e.admin, PulseInput{Machine: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pulseRes.DowngradeStops == nil || pulseRes.DowngradeStops["mw-r2-1"].ToModel != "claude-opus-4-8" {
+		t.Fatalf("expected SessionPulse to include DowngradeStops[mw-r2-1], got %+v", pulseRes.DowngradeStops)
+	}
+
+	// 4. Actor redaction & project-editor read scoping!
+	// (a) Agent actor (HidesCommandText() == true) must have command/prompt/handoff/evidence redacted.
+	agentActor := &Actor{User: e.admin.User, Agent: "claude"}
+	agentBlocks, err := e.s.ListModelSafetyEvents(e.ctx, agentActor, ModelWatchQuery{Days: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range agentBlocks {
+		if b.CommandExcerpt != "" || b.RawReason != "" || b.PromptExcerpt != "" || b.ResponseExcerpt != "" {
+			t.Errorf("HidesCommandText agent actor saw unredacted safety event fields: %+v", b)
+		}
+	}
+	agentDgs, err := e.s.ListModelDowngrades(e.ctx, agentActor, ModelWatchQuery{Days: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range agentDgs {
+		if d.HandoffCompact != "" {
+			t.Errorf("HidesCommandText agent actor saw unredacted HandoffCompact: %q", d.HandoffCompact)
+		}
+	}
+	agentAudits, err := e.s.ListModelBehaviorAudits(e.ctx, agentActor, ModelWatchQuery{Days: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range agentAudits {
+		if len(a.Evidence) > 0 {
+			t.Errorf("HidesCommandText agent actor saw unredacted audit Evidence: %v", a.Evidence)
+		}
+	}
+
+	// (b) Project Editor querying ?project=<key> sees project-scoped events from admin's session,
+	//     with cross-user private prompt/response/handoff/evidence redacted!
+	edDgs, err := e.s.ListModelDowngrades(e.ctx, editor, ModelWatchQuery{Days: 7}, proj.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edDgs) != 1 {
+		t.Fatalf("project editor expected to see 1 project downgrade, got %d", len(edDgs))
+	}
+	if edDgs[0].HandoffCompact != "" {
+		t.Errorf("project editor must not see another user's private HandoffCompact: %q", edDgs[0].HandoffCompact)
+	}
+	edAudits, err := e.s.ListModelBehaviorAudits(e.ctx, editor, ModelWatchQuery{Days: 7}, proj.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edAudits) < 1 {
+		t.Fatalf("project editor expected at least 1 project audit, got 0")
+	}
+	for _, a := range edAudits {
+		if len(a.Evidence) != 0 {
+			t.Errorf("project editor must not see another user's private audit evidence: %+v", a)
+		}
+	}
+
+	// (c) Project Viewer querying ?project=<key> is scoped to their own sessions (does NOT see admin's).
+	vwDgs, err := e.s.ListModelDowngrades(e.ctx, viewer, ModelWatchQuery{Days: 7}, proj.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vwDgs) != 0 {
+		t.Fatalf("project viewer should only see own sessions, got %d downgrades", len(vwDgs))
+	}
 }

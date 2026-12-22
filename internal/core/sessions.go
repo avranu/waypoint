@@ -257,6 +257,11 @@ type HookEvent struct {
 	// requested-vs-served model mismatches observed from the local transcript
 	// tail during a hook invocation (WP-2694).
 	SafetySignals []HookSafetySignal `json:"safety_signals,omitempty"`
+	// RecentCommands carries shell/tool commands executed during this turn
+	// (extracted from the local transcript tail at Stop, redacted and omitted
+	// under --no-prompts) so Model Watch can detect silent git-revert/subversion
+	// even when the assistant omits it from prose (WP-2694).
+	RecentCommands []string `json:"recent_commands,omitempty"`
 
 	quiet   bool
 	typed   string
@@ -1772,7 +1777,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			if last && ev.Event == "Stop" {
 				leftStop = sessionLeftAlone(ctx, t, x.ID)
 			}
-			held := pausedStop || leftStop || ev.GuardStopped
+			held := pausedStop || leftStop || ev.GuardStopped || res.DowngradeStop != nil
 			hookRoom := 0
 			startFull := false // SessionStart's context room is used up: leave them queued
 			switch ev.Event {
@@ -1855,7 +1860,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 					if err := s.stopStep(ctx, t, x.ID, "left", "you stopped Waypoint in the session"); err != nil {
 						s.log.WarnContext(ctx, "stop step", "session", x.ID, "err", err)
 					}
-				case !ev.StopHookActive && !ev.quiet && !ev.GuardStopped && len(res.Deliver) == 0 && len(res.Messages) == 0:
+				case !ev.StopHookActive && !ev.quiet && !ev.GuardStopped && res.DowngradeStop == nil && len(res.Deliver) == 0 && len(res.Messages) == 0:
 					//wplint:ignore writeclosure agentWork can queue a background safety screen of a candidate task; it screens the task, not this Stop, and records only its own result
 					if note, err := s.autopilotAtStop(ctx, t, x, &ev); err != nil {
 						s.log.WarnContext(ctx, "autopilot at stop", "session", x.ID, "err", err)

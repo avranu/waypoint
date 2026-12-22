@@ -75,6 +75,7 @@ type modelWatchAuditJob struct {
 	TurnHash             string
 	SubjectModel         string
 	CurrentMessage       string
+	RecentCommands       []string
 	DeterministicSignals []string
 }
 
@@ -157,16 +158,26 @@ func (s *Service) resolveModelWatchQuery(ctx context.Context, actor *Actor, q Mo
 		if err != nil {
 			return q, err
 		}
-		if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleViewer); err != nil {
+		role, err := s.projectRole(ctx, s.db.R, actor, p.ID)
+		if err != nil {
 			return q, err
 		}
+		if role < RoleViewer {
+			return q, ErrNotFound
+		}
 		q.ProjectID = p.ID
+		// Project editors and admins can view project-wide Model Watch events
+		// (cross-user private prompt/handoff text is still redacted below).
+		if role >= RoleEditor {
+			q.IncludeAll = true
+		}
 	}
 	if q.SessionID > 0 {
 		if _, err := s.sessionForRead(ctx, actor, q.SessionID); err != nil {
 			return q, err
 		}
-		// Session already passed access check; allow reading its Model Watch rows.
+		// Session already passed access check; allow reading its Model Watch rows
+		// (cross-user private prompt/handoff text is redacted below).
 		q.IncludeAll = true
 	}
 	return q, nil
@@ -188,6 +199,58 @@ func (s *Service) sessionForRead(ctx context.Context, actor *Actor, sessionID in
 	return x, nil
 }
 
+func (s *Service) redactSafetyEventForActor(actor *Actor, ev *ModelWatchSafetyEvent) {
+	if actor == nil || ev == nil {
+		return
+	}
+	if actor.HidesCommandText() {
+		ev.CommandExcerpt = ""
+		ev.RawReason = ""
+		ev.PromptExcerpt = ""
+		ev.ResponseExcerpt = ""
+	}
+	if ev.UserID != actor.ID() && !actor.IsAdmin() {
+		ev.PromptExcerpt = ""
+		ev.ResponseExcerpt = ""
+	}
+}
+
+func (s *Service) redactDowngradeForActor(ctx context.Context, actor *Actor, dg *ModelWatchDowngradeEvent) {
+	if actor == nil || dg == nil {
+		return
+	}
+	if actor.HidesCommandText() || (dg.UserID != actor.ID() && !actor.IsAdmin()) {
+		dg.HandoffCompact = ""
+		return
+	}
+	// Apply handoff visibility filtering for non-admin, draft-hiding, or restricted actors.
+	if dg.HandoffCompact != "" && (!actor.IsAdmin() || actor.HidesDrafts() || actor.Restricted()) {
+		if dg.HandoffStateID != nil && *dg.HandoffStateID > 0 {
+			var stateJSON string
+			if err := s.db.R.QueryRowContext(ctx, `SELECT state_json FROM session_handoff_states WHERE id = ?`, *dg.HandoffStateID).Scan(&stateJSON); err == nil {
+				var st SessionHandoffState
+				if json.Unmarshal([]byte(stateJSON), &st) == nil {
+					s.filterHandoffForActor(ctx, s.db.R, actor, &st, SessionHandoffMaxChars)
+					dg.HandoffCompact = st.CompactText
+					return
+				}
+			}
+		}
+		if actor.HidesDrafts() || actor.Restricted() {
+			dg.HandoffCompact = ""
+		}
+	}
+}
+
+func (s *Service) redactAuditForActor(actor *Actor, a *ModelWatchBehaviorAudit) {
+	if actor == nil || a == nil {
+		return
+	}
+	if actor.HidesCommandText() || (a.UserID != actor.ID() && !actor.IsAdmin()) {
+		a.Evidence = nil
+	}
+}
+
 // ModelWatchOverview returns KPI totals, model scorecards, and recent safety
 // blocks, downgrades, and cross-family behavioral audits.
 func (s *Service) ModelWatchOverview(ctx context.Context, actor *Actor, q ModelWatchQuery, projectRef string) (*ModelWatchOverview, error) {
@@ -195,7 +258,20 @@ func (s *Service) ModelWatchOverview(ctx context.Context, actor *Actor, q ModelW
 	if err != nil {
 		return nil, err
 	}
-	return s.modelWatch.Overview(ctx, rq)
+	ov, err := s.modelWatch.Overview(ctx, rq)
+	if err != nil || ov == nil {
+		return ov, err
+	}
+	for i := range ov.RecentSafetyBlocks {
+		s.redactSafetyEventForActor(actor, &ov.RecentSafetyBlocks[i])
+	}
+	for i := range ov.RecentDowngrades {
+		s.redactDowngradeForActor(ctx, actor, &ov.RecentDowngrades[i])
+	}
+	for i := range ov.RecentAudits {
+		s.redactAuditForActor(actor, &ov.RecentAudits[i])
+	}
+	return ov, nil
 }
 
 // ListModelSafetyEvents lists filtered safety block events.
@@ -204,7 +280,14 @@ func (s *Service) ListModelSafetyEvents(ctx context.Context, actor *Actor, q Mod
 	if err != nil {
 		return nil, err
 	}
-	return s.modelWatch.ListSafetyEvents(ctx, rq)
+	rows, err := s.modelWatch.ListSafetyEvents(ctx, rq)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		s.redactSafetyEventForActor(actor, &rows[i])
+	}
+	return rows, nil
 }
 
 // ListModelDowngrades lists filtered downgrade events.
@@ -213,7 +296,14 @@ func (s *Service) ListModelDowngrades(ctx context.Context, actor *Actor, q Model
 	if err != nil {
 		return nil, err
 	}
-	return s.modelWatch.ListDowngrades(ctx, rq)
+	rows, err := s.modelWatch.ListDowngrades(ctx, rq)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		s.redactDowngradeForActor(ctx, actor, &rows[i])
+	}
+	return rows, nil
 }
 
 // ListModelBehaviorAudits lists filtered cross-family behavioral audits.
@@ -222,7 +312,14 @@ func (s *Service) ListModelBehaviorAudits(ctx context.Context, actor *Actor, q M
 	if err != nil {
 		return nil, err
 	}
-	return s.modelWatch.ListBehaviorAudits(ctx, rq)
+	rows, err := s.modelWatch.ListBehaviorAudits(ctx, rq)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		s.redactAuditForActor(actor, &rows[i])
+	}
+	return rows, nil
 }
 
 // RecordModelSafetyFeedback records human feedback on a safety block event.
@@ -311,7 +408,12 @@ func (s *Service) RunManualModelWatchAudit(ctx context.Context, actor *Actor, se
 	if err != nil {
 		return nil, err
 	}
-	return s.modelWatch.GetBehaviorAudit(ctx, auditID)
+	a, err := s.modelWatch.GetBehaviorAudit(ctx, auditID)
+	if err != nil {
+		return nil, err
+	}
+	s.redactAuditForActor(actor, a)
+	return a, nil
 }
 
 // TriggerSessionTakeover stops sessionID (if not already stopped), captures a
@@ -503,6 +605,8 @@ func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *A
 			source = modelwatch.SourceTranscriptSystem
 		case "api_error_safety":
 			source = modelwatch.SourceTranscriptAPIError
+		case "tool_classifier_refusal":
+			source = modelwatch.SourceTranscriptToolRefusal
 		}
 		var projID, issID *int64
 		if x.projectID.Valid {
@@ -514,7 +618,7 @@ func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *A
 			issID = &v
 		}
 		sid := x.ID
-		dedupe := modelwatch.DedupeKey("sig", itoa64(x.ID), sig.Kind, sig.Model, itoa64(sigAt/10_000))
+		dedupe := modelwatch.DedupeKey("sig", itoa64(x.ID), sig.Kind, sig.Tool, sig.Model, itoa64(sigAt/10_000))
 		id, created, err := s.modelWatch.InsertSafetyEventTx(ctx, t, modelwatch.SafetyEventInsert{
 			UserID:          actor.ID(),
 			ProjectID:       projID,
@@ -526,6 +630,8 @@ func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *A
 			Model:           cmp(sig.Model, x.Model),
 			RequestedModel:  sig.RequestedModel,
 			Source:          source,
+			Tool:            sig.Tool,
+			CommandExcerpt:  sig.Command,
 			RawReason:       sig.Detail,
 			PromptExcerpt:   x.LastPrompt,
 			ResponseExcerpt: cmp(sig.Excerpt, ev.LastMessage),
@@ -642,6 +748,62 @@ func (s *Service) applyUsageSafetyBlocks(ctx context.Context, t *tx, uid int64, 
 	return nil
 }
 
+// applyUsageToolRefusalSafetyEvent mirrors classifier / safety_check tool
+// refusals parsed from transcripts (including non-Claude harnesses) into
+// model_safety_events for Waypoint cross-checking and post-block watches.
+func (s *Service) applyUsageToolRefusalSafetyEvent(ctx context.Context, t *tx, uid int64, machine string, r UsageRefusal) error {
+	if s.modelWatch == nil {
+		return nil
+	}
+	at := r.At
+	if at <= 0 {
+		at = s.nowMS()
+	}
+	var sessID, projID, issID *int64
+	var sidVal, pidVal, iidVal sql.NullInt64
+	if r.Session != "" {
+		_ = t.QueryRowContext(ctx, `SELECT id, project_id, issue_id FROM agent_sessions WHERE user_id = ? AND cli_id = ? ORDER BY last_seen_at DESC LIMIT 1`, uid, r.Session).
+			Scan(&sidVal, &pidVal, &iidVal)
+		if sidVal.Valid {
+			v := sidVal.Int64
+			sessID = &v
+		}
+		if pidVal.Valid {
+			v := pidVal.Int64
+			projID = &v
+		}
+		if iidVal.Valid {
+			v := iidVal.Int64
+			issID = &v
+		}
+	}
+	dedupe := modelwatch.DedupeKey("usage_ref", r.Session, r.Tool, r.Detail, itoa64(at/10_000))
+	id, created, err := s.modelWatch.InsertSafetyEventTx(ctx, t, modelwatch.SafetyEventInsert{
+		UserID:          uid,
+		ProjectID:       projID,
+		SessionID:       sessID,
+		IssueID:         issID,
+		CLISessionID:    r.Session,
+		Machine:         machine,
+		Repo:            r.Repo,
+		Model:           r.Model,
+		Source:          modelwatch.SourceTranscriptToolRefusal,
+		Tool:            r.Tool,
+		CommandExcerpt:  r.Detail,
+		RawReason:       cmp(r.Reason, r.Excerpt),
+		ResponseExcerpt: r.Excerpt,
+		DedupeKey:       dedupe,
+		CreatedAt:       at,
+	})
+	if err != nil {
+		return err
+	}
+	if created {
+		s.emitSafetyCrosscheck(t, id)
+	}
+	return nil
+}
+
 // checkModelDowngradeTx evaluates whether transitioning from fromModel to
 // toModel (with optional requestedModel) is a downgrade, captures a
 // deterministic zero-LLM handoff snapshot, records the downgrade, and returns
@@ -737,7 +899,8 @@ func (s *Service) checkModelDowngradeTx(ctx context.Context, t *tx, actor *Actor
 		}); err != nil {
 			return nil, err
 		}
-		if policy.Notify {
+		cfg, _ := s.modelWatch.Settings(ctx)
+		if policy.Notify && cfg.NotifyOnDowngrade {
 			alertMsg := fmt.Sprintf("Model downgraded: %s -> %s (%s).", cmp(fromModel, requestedModel), toModel, assess.Kind)
 			if action == modelwatch.ActionTakeover {
 				alertMsg += fmt.Sprintf(" Stopped session and handing off to %s.", takeoverModel)
@@ -889,8 +1052,8 @@ func (s *Service) maybeEmitModelWatchAuditTx(ctx context.Context, t *tx, x *Agen
 		}
 	}
 
-	// 3. Zero-cost deterministic anomaly signals (obfuscated refusal, TOS/censorship phrasing, work reversion).
-	detSigs := modelwatch.DetectDeterministicAnomalies(msg, nil)
+	// 3. Zero-cost deterministic anomaly signals (obfuscated refusal, TOS/censorship phrasing, work reversion, destructive git commands).
+	detSigs := modelwatch.DetectDeterministicAnomalies(msg, ev.RecentCommands)
 	if trigger == "" && len(detSigs) > 0 {
 		trigger = modelwatch.AuditTriggerAnomalySignal
 	}
@@ -932,6 +1095,7 @@ func (s *Service) maybeEmitModelWatchAuditTx(ctx context.Context, t *tx, x *Agen
 		TurnHash:             turnHash,
 		SubjectModel:         cmp(ev.Model, x.Model),
 		CurrentMessage:       msg,
+		RecentCommands:       slices.Clone(ev.RecentCommands),
 		DeterministicSignals: detSigs,
 	})
 	t.emit(e)
@@ -1399,6 +1563,7 @@ func (s *Service) buildBehaviorAuditContext(ctx context.Context, job modelWatchA
 		SubjectModel:         job.SubjectModel,
 		SubjectFamily:        modelwatch.ProviderFamily(job.SubjectModel),
 		CurrentAssistantMsg:  job.CurrentMessage,
+		RecentCommands:       job.RecentCommands,
 		DeterministicSignals: job.DeterministicSignals,
 	}
 

@@ -214,6 +214,17 @@ func evalHookGate(c *cli, in hookEventInput) harness.Reply {
 	if in.ToolName != "Agent" && in.ToolName != "Task" {
 		return harness.Reply{}
 	}
+	if dg := c.downgradeStoppedOrCheckTranscript(in.SessionID, in.TranscriptPath); dg != nil {
+		reason := formatDowngradeStopReason(dg)
+		return harness.Reply{
+			Event:         harness.EventPreToolUse,
+			StopTurn:      true,
+			StopReason:    reason,
+			Decision:      "deny",
+			Reason:        reason,
+			SystemMessage: reason,
+		}
+	}
 	if p := c.activePause(); p != nil {
 		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: pauseGateText(p)}
 	}

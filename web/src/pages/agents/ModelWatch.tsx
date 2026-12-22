@@ -1340,33 +1340,33 @@ function ModelWatchSettingsCard({ isAdmin }: { isAdmin: boolean }) {
         <div className="grid max-w-md gap-3 sm:grid-cols-2">
           <Field
             label="Audit every N turns"
-            hint="Periodic Stop-turn audit cadence (0 disables periodic)."
+            hint="Periodic Stop-turn audit cadence (0 disables periodic; max 50)."
           >
             <Input
               type="number"
               min={0}
-              max={100}
+              max={50}
               disabled={!isAdmin}
               value={draft.audit_every_n_turns}
               onChange={(e) => {
                 const n = Number(e.target.value)
-                if (!Number.isNaN(n) && n >= 0) update({ audit_every_n_turns: n })
+                if (!Number.isNaN(n) && n >= 0 && n <= 50) update({ audit_every_n_turns: n })
               }}
             />
           </Field>
           <Field
             label="Post-block watch turns"
-            hint="Number of turns watched at 100% after a safety block."
+            hint="Number of turns watched at 100% after a safety block (1–10)."
           >
             <Input
               type="number"
-              min={0}
-              max={20}
+              min={1}
+              max={10}
               disabled={!isAdmin}
               value={draft.post_block_watch_turns}
               onChange={(e) => {
                 const n = Number(e.target.value)
-                if (!Number.isNaN(n) && n >= 0) update({ post_block_watch_turns: n })
+                if (!Number.isNaN(n) && n >= 1 && n <= 10) update({ post_block_watch_turns: n })
               }}
             />
           </Field>

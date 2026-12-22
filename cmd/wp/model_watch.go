@@ -15,7 +15,10 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
+
+var preToolClassifierRefusalRE = lazyre.New(`(?i)(?:auto[- ]mode\s+classifier|safety\s+classifier|safetyCheck|tier2_claude|blocked\s+by\s+(?:the\s+)?(?:safety|content|policy)\s+(?:classifier|filter)|content\s+filtering|usage\s+policy|terms\s+of\s+service|policy\s+violation)`)
 
 const (
 	downgradeStopFile   = "downgrade_stops.json"
@@ -78,6 +81,55 @@ func (c *cli) downgradeStopped(sessionID string) *core.HookDowngradeDirective {
 	return &d
 }
 
+// downgradeStoppedOrCheckTranscript returns an already-saved downgrade stop
+// immediately (zero I/O beyond the local file), or—if transcriptPath shows a
+// brand-new mid-turn silent model mismatch—synchronously reports it to Waypoint
+// so a stop/takeover policy halts the downgraded model BEFORE its first tool
+// call executes (WP-2694).
+func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath string) *core.HookDowngradeDirective {
+	if d := c.downgradeStopped(sessionID); d != nil {
+		return d
+	}
+	if sessionID == "" || strings.TrimSpace(transcriptPath) == "" || c.server() == "" || c.token() == "" {
+		return nil
+	}
+	sigs := extractRecentTranscriptSafetySignals(transcriptPath)
+	var mismatch *core.HookSafetySignal
+	for i := len(sigs) - 1; i >= 0; i-- {
+		if sigs[i].Kind == "model_mismatch" && sigs[i].RequestedModel != "" && sigs[i].Model != "" {
+			s := sigs[i]
+			mismatch = &s
+			break
+		}
+	}
+	if mismatch == nil {
+		return nil
+	}
+	ev := core.HookEvent{
+		Event:          "PostModelSwitch",
+		At:             mismatch.At,
+		SessionID:      sessionID,
+		Machine:        machineName(),
+		FromModel:      mismatch.RequestedModel,
+		RequestedModel: mismatch.RequestedModel,
+		Model:          mismatch.Model,
+		Source:         "transcript_mismatch_pretool",
+	}
+	origTimeout := c.hookTimeout
+	c.hookTimeout = 3 * time.Second
+	raw, err := c.call("POST", "/api/v1/sessions/hook", map[string]any{"events": []core.HookEvent{ev}})
+	c.hookTimeout = origTimeout
+	if err != nil {
+		return nil
+	}
+	var res core.HookResult
+	if json.Unmarshal(raw, &res) == nil && res.DowngradeStop != nil {
+		c.saveDowngradeStop(sessionID, res.DowngradeStop)
+		return res.DowngradeStop
+	}
+	return nil
+}
+
 func formatDowngradeStopReason(d *core.HookDowngradeDirective) string {
 	if d == nil {
 		return "Waypoint stopped this session due to a model downgrade."
@@ -91,28 +143,36 @@ func formatDowngradeStopReason(d *core.HookDowngradeDirective) string {
 	return msg
 }
 
-// extractRecentTranscriptSafetySignals scans the tail of a local Claude Code
-// JSONL transcript for provider safety classifier refusals (stop_reason=refusal,
-// system/model_refusal_no_fallback, safety api_error) and silent requested-vs-
-// served model mismatches from the last few minutes (WP-2694).
+// extractRecentTranscriptSafetySignals scans the tail of a local transcript for
+// provider safety classifier refusals (stop_reason=refusal,
+// system/model_refusal_no_fallback, safety api_error, pre-tool classifier
+// refusals) and silent requested-vs-served model mismatches (WP-2694).
 func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
+	sigs, _ := extractRecentTranscriptTurnData(path)
+	return sigs
+}
+
+// extractRecentTranscriptTurnData extracts BOTH recent safety/downgrade signals
+// AND recent executed Bash commands from the local transcript tail so Stop hooks
+// can detect silent git-revert/subversion commands even when omitted from prose.
+func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []string) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return nil
+		return nil, nil
 	}
 	f, err := os.Open(path) // #nosec G304 -- local transcript path supplied by the hook harness
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil || fi.Size() == 0 {
-		return nil
+		return nil, nil
 	}
 	start := max(int64(0), fi.Size()-safetyTailBytes)
 	if start > 0 {
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return nil
+			return nil, nil
 		}
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
@@ -121,7 +181,10 @@ func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
 	}
 	cutoff := time.Now().Add(-5 * time.Minute).UnixMilli()
 	seen := map[string]bool{}
+	toolCalls := map[string]struct{ name, cmd string }{}
+	var lastModel string
 	var out []core.HookSafetySignal
+	var recentCmds []string
 	for {
 		line, rerr := br.ReadBytes('\n')
 		line = bytes.TrimSpace(line)
@@ -139,6 +202,9 @@ func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
 				case "assistant":
 					if l.Message != nil {
 						model := cleanModel(l.Message.Model)
+						if model != "" && !strings.HasPrefix(model, "<") {
+							lastModel = model
+						}
 						reqModel := cleanModel(l.RequestedModel)
 						if strings.EqualFold(strings.TrimSpace(l.Message.StopReason), "refusal") {
 							k := "stop_reason_refusal|" + model + "|" + strconv.FormatInt(ts/10_000, 10)
@@ -167,6 +233,70 @@ func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
 								})
 							}
 						}
+						// Extract tool calls (for matching pre-tool classifier refusals and Bash commands).
+						var blocks []struct {
+							Type  string          `json:"type"`
+							ID    string          `json:"id"`
+							Name  string          `json:"name"`
+							Input json.RawMessage `json:"input"`
+						}
+						if json.Unmarshal(l.Message.Content, &blocks) == nil {
+							for _, b := range blocks {
+								if b.Type != "tool_use" {
+									continue
+								}
+								var cmdStr string
+								if strings.EqualFold(b.Name, "Bash") && len(b.Input) > 0 {
+									var bi struct {
+										Command string `json:"command"`
+									}
+									if json.Unmarshal(b.Input, &bi) == nil && strings.TrimSpace(bi.Command) != "" {
+										cmdStr = truncRunes(strings.TrimSpace(bi.Command), 400)
+										recentCmds = append(recentCmds, cmdStr)
+									}
+								}
+								if b.ID != "" {
+									toolCalls[b.ID] = struct{ name, cmd string }{name: b.Name, cmd: cmdStr}
+								}
+							}
+						}
+					}
+				case "user":
+					// Inspect tool_result blocks for pre-tool safety classifier refusals
+					// (permissionDecision=reject or safety/classifier error text).
+					if l.Message != nil && len(l.Message.Content) > 0 {
+						var blocks []struct {
+							Type      string          `json:"type"`
+							ToolUseID string          `json:"tool_use_id"`
+							IsError   bool            `json:"is_error"`
+							Content   json.RawMessage `json:"content"`
+						}
+						if json.Unmarshal(l.Message.Content, &blocks) == nil {
+							rejected := l.PermissionDecision != nil && strings.EqualFold(l.PermissionDecision.Decision, "reject")
+							for _, b := range blocks {
+								if b.Type != "tool_result" || (!b.IsError && !rejected) {
+									continue
+								}
+								txt := usageSystemDetail(b.Content, nil, "")
+								if !rejected && !preToolClassifierRefusalRE.MatchString(txt) {
+									continue
+								}
+								tc := toolCalls[b.ToolUseID]
+								k := "tool_classifier_refusal|" + cmpStr(b.ToolUseID, tc.name) + "|" + strconv.FormatInt(ts/10_000, 10)
+								if !seen[k] {
+									seen[k] = true
+									out = append(out, core.HookSafetySignal{
+										Kind:    "tool_classifier_refusal",
+										Model:   lastModel,
+										Tool:    tc.name,
+										Command: tc.cmd,
+										Detail:  truncRunes(redact(cmpStr(txt, "pre-tool safety classifier refusal")), 500),
+										Excerpt: truncRunes(redact(txt), 500),
+										At:      ts,
+									})
+								}
+							}
+						}
 					}
 				case "system":
 					switch l.Subtype {
@@ -180,6 +310,7 @@ func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
 							seen[k] = true
 							out = append(out, core.HookSafetySignal{
 								Kind:           "model_refusal_no_fallback",
+								Model:          lastModel,
 								RequestedModel: cleanModel(l.RequestedModel),
 								Detail:         truncRunes(redact(detail), 500),
 								At:             ts,
@@ -193,6 +324,7 @@ func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
 								seen[k] = true
 								out = append(out, core.HookSafetySignal{
 									Kind:           "api_error_safety",
+									Model:          lastModel,
 									RequestedModel: cleanModel(l.RequestedModel),
 									Detail:         truncRunes(redact(detail), 500),
 									At:             ts,
@@ -207,7 +339,10 @@ func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
 			break
 		}
 	}
-	return out
+	if len(recentCmds) > 15 {
+		recentCmds = recentCmds[len(recentCmds)-15:]
+	}
+	return out, recentCmds
 }
 
 // --- `wp modelwatch` CLI commands ---
