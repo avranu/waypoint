@@ -1,0 +1,199 @@
+package core
+
+import (
+	"strings"
+	"testing"
+)
+
+// storedVerdict is every column a rejection leaves on a finding.
+func storedVerdict(re *rejectionEnv, audit int64, n int) string {
+	re.t.Helper()
+	var v string
+	if err := re.s.db.R.QueryRow(`SELECT concat_ws('|', state, note, evidence, coalesce(decided_by, '-'), coalesce(decided_agent, ''),
+			coalesce(decided_at, '-'), decided_model, decided_effort, decided_strength)
+		FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, audit, n).Scan(&v); err != nil {
+		re.t.Fatal(err)
+	}
+	return v
+}
+
+func (re *rejectionEnv) mark(actor *Actor, n int, state, note, evidence string) error {
+	_, err := re.s.MarkAuditFindings(re.ctx, actor, MarkFindings{IDs: []string{re.id(n)}, State: state, Note: note, Evidence: evidence})
+	return err
+}
+
+// leaves runs mark and checks it left finding n as it was, refused with
+// refusal in the error, or accepted when refusal is "".
+func leaves(re *rejectionEnv, n int, refusal string, mark func() error) {
+	re.t.Helper()
+	// So a rewrite can't keep decided_at by landing in the same millisecond.
+	re.exec(`UPDATE code_audit_findings SET decided_at = decided_at - 1000 WHERE audit_id = ? AND ordinal = ?`, re.audit, n)
+	before := storedVerdict(re, re.audit, n)
+	err := mark()
+	switch {
+	case refusal == "" && err != nil:
+		re.t.Errorf("finding %d: %v", n, err)
+	case refusal != "" && (err == nil || !strings.Contains(err.Error(), refusal)):
+		re.t.Errorf("finding %d: err = %v, want %q", n, err, refusal)
+	}
+	if after := storedVerdict(re, re.audit, n); after != before {
+		re.t.Errorf("finding %d changed:\n before %s\n after  %s", n, before, after)
+	}
+}
+
+func TestAgentMarkLeavesAPersonsRejection(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	if err := re.mark(re.admin, 1, "rejected", "intended", "a.go:1"); err != nil {
+		t.Fatal(err)
+	}
+	opus := re.session("claude-opus-5-5", "high")
+	check := func() {
+		t.Helper()
+		leaves(re, 1, "rejected by a person", func() error { return re.mark(opus, 1, "rejected", "other", "a.go:2") })
+		for _, state := range []string{"open", "confirmed", "fixed"} {
+			leaves(re, 1, "rejected by a person", func() error { return re.mark(opus, 1, state, "", "") })
+		}
+		leaves(re, 1, "", func() error { return re.mark(opus, 1, "rejected", "intended", "") })
+	}
+	check()
+	// What deleting the user leaves (ON DELETE SET NULL).
+	re.exec(`UPDATE code_audit_findings SET decided_by = NULL WHERE audit_id = ?`, re.audit)
+	check()
+	// A person still changes their own.
+	if err := re.mark(re.admin, 1, "open", "", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWeakerAgentLeavesAStrongersRejection(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1"); err != nil {
+		t.Fatal(err)
+	}
+	sonnet := re.session("claude-sonnet-5-5", "high")
+	leaves(re, 1, "at least as strong", func() error { return re.reject(sonnet, 1, "a.go:2") })
+	// Reopening first is no way round.
+	for _, state := range []string{"open", "confirmed", "fixed"} {
+		leaves(re, 1, "at least as strong", func() error { return re.mark(sonnet, 1, state, "", "") })
+	}
+	// The same rejection again writes nothing, even from a model too weak to
+	// reject the finding at all.
+	leaves(re, 1, "", func() error { return re.reject(re.session("claude-haiku-5-5", ""), 1, "a.go:1") })
+	// One as strong corrects it.
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:3"); err != nil {
+		t.Fatal(err)
+	}
+	if f := re.finding(1); f.Evidence != "a.go:3" {
+		t.Errorf("evidence = %q", f.Evidence)
+	}
+}
+
+func TestOwnRoundLeavesAWeighedRejection(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	var prID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, re.audit).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"haiku"}', 60, 0)`, re.admin.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, _ := res.LastInsertId()
+	re.exec(`DELETE FROM babysits WHERE pr_id = ?`, prID)
+	re.exec(`INSERT INTO babysits(pr_id, job_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, 0, 0)`, prID, job, re.admin.User.ID)
+	own := *re.session("claude-haiku-5-5", "high")
+	own.RunnerJob = job
+	mark := func(n int, note, evidence string) error {
+		// A mark's event can move the babysit on; keep this session's round live.
+		re.exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, job, prID)
+		return re.mark(&own, n, "rejected", note, evidence)
+	}
+
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1"); err != nil {
+		t.Fatal(err)
+	}
+	leaves(re, 1, "was weighed", func() error { return mark(1, "own", "a.go:9") })
+
+	// Its own unweighed one it can correct, but not strip of its evidence.
+	if err := mark(2, "first", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := mark(2, "corrected", "b.go:2"); err != nil {
+		t.Fatal(err)
+	}
+	leaves(re, 2, "--evidence", func() error { return mark(2, "without evidence", "") })
+	if f := re.finding(2); f.Note != "corrected" || f.Evidence != "b.go:2" {
+		t.Errorf("finding = %+v", f)
+	}
+}
+
+func TestMarkKeepsALinkedSiblingsRejection(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	re.prHook("opened", ForgePR{Number: 8, Title: "Import the board", HeadRef: "import", HeadSHA: "def4567abc", HeadRepo: "me/app", Author: re.admin.User.Username})
+	a, err := re.s.RequestAudit(re.ctx, re.admin, AuditInput{PRID: re.pr(8).ID, Via: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.work()
+	claim := re.take()
+	re.finish(claim.ID, "done", auditResult("Read it.",
+		map[string]any{"title": "One", "path": "a.go", "line": 1, "severity": "P1", "problem": "x"},
+		map[string]any{"title": "Two", "path": "b.go", "line": 2, "severity": "P1", "problem": "y"},
+	), "")
+	re.work()
+	re.exec(`UPDATE code_audits SET model = 'claude/sonnet' WHERE id = ?`, a.ID)
+	for n := 1; n <= 2; n++ {
+		re.exec(`INSERT INTO code_audit_finding_links(canonical_finding_id, sibling_finding_id, canonical_audit_id, sibling_audit_id, family, created_at)
+			SELECT c.id, s.id, c.audit_id, s.audit_id, 'grok', 0 FROM code_audit_findings c, code_audit_findings s
+			WHERE c.audit_id = ? AND c.ordinal = ? AND s.audit_id = ? AND s.ordinal = ?`, re.audit, n, a.ID, n)
+	}
+	// Siblings rejected on their own, as before they were linked.
+	re.exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'its own', evidence = 's.go:1', decided_agent = 'claude', decided_at = 5,
+		decided_model = 'claude-opus-5-5', decided_strength = 'at_least: opus' WHERE audit_id = ? AND ordinal = 1`, a.ID)
+	re.exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'a person''s', decided_at = 5 WHERE audit_id = ? AND ordinal = 2`, a.ID)
+
+	first, second := storedVerdict(re, a.ID, 1), storedVerdict(re, a.ID, 2)
+	sonnet := re.session("claude-sonnet-5-5", "high")
+	for n := 1; n <= 2; n++ {
+		if err := re.reject(sonnet, n, "a.go:1"); err != nil {
+			t.Fatal(err)
+		}
+		if f := re.finding(n); f.State != "rejected" || f.Evidence != "a.go:1" {
+			t.Errorf("named finding %d = %+v", n, f)
+		}
+	}
+	// A verdict the agent may not change doesn't refuse the mark of the other.
+	if err := re.mark(sonnet, 1, "open", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedVerdict(re, a.ID, 1); got != first {
+		t.Errorf("stronger agent's sibling: %s, want %s", got, first)
+	}
+	if got := storedVerdict(re, a.ID, 2); got != second {
+		t.Errorf("person's sibling: %s, want %s", got, second)
+	}
+}
+
+// A rejection on record spends no verifier call to be made again.
+func TestIdenticalRejectionSpendsNoVerifierCall(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"a.go:4 acquires mu.Lock()"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+	calls := func() int {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return len(g.bodies)
+	}
+	haiku := re.session("claude-haiku-5-5", "high")
+	if err := re.reject(haiku, 1, "a.go:4"); err != nil {
+		t.Fatal(err)
+	}
+	leaves(re, 1, "", func() error { return re.reject(haiku, 1, "a.go:4") })
+	if got := calls(); got != 1 {
+		t.Errorf("verifier calls = %d, want 1", got)
+	}
+}
