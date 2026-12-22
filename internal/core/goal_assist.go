@@ -59,7 +59,7 @@ func (s *Service) SuggestTaskGoal(ctx context.Context, actor *Actor, ref string)
 	if err := actor.RequirePersonDirect("asking for a task's goal"); err != nil {
 		return nil, err
 	}
-	chain, ok := s.goalSuggestChain(ctx)
+	chain, _, ok := s.goalSuggestChain(ctx)
 	if !ok {
 		t, _ := aiTaskByName(goalSuggestTask)
 		return nil, invalid("no AI model is set up for %q or for Automations; an admin can choose one under Admin → AI", t.Label)

@@ -525,12 +525,6 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 		if err := q.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
 			return nil, err
 		}
-		if own, err := rejectsOwnRound(ctx, q, actor, r.audit, key); err != nil || own {
-			if err != nil {
-				return nil, err
-			}
-			continue
-		}
 		var state string
 		if err := q.QueryRowContext(ctx, `SELECT state FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).
 			Scan(&state); err != nil {
@@ -539,12 +533,18 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			}
 			return nil, err
 		}
-		// An already-rejected finding is an idempotent no-op: keep the stored
-		// verdict, note, evidence, and decided_* fields untouched without
-		// requiring a weaker agent to re-run cross-family LLM verification
-		// (fails closed if the finding was reopened).
+		// An already-rejected finding is an idempotent no-op for ANY agent
+		// (including the round's own session): keep the stored verdict, note,
+		// evidence, and decided_* fields untouched without overwriting a prior
+		// human or model rejection (fails closed if the finding was reopened).
 		if state == "rejected" {
 			out[r] = rejectionRecord{unchanged: true}
+			continue
+		}
+		if own, err := rejectsOwnRound(ctx, q, actor, r.audit, key); err != nil || own {
+			if err != nil {
+				return nil, err
+			}
 			continue
 		}
 		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)

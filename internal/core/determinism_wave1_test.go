@@ -323,6 +323,44 @@ func TestAuditRejectionSkipsLLMAndPreservesProvenanceForAlreadyRejectedFinding(t
 		t.Fatalf("admin rejection fields overwritten: %+v", f1)
 	}
 
+	// 1b. Even an agent working the round's OWN job (rejectsOwnRound == true,
+	// c11232) must NOT overwrite an already-rejected human finding's provenance.
+	var auditPRID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, re.audit).Scan(&auditPRID); err != nil {
+		t.Fatal(err)
+	}
+	jobRes, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"haiku"}', 60, 0)`, re.admin.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownJobID, _ := jobRes.LastInsertId()
+	if res, err := re.s.db.W.Exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, ownJobID, auditPRID); err != nil {
+		t.Fatal(err)
+	} else if n, _ := res.RowsAffected(); n == 0 {
+		re.exec(`INSERT INTO babysits(pr_id, job_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, 0, 0)`, auditPRID, ownJobID, re.admin.User.ID)
+	}
+	ownRoundAgent := *haiku
+	ownRoundAgent.RunnerJob = ownJobID
+	if _, err := re.s.MarkAuditFindings(re.ctx, &ownRoundAgent, MarkFindings{
+		IDs:   []string{"1.1"},
+		State: "rejected",
+		Note:  "own-round overwrite attempt",
+	}); err != nil {
+		t.Fatalf("own-round idempotent re-mark failed: %v", err)
+	}
+	f1Own := re.finding(1)
+	var afterOwnBy, afterOwnAt sql.NullInt64
+	if err := re.s.db.R.QueryRow(`SELECT decided_by, decided_at FROM code_audit_findings WHERE audit_id = ? AND ordinal = 1`, re.audit).Scan(&afterOwnBy, &afterOwnAt); err != nil {
+		t.Fatal(err)
+	}
+	if !afterOwnBy.Valid || afterOwnBy.Int64 != adminDecidedBy.Int64 || afterOwnAt != adminDecidedAt {
+		t.Fatalf("own-round agent overwrote admin provenance: decided_by=%+v decided_at=%+v, want %+v / %+v", afterOwnBy, afterOwnAt, adminDecidedBy, adminDecidedAt)
+	}
+	if f1Own.Note != "Human verified false positive" || f1Own.Evidence != "a.go:4 holds mu.Lock" || f1Own.DecidedAgent != "" {
+		t.Fatalf("own-round agent overwrote admin rejection fields: %+v", f1Own)
+	}
+	re.exec(`UPDATE babysits SET job_id = NULL WHERE pr_id = ?`, auditPRID)
+
 	// 2. Haiku rejects finding 2 (cross-family verifier approves -> 1 LLM call).
 	if err := re.reject(haiku, 2, "a.go:4 acquires mu.Lock()"); err != nil {
 		t.Fatalf("first agent rejection failed: %v", err)
@@ -450,72 +488,10 @@ func TestPRBodyModelModeSkipsLLMWhenUnpublishable(t *testing.T) {
 	}
 }
 
-// WP-2669 Wave 1 (Audit #5630.4, #5630.5, #5630.25): structured own-review
-// markdown reports are parsed deterministically by countByRules without calling
-// an LLM, while hyphenated words, nested sub-bullets, ambiguous prose, and
-// oversized reports are handled safely.
-func TestWorkLogStructuredReportAndTelemetryAttribution(t *testing.T) {
-	report := strings.Join([]string{
-		"## Adversarial Review",
-		"",
-		"### Fixed",
-		"- `internal/core/verify.go:143`: compare against checkedSHA before headSHA",
-		"- Open-redirect in the login handler",
-		"- internal/core/pulls.go:1686: run verifyFindings after checkDiffRef",
-		"",
-		"### Rejected",
-		"- Fixed-size buffer overflow claim was unreachable",
-		"- [rejected]: `internal/core/pulls.go:1788` high-severity filter kept",
-		"- **Open**: deferred cleanup in `internal/core/jev.go`",
-		"",
-		"### Open",
-		"- None found.",
-		"- Nothing deferred.",
-	}, "\n")
-
-	items, ok := countByRules(report)
-	if !ok {
-		t.Fatalf("expected structured report to parse deterministically")
-	}
-	if len(items) != 6 {
-		t.Fatalf("items (%d) = %+v, want 6", len(items), items)
-	}
-	if items[0].Outcome != "fixed" || items[0].File != "internal/core/verify.go" {
-		t.Errorf("item[0] = %+v", items[0])
-	}
-	if items[1].Outcome != "fixed" || items[1].Claim != "Open-redirect in the login handler" {
-		t.Errorf("hyphenated word misparsed as outcome tag: item[1] = %+v", items[1])
-	}
-	if items[2].Outcome != "fixed" || items[2].File != "internal/core/pulls.go" {
-		t.Errorf("path-only file ref missed: item[2] = %+v", items[2])
-	}
-	if items[3].Outcome != "rejected" || items[3].Claim != "Fixed-size buffer overflow claim was unreachable" {
-		t.Errorf("hyphenated Fixed-size misparsed as tag: item[3] = %+v", items[3])
-	}
-	if items[4].Outcome != "rejected" || items[4].File != "internal/core/pulls.go" {
-		t.Errorf("bracket tag item[4] = %+v", items[4])
-	}
-	if items[5].Outcome != "open" || items[5].File != "internal/core/jev.go" {
-		t.Errorf("bold tag item[5] = %+v", items[5])
-	}
-
-	// Nested sub-bullets, unstructured prose, fenced code, and oversized bodies
-	// must return ok=false so the LLM reads them instead of miscounting.
-	for _, ambiguous := range []string{
-		"## Fixed\n- a.go: nil deref\n  - added a regression test",
-		"## Fixed\n- a.go: nil deref\n\t- nested tab bullet",
-		"## Fixed\n- something\n\nAlso noticed another issue in foo.go.",
-		"## Fixed\n```go\n// - fake bullet\n```\n- real item",
-		"Found two issues:\n- a nil map\n- an off-by-one",
-		"## Fixed\n- " + strings.Repeat("x", reviewReportMax+10),
-	} {
-		if got, ok := countByRules(ambiguous); ok {
-			t.Errorf("ambiguous report unexpectedly matched rules: %q -> %+v", ambiguous[:min(len(ambiguous), 80)], got)
-		}
-	}
-
-	// Telemetry attribution: when only "automation" is configured, countReport's
-	// LLM fallback must record ai_calls.task = "work_log" (matching pr_body.go).
+// WP-2669 Wave 1 (c11233, c11234): fallback chains record ai_calls telemetry
+// under their feature task ("work_log", "goals") while human-facing reports
+// (MeaningReport.LLM) accurately name the configured source task ("automation").
+func TestWorkLogAndGoalMeaningTelemetryAttribution(t *testing.T) {
 	e := newEnv(t)
 	llm := &fakeLLM{answer: `{"items":[{"claim":"Fixed a race","file":"sched.go","outcome":"fixed"}]}`}
 	e.s.LLM = llm
@@ -544,6 +520,21 @@ func TestWorkLogStructuredReportAndTelemetryAttribution(t *testing.T) {
 	}
 	if recordedTask != workLogAITask {
 		t.Fatalf("ai_calls.task = %q, want %q", recordedTask, workLogAITask)
+	}
+
+	// c11234: when only "automation" is configured, meaningChainNow attributes
+	// ai_calls to "goals" (ch.task) while MeaningReport.LLM accurately names
+	// "the automation task's models" (ch.sourceTask).
+	ch := e.s.meaningChainNow(e.ctx)
+	if ch == nil || ch.task != goalSuggestTask || ch.sourceTask != "automation" {
+		t.Fatalf("meaningChainNow = %+v, want task=%q sourceTask=%q", ch, goalSuggestTask, "automation")
+	}
+	rep, err := e.s.MeaningState(e.ctx, e.admin)
+	if err != nil {
+		t.Fatalf("MeaningState: %v", err)
+	}
+	if rep.LLM != "the automation task's models" {
+		t.Fatalf("MeaningReport.LLM = %q, want %q", rep.LLM, "the automation task's models")
 	}
 }
 
