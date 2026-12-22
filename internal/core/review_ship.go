@@ -507,7 +507,7 @@ func (s *Service) shipTried(ctx context.Context, round int64, key string, now in
 			next.ShipNext = now + shipWait(round, next.ShipTries, err).Milliseconds()
 			next.ShipErr = clipText(err.Error(), 500)
 			next.ShipRefused = shipRefused(err)
-			if !next.ShipTold && !next.ShipRefused && now-next.ShipFirst >= heldShipRetry.Milliseconds() {
+			if !next.ShipTold && now-next.ShipFirst >= heldShipRetry.Milliseconds() {
 				next.ShipTold, tell = true, true
 			}
 		}
@@ -555,9 +555,27 @@ var shipBudget = 5 * time.Minute
 // the round with the last error.
 const shipGiveUp = 24 * time.Hour
 
+// transientInvalidShip reports whether an InvalidError returned by
+// OpenPullRequest represents a temporary condition that can clear on a later
+// retry rather than a permanent validation/policy rejection:
+//   - transient DB read failures in structured ship-gate checks ("...; try again."),
+//   - an in-flight structured stage review ("is still processing." / "is still running ("),
+//   - a concurrent stage-transition race during failed-stage recovery ("changed while shipping;").
+func transientInvalidShip(err error) bool {
+	if err == nil || !kernel.IsInvalid(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "; try again.") ||
+		strings.Contains(msg, "is still processing.") ||
+		strings.Contains(msg, "is still running (") ||
+		strings.Contains(msg, "changed while shipping;")
+}
+
 // shipRefused says a failure of the ship won't pass by being tried again: the
 // forge refused the request (not authorised, not found, not valid), Waypoint
-// refused it on validation or policy (InvalidError), or what the ship needs is gone.
+// refused it on validation or policy (non-transient InvalidError), or what
+// the ship needs is gone.
 func shipRefused(err error) bool {
 	if forgeSetupFault(err) != "" {
 		return true
@@ -566,7 +584,7 @@ func shipRefused(err error) bool {
 	if errors.As(err, &ae) {
 		return forgeRefusalStatus(ae.status) && !ae.limited
 	}
-	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) || kernel.IsInvalid(err)
+	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) || (kernel.IsInvalid(err) && !transientInvalidShip(err))
 }
 
 // shipEnds ends a round whose ship failed for good (shipRefused), or has
@@ -578,7 +596,8 @@ func (s *Service) shipEnds(ctx context.Context, id int64, err error, last bool) 
 	if bp == nil || bp.ShipStop != "" {
 		return false
 	}
-	refused := shipRefused(err) || bp.ShipRefused
+	errRefused := shipRefused(err)
+	refused := errRefused || bp.ShipRefused
 	spent := bp.ShipFirst != 0 && s.nowMS()-bp.ShipFirst >= shipGiveUp.Milliseconds()
 	if !refused && !spent && !last {
 		return false
@@ -591,12 +610,15 @@ func (s *Service) shipEnds(ctx context.Context, id int64, err error, last bool) 
 	why := forgeSaid(err)
 	body := "Waypoint did not open the pull request: the forge refused it: " + why + "."
 	title := "pull request not opened"
-	if refused && kernel.IsInvalid(err) && forgeSetupFault(err) == "" {
+	switch {
+	case refused && kernel.IsInvalid(err) && forgeSetupFault(err) == "":
 		body = "Waypoint did not open the pull request: " + strings.TrimSuffix(why, ".") + "."
-	} else if !refused && spent {
+	case refused && !errRefused:
+		body = "Waypoint did not open the pull request (refused): " + strings.TrimSuffix(why, ".") + "."
+	case !refused && spent:
 		body = fmt.Sprintf("Waypoint gave up opening the pull request after trying for %d hours (%d tries). The last error: %s.", int(shipGiveUp.Hours()), bp.ShipTries, why)
 		title = "pull request not opened: gave up"
-	} else if !refused {
+	case !refused:
 		body = fmt.Sprintf("Waypoint stopped trying to open the pull request: the round ended after %d tries. The last error: %s.", bp.ShipTries, why)
 		title = "pull request not opened: stopped trying"
 	}

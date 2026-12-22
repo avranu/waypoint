@@ -668,17 +668,28 @@ func openHeadTime(bp *beforePR, headSHA string) int64 {
 
 // structuredReviewRequiredKey reports the first task key on this held ship
 // (r.key or bp.Also) whose structured workflow fell back to mandatory full
-// pre-PR review, or "" if none does.
-func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, bp *beforePR) string {
+// pre-PR review, or "" if none does. Transient DB read faults when resolving
+// bp.Also are returned so the caller fails closed and retries.
+func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, bp *beforePR) (string, error) {
 	if r.issueID != 0 && s.structuredRequiresShipReview(ctx, r.issueID) {
-		return cmp(r.key, r.label())
+		if k := strings.ToUpper(strings.TrimSpace(r.key)); k != "" {
+			return k, nil
+		}
+		return r.label(), nil
 	}
 	for _, k := range bp.Also {
-		if id, err := s.resolveIssueID(ctx, s.db.R, k); err == nil && id != 0 && s.structuredRequiresShipReview(ctx, id) {
-			return strings.ToUpper(strings.TrimSpace(k))
+		id, err := s.resolveIssueID(ctx, s.db.R, k)
+		if err != nil {
+			if readFault(err) && !missingOrDenied(err) {
+				return "", err
+			}
+			continue
+		}
+		if id != 0 && s.structuredRequiresShipReview(ctx, id) {
+			return strings.ToUpper(strings.TrimSpace(k)), nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // shipOpen opens the pull request as the ship's actor, or records that it
@@ -769,14 +780,20 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		if !given {
 			lead = "without the adversarial review's findings being given to the session"
 		}
-		if reqKey := s.structuredReviewRequiredKey(ctx, r, bp); reqKey != "" && !isDirectPerson(actor) {
-			why := fmt.Sprintf("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", reqKey)
-			body := fmt.Sprintf("Waypoint did not open the pull request for %s %s — %s. %s.", cmp(bp.Branch, r.label()), lead, in.why, why)
-			if err := s.stopShipWith(ctx, r, in, body, "pull request not opened: pre-PR review required", why); err != nil {
-				return true, err
+		if !isDirectPerson(actor) {
+			reqKey, rerr := s.structuredReviewRequiredKey(ctx, r, bp)
+			if rerr != nil {
+				return true, rerr
 			}
-			s.cancelEndedRoundNews(ctx, r.id, r)
-			return true, nil
+			if reqKey != "" {
+				why := fmt.Sprintf("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", reqKey)
+				body := fmt.Sprintf("Waypoint did not open the pull request for %s %s — %s. %s.", cmp(bp.Branch, r.label()), lead, in.why, why)
+				if err := s.stopShipWith(ctx, r, in, body, "pull request not opened: pre-PR review required", why); err != nil {
+					return true, err
+				}
+				s.cancelEndedRoundNews(ctx, r.id, r)
+				return true, nil
+			}
 		}
 		in2.Review, in2.Reason = ShipSkip, in.why
 		in2.Body = strings.TrimSpace(body + "\n\nWaypoint opened this " + lead + ": " + in.why + ". Because its pre-PR adversarial review didn't complete, it was left unarmed and won't auto-merge." + panel)
