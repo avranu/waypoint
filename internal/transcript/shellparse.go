@@ -157,19 +157,22 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	var groups []int
 	var grp *ShellGroup
 	var outer []*ShellGroup
-	math := false // a (( )) command was read, which cur holds no word of
-	cut := false  // a (( )) not joined by && stands between cur and the command before
+	math := false        // a (( )) command was read, which cur holds no word of
+	closedGroup := false // a ( ) group just closed, so && / | after it still chains
+	cut := false         // a (( )) not joined by && stands between cur and the command before
 	flush := func(nextPipe bool) bool {
 		added := false
 		// A command of only an input redirect is kept too: $(< F) reads F.
 		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
-			cur.PipeIn, cur.AndIn, cur.Group, cur.InLoop = pipe, and && !cut, grp, p.looped
+			cur.PipeIn, cur.AndIn, cur.Group, cur.InLoop = pipe, (and || (closedGroup && len(cur.Words) == 0)) && !cut, grp, p.looped
 			out = append(out, cur)
-			pipe, and, cut, added = nextPipe, false, false, true
+			pipe, and, cut, closedGroup, added = nextPipe, false, false, false, true
 		} else if math {
 			// && and | follow it as any command; the && before it ends here.
 			cut = cut || !and && len(out) > 0
-			pipe, and, added = nextPipe, false, true
+			pipe, and, closedGroup, added = nextPipe, false, false, true
+		} else if closedGroup {
+			pipe, and, cut, closedGroup, added = nextPipe, false, false, false, true
 		} else if !nextPipe {
 			pipe = false
 		}
@@ -246,10 +249,11 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			listStart = len(out)
 		case c == ')':
 			p.i++
-			flush(false)
+			had := flush(false)
 			if n := len(groups); n > 0 {
 				listStart, groups = groups[n-1], groups[:n-1]
 				grp, outer = outer[n-1], outer[:n-1]
+				closedGroup = had
 			} else if end == ')' {
 				return out
 			}

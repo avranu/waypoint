@@ -207,7 +207,7 @@ func isWaypointState(p string) bool {
 	if abs, err := filepath.Abs(d); err == nil {
 		d = abs
 	}
-	for _, f := range []string{"state.json", pauseFile, "guard_trips.json"} {
+	for _, f := range []string{"state.json", pauseFile, "guard_trips.json", "guard.log", "guard.log.1", "config.json"} {
 		if p == realPath(filepath.Join(d, f)) {
 			return true
 		}
@@ -2066,13 +2066,22 @@ func (s guardSite) confined(p string) bool {
 			}
 		}
 	}
-	// Antigravity agents write conversation plans/tasks under brain/ artifacts.
+	// Antigravity agents write conversation plans/tasks/scratch under brain/ artifacts.
 	agyRoots := []string{
-		os.Getenv("ANTIGRAVITY_APP_DATA_DIR"),
-		os.Getenv("ANTIGRAVITY_APPDATA_DIR"),
+		strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")),
+		strings.TrimSpace(os.Getenv("ANTIGRAVITY_APPDATA_DIR")),
 	}
 	if s.home != "" {
-		agyRoots = append(agyRoots, filepath.Join(s.home, ".gemini", "antigravity"))
+		for _, sub := range []string{"antigravity", "antigravity-cli", "antigravity-ide"} {
+			agyRoots = append(agyRoots, filepath.Join(s.home, ".gemini", sub))
+		}
+		// T3 Code hosts Antigravity ACP artifacts under ~/.t3/userdata/providers/antigravity/<id>/antigravity-acp/brain/.
+		if rel, ok := strings.CutPrefix(p, realPath(filepath.Join(s.home, ".t3", "userdata", "providers", "antigravity"))+"/"); ok {
+			parts := strings.Split(rel, "/")
+			if len(parts) >= 4 && parts[0] != "" && parts[1] == "antigravity-acp" && parts[2] == "brain" {
+				return true
+			}
+		}
 	}
 	for _, root := range agyRoots {
 		if root == "" {
