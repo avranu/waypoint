@@ -1491,38 +1491,85 @@ func TestSecondReadSchemaOptionalFieldsAndPrompts(t *testing.T) {
 		t.Errorf("cut reasons = [%q, %q]", runs[0].Cut[0].Why, runs[0].Cut[1].Why)
 	}
 
-	// Confirmed verdict omitting optional title/path/line/problem keeps the lead and
-	// falls back cleanly through readText to the check's original details (Audit #5661.5).
-	confirmEnv := &helperEnv{
-		work: work,
-		run:  &jobRun{out: newLogSink()},
-		h:    &auditHelpers{CLI: "claude", Model: "haiku"},
-		exec: func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
-			return json.RawMessage(`{"verdict":"confirmed","evidence":"a.go:2 confirms it","severity":"high"}`), 0.01, nil
+	// Confirmed verdicts omitting optional fields (all optional fields, only path/line
+	// while setting title/problem, rejected path with title, same path without line, or
+	// a different valid path without line) keep accurate locations through readText and
+	// ownFinding (Audit #5661.5, #5695.4, #5695.6).
+	if err := os.WriteFile(filepath.Join(work, "b.go"), []byte("package p\nfunc g() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		resp      string
+		wantTitle string
+		wantPath  string
+		wantLine  int
+		wantProb  string
+	}{
+		{
+			name:      "omit_all_optional",
+			resp:      `{"verdict":"confirmed","evidence":"a.go:2 confirms it","severity":"high"}`,
+			wantTitle: "Orig title", wantPath: "a.go", wantLine: 2, wantProb: "Orig problem",
 		},
-	}
-	confirmRuns := []helperRun{{
-		Check: "goals",
-		State: "done",
-		Leads: []panelLead{{ID: "goals.1", Title: "Orig title", Path: "a.go", Line: 2, Severity: "medium", Problem: "Orig problem"}},
-	}}
-	confirmEnv.secondReads(context.Background(), confirmRuns)
-	if len(confirmRuns[0].Leads) != 1 || !confirmRuns[0].Leads[0].Confirmed {
-		t.Fatalf("confirmed omitted-fields lead = %+v", confirmRuns[0])
-	}
-	gotTitle, gotPath, gotLine, gotProblem := readText(confirmRuns[0].Leads[0])
-	if gotTitle != "Orig title" || gotPath != "a.go" || gotLine != 2 || gotProblem != "Orig problem" {
-		t.Errorf("readText fallback = (%q, %q, %d, %q), want original lead fields", gotTitle, gotPath, gotLine, gotProblem)
+		{
+			name:      "title_and_problem_without_path_or_line",
+			resp:      `{"verdict":"confirmed","evidence":"a.go:2 confirms it","severity":"high","title":"New title","problem":"New problem"}`,
+			wantTitle: "New title", wantPath: "a.go", wantLine: 2, wantProb: "New problem",
+		},
+		{
+			name:      "rejected_path_with_new_title",
+			resp:      `{"verdict":"confirmed","evidence":"a.go:2 confirms it","severity":"high","title":"New title","path":"nonexistent.go","line":9}`,
+			wantTitle: "New title", wantPath: "a.go", wantLine: 2, wantProb: "Orig problem",
+		},
+		{
+			name:      "same_path_without_line",
+			resp:      `{"verdict":"confirmed","evidence":"a.go:2 confirms it","severity":"high","title":"New title","path":"a.go"}`,
+			wantTitle: "New title", wantPath: "a.go", wantLine: 2, wantProb: "Orig problem",
+		},
+		{
+			name:      "different_path_without_line",
+			resp:      `{"verdict":"confirmed","evidence":"b.go confirms it","severity":"high","title":"New title","path":"b.go"}`,
+			wantTitle: "New title", wantPath: "b.go", wantLine: 0, wantProb: "Orig problem",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			confirmEnv := &helperEnv{
+				work: work,
+				run:  &jobRun{out: newLogSink()},
+				h:    &auditHelpers{CLI: "claude", Model: "haiku"},
+				exec: func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+					return json.RawMessage(tc.resp), 0.01, nil
+				},
+			}
+			confirmRuns := []helperRun{{
+				Check: "goals",
+				State: "done",
+				Leads: []panelLead{{ID: "goals.1", Title: "Orig title", Path: "a.go", Line: 2, Severity: "medium", Problem: "Orig problem"}},
+			}}
+			confirmEnv.secondReads(context.Background(), confirmRuns)
+			if len(confirmRuns[0].Leads) != 1 || !confirmRuns[0].Leads[0].Confirmed {
+				t.Fatalf("confirmed lead = %+v", confirmRuns[0])
+			}
+			gotTitle, gotPath, gotLine, gotProblem := readText(confirmRuns[0].Leads[0])
+			if gotTitle != tc.wantTitle || gotPath != tc.wantPath || gotLine != tc.wantLine || gotProblem != tc.wantProb {
+				t.Errorf("readText = (%q, %q, %d, %q), want (%q, %q, %d, %q)", gotTitle, gotPath, gotLine, gotProblem, tc.wantTitle, tc.wantPath, tc.wantLine, tc.wantProb)
+			}
+			own := ownFinding(confirmRuns[0].Leads[0])
+			if own.title != tc.wantTitle || own.path != tc.wantPath || own.line != tc.wantLine || own.problem != tc.wantProb {
+				t.Errorf("ownFinding = (%q, %q, %d, %q), want (%q, %q, %d, %q)", own.title, own.path, own.line, own.problem, tc.wantTitle, tc.wantPath, tc.wantLine, tc.wantProb)
+			}
+		})
 	}
 
-	// 3. Prompt guidance: read-only tools only (no Bash), Glob fallback, external deps -> unsupported.
+	// 3. Prompt guidance: read-only tools only (no Bash), Glob fallback for bare filenames,
+	// external deps -> unsupported, and panelLeadSchema asks for full repo-relative paths.
 	rp := readPrompt(panelLead{ID: "goals.1", Title: "T", Path: "a.go", Line: 1, Severity: "low", Problem: "P"})
 	rbp := readBatchPrompt([]panelLead{{ID: "goals.1", Title: "T", Path: "a.go", Line: 1, Severity: "low", Problem: "P"}})
 	vp := verifyPrompt(map[string]any{"title": "T", "path": "a.go", "line": float64(1), "severity": "low", "problem": "P"})
 	vbp := verifyBatchPrompt([]string{"f1"}, []map[string]any{{"title": "T", "path": "a.go", "line": float64(1), "severity": "low", "problem": "P"}})
 	pp := env.panelPrompt("diff", "", "")
 	for name, p := range map[string]string{"readPrompt": rp, "readBatchPrompt": rbp, "verifyPrompt": vp, "verifyBatchPrompt": vbp} {
-		for _, want := range []string{"Read, Grep, Glob", "no shell/Bash tool", "use Glob", "Go module cache"} {
+		for _, want := range []string{"Read, Grep, Glob", "no shell/Bash tool", "bare filename", "use Glob", "Go module cache"} {
 			if !strings.Contains(p, want) {
 				t.Errorf("%s missing %q", name, want)
 			}
@@ -1536,9 +1583,12 @@ func TestSecondReadSchemaOptionalFieldsAndPrompts(t *testing.T) {
 	if !strings.Contains(pp, "Read, Grep, Glob") || !strings.Contains(pp, "no shell/Bash tool") {
 		t.Errorf("panelPrompt missing read-only tool notice")
 	}
+	if !strings.Contains(panelLeadSchema, "not a bare filename") {
+		t.Errorf("panelLeadSchema should tell checks not to emit bare filenames")
+	}
 }
 
-func TestLeadPathBareBasenameResolution(t *testing.T) {
+func TestLeadPathDoesNotRewriteBareBasenames(t *testing.T) {
 	work := t.TempDir()
 	outside := t.TempDir()
 	writeFile := func(base, rel, body string) {
@@ -1551,56 +1601,42 @@ func TestLeadPathBareBasenameResolution(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Unique nested file.
-	writeFile(work, "internal/core/unique_file.go", "l1\nl2\nl3\nl4\nl5\n")
-	// Root + nested same basename: root must win.
-	writeFile(work, "root_wins.go", "root\n")
-	writeFile(work, "sub/root_wins.go", "nested\n")
-	// Two files with same basename, only one changed in .waypoint-audit/diff/.
+	writeFile(work, "root_file.go", "root\n")
+	writeFile(work, "pkg/a/handler.go", "l1\nl2\nl3\n")
+	writeFile(work, "internal/config.go", "cfg\n")
 	writeFile(work, "pkg/a/changed_one.go", "a\n")
 	writeFile(work, "pkg/b/changed_one.go", "b1\nb2\nb3\n")
 	writeFile(work, auditChangeDir+"/diff/pkg/b/changed_one.go.diff", "+b2\n")
-	// Two files with same basename, neither changed -> ambiguous.
-	writeFile(work, "pkg/a/ambig.go", "a\n")
-	writeFile(work, "pkg/b/ambig.go", "b\n")
-	// Two files with same basename, BOTH changed -> still ambiguous.
-	writeFile(work, "pkg/a/both_changed.go", "a\n")
-	writeFile(work, "pkg/b/both_changed.go", "b\n")
-	writeFile(work, auditChangeDir+"/diff/pkg/a/both_changed.go.diff", "+a\n")
-	writeFile(work, auditChangeDir+"/diff/pkg/b/both_changed.go.diff", "+b\n")
-	// Root directory with nested file of same name -> dir must not resolve to nested file.
+	writeFile(work, "vendor/example/foo.go", "vendored\n")
 	if err := os.MkdirAll(filepath.Join(work, "pkgdir"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(work, "other/pkgdir", "not a dir\n")
-	// Deleted changed file with a surviving namesake elsewhere must NOT resolve to
-	// the surviving namesake (Audit #5661.2).
-	writeFile(work, "pkg/b/deleted_handler.go", "surviving\n")
-	writeFile(work, auditChangeDir+"/diff/pkg/a/deleted_handler.go.diff", "-old\n")
-	// Escaping symlink with unique basename — also add a tier-1 diff entry so
-	// isRegularInRoot's root.Stat confinement guard is directly exercised (Audit #5661.8).
 	writeFile(outside, "secret.go", "secret\n")
-	if err := os.Symlink(filepath.Join(outside, "secret.go"), filepath.Join(work, "pkg/a/secret.go")); err != nil {
+	if err := os.Symlink(filepath.Join(outside, "secret.go"), filepath.Join(work, "secret.go")); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(work, auditChangeDir+"/diff/pkg/a/secret.go.diff", "+secret\n")
 
+	// leadPath must validate exact repo-relative paths and NEVER silently rewrite a
+	// bare filename onto a nested, diff-matched, or vendored namesake (Audit #5695.1/2/3/5).
 	cases := []struct {
 		in      string
 		want    string
 		wantHow int
 	}{
-		{"unique_file.go", "internal/core/unique_file.go", leadPathOK},
-		{"./unique_file.go", "internal/core/unique_file.go", leadPathOK},
-		{"root_wins.go", "root_wins.go", leadPathOK},
-		{"changed_one.go", "pkg/b/changed_one.go", leadPathOK},
-		{"deleted_handler.go", "", leadPathMissing},
-		{"ambig.go", "", leadPathMissing},
-		{"both_changed.go", "", leadPathMissing},
+		{"root_file.go", "root_file.go", leadPathOK},
+		{"./root_file.go", "root_file.go", leadPathOK},
+		{"pkg/a/handler.go", "pkg/a/handler.go", leadPathOK},
+		{auditChangeDir + "/diff/pkg/b/changed_one.go.diff", "pkg/b/changed_one.go", leadPathCopy},
+		{"handler.go", "", leadPathMissing},
+		{"./handler.go", "", leadPathMissing},
+		{"config.go", "", leadPathMissing},
+		{"changed_one.go", "", leadPathMissing},
+		{"foo.go", "", leadPathMissing},
 		{"pkgdir", "", leadPathMissing},
 		{"pkgdir/", "", leadPathMissing},
 		{"secret.go", "", leadPathMissing},
-		{"wrong/unique_file.go", "", leadPathMissing},
+		{"../outside.go", "", leadPathOutside},
 	}
 	for _, tc := range cases {
 		got, how := leadPath(work, tc.in)
@@ -1609,22 +1645,22 @@ func TestLeadPathBareBasenameResolution(t *testing.T) {
 		}
 	}
 
-	// End-to-end through pruneLeads: bare basename resolves to full path and validates line count.
+	// Through pruneLeads: exact path keeps path and validated line; missing bare
+	// filename keeps no path/line and retains the "isn't a file in the checkout" note.
 	kept, cut, why := pruneLeads(work, []rawLead{
-		{Title: "valid line", Path: "unique_file.go", Line: 4, Severity: "high", Problem: "bug"},
-		{Title: "line past end", Path: "changed_one.go", Line: 99, Severity: "medium", Problem: "bug"},
-		{Title: "ambiguous", Path: "ambig.go", Line: 1, Severity: "low", Problem: "bug"},
+		{Title: "exact", Path: "pkg/a/handler.go", Line: 2, Severity: "high", Problem: "bug"},
+		{Title: "bare missing", Path: "handler.go", Line: 2, Severity: "medium", Problem: "bug"},
+		{Title: "bare changed", Path: "changed_one.go", Line: 2, Severity: "low", Problem: "bug"},
 	})
 	if len(cut) != 0 || why != "" || len(kept) != 3 {
 		t.Fatalf("pruneLeads: kept=%d cut=%d why=%q", len(kept), len(cut), why)
 	}
-	if kept[0].Path != "internal/core/unique_file.go" || kept[0].Line != 4 {
-		t.Errorf("resolved unique lead = %+v, want internal/core/unique_file.go:4", kept[0])
+	if kept[0].Path != "pkg/a/handler.go" || kept[0].Line != 2 {
+		t.Errorf("exact lead = %+v, want pkg/a/handler.go:2", kept[0])
 	}
-	if kept[1].Path != "pkg/b/changed_one.go" || kept[1].Line != 0 {
-		t.Errorf("resolved changed lead = %+v, want pkg/b/changed_one.go:0", kept[1])
-	}
-	if kept[2].Path != "" || !strings.Contains(kept[2].Problem, "ambig.go") {
-		t.Errorf("ambiguous lead = %+v, want empty path with note", kept[2])
+	for _, idx := range []int{1, 2} {
+		if kept[idx].Path != "" || kept[idx].Line != 0 || !strings.Contains(kept[idx].Problem, "isn't a file in the checkout") {
+			t.Errorf("bare lead %d = %+v, want empty path/line with missing-file note", idx, kept[idx])
+		}
 	}
 }

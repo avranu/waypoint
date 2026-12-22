@@ -1115,7 +1115,7 @@ const AuditSchema = `{"type":"object","additionalProperties":false,"required":["
 	`"summary":{"type":"string","description":"Two or three sentences: what you read and what you found."},` +
 	`"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","path","line","severity","problem","confirm","refers_to"],"properties":{` +
 	`"title":{"type":"string","description":"One line: the defect."},` +
-	`"path":{"type":"string","description":"The file, relative to the repository's root."},` +
+	`"path":{"type":"string","description":"The full file path relative to the repository's root (not a bare filename)."},` +
 	`"line":{"type":"integer","description":"The line the defect is on (0 if it has none)."},` +
 	`"severity":{"type":"string","enum":["critical","high","medium","low"]},` +
 	`"problem":{"type":"string","description":"What goes wrong, and when: the input or sequence of events that sets it off."},` +

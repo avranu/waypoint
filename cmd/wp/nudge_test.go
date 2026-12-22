@@ -206,6 +206,7 @@ func TestNudgeIsFast(t *testing.T) {
 // Big reads: a whole-file Read, cat or wide sed of a large file gets a note;
 // small files, limited reads and piped cats stay quiet.
 func TestBigReadNudges(t *testing.T) {
+	interactiveSession(t)
 	dir := t.TempDir()
 	write := func(name string, lines int) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("line of text\n", lines)), 0o600); err != nil {
