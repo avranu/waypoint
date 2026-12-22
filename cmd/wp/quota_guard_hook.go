@@ -587,17 +587,30 @@ func (c *cli) takeGuardTrips() (trips []guardTrip, putBack func()) {
 }
 
 const (
+	// guardLiveActive matches the server pulse's 3-minute active-session window.
 	guardLiveActive = 3 * time.Minute
+	// guardLiveMaxAge is 20x past guardLiveActive; .live files are ephemeral
+	// pulse snapshots rewritten on the next tool call, so older ones are safe
+	// to unlink.
 	guardLiveMaxAge = time.Hour
-	burnStateMaxAge = 7 * 24 * time.Hour
-	burnPruneEvery  = time.Hour
-	burnPruneStamp  = "burn-prune.stamp"
+	// guardSessionCap bounds the number of active sessions sent in one pulse.
+	guardSessionCap = 200
+	// burnStateMaxAge aligns with cronMaxAge (8 days: Claude Code's 7-day cron
+	// expiry plus 1 day slack) so pruning never undercuts cron retention. Files
+	// with unexpired crons, pending deferred prompt outcomes, or an active stop
+	// on an existing transcript are still preserved beyond this age.
+	burnStateMaxAge = cronMaxAge
+	// burnPruneEvery amortizes full burn/ sweeps to at most once per hour.
+	burnPruneEvery = time.Hour
+	burnPruneStamp = "burn-prune.stamp"
 )
 
 // guardSessions is every session that counted spend in the last 3 minutes.
 // Along the way it prunes stale *.live files older than guardLiveMaxAge and,
-// rate-limited to once per burnPruneEvery, sweeps expired burn/*.json,
-// burn/*.ci.json, and orphaned lock/temp/deferred files in burn/.
+// rate-limited to once per burnPruneEvery (sharing burn-prune.stamp with
+// maybePruneBurnDir so pulse and usageSync do not sweep twice in the same
+// hour), sweeps expired burn/*.json, burn/*.ci.json, and orphaned lock/temp/
+// deferred files in burn/.
 func (c *cli) guardSessions(now time.Time) []map[string]any {
 	if c.dir == "" {
 		return nil
@@ -607,7 +620,7 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 	if err != nil {
 		return nil
 	}
-	pruneAll := sweepDue(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery)
+	pruneAll := claimSweepWindow(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery)
 	var out []map[string]any
 	for _, e := range ents {
 		if e.IsDir() {
@@ -624,7 +637,7 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 				_ = os.Remove(filepath.Join(burnDir, name))
 				continue
 			}
-			if age > guardLiveActive || len(out) >= 200 {
+			if age > guardLiveActive || len(out) >= guardSessionCap {
 				continue
 			}
 			var l guardLive
@@ -642,7 +655,8 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 }
 
 // maybePruneBurnDir removes expired files in <c.dir>/burn/ at most once per
-// burnPruneEvery, sharing the stamp with guardSessions.
+// burnPruneEvery, sharing burn-prune.stamp with guardSessions so pulse and
+// usageSync coordinate on a single hourly sweep.
 func (c *cli) maybePruneBurnDir(now time.Time) {
 	if c == nil || c.dir == "" {
 		return
@@ -651,7 +665,7 @@ func (c *cli) maybePruneBurnDir(now time.Time) {
 	if _, err := os.Stat(burnDir); err != nil {
 		return
 	}
-	if !sweepDue(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery) {
+	if !claimSweepWindow(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery) {
 		return
 	}
 	ents, err := os.ReadDir(burnDir)
@@ -674,37 +688,92 @@ func (c *cli) maybePruneBurnDir(now time.Time) {
 
 func pruneBurnEntry(burnDir string, e os.DirEntry, now time.Time) {
 	name := e.Name()
-	var maxAge time.Duration
-	var checkLock string
+	path := filepath.Join(burnDir, name)
 	switch {
-	case strings.HasPrefix(name, ".tmp-"):
-		maxAge = staleTempMaxAge
 	case strings.HasSuffix(name, ".ci.json"):
-		maxAge = burnStateMaxAge
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= burnStateMaxAge {
+			return
+		}
+		// Keep seen CI findings while the session's burn state is still active.
+		statePath := filepath.Join(burnDir, strings.TrimSuffix(name, ".ci.json")+".json")
+		if fi, err := os.Lstat(statePath); err == nil && now.Sub(fi.ModTime()) <= burnStateMaxAge {
+			return
+		}
+		_ = os.Remove(path)
 	case strings.HasSuffix(name, ".json"):
-		maxAge = burnStateMaxAge
-		checkLock = filepath.Join(burnDir, name+".lock")
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= burnStateMaxAge {
+			return
+		}
+		if !burnStatePrunable(path, strings.TrimSuffix(name, ".json"), now) {
+			return
+		}
+		_ = os.Remove(path)
 	case strings.HasSuffix(name, ".json.tmp"):
-		maxAge = guardLiveMaxAge
-		checkLock = filepath.Join(burnDir, strings.TrimSuffix(name, ".tmp")+".lock")
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= guardLiveMaxAge {
+			return
+		}
+		if burnLockFresh(strings.TrimSuffix(path, ".tmp")+".lock", now) {
+			return
+		}
+		_ = os.Remove(path)
 	case strings.HasSuffix(name, ".json.lock"):
-		maxAge = guardLiveMaxAge
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= guardLiveMaxAge {
+			return
+		}
+		_ = os.Remove(path)
 	case strings.Contains(name, ".json"+guardDeferredMark):
-		maxAge = burnStateMaxAge
-	default:
-		return
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= burnStateMaxAge {
+			return
+		}
+		base, _, ok := strings.Cut(name, guardDeferredMark)
+		if !ok {
+			return
+		}
+		basePath := filepath.Join(burnDir, base)
+		if burnLockFresh(basePath+".lock", now) {
+			return
+		}
+		// Keep pending deferred prompt outcomes while the session's state or
+		// transcript still exists so they are drained on the next lock hold.
+		if _, err := os.Lstat(basePath); err == nil {
+			return
+		}
+		if transcriptOfSession(strings.TrimSuffix(base, ".json")) != "" {
+			return
+		}
+		_ = os.Remove(path)
 	}
-	info, err := e.Info()
-	if err != nil || !info.Mode().IsRegular() {
-		return
+}
+
+// burnStatePrunable reports whether an aged burn/<session>.json file is safe
+// to delete without losing live session guard/budget stops, unexpired crons,
+// or pending deferred prompt outcomes.
+func burnStatePrunable(path, session string, now time.Time) bool {
+	if burnLockFresh(path+".lock", now) {
+		return false
 	}
-	if now.Sub(info.ModTime()) <= maxAge {
-		return
+	var st burnState
+	if readJSON(path, &st) == nil {
+		if len(pruneGuardCrons(st.Crons, now)) > 0 {
+			return false
+		}
+		if (st.Guard != nil && st.Guard.Stopped != "") || st.BudgetSaid || st.BudgetStopped {
+			if transcriptOfSession(session) != "" {
+				return false
+			}
+		}
 	}
-	if checkLock != "" && burnLockFresh(checkLock, now) {
-		return
+	if files, _ := pendingGuardPrompts(path); len(files) > 0 {
+		if transcriptOfSession(session) != "" {
+			return false
+		}
 	}
-	_ = os.Remove(filepath.Join(burnDir, name))
+	return true
 }
 
 func burnLockFresh(lockPath string, now time.Time) bool {

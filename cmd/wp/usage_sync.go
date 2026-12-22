@@ -73,6 +73,7 @@ type usageSyncResult struct {
 	Skipped       int64            `json:"skipped"`
 	Unknown       map[string]int64 `json:"unknown,omitempty"`
 	Inventory     map[string]int   `json:"inventory,omitempty"`
+	Pruned        int              `json:"pruned,omitempty"`                    // dead usage-state entries dropped after grace window
 	SharedIDs     int64            `json:"messages_in_several_files,omitempty"` // dry runs: the same message in two files
 	Elapsed       string           `json:"elapsed"`
 	// Archive: the transcript archive upload (WP-1466); ArchiveError when it
@@ -105,11 +106,19 @@ var (
 const (
 	usageStateFile = "usage-state.json"
 	inventoryEvery = 12 * time.Hour
+	// usageMissingGrace requires a transcript to be confirmed absent on disk
+	// across separate syncs spanning at least 24 hours before its saved offset
+	// is dropped, protecting against transient unmounts or file moves.
+	usageMissingGrace = 24 * time.Hour
 )
+
+// usageNow is the clock for usage-state grace checks (swapped in tests).
+var usageNow = time.Now
 
 // usageState is wp's memory of what was uploaded.
 type usageState struct {
 	Files        map[string]*usageFileState `json:"files"`
+	Missing      map[string]int64           `json:"missing,omitempty"` // path -> unix seconds first seen absent
 	InventoryAt  int64                      `json:"inventory_at,omitempty"`
 	InventorySum string                     `json:"inventory_sum,omitempty"`
 }
@@ -125,31 +134,72 @@ func loadUsageState(dir string) usageState {
 	return s
 }
 
-// pruneUsageState drops entries from st.Files whose transcript is confirmed
-// absent on disk (neither the .jsonl nor its .jsonl.gz nor, for Antigravity,
-// its sibling transcript exists). Non-ENOENT errors and relative paths are
-// preserved so active/compressed transcripts and transient I/O errors are
-// never dropped.
-func pruneUsageState(st *usageState, live map[string]bool) int {
-	if st == nil || len(st.Files) == 0 {
-		return 0
+// antigravitySiblingTranscript returns the companion Antigravity transcript
+// path (transcript.jsonl <-> transcript_full.jsonl) for logical, or "" for
+// other transcript names.
+func antigravitySiblingTranscript(logical string) string {
+	switch filepath.Base(logical) {
+	case "transcript.jsonl":
+		return filepath.Join(filepath.Dir(logical), "transcript_full.jsonl")
+	case "transcript_full.jsonl":
+		return filepath.Join(filepath.Dir(logical), "transcript.jsonl")
 	}
-	pruned := 0
+	return ""
+}
+
+// pruneUsageState tracks entries in st.Files whose transcript is confirmed
+// absent on disk (neither the .jsonl nor its .jsonl.gz nor, for Antigravity,
+// its sibling transcript exists) and drops them once they remain absent for at
+// least usageMissingGrace. Non-ENOENT errors and relative paths are preserved
+// so active/compressed transcripts and transient I/O errors are never dropped.
+// Returns the count of dropped entries and whether st changed.
+func pruneUsageState(st *usageState, live map[string]bool, now time.Time) (pruned int, dirty bool) {
+	if st == nil {
+		return 0, false
+	}
+	nowUnix := now.Unix()
+	graceSec := int64(usageMissingGrace / time.Second)
 	for p, s := range st.Files {
 		if p == "" || s == nil {
 			delete(st.Files, p)
+			delete(st.Missing, p)
 			pruned++
+			dirty = true
 			continue
 		}
-		if live[p] {
+		if live[p] || !usageTranscriptMissing(p) {
+			if _, had := st.Missing[p]; had {
+				delete(st.Missing, p)
+				dirty = true
+			}
 			continue
 		}
-		if usageTranscriptMissing(p) {
+		first, seen := st.Missing[p]
+		if !seen || first <= 0 || first > nowUnix {
+			if st.Missing == nil {
+				st.Missing = map[string]int64{}
+			}
+			st.Missing[p] = nowUnix
+			dirty = true
+			continue
+		}
+		if nowUnix-first >= graceSec {
 			delete(st.Files, p)
+			delete(st.Missing, p)
 			pruned++
+			dirty = true
 		}
 	}
-	return pruned
+	for p := range st.Missing {
+		if _, ok := st.Files[p]; !ok {
+			delete(st.Missing, p)
+			dirty = true
+		}
+	}
+	if len(st.Missing) == 0 {
+		st.Missing = nil
+	}
+	return pruned, dirty
 }
 
 // usageTranscriptMissing reports whether p is confirmed absent on disk: both
@@ -168,14 +218,7 @@ func usageTranscriptMissing(p string) bool {
 			return false
 		}
 	}
-	var sibling string
-	switch filepath.Base(logical) {
-	case "transcript.jsonl":
-		sibling = filepath.Join(filepath.Dir(logical), "transcript_full.jsonl")
-	case "transcript_full.jsonl":
-		sibling = filepath.Join(filepath.Dir(logical), "transcript.jsonl")
-	}
-	if sibling != "" {
+	if sibling := antigravitySiblingTranscript(logical); sibling != "" {
 		if _, err := os.Lstat(sibling); !errors.Is(err, os.ErrNotExist) {
 			return false
 		}
@@ -484,13 +527,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		}
 		// If an earlier sync already tracked the sibling file (transcript_full.jsonl
 		// vs transcript.jsonl), keep using that sibling to prevent double-counting.
-		var sibling string
-		switch filepath.Base(files[i].Path) {
-		case "transcript.jsonl":
-			sibling = filepath.Join(filepath.Dir(files[i].Path), "transcript_full.jsonl")
-		case "transcript_full.jsonl":
-			sibling = filepath.Join(filepath.Dir(files[i].Path), "transcript.jsonl")
-		}
+		sibling := antigravitySiblingTranscript(files[i].Path)
 		if sibling != "" && st.Files[sibling] != nil {
 			if fi, err := os.Lstat(sibling); err == nil && fi.Mode().IsRegular() {
 				files[i].Path = sibling
@@ -499,6 +536,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 				// counted under it, so its steps aren't counted again.
 				st.Files[files[i].Path] = agyMovedState(*st.Files[sibling])
 				delete(st.Files, sibling)
+				delete(st.Missing, sibling)
 			}
 		}
 	}
@@ -510,9 +548,9 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		seen[f.Path] = true
 		return dup
 	})
-	pruned := 0
+	stateDirty := false
 	if !o.DryRun {
-		pruned = pruneUsageState(&st, seen)
+		res.Pruned, stateDirty = pruneUsageState(&st, seen, usageNow())
 	}
 	if !o.OnlyFiles {
 		files = append(files, outdatedTranscripts(root, &st, files)...)
@@ -628,7 +666,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			ps := p.State
 			st.Files[p.File.Path] = &ps
 		}
-		if !o.DryRun && (len(pending) > 0 || (final && (pruned > 0 || inv != nil))) {
+		if !o.DryRun && (len(pending) > 0 || (final && (stateDirty || inv != nil))) {
 			if err := writeCompactJSON(filepath.Join(c.dir, usageStateFile), st); err != nil {
 				flushErr = err
 			}
@@ -710,7 +748,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 	}
 	release()
 	if !o.DryRun && c.dir != "" {
-		now := time.Now()
+		now := usageNow()
 		c.maybePruneBurnDir(now)
 		c.maybeSweepTempFiles(now)
 	}

@@ -476,14 +476,20 @@ func writeJSONBytes(path string, b []byte) error {
 }
 
 const (
-	staleTempMaxAge     = time.Hour
+	// staleTempMaxAge is well past any hook or CLI write timeout so in-flight
+	// atomic .tmp-* files are never touched, while SIGKILLed leftovers are
+	// reclaimed on the next hourly sweep.
+	staleTempMaxAge = time.Hour
+	// staleTempSweepEvery amortizes directory scans to at most once per hour.
 	staleTempSweepEvery = time.Hour
 	tmpSweepStampFile   = "tmp-sweep.stamp"
 )
 
-// sweepDue reports whether a periodic maintenance sweep guarded by stamp is
-// due at now, updating stamp's mtime to now when it returns true.
-func sweepDue(stamp string, now time.Time, interval time.Duration) bool {
+// claimSweepWindow checks whether a periodic maintenance sweep guarded by
+// stamp is due at now and, if so, claims the window by updating stamp's mtime
+// to now before returning true. A future stamp mtime (clock skew) is treated
+// as due so the window cannot stall indefinitely.
+func claimSweepWindow(stamp string, now time.Time, interval time.Duration) bool {
 	if fi, err := os.Stat(stamp); err == nil {
 		if age := now.Sub(fi.ModTime()); age >= 0 && age < interval {
 			return false
@@ -509,7 +515,7 @@ func (c *cli) maybeSweepTempFiles(now time.Time) {
 	if _, err := os.Stat(c.dir); err != nil {
 		return
 	}
-	if !sweepDue(filepath.Join(c.dir, tmpSweepStampFile), now, staleTempSweepEvery) {
+	if !claimSweepWindow(filepath.Join(c.dir, tmpSweepStampFile), now, staleTempSweepEvery) {
 		return
 	}
 	c.sweepTempFiles(now)
