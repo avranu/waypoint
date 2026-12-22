@@ -391,7 +391,7 @@ func (s *Service) linkOwnWork(ctx context.Context, t *tx, src forgeText, owned m
 // unless the link moved the issue (removing it then is a person's call).
 func (s *Service) takeBackLinks(ctx context.Context, t *tx, src forgeText, owned map[int64]*mentionHit) (int, error) {
 	rows, err := t.QueryContext(ctx, `SELECT el.id, el.issue_id, i.project_id FROM external_links el JOIN issues i ON i.id = el.issue_id
-		WHERE el.url = ? AND el.kind = ? AND el.via NOT IN ('', 'added') AND el.mirror = 0 AND el.moved_to IS NULL`, src.item.URL, src.kind)
+		WHERE el.url = ? AND el.kind = ? AND el.via NOT IN ('', 'added', 'reconcile') AND el.mirror = 0 AND el.moved_to IS NULL`, src.item.URL, src.kind)
 	if err != nil {
 		return 0, err
 	}

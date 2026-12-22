@@ -179,7 +179,7 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		if h.State != heldVerified {
 			return s.heldWait(ctx, b, pr, r)
 		}
-		if isLiveSessionWait(b.Wait) {
+		if isLiveSessionWait(b.Wait) || isPROverlapWait(b.Wait) {
 			return true
 		}
 		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was checked, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
@@ -207,7 +207,7 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			if h.State != heldAsked {
 				return s.heldWait(ctx, b, pr, r)
 			}
-			if isLiveSessionWait(b.Wait) {
+			if isLiveSessionWait(b.Wait) || isPROverlapWait(b.Wait) {
 				return true
 			}
 			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
@@ -1195,6 +1195,19 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 			h.State = heldVerified
 		}
 		s.deferToLiveSession(ctx, b, pr, "held", who)
+		return
+	}
+	if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+		if approved {
+			h.State = heldAsked
+		} else {
+			h.State = heldVerified
+		}
+		wait := "waiting for PR overlap reconciliation"
+		if otherNum > 0 {
+			wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+		}
+		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitHeldSource, SourceID: b.ID,

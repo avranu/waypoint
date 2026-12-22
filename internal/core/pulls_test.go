@@ -537,7 +537,26 @@ func newPREnv(t *testing.T, kind string) *prEnv {
 		t.Fatal(err)
 	}
 	e.s.Wait()
-	return &prEnv{env: e, fg: fg, llm: llm, f: f, p: p, repo: r}
+	pe := &prEnv{env: e, fg: fg, llm: llm, f: f, p: p, repo: r}
+	// The fakes serve one diff for every pull request, so any two of them
+	// look like a high-severity overlap. Only the PR overlap tests
+	// (newOverlapEnv) want the proactive reconciliation that follows.
+	pe.setPROverlapReconcile(false)
+	return pe
+}
+
+// setPROverlapReconcile turns the project's proactive PR overlap detection on or off.
+func (e *prEnv) setPROverlapReconcile(on bool) {
+	e.t.Helper()
+	cur, err := e.s.projectByID(e.ctx, e.s.db.R, e.p.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	st := cur.Settings
+	st.NoPROverlapReconcile = !on
+	if _, err := e.s.UpdateProject(e.ctx, e.admin, e.p.Key, ProjectInput{Settings: &st}); err != nil {
+		e.t.Fatal(err)
+	}
 }
 
 // diffPlus is sampleDiff with one more file, so a head carrying it changes
@@ -568,7 +587,7 @@ func (pe *prEnv) pullHook(action string, pr ForgePR) {
 		"pull_request": map[string]any{
 			"number": pr.Number, "title": pr.Title, "body": pr.Body, "html_url": "https://git.example.com/me/app/pulls/" + fmt.Sprint(pr.Number),
 			"state": map[bool]string{true: "closed", false: "open"}[pr.State == "closed" || pr.State == "merged"], "merged": pr.State == "merged", "draft": pr.State == "draft",
-			"user": map[string]string{"login": pr.Author}, "head": map[string]any{"ref": pr.HeadRef, "sha": pr.HeadSHA, "repo": map[string]string{"full_name": headRepo}}, "base": map[string]string{"ref": "main"},
+			"user": map[string]string{"login": pr.Author}, "head": map[string]any{"ref": pr.HeadRef, "sha": pr.HeadSHA, "repo": map[string]string{"full_name": headRepo}}, "base": map[string]string{"ref": cmp(pr.BaseRef, "main")},
 		},
 		"repository": map[string]any{"full_name": "me/app"},
 	}

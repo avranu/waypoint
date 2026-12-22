@@ -73,6 +73,13 @@ func newBabysitEnvOn(t *testing.T, kind string) *bsEnv {
 	return &bsEnv{shipEnv: se, agent: &agent}
 }
 
+// newOverlapEnv is a babysit env with proactive PR overlap reconciliation on.
+func newOverlapEnv(t *testing.T) *bsEnv {
+	be := newBabysitEnv(t)
+	be.setPROverlapReconcile(true)
+	return be
+}
+
 // runnerOnline registers the admin's runner with Claude Code signed in.
 func (be *bsEnv) runnerOnline() {
 	yes := true

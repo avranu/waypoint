@@ -389,6 +389,8 @@ func (t *tx) heldJobWanted(ctx context.Context, o sweptJob) (bool, error) {
 	case "automation_step":
 		q = `SELECT EXISTS (SELECT 1 FROM automation_runs r JOIN runner_jobs j ON j.source_id = r.id
 			WHERE r.id = ? AND j.id = ? AND r.status IN ('queued', 'running', 'waiting'))`
+	case prReconcileSource:
+		q = `SELECT EXISTS (SELECT 1 FROM pr_overlaps WHERE id = ? AND runner_job_id = ? AND status IN ('queued', 'running', 'applying'))`
 	default:
 		return false, nil
 	}

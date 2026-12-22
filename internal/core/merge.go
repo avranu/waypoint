@@ -365,6 +365,11 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	} else if why != "" {
 		no("%s", why)
 	}
+	if why, err := s.mergeOverlapHold(ctx, pr); err != nil {
+		unread("read whether a PR overlap reconciliation holds this merge", "whether a PR overlap reconciliation holds it couldn't be read", err)
+	} else if why != "" {
+		no("%s", why)
+	}
 	if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil && (b.State == BabysitResting || b.State == BabysitWatching) && isBabysitQuotaWait(b.Wait) {
 		r.Notes = append(r.Notes, b.Wait)
 	}

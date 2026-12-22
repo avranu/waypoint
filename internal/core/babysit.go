@@ -1867,6 +1867,16 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 						return
 					}
 				}
+				if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+					wait := "waiting for PR overlap reconciliation"
+					if otherNum > 0 {
+						wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+					}
+					if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: "+wait+".", babysitRoundsWithdrawn) {
+						s.setState(ctx, b, pr, BabysitWatching, wait)
+						return
+					}
+				}
 				var qin struct {
 					CLI string `json:"cli"`
 				}
@@ -2025,6 +2035,14 @@ afterQueuedJob:
 			s.deferToLiveSession(ctx, b, pr, "step", who)
 			return
 		}
+		if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+			wait := "waiting for PR overlap reconciliation"
+			if otherNum > 0 {
+				wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
+			return
+		}
 		if faults == nil && s.rerunForFlake(ctx, b, pr, failed) {
 			return
 		}
@@ -2043,6 +2061,14 @@ afterQueuedJob:
 			return
 		}
 		if periodic && !sync && b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait) {
+			return
+		}
+		if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+			wait := "waiting for PR overlap reconciliation"
+			if otherNum > 0 {
+				wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
 			return
 		}
 		s.settleHandoffs(ctx, b, pr, handoffFellBack)
@@ -2335,18 +2361,22 @@ func (s *Service) liveSessionOnPR(ctx context.Context, b *Babysit, pr *PullReque
 }
 
 func (s *Service) liveSessionOnPRQ(ctx context.Context, q kernel.Queryer, b *Babysit, pr *PullRequest) (who string, deferring bool) {
-	if b == nil || pr == nil {
+	if pr == nil {
 		return "", false
 	}
-	capped := (sameSHA(b.liveDeferSHA, pr.HeadSHA) && b.liveDeferAt > 0 && s.now().Sub(msTime(b.liveDeferAt)) >= liveSessionDeferMax) ||
-		(b.State == BabysitWatching && isLiveSessionWait(b.Wait) && sameSHA(b.HeadSHA, pr.HeadSHA) && !b.WaitSince.IsZero() && s.now().Sub(b.WaitSince) >= liveSessionDeferMax)
-	if capped {
-		if b.State == BabysitWatching && isLiveSessionWait(b.Wait) && !b.liveCapReleased {
-			b.liveCapReleased = true
-			babysitLiveSessionCapReleases.Inc()
-			s.log.InfoContext(ctx, "live-session deferral cap reached; releasing babysit", "pr", pr.ID, "babysit", b.ID, "head", short(pr.HeadSHA))
+	var ownerID, sessionID int64
+	if b != nil {
+		capped := (sameSHA(b.liveDeferSHA, pr.HeadSHA) && b.liveDeferAt > 0 && s.now().Sub(msTime(b.liveDeferAt)) >= liveSessionDeferMax) ||
+			(b.State == BabysitWatching && isLiveSessionWait(b.Wait) && sameSHA(b.HeadSHA, pr.HeadSHA) && !b.WaitSince.IsZero() && s.now().Sub(b.WaitSince) >= liveSessionDeferMax)
+		if capped {
+			if b.State == BabysitWatching && isLiveSessionWait(b.Wait) && !b.liveCapReleased {
+				b.liveCapReleased = true
+				babysitLiveSessionCapReleases.Inc()
+				s.log.InfoContext(ctx, "live-session deferral cap reached; releasing babysit", "pr", pr.ID, "babysit", b.ID, "head", short(pr.HeadSHA))
+			}
+			return "", false
 		}
-		return "", false
+		ownerID, sessionID = b.ownerID, b.sessionID
 	}
 	now := s.now()
 	cutoff := now.Add(-liveSessionFresh).UnixMilli()
@@ -2355,10 +2385,10 @@ func (s *Service) liveSessionOnPRQ(ctx context.Context, q kernel.Queryer, b *Bab
 		WHERE x.ended_at IS NULL AND x.state = 'working' AND x.last_seen_at >= ?
 			AND NOT EXISTS (
 				SELECT 1 FROM runner_jobs j
-				WHERE j.id = x.runner_job AND j.source IN (?, ?) AND j.kind != ?
+				WHERE j.id = x.runner_job AND j.source IN (?, ?, ?) AND j.kind != ?
 			)
 			AND (
-				x.user_id = ?
+				(? != 0 AND x.user_id = ?)
 				OR EXISTS (
 					SELECT 1 FROM users u
 					WHERE u.id = x.user_id AND u.disabled = 0
@@ -2403,12 +2433,12 @@ func (s *Service) liveSessionOnPRQ(ctx context.Context, q kernel.Queryer, b *Bab
 			)
 		ORDER BY x.last_seen_at DESC`,
 		cutoff,
-		babysitSource, babysitHeldSource, JobAudit,
-		b.ownerID, pr.ForgeID, pr.Repo,
+		babysitSource, babysitHeldSource, prReconcileSource, JobAudit,
+		ownerID, ownerID, pr.ForgeID, pr.Repo,
 		pr.HeadRef, pr.HeadRef, pr.Repo, pr.Repo, pr.Repo,
-		b.sessionID, pr.HeadRef, pr.Repo, pr.Number, pr.URL, pr.URL,
-		b.sessionID, pr.HeadRef, pr.Repo, pr.Number, pr.URL, pr.URL,
-		pr.ID, now.UnixMilli(), b.sessionID, pr.HeadRef)
+		sessionID, pr.HeadRef, pr.Repo, pr.Number, pr.URL, pr.URL,
+		sessionID, pr.HeadRef, pr.Repo, pr.Number, pr.URL, pr.URL,
+		pr.ID, now.UnixMilli(), sessionID, pr.HeadRef)
 	if err != nil {
 		return "", false
 	}
@@ -2498,6 +2528,18 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	}
 	if pr.Outside {
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
+		return
+	}
+	if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+		wait := "waiting for PR overlap reconciliation"
+		if otherNum > 0 {
+			wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+		}
+		if b.early != nil {
+			b.early.outcome, b.early.wait = roundHeld, wait
+			return
+		}
+		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
 	}
 	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {

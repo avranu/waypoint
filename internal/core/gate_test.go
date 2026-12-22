@@ -67,6 +67,7 @@ type shipForge struct {
 	bodyEdits      []string
 	baseEdits      []string
 	baseErr        error
+	baseTries      int
 	brs            []ForgeBranch
 	brErr          error
 	afterTitleEdit func(title string)

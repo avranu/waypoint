@@ -150,6 +150,7 @@ func (s *Service) schedule() []scheduled {
 		bg(scheduled{name: "prep trials", every: fiveMin, run: s.RunPrepTrials}),
 		bg(scheduled{name: "session facts", every: fiveMin, run: s.RunSessionFacts}),
 		bg(scheduled{name: "periodic reviews", every: fiveMin, run: s.CheckPeriodicReviews}),
+		bg(scheduled{name: "PR overlaps", every: fiveMin, run: s.CheckPROverlaps, atStart: true}),
 
 		scheduled{name: "runners", every: halfMin, run: s.CheckRunners, atStart: true},
 		scheduled{name: "auto question notices", every: halfMin, run: s.NotifyAutoQuestions, atStart: true},

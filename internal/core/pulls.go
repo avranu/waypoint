@@ -534,6 +534,9 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 		if len(history) > 0 && attached != 0 {
 			t.emit(&Event{Kind: EvPRActivity, ProjectID: attached, New: history[len(history)-1].kind, Data: map[string]any{"pr_id": pr.ID}})
+		} else if old != nil && live && old.BaseRef != "" && pr.BaseRef != "" && old.BaseRef != pr.BaseRef && attached != 0 {
+			// A read that names no base is not a retarget.
+			t.emit(&Event{Kind: EvPRActivity, ProjectID: attached, New: "edited", Data: map[string]any{"pr_id": pr.ID}})
 		}
 		if fire && live {
 			for _, l := range addedLabels(old, pr) {
