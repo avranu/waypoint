@@ -666,6 +666,21 @@ func openHeadTime(bp *beforePR, headSHA string) int64 {
 	return bp.HeadTime
 }
 
+// structuredReviewRequiredKey reports the first task key on this held ship
+// (r.key or bp.Also) whose structured workflow fell back to mandatory full
+// pre-PR review, or "" if none does.
+func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, bp *beforePR) string {
+	if r.issueID != 0 && s.structuredRequiresShipReview(ctx, r.issueID) {
+		return cmp(r.key, r.label())
+	}
+	for _, k := range bp.Also {
+		if id, err := s.resolveIssueID(ctx, s.db.R, k); err == nil && id != 0 && s.structuredRequiresShipReview(ctx, id) {
+			return strings.ToUpper(strings.TrimSpace(k))
+		}
+	}
+	return ""
+}
+
 // shipOpen opens the pull request as the ship's actor, or records that it
 // was opened and stopped, or held. done: nothing more is shipped.
 func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err error) {
@@ -747,7 +762,6 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 			in2.Body = strings.TrimSpace(in2.Body + "\n\n" + note)
 		}
 	} else {
-		in2.Review, in2.Reason = ShipSkip, in.why
 		lead := "without an adversarial review"
 		if ran {
 			lead = "before its adversarial review was settled"
@@ -755,6 +769,16 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		if !given {
 			lead = "without the adversarial review's findings being given to the session"
 		}
+		if reqKey := s.structuredReviewRequiredKey(ctx, r, bp); reqKey != "" && !isDirectPerson(actor) {
+			why := fmt.Sprintf("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", reqKey)
+			body := fmt.Sprintf("Waypoint did not open the pull request for %s %s — %s. %s.", cmp(bp.Branch, r.label()), lead, in.why, why)
+			if err := s.stopShipWith(ctx, r, in, body, "pull request not opened: pre-PR review required", why); err != nil {
+				return true, err
+			}
+			s.cancelEndedRoundNews(ctx, r.id, r)
+			return true, nil
+		}
+		in2.Review, in2.Reason = ShipSkip, in.why
 		in2.Body = strings.TrimSpace(body + "\n\nWaypoint opened this " + lead + ": " + in.why + ". Because its pre-PR adversarial review didn't complete, it was left unarmed and won't auto-merge." + panel)
 	}
 	again := in

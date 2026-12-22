@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // checkRound is the round a check audit belongs to (0: not a round's check).
@@ -505,7 +507,7 @@ func (s *Service) shipTried(ctx context.Context, round int64, key string, now in
 			next.ShipNext = now + shipWait(round, next.ShipTries, err).Milliseconds()
 			next.ShipErr = clipText(err.Error(), 500)
 			next.ShipRefused = shipRefused(err)
-			if !next.ShipTold && now-next.ShipFirst >= heldShipRetry.Milliseconds() {
+			if !next.ShipTold && !next.ShipRefused && now-next.ShipFirst >= heldShipRetry.Milliseconds() {
 				next.ShipTold, tell = true, true
 			}
 		}
@@ -554,8 +556,8 @@ var shipBudget = 5 * time.Minute
 const shipGiveUp = 24 * time.Hour
 
 // shipRefused says a failure of the ship won't pass by being tried again: the
-// forge refused the request (not authorised, not found, not valid), or what
-// the ship needs is gone.
+// forge refused the request (not authorised, not found, not valid), Waypoint
+// refused it on validation or policy (InvalidError), or what the ship needs is gone.
 func shipRefused(err error) bool {
 	if forgeSetupFault(err) != "" {
 		return true
@@ -564,7 +566,7 @@ func shipRefused(err error) bool {
 	if errors.As(err, &ae) {
 		return forgeRefusalStatus(ae.status) && !ae.limited
 	}
-	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound)
+	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) || kernel.IsInvalid(err)
 }
 
 // shipEnds ends a round whose ship failed for good (shipRefused), or has
@@ -589,7 +591,9 @@ func (s *Service) shipEnds(ctx context.Context, id int64, err error, last bool) 
 	why := forgeSaid(err)
 	body := "Waypoint did not open the pull request: the forge refused it: " + why + "."
 	title := "pull request not opened"
-	if !refused && spent {
+	if refused && kernel.IsInvalid(err) && forgeSetupFault(err) == "" {
+		body = "Waypoint did not open the pull request: " + strings.TrimSuffix(why, ".") + "."
+	} else if !refused && spent {
 		body = fmt.Sprintf("Waypoint gave up opening the pull request after trying for %d hours (%d tries). The last error: %s.", int(shipGiveUp.Hours()), bp.ShipTries, why)
 		title = "pull request not opened: gave up"
 	} else if !refused {

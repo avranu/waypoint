@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 func apiErr(status int, body string, hdr map[string]string) error {
@@ -50,6 +53,10 @@ func TestShipRefusedClassifiesForgeAnswers(t *testing.T) {
 		"tls":                   {fmt.Errorf("get: %w", &tls.CertificateVerificationError{}), true},
 		"200 with a login page": {fmt.Errorf("decode: %w", jerr), true},
 		"truncated body":        {fmt.Errorf("decode: %w", errors.New("unexpected EOF")), false},
+		"invalid policy":        {kernel.Invalid("Cannot skip adversarial review on WP-1"), true},
+		"wrapped invalid":       {fmt.Errorf("open: %w", kernel.Invalid("pre-ship quality gate blocked")), true},
+		"forge setup fault":     {&forgeSetupError{cause: "bad tls", err: errors.New("x")}, true},
+		"forge down":            {&forgeDownError{what: "down", then: "try again", err: errors.New("503")}, false},
 	} {
 		if got := shipRefused(tc.err); got != tc.want {
 			t.Errorf("%s: shipRefused = %v, want %v", name, got, tc.want)
@@ -84,4 +91,159 @@ func TestRecordPRRefusesNoNumber(t *testing.T) {
 	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE number = 0`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d pull requests recorded as #0 (%v)", n, err)
 	}
+}
+
+// WP-2688: an unreviewed held round for a task whose structured workflow fell
+// back to full pre-PR review must fail closed and stop immediately with an
+// actionable wp ship --review message instead of retrying ShipSkip for 24h.
+func TestHeldShipStopsImmediatelyWhenStructuredRequiresShipReview(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		endRun bool
+	}{
+		{name: "open run release", endRun: false},
+		{name: "ended run release", endRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLoopEnv(t, map[string]string{"": "critical"})
+			var pid int64
+			if err := e.s.db.R.QueryRow(`SELECT project_id FROM issues WHERE id = ?`, e.task.ID).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			now := e.s.nowMS()
+			e.exec(`INSERT INTO structured_stage_runs
+				(issue_id, project_id, stage_index, stage_id, stage_name, state, review_enabled, blind, max_rounds, reflexion_json, updated_at)
+				VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 1, 2, '[]', ?),
+				       (?, ?, 1, 'ship', 'Verify & Ship', ?, 0, 1, 1, '[]', ?)`,
+				e.task.ID, pid, StructuredStageFallback, now, e.task.ID, pid, StructuredStageWorking, now)
+			if !e.s.structuredRequiresShipReview(e.ctx, e.task.ID) {
+				t.Fatal("setup: expected structuredRequiresShipReview to be true")
+			}
+
+			r1 := e.review("Merge loses an update")
+			if tc.endRun {
+				e.exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'released' WHERE id = (SELECT run_id FROM work_log WHERE id = ?)`, e.clockNow().UnixMilli(), r1)
+				e.exec(`UPDATE work_log SET state = 'failed', reason = 'no report came back', ended_at = ? WHERE id = ?`, e.clockNow().UnixMilli(), r1)
+				e.tickAll(time.Minute)
+			} else {
+				e.tickAll(reviewRunMax + autopilotNothingRetry + time.Minute)
+			}
+			e.s.Wait()
+
+			if n := len(e.g.created); n != 0 {
+				t.Fatalf("opened %d PRs for structured-review-required task without review, want 0", n)
+			}
+			bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+			if bp == nil || bp.ShipStop == "" {
+				t.Fatalf("expected held ship to stop immediately, got bp=%+v", bp)
+			}
+			if !strings.Contains(bp.ShipStop, "wp ship --review") || !strings.Contains(bp.ShipStop, e.task.Key) {
+				t.Fatalf("ship_stop = %q, want task key %s and wp ship --review", bp.ShipStop, e.task.Key)
+			}
+			if bp.ShipTries != 0 {
+				t.Fatalf("ship_tries = %d, want 0 (stopped cleanly before retrying)", bp.ShipTries)
+			}
+			var title, body string
+			if err := e.s.db.R.QueryRow(`SELECT title, body FROM notifications WHERE title LIKE '%pull request not opened%' ORDER BY id DESC LIMIT 1`).Scan(&title, &body); err != nil {
+				t.Fatalf("expected stop notification: %v", err)
+			}
+			if !strings.Contains(body, "wp ship --review") {
+				t.Errorf("notice body = %q, want wp ship --review guidance", body)
+			}
+			if strings.Contains(body, "the forge refused it") {
+				t.Errorf("notice body = %q, must not mislabel policy stop as forge refusal", body)
+			}
+			if n := e.noticeCount("%pull request not opened%"); n != 1 {
+				t.Fatalf("told %d times, want 1", n)
+			}
+
+			// Subsequent ticks over several hours must not retry or re-notify.
+			for range 6 {
+				e.tickAll(31 * time.Minute)
+				e.s.Wait()
+			}
+			if n := len(e.g.created); n != 0 {
+				t.Fatalf("opened %d PRs after stop, want 0", n)
+			}
+			if n := e.noticeCount("%pull request not opened%"); n != 1 {
+				t.Fatalf("told %d times after subsequent ticks, want 1", n)
+			}
+			if n := e.noticeCount("Waypoint can't open%"); n != 0 {
+				t.Fatalf("sent %d retry notices, want 0", n)
+			}
+		})
+	}
+}
+
+// WP-2688: deterministic validation/policy rejections (InvalidError) from
+// OpenPullRequest are permanent refusals in shipRefused/shipEnds, stop on the
+// first try without a 24-hour retry loop, and are not mislabelled as "the forge
+// refused it" (unlike forgeSetupError).
+func TestShipEndsStopsOnInvalidErrorWithoutForgeLabel(t *testing.T) {
+	t.Run("OpenPullRequest InvalidError stops on first try", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		e.reviewedUntilShip()
+		var r1 int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&r1); err != nil {
+			t.Fatal(err)
+		}
+		// Add an active reviewed structured stage so OpenPullRequest rejects with
+		// kernel.Invalid via checkStructuredShipGateFor.
+		var pid int64
+		if err := e.s.db.R.QueryRow(`SELECT project_id FROM issues WHERE id = ?`, e.task.ID).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		e.exec(`INSERT INTO structured_stage_runs
+			(issue_id, project_id, stage_index, stage_id, stage_name, state, review_enabled, blind, max_rounds, reflexion_json, updated_at)
+			VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 0, 2, '[]', ?)`,
+			e.task.ID, pid, StructuredStageWorking, e.s.nowMS())
+
+		e.finishShip()
+
+		if n := len(e.g.created); n != 0 {
+			t.Fatalf("opened %d PRs, want 0", n)
+		}
+		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+		if bp == nil || bp.ShipStop == "" || !bp.ShipRefused || bp.ShipTries != 1 {
+			t.Fatalf("expected immediate permanent refusal on try 1, got bp=%+v", bp)
+		}
+		var body string
+		if err := e.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%pull request not opened%' ORDER BY id DESC LIMIT 1`).Scan(&body); err != nil {
+			t.Fatalf("expected stop notification: %v", err)
+		}
+		if !strings.Contains(body, "Cannot ship") {
+			t.Errorf("notice body = %q, want validation rejection reason", body)
+		}
+		if strings.Contains(body, "the forge refused it") {
+			t.Errorf("notice body = %q, must not say 'the forge refused it' for Waypoint validation error", body)
+		}
+		// Must not retry on later ticks.
+		for range 4 {
+			e.tickAll(31 * time.Minute)
+			e.s.Wait()
+		}
+		bp2 := roundBeforePR(e.ctx, e.s.db.R, r1)
+		if bp2.ShipTries != 1 {
+			t.Fatalf("ship_tries grew to %d after refusal, want 1", bp2.ShipTries)
+		}
+		if n := e.noticeCount("%pull request not opened%"); n != 1 {
+			t.Fatalf("told %d times, want 1", n)
+		}
+	})
+
+	t.Run("forgeSetupError keeps forge refusal wording", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update")
+		fsErr := &forgeSetupError{cause: "git.example: bad certificate", err: errors.New("x509")}
+		if !e.s.shipEnds(e.ctx, r1, fsErr, false) {
+			t.Fatal("shipEnds did not end round for forgeSetupError")
+		}
+		var body string
+		if err := e.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%pull request not opened%' ORDER BY id DESC LIMIT 1`).Scan(&body); err != nil {
+			t.Fatalf("expected stop notification: %v", err)
+		}
+		if !strings.Contains(body, "the forge refused it") {
+			t.Errorf("forgeSetupError notice body = %q, want 'the forge refused it'", body)
+		}
+	})
 }
