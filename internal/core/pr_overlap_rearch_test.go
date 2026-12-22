@@ -1620,3 +1620,120 @@ func TestPROverlapDismissRejectsFinalRecords(t *testing.T) {
 		}
 	}
 }
+
+// 5562.1: when an open pushed-stack request is attached and the held row
+// downgrades to StageApply (the child got stacked), that request has no "Clear
+// hold" choice, so it must be closed and replaced by one that does.
+func TestPROverlapHeldRetargetDowngradeRefilesClearHoldRequest(t *testing.T) {
+	be := newOverlapEnv(t)
+	ovID, reqID := heldRetargetNeedsPerson(t, be, 326, 327)
+
+	// The child gets stacked on the parent outside Waypoint.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = ? WHERE id = ?`, "feat-326", be.pr(327).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+
+	var status, stage string
+	var newReq int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage, coalesce(request_id, 0) FROM pr_overlaps WHERE id = ?`, ovID).Scan(&status, &stage, &newReq); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusNeedsPerson || stage != proverlap.StageApply {
+		t.Fatalf("after stacking status=%q stage=%q, want needs_person/apply", status, stage)
+	}
+	if newReq == 0 || newReq == reqID {
+		t.Fatalf("request id = %d (old %d), want a freshly filed request", newReq, reqID)
+	}
+	var oldState string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM requests WHERE id = ?`, reqID).Scan(&oldState); err != nil {
+		t.Fatal(err)
+	}
+	if oldState == RequestOpen {
+		t.Fatal("the stale pushed-stack request was left open")
+	}
+	req, err := be.s.GetRequest(be.ctx, be.admin, fmt.Sprintf("%d", newReq), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasClear := false
+	for _, q := range req.Questions {
+		for _, c := range q.Choices {
+			hasClear = hasClear || c.Label == overlapChoiceClearHold
+		}
+	}
+	if !hasClear {
+		t.Fatalf("fresh request lacks the %q choice: %+v", overlapChoiceClearHold, req.Questions)
+	}
+	// Answering it clears the hold.
+	if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", newReq), RequestDecision{Decision: "answer", Text: overlapChoiceClearHold}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status FROM pr_overlaps WHERE id = ?`, ovID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusDismissed {
+		t.Fatalf("after clear-hold answer status=%q, want dismissed", status)
+	}
+}
+
+// 5562.2: DismissPROverlap must wait for an in-flight retry retarget rather
+// than succeed while the irreversible forge call is still running.
+func TestPROverlapDismissWaitsForHeldRetargetRetry(t *testing.T) {
+	be := newOverlapEnv(t)
+	ovID, reqID := heldRetargetNeedsPerson(t, be, 328, 329)
+
+	be.sg.mu.Lock() // blocks EditPRBase after it counts the attempt
+	locked := true
+	defer func() {
+		if locked {
+			be.sg.mu.Unlock()
+		}
+	}()
+	if _, err := be.s.DecideRequest(be.ctx, be.admin, fmt.Sprintf("%d", reqID), RequestDecision{Decision: "answer", Text: overlapChoiceRetryRetarget}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		be.sg.sm.Lock()
+		tries := be.sg.baseTries
+		be.sg.sm.Unlock()
+		if tries > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("retry never reached the forge")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := be.s.DismissPROverlap(be.ctx, be.admin, ovID, "not needed")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("dismiss finished (err=%v) while the retarget was still in flight", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	be.sg.mu.Unlock()
+	locked = false
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("dismiss after retarget: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("dismiss never completed")
+	}
+	be.s.Wait()
+	var status string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status FROM pr_overlaps WHERE id = ?`, ovID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != PROverlapStatusDismissed {
+		t.Fatalf("status=%q, want dismissed", status)
+	}
+}

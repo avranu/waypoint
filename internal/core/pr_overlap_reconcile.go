@@ -669,11 +669,7 @@ func (s *Service) recoverHeldRetargetLocked(ctx context.Context, row *prOverlapR
 	reason := cmp(row.OutcomeNote, fmt.Sprintf("stacked #%d and #%d with held protected-file changes; human review needed", prA.Number, prB.Number))
 	s.escalatePushedStack(ctx, f, projectID, snap, prA, prB, parentID, childID, row.Decision, reason)
 	if childPR != nil && (!prEligibleForOverlap(parentPR) || (parentPR != nil && childPR.BaseRef == parentPR.HeadRef)) {
-		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET stage = ?, `+overlapDetachClosedRequestSQL+`, updated_at = ? WHERE id = ? AND status = ? AND stage = ?`,
-				proverlap.StageApply, RequestOpen, RequestOpen, s.nowMS(), row.ID, proverlap.StatusNeedsPerson, proverlap.StageHeldRetarget)
-			return err
-		}); err != nil {
+		if err := s.downgradeHeldRetargetToApply(ctx, row.ID, ""); err != nil {
 			s.log.WarnContext(ctx, "preserve held protected-file hold after recovery", "overlap", row.ID, "err", err)
 		}
 	}
