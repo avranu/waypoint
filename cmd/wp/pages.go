@@ -195,9 +195,23 @@ func (c *cli) pageRefIn(ref, project string) (int64, error) {
 		if id, terr := c.pageByTitle(ref); terr == nil {
 			return id, nil
 		}
+		if hint := c.designCodeHint(ref); hint != nil {
+			return 0, hint
+		}
 		return 0, err
 	}
 	return c.pageByTitle(ref)
+}
+
+func (c *cli) designCodeHint(ref string) error {
+	trimmed := strings.TrimSpace(ref)
+	if !designCodeRE.MatchString(trimmed) {
+		return nil
+	}
+	if c.cur != nil && designCmd.sub(c.cur.name) != nil {
+		return fmt.Errorf("%q is a design note code, not a page; try: wp design %s %s", ref, c.cur.name, trimmed)
+	}
+	return fmt.Errorf("%q is a design note code, not a page; try: wp design show %s", ref, trimmed)
 }
 
 // pageByTitle finds a page by its exact title (among pages you can see).
@@ -216,6 +230,9 @@ func (c *cli) pageByTitle(ref string) (int64, error) {
 	case 1:
 		return hits[0].ID, nil
 	case 0:
+		if hint := c.designCodeHint(ref); hint != nil {
+			return 0, hint
+		}
 		return 0, fmt.Errorf("no page titled %q; wp page ls %s finds similar ones", ref, ref)
 	}
 	var opts []string
@@ -423,6 +440,8 @@ var pageEditCmd = &command{
 
 func pageEdit(c *cli, args []string) error {
 	fs := c.flags()
+	project := fs.String("project", "", "project `PROJECT` for bare codes like PL13")
+	short(fs, "p", "project")
 	title := fs.String("title", "", "new `TITLE`")
 	body := fs.String("desc", "", "replace the body (`MARKDOWN`)")
 	short(fs, "d", "desc")
@@ -443,7 +462,7 @@ func pageEdit(c *cli, args []string) error {
 	if len(pos) == 0 {
 		return c.usage("which page? Give its number or title")
 	}
-	id, err := c.pageRef(joinArgs(pos))
+	id, err := c.pageRefIn(joinArgs(pos), *project)
 	if err != nil {
 		return err
 	}

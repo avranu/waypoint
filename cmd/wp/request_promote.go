@@ -82,7 +82,15 @@ func requestPromote(c *cli, args []string) error {
 	if *moment != "" {
 		payload["moment"] = *moment
 	}
-	raw, err := c.call("POST", "/api/v1/requests/"+esc(ref)+"/promote", payload)
+	homeHint := ""
+	if !strings.Contains(ref, ":") {
+		if sf.project != nil && *sf.project != "" {
+			homeHint = *sf.project
+		} else {
+			homeHint = c.homeProject()
+		}
+	}
+	raw, err := c.call("POST", c.requestRefPath(ref, "", homeHint, "/promote", nil), payload)
 	if err != nil {
 		return err
 	}

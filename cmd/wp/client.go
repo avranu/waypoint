@@ -38,6 +38,9 @@ func (e *apiError) Error() string {
 		}
 		return "not allowed"
 	}
+	if e.status == http.StatusBadGateway && (e.msg == "" || e.msg == "internal error" || strings.EqualFold(strings.TrimSpace(e.msg), "bad gateway")) {
+		return fmt.Sprintf("the server failed with HTTP %d on %s %s; its log has the cause (try: wp server log)", e.status, e.method, e.path)
+	}
 	if e.status >= 500 && (e.msg == "" || e.msg == "internal error") {
 		return fmt.Sprintf("the server failed with HTTP %d on %s %s; its log has the cause", e.status, e.method, e.path)
 	}

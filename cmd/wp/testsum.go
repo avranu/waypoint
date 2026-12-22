@@ -187,7 +187,7 @@ func (r *testResult) outcome() string {
 
 func cmdTestsum(c *cli, args []string) error {
 	fs := c.flags()
-	format := fs.String("format", "auto", "input `FORMAT`: auto, go, pytest, unittest or junit")
+	format := fs.String("format", "auto", "input `FORMAT`: auto, go, pytest, unittest, vitest or junit")
 	repeat := fs.Int("repeat", 0, "run CMD `N` times: which tests fail how often (flaky or broken)")
 	untilFail := fs.Bool("until-fail", false, "with --repeat, stop at the first failing run")
 	base := fs.String("base", "", "if tests fail, rerun them at `REF` in a temporary checkout (your tree is left alone): failing there too?")
@@ -213,9 +213,9 @@ func cmdTestsum(c *cli, args []string) error {
 		file, rest = rest[0], nil
 	}
 	switch *format {
-	case "auto", "go", "pytest", "unittest", "junit":
+	case "auto", "go", "pytest", "unittest", "vitest", "junit":
 	default:
-		return c.usage("--format is auto, go, pytest, unittest or junit")
+		return c.usage("--format is auto, go, pytest, unittest, vitest or junit")
 	}
 	repeatSet := *untilFail
 	fs.Visit(func(f *flag.Flag) { repeatSet = repeatSet || f.Name == "repeat" })
@@ -739,6 +739,10 @@ func detectTestFormat(data []byte) string {
 		return "junit"
 	case bytes.Contains(t, []byte(`"Action"`)) && bytes.HasPrefix(t, []byte("{")):
 		return "go"
+	case bytes.HasPrefix(t, []byte("{")) && bytes.Contains(t, []byte(`"testResults"`)) && bytes.Contains(t, []byte(`"numTotalTests"`)):
+		return "vitest"
+	case isVitestText(stripANSI(string(t))):
+		return "vitest"
 	case rePyTotal.Match(t):
 		return "pytest"
 	case reUnittest.Match(t):
@@ -763,6 +767,8 @@ func parseTestOutput(data []byte, format string) (res *testResult, f string, err
 		res = parsePytest(data)
 	case "unittest":
 		res = parseUnittest(data)
+	case "vitest":
+		res = parseVitest(data)
 	case "junit":
 		if res, err = parseJUnit(data); err != nil {
 			return nil, f, err
@@ -770,7 +776,7 @@ func parseTestOutput(data []byte, format string) (res *testResult, f string, err
 	default:
 		return nil, "", nil
 	}
-	if res.Passed+res.Failed+res.Skipped == 0 && len(res.Failures) == 0 && res.Units == 0 {
+	if res.Passed+res.Failed+res.Skipped == 0 && len(res.Failures) == 0 && res.Units == 0 && !res.NoneRan {
 		return nil, f, nil
 	}
 	return res, f, nil
@@ -1479,4 +1485,287 @@ func parseJUnit(data []byte) (*testResult, error) {
 	walk(root.junitSuite)
 	res.Units = len(suites)
 	return res, nil
+}
+
+var (
+	reVitestFiles        = lazyre.New(`(?m)^\s*Test Files\s+(.+)$`)
+	reVitestTests        = lazyre.New(`(?m)^\s*Tests\s+(.+)$`)
+	reVitestDuration     = lazyre.New(`(?m)^\s*Duration\s+([^(\n]+)`)
+	reVitestFailedBanner = lazyre.New(`(?m)^[⎯─-]{3,}\s*Failed (?:Tests|Suites)\s+\d+\s*[⎯─-]{3,}$`)
+	reVitestCount        = lazyre.New(`(\d+)\s+(failed|passed|skipped|todo)`)
+	reVitestTotalParen   = lazyre.New(`\((\d+)\)`)
+	reVitestFailHead     = lazyre.New(`^\s*FAIL\s+(.+?)\s*$`)
+	reVitestInlineFail   = lazyre.New(`^\s*[×✗]\s+(.+?)(?:\s+\d+(?:\.\d+)?m?s)?\s*$`)
+	reVitestLoc          = lazyre.New(`(?:❯\s+|at\s+(?:[^(\n]*\()?)([^\s():]+\.(?:[cm]?[jt]sx?|vue|svelte)):(\d+)`)
+	reVitestSep          = lazyre.New(`^[⎯─]{3,}`)
+	reVitestCodeFrame    = lazyre.New(`^\s*\d+\|`)
+	reVitestCaret        = lazyre.New(`^\s*\|?\s*\^+`)
+	reVitestDurMin       = lazyre.New(`(\d+)m\s*([\d.]+)s`)
+	reVitestDurMs        = lazyre.New(`([\d.]+)ms`)
+	reVitestDurSec       = lazyre.New(`([\d.]+)s`)
+)
+
+func isVitestText(plain string) bool {
+	if m := reVitestFiles.FindStringSubmatch(plain); m != nil && (reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
+		return true
+	}
+	if reVitestFailedBanner.MatchString(plain) {
+		return true
+	}
+	if m := reVitestTests.FindStringSubmatch(plain); m != nil && reVitestDuration.MatchString(plain) &&
+		(reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
+		return true
+	}
+	return false
+}
+
+func parseVitestDuration(s string) float64 {
+	s = strings.TrimSpace(s)
+	if m := reVitestDurMin.FindStringSubmatch(s); m != nil {
+		mins, _ := strconv.ParseFloat(m[1], 64)
+		secs, _ := strconv.ParseFloat(m[2], 64)
+		return mins*60 + secs
+	}
+	if m := reVitestDurMs.FindStringSubmatch(s); m != nil {
+		ms, _ := strconv.ParseFloat(m[1], 64)
+		return ms / 1000
+	}
+	if m := reVitestDurSec.FindStringSubmatch(s); m != nil {
+		secs, _ := strconv.ParseFloat(m[1], 64)
+		return secs
+	}
+	return 0
+}
+
+type vitestJSONReport struct {
+	NumTotalTestSuites int `json:"numTotalTestSuites"`
+	NumPassedTests     int `json:"numPassedTests"`
+	NumFailedTests     int `json:"numFailedTests"`
+	NumPendingTests    int `json:"numPendingTests"`
+	NumTodoTests       int `json:"numTodoTests"`
+	TestResults        []struct {
+		Name             string `json:"name"`
+		Status           string `json:"status"`
+		Message          string `json:"message"`
+		StartTime        int64  `json:"startTime"`
+		EndTime          int64  `json:"endTime"`
+		AssertionResults []struct {
+			FullName        string   `json:"fullName"`
+			Title           string   `json:"title"`
+			Status          string   `json:"status"`
+			FailureMessages []string `json:"failureMessages"`
+		} `json:"assertionResults"`
+	} `json:"testResults"`
+}
+
+func parseVitestJSON(data []byte) (*testResult, bool) {
+	t := bytes.TrimSpace(data)
+	if !bytes.HasPrefix(t, []byte("{")) || !bytes.Contains(t, []byte(`"testResults"`)) {
+		return nil, false
+	}
+	var rep vitestJSONReport
+	if err := json.Unmarshal(t, &rep); err != nil {
+		return nil, false
+	}
+	res := &testResult{
+		UnitName: "files",
+		Units:    len(rep.TestResults),
+		Passed:   rep.NumPassedTests,
+		Failed:   rep.NumFailedTests,
+		Skipped:  rep.NumPendingTests + rep.NumTodoTests,
+	}
+	var minStart, maxEnd int64
+	for _, tr := range rep.TestResults {
+		if tr.StartTime > 0 && (minStart == 0 || tr.StartTime < minStart) {
+			minStart = tr.StartTime
+		}
+		if tr.EndTime > maxEnd {
+			maxEnd = tr.EndTime
+		}
+		suiteFailedTest := false
+		for _, a := range tr.AssertionResults {
+			if a.Status != "failed" {
+				continue
+			}
+			suiteFailedTest = true
+			name := a.FullName
+			if name == "" {
+				name = a.Title
+			}
+			if tr.Name != "" && !strings.Contains(name, tr.Name) {
+				name = tr.Name + " > " + name
+			}
+			loc, msg := vitestFailureLines(strings.Split(stripANSI(strings.Join(a.FailureMessages, "\n")), "\n"))
+			res.Failures = append(res.Failures, testFailure{Name: name, Loc: loc, Msg: msg})
+		}
+		if !suiteFailedTest && tr.Status == "failed" {
+			loc, msg := vitestFailureLines(strings.Split(stripANSI(tr.Message), "\n"))
+			res.Failures = append(res.Failures, testFailure{Name: tr.Name, Loc: loc, Msg: msg})
+		}
+	}
+	if maxEnd > minStart && minStart > 0 {
+		res.Seconds = float64(maxEnd-minStart) / 1000
+	}
+	if res.Failed < len(res.Failures) {
+		res.Failed = len(res.Failures)
+	}
+	if res.Passed+res.Failed+res.Skipped == 0 && len(res.Failures) == 0 && res.Units == 0 {
+		res.NoneRan = true
+	}
+	return res, true
+}
+
+func vitestFailureLines(lines []string) (loc string, msg []string) {
+	var fallbackLoc string
+	for _, raw := range lines {
+		l := strings.TrimRight(raw, "\r")
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || reVitestSep.MatchString(trimmed) || reVitestCodeFrame.MatchString(l) || reVitestCaret.MatchString(l) {
+			continue
+		}
+		if m := reVitestLoc.FindStringSubmatch(l); m != nil {
+			cand := m[1] + ":" + m[2]
+			if fallbackLoc == "" {
+				fallbackLoc = cand
+			}
+			if loc == "" && !strings.Contains(m[1], "node_modules/") {
+				loc = cand
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "❯ ") || strings.HasPrefix(trimmed, "at ") {
+			continue
+		}
+		if len(msg) < testsumMsgLines {
+			msg = append(msg, trimmed)
+		}
+	}
+	if loc == "" {
+		loc = fallbackLoc
+	}
+	return loc, msg
+}
+
+// parseVitest parses Vitest / pnpm test output (both terminal text with or
+// without ANSI color codes and --reporter=json). Multiple runs in one command
+// (e.g. pnpm -r test across workspace packages) accumulate cleanly (WP-2690).
+func parseVitest(data []byte) *testResult {
+	if res, ok := parseVitestJSON(data); ok {
+		return res
+	}
+	res := &testResult{UnitName: "files"}
+	plain := strings.ReplaceAll(stripANSI(string(data)), "\r\n", "\n")
+	lines := strings.Split(plain, "\n")
+
+	var curName string
+	var curBody []string
+	failIdx := map[string]int{}
+	flushFail := func() {
+		if curName == "" {
+			return
+		}
+		loc, msg := vitestFailureLines(curBody)
+		f := testFailure{Name: curName, Loc: loc, Msg: msg}
+		if idx, exists := failIdx[curName]; exists {
+			if len(res.Failures[idx].Msg) == 0 && (len(f.Msg) > 0 || f.Loc != "") {
+				res.Failures[idx] = f
+			}
+		} else {
+			failIdx[curName] = len(res.Failures)
+			res.Failures = append(res.Failures, f)
+		}
+		curName, curBody = "", nil
+	}
+
+	var inlineFails []testFailure
+	inlineSeen := map[string]bool{}
+	sawNoTests := false
+
+	for i := 0; i < len(lines); i++ {
+		l := strings.TrimRight(lines[i], "\r")
+		trimmed := strings.TrimSpace(l)
+
+		if reVitestSep.MatchString(trimmed) || strings.HasPrefix(trimmed, "ELIFECYCLE") {
+			flushFail()
+			continue
+		}
+		if m := reVitestFiles.FindStringSubmatch(l); m != nil && (reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
+			flushFail()
+			if p := reVitestTotalParen.FindStringSubmatch(m[1]); p != nil {
+				n, _ := strconv.Atoi(p[1])
+				res.Units += n
+			} else {
+				for _, cm := range reVitestCount.FindAllStringSubmatch(m[1], -1) {
+					n, _ := strconv.Atoi(cm[1])
+					res.Units += n
+				}
+			}
+			continue
+		}
+		if m := reVitestTests.FindStringSubmatch(l); m != nil && (reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
+			flushFail()
+			if strings.Contains(m[1], "no tests") {
+				sawNoTests = true
+				continue
+			}
+			for _, cm := range reVitestCount.FindAllStringSubmatch(m[1], -1) {
+				n, _ := strconv.Atoi(cm[1])
+				switch cm[2] {
+				case "passed":
+					res.Passed += n
+				case "failed":
+					res.Failed += n
+				case "skipped", "todo":
+					res.Skipped += n
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Start at ") || strings.HasPrefix(trimmed, "Start at\t") {
+			flushFail()
+			continue
+		}
+		if m := reVitestDuration.FindStringSubmatch(l); m != nil {
+			flushFail()
+			res.Seconds += parseVitestDuration(m[1])
+			continue
+		}
+		if m := reVitestFailHead.FindStringSubmatch(l); m != nil {
+			flushFail()
+			curName = strings.TrimSpace(m[1])
+			continue
+		}
+		if curName != "" {
+			curBody = append(curBody, l)
+			continue
+		}
+		if m := reVitestInlineFail.FindStringSubmatch(l); m != nil {
+			name := strings.TrimSpace(m[1])
+			if name != "" && !inlineSeen[name] {
+				inlineSeen[name] = true
+				f := testFailure{Name: name}
+				if i+1 < len(lines) {
+					next := strings.TrimSpace(strings.TrimRight(lines[i+1], "\r"))
+					if after, ok := strings.CutPrefix(next, "→"); ok {
+						if msg := strings.TrimSpace(after); msg != "" {
+							f.Msg = []string{msg}
+						}
+					}
+				}
+				inlineFails = append(inlineFails, f)
+			}
+		}
+	}
+	flushFail()
+
+	if len(res.Failures) == 0 && len(inlineFails) > 0 {
+		res.Failures = inlineFails
+	}
+	if res.Failed < len(res.Failures) {
+		res.Failed = len(res.Failures)
+	}
+	if sawNoTests && res.Passed == 0 && res.Failed == 0 && res.Skipped == 0 && len(res.Failures) == 0 {
+		res.NoneRan = true
+	}
+	return res
 }

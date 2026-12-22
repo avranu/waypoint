@@ -162,6 +162,105 @@ const junitPass = `<?xml version="1.0"?>
 const junitFail = `<testsuite name="s1"><testcase classname="a.B" name="t1" time="0.5" file="a/b.py" line="12"><failure message="boom">line1
 line2</failure></testcase><testcase classname="a.B" name="t2" time="1"/></testsuite>`
 
+const vitestPass = `> my-app@0.1.0 test /srv/my-app
+> vitest run
+
+` + "\x1b[32m RUN \x1b[39m v3.2.4 /srv/my-app\n\n" +
+	" \x1b[32m✓\x1b[39m src/utils.test.ts (4 tests) 12ms\n" +
+	" \x1b[32m✓\x1b[39m src/parser.test.ts (8 tests | 1 skipped) 45ms\n\n" +
+	" \x1b[2mTest Files\x1b[22m  \x1b[32m2 passed\x1b[39m (2)\n" +
+	"      \x1b[2mTests\x1b[22m  \x1b[32m11 passed\x1b[39m | \x1b[33m1 skipped\x1b[39m (12)\n" +
+	"   Start at  10:15:23\n" +
+	"   Duration  1.42s (transform 120ms, setup 0ms, collect 340ms, tests 57ms)\n"
+
+const vitestFail = `> my-app@0.1.0 test /srv/my-app
+> vitest run
+
+ RUN  v2.1.8 /srv/my-app
+
+ ❯ src/math.test.ts (3 tests | 1 failed) 18ms
+   ✓ math > adds numbers 2ms
+   × math > divides by zero 14ms
+     → expected Infinity to be 0 // Object.is equality
+   ✓ math > multiplies 1ms
+ ✓ src/strings.test.ts (2 tests) 5ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/math.test.ts > math > divides by zero
+AssertionError: expected Infinity to be 0 // Object.is equality
+
+- Expected
++ Received
+
+- 0
++ Infinity
+
+ ❯ src/math.test.ts:15:22
+     13|   it('divides by zero', () => {
+     14|     expect(1 / 0).toBe(0)
+     15|                      ^
+     16|   })
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+ Test Files  1 failed | 1 passed (2)
+      Tests  1 failed | 4 passed (5)
+   Start at  12:00:00
+   Duration  845ms (transform 80ms, setup 0ms, collect 200ms, tests 23ms)
+ ELIFECYCLE  Command failed with exit code 1.
+`
+
+const vitestSuiteFail = ` RUN  v3.1.0 /srv/my-app
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/broken.test.ts [ src/broken.test.ts ]
+Error: Failed to load url ./missing (resolved id: ./missing)
+ ❯ src/broken.test.ts:1:1
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+ Test Files  1 failed (1)
+      Tests  no tests
+   Start at  12:00:00
+   Duration  400ms
+`
+
+const vitestMultiWorkspace = `Scope: 2 of 2 workspace projects
+packages/a test$ vitest run
+ Test Files  2 passed (2)
+      Tests  5 passed (5)
+   Duration  600ms
+
+packages/b test$ vitest run
+ Test Files  1 passed (1)
+      Tests  3 passed | 2 todo (5)
+   Duration  1.40s
+`
+
+const vitestJSONFail = `{"numTotalTestSuites":2,"numPassedTests":3,"numFailedTests":1,"numPendingTests":1,"numTodoTests":0,"numTotalTests":5,"testResults":[{"name":"src/a.test.ts","status":"passed","startTime":1000,"endTime":1500,"assertionResults":[{"fullName":"a works","status":"passed"}]},{"name":"src/b.test.ts","status":"failed","startTime":1500,"endTime":2200,"assertionResults":[{"fullName":"b breaks","status":"failed","failureMessages":["AssertionError: expected 1 to be 2\n    at src/b.test.ts:9:12"]}]}]}`
+
+const vitestNoTests = ` RUN  v3.2.0 /srv/my-app
+
+ Test Files  no tests
+      Tests  no tests
+   Start at  12:00:00
+   Duration  200ms
+`
+
+const vitestInlineFail = ` RUN  v3.2.0 /srv/my-app
+
+ ❯ src/ui.test.tsx (2 tests | 1 failed) 15ms
+   ✓ renders title
+   × handles click 9ms
+     → expected 'off' to be 'on'
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 1 passed (2)
+   Duration  300ms
+`
+
 func TestTestsumFormats(t *testing.T) {
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
 	t.Setenv("WAYPOINT_SERVER", "https://waypoint.example.com")
@@ -184,6 +283,14 @@ func TestTestsumFormats(t *testing.T) {
 		{"unittest pass", "auto", utPass, 0, nil, "PASS: 5 tests in 0.8s\n"},
 		{"junit pass", "auto", junitPass, 0, nil, "PASS: 2 tests in 0.8s (1 suites)\n"},
 		{"junit fail", "junit", junitFail, 1, []string{"--- a.B.t1", "at a/b.py:12", "boom", "line2"}, ""},
+		{"vitest pass ansi", "auto", vitestPass, 0, nil, "PASS: 12 tests in 1.4s (2 files)\n"},
+		{"vitest fail auto", "auto", vitestFail, 1, []string{"FAIL: 1 failed, 4 passed, 0 skipped in 0.8s (2 files)", "--- src/math.test.ts > math > divides by zero", "at src/math.test.ts:15", "AssertionError: expected Infinity to be 0"}, ""},
+		{"vitest fail explicit", "vitest", vitestFail, 1, []string{"FAIL: 1 failed, 4 passed, 0 skipped", "--- src/math.test.ts > math > divides by zero", "at src/math.test.ts:15"}, ""},
+		{"vitest suite load fail", "auto", vitestSuiteFail, 1, []string{"FAIL: 1 failed, 0 passed, 0 skipped in 0.4s (1 files)", "--- src/broken.test.ts [ src/broken.test.ts ]", "at src/broken.test.ts:1", "Failed to load url ./missing"}, ""},
+		{"vitest multi workspace", "auto", vitestMultiWorkspace, 0, nil, "PASS: 10 tests in 2.0s (3 files)\n"},
+		{"vitest json fail", "auto", vitestJSONFail, 1, []string{"FAIL: 1 failed, 3 passed, 1 skipped in 1.2s (2 files)", "--- src/b.test.ts > b breaks", "at src/b.test.ts:9", "AssertionError: expected 1 to be 2"}, ""},
+		{"vitest no tests", "auto", vitestNoTests, 0, nil, "NO TESTS RAN in 0.2s: if you gave -run, it matched nothing\n"},
+		{"vitest inline fail", "auto", vitestInlineFail, 1, []string{"FAIL: 1 failed, 1 passed, 0 skipped in 0.3s (1 files)", "--- handles click", "expected 'off' to be 'on'"}, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1432,3 +1432,74 @@ checkedEvent:
 		t.Fatalf("missing session row must fail closed: got %v, want ErrForbidden", err)
 	}
 }
+
+func TestResolveRequestDisambiguatesByProject(t *testing.T) {
+	r := newReqEnv(t)
+	other := r.project(r.admin, "JobHub", "kanban")
+	third := r.project(r.admin, "Third", "kanban")
+	secret := r.project(r.admin, "Secret", "kanban")
+	for _, p := range []*Project{other, third} {
+		if err := r.s.SetMember(r.ctx, r.admin, p.Key, "ana", "editor"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	acmeR1 := r.ask(RequestInput{Kind: RequestAction, Title: "Acme first", Project: r.p.Key})
+	otherR1, _, err := r.s.CreateRequest(r.ctx, r.ana, RequestInput{Kind: RequestAction, Title: "JobHub first", Project: other.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherR2, _, err := r.s.CreateRequest(r.ctx, r.ana, RequestInput{Kind: RequestAction, Title: "JobHub second", Project: other.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.admin, RequestInput{Kind: RequestAction, Title: "Secret first", Project: secret.Key}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subagent actor with no session.
+	sub := agentActor(r.ana, "anthropic/claude-code")
+
+	// Without a project hint, bare R-1 is ambiguous between Acme and JobHub.
+	if _, err := r.s.GetRequest(r.ctx, sub, "R-1", 0); err == nil || !strings.Contains(err.Error(), "R-1 could be") {
+		t.Fatalf("bare R-1 without project hint: got %v, want ambiguity error", err)
+	}
+	// With WithRequestProject(ctx, Acme key or name), bare R-1 resolves to Acme:R-1.
+	for _, hint := range []string{r.p.Key, "Acme"} {
+		got, err := r.s.GetRequest(WithRequestProject(r.ctx, hint), sub, "R-1", 0)
+		if err != nil || got.ID != acmeR1.ID {
+			t.Fatalf("WithRequestProject(%q) R-1 = %+v, %v; want %s", hint, got, err, acmeR1.Ref)
+		}
+	}
+	// Explicit PROJ:R-1 overrides project hint.
+	got, err := r.s.GetRequest(WithRequestProject(r.ctx, r.p.Key), sub, other.Key+":R-1", 0)
+	if err != nil || got.ID != otherR1.ID {
+		t.Fatalf("explicit %s:R-1 = %+v, %v; want %s", other.Key, got, err, otherR1.Ref)
+	}
+	// Unambiguous cross-project bare R-2 resolves even when hint points at Acme.
+	got, err = r.s.GetRequest(WithRequestProject(r.ctx, r.p.Key), sub, "R-2", 0)
+	if err != nil || got.ID != otherR2.ID {
+		t.Fatalf("unambiguous cross-project R-2 = %+v, %v; want %s", got, err, otherR2.Ref)
+	}
+	// Hint pointing at a project with no R-1 (or an inaccessible project) falls back to ambiguity without leaking secret.
+	for _, hint := range []string{third.Key, secret.Key} {
+		_, err := r.s.GetRequest(WithRequestProject(r.ctx, hint), sub, "R-1", 0)
+		if err == nil || !strings.Contains(err.Error(), "R-1 could be") || strings.Contains(err.Error(), secret.Key) {
+			t.Fatalf("WithRequestProject(%q) R-1 = %v", hint, err)
+		}
+	}
+	// A different session belonging to Acme (that did not file Acme:R-1) still disambiguates to Acme:R-1.
+	res2, err := r.s.SessionHook(r.ctx, sub, []HookEvent{hook("box", "cli-sub", "SessionStart", nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ? WHERE id = ?`, r.p.ID, res2.Session); err != nil {
+		t.Fatal(err)
+	}
+	otherSess := *sub
+	otherSess.Session = res2.Session
+	got, err = r.s.GetRequest(r.ctx, &otherSess, "R-1", 0)
+	if err != nil || got.ID != acmeR1.ID {
+		t.Fatalf("other session in Acme bare R-1 = %+v, %v; want %s", got, err, acmeR1.Ref)
+	}
+}

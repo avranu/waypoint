@@ -431,9 +431,65 @@ func (s *Service) projectByRefVisible(ctx context.Context, q queryer, actor *Act
 	return nil, invalid("%q could be %s; use the key", projRef, strings.Join(opts, " or "))
 }
 
+type requestProjectKey struct{}
+
+// WithRequestProject attaches a preferred project ref (key, name, or "me") to
+// ctx so bare request refs like R-12 disambiguate to that project before
+// reporting ambiguity, while keeping explicit PROJ:R-12 and unambiguous
+// cross-project lookups working (WP-2690).
+func WithRequestProject(ctx context.Context, project string) context.Context {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requestProjectKey{}, project)
+}
+
+func requestProjectFrom(ctx context.Context) string {
+	v, _ := ctx.Value(requestProjectKey{}).(string)
+	return v
+}
+
+type requestCand struct {
+	id      int64
+	session sql.NullInt64
+	project sql.NullInt64
+}
+
+func (s *Service) matchRequestProject(ctx context.Context, q queryer, actor *Actor, cands []requestCand, projHint, ref string, number int, vis string, vargs []any) (int64, bool) {
+	if strings.EqualFold(projHint, "me") {
+		for _, c := range cands {
+			if !c.project.Valid {
+				return c.id, true
+			}
+		}
+		var id int64
+		if err := q.QueryRowContext(ctx, `SELECT r.id FROM requests r WHERE r.project_id IS NULL AND r.user_id = ? AND r.number = ? LIMIT 1`,
+			actor.ID(), number).Scan(&id); err == nil {
+			return id, true
+		}
+		return 0, false
+	}
+	p, err := s.projectByRefVisible(ctx, q, actor, projHint, ref)
+	if err != nil || p == nil {
+		return 0, false
+	}
+	for _, c := range cands {
+		if c.project.Valid && c.project.Int64 == p.ID {
+			return c.id, true
+		}
+	}
+	var id int64
+	if err := q.QueryRowContext(ctx, `SELECT r.id FROM requests r WHERE r.project_id = ? AND r.number = ? AND `+vis+` LIMIT 1`,
+		append([]any{p.ID, number}, vargs...)...).Scan(&id); err == nil {
+		return id, true
+	}
+	return 0, false
+}
+
 // resolveRequestID finds a request the actor may see from a reference: a
-// number (the id), R-12 (the session's, then the only one), or
-// KEY:R-12 / me:R-12.
+// number (the id), R-12 (the preferred project's, the session's, then the only
+// one), or KEY:R-12 / me:R-12.
 func (s *Service) resolveRequestID(ctx context.Context, q queryer, actor *Actor, ref string) (int64, error) {
 	ref = strings.TrimSpace(ref)
 	if actor == nil || actor.User == nil {
@@ -474,14 +530,9 @@ func (s *Service) resolveRequestID(ctx context.Context, q queryer, actor *Actor,
 		return 0, err
 	}
 	defer rows.Close()
-	type cand struct {
-		id      int64
-		session sql.NullInt64
-		project sql.NullInt64
-	}
-	var cands []cand
+	var cands []requestCand
 	for rows.Next() {
-		var c cand
+		var c requestCand
 		if err := rows.Scan(&c.id, &c.session, &c.project); err != nil {
 			return 0, err
 		}
@@ -496,9 +547,26 @@ func (s *Service) resolveRequestID(ctx context.Context, q queryer, actor *Actor,
 	if len(cands) == 1 {
 		return cands[0].id, nil
 	}
+	if projRef == "" {
+		if projHint := requestProjectFrom(ctx); projHint != "" {
+			if id, ok := s.matchRequestProject(ctx, q, actor, cands, projHint, ref, number, vis, vargs); ok {
+				return id, nil
+			}
+		}
+	}
 	for _, c := range cands {
 		if actor.Session != 0 && c.session.Valid && c.session.Int64 == actor.Session {
 			return c.id, nil
+		}
+	}
+	if projRef == "" && actor.Session != 0 {
+		var sessProj sql.NullInt64
+		if err := q.QueryRowContext(ctx, `SELECT project_id FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessProj); err == nil && sessProj.Valid {
+			for _, c := range cands {
+				if c.project.Valid && c.project.Int64 == sessProj.Int64 {
+					return c.id, nil
+				}
+			}
 		}
 	}
 	var keys []string
