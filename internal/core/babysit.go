@@ -256,19 +256,19 @@ type BabysitRound struct {
 	// settling a comment ends neither.
 	ParkNamed []string `json:"park_named,omitempty"`
 	// ParkedChecks are the failing checks its park was over (WP-914): their
-	// passing on the parked head, with no push, ends the park.
+	// passing on the parked head, with no push, ends the park once any other
+	// recorded holds (ParkedChurn, ParkedAuditVerify) have cleared too.
 	ParkedChecks []string `json:"parked_checks,omitempty"`
 	// ParkedChurn: the park was over an active Layer 1 PR churn hold, with
-	// no failing checks, conflict, merge-blocking review comments or open
-	// audit findings but unverified agent-marked ones; recording an
-	// architectural diagnosis ends the park (WP-2289), once those findings
-	// are verified too (ParkedAuditVerify).
+	// no conflict, merge-blocking review comments, or genuinely open audit
+	// findings; recording an architectural diagnosis ends the park (WP-2289)
+	// once any other recorded holds (ParkedChecks, ParkedAuditVerify) clear.
 	ParkedChurn bool `json:"parked_churn,omitempty"`
 	// ParkedAuditVerify: the park was over unverified agent-marked audit
-	// findings, with no failing checks, conflict, open audit findings or
-	// merge-blocking review comments; once those findings are verified by a
-	// follow-up audit or a person, the park ends (WP-2349), unless a churn
-	// hold still holds it (ParkedChurn).
+	// findings, with no conflict, merge-blocking review comments, or genuinely
+	// open audit findings; once those findings are verified by a follow-up
+	// audit or a person, the park ends (WP-2349) once any other recorded holds
+	// (ParkedChecks, ParkedChurn) clear.
 	ParkedAuditVerify bool `json:"parked_audit_verify,omitempty"`
 	// WaitsOn are open requests the park waits on instead of asking a
 	// person again (WP-914): those its last round named, or the one another

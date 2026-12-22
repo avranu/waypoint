@@ -368,8 +368,9 @@ type prFootprint struct {
 
 // footprintAt is what later rounds are measured against, at a head: for a
 // ship, the forge's files and size of the pull request; for a check, the
-// reference before it plus the files and lines of the rounds it covered (a
-// running total, not the head's size: the forge's is not relied on).
+// reference before it plus the files and lines of the rounds it covered,
+// bounded above by the head's net diff size when known (so neither stale-base
+// bloat nor in-place rewrites distort the reference).
 type footprintAt struct {
 	SHA   string   `json:"sha"`
 	Paths []string `json:"paths"`
@@ -667,7 +668,9 @@ func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest)
 	// findings. Bounds are applied downward only, so stale-base bloat still
 	// cannot trigger one (WP-1939).
 	var netFileHashes, netFileChanges map[string]string
-	m, netFileHashes, netFileChanges = s.scopeFootprintToNetDiff(ctx, pr, b.Rounds, since, covered, ref, m)
+	var netLines int
+	var netKnown bool
+	m, netFileHashes, netFileChanges, netLines, netKnown = s.scopeFootprintToNetDiff(ctx, pr, b.Rounds, since, covered, ref, m)
 	grew := m.grew(ref)
 	var why []string
 	if len(m.added) > 0 {
@@ -680,7 +683,16 @@ func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest)
 		return fp, "", false, nil
 	}
 	fp.upTo = m.last
-	fp.next = footprintAt{Paths: append(slices.Clone(ref.Paths), m.added...), Lines: ref.Lines + m.lines, FileHashes: maps.Clone(netFileHashes), FileChanges: maps.Clone(netFileChanges)}
+	// Bound the next reference size above by the actual net diff when readable
+	// (audit 5568.2): an in-place rewrite leaves netLines unchanged, so
+	// ref.Lines + m.lines alone would double the reference and hide a later
+	// rewrite, while min(ref.Lines + m.lines, netLines) still prevents
+	// stale-base bloat (WP-1939) from inflating it.
+	nextLines := ref.Lines + m.lines
+	if netKnown {
+		nextLines = min(nextLines, netLines)
+	}
+	fp.next = footprintAt{Paths: append(slices.Clone(ref.Paths), m.added...), Lines: nextLines, FileHashes: maps.Clone(netFileHashes), FileChanges: maps.Clone(netFileChanges)}
 	return fp, "its fix-up rounds " + strings.Join(why, " and "), true, nil
 }
 
@@ -727,13 +739,13 @@ func inNetDiff(paths, net []string) []string {
 // Bounds are applied downward only (never raising m.lines), preserving WP-1939
 // stale-base safety and catching in-place rewrites with zero extra forge
 // requests. With no readable net diff the rounds' own measure stands.
-func (s *Service) scopeFootprintToNetDiff(ctx context.Context, pr *PullRequest, rounds []BabysitRound, since time.Time, after int, ref footprintAt, m footprintRounds) (footprintRounds, map[string]string, map[string]string) {
+func (s *Service) scopeFootprintToNetDiff(ctx context.Context, pr *PullRequest, rounds []BabysitRound, since time.Time, after int, ref footprintAt, m footprintRounds) (footprintRounds, map[string]string, map[string]string, int, bool) {
 	netPaths, fileLines, fileHashes, fileChanges, totalLines, ok := s.prNetDiffAtHead(ctx, pr)
 	if !ok {
 		if _, seen := s.footprintUnknown.LoadOrStore(fmt.Sprintf("net:%d:%s", pr.ID, pr.HeadSHA), true); !seen {
 			s.log.InfoContext(ctx, "footprint not scoped to the net diff: it can't be read or is too large", "repo", pr.Repo, "number", pr.Number, "head", short(pr.HeadSHA))
 		}
-		return m, nil, nil
+		return m, nil, nil, 0, false
 	}
 	rawAdded, rawLines := len(m.added), m.lines
 	m.added = inNetDiff(m.added, netPaths)
@@ -838,7 +850,7 @@ func (s *Service) scopeFootprintToNetDiff(ctx context.Context, pr *PullRequest, 
 				"suppressed", len(m.added) == 0 && !m.grew(ref))
 		}
 	}
-	return m, fileHashes, fileChanges
+	return m, fileHashes, fileChanges, totalLines, true
 }
 
 const followUpGoingSQL = `SELECT status, over_ref, followed_up FROM code_audits WHERE request_key = ?`

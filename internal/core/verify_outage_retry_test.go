@@ -659,3 +659,89 @@ func testParkedLegacyOutageUnparks(t *testing.T, auditsFirst bool) {
 		t.Fatalf("park request = %q, want withdrawn", got.State)
 	}
 }
+
+// Audit 5568.3: when a person manually reruns a failed verifying audit via
+// RerunAudit (suffixing the old audit's request_key with :rerun:<id>),
+// failedHeadAudits must still recognize the old audit ID so pre-deploy parks
+// asking for `wp audit rerun <oldID>` backfill ParkedAuditVerify and lift once
+// the rerun succeeds.
+func TestParkedLegacyOutageManualRerunUnparks(t *testing.T) {
+	be, verifyID := limitedVerifyEnv(t)
+	legacyAt := time.Date(2026, 12, 13, 19, 10, 0, 0, time.UTC)
+	be.endVerify(verifyID, AuditFailed)
+	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ?, created_at = ?, finished_at = ? WHERE id = ?`,
+		attemptsJSON([]AuditAttempt{{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "model crashed"}}),
+		legacyAt.Add(-time.Minute).UnixMilli(), legacyAt.UnixMilli(), verifyID); err != nil {
+		t.Fatal(err)
+	}
+	pr := be.pr(7)
+
+	// Pre-deploy park whose question names `wp audit rerun <verifyID>` with
+	// ParkedAuditVerify=false.
+	b := be.babysit()
+	b.Round = 1
+	b.JobID = 0
+	b.Rounds = []BabysitRound{{
+		N: 1, SHA: pr.HeadSHA, At: legacyAt.Add(time.Hour), Assessor: true, Outcome: "done",
+		Question: fmt.Sprintf("Can you re-run verifying audit %d (wp audit rerun %d)?", verifyID, verifyID),
+		Because:  "ordinary retries exhausted",
+	}}
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.parkBabysit(be.ctx, b, pr, "verifying audit failed", b.Rounds[0].Question, nil, false, nil, nil)
+	b = be.babysit()
+	b.Rounds[0].ParkedAuditVerify = false
+	raw, _ = json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	req := be.parkRequest(1)
+
+	// Seed a paired :2 peer on pr.HeadSHA so RerunAudit takes the
+	// rerunPairedEndedPRAudit path and rotates verifyID's request_key to
+	// "<verifyKey>:rerun:<verifyID>".
+	peerKey := fmt.Sprintf(prAuditSecondKey, pr.ID, strings.ToLower(pr.HeadSHA))
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(
+			project_id, forge_id, repo, target, base, ref, to_sha, pr_id, pr_number,
+			status, model, instructions, owner_id, purpose, request_key, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', 'main', ?, ?, ?, ?, 'failed', 'gateway/audit', ?, ?, '', ?, ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, pr.HeadSHA, pr.HeadSHA, pr.ID, pr.Number,
+		DefaultAuditInstructions, be.admin.User.ID, peerKey,
+		legacyAt.Add(-time.Minute).UnixMilli(), legacyAt.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Person manually runs `wp audit rerun <verifyID>`, which rotates verifyID's
+	// request_key to `<verifyKey>:rerun:<verifyID>` and queues a new audit.
+	if _, err := be.s.RerunAudit(be.ctx, be.admin, verifyID, ""); err != nil {
+		t.Fatalf("RerunAudit(%d): %v", verifyID, err)
+	}
+	var rotatedKey string
+	if err := be.s.db.R.QueryRow(`SELECT request_key FROM code_audits WHERE id = ?`, verifyID).Scan(&rotatedKey); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rotatedKey, ":rerun:") {
+		t.Fatalf("expected :rerun: suffix on verifyID %d, got %q", verifyID, rotatedKey)
+	}
+
+	fs, as, err := be.s.unverifiedAuditHoldFindings(be.ctx, pr)
+	if err != nil || len(fs) == 0 || !slices.Contains(as, verifyID) {
+		t.Fatalf("after manual rerun: unverifiedAuditHoldFindings = %v / %v (%v), want verifyID %d still included", fs, as, err, verifyID)
+	}
+
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); !lastRound(b).ParkedAuditVerify {
+		t.Fatalf("ParkedAuditVerify not backfilled after manual rerun: %+v", lastRound(b))
+	}
+
+	be.endAudit(be.auditBox(), "done")
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); b.State == BabysitNeedsPerson {
+		t.Fatalf("still parked after manual rerun succeeded: %q", b.Wait)
+	}
+	if got := be.request(req.ID); got.State != RequestWithdrawn {
+		t.Fatalf("park request = %q, want withdrawn after manual rerun succeeded", got.State)
+	}
+}

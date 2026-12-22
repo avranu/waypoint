@@ -746,6 +746,61 @@ func TestFootprintDueForALotOfLinesInRounds(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("successive in-place rewrites stay due", func(t *testing.T) {
+		// Audit 5568.2: an in-place rewrite of a 100-line PR must not inflate
+		// fp.next.Lines to 200 and suppress a second 100-line rewrite.
+		be, box, pr := footprintEnv(t)
+		be.sizedDiff("7777777aaaa", 100, "app/login.go")
+		// Reset ship footprint and round 1 so round 1 is a 100-line in-place rewrite.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET footprint = '', files_sha = '' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.loadPRFiles(be.ctx, pr)
+		fp := prFootprint{Ship: &footprintShip{
+			footprintAt: footprintAt{SHA: "7777777aaaa", Paths: pr.files, Lines: 100, FileHashes: maps.Clone(pr.fileHashes), FileChanges: maps.Clone(pr.fileChanges)},
+			Known:       true, At: be.clockNow().Add(-time.Hour),
+		}}
+		be.s.saveFootprint(be.ctx, pr.ID, fp)
+		b := be.babysit()
+		b.Rounds = []BabysitRound{{N: 1, SHA: "7777777aaaa", At: be.clockNow().Add(-time.Minute), Pushed: true, Measured: true, Files: []string{"app/login.go"}, FileLines: map[string]int{"app/login.go": 100}, Lines: 100}}
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.mu.Lock()
+		be.sg.diffs["8888888bbbb"] = fmt.Sprintf("diff --git a/app/login.go b/app/login.go\n--- a/app/login.go\n+++ b/app/login.go\n@@ -1 +1,100 @@\n%s", strings.Repeat("+rewrite1\n", 100))
+		be.sg.mu.Unlock()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_sha = '8888888bbbb', files_sha = '' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.ci("8888888bbbb", CheckSuccess)
+		be.step()
+		// Emit a finding so the PR stays open for the second rewrite instead of
+		// auto-merging right after the first footprint check finishes.
+		be.endAudit(box, "done", [2]string{"medium", "Rewrite beyond task"})
+		checks := be.footprintChecks()
+		if len(checks) != 1 || checks[0].Lines != 100 {
+			t.Fatalf("after first 100-line rewrite: checks = %+v, want Lines=100", checks)
+		}
+
+		// Second round rewrites the same 100 lines again on a new head.
+		b = be.babysit()
+		b.Rounds = append(b.Rounds, BabysitRound{N: 2, SHA: "8888888bbbb", At: be.clockNow(), Pushed: true, Measured: true, Files: []string{"app/login.go"}, FileLines: map[string]int{"app/login.go": 100}, Lines: 100})
+		raw, _ = json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 2, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.mu.Lock()
+		be.sg.diffs["9999999cccc"] = fmt.Sprintf("diff --git a/app/login.go b/app/login.go\n--- a/app/login.go\n+++ b/app/login.go\n@@ -1 +1,100 @@\n%s", strings.Repeat("+rewrite2\n", 100))
+		be.sg.mu.Unlock()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_sha = '9999999cccc', files_sha = '' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		if why := be.footprintWhy(); !strings.Contains(why, "its fix-up rounds changed 100 lines (it was 100 before them)") {
+			t.Fatalf("second in-place rewrite not due: why = %q", why)
+		}
+	})
 }
 
 // A check measures from the round it covered: a later round's small push
@@ -778,8 +833,9 @@ func TestFootprintCountsRoundsAfterTheLastCheck(t *testing.T) {
 	}
 	be.finishPushing(jobs[2], true, []string{"app/more.go"}, 5)
 	be.pushMine("aaaaaaadddd")
-	// Net diff at aaaaaaadddd reflects app/login.go (3), app/xlsx.go (5), and app/more.go (5).
-	be.fileSizedDiff("aaaaaaadddd", map[string]int{"app/login.go": 3, "app/xlsx.go": 5, "app/more.go": 5})
+	// Net diff at aaaaaaadddd reflects the 12 lines at check #1 plus round 2's
+	// 5 lines in app/xlsx.go and round 3's 5 lines in app/more.go (22 total).
+	be.fileSizedDiff("aaaaaaadddd", map[string]int{"app/login.go": 12, "app/xlsx.go": 5, "app/more.go": 5})
 	if why := be.footprintWhy(); !strings.Contains(why, "touched 1 new file") {
 		t.Fatalf("not due for a new file after the check: %q", why)
 	}
@@ -1423,60 +1479,237 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 		}
 	})
 
-	t.Run("park with failing check and unverified footprint fix keeps question open when check passes", func(t *testing.T) {
-		// Audit 5463.2: parkLifts must not set ParkedChecks while an unverified
-		// footprint fix is still in the round's findings, or a passing rerun
-		// withdraws the person's question while the footprint hold remains.
-		be, box, _ := footprintEnv(t)
-		be.ci("8888888bbbb", CheckSuccess)
-		be.step()
-		fid := be.auditID()
-		be.endAudit(box, "done", [2]string{"medium", "Extra file"})
-		if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
-			be.clockNow().UnixMilli(), fid); err != nil {
-			t.Fatal(err)
-		}
-		be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
+	t.Run("park with failing check and unverified footprint fix lifts only once both clear", func(t *testing.T) {
+		// Audits 5463.2 and 5568.1: a person-asked park over both a failing
+		// check and a named unverified footprint fix must keep the question
+		// open when only one clears, and lift + withdraw the request once BOTH
+		// clear in either order.
+		for _, checkFirst := range []bool{true, false} {
+			name := "check passes first then finding clears"
+			if !checkFirst {
+				name = "finding clears first then check passes"
+			}
+			t.Run(name, func(t *testing.T) {
+				be, box, _ := footprintEnv(t)
+				be.ci("8888888bbbb", CheckSuccess)
+				be.step()
+				fid := be.auditID()
+				be.endAudit(box, "done", [2]string{"medium", "Extra file"})
+				if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+					be.clockNow().UnixMilli(), fid); err != nil {
+					t.Fatal(err)
+				}
+				be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
 
-		pr := be.pr(7)
-		findingID := itoa64(fid) + ".1"
-		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckFailed, URL: "https://ci.example.com/run/1"})
-		if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET ci_sha = ?, ci_state = 'failed' WHERE id = ?`, pr.HeadSHA, pr.ID); err != nil {
-			t.Fatal(err)
+				pr := be.pr(7)
+				findingID := itoa64(fid) + ".1"
+				be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckFailed, URL: "https://ci.example.com/run/1"})
+				be.s.refreshPRChecks(be.ctx, pr.ID)
+
+				b := be.babysit()
+				b.Round = 1
+				b.JobID = 0
+				b.Rounds = []BabysitRound{{
+					N: 1, SHA: pr.HeadSHA, At: be.clockNow(), Assessor: true, Outcome: "done",
+					Checks:   []string{"ci / test"},
+					Findings: []string{findingID},
+					Question: fmt.Sprintf("Should we keep %s and investigate ci / test?", findingID),
+					Because:  "needs a person to confirm scope",
+				}}
+				raw, _ := json.Marshal(b.Rounds)
+				if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.parkBabysit(be.ctx, b, be.pr(7), "ci / test failed and "+findingID+" is unverified", b.Rounds[0].Question, b.Rounds[0].Checks, false, nil, b.Rounds[0].Findings)
+				req := be.parkRequest(1)
+				if r := lastRound(be.babysit()); !slices.Equal(r.ParkedChecks, []string{"ci / test"}) || !r.ParkedAuditVerify {
+					t.Fatalf("mixed check + unverified footprint park = %+v, want ParkedChecks=[ci / test] and ParkedAuditVerify=true", r)
+				}
+
+				passCheck := func() {
+					be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess, URL: "https://ci.example.com/run/2"})
+					be.s.refreshPRChecks(be.ctx, pr.ID)
+				}
+				clearFinding := func() {
+					if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{findingID}, State: "rejected", Note: "false positive"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				first, second := passCheck, clearFinding
+				if !checkFirst {
+					first, second = clearFinding, passCheck
+				}
+
+				first()
+				be.s.CheckBabysits(be.ctx)
+				if b = be.babysit(); b.State != BabysitNeedsPerson {
+					t.Fatalf("PR unparked with one hold remaining: state=%s wait=%q", b.State, b.Wait)
+				}
+				if got := be.request(req.ID); got.State != RequestOpen {
+					t.Fatalf("park request = %q, want open with one hold remaining", got.State)
+				}
+
+				second()
+				be.s.CheckBabysits(be.ctx)
+				if b = be.babysit(); b.State == BabysitNeedsPerson {
+					t.Fatalf("PR stayed parked after both check and unverified hold cleared: state=%s wait=%q round=%+v", b.State, b.Wait, lastRound(b))
+				}
+				if got := be.request(req.ID); got.State != RequestWithdrawn {
+					t.Fatalf("park request = %q, want withdrawn once both holds cleared", got.State)
+				}
+			})
 		}
 
-		b := be.babysit()
-		b.Round = 1
-		b.JobID = 0
-		b.Rounds = []BabysitRound{{
-			N: 1, SHA: pr.HeadSHA, At: be.clockNow(), Assessor: true, Outcome: "done",
-			Checks:   []string{"ci / test"},
-			Findings: []string{findingID},
-			Question: fmt.Sprintf("Should we keep %s and investigate ci / test?", findingID),
-			Because:  "needs a person to confirm scope",
-		}}
-		raw, _ := json.Marshal(b.Rounds)
-		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
-			t.Fatal(err)
-		}
-		be.s.parkBabysit(be.ctx, b, be.pr(7), "ci / test failed and "+findingID+" is unverified", b.Rounds[0].Question, b.Rounds[0].Checks, false, nil, b.Rounds[0].Findings)
-		req := be.parkRequest(1)
-		if r := lastRound(be.babysit()); len(r.ParkedChecks) != 0 || r.ParkedAuditVerify {
-			t.Fatalf("mixed check + unverified footprint park = %+v, want ParkedChecks=[] and ParkedAuditVerify=false", r)
-		}
+		t.Run("unrelated question with check and unverified finding never auto-withdraws", func(t *testing.T) {
+			be, box, _ := footprintEnv(t)
+			be.ci("8888888bbbb", CheckSuccess)
+			be.step()
+			fid := be.auditID()
+			be.endAudit(box, "done", [2]string{"medium", "Extra file"})
+			if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+				be.clockNow().UnixMilli(), fid); err != nil {
+				t.Fatal(err)
+			}
+			be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
+			pr := be.pr(7)
+			findingID := itoa64(fid) + ".1"
+			be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckFailed, URL: "https://ci.example.com/run/1"})
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET ci_sha = ?, ci_state = 'failed' WHERE id = ?`, pr.HeadSHA, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			b := be.babysit()
+			b.Round = 1
+			b.JobID = 0
+			b.Rounds = []BabysitRound{{
+				N: 1, SHA: pr.HeadSHA, At: be.clockNow(), Assessor: true, Outcome: "done",
+				Checks:   []string{"ci / test"},
+				Findings: []string{findingID},
+				Question: "Should we change the public API contract?",
+				Because:  "product call",
+			}}
+			raw, _ := json.Marshal(b.Rounds)
+			if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.parkBabysit(be.ctx, b, be.pr(7), "product question", b.Rounds[0].Question, b.Rounds[0].Checks, false, nil, b.Rounds[0].Findings)
+			req := be.parkRequest(1)
+			if r := lastRound(be.babysit()); len(r.ParkedChecks) != 0 || r.ParkedAuditVerify {
+				t.Fatalf("unrelated question set auto-lift holds: %+v", r)
+			}
+			be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess, URL: "https://ci.example.com/run/2"})
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET ci_sha = ?, ci_state = 'passed' WHERE id = ?`, pr.HeadSHA, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{findingID}, State: "rejected", Note: "ok"}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.CheckBabysits(be.ctx)
+			if b = be.babysit(); b.State != BabysitNeedsPerson || be.request(req.ID).State != RequestOpen {
+				t.Fatalf("unrelated question was withdrawn: state=%s req=%s", b.State, be.request(req.ID).State)
+			}
+		})
 
-		// ci / test now passes on the same head with no push: park and question must stay open.
-		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess, URL: "https://ci.example.com/run/2"})
-		if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET ci_sha = ?, ci_state = 'passed' WHERE id = ?`, pr.HeadSHA, pr.ID); err != nil {
-			t.Fatal(err)
-		}
-		be.s.CheckBabysits(be.ctx)
-		if b = be.babysit(); b.State != BabysitNeedsPerson {
-			t.Fatalf("PR unparked on passing check while footprint hold remained: state=%s wait=%q", b.State, b.Wait)
-		}
-		if got := be.request(req.ID); got.State != RequestOpen {
-			t.Fatalf("park request = %q, want open while footprint hold remains", got.State)
-		}
+		t.Run("person-asked park over failing check and churn hold keeps question open when check passes", func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			pr := be.open()
+			be.start(pr)
+			head := pr.HeadSHA
+			seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET head_sha = ?, ci_sha = ?, ci_state = 'failed' WHERE id = ?`, head, head, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			be.sg.setChecks(head, CommitCheck{Name: "ci / test", State: CheckFailed, URL: "https://ci.example.com/run/1"})
+			pr = be.pr(7)
+			b := be.babysit()
+			b.Round = 1
+			b.JobID = 0
+			b.Rounds = []BabysitRound{{
+				N: 1, SHA: head, At: be.clockNow(), Assessor: true, ChurnHold: true, Outcome: "done",
+				Checks:   []string{"ci / test"},
+				Question: "Should we re-architect this subsystem and rerun ci / test?",
+				Because:  "architectural scope call",
+			}}
+			raw, _ := json.Marshal(b.Rounds)
+			if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.parkBabysit(be.ctx, b, pr, "churn hold and ci / test failed", b.Rounds[0].Question, b.Rounds[0].Checks, false, nil, nil)
+			req := be.parkRequest(1)
+			if r := lastRound(be.babysit()); len(r.ParkedChecks) != 0 || r.ParkedChurn {
+				t.Fatalf("person-asked check+churn park set auto-lift holds: %+v", r)
+			}
+			be.sg.setChecks(head, CommitCheck{Name: "ci / test", State: CheckSuccess, URL: "https://ci.example.com/run/2"})
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET ci_sha = ?, ci_state = 'passed' WHERE id = ?`, head, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			be.s.CheckBabysits(be.ctx)
+			if b = be.babysit(); b.State != BabysitNeedsPerson || be.request(req.ID).State != RequestOpen {
+				t.Fatalf("passing check withdrew person-asked churn question: state=%s req=%s", b.State, be.request(req.ID).State)
+			}
+		})
+
+		t.Run("resting park over check, churn hold, and unverified finding lifts only when all three clear", func(t *testing.T) {
+			be, box, _ := footprintEnv(t)
+			be.ci("8888888bbbb", CheckSuccess)
+			be.step()
+			fid := be.auditID()
+			be.endAudit(box, "done", [2]string{"medium", "Extra file"})
+			if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/sonnet', decided_at = ? WHERE audit_id = ? AND ordinal = 1`,
+				be.clockNow().UnixMilli(), fid); err != nil {
+				t.Fatal(err)
+			}
+			be.exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`)
+			pr := be.pr(7)
+			head := pr.HeadSHA
+			seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, head, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			be.sg.setChecks(head, CommitCheck{Name: "ci / test", State: CheckFailed, URL: "https://ci.example.com/run/1"})
+			be.s.refreshPRChecks(be.ctx, pr.ID)
+			pr = be.pr(7)
+			findingID := itoa64(fid) + ".1"
+			b := be.babysit()
+			b.Round = 1
+			b.JobID = 0
+			b.Rounds = []BabysitRound{{
+				N: 1, SHA: head, At: be.clockNow(), Outcome: "done",
+				Checks:   []string{"ci / test"},
+				Findings: []string{findingID},
+			}}
+			raw, _ := json.Marshal(b.Rounds)
+			if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.parkBabysit(be.ctx, b, pr, "check, churn, and "+findingID, "", b.Rounds[0].Checks, false, nil, b.Rounds[0].Findings)
+			if r := lastRound(be.babysit()); !slices.Equal(r.ParkedChecks, []string{"ci / test"}) || !r.ParkedChurn || !r.ParkedAuditVerify {
+				t.Fatalf("triple-hold rest = %+v, want ParkedChecks=[ci / test], ParkedChurn=true, ParkedAuditVerify=true", r)
+			}
+			// Clear 1/3: check passes.
+			be.sg.setChecks(head, CommitCheck{Name: "ci / test", State: CheckSuccess, URL: "https://ci.example.com/run/2"})
+			be.s.refreshPRChecks(be.ctx, pr.ID)
+			be.s.CheckBabysits(be.ctx)
+			if r := lastRound(be.babysit()); r.Reply != "" {
+				t.Fatalf("lifted with 2 holds left: %+v", r)
+			}
+			// Clear 2/3: diagnosis releases churn hold.
+			if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{Verdict: "simplify", Summary: "Unified park hold conjunction."}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.CheckBabysits(be.ctx)
+			if r := lastRound(be.babysit()); r.Reply != "" {
+				t.Fatalf("lifted with 1 hold left: %+v", r)
+			}
+			// Clear 3/3: finding rejected.
+			if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{findingID}, State: "rejected", Note: "ok"}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.CheckBabysits(be.ctx)
+			if b = be.babysit(); len(b.Rounds) == 0 || b.Rounds[0].Reply == "" {
+				t.Fatalf("stayed parked after all three holds cleared: %+v", b.Rounds)
+			}
+		})
 	})
 
 	t.Run("park over a churn hold and an unverified footprint fix lifts once both clear", func(t *testing.T) {

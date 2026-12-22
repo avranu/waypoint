@@ -382,20 +382,33 @@ func prAuditPeerKey(key string) string {
 	return fmt.Sprintf(prAuditSecondKey, prID, sha)
 }
 
-// prAuditPeerKeyForWake returns the peer key for waking a deferred paired
-// audit, stripping any trailing ":requeued:<id>", ":superseded:<id>", or
-// ":rerun:<id>" suffix stamped when the finished/cancelled audit released its
-// canonical key.
-func prAuditPeerKeyForWake(key string) string {
-	if peer := prAuditPeerKey(key); peer != "" {
-		return peer
+// prAuditReleaseMarkers are the suffixes stamped when a PR audit releases its
+// canonical request_key for a replacement audit (retry, rerun, requeue,
+// supersession, or prior same-head verification).
+var prAuditReleaseMarkers = []string{":requeued:", ":superseded:", ":rerun:", ":verify-retry:", ":prior-verify:"}
+
+// prAuditBaseKey strips any trailing release suffix from a PR audit key,
+// returning the canonical key ("pr-audit:<prID>:<sha>" or "...:2") when valid.
+func prAuditBaseKey(key string) (string, bool) {
+	if _, _, _, ok := parsePRAuditKey(key); ok {
+		return key, true
 	}
-	for _, marker := range []string{":requeued:", ":superseded:", ":rerun:", ":verify-retry:"} {
+	for _, marker := range prAuditReleaseMarkers {
 		if base, _, ok := strings.Cut(key, marker); ok {
-			if peer := prAuditPeerKey(base); peer != "" {
-				return peer
+			if _, _, _, valid := parsePRAuditKey(base); valid {
+				return base, true
 			}
 		}
+	}
+	return "", false
+}
+
+// prAuditPeerKeyForWake returns the peer key for waking a deferred paired
+// audit, stripping any trailing release suffix stamped when the
+// finished/cancelled audit released its canonical key.
+func prAuditPeerKeyForWake(key string) string {
+	if base, ok := prAuditBaseKey(key); ok {
+		return prAuditPeerKey(base)
 	}
 	return ""
 }
@@ -1744,7 +1757,7 @@ func (s *Service) failedHeadAudits(ctx context.Context, pr *PullRequest) ([]int6
 		if err := rows.Scan(&id, &key); err != nil {
 			return nil, err
 		}
-		if base, _, _ := strings.Cut(key, ":verify-retry:"); keys[base] {
+		if base, ok := prAuditBaseKey(key); ok && keys[base] {
 			out = append(out, id)
 		}
 	}

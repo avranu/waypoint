@@ -478,34 +478,6 @@ func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest)
 // an open request, or another pull request parked over the same check waits
 // on one, it waits on that instead, and its closing is the answer.
 func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, why, question string, failed []string, conflict bool, comments, findings []string) {
-	churn := s.prChurnStatus(ctx, pr)
-	churnHold := churn != nil && churn.HoldActive && churn.Report.Tripped
-	roundFailed := failed
-	openComments, openFindings := s.unsettledParkWork(ctx, pr, comments, findings)
-	parkedChurn := false
-	var unverifiedFindings []string
-	var unverifiedAudits []int64
-	if len(roundFailed) == 0 && !conflict {
-		if undealt, uerr := s.undealtComments(ctx, pr); uerr == nil && len(undealt) == 0 {
-			fs, as, herr := s.unverifiedAuditHoldFindings(ctx, pr)
-			if herr != nil {
-				if readFault(herr) {
-					s.log.WarnContext(ctx, "read unverified audit hold for park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
-				}
-			} else if len(openComments) == 0 && len(fs) > 0 && allIn(openFindings, fs) {
-				unverifiedFindings, unverifiedAudits = fs, as
-			}
-			// A park can be over both holds: each is recorded, and it lifts
-			// when both have cleared. A failed read leaves fs empty, so only
-			// a round with no open finding is taken to be over the churn.
-			parkedChurn = churnHold && allIn(openFindings, unverifiedFindings)
-		}
-	}
-	about := parkSubject(failed, conflict, comments, findings)
-	if parkedChurn {
-		about = nil
-	}
-	failed = parkLifts(failed, conflict, openComments, openFindings)
 	s.leaveQueueWhy(ctx, pr, why)
 	s.nudgeLine(ctx, pr)
 	r := lastRound(b)
@@ -520,22 +492,77 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	if asks {
 		question = cmp(question, r.Question)
 	}
-	// When a person is asked a question while the round's findings still hold
-	// the merge as unverified agent-marked fixes (with no push from the round
-	// pending), passing checks alone must not withdraw the person's question
-	// (audit 5463.2). Resting rounds keep ParkedChecks so dated waitingUntil
-	// checks like dep-age still wake on schedule (WP-2567).
-	if asks && len(failed) > 0 && len(findings) > 0 && !r.Pushed && (r.Held == nil || r.Held.State != heldApplied) {
-		fs, _, herr := s.unverifiedAuditHoldFindings(ctx, pr)
-		if herr != nil {
-			if readFault(herr) {
-				s.log.WarnContext(ctx, "read unverified audit hold for check park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
+	churn := s.prChurnStatus(ctx, pr)
+	churnHold := churn != nil && churn.HoldActive && churn.Report.Tripped
+	roundFailed := failed
+	openComments, openFindings := s.unsettledParkWork(ctx, pr, comments, findings)
+	roundPushed := r.Pushed || (r.Held != nil && r.Held.State == heldApplied)
+
+	// Compute the active auto-lift holds (ParkedChecks, ParkedChurn,
+	// ParkedAuditVerify) in one place. Every recorded hold is evaluated as a
+	// conjunction in parkHoldsCleared: all recorded holds must clear before
+	// the park lifts, and no single hold clearing can withdraw a park while
+	// another hold remains (audits 5463.2, 5488.2, 5492.1, 5568.1).
+	var (
+		noUndealt          bool
+		parkedChurn        bool
+		unverifiedFindings []string
+		unverifiedAudits   []int64
+		unverifiedReadErr  bool
+	)
+	if !conflict && len(openComments) == 0 && len(openFindings) == 0 {
+		undealt, uerr := s.undealtComments(ctx, pr)
+		noUndealt = uerr == nil && len(undealt) == 0
+		if noUndealt {
+			parkedChurn = churnHold
+		}
+		// Check for an unverified audit hold whenever there are no failed
+		// checks (so a pure audit-verify or churn+audit-verify park self-heals)
+		// or the round carried findings without pushing a new change (so a
+		// mixed check + unverified-finding park records both holds instead of
+		// dropping either or lifting prematurely).
+		if len(roundFailed) == 0 && noUndealt || len(roundFailed) > 0 && len(findings) > 0 && !roundPushed {
+			fs, as, herr := s.unverifiedAuditHoldFindings(ctx, pr)
+			if herr != nil {
+				if readFault(herr) {
+					s.log.WarnContext(ctx, "read unverified audit hold for park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
+				}
+				if len(roundFailed) > 0 {
+					unverifiedReadErr = true
+				}
+			} else if len(fs) > 0 && (len(roundFailed) == 0 || slices.ContainsFunc(findings, func(id string) bool { return slices.Contains(fs, id) })) {
+				unverifiedFindings, unverifiedAudits = fs, as
 			}
-			failed = nil
-		} else if slices.ContainsFunc(findings, func(id string) bool { return slices.Contains(fs, id) }) {
-			failed = nil
 		}
 	}
+
+	about := parkSubject(roundFailed, conflict, comments, findings)
+	if parkedChurn {
+		about = nil
+	}
+	liftChecks := parkLifts(roundFailed, conflict, openComments, openFindings)
+
+	// A verifying follow-up audit or person confirmation answers a park over
+	// unverified agent-marked fixes: always for a rest (paired with ParkedChurn
+	// and/or ParkedChecks when those are also active), and for a person's
+	// question only when no churn hold is active and the question or reason
+	// names one of those unverified findings or audits so neither churn-held
+	// nor unrelated questions are ever withdrawn (WP-2349, audits 4298.1,
+	// 5492.1, 5568.1).
+	verifyEligible := noUndealt && len(unverifiedFindings) > 0 &&
+		(!asks || (!churnHold && namesUnverifiedAudit(question+"\n"+why, unverifiedFindings, unverifiedAudits)))
+
+	// When asking a person, checks passing may only lift (or share waits on)
+	// the park when every co-occurring hold is also auto-liftable: a churn hold
+	// never auto-lifts a person's question, and an unreadable or unnamed
+	// unverified hold on the round's findings must not be bypassed by passing
+	// checks.
+	if asks && len(liftChecks) > 0 {
+		if churnHold || unverifiedReadErr || (len(unverifiedFindings) > 0 && !verifyEligible) {
+			liftChecks = nil
+		}
+	}
+
 	r.Parked, r.ParkSHA = why, pr.HeadSHA
 	r.ParkedOn = s.stillOpen(ctx, pr, about)
 	r.ParkNamed = nil
@@ -545,21 +572,14 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 			r.ParkNamed = open
 		}
 	}
-	r.ParkedChecks = slices.Clone(failed)
 	r.WaitsOn = s.namedRequests(ctx, pr, question+"\n"+r.Answer)
-	if len(r.WaitsOn) == 0 {
-		r.WaitsOn = s.sharedWaits(ctx, pr, failed)
+	if len(r.WaitsOn) == 0 && len(unverifiedFindings) == 0 && !parkedChurn {
+		r.WaitsOn = s.sharedWaits(ctx, pr, liftChecks)
 	}
+	r.ParkedChecks = slices.Clone(liftChecks)
 	// A diagnosis answers neither a person's question nor a request.
 	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks
-	// A verifying follow-up audit or person confirmation answers a park over
-	// unverified agent-marked fixes: always for a rest (paired with ParkedChurn
-	// when a churn hold is also active), and for a person's question only when
-	// no churn hold is active and the question or reason names one of those
-	// unverified findings or audits so neither churn-held nor unrelated
-	// questions are ever withdrawn (WP-2349, audit 4298.1, audit 5492.1).
-	r.ParkedAuditVerify = len(unverifiedFindings) > 0 && len(r.WaitsOn) == 0 &&
-		(!asks || (!churnHold && namesUnverifiedAudit(question+"\n"+why, unverifiedFindings, unverifiedAudits)))
+	r.ParkedAuditVerify = verifyEligible && len(r.WaitsOn) == 0
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
 	}
@@ -1192,13 +1212,7 @@ func (s *Service) settledWhileParked(ctx context.Context, b *Babysit, pr *PullRe
 		reply = s.parkNamedSettled(ctx, pr, r)
 	}
 	if reply == "" {
-		reply = s.parkChecksPassed(ctx, pr, r)
-	}
-	if reply == "" {
-		reply = s.parkChurnCleared(ctx, pr, r)
-	}
-	if reply == "" {
-		reply = s.parkAuditVerifyCleared(ctx, b, pr, r)
+		reply = s.parkHoldsCleared(ctx, b, pr, r)
 	}
 	if reply == "" {
 		reply = s.parkWaitsClosed(ctx, r)
@@ -1297,91 +1311,150 @@ func (s *Service) parkChecksPassed(ctx context.Context, pr *PullRequest, r *Baby
 		map[bool]string{true: "it", false: "them"}[len(r.ParkedChecks) == 1])
 }
 
-// parkChurnCleared is the reply when the active PR churn hold a park was over
-// is no longer active, and neither is the unverified audit hold it was also
-// over (ParkedAuditVerify), else "" (WP-2289).
-func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *BabysitRound) string {
-	if !r.ParkedChurn {
+// parkHoldsCleared evaluates all auto-lift holds recorded on a parked round
+// (ParkedChecks, ParkedChurn, ParkedAuditVerify) as a single conjunction:
+// every recorded hold must clear before the park lifts, so mixed-hold parks
+// neither withdraw prematurely on a partial clear nor stall with no lifter
+// once every hold clears (WP-914, WP-2289, WP-2349, audits 5463.2, 5488.2,
+// 5492.1, 5568.1).
+//
+// When no hold is recorded on r yet, it runs backfillParkedAuditVerify so
+// pre-deploy parks over unverified audits still self-heal (audit 4305.1).
+func (s *Service) parkHoldsCleared(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) string {
+	hasChecks := len(r.ParkedChecks) > 0
+	hasChurn := r.ParkedChurn
+	hasVerify := r.ParkedAuditVerify
+	if !hasChecks && !hasChurn && !hasVerify {
+		s.backfillParkedAuditVerify(ctx, b, pr, r)
 		return ""
 	}
-	if held, err := s.churnHeld(ctx, pr); err != nil || held {
-		return ""
-	}
-	if r.ParkedAuditVerify {
-		if findings, _, err := s.unverifiedAuditHoldFindings(ctx, pr); err != nil || len(findings) > 0 {
+	if hasVerify {
+		if !s.auditVerifyHoldCleared(ctx, pr) {
 			return ""
 		}
-		return "The PR churn hold and the unverified agent-marked audit hold it was parked over have both cleared."
+		// Defense in depth: an active churn hold never lets an audit-verify
+		// lift withdraw a park on its own (audit 5492.1).
+		if !hasChurn {
+			if held, herr := s.churnHeld(ctx, pr); herr != nil || held {
+				return ""
+			}
+		}
 	}
-	return "The PR churn hold it was parked over is no longer active."
+	if hasChurn {
+		if held, err := s.churnHeld(ctx, pr); err != nil || held {
+			return ""
+		}
+	}
+	var checksReply string
+	if hasChecks {
+		checksReply = s.parkChecksPassed(ctx, pr, r)
+		if checksReply == "" {
+			return ""
+		}
+	}
+	if hasVerify {
+		s.log.InfoContext(ctx, "babysit unparked: unverified audit hold cleared", "repo", pr.Repo, "number", pr.Number, "round", r.N)
+	}
+	switch {
+	case hasChecks && !hasChurn && !hasVerify:
+		return checksReply
+	case hasChurn && !hasChecks && !hasVerify:
+		return "The PR churn hold it was parked over is no longer active."
+	case hasVerify && !hasChecks && !hasChurn:
+		return "The unverified agent-marked audit hold it was parked over has cleared."
+	default:
+		var cleared []string
+		if hasChecks {
+			cleared = append(cleared, fmt.Sprintf("the failing %s (%s) passed",
+				map[bool]string{true: "check", false: "checks"}[len(r.ParkedChecks) == 1], joinAnd(r.ParkedChecks)))
+		}
+		if hasChurn {
+			cleared = append(cleared, "the PR churn hold cleared")
+		}
+		if hasVerify {
+			cleared = append(cleared, "the unverified agent-marked audit hold cleared")
+		}
+		return "All holds the park was over have cleared: " + strings.Join(cleared, " and ") + "."
+	}
 }
 
-// parkAuditVerifyCleared is the reply when the unverified agent-marked audit
-// hold a park was over has cleared (by a follow-up audit or a person's
-// decision), else "" (WP-2349). While still unverified, it lets
-// ensureVerifyingFollowUpAuditState kick off or retry the automatic verifying
-// follow-up audit so a parked PR self-heals once cooldowns expire.
-//
-// For parks recorded before ParkedAuditVerify existed that are still held over
-// an unverified audit hold with no other park subject (audit 4305.1), it tags
-// ParkedAuditVerify on the round once verified against the same naming gate,
-// so pre-deploy parks self-heal once their verifying audit completes.
-func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) string {
+// auditVerifyHoldCleared reports whether pr's unverified agent-marked audit
+// hold has cleared. While still unverified, it invokes
+// ensureVerifyingFollowUpAuditState so automatic verifying audits self-heal
+// once cooldowns expire.
+func (s *Service) auditVerifyHoldCleared(ctx context.Context, pr *PullRequest) bool {
+	findings, _, err := s.unverifiedAuditHoldFindings(ctx, pr)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read unverified audit hold for parked pull request", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		}
+		return false
+	}
+	if len(findings) > 0 {
+		s.ensureVerifyingFollowUpAuditState(ctx, pr)
+		return false
+	}
+	return true
+}
+
+// backfillParkedAuditVerify tags ParkedAuditVerify on pre-deploy parks that
+// predate the field and are held solely over an unverified audit hold, subject
+// to the same naming gate as parkBabysit (audit 4305.1).
+func (s *Service) backfillParkedAuditVerify(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) {
+	if r.ParkedAuditVerify || r.Parked == "" || len(r.WaitsOn) > 0 || r.ParkedChurn ||
+		(r.ChurnHold && !resting(r)) ||
+		len(r.ParkedOn) > 0 || len(r.ParkedChecks) > 0 ||
+		len(r.Checks) > 0 || r.Conflict || len(r.Comments) > 0 {
+		return
+	}
 	findings, audits, err := s.unverifiedAuditHoldFindings(ctx, pr)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read unverified audit hold for parked pull request", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
-		return ""
+		return
 	}
-	if !r.ParkedAuditVerify {
-		if len(findings) == 0 || r.Parked == "" || len(r.WaitsOn) > 0 || r.ParkedChurn ||
-			(r.ChurnHold && !resting(r)) ||
-			len(r.ParkedOn) > 0 || len(r.ParkedChecks) > 0 ||
-			len(r.Checks) > 0 || r.Conflict || len(r.Comments) > 0 {
-			return ""
-		}
-		if len(r.ParkNamed) > 0 && !allIn(r.ParkNamed, findings) {
-			return ""
-		}
-		if len(r.Findings) > 0 {
-			if _, openFindings := s.unsettledParkWork(ctx, pr, nil, r.Findings); !allIn(openFindings, findings) {
-				return ""
-			}
-		}
-		if held, herr := s.churnHeld(ctx, pr); herr != nil || held {
-			return ""
-		}
-		if !resting(r) && !namesUnverifiedAudit(r.Question+"\n"+r.Parked, findings, audits) {
-			return ""
-		}
-		if undealt, uerr := s.undealtComments(ctx, pr); uerr != nil || len(undealt) > 0 {
-			return ""
-		}
-		r.ParkedAuditVerify = true
-		raw, _ := json.Marshal(b.Rounds)
-		if serr := s.setBabysit(ctx, b, map[string]any{"rounds": string(raw)}); serr != nil {
-			r.ParkedAuditVerify = false
-			return ""
-		}
-		s.ensureVerifyingFollowUpAuditState(ctx, pr)
-		return ""
+	if len(findings) == 0 {
+		return
 	}
-	if len(findings) > 0 {
-		s.ensureVerifyingFollowUpAuditState(ctx, pr)
-		return ""
+	if len(r.ParkNamed) > 0 && !allIn(r.ParkNamed, findings) {
+		return
 	}
-	// Over a churn hold too: parkChurnCleared lifts a double-hold rest once
-	// both have cleared, and an active churn hold never lets an audit verify
-	// lift withdraw a park on its own (audit 5492.1).
-	if r.ParkedChurn {
-		return ""
+	if len(r.Findings) > 0 {
+		if _, openFindings := s.unsettledParkWork(ctx, pr, nil, r.Findings); len(openFindings) > 0 {
+			return
+		}
 	}
 	if held, herr := s.churnHeld(ctx, pr); herr != nil || held {
+		return
+	}
+	if !resting(r) && !namesUnverifiedAudit(r.Question+"\n"+r.Parked, findings, audits) {
+		return
+	}
+	if undealt, uerr := s.undealtComments(ctx, pr); uerr != nil || len(undealt) > 0 {
+		return
+	}
+	r.ParkedAuditVerify = true
+	raw, _ := json.Marshal(b.Rounds)
+	if serr := s.setBabysit(ctx, b, map[string]any{"rounds": string(raw)}); serr != nil {
+		r.ParkedAuditVerify = false
+		return
+	}
+	s.ensureVerifyingFollowUpAuditState(ctx, pr)
+}
+
+// parkAuditVerifyCleared is the standalone unverified-audit hold lift helper
+// retained for direct callers; settledWhileParked evaluates all holds together
+// via parkHoldsCleared.
+func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) string {
+	if !r.ParkedAuditVerify {
+		s.backfillParkedAuditVerify(ctx, b, pr, r)
 		return ""
 	}
-	s.log.InfoContext(ctx, "babysit unparked: unverified audit hold cleared", "repo", pr.Repo, "number", pr.Number, "round", r.N)
-	return "The unverified agent-marked audit hold it was parked over has cleared."
+	if r.ParkedChurn || len(r.ParkedChecks) > 0 {
+		return ""
+	}
+	return s.parkHoldsCleared(ctx, b, pr, r)
 }
 
 // checksPassed: every one of names passed on the pull request's head ("checks"
