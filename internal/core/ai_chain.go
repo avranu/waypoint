@@ -53,6 +53,10 @@ type ModelAttempt struct {
 	providerID int64
 	// status is the HTTP status the attempt got, 0 when none; not part of the log.
 	status int
+	// chainFrom is the first index in chain covered by this attempt (the start
+	// of a batched gateway request, or the single entry's index); not part of
+	// the log.
+	chainFrom int
 }
 
 // usageSink collects the HTTP requests one chain call took (a client retries some: a 429 with Retry-After, a schema
@@ -170,7 +174,11 @@ func classifyModelError(err error) string {
 	case errors.As(err, &me):
 		m := strings.ToLower(me.Error())
 		switch {
-		case strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") || strings.Contains(m, "quota") || strings.Contains(m, "usage exceeded"):
+		case strings.EqualFold(me.code, gatewayNoModelAtBar) || strings.Contains(m, gatewayNoModelAtBar) ||
+			strings.Contains(m, "nothing at the quality bar") || strings.Contains(m, "no model at the"):
+			return "no_model_at_bar"
+		case strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") || strings.Contains(m, "quota") ||
+			strings.Contains(m, "usage exceeded") || strings.Contains(m, "cooling down") || strings.Contains(m, "at a limit"):
 			return "rate_limit"
 		case strings.Contains(m, "not found") || strings.Contains(m, "unknown model") || strings.Contains(m, "no such model"),
 			strings.Contains(m, "unavailable"), strings.Contains(m, "overloaded"), strings.Contains(m, "upstream request failed"),
@@ -388,6 +396,7 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 				runSys = tc.runnerSystem
 			}
 			used, a, err := s.runnerAttempt(ctx, cm, runSys, prompt, schema, out, perCall)
+			a.chainFrom = i
 			attempts = append(attempts, a)
 			if err == nil {
 				return used, i + 1, attempts, nil
@@ -589,8 +598,10 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		call.priority = routing.priorityOrNone()
 		s.recordAICall(ctx, call)
+		a.chainFrom = at[0]
 		next := i + 1
 		if k := slices.Index(asked, served); k >= 0 {
+			a.chainFrom = at[k]
 			next = at[k] + 1
 		}
 		return ChainModel{ProviderID: p.ID, Model: model, Paid: cm.Paid}, next, append(attempts, a), nil

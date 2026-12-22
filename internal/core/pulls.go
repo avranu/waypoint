@@ -1659,10 +1659,25 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	defer tidy()
 
+	checkDiffRef := func(retryFmt string) error {
+		if s.prDiffAtHead(ctx, cl, f, pr.Repo, pr.Number, "", fp.HeadSHA, true) {
+			return nil
+		}
+		if cur, cerr := cl.GetPR(ctx, f, pr.Repo, pr.Number); cerr == nil && cur != nil && !sameSHA(cur.HeadSHA, fp.HeadSHA) {
+			return &errSkip{"a newer push (" + short(cur.HeadSHA) + ") replaced " + short(fp.HeadSHA)}
+		}
+		return fmt.Errorf(retryFmt, short(fp.HeadSHA))
+	}
+	if err := checkDiffRef("pull request diff ref is not at %s yet; will retry"); err != nil {
+		return res, err
+	}
 	diff, err := cl.PRDiff(ctx, f, pr.Repo, fp)
 	if errors.Is(err, errDiffTooLarge) {
 		return res, &errSkip{diffTooLargeSummary}
 	} else if err != nil {
+		return res, err
+	}
+	if err := checkDiffRef("pull request diff ref changed while reading %s; will retry"); err != nil {
 		return res, err
 	}
 	private, err := s.privatePaths(ctx, cl, f, pr.Repo, fp.HeadSHA, cmp(fp.BaseRef, pr.BaseRef))

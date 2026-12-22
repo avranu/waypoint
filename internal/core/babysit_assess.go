@@ -1018,6 +1018,10 @@ func (s *Service) unsettledParkWork(ctx context.Context, pr *PullRequest, commen
 	}
 	openFindings = findings
 	if len(findings) > 0 {
+		// Settled is what the round marked: a fix it committed but Waypoint
+		// hasn't pushed yet still reads as unverified at the old head, and
+		// must not count as work left, or the park loses its checks and its
+		// unverified-audit tag. auditRoundWork retries a fix never pushed.
 		if todo, err := s.auditTodoErr(ctx, pr.ID); err == nil {
 			rows, rerr := s.db.R.QueryContext(ctx, `SELECT f.audit_id, f.ordinal FROM code_audit_findings f
 				JOIN code_audits a ON a.id = f.audit_id WHERE a.pr_id = ?`, pr.ID)
@@ -1242,6 +1246,7 @@ func (s *Service) openAmong(ctx context.Context, pr *PullRequest, ids []string) 
 			open[rc.Ref] = true
 		}
 	}
+	// Marked, not verified, is closed here, as in unsettledParkWork.
 	todo, err := s.auditTodoErr(ctx, pr.ID)
 	if err != nil {
 		return nil, false

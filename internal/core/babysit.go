@@ -1050,7 +1050,7 @@ func (s *Service) retireSettledRound(ctx context.Context, b *Babysit, pr *PullRe
 	}
 	// The findings it was given count as work still, though auditRoundWork
 	// leaves them to the round. Fail closed on read error.
-	todo, err := s.auditTodoErr(ctx, pr.ID)
+	todo, err := s.auditTodoWithUnverifiedErr(ctx, pr.ID)
 	if err != nil {
 		return false
 	}
@@ -1956,6 +1956,7 @@ afterQueuedJob:
 		s.depAgeOver(ctx, b)
 	}
 	s.cancelStaleFootprints(ctx, pr)
+	s.invalidateFalseCarry(ctx, pr)
 	checks, hold, ok := s.reviewsSettled(ctx, pr)
 	if !ok {
 		return

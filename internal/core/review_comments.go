@@ -1910,11 +1910,18 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 			t.Refused = refusedRound(b, pr.HeadSHA)
 		}
 		if !all {
+			priorRounds := b.Rounds
+			if b.JobID != 0 {
+				priorRounds = slices.DeleteFunc(slices.Clone(b.Rounds), func(r BabysitRound) bool { return r.Job == b.JobID })
+			}
 			t.Findings = slices.DeleteFunc(t.Findings, func(f TodoFinding) bool {
-				// A footprint recovery round is for a finding an earlier round
-				// was given (WP-2642), as auditRoundWork offers it.
-				return f.startsRound() && slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) }) &&
-					!footprintUnverifiedRetryable(b.Rounds, pr.HeadSHA, f)
+				if !f.startsRound() {
+					return false
+				}
+				if f.UnverifiedFix && unverifiedFixRetryableAt(priorRounds, pr.HeadSHA, f) {
+					return false
+				}
+				return slices.ContainsFunc(priorRounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) })
 			})
 		}
 	}

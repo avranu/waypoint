@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -350,6 +351,45 @@ func (c *httpForgeClient) PRDiff(ctx context.Context, f *Forge, repo string, pr 
 		return c.glDiff(ctx, f, repo, pr.Number)
 	}
 	return c.raw(ctx, f, fmt.Sprintf("/repos/%s/pulls/%d.diff", repo, pr.Number), "text/plain", maxDiffBytes)
+}
+
+// PRDiffHead returns the commit SHA that Forgejo/Gitea's pull request diff ref
+// (refs/pull/{number}/head) currently points to. Forgejo updates that ref
+// asynchronously after a branch push, so GET /pulls/{n} can report the new
+// branch head while GET /pulls/{n}.diff still serves the previous head's diff
+// (WP-2567). GitHub and GitLab return ErrUnsupported.
+func (c *httpForgeClient) PRDiffHead(ctx context.Context, f *Forge, repo string, number int) (string, error) {
+	if f.Kind == "github" || f.Kind == "gitlab" {
+		return "", ErrUnsupported
+	}
+	var raw json.RawMessage
+	if err := c.do(ctx, f, http.MethodGet, fmt.Sprintf("/repos/%s/git/refs/pull/%d/head", repo, number), nil, &raw); err != nil {
+		return "", err
+	}
+	type gitRef struct {
+		Ref    string `json:"ref"`
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	wantRef := fmt.Sprintf("refs/pull/%d/head", number)
+	var list []gitRef
+	if err := json.Unmarshal(raw, &list); err == nil {
+		for _, r := range list {
+			if r.Ref == wantRef && r.Object.SHA != "" {
+				return r.Object.SHA, nil
+			}
+		}
+		if len(list) == 1 && list[0].Object.SHA != "" {
+			return list[0].Object.SHA, nil
+		}
+		return "", fmt.Errorf("pull ref %s not found in response", wantRef)
+	}
+	var one gitRef
+	if err := json.Unmarshal(raw, &one); err == nil && one.Object.SHA != "" {
+		return one.Object.SHA, nil
+	}
+	return "", fmt.Errorf("unreadable pull ref %s response", wantRef)
 }
 
 // CompareDiff reads the unified diff between base and head (or head alone when

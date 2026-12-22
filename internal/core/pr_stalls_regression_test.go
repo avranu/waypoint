@@ -1170,3 +1170,479 @@ func TestLostDeclinedOrDismissedHeldRequestRecoversOnStep(t *testing.T) {
 		}
 	})
 }
+
+// TestBabysitSelfHealsFalseCarryAndQueuesVerifyingAudit reproduces the
+// Assistant/JobHunt#479 / WP-2567 incident: a multi-commit forward push was
+// falsely carried from the audited head while Forgejo's /pulls/N.diff lagged,
+// leaving carried_sha set and the babysitter parked in needs_person over
+// unverified agent-marked fixes. Both babysitStep and CheckAudits must
+// invalidate the false carry, queue a verifying follow-up audit on the real
+// head, and resume watching automatically.
+func TestBabysitSelfHealsFalseCarryAndQueuesVerifyingAudit(t *testing.T) {
+	const (
+		auditedSHA = "cabc3a01111"
+		midSHA     = "035171e2222"
+		pushedSHA  = "7506dec3333"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	p.HeadSHA = auditedSHA
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+	pr := be.pr(7)
+	be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
+		be.s.nowMS(), be.admin.User.ID, pr.ID))
+	be.start(be.pr(7))
+
+	// Audit #1 on cabc3a0 finds a high defect; an agent marks it fixed.
+	be.endAudit(box, "done", [2]string{"high", "Label-form sponsorship denial fails"})
+	firstID := be.auditID()
+	agentActor := *be.admin
+	agentActor.Agent = "google/gemini-4-neon-high"
+	// Allow mark by pushing the new head first, then corrupting carried_sha to
+	// simulate the pre-fix Forgejo stale-diff false carry in production.
+	pushed := p
+	pushed.HeadSHA = pushedSHA
+	be.fg.parents = map[string][]string{
+		pushedSHA: {midSHA},
+		midSHA:    {auditedSHA},
+	}
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(firstID) + ".1"}, State: "fixed", Note: "fixed in 035171e1",
+	}); err != nil {
+		t.Fatalf("agent mark fixed failed: %v", err)
+	}
+	be.s.Wait()
+	be.ci(pushedSHA, CheckSuccess)
+
+	// Remove any auto-queued audit or completed review on pushedSHA and inject
+	// the pre-fix false carry + skipped bot_run + needs_person babysit state
+	// observed on Assistant/JobHunt#479.
+	be.exec(fmt.Sprintf(`DELETE FROM runner_jobs WHERE source = 'audit' AND source_id > %d`, firstID))
+	be.exec(fmt.Sprintf(`DELETE FROM code_audits WHERE id > %d`, firstID))
+	be.exec(fmt.Sprintf(`DELETE FROM bot_runs WHERE pr_id = %d AND lower(head_sha) = lower('%s')`, pr.ID, pushedSHA))
+	be.exec(fmt.Sprintf(`UPDATE pull_requests SET carried_sha = '%s', carried_from_sha = '%s', carried_at = %d WHERE id = %d`,
+		pushedSHA, auditedSHA, be.s.nowMS(), pr.ID))
+	be.exec(fmt.Sprintf(`INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
+		VALUES (%d, -1, '%s', 'stalehash', '', '%s', %d, 1, '%s', %d)`,
+		pr.ID, pushedSHA, auditedSHA, be.s.nowMS(), auditedSHA, be.s.nowMS()))
+	// Seed the false-carry skipped bot_run ("Same change as ...") that previously
+	// kept computeGate green and signedOff true even after carried_sha was cleared (5491.2).
+	be.exec(fmt.Sprintf(`INSERT INTO bot_runs(project_id, pr_id, kind, head_sha, status, summary, created_at, finished_at)
+		VALUES (%d, %d, 'review', '%s', 'skipped', 'Same change as cabc3a0, already reviewed: No issues found', %d, %d)`,
+		be.p.ID, pr.ID, pushedSHA, be.s.nowMS(), be.s.nowMS()))
+	be.exec(`UPDATE babysits SET state = 'needs_person', job_id = NULL, wait = 'audit #1 has 1 finding marked fixed by an agent without a verifying follow-up audit (1.1): push the fix and wait for the follow-up audit, or have a person confirm'`)
+
+	// Stepping the babysit must invalidate the false carry + its skipped bot_run,
+	// requeue review, and move out of needs_person (into watching for the fresh review).
+	be.step()
+	if got := be.pr(7); got.carriedSHA != "" {
+		t.Fatalf("false carry was not cleared: carriedSHA=%q", got.carriedSHA)
+	}
+	prNow := be.pr(7)
+	if be.s.signedOff(be.ctx, &BotRun{PR: prNow}, pushedSHA, true) {
+		t.Fatalf("signedOff stayed true after invalidating false-carry skipped bot_run")
+	}
+	if _, note, _, _, gerr := be.s.computeGate(be.ctx, prNow, "medium"); gerr != nil || note == "Reviewed: no issues found" {
+		t.Fatalf("computeGate kept false-carry sign-off after invalidation: note=%q err=%v", note, gerr)
+	}
+	if b := be.babysit(); b.State == BabysitNeedsPerson {
+		t.Fatalf("babysit stayed in needs_person after false-carry recovery: %s %q", b.State, b.Wait)
+	}
+
+	// Once the requeued review completes, the next step queues the verifying follow-up audit.
+	be.drain()
+	be.step()
+	if got := be.audits(); len(got) != 2 || !strings.Contains(got[1], pushedSHA) {
+		t.Fatalf("verifying follow-up audit not queued after clearing false carry: %v", got)
+	}
+
+	// Completing the verifying follow-up audit cleanly clears the hold.
+	be.endAudit(box, "done")
+	be.step()
+	if r := be.reasons(7); strings.Contains(r, "without a verifying follow-up audit") {
+		t.Fatalf("unverified hold remained after verifying audit finished: %q", r)
+	}
+}
+
+// Audit #5491.3 and #5491.11: false carries with NO agent-marked findings must
+// still be self-healed on babysitStep, and both the non-carry parent-shape and
+// live diff-hash mismatch branches of invalidateFalseCarry must clear the carry.
+func TestBabysitSelfHealsFalseCarryWithoutFindingsAndAllBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		parents    map[string][]string
+		storedHash string
+	}{
+		{
+			name: "multi_commit_no_findings",
+			parents: map[string][]string{
+				"7506dec3333": {"035171e2222"},
+				"035171e2222": {"cabc3a01111"},
+			},
+			storedHash: "", // proves Contains branch fires without needing diff hash
+		},
+		{
+			name: "non_carry_parent_shape",
+			parents: map[string][]string{
+				"7506dec3333": {"other111111", "other222222", "other333333"},
+			},
+			storedHash: "", // proves default non-carry parent-shape branch fires
+		},
+		{
+			name: "merge_shape_live_diff_mismatch",
+			parents: map[string][]string{
+				"7506dec3333": {"cabc3a01111", "basebase01"},
+			},
+			storedHash: "stalehash-mismatch", // valid merge shape; live diff hash mismatch clears carry
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			p := bsPR
+			p.Author = be.admin.User.Username
+			p.HeadSHA = "7506dec3333"
+			be.pullHook("opened", p)
+			be.s.Wait()
+			be.drain()
+			pr := be.pr(7)
+			be.sg.parents = tc.parents
+			be.fg.parents = tc.parents
+			be.exec(fmt.Sprintf(`DELETE FROM bot_runs WHERE pr_id = %d AND lower(head_sha) = lower('7506dec3333')`, pr.ID))
+			be.exec(fmt.Sprintf(`UPDATE pull_requests SET carried_sha = '7506dec3333', carried_from_sha = 'cabc3a01111', carried_at = %d WHERE id = %d`,
+				be.s.nowMS(), pr.ID))
+			be.exec(fmt.Sprintf(`INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
+				VALUES (%d, -1, '7506dec3333', '%s', '', 'cabc3a01111', %d, 1, 'cabc3a01111', %d)`,
+				pr.ID, tc.storedHash, be.s.nowMS(), be.s.nowMS()))
+			be.exec(fmt.Sprintf(`INSERT INTO bot_runs(project_id, pr_id, kind, head_sha, status, summary, created_at, finished_at)
+				VALUES (%d, %d, 'review', '7506dec3333', 'skipped', 'Same change as cabc3a0, already reviewed: No issues found', %d, %d)`,
+				be.p.ID, pr.ID, be.s.nowMS(), be.s.nowMS()))
+			be.start(be.pr(7))
+			be.ci("7506dec3333", CheckSuccess)
+			be.step()
+			prNow := be.pr(7)
+			if prNow.carriedSHA != "" {
+				t.Fatalf("%s: false carry was not cleared: carriedSHA=%q", tc.name, prNow.carriedSHA)
+			}
+			if be.s.signedOff(be.ctx, &BotRun{PR: prNow}, "7506dec3333", true) {
+				t.Fatalf("%s: signedOff stayed true after invalidating false-carry skipped bot_run", tc.name)
+			}
+			if _, note, _, _, err := be.s.computeGate(be.ctx, prNow, "medium"); err != nil || note == "Reviewed: no issues found" {
+				t.Fatalf("%s: computeGate kept false-carry sign-off: note=%q err=%v", tc.name, note, err)
+			}
+			var invalidated, requeued int
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND kind = 'review' AND lower(head_sha) = lower('7506dec3333') AND status = 'failed' AND error LIKE 'invalidated false carry%'`, pr.ID).Scan(&invalidated); err != nil || invalidated != 1 {
+				t.Fatalf("%s: expected 1 invalidated false-carry bot_run, got %d (err=%v)", tc.name, invalidated, err)
+			}
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND kind = 'review' AND lower(head_sha) = lower('7506dec3333') AND status != 'failed'`, pr.ID).Scan(&requeued); err != nil || requeued != 1 {
+				t.Fatalf("%s: expected 1 requeued review bot_run, got %d (err=%v)", tc.name, requeued, err)
+			}
+		})
+	}
+}
+
+// Audit #5491.4: if a verifying audit V1 created AFTER an agent's fix mark on
+// the new head reports its own open high finding V1.1, ensureVerifyingFollowUpAuditState
+// must NOT replace V1 with a second audit V2 on the unchanged head, and V1.1
+// must continue holding the merge.
+func TestVerifyingAuditWithOpenHighFindingNotOverwrittenOnSameHead(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+	be.start(be.pr(7))
+
+	// Audit #1 on initial head is a carried review-round audit with a high finding.
+	be.endAudit(box, "done", [2]string{"high", "Original bug"})
+	firstID := be.auditID()
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = 'review-round:777:audit' WHERE id = %d`, firstID))
+
+	// Push new head first (so MarkAuditFindings allows marking fixed), mark 1.1
+	// fixed by agent, then advance clock so V1 is created AFTER decided_at.
+	pushed := p
+	pushed.HeadSHA = "8888888bbbb"
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	be.exec(fmt.Sprintf(`DELETE FROM runner_jobs WHERE source = 'audit' AND source_id > %d`, firstID))
+	be.exec(fmt.Sprintf(`DELETE FROM code_audits WHERE id > %d`, firstID))
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/claude-sonnet-5-5"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(firstID) + ".1"}, State: "fixed", Note: "fixed",
+	}); err != nil {
+		t.Fatalf("mark fixed: %v", err)
+	}
+	be.setClock(be.clockNow().Add(2 * time.Minute))
+	be.ci("8888888bbbb", CheckSuccess)
+	be.step()
+
+	// Finish verifying audit V1 on 8888888bbbb WITH its own open high finding.
+	be.endAudit(box, "done", [2]string{"high", "New regression on 8888888"})
+	v1ID := be.auditID()
+
+	// Re-running ensureVerifyingFollowUpAuditState must NOT queue V2 on 8888888bbbb.
+	st := be.s.ensureVerifyingFollowUpAuditState(be.ctx, be.pr(7))
+	if st.started {
+		t.Fatalf("unexpectedly queued a replacement audit over V1 #%d on unchanged head", v1ID)
+	}
+	if got := be.audits(); len(got) != 2 {
+		t.Fatalf("expected exactly 2 audits (original + V1), got %d: %v", len(got), got)
+	}
+	if r := be.reasons(7); !strings.Contains(r, fmt.Sprintf("%d.1", v1ID)) {
+		t.Fatalf("V1 open high finding %d.1 stopped holding merge: %q", v1ID, r)
+	}
+}
+
+// Audit #5497.1 & #5497.7:
+//   - If V0 on head H was created BEFORE an agent marked an older finding fixed
+//     and V0 finishes with its own open high finding V0.1, rotating V0 to
+//     :prior-verify:<V0> to queue V1 on H must NEVER drop V0.1 from auditHolds
+//     or auditTodo even when V1 finishes clean.
+//   - sweepVerifyingFollowUpAudits must select a PR whose current head only has
+//     a done canonical audit created before the fix mark.
+func TestReplacedSameHeadAuditRetainsOpenHighFindingsAndSweepSelectsIt(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+	be.start(be.pr(7))
+
+	// Audit #1 on initial head is a carried review-round audit with a high defect.
+	be.endAudit(box, "done", [2]string{"high", "Original carried defect"})
+	firstID := be.auditID()
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = 'review-round:778:audit' WHERE id = %d`, firstID))
+
+	// Push head H and finish V0 on H WITH its own open high finding BEFORE marking 1.1 fixed.
+	pushed := p
+	pushed.HeadSHA = "9999999cccc"
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	be.s.requestPRAudit(be.ctx, be.pr(7).ID)
+	be.s.Wait()
+	be.endAudit(box, "done", [2]string{"high", "V0 new high defect on H"})
+	v0ID := be.auditID()
+
+	// Advance clock so decided_at is strictly after V0's created_at, then mark 1.1 fixed.
+	be.setClock(be.clockNow().Add(5 * time.Minute))
+	be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/claude-sonnet-5-5', decided_at = %d WHERE audit_id = %d AND ordinal = 1`,
+		be.s.nowMS(), firstID))
+
+	// sweepVerifyingFollowUpAudits must select this PR and queue V1 (replacing V0's key).
+	be.s.verifySweepAfter.Store(0)
+	be.s.sweepVerifyingFollowUpAudits(be.ctx)
+	be.s.Wait()
+	if got := be.audits(); len(got) < 3 {
+		t.Fatalf("sweepVerifyingFollowUpAudits did not queue V1 over predating done V0: %v", got)
+	}
+
+	// Finish V1 cleanly with zero findings.
+	be.endAudit(box, "done")
+	v1ID := be.auditID()
+	if v1ID == v0ID {
+		t.Fatalf("expected distinct V1 audit after rotating V0 #%d", v0ID)
+	}
+
+	// V0.1 MUST still appear in both auditTodo and merge holds (auditHolds).
+	wantID := fmt.Sprintf("%d.1", v0ID)
+	todo := be.s.auditTodo(be.ctx, be.pr(7).ID)
+	foundTodo := false
+	for _, f := range todo {
+		if f.ID == wantID {
+			foundTodo = true
+			break
+		}
+	}
+	if !foundTodo {
+		t.Fatalf("auditTodo dropped rotated V0 finding %s after clean V1 #%d: %+v", wantID, v1ID, todo)
+	}
+	if r := be.reasons(7); !strings.Contains(r, wantID) {
+		t.Fatalf("merge holds dropped rotated V0 finding %s after clean V1 #%d: %q", wantID, v1ID, r)
+	}
+}
+
+// TestVerifyingFollowUpAuditNotBlockedByPriorDoneAuditOnSameHead proves that a
+// done PR audit created before an agent marked a carried finding fixed cannot
+// block ensureVerifyingFollowUpAuditState from queueing a fresh verifying audit.
+func TestVerifyingFollowUpAuditNotBlockedByPriorDoneAuditOnSameHead(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+	pr := be.pr(7)
+	be.start(pr)
+
+	// Audit #1 on initial head is a carried review-round audit with a high defect.
+	be.endAudit(box, "done", [2]string{"high", "Missing null check"})
+	firstID := be.auditID()
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = 'review-round:999:audit' WHERE id = %d`, firstID))
+
+	// Push new head; Audit #2 runs and finishes on 8888888bbbb BEFORE finding 1.1 is marked fixed.
+	pushed := p
+	pushed.HeadSHA = "8888888bbbb"
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	be.s.requestPRAudit(be.ctx, be.pr(7).ID)
+	be.s.Wait()
+	be.endAudit(box, "done")
+	secondID := be.auditID()
+
+	// Advance clock so decided_at is strictly after Audit #2's created_at, then mark 1.1 fixed.
+	be.setClock(be.clockNow().Add(5 * time.Minute))
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/claude-sonnet-5-5"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(firstID) + ".1"}, State: "fixed", Note: "already fixed in 8888888",
+	}); err != nil {
+		t.Fatalf("mark fixed: %v", err)
+	}
+	be.s.Wait()
+	be.ci("8888888bbbb", CheckSuccess)
+	be.step()
+
+	got := be.audits()
+	if len(got) < 3 || !strings.Contains(got[len(got)-1], "8888888bbbb") {
+		t.Fatalf("prior done audit #%d blocked queueing a verifying follow-up audit after late fix mark: %v", secondID, got)
+	}
+	if b := be.babysit(); b.State == BabysitNeedsPerson {
+		t.Fatalf("babysit entered needs_person instead of waiting for verifying audit: %+v", b)
+	}
+
+	// The verifying audit fails: the hold still says when it is retried, though
+	// the older done audit of this head (now rotated aside) predates the mark.
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = 'failed', error = 'plan spent', finished_at = %d WHERE id = (SELECT max(id) FROM code_audits)`, be.s.nowMS()))
+	if r := be.reasons(7); !strings.Contains(r, "Waypoint retries it") {
+		t.Fatalf("hold dropped the scheduled retry: %q", r)
+	}
+}
+
+// TestBabysitRecoversAgentFixedFindingWithoutNewCommit proves that if an agent
+// marks a regular PR audit high finding fixed without advancing the PR head,
+// the babysitter dispatches a recovery round instead of parking immediately in
+// needs_person at round 0/25.
+func TestBabysitRecoversAgentFixedFindingWithoutNewCommit(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+	be.start(be.pr(7))
+
+	// Audit #1 finds a high defect on 7777777aaaa.
+	be.endAudit(box, "done", [2]string{"high", "Unchecked error return"})
+	firstID := be.auditID()
+	be.ci("7777777aaaa", CheckSuccess)
+
+	// Simulate an agent marking 1.1 fixed while HEAD is still 7777777aaaa (e.g.
+	// a round marked fixed and failed to push, or direct DB/round-own mark).
+	be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET state = 'fixed', decided_by = NULL, decided_agent = 'anthropic/claude-code', decided_at = %d WHERE audit_id = %d AND ordinal = 1`,
+		be.s.nowMS(), firstID))
+
+	// Stepping the babysit must dispatch a recovery round rather than immediately
+	// parking in needs_person at round 0.
+	be.step()
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		b := be.babysit()
+		t.Fatalf("expected 1 recovery round job for unpushed agent-fixed finding, got %d jobs (babysit=%s %q)", len(jobs), b.State, b.Wait)
+	}
+	if b := be.babysit(); b.State == BabysitNeedsPerson {
+		t.Fatalf("babysit entered needs_person instead of dispatching recovery round: %+v", b)
+	}
+
+	// Audit #5505.1: simulate Round 1 carrying 1.1, marking it fixed without pushing,
+	// and ending; stepping the babysitter must queue Recovery Round 2 whose prompt
+	// includes 1.1 AND the "[marked fixed without a new commit]" guidance.
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'done', finished_at = %d WHERE id = %d`, be.s.nowMS(), jobs[0]))
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.runnerOnline()
+	be.step()
+	jobsAfter := be.jobs()
+	if len(jobsAfter) != 2 {
+		b := be.babysit()
+		t.Fatalf("expected Recovery Round 2 after Round 1 ended without push, got %d jobs (babysit=%s %q)", len(jobsAfter), b.State, b.Wait)
+	}
+	var rawInput string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobsAfter[1]).Scan(&rawInput); err != nil {
+		t.Fatalf("read Round 2 job input: %v", err)
+	}
+	var round2In struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal([]byte(rawInput), &round2In); err != nil {
+		t.Fatalf("unmarshal Round 2 job input: %v", err)
+	}
+	if !strings.Contains(round2In.Prompt, fmt.Sprintf("%d.1", firstID)) || !strings.Contains(round2In.Prompt, "[marked fixed without a new commit]") {
+		t.Fatalf("Recovery Round 2 prompt omitted unverified finding %d.1 or guidance:\n%s", firstID, round2In.Prompt)
+	}
+
+	// Audit #5491.10: verify unverifiedFixRetryable boundary conditions (seen=1, seen=2, pushed).
+	markAt := be.s.now()
+	tf := TodoFinding{CodeAuditFinding: CodeAuditFinding{ID: "1.1", At: &markAt}, UnverifiedFix: true}
+	if !unverifiedFixRetryable([]BabysitRound{{N: 1, At: markAt.Add(-time.Minute), Findings: []string{"1.1"}}}, tf) {
+		t.Fatalf("seen=1 unpushed round before mark should be retryable")
+	}
+	if unverifiedFixRetryable([]BabysitRound{
+		{N: 1, At: markAt.Add(-2 * time.Minute), Findings: []string{"1.1"}},
+		{N: 2, At: markAt.Add(-time.Minute), Findings: []string{"1.1"}},
+	}, tf) {
+		t.Fatalf("seen=2 (at cap %d) must stop retrying", unverifiedFixMaxRounds)
+	}
+	if unverifiedFixRetryable([]BabysitRound{{N: 1, At: markAt.Add(-time.Minute), Findings: []string{"1.1"}, Pushed: true}}, tf) {
+		t.Fatalf("pushed round must not retry")
+	}
+
+	// Audit #5508.1: a footprint audit finding marked fixed without a new commit
+	// must also appear in auditTodoWithUnverified so a recovery round is started.
+	be.exec(fmt.Sprintf(`INSERT INTO code_audits(project_id, forge_id, repo, pr_id, owner_id, purpose, target, ref, status, model, created_at, finished_at)
+		SELECT project_id, forge_id, repo, pr_id, owner_id, '%s', target, ref, 'done', model, created_at, finished_at FROM code_audits WHERE id = %d`,
+		AuditFootprint, firstID))
+	var fpID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT max(id) FROM code_audits WHERE pr_id = ? AND purpose = ?`, be.pr(7).ID, AuditFootprint).Scan(&fpID); err != nil {
+		t.Fatal(err)
+	}
+	be.exec(fmt.Sprintf(`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, problem, state, decided_agent, decided_at)
+		VALUES (%d, 1, 'Extra file outside task', 'medium', 'Unrelated edit', 'fixed', 'anthropic/claude-code', %d)`,
+		fpID, be.s.nowMS()))
+	todoWithFP := be.s.auditTodoWithUnverified(be.ctx, be.pr(7).ID)
+	wantFP := fmt.Sprintf("%d.1", fpID)
+	foundFP := false
+	for _, f := range todoWithFP {
+		if f.ID == wantFP && f.Footprint && f.UnverifiedFix {
+			foundFP = true
+			break
+		}
+	}
+	if !foundFP {
+		t.Fatalf("footprint finding %s marked fixed without commit missing from auditTodoWithUnverified: %+v", wantFP, todoWithFP)
+	}
+}

@@ -2,6 +2,8 @@ package core
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -1020,5 +1022,305 @@ func TestUnsavedReviewAgainForgetsTheHead(t *testing.T) {
 	got := pe.drain()
 	if len(got) != 1 || (got[0].Status == "skipped" && strings.HasPrefix(got[0].Summary, carriedPrefix)) || len(pe.llm.calls) == calls {
 		t.Fatalf("merge-only push carried the review: %+v, %d model calls", got, len(pe.llm.calls)-calls)
+	}
+}
+
+// WP-2567: a multi-commit forward push (both linear old -> mid -> new and
+// merge-plus-fix old+base -> merge -> fix) must never be misclassified as a
+// single-parent rebase carry even if the forge serves the stale diff of the
+// previous head right after the push.
+func TestMultiCommitForwardPushNeverCarriesEvenWithStaleDiff(t *testing.T) {
+	for name, parents := range map[string]map[string][]string{
+		"linear": {
+			"2222222bbbb": {"mid00001111"},
+			"mid00001111": {"1111111aaaa"},
+		},
+		"merge_plus_fix": {
+			"2222222bbbb": {"merge001111"},
+			"merge001111": {"1111111aaaa", "basebase01"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pe := newPREnv(t, "forgejo")
+			pr := reviewedFirst(t, pe)
+			// Serve 1111111aaaa's diff (sampleDiff) for 2222222bbbb to simulate a
+			// stale cached PRDiff whose ChangeHash still matches 1111111aaaa.
+			pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+			pe.fg.parents = parents
+			calls := len(pe.llm.calls)
+			pr.HeadSHA = "2222222bbbb"
+			pe.pullHook("synchronize", pr)
+			got := pe.settle()
+			if len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
+				t.Fatalf("%s multi-commit forward push carried unexpectedly: %+v, calls=%d", name, got, len(pe.llm.calls)-calls)
+			}
+			if sha, _ := carriedAt(t, pe); sha != "" {
+				t.Errorf("%s carried_sha = %q, want empty on multi-commit forward push", name, sha)
+			}
+		})
+	}
+}
+
+// WP-2567 (Audit #5491.1): on Forgejo/Gitea, GET /pulls/{n}.diff reads
+// refs/pull/{n}/head which updates asynchronously behind GET /pulls/{n}.
+// While refs/pull/{n}/head lags at the old head:
+//   - neither a merge nor a genuine rebase may carry, AND
+//   - the queued fresh review must NOT read the stale diff and sign off the
+//     new head; it defers for retry until refs/pull/{n}/head catches up.
+//
+// Once refs/pull/{n}/head catches up, a clean same-diff carry succeeds.
+func TestForgejoStalePullDiffRefPreventsCarry(t *testing.T) {
+	for name, parents := range map[string][]string{
+		"merge":  {"1111111aaaa", "basebase01"},
+		"rebase": {"basebase01"},
+	} {
+		t.Run(name+" lagging ref does not carry or sign off stale diff", func(t *testing.T) {
+			pe := newPREnv(t, "forgejo")
+			pr := reviewedFirst(t, pe)
+			pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+			pe.fg.parents = map[string][]string{"2222222bbbb": parents}
+			pe.fg.diffHead = map[int]string{pr.Number: "1111111aaaa"} // refs/pull/N/head still stale
+			calls := len(pe.llm.calls)
+			pr.HeadSHA = "2222222bbbb"
+			pe.pullHook("synchronize", pr)
+			pe.settle()
+			got := pe.runs()
+			// Only the first review (1111111aaaa) + the queued/retrying run for 2222222bbbb.
+			var latest *BotRun
+			for _, r := range got {
+				if r.HeadSHA == "2222222bbbb" {
+					latest = r
+				}
+			}
+			if latest == nil || latest.Status != "queued" || latest.Attempts < 1 || latest.Error == "" {
+				t.Fatalf("%s with stale refs/pull/N/head should requeue review without signing off, got %+v", name, latest)
+			}
+			if len(pe.llm.calls) != calls {
+				t.Fatalf("%s invoked model on stale diff while refs/pull/N/head lagged: extra calls=%d", name, len(pe.llm.calls)-calls)
+			}
+			if sha, _ := carriedAt(t, pe); sha != "" {
+				t.Errorf("%s carried_sha = %q, want empty while pull diff ref lags", name, sha)
+			}
+
+			// Once refs/pull/N/head catches up and the retry becomes due, the fresh review runs and finishes.
+			pe.fg.diffHead[pr.Number] = "2222222bbbb"
+			if _, err := pe.s.db.W.ExecContext(pe.ctx, `UPDATE bot_runs SET not_before = 0 WHERE id = ?`, latest.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := pe.settle()
+			if len(done) != 1 || done[0].Status != "done" || len(pe.llm.calls) == calls {
+				t.Fatalf("%s after refs/pull/N/head caught up = %+v, calls=%d", name, done, len(pe.llm.calls)-calls)
+			}
+		})
+
+		t.Run(name+" fresh ref carries", func(t *testing.T) {
+			pe := newPREnv(t, "forgejo")
+			pr := reviewedFirst(t, pe)
+			pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+			pe.fg.parents = map[string][]string{"2222222bbbb": parents}
+			pe.fg.diffHead = map[int]string{pr.Number: "2222222bbbb"} // refs/pull/N/head caught up
+			calls := len(pe.llm.calls)
+			pr.HeadSHA = "2222222bbbb"
+			pe.pullHook("synchronize", pr)
+			got := pe.settle()
+			if len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") || len(pe.llm.calls) != calls {
+				t.Fatalf("%s with caught-up refs/pull/N/head did not carry: %+v, calls=%d", name, got, len(pe.llm.calls)-calls)
+			}
+			if sha, _ := carriedAt(t, pe); sha != "2222222bbbb" {
+				t.Errorf("%s carried_sha = %q, want 2222222bbbb", name, sha)
+			}
+		})
+	}
+}
+
+// WP-2567 (Audit #5491.13, #5491.14): transient errors from Contains or
+// PRDiffHead must fail closed and refuse to carry.
+func TestCarryDecisionFailsClosedOnContainsAndPRDiffHeadErrors(t *testing.T) {
+	t.Run("contains error fails closed", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		pr := reviewedFirst(t, pe)
+		pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+		pe.fg.containsErr = errors.New("forge compare 502")
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		got := pe.settle()
+		if len(got) != 1 || got[0].Status != "done" {
+			t.Fatalf("Contains error should not carry: %+v", got)
+		}
+		if sha, _ := carriedAt(t, pe); sha != "" {
+			t.Errorf("carried_sha = %q, want empty on Contains error", sha)
+		}
+	})
+
+	t.Run("PRDiffHead transient error fails closed", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		pr := reviewedFirst(t, pe)
+		pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa", "basebase01"}}
+		pe.fg.diffHeadErr = errors.New("forge ref read 503")
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		pe.settle()
+		if sha, _ := carriedAt(t, pe); sha != "" {
+			t.Errorf("carried_sha = %q, want empty on PRDiffHead transient error", sha)
+		}
+	})
+}
+
+// TestPRDiffHeadParsesForgejoRef checks httpForgeClient.PRDiffHead against
+// Forgejo's /git/refs/pull/{n}/head array and object shapes and confirms
+// GitHub/GitLab return ErrUnsupported.
+func TestPRDiffHeadParsesForgejoRef(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/me/app/git/refs/pull/479/head" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	cl := &httpForgeClient{http: srv.Client()}
+	fj := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+	body = `[{"ref":"refs/pull/479/head","object":{"type":"commit","sha":"7506dec4d0ad8804a8621f6032815332d1ad9760"}}]`
+	got, err := cl.PRDiffHead(t.Context(), fj, "me/app", 479)
+	if err != nil || got != "7506dec4d0ad8804a8621f6032815332d1ad9760" {
+		t.Fatalf("PRDiffHead array = (%q, %v), want 7506dec...", got, err)
+	}
+
+	body = `{"ref":"refs/pull/479/head","object":{"type":"commit","sha":"cabc3a01111"}}`
+	got, err = cl.PRDiffHead(t.Context(), fj, "me/app", 479)
+	if err != nil || got != "cabc3a01111" {
+		t.Fatalf("PRDiffHead object = (%q, %v), want cabc3a01111", got, err)
+	}
+
+	if _, err := cl.PRDiffHead(t.Context(), &Forge{Kind: "github", BaseURL: srv.URL}, "me/app", 479); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("PRDiffHead github err = %v, want ErrUnsupported", err)
+	}
+}
+
+// Audit #5497.4, #5497.8, #5497.13, #5497.15:
+//   - noteAuditHeadDiff refuses to record a hash while Forgejo's refs/pull/N/head lags.
+//   - invalidateFalseCarry keeps a carry when CommitParents errors (without poisoning
+//     verifiedCarries), preserves a chained merge A->B->C when the carried=1 row is
+//     missing, and memoizes positively verified carries in verifiedCarries.
+func TestInvalidateFalseCarryMemoChainedMergeAndNoteAuditLag(t *testing.T) {
+	loadPR := func(t *testing.T, pe *prEnv) *PullRequest {
+		t.Helper()
+		var id int64
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		got, err := pe.s.prByID(pe.ctx, pe.s.db.R, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	t.Run("noteAuditHeadDiff skips lagging pull diff ref", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		pr := reviewedFirst(t, pe)
+		pe.fg.diffHead = map[int]string{pr.Number: "0000000old"}
+		stored := loadPR(t, pe)
+		pe.s.noteAuditHeadDiff(pe.ctx, stored)
+		var n int
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT count(*) FROM reviewed_heads WHERE pr_id = ? AND automation_id = ? AND head_sha = ?`,
+			stored.ID, auditCarryRuleID, stored.HeadSHA).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("noteAuditHeadDiff recorded diff hash while refs/pull/N/head lagged (rows=%d)", n)
+		}
+	})
+
+	t.Run("CommitParents error keeps carry without poisoning verifiedCarries memo", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		_ = reviewedFirst(t, pe)
+		stored := loadPR(t, pe)
+		stored.HeadSHA = "2222222bbbb"
+		stored.carriedSHA = "2222222bbbb"
+		stored.carriedFromSHA = "1111111aaaa"
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `UPDATE pull_requests SET head_sha = '2222222bbbb', carried_sha = '2222222bbbb', carried_from_sha = '1111111aaaa' WHERE id = ?`, stored.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
+			VALUES (?, -1, '2222222bbbb', '', '', '1111111aaaa', ?, 1, '1111111aaaa', ?)`, stored.ID, pe.s.nowMS(), pe.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		// Leave pe.fg.parents empty so CommitParents errors; no storedHash so diffVerified=true, parentsVerified=false.
+		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
+			t.Fatalf("CommitParents error should not clear carry")
+		}
+		if pe.s.verifiedCarriesCount.Load() != 0 {
+			t.Fatalf("CommitParents error poisoned verifiedCarriesCount=%d", pe.s.verifiedCarriesCount.Load())
+		}
+		// Once parents are available and confirm a valid base merge, verifiedCarries stores and hits.
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa", "basebase01"}}
+		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
+			t.Fatalf("legitimate base merge carry should not be cleared")
+		}
+		if pe.s.verifiedCarriesCount.Load() != 1 {
+			t.Fatalf("expected verifiedCarriesCount=1 after verifying legitimate carry, got %d", pe.s.verifiedCarriesCount.Load())
+		}
+	})
+
+	t.Run("chained merge with missing carried reviewed_heads row is preserved", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		_ = reviewedFirst(t, pe)
+		stored := loadPR(t, pe)
+		// Chain A(1111111aaaa) -> B(midmerge222) -> C(3333333cccc); carried=1 row missing, so fallback is A.
+		stored.HeadSHA = "3333333cccc"
+		stored.carriedSHA = "3333333cccc"
+		stored.carriedFromSHA = "1111111aaaa"
+		pe.fg.parents = map[string][]string{
+			"3333333cccc": {"midmerge222", "basebase02"},
+			"midmerge222": {"1111111aaaa", "basebase01"},
+		}
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `UPDATE pull_requests SET head_sha = '3333333cccc', carried_sha = '3333333cccc', carried_from_sha = '1111111aaaa' WHERE id = ?`, stored.ID); err != nil {
+			t.Fatal(err)
+		}
+		if pe.s.invalidateFalseCarry(pe.ctx, stored) {
+			t.Fatalf("chained base merge with missing carried=1 row was falsely invalidated")
+		}
+		if pe.s.verifiedCarriesCount.Load() != 0 {
+			t.Fatalf("missing carried=1 row must not memoize 2-parent head as verified (count=%d)", pe.s.verifiedCarriesCount.Load())
+		}
+	})
+}
+
+// A renumber push seen while Forgejo's refs/pull/N/head still has the old
+// commit must not store the old diff's hash on the renumbered head.
+func TestRenumberRaceWithLaggingDiffRefStoresNoStaleHash(t *testing.T) {
+	pe := newPREnv(t, "forgejo")
+	pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+	pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+	// The lagging diff: the new head still reads the old one.
+	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": sampleDiff}
+	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa"}}
+
+	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+	pe.pullHook("opened", pr)
+	if got := pe.drain(); len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("first review: %+v", got)
+	}
+	prevRow, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pe.fg.diffHead = map[int]string{5: "1111111aaaa"}
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	pe.s.recordRenumber(pe.ctx, prevRow, "2222222bbbb", "0224.sql to 0228.sql")
+	pe.s.Wait()
+	var stale int
+	if err := pe.s.db.R.QueryRow(`SELECT count(*) FROM reviewed_heads WHERE head_sha = '2222222bbbb' AND diff_hash != ''`).Scan(&stale); err != nil {
+		t.Fatal(err)
+	}
+	if stale != 0 {
+		t.Fatalf("%d carried rows got a hash read through a lagging diff ref", stale)
 	}
 }
