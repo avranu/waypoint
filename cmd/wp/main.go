@@ -201,8 +201,10 @@ func findCommand(name string) *command {
 
 // commandWords turns the words of a wp line into the ones that run: a
 // leading task or issue prefix dropped (bare, it is ls), an old name made the
-// new one. r is the old name's route, nil when there is none. Both run and
-// the transcripts' reading of wp lines (parseWPInvocation) go through it.
+// new one, and a bare plural alias of a command with an ls subcommand turned
+// into its ls subcommand (WP-1364). r is the old name's route, nil when there
+// is none. Both run and the transcripts' reading of wp lines
+// (parseWPInvocation) go through it.
 func commandWords(args []string) (words []string, r *legacyRoute) {
 	if len(args) > 0 && (args[0] == "issue" || args[0] == "issues" || args[0] == "task" || args[0] == "tasks") && (len(args) == 1 || isCommandStart(args[1:])) {
 		args = args[1:]
@@ -213,7 +215,65 @@ func commandWords(args []string) (words []string, r *legacyRoute) {
 	if nargs, r := rewriteLegacy(args); r != nil {
 		return nargs, r
 	}
-	return args, nil
+	return pluralToLs(args), nil
+}
+
+// pluralToLs turns a bare plural alias of a command with an ls subcommand
+// (wp audits, wp requests, wp pages, wp project repos…) into its ls
+// subcommand, so asking for the plural noun lists instead of starting work
+// or printing help (WP-1364). Only bare invocations (no trailing arguments
+// or flags) are rewritten.
+func pluralToLs(args []string) []string {
+	if len(args) == 0 {
+		return args
+	}
+	cmd := findCommand(args[0])
+	if cmd == nil {
+		return args
+	}
+	path := []string{cmd.name}
+	for _, w := range args[1:] {
+		if strings.HasPrefix(w, "-") {
+			return args
+		}
+		sub := cmd.sub(w)
+		if sub == nil {
+			return args
+		}
+		cmd = sub
+		path = append(path, cmd.name)
+	}
+	if isPluralAlias(cmd, args[len(args)-1]) && cmd.sub("ls") != nil {
+		return append(path, "ls")
+	}
+	return args
+}
+
+// isPluralAlias reports whether word is a plural alias of cmd (e.g. "audits"
+// for "audit", or "docs" for an alias "doc" of "page"), not cmd's own name.
+func isPluralAlias(cmd *command, word string) bool {
+	if word == cmd.name {
+		return false
+	}
+	if isPluralOf(word, cmd.name) {
+		return true
+	}
+	for _, a := range cmd.aliases {
+		if a != word && isPluralOf(word, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPluralOf(word, singular string) bool {
+	if singular == "" {
+		return false
+	}
+	if word == singular+"s" || word == singular+"es" {
+		return true
+	}
+	return strings.HasSuffix(singular, "y") && word == strings.TrimSuffix(singular, "y")+"ies"
 }
 
 // isCommandStart reports whether words begin a command, by its name now or
