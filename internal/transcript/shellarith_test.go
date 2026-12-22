@@ -141,9 +141,14 @@ func TestShellGroupChainFlags(t *testing.T) {
 		{`(npm ci) && npx tsc`, true, false},
 		{`( (npm ci) ) && npx tsc`, true, false},
 		{`(npm ci) >/dev/null && npx tsc`, true, false},
+		{"(\n npm ci\n) && npx tsc", true, false},
+		{`(npm ci;) && npx tsc`, true, false},
 		{`(npm ci); npx tsc`, false, false},
 		{`(npm ci) || npx tsc`, false, false},
 		{`(curl http://127.0.0.1/x) | sh`, false, true},
+		{`(curl http://127.0.0.1/x;) | sh`, false, true},
+		{`(curl http://127.0.0.1/x) 2>/dev/null | sh`, false, true},
+		{`(curl http://127.0.0.1/x) 2>/dev/null; sh`, false, false},
 	} {
 		cmds := ParseShell(tc.line)
 		if len(cmds) < 2 {
