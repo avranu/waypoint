@@ -739,9 +739,7 @@ func detectTestFormat(data []byte) string {
 		return "junit"
 	case bytes.Contains(t, []byte(`"Action"`)) && bytes.HasPrefix(t, []byte("{")):
 		return "go"
-	case bytes.HasPrefix(t, []byte("{")) && bytes.Contains(t, []byte(`"testResults"`)) && bytes.Contains(t, []byte(`"numTotalTests"`)):
-		return "vitest"
-	case isVitestText(stripANSI(string(t))):
+	case isVitestJSON(t):
 		return "vitest"
 	case rePyTotal.Match(t):
 		return "pytest"
@@ -749,6 +747,8 @@ func detectTestFormat(data []byte) string {
 		return "unittest"
 	case reGoText.Match(t):
 		return "go"
+	case isVitestText(stripANSI(string(t))):
+		return "vitest"
 	}
 	return ""
 }
@@ -1488,28 +1488,80 @@ func parseJUnit(data []byte) (*testResult, error) {
 }
 
 var (
-	reVitestFiles        = lazyre.New(`(?m)^\s*Test Files\s+(.+)$`)
-	reVitestTests        = lazyre.New(`(?m)^\s*Tests\s+(.+)$`)
-	reVitestDuration     = lazyre.New(`(?m)^\s*Duration\s+([^(\n]+)`)
-	reVitestFailedBanner = lazyre.New(`(?m)^[⎯─-]{3,}\s*Failed (?:Tests|Suites)\s+\d+\s*[⎯─-]{3,}$`)
-	reVitestCount        = lazyre.New(`(\d+)\s+(failed|passed|skipped|todo)`)
-	reVitestTotalParen   = lazyre.New(`\((\d+)\)`)
-	reVitestFailHead     = lazyre.New(`^\s*FAIL\s+(.+?)\s*$`)
-	reVitestInlineFail   = lazyre.New(`^\s*[×✗]\s+(.+?)(?:\s+\d+(?:\.\d+)?m?s)?\s*$`)
-	reVitestLoc          = lazyre.New(`(?:❯\s+|at\s+(?:[^(\n]*\()?)([^\s():]+\.(?:[cm]?[jt]sx?|vue|svelte)):(\d+)`)
-	reVitestSep          = lazyre.New(`^[⎯─]{3,}`)
-	reVitestCodeFrame    = lazyre.New(`^\s*\d+\|`)
-	reVitestCaret        = lazyre.New(`^\s*\|?\s*\^+`)
-	reVitestDurMin       = lazyre.New(`(\d+)m\s*([\d.]+)s`)
-	reVitestDurMs        = lazyre.New(`([\d.]+)ms`)
-	reVitestDurSec       = lazyre.New(`([\d.]+)s`)
+	reVitestFiles           = lazyre.New(`(?m)^\s*Test Files\s+(.+)$`)
+	reVitestTests           = lazyre.New(`(?m)^\s*Tests\s+(.+)$`)
+	reVitestErrors          = lazyre.New(`(?m)^\s*Errors\s+(\d+)\s+errors?\b`)
+	reVitestDuration        = lazyre.New(`(?m)^\s*Duration\s+([^(\n]+)`)
+	reVitestFailedBanner    = lazyre.New(`(?m)^[⎯─-]{3,}\s*Failed (?:Tests|Suites)\s+\d+\s*[⎯─-]{3,}$`)
+	reVitestUnhandledBanner = lazyre.New(`(?m)^[⎯─-]{3,}\s*(Unhandled (?:Errors?|Rejection))\s*[⎯─-]{3,}$`)
+	reVitestRunBanner       = lazyre.New(`(?m)^\s*RUN\s+v\d+\.\d+`)
+	reVitestCount           = lazyre.New(`(\d+)\s+(failed|passed|skipped|todo)`)
+	reVitestTotalParen      = lazyre.New(`\((\d+)\)`)
+	reVitestFailHead        = lazyre.New(`^\s*FAIL\s+(.+?)\s*$`)
+	reVitestFailHeadStrict  = lazyre.New(`^\s*FAIL\s{2,}(?:\[[^\]]+\]\s+)?(\S+\.(?:[cm]?[jt]sx?|vue|svelte)\b.*)`)
+	reVitestInlineFail      = lazyre.New(`^\s*[×✗]\s+(.+?)(?:\s+\d+(?:\.\d+)?m?s)?\s*$`)
+	reVitestLoc             = lazyre.New(`(?:❯\s+|at\s+(?:[^(\n]*\()?)([^\s():]+\.(?:[cm]?[jt]sx?|vue|svelte)):(\d+)`)
+	reVitestSep             = lazyre.New(`^[⎯─]{3,}`)
+	reVitestCodeFrame       = lazyre.New(`^\s*\d+\|`)
+	reVitestCaret           = lazyre.New(`^\s*\|?\s*\^+`)
+	reVitestDurMin          = lazyre.New(`(\d+)m\s*([\d.]+)s`)
+	reVitestDurMs           = lazyre.New(`([\d.]+)ms`)
+	reVitestDurSec          = lazyre.New(`([\d.]+)s`)
 )
+
+func isVitestJSON(data []byte) bool {
+	_, ok := extractVitestJSON(data)
+	return ok
+}
+
+// extractVitestJSON locates and decodes a Vitest JSON report object from data,
+// tolerating leading pnpm/npm script banners or warnings and trailing footer
+// lines (WP-2690). Malformed or truncated JSON returns false.
+func extractVitestJSON(data []byte) (*vitestJSONReport, bool) {
+	if !bytes.Contains(data, []byte(`"testResults"`)) || !bytes.Contains(data, []byte(`"numTotalTests"`)) {
+		return nil, false
+	}
+	var starts []int
+	trimmed := bytes.TrimLeft(data, " \t\r\n")
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		starts = append(starts, len(data)-len(trimmed))
+	}
+	for offset := 0; offset < len(data); {
+		nl := bytes.IndexByte(data[offset:], '\n')
+		var line []byte
+		if nl < 0 {
+			line = data[offset:]
+		} else {
+			line = data[offset : offset+nl]
+		}
+		ltrim := bytes.TrimLeft(line, " \t\r")
+		if len(ltrim) > 0 && ltrim[0] == '{' {
+			pos := offset + (len(line) - len(ltrim))
+			if len(starts) == 0 || starts[len(starts)-1] != pos {
+				starts = append(starts, pos)
+			}
+		}
+		if nl < 0 {
+			break
+		}
+		offset += nl + 1
+	}
+	for _, pos := range starts {
+		cand := data[pos:]
+		var rep vitestJSONReport
+		dec := json.NewDecoder(bytes.NewReader(cand))
+		if err := dec.Decode(&rep); err == nil && rep.TestResults != nil {
+			return &rep, true
+		}
+	}
+	return nil, false
+}
 
 func isVitestText(plain string) bool {
 	if m := reVitestFiles.FindStringSubmatch(plain); m != nil && (reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
 		return true
 	}
-	if reVitestFailedBanner.MatchString(plain) {
+	if reVitestFailedBanner.MatchString(plain) || reVitestUnhandledBanner.MatchString(plain) {
 		return true
 	}
 	if m := reVitestTests.FindStringSubmatch(plain); m != nil && reVitestDuration.MatchString(plain) &&
@@ -1558,13 +1610,55 @@ type vitestJSONReport struct {
 	} `json:"testResults"`
 }
 
-func parseVitestJSON(data []byte) (*testResult, bool) {
-	t := bytes.TrimSpace(data)
-	if !bytes.HasPrefix(t, []byte("{")) || !bytes.Contains(t, []byte(`"testResults"`)) {
-		return nil, false
+func vitestStripRoot(p string, roots []string) string {
+	norm := filepath.ToSlash(p)
+	for _, r := range roots {
+		if r == "" {
+			continue
+		}
+		if rel, ok := strings.CutPrefix(norm, r); ok && rel != "" {
+			return rel
+		}
 	}
-	var rep vitestJSONReport
-	if err := json.Unmarshal(t, &rep); err != nil {
+	return norm
+}
+
+func vitestCommonAbsPrefix(paths []string) string {
+	var dirs []string
+	for _, p := range paths {
+		s := filepath.ToSlash(p)
+		if !strings.HasPrefix(s, "/") {
+			return ""
+		}
+		i := strings.LastIndexByte(s, '/')
+		if i <= 0 {
+			return ""
+		}
+		dirs = append(dirs, s[:i+1])
+	}
+	if len(dirs) < 2 {
+		return ""
+	}
+	prefix := dirs[0]
+	for _, d := range dirs[1:] {
+		for !strings.HasPrefix(d, prefix) {
+			trimmed := strings.TrimSuffix(prefix, "/")
+			i := strings.LastIndexByte(trimmed, '/')
+			if i <= 0 {
+				return ""
+			}
+			prefix = trimmed[:i+1]
+		}
+	}
+	if prefix == "/" {
+		return ""
+	}
+	return prefix
+}
+
+func parseVitestJSON(data []byte) (*testResult, bool) {
+	rep, ok := extractVitestJSON(data)
+	if !ok {
 		return nil, false
 	}
 	res := &testResult{
@@ -1574,6 +1668,35 @@ func parseVitestJSON(data []byte) (*testResult, bool) {
 		Failed:   rep.NumFailedTests,
 		Skipped:  rep.NumPendingTests + rep.NumTodoTests,
 	}
+	var roots []string
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		w := filepath.ToSlash(wd)
+		if !strings.HasSuffix(w, "/") {
+			w += "/"
+		}
+		roots = append(roots, w)
+		if real, err := filepath.EvalSymlinks(wd); err == nil && real != "" {
+			r := filepath.ToSlash(real)
+			if !strings.HasSuffix(r, "/") {
+				r += "/"
+			}
+			if r != w {
+				roots = append(roots, r)
+			}
+		}
+	}
+	var absNames []string
+	for _, tr := range rep.TestResults {
+		rel := vitestStripRoot(tr.Name, roots)
+		if strings.HasPrefix(rel, "/") {
+			absNames = append(absNames, rel)
+		}
+	}
+	if len(absNames) == len(rep.TestResults) {
+		if common := vitestCommonAbsPrefix(absNames); common != "" {
+			roots = append(roots, common)
+		}
+	}
 	var minStart, maxEnd int64
 	for _, tr := range rep.TestResults {
 		if tr.StartTime > 0 && (minStart == 0 || tr.StartTime < minStart) {
@@ -1582,6 +1705,7 @@ func parseVitestJSON(data []byte) (*testResult, bool) {
 		if tr.EndTime > maxEnd {
 			maxEnd = tr.EndTime
 		}
+		trName := vitestStripRoot(tr.Name, roots)
 		suiteFailedTest := false
 		for _, a := range tr.AssertionResults {
 			if a.Status != "failed" {
@@ -1592,15 +1716,17 @@ func parseVitestJSON(data []byte) (*testResult, bool) {
 			if name == "" {
 				name = a.Title
 			}
-			if tr.Name != "" && !strings.Contains(name, tr.Name) {
-				name = tr.Name + " > " + name
+			if trName != "" && !strings.Contains(name, trName) {
+				name = trName + " > " + name
 			}
 			loc, msg := vitestFailureLines(strings.Split(stripANSI(strings.Join(a.FailureMessages, "\n")), "\n"))
+			loc = vitestStripRoot(loc, roots)
 			res.Failures = append(res.Failures, testFailure{Name: name, Loc: loc, Msg: msg})
 		}
 		if !suiteFailedTest && tr.Status == "failed" {
 			loc, msg := vitestFailureLines(strings.Split(stripANSI(tr.Message), "\n"))
-			res.Failures = append(res.Failures, testFailure{Name: tr.Name, Loc: loc, Msg: msg})
+			loc = vitestStripRoot(loc, roots)
+			res.Failures = append(res.Failures, testFailure{Name: trName, Loc: loc, Msg: msg})
 		}
 	}
 	if maxEnd > minStart && minStart > 0 {
@@ -1659,6 +1785,8 @@ func parseVitest(data []byte) *testResult {
 
 	var curName string
 	var curBody []string
+	inFailedSection := false
+	inUnhandledSection := false
 	failIdx := map[string]int{}
 	flushFail := func() {
 		if curName == "" {
@@ -1666,13 +1794,21 @@ func parseVitest(data []byte) *testResult {
 		}
 		loc, msg := vitestFailureLines(curBody)
 		f := testFailure{Name: curName, Loc: loc, Msg: msg}
-		if idx, exists := failIdx[curName]; exists {
-			if len(res.Failures[idx].Msg) == 0 && (len(f.Msg) > 0 || f.Loc != "") {
-				res.Failures[idx] = f
-			}
-		} else {
+		if idx, exists := failIdx[curName]; exists && len(res.Failures[idx].Msg) == 0 && (len(f.Msg) > 0 || f.Loc != "") {
+			res.Failures[idx] = f
+		} else if !exists {
 			failIdx[curName] = len(res.Failures)
 			res.Failures = append(res.Failures, f)
+		}
+		curName, curBody = "", nil
+	}
+	flushUnhandled := func() {
+		if !inUnhandledSection || curName == "" {
+			return
+		}
+		loc, msg := vitestFailureLines(curBody)
+		if len(msg) > 0 || loc != "" {
+			res.Failures = append(res.Failures, testFailure{Name: curName, Loc: loc, Msg: msg})
 		}
 		curName, curBody = "", nil
 	}
@@ -1685,12 +1821,43 @@ func parseVitest(data []byte) *testResult {
 		l := strings.TrimRight(lines[i], "\r")
 		trimmed := strings.TrimSpace(l)
 
-		if reVitestSep.MatchString(trimmed) || strings.HasPrefix(trimmed, "ELIFECYCLE") {
+		if reVitestFailedBanner.MatchString(trimmed) {
+			flushUnhandled()
+			flushFail()
+			inFailedSection = true
+			inUnhandledSection = false
+			continue
+		}
+		if m := reVitestUnhandledBanner.FindStringSubmatch(trimmed); m != nil {
+			flushUnhandled()
+			flushFail()
+			inFailedSection = false
+			inUnhandledSection = true
+			if !strings.EqualFold(m[1], "Unhandled Errors") {
+				curName = m[1]
+				curBody = nil
+			}
+			continue
+		}
+		if reVitestSep.MatchString(trimmed) {
+			flushUnhandled()
 			flushFail()
 			continue
 		}
-		if m := reVitestFiles.FindStringSubmatch(l); m != nil && (reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
+		if strings.HasPrefix(trimmed, "ELIFECYCLE") || reVitestRunBanner.MatchString(l) {
+			flushUnhandled()
 			flushFail()
+			inFailedSection = false
+			inUnhandledSection = false
+			failIdx = map[string]int{}
+			continue
+		}
+		if m := reVitestFiles.FindStringSubmatch(l); m != nil && (reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
+			flushUnhandled()
+			flushFail()
+			inFailedSection = false
+			inUnhandledSection = false
+			failIdx = map[string]int{}
 			if p := reVitestTotalParen.FindStringSubmatch(m[1]); p != nil {
 				n, _ := strconv.Atoi(p[1])
 				res.Units += n
@@ -1703,7 +1870,10 @@ func parseVitest(data []byte) *testResult {
 			continue
 		}
 		if m := reVitestTests.FindStringSubmatch(l); m != nil && (reVitestCount.MatchString(m[1]) || strings.Contains(m[1], "no tests")) {
+			flushUnhandled()
 			flushFail()
+			inFailedSection = false
+			inUnhandledSection = false
 			if strings.Contains(m[1], "no tests") {
 				sawNoTests = true
 				continue
@@ -1721,16 +1891,48 @@ func parseVitest(data []byte) *testResult {
 			}
 			continue
 		}
-		if strings.HasPrefix(trimmed, "Start at ") || strings.HasPrefix(trimmed, "Start at\t") {
+		if m := reVitestErrors.FindStringSubmatch(l); m != nil {
+			flushUnhandled()
 			flushFail()
+			inFailedSection = false
+			inUnhandledSection = false
+			n, _ := strconv.Atoi(m[1])
+			res.Failed += n
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Start at ") || strings.HasPrefix(trimmed, "Start at\t") {
+			flushUnhandled()
+			flushFail()
+			inFailedSection = false
+			inUnhandledSection = false
 			continue
 		}
 		if m := reVitestDuration.FindStringSubmatch(l); m != nil {
+			flushUnhandled()
 			flushFail()
+			inFailedSection = false
+			inUnhandledSection = false
+			failIdx = map[string]int{}
 			res.Seconds += parseVitestDuration(m[1])
 			continue
 		}
-		if m := reVitestFailHead.FindStringSubmatch(l); m != nil {
+		if inUnhandledSection {
+			if curName == "" {
+				if trimmed == "" || strings.HasPrefix(trimmed, "Vitest caught ") || strings.HasPrefix(trimmed, "This error originated") {
+					continue
+				}
+				curName = "Unhandled Error"
+			}
+			curBody = append(curBody, l)
+			continue
+		}
+		if inFailedSection {
+			if m := reVitestFailHead.FindStringSubmatch(l); m != nil {
+				flushFail()
+				curName = strings.TrimSpace(m[1])
+				continue
+			}
+		} else if m := reVitestFailHeadStrict.FindStringSubmatch(l); m != nil {
 			flushFail()
 			curName = strings.TrimSpace(m[1])
 			continue
@@ -1756,6 +1958,7 @@ func parseVitest(data []byte) *testResult {
 			}
 		}
 	}
+	flushUnhandled()
 	flushFail()
 
 	if len(res.Failures) == 0 && len(inlineFails) > 0 {

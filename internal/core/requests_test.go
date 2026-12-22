@@ -1502,4 +1502,24 @@ func TestResolveRequestDisambiguatesByProject(t *testing.T) {
 	if err != nil || got.ID != acmeR1.ID {
 		t.Fatalf("other session in Acme bare R-1 = %+v, %v; want %s", got, err, acmeR1.Ref)
 	}
+
+	// 5678.1: The session that actually filed Acme:R-1 still gets its own request
+	// even when cwd sends a project hint for another project (JobHub).
+	got, err = r.s.GetRequest(WithRequestProject(r.ctx, other.Key), r.agent, "R-1", 0)
+	if err != nil || got.ID != acmeR1.ID {
+		t.Fatalf("session's own request beaten by project hint: got %+v, %v; want %s", got, err, acmeR1.Ref)
+	}
+
+	// 5678.15: "me" project hint disambiguates bare R-1 to the actor's personal request.
+	personalR1, _, err := r.s.CreateRequest(r.ctx, sub, RequestInput{Kind: RequestAction, Title: "Personal first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if personalR1.Ref != "me:R-1" {
+		t.Fatalf("expected me:R-1, got %s", personalR1.Ref)
+	}
+	got, err = r.s.GetRequest(WithRequestProject(r.ctx, "me"), sub, "R-1", 0)
+	if err != nil || got.ID != personalR1.ID {
+		t.Fatalf("WithRequestProject(me) R-1 = %+v, %v; want %s", got, err, personalR1.Ref)
+	}
 }

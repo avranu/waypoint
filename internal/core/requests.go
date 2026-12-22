@@ -547,16 +547,16 @@ func (s *Service) resolveRequestID(ctx context.Context, q queryer, actor *Actor,
 	if len(cands) == 1 {
 		return cands[0].id, nil
 	}
+	for _, c := range cands {
+		if actor.Session != 0 && c.session.Valid && c.session.Int64 == actor.Session {
+			return c.id, nil
+		}
+	}
 	if projRef == "" {
 		if projHint := requestProjectFrom(ctx); projHint != "" {
 			if id, ok := s.matchRequestProject(ctx, q, actor, cands, projHint, ref, number, vis, vargs); ok {
 				return id, nil
 			}
-		}
-	}
-	for _, c := range cands {
-		if actor.Session != 0 && c.session.Valid && c.session.Int64 == actor.Session {
-			return c.id, nil
 		}
 	}
 	if projRef == "" && actor.Session != 0 {

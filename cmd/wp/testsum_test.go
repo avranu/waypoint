@@ -291,6 +291,12 @@ func TestTestsumFormats(t *testing.T) {
 		{"vitest json fail", "auto", vitestJSONFail, 1, []string{"FAIL: 1 failed, 3 passed, 1 skipped in 1.2s (2 files)", "--- src/b.test.ts > b breaks", "at src/b.test.ts:9", "AssertionError: expected 1 to be 2"}, ""},
 		{"vitest no tests", "auto", vitestNoTests, 0, nil, "NO TESTS RAN in 0.2s: if you gave -run, it matched nothing\n"},
 		{"vitest inline fail", "auto", vitestInlineFail, 1, []string{"FAIL: 1 failed, 1 passed, 0 skipped in 0.3s (1 files)", "--- handles click", "expected 'off' to be 'on'"}, ""},
+		{"go fail before vitest pass", "auto", goTextFail + "\n" + vitestPass, 1, []string{"FAIL: 1 failed", "--- TestBad", "at bad_test.go:42"}, ""},
+		{"vitest unhandled error", "auto", " RUN  v3.2.0 /srv/my-app\n\n ✓ src/app.test.ts (3 tests) 10ms\n\n⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯\n\nVitest caught 1 unhandled error during the test run.\n⎯⎯⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯\nError: boom in timer\n ❯ src/app.ts:42:9\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n\n Test Files  1 passed (1)\n      Tests  3 passed (3)\n     Errors  1 error\n   Duration  500ms\n", 1, []string{"FAIL: 1 failed, 3 passed, 0 skipped in 0.5s (1 files)", "--- Unhandled Rejection", "at src/app.ts:42", "Error: boom in timer"}, ""},
+		{"vitest pnpm banner json auto", "auto", "> my-app@0.1.0 test /srv/my-app\n> vitest run --reporter=json\n\n" + vitestJSONFail + "\nELIFECYCLE Command failed with exit code 1.\n", 1, []string{"FAIL: 1 failed, 3 passed, 1 skipped in 1.2s (2 files)", "--- src/b.test.ts > b breaks", "at src/b.test.ts:9"}, ""},
+		{"vitest pnpm banner json explicit", "vitest", "> my-app@0.1.0 test /srv/my-app\n> vitest run --reporter=json\n\n" + vitestJSONFail + "\n", 1, []string{"FAIL: 1 failed, 3 passed, 1 skipped", "--- src/b.test.ts > b breaks"}, ""},
+		{"vitest console FAIL line in passing run", "auto", " RUN  v3.2.4 /srv/my-app\n\nstdout | src/a.test.ts > retries\nFAIL to fetch (expected)\n\n ✓ src/a.test.ts (2 tests) 12ms\n\n Test Files  1 passed (1)\n      Tests  2 passed (2)\n   Duration  400ms\n", 0, nil, "PASS: 2 tests in 0.4s (1 files)\n"},
+		{"vitest multi workspace same test name", "auto", vitestFail + "\n" + strings.ReplaceAll(vitestFail, "expected Infinity to be 0", "expected NaN to be 1"), 1, []string{"FAIL: 2 failed, 8 passed, 0 skipped", "expected Infinity to be 0", "expected NaN to be 1"}, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,6 +318,42 @@ func TestTestsumFormats(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTestsumVitestBaseAndMalformed(t *testing.T) {
+	// 5678.12: Vitest JSON reports with different absolute checkout prefixes still match in baseVerdict.
+	headJSON := `{"numTotalTestSuites":1,"numPassedTests":0,"numFailedTests":1,"numTotalTests":1,"testResults":[{"name":"/srv/worktree-head/src/b.test.ts","status":"failed","startTime":1000,"endTime":1200,"assertionResults":[{"fullName":"b breaks","status":"failed","failureMessages":["AssertionError: boom\n    at /srv/worktree-head/src/b.test.ts:9:12"]}]}]}`
+	baseJSON := `{"numTotalTestSuites":1,"numPassedTests":0,"numFailedTests":1,"numTotalTests":1,"testResults":[{"name":"/tmp/wp-base-999/src/b.test.ts","status":"failed","startTime":1000,"endTime":1200,"assertionResults":[{"fullName":"b breaks","status":"failed","failureMessages":["AssertionError: boom\n    at /tmp/wp-base-999/src/b.test.ts:9:12"]}]}]}`
+	headRes, _, err := parseTestOutput([]byte(headJSON), "auto")
+	if err != nil || headRes == nil || len(headRes.Failures) != 1 {
+		t.Fatalf("head parse: %+v %v", headRes, err)
+	}
+	baseRes, _, err := parseTestOutput([]byte(baseJSON), "auto")
+	if err != nil || baseRes == nil || len(baseRes.Failures) != 1 {
+		t.Fatalf("base parse: %+v %v", baseRes, err)
+	}
+	if v := baseVerdict(headRes.Failures[0], baseRes); v != baseFailsToo {
+		t.Errorf("baseVerdict(%q vs %q) = %q, want %q", headRes.Failures[0].Name, baseRes.Failures[0].Name, v, baseFailsToo)
+	}
+	// Different directories with the same basename (pkgA/index.test.ts vs pkgB/index.test.ts) must NOT match.
+	otherJSON := `{"numTotalTestSuites":1,"numPassedTests":0,"numFailedTests":1,"numTotalTests":1,"testResults":[{"name":"/tmp/wp-base-999/pkgB/b.test.ts","status":"failed","startTime":1000,"endTime":1200,"assertionResults":[{"fullName":"b breaks","status":"failed","failureMessages":["AssertionError: boom"]}]}]}`
+	otherRes, _, _ := parseTestOutput([]byte(otherJSON), "auto")
+	if v := baseVerdict(headRes.Failures[0], otherRes); v != baseNotFailing {
+		t.Errorf("different dir same basename matched: got %q, want %q", v, baseNotFailing)
+	}
+
+	// 5678.18: Truncated JSON is not misdetected as valid vitest output; unrelated logs with "Tests" and "Duration" are not vitest.
+	truncated := `{"numTotalTests":5,"testResults":[{"name":"src/a.test.ts"`
+	if f := detectTestFormat([]byte(truncated)); f != "" {
+		t.Errorf("truncated json detected as %q, want empty", f)
+	}
+	if res, _, _ := parseTestOutput([]byte(truncated), "vitest"); res != nil {
+		t.Errorf("truncated json with --format vitest parsed as %+v, want nil", res)
+	}
+	unrelated := "Summary report\nTests: all systems nominal\nDuration: unknown\n"
+	if f := detectTestFormat([]byte(unrelated)); f != "" {
+		t.Errorf("unrelated log detected as %q, want empty", f)
 	}
 }
 
