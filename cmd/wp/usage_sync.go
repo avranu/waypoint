@@ -125,6 +125,67 @@ func loadUsageState(dir string) usageState {
 	return s
 }
 
+// pruneUsageState drops entries from st.Files whose transcript is confirmed
+// absent on disk (neither the .jsonl nor its .jsonl.gz nor, for Antigravity,
+// its sibling transcript exists). Non-ENOENT errors and relative paths are
+// preserved so active/compressed transcripts and transient I/O errors are
+// never dropped.
+func pruneUsageState(st *usageState, live map[string]bool) int {
+	if st == nil || len(st.Files) == 0 {
+		return 0
+	}
+	pruned := 0
+	for p, s := range st.Files {
+		if p == "" || s == nil {
+			delete(st.Files, p)
+			pruned++
+			continue
+		}
+		if live[p] {
+			continue
+		}
+		if usageTranscriptMissing(p) {
+			delete(st.Files, p)
+			pruned++
+		}
+	}
+	return pruned
+}
+
+// usageTranscriptMissing reports whether p is confirmed absent on disk: both
+// the plain transcript and its .gz counterpart (plus any Antigravity sibling)
+// must fail os.Lstat with os.ErrNotExist.
+func usageTranscriptMissing(p string) bool {
+	if !filepath.IsAbs(p) {
+		return false
+	}
+	logical := logicalTranscript(p)
+	if _, err := os.Lstat(logical); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if strings.HasSuffix(logical, transcriptExt) {
+		if _, err := os.Lstat(logical + ".gz"); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	var sibling string
+	switch filepath.Base(logical) {
+	case "transcript.jsonl":
+		sibling = filepath.Join(filepath.Dir(logical), "transcript_full.jsonl")
+	case "transcript_full.jsonl":
+		sibling = filepath.Join(filepath.Dir(logical), "transcript.jsonl")
+	}
+	if sibling != "" {
+		if _, err := os.Lstat(sibling); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if _, err := os.Lstat(sibling + ".gz"); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
 // claudeDir is Claude Code's config directory.
 func claudeDir(override string) string {
 	switch {
@@ -449,6 +510,10 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		seen[f.Path] = true
 		return dup
 	})
+	pruned := 0
+	if !o.DryRun {
+		pruned = pruneUsageState(&st, seen)
+	}
 	if !o.OnlyFiles {
 		files = append(files, outdatedTranscripts(root, &st, files)...)
 	}
@@ -563,8 +628,8 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			ps := p.State
 			st.Files[p.File.Path] = &ps
 		}
-		if !o.DryRun && len(pending) > 0 {
-			if err := writeJSON(filepath.Join(c.dir, usageStateFile), st); err != nil {
+		if !o.DryRun && (len(pending) > 0 || (final && (pruned > 0 || inv != nil))) {
+			if err := writeCompactJSON(filepath.Join(c.dir, usageStateFile), st); err != nil {
 				flushErr = err
 			}
 		}
@@ -644,6 +709,11 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		st.InventorySum, st.InventoryAt = "", 0
 	}
 	release()
+	if !o.DryRun && c.dir != "" {
+		now := time.Now()
+		c.maybePruneBurnDir(now)
+		c.maybeSweepTempFiles(now)
+	}
 	if !o.NoArchive && archiveEnabled() {
 		ar, aerr := usageArchive(c, o, root, started)
 		res.Archive = ar

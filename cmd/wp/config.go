@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -430,14 +431,29 @@ func readJSON(path string, v any) error {
 // writeJSON saves atomically with owner-only permissions (it may hold a
 // token). A symlinked file (dotfile managers) is written through the link.
 func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeJSONBytes(path, b)
+}
+
+// writeCompactJSON saves v as compact JSON (no indentation) atomically with
+// owner-only permissions, for large machine-written state files such as
+// usage-state.json.
+func writeCompactJSON(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeJSONBytes(path, b)
+}
+
+func writeJSONBytes(path string, b []byte) error {
 	if target, err := filepath.EvalSymlinks(path); err == nil {
 		path = target
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
@@ -457,6 +473,80 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+const (
+	staleTempMaxAge     = time.Hour
+	staleTempSweepEvery = time.Hour
+	tmpSweepStampFile   = "tmp-sweep.stamp"
+)
+
+// sweepDue reports whether a periodic maintenance sweep guarded by stamp is
+// due at now, updating stamp's mtime to now when it returns true.
+func sweepDue(stamp string, now time.Time, interval time.Duration) bool {
+	if fi, err := os.Stat(stamp); err == nil {
+		if age := now.Sub(fi.ModTime()); age >= 0 && age < interval {
+			return false
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o700); err != nil {
+		return false
+	}
+	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(now.UnixMilli(), 10)), 0o600); err != nil {
+		return false
+	}
+	_ = os.Chtimes(stamp, now, now)
+	return true
+}
+
+// maybeSweepTempFiles removes orphaned .tmp-* files older than staleTempMaxAge
+// in c.dir and its burn/, nudge/, and posted-taken/ subdirectories, rate-limited
+// to once per staleTempSweepEvery via a stamp file in c.dir.
+func (c *cli) maybeSweepTempFiles(now time.Time) {
+	if c == nil || c.dir == "" {
+		return
+	}
+	if _, err := os.Stat(c.dir); err != nil {
+		return
+	}
+	if !sweepDue(filepath.Join(c.dir, tmpSweepStampFile), now, staleTempSweepEvery) {
+		return
+	}
+	c.sweepTempFiles(now)
+}
+
+func (c *cli) sweepTempFiles(now time.Time) {
+	if c == nil || c.dir == "" {
+		return
+	}
+	for _, dir := range []string{
+		c.dir,
+		filepath.Join(c.dir, "burn"),
+		filepath.Join(c.dir, "nudge"),
+		filepath.Join(c.dir, "posted-taken"),
+	} {
+		sweepTempDir(dir, now, staleTempMaxAge)
+	}
+}
+
+func sweepTempDir(dir string, now time.Time, maxAge time.Duration) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		name := e.Name()
+		if !strings.HasPrefix(name, ".tmp-") || e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // cli carries settings and output for one invocation.
@@ -625,33 +715,39 @@ func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)
 		change(&c.state)
 		return nil
 	}
-	unlock, err := lockFileWithin(filepath.Join(c.dir, "state.lock"), wait)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	path := filepath.Join(c.dir, "state.json")
-	var s State
-	if err := readJSON(path, &s); err != nil && !errors.Is(err, os.ErrNotExist) {
-		if mustRead {
+	err := func() error {
+		unlock, err := lockFileWithin(filepath.Join(c.dir, "state.lock"), wait)
+		if err != nil {
 			return err
 		}
-		var syn *json.SyntaxError
-		var typ *json.UnmarshalTypeError
-		if !errors.As(err, &syn) && !errors.As(err, &typ) {
-			return err
+		defer unlock()
+		path := filepath.Join(c.dir, "state.json")
+		var s State
+		if err := readJSON(path, &s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if mustRead {
+				return err
+			}
+			var syn *json.SyntaxError
+			var typ *json.UnmarshalTypeError
+			if !errors.As(err, &syn) && !errors.As(err, &typ) {
+				return err
+			}
+			if berr := setBadStateAside(path); berr != nil {
+				return berr
+			}
+			s = State{}
 		}
-		if berr := setBadStateAside(path); berr != nil {
-			return berr
-		}
-		s = State{}
+		change(&s)
+		s.pruneGoneClaims()
+		c.stateMu.Lock()
+		c.state = s
+		c.stateMu.Unlock()
+		return writeJSON(path, s)
+	}()
+	if err == nil {
+		c.maybeSweepTempFiles(time.Now())
 	}
-	change(&s)
-	s.pruneGoneClaims()
-	c.stateMu.Lock()
-	c.state = s
-	c.stateMu.Unlock()
-	return writeJSON(path, s)
+	return err
 }
 
 // setBadStateAside saves a corrupt state.json as state.json.bad before a fresh

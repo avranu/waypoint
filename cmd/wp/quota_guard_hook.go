@@ -534,7 +534,7 @@ func (c *cli) writeGuardLive(session string, l guardLive) {
 	if path == "" {
 		return
 	}
-	_ = writeJSON(strings.TrimSuffix(path, ".json")+".live", l)
+	_ = writeCompactJSON(strings.TrimSuffix(path, ".json")+".live", l)
 }
 
 func (c *cli) guardTripsPath() string {
@@ -586,28 +586,133 @@ func (c *cli) takeGuardTrips() (trips []guardTrip, putBack func()) {
 	}
 }
 
+const (
+	guardLiveActive = 3 * time.Minute
+	guardLiveMaxAge = time.Hour
+	burnStateMaxAge = 7 * 24 * time.Hour
+	burnPruneEvery  = time.Hour
+	burnPruneStamp  = "burn-prune.stamp"
+)
+
 // guardSessions is every session that counted spend in the last 3 minutes.
+// Along the way it prunes stale *.live files older than guardLiveMaxAge and,
+// rate-limited to once per burnPruneEvery, sweeps expired burn/*.json,
+// burn/*.ci.json, and orphaned lock/temp/deferred files in burn/.
 func (c *cli) guardSessions(now time.Time) []map[string]any {
 	if c.dir == "" {
 		return nil
 	}
-	files, _ := filepath.Glob(filepath.Join(c.dir, "burn", "*.live"))
+	burnDir := filepath.Join(c.dir, "burn")
+	ents, err := os.ReadDir(burnDir)
+	if err != nil {
+		return nil
+	}
+	pruneAll := sweepDue(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery)
 	var out []map[string]any
-	for _, f := range files {
-		info, err := os.Stat(f)
-		if err != nil || now.Sub(info.ModTime()) > 3*time.Minute {
+	for _, e := range ents {
+		if e.IsDir() {
 			continue
 		}
-		var l guardLive
-		if readJSON(f, &l) != nil {
+		name := e.Name()
+		if strings.HasSuffix(name, ".live") {
+			info, err := e.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			age := now.Sub(info.ModTime())
+			if age > guardLiveMaxAge {
+				_ = os.Remove(filepath.Join(burnDir, name))
+				continue
+			}
+			if age > guardLiveActive || len(out) >= 200 {
+				continue
+			}
+			var l guardLive
+			if readJSON(filepath.Join(burnDir, name), &l) != nil {
+				continue
+			}
+			out = append(out, map[string]any{"session": strings.TrimSuffix(name, ".live"), "cost": l.Cost, "auto": l.Auto, "model": l.Model})
 			continue
 		}
-		out = append(out, map[string]any{"session": strings.TrimSuffix(filepath.Base(f), ".live"), "cost": l.Cost, "auto": l.Auto, "model": l.Model})
-		if len(out) == 200 {
-			break
+		if pruneAll {
+			pruneBurnEntry(burnDir, e, now)
 		}
 	}
 	return out
+}
+
+// maybePruneBurnDir removes expired files in <c.dir>/burn/ at most once per
+// burnPruneEvery, sharing the stamp with guardSessions.
+func (c *cli) maybePruneBurnDir(now time.Time) {
+	if c == nil || c.dir == "" {
+		return
+	}
+	burnDir := filepath.Join(c.dir, "burn")
+	if _, err := os.Stat(burnDir); err != nil {
+		return
+	}
+	if !sweepDue(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery) {
+		return
+	}
+	ents, err := os.ReadDir(burnDir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(e.Name(), ".live") {
+			if info, err := e.Info(); err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > guardLiveMaxAge {
+				_ = os.Remove(filepath.Join(burnDir, e.Name()))
+			}
+			continue
+		}
+		pruneBurnEntry(burnDir, e, now)
+	}
+}
+
+func pruneBurnEntry(burnDir string, e os.DirEntry, now time.Time) {
+	name := e.Name()
+	var maxAge time.Duration
+	var checkLock string
+	switch {
+	case strings.HasPrefix(name, ".tmp-"):
+		maxAge = staleTempMaxAge
+	case strings.HasSuffix(name, ".ci.json"):
+		maxAge = burnStateMaxAge
+	case strings.HasSuffix(name, ".json"):
+		maxAge = burnStateMaxAge
+		checkLock = filepath.Join(burnDir, name+".lock")
+	case strings.HasSuffix(name, ".json.tmp"):
+		maxAge = guardLiveMaxAge
+		checkLock = filepath.Join(burnDir, strings.TrimSuffix(name, ".tmp")+".lock")
+	case strings.HasSuffix(name, ".json.lock"):
+		maxAge = guardLiveMaxAge
+	case strings.Contains(name, ".json"+guardDeferredMark):
+		maxAge = burnStateMaxAge
+	default:
+		return
+	}
+	info, err := e.Info()
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if now.Sub(info.ModTime()) <= maxAge {
+		return
+	}
+	if checkLock != "" && burnLockFresh(checkLock, now) {
+		return
+	}
+	_ = os.Remove(filepath.Join(burnDir, name))
+}
+
+func burnLockFresh(lockPath string, now time.Time) bool {
+	fi, err := os.Lstat(lockPath)
+	if err != nil {
+		return false
+	}
+	return now.Sub(fi.ModTime()) <= staleLockAge
 }
 
 // pulse sends this machine's sessions' spend and the guard's trips, and
@@ -617,9 +722,11 @@ func (c *cli) pulse() bool {
 	if os.Getenv(runnerUnreportedEnv) != "" {
 		return false
 	}
+	now := time.Now()
+	defer c.maybeSweepTempFiles(now)
 	trips, putBack := c.takeGuardTrips()
 	startedAt := bundleNow()
-	sessions := c.guardSessions(time.Now())
+	sessions := c.guardSessions(now)
 	body := map[string]any{"machine": machineName(), "sessions": sessions, "trips": trips}
 	b, err := c.call("POST", "/api/v1/sessions/pulse", body)
 	if err != nil {
