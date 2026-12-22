@@ -640,17 +640,14 @@ func (c *cli) pulse() bool {
 		c.savePause(r.Pause)
 	}
 	c.saveGuard(r.Guard)
-	for sid, dir := range r.DowngradeStops {
-		d := dir
-		c.saveDowngradeStop(sid, &d)
-	}
-	if r.Pending != nil {
-		sent := make([]string, 0, len(sessions))
-		for _, s := range sessions {
-			if sid, _ := s["session"].(string); sid != "" {
-				sent = append(sent, sid)
-			}
+	sent := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		if sid, _ := s["session"].(string); sid != "" {
+			sent = append(sent, sid)
 		}
+	}
+	c.reconcileDowngradeStops(sent, r.DowngradeStops)
+	if r.Pending != nil {
 		c.noteBundlePulse(sent, r.Pending, startedAt)
 	}
 	return true

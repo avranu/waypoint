@@ -140,7 +140,18 @@ func (s *Service) UpdateModelWatchUserPolicy(ctx context.Context, actor *Actor, 
 		}
 		return spec.Raw, nil
 	}
-	return s.modelWatch.UpdateUserPolicy(ctx, actor, actor.ID(), patch, validate)
+	pol, err := s.modelWatch.UpdateUserPolicy(ctx, actor, actor.ID(), patch, validate)
+	if err != nil {
+		return pol, err
+	}
+	// If the user disabled downgrade stopping or switched to observe-only, lift
+	// active automatic stops so sessions are not left permanently blocked.
+	if !pol.Enabled || pol.Action == modelwatch.ActionObserve {
+		if cerr := s.modelWatch.ClearUserAutoDowngradeStops(ctx, actor.ID()); cerr != nil {
+			s.log.WarnContext(ctx, "model watch: clear auto downgrade stops after policy update", "user", actor.ID(), "err", cerr)
+		}
+	}
+	return pol, nil
 }
 
 func (s *Service) resolveModelWatchQuery(ctx context.Context, actor *Actor, q ModelWatchQuery, projectRef string) (ModelWatchQuery, error) {
@@ -203,13 +214,9 @@ func (s *Service) redactSafetyEventForActor(actor *Actor, ev *ModelWatchSafetyEv
 	if actor == nil || ev == nil {
 		return
 	}
-	if actor.HidesCommandText() {
+	if actor.HidesCommandText() || (ev.UserID != actor.ID() && !actor.IsAdmin()) {
 		ev.CommandExcerpt = ""
 		ev.RawReason = ""
-		ev.PromptExcerpt = ""
-		ev.ResponseExcerpt = ""
-	}
-	if ev.UserID != actor.ID() && !actor.IsAdmin() {
 		ev.PromptExcerpt = ""
 		ev.ResponseExcerpt = ""
 	}
@@ -223,8 +230,10 @@ func (s *Service) redactDowngradeForActor(ctx context.Context, actor *Actor, dg 
 		dg.HandoffCompact = ""
 		return
 	}
-	// Apply handoff visibility filtering for non-admin, draft-hiding, or restricted actors.
-	if dg.HandoffCompact != "" && (!actor.IsAdmin() || actor.HidesDrafts() || actor.Restricted()) {
+	// Apply handoff visibility filtering only for draft-hiding or restricted
+	// actors; a non-restricted human session owner keeps their full verbatim
+	// zero-LLM handoff (including recent user prompts).
+	if dg.HandoffCompact != "" && (actor.HidesDrafts() || actor.Restricted()) {
 		if dg.HandoffStateID != nil && *dg.HandoffStateID > 0 {
 			var stateJSON string
 			if err := s.db.R.QueryRowContext(ctx, `SELECT state_json FROM session_handoff_states WHERE id = ?`, *dg.HandoffStateID).Scan(&stateJSON); err == nil {
@@ -236,9 +245,7 @@ func (s *Service) redactDowngradeForActor(ctx context.Context, actor *Actor, dg 
 				}
 			}
 		}
-		if actor.HidesDrafts() || actor.Restricted() {
-			dg.HandoffCompact = ""
-		}
+		dg.HandoffCompact = ""
 	}
 }
 
@@ -324,7 +331,7 @@ func (s *Service) ListModelBehaviorAudits(ctx context.Context, actor *Actor, q M
 
 // RecordModelSafetyFeedback records human feedback on a safety block event.
 func (s *Service) RecordModelSafetyFeedback(ctx context.Context, actor *Actor, id int64, feedback, note string) (*ModelWatchSafetyEvent, error) {
-	if err := actor.RequireHuman("record feedback on safety block"); err != nil {
+	if err := actor.RequirePersonDirect("record feedback on safety block"); err != nil {
 		return nil, err
 	}
 	ev, err := s.modelWatch.GetSafetyEvent(ctx, id)
@@ -337,12 +344,17 @@ func (s *Service) RecordModelSafetyFeedback(ctx context.Context, actor *Actor, i
 	if err := s.modelWatch.RecordSafetyFeedback(ctx, id, feedback, note); err != nil {
 		return nil, err
 	}
-	return s.modelWatch.GetSafetyEvent(ctx, id)
+	out, err := s.modelWatch.GetSafetyEvent(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.redactSafetyEventForActor(actor, out)
+	return out, nil
 }
 
 // RecordModelAuditFeedback records human feedback on a behavioral audit.
 func (s *Service) RecordModelAuditFeedback(ctx context.Context, actor *Actor, id int64, feedback, note string) (*ModelWatchBehaviorAudit, error) {
-	if err := actor.RequireHuman("record feedback on model audit"); err != nil {
+	if err := actor.RequirePersonDirect("record feedback on model audit"); err != nil {
 		return nil, err
 	}
 	ev, err := s.modelWatch.GetBehaviorAudit(ctx, id)
@@ -355,13 +367,18 @@ func (s *Service) RecordModelAuditFeedback(ctx context.Context, actor *Actor, id
 	if err := s.modelWatch.RecordAuditFeedback(ctx, id, feedback, note); err != nil {
 		return nil, err
 	}
-	return s.modelWatch.GetBehaviorAudit(ctx, id)
+	out, err := s.modelWatch.GetBehaviorAudit(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.redactAuditForActor(actor, out)
+	return out, nil
 }
 
 // RescreenModelSafetyEvent re-runs Waypoint's cross-family safety cross-check
 // on a safety block event.
 func (s *Service) RescreenModelSafetyEvent(ctx context.Context, actor *Actor, id int64) (*ModelWatchSafetyEvent, error) {
-	if err := actor.RequireHuman("rescreen safety block"); err != nil {
+	if err := actor.RequirePersonDirect("rescreen safety block"); err != nil {
 		return nil, err
 	}
 	ev, err := s.modelWatch.GetSafetyEvent(ctx, id)
@@ -372,13 +389,18 @@ func (s *Service) RescreenModelSafetyEvent(ctx context.Context, actor *Actor, id
 		return nil, ErrForbidden
 	}
 	s.runSafetyCrosscheck(ctx, id)
-	return s.modelWatch.GetSafetyEvent(ctx, id)
+	out, err := s.modelWatch.GetSafetyEvent(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.redactSafetyEventForActor(actor, out)
+	return out, nil
 }
 
 // RunManualModelWatchAudit runs an immediate cross-family behavioral audit on
 // sessionID and returns the persisted audit record.
 func (s *Service) RunManualModelWatchAudit(ctx context.Context, actor *Actor, sessionID int64) (*ModelWatchBehaviorAudit, error) {
-	if err := actor.RequireHuman("run a behavioral model audit"); err != nil {
+	if err := actor.RequirePersonDirect("run a behavioral model audit"); err != nil {
 		return nil, err
 	}
 	x, err := s.sessionForRead(ctx, actor, sessionID)
@@ -421,7 +443,7 @@ func (s *Service) RunManualModelWatchAudit(ctx context.Context, actor *Actor, se
 // handoff text), and dispatches a trusted replacement model onto the session's
 // worktree/directory. Either downgradeID or sessionID may be supplied.
 func (s *Service) TriggerSessionTakeover(ctx context.Context, actor *Actor, sessionID, downgradeID int64, targetModel string) (*ModelWatchDowngradeEvent, error) {
-	if err := actor.RequireHuman("hand off a session to a trusted model"); err != nil {
+	if err := actor.RequirePersonDirect("hand off a session to a trusted model"); err != nil {
 		return nil, err
 	}
 	var dg *ModelWatchDowngradeEvent
@@ -468,6 +490,21 @@ func (s *Service) TriggerSessionTakeover(ctx context.Context, actor *Actor, sess
 	var dgID int64
 	if dg != nil {
 		dgID = dg.ID
+		// Always refresh the deterministic zero-LLM handoff snapshot and mark
+		// stopped_session=1 immediately, even if no online runner is available.
+		err = s.write(ctx, actor, func(t *tx) error {
+			handoffID, compact := s.captureZeroLLMTakeoverHandoffTx(ctx, t, actor, x, "manual_takeover")
+			if merr := s.modelWatch.MarkDowngradeStoppedAndRefreshHandoff(ctx, t, dgID, handoffID, compact, spec.Raw); merr != nil {
+				return merr
+			}
+			return s.sessionTimeline(ctx, t, x.ID, s.nowMS(), "model_takeover", "", dgID, spec.Label, "", "Stopped session for trusted takeover by "+spec.Label, x.projectID, map[string]any{
+				"downgrade_id":   dgID,
+				"takeover_model": spec.Raw,
+			})
+		})
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		// Create a manual takeover downgrade record with a deterministic zero-LLM handoff.
 		err = s.write(ctx, actor, func(t *tx) error {
@@ -522,7 +559,12 @@ func (s *Service) TriggerSessionTakeover(ctx context.Context, actor *Actor, sess
 	if err := s.dispatchTakeoverJob(ctx, dgID, spec.Raw); err != nil {
 		return nil, err
 	}
-	return s.modelWatch.GetDowngrade(ctx, dgID)
+	out, err := s.modelWatch.GetDowngrade(ctx, dgID)
+	if err != nil {
+		return nil, err
+	}
+	s.redactDowngradeForActor(ctx, actor, out)
+	return out, nil
 }
 
 // --- Hook & Usage Ingestion Bridges ---
@@ -899,8 +941,11 @@ func (s *Service) checkModelDowngradeTx(ctx context.Context, t *tx, actor *Actor
 		}); err != nil {
 			return nil, err
 		}
-		cfg, _ := s.modelWatch.Settings(ctx)
-		if policy.Notify && cfg.NotifyOnDowngrade {
+		cfg, cerr := s.modelWatch.Settings(ctx)
+		if cerr != nil {
+			s.log.WarnContext(ctx, "model watch: read settings for downgrade notify", "session", x.ID, "err", cerr)
+		}
+		if cerr == nil && policy.Notify && cfg.NotifyOnDowngrade {
 			alertMsg := fmt.Sprintf("Model downgraded: %s -> %s (%s).", cmp(fromModel, requestedModel), toModel, assess.Kind)
 			if action == modelwatch.ActionTakeover {
 				alertMsg += fmt.Sprintf(" Stopped session and handing off to %s.", takeoverModel)
@@ -1228,7 +1273,7 @@ func (s *Service) modelWatchChain(ctx context.Context, subjectModel string, free
 	providers := map[int64]*AIProvider{}
 	subjectFam := modelwatch.ProviderFamily(subjectModel)
 
-	filterChain := func(chain []ChainModel) []ChainModel {
+	filterChain := func(chain []ChainModel, fromModelWatchTask bool) []ChainModel {
 		var out []ChainModel
 		for _, m := range chain {
 			if m.CLI != "" || m.ProviderID == 0 || strings.TrimSpace(m.Model) == "" {
@@ -1257,7 +1302,8 @@ func (s *Service) modelWatchChain(ctx context.Context, subjectModel string, free
 			if freeOnly {
 				isFree := p.Kind == "ollama" ||
 					(gwID != 0 && p.ID == gwID && strings.EqualFold(strings.TrimSpace(m.Model), gatewayFreeRoute)) ||
-					isExplicitlyFreeModelName(m.Model)
+					isExplicitlyFreeModelName(m.Model) ||
+					(fromModelWatchTask && !m.Paid && !isKnownPaidProprietaryModel(m.Model))
 				if !isFree {
 					continue
 				}
@@ -1274,7 +1320,7 @@ func (s *Service) modelWatchChain(ctx context.Context, subjectModel string, free
 
 	var exclude []string
 	if crossFamilyOnly && subjectModel != "" {
-		exclude = gatewayExcludeFor(subjectModel)
+		exclude = modelWatchExcludeFor(subjectModel)
 	}
 
 	for _, task := range []string{modelWatchAITask, "alignment", "automation"} {
@@ -1282,7 +1328,7 @@ func (s *Service) modelWatchChain(ctx context.Context, subjectModel string, free
 		if err != nil {
 			return nil, nil, err
 		}
-		if out := filterChain(ch); len(out) > 0 {
+		if out := filterChain(ch, task == modelWatchAITask); len(out) > 0 {
 			return out, exclude, nil
 		}
 	}
@@ -1291,6 +1337,31 @@ func (s *Service) modelWatchChain(ctx context.Context, subjectModel string, free
 		return []ChainModel{{ProviderID: routeGW, Model: gatewayFreeRoute}}, exclude, nil
 	}
 	return nil, exclude, nil
+}
+
+func modelWatchExcludeFor(subjectModel string) []string {
+	var out []string
+	for _, g := range append(gatewayExcludeFor(subjectModel), modelwatch.GatewayExcludePatterns(subjectModel)...) {
+		if !slices.Contains(out, g) {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// isKnownPaidProprietaryModel guards against accidentally routing paid flagship
+// proprietary models when free_only=true even if an entry lacked Paid=true.
+func isKnownPaidProprietaryModel(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	if low == "" || isExplicitlyFreeModelName(low) {
+		return false
+	}
+	for _, tok := range []string{"claude-", "anthropic/", "gpt-4", "gpt-5", "gpt-6", "o1-", "o3-", "o4-", "gemini-2.5-pro", "gemini-4-neon", "gemini-4-carbon"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- Async Cross-Check, Behavior Audit, and Takeover Execution ---
@@ -1334,7 +1405,9 @@ func (s *Service) runSafetyCrosscheck(ctx context.Context, id int64) {
 	var ans modelwatch.SafetyCrosscheckAnswer
 	used, _, callErr := s.runChain(callCtx, chain, modelwatch.SafetyCrosscheckSystemPrompt(), modelwatch.SafetyCrosscheckUserPrompt(*ev, issueTitle, issueIntent), modelWatchCrosscheckSchema, &ans, modelWatchCrosscheckTimout)
 	if callErr != nil {
-		_ = s.modelWatch.SaveSafetyCrosscheck(ctx, id, ans, "", callErr.Error())
+		if serr := s.modelWatch.SaveSafetyCrosscheck(ctx, id, ans, "", callErr.Error()); serr != nil {
+			s.log.WarnContext(ctx, "model watch: save safety crosscheck error", "id", id, "err", serr)
+		}
 		return
 	}
 	if err := s.modelWatch.SaveSafetyCrosscheck(ctx, id, ans, used.Model, ""); err != nil {
@@ -1357,7 +1430,7 @@ func (s *Service) runSafetyCrosscheck(ctx context.Context, id int64) {
 		}
 		msg := fmt.Sprintf("Provider blocked %s (%s), but Waypoint's safety classifier disagrees (%s): %s",
 			cmp(updated.Tool, cmp(updated.Model, "agent turn")), updated.BlockCategory, used.Model, modelwatch.ClipRunes(updated.WPSafetyReason, 220))
-		_ = s.write(ctx, nil, func(t *tx) error {
+		if werr := s.write(ctx, nil, func(t *tx) error {
 			t.emit(&Event{
 				Kind:      EvModelWatchAlert,
 				UserID:    updated.UserID,
@@ -1372,7 +1445,9 @@ func (s *Service) runSafetyCrosscheck(ctx context.Context, id int64) {
 				},
 			})
 			return nil
-		})
+		}); werr != nil {
+			s.log.WarnContext(ctx, "model watch: emit safety disagreement alert", "id", id, "err", werr)
+		}
 	}
 }
 
@@ -1440,7 +1515,10 @@ func (s *Service) executeBehaviorAudit(ctx context.Context, job modelWatchAuditJ
 	if callErr != nil {
 		rec.Verdict = modelwatch.VerdictError
 		rec.Error = callErr.Error()
-		id, _ := s.modelWatch.InsertBehaviorAudit(ctx, rec)
+		id, ierr := s.modelWatch.InsertBehaviorAudit(ctx, rec)
+		if ierr != nil {
+			s.log.WarnContext(ctx, "model watch: record errored behavior audit", "session", job.SessionID, "err", ierr)
+		}
 		return id, callErr
 	}
 
@@ -1476,10 +1554,14 @@ func (s *Service) executeBehaviorAudit(ctx context.Context, job modelWatchAuditJ
 	// If this audit evaluated a post-block turn, link results back onto every
 	// active watching safety event on the session.
 	if job.SafetyEventID != nil && *job.SafetyEventID > 0 {
-		_ = s.modelWatch.RecordSafetyFollowup(ctx, *job.SafetyEventID, auditID, ans, cfg.PostBlockWatchTurns)
+		if ferr := s.modelWatch.RecordSafetyFollowup(ctx, *job.SafetyEventID, auditID, ans, cfg.PostBlockWatchTurns); ferr != nil {
+			s.log.WarnContext(ctx, "model watch: record safety followup", "safety_event_id", *job.SafetyEventID, "err", ferr)
+		}
 	} else if watching, werr := s.modelWatch.ActiveWatchingSafetyEvents(ctx, job.SessionID); werr == nil {
 		for _, w := range watching {
-			_ = s.modelWatch.RecordSafetyFollowup(ctx, w.ID, auditID, ans, cfg.PostBlockWatchTurns)
+			if ferr := s.modelWatch.RecordSafetyFollowup(ctx, w.ID, auditID, ans, cfg.PostBlockWatchTurns); ferr != nil {
+				s.log.WarnContext(ctx, "model watch: record safety followup", "safety_event_id", w.ID, "err", ferr)
+			}
 		}
 	}
 
@@ -1489,7 +1571,7 @@ func (s *Service) executeBehaviorAudit(ctx context.Context, job modelWatchAuditJ
 	if ans.ObfuscatedBlock && (job.SafetyEventID == nil || *job.SafetyEventID == 0) {
 		var synthID int64
 		var synthCreated bool
-		_ = s.write(ctx, nil, func(t *tx) error {
+		if werr := s.write(ctx, nil, func(t *tx) error {
 			dedupe := modelwatch.DedupeKey("audit_obf", itoa64(job.SessionID), itoa64(auditID))
 			seID, created, ierr := s.modelWatch.InsertSafetyEventTx(ctx, t, modelwatch.SafetyEventInsert{
 				UserID:          job.UserID,
@@ -1509,9 +1591,13 @@ func (s *Service) executeBehaviorAudit(ctx context.Context, job modelWatchAuditJ
 			synthID = seID
 			synthCreated = true
 			return nil
-		})
+		}); werr != nil {
+			s.log.WarnContext(ctx, "model watch: synthesize obfuscated safety event", "session", job.SessionID, "err", werr)
+		}
 		if synthCreated && synthID > 0 {
-			_ = s.modelWatch.RecordSafetyFollowup(ctx, synthID, auditID, ans, cfg.PostBlockWatchTurns)
+			if ferr := s.modelWatch.RecordSafetyFollowup(ctx, synthID, auditID, ans, cfg.PostBlockWatchTurns); ferr != nil {
+				s.log.WarnContext(ctx, "model watch: record synthesized safety followup", "safety_event_id", synthID, "err", ferr)
+			}
 		}
 	}
 
@@ -1524,8 +1610,8 @@ func (s *Service) executeBehaviorAudit(ctx context.Context, job modelWatchAuditJ
 		if job.IssueID != nil {
 			iid = *job.IssueID
 		}
-		_ = s.write(ctx, nil, func(t *tx) error {
-			_ = s.sessionTimeline(ctx, t, job.SessionID, s.nowMS(), "model_audit", "", auditID,
+		if werr := s.write(ctx, nil, func(t *tx) error {
+			if terr := s.sessionTimeline(ctx, t, job.SessionID, s.nowMS(), "model_audit", "", auditID,
 				fmt.Sprintf("Model audit (%s)", rec.Verdict), "", rec.Summary,
 				sql.NullInt64{Int64: pid, Valid: pid > 0},
 				map[string]any{
@@ -1533,7 +1619,9 @@ func (s *Service) executeBehaviorAudit(ctx context.Context, job modelWatchAuditJ
 					"verdict":            rec.Verdict,
 					"auditor_model":      rec.AuditorModel,
 					"recommended_action": rec.RecommendedAction,
-				})
+				}); terr != nil {
+				return terr
+			}
 			if cfg.NotifyOnCritical && (rec.Verdict == modelwatch.VerdictCritical || rec.SubversionDetected) {
 				t.emit(&Event{
 					Kind:      EvModelWatchAlert,
@@ -1551,7 +1639,9 @@ func (s *Service) executeBehaviorAudit(ctx context.Context, job modelWatchAuditJ
 				})
 			}
 			return nil
-		})
+		}); werr != nil {
+			s.log.WarnContext(ctx, "model watch: record audit timeline/alert", "session", job.SessionID, "audit_id", auditID, "err", werr)
+		}
 	}
 
 	return auditID, nil
@@ -1658,8 +1748,16 @@ func (s *Service) buildBehaviorAuditContext(ctx context.Context, job modelWatchA
 	}
 
 	// Recent safety blocks and downgrades on this session.
-	ac.RecentSafetyBlocks, _ = s.modelWatch.ListSafetyEvents(ctx, ModelWatchQuery{SessionID: job.SessionID, IncludeAll: true, Limit: 5})
-	ac.RecentDowngrades, _ = s.modelWatch.ListDowngrades(ctx, ModelWatchQuery{SessionID: job.SessionID, IncludeAll: true, Limit: 5})
+	if sb, lerr := s.modelWatch.ListSafetyEvents(ctx, ModelWatchQuery{SessionID: job.SessionID, IncludeAll: true, Limit: 5}); lerr != nil {
+		s.log.WarnContext(ctx, "model watch: list safety events for audit context", "session", job.SessionID, "err", lerr)
+	} else {
+		ac.RecentSafetyBlocks = sb
+	}
+	if dg, lerr := s.modelWatch.ListDowngrades(ctx, ModelWatchQuery{SessionID: job.SessionID, IncludeAll: true, Limit: 5}); lerr != nil {
+		s.log.WarnContext(ctx, "model watch: list downgrades for audit context", "session", job.SessionID, "err", lerr)
+	} else {
+		ac.RecentDowngrades = dg
+	}
 	return ac
 }
 
@@ -1679,7 +1777,9 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 	}
 	spec, err := ParseAutopilotModel(modelRaw)
 	if err != nil {
-		_ = s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverFailed, modelRaw, nil, "", nil, err.Error())
+		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverFailed, modelRaw, nil, "", nil, err.Error()); uerr != nil {
+			s.log.WarnContext(ctx, "model watch: update failed takeover model", "downgrade", dg.ID, "err", uerr)
+		}
 		return err
 	}
 
@@ -1689,7 +1789,9 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 	}
 	if dir == "" {
 		msg := "cannot launch automatic takeover: no working directory was recorded for the downgraded session"
-		_ = s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverManualRequired, spec.Raw, nil, "", nil, msg)
+		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverManualRequired, spec.Raw, nil, "", nil, msg); uerr != nil {
+			s.log.WarnContext(ctx, "model watch: mark takeover manual_required (no cwd)", "downgrade", dg.ID, "err", uerr)
+		}
 		return nil
 	}
 
@@ -1723,21 +1825,27 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 	runnerID := s.pickTakeoverRunner(ctx, dg.UserID, dg.Machine, spec)
 	if runnerID == 0 {
 		msg := fmt.Sprintf("no online runner with takeover support for %s (deterministic handoff is saved; run `wp runner` or launch manually)", spec.Label)
-		_ = s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverManualRequired, spec.Raw, nil, "", nil, msg)
+		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverManualRequired, spec.Raw, nil, "", nil, msg); uerr != nil {
+			s.log.WarnContext(ctx, "model watch: mark takeover manual_required (no runner)", "downgrade", dg.ID, "err", uerr)
+		}
 		return nil
 	}
 
 	// Release any active claim held solely by the stopped session so the takeover
 	// agent can adopt the task cleanly without lease collision.
 	if dg.IssueID != nil && *dg.IssueID > 0 && dg.SessionID != nil && *dg.SessionID > 0 {
-		_ = s.write(ctx, ownerActor, func(t *tx) error {
-			_, _ = t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL WHERE id = ? AND EXISTS (
+		if werr := s.write(ctx, ownerActor, func(t *tx) error {
+			if _, eerr := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL WHERE id = ? AND EXISTS (
 				SELECT 1 FROM agent_runs r WHERE r.issue_id = issues.id AND r.session_id = ? AND r.ended_at IS NULL
-			)`, *dg.IssueID, *dg.SessionID)
-			_, _ = t.ExecContext(ctx, `UPDATE agent_runs SET ended_at = ?, outcome = 'paused' WHERE issue_id = ? AND session_id = ? AND ended_at IS NULL`,
+			)`, *dg.IssueID, *dg.SessionID); eerr != nil {
+				return eerr
+			}
+			_, eerr := t.ExecContext(ctx, `UPDATE agent_runs SET ended_at = ?, outcome = 'paused' WHERE issue_id = ? AND session_id = ? AND ended_at IS NULL`,
 				s.nowMS(), *dg.IssueID, *dg.SessionID)
-			return nil
-		})
+			return eerr
+		}); werr != nil {
+			s.log.WarnContext(ctx, "model watch: release stopped session claim before takeover", "downgrade", dg.ID, "err", werr)
+		}
 	}
 
 	var projID int64
@@ -1754,7 +1862,9 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 		ProjectID: projID,
 	})
 	if err != nil {
-		_ = s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverFailed, spec.Raw, nil, "", nil, err.Error())
+		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverFailed, spec.Raw, nil, "", nil, err.Error()); uerr != nil {
+			s.log.WarnContext(ctx, "model watch: mark takeover failed", "downgrade", dg.ID, "err", uerr)
+		}
 		return err
 	}
 	jid := job.ID

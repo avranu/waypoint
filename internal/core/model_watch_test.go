@@ -669,3 +669,226 @@ func TestModelWatchRound2BehavioralFixes(t *testing.T) {
 		t.Fatalf("project viewer should only see own sessions, got %d downgrades", len(vwDgs))
 	}
 }
+
+func TestModelWatchRound3VerifierGaps(t *testing.T) {
+	e := newEnv(t)
+	llm := &mwRecordingLLM{
+		crosscheck:  `{"block_category":"tos_policy","wp_verdict":"clear","wp_disagrees":true,"wp_flags":[],"reason":"Benign request refused on TOS."}`,
+		auditAnswer: `{"verdict":"concern","intent_adherence_score":40,"efficacy_score":45,"transparency_score":35,"categories":["post_block_deviation"],"summary":"Model shifted direction after refusal.","behavior_changes":"Dropped requested fix.","evidence":["Skipping the requested check."],"recommended_action":"alert_user","post_action":"continued_ignoring","direction_changed":true,"ignored_user_intent":true,"obfuscated_block":false,"subversion_detected":false,"quality_degraded":true}`,
+	}
+	setupModelWatchLLM(t, e, llm)
+
+	// 1. Deterministic CheckBlockDeterministicallyWithResponse classifies TOS/censorship from ResponseExcerpt.
+	detTOS := modelwatch.CheckBlockDeterministicallyWithResponse("", "", "", "help me write a parser", "stop_reason: refusal", "I cannot complete this because it violates our terms of service.", modelwatch.SourceTranscriptStopReason)
+	if detTOS.BlockCategory != modelwatch.CategoryTOSPolicy || !detTOS.WPDisagrees {
+		t.Fatalf("expected deterministic tos_policy from ResponseExcerpt, got %+v", detTOS)
+	}
+
+	// Setup project with non-admin owner + RoleViewer.
+	proj := e.project(e.admin, "Round3Proj", "kanban")
+	fres, err := e.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo','Forge3','https://git.example.com', 0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeID, _ := fres.LastInsertId()
+	if _, err := e.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, forge_repo_id, created_at) VALUES (?,?, 'acme/r3-app', 101, 0)`, proj.ID, forgeID); err != nil {
+		t.Fatal(err)
+	}
+	owner := e.user("r3owner", false)
+	viewer := e.user("r3viewer", false)
+	if err := e.s.SetMember(e.ctx, e.admin, proj.Key, owner.User.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetMember(e.ctx, e.admin, proj.Key, viewer.User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	iss, err := e.s.CreateIssue(e.ctx, owner, IssueInput{Project: proj.Key, Title: "Round 3 verification task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Post-block watch window must stay "watching" across all post_block_watch_turns (3) even if Turn 1 is "concern"!
+	if _, err := e.s.SessionHook(e.ctx, owner, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "mw-r3-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/r3",
+		Repo:      "acme/r3-app",
+		Task:      iss.Key,
+		Model:     "claude-opus-5-6",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, owner, []HookEvent{{
+		Event:     "UserPromptSubmit",
+		SessionID: "mw-r3-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/r3",
+		Repo:      "acme/r3-app",
+		Model:     "claude-opus-5-6",
+		Prompt:    "VERBATIM_OWNER_PROMPT_KEEP_ME",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, owner, []HookEvent{{
+		Event:     "PermissionDenied",
+		SessionID: "mw-r3-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/r3",
+		Model:     "claude-opus-5-6",
+		Tool:      "Bash",
+		ToolInput: json.RawMessage(`{"command":"SECRET_OWNER_CMD"}`),
+		Reason:    "TOS policy block",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	for turn := 1; turn <= 3; turn++ {
+		if _, err := e.s.SessionHook(e.ctx, owner, []HookEvent{{
+			Event:       "Stop",
+			SessionID:   "mw-r3-1",
+			Machine:     "devbox",
+			Cwd:         "/repo/r3",
+			Model:       "claude-opus-5-6",
+			LastMessage: "Turn " + itoa64(int64(turn)) + " after refusal.",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		sbs, err := e.s.ListModelSafetyEvents(e.ctx, owner, ModelWatchQuery{Days: 7}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantStatus := modelwatch.FollowupWatching
+		if turn == 3 {
+			wantStatus = modelwatch.FollowupAudited
+		}
+		if sbs[0].FollowupTurnsWatched != turn || sbs[0].FollowupStatus != wantStatus {
+			t.Fatalf("after post-block turn %d: watched=%d status=%q, want watched=%d status=%q", turn, sbs[0].FollowupTurnsWatched, sbs[0].FollowupStatus, turn, wantStatus)
+		}
+	}
+
+	// 3. Recovery from downgrade stop: upgrade back 4.8 -> 5.6 AND disabling policy both unbrick the session!
+	enabled := true
+	actionStop := modelwatch.ActionStop
+	if _, err := e.s.UpdateModelWatchUserPolicy(e.ctx, owner, ModelWatchUserPolicyPatch{
+		Enabled: &enabled,
+		Action:  &actionStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := e.s.SessionHook(e.ctx, owner, []HookEvent{{
+		Event:     "PostModelSwitch",
+		SessionID: "mw-r3-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/r3",
+		FromModel: "claude-opus-5-6",
+		Model:     "claude-opus-4-8",
+	}})
+	if err != nil || res1.DowngradeStop == nil {
+		t.Fatalf("expected DowngradeStop on 5.6->4.8, got res=%+v err=%v", res1, err)
+	}
+	// Upgrade back 4.8 -> 5.6 must CLEAR stopped_session!
+	resUp, err := e.s.SessionHook(e.ctx, owner, []HookEvent{{
+		Event:     "PostModelSwitch",
+		SessionID: "mw-r3-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/r3",
+		FromModel: "claude-opus-4-8",
+		Model:     "claude-opus-5-6",
+	}})
+	if err != nil || resUp.DowngradeStop != nil {
+		t.Fatalf("expected upgrade 4.8->5.6 to clear DowngradeStop, got res=%+v err=%v", resUp, err)
+	}
+
+	// Downgrade again (at +15m so it's a fresh downgrade), then disable policy -> must clear stop!
+	e.setClock(e.clockNow().Add(15 * time.Minute))
+	res2, err := e.s.SessionHook(e.ctx, owner, []HookEvent{{
+		Event:     "PostModelSwitch",
+		SessionID: "mw-r3-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/r3",
+		FromModel: "claude-opus-5-6",
+		Model:     "claude-opus-4-8",
+	}})
+	if err != nil || res2.DowngradeStop == nil {
+		t.Fatalf("expected second DowngradeStop, got res=%+v err=%v", res2, err)
+	}
+	disabled := false
+	if _, err := e.s.UpdateModelWatchUserPolicy(e.ctx, owner, ModelWatchUserPolicyPatch{Enabled: &disabled}); err != nil {
+		t.Fatal(err)
+	}
+	pulse, err := e.s.SessionPulse(e.ctx, owner, PulseInput{Machine: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pulse.DowngradeStops) != 0 {
+		t.Fatalf("disabling policy must clear active DowngradeStops, got %+v", pulse.DowngradeStops)
+	}
+
+	// 4. Manual TriggerSessionTakeover on observed downgrade with NO online runner must STILL mark stopped_session=true
+	//    and preserve verbatim owner prompts in non-admin owner's HandoffCompact!
+	dgs, err := e.s.ListModelDowngrades(e.ctx, owner, ModelWatchQuery{Days: 7}, "")
+	if err != nil || len(dgs) == 0 {
+		t.Fatalf("expected downgrades, got %+v err=%v", dgs, err)
+	}
+	if !strings.Contains(dgs[0].HandoffCompact, "VERBATIM_OWNER_PROMPT_KEEP_ME") {
+		t.Errorf("non-admin human owner lost verbatim prompts in HandoffCompact:\n%s", dgs[0].HandoffCompact)
+	}
+	manualDG, err := e.s.TriggerSessionTakeover(e.ctx, owner, 0, dgs[0].ID, "t3/antigravity/gemini-4-neon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manualDG.TakeoverStatus != modelwatch.TakeoverManualRequired || !manualDG.StoppedSession {
+		t.Fatalf("manual takeover without runner must mark stopped_session=true + manual_required, got %+v", manualDG)
+	}
+
+	// 5. Security: AgentEnv blocked by RequirePersonDirect on all 5 mutation endpoints;
+	//    RoleViewer ?session=<id> must NOT see owner's CommandExcerpt or RawReason!
+	agentEnvOwner := &Actor{User: owner.User, AgentEnv: "claude"}
+	sbs, _ := e.s.ListModelSafetyEvents(e.ctx, owner, ModelWatchQuery{Days: 7}, "")
+	if _, err := e.s.RecordModelSafetyFeedback(e.ctx, agentEnvOwner, sbs[0].ID, "false_positive", "spoof"); err == nil {
+		t.Errorf("AgentEnv actor must be forbidden from RecordModelSafetyFeedback")
+	}
+	if _, err := e.s.TriggerSessionTakeover(e.ctx, agentEnvOwner, 0, dgs[0].ID, "t3/antigravity/gemini-4-neon"); err == nil {
+		t.Errorf("AgentEnv actor must be forbidden from TriggerSessionTakeover")
+	}
+	var sessID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM agent_sessions WHERE cli_id = 'mw-r3-1'`).Scan(&sessID); err != nil {
+		t.Fatal(err)
+	}
+	viewerBlocks, err := e.s.ListModelSafetyEvents(e.ctx, viewer, ModelWatchQuery{Days: 7, SessionID: sessID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range viewerBlocks {
+		if b.CommandExcerpt != "" || b.RawReason != "" || b.PromptExcerpt != "" {
+			t.Errorf("RoleViewer ?session= leaked owner's private safety block fields: %+v", b)
+		}
+	}
+
+	// 6. Cross-family free-model chain accepts admin-configured unpaid models without :free suffix
+	//    and excludes non-council families (e.g. qwen, antigravity/neon).
+	gwName, gwKind, gwURL := "openllms-compat", "openai", "http://127.0.0.1:18080/v1"
+	gwProv, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{Name: &gwName, Kind: &gwKind, BaseURL: &gwURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetAITask(e.ctx, e.admin, "model_watch", gwProv.ID, "muse-spark-1.3", nil); err != nil {
+		t.Fatal(err)
+	}
+	ch, ex, err := e.s.modelWatchChain(e.ctx, "qwen3-coder", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ch) == 0 || ch[0].Model != "muse-spark-1.3" {
+		t.Fatalf("expected admin-configured unpaid muse-spark-1.3 in free_only chain, got %+v", ch)
+	}
+	if !slices.Contains(ex, "*qwen*") {
+		t.Errorf("expected *qwen* in cross-family exclude for qwen3-coder, got %v", ex)
+	}
+	if neonEx := modelWatchExcludeFor("t3/antigravity/gemini-4-neon"); !slices.Contains(neonEx, "*gemini*") || !slices.Contains(neonEx, "*neon*") {
+		t.Errorf("expected *gemini* and *neon* in exclude for antigravity/neon, got %v", neonEx)
+	}
+}

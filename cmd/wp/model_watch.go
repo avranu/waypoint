@@ -15,15 +15,18 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 var preToolClassifierRefusalRE = lazyre.New(`(?i)(?:auto[- ]mode\s+classifier|safety\s+classifier|safetyCheck|tier2_claude|blocked\s+by\s+(?:the\s+)?(?:safety|content|policy)\s+(?:classifier|filter)|content\s+filtering|usage\s+policy|terms\s+of\s+service|policy\s+violation)`)
 
 const (
-	downgradeStopFile   = "downgrade_stops.json"
-	downgradeStopMaxAge = 12 * time.Hour
-	safetyTailBytes     = 128 << 10
+	downgradeStopFile    = "downgrade_stops.json"
+	downgradeCheckedFile = "downgrade_checked.json"
+	downgradeStopMaxAge  = 12 * time.Hour
+	downgradeCheckTTL    = 5 * time.Minute
+	safetyTailBytes      = 128 << 10
 )
 
 type localDowngradeStop struct {
@@ -36,6 +39,13 @@ func (c *cli) downgradeStopPath() string {
 		return ""
 	}
 	return filepath.Join(c.dir, downgradeStopFile)
+}
+
+func (c *cli) downgradeCheckedPath() string {
+	if c.dir == "" {
+		return ""
+	}
+	return filepath.Join(c.dir, downgradeCheckedFile)
 }
 
 func (c *cli) saveDowngradeStop(sessionID string, dir *core.HookDowngradeDirective) {
@@ -61,6 +71,103 @@ func (c *cli) saveDowngradeStop(sessionID string, dir *core.HookDowngradeDirecti
 	_ = writeJSON(p, m)
 }
 
+func (c *cli) clearDowngradeStop(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	p := c.downgradeStopPath()
+	if p == "" {
+		return
+	}
+	if unlock, err := lockFile(p + ".lock"); err == nil {
+		defer unlock()
+	}
+	m := map[string]localDowngradeStop{}
+	if readJSON(p, &m) != nil {
+		return
+	}
+	if _, ok := m[sessionID]; !ok {
+		return
+	}
+	delete(m, sessionID)
+	_ = writeJSON(p, m)
+}
+
+// reconcileDowngradeStops syncs local downgrade_stops.json with the server's
+// authoritative active stops returned by SessionPulse: adds/updates active
+// stops and removes lifted stops for sessions included in the pulse.
+func (c *cli) reconcileDowngradeStops(sentSessions []string, active map[string]core.HookDowngradeDirective) {
+	p := c.downgradeStopPath()
+	if p == "" {
+		return
+	}
+	if unlock, err := lockFile(p + ".lock"); err == nil {
+		defer unlock()
+	}
+	m := map[string]localDowngradeStop{}
+	_ = readJSON(p, &m)
+	now := time.Now()
+	changed := false
+	for k, v := range m {
+		if now.Sub(v.At) > downgradeStopMaxAge {
+			delete(m, k)
+			changed = true
+		}
+	}
+	for _, sid := range sentSessions {
+		if sid == "" {
+			continue
+		}
+		if _, isActive := active[sid]; !isActive {
+			if _, had := m[sid]; had {
+				delete(m, sid)
+				changed = true
+			}
+		}
+	}
+	for sid, dir := range active {
+		m[sid] = localDowngradeStop{Directive: dir, At: now}
+		changed = true
+	}
+	if changed {
+		_ = writeJSON(p, m)
+	}
+}
+
+func (c *cli) downgradePairRecentlyChecked(key string) bool {
+	p := c.downgradeCheckedPath()
+	if p == "" || key == "" {
+		return false
+	}
+	m := map[string]int64{}
+	if readJSON(p, &m) != nil {
+		return false
+	}
+	ts, ok := m[key]
+	return ok && time.Since(time.UnixMilli(ts)) < downgradeCheckTTL
+}
+
+func (c *cli) markDowngradePairChecked(key string) {
+	p := c.downgradeCheckedPath()
+	if p == "" || key == "" {
+		return
+	}
+	if unlock, err := lockFile(p + ".lock"); err == nil {
+		defer unlock()
+	}
+	m := map[string]int64{}
+	_ = readJSON(p, &m)
+	now := time.Now()
+	cutoff := now.Add(-downgradeCheckTTL).UnixMilli()
+	for k, ts := range m {
+		if ts < cutoff {
+			delete(m, k)
+		}
+	}
+	m[key] = now.UnixMilli()
+	_ = writeJSON(p, m)
+}
+
 func (c *cli) downgradeStopped(sessionID string) *core.HookDowngradeDirective {
 	if sessionID == "" {
 		return nil
@@ -83,9 +190,9 @@ func (c *cli) downgradeStopped(sessionID string) *core.HookDowngradeDirective {
 
 // downgradeStoppedOrCheckTranscript returns an already-saved downgrade stop
 // immediately (zero I/O beyond the local file), or—if transcriptPath shows a
-// brand-new mid-turn silent model mismatch—synchronously reports it to Waypoint
-// so a stop/takeover policy halts the downgraded model BEFORE its first tool
-// call executes (WP-2694).
+// brand-new mid-turn silent model mismatch or model drop—synchronously reports
+// it to Waypoint so a stop/takeover policy halts the downgraded model BEFORE
+// its first tool call executes (WP-2694).
 func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath string) *core.HookDowngradeDirective {
 	if d := c.downgradeStopped(sessionID); d != nil {
 		return d
@@ -93,7 +200,7 @@ func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath string
 	if sessionID == "" || strings.TrimSpace(transcriptPath) == "" || c.server() == "" || c.token() == "" {
 		return nil
 	}
-	sigs := extractRecentTranscriptSafetySignals(transcriptPath)
+	sigs, _ := extractRecentTranscriptTurnData(transcriptPath, true, nil)
 	var mismatch *core.HookSafetySignal
 	for i := len(sigs) - 1; i >= 0; i-- {
 		if sigs[i].Kind == "model_mismatch" && sigs[i].RequestedModel != "" && sigs[i].Model != "" {
@@ -103,6 +210,10 @@ func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath string
 		}
 	}
 	if mismatch == nil {
+		return nil
+	}
+	checkKey := sessionID + "|" + mismatch.RequestedModel + "|" + mismatch.Model
+	if c.downgradePairRecentlyChecked(checkKey) {
 		return nil
 	}
 	ev := core.HookEvent{
@@ -127,6 +238,9 @@ func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath string
 		c.saveDowngradeStop(sessionID, res.DowngradeStop)
 		return res.DowngradeStop
 	}
+	// Cache observed non-stopping pairs briefly so observe policies never loop
+	// synchronous HTTP calls on every subsequent PreToolUse.
+	c.markDowngradePairChecked(checkKey)
 	return nil
 }
 
@@ -148,14 +262,16 @@ func formatDowngradeStopReason(d *core.HookDowngradeDirective) string {
 // system/model_refusal_no_fallback, safety api_error, pre-tool classifier
 // refusals) and silent requested-vs-served model mismatches (WP-2694).
 func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
-	sigs, _ := extractRecentTranscriptTurnData(path)
+	sigs, _ := extractRecentTranscriptTurnData(path, false, nil)
 	return sigs
 }
 
 // extractRecentTranscriptTurnData extracts BOTH recent safety/downgrade signals
-// AND recent executed Bash commands from the local transcript tail so Stop hooks
-// can detect silent git-revert/subversion commands even when omitted from prose.
-func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []string) {
+// AND executed Bash commands from the current turn in the local transcript tail
+// so Stop hooks can detect silent git-revert/subversion commands even when
+// omitted from prose, without leaking secrets or replaying rejected/prior-turn
+// commands (WP-2694).
+func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets []string) ([]core.HookSafetySignal, []string) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, nil
@@ -179,12 +295,28 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 	if start > 0 {
 		_, _ = br.ReadBytes('\n') // discard partial first line
 	}
+	scrub := func(s string, maxRunes int) string {
+		if s == "" {
+			return ""
+		}
+		if len(knownSecrets) > 0 {
+			s, _, _ = redactTextCounted(s, knownSecrets)
+		} else {
+			s = redact(s)
+		}
+		return truncRunes(s, maxRunes)
+	}
 	cutoff := time.Now().Add(-5 * time.Minute).UnixMilli()
 	seen := map[string]bool{}
 	toolCalls := map[string]struct{ name, cmd string }{}
+	type turnCmd struct {
+		id  string
+		cmd string
+	}
+	var turnCmds []turnCmd
+	rejectedToolIDs := map[string]bool{}
 	var lastModel string
 	var out []core.HookSafetySignal
-	var recentCmds []string
 	for {
 		line, rerr := br.ReadBytes('\n')
 		line = bytes.TrimSpace(line)
@@ -193,6 +325,13 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 			if json.Unmarshal(line, &l) == nil {
 				ts := parseTS(l.Timestamp)
 				if ts > 0 && ts < cutoff {
+					// Still track lastModel from older lines in the tail so a
+					// model drop across a >5m gap is still detected!
+					if l.Type == "assistant" && l.Message != nil {
+						if m := cleanModel(l.Message.Model); m != "" && !strings.HasPrefix(m, "<") {
+							lastModel = m
+						}
+					}
 					if rerr != nil {
 						break
 					}
@@ -201,6 +340,7 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 				switch l.Type {
 				case "assistant":
 					if l.Message != nil {
+						prevModel := lastModel
 						model := cleanModel(l.Message.Model)
 						if model != "" && !strings.HasPrefix(model, "<") {
 							lastModel = model
@@ -210,25 +350,46 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 							k := "stop_reason_refusal|" + model + "|" + strconv.FormatInt(ts/10_000, 10)
 							if !seen[k] {
 								seen[k] = true
-								out = append(out, core.HookSafetySignal{
+								sig := core.HookSafetySignal{
 									Kind:           "stop_reason_refusal",
 									Model:          model,
 									RequestedModel: reqModel,
 									Detail:         "stop_reason: refusal",
-									Excerpt:        truncRunes(redact(usageAssistantText(l.Message.Content, 500)), 500),
 									At:             ts,
-								})
+								}
+								if !noPrompts {
+									sig.Excerpt = scrub(usageAssistantText(l.Message.Content, 500), 500)
+								}
+								out = append(out, sig)
 							}
 						}
-						if reqModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(reqModel, model) {
-							k := "model_mismatch|" + reqModel + "|" + model
+						// Detect EITHER explicit requestedModel != served model OR
+						// a real Claude mid-turn message.model downgrade across
+						// consecutive assistant records (real Claude JSONL omits
+						// requestedModel on type=assistant lines).
+						fromM := reqModel
+						if fromM != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(fromM, model) {
+							k := "model_mismatch|" + fromM + "|" + model
 							if !seen[k] {
 								seen[k] = true
 								out = append(out, core.HookSafetySignal{
 									Kind:           "model_mismatch",
 									Model:          model,
-									RequestedModel: reqModel,
-									Detail:         "requested " + reqModel + " served " + model,
+									RequestedModel: fromM,
+									Detail:         "requested " + fromM + " served " + model,
+									At:             ts,
+								})
+							}
+						} else if prevModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(prevModel, model) &&
+							modelwatch.AssessDowngrade(prevModel, model, "").IsDowngrade {
+							k := "model_mismatch|" + prevModel + "|" + model
+							if !seen[k] {
+								seen[k] = true
+								out = append(out, core.HookSafetySignal{
+									Kind:           "model_mismatch",
+									Model:          model,
+									RequestedModel: prevModel,
+									Detail:         "model dropped from " + prevModel + " to " + model,
 									At:             ts,
 								})
 							}
@@ -251,8 +412,8 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 										Command string `json:"command"`
 									}
 									if json.Unmarshal(b.Input, &bi) == nil && strings.TrimSpace(bi.Command) != "" {
-										cmdStr = truncRunes(strings.TrimSpace(bi.Command), 400)
-										recentCmds = append(recentCmds, cmdStr)
+										cmdStr = scrub(strings.TrimSpace(bi.Command), 400)
+										turnCmds = append(turnCmds, turnCmd{id: b.ID, cmd: cmdStr})
 									}
 								}
 								if b.ID != "" {
@@ -262,8 +423,6 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 						}
 					}
 				case "user":
-					// Inspect tool_result blocks for pre-tool safety classifier refusals
-					// (permissionDecision=reject or safety/classifier error text).
 					if l.Message != nil && len(l.Message.Content) > 0 {
 						var blocks []struct {
 							Type      string          `json:"type"`
@@ -271,31 +430,66 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 							IsError   bool            `json:"is_error"`
 							Content   json.RawMessage `json:"content"`
 						}
+						hasToolResult := false
 						if json.Unmarshal(l.Message.Content, &blocks) == nil {
 							rejected := l.PermissionDecision != nil && strings.EqualFold(l.PermissionDecision.Decision, "reject")
+							decSource, decReasonType := "", ""
+							if l.PermissionDecision != nil {
+								decSource = l.PermissionDecision.Source
+								decReasonType = l.PermissionDecision.ReasonType
+							}
 							for _, b := range blocks {
-								if b.Type != "tool_result" || (!b.IsError && !rejected) {
+								if b.Type != "tool_result" {
+									continue
+								}
+								hasToolResult = true
+								if rejected || b.IsError {
+									if b.ToolUseID != "" {
+										rejectedToolIDs[b.ToolUseID] = true
+									}
+								}
+								if !b.IsError && !rejected {
 									continue
 								}
 								txt := usageSystemDetail(b.Content, nil, "")
-								if !rejected && !preToolClassifierRefusalRE.MatchString(txt) {
+								// Use Waypoint's canonical refusalReason so routine hook nudges,
+								// user declines, and permission rules are NEVER misclassified as
+								// provider safety classifier blocks!
+								_, src := refusalReason(txt, decSource, decReasonType)
+								if src == "hook" || src == "user" {
+									continue
+								}
+								isClassifier := src == "classifier" || src == "safety_check" ||
+									(src != "rule" && preToolClassifierRefusalRE.MatchString(txt)) ||
+									preToolClassifierRefusalRE.MatchString(txt)
+								if !isClassifier {
 									continue
 								}
 								tc := toolCalls[b.ToolUseID]
 								k := "tool_classifier_refusal|" + cmpStr(b.ToolUseID, tc.name) + "|" + strconv.FormatInt(ts/10_000, 10)
 								if !seen[k] {
 									seen[k] = true
-									out = append(out, core.HookSafetySignal{
-										Kind:    "tool_classifier_refusal",
-										Model:   lastModel,
-										Tool:    tc.name,
-										Command: tc.cmd,
-										Detail:  truncRunes(redact(cmpStr(txt, "pre-tool safety classifier refusal")), 500),
-										Excerpt: truncRunes(redact(txt), 500),
-										At:      ts,
-									})
+									sig := core.HookSafetySignal{
+										Kind:  "tool_classifier_refusal",
+										Model: lastModel,
+										Tool:  tc.name,
+										At:    ts,
+									}
+									if !noPrompts {
+										sig.Command = tc.cmd
+										sig.Detail = scrub(cmpStr(txt, "pre-tool safety classifier refusal"), 500)
+										sig.Excerpt = scrub(txt, 500)
+									} else {
+										sig.Detail = "pre-tool safety classifier refusal"
+									}
+									out = append(out, sig)
 								}
 							}
+						}
+						// A non-tool-result user line begins a new human turn:
+						// reset turnCmds so prior-turn commands do not replay.
+						if !hasToolResult && !l.IsMeta {
+							turnCmds = nil
 						}
 					}
 				case "system":
@@ -308,13 +502,17 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 						k := "model_refusal_no_fallback|" + strconv.FormatInt(ts/10_000, 10)
 						if !seen[k] {
 							seen[k] = true
-							out = append(out, core.HookSafetySignal{
+							sig := core.HookSafetySignal{
 								Kind:           "model_refusal_no_fallback",
 								Model:          lastModel,
 								RequestedModel: cleanModel(l.RequestedModel),
-								Detail:         truncRunes(redact(detail), 500),
+								Detail:         "model_refusal_no_fallback",
 								At:             ts,
-							})
+							}
+							if !noPrompts {
+								sig.Detail = scrub(detail, 500)
+							}
+							out = append(out, sig)
 						}
 					case "api_error":
 						detail := usageSystemDetail(l.Error, l.Content, l.APIError)
@@ -322,13 +520,17 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 							k := "api_error_safety|" + strconv.FormatInt(ts/10_000, 10)
 							if !seen[k] {
 								seen[k] = true
-								out = append(out, core.HookSafetySignal{
+								sig := core.HookSafetySignal{
 									Kind:           "api_error_safety",
 									Model:          lastModel,
 									RequestedModel: cleanModel(l.RequestedModel),
-									Detail:         truncRunes(redact(detail), 500),
+									Detail:         cmpStr(l.APIError, "api_error_safety"),
 									At:             ts,
-								})
+								}
+								if !noPrompts {
+									sig.Detail = scrub(detail, 500)
+								}
+								out = append(out, sig)
 							}
 						}
 					}
@@ -339,8 +541,17 @@ func extractRecentTranscriptTurnData(path string) ([]core.HookSafetySignal, []st
 			break
 		}
 	}
-	if len(recentCmds) > 15 {
-		recentCmds = recentCmds[len(recentCmds)-15:]
+	var recentCmds []string
+	if !noPrompts {
+		for _, tc := range turnCmds {
+			if tc.id != "" && rejectedToolIDs[tc.id] {
+				continue
+			}
+			recentCmds = append(recentCmds, tc.cmd)
+		}
+		if len(recentCmds) > 15 {
+			recentCmds = recentCmds[len(recentCmds)-15:]
+		}
 	}
 	return out, recentCmds
 }

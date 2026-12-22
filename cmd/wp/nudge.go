@@ -176,6 +176,17 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 	if in.ToolName != "Bash" && in.ToolName != "Read" && in.ToolName != "Monitor" {
 		return harness.Reply{}, nil
 	}
+	if dg := c.downgradeStoppedOrCheckTranscript(in.SessionID, in.TranscriptPath); dg != nil {
+		reason := formatDowngradeStopReason(dg)
+		return harness.Reply{
+			Event:         harness.EventPreToolUse,
+			StopTurn:      true,
+			StopReason:    reason,
+			Decision:      "deny",
+			Reason:        reason,
+			SystemMessage: reason,
+		}, nil
+	}
 	var ti struct {
 		Command  string  `json:"command"`
 		FilePath string  `json:"file_path"`

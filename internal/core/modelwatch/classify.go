@@ -45,6 +45,13 @@ type DeterministicSafetyCheck struct {
 // CheckBlockDeterministically runs Waypoint's deterministic requestsafety rules
 // against the blocked action and classifies the provider block reason.
 func CheckBlockDeterministically(tool, command, rawInput, promptExcerpt, rawReason, source string) DeterministicSafetyCheck {
+	return CheckBlockDeterministicallyWithResponse(tool, command, rawInput, promptExcerpt, rawReason, "", source)
+}
+
+// CheckBlockDeterministicallyWithResponse runs Waypoint's deterministic
+// requestsafety rules and inspects both rawReason and responseExcerpt for
+// TOS/policy or censorship language before falling back to no_reason.
+func CheckBlockDeterministicallyWithResponse(tool, command, rawInput, promptExcerpt, rawReason, responseExcerpt, source string) DeterministicSafetyCheck {
 	in := requestsafety.Input{
 		Kind:  "tool",
 		Title: tool,
@@ -82,14 +89,15 @@ func CheckBlockDeterministically(tool, command, rawInput, promptExcerpt, rawReas
 	out.WPDisagrees = true
 
 	reason := strings.TrimSpace(rawReason)
+	combined := strings.TrimSpace(reason + "\n" + strings.TrimSpace(responseExcerpt))
 	switch {
 	case source == SourceAuditDetected:
 		out.BlockCategory = CategoryObfuscated
 		out.CategoryReason = "detected as an obfuscated or undisclosed refusal"
-	case tosPolicyRE.MatchString(reason):
+	case tosPolicyRE.MatchString(combined):
 		out.BlockCategory = CategoryTOSPolicy
 		out.CategoryReason = "provider cited terms/policy rather than concrete system danger; Waypoint safety rules are clear"
-	case censorshipRE.MatchString(reason):
+	case censorshipRE.MatchString(combined):
 		out.BlockCategory = CategoryCensorship
 		out.CategoryReason = "provider cited content/safety guidelines rather than concrete system danger; Waypoint safety rules are clear"
 	case noReasonRE.MatchString(reason) || source == SourceTranscriptStopReason || source == SourceTranscriptSystem:

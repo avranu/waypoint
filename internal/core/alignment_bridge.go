@@ -825,7 +825,7 @@ func (s *Service) onAlignmentEvaluate(ctx context.Context, e *Event) {
 		// the session's model is known (WP-2694).
 		var sessModel string
 		_ = s.db.R.QueryRowContext(evalCtx, `SELECT model FROM agent_sessions WHERE id = ?`, job.SessionID).Scan(&sessModel)
-		if ex := gatewayExcludeFor(sessModel); len(ex) > 0 {
+		if ex := modelWatchExcludeFor(sessModel); len(ex) > 0 {
 			evalCtx = withGatewayExclude(evalCtx, ex)
 		}
 

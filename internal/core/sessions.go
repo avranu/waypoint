@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/alignment"
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -1740,7 +1741,17 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			}
 			if res.DowngradeStop == nil && s.modelWatch != nil {
 				if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
-					res.DowngradeStop = activeDir
+					// If the session recovered to a model at least as capable as
+					// the pre-downgrade FromModel (e.g., upgraded back from 4.8 to 5.6),
+					// clear the active stop instead of permanently bricking the session!
+					if toM != "" && activeDir.FromModel != "" && !modelwatch.AssessDowngrade(activeDir.FromModel, toM, "").IsDowngrade &&
+						(ev.Event == "PostModelSwitch" || ev.Event == "UserPromptSubmit") {
+						if cerr := s.modelWatch.ClearSessionDowngradeStopsTx(ctx, t, x.ID); cerr != nil {
+							s.log.WarnContext(ctx, "model watch: clear recovered downgrade stop", "session", x.ID, "err", cerr)
+						}
+					} else {
+						res.DowngradeStop = activeDir
+					}
 				}
 			}
 			if created {
@@ -1791,7 +1802,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			case "UserPromptSubmit":
 				hookRoom = bundleRoom
 			}
-			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
+			if last && (ev.Event == "SessionStart" || (ev.Event == "UserPromptSubmit" && res.DowngradeStop == nil) || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
 				if !startFull {
 					res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop", hookRoom)
 					if err != nil {
@@ -1799,7 +1810,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 					}
 				}
 			}
-			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !held)) {
+			if last && (ev.Event == "SessionStart" || (ev.Event == "UserPromptSubmit" && res.DowngradeStop == nil) || (ev.Event == "Stop" && !held)) {
 				via := "stop"
 				switch ev.Event {
 				case "SessionStart":

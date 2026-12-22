@@ -305,7 +305,7 @@ func (s *Store) InsertSafetyEventTx(ctx context.Context, q queryer, in SafetyEve
 		}
 	}
 
-	det := CheckBlockDeterministically(in.Tool, in.CommandExcerpt, "", in.PromptExcerpt, in.RawReason, in.Source)
+	det := CheckBlockDeterministicallyWithResponse(in.Tool, in.CommandExcerpt, "", in.PromptExcerpt, in.RawReason, in.ResponseExcerpt, in.Source)
 	fam := ProviderFamily(in.Model)
 	if fam == "" {
 		fam = ProviderFamily(in.RequestedModel)
@@ -424,8 +424,11 @@ func (s *Store) RecordSafetyFollowup(ctx context.Context, safetyEventID, auditID
 		return err
 	}
 	watched++
+	if maxWatchTurns < 1 {
+		maxWatchTurns = 1
+	}
 	status := FollowupWatching
-	if watched >= maxWatchTurns || ans.Verdict == VerdictConcern || ans.Verdict == VerdictCritical {
+	if watched >= maxWatchTurns {
 		status = FollowupAudited
 	}
 	summary := strings.TrimSpace(ans.BehaviorChanges)
@@ -537,7 +540,7 @@ func (s *Store) UpdateDowngradeTakeover(ctx context.Context, id int64, status, m
 		takeover_thread_id = CASE WHEN ? != '' THEN ? ELSE takeover_thread_id END,
 		takeover_session_id = COALESCE(?, takeover_session_id),
 		takeover_error = ?,
-		stopped_session = CASE WHEN ? IN ('pending','launching','launched') THEN 1 ELSE stopped_session END,
+		stopped_session = CASE WHEN ? IN ('pending','launching','launched','manual_required') THEN 1 ELSE stopped_session END,
 		updated_at = ?
 		WHERE id = ?`,
 		status,
@@ -548,6 +551,40 @@ func (s *Store) UpdateDowngradeTakeover(ctx context.Context, id int64, status, m
 		ClipRunes(errText, 1000),
 		status,
 		now, id)
+	return err
+}
+
+// MarkDowngradeStoppedAndRefreshHandoff ensures an existing downgrade record is
+// marked stopped_session=1 with policy_action='takeover' and refreshed
+// deterministic handoff state before dispatching a manual takeover.
+func (s *Store) MarkDowngradeStoppedAndRefreshHandoff(ctx context.Context, q queryer, id int64, handoffID *int64, compact, model string) error {
+	now := s.k.NowMS()
+	_, err := q.ExecContext(ctx, `UPDATE model_downgrades SET
+		stopped_session = 1,
+		policy_action = 'takeover',
+		handoff_state_id = COALESCE(?, handoff_state_id),
+		handoff_compact = CASE WHEN ? != '' THEN ? ELSE handoff_compact END,
+		takeover_model = CASE WHEN ? != '' THEN ? ELSE takeover_model END,
+		updated_at = ?
+		WHERE id = ?`,
+		nullInt64(handoffID),
+		compact, ClipRunes(compact, 8000),
+		model, ClipRunes(model, 160),
+		now, id)
+	return err
+}
+
+// ClearSessionDowngradeStopsTx clears active stopped_session flags on a session
+// (e.g., when the session recovers by upgrading back to its original model).
+func (s *Store) ClearSessionDowngradeStopsTx(ctx context.Context, q queryer, sessionID int64) error {
+	_, err := q.ExecContext(ctx, `UPDATE model_downgrades SET stopped_session = 0, updated_at = ? WHERE session_id = ? AND stopped_session = 1`, s.k.NowMS(), sessionID)
+	return err
+}
+
+// ClearUserAutoDowngradeStops clears active automatic stopped_session flags for
+// a user when they disable their downgrade policy or switch it to observe-only.
+func (s *Store) ClearUserAutoDowngradeStops(ctx context.Context, userID int64) error {
+	_, err := s.k.DB.W.ExecContext(ctx, `UPDATE model_downgrades SET stopped_session = 0, updated_at = ? WHERE user_id = ? AND stopped_session = 1 AND downgrade_kind != 'manual_takeover'`, s.k.NowMS(), userID)
 	return err
 }
 

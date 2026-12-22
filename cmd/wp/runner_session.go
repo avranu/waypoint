@@ -145,12 +145,13 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 }
 
 type takeoverGitSnapshot struct {
-	projectRoot   string // main git repository root (never a temporary worktree)
-	origBranch    string
-	headSHA       string
-	snapshotRef   string // headSHA if clean, or zero-LLM commit-tree snapshot SHA if dirty
-	branchName    string
-	hasDirtyState bool
+	projectRoot    string // main git repository root (never a temporary worktree)
+	origBranch     string
+	headSHA        string
+	snapshotRef    string // headSHA if clean, or zero-LLM commit-tree snapshot SHA if dirty
+	snapshotBranch string // temporary local branch ref anchoring snapshotRef while T3 creates the worktree
+	branchName     string
+	hasDirtyState  bool
 }
 
 // prepareTakeoverWorktreeSnapshot captures a 100% deterministic, zero-LLM git
@@ -252,6 +253,14 @@ func prepareTakeoverWorktreeSnapshot(ctx context.Context, dir string, downgradeI
 	if _, berr := tidyGit(gctx, snap.projectRoot, "rev-parse", "--verify", "refs/heads/"+snap.branchName); berr == nil {
 		snap.branchName = fmt.Sprintf("%s-%d", snap.branchName, time.Now().Unix())
 	}
+	// Anchor a dirty commit-tree snapshot onto a real local branch ref (never a
+	// dangling unreferenced SHA) so git worktree / T3 can resolve it reliably.
+	if snap.hasDirtyState && snap.snapshotRef != "" {
+		anchor := fmt.Sprintf("wp-takeover-snap-%s-%d", suffix, time.Now().UnixNano()%1_000_000)
+		if _, uerr := tidyGit(gctx, snap.projectRoot, "update-ref", "refs/heads/"+anchor, snap.snapshotRef); uerr == nil {
+			snap.snapshotBranch = anchor
+		}
+	}
 	return snap, nil
 }
 
@@ -279,7 +288,8 @@ func (p *runnerProc) execT3Session(ctx context.Context, run *jobRun, dir string,
 	}
 	if snap.projectRoot != "" && snap.snapshotRef != "" {
 		projectTarget = snap.projectRoot
-		args = append(args, "--worktree", snap.snapshotRef, "--branch", snap.branchName)
+		worktreeBase := cmpStr(snap.snapshotBranch, snap.snapshotRef)
+		args = append(args, "--worktree", worktreeBase, "--branch", snap.branchName)
 		if snap.hasDirtyState {
 			prompt = strings.TrimSpace(prompt) + fmt.Sprintf(
 				"\n\n## Zero-LLM Worktree Snapshot\nThis takeover worktree starts on branch `%s` from a deterministic snapshot commit `%s` capturing ALL commits and uncommitted edits from `%s` (original branch `%s`, base commit `%s`). Inspect `git show --stat` and `git diff %s` to verify every uncommitted edit before keeping or discarding it, and squash/amend the WIP snapshot commit before shipping.\n",
@@ -305,12 +315,26 @@ func (p *runnerProc) execT3Session(ctx context.Context, run *jobRun, dir string,
 		}
 		out, startErr = runT3(tctx, projectTarget, tEnv, []byte(prompt), args...)
 	}
+	if snap.snapshotBranch != "" && snap.projectRoot != "" {
+		// Remove the temporary snapshot anchor branch once T3 has created the
+		// takeover worktree & branch (or on failure) to avoid leaving stale refs.
+		_, _ = tidyGit(tctx, snap.projectRoot, "update-ref", "-d", "refs/heads/"+snap.snapshotBranch)
+	}
 	if startErr != nil {
 		return failed("couldn't start T3 takeover thread: %v", startErr)
 	}
 	threadID, wtPath, branch := parseT3ThreadStartFull(out)
+	actualBranch := cmpStr(branch, snap.branchName)
+	if wtPath == "" && snap.projectRoot != "" && actualBranch != "" {
+		wtPath = t3WorktreeForBranch(ctx, snap.projectRoot, actualBranch)
+	}
+	if wtPath != "" && fileExists(filepath.Join(wtPath, autopilotSetupFile)) {
+		if w := runWorktreeSetup(ctx, run, wtPath, "", cmpStr(in.T3Provider, "t3")); w != "" {
+			say("worktree setup warning: %s", w)
+		}
+	}
 	say("started T3 takeover thread %s (%s/%s) in %s (worktree=%s branch=%s)",
-		cmpStr(threadID, "(unknown id)"), in.T3Provider, in.Model, projectTarget, cmpStr(wtPath, dir), cmpStr(branch, snap.branchName))
+		cmpStr(threadID, "(unknown id)"), in.T3Provider, in.Model, projectTarget, cmpStr(wtPath, dir), actualBranch)
 	res := map[string]any{
 		"t3_thread_id": threadID,
 		"dir":          dir,
@@ -321,8 +345,8 @@ func (p *runnerProc) execT3Session(ctx context.Context, run *jobRun, dir string,
 	if wtPath != "" {
 		res["worktree"] = wtPath
 	}
-	if br := cmpStr(branch, snap.branchName); br != "" {
-		res["branch"] = br
+	if actualBranch != "" {
+		res["branch"] = actualBranch
 	}
 	if snap.snapshotRef != "" {
 		res["snapshot_commit"] = snap.snapshotRef

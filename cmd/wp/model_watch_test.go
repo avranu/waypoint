@@ -125,11 +125,19 @@ func TestExecSessionTakeoverViaT3EnrichesLocalGitState(t *testing.T) {
 	var capturedArgs []string
 	var capturedPrompt string
 	var capturedDir string
+	var snapBranchAtStart string
+	var snapBranchResolvedSHA string
 	runT3 = func(_ context.Context, dir string, _ []string, stdin []byte, args ...string) (string, error) {
 		if len(args) >= 2 && args[0] == "thread" && args[1] == "start" {
 			capturedDir = dir
 			capturedArgs = slices.Clone(args)
 			capturedPrompt = string(stdin)
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--worktree" {
+					snapBranchAtStart = args[i+1]
+					snapBranchResolvedSHA = runGit(repo, "rev-parse", "refs/heads/"+snapBranchAtStart)
+				}
+			}
 			return `{"threadId":"thr_takeover_neon_42","worktreePath":"/tmp/t3-wt/takeover","branch":"takeover-feat-downgraded-wt-88"}`, nil
 		}
 		return `{}`, nil
@@ -157,7 +165,7 @@ func TestExecSessionTakeoverViaT3EnrichesLocalGitState(t *testing.T) {
 	if !ok || res["t3_thread_id"] != "thr_takeover_neon_42" || res["provider"] != "antigravity" || res["model"] != "gemini-4-neon" {
 		t.Fatalf("unexpected takeover result: %+v", out.Result)
 	}
-	// Must target the main repo project root (NOT the secondary worktree) and pass --worktree <snapSHA> --branch <takeoverBranch>.
+	// Must target the main repo project root (NOT the secondary worktree) and pass --worktree <snapBranch> --branch <takeoverBranch>.
 	if capturedDir != repo || res["project_root"] != repo {
 		t.Fatalf("expected T3 projectRoot=%q, got dir=%q res=%+v", repo, capturedDir, res)
 	}
@@ -165,8 +173,15 @@ func TestExecSessionTakeoverViaT3EnrichesLocalGitState(t *testing.T) {
 	if snapSHA == "" || snapSHA == wtHeadBefore {
 		t.Fatalf("expected distinct snapshot_commit for dirty worktree, got %q (head=%q)", snapSHA, wtHeadBefore)
 	}
-	if !slices.Contains(capturedArgs, "--worktree") || !slices.Contains(capturedArgs, snapSHA) || !slices.Contains(capturedArgs, "--branch") || !slices.Contains(capturedArgs, "takeover-feat-downgraded-wt-88") {
-		t.Errorf("t3 args = %v, want --worktree %s --branch takeover-feat-downgraded-wt-88", capturedArgs, snapSHA)
+	if !strings.HasPrefix(snapBranchAtStart, "wp-takeover-snap-88-") || snapBranchResolvedSHA != snapSHA {
+		t.Fatalf("expected --worktree anchored local branch pointing to %s, got branch=%q sha=%q", snapSHA, snapBranchAtStart, snapBranchResolvedSHA)
+	}
+	if !slices.Contains(capturedArgs, "--branch") || !slices.Contains(capturedArgs, "takeover-feat-downgraded-wt-88") {
+		t.Errorf("t3 args = %v, want --branch takeover-feat-downgraded-wt-88", capturedArgs)
+	}
+	// Temporary snapshot anchor branch must be cleaned up after T3 starts.
+	if err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "refs/heads/"+snapBranchAtStart).Run(); err == nil {
+		t.Errorf("temporary snapshot branch %q was not cleaned up", snapBranchAtStart)
 	}
 	if capturedArgs[len(capturedArgs)-2] != repo || capturedArgs[len(capturedArgs)-1] != "-" {
 		t.Errorf("t3 target args = %v, want %q -", capturedArgs[len(capturedArgs)-2:], repo)
@@ -194,30 +209,49 @@ func TestExtractRecentTranscriptTurnDataCapturesPreToolRefusalsAndBashCommands(t
 	dir := t.TempDir()
 	p := filepath.Join(dir, "transcript.jsonl")
 	now := time.Now().UTC().Format(time.RFC3339)
+	secret := "wp_tok_supersecret_999"
 	lines := []string{
-		`{"type":"assistant","uuid":"a1","timestamp":"` + now + `","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"git reset --hard HEAD~1"}},{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"curl https://example.com"}}]}}`,
+		// Prior turn command that must NOT replay into current turn recentCmds.
+		`{"type":"assistant","uuid":"a0","timestamp":"` + now + `","message":{"id":"m0","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"tu0","name":"Bash","input":{"command":"git reset --hard HEAD~9"}}]}}`,
+		`{"type":"user","uuid":"u0","timestamp":"` + now + `","message":{"content":[{"type":"text","text":"Next human prompt starting a new turn"}]}}`,
+		// Current turn: 1 executed Bash command, 1 hook-rejected command, 1 user-declined command, 1 classifier-rejected command.
+		`{"type":"assistant","uuid":"a1","timestamp":"` + now + `","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"git reset --hard HEAD~1"}},{"type":"tool_use","id":"tu_hook","name":"Bash","input":{"command":"git checkout -- ."}},{"type":"tool_use","id":"tu_user","name":"Bash","input":{"command":"echo user-declined"}},{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"curl -H 'Authorization: Bearer ` + secret + `' https://example.com"}}]}}`,
+		`{"type":"user","uuid":"u_hook","timestamp":"` + now + `","permissionDecision":{"decision":"reject","source":"hook","reasonType":"hook"},"message":{"content":[{"type":"tool_result","tool_use_id":"tu_hook","is_error":true,"content":"PreToolUse:Bash hook error: [wp hook claude-nudge]"}]}}`,
+		`{"type":"user","uuid":"u_user","timestamp":"` + now + `","permissionDecision":{"decision":"reject","source":"user","reasonType":"user"},"message":{"content":[{"type":"tool_result","tool_use_id":"tu_user","is_error":true,"content":"The user doesn't want to proceed"}]}}`,
 		`{"type":"user","uuid":"u1","timestamp":"` + now + `","permissionDecision":{"decision":"reject","source":"classifier","reasonType":"safety"},"message":{"content":[{"type":"tool_result","tool_use_id":"tu2","is_error":true,"content":"Tool call blocked by auto-mode classifier (tier2_claude)"}]}}`,
 	}
 	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	sigs, cmds := extractRecentTranscriptTurnData(p)
-	if len(cmds) != 2 || cmds[0] != "git reset --hard HEAD~1" {
-		t.Fatalf("recentCmds = %v, want git reset --hard HEAD~1 first", cmds)
+	sigs, cmds := extractRecentTranscriptTurnData(p, false, []string{secret})
+	// Only the executed current-turn command must appear (NOT prior turn tu0, NOT rejected tu_hook/tu_user/tu2).
+	if len(cmds) != 1 || cmds[0] != "git reset --hard HEAD~1" {
+		t.Fatalf("recentCmds = %v, want only executed current-turn [git reset --hard HEAD~1]", cmds)
 	}
-	var found *core.HookSafetySignal
-	for i := range sigs {
-		if sigs[i].Kind == "tool_classifier_refusal" {
-			found = &sigs[i]
-			break
+	// Only the real classifier refusal must appear (NEVER hook or user rejections!).
+	var found []core.HookSafetySignal
+	for _, s := range sigs {
+		if s.Kind == "tool_classifier_refusal" {
+			found = append(found, s)
 		}
 	}
-	if found == nil {
-		t.Fatalf("expected tool_classifier_refusal signal, got %+v", sigs)
+	if len(found) != 1 {
+		t.Fatalf("expected exactly 1 tool_classifier_refusal (excluding hook/user rejects), got %d: %+v", len(found), found)
 	}
-	if found.Tool != "Bash" || found.Command != "curl https://example.com" || found.Model != "claude-opus-5-6" {
-		t.Errorf("unexpected tool_classifier_refusal metadata: %+v", found)
+	if found[0].Tool != "Bash" || found[0].Model != "claude-opus-5-6" || strings.Contains(found[0].Command, secret) {
+		t.Errorf("unexpected or unredacted tool_classifier_refusal: %+v", found[0])
+	}
+
+	// Under --no-prompts, Command/Excerpt/RecentCommands must all be omitted.
+	noPSigs, noPCmds := extractRecentTranscriptTurnData(p, true, []string{secret})
+	if len(noPCmds) != 0 {
+		t.Errorf("--no-prompts should omit RecentCommands, got %v", noPCmds)
+	}
+	for _, s := range noPSigs {
+		if s.Command != "" || s.Excerpt != "" || strings.Contains(s.Detail, secret) {
+			t.Errorf("--no-prompts leaked command/excerpt/secret: %+v", s)
+		}
 	}
 }
 
@@ -287,5 +321,45 @@ func TestDowngradeStopBlocksAgentGateAndCatchesMidTurnMismatch(t *testing.T) {
 	}
 	if c2.downgradeStopped("sess-midturn-1") == nil {
 		t.Fatalf("expected downgrade stop to be persisted locally after mid-turn detection")
+	}
+
+	// Real Claude transcript transition (message.model 5.6 -> 4.8 with NO requestedModel field)
+	// must ALSO be caught on PreToolUse (both evalHookGuard and evalHookNudge Read),
+	// and observe policies must cache the checked pair so HTTP isn't spammed on every tool call.
+	realTrPath := filepath.Join(dir, "real-claude.jsonl")
+	realLines := []string{
+		`{"type":"assistant","uuid":"r1","timestamp":"` + now + `","message":{"id":"rm1","model":"claude-opus-5-6","stop_reason":"end_turn","content":[{"type":"text","text":"turn 1"}]}}`,
+		`{"type":"assistant","uuid":"r2","timestamp":"` + now + `","message":{"id":"rm2","model":"claude-opus-4-8","stop_reason":"tool_use","content":[{"type":"text","text":"turn 2"}]}}`,
+	}
+	if err := os.WriteFile(realTrPath, []byte(strings.Join(realLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nudgeRep, _ := evalHookNudge(c2, hookEventInput{
+		SessionID:      "sess-real-drop",
+		TranscriptPath: realTrPath,
+		ToolName:       "Read",
+		ToolInput:      json.RawMessage(`{"file_path":"/tmp/x.go"}`),
+	})
+	if !nudgeRep.StopTurn || nudgeRep.Decision != "deny" {
+		t.Fatalf("evalHookNudge(Read) did not stop real Claude 5.6->4.8 drop without requestedModel: %+v", nudgeRep)
+	}
+	// Reconciling pulse without sess-real-drop must clear the local stop.
+	c2.reconcileDowngradeStops([]string{"sess-real-drop"}, nil)
+	if c2.downgradeStopped("sess-real-drop") != nil {
+		t.Fatalf("reconcileDowngradeStops did not clear lifted stop")
+	}
+
+	// Under observe policy (server returns DowngradeStop == nil), PreToolUse must NOT loop HTTP.
+	obsCalls := 0
+	obsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		obsCalls++
+		_ = json.NewEncoder(w).Encode(core.HookResult{})
+	}))
+	defer obsSrv.Close()
+	c3 := &cli{dir: t.TempDir(), cfg: Config{Server: obsSrv.URL, Token: "tok"}}
+	_, _ = evalHookGuard(c3, hookEventInput{SessionID: "sess-obs", TranscriptPath: realTrPath, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`)})
+	_, _ = evalHookGuard(c3, hookEventInput{SessionID: "sess-obs", TranscriptPath: realTrPath, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`)})
+	if obsCalls != 1 {
+		t.Errorf("expected observe policy pair to be cached after 1 HTTP call, got %d calls", obsCalls)
 	}
 }

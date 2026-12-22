@@ -873,13 +873,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if !noPrompts && in.LastMessage != "" {
 			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
 		}
-		if sigs, cmds := extractRecentTranscriptTurnData(in.TranscriptPath); len(sigs) > 0 || len(cmds) > 0 {
+		if sigs, cmds := extractRecentTranscriptTurnData(in.TranscriptPath, noPrompts, []string{c.token()}); len(sigs) > 0 || len(cmds) > 0 {
 			ev.SafetySignals = sigs
 			if !noPrompts && len(cmds) > 0 {
-				known := []string{c.token()}
-				for i := range cmds {
-					cmds[i], _, _ = redactTextCounted(cmds[i], known)
-				}
 				ev.RecentCommands = cmds
 			}
 		}
@@ -992,6 +988,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				StopReason:    reason,
 				SystemMessage: reason,
 			}, post
+		}
+	} else {
+		switch in.HookEventName {
+		case "SessionStart", "UserPromptSubmit", "PostModelSwitch", "Stop":
+			c.clearDowngradeStop(in.SessionID)
 		}
 	}
 	switch in.HookEventName {

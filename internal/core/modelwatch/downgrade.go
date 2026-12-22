@@ -172,7 +172,7 @@ func ProviderFamily(model string) string {
 		hasWord(low, "fable") || hasWord(low, "mythos"):
 		return "claude"
 	case strings.Contains(low, "gemini") || strings.Contains(low, "antigravity") ||
-		hasWord(low, "neon") && strings.Contains(low, "4"):
+		hasWord(low, "neon") || hasWord(low, "carbon"):
 		return "gemini"
 	case strings.Contains(low, "deepseek"):
 		return "deepseek"
@@ -196,6 +196,39 @@ func ProviderFamily(model string) string {
 		return "gpt"
 	}
 	return ""
+}
+
+// GatewayExcludePatterns returns OpenLLMs gateway exclude globs for the model's
+// provider family, covering both council families and non-council open-weight
+// families (qwen, llama, nemotron, mimo, mistral, muse) as well as Antigravity
+// aliases so a model family never audits itself.
+func GatewayExcludePatterns(model string) []string {
+	switch ProviderFamily(model) {
+	case "claude":
+		return []string{"*claude*", "*anthropic*"}
+	case "gemini":
+		return []string{"*gemini*", "*antigravity*", "*neon*", "*carbon*"}
+	case "gpt":
+		return []string{"*gpt*", "*codex*", "*openai*"}
+	case "deepseek":
+		return []string{"*deepseek*"}
+	case "grok":
+		return []string{"*grok*", "*xai*"}
+	case "mistral":
+		return []string{"*mistral*", "*codestral*", "*devstral*", "*mixtral*"}
+	case "muse":
+		return []string{"*muse*"}
+	case "qwen":
+		return []string{"*qwen*"}
+	case "llama":
+		return []string{"*llama*"}
+	case "nemotron":
+		return []string{"*nemotron*"}
+	case "mimo":
+		return []string{"*mimo*"}
+	default:
+		return nil
+	}
 }
 
 func hasWord(s, w string) bool {
