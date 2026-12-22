@@ -644,7 +644,7 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 					}
 					allow = !locked
 				} else {
-					allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+					allow = weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(model, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(existingModel, ""), at))
 				}
 				if allow {
 					sets = append(sets, "model = ?")
@@ -844,7 +844,7 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 					allow = !locked
 				}
 			} else {
-				allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+				allow = weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(model, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(existingModel, ""), at))
 			}
 			if allow {
 				if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, model, sessionID); err != nil {
@@ -2128,7 +2128,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
 		case claim && x.Model != "" &&
-			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
+			weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(evModel, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(x.Model, ""), x.StartedAt.UnixMilli())):
 			allowModel = true
 		case x.Model == "" && (bareSwitch || ((ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking)):
 			locked, err := modelUnknownLocked(ctx, t, x.ID)

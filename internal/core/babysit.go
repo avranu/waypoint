@@ -1197,11 +1197,16 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 					b.Rounds[i].CLI = e.CLI
 				}
 			}
-			if sm := strings.TrimSpace(res.ServedModel); sm != "" && opencode.IsOpenLLMs(b.Rounds[i].Model) {
-				if !opencode.IsOpenLLMs(sm) {
-					sm = opencode.OpenLLMsPrefix + sm
+			if sm := strings.TrimSpace(res.ServedModel); sm != "" {
+				s.observeModel(ctx, sm, "job", s.now())
+				if opencode.IsOpenLLMs(b.Rounds[i].Model) {
+					if !opencode.IsOpenLLMs(sm) {
+						sm = opencode.OpenLLMsPrefix + sm
+					}
+					b.Rounds[i].Ran = sm
+				} else if b.Rounds[i].Ran == "" {
+					b.Rounds[i].Ran = sm
 				}
-				b.Rounds[i].Ran = sm
 			}
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
 			b.Rounds[i].StopReason = res.StopReason

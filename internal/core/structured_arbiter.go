@@ -228,19 +228,27 @@ func arbiterWeakestModelName(reviewerModel string) string {
 const strongVerifierBar = "gemini-4-neon"
 
 func stageArbiterBar(reviewerModel string) string {
+	return stageArbiterBarWith(reviewerModel, currentVersion)
+}
+
+func stageArbiterBarWith(reviewerModel string, resolve func(strength.Model) strength.Model) string {
 	trimmed := strings.TrimSpace(reviewerModel)
 	if strength.IsUnrecorded(trimmed) {
 		return trustedAuditBar
 	}
-	rev := currentVersion(strength.Parse(trimmed, ""))
+	rev := resolve(strength.Parse(trimmed, ""))
 	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
 }
 
 func stageArbiterRouting(stageID int64, reviewerModel string) *gatewayRouting {
+	return stageArbiterRoutingWith(stageID, reviewerModel, currentVersion)
+}
+
+func stageArbiterRoutingWith(stageID int64, reviewerModel string, resolve func(strength.Model) strength.Model) *gatewayRouting {
 	return &gatewayRouting{
 		prefix:  fmt.Sprintf("wp-stage-arbiter-%d", stageID),
 		paid:    "allowed",
-		weakest: stageArbiterBar(reviewerModel),
+		weakest: stageArbiterBarWith(reviewerModel, resolve),
 	}
 }
 
@@ -332,7 +340,15 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			unchecked: true,
 		}
 	}
-	revStrength := currentVersion(strength.Parse(reviewerModel, ""))
+	var auditTime time.Time
+	if auditID != 0 {
+		var auditAt int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, auditID).Scan(&auditAt); err == nil && auditAt > 0 {
+			auditTime = msTime(auditAt)
+		}
+	}
+	resolveRev := func(m strength.Model) strength.Model { return s.resolveStrengthAt(ctx, m, auditTime) }
+	revStrength := resolveRev(strength.Parse(reviewerModel, ""))
 	gwID := s.gatewayID(ctx)
 	chain := make([]ChainModel, 0, len(rawChain))
 	var skippedWeakWhy string
@@ -344,7 +360,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 		// than the reviewer so a stronger fallback later in the chain gets a
 		// turn. Virtual gateway routes ("review", "free") have Known() == false
 		// and stay in the chain.
-		if parsed := currentVersion(strength.Parse(m.Model, "")); parsed.Known() {
+		if parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{}); parsed.Known() {
 			if v, reason := strength.Compare(parsed, revStrength); v == strength.Weaker {
 				skippedWeakWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", m.Model, reviewerModel, reason)
 				continue
@@ -383,7 +399,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 
 	// Explicitly exclude the author's family at the gateway and set a strength
 	// floor so the gateway never serves an unranked free model (WP-2353, WP-2521).
-	routing := stageArbiterRouting(cur.ID, reviewerModel)
+	routing := stageArbiterRoutingWith(cur.ID, reviewerModel, resolveRev)
 	baseCtx := withGatewayExclude(aiContext(ctx, "stage_arbiter"), gatewayExcludeFor(authorModel))
 	if tc := s.stageArbiterTools(ctx, p, cur, diff); tc != nil {
 		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), stageArbiterSystem)
@@ -423,7 +439,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 		if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, authorModel) {
 			rejectWhy = fmt.Sprintf("arbiter answered from author's model family (%s)", used.Model)
 		} else {
-			arbStrength := currentVersion(strength.Parse(used.Model, ""))
+			arbStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
 			if !arbStrength.Known() {
 				_, reason := strength.Compare(arbStrength, revStrength)
 				rejectWhy = fmt.Sprintf("arbiter model %q is weaker than reviewer %q (%s)", used.Model, reviewerModel, reason)
@@ -496,7 +512,7 @@ func pruneWeakArbiterSpan(chain []ChainModel, from, end int, used ChainModel) []
 	out = append(out, chain[:from]...)
 	dropped := 0
 	for _, m := range chain[from:end] {
-		parsed := currentVersion(strength.Parse(m.Model, ""))
+		parsed := strength.Parse(m.Model, "")
 		if !parsed.Known() || sameModel(m.Model, used.Model) {
 			dropped++
 			continue

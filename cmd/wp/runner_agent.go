@@ -63,6 +63,7 @@ type cliDriver struct {
 	calls       *callClock
 	close       func()
 	servedModel func() string
+	modelUsage  func() map[string]map[string]any
 }
 
 // runnerCacheDir is where clones and work trees live.
@@ -773,11 +774,20 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	}
 	if drv != nil && drv.servedModel != nil {
 		if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
-			if opencode.IsOpenLLMs(sm) {
-				result["served_model"] = sm
+			if in.CLI == "opencode" {
+				if opencode.IsOpenLLMs(sm) {
+					result["served_model"] = sm
+				} else {
+					result["served_model"] = openLLMsProviderPrefix + sm
+				}
 			} else {
-				result["served_model"] = openLLMsProviderPrefix + sm
+				result["served_model"] = sm
 			}
+		}
+	}
+	if drv != nil && drv.modelUsage != nil {
+		if mu := drv.modelUsage(); len(mu) > 0 {
+			result["model_usage"] = mu
 		}
 	}
 	if preConflict != nil && len(preConflict.files) > 0 {

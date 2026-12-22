@@ -145,6 +145,12 @@ type Service struct {
 	// snapshots shares periodic review health snapshot builds and holds their deadlines (WP-2608).
 	snapshots snapshotRuns
 
+	// modelRegistry caches model_alias_history for fast alias resolution (WP-2677).
+	modelRegistry modelRegistryState
+
+	// modelLists caches each AI provider's /models response per Service instance.
+	modelLists modelListsCache
+
 	k              *kernel.Kernel
 	mailer         *email.Mailer        // no access checks: automation sends through it
 	users          *users.Store         // no access checks: sign-in, and what other domains need

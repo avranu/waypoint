@@ -1458,7 +1458,11 @@ func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID i
 		}
 	}
 	if anyBlocked {
+		sonnetModel := s.latestDiscoveredModelForProvider(ctx, ownerID, "cli", assessorCLI, "sonnet")
 		for _, sf := range periodicQuotaSafetyPrimary {
+			if sonnetModel != "" && sf.CLI == assessorCLI && strings.HasPrefix(sf.Model, "claude-sonnet-") {
+				sf.Model = sonnetModel
+			}
 			add(sf)
 		}
 	}
@@ -1473,7 +1477,11 @@ func (s *Service) periodicVerifyChain(ctx context.Context, ownerID, projectID in
 	chain := []periodicreview.ModelChoice{cfg.VerifyModel}
 	seen := map[string]bool{cfg.VerifyModel.Label(): true}
 	if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, cfg.VerifyModel, now) {
+		sonnetModel := s.latestDiscoveredModelForProvider(ctx, ownerID, "cli", assessorCLI, "sonnet")
 		for _, sf := range periodicQuotaSafetyVerify {
+			if sonnetModel != "" && sf.CLI == assessorCLI && strings.HasPrefix(sf.Model, "claude-sonnet-") {
+				sf.Model = sonnetModel
+			}
 			lbl := sf.Label()
 			if !seen[lbl] {
 				seen[lbl] = true

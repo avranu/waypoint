@@ -252,6 +252,17 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	if err != nil {
 		return nil, err
 	}
+	for _, c := range in.Chunks {
+		for _, msg := range c.Messages {
+			if msg.Model != "" {
+				var at time.Time
+				if msg.Hour > 0 {
+					at = msTime(msg.Hour)
+				}
+				s.observeModel(ctx, msg.Model, "usage", at)
+			}
+		}
+	}
 	if len(landed) > 0 {
 		s.taskTracesLanded(ctx, landed)
 	}

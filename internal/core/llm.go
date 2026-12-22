@@ -34,6 +34,9 @@ type AIModel struct {
 	// ContextLength is the model's window in tokens, where the provider
 	// says (OpenLLMs, OpenRouter); 0 unknown.
 	ContextLength int `json:"context_length,omitempty"`
+	// Price is the USD-per-million-token pricing reported by the provider
+	// (OpenLLMs price_per_million_tokens or OpenRouter pricing), nil when unknown.
+	Price *ModelPrice `json:"price,omitempty"`
 }
 
 type httpLLM struct {
@@ -471,10 +474,19 @@ func (c *httpLLM) openaiModels(ctx context.Context, p *AIProvider) ([]AIModel, e
 			Name    string `json:"name"`
 			Free    bool   `json:"free"` // where the gateway says
 			Context int    `json:"context_length"`
+			// OpenLLMs /v1/models native per-million-token pricing.
+			PricePerMillion *struct {
+				Input      float64 `json:"input"`
+				Output     float64 `json:"output"`
+				CacheRead  float64 `json:"cache_read"`
+				CacheWrite float64 `json:"cache_write"`
+			} `json:"price_per_million_tokens"`
 			Pricing *struct {
-				Prompt     string `json:"prompt"`
-				Completion string `json:"completion"`
-			} `json:"pricing"` // OpenRouter
+				Prompt          string `json:"prompt"`
+				Completion      string `json:"completion"`
+				InputCacheRead  string `json:"input_cache_read"`
+				InputCacheWrite string `json:"input_cache_write"`
+			} `json:"pricing"` // OpenRouter (USD per token)
 		} `json:"data"`
 	}
 	if err := c.call(ctx, p, http.MethodGet, "/models", nil, &res); err != nil {
@@ -486,8 +498,44 @@ func (c *httpLLM) openaiModels(ctx context.Context, p *AIProvider) ([]AIModel, e
 		if name == "" {
 			name = m.ID
 		}
+		var price *ModelPrice
+		if m.PricePerMillion != nil && (m.PricePerMillion.Input > 0 || m.PricePerMillion.Output > 0) {
+			cw5 := m.PricePerMillion.CacheWrite
+			cw1 := 0.0
+			if cw5 > 0 && m.PricePerMillion.Input > 0 {
+				cw1 = m.PricePerMillion.Input * 2
+			}
+			price = &ModelPrice{
+				Model:        m.ID,
+				Input:        m.PricePerMillion.Input,
+				Output:       m.PricePerMillion.Output,
+				CacheWrite5m: cw5,
+				CacheWrite1h: cw1,
+				CacheRead:    m.PricePerMillion.CacheRead,
+			}
+		} else if m.Pricing != nil {
+			inTok, errIn := strconv.ParseFloat(strings.TrimSpace(m.Pricing.Prompt), 64)
+			outTok, errOut := strconv.ParseFloat(strings.TrimSpace(m.Pricing.Completion), 64)
+			if errIn == nil && errOut == nil && (inTok > 0 || outTok > 0) {
+				crTok, _ := strconv.ParseFloat(strings.TrimSpace(m.Pricing.InputCacheRead), 64)
+				cwTok, _ := strconv.ParseFloat(strings.TrimSpace(m.Pricing.InputCacheWrite), 64)
+				cw5 := cwTok * 1e6
+				cw1 := 0.0
+				if cw5 > 0 && inTok > 0 {
+					cw1 = inTok * 1e6 * 2
+				}
+				price = &ModelPrice{
+					Model:        m.ID,
+					Input:        inTok * 1e6,
+					Output:       outTok * 1e6,
+					CacheWrite5m: cw5,
+					CacheWrite1h: cw1,
+					CacheRead:    crTok * 1e6,
+				}
+			}
+		}
 		free := m.Free || strings.HasSuffix(m.ID, ":free") || (m.Pricing != nil && m.Pricing.Prompt == "0" && m.Pricing.Completion == "0")
-		out = append(out, AIModel{ID: m.ID, Name: name, Free: free, ContextLength: m.Context})
+		out = append(out, AIModel{ID: m.ID, Name: name, Free: free, ContextLength: m.Context, Price: price})
 	}
 	sortModels(out)
 	return out, nil

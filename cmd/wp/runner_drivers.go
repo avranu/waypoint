@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -782,11 +783,13 @@ func claudeRunnerSettings(in agentJob) string {
 	if err := json.Unmarshal([]byte(claudeRunnerBaseSettings), &cfg); err != nil {
 		return claudeRunnerBaseSettings
 	}
-	cfg["modelSettings"] = map[string]any{
-		"claude-haiku-5-5": map[string]any{
+	modelSettings := map[string]any{}
+	for _, haikuID := range discoveredClaudeHaiku5Models() {
+		modelSettings[haikuID] = map[string]any{
 			"autoCompactWindow": claudeHaikuCompactWindow,
-		},
+		}
 	}
+	cfg["modelSettings"] = modelSettings
 	switch {
 	case isClaudeHaikuModel(in.Model):
 		cfg["autoCompactWindow"] = claudeHaikuCompactWindow
@@ -891,6 +894,71 @@ func claudeTokenUse(res *claudeEvent) tokenUse {
 	}
 }
 
+// claudePrimaryServedModel selects the primary concrete model ID served by a
+// Claude headless run from res.ModelUsage (WP-2677). When multiple models ran
+// (e.g. an Opus or Sonnet main turn plus Haiku subagents), it prefers keys
+// matching requestedModel's family, breaking ties by highest costUSD then
+// tokens. Context-window brackets like "[1m]" are stripped.
+func claudePrimaryServedModel(res *claudeEvent, requestedModel string) string {
+	if res == nil || len(res.ModelUsage) == 0 {
+		return ""
+	}
+	wantFam := strength.Parse(requestedModel, "").Family
+	type cand struct {
+		id       string
+		famMatch bool
+		cost     float64
+		tokens   int64
+	}
+	var best cand
+	hasBest := false
+	for rawID, mu := range res.ModelUsage {
+		id := claudeModelBase(rawID)
+		if id == "" {
+			continue
+		}
+		famMatch := wantFam != "" && strength.Parse(id, "").Family == wantFam
+		toks := mu.InputTokens + mu.OutputTokens + mu.CacheReadInputTokens + mu.CacheCreationInputTokens
+		c := cand{id: id, famMatch: famMatch, cost: mu.CostUSD, tokens: toks}
+		if !hasBest ||
+			(c.famMatch && !best.famMatch) ||
+			(c.famMatch == best.famMatch && c.cost > best.cost) ||
+			(c.famMatch == best.famMatch && c.cost == best.cost && c.tokens > best.tokens) ||
+			(c.famMatch == best.famMatch && c.cost == best.cost && c.tokens == best.tokens && c.id > best.id) {
+			best = c
+			hasBest = true
+		}
+	}
+	return best.id
+}
+
+func claudeModelUsageMap(res *claudeEvent) map[string]map[string]any {
+	if res == nil || len(res.ModelUsage) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]any, len(res.ModelUsage))
+	for rawID, mu := range res.ModelUsage {
+		id := claudeModelBase(rawID)
+		if id == "" {
+			continue
+		}
+		cw5 := mu.CacheWrite5mTokens
+		cw1 := mu.CacheWrite1hTokens
+		if cw5 == 0 && cw1 == 0 && mu.CacheCreationInputTokens > 0 {
+			cw5 = mu.CacheCreationInputTokens
+		}
+		out[id] = map[string]any{
+			"input":          mu.InputTokens,
+			"output":         mu.OutputTokens,
+			"cache_write_5m": cw5,
+			"cache_write_1h": cw1,
+			"cache_read":     mu.CacheReadInputTokens,
+			"cost_usd":       mu.CostUSD,
+		}
+	}
+	return out
+}
+
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
 		"--setting-sources", "user", "--strict-mcp-config",
@@ -939,6 +1007,8 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	}
 	var res *claudeEvent
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}
+	d.servedModel = func() string { return claudePrimaryServedModel(res, in.Model) }
+	d.modelUsage = func() map[string]map[string]any { return claudeModelUsageMap(res) }
 	d.line = func(line []byte, out *logSink) {
 		var ev claudeEvent
 		if json.Unmarshal(line, &ev) != nil {

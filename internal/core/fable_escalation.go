@@ -178,7 +178,7 @@ func fableMissing(msg string) bool {
 
 // fableUnavailable: what the agent said names Fable as a model it can't use.
 func fableUnavailable(said string) bool {
-	return strings.Contains(said, tempFableModel) && modelGone.MatchString(said)
+	return (strings.Contains(said, tempFableModel) || strings.Contains(strings.ToLower(said), "claude-fable")) && modelGone.MatchString(said)
 }
 
 // agentSaid is the part of msg its agent's CLI wrote, and whether msg is an
@@ -293,6 +293,11 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 	target, ok := s.activeEscalation(now)
 	if !ok || j.cli != claudeCLI || !slices.Contains(r.Features, FeatureEscalatedModel) {
 		return j.input, j.cli, nil
+	}
+	if target.name == "fable" {
+		if latest := s.CurrentModelAlias(ctx, "fable"); latest != "" {
+			target.model = latest
+		}
 	}
 	var in jobEscalation
 	if json.Unmarshal([]byte(j.input), &in) != nil || in.Complex == "" {

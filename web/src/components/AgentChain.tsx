@@ -1,6 +1,9 @@
+import { useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, Plus, X } from 'lucide-react'
 import { Button, IconButton } from '@/components/ui/button'
 import { Input, Select } from '@/components/ui/input'
+import { q } from '@/lib/queries'
 
 export interface AgentModel {
   cli: string
@@ -11,16 +14,11 @@ export const AGENT_CLIS: { value: string; label: string; models: string[] }[] = 
   { value: 'claude', label: 'Claude Code', models: ['sonnet', 'opus', 'haiku'] },
   { value: 'codex', label: 'Codex', models: ['gpt-5-codex'] },
   { value: 'opencode', label: 'opencode', models: ['openllms/free'] },
-  { value: 'cursor', label: 'Cursor', models: ['grok-4.7-high', 'grok-4.7-medium', 'auto'] },
+  { value: 'cursor', label: 'Cursor', models: ['auto'] },
   {
     value: 'antigravity',
     label: 'Antigravity',
-    models: [
-      'gemini-4-neon-high',
-      'gemini-4-carbon-medium',
-      'gemini-3.8-flash-medium',
-      'claude-sonnet-5-5-medium',
-    ],
+    models: ['gemini-4-neon-high', 'gemini-4-carbon-medium', 'gemini-3.8-flash-medium'],
   },
 ]
 
@@ -53,6 +51,35 @@ export function AgentChain({
   /** The CLIs offered (default: those of a runner). */
   clis?: typeof AGENT_CLIS
 }) {
+  const catalog = useQuery({ ...q.modelCatalog(), retry: false })
+  const liveCLIs = useMemo(() => {
+    const data = catalog.data
+    if (!data) return clis
+    return clis.map((c) => {
+      const extra: string[] = []
+      if (c.value === 'gateway') {
+        for (const m of data.gateway ?? []) extra.push(m.model_id)
+      } else {
+        for (const m of data.cli ?? []) {
+          if (m.provider === c.value) extra.push(m.model_id)
+        }
+        for (const m of data.t3 ?? []) {
+          const mapped = m.provider === 'claudeAgent' ? 'claude' : m.provider
+          if (mapped === c.value) extra.push(m.model_id)
+        }
+      }
+      if (extra.length === 0) return c
+      const seen = new Set(c.models)
+      const merged = [...c.models]
+      for (const id of extra) {
+        if (!seen.has(id)) {
+          seen.add(id)
+          merged.push(id)
+        }
+      }
+      return { ...c, models: merged }
+    })
+  }, [clis, catalog.data])
   const move = (i: number, by: number) => {
     const list = [...value]
     const [m] = list.splice(i, 1)
@@ -61,14 +88,15 @@ export function AgentChain({
   }
   const edit = (i: number, patch: Partial<AgentModel>) =>
     onChange(value.map((m, j) => (j === i ? { ...m, ...patch } : m)))
-  const next = clis.find((c) => !value.some((v) => v.cli === c.value)) ?? clis[0]
+  const next = liveCLIs.find((c) => !value.some((v) => v.cli === c.value)) ?? liveCLIs[0]
   return (
     <div className="space-y-1" data-testid="agent-chain">
       {value.length > 0 && (
         <ol className="space-y-1">
           {value.map((m, i) => {
-            const known = clis.find((c) => c.value === m.cli)
-            const offered = known || !m.cli ? clis : [...clis, { value: m.cli, label: m.cli }]
+            const known = liveCLIs.find((c) => c.value === m.cli)
+            const offered =
+              known || !m.cli ? liveCLIs : [...liveCLIs, { value: m.cli, label: m.cli }]
             const list = `agent-models-${i}`
             return (
               <li

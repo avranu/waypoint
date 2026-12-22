@@ -292,6 +292,12 @@ func (s *Service) observeValue(ctx context.Context, t *tx, sid, at int64, kind, 
 	if err != nil {
 		return err
 	}
+	if kind == "model" {
+		if alias, concrete, ok := canonicalObservedAliasModel(value); ok {
+			_ = observeModelTx(ctx, t, alias, concrete, "session", at)
+			s.invalidateAliasCache()
+		}
+	}
 	id, err := res.LastInsertId()
 	if err != nil {
 		return err
