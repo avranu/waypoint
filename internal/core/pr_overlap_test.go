@@ -1549,6 +1549,9 @@ func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing
 	be.s.Wait()
 
 	// closePR (#112) must NOT be closed/superseded because it received new commits mid-apply.
+	// And because Stage 2 already pushed combined commits onto keepPR (#111) while
+	// closePR (#112) moved and remained open on main, both PRs must stay merge-held
+	// in needs_person with the pushed SHA recorded rather than dropping holds (5572.2).
 	pr112 := be.pr(112)
 	if pr112.SupersededAt != nil || pr112.State != "open" {
 		t.Fatalf("PR #112 must stay open and unsuperseded after concurrent push, got state=%q superseded=%v", pr112.State, pr112.SupersededAt)
@@ -1557,8 +1560,15 @@ func TestPROverlapPushToClosePRDuringConsolidateApplyDoesNotSupersede(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.Status != PROverlapStatusQueued || after.Stage != proverlap.StageAssess || after.HighHeadSHA != "112ddd" {
-		t.Fatalf("expected fresh StageAssess queued for updated closePR head 112ddd, got status=%q stage=%q highSHA=%q", after.Status, after.Stage, after.HighHeadSHA)
+	if after.Status != PROverlapStatusNeedsPerson || after.Stage != proverlap.StageApply || after.RequestID == 0 || after.LowHeadSHA != "111eee" || after.HighHeadSHA != "112ddd" {
+		t.Fatalf("expected needs_person/apply with request and pushed/updated SHAs (111eee/112ddd), got status=%q stage=%q req=%d lowSHA=%q highSHA=%q",
+			after.Status, after.Stage, after.RequestID, after.LowHeadSHA, after.HighHeadSHA)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(111)); err != nil || why == "" {
+		t.Fatalf("keepPR #111 lost its merge hold: why=%q err=%v", why, err)
+	}
+	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(112)); err != nil || why == "" {
+		t.Fatalf("closePR #112 lost its merge hold: why=%q err=%v", why, err)
 	}
 }
 

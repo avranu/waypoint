@@ -379,6 +379,7 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 	var recID int64
 	var shouldDispatch bool
 	var staleJobToCancel int64
+	var kickedRunners bool
 
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		cur, err := scanPROverlap(t.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID))
@@ -518,12 +519,19 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		case proverlap.StatusRunning, proverlap.StatusApplying:
 			if cur.RunnerJobID != 0 {
 				// If a StageApply job is still queued (not yet claimed by a runner),
-				// cancel it and reset immediately for the fresh heads just like StatusQueued.
+				// withdraw it atomically inside this write transaction so no runner
+				// can claim it before we reset the row for fresh heads.
 				if cur.Status == proverlap.StatusApplying {
 					var jState string
 					if t.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, cur.RunnerJobID).Scan(&jState) == nil && jState == "queued" {
-						staleJobToCancel = cur.RunnerJobID
-						break
+						ended, cerr := t.endRunnerJob(ctx, cur.RunnerJobID, "cancelled", nil, nil, "PR overlap head or relations changed; re-queuing reconciliation")
+						if cerr != nil {
+							return cerr
+						}
+						if ended {
+							kickedRunners = true
+							break
+						}
 					}
 				}
 				// Let the running job finish; keep low_head_sha/high_head_sha and
@@ -583,6 +591,8 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 	}
 	if staleJobToCancel != 0 {
 		s.cancelStepJob(context.WithoutCancel(ctx), staleJobToCancel, "PR overlap head or relations changed; re-queuing reconciliation")
+	} else if kickedRunners {
+		s.kickRunners()
 	}
 	fresh, err := s.prOverlapByID(ctx, s.db.R, recID)
 	if err != nil {
