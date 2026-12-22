@@ -469,8 +469,12 @@ func (s *Service) resolveIssueID(ctx context.Context, q queryer, ref string) (in
 		for _, c := range cands {
 			var id int64
 			err := q.QueryRowContext(ctx, `SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.key = ? COLLATE NOCASE AND i.number = ?`, c[0], c[1]).Scan(&id)
-			if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
 				err = q.QueryRowContext(ctx, `SELECT issue_id FROM issue_aliases WHERE project_key = ? COLLATE NOCASE AND number = ?`, c[0], c[1]).Scan(&id)
+			}
+			// A read that failed doesn't say the issue is missing.
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return 0, err
 			}
 			if err == nil && !slices.Contains(ids, id) {
 				ids, keys = append(ids, id), append(keys, c[0]+"-"+c[1])
@@ -489,8 +493,12 @@ func (s *Service) resolveIssueID(ctx context.Context, q queryer, ref string) (in
 	}
 	if n, err := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); err == nil {
 		var id int64
-		if err := q.QueryRowContext(ctx, `SELECT id FROM issues WHERE id = ?`, n).Scan(&id); err == nil {
+		err := q.QueryRowContext(ctx, `SELECT id FROM issues WHERE id = ?`, n).Scan(&id)
+		if err == nil {
 			return id, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
 		}
 	}
 	return 0, notFound("issue " + ref)

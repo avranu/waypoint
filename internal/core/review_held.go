@@ -668,8 +668,8 @@ func openHeadTime(bp *beforePR, headSHA string) int64 {
 
 // structuredReviewRequiredKey reports the first task key on this held ship
 // (r.key or bp.Also) whose structured workflow fell back to mandatory full
-// pre-PR review, or "" if none does. Transient DB read faults when resolving
-// bp.Also are returned so the caller fails closed and retries.
+// pre-PR review, or "" if none does. A failed read when resolving bp.Also is
+// returned so the caller fails closed and retries.
 func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, bp *beforePR) (string, error) {
 	if r.issueID != 0 && s.structuredRequiresShipReview(ctx, r.issueID) {
 		if k := strings.ToUpper(strings.TrimSpace(r.key)); k != "" {
@@ -680,7 +680,8 @@ func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, 
 	for _, k := range bp.Also {
 		id, err := s.resolveIssueID(ctx, s.db.R, k)
 		if err != nil {
-			if readFault(err) && !missingOrDenied(err) {
+			// As shipAlso does: a missing or ambiguous key is its to refuse.
+			if !missingOrDenied(err) && !IsInvalid(err) {
 				return "", err
 			}
 			continue
@@ -786,7 +787,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 				return true, rerr
 			}
 			if reqKey != "" {
-				why := fmt.Sprintf("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", reqKey)
+				why := fmt.Sprintf(skipReviewRefused, reqKey)
 				body := fmt.Sprintf("Waypoint did not open the pull request for %s %s — %s. %s.", cmp(bp.Branch, r.label()), lead, in.why, why)
 				if err := s.stopShipWith(ctx, r, in, body, "pull request not opened: pre-PR review required", why); err != nil {
 					return true, err

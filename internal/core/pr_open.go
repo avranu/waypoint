@@ -159,14 +159,14 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	in.Head, in.Title = strings.TrimSpace(in.Head), strings.TrimSpace(in.Title)
 	in.facts = &shipFacts{holdOnly: in.holdOnly}
 	if in.Head == "" {
-		return nil, invalid("say which branch to open the pull request from")
+		return nil, permanentShip("say which branch to open the pull request from")
 	}
 	for _, w := range []struct {
 		name string
 		v    *string
 	}{{"message", in.Message}, {"summary", in.Summary}} {
 		if w.v != nil && len(*w.v) > maxCommentLen {
-			return nil, invalid("the %s is too long (%d bytes; at most %d)", w.name, len(*w.v), maxCommentLen)
+			return nil, permanentShip("the %s is too long (%d bytes; at most %d)", w.name, len(*w.v), maxCommentLen)
 		}
 	}
 	p, err := s.projectByRef(ctx, s.db.R, in.Project)
@@ -200,6 +200,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if ierr == nil {
 			rec, blockMsg := s.planFailedStageRecoveryForShip(ctx, actor, p, iss, in.Review)
 			if blockMsg != "" {
+				// A skipped review is refused whatever else is in the way, so
+				// the same ship can't pass.
+				if in.Review == ShipSkip {
+					return nil, permanentShip("%s", blockMsg)
+				}
 				return nil, invalid("%s", blockMsg)
 			}
 			if rec != nil {
@@ -213,7 +218,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				}
 				if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
 					if in.Review == ShipSkip {
-						return nil, invalid("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", iss.Key)
+						return nil, permanentShip(skipReviewRefused, iss.Key)
 					}
 					if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
 						in.Review = ShipReview
@@ -280,7 +285,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	// compared with expectedHeadSHA.
 	headAsked := false
 	if existing == 0 && in.Title == "" {
-		return nil, invalid("the pull request needs a title")
+		return nil, permanentShip("the pull request needs a title")
 	}
 	if existing != 0 {
 		if in.holdOnly {
@@ -378,7 +383,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			base, stackNote, stackedOn = s.stackBase(ctx, fctx, pick, in.Head, base, in.StackedOn)
 		}
 		if base == in.Head {
-			return nil, invalid("%s is the base branch; open the pull request from a feature branch", base)
+			return nil, permanentShip("%s is the base branch; open the pull request from a feature branch", base)
 		}
 		if !in.AllowDuplicate {
 			candRefs := append([]string{in.Issue, in.For}, in.Also...)
@@ -1118,17 +1123,19 @@ func (s *Service) shipAlso(ctx context.Context, actor *Actor, p *Project, in *Op
 		}
 		i, _, err := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false)
 		if err != nil {
-			if readFault(err) && !missingOrDenied(err) {
+			// Only an answer about the key is a refusal of it: a read that
+			// failed or was cancelled is returned, and tried again.
+			if !missingOrDenied(err) && !IsInvalid(err) {
 				return err
 			}
-			return invalid("%s isn't a task you can ship this change for: check it with wp show %s, or leave it out of wp ship", ref, ref)
+			return permanentShip("%s isn't a task you can ship this change for: check it with wp show %s, or leave it out of wp ship", ref, ref)
 		}
 		key := i.Key
 		switch {
 		case seen[strings.ToUpper(key)]:
 			continue
 		case i.ProjectID != p.ID:
-			return invalid("%s isn't in %s, and one pull request is in one project: leave it out of wp ship and run wp ship %s from its own branch", key, p.Key, key)
+			return permanentShip("%s isn't in %s, and one pull request is in one project: leave it out of wp ship and run wp ship %s from its own branch", key, p.Key, key)
 		case i.Closed():
 			return invalid("%s is closed: reopen it first (wp edit %s --status \"To Do\") if this change does it, or leave it out of wp ship", key, key)
 		}
@@ -1136,7 +1143,7 @@ func (s *Service) shipAlso(ctx context.Context, actor *Actor, p *Project, in *Op
 		keys = append(keys, key)
 	}
 	if len(seen) > maxShipTasks {
-		return invalid("a pull request is shipped for at most %d tasks (%d named): ship the rest with their own wp ship from their own branches", maxShipTasks, len(seen))
+		return permanentShip("a pull request is shipped for at most %d tasks (%d named): ship the rest with their own wp ship from their own branches", maxShipTasks, len(seen))
 	}
 	in.Also = keys
 	return nil

@@ -34,34 +34,34 @@ func TestShipRefusedClassifiesForgeAnswers(t *testing.T) {
 		err  error
 		want bool
 	}{
-		"400":                     {apiErr(400, "bad", nil), true},
-		"401":                     {apiErr(401, "", nil), true},
-		"403 plain":               {apiErr(403, "forbidden", nil), true},
-		"403 with Retry-After":    {apiErr(403, "", map[string]string{"Retry-After": "60"}), false},
-		"403 secondary limit":     {apiErr(403, "You have exceeded a secondary rate limit", nil), false},
-		"403 limit remaining 0":   {apiErr(403, "", map[string]string{"X-RateLimit-Remaining": "0"}), false},
-		"404":                     {apiErr(404, "", nil), true},
-		"409":                     {apiErr(409, "", nil), false},
-		"410":                     {apiErr(410, "", nil), true},
-		"422":                     {apiErr(422, "", nil), true},
-		"423":                     {apiErr(423, "", nil), false},
-		"429":                     {apiErr(429, "", nil), false},
-		"500":                     {apiErr(500, "", nil), false},
-		"502":                     {apiErr(502, "", nil), false},
-		"504":                     {apiErr(504, "", nil), false},
-		"302":                     {apiErr(302, "", nil), true},
-		"tls":                     {fmt.Errorf("get: %w", &tls.CertificateVerificationError{}), true},
-		"200 with a login page":   {fmt.Errorf("decode: %w", jerr), true},
-		"truncated body":          {fmt.Errorf("decode: %w", errors.New("unexpected EOF")), false},
-		"invalid policy":          {kernel.Invalid("Cannot skip adversarial review on WP-1"), true},
-		"wrapped invalid":         {fmt.Errorf("open: %w", kernel.Invalid("pre-ship quality gate blocked")), true},
-		"forge setup fault":       {&forgeSetupError{cause: "bad tls", err: errors.New("x")}, true},
-		"forge down":              {&forgeDownError{what: "down", then: "try again", err: errors.New("503")}, false},
-		"stage read try again":    {kernel.Invalid("Cannot ship WP-1 yet: its structured workflow stages couldn't be read; try again."), false},
-		"audit read try again":    {kernel.Invalid("Cannot ship WP-1 yet: couldn't read review audit #9 for stopped stage \"Plan\"; try again."), false},
-		"stage reviewing blind":   {kernel.Invalid("Cannot ship WP-1 yet: deliverable \"Plan\" is still processing. End your turn and wait (check `wp stage status WP-1`)."), false},
-		"stage reviewing visible": {kernel.Invalid("Cannot ship WP-1 yet: independent adversarial review for stage \"Plan\" is still running (round 1/2). Wait for the review to settle or have a person run `wp stage settle WP-1`."), false},
-		"stage changed race":      {kernel.Invalid("Cannot ship WP-1 yet: stage \"Plan\" changed while shipping; check `wp stage status WP-1` and run `wp ship` again"), false},
+		"400":                       {apiErr(400, "bad", nil), true},
+		"401":                       {apiErr(401, "", nil), true},
+		"403 plain":                 {apiErr(403, "forbidden", nil), true},
+		"403 with Retry-After":      {apiErr(403, "", map[string]string{"Retry-After": "60"}), false},
+		"403 secondary limit":       {apiErr(403, "You have exceeded a secondary rate limit", nil), false},
+		"403 limit remaining 0":     {apiErr(403, "", map[string]string{"X-RateLimit-Remaining": "0"}), false},
+		"404":                       {apiErr(404, "", nil), true},
+		"409":                       {apiErr(409, "", nil), false},
+		"410":                       {apiErr(410, "", nil), true},
+		"422":                       {apiErr(422, "", nil), true},
+		"423":                       {apiErr(423, "", nil), false},
+		"429":                       {apiErr(429, "", nil), false},
+		"500":                       {apiErr(500, "", nil), false},
+		"502":                       {apiErr(502, "", nil), false},
+		"504":                       {apiErr(504, "", nil), false},
+		"302":                       {apiErr(302, "", nil), true},
+		"tls":                       {fmt.Errorf("get: %w", &tls.CertificateVerificationError{}), true},
+		"200 with a login page":     {fmt.Errorf("decode: %w", jerr), true},
+		"truncated body":            {fmt.Errorf("decode: %w", errors.New("unexpected EOF")), false},
+		"permanent refusal":         {permanentShip("Cannot skip adversarial review on WP-1"), true},
+		"wrapped permanent refusal": {fmt.Errorf("open: %w", permanentShip("the pull request needs a title")), true},
+		"forge setup fault":         {&forgeSetupError{cause: "bad tls", err: errors.New("x")}, true},
+		"forge down":                {&forgeDownError{what: "down", then: "try again", err: errors.New("503")}, false},
+		// A plain InvalidError can clear before a later try.
+		"stage gate":        {kernel.Invalid("Cannot ship WP-1 yet: deliverable \"Plan\" is still processing."), false},
+		"quality gate":      {kernel.Invalid("pre-ship quality gate blocked: no test evidence"), false},
+		"duplicate open PR": {kernel.Invalid("WP-1 already has an open pull request"), false},
+		"no forge token":    {kernel.Invalid("the forge has no API token; add one in Admin → Forges"), false},
 	} {
 		if got := shipRefused(tc.err); got != tc.want {
 			t.Errorf("%s: shipRefused = %v, want %v", name, got, tc.want)
@@ -192,16 +192,9 @@ func TestShipEndsStopsOnInvalidErrorWithoutForgeLabel(t *testing.T) {
 		if err := e.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&r1); err != nil {
 			t.Fatal(err)
 		}
-		// Add an active reviewed structured stage so OpenPullRequest rejects with
-		// kernel.Invalid via checkStructuredShipGateFor.
-		var pid int64
-		if err := e.s.db.R.QueryRow(`SELECT project_id FROM issues WHERE id = ?`, e.task.ID).Scan(&pid); err != nil {
-			t.Fatal(err)
-		}
-		e.exec(`INSERT INTO structured_stage_runs
-			(issue_id, project_id, stage_index, stage_id, stage_name, state, review_enabled, blind, max_rounds, reflexion_json, updated_at)
-			VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 0, 2, '[]', ?)`,
-			e.task.ID, pid, StructuredStageWorking, e.s.nowMS())
+		// The ship names a task that doesn't exist, which OpenPullRequest
+		// refuses for good.
+		e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.also', json('["APP-99999"]')) WHERE id = ?`, r1)
 
 		e.finishShip()
 
@@ -216,7 +209,7 @@ func TestShipEndsStopsOnInvalidErrorWithoutForgeLabel(t *testing.T) {
 		if err := e.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%pull request not opened%' ORDER BY id DESC LIMIT 1`).Scan(&body); err != nil {
 			t.Fatalf("expected stop notification: %v", err)
 		}
-		if !strings.Contains(body, "Cannot ship") {
+		if !strings.Contains(body, "APP-99999 isn't a task you can ship") {
 			t.Errorf("notice body = %q, want validation rejection reason", body)
 		}
 		if strings.Contains(body, "the forge refused it") {
@@ -404,4 +397,70 @@ func TestHeldShipAlsoAndDirectPersonExemption(t *testing.T) {
 			t.Fatalf("opened %d PRs for direct person, want 1", len(e.g.created))
 		}
 	})
+}
+
+// WP-2688: OpenPullRequest's refusal of a skipped review is permanent, both
+// for a fallback stage and for a stopped one.
+func TestOpenPullRequestRefusesSkippedStructuredReviewForGood(t *testing.T) {
+	for _, state := range []string{string(StructuredStageFallback), string(StructuredStageFailed)} {
+		t.Run(state, func(t *testing.T) {
+			e := newLoopEnv(t, map[string]string{"": "critical"})
+			var pid int64
+			if err := e.s.db.R.QueryRow(`SELECT project_id FROM issues WHERE id = ?`, e.task.ID).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			now := e.s.nowMS()
+			e.exec(`INSERT INTO structured_stage_runs
+				(issue_id, project_id, stage_index, stage_id, stage_name, state, review_enabled, blind, max_rounds, reflexion_json, updated_at)
+				VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 1, 2, '[]', ?),
+				       (?, ?, 1, 'ship', 'Verify & Ship', ?, 0, 1, 1, '[]', ?)`,
+				e.task.ID, pid, state, now, e.task.ID, pid, StructuredStageWorking, now)
+			_, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+				Project: "APP", Repo: "acme/app", Head: "wp-1-first", Title: "First",
+				For: e.task.Key, Issue: e.task.Key, Review: ShipSkip, Reason: "test",
+			})
+			if err == nil || !strings.Contains(err.Error(), "review") || !shipRefused(err) || !kernel.IsInvalid(err) {
+				t.Fatalf("err = %v (refused %v), want a permanent InvalidError", err, shipRefused(err))
+			}
+		})
+	}
+}
+
+// WP-2688: a task lookup that fails to read doesn't say the task is missing,
+// so the ship is tried again.
+func TestShipAlsoReadFaultIsNotARefusal(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical"})
+	p, err := e.s.projectByRef(e.ctx, e.s.db.R, "APP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	also := func() error {
+		return e.s.shipAlso(e.ctx, e.ag, p, &OpenPRInput{Also: []string{"APP-99999"}})
+	}
+	if err := also(); !shipRefused(err) {
+		t.Fatalf("missing task: %v, want a permanent refusal", err)
+	}
+	e.exec(`ALTER TABLE issue_aliases RENAME TO issue_aliases_gone`)
+	if err := also(); err == nil || kernel.IsInvalid(err) || shipRefused(err) {
+		t.Fatalf("failed read: %v, want the read's own error, to be tried again", err)
+	}
+}
+
+// WP-2688: the "keeps trying" notice isn't sent with the refusal that stops
+// the round, and still is when an earlier refusal failed to stop it.
+func TestShipTriedRefusedNotice(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical"})
+	r1 := e.review("Merge loses an update")
+	refusal := permanentShip("the pull request needs a title")
+	first := e.s.nowMS()
+	e.s.shipTried(e.ctx, r1, e.task.Key, first, errors.New("forge unavailable"))
+	later := first + heldShipRetry.Milliseconds() + 1
+	e.s.shipTried(e.ctx, r1, e.task.Key, later, refusal)
+	if n := e.noticeCount("Waypoint can't open%"); n != 0 {
+		t.Fatalf("sent %d retry notices with the refusal that stops the round, want 0", n)
+	}
+	e.s.shipTried(e.ctx, r1, e.task.Key, later+1, refusal)
+	if n := e.noticeCount("Waypoint can't open%"); n != 1 {
+		t.Fatalf("sent %d retry notices after a stop that failed, want 1", n)
+	}
 }
