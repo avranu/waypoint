@@ -169,12 +169,71 @@ func overlapStage2TargetID(r *prOverlapRow) int64 {
 	return r.KeepPRID
 }
 
+// overlapPRNotFound reports whether err from prByID means the pull request row
+// does not exist (as opposed to a transient DB/IO fault or context cancellation).
+// Any non-not-found error must be treated as a read failure that aborts
+// destructive state transitions (resolving holds or cancelling Stage-2 jobs)
+// so the next sweep retries safely once the read succeeds (5575.1, 5575.2).
+func overlapPRNotFound(err error) bool {
+	return errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows)
+}
+
+// loadOverlapPR reads prID for an overlap transition:
+//   - On success: returns (pr, nil).
+//   - If the PR row genuinely does not exist: returns (nil, nil).
+//   - On any transient DB error or context cancellation: returns (nil, err).
+func (s *Service) loadOverlapPR(ctx context.Context, q queryer, prID int64) (*PullRequest, error) {
+	pr, err := s.prByID(ctx, q, prID)
+	if err == nil {
+		return pr, nil
+	}
+	if overlapPRNotFound(err) {
+		return nil, nil
+	}
+	return nil, err
+}
+
+// loadOverlapPRPair loads both pull requests of an overlap row using
+// loadOverlapPR. If either read fails with a non-not-found error (transient DB
+// fault or context cancellation), it returns that error so callers abort
+// without dropping holds or cancelling jobs.
+func (s *Service) loadOverlapPRPair(ctx context.Context, q queryer, lowID, highID int64) (*PullRequest, *PullRequest, error) {
+	prA, err := s.loadOverlapPR(ctx, q, lowID)
+	if err != nil {
+		return nil, nil, err
+	}
+	prB, err := s.loadOverlapPR(ctx, q, highID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return prA, prB, nil
+}
+
+// overlapDisplayPR returns pr when present, or a minimal placeholder carrying
+// id/forge/repo when a sibling PR row was genuinely deleted (ErrNotFound) so
+// audit and escalation helpers can still record a post-push hold on the
+// surviving target PR without dereferencing nil.
+func overlapDisplayPR(pr *PullRequest, id, forgeID int64, repo string) *PullRequest {
+	if pr != nil {
+		return pr
+	}
+	return &PullRequest{ID: id, ForgeID: forgeID, Repo: repo}
+}
+
+func overlapPRRef(pr *PullRequest, fallbackID int64) string {
+	if pr != nil && pr.Number > 0 {
+		return fmt.Sprintf("#%d", pr.Number)
+	}
+	return fmt.Sprintf("PR ID %d", fallbackID)
+}
+
 // overlapIsPostPushHold reports whether r represents a Stage-2 post-mutation
 // safety hold (an unretargeted pushed stack, held protected-file changes, an
 // unfinished Stage-2 push awaiting human review, or an active Stage-2 push job
-// still in flight). Unlike pre-push holds (StageAssess or deferred StageApply
-// before any job starts), post-push holds protect an already-mutated branch and
-// must remain active even if NoPROverlapReconcile is later enabled.
+// still in flight). Unlike pre-push holds (StageAssess, deferred StageApply
+// before any job starts, or a clean pre-push Stage-2 ActionEscalate), post-push
+// holds protect an already-mutated branch or withheld protected-file edits and
+// must remain active even if NoPROverlapReconcile is later enabled (c11163, 5575.3).
 func overlapIsPostPushHold(r *prOverlapRow) bool {
 	if r == nil {
 		return false
@@ -182,14 +241,22 @@ func overlapIsPostPushHold(r *prOverlapRow) bool {
 	if overlapHoldsPushedStack(r) {
 		return true
 	}
-	return r.Stage == proverlap.StageApply &&
-		(r.Status == proverlap.StatusNeedsPerson ||
-			(r.Status == proverlap.StatusApplying && r.RunnerJobID != 0))
+	if r.Stage != proverlap.StageApply {
+		return false
+	}
+	if r.Status == proverlap.StatusApplying && r.RunnerJobID != 0 {
+		return true
+	}
+	return r.Status == proverlap.StatusNeedsPerson &&
+		(r.Action == proverlap.ActionStack || r.Action == proverlap.ActionConsolidate)
 }
 
 // overlapStackPair returns the parent and child pull requests an overlap row
-// names, or nils when the row does not name exactly this pair.
+// names, or nils when either PR is nil or the row does not name exactly this pair.
 func overlapStackPair(r *prOverlapRow, prA, prB *PullRequest) (parent, child *PullRequest) {
+	if r == nil || prA == nil || prB == nil {
+		return nil, nil
+	}
 	switch {
 	case r.ParentPRID == prA.ID && r.ChildPRID == prB.ID:
 		return prA, prB
@@ -654,9 +721,8 @@ func (s *Service) handleOverlapRequestResolved(ctx context.Context, reqID int64,
 					}
 					// Attempt the base retarget; if it succeeds, downgrade to StageApply
 					// while keeping StatusNeedsPerson for the held protected-file changes.
-					prA, errA := s.prByID(ctx, s.db.R, cur.LowPRID)
-					prB, errB := s.prByID(ctx, s.db.R, cur.HighPRID)
-					if errA == nil && errB == nil {
+					prA, prB, prErr := s.loadOverlapPRPair(ctx, s.db.R, cur.LowPRID, cur.HighPRID)
+					if prErr == nil && prA != nil && prB != nil {
 						parentPR, childPR := overlapStackPair(cur, prA, prB)
 						if parentPR != nil && childPR != nil && prEligibleForOverlap(parentPR) && prEligibleForOverlap(childPR) && !s.wouldCreateStackCycle(ctx, childPR, parentPR) {
 							projectID, perr := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
@@ -824,9 +890,14 @@ func (s *Service) ensureOverlapEscalationRequestLocked(ctx context.Context, over
 			return
 		}
 	}
-	prA, errA := s.prByID(ctx, s.db.R, cur.LowPRID)
-	prB, errB := s.prByID(ctx, s.db.R, cur.HighPRID)
-	if errA != nil || errB != nil {
+	prA, prB, prErr := s.loadOverlapPRPair(ctx, s.db.R, cur.LowPRID, cur.HighPRID)
+	if prErr != nil {
+		if readFault(prErr) {
+			s.log.WarnContext(ctx, "read PRs before filing PR overlap escalation request", "overlap", cur.ID, "err", prErr)
+		}
+		return
+	}
+	if prA == nil || prB == nil {
 		return
 	}
 	// Do not re-file if the row no longer actually holds either PR.
@@ -837,7 +908,14 @@ func (s *Service) ensureOverlapEscalationRequestLocked(ctx context.Context, over
 	if err != nil || projectID == 0 {
 		return
 	}
-	if proj, perr := s.projectByID(ctx, s.db.R, projectID); perr == nil && proj.Settings.NoPROverlapReconcile && !overlapIsPostPushHold(cur) {
+	proj, perr := s.projectByID(ctx, s.db.R, projectID)
+	if perr != nil {
+		if readFault(perr) {
+			s.log.WarnContext(ctx, "read project before filing PR overlap escalation request", "overlap", cur.ID, "project", projectID, "err", perr)
+		}
+		return
+	}
+	if proj.Settings.NoPROverlapReconcile && !overlapIsPostPushHold(cur) {
 		return
 	}
 	var dec proverlap.ReconcileDecision
@@ -1133,13 +1211,9 @@ func (s *Service) mergeOverlapHold(ctx context.Context, pr *PullRequest) (string
 		if otherID == pr.ID {
 			otherID = r.LowPRID
 		}
-		other, oerr := s.prByID(ctx, s.db.R, otherID)
+		other, oerr := s.loadOverlapPR(ctx, s.db.R, otherID)
 		if oerr != nil {
-			if errors.Is(oerr, ErrNotFound) || errors.Is(oerr, sql.ErrNoRows) {
-				other = nil
-			} else {
-				return "", oerr
-			}
+			return "", oerr
 		}
 		if why := overlapHoldReason(r, pr, other); why != "" {
 			return why, nil
@@ -1292,13 +1366,12 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 	if proverlap.IsTerminal(fresh.Status) && fresh.Status != proverlap.StatusNeedsPerson {
 		return
 	}
-	prA, errA := s.prByID(ctx, s.db.R, fresh.LowPRID)
-	prB, errB := s.prByID(ctx, s.db.R, fresh.HighPRID)
-	if errA != nil {
-		prA = nil
-	}
-	if errB != nil {
-		prB = nil
+	prA, prB, prErr := s.loadOverlapPRPair(ctx, s.db.R, fresh.LowPRID, fresh.HighPRID)
+	if prErr != nil {
+		if readFault(prErr) {
+			s.log.WarnContext(ctx, "read PRs before stale PR overlap cleanup", "overlap", fresh.ID, "err", prErr)
+		}
+		return
 	}
 
 	// Stage-2 escalations (held protected-file changes, unfinished consolidation
@@ -1470,21 +1543,12 @@ func (s *Service) resolveOverlapPairIfNoLongerOverlapping(ctx context.Context, l
 	if overlapProtectedFromAutoReset(fresh) {
 		return
 	}
-	prA, errA := s.prByID(ctx, s.db.R, lowID)
-	if errA != nil {
-		if readFault(errA) {
-			s.log.WarnContext(ctx, "read PR before resolving non-overlapping PR overlap", "overlap", fresh.ID, "pr", lowID, "err", errA)
-			return
+	prA, prB, prErr := s.loadOverlapPRPair(ctx, s.db.R, lowID, highID)
+	if prErr != nil {
+		if readFault(prErr) {
+			s.log.WarnContext(ctx, "read PRs before resolving non-overlapping PR overlap", "overlap", fresh.ID, "err", prErr)
 		}
-		prA = nil
-	}
-	prB, errB := s.prByID(ctx, s.db.R, highID)
-	if errB != nil {
-		if readFault(errB) {
-			s.log.WarnContext(ctx, "read PR before resolving non-overlapping PR overlap", "overlap", fresh.ID, "pr", highID, "err", errB)
-			return
-		}
-		prB = nil
+		return
 	}
 	finishJobID = s.resolveOverlapOrCancelStage2Locked(ctx, fresh, prA, prB, reason)
 }
@@ -1581,8 +1645,15 @@ func (s *Service) resolveOverlapOrCancelStage2Locked(ctx context.Context, fresh 
 			offline := false
 			if jRunner.Valid {
 				var seen sql.NullInt64
-				_ = t.QueryRowContext(ctx, `SELECT last_seen_at FROM runners WHERE id = ?`, jRunner.Int64).Scan(&seen)
-				offline = !seen.Valid || now-seen.Int64 >= runnerOnlineFor.Milliseconds()
+				if rerr := t.QueryRowContext(ctx, `SELECT last_seen_at FROM runners WHERE id = ?`, jRunner.Int64).Scan(&seen); rerr != nil {
+					if errors.Is(rerr, sql.ErrNoRows) {
+						offline = true
+					} else {
+						return rerr
+					}
+				} else {
+					offline = !seen.Valid || now-seen.Int64 >= runnerOnlineFor.Milliseconds()
+				}
 			}
 			if offline {
 				if _, err := t.endRunnerJob(ctx, cur.RunnerJobID, "cancelled", nil, nil, why); err != nil {

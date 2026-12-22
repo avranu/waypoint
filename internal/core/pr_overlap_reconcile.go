@@ -573,11 +573,7 @@ func (s *Service) retryOverlapRetargetLocked(ctx context.Context, row *prOverlap
 
 func (s *Service) retryOverlapRetargetOptLocked(ctx context.Context, row *prOverlapRow, humanRequested bool) error {
 	snap := snapshotOf(row)
-	prA, err := s.prByID(ctx, s.db.R, row.LowPRID)
-	if err != nil {
-		return err
-	}
-	prB, err := s.prByID(ctx, s.db.R, row.HighPRID)
+	prA, prB, err := s.loadOverlapPRPair(ctx, s.db.R, row.LowPRID, row.HighPRID)
 	if err != nil {
 		return err
 	}
@@ -587,13 +583,17 @@ func (s *Service) retryOverlapRetargetOptLocked(ctx context.Context, row *prOver
 	if !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
 		return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "one or both pull requests are no longer open/eligible")
 	}
-	projectID, err := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
+	projectID, err := s.attachedProject(ctx, s.db.R, row.ForgeID, row.Repo)
 	if err != nil {
-		s.log.WarnContext(ctx, "read project for PR overlap retarget retry", "overlap", row.ID, "err", err)
+		return err
 	}
 	optOut := false
 	if projectID != 0 {
-		if proj, perr := s.projectByID(ctx, s.db.R, projectID); perr == nil && proj.Settings.NoPROverlapReconcile {
+		proj, perr := s.projectByID(ctx, s.db.R, projectID)
+		if perr != nil && !overlapPRNotFound(perr) {
+			return perr
+		}
+		if perr == nil && proj.Settings.NoPROverlapReconcile {
 			optOut = true
 		}
 	}
@@ -665,13 +665,27 @@ func (s *Service) retryOverlapRetargetOptLocked(ctx context.Context, row *prOver
 // decision, so this never finalizes as StatusReconciled or drops the hold while
 // the child PR is still open/eligible.
 func (s *Service) recoverHeldRetargetLocked(ctx context.Context, row *prOverlapRow, snap overlapSnapshot, prA, prB *PullRequest) error {
-	parentPR, childPR := overlapStackPair(row, prA, prB)
+	prByRole := func(id int64) *PullRequest {
+		if id == 0 {
+			return nil
+		}
+		if prA != nil && prA.ID == id {
+			return prA
+		}
+		if prB != nil && prB.ID == id {
+			return prB
+		}
+		return nil
+	}
+	parentPR, childPR := prByRole(row.ParentPRID), prByRole(row.ChildPRID)
 	if childPR == nil {
-		switch row.TargetPRID {
-		case prA.ID:
-			childPR, parentPR = prA, prB
-		case prB.ID:
-			childPR, parentPR = prB, prA
+		if target := prByRole(row.TargetPRID); target != nil {
+			childPR = target
+			if prA != nil && childPR.ID == prA.ID {
+				parentPR = prB
+			} else {
+				parentPR = prA
+			}
 		}
 	}
 	if childPR != nil && !prEligibleForOverlap(childPR) {
@@ -680,33 +694,43 @@ func (s *Service) recoverHeldRetargetLocked(ctx context.Context, row *prOverlapR
 	if childPR == nil && !prEligibleForOverlap(prA) && !prEligibleForOverlap(prB) {
 		return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "one or both pull requests are no longer open/eligible")
 	}
-	projectID, err := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
+	projectID, err := s.attachedProject(ctx, s.db.R, row.ForgeID, row.Repo)
 	if err != nil {
-		s.log.WarnContext(ctx, "read project for PR overlap held-retarget recovery", "overlap", row.ID, "err", err)
+		return err
 	}
 	optOut := false
 	if projectID != 0 {
-		if proj, perr := s.projectByID(ctx, s.db.R, projectID); perr == nil && proj.Settings.NoPROverlapReconcile {
+		proj, perr := s.projectByID(ctx, s.db.R, projectID)
+		if perr != nil && !overlapPRNotFound(perr) {
+			return perr
+		}
+		if perr == nil && proj.Settings.NoPROverlapReconcile {
 			optOut = true
 		}
 	}
 	var f *Forge
 	if !optOut {
 		var ferr error
-		f, ferr = s.forgeByID(ctx, prA.ForgeID)
+		f, ferr = s.forgeByID(ctx, row.ForgeID)
 		if ferr != nil {
 			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge: "+ferr.Error(), true)
 		}
 	}
+	dispA := overlapDisplayPR(prA, row.LowPRID, row.ForgeID, row.Repo)
+	dispB := overlapDisplayPR(prB, row.HighPRID, row.ForgeID, row.Repo)
 	var parentID, childID int64
 	if parentPR != nil {
 		parentID = parentPR.ID
+	} else {
+		parentID = row.ParentPRID
 	}
 	if childPR != nil {
 		childID = childPR.ID
+	} else {
+		childID = row.ChildPRID
 	}
-	reason := cmp(row.OutcomeNote, fmt.Sprintf("stacked #%d and #%d with held protected-file changes; human review needed", prA.Number, prB.Number))
-	s.escalatePushedStack(ctx, f, projectID, snap, prA, prB, parentID, childID, row.Decision, reason)
+	reason := cmp(row.OutcomeNote, fmt.Sprintf("stacked %s and %s with held protected-file changes; human review needed", overlapPRRef(prA, row.LowPRID), overlapPRRef(prB, row.HighPRID)))
+	s.escalatePushedStack(ctx, f, projectID, snap, dispA, dispB, parentID, childID, row.Decision, reason)
 	if childPR != nil && (!prEligibleForOverlap(parentPR) || (parentPR != nil && childPR.BaseRef == parentPR.HeadRef)) {
 		if err := s.downgradeHeldRetargetToApply(ctx, row.ID, ""); err != nil {
 			s.log.WarnContext(ctx, "preserve held protected-file hold after recovery", "overlap", row.ID, "err", err)
@@ -1087,22 +1111,44 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		return
 	}
 
+	prA, prB, prErr := s.loadOverlapPRPair(ctx, s.db.R, row.LowPRID, row.HighPRID)
+	if prErr != nil {
+		if readFault(prErr) {
+			s.log.WarnContext(ctx, "read PRs for finished PR overlap job", "overlap", row.ID, "job", jobID, "err", prErr)
+		}
+		return
+	}
+
+	projectID, perr := s.attachedProject(ctx, s.db.R, row.ForgeID, row.Repo)
+	if perr != nil {
+		if readFault(perr) {
+			s.log.WarnContext(ctx, "read project for PR overlap reconciliation", "overlap", row.ID, "job", jobID, "err", perr)
+		}
+		return
+	}
+	projectOptedOut := false
+	if projectID != 0 {
+		proj, perr := s.projectByID(ctx, s.db.R, projectID)
+		if perr != nil && !overlapPRNotFound(perr) {
+			if readFault(perr) {
+				s.log.WarnContext(ctx, "read project settings for PR overlap reconciliation", "overlap", row.ID, "project", projectID, "err", perr)
+			}
+			return
+		}
+		if perr == nil && proj.Settings.NoPROverlapReconcile {
+			projectOptedOut = true
+		}
+	}
+
 	defer func() {
 		s.nudgeBabysit(row.LowPRID, false)
 		s.nudgeBabysit(row.HighPRID, false)
 	}()
 
-	prA, errA := s.prByID(ctx, s.db.R, row.LowPRID)
-	prB, errB := s.prByID(ctx, s.db.R, row.HighPRID)
-	if errA != nil || errB != nil {
-		s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusResolved, "one or both pull requests ended before reconciliation finished")
-		return
-	}
-
-	// Parse the runner result BEFORE any early exit (sibling PR ended, project
-	// opt-out, non-done state, invalid/deviating output, head/base changes, or
-	// forge errors) so the Stage-2 post-mutation safety invariant applies
-	// uniformly across every exit path (5572.1, 5572.2, c11163).
+	// Parse the runner result BEFORE any early exit (sibling PR deleted/ended,
+	// project opt-out, non-done state, invalid/deviating output, head/base
+	// changes, or forge errors) so the Stage-2 post-mutation safety invariant
+	// applies uniformly across every exit path (5572.1, 5572.2, 5575.1, c11163).
 	var parsed struct {
 		Answer     string          `json:"answer"`
 		Structured json.RawMessage `json:"structured"`
@@ -1125,24 +1171,19 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 	}
 	hasHeldProtected := parsed.HeldAll || strings.TrimSpace(parsed.HeldPatch) != ""
 
-	var checkedOutPR *PullRequest
-	switch row.TargetPRID {
-	case prA.ID:
-		checkedOutPR = prA
-	case prB.ID:
-		checkedOutPR = prB
-	}
-
-	projectID, perr := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
-	if perr != nil {
-		s.log.WarnContext(ctx, "read project for PR overlap reconciliation", "overlap", row.ID, "err", perr)
-	}
-	projectOptedOut := false
-	if projectID != 0 {
-		if proj, err := s.projectByID(ctx, s.db.R, projectID); err == nil && proj.Settings.NoPROverlapReconcile {
-			projectOptedOut = true
+	prByRole := func(id int64) *PullRequest {
+		if id == 0 {
+			return nil
 		}
+		if prA != nil && prA.ID == id {
+			return prA
+		}
+		if prB != nil && prB.ID == id {
+			return prB
+		}
+		return nil
 	}
+	checkedOutPR := prByRole(row.TargetPRID)
 
 	isStage2 := row.Stage == proverlap.StageApply &&
 		(row.Action == proverlap.ActionStack || row.Action == proverlap.ActionConsolidate)
@@ -1153,10 +1194,10 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 	if isStage2 {
 		switch row.Action {
 		case proverlap.ActionStack:
-			stackParent, stackChild = overlapStackPair(row, prA, prB)
+			stackParent, stackChild = prByRole(row.ParentPRID), prByRole(row.ChildPRID)
 			if stackChild == nil && checkedOutPR != nil {
 				stackChild = checkedOutPR
-				if stackChild.ID == prA.ID {
+				if prA != nil && stackChild.ID == prA.ID {
 					stackParent = prB
 				} else {
 					stackParent = prA
@@ -1164,14 +1205,10 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			stage2Target = stackChild
 		case proverlap.ActionConsolidate:
-			switch {
-			case row.KeepPRID == prA.ID && row.ClosePRID == prB.ID:
-				consKeep, consClose = prA, prB
-			case row.KeepPRID == prB.ID && row.ClosePRID == prA.ID:
-				consKeep, consClose = prB, prA
-			case checkedOutPR != nil:
+			consKeep, consClose = prByRole(row.KeepPRID), prByRole(row.ClosePRID)
+			if consKeep == nil && checkedOutPR != nil {
 				consKeep = checkedOutPR
-				if consKeep.ID == prA.ID {
+				if prA != nil && consKeep.ID == prA.ID {
 					consClose = prB
 				} else {
 					consClose = prA
@@ -1226,7 +1263,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 	// were NOT pushed, so a person must review them before the still-open target
 	// PR may merge. Check this BEFORE sibling-PR eligibility, project opt-out,
 	// or any non-done/invalid exit so a partial hold is never dropped (5572.1,
-	// 5567.1, c11163).
+	// 5567.1, 5575.1, c11163).
 	if isStage2 && hasHeldProtected {
 		if stage2Target != nil && !prEligibleForOverlap(stage2Target) {
 			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusResolved, "held pull request ended before reconciliation finished")
@@ -1237,7 +1274,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			return
 		}
 		held := row.Decision
-		if state == "done" {
+		if state == "done" && prA != nil && prB != nil {
 			if d, derr := proverlap.ParseDecision(parsed.Structured, parsed.Answer); derr == nil &&
 				proverlap.ValidateDecision(d, prToSummary(prA), prToSummary(prB)) == nil &&
 				stage2MatchesPlan(row, d, prA, prB) == nil {
@@ -1248,14 +1285,22 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		return
 	}
 
-	// Gate 2: One or both pull requests ended before reconciliation finished.
-	// If Stage-2 consolidation already pushed closePR's commits onto a still-open
-	// keepPR before closePR ended, hold keepPR for human review rather than
-	// silently dropping the hold.
+	// Gate 2: One or both pull requests ended (or were deleted) before
+	// reconciliation finished. If Stage-2 consolidation already pushed closePR's
+	// commits onto a still-open keepPR before closePR ended, hold keepPR for
+	// human review rather than silently dropping the hold.
 	if !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
 		if consolidatePushed {
+			closeID := row.ClosePRID
+			if closeID == 0 {
+				if consKeep.ID == row.LowPRID {
+					closeID = row.HighPRID
+				} else {
+					closeID = row.LowPRID
+				}
+			}
 			holdIncompleteConsolidatePush(row.Decision,
-				fmt.Sprintf("consolidated changes were pushed to #%d, but #%d ended before reconciliation finished; human review needed", consKeep.Number, consClose.Number))
+				fmt.Sprintf("consolidated changes were pushed to #%d, but %s ended before reconciliation finished; human review needed", consKeep.Number, overlapPRRef(consClose, closeID)))
 			return
 		}
 		s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusResolved, "one or both pull requests ended before reconciliation finished")
@@ -1567,7 +1612,18 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusFailed, "consolidate decision did not name valid PRs")
 			return
 		}
-		// Safety invariant: check agentSupersedeRule BEFORE pushing anything.
+		// Stage 2 finished on keepPR: NEVER close closePR (or escalate as a
+		// post-push consolidation hold) unless keepPR pushed cleanly!
+		if row.Stage == proverlap.StageApply {
+			checkedOutKeep := checkedOutPR != nil && checkedOutPR.ID == keepPR.ID
+			if !pushed || !checkedOutKeep {
+				s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusFailed,
+					fmt.Sprintf("consolidation did not push combined changes to #%d; #%d was left open", keepPR.Number, closePR.Number))
+				return
+			}
+		}
+		// Safety invariant: check agentSupersedeRule BEFORE pushing anything
+		// (in Stage 1) or before superseding (in Stage 2 after push).
 		// Automated consolidation never closes a person-authored PR; escalate cleanly.
 		if _, _, rule, rerr := s.prepareAgentSupersede(ctx, closePR); rerr != nil || rule.allows(closePR, []*PullRequest{keepPR}) != nil {
 			if owns, oerr := s.stillOwnsReconcileJob(ctx, row.ID, jobID); oerr != nil || !owns {
@@ -1604,15 +1660,6 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 					}
 				})
 			}
-			return
-		}
-
-		// Stage 2 finished on keepPR: NEVER close closePR unless keepPR pushed
-		// cleanly AND no protected-file changes were held back!
-		checkedOutKeep := checkedOutPR != nil && checkedOutPR.ID == keepPR.ID
-		if !pushed || !checkedOutKeep {
-			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusFailed,
-				fmt.Sprintf("consolidation did not push combined changes to #%d; #%d was left open", keepPR.Number, closePR.Number))
 			return
 		}
 
@@ -1768,29 +1815,37 @@ func (s *Service) holdStage2ProtectedLocked(ctx context.Context, row *prOverlapR
 		d = *dec
 	}
 	d.Action = row.Action
+	dispA := overlapDisplayPR(prA, row.LowPRID, row.ForgeID, row.Repo)
+	dispB := overlapDisplayPR(prB, row.HighPRID, row.ForgeID, row.Repo)
 	var f *Forge
 	var ferr error
 	if !projectOptedOut {
-		f, ferr = s.forgeByID(ctx, prA.ForgeID)
+		f, ferr = s.forgeByID(ctx, row.ForgeID)
 		if ferr != nil {
 			s.log.WarnContext(ctx, "read forge for held protected-file hold", "overlap", row.ID, "err", ferr)
 			f = nil
 		}
 	}
 	byNumber := func(n int) *PullRequest {
-		switch n {
-		case prA.Number:
+		if n <= 0 {
+			return nil
+		}
+		if prA != nil && prA.Number == n {
 			return prA
-		case prB.Number:
+		}
+		if prB != nil && prB.Number == n {
 			return prB
 		}
 		return nil
 	}
 	byID := func(id int64) *PullRequest {
-		switch id {
-		case prA.ID:
+		if id == 0 {
+			return nil
+		}
+		if prA != nil && prA.ID == id {
 			return prA
-		case prB.ID:
+		}
+		if prB != nil && prB.ID == id {
 			return prB
 		}
 		return nil
@@ -1802,18 +1857,29 @@ func (s *Service) holdStage2ProtectedLocked(ctx context.Context, row *prOverlapR
 
 	if row.Action == proverlap.ActionConsolidate {
 		keepPR, closePR := byID(row.KeepPRID), byID(row.ClosePRID)
-		if keepPR == nil || closePR == nil {
-			keepPR, closePR = byNumber(d.KeepPRNumber), byNumber(d.ClosePRNumber)
+		if keepPR == nil {
+			keepPR = byNumber(d.KeepPRNumber)
 		}
-		var keepID, closeID int64
+		if keepPR == nil {
+			keepPR = byID(row.TargetPRID)
+		}
+		if closePR == nil {
+			closePR = byNumber(d.ClosePRNumber)
+		}
+		keepID, closeID := row.KeepPRID, row.ClosePRID
+		if keepPR != nil {
+			keepID = keepPR.ID
+		}
+		if closePR != nil {
+			closeID = closePR.ID
+		}
 		reason := "consolidation held protected-file changes back; the pull requests were left open for human review" + suffix
-		if keepPR != nil && closePR != nil {
-			keepID, closeID = keepPR.ID, closePR.ID
-			reason = fmt.Sprintf("consolidation onto #%d held protected-file changes back; #%d was left open for human review%s", keepPR.Number, closePR.Number, suffix)
+		if keepPR != nil {
+			reason = fmt.Sprintf("consolidation onto #%d held protected-file changes back; %s was left open for human review%s", keepPR.Number, overlapPRRef(closePR, closeID), suffix)
 		}
 		d.NeedsHumanReason = cmp(d.NeedsHumanReason, reason)
-		reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d, false)
-		if s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &d, proverlap.StatusNeedsPerson, 0, 0, keepID, closeID, reqID, keepID, pushedSHA, reason, f != nil) && pushed && keepID != 0 && !projectOptedOut {
+		reqID := s.askAboutPROverlap(ctx, projectID, dispA, dispB, &d, false)
+		if s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, dispA, dispB, &d, proverlap.StatusNeedsPerson, 0, 0, keepID, closeID, reqID, keepID, pushedSHA, reason, f != nil) && pushed && keepPR != nil && !projectOptedOut {
 			s.refreshFromForge(ctx, keepID)
 			if pushedSHA == "" {
 				s.syncOverlapHeadSHA(ctx, row.ID, keepID, keepPR.HeadSHA)
@@ -1823,27 +1889,40 @@ func (s *Service) holdStage2ProtectedLocked(ctx context.Context, row *prOverlapR
 	}
 
 	parentPR, childPR := overlapStackPair(row, prA, prB)
-	if parentPR == nil || childPR == nil {
+	if childPR == nil {
+		childPR = byID(row.ChildPRID)
+	}
+	if parentPR == nil {
+		parentPR = byID(row.ParentPRID)
+	}
+	if parentPR == nil && childPR == nil {
 		parentPR, childPR = byNumber(d.ParentPRNumber), byNumber(d.ChildPRNumber)
 	}
-	if parentPR == nil || childPR == nil || parentPR.ID == childPR.ID {
+	if childPR == nil {
 		if child := byID(row.TargetPRID); child != nil {
-			childPR, parentPR = child, prA
-			if child.ID == prA.ID {
+			childPR = child
+			if prA != nil && child.ID == prA.ID {
 				parentPR = prB
+			} else {
+				parentPR = prA
 			}
 		}
 	}
-	if parentPR == nil || childPR == nil || parentPR.ID == childPR.ID {
+	if childPR == nil || (parentPR != nil && parentPR.ID == childPR.ID) {
 		reason := "stage-2 integration held protected-file changes back; human review needed" + suffix
 		d.NeedsHumanReason = cmp(d.NeedsHumanReason, reason)
-		reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d, false)
-		s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &d, proverlap.StatusNeedsPerson, 0, 0, 0, 0, reqID, 0, "", reason, f != nil)
+		reqID := s.askAboutPROverlap(ctx, projectID, dispA, dispB, &d, false)
+		s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, dispA, dispB, &d, proverlap.StatusNeedsPerson, 0, 0, 0, 0, reqID, 0, "", reason, f != nil)
 		return
 	}
+	parentID := row.ParentPRID
+	if parentPR != nil {
+		parentID = parentPR.ID
+	}
 	// Only attempt base retargeting when parentPR is still open/eligible; if
-	// parentPR already merged or closed, hold the still-open childPR directly in
-	// StageApply without attempting a doomed retarget onto an ended parent (5572.1).
+	// parentPR already merged, closed, or was deleted, hold the still-open
+	// childPR directly in StageApply without attempting a doomed retarget onto
+	// an ended parent (5572.1, 5575.1).
 	if pushed && prEligibleForOverlap(parentPR) && childPR.BaseRef != parentPR.HeadRef {
 		var rerr error
 		switch {
@@ -1859,7 +1938,7 @@ func (s *Service) holdStage2ProtectedLocked(ctx context.Context, row *prOverlapR
 		if rerr != nil {
 			note := fmt.Sprintf("stacked #%d onto #%d with held protected-file changes, and retargeting base to %s failed: %v%s",
 				childPR.Number, parentPR.Number, parentPR.HeadRef, rerr, suffix)
-			if s.parkOverlapRetargetStage(ctx, row.ID, jobID, proverlap.StageHeldRetarget, prA, prB, &d, parentPR.ID, childPR.ID, pushedSHA, s.now().Add(prReconcileRetryDelay), note) {
+			if s.parkOverlapRetargetStage(ctx, row.ID, jobID, proverlap.StageHeldRetarget, dispA, dispB, &d, parentPR.ID, childPR.ID, pushedSHA, s.now().Add(prReconcileRetryDelay), note) {
 				if !projectOptedOut {
 					s.refreshFromForge(ctx, childPR.ID)
 					if pushedSHA == "" {
@@ -1867,16 +1946,16 @@ func (s *Service) holdStage2ProtectedLocked(ctx context.Context, row *prOverlapR
 					}
 				}
 				if fresh, ferr := s.prOverlapByID(ctx, s.db.R, row.ID); ferr == nil && overlapHoldsPushedStack(fresh) {
-					s.escalatePushedStack(ctx, f, projectID, snapshotOf(fresh), prA, prB, parentPR.ID, childPR.ID, &d, note)
+					s.escalatePushedStack(ctx, f, projectID, snapshotOf(fresh), dispA, dispB, parentPR.ID, childPR.ID, &d, note)
 				}
 			}
 			return
 		}
 	}
-	reason := fmt.Sprintf("stacked #%d onto #%d, but protected-file changes were held and not pushed; human review needed%s", childPR.Number, parentPR.Number, suffix)
+	reason := fmt.Sprintf("stacked #%d onto %s, but protected-file changes were held and not pushed; human review needed%s", childPR.Number, overlapPRRef(parentPR, parentID), suffix)
 	d.NeedsHumanReason = cmp(d.NeedsHumanReason, reason)
-	reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d, false)
-	if s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &d, proverlap.StatusNeedsPerson, parentPR.ID, childPR.ID, 0, 0, reqID, childPR.ID, pushedSHA, reason, f != nil) && pushed && !projectOptedOut {
+	reqID := s.askAboutPROverlap(ctx, projectID, dispA, dispB, &d, false)
+	if s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, dispA, dispB, &d, proverlap.StatusNeedsPerson, parentID, childPR.ID, 0, 0, reqID, childPR.ID, pushedSHA, reason, f != nil) && pushed && !projectOptedOut {
 		s.refreshFromForge(ctx, childPR.ID)
 		if pushedSHA == "" {
 			s.syncOverlapHeadSHA(ctx, row.ID, childPR.ID, childPR.HeadSHA)
@@ -1898,6 +1977,8 @@ func (s *Service) holdIncompleteConsolidatePushLocked(ctx context.Context, row *
 		}
 		return
 	}
+	dispA := overlapDisplayPR(prA, row.LowPRID, row.ForgeID, row.Repo)
+	dispB := overlapDisplayPR(prB, row.HighPRID, row.ForgeID, row.Repo)
 	var d proverlap.ReconcileDecision
 	if dec != nil {
 		d = *dec
@@ -1911,24 +1992,24 @@ func (s *Service) holdIncompleteConsolidatePushLocked(ctx context.Context, row *
 	if closePR != nil {
 		d.ClosePRNumber = closePR.Number
 	}
-	d.Summary = cmp(d.Summary, fmt.Sprintf("Consolidate #%d and #%d", prA.Number, prB.Number))
+	d.Summary = cmp(d.Summary, fmt.Sprintf("Consolidate %s and %s", overlapPRRef(prA, row.LowPRID), overlapPRRef(prB, row.HighPRID)))
 	d.NeedsHumanReason = cmp(note, d.NeedsHumanReason)
 
 	var f *Forge
 	if !projectOptedOut {
-		if fg, ferr := s.forgeByID(ctx, prA.ForgeID); ferr == nil {
+		if fg, ferr := s.forgeByID(ctx, row.ForgeID); ferr == nil {
 			f = fg
 		}
 	}
-	var keepID, closeID int64
+	keepID, closeID := row.KeepPRID, row.ClosePRID
 	if keepPR != nil {
 		keepID = keepPR.ID
 	}
 	if closePR != nil {
 		closeID = closePR.ID
 	}
-	reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d, false)
-	if s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &d, proverlap.StatusNeedsPerson, 0, 0, keepID, closeID, reqID, keepID, pushedSHA, note, f != nil) && keepID != 0 && !projectOptedOut {
+	reqID := s.askAboutPROverlap(ctx, projectID, dispA, dispB, &d, false)
+	if s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, dispA, dispB, &d, proverlap.StatusNeedsPerson, 0, 0, keepID, closeID, reqID, keepID, pushedSHA, note, f != nil) && keepPR != nil && !projectOptedOut {
 		s.refreshFromForge(ctx, keepID)
 		if pushedSHA == "" {
 			s.syncOverlapHeadSHA(ctx, row.ID, keepID, keepPR.HeadSHA)
@@ -2064,11 +2145,15 @@ func (s *Service) finalizeReconciliationCAS(ctx context.Context, f *Forge, proje
 			return nil
 		}
 		committed = true
+		auditPR := prA
+		if auditPR.Number == 0 && prB.Number > 0 {
+			auditPR = prB
+		}
 		t.audit(AuditEntry{
 			Action: "pr.reconcile", Category: AuditControl, ProjectID: projectID,
-			TargetType: "pr", TargetID: prA.ID, Target: fmt.Sprintf("%s#%d", prA.Repo, prA.Number),
-			URL: prA.URL, Actor: "pr overlap reconciliation",
-			Detail: fmt.Sprintf("reconciled #%d and #%d (%s): %s", prA.Number, prB.Number, dec.Action, excerpt(outcomeNote, 200)),
+			TargetType: "pr", TargetID: auditPR.ID, Target: fmt.Sprintf("%s%s", auditPR.Repo, overlapPRRef(auditPR, auditPR.ID)),
+			URL: auditPR.URL, Actor: "pr overlap reconciliation",
+			Detail: fmt.Sprintf("reconciled %s and %s (%s): %s", overlapPRRef(prA, prA.ID), overlapPRRef(prB, prB.ID), dec.Action, excerpt(outcomeNote, 200)),
 		})
 		t.emit(&Event{
 			Kind: EvPRReconciled, ProjectID: projectID, New: status,
@@ -2098,6 +2183,9 @@ func (s *Service) finalizeReconciliationCAS(ctx context.Context, f *Forge, proje
 				}
 			}
 			for _, pr := range targets {
+				if pr == nil || pr.Number <= 0 {
+					continue
+				}
 				if c, cerr := prc.PostPRComment(ctx, f, pr.Repo, pr.Number, body); cerr == nil {
 					s.noteOwnComment(ctx, pr.ID, c, 0, "", "")
 				}

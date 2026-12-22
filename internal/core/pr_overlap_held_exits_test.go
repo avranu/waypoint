@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -543,6 +545,289 @@ func TestPROverlapProjectOptOutPreservesPostPushHolds(t *testing.T) {
 		}
 		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(406)); err != nil || why != "" {
 			t.Fatalf("unpushed Stage-2 opt-out left hold on #406: why=%q err=%v", why, err)
+		}
+	})
+}
+
+// 5575.1: A transient DB read error on pull_requests or project_repos during
+// Stage-2 completion must NOT resolve the overlap or clear runner_job_id; the
+// target PR keeps its merge hold and CheckPROverlaps recovers the finished job
+// once the read succeeds.
+func TestPROverlapStage2CompletionReadFaultPreservesHoldAndRecovers(t *testing.T) {
+	const patch = "diff --git a/AGENTS.md b/AGENTS.md\n+rule\n"
+
+	for _, tc := range []struct {
+		name       string
+		parentNum  int
+		childNum   int
+		action     string
+		holdNum    int
+		breakTbl   string
+		result     func(dec PROverlapDecision) map[string]any
+		wantStatus string
+	}{
+		{
+			name:      "stack/held_all_pull_requests_fault",
+			parentNum: 410, childNum: 411, action: PROverlapActionStack, holdNum: 411, breakTbl: "pull_requests",
+			result: func(dec PROverlapDecision) map[string]any {
+				return map[string]any{"structured": dec, "pushed": false, "held_all": true, "held_patch": patch}
+			},
+			wantStatus: PROverlapStatusNeedsPerson,
+		},
+		{
+			name:      "stack/pushed_held_patch_pull_requests_fault",
+			parentNum: 412, childNum: 413, action: PROverlapActionStack, holdNum: 413, breakTbl: "pull_requests",
+			result: func(dec PROverlapDecision) map[string]any {
+				return map[string]any{"structured": dec, "pushed": true, "commit": "413pushed", "commits": []string{"413pushed"}, "held_all": false, "held_patch": patch}
+			},
+			wantStatus: PROverlapStatusNeedsPerson,
+		},
+		{
+			name:      "consolidate/pushed_pull_requests_fault",
+			parentNum: 414, childNum: 415, action: PROverlapActionConsolidate, holdNum: 414, breakTbl: "pull_requests",
+			result: func(dec PROverlapDecision) map[string]any {
+				// Supersede will fail or be incomplete — use malformed output so post-push hold stays needs_person.
+				return map[string]any{"answer": "no json", "pushed": true, "commit": "414pushed", "commits": []string{"414pushed"}}
+			},
+			wantStatus: PROverlapStatusNeedsPerson,
+		},
+		{
+			name:      "stack/held_patch_project_repos_fault",
+			parentNum: 416, childNum: 417, action: PROverlapActionStack, holdNum: 417, breakTbl: "project_repos",
+			result: func(dec PROverlapDecision) map[string]any {
+				return map[string]any{"structured": dec, "pushed": true, "commit": "417pushed", "commits": []string{"417pushed"}, "held_all": false, "held_patch": patch}
+			},
+			wantStatus: PROverlapStatusNeedsPerson,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be, job, dec := stage2OverlapSetup(t, tc.parentNum, tc.childNum, tc.action)
+			raw, err := json.Marshal(tc.result(dec))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Mark the runner job done in SQLite without firing the completion
+			// event yet, then invoke handleReconcileJobFinished while the table
+			// is broken to simulate a transient read fault on completion.
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ?, finished_at = ? WHERE id = ?`,
+				string(raw), be.clockNow().UnixMilli(), job); err != nil {
+				t.Fatal(err)
+			}
+			restore := be.breakTable(tc.breakTbl)
+			be.s.handleReconcileJobFinished(be.ctx, job)
+			restore()
+
+			var status string
+			var jobID int64
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, coalesce(runner_job_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&status, &jobID); err != nil {
+				t.Fatal(err)
+			}
+			if status != PROverlapStatusApplying || jobID != job {
+				t.Fatalf("5575.1: read fault on %s mutated overlap to status=%q job=%d, want applying with job=%d", tc.breakTbl, status, jobID, job)
+			}
+			if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(tc.holdNum)); err != nil || why == "" {
+				t.Fatalf("5575.1: PR #%d lost merge hold after transient %s read fault: why=%q err=%v", tc.holdNum, tc.breakTbl, why, err)
+			}
+
+			// Next periodic sweep recovers the finished job cleanly now that the DB is readable.
+			be.s.CheckPROverlaps(be.ctx)
+			be.s.Wait()
+			var reqID int64
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, coalesce(runner_job_id, 0), coalesce(request_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&status, &jobID, &reqID); err != nil {
+				t.Fatal(err)
+			}
+			if status != tc.wantStatus || jobID != 0 || reqID == 0 {
+				t.Fatalf("5575.1: after recovery status=%q job=%d req=%d, want %q with job=0 and request", status, jobID, reqID, tc.wantStatus)
+			}
+			if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(tc.holdNum)); err != nil || why == "" {
+				t.Fatalf("5575.1: PR #%d lost merge hold after recovery: why=%q err=%v", tc.holdNum, why, err)
+			}
+		})
+	}
+}
+
+// 5575.2: Stale cleanup and non-overlapping cleanup must treat transient
+// pull_requests read errors (and cancelled contexts) as aborted reads, never as
+// ended/deleted PRs that drop Stage-2 holds or cancel running jobs.
+func TestPROverlapStaleCleanupReadFaultPreservesHoldsAndJobs(t *testing.T) {
+	t.Run("held_retarget_needs_person", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		ovID, reqID := heldRetargetNeedsPerson(t, be, 420, 421)
+		childPR := be.pr(421)
+
+		restore := be.breakTable("pull_requests")
+		be.s.resolveStaleOverlapsForPR(be.ctx, childPR)
+		restore()
+
+		var status, stage string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage FROM pr_overlaps WHERE id = ?`, ovID).Scan(&status, &stage); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusNeedsPerson || stage != proverlap.StageHeldRetarget {
+			t.Fatalf("5575.2: transient read error dropped StageHeldRetarget hold: status=%q stage=%q", status, stage)
+		}
+		var reqState string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM requests WHERE id = ?`, reqID).Scan(&reqState); err != nil {
+			t.Fatal(err)
+		}
+		if reqState != RequestOpen {
+			t.Fatalf("5575.2: escalation request #%d closed on transient read error: state=%q", reqID, reqState)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(421)); err != nil || why == "" {
+			t.Fatalf("5575.2: child #421 lost merge hold after transient read error: why=%q err=%v", why, err)
+		}
+	})
+
+	t.Run("stage_apply_needs_person", func(t *testing.T) {
+		const patch = "diff --git a/AGENTS.md b/AGENTS.md\n+rule\n"
+		be, job, dec := stage2OverlapSetup(t, 422, 423, PROverlapActionStack)
+		be.endRound(job, "done", "", map[string]any{
+			"structured": dec, "pushed": true, "commit": "423pushed", "commits": []string{"423pushed"},
+			"held_all": false, "held_patch": patch,
+		})
+		childPR := be.pr(423)
+
+		restore := be.breakTable("pull_requests")
+		be.s.resolveStaleOverlapsForPR(be.ctx, childPR)
+		restore()
+
+		var status, stage string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, stage FROM pr_overlaps LIMIT 1`).Scan(&status, &stage); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusNeedsPerson || stage != proverlap.StageApply {
+			t.Fatalf("5575.2: transient read error dropped StageApply/NeedsPerson hold: status=%q stage=%q", status, stage)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(423)); err != nil || why == "" {
+			t.Fatalf("5575.2: child #423 lost merge hold after transient read error: why=%q err=%v", why, err)
+		}
+	})
+
+	t.Run("stage_apply_active_job", func(t *testing.T) {
+		be, job, _ := stage2OverlapSetup(t, 424, 425, PROverlapActionStack)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, job); err != nil {
+			t.Fatal(err)
+		}
+		childPR := be.pr(425)
+
+		restore := be.breakTable("pull_requests")
+		be.s.resolveStaleOverlapsForPR(be.ctx, childPR)
+		restore()
+
+		var status, jState string
+		var jobID int64
+		var cancelReq int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, coalesce(runner_job_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&status, &jobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state, cancel_requested FROM runner_jobs WHERE id = ?`, job).Scan(&jState, &cancelReq); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusApplying || jobID != job || jState != "running" || cancelReq != 0 {
+			t.Fatalf("5575.2: transient read error corrupted active Stage-2 job: status=%q job=%d jState=%q cancel=%d", status, jobID, jState, cancelReq)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(425)); err != nil || why == "" {
+			t.Fatalf("5575.2: child #425 lost merge hold after transient read error: why=%q err=%v", why, err)
+		}
+	})
+
+	t.Run("non_overlapping_cleanup_canceled_context", func(t *testing.T) {
+		be, job, _ := stage2OverlapSetup(t, 426, 427, PROverlapActionConsolidate)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, job); err != nil {
+			t.Fatal(err)
+		}
+		lowID, highID := be.pr(426).ID, be.pr(427).ID
+		if highID < lowID {
+			lowID, highID = highID, lowID
+		}
+		canceled, cancel := context.WithCancel(be.ctx)
+		cancel()
+		be.s.resolveOverlapPairIfNoLongerOverlapping(canceled, lowID, highID, "no overlap")
+
+		var status, jState string
+		var jobID int64
+		var cancelReq int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, coalesce(runner_job_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&status, &jobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state, cancel_requested FROM runner_jobs WHERE id = ?`, job).Scan(&jState, &cancelReq); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusApplying || jobID != job || jState != "running" || cancelReq != 0 {
+			t.Fatalf("5575.2: canceled context corrupted active Stage-2 job: status=%q job=%d jState=%q cancel=%d", status, jobID, jState, cancelReq)
+		}
+	})
+}
+
+// 5575.3: A clean pre-push Stage-2 ActionEscalate (pushed=false, no held
+// protected-file edits) is NOT a post-push hold: enabling NoPROverlapReconcile
+// must release its merge hold and suppress re-filing escalation requests.
+func TestPROverlapProjectOptOutReleasesCleanStage2Escalate(t *testing.T) {
+	t.Run("clean_stage2_escalate_released_on_optout", func(t *testing.T) {
+		be, job, _ := stage2OverlapSetup(t, 430, 431, PROverlapActionStack)
+		be.endRound(job, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionEscalate, NeedsHumanReason: "incompatible architectures",
+				GoalAlignment: "conflict", ArchitecturePlan: "needs person", Summary: "cannot merge cleanly",
+			},
+			"pushed": false,
+		})
+
+		var ovID int64
+		var status, stage, action string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, status, stage, action FROM pr_overlaps LIMIT 1`).Scan(&ovID, &status, &stage, &action); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusNeedsPerson || stage != proverlap.StageApply || action != PROverlapActionEscalate {
+			t.Fatalf("setup: status=%q stage=%q action=%q, want needs_person/apply/escalate", status, stage, action)
+		}
+		// While opted in, both PRs are held.
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(430)); err != nil || why == "" {
+			t.Fatalf("expected parent #430 held before opt-out: why=%q err=%v", why, err)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(431)); err != nil || why == "" {
+			t.Fatalf("expected child #431 held before opt-out: why=%q err=%v", why, err)
+		}
+
+		// Opt out and clear request_id to simulate a missing/auto-closed request.
+		be.setPROverlapReconcile(false)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET request_id = NULL, next_retry_at = NULL WHERE id = ?`, ovID); err != nil {
+			t.Fatal(err)
+		}
+
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(430)); err != nil || why != "" {
+			t.Fatalf("5575.3: parent #430 still held after NoPROverlapReconcile=true on clean Stage-2 escalate: why=%q err=%v", why, err)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(431)); err != nil || why != "" {
+			t.Fatalf("5575.3: child #431 still held after NoPROverlapReconcile=true on clean Stage-2 escalate: why=%q err=%v", why, err)
+		}
+
+		be.s.ensureOverlapEscalationRequest(be.ctx, ovID)
+		var reqID int64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT coalesce(request_id, 0) FROM pr_overlaps WHERE id = ?`, ovID).Scan(&reqID); err != nil {
+			t.Fatal(err)
+		}
+		if reqID != 0 {
+			t.Fatalf("5575.3: ensureOverlapEscalationRequest filed request #%d despite NoPROverlapReconcile=true on clean Stage-2 escalate", reqID)
+		}
+	})
+
+	t.Run("unpushed_stage2_consolidate_supersede_refusal_fails_not_postpush_hold", func(t *testing.T) {
+		be, job, dec := stage2OverlapSetup(t, 432, 433, PROverlapActionConsolidate)
+		// Simulate closePR becoming person-authored before Stage 2 finishes, while Stage 2 pushed nothing.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET author = 'human-dev', agent = '' WHERE id = ?`, be.pr(433).ID); err != nil {
+			t.Fatal(err)
+		}
+		be.endRound(job, "done", "", map[string]any{
+			"structured": dec,
+			"pushed":     false,
+		})
+		var status string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status FROM pr_overlaps LIMIT 1`).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status != PROverlapStatusFailed {
+			t.Fatalf("5575.3: unpushed Stage-2 consolidation with supersede refusal got status=%q, want failed (not a phantom post-push hold)", status)
 		}
 	})
 }
