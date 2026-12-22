@@ -735,10 +735,14 @@ func countByRules(body string) (items []WorkIssue, ok bool) {
 var (
 	structuredHeadingRE = lazyre.New(`(?i)^(?:#{1,4}\s+|\*{2}|__)?\s*(fixed|resolved|addressed|rejected|dismissed|false positives?|not issues?|open|deferred|remaining|unfixed)\s*(?:\*{2}|__)?\s*:?\s*$`)
 	structuredIntroRE   = lazyre.New(`(?i)^(?:#{1,4}\s+|\*{2}|__)?\s*(?:adversarial\s+)?(?:review|summary|overview|findings|issues|results?)\s*(?:\*{2}|__)?\s*:?\s*$`)
-	structuredBulletRE  = lazyre.New(`^\s*(?:[-*•]|\d+[.)])\s+(.+)$`)
-	structuredTagRE     = lazyre.New(`(?i)^(?:\[(fixed|resolved|addressed|rejected|dismissed|open|deferred)\]|\*{2}(fixed|resolved|addressed|rejected|dismissed|open|deferred)\*{2}|(fixed|resolved|addressed|rejected|dismissed|open|deferred))\s*[:\-–—]\s*(.+)$`)
-	structuredNoneRE    = lazyre.New(`(?i)^(?:none|nothing|n/a|no issues?(?: found| left| remaining)?)\.?$`)
-	structuredFileRE    = lazyre.New("(?:`([A-Za-z0-9_./-]+\\.[A-Za-z0-9]+)(?::\\d+(?:-\\d+)?)?`|^([A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+\\.[A-Za-z0-9]+)(?::\\d+(?:-\\d+)?)?\\s*[:\\-–—])")
+	structuredBulletRE  = lazyre.New(`^(?:[-*•]|\d+[.)])\s+(.+)$`)
+	structuredIndentRE  = lazyre.New(`^(?:\t|  +)(?:[-*•]|\d+[.)])\s+`)
+	// Bare outcome tags require a colon (e.g. "Fixed: ...") so hyphenated terms
+	// like "Open-redirect" or "Fixed-size" are never misread as outcome tags
+	// (Audit #5630.4). Bracketed and bold tags also accept dash separators.
+	structuredTagRE  = lazyre.New(`(?i)^(?:(?:\[(fixed|resolved|addressed|rejected|dismissed|open|deferred)\]|\*{2}(fixed|resolved|addressed|rejected|dismissed|open|deferred)\*{2})\s*[:\-–—]|(fixed|resolved|addressed|rejected|dismissed|open|deferred)\s*:)\s*(.+)$`)
+	structuredNoneRE = lazyre.New(`(?i)^(?:none|nothing|n/a|no\s+(?:(?:open|fixed|rejected|remaining|deferred|new|further)\s+)?(?:issues?|findings?|items?))(?:\s+(?:found|left|remaining|deferred|open|to\s+fix))?\.?$`)
+	structuredFileRE = lazyre.New("(?:`([A-Za-z0-9_./-]+\\.[A-Za-z0-9]+)(?::\\d+(?:-\\d+)?)?`|^([A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+\\.[A-Za-z0-9]+)(?::\\d+(?:-\\d+)?)?\\s*[:\\-–—])")
 )
 
 func normalizeStructuredOutcome(raw string) string {
@@ -783,7 +787,13 @@ func parseStructuredWorkReport(body string) ([]WorkIssue, bool) {
 		if structuredIntroRE.MatchString(line) && !sawOutcome {
 			continue
 		}
-		if m := structuredBulletRE.FindStringSubmatch(rawLine); m != nil {
+		if structuredIndentRE.MatchString(rawLine) {
+			// Indented sub-bullets carry supporting details under a finding;
+			// fall back to the LLM so sub-bullets never inflate finding counts
+			// (Audit #5630.5).
+			return nil, false
+		}
+		if m := structuredBulletRE.FindStringSubmatch(strings.TrimLeft(rawLine, " ")); m != nil {
 			text := strings.TrimSpace(m[1])
 			outcome := section
 			if tm := structuredTagRE.FindStringSubmatch(text); tm != nil {

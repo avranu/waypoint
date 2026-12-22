@@ -1676,7 +1676,7 @@ func (s *Service) tryFallbackPeriodicVerify(
 	if s.LLM != nil {
 		loadPeriodicReviewSchemas()
 		var vRaw json.RawMessage
-		_, vErr := s.runPeriodicGatewayAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
+		_, vErr := s.runPeriodicFallbackAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
 			"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
 			vPrompt, periodicVerifySchema, &vRaw)
 		if vErr == nil {

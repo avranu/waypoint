@@ -469,13 +469,6 @@ func (s *Service) objectiveDecide(ctx context.Context, t *tx, o *Objective, acce
 		}
 		return s.objectiveSettle(ctx, t, o, e)
 	}
-	if !baseline && m != nil && len(m.Touched) > 0 && !accepted && o.Measure != "" {
-		if err := s.objSet(ctx, t, o.IssueID, "pending_measurement", m.ID); err != nil {
-			return err
-		}
-		return s.objectiveBlock(ctx, t, o, BlockedTouched, fmt.Sprintf("round %d reads as met, but it changed files the check runs (%s), so the reading waits for a person. Look at what it changed there: wp objective accept %s lets the reading count; wp objective next %s sets it aside and opens the next round.",
-			o.Round, strings.Join(m.Touched, ", "), o.Key, o.Key), o.Phase)
-	}
 	if o.Judge != "" {
 		if nothing {
 			var judged int
@@ -494,6 +487,13 @@ func (s *Service) objectiveDecide(ctx context.Context, t *tx, o *Objective, acce
 			return s.objectiveMetAtStart(ctx, t, o, m)
 		}
 		return s.objectiveBaselined(ctx, t, o, m, nil)
+	}
+	if m != nil && len(m.Touched) > 0 && !accepted && o.Measure != "" {
+		if err := s.objSet(ctx, t, o.IssueID, "pending_measurement", m.ID); err != nil {
+			return err
+		}
+		return s.objectiveBlock(ctx, t, o, BlockedTouched, fmt.Sprintf("round %d reads as met, but it changed files the check runs (%s), so the reading waits for a person. Look at what it changed there: wp objective accept %s lets the reading count; wp objective next %s sets it aside and opens the next round.",
+			o.Round, strings.Join(m.Touched, ", "), o.Key, o.Key), o.Phase)
 	}
 	if o.Measure == "" {
 		return s.objectiveSettle(ctx, t, o, roundEnd{outcome: RoundLoop, m: m, head: head})

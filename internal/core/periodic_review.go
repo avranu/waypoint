@@ -1139,7 +1139,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 		}
 		loadPeriodicReviewSchemas()
 		var outRaw json.RawMessage
-		modelName, aiErr := s.runPeriodicGatewayAI(ctx, "periodic_review", []string{"automation"},
+		modelName, aiErr := s.runPeriodicFallbackAI(ctx, "periodic_review", []string{"automation"},
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
 			gwPrompt, periodicReviewSchema, &outRaw)
 		if aiErr == nil {
@@ -1372,7 +1372,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		rec.RunnerJobID = nil
 		loadPeriodicReviewSchemas()
 		var outRaw json.RawMessage
-		modelName, aiErr := s.runPeriodicGatewayAI(ctx, "periodic_review", []string{"automation"},
+		modelName, aiErr := s.runPeriodicFallbackAI(ctx, "periodic_review", []string{"automation"},
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
 			gwPrompt, periodicReviewSchema, &outRaw)
 		if aiErr == nil {
@@ -1583,7 +1583,7 @@ func (s *Service) finishPrimaryReview(
 		if s.LLM != nil {
 			loadPeriodicReviewSchemas()
 			var vRaw json.RawMessage
-			_, vErr := s.runPeriodicGatewayAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
+			_, vErr := s.runPeriodicFallbackAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
 				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
 				vPrompt, periodicVerifySchema, &vRaw)
 			if vErr == nil {
@@ -2910,13 +2910,13 @@ func renderVerificationMarkdown(v periodicreview.VerificationReport) string {
 	return b.String()
 }
 
-// runPeriodicGatewayAI invokes the first configured model chain from
+// runPeriodicFallbackAI invokes the first configured model chain from
 // chainTasks while attributing ai_calls telemetry to task (e.g.
 // "periodic_review" or "periodic_verify") instead of conflating calls under
 // "automation" or PR "verify_review".
-func (s *Service) runPeriodicGatewayAI(ctx context.Context, task string, chainTasks []string, system, prompt string, schema map[string]any, out any) (string, error) {
+func (s *Service) runPeriodicFallbackAI(ctx context.Context, task string, chainTasks []string, system, prompt string, schema map[string]any, out any) (string, error) {
 	var lastErr error
-	for _, ct := range chainTasks {
+	for i, ct := range chainTasks {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -2933,6 +2933,9 @@ func (s *Service) runPeriodicGatewayAI(ctx context.Context, task string, chainTa
 			return model, nil
 		}
 		lastErr = err
+		if i+1 < len(chainTasks) && ctx.Err() == nil {
+			s.log.WarnContext(ctx, "periodic fallback chain failed; trying next task chain", "task", task, "failed_chain", ct, "next_chain", chainTasks[i+1], "err", err)
+		}
 	}
 	if lastErr != nil {
 		return "", lastErr

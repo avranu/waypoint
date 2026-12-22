@@ -175,10 +175,17 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 		if s.nowMS()-created > prBodyPublishWithin.Milliseconds() {
 			return finish("skipped", "not published: written too long after the pull request opened")
 		}
-		if summary == "" || strings.Count(body, summary) != 1 {
-			return finish("skipped", "not published: the Summary text isn't found once in the description")
+		if note := prBodySummaryAnchorNote(body, summary); note != "" {
+			return finish("skipped", note)
 		}
-		if pr, err := s.prByID(ctx, s.db.R, prID); err == nil && pr.State != "open" && pr.State != "draft" {
+		pr, perr := s.prByID(ctx, s.db.R, prID)
+		if perr != nil {
+			if errors.Is(perr, ErrNotFound) {
+				return finish("skipped", "not published: "+perr.Error())
+			}
+			return perr
+		}
+		if pr.State != "open" && pr.State != "draft" {
 			return finish("skipped", "not published: the pull request is "+pr.State)
 		}
 	}
@@ -229,8 +236,8 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 		return nil
 	}
 	var note string
-	if n := strings.Count(body, summary); summary == "" || n != 1 {
-		note = "not published: the Summary text isn't found once in the description"
+	if n := prBodySummaryAnchorNote(body, summary); n != "" {
+		note = n
 	} else {
 		note = s.publishPRBody(ctx, prID, created, body, strings.Replace(body, summary, got, 1), missing)
 	}
@@ -240,6 +247,13 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 	}
 	_, err = s.db.W.ExecContext(ctx, `UPDATE pr_bodies SET used = ?, note = ? WHERE id = ?`, used, note, id)
 	return err
+}
+
+func prBodySummaryAnchorNote(body, summary string) string {
+	if summary == "" || strings.Count(body, summary) != 1 {
+		return "not published: the Summary text isn't found once in the description"
+	}
+	return ""
 }
 
 // publishPRBody puts the model's description on the forge; what it says is

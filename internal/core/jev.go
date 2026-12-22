@@ -307,7 +307,14 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
 			return nil, "", &aiWaitError{until: until, why: "busy"}
 		}
-		if isJevOutageError(err) && s.noteJevFailure(id) >= jevFailThreshold {
+		if !isJevOutageError(err) {
+			// A non-outage error (e.g. malformed answer or 400 validation) broke
+			// the consecutive outage streak; reset so non-consecutive outages
+			// never trip the breaker (Audit #5630.8).
+			s.resetJevFailures(id)
+			return nil, "", err
+		}
+		if s.noteJevFailure(id) >= jevFailThreshold {
 			s.resetJevFailures(id)
 			until := s.now().Add(jevFailCooldown)
 			if hasFallback {

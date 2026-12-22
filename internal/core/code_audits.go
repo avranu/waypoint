@@ -4801,6 +4801,12 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 					return err
 				}
 			}
+			if records[r].unchanged {
+				// Already rejected: leave existing note, evidence, decided_by,
+				// decided_agent, decided_at, and model provenance untouched so
+				// an idempotent agent re-mark cannot overwrite prior provenance.
+				continue
+			}
 			res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = ?, note = CASE WHEN ? = '' THEN note ELSE ? END, issue_id = CASE WHEN ? IS NOT NULL THEN ? WHEN ? = 'confirmed' THEN NULL ELSE issue_id END,
 				decided_by = ?, decided_agent = ?, decided_at = CASE WHEN state = 'fixed' AND ? = 'fixed' AND decided_at IS NOT NULL THEN decided_at ELSE ? END, evidence = ?, decided_model = ?, decided_effort = ?, decided_strength = ? WHERE audit_id = ? AND ordinal = ?`,
 				state, note, note, issueID, issueID, state, by, decidedAgent, state, s.nowMS(), evidence, records[r].model, records[r].effort, records[r].strength, r.audit, r.n)

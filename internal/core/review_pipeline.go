@@ -410,46 +410,14 @@ func (s *Service) verifyNewIn(ctx context.Context, chain []ChainModel, hf *headF
 		}
 		diffOf[fd.path] = d
 	}
-	// When verifying through an OpenLLMs gateway that honors exclude lists,
-	// partition items by their reviewer set before packing prompt batches so a
-	// mixed-reviewer PR never combines unrelated gateway exclude lists in one
-	// verify_review call (avoiding multi-attempt over-exclusion retries). For
-	// direct non-gateway chains, keep all items packed together into fewer calls.
-	gwEx := s.gatewayWith(ctx, GatewayExclude)
-	partitionByReviewer := gwEx != 0 && slices.ContainsFunc(chain, func(c ChainModel) bool { return c.ProviderID == gwEx })
 	var batches [][]item
-	if partitionByReviewer {
-		var groupKeys []string
-		grouped := map[string][]item{}
-		for _, it := range items {
-			revs := slices.Clone(reviewersOf(found[it.n]))
-			slices.Sort(revs)
-			key := strings.Join(revs, "\x00")
-			if _, seen := grouped[key]; !seen {
-				groupKeys = append(groupKeys, key)
-			}
-			grouped[key] = append(grouped[key], it)
+	size := 0
+	for _, it := range items {
+		if len(batches) == 0 || size+len(it.text)+len(diffOf[it.path]) > verifyNewPrompt {
+			batches, size = append(batches, nil), 0
 		}
-		for _, key := range groupKeys {
-			size := 0
-			firstInGroup := true
-			for _, it := range grouped[key] {
-				if firstInGroup || size+len(it.text)+len(diffOf[it.path]) > verifyNewPrompt {
-					batches, size, firstInGroup = append(batches, nil), 0, false
-				}
-				batches[len(batches)-1] = append(batches[len(batches)-1], it)
-				size += len(it.text) + len(diffOf[it.path])
-			}
-		}
-	} else {
-		size := 0
-		for _, it := range items {
-			if len(batches) == 0 || size+len(it.text)+len(diffOf[it.path]) > verifyNewPrompt {
-				batches, size = append(batches, nil), 0
-			}
-			batches[len(batches)-1] = append(batches[len(batches)-1], it)
-			size += len(it.text) + len(diffOf[it.path])
-		}
+		batches[len(batches)-1] = append(batches[len(batches)-1], it)
+		size += len(it.text) + len(diffOf[it.path])
 	}
 	type verdict struct {
 		N        int    `json:"n"`

@@ -1669,6 +1669,15 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if err := checkDiffRef("pull request diff ref is not at %s yet; will retry"); err != nil {
 		return res, err
 	}
+	// Run fix_check after confirming the diff ref is at fp.HeadSHA (so stale-ref
+	// retries and superseded pushes never waste LLM calls) and BEFORE PRDiff so
+	// oversized PR diffs (errDiffTooLarge) still resolve fixed open findings
+	// using FileAt (Audit #5630.3).
+	var verified verifyOutcome
+	if len(sr.findings) > 0 {
+		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
+		res.log = append(res.log, verified.log...)
+	}
 	diff, err := cl.PRDiff(ctx, f, pr.Repo, fp)
 	if errors.Is(err, errDiffTooLarge) {
 		return res, &errSkip{diffTooLargeSummary}
@@ -1677,15 +1686,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	if err := checkDiffRef("pull request diff ref changed while reading %s; will retry"); err != nil {
 		return res, err
-	}
-	// Run fix_check only after the PR diff ref is confirmed at fp.HeadSHA and
-	// readable, so retries on stale refs or errDiffTooLarge skips never waste
-	// multi-turn fix_check calls. Still runs before len(files) == 0 so reverted
-	// PR diffs can resolve earlier open findings.
-	var verified verifyOutcome
-	if len(sr.findings) > 0 {
-		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
-		res.log = append(res.log, verified.log...)
 	}
 	private, err := s.privatePaths(ctx, cl, f, pr.Repo, fp.HeadSHA, cmp(fp.BaseRef, pr.BaseRef))
 	if err != nil {

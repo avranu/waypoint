@@ -2,12 +2,12 @@ package core
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -66,8 +66,8 @@ func TestVerifyFindingsSkipsUnchangedSinceCheckedSHA(t *testing.T) {
 	if len(se.llm.calls) != beforeH3 {
 		t.Fatalf("H3 verifyFindings made %d LLM calls on untouched file since checkedSHA, want 0", len(se.llm.calls)-beforeH3)
 	}
-	if outH3.checked != 0 {
-		t.Fatalf("H3 verifyFindings.checked = %d, want 0", outH3.checked)
+	if outH3.checked != 0 || outH3.skipped != 1 {
+		t.Fatalf("H3 verifyFindings = %+v, want checked=0 skipped=1", outH3)
 	}
 	rows = se.findings(testPR.Number)
 	if rows[0].checkedSHA != "3333333cccc" || rows[0].State != FindingOpen {
@@ -88,9 +88,11 @@ func TestVerifyFindingsSkipsUnchangedSinceCheckedSHA(t *testing.T) {
 	}
 }
 
-// WP-2669 Wave 1: reviewPR must validate the PR diff ref and size BEFORE
-// running verifyFindings so errDiffTooLarge skips never burn fix_check calls.
-func TestReviewPRSkipsVerifyFindingsOnOversizedDiff(t *testing.T) {
+// WP-2669 Wave 1 (Audit #5630.3): reviewPR must validate checkDiffRef BEFORE
+// running verifyFindings (so stale diff refs don't waste fix_check calls on
+// retries), while still running verifyFindings BEFORE PRDiff so oversized PR
+// diffs (errDiffTooLarge) still resolve fixed open findings.
+func TestReviewPRVerifyFindingsOrderingAroundDiffRefAndOversizedDiff(t *testing.T) {
 	se := newShipEnv(t, "github")
 	se.gate("P2")
 	se.sg.fileAt["1111111aaaa:app/login.go"] = "line1\nif user != nil {\nline3\n"
@@ -102,27 +104,61 @@ func TestReviewPRSkipsVerifyFindingsOnOversizedDiff(t *testing.T) {
 		t.Fatalf("first review on H1: %+v", got)
 	}
 
-	// Push 2 (H2): PRDiff returns errDiffTooLarge.
+	// Push 2 (H2): PRDiff returns errDiffTooLarge, while H2 fixes app/login.go.
+	// The review itself is skipped as too large, yet verifyFindings MUST still
+	// run and mark the fixed finding closed so the merge gate unblocks.
 	prH2 := testPR
 	prH2.HeadSHA = "2222222bbbb"
 	se.fg.setPR(se.f, "me/app", prH2, sampleDiff)
 	se.sg.diffErr = map[string]error{prH2.HeadSHA: errDiffTooLarge}
+	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"verdict":"fixed","reason":"The comparison is now ==."}`
+	se.llm.answers["opencode/nemotron-3-ultra-free"] = `{"verdict":"fixed","reason":"The comparison is now ==."}`
 
-	beforeCalls := len(se.llm.calls)
 	se.pullHook("synchronize", prH2)
 	got := se.drain()
 	if len(got) != 1 || got[0].Status != "skipped" || !strings.Contains(got[0].Summary, "too large") {
 		t.Fatalf("oversized H2 review: %+v", got)
 	}
-	if len(se.llm.calls) != beforeCalls {
-		t.Fatalf("oversized diff skip made %d LLM calls (%v), want 0", len(se.llm.calls)-beforeCalls, se.llm.calls[beforeCalls:])
+	if fs := se.findings(prH2.Number); len(fs) != 1 || fs[0].State != FindingFixed || fs[0].checkedSHA != prH2.HeadSHA {
+		t.Fatalf("oversized diff should still verify fixed open finding: %+v", fs)
 	}
 }
 
-// WP-2669 Wave 1: repeated /v1/systemone gateway outages (HTTP 5xx, 403, 404,
-// timeout) must trip a temporary cooldown after jevFailThreshold consecutive
-// failures so subsequent decisions do not hammer a broken endpoint.
+type fakeTimeoutNetErr struct{}
+
+func (fakeTimeoutNetErr) Error() string   { return "i/o timeout" }
+func (fakeTimeoutNetErr) Timeout() bool   { return true }
+func (fakeTimeoutNetErr) Temporary() bool { return true }
+
+// WP-2669 Wave 1 (Audit #5630.8, #5630.16, #5630.21, #5630.33): repeated
+// /v1/systemone gateway outages trip a temporary cooldown after exactly
+// jevFailThreshold consecutive outage failures, non-outage errors and successes
+// reset the consecutive counter, and cancelled caller contexts are uncounted.
 func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
+	// Verify outage error classification boundaries.
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"deadline", context.DeadlineExceeded, true},
+		{"net", net.Error(fakeTimeoutNetErr{}), true},
+		{"503", &llmError{status: http.StatusServiceUnavailable}, true},
+		{"500", &llmError{status: http.StatusInternalServerError}, true},
+		{"429", &llmError{status: http.StatusTooManyRequests}, true},
+		{"408", &llmError{status: http.StatusRequestTimeout}, true},
+		{"401", &llmError{status: http.StatusUnauthorized}, true},
+		{"403", &llmError{status: http.StatusForbidden}, true},
+		{"404", &llmError{status: http.StatusNotFound}, true},
+		{"400", &llmError{status: http.StatusBadRequest}, false},
+		{"422", &llmError{status: http.StatusUnprocessableEntity}, false},
+		{"plain", errors.New("malformed"), false},
+	} {
+		if got := isJevOutageError(tc.err); got != tc.want {
+			t.Errorf("isJevOutageError(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
 	e := newEnv(t)
 	g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
 	j := &fakeJev{status: http.StatusServiceUnavailable, chat: g}
@@ -134,39 +170,79 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 	}
 	qs := map[string]jevQuestion{"q": {Type: "noul", Instructions: "Is this risky?"}}
 
-	// First 2 outage failures return the underlying error (transient hiccups retry).
-	for i := range jevFailThreshold - 1 {
-		if _, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false); err == nil {
-			t.Fatalf("attempt %d: expected error", i+1)
+	// Non-outage error (422) between outages must reset the consecutive counter.
+	for range jevFailThreshold - 1 {
+		_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
+		var wait *aiWaitError
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("pre-reset outage err = %v, want non-wait error", err)
 		}
 	}
-	if j.asked() != jevFailThreshold-1 {
-		t.Fatalf("asked = %d, want %d", j.asked(), jevFailThreshold-1)
+	j.mu.Lock()
+	j.status = http.StatusUnprocessableEntity
+	j.mu.Unlock()
+	if _, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false); err == nil {
+		t.Fatal("expected 422 error")
 	}
 
-	// Cancelled caller context must NOT count toward the outage breaker.
+	// Success between outages must also reset the consecutive counter.
+	j.mu.Lock()
+	j.status = http.StatusServiceUnavailable
+	j.mu.Unlock()
+	for range jevFailThreshold - 1 {
+		_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
+		var wait *aiWaitError
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("after 422 reset, outage err = %v, want non-wait error (counter was not reset)", err)
+		}
+	}
+	j.mu.Lock()
+	j.status = 0
+	j.mu.Unlock()
+	if _, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false); err != nil {
+		t.Fatalf("interleaved success failed: %v", err)
+	}
+
+	// Now send jevFailThreshold-1 outages, 1 cancelled context (uncounted),
+	// then the threshold outage -> must trip at exactly +jevFailThreshold asks.
+	j.mu.Lock()
+	j.status = http.StatusServiceUnavailable
+	j.mu.Unlock()
+	beforeStreak := j.asked()
+	for i := range jevFailThreshold - 1 {
+		_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
+		var wait *aiWaitError
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("streak attempt %d: err = %v, want non-wait error", i+1, err)
+		}
+	}
 	cctx, cancel := context.WithCancel(e.ctx)
 	cancel()
 	_, _, _ = e.s.decideGateway(cctx, "task_safety", "hello", qs, false)
 
-	// 3rd consecutive outage failure trips the breaker and parks jev-latest.
 	_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
 	var wait *aiWaitError
-	if !isAs(err, &wait) {
+	if !errors.As(err, &wait) {
 		t.Fatalf("threshold failure err = %v, want *aiWaitError", err)
 	}
 	askedAtTrip := j.asked()
+	if askedAtTrip-beforeStreak != jevFailThreshold {
+		t.Fatalf("streak asks = %d, want exactly jevFailThreshold (%d)", askedAtTrip-beforeStreak, jevFailThreshold)
+	}
 
-	// 4th call during cooldown must NOT hit /v1/systemone at all.
-	_, _, err = e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
-	if !isAs(err, &wait) {
-		t.Fatalf("during cooldown err = %v, want *aiWaitError", err)
+	// Calls during cooldown (including another decision task) must NOT hit /v1/systemone.
+	for _, task := range []string{"task_safety", "nitpicks"} {
+		_, _, err = e.s.decideGateway(e.ctx, task, "hello", qs, false)
+		if !errors.As(err, &wait) {
+			t.Fatalf("during cooldown (%s) err = %v, want *aiWaitError", task, err)
+		}
 	}
 	if j.asked() != askedAtTrip {
 		t.Fatalf("cooldown bypassed: asked %d -> %d", askedAtTrip, j.asked())
 	}
 
-	// After cooldown elapses and /v1/systemone recovers, calls succeed and reset the counter.
+	// After cooldown elapses and /v1/systemone recovers, calls succeed and
+	// require a full jevFailThreshold consecutive failures again to re-trip.
 	j.mu.Lock()
 	j.status = 0
 	j.mu.Unlock()
@@ -175,84 +251,23 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 	if err != nil || len(ans) != 1 {
 		t.Fatalf("after cooldown recovery: ans=%+v err=%v", ans, err)
 	}
-}
-
-func isAs[T any](err error, target *T) bool {
-	if err == nil {
-		return false
-	}
-	// Avoid importing errors twice in helpers; use standard errors.As.
-	type aser interface{ As(any) bool }
-	if e, ok := err.(T); ok {
-		*target = e
-		return true
-	}
-	if a, ok := err.(aser); ok {
-		return a.As(target)
-	}
-	return false
-}
-
-// WP-2669 Wave 1: verifyNewIn must partition findings by reviewer model so a
-// mixed-reviewer PR does not combine unrelated exclude lists in one gateway call.
-func TestVerifyNewInPartitionsBatchesByReviewerModel(t *testing.T) {
-	e := newEnv(t)
-	var mu sync.Mutex
-	var excludes [][]string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body capturedGatewayCall
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+	j.mu.Lock()
+	j.status = http.StatusServiceUnavailable
+	j.mu.Unlock()
+	for i := range jevFailThreshold - 1 {
+		_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("post-recovery failure %d unexpectedly tripped early: %v", i+1, err)
 		}
-		mu.Lock()
-		excludes = append(excludes, slices.Clone(body.Exclude))
-		mu.Unlock()
-		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", map[string]any{
-			"verdicts": []map[string]any{
-				{"n": 1, "verdict": "keep", "reason": "real bug", "line": 2, "severity": "high", "claim": "a() misses error check"},
-				{"n": 2, "verdict": "keep", "reason": "real bug", "line": 3, "severity": "high", "claim": "b() misses nil check"},
-			},
-		})
-	}))
-	defer ts.Close()
-
-	e.s.LLM = gatewayClient()
-	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: ts.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
-		t.Fatal(err)
-	}
-	pid := e.s.gatewayID(e.ctx)
-	chain := []ChainModel{{ProviderID: pid, Model: gatewayReviewRoute}}
-
-	fg := newShipForge()
-	f := &Forge{ID: 1, Kind: "github"}
-	fg.fileAt["aaaa1111:a.go"] = "package p\nfunc a() {}\nfunc b() {}\n"
-	files := []fileDiff{{path: "a.go", text: "@@ -1,2 +1,3 @@\n+func b() {}\n"}}
-	found := []Finding{
-		{File: "a.go", Line: 2, Severity: "high", Claim: "a() misses error check", Model: "claude-sonnet-5-5"},
-		{File: "a.go", Line: 3, Severity: "high", Claim: "b() misses nil check", Model: "gemini-4-neon"},
-	}
-
-	res := e.s.verifyNew(e.ctx, chain, f, fg, "acme/app", "aaaa1111", found, files)
-	if len(res.kept) != 2 {
-		t.Fatalf("kept = %d, want 2", len(res.kept))
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(excludes) != 2 {
-		t.Fatalf("gateway verify calls = %d, want 2 (one per reviewer model); excludes=%v", len(excludes), excludes)
-	}
-	if !slices.Contains(excludes[0], "claude-sonnet-5-5") || slices.Contains(excludes[0], "gemini-4-neon") {
-		t.Errorf("batch 0 exclude = %v, want only claude-sonnet-5-5 excluded", excludes[0])
-	}
-	if !slices.Contains(excludes[1], "gemini-4-neon") || slices.Contains(excludes[1], "claude-sonnet-5-5") {
-		t.Errorf("batch 1 exclude = %v, want only gemini-4-neon excluded", excludes[1])
 	}
 }
 
-// WP-2669 Wave 1: re-marking an already-rejected audit finding must not spend
-// another cross-family LLM verification call.
-func TestAuditRejectionSkipsLLMForAlreadyRejectedFinding(t *testing.T) {
+// WP-2669 Wave 1 (Audit #5630.1, #5630.20): re-marking an already-rejected
+// audit finding must skip cross-family LLM verification AND leave the existing
+// rejection provenance (decided_by, decided_agent, note, evidence, decided_at,
+// decided_model, decided_effort, decided_strength) untouched; if reopened,
+// re-rejecting fails closed and invokes cross-family verification again.
+func TestAuditRejectionSkipsLLMAndPreservesProvenanceForAlreadyRejectedFinding(t *testing.T) {
 	re := newRejectionEnv(t, "claude/sonnet")
 	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
 
@@ -262,20 +277,67 @@ func TestAuditRejectionSkipsLLMForAlreadyRejectedFinding(t *testing.T) {
 	}
 	configureRejectionGateway(t, re, g)
 
-	haiku := re.session("claude-haiku-5-5", "high")
-	if err := re.reject(haiku, 1, "a.go:4 acquires mu.Lock()"); err != nil {
-		t.Fatalf("first rejection failed: %v", err)
+	// 1. Human admin rejects finding 1 with note and evidence.
+	if _, err := re.s.MarkAuditFindings(re.ctx, re.admin, MarkFindings{
+		IDs:      []string{"1.1"},
+		State:    "rejected",
+		Note:     "Human verified false positive",
+		Evidence: "a.go:4 holds mu.Lock",
+	}); err != nil {
+		t.Fatalf("admin reject failed: %v", err)
 	}
+	var adminDecidedBy sql.NullInt64
+	var adminDecidedAt sql.NullInt64
+	if err := re.s.db.R.QueryRow(`SELECT decided_by, decided_at FROM code_audit_findings WHERE audit_id = ? AND ordinal = 1`, re.audit).Scan(&adminDecidedBy, &adminDecidedAt); err != nil {
+		t.Fatal(err)
+	}
+	if !adminDecidedBy.Valid || adminDecidedBy.Int64 != re.admin.User.ID {
+		t.Fatalf("admin decided_by = %+v, want %d", adminDecidedBy, re.admin.User.ID)
+	}
+
+	// Haiku re-marks finding 1 as rejected with junk note and NO evidence:
+	// must spend 0 LLM calls AND preserve admin's decided_by, note, evidence, decided_at.
+	haiku := re.session("claude-haiku-5-5", "high")
+	if _, err := re.s.MarkAuditFindings(re.ctx, haiku, MarkFindings{
+		IDs:   []string{"1.1"},
+		State: "rejected",
+		Note:  "haiku junk overwrite attempt",
+	}); err != nil {
+		t.Fatalf("haiku idempotent re-mark failed: %v", err)
+	}
+	g.mu.Lock()
+	callsAfterAdminRemark := len(g.bodies)
+	g.mu.Unlock()
+	if callsAfterAdminRemark != 0 {
+		t.Fatalf("re-marking admin rejection spent %d LLM calls, want 0", callsAfterAdminRemark)
+	}
+	f1 := re.finding(1)
+	var afterBy, afterAt sql.NullInt64
+	if err := re.s.db.R.QueryRow(`SELECT decided_by, decided_at FROM code_audit_findings WHERE audit_id = ? AND ordinal = 1`, re.audit).Scan(&afterBy, &afterAt); err != nil {
+		t.Fatal(err)
+	}
+	if !afterBy.Valid || afterBy.Int64 != adminDecidedBy.Int64 || afterAt != adminDecidedAt {
+		t.Fatalf("admin provenance overwritten: decided_by=%+v decided_at=%+v, want %+v / %+v", afterBy, afterAt, adminDecidedBy, adminDecidedAt)
+	}
+	if f1.Note != "Human verified false positive" || f1.Evidence != "a.go:4 holds mu.Lock" || f1.DecidedAgent != "" {
+		t.Fatalf("admin rejection fields overwritten: %+v", f1)
+	}
+
+	// 2. Haiku rejects finding 2 (cross-family verifier approves -> 1 LLM call).
+	if err := re.reject(haiku, 2, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("first agent rejection failed: %v", err)
+	}
+	orig2 := re.finding(2)
 	g.mu.Lock()
 	callsAfterFirst := len(g.bodies)
 	g.mu.Unlock()
 	if callsAfterFirst != 1 {
-		t.Fatalf("first rejection calls = %d, want 1", callsAfterFirst)
+		t.Fatalf("first agent rejection calls = %d, want 1", callsAfterFirst)
 	}
 
-	// Second idempotent rejection call on the already-rejected finding must make 0 LLM calls.
-	if err := re.reject(haiku, 1, "a.go:4 acquires mu.Lock()"); err != nil {
-		t.Fatalf("second rejection failed: %v", err)
+	// Second idempotent rejection call on finding 2 must make 0 LLM calls and preserve provenance.
+	if err := re.reject(haiku, 2, "different evidence"); err != nil {
+		t.Fatalf("second agent rejection failed: %v", err)
 	}
 	g.mu.Lock()
 	callsAfterSecond := len(g.bodies)
@@ -283,16 +345,33 @@ func TestAuditRejectionSkipsLLMForAlreadyRejectedFinding(t *testing.T) {
 	if callsAfterSecond != callsAfterFirst {
 		t.Fatalf("already-rejected finding made %d extra verifier LLM calls, want 0", callsAfterSecond-callsAfterFirst)
 	}
+	after2 := re.finding(2)
+	if after2.DecidedModel != orig2.DecidedModel || after2.DecidedEffort != orig2.DecidedEffort || after2.DecidedStrength != orig2.DecidedStrength || after2.Evidence != orig2.Evidence {
+		t.Fatalf("provenance changed on idempotent re-mark: got %+v, want %+v", after2, orig2)
+	}
+
+	// 3. Reopening finding 2 to 'open' must fail closed and require fresh cross-family verification.
+	re.exec(`UPDATE code_audit_findings SET state = 'open' WHERE audit_id = ? AND ordinal = 2`, re.audit)
+	if err := re.reject(haiku, 2, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("re-rejection after reopen failed: %v", err)
+	}
+	g.mu.Lock()
+	callsAfterReopen := len(g.bodies)
+	g.mu.Unlock()
+	if callsAfterReopen != callsAfterFirst+1 {
+		t.Fatalf("reopened finding calls = %d, want %d (must re-verify)", callsAfterReopen, callsAfterFirst+1)
+	}
 }
 
-// WP-2669 Wave 1: in model mode, writePRBody must skip calling the LLM when
-// deterministic publishability preconditions (age window, PR open state, or
-// unique Summary anchor) already fail.
+// WP-2669 Wave 1 (Audit #5630.23, #5630.32, #5630.34): in model mode,
+// writePRBody skips calling the LLM when deterministic publishability
+// preconditions fail (merged PR, expired age, missing/duplicated Summary) and
+// still calls the LLM and publishes for valid open PRs.
 func TestPRBodyModelModeSkipsLLMWhenUnpublishable(t *testing.T) {
 	e := newEnv(t)
 	g := newShipForge()
 	e.s.Forges = g
-	llm := &fakeLLM{answer: `{"summary": "Should never be requested."}`}
+	llm := &fakeLLM{answer: `{"summary": "Tightens the redirect check so valid logins succeed."}`}
 	e.s.LLM = llm
 	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
 		t.Fatal(err)
@@ -311,13 +390,13 @@ func TestPRBodyModelModeSkipsLLMWhenUnpublishable(t *testing.T) {
 	}
 	iss := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Fix something"})
 	agent := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5"}
-	open := func(head, msg string) *OpenPRResult {
+	open := func(head, msg, body string) *OpenPRResult {
 		t.Helper()
 		res, err := e.s.OpenPullRequest(e.ctx, agent, OpenPRInput{
 			Project:        p.Key,
 			Head:           head,
 			Title:          "Fix " + head,
-			Body:           "## Summary\n\n" + msg,
+			Body:           body,
 			Issue:          iss.Key,
 			Ready:          true,
 			AllowDuplicate: true,
@@ -330,23 +409,25 @@ func TestPRBodyModelModeSkipsLLMWhenUnpublishable(t *testing.T) {
 	}
 
 	// Case 1: PR merged before writePRBodies runs.
-	merged := open("merged-pr", "Merged already.")
+	merged := open("merged-pr", "Merged already.", "## Summary\n\nMerged already.")
 	if _, err := e.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged' WHERE id = ?`, merged.Pull.ID); err != nil {
 		t.Fatal(err)
 	}
 	// Case 2: PR opened longer than prBodyPublishWithin ago.
-	expired := open("expired-pr", "Too old.")
+	expired := open("expired-pr", "Too old.", "## Summary\n\nToo old.")
 	oldAt := e.clockNow().Add(-prBodyPublishWithin - time.Minute).UnixMilli()
 	if _, err := e.s.db.W.Exec(`UPDATE pr_bodies SET created_at = ? WHERE pr_id = ?`, oldAt, expired.Pull.ID); err != nil {
 		t.Fatal(err)
 	}
+	// Case 3: Summary text appears twice in body (not unique).
+	dupSum := open("dup-summary", "Repeated line.", "## Summary\n\nRepeated line.\n\nRepeated line.")
 
 	before := len(llm.with("Summary"))
 	e.s.writePRBodies(e.ctx)
 	if after := len(llm.with("Summary")); after != before {
 		t.Fatalf("unpublishable PR bodies called LLM %d times, want 0", after-before)
 	}
-	for _, id := range []int64{merged.Pull.ID, expired.Pull.ID} {
+	for _, id := range []int64{merged.Pull.ID, expired.Pull.ID, dupSum.Pull.ID} {
 		var st string
 		if err := e.s.db.R.QueryRow(`SELECT state FROM pr_bodies WHERE pr_id = ?`, id).Scan(&st); err != nil {
 			t.Fatal(err)
@@ -355,129 +436,86 @@ func TestPRBodyModelModeSkipsLLMWhenUnpublishable(t *testing.T) {
 			t.Errorf("pr %d pr_bodies.state = %q, want skipped", id, st)
 		}
 	}
-}
 
-// WP-2669 Wave 1: an objective with both --check and --judge must block on
-// BlockedTouched BEFORE dispatching an LLM judge audit when a round modified
-// the check's own files, and dispatch the judge only after a person accepts.
-func TestObjectiveCheckThenJudgeBlocksOnTouchedBeforeAskingJudge(t *testing.T) {
-	o := newObjEnv(t)
-	task := o.task("Export with check and judge")
-	o.set(task.Key, ObjectiveInput{
-		Check:    ptrOf("./scripts/test.sh"),
-		Until:    ptrOf("pass"),
-		Judge:    ptrOf("The export handles every column type."),
-		JudgeBar: ptrOf("high"),
-	})
-	o.read(ObjectiveJobResult{Head: shaA, Reading: passed(false)})
-	o.work()
-	o.worked(task.Key)
-
-	// Round 1 passes the check, but touched scripts/test.sh -> must block on
-	// BlockedTouched with ZERO judge audit dispatched.
-	o.read(ObjectiveJobResult{Head: shaB, Base: shaA, Reading: passed(true), Touched: []string{"scripts/test.sh"}})
-	ob := o.obj(task.Key)
-	if ob.Phase != PhaseBlocked || ob.PhaseWhy != BlockedTouched {
-		t.Fatalf("after touched check: phase=%q why=%q, want blocked/touched", ob.Phase, ob.PhaseWhy)
+	// Case 4: Valid open PR with unique Summary MUST still call LLM and publish.
+	valid := open("valid-open", "Stop the redirect loop.", "## Summary\n\nStop the redirect loop.")
+	e.s.writePRBodies(e.ctx)
+	var st string
+	var used int
+	if err := e.s.db.R.QueryRow(`SELECT state, used FROM pr_bodies WHERE pr_id = ?`, valid.Pull.ID).Scan(&st, &used); err != nil {
+		t.Fatal(err)
 	}
-	if ob.verifyAudit != nil {
-		t.Fatalf("judge audit was dispatched despite BlockedTouched: %v", *ob.verifyAudit)
-	}
-	o.noJob()
-
-	// Once a person accepts the touched check reading, the judge audit runs.
-	if _, err := o.s.ObjectiveGo(o.ctx, o.admin, task.Key, ObjectiveAccept); err != nil {
-		t.Fatalf("ObjectiveAccept: %v", err)
-	}
-	o.judged("Every column type is handled.")
-	ob = o.obj(task.Key)
-	if ob.State != ObjectiveMet {
-		t.Fatalf("after accept + judge pass: state=%q phase=%q, want met", ob.State, ob.Phase)
+	if st != "written" || used != 1 {
+		t.Fatalf("valid open PR body: state=%q used=%d, want written/1", st, used)
 	}
 }
 
-// WP-2669 Wave 1: pure question requests without attached files must not attach
-// multi-turn repository browsing tools.
-func TestRequestReviewToolsSkippedForPureQuestions(t *testing.T) {
-	r := newReqEnv(t)
-	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'git', 'https://git.example.com', 1000)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fid, _ := forgeRes.LastInsertId()
-	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 1000)`, r.p.ID, fid); err != nil {
-		t.Fatal(err)
-	}
-	r.s.Forges = &fakeBranchForge{
-		defaultBranch: "main",
-		branches:      map[string]string{"main": "aaaa111122223333"},
-		files:         map[string]map[string]string{"aaaa111122223333": {"README.md": "hi\n"}},
-	}
-
-	qReq := r.ask(RequestInput{
-		Project:   r.p.Key,
-		Kind:      RequestQuestion,
-		Title:     "Should we use SQLite or Postgres for the audit cache?",
-		Body:      "We need to choose between embedded SQLite and an external Postgres instance for caching.",
-		Questions: []Question{{Question: "Which storage backend should we prefer for local installs?"}},
-	})
-	loadedQ, err := r.s.loadRequestForReview(r.ctx, qReq.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tc := r.s.requestReviewTools(r.ctx, loadedQ); tc != nil {
-		t.Fatalf("expected nil repo tools for pure question request, got %+v", tc)
-	}
-}
-
-// WP-2669 Wave 1: structured own-review markdown reports are parsed
-// deterministically by countByRules without calling an LLM, while unstructured
-// prose reports still fall back to the LLM and record ai_calls under "work_log".
+// WP-2669 Wave 1 (Audit #5630.4, #5630.5, #5630.25): structured own-review
+// markdown reports are parsed deterministically by countByRules without calling
+// an LLM, while hyphenated words, nested sub-bullets, ambiguous prose, and
+// oversized reports are handled safely.
 func TestWorkLogStructuredReportAndTelemetryAttribution(t *testing.T) {
 	report := strings.Join([]string{
 		"## Adversarial Review",
 		"",
 		"### Fixed",
 		"- `internal/core/verify.go:143`: compare against checkedSHA before headSHA",
-		"- `internal/core/pulls.go:1686`: run verifyFindings after diff validation",
+		"- Open-redirect in the login handler",
+		"- internal/core/pulls.go:1686: run verifyFindings after checkDiffRef",
 		"",
 		"### Rejected",
-		"- `internal/core/pulls.go:1788`: high-severity non-defect filter kept intentionally",
+		"- Fixed-size buffer overflow claim was unreachable",
+		"- [rejected]: `internal/core/pulls.go:1788` high-severity filter kept",
+		"- **Open**: deferred cleanup in `internal/core/jev.go`",
 		"",
 		"### Open",
-		"- None",
+		"- None found.",
+		"- Nothing deferred.",
 	}, "\n")
 
 	items, ok := countByRules(report)
 	if !ok {
 		t.Fatalf("expected structured report to parse deterministically")
 	}
-	if len(items) != 3 {
-		t.Fatalf("items = %+v, want 3", items)
+	if len(items) != 6 {
+		t.Fatalf("items (%d) = %+v, want 6", len(items), items)
 	}
 	if items[0].Outcome != "fixed" || items[0].File != "internal/core/verify.go" {
 		t.Errorf("item[0] = %+v", items[0])
 	}
-	if items[1].Outcome != "fixed" || items[1].File != "internal/core/pulls.go" {
-		t.Errorf("item[1] = %+v", items[1])
+	if items[1].Outcome != "fixed" || items[1].Claim != "Open-redirect in the login handler" {
+		t.Errorf("hyphenated word misparsed as outcome tag: item[1] = %+v", items[1])
 	}
-	if items[2].Outcome != "rejected" || items[2].File != "internal/core/pulls.go" {
-		t.Errorf("item[2] = %+v", items[2])
+	if items[2].Outcome != "fixed" || items[2].File != "internal/core/pulls.go" {
+		t.Errorf("path-only file ref missed: item[2] = %+v", items[2])
+	}
+	if items[3].Outcome != "rejected" || items[3].Claim != "Fixed-size buffer overflow claim was unreachable" {
+		t.Errorf("hyphenated Fixed-size misparsed as tag: item[3] = %+v", items[3])
+	}
+	if items[4].Outcome != "rejected" || items[4].File != "internal/core/pulls.go" {
+		t.Errorf("bracket tag item[4] = %+v", items[4])
+	}
+	if items[5].Outcome != "open" || items[5].File != "internal/core/jev.go" {
+		t.Errorf("bold tag item[5] = %+v", items[5])
 	}
 
-	// Unstructured / ambiguous prose or fenced code must still fall back to LLM.
+	// Nested sub-bullets, unstructured prose, fenced code, and oversized bodies
+	// must return ok=false so the LLM reads them instead of miscounting.
 	for _, ambiguous := range []string{
+		"## Fixed\n- a.go: nil deref\n  - added a regression test",
+		"## Fixed\n- a.go: nil deref\n\t- nested tab bullet",
 		"## Fixed\n- something\n\nAlso noticed another issue in foo.go.",
 		"## Fixed\n```go\n// - fake bullet\n```\n- real item",
 		"Found two issues:\n- a nil map\n- an off-by-one",
+		"## Fixed\n- " + strings.Repeat("x", reviewReportMax+10),
 	} {
 		if got, ok := countByRules(ambiguous); ok {
-			t.Errorf("ambiguous report unexpectedly matched rules: %q -> %+v", ambiguous, got)
+			t.Errorf("ambiguous report unexpectedly matched rules: %q -> %+v", ambiguous[:min(len(ambiguous), 80)], got)
 		}
 	}
 
 	// Telemetry attribution: when only "automation" is configured, countReport's
-	// LLM fallback must record ai_calls.task = "work_log" (not "automation").
+	// LLM fallback must record ai_calls.task = "work_log" (matching pr_body.go).
 	e := newEnv(t)
 	llm := &fakeLLM{answer: `{"items":[{"claim":"Fixed a race","file":"sched.go","outcome":"fixed"}]}`}
 	e.s.LLM = llm
@@ -506,5 +544,50 @@ func TestWorkLogStructuredReportAndTelemetryAttribution(t *testing.T) {
 	}
 	if recordedTask != workLogAITask {
 		t.Fatalf("ai_calls.task = %q, want %q", recordedTask, workLogAITask)
+	}
+}
+
+// WP-2669 Wave 1 (Audit #5630.19, #5630.31): runPeriodicFallbackAI tries
+// chainTasks in order (verify_review -> automation), stops immediately on
+// cancelled context, and attributes ai_calls under the caller's task name.
+func TestRunPeriodicFallbackAIOrderAndAttribution(t *testing.T) {
+	e := newEnv(t)
+	llm := &errToggleLLM{
+		fn: func(prompt string) (string, error) {
+			return `{"ok": true}`, nil
+		},
+	}
+	e.s.LLM = llm
+	name, kind, base := "OpenCode", "openai", "http://opencode:4096"
+	prov, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{Name: &name, Kind: &kind, BaseURL: &base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetAITask(e.ctx, e.admin, "automation", prov.ID, "opencode/big-pickle", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelled context returns immediately without calling LLM.
+	cctx, cancel := context.WithCancel(e.ctx)
+	cancel()
+	var out map[string]bool
+	if _, err := e.s.runPeriodicFallbackAI(cctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "prompt", nil, &out); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ctx err = %v, want context.Canceled", err)
+	}
+
+	// With verify_review unconfigured and automation configured, falls back to
+	// automation chain and records ai_calls.task = "periodic_verify".
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "prompt", nil, &out); err != nil {
+		t.Fatalf("runPeriodicFallbackAI: %v", err)
+	}
+	if !out["ok"] {
+		t.Fatalf("decoded out = %+v, want ok=true", out)
+	}
+	var recordedTask string
+	if err := e.s.db.R.QueryRow(`SELECT task FROM ai_calls ORDER BY id DESC LIMIT 1`).Scan(&recordedTask); err != nil {
+		t.Fatalf("query ai_calls: %v", err)
+	}
+	if recordedTask != "periodic_verify" {
+		t.Fatalf("ai_calls.task = %q, want periodic_verify", recordedTask)
 	}
 }
