@@ -232,6 +232,14 @@ newly installed or updated hooks with /hooks before they run, so wp does not
 rewrite Codex hooks automatically in the background.`,
 			examples: []string{"wp hook codex", "wp hook codex --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "codex", args) }},
+		{name: "opencode", aliases: []string{"open-code"}, args: "[--uninstall] [--no-prompts]",
+			summary: "install OpenCode hooks plugin in ~/.config/opencode/plugins/waypoint.js",
+			about: `Installs Waypoint's local OpenCode v2 plugin in ~/.config/opencode/plugins/waypoint.js
+(or $XDG_CONFIG_HOME/opencode/plugins/waypoint.js). The plugin forwards session lifecycle,
+prompt/slash commands, PreToolUse/PostToolUse guards, and shell environment bindings to
+canonical wp hook run.`,
+			examples: []string{"wp hook opencode", "wp hook opencode --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "opencode", args) }},
 		{name: "all", args: "[--uninstall] [--no-prompts]",
 			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
 			examples: []string{"wp hook all", "wp hook all --uninstall"},
@@ -295,8 +303,11 @@ rewrite Codex hooks automatically in the background.`,
 }
 
 func claudeSettingsPath() (string, error) {
-	if p := os.Getenv("WP_CLAUDE_SETTINGS"); p != "" {
+	if p := strings.TrimSpace(os.Getenv("WP_CLAUDE_SETTINGS")); p != "" {
 		return p, nil
+	}
+	if d := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); d != "" {
+		return filepath.Join(d, "settings.json"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

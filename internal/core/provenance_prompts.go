@@ -77,9 +77,9 @@ var (
 	}
 )
 
-// unwrapT3UserRequest strips any pasted_content wrapper and T3 Code's
+// UnwrapT3UserRequest strips any pasted_content wrapper and T3 Code's
 // optional <t3_code_instructions>/<user_request>/<runtime_info> envelope.
-func unwrapT3UserRequest(text string) string {
+func UnwrapT3UserRequest(text string) string {
 	p := strings.TrimSpace(pasteText(text))
 	if p == "" {
 		return ""
@@ -89,6 +89,8 @@ func unwrapT3UserRequest(text string) string {
 	}
 	return p
 }
+
+func unwrapT3UserRequest(text string) string { return UnwrapT3UserRequest(text) }
 
 // promptLines normalises text a line at a time (NormalisePrompt) and joins the
 // lines that aren't empty with "\n", so a pattern can tell what one line of a

@@ -395,6 +395,12 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 				}
 				return fmt.Sprintf(`Next: verify checks and run `+"`"+`wp ship %s -m "what you did" --summary "your reply"`+"`"+`.`, issueKey)
 			}
+			if r.State == StateRevising {
+				if r.AuditID != nil && *r.AuditID > 0 {
+					return fmt.Sprintf("Next: review findings with `wp audit show %d`, revise %q, and run `%s`.", *r.AuditID, r.StageName, stageDoneCommand(r, issueKey))
+				}
+				return fmt.Sprintf("Next: address the revision feedback for %q and run `%s`.", r.StageName, stageDoneCommand(r, issueKey))
+			}
 			return fmt.Sprintf("Next: complete %q and run `%s`.", r.StageName, stageDoneCommand(r, issueKey))
 		}
 	}

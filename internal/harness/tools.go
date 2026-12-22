@@ -20,6 +20,83 @@ func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string
 		return normalizeGeminiTool(rawTool, rawArgs)
 	case "codex":
 		return normalizeCodexTool(rawTool, rawArgs)
+	case "opencode":
+		return normalizeOpenCodeTool(rawTool, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+func marshalToolInput(m map[string]any) json.RawMessage {
+	b, _ := json.Marshal(m)
+	return b
+}
+
+func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	m := decodeMap(rawArgs)
+	low := strings.ToLower(strings.TrimSpace(rawTool))
+	switch low {
+	case "bash", "shell":
+		if m != nil {
+			if cmd := firstString(m, "command", "cmd"); cmd != "" {
+				return "Bash", marshalToolInput(map[string]any{"command": cmd})
+			}
+		}
+		return "Bash", rawArgs
+	case "read":
+		if m != nil {
+			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
+				out := map[string]any{"file_path": p}
+				if off, ok := firstInt(m, "offset"); ok {
+					out["offset"] = off
+				}
+				if lim, ok := firstInt(m, "limit"); ok {
+					out["limit"] = lim
+				}
+				return "Read", marshalToolInput(out)
+			}
+		}
+		return "Read", rawArgs
+	case "write":
+		if m != nil {
+			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
+				out := map[string]any{"file_path": p}
+				if c, ok := m["content"].(string); ok {
+					out["content"] = c
+				}
+				return "Write", marshalToolInput(out)
+			}
+		}
+		return "Write", rawArgs
+	case "edit", "multiedit", "patch", "apply_patch":
+		if low == "apply_patch" || low == "patch" {
+			return normalizeCodexTool("apply_patch", rawArgs)
+		}
+		if m != nil {
+			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
+				out := map[string]any{"file_path": p}
+				if oldStr, ok := m["oldString"].(string); ok {
+					out["old_string"] = oldStr
+				} else if oldStr, ok := m["old_string"].(string); ok {
+					out["old_string"] = oldStr
+				}
+				if newStr, ok := m["newString"].(string); ok {
+					out["new_string"] = newStr
+				} else if newStr, ok := m["new_string"].(string); ok {
+					out["new_string"] = newStr
+				}
+				return "Edit", marshalToolInput(out)
+			}
+		}
+		return "Edit", rawArgs
+	case "glob":
+		return "Glob", rawArgs
+	case "grep":
+		return "Grep", rawArgs
+	case "task", "agent":
+		return "Agent", rawArgs
+	case "question":
+		return "AskUserQuestion", rawArgs
 	default:
 		return rawTool, rawArgs
 	}

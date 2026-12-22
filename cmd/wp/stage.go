@@ -256,6 +256,17 @@ func cmdStageStatus(c *cli, args []string) error {
 			if st.LastSummary != "" {
 				fmt.Fprintf(&b, "     %s\n", st.LastSummary)
 			}
+			if st.State == stages.StateRevising {
+				for i := len(st.Reflexion) - 1; i >= 0; i-- {
+					if len(st.Reflexion[i].Notes) > 0 {
+						fmt.Fprintf(&b, "     Revision feedback:\n")
+						for _, note := range st.Reflexion[i].Notes {
+							fmt.Fprintf(&b, "       - %s\n", note)
+						}
+						break
+					}
+				}
+			}
 		}
 		if guide := stages.StatusGuidance(resp.Stages, key); guide != "" {
 			fmt.Fprintf(&b, "%s\n", guide)

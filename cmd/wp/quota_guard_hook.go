@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -996,12 +997,40 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 // autopilot cleared (/clear: a new id under the old WAYPOINT_SESSION) reads as
 // nested until its first prompt, as every fresh unattended session used to.
 func nestedSession(session string) bool {
-	for _, k := range []string{"WAYPOINT_SESSION", "CLAUDE_CODE_SESSION_ID"} {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" && v != session {
+	for _, k := range []string{
+		"WAYPOINT_SESSION",
+		"CLAUDE_CODE_SESSION_ID",
+		"ANTIGRAVITY_CONVERSATION_ID",
+		"CODEX_THREAD_ID",
+		"GEMINI_SESSION_ID",
+		"OPENCODE_SESSION_ID",
+	} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" && v != session && harness.SanitizeSessionID(v) != session {
 			return true
 		}
 	}
 	return false
+}
+
+// isScheduledOrStartPrompt reports whether prompt matches the session's
+// automated launch prompt (WAYPOINT_START_PROMPT_SUM) or a due scheduled cron
+// without mutating burn state (used by /wp exe's human-typing gate).
+func (c *cli) isScheduledOrStartPrompt(session, prompt string) bool {
+	sum := promptSum(prompt)
+	if startSum := strings.TrimSpace(os.Getenv(startPromptSumEnv)); startSum != "" && startSum == sum {
+		return true
+	}
+	if session == "" || c.burnPath(session) == "" {
+		return false
+	}
+	now := burnNow()
+	policy, hold := c.guardNow(now)
+	st, ok := c.readBurnSnapshot(session, policy, hold)
+	if !ok {
+		return false
+	}
+	crons := pruneGuardCrons(st.Crons, now)
+	return slices.ContainsFunc(crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
 }
 
 // guardMatchRefusal is refusal for a prompt that counted as automation's only

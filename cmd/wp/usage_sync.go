@@ -196,6 +196,11 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 				add(af)
 				continue
 			}
+			// Non-Claude harness transcripts (e.g. Codex rollouts) are archived
+			// by archiveTranscripts via harnessFileOfPath, not parsed as Claude JSONL.
+			if _, ok := harnessFileOfPath(p); ok {
+				continue
+			}
 			addSession(p)
 		}
 		return files, nil

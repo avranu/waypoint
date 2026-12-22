@@ -15,14 +15,20 @@ import (
 // pastedPrompt is one prompt autopilot pasted: the task, and a digest of
 // its words (so the state file never holds the task's text).
 type pastedPrompt struct {
-	Key string    `json:"key"`
-	Sum string    `json:"sum"`
-	At  time.Time `json:"at"`
+	Key    string    `json:"key"`
+	Sum    string    `json:"sum"`
+	At     time.Time `json:"at"`
+	UsedAt time.Time `json:"used_at,omitempty"`
 }
 
 // pastedKeep: a note older than this is dropped (the paste failed, or the
-// session never sent it).
-const pastedKeep = time.Hour
+// session never sent it). pastedUsedGrace keeps a consumed pasted record
+// visible to isPastedPrompt briefly so concurrent UserPromptSubmit hooks
+// (e.g. Claude Code's claude-event and claude-slash) never race on deletion.
+const (
+	pastedKeep      = time.Hour
+	pastedUsedGrace = 30 * time.Second
+)
 
 // promptSum digests a prompt's words (core.PromptSum, the server's own), so
 // whitespace the terminal changed in the paste doesn't matter.
@@ -45,7 +51,8 @@ func (c *cli) notePastedPrompt(session, key, prompt string) {
 }
 
 // isPastedPrompt: prompt, sent in session, is the one autopilot pasted there.
-// Unlike pastedPromptKey it leaves the note for it.
+// Unlike pastedPromptKey it leaves the note for it (including within a short
+// grace window after pastedPromptKey marked it used, so concurrent hooks see it).
 func (c *cli) isPastedPrompt(session, prompt string) bool {
 	if session == "" {
 		return false
@@ -54,7 +61,13 @@ func (c *cli) isPastedPrompt(session, prompt string) bool {
 	var matched bool
 	c.readState(func(st *State) {
 		p := st.Pasted[session]
-		matched = p != nil && p.Sum == sum && time.Since(p.At) <= pastedKeep
+		if p == nil || p.Sum != sum || time.Since(p.At) > pastedKeep {
+			return
+		}
+		if !p.UsedAt.IsZero() && time.Since(p.UsedAt) > pastedUsedGrace {
+			return
+		}
+		matched = true
 	})
 	return matched
 }
@@ -67,7 +80,8 @@ func (c *cli) pastedPromptKey(session, prompt string) (string, bool) {
 	}
 	var has bool
 	c.readState(func(st *State) {
-		has = st.Pasted[session] != nil
+		p := st.Pasted[session]
+		has = p != nil && p.UsedAt.IsZero()
 	})
 	if !has {
 		return "", false
@@ -75,9 +89,9 @@ func (c *cli) pastedPromptKey(session, prompt string) (string, bool) {
 	var key string
 	sum := promptSum(prompt)
 	_ = c.updateState(func(s *State) {
-		if p := s.Pasted[session]; p != nil && p.Sum == sum && time.Since(p.At) <= pastedKeep {
+		if p := s.Pasted[session]; p != nil && p.UsedAt.IsZero() && p.Sum == sum && time.Since(p.At) <= pastedKeep {
 			key = p.Key
-			delete(s.Pasted, session)
+			p.UsedAt = time.Now()
 		}
 	})
 	return key, key != ""
@@ -225,6 +239,33 @@ func (c *cli) applyPostedTaken(s *State) {
 	for _, f := range files {
 		_ = os.Remove(f)
 	}
+}
+
+// isRunnerMessage reports whether prompt matches a message the runner posted
+// to session without consuming the record (for non-consuming checks like /wp exe).
+func (c *cli) isRunnerMessage(session, prompt string) bool {
+	if session == "" {
+		return false
+	}
+	var msgs []postedMessage
+	c.readState(func(st *State) {
+		msgs = slices.Clone(st.Posted[session])
+	})
+	if len(msgs) == 0 {
+		return false
+	}
+	sum := promptSum(prompt)
+	now := time.Now()
+	tmp := State{Posted: map[string][]postedMessage{session: msgs}}
+	_, ts := c.pendingPostedTaken()
+	for _, t := range ts {
+		if t.Session == session {
+			usePosted(&tmp, session, t.Sum, now)
+		}
+	}
+	return slices.ContainsFunc(tmp.Posted[session], func(m postedMessage) bool {
+		return now.Sub(m.At) <= postedKeep && m.Sum == sum
+	})
 }
 
 // takeRunnerMessage reports whether prompt matches a message the runner

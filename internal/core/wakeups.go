@@ -274,6 +274,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		return false
 	}
 	nowMS := s.nowMS()
+	lapsed := nowMS-lastSeen > sessionEndedAfter.Milliseconds()
 	effState := sessionState(state, lastSeen, nowMS)
 	if effState == SessionEnded {
 		state = SessionEnded
@@ -282,13 +283,17 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	isNonClaude := cliName != "" && cliName != "claude"
 	t3Thread := cleanT3ThreadID(rawT3)
 	tmuxPane := cleanTmuxPane(rawPane)
+	useT3Fallback := false
 	if isNonClaude {
-		if state == SessionEnded {
+		// A T3-backed thread whose subprocess emitted SessionEnd at turn end
+		// remains wakeable via `t3 thread send` until the session lapses (WP-2671).
+		if state == SessionEnded && (t3Thread == "" || lapsed) {
 			skip("the session is ended")
 			return false
 		}
 		switch {
 		case t3Thread != "":
+			useT3Fallback = true
 			// T3 Code's `t3 thread send` queues without interrupting a busy
 			// thread, so non-Claude T3 sessions don't need a Stop hook to
 			// transition to idle first (active AwaitShipNews holds are still
@@ -316,7 +321,13 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		if state != SessionEnded && waiting && state == SessionWorking && stopped.Valid {
 			state = SessionIdle
 		}
-		if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
+		// T3-hosted Claude Code threads (Agent SDK / mcp:launch:*) terminate
+		// their subprocess and emit SessionEnd when ending a turn to wait for
+		// stage/audit processing; they remain wakeable via `t3 thread send`
+		// until they lapse (WP-2671).
+		if t3Thread != "" && !lapsed && (state == SessionEnded || (state == SessionIdle && (cli == "" || !cliSessionRE.MatchString(cli)))) {
+			useT3Fallback = true
+		} else if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
 			skip("the session is " + state + " (a working agent reads it at its next stop; an ended one at its next start)")
 			return false
 		}
@@ -333,7 +344,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		skip("no runner is online on " + machine)
 		return false
 	}
-	if isNonClaude {
+	if isNonClaude || useT3Fallback {
 		// When a real runner row exists on this machine, verify it supports
 		// the required push transport so an older runner doesn't fail-loop on
 		// the batch (tests that replace runnerOnline without a DB runner row
@@ -383,7 +394,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	// tmux pane) without blocking human messages or request decisions (WP-2361).
 	// A job that ended done but delivered nothing is a failed push too: its
 	// batch goes back to the queue just the same (sessionMessageJobFinished).
-	if isNonClaude && len(autoMsgs) > 0 {
+	if (isNonClaude || useT3Fallback) && len(autoMsgs) > 0 {
 		var recentFails int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM message_batches b
 			JOIN runner_jobs j ON j.source = ? AND j.source_id = b.id
@@ -693,21 +704,22 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 	now := s.nowMS()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+		AND x.last_seen_at > ?
 		AND x.left_alone_at IS NULL
 		AND (
-			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
-			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
-			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
+			(x.t3_thread_id != '' AND (x.cli != '' AND x.cli != 'claude' OR x.state = ? OR x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
+			OR (x.ended_at IS NULL AND x.state != ? AND (x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
+			OR (x.ended_at IS NULL AND x.state != ? AND x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
 		)
 		AND m.created_at < ?
 		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
 		AND m.session_id > ?
 		GROUP BY m.session_id
 		ORDER BY m.session_id ASC LIMIT ?`,
-		SessionEnded, now-sessionEndedAfter.Milliseconds(),
-		SessionIdle, SessionWorking,
-		SessionIdle, SessionWorking, now-sessionIdleAfter.Milliseconds(),
+		now-sessionEndedAfter.Milliseconds(),
+		SessionEnded, SessionIdle, SessionWorking,
+		SessionEnded, SessionIdle, SessionWorking,
+		SessionEnded, SessionIdle, SessionWorking, now-sessionIdleAfter.Milliseconds(),
 		now-repostNewsAfter.Milliseconds(),
 		s.repostNewsAfterID.Load(), repostNewsScanMax)
 	if err != nil {

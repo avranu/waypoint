@@ -274,7 +274,15 @@ func gitCurrentHead(dir string) string {
 }
 
 func explicitEnvSessionID() string {
-	for _, k := range []string{"WAYPOINT_SESSION", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_SESSION_ID"} {
+	for _, k := range []string{
+		"WAYPOINT_SESSION",
+		"ANTIGRAVITY_CONVERSATION_ID",
+		"CLAUDE_CODE_SESSION_ID",
+		"CLAUDE_SESSION_ID",
+		"CODEX_THREAD_ID",
+		"GEMINI_SESSION_ID",
+		"OPENCODE_SESSION_ID",
+	} {
 		if s := strings.TrimSpace(os.Getenv(k)); s != "" {
 			return s
 		}

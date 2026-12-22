@@ -2053,22 +2053,44 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 	}
 }
 
-// resolveLiveStageSession returns the live session bound to stage, falling back
-// to the issue's newest live session and rebinding structured_stage_runs.session_id
-// if the previously bound session ended (e.g. after reconnect or /clear) (2525.7).
+// stageSessionDeliverable reports whether x can receive a stage handoff or
+// revision wakeup: either it is still live (EndedAt == nil), or it is a
+// T3-hosted thread (including mcp:launch:* Claude Code threads whose subprocess
+// emitted SessionEnd at turn end) that has not lapsed or been left alone (WP-2671).
+func (s *Service) stageSessionDeliverable(ctx context.Context, x *AgentSession, nowMS int64) bool {
+	if x == nil {
+		return false
+	}
+	if x.EndedAt == nil {
+		return true
+	}
+	if cleanT3ThreadID(x.T3ThreadID) == "" || sessionLeftAlone(ctx, s.db.R, x.ID) {
+		return false
+	}
+	return nowMS-x.LastSeenAt.UnixMilli() <= sessionEndedAfter.Milliseconds()
+}
+
+// resolveLiveStageSession returns the deliverable session bound to stage,
+// falling back to the issue's newest live (or wakeable T3) session and
+// rebinding structured_stage_runs.session_id if the previously bound session
+// ended without a wakeable T3 thread (2525.7, WP-2671).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
 	if stage.SessionID != nil && *stage.SessionID > 0 {
-		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && x != nil && x.EndedAt == nil {
+		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && s.stageSessionDeliverable(ctx, x, now) {
 			return x
 		}
 	}
 	var fallbackID int64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID).Scan(&fallbackID); err != nil || fallbackID == 0 {
-		return nil
+		// Fall back to a recent T3-backed session on the issue whose subprocess
+		// ended its turn while awaiting stage review (WP-2671).
+		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND t3_thread_id != '' AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, now-sessionEndedAfter.Milliseconds()).Scan(&fallbackID); err != nil || fallbackID == 0 {
+			return nil
+		}
 	}
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
-	if err != nil || x == nil || x.EndedAt != nil {
+	if err != nil || !s.stageSessionDeliverable(ctx, x, now) {
 		return nil
 	}
 	if stage.ID > 0 {
@@ -2351,11 +2373,13 @@ func (s *Service) canRunStageReview(ctx context.Context, actor *Actor, projectID
 		now := s.nowMS()
 		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, actor.Session), now); err == nil && x != nil {
 			authorModel = x.Model
-			// Non-hook CLI-polled sessions (e.g. Codex/OpenCode/Gemini CLI without hooks)
-			// cannot receive asynchronous hook/tmux stage handoffs when a turn ends,
-			// so fall back to one-shot instead of trapping them behind wp stage done (2547.3).
-			if cliPolledSession(x) {
-				return false, "CLI-polled session cannot receive asynchronous stage review handoffs"
+			// Non-Claude sessions without a push delivery target (no T3 thread
+			// and no tmux pane) cannot receive asynchronous stage handoffs when
+			// a turn ends, so fall back to one-shot instead of trapping them
+			// behind wp stage done (2547.3). Sessions with a T3 thread or tmux
+			// pane receive stage wakeups identically to Claude Code (WP-2682).
+			if cliPolledSession(x) && cleanT3ThreadID(x.T3ThreadID) == "" && cleanTmuxPane(x.TmuxPane) == "" {
+				return false, "CLI-polled session without T3 thread or tmux pane cannot receive asynchronous stage review handoffs"
 			}
 		}
 	}

@@ -20,14 +20,14 @@ import (
 // Both spellings of a doctor are one tool, so a guess at either costs no
 // error (WP-797), and a doctor added under any command joins by itself.
 func TestDoctorBothWays(t *testing.T) {
-	oldCLIs, oldClaude, oldAgy, oldOpenCode, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn, runnerServiceFn
+	oldCLIs, oldClaude, oldAgy, oldHarness, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, runnerServiceFn
 	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
-	opencodeInstalledFn = func() bool { return false }
+	harnessInstalledFn = func(harness.Adapter) bool { return false }
 	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
 	t.Cleanup(func() {
-		detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldOpenCode, oldSvc
+		detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldHarness, oldSvc
 	})
 	e := newEnv(t)
 	e.login()
@@ -75,15 +75,15 @@ func TestDoctorBothWays(t *testing.T) {
 }
 
 func TestSetupDoctor(t *testing.T) {
-	oldCLIs, oldClaude, oldAgy, oldOpenCode := detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn
+	oldCLIs, oldClaude, oldAgy, oldHarness := detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn
 	detectCLIsFn = func(context.Context) []runnerCLI {
 		return []runnerCLI{{Name: "claude", SignedIn: boolp(true)}, {Name: "codex", SignedIn: boolp(false)}, {Name: "cursor", Detail: probeUnfinished}}
 	}
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
-	opencodeInstalledFn = func() bool { return false }
+	harnessInstalledFn = func(harness.Adapter) bool { return false }
 	t.Cleanup(func() {
-		detectCLIsFn, claudeInstalled, antigravityInstalled, opencodeInstalledFn = oldCLIs, oldClaude, oldAgy, oldOpenCode
+		detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn = oldCLIs, oldClaude, oldAgy, oldHarness
 	})
 	t.Setenv("HOME", t.TempDir())
 	t.Chdir(t.TempDir())
@@ -184,15 +184,14 @@ func TestCheckVersion(t *testing.T) {
 }
 
 func TestDoctorCrossHarnessHookDrift(t *testing.T) {
-	oldCLIs, oldClaude, oldAgy, oldHarness, oldOpenCode, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, opencodeInstalledFn, runnerServiceFn
+	oldCLIs, oldClaude, oldAgy, oldHarness, oldSvc := detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, runnerServiceFn
 	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
 	claudeInstalled = func() bool { return true }
 	antigravityInstalled = func() bool { return true }
 	harnessInstalledFn = func(harness.Adapter) bool { return true }
-	opencodeInstalledFn = func() bool { return true }
 	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
 	t.Cleanup(func() {
-		detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, opencodeInstalledFn, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldHarness, oldOpenCode, oldSvc
+		detectCLIsFn, claudeInstalled, antigravityInstalled, harnessInstalledFn, runnerServiceFn = oldCLIs, oldClaude, oldAgy, oldHarness, oldSvc
 	})
 
 	home := t.TempDir()
@@ -202,6 +201,7 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(home, ".gemini", "config", "hooks.json"))
 	t.Setenv("WP_GEMINI_SETTINGS", filepath.Join(home, ".gemini", "settings.json"))
 	t.Setenv("WP_CODEX_HOOKS", filepath.Join(home, ".codex", "hooks.json"))
+	t.Setenv("WP_OPENCODE_PLUGIN", filepath.Join(home, ".config", "opencode", "plugins", "waypoint.js"))
 	swapHookExe(t, "/opt/wp/bin/wp")
 
 	repo := initProtectedTestRepo(t)
@@ -281,8 +281,10 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	for _, want := range []string{
 		"ok    hooks",
 		"ok    antigravity hooks",
+		"ok    antigravity skills",
 		"ok    gemini-cli hooks",
 		"ok    codex hooks",
+		"ok    opencode hooks",
 		"(wp hook run",
 	} {
 		if !strings.Contains(cleanOut, want) {

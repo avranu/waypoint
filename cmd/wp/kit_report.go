@@ -138,7 +138,7 @@ func (c *cli) machineReport() machineReport {
 		if len(r.Files) >= maxReportFiles {
 			return
 		}
-		// #nosec G304 -- the user's own agent files, read to report them
+		// #nosec G304 G703 -- the user's own agent files, read to report them
 		b, err := os.ReadFile(abs)
 		if err != nil {
 			return
@@ -197,16 +197,33 @@ func (c *cli) machineReport() machineReport {
 	}
 	if home != "" {
 		add(".claude.json", filepath.Join(home, ".claude.json"))
-		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
+		codexHome := filepath.Join(home, ".codex")
+		if d := strings.TrimSpace(os.Getenv("CODEX_HOME")); d != "" {
+			codexHome = d
+		}
+		add(".codex/AGENTS.md", filepath.Join(codexHome, "AGENTS.md"))
 		if cx := harness.ByName("codex"); cx != nil {
 			if p := cx.ConfigPath(home, os.Getenv); p != "" {
 				add(".codex/hooks.json", p)
 			}
 		}
+		geminiHome := filepath.Join(home, ".gemini")
+		if d := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); d != "" {
+			geminiHome = filepath.Join(d, ".gemini")
+		}
+		add(".gemini/GEMINI.md", filepath.Join(geminiHome, "GEMINI.md"))
+		if gm := harness.ByName("gemini-cli"); gm != nil {
+			if p := gm.ConfigPath(home, os.Getenv); p != "" {
+				add(".gemini/settings.json", p)
+			}
+		}
 		geminiCfg := filepath.Join(home, ".gemini", "config")
-		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
-		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))
-		add(".gemini/config/hooks.json", filepath.Join(geminiCfg, "hooks.json"))
+		if ag := harness.ByName("antigravity"); ag != nil {
+			if p := ag.ConfigPath(home, os.Getenv); p != "" {
+				add(".gemini/config/hooks.json", p)
+				geminiCfg = filepath.Dir(p)
+			}
+		}
 		add(".gemini/config/mcp_config.json", filepath.Join(geminiCfg, "mcp_config.json"))
 		for _, sub := range []string{"rules", "agents"} {
 			root := filepath.Join(geminiCfg, sub)
@@ -224,10 +241,19 @@ func (c *cli) machineReport() machineReport {
 				add(".gemini/config/"+filepath.ToSlash(rel), p)
 			}
 		}
-		if skills, err := filepath.Glob(filepath.Join(geminiCfg, "skills", "*", "SKILL.md")); err == nil {
+		skillsRoot := antigravitySkillsDir()
+		if skillsRoot == "" {
+			skillsRoot = filepath.Join(geminiCfg, "skills")
+		}
+		if skills, err := filepath.Glob(filepath.Join(skillsRoot, "*", "SKILL.md")); err == nil {
 			sort.Strings(skills)
 			for _, p := range skills {
 				add(".gemini/config/skills/"+filepath.Base(filepath.Dir(p))+"/SKILL.md", p)
+			}
+		}
+		if oc := harness.ByName("opencode"); oc != nil {
+			if p := oc.ConfigPath(home, os.Getenv); p != "" {
+				add(".config/opencode/plugins/waypoint.js", p)
 			}
 		}
 	}

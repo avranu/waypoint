@@ -420,6 +420,11 @@ func (c *cli) runSetup(p *setupPlan) error {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
 			continue
 		}
+		if eh.adapter.Name() == "antigravity" {
+			if ch, serr := syncAntigravityHookSkills(false, false); serr == nil && ch {
+				res.Changed = true
+			}
+		}
 		c.recordHarnessHooks(eh.adapter.Name(), eh.path, res, exe, false)
 		if !res.Changed {
 			if eh.adapter.Caps().RequiresHookTrust {

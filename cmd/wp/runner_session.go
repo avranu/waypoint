@@ -309,6 +309,9 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 		return p.execTypeBody(ctx, run, in, s)
 	}
 	if s.Socket == "" {
+		if strings.TrimSpace(in.T3ThreadID) != "" && !in.IfIdle {
+			return p.execT3Message(ctx, run, in)
+		}
 		return failed("the session has no inbox socket (Claude Code too old, or messaging off)")
 	}
 	token := findPeerToken(dir, s)

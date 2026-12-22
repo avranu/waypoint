@@ -555,6 +555,7 @@ var (
 		antigravityAdapter{},
 		geminiAdapter{},
 		codexAdapter{},
+		opencodeAdapter{},
 	}
 
 	envSpecs = []EnvSpec{
@@ -576,20 +577,24 @@ var (
 			Name:          "gemini-cli",
 			Label:         "Gemini CLI",
 			AgentIdentity: "google/gemini-cli",
-			Detect:        func(g func(string) string) bool { return g("GEMINI_CLI") != "" },
+			Detect: func(g func(string) string) bool {
+				return g("GEMINI_CLI") != "" || g("GEMINI_SESSION_ID") != ""
+			},
 		},
 		{
 			Name:          "opencode",
 			Label:         "opencode",
 			AgentIdentity: "opencode",
-			Detect:        func(g func(string) string) bool { return g("OPENCODE") != "" },
+			Detect: func(g func(string) string) bool {
+				return g("OPENCODE") != "" || g("OPENCODE_SESSION_ID") != ""
+			},
 		},
 		{
 			Name:          "codex",
 			Label:         "Codex",
 			AgentIdentity: "openai/codex",
 			Detect: func(g func(string) string) bool {
-				return g("CODEX_SANDBOX") != "" || g("CODEX_SANDBOX_NETWORK_DISABLED") != ""
+				return g("CODEX_SANDBOX") != "" || g("CODEX_SANDBOX_NETWORK_DISABLED") != "" || g("CODEX_THREAD_ID") != ""
 			},
 		},
 	}
@@ -693,13 +698,18 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 		}
 	}
 	if cliName == "gemini-cli" {
-		if raw := sanitizeSessionToken(getenv("GEMINI_SESSION_ID")); raw != "" {
-			return raw, cliName
+		if raw := strings.TrimSpace(getenv("GEMINI_SESSION_ID")); raw != "" {
+			return SanitizeSessionID(raw), cliName
 		}
 	}
 	if cliName == "codex" {
-		if raw := sanitizeSessionToken(getenv("CODEX_THREAD_ID")); raw != "" {
-			return raw, cliName
+		if raw := strings.TrimSpace(getenv("CODEX_THREAD_ID")); raw != "" {
+			return SanitizeSessionID(raw), cliName
+		}
+	}
+	if cliName == "opencode" {
+		if raw := strings.TrimSpace(getenv("OPENCODE_SESSION_ID")); raw != "" {
+			return SanitizeSessionID(raw), cliName
 		}
 	}
 	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
@@ -757,6 +767,58 @@ func sanitizeSessionToken(raw string) string {
 	return s
 }
 
+// AgentEnvVars lists every environment variable that identifies an agent shell,
+// agent session binding, or unattended/runner execution context across all
+// supported harnesses. StripAgentEnv removes all of them so human-typed /wp exe
+// commands run with clean human identity instead of inheriting agent headers.
+var AgentEnvVars = []string{
+	"CLAUDECODE",
+	"CLAUDE_CODE_SESSION_ID",
+	"CLAUDE_SESSION_ID",
+	"CLAUDE_ENV_FILE",
+	"ANTIGRAVITY_AGENT",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"GEMINI_CLI",
+	"GEMINI_SESSION_ID",
+	"OPENCODE",
+	"OPENCODE_SESSION_ID",
+	"CODEX_SANDBOX",
+	"CODEX_SANDBOX_NETWORK_DISABLED",
+	"CODEX_THREAD_ID",
+	"WAYPOINT_AGENT",
+	"WAYPOINT_SESSION",
+	"WAYPOINT_PRESTART",
+	"WP_TASK",
+	"WAYPOINT_FOLLOWUP",
+	"WAYPOINT_UNATTENDED",
+	"WAYPOINT_RUNNER_JOB",
+	"WAYPOINT_RUNNER_READ_ONLY",
+	"WAYPOINT_RUNNER_UNREPORTED",
+	"WAYPOINT_HEADLESS",
+	"WAYPOINT_SLOT_WAITS",
+	"WAYPOINT_START_PROMPT_SUM",
+}
+
+// StripAgentEnv returns a copy of environ with all harness-detection,
+// agent-session, and unattended-runner variables removed.
+func StripAgentEnv(environ []string) []string {
+	drop := make(map[string]struct{}, len(AgentEnvVars))
+	for _, k := range AgentEnvVars {
+		drop[k] = struct{}{}
+	}
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if _, rm := drop[k]; rm {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // IsProtectedConfigPath reports whether p is a settings, hook, skill, agent,
 // or plugin file belonging to any supported harness whose modification would
 // loosen Waypoint's unattended-session guard.
@@ -785,8 +847,23 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		}
 	}
 	if getenv != nil {
-		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS"} {
+		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN"} {
 			if s := strings.TrimSpace(getenv(envKey)); s != "" && p == filepath.Clean(s) {
+				return true
+			}
+		}
+		if d := strings.TrimSpace(getenv("GEMINI_CLI_HOME")); d != "" {
+			gdir := filepath.Join(filepath.Clean(d), ".gemini")
+			if (dir == gdir && strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json")) ||
+				withinDir(filepath.Join(gdir, "hooks"), p) ||
+				withinDir(filepath.Join(gdir, "plugins"), p) ||
+				withinDir(filepath.Join(gdir, "extensions"), p) ||
+				withinDir(filepath.Join(gdir, "policies"), p) {
+				return true
+			}
+		}
+		if d := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); d != "" {
+			if withinDir(filepath.Join(filepath.Clean(d), "opencode"), p) {
 				return true
 			}
 		}
@@ -818,6 +895,9 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		return true
 	}
 	if base == "cli.json" && dirBase == ".cursor" {
+		return true
+	}
+	if base == "opencode.json" || base == "opencode.jsonc" || dirBase == ".opencode" || strings.Contains(filepath.ToSlash(p), "/.opencode/") {
 		return true
 	}
 	if home != "" {

@@ -295,6 +295,13 @@ func (c *cli) syncKitDir(ctx context.Context, dir string, resolved *kitResolved,
 		}
 	}
 	if o.check {
+		if agySkills, agyErrs := c.syncAntigravityKitSkills(ctx, want, true, false); len(agyErrs) > 0 {
+			for _, err := range agyErrs {
+				res.Errors = append(res.Errors, err.Error())
+			}
+		} else if len(agySkills) > 0 && !o.quiet {
+			c.printf("Antigravity skills to sync: %s\n", strings.Join(agySkills, ", "))
+		}
 		c.printKitPlan(res, true, false)
 		return res, nil
 	}

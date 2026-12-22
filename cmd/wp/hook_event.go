@@ -676,7 +676,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	isClaude := cliName == "claude"
 	raw := in.Prompt
 	if in.HookEventName == "UserPromptSubmit" {
-		in.Prompt = core.UnwrapPasted(in.Prompt)
+		in.Prompt = core.UnwrapT3UserRequest(in.Prompt)
 	}
 	slash, slashArg, shipText := "", "", ""
 	var typedID int64
@@ -817,7 +817,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Prompt, _, _ = redactTextCounted(ev.Prompt, []string{c.token()})
 		if noPrompts && ev.Prompt == "" && p != "" {
 			ev.PromptWithheld = true
-			ev.NonHumanPrompt = core.IsNonHumanPrompt(p)
+			ev.NonHumanPrompt = core.IsNonHumanPrompt(raw) || core.IsNonHumanPrompt(p)
 		}
 		ev.Title = in.SessionTitle
 	case "PostCompact":
