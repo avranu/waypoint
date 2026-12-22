@@ -2940,5 +2940,11 @@ func (s *Service) runPeriodicFallbackAI(ctx context.Context, task string, chainT
 	if lastErr != nil {
 		return "", lastErr
 	}
-	return "", invalid("no AI model is set up for %q; an admin can choose one under Admin → AI", task)
+	// task is only the telemetry label: name the tasks an admin can set up.
+	labels := make([]string, 0, len(chainTasks))
+	for _, ct := range chainTasks {
+		t, _ := aiTaskByName(ct)
+		labels = append(labels, strconv.Quote(t.Label))
+	}
+	return "", invalid("no AI model is set up for %s; an admin can choose one under Admin → AI", strings.Join(labels, " or "))
 }

@@ -26,9 +26,8 @@ const (
 // model and effort it ran as, and how that compared with the finder.
 type rejectionRecord struct {
 	model, effort, strength string
-	// unchanged marks a finding that is already in state "rejected" so
-	// MarkAuditFindings skips overwriting its note, evidence, decided_by,
-	// decided_agent, decided_at, and model provenance (Audit #5630.1).
+	// unchanged marks an already-rejected finding whose stored verdict is
+	// kept: MarkAuditFindings skips its update (see reRejection).
 	unchanged bool
 }
 
@@ -511,13 +510,47 @@ func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, ver
 	return refusal
 }
 
+// reRejection says what an agent's rejection does to a finding that is
+// already rejected (Audit #5630.1, #5640.2). One that adds nothing to the
+// stored note and evidence keeps them (unchanged). One that differs replaces
+// them, weighed like a first rejection, except that nothing an agent says
+// replaces a person's verdict, and the round's own session, which isn't
+// weighed, replaces neither a weighed verdict nor evidence with none; refusal
+// says which, so a correction is never dropped without a word. A finding not
+// rejected (or not there) is neither.
+func reRejection(ctx context.Context, q queryer, r findingRef, own bool, note, evidence string) (unchanged bool, refusal, err error) {
+	var state, was, shown, weighed string
+	var person sql.NullInt64
+	err = q.QueryRowContext(ctx, `SELECT state, note, evidence, decided_strength, decided_by FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).
+		Scan(&state, &was, &shown, &weighed, &person)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil, nil
+	}
+	if err != nil || state != "rejected" {
+		return false, nil, err
+	}
+	if note == was && (evidence == "" || evidence == shown) {
+		return true, nil, nil
+	}
+	id := fmt.Sprintf("%d.%d", r.audit, r.n)
+	switch {
+	case person.Valid:
+		refusal = kernel.Forbidden("finding %s was already rejected by a person, whose note and evidence stand: yours weren't saved, so leave it out", id)
+	case own && weighed != "":
+		refusal = kernel.Forbidden("finding %s already has a rejection that was weighed against its finder, and the round's own isn't: yours wasn't saved, so leave it out", id)
+	case own && evidence == "" && shown != "":
+		refusal = kernel.Invalid("finding %s is already rejected with evidence: to replace that rejection, give yours too (--evidence)", id)
+	}
+	return false, refusal, nil
+}
+
 // weighRejections holds an agent's rejection of findings to the updated
 // rejection policy (WP:R-569, WP-1825, WP-2564): outside the round's own, it
 // gives evidence and either satisfies strength.CompareWithBar unilaterally or
 // carries a verified cross-family confirmation (verified) bound to the exact
 // rejecter and finder. It returns what to keep with each verdict. It reads on
 // the transaction that writes the verdicts, so what it weighed is what is kept.
-func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection) (map[findingRef]rejectionRecord, error) {
+func weighRejections(ctx context.Context, q queryer, actor *Actor, note, evidence string, refs []findingRef, propagated map[findingRef]bool, verified map[findingRef]verifiedRejection) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
 	for _, r := range refs {
@@ -525,26 +558,24 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 		if err := q.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
 			return nil, err
 		}
-		var state string
-		if err := q.QueryRowContext(ctx, `SELECT state FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).
-			Scan(&state); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue // the update says it is not found
-			}
+		own, err := rejectsOwnRound(ctx, q, actor, r.audit, key)
+		if err != nil {
 			return nil, err
 		}
-		// An already-rejected finding is an idempotent no-op for ANY agent
-		// (including the round's own session): keep the stored verdict, note,
-		// evidence, and decided_* fields untouched without overwriting a prior
-		// human or model rejection (fails closed if the finding was reopened).
-		if state == "rejected" {
+		unchanged, refusal, err := reRejection(ctx, q, r, own, note, evidence)
+		if err != nil {
+			return nil, err
+		}
+		// A linked finding the caller didn't name keeps its verdict rather
+		// than refusing the mark of the one they did.
+		if unchanged || (refusal != nil && propagated[r]) {
 			out[r] = rejectionRecord{unchanged: true}
 			continue
 		}
-		if own, err := rejectsOwnRound(ctx, q, actor, r.audit, key); err != nil || own {
-			if err != nil {
-				return nil, err
-			}
+		if refusal != nil {
+			return nil, refusal
+		}
+		if own {
 			continue
 		}
 		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)

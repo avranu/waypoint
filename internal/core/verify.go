@@ -140,23 +140,8 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 		if ctx.Err() != nil || checked >= verifyMax {
 			break
 		}
-		now := read(fnd.Path, head)
-		if now.err != nil && !errors.Is(now.err, ErrNotFound) {
-			continue
-		}
-		// If the file hasn't changed since the last push that already verified
-		// this finding (checkedSHA), advance checked_sha deterministically
-		// without re-running fix_check on every subsequent push to other files.
-		if fnd.checkedSHA != "" && fnd.checkedSHA != fnd.headSHA {
-			prev := read(fnd.Path, fnd.checkedSHA)
-			if (prev.err == nil && now.err == nil && prev.text == now.text) ||
-				(errors.Is(prev.err, ErrNotFound) && errors.Is(now.err, ErrNotFound)) {
-				unchanged = append(unchanged, fnd.ID)
-				continue
-			}
-		}
-		then := read(fnd.Path, fnd.headSHA)
-		if then.err != nil {
+		then, now := read(fnd.Path, fnd.headSHA), read(fnd.Path, head)
+		if then.err != nil || (now.err != nil && !errors.Is(now.err, ErrNotFound)) {
 			continue
 		}
 		if now.err == nil && then.text == now.text {

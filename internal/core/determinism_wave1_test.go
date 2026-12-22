@@ -12,16 +12,15 @@ import (
 	"time"
 )
 
-// WP-2669 Wave 1: fix_check must compare against checkedSHA before headSHA so
-// an open finding whose file hasn't changed since the previous check does not
-// fire fix_check LLM calls on every subsequent push to unrelated files.
-func TestVerifyFindingsSkipsUnchangedSinceCheckedSHA(t *testing.T) {
+// Audit #5640.1: a fix can be made in another file, so once the finding's own
+// file has changed since it was raised, every later push asks fix_check again,
+// even one that leaves that file as the last check saw it.
+func TestVerifyFindingsRechecksFixMadeInAnotherFile(t *testing.T) {
 	se := newShipEnv(t, "github")
 	se.gate("P2")
 	se.sg.fileAt["1111111aaaa:app/login.go"] = "line1\nif user != nil {\nline3\n"
 	se.sg.fileAt["2222222bbbb:app/login.go"] = "line1\n// unrelated comment\nif user != nil {\nline3\n"
 	se.sg.fileAt["3333333cccc:app/login.go"] = "line1\n// unrelated comment\nif user != nil {\nline3\n"
-	se.sg.fileAt["4444444dddd:app/login.go"] = "line1\n// unrelated comment\nif user == nil {\nline3\n"
 
 	// Push 1 (H1): raises 1 open finding on app/login.go.
 	se.pullHook("opened", testPR)
@@ -59,32 +58,18 @@ func TestVerifyFindingsSkipsUnchangedSinceCheckedSHA(t *testing.T) {
 		t.Fatalf("after H2: %+v", rows[0])
 	}
 
-	// Push 3 (H3): app/login.go is identical to H2 (even though it differs from H1!).
-	// verifyFindings MUST skip the LLM and advance checked_sha deterministically to H3.
+	// Push 3 (H3): app/login.go is as it was at H2, but the defect is fixed in
+	// a file it calls, which only fix_check can tell.
+	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"verdict":"fixed","reason":"The caller no longer passes a nil user."}`
+	se.llm.answers["opencode/nemotron-3-ultra-free"] = `{"verdict":"fixed","reason":"The caller no longer passes a nil user."}`
 	beforeH3 := len(se.llm.calls)
 	outH3 := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "3333333cccc"}, &syncResult{findings: rows}, chain)
-	if len(se.llm.calls) != beforeH3 {
-		t.Fatalf("H3 verifyFindings made %d LLM calls on untouched file since checkedSHA, want 0", len(se.llm.calls)-beforeH3)
-	}
-	if outH3.checked != 0 || outH3.skipped != 1 {
-		t.Fatalf("H3 verifyFindings = %+v, want checked=0 skipped=1", outH3)
+	if outH3.checked != 1 || outH3.fixed != 1 || len(se.llm.calls) == beforeH3 {
+		t.Fatalf("H3 verifyFindings = %+v, calls %d -> %d", outH3, beforeH3, len(se.llm.calls))
 	}
 	rows = se.findings(testPR.Number)
-	if rows[0].checkedSHA != "3333333cccc" || rows[0].State != FindingOpen {
-		t.Fatalf("after H3: checked_sha = %q state = %q, want 3333333cccc / open", rows[0].checkedSHA, rows[0].State)
-	}
-
-	// Push 4 (H4): app/login.go actually fixes the defect -> verifyFindings MUST call LLM and mark fixed.
-	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"verdict":"fixed","reason":"The comparison is now ==."}`
-	se.llm.answers["opencode/nemotron-3-ultra-free"] = `{"verdict":"fixed","reason":"The comparison is now ==."}`
-	beforeH4 := len(se.llm.calls)
-	outH4 := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "4444444dddd"}, &syncResult{findings: rows}, chain)
-	if outH4.checked != 1 || outH4.fixed != 1 || len(se.llm.calls) == beforeH4 {
-		t.Fatalf("H4 verifyFindings = %+v, calls %d -> %d", outH4, beforeH4, len(se.llm.calls))
-	}
-	rows = se.findings(testPR.Number)
-	if rows[0].State != FindingFixed || rows[0].checkedSHA != "4444444dddd" {
-		t.Fatalf("after H4: %+v", rows[0])
+	if rows[0].State != FindingFixed || rows[0].checkedSHA != "3333333cccc" {
+		t.Fatalf("after H3: %+v", rows[0])
 	}
 }
 
@@ -296,14 +281,22 @@ func TestAuditRejectionSkipsLLMAndPreservesProvenanceForAlreadyRejectedFinding(t
 	}
 
 	// Haiku re-marks finding 1 as rejected with junk note and NO evidence:
-	// must spend 0 LLM calls AND preserve admin's decided_by, note, evidence, decided_at.
+	// refused, with 0 LLM calls and admin's decided_by, note, evidence, decided_at kept.
 	haiku := re.session("claude-haiku-5-5", "high")
 	if _, err := re.s.MarkAuditFindings(re.ctx, haiku, MarkFindings{
 		IDs:   []string{"1.1"},
 		State: "rejected",
 		Note:  "haiku junk overwrite attempt",
+	}); err == nil || !strings.Contains(err.Error(), "already rejected by a person") {
+		t.Fatalf("haiku re-mark of a person's rejection: err = %v", err)
+	}
+	// One that adds nothing to the person's is an accepted no-op.
+	if _, err := re.s.MarkAuditFindings(re.ctx, haiku, MarkFindings{
+		IDs:   []string{re.id(1)},
+		State: "rejected",
+		Note:  "Human verified false positive",
 	}); err != nil {
-		t.Fatalf("haiku idempotent re-mark failed: %v", err)
+		t.Fatalf("haiku identical re-mark failed: %v", err)
 	}
 	g.mu.Lock()
 	callsAfterAdminRemark := len(g.bodies)
@@ -345,8 +338,8 @@ func TestAuditRejectionSkipsLLMAndPreservesProvenanceForAlreadyRejectedFinding(t
 		IDs:   []string{"1.1"},
 		State: "rejected",
 		Note:  "own-round overwrite attempt",
-	}); err != nil {
-		t.Fatalf("own-round idempotent re-mark failed: %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "already rejected by a person") {
+		t.Fatalf("own-round re-mark of a person's rejection: err = %v", err)
 	}
 	f1Own := re.finding(1)
 	var afterOwnBy, afterOwnAt sql.NullInt64
@@ -373,8 +366,8 @@ func TestAuditRejectionSkipsLLMAndPreservesProvenanceForAlreadyRejectedFinding(t
 		t.Fatalf("first agent rejection calls = %d, want 1", callsAfterFirst)
 	}
 
-	// Second idempotent rejection call on finding 2 must make 0 LLM calls and preserve provenance.
-	if err := re.reject(haiku, 2, "different evidence"); err != nil {
+	// The same rejection again makes 0 LLM calls and keeps its provenance.
+	if err := re.reject(haiku, 2, "a.go:4 acquires mu.Lock()"); err != nil {
 		t.Fatalf("second agent rejection failed: %v", err)
 	}
 	g.mu.Lock()
@@ -388,6 +381,21 @@ func TestAuditRejectionSkipsLLMAndPreservesProvenanceForAlreadyRejectedFinding(t
 		t.Fatalf("provenance changed on idempotent re-mark: got %+v, want %+v", after2, orig2)
 	}
 
+	// Different evidence is weighed like a first rejection, then kept
+	// (Audit #5640.2).
+	if err := re.reject(haiku, 2, "a.go:5 defers mu.Unlock()"); err != nil {
+		t.Fatalf("better-evidenced rejection failed: %v", err)
+	}
+	g.mu.Lock()
+	callsAfterBetter := len(g.bodies)
+	g.mu.Unlock()
+	if callsAfterBetter != callsAfterFirst+1 {
+		t.Fatalf("better-evidenced rejection calls = %d, want %d", callsAfterBetter, callsAfterFirst+1)
+	}
+	if got := re.finding(2); got.Evidence != "a.go:5 defers mu.Unlock()" {
+		t.Fatalf("evidence = %q, want the new one", got.Evidence)
+	}
+
 	// 3. Reopening finding 2 to 'open' must fail closed and require fresh cross-family verification.
 	re.exec(`UPDATE code_audit_findings SET state = 'open' WHERE audit_id = ? AND ordinal = 2`, re.audit)
 	if err := re.reject(haiku, 2, "a.go:4 acquires mu.Lock()"); err != nil {
@@ -396,9 +404,65 @@ func TestAuditRejectionSkipsLLMAndPreservesProvenanceForAlreadyRejectedFinding(t
 	g.mu.Lock()
 	callsAfterReopen := len(g.bodies)
 	g.mu.Unlock()
-	if callsAfterReopen != callsAfterFirst+1 {
-		t.Fatalf("reopened finding calls = %d, want %d (must re-verify)", callsAfterReopen, callsAfterFirst+1)
+	if callsAfterReopen != callsAfterBetter+1 {
+		t.Fatalf("reopened finding calls = %d, want %d (must re-verify)", callsAfterReopen, callsAfterBetter+1)
 	}
+}
+
+// Audit #5640.2: the round's own session can correct its rejection, but not
+// drop its evidence, nor replace a rejection that was weighed.
+func TestOwnRoundCorrectsItsRejection(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	var prID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, re.audit).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"haiku"}', 60, 0)`, re.admin.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, _ := res.LastInsertId()
+	re.exec(`DELETE FROM babysits WHERE pr_id = ?`, prID)
+	re.exec(`INSERT INTO babysits(pr_id, job_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, 0, 0)`, prID, job, re.admin.User.ID)
+	own := *re.session("claude-haiku-5-5", "high")
+	own.RunnerJob = job
+	mark := func(n int, note, evidence string) error {
+		// A mark's event can move the babysit on; keep this session's round live.
+		re.exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, job, prID)
+		_, err := re.s.MarkAuditFindings(re.ctx, &own, MarkFindings{IDs: []string{re.id(n)}, State: "rejected", Note: note, Evidence: evidence})
+		return err
+	}
+	check := func(n int, note, evidence string) {
+		t.Helper()
+		if f := re.finding(n); f.Note != note || f.Evidence != evidence {
+			t.Fatalf("finding %d: note = %q evidence = %q, want %q / %q", n, f.Note, f.Evidence, note, evidence)
+		}
+	}
+
+	if err := mark(1, "first", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := mark(1, "corrected", "a.go:4"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, "corrected", "a.go:4")
+	if err := mark(1, "without evidence", ""); err == nil || !strings.Contains(err.Error(), "--evidence") {
+		t.Fatalf("dropping evidence: err = %v", err)
+	}
+	check(1, "corrected", "a.go:4")
+
+	// A medium or low one left "unchecked" is correctable too.
+	re.exec(`UPDATE code_audit_findings SET state = 'rejected', note = ? WHERE audit_id = ? AND ordinal = 2`, uncheckedNote+"first", re.audit)
+	if err := mark(2, "checked: b.go:2 guards it", ""); err != nil {
+		t.Fatal(err)
+	}
+	check(2, "checked: b.go:2 guards it", "")
+
+	re.exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'weighed', evidence = 'c.go:3', decided_strength = 'at_least: opus' WHERE audit_id = ? AND ordinal = 3`, re.audit)
+	if err := mark(3, "own", "c.go:9"); err == nil || !strings.Contains(err.Error(), "weighed") {
+		t.Fatalf("replacing a weighed rejection: err = %v", err)
+	}
+	check(3, "weighed", "c.go:3")
 }
 
 // WP-2669 Wave 1 (Audit #5630.23, #5630.32, #5630.34): in model mode,
@@ -556,6 +620,14 @@ func TestRunPeriodicFallbackAIOrderAndAttribution(t *testing.T) {
 	}
 	if err := e.s.SetAITask(e.ctx, e.admin, "automation", prov.ID, "opencode/big-pickle", nil); err != nil {
 		t.Fatal(err)
+	}
+
+	// With neither chain configured, the error names tasks an admin can choose,
+	// not the telemetry label.
+	var none map[string]bool
+	_, err = e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "estimate"}, "sys", "prompt", nil, &none)
+	if err == nil || !strings.Contains(err.Error(), `"Verify review findings" or "Estimate story points"`) || strings.Contains(err.Error(), "periodic_verify") {
+		t.Fatalf("unconfigured err = %v", err)
 	}
 
 	// Cancelled context returns immediately without calling LLM.
