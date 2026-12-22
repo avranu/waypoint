@@ -204,4 +204,11 @@ func TestRunGuardStatsCommand(t *testing.T) {
 	if got := strings.Count(out.String(), "\n  guard "); got != 1 {
 		t.Errorf("wp help lists guard %d times, want 1:\n%s", got, out.String())
 	}
+	helpText := out.String()
+	tasksIdx := strings.Index(helpText, "\nTasks:\n")
+	guardIdx := strings.Index(helpText, "\n  guard ")
+	setupIdx := strings.Index(helpText, "\nSetup:\n")
+	if tasksIdx < 0 || setupIdx < 0 || guardIdx < tasksIdx || guardIdx > setupIdx {
+		t.Errorf("expected wp guard under Tasks: (before Setup:), got tasks=%d guard=%d setup=%d", tasksIdx, guardIdx, setupIdx)
+	}
 }
