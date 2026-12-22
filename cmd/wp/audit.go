@@ -23,7 +23,6 @@ requests, and reported back when finished.
   wp audit                  this branch's PR, else the branch vs default (or repo)
   wp audit pr N | branch NAME | commit SHA | range A..B | repo [REF]
   wp audit recent [BRANCH]  changes in the last --since (default 7d)
-  wp audits                 list audits (same as wp audit ls)
 
 Use -m for focus instructions, --model (repeatable) for fallback order, and
 --focus/--path/--exclude/--min-severity to narrow scope. --fix also creates a
