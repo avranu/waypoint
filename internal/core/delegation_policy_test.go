@@ -193,7 +193,7 @@ func TestDelegationRoundLine(t *testing.T) {
 		if !strings.Contains(got, tc.want) {
 			t.Errorf("%s manager round line missing %q: %q", tc.cli, tc.want, got)
 		}
-		for _, bad := range []string{"sonnet-worker", "Sonnet worker", "haiku-worker", "SendMessage", "claudeAgent/claude-sonnet-5-5"} {
+		for _, bad := range []string{"sonnet-worker", "Sonnet worker", "haiku-worker", "SendMessage", "claudeAgent/claude-sonnet"} {
 			if strings.Contains(got, bad) {
 				t.Errorf("%s manager round line must not contain %q: %q", tc.cli, bad, got)
 			}
@@ -453,7 +453,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if ds == nil || ds.Arm != delegArmScouts {
 			t.Fatalf("%s scouts: got %+v", actor.Agent, ds)
 		}
-		for _, want := range []string{"arm scouts", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "claudeAgent/claude-haiku-5-5", "invoke_subagent"} {
+		for _, want := range []string{"arm scouts", "delegate_task", "claudeAgent/claude-sonnet-5-6", "fanout-coordinator", "claudeAgent/claude-haiku-5-5", "invoke_subagent"} {
 			if !strings.Contains(ds.Text, want) {
 				t.Errorf("%s scouts text missing %q:\n%s", actor.Agent, want, ds.Text)
 			}
@@ -472,7 +472,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		for _, want := range []string{
 			"arm manager",
 			"delegate_task",
-			"claudeAgent/claude-sonnet-5-5",
+			"claudeAgent/claude-sonnet-5-6",
 			"fanout-coordinator",
 			"antigravity/gemini-4-neon",
 			`native invoke_subagent with model: "inherit"`,
@@ -489,8 +489,8 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			if !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) {
 				t.Errorf("%s manager code-changes section must direct implementation to Gemini 4 Neon:\n%s", actor.Agent, implSection)
 			}
-			if strings.Contains(implSection, "claudeAgent/claude-sonnet-5-5") {
-				t.Errorf("%s manager code-changes section must not direct code changes to claudeAgent/claude-sonnet-5-5:\n%s", actor.Agent, implSection)
+			if strings.Contains(implSection, "claudeAgent/claude-sonnet") {
+				t.Errorf("%s manager code-changes section must not direct code changes to a claudeAgent Sonnet:\n%s", actor.Agent, implSection)
 			}
 		}
 		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
@@ -683,7 +683,7 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 		forbid    []string
 	}{
 		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}, nil},
-		{delegArmManager, []string{"arm manager", `native invoke_subagent with model: "inherit"`, "fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send"}, []string{"claudeAgent/claude-sonnet-5-5"}},
+		{delegArmManager, []string{"arm manager", `native invoke_subagent with model: "inherit"`, "fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send"}, []string{"claudeAgent/claude-sonnet"}},
 	} {
 		t.Run(tc.arm, func(t *testing.T) {
 			a, _, _ := firstEnv(t)

@@ -112,7 +112,7 @@ Human shortcuts in chat:
 		`wp loop status`,
 		`wp loop check`,
 		`wp loop verify-prompt`,
-		`wp loop record --verdict pass --verifier-model claude-sonnet-5-5 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
+		`wp loop record --verdict pass --verifier-model claude-sonnet-5-6 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
 		`wp loop stop`,
 	},
 }
@@ -150,7 +150,7 @@ func init() {
 			name: "record", args: "--verdict pass|fail --summary TEXT --evidence TEXT [--verifier-model M] [--verifier-ref REF] [--gaps TEXT]",
 			summary: "record an independent verifier verdict pinned to current HEAD",
 			examples: []string{
-				`wp loop record --verdict pass --verifier-model claude-sonnet-5-5 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
+				`wp loop record --verdict pass --verifier-model claude-sonnet-5-6 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
 			},
 			run: cmdLoopRecord,
 		},

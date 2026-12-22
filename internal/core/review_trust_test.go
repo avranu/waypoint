@@ -161,7 +161,7 @@ func TestSeedNames(t *testing.T) {
 			t.Errorf("trusts(%q) = %v, want %v", model, got, want)
 		}
 	}
-	if m, _ := trust.recordOf("claude sonnet (runner)"); m != "claude-sonnet-5-5" {
+	if m, _ := trust.recordOf("claude sonnet (runner)"); m != "claude-sonnet-5-6" {
 		t.Errorf("a runner's findings count under %q", m)
 	}
 }

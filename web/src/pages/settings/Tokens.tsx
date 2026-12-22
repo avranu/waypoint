@@ -267,12 +267,12 @@ export function CreateTokenDialog({ open, onClose }: { open: boolean; onClose: (
           {isAgent && (
             <Field
               label="Agent"
-              hint="provider/model, e.g. anthropic/claude-opus-5-5. A request can name another with the X-Waypoint-Agent header."
+              hint="provider/model, e.g. anthropic/claude-opus-5-6. A request can name another with the X-Waypoint-Agent header."
             >
               <Input
                 value={agent}
                 onChange={(e) => setAgent(e.target.value)}
-                placeholder="anthropic/claude-opus-5-5"
+                placeholder="anthropic/claude-opus-5-6"
                 spellCheck={false}
                 autoComplete="off"
               />

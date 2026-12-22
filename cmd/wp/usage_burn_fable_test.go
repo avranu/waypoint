@@ -101,6 +101,26 @@ func TestGuardUnusualModelFable(t *testing.T) {
 	}
 }
 
+// Opus and Sonnet 5.6 cost what 5.5 did. Without a price of their own they
+// count as the dearer 5.0 generation and stop automation that used 5.5.
+func TestGuardNewClaudeVersionIsNotUnusual(t *testing.T) {
+	for _, tc := range [][2]string{
+		{"claude-opus-5-6", "claude-opus-5-5"},
+		{"claude-opus-5-6[1m]", "claude-opus-5-5"},
+		{"claude-sonnet-5-6", "claude-sonnet-5-5"},
+		{"claude-opus-5-5", "claude-opus-5-6"},
+	} {
+		if guardUnusualModel(tc[0], []string{tc[1]}, nil) {
+			t.Errorf("%s over %s-only automation is unusual", tc[0], tc[1])
+		}
+	}
+	for alias, want := range map[string]string{"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6"} {
+		if p := burnFallbackByID(burnFallbackAliases()[alias]); p.Model != want {
+			t.Errorf("%q is priced as %q, want %s", alias, p.Model, want)
+		}
+	}
+}
+
 // The unusual-model rule decides from the same prices the burn tree counts
 // at. Each row is main's decision before WP-2454 split listed prices from
 // assumed ones: an unlisted id is priced by family, never skipped (audits

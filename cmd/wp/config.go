@@ -28,7 +28,7 @@ type Config struct {
 	Server  string `json:"server"`
 	Token   string `json:"token,omitempty"`
 	Project string `json:"project,omitempty"` // default project for new issues and pages
-	Agent   string `json:"agent,omitempty"`   // agent identity, e.g. anthropic/claude-opus-5-5
+	Agent   string `json:"agent,omitempty"`   // agent identity, e.g. anthropic/claude-opus-5-6
 }
 
 // State is scratch data: which task each working directory's agent took,
@@ -818,7 +818,7 @@ No arguments shows them all.`,
 func init() {
 	configCmd.subs = []*command{
 		{name: "get", args: "KEY", summary: "print one setting", examples: []string{"wp config get project"}, run: configGet},
-		{name: "set", args: "KEY [VALUE]", summary: "change a setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus-5-5"}, run: configSet},
+		{name: "set", args: "KEY [VALUE]", summary: "change a setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus-5-6"}, run: configSet},
 		{name: "server", args: "URL", summary: "set the server (same as set server URL)", examples: []string{"wp config server https://waypoint.example.com"}, hidden: true,
 			run: func(c *cli, args []string) error { return configSet(c, append([]string{"server"}, args...)) }},
 		{name: "doctor", summary: "the same as wp setup doctor", hidden: true, run: setupDoctorCmd.run},

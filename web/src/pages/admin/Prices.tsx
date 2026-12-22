@@ -37,7 +37,7 @@ export function PricesSection() {
         <>
           What a model’s tokens would cost on the API, in USD per million tokens. A price applies to
           every model id that starts with its name (the longest match wins), so{' '}
-          <code className="font-mono text-xs">claude-opus-5-5</code> also prices dated versions of
+          <code className="font-mono text-xs">claude-opus-5-6</code> also prices dated versions of
           it. Costs on Agents → Usage use these; change a price and past usage is repriced. A price
           of 0 means unknown, and its tokens are flagged there.
         </>
@@ -187,7 +187,7 @@ function PriceDialog({
           if (valid) save.mutate()
         }}
       >
-        <Field label="Model" hint="A model id or its start, e.g. claude-opus-5-5 or gpt-5.">
+        <Field label="Model" hint="A model id or its start, e.g. claude-opus-5-6 or gpt-5.">
           <Input value={model} disabled={!!existing} onChange={(e) => setModel(e.target.value)} />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">

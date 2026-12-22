@@ -53,6 +53,8 @@ var curatedT3AutopilotModels = []curatedAutopilotModel{
 	{"t3/antigravity/gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "Antigravity · Gemini quota"},
 	{"t3/antigravity/claude-opus-5-5", "Claude Opus 5.5 (Antigravity)", "Antigravity · Claude & GPT quota"},
 	{"t3/antigravity/claude-sonnet-5-5", "Claude Sonnet 5.5 (Antigravity)", "Antigravity · Claude & GPT quota"},
+	{"t3/claudeAgent/claude-opus-5-6", "Claude Opus 5.6", "Claude Code quota"},
+	{"t3/claudeAgent/claude-sonnet-5-6", "Claude Sonnet 5.6", "Claude Code quota"},
 	{"t3/claudeAgent/claude-opus-5-5", "Claude Opus 5.5", "Claude Code quota"},
 	{"t3/claudeAgent/claude-sonnet-5-5", "Claude Sonnet 5.5", "Claude Code quota"},
 	{"t3/claudeAgent/claude-fable-5-2", "Claude Fable 5.2", "Claude Code quota"},

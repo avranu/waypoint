@@ -85,11 +85,11 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 	if agMgrGot.Delegation == nil || agMgrGot.Delegation.Arm != "manager" {
 		t.Fatalf("antigravity manager delegation = %+v", agMgrGot.Delegation)
 	}
-	if !strings.Contains(agMgrGot.Delegation.Text, "fanout-coordinator") || !strings.Contains(agMgrGot.Delegation.Text, "claudeAgent/claude-sonnet-5-5") {
+	if !strings.Contains(agMgrGot.Delegation.Text, "fanout-coordinator") || !strings.Contains(agMgrGot.Delegation.Text, "claudeAgent/claude-sonnet-5-6") {
 		t.Errorf("antigravity manager text missing fanout-coordinator scout guidance:\n%s", agMgrGot.Delegation.Text)
 	}
 	_, implSection, hasImpl := strings.Cut(agMgrGot.Delegation.Text, "Delegate code changes")
-	if !hasImpl || !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) || strings.Contains(implSection, "claudeAgent/claude-sonnet-5-5") {
+	if !hasImpl || !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) || strings.Contains(implSection, "claudeAgent/claude-sonnet") {
 		t.Errorf("antigravity manager code-changes section wrong:\n%s", agMgrGot.Delegation.Text)
 	}
 

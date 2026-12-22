@@ -54,7 +54,7 @@ type delegArmDef struct {
 }
 
 const (
-	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
+	delegAgySonnet = "claudeAgent/claude-sonnet-5-6"
 	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
 	delegAgyNeon   = "antigravity/gemini-4-neon"
 )

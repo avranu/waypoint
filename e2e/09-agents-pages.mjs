@@ -305,7 +305,7 @@ async function run(width, scheme) {
   await page.getByPlaceholder("Claude Code").fill(`bot ${tag}`);
   await page.getByRole("switch", { name: "Agent token" }).click();
   await page
-    .getByPlaceholder("anthropic/claude-opus-5-5")
+    .getByPlaceholder("anthropic/claude-opus-5-6")
     .fill("anthropic/claude-haiku-5-5");
   await page.getByRole("button", { name: "Create token" }).click();
   await page.getByRole("button", { name: "Done" }).click();

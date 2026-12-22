@@ -16,6 +16,8 @@ const trustFloor = 0.75
 // Limited to frontier models (WP-2086); fast/mid-tier models must earn trust
 // through measured precision.
 var trustedReviewerSeeds = []string{
+	"claude-sonnet-5-6",
+	"claude-opus-5-6",
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
 	"grok-4.7",
@@ -32,7 +34,7 @@ type reviewerTrust struct {
 }
 
 // runnerAliases are the short names the claude CLI takes for a seeded model.
-var runnerAliases = map[string]string{"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
+var runnerAliases = map[string]string{"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "claude-opus-5-6"}
 
 // runnerModel is the model in a runner entry's name ("claude sonnet
 // (runner)", runnerEntryName); any other name is already the model.
@@ -96,8 +98,12 @@ func (s *Service) reviewerTrustWith(ctx context.Context, seeds []string, floor f
 	type count struct{ useful, falsePos, judged float64 }
 	counts := map[string]*count{}
 	now := s.now()
+	cut, err := aliasCutover(ctx, s.db.R)
+	if err != nil {
+		return out, err
+	}
 	for _, f := range fs {
-		m, seeded := out.recordOf(f.model)
+		m, seeded := out.recordOf(nameAt(f.model, f.created, cut))
 		if m == "" || (seeded && f.state == FindingDropped && f.verify == VerifyDropped) {
 			continue
 		}

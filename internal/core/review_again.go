@@ -2787,6 +2787,8 @@ const againTrustFloor = 0.45
 
 var againTrustSeeds = []string{
 	"claude-haiku-5-5",
+	"claude-sonnet-5-6",
+	"claude-opus-5-6",
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
 	"grok-4.7",
@@ -2807,7 +2809,8 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		return false, s.againTrustFault
 	}
 	var model, key string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key FROM code_audits WHERE id = ?`, audit).Scan(&model, &key); err != nil || strings.TrimSpace(model) == "" {
+	var made int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key, created_at FROM code_audits WHERE id = ?`, audit).Scan(&model, &key, &made); err != nil || strings.TrimSpace(model) == "" {
 		return false, err
 	}
 	if model == ownReportModel && strings.HasSuffix(key, ":own") {
@@ -2821,7 +2824,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	name := againRecordOf(rt, model)
+	cut, err := aliasCutover(ctx, s.db.R)
+	if err != nil {
+		return false, err
+	}
+	name := againRecordOf(rt, nameAt(model, made, cut))
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.model, f.state, a.created_at FROM code_audits a JOIN code_audit_findings f ON f.audit_id = a.id
 		WHERE a.created_at >= ? AND a.id != ? AND f.state IN ('fixed', 'confirmed', 'rejected')
@@ -2840,7 +2847,7 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		if err := rows.Scan(&m, &state, &at); err != nil {
 			return false, err
 		}
-		if againRecordOf(rt, m) != name {
+		if againRecordOf(rt, nameAt(m, at, cut)) != name {
 			continue
 		}
 		judged++

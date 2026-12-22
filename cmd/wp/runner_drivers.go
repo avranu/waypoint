@@ -735,7 +735,7 @@ const (
 	// autoCompactWindow (and intentionally above the kit's 200k interactive
 	// compact_window ceiling from WP-147, which triggers compaction around
 	// 130k-166k and discards the 1h cached prefix 1-3x per single-round job;
-	// WP-2487). Sonnet 5.5, Opus 5.5, and Fable 5.2 have flat-priced 1M
+	// WP-2487). Sonnet and Opus 5.5 and 5.6, and Fable 5.2, have flat-priced 1M
 	// context windows with no >200k surcharge; 500k (~480k effective, as
 	// measured by the opt-in live test) prevents premature compaction
 	// thrashing while still bounding runaway sessions below 1M.

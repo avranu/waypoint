@@ -267,7 +267,7 @@ var mcpTools = []mcpTool{
 	{Name: "finish_task", Title: "Finish your part of a task",
 		Description: "Moves the task to its next workflow step (or Done), saves your summary as a comment and releases your claim.",
 		InputSchema: obj([]string{"key"}, map[string]any{"key": str("Issue key"), "comment": str("Summary of what you did (markdown)"),
-			"agent":        str("Your identity, e.g. anthropic/claude-opus-5-5, if your token doesn't say"),
+			"agent":        str("Your identity, e.g. anthropic/claude-opus-5-6, if your token doesn't say"),
 			"input_tokens": map[string]any{"type": "integer"}, "output_tokens": map[string]any{"type": "integer"}, "cost_usd": map[string]any{"type": "number"}})},
 	{Name: "finish_stage", Title: "Complete the current deliverable stage",
 		Description: "Completes the active deliverable stage on a task (equivalent to `wp stage done`).",
@@ -358,7 +358,7 @@ func init() { mcpTools = append(mcpTools, knowledgeTools...) }
 
 func agentQueryProps() map[string]any {
 	return map[string]any{
-		"agent":   str("Your identity, e.g. anthropic/claude-opus-5-5, if your token doesn't say"),
+		"agent":   str("Your identity, e.g. anthropic/claude-opus-5-6, if your token doesn't say"),
 		"project": str("Only this project (key)"),
 		"repo":    str("Only work for this repo (owner/name)"),
 		"step":    str("Only tasks at this workflow step, e.g. review"),

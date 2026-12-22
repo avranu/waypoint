@@ -317,6 +317,16 @@ func classifyTransientArbiterError(err error, attempts []ModelAttempt, now time.
 
 func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss *Issue, runs []StructuredStageRun, idx int, cur StructuredStageRun, reviewerModel string, auditID int64, findings []string) stageArbiterVerdict {
 	authorModel := s.resolveStageAuthorModel(ctx, cur, iss, auditID)
+	// The reviewer's name is the stage audit's: what a short name there stood
+	// for depends on when that audit was made.
+	var made int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, auditID).Scan(&made); err == nil {
+		if cut, err := aliasCutover(ctx, s.db.R); err != nil {
+			s.log.WarnContext(ctx, "structured stage: read when short model names moved to 5.6", "issue", iss.Key, "err", err)
+		} else {
+			reviewerModel = nameAt(reviewerModel, made, cut)
+		}
+	}
 	if modelFamilyOf(authorModel) == "" {
 		return stageArbiterVerdict{
 			decision:  arbiterDecisionFail,

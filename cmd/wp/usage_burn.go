@@ -35,20 +35,23 @@ type burnPrice struct {
 // burnFallbackPrices are used when a model has no prefix match in the server's
 // price table (or when the table has not been fetched). They are exactly the
 // rows seeded in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
-// 0326_claude_model_prices.sql), no more and no less, so the CLI prices no id
-// the server leaves unpriced (TestBurnFallbackMatchesSeed checks both ways).
+// 0326_claude_model_prices.sql, 0402_claude_5_6_prices.sql), no more and no
+// less, so the CLI prices no id the server leaves unpriced
+// (TestBurnFallbackMatchesSeed checks both ways).
 var burnFallbackPrices = []burnPrice{
 	{"claude-fable-5-2", 8, 40, 10, 16, 0.2},
 	{"claude-mythos-5-2", 8, 40, 10, 16, 0.2},
 	{"claude-fable-5-1", 10, 50, 12.5, 20, 0.25},
 	{"claude-mythos-5-1", 10, 50, 12.5, 20, 0.25},
 	{"claude-fable-5", 10, 50, 12.5, 20, 1},
+	{"claude-opus-5-6", 4, 20, 5, 8, 0.2},
 	{"claude-opus-5-5", 4, 20, 5, 8, 0.2},
 	{"claude-opus-5", 5, 25, 6.25, 10, 0.5},
 	{"claude-opus-4-8", 5, 25, 6.25, 10, 0.5},
 	{"claude-opus-4-7", 5, 25, 6.25, 10, 0.5},
 	{"claude-opus-4-6", 5, 25, 6.25, 10, 0.5},
 	{"claude-opus-4-5", 5, 25, 6.25, 10, 0.5},
+	{"claude-sonnet-5-6", 2, 10, 2.5, 4, 0.1},
 	{"claude-sonnet-5-5", 2, 10, 2.5, 4, 0.1},
 	{"claude-sonnet-5", 2, 10, 2.5, 4, 0.2},
 	{"claude-sonnet-4-6", 3, 15, 3.75, 6, 0.3},
@@ -74,8 +77,8 @@ var burnFallbackAliases = sync.OnceValue(func() map[string]string {
 	return map[string]string{
 		"fable":        "claude-fable-5-2",
 		"mythos":       "claude-mythos-5-2",
-		"opus":         "claude-opus-5-5",
-		"sonnet":       "claude-sonnet-5-5",
+		"opus":         "claude-opus-5-6",
+		"sonnet":       "claude-sonnet-5-6",
 		"haiku":        "claude-haiku-5-5",
 		"neon":         "gemini-4-neon",
 		"hydrogen":     "gemini-4-hydrogen",
