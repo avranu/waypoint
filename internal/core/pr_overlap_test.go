@@ -2096,13 +2096,21 @@ func TestPROverlapDispatchCASPreventsDismissResurrectionAndHeadClobber(t *testin
 			t.Fatalf("dispatchPROverlapReconcile returned before PRDiff hook fired: err=%v", err)
 		}
 
-		// Dismiss while dispatch is blocked in PRDiff.
-		if _, err := be.s.DismissPROverlap(be.ctx, be.admin, ovID, "not needed"); err != nil {
-			t.Fatal(err)
-		}
+		// Dismiss while dispatch is blocked in PRDiff. Dismiss serialises on the
+		// overlap lock dispatch holds, so it completes only after dispatch does
+		// and must then cancel whatever job dispatch enqueued.
+		dismissed := make(chan error, 1)
+		go func() {
+			_, derr := be.s.DismissPROverlap(be.ctx, be.admin, ovID, "not needed")
+			dismissed <- derr
+		}()
+		time.Sleep(50 * time.Millisecond)
 		close(releaseDiff)
 		if err := <-done; err != nil {
 			t.Fatalf("dispatchPROverlapReconcile: %v", err)
+		}
+		if err := <-dismissed; err != nil {
+			t.Fatal(err)
 		}
 
 		got, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
@@ -2242,8 +2250,12 @@ func TestPROverlapDispatchCASPreventsDismissResurrectionAndHeadClobber(t *testin
 		var enqueuedJobID int64
 		be.s.overlapBeforeDispatchCommitHook = func(overlapID, jobID int64) {
 			enqueuedJobID = jobID
-			if _, derr := be.s.DismissPROverlap(be.ctx, be.admin, overlapID, "dismissed right before CAS"); derr != nil {
-				t.Errorf("DismissPROverlap in CAS hook: %v", derr)
+			// DismissPROverlap now waits on the overlap lock dispatch holds, so a
+			// dismissal can no longer interleave here through the service; write the
+			// state a lock-bypassing writer would leave to exercise the SQL CAS.
+			if _, derr := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ?, runner_job_id = NULL, outcome_note = 'dismissed right before CAS', resolved_at = ? WHERE id = ?`,
+				proverlap.StatusDismissed, be.s.nowMS(), overlapID); derr != nil {
+				t.Errorf("dismiss in CAS hook: %v", derr)
 			}
 		}
 		defer func() { be.s.overlapBeforeDispatchCommitHook = nil }()
