@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -336,5 +338,99 @@ func TestSessionStartSuppressesBloatOnRunnerJobs(t *testing.T) {
 	}
 	if len(started) != 1 {
 		t.Errorf("interactive SessionStart background kit sync calls = %v, want 1", started)
+	}
+}
+
+func TestDriversRelaxNullableRequiredSchemas(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "job-work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	strict := `{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{` +
+		`"summary":{"type":"string"},` +
+		`"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","refers_to"],"properties":{` +
+		`"title":{"type":"string"},` +
+		`"refers_to":{"type":["string","null"]}}}}}}`
+
+	// Claude driver removes nullable refers_to from required while keeping it in properties.
+	cdrv, err := claudeDriver(agentJob{CLI: "claude", Permission: "read", JSONSchema: strict}, "audit", work)
+	if err != nil {
+		t.Fatalf("claudeDriver: %v", err)
+	}
+	if cdrv.env[runnerReadJobEnv] != "1" {
+		t.Errorf("claude read driver %s = %q, want 1", runnerReadJobEnv, cdrv.env[runnerReadJobEnv])
+	}
+	idx := slices.Index(cdrv.args, "--json-schema")
+	if idx < 0 || idx+1 >= len(cdrv.args) {
+		t.Fatalf("claudeDriver missing --json-schema: %v", cdrv.args)
+	}
+	var parsed struct {
+		Required   []string `json:"required"`
+		Properties struct {
+			Findings struct {
+				Items struct {
+					Required   []string       `json:"required"`
+					Properties map[string]any `json:"properties"`
+				} `json:"items"`
+			} `json:"findings"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(cdrv.args[idx+1]), &parsed); err != nil {
+		t.Fatalf("claudeDriver schema invalid JSON: %v", err)
+	}
+	if !slices.Equal(parsed.Required, []string{"summary", "findings"}) {
+		t.Errorf("top-level required = %v", parsed.Required)
+	}
+	items := parsed.Properties.Findings.Items
+	if slices.Contains(items.Required, "refers_to") {
+		t.Errorf("claudeDriver kept nullable refers_to in required: %v", items.Required)
+	}
+	if !slices.Contains(items.Required, "title") {
+		t.Errorf("claudeDriver dropped non-nullable title from required: %v", items.Required)
+	}
+	if _, ok := items.Properties["refers_to"]; !ok {
+		t.Errorf("claudeDriver dropped refers_to from properties")
+	}
+
+	// Antigravity driver also relaxes nullable required properties.
+	oldGuard := agyReadGuard
+	t.Cleanup(func() { agyReadGuard = oldGuard })
+	agyReadGuard = func() error { return nil }
+	agySchemaFile := filepath.Join(t.TempDir(), "agy.schema.json")
+	adrv, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", JSONSchema: strict, SchemaFile: agySchemaFile}, "audit", work)
+	if err != nil {
+		t.Fatalf("antigravityDriver: %v", err)
+	}
+	if adrv.env[runnerReadOnlyEnv] != "1" {
+		t.Errorf("antigravity read driver %s = %q, want 1", runnerReadOnlyEnv, adrv.env[runnerReadOnlyEnv])
+	}
+	rawAgy, err := os.ReadFile(agySchemaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawAgy, &parsed); err != nil {
+		t.Fatalf("antigravity schema invalid JSON: %v", err)
+	}
+	if slices.Contains(parsed.Properties.Findings.Items.Required, "refers_to") {
+		t.Errorf("antigravityDriver kept nullable refers_to in required: %v", parsed.Properties.Findings.Items.Required)
+	}
+
+	// Codex driver preserves OpenAI strict mode verbatim (refers_to stays in required).
+	codexSchemaFile := filepath.Join(t.TempDir(), "codex.schema.json")
+	if _, err := codexDriver(agentJob{CLI: "codex", ReadOnly: true, JSONSchema: strict, SchemaFile: codexSchemaFile}, "audit", work); err != nil {
+		t.Fatalf("codexDriver: %v", err)
+	}
+	rawCodex, err := os.ReadFile(codexSchemaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawCodex) != strict {
+		t.Errorf("codexDriver mutated strict schema:\ngot:  %s\nwant: %s", rawCodex, strict)
+	}
+
+	// Schemas without nullable required fields pass through unchanged.
+	plain := `{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}`
+	if got := relaxNullableRequired(plain); got != plain {
+		t.Errorf("relaxNullableRequired mutated plain schema: %s", got)
 	}
 }

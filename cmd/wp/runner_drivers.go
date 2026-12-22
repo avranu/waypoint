@@ -127,6 +127,85 @@ func schemaRequired(schema string) []string {
 	return s.Required
 }
 
+// relaxNullableRequired returns a JSON schema with nullable properties (those
+// whose "type" array contains "null", used by OpenAI strict mode to mark
+// optional fields) removed from their enclosing object's "required" list.
+// Non-strict JSON Schema validators such as Claude Code's --json-schema reject
+// answers that omit a property listed in "required", whereas OpenAI/Codex
+// strict mode requires every property to be listed (WP-2687). Returns schema
+// unchanged when it is not valid JSON or has no nullable required properties.
+func relaxNullableRequired(schema string) string {
+	var root any
+	if err := json.Unmarshal([]byte(schema), &root); err != nil {
+		return schema
+	}
+	changed := false
+	isNullable := func(prop any) bool {
+		m, ok := prop.(map[string]any)
+		if !ok {
+			return false
+		}
+		ts, ok := m["type"].([]any)
+		if !ok {
+			return false
+		}
+		for _, t := range ts {
+			if s, ok := t.(string); ok && s == "null" {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(n any)
+	walk = func(n any) {
+		m, ok := n.(map[string]any)
+		if !ok {
+			return
+		}
+		props, _ := m["properties"].(map[string]any)
+		if req, ok := m["required"].([]any); ok && len(props) > 0 {
+			kept := make([]any, 0, len(req))
+			for _, r := range req {
+				name, _ := r.(string)
+				if name != "" && isNullable(props[name]) {
+					changed = true
+					continue
+				}
+				kept = append(kept, r)
+			}
+			if len(kept) != len(req) {
+				if len(kept) == 0 {
+					delete(m, "required")
+				} else {
+					m["required"] = kept
+				}
+			}
+		}
+		for _, p := range props {
+			walk(p)
+		}
+		if items, ok := m["items"]; ok {
+			walk(items)
+		}
+		for _, k := range []string{"anyOf", "oneOf", "allOf"} {
+			if alts, ok := m[k].([]any); ok {
+				for _, a := range alts {
+					walk(a)
+				}
+			}
+		}
+	}
+	walk(root)
+	if !changed {
+		return schema
+	}
+	b, err := json.Marshal(root)
+	if err != nil {
+		return schema
+	}
+	return string(b)
+}
+
 // jsonAnswer is the JSON value in text (bare or in a code fence), if it is one.
 func jsonAnswer(text string) json.RawMessage {
 	t := strings.TrimSpace(text)
@@ -902,7 +981,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--effort", in.Effort)
 	}
 	if in.JSONSchema != "" {
-		args = append(args, "--json-schema", in.JSONSchema)
+		args = append(args, "--json-schema", relaxNullableRequired(in.JSONSchema))
 	}
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
@@ -1729,7 +1808,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if f == "" {
 			f = filepath.Join(work, "..", filepath.Base(work)+".schema.json")
 		}
-		if err := os.WriteFile(f, []byte(in.JSONSchema), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
+		if err := os.WriteFile(f, []byte(relaxNullableRequired(in.JSONSchema)), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
 			return nil, err
 		}
 		args = append(args, "--json-schema", f)

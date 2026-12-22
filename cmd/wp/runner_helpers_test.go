@@ -1385,3 +1385,215 @@ func TestHelpersCircuitBreakOnClaudeUsageLimit(t *testing.T) {
 		t.Fatalf("post-restart verify runs = %+v, want skipped", resumed.runs)
 	}
 }
+
+func TestSecondReadSchemaOptionalFieldsAndPrompts(t *testing.T) {
+	// 1. readSchema and readBatchSchema must keep verdict/evidence/severity (and id in batch)
+	// required, while leaving title/path/line/problem optional so refuted/unsupported verdicts
+	// can omit them cleanly.
+	var single struct {
+		Required   []string       `json:"required"`
+		Properties map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(readSchema), &single); err != nil {
+		t.Fatalf("readSchema invalid JSON: %v", err)
+	}
+	for _, k := range []string{"verdict", "evidence", "severity"} {
+		if !slices.Contains(single.Required, k) {
+			t.Errorf("readSchema missing required %q: %v", k, single.Required)
+		}
+	}
+	for _, k := range []string{"title", "path", "line", "problem"} {
+		if slices.Contains(single.Required, k) {
+			t.Errorf("readSchema still requires optional %q: %v", k, single.Required)
+		}
+		if _, ok := single.Properties[k]; !ok {
+			t.Errorf("readSchema missing property %q", k)
+		}
+	}
+
+	var batch struct {
+		Properties struct {
+			Verdicts struct {
+				Items struct {
+					Required   []string       `json:"required"`
+					Properties map[string]any `json:"properties"`
+				} `json:"items"`
+			} `json:"verdicts"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(readBatchSchema), &batch); err != nil {
+		t.Fatalf("readBatchSchema invalid JSON: %v", err)
+	}
+	bItems := batch.Properties.Verdicts.Items
+	for _, k := range []string{"id", "verdict", "evidence", "severity"} {
+		if !slices.Contains(bItems.Required, k) {
+			t.Errorf("readBatchSchema missing required %q: %v", k, bItems.Required)
+		}
+	}
+	for _, k := range []string{"title", "path", "line", "problem"} {
+		if slices.Contains(bItems.Required, k) {
+			t.Errorf("readBatchSchema still requires optional %q: %v", k, bItems.Required)
+		}
+		if _, ok := bItems.Properties[k]; !ok {
+			t.Errorf("readBatchSchema missing property %q", k)
+		}
+	}
+
+	// 2. Behavioral decode: both readSingle and batched secondReads cleanly handle
+	// refuted/unsupported responses that omit title, path, line, and problem.
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package p\nfunc f() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	env := &helperEnv{
+		work: work,
+		run:  &jobRun{out: newLogSink()},
+		h:    &auditHelpers{CLI: "claude", Model: "haiku"},
+		exec: func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+			calls++
+			if schema == readBatchSchema {
+				return json.RawMessage(`{"verdicts":[` +
+					`{"id":"goals.1","verdict":"refuted","evidence":"a.go:2 handles it","severity":"high"},` +
+					`{"id":"goals.2","verdict":"unsupported","evidence":"external module unreadable","severity":"high"}` +
+					`]}`), 0.01, nil
+			}
+			return json.RawMessage(`{"verdict":"refuted","evidence":"a.go:2 handles it","severity":"medium"}`), 0.01, nil
+		},
+	}
+	runs := []helperRun{
+		{
+			Check: "goals",
+			State: "done",
+			Leads: []panelLead{
+				{ID: "goals.1", Title: "T1", Path: "a.go", Line: 2, Severity: "high", Problem: "P1"},
+				{ID: "goals.2", Title: "T2", Path: "a.go", Line: 2, Severity: "high", Problem: "P2"},
+				{ID: "goals.3", Title: "T3", Path: "a.go", Line: 2, Severity: "medium", Problem: "P3"},
+			},
+		},
+	}
+	// Single-item readSingle with omitted optional fields.
+	rd := env.readSingle(context.Background(), runs[0].Leads[2])
+	if rd.err != nil || rd.verdict != "refuted" || rd.evidence != "a.go:2 handles it" || rd.severity != "medium" {
+		t.Fatalf("readSingle omitted-fields decode = %+v", rd)
+	}
+	// Batched secondReads with omitted optional fields (1 batch call for goals.1+goals.2, no fallback retries).
+	calls = 0
+	runs[0].Leads = runs[0].Leads[:2]
+	env.secondReads(context.Background(), runs)
+	if calls != 1 {
+		t.Errorf("batched secondReads calls = %d, want 1 (no fallback retries)", calls)
+	}
+	if len(runs[0].Leads) != 0 || len(runs[0].Cut) != 2 {
+		t.Fatalf("after secondReads: kept=%d cut=%d, want 0 and 2", len(runs[0].Leads), len(runs[0].Cut))
+	}
+	if !strings.HasPrefix(runs[0].Cut[0].Why, cutRefuted) || !strings.HasPrefix(runs[0].Cut[1].Why, cutUnsupported) {
+		t.Errorf("cut reasons = [%q, %q]", runs[0].Cut[0].Why, runs[0].Cut[1].Why)
+	}
+
+	// 3. Prompt guidance: read-only tools only (no Bash), Glob fallback, external deps -> unsupported.
+	rp := readPrompt(panelLead{ID: "goals.1", Title: "T", Path: "a.go", Line: 1, Severity: "low", Problem: "P"})
+	rbp := readBatchPrompt([]panelLead{{ID: "goals.1", Title: "T", Path: "a.go", Line: 1, Severity: "low", Problem: "P"}})
+	vp := verifyPrompt(map[string]any{"title": "T", "path": "a.go", "line": float64(1), "severity": "low", "problem": "P"})
+	vbp := verifyBatchPrompt([]string{"f1"}, []map[string]any{{"title": "T", "path": "a.go", "line": float64(1), "severity": "low", "problem": "P"}})
+	pp := env.panelPrompt("diff", "", "")
+	for name, p := range map[string]string{"readPrompt": rp, "readBatchPrompt": rbp, "verifyPrompt": vp, "verifyBatchPrompt": vbp} {
+		for _, want := range []string{"Read, Grep, Glob", "no shell/Bash tool", "use Glob", "Go module cache"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("%s missing %q", name, want)
+			}
+		}
+	}
+	for name, p := range map[string]string{"readPrompt": rp, "readBatchPrompt": rbp} {
+		if !strings.Contains(p, "omit title, path, line, and problem") {
+			t.Errorf("%s missing aligned optional-fields wording", name)
+		}
+	}
+	if !strings.Contains(pp, "Read, Grep, Glob") || !strings.Contains(pp, "no shell/Bash tool") {
+		t.Errorf("panelPrompt missing read-only tool notice")
+	}
+}
+
+func TestLeadPathBareBasenameResolution(t *testing.T) {
+	work := t.TempDir()
+	outside := t.TempDir()
+	writeFile := func(base, rel, body string) {
+		t.Helper()
+		full := filepath.Join(base, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unique nested file.
+	writeFile(work, "internal/core/unique_file.go", "l1\nl2\nl3\nl4\nl5\n")
+	// Root + nested same basename: root must win.
+	writeFile(work, "root_wins.go", "root\n")
+	writeFile(work, "sub/root_wins.go", "nested\n")
+	// Two files with same basename, only one changed in .waypoint-audit/diff/.
+	writeFile(work, "pkg/a/changed_one.go", "a\n")
+	writeFile(work, "pkg/b/changed_one.go", "b1\nb2\nb3\n")
+	writeFile(work, auditChangeDir+"/diff/pkg/b/changed_one.go.diff", "+b2\n")
+	// Two files with same basename, neither changed -> ambiguous.
+	writeFile(work, "pkg/a/ambig.go", "a\n")
+	writeFile(work, "pkg/b/ambig.go", "b\n")
+	// Two files with same basename, BOTH changed -> still ambiguous.
+	writeFile(work, "pkg/a/both_changed.go", "a\n")
+	writeFile(work, "pkg/b/both_changed.go", "b\n")
+	writeFile(work, auditChangeDir+"/diff/pkg/a/both_changed.go.diff", "+a\n")
+	writeFile(work, auditChangeDir+"/diff/pkg/b/both_changed.go.diff", "+b\n")
+	// Root directory with nested file of same name -> dir must not resolve to nested file.
+	if err := os.MkdirAll(filepath.Join(work, "pkgdir"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(work, "other/pkgdir", "not a dir\n")
+	// Escaping symlink with unique basename -> must never match.
+	writeFile(outside, "secret.go", "secret\n")
+	if err := os.Symlink(filepath.Join(outside, "secret.go"), filepath.Join(work, "pkg/a/secret.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		in      string
+		want    string
+		wantHow int
+	}{
+		{"unique_file.go", "internal/core/unique_file.go", leadPathOK},
+		{"./unique_file.go", "internal/core/unique_file.go", leadPathOK},
+		{"root_wins.go", "root_wins.go", leadPathOK},
+		{"changed_one.go", "pkg/b/changed_one.go", leadPathOK},
+		{"ambig.go", "", leadPathMissing},
+		{"both_changed.go", "", leadPathMissing},
+		{"pkgdir", "", leadPathMissing},
+		{"pkgdir/", "", leadPathMissing},
+		{"secret.go", "", leadPathMissing},
+		{"wrong/unique_file.go", "", leadPathMissing},
+	}
+	for _, tc := range cases {
+		got, how := leadPath(work, tc.in)
+		if got != tc.want || how != tc.wantHow {
+			t.Errorf("leadPath(%q) = (%q, %d), want (%q, %d)", tc.in, got, how, tc.want, tc.wantHow)
+		}
+	}
+
+	// End-to-end through pruneLeads: bare basename resolves to full path and validates line count.
+	kept, cut, why := pruneLeads(work, []rawLead{
+		{Title: "valid line", Path: "unique_file.go", Line: 4, Severity: "high", Problem: "bug"},
+		{Title: "line past end", Path: "changed_one.go", Line: 99, Severity: "medium", Problem: "bug"},
+		{Title: "ambiguous", Path: "ambig.go", Line: 1, Severity: "low", Problem: "bug"},
+	})
+	if len(cut) != 0 || why != "" || len(kept) != 3 {
+		t.Fatalf("pruneLeads: kept=%d cut=%d why=%q", len(kept), len(cut), why)
+	}
+	if kept[0].Path != "internal/core/unique_file.go" || kept[0].Line != 4 {
+		t.Errorf("resolved unique lead = %+v, want internal/core/unique_file.go:4", kept[0])
+	}
+	if kept[1].Path != "pkg/b/changed_one.go" || kept[1].Line != 0 {
+		t.Errorf("resolved changed lead = %+v, want pkg/b/changed_one.go:0", kept[1])
+	}
+	if kept[2].Path != "" || !strings.Contains(kept[2].Problem, "ambig.go") {
+		t.Errorf("ambiguous lead = %+v, want empty path with note", kept[2])
+	}
+}

@@ -1116,7 +1116,7 @@ const auditSchema = `{"type":"object","additionalProperties":false,"required":["
 	`"severity":{"type":"string","enum":["critical","high","medium","low"]},` +
 	`"problem":{"type":"string","description":"What goes wrong, and when: the input or sequence of events that sets it off."},` +
 	`"confirm":{"type":"string","description":"How someone could confirm it: a test to write, an input to try, or the lines to read."},` +
-	`"refers_to":{"type":"string","description":"The id of the listed point this finding is about (a fix that did not hold, a wrong rejection); an empty string for a finding about anything else, and when the prompt lists no points."}}}}}}`
+	`"refers_to":{"type":["string","null"],"description":"The id of the listed point this finding is about (a fix that did not hold, a wrong rejection); an empty string or null for a finding about anything else, and when the prompt lists no points."}}}}}}`
 
 // codeAuditPrompt is what the model is asked: the rules every audit keeps, then
 // what the requester asked for. The runner adds the change's diff.
@@ -1181,7 +1181,7 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 - No style nits, no "consider adding", nothing you did not check against the code.
 - Do not propose patches or plans: say what is wrong and how someone could confirm it.
 - Severity: critical (data lost or exposed, a security hole, an outage), high (wrong results people will hit), medium (wrong in some cases), low (minor).
-- %s Change nothing: no edits, no commits, no commands that write.
+- %s Change nothing: no edits, no commits, no commands that write. Use only the read/search tools provided to this session (do not attempt shell commands if no shell tool is available), and do not guess about files or external dependencies you cannot read in the checkout.
 - If nothing is worth reporting, give an empty list of findings and say so in the summary.`, count)
 	if a.MinSeverity != "" {
 		fmt.Fprintf(&b, "\n- Report only findings of %s severity or worse; leave out anything less.", a.MinSeverity)

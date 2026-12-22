@@ -246,7 +246,7 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 			r = &nudgeRule{kind: kind, text: text}
 		}
 	}
-	canTell := r == nil && !refused && c.sessionArm(cwd, in.SessionID, expSearchNudge) != "off"
+	canTell := r == nil && !refused && !isReadOnlyRunnerJob() && c.sessionArm(cwd, in.SessionID, expSearchNudge) != "off"
 	if !ti.Bg && c.chainNudge(&in, cwd, chainStep(in.ToolName, ti.Command, ti.FilePath), canTell) {
 		r = &nudgeRule{kind: chainKind, text: chainText}
 	}

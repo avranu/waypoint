@@ -56,7 +56,12 @@ func bigReadPath(p, cwd string) string {
 }
 
 // bigReadNote: abs is the file when known, for the wp code show pointer.
+// In read-only runner sessions (which have no Bash tool, only Read/Grep/Glob),
+// never suggest shell commands like grep -n or wp code show.
 func bigReadNote(subject, abs, cwd string) string {
+	if isReadOnlyRunnerJob() {
+		return subject + ": use Grep to locate what you need, or Read with offset/limit."
+	}
 	s := subject + ": use `grep -n`, Read with offset/limit"
 	if h := outlineHint(abs, cwd); h != "" {
 		s += ", or " + h
