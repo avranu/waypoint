@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -90,24 +91,20 @@ func TestWeakerAgentLeavesAStrongersRejection(t *testing.T) {
 
 func TestOwnRoundLeavesAWeighedRejection(t *testing.T) {
 	re := newRejectionEnv(t, "claude/sonnet")
-	var prID int64
-	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, re.audit).Scan(&prID); err != nil {
-		t.Fatal(err)
-	}
-	res, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"haiku"}', 60, 0)`, re.admin.User.ID)
+	issue, err := re.s.CreateIssue(re.ctx, re.admin, IssueInput{Project: re.p.Key, Title: "Export the board"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, _ := res.LastInsertId()
-	re.exec(`DELETE FROM babysits WHERE pr_id = ?`, prID)
-	re.exec(`INSERT INTO babysits(pr_id, job_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, 0, 0)`, prID, job, re.admin.User.ID)
-	own := *re.session("claude-haiku-5-5", "high")
-	own.RunnerJob = job
-	mark := func(n int, note, evidence string) error {
-		// A mark's event can move the babysit on; keep this session's round live.
-		re.exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, job, prID)
-		return re.mark(&own, n, "rejected", note, evidence)
+	own := re.session("claude-haiku-5-5", "high")
+	// The audit becomes that of a review round started for this session.
+	res, err := re.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, session_id, created_at, updated_at)
+		SELECT id, 'review', ?, 0, 0 FROM issues WHERE title = ?`, own.Session, issue.Title)
+	if err != nil {
+		t.Fatal(err)
 	}
+	round, _ := res.LastInsertId()
+	re.exec(`UPDATE code_audits SET request_key = ? WHERE id = ?`, fmt.Sprintf("review-round:%d", round), re.audit)
+	mark := func(n int, note, evidence string) error { return re.mark(own, n, "rejected", note, evidence) }
 
 	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1"); err != nil {
 		t.Fatal(err)
