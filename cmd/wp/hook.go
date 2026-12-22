@@ -473,6 +473,9 @@ func installClaudeHooks(path string, o hookInstallOpts) (hookInstallResult, erro
 		if err := json.Unmarshal(raw, &settings); err != nil {
 			return res, fmt.Errorf("%s isn't valid JSON, so it was left alone: %w", path, err)
 		}
+		if settings == nil {
+			settings = map[string]any{}
+		}
 	}
 	res.present = hasOurHooks(settings)
 	if o.onlyIfInstalled && !res.present {
@@ -728,6 +731,9 @@ func addHook(settings map[string]any, event, command, marker string) (bool, erro
 // addHookOpts is addHook with settings: an entry of ours that is there
 // already is brought up to date (command, matcher, async, timeout).
 func addHookOpts(settings map[string]any, event, command, marker string, o hookOpts) (bool, error) {
+	if settings == nil {
+		return false, errors.New("settings is nil")
+	}
 	hooks, ok := settings["hooks"].(map[string]any)
 	if !ok && settings["hooks"] != nil {
 		return false, errors.New(`"hooks" isn't an object`)

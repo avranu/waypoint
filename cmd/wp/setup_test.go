@@ -663,3 +663,45 @@ func TestSetupGoesOnPastABadAntigravityHooksFile(t *testing.T) {
 		t.Errorf("agy's file changed: %s", got)
 	}
 }
+
+func TestInstallClaudeHooksHandlesNullJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		uninstall bool
+		wantChg   bool
+	}{
+		{name: "top-level null install", raw: "null\n", uninstall: false, wantChg: true},
+		{name: "hooks null install", raw: `{"model":"opus","hooks":null}` + "\n", uninstall: false, wantChg: true},
+		{name: "top-level null uninstall", raw: "null\n", uninstall: true, wantChg: false},
+		{name: "hooks null uninstall", raw: `{"hooks":null}` + "\n", uninstall: true, wantChg: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res, err := installClaudeHooks(path, hookInstallOpts{exe: "/opt/wp/bin/wp", uninstall: tc.uninstall})
+			if err != nil {
+				t.Fatalf("installClaudeHooks(%s): %v", tc.name, err)
+			}
+			if res.changed != tc.wantChg {
+				t.Fatalf("changed = %v, want %v", res.changed, tc.wantChg)
+			}
+			if !tc.uninstall {
+				got := readSettings(t, path)
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+					t.Fatalf("resulting settings.json is invalid JSON: %v\n%s", err, got)
+				}
+				if !hasOurHooks(parsed) {
+					t.Fatalf("expected Waypoint hooks to be installed:\n%s", got)
+				}
+				if strings.Contains(tc.raw, `"opus"`) && parsed["model"] != "opus" {
+					t.Errorf("existing model setting lost: %v", parsed["model"])
+				}
+			}
+		})
+	}
+}

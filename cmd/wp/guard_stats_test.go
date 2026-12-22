@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,5 +80,128 @@ func TestAnalyzeMemoryMDAndHelperBreakdown(t *testing.T) {
 	retryOnly := helperStatsText([]helperStat{{Check: "assumptions", Runs: 2, Done: 2, Answered: 1}})
 	if !strings.Contains(retryOnly, "(1 retry/other)") {
 		t.Errorf("pure retry/other breakdown hidden:\n%s", retryOnly)
+	}
+}
+
+func TestNoDuplicateCommandNamesOrAliases(t *testing.T) {
+	linkCommands()
+	// Pre-existing shadowed aliases in out-of-scope commands (ls's "search"
+	// shadowed by searchCmd; env read's "get" shadowed by env show). Primary
+	// command names are never allowlisted and no new alias collisions may land.
+	preExistingShadowedAliases := map[string]bool{
+		"top-level:search": true,
+		"wp env:get":       true,
+	}
+	var checkList func(scope string, list []*command)
+	checkList = func(scope string, list []*command) {
+		seenNames := map[string]*command{}
+		seenAll := map[string]*command{}
+		for _, cmd := range list {
+			if cmd.name == "" {
+				t.Errorf("%s: command has empty name", scope)
+				continue
+			}
+			if prev, dup := seenNames[cmd.name]; dup {
+				t.Errorf("%s: duplicate command name %q (%q and %q)", scope, cmd.name, prev.path(), cmd.path())
+			} else {
+				seenNames[cmd.name] = cmd
+			}
+			names := append([]string{cmd.name}, cmd.aliases...)
+			local := map[string]bool{}
+			for _, n := range names {
+				if local[n] {
+					t.Errorf("%s: command %q repeats name/alias %q", scope, cmd.path(), n)
+				}
+				local[n] = true
+				if prev, dup := seenAll[n]; dup {
+					if !preExistingShadowedAliases[scope+":"+n] {
+						t.Errorf("%s: name/alias %q collides between %q and %q", scope, n, prev.path(), cmd.path())
+					}
+				} else {
+					seenAll[n] = cmd
+				}
+			}
+			if len(cmd.subs) > 0 {
+				checkList("wp "+cmd.path(), cmd.subs)
+			}
+		}
+	}
+	checkList("top-level", commands)
+
+	topOwners := map[string]*command{}
+	for _, cmd := range commands {
+		topOwners[cmd.name] = cmd
+		for _, a := range cmd.aliases {
+			if _, exists := topOwners[a]; !exists {
+				topOwners[a] = cmd
+			}
+		}
+	}
+	for alias, target := range aliases {
+		resolved := findCommand(target)
+		if resolved == nil {
+			t.Errorf("top-level alias %q points to unknown command %q", alias, target)
+			continue
+		}
+		if owner, dup := topOwners[alias]; dup && owner != resolved {
+			t.Errorf("top-level alias %q -> %q collides with command %q", alias, resolved.path(), owner.path())
+		}
+	}
+}
+
+func TestRunGuardStatsCommand(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", dir)
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", "")
+	t.Setenv("WP_NO_UPDATE", "1")
+
+	lines := strings.Join([]string{
+		`{"time":"2026-11-26T10:00:00Z","mode":"deny","rule":"protected","reason":"editing a protected file","matched":"AGENTS.md"}`,
+		`{"time":"2026-11-26T11:00:00Z","mode":"deny","rule":"install","reason":"installing software","matched":"npx tsc"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "guard.log"), []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"guard", "stats", "--days", "0", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("wp guard stats --json failed (exit %d): stdout=%q stderr=%q", code, out.String(), errb.String())
+	}
+	var rep guardStatsReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal guard stats json: %v\n%s", err, out.String())
+	}
+	if rep.Total != 2 {
+		t.Fatalf("total = %d, want 2", rep.Total)
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"guard", "stats", "--days", "0"}, &out, &errb); code != 0 {
+		t.Fatalf("wp guard stats failed (exit %d): stdout=%q stderr=%q", code, out.String(), errb.String())
+	}
+	if !strings.Contains(out.String(), "2 entries (deny 2)") || !strings.Contains(out.String(), "AGENTS.md") {
+		t.Fatalf("unexpected wp guard stats text:\n%s", out.String())
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"help", "guard"}, &out, &errb); code != 0 {
+		t.Fatalf("wp help guard failed (exit %d): %s", code, errb.String())
+	}
+	for _, want := range []string{"wp guard set", "wp guard lift", "wp guard stats"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("wp help guard missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"help"}, &out, &errb); code != 0 {
+		t.Fatalf("wp help failed (exit %d): %s", code, errb.String())
+	}
+	if got := strings.Count(out.String(), "\n  guard "); got != 1 {
+		t.Errorf("wp help lists guard %d times, want 1:\n%s", got, out.String())
 	}
 }
