@@ -1369,8 +1369,7 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 // person's direct confirmation also clears it.
 // unverifiedFootprintFixes returns the newest done footprint check on pr and
 // any of its findings marked fixed by an agent while HEAD stayed at the
-// audited commit (WP-2642). Shared by unverifiedAuditHoldFindings and
-// auditTodoErr so both paths agree on footprint hold discovery.
+// audited commit (WP-2642).
 func (s *Service) unverifiedFootprintFixes(ctx context.Context, pr *PullRequest) (int64, []string, error) {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return 0, nil, nil
@@ -3373,9 +3372,6 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 // marked fixed without advancing the PR diff: 2 allows the original round plus
 // one bounded recovery round before stopping so the babysitter cannot spin.
 const unverifiedFixMaxRounds = 2
-
-// footprintUnverifiedRounds is an alias for unverifiedFixMaxRounds.
-const footprintUnverifiedRounds = unverifiedFixMaxRounds
 
 // unverifiedFixRetryableAt allows at most one recovery round when an earlier
 // round marked a finding fixed without changing the PR diff (no push, or a

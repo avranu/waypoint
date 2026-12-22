@@ -513,6 +513,29 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 		s.setState(ctx, b, pr, BabysitNeedsPerson, parkWait+why)
 		return
 	}
+	// A re-park (question "") takes the round it parks again with its old
+	// closing lines: they ask nobody once their request was closed, as a
+	// push or a dismissal closes it (askAboutPark won't file them again).
+	asks := asksPerson(r) && !s.parkQuestionClosed(ctx, b, r)
+	if asks {
+		question = cmp(question, r.Question)
+	}
+	// When a person is asked a question while the round's findings still hold
+	// the merge as unverified agent-marked fixes (with no push from the round
+	// pending), passing checks alone must not withdraw the person's question
+	// (audit 5463.2). Resting rounds keep ParkedChecks so dated waitingUntil
+	// checks like dep-age still wake on schedule (WP-2567).
+	if asks && len(failed) > 0 && len(findings) > 0 && !r.Pushed && (r.Held == nil || r.Held.State != heldApplied) {
+		fs, _, herr := s.unverifiedAuditHoldFindings(ctx, pr)
+		if herr != nil {
+			if readFault(herr) {
+				s.log.WarnContext(ctx, "read unverified audit hold for check park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
+			}
+			failed = nil
+		} else if slices.ContainsFunc(findings, func(id string) bool { return slices.Contains(fs, id) }) {
+			failed = nil
+		}
+	}
 	r.Parked, r.ParkSHA = why, pr.HeadSHA
 	r.ParkedOn = s.stillOpen(ctx, pr, about)
 	r.ParkNamed = nil
@@ -526,13 +549,6 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	r.WaitsOn = s.namedRequests(ctx, pr, question+"\n"+r.Answer)
 	if len(r.WaitsOn) == 0 {
 		r.WaitsOn = s.sharedWaits(ctx, pr, failed)
-	}
-	// A re-park (question "") takes the round it parks again with its old
-	// closing lines: they ask nobody once their request was closed, as a
-	// push or a dismissal closes it (askAboutPark won't file them again).
-	asks := asksPerson(r) && !s.parkQuestionClosed(ctx, b, r)
-	if asks {
-		question = cmp(question, r.Question)
 	}
 	// A diagnosis answers neither a person's question nor a request.
 	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks

@@ -72,17 +72,22 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 		{Model: "claude/sonnet", Round: 0, Outcome: "spent", Error: "usage limit"},
 		{Model: "claude/sonnet", Round: 0, Outcome: "stopped", Error: "The runner was stopped."},
 		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "no runner with cursor is online"},
+		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "no runner took it in 5m"},
+		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "no runner can take it"},
 		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "no runner took it within a day"},
 		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "the runner that took it went silent and never reported back"},
 		{Model: "gateway/audit", Job: 101, Round: 0, Outcome: "model", Error: "upstream 502"},
 	})
-	// 3: Ordinary non-outage failures + live job 102 with gateway_error=model (must NOT be marked outage even if error text mentions failed (server):).
+	// 3: Ordinary non-outage failures (including "no runner ..." configuration errors, c11114)
+	// + live job 102 with gateway_error=model (must NOT be marked outage even if error text mentions failed (server):).
 	insertAudit(3, 10, "", "failed", 1797100000000, []backfillAttempt{
 		{Model: "claude/sonnet", Round: 0, Outcome: "timeout", Error: "timed out"},
 		{Model: "claude/sonnet", Round: 0, Outcome: "unreadable", Error: "bad json"},
 		{Model: "claude/sonnet", Round: 0, Outcome: "stopped", Error: "cancelled by user"},
 		{Model: "cursor/grok", Round: 0, Outcome: "skipped", Error: "sibling review-round audit already covered it"},
 		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "config error"},
+		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "no runner has cursor installed and signed in"},
+		{Model: "cursor/grok", Round: 0, Outcome: "unavailable", Error: "no runner can run audits"},
 		{Model: "gateway/audit", Job: 102, Round: 0, Outcome: "model", Error: "The audit through the gateway failed (server): spoofed"},
 	})
 	// 7: One outage attempt beside an ordinary failure: only the former is marked.
@@ -130,8 +135,8 @@ func TestBackfillAuditAttemptOutage(t *testing.T) {
 	}
 
 	got2 := readAttempts(2)
-	if len(got2) != 7 {
-		t.Fatalf("audit 2 len = %d, want 7", len(got2))
+	if len(got2) != 9 {
+		t.Fatalf("audit 2 len = %d, want 9", len(got2))
 	}
 	for i, a := range got2 {
 		if !a.Outage {
