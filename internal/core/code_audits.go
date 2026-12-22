@@ -4781,7 +4781,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, note, evidence, allRefs, propagated, verified); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}
@@ -4800,11 +4800,6 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state, issueID != nil); err != nil {
 					return err
 				}
-			}
-			if records[r].unchanged {
-				// Already rejected and kept: note, evidence, who decided and
-				// when, and model provenance stay as they are.
-				continue
 			}
 			res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = ?, note = CASE WHEN ? = '' THEN note ELSE ? END, issue_id = CASE WHEN ? IS NOT NULL THEN ? WHEN ? = 'confirmed' THEN NULL ELSE issue_id END,
 				decided_by = ?, decided_agent = ?, decided_at = CASE WHEN state = 'fixed' AND ? = 'fixed' AND decided_at IS NOT NULL THEN decided_at ELSE ? END, evidence = ?, decided_model = ?, decided_effort = ?, decided_strength = ? WHERE audit_id = ? AND ordinal = ?`,

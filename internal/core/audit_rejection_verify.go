@@ -169,16 +169,10 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 			}
 			return nil, 0, err
 		}
-		own, err := rejectsOwnRound(ctx, s.db.R, actor, r.audit, key)
-		if err != nil {
-			return nil, 0, err
-		}
-		unchanged, refusal, err := reRejection(ctx, s.db.R, r, own, note, evidence)
-		if err != nil {
-			return nil, 0, err
-		}
-		// A kept or refused verdict needs no verifier; the write tx refuses.
-		if unchanged || refusal != nil || own {
+		if own, err := rejectsOwnRound(ctx, s.db.R, actor, r.audit, key); err != nil || own {
+			if err != nil {
+				return nil, 0, err
+			}
 			continue
 		}
 		finder, bar, err := findingFinder(ctx, s.db.R, r.audit, r.n)

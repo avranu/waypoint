@@ -322,7 +322,11 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			} else {
 				s.log.WarnContext(ctx, "decision model failing repeatedly; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
 			}
-			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
+			// Park both normal and surplus priorities so background surplus
+			// decisions do not keep hammering a tripped /v1/systemone endpoint
+			// (Audit #5629.4).
+			s.parkAsk(id, jevModel, "", task+decisionSuffix, until)
+			s.parkAsk(id, jevModel, prioritySurplus, task+decisionSuffix, until)
 			return nil, "", &aiWaitError{until: until, why: "busy"}
 		}
 		return nil, "", err
@@ -332,9 +336,11 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	return ans, p.Name + " · " + model, nil
 }
 
-// isJevOutageError reports gateway/transport errors from /v1/systemone that
-// indicate an upstream outage (timeouts, HTTP 5xx/401/403/404/408/429, or
-// network errors) rather than a single-prompt answer validation error.
+// isJevOutageError reports transient gateway/transport outage errors from
+// /v1/systemone (timeouts, HTTP 5xx/408/429, or network errors). Auth/route
+// failures (401/403/404) and prompt/answer validation errors (400/422) are
+// excluded so misconfiguration errors surface directly instead of parking
+// jev-latest as a transient outage (Audit #5629.3).
 func isJevOutageError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
@@ -343,10 +349,7 @@ func isJevOutageError(err error) bool {
 	if errors.As(err, &le) {
 		return le.status >= 500 ||
 			le.status == http.StatusTooManyRequests ||
-			le.status == http.StatusRequestTimeout ||
-			le.status == http.StatusUnauthorized ||
-			le.status == http.StatusForbidden ||
-			le.status == http.StatusNotFound
+			le.status == http.StatusRequestTimeout
 	}
 	var ne net.Error
 	return errors.As(err, &ne)
