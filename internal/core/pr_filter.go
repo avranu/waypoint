@@ -2,12 +2,19 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
 // PRFilter narrows a pull request automation. The zero value acts on every
@@ -228,10 +235,21 @@ func (pr *PullRequest) changedLines() (int, bool) {
 
 // prFiles is what a pull request's diff said at one head.
 type prFiles struct {
-	Paths     []string `json:"paths"`
-	Additions int      `json:"additions"`
-	Deletions int      `json:"deletions"`
-	TooLarge  bool     `json:"too_large,omitempty"`
+	Paths     []string       `json:"paths"`
+	Additions int            `json:"additions"`
+	Deletions int            `json:"deletions"`
+	FileLines map[string]int `json:"file_lines,omitempty"`
+	// FileHashes is a fixed-size 16-hex-char normalized diff digest per file
+	// (O(num_files), immune to clean base-merge hunk shifts) used by footprint
+	// scoping to spot files reverted back to their shipped/checked diff.
+	FileHashes map[string]string `json:"file_hashes,omitempty"`
+	// FileChanges holds base64-encoded sorted 4-byte FNV-1a hashes of each
+	// file's added/deleted lines, capped at fileChangesMaxLines total across
+	// the PR (smallest files first) so large lockfiles never bloat SQLite rows
+	// while normal code files support exact changedSince line diffing
+	// (WP-2642, audits 5492.3 and 5528.1).
+	FileChanges map[string]string `json:"file_changes,omitempty"`
+	TooLarge    bool              `json:"too_large,omitempty"`
 }
 
 // loadCachedPRFiles populates pr's files from the head-keyed cache stored in
@@ -283,6 +301,10 @@ func (pr *PullRequest) applyFiles(pf prFiles) {
 		return
 	}
 	pr.files, pr.filesKnown = pf.Paths, true
+	pr.fileLines = pf.FileLines
+	pr.fileHashes = pf.FileHashes
+	pr.fileChanges = pf.FileChanges
+	pr.diffLines = pf.Additions + pf.Deletions
 	if pr.Additions == nil || pr.Deletions == nil {
 		pr.Additions, pr.Deletions = ptr(pf.Additions), ptr(pf.Deletions)
 	}
@@ -320,17 +342,169 @@ func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bo
 	return diffFiles(diff), true
 }
 
+// fileChangesMaxLines caps total per-line hashes stored in prFiles.FileChanges
+// (4 raw bytes/line, base64-encoded => <= ~5.4 KiB across the entire map) so
+// large lockfile or generated diffs never bloat pull_requests.files or
+// pull_requests.footprint JSON rows (audit 5492.3). A renamed file's two paths
+// share one charge (audit 5542.1), so the map holds at most twice that.
+const fileChangesMaxLines = 1000
+
 // diffFiles lists the files a unified diff touches and counts its added and
-// deleted lines.
+// deleted lines, both total and per file, along with a fixed-size normalized
+// digest per file and bounded per-line change hashes for exact changedSince.
 func diffFiles(diff string) prFiles {
 	pf := prFiles{Paths: []string{}}
-	for _, fd := range splitDiff(diff) {
+	fds := splitDiff(diff)
+	if len(fds) == 0 {
+		pf.Additions, pf.Deletions = diffAddDel(diff)
+		return pf
+	}
+	changes := map[string][]uint32{}
+	skippedChanges := map[string]bool{}
+	// twin is the other side of each rename: its two paths hold the same
+	// change ids, which spend the line budget once (audit 5542.1).
+	twin := map[string]string{}
+	for _, fd := range fds {
+		adds, dels := diffAddDel(fd.text)
+		pf.Additions += adds
+		pf.Deletions += dels
+		n := adds + dels
+		h := udiff.ChangeHash(fd.text)[:16]
+		var ids []uint32
+		if n > 0 && n <= fileChangesMaxLines {
+			ids = changedLineIDs(fd.text)
+		}
+		if fd.oldPath != "" && fd.path != "" && fd.oldPath != fd.path {
+			twin[fd.oldPath], twin[fd.path] = fd.path, fd.oldPath
+		}
+		var seen []string
 		for _, p := range []string{fd.oldPath, fd.path} {
-			if p != "" && !slices.Contains(pf.Paths, p) {
+			if p == "" || slices.Contains(seen, p) {
+				continue
+			}
+			seen = append(seen, p)
+			if !slices.Contains(pf.Paths, p) {
 				pf.Paths = append(pf.Paths, p)
+			}
+			if n > 0 {
+				if pf.FileLines == nil {
+					pf.FileLines = map[string]int{}
+				}
+				pf.FileLines[p] += n
+			}
+			if pf.FileHashes == nil {
+				pf.FileHashes = map[string]string{}
+			}
+			if prev := pf.FileHashes[p]; prev != "" {
+				sum := sha256.Sum256([]byte(prev + "\n" + h))
+				pf.FileHashes[p] = hex.EncodeToString(sum[:8])
+			} else {
+				pf.FileHashes[p] = h
+			}
+			if n > fileChangesMaxLines || len(changes[p])+len(ids) > fileChangesMaxLines {
+				skippedChanges[p] = true
+				delete(changes, p)
+			} else if len(ids) > 0 && !skippedChanges[p] {
+				changes[p] = append(changes[p], ids...)
 			}
 		}
 	}
+	if len(changes) > 0 {
+		// Admit smallest files first so a large lockfile or generated diff
+		// never starves normal code files out of the total line budget.
+		order := make([]string, 0, len(changes))
+		for p := range changes {
+			order = append(order, p)
+		}
+		slices.SortFunc(order, func(a, b string) int {
+			if d := len(changes[a]) - len(changes[b]); d != 0 {
+				return d
+			}
+			return strings.Compare(a, b)
+		})
+		used := 0
+		for _, p := range order {
+			ids := changes[p]
+			enc := encodeChangedLineIDs(ids)
+			// A rename's second path repeats the first's ids: store both, charge once.
+			free := false
+			if t, ok := twin[p]; ok {
+				free = pf.FileChanges[t] != "" && pf.FileChanges[t] == enc
+			}
+			if !free && used+len(ids) > fileChangesMaxLines {
+				continue
+			}
+			if pf.FileChanges == nil {
+				pf.FileChanges = map[string]string{}
+			}
+			pf.FileChanges[p] = enc
+			if !free {
+				used += len(ids)
+			}
+		}
+	}
+	return pf
+}
+
+// changedLineIDs hashes each added or deleted line inside a unified diff's
+// hunks (sign included) into a 32-bit FNV-1a digest.
+func changedLineIDs(diff string) []uint32 {
+	var ids []uint32
+	inHunk := false
+	for l := range strings.SplitSeq(diff, "\n") {
+		switch {
+		case strings.HasPrefix(l, "diff --git "):
+			inHunk = false
+		case strings.HasPrefix(l, "@@"):
+			inHunk = true
+		case inHunk && (strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-")):
+			h := fnv.New32a()
+			_, _ = h.Write([]byte(l))
+			ids = append(ids, h.Sum32())
+		}
+	}
+	return ids
+}
+
+func encodeChangedLineIDs(ids []uint32) string {
+	slices.Sort(ids)
+	buf := make([]byte, len(ids)*4)
+	for i, id := range ids {
+		binary.BigEndian.PutUint32(buf[i*4:], id)
+	}
+	return base64.RawStdEncoding.EncodeToString(buf)
+}
+
+// changedSince counts the symmetric difference between two files' encoded
+// FileChanges multisets (changed lines present in one head's diff against base
+// but not the other). Returns ok=false if either value is malformed.
+func changedSince(wasB64, isB64 string) (int, bool) {
+	was, err1 := base64.RawStdEncoding.DecodeString(wasB64)
+	is, err2 := base64.RawStdEncoding.DecodeString(isB64)
+	if err1 != nil || err2 != nil || len(was)%4 != 0 || len(is)%4 != 0 {
+		return 0, false
+	}
+	n, i, j := 0, 0, 0
+	for i < len(was) && j < len(is) {
+		a := binary.BigEndian.Uint32(was[i : i+4])
+		b := binary.BigEndian.Uint32(is[j : j+4])
+		switch {
+		case a == b:
+			i += 4
+			j += 4
+		case a < b:
+			i += 4
+			n++
+		default:
+			j += 4
+			n++
+		}
+	}
+	return n + (len(was)-i)/4 + (len(is)-j)/4, true
+}
+
+// diffAddDel counts the added and deleted lines inside hunks of a unified diff.
+func diffAddDel(diff string) (adds, dels int) {
 	inHunk := false
 	for l := range strings.SplitSeq(diff, "\n") {
 		switch {
@@ -340,10 +514,10 @@ func diffFiles(diff string) prFiles {
 			inHunk = true
 		case !inHunk:
 		case strings.HasPrefix(l, "+"):
-			pf.Additions++
+			adds++
 		case strings.HasPrefix(l, "-"):
-			pf.Deletions++
+			dels++
 		}
 	}
-	return pf
+	return adds, dels
 }

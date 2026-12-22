@@ -382,20 +382,33 @@ func prAuditPeerKey(key string) string {
 	return fmt.Sprintf(prAuditSecondKey, prID, sha)
 }
 
-// prAuditPeerKeyForWake returns the peer key for waking a deferred paired
-// audit, stripping any trailing ":requeued:<id>", ":superseded:<id>", or
-// ":rerun:<id>" suffix stamped when the finished/cancelled audit released its
-// canonical key.
-func prAuditPeerKeyForWake(key string) string {
-	if peer := prAuditPeerKey(key); peer != "" {
-		return peer
+// prAuditReleaseMarkers are the suffixes stamped when a PR audit releases its
+// canonical request_key for a replacement audit (retry, rerun, requeue,
+// supersession, or prior same-head verification).
+var prAuditReleaseMarkers = []string{":requeued:", ":superseded:", ":rerun:", ":verify-retry:", ":prior-verify:"}
+
+// prAuditBaseKey strips any trailing release suffix from a PR audit key,
+// returning the canonical key ("pr-audit:<prID>:<sha>" or "...:2") when valid.
+func prAuditBaseKey(key string) (string, bool) {
+	if _, _, _, ok := parsePRAuditKey(key); ok {
+		return key, true
 	}
-	for _, marker := range []string{":requeued:", ":superseded:", ":rerun:", ":verify-retry:"} {
+	for _, marker := range prAuditReleaseMarkers {
 		if base, _, ok := strings.Cut(key, marker); ok {
-			if peer := prAuditPeerKey(base); peer != "" {
-				return peer
+			if _, _, _, valid := parsePRAuditKey(base); valid {
+				return base, true
 			}
 		}
+	}
+	return "", false
+}
+
+// prAuditPeerKeyForWake returns the peer key for waking a deferred paired
+// audit, stripping any trailing release suffix stamped when the
+// finished/cancelled audit released its canonical key.
+func prAuditPeerKeyForWake(key string) string {
+	if base, ok := prAuditBaseKey(key); ok {
+		return prAuditPeerKey(base)
 	}
 	return ""
 }
@@ -1367,9 +1380,33 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 // finding the hold doesn't name would never lift (audit 4330.1). Unlike
 // unverifiedFollowUpInfo, this includes findings on the current head so a
 // person's direct confirmation also clears it.
+// unverifiedFootprintFixes returns the newest done footprint check on pr and
+// any of its findings marked fixed by an agent while HEAD stayed at the
+// audited commit (WP-2642).
+func (s *Service) unverifiedFootprintFixes(ctx context.Context, pr *PullRequest) (int64, []string, error) {
+	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return 0, nil, nil
+	}
+	fid, fstatus, err := s.newestOf(ctx, pr.ID, AuditFootprint)
+	if err != nil || fid == 0 || fstatus != AuditDone {
+		return 0, nil, err
+	}
+	unverified, err := s.unverifiedAgentFixes(ctx, pr, fid, true, false)
+	if err != nil || len(unverified) == 0 {
+		return 0, nil, err
+	}
+	return fid, unverified, nil
+}
+
 func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullRequest) (findings []string, audits []int64, err error) {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return nil, nil, nil
+	}
+	if fid, unverified, uerr := s.unverifiedFootprintFixes(ctx, pr); uerr != nil {
+		return nil, nil, uerr
+	} else if len(unverified) > 0 {
+		audits = append(audits, fid)
+		findings = append(findings, unverified...)
 	}
 	newest, carried, err := s.mergeHoldAudits(ctx, pr.ID)
 	if err != nil {
@@ -1391,6 +1428,21 @@ func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullReque
 		if len(unverified) > 0 {
 			audits = append(audits, id)
 			findings = append(findings, unverified...)
+		}
+	}
+	// Also include the failed/limited verifying follow-up audits that
+	// unverifiedHold names ("wp audit rerun <id>") so a park question
+	// referencing one matches namesUnverifiedAudit and self-heals (WP-2643),
+	// also once a retry has taken its place.
+	if len(findings) > 0 {
+		failed, ferr := s.failedHeadAudits(ctx, pr)
+		if ferr != nil {
+			return nil, nil, ferr
+		}
+		for _, id := range failed {
+			if !slices.Contains(audits, id) {
+				audits = append(audits, id)
+			}
 		}
 	}
 	return findings, audits, nil
@@ -1678,13 +1730,49 @@ type verifyRetryPlan struct {
 	notBeforeMS int64    // the earliest the next retry starts
 }
 
+// failedHeadAudits are the audits of pr's change that ended failed or limited,
+// those a retry has since taken over from included.
+func (s *Service) failedHeadAudits(ctx context.Context, pr *PullRequest) ([]int64, error) {
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]bool{}
+	for _, h := range heads {
+		if h != "" {
+			keys[fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(h))] = true
+		}
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, request_key FROM code_audits
+		WHERE pr_id = ? AND purpose = '' AND status IN (?, ?) AND request_key LIKE 'pr-audit:%'
+		ORDER BY id`, pr.ID, AuditFailed, AuditLimited)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		var key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		if base, ok := prAuditBaseKey(key); ok && keys[base] {
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
+}
+
 // verifyAuditOutage reports whether an audit that ended in status never got a
 // model to do the work, so trying again later is all there is to do: it ended
 // limited, or it failed and, in its last pass over its models, some were out
 // (AuditAttempt.Outage) and none ran and failed by itself. A model that
 // refused the task, or was passed over, says nothing either way. Nor does
-// Fable being out (refusedEscalation): the model the chain names ran next. An
-// audit from before Outage was recorded counts as an ordinary failure.
+// Fable being out (refusedEscalation): the model the chain names ran next.
+// Historical pre-WP-2457 outage attempts are backfilled once at upgrade time
+// (the outage backfill migration, WP-2643) so runtime code reads only
+// AuditAttempt.Outage.
 func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	if status == AuditLimited {
 		return true
@@ -1884,9 +1972,9 @@ func (s *Service) unverifiedHold(ctx context.Context, pr *PullRequest, subject s
 	}
 	switch {
 	case ok && p.asks && note != "":
-		return fmt.Sprintf("%s; %s: if it can't wait, re-run it now with wp audit rerun %d, push a new commit, or have a person confirm", hold, note, p.auditID)
+		return fmt.Sprintf("%s; %s: Waypoint retries it automatically (a person with audits.run can re-run it sooner with wp audit rerun %d, or push a new commit or confirm)", hold, note, p.auditID)
 	case ok && p.asks:
-		return fmt.Sprintf("%s; automatic follow-up audit #%d %s after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
+		return fmt.Sprintf("%s; automatic follow-up audit #%d %s after %d retries: a person can re-run it with wp audit rerun %d (job tokens lack audits.run), push a new commit, or confirm",
 			hold, p.auditID, p.endedWhy(), p.retries, p.auditID)
 	case note != "":
 		return fmt.Sprintf("%s; %s: wait for it, push a new commit, or have a person confirm", hold, note)
@@ -3254,6 +3342,8 @@ func (s *Service) findingsToDo(ctx context.Context, id int64, footprint bool) ([
 func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []string {
 	var out []string
 	held := map[int64]bool{}
+	headSHA := ""
+	headLoaded := false
 	for _, f := range s.auditTodoWithUnverified(ctx, prID) {
 		if _, ok := held[f.Audit]; !ok {
 			held[f.Audit] = s.roundHoldsAudit(ctx, f.Audit)
@@ -3268,20 +3358,45 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 			out = append(out, f.ID)
 			continue
 		}
-		if f.UnverifiedFix && unverifiedFixRetryable(b.Rounds, f) {
-			out = append(out, f.ID)
+		if f.UnverifiedFix {
+			if !headLoaded {
+				headLoaded = true
+				if pr, err := s.prByID(ctx, s.db.R, prID); err == nil && pr != nil {
+					headSHA = pr.HeadSHA
+				}
+			}
+			retryable := unverifiedFixRetryableAt(b.Rounds, headSHA, f)
+			if retryable {
+				out = append(out, f.ID)
+			}
+			if f.Footprint {
+				key := fmt.Sprintf("fp-unverified:%d:%s:%t", b.ID, f.ID, retryable)
+				if _, logged := s.footprintUnknown.LoadOrStore(key, true); !logged {
+					s.log.InfoContext(ctx, "footprint unverified fix recovery",
+						"pr", prID, "babysit", b.ID, "finding", f.ID, "retryable", retryable)
+				}
+			}
 		}
 	}
 	return out
 }
 
 // unverifiedFixMaxRounds caps how many babysit rounds may handle one finding
-// marked fixed without advancing the PR head: 2 allows the original round that
-// marked it fixed without pushing plus one bounded recovery round (matching
-// footprint no-commit recovery) before stopping so the babysitter cannot spin.
+// marked fixed without advancing the PR diff: 2 allows the original round plus
+// one bounded recovery round before stopping so the babysitter cannot spin.
 const unverifiedFixMaxRounds = 2
 
-func unverifiedFixRetryable(rounds []BabysitRound, f TodoFinding) bool {
+// unverifiedFixRetryableAt allows at most one recovery round when an earlier
+// round marked a finding fixed without changing the PR diff (no push, or a
+// clean base merge whose head still carries the audited diff via
+// sameChangeHeads, WP-2642, audit 5492.2). When a round has an active held
+// protected-file change (review c11011), or pushed (directly or via an applied
+// held change) and headSHA has not yet advanced past r.SHA (push-webhook race),
+// it waits instead of firing a premature recovery round; once headSHA has moved
+// on and UnverifiedFix is still true (gated by auditCoversPRHead), recovery is
+// allowed. seen < unverifiedFixMaxRounds and r.At.After(*f.At) bound retries so
+// it can never loop.
+func unverifiedFixRetryableAt(rounds []BabysitRound, headSHA string, f TodoFinding) bool {
 	if !f.UnverifiedFix {
 		return false
 	}
@@ -3291,11 +3406,26 @@ func unverifiedFixRetryable(rounds []BabysitRound, f TodoFinding) bool {
 			continue
 		}
 		seen++
-		if r.Pushed || (f.At != nil && r.At.After(*f.At)) {
+		if f.At != nil && r.At.After(*f.At) {
+			return false
+		}
+		if r.Held.active() {
+			return false
+		}
+		pushed := r.Pushed || (r.Held != nil && r.Held.State == heldApplied)
+		if pushed && (headSHA == "" || r.SHA == "" || kernel.SameSHA(headSHA, r.SHA)) {
 			return false
 		}
 	}
 	return seen < unverifiedFixMaxRounds
+}
+
+func unverifiedFixRetryable(rounds []BabysitRound, f TodoFinding) bool {
+	return unverifiedFixRetryableAt(rounds, "", f)
+}
+
+func footprintUnverifiedRetryable(rounds []BabysitRound, headSHA string, f TodoFinding) bool {
+	return f.Footprint && unverifiedFixRetryableAt(rounds, headSHA, f)
 }
 
 type verifierAudit struct {
@@ -3808,7 +3938,10 @@ func renderFindings(b *strings.Builder, all []TodoFinding) {
 	}
 	if len(creep) > 0 {
 		fmt.Fprintf(b, "\n## Changes beyond the task (%d), from footprint check #%d\n", len(creep), creep[0].Audit)
-		b.WriteString("Fix-up rounds grew the PR past what it shipped with; a model says the task doesn't need these. Check each against the task: undo it (file it with `wp new` if it's worth doing) and `wp audit mark ID fixed`, or `wp audit mark ID rejected -m WHY` if the task needs it.\n")
+		b.WriteString("Fix-up rounds grew the PR past what it shipped with; a model says the task doesn't need these. Check each against the task and the PR's net diff against its base: undo it (file it with `wp new` if it's worth doing), commit the change, and `wp audit mark ID fixed`; if no code edit is needed (already reverted, already on the base branch, or needed by the task), run `wp audit mark ID rejected -m WHY --evidence TEXT` — only mark `fixed` when pushing a new commit.\n")
+		if slices.ContainsFunc(creep, func(f TodoFinding) bool { return f.UnverifiedFix }) {
+			b.WriteString("Findings marked `[marked fixed without a new commit]` are holding the merge because an agent marked them `fixed` without pushing a code change after the footprint check read this head (including clean base merges that leave the diff unchanged): either commit and push the real undo, or re-mark each false positive/already-reverted finding with `wp audit mark ID rejected -m WHY --evidence TEXT`.\n")
+		}
 		writeFindings(b, creep)
 	}
 }

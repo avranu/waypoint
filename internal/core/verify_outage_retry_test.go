@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -394,4 +395,353 @@ func TestOutageRetryThatCannotStartStaysTheSameOutage(t *testing.T) {
 			t.Fatalf("next retry at %v (ok %v), want %v", time.UnixMilli(plan.notBeforeMS).UTC(), ok, failedAt.Add(6*time.Hour).UTC())
 		}
 	})
+}
+
+// applyOutageBackfill runs the outage backfill migration against be's test DB,
+// simulating an upgrade on a database that holds pre-WP-2457 failed verifying
+// audits.
+func applyOutageBackfill(t *testing.T, be *bsEnv) {
+	t.Helper()
+	sqlBytes, err := os.ReadFile("../db/migrations/0400_backfill_audit_attempt_outage.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(string(sqlBytes)); err != nil {
+		t.Fatalf("apply outage backfill migration: %v", err)
+	}
+}
+
+// WP-2643: verifying follow-up audits that failed before an instance upgraded
+// to WP-2457 (such as ImageInn#34 audit #4340 on 2026-12-13, or a self-hosted
+// instance that upgraded on 2026-12-18) have AuditAttempt.Outage backfilled
+// once by the outage backfill migration so verifyAuditOutage stays strictly on Outage and
+// CheckAudits retries them automatically without any human running wp audit rerun.
+func TestLegacyPreWP2457OutageVerifyingAuditRecoversAutomatically(t *testing.T) {
+	legacy4340 := []AuditAttempt{
+		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "skipped", Error: "cursor/grok-4.7-high hit a usage limit recently; skipping to the next model"},
+		{Model: "cursor/grok-4.7-medium", Round: 0, Outcome: "skipped", Error: "cursor/grok-4.7-medium hit a usage limit recently; skipping to the next model"},
+		{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "The audit through the gateway failed (server): none of the task's remaining models can run it"},
+		{Model: "cursor/grok-4.7-high", Round: 1, Outcome: "skipped", Error: "cursor/grok-4.7-high hit a usage limit recently; skipping to the next model"},
+		{Model: "cursor/grok-4.7-medium", Round: 1, Outcome: "skipped", Error: "cursor/grok-4.7-medium hit a usage limit recently; skipping to the next model"},
+		{Model: "gateway/audit", Round: 1, Outcome: "model", Error: "The audit through the gateway failed (server): provider inferx is cooling down until 2026-12-14T03:30:11Z (from inferx/deepseek-v4.1-flash-1017-basic)"},
+	}
+
+	// Runtime verifyAuditOutage never inspects Error text (WP-2457 invariant).
+	if verifyAuditOutage(AuditFailed, legacy4340) {
+		t.Fatal("verifyAuditOutage must read only AuditAttempt.Outage, not Error text")
+	}
+
+	for name, legacyAt := range map[string]time.Time{
+		"2026-12-13 ImageInn#34":      time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC),
+		"2026-12-18 later deployment": time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+	} {
+		t.Run("sweep auto-retries migrated legacy exhausted verifying audit/"+name, func(t *testing.T) {
+			be, id := limitedVerifyEnv(t)
+			pr := be.pr(7)
+			baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+			be.endVerify(id, AuditFailed)
+			if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ?, created_at = ?, finished_at = ? WHERE id = ?`,
+				attemptsJSON(legacy4340), legacyAt.Add(-time.Hour).UnixMilli(), legacyAt.UnixMilli(), id); err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i <= verifyAuditMaxRetries; i++ {
+				ts := legacyAt.Add(-time.Duration(i+1) * time.Hour).UnixMilli()
+				if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, request_key, attempts, created_at, finished_at)
+					VALUES (?, ?, ?, 'pr', ?, ?, 7, ?, ?, ?, ?, ?, ?)`,
+					be.p.ID, pr.ForgeID, pr.Repo, pr.HeadSHA, pr.ID, AuditFailed, be.admin.User.ID,
+					fmt.Sprintf("%s:verify-retry:%d", baseKey, 900+i), attemptsJSON(legacy4340), ts-60_000, ts); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Before the backfill migration runs, legacy records without Outage are exhausted.
+			if plan, ok := be.s.verifyRetryPlanFor(be.ctx, be.pr(7)); !ok || plan.outage || !plan.exhausted {
+				t.Fatalf("before migration: plan = %+v (ok=%v), want outage=false exhausted=true", plan, ok)
+			}
+
+			// Applying the backfill migration sets Outage regardless of finished_at timestamp.
+			applyOutageBackfill(t, be)
+
+			plan, ok := be.s.verifyRetryPlanFor(be.ctx, be.pr(7))
+			if !ok || !plan.outage || plan.exhausted {
+				t.Fatalf("after migration: plan = %+v (ok=%v), want outage=true exhausted=false", plan, ok)
+			}
+			if r := be.reasons(7); !strings.Contains(r, "Waypoint retries it") {
+				t.Fatalf("hold = %q, want automatic retry note", r)
+			}
+
+			// Server-side sweep automatically retries without any human running wp audit rerun.
+			before := len(be.audits())
+			be.setClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+			be.s.CheckAudits(be.ctx)
+			be.s.Wait()
+			if got := be.audits(); len(got) != before+1 {
+				t.Fatalf("CheckAudits did not auto-retry legacy outage audit: %v", got)
+			}
+			be.verifiedAndClear()
+		})
+	}
+
+	t.Run("legacy audit with timeout in last round stays ordinary failure after migration", func(t *testing.T) {
+		be, id := limitedVerifyEnv(t)
+		legacyMixed := append(slices.Clone(legacy4340), AuditAttempt{Model: "claude/sonnet", Round: 1, Outcome: "timeout", Error: "timed out"})
+		be.endVerify(id, AuditFailed)
+		if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ? WHERE id = ?`, attemptsJSON(legacyMixed), id); err != nil {
+			t.Fatal(err)
+		}
+		applyOutageBackfill(t, be)
+		if plan, ok := be.s.verifyRetryPlanFor(be.ctx, be.pr(7)); !ok || plan.outage {
+			t.Fatalf("mixed timeout audit became outage: %+v (ok=%v)", plan, ok)
+		}
+	})
+
+	// Configuration failures also start with "no runner" but are recorded with
+	// Outage=false: the backfill must leave them ordinary failures (c11114).
+	for _, msg := range []string{
+		"no runner has cursor installed and signed in",
+		"no runner can run audits",
+		"no runner of yours has cursor-agent installed and signed in (on the runner's machine: install it and sign in, then the runner sees it within a minute)",
+	} {
+		t.Run("configuration failure stays ordinary after migration/"+msg[:24], func(t *testing.T) {
+			be, id := limitedVerifyEnv(t)
+			be.endVerify(id, AuditFailed)
+			cfg := []AuditAttempt{{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "unavailable", Error: msg}}
+			if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ? WHERE id = ?`, attemptsJSON(cfg), id); err != nil {
+				t.Fatal(err)
+			}
+			applyOutageBackfill(t, be)
+			got, err := be.s.auditRow(be.ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if verifyAuditOutage(AuditFailed, got.Attempts) {
+				t.Fatalf("%q was backfilled as an outage: %+v", msg, got.Attempts)
+			}
+		})
+	}
+	for _, msg := range []string{"no runner with cursor is online", "no runner took it in 5m", "no runner can take it"} {
+		t.Run("outage runner failure backfilled/"+msg, func(t *testing.T) {
+			be, id := limitedVerifyEnv(t)
+			be.endVerify(id, AuditFailed)
+			legacy := []AuditAttempt{{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "unavailable", Error: msg}}
+			if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ? WHERE id = ?`, attemptsJSON(legacy), id); err != nil {
+				t.Fatal(err)
+			}
+			applyOutageBackfill(t, be)
+			got, err := be.s.auditRow(be.ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !verifyAuditOutage(AuditFailed, got.Attempts) {
+				t.Fatalf("%q was not backfilled as an outage: %+v", msg, got.Attempts)
+			}
+		})
+	}
+}
+
+// WP-2643: a PR parked in needs_person over a question naming the failed
+// verifying audit ID (e.g. "wp audit rerun 4340") must match
+// unverifiedAuditHoldFindings, clarify that job tokens lack audits.run, and
+// auto-retry + auto-unpark once providers recover.
+func TestParkedLegacyOutageAuditNamingFailedAuditIDAutoUnparks(t *testing.T) {
+	// The two sweeps run on their own clocks: either may retry the audit.
+	for name, auditsFirst := range map[string]bool{"babysit sweep first": false, "audits sweep first": true} {
+		t.Run(name, func(t *testing.T) { testParkedLegacyOutageUnparks(t, auditsFirst) })
+	}
+}
+
+func testParkedLegacyOutageUnparks(t *testing.T, auditsFirst bool) {
+	be, verifyID := limitedVerifyEnv(t)
+	legacyAt := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	legacyAttempts := []AuditAttempt{
+		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "skipped", Error: "cursor/grok-4.7-high hit a usage limit recently; skipping to the next model"},
+		{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "The audit through the gateway failed (server): provider inferx is cooling down until 2026-12-14T03:30:11Z"},
+	}
+	be.endVerify(verifyID, AuditFailed)
+	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ?, created_at = ?, finished_at = ? WHERE id = ?`,
+		attemptsJSON(legacyAttempts), legacyAt.Add(-time.Hour).UnixMilli(), legacyAt.UnixMilli(), verifyID); err != nil {
+		t.Fatal(err)
+	}
+	applyOutageBackfill(t, be)
+
+	// Insert an unrelated failed audit on a different head SHA and a cancelled
+	// audit on the current head to verify failedHeadAudits excludes both (5401.15).
+	pr := be.pr(7)
+	otherHeadKey := fmt.Sprintf(prAuditKey, pr.ID, "deadbeef0000")
+	cancelledKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)) + ":verify-retry:999"
+	resOther, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, request_key, created_at)
+		VALUES (?, ?, ?, 'pr', 'deadbeef0000', ?, 7, ?, ?, ?, ?)`,
+		be.p.ID, pr.ForgeID, pr.Repo, pr.ID, AuditFailed, be.admin.User.ID, otherHeadKey, legacyAt.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, _ := resOther.LastInsertId()
+	resCancelled, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, request_key, created_at)
+		VALUES (?, ?, ?, 'pr', ?, ?, 7, ?, ?, ?, ?)`,
+		be.p.ID, pr.ForgeID, pr.Repo, pr.HeadSHA, pr.ID, AuditCancelled, be.admin.User.ID, cancelledKey, legacyAt.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelledID, _ := resCancelled.LastInsertId()
+
+	// Confirm unverifiedAuditHoldFindings includes the failed verifying audit ID
+	// alongside the finding's audit ID, and excludes unrelated/cancelled audits.
+	fs, as, err := be.s.unverifiedAuditHoldFindings(be.ctx, pr)
+	if err != nil || len(fs) == 0 || !slices.Contains(as, verifyID) {
+		t.Fatalf("unverifiedAuditHoldFindings = %v / %v (%v), want verifyID %d included", fs, as, err, verifyID)
+	}
+	if slices.Contains(as, otherID) || slices.Contains(as, cancelledID) {
+		t.Fatalf("unverifiedAuditHoldFindings included unrelated/cancelled audits: got=%v other=%d cancelled=%d", as, otherID, cancelledID)
+	}
+	if namesUnverifiedAudit(fmt.Sprintf("Can you run wp audit rerun %d?", otherID), fs, as) {
+		t.Fatalf("unrelated audit %d unexpectedly matched namesUnverifiedAudit", otherID)
+	}
+	// Remove the synthetic plain-cancelled audit on pr.HeadSHA so verifyRetryGate
+	// does not treat it as a manual cancellation blocking automatic retries.
+	if _, err := be.s.db.W.Exec(`DELETE FROM code_audits WHERE id = ?`, cancelledID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an existing pre-deploy park whose assessor asked a person to run
+	// `wp audit rerun <verifyID>` because its job token lacked audits.run
+	// (ParkedAuditVerify was false before this fix).
+	b := be.babysit()
+	b.Round = 1
+	b.JobID = 0
+	b.Rounds = []BabysitRound{{
+		N: 1, SHA: pr.HeadSHA, At: legacyAt.Add(time.Hour), Assessor: true, Outcome: "done",
+		Question: fmt.Sprintf("Can you re-run verifying audit %d (wp audit rerun %d)?", verifyID, verifyID),
+		Because:  "babysitter token lacks permission",
+	}}
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.parkBabysit(be.ctx, b, pr, "verifying audit failed", b.Rounds[0].Question, nil, false, nil, nil)
+	// Clear ParkedAuditVerify to also test pre-deploy backfill on CheckBabysits.
+	b = be.babysit()
+	b.Rounds[0].ParkedAuditVerify = false
+	raw, _ = json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	req := be.parkRequest(1)
+
+	// Verify assessorPrompt warns against asking a person to run wp audit rerun
+	// for an auto-retrying verifying audit, and unverifiedHold clarifies audits.run.
+	prompt := be.s.assessorPrompt(be.ctx, b, pr, &b.Rounds[0], &PRTodo{}, "test")
+	// The round's own text does not contain the guidance phrase, so removing
+	// assessorPrompt's guidance fails this assertion (c11115).
+	const guidance = "to run `wp audit rerun` on a verifying follow-up audit that Waypoint is already retrying automatically (job tokens intentionally lack `audits.run`"
+	if !strings.Contains(prompt, guidance) {
+		t.Errorf("assessorPrompt lacks the audits.run / wp audit rerun guidance:\n%s", prompt)
+	}
+
+	before := len(be.audits())
+	be.setClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+	if auditsFirst {
+		be.s.CheckAudits(be.ctx)
+		be.s.Wait()
+	}
+	be.s.CheckBabysits(be.ctx)
+	if got := be.audits(); len(got) != before+1 {
+		t.Fatalf("the sweeps did not auto-retry parked legacy outage audit: %v", got)
+	}
+	if b = be.babysit(); !lastRound(b).ParkedAuditVerify {
+		t.Fatalf("ParkedAuditVerify not backfilled on parked legacy outage PR: %+v", lastRound(b))
+	}
+	be.endAudit(be.auditBox(), "done")
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); b.State == BabysitNeedsPerson {
+		t.Fatalf("still parked after fresh verifying audit succeeded: %q", b.Wait)
+	}
+	if got := be.request(req.ID); got.State != RequestWithdrawn {
+		t.Fatalf("park request = %q, want withdrawn", got.State)
+	}
+}
+
+// Audit 5568.3: when a person manually reruns a failed verifying audit via
+// RerunAudit (suffixing the old audit's request_key with :rerun:<id>),
+// failedHeadAudits must still recognize the old audit ID so pre-deploy parks
+// asking for `wp audit rerun <oldID>` backfill ParkedAuditVerify and lift once
+// the rerun succeeds.
+func TestParkedLegacyOutageManualRerunUnparks(t *testing.T) {
+	be, verifyID := limitedVerifyEnv(t)
+	legacyAt := time.Date(2026, 12, 13, 19, 10, 0, 0, time.UTC)
+	be.endVerify(verifyID, AuditFailed)
+	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET attempts = ?, created_at = ?, finished_at = ? WHERE id = ?`,
+		attemptsJSON([]AuditAttempt{{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "model crashed"}}),
+		legacyAt.Add(-time.Minute).UnixMilli(), legacyAt.UnixMilli(), verifyID); err != nil {
+		t.Fatal(err)
+	}
+	pr := be.pr(7)
+
+	// Pre-deploy park whose question names `wp audit rerun <verifyID>` with
+	// ParkedAuditVerify=false.
+	b := be.babysit()
+	b.Round = 1
+	b.JobID = 0
+	b.Rounds = []BabysitRound{{
+		N: 1, SHA: pr.HeadSHA, At: legacyAt.Add(time.Hour), Assessor: true, Outcome: "done",
+		Question: fmt.Sprintf("Can you re-run verifying audit %d (wp audit rerun %d)?", verifyID, verifyID),
+		Because:  "ordinary retries exhausted",
+	}}
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.parkBabysit(be.ctx, b, pr, "verifying audit failed", b.Rounds[0].Question, nil, false, nil, nil)
+	b = be.babysit()
+	b.Rounds[0].ParkedAuditVerify = false
+	raw, _ = json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	req := be.parkRequest(1)
+
+	// Seed a paired :2 peer on pr.HeadSHA so RerunAudit takes the
+	// rerunPairedEndedPRAudit path and rotates verifyID's request_key to
+	// "<verifyKey>:rerun:<verifyID>".
+	peerKey := fmt.Sprintf(prAuditSecondKey, pr.ID, strings.ToLower(pr.HeadSHA))
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(
+			project_id, forge_id, repo, target, base, ref, to_sha, pr_id, pr_number,
+			status, model, instructions, owner_id, purpose, request_key, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', 'main', ?, ?, ?, ?, 'failed', 'gateway/audit', ?, ?, '', ?, ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, pr.HeadSHA, pr.HeadSHA, pr.ID, pr.Number,
+		DefaultAuditInstructions, be.admin.User.ID, peerKey,
+		legacyAt.Add(-time.Minute).UnixMilli(), legacyAt.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Person manually runs `wp audit rerun <verifyID>`, which rotates verifyID's
+	// request_key to `<verifyKey>:rerun:<verifyID>` and queues a new audit.
+	if _, err := be.s.RerunAudit(be.ctx, be.admin, verifyID, ""); err != nil {
+		t.Fatalf("RerunAudit(%d): %v", verifyID, err)
+	}
+	var rotatedKey string
+	if err := be.s.db.R.QueryRow(`SELECT request_key FROM code_audits WHERE id = ?`, verifyID).Scan(&rotatedKey); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rotatedKey, ":rerun:") {
+		t.Fatalf("expected :rerun: suffix on verifyID %d, got %q", verifyID, rotatedKey)
+	}
+
+	fs, as, err := be.s.unverifiedAuditHoldFindings(be.ctx, pr)
+	if err != nil || len(fs) == 0 || !slices.Contains(as, verifyID) {
+		t.Fatalf("after manual rerun: unverifiedAuditHoldFindings = %v / %v (%v), want verifyID %d still included", fs, as, err, verifyID)
+	}
+
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); !lastRound(b).ParkedAuditVerify {
+		t.Fatalf("ParkedAuditVerify not backfilled after manual rerun: %+v", lastRound(b))
+	}
+
+	be.endAudit(be.auditBox(), "done")
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); b.State == BabysitNeedsPerson {
+		t.Fatalf("still parked after manual rerun succeeded: %q", b.Wait)
+	}
+	if got := be.request(req.ID); got.State != RequestWithdrawn {
+		t.Fatalf("park request = %q, want withdrawn after manual rerun succeeded", got.State)
+	}
 }

@@ -1918,7 +1918,7 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 				if !f.startsRound() {
 					return false
 				}
-				if f.UnverifiedFix && unverifiedFixRetryable(priorRounds, f) {
+				if f.UnverifiedFix && unverifiedFixRetryableAt(priorRounds, pr.HeadSHA, f) {
 					return false
 				}
 				return slices.ContainsFunc(priorRounds, func(r BabysitRound) bool { return slices.Contains(r.Findings, f.ID) })

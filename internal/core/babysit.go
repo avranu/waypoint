@@ -215,9 +215,10 @@ type BabysitRound struct {
 	// (WP-1939). Measured says the runner counted them; an older runner's
 	// Files include what it merged. Kept for a round that pushed, or whose
 	// whole change was held.
-	Files    []string `json:"files,omitempty"`
-	Lines    int      `json:"lines,omitempty"`
-	Measured bool     `json:"measured,omitempty"`
+	Files     []string       `json:"files,omitempty"`
+	FileLines map[string]int `json:"file_lines,omitempty"`
+	Lines     int            `json:"lines,omitempty"`
+	Measured  bool           `json:"measured,omitempty"`
 	// PushFailed: the runner's push of its commits was refused; the head
 	// is as the round found it, so what is left says nothing of its work.
 	PushFailed bool `json:"push_failed,omitempty"`
@@ -255,17 +256,19 @@ type BabysitRound struct {
 	// settling a comment ends neither.
 	ParkNamed []string `json:"park_named,omitempty"`
 	// ParkedChecks are the failing checks its park was over (WP-914): their
-	// passing on the parked head, with no push, ends the park.
+	// passing on the parked head, with no push, ends the park once any other
+	// recorded holds (ParkedChurn, ParkedAuditVerify) have cleared too.
 	ParkedChecks []string `json:"parked_checks,omitempty"`
-	// ParkedChurn: the park was over an active Layer 1 PR churn hold alone
-	// (no failing checks, conflict, open audit findings, or merge-blocking
-	// review comments); recording an architectural diagnosis ends the park
-	// (WP-2289).
+	// ParkedChurn: the park was over an active Layer 1 PR churn hold, with
+	// no conflict, merge-blocking review comments, or genuinely open audit
+	// findings; recording an architectural diagnosis ends the park (WP-2289)
+	// once any other recorded holds (ParkedChecks, ParkedAuditVerify) clear.
 	ParkedChurn bool `json:"parked_churn,omitempty"`
 	// ParkedAuditVerify: the park was over unverified agent-marked audit
-	// findings alone (no failing checks, conflict, open audit findings, or
-	// merge-blocking review comments); once those findings are verified by a
-	// follow-up audit or a person, the park ends (WP-2349).
+	// findings, with no conflict, merge-blocking review comments, or genuinely
+	// open audit findings; once those findings are verified by a follow-up
+	// audit or a person, the park ends (WP-2349) once any other recorded holds
+	// (ParkedChecks, ParkedChurn) clear.
 	ParkedAuditVerify bool `json:"parked_audit_verify,omitempty"`
 	// WaitsOn are open requests the park waits on instead of asking a
 	// person again (WP-914): those its last round named, or the one another
@@ -1108,9 +1111,10 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		Diff    string   `json:"diff"`
 		Files   []string `json:"files"`
 		// The agent's own files and lines; absent from an older runner.
-		OwnFiles []string `json:"own_files"`
-		Lines    *int     `json:"lines"`
-		Commit   string   `json:"commit"`
+		OwnFiles     []string       `json:"own_files"`
+		OwnFileLines map[string]int `json:"own_file_lines"`
+		Lines        *int           `json:"lines"`
+		Commit       string         `json:"commit"`
 		// What the runner held back of its agent's change to protected files.
 		HeldPatch string   `json:"held_patch"`
 		HeldFiles []string `json:"held_files"`
@@ -1216,7 +1220,7 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			if h := b.Rounds[i].Held; b.Rounds[i].Pushed || h != nil && h.All {
 				b.Rounds[i].Files = res.Files
 				if res.OwnFiles != nil && res.Lines != nil {
-					b.Rounds[i].Files, b.Rounds[i].Lines, b.Rounds[i].Measured = res.OwnFiles, *res.Lines, true
+					b.Rounds[i].Files, b.Rounds[i].FileLines, b.Rounds[i].Lines, b.Rounds[i].Measured = res.OwnFiles, res.OwnFileLines, *res.Lines, true
 				}
 			}
 			if !b.Rounds[i].Pushed && b.Rounds[i].Class != "" {
