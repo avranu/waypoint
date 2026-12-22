@@ -14,7 +14,7 @@ import (
 var (
 	// relayMarkRE ends a relay. The account it names is the mirror's, by
 	// its word only: what makes a relay is its poster (noteParts).
-	relayMarkRE = lazyre.New(`<!-- ([A-Za-z0-9][A-Za-z0-9_.-]*):(?:comment|review|line) (?:github|forgejo) \d+ -->\s*$`)
+	relayMarkRE = lazyre.New(`<!-- ([A-Za-z0-9][A-Za-z0-9_.-]*):(?:comment|review|line) (github|forgejo) \d+ -->\s*$`)
 	relayHeadRE = lazyre.New(`^\*\*([^*\n]+)\*\*(.*) on (GitHub|Forgejo)( was dismissed:|[:.])$`)
 	// relayPlaceRE is a copied line comment's place: `path`, `path` line N,
 	// `path` line N (before the change).
@@ -48,9 +48,11 @@ var (
 	coderabbitRateLimitWaitRE    = lazyre.New(`(?i)\b(?:wait|in|after)\s+\*{0,2}(?:(\d+)\s+hours?(?:\s*(?:,|and)?\s*(\d+)\s+minutes?)?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+minutes?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+seconds?)\*{0,2}`)
 )
 
-// isCodeRabbitBotLogin reports whether login is CodeRabbit's exact bot account.
+// isCodeRabbitBotLogin reports whether login is CodeRabbit's exact GitHub App
+// bot account ("coderabbitai[bot]"). Bare "coderabbitai" without "[bot]" is
+// rejected so a regular user account cannot impersonate CodeRabbit (WP-2705).
 func isCodeRabbitBotLogin(login string) bool {
-	return strings.EqualFold(login, "coderabbitai") || strings.EqualFold(login, "coderabbitai[bot]")
+	return strings.EqualFold(strings.TrimSpace(login), "coderabbitai[bot]")
 }
 
 // codeRabbitCommentText returns the unwrapped CodeRabbit comment text when a
@@ -60,7 +62,7 @@ func codeRabbitCommentText(f *Forge, author, body string) (string, bool) {
 	if isCodeRabbitBotLogin(author) {
 		return body, true
 	}
-	if f != nil && f.MirrorAccount != "" && strings.EqualFold(author, f.MirrorAccount) {
+	if isMirrorAccount(f, author) {
 		r, ok := parseRelay(body)
 		if ok && isCodeRabbitBotLogin(r.author) && r.path == "" {
 			return r.text, true
@@ -111,6 +113,7 @@ func codeRabbitRateLimitWait(text string) (wait time.Duration, limited, explicit
 // relayed is a mirror's copy of a comment made on the other forge.
 type relayed struct {
 	header, author, verb string
+	forge                string // lowercased source forge kind ("github" or "forgejo")
 	path                 string
 	line                 int
 	text                 string
@@ -120,17 +123,23 @@ type relayed struct {
 // parseRelay reads a mirror's copy; false for anything else.
 func parseRelay(body string) (relayed, bool) {
 	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
-	loc := relayMarkRE.FindStringIndex(body)
-	if loc == nil {
+	mark := relayMarkRE.FindStringSubmatchIndex(body)
+	if mark == nil {
 		return relayed{}, false
 	}
-	body = strings.TrimSpace(body[:loc[0]])
+	markForge := strings.ToLower(body[mark[4]:mark[5]])
+	body = strings.TrimSpace(body[:mark[0]])
 	head, text, _ := strings.Cut(body, "\n")
 	m := relayHeadRE.FindStringSubmatch(strings.TrimSpace(head))
 	if m == nil {
 		return relayed{}, false
 	}
-	r := relayed{header: strings.TrimSpace(head), author: m[1], text: strings.TrimSpace(text)}
+	author := strings.TrimSpace(m[1])
+	headForge := strings.ToLower(m[3])
+	if author == "" || headForge != markForge {
+		return relayed{}, false
+	}
+	r := relayed{header: strings.TrimSpace(head), author: author, forge: headForge, text: strings.TrimSpace(text)}
 	mid := strings.TrimSpace(m[2])
 	switch {
 	case m[4] == " was dismissed:":

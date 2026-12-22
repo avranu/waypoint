@@ -450,9 +450,19 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				if !isReviewComment(pr, c.Author, c.Body, "inline", "") {
 					continue
 				}
+				bot := isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
+				var relayID, relayAuthor string
+				if isMirrorAccount(f, c.Author) {
+					if r, ok := parseRelay(c.Body); ok {
+						relayID, relayAuthor = r.finding, r.author
+						if isTrustedRelayedReviewBot(r.author) || isBotLogin(r.author) {
+							bot = true
+						}
+					}
+				}
 				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
 					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
-					bot: isBotLogin(c.Author) || ours.botText(c.Author, c.Body), at: c.At.UnixMilli(), updated: c.At.UnixMilli()})
+					bot: bot, at: c.At.UnixMilli(), updated: c.At.UnixMilli(), relayID: relayID, relayAuthor: relayAuthor})
 			}
 		}
 	}

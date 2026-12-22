@@ -61,6 +61,9 @@ func (s *Service) prVoice(ctx context.Context, f *Forge) *prVoice {
 
 // isBot reports whether login is Waypoint's own bot login on v.f.
 func (v *prVoice) isBot(login string) bool {
+	if isMirrorAccount(v.f, login) {
+		return false
+	}
 	return v.bot != "" && strings.EqualFold(strings.TrimSpace(login), v.bot)
 }
 
@@ -105,6 +108,20 @@ func (v *prVoice) authorOutside(ctx context.Context, q queryer, forgeAuthor, aut
 // authorOutsideErr is authorOutside with a failed read as an error, for a
 // caller that records the answer: a read that failed marks nothing.
 func (v *prVoice) authorOutsideErr(ctx context.Context, q queryer, forgeAuthor, author string) (bool, error) {
+	if isMirrorAccount(v.f, forgeAuthor) {
+		// MirrorAccount is a relay-only transport and is never trusted on its
+		// own: a PR it opened must name a distinct relayed GitHub author who is
+		// a mapped Waypoint person on a GitHub forge (WP-2705).
+		author = strings.TrimSpace(author)
+		if author == "" || strings.EqualFold(author, strings.TrimSpace(forgeAuthor)) {
+			return true, nil
+		}
+		ok, _, err := v.s.relayedPersonErr(ctx, q, v.f, "github", author)
+		if err != nil {
+			return false, err
+		}
+		return !ok, nil
+	}
 	if out, err := v.outsideErr(ctx, q, forgeAuthor); err != nil || out {
 		return out, err
 	}
@@ -115,9 +132,8 @@ func (v *prVoice) authorOutsideErr(ctx context.Context, q queryer, forgeAuthor, 
 	if author == "" {
 		return true, nil
 	}
-	var ok bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forge_people fp JOIN forges g ON g.id = fp.forge_id
-		WHERE g.kind = 'github' AND fp.login = ? AND fp.user_id IS NOT NULL)`, author).Scan(&ok); err != nil {
+	ok, _, err := v.s.relayedPersonErr(ctx, q, v.f, "github", author)
+	if err != nil {
 		return false, err
 	}
 	return !ok, nil
@@ -149,7 +165,7 @@ func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldP
 		VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, url = excluded.url, path = excluded.path,
 			line = excluded.line, body = excluded.body, body_hash = excluded.body_hash, state = 'held', decided_by = NULL, updated_at = excluded.updated_at
 		WHERE outside_pr_text.body_hash != excluded.body_hash`,
-		prID, h.externalID, h.kind, h.author, h.url, h.path, h.line, excerpt(h.body, 20000), hash, now, now); err != nil {
+		prID, h.externalID, h.kind, h.author, h.url, h.path, h.line, clipText(strings.TrimSpace(h.body), 20000), hash, now, now); err != nil {
 		s.log.WarnContext(ctx, "hold text from outside", "pr", prID, "err", err)
 	}
 	return "", false
@@ -164,8 +180,8 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 	for _, t := range threads {
 		var kept []ThreadComment
 		for _, c := range t.Comments {
-			if v.outside(ctx, s.db.R, c.Author) {
-				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: c.Author,
+			if res := v.screenComment(ctx, s.db.R, c.Author, c.Body, true); res.Outside {
+				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
 					url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
 				if !ok {
 					continue
@@ -204,13 +220,15 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 	v := s.prVoice(ctx, f)
 	out := notes[:0]
 	for _, n := range notes {
-		if strings.TrimSpace(n.Body) != "" && v.outside(ctx, s.db.R, n.Author) {
-			shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
-				author: n.Author, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
-			if !ok {
-				continue
+		if strings.TrimSpace(n.Body) != "" {
+			if res := v.screenComment(ctx, s.db.R, n.Author, n.Body, true); res.Outside {
+				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
+					author: res.Author, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
+				if !ok {
+					continue
+				}
+				n.Body = shown
 			}
-			n.Body = shown
 		}
 		out = append(out, n)
 	}
@@ -550,6 +568,9 @@ func (s *Service) DiscardOutsidePR(ctx context.Context, actor *Actor, id int64) 
 // forge (authorOutsideErr).
 func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login string) error {
 	f, ferr := s.forgeByID(ctx, forgeID)
+	if ferr == nil && isMirrorAccount(f, login) {
+		return nil
+	}
 	var releasedIDs []int64
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT p.id, coalesce(o.body, '')

@@ -405,6 +405,21 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 // an outsider comment a person explicitly approved in outside_pr_text. Listed
 // forge agent accounts (user_id NULL) return false.
 func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge, prID int64, c ThreadComment) (bool, error) {
+	if isMirrorAccount(f, c.Author) {
+		res, err := s.screenForgeContentErr(ctx, q, f, c.Author, c.Body, relayContentComment, false)
+		if err != nil {
+			return false, err
+		}
+		if res.Person {
+			return true, nil
+		}
+		if c.ID == "" {
+			return false, nil
+		}
+		var approved bool
+		err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved')`, prID, c.ID).Scan(&approved)
+		return approved, err
+	}
 	kind, _, err := s.forgeAccountErr(ctx, q, f, c.Author)
 	if err != nil {
 		return false, err

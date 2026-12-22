@@ -94,19 +94,28 @@ const (
 )
 
 // forgeAccountErr looks up login in forge_people on f. Only sql.ErrNoRows (or
-// a nil forge / empty login) is forgeLoginOutside; a failed read is an error.
+// a nil forge / empty login / the forge's configured mirror account) is
+// forgeLoginOutside; a failed read is an error. A forge's mirror account is a
+// relay-only transport and is never trusted as a person or agent account on its
+// own, even if listed in forge_people (WP-2705).
 func (s *Service) forgeAccountErr(ctx context.Context, q queryer, f *Forge, login string) (kind forgeLoginKind, personOnly bool, err error) {
 	login = strings.TrimSpace(login)
-	if f == nil || login == "" {
+	if f == nil || login == "" || isMirrorAccount(f, login) {
 		return forgeLoginOutside, false, nil
 	}
 	var uid sql.NullInt64
 	var only bool
-	if err := q.QueryRowContext(ctx, `SELECT user_id, person_only FROM forge_people WHERE forge_id = ? AND login = ?`, f.ID, login).Scan(&uid, &only); err != nil {
+	var mirror string
+	if err := q.QueryRowContext(ctx, `SELECT fp.user_id, fp.person_only, coalesce(fg.mirror_account, '')
+		FROM forge_people fp LEFT JOIN forges fg ON fg.id = fp.forge_id
+		WHERE fp.forge_id = ? AND fp.login = ?`, f.ID, login).Scan(&uid, &only, &mirror); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return forgeLoginOutside, false, nil
 		}
 		return forgeLoginOutside, false, err
+	}
+	if m := strings.TrimSpace(mirror); m != "" && strings.EqualFold(login, m) {
+		return forgeLoginOutside, false, nil
 	}
 	if !uid.Valid {
 		return forgeLoginAgentAcct, false, nil
@@ -175,7 +184,7 @@ func (s *Service) linkItem(ctx context.Context, f *Forge, item *ForgeItem) *Forg
 		if s.prTitleShown(ctx, f, item) {
 			return item
 		}
-	} else if !s.fromOutside(ctx, s.db.R, f, item.Author) {
+	} else if !s.screenForgeItem(ctx, s.db.R, f, item.Author, item.Body).Outside {
 		return item
 	}
 	c := *item
@@ -276,9 +285,8 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 // addForgeComment writes a forge comment onto an issue, attributed to its
 // forge author, and remembers where it came from. A quiet one (released
 // after waiting, so not news) sets nothing off.
-func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue, author, externalID, url, body string, createdAt int64, quiet bool) error {
+func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue, author, agent, externalID, url, body string, createdAt int64, quiet bool) error {
 	via := kindLabel(f.Kind)
-	_, agent := s.forgeWriter(ctx, t, f, author)
 	prev := t.Actor
 	t.Actor = forgeSyncActor(f, author, agent)
 	n := len(t.Events())
@@ -477,7 +485,7 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 		}
 		switch o.kind() {
 		case OutsideComment:
-			if err := s.addForgeComment(ctx, t, f, i, o.author, o.externalID, o.url, o.body, o.created, quiet); err != nil {
+			if err := s.addForgeComment(ctx, t, f, i, o.author, agent, o.externalID, o.url, o.body, o.created, quiet); err != nil {
 				return err
 			}
 		case OutsideCommentEdit:
@@ -525,8 +533,14 @@ func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64,
 }
 
 // releaseOutside lets in what was waiting from a forge login now mapped to
-// a person: their text carries their own authority.
+// a person: their text carries their own authority. A forge's mirror account
+// is a relay-only transport, so adding it to forge_people releases nothing
+// (WP-2705).
 func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login string) error {
+	f, ferr := s.forgeByID(ctx, forgeID)
+	if ferr == nil && isMirrorAccount(f, login) {
+		return nil
+	}
 	if err := s.releaseOutsidePRs(ctx, forgeID, login); err != nil {
 		return err
 	}
@@ -549,9 +563,8 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	f, err := s.forgeByID(ctx, forgeID)
-	if err != nil {
-		return err
+	if ferr != nil {
+		return ferr
 	}
 	_, agent := s.forgeWriter(ctx, s.db.R, f, login)
 	return s.write(ctx, SystemActor(), func(t *tx) error {

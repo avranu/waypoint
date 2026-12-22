@@ -139,8 +139,9 @@ func hostOf(raw string) string {
 
 func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int64, action string, c ForgeComment) error {
 	body := truncateBytes(strings.TrimSpace(c.Body), maxCommentLen)
-	outside, agent := s.forgeWriter(ctx, s.db.R, f, c.Author)
-	sys := forgeSyncActor(f, c.Author, agent)
+	screen := s.screenForgeComment(ctx, s.db.R, f, c.Author, c.Body, false)
+	outside, agent, author := screen.Outside, screen.Agent, screen.Author
+	sys := forgeSyncActor(f, author, agent)
 	return s.write(ctx, sys, func(t *tx) error {
 		i, err := s.issueByID(ctx, t, issueID, false)
 		if err != nil {
@@ -181,7 +182,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				if cur == body {
 					return s.dropHeld(ctx, t, i, f, c.ID)
 				}
-				return s.holdOutside(ctx, t, f, heldText{issue: i, commentID: cid, externalID: c.ID, url: c.URL, author: c.Author, body: body})
+				return s.holdOutside(ctx, t, f, heldText{issue: i, commentID: cid, externalID: c.ID, url: c.URL, author: author, body: body})
 			}
 			if held {
 				if err := s.dropHeld(ctx, t, i, f, c.ID); err != nil {
@@ -227,7 +228,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 			return nil
 		}
 		if outside {
-			return s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: c.Author, body: body})
+			return s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: author, body: body})
 		}
 		created := s.nowMS()
 		if held {
@@ -236,7 +237,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				return err
 			}
 		}
-		return s.addForgeComment(ctx, t, f, i, c.Author, c.ID, c.URL, body, created, held)
+		return s.addForgeComment(ctx, t, f, i, author, agent, c.ID, c.URL, body, created, held)
 	})
 }
 

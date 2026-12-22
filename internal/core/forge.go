@@ -1470,7 +1470,8 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 	rows.Close()
 	sys := &Actor{User: SystemActor().User, ReadOnly: false}
 	sys.User.DisplayName = f.Name
-	outside, agent := s.forgeWriter(ctx, s.db.R, f, item.Author)
+	screen := s.screenForgeItem(ctx, s.db.R, f, item.Author, item.Body)
+	outside, agent, effectiveAuthor := screen.Outside, screen.Agent, screen.Author
 	writer := *sys
 	writer.TextAgent = agent
 	for _, pid := range projects {
@@ -1511,7 +1512,7 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 			}
 			in := IssueInput{Project: itoa64(pid), Type: typ, Title: item.Title, Description: item.Body, Status: status, Labels: item.Labels}
 			if outside {
-				in.outside, in.outsideBy, in.outsideForge = true, item.Author, &f.ID
+				in.outside, in.outsideBy, in.outsideForge = true, effectiveAuthor, &f.ID
 			}
 			d, err := s.CreateIssue(ctx, &writer, in)
 			if err != nil {
@@ -1535,7 +1536,9 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 		if cur.Description != item.Body {
 			p.Description = &item.Body
 		}
-		if err := s.screenForgeText(ctx, f, cur, item, outside, agent, &p); err != nil {
+		screenItem := item
+		screenItem.Author = effectiveAuthor
+		if err := s.screenForgeText(ctx, f, cur, screenItem, outside, agent, &p); err != nil {
 			return err
 		}
 		if closed && !cur.Closed() {

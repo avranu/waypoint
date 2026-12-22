@@ -256,7 +256,7 @@ func (s *Service) botProjects(ctx context.Context, forgeID int64, repo string) (
 
 // mirrorAuthorRE: a mirror opens a Forgejo copy of a GitHub pull request
 // and names who opened the original in its first line.
-var mirrorAuthorRE = lazyre.New(`^_Opened on GitHub by \*\*([^*]+)\*\* as `)
+var mirrorAuthorRE = lazyre.New(`^_Opened on GitHub by \*\*([^*\n]+)\*\* as `)
 
 // effectiveAuthor is who wrote a pull request: for a mirror's copies of
 // GitHub pull requests, the GitHub author.
@@ -382,7 +382,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 		lb, _ := json.Marshal(labels)
 		author := effectiveAuthor(fp.Author, fp.Body)
-		if fp.Author == "" || voice.outside(ctx, t, fp.Author) {
+		if fp.Author == "" || (!isMirrorAccount(f, fp.Author) && voice.outside(ctx, t, fp.Author)) {
 			author = fp.Author
 		}
 		now := s.nowMS()

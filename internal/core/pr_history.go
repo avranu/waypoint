@@ -283,6 +283,7 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	if !a.UpdatedAt.IsZero() && a.UpdatedAt.UnixMilli() <= at {
 		at = a.UpdatedAt.UnixMilli()
 	}
+	v := s.prVoice(ctx, f)
 	isAgent, err := s.isForgeAgentLoginErr(ctx, s.db.R, f, a.Author)
 	if err != nil {
 		// Store the review anyway so a person's changes_requested hold is
@@ -295,13 +296,22 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	}
 	bot := isBotLogin(a.Author) || ours.botText(a.Author, a.Body) || isAgent
 	row := prEventRow{kind: a.kind, actor: a.Author, bot: bot, own: s.ownPost(ctx, f, a, ours), sha: a.sha, url: a.URL, body: a.Body, extID: a.ID, at: at}
-	if s.prVoice(ctx, f).outside(ctx, s.db.R, a.Author) {
-		row.body = ""
-		if f.MirrorAccount != "" && strings.EqualFold(a.Author, f.MirrorAccount) {
-			if r, ok := parseRelay(a.Body); ok && isCodeRabbitBotLogin(r.author) {
+	if isMirrorAccount(f, a.Author) {
+		res := v.screenComment(ctx, s.db.R, a.Author, a.Body, true)
+		bot = res.Outside || res.TrustedBot || isBotLogin(res.Author)
+		row.bot = bot
+		switch {
+		case res.Outside:
+			row.body = ""
+		case res.TrustedBot:
+			row.body = ""
+			if r, ok := parseRelay(a.Body); ok {
 				row.body = r.header
 			}
-		} else if a.kind == "commented" {
+		}
+	} else if v.outside(ctx, s.db.R, a.Author) {
+		row.body = ""
+		if a.kind == "commented" {
 			// Preserve only a canonical, sanitized superseded marker (never raw
 			// prose) when a trusted internal commenter not listed in
 			// forge_people (e.g., active project editor, PR's own internal
