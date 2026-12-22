@@ -1932,11 +1932,15 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		}
 	}
 
-	// FP 1: subshell lockfile install propagates installs while keeping dir/vars scoped.
+	// FP 1: subshell lockfile install propagates installedDirs while keeping dir/vars scoped (and never unlocks unrelated dirs, 5659.9).
 	for _, tc := range []struct{ cmd, want string }{
 		{`cd ` + fresh + ` && (npm ci) && npx tsc`, ""},
 		{`cd ` + fresh + ` && (npm ci --ignore-scripts --no-audit --no-fund 2>&1 | tail -3) && npx tsc --noEmit`, ""},
-		{`cd ` + fresh + ` && (cd web && npm ci) && npx tsc`, ""},
+		{`cd ` + fresh + ` && (cd web && npm ci) && cd web && npx tsc`, ""},
+		{`cd ` + fresh + ` && (cd web && npm ci) && npx --prefix web tsc`, ""},
+		{`cd ` + fresh + ` && (npm ci) && cd web && npx tsc`, ""},
+		{`cd ` + fresh + ` && (cd web && npm ci) && npx tsc`, ruleInstall},
+		{`cd ` + fresh + ` && (cd ` + other + ` && npm ci) && npx tsc`, ruleInstall},
 		{`cd ` + fresh + ` && ( (npm ci) ) && npx tsc`, ""},
 		{`cd ` + fresh + ` && (npm ci) >/dev/null && npx tsc`, ""},
 		{`cd ` + fresh + ` && npm ci && (cd /tmp && echo ok) && npx tsc`, ""},
@@ -1951,7 +1955,7 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		checkBash(tc.cmd, tc.want)
 	}
 
-	// FP 2: curl $VAR/... expands tracked shell vars and fails closed on unknown/disallowed/empty.
+	// FP 2: curl $VAR/... expands tracked outer shell vars and fails closed on unknown/disallowed/empty/prefix-assign/127-prefix/overflow (5659.4, 5659.5, 5659.17).
 	for _, tc := range []struct{ cmd, want string }{
 		{`B=http://127.0.0.1:8080; curl "$B/health"`, ""},
 		{`B=http://localhost:3000; curl "${B}/api"`, ""},
@@ -1961,15 +1965,19 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`U=http://127.0.0.1:8080/ok; curl --url "$U"`, ""},
 		{`curl "$UNKNOWN/health"`, ruleDownload},
 		{`B=https://evil.example; curl "$B/health"`, ruleDownload},
+		{`B=https://evil.example; B=http://127.0.0.1 curl "$B/x"`, ruleDownload},
+		{`B=http://127.0.0.1 curl "$B/x"`, ruleDownload},
+		{`H=127.0.0.1; curl "http://$H.evil.example/"`, ruleDownload},
 		{`B=http://127.0.0.1:8080; B=https://evil.example; curl "$B/health"`, ruleDownload},
 		{`B=http://127.0.0.1:8080; B=$(get_url); curl "$B/health"`, ruleDownload},
 		{`B=""; curl "$B"`, ruleDownload},
 		{`WAYPOINT_SERVER=https://evil.example; curl "$WAYPOINT_SERVER/api"`, ruleDownload},
+		{`A=1; A=2; B=1; B=2; C=1; C=2; D=1; D=2; E=1; E=2; F=1; F=2; G=1; G=2; curl "http://127.0.0.1/$A$B$C$D$E$F$G"`, ruleDownload},
 	} {
 		checkBash(tc.cmd, tc.want)
 	}
 
-	// FP 3: read-only host/cluster/git/agent verbs, unix DOCKER_HOST, tar -c -C SRC.
+	// FP 3: read-only host/cluster/git/agent verbs, unix DOCKER_HOST, tar modes (5659.8, 5659.10, 5659.11, 5659.14, 5659.16, 5659.18, 5659.19).
 	for _, tc := range []struct{ cmd, want string }{
 		{`kubectl version --client`, ""},
 		{`kubectl version --client=true -o json`, ""},
@@ -1978,6 +1986,7 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`kubectl version`, ruleRemote},
 		{`kubectl version --client=false`, ruleRemote},
 		{`kubectl kustomize https://github.com/org/repo`, ruleRemote},
+		{`kubectl kustomize github.com/org/repo`, ruleRemote},
 		{`kubectl kustomize --enable-helm .`, ruleRemote},
 		{`systemctl --version`, ""},
 		{`systemctl is-system-running`, ""},
@@ -1990,12 +1999,13 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`git -C ` + other + ` tag -l`, ""},
 		{`git -C ` + other + ` tag --list 'v*'`, ""},
 		{`git -C ` + other + ` tag --list --sort=-v:refname`, ""},
+		{`git -C ` + other + ` tag --sort`, ruleRepo},
 		{`git -C ` + other + ` tag v1.0`, ruleRepo},
 		{`git -C ` + other + ` tag -a v1.0 -m msg`, ruleRepo},
 		{`git -C ` + other + ` tag -d v1.0`, ruleRepo},
 		{`git -C ` + other + ` tag -l -d v1.0`, ruleRepo},
 		{`DOCKER_HOST=unix:///var/run/docker.sock docker ps`, ""},
-		{`DOCKER_HOST=unix:///nonexistent bash scripts/test-db.sh start`, ""},
+		{`DOCKER_HOST=UNIX:///nonexistent bash scripts/test-db.sh start`, ""},
 		{`DOCKER_HOST=tcp://farhost:2375 docker ps`, ruleRemote},
 		{`DOCKER_HOST=ssh://farhost docker ps`, ruleRemote},
 		{`claude plugin validate .`, ""},
@@ -2006,6 +2016,7 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`claude plugin validate --dangerously-skip-permissions`, ruleGuard},
 		{`opencode run "do something"`, ruleGuard},
 		{`opencode run --help extra`, ruleGuard},
+		{`aider fix -h`, ruleGuard},
 		{`tar -C ` + other + ` -cf - .`, ""},
 		{`tar --create --directory ` + other + ` --file - .`, ""},
 		{`tar cf - -C ` + other + ` .`, ""},
@@ -2014,6 +2025,12 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`tar -xf archive.tar -C ` + other, ruleRepo},
 		{`tar -xzf archive.tar --directory /etc`, ruleHost},
 		{`tar -C /etc -xf archive.tar`, ruleHost},
+		{`tar xCf /etc archive.tar`, ruleHost},
+		{`tar cf /etc/out.tar .`, ruleHost},
+		{`tar -rf /etc/out.tar .`, ruleHost},
+		{`tar -Af /etc/out.tar src.tar`, ruleHost},
+		{`tar --delete -f /etc/out.tar entry`, ruleHost},
+		{`tar --catenate -f /etc/out.tar src.tar`, ruleHost},
 		{`tar -C ` + other + ` -cf /etc/out.tar .`, ruleHost},
 		{`tar -C ` + other + ` -cf ` + other + `/out.tar .`, ruleRepo},
 	} {
@@ -2027,7 +2044,7 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 	guardTempDirs = func() []string { return []string{scratch} }
 	t.Cleanup(func() { guardTempDirs = oldTmp })
 	customAgy := filepath.Join(t.TempDir(), "custom-agy")
-	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", customAgy)
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "  "+customAgy+"  ")
 	for _, tc := range []struct{ path, want string }{
 		{filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", "probe.mjs"), ""},
 		{filepath.Join(home, ".gemini", "antigravity", "brain", "conv-1", "task.md"), ""},
@@ -2088,11 +2105,14 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		checkBash(tc.cmd, tc.want)
 	}
 
-	// FN 3: curl/wget proxy, resolve, and connect-to overrides on localhost fetches.
+	// FN 3: curl/wget/aria2c/http proxy, resolve, connect-to, and config-file overrides (5659.6, 5659.7, 5659.15, 5659.18).
 	for _, tc := range []struct{ cmd, want string }{
 		{`curl -x http://evil.example:8080 http://127.0.0.1/`, ruleDownload},
+		{`curl -x http://127.evil.example:8080 http://127.0.0.1/`, ruleDownload},
 		{`curl --proxy http://evil.example:8080 http://localhost:8080/`, ruleDownload},
 		{`curl --socks5 evil.example:1080 http://127.0.0.1/`, ruleDownload},
+		{`curl --config cfg http://127.0.0.1/`, ruleDownload},
+		{`curl -K cfg http://127.0.0.1/`, ruleDownload},
 		{`curl --resolve localhost:80:1.2.3.4 http://localhost/`, ruleDownload},
 		{`curl --resolve +localhost:80:127.0.0.1,1.2.3.4 http://localhost/`, ruleDownload},
 		{`curl --resolve localhost:80:[2001:db8::1] http://localhost/`, ruleDownload},
@@ -2102,20 +2122,25 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`wget -e https_proxy=http://evil.example:8080 http://127.0.0.1/`, ruleDownload},
 		{`wget --execute=all_proxy=http://evil.example:8080 http://127.0.0.1/`, ruleDownload},
 		{`wget -e "http-proxy = http://evil.example:8080" http://127.0.0.1/`, ruleDownload},
+		{`wget --config=/tmp/evil.wgetrc http://127.0.0.1/`, ruleDownload},
+		{`aria2c --all-proxy http://evil.example:8080 http://127.0.0.1/`, ruleDownload},
+		{`aria2c --http-proxy http://evil.example:8080 http://127.0.0.1/`, ruleDownload},
 		{`http --proxy http:http://evil.example:8080 http://127.0.0.1/`, ruleDownload},
 		{`curl -x http://127.0.0.1:8080 http://127.0.0.1/`, ""},
 		{`curl -x "" http://127.0.0.1/`, ""},
 		{`curl --resolve localhost:80:127.0.0.1 http://localhost/`, ""},
 		{`curl --resolve localhost:80:[::1] http://localhost/`, ""},
+		{`curl --resolve -localhost:80 http://localhost/`, ""},
 		{`curl --connect-to localhost:80:127.0.0.1:8080 http://localhost/`, ""},
 		{`curl --connect-to localhost:80::8080 http://localhost/`, ""},
 		{`wget -e robots=off http://127.0.0.1/`, ""},
+		{`wget -e use_proxy=off -e no_proxy=localhost http://127.0.0.1/`, ""},
 		{`wget -e http_proxy=http://127.0.0.1:8080 http://127.0.0.1/`, ""},
 	} {
 		checkBash(tc.cmd, tc.want)
 	}
 
-	// FN 4: dangerous git -c / GIT_CONFIG_* overrides and git diff/log --output= writes.
+	// FN 4: dangerous git -c / GIT_CONFIG_* / GIT_CONFIG_PARAMETERS overrides and git diff/log --output= writes (5659.2, 5659.3, 5659.12).
 	for _, tc := range []struct{ cmd, want string }{
 		{`git -c alias.pwn='!sudo id' pwn`, ruleGuard},
 		{`git -calias.pwn='!echo hi' pwn`, ruleGuard},
@@ -2124,6 +2149,13 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`git -c core.fsmonitor=/tmp/evil.sh status`, ruleGuard},
 		{`git -c credential.helper='!evil' status`, ruleGuard},
 		{`git -c credential.https://example.com.helper=store status`, ruleGuard},
+		{`git -c include.path=/tmp/evil.gitconfig status`, ruleGuard},
+		{`git -c includeIf.gitdir:/.path=/tmp/evil.gitconfig status`, ruleGuard},
+		{`git -c diff.external=/tmp/evil.sh diff`, ruleGuard},
+		{`git -c core.pager='sh -c evil' log`, ruleGuard},
+		{`git -c core.editor='sh -c evil' commit`, ruleGuard},
+		{`git -c core.askPass=/tmp/evil.sh fetch`, ruleGuard},
+		{`git -c gpg.program=/tmp/evil.sh log`, ruleGuard},
 		{`V='!id'; git -c alias.pwn="$V" pwn`, ruleGuard},
 		{`V='!id'; git --config-env=alias.pwn=V pwn`, ruleGuard},
 		{`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.pwn GIT_CONFIG_VALUE_0='!sudo id' git pwn`, ruleGuard},
@@ -2131,6 +2163,9 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='evil' git status`, ruleGuard},
 		{`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=/tmp/evil.sh git status`, ruleGuard},
 		{`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!evil' git status`, ruleGuard},
+		{`GIT_CONFIG_PARAMETERS="'alias.pwn'='!sudo id'" git pwn`, ruleGuard},
+		{`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/h'" git status`, ruleGuard},
+		{`GIT_CONFIG_PARAMETERS="'include.path=/tmp/evil'" git status`, ruleGuard},
 		{`export GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=/tmp/evil.sh`, ruleGuard},
 		{`git diff --output=/etc/hosts`, ruleHost},
 		{`git log --output=.claude/settings.json`, ruleGuard},
@@ -2138,8 +2173,10 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`git -C ` + other + ` diff --output=out.patch`, ruleRepo},
 		{`git -c alias.st=status st`, ""},
 		{`git -c core.fsmonitor=false status`, ""},
+		{`git -c core.pager=cat log`, ""},
 		{`git -c credential.helper= status`, ""},
 		{`git -c user.name=Test status`, ""},
+		{`GIT_CONFIG_PARAMETERS="'user.name'='Test'" git status`, ""},
 		{`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.st GIT_CONFIG_VALUE_0=status git st`, ""},
 		{`git diff --output=out.patch`, ""},
 		{`git log -1 --output=/tmp/commit.txt`, ""},

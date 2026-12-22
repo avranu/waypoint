@@ -131,3 +131,27 @@ func TestShellArithmeticUnsureIsCut(t *testing.T) {
 		}
 	}
 }
+
+func TestShellGroupChainFlags(t *testing.T) {
+	for _, tc := range []struct {
+		line       string
+		wantAndIn  bool
+		wantPipeIn bool
+	}{
+		{`(npm ci) && npx tsc`, true, false},
+		{`( (npm ci) ) && npx tsc`, true, false},
+		{`(npm ci) >/dev/null && npx tsc`, true, false},
+		{`(npm ci); npx tsc`, false, false},
+		{`(npm ci) || npx tsc`, false, false},
+		{`(curl http://127.0.0.1/x) | sh`, false, true},
+	} {
+		cmds := ParseShell(tc.line)
+		if len(cmds) < 2 {
+			t.Fatalf("%q: got %d cmds, want >=2", tc.line, len(cmds))
+		}
+		last := cmds[len(cmds)-1]
+		if last.AndIn != tc.wantAndIn || last.PipeIn != tc.wantPipeIn {
+			t.Errorf("%q: last cmd AndIn=%v PipeIn=%v, want AndIn=%v PipeIn=%v", tc.line, last.AndIn, last.PipeIn, tc.wantAndIn, tc.wantPipeIn)
+		}
+	}
+}
