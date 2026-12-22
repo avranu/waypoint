@@ -527,6 +527,21 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			}
 			continue
 		}
+		var state, curModel, curEffort, curStrength string
+		if err := q.QueryRowContext(ctx, `SELECT state, decided_model, decided_effort, decided_strength FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).
+			Scan(&state, &curModel, &curEffort, &curStrength); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // the update says it is not found
+			}
+			return nil, err
+		}
+		// An already-rejected finding is an idempotent re-mark: preserve its
+		// existing rejection provenance without requiring a weaker agent to
+		// re-run cross-family LLM verification (fails closed if reopened).
+		if state == "rejected" {
+			out[r] = rejectionRecord{model: curModel, effort: curEffort, strength: curStrength}
+			continue
+		}
 		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // the update says it is not found

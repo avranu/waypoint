@@ -175,6 +175,21 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 			}
 			continue
 		}
+		var state string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT state FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).Scan(&state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				if !propagated[r] && missingRef == nil {
+					rc := r
+					missingRef = &rc
+				}
+				continue
+			}
+			return nil, 0, err
+		}
+		// Already rejected findings need no cross-family LLM re-verification.
+		if state == "rejected" {
+			continue
+		}
 		finder, bar, err := findingFinder(ctx, s.db.R, r.audit, r.n)
 		if errors.Is(err, sql.ErrNoRows) {
 			if !propagated[r] && missingRef == nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -16,6 +17,16 @@ const jevModel = "jev-latest"
 
 // jevTimeout bounds one decision; Jev answers in under a second.
 const jevTimeout = 30 * time.Second
+
+const (
+	// jevFailThreshold is how many consecutive non-cancelled /v1/systemone
+	// failures trip a temporary cooldown so outages don't hammer /systemone
+	// for 30s on every decision call.
+	jevFailThreshold = 3
+	// jevFailCooldown bounds how long jev-latest cools down after tripping the
+	// consecutive-failure circuit breaker.
+	jevFailCooldown = 10 * time.Minute
+)
 
 // jevQuestion is one typed question: "noul" (yes or no) with instructions,
 // or "choice" among criteria (a name for each answer, and what it means).
@@ -277,11 +288,16 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	}
 	s.recordAICall(ctx, call)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", err
+		}
 		if w := s.noteWait(ctx, id, jevModel, err); w != nil {
+			s.resetJevFailures(id)
 			return nil, "", w
 		}
 		var le *llmError
 		if errors.As(err, &le) && jevModelUnavailable(le) {
+			s.resetJevFailures(id)
 			until := s.now().Add(stockQuotaWait)
 			if hasFallback {
 				s.log.InfoContext(ctx, "decision model unavailable; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
@@ -291,10 +307,60 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
 			return nil, "", &aiWaitError{until: until, why: "busy"}
 		}
+		if isJevOutageError(err) && s.noteJevFailure(id) >= jevFailThreshold {
+			s.resetJevFailures(id)
+			until := s.now().Add(jevFailCooldown)
+			if hasFallback {
+				s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			} else {
+				s.log.WarnContext(ctx, "decision model failing repeatedly; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			}
+			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
+			return nil, "", &aiWaitError{until: until, why: "busy"}
+		}
 		return nil, "", err
 	}
+	s.resetJevFailures(id)
 	s.log.Info("AI decision", "task", task, "model", model, "ms", time.Since(start).Milliseconds())
 	return ans, p.Name + " · " + model, nil
+}
+
+// isJevOutageError reports gateway/transport errors from /v1/systemone that
+// indicate an upstream outage (timeouts, HTTP 5xx/401/403/404/408/429, or
+// network errors) rather than a single-prompt answer validation error.
+func isJevOutageError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var le *llmError
+	if errors.As(err, &le) {
+		return le.status >= 500 ||
+			le.status == http.StatusTooManyRequests ||
+			le.status == http.StatusRequestTimeout ||
+			le.status == http.StatusUnauthorized ||
+			le.status == http.StatusForbidden ||
+			le.status == http.StatusNotFound
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+func (s *Service) noteJevFailure(pid int64) int {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.jevFails == nil {
+		b.jevFails = map[int64]int{}
+	}
+	b.jevFails[pid]++
+	return b.jevFails[pid]
+}
+
+func (s *Service) resetJevFailures(pid int64) {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.jevFails, pid)
 }
 
 // jevModelUnavailable reports an error from /v1/systemone that will keep

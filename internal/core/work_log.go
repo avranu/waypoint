@@ -723,12 +723,106 @@ var noIssuesRE = lazyre.New(`(?i)\b(no (real |actual |new |further |significant 
 var listItemRE = lazyre.New(`(?m)^\s*([-*•]|\d+[.)])\s+\S`)
 
 // countByRules counts a report fixed rules can: one that says it found
-// nothing, in a few lines with no list.
+// nothing in a few lines with no list, or a clearly structured markdown report
+// whose sections/bullets carry explicit Fixed / Rejected / Open outcomes.
 func countByRules(body string) (items []WorkIssue, ok bool) {
 	if utf8.RuneCountInString(body) <= 600 && noIssuesRE.MatchString(body) && !listItemRE.MatchString(body) {
 		return []WorkIssue{}, true
 	}
-	return nil, false
+	return parseStructuredWorkReport(body)
+}
+
+var (
+	structuredHeadingRE = lazyre.New(`(?i)^(?:#{1,4}\s+|\*{2}|__)?\s*(fixed|resolved|addressed|rejected|dismissed|false positives?|not issues?|open|deferred|remaining|unfixed)\s*(?:\*{2}|__)?\s*:?\s*$`)
+	structuredIntroRE   = lazyre.New(`(?i)^(?:#{1,4}\s+|\*{2}|__)?\s*(?:adversarial\s+)?(?:review|summary|overview|findings|issues|results?)\s*(?:\*{2}|__)?\s*:?\s*$`)
+	structuredBulletRE  = lazyre.New(`^\s*(?:[-*•]|\d+[.)])\s+(.+)$`)
+	structuredTagRE     = lazyre.New(`(?i)^(?:\[(fixed|resolved|addressed|rejected|dismissed|open|deferred)\]|\*{2}(fixed|resolved|addressed|rejected|dismissed|open|deferred)\*{2}|(fixed|resolved|addressed|rejected|dismissed|open|deferred))\s*[:\-–—]\s*(.+)$`)
+	structuredNoneRE    = lazyre.New(`(?i)^(?:none|nothing|n/a|no issues?(?: found| left| remaining)?)\.?$`)
+	structuredFileRE    = lazyre.New("(?:`([A-Za-z0-9_./-]+\\.[A-Za-z0-9]+)(?::\\d+(?:-\\d+)?)?`|^([A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+\\.[A-Za-z0-9]+)(?::\\d+(?:-\\d+)?)?\\s*[:\\-–—])")
+)
+
+func normalizeStructuredOutcome(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "fixed", "resolved", "addressed":
+		return "fixed"
+	case "rejected", "dismissed", "false positive", "false positives", "not issue", "not issues":
+		return "rejected"
+	case "open", "deferred", "remaining", "unfixed":
+		return "open"
+	default:
+		return ""
+	}
+}
+
+// parseStructuredWorkReport deterministically extracts WorkIssues from an
+// unambiguously structured own-review report. Any unexpected section, prose
+// outside an explicit outcome section, or untagged list item returns (nil, false)
+// so the caller falls back to the LLM.
+func parseStructuredWorkReport(body string) ([]WorkIssue, bool) {
+	if utf8.RuneCountInString(body) > reviewReportMax {
+		return nil, false
+	}
+	var (
+		items      []WorkIssue
+		section    string
+		sawOutcome bool
+	)
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "```") {
+			return nil, false // code blocks may contain nested lists or prose; let the model read them
+		}
+		if line == "" {
+			continue
+		}
+		if m := structuredHeadingRE.FindStringSubmatch(line); m != nil {
+			section = normalizeStructuredOutcome(m[1])
+			sawOutcome = true
+			continue
+		}
+		if structuredIntroRE.MatchString(line) && !sawOutcome {
+			continue
+		}
+		if m := structuredBulletRE.FindStringSubmatch(rawLine); m != nil {
+			text := strings.TrimSpace(m[1])
+			outcome := section
+			if tm := structuredTagRE.FindStringSubmatch(text); tm != nil {
+				for _, g := range tm[1:4] {
+					if g != "" {
+						outcome = normalizeStructuredOutcome(g)
+						break
+					}
+				}
+				text = strings.TrimSpace(tm[4])
+				sawOutcome = true
+			}
+			if outcome == "" {
+				return nil, false
+			}
+			if structuredNoneRE.MatchString(text) {
+				continue
+			}
+			file := ""
+			if fm := structuredFileRE.FindStringSubmatch(text); fm != nil {
+				file = cmp(fm[1], fm[2])
+			}
+			items = append(items, WorkIssue{
+				Claim:   text,
+				File:    file,
+				Outcome: outcome,
+			})
+			continue
+		}
+		if section != "" && structuredNoneRE.MatchString(line) {
+			continue
+		}
+		// Any unrecognized prose line or heading means the report is not purely structured.
+		return nil, false
+	}
+	if !sawOutcome {
+		return nil, false
+	}
+	return cleanIssues(items), true
 }
 
 const reviewCountSystem = `You read the report a coding agent wrote after it ran an adversarial review of its own change. List every issue the report says the review found in the change. For each give: claim (one short sentence: what was wrong), file (the file it is in, if the report names one, else ""), and outcome: "fixed" when the report says it was corrected, "rejected" when it looked into it and decided it was not a real problem or not worth changing, "open" when it was found and left as it is (deferred, filed for later, needs a person). Don't list checks that passed, things the report says were fine, or work other than fixing what the review found. A report that found nothing gives an empty list. Answer with JSON only.`
@@ -758,13 +852,13 @@ var reviewCountSchema = map[string]any{
 // own it uses the automations' (most installs set only that).
 const workLogAITask = "work_log"
 
-func (s *Service) workLogChain(ctx context.Context) (string, bool) {
+func (s *Service) workLogChain(ctx context.Context) ([]ChainModel, bool) {
 	for _, task := range []string{workLogAITask, "automation"} {
 		if chain, err := s.taskChain(ctx, task); err == nil && len(chain) > 0 {
-			return task, true
+			return chain, true
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 // RunWorkLog is the minute tick of work logs: it ends the rounds nothing
@@ -819,7 +913,7 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 	items, ok := countByRules(body)
 	by := readByRules
 	if !ok {
-		task, has := s.workLogChain(ctx)
+		chain, has := s.workLogChain(ctx)
 		if !has {
 			if now-ended > reviewReadMaxAge.Milliseconds() {
 				return s.readGiveUp(ctx, id, issue, "no AI model is set up to count it")
@@ -830,7 +924,7 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 		var out struct {
 			Items []WorkIssue `json:"items"`
 		}
-		model, err := s.runAI(ctx, task, reviewCountSystem, "The report:\n\n"+clipText(body, reviewReportMax), reviewCountSchema, &out)
+		model, err := s.runAIWith(ctx, workLogAITask, chain, reviewCountSystem, "The report:\n\n"+clipText(body, reviewReportMax), reviewCountSchema, &out)
 		var wait *aiWaitError
 		switch {
 		case errors.As(err, &wait):
@@ -845,7 +939,7 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 			_, uerr := s.db.W.ExecContext(ctx, `UPDATE work_log SET read_tries = ?, read_at = ? WHERE id = ?`, tries, now+backoff.Milliseconds(), id)
 			return uerr
 		}
-		items, by = cleanIssues(out.Items), cmp(model, task)
+		items, by = cleanIssues(out.Items), cmp(model, workLogAITask)
 	}
 	found, fixed, rejected := len(items), 0, 0
 	for _, it := range items {

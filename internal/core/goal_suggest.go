@@ -29,13 +29,13 @@ const (
 	goalSuggestNote = "Waypoint's guess: the goal was suggested from this task."
 )
 
-func (s *Service) goalSuggestChain(ctx context.Context) (string, bool) {
+func (s *Service) goalSuggestChain(ctx context.Context) ([]ChainModel, bool) {
 	for _, task := range []string{goalSuggestTask, "automation"} {
 		if chain, err := s.taskChain(ctx, task); err == nil && len(chain) > 0 {
-			return task, true
+			return chain, true
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 // GoalSuggestResult says what one run proposed.
@@ -78,7 +78,7 @@ func (s *Service) SuggestGoals(ctx context.Context, actor *Actor, project string
 // suggestGoals runs the model once for a project, one run per project at
 // a time.
 func (s *Service) suggestGoals(ctx context.Context, actor *Actor, projectID int64) (*GoalSuggestResult, error) {
-	task, ok := s.goalSuggestChain(ctx)
+	chain, ok := s.goalSuggestChain(ctx)
 	if !ok {
 		t, _ := aiTaskByName(goalSuggestTask)
 		return nil, invalid("no AI model is set up for %q or for Automations; an admin can choose one under Admin → AI", t.Label)
@@ -113,7 +113,7 @@ func (s *Service) suggestGoals(ctx context.Context, actor *Actor, projectID int6
 		return out, nil
 	}
 	var ans goalSuggestAnswer
-	model, err := s.runAI(ctx, task, goalSuggestSystem, in.prompt(p.Name), goalSuggestSchema, &ans)
+	model, err := s.runAIWith(ctx, goalSuggestTask, chain, goalSuggestSystem, in.prompt(p.Name), goalSuggestSchema, &ans)
 	if err != nil {
 		return nil, err
 	}

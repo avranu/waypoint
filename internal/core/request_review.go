@@ -767,6 +767,12 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request) *llmToolCo
 	if _, ok := s.LLM.(ToolLLM); !ok {
 		return nil
 	}
+	// Pure question/action requests without attached file diffs do not need
+	// multi-turn repository browsing tools (which inflate retries and bad_output
+	// rates on free fallback models).
+	if r.Kind != RequestChange && r.Kind != RequestCommand && r.Kind != RequestPermission && len(r.Files) == 0 {
+		return nil
+	}
 	if r.Session == nil || strings.TrimSpace(r.Session.Repo) == "" || !r.projectID.Valid {
 		return nil
 	}

@@ -167,8 +167,20 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 		_, err := s.db.W.ExecContext(ctx, `UPDATE pr_bodies SET state = ?, note = ?, written_at = ? WHERE id = ?`, state, note, s.nowMS(), id)
 		return err
 	}
-	if s.prBodyMode(ctx) == PRBodyTemplate {
+	mode := s.prBodyMode(ctx)
+	if mode == PRBodyTemplate {
 		return finish("skipped", "descriptions are set to template: no model asked")
+	}
+	if mode == PRBodyModel {
+		if s.nowMS()-created > prBodyPublishWithin.Milliseconds() {
+			return finish("skipped", "not published: written too long after the pull request opened")
+		}
+		if summary == "" || strings.Count(body, summary) != 1 {
+			return finish("skipped", "not published: the Summary text isn't found once in the description")
+		}
+		if pr, err := s.prByID(ctx, s.db.R, prID); err == nil && pr.State != "open" && pr.State != "draft" {
+			return finish("skipped", "not published: the pull request is "+pr.State)
+		}
 	}
 	chain := s.prBodyChain(ctx)
 	if len(chain) == 0 {

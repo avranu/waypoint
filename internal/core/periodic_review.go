@@ -1139,7 +1139,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 		}
 		loadPeriodicReviewSchemas()
 		var outRaw json.RawMessage
-		modelName, aiErr := s.runAI(ctx, "automation",
+		modelName, aiErr := s.runPeriodicGatewayAI(ctx, "periodic_review", []string{"automation"},
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
 			gwPrompt, periodicReviewSchema, &outRaw)
 		if aiErr == nil {
@@ -1372,7 +1372,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		rec.RunnerJobID = nil
 		loadPeriodicReviewSchemas()
 		var outRaw json.RawMessage
-		modelName, aiErr := s.runAI(ctx, "automation",
+		modelName, aiErr := s.runPeriodicGatewayAI(ctx, "periodic_review", []string{"automation"},
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
 			gwPrompt, periodicReviewSchema, &outRaw)
 		if aiErr == nil {
@@ -1577,19 +1577,15 @@ func (s *Service) finishPrimaryReview(
 			}
 		}
 
-		// Fast gateway verification fallback: try verify_review task, then automation.
+		// Fast gateway verification fallback: try verify_review chain, then automation,
+		// while recording ai_calls under "periodic_verify" instead of conflating with
+		// user automations or PR verify_review.
 		if s.LLM != nil {
 			loadPeriodicReviewSchemas()
 			var vRaw json.RawMessage
-			_, vErr := s.runAI(ctx, "verify_review",
+			_, vErr := s.runPeriodicGatewayAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
 				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
 				vPrompt, periodicVerifySchema, &vRaw)
-			if vErr != nil {
-				s.log.WarnContext(ctx, "gateway verify_review failed; trying automation task", "run", rec.ID, "err", vErr)
-				_, vErr = s.runAI(ctx, "automation",
-					"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-					vPrompt, periodicVerifySchema, &vRaw)
-			}
 			if vErr == nil {
 				s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
 				return
@@ -2912,4 +2908,34 @@ func renderVerificationMarkdown(v periodicreview.VerificationReport) string {
 		}
 	}
 	return b.String()
+}
+
+// runPeriodicGatewayAI invokes the first configured model chain from
+// chainTasks while attributing ai_calls telemetry to task (e.g.
+// "periodic_review" or "periodic_verify") instead of conflating calls under
+// "automation" or PR "verify_review".
+func (s *Service) runPeriodicGatewayAI(ctx context.Context, task string, chainTasks []string, system, prompt string, schema map[string]any, out any) (string, error) {
+	var lastErr error
+	for _, ct := range chainTasks {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		chain, err := s.taskChain(ctx, ct)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(chain) == 0 {
+			continue
+		}
+		model, err := s.runAIWith(ctx, task, chain, system, prompt, schema, out)
+		if err == nil {
+			return model, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", invalid("no AI model is set up for %q; an admin can choose one under Admin → AI", task)
 }

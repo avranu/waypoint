@@ -59,7 +59,7 @@ func (s *Service) SuggestTaskGoal(ctx context.Context, actor *Actor, ref string)
 	if err := actor.RequirePersonDirect("asking for a task's goal"); err != nil {
 		return nil, err
 	}
-	task, ok := s.goalSuggestChain(ctx)
+	chain, ok := s.goalSuggestChain(ctx)
 	if !ok {
 		t, _ := aiTaskByName(goalSuggestTask)
 		return nil, invalid("no AI model is set up for %q or for Automations; an admin can choose one under Admin → AI", t.Label)
@@ -146,7 +146,7 @@ Answer "goal" with the id of the goal it serves, or 0 and a new goal as "title".
 		Title string `json:"title"`
 		Why   string `json:"why"`
 	}
-	model, err := s.runAI(ctx, task, taskGoalSystem, b.String(), taskGoalSchema, &ans)
+	model, err := s.runAIWith(ctx, goalSuggestTask, chain, taskGoalSystem, b.String(), taskGoalSchema, &ans)
 	if err != nil {
 		return nil, err
 	}

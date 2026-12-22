@@ -80,9 +80,10 @@ func (e *aiWaitError) Unwrap() error { return &InvalidError{Msg: e.Error()} }
 
 // aiBudget is what the Service knows of the gateway's waits.
 type aiBudget struct {
-	mu     sync.Mutex
-	parked map[int64]aiPark
-	busy   map[askPark]busyPark
+	mu       sync.Mutex
+	parked   map[int64]aiPark
+	busy     map[askPark]busyPark
+	jevFails map[int64]int
 }
 
 type aiPark struct{ until, checked time.Time }
