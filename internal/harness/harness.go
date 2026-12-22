@@ -108,6 +108,10 @@ type Capabilities struct {
 	// stop. Harnesses without it (Antigravity) only support decision+reason
 	// when continuing, and receive tool-time warnings via DeferredContextHook.
 	StopSystemMessage bool
+	// StandaloneQuota reports whether this harness has a local quota-pool sync
+	// that should be triggered on Stop/SessionEnd even when no .jsonl
+	// transcript path is present in the hook payload (e.g. Antigravity).
+	StandaloneQuota bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.
@@ -767,26 +771,33 @@ func sanitizeSessionToken(raw string) string {
 	return s
 }
 
+// SessionEnvVars lists every environment variable that carries an active
+// harness session identifier across all supported harnesses. Shared by
+// explicitEnvSessionID (wp loop), nestedSession (quota/human-typing guards),
+// and AgentEnvVars (StripAgentEnv) so the lists cannot drift.
+var SessionEnvVars = []string{
+	"WAYPOINT_SESSION",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"CLAUDE_CODE_SESSION_ID",
+	"CLAUDE_SESSION_ID",
+	"CODEX_THREAD_ID",
+	"GEMINI_SESSION_ID",
+	"OPENCODE_SESSION_ID",
+}
+
 // AgentEnvVars lists every environment variable that identifies an agent shell,
 // agent session binding, or unattended/runner execution context across all
 // supported harnesses. StripAgentEnv removes all of them so human-typed /wp exe
 // commands run with clean human identity instead of inheriting agent headers.
-var AgentEnvVars = []string{
+var AgentEnvVars = append(append([]string(nil), SessionEnvVars...),
 	"CLAUDECODE",
-	"CLAUDE_CODE_SESSION_ID",
-	"CLAUDE_SESSION_ID",
 	"CLAUDE_ENV_FILE",
 	"ANTIGRAVITY_AGENT",
-	"ANTIGRAVITY_CONVERSATION_ID",
 	"GEMINI_CLI",
-	"GEMINI_SESSION_ID",
 	"OPENCODE",
-	"OPENCODE_SESSION_ID",
 	"CODEX_SANDBOX",
 	"CODEX_SANDBOX_NETWORK_DISABLED",
-	"CODEX_THREAD_ID",
 	"WAYPOINT_AGENT",
-	"WAYPOINT_SESSION",
 	"WAYPOINT_PRESTART",
 	"WP_TASK",
 	"WAYPOINT_FOLLOWUP",
@@ -797,7 +808,7 @@ var AgentEnvVars = []string{
 	"WAYPOINT_HEADLESS",
 	"WAYPOINT_SLOT_WAITS",
 	"WAYPOINT_START_PROMPT_SUM",
-}
+)
 
 // StripAgentEnv returns a copy of environ with all harness-detection,
 // agent-session, and unattended-runner variables removed.

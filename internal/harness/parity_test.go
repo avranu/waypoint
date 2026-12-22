@@ -139,6 +139,7 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 		{"read", `{"filePath":"/repo/a.go","offset":10}`, ToolRead, `"file_path":"/repo/a.go"`},
 		{"write", `{"filePath":"/repo/b.go","content":"hi"}`, ToolWrite, `"file_path":"/repo/b.go"`},
 		{"edit", `{"filePath":"/repo/c.go","oldString":"a","newString":"b"}`, ToolEdit, `"file_path":"/repo/c.go"`},
+		{"apply_patch", `{"patchText":"*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch"}`, ToolEdit, `"file_path":"main.go"`},
 		{"task", `{"prompt":"check"}`, ToolAgent, `"prompt":"check"`},
 		{"question", `{"prompt":"ok?"}`, "AskUserQuestion", `"prompt":"ok?"`},
 	} {
@@ -189,13 +190,16 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	body := string(readFile(t, path))
 	for _, want := range []string{
 		"waypoint-opencode-hooks",
+		"export const WaypointHooks",
 		"export default {",
 		`id: "waypoint"`,
 		"setup: async (ctx)",
-		`"tool.execute.before"`,
-		`"tool.execute.after"`,
-		`"chat.message"`,
-		`"shell.env"`,
+		`ctx.tool.hook("execute.before"`,
+		`ctx.tool.hook("execute.after"`,
+		`ctx.session.hook("prompt"`,
+		`ctx.shell.hook("create.before"`,
+		"ctx.event.subscribe",
+		"ctx.session.prompt",
 		"OPENCODE_SESSION_ID",
 		"no_prompts=true",
 	} {

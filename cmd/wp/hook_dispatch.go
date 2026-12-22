@@ -737,11 +737,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.clearHarnessContinuation(in.SessionID)
 		}
 		// On harnesses whose Stop wire contract lacks a passive systemMessage
-		// field (e.g. Antigravity), defer any non-continuing Stop SystemMessage
-		// (such as an interactive protected-diff warning) to the next PreInvocation
-		// so it is never silently dropped.
-		if !caps.StopSystemMessage && rep.Decision != "continue" && rep.SystemMessage != "" && caps.DeferredContextHook {
-			c.addDeferredHookNote(in.SessionID, rep.SystemMessage)
+		// field (e.g. Antigravity, OpenCode), defer any non-continuing Stop
+		// SystemMessage (such as an interactive protected-diff warning) to the
+		// next PreInvocation / PostTool / prompt hook so it is never silently
+		// dropped. Record a drop counter if the state file could not persist it.
+		if !caps.StopSystemMessage && rep.Decision != "continue" && rep.SystemMessage != "" && (caps.DeferredContextHook || caps.PostToolContext) {
+			if !c.addDeferredHookNote(in.SessionID, rep.SystemMessage) {
+				c.countDrop("deferred_stop_note", harness.EventStop, 1)
+			}
 		}
 		if rep.Event == "" {
 			rep.Event = harness.EventStop
@@ -752,7 +755,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		writeAdapterReply(stdout, adapter, rep)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
-			c.detachUsageSync(adapter.Name(), in.SessionID, in.TranscriptPath)
+			c.detachUsageSync(adapter.Name(), caps.StandaloneQuota, in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post, modelPost)
 		c.refreshHarnessHooks(adapter)
@@ -767,7 +770,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		c.clearHarnessModel(in.SessionID)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
-			c.detachUsageSync(adapter.Name(), in.SessionID, in.TranscriptPath)
+			c.detachUsageSync(adapter.Name(), caps.StandaloneQuota, in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post)
 	case harness.KindProtectedDiff:

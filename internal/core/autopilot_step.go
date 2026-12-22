@@ -105,7 +105,7 @@ func HarnessPromptMark(prompt string) string {
 			return mark
 		}
 	}
-	if inner := unwrapT3UserRequest(prompt); inner != "" {
+	if inner := UnwrapT3UserRequest(prompt); inner != "" {
 		innerNorm := NormalisePrompt(inner)
 		for _, mark := range HarnessPromptMarks {
 			if strings.HasPrefix(innerNorm, mark) {

@@ -334,28 +334,41 @@ func (c *cli) checkHooks(add addCheck) {
 				add(checkOK, "antigravity skills", "up to date in %s", antigravitySkillsDir())
 			}
 		}
-		if note := harnessUpstreamLimitation(a.Name()); note != "" {
+		if note := harnessUpstreamLimitation(a); note != "" {
 			add(checkInfo, a.Name()+" limits", "%s", note)
 		}
 	}
 	c.checkRepoLegacyHooks(add)
 }
 
-// harnessUpstreamLimitation documents empirically verified upstream CLI
-// limitations where a harness does not expose a native hook or quota API.
-func harnessUpstreamLimitation(name string) string {
-	switch name {
-	case "antigravity":
-		return "upstream: no SessionEnd hook or passive Stop systemMessage (deferred to PreInvocation)"
-	case "codex":
-		return "upstream: requires manual /hooks approval after edits; no native quota API"
-	case "gemini-cli":
-		return "upstream: no SubagentStart/SubagentStop hook or native quota API"
-	case "opencode":
-		return "upstream: no native quota API; Stop continuations queue for next turn"
-	default:
+// harnessUpstreamLimitation derives upstream CLI limitation notes directly from
+// the adapter's Capabilities so doctor output stays in sync with adapter caps.
+func harnessUpstreamLimitation(a harness.Adapter) string {
+	caps := a.Caps()
+	var parts []string
+	if caps.RequiresHookTrust {
+		parts = append(parts, "requires manual /hooks approval after edits")
+	}
+	if !caps.StopSystemMessage {
+		if caps.DeferredContextHook {
+			parts = append(parts, "no passive Stop systemMessage (deferred to PreInvocation)")
+		} else {
+			parts = append(parts, "no passive Stop systemMessage (queued for next context)")
+		}
+	}
+	if !caps.SubagentHooks && a.Name() != "antigravity" {
+		parts = append(parts, "no native SubagentStart/SubagentStop hook")
+	}
+	if !caps.StatusLine && !caps.StandaloneQuota {
+		parts = append(parts, "no native quota API")
+	}
+	if a.Name() == "antigravity" {
+		parts = append(parts, "no native SessionEnd hook")
+	}
+	if len(parts) == 0 {
 		return ""
 	}
+	return "upstream: " + strings.Join(parts, "; ")
 }
 
 // checkRepoLegacyHooks flags retired repo-level protect_files.py scripts or

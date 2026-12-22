@@ -244,3 +244,53 @@ func TestNonClaudeT3SessionsCanRunStructuredStages(t *testing.T) {
 		t.Errorf("bare non-Claude session without T3 or tmux should not pass canRunStageReview")
 	}
 }
+
+// TestMessageJobFeatureRoutingAndCLISessionREBounds covers 5680.14:
+// FeatureT3Message vs FeatureTmuxMessage selection, Compact+T3 rejection,
+// Claude CLIID+T3 routing, and 128/129-char + leading-dot cliSessionRE bounds.
+func TestMessageJobFeatureRoutingAndCLISessionREBounds(t *testing.T) {
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// Non-Claude T3 job -> FeatureT3Message
+	n, _, _, err := checkRunnerInput(JobMessage, mustJSON(MessageJob{CLI: "antigravity", T3ThreadID: "thr-1", Body: "hi"}))
+	if err != nil || n.feature != FeatureT3Message {
+		t.Errorf("non-claude T3 job = (feature=%q, err=%v), want %q", n.feature, err, FeatureT3Message)
+	}
+	// Non-Claude tmux job -> FeatureTmuxMessage
+	n, _, _, err = checkRunnerInput(JobMessage, mustJSON(MessageJob{CLI: "antigravity", CLIID: "agy-1", TmuxPane: "%1", Cwd: "/work/app", Body: "hi"}))
+	if err != nil || n.feature != FeatureTmuxMessage {
+		t.Errorf("non-claude tmux job = (feature=%q, err=%v), want %q", n.feature, err, FeatureTmuxMessage)
+	}
+	// Claude T3-only job (empty CLIID) -> FeatureT3Message
+	n, _, _, err = checkRunnerInput(JobMessage, mustJSON(MessageJob{CLI: "claude", T3ThreadID: "mcp:launch:abc", Body: "hi"}))
+	if err != nil || n.feature != FeatureT3Message {
+		t.Errorf("claude T3-only job = (feature=%q, err=%v), want %q", n.feature, err, FeatureT3Message)
+	}
+	// Compact with T3ThreadID and empty CLIID must be rejected.
+	if _, _, _, err := checkRunnerInput(JobMessage, mustJSON(MessageJob{CLI: "claude", T3ThreadID: "mcp:launch:abc", Compact: true})); err == nil {
+		t.Errorf("expected compact job with empty CLIID to fail")
+	}
+	// Claude job with both CLIID and T3ThreadID succeeds.
+	if _, _, _, err := checkRunnerInput(JobMessage, mustJSON(MessageJob{CLI: "claude", CLIID: "cc-1.2", T3ThreadID: "mcp:launch:abc", Body: "hi"})); err != nil {
+		t.Errorf("claude CLIID+T3 job failed: %v", err)
+	}
+	// cliSessionRE bounds: 128 chars allowed, 129 rejected, leading dot/dash rejected.
+	valid128 := "a" + strings.Repeat("b", 127)
+	invalid129 := "a" + strings.Repeat("b", 128)
+	if !cliSessionRE.MatchString(valid128) {
+		t.Errorf("cliSessionRE rejected 128-char ID")
+	}
+	if cliSessionRE.MatchString(invalid129) {
+		t.Errorf("cliSessionRE accepted 129-char ID")
+	}
+	for _, bad := range []string{".abc", "-abc", "_abc"} {
+		if cliSessionRE.MatchString(bad) {
+			t.Errorf("cliSessionRE accepted leading punctuation %q", bad)
+		}
+	}
+}

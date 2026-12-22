@@ -419,8 +419,9 @@ func (p *runnerProc) execT3Message(ctx context.Context, run *jobRun, in messageJ
 	if _, err := lookPathT3(); err != nil {
 		return failed("%v", errNoT3)
 	}
-	if !in.FromPerson && in.CLIID != "" {
-		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
+	noteKey := cmpStr(in.CLIID, "t3:"+threadID)
+	if !in.FromPerson && noteKey != "" {
+		if err := p.c.noteRunnerMessage(noteKey, in.Body); err != nil {
 			return failed("couldn't note the message as Waypoint's before sending it: %v", err)
 		}
 	}
@@ -428,8 +429,8 @@ func (p *runnerProc) execT3Message(ctx context.Context, run *jobRun, in messageJ
 	defer cancel()
 	out, err := runT3(tctx, "", t3Env(), []byte(in.Body), "thread", "send", threadID, "-")
 	if err != nil {
-		if !in.FromPerson && in.CLIID != "" {
-			p.c.unnoteRunnerMessage(in.CLIID, in.Body)
+		if !in.FromPerson && noteKey != "" {
+			p.c.unnoteRunnerMessage(noteKey, in.Body)
 		}
 		return failed("%v", err)
 	}

@@ -501,7 +501,7 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 			paths = append(paths, p)
 		}
 		var patch []string
-		for _, k := range []string{"command", "input", "patch"} {
+		for _, k := range []string{"command", "input", "patch", "patchText"} {
 			switch v := args[k].(type) {
 			case string:
 				patch = append(patch, v)

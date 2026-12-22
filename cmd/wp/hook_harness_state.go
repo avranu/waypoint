@@ -1073,14 +1073,14 @@ func (c *cli) detachPausePullIfDue() {
 }
 
 // detachUsageSync spawns a detached `wp usage sync --hook` for synchronous-only
-// harnesses so Stop hooks archive transcripts (and refresh Antigravity quota
-// pools) without blocking the agent.
-func (c *cli) detachUsageSync(harnessName, sessionID, transcriptPath string) {
+// harnesses so Stop hooks archive transcripts (and refresh standalone quota
+// pools when standaloneQuota is true) without blocking the agent.
+func (c *cli) detachUsageSync(harnessName string, standaloneQuota bool, sessionID, transcriptPath string) {
 	if c.server() == "" || c.token() == "" || c.dir == "" {
 		return
 	}
 	hasJSONL := transcriptPath != "" && strings.HasSuffix(transcriptPath, ".jsonl")
-	if !hasJSONL && harnessName != "antigravity" {
+	if !hasJSONL && !standaloneQuota {
 		return
 	}
 	payload, _ := json.Marshal(map[string]string{

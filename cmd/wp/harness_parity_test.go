@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -175,7 +178,7 @@ func TestWpExeHumanIdentityAgainstRealServer(t *testing.T) {
 	// Now build a small test binary (or verify env passed by runExe) and run a real
 	// in-process CLI invocation with humanExeEnv(os.Environ()) to prove the server
 	// accepts RequirePersonDirect cleanly when launched with humanExeEnv!
-	cleanEnv := humanExeEnv(os.Environ())
+	cleanEnv := humanExeEnv(os.Environ(), false)
 	cleanMap := map[string]string{}
 	for _, kv := range cleanEnv {
 		k, v, _ := strings.Cut(kv, "=")
@@ -206,12 +209,21 @@ func TestWpExeHumanIdentityAgainstRealServer(t *testing.T) {
 		t.Fatalf("/wp exe child inherited agent env vars: %s", buf.String())
 	}
 
-	// Verify real HTTP RequirePersonDirect succeeds under the exact clean env
-	// that /wp exe supplies (no agent env vars, WAYPOINT_AGENT=human).
-	t.Setenv("ANTIGRAVITY_AGENT", "")
-	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
-	t.Setenv("CLAUDECODE", "")
-	t.Setenv("WAYPOINT_AGENT", "human")
+	// Verify real HTTP RequirePersonDirect succeeds under the EXACT env produced
+	// by humanExeEnv (clearing every var stripped by humanExeEnv and applying
+	// every var kept/set by humanExeEnv; 5680.31).
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, kept := cleanMap[k]; !kept {
+			t.Setenv(k, "")
+		}
+	}
+	for k, v := range cleanMap {
+		t.Setenv(k, v)
+	}
 	out2, code2 := e.run("request", "answer", reqItem.Ref, "yes")
 	if code2 != 0 {
 		t.Fatalf("request answer under humanExeEnv failed: code=%d out=%q", code2, out2)
@@ -389,19 +401,6 @@ func TestClaudeConfigDirAndAntigravityQuotaAndBurnGuard(t *testing.T) {
 		}
 		t.Setenv(k, "")
 	}
-
-	// 4. OpenCode generated waypoint.js passes real JS syntax check (node --check) when node is present.
-	if nodeBin, err := exec.LookPath("node"); err == nil {
-		oc := harness.ByName("opencode")
-		pluginPath := filepath.Join(t.TempDir(), "waypoint.js")
-		if _, err := oc.Install(pluginPath, harness.InstallOpts{Exe: "/opt/wp"}); err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command(nodeBin, "--check", pluginPath)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("node --check on generated opencode waypoint.js failed: %v\n%s", err, out)
-		}
-	}
 }
 
 // TestAntigravityStopProtectedDiffDeferred proves interactive protected-diff
@@ -436,4 +435,300 @@ func TestAntigravityStopProtectedDiffDeferred(t *testing.T) {
 	if !strings.Contains(preOut.String(), ".github/workflows/ci.yml") {
 		t.Errorf("Antigravity PreInvocation did not deliver deferred protected-diff Stop warning: %s", preOut.String())
 	}
+}
+
+// TestOpenCodePluginRuntimeV1AndV2 proves 5680.1, 5680.4, 5680.12, 5680.30, 5680.32
+// by actually importing the generated waypoint.js in Node and driving BOTH:
+//   - OpenCode v2.4.2 imperative ctx API (ctx.tool.hook, ctx.session.hook, ctx.shell.hook, ctx.event.subscribe, ctx.session.prompt)
+//   - OpenCode 1.x hook-map API (export const WaypointHooks)
+//
+// using captured v2.4.2 event fixtures and a stubbed wp executable.
+func TestOpenCodePluginRuntimeV1AndV2(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not on PATH")
+	}
+	tmp := t.TempDir()
+	// Stub wp executable that returns deterministic JSON for each hook kind.
+	stubWP := filepath.Join(tmp, "wp-stub.sh")
+	stubScript := `#!/bin/sh
+kind=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--kind" ]; then kind="$2"; shift 2; else shift; fi
+done
+input="$(cat)"
+case "$kind" in
+  event)
+    case "$input" in
+      *"SessionStart"*) echo '{"additionalContext":"welcome-context"}' ;;
+      *"/wp help"*) echo '{"stop":true,"stopReason":"Waypoint session commands"}' ;;
+      *) echo '{"additionalContext":"prompt-context"}' ;;
+    esac
+    ;;
+  pre-tool)
+    case "$input" in
+      *"forbidden"*) echo '{"decision":"deny","reason":"blocked by guard"}' ;;
+      *) echo '{}' ;;
+    esac
+    ;;
+  post-tool)
+    echo '{"additionalContext":"post-note"}'
+    ;;
+  stop)
+    case "$input" in
+      *"ses-continue"*) echo '{"decision":"continue","reason":"run wp loop check"}' ;;
+      *) echo '{"systemMessage":"protected diff warning"}' ;;
+    esac
+    ;;
+  *)
+    echo '{}'
+    ;;
+esac
+`
+	if err := os.WriteFile(stubWP, []byte(stubScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pluginPath := filepath.Join(tmp, "waypoint.js")
+	if _, err := harness.ByName("opencode").Install(pluginPath, harness.InstallOpts{Exe: stubWP}); err != nil {
+		t.Fatal(err)
+	}
+
+	pluginPathJSON, _ := json.Marshal(pluginPath)
+	driverPath := filepath.Join(tmp, "drive.mjs")
+	driver := `
+import assert from "node:assert/strict";
+import mod from ` + string(pluginPathJSON) + `;
+import { WaypointHooks } from ` + string(pluginPathJSON) + `;
+
+// --- OpenCode v2.4.2 imperative setup(ctx) contract ---
+assert.equal(mod.id, "waypoint");
+assert.equal(typeof mod.setup, "function");
+
+const toolHooks = {};
+const sessionHooks = {};
+const shellHooks = {};
+const promptsSent = [];
+const queuedEvents = [
+  { type: "session.created", location: { directory: "/repo" }, data: { sessionID: "ses-continue" } },
+  { type: "session.idle", location: { directory: "/repo" }, data: { sessionID: "ses-continue" } },
+  { type: "session.idle", location: { directory: "/repo" }, data: { sessionID: "ses-warn" } },
+  { type: "session.idle", location: { directory: "/repo" }, data: { sessionID: "ses-warn-stay" } },
+  { type: "session.deleted", location: { directory: "/repo" }, data: { sessionID: "ses-warn" } },
+];
+
+const mockV2Ctx = {
+  location: { directory: "/repo" },
+  tool: { hook: async (name, fn) => { toolHooks[name] = fn; } },
+  session: {
+    hook: async (name, fn) => { sessionHooks[name] = fn; },
+    prompt: async (args) => { promptsSent.push(args); },
+  },
+  shell: { hook: async (name, fn) => { shellHooks[name] = fn; } },
+  event: {
+    subscribe: () => ({
+      async *[Symbol.asyncIterator]() {
+        for (const ev of queuedEvents) yield ev;
+      },
+    }),
+  },
+};
+
+await mod.setup(mockV2Ctx);
+// Let async event subscriber drain queued events.
+await new Promise((r) => setTimeout(r, 50));
+
+// 1. v2 shell.create.before exports OPENCODE=1 and OPENCODE_SESSION_ID
+assert.equal(typeof shellHooks["create.before"], "function");
+const shellEv = { sessionID: "ses-1", env: {} };
+await shellHooks["create.before"](shellEv);
+assert.equal(shellEv.env.OPENCODE, "1");
+assert.equal(shellEv.env.OPENCODE_SESSION_ID, "ses-1");
+
+// 2. v2 session.prompt intercepts /wp help and throws StopReason
+assert.equal(typeof sessionHooks["prompt"], "function");
+await assert.rejects(
+  () => sessionHooks["prompt"]({ sessionID: "ses-1", prompt: { text: "/wp help", files: [] }, delivery: "steer" }),
+  /Waypoint session commands/
+);
+
+// 3. v2 tool.execute.before denies blocked tool call
+assert.equal(typeof toolHooks["execute.before"], "function");
+await assert.rejects(
+  () => toolHooks["execute.before"]({ sessionID: "ses-1", tool: "write", input: { filePath: "/repo/forbidden" } }),
+  /blocked by guard/
+);
+
+// 4. v2 session.idle continuation triggers ctx.session.prompt (5680.4)
+assert.equal(promptsSent.length, 1);
+assert.equal(promptsSent[0].sessionID, "ses-continue");
+assert.match(promptsSent[0].prompt.text, /run wp loop check/);
+
+// 5. v2 session.context receives queued SessionStart + Stop systemMessage warnings (5680.12)
+assert.equal(typeof sessionHooks["context"], "function");
+const ctxEv = { sessionID: "ses-continue", system: [] };
+await sessionHooks["context"](ctxEv);
+assert.ok(ctxEv.system.some((s) => JSON.stringify(s).includes("welcome-context")));
+const warnEv = { sessionID: "ses-warn-stay", system: [] };
+await sessionHooks["context"](warnEv);
+assert.ok(warnEv.system.some((s) => JSON.stringify(s).includes("protected diff warning")));
+
+// --- OpenCode 1.x hook-map contract ---
+assert.equal(typeof WaypointHooks, "function");
+const v1 = await WaypointHooks({ directory: "/repo" });
+assert.equal(typeof v1["tool.execute.before"], "function");
+assert.equal(typeof v1["tool.execute.after"], "function");
+assert.equal(typeof v1["chat.message"], "function");
+assert.equal(typeof v1["shell.env"], "function");
+await assert.rejects(
+  () => v1["tool.execute.before"]({ sessionID: "s1", tool: "write", callID: "c1" }, { args: { filePath: "/repo/forbidden" } }),
+  /blocked by guard/
+);
+const out1 = { output: "ok" };
+await v1["tool.execute.after"]({ sessionID: "s1", tool: "bash", callID: "c2", args: {} }, out1);
+assert.match(out1.output, /post-note/);
+console.log("OPENCODE_RUNTIME_OK");
+`
+	if err := os.WriteFile(driverPath, []byte(driver), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(nodeBin, driverPath).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "OPENCODE_RUNTIME_OK") {
+		t.Fatalf("OpenCode plugin runtime test failed: err=%v\n%s", err, out)
+	}
+}
+
+// TestAudit5680Fixes covers 5680.6, 5680.7, 5680.8, 5680.15, 5680.16, 5680.17, 5680.18, 5680.33.
+func TestAudit5680Fixes(t *testing.T) {
+	// 5680.7: humanExeEnv strips inherited WAYPOINT_TOKEN when config.json has a personal token.
+	withSaved := humanExeEnv([]string{"HOME=/h", "CLAUDECODE=1", "WAYPOINT_TOKEN=agent-tok"}, true)
+	for _, kv := range withSaved {
+		if strings.HasPrefix(kv, "WAYPOINT_TOKEN=") {
+			t.Errorf("humanExeEnv(..., stripToken=true) kept WAYPOINT_TOKEN: %v", withSaved)
+		}
+	}
+	withoutSaved := humanExeEnv([]string{"HOME=/h", "CLAUDECODE=1", "WAYPOINT_TOKEN=env-tok"}, false)
+	if !strings.Contains(strings.Join(withoutSaved, "\n"), "WAYPOINT_TOKEN=env-tok") {
+		t.Errorf("humanExeEnv(..., stripToken=false) dropped WAYPOINT_TOKEN: %v", withoutSaved)
+	}
+
+	// 5680.8: Gemini CLI transcript path is recognized by harnessFileOfPath and never parsed as Claude JSONL.
+	gemPath := filepath.Join(t.TempDir(), ".gemini", "tmp", "abc", "chats", "session-1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(gemPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gemPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if uf, ok := harnessFileOfPath(gemPath); !ok || uf.Kind != "gemini-cli" {
+		t.Errorf("harnessFileOfPath(%q) = (%+v, %v), want kind=gemini-cli", gemPath, uf, ok)
+	}
+	files, err := discoverTranscripts(t.TempDir(), 0, []string{gemPath})
+	if err != nil || len(files) != 0 {
+		t.Errorf("discoverTranscripts(gemini only) = (%+v, %v), want empty (not parsed as Claude)", files, err)
+	}
+
+	// 5680.15: pastedPromptKey second call returns false; grace expiry drops isPastedPrompt.
+	c := &cli{dir: t.TempDir()}
+	c.notePastedPrompt("s-p", "WP-1", "pasted body")
+	if k, ok := c.pastedPromptKey("s-p", "pasted body"); !ok || k != "WP-1" {
+		t.Fatalf("first pastedPromptKey = (%q, %v)", k, ok)
+	}
+	if _, ok := c.pastedPromptKey("s-p", "pasted body"); ok {
+		t.Errorf("second pastedPromptKey must return false")
+	}
+	_ = c.updateState(func(s *State) {
+		s.Pasted["s-p"].UsedAt = time.Now().Add(-pastedUsedGrace - time.Second)
+	})
+	if c.isPastedPrompt("s-p", "pasted body") {
+		t.Errorf("isPastedPrompt must return false after pastedUsedGrace expires")
+	}
+
+	// 5680.18 & 5680.33: nestedSession checks every harness.SessionEnvVars entry + SanitizeSessionID.
+	for _, k := range harness.SessionEnvVars {
+		t.Setenv(k, "")
+	}
+	for _, k := range harness.SessionEnvVars {
+		t.Setenv(k, "parent/raw:id")
+		if !nestedSession("child-session") {
+			t.Errorf("nestedSession failed to detect %s", k)
+		}
+		// Matching sanitized ID must NOT be flagged as nested.
+		if nestedSession(harness.SanitizeSessionID("parent/raw:id")) {
+			t.Errorf("nestedSession falsely flagged matching sanitized %s", k)
+		}
+		t.Setenv(k, "")
+	}
+
+	// 5680.6: T3-only runner message (empty CLIID) recorded under t3:<threadID> matches via T3CODE_THREAD_ID.
+	c2 := &cli{dir: t.TempDir()}
+	if err := c2.noteRunnerMessage("t3:thr-empty-cli", "stage revision prompt"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("T3CODE_THREAD_ID", "thr-empty-cli")
+	if !c2.isRunnerMessage("any-session", "stage revision prompt") {
+		t.Errorf("isRunnerMessage failed to match T3-only message via T3CODE_THREAD_ID")
+	}
+	if !c2.takeRunnerMessage("any-session", "stage revision prompt") {
+		t.Errorf("takeRunnerMessage failed to match T3-only message via T3CODE_THREAD_ID")
+	}
+	t.Setenv("T3CODE_THREAD_ID", "")
+
+	// 5680.16: usageHook triggers syncAntigravityQuota on {"harness":"antigravity"} alone.
+	oldAgyUsage := runAgyUsage
+	agyCalls := 0
+	runAgyUsage = func(ctx context.Context) ([]byte, error) {
+		agyCalls++
+		return nil, os.ErrNotExist
+	}
+	t.Cleanup(func() { runAgyUsage = oldAgyUsage })
+	c3 := &cli{dir: t.TempDir(), cfg: Config{Server: "http://127.0.0.1:1", Token: "tok"}}
+	usageHook(c3, strings.NewReader(`{"harness":"antigravity","session_id":"s-agy"}`), t.TempDir())
+	if agyCalls != 1 {
+		t.Errorf("usageHook with harness=antigravity called runAgyUsage %d times, want 1", agyCalls)
+	}
+
+	// 5680.17: cmdStageStatus renders Revision feedback notes and wp audit show guidance.
+	auditID := int64(42)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"stages": []core.StructuredStageRun{{
+				StageIndex:  0,
+				StageName:   "plan",
+				State:       stages.StateRevising,
+				ReviewRound: 1,
+				MaxRounds:   3,
+				AuditID:     &auditID,
+				LastSummary: "address review findings",
+				Reflexion:   []stages.ReflexionEntry{{Round: 1, Notes: []string{"tighten rollback edge case"}}},
+			}, {
+				StageIndex: 1,
+				StageName:  "implement",
+				State:      stages.StatePending,
+			}},
+		})
+	}))
+	defer srv.Close()
+	var stageOut bytes.Buffer
+	c4 := &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}, out: &stageOut, err: &stageOut}
+	if err := cmdStageStatus(c4, []string{"WP-2682"}); err != nil {
+		t.Fatalf("cmdStageStatus failed: %v", err)
+	}
+	gotStage := stageOut.String()
+	for _, want := range []string{"[revising]", "Revision feedback:", "tighten rollback edge case", "wp audit show 42"} {
+		if !strings.Contains(gotStage, want) {
+			t.Errorf("cmdStageStatus output missing %q:\n%s", want, gotStage)
+		}
+	}
+
+	// 5680.19: refused /wp exe records a drop counter naming the refusal reason.
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	c5 := &cli{dir: t.TempDir()}
+	rep := evalHookSlash(c5, hookEventInput{SessionID: "s-refuse", Cwd: t.TempDir(), Prompt: `/wp exe "echo nope"`})
+	if !rep.StopTurn || !strings.Contains(rep.StopReason, "nothing ran") {
+		t.Fatalf("expected unattended /wp exe refusal, got %+v", rep)
+	}
+	if got := c5.loadState().Drops["wp_exe_refused_unattended/UserPromptSubmit"]; got != 1 {
+		t.Errorf("expected wp_exe_refused_unattended drop count 1, got %d (drops=%v)", got, c5.loadState().Drops)
+	}
+	t.Setenv("WAYPOINT_UNATTENDED", "")
 }

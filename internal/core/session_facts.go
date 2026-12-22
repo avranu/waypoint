@@ -37,11 +37,13 @@ var factsRunBytes int64 = factsRunBytesDefault
 const claudeTranscriptWhereSQL = `coalesce(p.file, '') NOT LIKE 'antigravity/%'
 		AND coalesce(p.file, '') NOT LIKE 'codex/%'
 		AND coalesce(p.file, '') NOT LIKE 'opencode/%'
+		AND coalesce(p.file, '') NOT LIKE 'gemini-cli/%'
 		AND (coalesce(p.file, '') LIKE 'subagents/%' OR (
-			coalesce(p.kind, '') NOT IN ('antigravity', 'antigravity_compact', 'codex', 'opencode')
+			coalesce(p.kind, '') NOT IN ('antigravity', 'antigravity_compact', 'codex', 'opencode', 'gemini-cli')
 			AND coalesce(p.kind, '') NOT LIKE 'antigravity/%'
 			AND coalesce(p.kind, '') NOT LIKE 'codex/%'
 			AND coalesce(p.kind, '') NOT LIKE 'opencode/%'
+			AND coalesce(p.kind, '') NOT LIKE 'gemini-cli/%'
 		))`
 
 // factsWaitingSQL selects the Claude Code files due to be derived: one row per

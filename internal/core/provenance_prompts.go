@@ -90,8 +90,6 @@ func UnwrapT3UserRequest(text string) string {
 	return p
 }
 
-func unwrapT3UserRequest(text string) string { return UnwrapT3UserRequest(text) }
-
 // promptLines normalises text a line at a time (NormalisePrompt) and joins the
 // lines that aren't empty with "\n", so a pattern can tell what one line of a
 // prompt says from what a later paragraph says.
@@ -117,7 +115,7 @@ func isDelegatedTaskWakeup(text string) bool {
 	if t3DelegatedTaskWakeupRE.MatchString(p) {
 		return true
 	}
-	if inner := promptLines(unwrapT3UserRequest(text)); inner != "" && inner != p {
+	if inner := promptLines(UnwrapT3UserRequest(text)); inner != "" && inner != p {
 		return t3DelegatedTaskWakeupRE.MatchString(inner)
 	}
 	return false
@@ -127,7 +125,7 @@ func isDelegatedTaskWakeup(text string) bool {
 // shell/task completion notification within the current turn rather than a
 // brand-new prompt from another agent or automation.
 func isTransientBackgroundNotification(text string) bool {
-	p := NormalisePrompt(unwrapT3UserRequest(text))
+	p := NormalisePrompt(UnwrapT3UserRequest(text))
 	return strings.HasPrefix(p, "<task-notification>")
 }
 
@@ -153,7 +151,7 @@ func IsNonHumanPrompt(text string) bool {
 	}
 	// Strip leading <t3_code_instructions> / <user_request> wrapper to also
 	// catch autopilot/harness/agent markers delivered through T3 Code / ACP.
-	inner := unwrapT3UserRequest(p)
+	inner := UnwrapT3UserRequest(p)
 	if inner != p {
 		innerNorm := NormalisePrompt(inner)
 		if IsKeepWarmPing(innerNorm) || strings.HasPrefix(innerNorm, AutopilotPromptMark) || isHarnessPrompt(inner) {
@@ -193,7 +191,7 @@ func isNonHumanHookPrompt(actor *Actor, ev *HookEvent) bool {
 // command (/compact, /exit, /keep, /wp ...) rather than a substantive human
 // instruction.
 func isSlashControlPrompt(text string) bool {
-	p := unwrapT3UserRequest(text)
+	p := UnwrapT3UserRequest(text)
 	if p == "" {
 		return false
 	}
@@ -207,7 +205,7 @@ func isSlashControlPrompt(text string) bool {
 // the human's text in T3 Code's <t3_code_instructions>/<user_request> envelope,
 // it extracts the verbatim inner <user_request> text.
 func extractVerbatimHumanPrompt(raw string) (body, fullSHA string, truncated bool, origLen int) {
-	p := unwrapT3UserRequest(raw)
+	p := UnwrapT3UserRequest(raw)
 	if p == "" {
 		return "", "", false, 0
 	}
@@ -273,7 +271,7 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 	if ev.typed == TypedCompact || ev.typed == TypedKeepWarm || IsKeepWarmPing(ev.Prompt) {
 		return nil
 	}
-	pTrim := unwrapT3UserRequest(ev.Prompt)
+	pTrim := UnwrapT3UserRequest(ev.Prompt)
 	if strings.EqualFold(pTrim, "/compact") || strings.EqualFold(pTrim, "/keep") {
 		return nil
 	}
