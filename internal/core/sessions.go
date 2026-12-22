@@ -253,6 +253,10 @@ type HookEvent struct {
 	// Citations carries stateless local file:line verification checks extracted
 	// from the Stop message against the git workspace (WP-2277).
 	Citations []alignment.CitationCheck `json:"citations,omitempty"`
+	// SafetySignals carries provider safety classifier refusals or silent
+	// requested-vs-served model mismatches observed from the local transcript
+	// tail during a hook invocation (WP-2694).
+	SafetySignals []HookSafetySignal `json:"safety_signals,omitempty"`
 
 	quiet   bool
 	typed   string
@@ -327,6 +331,9 @@ type HookResult struct {
 	// so the CLI keeps its Pending hint armed instead of throttling for 15s
 	// (WP-1869).
 	BundlePending bool `json:"bundle_pending,omitempty"`
+	// DowngradeStop directs CLI hooks to immediately stop the session because
+	// its model downgraded under the user's Model Watch policy (WP-2694).
+	DowngradeStop *HookDowngradeDirective `json:"downgrade_stop,omitempty"`
 }
 
 // SessionForHeader finds the actor's session from the X-Waypoint-Session
@@ -1690,6 +1697,9 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	leftStop := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		for n, ev := range evs {
+			var prevModel string
+			_ = t.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
+				actor.ID(), strings.TrimSpace(ev.Machine), strings.TrimSpace(ev.SessionID)).Scan(&prevModel)
 			x, created, err := s.touchSession(ctx, t, actor, &ev)
 			if err != nil {
 				return err
@@ -1702,6 +1712,30 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				s.log.WarnContext(ctx, "record observed", "session", x.ID, "event", ev.Event, "err", err)
 				if err := s.addDrop(ctx, t, actor, cmp(strings.TrimSpace(ev.Machine), "unknown"), "server_error", ev.Event, 1, s.hookTime(&ev)); err != nil {
 					return err
+				}
+			}
+			// Model Watch: detect model downgrades (PostModelSwitch, silent
+			// requested-vs-served mismatch, or weaker ev.Model vs prior model)
+			// and live transcript safety signals (WP-2694).
+			fromM := cmp(strings.TrimSpace(ev.FromModel), strings.TrimSpace(prevModel))
+			toM := strings.TrimSpace(ev.Model)
+			if toM != "" && (fromM != "" || strings.TrimSpace(ev.RequestedModel) != "") {
+				if dir, derr := s.checkModelDowngradeTx(ctx, t, actor, x, fromM, toM, strings.TrimSpace(ev.RequestedModel), s.hookTime(&ev)); derr != nil {
+					s.log.WarnContext(ctx, "model watch: check downgrade", "session", x.ID, "err", derr)
+				} else if dir != nil {
+					res.DowngradeStop = dir
+				}
+			}
+			if len(ev.SafetySignals) > 0 {
+				if dir, serr := s.recordHookSafetySignalsTx(ctx, t, actor, x, &ev, s.hookTime(&ev)); serr != nil {
+					s.log.WarnContext(ctx, "model watch: record hook safety signals", "session", x.ID, "err", serr)
+				} else if dir != nil {
+					res.DowngradeStop = dir
+				}
+			}
+			if res.DowngradeStop == nil && s.modelWatch != nil {
+				if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
+					res.DowngradeStop = activeDir
 				}
 			}
 			if created {
@@ -2469,6 +2503,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 		}
 		s.emitAlignmentEval(t, x, ev)
+		s.maybeEmitModelWatchAuditTx(ctx, t, x, ev, at)
 		return setState(SessionIdle, "")
 	case "SubagentStart", "SubagentStop":
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "subagent", "", 0, "", "", strings.ToLower(strings.TrimPrefix(ev.Event, "Subagent"))+" "+ev.AgentType, x.projectID,
@@ -2543,6 +2578,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				s.log.WarnContext(ctx, "clear active dispatch at session end", "session", x.ID, "err", err)
 			}
 		}
+		s.maybeEmitModelWatchAuditTx(ctx, t, x, ev, at)
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))
 		return nil
 	}

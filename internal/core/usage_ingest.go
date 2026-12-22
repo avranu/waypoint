@@ -93,18 +93,33 @@ type UsageRefusal struct {
 	Excerpt string `json:"excerpt,omitempty"`
 }
 
+// UsageSafetyBlock is one provider safety classifier refusal, refusal-without-
+// fallback system line, safety API error, or silent model mismatch observed in
+// a transcript (WP-2694).
+type UsageSafetyBlock struct {
+	At             int64  `json:"t"`
+	Session        string `json:"s"`
+	Repo           string `json:"repo,omitempty"`
+	Kind           string `json:"kind"` // stop_reason_refusal, model_refusal_no_fallback, api_error_safety, model_mismatch
+	Model          string `json:"model,omitempty"`
+	RequestedModel string `json:"requested_model,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	Excerpt        string `json:"excerpt,omitempty"`
+}
+
 // UsageChunk is what one range of one transcript file added. Its id names
 // the range, so sending it twice counts it once.
 type UsageChunk struct {
-	ID       string            `json:"id"`
-	Ledger   []UsageLedgerRow  `json:"ledger,omitempty"`
-	Messages []UsageMessageRow `json:"messages,omitempty"`
-	Tools    []UsageToolRow    `json:"tools,omitempty"`
-	Sessions []UsageSessionRow `json:"sessions,omitempty"`
-	Refusals []UsageRefusal    `json:"refusals,omitempty"`
-	Risky    []UsageRisky      `json:"risky,omitempty"`
-	CLI      []UsageCLIRow     `json:"cli,omitempty"`
-	Traces   []UsageTrace      `json:"traces,omitempty"` // WP-250: sent again as a segment grows
+	ID           string             `json:"id"`
+	Ledger       []UsageLedgerRow   `json:"ledger,omitempty"`
+	Messages     []UsageMessageRow  `json:"messages,omitempty"`
+	Tools        []UsageToolRow     `json:"tools,omitempty"`
+	Sessions     []UsageSessionRow  `json:"sessions,omitempty"`
+	Refusals     []UsageRefusal     `json:"refusals,omitempty"`
+	Risky        []UsageRisky       `json:"risky,omitempty"`
+	CLI          []UsageCLIRow      `json:"cli,omitempty"`
+	Traces       []UsageTrace       `json:"traces,omitempty"` // WP-250: sent again as a segment grows
+	SafetyBlocks []UsageSafetyBlock `json:"safety_blocks,omitempty"`
 }
 
 // UsageInventoryItem is something configured on a machine, by name.
@@ -187,7 +202,7 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	}
 	rows := 0
 	for _, c := range in.Chunks {
-		rows += len(c.Messages) + len(c.Tools) + len(c.Sessions) + len(c.Refusals) + len(c.Ledger) + len(c.Risky) + len(c.CLI) + len(c.Traces)
+		rows += len(c.Messages) + len(c.Tools) + len(c.Sessions) + len(c.Refusals) + len(c.Ledger) + len(c.Risky) + len(c.CLI) + len(c.Traces) + len(c.SafetyBlocks)
 		if c.ID == "" || len(c.ID) > 100 {
 			return nil, invalid("each chunk needs an id")
 		}
@@ -234,6 +249,9 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 				return err
 			}
 			if err := t.applyTraces(ctx, uid, in.Machine, c.Traces, maxHour, now, res, &landed); err != nil {
+				return err
+			}
+			if err := t.s.applyUsageSafetyBlocks(ctx, t, uid, in.Machine, c.SafetyBlocks); err != nil {
 				return err
 			}
 		}

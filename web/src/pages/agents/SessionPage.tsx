@@ -52,6 +52,7 @@ import { StateBadge } from '../Request'
 import { Tile, SortTable, type Col } from './usage/shared'
 import { BashSection, ToolsSection } from './usage/Tools'
 import { FollowUpPanel } from './FollowUp'
+import { SessionModelWatch } from './ModelWatch'
 import { RefusalsSection } from './usage/Refusals'
 
 const RequestSheet = lazy(() => import('../Request').then((m) => ({ default: m.RequestSheet })))
@@ -151,6 +152,8 @@ function SessionBody({ sum }: { sum: SessionSummary }) {
       </header>
 
       {own && <FollowUpPanel session={s} />}
+
+      <SessionModelWatch sessionId={s.id} canAct={mine} />
 
       <SummaryGrid sum={sum} onRequest={setRequest} />
 

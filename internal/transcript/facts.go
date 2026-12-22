@@ -13,7 +13,7 @@ package transcript
 // ParserVersion is stored on every row the parser produced; a bump re-derives
 // every archived file. Change it whenever the parser would produce different
 // rows from the same bytes.
-const ParserVersion = 8 // 8: api-request-route, context_sections, auto_mode_rules, pdf_reference
+const ParserVersion = 9 // 9: safety blocks (stop_reason=refusal, model_refusal_no_fallback, api_error safety, requested_model mismatch)
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"
@@ -47,13 +47,14 @@ type Result struct {
 	// key of their own.
 	Ignored map[string]int
 
-	ModelCalls  []ModelCall
-	ToolCalls   []ToolCall
-	Turns       []Turn
-	Compactions []Compaction
-	Injected    []InjectedFile
-	Spawns      []Spawn
-	Settings    []Setting
+	ModelCalls   []ModelCall
+	ToolCalls    []ToolCall
+	Turns        []Turn
+	Compactions  []Compaction
+	Injected     []InjectedFile
+	Spawns       []Spawn
+	Settings     []Setting
+	SafetyBlocks []SafetyBlock
 }
 
 // UnknownTotal is the number of records not understood.
@@ -242,4 +243,15 @@ type Setting struct {
 	// time of its own (At is then nil).
 	NearAt *int64
 	Source string // the record it was read from
+}
+
+// SafetyBlock is a provider safety classifier refusal, refusal-without-fallback
+// system record, safety/content-filter API error, or silent requested-vs-served
+// model mismatch observed in a transcript (WP-2694).
+type SafetyBlock struct {
+	Row
+	Kind           string // stop_reason_refusal, model_refusal_no_fallback, api_error_safety, model_mismatch
+	Model          string
+	RequestedModel string
+	Detail         string
 }

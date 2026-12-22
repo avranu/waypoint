@@ -29,7 +29,7 @@ const (
 	runnerInputMax        = 4 << 20
 )
 
-var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "request_watch", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource, "periodic_review", "periodic_review_verify", prReconcileSource}
+var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "request_watch", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource, "periodic_review", "periodic_review_verify", prReconcileSource, modelWatchTakeoverSource}
 
 // default timeouts, seconds (JobAutopilot / JobAutopilotStart = 1500s + 5m runnerExpireAfter = 30m, matching autopilotRunningJobMax; audit 2541.1)
 var runnerTimeouts = map[string]int{JobCommand: 600, JobApply: 300, JobAgent: 1800, JobReview: 900, JobSession: 120, JobMessage: 60, JobAutopilot: 1500, JobAutopilotStart: 1500, JobAudit: 2700, JobObjective: objectiveJobTimeout}
@@ -501,9 +501,24 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if len(in.Name) > 200 || strings.ContainsFunc(in.Name, unicode.IsControl) {
 			return n, "", nil, invalid("the session name can be at most 200 characters on one line")
 		}
-		in.Dir, n.dir, n.cli, v = dir, dir, "claude", in
+		targetCLI := "claude"
+		if strings.TrimSpace(in.T3Provider) != "" {
+			cli, canonProv, _, perr := t3ProviderInfo(in.T3Provider)
+			if perr != nil {
+				return n, "", nil, perr
+			}
+			in.T3Provider = canonProv
+			targetCLI = cli
+			addJobFeature(&n.feature, FeatureAutopilotT3)
+		}
+		if in.Takeover {
+			addJobFeature(&n.feature, FeatureTakeover)
+		}
+		in.Dir, n.dir, n.cli, v = dir, dir, targetCLI, in
 		title = "New session: " + excerpt(in.Prompt, 90)
-		if in.Task != "" {
+		if in.Takeover {
+			title = "Takeover session: " + cmp(strings.TrimSpace(in.Title), cmp(in.Task, in.Model))
+		} else if in.Task != "" {
 			title = "Task session: " + cmp(strings.TrimSpace(in.Name), in.Task)
 		}
 	case JobMessage:

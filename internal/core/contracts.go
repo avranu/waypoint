@@ -99,6 +99,9 @@ const (
 	// FeatureTmuxMessage: the runner's wp can deliver a MessageJob to a
 	// standalone non-Claude CLI session's tmux pane (WP-2361).
 	FeatureTmuxMessage = "tmux_message"
+	// FeatureTakeover: the runner's wp can execute in-place trusted-model
+	// takeover SessionJobs with deterministic local git state enrichment (WP-2694).
+	FeatureTakeover = "takeover"
 )
 
 // Permission levels of an agent job.
@@ -163,6 +166,13 @@ type SessionJob struct {
 	// the task's, for {title}.
 	Kickoff string `json:"kickoff,omitempty"`
 	Title   string `json:"title,omitempty"`
+	// T3Provider launches a T3 Code thread (--provider T3Provider --model Model)
+	// in Dir instead of `claude --bg` (WP-2694).
+	T3Provider string `json:"t3_provider,omitempty"`
+	// Takeover marks a trusted-model takeover session launched in-place on an
+	// existing worktree after a model downgrade or safety block (WP-2694).
+	Takeover    bool  `json:"takeover,omitempty"`
+	DowngradeID int64 `json:"downgrade_id,omitempty"`
 }
 
 // MessageJob is the input of a message job (WP-D22): post Body to the

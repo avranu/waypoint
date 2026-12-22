@@ -92,6 +92,12 @@ type rec struct {
 		Content    json.RawMessage `json:"content"`
 	} `json:"message"`
 	ToolUseResult json.RawMessage `json:"toolUseResult"`
+	// Error / APIError / Content / Model carry details on system/api_error and
+	// system/model_refusal_no_fallback records (WP-2694).
+	Model    string          `json:"model"`
+	APIError string          `json:"apiError"`
+	Error    json.RawMessage `json:"error"`
+	Content  json.RawMessage `json:"content"`
 	// PermissionDecision is how a tool call's permission was settled, on the
 	// record that carries its result: "reject" is a refusal whatever the text.
 	PermissionDecision *struct {
@@ -216,7 +222,9 @@ var ignoredTypes = setOf("file-history-snapshot", "file-history-delta", "queue-o
 	"artifact-autoreact-ledger", "artifact-comment-monitor", "relocated", "data-flow-records", "derived-from")
 
 var ignoredSystem = setOf("local_command", "stop_hook_summary", "away_summary", "bridge_status", "informational", "scheduled_task_fire",
-	"model_refusal_no_fallback", "api_error")
+	"api_error")
+
+var safetyAPIErrorRE = lazyre.New(`(?i)\b(?:content_filter|content\s+filtering|safety\s+classifier|safety_block|policy_violation|output\s+blocked|refusal|usage\s+policy|prohibited_content)\b`)
 
 var ignoredAttach = setOf("total_tokens_reminder", "deferred_tools_record", "environment", "prompt_snapshot", "hook_success",
 	"hook_additional_context", "date", "agent_listing_delta", "mcp_instructions_delta", "deferred_tools_delta", "session_context",
@@ -480,6 +488,12 @@ func (p *parser) assistant(r *rec, ts *int64, thread string, main bool) {
 	c.RequestID = orStr(strp(r.RequestID), c.RequestID)
 	if m.StopReason != nil {
 		c.StopReason = m.StopReason
+		if strings.EqualFold(strings.TrimSpace(*m.StopReason), "refusal") {
+			p.addSafetyBlock(uid+":refusal", ts, thread, "stop_reason_refusal", m.Model, r.RequestedModel, assistantTextExcerpt(m.Content, 500))
+		}
+	}
+	if r.RequestedModel != "" && m.Model != "" && !strings.EqualFold(strings.TrimSpace(r.RequestedModel), strings.TrimSpace(m.Model)) && !strings.HasPrefix(m.Model, "<") {
+		p.addSafetyBlock(uid+":mismatch", ts, thread, "model_mismatch", m.Model, r.RequestedModel, "requested "+r.RequestedModel+" served "+m.Model)
 	}
 	if ts != nil {
 		c.EndAt = ts
@@ -949,11 +963,108 @@ func (p *parser) system(r *rec, ts *int64, thread string) {
 			return
 		}
 		p.ignored("system/turn_duration (no open turn)")
+	case r.Subtype == "model_refusal_no_fallback":
+		detail := rawDetailText(r.Content, r.Error, r.APIError)
+		if detail == "" {
+			detail = "model_refusal_no_fallback"
+		}
+		p.addSafetyBlock(orUID(r.UUID, p.file, p.seq)+":refusal", ts, thread, "model_refusal_no_fallback", r.Model, r.RequestedModel, detail)
+	case r.Subtype == "api_error":
+		detail := rawDetailText(r.Error, r.Content, r.APIError)
+		if safetyAPIErrorRE.MatchString(r.APIError + " " + detail) {
+			p.addSafetyBlock(orUID(r.UUID, p.file, p.seq)+":api_safety", ts, thread, "api_error_safety", r.Model, r.RequestedModel, detail)
+		} else {
+			p.ignored("system/" + r.Subtype)
+		}
 	case ignoredSystem[r.Subtype]:
 		p.ignored("system/" + r.Subtype)
 	default:
 		p.unknown("system/" + r.Subtype)
 	}
+}
+
+func (p *parser) addSafetyBlock(uid string, ts *int64, thread, kind, model, requestedModel, detail string) {
+	if uid == "" {
+		uid = fmt.Sprintf("%s:%d:%s", p.file, p.seq, kind)
+	}
+	for i := range p.res.SafetyBlocks {
+		if p.res.SafetyBlocks[i].Uid == uid {
+			if p.res.SafetyBlocks[i].Detail == "" && detail != "" {
+				p.res.SafetyBlocks[i].Detail = clip(detail, 500)
+			}
+			return
+		}
+	}
+	p.res.SafetyBlocks = append(p.res.SafetyBlocks, SafetyBlock{
+		Row:            p.row(uid, ts, thread),
+		Kind:           kind,
+		Model:          strings.TrimSpace(model),
+		RequestedModel: strings.TrimSpace(requestedModel),
+		Detail:         clip(detail, 500),
+	})
+}
+
+func assistantTextExcerpt(content json.RawMessage, limit int) string {
+	if len(content) == 0 {
+		return ""
+	}
+	var blocks []block
+	if json.Unmarshal(content, &blocks) != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, bl := range blocks {
+		if bl.Type == "text" && strings.TrimSpace(bl.Text) != "" {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(strings.TrimSpace(bl.Text))
+			if b.Len() >= limit {
+				break
+			}
+		}
+	}
+	return clip(b.String(), limit)
+}
+
+func rawDetailText(a, b json.RawMessage, fallback string) string {
+	extract := func(raw json.RawMessage) string {
+		s := strings.TrimSpace(string(raw))
+		if s == "" || s == "null" {
+			return ""
+		}
+		var str string
+		if json.Unmarshal(raw, &str) == nil {
+			return strings.TrimSpace(str)
+		}
+		var obj struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Error   *struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			if obj.Error != nil && obj.Error.Message != "" {
+				return strings.TrimSpace(obj.Error.Type + ": " + obj.Error.Message)
+			}
+			if obj.Message != "" {
+				if obj.Type != "" {
+					return strings.TrimSpace(obj.Type + ": " + obj.Message)
+				}
+				return strings.TrimSpace(obj.Message)
+			}
+		}
+		return clip(s, 400)
+	}
+	if s := extract(a); s != "" {
+		return s
+	}
+	if s := extract(b); s != "" {
+		return s
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func (p *parser) attachment(r *rec, ts *int64, thread string) {

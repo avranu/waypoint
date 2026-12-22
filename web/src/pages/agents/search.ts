@@ -12,6 +12,7 @@ export type AgentsTab =
   | 'kit'
   | 'setup'
   | 'audits'
+  | 'model-watch'
   | 'audit'
 
 export interface AgentsSearch {
@@ -52,6 +53,7 @@ export const AGENTS_TABS: AgentsTab[] = [
   'kit',
   'setup',
   'audits',
+  'model-watch',
   'audit',
 ]
 export const PERIODS = [7, 30, 90]

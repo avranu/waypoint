@@ -31,6 +31,10 @@ type sessionJob struct {
 	// (WP-1037). Title is the task's, for {title}.
 	Kickoff string `json:"kickoff"`
 	Title   string `json:"title"`
+	// T3Provider launches a T3 Code thread in Dir instead of `claude --bg` (WP-2694).
+	T3Provider  string `json:"t3_provider,omitempty"`
+	Takeover    bool   `json:"takeover,omitempty"`
+	DowngradeID int64  `json:"downgrade_id,omitempty"`
 }
 
 type messageJob struct {
@@ -77,6 +81,12 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	}
 	if !kickoff && strings.TrimSpace(in.Prompt) == "" {
 		return failed("no prompt")
+	}
+	if in.Takeover {
+		in.Prompt = enrichTakeoverPromptWithLocalGit(ctx, dir, in.Prompt)
+	}
+	if strings.TrimSpace(in.T3Provider) != "" {
+		return p.execT3Session(ctx, run, dir, in)
 	}
 	if c := p.cliInfo("claude"); c == nil {
 		return failed("Claude Code isn't installed on this runner")
@@ -131,6 +141,84 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	}
 	o.Result = result
 	return o
+}
+
+// execT3Session launches a T3 Code thread in-place inside dir using the
+// specified provider and model (used for trusted-model downgrade takeovers so
+// the replacement model picks up in the exact same worktree, WP-2694).
+func (p *runnerProc) execT3Session(ctx context.Context, run *jobRun, dir string, in sessionJob) outcome {
+	say := func(format string, a ...any) { fmt.Fprintf(run.out, format+"\n", a...) }
+	if _, err := lookPathT3(); err != nil {
+		return failed("%v", errNoT3)
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = cmpStr(strings.TrimSpace(in.Task), "Takeover session")
+	}
+	args := []string{
+		"thread", "start",
+		"--provider", strings.TrimSpace(in.T3Provider),
+		"--model", strings.TrimSpace(in.Model),
+		"--title", truncRunes(title, 100),
+		"--json",
+		dir, "-",
+	}
+	tEnv := t3Env()
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	out, startErr := runT3(tctx, dir, tEnv, []byte(in.Prompt), args...)
+	if startErr != nil && isT3MissingProjectError(startErr, out) {
+		say("registering %s as a T3 project and retrying", dir)
+		if addOut, addErr := runT3(tctx, dir, tEnv, nil, "project", "add", dir); addErr != nil {
+			return failed("couldn't register %s in T3: %v (%s)", dir, addErr, strings.TrimSpace(addOut))
+		}
+		out, startErr = runT3(tctx, dir, tEnv, []byte(in.Prompt), args...)
+	}
+	if startErr != nil {
+		return failed("couldn't start T3 takeover thread: %v", startErr)
+	}
+	threadID, wtPath, branch := parseT3ThreadStartFull(out)
+	say("started T3 takeover thread %s (%s/%s) in %s", cmpStr(threadID, "(unknown id)"), in.T3Provider, in.Model, dir)
+	res := map[string]any{
+		"t3_thread_id": threadID,
+		"dir":          dir,
+		"provider":     in.T3Provider,
+		"model":        in.Model,
+	}
+	if wtPath != "" {
+		res["worktree"] = wtPath
+	}
+	if branch != "" {
+		res["branch"] = branch
+	}
+	return outcome{State: "done", Result: res}
+}
+
+// enrichTakeoverPromptWithLocalGit appends deterministic local git state
+// (branch, status, diff stat, recent commits) to a takeover prompt right before
+// launching the replacement model—zero LLM involvement.
+func enrichTakeoverPromptWithLocalGit(ctx context.Context, dir, prompt string) string {
+	gctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var parts []string
+	if br, err := tidyGit(gctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && strings.TrimSpace(br) != "" {
+		parts = append(parts, "Branch: "+strings.TrimSpace(br))
+	}
+	if st, err := tidyGit(gctx, dir, "status", "--short"); err == nil && strings.TrimSpace(st) != "" {
+		parts = append(parts, "Uncommitted status:\n"+truncRunes(strings.TrimSpace(st), 2000))
+	} else if err == nil {
+		parts = append(parts, "Uncommitted status: clean working tree")
+	}
+	if ds, err := tidyGit(gctx, dir, "diff", "--stat"); err == nil && strings.TrimSpace(ds) != "" {
+		parts = append(parts, "Diff stat:\n"+truncRunes(strings.TrimSpace(ds), 1500))
+	}
+	if lg, err := tidyGit(gctx, dir, "log", "-n", "5", "--oneline"); err == nil && strings.TrimSpace(lg) != "" {
+		parts = append(parts, "Recent commits:\n"+truncRunes(strings.TrimSpace(lg), 800))
+	}
+	if len(parts) == 0 {
+		return prompt
+	}
+	return strings.TrimSpace(prompt) + "\n\n## Live Worktree Git State (deterministic)\n" + strings.Join(parts, "\n\n") + "\n"
 }
 
 // bgSessionEnv is the runner's environment for a new session: jobEnv's,

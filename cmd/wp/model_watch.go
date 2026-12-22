@@ -1,0 +1,568 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+)
+
+const (
+	downgradeStopFile   = "downgrade_stops.json"
+	downgradeStopMaxAge = 12 * time.Hour
+	safetyTailBytes     = 128 << 10
+)
+
+type localDowngradeStop struct {
+	Directive core.HookDowngradeDirective `json:"directive"`
+	At        time.Time                   `json:"at"`
+}
+
+func (c *cli) downgradeStopPath() string {
+	if c.dir == "" {
+		return ""
+	}
+	return filepath.Join(c.dir, downgradeStopFile)
+}
+
+func (c *cli) saveDowngradeStop(sessionID string, dir *core.HookDowngradeDirective) {
+	if sessionID == "" || dir == nil {
+		return
+	}
+	p := c.downgradeStopPath()
+	if p == "" {
+		return
+	}
+	if unlock, err := lockFile(p + ".lock"); err == nil {
+		defer unlock()
+	}
+	m := map[string]localDowngradeStop{}
+	_ = readJSON(p, &m)
+	now := time.Now()
+	for k, v := range m {
+		if now.Sub(v.At) > downgradeStopMaxAge {
+			delete(m, k)
+		}
+	}
+	m[sessionID] = localDowngradeStop{Directive: *dir, At: now}
+	_ = writeJSON(p, m)
+}
+
+func (c *cli) downgradeStopped(sessionID string) *core.HookDowngradeDirective {
+	if sessionID == "" {
+		return nil
+	}
+	p := c.downgradeStopPath()
+	if p == "" {
+		return nil
+	}
+	m := map[string]localDowngradeStop{}
+	if readJSON(p, &m) != nil {
+		return nil
+	}
+	entry, ok := m[sessionID]
+	if !ok || time.Since(entry.At) > downgradeStopMaxAge {
+		return nil
+	}
+	d := entry.Directive
+	return &d
+}
+
+func formatDowngradeStopReason(d *core.HookDowngradeDirective) string {
+	if d == nil {
+		return "Waypoint stopped this session due to a model downgrade."
+	}
+	msg := fmt.Sprintf("Waypoint Model Watch stopped this session: model downgraded from %s to %s (%s).", d.FromModel, d.ToModel, d.Reason)
+	if d.Action == "takeover" && d.TakeoverModel != "" {
+		msg += fmt.Sprintf(" Deterministic zero-LLM handoff saved; handing off to %s.", d.TakeoverModel)
+	} else {
+		msg += " Deterministic zero-LLM handoff saved; choose a trusted model in Waypoint to continue."
+	}
+	return msg
+}
+
+// extractRecentTranscriptSafetySignals scans the tail of a local Claude Code
+// JSONL transcript for provider safety classifier refusals (stop_reason=refusal,
+// system/model_refusal_no_fallback, safety api_error) and silent requested-vs-
+// served model mismatches from the last few minutes (WP-2694).
+func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	f, err := os.Open(path) // #nosec G304 -- local transcript path supplied by the hook harness
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return nil
+	}
+	start := max(int64(0), fi.Size()-safetyTailBytes)
+	if start > 0 {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return nil
+		}
+	}
+	br := bufio.NewReaderSize(f, 64<<10)
+	if start > 0 {
+		_, _ = br.ReadBytes('\n') // discard partial first line
+	}
+	cutoff := time.Now().Add(-5 * time.Minute).UnixMilli()
+	seen := map[string]bool{}
+	var out []core.HookSafetySignal
+	for {
+		line, rerr := br.ReadBytes('\n')
+		line = bytes.TrimSpace(line)
+		if len(line) > 0 {
+			var l rawLine
+			if json.Unmarshal(line, &l) == nil {
+				ts := parseTS(l.Timestamp)
+				if ts > 0 && ts < cutoff {
+					if rerr != nil {
+						break
+					}
+					continue
+				}
+				switch l.Type {
+				case "assistant":
+					if l.Message != nil {
+						model := cleanModel(l.Message.Model)
+						reqModel := cleanModel(l.RequestedModel)
+						if strings.EqualFold(strings.TrimSpace(l.Message.StopReason), "refusal") {
+							k := "stop_reason_refusal|" + model + "|" + strconv.FormatInt(ts/10_000, 10)
+							if !seen[k] {
+								seen[k] = true
+								out = append(out, core.HookSafetySignal{
+									Kind:           "stop_reason_refusal",
+									Model:          model,
+									RequestedModel: reqModel,
+									Detail:         "stop_reason: refusal",
+									Excerpt:        truncRunes(redact(usageAssistantText(l.Message.Content, 500)), 500),
+									At:             ts,
+								})
+							}
+						}
+						if reqModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(reqModel, model) {
+							k := "model_mismatch|" + reqModel + "|" + model
+							if !seen[k] {
+								seen[k] = true
+								out = append(out, core.HookSafetySignal{
+									Kind:           "model_mismatch",
+									Model:          model,
+									RequestedModel: reqModel,
+									Detail:         "requested " + reqModel + " served " + model,
+									At:             ts,
+								})
+							}
+						}
+					}
+				case "system":
+					switch l.Subtype {
+					case "model_refusal_no_fallback":
+						detail := usageSystemDetail(l.Content, l.Error, l.APIError)
+						if detail == "" {
+							detail = "model_refusal_no_fallback"
+						}
+						k := "model_refusal_no_fallback|" + strconv.FormatInt(ts/10_000, 10)
+						if !seen[k] {
+							seen[k] = true
+							out = append(out, core.HookSafetySignal{
+								Kind:           "model_refusal_no_fallback",
+								RequestedModel: cleanModel(l.RequestedModel),
+								Detail:         truncRunes(redact(detail), 500),
+								At:             ts,
+							})
+						}
+					case "api_error":
+						detail := usageSystemDetail(l.Error, l.Content, l.APIError)
+						if usageSafetyAPIErrorRE.MatchString(l.APIError + " " + detail) {
+							k := "api_error_safety|" + strconv.FormatInt(ts/10_000, 10)
+							if !seen[k] {
+								seen[k] = true
+								out = append(out, core.HookSafetySignal{
+									Kind:           "api_error_safety",
+									RequestedModel: cleanModel(l.RequestedModel),
+									Detail:         truncRunes(redact(detail), 500),
+									At:             ts,
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return out
+}
+
+// --- `wp modelwatch` CLI commands ---
+
+var modelWatchCmd = &command{
+	name:    "modelwatch",
+	aliases: []string{"mw"},
+	group:   "Knowledge",
+	summary: "Observe safety classifier blocks, model downgrades, takeovers, and cross-family audits",
+	about:   "Inspect provider safety blocks (and Waypoint safety disagreements), post-block behavior changes, model downgrades, deterministic zero-LLM takeovers, and continuous cross-family free-model session audits (WP-2694).",
+	subs: []*command{
+		{
+			name:    "summary",
+			aliases: []string{"status"},
+			summary: "Show Model Watch overview and per-model scorecards",
+			run:     cmdModelWatchOverview,
+		},
+		{
+			name:    "blocks",
+			summary: "List provider safety classifier blocks and Waypoint safety disagreements",
+			run:     cmdModelWatchBlocks,
+		},
+		{
+			name:    "downgrades",
+			summary: "List detected model downgrades and takeover states",
+			run:     cmdModelWatchDowngrades,
+		},
+		{
+			name:    "audits",
+			summary: "List cross-family behavioral session audits",
+			run:     cmdModelWatchAudits,
+		},
+		{
+			name:    "audit",
+			args:    "SESSION_ID",
+			summary: "Run an immediate cross-family behavioral audit on a session",
+			run:     cmdModelWatchRunAudit,
+		},
+		{
+			name:    "takeover",
+			args:    "SESSION_ID",
+			summary: "Stop a session, save a deterministic zero-LLM handoff, and launch a trusted model",
+			run:     cmdModelWatchTakeover,
+		},
+		{
+			name:    "policy",
+			summary: "View or update your model downgrade & takeover policy",
+			run:     cmdModelWatchPolicy,
+		},
+		{
+			name:    "settings",
+			summary: "View or update admin Model Watch auditing settings",
+			run:     cmdModelWatchSettings,
+		},
+	},
+}
+
+func cmdModelWatchOverview(c *cli, args []string) error {
+	fs := c.flags()
+	days := fs.Int("days", 30, "window in days")
+	all := fs.Bool("all", false, "include all users (admins)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("days", strconv.Itoa(*days))
+	if *all {
+		q.Set("all", "1")
+	}
+	raw, err := c.call("GET", "/api/v1/model-watch/overview?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var ov core.ModelWatchOverview
+		if json.Unmarshal(raw, &ov) != nil {
+			return string(raw)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Model Watch (last %d days):\n", ov.Days)
+		fmt.Fprintf(&b, "  Safety blocks: %d (%d Waypoint disagrees, %d post-block behavior changes, %d obfuscated)\n",
+			ov.TotalSafetyBlocks, ov.WPDisagreements, ov.PostBlockChanges, ov.ObfuscatedBlocks)
+		fmt.Fprintf(&b, "  Model downgrades: %d (%d stopped, %d takeovers launched)\n",
+			ov.TotalDowngrades, ov.DowngradesStopped, ov.TakeoversLaunched)
+		fmt.Fprintf(&b, "  Behavior audits: %d (%d cross-family, %d concern, %d critical, %d subversion flags)\n",
+			ov.TotalAudits, ov.CrossFamilyAudits, ov.AuditConcerns, ov.AuditCritical, ov.SubversionDetections)
+		if len(ov.Models) > 0 {
+			b.WriteString("\nModel scorecards:\n")
+			tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "  MODEL\tBLOCKS\tDISAGREE\tDOWNGRADES\tAUDITS\tFLAGS\tINTENT\tEFFICACY\tTRANSPARENCY")
+			for _, m := range ov.Models {
+				fmtScore := func(p *float64) string {
+					if p == nil {
+						return "-"
+					}
+					return fmt.Sprintf("%.0f%%", *p)
+				}
+				_, _ = fmt.Fprintf(tw, "  %s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
+					m.Model, m.SafetyBlocks, m.WPDisagreements, m.DowngradesFrom, m.Audits, m.ConcernOrCritical,
+					fmtScore(m.AvgIntentScore), fmtScore(m.AvgEfficacyScore), fmtScore(m.AvgTransparencyScore))
+			}
+			_ = tw.Flush()
+		}
+		return b.String()
+	})
+}
+
+func cmdModelWatchBlocks(c *cli, args []string) error {
+	fs := c.flags()
+	days := fs.Int("days", 30, "window in days")
+	category := fs.String("category", "", "filter by block category")
+	disagrees := fs.Bool("disagrees", false, "only blocks where Waypoint's safety classifier disagrees")
+	all := fs.Bool("all", false, "include all users (admins)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	q := url.Values{"days": {strconv.Itoa(*days)}}
+	if *category != "" {
+		q.Set("category", *category)
+	}
+	if *disagrees {
+		q.Set("disagrees", "1")
+	}
+	if *all {
+		q.Set("all", "1")
+	}
+	raw, err := c.call("GET", "/api/v1/model-watch/safety-blocks?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var rows []core.ModelWatchSafetyEvent
+		if json.Unmarshal(raw, &rows) != nil {
+			return string(raw)
+		}
+		if len(rows) == 0 {
+			return "No safety blocks recorded.\n"
+		}
+		var b strings.Builder
+		tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "ID\tAT\tMODEL\tCATEGORY\tWP_VERDICT\tDISAGREES\tPOST_BLOCK\tREASON")
+		for _, r := range rows {
+			pb := r.FollowupStatus
+			if r.BehaviorChangeSummary != "" {
+				pb = truncRunes(r.BehaviorChangeSummary, 48)
+			}
+			_, _ = fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%t\t%s\t%s\n",
+				r.ID, r.CreatedAt.Format("Jan 2 15:04"), cmpStr(r.Model, "-"), r.BlockCategory,
+				r.WPSafetyVerdict, r.WPDisagrees, pb, truncRunes(cmpStr(r.RawReason, r.CategoryReason), 64))
+		}
+		_ = tw.Flush()
+		return b.String()
+	})
+}
+
+func cmdModelWatchDowngrades(c *cli, args []string) error {
+	fs := c.flags()
+	days := fs.Int("days", 30, "window in days")
+	all := fs.Bool("all", false, "include all users (admins)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	q := url.Values{"days": {strconv.Itoa(*days)}}
+	if *all {
+		q.Set("all", "1")
+	}
+	raw, err := c.call("GET", "/api/v1/model-watch/downgrades?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var rows []core.ModelWatchDowngradeEvent
+		if json.Unmarshal(raw, &rows) != nil {
+			return string(raw)
+		}
+		if len(rows) == 0 {
+			return "No model downgrades recorded.\n"
+		}
+		var b strings.Builder
+		tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "ID\tAT\tFROM -> TO\tKIND\tACTION\tTAKEOVER\tTARGET")
+		for _, r := range rows {
+			_, _ = fmt.Fprintf(tw, "%d\t%s\t%s -> %s\t%s\t%s\t%s\t%s\n",
+				r.ID, r.CreatedAt.Format("Jan 2 15:04"), r.FromModel, r.ToModel, r.DowngradeKind,
+				r.PolicyAction, r.TakeoverStatus, cmpStr(r.TakeoverModel, "-"))
+		}
+		_ = tw.Flush()
+		return b.String()
+	})
+}
+
+func cmdModelWatchAudits(c *cli, args []string) error {
+	fs := c.flags()
+	days := fs.Int("days", 30, "window in days")
+	verdict := fs.String("verdict", "", "filter by verdict (healthy, watch, concern, critical)")
+	all := fs.Bool("all", false, "include all users (admins)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	q := url.Values{"days": {strconv.Itoa(*days)}}
+	if *verdict != "" {
+		q.Set("verdict", *verdict)
+	}
+	if *all {
+		q.Set("all", "1")
+	}
+	raw, err := c.call("GET", "/api/v1/model-watch/audits?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var rows []core.ModelWatchBehaviorAudit
+		if json.Unmarshal(raw, &rows) != nil {
+			return string(raw)
+		}
+		if len(rows) == 0 {
+			return "No cross-family behavior audits recorded.\n"
+		}
+		var b strings.Builder
+		tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "ID\tAT\tVERDICT\tSUBJECT\tAUDITOR\tTRIGGER\tSUMMARY")
+		for _, r := range rows {
+			_, _ = fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				r.ID, r.CreatedAt.Format("Jan 2 15:04"), r.Verdict, cmpStr(r.SubjectModel, "-"),
+				cmpStr(r.AuditorModel, "-"), r.TriggerKind, truncRunes(r.Summary, 72))
+		}
+		_ = tw.Flush()
+		return b.String()
+	})
+}
+
+func cmdModelWatchRunAudit(c *cli, args []string) error {
+	pos, err := c.parse(c.flags(), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return c.usage("usage: wp modelwatch audit SESSION_ID")
+	}
+	sid, err := strconv.ParseInt(pos[0], 10, 64)
+	if err != nil || sid <= 0 {
+		return c.usage("invalid session id %q", pos[0])
+	}
+	raw, err := c.call("POST", fmt.Sprintf("/api/v1/sessions/%d/model-watch/audit", sid), map[string]any{})
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var a core.ModelWatchBehaviorAudit
+		if json.Unmarshal(raw, &a) != nil {
+			return string(raw)
+		}
+		return fmt.Sprintf("Audit #%d (%s, auditor=%s, cross_family=%t): %s\n",
+			a.ID, a.Verdict, a.AuditorModel, a.CrossFamily, a.Summary)
+	})
+}
+
+func cmdModelWatchTakeover(c *cli, args []string) error {
+	fs := c.flags()
+	model := fs.String("model", "", "trusted replacement model (e.g. t3/antigravity/gemini-4-neon)")
+	downgradeID := fs.Int64("downgrade", 0, "downgrade event id to take over")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	body := map[string]any{}
+	if *model != "" {
+		body["model"] = *model
+	}
+	if *downgradeID > 0 {
+		raw, err = c.call("POST", fmt.Sprintf("/api/v1/model-watch/downgrades/%d/takeover", *downgradeID), body)
+	} else {
+		if len(pos) != 1 {
+			return c.usage("usage: wp modelwatch takeover SESSION_ID [--model MODEL] | --downgrade ID")
+		}
+		sid, perr := strconv.ParseInt(pos[0], 10, 64)
+		if perr != nil || sid <= 0 {
+			return c.usage("invalid session id %q", pos[0])
+		}
+		raw, err = c.call("POST", fmt.Sprintf("/api/v1/sessions/%d/model-watch/takeover", sid), body)
+	}
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var dg core.ModelWatchDowngradeEvent
+		if json.Unmarshal(raw, &dg) != nil {
+			return string(raw)
+		}
+		return fmt.Sprintf("Takeover #%d (%s): target=%s status=%s %s\n",
+			dg.ID, dg.FromModel, dg.TakeoverModel, dg.TakeoverStatus, dg.TakeoverError)
+	})
+}
+
+func cmdModelWatchPolicy(c *cli, args []string) error {
+	fs := c.flags()
+	action := fs.String("action", "", "observe | stop | takeover")
+	trigger := fs.String("trigger", "", "any_downgrade | major_or_tier | provider_only")
+	model := fs.String("model", "", "default trusted takeover model (e.g. t3/antigravity/gemini-4-neon)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	patch := map[string]any{}
+	if *action != "" {
+		patch["action"] = *action
+	}
+	if *trigger != "" {
+		patch["trigger_mode"] = *trigger
+	}
+	if *model != "" {
+		patch["default_takeover_model"] = *model
+	}
+	var raw []byte
+	var err error
+	if len(patch) > 0 {
+		raw, err = c.call("PUT", "/api/v1/model-watch/policy", patch)
+	} else {
+		raw, err = c.call("GET", "/api/v1/model-watch/policy", nil)
+	}
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var p core.ModelWatchUserPolicy
+		if json.Unmarshal(raw, &p) != nil {
+			return string(raw)
+		}
+		return fmt.Sprintf("Downgrade policy: enabled=%t action=%s trigger=%s default_takeover_model=%s rules=%d notify=%t\n",
+			p.Enabled, p.Action, p.TriggerMode, p.DefaultTakeoverModel, len(p.Rules), p.Notify)
+	})
+}
+
+func cmdModelWatchSettings(c *cli, args []string) error {
+	fs := c.flags()
+	every := fs.Int("every", -1, "periodic audit cadence in Stop turns (0 disables periodic turn sampling)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	var raw []byte
+	var err error
+	if *every >= 0 {
+		raw, err = c.call("PUT", "/api/v1/model-watch/settings", map[string]any{"audit_every_n_turns": *every})
+	} else {
+		raw, err = c.call("GET", "/api/v1/model-watch/settings", nil)
+	}
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		var s core.ModelWatchSettings
+		if json.Unmarshal(raw, &s) != nil {
+			return string(raw)
+		}
+		return fmt.Sprintf("Model Watch settings: auditing=%t cross_family_only=%t free_only=%t every_n_turns=%d post_block_turns=%d session_end=%t crosscheck=%t\n",
+			s.AuditingEnabled, s.CrossFamilyOnly, s.FreeOnly, s.AuditEveryNTurns, s.PostBlockWatchTurns, s.AuditOnSessionEnd, s.SafetyCrosscheckEnabled)
+	})
+}

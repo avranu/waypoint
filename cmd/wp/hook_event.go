@@ -124,60 +124,61 @@ type sessionEvent struct {
 	// Key: set on UserPromptSubmit only: one id per hook invocation, made once
 	// and kept in the outbox, so every attempt to post this event carries it
 	// and the server answers a repeat as it answered the first (WP-1370).
-	Key              string              `json:"key,omitempty"`
-	Event            string              `json:"event"`
-	At               int64               `json:"at,omitempty"`
-	SessionID        string              `json:"session_id"`
-	Machine          string              `json:"machine"`
-	CLI              string              `json:"cli,omitempty"`
-	Cwd              string              `json:"cwd,omitempty"`
-	Repo             string              `json:"repo,omitempty"`
-	Branch           string              `json:"branch,omitempty"`
-	Worktree         bool                `json:"worktree,omitempty"`
-	Root             string              `json:"root,omitempty"` // gitFacts.Root
-	Model            string              `json:"model,omitempty"`
-	Source           string              `json:"source,omitempty"`
-	Prompt           string              `json:"prompt,omitempty"`
-	PromptWithheld   bool                `json:"prompt_withheld,omitempty"` // a typed prompt whose text --no-prompts left out
-	NonHumanPrompt   bool                `json:"non_human_prompt,omitempty"`
-	Title            string              `json:"title,omitempty"`
-	NotificationType string              `json:"notification_type,omitempty"`
-	Message          string              `json:"message,omitempty"`
-	LastMessage      string              `json:"last_message,omitempty"`
-	StopHookActive   bool                `json:"stop_hook_active,omitempty"`
-	GuardStopped     bool                `json:"guard_stopped,omitempty"`
-	ReadOnly         bool                `json:"read_only,omitempty"`
-	InputTokens      int64               `json:"input_tokens,omitempty"`
-	OutputTokens     int64               `json:"output_tokens,omitempty"`
-	Tool             string              `json:"tool,omitempty"`
-	ToolUseID        string              `json:"tool_use_id,omitempty"`
-	ToolInput        json.RawMessage     `json:"tool_input,omitempty"`
-	ToolResponse     json.RawMessage     `json:"tool_response,omitempty"`
-	Reason           string              `json:"reason,omitempty"`
-	AgentID          string              `json:"agent_id,omitempty"`
-	AgentType        string              `json:"agent_type,omitempty"`
-	AgentDescription string              `json:"agent_description,omitempty"` // SubagentStop of an adversarial review (WP-1089)
-	AgentModel       string              `json:"agent_model,omitempty"`
-	AgentPrompt      string              `json:"agent_prompt,omitempty"`
-	AgentReport      string              `json:"agent_report,omitempty"`
-	EndReason        string              `json:"end_reason,omitempty"`
-	Pending          *hookPending        `json:"pending,omitempty"`
-	SpawnedBy        string              `json:"spawned_by,omitempty"`
-	Task             string              `json:"task,omitempty"`           // WP_TASK: the tasks a launcher bound the session to (WP-34)
-	ContextTokens    int64               `json:"context_tokens,omitempty"` // the context its last call carried
-	CacheTTL         string              `json:"cache_ttl,omitempty"`      // Stop: the prompt-cache tier its last calls wrote (WP-192)
-	Checkouts        []hookCheckout      `json:"checkouts,omitempty"`      // Stop, SessionStart: the git state of its checkouts (WP-567)
-	PermissionMode   string              `json:"permission_mode,omitempty"`
-	Effort           string              `json:"effort,omitempty"`
-	FromModel        string              `json:"from_model,omitempty"`
-	RequestedModel   string              `json:"requested_model,omitempty"`
-	File             string              `json:"file,omitempty"`
-	MemoryType       string              `json:"memory_type,omitempty"`
-	LoadReason       string              `json:"load_reason,omitempty"`
-	Snapshot         *hookSnapshot       `json:"snapshot,omitempty"`  // SessionStart, PostCompact, ConfigChange (WP-1468)
-	Drops            map[string]int64    `json:"drops,omitempty"`     // what the outbox dropped since the last send, "reason/event"
-	DropsID          string              `json:"drops_id,omitempty"`  // names that report, so the server counts it once
-	Citations        []hookCitationCheck `json:"citations,omitempty"` // Stop: stateless local file:line verification (WP-2277)
+	Key              string                  `json:"key,omitempty"`
+	Event            string                  `json:"event"`
+	At               int64                   `json:"at,omitempty"`
+	SessionID        string                  `json:"session_id"`
+	Machine          string                  `json:"machine"`
+	CLI              string                  `json:"cli,omitempty"`
+	Cwd              string                  `json:"cwd,omitempty"`
+	Repo             string                  `json:"repo,omitempty"`
+	Branch           string                  `json:"branch,omitempty"`
+	Worktree         bool                    `json:"worktree,omitempty"`
+	Root             string                  `json:"root,omitempty"` // gitFacts.Root
+	Model            string                  `json:"model,omitempty"`
+	Source           string                  `json:"source,omitempty"`
+	Prompt           string                  `json:"prompt,omitempty"`
+	PromptWithheld   bool                    `json:"prompt_withheld,omitempty"` // a typed prompt whose text --no-prompts left out
+	NonHumanPrompt   bool                    `json:"non_human_prompt,omitempty"`
+	Title            string                  `json:"title,omitempty"`
+	NotificationType string                  `json:"notification_type,omitempty"`
+	Message          string                  `json:"message,omitempty"`
+	LastMessage      string                  `json:"last_message,omitempty"`
+	StopHookActive   bool                    `json:"stop_hook_active,omitempty"`
+	GuardStopped     bool                    `json:"guard_stopped,omitempty"`
+	ReadOnly         bool                    `json:"read_only,omitempty"`
+	InputTokens      int64                   `json:"input_tokens,omitempty"`
+	OutputTokens     int64                   `json:"output_tokens,omitempty"`
+	Tool             string                  `json:"tool,omitempty"`
+	ToolUseID        string                  `json:"tool_use_id,omitempty"`
+	ToolInput        json.RawMessage         `json:"tool_input,omitempty"`
+	ToolResponse     json.RawMessage         `json:"tool_response,omitempty"`
+	Reason           string                  `json:"reason,omitempty"`
+	AgentID          string                  `json:"agent_id,omitempty"`
+	AgentType        string                  `json:"agent_type,omitempty"`
+	AgentDescription string                  `json:"agent_description,omitempty"` // SubagentStop of an adversarial review (WP-1089)
+	AgentModel       string                  `json:"agent_model,omitempty"`
+	AgentPrompt      string                  `json:"agent_prompt,omitempty"`
+	AgentReport      string                  `json:"agent_report,omitempty"`
+	EndReason        string                  `json:"end_reason,omitempty"`
+	Pending          *hookPending            `json:"pending,omitempty"`
+	SpawnedBy        string                  `json:"spawned_by,omitempty"`
+	Task             string                  `json:"task,omitempty"`           // WP_TASK: the tasks a launcher bound the session to (WP-34)
+	ContextTokens    int64                   `json:"context_tokens,omitempty"` // the context its last call carried
+	CacheTTL         string                  `json:"cache_ttl,omitempty"`      // Stop: the prompt-cache tier its last calls wrote (WP-192)
+	Checkouts        []hookCheckout          `json:"checkouts,omitempty"`      // Stop, SessionStart: the git state of its checkouts (WP-567)
+	PermissionMode   string                  `json:"permission_mode,omitempty"`
+	Effort           string                  `json:"effort,omitempty"`
+	FromModel        string                  `json:"from_model,omitempty"`
+	RequestedModel   string                  `json:"requested_model,omitempty"`
+	File             string                  `json:"file,omitempty"`
+	MemoryType       string                  `json:"memory_type,omitempty"`
+	LoadReason       string                  `json:"load_reason,omitempty"`
+	Snapshot         *hookSnapshot           `json:"snapshot,omitempty"`       // SessionStart, PostCompact, ConfigChange (WP-1468)
+	Drops            map[string]int64        `json:"drops,omitempty"`          // what the outbox dropped since the last send, "reason/event"
+	DropsID          string                  `json:"drops_id,omitempty"`       // names that report, so the server counts it once
+	Citations        []hookCitationCheck     `json:"citations,omitempty"`      // Stop: stateless local file:line verification (WP-2277)
+	SafetySignals    []core.HookSafetySignal `json:"safety_signals,omitempty"` // Stop: safety refusals / model mismatches from transcript tail (WP-2694)
 }
 
 // hookPending is core.HookPending: the background tasks, crons and wakeups
@@ -868,6 +869,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if !noPrompts && in.LastMessage != "" {
 			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
 		}
+		if sigs := extractRecentTranscriptSafetySignals(in.TranscriptPath); len(sigs) > 0 {
+			ev.SafetySignals = sigs
+		}
 	case "SubagentStart", "SubagentStop":
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		if in.HookEventName == "SubagentStop" {
@@ -960,6 +964,25 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	c.savePause(res.Pause)
 	c.saveGuard(res.Guard)
+	if res.DowngradeStop != nil {
+		c.saveDowngradeStop(in.SessionID, res.DowngradeStop)
+		reason := formatDowngradeStopReason(res.DowngradeStop)
+		switch in.HookEventName {
+		case "Stop", "UserPromptSubmit", "PostModelSwitch":
+			var post func()
+			if isClaude && in.HookEventName == "Stop" {
+				sid := in.SessionID
+				post = func() { endBackgroundSession(sid) }
+			}
+			return harness.Reply{
+				Event:         in.HookEventName,
+				RawEvent:      in.RawEvent,
+				StopTurn:      true,
+				StopReason:    reason,
+				SystemMessage: reason,
+			}, post
+		}
+	}
 	switch in.HookEventName {
 	case "SessionStart", "UserPromptSubmit", "Stop":
 		if res.BundlePending {
@@ -1383,6 +1406,9 @@ type hookReply struct {
 	// BundlePending: server still has bundleable items for this session after
 	// this hook ran, so the next tool call should fetch immediately (WP-1869).
 	BundlePending bool `json:"bundle_pending"`
+	// DowngradeStop directs this hook to stop the session immediately because
+	// its model downgraded under the user's Model Watch policy (WP-2694).
+	DowngradeStop *core.HookDowngradeDirective `json:"downgrade_stop"`
 }
 
 // sendSessionEvent sends the queued events and this one in a single call.

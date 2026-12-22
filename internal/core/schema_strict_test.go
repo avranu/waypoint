@@ -22,6 +22,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 	}
 	loadAlignmentSchemas()
 	loadRequestReviewSchema()
+	loadModelWatchSchemas()
 	return map[string]map[string]any{
 		"estimate": estimateSchema, "breakdown": breakdownSchema, "title": titleSchema,
 		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema, "request_safety": requestSafetySchema,
@@ -35,10 +36,12 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"again_chat_fallback": againChatFallbackSchema, "transcript_quality": transcriptReviewSchema,
 		"periodic_review": periodicReviewSchema, "periodic_review_verify": periodicVerifySchema, "periodic_review_triage": periodicTriageSchema,
 		"alignment_classify": alignmentClassifierSchema, "alignment_judge": alignmentJudgeSchema,
-		"stage_arbiter":        stageArbiterSchema,
-		"rejection_verify":     rejectionVerifySchema,
-		"pr_overlap_reconcile": prOverlapDecisionSchema,
-		"request_review":       requestReviewSchema,
+		"stage_arbiter":          stageArbiterSchema,
+		"rejection_verify":       rejectionVerifySchema,
+		"pr_overlap_reconcile":   prOverlapDecisionSchema,
+		"request_review":         requestReviewSchema,
+		"model_watch_crosscheck": modelWatchCrosscheckSchema,
+		"model_watch_audit":      modelWatchAuditSchema,
 	}
 }
 

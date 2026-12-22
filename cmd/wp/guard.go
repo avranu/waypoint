@@ -293,6 +293,17 @@ func (g *guard) fileHit(p string) *guardHit {
 // and unattended-session guard rules, returning a canonical harness.Reply
 // plus a postWrite callback for guard/nudge logging so stdout is written first.
 func evalHookGuard(c *cli, in hookEventInput) (harness.Reply, func()) {
+	if dg := c.downgradeStopped(in.SessionID); dg != nil {
+		reason := formatDowngradeStopReason(dg)
+		return harness.Reply{
+			Event:         harness.EventPreToolUse,
+			StopTurn:      true,
+			StopReason:    reason,
+			Decision:      "deny",
+			Reason:        reason,
+			SystemMessage: reason,
+		}, nil
+	}
 	mode := guardMode()
 	if kind, text := c.hookRefusalFor(in); kind != "" {
 		var h *guardHit
