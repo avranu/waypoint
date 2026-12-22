@@ -106,7 +106,9 @@ func (t reviewerTrust) recordOfAt(model string, at time.Time) (string, bool) {
 			if !base.Known() || base.Family != cand.Family || base.Major <= 0 {
 				continue
 			}
-			newer := cand.Major > base.Major || (cand.Major == base.Major && cand.Minor > base.Minor)
+			// A minor of 20 or more is taken for a run-on of an older one
+			// (grok-4.70 isn't a release after grok-4.7).
+			newer := cand.Major > base.Major || (cand.Major == base.Major && cand.Minor > base.Minor && cand.Minor < 20)
 			// A variant (-fast) earns trust by measurement, as a fast model does.
 			if newer && !strength.IsVariant(m) {
 				return canonicalTrustKey(m), true
