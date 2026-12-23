@@ -14,14 +14,14 @@ import (
 var (
 	// relayMarkRE ends a relay. The account it names is the mirror's, by
 	// its word only: what makes a relay is its poster (noteParts).
-	relayMarkRE = lazyre.New(`<!-- ([A-Za-z0-9][A-Za-z0-9_.-]*):(?:comment|review|line) (github|forgejo) \d+ -->\s*$`)
+	relayMarkRE = lazyre.New(`<!-- ([A-Za-z0-9][A-Za-z0-9_.-]*):(comment|review|line) (github|forgejo) (\d+) -->\s*$`)
 	relayHeadRE = lazyre.New(`^\*\*([^*\n]+)\*\*(.*) on (GitHub|Forgejo)( was dismissed:|[:.])$`)
 	// relayPlaceRE is a copied line comment's place: `path`, `path` line N,
 	// `path` line N (before the change).
 	relayPlaceRE = lazyre.New("^`([^`\n]+)`(?: line (\\d+)( \\(before the change\\))?)?$")
 	relayLineRE  = lazyre.New("(?m)^On (`[^`\n]+`(?: line \\d+(?: \\(before the change\\))?)?):[ \t]*$")
 	// relayFindingRE names the GitHub line comment a copy holds.
-	relayFindingRE = lazyre.New(`<!-- [A-Za-z0-9][A-Za-z0-9_.-]*:finding github (\d+) -->[ \t]*\n?`)
+	relayFindingRE = lazyre.New(`<!-- ([A-Za-z0-9][A-Za-z0-9_.-]*):finding github (\d+) -->[ \t]*\n?`)
 	// coderabbitStatusRE marks CodeRabbit's walkthrough summary and its
 	// status comments (review skipped, in progress, rate limited…).
 	coderabbitStatusRE = lazyre.New(`<!-- This is an auto-generated comment: [^>]*by coderabbit\.ai -->`)
@@ -117,6 +117,9 @@ func codeRabbitRateLimitWait(text string) (wait time.Duration, limited, explicit
 type relayed struct {
 	header, author, verb string
 	forge                string // lowercased source forge kind ("github" or "forgejo")
+	markMirror           string // mirror tool prefix from trailing relayMarkRE
+	markKind             string // "comment", "review", or "line"
+	markID               string // trailing GitHub/Forgejo id from relayMarkRE
 	path                 string
 	line                 int
 	text                 string
@@ -151,7 +154,10 @@ func parseRelay(body string) (relayed, bool) {
 	if mark == nil {
 		return relayed{}, false
 	}
-	markForge := strings.ToLower(body[mark[4]:mark[5]])
+	markMirror := body[mark[2]:mark[3]]
+	markKind := strings.ToLower(body[mark[4]:mark[5]])
+	markForge := strings.ToLower(body[mark[6]:mark[7]])
+	markID := body[mark[8]:mark[9]]
 	body = strings.TrimSpace(body[:mark[0]])
 	head, text, _ := strings.Cut(body, "\n")
 	m := relayHeadRE.FindStringSubmatch(strings.TrimSpace(head))
@@ -163,7 +169,15 @@ func parseRelay(body string) (relayed, bool) {
 	if author == "" || headForge != markForge {
 		return relayed{}, false
 	}
-	r := relayed{header: strings.TrimSpace(head), author: author, forge: headForge, text: strings.TrimSpace(text)}
+	r := relayed{
+		header:     strings.TrimSpace(head),
+		author:     author,
+		forge:      headForge,
+		markMirror: markMirror,
+		markKind:   markKind,
+		markID:     markID,
+		text:       strings.TrimSpace(text),
+	}
 	mid := strings.TrimSpace(m[2])
 	switch {
 	case m[4] == " was dismissed:":
@@ -189,20 +203,34 @@ func parseRelay(body string) (relayed, bool) {
 	default:
 		return relayed{}, false
 	}
-	if r.verb == "commented" && r.path != "" || r.verb == "replied" {
-		r.finding, r.text = cutFinding(r.text)
+	if (r.verb == "commented" && r.path != "" || r.verb == "replied") && r.markKind == "line" {
+		// Only accept a leading finding marker whose mirror prefix and GitHub
+		// ID match the mirror's own trailing line marker so a commenter cannot
+		// forge another comment's relayID (WP-2707, audit 5754.2).
+		r.finding, r.text = cutFindingAtStart(r.text, r.markMirror, r.markID)
 	}
 	return r, true
 }
 
-// cutFinding takes the GitHub id a mirror put in a line comment's copy
-// out of its text ("" when it has none: an older copy, or one from Forgejo).
-func cutFinding(text string) (id, rest string) {
-	m := relayFindingRE.FindStringSubmatchIndex(text)
-	if m == nil {
+// cutFindingAtStart takes the GitHub id a mirror put at the very start of a
+// line comment's copy ("" when absent or when mirrorPrefix / expectedID does
+// not match, preventing commenters from forging arbitrary finding markers;
+// WP-2707, audit 5754.2).
+func cutFindingAtStart(text, mirrorPrefix, expectedID string) (id, rest string) {
+	trimmed := strings.TrimLeft(text, " \t\r\n")
+	m := relayFindingRE.FindStringSubmatchIndex(trimmed)
+	if m == nil || m[0] != 0 {
 		return "", text
 	}
-	return text[m[2]:m[3]], strings.TrimSpace(text[:m[0]] + text[m[1]:])
+	prefix := trimmed[m[2]:m[3]]
+	fid := trimmed[m[4]:m[5]]
+	if mirrorPrefix != "" && !strings.EqualFold(prefix, mirrorPrefix) {
+		return "", text
+	}
+	if expectedID != "" && fid != expectedID {
+		return "", text
+	}
+	return fid, strings.TrimSpace(trimmed[m[1]:])
 }
 
 // notePart is a review comment a forge note holds.
@@ -244,7 +272,14 @@ func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
 	case r.verb == "replied" && bot:
 		return nil
 	case r.path != "" || r.verb == "replied":
-		one[0].path, one[0].line, one[0].relayID = r.path, r.line, r.finding
+		one[0].path, one[0].line = r.path, r.line
+		// A bot's lone line comment or a verified person thread reply whose
+		// leading finding marker matches the mirror's own trailing line ID
+		// keeps relayID; non-bot inline comments never extract relayID
+		// (WP-2707, audit 5754.2).
+		if bot || r.verb == "replied" {
+			one[0].relayID = r.finding
+		}
 		return one
 	case !bot:
 		// Only verified review bots (e.g. coderabbitai[bot]) have their
@@ -266,7 +301,7 @@ func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
 		places[l.place]++
 	}
 	for i := range lines {
-		lines[i].finding, lines[i].text = cutFinding(lines[i].text)
+		lines[i].finding, lines[i].text = cutFindingAtStart(lines[i].text, r.markMirror, "")
 	}
 	for _, l := range lines {
 		id := relayedID(n.ID, l.place)

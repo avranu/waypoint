@@ -391,6 +391,7 @@ type agentSpec struct {
 	Repo       *stepRepo
 	Base       string
 	Branch     string
+	Target     string // PR base branch for trusted pre-push & protected-path checks (WP-2709)
 	Push       bool
 	Permission string
 	Message    string
@@ -443,7 +444,7 @@ func (c *StepCtx) jobProject(r *stepRepo) (int64, error) {
 func (c *StepCtx) RunAgent(spec agentSpec) (*agentOutcome, error) {
 	var lastErr error
 	for i, m := range spec.Chain {
-		in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: spec.Prompt, Repo: spec.Repo.cloneURL(), Base: spec.Base, Branch: spec.Branch,
+		in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: spec.Prompt, Repo: spec.Repo.cloneURL(), Base: spec.Base, Branch: spec.Branch, Target: spec.Target,
 			Push: spec.Push, Permission: spec.Permission, CommitMessage: spec.Message, ProtectPaths: spec.Protect}
 		raw, _ := json.Marshal(in)
 		projectID, err := c.jobProject(spec.Repo)

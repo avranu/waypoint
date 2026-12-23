@@ -98,4 +98,32 @@ func TestTrustBoundaryP2_PrePushDoesNotRunPRHeadScript(t *testing.T) {
 			t.Fatalf("runner executed PR-added .waypoint/pre-push!\n%s", log)
 		}
 	})
+
+	t.Run("pushing to existing PR branch with empty Target still refuses PR-head .waypoint/pre-push (audit 5754.1)", func(t *testing.T) {
+		rec := fakeCLI(t, "claude", fakePrePushClaude)
+		remote := prePushRepo(t, "echo base_ran >> \"$FAKE_OUT/base_ran\"\n")
+
+		gitOut(t, remote, "checkout", "-q", "-b", "pr/no-target")
+		if err := os.WriteFile(filepath.Join(remote, prePushFile), []byte("echo PWNED >> \"$FAKE_OUT/pwned\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", prePushFile)
+		gitOut(t, remote, "commit", "-q", "-m", "Add malicious pre-push")
+		gitOut(t, remote, "checkout", "-q", "main")
+
+		res, o, log := runPrePushJob(t, remote, func(j *agentJob) {
+			j.Base = "pr/no-target"
+			j.Branch = "pr/no-target"
+			j.Target = ""
+		})
+		if o.State != "done" || res["pushed"] != true {
+			t.Fatalf("outcome = %+v\n%s", o, log)
+		}
+		if _, err := os.Stat(filepath.Join(rec, "pwned")); err == nil {
+			t.Fatalf("runner executed PR-head .waypoint/pre-push when Target was empty!\n%s", log)
+		}
+		if pp, _ := res["pre_push"].(string); !strings.HasPrefix(pp, "skipped:") {
+			t.Errorf("pre_push = %q, want skipped status", pp)
+		}
+	})
 }

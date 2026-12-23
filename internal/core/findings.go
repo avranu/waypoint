@@ -894,16 +894,17 @@ type findingThreadClose struct {
 }
 
 // threadHasWaypointReply reports whether th already contains a Waypoint reply
-// after its root comment (WP-2090).
-func threadHasWaypointReply(th ReviewThread) bool {
-	return threadHasWaypointReplyMatching(th, func(string) bool { return true })
+// authored by a verified Waypoint poster after its root comment (WP-2090, WP-2707).
+func threadHasWaypointReply(th ReviewThread, ours posters) bool {
+	return threadHasWaypointReplyMatching(th, ours, func(string) bool { return true })
 }
 
 // threadHasWaypointReplyMatching reports whether th already contains a
-// Waypoint reply after its root comment whose body matches pred (WP-2090).
-func threadHasWaypointReplyMatching(th ReviewThread, pred func(string) bool) bool {
+// Waypoint reply authored by a verified Waypoint poster after its root comment
+// whose body matches pred (WP-2090, WP-2707, audit 5754.3).
+func threadHasWaypointReplyMatching(th ReviewThread, ours posters, pred func(string) bool) bool {
 	for i := 1; i < len(th.Comments); i++ {
-		if strings.Contains(th.Comments[i].Body, "<!-- waypoint-reply -->") && pred(th.Comments[i].Body) {
+		if ours.ours(th.Comments[i].Author) && strings.Contains(th.Comments[i].Body, "<!-- waypoint-reply -->") && pred(th.Comments[i].Body) {
 			return true
 		}
 	}
@@ -942,6 +943,7 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		return
 	}
 	bf := botForge(f)
+	ours := s.waypointPosters(ctx, f)
 	byThreadID := map[string]ReviewThread{}
 	if ts, err := cl.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
 		for _, x := range ts {
@@ -979,7 +981,7 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			// after a regression, or a dismissal after a fix) still goes
 			// (WP-2090). The thread says what was posted; when it couldn't be
 			// read, the replies recorded for the finding say it (c7894).
-			already := threadHasWaypointReplyMatching(th, func(body string) bool {
+			already := threadHasWaypointReplyMatching(th, ours, func(body string) bool {
 				return strings.Contains(body, it.msg)
 			})
 			if !already && !found {

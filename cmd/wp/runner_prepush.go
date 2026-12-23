@@ -184,10 +184,24 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare
 	}
 	trustedRef := baseSHA
 	diffRange := baseSHA + "..HEAD"
-	if in.Target != "" {
-		targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
+	trustedTarget := in.Target
+	if trustedTarget == "" && in.Base != "" && in.Branch == in.Base {
+		// Pushing directly onto an existing branch (e.g. a PR branch whose
+		// BaseRef wasn't provided): never trust baseSHA (the branch head);
+		// fall back to the repository's default branch via bare HEAD (WP-2709,
+		// audit 5754.1).
+		defRef, derr := p.git(ctx, bare, "symbolic-ref", "--short", "HEAD")
+		if derr != nil || strings.TrimSpace(defRef) == "" {
+			fmt.Fprintf(run.out, "\nSkipping pre-push check: pushing to existing branch %q with no trusted target ref\n", in.Branch)
+			result["pre_push"] = "skipped: could not resolve trusted base ref"
+			return ctx, func() {}
+		}
+		trustedTarget = strings.TrimSpace(defRef)
+	}
+	if trustedTarget != "" {
+		targetSHA, err := p.resolveBase(ctx, bare, trustedTarget, env)
 		if err != nil || targetSHA == "" {
-			fmt.Fprintf(run.out, "\nSkipping pre-push check: could not resolve trusted base ref %q: %v\n", in.Target, err)
+			fmt.Fprintf(run.out, "\nSkipping pre-push check: could not resolve trusted base ref %q: %v\n", trustedTarget, err)
 			result["pre_push"] = "skipped: could not resolve trusted base ref"
 			return ctx, func() {}
 		}

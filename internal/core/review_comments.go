@@ -455,9 +455,10 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				var relayID, relayAuthor string
 				if isMirrorAccount(f, c.Author) {
 					if r, ok := parseRelay(c.Body); ok {
-						relayID, relayAuthor = r.finding, r.author
+						relayAuthor = r.author
 						if s.isTrustedRelayedReviewBot(ctx, s.db.R, r.author) {
 							bot = true
+							relayID = r.finding
 						}
 					}
 				}
@@ -838,6 +839,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		return
 	}
 	bot := botForge(f)
+	ours := s.waypointPosters(ctx, f)
 	var threads []ReviewThread
 	if th, ok := s.Forges.(ForgeThreads); ok {
 		if ts, err := th.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
@@ -863,7 +865,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		}
 		if rc.Kind == "inline" {
 			if t, ok := findThread(rc); ok {
-				if threadHasWaypointReply(t) {
+				if threadHasWaypointReply(t, ours) {
 					if _, err := s.db.W.ExecContext(ctx, `UPDATE review_comments SET reply_id = 'existing' WHERE id = ? AND reply_id = ''`, rc.id); err != nil {
 						s.log.WarnContext(ctx, "record an existing reply on a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
 					}
@@ -1499,6 +1501,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 		if err != nil {
 			continue
 		}
+		ours := s.waypointPosters(ctx, f)
 		var batch []ThreadReply
 		var grouped [][]*PRReviewComment
 		threadSlot := map[string]int{}
@@ -1512,7 +1515,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 			}
 			for _, t := range threads {
 				if (t.ID != "" && t.ID == e.rc.threadID) || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID != "" && c.ID == e.rc.extID }) {
-					if threadHasWaypointReplyMatching(t, func(body string) bool {
+					if threadHasWaypointReplyMatching(t, ours, func(body string) bool {
 						return strings.Contains(body, strings.TrimSuffix(e.body, "\n<!-- waypoint-reply -->"))
 					}) {
 						out[e.rc.id] = "existing"

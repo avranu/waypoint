@@ -870,7 +870,7 @@ func fixCI(c *StepCtx) error {
 	for _, f := range failed {
 		names = append(names, f.Name)
 	}
-	out, err := c.RunAgent(agentSpec{Chain: chain, Prompt: ciFixPrompt(pr, failed, focus), Repo: repo, Base: pr.HeadRef, Branch: pr.HeadRef, Push: true,
+	out, err := c.RunAgent(agentSpec{Chain: chain, Prompt: ciFixPrompt(pr, failed, focus), Repo: repo, Base: pr.HeadRef, Branch: pr.HeadRef, Target: pr.BaseRef, Push: true,
 		Permission: AgentEditRun, Message: excerpt("Fix failing CI: "+strings.Join(names, ", "), 200), Label: c.Str("label"), Timeout: timeout, Protect: protectedPaths})
 	if err != nil {
 		return err
