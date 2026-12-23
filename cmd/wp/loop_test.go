@@ -291,8 +291,8 @@ echo "reality probe passed: 4/4 real flows green"
 		t.Fatalf("record fail 2: %v", err)
 	}
 	rep = c.evalLoopStop(stopIn)
-	if rep.Decision != "continue" || !strings.Contains(rep.Reason, "Stall detected") {
-		t.Fatalf("expected stall/diagnose escalation after 2 fails on same HEAD, got %+v", rep)
+	if rep.Decision != "continue" || !strings.Contains(rep.Reason, "Ground & Refocus") || !strings.Contains(rep.Reason, "stagnation") {
+		t.Fatalf("expected ground & refocus stagnation escalation after 2 fails on same HEAD, got %+v", rep)
 	}
 
 	// Commit real fix -> invalidates prior LastCheckSHA -> must re-run check!
