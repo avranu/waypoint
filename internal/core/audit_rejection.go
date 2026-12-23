@@ -46,6 +46,10 @@ func rejectsOwnRound(ctx context.Context, q queryer, actor *Actor, audit int64, 
 			return ok, err
 		}
 	}
+	return rejectsOwnReviewRound(ctx, q, actor, key)
+}
+
+func rejectsOwnReviewRound(ctx context.Context, q queryer, actor *Actor, key string) (bool, error) {
 	rest, ok := strings.CutPrefix(key, "review-round:")
 	if !ok || actor.Session == 0 {
 		return false, nil
@@ -570,50 +574,67 @@ func standingRejections(ctx context.Context, q queryer, actor *Actor, m verdictM
 		}
 		id := fmt.Sprintf("%d.%d", r.audit, r.n)
 		var refusal error
-		if person.Valid || agent == "" && at.Valid {
+		switch {
+		case person.Valid || agent == "" && at.Valid:
 			refusal = kernel.Forbidden("finding %s was rejected by a person, whose verdict stands: leave it out", id)
-		} else {
+		case agent != "" || model != "" || weighed != "":
 			own, err := rejectsOwnRound(ctx, q, actor, r.audit, key)
 			if err != nil {
 				return nil, err
 			}
 			then := storedRejectionModel(model, effort, weighed)
-			switch {
-			case weighed != "" && own && m.state == "rejected":
+			if weighed != "" && own && m.state == "rejected" {
 				refusal = kernel.Forbidden("finding %s already has a rejection that was weighed against its finder, and the round's own isn't: leave it out", id)
-			case !then.Known():
-				refusal = kernel.Forbidden("finding %s was already rejected by an agent whose model wasn't recorded, so another agent can't change that verdict: leave it out", id)
-			default:
-				var now strength.Model
-				if then.Known() {
-					now, err = rejecterModel(ctx, q, actor)
+				break
+			}
+			now, err := rejecterModel(ctx, q, actor)
+			if err != nil {
+				return nil, err
+			}
+			if !then.Known() {
+				// A legacy/unmodelled agent rejection stands against every
+				// external agent and every babysit job (5747.1). Only the
+				// review round's own session (work_log.session_id) that itself
+				// has no recorded model (!now.Known()) may update its own
+				// unweighed rejection (without stripping evidence).
+				ownSession := false
+				if own && weighed == "" && !now.Known() {
+					ownSession, err = rejectsOwnReviewRound(ctx, q, actor, key)
 					if err != nil {
 						return nil, err
 					}
-					if weakerRejecter(now, then) {
-						refusal = kernel.Forbidden("finding %s was rejected by %s, and only an agent at least as strong can change that verdict: leave it out", id, then)
-						break
-					}
 				}
-				if weighed == "" {
-					if own {
-						if m.state == "rejected" && m.evidence == "" && evidence != "" {
-							refusal = kernel.Invalid("finding %s is already rejected with evidence: to replace that rejection, give yours too (--evidence)", id)
-						}
-						break
+				if !ownSession {
+					refusal = kernel.Forbidden("finding %s was already rejected by an agent whose model wasn't recorded, so another agent can't change that verdict: leave it out", id)
+					break
+				}
+				if m.state == "rejected" && m.evidence == "" && evidence != "" {
+					refusal = kernel.Invalid("finding %s is already rejected with evidence: to replace that rejection, give yours too (--evidence)", id)
+				}
+				break
+			}
+			if weakerRejecter(now, then) {
+				refusal = kernel.Forbidden("finding %s was rejected by %s, and only an agent at least as strong can change that verdict: leave it out", id, then)
+				break
+			}
+			if weighed == "" {
+				if own {
+					if m.state == "rejected" && m.evidence == "" && evidence != "" {
+						refusal = kernel.Invalid("finding %s is already rejected with evidence: to replace that rejection, give yours too (--evidence)", id)
 					}
-					finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
-					if err != nil && !errors.Is(err, sql.ErrNoRows) {
-						return nil, err
-					}
-					if err == nil {
-						if verdict, reason := strength.CompareWithBar(now, finder, bar); verdict == strength.Weaker {
-							who := now.String()
-							if who == "" {
-								who = "an agent of unknown model"
-							}
-							refusal = kernel.Forbidden("finding %s was rejected by the round's own agent (%s); %s can't change that verdict against %s (%s): leave it out", id, then, who, finder, reason)
+					break
+				}
+				finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+				if err == nil {
+					if verdict, reason := strength.CompareWithBar(now, finder, bar); verdict == strength.Weaker {
+						who := now.String()
+						if who == "" {
+							who = "an agent of unknown model"
 						}
+						refusal = kernel.Forbidden("finding %s was rejected by the round's own agent (%s); %s can't change that verdict against %s (%s): leave it out", id, then, who, finder, reason)
 					}
 				}
 			}

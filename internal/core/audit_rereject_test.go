@@ -344,4 +344,39 @@ func TestOwnRoundBabysitAndLegacyRejectionsStandAgainstExternalAgents(t *testing
 			t.Fatalf("opus reopening cross-family verified rejection: %v", err)
 		}
 	})
+
+	t.Run("unmodelled_own_round_session_updates_its_own_unweighed_rejection", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		issue, err := re.s.CreateIssue(re.ctx, re.admin, IssueInput{Project: re.p.Key, Title: "Unmodelled round"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownUnmodelled := re.session("", "")
+		res, err := re.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, session_id, created_at, updated_at)
+			SELECT id, 'review', ?, 0, 0 FROM issues WHERE title = ?`, ownUnmodelled.Session, issue.Title)
+		if err != nil {
+			t.Fatal(err)
+		}
+		round, _ := res.LastInsertId()
+		re.exec(`UPDATE code_audits SET request_key = ? WHERE id = ?`, fmt.Sprintf("review-round:%d", round), re.audit)
+
+		if err := re.mark(ownUnmodelled, 1, "rejected", "initial", "a.go:1"); err != nil {
+			t.Fatalf("unmodelled own-round reject: %v", err)
+		}
+		// Another unmodelled external session cannot touch it.
+		otherUnmodelled := re.session("", "")
+		leaves(re, 1, "model wasn't recorded", func() error { return re.mark(otherUnmodelled, 1, "open", "", "") })
+		// The round's own unmodelled session cannot strip evidence, but can
+		// reopen or mark its own unweighed rejection fixed.
+		leaves(re, 1, "--evidence", func() error { return re.mark(ownUnmodelled, 1, "rejected", "no evidence", "") })
+		if err := re.mark(ownUnmodelled, 1, "open", "recheck", ""); err != nil {
+			t.Fatalf("unmodelled own-round reopen: %v", err)
+		}
+		if err := re.mark(ownUnmodelled, 1, "rejected", "re-rejected", ""); err != nil {
+			t.Fatalf("unmodelled own-round re-reject: %v", err)
+		}
+		if err := re.mark(ownUnmodelled, 1, "fixed", "fixed now", ""); err != nil {
+			t.Fatalf("unmodelled own-round fix: %v", err)
+		}
+	})
 }
