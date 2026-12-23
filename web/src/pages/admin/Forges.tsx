@@ -90,9 +90,32 @@ export function ForgesTab() {
         toast(`Automatic projects stay off for ${forge.name} until its repositories can be listed`)
       return
     }
-    if (projectsMade(repos) > ASK_ABOVE) setPicking({ forge, repos, enable })
-    else attach.mutate({ forge, repos: repos.map((r) => r.repo), skip: [], enable })
+    const offered = repos.filter((r) => !r.ignored)
+    if (projectsMade(offered) > ASK_ABOVE || (!enable && offered.length < repos.length))
+      setPicking({ forge, repos, enable })
+    else attach.mutate({ forge, repos: offered.map((r) => r.repo), skip: [], enable })
   }
+  const unignore = useMutation({
+    mutationFn: async (v: { forge: Forge; repo: string }) => {
+      await api.post(`/forges/${v.forge.id}/discover/unignore`, { repo: v.repo })
+      // The ignore is already cleared: if the reload fails, still show the repo as offered.
+      return qc.fetchQuery(q.discoverPreview(v.forge.id)).catch((e) => {
+        toastError(e)
+        return null
+      })
+    },
+    onSuccess: (repos, v) =>
+      setPicking((p) =>
+        p && p.forge.id === v.forge.id
+          ? {
+              ...p,
+              repos:
+                repos ?? p.repos.map((r) => (r.repo === v.repo ? { ...r, ignored: false } : r)),
+            }
+          : p,
+      ),
+    onError: toastError,
+  })
   const [editing, setEditing] = useState<Forge | 'new' | null>(null)
   const [deleting, setDeleting] = useState<Forge | null>(null)
   const [secret, setSecret] = useState<{ forge: Forge; secret: string } | null>(null)
@@ -198,13 +221,17 @@ export function ForgesTab() {
       <DiscoverPicker
         forge={picking?.forge ?? null}
         repos={picking?.repos ?? NO_REPOS}
-        busy={attach.isPending}
+        busy={attach.isPending || unignore.isPending}
+        onUnignore={(repo) => picking && unignore.mutate({ forge: picking.forge, repo })}
         onCancel={() => {
           if (picking?.enable) toast(`Automatic projects stay off for ${picking.forge.name}`)
           setPicking(null)
         }}
         onConfirm={(repos, skip) =>
-          picking && attach.mutate({ forge: picking.forge, repos, skip, enable: picking.enable })
+          picking &&
+          (repos.length || skip.length || picking.enable
+            ? attach.mutate({ forge: picking.forge, repos, skip, enable: picking.enable })
+            : setPicking(null))
         }
       />
       <Confirm
