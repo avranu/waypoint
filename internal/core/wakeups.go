@@ -690,6 +690,8 @@ const repostNewsScanMax = 200
 // repostNewsBatchMax: paused or offline sessions cannot make a pass's work
 // grow without bound, nor keep live idle sessions after them from their news.
 func (s *Service) repostQueuedNews(ctx context.Context) {
+	s.retryPendingEventWakeups(ctx)
+	s.retryPendingPRMergeSubscriptions(ctx)
 	now := s.nowMS()
 	endedCutoff := now - sessionEndedAfter.Milliseconds()
 	t3Cutoff := now - t3WakeupAfter.Milliseconds()

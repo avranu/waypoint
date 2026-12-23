@@ -247,23 +247,27 @@ func (s *Service) UnsubscribePRMerge(ctx context.Context, actor *Actor, prID int
 
 // findLiveT3ThreadSuccessor checks whether an ended (not left-alone) subscribed
 // session had a bound T3 Code thread that reconnected on a newer live session
-// for the same user (Audit 5842.1).
-func (s *Service) findLiveT3ThreadSuccessor(ctx context.Context, userID, origSessionID int64) int64 {
+// for the same user (Audit 5842.1). Transient DB read errors are returned so
+// onPRMergeNotify keeps the subscription waiting for retry (Audit 5923.1).
+func (s *Service) findLiveT3ThreadSuccessor(ctx context.Context, userID, origSessionID int64) (int64, error) {
 	if userID <= 0 || origSessionID <= 0 {
-		return 0
+		return 0, nil
 	}
 	var rawT3 string
 	var leftAlone sql.NullInt64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT t3_thread_id, left_alone_at FROM agent_sessions WHERE id = ? AND user_id = ?`, origSessionID, userID).
 		Scan(&rawT3, &leftAlone); err != nil {
-		return 0
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
 	}
 	if leftAlone.Valid {
-		return 0
+		return 0, nil
 	}
 	t3Thread := cleanT3ThreadID(rawT3)
 	if t3Thread == "" {
-		return 0
+		return 0, nil
 	}
 	t3Cutoff := s.nowMS() - t3WakeupAfter.Milliseconds()
 	var sid int64
@@ -271,10 +275,13 @@ func (s *Service) findLiveT3ThreadSuccessor(ctx context.Context, userID, origSes
 		WHERE user_id = ? AND t3_thread_id = ? AND id != ?
 		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ?
 		ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-		userID, t3Thread, origSessionID, SessionEnded, t3Cutoff).Scan(&sid); err == nil && sid > 0 {
-		return sid
+		userID, t3Thread, origSessionID, SessionEnded, t3Cutoff).Scan(&sid); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
 	}
-	return 0
+	return sid, nil
 }
 
 // onPRMergeNotify reacts to a pull request merging or closing on the event bus
@@ -288,7 +295,13 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 		return
 	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
-	if err != nil || pr == nil || (pr.State != "merged" && pr.State != "closed") {
+	if err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			s.log.WarnContext(ctx, "pr merge notify: load pull request", "pr", prID, "err", err)
+		}
+		return
+	}
+	if pr == nil || (pr.State != "merged" && pr.State != "closed") {
 		return
 	}
 	mergeSHA, _ := e.Data["merge_sha"].(string)
@@ -333,18 +346,37 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 		for _, sub := range subs {
 			lastID = sub.id
 			targetSessionID := sub.sessionID
-			live := s.sessionLiveForWakeup(ctx, targetSessionID)
+			live, lerr := s.sessionLiveForWakeup(ctx, targetSessionID)
+			if lerr != nil {
+				s.log.WarnContext(ctx, "pr merge notify: check session live (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", lerr)
+				continue
+			}
 			if !live {
-				if succ := s.findLiveT3ThreadSuccessor(ctx, sub.userID, sub.sessionID); succ > 0 {
+				succ, serr := s.findLiveT3ThreadSuccessor(ctx, sub.userID, sub.sessionID)
+				if serr != nil {
+					s.log.WarnContext(ctx, "pr merge notify: lookup T3 successor (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", serr)
+					continue
+				}
+				if succ > 0 {
 					targetSessionID = succ
 					live = true
 				}
 			}
 			allowed := false
 			if live {
-				if u, uerr := s.userByID(ctx, s.db.R, sub.userID); uerr == nil && u != nil && !u.Disabled {
-					if _, aerr := s.prAuthority(ctx, &Actor{User: u}, pr, RoleViewer); aerr == nil {
+				u, uerr := s.userByID(ctx, s.db.R, sub.userID)
+				if uerr != nil {
+					if !errors.Is(uerr, ErrNotFound) && !errors.Is(uerr, sql.ErrNoRows) {
+						s.log.WarnContext(ctx, "pr merge notify: read subscriber user (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "user", sub.userID, "err", uerr)
+						continue
+					}
+				} else if u != nil && !u.Disabled {
+					_, aerr := s.prAuthority(ctx, &Actor{User: u}, pr, RoleViewer)
+					if aerr == nil {
 						allowed = true
+					} else if !errors.Is(aerr, ErrForbidden) && !errors.Is(aerr, ErrUnauthorized) && !errors.Is(aerr, ErrNotFound) {
+						s.log.WarnContext(ctx, "pr merge notify: check subscriber authority (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "user", sub.userID, "err", aerr)
+						continue
 					}
 				}
 			}

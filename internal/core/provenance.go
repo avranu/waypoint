@@ -217,9 +217,17 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		switch {
 		case afterScreen.hash == "":
 			if beforeScreen != nil && beforeScreen.hash != "" {
-				var curVerdict string
-				if serr := t.QueryRowContext(ctx, `SELECT verdict FROM task_safety WHERE issue_id = ?`, i.ID).Scan(&curVerdict); serr == nil && curVerdict == SafetyHold {
+				var curHash, curVerdict string
+				serr := t.QueryRowContext(ctx, `SELECT text_hash, verdict FROM task_safety WHERE issue_id = ?`, i.ID).Scan(&curHash, &curVerdict)
+				if serr != nil && !errors.Is(serr, sql.ErrNoRows) {
+					return 0, serr
+				}
+				if serr == nil && curHash == beforeScreen.hash && curVerdict == SafetyHold {
 					liftedSafetyHold = true
+				} else if errors.Is(serr, sql.ErrNoRows) || curHash != beforeScreen.hash || curVerdict == SafetyPending {
+					if configured, cfgErr := s.screenConfigured(ctx); cfgErr == nil && !configured && screenVerdict(beforeScreen.rules(), nil) == SafetyHold {
+						liftedSafetyHold = true
+					}
 				}
 			}
 			// Nothing unreviewed remains: drop stale safety rows (keeping any

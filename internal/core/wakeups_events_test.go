@@ -1,10 +1,14 @@
 package core
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -356,6 +360,7 @@ func TestSafetyHoldReleaseWakesBoundT3ThreadAndDeduplicates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.s.Wait()
 	// Persist a SafetyHold row matching the unreviewed text hash (simulating screened hold).
 	det2, err := a.s.GetIssue(a.ctx, a.admin, iss2.Key)
 	if err != nil || det2.Safety == nil {
@@ -1148,7 +1153,7 @@ func TestAudit5839_PRMergeNotifyEdgeCases(t *testing.T) {
 	pr14Merged.State = "merged"
 	se.pullHook("closed", pr14Merged)
 	if got := readMsgJobs(); len(got) != 3 {
-		t.Fatalf("5839.17: disabled user was woken: %+v", got[3:])
+		t.Fatalf("5839.17: disabled user was woken (got %d jobs, want 3): %+v", len(got), got)
 	}
 	var disState string
 	if err := se.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, pr14.ID, otherSid).Scan(&disState); err != nil || disState != PRMergeSubCancelled {
@@ -1342,6 +1347,7 @@ func TestAudit5842_SafetyPendingAndScopedWakeups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.s.Wait()
 	in, err := a.s.screenText(a.ctx, a.s.db.R, issPending.ID)
 	if err != nil || in.hash == "" {
 		t.Fatalf("screenText: %+v %v", in, err)
@@ -1481,8 +1487,8 @@ func TestAudit5842_StageAbortAndFallbackIsolation(t *testing.T) {
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, a.clockNow().UnixMilli(), endedOwnerSid); err != nil {
 		t.Fatal(err)
 	}
-	if resolved := a.s.resolveLiveStageSession(a.ctx, iss2.Issue, runs[0]); resolved != nil {
-		t.Fatalf("5842.3: expected nil when only another user has a live session, got session %d (user %d)", resolved.ID, resolved.userID)
+	if resolved, rerr := a.s.resolveLiveStageSession(a.ctx, iss2.Issue, runs[0]); rerr != nil || resolved != nil {
+		t.Fatalf("5842.3: expected (nil, nil) when only another user has a live session, got session=%+v err=%v", resolved, rerr)
 	}
 }
 
@@ -1733,11 +1739,19 @@ func TestReconciledSafetySnapshotsAndT3Wakeups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Wait for the async autoScreenRequest triggered by CreateRequest so it
+	// doesn't race with our history row or request_safety.content_hash.
+	a.s.Wait()
+	var reqHash string
+	_ = a.s.db.R.QueryRow(`SELECT content_hash FROM request_safety WHERE request_id = ?`, req.ID).Scan(&reqHash)
+	if reqHash == "" {
+		reqHash = "req-hash-1"
+	}
 	histReqID := a.s.recordSafetyHistory(a.ctx, safetyHistoryInput{
 		SubjectType: "request",
 		SubjectID:   req.ID,
 		SubjectRef:  req.Ref,
-		ContentHash: "req-hash-1",
+		ContentHash: reqHash,
 		RequestID:   "gw-req-1",
 		Model:       "deepseek/deepseek-v4.1-flash",
 		Verdict:     RequestSafetyFlagged,
@@ -1780,6 +1794,10 @@ func TestReconciledSafetySnapshotsAndT3Wakeups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Wait for the async autoScreen triggered by CreateIssue to finish writing
+	// task_safety before attaching request_id; otherwise autoScreen can race
+	// with the UPDATE below and overwrite request_id back to ''.
+	a.s.Wait()
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, heldIss.ID, sid); err != nil {
 		t.Fatal(err)
 	}
@@ -1787,8 +1805,12 @@ func TestReconciledSafetySnapshotsAndT3Wakeups(t *testing.T) {
 	if err != nil || heldIn.hash == "" {
 		t.Fatalf("screenText(heldIss): hash=%q err=%v", heldIn.hash, err)
 	}
-	if _, err := a.s.db.W.Exec(`UPDATE task_safety SET request_id = 'gw-issue-hold-1' WHERE issue_id = ?`, heldIss.ID); err != nil {
+	res, err := a.s.db.W.Exec(`UPDATE task_safety SET request_id = 'gw-issue-hold-1' WHERE issue_id = ?`, heldIss.ID)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("expected autoScreen to persist task_safety row for heldIss; updated %d rows", n)
 	}
 	histHoldID := a.s.recordSafetyHistory(a.ctx, safetyHistoryInput{
 		SubjectType: "issue",
@@ -1839,6 +1861,7 @@ func TestReconciledSafetySnapshotsAndT3Wakeups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.s.Wait()
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, pendIss.ID, sid); err != nil {
 		t.Fatal(err)
 	}
@@ -1880,4 +1903,413 @@ func TestReconciledSafetySnapshotsAndT3Wakeups(t *testing.T) {
 	if pendDecisionState != SafetyReleased {
 		t.Fatalf("ReleaseSafetyScreen(pending): expected history decision_state=%q, got %q", SafetyReleased, pendDecisionState)
 	}
+}
+
+type faultReadConnector struct {
+	drv        driver.Driver
+	dsn        string
+	failSubstr *atomic.Value
+}
+
+func (c *faultReadConnector) Connect(context.Context) (driver.Conn, error) {
+	raw, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &faultReadConn{Conn: raw, failSubstr: c.failSubstr}, nil
+}
+
+func (c *faultReadConnector) Driver() driver.Driver { return c.drv }
+
+type faultReadConn struct {
+	driver.Conn
+	failSubstr *atomic.Value
+}
+
+func (c *faultReadConn) shouldFail(query string) error {
+	if v := c.failSubstr.Load(); v != nil {
+		if sub, _ := v.(string); sub != "" && strings.Contains(query, sub) {
+			return errors.New("injected transient read fault on " + sub)
+		}
+	}
+	return nil
+}
+
+func (c *faultReadConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := c.shouldFail(query); err != nil {
+		return nil, err
+	}
+	if qc, ok := c.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, query, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *faultReadConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if err := c.shouldFail(query); err != nil {
+		return nil, err
+	}
+	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, query)
+	}
+	return c.Conn.Prepare(query)
+}
+
+// installReadFault replaces s.db.R with a connection to the same SQLite DB
+// that fails any read query containing the active substring set via setFail.
+func installReadFault(t *testing.T, s *Service) (setFail func(substr string)) {
+	t.Helper()
+	rows, err := s.db.R.Query(`PRAGMA database_list`)
+	if err != nil {
+		t.Fatalf("PRAGMA database_list: %v", err)
+	}
+	var dbFile string
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err == nil && name == "main" {
+			dbFile = file
+		}
+	}
+	rows.Close()
+	if dbFile == "" {
+		t.Fatal("installReadFault: main database has no backing file")
+	}
+	base, err := sql.Open("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("sql.Open sqlite: %v", err)
+	}
+	drv := base.Driver()
+	_ = base.Close()
+
+	var failSubstr atomic.Value
+	failSubstr.Store("")
+	faultDB := sql.OpenDB(&faultReadConnector{
+		drv:        drv,
+		dsn:        dbFile + "?_pragma=busy_timeout(5000)&_pragma=query_only(1)",
+		failSubstr: &failSubstr,
+	})
+	origR := s.db.R
+	s.db.R = faultDB
+	t.Cleanup(func() {
+		failSubstr.Store("")
+		s.db.R = origR
+		_ = faultDB.Close()
+	})
+	return func(substr string) {
+		failSubstr.Store(substr)
+	}
+}
+
+// TestAudit5923_TransientDBFaultsPreserveWakeupsAndRetry proves Audit #5923.1,
+// #5923.2, and every sibling wakeup path in PR #891:
+//   - 5923.1: onPRMergeNotify leaves subscriptions 'waiting' (never 'cancelled'
+//     or 'expired') when userByID, prAuthority, or sessionLiveForWakeup hits a
+//     transient DB read fault, and retries cleanly on CheckArmedHeads / repostQueuedNews.
+//   - 5923.2: onSafetyReleasedWakeup and onStageAbortedWakeup schedule a retry
+//     when liveSessionsForIssue / scopedLiveSessionsForIssue hits a transient DB
+//     read fault, delivering once on repostQueuedNews after recovery.
+//   - Sibling paths: tellDecision does not misroute or drop a live T3 session's
+//     decision on an agent_sessions read fault; resolveLiveStageSession returns
+//     an error instead of dropping author isolation; deliverStageMessage retries
+//     on repostQueuedNews once recovered.
+//   - c11680: pr_merge_subscriptions rejects invalid state values via CHECK constraint.
+func TestAudit5923_TransientDBFaultsPreserveWakeupsAndRetry(t *testing.T) {
+	// Part 1: 5923.1 (onPRMergeNotify transient faults on userByID, prAuthority,
+	// and sessionLiveForWakeup) + c11680 CHECK constraint.
+	t.Run("PRMergeNotifyTransientReadFaults", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		se.policy(MergePolicyInput{AutoMerge: ptr(false)})
+		rn := se.runner(se.admin, "box", nil)
+		if _, err := se.s.db.W.Exec(`UPDATE runners SET features = '["t3_message","tmux_message"]', last_seen_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), rn.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		ag := &Actor{User: se.admin.User, Agent: "google/antigravity"}
+		sid := se.s.EnsureCLISessionWithDelivery(se.ctx, ag, "agy-5923-pr", "box", "antigravity", "/work/pr", "gemini-4-neon", "high", "thr-5923-pr", "")
+		ag.Session = sid
+		ag.SessionMachine = "box"
+
+		subState := func(prID int64) string {
+			t.Helper()
+			var st string
+			if err := se.s.db.W.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, prID, sid).Scan(&st); err != nil {
+				t.Fatalf("read sub state pr=%d: %v", prID, err)
+			}
+			return st
+		}
+		readMsgJobs := func() []MessageJob {
+			t.Helper()
+			rows, err := se.s.db.W.Query(`SELECT input FROM runner_jobs WHERE kind = ? ORDER BY id ASC`, JobMessage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var out []MessageJob
+			for rows.Next() {
+				var raw string
+				if err := rows.Scan(&raw); err != nil {
+					t.Fatal(err)
+				}
+				out = append(out, decodeMessageJob(t, json.RawMessage(raw)))
+			}
+			return out
+		}
+
+		// Subscribe to 3 open PRs, one for each transient read fault class:
+		//   PR #21: userByID fails ("FROM users")
+		//   PR #22: prAuthority fails ("FROM project_repos")
+		//   PR #23: sessionLiveForWakeup fails ("FROM agent_sessions")
+		prs := make([]*PullRequest, 0, 3)
+		for _, num := range []int{21, 22, 23} {
+			se.pullHook("opened", ForgePR{Number: num, Title: fmt.Sprintf("Fault PR %d", num), Author: "sam", HeadRef: fmt.Sprintf("f-%d", num), HeadSHA: fmt.Sprintf("aaa%d0000", num), State: "open", BaseRef: "main"})
+			pr := se.pr(num)
+			if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr.ID, PRMergeNotifyInput{Note: fmt.Sprintf("Wake #%d", num)}); err != nil {
+				t.Fatalf("SubscribePRMerge #%d: %v", num, err)
+			}
+			prs = append(prs, pr)
+		}
+
+		// c11680: CHECK constraint must reject invalid state values.
+		if _, err := se.s.db.W.Exec(`UPDATE pr_merge_subscriptions SET state = 'bogus_state' WHERE pr_id = ?`, prs[0].ID); err == nil {
+			t.Fatal("c11680: expected CHECK constraint error for invalid pr_merge_subscriptions.state")
+		}
+
+		// Mark all 3 PRs merged in DB without running onPRMergeNotify yet, then invoke
+		// onPRMergeNotify under each specific transient DB read fault.
+		setFail := installReadFault(t, se.s)
+		faultCases := []struct {
+			pr         *PullRequest
+			failSubstr string
+			retryVia   string
+		}{
+			{prs[0], "FROM users", "CheckArmedHeads"},
+			{prs[1], "FROM project_repos", "repostQueuedNews"},
+			{prs[2], "FROM agent_sessions", "CheckArmedHeads"},
+		}
+		for i, tc := range faultCases {
+			if _, err := se.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), tc.pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			setFail(tc.failSubstr)
+			se.s.onPRMergeNotify(se.ctx, &Event{Kind: evPRStateEnded, Private: true, Data: map[string]any{"pr_id": tc.pr.ID, "state": "merged"}})
+			setFail("")
+
+			if st := subState(tc.pr.ID); st != PRMergeSubWaiting {
+				t.Fatalf("5923.1 (%s): transient read fault wrongly changed subscription state to %q, want %q", tc.failSubstr, st, PRMergeSubWaiting)
+			}
+			if got := readMsgJobs(); len(got) != i {
+				t.Fatalf("5923.1 (%s): expected %d jobs before retry, got %d", tc.failSubstr, i, len(got))
+			}
+
+			// Recover and sweep: wakeup must now be delivered and marked 'notified'.
+			if tc.retryVia == "repostQueuedNews" {
+				se.s.repostQueuedNews(se.ctx)
+			} else {
+				se.s.CheckArmedHeads(se.ctx)
+			}
+			if st := subState(tc.pr.ID); st != PRMergeSubNotified {
+				t.Fatalf("5923.1 (%s): after %s recovery, state = %q, want %q", tc.failSubstr, tc.retryVia, st, PRMergeSubNotified)
+			}
+			got := readMsgJobs()
+			if len(got) != i+1 {
+				t.Fatalf("5923.1 (%s): after %s recovery, got %d jobs, want %d", tc.failSubstr, tc.retryVia, len(got), i+1)
+			}
+			if got[i].T3ThreadID != "thr-5923-pr" || !strings.Contains(got[i].Body, fmt.Sprintf("Wake #%d", tc.pr.Number)) {
+				t.Fatalf("5923.1 (%s): unexpected retry MessageJob: %+v", tc.failSubstr, got[i])
+			}
+		}
+	})
+
+	// Part 2: 5923.2 (safety release, stage abort, request decision, and stage
+	// handoff/message wakeups survive transient agent_sessions read faults and
+	// self-heal on repostQueuedNews).
+	t.Run("SafetyAbortRequestAndStageTransientReadFaults", func(t *testing.T) {
+		a := newAPEnv(t)
+		registerAuditRunner(a)
+		enableDeliveryFeatures(t, a)
+		attachTestRepo(t, a.env, a.p, "robin/app")
+		cfg := stages.DefaultConfig()
+		cfg.Mode = "structured"
+		if _, err := a.s.SaveStructuredConfig(a.ctx, a.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+		writer := agentActor(a.admin, "google/antigravity")
+		sid := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-5923-ev", "box", "antigravity", "/work/ev", "gemini-4-neon", "high", "thr-5923-ev", "")
+		writer.Session = sid
+		writer.SessionMachine = "box"
+
+		// Set up a collaborator live session on the same issue to verify
+		// resolveLiveStageSession does NOT drop author isolation on a read fault.
+		collab := a.user("collab5923", false)
+		if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		collabAg := agentActor(collab, "google/antigravity")
+		collabSid := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-5923-col", "box", "antigravity", "/work/col", "gemini-4-neon", "high", "thr-5923-col", "")
+
+		// 1. Safety-release wakeup under transient agent_sessions read fault.
+		issSafe, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+			Project:     a.p.Key,
+			Title:       "5923.2 safety hold issue",
+			Agent:       "google/antigravity",
+			Description: "Run `sudo systemctl restart openllms`.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issSafe.ID, sid); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Stage-abort wakeup & resolveLiveStageSession setup.
+		issStage, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "5923.2 stage abort issue"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issStage.Key, "", "feat/5923-stage", "/work/ev")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sid, runs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		runs[0].SessionID = &sid
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?)`, issStage.ID, sid, collabSid); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Request decision wakeup setup.
+		req, _, err := a.s.CreateRequest(a.ctx, writer, RequestInput{
+			Kind:    RequestAction,
+			Project: a.p.Key,
+			Issue:   issStage.Key,
+			Title:   "5923 request decision under fault",
+			Body:    "Please approve.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		setFail := installReadFault(t, a.s)
+
+		// 2a. Safety release wakeup hits transient agent_sessions read fault.
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issSafe.ID, sid); err != nil {
+			t.Fatal(err)
+		}
+		jobsBefore := len(a.jobs)
+		setFail("FROM agent_sessions")
+		a.s.onSafetyReleasedWakeup(a.ctx, a.admin, &Event{
+			Kind:      EvProjectUpdated,
+			ProjectID: a.p.ID,
+			IssueID:   issSafe.ID,
+			IssueKey:  issSafe.Key,
+			Field:     "safety_released",
+			New:       SafetyReleased,
+			Data:      map[string]any{"hash": "hash-5923-safe"},
+		})
+		setFail("")
+		if len(a.jobs) != jobsBefore {
+			t.Fatalf("5923.2 safety: expected 0 jobs during fault, got %d", len(a.jobs)-jobsBefore)
+		}
+		a.s.repostQueuedNews(a.ctx)
+		if len(a.jobs) != jobsBefore+1 {
+			t.Fatalf("5923.2 safety: expected repostQueuedNews to retry safety wakeup, got %d jobs", len(a.jobs)-jobsBefore)
+		}
+		mjSafe := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+		if mjSafe.T3ThreadID != "thr-5923-ev" || !strings.Contains(mjSafe.Body, issSafe.Key) {
+			t.Fatalf("5923.2 safety: unexpected MessageJob: %+v", mjSafe)
+		}
+		// Repeat sweep must not duplicate.
+		a.s.repostQueuedNews(a.ctx)
+		if len(a.jobs) != jobsBefore+1 {
+			t.Fatalf("5923.2 safety: repeat repostQueuedNews duplicated wakeup: got %d", len(a.jobs)-jobsBefore)
+		}
+
+		// 2b. Stage abort wakeup hits transient agent_sessions read fault.
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issStage.ID, sid); err != nil {
+			t.Fatal(err)
+		}
+		jobsBefore = len(a.jobs)
+		setFail("FROM agent_sessions")
+		a.s.onStageAbortedWakeup(a.ctx, a.admin, &Event{
+			Kind:      EvStructuredStage,
+			ProjectID: a.p.ID,
+			IssueID:   issStage.ID,
+			IssueKey:  issStage.Key,
+			Field:     "aborted",
+			New:       stages.StateAborted,
+			Data:      map[string]any{"aborted_stages": 1, "stage_run_id": runs[0].ID, "reason": "stale stage"},
+		})
+		setFail("")
+		if len(a.jobs) != jobsBefore {
+			t.Fatalf("5923.2 abort: expected 0 jobs during fault, got %d", len(a.jobs)-jobsBefore)
+		}
+		a.s.repostQueuedNews(a.ctx)
+		if len(a.jobs) != jobsBefore+1 {
+			t.Fatalf("5923.2 abort: expected repostQueuedNews to retry stage abort wakeup, got %d jobs", len(a.jobs)-jobsBefore)
+		}
+		mjAbort := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+		if mjAbort.T3ThreadID != "thr-5923-ev" || !strings.Contains(mjAbort.Body, "aborted the structured workflow") {
+			t.Fatalf("5923.2 abort: unexpected MessageJob: %+v", mjAbort)
+		}
+
+		// 2c. resolveLiveStageSession under transient agent_sessions read fault must
+		// return an error (never drop origUserID isolation to collabSid), and
+		// deliverStageMessage must retry cleanly via repostQueuedNews.
+		setFail("FROM agent_sessions")
+		if got, rerr := a.s.resolveLiveStageSession(a.ctx, issStage.Issue, runs[0]); rerr == nil || got != nil {
+			setFail("")
+			t.Fatalf("5923.1/5923.2 resolveLiveStageSession: expected (nil, err) on read fault, got (%+v, %v)", got, rerr)
+		}
+		jobsBefore = len(a.jobs)
+		a.s.deliverStageMessage(a.ctx, issStage.Issue, runs[0], "Stage ready after recovery.", fmt.Sprintf("stage:%d:fault-retry", runs[0].ID))
+		setFail("")
+		if len(a.jobs) != jobsBefore {
+			t.Fatalf("5923.2 stage message: expected 0 jobs during fault, got %d", len(a.jobs)-jobsBefore)
+		}
+		a.s.repostQueuedNews(a.ctx)
+		if len(a.jobs) != jobsBefore+1 {
+			t.Fatalf("5923.2 stage message: expected repostQueuedNews to retry stage message, got %d jobs", len(a.jobs)-jobsBefore)
+		}
+		mjStage := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+		if mjStage.T3ThreadID != "thr-5923-ev" || !strings.Contains(mjStage.Body, "Stage ready after recovery.") {
+			t.Fatalf("5923.2 stage message: unexpected MessageJob: %+v", mjStage)
+		}
+
+		// 2d. Request decision wakeup under transient agent_sessions read fault must
+		// neither misroute nor drop the wakeup, and must deliver on repostQueuedNews.
+		jobsBefore = len(a.jobs)
+		setFail("SELECT state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions")
+		if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Approved under read fault."}); err != nil {
+			setFail("")
+			t.Fatal(err)
+		}
+		setFail("")
+		if len(a.jobs) != jobsBefore {
+			t.Fatalf("5923.2 request: expected 0 jobs during fault, got %d", len(a.jobs)-jobsBefore)
+		}
+		a.s.repostQueuedNews(a.ctx)
+		if len(a.jobs) != jobsBefore+1 {
+			t.Fatalf("5923.2 request: expected repostQueuedNews to retry request decision wakeup, got %d jobs", len(a.jobs)-jobsBefore)
+		}
+		mjReq := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+		if mjReq.T3ThreadID != "thr-5923-ev" || !strings.Contains(mjReq.Body, "Approved under read fault.") {
+			t.Fatalf("5923.2 request: unexpected MessageJob: %+v", mjReq)
+		}
+
+		// 2e. scopedLiveSessionsForIssue resolves assignees from issue_assignees
+		// (not a non-existent issues.assignee_id column).
+		if _, err := a.s.db.W.Exec(`INSERT OR IGNORE INTO issue_assignees(issue_id, user_id) VALUES (?, ?)`, issSafe.ID, collab.ID()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?)`, issSafe.ID, sid, collabSid); err != nil {
+			t.Fatal(err)
+		}
+		scoped, serr := a.s.scopedLiveSessionsForIssue(a.ctx, issSafe.ID, a.p.ID, a.admin.ID())
+		if serr != nil || len(scoped) != 1 || scoped[0] != collabSid {
+			t.Fatalf("scopedLiveSessionsForIssue(assignee): got (%v, %v), want ([%d], nil)", scoped, serr, collabSid)
+		}
+	})
 }

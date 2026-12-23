@@ -8,7 +8,7 @@ CREATE TABLE pr_merge_subscriptions (
     session_id   INTEGER NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
     user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     note         TEXT    NOT NULL DEFAULT '',
-    state        TEXT    NOT NULL DEFAULT 'waiting',
+    state        TEXT    NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting', 'notified', 'cancelled', 'expired')),
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL,
     expires_at   INTEGER NOT NULL,

@@ -208,15 +208,23 @@ func (s *Service) CheckArmedHeads(ctx context.Context) {
 	collect := func(query string, args ...any) {
 		rows, err := s.db.R.QueryContext(ctx, query, args...)
 		if err != nil {
+			s.log.WarnContext(ctx, "check armed heads: query", "err", err)
 			return
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var id int64
-			if rows.Scan(&id) == nil && !seen[id] {
+			if serr := rows.Scan(&id); serr != nil {
+				s.log.WarnContext(ctx, "check armed heads: scan", "err", serr)
+				continue
+			}
+			if !seen[id] {
 				seen[id] = true
 				ids = append(ids, id)
 			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			s.log.WarnContext(ctx, "check armed heads: iterate", "err", rerr)
 		}
 	}
 	collect(`SELECT id FROM pull_requests
