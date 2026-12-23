@@ -475,7 +475,7 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 				if priorRotations < verifyAuditMaxRetries {
 					replacePriorID = priorID
 					rotatedReadNothing = true
-				} else {
+				} else if s.markVerifyRetryExhaustedLogged(reqKey + ":read-nothing") {
 					babysitSelfRecoveryRetries.WithLabelValues("verify_read_nothing", "exhausted").Inc()
 				}
 			}

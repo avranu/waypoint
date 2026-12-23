@@ -977,4 +977,86 @@ func TestAudit5896Fixes(t *testing.T) {
 			t.Fatalf("transient forgeByID error: state=%s fault_reruns=%q wait=%q, want watching with cancelErrs=1", cur.State, cur.faultReruns, cur.Wait)
 		}
 	})
+
+	t.Run("re-hold after resume counts as a new 24h needs_person entry", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		be.s.setNeedsPerson(be.ctx, b, pr, "couldn't merge: temp", needsperson.ReasonMergeRefused, needsperson.SiteBabysitMergeRefused)
+		be.setClock(be.clockNow().Add(time.Minute))
+		if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "cli"}); err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		be.setClock(be.clockNow().Add(time.Minute))
+		b = be.babysit()
+		be.s.setNeedsPerson(be.ctx, b, pr, "couldn't merge: temp", needsperson.ReasonMergeRefused, needsperson.SiteBabysitMergeRefused)
+		snap, err := be.s.HealthSnapshot(be.ctx, be.admin, be.p.Key, 1)
+		if err != nil {
+			t.Fatalf("HealthSnapshot: %v", err)
+		}
+		if got := snap.Snapshot.Problems.Babysitters.NeedsPersonGap24h; got != 2 {
+			t.Fatalf("NeedsPersonGap24h after resume + re-hold = %d, want 2", got)
+		}
+	})
+
+	t.Run("parked empty reason_kind backfill does not inflate 24h count", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		b.Rounds = []BabysitRound{{N: 1, SHA: pr.HeadSHA, Parked: "ambiguous", ParkSHA: pr.HeadSHA, Question: "which way?", Because: "owner call"}}
+		be.s.saveRounds(be.ctx, b)
+		now := be.s.nowMS()
+		be.exec(fmt.Sprintf(`UPDATE babysits SET state = 'needs_person', wait = 'waiting for a person''s answer: which way?', needs_person_reason_kind = '', needs_person_trigger_site = '' WHERE id = %d`, b.ID))
+		if _, err := be.s.db.W.Exec(`INSERT INTO babysit_waits(pr_id, babysit_id, state, wait, reason_kind, trigger_site, at) VALUES (?, ?, 'needs_person', ?, '', '', ?)`,
+			pr.ID, b.ID, parkWait+"which way?", now); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.step()
+		if cur := be.babysit(); cur.NeedsPersonReasonKind != needsperson.ReasonParkedQuestion {
+			t.Fatalf("parked backfill did not set reason_kind: %q", cur.NeedsPersonReasonKind)
+		}
+		snap, err := be.s.HealthSnapshot(be.ctx, be.admin, be.p.Key, 1)
+		if err != nil {
+			t.Fatalf("HealthSnapshot: %v", err)
+		}
+		if got := snap.Snapshot.Problems.Babysitters.NeedsPerson24h; got != 1 {
+			t.Fatalf("NeedsPerson24h after parked backfill = %d, want 1", got)
+		}
+	})
+
+	t.Run("read-nothing exhaustion metric increments once per stuck head", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.auditBox()
+		pr, _ := seedCarriedUnverifiedFix(t, be, "9b55f38aaaa")
+		reqKey := fmt.Sprintf(prAuditKey, pr.ID, "9b55f38aaaa")
+		emptyAttempts, _ := json.Marshal([]AuditAttempt{{Model: "claude/sonnet", Outcome: "nothing"}})
+		ts := be.s.nowMS() + 1000
+		// Seed verifyAuditMaxRetries prior rotations + current empty canonical audit.
+		for i := range verifyAuditMaxRetries {
+			if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, pr_id, pr_number, status, model, instructions, request_key, owner_id, purpose, attempts, created_at, finished_at)
+				VALUES (?, ?, ?, 'pr', '9b55f38aaaa', 'main', '9b55f38aaaa', ?, 7, 'done', 'claude/sonnet', ?, ?, ?, '', ?, ?, ?)`,
+				be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, fmt.Sprintf("%s:prior-verify:%d", reqKey, 100+i), be.admin.User.ID, string(emptyAttempts), ts, ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, pr_id, pr_number, status, model, instructions, request_key, owner_id, purpose, attempts, created_at, finished_at)
+			VALUES (?, ?, ?, 'pr', '9b55f38aaaa', 'main', '9b55f38aaaa', ?, 7, 'done', 'claude/sonnet', ?, ?, ?, '', ?, ?, ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, reqKey, be.admin.User.ID, string(emptyAttempts), ts+1, ts+1); err != nil {
+			t.Fatal(err)
+		}
+		before := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("verify_read_nothing", "exhausted"))
+		be.s.ensureVerifyingFollowUpAuditState(be.ctx, be.pr(7))
+		be.s.ensureVerifyingFollowUpAuditState(be.ctx, be.pr(7))
+		if got := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("verify_read_nothing", "exhausted")); got != before+1 {
+			t.Fatalf("verify_read_nothing exhausted incremented by %v on 2 calls, want 1", got-before)
+		}
+	})
 }

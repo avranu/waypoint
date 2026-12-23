@@ -420,51 +420,67 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 
 	// Aggregate distinct entries into needs_person over the last 24h so
 	// recurring automation gaps surface in periodic health reviews without
-	// inflating counts when a single held PR updates its wait text in place
-	// (WP-2734, audit 5863.9).
+	// inflating counts when a single held PR updates its wait text in place,
+	// scanning only last-24h needs_person rows via idx_babysit_waits_needs_person_recent
+	// and probing each row's immediate predecessor via idx_babysit_waits_babysit_at
+	// (WP-2734, audits 5863.9 & 5895.3).
 	npArgs := append([]any{BabysitNeedsPerson, cutoff24hMS}, args...)
 	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
 	npRows, npErr := s.db.R.QueryContext(ctx, `
-		WITH transitions AS (
-			SELECT bw.pr_id, bw.babysit_id, bw.state, bw.wait, bw.reason_kind, bw.trigger_site, bw.at,
-				LAG(bw.state) OVER (PARTITION BY bw.babysit_id ORDER BY bw.at ASC, bw.id ASC) AS prev_state,
-				LAG(bw.reason_kind) OVER (PARTITION BY bw.babysit_id ORDER BY bw.at ASC, bw.id ASC) AS prev_reason_kind
-			FROM babysit_waits bw
-		)
-		SELECT t.pr_id, t.wait, t.reason_kind, t.trigger_site, p.repo, p.number
-		FROM transitions t
-		JOIN pull_requests p ON p.id = t.pr_id
-		WHERE t.state = ? AND t.at >= ?
-			AND (t.prev_state IS NULL OR t.prev_state != t.state OR (t.reason_kind != '' AND t.reason_kind != coalesce(t.prev_reason_kind, '')))
+		SELECT bw.pr_id, bw.babysit_id, bw.id, bw.at, bw.wait, bw.reason_kind, bw.trigger_site, p.repo, p.number
+		FROM babysit_waits bw
+		JOIN pull_requests p ON p.id = bw.pr_id
+		WHERE bw.state = ? AND bw.at >= ?
 			AND `+repoFilter+`
-		ORDER BY t.at DESC`,
+		ORDER BY bw.at DESC, bw.id DESC`,
 		npArgs...,
 	)
 	if npErr != nil {
 		return out, npErr
 	}
+	type npWaitRow struct {
+		prID, babysitID, id, at int64
+		wait, rk, ts, repo      string
+		number                  int
+	}
+	var recentNP []npWaitRow
 	for npRows.Next() {
-		var prID int64
-		var wait, rk, ts, repo string
-		var number int
-		if scanErr := npRows.Scan(&prID, &wait, &rk, &ts, &repo, &number); scanErr != nil {
+		var r npWaitRow
+		if scanErr := npRows.Scan(&r.prID, &r.babysitID, &r.id, &r.at, &r.wait, &r.rk, &r.ts, &r.repo, &r.number); scanErr != nil {
 			_ = npRows.Close()
 			return out, scanErr
 		}
-		agg := ensureTrigger(rk, ts, wait)
-		agg.count24h++
-		agg.distinctPRs[prID] = true
-		addSamplePR(agg, repo, number)
-		out.NeedsPerson24h++
-		if agg.category == needsperson.CategoryAutomationGap {
-			out.NeedsPersonGap24h++
-		}
+		recentNP = append(recentNP, r)
 	}
 	if npErr := npRows.Err(); npErr != nil {
 		_ = npRows.Close()
 		return out, npErr
 	}
 	_ = npRows.Close()
+
+	for _, r := range recentNP {
+		var prevState, prevReason string
+		prevErr := s.db.R.QueryRowContext(ctx, `
+			SELECT state, reason_kind FROM babysit_waits
+			WHERE babysit_id = ? AND (at < ? OR (at = ? AND id < ?))
+			ORDER BY at DESC, id DESC LIMIT 1`,
+			r.babysitID, r.at, r.at, r.id).Scan(&prevState, &prevReason)
+		if prevErr == nil && prevState == BabysitNeedsPerson {
+			if r.rk == "" || r.rk == prevReason {
+				continue
+			}
+		} else if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
+			return out, prevErr
+		}
+		agg := ensureTrigger(r.rk, r.ts, r.wait)
+		agg.count24h++
+		agg.distinctPRs[r.prID] = true
+		addSamplePR(agg, r.repo, r.number)
+		out.NeedsPerson24h++
+		if agg.category == needsperson.CategoryAutomationGap {
+			out.NeedsPersonGap24h++
+		}
+	}
 
 	if len(triggersByKey) > 0 {
 		out.NeedsPersonTriggers = make([]periodicreview.NeedsPersonTrigger, 0, len(triggersByKey))

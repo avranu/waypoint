@@ -663,6 +663,9 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 					BabysitWatching, now, now, roundSHA, string(rawRounds), b.ID); err != nil {
 					return err
 				}
+				if err := noteBabysitWait(ctx, t, pr.ID, b.ID, BabysitWatching, "resumed", now); err != nil {
+					return err
+				}
 				if strings.HasPrefix(pr.armedNote, mergeFailedNote) {
 					if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_note = '' WHERE id = ?`, pr.ID); err != nil {
 						return err
@@ -1931,16 +1934,23 @@ afterQueuedJob:
 				return
 			}
 			s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
-		} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) || b.NeedsPersonReasonKind == "" {
+		} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
 			reasonKind := needsperson.ReasonParkedQuestion
 			if len(r.WaitsOn) > 0 {
 				reasonKind = needsperson.ReasonParkedWaitsOnRequest
 			}
-			newWait := wait
-			if b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
-				newWait = parkWait + excerpt(cmp(r.Question, "what should happen to it?"), 200)
+			s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
+		} else if b.NeedsPersonReasonKind == "" {
+			// Backfill legacy post-upgrade parked rows in place without writing
+			// a duplicate babysit_waits transition row (WP-2734, audit 5895.4).
+			reasonKind := needsperson.ReasonParkedQuestion
+			if len(r.WaitsOn) > 0 {
+				reasonKind = needsperson.ReasonParkedWaitsOnRequest
 			}
-			s.setNeedsPerson(ctx, b, pr, newWait, reasonKind, needsperson.SiteBabysitParkedRepair)
+			if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET needs_person_reason_kind = ?, needs_person_trigger_site = ? WHERE id = ? AND ended_at IS NULL AND state = ? AND needs_person_reason_kind = ''`,
+				reasonKind, needsperson.SiteBabysitParkedRepair, b.ID, BabysitNeedsPerson); err == nil {
+				b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = reasonKind, needsperson.SiteBabysitParkedRepair
+			}
 		}
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, b.Wait)
