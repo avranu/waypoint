@@ -5,10 +5,13 @@ import "strings"
 // ShellCmd is one simple command of a parsed shell line. The guard, the
 // usage heads and the write recogniser all read lines with this parser.
 type ShellCmd struct {
-	Words  []string
-	Open   []bool
-	Subs   [][]*ShellCmd
-	Redirs []string
+	Words []string
+	// WordSpans holds the [start, end) byte range in the input string for each
+	// entry in Words.
+	WordSpans [][2]int
+	Open      []bool
+	Subs      [][]*ShellCmd
+	Redirs    []string
 	// Appends are the Redirs written with >> (the text is added to what the
 	// file holds); NotOut are those of a numbered descriptor other than 1
 	// (2> F: the file gets the errors, not what the command prints).
@@ -16,6 +19,13 @@ type ShellCmd struct {
 	NotOut  []string
 	Ins     []string // files it reads with <
 	Heredoc string
+	// HeredocSpans holds the [start, end) byte range in the input string for
+	// each heredoc body attached to this command.
+	HeredocSpans [][2]int
+	// HereStrings and HereStringSpans hold the unquoted word and [start, end)
+	// byte range for each <<< here-string attached to this command.
+	HereStrings     []string
+	HereStringSpans [][2]int
 	// HeredocExpands: a heredoc's delimiter was unquoted (<<EOF, not
 	// <<'EOF'), so the shell expands $ and substitutions in its text.
 	HeredocExpands bool
@@ -51,6 +61,7 @@ const shellMaxGroups = 64
 
 type shellHeredoc struct {
 	cmd   *ShellCmd
+	owner *ShellCmd
 	delim string
 	strip bool
 }
@@ -266,11 +277,13 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			flush(false)
 			return out
 		default:
+			wStart := p.i
 			w, quoted := p.word(cur)
+			wEnd := p.i
 			if !quoted && compoundOpeners[w] && beforeCompound(cur.Words) {
 				// time while …, function f { …: what opens here is read as it
 				// is at the start of a command.
-				cur.Words, cur.Open = nil, nil
+				cur.Words, cur.WordSpans, cur.Open = nil, nil, nil
 			}
 			if end == '}' && !quoted && len(cur.Words) == 0 {
 				switch w {
@@ -297,6 +310,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				}
 			}
 			cur.Words = append(cur.Words, w)
+			cur.WordSpans = append(cur.WordSpans, [2]int{wStart, wEnd})
 			cur.Open = append(cur.Open, p.open)
 		}
 	}
@@ -329,7 +343,12 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 				cur.RedirIn = true
 			}
 			p.skipSpaces()
-			p.word(cur)
+			hsStart := p.i
+			hs, _ := p.word(cur)
+			if p.i > hsStart {
+				cur.HereStrings = append(cur.HereStrings, hs)
+				cur.HereStringSpans = append(cur.HereStringSpans, [2]int{hsStart, p.i})
+			}
 			return
 		}
 		strip := p.peek(0) == '-'
@@ -346,7 +365,7 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 			// them as stdin (prevents decoy 3<<'EOF' + pipe bypasses).
 			target = nil
 		}
-		p.pending = append(p.pending, shellHeredoc{cmd: target, delim: d, strip: strip})
+		p.pending = append(p.pending, shellHeredoc{cmd: target, owner: cur, delim: d, strip: strip})
 		return
 	case c == '<' && p.peek(0) == '&':
 		p.i++
@@ -395,7 +414,10 @@ func (p *shellParser) skipSpaces() {
 func (p *shellParser) readHeredocs() {
 	for _, h := range p.pending {
 		var b strings.Builder
+		bodyStart := p.i
+		bodyEnd := p.i
 		for p.i < len(p.s) {
+			lineStart := p.i
 			line := p.s[p.i:]
 			if j := strings.IndexByte(line, '\n'); j >= 0 {
 				line = line[:j]
@@ -408,13 +430,18 @@ func (p *shellParser) readHeredocs() {
 				t = strings.TrimLeft(line, "\t")
 			}
 			if t == h.delim {
+				bodyEnd = lineStart
 				break
 			}
+			bodyEnd = p.i
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
 		if h.cmd != nil {
 			h.cmd.Heredoc += b.String()
+		}
+		if h.owner != nil && bodyEnd > bodyStart {
+			h.owner.HeredocSpans = append(h.owner.HeredocSpans, [2]int{bodyStart, bodyEnd})
 		}
 	}
 	p.pending = nil
