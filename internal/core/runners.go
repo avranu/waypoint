@@ -1216,9 +1216,18 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 					}
 					continue
 				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, c.id); deferring {
+					if !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
 			}
 			if c.needs.source == prReconcileSource {
 				if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+					continue
+				}
+				if _, deferring := s.reconcileJobBabysitPushQ(ctx, s.db.R, c.id); deferring {
 					continue
 				}
 			}
@@ -1254,6 +1263,13 @@ func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRo
 	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.kind, j.source, j.label, j.dir, j.cli, `+jobFeatureColJ+`, j.target_runner_id, coalesce(j.project_id, 0)
 		FROM runner_jobs j JOIN babysits b ON b.id = j.source_id JOIN pull_requests p ON p.id = b.pr_id
 		WHERE j.owner_id = ? AND j.state = 'queued' AND j.source = ? AND j.kind != ? AND b.ended_at IS NULL AND `+lineFrontPR+`
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pr_overlaps o
+		      JOIN runner_jobs oj ON oj.id = o.runner_job_id
+		      WHERE o.status = 'applying' AND o.stage = 'apply'
+		        AND oj.state = 'queued' AND oj.id < j.id
+		        AND `+overlapStage2GatedPRSQL("p.id")+`
+		  )
 		ORDER BY coalesce((SELECT max(j2.started_at) FROM runner_jobs j2 JOIN babysits b2 ON b2.id = j2.source_id JOIN pull_requests p2 ON p2.id = b2.pr_id
 			WHERE j2.source = ? AND p2.forge_id = p.forge_id AND lower(p2.repo) = lower(p.repo) AND p2.base_ref = p.base_ref), 0), j.id`,
 		owner, babysitSource, JobAudit, babysitSource)
@@ -1299,6 +1315,12 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 		if _, ok := claimLane(r, f.needs, lanes); ok && runnerCanTake(r, f.needs) {
 			if isBabysitPushJob(f.needs.source, f.needs.kind) {
 				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, f.id); deferring {
+					if !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, f.id); deferring {
 					if !slices.Contains(deferredPRs, prID) {
 						deferredPRs = append(deferredPRs, prID)
 					}
@@ -1412,9 +1434,22 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					s.log.InfoContext(ctx, "deferring queued babysit round while live session is active on PR", "job", id, "pr", prID)
 					continue
 				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, t, id); deferring {
+					deferred = true
+					if !slices.Contains(txNudgePRs, prID) {
+						txNudgePRs = append(txNudgePRs, prID)
+					}
+					s.log.InfoContext(ctx, "deferring queued babysit push while Stage-2 PR overlap apply is active on PR", "job", id, "pr", prID)
+					continue
+				}
 				if prID, deferring := s.reconcileJobLiveSessionQ(ctx, t, id); deferring {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring queued PR overlap reconciliation push while live session is active on PR", "job", id, "pr", prID)
+					continue
+				}
+				if prID, deferring := s.reconcileJobBabysitPushQ(ctx, t, id); deferring {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring queued Stage-2 PR overlap apply while babysit push is running on PR", "job", id, "pr", prID)
 					continue
 				}
 				var c RunnerClaim

@@ -123,9 +123,15 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 	if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
 		return "Waiting for the agent session working on this pull request's branch to finish."
 	}
+	if _, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, j.ID); deferring {
+		return "Waiting for PR overlap reconciliation applying changes on this pull request's branch to finish."
+	}
 	if j.Source == prReconcileSource {
 		if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
 			return "Waiting for the agent session working on the branch this reconciliation pushes to."
+		}
+		if _, deferring := s.reconcileJobBabysitPushQ(ctx, s.db.R, j.ID); deferring {
+			return "Waiting for the active babysit job pushing to this pull request's branch to finish."
 		}
 	}
 	var busy []string
@@ -520,9 +526,15 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 			if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
 				continue
 			}
+			if _, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, c.id); deferring {
+				continue
+			}
 		}
 		if c.source == prReconcileSource {
 			if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+				continue
+			}
+			if _, deferring := s.reconcileJobBabysitPushQ(ctx, s.db.R, c.id); deferring {
 				continue
 			}
 		}
