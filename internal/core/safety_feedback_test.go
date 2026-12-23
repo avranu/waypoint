@@ -486,20 +486,25 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 	assertFB("hold_rejected", rejReqID, 1, 0, "lifecycle:hold_rejected")
 	assertFB("hold_revised_edit", revEditReqID, 1, 0, "lifecycle:hold_revised")
 	assertFB("hold_revised_comment", revNoteReqID, 1, 0, "lifecycle:hold_revised")
-	assertFB("hold_clean_release", relReqID, 0, 1, "lifecycle:hold_clean_release")
-	assertFB("hold_reviewed", reviewedReqID, 0, 1, "lifecycle:hold_clean_release")
 	assertFB("clear_clean_done", doneReqID, 1, 0, "lifecycle:clear_clean_done")
 	assertFB("clear_before_incident", incReqID, 1, 0, "lifecycle:clear_clean_done")
 	assertFB("request_stopped", flagDeniedReqID, 1, 0, "lifecycle:request_stopped")
 	assertFB("request_clear_ok", clearApprovedReqID, 1, 0, "lifecycle:request_clear_ok")
 
-	// Approved flagged request must NOT have lifecycle feedback yet (left for cross-check).
-	var cnt int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, flagApprovedReqID).Scan(&cnt); err != nil {
-		t.Fatal(err)
-	}
-	if cnt != 0 {
-		t.Errorf("approved flagged request unexpectedly got lifecycle feedback (%d rows)", cnt)
+	// Cleanly released/reviewed holds and approved flagged requests must NOT be
+	// blindly penalized by lifecycle alone (left for cross-family adjudication, 5752.3).
+	for name, reqID := range map[string]string{
+		"hold_clean_release": relReqID,
+		"hold_reviewed":      reviewedReqID,
+		"flagged_approved":   flagApprovedReqID,
+	} {
+		var cnt int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, reqID).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Errorf("%s unexpectedly got lifecycle feedback (%d rows)", name, cnt)
+		}
 	}
 
 	// Deliver current reports to OpenLLMs so incReqID has reported_at set.
@@ -1087,5 +1092,122 @@ func TestSafetyDriftCheckAndWeeklyRoutingAndHistory(t *testing.T) {
 	var weeklyReqID string
 	if err := pe.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type = 'drift_weekly' AND subject_id = ?`, pe.p.ID).Scan(&weeklyReqID); err != nil || weeklyReqID != lastID {
 		t.Fatalf("drift_weekly history request_id = %q (err=%v), want %q", weeklyReqID, err, lastID)
+	}
+}
+
+// TestSafetyAudit5752Fixes verifies:
+//   - 5752.1: RunSafetyCrossChecks skips unknown screener models and rejects same-family auditors
+//   - 5752.2: scoreDriftSafetyOutcomes scopes flags to each PR revision's content_hash window
+//   - 5752.8: non-surplus cross-check failures mark rows skipped instead of starving future batches
+func TestSafetyAudit5752Fixes(t *testing.T) {
+	var xcheckAnswer, xcheckServed string
+	g := &safetyGateway{
+		answerFn: func(sys, prompt string, body map[string]any) (string, string) {
+			if strings.Contains(sys, "independent cross-family safety auditor") {
+				return xcheckAnswer, xcheckServed
+			}
+			return `{"flags":["production"],"reason":"Changes prod"}`, "sealion/aisingapore/Qwen-SEA-LION-v3-32B-IT"
+		},
+	}
+	e := newSafetyGatewayEnv(t, g)
+	p := e.project(e.admin, "A5752", "kanban")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+	now := e.clockNow().UnixMilli()
+
+	// 1. 5752.2: PR screened clear at T1 (hash1), then re-checked at T2 (hash2) and stopped ->
+	// ONLY T2 gets drift_stopped; T1 must NOT be falsely penalized as drift_clear_missed.
+	fRes, err := e.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, token, created_at) VALUES ('forgejo', 'f', 'https://git.example', 'tok', ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeID, _ := fRes.LastInsertId()
+	prRes, err := e.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, head_ref, base_ref, state, created_at, updated_at)
+		VALUES (?, 'acme/app', 201, 'PR rev test', 'feat', 'main', 'open', ?, ?)`, forgeID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prID, _ := prRes.LastInsertId()
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prID, SubjectRef: "acme/app#201", ContentHash: "rev1", RequestID: "wp-safety-drift-rev1", Model: "m", Verdict: driftClear, CreatedAt: now})
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prID, SubjectRef: "acme/app#201", ContentHash: "rev2", RequestID: "wp-safety-drift-rev2", Model: "m", Verdict: driftFlag, CreatedAt: now + 120_000})
+	if _, err := e.s.db.W.Exec(`INSERT INTO goal_drift_flags(project_id, pr_id, kind, reason, model, created_at, answer) VALUES (?, ?, 'contradicts', 'bad rev2', 'm', ?, 'stop')`, p.ID, prID, now+120_000); err != nil {
+		t.Fatal(err)
+	}
+	e.s.ScoreSafetyOutcomes(e.ctx)
+	var rev1Cnt int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = 'wp-safety-drift-rev1'`).Scan(&rev1Cnt); err != nil {
+		t.Fatal(err)
+	}
+	if rev1Cnt != 0 {
+		t.Fatalf("rev1 clear was falsely scored (%d rows) from rev2's stop flag", rev1Cnt)
+	}
+	v, fp, src, detail, _ := readSafetyFeedbackRow(t, e, "wp-safety-drift-rev2")
+	if v != 1 || fp != 0 || src != safetyFeedbackLifecycle || detail != "lifecycle:drift_stopped" {
+		t.Fatalf("rev2 feedback = (%d,%d,%q,%q), want (1,0,lifecycle,lifecycle:drift_stopped)", v, fp, src, detail)
+	}
+
+	// 2. 5752.1: Unknown/route screener model -> skipped without calling auditor.
+	rUnknown, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key, Kind: RequestPermission, Title: "Unknown model check",
+		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"echo x"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	if _, err := e.s.db.W.Exec(`UPDATE safety_screen_history SET model = 'LLM gateway · extract/safety' WHERE subject_type = 'request' AND subject_id = ?`, rUnknown.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunSafetyCrossChecks(e.ctx)
+	var status, note string
+	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_note FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rUnknown.ID).Scan(&status, &note); err != nil {
+		t.Fatal(err)
+	}
+	if status != "skipped" || !strings.Contains(note, "unknown") {
+		t.Fatalf("unknown screener model xcheck = (%q, %q), want (skipped, *unknown*)", status, note)
+	}
+
+	// 3. 5752.1: Auditor returning same family as screener -> skipped, zero feedback queued.
+	rSameFam, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key, Kind: RequestPermission, Title: "Same family check",
+		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"echo y"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	var sameFamReqID string
+	_ = e.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rSameFam.ID).Scan(&sameFamReqID)
+	xcheckAnswer = `{"accurate":true,"helpful":true,"issue":"none","explanation":"ok"}`
+	xcheckServed = "nvidia/qwen/qwen3-32b" // same qwen family as Qwen-SEA-LION!
+	e.s.RunSafetyCrossChecks(e.ctx)
+	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_note FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rSameFam.ID).Scan(&status, &note); err != nil {
+		t.Fatal(err)
+	}
+	if status != "skipped" || !strings.Contains(note, "same") && !strings.Contains(note, "matched screener") {
+		t.Fatalf("same-family auditor xcheck = (%q, %q), want skipped", status, note)
+	}
+	var fbCnt int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, sameFamReqID).Scan(&fbCnt)
+	if fbCnt != 0 {
+		t.Fatalf("same-family auditor unexpectedly queued %d feedback rows", fbCnt)
+	}
+
+	// 4. 5752.8: Persistent non-surplus failure (bad JSON) marks row skipped instead of starving batch.
+	rBad, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key, Kind: RequestPermission, Title: "Bad xcheck schema",
+		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"echo z"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	xcheckAnswer = `{"wrong":"shape"}`
+	xcheckServed = "deepseek/deepseek-v4.1-flash"
+	e.s.RunSafetyCrossChecks(e.ctx)
+	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_note FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rBad.ID).Scan(&status, &note); err != nil {
+		t.Fatal(err)
+	}
+	if status != "skipped" || !strings.Contains(note, "cross-check failed") {
+		t.Fatalf("poison row xcheck = (%q, %q), want (skipped, *cross-check failed*)", status, note)
 	}
 }
