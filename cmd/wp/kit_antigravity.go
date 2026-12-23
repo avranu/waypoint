@@ -316,7 +316,7 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 			if _, hasMarker := os.Stat(filepath.Join(dstDir, antigravitySkillMarker)); hasMarker == nil {
 				meta := c.state.AntigravityKitSkills[s.name]
 				if meta != nil && (commit == "" || meta.Commit == commit) {
-					srcBody, sErr := os.ReadFile(filepath.Join(s.dir, "SKILL.md")) // #nosec G304 -- local kit skill source
+					srcBody, sErr := os.ReadFile(filepath.Join(s.dir, "SKILL.md"))  // #nosec G304 -- local kit skill source
 					dstBody, dErr := os.ReadFile(filepath.Join(dstDir, "SKILL.md")) // #nosec G304 -- user's Antigravity skills dir
 					if sErr == nil && dErr == nil && string(srcBody) == string(dstBody) {
 						continue

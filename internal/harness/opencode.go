@@ -174,7 +174,7 @@ func (opencodeAdapter) Encode(r Reply) []byte {
 	// non-continuing Stop SystemMessage as a durable deferred hook note and
 	// delivers it once via additionalContext on the next prompt/tool hook.
 	// Omit systemMessage on non-continuing Stop replies to avoid double delivery.
-	if r.SystemMessage != "" && !(r.Event == EventStop && r.Decision != "continue") {
+	if r.SystemMessage != "" && (r.Event != EventStop || r.Decision == "continue") {
 		out["systemMessage"] = r.SystemMessage
 	}
 	b, _ := json.Marshal(out)
