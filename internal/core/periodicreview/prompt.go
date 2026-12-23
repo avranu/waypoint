@@ -8,9 +8,10 @@ import (
 	"strings"
 )
 
-// defaultClaudeQuotaTightPct matches quota.DefaultNearExhaustionPct (85%) while
-// keeping periodicreview a zero-dependency leaf package (WP-ADR151).
-const defaultClaudeQuotaTightPct = 85.0
+// DefaultClaudeQuotaTightPct matches quota.DefaultNearExhaustionPct (85%) while
+// keeping periodicreview a zero-dependency leaf package (WP-ADR151). Enforced
+// equal by a test in internal/core.
+const DefaultClaudeQuotaTightPct = 85.0
 
 // ReviewReport is the structured output produced by the primary periodic reviewer.
 type ReviewReport struct {
@@ -286,6 +287,7 @@ func cmpStr(a, b string) string {
 // and 7-day quota headroom (WP-2722).
 type PromptContext struct {
 	Harness           string // canonical harness name (e.g. "claude", "antigravity", "")
+	QuotaEvaluated    bool   // true when server evaluated live quota (never override with snapshot heuristics)
 	ClaudeQuotaTight  bool
 	ClaudeQuotaReason string
 }
@@ -329,18 +331,18 @@ func BuildGatewayIncidentReviewPrompt(projectKey, projectName string, cfg Config
 
 func resolvePromptContext(snap Snapshot, pctx PromptContext) PromptContext {
 	pctx.Harness = strings.ToLower(strings.TrimSpace(pctx.Harness))
-	if pctx.ClaudeQuotaTight {
+	if pctx.QuotaEvaluated || pctx.ClaudeQuotaTight {
 		return pctx
 	}
 	var reasons []string
 	for _, key := range []string{"claude:five_hour", "five_hour", "claude:5h"} {
-		if pct, ok := snap.Usage.QuotaUtilizationPct[key]; ok && pct >= defaultClaudeQuotaTightPct {
+		if pct, ok := snap.Usage.QuotaUtilizationPct[key]; ok && pct >= DefaultClaudeQuotaTightPct {
 			reasons = append(reasons, fmt.Sprintf("five-hour Claude quota is at %.0f%%", pct))
 			break
 		}
 	}
 	for _, key := range []string{"claude:seven_day", "seven_day", "claude:7d"} {
-		if pct, ok := snap.Usage.QuotaUtilizationPct[key]; ok && pct >= defaultClaudeQuotaTightPct {
+		if pct, ok := snap.Usage.QuotaUtilizationPct[key]; ok && pct >= DefaultClaudeQuotaTightPct {
 			reasons = append(reasons, fmt.Sprintf("weekly Claude quota is at %.0f%%", pct))
 			break
 		}
@@ -367,7 +369,7 @@ func fanoutGuidanceLine(pctx PromptContext) string {
 		case "antigravity":
 			return "- For transcript audits, multi-file scans, or claims verification across many sessions: Claude Code quota is tight/exhausted" + reasonSuffix + " — avoid Claude Code delegation. Use Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents) or OpenLLMs DeepSeek fanouts (`llm-task` / `wp scout`, or Antigravity Claude Sonnet if available) to gather evidence systematically, then apply your own judgment.\n"
 		case "claude":
-			return "- For transcript audits, multi-file scans, or claims verification across many sessions: Claude Code quota is tight/exhausted" + reasonSuffix + " — avoid spawning Claude subagents. Offload evidence gathering to OpenLLMs DeepSeek (`llm-task` / `wp scout`) instead, then apply your own judgment.\n"
+			return "- For transcript audits, multi-file scans, or claims verification across many sessions: Claude Code quota is tight/exhausted" + reasonSuffix + " — avoid spawning Claude subagents. Offload evidence gathering to OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` (if available) instead, then apply your own judgment.\n"
 		default:
 			return "- For transcript audits, multi-file scans, or claims verification across many sessions: Claude Code quota is tight/exhausted" + reasonSuffix + " — avoid Claude Code delegation. Use Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents), OpenLLMs DeepSeek (`llm-task` / `wp scout`), or Antigravity Claude Sonnet if available to gather evidence systematically, then apply your own judgment.\n"
 		}
@@ -376,7 +378,7 @@ func fanoutGuidanceLine(pctx PromptContext) string {
 	case "antigravity":
 		return "- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel scout fanouts — Claude Haiku fanouts via `fanout-coordinator` while Claude Code 5-hour and weekly quota have headroom, or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanouts) / OpenLLMs DeepSeek (`llm-task` / `wp scout`) — to gather evidence systematically, then apply your own judgment.\n"
 	case "claude":
-		return "- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel Haiku fanouts (subagents) while Claude Code 5-hour and weekly quota have headroom, or offload to OpenLLMs DeepSeek (`llm-task` / `wp scout`), to gather evidence systematically, then apply your own judgment.\n"
+		return "- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel Haiku fanouts (subagents) while Claude Code 5-hour and weekly quota have headroom, or offload to OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` (if available), to gather evidence systematically, then apply your own judgment.\n"
 	default:
 		return "- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel Haiku fanouts while Claude Code 5-hour and weekly quota have headroom, or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanouts) / OpenLLMs DeepSeek (`llm-task` / `wp scout`), to gather evidence systematically, then apply your own judgment.\n"
 	}

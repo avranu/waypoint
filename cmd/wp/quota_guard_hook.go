@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/core/quota"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -68,14 +69,15 @@ func (c *cli) saveGuard(raw json.RawMessage) {
 	c.writePause(cur)
 }
 
-// saveClaudeQuota stores the server's latest Claude Code 5h/7d quota status
-// in paused.json so PreToolUse hooks can adapt recommendations locally (WP-2722).
+// saveClaudeQuota merges the server's latest Claude Code 5h/7d quota status
+// into paused.json so PreToolUse hooks can adapt recommendations locally without
+// overwriting fresher active local statusline windows (WP-2722).
 func (c *cli) saveClaudeQuota(raw json.RawMessage) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return
 	}
-	var q claudeQuotaCopy
-	if json.Unmarshal(raw, &q) != nil {
+	var incoming core.ClaudeQuotaStatus
+	if json.Unmarshal(raw, &incoming) != nil {
 		return
 	}
 	if path := c.pausePath(); path != "" {
@@ -83,10 +85,53 @@ func (c *cli) saveClaudeQuota(raw json.RawMessage) {
 			defer unlock()
 		}
 	}
+	now := hookNow()
 	cur := c.readPause()
-	q.Checked = hookNow()
-	cur.Quota = &q
+	merged := claudeQuotaCopy{
+		ClaudeQuotaStatus: incoming,
+		PulseChecked:      now,
+		Checked:           now,
+	}
+	if prev := cur.Quota; prev != nil {
+		merged.LocalChecked = prev.LocalChecked
+		// Preserve fresher active local statusline windows if the statusline POST
+		// failed or has not landed on the server yet.
+		if keepLocalQuotaWindow(prev.FiveHourPct, prev.FiveResetsAt, prev.FiveSampledAt, prev.LocalChecked, incoming.FiveHourPct, incoming.FiveResetsAt, incoming.FiveSampledAt, now) {
+			merged.FiveHourPct = prev.FiveHourPct
+			merged.FiveResetsAt = prev.FiveResetsAt
+			merged.FiveSampledAt = prev.FiveSampledAt
+		}
+		if keepLocalQuotaWindow(prev.WeekPct, prev.WeekResetsAt, prev.WeekSampledAt, prev.LocalChecked, incoming.WeekPct, incoming.WeekResetsAt, incoming.WeekSampledAt, now) {
+			merged.WeekPct = prev.WeekPct
+			merged.WeekResetsAt = prev.WeekResetsAt
+			merged.WeekSampledAt = prev.WeekSampledAt
+		}
+	}
+	cur.Quota = &merged
 	c.writePause(cur)
+}
+
+func keepLocalQuotaWindow(
+	localPct *float64, localReset, localSampled *time.Time, localChecked time.Time,
+	serverPct *float64, serverReset, serverSampled *time.Time, now time.Time,
+) bool {
+	if localPct == nil || localReset == nil || !localReset.After(now) {
+		return false
+	}
+	localAt := localChecked
+	if localSampled != nil && !localSampled.IsZero() {
+		localAt = *localSampled
+	}
+	if localAt.IsZero() || now.Sub(localAt) > quota.Fresh {
+		return false
+	}
+	if serverPct == nil || serverReset == nil || !serverReset.After(now) {
+		return true
+	}
+	if serverSampled == nil || serverSampled.IsZero() {
+		return false
+	}
+	return localAt.After(*serverSampled)
 }
 
 func quotaWindowResetOrDropped(prevPct *float64, prevReset *time.Time, newPct float64, newReset time.Time) bool {
@@ -98,8 +143,9 @@ func quotaWindowResetOrDropped(prevPct *float64, prevReset *time.Time, newPct fl
 
 // saveLocalClaudeQuotaWindows updates the cached Claude Code 5-hour and 7-day
 // windows from Claude Code's local statusline payload (WP-2722). Steady/rising
-// updates within the same window preserve server-evaluated pace/cap holds;
-// window resets or allowance drops clear stale tight flags immediately.
+// updates within the same window preserve server-evaluated pace/cap holds
+// without renewing PulseChecked; window resets or allowance drops clear stale
+// tight flags immediately.
 func (c *cli) saveLocalClaudeQuotaWindows(fivePct *float64, fiveReset *time.Time, weekPct *float64, weekReset *time.Time) {
 	if fivePct == nil && weekPct == nil {
 		return
@@ -109,6 +155,7 @@ func (c *cli) saveLocalClaudeQuotaWindows(fivePct *float64, fiveReset *time.Time
 			defer unlock()
 		}
 	}
+	now := hookNow()
 	cur := c.readPause()
 	q := cur.Quota
 	if q == nil {
@@ -118,7 +165,8 @@ func (c *cli) saveLocalClaudeQuotaWindows(fivePct *float64, fiveReset *time.Time
 	if fivePct != nil && fiveReset != nil {
 		p, r := *fivePct, fiveReset.UTC()
 		fiveCleared = quotaWindowResetOrDropped(q.FiveHourPct, q.FiveResetsAt, p, r)
-		q.FiveHourPct, q.FiveResetsAt = &p, &r
+		sampled := now.UTC()
+		q.FiveHourPct, q.FiveResetsAt, q.FiveSampledAt = &p, &r, &sampled
 		if fiveCleared && q.Window == "five_hour" {
 			q.Tight, q.Window, q.Reason, q.ResetAt = false, "", "", nil
 		}
@@ -126,7 +174,8 @@ func (c *cli) saveLocalClaudeQuotaWindows(fivePct *float64, fiveReset *time.Time
 	if weekPct != nil && weekReset != nil {
 		p, r := *weekPct, weekReset.UTC()
 		weekCleared = quotaWindowResetOrDropped(q.WeekPct, q.WeekResetsAt, p, r)
-		q.WeekPct, q.WeekResetsAt = &p, &r
+		sampled := now.UTC()
+		q.WeekPct, q.WeekResetsAt, q.WeekSampledAt = &p, &r, &sampled
 		if weekCleared && q.Window == "seven_day" {
 			q.Tight, q.Window, q.Reason, q.ResetAt = false, "", "", nil
 		}
@@ -134,42 +183,95 @@ func (c *cli) saveLocalClaudeQuotaWindows(fivePct *float64, fiveReset *time.Time
 	if fiveCleared && weekCleared && q.Window == "both" {
 		q.Tight, q.Window, q.Reason, q.ResetAt = false, "", "", nil
 	}
-	q.Checked = hookNow()
+	q.LocalChecked = now
+	q.Checked = now
 	cur.Quota = q
 	c.writePause(cur)
 }
 
-// localClaudeQuota evaluates the locally cached Claude Code 5-hour/7-day quota
-// and guard hold state without network I/O (WP-2722). Missing, stale (>quota.Fresh),
-// or expired (resets_at <= now) samples return (false, "").
+func quotaWindowFresh(sampled *time.Time, fallback time.Time, now time.Time) bool {
+	at := fallback
+	if sampled != nil && !sampled.IsZero() {
+		at = *sampled
+	}
+	return !at.IsZero() && now.Sub(at) <= quota.Fresh
+}
+
+// localClaudeQuota evaluates the locally cached Claude Code 5-hour/7-day quota,
+// effective user limits/quota-off override, and pace guard hold state without
+// network I/O (WP-2722). Missing, stale (>quota.Fresh), or expired (resets_at <= now)
+// samples return (false, "").
 func (c *cli) localClaudeQuota(now time.Time) (tight bool, reason string) {
 	cur := c.readPause()
-	if g := cur.Guard; g != nil && !g.Off && g.Hold != nil && g.Hold.Until.After(now) && now.Sub(g.Checked) < pauseFresh {
+	if g := cur.Guard; g != nil && !g.Off && g.Hold != nil && g.Hold.Rule == core.GuardRulePace && g.Hold.Until.After(now) && now.Sub(g.Checked) < pauseFresh {
 		return true, g.Hold.Reason
 	}
 	q := cur.Quota
-	if q == nil || q.Checked.IsZero() || now.Sub(q.Checked) > quota.Fresh {
+	if q == nil {
 		return false, ""
 	}
+	fallbackChecked := q.Checked
+	if q.LocalChecked.After(fallbackChecked) {
+		fallbackChecked = q.LocalChecked
+	}
+	if q.PulseChecked.After(fallbackChecked) {
+		fallbackChecked = q.PulseChecked
+	}
+	if fallbackChecked.IsZero() {
+		return false, ""
+	}
+
 	var fivePct, weekPct *float64
 	var fiveReset, weekReset *time.Time
-	if q.FiveHourPct != nil && q.FiveResetsAt != nil && q.FiveResetsAt.After(now) {
+	if q.FiveHourPct != nil && q.FiveResetsAt != nil && q.FiveResetsAt.After(now) && quotaWindowFresh(q.FiveSampledAt, fallbackChecked, now) {
 		fivePct, fiveReset = q.FiveHourPct, q.FiveResetsAt
 	}
-	if q.WeekPct != nil && q.WeekResetsAt != nil && q.WeekResetsAt.After(now) {
+	if q.WeekPct != nil && q.WeekResetsAt != nil && q.WeekResetsAt.After(now) && quotaWindowFresh(q.WeekSampledAt, fallbackChecked, now) {
 		weekPct, weekReset = q.WeekPct, q.WeekResetsAt
 	}
+
+	quotaOff := q.QuotaOffUntil != nil && q.QuotaOffUntil.After(now)
+	if quotaOff {
+		var reasons []string
+		if fivePct != nil && *fivePct >= quota.ExhaustedPct {
+			reasons = append(reasons, fmt.Sprintf("five-hour Claude quota is at %.0f%%", *fivePct))
+		}
+		if weekPct != nil && *weekPct >= quota.ExhaustedPct {
+			reasons = append(reasons, fmt.Sprintf("weekly Claude quota is at %.0f%%", *weekPct))
+		}
+		if len(reasons) > 0 {
+			return true, strings.Join(reasons, "; ")
+		}
+		return false, ""
+	}
+
 	if dec := quota.NearExhaustion(quota.ExhaustionInput{
 		Now:          now,
 		FiveHourPct:  fivePct,
 		FiveResetsAt: fiveReset,
 		WeekPct:      weekPct,
 		WeekResetsAt: weekReset,
+		FiveHourMax:  q.FiveHourMax,
+		WeekMax:      q.WeekMax,
+		WeekEndHours: q.WeekEndHours,
 	}); dec.Low {
 		return true, dec.Reason
 	}
-	if q.Tight && now.Sub(q.Checked) <= pauseFresh && (q.ResetAt == nil || q.ResetAt.After(now)) {
-		return true, q.Reason
+
+	// Honor server-evaluated Tight (e.g. week_ahead pace or recent exhaustion)
+	// strictly by PulseChecked — never renewed by local statusline writes.
+	pulseAt := q.PulseChecked
+	if pulseAt.IsZero() && q.LocalChecked.IsZero() {
+		pulseAt = q.Checked
+	}
+	if q.Tight && !pulseAt.IsZero() {
+		if q.ResetAt != nil {
+			if q.ResetAt.After(now) && now.Sub(pulseAt) <= quota.Fresh {
+				return true, q.Reason
+			}
+		} else if now.Sub(pulseAt) <= pauseFresh {
+			return true, q.Reason
+		}
 	}
 	return false, ""
 }

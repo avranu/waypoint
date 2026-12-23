@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 const (
@@ -27,18 +29,14 @@ type sessionPause struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// claudeQuotaCopy caches the user's Claude Code 5-hour and 7-day quota windows
-// and tightness locally beside pauseCopy so hooks stay zero-latency (WP-2722).
+// claudeQuotaCopy caches the user's Claude Code 5-hour and 7-day quota windows,
+// effective limits, and server-evaluated tightness locally beside pauseCopy so
+// PreToolUse hooks stay zero-latency without schema duplication (WP-2722).
 type claudeQuotaCopy struct {
-	Tight        bool       `json:"tight,omitempty"`
-	Window       string     `json:"window,omitempty"`
-	Reason       string     `json:"reason,omitempty"`
-	ResetAt      *time.Time `json:"reset_at,omitempty"`
-	FiveHourPct  *float64   `json:"five_hour_percent,omitempty"`
-	FiveResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
-	WeekPct      *float64   `json:"seven_day_percent,omitempty"`
-	WeekResetsAt *time.Time `json:"seven_day_resets_at,omitempty"`
-	Checked      time.Time  `json:"checked"`
+	core.ClaudeQuotaStatus
+	PulseChecked time.Time `json:"pulse_checked,omitzero"` // when SessionPulse last updated server fields
+	LocalChecked time.Time `json:"local_checked,omitzero"` // when wp statusline last updated local windows
+	Checked      time.Time `json:"checked,omitzero"`       // latest update timestamp
 }
 
 // pauseCopy is the local file.

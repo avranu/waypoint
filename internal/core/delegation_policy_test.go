@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 func (e *polEnv) delegation(a *Actor, i *IssueDetail, ask bool) *DelegationArm {
@@ -156,7 +159,7 @@ func TestDelegationRoundLine(t *testing.T) {
 	}
 	// A row drawn before the harness was recorded ('') is Claude Code's.
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'scouts', 'thompson', 1)`, i.ID)
-	wantClaudeScouts := "Haiku workers (`haiku-worker`) or OpenLLMs DeepSeek (`llm-task` / `wp scout`) can check findings against the code; decide each verdict and make the fixes yourself."
+	wantClaudeScouts := "Haiku workers (`haiku-worker`), OpenLLMs DeepSeek (`llm-task` / `wp scout`), or Gemini's native `fanout-coordinator` (if available) can check findings against the code; decide each verdict and make the fixes yourself."
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeScouts {
 		t.Errorf("claude scouts =\n%q\nwant:\n%q", got, wantClaudeScouts)
 	}
@@ -421,9 +424,9 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 	// Claude Code keeps concise, version-free text with Claude subagent primitives
 	// alongside OpenLLMs DeepSeek offloading.
 	const (
-		wantClaudeScouts = "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel — or OpenLLMs DeepSeek (`llm-task` / `wp scout`) — to search, verify, or summarize. You design, edit, and fix yourself. " +
+		wantClaudeScouts = "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel — or OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` if available — to search, verify, or summarize. You design, edit, and fix yourself. " +
 			"A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
-		wantClaudeManager = "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`, or OpenLLMs DeepSeek via `llm-task` / `wp scout`), and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " +
+		wantClaudeManager = "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`, or OpenLLMs DeepSeek via `llm-task` / `wp scout` or Gemini's native `fanout-coordinator` if available), and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " +
 			"A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
 	)
 	for _, tc := range []struct {
@@ -774,16 +777,16 @@ func TestDelegationHarnessKeptFromTheDraw(t *testing.T) {
 	}
 
 	taken := e.delegation(ag, i, true)
-	if taken == nil || taken.Arm != drawn.Arm || taken.Policy != "thompson" || taken.Text != delegArmText(drawn.Arm, "antigravity") {
+	if taken == nil || taken.Arm != drawn.Arm || taken.Policy != "thompson" || taken.Text != delegArmTextForQuota(drawn.Arm, "antigravity", ClaudeQuotaStatus{}) {
 		t.Fatalf("antigravity takeover = %+v, want arm %s, thompson, Antigravity text", taken, drawn.Arm)
 	}
 	if back := e.delegation(cl, i, true); back == nil || back.Text != drawn.Text {
 		t.Fatalf("claude again = %+v, want Claude's text", back)
 	}
-	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); line != delegArmRound(drawn.Arm, "antigravity") {
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); line != delegArmRoundForQuota(drawn.Arm, "antigravity", ClaudeQuotaStatus{}) {
 		t.Errorf("antigravity round line = %q", line)
 	}
-	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); line != delegArmRound(drawn.Arm, "claude") {
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); line != delegArmRoundForQuota(drawn.Arm, "claude", ClaudeQuotaStatus{}) {
 		t.Errorf("claude round line = %q", line)
 	}
 	if p, h := stored(i.ID); p != "thompson" || h != "claude" {
@@ -798,7 +801,7 @@ func TestDelegationHarnessKeptFromTheDraw(t *testing.T) {
 	cx := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Codex draw"})
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'thompson', 1, 'codex')`, cx.ID)
 	for _, caller := range []*Actor{bareMCP, mcpNamed} {
-		if d := e.delegation(caller, cx, true); d == nil || d.Text != delegArmText(delegArmScouts, "codex") {
+		if d := e.delegation(caller, cx, true); d == nil || d.Text != delegArmTextForQuota(delegArmScouts, "codex", ClaudeQuotaStatus{}) {
 			t.Errorf("evidence-free caller %+v on a codex row = %+v, want Codex text", caller, d)
 		}
 	}
@@ -813,7 +816,7 @@ func TestDelegationHarnessKeptFromTheDraw(t *testing.T) {
 			t.Fatalf("bare MCP draw stored harness %q, want ''", h)
 		}
 		if d.Arm != delegArmNone {
-			if d.Text != delegArmText(d.Arm, "claude") {
+			if d.Text != delegArmTextForQuota(d.Arm, "claude", ClaudeQuotaStatus{}) {
 				t.Errorf("bare MCP %s text is not Claude's:\n%s", d.Arm, d.Text)
 			}
 			mcpDrawn = iss
@@ -827,7 +830,7 @@ func TestDelegationHarnessKeptFromTheDraw(t *testing.T) {
 	// An unrecognized AgentEnv names a generic non-Claude harness.
 	envIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Unknown AgentEnv only"})
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'scouts', 'thompson', 1)`, envIss.ID)
-	if d := e.delegation(&Actor{User: e.me.User, MCP: true, AgentEnv: "windsurf/cascade"}, envIss, true); d == nil || d.Text != delegArmText(delegArmScouts, "other") {
+	if d := e.delegation(&Actor{User: e.me.User, MCP: true, AgentEnv: "windsurf/cascade"}, envIss, true); d == nil || d.Text != delegArmTextForQuota(delegArmScouts, "other", ClaudeQuotaStatus{}) {
 		t.Errorf("unknown AgentEnv caller = %+v, want generic non-Claude text", d)
 	}
 
@@ -1034,5 +1037,56 @@ func TestDelegationQuotaAwareNextRoundsAndPulse(t *testing.T) {
 		e, ag, cl, scouts, mgr := newEnv(t)
 		insertQuota(e, QuotaPoolAntigravityGemini, QuotaSpanSevenDay, 100, now.Add(-5*time.Minute), now.Add(3*24*time.Hour))
 		assertHealthy(t, e, ag, cl, scouts, mgr)
+	})
+
+	// Audit #5775.4: non-pace guard holds (e.g. trips/burst) do not falsely claim Claude quota exhaustion,
+	// whereas a pace guard hold does.
+	t.Run("guard hold filters by pace rule only", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		insertQuota(e, QuotaPoolClaude, QuotaSpanFiveHour, 25, now.Add(-5*time.Minute), now.Add(3*time.Hour))
+		insertQuota(e, QuotaPoolClaude, QuotaSpanSevenDay, 30, now.Add(-5*time.Minute), now.Add(4*24*time.Hour))
+
+		tripsState, _ := json.Marshal(guardWatch{Hold: &GuardHold{
+			Rule: GuardRuleTrips, Reason: "stopped 3 sessions", Since: now.Add(-10 * time.Minute), Until: now.Add(time.Hour),
+		}})
+		e.exec(`INSERT INTO quota_guard_state(user_id, state) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET state = excluded.state`, e.me.User.ID, string(tripsState))
+		assertHealthy(t, e, ag, cl, scouts, mgr)
+
+		paceState, _ := json.Marshal(guardWatch{Hold: &GuardHold{
+			Rule: GuardRulePace, Reason: "week rose while paused", Since: now.Add(-10 * time.Minute), Until: now.Add(time.Hour),
+		}})
+		e.exec(`INSERT INTO quota_guard_state(user_id, state) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET state = excluded.state`, e.me.User.ID, string(paceState))
+		assertTight(t, e, ag, cl, scouts, mgr, "guard")
+	})
+
+	// Audit #5775.8: autopilot quota_off_until keeps 90% healthy while literal 100% exhaustion still steers off Claude.
+	t.Run("autopilot quota_off_until allows 90pct but still blocks 100pct exhaustion", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		offUntil := now.Add(2 * time.Hour).UnixMilli()
+		e.exec(`INSERT INTO autopilot_settings(user_id, project_id, quota_off_until, updated_at) VALUES (?, NULL, ?, ?)`,
+			e.me.User.ID, offUntil, now.UnixMilli())
+		insertQuota(e, QuotaPoolClaude, QuotaSpanFiveHour, 90, now.Add(-5*time.Minute), now.Add(2*time.Hour))
+		assertHealthy(t, e, ag, cl, scouts, mgr)
+
+		insertQuota(e, QuotaPoolClaude, QuotaSpanFiveHour, 100, now.Add(-1*time.Minute), now.Add(2*time.Hour))
+		assertTight(t, e, ag, cl, scouts, mgr, QuotaSpanFiveHour)
+	})
+
+	// Audit #5775.6: healthy Claude Code scouts text presents Haiku alongside both Gemini and DeepSeek options.
+	t.Run("healthy Claude scouts presents Haiku alongside Gemini and DeepSeek", func(t *testing.T) {
+		e, _, cl, scouts, _ := newEnv(t)
+		clScouts := e.delegation(cl, scouts, true)
+		for _, want := range []string{"haiku-worker", "OpenLLMs DeepSeek", "Gemini"} {
+			if !strings.Contains(clScouts.Text, want) {
+				t.Errorf("healthy Claude scouts missing %q:\n%s", want, clScouts.Text)
+			}
+		}
+	})
+
+	// Audit #5775.17: periodicreview's leaf fallback threshold stays locked to quota.DefaultNearExhaustionPct.
+	t.Run("periodicreview fallback threshold matches quota.DefaultNearExhaustionPct", func(t *testing.T) {
+		if periodicreview.DefaultClaudeQuotaTightPct != quota.DefaultNearExhaustionPct {
+			t.Fatalf("periodicreview.DefaultClaudeQuotaTightPct = %v, want %v", periodicreview.DefaultClaudeQuotaTightPct, quota.DefaultNearExhaustionPct)
+		}
 	})
 }

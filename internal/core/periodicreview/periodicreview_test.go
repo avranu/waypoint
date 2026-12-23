@@ -1034,16 +1034,36 @@ func TestBuildReviewPromptQuotaAwareFanout(t *testing.T) {
 	baseSnap := Snapshot{ProjectKey: "WP", Cadence: CadenceWeekly}
 
 	t.Run("healthy/missing quota includes Haiku alongside Gemini and DeepSeek without stale versions", func(t *testing.T) {
-		p := BuildReviewPromptWithContext("WP", "Waypoint", CadenceWeekly, cfg, baseSnap, Delta{}, PromptContext{Harness: "antigravity"})
-		for _, want := range []string{"Haiku fanouts", "Gemini's native `fanout-coordinator`", "OpenLLMs DeepSeek", "llm-task", "wp scout"} {
-			if !strings.Contains(p, want) {
-				t.Errorf("healthy Antigravity periodic prompt missing %q", want)
+		for _, h := range []string{"antigravity", "claude"} {
+			p := BuildReviewPromptWithContext("WP", "Waypoint", CadenceWeekly, cfg, baseSnap, Delta{}, PromptContext{Harness: h})
+			for _, want := range []string{"Haiku fanouts", "Gemini's native `fanout-coordinator`", "OpenLLMs DeepSeek", "llm-task", "wp scout"} {
+				if !strings.Contains(p, want) {
+					t.Errorf("healthy %s periodic prompt missing %q", h, want)
+				}
+			}
+			for _, bad := range []string{"tight/exhausted", "5-5", "5-6", "4-neon"} {
+				if strings.Contains(p, bad) {
+					t.Errorf("healthy %s periodic prompt must not contain %q", h, bad)
+				}
 			}
 		}
-		for _, bad := range []string{"tight/exhausted", "5-5", "5-6", "4-neon"} {
-			if strings.Contains(p, bad) {
-				t.Errorf("healthy Antigravity periodic prompt must not contain %q", bad)
-			}
+	})
+
+	// Audit #5775.7 & #5775.9: when server already evaluated live quota (QuotaEvaluated=true)
+	// and said Tight=false (e.g. week-end ramp or recovered babysitters), snapshot heuristics
+	// must NOT override it back to tight.
+	t.Run("server evaluated healthy verdict is never overridden by snapshot heuristics", func(t *testing.T) {
+		snap := baseSnap
+		snap.Usage.QuotaUtilizationPct = map[string]float64{"claude:seven_day": 91}
+		snap.Problems.Babysitters.QuotaPaused = 2
+		snap.Problems.Babysitters.PausedCLIs = []string{"claude"}
+		p := BuildReviewPromptWithContext("WP", "Waypoint", CadenceWeekly, cfg, snap, Delta{}, PromptContext{
+			Harness:          "antigravity",
+			QuotaEvaluated:   true,
+			ClaudeQuotaTight: false,
+		})
+		if strings.Contains(p, "tight/exhausted") || !strings.Contains(p, "Haiku fanouts") {
+			t.Errorf("QuotaEvaluated=true Tight=false was overridden by snapshot fallback")
 		}
 	})
 

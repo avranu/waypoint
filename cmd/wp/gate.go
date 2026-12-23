@@ -90,7 +90,7 @@ func gateProblems(f gateFacts) []string {
 		case f.claudeTight:
 			msg = "Forks are never allowed here" + size + ": Claude Code quota is tight/exhausted" + gateQuotaSuffix(f.quotaReason) + " — avoid spawning Claude subagents; use OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanout) / Antigravity Claude Sonnet instead."
 		default:
-			msg = "Forks are never allowed here" + size + ": start a fresh sonnet-worker or haiku-worker (or use OpenLLMs DeepSeek via `llm-task` / `wp scout`) with a focused prompt instead."
+			msg = "Forks are never allowed here" + size + ": start a fresh sonnet-worker or haiku-worker (or use OpenLLMs DeepSeek via `llm-task` / `wp scout`, or Gemini's native `fanout-coordinator` if available) with a focused prompt instead."
 		}
 		if f.haiku {
 			return []string{msg}
@@ -104,13 +104,13 @@ func gateProblems(f gateFacts) []string {
 		if f.claudeTight {
 			out = append(out, "An agent can't start an agent on "+f.premium+" here, and Claude Code quota is tight/exhausted"+gateQuotaSuffix(f.quotaReason)+": avoid spawning Claude subagents — use OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` / Antigravity Claude Sonnet, or report back and let the coordinator decide.")
 		} else {
-			out = append(out, "An agent can't start an agent on "+f.premium+" here: pass model: sonnet or haiku (or offload via `llm-task` / `wp scout`), or report back and let the coordinator decide.")
+			out = append(out, "An agent can't start an agent on "+f.premium+" here: pass model: sonnet or haiku (or offload via `llm-task` / `wp scout` or Gemini's native `fanout-coordinator` if available), or report back and let the coordinator decide.")
 		}
 	} else if f.premium != "" {
 		if f.claudeTight {
 			out = append(out, "This agent would run on "+f.premium+", and Claude Code quota is tight/exhausted"+gateQuotaSuffix(f.quotaReason)+": avoid spawning Claude subagents — offload to OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanout) / Antigravity Claude Sonnet instead.")
 		} else {
-			out = append(out, "This agent would run on "+f.premium+": pass model: sonnet (or offload read-only work to haiku or OpenLLMs DeepSeek via `llm-task` / `wp scout`) unless it needs design-level judgment.")
+			out = append(out, "This agent would run on "+f.premium+": pass model: sonnet (or offload read-only work to haiku, OpenLLMs DeepSeek via `llm-task` / `wp scout`, or Gemini's native `fanout-coordinator` if available) unless it needs design-level judgment.")
 		}
 	}
 	return out

@@ -1086,7 +1086,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 
 	repoURL := s.periodicReviewRepoURL(ctx, p.ID, cfg.Repo)
 	gwPrompt := buildPeriodicGatewayPrompt(rec, p, cfg, snap, delta)
-	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, ownerID, p.ID)
+	cq := s.claudeQuotaStatusFor(ctx, s.db.R, ownerID, p.ID)
 	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 
 	var lastErr error
@@ -1099,6 +1099,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 			}
 			prompt := buildPeriodicRunnerPrompt(rec, p, cfg, snap, delta, periodicreview.PromptContext{
 				Harness:           classifyDelegCLI(m.CLI),
+				QuotaEvaluated:    true,
 				ClaudeQuotaTight:  cq.Tight,
 				ClaudeQuotaReason: cq.Reason,
 			})
@@ -1327,7 +1328,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		return false
 	}
 	gwPrompt := buildPeriodicGatewayPrompt(rec, p, cfg, snap, delta)
-	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, ownerID, rec.ProjectID)
+	cq := s.claudeQuotaStatusFor(ctx, s.db.R, ownerID, rec.ProjectID)
 	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 	repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
 
@@ -1342,6 +1343,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 			}
 			prompt := buildPeriodicRunnerPrompt(rec, p, cfg, snap, delta, periodicreview.PromptContext{
 				Harness:           classifyDelegCLI(m.CLI),
+				QuotaEvaluated:    true,
 				ClaudeQuotaTight:  cq.Tight,
 				ClaudeQuotaReason: cq.Reason,
 			})

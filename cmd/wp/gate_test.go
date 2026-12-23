@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestGateProblems(t *testing.T) {
@@ -560,11 +562,14 @@ func TestGateQuotaAwareRecommendations(t *testing.T) {
 		// Stale Checked (> quota.Fresh = 6h).
 		future := now.Add(24 * time.Hour)
 		c.writePause(pauseCopy{Quota: &claudeQuotaCopy{
-			Tight:        true,
-			Window:       "seven_day",
-			Reason:       "stale",
-			WeekPct:      &pct,
-			WeekResetsAt: &future,
+			ClaudeQuotaStatus: core.ClaudeQuotaStatus{
+				Tight:        true,
+				Window:       "seven_day",
+				Reason:       "stale",
+				WeekPct:      &pct,
+				WeekResetsAt: &future,
+			},
+			PulseChecked: now.Add(-7 * time.Hour),
 			Checked:      now.Add(-7 * time.Hour),
 		}})
 		if tight, _ := c.localClaudeQuota(now); tight {
@@ -572,10 +577,171 @@ func TestGateQuotaAwareRecommendations(t *testing.T) {
 		}
 	})
 
+	// Audit #5775.3: localClaudeQuota honors owner limits, week-end ramp, and quota_off_until from SessionPulse.
+	t.Run("local gate honors week-end ramp and quota_off_until from pulse", func(t *testing.T) {
+		f64 := func(v float64) *float64 { return &v }
+		c := &cli{dir: t.TempDir()}
+		nearEnd := now.Add(2 * time.Hour) // inside 12h week_end_hours -> ramped threshold ~93.3%
+		raw, _ := json.Marshal(core.ClaudeQuotaStatus{
+			Tight:        false,
+			WeekPct:      f64(91.0),
+			WeekResetsAt: &nearEnd,
+			WeekMax:      90,
+			WeekEndHours: 12,
+		})
+		c.saveClaudeQuota(raw)
+		if tight, why := c.localClaudeQuota(now); tight {
+			t.Errorf("91%% during 12h week-end ramp should not be tight, got reason=%q", why)
+		}
+		// Statusline refresh at 92% still honors the cached week-end ramp.
+		pct92 := 92.0
+		c.saveLocalClaudeQuotaWindows(nil, nil, &pct92, &nearEnd)
+		if tight, why := c.localClaudeQuota(now); tight {
+			t.Errorf("92%% statusline refresh during week-end ramp should not be tight, got reason=%q", why)
+		}
+
+		// QuotaOffUntil allows 90% but still flags literal 100% exhaustion.
+		offUntil := now.Add(2 * time.Hour)
+		fiveReset := now.Add(2 * time.Hour)
+		rawOff, _ := json.Marshal(core.ClaudeQuotaStatus{
+			Tight:         false,
+			FiveHourPct:   f64(90.0),
+			FiveResetsAt:  &fiveReset,
+			QuotaOffUntil: &offUntil,
+		})
+		c.saveClaudeQuota(rawOff)
+		if tight, why := c.localClaudeQuota(now); tight {
+			t.Errorf("90%% with quota_off_until active should not be tight, got reason=%q", why)
+		}
+		pct100 := 100.0
+		c.saveLocalClaudeQuotaWindows(&pct100, &fiveReset, nil, nil)
+		if tight, _ := c.localClaudeQuota(now); !tight {
+			t.Errorf("100%% literal exhaustion should still be tight even with quota_off_until")
+		}
+	})
+
 	t.Run("non-Claude harness fork never leaks Claude worker names", func(t *testing.T) {
 		got := gateProblems(gateFacts{agent: "fork", harness: "antigravity"})
 		if len(got) != 1 || strings.Contains(got[0], "sonnet-worker") || strings.Contains(got[0], "haiku-worker") || !strings.Contains(got[0], "invoke_subagent") {
 			t.Errorf("antigravity fork = %q", got)
+		}
+	})
+
+	// Audit #5775.1: a stale/empty server pulse must not overwrite fresher local statusline windows.
+	t.Run("pulse does not overwrite fresher local tight statusline reading", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		fivePct, fiveReset := 91.0, now.Add(2*time.Hour)
+		c.saveLocalClaudeQuotaWindows(&fivePct, &fiveReset, nil, nil)
+
+		// Server pulse arrives with older healthy reading (or no reading yet because POST failed).
+		stalePulse, _ := json.Marshal(map[string]any{
+			"tight": false,
+		})
+		c.saveClaudeQuota(stalePulse)
+
+		if tight, _ := c.localClaudeQuota(now); !tight {
+			t.Errorf("stale server pulse wiped fresher local 91%% five-hour reading")
+		}
+		if got := runGate(c, haikuCall); !strings.Contains(got, `"additionalContext"`) || !strings.Contains(got, "OpenLLMs DeepSeek") {
+			t.Errorf("gate after stale pulse = %s, want tight advisory", got)
+		}
+	})
+
+	// Audit #5775.2: server weekly pace hold stays active past 30 minutes (within quota.Fresh and before reset_at).
+	t.Run("weekly pace tightness persists past 30 minutes before reset", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		weekReset := now.Add(72 * time.Hour)
+		raw, _ := json.Marshal(map[string]any{
+			"tight":               true,
+			"window":              "seven_day",
+			"reason":              "the week's quota is at 75%, 30 points ahead of an even pace",
+			"reset_at":            now.Add(4 * time.Hour),
+			"seven_day_percent":   75.0,
+			"seven_day_resets_at": weekReset,
+		})
+		c.saveClaudeQuota(raw)
+
+		// 31 minutes later (past pauseFresh=30m, still before reset_at and within quota.Fresh=6h).
+		later := now.Add(31 * time.Minute)
+		if tight, _ := c.localClaudeQuota(later); !tight {
+			t.Errorf("weekly pace hold dropped after 31m while still within quota.Fresh and before reset_at")
+		}
+	})
+
+	// Audit #5775.4: non-pace guard holds (trips/burst) are not Claude quota exhaustion.
+	t.Run("non-pace guard hold does not mark Claude quota tight", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		c.writePause(pauseCopy{Guard: &guardCopy{
+			Hold:    &guardHoldCopy{Rule: "trips", Reason: "stopped 3 sessions", Since: now.Add(-5 * time.Minute), Until: now.Add(time.Hour)},
+			Checked: now,
+		}})
+		if tight, _ := c.localClaudeQuota(now); tight {
+			t.Errorf("trips guard hold must not mark Claude quota tight")
+		}
+		c.writePause(pauseCopy{Guard: &guardCopy{
+			Hold:    &guardHoldCopy{Rule: "pace", Reason: "week rose while paused", Since: now.Add(-5 * time.Minute), Until: now.Add(time.Hour)},
+			Checked: now,
+		}})
+		if tight, _ := c.localClaudeQuota(now); !tight {
+			t.Errorf("pace guard hold must mark Claude quota tight")
+		}
+	})
+
+	// Audit #5775.12: statusline writes must not renew freshness of a stale server tight hold.
+	t.Run("statusline writes do not renew stale server tight hold", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		weekReset := now.Add(72 * time.Hour)
+		raw, _ := json.Marshal(map[string]any{
+			"tight":               true,
+			"window":              "seven_day",
+			"reason":              "the week's quota is at 75%, ahead of pace",
+			"seven_day_percent":   75.0,
+			"seven_day_resets_at": weekReset,
+		})
+		// Server pulsed 7 hours ago (stale beyond quota.Fresh=6h) with no reset_at.
+		hookNow = func() time.Time { return now.Add(-7 * time.Hour) }
+		c.saveClaudeQuota(raw)
+		// Statusline runs now with steady 75%.
+		hookNow = func() time.Time { return now }
+		steady := 75.0
+		c.saveLocalClaudeQuotaWindows(nil, nil, &steady, &weekReset)
+		if tight, _ := c.localClaudeQuota(now); tight {
+			t.Errorf("statusline write renewed stale server tight hold from 7h ago")
+		}
+	})
+
+	// Audit #5775.6: healthy Claude fork gate message mentions Gemini alongside Haiku/Sonnet and DeepSeek.
+	t.Run("healthy Claude fork message mentions Gemini option alongside Haiku and DeepSeek", func(t *testing.T) {
+		got := gateProblems(gateFacts{agent: "fork"})
+		if len(got) != 1 || !strings.Contains(got[0], "Gemini") || !strings.Contains(got[0], "OpenLLMs DeepSeek") || !strings.Contains(got[0], "sonnet-worker") {
+			t.Errorf("healthy Claude fork = %q", got)
+		}
+	})
+
+	// Audit #5775.15: table-driven transitions for quotaWindowResetOrDropped.
+	t.Run("quota window transition table", func(t *testing.T) {
+		baseReset := now.Add(2 * time.Hour)
+		p80 := 80.0
+		for _, tc := range []struct {
+			name      string
+			prevPct   *float64
+			prevReset *time.Time
+			newPct    float64
+			newReset  time.Time
+			want      bool
+		}{
+			{"same percent same window", &p80, &baseReset, 80.0, baseReset, false},
+			{"rising percent same window", &p80, &baseReset, 84.0, baseReset, false},
+			{"small drop under 5pct", &p80, &baseReset, 76.0, baseReset, false},
+			{"allowance drop over 5pct", &p80, &baseReset, 74.0, baseReset, true},
+			{"reset rollover", &p80, &baseReset, 80.0, baseReset.Add(5 * time.Hour), true},
+			{"jitter under 1m not a rollover", &p80, &baseReset, 80.0, baseReset.Add(30 * time.Second), false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := quotaWindowResetOrDropped(tc.prevPct, tc.prevReset, tc.newPct, tc.newReset); got != tc.want {
+					t.Errorf("got %v, want %v", got, tc.want)
+				}
+			})
 		}
 	})
 }

@@ -333,7 +333,7 @@ func (s *Service) SessionPulse(ctx context.Context, actor *Actor, in PulseInput)
 		}
 	}
 	res := &PulseResult{Guard: s.guardState(ctx, uid)}
-	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, uid, 0)
+	cq := s.claudeQuotaStatusFor(ctx, s.db.R, uid, 0)
 	res.ClaudeQuota = &cq
 	var err error
 	if res.Pause, err = s.sessionPause(ctx, uid, pausedAgent(actor)); err != nil {

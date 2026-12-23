@@ -57,26 +57,32 @@ type delegArmDef struct {
 const delegClaims = "A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
 
 // ClaudeQuotaStatus summarizes a user's active Claude Code 5-hour and 7-day
-// quota state for quota-aware delegation, periodic review prompts, and local
-// hook recommendations (WP-2722).
+// quota state, configured limits, and quota-off override for quota-aware
+// delegation, periodic review prompts, and local hook recommendations (WP-2722).
 type ClaudeQuotaStatus struct {
-	Tight        bool       `json:"tight,omitempty"`
-	Window       string     `json:"window,omitempty"` // five_hour, seven_day, both, exhausted, guard
-	Reason       string     `json:"reason,omitempty"`
-	ResetAt      *time.Time `json:"reset_at,omitempty"`
-	FiveHourPct  *float64   `json:"five_hour_percent,omitempty"`
-	FiveResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
-	WeekPct      *float64   `json:"seven_day_percent,omitempty"`
-	WeekResetsAt *time.Time `json:"seven_day_resets_at,omitempty"`
+	Tight         bool       `json:"tight,omitempty"`
+	Window        string     `json:"window,omitempty"` // five_hour, seven_day, both, exhausted, guard
+	Reason        string     `json:"reason,omitempty"`
+	ResetAt       *time.Time `json:"reset_at,omitempty"`
+	FiveHourPct   *float64   `json:"five_hour_percent,omitempty"`
+	FiveResetsAt  *time.Time `json:"five_hour_resets_at,omitempty"`
+	FiveSampledAt *time.Time `json:"five_hour_sampled_at,omitempty"`
+	WeekPct       *float64   `json:"seven_day_percent,omitempty"`
+	WeekResetsAt  *time.Time `json:"seven_day_resets_at,omitempty"`
+	WeekSampledAt *time.Time `json:"seven_day_sampled_at,omitempty"`
+	FiveHourMax   float64    `json:"five_hour_max,omitempty"`
+	WeekMax       float64    `json:"week_max,omitempty"`
+	WeekEndHours  float64    `json:"week_end_hours,omitempty"`
+	QuotaOffUntil *time.Time `json:"quota_off_until,omitempty"`
 }
 
 var delegArmDefs = []delegArmDef{
 	{Key: delegArmNone, Label: "nothing said"},
 	{Key: delegArmScouts, Label: "Haiku scouts",
-		Text:  "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel — or OpenLLMs DeepSeek (`llm-task` / `wp scout`) — to search, verify, or summarize. You design, edit, and fix yourself. " + delegClaims,
-		Round: "Haiku workers (`haiku-worker`) or OpenLLMs DeepSeek (`llm-task` / `wp scout`) can check findings against the code; decide each verdict and make the fixes yourself."},
+		Text:  "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel — or OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` if available — to search, verify, or summarize. You design, edit, and fix yourself. " + delegClaims,
+		Round: "Haiku workers (`haiku-worker`), OpenLLMs DeepSeek (`llm-task` / `wp scout`), or Gemini's native `fanout-coordinator` (if available) can check findings against the code; decide each verdict and make the fixes yourself."},
 	{Key: delegArmManager, Label: "Haiku scouts, Sonnet implements",
-		Text:  "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`, or OpenLLMs DeepSeek via `llm-task` / `wp scout`), and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " + delegClaims,
+		Text:  "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`, or OpenLLMs DeepSeek via `llm-task` / `wp scout` or Gemini's native `fanout-coordinator` if available), and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " + delegClaims,
 		Round: "Hand findings you judge real to your Sonnet worker (`sonnet-worker`) to write tests and fixes, review its diff, and record each verdict yourself."},
 }
 
@@ -167,14 +173,8 @@ func delegQuotaLead(q ClaudeQuotaStatus) string {
 	return "Claude Code quota is tight/exhausted: avoid delegating to Claude Code. "
 }
 
-// delegArmText returns the initial take delegation instructions for arm,
-// adapted to harness with healthy Claude Code quota (WP-2260, WP-2722).
-func delegArmText(arm, h string) string {
-	return delegArmTextForQuota(arm, h, ClaudeQuotaStatus{})
-}
-
 // delegArmTextForQuota returns the initial take delegation instructions for arm,
-// adapted to harness and current Claude Code 5-hour/7-day quota state (WP-2722).
+// adapted to harness and current Claude Code 5-hour/7-day quota state (WP-2260, WP-2722).
 func delegArmTextForQuota(arm, h string, q ClaudeQuotaStatus) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
@@ -229,14 +229,8 @@ func delegArmTextForQuota(arm, h string, q ClaudeQuotaStatus) string {
 	return d.Text
 }
 
-// delegArmRound returns the review-round delegation line for arm, adapted to
-// harness with healthy Claude Code quota (WP-2260, WP-2722).
-func delegArmRound(arm, h string) string {
-	return delegArmRoundForQuota(arm, h, ClaudeQuotaStatus{})
-}
-
 // delegArmRoundForQuota returns the review-round delegation line for arm,
-// adapted to harness and current Claude Code 5-hour/7-day quota state (WP-2722).
+// adapted to harness and current Claude Code 5-hour/7-day quota state (WP-2260, WP-2722).
 func delegArmRoundForQuota(arm, h string, q ClaudeQuotaStatus) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
@@ -796,15 +790,35 @@ type DelegationArm struct {
 	Text   string `json:"text,omitempty"`
 }
 
-// claudeDelegationQuotaFor evaluates whether uid's Claude Code 5-hour or 7-day
-// quota is tight, paused, or recently exhausted (WP-2722). Missing or expired
-// quota samples leave Tight false so unknown data never suppresses Claude Code.
-func (s *Service) claudeDelegationQuotaFor(ctx context.Context, q queryer, uid, projectID int64) ClaudeQuotaStatus {
+// claudeQuotaStatusFor evaluates whether uid's Claude Code 5-hour or 7-day
+// quota is tight, paused, or recently exhausted, along with effective limits
+// and quota-off state (WP-2722). Missing or expired quota samples leave Tight
+// false so unknown data never suppresses Claude Code.
+func (s *Service) claudeQuotaStatusFor(ctx context.Context, q queryer, uid, projectID int64) ClaudeQuotaStatus {
 	if uid <= 0 {
 		return ClaudeQuotaStatus{}
 	}
 	now := s.now()
 	var st ClaudeQuotaStatus
+
+	lim := waypointAutopilotDefaults()
+	quotaOff := false
+	if rows, err := s.autopilotRows(ctx, q, uid); err == nil && len(rows) > 0 {
+		if rows[0].quotaOffUntil > now.UnixMilli() {
+			quotaOff = true
+			u := msTime(rows[0].quotaOffUntil)
+			st.QuotaOffUntil = &u
+		}
+		lim = lim.over(rows[0].limits)
+		if projectID != 0 {
+			if pr, ok := rows[projectID]; ok {
+				lim = lim.over(pr.limits)
+			}
+		}
+	}
+	st.FiveHourMax = valueOf(lim.FiveHourMax)
+	st.WeekMax = valueOf(lim.WeekMax)
+	st.WeekEndHours = valueOf(lim.WeekEndHours)
 
 	p, perr := s.readQuotaPoolQ(ctx, q, uid, QuotaPoolClaude, now)
 	if perr != nil {
@@ -812,8 +826,8 @@ func (s *Service) claudeDelegationQuotaFor(ctx context.Context, q queryer, uid, 
 			s.log.WarnContext(ctx, "delegation: read Claude quota pool", "user", uid, "err", perr)
 		}
 	} else if p != nil {
-		st.FiveHourPct, st.FiveResetsAt = p.FiveHour, p.FiveResetsAt
-		st.WeekPct, st.WeekResetsAt = p.WeekPercent, p.WeekResetsAt
+		st.FiveHourPct, st.FiveResetsAt, st.FiveSampledAt = p.FiveHour, p.FiveResetsAt, p.FiveSampled
+		st.WeekPct, st.WeekResetsAt, st.WeekSampledAt = p.WeekPercent, p.WeekResetsAt, p.QuotaSampled
 	}
 
 	if s.auditSpentClaudeActive(ctx, uid, now) {
@@ -827,7 +841,9 @@ func (s *Service) claudeDelegationQuotaFor(ctx context.Context, q queryer, uid, 
 		return st
 	}
 
-	if h, err := s.guardHoldForQ(ctx, q, uid); err == nil && h != nil && h.Until.After(now) {
+	// Only a pace guard hold indicates Claude Code quota-pool exhaustion;
+	// trips/burst holds are automation safety holds independent of 5h/7d headroom.
+	if h, err := s.guardHoldForQ(ctx, q, uid); err == nil && h != nil && h.Rule == GuardRulePace && h.Until.After(now) {
 		st.Tight = true
 		st.Window = "guard"
 		st.Reason = h.Reason
@@ -838,18 +854,6 @@ func (s *Service) claudeDelegationQuotaFor(ctx context.Context, q queryer, uid, 
 
 	if p == nil {
 		return st
-	}
-
-	lim := waypointAutopilotDefaults()
-	quotaOff := false
-	if rows, err := s.autopilotRows(ctx, q, uid); err == nil && len(rows) > 0 {
-		quotaOff = rows[0].quotaOffUntil > now.UnixMilli()
-		lim = lim.over(rows[0].limits)
-		if projectID != 0 {
-			if pr, ok := rows[projectID]; ok {
-				lim = lim.over(pr.limits)
-			}
-		}
 	}
 
 	if quotaOff {
@@ -1059,7 +1063,7 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	if err != nil {
 		return nil, err
 	}
-	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, a.ID(), i.ProjectID)
+	cq := s.claudeQuotaStatusFor(ctx, s.db.R, a.ID(), i.ProjectID)
 	if got, err := s.delegAssignmentOf(ctx, s.db.R, i.ID); err != nil || got != nil {
 		if got == nil {
 			return nil, err
@@ -1128,7 +1132,7 @@ func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID in
 	if uid > 0 && projectID == 0 && issueID > 0 {
 		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM issues WHERE id = ?`, issueID).Scan(&projectID)
 	}
-	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, uid, projectID)
+	cq := s.claudeQuotaStatusFor(ctx, s.db.R, uid, projectID)
 	return delegArmRoundForQuota(got.arm, delegTextHarness(h, got.harness), cq)
 }
 
