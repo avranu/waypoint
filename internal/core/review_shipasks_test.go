@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -149,6 +150,18 @@ func TestShipAuditedAsksDecideRoundWithTheAuditsStatus(t *testing.T) {
 			}
 			if c.undecided == 0 && holds != 0 {
 				t.Fatalf("unexpected ship hold = %d row(s) with %d findings (notice=%q)", holds, heldFindings, res.Notice)
+			}
+			wantNotice := ""
+			if c.undecided == 1 {
+				wantNotice = "1 finding still to decide"
+			} else if c.undecided > 1 {
+				wantNotice = itoa64(int64(c.undecided)) + " findings still to decide"
+			}
+			if wantNotice != "" && !strings.Contains(res.Notice, wantNotice) {
+				t.Fatalf("notice = %q, want it to say %q", res.Notice, wantNotice)
+			}
+			if wantNotice == "" && strings.Contains(res.Notice, "still to decide") {
+				t.Fatalf("notice names findings: %q", res.Notice)
 			}
 		})
 	}

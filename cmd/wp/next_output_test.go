@@ -688,8 +688,8 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 	if strings.TrimSpace(tinyOut) == "" {
 		t.Fatalf("ultra-tiny budget produced empty stdout")
 	}
-	if len(tinyOut) > tinyLimit.MaxBytes {
-		t.Errorf("ultra-tiny output %d > %d:\n%s", len(tinyOut), tinyLimit.MaxBytes, tinyOut)
+	if len(tinyOut) > 150 || len(tinyOut) > tinyLimit.MaxBytes {
+		t.Errorf("ultra-tiny output %d > cap (150, helper %d):\n%s", len(tinyOut), tinyLimit.MaxBytes, tinyOut)
 	}
 	if !strings.Contains(tinyOut, issue.Key) || !strings.Contains(tinyOut, "Comments and ten governing ADRs") {
 		t.Errorf("ultra-tiny output dropped task key or title (5309.3):\n%s", tinyOut)
@@ -900,8 +900,8 @@ func TestNextStageAndTightBudgetsPreserveEssentials(t *testing.T) {
 		return ""
 	})
 	tightStageOut := s.wp("next", stageIssue.Key)
-	if len(tightStageOut) > tightStageLimit.MaxBytes {
-		t.Errorf("tight stage output %d > %d", len(tightStageOut), tightStageLimit.MaxBytes)
+	if len(tightStageOut) > 1000 || len(tightStageOut) > tightStageLimit.MaxBytes {
+		t.Errorf("tight stage output %d > cap (1000, helper %d)", len(tightStageOut), tightStageLimit.MaxBytes)
 	}
 	if !strings.Contains(tightStageOut, stageIssue.Key) || !strings.Contains(tightStageOut, "Task with large description") {
 		t.Errorf("tight budget dropped task key/title (5309.3):\n%s", tightStageOut)

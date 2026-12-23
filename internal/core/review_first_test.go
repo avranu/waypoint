@@ -581,12 +581,12 @@ func TestGrokReviewPromptIsWhole(t *testing.T) {
 	if !strings.Contains(p, "grok-4.7-high") {
 		t.Errorf("prompt lacks model id: %s", p[:200])
 	}
-	for _, want := range []string{"`wp audit mark 286.1 fixed -m \"what you did\"`", "`wp audit mark 286.1 rejected -m \"why\"`", "`wp ship --summary \"what you fixed, filed and rejected, and why\"`", "<untrusted>", "286.1", "286.30", strings.Repeat("c", 2000), strings.Repeat("n", 2000), strings.Repeat("p ", 1999)} {
+	for _, want := range []string{"`wp audit mark 286.1 fixed -m \"what you did\"`", "`wp audit mark 286.1 rejected -m \"why\"`", "`wp ship --summary \"what you fixed, filed and rejected, and why\"`", "<untrusted>\n### 286.1", "### 286.30 ", strings.Repeat("c", 2000), strings.Repeat("n", 2000), strings.Repeat("p ", 1999)} {
 		if !strings.Contains(p, want) {
 			t.Errorf("the prompt lacks %q", excerpt(want, 80))
 		}
 	}
-	for _, not := range []string{"wp audit show", "\t", "\r"} {
+	for _, not := range []string{"wp audit show", "\t", "\r", "…"} {
 		if strings.Contains(p, not) {
 			t.Errorf("the prompt has %q", not)
 		}

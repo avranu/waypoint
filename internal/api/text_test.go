@@ -257,10 +257,23 @@ func TestRelationNote(t *testing.T) {
 		{Kind: "blocks", Issue: core.IssueRef{Key: "WP-2", Title: "B"}, Status: "To Do"},
 	}
 	got := relatedText(rels, nil, time.Now())
-	for _, r := range rels {
-		for _, want := range []string{r.Issue.Key, r.Issue.Title, r.Status, relationNote(r)} {
-			if !strings.Contains(got, want) {
-				t.Errorf("relatedText missing %q:\n%s", want, got)
+	for _, r := range []struct {
+		rel  core.Relation
+		note string
+	}{
+		{rels[0], "blocks this"},
+		{rels[1], "waits on this"},
+	} {
+		var found string
+		for _, line := range strings.Split(got, "\n") {
+			if strings.Contains(line, r.rel.Issue.Key) {
+				found = line
+				break
+			}
+		}
+		for _, want := range []string{r.rel.Issue.Key, r.rel.Issue.Title, r.rel.Status, r.note} {
+			if !strings.Contains(found, want) {
+				t.Errorf("relatedText line for %s missing %q:\n%s", r.rel.Issue.Key, want, got)
 			}
 		}
 	}
@@ -292,33 +305,37 @@ func TestClipTitle(t *testing.T) {
 		name, in string
 		keep     []string
 		drop     []string
+		minLen   int
 	}{
 		{"first sentence", "I'd like a reports page to see token usage over time, per repo, per task, and how various things relate to that. For instance: tool calls, before/after a change.",
-			[]string{"reports page", "relate to that"}, []string{"For instance"}},
+			[]string{"reports page", "relate to that"}, []string{"For instance"}, 0},
 		{"keeps a question mark", "Similar to the reduce-approvals feature, can we implement any tools to help a repo determine how to reduce token usage? For instance, identifying repeated confusion.",
-			[]string{"reduce token usage?"}, []string{"For instance"}},
+			[]string{"reduce token usage?"}, []string{"For instance"}, 0},
 		{"abbreviation and version are no sentence end", "Waiting on small things, e.g. the wp.go flag in v0.2.1 that everyone keeps tripping over in practice, and then more of it. Second sentence here.",
-			[]string{"e.g.", "v0.2.1", "more of it"}, []string{"Second sentence"}},
-		{"no sentence end, cut at a word", long, []string{"word..."}, nil},
+			[]string{"e.g.", "v0.2.1", "more of it"}, []string{"Second sentence"}, 0},
+		{"no sentence end, cut at a word", long, []string{"word..."}, nil, titleMax - len("word")},
 		{"list number", "1. Add a reports page that shows token usage per repo over time." + more,
-			[]string{"1. Add a reports page", "over time"}, []string{"carry on"}},
+			[]string{"1. Add a reports page", "over time"}, []string{"carry on"}, 0},
 		{"title at the start", "Dr. Smith asked for a rebuilt runbook covering every region we run in." + more,
-			[]string{"Dr. Smith", "run in"}, []string{"carry on"}},
+			[]string{"Dr. Smith", "run in"}, []string{"carry on"}, 0},
 		{"dotted letters", "Rewrite the deployment runbook for the whole U.S. Army team so that every region can be rebuilt." + more,
-			[]string{"U.S. Army", "rebuilt"}, []string{"carry on"}},
+			[]string{"U.S. Army", "rebuilt"}, []string{"carry on"}, 0},
 		{"lower case carries on", "Rebuild the runbook for every region we run in. then write the migration and move them over." + more,
-			[]string{"then write the migration"}, []string{"carry on"}},
+			[]string{"then write the migration"}, []string{"carry on"}, 0},
 		{"ellipsis is no end", "Ship it to every region we run in today... Then write the migration and move them all over." + more,
-			[]string{"Then write the migration"}, []string{"carry on"}},
+			[]string{"Then write the migration"}, []string{"carry on"}, 0},
 		{"etc. can end a sentence", "Clean the caches, the logs, the temporary files, the old builds, etc." + more,
-			[]string{"etc..."}, []string{"carry on"}},
+			[]string{"etc..."}, []string{"carry on"}, 0},
 		{"a long token isn't lost", "See " + strings.Repeat("a", 200),
-			[]string{"See aaa"}, nil},
+			[]string{"See aaa"}, nil, titleMax},
 		{"only punctuation before a long token", ": " + strings.Repeat("a", 200),
-			[]string{": aaa"}, nil},
+			[]string{": aaa"}, nil, titleMax},
 	} {
 		got := clipTitle(c.in)
 		checkClipInvariants(c.name, c.in, got)
+		if trimmed := strings.TrimSuffix(got, "..."); c.minLen > 0 && len(trimmed) < c.minLen {
+			t.Errorf("%s: trimmed length %d < minLen %d (%q)", c.name, len(trimmed), c.minLen, got)
+		}
 		for _, k := range c.keep {
 			if !strings.Contains(got, k) {
 				t.Errorf("%s: missing %q in %q", c.name, k, got)

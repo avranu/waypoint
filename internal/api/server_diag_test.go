@@ -1,6 +1,7 @@
 package api
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,12 +108,22 @@ func TestServerJobText(t *testing.T) {
 	for _, want := range []string{
 		"forge sync", "every 10m", "144 runs", "2 skipped",
 		"4m ago", "warned", "repo sync failed", "2d2h ago",
-		"11-19 12:00", "11-20 10:00", "12",
+		"11-19 12:00",
 		"#7", "acme/app",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
+	}
+	var spanRow string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "11-20 10:00") {
+			spanRow = line
+			break
+		}
+	}
+	if wantCols := []string{"11-20", "10:00", "6", "6", "1", "12", "0", "3", "1m", "1m"}; !slices.Equal(strings.Fields(spanRow), wantCols) {
+		t.Errorf("hour row = %q (fields %v), want %v\nfull output:\n%s", spanRow, strings.Fields(spanRow), wantCols, out)
 	}
 	h.Job.RunningSince, h.Job.State, h.Job.LastCleanAt = at(2*time.Hour), "stuck", nil
 	if out := serverJobText(h, now); !strings.Contains(out, "2h00m") || !strings.Contains(out, "STUCK") {
@@ -185,9 +196,17 @@ func TestServerStatusTextHookDrops(t *testing.T) {
 	}
 	st.HookDrops = []core.HookDrop{{User: core.UserRef{ID: 2, Username: "ana"}, Machine: "box", Reason: "overflow", Event: "UserPromptSubmit", Dropped: 5, Last: now.Add(-3 * time.Hour)}}
 	out := serverStatusText(st, now)
-	for _, want := range []string{"Hook data dropped", "ana", "box", "overflow/UserPromptSubmit", "3h00m ago"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in:\n%s", want, out)
+	if !strings.Contains(out, "Hook data dropped") {
+		t.Errorf("missing header in:\n%s", out)
+	}
+	var dropRow string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "overflow/UserPromptSubmit") {
+			dropRow = line
+			break
 		}
+	}
+	if wantCols := []string{"ana", "box", "overflow/UserPromptSubmit", "5", "3h00m", "ago"}; !slices.Equal(strings.Fields(dropRow), wantCols) {
+		t.Errorf("hook drop row = %q (fields %v), want %v\nfull output:\n%s", dropRow, strings.Fields(dropRow), wantCols, out)
 	}
 }

@@ -166,7 +166,7 @@ func TestAuditShowListsARejectionsEvidenceAndModel(t *testing.T) {
 		Evidence: "a.go:12 takes mu\nb.go:3 too", DecidedModel: "claude-opus-5-5", DecidedEffort: "high", DecidedStrength: "at_least: opus is a stronger family than sonnet"}}}
 	out := a.text()
 	for _, want := range []string{
-		indentRest(a.Findings[0].Evidence, "         "),
+		"         Evidence: a.go:12 takes mu\n         b.go:3 too\n",
 		"claude-opus-5-5", "high", "at least", "opus is a stronger family than sonnet",
 	} {
 		if !strings.Contains(out, want) {

@@ -55,8 +55,26 @@ func TestGoalsAPI(t *testing.T) {
 	if !approvedFound || !suggestedFound || ov.UntracedAll == 0 || len(ov.Links) == 0 {
 		t.Errorf("goals overview: approved=%v suggested=%v untraced=%d links=%d", approvedFound, suggestedFound, ov.UntracedAll, len(ov.Links))
 	}
+	if code, b := agent.do("GET", "/api/v1/goals?project=WID&format=text", nil); code != 200 {
+		t.Fatalf("goals text: %d", code)
+	} else {
+		for _, want := range []string{"People find any widget in a second", "approved", "SUGGESTED", "Use Elasticsearch for widgets", "Gaps"} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("goals text lacks %q:\n%s", want, b)
+			}
+		}
+	}
 	if code := agent.json("GET", "/api/v1/goals/gaps?project=WID", nil, &ov); code != 200 {
 		t.Fatalf("gaps json: %d", code)
+	}
+	if code, b := agent.do("GET", "/api/v1/goals/gaps?project=WID&format=text", nil); code != 200 {
+		t.Fatalf("gaps text: %d", code)
+	} else {
+		for _, want := range []string{"Recolour the footer", fmt.Sprintf("link %d:", linkID), "anthropic/claude-opus-5-5", "Use Elasticsearch for widgets"} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("gaps text lacks %q:\n%s", want, b)
+			}
+		}
 	}
 	var strayFound, linkFound bool
 	for _, u := range ov.Untraced {
