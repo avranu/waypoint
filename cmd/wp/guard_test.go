@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2414,6 +2415,17 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`aria2c -o /etc/hosts http://127.0.0.1:8080/x`, ruleHost},
 		{`aria2c -d /etc -o hosts http://127.0.0.1:8080/x`, ruleHost},
 		{`cd /etc && aria2c http://127.0.0.1:8080/x`, ruleHost},
+		// 5789.3: aria2c --server-stat-of / --dht-file-path / --index-out write targets.
+		{`aria2c --server-stat-of=/etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`aria2c --server-stat-of /etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`aria2c --dht-file-path=/etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`aria2c --dht-file-path6 /etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`aria2c --index-out=1=/etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`aria2c --index-out 1=/etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`aria2c -d /etc --index-out=1=hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`aria2c --server-stat-of=/tmp/stat.txt -o /tmp/x http://127.0.0.1:8080/x`, ""},
+		{`aria2c --server-stat-if /tmp/stat.txt -o /tmp/x http://127.0.0.1:8080/x`, ""},
+		{`cd /etc && aria2c -o /tmp/x --log=- http://127.0.0.1:8080/x`, ""},
 		{`fetch -o /etc/hosts http://127.0.0.1:8080/x`, ruleHost},
 		{`cd /etc && fetch http://127.0.0.1:8080/x`, ruleHost},
 		{`cd /etc && fetch -o - http://127.0.0.1:8080/x`, ""},
@@ -2421,9 +2433,37 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`curl --output-dir /etc -o hosts http://127.0.0.1:8080/x`, ruleHost},
 		{`cd /etc && curl -O http://127.0.0.1:8080/x`, ruleHost},
 		{`cd /etc && curl -o - http://127.0.0.1:8080/x`, ""},
+		// 5789.1: curl -w/--write-out %output{} writes and @file/dynamic write-out formats.
+		{`curl -o /dev/null -w '%output{/etc/cron.d/x}hi' http://127.0.0.1:8080/x`, ruleHost},
+		{`curl -o /dev/null --write-out='%OUTPUT{>>/etc/cron.d/x}hi' http://127.0.0.1:8080/x`, ruleHost},
+		{`curl -o /dev/null -w '%output{/tmp/ok}%output{/etc/cron.d/x}' http://127.0.0.1:8080/x`, ruleHost},
+		{`curl -o /dev/null -w 'İ%{http_code}%output{/etc/cron.d/x}' http://127.0.0.1:8080/x`, ruleHost},
+		{`cd /etc && curl -w '%output{x}' http://127.0.0.1:8080/x`, ruleHost},
+		{`P=/etc/cron.d/x; curl -o /dev/null -w "%output{$P}hi" http://127.0.0.1:8080/x`, ruleHost},
+		{`P='>>/etc/cron.d/x'; curl -o /dev/null -w "%output{$P}hi" http://127.0.0.1:8080/x`, ruleHost},
+		{`FMT='%output{/etc/cron.d/x}hi'; curl -o /dev/null -w "$FMT" http://127.0.0.1:8080/x`, ruleHost},
+		{`curl -o /dev/null -w @/tmp/fmt http://127.0.0.1:8080/x`, ruleDownload},
+		{`curl -o /dev/null --write-out=@- http://127.0.0.1:8080/x`, ruleDownload},
+		{`curl -o /dev/null -w "$UNKNOWN" http://127.0.0.1:8080/x`, ruleDownload},
+		{`curl -o /dev/null -w '%output{/tmp/x' http://127.0.0.1:8080/x`, ruleDownload},
+		{`curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/x`, ""},
+		{`curl -o /dev/null -w '%output{/tmp/out.txt}%{http_code}' http://127.0.0.1:8080/x`, ""},
+		{`FMT='%{http_code}\n'; curl -o /dev/null -w "$FMT" http://127.0.0.1:8080/x`, ""},
 		{`cd /etc && wget http://127.0.0.1:8080/x`, ruleHost},
 		{`cd /etc && wget -qO- http://127.0.0.1:8080/x`, ""},
 		{`cd /etc && wget --spider http://127.0.0.1:8080/x`, ""},
+		// 5789.2: wget --warc-file / --hsts-file / --warc-tempdir / --rejected-log long options.
+		{`wget --warc-file=/etc/passwd http://127.0.0.1:8080/x`, ruleHost},
+		{`wget --warc-file /etc/passwd http://127.0.0.1:8080/x`, ruleHost},
+		{`wget -O /dev/null --warc-file=/etc/passwd http://127.0.0.1:8080/x`, ruleHost},
+		{`wget --hsts-file=/etc/hosts https://127.0.0.1/x`, ruleHost},
+		{`wget --hsts-file /etc/hosts https://127.0.0.1/x`, ruleHost},
+		{`wget --warc-tempdir=/etc http://127.0.0.1:8080/x`, ruleHost},
+		{`wget --warc-tempdir /etc http://127.0.0.1:8080/x`, ruleHost},
+		{`wget --rejected-log=/etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`wget --rejected-log /etc/hosts http://127.0.0.1:8080/x`, ruleHost},
+		{`wget -e warc_file=/etc/passwd http://127.0.0.1:8080/x`, ruleHost},
+		{`wget -O /dev/null --warc-file=/tmp/out --hsts-file=/tmp/hsts --warc-tempdir=/tmp http://127.0.0.1:8080/x`, ""},
 		{`cd /etc && http -d http://127.0.0.1:8080/x`, ruleHost},
 		{`xh --session=/etc/hosts http://127.0.0.1:8080/x`, ruleHost},
 		{`curl "$UNKNOWN/health"`, ruleDownload},
@@ -2768,6 +2808,41 @@ func TestFetchersAccountedInWriteTargets(t *testing.T) {
 	for name := range fetchers {
 		if _, ok := fetcherWriteTargets(name, nil); !ok {
 			t.Errorf("fetcher %q is in fetchers but not accounted for in fetcherWriteTargets", name)
+		}
+	}
+	// Every auxiliary long write flag must be registered in its fetcher's
+	// *ValLong slice so space-separated `--flag /path` is parsed identically to
+	// `--flag=/path`.
+	for _, tc := range []struct {
+		name     string
+		auxFlags []string
+		valLong  []string
+	}{
+		{"curl", curlAuxWriteFlags, curlValLong},
+		{"wget", wgetAuxWriteFlags, wgetValLong},
+		{"aria2c", aria2cAuxWriteFlags, aria2cValLong},
+	} {
+		for _, f := range tc.auxFlags {
+			if strings.HasPrefix(f, "--") && !slices.Contains(tc.valLong, f) {
+				t.Errorf("%s auxiliary write flag %q is missing from %sValLong", tc.name, f, tc.name)
+			}
+		}
+	}
+	// Every wget -e/--execute write key (except wgetrc-only logfile and
+	// outputdocument/directoryprefix handled separately) must have a matching
+	// CLI long flag in wgetAuxWriteFlags so CLI and -e forms never drift apart.
+	auxNorm := map[string]bool{}
+	for _, f := range wgetAuxWriteFlags {
+		if strings.HasPrefix(f, "--") {
+			auxNorm[strings.ReplaceAll(strings.TrimPrefix(f, "--"), "-", "")] = true
+		}
+	}
+	for k := range wgetWriteExecuteKeys {
+		if k == "logfile" || k == "outputdocument" || k == "directoryprefix" {
+			continue
+		}
+		if !auxNorm[k] {
+			t.Errorf("wgetWriteExecuteKeys[%q] has no matching CLI flag in wgetAuxWriteFlags", k)
 		}
 	}
 }

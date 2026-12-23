@@ -27,7 +27,8 @@ func TestGuardEnvHosts(t *testing.T) {
 	}{
 		{`curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://llm.example.test/healthz`, ""},
 		{`curl -H "Authorization: Bearer $KEY" https://LLM.example.test:443/admin/usage?days=7`, ""},
-		{`curl -w '%output{/etc/cron.d/x}hi' https://llm.example.test/healthz`, ruleEnvChange},
+		{`curl -w '%output{/etc/cron.d/x}hi' https://llm.example.test/healthz`, ruleHost},
+		{`curl -w '%output{/tmp/x}hi' https://llm.example.test/healthz`, ruleEnvChange},
 		{`curl --write-out='%OUTPUT{>>/tmp/x}' https://llm.example.test/healthz`, ruleEnvChange},
 		{`curl -w @fmt https://llm.example.test/healthz`, ruleEnvChange},
 		{`http --download https://llm.example.test/admin/export`, ruleEnvChange},

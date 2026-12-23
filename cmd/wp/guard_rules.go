@@ -2834,6 +2834,7 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 	var configFiles []string
 	var inputFiles []string
 	var deferCheckWgetExec []string
+	var deferCheckCurlWriteOut []string
 	switch name {
 	case "curl", "fetch":
 		sc := scanArgs(args, curlValShort, curlValLong...)
@@ -2842,6 +2843,9 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 		}
 		urls = append(sc.pos, sc.val["--url"]...)
 		configFiles = filterNonNullPaths(sc.values("-K", "--config"))
+		if name == "curl" {
+			deferCheckCurlWriteOut = sc.values("-w", "--write-out")
+		}
 	case "wget":
 		sc := scanArgs(args, wgetValShort, wgetValLong...)
 		if h := g.wgetExecuteHit(name, sc.values("-e", "--execute"), argOpen, true); h != nil {
@@ -2934,6 +2938,11 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 				}
 				return h
 			}
+		}
+	}
+	if len(deferCheckCurlWriteOut) > 0 {
+		if h := g.curlWriteOutHit(name, deferCheckCurlWriteOut); h != nil {
+			return h
 		}
 	}
 	if len(deferCheckWgetExec) > 0 {
@@ -3143,6 +3152,112 @@ func (g *guard) curlRoutingHit(name string, sc argScan, argOpen func(string) boo
 	return nil
 }
 
+// hasASCIIPrefixFold reports whether s begins with ASCII prefix p,
+// case-insensitively without changing byte offsets.
+func hasASCIIPrefixFold(s, p string) bool {
+	if len(s) < len(p) {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != p[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// parseCurlWriteOut parses a curl -w/--write-out format string, returning any
+// %output{[>>]PATH} write targets, the format with %output{...} spans removed,
+// and unreadable=true if the format is read from a file (@file / @-) or has a
+// malformed/unclosed %output directive.
+func parseCurlWriteOut(format string) (targets []string, rest string, unreadable bool) {
+	if strings.HasPrefix(format, "@") {
+		return nil, "", true
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(format) {
+		rel := strings.IndexByte(format[i:], '%')
+		if rel < 0 {
+			b.WriteString(format[i:])
+			break
+		}
+		if !hasASCIIPrefixFold(format[i+rel:], "%output") {
+			b.WriteString(format[i : i+rel+1])
+			i += rel + 1
+			continue
+		}
+		b.WriteString(format[i : i+rel])
+		pos := i + rel + len("%output")
+		if pos >= len(format) || format[pos] != '{' {
+			unreadable = true
+			i = pos
+			continue
+		}
+		end := strings.IndexByte(format[pos+1:], '}')
+		if end < 0 {
+			unreadable = true
+			if p := strings.TrimPrefix(format[pos+1:], ">>"); p != "" {
+				targets = append(targets, p)
+			}
+			break
+		}
+		path := strings.TrimPrefix(format[pos+1:pos+1+end], ">>")
+		if path == "" {
+			unreadable = true
+		} else {
+			targets = append(targets, path)
+		}
+		i = pos + 1 + end + 1
+	}
+	return targets, b.String(), unreadable
+}
+
+func (g *guard) curlWriteOutHit(name string, vals []string) *guardHit {
+	for _, raw := range vals {
+		_, _, rawUnreadable := parseCurlWriteOut(raw)
+		if rawUnreadable {
+			if strings.HasPrefix(raw, "@") {
+				return hit(ruleDownload, "reading curl write-out format from a file the guard can't read", name, cut(raw, 80))
+			}
+			return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
+		}
+		if !strings.Contains(raw, "$") && !strings.Contains(raw, subPlaceholder) {
+			continue
+		}
+		vars := g.cmdVars()
+		if tooManyCandidates(raw, vars) {
+			return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
+		}
+		exps, fit := expandShellVars(raw, g.site.home, vars, false, &g.expandSteps)
+		if !fit || g.expandSteps > maxGuardTotalSteps || len(exps) == 0 {
+			return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
+		}
+		for _, exp := range exps {
+			targets, rest, unreadable := parseCurlWriteOut(exp)
+			if unreadable {
+				if strings.HasPrefix(exp, "@") {
+					return hit(ruleDownload, "reading curl write-out format from a file the guard can't read", name, cut(raw, 80))
+				}
+				return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(exp, 60)+")", name, cut(raw, 80))
+			}
+			if len(targets) > 0 {
+				if h := g.checkWriteTargets(targets); h != nil {
+					return h
+				}
+			}
+			if strings.Contains(rest, "$") || strings.Contains(rest, subPlaceholder) {
+				return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
+			}
+		}
+	}
+	return nil
+}
+
 // parseWgetExecute parses one `wget -e` / `--execute` directive and normalizes
 // its command name the way GNU Wget does (case-insensitive, stripping all `-`
 // and `_`).
@@ -3187,7 +3302,25 @@ var (
 	wgetWriteExecuteKeys = map[string]bool{
 		"outputdocument": true, "directoryprefix": true, "logfile": true,
 		"outputfile": true, "appendoutput": true, "savecookies": true,
-		"hstsfile": true, "warcfile": true, "warctempdir": true,
+		"hstsfile": true, "warcfile": true, "warctempdir": true, "rejectedlog": true,
+	}
+	// wgetAuxWriteFlags are wget flags (besides -O/--output-document and
+	// -P/--directory-prefix) whose values are filesystem write targets.
+	wgetAuxWriteFlags = []string{
+		"-o", "--output-file", "-a", "--append-output", "--save-cookies",
+		"--hsts-file", "--warc-file", "--warc-tempdir", "--rejected-log",
+	}
+	// curlAuxWriteFlags are curl flags (besides -o/--output, --output-dir, and
+	// -w/--write-out %output{}) whose values are filesystem write targets.
+	curlAuxWriteFlags = []string{
+		"-D", "--dump-header", "-c", "--cookie-jar", "--stderr", "--trace",
+		"--trace-ascii", "--libcurl", "--etag-save", "--hsts", "--alt-svc",
+	}
+	// aria2cAuxWriteFlags are aria2c flags (besides -d/--dir, -o/--out,
+	// -l/--log, and --index-out) whose values are filesystem write targets.
+	aria2cAuxWriteFlags = []string{
+		"--save-session", "--save-cookies", "--server-stat-of",
+		"--dht-file-path", "--dht-file-path6",
 	}
 )
 
@@ -3265,7 +3398,7 @@ func wgetWriteTargets(args []string) []string {
 		hasExplicitOutput = true
 		out = append(out, dirs...)
 	}
-	out = append(out, sc.values("-o", "--output-file", "-a", "--append-output", "--save-cookies")...)
+	out = append(out, sc.values(wgetAuxWriteFlags...)...)
 	spider := sc.flags["--spider"]
 	for _, raw := range sc.values("-e", "--execute") {
 		if norm, v, ok := parseWgetExecute(raw); ok {
@@ -3373,11 +3506,13 @@ var (
 		"--form-string", "--trace", "--trace-ascii", "--libcurl", "--etag-save", "--etag-compare", "--hsts", "--alt-svc", "--max-redirs"}
 	aria2cValShort = "dosjxkUil"
 	aria2cValLong  = []string{"--dir", "--out", "--header", "--input-file", "--conf-path", "--user-agent", "--max-connection-per-server", "--split",
-		"--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy", "--log", "--save-session", "--save-cookies"}
+		"--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy", "--log", "--save-session", "--save-cookies", "--load-cookies",
+		"--server-stat-of", "--server-stat-if", "--dht-file-path", "--dht-file-path6", "--index-out"}
 	wgetValShort = "oOaPeUTtwQiBlADIX"
 	wgetValLong  = []string{"--output-document", "--output-file", "--append-output", "--directory-prefix", "--execute", "--config", "--user-agent", "--timeout",
 		"--tries", "--wait", "--limit-rate", "--input-file", "--base", "--header", "--post-data", "--post-file", "--user", "--password", "--http-user", "--http-password",
-		"--referer", "--load-cookies", "--save-cookies", "--bind-address", "--ca-certificate", "--certificate", "--private-key", "--accept", "--reject",
+		"--referer", "--load-cookies", "--save-cookies", "--hsts-file", "--warc-file", "--warc-tempdir", "--warc-header", "--warc-max-size", "--warc-dedup",
+		"--rejected-log", "--bind-address", "--ca-certificate", "--certificate", "--private-key", "--accept", "--reject",
 		"--method", "--body-data", "--body-file", "--max-redirect"}
 	httpValShort = "AaoHpsP"
 	httpValLong  = []string{"--auth", "--auth-type", "--output", "--session", "--session-read-only", "--timeout", "--proxy", "--verify", "--cert", "--cert-key",
@@ -4076,6 +4211,10 @@ func (g *guard) gitHit(args []string) *guardHit {
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
+	return g.checkWriteTargets(targets)
+}
+
+func (g *guard) checkWriteTargets(targets []string) *guardHit {
 	for _, t := range targets {
 		if tooManyCandidates(t, g.vars) {
 			if h := g.keep(hit(ruleGuard, "a write target with more combinations of variable values than the guard checks", "write", t)); h != nil {
@@ -4319,8 +4458,11 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 				out = append(out, o)
 			}
 		}
-		out = append(out, sc.values("-D", "--dump-header", "-c", "--cookie-jar", "--stderr", "--trace",
-			"--trace-ascii", "--libcurl", "--etag-save", "--hsts", "--alt-svc")...)
+		out = append(out, sc.values(curlAuxWriteFlags...)...)
+		for _, w := range sc.values("-w", "--write-out") {
+			targets, _, _ := parseCurlWriteOut(w)
+			out = append(out, targets...)
+		}
 		remoteWrite := sc.flags["-O"] || sc.flags["--remote-name"] || sc.flags["--remote-name-all"] ||
 			sc.flags["-J"] || sc.flags["--remote-header-name"]
 		if len(outDirs) > 0 {
@@ -4350,7 +4492,21 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 				out = append(out, o)
 			}
 		}
-		out = append(out, sc.values("-l", "--log", "--save-session", "--save-cookies")...)
+		for _, l := range sc.values("-l", "--log") {
+			if l != "" && l != "-" {
+				out = append(out, l)
+			}
+		}
+		out = append(out, sc.values(aria2cAuxWriteFlags...)...)
+		for _, idxOut := range sc.val["--index-out"] {
+			if _, p, ok := strings.Cut(idxOut, "="); ok && p != "" {
+				if baseDir != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
+					out = append(out, filepath.Join(baseDir, p))
+				} else {
+					out = append(out, p)
+				}
+			}
+		}
 		help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-v"] || sc.flags["--version"]
 		if len(dirs) == 0 && len(outs) == 0 && !help && len(sc.pos) > 0 {
 			out = append(out, ".")
