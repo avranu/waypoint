@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 )
 
@@ -254,7 +255,8 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
 	rows, err := s.db.R.QueryContext(ctx, `
 		SELECT b.state, b.wait, coalesce(b.wait_at, 0), b.updated_at, b.cli_limits, b.fault_until,
-			CASE WHEN p.armed_at IS NOT NULL THEN 1 ELSE 0 END
+			CASE WHEN p.armed_at IS NOT NULL THEN 1 ELSE 0 END,
+			b.needs_person_reason_kind, b.needs_person_trigger_site, p.id, p.repo, p.number
 		FROM babysits b
 		JOIN pull_requests p ON p.id = b.pr_id
 		WHERE b.ended_at IS NULL
@@ -265,12 +267,60 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	if err != nil {
 		return out, err
 	}
+	type triggerAgg struct {
+		reasonKind  string
+		triggerSite string
+		category    string
+		count24h    int
+		distinctPRs map[int64]bool
+		activePRs   map[int64]bool
+		samplePRs   []string
+		seenSample  map[string]bool
+		sampleWait  string
+	}
+	triggersByKey := map[string]*triggerAgg{}
+	ensureTrigger := func(reasonKind, triggerSite, wait string) *triggerAgg {
+		rk := strings.TrimSpace(reasonKind)
+		if rk == "" {
+			rk, _ = needsperson.ClassifyBabysitWait(wait)
+		}
+		cat := needsperson.CategoryFor(rk)
+		ts := strings.TrimSpace(triggerSite)
+		key := rk + "\x00" + ts
+		agg, ok := triggersByKey[key]
+		if !ok {
+			agg = &triggerAgg{
+				reasonKind:  rk,
+				triggerSite: ts,
+				category:    cat,
+				distinctPRs: map[int64]bool{},
+				activePRs:   map[int64]bool{},
+				seenSample:  map[string]bool{},
+			}
+			triggersByKey[key] = agg
+		}
+		if agg.sampleWait == "" && strings.TrimSpace(wait) != "" {
+			agg.sampleWait = excerpt(strings.TrimSpace(wait), 160)
+		}
+		return agg
+	}
+	addSamplePR := func(agg *triggerAgg, repo string, number int) {
+		if len(agg.samplePRs) >= 5 {
+			return
+		}
+		label := fmt.Sprintf("%s#%d", repo, number)
+		if !agg.seenSample[label] {
+			agg.seenSample[label] = true
+			agg.samplePRs = append(agg.samplePRs, label)
+		}
+	}
+
 	pausedCLISet := map[string]bool{}
 	for rows.Next() {
-		var state, wait, cliLimitsRaw string
-		var waitAt, updatedAt, faultUntil int64
-		var armedInt int
-		if scanErr := rows.Scan(&state, &wait, &waitAt, &updatedAt, &cliLimitsRaw, &faultUntil, &armedInt); scanErr != nil {
+		var state, wait, cliLimitsRaw, npReason, npSite, repo string
+		var waitAt, updatedAt, faultUntil, prID int64
+		var armedInt, number int
+		if scanErr := rows.Scan(&state, &wait, &waitAt, &updatedAt, &cliLimitsRaw, &faultUntil, &armedInt, &npReason, &npSite, &prID, &repo, &number); scanErr != nil {
 			_ = rows.Close()
 			return out, scanErr
 		}
@@ -283,6 +333,10 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 		}
 		if state == BabysitNeedsPerson {
 			out.NeedsPerson++
+			agg := ensureTrigger(npReason, npSite, wait)
+			agg.activePRs[prID] = true
+			agg.distinctPRs[prID] = true
+			addSamplePR(agg, repo, number)
 		}
 		if faultUntil > nowMS {
 			out.FaultBackoff++
@@ -363,6 +417,85 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	}
 
 	cutoff24hMS := nowMS - (24 * time.Hour).Milliseconds()
+
+	// Aggregate needs_person transitions over the last 24h so recurring
+	// automation gaps surface in periodic health reviews (WP-2734).
+	npArgs := append([]any{BabysitNeedsPerson, cutoff24hMS}, args...)
+	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
+	npRows, npErr := s.db.R.QueryContext(ctx, `
+		SELECT bw.pr_id, bw.wait, bw.reason_kind, bw.trigger_site, p.repo, p.number
+		FROM babysit_waits bw
+		JOIN pull_requests p ON p.id = bw.pr_id
+		WHERE bw.state = ? AND bw.at >= ?
+			AND `+repoFilter+`
+		ORDER BY bw.at DESC`,
+		npArgs...,
+	)
+	if npErr != nil {
+		return out, npErr
+	}
+	for npRows.Next() {
+		var prID int64
+		var wait, rk, ts, repo string
+		var number int
+		if scanErr := npRows.Scan(&prID, &wait, &rk, &ts, &repo, &number); scanErr != nil {
+			_ = npRows.Close()
+			return out, scanErr
+		}
+		agg := ensureTrigger(rk, ts, wait)
+		agg.count24h++
+		agg.distinctPRs[prID] = true
+		addSamplePR(agg, repo, number)
+		out.NeedsPerson24h++
+		if agg.category == needsperson.CategoryAutomationGap {
+			out.NeedsPersonGap24h++
+		}
+	}
+	if npErr := npRows.Err(); npErr != nil {
+		_ = npRows.Close()
+		return out, npErr
+	}
+	_ = npRows.Close()
+
+	if len(triggersByKey) > 0 {
+		out.NeedsPersonTriggers = make([]periodicreview.NeedsPersonTrigger, 0, len(triggersByKey))
+		for _, agg := range triggersByKey {
+			out.NeedsPersonTriggers = append(out.NeedsPersonTriggers, periodicreview.NeedsPersonTrigger{
+				ReasonKind:  agg.reasonKind,
+				TriggerSite: agg.triggerSite,
+				Category:    agg.category,
+				Count24h:    agg.count24h,
+				DistinctPRs: len(agg.distinctPRs),
+				ActivePRs:   len(agg.activePRs),
+				SamplePRs:   agg.samplePRs,
+				SampleWait:  agg.sampleWait,
+			})
+		}
+		slices.SortFunc(out.NeedsPersonTriggers, func(a, b periodicreview.NeedsPersonTrigger) int {
+			aGap := a.Category == needsperson.CategoryAutomationGap
+			bGap := b.Category == needsperson.CategoryAutomationGap
+			if aGap != bGap {
+				if aGap {
+					return -1
+				}
+				return 1
+			}
+			if c := stdcmp.Compare(b.Count24h, a.Count24h); c != 0 {
+				return c
+			}
+			if c := stdcmp.Compare(b.ActivePRs, a.ActivePRs); c != 0 {
+				return c
+			}
+			if c := stdcmp.Compare(a.ReasonKind, b.ReasonKind); c != 0 {
+				return c
+			}
+			return stdcmp.Compare(a.TriggerSite, b.TriggerSite)
+		})
+		if len(out.NeedsPersonTriggers) > 10 {
+			out.NeedsPersonTriggers = out.NeedsPersonTriggers[:10]
+		}
+	}
+
 	gaveUpArgs := append([]any{BabysitGaveUp, cutoff24hMS}, args...)
 	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
 	if err := s.db.R.QueryRowContext(ctx, `

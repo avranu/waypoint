@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
@@ -189,7 +190,8 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		case heldAsked:
 			return s.heldWait(ctx, b, pr, r)
 		case heldUnasked:
-			s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)))
+			s.setNeedsPerson(ctx, b, pr, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)),
+				needsperson.ReasonProtectedFilesReqFailed, needsperson.SiteHeldWaitUnasked)
 		default:
 			return false
 		}
@@ -219,7 +221,8 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			s.saveRounds(ctx, b)
 			return false
 		}
-		s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)))
+		s.setNeedsPerson(ctx, b, pr, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)),
+			needsperson.ReasonProtectedFilesApproval, needsperson.SiteHeldWaitAsked)
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, b.Wait)
 			s.nudgeLine(ctx, pr)

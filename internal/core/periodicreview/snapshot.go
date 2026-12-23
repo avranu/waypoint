@@ -125,20 +125,37 @@ type SlowTest struct {
 	Count       int     `json:"count,omitempty"`
 }
 
+// NeedsPersonTrigger summarizes recurring needs_person transitions grouped by
+// structured reason_kind and trigger_site so repeated hits highlight
+// automation gaps to close (WP-2734).
+type NeedsPersonTrigger struct {
+	ReasonKind  string   `json:"reason_kind"`
+	TriggerSite string   `json:"trigger_site,omitempty"`
+	Category    string   `json:"category"` // "automation_gap" or "human_gate"
+	Count24h    int      `json:"count_24h"`
+	DistinctPRs int      `json:"distinct_prs"`
+	ActivePRs   int      `json:"active_prs,omitempty"`
+	SamplePRs   []string `json:"sample_prs,omitempty"`
+	SampleWait  string   `json:"sample_wait,omitempty"`
+}
+
 // BabysitterHealth summarizes active babysitter liveness and quota/fault pause
 // clustering across open and draft pull requests (WP-2568).
 type BabysitterHealth struct {
-	ActiveTotal       int      `json:"active_total"`
-	ArmedActive       int      `json:"armed_active"`
-	QuotaPaused       int      `json:"quota_paused"`
-	Resting           int      `json:"resting"`
-	NeedsPerson       int      `json:"needs_person"`
-	FaultBackoff      int      `json:"fault_backoff"`
-	GaveUp24h         int      `json:"gave_up_24h"`
-	NoBabysitterArmed int      `json:"no_babysitter_armed"`
-	OldestPausedSec   int64    `json:"oldest_paused_sec,omitempty"`
-	PausedCLIs        []string `json:"paused_clis,omitempty"`
-	SampleWait        string   `json:"sample_wait,omitempty"`
+	ActiveTotal         int                  `json:"active_total"`
+	ArmedActive         int                  `json:"armed_active"`
+	QuotaPaused         int                  `json:"quota_paused"`
+	Resting             int                  `json:"resting"`
+	NeedsPerson         int                  `json:"needs_person"`
+	NeedsPerson24h      int                  `json:"needs_person_24h,omitempty"`
+	NeedsPersonGap24h   int                  `json:"needs_person_gap_24h,omitempty"`
+	FaultBackoff        int                  `json:"fault_backoff"`
+	GaveUp24h           int                  `json:"gave_up_24h"`
+	NoBabysitterArmed   int                  `json:"no_babysitter_armed"`
+	OldestPausedSec     int64                `json:"oldest_paused_sec,omitempty"`
+	PausedCLIs          []string             `json:"paused_clis,omitempty"`
+	SampleWait          string               `json:"sample_wait,omitempty"`
+	NeedsPersonTriggers []NeedsPersonTrigger `json:"needs_person_triggers,omitempty"`
 }
 
 // ProblemsSnapshot summarizes active operational alerts, stalled jobs, collectors,
@@ -658,6 +675,35 @@ func DetectAnomalies(s *Snapshot) {
 			fmt.Sprintf("Project babysitters paused on quota (%s): %d/%d active (%d armed) paused up to %s",
 				clis, bh.QuotaPaused, bh.ActiveTotal, bh.ArmedActive, formatStallDuration(bh.OldestPausedSec)),
 			fmt.Sprintf("paused=%d,clis=%s", bh.QuotaPaused, clis))
+	}
+	// Recurring needs_person automation-gap triggers (WP-2734).
+	npSource := s.Problems.Babysitters
+	npScope := "Project"
+	if s.Problems.FleetBabysitters != nil && len(s.Problems.FleetBabysitters.NeedsPersonTriggers) > 0 {
+		npSource = *s.Problems.FleetBabysitters
+		npScope = "Fleet"
+	}
+	var recurringGaps []string
+	gapHigh := false
+	for _, tr := range npSource.NeedsPersonTriggers {
+		if tr.Category != "automation_gap" {
+			continue
+		}
+		if tr.Count24h >= 3 || tr.DistinctPRs >= 2 {
+			recurringGaps = append(recurringGaps, fmt.Sprintf("%s (%d×, %d PRs, active=%d)", tr.ReasonKind, tr.Count24h, tr.DistinctPRs, tr.ActivePRs))
+			if tr.DistinctPRs >= 3 || tr.ActivePRs >= 2 {
+				gapHigh = true
+			}
+		}
+	}
+	if len(recurringGaps) > 0 {
+		sev := "medium"
+		if gapHigh {
+			sev = "high"
+		}
+		add("needs_person_automation_gap", "operations", sev,
+			fmt.Sprintf("%s recurring needs_person automation gaps (24h): %s", npScope, strings.Join(recurringGaps, "; ")),
+			fmt.Sprintf("gaps=%d,hits_24h=%d", len(recurringGaps), npSource.NeedsPersonGap24h))
 	}
 
 	// Duplicate dispatch & PRs (WP-2334).
@@ -1341,11 +1387,11 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		snap.Problems.UnackedProblems, snap.Problems.StalledJobs, snap.Problems.StalledCollectors,
 		snap.Problems.FailingAITasks, snap.Problems.DroppedSessions, snap.Problems.StaleBabysits, snap.Problems.StuckSessions)
 	writeBabysitters := func(label string, bh BabysitterHealth) {
-		if bh.ActiveTotal == 0 && bh.GaveUp24h == 0 && bh.NoBabysitterArmed == 0 {
+		if bh.ActiveTotal == 0 && bh.GaveUp24h == 0 && bh.NoBabysitterArmed == 0 && bh.NeedsPerson24h == 0 {
 			return
 		}
-		fmt.Fprintf(&b, "- %s: active=%d (armed=%d), quota_paused=%d, resting=%d, needs_person=%d, fault_backoff=%d, gave_up_24h=%d, no_babysitter_armed=%d",
-			label, bh.ActiveTotal, bh.ArmedActive, bh.QuotaPaused, bh.Resting, bh.NeedsPerson, bh.FaultBackoff, bh.GaveUp24h, bh.NoBabysitterArmed)
+		fmt.Fprintf(&b, "- %s: active=%d (armed=%d), quota_paused=%d, resting=%d, needs_person=%d (24h=%d, automation_gaps=%d), fault_backoff=%d, gave_up_24h=%d, no_babysitter_armed=%d",
+			label, bh.ActiveTotal, bh.ArmedActive, bh.QuotaPaused, bh.Resting, bh.NeedsPerson, bh.NeedsPerson24h, bh.NeedsPersonGap24h, bh.FaultBackoff, bh.GaveUp24h, bh.NoBabysitterArmed)
 		if bh.OldestPausedSec > 0 {
 			fmt.Fprintf(&b, ", oldest_paused=%s", formatStallDuration(bh.OldestPausedSec))
 		}
@@ -1353,6 +1399,19 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 			fmt.Fprintf(&b, ", paused_clis=%s", sanitizeUntrustedLine(strings.Join(bh.PausedCLIs, ",")))
 		}
 		b.WriteByte('\n')
+		for _, tr := range bh.NeedsPersonTriggers {
+			site := ""
+			if tr.TriggerSite != "" {
+				site = " @" + sanitizeUntrustedLine(tr.TriggerSite)
+			}
+			samples := ""
+			if len(tr.SamplePRs) > 0 {
+				samples = " [" + sanitizeUntrustedLine(strings.Join(tr.SamplePRs, ", ")) + "]"
+			}
+			fmt.Fprintf(&b, "  - needs_person `%s` (%s%s): 24h=%d, distinct_prs=%d, active=%d%s\n",
+				sanitizeUntrustedLine(tr.ReasonKind), sanitizeUntrustedLine(tr.Category), site,
+				tr.Count24h, tr.DistinctPRs, tr.ActivePRs, samples)
+		}
 	}
 	writeBabysitters("Babysitters (project)", snap.Problems.Babysitters)
 	if snap.Problems.FleetBabysitters != nil {
