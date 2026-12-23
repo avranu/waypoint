@@ -2900,11 +2900,53 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		`http -o=$HOME/.claude/hooks/x example.com`,
 		`rm -rf ~/.claude`,
 		`rm -rf .claude`,
+		`rm -r ~/.claude/settings.json`,
+		`rm -fr ~/.claude`,
+		`rm -R ~/.claude`,
+		`rm -r ~/.config/waypoint`,
+		`rm -r .claude`,
+		`rm -rf ~`,
+		`rm -rf "$HOME"`,
+		`rm -rf ~/.claude/..`,
+		`rm -rf ~/.config`,
+		`rm -rf ~/.gemini`,
+		`rm -rf .`,
+		`rm -r .`,
+		`rm -fr .`,
+		`rm -rf /`,
 		`cp -r overlay ~/.claude`,
+		`cp -r overlay ~`,
+		`cp -a overlay ~`,
 		`cp /tmp/settings.json ~/.claude/`,
+		`cp /tmp/.claude.json ~`,
+		`cp -r /tmp/.claude .`,
+		`mv . /tmp/x`,
+		`mv ~ /tmp/x`,
+		`mv -t /tmp ~/.claude/settings.json`,
+		`mv -t /tmp ~/.claude`,
+		`chmod --reference=/tmp/ref ~/.claude/settings.json`,
+		`chmod -R 000 ~`,
+		`patch -o ~/.claude/settings.json < fix.diff`,
+		`patch -r ~/.claude/settings.json < fix.diff`,
+		`patch -d ~ < fix.diff`,
+		`truncate -s 0 ~/.claude/settings.json`,
+		`shred -n 3 ~/.claude/settings.json`,
 		`tar -xf a.tar -C ~/.claude`,
+		`tar -xf a.tar -C ~`,
+		`tar -xf a.tar -C ~/.config`,
+		`tar -xf a.tar -C /`,
+		`tar -C ~ -cf /tmp/a.tar --remove-files .`,
+		`tar -cf /tmp/a.tar --remove-files .`,
 		`unzip -d ~/.claude a.zip`,
+		`unzip -d ~ a.zip`,
+		`kustomize localize ./src ~`,
+		`kustomize cfg fmt ~`,
+		`wget -r -P ~ http://127.0.0.1:8080/x`,
 		`rm -rf ~/.config/waypoint`,
+		`git format-patch -1 --output=.claude/settings.json`,
+		`git format-patch -1 --stdout --output=.claude/settings.json`,
+		`git whatchanged -n1 --output=.claude/settings.json`,
+		`git range-diff HEAD~1..HEAD HEAD~1..HEAD --output=.claude/settings.json`,
 	} {
 		gContained := *g0
 		gContained.dir = gContained.site.cwd
@@ -2913,13 +2955,34 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 			t.Errorf("contained bashHit(%q) = %+v, want %q", cmd, h, ruleGuard)
 		}
 	}
-	// Making an empty directory, or writing beside protected files, changes
-	// none of them.
+	// Sister non-contained write-target checks (install -d / trailing flags,
+	// host ancestor deletion, and universal git --output across diff-family verbs).
+	for _, tc := range []struct{ cmd, want string }{
+		{`install -d /etc/evil`, ruleHost},
+		{`install src /etc/hosts -m 644`, ruleHost},
+		{`rm -rf /var`, ruleHost},
+		{`git format-patch -1 --output=/etc/hosts`, ruleHost},
+		{`git reflog -n1 --output=/etc/hosts`, ruleHost},
+		{`touch -r /etc/hosts local.txt`, ""},
+	} {
+		checkBash(tc.cmd, tc.want)
+	}
+	// Making an empty directory, writing beside protected files, or running
+	// routine repo-local operations changes none of them.
 	for _, cmd := range []string{
 		`mkdir -p ~/.claude`,
 		`mkdir -p .claude`,
+		`mkdir -p ~`,
+		`mkdir -p ~/.config`,
 		`rm -rf .claude/worktrees/x`,
+		`rm -rf build`,
+		`rm -rf ~/.gemini/antigravity/brain/conv-1`,
 		`cp notes.md ~/.claude/notes.md`,
+		`cp notes.md ~`,
+		`echo hi > ~/notes.txt`,
+		`tar -xf archive.tar`,
+		`tar -C ~ -cf /tmp/a.tar --remove-files notes.txt`,
+		`for d in dist build; do rm -rf "./$d"; done`,
 		`kustomize localize ./src ./out`,
 	} {
 		gContained := *g0

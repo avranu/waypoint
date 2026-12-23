@@ -2606,7 +2606,7 @@ func outputValues(sc argScan) []string {
 //   - edit, create: the kustomization file in the current directory
 //   - cfg, fn: positional directories, which are rewritten in place, and the
 //     `--dest` and `--results-dir` outputs
-func kustomizeWriteTargets(args []string) []string {
+func kustomizeWriteTargets(args []string) []writeTarget {
 	idx := slices.IndexFunc(args, func(a string) bool {
 		switch a {
 		case "build", "localize", "edit", "create", "cfg", "fn":
@@ -2620,20 +2620,21 @@ func kustomizeWriteTargets(args []string) []string {
 	rest := args[idx+1:]
 	switch args[idx] {
 	case "build":
-		return outputValues(scanArgs(rest, "oe", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command"))
+		return directTargets(outputValues(scanArgs(rest, "oe", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")))
 	case "localize":
 		// --scope is localize's only flag that takes a value; kustomize
 		// refuses flags it doesn't know.
 		sc := scanArgs(rest, "", "--scope")
 		if len(sc.pos) >= 2 {
-			return sc.pos[1:2]
+			return modeTargets(writeSubtree, sc.pos[1:2])
 		}
-		return []string{"."}
+		return []writeTarget{{path: ".", mode: writeSubtree}}
 	case "edit", "create":
-		return []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
+		return directTargets([]string{"kustomization.yaml", "kustomization.yml", "Kustomization"})
 	default: // cfg, fn
 		sc := scanArgs(rest, "e", "--dest", "--results-dir")
-		return append(append([]string{"."}, sc.pos...), sc.values("--dest", "--results-dir")...)
+		paths := append(append([]string{"."}, sc.pos...), sc.values("--dest", "--results-dir")...)
+		return modeTargets(writeSubtree, paths)
 	}
 }
 
@@ -3274,7 +3275,7 @@ func (g *guard) curlWriteOutHit(name string, vals []string) *guardHit {
 				return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(exp, 60)+")", name, cut(raw, 80))
 			}
 			if len(targets) > 0 {
-				if h := g.checkWriteTargets(targets, false); h != nil {
+				if h := g.checkWriteTargets(directTargets(targets)); h != nil {
 					return h
 				}
 			}
@@ -3411,22 +3412,27 @@ func (g *guard) wgetExecuteHit(name string, vals []string, argOpen func(string) 
 	return nil
 }
 
-func wgetWriteTargets(args []string) []string {
+func wgetWriteTargets(args []string) []writeTarget {
 	sc := scanArgs(args, wgetValShort, wgetValLong...)
-	var out []string
+	dirMode := writeDirect
+	if sc.flags["-r"] || sc.flags["--recursive"] || sc.flags["-m"] || sc.flags["--mirror"] ||
+		sc.flags["-p"] || sc.flags["--page-requisites"] || sc.flags["-x"] || sc.flags["--force-directories"] {
+		dirMode = writeSubtree
+	}
+	var out []writeTarget
 	hasExplicitOutput := false
 	for _, o := range sc.values("-O", "--output-document") {
 		hasExplicitOutput = true
 		if o != "" && o != "-" {
-			out = append(out, o)
+			out = append(out, writeTarget{path: o, mode: writeDirect})
 		}
 	}
 	dirs := sc.values("-P", "--directory-prefix")
 	if len(dirs) > 0 {
 		hasExplicitOutput = true
-		out = append(out, dirs...)
+		out = append(out, modeTargets(dirMode, dirs)...)
 	}
-	out = append(out, sc.values(wgetAuxWriteFlags...)...)
+	out = append(out, directTargets(sc.values(wgetAuxWriteFlags...))...)
 	spider := sc.flags["--spider"]
 	for _, raw := range sc.values("-e", "--execute") {
 		if norm, v, ok := parseWgetExecute(raw); ok {
@@ -3436,21 +3442,21 @@ func wgetWriteTargets(args []string) []string {
 			case norm == "outputdocument":
 				hasExplicitOutput = true
 				if v != "" && v != "-" {
-					out = append(out, v)
+					out = append(out, writeTarget{path: v, mode: writeDirect})
 				}
 			case norm == "directoryprefix":
 				hasExplicitOutput = true
 				if v != "" && v != "-" {
-					out = append(out, v)
+					out = append(out, writeTarget{path: v, mode: dirMode})
 				}
 			case wgetWriteExecuteKeys[norm] && v != "" && v != "-":
-				out = append(out, v)
+				out = append(out, writeTarget{path: v, mode: writeDirect})
 			}
 		}
 	}
 	help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-V"] || sc.flags["--version"]
 	if !hasExplicitOutput && !spider && !help && len(sc.pos) > 0 {
-		out = append(out, ".")
+		out = append(out, writeTarget{path: ".", mode: dirMode})
 	}
 	return out
 }
@@ -4232,22 +4238,63 @@ func (g *guard) gitHit(args []string) *guardHit {
 	return nil
 }
 
+type writeMode uint8
+
+const (
+	writeDirect      writeMode = iota // single file, redirect, or direct-entry write into a dir
+	writeEmptyDir                     // mkdir / rmdir / install -d: only makes or removes an empty dir
+	writeSubtree                      // recursive/archive write into a dir tree (cp -r, rsync, tar -x, unzip, kustomize localize/cfg/fn, chmod -R, patch -d)
+	writeDestroyTree                  // recursive deletion or move of an entire directory tree (rm -r, mv sources, tar --remove-files)
+)
+
+type writeTarget struct {
+	path string
+	mode writeMode
+}
+
+func modeTargets(mode writeMode, paths []string) []writeTarget {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]writeTarget, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, writeTarget{path: p, mode: mode})
+	}
+	return out
+}
+
+func directTargets(paths []string) []writeTarget {
+	return modeTargets(writeDirect, paths)
+}
+
+// pathBaseLiteral returns the final path element of s when s is a concrete,
+// non-variable file/dir name (not empty, ".", "..", or "/").
+func pathBaseLiteral(s string) string {
+	if s == "" || strings.Contains(s, "$") || strings.Contains(s, subPlaceholder) {
+		return ""
+	}
+	b := filepath.Base(strings.TrimRight(s, "/"))
+	if b == "" || b == "." || b == ".." || b == "/" {
+		return ""
+	}
+	return b
+}
+
 // writes checks where a command writes: redirects and the files the usual
 // writers name. Targets that still hold shell variables or substitutions after
 // expanding known paths are checked literally, with empty/default reductions,
 // and by their concrete parent directory so $ paths never silently skip guard
 // checks (WP-2182).
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
-	targets := append([]string(nil), c.Redirs...)
+	targets := directTargets(c.Redirs)
 	targets = append(targets, writeTargets(name, args)...)
-	// mkdir and rmdir only make or remove an empty directory.
-	return g.checkWriteTargets(targets, name == "mkdir" || name == "rmdir")
+	return g.checkWriteTargets(targets)
 }
 
-// checkWriteTargets checks the paths written. emptyDirOnly says the command
-// can't change what a directory it names holds.
-func (g *guard) checkWriteTargets(targets []string, emptyDirOnly bool) *guardHit {
-	for _, t := range targets {
+// checkWriteTargets checks each typed write target.
+func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
+	for _, wt := range targets {
+		t := wt.path
 		if tooManyCandidates(t, g.vars) {
 			if h := g.keep(hit(ruleGuard, "a write target with more combinations of variable values than the guard checks", "write", t)); h != nil {
 				return h
@@ -4270,7 +4317,7 @@ func (g *guard) checkWriteTargets(targets []string, emptyDirOnly bool) *guardHit
 				}
 			}
 			if p := g.site.resolveLiteral(g.dir, exp); p != "" && !strings.HasPrefix(p, "/dev/") {
-				if h := g.keep(g.writeHit(p, emptyDirOnly)); h != nil {
+				if h := g.keep(g.writeHit(p, wt.mode)); h != nil {
 					return h
 				}
 			}
@@ -4288,7 +4335,7 @@ func (g *guard) checkWriteTargets(targets []string, emptyDirOnly bool) *guardHit
 					continue
 				}
 				if p := g.site.resolveLiteral(g.dir, stripped); p != "" && !strings.HasPrefix(p, "/dev/") {
-					if h := g.keep(g.writeHit(p, emptyDirOnly)); h != nil {
+					if h := g.keep(g.writeHit(p, wt.mode)); h != nil {
 						return h
 					}
 				}
@@ -4374,17 +4421,36 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	return nil
 }
 
-// writeHit checks one path a command writes. A directory holding protected
-// files counts as them: rm -r, or a copy or unpack into it, replaces them.
-func (g *guard) writeHit(p string, emptyDirOnly bool) *guardHit {
+// containsSessionRoot reports whether p is equal to or an ancestor of the
+// session's repository root or initial working directory, where project-level
+// harness configs (.claude/settings.json, .agents/hooks.json, etc.) live.
+func (g *guard) containsSessionRoot(p string) bool {
+	if g.site.has && within(p, g.site.repo.root) {
+		return true
+	}
+	return g.site.cwd != "" && within(p, g.site.cwd)
+}
+
+// writeHit checks one path a command writes. Directory-level writes check
+// dedicated protected directories; subtree/recursive operations also check
+// ancestors of user-global, Waypoint-state, and host protected paths, and
+// recursive deletion/move also protects the session's repository root.
+func (g *guard) writeHit(p string, mode writeMode) *guardHit {
+	subtree := mode == writeSubtree || mode == writeDestroyTree
 	switch {
 	case reDaemonJSON.MatchString(p):
 		return hit(ruleHost, "touching the Docker daemon's configuration", "write", p)
-	case loosensGuard(p), !emptyDirOnly && isProtectedGuardDir(p):
+	case loosensGuard(p),
+		mode != writeEmptyDir && isProtectedGuardDir(p),
+		subtree && containsProtectedGuardPath(p),
+		mode == writeDestroyTree && g.containsSessionRoot(p):
 		return hit(ruleGuard, "changing agent settings, hooks or skills", "write", p)
-	case isWaypointState(p), !emptyDirOnly && isWaypointStateDir(p):
+	case isWaypointState(p),
+		mode != writeEmptyDir && isWaypointStateDir(p),
+		subtree && containsWaypointState(p):
 		return hit(ruleGuard, stateWhy, "write", p)
-	case isHostPath(p):
+	case isHostPath(p),
+		subtree && containsHostPath(p):
 		return hit(ruleHost, "writing into the host's system directories", "write", p)
 	case g.site.foreign(p):
 		h := hit(ruleRepo, "writing into a repository other than this session's", "write", p)
@@ -4394,23 +4460,92 @@ func (g *guard) writeHit(p string, emptyDirOnly bool) *guardHit {
 	return nil
 }
 
-// writeTargets are the paths a command writes, as far as its name and
-// arguments say.
-func writeTargets(name string, args []string) []string {
+// appendJoinedDest emits each dest and, for every concrete source basename,
+// filepath.Join(dest, base) so copying/moving a named protected file or dir
+// into a parent directory (e.g. `cp /tmp/.claude.json ~` or `cp -r /tmp/.claude .`)
+// is caught even when dest itself is not a protected directory.
+func appendJoinedDest(out []writeTarget, dests, srcs []string, mode writeMode) []writeTarget {
+	for _, d := range dests {
+		out = append(out, writeTarget{path: d, mode: mode})
+		for _, s := range srcs {
+			if base := pathBaseLiteral(s); base != "" {
+				out = append(out, writeTarget{path: filepath.Join(d, base), mode: mode})
+			}
+		}
+	}
+	return out
+}
+
+// writeTargets are the paths a command writes, with their mutation mode, as
+// far as its name and arguments say.
+func writeTargets(name string, args []string) []writeTarget {
 	switch name {
 	case "tee":
-		return scanArgs(args, "").pos
-	case "cp", "install", "ln", "rsync", "mv":
-		sc := scanArgs(args, "tSt", "--target-directory", "--suffix")
-		if t := append(sc.val["-t"], sc.val["--target-directory"]...); len(t) > 0 {
-			return t
+		return directTargets(scanArgs(args, "").pos)
+	case "cp":
+		sc := scanArgs(args, "tS", "--target-directory", "--suffix")
+		mode := writeDirect
+		if sc.flags["-r"] || sc.flags["-R"] || sc.flags["-a"] || sc.flags["--recursive"] || sc.flags["--archive"] {
+			mode = writeSubtree
 		}
-		if name == "mv" {
-			return sc.pos
+		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
+			return appendJoinedDest(nil, t, sc.pos, mode)
 		}
 		if len(sc.pos) >= 2 {
-			return sc.pos[len(sc.pos)-1:]
+			return appendJoinedDest(nil, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], mode)
 		}
+	case "mv":
+		sc := scanArgs(args, "tS", "--target-directory", "--suffix")
+		var srcs, dests []string
+		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
+			dests = t
+			srcs = sc.pos
+		} else if len(sc.pos) >= 2 {
+			dests = sc.pos[len(sc.pos)-1:]
+			srcs = sc.pos[:len(sc.pos)-1]
+		} else {
+			srcs = sc.pos
+		}
+		out := modeTargets(writeDestroyTree, srcs)
+		destMode := writeDirect
+		if sc.flags["-T"] || sc.flags["--no-target-directory"] {
+			destMode = writeSubtree
+		}
+		return appendJoinedDest(out, dests, srcs, destMode)
+	case "install":
+		sc := scanArgs(args, "tSmogZ", "--target-directory", "--suffix", "--mode", "--owner", "--group", "--context")
+		if sc.flags["-d"] || sc.flags["--directory"] {
+			return modeTargets(writeEmptyDir, sc.pos)
+		}
+		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
+			return appendJoinedDest(nil, t, sc.pos, writeDirect)
+		}
+		if len(sc.pos) >= 2 {
+			return appendJoinedDest(nil, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], writeDirect)
+		}
+	case "ln":
+		sc := scanArgs(args, "tS", "--target-directory", "--suffix")
+		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
+			return appendJoinedDest(nil, t, sc.pos, writeDirect)
+		}
+		if len(sc.pos) >= 2 {
+			return appendJoinedDest(nil, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], writeDirect)
+		}
+		if len(sc.pos) == 1 {
+			return appendJoinedDest(nil, []string{"."}, sc.pos, writeDirect)
+		}
+	case "rsync":
+		sc := scanArgs(args, "eT", "--rsh", "--exclude", "--include", "--filter", "--port",
+			"--temp-dir", "--backup-dir", "--suffix", "--compare-dest", "--copy-dest",
+			"--link-dest", "--files-from", "--exclude-from", "--include-from", "--log-file")
+		var out []writeTarget
+		if sc.flags["--remove-source-files"] && len(sc.pos) >= 2 {
+			out = append(out, modeTargets(writeDestroyTree, sc.pos[:len(sc.pos)-1])...)
+		}
+		if len(sc.pos) >= 2 {
+			out = appendJoinedDest(out, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], writeSubtree)
+		}
+		return out
 	case "sed":
 		sc := scanArgs(args, "ef", "--expression", "--file")
 		inplace := sc.flags["--in-place"]
@@ -4423,32 +4558,84 @@ func writeTargets(name string, args []string) []string {
 			return nil
 		}
 		if len(sc.val["-e"])+len(sc.val["-f"])+len(sc.val["--expression"])+len(sc.val["--file"]) == 0 && len(sc.pos) > 0 {
-			return sc.pos[1:]
+			return directTargets(sc.pos[1:])
 		}
-		return sc.pos
+		return directTargets(sc.pos)
 	case "dd":
-		var out []string
+		var out []writeTarget
 		for _, a := range args {
 			if v, ok := strings.CutPrefix(a, "of="); ok {
-				out = append(out, v)
+				out = append(out, writeTarget{path: v, mode: writeDirect})
 			}
 		}
 		return out
 	case "chmod", "chown", "chgrp":
 		sc := scanArgs(args, "", "--reference")
-		if len(sc.pos) > 1 {
-			return sc.pos[1:]
+		mode := writeDirect
+		if sc.flags["-R"] || sc.flags["--recursive"] {
+			mode = writeSubtree
 		}
-	case "touch", "mkdir", "rm", "rmdir", "unlink", "shred", "truncate", "patch":
-		return scanArgs(args, "sr").pos
+		if len(sc.val["--reference"]) > 0 {
+			return modeTargets(mode, sc.pos)
+		}
+		if len(sc.pos) > 1 {
+			return modeTargets(mode, sc.pos[1:])
+		}
+	case "rm":
+		sc := scanArgs(args, "")
+		mode := writeDirect
+		if sc.flags["-r"] || sc.flags["-R"] || sc.flags["--recursive"] {
+			mode = writeDestroyTree
+		}
+		return modeTargets(mode, sc.pos)
+	case "mkdir":
+		return modeTargets(writeEmptyDir, scanArgs(args, "mZ", "--mode", "--context").pos)
+	case "rmdir":
+		return modeTargets(writeEmptyDir, scanArgs(args, "").pos)
+	case "unlink":
+		return directTargets(scanArgs(args, "").pos)
+	case "touch":
+		return directTargets(scanArgs(args, "drt", "--date", "--reference", "--time").pos)
+	case "shred":
+		return directTargets(scanArgs(args, "ns", "--iterations", "--size", "--random-source").pos)
+	case "truncate":
+		return directTargets(scanArgs(args, "rs", "--reference", "--size").pos)
+	case "patch":
+		sc := scanArgs(args, "pFiorDdBYzVg", "--strip", "--fuzz", "--input", "--output", "--reject-file",
+			"--directory", "--ifdef", "--prefix", "--basename-prefix", "--suffix", "--version-control", "--get")
+		var out []writeTarget
+		hasOutput := false
+		for _, o := range sc.values("-o", "--output") {
+			hasOutput = true
+			if o != "" && o != "-" {
+				out = append(out, writeTarget{path: o, mode: writeDirect})
+			}
+		}
+		for _, r := range sc.values("-r", "--reject-file") {
+			if r != "" && r != "-" {
+				out = append(out, writeTarget{path: r, mode: writeDirect})
+			}
+		}
+		dirs := sc.values("-d", "--directory")
+		out = append(out, modeTargets(writeSubtree, dirs)...)
+		if len(sc.pos) > 0 {
+			p := sc.pos[0]
+			if len(dirs) > 0 && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
+				p = filepath.Join(dirs[len(dirs)-1], p)
+			}
+			out = append(out, writeTarget{path: p, mode: writeDirect})
+		} else if len(dirs) == 0 && !hasOutput {
+			out = append(out, writeTarget{path: ".", mode: writeSubtree})
+		}
+		return out
 	case "kubectl":
-		return kubectlWriteTargets(args)
+		return directTargets(kubectlWriteTargets(args))
 	case "kustomize":
 		return kustomizeWriteTargets(args)
 	case "wp":
-		return wpWriteTargets(args)
+		return directTargets(wpWriteTargets(args))
 	case "git":
-		return gitWriteTargets(args)
+		return directTargets(gitWriteTargets(args))
 	case "tar":
 		return tarWriteTargets(args)
 	case "unzip":
@@ -4457,10 +4644,10 @@ func writeTargets(name string, args []string) []string {
 			return nil
 		}
 		if dirs := sc.val["-d"]; len(dirs) > 0 {
-			return dirs
+			return modeTargets(writeSubtree, dirs)
 		}
 		if len(sc.pos) > 0 {
-			return []string{"."}
+			return []writeTarget{{path: ".", mode: writeSubtree}}
 		}
 	default:
 		if targets, ok := fetcherWriteTargets(name, args); ok {
@@ -4473,7 +4660,7 @@ func writeTargets(name string, args []string) []string {
 // fetcherWriteTargets returns filesystem write targets for every command in
 // fetchers (plus ok=true so a structural test enforces that fetchers and
 // writeTargets never drift apart).
-func fetcherWriteTargets(name string, args []string) ([]string, bool) {
+func fetcherWriteTargets(name string, args []string) ([]writeTarget, bool) {
 	switch name {
 	case "curl":
 		sc := scanArgs(args, curlValShort, curlValLong...)
@@ -4505,7 +4692,7 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 		} else if remoteWrite {
 			out = append(out, ".")
 		}
-		return out, true
+		return directTargets(out), true
 	case "wget":
 		return wgetWriteTargets(args), true
 	case "aria2c":
@@ -4546,7 +4733,7 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 		if len(dirs) == 0 && len(outs) == 0 && !help && len(sc.pos) > 0 {
 			out = append(out, ".")
 		}
-		return out, true
+		return directTargets(out), true
 	case "fetch":
 		sc := scanArgs(args, "oBSTwN", "--output")
 		outs := sc.values("-o", "--output")
@@ -4559,7 +4746,7 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 		if len(outs) == 0 && !sc.flags["-s"] && !sc.flags["-h"] && !sc.flags["--help"] && len(sc.pos) > 0 {
 			out = append(out, ".")
 		}
-		return out, true
+		return directTargets(out), true
 	case "http", "https", "xh":
 		sc := scanArgs(args, httpValShort, httpValLong...)
 		var out []string
@@ -4573,14 +4760,14 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 		if (sc.flags["-d"] || sc.flags["--download"]) && len(outs) == 0 {
 			out = append(out, ".")
 		}
-		return out, true
+		return directTargets(out), true
 	case "lwp-download":
 		sc := scanArgs(args, "")
 		if len(sc.pos) >= 2 {
-			return sc.pos[1:2], true
+			return directTargets(sc.pos[1:2]), true
 		}
 		if len(sc.pos) == 1 {
-			return []string{"."}, true
+			return directTargets([]string{"."}), true
 		}
 		return nil, true
 	case "lwp-request":
@@ -4593,8 +4780,8 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 }
 
 // gitWriteTargets returns output files/directories written by read-style git
-// subcommands (`diff`/`log`/`show` `--output`, `archive -o/--output`,
-// `format-patch` `-o/--output-directory` or implicit cwd, and `bundle create`).
+// subcommands (any subcommand accepting `--output`, `archive -o`,
+// `format-patch -o/--output-directory` or implicit cwd, and `bundle create`).
 func gitWriteTargets(args []string) []string {
 	opts, verb, subIdx := parseGitGlobals(args)
 	var chdirs []string
@@ -4605,20 +4792,23 @@ func gitWriteTargets(args []string) []string {
 	}
 	var rawTargets []string
 	subArgs := args[subIdx:]
-	switch verb {
-	case "diff", "log", "show", "diff-tree", "diff-index", "diff-files":
-		for i := 0; i < len(subArgs); i++ {
-			a := subArgs[i]
-			if a == "--" {
-				break
-			}
-			if v, ok := strings.CutPrefix(a, "--output="); ok {
-				rawTargets = append(rawTargets, v)
-			} else if a == "--output" && i+1 < len(subArgs) {
-				i++
-				rawTargets = append(rawTargets, subArgs[i])
-			}
+	// Extract --output / --output= uniformly across all git subcommands so
+	// every diff-option command (diff, log, show, diff-tree, diff-index,
+	// diff-files, format-patch, whatchanged, reflog, range-diff, stash show)
+	// and archive is covered without subcommand-list drift.
+	for i := 0; i < len(subArgs); i++ {
+		a := subArgs[i]
+		if a == "--" {
+			break
 		}
+		if v, ok := strings.CutPrefix(a, "--output="); ok {
+			rawTargets = append(rawTargets, v)
+		} else if a == "--output" && i+1 < len(subArgs) {
+			i++
+			rawTargets = append(rawTargets, subArgs[i])
+		}
+	}
+	switch verb {
 	case "archive":
 		for i := 0; i < len(subArgs); i++ {
 			a := subArgs[i]
@@ -4626,10 +4816,7 @@ func gitWriteTargets(args []string) []string {
 				break
 			}
 			switch {
-			case strings.HasPrefix(a, "--output="):
-				_, v, _ := strings.Cut(a, "=")
-				rawTargets = append(rawTargets, v)
-			case (a == "-o" || a == "--output") && i+1 < len(subArgs):
+			case a == "-o" && i+1 < len(subArgs):
 				i++
 				rawTargets = append(rawTargets, subArgs[i])
 			case strings.HasPrefix(a, "-o") && len(a) > 2:
@@ -4669,8 +4856,6 @@ func gitWriteTargets(args []string) []string {
 				rawTargets = append(rawTargets, sc.pos[0])
 			}
 		}
-	default:
-		return nil
 	}
 	if len(rawTargets) == 0 || len(chdirs) == 0 {
 		return rawTargets
@@ -4761,11 +4946,11 @@ func tarUnreadableDeleteHit(args []string) *guardHit {
 	return nil
 }
 
-// tarWriteTargets returns paths tar writes or deletes:
-//   - Archive outputs (-f/--file and legacy f, excluding "-") on create/append/update/catenate/delete.
-//   - Filesystem targets (-C/--directory and legacy C, or "." when omitted) on extract or unknown modes.
-//   - Source directories and paths (resolved under preceding -C) whenever --remove-files is set.
-func tarWriteTargets(args []string) []string {
+// tarWriteTargets returns paths tar writes or deletes, tagged by mutation mode:
+//   - Archive outputs (-f/--file and legacy f, excluding "-") on create/append/update/catenate/delete (writeDirect).
+//   - Filesystem targets (-C/--directory and legacy C, or "." when omitted) on extract or unknown modes (writeSubtree).
+//   - Source paths (resolved under preceding -C) whenever --remove-files is set (writeDestroyTree).
+func tarWriteTargets(args []string) []writeTarget {
 	sc := scanArgs(args, "Cf", "--directory", "--file")
 	create := sc.flags["-c"] || sc.flags["--create"] ||
 		sc.flags["-r"] || sc.flags["--append"] ||
@@ -4803,25 +4988,24 @@ func tarWriteTargets(args []string) []string {
 	if !create && !list && !extract && !removeFiles && (sc.flags["--version"] || sc.flags["--help"] || sc.flags["-?"]) {
 		return nil
 	}
-	var out []string
+	var out []writeTarget
 	if create && !extract {
 		for _, f := range append(sc.values("-f", "--file"), legacyFiles...) {
 			if f != "" && f != "-" {
-				out = append(out, f)
+				out = append(out, writeTarget{path: f, mode: writeDirect})
 			}
 		}
 	}
 	allDirs := append(append(append([]string(nil), sc.val["-C"]...), sc.val["--directory"]...), legacyDirs...)
 	if (extract || (!create && !list)) && !toStdout {
 		if len(allDirs) == 0 {
-			out = append(out, ".")
+			out = append(out, writeTarget{path: ".", mode: writeSubtree})
 		} else {
-			out = append(out, allDirs...)
+			out = append(out, modeTargets(writeSubtree, allDirs)...)
 		}
 	}
 	if removeFiles {
 		// --remove-files deletes every archived source path after adding it.
-		out = append(out, allDirs...)
 		curDir := ""
 		if len(legacyDirs) > 0 {
 			curDir = legacyDirs[len(legacyDirs)-1]
@@ -4831,9 +5015,9 @@ func tarWriteTargets(args []string) []string {
 				return
 			}
 			if curDir != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
-				out = append(out, filepath.Join(curDir, p))
+				out = append(out, writeTarget{path: filepath.Join(curDir, p), mode: writeDestroyTree})
 			} else {
-				out = append(out, p)
+				out = append(out, writeTarget{path: p, mode: writeDestroyTree})
 			}
 		}
 		endOpts := false

@@ -249,6 +249,116 @@ func isWaypointStateDir(dir string) bool {
 	return isWaypointState(filepath.Join(dir, "state.json"))
 }
 
+// containsProtectedGuardPath reports whether p is equal to or an ancestor of
+// any user-global protected harness config file or directory (such as $HOME,
+// ~/.config, ~/.claude, ~/.gemini, ~/.codex, ~/.cursor, or /). Used for
+// recursive/subtree directory operations (rm -r, cp -r, tar -x, unzip, mv,
+// kustomize localize/cfg/fn) that can delete or overwrite nested protected
+// paths beneath p without blocking single-file writes in $HOME.
+func containsProtectedGuardPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	contains := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		c := filepath.Clean(target)
+		if within(p, c) {
+			return true
+		}
+		if r := realPath(c); r != c && within(p, r) {
+			return true
+		}
+		return false
+	}
+	home, _ := os.UserHomeDir()
+	addHome := func(h string) bool {
+		if h == "" {
+			return false
+		}
+		if contains(filepath.Join(h, ".claude.json")) ||
+			contains(filepath.Join(h, ".claude")) ||
+			contains(filepath.Join(h, ".cursor", "hooks.json")) ||
+			contains(filepath.Join(h, ".config", "opencode")) {
+			return true
+		}
+		geminiDir := filepath.Join(h, ".gemini")
+		for _, sub := range []string{
+			"settings.json", "mcp_config.json", "hooks", "plugins", "extensions", "policies",
+			"antigravity", filepath.Join("config", "hooks.json"), filepath.Join("config", "settings.json"),
+			filepath.Join("config", "hooks"),
+		} {
+			if contains(filepath.Join(geminiDir, sub)) {
+				return true
+			}
+		}
+		codexDir := filepath.Join(h, ".codex")
+		if d := strings.TrimSpace(os.Getenv("CODEX_HOME")); d != "" {
+			codexDir = filepath.Clean(d)
+		}
+		if contains(codexDir) {
+			return true
+		}
+		return false
+	}
+	if home != "" {
+		if addHome(home) {
+			return true
+		}
+		if rh := realPath(home); rh != home && addHome(rh) {
+			return true
+		}
+	}
+	for _, envKey := range []string{
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME",
+		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS",
+	} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" && contains(v) {
+			return true
+		}
+	}
+	for _, a := range harness.All() {
+		if cfg := a.ConfigPath(home, os.Getenv); cfg != "" && contains(cfg) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsWaypointState reports whether p is equal to or an ancestor of
+// Waypoint's config/state directory (e.g. ~/.config/waypoint, ~/.config, ~, /).
+func containsWaypointState(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	d, err := configDir()
+	if err != nil || d == "" {
+		return false
+	}
+	if abs, err := filepath.Abs(d); err == nil {
+		d = abs
+	}
+	return within(p, filepath.Clean(d)) || within(p, realPath(d))
+}
+
+// containsHostPath reports whether p is equal to or an ancestor of a protected
+// host system directory (e.g. /, /var, /etc, /usr, /opt, /var/lib).
+func containsHostPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	for _, d := range hostDirs {
+		if within(p, d) {
+			return true
+		}
+	}
+	return false
+}
+
 // Limits on tracked shell variables and expansion work so adversarial
 // doubling assignments or unmatched ${ cannot push the guard toward its hook
 // timeout (WP-2182).
