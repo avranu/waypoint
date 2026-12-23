@@ -1094,7 +1094,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
-						"Verified at `%s`, but `%s` reports `%s`. Wait for rollout or state `VERIFIED_ON_BRANCH / AWAITING_DEPLOY` in your reply.",
+						"Verified at `%s`, but `%s` reports `%s`. Wait for rollout or state `VERIFIED_ON_BRANCH / AWAITING_DEPLOY` (not live deployed) in your reply.",
 						short7(head), l.DeployURL, liveDesc,
 					),
 				}

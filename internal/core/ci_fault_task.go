@@ -176,7 +176,7 @@ func runnerFaultTaskText(f *RunnerFault) string {
 	return "CI jobs are failing due to " + f.What + " (infra fault, not code). Waypoint retries them automatically while babysat PRs hold their merge-queue place.\n\n" +
 		"1. Check `wp ci doctor`, `wp ci status -v`, and the failed job logs below.\n" +
 		"2. Summarize findings; if infra changes are needed, file a draft task (`wp new \"…\" -p PROJECT --draft`) with evidence, then finish this task.\n\n" +
-		"Do not SSH, manually prune/restart hosts, or edit/PR the infra repo (use only configured deterministic tools like `tidy`). Later sightings append as comments.\n\n"
+		"Do not SSH, manually delete/prune/restart on hosts, or edit/PR the infra repo (use only configured deterministic tools like `tidy`). Later sightings append as comments.\n\n"
 }
 
 // runnerFaultSighting is one sighting: where, the failed jobs and their log

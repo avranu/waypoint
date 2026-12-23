@@ -123,7 +123,7 @@ func TestNoopRefusal(t *testing.T) {
 
 // reEndWarning is the one sentence that may mention ending the turn in a
 // foreground agent's text: the warning that doing so ends its run.
-var reEndWarning = regexp.MustCompile(`(?:Ending your turn instead ends your run|Don't end your turn[^.]*|ending your turn stops[^.]*)\.?`)
+var reEndWarning = regexp.MustCompile(`(?:Ending your turn instead ends your run|Don't end your turn—that stops your run|ending your turn stops (?:your run|them|it))\.?`)
 
 func TestSleepTexts(t *testing.T) {
 	cases := map[string]string{

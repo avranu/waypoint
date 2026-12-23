@@ -761,7 +761,7 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 	}
 	s.audit(ctx, actor, AuditEntry{Action: "pr.babysit", Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Detail: "stopped"})
 	if !actor.IsAgent() || actor.Session != b.sessionID {
-		s.babysitTell(ctx, b, pr, "stopped", fmt.Sprintf("Waypoint stopped babysitting %s#%d: %s stopped it. Nothing more will happen on it unless someone starts it again.", pr.Repo, pr.Number, who))
+		s.babysitTell(ctx, b, pr, "stopped", fmt.Sprintf("Waypoint stopped babysitting %s#%d: %s stopped it.", pr.Repo, pr.Number, who))
 	}
 	return s.latestBabysit(ctx, s.db.R, prID)
 }
@@ -1759,7 +1759,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		at := cmp(short(s.mergedSHA(ctx, pr)), short(pr.HeadSHA))
 		if err := s.endBabysit(ctx, b, pr, BabysitMerged, "merged as "+at); err == nil {
 			s.nudgeLine(ctx, pr)
-			s.babysitTell(ctx, b, pr, "merged", fmt.Sprintf("%s#%d merged (%s) after %d babysitting round%s. Nothing more to do.", pr.Repo, pr.Number, at, b.Round, plural(b.Round)))
+			s.babysitTell(ctx, b, pr, "merged", fmt.Sprintf("%s#%d merged (%s) after %d babysitting round%s.", pr.Repo, pr.Number, at, b.Round, plural(b.Round)))
 		}
 		return
 	case "closed":

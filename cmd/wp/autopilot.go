@@ -416,7 +416,7 @@ func cmdAutopilotSet(c *cli, args []string) error {
 	five := fs.Float64("five-hour", 0, "pause once the five-hour window reaches `PERCENT` (0: off)")
 	merge := fs.String("merge", "", "wait for unmerged PRs: `auto` (only a task building on one), always, never")
 	grace := fs.Int("grace", 0, "`SECONDS` between a finished session and its restart")
-	deferred := fs.String("deferred", "", "`on` or off: wp ship from an Opus or Fable session first lists the ready tasks it filed meanwhile")
+	deferred := fs.String("deferred", "", "`on` or off: wp ship from a flagship session first lists the ready tasks it filed meanwhile")
 	review := fs.String("review", "", "`on` or off: review a session's task before moving on")
 	reviewPrompt := fs.String("review-prompt", "", "the review's `PROMPT` (\"\" for the default)")
 	reviewSkip := fs.String("review-skip", "", "low-risk changes: `on` skips their review, shadow only records, off reviews all")

@@ -46,10 +46,22 @@ func (s *Server) agentIndex(w http.ResponseWriter, r *http.Request) (any, error)
 	return textResponse(t), nil
 }
 
+func agentHelpTopics() []string {
+	var topics []string
+	for _, sec := range strings.Split("\n"+agentHelpText, "\n# ")[1:] {
+		name, _, _ := strings.Cut(sec, "\n")
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.EqualFold(name, "index") {
+			topics = append(topics, name)
+		}
+	}
+	return topics
+}
+
 func (s *Server) agentHelpTopic(w http.ResponseWriter, r *http.Request) (any, error) {
 	t, ok := agentHelp(r.PathValue("topic"))
 	if !ok {
-		return nil, fmt.Errorf("%w: topics are next, batch, done, workflow, design, glossary, search, pages, provenance, usage, requests, cli", core.ErrNotFound)
+		return nil, fmt.Errorf("%w: topics are %s", core.ErrNotFound, strings.Join(agentHelpTopics(), ", "))
 	}
 	return textResponse(t), nil
 }
@@ -86,7 +98,7 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 		return nil, err
 	}
 	answered := s.svc.AnsweredRequests(r.Context(), actorFrom(r))
-	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered)
+	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered, q.CrossProject == "")
 	warning := ""
 	if !q.Peek && t != nil {
 		s.svc.NoteCrossProject(r.Context(), actorFrom(r), q.CrossProject, t)
@@ -345,7 +357,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 	if parentRaw := parentSection(d, t.ParentText, own+len(comments)); parentRaw != "" {
 		compact := ""
 		if d.Parent != nil && !strings.Contains(parentRaw, "(Its description is in `wp show ") {
-			ptr := fmt.Sprintf("\nPart of %s %q:\n(Parent description omitted; `wp show %s` has it.)\n", d.Parent.Key, d.Parent.Title, d.Parent.Key)
+			ptr := fmt.Sprintf("\nPart of %s %q (details: `wp show %s`).\n", d.Parent.Key, d.Parent.Title, d.Parent.Key)
 			if len(ptr) < len(parentRaw) {
 				compact = ptr
 			}
@@ -410,7 +422,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 				relKeys = append(relKeys, i.Key)
 			}
 		}
-		compact := fmt.Sprintf("\nRelated: %s (`wp show KEY1 KEY2...` for titles/details)\n", strings.Join(relKeys, ", "))
+		compact := fmt.Sprintf("\nRelated: %s (`wp show KEY...`)\n", strings.Join(relKeys, ", "))
 		if len(compact) >= len(relRaw) {
 			compact = ""
 		}
@@ -433,7 +445,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 				s += " (proposed)"
 			}
 			if n.Tension {
-				s += " (in tension with this task: weigh both)"
+				s += " (in tension: weigh both)"
 			}
 			notes = append(notes, s)
 		}
@@ -448,7 +460,11 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 			k := oneLine(h.Ref)
 			if k != "" && !seen[k] {
 				seen[k] = true
-				nearKeys = append(nearKeys, k)
+				if tid := oneLine(h.SessionThreadID); tid != "" {
+					nearKeys = append(nearKeys, k+" (thread "+tid+")")
+				} else {
+					nearKeys = append(nearKeys, k)
+				}
 			}
 		}
 		compact := fmt.Sprintf("\nConcurrent sessions: %s (`wp graph %s`)\n", strings.Join(nearKeys, ", "), d.Key)

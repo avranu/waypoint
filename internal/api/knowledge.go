@@ -382,7 +382,7 @@ func (s *Server) agentTakeKey(w http.ResponseWriter, r *http.Request) (any, erro
 	}
 	s.svc.NoteCrossProject(r.Context(), actorFrom(r), in.CrossProject, t)
 	answered := s.svc.AnsweredRequests(r.Context(), actorFrom(r))
-	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered)
+	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered, in.CrossProject == "")
 	warning := s.svc.TaskSessionWarning(r.Context(), actorFrom(r), t, sessionHint(r))
 	if wantsJSON(r) {
 		wf := t.Workflow

@@ -331,4 +331,41 @@ func TestGraphNearbyWork(t *testing.T) {
 	if !nearbyRelevantPath([]GraphEdge{{Kind: "blocks", Basis: "person"}}) {
 		t.Error("expected direct explicit edge to be kept")
 	}
+
+	// Verify activeIssueThreadID filters by owner, excludes caller session & ended sessions,
+	// trims whitespace, and drops overly long (>64 char) thread IDs (5732.13).
+	prBID := e.issueID(f.prB.Key)
+	now := e.s.now().UnixMilli()
+	// Ended session for admin (must be ignored).
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, cwd, started_at, last_seen_at, ended_at, t3_thread_id) VALUES (?, ?, 'a', '/tmp', ?, ?, ?, 'ended-tid')`,
+		e.admin.ID(), prBID, now, now+10, now+20); err != nil {
+		t.Fatal(err)
+	}
+	// Another user's active session (must be ignored for admin).
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, cwd, started_at, last_seen_at, t3_thread_id) VALUES (?, ?, 'a', '/tmp', ?, ?, 'other-user-tid')`,
+		f.member.ID(), prBID, now, now+30); err != nil {
+		t.Fatal(err)
+	}
+	// Active session with >64-char thread ID (must be ignored).
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, cwd, started_at, last_seen_at, t3_thread_id) VALUES (?, ?, 'a', '/tmp', ?, ?, ?)`,
+		e.admin.ID(), prBID, now, now+40, strings.Repeat("x", 65)); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), 0, fmt.Sprintf("issue:%d", prBID)); got != "" {
+		t.Fatalf("expected empty thread ID for >64 char newest session, got %q", got)
+	}
+	// Active session for admin with valid trimmed thread ID.
+	res, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, cwd, started_at, last_seen_at, t3_thread_id) VALUES (?, ?, 'a', '/tmp', ?, ?, '  tid-abc123  ')`,
+		e.admin.ID(), prBID, now, now+50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownSessID, _ := res.LastInsertId()
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), 0, fmt.Sprintf("issue:%d", prBID)); got != "tid-abc123" {
+		t.Fatalf("activeIssueThreadID = %q, want tid-abc123", got)
+	}
+	// Caller's own session must be excluded.
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), ownSessID, fmt.Sprintf("issue:%d", prBID)); got != "" {
+		t.Fatalf("own session should be excluded, got %q", got)
+	}
 }

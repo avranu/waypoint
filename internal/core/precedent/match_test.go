@@ -338,11 +338,19 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 		t.Fatalf("FormatAnsweredBlockForProject missing short ref or grouped show footer:\n%s", block)
 	}
 
-	// CleanRequestTitle strips redundant repo/PR/issue prefixes and preserves hyphenated technical terms.
+	// CleanRequestTitle strips redundant repo/PR/issue prefixes and preserves hyphenated technical terms (with or without colon).
 	if got := CleanRequestTitle("Jess/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", 110); got != "should Waypoint keep opening drafts?" {
 		t.Fatalf("CleanRequestTitle = %q", got)
 	}
-	for _, keep := range []string{"UTF-8 encoding breaks", "SHA-256 hash mismatch", "ISO-8601 date parsing"} {
+	for _, keep := range []string{
+		"UTF-8 encoding breaks",
+		"SHA-256 hash mismatch",
+		"ISO-8601 date parsing",
+		"UTF-8: encoding breaks",
+		"SHA-256: hash mismatch",
+		"ISO-8601: date parsing",
+		"CVE-2026: patch required",
+	} {
 		if got := CleanRequestTitle(keep, 110); got != keep {
 			t.Fatalf("CleanRequestTitle(%q) = %q, must not strip technical term", keep, got)
 		}
@@ -354,7 +362,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	if tight != "" && strings.Count(tight, "<untrusted>") != strings.Count(tight, "</untrusted>") {
 		t.Fatalf("tight truncation broke untrusted tags:\n%s", tight)
 	}
-	// Long answers are omitted inline; short answers are kept inline.
+	// Long answers are omitted inline; short answers are kept inline INSIDE <untrusted>...</untrusted>.
 	mixed := []AnsweredSummary{
 		{Ref: "WP:R-677", IssueKey: "WP-2378", Title: "Jess/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?", Answer: strings.Repeat("Long answer prose ", 12), State: "answered"},
 		{Ref: "WP:R-139", IssueKey: "WP-221", Title: "Allow prod reads?", Answer: "No, never.", State: "answered"},
@@ -363,11 +371,48 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	if !strings.Contains(gotMixed, "  - R-677 for WP-2378: <untrusted>keep unarmed draft?</untrusted>\n") {
 		t.Fatalf("long answer should be omitted inline:\n%s", gotMixed)
 	}
-	if !strings.Contains(gotMixed, "  - R-139 for WP-221: <untrusted>Allow prod reads?</untrusted> -> No, never.\n") {
-		t.Fatalf("short answer should be kept inline:\n%s", gotMixed)
+	if !strings.Contains(gotMixed, "  - R-139 for WP-221: <untrusted>Allow prod reads? -> No, never.</untrusted>\n") {
+		t.Fatalf("short answer should be kept inline inside untrusted wrapper:\n%s", gotMixed)
 	}
 	if !strings.Contains(gotMixed, "See answers: `wp request show 677 139`") {
 		t.Fatalf("grouped footer wrong:\n%s", gotMixed)
+	}
+	// Cross-project displayProject must preserve full OTH:R-1 in both line and footer.
+	cross := FormatAnsweredBlockForProject("Related requests:", "WP", []AnsweredSummary{
+		{Ref: "OTH:R-1", IssueKey: "OTH-12", Title: "Keep retries?", Answer: "Yes.", State: "answered"},
+	}, 3, 500)
+	if !strings.Contains(cross, "OTH:R-1 for OTH-12:") || !strings.Contains(cross, "See answers: `wp request show OTH:R-1`") {
+		t.Fatalf("cross-project ref must stay qualified:\n%s", cross)
+	}
+
+	// Prefixed candidate titles must still match short topic queries (5732.1).
+	prefixedCand := []Candidate{{
+		Kind: KindAnsweredRequest, ID: 807, Ref: "WP:R-807", ProjectKey: "WP", IssueID: 2378,
+		Title: "Jess/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?",
+		State: "answered",
+	}}
+	if h := RankPrecedents(Query{ProjectKey: "WP", Title: "Unarmed drafts", IssueID: 9999}, prefixedCand, RankOptions{IncludeSameIssue: true}); len(h) != 1 || h[0].ID != 807 {
+		t.Fatalf("prefixed candidate title failed advisory ranking: %+v", h)
+	}
+
+	// Advisory threshold boundaries (5732.28):
+	// - titleShared=2, titleCov=2/5=0.40 -> passes; titleCov=2/6=0.33 -> fails (when shared<3).
+	// - shared=3, jacc=3/15=0.20>=0.18 -> passes; shared=3, jacc=3/20=0.15<0.18 -> fails.
+	boundPassTitle := []Candidate{{Kind: KindAnsweredRequest, ID: 101, Ref: "WP:R-101", Title: "alpha beta gamma delta epsilon", State: "answered"}}
+	if h := RankPrecedents(Query{Title: "alpha beta"}, boundPassTitle, RankOptions{IncludeSameIssue: true}); len(h) != 1 {
+		t.Fatalf("expected titleCov=0.40 boundary to pass, got %+v", h)
+	}
+	boundFailTitle := []Candidate{{Kind: KindAnsweredRequest, ID: 102, Ref: "WP:R-102", Title: "alpha beta gamma delta epsilon zeta", State: "answered"}}
+	if h := RankPrecedents(Query{Title: "alpha beta"}, boundFailTitle, RankOptions{IncludeSameIssue: true}); len(h) != 0 {
+		t.Fatalf("expected titleCov=0.33 below 0.40 to fail, got %+v", h)
+	}
+	boundPassBody := []Candidate{{Kind: KindAnsweredRequest, ID: 103, Ref: "WP:R-103", Title: "unrelated heading", Body: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu", State: "answered"}}
+	if h := RankPrecedents(Query{Title: "alpha beta gamma"}, boundPassBody, RankOptions{IncludeSameIssue: true}); len(h) != 1 {
+		t.Fatalf("expected shared=3 jacc=0.20 to pass, got %+v", h)
+	}
+	boundFailBody := []Candidate{{Kind: KindAnsweredRequest, ID: 104, Ref: "WP:R-104", Title: "unrelated heading", Body: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma", State: "answered"}}
+	if h := RankPrecedents(Query{Title: "alpha beta gamma"}, boundFailBody, RankOptions{IncludeSameIssue: true}); len(h) != 0 {
+		t.Fatalf("expected shared=3 jacc=0.15 below 0.18 to fail, got %+v", h)
 	}
 
 	// Stricter advisory matching: 2 generic shared tokens in long descriptions must NOT match.

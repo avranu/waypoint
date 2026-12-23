@@ -134,9 +134,9 @@ func (c *cli) collectCheckout(key string, wait func() error) nextCheckout {
 		}
 		out.baselineNotes = append(out.baselineNotes, plan.BaselineNotes...)
 		if stackBaseEnabled(plan) && plan.RecommendedBase != "" {
-			n := fmt.Sprintf("Warning: git is off here (--no-git or WP_NO_GIT), so nothing checked that this checkout is based on origin/%s (%s), which the pre-task plan builds on.", plan.RecommendedBase, plan.StackReason)
+			n := fmt.Sprintf("Warning: git is off (--no-git/WP_NO_GIT); verify this checkout is based on origin/%s (%s).", plan.RecommendedBase, plan.StackReason)
 			if hasBlockingStackBase(plan) {
-				n += fmt.Sprintf(" It is blocking: STOP and make sure your branch is based on origin/%s before making changes.", plan.RecommendedBase)
+				n += fmt.Sprintf(" Blocking: confirm branch is based on origin/%s before editing.", plan.RecommendedBase)
 			}
 			out.criticalNotes = append(out.criticalNotes, n)
 		}
@@ -359,16 +359,16 @@ func checkoutReportPair(dir, key string, fetchErr error) (core, full string) {
 		cb.WriteString(s)
 		fb.WriteString(s)
 	}
+	remote := fetchRemote(top)
 	switch {
 	case fetchErr != nil:
-		writeBoth(fmt.Sprintf("Checkout (fetch failed: %s; remote branches as of the last fetch):\n", fetchErr))
-	case fetchRemote(top) != "":
+		writeBoth(fmt.Sprintf("Fetch failed (%s); remote branches as of last fetch:\n", fetchErr))
+	case remote != "":
 		writeBoth("Fetched checkout:\n")
 	default:
 		writeBoth("Checkout:\n")
 	}
 
-	remote := fetchRemote(top)
 	base := checkoutBase(top, remote)
 	branch := git("symbolic-ref", "--short", "-q", "HEAD")
 	where := "(branch " + branch + ")"

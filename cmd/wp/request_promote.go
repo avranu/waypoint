@@ -82,7 +82,10 @@ func requestPromote(c *cli, args []string) error {
 	if *moment != "" {
 		payload["moment"] = *moment
 	}
-	raw, err := c.call("POST", "/api/v1/requests/"+esc(ref)+"/promote", payload)
+	// -p on promote names the destination project for the promoted knowledge;
+	// bare source refs disambiguate only by the current directory's project.
+	homeHint := c.bareRequestHome([]string{ref}, "")
+	raw, err := c.call("POST", c.requestRefPath(ref, "", homeHint, "/promote", nil), payload)
 	if err != nil {
 		return err
 	}
@@ -182,5 +185,5 @@ func (c *cli) answeredRequestsSection(key, project, title, question string, maxT
 	if maxTokens > 0 && maxTokens*4 < maxChars {
 		maxChars = maxTokens * 4
 	}
-	return precedent.FormatAnsweredBlockForProject("Related requests:", project, items, 3, maxChars)
+	return precedent.FormatAnsweredBlockForProject("Related requests:", c.homeProject(), items, 3, maxChars)
 }

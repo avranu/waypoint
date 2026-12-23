@@ -470,6 +470,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			"delegate_task to sonnet",
 			`invoke_subagent with model: "inherit"`,
 			"fresh delegate_task",
+			"not t3_thread_send",
 		} {
 			if !strings.Contains(dm.Text, want) {
 				t.Errorf("%s manager text missing %q:\n%s", actor.Agent, want, dm.Text)

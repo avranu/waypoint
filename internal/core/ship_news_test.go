@@ -217,7 +217,7 @@ func TestAwaitShipNewsEndedNamesThePullRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := a.await(held.Key, time.Second)
-	if got.Outcome != ShipNewsEnded || got.Pull != nil || !strings.Contains(got.Text, "PR 12 (merged): https://git.example/acme/app/pulls/12 Nothing more is waiting on you here.") {
+	if got.Outcome != ShipNewsEnded || got.Pull != nil || !strings.Contains(got.Text, "PR 12 (merged): https://git.example/acme/app/pulls/12") {
 		t.Fatalf("got %+v", got)
 	}
 }

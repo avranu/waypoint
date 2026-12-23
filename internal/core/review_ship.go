@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // checkRound is the round a check audit belongs to (0: not a round's check).
@@ -505,7 +507,11 @@ func (s *Service) shipTried(ctx context.Context, round int64, key string, now in
 			next.ShipNext = now + shipWait(round, next.ShipTries, err).Milliseconds()
 			next.ShipErr = clipText(err.Error(), 500)
 			next.ShipRefused = shipRefused(err)
-			if !next.ShipTold && now-next.ShipFirst >= heldShipRetry.Milliseconds() {
+			// shipEnds stops a refused ship at once and says why, so
+			// "keeps trying" is said of one only when it was refused before
+			// and the round is still being tried: that stop failed.
+			stopping := next.ShipRefused && !bp.ShipRefused
+			if !next.ShipTold && !stopping && now-next.ShipFirst >= heldShipRetry.Milliseconds() {
 				next.ShipTold, tell = true, true
 			}
 		}
@@ -553,9 +559,29 @@ var shipBudget = 5 * time.Minute
 // the round with the last error.
 const shipGiveUp = 24 * time.Hour
 
+// skipReviewRefused is why a task (%s) whose structured workflow fell back to
+// full pre-PR review can't be shipped with the review skipped.
+const skipReviewRefused = "Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`"
+
+// permanentShipError is a refusal of OpenPullRequest's that the same ship can
+// never pass, because what the ship itself asks for is wrong. It is still the
+// InvalidError it wraps.
+type permanentShipError struct{ error }
+
+func (e permanentShipError) Unwrap() error { return e.error }
+
+// permanentShip is invalid for a refusal that trying again won't change. Most
+// refusals are not: a check can finish, a stage can settle, a duplicate can be
+// closed, a token or repository can be added. Those stay plain invalid, which
+// Waypoint's own ship tries again until shipGiveUp.
+func permanentShip(format string, args ...any) error {
+	return permanentShipError{invalid(format, args...)}
+}
+
 // shipRefused says a failure of the ship won't pass by being tried again: the
-// forge refused the request (not authorised, not found, not valid), or what
-// the ship needs is gone.
+// forge refused the request (not authorised, not found, not valid), Waypoint
+// refused what the ship asks for (permanentShip), or what the ship needs is
+// gone.
 func shipRefused(err error) bool {
 	if forgeSetupFault(err) != "" {
 		return true
@@ -564,7 +590,8 @@ func shipRefused(err error) bool {
 	if errors.As(err, &ae) {
 		return forgeRefusalStatus(ae.status) && !ae.limited
 	}
-	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound)
+	var pe permanentShipError
+	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) || errors.As(err, &pe)
 }
 
 // shipEnds ends a round whose ship failed for good (shipRefused), or has
@@ -576,7 +603,8 @@ func (s *Service) shipEnds(ctx context.Context, id int64, err error, last bool) 
 	if bp == nil || bp.ShipStop != "" {
 		return false
 	}
-	refused := shipRefused(err) || bp.ShipRefused
+	errRefused := shipRefused(err)
+	refused := errRefused || bp.ShipRefused
 	spent := bp.ShipFirst != 0 && s.nowMS()-bp.ShipFirst >= shipGiveUp.Milliseconds()
 	if !refused && !spent && !last {
 		return false
@@ -589,10 +617,15 @@ func (s *Service) shipEnds(ctx context.Context, id int64, err error, last bool) 
 	why := forgeSaid(err)
 	body := "Waypoint did not open the pull request: the forge refused it: " + why + "."
 	title := "pull request not opened"
-	if !refused && spent {
+	switch {
+	case refused && kernel.IsInvalid(err) && forgeSetupFault(err) == "":
+		body = "Waypoint did not open the pull request: " + strings.TrimSuffix(why, ".") + "."
+	case refused && !errRefused:
+		body = "Waypoint did not open the pull request (refused): " + strings.TrimSuffix(why, ".") + "."
+	case !refused && spent:
 		body = fmt.Sprintf("Waypoint gave up opening the pull request after trying for %d hours (%d tries). The last error: %s.", int(shipGiveUp.Hours()), bp.ShipTries, why)
 		title = "pull request not opened: gave up"
-	} else if !refused {
+	case !refused:
 		body = fmt.Sprintf("Waypoint stopped trying to open the pull request: the round ended after %d tries. The last error: %s.", bp.ShipTries, why)
 		title = "pull request not opened: stopped trying"
 	}

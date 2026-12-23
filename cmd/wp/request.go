@@ -1253,13 +1253,47 @@ func requestLs(c *cli, args []string) error {
 var (
 	// requestColonRE accepts PROJ:123, PROJ:R-123, PROJ:R123, me:123, me:R-123.
 	requestColonRE = lazyre.New(`(?i)^([A-Za-z][A-Za-z0-9]{0,9}):(?:r-?)?(\d+)$`)
-	// requestBareRRE accepts R-123 or R123.
-	requestBareRRE = lazyre.New(`(?i)^r-?(\d+)$`)
 	// requestProjDashRE accepts WP-677 or P2-12 (project key with dash).
 	requestProjDashRE = lazyre.New(`(?i)^([A-Za-z][A-Za-z0-9]{1,9})-(\d+)$`)
 	// requestProjCompactRE accepts WP789 (2+ letter project key without dash).
 	requestProjCompactRE = lazyre.New(`(?i)^([A-Za-z]{2,10})(\d+)$`)
 )
+
+// requestRefPath builds /api/v1/requests/<ref><suffix> with ?project=<hint>
+// for bare codes (no PROJ: prefix) so the server prefers a matching request in
+// the current project before declaring ambiguity, while preserving explicit
+// PROJ:R-N and unambiguous cross-project lookup (WP-2690). When an explicit
+// -p flag is given (project != ""), ref is prefixed as PROJ:ref.
+func (c *cli) requestRefPath(ref, project, homeHint, suffix string, extra url.Values) string {
+	q := url.Values{}
+	for k, vs := range extra {
+		q[k] = vs
+	}
+	if !strings.Contains(ref, ":") {
+		if project != "" {
+			ref = project + ":" + ref
+		} else if homeHint != "" {
+			q.Set("project", homeHint)
+		}
+	}
+	path := "/api/v1/requests/" + esc(ref) + suffix
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	return path
+}
+
+func (c *cli) bareRequestHome(codes []string, explicitProject string) string {
+	if explicitProject != "" {
+		return ""
+	}
+	for _, code := range codes {
+		if !strings.Contains(code, ":") {
+			return c.homeProject()
+		}
+	}
+	return ""
+}
 
 func requestShow(c *cli, args []string) error {
 	fs := c.flags()
@@ -1274,23 +1308,9 @@ func requestShow(c *cli, args []string) error {
 	if err != nil {
 		return c.usage("%v", err)
 	}
-	defaultProj := ""
-	if *project == "" {
-		if sc, serr := c.homeScope(); serr == nil && sc != nil {
-			if h, herr := sc.home(); herr == nil {
-				defaultProj = h
-			}
-		}
-	}
+	home := c.bareRequestHome(codes, *project)
 	return c.each(codes, true, func(code string) error {
-		ref := code
-		switch {
-		case *project != "" && !strings.Contains(ref, ":"):
-			ref = *project + ":" + ref
-		case defaultProj != "" && !strings.Contains(ref, ":"):
-			ref = defaultProj + ":" + ref
-		}
-		raw, err := c.call("GET", "/api/v1/requests/"+esc(ref), nil)
+		raw, err := c.call("GET", c.requestRefPath(code, *project, home, "", nil), nil)
 		if err != nil {
 			return err
 		}
@@ -1336,9 +1356,6 @@ func normalizeRequestCode(code string, allowProjectShorthand bool) (string, bool
 	if isDigits(code) {
 		return "R-" + code, true
 	}
-	if m := requestBareRRE.FindStringSubmatch(code); m != nil {
-		return "R-" + m[1], true
-	}
 	if m := requestColonRE.FindStringSubmatch(code); m != nil {
 		proj := m[1]
 		if strings.EqualFold(proj, "me") {
@@ -1349,9 +1366,17 @@ func normalizeRequestCode(code string, allowProjectShorthand bool) (string, bool
 		return proj + ":R-" + m[2], true
 	}
 	if requestShapeRE.MatchString(code) {
+		if !strings.Contains(code, ":") && len(code) > 1 && (code[0] == 'r' || code[0] == 'R') {
+			return "R-" + strings.TrimPrefix(code[1:], "-"), true
+		}
 		return code, true
 	}
 	if allowProjectShorthand {
+		// Reject unambiguous decision-note (ADR-7, ADR7) and page (PL13, D12) codes
+		// so they are never misread as project request shorthands.
+		if codeShapes[1].re.MatchString(code) || codeShapes[2].re.MatchString(code) {
+			return "", false
+		}
 		if m := requestProjDashRE.FindStringSubmatch(code); m != nil {
 			return strings.ToUpper(m[1]) + ":R-" + m[2], true
 		}
@@ -1365,6 +1390,8 @@ func normalizeRequestCode(code string, allowProjectShorthand bool) (string, bool
 func requestWait(c *cli, args []string) error {
 	fs := c.flags()
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up after this long")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1380,15 +1407,16 @@ func requestWait(c *cli, args []string) error {
 		return c.usage("expected one request code, like R-12")
 	}
 	code := codes[0]
+	home := c.bareRequestHome(codes, *project)
 	deadline := time.Now().Add(*timeout)
 	for {
 		secs := int(time.Until(deadline).Seconds())
 		secs = min(secs, 20)
-		path := "/api/v1/requests/" + esc(code)
+		extra := url.Values{}
 		if secs > 0 {
-			path += fmt.Sprintf("?wait=%d", secs)
+			extra.Set("wait", fmt.Sprintf("%d", secs))
 		}
-		raw, err := c.call("GET", path, nil)
+		raw, err := c.call("GET", c.requestRefPath(code, *project, home, "", extra), nil)
 		if err != nil {
 			return err
 		}
@@ -1409,6 +1437,8 @@ func requestWait(c *cli, args []string) error {
 func requestWatch(c *cli, args []string) error {
 	fs := c.flags()
 	every := fs.Duration("check-every", 0, "how often url-ok/cmd-ok are checked (default 5m)")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1437,8 +1467,9 @@ func requestWatch(c *cli, args []string) error {
 	}
 	var raw []byte
 	code := codes[0]
+	path := c.requestRefPath(code, *project, c.bareRequestHome(codes, *project), "/watch", nil)
 	for _, cond := range specs {
-		if raw, err = c.call("POST", "/api/v1/requests/"+esc(code)+"/watch", cond); err != nil {
+		if raw, err = c.call("POST", path, cond); err != nil {
 			return err
 		}
 	}
@@ -1471,6 +1502,8 @@ func requestWithdraw(c *cli, args []string) error {
 	fs := c.flags()
 	note := fs.String("m", "", "`WHY` it is no longer needed, for the person to read")
 	alias(fs, "note", "m")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1483,8 +1516,9 @@ func requestWithdraw(c *cli, args []string) error {
 	if *note != "" {
 		body = map[string]any{"note": *note}
 	}
+	home := c.bareRequestHome(codes, *project)
 	return c.each(codes, false, func(code string) error {
-		raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/withdraw", body)
+		raw, err := c.call("POST", c.requestRefPath(code, *project, home, "/withdraw", nil), body)
 		if err != nil {
 			return err
 		}
@@ -1505,6 +1539,8 @@ func requestDecide(verb string) func(c *cli, args []string) error {
 		}
 		note := fs.String("m", "", "a `NOTE` for the agent")
 		alias(fs, "note", "m")
+		project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+		short(fs, "p", "project")
 		var apply, rule *string
 		if verb == "approve" {
 			apply = fs.String("apply", "", "`HOW` to apply a change: runner or pr")
@@ -1541,8 +1577,9 @@ func requestDecide(verb string) func(c *cli, args []string) error {
 		if rule != nil && *rule != "" {
 			body["rule"] = *rule
 		}
+		home := c.bareRequestHome(codes, *project)
 		return c.each(codes, false, func(code string) error {
-			raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/decide", body)
+			raw, err := c.call("POST", c.requestRefPath(code, *project, home, "/decide", nil), body)
 			if err != nil {
 				return err
 			}
@@ -1561,6 +1598,8 @@ func requestDecide(verb string) func(c *cli, args []string) error {
 func requestSnooze(c *cli, args []string) error {
 	fs := c.flags()
 	d := fs.Duration("for", time.Hour, "how long (0: bring it back)")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1573,8 +1612,9 @@ func requestSnooze(c *cli, args []string) error {
 	if *d > 0 {
 		body["minutes"] = int(math.Ceil(d.Minutes()))
 	}
+	home := c.bareRequestHome(codes, *project)
 	return c.each(codes, false, func(code string) error {
-		raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/snooze", body)
+		raw, err := c.call("POST", c.requestRefPath(code, *project, home, "/snooze", nil), body)
 		if err != nil {
 			return err
 		}

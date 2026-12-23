@@ -44,7 +44,7 @@ func (s *Server) promoteRequest(w http.ResponseWriter, r *http.Request) (any, er
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	return s.svc.PromoteRequest(r.Context(), actorFrom(r), r.PathValue("ref"), in)
+	return s.svc.PromoteRequest(requestCtx(r), actorFrom(r), r.PathValue("ref"), in)
 }
 
 func (s *Server) requestReport(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -58,11 +58,11 @@ func (s *Server) requestReport(w http.ResponseWriter, r *http.Request) (any, err
 // answeredRequestsNote builds the compact answered-request lines appended to
 // wp next / agentTake and agentTakeKey responses, keeping strict token bounds
 // while preserving the existing "<N> answered request(s)" header line (WP-2515).
-func (s *Server) answeredRequestsNote(ctx context.Context, actor *core.Actor, t *core.AgentTask, answeredCount int) (note string, undelivered []core.AnsweredSummary, relevant []core.AnsweredSummary) {
+func (s *Server) answeredRequestsNote(ctx context.Context, actor *core.Actor, t *core.AgentTask, answeredCount int, sameCheckoutProject bool) (note string, undelivered []core.AnsweredSummary, relevant []core.AnsweredSummary) {
 	var b strings.Builder
 	seen := map[string]bool{}
 	projKey := ""
-	if t != nil && t.Issue != nil {
+	if sameCheckoutProject && t != nil && t.Issue != nil {
 		projKey = t.Issue.ProjectKey
 	}
 	if answeredCount > 0 {

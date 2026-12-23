@@ -162,7 +162,7 @@ func delegArmText(arm, h string) string {
 			return "Instead of reading lengthy text into context, use fanout-coordinator (via delegate_task to sonnet) to search, verify, or summarize. This allows wide investigations while you stay focused. " + delegClaims
 		case delegArmManager:
 			return "Instead of reading lengthy text into context, use fanout-coordinator (via delegate_task to sonnet) to search, verify, or summarize. " +
-				`Delegate code changes and fixes to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task), taking over directly if a change is tiny or the worker gets stuck. Review the final diff before shipping. ` + delegClaims
+				`Delegate code changes and fixes to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send), taking over directly if a change is tiny or the worker gets stuck. Review the final diff before shipping. ` + delegClaims
 		}
 	case "codex":
 		if s := delegGenericArmText(arm, "via spawn_agent"); s != "" {
@@ -192,7 +192,7 @@ func delegArmRound(arm, h string) string {
 		case delegArmScouts:
 			return "Use fanout-coordinator (via delegate_task to sonnet) to check findings against the code; decide each verdict and make the fixes yourself."
 		case delegArmManager:
-			return `Hand findings you judge real to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task) to write tests and fixes, review the diff, and record each verdict yourself.`
+			return `Hand findings you judge real to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send) to write tests and fixes, review the diff, and record each verdict yourself.`
 		}
 	case "codex":
 		if s := delegGenericArmRound(arm, "via spawn_agent"); s != "" {

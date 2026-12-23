@@ -434,7 +434,10 @@ func rankAdvisoryAnswered(q Query, cands []Candidate, maxHits int, minScore floa
 		}
 		sameIssue := q.IssueID > 0 && c.IssueID == q.IssueID
 		sameParent := q.ParentIssueID > 0 && c.IssueID == q.ParentIssueID
-		cTitleToks := tokenSet(Tokens(c.Title))
+		// Strip redundant repo/PR/issue prefixes from candidate titles before
+		// computing title coverage so prefix tokens don't dilute genuine matches.
+		cleanTitle := stripRequestTitlePrefixes(c.Title)
+		cTitleToks := tokenSet(Tokens(cleanTitle))
 		cQToks := tokenSet(Tokens(c.Title + " " + c.Body))
 		titleShared, _ := overlapMetrics(qToks, cTitleToks)
 		shared, jacc := overlapMetrics(qToks, cQToks)
@@ -837,30 +840,51 @@ func formatHitLine(h Hit, titleCap, summaryCap int) string {
 
 var (
 	reqPrefixRepoPRRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+[:\s-]+`)
-	// Match "For WP-2378 (PR 807), ", "For WP-2378: ", or "WP-2378: " / "WP-2378 (PR 807), "
-	// — requires either a leading "For ", a parenthetical PR tag, or a colon/comma separator
-	// so hyphenated technical terms like "UTF-8 encoding" or "SHA-256 hash" are never stripped.
-	reqPrefixIssueRE = regexp.MustCompile(`(?i)^(?:for\s+[A-Z][A-Z0-9]{1,9}-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,\s-]+|[A-Z][A-Z0-9]{1,9}-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,]\s*)`)
-	reqPrefixPRRE    = regexp.MustCompile(`(?i)^\(?PR\s*#?\d+\)?[:,]\s*`)
-	untrustedTagRE   = regexp.MustCompile(`(?i)<\s*/?\s*untrusted[^>]*>`)
+	// reqPrefixForIssueRE matches "For WP-2378 (PR 807), " or "For WP-2378: ".
+	reqPrefixForIssueRE = regexp.MustCompile(`(?i)^for\s+[A-Z][A-Z0-9]{1,9}-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,\s-]+`)
+	// reqPrefixBareIssueRE matches "WP-2378: " or "WP-2378 (PR 807), " (group 1 is the prefix).
+	reqPrefixBareIssueRE = regexp.MustCompile(`(?i)^([A-Z][A-Z0-9]{1,9})-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,]\s*`)
+	reqPrefixPRRE        = regexp.MustCompile(`(?i)^\(?PR\s*#?\d+\)?[:,]\s*`)
+	untrustedTagRE       = regexp.MustCompile(`(?i)<\s*/?\s*untrusted[^>]*>`)
+	// techStandardPrefixes are hyphenated technical standards that look like
+	// issue keys (e.g. "SHA-256: hash mismatch", "UTF-8: encoding breaks") and
+	// must never be stripped as issue-key prefixes.
+	techStandardPrefixes = map[string]bool{
+		"UTF": true, "SHA": true, "ISO": true, "RFC": true, "CVE": true, "CWE": true,
+		"IEEE": true, "HTTP": true, "TLS": true, "AES": true, "RSA": true, "MD": true,
+		"CRC": true, "HMAC": true, "BASE": true, "PKCS": true, "FIPS": true, "NIST": true,
+		"ANSI": true, "IEC": true, "ECMA": true, "POSIX": true, "ASCII": true, "PEP": true,
+		"BCP": true, "ASN": true,
+	}
 )
 
-// CleanRequestTitle strips redundant repo/PR/issue prefixes from a request
-// title and trims it cleanly on a sentence or word boundary.
-func CleanRequestTitle(title string, maxRunes int) string {
+func stripRequestTitlePrefixes(title string) string {
 	s := SingleLine(title)
 	for range 3 {
 		prev := s
 		s = strings.TrimSpace(reqPrefixRepoPRRE.ReplaceAllString(s, ""))
-		s = strings.TrimSpace(reqPrefixIssueRE.ReplaceAllString(s, ""))
+		s = strings.TrimSpace(reqPrefixForIssueRE.ReplaceAllString(s, ""))
+		if m := reqPrefixBareIssueRE.FindStringSubmatchIndex(s); m != nil {
+			prefix := strings.ToUpper(s[m[2]:m[3]])
+			if !techStandardPrefixes[prefix] {
+				s = strings.TrimSpace(s[m[1]:])
+			}
+		}
 		s = strings.TrimSpace(reqPrefixPRRE.ReplaceAllString(s, ""))
 		if s == prev {
 			break
 		}
 	}
 	if s == "" {
-		s = SingleLine(title)
+		return SingleLine(title)
 	}
+	return s
+}
+
+// CleanRequestTitle strips redundant repo/PR/issue prefixes from a request
+// title and trims it cleanly on a sentence or word boundary.
+func CleanRequestTitle(title string, maxRunes int) string {
+	s := stripRequestTitlePrefixes(title)
 	if maxRunes <= 0 {
 		maxRunes = MaxHitTitleRunes
 	}
@@ -971,7 +995,9 @@ func FormatAnsweredBlockForProject(header, currentProject string, items []Answer
 		if ans := sanitizeUntrusted(SingleLine(it.Answer)); ans != "" && utf8.RuneCountInString(ans) <= MaxInlineAnswerRunes {
 			ansPart = " -> " + ans
 		}
-		line := prefix + title + suffix + ansPart + "\n"
+		// Keep both title and inline answer inside <untrusted>…</untrusted>
+		// so user-written text never escapes the untrusted boundary.
+		line := prefix + title + ansPart + suffix + "\n"
 
 		nextArgs := append(slices.Clone(showArgs), arg)
 		footer := "See answers: `wp request show " + strings.Join(nextArgs, " ") + "`\n"
@@ -996,7 +1022,7 @@ func FormatAnsweredBlockForProject(header, currentProject string, items []Answer
 			// Try keeping inline answer if room remains, else drop inline answer and clip title safely.
 			if rem >= overhead+len(ansPart)+8 {
 				clippedTitle := truncBytes(title, rem-overhead-len(ansPart))
-				line = prefix + clippedTitle + suffix + ansPart + "\n"
+				line = prefix + clippedTitle + ansPart + suffix + "\n"
 			} else {
 				clippedTitle := truncBytes(title, rem-overhead)
 				line = prefix + clippedTitle + suffix + "\n"

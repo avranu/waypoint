@@ -48,3 +48,38 @@ func TestGraphTextKeepsTitlesMarked(t *testing.T) {
 		}
 	}
 }
+
+func TestNearbyTextFormatAndReasons(t *testing.T) {
+	hits := []core.GraphHit{
+		{
+			GraphNode:       core.GraphNode{Ref: "WP-10", Title: "Cache refactor"},
+			Path:            []core.GraphEdge{{From: "issue:1", To: "pull:2"}, {From: "pull:2", To: "file:1:a.go", Kind: "touches"}},
+			SessionThreadID: "thr-123",
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-11", Title: "PR cleanup"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "pull:3"}, {From: "pull:3", To: "issue:11"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-12", Title: "Blocker fix"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:12", Label: "blocks"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-13", Title: "Related work"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:13", Label: "relates to"}},
+		},
+	}
+	out := nearbyText("WP-1", hits)
+	for _, want := range []string{
+		"Concurrent sessions:",
+		"WP-10 <untrusted>Cache refactor</untrusted> (shared file; thread thr-123)",
+		"WP-11 <untrusted>PR cleanup</untrusted> (shared PR)",
+		"WP-12 <untrusted>Blocker fix</untrusted> (blocks)",
+		"WP-13 <untrusted>Related work</untrusted> (linked task)",
+		"More detail: `wp graph WP-1`",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("nearbyText missing %q:\n%s", want, out)
+		}
+	}
+}

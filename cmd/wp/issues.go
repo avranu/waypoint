@@ -74,6 +74,7 @@ func cmdLs(c *cli, args []string) error {
 	limit := fs.Int("limit", 50, "show at most `N` issues")
 	short(fs, "n", "limit")
 	offset := fs.Int("offset", 0, "skip the first `N` (for paging)")
+	countOnly := fs.Bool("count", false, "print only the exact count of matching issues (not capped at 1,000)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -137,6 +138,20 @@ func cmdLs(c *cli, args []string) error {
 	}
 	if userQuery != "" {
 		terms = append(terms, userQuery)
+	}
+	if *countOnly {
+		q := url.Values{"q": {strings.Join(terms, " ")}, "limit": {"1"}, "offset": {"0"}}
+		var res struct {
+			Total int `json:"total"`
+		}
+		if err := c.do("GET", "/api/v1/issues?"+q.Encode(), nil, &res); err != nil {
+			return err
+		}
+		c.note("Issues in %s.", sc)
+		raw, _ := json.Marshal(struct {
+			Total int `json:"total"`
+		}{Total: res.Total})
+		return c.emit(raw, func() string { return strconv.Itoa(res.Total) })
 	}
 	q := url.Values{"q": {strings.Join(terms, " ")}, "limit": {strconv.Itoa(*limit)}, "offset": {strconv.Itoa(*offset)}}
 	if !c.asJSON {

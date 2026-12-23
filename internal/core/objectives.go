@@ -1054,10 +1054,10 @@ func (o *Objective) diagnosisDue(noBetter int) bool {
 // round has been taken up.
 func (o *Objective) diagnoseDoneError(key string, taken bool) error {
 	if !taken {
-		return invalid("%s's round %d is a diagnose round that hasn't been taken up: take it first (wp next %s), find out why the last %s came no nearer, and record it with wp objective diagnose %s -f FILE (or -m 'TEXT')",
+		return invalid("%s round %d is a diagnose round: take it (`wp next %s`), diagnose why the last %s made no progress, and run `wp objective diagnose %s -f FILE` (or `-m TEXT`)",
 			key, o.Round, key, plural1(o.NoBetter, "round"), key)
 	}
-	return invalid("%s's round %d is a diagnose round: the last %s came no nearer, so it ships no code and the task isn't finished by shipping. Find out why, and record it with wp objective diagnose %s -f FILE (or -m 'TEXT'); round %d opens again as a work round after",
+	return invalid("%s round %d is a diagnose round (last %s made no progress): it ships no code. Record a diagnosis with `wp objective diagnose %s -f FILE` (or `-m TEXT`); round %d then reopens as a work round",
 		key, o.Round, plural1(o.NoBetter, "round"), key, o.Round)
 }
 
@@ -1071,7 +1071,7 @@ func (o *Objective) diagnoseRound() bool {
 // nothing, and finds out why the rounds before it came no nearer.
 func diagnoseBrief(o *Objective) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "  DIAGNOSE ROUND: the last %s made no progress, so this round ships no code (`wp done`, `wp ship`, and `wp pr merge` are refused until diagnosed).\n", plural1(o.NoBetter, "round"))
+	fmt.Fprintf(&b, "  DIAGNOSE ROUND: the last %s made no progress, so this round ships no code—don't change the repo or open a PR (`wp done`, `wp ship`, and `wp pr merge` are refused until diagnosed).\n", plural1(o.NoBetter, "round"))
 	b.WriteString("  Review prior rounds and measure where the problem actually is, classifying the cause:\n")
 	b.WriteString("    - the code: changes aren't moving what's measured (say what would)\n")
 	b.WriteString("    - the check or the judge itself: buggy or measuring the wrong thing\n")

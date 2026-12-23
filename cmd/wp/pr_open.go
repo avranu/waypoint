@@ -680,11 +680,7 @@ func putOffPrompt(key string, p *putOff) string {
 }
 
 // defaultShipReply is core.DefaultShipReply, for servers that don't send it.
-const defaultShipReply = `Reply template (adapt it where it doesn't fit):
-  {task} shipped in PR #{pr} ({url}): <what it does, one or two sentences>.
-  Changes from the task: <what you did differently, or "none">. Deferred: <task keys for what isn't done here, or "nothing">.
-  Tests: <the tests that cover it>.
-  The session can be cleared without losing work.`
+const defaultShipReply = core.DefaultShipReply
 
 // openPR pushes the branch and has Waypoint open the pull request.
 // checkBase refuses a --base git would read as an option (--output=FILE,
