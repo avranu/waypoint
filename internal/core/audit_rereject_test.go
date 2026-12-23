@@ -194,3 +194,141 @@ func TestIdenticalRejectionSpendsNoVerifierCall(t *testing.T) {
 		t.Errorf("verifier calls = %d, want 1", got)
 	}
 }
+
+// Audit #5725.1: own-round, babysit, legacy unweighed, and cross-family
+// verified rejections are all protected against overwrite/reopen by later
+// agents, not only weighed rejections with decided_strength != "".
+func TestStandingRejectionsProtectOwnRoundBabysitLegacyAndCrossFamily(t *testing.T) {
+	t.Run("own_round", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		issue, err := re.s.CreateIssue(re.ctx, re.admin, IssueInput{Project: re.p.Key, Title: "Own round guard"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownSonnet := re.session("claude-sonnet-5-5", "high")
+		res, err := re.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, session_id, created_at, updated_at)
+			SELECT id, 'review', ?, 0, 0 FROM issues WHERE title = ?`, ownSonnet.Session, issue.Title)
+		if err != nil {
+			t.Fatal(err)
+		}
+		round, _ := res.LastInsertId()
+		re.exec(`UPDATE code_audits SET request_key = ? WHERE id = ?`, fmt.Sprintf("review-round:%d", round), re.audit)
+
+		if err := re.mark(ownSonnet, 1, "rejected", "round verdict", ""); err != nil {
+			t.Fatal(err)
+		}
+		if f := re.finding(1); f.DecidedStrength != "" || f.DecidedModel != "claude-sonnet-5-5" || f.DecidedEffort != "high" {
+			t.Fatalf("own-round finding 1 = %+v, want decided_model=claude-sonnet-5-5 decided_effort=high decided_strength=''", f)
+		}
+
+		// A weaker non-own agent cannot replace or reopen the round's rejection.
+		otherHaiku := re.session("claude-haiku-5-5", "high")
+		leaves(re, 1, "at least as strong", func() error { return re.mark(otherHaiku, 1, "rejected", "overwrite", "a.go:2") })
+		for _, state := range []string{"open", "confirmed", "fixed"} {
+			leaves(re, 1, "at least as strong", func() error { return re.mark(otherHaiku, 1, state, "", "") })
+		}
+		// Identical re-mark stays an idempotent no-op.
+		leaves(re, 1, "", func() error { return re.mark(otherHaiku, 1, "rejected", "round verdict", "") })
+
+		// Even when the round itself ran haiku, a different non-own haiku
+		// session cannot reopen its rejection of a sonnet finding.
+		ownHaiku := re.session("claude-haiku-5-5", "high")
+		re.exec(`UPDATE work_log SET session_id = ? WHERE id = ?`, ownHaiku.Session, round)
+		if err := re.mark(ownHaiku, 2, "rejected", "own haiku verdict", ""); err != nil {
+			t.Fatal(err)
+		}
+		for _, state := range []string{"open", "confirmed", "fixed"} {
+			leaves(re, 2, "can't change", func() error { return re.mark(otherHaiku, 2, state, "", "") })
+		}
+		leaves(re, 2, "can't reject", func() error { return re.mark(otherHaiku, 2, "rejected", "different", "b.go:2") })
+
+		// A stronger non-own agent (opus) can reopen an own-round rejection.
+		if err := re.mark(re.session("claude-opus-5-5", "high"), 1, "open", "", ""); err != nil {
+			t.Fatalf("opus reopening own-round rejection: %v", err)
+		}
+	})
+
+	t.Run("babysit_job", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/opus")
+		res, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"claude-sonnet-5-5","effort":"high"}', 60, 0)`, re.admin.User.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job1, _ := res.LastInsertId()
+		if res, err := re.s.db.W.Exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, job1, re.pr(7).ID); err != nil {
+			t.Fatal(err)
+		} else if n, _ := res.RowsAffected(); n == 0 {
+			re.exec(`INSERT INTO babysits(pr_id, job_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, 0, 0)`, re.pr(7).ID, job1, re.admin.User.ID)
+		}
+		babysit1 := *re.admin
+		babysit1.Agent, babysit1.RunnerJob = "claude", job1
+
+		if err := re.mark(&babysit1, 1, "rejected", "babysit verdict", ""); err != nil {
+			t.Fatal(err)
+		}
+		if f := re.finding(1); f.DecidedStrength != "" || f.DecidedModel != "claude-sonnet-5-5" {
+			t.Fatalf("babysit finding 1 = %+v", f)
+		}
+
+		// Another non-own agent (haiku) cannot overwrite or reopen the babysit rejection.
+		otherHaiku := re.session("claude-haiku-5-5", "high")
+		leaves(re, 1, "at least as strong", func() error { return re.mark(otherHaiku, 1, "rejected", "overwrite", "a.go:2") })
+		for _, state := range []string{"open", "confirmed", "fixed"} {
+			leaves(re, 1, "at least as strong", func() error { return re.mark(otherHaiku, 1, state, "", "") })
+		}
+
+		// Even a later weaker active babysit job cannot overwrite a stronger babysit job's rejection.
+		res2, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"claude-haiku-5-5","effort":"high"}', 60, 0)`, re.admin.User.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job2, _ := res2.LastInsertId()
+		re.exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, job2, re.pr(7).ID)
+		babysit2 := *re.admin
+		babysit2.Agent, babysit2.RunnerJob = "claude", job2
+		leaves(re, 1, "at least as strong", func() error { return re.mark(&babysit2, 1, "rejected", "weaker babysit", "a.go:3") })
+		leaves(re, 1, "at least as strong", func() error { return re.mark(&babysit2, 1, "open", "", "") })
+	})
+
+	t.Run("legacy_unrecorded_model", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		re.exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'legacy', evidence = '', decided_by = NULL, decided_agent = 'claude', decided_at = 5,
+			decided_model = '', decided_effort = '', decided_strength = '' WHERE audit_id = ? AND ordinal = 1`, re.audit)
+
+		opus := re.session("claude-opus-5-5", "high")
+		leaves(re, 1, "without a recorded model", func() error { return re.mark(opus, 1, "rejected", "new note", "a.go:2") })
+		for _, state := range []string{"open", "confirmed", "fixed"} {
+			leaves(re, 1, "without a recorded model", func() error { return re.mark(opus, 1, state, "", "") })
+		}
+		// Identical re-mark is still an idempotent no-op.
+		leaves(re, 1, "", func() error { return re.mark(re.session("claude-haiku-5-5", ""), 1, "rejected", "legacy", "") })
+		// A person can still change it.
+		if err := re.mark(re.admin, 1, "open", "", ""); err != nil {
+			t.Fatalf("person reopening legacy rejection: %v", err)
+		}
+	})
+
+	t.Run("cross_family_verified", func(t *testing.T) {
+		re := newRejectionEnv(t, "claude/sonnet")
+		setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+		g := &fakeGateway{
+			answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"a.go:4 acquires mu.Lock()"}`,
+			served: "gemini-4-neon",
+		}
+		configureRejectionGateway(t, re, g)
+
+		haiku := re.session("claude-haiku-5-5", "high")
+		if err := re.reject(haiku, 1, "a.go:4"); err != nil {
+			t.Fatal(err)
+		}
+		// Sonnet (Tier 2) is weaker than the gemini-4-neon (Tier 3) cross-family verifier
+		// even though it is stronger than the proposing haiku session.
+		sonnet := re.session("claude-sonnet-5-5", "high")
+		leaves(re, 1, "at least as strong", func() error { return re.mark(sonnet, 1, "open", "", "") })
+		leaves(re, 1, "at least as strong", func() error { return re.mark(sonnet, 1, "rejected", "other", "a.go:5") })
+		// Opus (Tier 3) is at least as strong as gemini-4-neon and can reopen it.
+		if err := re.mark(re.session("claude-opus-5-5", "high"), 1, "open", "", ""); err != nil {
+			t.Fatalf("opus reopening cross-family verified rejection: %v", err)
+		}
+	})
+}

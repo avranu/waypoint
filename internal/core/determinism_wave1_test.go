@@ -119,7 +119,24 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 	e := newEnv(t)
 	g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
 	j := &fakeJev{status: http.StatusServiceUnavailable, chat: g}
-	gw := httptest.NewServer(j)
+	var hookMu sync.Mutex
+	var onSystemOne func(w http.ResponseWriter, r *http.Request) bool
+	setHook := func(fn func(w http.ResponseWriter, r *http.Request) bool) {
+		hookMu.Lock()
+		onSystemOne = fn
+		hookMu.Unlock()
+	}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/systemone" {
+			hookMu.Lock()
+			fn := onSystemOne
+			hookMu.Unlock()
+			if fn != nil && fn(w, r) {
+				return
+			}
+		}
+		j.ServeHTTP(w, r)
+	}))
 	defer gw.Close()
 	e.s.LLM = gatewayClient()
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
@@ -165,8 +182,10 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 		t.Fatalf("interleaved success failed: %v", err)
 	}
 
-	// Send jevFailThreshold-1 outages, 1 cancelled context (uncounted),
-	// then the threshold outage -> must trip at exactly +jevFailThreshold asks.
+	// Send jevFailThreshold-1 outages, an in-flight cancelled request (must
+	// actually reach /v1/systemone, NOT short-circuit in gatewayWith, and must
+	// neither increment nor reset the consecutive counter — c11452), then the
+	// threshold outage -> must trip on that next outage.
 	j.mu.Lock()
 	j.status = http.StatusServiceUnavailable
 	j.mu.Unlock()
@@ -179,13 +198,31 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 		}
 	}
 	cctx, cancel := context.WithCancel(e.ctx)
-	cancel()
-	_, _, _ = e.s.decideGateway(cctx, "task_safety", "hello", qs, false)
+	cancelDone := make(chan struct{})
+	var cancelHits int
+	setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		cancelHits++
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-cancelDone:
+		}
+		return true
+	})
+	_, _, cerr := e.s.decideGateway(cctx, "task_safety", "hello", qs, false)
+	close(cancelDone)
+	setHook(nil)
+	if !errors.Is(cerr, context.Canceled) {
+		t.Fatalf("in-flight cancel err = %v, want context.Canceled", cerr)
+	}
+	if cancelHits != 1 {
+		t.Fatalf("in-flight cancel hits = %d, want 1 (must reach /v1/systemone)", cancelHits)
+	}
 
 	_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
 	var wait *aiWaitError
 	if !errors.As(err, &wait) {
-		t.Fatalf("threshold failure err = %v, want *aiWaitError", err)
+		t.Fatalf("threshold failure err = %v, want *aiWaitError (in-flight cancel must not reset streak)", err)
 	}
 	askedAtTrip := j.asked()
 	if askedAtTrip-beforeStreak != jevFailThreshold {
@@ -228,6 +265,136 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 		_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
 		if err == nil || errors.As(err, &wait) {
 			t.Fatalf("post-recovery failure %d unexpectedly tripped early: %v", i+1, err)
+		}
+	}
+}
+
+// WP-2669 Wave 1 (c11451): concurrent /v1/systemone failures in the same wave
+// (such as decideAgain's 3 parallel samples) count as one failure, not
+// jevFailThreshold consecutive outages, and a stale in-flight failure that
+// finishes after a later recovery does not taint the post-recovery streak.
+func TestJevCircuitBreakerIgnoresConcurrentWaveAndStaleFailures(t *testing.T) {
+	e := newEnv(t)
+	g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
+	j := &fakeJev{status: http.StatusServiceUnavailable, chat: g}
+	var hookMu sync.Mutex
+	var onSystemOne func(w http.ResponseWriter, r *http.Request) bool
+	setHook := func(fn func(w http.ResponseWriter, r *http.Request) bool) {
+		hookMu.Lock()
+		onSystemOne = fn
+		hookMu.Unlock()
+	}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/systemone" {
+			hookMu.Lock()
+			fn := onSystemOne
+			hookMu.Unlock()
+			if fn != nil && fn(w, r) {
+				return
+			}
+		}
+		j.ServeHTTP(w, r)
+	}))
+	defer gw.Close()
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	qs := map[string]jevQuestion{"q": {Type: "noul", Instructions: "Is this risky?"}}
+
+	// 1. Fire jevFailThreshold concurrent requests that all reach /v1/systemone
+	// before any returns 503 (same wave, as decideAgain does with againSamplesMin=3).
+	arrived := make(chan struct{}, jevFailThreshold)
+	release := make(chan struct{})
+	setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		arrived <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"transient blip"}}`))
+		return true
+	})
+	errs := make([]error, jevFailThreshold)
+	var wg sync.WaitGroup
+	for i := range jevFailThreshold {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _, errs[idx] = e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
+		}(i)
+	}
+	for range jevFailThreshold {
+		<-arrived
+	}
+	close(release)
+	wg.Wait()
+	setHook(nil)
+
+	var wait *aiWaitError
+	for i, err := range errs {
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("concurrent wave call %d err = %v, want non-wait 503 error (one blip must not trip breaker)", i, err)
+		}
+	}
+
+	// Wave 1 counted once; one more sequential outage (wave 2) must still NOT trip.
+	_, _, err := e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
+	if err == nil || errors.As(err, &wait) {
+		t.Fatalf("wave 2 err = %v, want non-wait 503 error", err)
+	}
+	// Wave 3 (jevFailThreshold consecutive waves) MUST trip.
+	_, _, err = e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
+	if !errors.As(err, &wait) {
+		t.Fatalf("wave 3 err = %v, want *aiWaitError", err)
+	}
+
+	// 2. After cooldown, a slow in-flight failure that started BEFORE a later
+	// call succeeded must NOT increment the post-recovery failure count.
+	e.setClock(e.clockNow().Add(jevFailCooldown + time.Minute))
+	slowStarted := make(chan struct{}, 1)
+	unblockSlow := make(chan struct{})
+	var firstReq sync.Once
+	setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		isSlow := false
+		firstReq.Do(func() { isSlow = true })
+		if !isSlow {
+			return false
+		}
+		slowStarted <- struct{}{}
+		<-unblockSlow
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"stale failure"}}`))
+		return true
+	})
+	var slowErr error
+	var slowWG sync.WaitGroup
+	slowWG.Add(1)
+	go func() {
+		defer slowWG.Done()
+		_, _, slowErr = e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
+	}()
+	<-slowStarted
+	j.mu.Lock()
+	j.status = 0
+	j.mu.Unlock()
+	if _, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false); err != nil {
+		t.Fatalf("recovery call failed: %v", err)
+	}
+	close(unblockSlow)
+	slowWG.Wait()
+	setHook(nil)
+	if slowErr == nil || errors.As(slowErr, &wait) {
+		t.Fatalf("stale slow call err = %v, want non-wait 503", slowErr)
+	}
+
+	// Because the stale failure was ignored, jevFailThreshold-1 sequential 503s
+	// must NOT trip the breaker.
+	j.mu.Lock()
+	j.status = http.StatusServiceUnavailable
+	j.mu.Unlock()
+	for i := range jevFailThreshold - 1 {
+		_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("post-stale outage %d tripped early: %v", i+1, err)
 		}
 	}
 }
@@ -439,17 +606,55 @@ func TestRunPeriodicFallbackAIOrderAndAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Cancelled context returns immediately without calling LLM.
+	// 2. Cancelled context returns immediately without calling LLM, and an
+	// in-flight cancellation during the first chain stops fallback to the second.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
 	cctx, cancel := context.WithCancel(e.ctx)
 	cancel()
 	if _, err := e.s.runPeriodicFallbackAI(cctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "cancel", nil, &out); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled ctx err = %v, want context.Canceled", err)
+	}
+	mu.Lock()
+	preCancelCalls := len(calls)
+	mu.Unlock()
+	if preCancelCalls != 0 {
+		t.Fatalf("pre-cancelled ctx made %d LLM calls, want 0", preCancelCalls)
+	}
+
+	cctx2, cancel2 := context.WithCancel(e.ctx)
+	origFn := llm.fn
+	llm.fn = func(prompt string) (string, error) {
+		mu.Lock()
+		calls = append(calls, prompt)
+		mu.Unlock()
+		cancel2()
+		return "", errors.New("verify_review aborted mid-flight")
+	}
+	_, err = e.s.runPeriodicFallbackAI(cctx2, "periodic_verify", []string{"verify_review", "automation"}, "sys", "cancel-mid", nil, &out)
+	llm.fn = origFn
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("in-flight cancel err = %v, want context.Canceled", err)
+	}
+	mu.Lock()
+	midCancelCalls := len(calls)
+	calls = nil
+	mu.Unlock()
+	if midCancelCalls != 1 {
+		t.Fatalf("in-flight cancel made %d LLM calls, want 1 (must not fall back to automation)", midCancelCalls)
 	}
 
 	// 3. When verify_review succeeds, automation is never called and ai_calls records periodic_verify.
 	model, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "verify-ok", nil, &out)
 	if err != nil || !strings.Contains(model, "verify-model") {
 		t.Fatalf("verify_review success: model=%q err=%v", model, err)
+	}
+	mu.Lock()
+	okCalls := len(calls)
+	mu.Unlock()
+	if okCalls != 1 {
+		t.Fatalf("verify_review success made %d LLM calls, want 1", okCalls)
 	}
 	var recordedTask string
 	if err := e.s.db.R.QueryRow(`SELECT task FROM ai_calls ORDER BY id DESC LIMIT 1`).Scan(&recordedTask); err != nil {

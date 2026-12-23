@@ -267,6 +267,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	cctx, cancel := context.WithTimeout(ctx, jevTimeout)
 	defer cancel()
 	cctx, usage := withUsageSink(cctx)
+	failGen := s.jevFailureGen(id)
 	start := time.Now()
 	ans, model, err := d.Decide(cctx, p, jevModel, state, questions)
 	tin, tout := usage.tokens()
@@ -314,7 +315,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.resetJevFailures(id)
 			return nil, "", err
 		}
-		if s.noteJevFailure(id) >= jevFailThreshold {
+		if s.noteJevFailure(id, failGen) >= jevFailThreshold {
 			s.resetJevFailures(id)
 			until := s.now().Add(jevFailCooldown)
 			if hasFallback {
@@ -355,22 +356,44 @@ func isJevOutageError(err error) bool {
 	return errors.As(err, &ne)
 }
 
-func (s *Service) noteJevFailure(pid int64) int {
+func (s *Service) jevFailureGen(pid int64) uint64 {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.jevFails[pid].gen
+}
+
+func (s *Service) noteJevFailure(pid int64, seenGen uint64) int {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.jevFails == nil {
-		b.jevFails = map[int64]int{}
+		b.jevFails = map[int64]jevFailureState{}
 	}
-	b.jevFails[pid]++
-	return b.jevFails[pid]
+	st := b.jevFails[pid]
+	if st.gen != seenGen {
+		// Another call already counted a failure or reset the streak while
+		// this call was in flight: concurrent failures from one wave count
+		// once, and stale post-recovery failures do not taint a new streak.
+		return st.count
+	}
+	st.count++
+	st.gen++
+	b.jevFails[pid] = st
+	return st.count
 }
 
 func (s *Service) resetJevFailures(pid int64) {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.jevFails, pid)
+	if b.jevFails == nil {
+		b.jevFails = map[int64]jevFailureState{}
+	}
+	st := b.jevFails[pid]
+	st.count = 0
+	st.gen++
+	b.jevFails[pid] = st
 }
 
 // jevModelUnavailable reports an error from /v1/systemone that will keep
