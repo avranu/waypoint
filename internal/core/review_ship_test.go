@@ -37,7 +37,7 @@ func (e *loopEnv) shipAndCheck(round int64, marks []string, found ...string) {
 	e.t.Helper()
 	e.mark(round, marks...)
 	res, err := e.ship(e.task.Key, ShipAuto)
-	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") || res.HeldNeedsAgent {
+	if err != nil || res.Pull != nil || !e.heldForCheck(res) || res.HeldNeedsAgent {
 		e.t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for the check of my marks.")
@@ -156,7 +156,7 @@ func TestShipReviewedCheckPatience(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "rejected")
-	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for the check of my marks.")
