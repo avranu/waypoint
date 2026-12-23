@@ -47,7 +47,8 @@ func TestTrustBoundaryP2_PrePushDoesNotRunPRHeadScript(t *testing.T) {
 	// earlier during checkout/setup (c11474).
 	_, baseRanErr := os.Stat(filepath.Join(rec, "base_ran"))
 	refusedPrePush := strings.Contains(log, prePushFile) || strings.Contains(o.Error, prePushFile)
-	if baseRanErr != nil && !(o.State == "done" && res["pre_push"] != nil) && !refusedPrePush {
+	reachedPrePush := baseRanErr == nil || (o.State == "done" && res["pre_push"] != nil) || refusedPrePush
+	if !reachedPrePush {
 		t.Fatalf("job did not reach pre-push step (state=%q err=%q res=%+v):\n%s", o.State, o.Error, res, log)
 	}
 	if !strict {
