@@ -40,6 +40,12 @@ func TestAuditAskedBlockingSaysTheFiveMinutes(t *testing.T) {
 	if strings.Contains(got, "straight away") || strings.Contains(got, "within minutes") || !strings.Contains(got, "within five minutes if one of your pull requests is still being watched") {
 		t.Errorf("blocking: %s", got)
 	}
+	if !strings.Contains(got, "List audits: wp audit ls") || !strings.Contains(got, "cancel this one: wp audit cancel 4") {
+		t.Errorf("blocking asked lacks list/cancel hints:\n%s", got)
+	}
+	if strings.HasSuffix(got, "\n") {
+		t.Errorf("empty-URL asked has trailing newline: %q", got)
+	}
 	e := newEnv(t)
 	if help := strings.Join(strings.Fields(e.wp("audit", "pr", "-h")), " "); strings.Contains(help, "straight away") || !strings.Contains(help, "within five minutes if one of my pull requests is still being watched") {
 		t.Errorf("the --blocking help:\n%s", help)

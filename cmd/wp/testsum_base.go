@@ -130,6 +130,36 @@ func baseArgv(argv []string, failures []testFailure) []string {
 	return append(out, run)
 }
 
+// sameFailureName matches identical failure names, or Vitest "path > test"
+// names whose test suffix matches and whose paths point to the same repo-
+// relative file across different checkout directories (WP-2690).
+func sameFailureName(a, b string) bool {
+	if a == b {
+		return true
+	}
+	af, at, aok := strings.Cut(a, " > ")
+	bf, bt, bok := strings.Cut(b, " > ")
+	if !aok || !bok || at != bt {
+		return false
+	}
+	aAbs, bAbs := strings.HasPrefix(af, "/"), strings.HasPrefix(bf, "/")
+	switch {
+	case aAbs && !bAbs:
+		return strings.HasSuffix(af, "/"+bf)
+	case !aAbs && bAbs:
+		return strings.HasSuffix(bf, "/"+af)
+	case aAbs && bAbs:
+		ap := strings.Split(strings.TrimPrefix(af, "/"), "/")
+		bp := strings.Split(strings.TrimPrefix(bf, "/"), "/")
+		common := 0
+		for common < len(ap) && common < len(bp) && ap[len(ap)-1-common] == bp[len(bp)-1-common] {
+			common++
+		}
+		return common >= 2 || (common == 1 && (len(ap) <= 2 || len(bp) <= 2))
+	}
+	return false
+}
+
 // baseVerdict is what the base run says about one failure here.
 func baseVerdict(f testFailure, base *testResult) string {
 	if base == nil {
@@ -137,7 +167,7 @@ func baseVerdict(f testFailure, base *testResult) string {
 	}
 	pkgFailed, testFailed := false, false
 	for _, b := range base.Failures {
-		if b.Name == f.Name {
+		if sameFailureName(b.Name, f.Name) {
 			return baseFailsToo
 		}
 		if f.Pkg != "" && b.Pkg == f.Pkg {
