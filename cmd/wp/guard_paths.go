@@ -159,6 +159,19 @@ func claudeHome() string {
 	return ""
 }
 
+func resolvedGuardEnv(k string) string {
+	v := os.Getenv(k)
+	if v == "" {
+		return ""
+	}
+	switch k {
+	case "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
+		return realPath(v)
+	}
+	return v
+}
+
 // loosensGuard: p is a file that would loosen the guard: any harness's
 // settings, hooks, commands, agents, skills or plugins file.
 func loosensGuard(p string) bool {
@@ -173,19 +186,7 @@ func loosensGuard(p string) bool {
 	if home != "" {
 		resolvedHome = realPath(home)
 	}
-	resolvedEnv := func(k string) string {
-		v := os.Getenv(k)
-		if v == "" {
-			return ""
-		}
-		switch k {
-		case "CLAUDE_CONFIG_DIR", "CODEX_HOME",
-			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
-			return realPath(v)
-		}
-		return v
-	}
-	if harness.IsProtectedConfigPath(p, resolvedHome, resolvedEnv) {
+	if harness.IsProtectedConfigPath(p, resolvedHome, resolvedGuardEnv) {
 		return true
 	}
 	for _, a := range harness.All() {
@@ -260,68 +261,22 @@ func containsProtectedGuardPath(p string) bool {
 		return false
 	}
 	p = filepath.Clean(p)
-	contains := func(target string) bool {
-		if target == "" {
-			return false
-		}
-		c := filepath.Clean(target)
-		if within(p, c) {
-			return true
-		}
-		if r := realPath(c); r != c && within(p, r) {
-			return true
-		}
-		return false
-	}
 	home, _ := os.UserHomeDir()
-	addHome := func(h string) bool {
-		if h == "" {
-			return false
-		}
-		if contains(filepath.Join(h, ".claude.json")) ||
-			contains(filepath.Join(h, ".claude")) ||
-			contains(filepath.Join(h, ".cursor", "hooks.json")) ||
-			contains(filepath.Join(h, ".config", "opencode")) {
+	for _, root := range harness.ProtectedConfigRoots(home, os.Getenv) {
+		if within(p, root) {
 			return true
 		}
-		geminiDir := filepath.Join(h, ".gemini")
-		for _, sub := range []string{
-			"settings.json", "mcp_config.json", "hooks", "plugins", "extensions", "policies",
-			"antigravity", filepath.Join("config", "hooks.json"), filepath.Join("config", "settings.json"),
-			filepath.Join("config", "hooks"),
-		} {
-			if contains(filepath.Join(geminiDir, sub)) {
-				return true
-			}
-		}
-		codexDir := filepath.Join(h, ".codex")
-		if d := strings.TrimSpace(os.Getenv("CODEX_HOME")); d != "" {
-			codexDir = filepath.Clean(d)
-		}
-		if contains(codexDir) {
+		if r := realPath(root); r != root && within(p, r) {
 			return true
 		}
-		return false
 	}
 	if home != "" {
-		if addHome(home) {
-			return true
-		}
-		if rh := realPath(home); rh != home && addHome(rh) {
-			return true
-		}
-	}
-	for _, envKey := range []string{
-		"CLAUDE_CONFIG_DIR", "CODEX_HOME",
-		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS",
-	} {
-		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" && contains(v) {
-			return true
-		}
-	}
-	for _, a := range harness.All() {
-		if cfg := a.ConfigPath(home, os.Getenv); cfg != "" && contains(cfg) {
-			return true
+		if rh := realPath(home); rh != home {
+			for _, root := range harness.ProtectedConfigRoots(rh, resolvedGuardEnv) {
+				if within(p, root) {
+					return true
+				}
+			}
 		}
 	}
 	return false

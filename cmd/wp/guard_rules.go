@@ -3,6 +3,7 @@ package main
 import (
 	"maps"
 	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -177,6 +178,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		installedDirs map[string]bool
 		vars          map[string][]string
 		fetched       bool
+		findRoots     []string
 	}
 	var stack []groupFrame
 	inGroup := func(cur, anc *guardGroup) bool {
@@ -188,6 +190,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		return false
 	}
 	fetch := false
+	var pipeFindRoots []string
 	leaveGroups := func(target *guardGroup) {
 		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
 			f := stack[len(stack)-1]
@@ -207,9 +210,15 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 					stack[len(stack)-1].fetched = true
 				}
 			}
+			if len(f.findRoots) > 0 {
+				pipeFindRoots = append(pipeFindRoots, f.findRoots...)
+				if len(stack) > 0 {
+					stack[len(stack)-1].findRoots = append(stack[len(stack)-1].findRoots, f.findRoots...)
+				}
+			}
 		}
 	}
-	enterGroups := func(target *guardGroup, pipedFetch bool) {
+	enterGroups := func(target *guardGroup, pipedFetch bool, pipedFind []string) {
 		var top *guardGroup
 		if len(stack) > 0 {
 			top = stack[len(stack)-1].group
@@ -223,8 +232,9 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		for j := len(push) - 1; j >= 0; j-- {
 			frame := groupFrame{
-				group:   push[j],
-				fetched: pipedFetch,
+				group:     push[j],
+				fetched:   pipedFetch,
+				findRoots: append([]string(nil), pipedFind...),
 			}
 			if push[j].Subshell {
 				frame.dir, frame.lost = g.dir, g.lost
@@ -245,6 +255,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		first := i == 0
 		if !c.PipeIn {
 			fetch = false
+			pipeFindRoots = nil
 			if c.AndIn && len(pipeInstalledDirs) > 0 {
 				g.installedDirs = mergeDirSet(g.installedDirs, pipeInstalledDirs)
 			} else if !c.AndIn && (!g.inherit || !first) {
@@ -257,7 +268,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			}
 			g.installedDirs = nil
 		}
-		enterGroups(c.Group, fetch && c.PipeIn)
+		enterGroups(c.Group, fetch && c.PipeIn, pipeFindRoots)
 		for _, sub := range c.Subs {
 			if h := g.child(sub, depth+1); h != nil {
 				return h
@@ -388,6 +399,21 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
 				return h
 			}
+		}
+		switch {
+		case name == "find":
+			roots, _ := findRoots(args)
+			pipeFindRoots = append([]string(nil), roots...)
+			if len(stack) > 0 {
+				stack[len(stack)-1].findRoots = append(stack[len(stack)-1].findRoots, roots...)
+			}
+		case c.PipeIn && len(pipeFindRoots) > 0 && usesXargs(c.Words, name) && isXargsMutator(name, args):
+			if h := g.checkWriteTargets(modeTargets(writeSubtree, pipeFindRoots)); h != nil {
+				return h
+			}
+			pipeFindRoots = nil
+		case c.PipeIn && len(pipeFindRoots) > 0 && !isPipePathFilter(name):
+			pipeFindRoots = nil
 		}
 	}
 	return nil
@@ -2620,7 +2646,9 @@ func kustomizeWriteTargets(args []string) []writeTarget {
 	rest := args[idx+1:]
 	switch args[idx] {
 	case "build":
-		return directTargets(outputValues(scanArgs(rest, "oe", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")))
+		// kustomize build -o DIR writes multiple YAML files when DIR is an
+		// existing directory (5883.6).
+		return modeTargets(writeSubtree, outputValues(scanArgs(rest, "oe", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")))
 	case "localize":
 		// --scope is localize's only flag that takes a value; kustomize
 		// refuses flags it doesn't know.
@@ -3416,38 +3444,40 @@ func wgetWriteTargets(args []string) []writeTarget {
 	sc := scanArgs(args, wgetValShort, wgetValLong...)
 	dirMode := writeDirect
 	if sc.flags["-r"] || sc.flags["--recursive"] || sc.flags["-m"] || sc.flags["--mirror"] ||
-		sc.flags["-p"] || sc.flags["--page-requisites"] || sc.flags["-x"] || sc.flags["--force-directories"] {
+		sc.flags["-p"] || sc.flags["--page-requisites"] || sc.flags["-x"] || sc.flags["--force-directories"] ||
+		sc.flags["--content-disposition"] {
 		dirMode = writeSubtree
 	}
 	var out []writeTarget
-	hasExplicitOutput := false
+	hasExplicitOutputDoc := false
 	for _, o := range sc.values("-O", "--output-document") {
-		hasExplicitOutput = true
+		hasExplicitOutputDoc = true
 		if o != "" && o != "-" {
 			out = append(out, writeTarget{path: o, mode: writeDirect})
 		}
 	}
-	dirs := sc.values("-P", "--directory-prefix")
-	if len(dirs) > 0 {
-		hasExplicitOutput = true
-		out = append(out, modeTargets(dirMode, dirs)...)
-	}
+	destDirs := append([]string(nil), sc.values("-P", "--directory-prefix")...)
 	out = append(out, directTargets(sc.values(wgetAuxWriteFlags...))...)
 	spider := sc.flags["--spider"]
+	isOn := func(v string) bool {
+		return strings.EqualFold(v, "on") || strings.EqualFold(v, "true") || v == "1"
+	}
 	for _, raw := range sc.values("-e", "--execute") {
 		if norm, v, ok := parseWgetExecute(raw); ok {
 			switch {
-			case norm == "spider" && (strings.EqualFold(v, "on") || strings.EqualFold(v, "true") || v == "1"):
+			case norm == "spider" && isOn(v):
 				spider = true
+			case (norm == "recursive" || norm == "mirror" || norm == "pagerequisites" ||
+				norm == "forcedirectories" || norm == "contentdisposition") && isOn(v):
+				dirMode = writeSubtree
 			case norm == "outputdocument":
-				hasExplicitOutput = true
+				hasExplicitOutputDoc = true
 				if v != "" && v != "-" {
 					out = append(out, writeTarget{path: v, mode: writeDirect})
 				}
 			case norm == "directoryprefix":
-				hasExplicitOutput = true
 				if v != "" && v != "-" {
-					out = append(out, writeTarget{path: v, mode: dirMode})
+					destDirs = append(destDirs, v)
 				}
 			case wgetWriteExecuteKeys[norm] && v != "" && v != "-":
 				out = append(out, writeTarget{path: v, mode: writeDirect})
@@ -3455,8 +3485,13 @@ func wgetWriteTargets(args []string) []writeTarget {
 		}
 	}
 	help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-V"] || sc.flags["--version"]
-	if !hasExplicitOutput && !spider && !help && len(sc.pos) > 0 {
-		out = append(out, writeTarget{path: ".", mode: dirMode})
+	if !hasExplicitOutputDoc && !spider && !help && len(sc.pos) > 0 {
+		if len(destDirs) == 0 {
+			destDirs = []string{"."}
+		}
+		out = appendJoinedURLDest(out, destDirs, sc.pos, dirMode)
+	} else if len(destDirs) > 0 {
+		out = append(out, modeTargets(dirMode, destDirs)...)
 	}
 	return out
 }
@@ -4543,7 +4578,19 @@ func writeTargets(name string, args []string) []writeTarget {
 			out = append(out, modeTargets(writeDestroyTree, sc.pos[:len(sc.pos)-1])...)
 		}
 		if len(sc.pos) >= 2 {
-			out = appendJoinedDest(out, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], writeSubtree)
+			srcs := sc.pos[:len(sc.pos)-1]
+			destMode := writeDirect
+			if sc.flags["-r"] || sc.flags["-a"] || sc.flags["-d"] || sc.flags["--recursive"] || sc.flags["--archive"] || sc.flags["--dirs"] {
+				destMode = writeSubtree
+			} else {
+				for _, s := range srcs {
+					if strings.HasSuffix(s, "/") {
+						destMode = writeSubtree
+						break
+					}
+				}
+			}
+			out = appendJoinedDest(out, sc.pos[len(sc.pos)-1:], srcs, destMode)
 		}
 		return out
 	case "sed":
@@ -4628,8 +4675,11 @@ func writeTargets(name string, args []string) []writeTarget {
 			out = append(out, writeTarget{path: ".", mode: writeSubtree})
 		}
 		return out
+	case "find":
+		return findWriteTargets(args)
 	case "kubectl":
-		return directTargets(kubectlWriteTargets(args))
+		// kubectl kustomize -o DIR writes multiple YAML files into DIR (5883.6).
+		return modeTargets(writeSubtree, kubectlWriteTargets(args))
 	case "kustomize":
 		return kustomizeWriteTargets(args)
 	case "wp":
@@ -4657,6 +4707,225 @@ func writeTargets(name string, args []string) []writeTarget {
 	return nil
 }
 
+// urlBaseName extracts the filename segment a remote-name fetcher (`curl -O`,
+// `wget`, `aria2c`, `fetch`, `http -d`, `lwp-download`) derives from raw.
+// dynamic is true when the filename itself depends on an unexpanded shell
+// variable or substitution.
+func urlBaseName(raw string) (base string, dynamic bool) {
+	s := raw
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	var pathPart string
+	if i := strings.Index(s, "://"); i >= 0 {
+		rest := s[i+3:]
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			return "", strings.Contains(rest, "$") || strings.Contains(rest, subPlaceholder)
+		}
+		pathPart = rest[slash+1:]
+	} else {
+		slash := strings.IndexByte(s, '/')
+		if slash < 0 {
+			return "", strings.Contains(s, "$") || strings.Contains(s, subPlaceholder)
+		}
+		pathPart = s[slash+1:]
+	}
+	pathPart = strings.TrimRight(pathPart, "/")
+	if pathPart == "" {
+		return "", false
+	}
+	seg := pathPart
+	if i := strings.LastIndexByte(seg, '/'); i >= 0 {
+		seg = seg[i+1:]
+	}
+	if strings.Contains(seg, "$") || strings.Contains(seg, subPlaceholder) {
+		return seg, true
+	}
+	if dec, err := url.PathUnescape(seg); err == nil {
+		seg = dec
+	}
+	if strings.Contains(seg, "/") {
+		seg = path.Base(seg)
+	}
+	if seg == "" || seg == "." || seg == ".." || seg == "/" {
+		return "", false
+	}
+	return seg, false
+}
+
+// appendJoinedURLDest emits each destination directory and, for every URL with
+// a remote filename, filepath.Join(dest, base) so saving a protected filename
+// into a parent directory (e.g. `wget -P ~ http://127.0.0.1/.claude.json` or
+// `cd ~ && curl -O http://127.0.0.1/.claude.json`) is caught (5883.2). When a
+// URL's filename is dynamic (unexpanded shell variable), the destination is
+// checked as writeSubtree so dynamic filenames cannot land in $HOME.
+func appendJoinedURLDest(out []writeTarget, dests, urls []string, mode writeMode) []writeTarget {
+	destMode := mode
+	bases := make([]string, 0, len(urls))
+	for _, u := range urls {
+		base, dyn := urlBaseName(u)
+		if dyn && destMode == writeDirect {
+			destMode = writeSubtree
+		}
+		if base != "" {
+			bases = append(bases, base)
+		}
+	}
+	for _, d := range dests {
+		out = append(out, writeTarget{path: d, mode: destMode})
+		for _, base := range bases {
+			out = append(out, writeTarget{path: filepath.Join(d, base), mode: writeDirect})
+		}
+	}
+	return out
+}
+
+// findRoots splits find(1) arguments into its starting-point paths (defaulting
+// to ["."]) and the index where the expression begins.
+func findRoots(args []string) (roots []string, exprIdx int) {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch {
+		case a == "-H" || a == "-L" || a == "-P" || (strings.HasPrefix(a, "-O") && len(a) > 2):
+			i++
+			continue
+		case a == "-D":
+			i += 2
+			continue
+		case a == "-f":
+			if i+1 < len(args) {
+				roots = append(roots, args[i+1])
+			}
+			i += 2
+			continue
+		case a == "--":
+			i++
+		}
+		break
+	}
+	for i < len(args) {
+		a := args[i]
+		if a == "" || strings.HasPrefix(a, "-") || a == "(" || a == ")" || a == "!" || a == "," {
+			break
+		}
+		roots = append(roots, a)
+		i++
+	}
+	if len(roots) == 0 {
+		roots = []string{"."}
+	}
+	return roots, i
+}
+
+var findOneArgPreds = map[string]bool{
+	"-name": true, "-iname": true, "-path": true, "-ipath": true,
+	"-wholename": true, "-iwholename": true, "-regex": true, "-iregex": true,
+	"-regextype": true, "-type": true, "-xtype": true, "-size": true,
+	"-mtime": true, "-mmin": true, "-atime": true, "-amin": true,
+	"-ctime": true, "-cmin": true, "-newer": true, "-anewer": true,
+	"-cnewer": true, "-perm": true, "-user": true, "-group": true,
+	"-uid": true, "-gid": true, "-inum": true, "-links": true,
+	"-samefile": true, "-maxdepth": true, "-mindepth": true, "-fstype": true,
+	"-printf": true, "-lname": true, "-ilname": true, "-context": true,
+	"-files0-from": true,
+}
+
+// findWriteTargets extracts write targets for find(1) actions: `-delete`
+// (writeDestroyTree when unfiltered, writeSubtree when filtered so repo temp
+// cleanup like `find . -name '*.tmp' -delete` stays allowed while
+// `find ~/.claude -name settings.json -delete` and `find . -delete` are
+// refused) and output-file actions `-fprint`, `-fprint0`, `-fprintf`, `-fls`.
+func findWriteTargets(args []string) []writeTarget {
+	roots, exprIdx := findRoots(args)
+	var out []writeTarget
+	hasDelete := false
+	hasFilter := false
+	for i := exprIdx; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-delete":
+			hasDelete = true
+		case a == "-fprint" || a == "-fprint0" || a == "-fls":
+			if i+1 < len(args) {
+				out = append(out, writeTarget{path: args[i+1], mode: writeDirect})
+				i++
+			}
+		case a == "-fprintf":
+			if i+1 < len(args) {
+				out = append(out, writeTarget{path: args[i+1], mode: writeDirect})
+			}
+			i += 2
+		case a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir":
+			hasFilter = true
+			for i+1 < len(args) && args[i+1] != ";" && args[i+1] != "+" {
+				i++
+			}
+			if i+1 < len(args) {
+				i++
+			}
+		case findOneArgPreds[a] || (strings.HasPrefix(a, "-newer") && len(a) == 8):
+			hasFilter = true
+			if i+1 < len(args) {
+				i++
+			}
+		case a == "-print" || a == "-print0" || a == "-depth" || a == "-mount" || a == "-xdev" ||
+			a == "-prune" || a == "(" || a == ")" || a == "-a" || a == "-and" || a == "-o" || a == "-or" || a == ",":
+		default:
+			hasFilter = true
+		}
+	}
+	if hasDelete {
+		mode := writeDestroyTree
+		if hasFilter {
+			mode = writeSubtree
+		}
+		out = append(out, modeTargets(mode, roots)...)
+	}
+	return out
+}
+
+func usesXargs(words []string, unwrappedName string) bool {
+	for _, w := range words {
+		b := path.Base(w)
+		if b == "xargs" {
+			return true
+		}
+		if b == unwrappedName {
+			break
+		}
+	}
+	return false
+}
+
+func isXargsMutator(name string, args []string) bool {
+	switch name {
+	case "rm", "rmdir", "unlink", "shred", "truncate", "chmod", "chown", "chgrp",
+		"mv", "cp", "install", "ln", "tee", "dd", "patch", "rsync", "touch":
+		return true
+	case "sed":
+		sc := scanArgs(args, "ef", "--expression", "--file")
+		if sc.flags["--in-place"] {
+			return true
+		}
+		for f := range sc.flags {
+			if strings.HasPrefix(f, "--in-place") || f == "-i" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isPipePathFilter(name string) bool {
+	switch name {
+	case "grep", "egrep", "fgrep", "rg", "sort", "uniq", "head", "tail", "tr", "cut", "awk", "sed", "tee":
+		return true
+	}
+	return false
+}
+
 // fetcherWriteTargets returns filesystem write targets for every command in
 // fetchers (plus ok=true so a structural test enforces that fetchers and
 // writeTargets never drift apart).
@@ -4669,30 +4938,39 @@ func fetcherWriteTargets(name string, args []string) ([]writeTarget, bool) {
 		if len(outDirs) > 0 {
 			baseDir = outDirs[len(outDirs)-1]
 		}
-		var out []string
+		var out []writeTarget
 		for _, o := range sc.values("-o", "--output") {
 			if o == "" || o == "-" {
 				continue
 			}
 			if baseDir != "" && !filepath.IsAbs(o) && !strings.HasPrefix(o, "~") && !strings.HasPrefix(o, "$") {
-				out = append(out, filepath.Join(baseDir, o))
+				out = append(out, writeTarget{path: filepath.Join(baseDir, o), mode: writeDirect})
 			} else {
-				out = append(out, o)
+				out = append(out, writeTarget{path: o, mode: writeDirect})
 			}
 		}
-		out = append(out, sc.values(curlAuxWriteFlags...)...)
+		out = append(out, directTargets(sc.values(curlAuxWriteFlags...))...)
 		for _, w := range sc.values("-w", "--write-out") {
 			targets, _, _ := parseCurlWriteOut(w)
-			out = append(out, targets...)
+			out = append(out, directTargets(targets)...)
 		}
 		remoteWrite := sc.flags["-O"] || sc.flags["--remote-name"] || sc.flags["--remote-name-all"] ||
 			sc.flags["-J"] || sc.flags["--remote-header-name"]
-		if len(outDirs) > 0 {
-			out = append(out, outDirs...)
-		} else if remoteWrite {
-			out = append(out, ".")
+		dirMode := writeDirect
+		if sc.flags["-J"] || sc.flags["--remote-header-name"] {
+			dirMode = writeSubtree
 		}
-		return directTargets(out), true
+		urls := append(append([]string(nil), sc.pos...), sc.val["--url"]...)
+		if remoteWrite {
+			dests := outDirs
+			if len(dests) == 0 {
+				dests = []string{"."}
+			}
+			out = appendJoinedURLDest(out, dests, urls, dirMode)
+		} else if len(outDirs) > 0 {
+			out = append(out, modeTargets(writeDirect, outDirs)...)
+		}
+		return out, true
 	case "wget":
 		return wgetWriteTargets(args), true
 	case "aria2c":
@@ -4702,72 +4980,78 @@ func fetcherWriteTargets(name string, args []string) ([]writeTarget, bool) {
 		if len(dirs) > 0 {
 			baseDir = dirs[len(dirs)-1]
 		}
-		out := append([]string(nil), dirs...)
+		var out []writeTarget
 		outs := sc.values("-o", "--out")
 		for _, o := range outs {
 			if o == "" {
 				continue
 			}
 			if baseDir != "" && !filepath.IsAbs(o) && !strings.HasPrefix(o, "~") && !strings.HasPrefix(o, "$") {
-				out = append(out, filepath.Join(baseDir, o))
+				out = append(out, writeTarget{path: filepath.Join(baseDir, o), mode: writeDirect})
 			} else {
-				out = append(out, o)
+				out = append(out, writeTarget{path: o, mode: writeDirect})
 			}
 		}
 		for _, l := range sc.values("-l", "--log") {
 			if l != "" && l != "-" {
-				out = append(out, l)
+				out = append(out, writeTarget{path: l, mode: writeDirect})
 			}
 		}
-		out = append(out, sc.values(aria2cAuxWriteFlags...)...)
+		out = append(out, directTargets(sc.values(aria2cAuxWriteFlags...))...)
 		for _, idxOut := range sc.val["--index-out"] {
 			if _, p, ok := strings.Cut(idxOut, "="); ok && p != "" {
 				if baseDir != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
-					out = append(out, filepath.Join(baseDir, p))
+					out = append(out, writeTarget{path: filepath.Join(baseDir, p), mode: writeDirect})
 				} else {
-					out = append(out, p)
+					out = append(out, writeTarget{path: p, mode: writeDirect})
 				}
 			}
 		}
 		help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-v"] || sc.flags["--version"]
-		if len(dirs) == 0 && len(outs) == 0 && !help && len(sc.pos) > 0 {
-			out = append(out, ".")
+		if len(outs) == 0 && !help && len(sc.pos) > 0 {
+			dests := dirs
+			if len(dests) == 0 {
+				dests = []string{"."}
+			}
+			out = appendJoinedURLDest(out, dests, sc.pos, writeDirect)
+		} else if len(dirs) > 0 {
+			out = append(out, directTargets(dirs)...)
 		}
-		return directTargets(out), true
+		return out, true
 	case "fetch":
 		sc := scanArgs(args, "oBSTwN", "--output")
 		outs := sc.values("-o", "--output")
-		var out []string
+		var out []writeTarget
 		for _, o := range outs {
 			if o != "" && o != "-" {
-				out = append(out, o)
+				out = append(out, writeTarget{path: o, mode: writeDirect})
 			}
 		}
 		if len(outs) == 0 && !sc.flags["-s"] && !sc.flags["-h"] && !sc.flags["--help"] && len(sc.pos) > 0 {
-			out = append(out, ".")
+			out = appendJoinedURLDest(out, []string{"."}, sc.pos, writeDirect)
 		}
-		return directTargets(out), true
+		return out, true
 	case "http", "https", "xh":
 		sc := scanArgs(args, httpValShort, httpValLong...)
-		var out []string
+		var out []writeTarget
 		outs := outputValues(sc)
 		for _, o := range outs {
 			if o != "" && o != "-" {
-				out = append(out, o)
+				out = append(out, writeTarget{path: o, mode: writeDirect})
 			}
 		}
-		out = append(out, sc.val["--session"]...)
+		out = append(out, directTargets(sc.val["--session"])...)
 		if (sc.flags["-d"] || sc.flags["--download"]) && len(outs) == 0 {
-			out = append(out, ".")
+			out = appendJoinedURLDest(out, []string{"."}, sc.pos, writeDirect)
 		}
-		return directTargets(out), true
+		return out, true
 	case "lwp-download":
 		sc := scanArgs(args, "")
 		if len(sc.pos) >= 2 {
-			return directTargets(sc.pos[1:2]), true
+			return appendJoinedURLDest(nil, sc.pos[1:2], sc.pos[:1], writeDirect), true
 		}
 		if len(sc.pos) == 1 {
-			return directTargets([]string{"."}), true
+			return appendJoinedURLDest(nil, []string{"."}, sc.pos[:1], writeDirect), true
 		}
 		return nil, true
 	case "lwp-request":

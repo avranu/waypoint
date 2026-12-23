@@ -570,6 +570,36 @@ func TestIsProtectedConfigPath(t *testing.T) {
 	}
 }
 
+func TestProtectedConfigRoots(t *testing.T) {
+	home := "/home/alice"
+	env := map[string]string{
+		"CLAUDE_CONFIG_DIR": "/custom/claude",
+		"CODEX_HOME":        "/custom/codex",
+	}
+	roots := ProtectedConfigRoots(home, func(k string) string { return env[k] })
+	has := func(want string) bool {
+		for _, r := range roots {
+			if r == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{
+		"/home/alice/.claude",
+		"/home/alice/.claude.json",
+		"/home/alice/.cursor/hooks.json",
+		"/home/alice/.config/opencode",
+		"/home/alice/.gemini/antigravity",
+		"/custom/claude",
+		"/custom/codex",
+	} {
+		if !has(want) {
+			t.Errorf("ProtectedConfigRoots missing %q (got %v)", want, roots)
+		}
+	}
+}
+
 // A settings file holding a bare null is rewritten, not a panic on a nil map.
 func TestInstallOverNullFile(t *testing.T) {
 	for _, name := range []string{"antigravity", "gemini-cli", "codex"} {
