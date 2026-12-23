@@ -30,17 +30,17 @@ const (
 	gatewayAuditModel = "audit"
 	gatewayFreeModel  = "free"
 
-	// gatewayAuditTimeout is the runner job's outer wall-clock time (seconds):
-	// 3 hours covers (1 + GatewayResends) full cycles of GatewayAdmitWait (10m)
-	// + GatewayQueueMax (20m) + GatewayRunMax (30m) = 180m so interrupted
-	// resends never hit a non-outage outer timeout, while still fitting cleanly
-	// inside reviewAuditWait (5h) even with helpersMaxExtra (35m).
-	// gatewayTaskRunMax is the hard ceiling sent to the gateway when no tighter
-	// GatewayRunMax applies; gatewayTaskSlack is kept for clone, upload, and
-	// answer. The gateway doesn't count a task's time in its queue, so
-	// GatewayQueueMax and GatewayRunMax bound each phase separately while the
-	// runner's deadline bounds the whole (WP-2743, Audit #5851.2).
-	gatewayAuditTimeout = 10800
+	// gatewayAuditTimeout is the runner job's outer wall-clock safety ceiling
+	// (seconds, unchanged from main at 4h10m): it must cover git clone/pack
+	// (RunnerGitTimeout = 15m) plus (1 + GatewayResends) full cycles of
+	// GatewayAdmitWait (10m) + GatewayRunnerUploadTimeout (12m) +
+	// GatewayQueueMax (20m) + GatewayRunMax (30m) + gatewayTaskSlack (2m)
+	// = 233m (13,980s) so interrupted resends never hit a fatal non-outage
+	// outer timeout, while still fitting cleanly inside reviewAuditWait (5h)
+	// even with helpersMaxExtra (35m). Individual stalled tasks are bounded
+	// far tighter by per-job GatewayRunMax (15-30m), gatewayTaskRunCap sent
+	// to OpenLLMs, and CheckAudits recovery (WP-2743, Audit #5878.2).
+	gatewayAuditTimeout = 15000
 	gatewayTaskRunMax   = 3600
 	gatewayTaskRunMin   = 60
 	gatewayTaskSlack    = 120
@@ -1199,7 +1199,7 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 	if t.Error != nil {
 		v.ErrorKind, v.Error = gatewayWord(t.Error.Kind), excerpt(t.Error.Message, 600)
 	}
-	s.noteGatewayProgress(ctx, v)
+	s.noteGatewayProgress(ctx, v, gatewayQueueMaxForJob(j.in.GatewayQueueMax))
 	recordServedBy := func() {
 		if v.Model == "" {
 			return
@@ -1258,23 +1258,35 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 // its status, its tokens and when they last grew, for /wp review (WP-562)
 // to read without asking the gateway inside a hook. Bookkeeping only: a
 // failed write loses one look.
-func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView) {
+//
+// When a task is observed running, running_at is bounded above by
+// min(now, created_at + queueMax) so runner downtime across a queued->running
+// transition or a pre-migration running_at=0 row never resets GatewayRunMax
+// while never charging valid queue wait (<= queueMax) as running time
+// (WP-2743, Audit #5878.1).
+func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView, queueMax time.Duration) {
 	if v.ID == "" || v.Status == GatewayTaskUnknown || v.Status == GatewayTaskRefused {
 		return
 	}
 	now := s.nowMS()
+	qMaxMS := queueMax.Milliseconds()
 	in, out := int64(v.InputTokens), int64(v.OutputTokens)
 	var runningAt int64
 	if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET status = ?, polled_at = ?,
 		running_at = CASE
 			WHEN ? = 'running' AND running_at = 0 THEN
-				CASE WHEN status = 'running' AND created_at > 0 THEN min(?, created_at + ?) ELSE ? END
+				CASE WHEN created_at > 0 AND ? > 0 THEN min(?, created_at + ?) ELSE ? END
+			WHEN ? = 'running' AND created_at > 0 AND ? > 0 THEN
+				min(running_at, ?, created_at + ?)
 			ELSE running_at
 		END,
 		grew_at = CASE WHEN ? + ? > input_tokens + output_tokens THEN ? ELSE grew_at END,
 		input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?
 		RETURNING running_at`,
-		v.Status, now, v.Status, now, GatewayQueueMax.Milliseconds(), now, in, out, now, in, out, v.ID).Scan(&runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		v.Status, now,
+		v.Status, qMaxMS, now, qMaxMS, now,
+		v.Status, qMaxMS, now, qMaxMS,
+		in, out, now, in, out, v.ID).Scan(&runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.WarnContext(ctx, "gateway audit: note the task's progress", "task", v.ID, "err", err)
 	}
 	if runningAt > 0 {
@@ -1362,11 +1374,13 @@ const (
 	gatewayFootprintFreeRunMax = 20 * time.Minute
 	checkGatewayRunMax         = 15 * time.Minute
 	gatewayTaskRunSlack        = 2 * time.Minute
-	// GatewayAdmitWait and GatewayResends are shared with the runner so the
-	// outer job timeout (gatewayAuditTimeout) and the runner's own retry/admit
-	// bounds stay in sync.
-	GatewayAdmitWait = 10 * time.Minute
-	GatewayResends   = 2
+	// Runner-shared gateway phase bounds so the outer job timeout
+	// (gatewayAuditTimeout) and the runner's own clone/admit/upload/resend
+	// bounds stay in sync (Audit #5878.2).
+	RunnerGitTimeout           = 15 * time.Minute
+	GatewayAdmitWait           = 10 * time.Minute
+	GatewayRunnerUploadTimeout = 12 * time.Minute
+	GatewayResends             = 2
 )
 
 func gatewayAuditRunMax(purpose, model string) time.Duration {
@@ -1385,11 +1399,37 @@ func gatewayAuditRunMax(purpose, model string) time.Duration {
 	return GatewayRunMax
 }
 
+func gatewayQueueMaxForJob(queueMaxSecs int64) time.Duration {
+	if queueMaxSecs > 0 {
+		return time.Duration(queueMaxSecs) * time.Second
+	}
+	return GatewayQueueMax
+}
+
 func gatewayRunMaxForJob(runMaxSecs int64) time.Duration {
 	if runMaxSecs > 0 {
 		return time.Duration(runMaxSecs) * time.Second
 	}
 	return GatewayRunMax
+}
+
+// gatewayEffectiveRunningAt resolves the canonical running start timestamp
+// (Unix ms) for a running gateway task, enforcing the invariant
+// running_at <= min(now, created_at + queueMax) so neither pre-migration
+// running_at=0 rows nor queued->running transitions during runner downtime
+// can grant a fresh GatewayRunMax budget (WP-2743, Audit #5878.1).
+func gatewayEffectiveRunningAt(nowMS, createdAt, runningAt int64, queueMax time.Duration) int64 {
+	since := runningAt
+	if createdAt > 0 && queueMax > 0 {
+		capAt := min(nowMS, createdAt+queueMax.Milliseconds())
+		if since <= 0 || capAt < since {
+			since = capAt
+		}
+	}
+	if since <= 0 {
+		return 0
+	}
+	return since
 }
 
 func gatewayTaskRunCap(runMaxSecs int64) int {
@@ -1750,7 +1790,7 @@ type gatewayJobClassification struct {
 // gateway audit job shared by gatewaySlotState, isQueuedOrUnreachableGatewayAudit,
 // and inspectGatewayAudits so thresholds, ordering, and guards never drift
 // (Audit #4380.21, WP-2743).
-func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, taskID, status string, createdAt, runningAt, polledAt, runMaxSecs int64) gatewayJobClassification {
+func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, taskID, status string, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs int64) gatewayJobClassification {
 	nowMS := now.UnixMilli()
 	// One failed poll marks a job unreachable until its next good poll, and
 	// a short Waypoint or gateway blip fails every job's poll at once while
@@ -1779,14 +1819,7 @@ func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, task
 		return gatewayJobClassification{class: gwJobQueued, dur: qDur}
 	}
 	if status == "running" {
-		since := runningAt
-		if since <= 0 && createdAt > 0 {
-			// Pre-migration or un-stamped row with running_at=0: allow up to
-			// GatewayQueueMax of unknown prior queue wait before charging
-			// running time so healthy queued->running tasks are never
-			// spuriously flagged (Audit #5851.1).
-			since = min(nowMS, createdAt+GatewayQueueMax.Milliseconds())
-		}
+		since := gatewayEffectiveRunningAt(nowMS, createdAt, runningAt, gatewayQueueMaxForJob(queueMaxSecs))
 		if since > 0 {
 			runDur := time.Duration(nowMS-since) * time.Millisecond
 			runMax := gatewayRunMaxForJob(runMaxSecs)
@@ -1861,6 +1894,7 @@ func (s *Service) gatewaySlotState(ctx context.Context) (gatewaySlotStats, error
 	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, coalesce(j.started_at, j.created_at),
 		coalesce(gt.task_id, ''), coalesce(gt.status, ''),
 		coalesce(gt.created_at, 0), coalesce(gt.running_at, 0), coalesce(gt.polled_at, 0),
+		CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_queue_max') AS INTEGER), 0) ELSE 0 END,
 		CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_run_max') AS INTEGER), 0) ELSE 0 END
 		FROM runner_jobs j
 		LEFT JOIN gateway_tasks gt ON gt.rowid = (
@@ -1875,13 +1909,13 @@ func (s *Service) gatewaySlotState(ctx context.Context) (gatewaySlotStats, error
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var jobID, startedAt, createdAt, runningAt, polledAt, runMaxSecs int64
+		var jobID, startedAt, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs int64
 		var taskID, status string
-		if err := rows.Scan(&jobID, &startedAt, &taskID, &status, &createdAt, &runningAt, &polledAt, &runMaxSecs); err != nil {
+		if err := rows.Scan(&jobID, &startedAt, &taskID, &status, &createdAt, &runningAt, &polledAt, &queueMaxSecs, &runMaxSecs); err != nil {
 			return st, err
 		}
 		st.total++
-		switch s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, runMaxSecs).class {
+		switch s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs).class {
 		case gwJobUnreachable, gwJobSilentPoll, gwJobNoTask:
 			st.unreachable++
 		case gwJobQueued:
@@ -1924,16 +1958,17 @@ func (s *Service) isQueuedOrUnreachableGatewayAudit(ctx context.Context, a *Code
 		return false
 	}
 	jobID := *a.JobID
-	var startedAt, runMaxSecs int64
+	var startedAt, queueMaxSecs, runMaxSecs int64
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(started_at, created_at),
+		CASE WHEN json_valid(input) THEN coalesce(CAST(json_extract(input, '$.gateway_queue_max') AS INTEGER), 0) ELSE 0 END,
 		CASE WHEN json_valid(input) THEN coalesce(CAST(json_extract(input, '$.gateway_run_max') AS INTEGER), 0) ELSE 0 END
-		FROM runner_jobs WHERE id = ?`, jobID).Scan(&startedAt, &runMaxSecs)
+		FROM runner_jobs WHERE id = ?`, jobID).Scan(&startedAt, &queueMaxSecs, &runMaxSecs)
 	var taskID, status string
 	var createdAt, runningAt, polledAt int64
 	_ = s.db.R.QueryRowContext(ctx, `SELECT task_id, status, created_at, running_at, polled_at FROM gateway_tasks
 		WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID).
 		Scan(&taskID, &status, &createdAt, &runningAt, &polledAt)
-	cls := s.classifyGatewayJob(s.now(), jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, runMaxSecs).class
+	cls := s.classifyGatewayJob(s.now(), jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs).class
 	// Leave running jobs with no gateway task row yet (gwJobNoTask) alone here:
 	// sibling-cancellation targets tasks known to be queued, unreachable, or
 	// stalled past GatewayRunMax at the gateway (CheckAudits independently

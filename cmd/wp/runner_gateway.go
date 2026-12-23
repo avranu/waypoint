@@ -40,8 +40,9 @@ const (
 	// the audit goes to its next model (shared with core.GatewayAdmitWait).
 	gatewayAdmitWait = core.GatewayAdmitWait
 	// gatewayUploadTimeout bounds one upload: to Waypoint, and from there
-	// to the gateway, which answers once it has the task.
-	gatewayUploadTimeout = 12 * time.Minute
+	// to the gateway, which answers once it has the task (shared with
+	// core.GatewayRunnerUploadTimeout).
+	gatewayUploadTimeout = core.GatewayRunnerUploadTimeout
 	// gatewayResends is how often a task is sent again after the gateway
 	// restarted under it (its kind "interrupted": safe to send again;
 	// shared with core.GatewayResends).
@@ -109,6 +110,35 @@ type gatewayTaskView struct {
 	InputTokens  int64           `json:"input_tokens"`
 	OutputTokens int64           `json:"output_tokens"`
 	CostUSD      float64         `json:"cost_usd"`
+}
+
+// effectiveGatewayRunningSince resolves the conservative earliest known start
+// of a gateway task's running phase from all available clocks:
+//   - the runner's already-observed runningSince (including checkpoint state),
+//   - the server's persisted RunningAt (clamped to now against clock skew),
+//   - queuedSince + queueMax once past that bound (protecting queued->running
+//     transitions across downtime even against older servers),
+//   - now if none of the above apply yet.
+func effectiveGatewayRunningSince(now, runningSince, queuedSince time.Time, serverRunningAtMS int64, queueMax time.Duration) time.Time {
+	best := runningSince
+	if serverRunningAtMS > 0 {
+		srv := time.UnixMilli(serverRunningAtMS)
+		if srv.After(now) {
+			srv = now
+		}
+		if best.IsZero() || srv.Before(best) {
+			best = srv
+		}
+	}
+	if !queuedSince.IsZero() && queueMax > 0 {
+		if est := queuedSince.Add(queueMax); !est.After(now) && (best.IsZero() || est.Before(best)) {
+			best = est
+		}
+	}
+	if best.IsZero() {
+		return now
+	}
+	return best
 }
 
 // execGatewayAudit runs the audit's model at the gateway over the checkout
@@ -268,6 +298,21 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		}
 	}
 
+	// Always bound both how long a task may wait queued at the gateway
+	// (GatewayQueueMax, falling back to gatewayDefaultQueueMax, WP-2101,
+	// WP-2362) and how long it may stay in status="running" without
+	// finishing (GatewayRunMax, falling back to gatewayDefaultRunMax,
+	// WP-2743). Both bounds are read off the wall clock so restart handoffs
+	// and transient "unknown" polls never reset them.
+	queueMax := time.Duration(in.GatewayQueueMax) * time.Second
+	if queueMax <= 0 {
+		queueMax = gatewayDefaultQueueMax
+	}
+	runMax := time.Duration(in.GatewayRunMax) * time.Second
+	if runMax <= 0 {
+		runMax = gatewayDefaultRunMax
+	}
+
 	path := fmt.Sprintf("/api/v1/runner/jobs/%d/gateway", run.id)
 	for sent := st.sent; ; sent++ {
 		var view *gatewayTaskView
@@ -318,30 +363,12 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			case "queued":
 				queuedSince = p.clock()
 			case "running":
-				if view.RunningAt > 0 {
-					runningSince = time.UnixMilli(view.RunningAt)
-				} else {
-					runningSince = p.clock()
-				}
+				runningSince = effectiveGatewayRunningSince(p.clock(), time.Time{}, time.Time{}, view.RunningAt, queueMax)
 			}
 		}
 
 		said := view.Status
 		misses := newGatewayMissTracker(p.clock(), gatewayPollEvery)
-		// Always bound both how long a task may wait queued at the gateway
-		// (GatewayQueueMax, falling back to gatewayDefaultQueueMax, WP-2101,
-		// WP-2362) and how long it may stay in status="running" without
-		// finishing (GatewayRunMax, falling back to gatewayDefaultRunMax,
-		// WP-2743). Both bounds are read off the wall clock so restart handoffs
-		// and transient "unknown" polls never reset them.
-		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
-		if queueMax <= 0 {
-			queueMax = gatewayDefaultQueueMax
-		}
-		runMax := time.Duration(in.GatewayRunMax) * time.Second
-		if runMax <= 0 {
-			runMax = gatewayDefaultRunMax
-		}
 
 		markedReady := false
 		if run.claimed != nil && (st.hx == nil || st.hx.panelDone()) {
@@ -442,22 +469,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			now := p.clock()
 			switch view.Status {
 			case "running":
-				if view.RunningAt > 0 {
-					srvRunning := time.UnixMilli(view.RunningAt)
-					if runningSince.IsZero() || srvRunning.Before(runningSince) {
-						runningSince = srvRunning
-					}
-				}
-				if runningSince.IsZero() {
-					if !queuedSince.IsZero() && queueMax > 0 {
-						if est := queuedSince.Add(queueMax); est.Before(now) {
-							runningSince = est
-						}
-					}
-					if runningSince.IsZero() {
-						runningSince = now
-					}
-				}
+				runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, view.RunningAt, queueMax)
 				queuedSince = time.Time{}
 				if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
 					if !p.leaveHandoffReady(run.job) {

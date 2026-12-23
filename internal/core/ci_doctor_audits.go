@@ -791,6 +791,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 		coalesce(j.started_at, j.created_at),
 		coalesce(gt.task_id, ''), coalesce(gt.status, ''),
 		coalesce(gt.created_at, 0), coalesce(gt.running_at, 0), coalesce(gt.polled_at, 0),
+		CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_queue_max') AS INTEGER), 0) ELSE 0 END,
 		CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_run_max') AS INTEGER), 0) ELSE 0 END
 		FROM runner_jobs j
 		LEFT JOIN gateway_tasks gt ON gt.rowid = (
@@ -812,14 +813,14 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 		return rep, err
 	}
 	for rows.Next() {
-		var jobID, auditID, startedAt, createdAt, runningAt, polledAt, runMaxSecs int64
+		var jobID, auditID, startedAt, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs int64
 		var taskID, status string
-		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &runningAt, &polledAt, &runMaxSecs); serr != nil {
+		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &runningAt, &polledAt, &queueMaxSecs, &runMaxSecs); serr != nil {
 			_ = rows.Close()
 			return rep, serr
 		}
 		rep.totalRunning++
-		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, runMaxSecs)
+		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs)
 		var w wedgedGatewayJob
 		flagged := false
 		switch cl.class {
