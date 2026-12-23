@@ -948,3 +948,78 @@ func TestCIDoctorRecoversStalledRunningGatewayAuditAndFailsOver(t *testing.T) {
 		t.Fatalf("stalled attempt = %+v, want timeout/gateway_stalled with Outage=true", got.Attempts)
 	}
 }
+
+// Audit #5851.1 / #5851.5: a pre-migration running gateway task (running_at=0)
+// may have waited up to GatewayQueueMax before entering running, so the server
+// must not charge its queue wait as running time, while still recovering
+// genuinely wedged pre-migration tasks past GatewayQueueMax + runMax + grace.
+func TestCIDoctorLegacyRunningAtZeroDoesNotChargeQueueWait(t *testing.T) {
+	ae := newAgentEnv(t)
+	gw := taskGateway(t, ae.s)
+	box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+	for range 2 {
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ae.work()
+	cHealthy, cWedged := ae.takeOn(box), ae.takeOn(box)
+	vHealthy, vWedged := ae.startTask(cHealthy.ID), ae.startTask(cWedged.ID)
+	now := ae.clockNow()
+
+	// Pre-migration healthy task: created 30m ago (e.g. 18m queued + 12m running),
+	// running_at=0 (unknown exact transition time), freshly polled.
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, running_at = 0, polled_at = ? WHERE task_id = ?`,
+		now.Add(-30*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), vHealthy.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-migration wedged task: created 60m ago (>= 20m queue + 25m free run + 5m grace),
+	// running_at=0, freshly polled.
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, running_at = 0, polled_at = ? WHERE task_id = ?`,
+		now.Add(-60*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), vWedged.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only doctor must flag ONLY the wedged task, never the 30m-old task.
+	findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, now)
+	if err != nil || len(findings) != 1 || !strings.Contains(findings[0].Detail, vWedged.ID) || strings.Contains(findings[0].Detail, vHealthy.ID) {
+		t.Fatalf("doctorGatewayAudits = %+v (%v), want only %s flagged (not %s)", findings, err, vWedged.ID, vHealthy.ID)
+	}
+
+	// CheckAudits recovers the wedged task and leaves the 30m-old healthy task running.
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+	var stHealthy, stWedged string
+	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, cHealthy.ID).Scan(&stHealthy); err != nil || stHealthy != "running" {
+		t.Fatalf("healthy pre-migration job state = %q (%v), want running", stHealthy, err)
+	}
+	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, cWedged.ID).Scan(&stWedged); err != nil || stWedged != "failed" {
+		t.Fatalf("wedged pre-migration job state = %q (%v), want failed", stWedged, err)
+	}
+
+	// Polling the healthy pre-migration task stamps running_at conservatively at
+	// min(now, created_at + GatewayQueueMax) = 10m ago (NOT created_at = 30m ago).
+	gw.mu.Lock()
+	gw.tasks[vHealthy.ID].Status = "running"
+	gw.mu.Unlock()
+	view, err := ae.s.GatewayTask(ae.ctx, ae.admin, cHealthy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRunningAt := now.Add(-30 * time.Minute).Add(GatewayQueueMax).UnixMilli()
+	var gotRunningAt int64
+	if err := ae.s.db.R.QueryRow(`SELECT running_at FROM gateway_tasks WHERE task_id = ?`, vHealthy.ID).Scan(&gotRunningAt); err != nil {
+		t.Fatal(err)
+	}
+	if gotRunningAt != wantRunningAt {
+		t.Fatalf("running_at after poll = %d, want %d (created_at + GatewayQueueMax)", gotRunningAt, wantRunningAt)
+	}
+	if view.RunningAt != wantRunningAt {
+		t.Fatalf("GatewayTaskView.RunningAt = %d, want %d", view.RunningAt, wantRunningAt)
+	}
+}

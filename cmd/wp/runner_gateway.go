@@ -37,14 +37,15 @@ const (
 	gatewayFileFallback    = core.GatewayFileMax
 	// gatewayAdmitWait is how long a job keeps offering its task to a
 	// gateway that says busy (its queue is full, it is restarting) before
-	// the audit goes to its next model.
-	gatewayAdmitWait = 10 * time.Minute
+	// the audit goes to its next model (shared with core.GatewayAdmitWait).
+	gatewayAdmitWait = core.GatewayAdmitWait
 	// gatewayUploadTimeout bounds one upload: to Waypoint, and from there
 	// to the gateway, which answers once it has the task.
 	gatewayUploadTimeout = 12 * time.Minute
 	// gatewayResends is how often a task is sent again after the gateway
-	// restarted under it (its kind "interrupted": safe to send again).
-	gatewayResends = 2
+	// restarted under it (its kind "interrupted": safe to send again;
+	// shared with core.GatewayResends).
+	gatewayResends = core.GatewayResends
 	// A job's result is held to what the server takes (core.RunnerResultMax, 2 MB, and the helpers' runs share it): the answer's text (Waypoint keeps
 	// 60 KB of it) and its findings as JSON.
 	gatewayAnswerMax = 60 << 10
@@ -104,6 +105,7 @@ type gatewayTaskView struct {
 	ErrorKind    string          `json:"error_kind"`
 	Error        string          `json:"error"`
 	RetryAfter   int             `json:"retry_after"`
+	RunningAt    int64           `json:"running_at,omitempty"`
 	InputTokens  int64           `json:"input_tokens"`
 	OutputTokens int64           `json:"output_tokens"`
 	CostUSD      float64         `json:"cost_usd"`
@@ -316,7 +318,11 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			case "queued":
 				queuedSince = p.clock()
 			case "running":
-				runningSince = p.clock()
+				if view.RunningAt > 0 {
+					runningSince = time.UnixMilli(view.RunningAt)
+				} else {
+					runningSince = p.clock()
+				}
 			}
 		}
 
@@ -436,10 +442,23 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			now := p.clock()
 			switch view.Status {
 			case "running":
-				queuedSince = time.Time{}
-				if runningSince.IsZero() {
-					runningSince = now
+				if view.RunningAt > 0 {
+					srvRunning := time.UnixMilli(view.RunningAt)
+					if runningSince.IsZero() || srvRunning.Before(runningSince) {
+						runningSince = srvRunning
+					}
 				}
+				if runningSince.IsZero() {
+					if !queuedSince.IsZero() && queueMax > 0 {
+						if est := queuedSince.Add(queueMax); est.Before(now) {
+							runningSince = est
+						}
+					}
+					if runningSince.IsZero() {
+						runningSince = now
+					}
+				}
+				queuedSince = time.Time{}
 				if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
 					if !p.leaveHandoffReady(run.job) {
 						return saveCheckpoint(view, sent, queuedSince, runningSince)

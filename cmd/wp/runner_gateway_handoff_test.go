@@ -817,3 +817,69 @@ func TestGatewayCheckpointKeepsRunningSince(t *testing.T) {
 		t.Fatalf("resumed stalled task should cancel immediately via RunningSince: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
 	}
 }
+
+// Audit #5851.3 / #5851.5: resuming a checkpoint with zero RunningSince (either
+// saved while still queued and promoted to running during downtime, or saved by
+// an older runner binary before RunningSince existed) must not silently reset
+// the stall clock to a full fresh GatewayRunMax.
+func TestGatewayCheckpointResumeWithoutRunningSince(t *testing.T) {
+	quickGatewayPolls(t)
+	base := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+
+	t.Run("queued checkpoint promoted to running during downtime uses QueuedSince+queueMax", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_q_to_r", Status: "running", Model: "vendor/m1"}
+		relay := &fakeRelay{polls: []any{running}}
+		relay.serve(t)
+
+		p := newTestProc(t)
+		// Queued at base (queueMax=20m, runMax=25m). Resumed at base+46m ->
+		// even with a full 20m queue wait it has been running >= 26m (>= 25m).
+		p.now = func() time.Time { return base.Add(46 * time.Minute) }
+		inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "free", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1500})
+		cp := gatewayCheckpoint{
+			Job:         claimedJob{ID: 9, Kind: "audit", Timeout: 10800, Input: inRaw},
+			Lane:        laneGateway,
+			WorkDir:     t.TempDir(),
+			Prompt:      "Audit it.",
+			Result:      map[string]any{"cli": gatewayCLI},
+			View:        gatewayTaskView{ID: "task_q_to_r", Status: "queued"},
+			QueuedSince: base,
+			StartedAt:   base,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		o := p.execResumedGatewayAudit(ctx, newRun(10800*time.Second), cp)
+		res, _ := o.Result.(map[string]any)
+		_, asked, cancels := relay.counts()
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 || asked != 1 {
+			t.Fatalf("queued->running resume past queueMax+runMax should cancel: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	t.Run("legacy running checkpoint without RunningSince adopts server RunningAt", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_legacy_cp", Status: "running", Model: "vendor/m1", RunningAt: base.UnixMilli()}
+		relay := &fakeRelay{polls: []any{running}}
+		relay.serve(t)
+
+		p := newTestProc(t)
+		p.now = func() time.Time { return base.Add(26 * time.Minute) }
+		inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "free", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1500})
+		cp := gatewayCheckpoint{
+			Job:       claimedJob{ID: 10, Kind: "audit", Timeout: 10800, Input: inRaw},
+			Lane:      laneGateway,
+			WorkDir:   t.TempDir(),
+			Prompt:    "Audit it.",
+			Result:    map[string]any{"cli": gatewayCLI},
+			View:      gatewayTaskView{ID: "task_legacy_cp", Status: "running"},
+			StartedAt: base,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		o := p.execResumedGatewayAudit(ctx, newRun(10800*time.Second), cp)
+		res, _ := o.Result.(map[string]any)
+		_, asked, cancels := relay.counts()
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 || asked != 1 {
+			t.Fatalf("legacy running checkpoint should adopt server RunningAt and cancel: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+}

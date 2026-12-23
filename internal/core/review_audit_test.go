@@ -2511,8 +2511,12 @@ func TestPlanReviewCancelsQueuedOrUnreachableGatewaySiblingWhenReviewerWins(t *t
 			}
 			if tc.taskStatus != "" {
 				taskCreated := a.clockNow().Add(-tc.taskAge).UnixMilli()
-				if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, polled_at) VALUES ('task_sib', ?, ?, 'audit', ?, ?, ?)`,
-					ra.id, jobID, tc.taskStatus, taskCreated, nowMS); err != nil {
+				var runningAt int64
+				if tc.taskStatus == "running" {
+					runningAt = taskCreated
+				}
+				if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, running_at, polled_at) VALUES ('task_sib', ?, ?, 'audit', ?, ?, ?, ?)`,
+					ra.id, jobID, tc.taskStatus, taskCreated, runningAt, nowMS); err != nil {
 					t.Fatal(err)
 				}
 			}

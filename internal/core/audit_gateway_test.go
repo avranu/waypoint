@@ -3504,3 +3504,30 @@ func TestGatewayRunMaxAndStalledFailover(t *testing.T) {
 		}
 	})
 }
+
+// Audit #5851.2 / #5851.7: verify the gateway timeout hierarchy is consistent:
+//   - gatewayAuditTimeout covers (1 + GatewayResends) full cycles of
+//     (GatewayQueueMax + GatewayRunMax) plus GatewayAdmitWait and slack so an
+//     interrupted resend never hits a non-outage outer job deadline before the
+//     queue/run watchdogs fire.
+//   - gatewayAuditTimeout + helpersMaxExtra fits inside reviewAuditWait.
+//   - Every purpose/pool GatewayRunMax + slack fits inside gatewayTaskRunMax.
+func TestGatewayTimeoutHierarchyInvariants(t *testing.T) {
+	needForResends := (1+GatewayResends)*int((GatewayQueueMax+GatewayRunMax)/time.Second) + int(GatewayAdmitWait/time.Second) + gatewayTaskSlack
+	if gatewayAuditTimeout < needForResends {
+		t.Fatalf("gatewayAuditTimeout = %ds < %ds needed for 1+%d attempts of (queue %s + run %s) + admit %s + slack %ds",
+			gatewayAuditTimeout, needForResends, GatewayResends, GatewayQueueMax, GatewayRunMax, GatewayAdmitWait, gatewayTaskSlack)
+	}
+	if total := gatewayAuditTimeout + helpersMaxExtra; total >= int(reviewAuditWait/time.Second) {
+		t.Fatalf("gatewayAuditTimeout + helpersMaxExtra = %ds >= reviewAuditWait %ds", total, int(reviewAuditWait/time.Second))
+	}
+	for _, capDur := range []time.Duration{GatewayRunMax, GatewayFreeRunMax, GatewayFootprintRunMax, gatewayFootprintFreeRunMax, checkGatewayRunMax} {
+		runCap := gatewayTaskRunCap(int64(capDur / time.Second))
+		if runCap <= int(capDur/time.Second) || runCap > gatewayTaskRunMax {
+			t.Fatalf("gatewayTaskRunCap(%s) = %ds, want (%d, %d]", capDur, runCap, int(capDur/time.Second), gatewayTaskRunMax)
+		}
+	}
+	if gatewayTaskRunMax > gatewayAuditTimeout-gatewayTaskSlack {
+		t.Fatalf("gatewayTaskRunMax = %ds > gatewayAuditTimeout-slack (%ds)", gatewayTaskRunMax, gatewayAuditTimeout-gatewayTaskSlack)
+	}
+}

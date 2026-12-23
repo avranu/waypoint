@@ -30,16 +30,17 @@ const (
 	gatewayAuditModel = "audit"
 	gatewayFreeModel  = "free"
 
-	// gatewayAuditTimeout is the runner job's outer wall-clock time (seconds),
-	// leaving room for gatewayAdmitWait, GatewayQueueMax, GatewayRunMax, and
-	// an interrupted resend; a round waits five hours (reviewAuditWait), so
-	// the job ends itself well before that. gatewayTaskRunMax is the hard
-	// ceiling sent to the gateway when no tighter GatewayRunMax applies;
-	// gatewayTaskSlack is kept for the clone, the upload, and the answer.
-	// The gateway doesn't count a task's time in its queue, so GatewayQueueMax
-	// and GatewayRunMax bound each phase separately while the runner's deadline
-	// bounds the whole (WP-2743).
-	gatewayAuditTimeout = 5400
+	// gatewayAuditTimeout is the runner job's outer wall-clock time (seconds):
+	// 3 hours covers (1 + GatewayResends) full cycles of GatewayAdmitWait (10m)
+	// + GatewayQueueMax (20m) + GatewayRunMax (30m) = 180m so interrupted
+	// resends never hit a non-outage outer timeout, while still fitting cleanly
+	// inside reviewAuditWait (5h) even with helpersMaxExtra (35m).
+	// gatewayTaskRunMax is the hard ceiling sent to the gateway when no tighter
+	// GatewayRunMax applies; gatewayTaskSlack is kept for clone, upload, and
+	// answer. The gateway doesn't count a task's time in its queue, so
+	// GatewayQueueMax and GatewayRunMax bound each phase separately while the
+	// runner's deadline bounds the whole (WP-2743, Audit #5851.2).
+	gatewayAuditTimeout = 10800
 	gatewayTaskRunMax   = 3600
 	gatewayTaskRunMin   = 60
 	gatewayTaskSlack    = 120
@@ -947,6 +948,7 @@ type GatewayTaskView struct {
 	Error     string `json:"error,omitempty"`
 	// RetryAfter (seconds): the same request may work after this long.
 	RetryAfter   int     `json:"retry_after,omitempty"`
+	RunningAt    int64   `json:"running_at,omitempty"`
 	InputTokens  int     `json:"input_tokens,omitempty"`
 	OutputTokens int     `json:"output_tokens,omitempty"`
 	CostUSD      float64 `json:"cost_usd,omitempty"`
@@ -1262,12 +1264,21 @@ func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView) {
 	}
 	now := s.nowMS()
 	in, out := int64(v.InputTokens), int64(v.OutputTokens)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE gateway_tasks SET status = ?, polled_at = ?,
-		running_at = CASE WHEN ? = 'running' AND running_at = 0 THEN ? ELSE running_at END,
+	var runningAt int64
+	if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET status = ?, polled_at = ?,
+		running_at = CASE
+			WHEN ? = 'running' AND running_at = 0 THEN
+				CASE WHEN status = 'running' AND created_at > 0 THEN min(?, created_at + ?) ELSE ? END
+			ELSE running_at
+		END,
 		grew_at = CASE WHEN ? + ? > input_tokens + output_tokens THEN ? ELSE grew_at END,
-		input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?`,
-		v.Status, now, v.Status, now, in, out, now, in, out, v.ID); err != nil {
+		input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?
+		RETURNING running_at`,
+		v.Status, now, v.Status, now, GatewayQueueMax.Milliseconds(), now, in, out, now, in, out, v.ID).Scan(&runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.WarnContext(ctx, "gateway audit: note the task's progress", "task", v.ID, "err", err)
+	}
+	if runningAt > 0 {
+		v.RunningAt = runningAt
 	}
 }
 
@@ -1351,6 +1362,11 @@ const (
 	gatewayFootprintFreeRunMax = 20 * time.Minute
 	checkGatewayRunMax         = 15 * time.Minute
 	gatewayTaskRunSlack        = 2 * time.Minute
+	// GatewayAdmitWait and GatewayResends are shared with the runner so the
+	// outer job timeout (gatewayAuditTimeout) and the runner's own retry/admit
+	// bounds stay in sync.
+	GatewayAdmitWait = 10 * time.Minute
+	GatewayResends   = 2
 )
 
 func gatewayAuditRunMax(purpose, model string) time.Duration {
@@ -1764,8 +1780,12 @@ func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, task
 	}
 	if status == "running" {
 		since := runningAt
-		if since <= 0 {
-			since = createdAt
+		if since <= 0 && createdAt > 0 {
+			// Pre-migration or un-stamped row with running_at=0: allow up to
+			// GatewayQueueMax of unknown prior queue wait before charging
+			// running time so healthy queued->running tasks are never
+			// spuriously flagged (Audit #5851.1).
+			since = min(nowMS, createdAt+GatewayQueueMax.Milliseconds())
 		}
 		if since > 0 {
 			runDur := time.Duration(nowMS-since) * time.Millisecond
