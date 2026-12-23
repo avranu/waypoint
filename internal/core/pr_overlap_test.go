@@ -339,7 +339,10 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 	}
 
 	// Verify active babysit on the Stage-2 target PR (#841) DOES defer while
-	// Stage-2 apply is active on its branch (preventing concurrent pushes).
+	// Stage-2 apply is running on its branch (preventing concurrent pushes).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, ovMid.RunnerJobID); err != nil {
+		t.Fatal(err)
+	}
 	be.start(updated841)
 	be.sg.setChecks(updated841.HeadSHA, CommitCheck{Name: "ci / test", State: CheckFailed})
 	be.poll()

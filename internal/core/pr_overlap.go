@@ -23,17 +23,18 @@ const (
 	// or changes state (WP-2565).
 	EvPRReconciled = "pr.reconciled"
 
-	prReconcileSource           = "pr_reconcile"
-	prReconcileTimeout          = 3600
-	prReconcileWorkTimeout      = 2700
-	prReconcileMaxAttempts      = 3
-	prReconcileApplyMaxAttempts = 5
-	prReconcileRetryDelay       = 10 * time.Minute
-	prReconcileDiffTimeout      = 15 * time.Second
-	prOverlapMaxIssues          = 5
-	prOverlapMaxGoals           = 8
-	prOverlapMaxDecisions       = 6
-	prOverlapMaxRequestBody     = 32000
+	prReconcileSource            = "pr_reconcile"
+	prReconcileTimeout           = 3600
+	prReconcileWorkTimeout       = 2700
+	prReconcileMaxAttempts       = 3
+	prReconcileApplyMaxAttempts  = 5
+	prReconcileRetryDelay        = 10 * time.Minute
+	prReconcileBabysitRetryDelay = 2 * time.Minute
+	prReconcileDiffTimeout       = 15 * time.Second
+	prOverlapMaxIssues           = 5
+	prOverlapMaxGoals            = 8
+	prOverlapMaxDecisions        = 6
+	prOverlapMaxRequestBody      = 32000
 
 	// Explicit choice labels for PR overlap escalation requests. Only choosing
 	// overlapChoiceClearHold clears a non-pushed-stack merge hold; free-form
@@ -160,6 +161,10 @@ func overlapHoldsPushedStack(r *prOverlapRow) bool {
 func overlapProtectedFromAutoReset(r *prOverlapRow) bool {
 	return r != nil && (r.Status == proverlap.StatusNeedsPerson || overlapHoldsPushedStack(r))
 }
+
+// overlapStage2TargetSQL is the SQL expression for overlapStage2TargetID on
+// table alias o (target_pr_id, falling back to child_pr_id or keep_pr_id).
+const overlapStage2TargetSQL = `COALESCE(NULLIF(o.target_pr_id, 0), NULLIF(o.child_pr_id, 0), NULLIF(o.keep_pr_id, 0))`
 
 // overlapStage2TargetID returns the PR ID that a Stage-2 apply/retarget row
 // mutates (target_pr_id, falling back to child_pr_id or keep_pr_id).
@@ -1023,18 +1028,21 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 	return &r.Record, otherNum
 }
 
-// activePROverlapApplyFor returns an overlap record that currently has an
-// active Stage-2 apply runner job (status='applying', stage='apply',
-// runner_job_id IS NOT NULL, runner_jobs.state IN ('queued', 'running')) whose
-// mutated target branch is prID.
+// activePROverlapApplyFor returns an overlap record that currently has a
+// Stage-2 apply runner job actively executing or awaiting completion handling
+// (status='applying', stage='apply', runner_job_id IS NOT NULL,
+// runner_jobs.state != 'queued') whose mutated target branch is prID.
 //
 // Stage-1 assessments (detected/queued/running in stage='assess') are strictly
-// read-only and never push to either branch, and Stage-2 apply jobs only push
-// to their chosen target PR (child in stack, keep in consolidate) — never the
-// sibling PR. Scoping babysitter and held-edit push deferral to active Stage-2
-// apply jobs on prID lets own-PR CI, review, and audit babysitting run while
-// overlap assessment waits or runs on another branch, while still preventing
-// concurrent push races on prID (WP-2735).
+// read-only and never push to either branch, a merely queued Stage-2 apply job
+// is not mutating the branch yet (claim-time mutual exclusion guards the
+// transition to running), and Stage-2 apply jobs only push to their chosen
+// target PR (child in stack, keep in consolidate) — never the sibling PR.
+// Keeping the guard active across terminal runner_jobs states until
+// handleReconcileJobFinished clears runner_job_id — and intentionally omitting
+// sibling-PR liveness filters (5572.1) — prevents babysit pushes from racing
+// with post-push inspection, retargeting, or held-protected escalation
+// (WP-2735).
 func (s *Service) activePROverlapApplyFor(ctx context.Context, prID int64) (*proverlap.Record, int) {
 	return s.activePROverlapApplyForQ(ctx, s.db.R, prID)
 }
@@ -1042,14 +1050,15 @@ func (s *Service) activePROverlapApplyFor(ctx context.Context, prID int64) (*pro
 func (s *Service) activePROverlapApplyForQ(ctx context.Context, q kernel.Queryer, prID int64) (*proverlap.Record, int) {
 	var overlapID int64
 	var otherNum int
+	// #nosec G202 -- overlapStage2TargetSQL is a fixed SQL constant; values are bound
 	err := q.QueryRowContext(ctx, `SELECT o.id, coalesce(other.number, 0) FROM pr_overlaps o
 		JOIN runner_jobs j ON j.id = o.runner_job_id
 		LEFT JOIN pull_requests other ON other.id = CASE WHEN o.low_pr_id = ? THEN o.high_pr_id ELSE o.low_pr_id END
 		WHERE o.status = ?
 		  AND o.stage = ?
 		  AND o.runner_job_id IS NOT NULL
-		  AND j.state IN ('queued', 'running')
-		  AND COALESCE(NULLIF(o.target_pr_id, 0), NULLIF(o.child_pr_id, 0), NULLIF(o.keep_pr_id, 0)) = ?
+		  AND j.state != 'queued'
+		  AND `+overlapStage2TargetSQL+` = ?
 		ORDER BY o.updated_at DESC, o.id DESC LIMIT 1`,
 		prID,
 		proverlap.StatusApplying, proverlap.StageApply, prID).Scan(&overlapID, &otherNum)
@@ -1064,8 +1073,8 @@ func (s *Service) activePROverlapApplyForQ(ctx context.Context, q kernel.Queryer
 }
 
 // babysitJobOverlapApplyQ reports whether queued jobID is a non-audit babysit
-// or babysit_held push job whose PR currently has an active Stage-2 overlap
-// apply job targeting that exact branch (WP-2735).
+// or babysit_held push job whose PR currently has a running or finishing
+// Stage-2 overlap apply job targeting that exact branch (WP-2735).
 func (s *Service) babysitJobOverlapApplyQ(ctx context.Context, q kernel.Queryer, jobID int64) (int64, bool) {
 	var kind, source string
 	var sourceID int64
@@ -1087,11 +1096,13 @@ func (s *Service) babysitJobOverlapApplyQ(ctx context.Context, q kernel.Queryer,
 
 // reconcileJobBabysitPushQ reports whether queued pr_reconcile jobID is a
 // Stage-2 apply push job whose target PR currently has a running non-audit
-// babysit or babysit_held push job, preventing concurrent pushes on that branch
-// without deadlocking against queued babysit jobs (WP-2735).
+// babysit or babysit_held push job (mirroring isBabysitPushJob in SQL),
+// preventing concurrent pushes on that branch without deadlocking when both
+// jobs are queued (WP-2735).
 func (s *Service) reconcileJobBabysitPushQ(ctx context.Context, q kernel.Queryer, jobID int64) (int64, bool) {
 	var targetPRID int64
-	err := q.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(o.target_pr_id, 0), NULLIF(o.child_pr_id, 0), NULLIF(o.keep_pr_id, 0), 0)
+	// #nosec G202 -- overlapStage2TargetSQL is a fixed SQL constant; values are bound
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(`+overlapStage2TargetSQL+`, 0)
 		FROM pr_overlaps o
 		WHERE o.runner_job_id = ?
 		  AND o.status = ?
@@ -1113,6 +1124,50 @@ func (s *Service) reconcileJobBabysitPushQ(ctx context.Context, q kernel.Queryer
 		return 0, false
 	}
 	return targetPRID, true
+}
+
+// resumeDeferredPROverlapApplyForPR immediately dispatches any deferred Stage-2
+// apply overlap row targeting prID that was waiting for a babysit round or
+// protected-file push (or whose retry window is due), preventing back-to-back
+// CI babysit rounds from starving Stage-2 apply (WP-2735).
+func (s *Service) resumeDeferredPROverlapApplyForPR(ctx context.Context, prID int64) {
+	if prID == 0 {
+		return
+	}
+	// #nosec G202 -- overlapStage2TargetSQL is a fixed SQL constant; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT o.id FROM pr_overlaps o
+		WHERE o.status = ?
+		  AND o.stage = ?
+		  AND o.runner_job_id IS NULL
+		  AND o.attempts < ?
+		  AND `+overlapStage2TargetSQL+` = ?
+		  AND (
+		      o.next_retry_at IS NULL
+		      OR o.next_retry_at <= ?
+		      OR o.outcome_note LIKE 'waiting for %babysit round%'
+		      OR o.outcome_note LIKE 'waiting for protected-file push%'
+		  )
+		ORDER BY o.updated_at ASC, o.id ASC`,
+		proverlap.StatusApplying, proverlap.StageApply, prReconcileApplyMaxAttempts, prID, s.nowMS())
+	if err != nil {
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if derr := s.dispatchPROverlapReconcile(ctx, id); derr != nil && readFault(derr) {
+			s.log.WarnContext(ctx, "resume deferred Stage-2 PR overlap apply after babysit finished", "overlap", id, "pr", prID, "err", derr)
+		}
+	}
 }
 
 // overlapHoldReason is the single source of truth for whether overlap row r

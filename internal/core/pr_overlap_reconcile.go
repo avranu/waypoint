@@ -320,10 +320,10 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 			if j, jerr := lookupRunnerJob(ctx, s, b.JobID); jerr == nil && j != nil {
 				switch j.State {
 				case "running":
-					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for running babysit round #%d on #%d", b.Round, targetPR.Number), false)
+					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), fmt.Sprintf("waiting for running babysit round #%d on #%d", b.Round, targetPR.Number), false)
 				case "queued":
 					if !s.withdrawQueuedRoundWhy(ctx, b, targetPR, b.JobID, fmt.Sprintf("Withdrawn: PR overlap reconciliation with #%d is applying changes.", otherPR.Number), babysitRoundsWithdrawn) {
-						return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for babysit round #%d on #%d", b.Round, targetPR.Number), false)
+						return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), fmt.Sprintf("waiting for babysit round #%d on #%d", b.Round, targetPR.Number), false)
 					}
 				}
 			}
@@ -333,7 +333,7 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 			return herr
 		}
 		if held {
-			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for protected-file push on #%d", targetPR.Number), false)
+			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), fmt.Sprintf("waiting for protected-file push on #%d", targetPR.Number), false)
 		}
 	} else {
 		if row.SuggestedParentPRID == prB.ID {
@@ -413,11 +413,11 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 				switch j.State {
 				case "running":
 					releasePRLocks()
-					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for running babysit round #%d on #%d", b.Round, targetPR.Number), false)
+					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), fmt.Sprintf("waiting for running babysit round #%d on #%d", b.Round, targetPR.Number), false)
 				case "queued":
 					if !s.withdrawQueuedRoundWhy(ctx, b, targetPR, b.JobID, fmt.Sprintf("Withdrawn: PR overlap reconciliation with #%d is applying changes.", otherPR.Number), babysitRoundsWithdrawn) {
 						releasePRLocks()
-						return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for babysit round #%d on #%d", b.Round, targetPR.Number), false)
+						return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), fmt.Sprintf("waiting for babysit round #%d on #%d", b.Round, targetPR.Number), false)
 					}
 				}
 			}
@@ -428,7 +428,7 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		}
 		if held {
 			releasePRLocks()
-			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for protected-file push on #%d", targetPR.Number), false)
+			return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), fmt.Sprintf("waiting for protected-file push on #%d", targetPR.Number), false)
 		}
 	}
 
@@ -1016,6 +1016,17 @@ func (s *Service) reconcileJobStarted(ctx context.Context, e *Event) {
 			return err
 		}); err != nil {
 			s.log.WarnContext(bg, "mark PR overlap reconciliation running", "job", jobID, "err", err)
+		}
+		// When a Stage-2 apply job starts running, nudge its target PR's
+		// babysitter so any queued babysit round on that branch is withdrawn
+		// immediately (WP-2735).
+		var targetPRID int64
+		// #nosec G202 -- overlapStage2TargetSQL is a fixed SQL constant; values are bound
+		if s.db.R.QueryRowContext(bg, `SELECT COALESCE(`+overlapStage2TargetSQL+`, 0)
+			FROM pr_overlaps o
+			WHERE o.runner_job_id = ? AND o.status = ? AND o.stage = ?`,
+			jobID, proverlap.StatusApplying, proverlap.StageApply).Scan(&targetPRID) == nil && targetPRID != 0 {
+			s.nudgeBabysit(targetPRID, false)
 		}
 	})
 }

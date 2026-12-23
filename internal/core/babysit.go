@@ -1089,6 +1089,7 @@ func (s *Service) babysitJobFinished(ctx context.Context, e *Event) {
 		unlock := s.babysitLocks.lock(prID)
 		s.recordRoundOutcome(bg, bid, jobID)
 		unlock()
+		s.resumeDeferredPROverlapApplyForPR(bg, prID)
 		s.babysitStep(bg, prID, true)
 		s.judgeHeld(bg, prID)
 	})
@@ -1897,6 +1898,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			b = fresh
 		}
 		b.JobID = 0
+		s.goBG(func() { s.resumeDeferredPROverlapApplyForPR(withoutLineLocks(context.WithoutCancel(ctx)), prID) })
 	}
 afterQueuedJob:
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {

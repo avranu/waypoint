@@ -1466,8 +1466,12 @@ func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
 		},
 		"pushed": false,
 	})
-	if got := overlapReconcileJobs(t, be); len(got) != 2 {
+	got := overlapReconcileJobs(t, be)
+	if len(got) != 2 {
 		t.Fatalf("expected Stage-2 apply job targeting #316, got %d overlap jobs", len(got))
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, got[1]); err != nil {
+		t.Fatal(err)
 	}
 
 	pr := be.pr(316)

@@ -1288,6 +1288,7 @@ func (s *Service) finishHeldJob(ctx context.Context, prID, bid, jobID int64) {
 	} else {
 		s.refreshFromForge(ctx, prID)
 	}
+	s.resumeDeferredPROverlapApplyForPR(ctx, prID)
 	s.babysitStep(ctx, prID, true)
 }
 
