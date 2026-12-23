@@ -65,10 +65,14 @@ const (
 // passing check so check-level stagnation and E1->E2->E1 error cycling can be
 // detected without any hardcoded round cap (WP-2732).
 type loopCheckRecord struct {
-	HeadSHA   string    `json:"head_sha,omitempty"`
-	TreeSHA   string    `json:"tree_sha,omitempty"`
-	ErrDigest string    `json:"err_digest,omitempty"`
-	At        time.Time `json:"at"`
+	HeadSHA       string    `json:"head_sha,omitempty"`
+	PrevHeadSHA   string    `json:"prev_head_sha,omitempty"`
+	TreeSHA       string    `json:"tree_sha,omitempty"`
+	ErrDigest     string    `json:"err_digest,omitempty"`
+	ErrorCount    int       `json:"error_count,omitempty"`
+	HasErrorCount bool      `json:"has_error_count,omitempty"`
+	ErrorRefs     []string  `json:"error_refs,omitempty"`
+	At            time.Time `json:"at"`
 }
 
 // loopHealthSignalKind identifies a deterministic loop pathology signal.
@@ -154,6 +158,15 @@ func (r loopHealthReport) hasCheckBlocking() bool {
 func (r loopHealthReport) hasVerifyBlocking() bool {
 	for _, s := range r.Signals {
 		if !s.Advisory && s.Source == "verify" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r loopHealthReport) hasGateBlocking() bool {
+	for _, s := range r.Signals {
+		if !s.Advisory && s.Source == "gate" {
 			return true
 		}
 	}
@@ -291,13 +304,13 @@ func gitAgentRoundDiff(dir, fromSHA, toSHA string, maxBytes int) string {
 }
 
 var testFilePathspecs = []string{
-	"*_test.go",
-	"*.test.*",
-	"*.spec.*",
-	"test_*.py",
-	"*_test.py",
-	"*_test.ts",
-	"*_test.js",
+	":(glob,icase)**/*_test.go",
+	":(glob,icase)**/*.test.*",
+	":(glob,icase)**/*.spec.*",
+	":(glob,icase)**/test_*",
+	":(glob,icase)**/*_test.py",
+	":(glob,icase)**/*_test.ts",
+	":(glob,icase)**/*_test.js",
 }
 
 // gitAgentTestDiff returns a compact (--unified=0) diff restricted to test
@@ -345,11 +358,57 @@ func normalizeCheckErrorDigest(output string) string {
 }
 
 var (
-	checkVolatileRE        = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{7,64}\b`)
-	checkLabeledVolatileRE = lazyre.New(`(?i)(\b(?:run|attempt|iteration|try|line|pid|port)\s*(?:#|=|:)?\s*|:[0-9]{1,5}\b|\b127\.0\.0\.1:|\blocalhost:)\d+`)
-	fileLineRefRE          = lazyre.New(`([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?::(\d+))?`)
-	addedSkipRE            = lazyre.New(`(?i)(?:@pytest\.mark\.skip\b|\b(?:t\.skip(?:f|now)?|it\.skip|test\.skip|describe\.skip|xit|xdescribe|xtest|pytest\.skip|pytest\.mark\.skip|unittest\.skip)\s*\()`)
+	checkVolatileRE         = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{7,64}\b`)
+	checkLabeledVolatileRE  = lazyre.New(`(?i)(\b(?:run|attempt|iteration|try|line|pid|port)\s*(?:#|=|:)?\s*|:[0-9]{1,5}\b|\b127\.0\.0\.1:|\blocalhost:)\d+`)
+	checkErrorCountSuffixRE = lazyre.New(`(?i)\b([1-9]\d*)\s+(?:errors?|failures?|failed|failing)\b`)
+	checkErrorCountPrefixRE = lazyre.New(`(?i)\b(?:errors?|failures?|failed|failing)\s*[:=]\s*([1-9]\d*)\b`)
+	fileLineRefRE           = lazyre.New(`([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?::(\d+))?`)
+	addedSkipRE             = lazyre.New(`(?i)(?:@pytest\.mark\.skip\b|\b(?:t\.skip(?:f|now)?|it\.skip|test\.skip|describe\.skip|xit|xdescribe|xtest|pytest\.skip|pytest\.mark\.skip|unittest\.skip)\s*\()`)
 )
+
+// extractCheckErrorCount extracts a reported positive failure/error count from
+// check output (e.g. "50 errors remaining", "3 failed", "errors: 12"), taking
+// the last summary match in the output when multiple appear.
+func extractCheckErrorCount(output string) (int, bool) {
+	if strings.TrimSpace(output) == "" {
+		return 0, false
+	}
+	bestEnd := -1
+	bestVal := 0
+	for _, re := range []*lazyre.Regexp{checkErrorCountSuffixRE, checkErrorCountPrefixRE} {
+		for _, idx := range re.FindAllStringSubmatchIndex(output, -1) {
+			if len(idx) < 4 || idx[2] < 0 || idx[3] < 0 {
+				continue
+			}
+			n, err := strconv.Atoi(output[idx[2]:idx[3]])
+			if err != nil || n <= 0 {
+				continue
+			}
+			if idx[1] > bestEnd {
+				bestEnd = idx[1]
+				bestVal = n
+			}
+		}
+	}
+	return bestVal, bestEnd >= 0
+}
+
+// extractCheckErrorRefs returns up to 8 unique file:line references (with line
+// > 0) extracted from failing check output for recurring-location detection.
+func extractCheckErrorRefs(output string) []string {
+	refs := extractFileLineRefs(output)
+	var out []string
+	for _, r := range refs {
+		if r.line <= 0 {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s:%d", r.path, r.line))
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
 
 type fileLineRef struct {
 	path string
@@ -532,11 +591,12 @@ func detectTreeCycle(entries []treeEntry, curHead, curTree string) string {
 			}
 		}
 	}
-	// 2. Check whether the latest recorded entry itself reverted to an earlier failed tree.
+	// 2. Check whether the latest recorded entry itself reverted to an earlier
+	// failed tree (only while current HEAD has not moved on to a new non-reverting tree).
 	if len(entries) >= 3 {
 		lastIdx := len(entries) - 1
 		ti := entries[lastIdx].treeSHA
-		if ti != "" && entries[lastIdx-1].treeSHA != "" && entries[lastIdx-1].treeSHA != ti {
+		if ti != "" && (curTree == "" || curTree == ti) && entries[lastIdx-1].treeSHA != "" && entries[lastIdx-1].treeSHA != ti {
 			for j := lastIdx - 2; j >= 0; j-- {
 				if entries[j].treeSHA == ti {
 					return fmt.Sprintf("%s (%s) returned to the exact same git tree as earlier %s (%s)",
@@ -577,8 +637,8 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 		})
 	}
 
-	// 2. Check-stage stagnation & oscillation (same normalized error, empty
-	// output, clean-HEAD repeats, E1->E2->E1 error cycle, or check tree revert).
+	// 2. Check-stage stagnation, oscillation, non-shrinking error counts,
+	// recurring file:line failures, and diff-based heuristic/regex churn.
 	if !l.LastCheckPassed && len(l.CheckHistory) > 0 {
 		if l.CheckSameErrStreak >= loopCheckSameErrThreshold {
 			rep.Signals = append(rep.Signals, loopHealthSignal{
@@ -586,12 +646,28 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 				Source: "check",
 				Detail: fmt.Sprintf("reality check failed %d consecutive times with the same error output", l.CheckSameErrStreak),
 			})
+		} else {
+			if nonShrink := detectCheckNonShrinkingCount(l.CheckHistory); nonShrink != "" {
+				rep.Signals = append(rep.Signals, loopHealthSignal{
+					Kind:   loopSigStagnation,
+					Source: "check",
+					Detail: nonShrink,
+				})
+			}
+			if recRef := detectCheckRecurringRef(l.CheckHistory); recRef != "" {
+				rep.Signals = append(rep.Signals, loopHealthSignal{
+					Kind:   loopSigStagnation,
+					Source: "check",
+					Detail: recRef,
+				})
+			}
 		}
-		if sameHead := trailingSameCheckHead(l.CheckHistory); sameHead >= loopCheckSameErrThreshold {
+		lastCheckHead := l.CheckHistory[len(l.CheckHistory)-1].HeadSHA
+		if sameHead := trailingSameCheckHead(l.CheckHistory); sameHead >= loopCheckSameErrThreshold && (curHead == "" || lastCheckHead == curHead) {
 			rep.Signals = append(rep.Signals, loopHealthSignal{
 				Kind:   loopSigStagnation,
 				Source: "check",
-				Detail: fmt.Sprintf("reality check failed %d consecutive times on the same HEAD %s", sameHead, short7(cmpStr(curHead, l.LastCheckFailHead))),
+				Detail: fmt.Sprintf("reality check failed %d consecutive times on the same HEAD %s", sameHead, short7(lastCheckHead)),
 			})
 		}
 		if cyc := detectCheckErrorCycle(l.CheckHistory); cyc != "" {
@@ -616,10 +692,14 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 				Detail: osc,
 			})
 		}
+		if chkHeur := detectCheckHeuristicChurn(l, runDir); len(chkHeur) > 0 {
+			rep.Signals = append(rep.Signals, chkHeur...)
+		}
 	}
 
 	// 3. Gate-level ignored-stage or unverified-alternation stagnation.
-	if l.IgnoredStageStreak >= loopIgnoredStageThreshold && l.IgnoredStage != "" {
+	dirtyClearedByNewHead := l.IgnoredStage == "dirty" && curHead != "" && l.IgnoredStageHead != "" && curHead != l.IgnoredStageHead
+	if l.IgnoredStageStreak >= loopIgnoredStageThreshold && l.IgnoredStage != "" && !dirtyClearedByNewHead {
 		rep.Signals = append(rep.Signals, loopHealthSignal{
 			Kind:   loopSigIgnoredGate,
 			Source: "gate",
@@ -894,6 +974,142 @@ func detectCheckErrorCycle(hist []loopCheckRecord) string {
 	return ""
 }
 
+func detectCheckNonShrinkingCount(hist []loopCheckRecord) string {
+	if len(hist) < loopCheckSameErrThreshold {
+		return ""
+	}
+	a, b, c := hist[len(hist)-3], hist[len(hist)-2], hist[len(hist)-1]
+	if !a.HasErrorCount || !b.HasErrorCount || !c.HasErrorCount {
+		return ""
+	}
+	if c.ErrorCount >= a.ErrorCount {
+		return fmt.Sprintf("reality check error count did not shrink across %d consecutive runs (%d -> %d -> %d)",
+			loopCheckSameErrThreshold, a.ErrorCount, b.ErrorCount, c.ErrorCount)
+	}
+	return ""
+}
+
+func parseStoredFileLineRefs(raw []string) []fileLineRef {
+	if len(raw) == 0 {
+		return nil
+	}
+	return extractFileLineRefs(strings.Join(raw, " "))
+}
+
+func detectCheckRecurringRef(hist []loopCheckRecord) string {
+	if len(hist) < loopCheckSameErrThreshold {
+		return ""
+	}
+	a, b, c := hist[len(hist)-3], hist[len(hist)-2], hist[len(hist)-1]
+	if c.HasErrorCount && b.HasErrorCount && c.ErrorCount < b.ErrorCount {
+		return ""
+	}
+	refsA := parseStoredFileLineRefs(a.ErrorRefs)
+	refsB := parseStoredFileLineRefs(b.ErrorRefs)
+	refsC := parseStoredFileLineRefs(c.ErrorRefs)
+	if len(refsA) == 0 || len(refsB) == 0 || len(refsC) == 0 {
+		return ""
+	}
+	for _, r := range refsC {
+		if r.line <= 0 {
+			continue
+		}
+		single := []fileLineRef{r}
+		if gapsShareCloseLine(single, refsB) && gapsShareCloseLine(single, refsA) {
+			return fmt.Sprintf("reality check failed %d consecutive times at the same location (%s:%d)",
+				loopCheckSameErrThreshold, r.path, r.line)
+		}
+	}
+	return ""
+}
+
+func detectCheckHeuristicChurn(l *sessionLoop, runDir string) []loopHealthSignal {
+	if l == nil || runDir == "" || len(l.CheckHistory) < 2 {
+		return nil
+	}
+	start := 0
+	if len(l.CheckHistory) > loopMaxDiffWindow {
+		start = len(l.CheckHistory) - loopMaxDiffWindow
+	}
+	var pushes []prchurn.Push
+	var findings []prchurn.Finding
+	seen := map[string]bool{}
+	var lastCleanHead string
+	for i := start; i < len(l.CheckHistory); i++ {
+		ch := l.CheckHistory[i]
+		if ch.HeadSHA == "" || seen[ch.HeadSHA] {
+			continue
+		}
+		prev := ch.PrevHeadSHA
+		if prev == "" {
+			if lastCleanHead != "" {
+				prev = lastCleanHead
+			} else {
+				prev = l.StartHead
+			}
+		}
+		lastCleanHead = ch.HeadSHA
+		if ch.HeadSHA == prev {
+			continue
+		}
+		seen[ch.HeadSHA] = true
+		diff := gitAgentRoundDiff(runDir, prev, ch.HeadSHA, loopMaxDiffBytesPerRound)
+		if diff == "" {
+			continue
+		}
+		pushes = append(pushes, prchurn.Push{
+			SHA:     ch.HeadSHA,
+			PrevSHA: prev,
+			Diff:    diff,
+			At:      ch.At,
+		})
+		findings = append(findings, prchurn.Finding{
+			ID:       fmt.Sprintf("chk%d", i+1),
+			Source:   "loop_check",
+			RoundKey: ch.HeadSHA,
+			At:       ch.At,
+		})
+	}
+	if len(pushes) < 2 || lastCleanHead == "" {
+		return nil
+	}
+	rep := prchurn.Analyze(prchurn.Input{
+		Findings: findings,
+		Pushes:   pushes,
+		Thresholds: prchurn.Thresholds{
+			DisablePushChurn:     true,
+			HeuristicChurnRounds: prchurn.DefaultHeuristicChurnRounds,
+			RoundLoopRounds:      0,
+		},
+	})
+	lastShort := strings.ToLower(short7(lastCleanHead))
+	activePaths := map[string]bool{}
+	for _, hc := range rep.HeuristicChurn {
+		if hc.Kind == "finding-history" {
+			continue
+		}
+		for _, csha := range hc.Commits {
+			clow := strings.ToLower(strings.TrimSpace(csha))
+			if (lastShort != "" && strings.HasPrefix(clow, lastShort)) || strings.EqualFold(clow, lastCleanHead) {
+				activePaths[hc.Path] = true
+				break
+			}
+		}
+	}
+	var sigs []loopHealthSignal
+	for _, sig := range rep.Signals {
+		if sig.Kind == prchurn.SignalHeuristicChurn && activePaths[sig.Path] {
+			sigs = append(sigs, loopHealthSignal{
+				Kind:   loopSigHeuristicChurn,
+				Source: "check",
+				Path:   sig.Path,
+				Detail: sig.Detail,
+			})
+		}
+	}
+	return sigs
+}
+
 type gapClause struct {
 	raw    string
 	tokens map[string]bool
@@ -923,6 +1139,9 @@ func splitGapClauses(gaps, summary string) []gapClause {
 			continue
 		}
 		out = append(out, gapClause{raw: p, tokens: toks, refs: refs})
+	}
+	if len(out) == 1 && len(out[0].refs) == 0 && strings.TrimSpace(summary) != "" {
+		out[0].refs = extractFileLineRefs(summary)
 	}
 	return out
 }
@@ -954,13 +1173,29 @@ func isLoopStopword(w string) bool {
 	}
 }
 
+func sameFileRefPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if !strings.Contains(a, "/") && strings.HasSuffix(b, "/"+a) {
+		return true
+	}
+	if !strings.Contains(b, "/") && strings.HasSuffix(a, "/"+b) {
+		return true
+	}
+	return false
+}
+
 func gapsShareCloseLine(a, b []fileLineRef) bool {
 	for _, ra := range a {
 		if ra.line <= 0 {
 			continue
 		}
 		for _, rb := range b {
-			if rb.line > 0 && ra.path == rb.path && absInt(ra.line-rb.line) <= 10 {
+			if rb.line > 0 && sameFileRefPath(ra.path, rb.path) && absInt(ra.line-rb.line) <= 10 {
 				return true
 			}
 		}
@@ -971,7 +1206,7 @@ func gapsShareCloseLine(a, b []fileLineRef) bool {
 func gapsShareFile(a, b []fileLineRef) bool {
 	for _, ra := range a {
 		for _, rb := range b {
-			if ra.path == rb.path {
+			if sameFileRefPath(ra.path, rb.path) {
 				return true
 			}
 		}
@@ -990,6 +1225,9 @@ func gapsMatch(a, b gapClause) bool {
 	if strings.EqualFold(strings.TrimSpace(a.raw), strings.TrimSpace(b.raw)) {
 		return true
 	}
+	if gapsShareCloseLine(a.refs, b.refs) {
+		return true
+	}
 	inter := 0
 	for t := range a.tokens {
 		if b.tokens[t] {
@@ -997,9 +1235,6 @@ func gapsMatch(a, b gapClause) bool {
 		}
 	}
 	union := len(a.tokens) + len(b.tokens) - inter
-	if gapsShareCloseLine(a.refs, b.refs) && inter >= 1 {
-		return true
-	}
 	if union == 0 {
 		return false
 	}
