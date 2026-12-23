@@ -1075,3 +1075,183 @@ func TestPROverlapTerminalSweepRecoveryResumeFilterAndFrontOrder(t *testing.T) {
 		}
 	})
 }
+
+// WP-2735 + WP-2730 integration: Stage-2 apply deferral on a running babysit
+// round goes through deferOverlapPreEnqueueCAS (incrementing defer_count,
+// bounding total deferrals, and preserving the structured babysit wait prefix)
+// so resumeDeferredPROverlapApplyForPR still wakes it immediately when the
+// babysit round finishes and resets defer_count on dispatch.
+func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
+	t.Run("increments_defer_count_and_resumes_immediately_on_babysit_finish", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/core/defer_resume.go b/internal/core/defer_resume.go\n" +
+			"--- a/internal/core/defer_resume.go\n+++ b/internal/core/defer_resume.go\n@@ -1,2 +1,3 @@\n+var deferResume = 1\n"
+		setOverlapDiff(be, "930aaa", diff)
+		setOverlapDiff(be, "931bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 930, Title: "PR 930 (parent)", HeadRef: "feat-930", HeadSHA: "930aaa"},
+			{Number: 931, Title: "PR 931 (child)", HeadRef: "feat-931", HeadSHA: "931bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+
+		pr931 := be.pr(931)
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, pr931.ID)
+		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+			t.Fatalf("expected 1 Stage-1 overlap job, got %+v err=%v", ovs, err)
+		}
+
+		// Start a running babysit round on child #931 before Stage-1 finishes.
+		be.drain()
+		b931 := be.start(pr931)
+		rawBS, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Prompt: "fix ci", Repo: "https://github.com/me/app.git",
+			Base: pr931.HeadRef, Branch: pr931.HeadRef, Push: true, Permission: AgentEditRun,
+		})
+		bsJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+			Input: rawBS, Source: babysitSource, SourceID: b931.ID, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ?, state = 'working', round = 1 WHERE id = ?`, bsJob.ID, b931.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, bsJob.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stage-1 completes with ActionStack -> Stage-2 defers on running babysit round.
+		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 930, ChildPRNumber: 931,
+				GoalAlignment: "stack", ArchitecturePlan: "stack #931 onto #930", Summary: "Stack.",
+			},
+			"pushed": false,
+		})
+
+		ov1, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov1.Status != PROverlapStatusApplying || ov1.Stage != proverlap.StageApply || ov1.RunnerJobID != 0 {
+			t.Fatalf("expected deferred Stage-2 apply, got %+v", ov1)
+		}
+		if ov1.DeferCount != 1 {
+			t.Fatalf("expected defer_count=1 after first babysit deferral, got %d", ov1.DeferCount)
+		}
+		if ov1.StageStartedAt.IsZero() || ov1.NextRetryAt == nil {
+			t.Fatalf("expected stage_started_at and next_retry_at set, got start=%v retry=%v", ov1.StageStartedAt, ov1.NextRetryAt)
+		}
+		if !strings.HasPrefix(ov1.OutcomeNote, prOverlapWaitBabysitPrefix) {
+			t.Fatalf("expected outcome_note prefixed with %q, got %q", prOverlapWaitBabysitPrefix, ov1.OutcomeNote)
+		}
+
+		// A second retry while the babysit round is still running increments defer_count to 2.
+		be.setClock(be.clockNow().Add(prReconcileBabysitRetryDelay + time.Second))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, be.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		ov2, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov2.RunnerJobID != 0 || ov2.DeferCount != 2 {
+			t.Fatalf("expected defer_count=2 while babysit round still running, got job=%d defer_count=%d", ov2.RunnerJobID, ov2.DeferCount)
+		}
+
+		// Finishing the babysit round immediately wakes Stage-2 via
+		// resumeDeferredPROverlapApplyForPR (before next_retry_at) and resets defer_count to 0.
+		be.endRound(bsJob.ID, "done", "", map[string]any{"pushed": false})
+		ovResumed, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ovResumed.RunnerJobID == 0 {
+			t.Fatalf("expected Stage-2 apply immediately dispatched when babysit finished, got %+v", ovResumed)
+		}
+		if ovResumed.DeferCount != 0 {
+			t.Fatalf("expected defer_count reset to 0 after Stage-2 dispatch, got %d", ovResumed.DeferCount)
+		}
+	})
+
+	t.Run("exhausts_deferral_budget_when_babysit_stays_running", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/core/defer_exhaust.go b/internal/core/defer_exhaust.go\n" +
+			"--- a/internal/core/defer_exhaust.go\n+++ b/internal/core/defer_exhaust.go\n@@ -1,2 +1,3 @@\n+var deferExhaust = 1\n"
+		setOverlapDiff(be, "932aaa", diff)
+		setOverlapDiff(be, "933bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 932, Title: "PR 932 (parent)", HeadRef: "feat-932", HeadSHA: "932aaa"},
+			{Number: 933, Title: "PR 933 (child)", HeadRef: "feat-933", HeadSHA: "933bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+
+		pr933 := be.pr(933)
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, pr933.ID)
+		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+			t.Fatalf("expected 1 Stage-1 overlap job, got %+v err=%v", ovs, err)
+		}
+
+		be.drain()
+		b933 := be.start(pr933)
+		rawBS, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Prompt: "fix ci", Repo: "https://github.com/me/app.git",
+			Base: pr933.HeadRef, Branch: pr933.HeadRef, Push: true, Permission: AgentEditRun,
+		})
+		bsJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+			Input: rawBS, Source: babysitSource, SourceID: b933.ID, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ?, state = 'working', round = 1 WHERE id = ?`, bsJob.ID, b933.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, bsJob.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 932, ChildPRNumber: 933,
+				GoalAlignment: "stack", ArchitecturePlan: "stack #933 onto #932", Summary: "Stack.",
+			},
+			"pushed": false,
+		})
+
+		// Drive remaining deferrals up to prReconcileMaxDeferrals while babysit stays running.
+		for i := 1; i < prReconcileMaxDeferrals; i++ {
+			if err := be.s.dispatchPROverlapReconcile(be.ctx, ovs[0].ID); err != nil {
+				t.Fatalf("dispatch %d: %v", i, err)
+			}
+		}
+
+		ovFinal, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ovFinal.Status != PROverlapStatusFailed {
+			t.Fatalf("expected Stage-2 apply to fail after %d babysit deferrals, got status=%q defer_count=%d note=%q",
+				prReconcileMaxDeferrals, ovFinal.Status, ovFinal.DeferCount, ovFinal.OutcomeNote)
+		}
+		if !strings.Contains(ovFinal.OutcomeNote, "deferral budget exhausted") || !strings.Contains(ovFinal.OutcomeNote, prOverlapWaitBabysitPrefix) {
+			t.Fatalf("expected outcome_note mentioning deferral budget exhausted and babysit wait, got %q", ovFinal.OutcomeNote)
+		}
+	})
+}
