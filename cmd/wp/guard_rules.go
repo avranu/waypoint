@@ -2852,8 +2852,7 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 		inputFiles = sc.values("-i", "--input-file")
 		deferCheckWgetExec = sc.values("-e", "--execute")
 	case "aria2c":
-		sc := scanArgs(args, "dosjxkUi", "--dir", "--out", "--header", "--input-file", "--conf-path", "--user-agent", "--max-connection-per-server", "--split",
-			"--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy")
+		sc := scanArgs(args, aria2cValShort, aria2cValLong...)
 		if h := g.proxyValuesHit(name, sc.values("--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy"), false, argOpen); h != nil {
 			return h
 		}
@@ -2978,11 +2977,41 @@ func stripServerVarPrefix(s string) (string, bool) {
 	return s, false
 }
 
+// splitURLAuthority strips an optional scheme ("scheme://") and splits raw at
+// the first path/query/fragment delimiter ('/', '?', '#').
+func splitURLAuthority(raw string) (auth, tail string) {
+	r := raw
+	if i := strings.Index(r, "://"); i >= 0 {
+		r = r[i+3:]
+	}
+	if i := strings.IndexAny(r, "/?#"); i >= 0 {
+		return r[:i], r[i:]
+	}
+	return r, ""
+}
+
+// isServerVarAuthority reports whether an authority component (before '/', '?',
+// '#') consists solely of $WAYPOINT_SERVER / $WP_SERVER (braced or unbraced)
+// with an optional numeric :port and no userinfo ('@') or extra host suffix.
+func isServerVarAuthority(auth string) bool {
+	if strings.Contains(auth, "@") {
+		return false
+	}
+	rest, ok := stripServerVarPrefix(auth)
+	if !ok {
+		return false
+	}
+	return rest == "" || (len(rest) > 1 && rest[0] == ':' && isDigits(rest[1:]))
+}
+
 // hasUnresolvedNonServerVar reports whether exp still contains a shell variable
 // or substitution other than a leading $WAYPOINT_SERVER / $WP_SERVER URL prefix.
 func hasUnresolvedNonServerVar(exp string) bool {
-	if rest, ok := stripServerVarPrefix(exp); ok && (rest == "" || rest[0] == '/' || rest[0] == '?' || rest[0] == '#' || rest[0] == ':') {
-		return strings.Contains(rest, "$") || strings.Contains(rest, subPlaceholder)
+	if !strings.Contains(exp, "://") {
+		auth, tail := splitURLAuthority(exp)
+		if isServerVarAuthority(auth) {
+			return strings.Contains(tail, "$") || strings.Contains(tail, subPlaceholder)
+		}
 	}
 	return strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
 }
@@ -3223,12 +3252,44 @@ func (g *guard) wgetExecuteHit(name string, vals []string, argOpen func(string) 
 
 func wgetWriteTargets(args []string) []string {
 	sc := scanArgs(args, wgetValShort, wgetValLong...)
-	out := sc.values("-O", "--output-document", "-P", "--directory-prefix", "-o", "--output-file", "-a",
-		"--append-output", "--save-cookies")
-	for _, raw := range sc.values("-e", "--execute") {
-		if norm, v, ok := parseWgetExecute(raw); ok && wgetWriteExecuteKeys[norm] && v != "" && v != "-" {
-			out = append(out, v)
+	var out []string
+	hasExplicitOutput := false
+	for _, o := range sc.values("-O", "--output-document") {
+		hasExplicitOutput = true
+		if o != "" && o != "-" {
+			out = append(out, o)
 		}
+	}
+	dirs := sc.values("-P", "--directory-prefix")
+	if len(dirs) > 0 {
+		hasExplicitOutput = true
+		out = append(out, dirs...)
+	}
+	out = append(out, sc.values("-o", "--output-file", "-a", "--append-output", "--save-cookies")...)
+	spider := sc.flags["--spider"]
+	for _, raw := range sc.values("-e", "--execute") {
+		if norm, v, ok := parseWgetExecute(raw); ok {
+			switch {
+			case norm == "spider" && (strings.EqualFold(v, "on") || strings.EqualFold(v, "true") || v == "1"):
+				spider = true
+			case norm == "outputdocument":
+				hasExplicitOutput = true
+				if v != "" && v != "-" {
+					out = append(out, v)
+				}
+			case norm == "directoryprefix":
+				hasExplicitOutput = true
+				if v != "" && v != "-" {
+					out = append(out, v)
+				}
+			case wgetWriteExecuteKeys[norm] && v != "" && v != "-":
+				out = append(out, v)
+			}
+		}
+	}
+	help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-V"] || sc.flags["--version"]
+	if !hasExplicitOutput && !spider && !help && len(sc.pos) > 0 {
+		out = append(out, ".")
 	}
 	return out
 }
@@ -3304,12 +3365,15 @@ func parseCurlConnectToHost(s string) (string, bool) {
 // read as addresses or other options.
 var (
 	curlValShort = "oHdXuAebcFTwmxKrEzYyUCDQ"
-	curlValLong  = []string{"--output", "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--request", "--user",
+	curlValLong  = []string{"--output", "--output-dir", "--url", "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--request", "--user",
 		"--user-agent", "--referer", "--cookie", "--cookie-jar", "--form", "--upload-file", "--write-out", "--max-time", "--connect-timeout", "--proxy", "--preproxy",
 		"--socks4", "--socks4a", "--socks5", "--socks5-hostname", "--config",
 		"--range", "--cert", "--key", "--cacert", "--capath", "--retry", "--retry-delay", "--retry-max-time", "--json", "--limit-rate", "--max-filesize",
 		"--oauth2-bearer", "--time-cond", "--dump-header", "--stderr", "--interface", "--url-query", "--resolve", "--connect-to", "--proxy-user", "--netrc-file",
 		"--form-string", "--trace", "--trace-ascii", "--libcurl", "--etag-save", "--etag-compare", "--hsts", "--alt-svc", "--max-redirs"}
+	aria2cValShort = "dosjxkUil"
+	aria2cValLong  = []string{"--dir", "--out", "--header", "--input-file", "--conf-path", "--user-agent", "--max-connection-per-server", "--split",
+		"--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy", "--log", "--save-session", "--save-cookies"}
 	wgetValShort = "oOaPeUTtwQiBlADIX"
 	wgetValLong  = []string{"--output-document", "--output-file", "--append-output", "--directory-prefix", "--execute", "--config", "--user-agent", "--timeout",
 		"--tries", "--wait", "--limit-rate", "--input-file", "--base", "--header", "--post-data", "--post-file", "--user", "--password", "--http-user", "--http-password",
@@ -3338,16 +3402,11 @@ func hostish(u string) bool {
 // urlHost is the host of an address as written in a command; "" when it
 // can't be known. $WAYPOINT_SERVER stands for the server's host.
 func (g *guard) urlHost(raw string) string {
-	r := raw
-	if i := strings.Index(r, "://"); i >= 0 {
-		r = r[i+3:]
-	}
-	if rest, ok := stripServerVarPrefix(r); ok && (rest == "" || rest[0] == '/' || rest[0] == '?' || rest[0] == '#' || rest[0] == ':') {
+	auth, _ := splitURLAuthority(raw)
+	if isServerVarAuthority(auth) {
 		return g.server
 	}
-	if i := strings.IndexAny(r, "/?#"); i >= 0 {
-		r = r[:i]
-	}
+	r := auth
 	if i := strings.LastIndex(r, "@"); i >= 0 {
 		r = r[i+1:]
 	}
@@ -3463,48 +3522,40 @@ func gitTagMutates(args []string) bool {
 	return pos > 0 && !listMode
 }
 
-// gitSafeConfigKeys is the strict allow-list of git config keys that never
-// execute commands, load external config files, reroute proxies/URLs, or
-// weaken repository hooks/credentials. Any key outside this allow-list (and
-// the value-checked keys in gitDangerousConfigHit) fails closed.
+// gitSafeConfigKeys is the strictly audited allow-list of pure data/formatting
+// git config keys that never execute external programs (such as merge strategy
+// binaries via pull.twohead), load external config files, reroute proxies/URLs,
+// or weaken repository safety checks. Any key outside this allow-list (and the
+// value-checked keys in gitDangerousConfigHit) fails closed.
 var gitSafeConfigKeys = map[string]bool{
-	"user.name": true, "user.email": true, "user.signingkey": true, "user.useconfigonly": true,
+	"user.name": true, "user.email": true, "user.useconfigonly": true,
 	"commit.gpgsign": true, "commit.verbose": true, "commit.cleanup": true, "commit.status": true,
 	"tag.gpgsign": true, "tag.sort": true, "tag.forcesignannotated": true,
-	"gpg.format":    true,
 	"core.autocrlf": true, "core.safecrlf": true, "core.eol": true, "core.filemode": true,
 	"core.quotepath": true, "core.ignorecase": true, "core.longpaths": true, "core.precomposeunicode": true,
-	"core.symlinks": true, "core.abbrev": true, "core.commentchar": true, "core.sparsecheckout": true,
-	"core.sparsecheckoutcone": true, "core.untrackedcache": true, "core.splitindex": true, "core.whitespace": true,
-	"core.compression": true, "core.loosecompression": true, "core.packedgitlimit": true, "core.bigfilethreshold": true,
-	"core.protectntfs": true, "core.protecthfs": true, "core.checkstat": true, "core.trustctime": true,
-	"core.fscache": true, "core.preloadindex": true, "core.logallrefupdates": true, "core.bare": true,
-	"core.repositoryformatversion": true, "core.ignorestat": true,
+	"core.abbrev": true, "core.commentchar": true, "core.whitespace": true, "core.compression": true,
+	"core.preloadindex": true, "core.untrackedcache": true, "core.fscache": true,
 	"diff.algorithm": true, "diff.renames": true, "diff.renamelimit": true, "diff.mnemonicprefix": true,
 	"diff.noprefix": true, "diff.colormoved": true, "diff.colormovedws": true, "diff.context": true,
-	"diff.interhunkcontext": true, "diff.statgraphwidth": true, "diff.submodule": true, "diff.wserrorhighlight": true,
-	"diff.indentheuristic": true, "diff.dirstat": true, "diff.wordregex": true, "diff.suppressblankempty": true,
-	"diff.srcprefix": true, "diff.dstprefix": true, "diff.relative": true,
+	"diff.interhunkcontext": true, "diff.submodule": true, "diff.wserrorhighlight": true,
+	"diff.indentheuristic": true, "diff.suppressblankempty": true, "diff.srcprefix": true,
+	"diff.dstprefix": true, "diff.relative": true,
 	"log.date": true, "log.decorate": true, "log.abbrevcommit": true, "log.follow": true,
 	"log.showsignature": true, "log.mailmap": true, "log.showroot": true, "log.graphcolors": true,
 	"log.excludedecoration": true,
-	"format.pretty":         true, "format.signoff": true, "format.numbered": true, "format.subjectprefix": true,
-	"format.thread": true, "format.coverletter": true, "format.to": true, "format.cc": true,
-	"format.suffix": true, "format.noprefix": true, "format.from": true, "format.notes": true,
-	"format.signature": true, "format.encodeemailheaders": true,
+	"format.pretty":         true, "format.signoff": true, "format.numbered": true,
+	"format.subjectprefix": true, "format.noprefix": true, "format.from": true, "format.notes": true,
 	"merge.ff": true, "merge.conflictstyle": true, "merge.renormalize": true, "merge.renamelimit": true,
-	"merge.autostash": true, "merge.verifysignatures": true, "merge.stat": true, "merge.log": true,
-	"merge.verbosity": true, "merge.suppressdest": true, "merge.directoryrenames": true,
-	"rebase.autosquash": true, "rebase.autostash": true, "rebase.missingcommitscheck": true, "rebase.updaterefs": true,
-	"rebase.stat": true, "rebase.abbreviatecommands": true, "rebase.reschedulefailedexec": true,
-	"rebase.forkpoint": true, "rebase.backend": true,
-	"pull.rebase": true, "pull.ff": true, "pull.twohead": true,
-	"push.default": true, "push.autosetupremote": true, "push.followtags": true,
-	"push.recursesubmodules": true, "push.useforceifincludes": true,
-	"fetch.prune": true, "fetch.prunetags": true, "fetch.parallel": true, "fetch.recursesubmodules": true,
-	"fetch.output": true, "fetch.all": true, "fetch.showforcedupdates": true, "fetch.writecommitgraph": true,
-	"fetch.negotiationalgorithm": true,
-	"checkout.defaultremote":     true, "checkout.workers": true, "checkout.guess": true,
+	"merge.autostash": true, "merge.stat": true, "merge.log": true, "merge.verbosity": true,
+	"merge.directoryrenames": true,
+	"rebase.autosquash":      true, "rebase.autostash": true, "rebase.missingcommitscheck": true,
+	"rebase.updaterefs": true, "rebase.stat": true, "rebase.abbreviatecommands": true,
+	"rebase.reschedulefailedexec": true, "rebase.forkpoint": true,
+	"pull.rebase": true, "pull.ff": true,
+	"push.default": true, "push.autosetupremote": true, "push.followtags": true, "push.useforceifincludes": true,
+	"fetch.prune": true, "fetch.prunetags": true, "fetch.parallel": true, "fetch.output": true,
+	"fetch.all": true, "fetch.showforcedupdates": true, "fetch.writecommitgraph": true,
+	"checkout.defaultremote": true, "checkout.workers": true, "checkout.guess": true,
 	"branch.sort": true, "branch.autosetupmerge": true, "branch.autosetuprebase": true,
 	"status.short": true, "status.branch": true, "status.showuntrackedfiles": true, "status.relativepaths": true,
 	"status.aheadbehind": true, "status.submodulesummary": true, "status.showstash": true,
@@ -3513,22 +3564,10 @@ var gitSafeConfigKeys = map[string]bool{
 	"grep.linenumber":    true, "grep.extendedregexp": true, "grep.patterntype": true,
 	"grep.fallbacktonoindex": true, "grep.column": true, "grep.fullname": true, "grep.threads": true,
 	"rerere.enabled": true, "rerere.autoupdate": true,
-	"submodule.recurse": true, "submodule.fetchjobs": true, "submodule.active": true,
-	"gc.auto": true, "gc.autopacklimit": true, "gc.autodetach": true, "gc.writecommitgraph": true,
-	"pack.threads": true, "pack.window": true, "pack.depth": true, "pack.compression": true,
-	"pack.windowmemory": true, "pack.deltacachesize": true,
-	"index.threads": true, "index.version": true,
-	"feature.manyfiles": true, "feature.experimental": true,
-	"protocol.version": true,
-	"http.version":     true, "http.lowspeedlimit": true, "http.lowspeedtime": true, "http.postbuffer": true,
-	"http.maxrequests": true, "http.followredirects": true, "http.useragent": true,
-	"apply.whitespace": true, "apply.ignorewhitespace": true,
-	"am.threeway": true, "am.keepcr": true,
 	"blame.date": true, "blame.coloring": true, "blame.markunblamablelines": true, "blame.markignoredlines": true,
-	"clean.requireforce": true, "column.ui": true,
+	"column.ui":       true,
 	"stash.showpatch": true, "stash.showstat": true, "stash.showincludeuntracked": true,
-	"worktree.guessremote": true,
-	"i18n.commitencoding":  true, "i18n.logoutputencoding": true,
+	"i18n.commitencoding": true, "i18n.logoutputencoding": true,
 }
 
 // gitDangerousConfigHit reports a guard hit unless key/vals match the strict
@@ -4230,21 +4269,6 @@ func writeTargets(name string, args []string) []string {
 		}
 	case "touch", "mkdir", "rm", "rmdir", "unlink", "shred", "truncate", "patch":
 		return scanArgs(args, "sr").pos
-	case "curl":
-		return scanArgs(args, curlValShort, curlValLong...).values("-o", "--output", "-D", "--dump-header", "-c", "--cookie-jar", "--stderr", "--trace",
-			"--trace-ascii", "--libcurl", "--etag-save", "--hsts", "--alt-svc")
-	case "wget":
-		return wgetWriteTargets(args)
-	case "http", "https", "xh":
-		return scanArgs(args, httpValShort, httpValLong...).values("-o", "--output")
-	case "lwp-download":
-		sc := scanArgs(args, "")
-		if len(sc.pos) >= 2 {
-			return sc.pos[1:2]
-		}
-		if len(sc.pos) == 1 {
-			return []string{"."}
-		}
 	case "kubectl":
 		return kubectlWriteTargets(args)
 	case "wp":
@@ -4264,8 +4288,117 @@ func writeTargets(name string, args []string) []string {
 		if len(sc.pos) > 0 {
 			return []string{"."}
 		}
+	default:
+		if targets, ok := fetcherWriteTargets(name, args); ok {
+			return targets
+		}
 	}
 	return nil
+}
+
+// fetcherWriteTargets returns filesystem write targets for every command in
+// fetchers (plus ok=true so a structural test enforces that fetchers and
+// writeTargets never drift apart).
+func fetcherWriteTargets(name string, args []string) ([]string, bool) {
+	switch name {
+	case "curl":
+		sc := scanArgs(args, curlValShort, curlValLong...)
+		outDirs := sc.val["--output-dir"]
+		baseDir := ""
+		if len(outDirs) > 0 {
+			baseDir = outDirs[len(outDirs)-1]
+		}
+		var out []string
+		for _, o := range sc.values("-o", "--output") {
+			if o == "" || o == "-" {
+				continue
+			}
+			if baseDir != "" && !filepath.IsAbs(o) && !strings.HasPrefix(o, "~") && !strings.HasPrefix(o, "$") {
+				out = append(out, filepath.Join(baseDir, o))
+			} else {
+				out = append(out, o)
+			}
+		}
+		out = append(out, sc.values("-D", "--dump-header", "-c", "--cookie-jar", "--stderr", "--trace",
+			"--trace-ascii", "--libcurl", "--etag-save", "--hsts", "--alt-svc")...)
+		remoteWrite := sc.flags["-O"] || sc.flags["--remote-name"] || sc.flags["--remote-name-all"] ||
+			sc.flags["-J"] || sc.flags["--remote-header-name"]
+		if len(outDirs) > 0 {
+			out = append(out, outDirs...)
+		} else if remoteWrite {
+			out = append(out, ".")
+		}
+		return out, true
+	case "wget":
+		return wgetWriteTargets(args), true
+	case "aria2c":
+		sc := scanArgs(args, aria2cValShort, aria2cValLong...)
+		dirs := sc.values("-d", "--dir")
+		baseDir := ""
+		if len(dirs) > 0 {
+			baseDir = dirs[len(dirs)-1]
+		}
+		out := append([]string(nil), dirs...)
+		outs := sc.values("-o", "--out")
+		for _, o := range outs {
+			if o == "" {
+				continue
+			}
+			if baseDir != "" && !filepath.IsAbs(o) && !strings.HasPrefix(o, "~") && !strings.HasPrefix(o, "$") {
+				out = append(out, filepath.Join(baseDir, o))
+			} else {
+				out = append(out, o)
+			}
+		}
+		out = append(out, sc.values("-l", "--log", "--save-session", "--save-cookies")...)
+		help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-v"] || sc.flags["--version"]
+		if len(dirs) == 0 && len(outs) == 0 && !help && len(sc.pos) > 0 {
+			out = append(out, ".")
+		}
+		return out, true
+	case "fetch":
+		sc := scanArgs(args, "oBSTwN", "--output")
+		outs := sc.values("-o", "--output")
+		var out []string
+		for _, o := range outs {
+			if o != "" && o != "-" {
+				out = append(out, o)
+			}
+		}
+		if len(outs) == 0 && !sc.flags["-s"] && !sc.flags["-h"] && !sc.flags["--help"] && len(sc.pos) > 0 {
+			out = append(out, ".")
+		}
+		return out, true
+	case "http", "https", "xh":
+		sc := scanArgs(args, httpValShort, httpValLong...)
+		var out []string
+		outs := sc.values("-o", "--output")
+		for _, o := range outs {
+			if o != "" && o != "-" {
+				out = append(out, o)
+			}
+		}
+		out = append(out, sc.val["--session"]...)
+		if (sc.flags["-d"] || sc.flags["--download"]) && len(outs) == 0 {
+			out = append(out, ".")
+		}
+		return out, true
+	case "lwp-download":
+		sc := scanArgs(args, "")
+		if len(sc.pos) >= 2 {
+			return sc.pos[1:2], true
+		}
+		if len(sc.pos) == 1 {
+			return []string{"."}, true
+		}
+		return nil, true
+	case "lwp-request":
+		// lwp-request always writes responses to stdout; -o selects an HTML
+		// output format (ps, text, html, links, dump), not an output file.
+		return nil, true
+	default:
+		return nil, false
+	}
 }
 
 // gitWriteTargets returns output files/directories written by read-style git
