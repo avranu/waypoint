@@ -2980,6 +2980,8 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		`find ~/.claude | xargs bash -c 'for f; do rm "$f"; done' _`,
 		`find ~/.claude | xargs -I{} mv {} /tmp`,
 		`find ~/.claude | xargs -n1 echo | xargs rm`,
+		`find ~/.claude | xargs -I{} find {} -type f -delete`,
+		`find ~/.claude -exec find {} -exec rm {} +`,
 		`rsync /tmp/.claude.json ~`,
 		`rsync -r overlay ~`,
 		`rsync -a overlay ~`,

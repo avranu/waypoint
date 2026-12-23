@@ -401,19 +401,18 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				return h
 			}
 		}
-		switch {
-		case name == "find":
+		// The roots last the whole pipeline: a command between find and xargs
+		// may hand the paths on. Checked before this command's own roots join.
+		if c.PipeIn && len(pipeFindRoots) > 0 && usesXargs(c.Words, name) {
+			if h := g.onFound(xargsWords(c.Words, rest), nil, pipeFindRoots, depth+1); h != nil {
+				return h
+			}
+		}
+		if name == "find" {
 			roots, _ := findRoots(args)
 			pipeFindRoots = append([]string(nil), roots...)
 			if len(stack) > 0 {
 				stack[len(stack)-1].findRoots = append(stack[len(stack)-1].findRoots, roots...)
-			}
-		}
-		// The roots last the whole pipeline: a command between find and xargs
-		// may hand the paths on.
-		if c.PipeIn && len(pipeFindRoots) > 0 && usesXargs(c.Words, name) {
-			if h := g.onFound(xargsWords(c.Words, rest), nil, pipeFindRoots, depth+1); h != nil {
-				return h
 			}
 		}
 	}
@@ -1821,6 +1820,7 @@ var rePositional = lazyre.New(`\$(\{[0-9@*][^}]*\}|[0-9@*])`)
 type foundPaths struct {
 	roots []string
 	dir   string
+	outer *foundPaths // the find whose paths these roots may be
 }
 
 // onFound checks words as a command run on the paths find lists under roots:
@@ -1831,7 +1831,7 @@ func (g *guard) onFound(words []string, open []bool, roots []string, depth int) 
 		return nil
 	}
 	saved := g.found
-	g.found = &foundPaths{roots: roots, dir: g.dir}
+	g.found = &foundPaths{roots: roots, dir: g.dir, outer: saved}
 	defer func() { g.found = saved }()
 	return g.child([]*guardCmd{{Words: words, Open: open}}, depth)
 }
@@ -1839,7 +1839,7 @@ func (g *guard) onFound(words []string, open []bool, roots []string, depth int) 
 // foundWriteHit checks a write to a found path against the roots.
 func (g *guard) foundWriteHit(mode writeMode) *guardHit {
 	found, dir := g.found, g.dir
-	g.found, g.dir = nil, found.dir
+	g.found, g.dir = found.outer, found.dir
 	defer func() { g.found, g.dir = found, dir }()
 	if mode != writeEmptyDir {
 		mode = writeSubtree
