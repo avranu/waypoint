@@ -49,7 +49,7 @@ func TestModelSelectHTTP(t *testing.T) {
 		}
 	}
 	code, raw := admin.do("GET", "/api/v1/model-select/resolve?role=worker&surface=t3&parent_model=t3/claudeAgent/claude-sonnet-5-6", nil)
-	if code != 200 || strings.Contains(string(raw), "percent") || strings.Contains(string(raw), "quota") || strings.Contains(string(raw), "headroom") {
+	if code != 200 || strings.Contains(string(raw), "percent") || strings.Contains(string(raw), "quota") || strings.Contains(string(raw), "headroom") || strings.Contains(string(raw), "reason_code") {
 		t.Errorf("resolve worker = %d %s", code, raw)
 	}
 	var workerRes core.ModelSelectResult

@@ -830,9 +830,13 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	drvEnv[runnerJobEnv] = "1"
 	drvEnv[runnerReadJobEnv] = "1"
 	// Never WP_TASK: a session launched with it takes over the run that the
-	// parent holds on that task.
+	// parent holds on that task. Preserve WAYPOINT_MACHINE when set so the
+	// child session's machine matches the parent's in taskAttribution.
 	if r.parentSession != "" {
 		drvEnv[scoutParentSessionEnv] = r.parentSession
+	}
+	if m := strings.TrimSpace(os.Getenv("WAYPOINT_MACHINE")); m != "" {
+		drvEnv["WAYPOINT_MACHINE"] = m
 	}
 
 	runCtx, stop := context.WithCancelCause(ctx)
@@ -1081,8 +1085,12 @@ func (c *cli) scoutParentSession(cwd string) string {
 
 // Auto-routing: which models to scout with when none were named (WP-2722).
 
-const (
+var (
 	scoutRouteTimeout   = 2 * time.Second
+	scoutProjectTimeout = 500 * time.Millisecond
+)
+
+const (
 	scoutRouteCacheTTL  = 10 * time.Minute
 	scoutAuthCheckLimit = 1500 * time.Millisecond
 )
@@ -1100,7 +1108,6 @@ type scoutRouteResponse struct {
 	Role       string                `json:"role"`
 	Surface    string                `json:"surface"`
 	Candidates []scoutRouteCandidate `json:"candidates"`
-	ReasonCode string                `json:"reason_code"`
 }
 
 type scoutRouteCacheEntry struct {
@@ -1147,7 +1154,8 @@ func scoutLocalReady(ctx context.Context, m scout.ModelSpec, confine bool) bool 
 }
 
 // routeScout picks the scout model and a fallback on another CLI (nil when
-// there is none): from the server's candidates, else its recent answer, then
+// there is none): from the server's candidates when the server answered (never
+// overriding a server hold with local defaults), else its recent answer, then
 // what is set up here.
 func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.ModelSpec, fallback *scout.ModelSpec, err error) {
 	var picked []scout.ModelSpec
@@ -1166,12 +1174,18 @@ func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.Model
 			}
 		}
 	}
-	add(c.scoutRouteCandidates(confine)...)
-	// The local defaults back up a server list with nothing usable here, and
-	// supply a fallback when it names only one CLI.
-	add("opencode/"+scout.DefaultOpenLLMsDeepSeekModel, "claude/haiku")
+	specs, serverAnswered := c.scoutRouteCandidates(confine)
+	add(specs...)
+	if !serverAnswered {
+		// Only when the server couldn't be reached (or isn't configured) do
+		// local defaults back up a missing/stale cache or supply a second CLI.
+		add("opencode/"+scout.DefaultOpenLLMsDeepSeekModel, "claude/haiku")
+	}
 	switch len(picked) {
 	case 0:
+		if serverAnswered {
+			return scout.ModelSpec{}, nil, errors.New("no eligible scout model from the server can run on this machine (configure another CLI or override with --models)")
+		}
 		return scout.ModelSpec{}, nil, errors.New("no scout model can run here: sign in to claude, or install opencode and configure OpenLLMs (or name one with --models)")
 	case 1:
 		return picked[0], nil, nil
@@ -1179,26 +1193,33 @@ func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.Model
 	return picked[0], &picked[1], nil
 }
 
-// scoutRouteCandidates is the server's scout models as --models spells them,
-// or the ones it gave in the last scoutRouteCacheTTL when it can't be asked or
-// names none.
-func (c *cli) scoutRouteCandidates(confine bool) []string {
+// scoutRouteCandidates asks the server for scout candidates (returning
+// serverAnswered=true whenever the server gave a valid JSON response, even an
+// empty one when all pools are held), or falls back to the last cached answer
+// within scoutRouteCacheTTL when the server can't be reached.
+func (c *cli) scoutRouteCandidates(confine bool) (specs []string, serverAnswered bool) {
 	if c.server() == "" {
-		return nil
+		return nil, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), scoutRouteTimeout)
-	defer cancel()
+	// Give optional project lookup its own short budget so a slow
+	// /api/v1/projects call never eats the resolve call's timeout.
+	pctx, pcancel := context.WithTimeout(context.Background(), scoutProjectTimeout)
+	project := c.scoutRouteProject(pctx)
+	pcancel()
+
 	q := url.Values{"role": {"scout"}, "surface": {"cli"}, "confined": {strconv.FormatBool(confine)}}
-	project := c.scoutRouteProject(ctx)
 	if project != "" {
 		q.Set("project", project)
 	}
 	// An answer is only good for the server and project that gave it.
 	key := fmt.Sprintf("confined=%t project=%s server=%s", confine, project, c.server())
 
+	ctx, cancel := context.WithTimeout(context.Background(), scoutRouteTimeout)
+	defer cancel()
 	var resp scoutRouteResponse
 	raw, err := c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
 	if err == nil && json.Unmarshal(raw, &resp) == nil {
+		serverAnswered = true
 		if len(resp.Candidates) > 0 {
 			writeScoutRouteCache(key, resp)
 		}
@@ -1222,11 +1243,10 @@ func (c *cli) scoutRouteCandidates(confine bool) []string {
 			}
 		}
 	}
-	var specs []string
 	for _, cand := range resp.Candidates {
 		specs = append(specs, cand.CLI+"/"+cand.Model)
 	}
-	return specs
+	return specs, serverAnswered
 }
 
 // scoutRouteProject is the project the work here belongs to, "" when that

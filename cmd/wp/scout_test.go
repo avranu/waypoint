@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1201,10 +1202,13 @@ func TestScoutAutoRouteSurvivesServerOutage(t *testing.T) {
 	})
 	t.Run("timeout uses the fresh cache", func(t *testing.T) {
 		e, srv := prime(t)
+		old := scoutRouteTimeout
+		scoutRouteTimeout = 200 * time.Millisecond
+		t.Cleanup(func() { scoutRouteTimeout = old })
 		srv.mode.Store(routeHang)
 		start := time.Now()
 		wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "opencode/openllms/free")
-		if d := time.Since(start); d > 8*time.Second {
+		if d := time.Since(start); d > 3*time.Second {
 			t.Errorf("a hung server held the run for %v", d)
 		}
 	})
@@ -1340,6 +1344,7 @@ func TestScoutPassesParentSessionAndNeverTheTask(t *testing.T) {
 	e := newScoutRouteEnv(t)
 	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-code")
 	t.Setenv("WAYPOINT_SESSION", "parent-sess")
+	t.Setenv("WAYPOINT_MACHINE", "custom-box")
 	t.Setenv("WP_TASK", "WP-9")
 	passTestEnv(t, "FAKE_CLAUDE_OUT")
 
@@ -1350,6 +1355,9 @@ func TestScoutPassesParentSessionAndNeverTheTask(t *testing.T) {
 	envFile := filepath.Join(e.claudeRec, "env")
 	if got := scoutEnvLines(t, envFile, "WP_SCOUT_PARENT_SESSION"); len(got) != 1 || got[0] != "WP_SCOUT_PARENT_SESSION=parent-sess" {
 		t.Errorf("child env WP_SCOUT_PARENT_SESSION = %v, want exactly parent-sess", got)
+	}
+	if got := scoutEnvLines(t, envFile, "WAYPOINT_MACHINE"); len(got) != 1 || got[0] != "WAYPOINT_MACHINE=custom-box" {
+		t.Errorf("child env WAYPOINT_MACHINE = %v, want custom-box", got)
 	}
 	if got := scoutEnvLines(t, envFile, "WP_TASK"); len(got) != 0 {
 		t.Errorf("child env carries WP_TASK: %v", got)
@@ -1475,4 +1483,91 @@ func TestSpawnedByPrefersFollowupOverScoutParent(t *testing.T) {
 			t.Errorf("spawnedBy(%v) = %q, want %q", tc.env, got, tc.want)
 		}
 	}
+}
+
+// When the server omits a held pool (e.g. Claude), wp scout must NOT fall back
+// onto that held pool via offline defaults.
+func TestScoutDoesNotFallBackOntoHeldServerPool(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	// Server returns only opencode/openllms/free (Claude pool is held).
+	srv := newScoutRouteServer(t, "opencode/openllms/free")
+	// With OpenLLMs configured, opencode runs with NO claude/haiku fallback.
+	wantRoute(t, e.dryRun(), []string{"opencode/openllms/free"}, "")
+
+	// Without OpenLLMs configured locally, wp scout must fail closed rather
+	// than spending the held Claude pool.
+	t.Setenv("OPENLLMS_BASE_URL", "")
+	t.Setenv("OPENLLMS_API_KEY", "")
+	code, out, errOut := e.wp("scout", e.manifest, "--dry-run")
+	if code == 0 || strings.Contains(out, "claude/haiku") {
+		t.Errorf("expected fail-closed when server omitted held claude pool; exit=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// Same when the server returns an explicit empty candidate list (all held).
+	srv.mu.Lock()
+	srv.candidates = nil
+	srv.mu.Unlock()
+	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-secret")
+	code, out, errOut = e.wp("scout", e.manifest, "--dry-run")
+	if code == 0 {
+		t.Errorf("expected fail-closed on empty server candidate list; exit=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+// A slow /api/v1/projects lookup must not starve /api/v1/model-select/resolve.
+func TestScoutSlowProjectLookupDoesNotStarveResolve(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	oldProj, oldRoute := scoutProjectTimeout, scoutRouteTimeout
+	scoutProjectTimeout = 80 * time.Millisecond
+	scoutRouteTimeout = 1 * time.Second
+	t.Cleanup(func() {
+		scoutProjectTimeout = oldProj
+		scoutRouteTimeout = oldRoute
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/projects":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		case "/api/v1/model-select/resolve":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"role": "scout", "surface": "cli",
+				"candidates": []map[string]any{{"cli": "claude", "model": "haiku", "pool": "claude", "family": "claude"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	// Set a git remote so scoutRouteProject actually queries /api/v1/projects.
+	if out, err := exec.Command("git", "-C", e.repo, "remote", "add", "origin", "https://git.example.com/acme/app.git").CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v (%s)", err, out)
+	}
+
+	wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "")
+}
+
+// A claude CLI that reports loggedIn:false is excluded from scout routing.
+func TestScoutLocalReadyExcludesSignedOutClaude(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	binDir := t.TempDir()
+	signedOut := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(signedOut, []byte("#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":false}'; exit 0; fi\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	m, err := scout.ParseModelSpec("claude/haiku")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scoutLocalReady(context.Background(), m, true) {
+		t.Errorf("scoutLocalReady returned true for signed-out claude")
+	}
+	_ = e
 }

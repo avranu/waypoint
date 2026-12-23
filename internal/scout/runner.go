@@ -401,16 +401,16 @@ func (bs *batchState) usableLocked(m ModelSpec) bool {
 	return !spent
 }
 
-func (bs *batchState) chooseModel(primary ModelSpec) (active ModelSpec, fallbackFrom string, ok bool) {
+func (bs *batchState) chooseModel(primary ModelSpec) (active ModelSpec, fallbackFrom, fallbackReason string, ok bool) {
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
 	if bs.usableLocked(primary) {
-		return primary, "", true
+		return primary, "", "", true
 	}
 	if bs.fallback != nil && bs.fallback.Canonical() != primary.Canonical() && bs.usableLocked(*bs.fallback) {
-		return *bs.fallback, primary.Canonical(), true
+		return *bs.fallback, primary.Canonical(), bs.spentModels[primary.Canonical()].status, true
 	}
-	return ModelSpec{}, "", false
+	return ModelSpec{}, "", "", false
 }
 
 func (bs *batchState) fallbackFor(active, primary ModelSpec) (ModelSpec, bool) {
@@ -844,7 +844,7 @@ func runLeafTask(ctx context.Context, bs *batchState, cfg RunConfig, goal string
 	prompt := BuildLeafPrompt(goal, s)
 	schema := CompactSchema(LeafSchemaJSON)
 
-	resp, usedModel, fallbackFrom, repaired, status, errMsg := runWithResilience(
+	resp, usedModel, fallbackFrom, fallbackReason, repaired, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "leaf", s.ID, primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateLeafOutput(raw)
@@ -853,6 +853,7 @@ func runLeafTask(ctx context.Context, bs *batchState, cfg RunConfig, goal string
 	)
 	sr.Model = usedModel.Canonical()
 	sr.FallbackFrom = fallbackFrom
+	sr.FallbackReason = fallbackReason
 	sr.Repaired = repaired
 	sr.Usage = resp.Usage
 	sr.ToolCalls = resp.ToolCalls
@@ -901,7 +902,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	prompt := BuildVerifyPrompt(cl)
 	schema := CompactSchema(VerifySchemaJSON)
 
-	resp, usedModel, fallbackFrom, repaired, status, errMsg := runWithResilience(
+	resp, usedModel, fallbackFrom, fallbackReason, repaired, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "verify", cl.ID, primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateVerifyOutput(raw)
@@ -910,6 +911,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	)
 	vr.Model = usedModel.Canonical()
 	vr.FallbackFrom = fallbackFrom
+	vr.FallbackReason = fallbackReason
 	vr.Repaired = repaired
 	vr.Usage = resp.Usage
 	vr.DurationMS = time.Since(t0).Milliseconds()
@@ -957,7 +959,7 @@ func runDedupTask(ctx context.Context, bs *batchState, cfg RunConfig, surviving 
 	prompt := BuildDedupPrompt(surviving)
 	schema := CompactSchema(DedupSchemaJSON)
 
-	resp, usedModel, _, _, status, errMsg := runWithResilience(
+	resp, usedModel, _, _, _, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "dedup", "dedup", primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateDedupOutput(raw)
@@ -986,14 +988,15 @@ func runWithResilience(
 	prompt, schema string,
 	runner WorkerRunner,
 	validate func([]byte) error,
-) (resp WorkerResponse, usedModel ModelSpec, fallbackFrom string, repaired bool, status string, errMsg string) {
-	active, fbFrom, ok := bs.chooseModel(primary)
+) (resp WorkerResponse, usedModel ModelSpec, fallbackFrom, fallbackReason string, repaired bool, status string, errMsg string) {
+	active, fbFrom, fbReason, ok := bs.chooseModel(primary)
 	if !ok {
 		why, _ := bs.spentReason(primary)
-		return WorkerResponse{}, primary, "", false, why.status, why.msg
+		return WorkerResponse{}, primary, "", "", false, why.status, why.msg
 	}
 	usedModel = active
 	fallbackFrom = fbFrom
+	fallbackReason = fbReason
 
 	var totalUsage TokenUsage
 	var totalToolCalls int
@@ -1080,13 +1083,14 @@ func runWithResilience(
 	if fb, hasFB := failover(active, st, err); hasFB {
 		usedModel = fb
 		fallbackFrom = primary.Canonical()
+		fallbackReason = st
 		r, st, err = invoke(fb, prompt)
 	}
 
 	if st != StatusOK {
 		r.Usage = totalUsage
 		r.ToolCalls = totalToolCalls
-		return r, usedModel, fallbackFrom, false, st, invokeFailure(st, err, usedModel, cfg.BudgetUSD)
+		return r, usedModel, fallbackFrom, fallbackReason, false, st, invokeFailure(st, err, usedModel, cfg.BudgetUSD)
 	}
 
 	// Validate structured JSON output strictly; perform at most 1 repair retry.
@@ -1096,23 +1100,24 @@ func runWithResilience(
 		if fb, hasFB := failover(usedModel, rst, rerr); hasFB {
 			usedModel = fb
 			fallbackFrom = primary.Canonical()
+			fallbackReason = rst
 			rr, rst, rerr = invoke(fb, repairPrompt)
 		}
 		rr.Usage = totalUsage
 		rr.ToolCalls = totalToolCalls
 		if rst != StatusOK {
 			msg := fmt.Sprintf("schema validation failed (%v); repair failed: %s", verr, invokeFailure(rst, rerr, usedModel, cfg.BudgetUSD))
-			return rr, usedModel, fallbackFrom, false, StatusSchemaError, msg
+			return rr, usedModel, fallbackFrom, fallbackReason, false, StatusSchemaError, msg
 		}
 		if verr2 := validate(extractCandidateJSON(rr)); verr2 != nil {
-			return rr, usedModel, fallbackFrom, false, StatusSchemaError, fmt.Sprintf("schema validation failed after repair: %v", verr2)
+			return rr, usedModel, fallbackFrom, fallbackReason, false, StatusSchemaError, fmt.Sprintf("schema validation failed after repair: %v", verr2)
 		}
-		return rr, usedModel, fallbackFrom, true, StatusOK, ""
+		return rr, usedModel, fallbackFrom, fallbackReason, true, StatusOK, ""
 	}
 
 	r.Usage = totalUsage
 	r.ToolCalls = totalToolCalls
-	return r, usedModel, fallbackFrom, false, StatusOK, ""
+	return r, usedModel, fallbackFrom, fallbackReason, false, StatusOK, ""
 }
 
 // invokeFailure says why an invoke ended with status st. A runner may report

@@ -411,3 +411,25 @@ func TestModelSelectCatalogAssignsPools(t *testing.T) {
 		}
 	}
 }
+
+// Active working sessions count against their pool's headroom via InFlight so
+// concurrent callers spread across pools instead of piling onto one.
+func TestModelSelectInFlightSessionsPenalizeBusyPool(t *testing.T) {
+	e := newEnv(t)
+	now := e.clockNow()
+	// Claude leads 3P by 3 points (headroom 40 vs 37); Gemini is held.
+	e.seedWeek(QuotaPoolClaude, 10, 50, now)
+	e.seedWeek(QuotaPoolAntigravity3P, 13, 50, now)
+	e.seedWeek(QuotaPoolAntigravityGemini, 86, 50, now)
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker"}), msClaude, ms3P)
+
+	// One active working Claude session subtracts DefaultInFlightPenalty (5.0),
+	// shifting 3P ahead of Claude.
+	nowMS := now.UnixMilli()
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, state, started_at, last_seen_at)
+		VALUES (?, 'box', 'active-claude-1', 'claude', 'anthropic/claude-code', 'claude-sonnet-5-6', 'working', ?, ?)`,
+		e.admin.ID(), nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker"}), ms3P, msClaude)
+}

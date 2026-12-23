@@ -121,6 +121,26 @@ func TestOperatorConfiguredExclusions(t *testing.T) {
 			t.Errorf("%s: IsExcluded = %v %q, want %v", c.name, got, reason, c.excluded)
 		}
 	}
+
+	// Multi-wildcard glob patterns (prefix, middle, suffix, and boundary overlap).
+	multi := ms.Policy{Exclusions: []ms.ExclusionRule{
+		{Pattern: "antigravity*/*opus*5*", Reason: "multi"},
+		{Pattern: "a*ba", Reason: "overlap"},
+	}}
+	for _, c := range []struct {
+		entry    ms.ModelEntry
+		excluded bool
+	}{
+		{ms.ModelEntry{CLI: "antigravity", Model: "claude-opus-5-5"}, true},
+		{ms.ModelEntry{CLI: "antigravity", Model: "claude-opus-4-0"}, false},
+		{ms.ModelEntry{CLI: "claude", Model: "aba"}, true},
+		{ms.ModelEntry{CLI: "claude", Model: "ab"}, false},
+		{ms.ModelEntry{CLI: "claude", Model: "axxxba"}, true},
+	} {
+		if got, _ := ms.IsExcluded(multi, c.entry); got != c.excluded {
+			t.Errorf("multi-glob(%s/%s) = %v, want %v", c.entry.CLI, c.entry.Model, got, c.excluded)
+		}
+	}
 }
 
 func TestExclusionsAreEditable(t *testing.T) {
@@ -349,6 +369,10 @@ func TestFamilyOf(t *testing.T) {
 		"o3-mini":                            "openai",
 		"grok-5":                             "grok",
 		"orcarouter/deepseek/deepseek-flash": "deepseek",
+		"gemini-2.5-flash":                   "gemini",
+		"flash":                              "gemini",
+		"mistral-flash-small":                "",
+		"carbonated-model":                   "",
 		"openllms/free":                      "openllms",
 		"opencode/openllms/code":             "openllms",
 		"something-else":                     "",
@@ -357,6 +381,9 @@ func TestFamilyOf(t *testing.T) {
 		if got := ms.FamilyOf(model); got != want {
 			t.Errorf("FamilyOf(%q) = %q, want %q", model, got, want)
 		}
+	}
+	if !ms.DefaultConfinable("claude") || !ms.DefaultConfinable("opencode") || ms.DefaultConfinable("antigravity") {
+		t.Errorf("DefaultConfinable unexpected results")
 	}
 }
 

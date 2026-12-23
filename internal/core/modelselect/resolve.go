@@ -255,8 +255,7 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 		case m.Model != "":
 			e.Confinable = m.Confinable
 		default:
-			cli := normalize(c.CLI)
-			e.Confinable = cli == cliClaude || cli == cliOpenCode
+			e.Confinable = DefaultConfinable(c.CLI)
 		}
 		listed[k] = true
 		out = append(out, e)
@@ -280,8 +279,9 @@ func familyFor(declared, model string) string {
 var (
 	modelPrefixes = []string{"t3/", "antigravity/", "antigravity-gemini/", "antigravity-claude/", "claudeagent/", "claude/", "opencode/", "cursor/", "codex/", "orcarouter/"}
 	effortSuffix  = []string{"-low", "-medium", "-high", "-xhigh", "-max"}
-	// familyWords is tried in order: "flash" is Gemini's only once DeepSeek's
-	// flash models are spoken for.
+	// familyWords are matched as whole tokens (matching internal/core/strength's
+	// word-boundary rules) so names like "mistral-flash-small" or "carbonated"
+	// are not misclassified.
 	familyWords = []struct {
 		family string
 		words  []string
@@ -289,8 +289,8 @@ var (
 		{familyClaude, []string{"claude", "sonnet", "haiku", "opus", "fable", "mythos"}},
 		{familyDeepSeek, []string{"deepseek"}},
 		{familyGrok, []string{"grok"}},
-		{familyOpenAI, []string{"gpt", "codex"}},
-		{familyGemini, []string{"gemini", "neon", "helium", "hydrogen", "carbon", "argon", "flash"}},
+		{familyOpenAI, []string{"gpt", "codex", "o1", "o3", "o4"}},
+		{familyGemini, []string{"gemini", "neon", "helium", "hydrogen", "carbon", "argon"}},
 	}
 )
 
@@ -320,17 +320,17 @@ func FamilyOf(model string) string {
 		return familyOpenLLMs
 	}
 	m = trimEffort(m)
+	if m == "flash" {
+		return familyGemini
+	}
+	tokens := strings.FieldsFunc(m, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
 	for _, f := range familyWords {
 		for _, w := range f.words {
-			if strings.Contains(m, w) {
+			if slices.Contains(tokens, w) {
 				return f.family
 			}
-		}
-	}
-	// The o-series names are too short to look for inside other words.
-	for _, part := range strings.FieldsFunc(m, func(r rune) bool { return r == '/' || r == '-' }) {
-		if part == "o1" || part == "o3" || part == "o4" {
-			return familyOpenAI
 		}
 	}
 	return ""

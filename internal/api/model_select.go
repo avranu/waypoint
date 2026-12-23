@@ -16,8 +16,17 @@ func (s *Server) modelSelectRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/admin/model-select/policy", a(s.setModelSelectPolicy))
 }
 
-// resolveModelSelect answers with candidates only: no quota figures leave the
-// server, as agents read the answer.
+// modelSelectResolveResponse is the wire shape returned to callers/agents:
+// internal reason_code stays in server logs/telemetry and is never sent on the
+// wire (WP-PL38, WP-2722).
+type modelSelectResolveResponse struct {
+	Role       string                      `json:"role"`
+	Surface    string                      `json:"surface"`
+	Candidates []core.ModelSelectCandidate `json:"candidates"`
+}
+
+// resolveModelSelect answers with candidates only: no quota figures or internal
+// hold reasons leave the server, as agents read the answer.
 func (s *Server) resolveModelSelect(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := r.URL.Query()
 	req := core.ModelSelectRequest{
@@ -34,7 +43,15 @@ func (s *Server) resolveModelSelect(w http.ResponseWriter, r *http.Request) (any
 		}
 		req.Confined = b
 	}
-	return s.svc.ResolveModelSelect(r.Context(), actorFrom(r), req)
+	res, err := s.svc.ResolveModelSelect(r.Context(), actorFrom(r), req)
+	if err != nil {
+		return nil, err
+	}
+	return modelSelectResolveResponse{
+		Role:       res.Role,
+		Surface:    res.Surface,
+		Candidates: res.Candidates,
+	}, nil
 }
 
 func (s *Server) getModelSelectPolicy(w http.ResponseWriter, r *http.Request) (any, error) {

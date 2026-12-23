@@ -1453,10 +1453,14 @@ func TestScoutSetupFailureFailsOverToCrossProviderFallback(t *testing.T) {
 				t.Errorf("fallback should serve all 3 slices, got %d calls", got)
 			}
 			for _, sr := range b.Slices {
-				if sr.Status != StatusOK || sr.Model != free.Canonical() || sr.FallbackFrom != "claude/haiku" {
-					t.Errorf("slice %s = status %q model %q fallback_from %q, want ok on %s from claude/haiku (err %q)",
-						sr.SliceID, sr.Status, sr.Model, sr.FallbackFrom, free.Canonical(), sr.Error)
+				if sr.Status != StatusOK || sr.Model != free.Canonical() || sr.FallbackFrom != "claude/haiku" || sr.FallbackReason != StatusSetupError {
+					t.Errorf("slice %s = status %q model %q fallback_from %q reason %q, want ok on %s from claude/haiku reason %q (err %q)",
+						sr.SliceID, sr.Status, sr.Model, sr.FallbackFrom, sr.FallbackReason, free.Canonical(), StatusSetupError, sr.Error)
 				}
+			}
+			md := RenderMarkdown(b)
+			if !strings.Contains(md, "failed setup/auth") || strings.Contains(md, "hit rate/plan limit") {
+				t.Errorf("report misattributed setup fallback:\n%s", md)
 			}
 			u := b.Meta.TotalUsage
 			if u.CostUSD < 0.03-1e-9 || u.CostUSD > 0.03+1e-9 {

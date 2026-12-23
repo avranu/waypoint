@@ -333,4 +333,11 @@ func glob(pattern, s string) bool {
 	return strings.HasSuffix(rest, parts[len(parts)-1])
 }
 
+// DefaultConfinable reports whether cli can run confined to a checkout when
+// neither the policy nor the catalog overrides it.
+func DefaultConfinable(cli string) bool {
+	c := normalize(cli)
+	return c == cliClaude || c == cliOpenCode
+}
+
 func normalize(s string) string { return strings.ToLower(strings.TrimSpace(s)) }

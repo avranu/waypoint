@@ -185,6 +185,7 @@ type SliceResult struct {
 	Paths            []string     `json:"paths,omitempty"`
 	Model            string       `json:"model"`
 	FallbackFrom     string       `json:"fallback_from,omitempty"`
+	FallbackReason   string       `json:"fallback_reason,omitempty"`
 	Status           string       `json:"status"`
 	Error            string       `json:"error,omitempty"`
 	OriginalVerdict  string       `json:"original_verdict,omitempty"`
@@ -242,6 +243,7 @@ type VerifyResult struct {
 	ClaimID          string       `json:"claim_id"`
 	Model            string       `json:"model"`
 	FallbackFrom     string       `json:"fallback_from,omitempty"`
+	FallbackReason   string       `json:"fallback_reason,omitempty"`
 	Status           string       `json:"status"`
 	Error            string       `json:"error,omitempty"`
 	OriginalVerdict  string       `json:"original_verdict,omitempty"`

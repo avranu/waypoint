@@ -659,7 +659,8 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			}
 		case delegArmManager2:
 			sawManager = true
-			if !strings.Contains(d.Text, "delegate_task") || !strings.Contains(d.Text, "not `t3_thread_send`") {
+			if !strings.Contains(d.Text, "delegate_task") || !strings.Contains(d.Text, "not `t3_thread_send`") ||
+				strings.Contains(d.Text, "SendMessage") || strings.Contains(d.Text, "gemini-4-neon") {
 				t.Errorf("first-draw manager-2 text wrong:\n%s", d.Text)
 			}
 		default:

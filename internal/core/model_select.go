@@ -156,7 +156,7 @@ func (s *Service) modelSelectCatalog(ctx context.Context) modelselect.StaticCata
 		out = append(out, modelselect.ModelEntry{
 			CLI: spec.CLI, ProviderInstanceID: provider, Model: spec.Model, Pool: spec.QuotaPool,
 			Family: modelselect.FamilyOf(spec.Model), DisplayName: label,
-			Surfaces: []string{surface}, Confinable: spec.CLI == "claude",
+			Surfaces: []string{surface}, Confinable: modelselect.DefaultConfinable(spec.CLI),
 		})
 	}
 	for _, m := range curatedT3AutopilotModels {
@@ -287,6 +287,10 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 	if err != nil {
 		return nil, err
 	}
+	inFlight, err := s.inFlightQuotaPools(ctx, uid, now)
+	if err != nil {
+		return nil, err
+	}
 	policy, err := loadModelSelectPolicy(ctx, s.db.R)
 	if err != nil {
 		return nil, err
@@ -319,7 +323,9 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 		if p.WeekPercent != nil && p.WeekEven != nil {
 			headroom = *p.WeekEven - *p.WeekPercent
 		}
-		states = append(states, modelselect.PoolState{Pool: pool, Held: held, Headroom: headroom, Unknown: unknown})
+		states = append(states, modelselect.PoolState{
+			Pool: pool, Held: held, Headroom: headroom, Unknown: unknown, InFlight: inFlight[pool],
+		})
 	}
 
 	res, err := modelselect.Resolve(modelselect.ResolveInput{
@@ -329,5 +335,60 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 	if err != nil {
 		return nil, err
 	}
+	s.log.DebugContext(ctx, "modelselect: resolved",
+		"role", req.Role, "surface", res.Surface, "reason", res.ReasonCode, "candidates", len(res.Candidates))
 	return &res, nil
+}
+
+// inFlightSessionTTL bounds how old a working session's last_seen_at may be
+// and still count as actively occupying a quota pool.
+const inFlightSessionTTL = 15 * time.Minute
+
+// inFlightQuotaPools counts currently working sessions and running runner jobs
+// per quota pool for uid so concurrent callers spread across pools.
+func (s *Service) inFlightQuotaPools(ctx context.Context, uid int64, now time.Time) (map[string]int, error) {
+	counts := map[string]int{}
+	cutoff := now.Add(-inFlightSessionTTL).UnixMilli()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(cli, ''), coalesce(model, '') FROM agent_sessions
+		WHERE user_id = ? AND ended_at IS NULL AND state = 'working' AND last_seen_at >= ?`, uid, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var cliName, model string
+		if err := rows.Scan(&cliName, &model); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if pool := quotaPoolForCLI(cmp(cliName, claudeCLI), model); pool != "" {
+			counts[pool]++
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Also count running agent runner jobs that do not have a linked working
+	// session row yet (e.g. non-Claude CLI jobs or freshly started dispatches).
+	jrows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(j.cli, ''), coalesce(j.input, '') FROM runner_jobs j
+		WHERE j.owner_id = ? AND j.state = 'running' AND j.cli != ''
+		AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.runner_job = j.id AND s.ended_at IS NULL AND s.state = 'working' AND s.last_seen_at >= ?)`, uid, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer jrows.Close()
+	for jrows.Next() {
+		var cliName, rawInput string
+		if err := jrows.Scan(&cliName, &rawInput); err != nil {
+			return nil, err
+		}
+		var in struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal([]byte(rawInput), &in)
+		if pool := quotaPoolForCLI(cliName, in.Model); pool != "" {
+			counts[pool]++
+		}
+	}
+	return counts, jrows.Err()
 }
