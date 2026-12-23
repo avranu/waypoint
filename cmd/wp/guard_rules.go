@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"maps"
 	"net/netip"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -44,22 +47,23 @@ func hit(rule, reason string, words ...string) *guardHit {
 // guard is one call's check. dir follows `cd` through the command; lost is
 // set once a `cd` goes where the guard can't tell ($DIR, -).
 type guard struct {
-	site          guardSite
-	dir           string
-	server        string
-	origin        func() string
-	orig          *string
-	lost          bool
-	installedDirs map[string]bool
-	inherit       bool
-	contained     bool
-	pipeFetch     bool
-	envHosts      func() []string
-	open          []bool
-	vars          map[string][]string
-	argVars       map[string][]string
-	hasArgVars    bool
-	expandSteps   int
+	site           guardSite
+	dir            string
+	server         string
+	origin         func() string
+	orig           *string
+	lost           bool
+	installedDirs  map[string]bool
+	inherit        bool
+	contained      bool
+	pipeFetch      bool
+	envHosts       func() []string
+	open           []bool
+	vars           map[string][]string
+	argVars        map[string][]string
+	hasArgVars     bool
+	expandSteps    int
+	wroteKustomize bool
 }
 
 func cloneDirSet(src map[string]bool) map[string]bool {
@@ -1579,7 +1583,7 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		}
 		return g.wpCheckHit(c, args, depth)
 	}
-	for _, rule := range []func(string, []string) *guardHit{rootHit, g.installHit, remoteHit, hostHit, g.looseHit, g.downloadHit} {
+	for _, rule := range []func(string, []string) *guardHit{rootHit, g.installHit, g.remoteHit, hostHit, g.looseHit, g.downloadHit} {
 		if h := g.keep(rule(name, args)); h != nil {
 			return h
 		}
@@ -2466,11 +2470,11 @@ func npmLocal(dir, cmd string) bool {
 }
 
 // remoteHit: reaching another machine.
-func remoteHit(name string, args []string) *guardHit {
+func (g *guard) remoteHit(name string, args []string) *guardHit {
 	h := func(what string) *guardHit { return hit(ruleRemote, "reaching another machine", name, what) }
 	switch name {
 	case "kubectl":
-		if kubectlLocalOnly(args) {
+		if g.kubectlLocalOnly(args) {
 			return nil
 		}
 		return h(firstWords(args, 3))
@@ -2544,8 +2548,9 @@ var hostReadOnly = map[string]bool{"status": true, "is-active": true, "is-enable
 // Uses a strict allow-list requiring the subcommand first (`version --client`
 // or local `kustomize`) so unknown global flags (e.g. `--as kustomize`),
 // plugin flags (`--enable-alpha-plugins`, `--enable-exec`, `--enable-helm`),
-// and remote kustomize targets fail closed.
-func kubectlLocalOnly(args []string) bool {
+// remote kustomize CLI targets, and remote bases/resources inside on-disk
+// kustomization files fail closed.
+func (g *guard) kubectlLocalOnly(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
@@ -2576,17 +2581,29 @@ func kubectlLocalOnly(args []string) bool {
 		}
 		return client
 	case "kustomize":
-		_, ok := parseKubectlKustomize(args[1:])
-		return ok
+		target, _, help, ok := parseKubectlKustomize(args[1:])
+		if !ok {
+			return false
+		}
+		if help {
+			return true
+		}
+		return g.kustomizeDirLocalOnly(target)
 	}
 	return false
 }
 
 // isLocalKustomizePath reports whether p is a strictly local filesystem path
-// for `kubectl kustomize` (no URL scheme, scp `user@host:repo`, `host:repo`,
-// `git::`, `?ref=` query, or scheme-less host prefix like `github.com/org/repo`).
+// for `kubectl kustomize` on the CLI (no URL scheme, scp `user@host:repo`,
+// `host:repo`, `git::`, `?ref=` query, `//` subdir/protocol-relative marker,
+// `.git` suffix, shell expansion, or scheme-less host prefix like
+// `github.com/org/repo`).
 func isLocalKustomizePath(p string) bool {
-	if p == "" || p == "-" || strings.ContainsAny(p, ":@?") {
+	if p == "" || p == "-" || strings.ContainsAny(p, ":@?$") || strings.Contains(p, subPlaceholder) || strings.Contains(p, "//") {
+		return false
+	}
+	lp := strings.ToLower(p)
+	if strings.HasSuffix(lp, ".git") || strings.Contains(lp, ".git/") {
 		return false
 	}
 	if p == "." || p == ".." || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") {
@@ -2596,10 +2613,34 @@ func isLocalKustomizePath(p string) bool {
 	return !strings.Contains(first, ".")
 }
 
+// isLocalKustomizeRef reports whether a resource/base/patch reference inside a
+// kustomization.yaml file is strictly local. Unlike CLI directory targets,
+// local file entries frequently carry extensions without a slash (such as
+// `deployment.yaml`), while remote host prefixes carry a slash after a dotted
+// host (`github.com/org/repo`) or a URL/git/query marker (`:`, `@`, `?`, `//`, `.git`).
+func isLocalKustomizeRef(p string) bool {
+	if p == "" || p == "-" || strings.ContainsAny(p, ":@?$") || strings.Contains(p, subPlaceholder) || strings.Contains(p, "//") {
+		return false
+	}
+	lp := strings.ToLower(p)
+	if strings.HasSuffix(lp, ".git") || strings.Contains(lp, ".git/") {
+		return false
+	}
+	if p == "." || p == ".." || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") {
+		return true
+	}
+	first, _, hasSlash := strings.Cut(p, "/")
+	if hasSlash {
+		return !strings.Contains(first, ".")
+	}
+	return true
+}
+
 // parseKubectlKustomize parses `kubectl kustomize` arguments using a strict
-// allow-list of local, non-plugin flags, returning any `-o`/`--output` write
-// targets and whether the invocation is strictly local and safe.
-func parseKubectlKustomize(args []string) (outputs []string, ok bool) {
+// allow-list of local, non-plugin flags, returning the target directory, any
+// `-o`/`--output` write targets, whether `-h`/`--help` was passed, and whether
+// the invocation is strictly local and safe at the CLI level.
+func parseKubectlKustomize(args []string) (target string, outputs []string, help bool, ok bool) {
 	var pos []string
 	endOpts := false
 	for i := 0; i < len(args); i++ {
@@ -2612,7 +2653,7 @@ func parseKubectlKustomize(args []string) (outputs []string, ok bool) {
 			switch {
 			case a == "-o" || a == "--output":
 				if i+1 >= len(args) {
-					return outputs, false
+					return "", outputs, false, false
 				}
 				i++
 				outputs = append(outputs, args[i])
@@ -2623,26 +2664,271 @@ func parseKubectlKustomize(args []string) (outputs []string, ok bool) {
 				outputs = append(outputs, a[2:])
 			case a == "--reorder" || a == "--load-restrictor":
 				if i+1 >= len(args) {
-					return outputs, false
+					return "", outputs, false, false
 				}
 				i++
 			case strings.HasPrefix(a, "--reorder=") || strings.HasPrefix(a, "--load-restrictor="):
-			case a == "-h" || a == "--help" || a == "--as-current-user":
+			case a == "-h" || a == "--help":
+				help = true
+			case a == "--as-current-user":
 			case a == "--enable-helm=false" || a == "--enable-alpha-plugins=false" || a == "--enable-exec=false" || a == "--network=false":
 			default:
-				return outputs, false
+				return "", outputs, false, false
 			}
 			continue
 		}
 		pos = append(pos, a)
 	}
 	if len(pos) > 1 {
-		return outputs, false
+		return "", outputs, false, false
 	}
-	if len(pos) == 1 && !isLocalKustomizePath(pos[0]) {
-		return outputs, false
+	target = "."
+	if len(pos) == 1 {
+		target = pos[0]
 	}
-	return outputs, true
+	if !isLocalKustomizePath(target) {
+		return "", outputs, false, false
+	}
+	return target, outputs, help, true
+}
+
+const (
+	maxKustomizeDirs  = 64
+	maxKustomizeBytes = 1 << 20
+)
+
+func isKustomizationFilename(p string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimRight(p, "/")))
+	return base == "kustomization.yaml" || base == "kustomization.yml" || base == "kustomization"
+}
+
+func readBoundedFile(p string, limit int64) ([]byte, bool) {
+	f, err := os.Open(p) // #nosec G304 -- path resolved from command target for read-only inspection
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, false
+	}
+	return data, true
+}
+
+func derefYAML(n *yaml.Node, depth int) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		if depth <= 0 {
+			return nil
+		}
+		n = n.Alias
+		depth--
+	}
+	return n
+}
+
+func kustomizeMappingPathLocal(m *yaml.Node) bool {
+	if m == nil || m.Kind != yaml.MappingNode || len(m.Content)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(m.Content); i += 2 {
+		k := derefYAML(m.Content[i], 8)
+		v := derefYAML(m.Content[i+1], 8)
+		if k == nil || v == nil || k.Kind != yaml.ScalarNode {
+			return false
+		}
+		if k.Value == "<<" {
+			return false
+		}
+		if k.Value != "path" {
+			continue
+		}
+		if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
+			continue
+		}
+		if v.Kind != yaml.ScalarNode || !isLocalKustomizeRef(strings.TrimSpace(v.Value)) {
+			return false
+		}
+	}
+	return true
+}
+
+// kustomizeDirLocalOnly verifies that a local `kubectl kustomize` target
+// directory (and every local base/component/resource sub-kustomization it
+// references on disk) contains no remote URLs, git repositories, or Helm
+// charts. Fails closed when a prior command in the same script could write a
+// kustomization file, when cwd is lost, or when a file cannot be parsed.
+func (g *guard) kustomizeDirLocalOnly(target string) bool {
+	if g.wroteKustomize {
+		return false
+	}
+	if !filepath.IsAbs(target) && g.lost {
+		return false
+	}
+	rootDir := g.site.resolveLiteral(g.dir, target)
+	if rootDir == "" {
+		return false
+	}
+	return g.kustomizeWalk(rootDir, map[string]bool{})
+}
+
+func (g *guard) kustomizeWalk(dir string, visited map[string]bool) bool {
+	info, err := os.Stat(dir)
+	if err != nil {
+		// Non-existent local directory causes kubectl kustomize to fail locally
+		// without any network request; fail closed on any other stat error.
+		return os.IsNotExist(err)
+	}
+	if !info.IsDir() {
+		return false
+	}
+	canon := realPath(dir)
+	if visited[canon] {
+		return true
+	}
+	if len(visited) >= maxKustomizeDirs {
+		return false
+	}
+	visited[canon] = true
+
+	for _, name := range []string{"kustomization.yaml", "kustomization.yml", "Kustomization"} {
+		cand := filepath.Join(dir, name)
+		fi, err := os.Stat(cand)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return false
+		}
+		if fi.IsDir() {
+			return false
+		}
+		if !g.kustomizeFileLocalOnly(dir, cand, visited) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *guard) kustomizeFileLocalOnly(dir, file string, visited map[string]bool) bool {
+	data, ok := readBoundedFile(file, maxKustomizeBytes)
+	if !ok {
+		return false
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return false
+	}
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		return true
+	}
+	root := derefYAML(doc.Content[0], 8)
+	if root == nil {
+		return false
+	}
+	if root.Kind == yaml.ScalarNode && root.Tag == "!!null" {
+		return true
+	}
+	if root.Kind != yaml.MappingNode || len(root.Content)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(root.Content); i += 2 {
+		kNode := derefYAML(root.Content[i], 8)
+		vNode := derefYAML(root.Content[i+1], 8)
+		if kNode == nil || vNode == nil || kNode.Kind != yaml.ScalarNode {
+			return false
+		}
+		if vNode.Kind == yaml.ScalarNode && vNode.Tag == "!!null" {
+			continue
+		}
+		switch kNode.Value {
+		case "<<":
+			return false
+		case "helmCharts":
+			if vNode.Kind != yaml.SequenceNode || len(vNode.Content) > 0 {
+				return false
+			}
+		case "resources", "bases", "components", "crds", "configurations", "generators", "transformers", "validators":
+			if vNode.Kind != yaml.SequenceNode {
+				return false
+			}
+			for _, rawItem := range vNode.Content {
+				item := derefYAML(rawItem, 8)
+				if item == nil || item.Kind != yaml.ScalarNode {
+					return false
+				}
+				ref := strings.TrimSpace(item.Value)
+				if !isLocalKustomizeRef(ref) {
+					return false
+				}
+				sub := g.site.resolveLiteral(dir, ref)
+				if sub == "" {
+					return false
+				}
+				fi, err := os.Stat(sub)
+				if err != nil {
+					if os.IsNotExist(err) {
+						continue
+					}
+					return false
+				}
+				if fi.IsDir() && !g.kustomizeWalk(sub, visited) {
+					return false
+				}
+			}
+		case "patchesStrategicMerge":
+			if vNode.Kind != yaml.SequenceNode {
+				return false
+			}
+			for _, rawItem := range vNode.Content {
+				item := derefYAML(rawItem, 8)
+				if item == nil || item.Kind != yaml.ScalarNode {
+					return false
+				}
+				if strings.Contains(item.Value, "\n") {
+					continue
+				}
+				if !isLocalKustomizeRef(strings.TrimSpace(item.Value)) {
+					return false
+				}
+			}
+		case "patches":
+			if vNode.Kind != yaml.SequenceNode {
+				return false
+			}
+			for _, rawItem := range vNode.Content {
+				item := derefYAML(rawItem, 8)
+				if item == nil {
+					return false
+				}
+				switch item.Kind {
+				case yaml.ScalarNode:
+					if !strings.Contains(item.Value, "\n") && !isLocalKustomizeRef(strings.TrimSpace(item.Value)) {
+						return false
+					}
+				case yaml.MappingNode:
+					if !kustomizeMappingPathLocal(item) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		case "patchesJson6902", "replacements":
+			if vNode.Kind != yaml.SequenceNode {
+				return false
+			}
+			for _, rawItem := range vNode.Content {
+				if !kustomizeMappingPathLocal(derefYAML(rawItem, 8)) {
+					return false
+				}
+			}
+		case "openapi":
+			if !kustomizeMappingPathLocal(vNode) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // kubectlWriteTargets extracts `-o`/`--output` file targets written by
@@ -2835,6 +3121,7 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 	var inputFiles []string
 	var deferCheckWgetExec []string
 	var deferCheckCurlWriteOut []string
+	var deferCheckCurlExpand string
 	switch name {
 	case "curl", "fetch":
 		sc := scanArgs(args, curlValShort, curlValLong...)
@@ -2845,9 +3132,13 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 		configFiles = filterNonNullPaths(sc.values("-K", "--config"))
 		if name == "curl" {
 			deferCheckCurlWriteOut = sc.values("-w", "--write-out")
+			deferCheckCurlExpand = firstMatchingFlag(sc.flags, "--expand-")
 		}
 	case "wget":
 		sc := scanArgs(args, wgetValShort, wgetValLong...)
+		if sc.flags["--use-askpass"] {
+			return hit(ruleGuard, "running a command via wget --use-askpass", name, "--use-askpass")
+		}
 		if h := g.wgetExecuteHit(name, sc.values("-e", "--execute"), argOpen, true); h != nil {
 			return h
 		}
@@ -2857,12 +3148,28 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 		deferCheckWgetExec = sc.values("-e", "--execute")
 	case "aria2c":
 		sc := scanArgs(args, aria2cValShort, aria2cValLong...)
+		if hookFlag := firstMatchingFlag(sc.flags, "--on-"); hookFlag != "" {
+			return hit(ruleGuard, "running a command via aria2c event hook ("+hookFlag+")", name, hookFlag)
+		}
+		if sc.flags["--enable-rpc"] && !allValuesEqualFold(sc.val["--enable-rpc"], "false") {
+			return hit(ruleGuard, "starting an aria2c RPC server", name, "--enable-rpc")
+		}
 		if h := g.proxyValuesHit(name, sc.values("--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy"), false, argOpen); h != nil {
 			return h
 		}
-		urls = sc.pos
 		configFiles = filterNonNullPaths(sc.val["--conf-path"])
-		inputFiles = sc.values("-i", "--input-file")
+		inputFiles = sc.values("-i", "--input-file", "-T", "--torrent-file", "-M", "--metalink-file")
+		for _, p := range sc.pos {
+			if p == "" {
+				continue
+			}
+			if !strings.Contains(p, "://") && !hostish(p) {
+				// aria2c treats non-URI positional arguments as local .torrent/.metalink files.
+				inputFiles = append(inputFiles, p)
+				continue
+			}
+			urls = append(urls, p)
+		}
 	case "http", "https", "xh":
 		sc := scanArgs(args, httpValShort, httpValLong...)
 		if h := g.proxyValuesHit(name, sc.val["--proxy"], true, argOpen); h != nil {
@@ -2940,6 +3247,9 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 			}
 		}
 	}
+	if deferCheckCurlExpand != "" {
+		return hit(ruleDownload, "fetching with curl variable expansion the guard can't read ("+deferCheckCurlExpand+")", name, deferCheckCurlExpand)
+	}
 	if len(deferCheckCurlWriteOut) > 0 {
 		if h := g.curlWriteOutHit(name, deferCheckCurlWriteOut); h != nil {
 			return h
@@ -2967,6 +3277,28 @@ func filterNonNullPaths(paths []string) []string {
 		}
 	}
 	return out
+}
+
+func firstMatchingFlag(flags map[string]bool, prefix string) string {
+	match := ""
+	for f := range flags {
+		if strings.HasPrefix(f, prefix) && (match == "" || f < match) {
+			match = f
+		}
+	}
+	return match
+}
+
+func allValuesEqualFold(vals []string, want string) bool {
+	if len(vals) == 0 {
+		return false
+	}
+	for _, v := range vals {
+		if !strings.EqualFold(v, want) {
+			return false
+		}
+	}
+	return true
 }
 
 // stripServerVarPrefix trims a leading $WAYPOINT_SERVER / $WP_SERVER reference
@@ -3504,10 +3836,11 @@ var (
 		"--range", "--cert", "--key", "--cacert", "--capath", "--retry", "--retry-delay", "--retry-max-time", "--json", "--limit-rate", "--max-filesize",
 		"--oauth2-bearer", "--time-cond", "--dump-header", "--stderr", "--interface", "--url-query", "--resolve", "--connect-to", "--proxy-user", "--netrc-file",
 		"--form-string", "--trace", "--trace-ascii", "--libcurl", "--etag-save", "--etag-compare", "--hsts", "--alt-svc", "--max-redirs"}
-	aria2cValShort = "dosjxkUil"
-	aria2cValLong  = []string{"--dir", "--out", "--header", "--input-file", "--conf-path", "--user-agent", "--max-connection-per-server", "--split",
+	aria2cValShort = "dosjxkUilTM"
+	aria2cValLong  = []string{"--dir", "--out", "--header", "--input-file", "--torrent-file", "--metalink-file", "--conf-path", "--user-agent", "--max-connection-per-server", "--split",
 		"--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy", "--log", "--save-session", "--save-cookies", "--load-cookies",
-		"--server-stat-of", "--server-stat-if", "--dht-file-path", "--dht-file-path6", "--index-out"}
+		"--server-stat-of", "--server-stat-if", "--dht-file-path", "--dht-file-path6", "--index-out",
+		"--on-download-start", "--on-download-pause", "--on-download-stop", "--on-download-complete", "--on-download-error", "--on-bt-download-complete"}
 	wgetValShort = "oOaPeUTtwQiBlADIX"
 	wgetValLong  = []string{"--output-document", "--output-file", "--append-output", "--directory-prefix", "--execute", "--config", "--user-agent", "--timeout",
 		"--tries", "--wait", "--limit-rate", "--input-file", "--base", "--header", "--post-data", "--post-file", "--user", "--password", "--http-user", "--http-password",
@@ -4211,7 +4544,59 @@ func (g *guard) gitHit(args []string) *guardHit {
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
-	return g.checkWriteTargets(targets)
+	if h := g.checkWriteTargets(targets); h != nil {
+		return h
+	}
+	g.noteKustomizeWrites(name, targets)
+	return nil
+}
+
+// noteKustomizeWrites records when an earlier command in the script may create
+// or modify a kustomization file on disk so a subsequent `kubectl kustomize`
+// in the same command cannot rely on pre-command on-disk contents.
+func (g *guard) noteKustomizeWrites(name string, targets []string) {
+	if g.wroteKustomize || len(targets) == 0 || name == "mkdir" {
+		return
+	}
+	dirWriter := name != "kubectl" && (name == "cp" || name == "mv" || name == "install" || name == "ln" ||
+		name == "rsync" || name == "tar" || name == "unzip" || isFetcher(name))
+	for _, t := range targets {
+		if t == "" || t == "/dev/null" {
+			continue
+		}
+		if tooManyCandidates(t, g.vars) {
+			if name != "kubectl" {
+				g.wroteKustomize = true
+				return
+			}
+			continue
+		}
+		for _, exp := range g.expandPaths(t, false) {
+			if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) {
+				if name != "kubectl" {
+					g.wroteKustomize = true
+					return
+				}
+				continue
+			}
+			if isKustomizationFilename(exp) {
+				g.wroteKustomize = true
+				return
+			}
+			if dirWriter {
+				if strings.HasSuffix(exp, "/") || exp == "." || exp == ".." {
+					g.wroteKustomize = true
+					return
+				}
+				if p := g.site.resolveLiteral(g.dir, exp); p != "" {
+					if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+						g.wroteKustomize = true
+						return
+					}
+				}
+			}
+		}
+	}
 }
 
 func (g *guard) checkWriteTargets(targets []string) *guardHit {
