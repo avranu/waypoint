@@ -99,23 +99,36 @@ type sessionLoop struct {
 	VerifiedDeploySHA        string             `json:"verified_deploy_sha,omitempty"`
 	DeployWarnedSHA          string             `json:"deploy_warned_sha,omitempty"`
 	InterventionLevel        int                `json:"intervention_level,omitempty"`
+	InterventionSource       string             `json:"intervention_source,omitempty"`
+	CleanFailStreak          int                `json:"clean_fail_streak,omitempty"`
 	LastIntervenedRound      int                `json:"last_intervened_round,omitempty"`
 	LastIntervenedHead       string             `json:"last_intervened_head,omitempty"`
 	LastIntervenedCheckFails int                `json:"last_intervened_check_fails,omitempty"`
 	IgnoredStage             string             `json:"ignored_stage,omitempty"`
+	IgnoredStageHead         string             `json:"ignored_stage_head,omitempty"`
 	IgnoredStageStreak       int                `json:"ignored_stage_streak,omitempty"`
 	LastIntervenedIgnored    int                `json:"last_intervened_ignored,omitempty"`
+	UnverifiedStopStreak     int                `json:"unverified_stop_streak,omitempty"`
+	LastIntervenedUnverified int                `json:"last_intervened_unverified,omitempty"`
 	Interventions            []loopIntervention `json:"interventions,omitempty"`
 	History                  []loopRoundRecord  `json:"history,omitempty"`
 	StartedAt                time.Time          `json:"started_at"`
 	UpdatedAt                time.Time          `json:"updated_at"`
 }
 
+// legacyDefaultLoopMaxRounds was the old hardcoded default before WP-2732.
+const legacyDefaultLoopMaxRounds = 6
+
 // effectiveMaxRounds returns the user-requested round cap when explicitly set,
 // or 0 (unlimited, governed by progress/churn signals). Legacy state entries
-// carrying the old hardcoded default without MaxRoundsExplicit return 0.
+// carrying the old hardcoded default (6) without MaxRoundsExplicit become
+// unlimited, while any other legacy stored cap (which only a user could have
+// passed via --max-rounds) is preserved.
 func (l *sessionLoop) effectiveMaxRounds() int {
-	if l == nil || !l.MaxRoundsExplicit || l.MaxRounds <= 0 {
+	if l == nil || l.MaxRounds <= 0 {
+		return 0
+	}
+	if !l.MaxRoundsExplicit && l.MaxRounds == legacyDefaultLoopMaxRounds {
 		return 0
 	}
 	return l.MaxRounds
@@ -867,11 +880,18 @@ func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 		if head != "" {
 			l.ShippedHead = head
 		}
-		if l.IgnoredStage == "ship" {
+		if l.IgnoredStage == "ship" || l.IgnoredStage == "dirty" {
 			l.IgnoredStage = ""
+			l.IgnoredStageHead = ""
 			l.IgnoredStageStreak = 0
 			l.LastIntervenedIgnored = 0
+			if l.InterventionSource == "gate" {
+				l.InterventionLevel = loopInterventionNone
+				l.InterventionSource = ""
+			}
 		}
+		l.UnverifiedStopStreak = 0
+		l.LastIntervenedUnverified = 0
 		l.UpdatedAt = time.Now()
 		s.Loops[k] = l
 		if loopHasUnmetGates(l, head) {
@@ -1005,8 +1025,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		}
 
 		// Honor an explicit user-supplied --max-rounds budget if set.
-		if cap := l.effectiveMaxRounds(); cap > 0 && l.Round > cap {
-			failClosed(fmt.Sprintf("reached user-requested --max-rounds %d/%d", cap, cap))
+		if maxR := l.effectiveMaxRounds(); maxR > 0 && l.Round > maxR {
+			failClosed(fmt.Sprintf("reached user-requested --max-rounds %d/%d", maxR, maxR))
 			return
 		}
 
@@ -1027,40 +1047,45 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			return true
 		}
 
-		// advanceIntervention steps the graduated ladder when pathology signals
-		// trip: Level 1 (ground) -> Level 2 (reassess/handoff) -> Level 3
-		// (fail-closed stop/escalate). Advisory-only signals (e.g. file_churn
-		// or hunk_churn alone while every round closes a different gap) surface
-		// at most Level 1 hotspot guidance and NEVER escalate to Level 2/3.
-		advanceIntervention := func(h loopHealthReport, fromCheck, fromIgnored bool) (string, bool) {
+		// advanceIntervention steps the graduated ladder when blocking pathology
+		// signals trip for src ("verify", "check", or "gate"): Level 1 (ground) ->
+		// Level 2 (reassess/handoff) -> Level 3 (fail-closed stop/escalate).
+		// Advisory-only signals (e.g. file_churn/hunk_churn alone while every
+		// round closes a different gap) NEVER advance InterventionLevel.
+		advanceIntervention := func(h loopHealthReport, src string) (string, bool) {
 			if !h.Tripped {
 				return "", false
 			}
-			blocking := h.hasBlocking()
+			if !h.hasBlocking() {
+				return fmt.Sprintf("Advisory hotspot note (%s): %s. Verify whether a shared root cause exists while evaluating HEAD `%s`.\n\n",
+					strings.Join(h.signalKinds(), ", "), strings.Join(h.summaryLines(2), "; "), short7(head)), false
+			}
 			hasNewEvidence := false
-			switch {
-			case fromIgnored:
-				hasNewEvidence = l.IgnoredStageStreak > l.LastIntervenedIgnored
-			case fromCheck:
+			switch src {
+			case "gate":
+				hasNewEvidence = l.IgnoredStageStreak > l.LastIntervenedIgnored || l.UnverifiedStopStreak > l.LastIntervenedUnverified
+			case "check":
 				hasNewEvidence = l.CheckFailStreak > l.LastIntervenedCheckFails
 			default:
 				hasNewEvidence = l.Round > l.LastIntervenedRound
 			}
 			recordMeta := func() {
+				l.InterventionSource = src
 				l.LastIntervenedRound = l.Round
 				l.LastIntervenedHead = head
-				if fromCheck {
+				switch src {
+				case "check":
 					l.LastIntervenedCheckFails = l.CheckFailStreak
-				}
-				if fromIgnored {
+				case "gate":
 					l.LastIntervenedIgnored = l.IgnoredStageStreak
+					l.LastIntervenedUnverified = l.UnverifiedStopStreak
 				}
 			}
 			switch {
 			case l.InterventionLevel == loopInterventionNone:
 				l.InterventionLevel = loopInterventionGround
 				recordMeta()
-				l.Interventions = append(l.Interventions, loopIntervention{
+				appendLoopIntervention(l, loopIntervention{
 					Level:   loopInterventionGround,
 					Action:  "ground",
 					Round:   l.Round,
@@ -1070,10 +1095,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					At:      now,
 				})
 				return formatInterventionPrefix(loopInterventionGround, l, h), false
-			case blocking && l.InterventionLevel == loopInterventionGround && hasNewEvidence:
+			case l.InterventionLevel == loopInterventionGround && hasNewEvidence:
 				l.InterventionLevel = loopInterventionReassess
 				recordMeta()
-				l.Interventions = append(l.Interventions, loopIntervention{
+				appendLoopIntervention(l, loopIntervention{
 					Level:   loopInterventionReassess,
 					Action:  "reassess_handoff",
 					Round:   l.Round,
@@ -1083,10 +1108,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					At:      now,
 				})
 				return formatInterventionPrefix(loopInterventionReassess, l, h), false
-			case blocking && l.InterventionLevel >= loopInterventionReassess && hasNewEvidence:
+			case l.InterventionLevel >= loopInterventionReassess && hasNewEvidence:
 				l.InterventionLevel = loopInterventionStop
 				recordMeta()
-				l.Interventions = append(l.Interventions, loopIntervention{
+				appendLoopIntervention(l, loopIntervention{
 					Level:   loopInterventionStop,
 					Action:  "stop_escalate",
 					Round:   l.Round,
@@ -1098,17 +1123,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				failClosed(formatLoopStopEscalationReason(l, head, h))
 				return "", true
 			}
-			// Advisory-only churn never escalates past Level 1; on a new candidate
-			// fix commit, attach a concise hotspot reminder instead of repeating
-			// the full banner.
-			if !blocking {
-				return fmt.Sprintf("Advisory hotspot note (%s): %s. Verify whether a shared root cause exists while evaluating HEAD `%s`.\n\n",
-					strings.Join(h.signalKinds(), ", "), strings.Join(h.summaryLines(2), "; "), short7(head)), false
-			}
-			// No new round/check/ignored failure since the current intervention was
+			// No new round/check/gate failure since the current intervention was
 			// issued: repeat the current banner on the same failed HEAD (or if tree
 			// oscillated back), or give a concise note on a brand-new candidate HEAD.
-			if fromCheck || fromIgnored || head == "" || head == l.LastIntervenedHead || slices.Contains(h.signalKinds(), string(loopSigOscillation)) {
+			if src != "verify" || head == "" || head == l.LastIntervenedHead || slices.Contains(h.signalKinds(), string(loopSigOscillation)) {
 				return formatInterventionPrefix(l.InterventionLevel, l, h), false
 			}
 			return fmt.Sprintf("Note: prior loop health signals (%s) are attached to `wp loop verify-prompt` so the independent verifier checks whether HEAD `%s` actually resolved the root cause.\n\n",
@@ -1116,28 +1134,48 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		}
 
 		// noteIgnoredStage tracks consecutive Stops hitting the exact same gate
-		// without executing its command, even if the agent commits new HEADs in
-		// between (preventing unbounded gate-ignoring loops without a round cap).
+		// without executing it (plus alternating gates without completing any
+		// check/verify/ship step). For "dirty", advancing HEAD proves the agent
+		// committed since the previous dirty Stop and resets the streak cleanly.
 		noteIgnoredStage := func(stage string) (string, bool) {
-			if l.IgnoredStage == stage {
+			l.UnverifiedStopStreak++
+			switch {
+			case stage == "dirty" && l.IgnoredStage == "dirty" && head != "" && head != l.IgnoredStageHead:
+				l.IgnoredStageHead = head
+				l.IgnoredStageStreak = 1
+				l.LastIntervenedIgnored = 0
+			case l.IgnoredStage == stage:
 				l.IgnoredStageStreak++
-			} else {
+			default:
 				l.IgnoredStage = stage
+				l.IgnoredStageHead = head
 				l.IgnoredStageStreak = 1
 				l.LastIntervenedIgnored = 0
 			}
-			if l.IgnoredStageStreak < loopIgnoredStageThreshold {
+			var sigs []loopHealthSignal
+			if l.IgnoredStageStreak >= loopIgnoredStageThreshold {
+				sigs = append(sigs, loopHealthSignal{
+					Kind:   loopSigIgnoredGate,
+					Source: "gate",
+					Detail: fmt.Sprintf("%s gate was not executed across %d consecutive Stops", stage, l.IgnoredStageStreak),
+				})
+			}
+			if l.UnverifiedStopStreak >= loopUnverifiedStopThreshold {
+				sigs = append(sigs, loopHealthSignal{
+					Kind:   loopSigIgnoredGate,
+					Source: "gate",
+					Detail: fmt.Sprintf("%d consecutive Stops without completing check, verification, or ship", l.UnverifiedStopStreak),
+				})
+			}
+			if len(sigs) == 0 {
 				return "", false
 			}
 			igHealth := loopHealthReport{
-				Tripped: true,
-				Signals: []loopHealthSignal{{
-					Kind:   loopSigIgnoredGate,
-					Detail: fmt.Sprintf("%s gate was not executed across %d consecutive Stops", stage, l.IgnoredStageStreak),
-				}},
+				Tripped:       true,
+				Signals:       sigs,
 				TriedFamilies: health.TriedFamilies,
 			}
-			return advanceIntervention(igHealth, false, true)
+			return advanceIntervention(igHealth, "gate")
 		}
 
 		// Stage A1: Git hygiene gate — commit cleanly before verification.
@@ -1169,8 +1207,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			if stopped {
 				return
 			}
-			if prefix == "" && !l.LastCheckPassed && l.CheckFailStreak > 0 && health.hasBlocking() {
-				prefix, stopped = advanceIntervention(health, true, false)
+			if prefix == "" && !l.LastCheckPassed && l.CheckFailStreak > 0 && health.hasCheckBlocking() {
+				prefix, stopped = advanceIntervention(health.filterSource("check"), "check")
 				if stopped {
 					return
 				}
@@ -1198,7 +1236,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				return
 			}
 			if prefix == "" {
-				prefix, stopped = advanceIntervention(health, false, false)
+				prefix, stopped = advanceIntervention(health.filterSource("verify"), "verify")
 				if stopped {
 					return
 				}
@@ -1582,7 +1620,9 @@ func cmdLoopCheck(c *cli, args []string) error {
 	checkTree := ""
 	if !passed {
 		errDigest = normalizeCheckErrorDigest(tail)
-		checkTree = gitCurrentTree(cmpStr(top, runDir))
+		if !dirty {
+			checkTree = gitCurrentTree(cmpStr(top, runDir))
+		}
 	}
 	_ = c.updateState(func(s *State) {
 		k, cur := findLoopKeyForCLI(s, sid, wd, true)
@@ -1599,19 +1639,30 @@ func cmdLoopCheck(c *cli, args []string) error {
 		cur.LastCheckPassed = passed && !dirty
 		cur.LastCheckOutput = strings.TrimSpace(tail)
 		cur.LastCheckAt = now
-		if cur.IgnoredStage == "check" {
+		if cur.IgnoredStage == "check" || cur.IgnoredStage == "dirty" {
 			cur.IgnoredStage = ""
+			cur.IgnoredStageHead = ""
 			cur.IgnoredStageStreak = 0
 			cur.LastIntervenedIgnored = 0
+			if cur.InterventionSource == "gate" {
+				cur.InterventionLevel = loopInterventionNone
+				cur.InterventionSource = ""
+			}
 		}
-		if passed {
+		if passed && !dirty {
 			cur.CheckFailStreak = 0
 			cur.CheckSameErrStreak = 0
 			cur.LastCheckErrDigest = ""
 			cur.LastCheckFailHead = ""
 			cur.CheckHistory = nil
 			cur.LastIntervenedCheckFails = 0
-		} else {
+			cur.UnverifiedStopStreak = 0
+			cur.LastIntervenedUnverified = 0
+			if cur.InterventionSource == "check" {
+				cur.InterventionLevel = loopInterventionNone
+				cur.InterventionSource = ""
+			}
+		} else if !passed {
 			cur.CheckFailStreak++
 			if errDigest != "" && errDigest == cur.LastCheckErrDigest {
 				cur.CheckSameErrStreak++
@@ -1619,9 +1670,9 @@ func cmdLoopCheck(c *cli, args []string) error {
 				cur.CheckSameErrStreak = 1
 				cur.LastCheckErrDigest = errDigest
 			}
-			cur.LastCheckFailHead = head
+			cur.LastCheckFailHead = pinnedSHA
 			cur.CheckHistory = append(cur.CheckHistory, loopCheckRecord{
-				HeadSHA:   head,
+				HeadSHA:   pinnedSHA,
 				TreeSHA:   checkTree,
 				ErrDigest: errDigest,
 				At:        now,
@@ -1861,11 +1912,11 @@ func cmdLoopRecord(c *cli, args []string) error {
 		prevHead = cur.History[n-1].HeadSHA
 	}
 	treeSHA := gitCurrentTree(repoDir)
-	changedFiles := gitChangedFilesBetween(repoDir, prevHead, head)
+	changedFiles := gitAgentRoundFiles(repoDir, prevHead, head)
 	var addedSkips []string
 	if v == "fail" && head != "" && head != prevHead {
-		if diff := gitDiffBetween(repoDir, prevHead, head, loopMaxDiffBytesPerRound); diff != "" {
-			addedSkips = detectAddedTestSkips(diff)
+		if testDiff := gitAgentTestDiff(repoDir, prevHead, head); testDiff != "" {
+			addedSkips = detectAddedTestSkips(testDiff)
 		}
 	}
 
@@ -1903,11 +1954,18 @@ func cmdLoopRecord(c *cli, args []string) error {
 		l.LastVerifySummary = strings.TrimSpace(*summary)
 		l.StageNudgeKey = ""
 		l.StageNudges = 0
-		if l.IgnoredStage == "verify" {
+		if l.IgnoredStage == "verify" || l.IgnoredStage == "dirty" {
 			l.IgnoredStage = ""
+			l.IgnoredStageHead = ""
 			l.IgnoredStageStreak = 0
 			l.LastIntervenedIgnored = 0
+			if l.InterventionSource == "gate" {
+				l.InterventionLevel = loopInterventionNone
+				l.InterventionSource = ""
+			}
 		}
+		l.UnverifiedStopStreak = 0
+		l.LastIntervenedUnverified = 0
 		l.UpdatedAt = now
 		if v == "fail" {
 			if head != "" && head == l.LastFailHead {
@@ -1925,10 +1983,13 @@ func cmdLoopRecord(c *cli, args []string) error {
 			l.LastCheckErrDigest = ""
 			l.CheckHistory = nil
 			l.InterventionLevel = loopInterventionNone
+			l.InterventionSource = ""
+			l.CleanFailStreak = 0
 			l.LastIntervenedRound = 0
 			l.LastIntervenedHead = ""
 			l.LastIntervenedCheckFails = 0
 			l.IgnoredStage = ""
+			l.IgnoredStageHead = ""
 			l.IgnoredStageStreak = 0
 			l.LastIntervenedIgnored = 0
 			if l.RequireShip && (head == "" || l.ShippedHead != head) {
@@ -1950,68 +2011,78 @@ func cmdLoopRecord(c *cli, args []string) error {
 	// On FAIL, run deterministic loop health analysis outside the lock and surface
 	// immediate Level 1 (ground) or Level 2 (architectural reassessment/handoff)
 	// guidance so the agent sees it before making another patch. Advisory-only
-	// signals (e.g. file_churn/hunk_churn alone while closing different gaps) stay
-	// at Level 1 and never advance to Level 2/3 fail-closed.
+	// signals (e.g. file_churn/hunk_churn alone while closing different gaps) print
+	// hotspot guidance without advancing InterventionLevel. Sustained clean rounds
+	// decay active interventions cleanly back to Level 0.
 	var health loopHealthReport
 	var escalatedNotice string
 	if v == "fail" && updated != nil {
 		health = analyzeLoopHealth(updated, repoDir, head)
-		if health.Tripped {
-			blocking := health.hasBlocking()
+		vHealth := health.filterSource("verify")
+		if vHealth.hasVerifyBlocking() {
 			_ = c.updateState(func(s *State) {
 				k, l := findLoopKeyForCLI(s, sid, wd, true)
 				if l == nil {
 					return
 				}
 				now := time.Now()
+				l.CleanFailStreak = 0
 				switch {
 				case l.InterventionLevel == loopInterventionNone:
 					l.InterventionLevel = loopInterventionGround
+					l.InterventionSource = "verify"
 					l.LastIntervenedRound = l.Round
 					l.LastIntervenedHead = head
-					l.Interventions = append(l.Interventions, loopIntervention{
+					appendLoopIntervention(l, loopIntervention{
 						Level:   loopInterventionGround,
 						Action:  "ground",
 						Round:   l.Round,
 						HeadSHA: head,
-						Signals: health.signalKinds(),
-						Summary: strings.Join(health.summaryLines(3), "; "),
+						Signals: vHealth.signalKinds(),
+						Summary: strings.Join(vHealth.summaryLines(3), "; "),
 						At:      now,
 					})
-					escalatedNotice = formatInterventionPrefix(loopInterventionGround, l, health)
-				case blocking && l.InterventionLevel == loopInterventionGround && l.Round > l.LastIntervenedRound:
+					escalatedNotice = formatInterventionPrefix(loopInterventionGround, l, vHealth)
+				case l.InterventionLevel == loopInterventionGround && l.Round > l.LastIntervenedRound:
 					l.InterventionLevel = loopInterventionReassess
+					l.InterventionSource = "verify"
 					l.LastIntervenedRound = l.Round
 					l.LastIntervenedHead = head
-					l.Interventions = append(l.Interventions, loopIntervention{
+					appendLoopIntervention(l, loopIntervention{
 						Level:   loopInterventionReassess,
 						Action:  "reassess_handoff",
 						Round:   l.Round,
 						HeadSHA: head,
-						Signals: health.signalKinds(),
-						Summary: strings.Join(health.summaryLines(3), "; "),
+						Signals: vHealth.signalKinds(),
+						Summary: strings.Join(vHealth.summaryLines(3), "; "),
 						At:      now,
 					})
-					escalatedNotice = formatInterventionPrefix(loopInterventionReassess, l, health)
-				case blocking && l.InterventionLevel >= loopInterventionReassess && l.Round > l.LastIntervenedRound:
-					escalatedNotice = fmt.Sprintf("Loop health critical (%s): churn/non-progress persisted after grounding and architectural reassessment (signals: %s). Fix the root cause cleanly or end your turn to escalate honestly.\n",
-						formatLoopRound(l), strings.Join(health.signalKinds(), ", "))
+					escalatedNotice = formatInterventionPrefix(loopInterventionReassess, l, vHealth)
+				case l.InterventionLevel >= loopInterventionReassess && l.Round > l.LastIntervenedRound:
+					escalatedNotice = fmt.Sprintf("Loop health critical (%s — pre-Stop warning): churn/non-progress persisted after grounding and architectural reassessment (signals: %s). Unless you fix the root cause and verify cleanly, the next Stop will fail closed and escalate.\n",
+						formatLoopRound(l), strings.Join(vHealth.signalKinds(), ", "))
 				}
 				s.Loops[k] = l
 				cp := *l
 				updated = &cp
 			})
-		} else if updated.InterventionLevel == loopInterventionGround && updated.Round > updated.LastIntervenedRound {
-			// Grounding succeeded in breaking the churn/stagnation pattern on a new round:
-			// reset Level 1 back to 0 so future unrelated rounds start clean.
+		} else {
+			if vHealth.Tripped {
+				escalatedNotice = fmt.Sprintf("Advisory hotspot note (%s): %s.\n",
+					strings.Join(vHealth.signalKinds(), ", "), strings.Join(vHealth.summaryLines(2), "; "))
+			}
 			_ = c.updateState(func(s *State) {
 				k, l := findLoopKeyForCLI(s, sid, wd, true)
 				if l == nil {
 					return
 				}
-				l.InterventionLevel = loopInterventionNone
-				l.LastIntervenedRound = 0
-				l.LastIntervenedHead = ""
+				l.CleanFailStreak++
+				if l.CleanFailStreak >= loopCleanRoundsToDecay && l.InterventionLevel > loopInterventionNone && l.Round > l.LastIntervenedRound {
+					l.InterventionLevel = loopInterventionNone
+					l.InterventionSource = ""
+					l.LastIntervenedRound = 0
+					l.LastIntervenedHead = ""
+				}
 				s.Loops[k] = l
 				cp := *l
 				updated = &cp
@@ -2043,7 +2114,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 func cmdLoopReassess(c *cli, args []string) error {
 	fs := c.flags()
 	summary := fs.String("summary", "", "what failed architecturally and how the new approach or handoff addresses it `TEXT`")
-	handoffModel := fs.String("handoff-model", "", "optional fresh model or agent `MODEL` consulted or handed off to")
+	handoffModel := fs.String("handoff-model", "", "optional fresh model or agent you consulted or handed off to (recorded for cross-family tracking) `MODEL`")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -2051,7 +2122,8 @@ func cmdLoopReassess(c *cli, args []string) error {
 	if len(sum) < 10 {
 		return c.usage("--summary is required (at least 10 chars describing the architectural reassessment or handoff)")
 	}
-	if hm := strings.TrimSpace(*handoffModel); hm != "" {
+	hm := strings.TrimSpace(*handoffModel)
+	if hm != "" {
 		sum = fmt.Sprintf("%s (handoff/consult: %s)", sum, hm)
 	}
 	wd, _ := os.Getwd()
@@ -2069,13 +2141,14 @@ func cmdLoopReassess(c *cli, args []string) error {
 			return
 		}
 		now := time.Now()
-		l.Interventions = append(l.Interventions, loopIntervention{
-			Level:   max(l.InterventionLevel, loopInterventionReassess),
-			Action:  "pivot",
-			Round:   l.Round,
-			HeadSHA: head,
-			Summary: sum,
-			At:      now,
+		appendLoopIntervention(l, loopIntervention{
+			Level:        max(l.InterventionLevel, loopInterventionReassess),
+			Action:       "pivot",
+			Round:        l.Round,
+			HeadSHA:      head,
+			HandoffModel: hm,
+			Summary:      sum,
+			At:           now,
 		})
 		l.UpdatedAt = now
 		s.Loops[k] = l

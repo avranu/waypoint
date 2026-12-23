@@ -16,6 +16,14 @@ import (
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
+// Loop health and graduated intervention constants (WP-2732).
+//
+// None of these constants cap healthy forward progress: a loop that closes
+// gaps and advances cleanly can run indefinitely without hitting a round cap.
+// Each threshold bounds a specific pathology (repeating the exact same error,
+// repeating the exact same unresolved gap, ignoring a requested gate, or
+// cycling without completing any gate) and mirrors Waypoint's PR review and
+// babysitter conventions (babysitStallBudget = 3, prchurn.Default*).
 const (
 	// loopInterventionNone..loopInterventionStop form the graduated
 	// intervention ladder replacing arbitrary hardcoded round caps (WP-2732):
@@ -28,10 +36,28 @@ const (
 	loopInterventionReassess = 2
 	loopInterventionStop     = 3
 
+	// loopCheckSameErrThreshold mirrors babysitStallBudget (3): 3 identical
+	// failed checks or 3 clean-HEAD repeated check failures trigger Level 1.
 	loopCheckSameErrThreshold = 3
+	// loopIgnoredStageThreshold mirrors loopMaxStageNudges (3): ignoring the
+	// same gate across 3 consecutive Stops without executing it triggers Level 1.
 	loopIgnoredStageThreshold = 3
+	// loopUnverifiedStopThreshold bounds consecutive Stops that alternate gates
+	// (e.g. dirty <-> verify) without ever completing check, verify record, or
+	// ship. Normal rounds complete a gate every 1-3 Stops, so 6 only trips on
+	// stuck alternation.
+	loopUnverifiedStopThreshold = 6
+	// loopCleanRoundsToDecay is the number of consecutive non-blocking failed
+	// rounds required to decay an active intervention back to Level 0 (prevents
+	// alternating tripped/untripped rounds from resetting Level 1 immediately,
+	// while allowing full recovery after sustained clean progress).
+	loopCleanRoundsToDecay = 2
+	// Bounded local state retention & subprocess limits.
 	loopMaxCheckHistory       = 20
+	loopMaxInterventions      = 50
+	loopMaxDiffWindow         = 10
 	loopMaxDiffBytesPerRound  = 64 << 10
+	loopMaxTestDiffBytes      = 256 << 10
 	loopMaxStoredChangedFiles = 100
 )
 
@@ -62,11 +88,13 @@ const (
 
 // loopHealthSignal is one deterministic pathology detected in a session loop.
 // Advisory signals (e.g. file_churn/hunk_churn alone while every round closes
-// a different gap) surface hotspot guidance in status/verify-prompt and at most
-// Level 1 grounding, never advancing to Level 2/3 fail-closed termination on
-// their own.
+// a different gap) surface hotspot guidance in status/verify-prompt and never
+// advance the blocking intervention ladder on their own.
+// Source tags which gate owns the signal ("verify", "check", or "gate") so
+// a single check failure cannot falsely advance a verify-driven Level 2 ladder.
 type loopHealthSignal struct {
 	Kind     loopHealthSignalKind `json:"kind"`
+	Source   string               `json:"source,omitempty"` // "verify" | "check" | "gate"
 	Path     string               `json:"path,omitempty"`
 	Detail   string               `json:"detail"`
 	Advisory bool                 `json:"advisory,omitempty"`
@@ -82,6 +110,29 @@ type loopHealthReport struct {
 	WindowFails   int                `json:"window_fails"`
 }
 
+// loopIntervention records one grounding, architectural reassessment/handoff,
+// or escalation event taken during the loop.
+// Action values: "ground" (Level 1), "reassess_handoff" (Level 2 automated),
+// "pivot" (explicit user/agent `wp loop reassess` checkpoint), "stop_escalate"
+// (Level 3 fail-closed).
+type loopIntervention struct {
+	Level        int       `json:"level"`
+	Action       string    `json:"action"`
+	Round        int       `json:"round"`
+	HeadSHA      string    `json:"head_sha,omitempty"`
+	HandoffModel string    `json:"handoff_model,omitempty"`
+	Signals      []string  `json:"signals,omitempty"`
+	Summary      string    `json:"summary,omitempty"`
+	At           time.Time `json:"at"`
+}
+
+func appendLoopIntervention(l *sessionLoop, iv loopIntervention) {
+	l.Interventions = append(l.Interventions, iv)
+	if len(l.Interventions) > loopMaxInterventions {
+		l.Interventions = l.Interventions[len(l.Interventions)-loopMaxInterventions:]
+	}
+}
+
 func (r loopHealthReport) hasBlocking() bool {
 	for _, s := range r.Signals {
 		if !s.Advisory {
@@ -91,16 +142,37 @@ func (r loopHealthReport) hasBlocking() bool {
 	return false
 }
 
-// loopIntervention records one grounding, architectural reassessment/handoff,
-// or escalation event taken during the loop.
-type loopIntervention struct {
-	Level   int       `json:"level"`
-	Action  string    `json:"action"` // "ground" | "reassess_handoff" | "stop_escalate" | "pivot"
-	Round   int       `json:"round"`
-	HeadSHA string    `json:"head_sha,omitempty"`
-	Signals []string  `json:"signals,omitempty"`
-	Summary string    `json:"summary,omitempty"`
-	At      time.Time `json:"at"`
+func (r loopHealthReport) hasCheckBlocking() bool {
+	for _, s := range r.Signals {
+		if !s.Advisory && s.Source == "check" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r loopHealthReport) hasVerifyBlocking() bool {
+	for _, s := range r.Signals {
+		if !s.Advisory && s.Source == "verify" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r loopHealthReport) filterSource(src string) loopHealthReport {
+	out := loopHealthReport{
+		HotFiles:      r.HotFiles,
+		TriedFamilies: r.TriedFamilies,
+		WindowFails:   r.WindowFails,
+	}
+	for _, s := range r.Signals {
+		if s.Source == src {
+			out.Signals = append(out.Signals, s)
+		}
+	}
+	out.Tripped = len(out.Signals) > 0
+	return out
 }
 
 func (r loopHealthReport) signalKinds() []string {
@@ -140,15 +212,38 @@ func gitCurrentTree(dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func gitChangedFilesBetween(dir, fromSHA, toSHA string) []string {
+func gitIsAncestor(dir, anc, desc string) bool {
+	if dir == "" || anc == "" || desc == "" {
+		return false
+	}
+	return exec.Command("git", "-C", dir, "merge-base", "--is-ancestor", anc, desc).Run() == nil // #nosec G204 -- fixed git subcommand
+}
+
+func gitHasMerges(dir, fromSHA, toSHA string) bool {
+	if dir == "" || fromSHA == "" || toSHA == "" || fromSHA == toSHA {
+		return false
+	}
+	out, err := exec.Command("git", "-C", dir, "rev-list", "--merges", "-n", "1", fromSHA+".."+toSHA).Output() // #nosec G204 -- fixed git subcommand
+	return err == nil && strings.TrimSpace(string(out)) != ""
+}
+
+// gitAgentRoundFiles returns repository-relative files modified by the agent's
+// own commits between fromSHA and toSHA, excluding upstream changes pulled in
+// by a merge or rebase onto the base branch.
+func gitAgentRoundFiles(dir, fromSHA, toSHA string) []string {
 	if dir == "" || toSHA == "" || (fromSHA != "" && fromSHA == toSHA) {
 		return nil
 	}
 	var args []string
-	if fromSHA != "" {
+	switch {
+	case fromSHA == "" || !gitIsAncestor(dir, fromSHA, toSHA):
+		// Initial round or branch was rebased: inspect only toSHA itself (skip if merge commit).
+		args = []string{"-C", dir, "show", "--no-merges", "--pretty=", "--name-only", toSHA}
+	case gitHasMerges(dir, fromSHA, toSHA):
+		// Branch merged upstream between rounds: inspect only non-merge first-parent commits.
+		args = []string{"-C", dir, "log", "--first-parent", "--no-merges", "--pretty=", "--name-only", fromSHA + ".." + toSHA}
+	default:
 		args = []string{"-C", dir, "diff", "--name-only", fromSHA + ".." + toSHA}
-	} else {
-		args = []string{"-C", dir, "show", "--pretty=", "--name-only", toSHA}
 	}
 	out, err := exec.Command("git", args...).Output() // #nosec G204 -- fixed git subcommand
 	if err != nil {
@@ -170,15 +265,20 @@ func gitChangedFilesBetween(dir, fromSHA, toSHA string) []string {
 	return files
 }
 
-func gitDiffBetween(dir, fromSHA, toSHA string, maxBytes int) string {
+// gitAgentRoundDiff returns a bounded unified diff of the agent's own commits
+// between fromSHA and toSHA, excluding upstream merge/rebase noise.
+func gitAgentRoundDiff(dir, fromSHA, toSHA string, maxBytes int) string {
 	if dir == "" || toSHA == "" || (fromSHA != "" && fromSHA == toSHA) {
 		return ""
 	}
 	var args []string
-	if fromSHA != "" {
+	switch {
+	case fromSHA == "" || !gitIsAncestor(dir, fromSHA, toSHA):
+		args = []string{"-C", dir, "show", "--no-merges", "--pretty=", "--unified=3", toSHA}
+	case gitHasMerges(dir, fromSHA, toSHA):
+		args = []string{"-C", dir, "log", "--first-parent", "--no-merges", "--pretty=", "-p", "--unified=3", fromSHA + ".." + toSHA}
+	default:
 		args = []string{"-C", dir, "diff", "--unified=3", fromSHA + ".." + toSHA}
-	} else {
-		args = []string{"-C", dir, "show", "--pretty=", "--unified=3", toSHA}
 	}
 	out, err := exec.Command("git", args...).Output() // #nosec G204 -- fixed git subcommand
 	if err != nil {
@@ -190,26 +290,65 @@ func gitDiffBetween(dir, fromSHA, toSHA string, maxBytes int) string {
 	return string(out)
 }
 
+var testFilePathspecs = []string{
+	"*_test.go",
+	"*.test.*",
+	"*.spec.*",
+	"test_*.py",
+	"*_test.py",
+	"*_test.ts",
+	"*_test.js",
+}
+
+// gitAgentTestDiff returns a compact (--unified=0) diff restricted to test
+// files for the agent's own commits between fromSHA and toSHA, so large
+// production file edits never truncate test-skip detection.
+func gitAgentTestDiff(dir, fromSHA, toSHA string) string {
+	if dir == "" || toSHA == "" || (fromSHA != "" && fromSHA == toSHA) {
+		return ""
+	}
+	var args []string
+	switch {
+	case fromSHA == "" || !gitIsAncestor(dir, fromSHA, toSHA):
+		args = []string{"-C", dir, "show", "--no-merges", "--pretty=", "--unified=0", toSHA, "--"}
+	case gitHasMerges(dir, fromSHA, toSHA):
+		args = []string{"-C", dir, "log", "--first-parent", "--no-merges", "--pretty=", "-p", "--unified=0", fromSHA + ".." + toSHA, "--"}
+	default:
+		args = []string{"-C", dir, "diff", "--unified=0", fromSHA + ".." + toSHA, "--"}
+	}
+	args = append(args, testFilePathspecs...)
+	out, err := exec.Command("git", args...).Output() // #nosec G204 -- fixed git subcommand
+	if err != nil {
+		return ""
+	}
+	if len(out) > loopMaxTestDiffBytes {
+		return string(out[:loopMaxTestDiffBytes])
+	}
+	return string(out)
+}
+
+// normalizeCheckErrorDigest produces a stable template digest for failing check
+// output. It strips only genuinely volatile tokens (timestamps, durations, temp
+// paths, UUIDs/hex hashes, PIDs, port/line numbers, and run/attempt counters)
+// while preserving meaningful error counts ("50 errors" -> "30 errors" -> "12
+// errors") so steadily shrinking failure counts never look like stagnation.
 func normalizeCheckErrorDigest(output string) string {
 	s := strings.TrimSpace(output)
 	if s == "" {
 		return "<empty-output>"
 	}
-	// Strip volatile timestamps, durations, temp paths, UUIDs/hex hashes, and
-	// numeric counters/ports/line numbers so repeated failures with changing
-	// counters or timestamps produce the same template digest.
 	s = checkVolatileRE.ReplaceAllString(s, "<v>")
-	s = checkNumbersRE.ReplaceAllString(s, "<n>")
+	s = checkLabeledVolatileRE.ReplaceAllString(s, "$1<v>")
 	s = strings.Join(strings.Fields(s), " ")
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:12])
 }
 
 var (
-	checkVolatileRE = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{7,64}\b`)
-	checkNumbersRE  = lazyre.New(`\b\d+\b`)
-	fileLineRefRE   = lazyre.New(`(?:^|[\s` + "`" + `"'(\[])([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?::(\d+))?(?:$|[\s` + "`" + `"'.,;:)\]])`)
-	addedSkipRE     = lazyre.New(`(?i)\b(?:t\.skip(?:f|now)?|it\.skip|test\.skip|describe\.skip|xit|xdescribe|xtest|pytest\.skip|@pytest\.mark\.skip|unittest\.skip)\s*\(`)
+	checkVolatileRE        = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{7,64}\b`)
+	checkLabeledVolatileRE = lazyre.New(`(?i)(\b(?:run|attempt|iteration|try|line|pid|port)\s*(?:#|=|:)?\s*|:[0-9]{1,5}\b|\b127\.0\.0\.1:|\blocalhost:)\d+`)
+	fileLineRefRE          = lazyre.New(`(?:^|[\s` + "`" + `"'(\[])([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?::(\d+))?(?:$|[\s` + "`" + `"'.,;:)\]])`)
+	addedSkipRE            = lazyre.New(`(?i)\b(?:t\.skip(?:f|now)?|it\.skip|test\.skip|describe\.skip|xit|xdescribe|xtest|pytest\.skip|@pytest\.mark\.skip|unittest\.skip)\s*\(`)
 )
 
 type fileLineRef struct {
@@ -229,7 +368,6 @@ func extractFileLineRefs(text string) []fileLineRef {
 			continue
 		}
 		raw := m[1]
-		// Reject URLs, version numbers (v0.1.2, 1.2), and bare dot tokens.
 		if strings.Contains(raw, "://") || strings.HasPrefix(raw, "v") && isVersionLike(raw) || isAllDigitsAndDots(raw) {
 			continue
 		}
@@ -354,9 +492,51 @@ func failedRoundsSinceLastPass(history []loopRoundRecord) []loopRoundRecord {
 	return out
 }
 
+// treeEntry is a shared view of a commit+tree checkpoint used by detectTreeCycle
+// for both verification round history and failing check history.
+type treeEntry struct {
+	label   string
+	headSHA string
+	treeSHA string
+}
+
+// detectTreeCycle detects ONLY active A -> B -> A revert oscillation involving
+// either the latest recorded entry or the current unrecorded HEAD (never stale
+// historical triples from earlier rounds that have since been moved past).
+func detectTreeCycle(entries []treeEntry, curHead, curTree string) string {
+	// 1. Check whether current unrecorded HEAD reverted to an earlier failed tree.
+	if curTree != "" && len(entries) >= 2 {
+		last := entries[len(entries)-1]
+		if curHead != "" && curHead != last.headSHA && last.treeSHA != "" && curTree != last.treeSHA {
+			for j := len(entries) - 2; j >= 0; j-- {
+				if entries[j].treeSHA == curTree {
+					return fmt.Sprintf("current HEAD %s reverted to the exact same git tree as earlier %s (%s)",
+						short7(curHead), entries[j].label, short7(entries[j].headSHA))
+				}
+			}
+		}
+	}
+	// 2. Check whether the latest recorded entry itself reverted to an earlier failed tree.
+	if len(entries) >= 3 {
+		lastIdx := len(entries) - 1
+		ti := entries[lastIdx].treeSHA
+		if ti != "" && entries[lastIdx-1].treeSHA != "" && entries[lastIdx-1].treeSHA != ti {
+			for j := lastIdx - 2; j >= 0; j-- {
+				if entries[j].treeSHA == ti {
+					return fmt.Sprintf("%s (%s) returned to the exact same git tree as earlier %s (%s)",
+						entries[lastIdx].label, short7(entries[lastIdx].headSHA), entries[j].label, short7(entries[j].headSHA))
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // analyzeLoopHealth computes deterministic loop health signals (stagnation,
 // oscillation, file/hunk/regex churn, recurring defect class, recurring gaps,
 // and scope drift) with zero LLM calls and zero arbitrary round-number caps.
+// Historical signals only fire when the latest round (or current HEAD) actively
+// participates in them, so breaking out of churn clears old signals immediately.
 func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport {
 	var rep loopHealthReport
 	if l == nil {
@@ -366,47 +546,74 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 
 	window := failedRoundsSinceLastPass(l.History)
 	rep.WindowFails = len(window)
+	curTree := ""
+	if (!l.LastCheckPassed && len(l.CheckHistory) > 0) || len(window) > 0 {
+		curTree = gitCurrentTree(runDir)
+	}
 
-	// 1. Stagnation & check-level oscillation: repeated fails on the same HEAD,
-	// repeated identical check errors, empty-output failures, check error cycles
-	// (E1 -> E2 -> E1), or check tree reverts.
+	// 1. Verify-stage same-HEAD stagnation.
 	if l.NoProgressStreak >= 2 {
 		rep.Signals = append(rep.Signals, loopHealthSignal{
 			Kind:   loopSigStagnation,
+			Source: "verify",
 			Detail: fmt.Sprintf("%d consecutive failed rounds on the same HEAD %s", l.NoProgressStreak, short7(cmpStr(curHead, l.LastFailHead))),
 		})
 	}
-	if !l.LastCheckPassed {
+
+	// 2. Check-stage stagnation & oscillation (same normalized error, empty
+	// output, clean-HEAD repeats, E1->E2->E1 error cycle, or check tree revert).
+	if !l.LastCheckPassed && len(l.CheckHistory) > 0 {
 		if l.CheckSameErrStreak >= loopCheckSameErrThreshold {
 			rep.Signals = append(rep.Signals, loopHealthSignal{
 				Kind:   loopSigStagnation,
+				Source: "check",
 				Detail: fmt.Sprintf("reality check failed %d consecutive times with the same error output", l.CheckSameErrStreak),
 			})
 		}
 		if sameHead := trailingSameCheckHead(l.CheckHistory); sameHead >= loopCheckSameErrThreshold {
 			rep.Signals = append(rep.Signals, loopHealthSignal{
 				Kind:   loopSigStagnation,
+				Source: "check",
 				Detail: fmt.Sprintf("reality check failed %d consecutive times on the same HEAD %s", sameHead, short7(cmpStr(curHead, l.LastCheckFailHead))),
 			})
 		}
 		if cyc := detectCheckErrorCycle(l.CheckHistory); cyc != "" {
 			rep.Signals = append(rep.Signals, loopHealthSignal{
 				Kind:   loopSigOscillation,
+				Source: "check",
 				Detail: cyc,
 			})
 		}
-		curTree := gitCurrentTree(runDir)
-		if osc := detectCheckTreeOscillation(l.CheckHistory, curHead, curTree); osc != "" {
+		chkEntries := make([]treeEntry, 0, len(l.CheckHistory))
+		for i, ch := range l.CheckHistory {
+			chkEntries = append(chkEntries, treeEntry{
+				label:   fmt.Sprintf("failing check %d", i+1),
+				headSHA: ch.HeadSHA,
+				treeSHA: ch.TreeSHA,
+			})
+		}
+		if osc := detectTreeCycle(chkEntries, curHead, curTree); osc != "" {
 			rep.Signals = append(rep.Signals, loopHealthSignal{
 				Kind:   loopSigOscillation,
+				Source: "check",
 				Detail: osc,
 			})
 		}
 	}
+
+	// 3. Gate-level ignored-stage or unverified-alternation stagnation.
 	if l.IgnoredStageStreak >= loopIgnoredStageThreshold && l.IgnoredStage != "" {
 		rep.Signals = append(rep.Signals, loopHealthSignal{
 			Kind:   loopSigIgnoredGate,
+			Source: "gate",
 			Detail: fmt.Sprintf("%s gate was not executed across %d consecutive Stops", l.IgnoredStage, l.IgnoredStageStreak),
+		})
+	}
+	if l.UnverifiedStopStreak >= loopUnverifiedStopThreshold {
+		rep.Signals = append(rep.Signals, loopHealthSignal{
+			Kind:   loopSigIgnoredGate,
+			Source: "gate",
+			Detail: fmt.Sprintf("%d consecutive Stops without completing check, verification, or ship", l.UnverifiedStopStreak),
 		})
 	}
 
@@ -415,23 +622,42 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 		return rep
 	}
 
-	// 2. Tree-SHA Oscillation: A -> B -> A revert/flip-flop detection.
-	curTree := gitCurrentTree(runDir)
-	if oscDetail := detectTreeOscillation(window, curHead, curTree); oscDetail != "" {
+	// 4. Active tree-SHA oscillation on the latest failed round or current HEAD.
+	roundEntries := make([]treeEntry, 0, len(window))
+	for _, h := range window {
+		roundEntries = append(roundEntries, treeEntry{
+			label:   fmt.Sprintf("failed round %d", h.Round),
+			headSHA: h.HeadSHA,
+			treeSHA: h.TreeSHA,
+		})
+	}
+	if oscDetail := detectTreeCycle(roundEntries, curHead, curTree); oscDetail != "" {
 		rep.Signals = append(rep.Signals, loopHealthSignal{
 			Kind:   loopSigOscillation,
+			Source: "verify",
 			Detail: oscDetail,
 		})
 	}
 
-	// 3. Content-based churn via internal/core/prchurn (file, hunk, regex/heuristic, recurring class).
-	// Raw count caps (PushChurnRounds, RoundLoopRounds) are intentionally disabled so
-	// healthy multi-round loops are never stopped by an arbitrary count.
+	// 5. Content-based churn via internal/core/prchurn (file, hunk, regex/heuristic,
+	// recurring defect class). Count-only caps (PushChurn, RoundLoop) are disabled,
+	// diffs are bounded to the most recent loopMaxDiffWindow rounds, Finding.RoundKey
+	// uses the commit SHA so prchurn.detectHeuristicChurn matches push diffs natively,
+	// and historical signals only fire if the LATEST failed round participates in them.
+	diffStart := 0
+	if len(window) > loopMaxDiffWindow {
+		diffStart = len(window) - loopMaxDiffWindow
+	}
 	var findings []prchurn.Finding
 	var pushes []prchurn.Push
 	seenPushSHA := map[string]bool{}
+	lastIdx := len(window) - 1
+	lastPaths := map[string]bool{}
+	var lastFindings []prchurn.Finding
+	lastRoundKey := roundKeyFor(window[lastIdx])
+
 	for idx, h := range window {
-		rk := fmt.Sprintf("round-%d", h.Round)
+		rk := roundKeyFor(h)
 		prevSHA := h.PrevHeadSHA
 		if prevSHA == "" {
 			if idx > 0 {
@@ -441,8 +667,8 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 			}
 		}
 		var diff string
-		if runDir != "" && h.HeadSHA != "" && h.HeadSHA != prevSHA {
-			diff = gitDiffBetween(runDir, prevSHA, h.HeadSHA, loopMaxDiffBytesPerRound)
+		if idx >= diffStart && runDir != "" && h.HeadSHA != "" && h.HeadSHA != prevSHA {
+			diff = gitAgentRoundDiff(runDir, prevSHA, h.HeadSHA, loopMaxDiffBytesPerRound)
 		}
 		if h.HeadSHA != "" && !seenPushSHA[h.HeadSHA] {
 			seenPushSHA[h.HeadSHA] = true
@@ -455,9 +681,10 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 		}
 
 		refs := extractFileLineRefs(h.Gaps + "\n" + h.Summary)
+		var roundFindings []prchurn.Finding
 		if len(refs) > 0 {
 			for j, ref := range refs {
-				findings = append(findings, prchurn.Finding{
+				roundFindings = append(roundFindings, prchurn.Finding{
 					ID:       fmt.Sprintf("r%d.%d", h.Round, j+1),
 					Source:   "loop_verifier",
 					RoundKey: rk,
@@ -467,18 +694,18 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 					Body:     h.Gaps,
 					At:       h.At,
 				})
+				if idx == lastIdx {
+					lastPaths[ref.path] = true
+				}
 			}
 		} else {
 			changed := h.ChangedFiles
-			if len(changed) == 0 && runDir != "" && h.HeadSHA != "" && h.HeadSHA != prevSHA {
-				changed = gitChangedFilesBetween(runDir, prevSHA, h.HeadSHA)
+			if len(changed) == 0 && idx >= diffStart && runDir != "" && h.HeadSHA != "" && h.HeadSHA != prevSHA {
+				changed = gitAgentRoundFiles(runDir, prevSHA, h.HeadSHA)
 			}
-			// Only attribute commit-level changed files when the commit is focused
-			// (<= 8 files) so large sweeping refactors don't artificially inflate
-			// unrelated files; always include a pathless finding for defect-class tracking.
 			if len(changed) > 0 && len(changed) <= 8 {
 				for j, fpath := range changed {
-					findings = append(findings, prchurn.Finding{
+					roundFindings = append(roundFindings, prchurn.Finding{
 						ID:       fmt.Sprintf("r%d.c%d", h.Round, j+1),
 						Source:   "loop_verifier",
 						RoundKey: rk,
@@ -487,9 +714,12 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 						Body:     h.Gaps,
 						At:       h.At,
 					})
+					if idx == lastIdx {
+						lastPaths[fpath] = true
+					}
 				}
 			} else {
-				findings = append(findings, prchurn.Finding{
+				roundFindings = append(roundFindings, prchurn.Finding{
 					ID:       fmt.Sprintf("r%d.0", h.Round),
 					Source:   "loop_verifier",
 					RoundKey: rk,
@@ -499,6 +729,13 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 				})
 			}
 		}
+		if idx == lastIdx {
+			for _, f := range h.ChangedFiles {
+				lastPaths[prchurn.NormalizePath(f)] = true
+			}
+			lastFindings = roundFindings
+		}
+		findings = append(findings, roundFindings...)
 	}
 
 	churnRep := prchurn.Analyze(prchurn.Input{
@@ -508,46 +745,97 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 			FileChurnRounds:          prchurn.DefaultFileChurnRounds,
 			HunkChurnRounds:          prchurn.DefaultHunkChurnRounds,
 			HunkHalfWindow:           prchurn.DefaultHunkHalfWindow,
+			DisablePushChurn:         true,
 			HeuristicChurnRounds:     prchurn.DefaultHeuristicChurnRounds,
 			RecurringClassRounds:     prchurn.DefaultRecurringClassRounds,
 			DetectTextHeuristicChurn: true,
-			// Disable count-only caps: healthy multi-round loops must never trip a round count.
-			PushChurnRounds: 1_000_000,
-			RoundLoopRounds: 0,
+			RoundLoopRounds:          0,
 		},
 	})
+
+	// Determine which defect classes and heuristic-churn paths are active on the
+	// LATEST failed round so resolved earlier churn never poisons later healthy rounds.
+	lastClassSet := map[string]bool{}
+	if len(lastFindings) > 0 {
+		singleRep := prchurn.Analyze(prchurn.Input{
+			Findings: lastFindings,
+			Thresholds: prchurn.Thresholds{
+				DisablePushChurn:     true,
+				RecurringClassRounds: 1,
+			},
+		})
+		for _, rc := range singleRep.RecurringClasses {
+			lastClassSet[rc.Class] = true
+		}
+	}
+	activeHeuristicPaths := map[string]bool{}
+	lastShort := strings.ToLower(short7(window[lastIdx].HeadSHA))
+	for _, rc := range churnRep.HeuristicChurn {
+		if rc.Kind == "finding-history" {
+			// Text heuristic churn only stays active if the latest round itself
+			// mentions a heuristic/regex defect class in the same file.
+			if lastPaths[rc.Path] && lastClassSet["regex/heuristic parsing"] {
+				activeHeuristicPaths[rc.Path] = true
+			}
+			continue
+		}
+		for _, csha := range rc.Commits {
+			clow := strings.ToLower(strings.TrimSpace(csha))
+			if (lastShort != "" && strings.HasPrefix(clow, lastShort)) || strings.EqualFold(clow, lastRoundKey) {
+				activeHeuristicPaths[rc.Path] = true
+				break
+			}
+		}
+	}
+
 	for _, sig := range churnRep.Signals {
 		switch sig.Kind {
 		case prchurn.SignalFileChurn:
-			// Advisory on its own: a focused single-file task closing different gaps
-			// each round must not fail-close solely from touching one file.
-			rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigFileChurn, Path: sig.Path, Detail: sig.Detail, Advisory: true})
+			if lastPaths[sig.Path] {
+				rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigFileChurn, Source: "verify", Path: sig.Path, Detail: sig.Detail, Advisory: true})
+			}
 		case prchurn.SignalHunkChurn:
-			rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigHunkChurn, Path: sig.Path, Detail: sig.Detail, Advisory: true})
+			if lastPaths[sig.Path] {
+				rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigHunkChurn, Source: "verify", Path: sig.Path, Detail: sig.Detail, Advisory: true})
+			}
 		case prchurn.SignalHeuristicChurn:
-			rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigHeuristicChurn, Path: sig.Path, Detail: sig.Detail})
+			if activeHeuristicPaths[sig.Path] {
+				rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigHeuristicChurn, Source: "verify", Path: sig.Path, Detail: sig.Detail})
+			}
 		case prchurn.SignalRecurringClass:
-			rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigRecurringClass, Path: sig.Path, Detail: sig.Detail})
+			for _, rc := range churnRep.RecurringClasses {
+				if lastClassSet[rc.Class] && strings.HasPrefix(sig.Detail, rc.Class+" ") {
+					rep.Signals = append(rep.Signals, loopHealthSignal{Kind: loopSigRecurringClass, Source: "verify", Path: sig.Path, Detail: sig.Detail})
+					break
+				}
+			}
 		}
 	}
 	for _, hf := range churnRep.HotFiles {
-		if hf.Path != "" && !slices.Contains(rep.HotFiles, hf.Path) {
+		if hf.Path != "" && lastPaths[hf.Path] && !slices.Contains(rep.HotFiles, hf.Path) {
 			rep.HotFiles = append(rep.HotFiles, hf.Path)
 		}
 	}
 
-	// 4. Recurring unresolved gaps (whack-a-mole without convergence).
+	// 6. Recurring unresolved gaps (whack-a-mole without convergence).
 	if rg := detectRecurringGaps(window); len(rg) > 0 {
 		rep.Signals = append(rep.Signals, rg...)
 	}
 
-	// 5. Task deviation / scope drift / test weakening.
+	// 7. Task deviation / scope drift / test weakening.
 	if sd := detectScopeDrift(l, window); len(sd) > 0 {
 		rep.Signals = append(rep.Signals, sd...)
 	}
 
 	rep.Tripped = len(rep.Signals) > 0
 	return rep
+}
+
+func roundKeyFor(h loopRoundRecord) string {
+	if s := strings.TrimSpace(h.HeadSHA); s != "" {
+		return s
+	}
+	return fmt.Sprintf("round-%d", h.Round)
 }
 
 func trailingSameCheckHead(hist []loopCheckRecord) int {
@@ -573,7 +861,6 @@ func detectCheckErrorCycle(hist []loopCheckRecord) string {
 	if last.ErrDigest == "" {
 		return ""
 	}
-	// Look for an earlier identical digest with a DIFFERENT digest in between (E1 -> E2 -> E1).
 	seenOther := false
 	for i := len(hist) - 2; i >= 0; i-- {
 		if hist[i].ErrDigest == "" {
@@ -590,65 +877,10 @@ func detectCheckErrorCycle(hist []loopCheckRecord) string {
 	return ""
 }
 
-func detectCheckTreeOscillation(hist []loopCheckRecord, curHead, curTree string) string {
-	for i := len(hist) - 1; i >= 2; i-- {
-		ti := hist[i].TreeSHA
-		if ti == "" {
-			continue
-		}
-		for j := i - 2; j >= 0; j-- {
-			if hist[j].TreeSHA == ti && hist[i-1].TreeSHA != "" && hist[i-1].TreeSHA != ti {
-				return fmt.Sprintf("check failure %d (%s) returned to the same git tree as earlier failing check %d (%s)",
-					i+1, short7(hist[i].HeadSHA), j+1, short7(hist[j].HeadSHA))
-			}
-		}
-	}
-	if curTree != "" && len(hist) >= 2 {
-		last := hist[len(hist)-1]
-		if curHead != "" && curHead != last.HeadSHA && last.TreeSHA != "" && curTree != last.TreeSHA {
-			for j := len(hist) - 2; j >= 0; j-- {
-				if hist[j].TreeSHA == curTree {
-					return fmt.Sprintf("current HEAD %s reverted to the same git tree as earlier failing check %d (%s)",
-						short7(curHead), j+1, short7(hist[j].HeadSHA))
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func detectTreeOscillation(window []loopRoundRecord, curHead, curTree string) string {
-	// Check if consecutive failed rounds cycled A -> B -> A on tree SHA.
-	for i := len(window) - 1; i >= 2; i-- {
-		ti := window[i].TreeSHA
-		if ti == "" {
-			continue
-		}
-		for j := i - 2; j >= 0; j-- {
-			if window[j].TreeSHA == ti && window[i-1].TreeSHA != "" && window[i-1].TreeSHA != ti {
-				return fmt.Sprintf("round %d (%s) returned to the exact same git tree as earlier failed round %d (%s)",
-					window[i].Round, short7(window[i].HeadSHA), window[j].Round, short7(window[j].HeadSHA))
-			}
-		}
-	}
-	// Check if current HEAD (not yet recorded) reverted to an earlier failed round's tree.
-	if curTree != "" && len(window) >= 2 {
-		last := window[len(window)-1]
-		if curHead != "" && curHead != last.HeadSHA && last.TreeSHA != "" && curTree != last.TreeSHA {
-			for j := len(window) - 2; j >= 0; j-- {
-				if window[j].TreeSHA == curTree {
-					return fmt.Sprintf("current HEAD %s reverted to the exact same git tree as earlier failed round %d (%s)",
-						short7(curHead), window[j].Round, short7(window[j].HeadSHA))
-				}
-			}
-		}
-	}
-	return ""
-}
-
 type gapClause struct {
 	raw    string
 	tokens map[string]bool
+	refs   []fileLineRef
 }
 
 func splitGapClauses(gaps, summary string) []gapClause {
@@ -669,10 +901,11 @@ func splitGapClauses(gaps, summary string) []gapClause {
 			continue
 		}
 		toks := contentTokens(p)
-		if len(toks) == 0 {
+		refs := extractFileLineRefs(p)
+		if len(toks) == 0 && len(refs) == 0 {
 			continue
 		}
-		out = append(out, gapClause{raw: p, tokens: toks})
+		out = append(out, gapClause{raw: p, tokens: toks, refs: refs})
 	}
 	return out
 }
@@ -704,12 +937,41 @@ func isLoopStopword(w string) bool {
 	}
 }
 
+func gapsShareCloseLine(a, b []fileLineRef) bool {
+	for _, ra := range a {
+		if ra.line <= 0 {
+			continue
+		}
+		for _, rb := range b {
+			if rb.line > 0 && ra.path == rb.path && absInt(ra.line-rb.line) <= 10 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func gapsShareFile(a, b []fileLineRef) bool {
+	for _, ra := range a {
+		for _, rb := range b {
+			if ra.path == rb.path {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
 func gapsMatch(a, b gapClause) bool {
 	if strings.EqualFold(strings.TrimSpace(a.raw), strings.TrimSpace(b.raw)) {
 		return true
-	}
-	if len(a.tokens) == 0 || len(b.tokens) == 0 {
-		return false
 	}
 	inter := 0
 	for t := range a.tokens {
@@ -718,10 +980,15 @@ func gapsMatch(a, b gapClause) bool {
 		}
 	}
 	union := len(a.tokens) + len(b.tokens) - inter
+	if gapsShareCloseLine(a.refs, b.refs) && inter >= 1 {
+		return true
+	}
 	if union == 0 {
 		return false
 	}
-	// Require strong lexical overlap so distinct gaps in the same domain don't false-positive.
+	if gapsShareFile(a.refs, b.refs) && inter >= 2 && float64(inter)/float64(union) >= 0.45 {
+		return true
+	}
 	minNeed := 3
 	if min(len(a.tokens), len(b.tokens)) <= 2 {
 		minNeed = min(len(a.tokens), len(b.tokens))
@@ -730,7 +997,7 @@ func gapsMatch(a, b gapClause) bool {
 }
 
 func detectRecurringGaps(window []loopRoundRecord) []loopHealthSignal {
-	if len(window) < 2 {
+	if len(window) < 3 {
 		return nil
 	}
 	roundClauses := make([][]gapClause, len(window))
@@ -766,6 +1033,7 @@ func detectRecurringGaps(window []loopRoundRecord) []loopHealthSignal {
 			}
 			signals = append(signals, loopHealthSignal{
 				Kind:   loopSigRecurringGap,
+				Source: "verify",
 				Detail: fmt.Sprintf("same gap persisted across %d failed rounds: %q", matchedRounds, excerpt),
 			})
 			if len(signals) >= 2 {
@@ -782,13 +1050,71 @@ var explicitDriftCues = []string{
 	"scope drift",
 	"drifted from",
 	"off-task",
-	"off task",
+	"went off task",
+	"drifted off task",
 	"unrelated changes",
 	"modified unrelated",
 	"weakened test",
 	"bypassed test",
 	"skipped test",
 	"deleted test",
+}
+
+var negationPrefixRE = lazyre.New(`(?i)\b(?:no|not|without|zero|never|none|free of|didn't|did not|doesn't|does not|isn't|is not|wasn't|was not|don't|do not)\s+(?:any\s+|further\s+|evidence of\s+)?$`)
+
+// hasUnnegatedPhrase checks whether text contains phrase on word boundaries
+// without an immediately preceding negation in the same clause (so "no scope
+// drift" or "do not skip the test" never false-positive).
+func hasUnnegatedPhrase(text, phrase string) bool {
+	low := strings.ToLower(text)
+	p := strings.ToLower(phrase)
+	if p == "" {
+		return false
+	}
+	start := 0
+	for start < len(low) {
+		idx := strings.Index(low[start:], p)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		end := abs + len(p)
+		leftOK := abs == 0 || !isWordChar(rune(low[abs-1]))
+		rightOK := end == len(low) || !isWordChar(rune(low[end]))
+		if leftOK && rightOK {
+			// Inspect the same clause leading up to abs (up to 40 bytes back).
+			winStart := max(0, abs-40)
+			prefix := low[winStart:abs]
+			if cut := strings.LastIndexAny(prefix, ".;:\n!?"); cut >= 0 {
+				prefix = prefix[cut+1:]
+			}
+			if !negationPrefixRE.MatchString(prefix) {
+				return true
+			}
+		}
+		start = abs + 1
+	}
+	return false
+}
+
+func isWordChar(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func goalExplicitlyAllowsSkippingTests(goal string) bool {
+	for _, phrase := range []string{
+		"skip test",
+		"skip the test",
+		"skip flaky",
+		"disable test",
+		"disable the test",
+		"mark test as skip",
+	} {
+		if hasUnnegatedPhrase(goal, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func detectScopeDrift(l *sessionLoop, window []loopRoundRecord) []loopHealthSignal {
@@ -798,18 +1124,20 @@ func detectScopeDrift(l *sessionLoop, window []loopRoundRecord) []loopHealthSign
 	var signals []loopHealthSignal
 	last := window[len(window)-1]
 
-	// 1. Verifier explicitly flagged drift (--drift) or reported clear drift cues.
+	// 1. Verifier explicitly flagged drift (--drift) or reported unnegated drift cues.
 	if last.DriftFlagged {
 		signals = append(signals, loopHealthSignal{
 			Kind:   loopSigScopeDrift,
+			Source: "verify",
 			Detail: fmt.Sprintf("independent verifier flagged task deviation/scope drift on round %d", last.Round),
 		})
 	} else {
-		low := strings.ToLower(last.Gaps + " " + last.Summary)
+		combined := last.Gaps + "\n" + last.Summary
 		for _, cue := range explicitDriftCues {
-			if strings.Contains(low, cue) {
+			if hasUnnegatedPhrase(combined, cue) {
 				signals = append(signals, loopHealthSignal{
 					Kind:   loopSigScopeDrift,
+					Source: "verify",
 					Detail: fmt.Sprintf("verifier reported %q on round %d", cue, last.Round),
 				})
 				break
@@ -817,12 +1145,11 @@ func detectScopeDrift(l *sessionLoop, window []loopRoundRecord) []loopHealthSign
 		}
 	}
 
-	// 2. Test-weakening / skip-adding heuristic on a failing round (unless the goal asks for it).
-	goalLow := strings.ToLower(l.OriginalGoal)
-	goalAllowsSkip := strings.Contains(goalLow, "skip") || strings.Contains(goalLow, "disable test")
-	if !goalAllowsSkip && len(last.AddedSkips) > 0 {
+	// 2. Test-weakening / skip-adding heuristic on a failing round (unless the goal affirmatively asks for it).
+	if !goalExplicitlyAllowsSkippingTests(l.OriginalGoal) && len(last.AddedSkips) > 0 {
 		signals = append(signals, loopHealthSignal{
 			Kind:   loopSigScopeDrift,
+			Source: "verify",
 			Path:   last.AddedSkips[0],
 			Detail: fmt.Sprintf("round %d added test-skipping directive(s) in %s while failing verification", last.Round, strings.Join(last.AddedSkips, ", ")),
 		})
@@ -859,10 +1186,16 @@ func loopTriedFamilies(l *sessionLoop) []string {
 		return nil
 	}
 	var out []string
-	for _, h := range l.History {
-		if f := loopModelFamily(h.VerifierModel); f != "" && !slices.Contains(out, f) {
+	add := func(m string) {
+		if f := loopModelFamily(m); f != "" && !slices.Contains(out, f) {
 			out = append(out, f)
 		}
+	}
+	for _, h := range l.History {
+		add(h.VerifierModel)
+	}
+	for _, iv := range l.Interventions {
+		add(iv.HandoffModel)
 	}
 	return out
 }
@@ -882,8 +1215,8 @@ func formatLoopRound(l *sessionLoop) string {
 	if l == nil {
 		return "round 1"
 	}
-	if cap := l.effectiveMaxRounds(); cap > 0 {
-		return fmt.Sprintf("round %d/%d", l.Round, cap)
+	if maxR := l.effectiveMaxRounds(); maxR > 0 {
+		return fmt.Sprintf("round %d/%d", l.Round, maxR)
 	}
 	return fmt.Sprintf("round %d", l.Round)
 }

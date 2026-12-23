@@ -638,3 +638,369 @@ func TestLoopAudit5808IgnoredGateAcrossNewCommitsEscalates(t *testing.T) {
 		t.Fatalf("ignoring check gate across new commits must walk ground -> reassess -> fail-close; got ground=%v reassess=%v failClosed=%v", gotGround, gotReassess, gotFailClosed)
 	}
 }
+
+// TestLoopAudit5813HistorySignalsClearWhenLatestRoundBreaksChurn proves 5813.1:
+// A historical A->B->A revert or earlier regex churn must NOT poison later
+// healthy rounds that touch different areas/gaps.
+func TestLoopAudit5813HistorySignalsClearWhenLatestRoundBreaksChurn(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-clear")
+
+	if err := cmdLoopStart(c, []string{"Fix parser and auth issues"}); err != nil {
+		t.Fatal(err)
+	}
+	stopIn := hookEventInput{SessionID: "sess-clear", Cwd: repo, HookEventName: harness.EventStop}
+
+	// Rounds 1-3: A -> B -> A revert triggers oscillation at Round 3 (Level 1).
+	commitFile(t, repo, "parser.go", "package p\nconst v = 1\n", "state A")
+	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Parser token issue", "--gaps", "Handle escaped quotes in parser.go:10"}); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo, "parser.go", "package p\nconst v = 2\n", "state B")
+	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Parser UTF-8 issue", "--gaps", "Decode runes in parser.go:20"}); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo, "parser.go", "package p\nconst v = 1\n", "revert A")
+	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Reverted parser fix", "--gaps", "Restore UTF-8 handling in parser.go:20"}); err != nil {
+		t.Fatal(err)
+	}
+	if c.state.Loops["sess-clear"].InterventionLevel != loopInterventionGround {
+		t.Fatalf("expected Level 1 on A->B->A revert, got %d", c.state.Loops["sess-clear"].InterventionLevel)
+	}
+
+	// Rounds 4 & 5: agent breaks out of revert and moves on to completely unrelated healthy fixes!
+	commitFile(t, repo, "auth.go", "package p\nfunc auth() {}\n", "fix auth")
+	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Auth cookie flag missing", "--gaps", "Set HttpOnly in auth.go:2"}); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo, "billing.go", "package p\nfunc bill() {}\n", "fix billing")
+	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Invoice rounding off", "--gaps", "Round cents in billing.go:2"}); err != nil {
+		t.Fatal(err)
+	}
+	rep := c.evalLoopStop(stopIn)
+	if strings.Contains(rep.Reason, "Do NOT claim the goal is complete") {
+		t.Fatalf("stale historical oscillation must not fail-close later healthy rounds, got %+v", rep)
+	}
+	if c.state.Loops["sess-clear"].InterventionLevel != loopInterventionNone {
+		t.Fatalf("2 consecutive clean rounds must decay InterventionLevel back to 0, got %d", c.state.Loops["sess-clear"].InterventionLevel)
+	}
+}
+
+// TestLoopAudit5813DirtyGateResetsOnCommit proves 5813.2:
+// Stopping with a dirty tree, committing, recording FAIL, and repeating across
+// 5+ rounds must NOT accumulate IgnoredStageStreak or fail-close.
+func TestLoopAudit5813DirtyGateResetsOnCommit(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-dirty-ok")
+
+	if err := cmdLoopStart(c, []string{"Complete multi-round feature"}); err != nil {
+		t.Fatal(err)
+	}
+	stopIn := hookEventInput{SessionID: "sess-dirty-ok", Cwd: repo, HookEventName: harness.EventStop}
+
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("f%d.go", i)
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(fmt.Sprintf("package p\nvar v%d = %d\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rep := c.evalLoopStop(stopIn)
+		if rep.Decision != "continue" || strings.Contains(rep.Reason, "Do NOT claim the goal is complete") || strings.Contains(rep.Reason, "was not executed") {
+			t.Fatalf("round %d dirty stop after committing previous round must not trip ignored_gate, got %+v", i, rep)
+		}
+		commitFile(t, repo, name, fmt.Sprintf("package p\nvar v%d = %d\n", i, i), fmt.Sprintf("commit %d", i))
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "fail",
+			"--verifier-model", "claude-sonnet-5-5",
+			"--summary", fmt.Sprintf("Remaining feature piece %d", i),
+			"--gaps", fmt.Sprintf("Implement module part %d in %s:2", i, name),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestLoopAudit5813ShrinkingCheckErrorCountsNotStagnation proves 5813.3:
+// Steadily falling error counts (50 -> 30 -> 12 -> 5 -> 2 errors) must NOT
+// hash identically or fail-close as stagnation.
+func TestLoopAudit5813ShrinkingCheckErrorCountsNotStagnation(t *testing.T) {
+	repo := initTempGitRepo(t)
+	countFile := filepath.Join(t.TempDir(), "errs.txt")
+	probePath := filepath.Join(repo, ".waypoint", "verify")
+	if err := os.MkdirAll(filepath.Dir(probePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probe := fmt.Sprintf("#!/bin/sh\necho \"FAIL: $(cat %q) errors remaining\" >&2\nexit 1\n", countFile)
+	if err := os.WriteFile(probePath, []byte(probe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo, ".waypoint/verify", probe, "add shrinking-count probe")
+
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-shrink-chk")
+	if err := cmdLoopStart(c, []string{"Fix all type errors"}); err != nil {
+		t.Fatal(err)
+	}
+	stopIn := hookEventInput{SessionID: "sess-shrink-chk", Cwd: repo, HookEventName: harness.EventStop}
+
+	for i, n := range []int{50, 30, 12, 5, 2} {
+		if err := os.WriteFile(countFile, []byte(fmt.Sprintf("%d", n)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, "work.go", fmt.Sprintf("package p\n// %d left\n", n), fmt.Sprintf("fix batch %d", i+1))
+		_ = cmdLoopCheck(c, nil)
+		rep := c.evalLoopStop(stopIn)
+		if strings.Contains(rep.Reason, "Do NOT claim the goal is complete") || strings.Contains(rep.Reason, "same error output") {
+			t.Fatalf("shrinking error count (%d errors) must NOT trip check stagnation, got %+v", n, rep)
+		}
+	}
+}
+
+// TestLoopAudit5813DiffBasedRegexChurnWithoutKeywordInSummary proves 5813.4:
+// Mutating the same regex literal across 2 consecutive review-fix commits
+// (after the initial authoring commit) trips heuristic-churn from the git diff
+// even when summaries never mention "regex", and clears once a later round
+// moves off that regex (5813.1).
+func TestLoopAudit5813DiffBasedRegexChurnWithoutKeywordInSummary(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-diffre")
+
+	if err := cmdLoopStart(c, []string{"Parse user dates accurately"}); err != nil {
+		t.Fatal(err)
+	}
+	// Commit 1: initial authoring commit.
+	commitFile(t, repo, "internal/dates.go", "package x\nimport \"regexp\"\nvar pat = regexp.MustCompile(`[0-9]{4}-[0-9]{2}`)\n", "initial parser")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "claude-sonnet-5-5",
+		"--summary", "Month names not matched",
+		"--gaps", "internal/dates.go:3 fails on Jan 2026",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Commit 2: 1st review-fix commit mutating pat.
+	commitFile(t, repo, "internal/dates.go", "package x\nimport \"regexp\"\nvar pat = regexp.MustCompile(`([0-9]{4}-[0-9]{2}|Jan [0-9]{4})`)\n", "fix attempt 1")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "claude-sonnet-5-5",
+		"--summary", "Abbreviated months still broken",
+		"--gaps", "internal/dates.go:3 fails on Feb. 2026",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Commit 3: 2nd consecutive review-fix commit mutating the SAME pat literal.
+	commitFile(t, repo, "internal/dates.go", "package x\nimport \"regexp\"\nvar pat = regexp.MustCompile(`([0-9]{4}-[0-9]{2}|(Jan|Feb)\\.? [0-9]{4})`)\n", "fix attempt 2")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "claude-sonnet-5-5",
+		"--summary", "March dates still broken",
+		"--gaps", "internal/dates.go:3 fails on Mar 2026",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := analyzeLoopHealth(c.state.Loops["sess-diffre"], repo, gitCurrentHead(repo))
+	if !strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigHeuristicChurn)) {
+		t.Fatalf("diff-based heuristic-churn must fire without 'regex' in summary, got %+v", h)
+	}
+
+	// Commit 4: agent moves off regex to an unrelated clean fix -> heuristic-churn clears!
+	commitFile(t, repo, "internal/other.go", "package x\nfunc helper() {}\n", "fix unrelated helper")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "claude-sonnet-5-5",
+		"--summary", "Formatting helper needs trim",
+		"--gaps", "internal/other.go:2 trim trailing space",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h2 := analyzeLoopHealth(c.state.Loops["sess-diffre"], repo, gitCurrentHead(repo))
+	if strings.Contains(strings.Join(h2.signalKinds(), ","), string(loopSigHeuristicChurn)) {
+		t.Fatalf("heuristic-churn must clear when latest round stops mutating the regex, got %+v", h2)
+	}
+}
+
+// TestLoopAudit5813NegatedDriftAndSingleCheckAfterLevel2AndAlternatingStages
+// proves 5813.6, 5813.7, 5813.8, 5813.9, 5813.15, 5813.16, 5813.21, 5813.22,
+// 5813.26, 5813.27, and 5813.38.
+func TestLoopAudit5813NegatedDriftAndEdgeCases(t *testing.T) {
+	// 5813.7: Negated drift phrasing and "turn off task notifications" must NOT trip scope_drift.
+	l := &sessionLoop{
+		OriginalGoal: "Turn off task notifications when muted",
+		History: []loopRoundRecord{
+			{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: "Nil case panics; no scope drift and no unrelated changes", Gaps: "Fix turn off task notifications toggle"},
+		},
+	}
+	if h := analyzeLoopHealth(l, "", "1111111"); h.Tripped {
+		t.Fatalf("negated drift phrasing must not trip scope_drift, got %+v", h)
+	}
+
+	// 5813.16: Goal saying "do not skip" must NOT suppress test-skip drift detection.
+	l2 := &sessionLoop{
+		OriginalGoal: "Fix flaky integration test and do not skip it",
+		History: []loopRoundRecord{
+			{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: "Still failing", AddedSkips: []string{"foo_test.go"}},
+		},
+	}
+	if h := analyzeLoopHealth(l2, "", "1111111"); !strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigScopeDrift)) {
+		t.Fatalf("negated 'do not skip' goal must still flag AddedSkips as scope_drift, got %+v", h)
+	}
+
+	// 5813.8: Alternating dirty <-> clean verify Stops without ever recording a verdict must fail-close.
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-alt")
+	if err := cmdLoopStart(c, []string{"Alternating stages test"}); err != nil {
+		t.Fatal(err)
+	}
+	stopIn := hookEventInput{SessionID: "sess-alt", Cwd: repo, HookEventName: harness.EventStop}
+	altFile := filepath.Join(repo, "toggle.tmp")
+	var altClosed bool
+	for i := 0; i < 15; i++ {
+		if i%2 == 0 {
+			_ = os.WriteFile(altFile, []byte("x"), 0o644)
+		} else {
+			_ = os.Remove(altFile)
+		}
+		rep := c.evalLoopStop(stopIn)
+		if strings.Contains(rep.Reason, "Do NOT claim the goal is complete") {
+			altClosed = true
+			break
+		}
+	}
+	_ = os.Remove(altFile)
+	if !altClosed {
+		t.Fatalf("alternating dirty <-> verify Stops without ever recording a verdict must fail-close")
+	}
+
+	// 5813.6: Single failed check after verifier-driven Level 2 must NOT immediately fail-close.
+	repo2 := initTempGitRepo(t)
+	probePath := filepath.Join(repo2, ".waypoint", "verify")
+	if err := os.MkdirAll(filepath.Dir(probePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probe := "#!/bin/sh\nif [ ! -f .ok ]; then echo 'compile typo' >&2; exit 1; fi\nexit 0\n"
+	if err := os.WriteFile(probePath, []byte(probe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo2, ".waypoint/verify", probe, "add probe")
+	commitFile(t, repo2, ".ok", "ok\n", "pass initially")
+	c2, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo2)
+	t.Setenv("WAYPOINT_SESSION", "sess-l2chk")
+	if err := cmdLoopStart(c2, []string{"Fix parser cleanly"}); err != nil {
+		t.Fatal(err)
+	}
+	// Reach verifier-driven Level 2 via 4 fails on same recurring gap.
+	for i := 1; i <= 4; i++ {
+		commitFile(t, repo2, "p.go", fmt.Sprintf("package p\nvar x = %d\n", i), fmt.Sprintf("try %d", i))
+		_ = cmdLoopCheck(c2, nil)
+		_ = cmdLoopRecord(c2, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Nil slice fails", "--gaps", "Handle nil slice in p.go:2"})
+	}
+	if c2.state.Loops["sess-l2chk"].InterventionLevel != loopInterventionReassess {
+		t.Fatalf("expected Level 2 before single failed check, got %d", c2.state.Loops["sess-l2chk"].InterventionLevel)
+	}
+	// Break check once (compile typo) and Stop -> must NOT immediately fail-close!
+	_ = os.Remove(filepath.Join(repo2, ".ok"))
+	commitFile(t, repo2, "p.go", "package p\nvar x = 5\n", "typo commit")
+	_ = cmdLoopCheck(c2, nil)
+	rep := c2.evalLoopStop(hookEventInput{SessionID: "sess-l2chk", Cwd: repo2, HookEventName: harness.EventStop})
+	if strings.Contains(rep.Reason, "Do NOT claim the goal is complete") {
+		t.Fatalf("single failed check after verifier-driven Level 2 must not fail-close immediately, got %+v", rep)
+	}
+
+	// 5813.9: 3 dirty check failures with different outputs must NOT trip "same HEAD" stagnation.
+	repo3 := initTempGitRepo(t)
+	errFile := filepath.Join(t.TempDir(), "msg.txt")
+	p3 := filepath.Join(repo3, ".waypoint", "verify")
+	_ = os.MkdirAll(filepath.Dir(p3), 0o755)
+	ps3 := fmt.Sprintf("#!/bin/sh\ncat %q >&2\nexit 1\n", errFile)
+	_ = os.WriteFile(p3, []byte(ps3), 0o755)
+	commitFile(t, repo3, ".waypoint/verify", ps3, "add probe")
+	c3, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo3)
+	t.Setenv("WAYPOINT_SESSION", "sess-dirtychk")
+	_ = cmdLoopStart(c3, []string{"Edit and test before committing"})
+	for i, msg := range []string{"alpha error", "beta error", "gamma error"} {
+		_ = os.WriteFile(errFile, []byte(msg+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo3, "wip.go"), []byte(fmt.Sprintf("package p // %d\n", i)), 0o644)
+		_ = cmdLoopCheck(c3, nil)
+	}
+	if h := analyzeLoopHealth(c3.state.Loops["sess-dirtychk"], repo3, gitCurrentHead(repo3)); h.Tripped {
+		t.Fatalf("3 dirty check edits with distinct errors must not trip same-HEAD stagnation, got %+v", h)
+	}
+
+	// 5813.15: --handoff-model recorded via wp loop reassess must appear in loopTriedFamilies.
+	if err := cmdLoopReassess(c3, []string{"--summary", "Switching architecture to structured parser", "--handoff-model", "gemini-4-neon"}); err != nil {
+		t.Fatalf("cmdLoopReassess: %v", err)
+	}
+	if fams := loopTriedFamilies(c3.state.Loops["sess-dirtychk"]); !strings.Contains(strings.Join(fams, ","), "gemini") {
+		t.Fatalf("expected --handoff-model family 'gemini' in loopTriedFamilies, got %v", fams)
+	}
+
+	// 5813.22: Legacy pre-upgrade loop with explicit max_rounds=3 (!= old default 6) is preserved.
+	legExplicit := &sessionLoop{MaxRounds: 3, MaxRoundsExplicit: false}
+	if got := legExplicit.effectiveMaxRounds(); got != 3 {
+		t.Fatalf("legacy explicit max_rounds=3 must be preserved on upgrade, got %d", got)
+	}
+	legDefault := &sessionLoop{MaxRounds: 6, MaxRoundsExplicit: false}
+	if got := legDefault.effectiveMaxRounds(); got != 0 {
+		t.Fatalf("legacy default max_rounds=6 must become unlimited on upgrade, got %d", got)
+	}
+
+	// 5813.26 & 5813.27: --max-rounds 0 / negative and reassess short summary.
+	if _, err := parseLoopPromptFlags("ralph", "--max-rounds -1 goal"); err == nil {
+		t.Fatalf("expected error on --max-rounds -1")
+	}
+	if opts, err := parseLoopPromptFlags("ralph", "--max-rounds 0 goal"); err != nil || opts.MaxRounds != 0 {
+		t.Fatalf("expected --max-rounds 0 unlimited, got opts=%+v err=%v", opts, err)
+	}
+	if err := cmdLoopReassess(c3, []string{"--summary", "too short"}); err == nil {
+		t.Fatalf("expected usage error for short reassess --summary")
+	}
+
+	// 5813.21: Test skip in z_test.go past an 80 KiB change in a.go must still be detected.
+	repo4 := initTempGitRepo(t)
+	c4, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo4)
+	t.Setenv("WAYPOINT_SESSION", "sess-bigdiff")
+	_ = cmdLoopStart(c4, []string{"Fix big file without skipping tests"})
+	bigPayload := "package p\nvar big = `" + strings.Repeat("abcdefghij\n", 8000) + "`\n"
+	skipPayload := "package p\nimport \"testing\"\nfunc TestZ(t *testing.T) { " + "t." + "Skip(\"later\") }\n"
+	_ = os.WriteFile(filepath.Join(repo4, "a.go"), []byte(bigPayload), 0o644)
+	_ = os.WriteFile(filepath.Join(repo4, "z_test.go"), []byte(skipPayload), 0o644)
+	commitFile(t, repo4, "a.go", bigPayload, "add large a.go")
+	commitFile(t, repo4, "z_test.go", skipPayload, "skip z_test.go")
+	if err := cmdLoopRecord(c4, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Still broken", "--gaps", "Fix z"}); err != nil {
+		t.Fatal(err)
+	}
+	if hist := c4.state.Loops["sess-bigdiff"].History; len(hist) == 0 || len(hist[0].AddedSkips) == 0 || hist[0].AddedSkips[0] != "z_test.go" {
+		t.Fatalf("expected AddedSkips=[z_test.go] past 64KiB diff, got %+v", hist)
+	}
+
+	// 5813.38: Passing check on a dirty tree must NOT clear CheckFailStreak / CheckHistory.
+	repo5 := initTempGitRepo(t)
+	p5 := filepath.Join(repo5, ".waypoint", "verify")
+	_ = os.MkdirAll(filepath.Dir(p5), 0o755)
+	ps5 := "#!/bin/sh\nif [ ! -f .ok ]; then echo 'fail' >&2; exit 1; fi\nexit 0\n"
+	_ = os.WriteFile(p5, []byte(ps5), 0o755)
+	commitFile(t, repo5, ".waypoint/verify", ps5, "add probe")
+	c5, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo5)
+	t.Setenv("WAYPOINT_SESSION", "sess-dirtypass")
+	_ = cmdLoopStart(c5, []string{"Keep streak until clean pass"})
+	_ = cmdLoopCheck(c5, nil) // fails cleanly -> CheckFailStreak = 1
+	_ = os.WriteFile(filepath.Join(repo5, ".ok"), []byte("ok\n"), 0o644)
+	if err := cmdLoopCheck(c5, nil); err != nil {
+		t.Fatalf("dirty check pass: %v", err)
+	}
+	if l5 := c5.state.Loops["sess-dirtypass"]; l5.LastCheckPassed || l5.CheckFailStreak == 0 {
+		t.Fatalf("dirty passing check must keep LastCheckPassed=false and preserve CheckFailStreak, got passed=%v streak=%d", l5.LastCheckPassed, l5.CheckFailStreak)
+	}
+}

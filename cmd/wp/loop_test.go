@@ -772,12 +772,12 @@ func TestLoopSessionIsolationAndStageNudgeCaps(t *testing.T) {
 		t.Fatalf("child delegate stopped parent loop! status=%s", c.state.Loops["sess-parent-agent"].Status)
 	}
 
-	// Global nudge cap must still allow a clean PASS when all gates are already
-	// satisfied on the Stop following the final allowed nudge.
+	// High TotalNudges counts must never block a clean PASS when all gates are
+	// satisfied (WP-2732 removed the hardcoded global nudge cap).
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	if _, err := c.armLoop("sess-cap-pass", repo, loopStartOpts{
 		Mode:       "ralph",
-		Goal:       "Converges on final allowed nudge",
+		Goal:       "Converges cleanly with high nudge count",
 		NoVerifier: true,
 		MaxRounds:  1,
 	}); err != nil {
@@ -787,11 +787,11 @@ func TestLoopSessionIsolationAndStageNudgeCaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = c.updateState(func(s *State) {
-		s.Loops["sess-cap-pass"].TotalNudges = 8 // == max(MaxRounds*4, 8)
+		s.Loops["sess-cap-pass"].TotalNudges = 50
 	})
 	rep = c.evalLoopStop(hookEventInput{SessionID: "sess-cap-pass", Cwd: repo, HookEventName: harness.EventStop})
 	if rep.Decision != "" || c.state.Loops["sess-cap-pass"].Status != "passed" {
-		t.Fatalf("expected clean pass when all gates are met at TotalNudges cap, got rep=%+v status=%s", rep, c.state.Loops["sess-cap-pass"].Status)
+		t.Fatalf("expected clean pass when all gates are met with high TotalNudges, got rep=%+v status=%s", rep, c.state.Loops["sess-cap-pass"].Status)
 	}
 }
 
