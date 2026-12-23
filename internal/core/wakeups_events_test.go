@@ -1570,3 +1570,135 @@ func TestAudit5842_RequestSuccessorIsolation(t *testing.T) {
 		t.Fatalf("5842.4: expected delivered_at to stay NULL so silent CLI session's hook still receives it")
 	}
 }
+
+// TestAudit5885_RetrySweepAndInvalidT3ThreadID proves Audit #5885.1, #5885.2, and #5885.6:
+//   - 5885.1: repostQueuedNews retries a queued wakeup for a 25h-silent T3 thread
+//     once its runner comes back online.
+//   - 5885.2: CheckArmedHeads sweeps waiting pr_merge_subscriptions whose PR is
+//     already merged or closed (self-healing after transient notify errors).
+//   - 5885.6: findRequestSuccessorSession skips sessions with invalid t3_thread_id
+//     values (e.g. "-bad") and selects the real live T3 session on the issue.
+func TestAudit5885_RetrySweepAndInvalidT3ThreadID(t *testing.T) {
+	// 1. 5885.1 + 5885.6 in newAPEnv.
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	ag := agentActor(a.admin, "google/antigravity")
+
+	// 5885.1: T3 thread silent 25h; runner offline at decide time -> repostQueuedNews retries when runner returns.
+	silentSid := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "agy-5885-silent", "box", "antigravity", "/work/s1", "gemini-4-neon", "high", "thr-5885-silent", "")
+	ag.Session = silentSid
+	ag.SessionMachine = "box"
+	req, _, err := a.s.CreateRequest(a.ctx, ag, RequestInput{
+		Kind:    RequestAction,
+		Project: a.p.Key,
+		Title:   "Offline runner overnight",
+		Body:    "Please approve",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance 25h without touching runner (runner is offline).
+	a.setClock(a.clockNow().Add(25 * time.Hour))
+	jobsBefore := len(a.jobs)
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Approved"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != jobsBefore {
+		t.Fatalf("expected 0 jobs while runner offline, got %d", len(a.jobs)-jobsBefore)
+	}
+	// Advance past repostNewsAfter, bring runner back online, run repostQueuedNews.
+	a.setClock(a.clockNow().Add(repostNewsAfter + time.Minute))
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET last_seen_at = ? WHERE name = 'box'`, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	a.s.repostQueuedNews(a.ctx)
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("5885.1: repostQueuedNews did not retry 25h-silent T3 thread after runner returned, got %d jobs", len(a.jobs)-jobsBefore)
+	}
+	mj := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+	if mj.T3ThreadID != "thr-5885-silent" {
+		t.Fatalf("5885.1: unexpected retry job: %+v", mj)
+	}
+
+	// 5885.6: Ended asker on iss; one newer session has invalid t3_thread_id "-bad",
+	// another has a valid T3 thread -> successor must skip "-bad" and pick the valid T3 thread.
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Invalid T3 thread test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	asker := a.s.EnsureCLISessionWithDelivery(a.ctx, agentActor(a.admin, "anthropic/claude-code"), "cli-5885-ask", "box", "claude-code", "/work/badt3", "sonnet", "", "", "")
+	validT3 := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "agy-5885-good", "box", "antigravity", "/work/badt3", "gemini-4-neon", "high", "thr-5885-valid", "")
+	res, err := a.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, cli_id, machine, cli, cwd, agent, state, issue_id, started_at, last_seen_at, t3_thread_id)
+		VALUES (?, 'agy-5885-bad', 'box', 'antigravity', '/work/badt3', 'google/antigravity', ?, ?, ?, ?, '-bad')`,
+		a.admin.ID(), SessionIdle, iss.ID, now+1000, now+5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badT3, _ := res.LastInsertId()
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`, iss.ID, now, validT3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, state = ?, ended_at = ? WHERE id = ?`, iss.ID, SessionEnded, now, asker); err != nil {
+		t.Fatal(err)
+	}
+	askActor := &Actor{User: a.admin.User, Agent: "anthropic/claude-code", Session: asker, SessionMachine: "box"}
+	req2, _, err := a.s.CreateRequest(a.ctx, askActor, RequestInput{
+		Kind:     RequestAction,
+		Project:  a.p.Key,
+		Issue:    iss.Key,
+		Title:    "Pick valid T3 successor",
+		Body:     "Approve",
+		Blocking: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore = len(a.jobs)
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, req2.Ref, RequestDecision{Decision: "done", Note: "Done"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("5885.6: expected 1 wakeup to valid T3 successor (skipping bad session %d), got %d", badT3, len(a.jobs)-jobsBefore)
+	}
+	mj2 := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+	if mj2.T3ThreadID != "thr-5885-valid" {
+		t.Fatalf("5885.6: expected thr-5885-valid, got %+v", mj2)
+	}
+
+	// 2. 5885.2: Waiting subscription left behind on an already-merged PR is swept by CheckArmedHeads.
+	se := newShipEnv(t, "forgejo")
+	se.policy(MergePolicyInput{AutoMerge: ptr(false)})
+	rn := se.runner(se.admin, "box", nil)
+	if _, err := se.s.db.W.Exec(`UPDATE runners SET features = '["t3_message","tmux_message"]', last_seen_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), rn.ID); err != nil {
+		t.Fatal(err)
+	}
+	seAg := &Actor{User: se.admin.User, Agent: "google/antigravity"}
+	subSid := se.s.EnsureCLISessionWithDelivery(se.ctx, seAg, "agy-5885-sub", "box", "antigravity", "/work/m", "gemini-4-neon", "high", "thr-5885-sub", "")
+	seAg.Session = subSid
+	pr60In := ForgePR{Number: 60, Title: "Missed notify PR", Author: "sam", HeadRef: "f-60", HeadSHA: "60606060aaaa", State: "open", BaseRef: "main"}
+	se.pullHook("opened", pr60In)
+	pr60 := se.pr(60)
+	if _, err := se.s.SubscribePRMerge(se.ctx, seAg, pr60.ID, PRMergeNotifyInput{Note: "Self-heal sweep"}); err != nil {
+		t.Fatal(err)
+	}
+	// Merge PR, then reset subscription back to waiting + delete its session_message to simulate a transient notify failure.
+	pr60Merged := pr60In
+	pr60Merged.State = "merged"
+	pr60Merged.MergeSHA = "60609999eeee"
+	se.pullHook("closed", pr60Merged)
+	if _, err := se.s.db.W.Exec(`UPDATE pr_merge_subscriptions SET state = ?, fired_at = NULL WHERE pr_id = ? AND session_id = ?`, PRMergeSubWaiting, pr60.ID, subSid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`DELETE FROM session_messages WHERE session_id = ?`, subSid); err != nil {
+		t.Fatal(err)
+	}
+	se.s.CheckArmedHeads(se.ctx)
+	var subState string
+	if err := se.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, pr60.ID, subSid).Scan(&subState); err != nil {
+		t.Fatal(err)
+	}
+	if subState != PRMergeSubNotified {
+		t.Fatalf("5885.2: CheckArmedHeads did not retry waiting subscription on already-merged PR: state = %q, want %q", subState, PRMergeSubNotified)
+	}
+}

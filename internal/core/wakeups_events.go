@@ -176,40 +176,58 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) i
 	if r.issueID.Valid {
 		reqIssue = r.issueID.Int64
 	}
+	pick := func(requireT3 bool, query string, args ...any) int64 {
+		rows, err := s.db.R.QueryContext(ctx, query, args...)
+		if err != nil {
+			return 0
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sid int64
+			var rawT3 string
+			if rows.Scan(&sid, &rawT3) != nil || sid <= 0 {
+				continue
+			}
+			if requireT3 && cleanT3ThreadID(rawT3) == "" {
+				continue
+			}
+			if s.sessionLiveForWakeup(ctx, sid) {
+				return sid
+			}
+		}
+		return 0
+	}
 	// 1. Live T3-bound session in the same worktree (machine + cwd), excluding
 	// sessions actively working on a different issue.
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
-		var sid int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+		if sid := pick(true, `SELECT id, t3_thread_id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
 			  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
 			  AND t3_thread_id != '' AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 1`,
-			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, t3Cutoff, reqIssue, reqIssue).Scan(&sid); err == nil && sid > 0 {
+			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, t3Cutoff, reqIssue, reqIssue); sid > 0 {
 			return sid
 		}
 	}
 	// 2. Live T3-bound session bound to r's issue.
 	if reqIssue > 0 {
-		var sid int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+		if sid := pick(true, `SELECT id, t3_thread_id FROM agent_sessions
 			WHERE user_id = ? AND issue_id = ? AND t3_thread_id != ''
 			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-			r.userID, reqIssue, SessionEnded, t3Cutoff).Scan(&sid); err == nil && sid > 0 {
+			ORDER BY last_seen_at DESC, id DESC LIMIT 10`,
+			r.userID, reqIssue, SessionEnded, t3Cutoff); sid > 0 {
 			return sid
 		}
 	}
 	// 3. Live non-T3 session in the same worktree (machine + cwd), excluding
 	// sessions actively working on a different issue.
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
-		var sid int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+		if sid := pick(false, `SELECT id, t3_thread_id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
 			  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
 			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 1`,
-			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, endedCutoff, reqIssue, reqIssue).Scan(&sid); err == nil && sid > 0 {
+			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, endedCutoff, reqIssue, reqIssue); sid > 0 {
 			return sid
 		}
 	}

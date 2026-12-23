@@ -235,6 +235,7 @@ func (s *Service) CheckArmedHeads(ctx context.Context) {
 			s.prWaitRead(ctx, pr, true)
 		}
 	}
+	s.retryPendingPRMergeSubscriptions(ctx)
 }
 
 // prWaitRead is prWaitRefresh; force skips the rate limit. It returns the

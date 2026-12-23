@@ -443,3 +443,46 @@ func (s *Service) expirePRMergeSubscriptions(ctx context.Context) {
 		s.log.InfoContext(ctx, "expired pr merge subscriptions", "count", n)
 	}
 }
+
+// retryPendingPRMergeSubscriptions sweeps waiting subscriptions whose target PR
+// is already merged or closed (e.g. after a transient notify error or crash) so
+// missed deliveries self-heal on CheckArmedHeads (Audit 5885.2).
+func (s *Service) retryPendingPRMergeSubscriptions(ctx context.Context) {
+	nowMS := s.nowMS()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT pr.id, pr.state
+		FROM pr_merge_subscriptions ms
+		JOIN pull_requests pr ON pr.id = ms.pr_id
+		WHERE ms.state = ? AND ms.expires_at > ? AND pr.state IN ('merged', 'closed')
+		ORDER BY pr.id ASC LIMIT ?`, PRMergeSubWaiting, nowMS, prMergeReconcileMax)
+	if err != nil {
+		s.log.WarnContext(ctx, "retry pending pr merge subscriptions: query", "err", err)
+		return
+	}
+	type pendingPR struct {
+		id    int64
+		state string
+	}
+	var pending []pendingPR
+	for rows.Next() {
+		var p pendingPR
+		if serr := rows.Scan(&p.id, &p.state); serr != nil {
+			s.log.WarnContext(ctx, "retry pending pr merge subscriptions: scan", "err", serr)
+			continue
+		}
+		pending = append(pending, p)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		s.log.WarnContext(ctx, "retry pending pr merge subscriptions: iterate", "err", rerr)
+	}
+	rows.Close()
+	for _, p := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		s.onPRMergeNotify(ctx, &Event{
+			Kind:    evPRStateEnded,
+			Private: true,
+			Data:    map[string]any{"pr_id": p.id, "state": p.state},
+		})
+	}
+}
