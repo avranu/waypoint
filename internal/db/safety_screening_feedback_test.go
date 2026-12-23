@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// TestSafetyScreeningFeedbackMigration verifies 0402_safety_screening_feedback.sql:
+// TestSafetyScreeningFeedbackMigration verifies 0403_safety_screening_feedback.sql:
 //   - creates safety_screen_history and safety_feedback tables and adds request_id columns
 //   - upgrades legacy default task_safety gateway rows from 'free' to 'extract/safety'
 //     when the gateway declares routes
