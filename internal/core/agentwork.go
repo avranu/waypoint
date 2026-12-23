@@ -1190,11 +1190,19 @@ func (s *Service) AgentDone(ctx context.Context, actor *Actor, ref string, in Ag
 		}
 	}
 	if s.stages != nil {
-		if pre, _, perr := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false); perr == nil && pre != nil {
+		pre, _, perr := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false)
+		if perr != nil && !missingOrDenied(perr) && !IsInvalid(perr) {
+			return nil, perr
+		}
+		if perr == nil && pre != nil {
 			if gate := s.checkStructuredShipGateFor(ctx, actor, pre.ID, pre.Key); gate != "" {
 				return nil, invalid("%s", gate)
 			}
-			if s.structuredRequiresShipReview(ctx, pre.ID) && !isDirectPerson(actor) {
+			needsReview, rerr := s.structuredRequiresShipReview(ctx, pre.ID)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if needsReview && !isDirectPerson(actor) {
 				return nil, invalid("Cannot mark %s done directly: its structured workflow fell back to full pre-PR review and CI; ship via `wp ship --review`", pre.Key)
 			}
 		}
