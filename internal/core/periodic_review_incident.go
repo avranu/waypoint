@@ -1563,11 +1563,6 @@ func periodicChecksForRun(rec *periodicRunRecord, cfg periodicreview.Config) []p
 	return cfg.EnabledChecks(rec.Cadence)
 }
 
-func buildPeriodicPrompts(rec *periodicRunRecord, p *Project, cfg periodicreview.Config, snap periodicreview.Snapshot, delta periodicreview.Delta) (runnerPrompt, gatewayPrompt string) {
-	return buildPeriodicRunnerPrompt(rec, p, cfg, snap, delta, periodicreview.PromptContext{}),
-		buildPeriodicGatewayPrompt(rec, p, cfg, snap, delta)
-}
-
 func buildPeriodicRunnerPrompt(rec *periodicRunRecord, p *Project, cfg periodicreview.Config, snap periodicreview.Snapshot, delta periodicreview.Delta, pctx periodicreview.PromptContext) string {
 	if rec != nil && rec.TriggerKind == periodicreview.TriggerIncident {
 		return periodicreview.BuildIncidentReviewPromptWithContext(p.Key, p.Name, cfg, snap, delta, pctx)

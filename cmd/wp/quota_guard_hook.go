@@ -197,6 +197,26 @@ func quotaWindowFresh(sampled *time.Time, fallback time.Time, now time.Time) boo
 	return !at.IsZero() && now.Sub(at) <= quota.Fresh
 }
 
+// serverTightActive reports whether a server-evaluated Tight flag on q is still
+// fresh and unexpired at now, strictly measured by PulseChecked (never renewed
+// by local statusline writes).
+func serverTightActive(q *claudeQuotaCopy, now time.Time) bool {
+	if q == nil || !q.Tight {
+		return false
+	}
+	pulseAt := q.PulseChecked
+	if pulseAt.IsZero() && q.LocalChecked.IsZero() {
+		pulseAt = q.Checked
+	}
+	if pulseAt.IsZero() {
+		return false
+	}
+	if q.ResetAt != nil {
+		return q.ResetAt.After(now) && now.Sub(pulseAt) <= quota.Fresh
+	}
+	return now.Sub(pulseAt) <= pauseFresh
+}
+
 // localClaudeQuota evaluates the locally cached Claude Code 5-hour/7-day quota,
 // effective user limits/quota-off override, and pace guard hold state without
 // network I/O (WP-2722). Missing, stale (>quota.Fresh), or expired (resets_at <= now)
@@ -219,6 +239,12 @@ func (c *cli) localClaudeQuota(now time.Time) (tight bool, reason string) {
 	}
 	if fallbackChecked.IsZero() {
 		return false, ""
+	}
+
+	// Recent usage-limit exhaustion and pace guard holds take precedence over
+	// quota_off_until, matching claudeQuotaStatusFor on the server (Audit #5782.1).
+	if (q.Window == "exhausted" || q.Window == "guard") && serverTightActive(q, now) {
+		return true, q.Reason
 	}
 
 	var fivePct, weekPct *float64
@@ -258,20 +284,8 @@ func (c *cli) localClaudeQuota(now time.Time) (tight bool, reason string) {
 		return true, dec.Reason
 	}
 
-	// Honor server-evaluated Tight (e.g. week_ahead pace or recent exhaustion)
-	// strictly by PulseChecked — never renewed by local statusline writes.
-	pulseAt := q.PulseChecked
-	if pulseAt.IsZero() && q.LocalChecked.IsZero() {
-		pulseAt = q.Checked
-	}
-	if q.Tight && !pulseAt.IsZero() {
-		if q.ResetAt != nil {
-			if q.ResetAt.After(now) && now.Sub(pulseAt) <= quota.Fresh {
-				return true, q.Reason
-			}
-		} else if now.Sub(pulseAt) <= pauseFresh {
-			return true, q.Reason
-		}
+	if serverTightActive(q, now) {
+		return true, q.Reason
 	}
 	return false, ""
 }

@@ -618,6 +618,22 @@ func TestGateQuotaAwareRecommendations(t *testing.T) {
 		if tight, _ := c.localClaudeQuota(now); !tight {
 			t.Errorf("100%% literal exhaustion should still be tight even with quota_off_until")
 		}
+
+		// Audit #5782.1: server-reported recent-exhaustion tightness (window="exhausted")
+		// stays tight while quota_off_until is active even when cached percents are absent or <100%.
+		cExhausted := &cli{dir: t.TempDir()}
+		resetUntil := now.Add(time.Hour)
+		rawExhausted, _ := json.Marshal(core.ClaudeQuotaStatus{
+			Tight:         true,
+			Window:        "exhausted",
+			Reason:        "Claude Code recently hit a usage limit",
+			ResetAt:       &resetUntil,
+			QuotaOffUntil: &offUntil,
+		})
+		cExhausted.saveClaudeQuota(rawExhausted)
+		if tight, why := cExhausted.localClaudeQuota(now); !tight || !strings.Contains(why, "usage limit") {
+			t.Errorf("window=exhausted with quota_off_until active: tight=%v why=%q, want tight=true", tight, why)
+		}
 	})
 
 	t.Run("non-Claude harness fork never leaks Claude worker names", func(t *testing.T) {
