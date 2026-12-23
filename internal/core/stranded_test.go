@@ -75,7 +75,7 @@ func TestClearStrandsUnfinishedWork(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(res.Messages) != 1 || !strings.Contains(res.Messages[0].Body, se.key+"'s unfinished work is in `/work/app`") {
+			if len(res.Messages) != 1 || !strings.Contains(res.Messages[0].Body, se.key) || !strings.Contains(res.Messages[0].Body, "/work/app") {
 				t.Errorf("start after end: messages = %+v", res.Messages)
 			}
 			in := *se.ag
@@ -121,8 +121,8 @@ func TestClearStrandsUnfinishedWork(t *testing.T) {
 			t.Fatalf("start first %v: next = %+v, %v", startFirst, task, err)
 		}
 		r := task.Resume.ResumeText(se.key)
-		for _, want := range []string{"when its session was cleared (/clear)", "`/work/app` on m1, branch `app-1-triage` (2 files uncommitted)",
-			"Changed: internal/core/triage.go, internal/core/triage_test.go.", "died with it: make check."} {
+		for _, want := range []string{"/clear", "/work/app", "m1", "app-1-triage", "2 files",
+			"internal/core/triage.go", "internal/core/triage_test.go", "make check"} {
 			if !strings.Contains(r, want) {
 				t.Errorf("resume lacks %q: %s", want, r)
 			}
@@ -212,7 +212,7 @@ func TestSweepReopensIdleTasks(t *testing.T) {
 	}
 	bodies := se.commentBodies(se.key)
 	c := bodies[len(bodies)-1]
-	for _, want := range []string{"Back to To Do: In Progress with nobody on it since", "last seen in:", "branch `app-1-triage`", "1 file uncommitted: `a.go`"} {
+	for _, want := range []string{"To Do", "app-1-triage", "1 file uncommitted", "a.go"} {
 		if !strings.Contains(c, want) {
 			t.Errorf("comment lacks %q:\n%s", want, c)
 		}

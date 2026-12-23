@@ -92,7 +92,7 @@ func TestCancelAnnouncesOnceAndRerunNeedsAnEnabledAutomation(t *testing.T) {
 	if _, err := e.s.UpdateAutomation(e.ctx, e.admin, reacts.ID, AutomationInput{Enabled: &off}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.RerunAutomation(e.ctx, e.admin, runs[0].ID); err == nil || !strings.Contains(err.Error(), "turn the automation on") {
+	if _, err := e.s.RerunAutomation(e.ctx, e.admin, runs[0].ID); !IsInvalid(err) {
 		t.Errorf("rerun of a disabled automation: %v", err)
 	}
 }
@@ -155,7 +155,7 @@ func TestTestRunSaysWhenItsInputsAreWrong(t *testing.T) {
 	p := e.project(e.admin, "Dry", "")
 	a := e.addAuto(p, "Dry", Rule{Trigger: Trigger{Event: "manual"}, Inputs: []RuleInput{{Name: "days", Type: "number", Default: "7"}},
 		Actions: []Action{{Type: "notify", User: "admins", Message: "{{.Inputs.days}}"}}})
-	if _, err := e.s.TestAutomation(e.ctx, e.admin, a.ID, TestInput{Inputs: map[string]any{"days": "many"}}); err == nil || !strings.Contains(err.Error(), "must be a number") {
+	if _, err := e.s.TestAutomation(e.ctx, e.admin, a.ID, TestInput{Inputs: map[string]any{"days": "many"}}); !IsInvalid(err) || !strings.Contains(err.Error(), "days") || !strings.Contains(err.Error(), "number") {
 		t.Errorf("bad input: %v", err)
 	}
 	if _, err := e.s.TestAutomation(e.ctx, e.admin, a.ID, TestInput{}); err != nil {

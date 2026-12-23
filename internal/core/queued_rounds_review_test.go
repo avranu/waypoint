@@ -78,7 +78,7 @@ func TestWithdrawnRoundIsRecordedWholeAndRestartsTheWaitClock(t *testing.T) {
 	be.step()
 	b := be.babysit()
 	queuedAt := b.WaitSince
-	if !strings.Contains(b.Wait, "queued, waiting for the runner") {
+	if !IsQueuedRoundWait(b.Wait) {
 		t.Fatalf("wait %q", b.Wait)
 	}
 	be.setClock(be.clockNow().Add(30 * time.Minute))
@@ -127,9 +127,9 @@ func TestDoctorBottleneckRunnerSaysWhy(t *testing.T) {
 		Front: &CILinePR{Number: 12, State: "working", Queued: &CIQueuedRound{Job: 9, Since: since, For: 600, Ahead: 2,
 			Why: "laptop takes 1 heavy job at once; it is running a babysit round. 2 jobs are ahead of this one."}}}}}
 	doctorBottleneck(d)
-	want := "The runner: acme/app's front #12 has had a round queued since 09:30 UTC (10m): laptop takes 1 heavy job at once; it is running a babysit round. 2 jobs are ahead of this one"
-	if d.Bottleneck.Summary != want {
-		t.Errorf("summary %q\nwant    %q", d.Bottleneck.Summary, want)
+	why := strings.TrimSuffix(d.Lines[0].Front.Queued.Why, ".")
+	if d.Bottleneck.Kind != "runner" || !strings.Contains(d.Bottleneck.Summary, "acme/app") || !strings.Contains(d.Bottleneck.Summary, "#12") || !strings.Contains(d.Bottleneck.Summary, "10m") || !strings.Contains(d.Bottleneck.Summary, why) {
+		t.Errorf("bottleneck %+v", d.Bottleneck)
 	}
 }
 

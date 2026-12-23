@@ -263,7 +263,11 @@ func TestReviewGoingQueuedWithinReviewWait(t *testing.T) {
 		VALUES ((SELECT min(id) FROM projects), ?, 'review', ?, 'queued', ?)`, pr.ID, pr.HeadSHA, se.s.nowMS()); err != nil {
 		t.Fatal(err)
 	}
-	if going, why := se.s.reviewGoing(se.ctx, pr); !going || why != "a review is queued" {
+	var botStatus string
+	if err := se.s.db.R.QueryRow(`SELECT status FROM bot_runs WHERE pr_id = ?`, pr.ID).Scan(&botStatus); err != nil || botStatus != "queued" {
+		t.Fatalf("bot_runs status = %q, %v", botStatus, err)
+	}
+	if going, why := se.s.reviewGoing(se.ctx, pr); !going {
 		t.Fatalf("queued within the wait: %v %q", going, why)
 	}
 	se.setClock(se.clockNow().Add(31 * time.Minute))
@@ -273,7 +277,10 @@ func TestReviewGoingQueuedWithinReviewWait(t *testing.T) {
 	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE bot_runs SET status = 'running'`); err != nil {
 		t.Fatal(err)
 	}
-	if going, why := se.s.reviewGoing(se.ctx, se.pr(5)); !going || why != "a review is running" {
+	if err := se.s.db.R.QueryRow(`SELECT status FROM bot_runs WHERE pr_id = ?`, pr.ID).Scan(&botStatus); err != nil || botStatus != "running" {
+		t.Fatalf("bot_runs status = %q, %v", botStatus, err)
+	}
+	if going, why := se.s.reviewGoing(se.ctx, se.pr(5)); !going {
 		t.Fatalf("running: %v %q", going, why)
 	}
 	se.policy(MergePolicyInput{ReviewWaitMinutes: ptr(0)})

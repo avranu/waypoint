@@ -837,14 +837,14 @@ func TestReviewRequestGuardsAndQueueDedupe(t *testing.T) {
 		t.Fatalf("viewer ReviewRequest err = %v, want forbidden/not found", err)
 	}
 	// Empty chain returns invalid error.
-	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); err == nil || !strings.Contains(err.Error(), "no OpenLLMs") {
+	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); !IsInvalid(err) || !strings.Contains(err.Error(), "OpenLLMs") {
 		t.Fatalf("empty chain ReviewRequest err = %v, want no OpenLLMs invalid error", err)
 	}
 	// Closed request cannot be reviewed.
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, req.Ref, RequestDecision{Decision: "dismiss"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); err == nil || !strings.Contains(err.Error(), "only open requests") {
+	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); !IsInvalid(err) || !strings.Contains(err.Error(), "open") {
 		t.Fatalf("closed request ReviewRequest err = %v, want only open requests error", err)
 	}
 }
@@ -924,7 +924,7 @@ func TestReviewRequestRejectsIneligibleBriefQuestion(t *testing.T) {
 	})
 	r.s.Wait()
 
-	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); err == nil || !strings.Contains(err.Error(), "not eligible") {
+	if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); !IsInvalid(err) || !strings.Contains(err.Error(), "not eligible") {
 		t.Fatalf("ReviewRequest(brief question) err = %v, want not eligible error", err)
 	}
 }

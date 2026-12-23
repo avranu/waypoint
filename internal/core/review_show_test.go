@@ -18,7 +18,7 @@ func TestReviewPostsTheFirstAndKeepsTheRest(t *testing.T) {
 	}
 	var rule *Automation
 	for _, a := range list {
-		if a.Name == "Review pull requests" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "review" && a.Rule.Actions[0].Focus == "" && len(a.Rule.Actions[0].Extra) == 0 {
 			rule = a
 		}
 	}
@@ -50,7 +50,7 @@ func TestReviewPostsTheFirstAndKeepsTheRest(t *testing.T) {
 		t.Fatalf("runs = %+v", done)
 	}
 	for n, m := range pe.llm.calls {
-		if m == muse && (strings.Contains(pe.llm.prompts[n], "At most") || !strings.Contains(pe.llm.prompts[n], "Report every problem you find")) {
+		if m == muse && (strings.Contains(pe.llm.prompts[n], "At most") || !strings.Contains(pe.llm.prompts[n], strings.TrimSpace(promptLimit))) {
 			t.Errorf("the reviewer was told a number:\n%s", pe.llm.prompts[n])
 		}
 	}

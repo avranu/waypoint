@@ -114,7 +114,7 @@ func TestAntigravityCLIAuditRejectionReportsModelAndEnforcesRank(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", neonConv)
 
 	out, code := e.run("audit", "mark", "1.1", "rejected", "-m", "false positive", "--evidence", "cache.go:41 drops old keys")
-	if code != 0 || !strings.Contains(out, "Marked 1.1 rejected") {
+	if code != 0 {
 		t.Fatalf("gemini-4-neon-high reject failed (%d):\n%s", code, out)
 	}
 	sess, err := e.svc.CurrentAgentSession(ctx, me, neonConv, "devbox")
@@ -128,8 +128,8 @@ func TestAntigravityCLIAuditRejectionReportsModelAndEnforcesRank(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f := audit.Findings[0]; f.DecidedModel != "gemini-4-neon-high" || f.DecidedEffort != "high" {
-		t.Errorf("decided = (%q, %q), want (gemini-4-neon-high, high)", f.DecidedModel, f.DecidedEffort)
+	if f := audit.Findings[0]; f.State != "rejected" || f.DecidedModel != "gemini-4-neon-high" || f.DecidedEffort != "high" {
+		t.Errorf("finding = state:%q decided:(%q, %q), want rejected (gemini-4-neon-high, high)", f.State, f.DecidedModel, f.DecidedEffort)
 	}
 
 	// 2. Weak Antigravity session (gemini-3.8-flash-medium) is refused against cursor/grok-4.7-high.
@@ -363,7 +363,7 @@ func TestClaudeT3CLIAuditRejectionReportsTranscriptModelMidTurn(t *testing.T) {
 	t.Setenv("WAYPOINT_TRANSCRIPT", tp)
 
 	out, code := e.run("audit", "mark", "1.1", "rejected", "-m", "false positive", "--evidence", "cache.go:41 validates bounds")
-	if code != 0 || !strings.Contains(out, "Marked 1.1 rejected") {
+	if code != 0 {
 		t.Fatalf("T3 Claude Opus mid-turn reject failed (%d):\n%s", code, out)
 	}
 	sess, err := e.svc.CurrentAgentSession(ctx, me, opusID, "devbox")
@@ -377,8 +377,8 @@ func TestClaudeT3CLIAuditRejectionReportsTranscriptModelMidTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f := audit.Findings[0]; f.DecidedModel != "claude-opus-5-5" || f.DecidedEffort != "high" {
-		t.Errorf("decided = (%q, %q), want (claude-opus-5-5, high)", f.DecidedModel, f.DecidedEffort)
+	if f := audit.Findings[0]; f.State != "rejected" || f.DecidedModel != "claude-opus-5-5" || f.DecidedEffort != "high" {
+		t.Errorf("finding = state:%q decided:(%q, %q), want rejected (claude-opus-5-5, high)", f.State, f.DecidedModel, f.DecidedEffort)
 	}
 
 	// 2. Mixed main-thread transcript (Haiku then Opus) reports the weaker

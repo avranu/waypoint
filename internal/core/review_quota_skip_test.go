@@ -111,7 +111,7 @@ func TestLowQuotaSkipZeroTokensAndRetroTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(retro.Title, "Retrospective adversarial review:") {
+	if !strings.Contains(strings.ToLower(retro.Title), "retrospective") {
 		t.Fatalf("retro title = %q", retro.Title)
 	}
 	if retro.Hold == nil || retro.Hold.Until == nil || !retro.Hold.Until.Equal(fiveReset) {
@@ -587,10 +587,10 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(followup.Title, "Resume review and ship:") {
-		t.Fatalf("follow-up title = %q, want Resume review and ship:", followup.Title)
+	if !strings.Contains(strings.ToLower(followup.Title), "resume review") {
+		t.Fatalf("follow-up title = %q, want resume review title", followup.Title)
 	}
-	if !strings.Contains(followup.Description, "wp-1-first") || !strings.Contains(followup.Description, "Head commit: `"+short(shippedHead)+"`") {
+	if !strings.Contains(followup.Description, "wp-1-first") || !strings.Contains(followup.Description, short(shippedHead)) {
 		t.Fatalf("follow-up description missing pushed branch or head %s: %q", short(shippedHead), followup.Description)
 	}
 	if followup.Hold == nil || followup.Hold.Until == nil || !followup.Hold.Until.Equal(fiveReset) {
@@ -1523,7 +1523,7 @@ func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(fu.Description, "Head commit: `"+short(lineageSHA2)+"`") || strings.Contains(fu.Description, short(lineageSHA3)) {
+	if !strings.Contains(fu.Description, short(lineageSHA2)) || strings.Contains(fu.Description, short(lineageSHA3)) {
 		t.Fatalf("follow-up = %q, want it to name the skipped head %s and not the moved one %s", fu.Description, short(lineageSHA2), short(lineageSHA3))
 	}
 	if !strings.Contains(fu.Description, "wp-1-first") || fu.Hold == nil || fu.Hold.Until == nil || !fu.Hold.Until.Equal(fiveReset) {

@@ -254,7 +254,7 @@ func TestGatewayAuditHandoffAcrossRunnerRestart(t *testing.T) {
 	if err != nil || fin.State != "done" || !strings.Contains(string(fin.Result), "deepseek/deepseek-v4.1-flash") {
 		t.Fatalf("final job = %+v (%v)\nlog2:\n%s", fin, err, out2.String())
 	}
-	if fin.Log == nil || !strings.Contains(*fin.Log, "Resumed waiting on gateway task task_handoff after runner restart") {
+	if fin.Log == nil || !strings.Contains(*fin.Log, "task_handoff") || !strings.Contains(strings.ToLower(*fin.Log), "resumed") {
 		t.Errorf("expected resumed log line in server log, got:\n%v", fin.Log)
 	}
 	if _, err := os.Stat(handoffFile); !errors.Is(err, os.ErrNotExist) {

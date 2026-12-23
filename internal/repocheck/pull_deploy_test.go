@@ -23,9 +23,9 @@ func TestPullDeployForgeFromOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for origin, want := range map[string]string{
-		"https://git.example.net/robin/waypoint.git": "no " + "CONF/forge-token",
-		"git@git.example.net:robin/waypoint.git":     "no forge: set FORGE_URL and REPO",
+	for origin, wants := range map[string][]string{
+		"https://git.example.net/robin/waypoint.git": {"CONF/forge-token"},
+		"git@git.example.net:robin/waypoint.git":     {"FORGE_URL", "REPO"},
 	} {
 		dir := t.TempDir()
 		conf, state := filepath.Join(dir, "conf"), filepath.Join(dir, "state")
@@ -43,8 +43,14 @@ func TestPullDeployForgeFromOrigin(t *testing.T) {
 			"WAYPOINT_DEPLOY_ROOT=" + dir, "WAYPOINT_DEPLOYER_BIN=" + dir}
 		out, err := cmd.CombinedOutput()
 		got := strings.ReplaceAll(string(out), conf, "CONF")
-		if err == nil || !strings.Contains(got, want) || strings.Contains(got, "fatal:") {
-			t.Errorf("origin %s: %v\n%s\nwant %q", origin, err, got, want)
+		missing := false
+		for _, want := range wants {
+			if !strings.Contains(got, want) {
+				missing = true
+			}
+		}
+		if err == nil || missing || strings.Contains(got, "fatal:") {
+			t.Errorf("origin %s: %v\n%s\nwant %q", origin, err, got, wants)
 		}
 	}
 }

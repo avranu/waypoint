@@ -309,8 +309,11 @@ func TestDraftAgain(t *testing.T) {
 	if _, err := e.s.AgentTake(e.ctx, claude, parent.Key, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.DraftIssue(e.ctx, e.admin, parent.Key); err == nil || !strings.Contains(err.Error(), "being worked on") {
+	if _, err := e.s.DraftIssue(e.ctx, e.admin, parent.Key); !IsInvalid(err) || !strings.Contains(err.Error(), "being worked on") {
 		t.Errorf("drafting claimed work: %v", err)
+	}
+	if cur, err := e.s.GetIssue(e.ctx, e.admin, parent.Key); err != nil || cur.Draft || cur.ClaimedBy == "" {
+		t.Errorf("after refused draft: %+v %v", cur, err)
 	}
 }
 

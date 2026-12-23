@@ -106,7 +106,7 @@ func TestObjectiveFromAnAgentIsAProposal(t *testing.T) {
 	if err != nil || ob.State != ObjectiveProposed || ob.SetAgent == "" || ob.ConfirmedBy != nil {
 		t.Fatalf("an agent's objective: %+v, %v", ob, err)
 	}
-	if !strings.HasPrefix(ob.Text, "Proposed objective") || ob.Health != "proposed" || ob.Repo != "me/app" {
+	if !strings.Contains(strings.ToLower(ob.Text), "proposed") || ob.Health != "proposed" || ob.Repo != "me/app" {
 		t.Errorf("text %q health %q repo %q", ob.Text, ob.Health, ob.Repo)
 	}
 	o.noJob()
@@ -245,7 +245,7 @@ func TestObjectiveSparePaceWaitsForUnusedQuota(t *testing.T) {
 	if got := a.nextKey(); got != "" {
 		t.Fatalf("next = %q mid-week", got)
 	}
-	if why := apWait(a, task.Key); !strings.Contains(why, "quota that would go unused") {
+	if why := apWait(a, task.Key); !strings.HasPrefix(why, WaitObjective+":") || !strings.Contains(why, "quota") {
 		t.Errorf("queue says %q", why)
 	}
 	a.spendOn(AutopilotLimits{SpendAtOnce: ptrOf(2), Model: ptrOf("claude")})

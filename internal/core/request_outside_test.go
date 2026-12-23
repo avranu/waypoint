@@ -76,8 +76,12 @@ func TestOutsideRepoChangeAppliesThroughTheRunnerOnly(t *testing.T) {
 	q := outsideChange(r, false, base, "# Org\nbe nice\n")
 
 	_, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "approve", ApplyPath: "pr"})
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "outside any git repository") {
+	if !IsInvalid(err) {
 		t.Fatalf("--apply pr: %v", err)
+	}
+	var jobs int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs`).Scan(&jobs); err != nil || jobs != 0 {
+		t.Fatalf("runner jobs after refusal = %d, err = %v", jobs, err)
 	}
 	if got, _ := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0); got.State != RequestOpen {
 		t.Fatalf("state after the refusal: %s", got.State)
@@ -111,7 +115,7 @@ func TestOutsideRepoChangeNeedsARunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != RequestFailed || !strings.Contains(got.Error, "No runner online on box") {
+	if got.State != RequestFailed || !strings.Contains(got.Error, "box") || !strings.Contains(strings.ToLower(got.Error), "runner") {
 		t.Fatalf("no runner: %s %q", got.State, got.Error)
 	}
 }

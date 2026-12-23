@@ -89,7 +89,7 @@ func TestRunSandboxOps(t *testing.T) {
 	if again, _ := p.takeSandboxDone(); len(again) != 2 {
 		t.Errorf("not put back: %+v", again)
 	}
-	if !strings.Contains(out.String(), "removed machine user wp-app") || !p.sb.dirty {
+	if !strings.Contains(out.String(), "removed") || !strings.Contains(out.String(), "wp-app") || !p.sb.dirty {
 		t.Errorf("log %q, report dirty %v", out.String(), p.sb.dirty)
 	}
 }

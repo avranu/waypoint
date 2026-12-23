@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -37,19 +38,19 @@ func fullAndDraft(drafts int, fulls ...int) []ActionTask {
 func TestStallFromHistory(t *testing.T) {
 	min := time.Minute
 	after, basis := stallFromHistory(fullAndDraft(30, 10, 11, 12, 13, 14))
-	if after != 20*min || !strings.Contains(basis, "last 5 full runs") {
+	if after != stallFloor || !strings.Contains(basis, fmt.Sprintf("last %d full runs", stallMinRuns)) {
 		t.Errorf("fast repo: %s %q", after, basis)
 	}
 	after, basis = stallFromHistory(fullAndDraft(40, 33, 36, 37, 38, 40, 44, 45, 46))
-	if after < 60*min || after > 72*min || !strings.Contains(basis, "1.5 ×") {
+	if after < 60*min || after > 72*min || !strings.Contains(basis, fmt.Sprintf("%.1f ×", stallFactor)) {
 		t.Errorf("slow repo: %s %q", after, basis)
 	}
 	after, basis = stallFromHistory(fullAndDraft(10, 5, 6, 6, 7, 7, 8))
-	if after != stallFloor || !strings.Contains(basis, "20m minimum") {
+	if after != stallFloor || !strings.Contains(basis, fmtMinutes(stallFloor)+" minimum") {
 		t.Errorf("floor: %s %q", after, basis)
 	}
 	after, basis = stallFromHistory(fullAndDraft(30, 30, 31))
-	if after != fullRunStall || !strings.Contains(basis, "fewer than 5") {
+	if after != fullRunStall || !strings.Contains(basis, fmt.Sprintf("fewer than %d", stallMinRuns)) {
 		t.Errorf("too few: %s %q", after, basis)
 	}
 	if after, _ = stallFromHistory(nil); after != fullRunStall {
@@ -142,7 +143,7 @@ func TestDraftFirstStallFollowsMeasuredRuns(t *testing.T) {
 	}
 	be.setClock(be.clockNow().Add(4 * time.Minute))
 	m := be.s.fullRunStalled(be.ctx, be.pr(7))
-	if !strings.Contains(m, "full run hasn't finished") || !strings.Contains(m, " in 25m (1.5 × the 17m p90 of its last 6 full runs)") {
+	if !strings.Contains(m, "full run") || !strings.Contains(m, "25m") || !strings.Contains(m, "17m") || !strings.Contains(m, "6 full runs") {
 		t.Fatalf("message %q", m)
 	}
 	reads := af.reads

@@ -74,7 +74,7 @@ func TestSessionBundleDeliversDecisionsAndNewsWithoutStopReprompt(t *testing.T) 
 		"task " + iss.Key,
 		"branch walls",
 		"/projects/app/.worktrees/walls",
-		"Details: Add step kind 'check' in backend/stepgate.py",
+		"Add step kind 'check' in backend/stepgate.py",
 		"Rotate staging token",
 		"Waypoint gave up babysitting o/r#7",
 		"PR #8 merged.",
@@ -480,9 +480,15 @@ func TestDecisionsTextIncludesRichContext(t *testing.T) {
 	}
 	text := DecisionsText([]*Request{change})
 	for _, want := range []string{
-		"Context: task WP-42 · branch fix/timeout · /repo/wt",
-		"Details: Switch timeout from 30s to 60s for slow migrations.",
-		"Files: deploy/config.yaml (+2/-1), deploy/new.yaml (new)",
+		change.Issue.Key,
+		change.Session.Branch,
+		change.Session.Cwd,
+		change.Body,
+		"deploy/config.yaml",
+		"+2",
+		"-1",
+		"deploy/new.yaml",
+		"new",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("DecisionsText missing %q:\n%s", want, text)
@@ -498,7 +504,7 @@ func TestDecisionsTextIncludesRichContext(t *testing.T) {
 		State:  RequestAnswered,
 		Answer: "Yes.",
 	}
-	if got := DecisionsText([]*Request{autoQ}); strings.Contains(got, "Details:") {
+	if got := DecisionsText([]*Request{autoQ}); strings.Contains(got, autoQ.Body) {
 		t.Errorf("auto question should omit Details body:\n%s", got)
 	}
 }
@@ -885,8 +891,8 @@ func TestFitDecisionsShedsAddedContextBeforeDroppingLargeDecision(t *testing.T) 
 	if !strings.Contains(b.Text, ans) {
 		t.Fatalf("SessionBundle lost the decision answer")
 	}
-	if strings.Contains(b.Text, "Details:") {
-		t.Fatalf("expected fitDecisions to shed Details: so the decision fits")
+	if strings.Contains(b.Text, strings.Repeat("b", 1200)) {
+		t.Fatalf("expected fitDecisions to shed body so the decision fits")
 	}
 
 	// Pulse must also recognize this session as having a deliverable bundle.

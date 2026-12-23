@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -81,8 +82,11 @@ exec sleep 30
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
+	if !errors.Is(err, errHelperTimedOut) {
+		t.Errorf("timeout error %v does not wrap errHelperTimedOut", err)
+	}
 	msg := err.Error()
-	for _, want := range []string{"time limit", "2 turns", "2 tool calls", "Read internal/catalog/breaker.go"} {
+	for _, want := range []string{"2 turns", "2 tool calls", "Read internal/catalog/breaker.go"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("timeout error %q missing diagnostic %q", msg, want)
 		}
@@ -117,8 +121,8 @@ func TestHaikuRunModelTimeoutWithoutEventsKeepsPlainMessage(t *testing.T) {
 		run:  &jobRun{out: newLogSink()},
 	}
 	_, _, err := env.haikuRun(context.Background(), "hello", `{"type":"object"}`, 300*time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "time limit") {
-		t.Fatalf("err = %v, want a time-limit error", err)
+	if !errors.Is(err, errHelperTimedOut) {
+		t.Fatalf("err = %v, want errHelperTimedOut", err)
 	}
 	if strings.Contains(err.Error(), "turn") || strings.Contains(err.Error(), "tool call") {
 		t.Errorf("err = %q, want no diagnostic when no event arrived", err)
@@ -134,11 +138,8 @@ func TestHelperTraceDeduplicatesStreamChunksAndHandlesEmptyID(t *testing.T) {
 	tr.observe([]byte(`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"t1","name":"Grep","input":{"pattern":"foo"}}]}}`))
 	tr.observe([]byte(`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"a.go"}}]}}`))
 	tr.observe([]byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Glob","input":{"pattern":"*.go"}}]}}`))
-	got := tr.summary()
-	for _, want := range []string{"2 turns", "3 tool calls", "last: Glob *.go"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("trace summary = %q, want %q", got, want)
-		}
+	if tr.turns != 2 || tr.toolCalls != 3 || tr.lastTool != "Glob *.go" {
+		t.Errorf("trace = turns:%d toolCalls:%d lastTool:%q, want 2, 3, %q", tr.turns, tr.toolCalls, tr.lastTool, "Glob *.go")
 	}
 }
 

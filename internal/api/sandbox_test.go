@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/cookiejar"
 	"strings"
@@ -50,7 +51,10 @@ func TestPersonUIRoutes(t *testing.T) {
 		{"POST", "/api/v1/sandbox/log/1/revert"},
 		{"POST", "/api/v1/sandbox/machines/1/drill"},
 	} {
-		if code, b := tok.do(c.method, c.path, map[string]any{}); code != 403 || !strings.Contains(string(b), "Waypoint UI") {
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		if code, b := tok.do(c.method, c.path, map[string]any{}); code != 403 || json.Unmarshal(b, &errResp) != nil || errResp.Error != errPersonUI.Error() {
 			t.Errorf("token %s %s: %d %s", c.method, c.path, code, b)
 		}
 	}

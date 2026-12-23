@@ -172,7 +172,7 @@ func TestGuardModelRuleCountsUnlistedModel(t *testing.T) {
 		line := guardDefaults.ModelUSD
 		told, _, _ := g.decide(look(1, line))
 		_, stop, trip := g.decide(look(2, 3*line))
-		if got := strings.Contains(told, "runs on "+tc.model); got != tc.stopped {
+		if got := strings.Contains(told, tc.model); got != tc.stopped {
 			t.Errorf("%s over %s: told = %v (%q), want %v", tc.model, tc.usual, got, told, tc.stopped)
 		}
 		if got := stop != "" && trip != nil && trip.Rule == "model"; got != tc.stopped {
@@ -257,8 +257,11 @@ func TestBurnUnlistedClaudeModelCountsAtFamily(t *testing.T) {
 	if got := strings.Join(rep.AssumedPrices, ", "); got != "anthropic/claude-opus-6 as claude-opus-5, claude-newname-6-0 as claude-fable-5" {
 		t.Fatalf("assumed prices = %q", got)
 	}
-	if !strings.Contains(rep.text(), "no price is listed for anthropic/claude-opus-6 as claude-opus-5, claude-newname-6-0 as claude-fable-5") {
-		t.Fatalf("burn text does not name the assumed models:\n%s", rep.text())
+	txt := rep.text()
+	for _, entry := range rep.AssumedPrices {
+		if !strings.Contains(txt, entry) {
+			t.Fatalf("burn text does not name assumed model %q:\n%s", entry, txt)
+		}
 	}
 	c := &cli{dir: t.TempDir()}
 	if out := burnRun(t, c, "new", main, t0.Add(2*time.Minute)); out == "" {

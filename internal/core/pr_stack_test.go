@@ -62,8 +62,8 @@ func TestStackWaitKeepsItsWhy(t *testing.T) {
 	if err != nil || len(waits) != 1 {
 		t.Fatalf("%+v %v", waits, err)
 	}
-	if waits[0].Why != "its base is that pull request's branch" {
-		t.Errorf("why %q", waits[0].Why)
+	if !waits[0].Stack || waits[0].Why != "its base is that pull request's branch" {
+		t.Errorf("stack=%v why %q", waits[0].Stack, waits[0].Why)
 	}
 }
 

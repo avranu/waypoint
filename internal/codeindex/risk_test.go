@@ -34,7 +34,7 @@ func TestRiskMissingEditsAndTests(t *testing.T) {
 	if f.Importers != 1 {
 		t.Errorf("importers = %d", f.Importers)
 	}
-	if !strings.HasPrefix(res.Summary, "risk ") || !strings.Contains(res.Summary, "likely missing edit") {
+	if !strings.HasPrefix(res.Summary, "risk") || !strings.Contains(res.Summary, "missing edit") {
 		t.Errorf("summary = %q", res.Summary)
 	}
 	both, _ := ix.Risk([]string{"core/merge.go", "api/handler.go"})
@@ -42,13 +42,13 @@ func TestRiskMissingEditsAndTests(t *testing.T) {
 		t.Errorf("missing with both changed = %+v", both.Missing)
 	}
 	out := res.Render(0)
-	for _, want := range []string{"Likely missing edits", "api/handler.go", "core/merge.go", "Tests to run", "go test ./core"} {
-		if !strings.Contains(out, want) {
+	for _, want := range []string{"missing edit", "api/handler.go", "core/merge.go", "tests", "go test ./core"} {
+		if !strings.Contains(strings.ToLower(out), want) {
 			t.Errorf("render lacks %q:\n%s", want, out)
 		}
 	}
 	small := res.Render(20)
-	if !strings.Contains(small, "more, quieter") && len(res.Files) > 1 {
+	if (!strings.Contains(small, "more") || !strings.Contains(small, "quieter")) && len(res.Files) > 1 {
 		t.Errorf("budget not applied:\n%s", small)
 	}
 }
@@ -130,7 +130,14 @@ func TestApplyEscapes(t *testing.T) {
 	if !r.Ledger || r.Files[0].Path != "a/bad.go" || r.Files[0].Fixes != 0 || r.Files[0].Escapes != 3 || r.Files[0].AreaEscapes != 5 {
 		t.Fatalf("files = %+v", r.Files)
 	}
-	if r.Flags.WithFixes != 1 || !strings.Contains(r.Summary, "1 with past escapes") {
+	var escapesClause bool
+	for part := range strings.SplitSeq(r.Summary, ",") {
+		if strings.Contains(part, "escape") && strings.Contains(part, "1 ") {
+			escapesClause = true
+			break
+		}
+	}
+	if r.Flags.WithFixes != 1 || !escapesClause {
 		t.Fatalf("summary = %q, flags = %+v", r.Summary, r.Flags)
 	}
 	if line := r.Files[0].line(); !strings.Contains(line, "3 escapes") {

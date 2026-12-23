@@ -76,9 +76,21 @@ func TestCodeRiskAndWhy(t *testing.T) {
 		t.Fatalf("diffFiles = %v %v", files, err)
 	}
 
-	out, errw, code := runCode(t, "risk", "--diff", "main")
-	if code != 0 || !strings.HasPrefix(out, "risk ") || !strings.Contains(out, "core/merge.go") || !strings.Contains(out, "core/new.go") {
-		t.Fatalf("risk --diff: code %d\n%s\n%s", code, out, errw)
+	out, errw, code := runCode(t, "risk", "--diff", "main", "--json")
+	var diffRes struct {
+		Files []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &diffRes) != nil {
+		t.Fatalf("risk --diff --json: code %d\n%s\n%s", code, out, errw)
+	}
+	seenPaths := map[string]bool{}
+	for _, f := range diffRes.Files {
+		seenPaths[f.Path] = true
+	}
+	if !seenPaths["core/merge.go"] || !seenPaths["core/new.go"] {
+		t.Fatalf("risk --diff --json files: %+v", diffRes.Files)
 	}
 	out, _, code = runCode(t, "risk", "--json", "core/merge.go")
 	var res struct {
@@ -95,9 +107,11 @@ func TestCodeRiskAndWhy(t *testing.T) {
 		t.Errorf("a missing file should be a usage error: %s", errw)
 	}
 
-	out, _, code = runCode(t, "why", "core/merge.go")
-	if code != 0 || !strings.Contains(out, "core/merge.go: 1 recent commit") || !strings.Contains(out, "Add merge") || !strings.Contains(out, "isn't connected") {
-		t.Fatalf("why: code %d\n%s", code, out)
+	out, _, code = runCode(t, "why", "--json", "core/merge.go")
+	var whyRes whyResult
+	if code != 0 || json.Unmarshal([]byte(out), &whyRes) != nil || whyRes.File != "core/merge.go" ||
+		len(whyRes.Commits) != 1 || whyRes.Commits[0].Subject != "Add merge" || whyRes.Note == "" || len(whyRes.PRs) != 0 || len(whyRes.Records) != 0 {
+		t.Fatalf("why --json: code %d\n%s", code, out)
 	}
 	out, _, code = runCode(t, "why", "core/merge.go:MergeReady")
 	if code != 0 || !strings.Contains(out, "MergeReady") {

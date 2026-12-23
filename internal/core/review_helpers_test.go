@@ -729,7 +729,7 @@ func TestDropUncheckedVerdictsPanel(t *testing.T) {
 	if f := a.Findings[3]; f.Lead != "" {
 		t.Errorf("reviewer finding keeps lead %q", f.Lead)
 	}
-	if got := PanelSource(a.Findings[0]); got != "Haiku panel (goals, tests), confirmed by a second Haiku read" {
+	if got := PanelSource(a.Findings[0]); !strings.Contains(got, "goals") || !strings.Contains(got, "tests") || !strings.Contains(got, "confirmed") {
 		t.Errorf("PanelSource = %q", got)
 	}
 	if got := PanelSource(a.Findings[3]); got != "" {
@@ -907,8 +907,8 @@ func TestPanelFindingLeadsThroughSettle(t *testing.T) {
 	if mine.Lead != "" || PanelSource(mine) != "" {
 		t.Errorf("the model's own lead survived: %+v", mine)
 	}
-	if both.Lead != "goals.1,tests.3" || both.Verdict != VerdictConfirmed || PanelSource(both) != "Haiku panel (goals, tests), confirmed by a second Haiku read" {
-		t.Errorf("panel finding = %+v, source %q", both, PanelSource(both))
+	if src := PanelSource(both); both.Lead != "goals.1,tests.3" || both.Verdict != VerdictConfirmed || !strings.Contains(src, "goals") || !strings.Contains(src, "tests") || !strings.Contains(src, "confirmed") {
+		t.Errorf("panel finding = %+v, source %q", both, src)
 	}
 	if !strings.Contains(both.Problem, "Panel leads: goals.9") {
 		t.Errorf("a model's text is its own, kept as it is: %q", both.Problem)

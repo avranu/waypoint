@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -82,7 +83,7 @@ func TestShippingAPI(t *testing.T) {
 	if code := robin.json("GET", fmt.Sprintf("/api/v1/projects/%s/repos", p.Key), nil, &repos); code != 200 || repos[0]["sync_issues"] == true || repos[0]["bots"] != true {
 		t.Errorf("a refused request changed the repo: %d %v", code, repos[0])
 	}
-	if repos[0]["auto_merge"] != true || fmt.Sprint(repos[0]["external_reviewers"]) != "[]" {
+	if ext, ok := repos[0]["external_reviewers"].([]any); repos[0]["auto_merge"] != true || !ok || len(ext) != 0 {
 		t.Errorf("default policy: %v", repos[0])
 	}
 	if code, b := robin.do("PATCH", fmt.Sprintf("/api/v1/projects/%s/repos/%d", p.Key, repo.ID), map[string]any{"auto_merge": false, "required_checks": []string{"local-ci"}, "quiet_minutes": 5}); code != 200 && code != 204 {
@@ -93,7 +94,7 @@ func TestShippingAPI(t *testing.T) {
 	}
 	svc.Wait()
 	if code := robin.json("GET", fmt.Sprintf("/api/v1/projects/%s/repos", p.Key), nil, &repos); code != 200 || repos[0]["auto_merge"] != false ||
-		fmt.Sprint(repos[0]["required_checks"]) != "[local-ci]" || repos[0]["quiet_minutes"] != float64(5) || repos[0]["review_wait_minutes"] != float64(30) {
+		!reflect.DeepEqual(repos[0]["required_checks"], []any{"local-ci"}) || repos[0]["quiet_minutes"] != float64(5) || repos[0]["review_wait_minutes"] != float64(30) {
 		t.Errorf("policy: %d %v", code, repos[0])
 	}
 	if repos[0]["line_candidates"] != true {
@@ -170,8 +171,12 @@ func TestShippingAPI(t *testing.T) {
 	if code, b := robin.do("POST", pull+"/merge", map[string]any{"style": "fast-forward"}); code != 400 {
 		t.Errorf("bad style: %d %s", code, b)
 	}
-	if code, b := robin.do("POST", pull+"/merge", nil); code != 400 || !strings.Contains(string(b), "no API token") {
+	if code, b := robin.do("POST", pull+"/merge", nil); code != 400 {
 		t.Errorf("merge now: %d %s", code, b)
+	}
+	var afterMerge map[string]any
+	if code := robin.json("GET", pull, nil, &afterMerge); code != 200 || afterMerge["state"] != "open" {
+		t.Errorf("refused merge changed pull state: %d %v", code, afterMerge)
 	}
 	if code, _ := stranger.do("POST", pull+"/merge", map[string]any{"when_ready": true}); code != 404 {
 		t.Errorf("a stranger armed: %d", code)
@@ -275,11 +280,11 @@ func TestOpenPullShipWordsDecode(t *testing.T) {
 		"given none": {"head": "b", "message": "", "summary": ""},
 	} {
 		code, raw := c.do("POST", "/api/v1/projects/NOPE/pulls", body)
-		if strings.Contains(string(raw), "unknown field") {
-			t.Errorf("%s: %d %s", name, code, raw)
+		if code == http.StatusBadRequest {
+			t.Errorf("%s rejected as bad request: %d %s", name, code, raw)
 		}
 	}
-	if code, raw := c.do("POST", "/api/v1/projects/NOPE/pulls", map[string]any{"head": "b", "nonsense": 1}); code != http.StatusBadRequest || !strings.Contains(string(raw), "unknown field") {
+	if code, raw := c.do("POST", "/api/v1/projects/NOPE/pulls", map[string]any{"head": "b", "nonsense": 1}); code != http.StatusBadRequest || !strings.Contains(string(raw), "nonsense") {
 		t.Errorf("a key nobody knows should still be refused: %d %s", code, raw)
 	}
 }

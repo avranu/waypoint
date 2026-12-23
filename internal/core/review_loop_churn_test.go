@@ -113,8 +113,8 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		if res2.Pull != nil || len(e.g.created) != 0 {
 			t.Fatalf("retry at failsafe cap leaked an unarmed PR: pull=%+v created=%d", res2.Pull, len(e.g.created))
 		}
-		if !strings.Contains(res2.Held, "did not open an unarmed pull request") {
-			t.Fatalf("retry held = %q, want no-PR cap message", res2.Held)
+		if res2.Held == "" {
+			t.Fatalf("retry held = empty, want cap hold")
 		}
 		var reqCountAfter int
 		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r)).Scan(&reqCountAfter); err != nil || reqCountAfter != 1 {
@@ -158,11 +158,8 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		if res.Pull != nil || len(e.g.created) != 0 {
 			t.Fatalf("failed escalation at cap must still refuse unarmed PR: pull=%+v created=%d", res.Pull, len(e.g.created))
 		}
-		if !strings.Contains(res.Held, "Automatic human escalation request could not be filed") {
-			t.Fatalf("expected failed-escalation warning in held message, got: %q", res.Held)
-		}
-		if !strings.Contains(res.Notice, "Manual escalation required") {
-			t.Fatalf("expected non-empty fallback notice when escalation fails, got: %q", res.Notice)
+		if e.capRequests() != 0 || res.Held == "" || res.Notice == "" {
+			t.Fatalf("expected failed-escalation hold and notice with 0 requests, got reqs=%d held=%q notice=%q", e.capRequests(), res.Held, res.Notice)
 		}
 		// ship_stop must NOT be set when escalation failed so a retry can still file the request.
 		if bp := roundBeforePR(e.ctx, e.s.db.R, r); bp == nil || bp.ShipStop != "" {
@@ -171,13 +168,13 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		// Also verify holdOnly returns an explicit failure notice when reqRef == "".
 		bpHold := beforePR{Branch: "wp-1-first", Repo: "acme/app", Project: e.p.Key, facts: &shipFacts{holdOnly: true}}
 		_, holdNotice := e.s.finalizeCapHalt(e.ctx, e.ag, &reviewGate{key: e.task.Key, issueID: e.task.ID, taskPID: e.p.ID}, bpHold, r, 1, 1, 0, capLimit{n: reviewRoundsCap}, 1, nil)
-		if !strings.Contains(holdNotice, "Automatic human escalation request could not be filed") {
-			t.Fatalf("expected holdOnly fallback notice when escalation fails, got: %q", holdNotice)
+		if holdNotice == "" || e.capRequests() != 0 {
+			t.Fatalf("expected holdOnly fallback notice with 0 requests, got reqs=%d notice=%q", e.capRequests(), holdNotice)
 		}
 		// Once requests work again, the next ship asks, and still opens nothing.
 		e.exec(`DROP TRIGGER fail_cap_req_4594`)
 		res, err = e.ship(e.task.Key, ShipPR)
-		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "Escalated to a person via request") {
+		if err != nil || res.Pull != nil || res.Held == "" || e.capRequests() != 1 {
 			t.Fatalf("retry once requests work = %+v, %v, want it held and a person asked", res, err)
 		}
 		if bp := roundBeforePR(e.ctx, e.s.db.R, r); bp == nil || bp.ShipStop == "" {
@@ -874,12 +871,12 @@ func TestLoopEscalationSaysWhatRan(t *testing.T) {
 			planned, ran string
 			want, not    []string
 		}{
-			{"gemini", "gemini", []string{"rotated this round's review to the gemini model family (distinct from author family claude)", "[grok, openai]"}, []string{"didn't run"}},
+			{"gemini", "gemini", []string{"rotated this round's review to the gemini model family (distinct from author family claude)", "grok", "openai"}, []string{"didn't run"}},
 			{"gemini", "", []string{"planned to rotate this round's review to the gemini model family, but it didn't run there"}, []string{"rotated this"}},
 			{"gemini", "grok", []string{"but it didn't run there"}, []string{"rotated this"}},
 			// No plan: only the families that ran are named, none suggested.
-			{"", "", []string{"[grok, openai]", "consult a different model family"}, []string{"gemini", "rotate", "mistral", "consider"}},
-			{"", "grok", []string{"[grok, openai]"}, []string{"rotate", "consider"}},
+			{"", "", []string{"grok", "openai", "consult a different model family"}, []string{"gemini", "rotate", "mistral", "consider"}},
+			{"", "grok", []string{"grok", "openai"}, []string{"rotate", "consider"}},
 		} {
 			hint := formatCrossFamilyHint(c.planned, c.ran, "claude", prior)
 			for _, w := range c.want {

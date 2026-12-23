@@ -263,7 +263,7 @@ func TestReportHealthCLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("wp report health failed: code=%d err=%s", code, errb)
 	}
-	if !strings.Contains(out, "# Health Snapshot: WP (window: 14d)") {
+	if !strings.Contains(out, "Health Snapshot") || !strings.Contains(out, "WP") || !strings.Contains(out, "14d") {
 		t.Errorf("unexpected text snapshot output:\n%s", out)
 	}
 
@@ -272,8 +272,13 @@ func TestReportHealthCLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("wp report health --json failed: code=%d err=%s", code, errb)
 	}
-	if !strings.Contains(out, `"project_key": "WP"`) {
-		t.Errorf("expected indented JSON output:\n%s", out)
+	var snap struct {
+		Snapshot struct {
+			ProjectKey string `json:"project_key"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(out), &snap); err != nil || snap.Snapshot.ProjectKey != "WP" {
+		t.Errorf("expected JSON with snapshot.project_key=WP, err=%v:\n%s", err, out)
 	}
 	if !strings.Contains(strings.Join(*reqs, "\n"), "GET /api/v1/projects/WP/periodic-reviews/snapshot?days=7") {
 		t.Errorf("expected default days=7 JSON request, got %v", *reqs)

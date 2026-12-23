@@ -976,7 +976,7 @@ func TestRequestSafetyDecideRequestClearFastPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s1 == nil || s1.Verdict != RequestSafetyClear || s1.Model != "LLM gateway · jev-1.14.0" || chatScreens() != 0 || j.asked() != 1 {
+	if s1 == nil || s1.Verdict != RequestSafetyClear || !strings.Contains(s1.Model, "jev-1.14.0") || chatScreens() != 0 || j.asked() != 1 {
 		t.Fatalf("Jev fast-path clear: safety=%+v chat=%d jev=%d", s1, chatScreens(), j.asked())
 	}
 

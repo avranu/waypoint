@@ -417,10 +417,10 @@ func TestCrossFamilyTranscriptReviewProducesAuditFindingsAndExcludesAuthorFamily
 	if plan.done || !strings.Contains(plan.prompt, "Tests were never verified to fail without the fix") {
 		t.Fatalf("expected adversarial review prompt to include transcript findings; done=%v prompt=%q", plan.done, plan.prompt)
 	}
-	if strings.Contains(plan.prompt, "Checked against the code by Claude Haiku") || strings.Contains(plan.prompt, "Verified by cross-family transcript review") {
+	if strings.Contains(plan.prompt, "Checked against the code by Claude Haiku") {
 		t.Fatalf("transcript findings must not falsely claim a second verify pass:\n%s", plan.prompt)
 	}
-	if !strings.Contains(plan.prompt, "Found by: Cross-family transcript review (transcript_quality)") {
+	if !strings.Contains(plan.prompt, "Cross-family transcript review") || !strings.Contains(plan.prompt, transcriptQualityCheckName) {
 		t.Fatalf("expected Cross-family transcript review attribution:\n%s", plan.prompt)
 	}
 

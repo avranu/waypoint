@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -18,7 +19,8 @@ import (
 // model-less Stop or SessionEnd.
 
 func refusedUnknown(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "doesn't know which model")
+	var mur *modelUnknownRefusal
+	return errors.As(err, &mur)
 }
 
 func TestClaudeEmptySessionStartFillsModelOnHeaderOrHookAndEnforcesDowngradeOnly(t *testing.T) {

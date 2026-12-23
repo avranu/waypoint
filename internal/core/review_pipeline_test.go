@@ -63,7 +63,7 @@ func TestReviewPipeline(t *testing.T) {
 	}
 	var rule *Automation
 	for _, a := range list {
-		if a.Name == "Review pull requests" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) > 0 && a.Rule.Actions[0].Type == "review" {
 			rule = a
 		}
 	}

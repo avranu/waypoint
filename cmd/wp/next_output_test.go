@@ -654,9 +654,15 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 
 	// 4b. Comments L1 does not starve Related keys / ADR titles under Antigravity.
 	t.Setenv("ANTIGRAVITY_AGENT", "1")
+	agLimit := harness.ShellOutputLimit(func(k string) string {
+		if k == "ANTIGRAVITY_AGENT" {
+			return "1"
+		}
+		return ""
+	})
 	agOut := s.wp("next", issue.Key)
-	if len(agOut) > 8800 {
-		t.Errorf("antigravity output %d > 8800", len(agOut))
+	if len(agOut) > agLimit.MaxBytes {
+		t.Errorf("antigravity output %d > %d", len(agOut), agLimit.MaxBytes)
 	}
 	for _, want := range []string{"CORE_DESC_MARKER", "LONG_COMMENT_5", rel.Key, "Decision 1 title", taskClosing} {
 		if !strings.Contains(agOut, want) {
@@ -664,17 +670,26 @@ func TestNextAdversarialReviewRegressions(t *testing.T) {
 		}
 	}
 
-	// 4c. Ultra-tiny budget (BASH_MAX_OUTPUT_LENGTH=350 -> MaxBytes=150 < 180)
+	// 4c. Ultra-tiny budget (BASH_MAX_OUTPUT_LENGTH=350 -> MaxBytes < 180)
 	// preserves the task key and title (imp 100) without priority inversion (5309.3).
 	t.Setenv("ANTIGRAVITY_AGENT", "")
 	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "350")
+	tinyLimit := harness.ShellOutputLimit(func(k string) string {
+		switch k {
+		case "CLAUDECODE":
+			return "1"
+		case "BASH_MAX_OUTPUT_LENGTH":
+			return "350"
+		}
+		return ""
+	})
 	tinyOut := s.wp("next", issue.Key)
 	if strings.TrimSpace(tinyOut) == "" {
 		t.Fatalf("ultra-tiny budget produced empty stdout")
 	}
-	if len(tinyOut) > 150 {
-		t.Errorf("ultra-tiny output %d > 150:\n%s", len(tinyOut), tinyOut)
+	if len(tinyOut) > tinyLimit.MaxBytes {
+		t.Errorf("ultra-tiny output %d > %d:\n%s", len(tinyOut), tinyLimit.MaxBytes, tinyOut)
 	}
 	if !strings.Contains(tinyOut, issue.Key) || !strings.Contains(tinyOut, "Comments and ten governing ADRs") {
 		t.Errorf("ultra-tiny output dropped task key or title (5309.3):\n%s", tinyOut)
@@ -798,19 +813,25 @@ func TestNextStageAndTightBudgetsPreserveEssentials(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify full human output exceeds Antigravity's 8,800B limit so stage clipping triggers.
+	// Verify full human output exceeds Antigravity's inline limit so stage clipping triggers.
 	t.Setenv("ANTIGRAVITY_AGENT", "")
 	t.Setenv("CLAUDECODE", "")
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "")
+	stageAgLimit := harness.ShellOutputLimit(func(k string) string {
+		if k == "ANTIGRAVITY_AGENT" {
+			return "1"
+		}
+		return ""
+	})
 	stageHumanOut := s.wp("next", stageIssue.Key)
-	if len(stageHumanOut) <= 8800 {
-		t.Fatalf("stage fixture too small: %d bytes, want > 8800", len(stageHumanOut))
+	if len(stageHumanOut) <= stageAgLimit.MaxBytes {
+		t.Fatalf("stage fixture too small: %d bytes, want > %d", len(stageHumanOut), stageAgLimit.MaxBytes)
 	}
 
 	t.Setenv("ANTIGRAVITY_AGENT", "1")
 	stageOut := s.wp("next", stageIssue.Key)
-	if len(stageOut) > 8800 {
-		t.Errorf("antigravity stage output %d > 8800", len(stageOut))
+	if len(stageOut) > stageAgLimit.MaxBytes {
+		t.Errorf("antigravity stage output %d > %d", len(stageOut), stageAgLimit.MaxBytes)
 	}
 	for _, want := range []string{
 		stageIssue.Key,
@@ -855,8 +876,8 @@ func TestNextStageAndTightBudgetsPreserveEssentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	stubOut := buf.String()
-	if len(stubOut) > 8800 {
-		t.Errorf("stub antigravity stage output %d > 8800", len(stubOut))
+	if len(stubOut) > stageAgLimit.MaxBytes {
+		t.Errorf("stub antigravity stage output %d > %d", len(stubOut), stageAgLimit.MaxBytes)
 	}
 	for _, want := range []string{"WP-99", "STOP_GOAL_MARKER", "DESC_HEAD_99", "DESC_TAIL_99", "STAGE_HEAD_99", "Pre-task notes:", "pre-task plan", taskClosing} {
 		if !strings.Contains(stubOut, want) {
@@ -864,14 +885,23 @@ func TestNextStageAndTightBudgetsPreserveEssentials(t *testing.T) {
 		}
 	}
 
-	// 3. Tight ~1,000B budget on the same task never drops the task key/title (5309.3).
+	// 3. Tight budget on the same task never drops the task key/title (5309.3).
 	t.Setenv("ANTIGRAVITY_AGENT", "")
 	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "1200")
 	t.Setenv("WP_NO_GIT", "")
+	tightStageLimit := harness.ShellOutputLimit(func(k string) string {
+		switch k {
+		case "CLAUDECODE":
+			return "1"
+		case "BASH_MAX_OUTPUT_LENGTH":
+			return "1200"
+		}
+		return ""
+	})
 	tightStageOut := s.wp("next", stageIssue.Key)
-	if len(tightStageOut) > 1000 {
-		t.Errorf("tight stage output %d > 1000", len(tightStageOut))
+	if len(tightStageOut) > tightStageLimit.MaxBytes {
+		t.Errorf("tight stage output %d > %d", len(tightStageOut), tightStageLimit.MaxBytes)
 	}
 	if !strings.Contains(tightStageOut, stageIssue.Key) || !strings.Contains(tightStageOut, "Task with large description") {
 		t.Errorf("tight budget dropped task key/title (5309.3):\n%s", tightStageOut)
@@ -1017,8 +1047,17 @@ func TestNextOlderServerPlainTextPrintsWhole(t *testing.T) {
 		t.Fatal(err)
 	}
 	out = buf.String()
-	if len(out) > 1400 {
-		t.Errorf("sectioned output %d > 1400:\n%s", len(out), out)
+	legacyLimit := harness.ShellOutputLimit(func(k string) string {
+		switch k {
+		case "CLAUDECODE":
+			return "1"
+		case "BASH_MAX_OUTPUT_LENGTH":
+			return "1400"
+		}
+		return ""
+	})
+	if len(out) > legacyLimit.MaxBytes {
+		t.Errorf("sectioned output %d > %d:\n%s", len(out), legacyLimit.MaxBytes, out)
 	}
 	for _, want := range []string{"WP-77", "DESC_HEAD_77", taskClosing, "truncated to fit tool output"} {
 		if !strings.Contains(out, want) {
@@ -1067,8 +1106,17 @@ func TestNextNamesEveryOmittedSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	if len(out) > 900 {
-		t.Errorf("output %d > 900:\n%s", len(out), out)
+	omittedLimit := harness.ShellOutputLimit(func(k string) string {
+		switch k {
+		case "CLAUDECODE":
+			return "1"
+		case "BASH_MAX_OUTPUT_LENGTH":
+			return "900"
+		}
+		return ""
+	})
+	if len(out) > omittedLimit.MaxBytes {
+		t.Errorf("output %d > %d:\n%s", len(out), omittedLimit.MaxBytes, out)
 	}
 	for _, want := range []string{"WP-5", "DESC_HEAD_5", "Omitted to fit tool output:", "closing instructions", "session warnings"} {
 		if !strings.Contains(out, want) {

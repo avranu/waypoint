@@ -221,8 +221,9 @@ func TestFailingExcerptCap(t *testing.T) {
 		t.Errorf("a cap of 10: %q", ex.Text)
 	}
 	long := "Error: " + strings.Repeat("é", 400)
-	if ex := failingExcerpt(long, 0); !strings.Contains(ex.Text, "more characters)") || !strings.HasPrefix(ex.Text, "Error: é") {
-		t.Errorf("long line: %q", ex.Text[:40])
+	ex = failingExcerpt(long, 0)
+	if prefix, _, ok := strings.Cut(ex.Text, "…"); !ok || len(prefix) > excerptLineMax || !strings.HasPrefix(ex.Text, "Error: é") {
+		t.Errorf("long line: cut=%v text=%q", ex.Cut, ex.Text[:min(40, len(ex.Text))])
 	}
 	lines := cleanLog("section_start:1700000000:step_script\r\x1b[0KExecuting step\r\ndownloading 10%\rdownloading 100%\n")
 	if strings.Join(lines, "|") != "Executing step|downloading 100%" {

@@ -251,11 +251,11 @@ func TestCodeqlScanBlocksAndShowsTheFlow(t *testing.T) {
 		t.Fatalf("exit %d\n%s%s", code, out, errOut)
 	}
 	for _, want := range []string{
-		"BLOCK high go/uncontrolled-allocation-size internal/api/x.go:40 This allocation size",
-		"      1. internal/api/x.go:10 call to Query\n",
-		"      3. internal/api/x.go:40 n\n",
-		"      medium go/cookie-secure-not-set internal/api/routes.go:7 Cookie does not set Secure.\n",
-		"codeql: FAIL, 1 would block the pull request; 1 blocking, 0 triaged, 2 other (go, actions; default config;",
+		"BLOCK", "high", "go/uncontrolled-allocation-size", "internal/api/x.go:40", "This allocation size",
+		"1. internal/api/x.go:10", "call to Query",
+		"3. internal/api/x.go:40",
+		"medium", "go/cookie-secure-not-set", "internal/api/routes.go:7",
+		"FAIL", "1 blocking", "0 triaged", "2 other", "go, actions",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
@@ -279,10 +279,10 @@ func TestCodeqlScanTriagedDoesNotBlock(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	if !strings.Contains(out, "      high go/uncontrolled-allocation-size internal/api/x.go:40 This allocation size derives from a user-provided value. [triaged]\n") || strings.Contains(out, "1. internal") {
+	if !strings.Contains(out, "go/uncontrolled-allocation-size") || !strings.Contains(out, "internal/api/x.go:40") || !strings.Contains(out, "[triaged]") || strings.Contains(out, "1. internal") {
 		t.Errorf("triaged finding is labelled and has no flow:\n%s", out)
 	}
-	if !strings.Contains(out, "codeql: ok, nothing blocks; 0 blocking, 1 triaged, 2 other") {
+	if !strings.Contains(out, "0 blocking") || !strings.Contains(out, "1 triaged") || !strings.Contains(out, "2 other") || strings.Contains(out, "FAIL") {
 		t.Errorf("summary:\n%s", out)
 	}
 }

@@ -328,7 +328,7 @@ func TestChainEntriesWithACLIAreChecked(t *testing.T) {
 	}
 	var rule *Automation
 	for _, a := range list {
-		if a.Name == "Review pull requests" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) > 0 && a.Rule.Actions[0].Type == "review" {
 			rule = a
 		}
 	}
@@ -353,7 +353,7 @@ func TestChainEntriesWithACLIAreChecked(t *testing.T) {
 		}
 	}
 	for _, zen := range []string{"opencode/big-pickle", "big-pickle"} {
-		if err := save(map[string]any{"third_models": []any{map[string]any{"cli": "opencode", "model": zen}}}); err == nil || !strings.Contains(err.Error(), "OpenCode Zen") {
+		if err := save(map[string]any{"third_models": []any{map[string]any{"cli": "opencode", "model": zen}}}); !IsInvalid(err) || !strings.Contains(err.Error(), "OpenCode Zen") {
 			t.Errorf("third_models took %s straight from OpenCode Zen: %v", zen, err)
 		}
 	}
@@ -383,7 +383,7 @@ func TestReviewRuleOnARunner(t *testing.T) {
 	list, _ := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
 	var rule *Automation
 	for _, a := range list {
-		if a.Name == "Review pull requests" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) > 0 && a.Rule.Actions[0].Type == "review" {
 			rule = a
 		}
 	}
@@ -497,7 +497,7 @@ func TestBotReviewSkipsRemovedAndDisabledRunnerOwner(t *testing.T) {
 	}
 	var rule *Automation
 	for _, a := range list {
-		if a.Name == "Review pull requests" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) > 0 && a.Rule.Actions[0].Type == "review" {
 			rule = a
 		}
 	}

@@ -176,7 +176,7 @@ func TestFirstHeadDualAuditsWaitForBothAndBatchFindings(t *testing.T) {
 	if b := be.babysit(); b.Round != 0 || len(be.jobs()) != 0 || b.State != BabysitWaitingReview {
 		t.Fatalf("babysitter started round before second first-head audit finished: %+v jobs=%v", b, be.jobs())
 	}
-	if r := be.reasons(7); !strings.Contains(r, "waiting for audit #"+itoa64(a2.ID)) {
+	if r := be.reasons(7); !strings.Contains(r, "audit #"+itoa64(a2.ID)) {
 		t.Fatalf("expected readiness to wait for audit #%d, got %q", a2.ID, r)
 	}
 
@@ -437,7 +437,7 @@ func TestFirstHeadDualAuditsSupersessionAndRequeue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Status != AuditCancelled || !strings.Contains(got.Error, "Superseded by push to "+short(shaB)) {
+			if got.Status != AuditCancelled || !strings.Contains(got.Error, supersededAuditPrefix+short(shaB)) {
 				t.Fatalf("audit #%d after fast-forward push = %s %q, want superseded cancel", a.ID, got.Status, got.Error)
 			}
 		}

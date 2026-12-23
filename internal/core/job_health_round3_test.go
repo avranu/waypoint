@@ -108,7 +108,7 @@ func TestBusySkipsMakeAJobStuck(t *testing.T) {
 		t.Fatalf("not stuck: %+v", j)
 	}
 	got := e.serverNotices(e.admin)
-	if len(got) != 1 || !strings.Contains(got[0], name+" has skipped every run since "+since.UTC().Format("15:04")) || !strings.Contains(got[0], "the last run is still going") {
+	if len(got) != 1 || !strings.Contains(got[0], name) || !strings.Contains(got[0], since.UTC().Format("15:04")) || !strings.Contains(got[0], "the last run is still going") {
 		t.Fatalf("told: %v", got)
 	}
 	if s := e.jobOf("unset").State; s != "" {
@@ -322,7 +322,7 @@ func TestJobHealthWithNoAdminStillClears(t *testing.T) {
 	e.exec(`UPDATE users SET disabled = 0 WHERE is_admin = 1`)
 	e.s.CheckJobHealth(e.ctx)
 	got := e.serverNotices(e.admin)
-	if len(got) != 2 || !strings.Contains(got[1], "Recovered: sync: repo sync failed (acme/app)") {
+	if len(got) != 2 || !strings.Contains(strings.ToLower(got[1]), "recover") || !strings.Contains(got[1], "sync") || !strings.Contains(got[1], "acme/app") {
 		t.Fatalf("after an admin is back: %v", got)
 	}
 	e.s.CheckJobHealth(e.ctx)

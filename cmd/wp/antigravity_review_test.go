@@ -551,9 +551,27 @@ func TestAntigravityReadJobNeedsTheGuard(t *testing.T) {
 		t.Errorf("installed hooks: %v", err)
 	}
 	// Disabling the hook group ("enabled": false) must fail the read-job guard check.
-	raw, _ := os.ReadFile(hooks)
-	disabled := strings.Replace(string(raw), `"enabled": true`, `"enabled": false`, 1)
-	if err := os.WriteFile(hooks, []byte(disabled), 0o600); err != nil {
+	raw, err := os.ReadFile(hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal hooks.json: %v", err)
+	}
+	group, ok := doc["waypoint"].(map[string]any)
+	if !ok {
+		t.Fatalf("no waypoint group in hooks.json: %s", raw)
+	}
+	if _, ok := group["enabled"].(bool); !ok {
+		t.Fatalf("no enabled field in waypoint group: %s", raw)
+	}
+	group["enabled"] = false
+	disabled, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hooks, disabled, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := old(); err == nil {

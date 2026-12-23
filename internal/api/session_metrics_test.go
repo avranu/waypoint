@@ -70,7 +70,7 @@ func TestUnregisteredSessionWriteIsCountedByTheAPI(t *testing.T) {
 
 func TestServerStatusTextSaysHowManyAgentEventsCarryASession(t *testing.T) {
 	out := serverStatusText(&core.ServerStatus{Version: "x", Started: time.Now(), AgentEvents: core.AgentEventSessions{Sampled: 20000, Agent: 40, WithSession: 10}}, time.Now())
-	if !strings.Contains(out, "10 of 40 (25%)") {
+	if !strings.Contains(out, "10 of 40") || !strings.Contains(out, "25%") {
 		t.Errorf("status text:\n%s", out)
 	}
 }

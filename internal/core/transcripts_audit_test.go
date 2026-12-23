@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -290,7 +291,8 @@ func TestTranscriptHoleAndMissingPiece(t *testing.T) {
 	if err := os.Remove(filepath.Join(e.s.cfg.TranscriptDir, rel)); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.ReadTranscript(e.ctx, e.admin, TranscriptQuery{Session: "s1", File: "main"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "is missing") {
+	var pf *pieceFault
+	if err := e.s.ReadTranscript(e.ctx, e.admin, TranscriptQuery{Session: "s1", File: "main"}, &bytes.Buffer{}); !errors.As(err, &pf) || !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("missing piece: %v", err)
 	}
 	if _, err := e.s.db.W.Exec(`UPDATE transcript_pieces SET from_off = from_off + 5 WHERE from_off > 0`); err != nil {

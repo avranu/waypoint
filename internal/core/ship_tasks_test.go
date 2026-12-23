@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -65,7 +66,7 @@ func TestShipRefusesTasksThatCannotGoAlong(t *testing.T) {
 		{[]string{closed.Key}, closed.Key + " is closed"},
 		{[]string{away.Key}, away.Key + " isn't in " + a.p.Key},
 		{[]string{"WP-9999"}, "WP-9999"},
-		{many, "at most 6 tasks"},
+		{many, fmt.Sprintf("at most %d tasks", maxShipTasks)},
 	} {
 		_, err := a.ship(first.Key, ShipAuto, func(in *OpenPRInput) { in.Also = tc.also })
 		if !IsInvalid(err) || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "wp ") {
@@ -222,7 +223,7 @@ func TestCheckShipTasksRefusesWhatTheOpenWould(t *testing.T) {
 		{[]string{first.Key, diag.Key}, "diagnose round"},
 		{[]string{first.Key, closed.Key}, "is closed"},
 		{[]string{first.Key, o.p.Key + "-999"}, o.p.Key + "-999"},
-		{append([]string{first.Key}, six...), "at most 6 tasks"},
+		{append([]string{first.Key}, six...), fmt.Sprintf("at most %d tasks", maxShipTasks)},
 	} {
 		if err := o.s.CheckShipTasks(o.ctx, o.ag, o.p.Key, tc.keys); !IsInvalid(err) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: %v", tc.keys, err)

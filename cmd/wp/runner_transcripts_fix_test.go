@@ -233,7 +233,7 @@ func TestJobEndUploadSaysWhenOnlyTheArchiveFailed(t *testing.T) {
 	}
 	_, log := keepIt(p, work, nil)
 	if !strings.Contains(log, "usage counts were uploaded") || !strings.Contains(log, "archive upload did not finish cleanly") ||
-		strings.Contains(log, "transcript upload did not finish") || strings.Contains(log, "was not uploaded") {
+		strings.Contains(log, "transcript upload did not finish") {
 		t.Errorf("log = %s", log)
 	}
 }

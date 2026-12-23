@@ -93,8 +93,8 @@ func TestJobClockKeepsTheWorkLimitWithoutAWaitsFile(t *testing.T) {
 	if !ended(ctx, 3*time.Second) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("the work limit didn't end it: %v", ctx.Err())
 	}
-	if got := c.timedOutAfter(); got != "1s of work" {
-		t.Errorf("timedOutAfter = %q", got)
+	if !errors.Is(context.Cause(ctx), errWorkLimit) || c.work != time.Second {
+		t.Errorf("cause = %v, work = %v, want errWorkLimit and 1s", context.Cause(ctx), c.work)
 	}
 	if log := run.out.Tail(); !strings.Contains(log, "count as work") {
 		t.Errorf("the log doesn't say waits count as work: %q", log)

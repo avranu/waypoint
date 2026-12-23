@@ -250,8 +250,8 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		"PR_841_BODY",
 		"fallbackCLI()",
 		"openLLMsBarCLI()",
-		"PR #845 Diff:",
-		"PR #841 Diff:",
+		"#845",
+		"#841",
 		"internal/core/babysit.go",
 		iss2.Key + " (PR #841) follows " + iss1.Key + " (PR #845)",
 	} {
@@ -268,7 +268,7 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(rdHold.Reasons, "; "), "PR overlap reconciliation") {
+	if rdHold.Ready || !strings.Contains(strings.Join(rdHold.Reasons, "; "), "overlap") {
 		t.Errorf("expected readinessFor to hold #845 during active overlap reconciliation, got %v", rdHold.Reasons)
 	}
 

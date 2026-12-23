@@ -121,7 +121,7 @@ func TestObjectiveAPIProposeConfirmAndSteer(t *testing.T) {
 	if code, b := person.do("POST", goPath+"?format=text", map[string]any{"action": core.ObjectiveRetry}); code != 200 || !strings.Contains(string(b), task.Key) {
 		t.Logf("text answer: %d %s", code, b)
 	}
-	if code := person.json("POST", goPath, map[string]any{"action": core.ObjectiveEnd}, &ob); code != 200 || ob.State != core.ObjectiveEnded || !strings.Contains(ob.EndedWhy, "ended by") {
+	if code := person.json("POST", goPath, map[string]any{"action": core.ObjectiveEnd}, &ob); code != 200 || ob.State != core.ObjectiveEnded || !strings.Contains(ob.EndedWhy, "robin") {
 		t.Fatalf("a person's end: %d %s %q", code, ob.State, ob.EndedWhy)
 	}
 	if code := person.json("GET", path, nil, &got); code != 200 || got.State != core.ObjectiveEnded || got.Health != "ended" || got.Judge != ob.Judge || got.KeepPassing[0] != "go test ./..." {
@@ -268,7 +268,7 @@ func TestObjectiveAPIDiagnoseRecords(t *testing.T) {
 		t.Fatalf("take: %d %s", code, b)
 	}
 	code, b := agent.do("POST", path+"/diagnose?format=text", map[string]any{"text": "Noise: runs vary more than a round moves them."})
-	if code != 200 || !strings.Contains(string(b), "Noise: runs vary") || !strings.Contains(string(b), "diagnosis") {
+	if code != 200 || !strings.Contains(string(b), "Noise: runs vary") {
 		t.Fatalf("an agent's diagnosis as text: %d %s", code, b)
 	}
 	if code := person.json("GET", path, nil, &got); code != 200 || got.Diagnosis == nil || !strings.HasPrefix(got.Diagnosis.Text, "Noise:") || got.Diagnosis.By != "anthropic/claude-opus-5-5" {

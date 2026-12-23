@@ -82,7 +82,7 @@ func TestBabysitTriagesCompileClaims(t *testing.T) {
 	be.ci("8888888bbbb", CheckSuccess)
 	be.step()
 	c := be.comment("501")
-	if c.Verdict != VerdictRejected || !c.Dealt || !strings.Contains(c.Note, "it builds: `ci / test` passed on 8888888") {
+	if c.Verdict != VerdictRejected || !c.Dealt || !strings.Contains(c.Note, "it builds") || !strings.Contains(c.Note, "ci / test") || !strings.Contains(c.Note, "8888888") {
 		t.Fatalf("compile claim on a green head = %+v", c)
 	}
 	if n := len(be.jobs()); n != 1 {

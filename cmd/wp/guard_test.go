@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -591,11 +592,11 @@ func TestGuardBashRules(t *testing.T) {
 func TestGuardMessages(t *testing.T) {
 	g, _ := guardTestSite(t)
 	h := g.bashHit(`apt-get install -y jq`)
-	if h == nil {
-		t.Fatal("not refused")
+	if h == nil || h.rule != ruleInstall {
+		t.Fatalf("not refused as %s: %+v", ruleInstall, h)
 	}
 	msg := h.message()
-	for _, w := range []string{"Waypoint guard", "WP-ADR10", "installing software", "apt-get install -y jq", "wp request run", "wp release"} {
+	for _, w := range []string{"WP-ADR10", "apt-get install -y jq", "wp request run", "wp release"} {
 		if !strings.Contains(msg, w) {
 			t.Errorf("message %q lacks %q", msg, w)
 		}
@@ -675,8 +676,11 @@ func TestGuardHook(t *testing.T) {
 	}
 	t.Setenv("WP_TASK", "WP-1")
 	out := run("Bash", bash)
-	if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "running as root") {
-		t.Errorf("task session: %q", out)
+	var denyOut struct {
+		H map[string]string `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out), &denyOut); err != nil || denyOut.H["permissionDecision"] != "deny" || !strings.Contains(denyOut.H["permissionDecisionReason"], "running as root") {
+		t.Errorf("task session: %q (%v)", out, err)
 	}
 	if got := run("Bash", map[string]any{"command": "go test ./..."}); got != "" {
 		t.Errorf("ordinary command refused: %s", got)
@@ -702,8 +706,9 @@ func TestGuardHook(t *testing.T) {
 		`,"tool_input":{"file_path":".claude/settings.json","content":"` + strings.Repeat("x", 4<<20+200) + `"}}`
 	var refused bytes.Buffer
 	hookClaudeGuard(c, strings.NewReader(big), &refused)
-	if !strings.Contains(refused.String(), `"permissionDecision":"deny"`) || !strings.Contains(refused.String(), "over 4 MB") {
-		t.Errorf("an oversize call was let through: %.200q", refused.String())
+	denyOut.H = nil
+	if err := json.Unmarshal(refused.Bytes(), &denyOut); err != nil || denyOut.H["permissionDecision"] != "deny" || !strings.Contains(denyOut.H["permissionDecisionReason"], fmt.Sprintf("over %d MB", guardInputMax/(1<<20))) {
+		t.Errorf("an oversize call was let through: %.200q (%v)", refused.String(), err)
 	}
 	refused.Reset()
 	hookClaudeGuard(c, strings.NewReader("not json"), &refused)

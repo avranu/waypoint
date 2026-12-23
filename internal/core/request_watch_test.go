@@ -60,7 +60,7 @@ func TestRequestClosesWhenItsPullRequestMerges(t *testing.T) {
 	if res := be.hookAs("Stop"); res.Text != "" {
 		t.Fatalf("the agent was woken: %q", res.Text)
 	}
-	if res := be.hookAs("UserPromptSubmit"); !strings.Contains(res.Text, "Closed automatically") {
+	if res := be.hookAs("UserPromptSubmit"); !strings.Contains(res.Text, r.Ref) || be.request(r.ID).DeliveredAt == nil {
 		t.Fatalf("not bundled: %q", res.Text)
 	}
 }

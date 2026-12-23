@@ -684,15 +684,15 @@ func TestPipelineSimulateRunsResetExportAndAlarmsCLI(t *testing.T) {
 		t.Fatalf("unexpected simulate request payload: %+v", gotSim)
 	}
 	for _, want := range []string{
-		"Pipeline Simulation [WP] scope=org/app source=draft stakes=high round=1 author=agent",
-		"domains=[api_security, frontend_ui]",
-		"[RUN ] git_sync",
-		"[block] secrets",
-		"[RUN ] tests",
-		"[SKIP] improve",
-		"model=haiku->sonnet",
-		"families=[grok,gemini,claude]",
-		"(families may be skipped at run time)",
+		"WP", "scope=org/app", "source=draft", "stakes=high", "round=1", "author=agent",
+		"api_security", "frontend_ui",
+		"RUN", "git_sync",
+		"block", "secrets",
+		"tests",
+		"SKIP", "improve",
+		"haiku->sonnet",
+		"grok,gemini,claude",
+		"families may be skipped at run time",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("simulate output missing %q:\n%s", want, out.String())

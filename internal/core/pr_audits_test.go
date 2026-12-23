@@ -238,7 +238,7 @@ func TestPRAuditFindingsAreRoundWork(t *testing.T) {
 	if len(be.jobs()) != 0 || b.Round != 0 || b.State != BabysitWaitingReview || !strings.Contains(b.Wait, "audit #") || be.pr(7).State == "merged" {
 		t.Fatalf("while the audit runs: %+v jobs %v", b, be.jobs())
 	}
-	if r := be.reasons(7); !strings.Contains(r, "waiting for audit #") {
+	if r := be.reasons(7); !strings.Contains(r, "audit #"+itoa64(be.auditID())) {
 		t.Errorf("reasons while it runs: %q", r)
 	}
 	id := be.auditID()

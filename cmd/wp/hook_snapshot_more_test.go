@@ -358,7 +358,8 @@ func TestSnapshotCapsLongListsSoTheRestSurvives(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
 	writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model": "opus"}`)
 	writeFile(t, filepath.Join(home, ".claude.json"), `{"mcpServers": {"fs": {}}}`)
-	for i := 0; i < 3000; i++ {
+	const totalSkills = 3000
+	for i := 0; i < totalSkills; i++ {
 		if err := os.MkdirAll(filepath.Join(home, ".claude", "skills", fmt.Sprintf("a-rather-long-skill-name-%04d", i)), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -369,7 +370,7 @@ func TestSnapshotCapsLongListsSoTheRestSurvives(t *testing.T) {
 	}
 	inv := invOf(t, sn)
 	if len(inv.Skills["user"]) != snapshotMaxNames || inv.Skills["user"][0] != "a-rather-long-skill-name-0000" || sn.Missing["inventory.skills.user.truncated"] == "" ||
-		!strings.Contains(sn.Missing["inventory.skills.user.truncated"], "2800") {
+		!strings.Contains(sn.Missing["inventory.skills.user.truncated"], strconv.Itoa(totalSkills-snapshotMaxNames)) {
 		t.Errorf("skills: %d listed, %q", len(inv.Skills["user"]), sn.Missing["inventory.skills.user.truncated"])
 	}
 	if inv.Env["CLAUDE_CODE_ENTRYPOINT"] != "cli" || inv.Settings[0].Keys["model"] != "opus" || len(inv.MCP["user"]) != 1 {

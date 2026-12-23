@@ -53,7 +53,7 @@ func TestRunnerRestartsOnTheServersReleaseAnotherWpInstalled(t *testing.T) {
 	if exe, _ := u.step(); exe != "" {
 		t.Fatalf("busy: restart %q", exe)
 	}
-	if u.p.updatedTo != "v1.2.0" || !strings.Contains(u.out.String(), "Another wp put wp v1.2.0 at "+u.exe) {
+	if u.p.updatedTo != "v1.2.0" || !strings.Contains(u.out.String(), u.exe) || !strings.Contains(u.out.String(), "v1.2.0") {
 		t.Fatalf("the disk wasn't looked at: updatedTo %q\n%s", u.p.updatedTo, u.out.String())
 	}
 	u.busy(0)
@@ -104,7 +104,7 @@ func TestServerBackOnTheRunnersReleasePutsTheDiskBack(t *testing.T) {
 	if len(wants) != 1 || wants[0] != "v1.1.0" {
 		t.Fatalf("downloads %v, want the running release put back", wants)
 	}
-	if u.p.updatedTo != "" || !strings.Contains(u.out.String(), "Put wp v1.1.0 back at "+u.exe) {
+	if u.p.updatedTo != "" || !strings.Contains(u.out.String(), u.exe) || !strings.Contains(u.out.String(), "v1.1.0") {
 		t.Fatalf("updatedTo %q\n%s", u.p.updatedTo, u.out.String())
 	}
 	u.busy(0)

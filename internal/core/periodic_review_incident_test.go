@@ -209,7 +209,7 @@ func TestPeriodicReviewIncidentTriggerCooldownAndRecovery(t *testing.T) {
 		t.Fatal("expected incident review job on runner")
 	}
 	jobIn := agentJobOf(t, work1.Job)
-	if !strings.Contains(jobIn.Prompt, "automatic incident-triggered admin review") ||
+	if !strings.Contains(strings.ToLower(jobIn.Prompt), "incident") ||
 		!strings.Contains(jobIn.Prompt, "#822") ||
 		!strings.Contains(jobIn.Prompt, "NEVER bypass merge gates") {
 		t.Fatalf("incident prompt missing required context/rules:\n%s", jobIn.Prompt)
@@ -830,7 +830,7 @@ func TestPeriodicReviewUrgentPRStallCountsOnlyWhatHolds(t *testing.T) {
 			t.Errorf("PR #%d reason = %q, want %q (%+v)", num, got[num].Reason, want, got[num])
 		}
 	}
-	if d := got[909].Detail; !strings.HasPrefix(d, "1 unaddressed review comment(s) ") {
+	if d := got[909].Detail; !strings.HasPrefix(d, "1 unaddressed ") {
 		t.Errorf("PR #909 detail = %q, want the one comment still owed, not the waived nitpick", d)
 	}
 	if st := got[909]; st.GateOpen != 1 {

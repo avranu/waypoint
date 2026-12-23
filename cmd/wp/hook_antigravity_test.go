@@ -39,8 +39,30 @@ func TestInstallAntigravityHooksLifecycle(t *testing.T) {
 	if root["user-safety"] == nil || root["waypoint"] == nil {
 		t.Fatalf("missing keys: %+v", root)
 	}
-	if !strings.Contains(string(raw), "/opt/bin/wp hook run --harness antigravity --kind pre-tool") ||
-		!strings.Contains(string(raw), `"matcher": "*"`) {
+	var wpCfg struct {
+		PreToolUse []struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"PreToolUse"`
+	}
+	wpRaw, _ := json.Marshal(root["waypoint"])
+	if err := json.Unmarshal(wpRaw, &wpCfg); err != nil {
+		t.Fatalf("invalid waypoint hooks: %v\n%s", err, raw)
+	}
+	foundPreTool := false
+	for _, entry := range wpCfg.PreToolUse {
+		if entry.Matcher != "*" {
+			continue
+		}
+		for _, h := range entry.Hooks {
+			if strings.Contains(h.Command, "/opt/bin/wp hook run --harness antigravity --kind pre-tool") {
+				foundPreTool = true
+			}
+		}
+	}
+	if !foundPreTool {
 		t.Errorf("unexpected hooks.json:\n%s", raw)
 	}
 

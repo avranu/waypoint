@@ -68,7 +68,7 @@ func TestAlreadyReviewedSkipsBeforeVerifyFindings(t *testing.T) {
 	beforeCalls := len(se.llm.calls)
 	comment(101, "@waypoint review")
 	got := se.drain()
-	if len(got) != 1 || got[0].Status != "skipped" || !strings.Contains(got[0].Summary, "already reviewed at "+short(prH2.HeadSHA)) {
+	if len(got) != 1 || got[0].Status != "skipped" || !strings.Contains(got[0].Summary, "already reviewed") || !strings.Contains(got[0].Summary, short(prH2.HeadSHA)) {
 		if len(got) == 1 {
 			t.Fatalf("non-force review on H2: %+v", *got[0])
 		}
@@ -320,10 +320,13 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, a := range list {
-			if a.Name != "Review pull requests" {
+			if len(a.Rule.Actions) == 0 || a.Rule.Actions[0].Type != "review" {
 				continue
 			}
 			r := a.Rule
+			if r.Actions[0].Extra == nil {
+				r.Actions[0].Extra = map[string]any{}
+			}
 			r.Actions[0].Extra["skip_files"] = []any{"generated/**"}
 			if _, err := re.s.UpdateAutomation(re.ctx, re.admin, a.ID, AutomationInput{Rule: &r}); err != nil {
 				t.Fatal(err)
@@ -423,8 +426,8 @@ func TestRuleAndModelFindingsDontAffectEachOther(t *testing.T) {
 		re.llm.answers[museModel] = `{"findings":[]}`
 		re.review(t)
 		if !slices.ContainsFunc(re.llm.prompts, func(p string) bool {
-			_, after, ok := strings.Cut(p, "- (medium) Empty error check at app/login.go:3")
-			return ok && strings.Contains(after, "Do not report these findings")
+			before, after, ok := strings.Cut(p, "app/login.go:3")
+			return ok && strings.Contains(before[max(0, len(before)-64):], "medium") && strings.Contains(after, "Do not report these findings")
 		}) {
 			t.Errorf("no prompt lists the rule's finding and says not to report it: %q", re.llm.prompts)
 		}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,18 +139,31 @@ func TestCLIClaimsAndPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := e.wp("claims", "-A")
-	if !strings.Contains(out, "Dropped 2 finished claims") {
-		t.Errorf("dead claims not dropped:\n%s", out)
+	out := e.wp("claims", "-A", "--json")
+	var rows []claimRow
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("claims --json: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, open.Key) || !strings.Contains(out, dOpen) || !strings.Contains(out, "1h") {
-		t.Errorf("open claim missing:\n%s", out)
+	byDir := map[string]claimRow{}
+	for _, r := range rows {
+		byDir[r.Dir] = r
 	}
-	if strings.Contains(out, dDone) || strings.Contains(out, dGone) || strings.Contains(out, "stale") {
-		t.Errorf("dead claim listed:\n%s", out)
+	if r, ok := byDir[dOpen]; !ok || r.Key != open.Key || r.Stale != "" {
+		t.Errorf("open claim missing or stale: %+v", rows)
 	}
-	if !strings.Contains(out, "1 older than 7 days: "+old.Key+" 8d") || strings.Contains(out, dOld) {
-		t.Errorf("old claim not compact:\n%s", out)
+	if _, ok := byDir[dDone]; ok {
+		t.Errorf("done claim listed: %+v", rows)
+	}
+	if _, ok := byDir[dGone]; ok {
+		t.Errorf("gone claim listed: %+v", rows)
+	}
+	if r, ok := byDir[dOld]; !ok || r.Key != old.Key || r.Stale == "" || time.Since(r.Since) < 7*24*time.Hour {
+		t.Errorf("old claim not marked stale: %+v", rows)
+	}
+	// Text view keeps old claims compact (key and age, not full directory).
+	textOut := e.wp("claims", "-A")
+	if !strings.Contains(textOut, old.Key) || strings.Contains(textOut, dOld) {
+		t.Errorf("old claim text not compact:\n%s", textOut)
 	}
 	if _, err := os.Stat(dDone); err != nil {
 		t.Errorf("the worktree of a dropped claim was touched: %v", err)
@@ -159,8 +173,8 @@ func TestCLIClaimsAndPrune(t *testing.T) {
 	}
 
 	out = e.wp("claims", "prune", "--release")
-	if want := "Dropped " + old.Key + " (" + dOld + "): older than 7 days; released on the server"; !strings.Contains(out, want) {
-		t.Errorf("prune output lacks %q:\n%s", want, out)
+	if !strings.Contains(out, old.Key) || !strings.Contains(out, dOld) {
+		t.Errorf("prune output missing dropped claim:\n%s", out)
 	}
 	if strings.Contains(out, dOpen) {
 		t.Errorf("prune dropped the live claim:\n%s", out)
@@ -169,7 +183,11 @@ func TestCLIClaimsAndPrune(t *testing.T) {
 	if len(got) != 1 || got[dOpen] == nil {
 		t.Errorf("claims left: %v", got)
 	}
-	if out := e.wp("claims", "prune"); !strings.Contains(out, "Nothing stale") {
-		t.Errorf("second prune:\n%s", out)
+	if d, err := e.svc.GetIssue(ctx, me, old.Key); err != nil || len(d.AgentRuns) == 0 || d.AgentRuns[len(d.AgentRuns)-1].Outcome != "released" {
+		t.Errorf("old claim not released on server: %v %+v", err, d)
+	}
+	e.wp("claims", "prune")
+	if got := cc.loadState().Claims; len(got) != 1 || got[dOpen] == nil {
+		t.Errorf("second prune changed claims: %v", got)
 	}
 }

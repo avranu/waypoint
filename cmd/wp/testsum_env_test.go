@@ -43,7 +43,7 @@ func TestTestEnvKeepsWhatItIsTold(t *testing.T) {
 	if !slices.Equal(dropped, []string{"FORGEJO_TOKEN", "OPENAI_API_KEY"}) {
 		t.Errorf("dropped once each, sorted: %q", dropped)
 	}
-	if n := withheldNote([]string{"A_TOKEN", "B_TOKEN"}); !strings.HasPrefix(n, "It ran without A_TOKEN, B_TOKEN (") || !strings.Contains(n, "--keep-env NAME") {
+	if n := withheldNote([]string{"A_TOKEN", "B_TOKEN"}); !strings.Contains(n, "A_TOKEN") || !strings.Contains(n, "B_TOKEN") || !strings.Contains(n, "--keep-env NAME") {
 		t.Errorf("note = %q", n)
 	}
 	if withheldNote(nil) != "" {
@@ -61,11 +61,11 @@ func TestTestsumKeepsSecretsOutOfTheCommand(t *testing.T) {
 	pass := `printf '{"Action":"pass","Package":"p","Test":"T","Elapsed":0}\n{"Action":"pass","Package":"p","Elapsed":1}\n'`
 	check := `[ -z "${WP1065_TEST_TOKEN:-}" ] && [ "$WP1065_PLAIN" = plain ] || exit 9; ` + pass
 	var out, errb bytes.Buffer
-	if code := run([]string{"testsum", "--", "sh", "-c", check}, &out, &errb); code != 0 || strings.Contains(out.String(), "ran without") {
+	if code := run([]string{"testsum", "--", "sh", "-c", check}, &out, &errb); code != 0 || strings.Contains(out.String(), "WP1065_TEST_TOKEN") {
 		t.Errorf("secret reached the command, or a pass printed the note: %d %q %q", code, out.String(), errb.String())
 	}
 	out.Reset()
-	if code := run([]string{"testsum", "--", "sh", "-c", "exit 4"}, &out, &errb); code != 1 || !strings.Contains(out.String(), "It ran without ") || !strings.Contains(out.String(), "WP1065_TEST_TOKEN") {
+	if code := run([]string{"testsum", "--", "sh", "-c", "exit 4"}, &out, &errb); code != 1 || !strings.Contains(out.String(), "WP1065_TEST_TOKEN") {
 		t.Errorf("failing run should name what it ran without: %d %q", code, out.String())
 	}
 	out.Reset()

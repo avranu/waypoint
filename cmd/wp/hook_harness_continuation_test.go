@@ -138,8 +138,11 @@ func TestAntigravityContinuationBounds(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if out := pre(sidLegacy, "/wp btw legacy", 1); !strings.Contains(out, "noted") {
+	if out := pre(sidLegacy, "/wp btw legacy", 1); !strings.Contains(out, `"terminationBehavior":"terminate"`) {
 		t.Fatalf("legacy timestampless continuation swallowed /wp btw: %s", out)
+	}
+	if notes := newC().loadState().Notes[sidLegacy]; len(notes) != 1 || notes[0].Text != "legacy" {
+		t.Fatalf("legacy /wp btw note not stored: %+v", notes)
 	}
 	pre(sidLegacy, "anything", 1)
 	if got := count(sidLegacy); got != 1 {

@@ -543,7 +543,7 @@ func TestPeriodicReviewSchedulerQuietAndIdempotency(t *testing.T) {
 	if len(runs4) != 2 || runs4[0].Status != periodicreview.StatusQuiet || runs4[0].PeriodKey != "2026-10-05" {
 		t.Fatalf("quiet retry did not land as a new attempt: %+v", runs4)
 	}
-	if runs4[1].ID != runs2[0].ID || runs4[1].Status != periodicreview.StatusFailed || runs4[1].Error != "no runner" {
+	if runs4[1].ID != runs2[0].ID || runs4[1].Status != periodicreview.StatusFailed || runs4[1].Error != ErrNoRunner.Error() {
 		t.Fatalf("retry erased the failed run's history: %+v", runs4[1])
 	}
 

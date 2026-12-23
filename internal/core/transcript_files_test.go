@@ -3,7 +3,6 @@ package core
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -64,8 +63,12 @@ func TestMissingTranscriptFilesAreReported(t *testing.T) {
 	}
 	e.setClock(e.clockNow().Add(25 * time.Hour))
 	e.s.CheckCollectorHealth(e.ctx)
-	if p := archiveProblem(t, e); !strings.Contains(p, "2 stored transcript pieces are missing on disk") {
-		t.Errorf("problem: %q", p)
+	var missing int64
+	if err := e.s.db.R.QueryRow(`SELECT missing FROM transcript_totals WHERE id = 1`).Scan(&missing); err != nil || missing != 2 {
+		t.Errorf("missing = %d %v, want 2", missing, err)
+	}
+	if p := archiveProblem(t, e); p != transcriptMissingProblem(2) {
+		t.Errorf("problem: %q, want %q", p, transcriptMissingProblem(2))
 	}
 	var n int
 	if err := e.s.db.R.QueryRow(`SELECT pieces FROM transcript_totals WHERE id = 1`).Scan(&n); err != nil || n != 3 {
@@ -76,8 +79,11 @@ func TestMissingTranscriptFilesAreReported(t *testing.T) {
 	}
 	e.setClock(e.clockNow().Add(25 * time.Hour))
 	e.s.CheckCollectorHealth(e.ctx)
-	if p := archiveProblem(t, e); p != "1 stored transcript piece is missing on disk" {
-		t.Errorf("problem: %q", p)
+	if err := e.s.db.R.QueryRow(`SELECT missing FROM transcript_totals WHERE id = 1`).Scan(&missing); err != nil || missing != 1 {
+		t.Errorf("missing = %d %v, want 1", missing, err)
+	}
+	if p := archiveProblem(t, e); p != transcriptMissingProblem(1) {
+		t.Errorf("problem: %q, want %q", p, transcriptMissingProblem(1))
 	}
 }
 

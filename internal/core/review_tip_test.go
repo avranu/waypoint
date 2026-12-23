@@ -120,8 +120,13 @@ func TestShipRoundHeldToTheReviewedHead(t *testing.T) {
 		e.s.Wait()
 		var id int64
 		_ = e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&id)
-		if _, err := e.s.MergePR(e.ctx, e.admin, id, MergeInput{WhenReady: true, Head: tipPushed}); err == nil || !strings.Contains(err.Error(), "not armed") {
+		var beforeArmed, afterArmed *int64
+		_ = e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, id).Scan(&beforeArmed)
+		if _, err := e.s.MergePR(e.ctx, e.admin, id, MergeInput{WhenReady: true, Head: tipPushed}); !IsInvalid(err) || !strings.Contains(err.Error(), short(tipPushed)) {
 			t.Fatalf("an arm pinned to another head = %v", err)
+		}
+		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, id).Scan(&afterArmed); err != nil || (beforeArmed == nil) != (afterArmed == nil) || (beforeArmed != nil && *beforeArmed != *afterArmed) {
+			t.Fatalf("mismatched pin changed arm state: before=%v after=%v err=%v", beforeArmed, afterArmed, err)
 		}
 	})
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -142,12 +143,22 @@ func TestSetupDoctor(t *testing.T) {
 		t.Setenv("WAYPOINT_TOKEN", "wpt_x")
 		start := time.Now()
 		e := &env{t: t}
-		out, code := e.run("doctor", "setup")
+		out, code := e.run("doctor", "setup", "--json")
 		if took := time.Since(start); took > 10*time.Second {
 			t.Errorf("took %v", took)
 		}
-		if code != 0 || !strings.Contains(out, "warn  sign-in") {
-			t.Errorf("exit %d\n%s", code, out)
+		var checks []doctorCheck
+		if code != 0 || json.Unmarshal([]byte(out), &checks) != nil {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		found := false
+		for _, ch := range checks {
+			if ch.Name == "sign-in" && ch.State == checkWarn {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing warn sign-in check in %+v", checks)
 		}
 	})
 
@@ -210,17 +221,24 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	e := newEnv(t)
 	e.login()
 
+	checkStates := func(raw string) map[string]doctorCheck {
+		t.Helper()
+		var checks []doctorCheck
+		if err := json.Unmarshal([]byte(raw), &checks); err != nil {
+			t.Fatalf("unmarshal doctor --json: %v\n%s", err, raw)
+		}
+		m := make(map[string]doctorCheck, len(checks))
+		for _, ch := range checks {
+			m[ch.Name] = ch
+		}
+		return m
+	}
+
 	// 1. Missing hooks across all harnesses -> doctor warns on each.
-	out := e.wp("doctor", "setup")
-	for _, want := range []string{
-		"warn  hooks",
-		"warn  antigravity hooks",
-		"warn  gemini-cli hooks",
-		"warn  codex hooks",
-		"warn  opencode hooks",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in doctor output:\n%s", want, out)
+	missingChecks := checkStates(e.wp("doctor", "setup", "--json"))
+	for _, name := range []string{"hooks", "antigravity hooks", "gemini-cli hooks", "codex hooks", "opencode hooks"} {
+		if ch, ok := missingChecks[name]; !ok || ch.State != checkWarn {
+			t.Errorf("missing warn check %q in doctor output: %+v", name, missingChecks[name])
 		}
 	}
 
@@ -246,10 +264,13 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	writeJSONFile(filepath.Join(repo, ".claude", "settings.json"),
 		`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"}]}]}}`)
 
+	driftChecks := checkStates(e.wp("doctor", "setup", "--json"))
+	if ch := driftChecks["legacy hook"]; ch.State != checkWarn {
+		t.Errorf("expected warn legacy hook check, got %+v", ch)
+	}
 	driftOut := e.wp("doctor", "setup")
 	for _, want := range []string{
 		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".claude", "settings.json"),
-		"warn  legacy hook",
 		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".gemini", "config", "hooks.json"),
 		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".gemini", "settings.json"),
 		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".codex", "hooks.json"),
@@ -277,20 +298,18 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 		t.Fatalf("antigravity hooks after wp hook all:\n%s", agyHooks)
 	}
 
-	cleanOut := e.wp("doctor", "setup")
-	for _, want := range []string{
-		"ok    hooks",
-		"ok    antigravity hooks",
-		"ok    gemini-cli hooks",
-		"ok    codex hooks",
-		"(wp hook run",
-	} {
-		if !strings.Contains(cleanOut, want) {
-			t.Errorf("clean doctor missing %q in:\n%s", want, cleanOut)
+	cleanJSON := e.wp("doctor", "setup", "--json")
+	cleanChecks := checkStates(cleanJSON)
+	for _, name := range []string{"hooks", "antigravity hooks", "gemini-cli hooks", "codex hooks"} {
+		if ch, ok := cleanChecks[name]; !ok || ch.State != checkOK {
+			t.Errorf("clean doctor check %q = %+v, want ok", name, cleanChecks[name])
 		}
 	}
-	if strings.Contains(cleanOut, "protect_files.py") {
-		t.Errorf("clean doctor still mentions protect_files.py:\n%s", cleanOut)
+	if !strings.Contains(cleanChecks["hooks"].Detail, "wp hook run") {
+		t.Errorf("clean doctor hooks detail lacks wp hook run: %+v", cleanChecks["hooks"])
+	}
+	if strings.Contains(cleanJSON, "protect_files.py") {
+		t.Errorf("clean doctor still mentions protect_files.py:\n%s", cleanJSON)
 	}
 
 	// 4. Uninstalling Claude hooks also strips legacy protect_files.py entries

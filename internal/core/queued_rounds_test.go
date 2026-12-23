@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -176,14 +177,15 @@ func TestBabysitWaitSaysQueuedRound(t *testing.T) {
 	be.step()
 	b := be.babysit()
 	at := be.clockNow().UTC().Format("15:04")
-	if want := "round 1: queued, waiting for the runner since " + at + " UTC (next in line; job #"; b.State != BabysitWorking || !strings.Contains(b.Wait, want) {
-		t.Fatalf("wait %q, want it to contain %q", b.Wait, want)
+	jobTok := fmt.Sprintf("job #%d", job)
+	if b.State != BabysitWorking || !IsQueuedRoundWait(b.Wait) || !strings.Contains(b.Wait, at) || !strings.Contains(b.Wait, jobTok) {
+		t.Fatalf("wait %q, want queued round wait since %s for %s", b.Wait, at, jobTok)
 	}
 	be.enqueue(be.admin, RunnerJobInput{Kind: JobCommand, Input: cmdInput("a", "/work")})
 	runners, _ := be.s.ownerRunners(be.ctx, be.admin.User.ID)
 	be.env.poll(be.admin, runners[0], RunnerPoll{})
 	be.step()
-	if b = be.babysit(); !strings.Contains(b.Wait, "an agent is on it (job #") {
+	if b = be.babysit(); IsQueuedRoundWait(b.Wait) || b.JobID != job || !strings.Contains(b.Wait, jobTok) {
 		t.Errorf("after a runner took the round: %q (job %d)", b.Wait, job)
 	}
 }
@@ -278,8 +280,11 @@ func TestDoctorBottleneckRunner(t *testing.T) {
 	doctorBottleneck(d)
 	bn := d.Bottleneck
 	if bn.Kind != "runner" || bn.Repo != "acme/app" ||
-		bn.Summary != "The runner: acme/app's front #12 has had a round queued since 09:30 UTC (10m): laptop runs 1 job at once; it is running a babysit round" ||
-		len(bn.Evidence) != 1 || bn.Evidence[0] != "3 pull requests wait behind it" {
+		!strings.Contains(bn.Summary, "#12") ||
+		!strings.Contains(bn.Summary, "09:30") ||
+		!strings.Contains(bn.Summary, "10m") ||
+		!strings.Contains(bn.Summary, "laptop runs 1 job at once; it is running a babysit round") ||
+		len(bn.Evidence) != 1 || !strings.Contains(bn.Evidence[0], "3 pull requests") {
 		t.Errorf("bottleneck = %+v", bn)
 	}
 	d = &CIDoctor{Lines: []CILine{line(120)}}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -53,7 +54,7 @@ func TestCIBoardTextShort(t *testing.T) {
 	b.Running = []core.CIJob{{CIRef: b.Runs[0].CIRef, Name: "backend"}}
 
 	out := ciBoardText(b, "", "APP", false)
-	for _, want := range []string{"Pool: 2/4 slots busy, 5 queued", "8 runs", "me/app ci.yml #8", "+2 more (-v)", "runner3 1/2 DISK FULL"} {
+	for _, want := range []string{"Pool: 2/4 slots busy, 5 queued", "8 runs", "me/app ci.yml #8", fmt.Sprintf("+%d more (-v)", 8-ciShortRuns), "runner3 1/2 DISK FULL"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -63,7 +64,7 @@ func TestCIBoardTextShort(t *testing.T) {
 			t.Errorf("short output has %q:\n%s", not, out)
 		}
 	}
-	if n := strings.Count(out, "\n"); n > 12 {
+	if n := strings.Count(out, "\n"); n > ciShortRuns+6 {
 		t.Errorf("%d lines:\n%s", n, out)
 	}
 	if out := ciBoardText(b, "", "NONE", false); !strings.Contains(out, "Nothing of yours is running or queued.") {

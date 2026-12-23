@@ -33,7 +33,7 @@ func TestGatewayFromEnv(t *testing.T) {
 	if err != nil || g.BaseURL != "https://old.example" || g.APIKey != "k0" || g.Extensions != nil || !g.Legacy {
 		t.Fatalf("old names = %+v %v", g, err)
 	}
-	if len(n) != 2 || !strings.Contains(n[0], "OPENLLMS_API_KEY is read as LLM_GATEWAY_API_KEY") {
+	if len(n) != 2 || !strings.Contains(n[0], "OPENLLMS_API_KEY") || !strings.Contains(n[0], "LLM_GATEWAY_API_KEY") {
 		t.Errorf("notices = %q", n)
 	}
 	g, n, _ = read(map[string]string{"LLM_GATEWAY_API_KEY": "k1", "OPENLLMS_API_KEY": "k0", "OPENLLMS_BASE_URL": "https://old.example", "LLM_GATEWAY_EXTENSIONS": "key"})

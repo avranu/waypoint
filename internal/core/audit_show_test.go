@@ -60,7 +60,7 @@ func TestAuditPastTheGuardSaysSo(t *testing.T) {
 	claim := ae.take()
 	ae.finish(claim.ID, "done", auditResult("Read it.", lowFindings(findingsGuard+3)...), "")
 	got := ae.audit(a.ID)
-	if len(got.Findings) != findingsGuard || !strings.Contains(got.Summary, "The answer held 103 findings; 100 are kept") || !strings.Contains(got.Summary, "3 were cut") {
+	if len(got.Findings) != findingsGuard || !strings.Contains(got.Summary, fmt.Sprintf("%d", findingsGuard+3)) || !strings.Contains(got.Summary, fmt.Sprintf("%d", findingsGuard)) || !strings.Contains(got.Summary, "3 were cut") {
 		t.Errorf("%d findings, summary %q", len(got.Findings), got.Summary)
 	}
 }

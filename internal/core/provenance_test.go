@@ -318,7 +318,7 @@ func TestPageCodes(t *testing.T) {
 		t.Errorf("PL1 (the moved page's old code) -> %d, %v", id, err)
 	}
 	mk(e.admin, ul.Key, "APP's own PL13", "plan")
-	if _, err := e.s.ResolvePage(e.ctx, e.admin, "PL13", ""); err == nil || !strings.Contains(err.Error(), "several projects") {
+	if _, err := e.s.ResolvePage(e.ctx, e.admin, "PL13", ""); !IsInvalid(err) || !strings.Contains(err.Error(), ul.Key) || !strings.Contains(err.Error(), rd.Key) {
 		t.Errorf("PL13 is in both projects now: %v", err)
 	}
 	if id, _ := e.s.ResolvePage(e.ctx, e.admin, "PL13", rd.Key); id != r.ID {
@@ -507,7 +507,7 @@ func TestLooseReferences(t *testing.T) {
 		e.issue(e.admin, IssueInput{Project: "AB", Title: "a"})
 	}
 	e.issue(e.admin, IssueInput{Project: "AB2", Title: "b"})
-	if _, err := e.s.GetIssue(e.ctx, e.admin, "AB21"); err == nil || !strings.Contains(err.Error(), "add the dash") {
+	if _, err := e.s.GetIssue(e.ctx, e.admin, "AB21"); !IsInvalid(err) || !strings.Contains(err.Error(), "AB-21") || !strings.Contains(err.Error(), "AB2-1") {
 		t.Errorf("AB21 should be ambiguous: %v", err)
 	}
 	pg, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Title: str("Plan"), Category: str("plan"), Project: Some("APP")})

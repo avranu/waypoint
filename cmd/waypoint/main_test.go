@@ -166,49 +166,60 @@ func TestChatURL(t *testing.T) {
 // temporary Fable escalation ends, says nothing when it is off, and warns of a
 // value it can't read, which turns it off (WP-2405).
 func TestFableEscalateUntilEnvWiring(t *testing.T) {
-	const on, bad = "temporary Fable escalation of complex Claude runner jobs", "WAYPOINT_FABLE_ESCALATE_UNTIL isn't"
-	for val, want := range map[string]struct{ has, not string }{
-		"2099-01-01T00:00:00Z": {"until=2099-01-01T00:00:00.000Z", bad},
-		"off":                  {"", on},
-		"not-a-date":           {bad, on},
-	} {
-		t.Run(val, func(t *testing.T) {
-			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
-			t.Setenv("WAYPOINT_FABLE_ESCALATE_UNTIL", val)
-			var logs strings.Builder
-			_, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = d.Close() }()
-			if out := logs.String(); !strings.Contains(out, want.has) || strings.Contains(out, want.not) || strings.Count(out, bad) > 1 {
-				t.Errorf("logged %q, want %q and not %q", out, want.has, want.not)
-			}
-		})
-	}
+	checkEscalateUntilEnvWiring(t, "WAYPOINT_FABLE_ESCALATE_UNTIL", "fable")
 }
 
 // WAYPOINT_NEON_ESCALATE_UNTIL reaches the server independently of Fable: it
 // says at start when the temporary pre-reset Neon escalation ends, says nothing
 // when it is off, and warns of a value it can't read, which turns it off (WP-2500).
 func TestNeonEscalateUntilEnvWiring(t *testing.T) {
-	const on, bad = "temporary pre-reset Neon escalation of complex Claude runner jobs", "WAYPOINT_NEON_ESCALATE_UNTIL isn't"
-	for val, want := range map[string]struct{ has, not string }{
-		"2099-01-01T00:00:00Z": {"until=2099-01-01T00:00:00.000Z", bad},
-		"off":                  {"", on},
-		"not-a-date":           {bad, on},
-	} {
+	checkEscalateUntilEnvWiring(t, "WAYPOINT_NEON_ESCALATE_UNTIL", "neon")
+}
+
+func checkEscalateUntilEnvWiring(t *testing.T, envKey, modelWord string) {
+	t.Helper()
+	hasEscalationLog := func(out string) bool {
+		for line := range strings.SplitSeq(out, "\n") {
+			low := strings.ToLower(line)
+			if strings.Contains(low, modelWord) && strings.Contains(low, "escalation") && strings.Contains(line, "level=INFO") {
+				return true
+			}
+		}
+		return false
+	}
+	hasWarnForKey := func(out, val string) int {
+		n := 0
+		for line := range strings.SplitSeq(out, "\n") {
+			if strings.Contains(line, "level=WARN") && strings.Contains(line, envKey) && strings.Contains(line, "value="+val) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, val := range []string{"2099-01-01T00:00:00Z", "off", "not-a-date"} {
 		t.Run(val, func(t *testing.T) {
 			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
-			t.Setenv("WAYPOINT_NEON_ESCALATE_UNTIL", val)
+			t.Setenv(envKey, val)
 			var logs strings.Builder
 			_, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = d.Close() }()
-			if out := logs.String(); !strings.Contains(out, want.has) || strings.Contains(out, want.not) || strings.Count(out, bad) > 1 {
-				t.Errorf("logged %q, want %q and not %q", out, want.has, want.not)
+			out := logs.String()
+			switch val {
+			case "2099-01-01T00:00:00Z":
+				if !hasEscalationLog(out) || !strings.Contains(out, "until=2099-01-01T00:00:00.000Z") || strings.Contains(out, envKey) {
+					t.Errorf("logged %q, want %s escalation info with until=2099-01-01T00:00:00.000Z and no %s warning", out, modelWord, envKey)
+				}
+			case "off":
+				if hasEscalationLog(out) || strings.Contains(out, envKey) {
+					t.Errorf("logged %q, want no %s escalation info or %s warning", out, modelWord, envKey)
+				}
+			case "not-a-date":
+				if hasEscalationLog(out) || hasWarnForKey(out, val) != 1 {
+					t.Errorf("logged %q, want exactly one WARN for %s=%s and no escalation info", out, envKey, val)
+				}
 			}
 		})
 	}

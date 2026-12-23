@@ -619,7 +619,7 @@ func TestBabysitQueuedRoundDeferredAtClaimAndWithdrawn(t *testing.T) {
 		if why, _ := queued(babysitJobID); !strings.Contains(why, "agent session working on this pull request's branch") {
 			t.Fatalf("deferred babysit job waits for %q", why)
 		}
-		if why, ahead := queued(unrelated.ID); ahead != 0 || !strings.Contains(why, "This job is next.") {
+		if why, ahead := queued(unrelated.ID); ahead != 0 || !strings.Contains(strings.ToLower(why), "next") {
 			t.Fatalf("deferred babysit job counts as ahead: %d, %q", ahead, why)
 		}
 

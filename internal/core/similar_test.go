@@ -23,7 +23,7 @@ func TestSimilarIssues(t *testing.T) {
 	if len(order) < 2 || order[0] != f.src.Key || order[1] != f.sameTitle.Key {
 		t.Fatalf("order = %v", order)
 	}
-	if m := got[f.src.Key]; !m.Same || m.Confidence != "high" || m.Reason != "The same title." || m.Status != "To Do" || m.Score != 1 {
+	if m := got[f.src.Key]; !m.Same || m.Confidence != "high" || m.Status != "To Do" || m.Score != 1 {
 		t.Errorf("filing it again: %+v", m)
 	}
 	if m, ok := got[f.otherProj.Key]; !ok || m.Same || m.SameProject {

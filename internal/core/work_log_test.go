@@ -189,7 +189,7 @@ func TestWorkLogReviewRound(t *testing.T) {
 			review = e
 		}
 	}
-	if review == nil || review.Title != "Adversarial review: found 2 issues, fixed 1" || len(review.Items) != 2 || review.ReadBy == "" || !review.Pushed {
+	if review == nil || !strings.Contains(review.Title, "found 2") || !strings.Contains(review.Title, "fixed 1") || len(review.Items) != 2 || review.ReadBy == "" || !review.Pushed {
 		t.Fatalf("review entry = %+v", review)
 	}
 	stats, err := a.s.GetWorkLogStats(a.ctx, a.admin, a.p.Key, 30)
@@ -794,7 +794,7 @@ func TestHarnessPromptLeavesTheReviewJob(t *testing.T) {
 // (WP-816).
 func reviewComesAfterPerson(a *apEnv, key string, id int64) {
 	a.t.Helper()
-	if st := a.step(); st.state != StepWaiting || st.reason != WaitPrompted || st.jobID.Valid || !strings.Contains(st.detail, key+"'s adversarial review") {
+	if st := a.step(); st.state != StepWaiting || st.reason != WaitPrompted || st.jobID.Valid || !strings.Contains(st.detail, key) || !strings.Contains(strings.ToLower(st.detail), "review") {
 		a.t.Fatalf("step = %+v", st)
 	}
 	jobs := len(a.jobs)

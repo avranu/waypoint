@@ -215,7 +215,7 @@ func TestDigestKeepsCountAndPointsToTheRest(t *testing.T) {
 	if !strings.Contains(got[0], "× over ") || strings.Contains(got[0], long+"job0") {
 		t.Errorf("a long line lost its count or was not shortened: %s", got[0])
 	}
-	if !strings.Contains(got[0], "and 2 more (`wp server problems --all` lists them)") {
+	if !strings.Contains(got[0], "2 more") || !strings.Contains(got[0], "wp server problems --all") {
 		t.Errorf("the rest are not pointed to: %s", got[0])
 	}
 	for _, l := range strings.Split(got[0], "; ") {

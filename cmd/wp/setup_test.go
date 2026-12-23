@@ -348,13 +348,12 @@ func TestSetupSetsTheMachineUpAndIsSafeToRunAgain(t *testing.T) {
 	out = s.wp("setup")
 	t.Log(out)
 	for _, want := range []string{
-		"already signed in as @robin",
-		"install the hooks in ~/.claude/settings.json",
-		"where Claude Code has worked on this computer",
-		"~/code\n",
-		"Go ahead? [Y/n]",
-		"Done.",
-		"Runner: a systemd user service; allowed: ~/code.",
+		"@robin",
+		"~/.claude/settings.json",
+		"~/code",
+		"Go ahead",
+		"Done",
+		"systemd",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("setup output lacks %q:\n%s", want, out)

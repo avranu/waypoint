@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -247,9 +248,9 @@ func TestEnsureUsersRefuses(t *testing.T) {
 		want string
 	}{
 		"no spec":       {nil, "no spec"},
-		"another key":   {foreign, "this helper pins"},
+		"another key":   {foreign, sandbox.Fingerprint(r.cfg.Key)},
 		"other runner":  {r.spec(4, waypointRepo), "runner 4"},
-		"no repo":       {r.spec(3, nil), "names no repository"},
+		"no repo":       {r.spec(3, nil), "no repository"},
 		"newline in id": {r.spec(3, &sandbox.Repo{ID: "1/42\nroot", Slug: "a/b", Owner: "1/a"}), "wrongly"},
 		"colon owner":   {r.spec(3, waypointRepo, &sandbox.Repo{ID: "1/42", Slug: "a/b", Owner: "1/a:0:0"}), "wrongly"},
 	} {
@@ -419,7 +420,7 @@ func TestEnsureUsersRepos(t *testing.T) {
 	for i := range sandbox.MaxSpecRepos + 1 {
 		many = append(many, &sandbox.Repo{ID: fmt.Sprintf("1/%d", 100+i), Slug: fmt.Sprintf("o/r%d", i), Owner: "1/o"})
 	}
-	if resp := ensure(h, r.spec(3, many...)); !strings.Contains(resp.Error, "at most") {
+	if resp := ensure(h, r.spec(3, many...)); !strings.Contains(resp.Error, "at most") || !strings.Contains(resp.Error, strconv.Itoa(sandbox.MaxSpecRepos)) {
 		t.Errorf("too many: %+v", resp)
 	}
 }
@@ -474,10 +475,10 @@ func TestRemoveUser(t *testing.T) {
 	}
 	wrong := org
 	wrong.Key = "1/someone"
-	if resp := r.remove(h, wrong); !strings.Contains(resp.Error, "isn't a machine user") {
+	if resp := r.remove(h, wrong); !strings.Contains(resp.Error, wrong.Name) || !strings.Contains(resp.Error, "machine user") {
 		t.Errorf("wrong key: %+v", resp)
 	}
-	if resp := h.Handle(sandbox.Request{Op: sandbox.OpRemoveUser, Spec: r.spec(3, waypointRepo)}); !strings.Contains(resp.Error, "is for ensure_users") {
+	if resp := h.Handle(sandbox.Request{Op: sandbox.OpRemoveUser, Spec: r.spec(3, waypointRepo)}); !strings.Contains(resp.Error, sandbox.OpEnsureUsers) || !strings.Contains(resp.Error, sandbox.OpRemoveUser) {
 		t.Errorf("wrong op: %+v", resp)
 	}
 

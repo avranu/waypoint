@@ -334,7 +334,7 @@ func TestSessionStartSuppressesBloatOnRunnerJobs(t *testing.T) {
 	t.Setenv(runnerJobEnv, "")
 	replyBody.Store(`{}`)
 	interactive := sessionStartContext(t, runSessionStart(k.c, "sess-human-1", "startup"))
-	for _, want := range []string{askHint, "wp syntax", "From the agent kit", "Agent kit updated"} {
+	for _, want := range []string{sessionHint, "From the agent kit", "Agent kit updated"} {
 		if !strings.Contains(interactive, want) {
 			t.Errorf("interactive SessionStart missing %q: %q", want, interactive)
 		}

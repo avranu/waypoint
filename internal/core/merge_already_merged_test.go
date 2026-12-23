@@ -53,8 +53,11 @@ func TestArmedMergeFindingItMergedIsNotAFailure(t *testing.T) {
 	if got.armedNote != "" {
 		t.Errorf("armed_note = %q for a pull request that merged", got.armedNote)
 	}
-	if out := logs.String(); strings.Contains(out, "merge when ready") {
-		t.Errorf("warned of a merge that happened:\n%s", out)
+	for _, line := range strings.Split(logs.String(), "\n") {
+		low := strings.ToLower(line)
+		if strings.Contains(line, "level=WARN") && (strings.Contains(low, "merge") || strings.Contains(low, "arm")) {
+			t.Errorf("warned of a merge that happened:\n%s", line)
+		}
 	}
 }
 

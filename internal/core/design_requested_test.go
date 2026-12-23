@@ -30,10 +30,10 @@ func TestDesignRequestedByAPerson(t *testing.T) {
 	if !n.Approved || n.Requested == nil || n.Requested.Issue != mine.Key || n.Requested.By == nil || n.Requested.By.ID != e.admin.User.ID {
 		t.Fatalf("requested note = %+v", n)
 	}
-	if n.CreatedAgent != agent.Agent || n.ApprovedBy != nil || !strings.Contains(n.Notice, "Saved for "+mine.Key) || strings.Contains(n.Notice, "Accepted") {
+	if n.CreatedAgent != agent.Agent || n.ApprovedBy != nil || !strings.Contains(n.Notice, mine.Key) || strings.Contains(n.Notice, "Accepted") {
 		t.Errorf("provenance = %q %v %q", n.CreatedAgent, n.ApprovedBy, n.Notice)
 	}
-	if h := n.History; len(h) != 1 || h[0].ReviewedBy != nil || h[0].State != RevApplied || !strings.Contains(h[0].ReviewNote, "requested in "+mine.Key) {
+	if h := n.History; len(h) != 1 || h[0].ReviewedBy != nil || h[0].State != RevApplied || !strings.Contains(h[0].ReviewNote, mine.Key) {
 		t.Errorf("first revision = %+v", h)
 	}
 	if !slicesAnyLink(n.Links, mine.Key) {
@@ -64,7 +64,7 @@ func TestDesignRequestedByAPerson(t *testing.T) {
 	if q, _ := e.s.DesignReview(e.ctx, e.admin, p.Key); len(q) != 2 {
 		t.Errorf("review queue has %d after the agent's changes, want 2", len(q))
 	}
-	if h := got.History; len(h) == 0 || !strings.Contains(h[0].ReviewNote, "requested in "+mine.Key) {
+	if h := got.History; len(h) == 0 || !strings.Contains(h[0].ReviewNote, mine.Key) {
 		t.Errorf("history = %+v", h)
 	}
 	for _, r := range got.History {

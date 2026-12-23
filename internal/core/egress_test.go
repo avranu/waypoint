@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,7 +27,7 @@ func TestWebhookDeliveryAndEgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.TestWebhook(e.ctx, e.admin, h.ID); PublicError(err) != "that address is not allowed" {
+	if _, err := e.s.TestWebhook(e.ctx, e.admin, h.ID); !errors.Is(err, ErrEgressBlocked) {
 		t.Fatalf("loopback webhook: %v (%q)", err, PublicError(err))
 	}
 	e.s.http = EgressPolicy{AllowLoopback: true}.Client(0)

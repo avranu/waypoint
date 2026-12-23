@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -151,7 +152,10 @@ func TestEnvironmentEndpoints(t *testing.T) {
 	if code := x.ci.json("POST", root+"/a23x42s/up", map[string]any{"url": "https://a23x42s.dev.example.com", "branch": "fix/login", "commit": "abc1234", "ttl_s": 3600}, &up); code != 200 || !up.Ephemeral || up.Commit != "abc1234" || up.ExpiresAt == nil {
 		t.Fatalf("up: %d %+v", code, up.Environment)
 	}
-	if code, b := x.ci.do("POST", root+"/b2/up", nil); code != 400 || !strings.Contains(string(b), "dev environment address") {
+	var errResp struct {
+		Error string `json:"error"`
+	}
+	if code, b := x.ci.do("POST", root+"/b2/up", nil); code != 400 || json.Unmarshal(b, &errResp) != nil || !strings.Contains(errResp.Error, "--url") {
 		t.Errorf("up without an address: %d %s", code, b)
 	}
 	var down core.EnvironmentDetail

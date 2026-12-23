@@ -523,7 +523,7 @@ func TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails(t *testing.T) {
 	}
 	var reviewAuto *Automation
 	for _, a := range autos {
-		if a.Name == "Review pull requests" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "review" && a.Rule.Actions[0].Focus == "" && len(a.Rule.Actions[0].Extra) == 0 {
 			reviewAuto = a
 			break
 		}
@@ -1060,7 +1060,7 @@ func TestReplyFallbackSkipsDrainingRunners(t *testing.T) {
 	}
 	var autoID *int64
 	for _, a := range autos {
-		if a.Name == "Review pull requests" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "review" && a.Rule.Actions[0].Focus == "" && len(a.Rule.Actions[0].Extra) == 0 {
 			id := a.ID
 			autoID = &id
 			break

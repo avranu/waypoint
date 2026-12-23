@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -205,7 +206,7 @@ func TestAgentOverviewGathersEverything(t *testing.T) {
 	if sum.Waiting.Count != ov.Waiting.Total || !hasPart(sum.Waiting, "request", 1) {
 		t.Errorf("waiting: %+v (total %d)", sum.Waiting, ov.Waiting.Total)
 	}
-	if sum.Resolved.Count != 1 || len(ov.Resolved) != 1 || ov.Resolved[0].By != "ana" || ov.Resolved[0].Detail != "Answered by ana" || ov.Resolved[0].Agent != "anthropic/claude-code" {
+	if sum.Resolved.Count != 1 || len(ov.Resolved) != 1 || ov.Resolved[0].By != "ana" || ov.Resolved[0].Detail != decisionWords(RequestAnswered, "ana") || ov.Resolved[0].Agent != "anthropic/claude-code" {
 		t.Errorf("resolved: %+v %+v", sum.Resolved, ov.Resolved)
 	}
 	for _, it := range ov.Done {
@@ -258,7 +259,7 @@ func hasItem(l SummaryList, ref string) bool {
 
 // IsForbiddenOrNotFound: the project is hidden from this person.
 func IsForbiddenOrNotFound(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "forbidden") || strings.Contains(err.Error(), "not found"))
+	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound)
 }
 
 func TestRecentChangesPagingKindsAndVisibility(t *testing.T) {

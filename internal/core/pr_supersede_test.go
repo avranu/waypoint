@@ -124,7 +124,7 @@ func TestSupersedePullRequestDisarmsStopsBabysitCancelsWorkAndBlocksMerge(t *tes
 		t.Fatalf("PR not fully disarmed/cleared: armed=%v declined=%d wipAuto=%v", cur.ArmedAt, cur.armDeclined, cur.WipAuto)
 	}
 	bAfter := be.babysit()
-	if bAfter == nil || bAfter.Active || bAfter.State != BabysitStopped || !strings.Contains(bAfter.EndReason, "superseded by #8, #9") {
+	if bAfter == nil || bAfter.Active || bAfter.State != BabysitStopped || !strings.Contains(bAfter.EndReason, "#8") || !strings.Contains(bAfter.EndReason, "#9") {
 		t.Fatalf("babysit not stopped cleanly: %+v", bAfter)
 	}
 	var jobState, auditStatus, runStatus string
@@ -142,7 +142,7 @@ func TestSupersedePullRequestDisarmsStopsBabysitCancelsWorkAndBlocksMerge(t *tes
 	}
 
 	// Forge comment was posted naming both replacements and note.
-	if got := strings.Join(be.posted(), "\n"); !strings.Contains(got, "Superseded by #8, #9.") || !strings.Contains(got, "split into focused PRs") {
+	if got := strings.Join(be.posted(), "\n"); !strings.Contains(got, "#8") || !strings.Contains(got, "#9") || !strings.Contains(got, "split into focused PRs") {
 		t.Errorf("missing supersede comment on forge: %q", got)
 	}
 
@@ -151,7 +151,7 @@ func TestSupersedePullRequestDisarmsStopsBabysitCancelsWorkAndBlocksMerge(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, "; "), "superseded by #8, #9") {
+	if reasons := strings.Join(rd.Reasons, "; "); rd.Ready || !strings.Contains(strings.ToLower(reasons), "supersed") || !strings.Contains(reasons, "#8") || !strings.Contains(reasons, "#9") {
 		t.Errorf("readiness did not report superseded: ready=%v reasons=%v", rd.Ready, rd.Reasons)
 	}
 	if _, err := be.s.MergePR(be.ctx, be.admin, oldPR.ID, MergeInput{WhenReady: true}); !IsInvalid(err) {
@@ -664,7 +664,7 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 	}
 	var detail string
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT detail FROM audit_log WHERE action = 'pr.supersede' AND target_id = ?`, be.pr(450).ID).Scan(&detail); err != nil ||
-		!strings.Contains(detail, string(agentRuleOpened)) || !strings.Contains(detail, "forge author sam") {
+		!strings.Contains(detail, string(agentRuleOpened)) || !strings.Contains(detail, "sam") {
 		t.Fatalf("audit detail = %q (%v), want the rule and forge author", detail, err)
 	}
 

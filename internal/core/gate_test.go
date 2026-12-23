@@ -768,7 +768,7 @@ func TestReviewSeesTheConversation(t *testing.T) {
 			prompt = p
 		}
 	}
-	for _, want := range []string{"Waypoint's earlier findings", "[open] P1 app/login.go:11", "sam said: This is deliberate", "Other reviewers' open comments",
+	for _, want := range []string{"Waypoint's earlier findings", "open", "P1 app/login.go:11", "sam said: This is deliberate", "Other reviewers' open comments",
 		"copilot-reviewer on app/login.go:12", "Report only problems not already raised"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)

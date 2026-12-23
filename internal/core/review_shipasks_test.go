@@ -1,7 +1,6 @@
 package core
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -101,17 +100,17 @@ func shipAuditedEnv(t *testing.T) (a *apEnv, box *Runner, g *shipForge, key stri
 // the wrong status, or did not ask it.
 func TestShipAuditedAsksDecideRoundWithTheAuditsStatus(t *testing.T) {
 	for _, c := range []struct {
-		name   string
-		status string
-		marks  int
-		ends   bool
-		notice string
+		name      string
+		status    string
+		marks     int
+		ends      bool
+		undecided int
 	}{
-		{"audit queued", AuditQueued, 0, false, ""},
-		{"audit running", AuditRunning, 0, false, ""},
-		{"audit done, two findings undecided", "", 0, false, "2 findings still to decide"},
-		{"audit done, one finding undecided", "", 1, false, "1 finding still to decide"},
-		{"audit done, every finding decided", "", 2, true, ""},
+		{"audit queued", AuditQueued, 0, false, 0},
+		{"audit running", AuditRunning, 0, false, 0},
+		{"audit done, two findings undecided", "", 0, false, 2},
+		{"audit done, one finding undecided", "", 1, false, 1},
+		{"audit done, every finding decided", "", 2, true, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a, box, g, key, roundID := shipAuditedEnv(t)
@@ -141,11 +140,15 @@ func TestShipAuditedAsksDecideRoundWithTheAuditsStatus(t *testing.T) {
 			if ended := r.state == RoundDone; ended != c.ends {
 				t.Fatalf("round %s after the ship (%q): ended=%v, want %v", r.state, res.Held, ended, c.ends)
 			}
-			if c.notice != "" && !strings.Contains(res.Notice, c.notice) {
-				t.Fatalf("notice = %q, want it to say %q", res.Notice, c.notice)
+			var holds, heldFindings int
+			if err := a.s.db.R.QueryRow(`SELECT count(*), coalesce(max(findings), 0) FROM review_ship_holds WHERE round_id = ? AND check_name = ?`, roundID, holdAudit).Scan(&holds, &heldFindings); err != nil {
+				t.Fatal(err)
 			}
-			if c.notice == "" && strings.Contains(res.Notice, "still to decide") {
-				t.Fatalf("notice names findings: %q", res.Notice)
+			if c.undecided > 0 && (holds != 1 || heldFindings != c.undecided) {
+				t.Fatalf("ship hold = %d row(s) with %d findings, want 1 with %d (notice=%q)", holds, heldFindings, c.undecided, res.Notice)
+			}
+			if c.undecided == 0 && holds != 0 {
+				t.Fatalf("unexpected ship hold = %d row(s) with %d findings (notice=%q)", holds, heldFindings, res.Notice)
 			}
 		})
 	}

@@ -51,7 +51,7 @@ func TestAnswerSettleFailsClosed(t *testing.T) {
 			name:     "unchecked tests fail closed even if accept_rejection=true",
 			ans:      Answer{AcceptRejection: true, ClaimsVerified: true, FindingValid: false, TestsChecked: false, Reason: "agent cited passing tests; tests not inspected"},
 			wantAcc:  false,
-			wantPart: "did not verify the implementation and cited tests",
+			wantPart: "did not verify",
 		},
 		{
 			name:     "valid finding fails closed even if accept_rejection=true",

@@ -88,7 +88,7 @@ func TestTaskSessionPlacesAndStart(t *testing.T) {
 	if in.Task != is.Key || in.Dir != "/work/app" || in.Prompt != "" || in.Kickoff != DefaultAutopilotPrompt || in.Title != "Fix the thing" || in.Name != is.Key+" Fix the thing" {
 		t.Errorf("job input = %+v", in)
 	}
-	if job.Title != "Task session: "+is.Key+" Fix the thing" || job.Source != "manual" {
+	if !strings.Contains(job.Title, in.Name) || job.Source != "manual" {
 		t.Errorf("job = %q from %q", job.Title, job.Source)
 	}
 
@@ -109,7 +109,8 @@ func TestSessionJobTaskIsValidated(t *testing.T) {
 		t.Errorf("bad name: %v", err)
 	}
 	n, title, out, err := checkRunnerInput(JobSession, raw(SessionJob{Dir: "/work", Prompt: "go", Task: "wp-3, WP-4"}))
-	if err != nil || title != "Task session: WP-3,WP-4" || !strings.Contains(string(out), `"task":"WP-3,WP-4"`) || n.feature != "" {
+	var got SessionJob
+	if err != nil || json.Unmarshal(out, &got) != nil || got.Task != "WP-3,WP-4" || !strings.Contains(title, "WP-3,WP-4") || n.feature != "" {
 		t.Errorf("task kept: %q %s %v", title, out, err)
 	}
 	for name, j := range map[string]SessionJob{

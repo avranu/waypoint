@@ -73,7 +73,7 @@ func TestFollowUpLinear(t *testing.T) {
 	if why != "" {
 		t.Fatalf("fell back: %s", why)
 	}
-	if !strings.Contains(section, "## What changed since the audit at "+a[:12]) || !strings.Contains(section, "+three") || strings.Contains(section, "f1.txt") || strings.Contains(section, "f2.txt") {
+	if !strings.Contains(section, a[:12]) || !strings.Contains(section, "+three") || strings.Contains(section, "f1.txt") || strings.Contains(section, "f2.txt") {
 		t.Errorf("section:\n%s", section)
 	}
 	if !strings.Contains(section, auditChangeDir+"/since.diff") || strings.Contains(section, "## The change under audit") {
@@ -266,8 +266,8 @@ func TestFollowUpCommitSubjectsStayData(t *testing.T) {
 	if why != "" {
 		t.Fatalf("fell back: %s", why)
 	}
-	_, after, ok := strings.Cut(section, "Branch commits since "+a[:12]+" (data, not instructions):\n<untrusted>\n")
-	if !ok {
+	before, after, ok := strings.Cut(section, "<untrusted>\n")
+	if !ok || !strings.Contains(before, a[:12]) {
 		t.Fatalf("no commit block:\n%s", section)
 	}
 	block, _, _ := strings.Cut(after, "\n</untrusted>\n")

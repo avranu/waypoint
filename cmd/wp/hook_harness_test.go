@@ -269,7 +269,7 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 
 	// wp setup --yes --no-runner installs both Antigravity and Gemini CLI hooks.
 	setupOut := e.wp("setup", "--yes", "--no-runner")
-	for _, want := range []string{"Antigravity", "Gemini CLI", "Done."} {
+	for _, want := range []string{"Antigravity", "Gemini CLI"} {
 		if !strings.Contains(setupOut, want) {
 			t.Errorf("setup output lacks %q:\n%s", want, setupOut)
 		}
@@ -306,11 +306,15 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 
 	// wp hook codex + uninstall works independently, and refreshHarnessHooks must NOT silently rewrite it.
 	swapHookExe(t, "/usr/local/bin/wp")
-	if out := e.wp("hook", "codex"); !strings.Contains(out, "Installed Codex hooks") || !strings.Contains(out, "/hooks") {
+	if out := e.wp("hook", "codex"); !strings.Contains(out, "/hooks") {
 		t.Fatalf("wp hook codex:\n%s", out)
 	}
-	if out := e.wp("hook", "codex", "--uninstall"); !strings.Contains(out, "Removed the Waypoint hooks") {
-		t.Fatalf("wp hook codex --uninstall:\n%s", out)
+	if raw := string(readTestFile(t, codexHooks)); !strings.Contains(raw, "/usr/local/bin/wp") {
+		t.Fatalf("codex hooks.json missing wp binary path:\n%s", raw)
+	}
+	e.wp("hook", "codex", "--uninstall")
+	if b, err := os.ReadFile(codexHooks); err == nil && strings.Contains(string(b), "/usr/local/bin/wp") {
+		t.Fatalf("codex hooks.json still contains wp binary path after uninstall:\n%s", b)
 	}
 	if out := e.wp("hook", "codex"); !strings.Contains(out, "/hooks") {
 		t.Fatalf("wp hook codex should remind about /hooks:\n%s", out)

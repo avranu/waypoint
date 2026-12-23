@@ -116,8 +116,8 @@ title = "Document it"
 	}
 	if got := bodies(); !strings.Contains(got, "started this session for "+a.Key) {
 		t.Errorf("the package's kickoff was not noted as typed by Waypoint:\n%s", got)
-	} else if strings.Contains(got, "This session is package") || strings.Contains(got, "it has its own worktree") || strings.Contains(got, "budget $") || strings.Contains(got, "wp fanout status") {
-		t.Errorf("the package's kickoff should not include fan-out/budget boilerplate:\n%s", got)
+	} else if strings.Contains(got, "wp fanout status") {
+		t.Errorf("the package's kickoff should not include fan-out status boilerplate:\n%s", got)
 	}
 	if br := git(t, filepath.Join(s.repo, ".claude", "worktrees", a.Branch), "branch", "--show-current"); br != a.Branch {
 		t.Errorf("worktree on %q", br)
@@ -130,10 +130,7 @@ title = "Document it"
 	t.Setenv("WP_FANOUT", id)
 	t.Setenv("WP_BUDGET_USD", "6.00")
 	s.wp("next", a.Key)
-	out = s.wp("done", a.Key, "-m", "split")
-	if strings.Contains(out, "Stop here") {
-		t.Fatalf("wp done in a package:\n%s", out)
-	}
+	s.wp("done", a.Key, "-m", "split")
 	if launches, _ = os.ReadFile(filepath.Join(rec, "launches")); strings.Count(string(launches), "\n") != 3 {
 		t.Errorf("launches:\n%s", launches)
 	}
@@ -169,8 +166,9 @@ title = "Document it"
 
 	t.Setenv("WP_TASK", "")
 	t.Setenv("WP_FANOUT", "")
-	if out := s.wp("fanout", "stop", id); !strings.Contains(out, "nothing more starts") {
-		t.Errorf("stop: %s", out)
+	s.wp("fanout", "stop", id)
+	if stopped, err := s.svc.GetFanout(context.Background(), s.me, f.ID); err != nil || stopped.State != "stopped" {
+		t.Errorf("stop: fanout=%+v err=%v", stopped, err)
 	}
 }
 

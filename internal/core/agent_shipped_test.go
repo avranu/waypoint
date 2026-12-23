@@ -48,12 +48,8 @@ func TestShippedTaskLeavesTheAgentsQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var waits []string
-	for _, it := range q.Waiting {
-		waits = append(waits, it.Issue.Key+" "+it.Reason+": "+it.Detail)
-	}
-	if len(waits) != 1 || !strings.HasPrefix(waits[0], shipped.Key+" review: ") || !strings.Contains(waits[0], "me/web#7 is open") {
-		t.Errorf("waiting = %q", waits)
+	if len(q.Waiting) != 1 || q.Waiting[0].Issue.Key != shipped.Key || q.Waiting[0].Reason != WaitReview || !strings.Contains(q.Waiting[0].Detail, "me/web#7") || !strings.Contains(q.Waiting[0].Detail, "open") {
+		t.Errorf("waiting = %+v", q.Waiting)
 	}
 
 	res, err := e.s.AgentDone(e.ctx, opus, shipped.Key, AgentDoneInput{Comment: "PR #7"})
@@ -205,13 +201,14 @@ func TestHandedOnTaskLeavesTheAgentsQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waits := map[string]string{}
+	waits := map[string]*QueueItem{}
 	for _, it := range q.Waiting {
-		waits[it.Issue.Key] = it.Reason + ": " + it.Detail
+		waits[it.Issue.Key] = it
 	}
 	for _, key := range []string{closed.Key, bare.Key, held.Key} {
-		if !strings.HasPrefix(waits[key], "review: It moved on to In Review") {
-			t.Errorf("%s waits %q", key, waits[key])
+		it := waits[key]
+		if it == nil || it.Reason != WaitReview || !strings.Contains(it.Detail, "In Review") {
+			t.Errorf("%s waits %+v", key, it)
 		}
 	}
 	if _, err := e.s.AgentDone(e.ctx, opus, other.Key, AgentDoneInput{}); err != nil {

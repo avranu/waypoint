@@ -173,8 +173,14 @@ func TestMergeWhenReady(t *testing.T) {
 	id := se.pr(5).ID
 
 	_, err := se.s.MergePR(se.ctx, se.admin, id, MergeInput{})
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "not ready to merge") {
+	if !IsInvalid(err) {
 		t.Fatalf("merge now: %v", err)
+	}
+	if rd, rerr := se.s.readinessFor(se.ctx, se.pr(5), false); rerr != nil || rd.Ready {
+		t.Fatalf("expected PR not ready to merge: ready=%v err=%v", rd != nil && rd.Ready, rerr)
+	}
+	if len(se.sg.merged()) != 0 {
+		t.Fatal("merged PR that was not ready")
 	}
 	res, err := se.s.MergePR(se.ctx, se.admin, id, MergeInput{WhenReady: true, Style: "squash"})
 	if err != nil || !res.Armed || res.Merged || len(res.Reasons) == 0 {

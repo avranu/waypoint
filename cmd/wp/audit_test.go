@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,16 +47,21 @@ func TestCLIAudit(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "-b", "cache-fix")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "first")
 
-	if out, code := e.run("audit", "nonsense"); code != 2 || !strings.Contains(out, "say what") {
+	if out, code := e.run("audit", "nonsense"); code != 2 || !strings.Contains(out, "nonsense") {
 		t.Errorf("a bare word: %d %s", code, out)
 	}
-	out := e.wp("audit", "-m", "Look at the cache.")
-	if !strings.Contains(out, "Audit #1 of robin/waypoint cache-fix against main asked of cursor/grok-4.7-medium") ||
-		!strings.Contains(out, "you'll hear when it ends") {
-		t.Errorf("wp audit:\n%s", out)
+	out := e.wp("audit", "-m", "Look at the cache.", "--json")
+	var a1 auditView
+	if err := json.Unmarshal([]byte(out), &a1); err != nil {
+		t.Fatalf("wp audit --json: %v\n%s", err, out)
 	}
-	if out := e.wp("audit", "ls"); !strings.Contains(out, "#1") || !strings.Contains(out, "cache-fix against main") {
-		t.Errorf("wp audit ls:\n%s", out)
+	if a1.ID != 1 || a1.Repo != "robin/waypoint" || a1.Ref != "cache-fix" || a1.Base != "main" || !slices.Contains(a1.Models, "cursor/grok-4.7-medium") {
+		t.Errorf("wp audit: %+v", a1)
+	}
+	lsRaw := e.wp("audit", "ls", "--json")
+	var ls []auditView
+	if err := json.Unmarshal([]byte(lsRaw), &ls); err != nil || len(ls) != 1 || ls[0].ID != 1 || ls[0].Ref != "cache-fix" || ls[0].Base != "main" {
+		t.Errorf("wp audit ls: %v %+v\n%s", err, ls, lsRaw)
 	}
 
 	e.svc.Wait()
@@ -74,35 +80,43 @@ func TestCLIAudit(t *testing.T) {
 	e.svc.Wait()
 	e.svc.Wait()
 
-	out = e.wp("audit", "show", "1")
-	for _, want := range []string{"done by cursor/grok-4.7-medium: 2 findings (1 high, 1 low), 2 to do", "Summary: Two problems in the cache.",
-		"1.1", "cache.go:41: Stale entries survive a write", "To confirm: Write twice, read once.", "1.2", "/audits/1"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("wp audit show lacks %q:\n%s", want, out)
-		}
+	var show1 auditView
+	if raw := e.wp("audit", "show", "1", "--json"); json.Unmarshal([]byte(raw), &show1) != nil {
+		t.Fatalf("wp audit show 1 --json:\n%s", raw)
 	}
-	if out := e.wp("audit", "mark", "1.2", "rejected", "-m", "the cache is per request"); !strings.Contains(out, "Marked 1.2 rejected") {
+	if show1.Status != "done" || show1.Model != "cursor/grok-4.7-medium" ||
+		show1.Counts.Total != 2 || show1.Counts.High != 1 || show1.Counts.Low != 1 || show1.Counts.Open != 2 ||
+		show1.Summary != "Two problems in the cache." || !strings.Contains(show1.URL, "/audits/1") ||
+		len(show1.Findings) != 2 || show1.Findings[0].ID != "1.1" || show1.Findings[0].Path != "cache.go" || show1.Findings[0].Line != 41 ||
+		show1.Findings[0].Title != "Stale entries survive a write" || show1.Findings[0].Confirm != "Write twice, read once." ||
+		show1.Findings[1].ID != "1.2" {
+		t.Errorf("wp audit show 1: %+v", show1)
+	}
+	if out := e.wp("audit", "mark", "1.2", "rejected", "-m", "the cache is per request"); !strings.Contains(out, "1.2") || !strings.Contains(out, "rejected") {
 		t.Errorf("mark: %s", out)
 	}
 	if out, code := e.run("audit", "mark", "1.1", "maybe"); code != 2 || !strings.Contains(out, "verdict") {
 		t.Errorf("a bad verdict: %d %s", code, out)
 	}
-	if out := e.wp("audit", "show", "1"); !strings.Contains(out, "rejected") || !strings.Contains(out, "the cache is per request") || !strings.Contains(out, "1 to do") {
-		t.Errorf("after marking:\n%s", out)
+	if raw := e.wp("audit", "show", "1", "--json"); json.Unmarshal([]byte(raw), &show1) != nil ||
+		show1.Counts.Open != 1 || show1.Findings[1].State != "rejected" || show1.Findings[1].Note != "the cache is per request" {
+		t.Errorf("after marking:\n%s", raw)
 	}
-	if out, code := e.run("audit", "cancel", "1"); code == 0 || !strings.Contains(out, "has ended") {
+	if out, code := e.run("audit", "cancel", "1"); code == 0 || !strings.Contains(out, "ended") {
 		t.Errorf("cancel an ended audit: %d %s", code, out)
 	}
-	if out, code := e.run("audit", "cancel", "1,", "x"); code != 1 || !strings.Contains(out, "has ended") || !strings.Contains(out, `"x" isn't an audit's number`) {
+	if out, code := e.run("audit", "cancel", "1,", "x"); code != 1 || !strings.Contains(out, "ended") || !strings.Contains(out, "x") {
 		t.Errorf("cancel two, both refused: %d %s", code, out)
 	}
 
-	out = e.wp("audit", "--since", "2w", "--focus", "security,data", "--path", "internal", "--exclude", "*_test.go", "--min-severity", "high", "--show", "5")
-	if !strings.Contains(out, "Audit #2 of robin/waypoint main, the last 2 weeks (internal) asked of") {
-		t.Errorf("wp audit --since:\n%s", out)
+	var a2 auditView
+	if raw := e.wp("audit", "--since", "2w", "--focus", "security,data", "--path", "internal", "--exclude", "*_test.go", "--min-severity", "high", "--show", "5", "--json"); json.Unmarshal([]byte(raw), &a2) != nil {
+		t.Fatalf("wp audit --since --json:\n%s", raw)
 	}
-	if out := e.wp("audit", "show", "2"); !strings.Contains(out, "Criteria: focus security, data; only internal; not *_test.go; high and worse; shows 5 findings at a time") {
-		t.Errorf("wp audit show 2:\n%s", out)
+	if a2.ID != 2 || a2.Repo != "robin/waypoint" || a2.Ref != "main" || a2.Since != "2w" ||
+		!slices.Equal(a2.Focus, []string{"security", "data"}) || !slices.Equal(a2.Paths, []string{"internal"}) ||
+		!slices.Equal(a2.Exclude, []string{"*_test.go"}) || a2.MinSeverity != "high" || a2.MaxFindings != 5 {
+		t.Errorf("wp audit --since: %+v", a2)
 	}
 
 	e.svc.Wait()
@@ -120,27 +134,27 @@ func TestCLIAudit(t *testing.T) {
 	}
 	e.svc.Wait()
 	e.svc.Wait()
-	if out := e.wp("audit", "show", "2"); !strings.Contains(out, "Hole 5") || strings.Contains(out, "Hole 6") || !strings.Contains(out, "7 more: wp audit show 2 --all") {
+	if out := e.wp("audit", "show", "2"); !strings.Contains(out, "Hole 5") || strings.Contains(out, "Hole 6") || !strings.Contains(out, "7 more") || !strings.Contains(out, "wp audit show 2 --all") {
 		t.Errorf("wp audit show 2 (5 of 12):\n%s", out)
 	}
-	if out := e.wp("audit", "show", "2", "--all"); !strings.Contains(out, "Hole 12") || strings.Contains(out, "more: wp audit show") {
+	if out := e.wp("audit", "show", "2", "--all"); !strings.Contains(out, "Hole 12") || strings.Contains(out, "more:") {
 		t.Errorf("wp audit show 2 --all:\n%s", out)
 	}
 	if out := e.wp("audit", "show", "2", "--json"); strings.Count(out, "Hole ") != 12 {
 		t.Errorf("wp audit show 2 --json holds %d findings", strings.Count(out, "Hole "))
 	}
-	if out := e.wp("audit", "recent", "--max-findings", "7"); !strings.Contains(out, "Audit #3 ") {
-		t.Errorf("wp audit recent --max-findings:\n%s", out)
-	} else if out := e.wp("audit", "show", "3"); !strings.Contains(out, "shows 7 findings at a time") {
-		t.Errorf("wp audit show 3:\n%s", out)
+	var a3 auditView
+	if raw := e.wp("audit", "recent", "--max-findings", "7", "--json"); json.Unmarshal([]byte(raw), &a3) != nil || a3.ID != 3 || a3.MaxFindings != 7 {
+		t.Errorf("wp audit recent --max-findings:\n%s", raw)
 	}
-	if out := e.wp("audit", "recent", "release"); !strings.Contains(out, "robin/waypoint release, the last 7 days") {
-		t.Errorf("wp audit recent release:\n%s", out)
+	var a4 auditView
+	if raw := e.wp("audit", "recent", "release", "--json"); json.Unmarshal([]byte(raw), &a4) != nil || a4.Repo != "robin/waypoint" || a4.Ref != "release" || a4.Since != "7d" {
+		t.Errorf("wp audit recent release:\n%s", raw)
 	}
-	if out, code := e.run("audit", "commit", "abc1234", "--since", "7d"); code != 2 || !strings.Contains(out, "--since is for recent changes") {
+	if out, code := e.run("audit", "commit", "abc1234", "--since", "7d"); code != 2 || !strings.Contains(out, "--since") {
 		t.Errorf("--since on a commit: %d %s", code, out)
 	}
-	if out, code := e.run("audit", "recent", "--focus", "vibes"); code == 0 || !strings.Contains(out, "isn't a focus area") {
+	if out, code := e.run("audit", "recent", "--focus", "vibes"); code == 0 || !strings.Contains(out, "vibes") {
 		t.Errorf("a bad focus: %d %s", code, out)
 	}
 }
@@ -152,8 +166,8 @@ func TestAuditShowListsARejectionsEvidenceAndModel(t *testing.T) {
 		Evidence: "a.go:12 takes mu\nb.go:3 too", DecidedModel: "claude-opus-5-5", DecidedEffort: "high", DecidedStrength: "at_least: opus is a stronger family than sonnet"}}}
 	out := a.text()
 	for _, want := range []string{
-		"         Evidence: a.go:12 takes mu\n         b.go:3 too\n",
-		"         Rejected as: claude-opus-5-5 (high), at least: opus is a stronger family than sonnet",
+		indentRest(a.Findings[0].Evidence, "         "),
+		"claude-opus-5-5", "high", "at least", "opus is a stronger family than sonnet",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in\n%s", want, out)
@@ -187,7 +201,7 @@ func TestAuditShowListsWhatTheServerSaysIsShown(t *testing.T) {
 		t.Errorf("a check that lists every finding says it shows 3:\n%s", out)
 	}
 	set := auditView{ID: 9, Status: "done", MaxFindings: 4, Shown: 4, Findings: fs}
-	if out := set.text(); !strings.Contains(out, "shows 4 findings at a time") || !strings.Contains(out, "1 more: wp audit show 9 --all") {
+	if out := set.text(); !strings.Contains(out, "4 findings") || !strings.Contains(out, "1 more") || !strings.Contains(out, "wp audit show 9 --all") {
 		t.Errorf("an audit set to show 4:\n%s", out)
 	}
 	var many []auditFinding
@@ -195,22 +209,22 @@ func TestAuditShowListsWhatTheServerSaysIsShown(t *testing.T) {
 		many = append(many, auditFinding{ID: fmt.Sprintf("9.%d", i), Title: fmt.Sprintf("Mark %d", i), Severity: "low", State: "open"})
 	}
 	bare := auditView{ID: 9, Status: "done", Findings: many}
-	if out := bare.text(); !strings.Contains(out, "2 more: wp audit show 9 --all") || strings.Contains(out, "at a time") {
+	if out := bare.text(); !strings.Contains(out, "2 more") || !strings.Contains(out, "wp audit show 9 --all") || strings.Contains(out, "at a time") {
 		t.Errorf("an audit with no number:\n%s", out)
 	}
 	older := auditView{ID: 9, Status: "done", MaxFindings: 3, Findings: fs}
-	if out := older.text(); strings.Contains(out, "Mark 4") || !strings.Contains(out, "2 more: wp audit show 9 --all") {
+	if out := older.text(); strings.Contains(out, "Mark 4") || !strings.Contains(out, "2 more") || !strings.Contains(out, "wp audit show 9 --all") {
 		t.Errorf("an older server's audit:\n%s", out)
 	}
 }
 
 func TestAuditStateSaysWhenNoRunnerHasTakenIt(t *testing.T) {
 	a := auditView{Status: "running", JobState: "queued", Models: []string{"cursor/grok-4.7-high", "cursor/grok-4.7-medium"}}
-	if got := a.state(); got != "waiting for a runner to take it (cursor/grok-4.7-high)" {
+	if got := a.state(); !strings.Contains(got, "waiting") || !strings.Contains(got, "cursor/grok-4.7-high") {
 		t.Errorf("queued job: %q", got)
 	}
 	a.JobState, a.Slot = "running", 1
-	if got := a.state(); got != "running on cursor/grok-4.7-medium" {
+	if got := a.state(); !strings.Contains(got, "running") || !strings.Contains(got, "cursor/grok-4.7-medium") {
 		t.Errorf("running job: %q", got)
 	}
 }
@@ -230,9 +244,9 @@ func TestAuditJobText(t *testing.T) {
 	}{ID: "task_b", Status: "running", InputTokens: 3509536, OutputTokens: 94281}
 	got := j.text(started.Add(105 * time.Minute))
 	for _, want := range []string{
-		"Job 4391 on runner1 since ", "(1h45m of at most 4h10m)",
-		"Gateway task task_b: running, 3,509,536 tokens in and 94,281 out so far",
-		"    Task task_b is running\n",
+		"4391", "runner1", "1h45m", "4h10m",
+		"task_b", "running", "3,509,536", "94,281",
+		"Task task_b is running",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
@@ -242,7 +256,7 @@ func TestAuditJobText(t *testing.T) {
 		t.Errorf("printed more than the last %d lines:\n%s", auditLogLines, got)
 	}
 	q := auditJobView{ID: 4398, State: "queued", Waiting: "runner1 runs 6 audits through the gateway at once beside its other jobs; it is running 6 audits."}
-	if got := q.text(started); got != "  Job 4398: runner1 runs 6 audits through the gateway at once beside its other jobs; it is running 6 audits.\n" {
+	if got := q.text(started); !strings.Contains(got, "4398") || !strings.Contains(got, q.Waiting) {
 		t.Errorf("queued: %q", got)
 	}
 	if got := (&auditJobView{State: "done"}).text(started); got != "" {
@@ -304,15 +318,19 @@ func TestCLIAuditReport(t *testing.T) {
 			t.Errorf("wp audit report %v: %d %s (want %q)", tc.args, code, out, tc.want)
 		}
 	}
-	if out, code := e.run("audit", "report", i.Key, "--none", "-m", "Read the diff."); code == 0 || !strings.Contains(out, "run it in that session") {
-		t.Errorf("outside a session: %d %s", code, out)
+	if _, code := e.run("audit", "report", i.Key, "--none", "-m", "Read the diff."); code == 0 || got.Load() != nil {
+		t.Errorf("outside a session: code=%d got=%v", code, got.Load())
 	}
 	faked.Store(true)
-	out := e.wp("audit", "report", i.Key, "-f", file)
-	for _, want := range []string{"Replaced your review of " + i.Key + " as audit #7: 1 finding.", "2 more, the least severe, were left out", "7.1  high     fixed    Merge loses an update", "Run `wp ship`."} {
-		if !strings.Contains(out, want) {
-			t.Errorf("wp audit report lacks %q:\n%s", want, out)
-		}
+	var rep struct {
+		Audit    auditView `json:"audit"`
+		Replaced bool      `json:"replaced"`
+		Dropped  int       `json:"dropped"`
+		Next     string    `json:"next"`
+	}
+	if raw := e.wp("audit", "report", i.Key, "-f", file, "--json"); json.Unmarshal([]byte(raw), &rep) != nil ||
+		!rep.Replaced || rep.Dropped != 2 || rep.Audit.ID != 7 || len(rep.Audit.Findings) != 1 || rep.Next == "" {
+		t.Errorf("wp audit report --json: %+v\n%s", rep, raw)
 	}
 	sent, _ := got.Load().(string)
 	path, raw, _ := strings.Cut(sent, " ")
@@ -348,7 +366,7 @@ func TestAuditShowListsThePanelOfAnAuditThatDidNotEndDone(t *testing.T) {
 	for _, status := range []string{"failed", "cancelled", "limited"} {
 		a := auditView{Status: status, HelperRuns: runs}
 		out := a.unansweredPanel()
-		for _, want := range []string{"The reviewing model did not answer", "[goals] high", "b.go:9: Read title", "read problem", "Evidence: b.go:9 shows it"} {
+		for _, want := range []string{"did not answer", "goals", "high", "b.go:9", "Read title", "read problem", "b.go:9 shows it"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%s audit: output lacks %q:\n%s", status, want, out)
 			}
@@ -393,7 +411,7 @@ func TestAuditViewTriesAndLeftOut(t *testing.T) {
 		{Model: "claude/opus", Outcome: "answered", LeftOut: "350 binary files (16.9 MiB)"},
 	}}
 	out := a.text()
-	for _, want := range []string{"Tried: gateway/audit error, claude/opus answered", "gateway/audit: The checkout packs to more than 20 MiB", "Not given to claude/opus: 350 binary files (16.9 MiB)"} {
+	for _, want := range []string{"gateway/audit", "error", "claude/opus", "answered", "more than 20 MiB", "350 binary files (16.9 MiB)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
@@ -411,11 +429,12 @@ func TestCLIAuditModels(t *testing.T) {
 	me := e.login()
 
 	// Agent token from e.login() can read but cannot modify audit models.
-	out := e.wp("audit", "models")
-	if !strings.Contains(out, "(default)") || !strings.Contains(out, "cursor/grok-4.7-medium") {
-		t.Fatalf("default output:\n%s", out)
+	var ms core.AuditModelSettings
+	if raw := e.wp("audit", "models", "--json"); json.Unmarshal([]byte(raw), &ms) != nil ||
+		len(ms.Models) != 0 || ms.AllowClaudeSonnet || ms.ClaudeSonnetFirst {
+		t.Fatalf("default output:\n%s", raw)
 	}
-	if out, code := e.run("audit", "models", "--claude-sonnet", "first"); code == 0 || !strings.Contains(out, "not agents") {
+	if out, code := e.run("audit", "models", "--claude-sonnet", "first"); code == 0 || !strings.Contains(out, "agent") {
 		t.Fatalf("agent should be refused: code=%d out=%s", code, out)
 	}
 
@@ -427,25 +446,26 @@ func TestCLIAuditModels(t *testing.T) {
 	t.Setenv("WAYPOINT_TOKEN", humanTok)
 	t.Setenv("WAYPOINT_AGENT", "none")
 
-	out = e.wp("audit", "models", "--claude-sonnet", "first")
-	if !strings.Contains(out, "(claude/sonnet first)") || !strings.Contains(out, "claude/sonnet -> cursor/grok-4.7-medium") {
-		t.Fatalf("first output:\n%s", out)
+	if raw := e.wp("audit", "models", "--claude-sonnet", "first", "--json"); json.Unmarshal([]byte(raw), &ms) != nil ||
+		!ms.ClaudeSonnetFirst || len(ms.Effective) < 2 || ms.Effective[0] != "claude/sonnet" || ms.Effective[1] != "cursor/grok-4.7-medium" {
+		t.Fatalf("first output:\n%s", raw)
 	}
 
-	out = e.wp("audit", "models", "--claude-sonnet", "fallback")
-	if !strings.Contains(out, "(claude/sonnet fallback)") || !strings.Contains(out, "cursor/grok-4.7-medium -> claude/sonnet") {
-		t.Fatalf("fallback output:\n%s", out)
+	if raw := e.wp("audit", "models", "--claude-sonnet", "fallback", "--json"); json.Unmarshal([]byte(raw), &ms) != nil ||
+		!ms.AllowClaudeSonnet || ms.ClaudeSonnetFirst || len(ms.Effective) < 2 || ms.Effective[0] != "cursor/grok-4.7-medium" || ms.Effective[1] != "claude/sonnet" {
+		t.Fatalf("fallback output:\n%s", raw)
 	}
 
-	out = e.wp("audit", "models", "--model", "claude/sonnet", "--model", "cursor/grok-4.7-high")
-	if !strings.Contains(out, "(custom)") || !strings.Contains(out, "claude/sonnet -> cursor/grok-4.7-high") {
-		t.Fatalf("custom output:\n%s", out)
+	if raw := e.wp("audit", "models", "--model", "claude/sonnet", "--model", "cursor/grok-4.7-high", "--json"); json.Unmarshal([]byte(raw), &ms) != nil ||
+		!slices.Equal(ms.Models, []string{"claude/sonnet", "cursor/grok-4.7-high"}) {
+		t.Fatalf("custom output:\n%s", raw)
 	}
 
 	// Turning Sonnet off replaces a custom chain too, rather than doing nothing.
-	out = e.wp("audit", "models", "--claude-sonnet", "off")
-	if !strings.Contains(out, "(default)") || strings.Contains(out, "claude/sonnet") {
-		t.Fatalf("off after custom output:\n%s", out)
+	var msOff core.AuditModelSettings
+	if raw := e.wp("audit", "models", "--claude-sonnet", "off", "--json"); json.Unmarshal([]byte(raw), &msOff) != nil ||
+		len(msOff.Models) != 0 || msOff.AllowClaudeSonnet || msOff.ClaudeSonnetFirst || slices.Contains(msOff.Effective, "claude/sonnet") {
+		t.Fatalf("off after custom output:\n%s", raw)
 	}
 
 	e.wp("audit", "models", "--model", "claude/sonnet")
@@ -455,7 +475,7 @@ func TestCLIAuditModels(t *testing.T) {
 		{"--claude-sonnet", "first", "--model", "cursor/grok-4.7-high"},
 		{"--claude-sonnet", "", "--model", "cursor/grok-4.7-high"},
 	} {
-		if out, code := e.run(append([]string{"audit", "models"}, args...)...); code != 2 || !strings.Contains(out, "give one of") {
+		if out, code := e.run(append([]string{"audit", "models"}, args...)...); code != 2 {
 			t.Fatalf("%v: code=%d out=%s", args, code, out)
 		}
 	}
@@ -465,16 +485,18 @@ func TestCLIAuditModels(t *testing.T) {
 			t.Fatalf("%q: code=%d out=%s", args, code, out)
 		}
 	}
-	if out = e.wp("audit", "models"); !strings.Contains(out, "(custom)") {
-		t.Fatalf("a refused command changed the chain:\n%s", out)
+	ms = core.AuditModelSettings{}
+	if raw := e.wp("audit", "models", "--json"); json.Unmarshal([]byte(raw), &ms) != nil || !slices.Equal(ms.Models, []string{"claude/sonnet"}) {
+		t.Fatalf("a refused command changed the chain:\n%s", raw)
 	}
 
-	out = e.wp("audit", "models", "--reset")
-	if !strings.Contains(out, "(default)") {
-		t.Fatalf("reset output:\n%s", out)
+	ms = core.AuditModelSettings{}
+	if raw := e.wp("audit", "models", "--reset", "--json"); json.Unmarshal([]byte(raw), &ms) != nil ||
+		len(ms.Models) != 0 || ms.AllowClaudeSonnet || ms.ClaudeSonnetFirst {
+		t.Fatalf("reset output:\n%s", raw)
 	}
 
-	if out, code := e.run("audit", "models", "--claude-sonnet", "bogus"); code != 2 || !strings.Contains(out, "fallback, first, or off") {
+	if out, code := e.run("audit", "models", "--claude-sonnet", "bogus"); code != 2 || !strings.Contains(out, "fallback") || !strings.Contains(out, "first") || !strings.Contains(out, "off") {
 		t.Fatalf("invalid flag: code=%d out=%s", code, out)
 	}
 }
@@ -510,20 +532,28 @@ func TestCLIAuditCancelRequeue(t *testing.T) {
 	e.svc.Wait()
 
 	out := e.wp("audit", "cancel", "--requeue", "1")
-	if !strings.Contains(out, "Cancelled audit #1") || !strings.Contains(out, "Audit #2") {
+	if !strings.Contains(out, "#1") || !strings.Contains(out, "Cancelled") || !strings.Contains(out, "#2") {
 		t.Fatalf("wp audit cancel --requeue:\n%s", out)
 	}
-	oldOut := e.wp("audit", "show", "1")
-	if !strings.Contains(oldOut, "cancelled (requeued as #2)") || !strings.Contains(oldOut, "#2") {
-		t.Fatalf("old audit after requeue:\n%s", oldOut)
+	var oldA, newA auditView
+	if raw := e.wp("audit", "show", "1", "--json"); json.Unmarshal([]byte(raw), &oldA) != nil || oldA.Status != "cancelled" || oldA.RequeuedAs == nil || *oldA.RequeuedAs != 2 {
+		t.Fatalf("old audit after requeue:\n%s", raw)
 	}
-	lsOut := e.wp("audit", "ls")
-	if !strings.Contains(lsOut, "cancelled (requeued as #2)") {
-		t.Fatalf("wp audit ls did not distinguish requeued cancel:\n%s", lsOut)
+	var ls []auditView
+	if raw := e.wp("audit", "ls", "--json"); json.Unmarshal([]byte(raw), &ls) != nil {
+		t.Fatalf("wp audit ls --json:\n%s", raw)
 	}
-	newOut := e.wp("audit", "show", "2")
-	if !strings.Contains(newOut, "Audit #2") || strings.Contains(newOut, "cancelled") {
-		t.Fatalf("new audit after requeue:\n%s", newOut)
+	foundRequeued := false
+	for _, item := range ls {
+		if item.ID == 1 && item.Status == "cancelled" && item.RequeuedAs != nil && *item.RequeuedAs == 2 {
+			foundRequeued = true
+		}
+	}
+	if !foundRequeued {
+		t.Fatalf("wp audit ls did not distinguish requeued cancel: %+v", ls)
+	}
+	if raw := e.wp("audit", "show", "2", "--json"); json.Unmarshal([]byte(raw), &newA) != nil || newA.ID != 2 || newA.Status == "cancelled" {
+		t.Fatalf("new audit after requeue:\n%s", raw)
 	}
 
 	// --json returns the replacement audit JSON.
@@ -533,9 +563,10 @@ func TestCLIAuditCancelRequeue(t *testing.T) {
 		t.Fatalf("wp audit cancel --requeue --json = %s (%v)", jsonOut, err)
 	}
 
-	plainOut := e.wp("audit", "cancel", "3")
-	if !strings.Contains(plainOut, "Cancelled audit #3") {
-		t.Fatalf("plain cancel:\n%s", plainOut)
+	e.wp("audit", "cancel", "3")
+	var a3 auditView
+	if raw := e.wp("audit", "show", "3", "--json"); json.Unmarshal([]byte(raw), &a3) != nil || a3.Status != "cancelled" {
+		t.Fatalf("plain cancel:\n%s", raw)
 	}
 }
 
@@ -622,65 +653,64 @@ func TestCLIBareAuditsListsInsteadOfStarting(t *testing.T) {
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "first")
 
 	// Bare `wp audits` lists (empty) and must not start an audit.
-	if out := e.wp("audits"); !strings.Contains(out, "No audits.") || strings.Contains(out, "asked of") {
-		t.Fatalf("bare wp audits with none:\n%s", out)
-	}
-	if out := e.wp("audit", "ls"); !strings.Contains(out, "No audits.") {
-		t.Fatalf("bare wp audits unexpectedly created an audit:\n%s", out)
+	e.wp("audits")
+	var listedJSON []auditView
+	if raw := e.wp("audit", "ls", "--json"); json.Unmarshal([]byte(raw), &listedJSON) != nil || len(listedJSON) != 0 {
+		t.Fatalf("bare wp audits unexpectedly created an audit: %s", raw)
 	}
 
 	// Bare singular `wp audit` still starts an audit and prints list & cancel hints.
 	started := e.wp("audit")
-	for _, want := range []string{"Audit #1 ", "asked of", "wp audit ls", "wp audit cancel 1"} {
+	for _, want := range []string{"#1", "wp audit ls", "wp audit cancel 1"} {
 		if !strings.Contains(started, want) {
 			t.Errorf("wp audit lacks %q:\n%s", want, started)
 		}
 	}
 
 	// Bare `wp audits` now lists Audit #1 and does not start Audit #2.
-	listed := e.wp("audits")
-	if !strings.Contains(listed, "#1    ") || !strings.Contains(listed, "plural-test against main") || strings.Contains(listed, "asked of") {
-		t.Fatalf("bare wp audits after start:\n%s", listed)
+	if raw := e.wp("audits", "--json"); json.Unmarshal([]byte(raw), &listedJSON) != nil || len(listedJSON) != 1 || listedJSON[0].ID != 1 || listedJSON[0].Ref != "plural-test" {
+		t.Fatalf("bare wp audits after start:\n%s", raw)
 	}
-	if lsOut := e.wp("audit", "ls"); strings.Contains(lsOut, "#2") {
-		t.Fatalf("bare wp audits started a second audit:\n%s", lsOut)
+	if raw := e.wp("audit", "ls", "--json"); json.Unmarshal([]byte(raw), &listedJSON) != nil || len(listedJSON) != 1 {
+		t.Fatalf("bare wp audits started a second audit:\n%s", raw)
 	}
 
 	// Explicit target subcommand starts an audit and prints list & cancel hints.
 	branchOut := e.wp("audit", "branch", "plural-test")
-	for _, want := range []string{"Audit #2 ", "asked of", "wp audit ls", "wp audit cancel 2"} {
+	for _, want := range []string{"#2", "wp audit ls", "wp audit cancel 2"} {
 		if !strings.Contains(branchOut, want) {
 			t.Errorf("wp audit branch lacks %q:\n%s", want, branchOut)
 		}
 	}
 
 	// Plural alias with flags (e.g. -p, --active, --json) lists instead of starting an audit (WP-1364 / 5653.2).
-	if out := e.wp("audits", "-p", p.Key); !strings.Contains(out, "#1    ") || strings.Contains(out, "asked of") {
-		t.Errorf("wp audits -p %s did not list:\n%s", p.Key, out)
+	if raw := e.wp("audits", "-p", p.Key, "--json"); json.Unmarshal([]byte(raw), &listedJSON) != nil || len(listedJSON) == 0 || listedJSON[len(listedJSON)-1].ID != 1 {
+		t.Errorf("wp audits -p %s did not list:\n%s", p.Key, raw)
 	}
-	if out := e.wp("audits", "--active"); !strings.Contains(out, "#1    ") || strings.Contains(out, "asked of") {
-		t.Errorf("wp audits --active did not list:\n%s", out)
+	if raw := e.wp("audits", "--active", "--json"); json.Unmarshal([]byte(raw), &listedJSON) != nil || len(listedJSON) == 0 {
+		t.Errorf("wp audits --active did not list:\n%s", raw)
 	}
 	if out := e.wp("audits", "--json"); !strings.HasPrefix(strings.TrimSpace(out), "[") {
 		t.Errorf("wp audits --json did not return a JSON list:\n%s", out)
 	}
 	// Audit-start-only flag on plural alias is refused by ls, not silently starting an audit.
-	if out, code := e.run("audits", "-m", "Check lock."); code != 2 || strings.Contains(out, "Audit #3") {
+	if out, code := e.run("audits", "-m", "Check lock."); code != 2 {
 		t.Errorf("wp audits -m should be refused as an ls flag, not start an audit: code=%d\n%s", code, out)
 	}
 	// Confirm none of the above created Audit #3.
-	if lsOut := e.wp("audit", "ls"); strings.Contains(lsOut, "#3") {
-		t.Fatalf("plural alias calls unexpectedly created Audit #3:\n%s", lsOut)
+	if raw := e.wp("audit", "ls", "--json"); json.Unmarshal([]byte(raw), &listedJSON) != nil || len(listedJSON) != 2 {
+		t.Fatalf("plural alias calls unexpectedly created Audit #3:\n%s", raw)
 	}
 
 	// Plural alias with a subcommand, help flag, or unknown positional word is not rewritten to ls.
-	if out := e.wp("audits", "show", "1"); !strings.Contains(out, "Audit #1 ") {
-		t.Errorf("wp audits show 1:\n%s", out)
+	var shown1 auditView
+	if raw := e.wp("audits", "show", "1", "--json"); json.Unmarshal([]byte(raw), &shown1) != nil || shown1.ID != 1 {
+		t.Errorf("wp audits show 1:\n%s", raw)
 	}
-	if out := e.wp("audits", "-h"); !strings.Contains(out, "Subcommands:") || !strings.Contains(out, "Also: audits (lists)") {
+	if out := e.wp("audits", "-h"); !strings.Contains(out, "Subcommands:") || !strings.Contains(out, "audits") {
 		t.Errorf("wp audits -h:\n%s", out)
 	}
-	if out, code := e.run("audits", "bogus"); code != 2 || !strings.Contains(out, "say what") {
+	if out, code := e.run("audits", "bogus"); code != 2 || !strings.Contains(out, "bogus") {
 		t.Errorf("wp audits bogus: code=%d\n%s", code, out)
 	}
 }

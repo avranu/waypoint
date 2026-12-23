@@ -325,7 +325,7 @@ func TestBaseAdvisoriesFileOneTask(t *testing.T) {
 	af.mu.Unlock()
 	sweep()
 	got := tasks()
-	if len(got) != 1 || !strings.HasPrefix(got[0], "Fix the advisories on me/app main 4 claude ") || !strings.Contains(got[0], "wp ci log --repo me/app --run 10 --job advisories") {
+	if len(got) != 1 || !strings.Contains(got[0], "me/app") || !strings.Contains(got[0], "main") || !strings.Contains(got[0], "claude") || !strings.Contains(got[0], "wp ci log --repo me/app --run 10 --job "+advisoriesJob) {
 		t.Fatalf("tasks after an advisories failure: %q", got)
 	}
 	if r := af.rerun(); len(r) != 0 {

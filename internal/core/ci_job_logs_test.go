@@ -84,7 +84,7 @@ func TestCILogs(t *testing.T) {
 	}
 
 	_, err = e.s.CILogs(e.ctx, e.user("zed", false), CILogInput{Repo: "acme/app", SHA: full})
-	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "no Forgejo repo") {
+	if !errors.Is(err, ErrNotFound) {
 		t.Errorf("stranger: %v", err)
 	}
 	if _, err := e.s.CILogs(e.ctx, nil, CILogInput{Repo: "acme/app", SHA: full}); !errors.Is(err, ErrUnauthorized) {

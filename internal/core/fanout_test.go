@@ -196,7 +196,7 @@ func TestFanoutOverTheLineAsksFirst(t *testing.T) {
 		t.Fatalf("asked: %+v", f)
 	}
 	r, err := fe.s.GetRequest(fe.ctx, fe.admin, f.Request, 0)
-	if err != nil || !strings.Contains(r.Title, "$80") || !strings.Contains(r.Body, "Choose Start") {
+	if err != nil || !strings.Contains(r.Title, "$80") || !strings.Contains(r.Body, fanoutStart) {
 		t.Fatalf("the ask: %+v %v", r, err)
 	}
 	if c := fe.claim(f.ID); len(c.Start) != 0 || !strings.Contains(c.Waiting, f.Request) {

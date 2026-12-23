@@ -329,7 +329,7 @@ func TestSessionlessRunOfTheRoundsAgentCarriesTheRound(t *testing.T) {
 		t.Fatalf("Taken = %v, RunOpen = %v: want another agent's run with no session to take the task", in.Taken, in.RunOpen)
 	}
 	got, err := e.s.shipNewsNow(e.ctx, e.session, e.task.ID)
-	if err != nil || got == nil || !strings.Contains(got.Text, "a run of someone/else with no session holds it") {
+	if err != nil || got == nil || !strings.Contains(got.Text, "someone/else") || !strings.Contains(got.Text, "no session") {
 		t.Fatalf("shipNewsNow = %+v, %v: want the holder named", got, err)
 	}
 }

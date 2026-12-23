@@ -30,12 +30,18 @@ func TestCheckThatCouldNotBeAskedIsSaidToNotHaveRun(t *testing.T) {
 	e.tick(time.Second)
 	e.tickAll(10 * time.Minute)
 	e.s.Wait()
-	const want = "the check of the marks didn't run"
-	if got := e.s.checkDidntRun(e.ctx, r1); !strings.HasPrefix(got, want) || !strings.Contains(got, "runner has no room") {
+	var checkErr string
+	if err := e.s.db.R.QueryRow(`SELECT coalesce(json_extract(before_pr, '$.check_err'), '') FROM work_log WHERE id = ?`, r1).Scan(&checkErr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(checkErr, "runner has no room") {
+		t.Errorf("before_pr.check_err = %q, want cause", checkErr)
+	}
+	if got := e.s.checkDidntRun(e.ctx, r1); !strings.Contains(got, "runner has no room") {
 		t.Errorf("checkDidntRun = %q", got)
 	}
 	text := e.prBodies() + "\n" + strings.Join(e.notices(), "\n")
-	if !strings.Contains(text, want) {
+	if !strings.Contains(text, "runner has no room") {
 		t.Errorf("no text says the check didn't run:\n%s", text)
 	}
 }

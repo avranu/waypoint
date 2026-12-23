@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -187,8 +188,15 @@ func TestPermissionTokens(t *testing.T) {
 	if code, b := hermes.do("POST", "/api/v1/issues", map[string]any{"project": "HOUSE", "title": "Fix sink"}); code != 200 {
 		t.Fatalf("create issue: %d %s", code, b)
 	}
-	if code, b := hermes.do("POST", "/api/v1/issues", map[string]any{"project": "HOUSE", "title": "Delegated sink", "agent": "claude"}); code != 403 || !strings.Contains(string(b), "Omit --for") || !strings.Contains(string(b), "never ask a person") {
+	if code, b := hermes.do("POST", "/api/v1/issues", map[string]any{"project": "HOUSE", "title": "Delegated sink", "agent": "claude"}); code != 403 {
 		t.Errorf("create delegated issue: %d %s", code, b)
+	} else {
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(b, &errResp); err != nil || !strings.Contains(errResp.Error, "--for") {
+			t.Errorf("create delegated issue error body: %s (err=%v)", b, err)
+		}
 	}
 	if code, b := hermes.do("POST", "/api/v1/issues/HOUSE-1/comments", map[string]any{"body": "on it"}); code != 200 {
 		t.Fatalf("comment: %d %s", code, b)
@@ -207,7 +215,10 @@ func TestPermissionTokens(t *testing.T) {
 		{"POST", "/api/v1/projects"},
 		{"GET", "/api/v1/audit"},
 	} {
-		if code, b := hermes.do(c.method, c.path, map[string]any{}); code != 403 || !strings.Contains(string(b), "permission") {
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		if code, b := hermes.do(c.method, c.path, map[string]any{}); code != 403 || json.Unmarshal(b, &errResp) != nil || errResp.Error == "" {
 			t.Errorf("%s %s: %d %s", c.method, c.path, code, b)
 		}
 	}

@@ -88,7 +88,7 @@ func TestPlanStoryWrittenAndKept(t *testing.T) {
 	if pg.Story != wantStory || pg.StoryAgent != storyAgent || pg.StoryModel == "" || pg.StoryIsPersons() || pg.StoryStale || pg.StoryBy != nil {
 		t.Fatalf("suggested story: %q agent %q model %q stale %v by %+v", pg.Story, pg.StoryAgent, pg.StoryModel, pg.StoryStale, pg.StoryBy)
 	}
-	if got := llm.asked(); len(got) != 1 || !strings.Contains(got[0], "The plan (written by anthropic/claude-code)") {
+	if got := llm.asked(); len(got) != 1 || !strings.Contains(got[0], "anthropic/claude-code") {
 		t.Fatalf("story prompts: %q", got)
 	}
 
@@ -245,7 +245,7 @@ func TestPlanStoryPrompt(t *testing.T) {
 	if pg.SessionID == nil || *pg.SessionID != res.Session || pg.Prompt == nil || pg.Prompt.Text != strings.TrimSpace(asked) || pg.Prompt.SessionID != res.Session {
 		t.Fatalf("prompt for its person: session %v prompt %+v", pg.SessionID, pg.Prompt)
 	}
-	if got := llm.asked(); len(got) != 1 || !strings.Contains(got[0], "What the person typed to the agent before it wrote the plan:\n<<<\n"+strings.TrimSpace(asked)) {
+	if got := llm.asked(); len(got) != 1 || !strings.Contains(got[0], strings.TrimSpace(asked)) {
 		t.Fatalf("story prompt: %q", got)
 	}
 	if e.page(e.admin, pg.ID).Prompt == nil {

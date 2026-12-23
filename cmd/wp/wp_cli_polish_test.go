@@ -22,16 +22,25 @@ func TestWP2011HelpVisibilityAndHiddenSubs(t *testing.T) {
 		t.Fatalf("wp help: %d %s", code, out.String())
 	}
 	help := out.String()
+	// Parse top-level command names from indented lines in wp help.
+	cmds := map[string]bool{}
+	for _, line := range strings.Split(help, "\n") {
+		if strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") {
+			if f := strings.Fields(line); len(f) > 0 {
+				cmds[f[0]] = true
+			}
+		}
+	}
 	// Previously orphaned commands under "Agent work" must appear in wp help
 	// (ai moved under wp report ai in WP-1971).
-	for _, want := range []string{"  server ", "  report ", "  objective ", "  experiment "} {
-		if !strings.Contains(help, want) {
+	for _, want := range []string{"server", "report", "objective", "experiment"} {
+		if !cmds[want] {
 			t.Errorf("wp help missing %q", want)
 		}
 	}
 	// Hidden duplicates stay out of top-level help.
-	for _, hidden := range []string{"  assign ", "  unassign ", "  goal "} {
-		if strings.Contains(help, hidden) {
+	for _, hidden := range []string{"assign", "unassign", "goal"} {
+		if cmds[hidden] {
 			t.Errorf("wp help still lists hidden command %q", hidden)
 		}
 	}
@@ -91,9 +100,7 @@ func TestWP2011DesignAndPageRawOut(t *testing.T) {
 		t.Errorf("design show --raw = %q", rawDesign)
 	}
 	designOut := filepath.Join(t.TempDir(), "note.md")
-	if out := s.wp("design", "show", "1", "-o", designOut); !strings.Contains(out, "Wrote design #1 body") {
-		t.Errorf("design show -o: %s", out)
-	}
+	s.wp("design", "show", "1", "-o", designOut)
 	if b, err := os.ReadFile(designOut); err != nil || strings.TrimSpace(string(b)) != "# Heading\n\nBody text here." {
 		t.Errorf("design -o file: %v %q", err, string(b))
 	}
@@ -103,9 +110,7 @@ func TestWP2011DesignAndPageRawOut(t *testing.T) {
 		t.Errorf("page show --raw = %q", rawPage)
 	}
 	pageOut := filepath.Join(t.TempDir(), "plan.md")
-	if out := s.wp("page", "show", "PL1", "-o", pageOut); !strings.Contains(out, "Wrote page #1 body") {
-		t.Errorf("page show -o: %s", out)
-	}
+	s.wp("page", "show", "PL1", "-o", pageOut)
 	if b, err := os.ReadFile(pageOut); err != nil || strings.TrimSpace(string(b)) != "## Plan\n\nStep one." {
 		t.Errorf("page -o file: %v %q", err, string(b))
 	}

@@ -14,11 +14,11 @@ func TestAgentShellWithoutAgentHeaderCannotBypassRejectionGuards(t *testing.T) {
 	shellActor.Agent = ""
 	shellActor.AgentEnv = "claude"
 	// Without a note -> refused.
-	if _, err := re.s.MarkAuditFindings(re.ctx, &shellActor, MarkFindings{IDs: []string{re.id(1)}, State: "rejected"}); err == nil || !strings.Contains(err.Error(), "note") {
+	if _, err := re.s.MarkAuditFindings(re.ctx, &shellActor, MarkFindings{IDs: []string{re.id(1)}, State: "rejected"}); !IsInvalid(err) || !strings.Contains(err.Error(), "note") {
 		t.Fatalf("expected note requirement for AgentEnv actor, got %v", err)
 	}
 	// With note but without evidence -> refused.
-	if _, err := re.s.MarkAuditFindings(re.ctx, &shellActor, MarkFindings{IDs: []string{re.id(1)}, State: "rejected", Note: "not real"}); err == nil || !strings.Contains(err.Error(), "evidence") {
+	if _, err := re.s.MarkAuditFindings(re.ctx, &shellActor, MarkFindings{IDs: []string{re.id(1)}, State: "rejected", Note: "not real"}); !IsInvalid(err) || !strings.Contains(err.Error(), "evidence") {
 		t.Fatalf("expected evidence requirement for AgentEnv actor, got %v", err)
 	}
 	// With Haiku session and empty Agent header -> refused by model strength.
@@ -179,7 +179,7 @@ func TestSystemActorDeleteUserRefusesSoleOwner(t *testing.T) {
 	if _, err := ae.s.CreateProject(ae.ctx, uActor, ProjectInput{Key: &key, Name: &name}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ae.s.DeleteUser(ae.ctx, SystemActor(), u.ID); err == nil || !strings.Contains(err.Error(), "only owner") {
+	if err := ae.s.DeleteUser(ae.ctx, SystemActor(), u.ID); !IsInvalid(err) || !strings.Contains(err.Error(), "only owner") {
 		t.Fatalf("expected refusal when SystemActor deletes sole project owner, got %v", err)
 	}
 }

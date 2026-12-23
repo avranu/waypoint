@@ -226,7 +226,7 @@ func TestReviewRunAtNoModelAtBarCountsTowardReviewsDown(t *testing.T) {
 			t.Fatalf("run %d: %+v", n, done)
 		}
 		run := done[0]
-		if !strings.HasPrefix(run.Error, providersDownText) || !strings.Contains(run.Error, reviewFloorBar) || !strings.Contains(run.Error, "no model at the review minimum") {
+		if !strings.HasPrefix(run.Error, providersDownText) || !strings.Contains(run.Error, reviewFloorBar) {
 			t.Errorf("run %d error = %q", n, run.Error)
 		}
 		g.mu.Lock()

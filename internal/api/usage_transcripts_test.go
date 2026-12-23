@@ -233,7 +233,11 @@ func TestTranscriptQuotaAnswers507AndRedactionsArrive(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != 507 || !strings.Contains(string(body), core.TranscriptQuotaRefusal) {
+	var errBody struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &errBody)
+	if resp.StatusCode != 507 || errBody.Code != "transcript_full" {
 		t.Errorf("full archive: %d %s", resp.StatusCode, body)
 	}
 }

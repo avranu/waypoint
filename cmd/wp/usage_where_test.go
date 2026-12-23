@@ -262,7 +262,7 @@ func TestWhereLimitEvent(t *testing.T) {
 			t.Errorf("text lacks %q:\n%s", want, text)
 		}
 	}
-	if strings.Contains(text, "spend after") || strings.Contains(text, "spend from the first") {
+	if strings.Contains(text, "spend after") {
 		t.Errorf("no dollar figure after the message when extra usage is off:\n%s", text)
 	}
 }

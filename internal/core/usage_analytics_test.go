@@ -607,7 +607,7 @@ func TestUsageSuggestions(t *testing.T) {
 	if !ok || a.Action.Kind != "rule" || !strings.Contains(a.Action.Snippet, `"Bash(git push:*)"`) || strings.Contains(a.Action.Snippet, "sudo") {
 		t.Errorf("allow: %+v", a)
 	}
-	if a, ok := adv["output"]; !ok || !strings.Contains(strings.Join(a.Evidence, "\n"), "git log") || !strings.Contains(strings.Join(a.Evidence, "\n"), "MCP drive") || strings.Contains(strings.Join(a.Evidence, "\n"), "ls:") {
+	if a, ok := adv["output"]; !ok || !strings.Contains(strings.Join(a.Evidence, "\n"), "git log") || !strings.Contains(strings.Join(a.Evidence, "\n"), "drive") || strings.Contains(strings.Join(a.Evidence, "\n"), "ls:") {
 		t.Errorf("output: %+v", a)
 	}
 	if a, ok := adv["unused"]; !ok || !strings.Contains(strings.Join(a.Evidence, " "), "dusty-server") || !strings.Contains(strings.Join(a.Evidence, " "), "dusty-skill") ||

@@ -236,8 +236,9 @@ func TestLogStoreRecoversFromWriteError(t *testing.T) {
 	waitWritten(t, st)
 	r.add(c.t.Add(2*time.Second), slog.LevelInfo, "back", "")
 	r.Close()
-	if got := diskMsgs(t, dir); got != "first,back,log records dropped: the log file writer fell behind or failed" {
-		t.Errorf("on disk: %s", got)
+	recs := diskRecords(t, dir)
+	if len(recs) != 3 || recs[0].Msg != "first" || recs[1].Msg != "back" || recs[2].Level != slog.LevelWarn.String() || recs[2].Attrs != "dropped=1" {
+		t.Errorf("on disk: %+v", recs)
 	}
 }
 
@@ -260,8 +261,9 @@ func TestLogStoreCountsUnopenedFile(t *testing.T) {
 	}
 	r.add(c.t.Add(3*time.Minute), slog.LevelInfo, "back", "")
 	waitWritten(t, r.store)
-	if got := diskMsgs(t, dir); got != "first,back,log records dropped: the log file writer fell behind or failed" {
-		t.Errorf("on disk: %s", got)
+	recs := diskRecords(t, dir)
+	if len(recs) != 3 || recs[0].Msg != "first" || recs[1].Msg != "back" || recs[2].Level != slog.LevelWarn.String() || recs[2].Attrs != "dropped=1" {
+		t.Errorf("on disk: %+v", recs)
 	}
 
 	if err := os.Mkdir(filepath.Join(dir, "waypoint-2026-11-13.jsonl"), 0o700); err != nil {
@@ -274,14 +276,10 @@ func TestLogStoreCountsUnopenedFile(t *testing.T) {
 	}
 	r.Close()
 	var attrs []string
-	st := &logStore{dir: dir}
-	for _, f := range st.files() {
-		st.readFile(f, func(rec LogRecord) bool {
-			if strings.HasPrefix(rec.Msg, "log records dropped") {
-				attrs = append(attrs, rec.Attrs)
-			}
-			return true
-		})
+	for _, rec := range diskRecords(t, dir) {
+		if strings.HasPrefix(rec.Attrs, "dropped=") {
+			attrs = append(attrs, rec.Attrs)
+		}
 	}
 	if got := strings.Join(attrs, ","); got != "dropped=1,dropped=1" {
 		t.Errorf("markers: %s", got)
@@ -302,6 +300,20 @@ func waitWritten(t *testing.T, st *logStore) {
 	st.mu.Lock()
 	st.flush()
 	st.mu.Unlock()
+}
+
+// diskRecords is every record in dir's files, in order.
+func diskRecords(t *testing.T, dir string) []LogRecord {
+	t.Helper()
+	st := &logStore{dir: dir}
+	var out []LogRecord
+	for _, f := range st.files() {
+		st.readFile(f, func(rec LogRecord) bool {
+			out = append(out, rec)
+			return true
+		})
+	}
+	return out
 }
 
 // diskMsgs is the messages of every record in dir's files, in order.

@@ -23,13 +23,13 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 			t.Errorf("one task missing %q:\n%s", want, out)
 		}
 	}
-	if out = s.wp("next", first, "--no-brief"); !strings.Contains(out, "`wp ship -m") {
+	if out = s.wp("next", first, "--no-brief"); !strings.Contains(out, "wp ship -m") {
 		t.Errorf("asked again, still the one:\n%s", out)
 	}
-	if out = s.wp("next", second, "--no-brief"); !strings.Contains(out, "`wp ship "+second+" -m") {
+	if out = s.wp("next", second, "--no-brief"); !strings.Contains(out, "wp ship "+second+" -m") {
 		t.Errorf("second task:\n%s", out)
 	}
-	if out, code := s.run("done", "-m", "x"); code == 0 || !strings.Contains(out, "you hold "+second+", "+first) {
+	if out, code := s.run("done", "-m", "x"); code == 0 || !strings.Contains(out, second) || !strings.Contains(out, first) {
 		t.Errorf("two held, no KEY: exit %d\n%s", code, out)
 	}
 	s.wp("done", first, "-m", "x")
@@ -41,15 +41,15 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 		t.Errorf("done elsewhere in the session:\n%s", out)
 	}
 	fourth := s.task("Fourth")
-	if out = s.wp("next", fourth, "-p", claimProject(fourth), "--no-brief"); !strings.Contains(out, "`wp ship -m") {
+	if out = s.wp("next", fourth, "-p", claimProject(fourth), "--no-brief"); !strings.Contains(out, "wp ship -m") {
 		t.Errorf("the only one left:\n%s", out)
 	}
 	fifth := s.task("Fifth")
 	t.Chdir(s.repo)
-	if out = s.wp("next", fifth, "--no-brief"); !strings.Contains(out, "`wp ship "+fifth+" -m") {
+	if out = s.wp("next", fifth, "--no-brief"); !strings.Contains(out, "wp ship "+fifth+" -m") {
 		t.Errorf("one held in the worktree:\n%s", out)
 	}
-	if out, code := s.run("release", "-m", "x"); code == 0 || !strings.Contains(out, "you hold ") {
+	if out, code := s.run("release", "-m", "x"); code == 0 || !strings.Contains(out, fourth) || !strings.Contains(out, fifth) {
 		t.Errorf("one here, one in the worktree: exit %d\n%s", code, out)
 	}
 	s.asHuman()
@@ -63,7 +63,7 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 	s.asHuman()
 	s.wp("edit", sixth, "--status", "Done")
 	s.asAgent()
-	if out = s.wp("next", seventh, "--no-brief"); !strings.Contains(out, "`wp ship -m") {
+	if out = s.wp("next", seventh, "--no-brief"); !strings.Contains(out, "wp ship -m") {
 		t.Errorf("held one finished on the board:\n%s", out)
 	}
 	s.wp("done", "-m", "x")
@@ -97,8 +97,8 @@ func TestAssignedNextOpensAndEndsTheAnswer(t *testing.T) {
 		t.Errorf("ship instruction said twice:\n%s", out)
 	}
 	s.wp("hold", "-m", "stale")
-	if show := s.wp("show", key); !strings.Contains(show, "On hold") {
-		t.Errorf("declined:\n%s", show)
+	if d, err := s.svc.GetIssue(context.Background(), s.me, key); err != nil || d.Hold == nil {
+		t.Errorf("declined: err=%v hold=%+v", err, d.Hold)
 	}
 	if out, code := s.run("next", key, "--no-brief"); code == 0 {
 		t.Errorf("a held task was handed out again:\n%s", out)

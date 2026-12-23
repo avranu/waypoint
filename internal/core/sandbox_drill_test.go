@@ -72,7 +72,7 @@ func TestSandboxDrill(t *testing.T) {
 		t.Fatalf("%d drills before the machine could run one", n)
 	}
 	web := e.browser(bob)
-	if _, err := e.s.StartSandboxDrill(e.ctx, web, r.ID); !IsInvalid(err) || !strings.Contains(err.Error(), "no repo user") {
+	if _, err := e.s.StartSandboxDrill(e.ctx, web, r.ID); !IsInvalid(err) || !strings.Contains(err.Error(), "repo user") {
 		t.Errorf("drill with no repo user: %v", err)
 	}
 
@@ -210,7 +210,7 @@ func TestSandboxDrill(t *testing.T) {
 		t.Errorf("drill on a paused machine: %v", err)
 	}
 	ms, _ := e.s.SandboxMachines(e.ctx, admin)
-	if len(ms) != 1 || ms[0].Drill == nil || ms[0].Drill.ID != d.ID || ms[0].Drill.State != DrillPassed || ms[0].DrillBlocked != "its sandboxing is paused" {
+	if len(ms) != 1 || ms[0].Drill == nil || ms[0].Drill.ID != d.ID || ms[0].Drill.State != DrillPassed || !strings.Contains(ms[0].DrillBlocked, "paused") {
 		t.Errorf("machine drill %+v", ms)
 	}
 }

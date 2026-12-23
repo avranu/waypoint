@@ -80,36 +80,36 @@ func TestSleepLoopText(t *testing.T) {
 		want []string
 	}{
 		{`timeout 175 bash -c 'while pgrep -f "du -x -B1 --max-depth=3" >/dev/null; do sleep 5; done'; echo rc=$?`, callerFg,
-			[]string{"gives up after 175s", "`timeout 590 tail --pid=$(pgrep -of \"du -x -B1 --max-depth=3\") -f /dev/null`", "600000"}},
+			[]string{"175s", `timeout 590 tail --pid=$(pgrep -of "du -x -B1 --max-depth=3") -f /dev/null`, "600000"}},
 		{`while kill -0 2461407 2>/dev/null; do sleep 5; done`, callerBg,
-			[]string{"run_in_background: true", "`timeout 590 tail --pid=2461407 -f /dev/null`", "end your turn"}},
+			[]string{"run_in_background: true", `timeout 590 tail --pid=2461407 -f /dev/null`, "end your turn"}},
 		{`while kill -0 2461407 2>/dev/null; do sleep 5; done`, callerMain,
 			[]string{"run_in_background: true", "tail --pid=2461407 -f /dev/null"}},
 		{`while pgrep -f '[w]p testsum' >/dev/null; do sleep 5; done; cat out.txt`, callerMain,
 			[]string{"queue for the slot themselves", "never on `pgrep -f 'wp testsum'`"}},
 		{`(wp testsum -- go test ./cmd/wp -run Guard > out.txt 2>&1 &); while pgrep -f '[w]p testsum' >/dev/null; do sleep 10; done`, callerFg,
-			[]string{"Run it as `wp testsum -- go test ./cmd/wp -run Guard`"}},
+			[]string{"wp testsum -- go test ./cmd/wp -run Guard"}},
 		{`timeout 175 bash -c 'until [ -s /tmp/x/b.output ]; do sleep 5; done'; tail /tmp/x/b.output`, callerFg,
-			[]string{"gives up after 175s", "`timeout 590 bash -c 'until [ -s /tmp/x/b.output ]; do sleep 5; done'`", "600000"}},
+			[]string{"175s", `timeout 590 bash -c 'until [ -s /tmp/x/b.output ]; do sleep 5; done'`, "600000"}},
 		{`until grep -q "ready" /tmp/x/run.log; do sleep 15; done`, callerBg,
-			[]string{"run_in_background", "`timeout 590 bash -c 'until grep -q \"ready\" /tmp/x/run.log; do sleep 5; done'`"}},
+			[]string{"run_in_background", `timeout 590 bash -c 'until grep -q "ready" /tmp/x/run.log; do sleep 5; done'`}},
 		{`until grep -q "ready" /tmp/x/run.log; do sleep 15; done`, callerMain,
-			[]string{"Monitor command: `until grep -q \"ready\" /tmp/x/run.log; do sleep 5; done`"}},
+			[]string{`until grep -q "ready" /tmp/x/run.log; do sleep 5; done`}},
 		{`while pgrep -f x >/dev/null; do sleep 5; done`, callerMain,
 			[]string{"tail --pid=$(pgrep -of x)"}},
 		{`timeout 175 bash -c 'while [ ! -s /tmp/x/report.out ]; do sleep 5; done'; cat /tmp/x/report.out`, callerFg,
-			[]string{"`timeout 590 bash -c 'until [ -s /tmp/x/report.out ]; do sleep 5; done'`"}},
+			[]string{`timeout 590 bash -c 'until [ -s /tmp/x/report.out ]; do sleep 5; done'`}},
 		{`for i in $(seq 1 20); do c=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:21330/); [ "$c" != 000 ] && break; sleep 3; done`, callerFg,
-			[]string{"gives up after 60s", "600000"}},
+			[]string{"60s", "600000"}},
 		{`(wp testsum -- go test ./cmd/wp -run 'Guard' 2>&1 | tail -5 &); until go vet ./cmd/wp >/dev/null 2>&1; do sleep 10; done`, callerFg,
-			[]string{"Run it as `wp testsum -- go test ./cmd/wp -run 'Guard'`"}},
+			[]string{"wp testsum -- go test ./cmd/wp -run 'Guard'"}},
 		// The run is cut out whole: a quoted pipe, a numeric last argument.
 		{`(wp testsum -- go test ./cmd/wp -run 'TestA|TestB' 2>&1 | tail -5 &); until [ -s out ]; do sleep 10; done`, callerFg,
-			[]string{"Run it as `wp testsum -- go test ./cmd/wp -run 'TestA|TestB'`"}},
+			[]string{"wp testsum -- go test ./cmd/wp -run 'TestA|TestB'"}},
 		{`wp testsum -- go test ./x -count 1; until [ -s out ]; do sleep 10; done`, callerFg,
-			[]string{"Run it as `wp testsum -- go test ./x -count 1`"}},
+			[]string{"wp testsum -- go test ./x -count 1"}},
 		{`timeout 100 bash -c 'until timeout 5 curl -sf db; do sleep 10; done'`, callerFg,
-			[]string{"gives up after 100s"}},
+			[]string{"100s"}},
 		// A condition that reads a variable is not copied: it would not be set in the new shell.
 		{`until [ -s $S/out ]; do sleep 15; done`, callerFg,
 			[]string{"CHECK"}},
@@ -190,7 +190,7 @@ func TestSleepLoopTestsumIncludesHistoryTimeout(t *testing.T) {
 	zero := 0
 	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "uv run pytest -q", Class: slotClassLong, At: 1, Secs: 313, Exit: &zero})
 	got := sleepWaitText(`(wp testsum -- uv run pytest -q > out.txt 2>&1 &); while pgrep -f '[w]p testsum' >/dev/null; do sleep 10; done`, callerMain)
-	if !strings.Contains(got, "Run it as `timeout 16m wp testsum -- uv run pytest -q`") {
+	if !strings.Contains(got, "timeout 16m wp testsum -- uv run pytest -q") {
 		t.Errorf("sleepWaitText lacks history-based timeout:\n%s", got)
 	}
 }

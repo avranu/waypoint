@@ -104,9 +104,22 @@ func TestTrustedCountIsWhatWasKept(t *testing.T) {
 	}
 	re.llm.answers[museModel] = `{"findings":[` + strings.Join(fs, ",") + `]}`
 	run := re.review(t)
-	if len(run.Findings) != 12 || !strings.Contains(run.Summary, "8 findings and 4 more kept, not posted") ||
-		!strings.Contains(run.Summary, "; 12 from a trusted reviewer") {
-		t.Errorf("%d findings, summary = %q", len(run.Findings), run.Summary)
+	var posted, later, trusted int
+	for _, f := range run.Findings {
+		if f.Placement == placementLater {
+			later++
+		} else {
+			posted++
+		}
+		if f.Verify == VerifyTrusted {
+			trusted++
+		}
+	}
+	if len(run.Findings) != 12 || posted != 8 || later != 4 || trusted != 12 ||
+		!strings.Contains(run.Summary, fmt.Sprintf("%d findings", posted)) ||
+		!strings.Contains(run.Summary, fmt.Sprintf("%d more kept", later)) ||
+		!strings.Contains(run.Summary, fmt.Sprintf("%d from a trusted reviewer", trusted)) {
+		t.Errorf("%d findings (posted %d, later %d, trusted %d), summary = %q", len(run.Findings), posted, later, trusted, run.Summary)
 	}
 }
 

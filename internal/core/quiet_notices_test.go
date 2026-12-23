@@ -26,7 +26,7 @@ func TestBabysitMergeDoesNotWakeTheAgent(t *testing.T) {
 		t.Error("its person wasn't notified")
 	}
 	res := be.hookAs("UserPromptSubmit")
-	if len(res.Messages) != 1 || !strings.Contains(res.Text, "for your information") || !strings.Contains(res.Text, "merged") {
+	if len(res.Messages) != 1 || !strings.Contains(res.Text, "o/r#7") || !strings.Contains(res.Text, "merged") {
 		t.Fatalf("bundled with the next prompt: %q", res.Text)
 	}
 	if res := be.hookAs("UserPromptSubmit"); res.Text != "" {
@@ -39,7 +39,7 @@ func TestBabysitNotifyAndFailuresStillWake(t *testing.T) {
 	pr := be.open()
 	b := be.start(pr)
 	be.s.babysitTell(be.ctx, b, pr, "gave_up", "Waypoint gave up babysitting o/r#7: it failed.")
-	if res := be.hookAs("Stop"); len(res.Messages) != 1 || !strings.HasPrefix(res.Text, "Waypoint's babysitter: Waypoint gave up") {
+	if res := be.hookAs("Stop"); len(res.Messages) != 1 || !strings.Contains(res.Text, "o/r#7") || !strings.Contains(strings.ToLower(res.Text), "gave up") {
 		t.Fatalf("a failure didn't reach the stop: %q", res.Text)
 	}
 	b2, err := be.s.StartBabysit(be.ctx, be.agent, pr.ID, BabysitInput{Notify: true})

@@ -60,7 +60,7 @@ func TestReviewOfAnOldHeadPostsNothing(t *testing.T) {
 			if l.n < c.at {
 				t.Fatalf("%d model calls, the push lands on call %d", l.n, c.at)
 			}
-			if len(done) != 1 || done[0].Status != "skipped" || !strings.Contains(done[0].Summary, "newer push (bbbbbbb") {
+			if len(done) != 1 || done[0].Status != "skipped" || !strings.Contains(done[0].Summary, short("bbbbbbb2222")) {
 				t.Errorf("runs = %+v", done)
 			}
 			if len(pe.fg.reviews) != 0 || len(pe.fg.lines) != 0 || slices.ContainsFunc(pe.fg.reactions, func(r string) bool { return strings.Contains(r, "+1@") }) {
@@ -160,7 +160,7 @@ func TestSkipStaleRuns(t *testing.T) {
 		name, status, change, why string
 	}{
 		{"running, current", "running", `UPDATE pull_requests SET title = title`, ""},
-		{"running, head moved", "running", `UPDATE pull_requests SET head_sha = 'bbbbbbb2222'`, "newer push (bbbbbbb"},
+		{"running, head moved", "running", `UPDATE pull_requests SET head_sha = 'bbbbbbb2222'`, short("bbbbbbb2222")},
 		{"running, superseded", "running", `UPDATE pull_requests SET superseded_at = 1`, "superseded"},
 		{"queued, superseded", "queued", `UPDATE pull_requests SET superseded_at = 1`, "superseded"},
 	} {

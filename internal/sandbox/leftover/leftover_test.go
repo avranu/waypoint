@@ -135,7 +135,7 @@ func TestBundleHeadOffTheBase(t *testing.T) {
 	run(t, dir, "reset", "--quiet", "--hard", root)
 	write(t, dir, "b.txt", "b\n")
 	var out bytes.Buffer
-	if _, err := Bundle(context.Background(), Options{Dir: dir, Base: base}, &out); err == nil || !strings.Contains(err.Error(), "doesn't build on the base") {
+	if _, err := Bundle(context.Background(), Options{Dir: dir, Base: base}, &out); err == nil || !strings.Contains(err.Error(), "HEAD") || !strings.Contains(err.Error(), "base") {
 		t.Fatalf("err = %v, want HEAD off the base", err)
 	}
 	if out.Len() != 0 {

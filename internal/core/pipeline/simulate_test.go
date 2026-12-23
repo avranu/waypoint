@@ -325,10 +325,10 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resShort.Deterministic {
 		gatesShort[g.ID] = g
 	}
-	if !strings.Contains(gatesShort["secrets"].TriggeredHint, "1 added line(s) were outside") {
+	if !strings.Contains(gatesShort["secrets"].TriggeredHint, "1 added line") || !strings.Contains(gatesShort["secrets"].TriggeredHint, "hunk") {
 		t.Fatalf("expected short-hunk secrets warning, got %q", gatesShort["secrets"].TriggeredHint)
 	}
-	if !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "1 added line(s) were outside") {
+	if !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "1 added line") || !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "hunk") {
 		t.Fatalf("expected short-hunk hygiene warning, got %q", gatesShort["diff_hygiene"].TriggeredHint)
 	}
 
@@ -545,7 +545,7 @@ func TestUnscannedAddedLinesHeaderAware(t *testing.T) {
 	inHunk := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+++ x\n+y\n"
 	g := simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: inHunk, Round: 1, HumanTask: true}))
 	for _, id := range []string{"secrets", "diff_hygiene"} {
-		if !strings.Contains(g[id].TriggeredHint, "1 added line(s) were outside") {
+		if !strings.Contains(g[id].TriggeredHint, "1 added line") || !strings.Contains(g[id].TriggeredHint, "hunk") {
 			t.Fatalf("%s hint = %q, want 1 unscanned line", id, g[id].TriggeredHint)
 		}
 	}
@@ -553,7 +553,7 @@ func TestUnscannedAddedLinesHeaderAware(t *testing.T) {
 	noHeader := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+ok\n" +
 		"diff --git a/b.go b/b.go\n@@ -0,0 +1,2 @@\n+p\n+q\n"
 	g = simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: noHeader, Round: 1, HumanTask: true}))
-	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "2 added line(s)") || !strings.Contains(h, "without a +++ header") {
+	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "2 added line") || !strings.Contains(h, "+++") {
 		t.Fatalf("secrets hint = %q, want 2 unscanned lines naming a missing +++ header", h)
 	}
 }
@@ -570,7 +570,7 @@ func TestUnscannedAddedLinesFollowHunkState(t *testing.T) {
 	}
 	g := simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: afterRemoved, Round: 1, HumanTask: true}))
 	for _, id := range []string{"secrets", "diff_hygiene"} {
-		if !strings.Contains(g[id].TriggeredHint, "1 added line(s) were outside") {
+		if !strings.Contains(g[id].TriggeredHint, "1 added line") || !strings.Contains(g[id].TriggeredHint, "hunk") {
 			t.Fatalf("%s hint = %q, want 1 unscanned line", id, g[id].TriggeredHint)
 		}
 	}

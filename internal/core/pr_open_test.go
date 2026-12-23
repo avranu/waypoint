@@ -23,13 +23,13 @@ func TestOpenPullRequest(t *testing.T) {
 	e.forgePeople(f, "wp-bot")
 	in := OpenPRInput{Project: p.Key, Head: "feature", Title: "Do it", Body: "Because."}
 
-	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); err == nil || !strings.Contains(err.Error(), "no repository attached") {
+	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); !IsInvalid(err) || !strings.Contains(err.Error(), "repository") {
 		t.Errorf("no repo attached: %v", err)
 	}
 	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "acme/app", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); err == nil || !strings.Contains(err.Error(), "no API token") {
+	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); !IsInvalid(err) || !strings.Contains(err.Error(), "token") {
 		t.Errorf("no token: %v", err)
 	}
 	if _, err := e.s.UpdateForge(e.ctx, e.admin, f.ID, ForgeInput{Token: str("t")}); err != nil {
@@ -40,7 +40,7 @@ func TestOpenPullRequest(t *testing.T) {
 	if _, err := e.s.OpenPullRequest(e.ctx, outsider, in); err == nil {
 		t.Error("an outsider opened a pull request")
 	}
-	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, OpenPRInput{Project: p.Key, Head: "main", Title: "x"}); err == nil || !strings.Contains(err.Error(), "base branch") {
+	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, OpenPRInput{Project: p.Key, Head: "main", Title: "x"}); !IsInvalid(err) || !strings.Contains(err.Error(), "base branch") {
 		t.Errorf("from the base branch: %v", err)
 	}
 	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, OpenPRInput{Project: p.Key, Head: "feature"}); !IsInvalid(err) {
@@ -421,7 +421,7 @@ func TestOpenWithBaseFailsWhenForgeCannotMove(t *testing.T) {
 	}
 	g.baseErr = errors.New("the forge refused")
 	in.Base = "release"
-	if _, err := e.s.OpenPullRequest(e.ctx, agent, in); err == nil || !strings.Contains(err.Error(), "moving it failed") {
+	if _, err := e.s.OpenPullRequest(e.ctx, agent, in); !errors.Is(err, g.baseErr) {
 		t.Fatalf("open with --base the forge refuses: %v", err)
 	}
 	if err := e.s.EditPullRequest(e.ctx, agent, res.Pull.ID, EditPRInput{Base: str("release")}); err == nil {
@@ -471,7 +471,7 @@ func stackedPairWith(t *testing.T, state string, arm bool) (se *shipEnv, parent,
 // its review. The parent's merge moves it onto the parent's base, still
 // armed, same head and reviews, and it is held no longer.
 func TestStackedChildWaitsForParent(t *testing.T) {
-	se, parent, _ := stackedPair(t)
+	se, _, _ := stackedPair(t)
 	before := se.pr(6)
 	for range 2 {
 		se.poll()
@@ -520,8 +520,9 @@ func TestStackedChildWaitsForParent(t *testing.T) {
 	if !slices.Equal(se.sg.baseEdits, []string{"6:main"}) {
 		t.Errorf("base edits %v", se.sg.baseEdits)
 	}
-	if n := se.auditCount("pr.edit", "moved the base from "+parent.HeadRef+" to main of"); n != 1 {
-		t.Errorf("%d audit entries for the move", n)
+	var n int
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT count(*) FROM audit_log WHERE action = 'pr.edit' AND target_id = ?`, c.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("%d audit entries for the move (err=%v)", n, err)
 	}
 }
 

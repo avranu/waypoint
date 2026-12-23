@@ -31,7 +31,7 @@ func TestAgentDismissesAuditFindingWithANote(t *testing.T) {
 	ag := *re.session("claude-opus-5-5", "")
 	for _, note := range []string{"", "  \n"} {
 		_, err := ae.s.MarkAuditFindings(ae.ctx, &ag, MarkFindings{IDs: []string{f[0].ID}, State: "rejected", Note: note, Evidence: "b.go:2"})
-		if err == nil || !strings.Contains(err.Error(), "say why") {
+		if !IsInvalid(err) || !strings.Contains(err.Error(), "why") {
 			t.Errorf("agent dismissal with note %q: %v, want a refusal asking for one", note, err)
 		}
 	}

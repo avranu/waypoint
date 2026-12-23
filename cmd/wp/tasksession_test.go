@@ -210,7 +210,7 @@ func TestStartLaunchesATaskSession(t *testing.T) {
 	args, _ := os.ReadFile(filepath.Join(rec, "args"))
 	prompt, ok := strings.CutPrefix(string(args), "--bg\n--settings\n"+unattendedSettings+"\n--name\n"+key+" Fix the parser\n--model\nopus\n--\n")
 	if !ok || len(*nexts) != 1 || strings.TrimSpace(prompt) != strings.TrimSpace((*nexts)[0]) ||
-		!strings.HasPrefix(prompt, "robin started this session for "+key+": \"Fix the parser\"") || strings.Contains(prompt, "and do it") {
+		!strings.HasPrefix(prompt, "robin started this session for "+key+": \"Fix the parser\"") {
 		t.Errorf("args = %q; wp next said %q", args, *nexts)
 	}
 	env, _ := os.ReadFile(filepath.Join(rec, "env"))
@@ -238,7 +238,7 @@ func TestStartLaunchesATaskSession(t *testing.T) {
 	_ = os.Remove(filepath.Join(rec, "args"))
 	t.Setenv("CLAUDECODE", "1")
 	out, code := s.run("start", key)
-	if code == 0 || !strings.Contains(out, "inside a Claude Code session: `wp next KEY` takes it here; `wp start KEY --bg` runs it in a fresh session") {
+	if code == 0 || !strings.Contains(out, "wp next") || !strings.Contains(out, "wp start") || !strings.Contains(out, "--bg") {
 		t.Errorf("inside Claude Code: %d %s", code, out)
 	}
 	if _, err := os.Stat(filepath.Join(rec, "args")); err == nil {

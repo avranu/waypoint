@@ -826,7 +826,7 @@ func TestRunChainExcludesGatewayRouteModelOnBadOutput(t *testing.T) {
 	}
 	mu.Unlock()
 	_, err = e.s.runAI(e.ctx, "task_safety", driftSystem, "Check pull request", driftSchema, &ans)
-	if err == nil || !strings.Contains(err.Error(), `answer didn't fit`) || !strings.Contains(err.Error(), `lacks "kind"`) {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), `lacks "kind"`) {
 		t.Fatalf("bounded failure err = %v", err)
 	}
 	if len(seenExclude) != maxBadOutputRouteRetries+1 {

@@ -452,7 +452,7 @@ func TestReLogin(t *testing.T) {
 	}
 
 	bad := newClient(t, Config{URL: ts.URL, CAPEM: ca, Key: "k", Username: "waypoint", Password: "nope"})
-	if err := bad.JSON(ctx, http.MethodGet, "/api/sessions", nil, nil, nil); err == nil || !strings.Contains(err.Error(), "refused Waypoint's login") {
+	if err := bad.JSON(ctx, http.MethodGet, "/api/sessions", nil, nil, nil); !errors.As(err, &he) || he.Status != http.StatusUnauthorized || !strings.Contains(strings.ToLower(he.Msg), "login") {
 		t.Errorf("wrong password: %v", err)
 	}
 

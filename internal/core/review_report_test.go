@@ -129,7 +129,7 @@ func TestReviewJobWarningKeptOnTheStep(t *testing.T) {
 	e := sessionLoopEnv(t, nil)
 	e.sessionRoundWith(AutopilotJobResult{Outcome: "reviewing", Detail: "typed while the registry said busy", Warning: "the session's screen didn't show it starting the review within 15s; check it"})
 	st := e.step()
-	if st.reason != WaitReviewing || !strings.Contains(st.detail, "(typed while the registry said busy)") || !strings.Contains(st.detail, "; the session's screen didn't show it starting") {
+	if st.reason != WaitReviewing || !strings.Contains(st.detail, "typed while the registry said busy") || !strings.Contains(st.detail, "the session's screen didn't show it starting") {
 		t.Fatalf("step = %+v", st)
 	}
 }
@@ -458,7 +458,7 @@ func TestOwnReportCheckedAgainstReviewer(t *testing.T) {
 		if most != 1+checkLeftOutMax {
 			t.Errorf("the check may report %d findings, want %d", most, 1+checkLeftOutMax)
 		}
-		for _, w := range []string{"Marked fixed: Made in New.", "in the reviewer's own words", "Load drops the last row: the loop stops one short.", "[left out]", "right to reject, or mark fixed"} {
+		for _, w := range []string{"Marked fixed: Made in New.", "in the reviewer's own words", "Load drops the last row: the loop stops one short.", "left out", "right to reject, or mark fixed"} {
 			if !strings.Contains(prompt, w) {
 				t.Errorf("the check's prompt lacks %q:\n%s", w, prompt)
 			}
@@ -503,7 +503,7 @@ func TestOwnReportCheckedAgainstReviewer(t *testing.T) {
 		if most != checkLeftOutMax {
 			t.Errorf("the check may report %d findings, want %d", most, checkLeftOutMax)
 		}
-		for _, w := range []string{"The author reported that its review raised nothing", "Save writes to a nil map.", "[left out]"} {
+		for _, w := range []string{"The author reported that its review raised nothing", "Save writes to a nil map.", "left out"} {
 			if !strings.Contains(prompt, w) {
 				t.Errorf("the check's prompt lacks %q:\n%s", w, prompt)
 			}
@@ -1084,7 +1084,7 @@ func TestReportRoundOfTwoBranches(t *testing.T) {
 
 // A confirmed panel problem the session's report doesn't list is read
 // against it: the panel's own-review row is part of what the session's
-// reviewer said, so the check is told to report it "[left out]" (G9, E3).
+// reviewer said, so the check is told to report it "left out" (G9, E3).
 func TestReportLeavesOutPanelProblem(t *testing.T) {
 	a, _, _ := firstEnv(t)
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
@@ -1115,7 +1115,7 @@ func TestReportLeavesOutPanelProblem(t *testing.T) {
 	if err := a.s.db.R.QueryRow(`SELECT prompt FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, round)).Scan(&prompt); err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range []string{"b.go:8 drops the last row", "[left out]"} {
+	for _, w := range []string{"b.go:8 drops the last row", "left out"} {
 		if !strings.Contains(prompt, w) {
 			t.Errorf("the check's prompt lacks %q:\n%s", w, prompt)
 		}

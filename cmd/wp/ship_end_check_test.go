@@ -156,7 +156,7 @@ func TestShipDefaultCheckThatCannotStartShipsNothing(t *testing.T) {
 	shipScopedCheck = func(c *cli) (int, error) { return 0, errors.New("fork/exec: no such file") }
 	c := &cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}}
 	err := c.runDefaultShipCheck()
-	if err == nil || !strings.Contains(err.Error(), "fork/exec: no such file") || !strings.Contains(err.Error(), "(nothing shipped; --no-check ships without it)") {
+	if err == nil || !strings.Contains(err.Error(), "fork/exec: no such file") || !strings.Contains(err.Error(), "--no-check") {
 		t.Fatalf("err %v", err)
 	}
 	if strings.Contains(err.Error(), "failed (exit") {
@@ -188,7 +188,7 @@ func TestFinishNoCheckSkipsTheScopedCheck(t *testing.T) {
 	}
 	gitDo(t, "reset", "-q", "--soft", "HEAD~1") // the commit the first ship made
 	err = cmdFinish(newCLI(), []string{"-m", "add b"})
-	if err == nil || !strings.Contains(err.Error(), "(nothing shipped; --no-check ships without it)") || runs != 1 || opened != 1 {
+	if err == nil || !strings.Contains(err.Error(), "no fork today") || !strings.Contains(err.Error(), "--no-check") || runs != 1 || opened != 1 {
 		t.Fatalf("without --no-check: err %v, check runs %d, opens %d", err, runs, opened)
 	}
 }

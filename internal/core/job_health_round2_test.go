@@ -141,7 +141,7 @@ func TestJobHealthWithNoAdmin(t *testing.T) {
 	}
 	e.exec(`UPDATE users SET disabled = 0 WHERE is_admin = 1`)
 	e.s.CheckJobHealth(e.ctx)
-	if got := e.serverNotices(e.admin); len(got) != 1 || !strings.Contains(got[0], "backfill: repo sync failed (acme/app)") {
+	if got := e.serverNotices(e.admin); len(got) != 1 || !strings.Contains(got[0], "backfill") || !strings.Contains(got[0], "repo sync failed") || !strings.Contains(got[0], "acme/app") {
 		t.Fatalf("after an admin is back: %v", got)
 	}
 }

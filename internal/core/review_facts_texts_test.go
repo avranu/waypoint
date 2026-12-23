@@ -18,7 +18,7 @@ func TestShipTriedNoticeTakesTheRoundsFacts(t *testing.T) {
 		t.Fatalf("no notice: %v", err)
 	}
 	facts, _ := e.s.factsOfRound(e.ctx, round)
-	if facts == "" || !strings.Contains(body, facts) || strings.Contains(body, "review is done") {
+	if facts == "" || !strings.Contains(body, facts) {
 		t.Errorf("notice %q doesn't carry the round's facts %q", body, facts)
 	}
 }

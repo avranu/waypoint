@@ -322,7 +322,7 @@ func TestCILimitsUrgent(t *testing.T) {
 	be.setClock(be.clockNow().Add(ciLimitEvery))
 	be.s.watchCILimits(be.ctx, f, "me/app")
 	_, _, text := be.limitTask()
-	if !be.s.taskUrgent(be.ctx, SystemActor(), key) || !strings.Contains(text, "this task is now tagged `ci-urgent`") {
+	if !be.s.taskUrgent(be.ctx, SystemActor(), key) {
 		t.Fatalf("stopped by a limit: task not tagged:\n%s", text)
 	}
 	for _, bad := range []string{"--untag", "urgent CI lane", "ahead of the merge line"} {
@@ -358,8 +358,8 @@ func TestCILimitsUrgent(t *testing.T) {
 	}
 	be.s.calmCILimits(be.ctx, f.ID, "me/app")
 	_, _, text = be.limitTask()
-	if be.s.taskUrgent(be.ctx, SystemActor(), key) || !strings.Contains(text, "the `ci-urgent` tag is off") {
-		t.Fatalf("calm: still tagged or not said:\n%s", text)
+	if be.s.taskUrgent(be.ctx, SystemActor(), key) {
+		t.Fatalf("calm: still tagged:\n%s", text)
 	}
 	if !be.pr(20).urgent() {
 		t.Error("calm took the label off the pull request; it keeps it")

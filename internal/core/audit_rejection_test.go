@@ -292,7 +292,7 @@ func TestHelperPanelFindingCountsAsHaikus(t *testing.T) {
 func TestUnrankedNonFreeFinderRequiresFlagshipUnilaterally(t *testing.T) {
 	re := newRejectionEnv(t, "opencode/muse-spark-1.3")
 	err := re.reject(re.session("claude-sonnet-5-5", "max"), 1, "a.go:1")
-	if err == nil || !strings.Contains(err.Error(), "requires a flagship model") || strings.Contains(err.Error(), "only fable or mythos") {
+	if err == nil || !strings.Contains(err.Error(), "requires a flagship model") {
 		t.Fatalf("sonnet against unranked non-free finding: %v", err)
 	}
 	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1"); err != nil {

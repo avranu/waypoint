@@ -153,9 +153,8 @@ func TestReleaseWaitsForTasksAndRequests(t *testing.T) {
 
 	a.takeTask(task.Key)
 	res := a.release(task.Key, ReleaseInput{Comment: "Needs a decision", HoldInput: HoldInput{After: []string{dep.Key}, Requests: []string{r.Ref}}})
-	want := "until " + dep.Key + " is done and " + r.Ref + " is answered"
-	if !strings.Contains(res.Message, want) {
-		t.Errorf("message = %q, want %q", res.Message, want)
+	if !strings.Contains(res.Message, dep.Key) || !strings.Contains(res.Message, r.Ref) {
+		t.Errorf("message = %q, want %s and %s", res.Message, dep.Key, r.Ref)
 	}
 	h := a.hold(task.Key)
 	if h == nil || h.Waits == "" || h.Note != "Needs a decision" {

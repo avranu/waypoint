@@ -100,13 +100,13 @@ func TestSuggestRelations(t *testing.T) {
 		got[s.Key] = s
 		order = append(order, s.Key)
 	}
-	if s := got[f.waits.Key]; s.Kind != "blocked_by" || s.Confidence != "high" || !strings.Contains(s.Reason, "Blocked by "+f.waits.Key) {
+	if s := got[f.waits.Key]; s.Kind != "blocked_by" || s.Confidence != "high" || !strings.Contains(s.Reason, f.waits.Key) {
 		t.Errorf("stated dependency: %+v", s)
 	}
-	if s := got[f.sameTitle.Key]; s.Kind != "duplicates" || s.Confidence != "high" || s.Reason != "The same title." {
+	if s := got[f.sameTitle.Key]; s.Kind != "duplicates" || s.Confidence != "high" || !strings.Contains(strings.ToLower(s.Reason), "title") {
 		t.Errorf("same title: %+v", s)
 	}
-	if s := got[f.alike.Key]; s.Kind != "relates" || s.Reason != "Shares production, stops, walk." {
+	if s := got[f.alike.Key]; s.Kind != "relates" || !strings.Contains(s.Reason, "production") || !strings.Contains(s.Reason, "stops") || !strings.Contains(s.Reason, "walk") {
 		t.Errorf("alike: %+v", s)
 	}
 	if s := got[f.otherProj.Key]; s.Kind != "relates" {

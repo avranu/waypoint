@@ -33,7 +33,7 @@ func TestSessionPauseWindsDownSessions(t *testing.T) {
 	if len(res.Messages) != 0 || res.Block != "" {
 		t.Fatalf("a paused stop took %d messages (block %q): %q", len(res.Messages), res.Block, res.Text)
 	}
-	if !strings.Contains(res.Note, "Paused (quota jumped)") {
+	if !strings.Contains(res.Note, "quota jumped") {
 		t.Errorf("note = %q", res.Note)
 	}
 	be.s.Wait()

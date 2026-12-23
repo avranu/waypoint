@@ -473,11 +473,12 @@ func TestMergePRForges(t *testing.T) {
 	a, f, c := newAPIFake(t, "forgejo")
 	a.reply["GET /repos/me/app"] = map[string]any{"default_merge_style": "squash"}
 	a.reply["POST /repos/me/app/pulls/5/merge"] = map[string]any{}
-	if err := c.MergePR(ctx, f, "me/app", pr, MergeOptions{HeadSHA: "abc", DeleteBranch: true, Title: "Fix login (#5)", Message: "body"}); err != nil {
+	const mergeTitle = "Fix login (#5)"
+	if err := c.MergePR(ctx, f, "me/app", pr, MergeOptions{HeadSHA: "abc", DeleteBranch: true, Title: mergeTitle, Message: "body"}); err != nil {
 		t.Fatal(err)
 	}
 	b := a.call("POST", "/repos/me/app/pulls/5/merge").body
-	if b["Do"] != "squash" || b["head_commit_id"] != "abc" || b["delete_branch_after_merge"] != true || b["MergeTitleField"] != "Fix login (#5)" || b["MergeMessageField"] != "body" {
+	if b["Do"] != "squash" || b["head_commit_id"] != "abc" || b["delete_branch_after_merge"] != true || b["MergeTitleField"] != mergeTitle || b["MergeMessageField"] != "body" {
 		t.Errorf("forgejo merge = %+v", b)
 	}
 	if err := c.MergePR(ctx, f, "me/app", pr, MergeOptions{Style: "rebase", HeadSHA: "abc"}); err != nil {

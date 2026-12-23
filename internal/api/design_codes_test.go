@@ -79,9 +79,9 @@ func TestDecisionNotesAPI(t *testing.T) {
 		t.Errorf("person's note text:\n%s", s)
 	}
 
-	_, b = agent.do("GET", "/api/v1/design?project=WID&format=text&q=adr7", nil)
-	if !strings.Contains(string(b), "WID-ADR7 #") {
-		t.Errorf("list by code:\n%s", b)
+	var listed []map[string]any
+	if code := agent.json("GET", "/api/v1/design?project=WID&q=adr7", nil, &listed); code != 200 || len(listed) != 1 || listed[0]["code"] != "ADR7" {
+		t.Errorf("list by code: %d %v", code, listed)
 	}
 	_, b = agent.do("GET", "/api/v1/search/all?q=ADR-7&project=WID&kinds=design&format=text", nil)
 	if !strings.Contains(string(b), "Use SQLite") {
@@ -101,11 +101,37 @@ func TestDecisionNotesAPI(t *testing.T) {
 	if text := callMCPTool(t, ts.URL, tok, "get_spec", map[string]any{"topic": "ADR7", "project": "WID"}); !strings.Contains(text, "WID-ADR7") || !strings.Contains(text, "NOT APPROVED") {
 		t.Errorf("mcp get_spec:\n%s", text)
 	}
-	if text := callMCPTool(t, ts.URL, tok, "add_to_design", map[string]any{"id": "ADR7", "project": "WID", "body": "via mcp"}); !strings.Contains(text, "Added to design WID-ADR7") {
+	if text := callMCPTool(t, ts.URL, tok, "add_to_design", map[string]any{"id": "ADR7", "project": "WID", "body": "via mcp"}); !strings.Contains(text, "WID-ADR7") {
 		t.Errorf("mcp add_to_design: %s", text)
 	}
-	if text := callMCPTool(t, ts.URL, tok, "save_design", map[string]any{"id": "adr-0007", "project": "WID", "body": "edited via mcp"}); !strings.Contains(text, "Saved design WID-ADR7") {
+	if text := callMCPTool(t, ts.URL, tok, "save_design", map[string]any{"id": "adr-0007", "project": "WID", "body": "edited via mcp"}); !strings.Contains(text, "WID-ADR7") {
 		t.Errorf("mcp save_design: %s", text)
+	}
+	var updated map[string]any
+	if code := human.json("GET", "/api/v1/design/ADR7?project=WID", nil, &updated); code != 200 {
+		t.Fatalf("after mcp save_design: %d %v", code, updated)
+	}
+	var sawMCPProposal bool
+	if props, _ := updated["proposals"].([]any); true {
+		for _, p := range props {
+			if m, _ := p.(map[string]any); m["body"] == "edited via mcp" && m["agent"] == "mcp" && m["state"] == "pending" {
+				sawMCPProposal = true
+			}
+		}
+	}
+	if !sawMCPProposal {
+		t.Errorf("after mcp save_design proposals = %v", updated["proposals"])
+	}
+	var sawMCPAdd bool
+	if adds, _ := updated["additions"].([]any); true {
+		for _, a := range adds {
+			if m, _ := a.(map[string]any); m["body"] == "via mcp" && m["agent"] == "mcp" {
+				sawMCPAdd = true
+			}
+		}
+	}
+	if !sawMCPAdd {
+		t.Errorf("after mcp add_to_design additions = %v", updated["additions"])
 	}
 
 	var pg map[string]any

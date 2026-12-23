@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -19,7 +20,10 @@ func TestFanoutFamiliesIncludeFableMythos(t *testing.T) {
 			t.Errorf("perCallFor(%q) = %v, want %v", model, got, want)
 		}
 	}
-	if txt := fanoutDefaultsText(); !strings.Contains(txt, "fable $0.25") || !strings.Contains(txt, "mythos $0.25") || !strings.HasPrefix(txt, "opus $0.10, sonnet $0.06") {
+	wantFable := fmt.Sprintf("fable $%.2f", fanoutDefaultPerCall["fable"])
+	wantMythos := fmt.Sprintf("mythos $%.2f", fanoutDefaultPerCall["mythos"])
+	wantPrefix := fmt.Sprintf("opus $%.2f, sonnet $%.2f", fanoutDefaultPerCall["opus"], fanoutDefaultPerCall["sonnet"])
+	if txt := fanoutDefaultsText(); !strings.Contains(txt, wantFable) || !strings.Contains(txt, wantMythos) || !strings.HasPrefix(txt, wantPrefix) {
 		t.Errorf("defaults text: %q", txt)
 	}
 	if modelFamily("Claude-Fable-5-2") != "fable" || modelFamily("claude-mythos-5-2") != "mythos" {

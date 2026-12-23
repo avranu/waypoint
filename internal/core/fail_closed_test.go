@@ -117,7 +117,7 @@ func TestArmedMergeHoldsOnUnreadableMergePolicy(t *testing.T) {
 	if got.State != "open" {
 		t.Errorf("state = %q", got.State)
 	}
-	if !strings.Contains(got.armedNote, "couldn't be read; Waypoint will try again at") {
+	if !strings.Contains(got.armedNote, "couldn't be read") {
 		t.Errorf("maybeAutoMerge didn't hold with a note that says so: %q", got.armedNote)
 	}
 	if strings.HasPrefix(got.armedNote, mergeFailedNote) {

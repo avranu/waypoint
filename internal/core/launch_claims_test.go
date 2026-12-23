@@ -105,7 +105,7 @@ func TestPrestartTakeIsScreened(t *testing.T) {
 	e.s.bg.Wait()
 	prestart := *taker
 	prestart.Prestart = true
-	if _, err := e.s.AgentTake(e.ctx, &prestart, risky.Key, ""); err == nil || !strings.Contains(err.Error(), "cleared for agents") {
+	if _, err := e.s.AgentTake(e.ctx, &prestart, risky.Key, ""); !IsInvalid(err) || !strings.Contains(err.Error(), "cleared for agents") {
 		t.Fatalf("prestart take of a held task: %v, want the screen's refusal", err)
 	}
 }

@@ -84,7 +84,7 @@ func TestAutomationAPI(t *testing.T) {
 	if code := person.json("GET", autoPath("/api/v1/automations/", a.ID, "/runs?limit=5"), nil, &list); code != 200 || len(list) != 2 {
 		t.Errorf("runs: %d %d", code, len(list))
 	}
-	if code, b := person.do("POST", autoPath("/api/v1/automations/", a.ID, "/run"), map[string]any{"inputs": map[string]any{}}); code != 400 || !strings.Contains(string(b), "title is required") {
+	if code, b := person.do("POST", autoPath("/api/v1/automations/", a.ID, "/run"), map[string]any{"inputs": map[string]any{}}); code != 400 || !strings.Contains(string(b), "title") {
 		t.Errorf("missing input: %d %s", code, b)
 	}
 	if code, b := agent.do("POST", autoPath("/api/v1/automations/", a.ID, "/run"), map[string]any{"inputs": map[string]any{"title": "by agent"}}); code != 200 {

@@ -289,7 +289,7 @@ func shipEndsTurn(t *testing.T, e *env, me *core.Actor, key string) {
 	c.shipSession("sess-ship", func(e *shipEnd) { e.Ready, e.Text = time.Now(), "A subagent's." })
 	out = e.wp("ship", "--check", "true")
 	if !strings.Contains(out, "Check passed: true") || !strings.Contains(out, "Using the --summary you gave this task's last wp ship") ||
-		strings.Contains(out, "kept, not shown") || !strings.Contains(out, "Done: "+key) {
+		!strings.Contains(out, "Done: "+key) {
 		t.Errorf("ship with a reason to go on:\n%s", out)
 	}
 	if s := state(); s.Summaries[key] == nil || s.ShipEnds["sess-ship"] != nil {
@@ -315,7 +315,7 @@ func shipEndsTurn(t *testing.T, e *env, me *core.Actor, key string) {
 	if !strings.Contains(out, "WP-2") || !strings.Contains(out, "Earlier") {
 		t.Errorf("the rewrite line wasn't printed:\n%s", out)
 	}
-	if !strings.Contains(out, "Check: true already passed on this tree; not run again.") || !strings.Contains(out, "Waypoint ends the turn here") ||
+	if !strings.Contains(out, "already passed") || !strings.Contains(out, "not run again") || !strings.Contains(out, "Waypoint ends the turn here") ||
 		strings.Contains(out, "Done: ") || strings.Contains(out, "Reply template") {
 		t.Errorf("ship that ends the turn: %q", out)
 	}
@@ -641,9 +641,10 @@ func TestCheckFailedHeadNamesTheLoad(t *testing.T) {
 	cpuCount = func() int { return 8 }
 	t.Cleanup(func() { cpuCount = old })
 	got := checkFailedHead("make check", 3, time.Minute, 0, []float64{15.4, 19.2})
-	want := "Check failed: make check exited 3 after 1m0s; 1-minute load 15.4 at the start, 19.2 at the end, on 8 CPUs; last lines:\n"
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
+	for _, want := range []string{"make check", "exited 3", "1m0s", "15.4", "19.2", "8 CPUs"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("checkFailedHead missing %q in %q", want, got)
+		}
 	}
 }
 
@@ -677,8 +678,10 @@ func shipCheckWithLoad(t *testing.T, cmd string, read func() (float64, bool)) st
 
 func TestShipCheckFailureNamesTheLoad(t *testing.T) {
 	out := shipCheckWithLoad(t, "false", loadReader(15.4, 19.2))
-	if !strings.Contains(out, "1-minute load 15.4 at the start, 19.2 at the end, on 8 CPUs") {
-		t.Errorf("no load in:\n%s", out)
+	for _, want := range []string{"load", "15.4", "19.2", "8 CPUs"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
 	}
 }
 

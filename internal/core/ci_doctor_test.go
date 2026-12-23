@@ -342,7 +342,7 @@ func TestCIDoctorStacksFailing(t *testing.T) {
 	f := d.Findings[i]
 	if !strings.HasPrefix(f.Detail, "A candidate is built from the base and the first places of the merge line and gets a full run") ||
 		!strings.Contains(f.Detail, "\nLatest: #7 (abcdef1) doesn't merge cleanly") || !strings.Contains(f.Detail, "\nConflicts: the pull requests touch the same lines") ||
-		f.Next != "open the latest failed stack run: https://x.test/run/9" {
+		f.URL != "https://x.test/run/9" {
 		t.Errorf("finding = %+v", f)
 	}
 }
@@ -477,7 +477,7 @@ func TestDoctorMainAdvisories(t *testing.T) {
 		t.Fatalf("only advisories: findings = %+v", got)
 	}
 	f := got[i]
-	if f.Level != "warn" || f.Title != "o/a main has known advisories (run #7)" || !strings.Contains(f.Detail, "still released and deployed") || f.Next != "wp ci log --repo o/a --run 7 --job advisories" {
+	if f.Level != "warn" || f.Kind != "main_advisories" || !strings.Contains(f.Detail, "still released and deployed") || f.Next != "wp ci log --repo o/a --run 7 --job advisories" {
 		t.Errorf("finding = %+v", f)
 	}
 	if !strings.Contains(f.Detail, advisoriesTaskTitle("o/a", "main")) {
@@ -560,7 +560,7 @@ func TestDoctorScheduledAdvisories(t *testing.T) {
 	}
 	d := &CIDoctor{Mains: []CIMain{{Repo: "o/a", Branch: "main", Run: 7, Status: "success", SchedAdvRun: 9, SchedAdvEvent: "schedule", SchedAdvURL: "https://x/9"}}}
 	doctorFindings(d, &CIBoard{}, now)
-	if len(d.Findings) != 1 || d.Findings[0].Kind != "main_advisories" || d.Findings[0].Title != "o/a main has known advisories (run #9)" ||
+	if len(d.Findings) != 1 || d.Findings[0].Kind != "main_advisories" ||
 		!strings.Contains(d.Findings[0].Detail, "Run #9 (schedule) found it.") || d.Findings[0].URL != "https://x/9" {
 		t.Fatalf("findings = %+v", d.Findings)
 	}

@@ -81,7 +81,7 @@ func TestProjectSandboxPolicy(t *testing.T) {
 	if err != nil || !until.Equal(e.clockNow().Add(10*time.Minute)) {
 		t.Fatalf("reauth = %v, %v", until, err)
 	}
-	if _, err := e.s.SetProjectSandbox(e.ctx, web, p.Key, SandboxPolicyInput{Level: ptr(SandboxOff)}); err == nil || !strings.Contains(err.Error(), "say why") {
+	if _, err := e.s.SetProjectSandbox(e.ctx, web, p.Key, SandboxPolicyInput{Level: ptr(SandboxOff)}); !IsInvalid(err) || !strings.Contains(err.Error(), "why") {
 		t.Fatalf("loosened without a reason: %v", err)
 	}
 	if _, err := e.s.SetProjectSandbox(e.ctx, web, p.Key, SandboxPolicyInput{Level: ptr("chroot")}); err == nil {
@@ -134,7 +134,7 @@ func TestProjectSandboxPolicy(t *testing.T) {
 	ns, _, _ := e.s.ListNotifications(e.ctx, e.admin, false, 20)
 	var loosened bool
 	for _, n := range ns {
-		if n.Kind == NotifySandbox && n.Title == "Sandbox loosened in "+p.Key && strings.Contains(n.Body, "level vm → off") && strings.Contains(n.Body, "the build needs docker") {
+		if n.Kind == NotifySandbox && strings.Contains(n.Title, p.Key) && strings.Contains(n.Body, SandboxVM) && strings.Contains(n.Body, SandboxOff) && strings.Contains(n.Body, "the build needs docker") {
 			loosened = true
 		}
 	}

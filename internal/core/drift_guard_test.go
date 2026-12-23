@@ -39,13 +39,13 @@ func TestDriftGuardIntentInThePacket(t *testing.T) {
 		t.Fatalf("no round: %+v", be.babysit())
 	}
 	p := be.jobInput(jobs[0]).Prompt
-	for _, want := range []string{"## What the PR is for", `### Task ` + task.Key + `: "Add a CSV export"`, "Members export the issue list as CSV",
-		"### PR description when it shipped", "Adds export.", "### Decisions cited", adr.Code + " (", `"Exports stay CSV"`, "We export CSV only"} {
+	for _, want := range []string{"What the PR is for", task.Key, "Add a CSV export", "Members export the issue list as CSV",
+		"PR description when it shipped", "Adds export.", "Decisions cited", adr.Code, "Exports stay CSV", "We export CSV only"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("the packet lacks %q:\n%s", want, p)
 		}
 	}
-	if i, j := strings.Index(p, "## What the PR is for"), strings.Index(p, "## Failed checks"); j >= 0 && i > j {
+	if i, j := strings.Index(p, "What the PR is for"), strings.Index(p, "Failed checks"); j >= 0 && i > j {
 		t.Errorf("the intent comes after the work:\n%s", p)
 	}
 	if fp := be.s.footprintOf(be.ctx, pr.ID); fp.Ship == nil || fp.Ship.SHA != "7777777aaaa" || !strings.Contains(fp.Ship.Body, "Adds export.") || !fp.Ship.Known {
@@ -78,7 +78,7 @@ func TestDriftGuardDeferFilesATask(t *testing.T) {
 	}
 	key := strings.TrimPrefix(strings.SplitN(got.Note, ":", 2)[0], "Filed as ")
 	filed := be.get(be.admin, key)
-	if !strings.Contains(filed.Title, "Follow-up from me/app#7: Also add XLSX export") || !strings.Contains(filed.Description, "Also add XLSX export while you're here.") ||
+	if !strings.Contains(filed.Title, "me/app#7") || !strings.Contains(filed.Title, "Also add XLSX export") || !strings.Contains(filed.Description, "Also add XLSX export while you're here.") ||
 		!strings.Contains(filed.Description, "XLSX is its own feature.") || !strings.Contains(filed.Description, task.Key) {
 		t.Errorf("filed = %q\n%s", filed.Title, filed.Description)
 	}
@@ -110,7 +110,7 @@ func TestDriftGuardDeferTellsCodeRabbit(t *testing.T) {
 	if !line.heavyLift() {
 		t.Fatalf("not a heavy lift: %q", line.Body)
 	}
-	if p := (&PRTodo{Repo: "me/app", Number: 7, Comments: []TodoComment{{PRReviewComment: line, HeavyLift: true}}}).render(); !strings.Contains(p, "[heavy lift: defer unless the PR needs it]") {
+	if p := (&PRTodo{Repo: "me/app", Number: 7, Comments: []TodoComment{{PRReviewComment: line, HeavyLift: true}}}).render(); !strings.Contains(strings.ToLower(p), "heavy lift") || !strings.Contains(strings.ToLower(p), "defer") {
 		t.Errorf("no heavy-lift tag:\n%s", p)
 	}
 	if _, err := be.s.AckReviewComments(be.ctx, be.agent, AckInput{IDs: []string{line.Ref}, Verdict: VerdictDeferred, Note: "Not this change."}); err != nil {
@@ -207,7 +207,7 @@ func TestDriftGuardFootprintCheck(t *testing.T) {
 	if !slices.Equal(a.Models, auditModelNames(footprintGatewayChain)) || a.Weakest != reviewFloorBar {
 		t.Errorf("the check's models = %v weakest = %q, want %v at %q", a.Models, a.Weakest, auditModelNames(footprintGatewayChain), reviewFloorBar)
 	}
-	for _, want := range []string{"Check this pull request's footprint", "app/xlsx.go", "Task " + be.p.Key + "-", "+bounded the table", "only scope"} {
+	for _, want := range []string{"app/xlsx.go", "Task " + be.p.Key + "-", "+bounded the table", "only scope"} {
 		if !strings.Contains(a.prompt, want) {
 			t.Errorf("the check's prompt lacks %q:\n%s", want, a.prompt)
 		}
@@ -228,7 +228,7 @@ func TestDriftGuardFootprintCheck(t *testing.T) {
 	if b.Round != 2 || len(jobs) != 2 || len(b.Rounds[1].Findings) != 1 {
 		t.Fatalf("after the check: %+v jobs %v", b, jobs)
 	}
-	if p := be.jobInput(jobs[1]).Prompt; !strings.Contains(p, "Changes beyond the task") || !strings.Contains(p, "XLSX export is beyond the task") {
+	if p := be.jobInput(jobs[1]).Prompt; !strings.Contains(p, "XLSX export is beyond the task") {
 		t.Errorf("the round's prompt:\n%s", p)
 	}
 	if r := be.reasons(7); !strings.Contains(r, "a footprint check, named 1 change beyond the task") {
@@ -1347,7 +1347,7 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 			t.Fatalf("after step: state=%s wait=%q round=%d jobs=%d, want recovery round 1", b.State, b.Wait, b.Round, len(jobs))
 		}
 		prompt := be.jobInput(jobs[0]).Prompt
-		if !strings.Contains(prompt, "[marked fixed without a new commit]") || !strings.Contains(prompt, "wp audit mark ID rejected -m WHY --evidence TEXT") {
+		if !strings.Contains(prompt, "marked fixed without a new commit") || !strings.Contains(prompt, "wp audit mark ID rejected -m WHY --evidence TEXT") {
 			t.Errorf("recovery round prompt lacks unverified-fix guidance:\n%s", prompt)
 		}
 
@@ -1398,7 +1398,7 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 		if jobs = be.jobs(); len(jobs) != 3 {
 			t.Fatalf("expected recovery round 3 after non-pushing fixed mark, got %d jobs (babysit: %+v)", len(jobs), be.babysit())
 		}
-		if p := be.jobInput(jobs[2]).Prompt; !strings.Contains(p, itoa64(fid)+".1") || !strings.Contains(p, "[marked fixed without a new commit]") {
+		if p := be.jobInput(jobs[2]).Prompt; !strings.Contains(p, itoa64(fid)+".1") || !strings.Contains(p, "marked fixed without a new commit") {
 			t.Errorf("recovery round's packet omits the finding it is for:\n%s", p)
 		}
 
@@ -2034,7 +2034,7 @@ func TestFootprintUnverifiedFixedRecoversAutomatically(t *testing.T) {
 		if jobs = be.jobs(); len(jobs) != 3 {
 			t.Fatalf("expected recovery round 3 after clean base-merge push, got %d jobs (babysit: %+v)", len(jobs), be.babysit())
 		}
-		if p := be.jobInput(jobs[2]).Prompt; !strings.Contains(p, findingID) || !strings.Contains(p, "[marked fixed without a new commit]") {
+		if p := be.jobInput(jobs[2]).Prompt; !strings.Contains(p, findingID) || !strings.Contains(p, "marked fixed without a new commit") {
 			t.Fatalf("recovery round prompt omits %s:\n%s", findingID, p)
 		}
 

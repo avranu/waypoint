@@ -156,11 +156,11 @@ func TestRoundWaitCountsJobsAhead(t *testing.T) {
 	one := e.roundJob(e.armedPR(f.ID, "acme/app", 2, 2, "[]"))
 	e.enqueue(e.admin, RunnerJobInput{Kind: JobCommand, Input: cmdInput("make", "/work")})
 	three := e.roundJob(e.armedPR(f.ID, "acme/app", 3, 3, "[]"))
-	if got, want := e.s.roundWait(e.ctx, 1, one.ID), fmt.Sprintf(" UTC (1 job ahead; job #%d)", one.ID); !strings.HasSuffix(got, want) || !strings.HasPrefix(got, "round 1: queued, waiting for the runner since ") {
-		t.Errorf("one ahead: %q, want it to end %q", got, want)
+	if got, tok := e.s.roundWait(e.ctx, 1, one.ID), fmt.Sprintf("job #%d", one.ID); !IsQueuedRoundWait(got) || !strings.Contains(got, "1 job ahead") || !strings.Contains(got, tok) {
+		t.Errorf("one ahead: %q, want queued round wait with 1 job ahead and %s", got, tok)
 	}
-	if got, want := e.s.roundWait(e.ctx, 2, three.ID), fmt.Sprintf(" UTC (3 jobs ahead; job #%d)", three.ID); !strings.HasSuffix(got, want) || !strings.HasPrefix(got, "round 2: queued, waiting for the runner since ") {
-		t.Errorf("three ahead: %q, want it to end %q", got, want)
+	if got, tok := e.s.roundWait(e.ctx, 2, three.ID), fmt.Sprintf("job #%d", three.ID); !IsQueuedRoundWait(got) || !strings.Contains(got, "3 jobs ahead") || !strings.Contains(got, tok) {
+		t.Errorf("three ahead: %q, want queued round wait with 3 jobs ahead and %s", got, tok)
 	}
 }
 

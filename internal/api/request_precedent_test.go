@@ -89,8 +89,8 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("agent next: %d %s", code, nextTxt)
 	}
-	if !strings.Contains(string(nextTxt), "Relevant answered requests") || !strings.Contains(string(nextTxt), q.Ref) {
-		t.Fatalf("agent next missing relevant answered requests:\n%s", nextTxt)
+	if !strings.Contains(string(nextTxt), q.Ref) {
+		t.Fatalf("agent next missing relevant answered request %s:\n%s", q.Ref, nextTxt)
 	}
 
 	var nextJSON map[string]any
@@ -99,6 +99,16 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 	}
 	if rel, ok := nextJSON["relevant_answered_requests"].([]any); !ok || len(rel) == 0 {
 		t.Fatalf("expected relevant_answered_requests in JSON, got %+v", nextJSON["relevant_answered_requests"])
+	} else {
+		found := false
+		for _, item := range rel {
+			if m, _ := item.(map[string]any); m["ref"] == q.Ref {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("relevant_answered_requests missing %s: %+v", q.Ref, rel)
+		}
 	}
 
 	// 4. POST /api/v1/requests/{ref}/promote promotes to decision, and text rendering formats KRequest links cleanly.
@@ -177,20 +187,29 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 		}
 		return res["content"].([]any)[0].(map[string]any)["text"].(string)
 	}
+	reqTotal := func() int {
+		t.Helper()
+		var page core.RequestPage
+		if code := e.agent.json("GET", "/api/v1/requests?mine=1&state=all", nil, &page); code != 200 {
+			t.Fatalf("list requests: %d", code)
+		}
+		return page.Total
+	}
+	beforeMCP := reqTotal()
 	firstMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "title": "Should MCP enable gzip compression?"})
-	if !strings.HasPrefix(firstMCP, "Filed ") {
-		t.Fatalf("first MCP create_request = %q, want Filed ...", firstMCP)
+	if reqTotal() != beforeMCP+1 || !strings.Contains(firstMCP, "R-") {
+		t.Fatalf("first MCP create_request = %q (total %d, want %d)", firstMCP, reqTotal(), beforeMCP+1)
 	}
 	dupMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "title": "Should MCP enable gzip compression?"})
-	if !strings.HasPrefix(dupMCP, "Already filed as ") || !strings.Contains(dupMCP, "force: true") {
-		t.Fatalf("duplicate MCP create_request = %q, want Already filed as ... force: true", dupMCP)
+	if reqTotal() != beforeMCP+1 || !strings.Contains(dupMCP, "force: true") {
+		t.Fatalf("duplicate MCP create_request = %q (total %d, want %d)", dupMCP, reqTotal(), beforeMCP+1)
 	}
 	deflectMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "issue": iss.Key, "title": "What SQLite cache TTL policy should we use?"})
-	if !strings.Contains(deflectMCP, "Existing precedent matches") || !strings.Contains(deflectMCP, "force: true") {
-		t.Fatalf("answered precedent MCP create_request = %q, want deflection hint", deflectMCP)
+	if reqTotal() != beforeMCP+1 || !strings.Contains(deflectMCP, "force: true") {
+		t.Fatalf("answered precedent MCP create_request = %q (total %d, want %d)", deflectMCP, reqTotal(), beforeMCP+1)
 	}
 	forcedMCP := mcpCall(map[string]any{"kind": "question", "project": e.project.Key, "issue": iss.Key, "title": "What SQLite cache TTL policy should we use?", "force": true})
-	if !strings.HasPrefix(forcedMCP, "Filed ") {
-		t.Fatalf("forced MCP create_request = %q, want Filed ...", forcedMCP)
+	if reqTotal() != beforeMCP+2 || !strings.Contains(forcedMCP, "R-") {
+		t.Fatalf("forced MCP create_request = %q (total %d, want %d)", forcedMCP, reqTotal(), beforeMCP+2)
 	}
 }

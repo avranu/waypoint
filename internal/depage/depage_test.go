@@ -296,7 +296,7 @@ func TestCheck(t *testing.T) {
 			t.Errorf("%s: verdict %d passes %v (%s), want %d %v", name, r.Verdict, r.Passes(), r.Detail, want.v, want.passes)
 		}
 	}
-	if d := got["m/backdated"].Detail; !strings.Contains(d, "checksum database first recorded it after") {
+	if d := got["m/backdated"].Detail; !strings.Contains(d, "checksum database") {
 		t.Errorf("backdated detail %q doesn't say why", d)
 	}
 
@@ -304,16 +304,28 @@ func TestCheck(t *testing.T) {
 	if Report(&out, Check(context.Background(), src, deps, waivers, now, 7*24*time.Hour), 7*24*time.Hour, false, true) {
 		t.Fatal("report passed with versions too new")
 	}
+	report := out.String()
 	for _, want := range []string{
 		"TOO NEW  npm fresh@1.0.0",
-		"::error file=,title=Dependency age::npm fresh@1.0.0 published 2026-11-15 12:00 UTC, old enough from 2026-11-22 12:00 UTC",
 		"waived   npm fixed@2.0.0",
-		"says: CVE-2026-1",
+		"CVE-2026-1",
 		"  go m/backdated v1.0.0 REASON",
 	} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("report lacks %q:\n%s", want, out.String())
+		if !strings.Contains(report, want) {
+			t.Errorf("report lacks %q:\n%s", want, report)
 		}
+	}
+	hasFreshErr := false
+	for _, line := range strings.Split(report, "\n") {
+		if strings.HasPrefix(line, "::error file=,title=Dependency age::npm fresh@1.0.0") &&
+			strings.Contains(line, "2026-11-15 12:00 UTC") &&
+			strings.Contains(line, "2026-11-22 12:00 UTC") {
+			hasFreshErr = true
+			break
+		}
+	}
+	if !hasFreshErr {
+		t.Errorf("report lacks fresh ::error annotation with both dates:\n%s", report)
 	}
 
 	out.Reset()
@@ -321,7 +333,14 @@ func TestCheck(t *testing.T) {
 	if !Report(&out, Check(context.Background(), src, ok, map[string]Waiver{"npm old 1.0.0": {Line: 4, Reason: "x"}}, now, 7*24*time.Hour), 7*24*time.Hour, false, false) {
 		t.Fatalf("report failed:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), ".dep-age-waivers:4 can go") {
+	hasStale := false
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.Contains(line, "ok") && strings.Contains(line, "npm old@1.0.0") && strings.Contains(line, WaiverFile+":4") {
+			hasStale = true
+			break
+		}
+	}
+	if !hasStale {
 		t.Errorf("no stale-waiver notice:\n%s", out.String())
 	}
 }

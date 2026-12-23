@@ -31,7 +31,7 @@ func TestAutopilotTextLayers(t *testing.T) {
 	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
 	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Third", Agent: "claude"})
 	a.finish(first.Key)
-	if res := a.stopWith("Done."); res.Note != "Done with "+first.Key+". The next task starts in about a minute." {
+	if res := a.stopWith("Done."); !strings.HasPrefix(res.Note, "Done with "+first.Key+". ") || !strings.Contains(res.Note, "next task") {
 		t.Errorf("the admins' note = %q", res.Note)
 	}
 	a.tick(61 * time.Second)

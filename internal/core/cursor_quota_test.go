@@ -39,8 +39,8 @@ func TestCursorQuotaPoolRegistrationAndMonthlyOverview(t *testing.T) {
 	if !knownQuotaPool(QuotaPoolCursor) {
 		t.Fatalf("QuotaPoolCursor %q not in knownQuotaPool", QuotaPoolCursor)
 	}
-	if got := quotaPoolLabel(QuotaPoolCursor); got != "Cursor · Auto / Grok" {
-		t.Fatalf("quotaPoolLabel(cursor) = %q, want %q", got, "Cursor · Auto / Grok")
+	if got := quotaPoolLabel(QuotaPoolCursor); got == "" || !strings.Contains(got, "Cursor") {
+		t.Fatalf("quotaPoolLabel(cursor) = %q, want non-empty Cursor label", got)
 	}
 	if !modelInQuotaPool("cursor/grok-4.7-high", QuotaPoolCursor) ||
 		!modelInQuotaPool("grok-4.7-medium", QuotaPoolCursor) ||
@@ -65,7 +65,7 @@ func TestCursorQuotaPoolRegistrationAndMonthlyOverview(t *testing.T) {
 		t.Fatalf("overview quota windows = %+v, want 1 monthly cursor window", o.Quota)
 	}
 	w := o.Quota.Windows[0]
-	if w.Pool != QuotaPoolCursor || w.PoolLabel != "Cursor · Auto / Grok" || w.Span != QuotaSpanMonthly || w.Percent != 72.5 {
+	if w.Pool != QuotaPoolCursor || w.PoolLabel != quotaPoolLabel(QuotaPoolCursor) || w.Span != QuotaSpanMonthly || w.Percent != 72.5 {
 		t.Fatalf("unexpected cursor quota window: %+v", w)
 	}
 
@@ -85,10 +85,10 @@ func TestCursorQuotaPoolRegistrationAndMonthlyOverview(t *testing.T) {
 		t.Fatalf("expected monthly quota advice for Cursor")
 	}
 	ev := strings.Join(adv.Evidence, "\n")
-	if adv.Title != "On pace to run out of the Cursor · Auto / Grok monthly quota" ||
-		!strings.Contains(ev, "cursor/grok-4.7-high did 100%") ||
+	if adv.Kind != "quota" || !strings.Contains(adv.Title, quotaPoolLabel(QuotaPoolCursor)) || !strings.Contains(adv.Title, "monthly") ||
+		!strings.Contains(ev, "cursor/grok-4.7-high") || !strings.Contains(ev, "100%") ||
 		strings.Contains(ev, "claude-sonnet-5-5") {
-		t.Fatalf("unexpected cursor advice: title=%q evidence=%q", adv.Title, ev)
+		t.Fatalf("unexpected cursor advice: kind=%q title=%q evidence=%q", adv.Kind, adv.Title, ev)
 	}
 }
 

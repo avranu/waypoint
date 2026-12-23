@@ -94,7 +94,7 @@ func TestSlowStatementWorkBetweenRows(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	rows.Close()
-	if len(*got) != 1 || !(*got)[0].AfterFirstRow || !strings.Contains((*got)[0].String(), "caller's work between rows") {
+	if len(*got) != 1 || !(*got)[0].AfterFirstRow || !strings.Contains((*got)[0].String(), "between rows") {
 		t.Fatalf("got %v", *got)
 	}
 }

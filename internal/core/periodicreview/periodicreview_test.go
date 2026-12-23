@@ -1053,16 +1053,16 @@ func TestServerWidePromptRule(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true
 	defaultServer := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{})
-	if !strings.Contains(defaultServer, "read-only Waypoint token") || strings.Contains(defaultServer, "Server-wide telemetry stays out of filed items") {
-		t.Errorf("default server-wide review prompt lacks read-only notice")
+	if !strings.Contains(defaultServer, "allow_server_wide_auto_file=false") || !strings.Contains(defaultServer, "read-only") || strings.Contains(defaultServer, "auto_file_tasks=true") {
+		t.Errorf("default server-wide review prompt lacks read-only gate or leaked writable auto_file_tasks")
 	}
 	cfg.AllowServerWideAutoFile = true
 	optInServer := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{})
-	if !strings.Contains(optInServer, "Server-wide telemetry stays out of filed items") || strings.Contains(optInServer, "read-only Waypoint token") {
-		t.Errorf("opt-in server-wide review prompt lacks filed-items rule or kept read-only notice")
+	if !strings.Contains(optInServer, "allow_server_wide_auto_file=true") || strings.Contains(optInServer, "allow_server_wide_auto_file=false") || !strings.Contains(optInServer, "auto_file_tasks=true") {
+		t.Errorf("opt-in server-wide review prompt lacks allow_server_wide_auto_file=true or kept read-only gate")
 	}
 	projOptIn := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{})
-	if strings.Contains(projOptIn, "Server-wide telemetry") || strings.Contains(projOptIn, "read-only Waypoint token") {
+	if strings.Contains(projOptIn, "allow_server_wide_auto_file=") || strings.Contains(strings.ToLower(projOptIn), "server-wide") {
 		t.Errorf("project-only review prompt carries server-wide notice")
 	}
 }

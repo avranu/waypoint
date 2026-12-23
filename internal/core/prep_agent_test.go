@@ -87,8 +87,10 @@ func TestPrepAgentTrial(t *testing.T) {
 		in.GatewayPriority != prioritySurplus || in.GatewayPaid != "never" || in.GatewayArm != prepAgentArm || !strings.Contains(in.JSONSchema, `"questions"`) {
 		t.Fatalf("job = %s %ds %+v", claim.Kind, claim.Timeout, in)
 	}
+	mergeIdx := strings.Index(in.Prompt, "internal/merge.go")
+	testIdx := strings.Index(in.Prompt, "internal/merge_test.go")
 	if !strings.Contains(in.Prompt, i.Key) || !strings.Contains(in.Prompt, "The gate merges drafts.") ||
-		!strings.Contains(in.Prompt, "A keyword search's guesses, best first:\ninternal/merge.go\ninternal/merge_test.go\n") || strings.Contains(in.Prompt, "mergeReady() bool") {
+		mergeIdx < 0 || testIdx < 0 || mergeIdx >= testIdx || strings.Contains(in.Prompt, "mergeReady() bool") {
 		t.Errorf("prompt = %s", in.Prompt)
 	}
 

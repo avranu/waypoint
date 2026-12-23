@@ -51,7 +51,7 @@ func TestCodeCommands(t *testing.T) {
 	t.Chdir(codeRepo(t))
 
 	out, errw, code := runCode(t, "find", "MergeReady")
-	if code != 0 || !strings.Contains(out, "core/merge.go") || !strings.Contains(out, "4  func MergeReady(id int) bool") {
+	if code != 0 || !strings.Contains(out, "core/merge.go") || !strings.Contains(out, "func MergeReady(id int) bool") {
 		t.Fatalf("find: code %d\n%s", code, out)
 	}
 	if !strings.Contains(errw, "building the code index") {
@@ -59,6 +59,28 @@ func TestCodeCommands(t *testing.T) {
 	}
 	if _, errw, _ = runCode(t, "find", "MergeReady"); errw != "" {
 		t.Errorf("second use should be quiet: %q", errw)
+	}
+	out, _, code = runCode(t, "find", "MergeReady", "--json")
+	var symRes struct {
+		Files []struct {
+			Path string
+			Hits []struct {
+				Line int
+				Text string
+			}
+		}
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &symRes) != nil || len(symRes.Files) == 0 || symRes.Files[0].Path != "core/merge.go" {
+		t.Fatalf("find MergeReady --json: code %d\n%s", code, out)
+	}
+	foundLine4 := false
+	for _, h := range symRes.Files[0].Hits {
+		if h.Line == 4 && strings.Contains(h.Text, "func MergeReady(id int) bool") {
+			foundLine4 = true
+		}
+	}
+	if !foundLine4 {
+		t.Errorf("find MergeReady --json missing line 4 signature: %+v", symRes.Files[0].Hits)
 	}
 
 	out, _, code = runCode(t, "find", "merging checks pass", "--json")
@@ -70,26 +92,52 @@ func TestCodeCommands(t *testing.T) {
 		t.Errorf("find --json: code %d\n%s", code, out)
 	}
 
-	out, _, code = runCode(t, "show", "core/merge.go:MergeReady")
-	if code != 0 || !strings.Contains(out, "core/merge.go:3-6  func MergeReady") || !strings.Contains(out, "5  \treturn id > 0") {
-		t.Errorf("show symbol: code %d\n%s", code, out)
+	out, _, code = runCode(t, "show", "core/merge.go:MergeReady", "--json")
+	var showRes struct {
+		Blocks []struct {
+			Path   string
+			Symbol string
+			Start  int
+			End    int
+			Lines  []string
+		}
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &showRes) != nil || len(showRes.Blocks) != 1 ||
+		showRes.Blocks[0].Path != "core/merge.go" || showRes.Blocks[0].Symbol != "MergeReady" ||
+		showRes.Blocks[0].Start != 3 || showRes.Blocks[0].End != 6 ||
+		len(showRes.Blocks[0].Lines) < 3 || !strings.Contains(showRes.Blocks[0].Lines[2], "return id > 0") {
+		t.Errorf("show symbol --json: code %d\n%s", code, out)
 	}
 	t.Chdir("core")
-	out, _, code = runCode(t, "show", "merge.go:4-5")
-	if code != 0 || !strings.Contains(out, "4  func MergeReady") {
-		t.Errorf("show range from a subdirectory: code %d\n%s", code, out)
+	out, _, code = runCode(t, "show", "merge.go:4-5", "--json")
+	showRes.Blocks = nil
+	if code != 0 || json.Unmarshal([]byte(out), &showRes) != nil || len(showRes.Blocks) != 1 ||
+		showRes.Blocks[0].Start != 4 || showRes.Blocks[0].End != 5 ||
+		len(showRes.Blocks[0].Lines) == 0 || !strings.Contains(showRes.Blocks[0].Lines[0], "func MergeReady") {
+		t.Errorf("show range from a subdirectory --json: code %d\n%s", code, out)
 	}
 	out, _, code = runCode(t, "show", "../README.md")
 	if code != 0 || !strings.Contains(out, "Merging happens when checks pass.") {
 		t.Errorf("show ../README.md: code %d\n%s", code, out)
 	}
 
-	out, _, code = runCode(t, "index", "--status")
-	if code != 0 || !strings.Contains(out, "files   2,") || !strings.Contains(out, "waypoint/code.db") {
-		t.Errorf("index --status: code %d\n%s", code, out)
+	out, _, code = runCode(t, "index", "--status", "--json")
+	var idxRes struct {
+		Status struct {
+			DB    string `json:"db"`
+			Files int    `json:"files"`
+		} `json:"status"`
+		Update struct {
+			Added   int `json:"added"`
+			Changed int `json:"changed"`
+		} `json:"update"`
 	}
-	if out, _, code = runCode(t, "index", "--rebuild"); code != 0 || !strings.Contains(out, "2 new, 0 changed") && !strings.Contains(out, "(2 new") {
-		t.Errorf("index --rebuild: code %d\n%s", code, out)
+	if code != 0 || json.Unmarshal([]byte(out), &idxRes) != nil || idxRes.Status.Files != 2 || !strings.Contains(idxRes.Status.DB, "waypoint/code.db") {
+		t.Errorf("index --status --json: code %d\n%s", code, out)
+	}
+	out, _, code = runCode(t, "index", "--rebuild", "--json")
+	if code != 0 || json.Unmarshal([]byte(out), &idxRes) != nil || idxRes.Update.Added != 2 || idxRes.Update.Changed != 0 {
+		t.Errorf("index --rebuild --json: code %d\n%s", code, out)
 	}
 
 	_, errw, code = runCode(t, "show", "core/merge.go:Nope")

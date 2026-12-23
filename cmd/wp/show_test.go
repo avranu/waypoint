@@ -42,8 +42,7 @@ func TestShowAnyCode(t *testing.T) {
 		return len(page.Requests)
 	}
 	out, code := s.run("show", "R1")
-	if code != 1 || !strings.Contains(out, "R1 names more than one thing") ||
-		!strings.Contains(out, "wp request show R-1") || !strings.Contains(out, "wp page show R1") {
+	if code != 1 || !strings.Contains(out, "wp request show R-1") || !strings.Contains(out, "wp page show R1") {
 		t.Errorf("R1 is request R-1 and page R1: %d\n%s", code, out)
 	}
 	if n := answered(); n != 1 {

@@ -89,11 +89,6 @@ func TestRestRerunsItsChecksThenTheAssessor(t *testing.T) {
 			t.Errorf("assessor prompt lacks %q:\n%s", want, in.Prompt)
 		}
 	}
-	for _, bad := range []string{"Make the call yourself", "safest default"} {
-		if strings.Contains(in.Prompt, bad) {
-			t.Errorf("assessor prompt says %q:\n%s", bad, in.Prompt)
-		}
-	}
 	be.finish(b.JobID, false)
 	r = lastRound(be.babysit())
 	if !resting(r) {

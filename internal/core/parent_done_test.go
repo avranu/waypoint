@@ -16,16 +16,16 @@ func TestParentNotDoneWithOpenChildren(t *testing.T) {
 	b := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Part B", Parent: epic.Key})
 
 	_, err := e.s.UpdateIssue(e.ctx, e.admin, epic.Key, IssuePatch{Status: str("done")})
-	if err == nil || !strings.Contains(err.Error(), "2 of its sub-tasks are still open") ||
-		!strings.Contains(err.Error(), a.Key) || !strings.Contains(err.Error(), b.Key) {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "2 ") || !strings.Contains(err.Error(), "sub-task") ||
+		!strings.Contains(err.Error(), "open") || !strings.Contains(err.Error(), a.Key) || !strings.Contains(err.Error(), b.Key) {
 		t.Fatalf("closing a parent with open sub-tasks: %v", err)
 	}
 	agent := asAgent(e.admin, "anthropic/claude-opus-5-5")
-	if _, err := e.s.UpdateIssue(e.ctx, agent, epic.Key, IssuePatch{Status: str("done")}); err == nil {
+	if _, err := e.s.UpdateIssue(e.ctx, agent, epic.Key, IssuePatch{Status: str("done")}); !IsInvalid(err) {
 		t.Fatal("an agent closed a parent with open sub-tasks")
 	}
-	if _, err := e.s.BulkUpdate(e.ctx, e.admin, []string{epic.Key}, IssuePatch{Status: str("done")}, false); err == nil ||
-		!strings.Contains(err.Error(), "sub-tasks are still open") {
+	if _, err := e.s.BulkUpdate(e.ctx, e.admin, []string{epic.Key}, IssuePatch{Status: str("done")}, false); !IsInvalid(err) ||
+		!strings.Contains(err.Error(), "sub-task") || !strings.Contains(err.Error(), "open") {
 		t.Fatalf("a bulk edit on a parent with open sub-tasks: %v", err)
 	}
 	if got, _ := e.s.GetIssue(e.ctx, e.admin, epic.Key); got != nil && got.Status.Category == CatDone {
@@ -43,7 +43,8 @@ func TestParentNotDoneWithOpenChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = e.s.UpdateIssue(e.ctx, e.admin, epic.Key, IssuePatch{Status: str("done")})
-	if err == nil || !strings.Contains(err.Error(), "1 of its sub-tasks is still open ("+b.Key+")") {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "1 ") || !strings.Contains(err.Error(), "sub-task") ||
+		!strings.Contains(err.Error(), "open") || !strings.Contains(err.Error(), b.Key) {
 		t.Fatalf("one open sub-task: %v", err)
 	}
 

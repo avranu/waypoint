@@ -879,8 +879,8 @@ func TestParseDate(t *testing.T) {
 	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iss.Key, IssuePatch{DueDate: Some("2026-12-25")}); err != nil {
 		t.Fatalf("UpdateIssue valid due date: %v", err)
 	}
-	if _, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "due:0002-01-01"}); err == nil || !strings.Contains(err.Error(), "out of range") {
-		t.Fatalf("Search due:0002-01-01 err = %v; want out of range error", err)
+	if _, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "due:0002-01-01"}); !IsInvalid(err) || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("Search due:0002-01-01 err = %v; want out of range invalid error", err)
 	}
 }
 

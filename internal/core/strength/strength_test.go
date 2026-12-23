@@ -1,6 +1,9 @@
 package strength
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParse(t *testing.T) {
 	for _, c := range []struct {
@@ -151,11 +154,18 @@ func TestCompare(t *testing.T) {
 }
 
 func TestCompareReason(t *testing.T) {
-	if _, r := Compare(Parse("", ""), Parse("haiku", "")); r != "Waypoint doesn't know which model this session runs" {
-		t.Errorf("reason %q", r)
+	vUnk, rUnk := Compare(Parse("", ""), Parse("haiku", ""))
+	lowUnk := strings.ToLower(rUnk)
+	if vUnk != Weaker || !strings.Contains(lowUnk, "model") || (!strings.Contains(lowUnk, "know") && !strings.Contains(lowUnk, "unknown")) {
+		t.Errorf("unknown rejecter: got (%v, %q)", vUnk, rUnk)
 	}
-	if _, r := Compare(Parse("deepseek-4.1", ""), Parse("haiku", "")); r != "deepseek-4.1 isn't a model Waypoint ranks" {
-		t.Errorf("reason %q", r)
+	vUnr, rUnr := Compare(Parse("deepseek-4.1", ""), Parse("haiku", ""))
+	lowUnr := strings.ToLower(rUnr)
+	if vUnr != Weaker || !strings.Contains(rUnr, "deepseek-4.1") || !strings.Contains(lowUnr, "rank") {
+		t.Errorf("unranked rejecter: got (%v, %q)", vUnr, rUnr)
+	}
+	if rUnk == rUnr {
+		t.Errorf("unknown and unranked rejecter should give distinct reasons, both got %q", rUnk)
 	}
 }
 

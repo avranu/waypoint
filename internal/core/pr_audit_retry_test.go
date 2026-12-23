@@ -236,7 +236,7 @@ func TestAuditJobExpiredAfterATakeGoesToTheNextModel(t *testing.T) {
 	}
 	ae.work()
 	got := ae.audit(a.ID)
-	if got.Status == AuditFailed || len(got.Attempts) != 1 || got.Attempts[0].Outcome != "unavailable" || !strings.Contains(got.Attempts[0].Error, "went silent") || got.Slot != 1 {
+	if got.Status == AuditFailed || len(got.Attempts) != 1 || got.Attempts[0].Outcome != "unavailable" || !strings.Contains(got.Attempts[0].Error, runnerSilentError) || got.Slot != 1 {
 		t.Fatalf("after the expiry: %s slot %d %+v", got.Status, got.Slot, got.Attempts)
 	}
 	// The attempt says when its job was queued and when a runner took it, so

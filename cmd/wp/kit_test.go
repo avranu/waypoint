@@ -380,7 +380,7 @@ func TestKitSessionStart(t *testing.T) {
 		t.Fatalf("sync not started (%d tries):\n%s", refused, text)
 	}
 
-	out := sessionStartOutput(strings.Repeat("x", 7500), "From the agent kit:\n- "+strings.Repeat("é", 2000))
+	out := sessionStartOutput(strings.Repeat("x", maxSessionContext-2500), "From the agent kit:\n- "+strings.Repeat("é", 2000))
 	var v struct {
 		H struct {
 			Ctx string `json:"additionalContext"`

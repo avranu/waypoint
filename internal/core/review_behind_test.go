@@ -153,7 +153,7 @@ func TestReviewKeepsItsAuditWhenTheSameHeadShipsAgain(t *testing.T) {
 	ra, _ := a.roundAuditRow(first)
 	for _, intent := range []string{ShipAuto, ShipPR, ShipReview} {
 		res, err := a.shipStarted(key, intent, head)
-		if err != nil || res.Pull != nil || strings.Contains(res.Notice, "More was committed") {
+		if err != nil || res.Pull != nil || a.newestRoundID() != first {
 			t.Fatalf("%s: ship = %+v, %v", intent, res, err)
 		}
 		if a.newestRoundID() != first || a.round(first).state != RoundPending {
@@ -177,7 +177,7 @@ func TestReviewStartsOverOnAHeadTheAuditDidNotRead(t *testing.T) {
 	first := a.newestRoundID()
 	a.lapse(time.Minute)
 	res, err := a.shipStarted(key, ShipAuto, headAt(at-200))
-	if err != nil || res.Pull != nil || !strings.Contains(res.Notice, "More was committed") {
+	if err != nil || res.Pull != nil || a.newestRoundID() == first {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	if a.round(first).state != RoundInterrupted || a.newestRoundID() == first {
@@ -207,7 +207,7 @@ func TestShipRecordsTheHeadItsAuditReads(t *testing.T) {
 	a.lapse(time.Minute)
 	for range 2 {
 		res, err := a.shipStarted(key, ShipAuto, headAt(at+30))
-		if err != nil || res.Pull != nil || strings.Contains(res.Notice, "More was committed") {
+		if err != nil || res.Pull != nil || a.newestRoundID() != first {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		a.tick(time.Minute)
@@ -265,7 +265,7 @@ func TestRoundBehindByCommit(t *testing.T) {
 		first := a.newestRoundID()
 		a.lapse(time.Minute)
 		res, err := a.shipStarted(key, ShipAuto, headIs(at, "bbbb"))
-		if err != nil || res.Pull != nil || !strings.Contains(res.Notice, "More was committed") {
+		if err != nil || res.Pull != nil || a.newestRoundID() == first {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		if a.round(first).state != RoundInterrupted || a.newestRoundID() == first {
@@ -284,7 +284,7 @@ func TestRoundBehindByCommit(t *testing.T) {
 		first := a.newestRoundID()
 		a.lapse(time.Minute)
 		res, err := a.shipStarted(key, ShipAuto, headIs(at, "aaaa"))
-		if err != nil || res.Pull != nil || strings.Contains(res.Notice, "More was committed") {
+		if err != nil || res.Pull != nil || a.newestRoundID() != first {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		if a.newestRoundID() != first || a.round(first).state != RoundPending {
@@ -299,11 +299,11 @@ func TestRoundBehindByCommit(t *testing.T) {
 		}
 		first := a.newestRoundID()
 		a.lapse(time.Minute)
-		if res, err := a.shipStarted(key, ShipAuto, headIs(at, "")); err != nil || strings.Contains(res.Notice, "More was committed") || a.newestRoundID() != first {
+		if res, err := a.shipStarted(key, ShipAuto, headIs(at, "")); err != nil || a.newestRoundID() != first {
 			t.Fatalf("same time: %+v, %v", res, err)
 		}
 		res, err := a.shipStarted(key, ShipAuto, headIs(at+60, ""))
-		if err != nil || !strings.Contains(res.Notice, "More was committed") || a.newestRoundID() == first {
+		if err != nil || a.newestRoundID() == first {
 			t.Fatalf("later time: %+v, %v", res, err)
 		}
 	})
@@ -424,7 +424,7 @@ func TestRoundBehindOfAReviewer(t *testing.T) {
 	t.Run("running, a newer head: starts over", func(t *testing.T) {
 		a, key, at, round, reviewer := reviewerEnv(t, AuditRunning, slow)
 		res, err := a.shipStarted(key, ShipAuto, headIs(at+60, "bbbb"))
-		if err != nil || res.Pull != nil || !strings.Contains(res.Notice, "More was committed") {
+		if err != nil || res.Pull != nil || a.newestRoundID() == round {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		if r := a.round(round); r.state != RoundInterrupted || a.reason(round) != roundRestarted || a.newestRoundID() == round {
@@ -486,7 +486,7 @@ func TestShipReviewStartsOver(t *testing.T) {
 	ra, _ := a.roundAuditRow(first)
 	a.lapse(time.Minute)
 	res, err := a.shipStarted(key, ShipReview, headIs(at+60, "bbbb"))
-	if err != nil || res.Pull != nil || !strings.Contains(res.Notice, "More was committed") {
+	if err != nil || res.Pull != nil || a.newestRoundID() == first {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	next := a.newestRoundID()

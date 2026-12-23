@@ -382,7 +382,7 @@ func TestPersistentProblemIsTold(t *testing.T) {
 	e.pass(2 * time.Hour)
 	check()
 	got = e.serverNotices(e.admin)
-	if p = e.problemOf("sync", "repo sync failed", "acme/app"); p.ClearedAt == nil || len(got) != 3 || !strings.HasPrefix(got[2], "Recovered: sync: repo sync failed (acme/app) | Over: sync: repo sync failed (acme/app).") {
+	if p = e.problemOf("sync", "repo sync failed", "acme/app"); p.ClearedAt == nil || len(got) != 3 || !strings.Contains(got[2], "sync: repo sync failed (acme/app)") {
 		t.Fatalf("over: %+v %v", p, got)
 	}
 	check()
@@ -403,7 +403,7 @@ func TestPersistentProblemIsTold(t *testing.T) {
 		e.pass(9 * time.Hour)
 	}
 	got = e.serverNotices(e.admin)
-	if p = e.problemOf("sync", "repo sync failed", "acme/app"); p.AckedAt != nil || !p.Persistent || len(got) != 4 || !strings.Contains(got[3], "4× over 27h") {
+	if p = e.problemOf("sync", "repo sync failed", "acme/app"); p.AckedAt != nil || !p.Persistent || p.StreakCount != 4 || len(got) != 4 {
 		t.Errorf("new again: %+v %v", p, got)
 	}
 }
@@ -418,7 +418,7 @@ func TestStartupJobProblem(t *testing.T) {
 	e.s.CheckJobHealth(e.ctx)
 	got := e.serverNotices(e.admin)
 	p := e.problemOf("backfill", "repo sync failed", "acme/app")
-	if p == nil || !p.Persistent || len(got) != 1 || !strings.Contains(got[0], "backfill: repo sync failed (acme/app): 1× over 0s") {
+	if p == nil || !p.Persistent || p.StreakCount != 1 || len(got) != 1 || !strings.Contains(got[0], "backfill: repo sync failed (acme/app)") {
 		t.Fatalf("first run: %+v %v", p, got)
 	}
 	if _, err := e.s.AckJobProblem(e.ctx, e.admin, p.ID, "known"); err != nil {
@@ -435,7 +435,7 @@ func TestStartupJobProblem(t *testing.T) {
 	e.runJob("backfill", 0, nil)
 	e.s.CheckJobHealth(e.ctx)
 	got = e.serverNotices(e.admin)
-	if p = e.problemOf("backfill", "repo sync failed", "acme/app"); p.ClearedAt == nil || len(got) != 2 || !strings.HasPrefix(got[1], "Recovered: backfill: repo sync failed (acme/app)") {
+	if p = e.problemOf("backfill", "repo sync failed", "acme/app"); p.ClearedAt == nil || len(got) != 2 || !strings.Contains(got[1], "backfill: repo sync failed (acme/app)") {
 		t.Fatalf("clean run: %+v %v", p, got)
 	}
 }

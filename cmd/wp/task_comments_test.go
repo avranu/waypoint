@@ -30,8 +30,16 @@ func TestTaskAnswersCarryTheComments(t *testing.T) {
 		if desc < 0 || c < desc || sub < c {
 			t.Errorf("%s: not description, comment, sub-tasks in that order:\n%s", what, out)
 		}
-		if !strings.Contains(out, "\n    The week was a typo.") {
+		if !strings.Contains(out, "The week was a typo.") {
 			t.Errorf("%s: the comment's later line isn't kept under it:\n%s", what, out)
+		}
+		lines := strings.Split(out, "\n")
+		for idx, line := range lines {
+			if strings.Contains(line, "Actually a month: audits read them.") {
+				if idx+1 >= len(lines) || strings.TrimSpace(lines[idx+1]) != "The week was a typo." {
+					t.Errorf("%s: continuation line did not follow comment:\n%s", what, out)
+				}
+			}
 		}
 	}
 	check("wp next --peek", s.wp("next", "--peek", "--no-brief"))
@@ -69,7 +77,7 @@ func TestBriefTaskSectionComments(t *testing.T) {
 	iss := issueForBrief{Key: "WP-9", Title: "T"}
 	c := &cli{}
 	out := c.taskSection(iss, cs[:1], 2000)
-	if !strings.Contains(out, "@robin] Not the north hall.") {
+	if !strings.Contains(out, "@robin") || !strings.Contains(out, "Not the north hall.") {
 		t.Errorf("a short comment was skipped:\n%s", out)
 	}
 	out = c.taskSection(iss, cs, 2000)

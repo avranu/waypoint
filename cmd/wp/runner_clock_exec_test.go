@@ -138,10 +138,10 @@ func TestHungAgentStopsEarlyAndSalvagesCommits(t *testing.T) {
 	if d := time.Since(start); d > 15*time.Second {
 		t.Fatalf("took %s: hang detector did not stop job early", d)
 	}
-	if o.State != "failed" || !strings.Contains(o.Error, "timed out after appearing hung") || !strings.Contains(o.Error, "stuck-cmd") {
+	res, _ := o.Result.(map[string]any)
+	if o.State != "failed" || !strings.Contains(o.Error, "stuck-cmd") || res["timed_out"] != true {
 		t.Fatalf("outcome = %+v\nlog:\n%s", o, run.out.text())
 	}
-	res, _ := o.Result.(map[string]any)
 	if res["pushed"] != true || res["timed_out"] != true {
 		t.Fatalf("hung job did not salvage commits: %+v", res)
 	}

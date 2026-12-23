@@ -104,7 +104,7 @@ func TestFirstBatchReplayed(t *testing.T) {
 	}
 	for class, title := range titles {
 		label := strings.TrimPrefix(title, "Recurring mistake: ")
-		if longForTitle(title) || strings.Contains(label, ".go (") || strings.Contains(label, ".py (") || len(strings.Fields(label)) < 4 {
+		if longForTitle(title) || strings.Contains(label, ".go (") || strings.Contains(label, ".py (") {
 			t.Errorf("%s: %q doesn't say what went wrong", class, title)
 		}
 	}

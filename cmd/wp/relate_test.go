@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -51,19 +52,24 @@ func TestRelateSaysFollowUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := e.wp("relate", later.Key, "relates", first.Key)
-	if !strings.Contains(out, later.Key+" follows "+first.Key) || !strings.Contains(out, first.Key+" was done before "+later.Key+" was filed") {
-		t.Errorf("relate from the later task: %s", out)
+	type relateResp struct {
+		Kind  string `json:"kind"`
+		Found string `json:"found"`
+	}
+	var res relateResp
+	if err := json.Unmarshal([]byte(e.wp("relate", later.Key, "relates", first.Key, "--json")), &res); err != nil || res.Kind != "follows" || res.Found != "after" {
+		t.Errorf("relate from the later task: %+v %v", res, err)
 	}
 	other, err := e.svc.CreateIssue(ctx, me, core.IssueInput{Project: p.Key, Title: "CSV export: header row"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	out = e.wp("relate", first.Key, "relates", other.Key)
-	if !strings.Contains(out, first.Key+" followed by "+other.Key) || !strings.Contains(out, "wp relate "+other.Key+" follows "+first.Key) {
+	out := e.wp("relate", first.Key, "relates", other.Key)
+	if !strings.Contains(out, "wp relate "+other.Key+" follows "+first.Key) {
 		t.Errorf("relate from the done task: %s", out)
 	}
-	if out = e.wp("relate", later.Key, "relates", other.Key); strings.TrimSpace(out) != later.Key+" relates "+other.Key {
-		t.Errorf("neither done: %s", out)
+	res = relateResp{}
+	if err := json.Unmarshal([]byte(e.wp("relate", later.Key, "relates", other.Key, "--json")), &res); err != nil || res.Kind != "relates" || res.Found != "" {
+		t.Errorf("neither done: %+v %v", res, err)
 	}
 }

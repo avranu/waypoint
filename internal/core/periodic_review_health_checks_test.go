@@ -1160,7 +1160,7 @@ func TestCheckAutoFixes(t *testing.T) {
 		}
 	}
 	body := renderPeriodicReviewPageBody(&periodicRunRecord{}, periodicreview.ReviewReport{AutoFixes: fixes}, nil, nil)
-	if !strings.Contains(body, "## Automatic Fixes") || !strings.Contains(body, "me/app#4") {
+	if !strings.Contains(body, "Automatic Fixes") || !strings.Contains(body, "me/app#4") {
 		t.Errorf("the report page doesn't list the fixes:\n%s", body)
 	}
 }

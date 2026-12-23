@@ -44,7 +44,7 @@ func TestCLIAttach(t *testing.T) {
 	if len(lines) != 2 || !strings.HasPrefix(lines[0], "![shot.png](/api/v1/attachments/") || !strings.HasPrefix(lines[1], "[out.zip](/api/v1/attachments/") {
 		t.Errorf("attach output:\n%s", out)
 	}
-	if d, _ := e.svc.GetIssue(ctx, me, issue.Key); strings.Contains(d.Description, "attachments") || len(d.Files) != 2 {
+	if d, _ := e.svc.GetIssue(ctx, me, issue.Key); d.Description != "It overflows." || len(d.Files) != 2 {
 		t.Errorf("without --embed the description changed or files are missing: %q %d", d.Description, len(d.Files))
 	}
 	out = e.wp("attach", issue.Key, shot, "--caption", "Before the fix", "--embed")
@@ -73,16 +73,13 @@ func TestCLIAttach(t *testing.T) {
 		t.Errorf("page files = %d", len(files))
 	}
 	out = e.wp("attach", "design:"+strconv.FormatInt(note.ID, 10), shot, "--embed")
-	if !strings.Contains(out, "![shot.png]") {
-		t.Errorf("design: %s", out)
-	}
 	n, _ := e.svc.GetDesign(ctx, me, note.ID)
-	if n.Body != "The board." || len(n.Additions) == 0 {
-		t.Errorf("design note body %q additions %d", n.Body, len(n.Additions))
+	if n.Body != "The board." || len(n.Additions) != 1 || !strings.Contains(n.Additions[0].Body, "shot.png") {
+		t.Errorf("design note body %q additions %+v (out: %s)", n.Body, n.Additions, out)
 	}
 	out = e.wp("attach", "design:#"+strconv.FormatInt(note.ID, 10), shot, "--embed")
-	if !strings.Contains(out, "Added to design #"+strconv.FormatInt(note.ID, 10)) {
-		t.Errorf("design:#N: %s", out)
+	if n2, _ := e.svc.GetDesign(ctx, me, note.ID); len(n2.Additions) != 2 {
+		t.Errorf("design:#N additions = %d, want 2 (out: %s)", len(n2.Additions), out)
 	}
 	if out, code := e.run("attach", issue.Key, "-"); code == 0 || !strings.Contains(out, "--name") {
 		t.Errorf("stdin without a name: %d %s", code, out)

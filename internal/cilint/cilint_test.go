@@ -150,7 +150,7 @@ func TestForgejoEventNames(t *testing.T) {
 			msgs = append(msgs, f.Msg)
 		}
 	}
-	if len(msgs) != 2 || !strings.Contains(msgs[0], "== never holds") || !strings.Contains(msgs[1], "!= always holds") {
+	if len(msgs) != 2 || !strings.Contains(msgs[0], "==") || !strings.Contains(msgs[0], "never") || !strings.Contains(msgs[1], "!=") || !strings.Contains(msgs[1], "always") {
 		t.Errorf("want the == and the != told apart, got %q", msgs)
 	}
 }

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -35,8 +34,8 @@ func TestInsertRelationJudgesTheReverseForEveryKind(t *testing.T) {
 				if ok || err != nil {
 					t.Errorf("symmetric %s the other way: inserted %v, err %v; want already there", k.Kind, ok, err)
 				}
-			} else if ok || err == nil || !strings.Contains(err.Error(), "other way") {
-				t.Errorf("asymmetric %s the other way: inserted %v, err %v; want a refusal that says so", k.Kind, ok, err)
+			} else if ok || !IsInvalid(err) {
+				t.Errorf("asymmetric %s the other way: inserted %v, err %v; want invalid refusal", k.Kind, ok, err)
 			}
 			var n int
 			if err := e.s.db.R.QueryRow(`SELECT count(*) FROM issue_relations WHERE kind = ? AND source_id IN (?,?) AND target_id IN (?,?)`, k.Kind, a.ID, b.ID, a.ID, b.ID).Scan(&n); err != nil || n != 1 {
@@ -63,8 +62,8 @@ func TestRelateRefusesAContradiction(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ from, kind, to string }{{b.Key, "blocks", a.Key}, {a.Key, "blocked_by", b.Key}} {
-		if _, err := e.s.Relate(e.ctx, e.admin, c.from, RelationInput{Kind: c.kind, Issue: c.to}); err == nil || !strings.Contains(err.Error(), "other way") {
-			t.Errorf("%s %s %s: err = %v, want a contradiction", c.from, c.kind, c.to, err)
+		if _, err := e.s.Relate(e.ctx, e.admin, c.from, RelationInput{Kind: c.kind, Issue: c.to}); !IsInvalid(err) {
+			t.Errorf("%s %s %s: err = %v, want invalid contradiction", c.from, c.kind, c.to, err)
 		}
 	}
 	if got := e.get(e.admin, a.Key).Relations; len(got) != 1 || got[0].Kind != "blocks" {

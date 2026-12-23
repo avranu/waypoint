@@ -18,7 +18,7 @@ func laterReview(t *testing.T, show int, findings []string) (*prEnv, *BotRun) {
 		t.Fatal(err)
 	}
 	for _, a := range list {
-		if a.Name != "Review pull requests" {
+		if len(a.Rule.Actions) == 0 || a.Rule.Actions[0].Type != "review" {
 			continue
 		}
 		r := a.Rule
@@ -55,7 +55,7 @@ func distinctFindings(n int, sev string) []string {
 func TestReviewGuardNoteCountsOneReviewersCut(t *testing.T) {
 	pe, run := laterReview(t, 0, distinctFindings(findingsGuard+30, "low"))
 	reviews := pe.fg.reviewsOn(pe.f, "me/app", 5)
-	if len(reviews) != 1 || !strings.Contains(reviews[0], "30 findings past the guard of 100 against a runaway answer not kept") {
+	if len(reviews) != 1 || !strings.Contains(reviews[0], fmt.Sprintf("30 findings past the guard of %d", findingsGuard)) {
 		t.Fatalf("reviews = %q", reviews)
 	}
 	if len(run.Findings) != findingsGuard {
@@ -79,7 +79,7 @@ func TestLaterFindingHoldsTheGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state != GateFailure || open != 2 || !strings.Contains(note, "2 open findings") {
+	if state != GateFailure || open != 2 || !strings.Contains(note, fmt.Sprintf("%d open finding", open)) {
 		t.Errorf("gate %s, %d open, %q: the later findings don't hold it", state, open, note)
 	}
 }

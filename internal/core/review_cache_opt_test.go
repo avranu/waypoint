@@ -65,8 +65,9 @@ func TestReviewPromptStaticPrefixIdenticalAcrossChunks(t *testing.T) {
 	p1 := reviewPrompt(pr, "No global state.", "security", "Earlier comment on a.go", "WP-1: Fix cache", "a.go changed 5x", "churn on a.go", ch1, 1, 2, strategyDiff, nil, 0)
 	p2 := reviewPrompt(pr, "No global state.", "security", "Different comment on b.go", "WP-1: Fix cache", "a.go changed 5x", "", ch2, 2, 2, strategyDiff, nil, 0)
 
-	pre1, _, ok1 := strings.Cut(p1, "\nThe conversation so far")
-	pre2, _, ok2 := strings.Cut(p2, "\nThe conversation so far")
+	convHead, _, _ := strings.Cut(promptConversation, "\n<untrusted>")
+	pre1, _, ok1 := strings.Cut(p1, convHead)
+	pre2, _, ok2 := strings.Cut(p2, convHead)
 	if !ok1 || !ok2 {
 		t.Fatalf("missing conversation delimiter in prompts")
 	}
@@ -280,20 +281,20 @@ func TestFilesSectionSkipsNewDeletedAndFullyCoveredFiles(t *testing.T) {
 	if headCalls["new_test.go"] != 0 || headCalls["old.go"] != 0 {
 		t.Errorf("head fetched new/deleted files unnecessarily: %v", headCalls)
 	}
-	fsec, _, ok := strings.Cut(p, "\nThe diff:\n")
+	fsec, _, ok := strings.Cut(p, promptDiff)
 	if !ok {
 		t.Fatalf("prompt missing diff delimiter")
 	}
-	if strings.Contains(fsec, "=== new_test.go") {
+	if strings.Contains(fsec, "new_test.go") {
 		t.Errorf("filesSection duplicated brand-new file:\n%s", fsec)
 	}
-	if strings.Contains(fsec, "=== old.go") {
+	if strings.Contains(fsec, "old.go") {
 		t.Errorf("filesSection included deleted file:\n%s", fsec)
 	}
-	if strings.Contains(fsec, "=== tiny.go") {
+	if strings.Contains(fsec, "tiny.go") {
 		t.Errorf("filesSection duplicated file already 100%% in diff:\n%s", fsec)
 	}
-	if !strings.Contains(fsec, "=== mod.go ===") || !strings.Contains(fsec, "func Helper() int") {
+	if !strings.Contains(fsec, "mod.go") || !strings.Contains(fsec, "func Helper() int") {
 		t.Errorf("filesSection dropped modified file with unseen context:\n%s", fsec)
 	}
 }
@@ -397,7 +398,7 @@ func TestFilesSectionCutChunkBehavior(t *testing.T) {
 
 	// Large budget (> reviewMaxChunk): preserves lines past the 60k diff cut.
 	gotLarge := filesSection(chunks[0], head, 200_000)
-	if !strings.Contains(gotLarge, "=== big_new_test.go") || !strings.Contains(gotLarge, "1599| func TestBig1599()") {
+	if !strings.Contains(gotLarge, "big_new_test.go") || !strings.Contains(gotLarge, "1599| func TestBig1599()") {
 		t.Errorf("large budget dropped lines past 60k diff cut (len=%d)", len(gotLarge))
 	}
 }

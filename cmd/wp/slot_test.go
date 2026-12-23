@@ -89,14 +89,19 @@ func TestSlotRunPassesExitCodeAndFreesSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errb bytes.Buffer
-	if code := run([]string{"slot", "ls"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "t.0") || !strings.Contains(out.String(), "held pid") {
+	if code := run([]string{"slot", "ls"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "t.0") {
 		t.Errorf("slot ls: %d %q %q", code, out.String(), errb.String())
 	}
+	if hs := slotHolders(os.Getenv("WAYPOINT_SLOT_DIR"), "t"); len(hs) != 1 || hs[0].Pid != os.Getpid() {
+		t.Errorf("slotHolders while held: %+v, want pid %d", hs, os.Getpid())
+	}
 	h.release()
+	if hs := slotHolders(os.Getenv("WAYPOINT_SLOT_DIR"), "t"); len(hs) != 0 {
+		t.Errorf("slotHolders after release: %+v, want none", hs)
+	}
 	out.Reset()
-	run([]string{"slot", "ls"}, &out, &errb)
-	if !strings.Contains(out.String(), "free") {
-		t.Errorf("slot ls after release: %q", out.String())
+	if code := run([]string{"slot", "ls"}, &out, &errb); code != 0 {
+		t.Errorf("slot ls after release: %d %q", code, out.String())
 	}
 	if run([]string{"slot", "run", "t", "sh"}, &out, &errb) == 0 {
 		t.Error("slot run without -- should fail")
@@ -314,7 +319,7 @@ func TestSlotLegacy7FieldHolderLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	if !strings.Contains(got, "tests.0") || !strings.Contains(got, "[cpu bound: scope]") {
+	if !strings.Contains(got, "tests.0") || !strings.Contains(got, "scope") {
 		t.Errorf("cmdSlotLs output missing legacy holder or bound:\n%s", got)
 	}
 }

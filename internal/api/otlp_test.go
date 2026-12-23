@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -123,13 +124,18 @@ func TestOTLPReceiver(t *testing.T) {
 		t.Errorf("a retry counted again: %d", n)
 	}
 
-	if code, out, _ := otlpPost(t, ts.URL, logs, tok, "application/json", "", []byte(`{"resourceLogs": [`)); code != 400 || !strings.Contains(out, "invalid OTLP JSON") {
+	var otlpErr struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if code, out, _ := otlpPost(t, ts.URL, logs, tok, "application/json", "", []byte(`{"resourceLogs": [`)); code != 400 || json.Unmarshal([]byte(out), &otlpErr) != nil || otlpErr.Code != 3 || !strings.Contains(otlpErr.Message, "JSON") {
 		t.Errorf("bad json: %d %q", code, out)
 	}
 	if code, _, _ := otlpPost(t, ts.URL, logs, tok, "application/json", "gzip", []byte("not gzip")); code != 400 {
 		t.Errorf("bad gzip: %d", code)
 	}
-	if code, out, _ := otlpPost(t, ts.URL, logs, tok, "application/grpc", "", body); code != 415 || !strings.Contains(out, "http/json") {
+	otlpErr.Code, otlpErr.Message = 0, ""
+	if code, out, _ := otlpPost(t, ts.URL, logs, tok, "application/grpc", "", body); code != 415 || json.Unmarshal([]byte(out), &otlpErr) != nil || otlpErr.Code != 3 || !strings.Contains(otlpErr.Message, "http/json") {
 		t.Errorf("media type: %d %q", code, out)
 	}
 	if code, _, _ := otlpPost(t, ts.URL, logs, tok, "application/x-protobuf", "", []byte("\xff\xff\xff")); code != 400 {

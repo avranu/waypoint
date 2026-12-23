@@ -177,7 +177,7 @@ func TestRelatedByConcept(t *testing.T) {
 			t.Errorf("%s (billing) suggested for %s: %+v", d.Key, a.Key, r.Suggestions[n])
 		}
 	}
-	if got == nil || got.Confidence != "low" || !strings.HasPrefix(got.Reason, "About the same things; shares canary") {
+	if got == nil || got.Confidence != "low" || got.source != sugConcepts || !strings.Contains(got.Reason, "canary") {
 		t.Errorf("suggestion for %s = %+v in %+v", b.Key, got, r.Suggestions)
 	}
 }

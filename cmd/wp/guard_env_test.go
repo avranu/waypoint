@@ -143,7 +143,7 @@ func TestGuardEnvHosts(t *testing.T) {
 		}
 	}
 	h := g.bashHit(`curl -X POST https://llm.example.test/admin/flush`)
-	if want := "sending more than a plain read (-X POST) to llm.example.test, one of the project's environments, which agents may only read from with GET, HEAD or OPTIONS"; h == nil || h.reason != want {
+	if h == nil || h.rule != ruleEnvChange || !strings.Contains(h.reason, "-X POST") || !strings.Contains(h.reason, "llm.example.test") {
 		t.Errorf("change reason: %+v", h)
 	}
 	if err := os.WriteFile(filepath.Join(home, ".curlrc"), []byte("data = x\n"), 0o600); err != nil {
@@ -172,7 +172,7 @@ func TestGuardEnvHosts(t *testing.T) {
 		t.Errorf("no environments: %+v", h)
 	}
 	if h := g.bashHit(`curl -sS 'https://LLM.example.test:8443/admin/api/health?x=1'`); h == nil ||
-		!strings.Contains(h.message(), "`wp env vouch production --url https://llm.example.test:8443 -d \"why\"`") {
+		!strings.Contains(h.message(), "wp env vouch production --url https://llm.example.test:8443") {
 		t.Errorf("download way: %+v", h)
 	}
 	if h := g.bashHit(`curl -sS 'gopher://llm.example.test/'`); h == nil || strings.Contains(h.message(), "wp env vouch") {

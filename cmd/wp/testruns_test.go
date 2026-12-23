@@ -219,7 +219,16 @@ func TestRenderPRBodyCarriesEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(body, "- No test run recorded on this tree\n- Timed on this tree: ./scan, wall 1s\n- [x] looked at it") {
+	lines := strings.Split(body, "\n")
+	wantLines := []string{"- No test run recorded on this tree", "- Timed on this tree: ./scan, wall 1s", "- [x] looked at it"}
+	found := false
+	for i := 0; i+len(wantLines) <= len(lines); i++ {
+		if reflect.DeepEqual(lines[i:i+len(wantLines)], wantLines) {
+			found = true
+			break
+		}
+	}
+	if !found {
 		t.Errorf("custom: %q", body)
 	}
 	if body, err = c.renderPRBody("", "T", "", "", nil); err != nil || !strings.Contains(body, "- [ ] Tests, lint") {

@@ -323,7 +323,7 @@ func TestReviewAgainBeforePR(t *testing.T) {
 			if tc.pastCap {
 				n := reviewAgainFindings + 3
 				wantFound, wantFixed, wantRejected = n, 1, n-1
-				if !strings.Contains(asked[0], fmt.Sprintf("Findings: %d (1 fixed, %d rejected, 0 filed as issues, 0 left open); the %d most serious follow", n, n-1, reviewAgainFindings)) {
+				if !strings.Contains(asked[0], fmt.Sprintf("Findings: %d", n)) || !strings.Contains(asked[0], "1 fixed") || !strings.Contains(asked[0], fmt.Sprintf("%d rejected", n-1)) || !strings.Contains(asked[0], fmt.Sprintf("%d most serious", reviewAgainFindings)) {
 					t.Errorf("decision model read %q", asked[0])
 				}
 			}

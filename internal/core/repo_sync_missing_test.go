@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -37,7 +38,7 @@ func TestRepoSync404BacksOff(t *testing.T) {
 	gone := &goneForge{memForge: mem}
 	e.s.Forges = gone
 	logs := &lockedBuf{}
-	e.s.log = slog.New(slog.NewTextHandler(logs, nil))
+	e.s.log = slog.New(slog.NewJSONHandler(logs, nil))
 	clock := time.Now()
 	e.s.SetClock(func() time.Time { return clock })
 
@@ -57,11 +58,31 @@ func TestRepoSync404BacksOff(t *testing.T) {
 		t.Fatalf("asked %d times: the second wait is longer than the first", n)
 	}
 	out := logs.String()
-	if n := strings.Count(out, "level=WARN msg=\"repo sync: the forge says the repo was not found"); n != 1 {
-		t.Errorf("%d not-found warnings, want 1:\n%s", n, out)
+	warns, errs := 0, 0
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			Level string `json:"level"`
+			Msg   string `json:"msg"`
+			Repo  string `json:"repo"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("bad log line %q: %v", line, err)
+		}
+		if rec.Level == slog.LevelWarn.String() && rec.Repo == "acme/infra" && strings.Contains(rec.Msg, "not found") {
+			warns++
+		}
+		if rec.Level == slog.LevelError.String() || rec.Msg == "repo sync failed" {
+			errs++
+		}
 	}
-	if strings.Contains(out, "repo sync failed") {
-		t.Errorf("a 404 is logged as a plain failure:\n%s", out)
+	if warns != 1 {
+		t.Errorf("%d not-found warnings for acme/infra, want 1:\n%s", warns, out)
+	}
+	if errs != 0 {
+		t.Errorf("%d error/sync-failed logs for a 404, want 0:\n%s", errs, out)
 	}
 	if repoMissBackoff(100) != repoMissBackoffMax {
 		t.Errorf("backoff is not capped: %v", repoMissBackoff(100))

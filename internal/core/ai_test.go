@@ -139,7 +139,7 @@ func TestAIEstimates(t *testing.T) {
 	if est.Points != 3 && est.Points != 5 {
 		t.Errorf("points = %v", est.Points)
 	}
-	if !strings.Contains(llm.prompts[0], "5 points: [task] Earlier work") || !strings.Contains(llm.prompts[0], "Add dark mode") {
+	if !strings.Contains(llm.prompts[0], "5 points") || !strings.Contains(llm.prompts[0], "Earlier work") || !strings.Contains(llm.prompts[0], "Add dark mode") {
 		t.Errorf("prompt lacks calibration or issue:\n%s", llm.prompts[0])
 	}
 	if _, err := e.s.EstimateIssue(e.ctx, sam, i.Key); err == nil {

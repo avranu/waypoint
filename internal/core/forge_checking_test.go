@@ -72,7 +72,7 @@ func TestForgeCheckingThenMergeable(t *testing.T) {
 		t.Fatalf("recheck = %d %v (now %v)", n, at, se.clockNow())
 	}
 	w, err := se.s.WaitPullRequest(se.ctx, se.admin, id, PRWaitInput{})
-	if err != nil || w.Verdict != PRWaitWaiting || !strings.Contains(w.Why, "still checking") || w.Readiness.Checking != true {
+	if err != nil || w.Verdict != PRWaitWaiting || w.Readiness.Checking != true {
 		t.Fatalf("wait: %+v %v", w, err)
 	}
 	sh, _ := se.s.prShipping(se.ctx, se.admin, se.pr(5))

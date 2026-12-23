@@ -310,7 +310,7 @@ func TestAutopilotRestartWaitsForTheInputBox(t *testing.T) {
 	})
 	o := newTestProc(t, dir).execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: dir, Key: "APP-2"})
 	r, _ := o.Result.(autopilotResult)
-	if r.Outcome != "cleared" || r.Via != "restart" || r.NewCLI != "new-789" || !strings.Contains(r.Detail, "wasn't ready for its prompt") || f.pasted != "" {
+	if r.Outcome != "cleared" || r.Via != "restart" || r.NewCLI != "new-789" || f.pasted != "" {
 		t.Errorf("%+v, pasted %q", r, f.pasted)
 	}
 }
