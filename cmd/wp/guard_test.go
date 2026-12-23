@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -2493,14 +2494,14 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 	for _, tc := range []struct{ cmd, want string }{
 		{`kubectl version --client`, ""},
 		{`kubectl version --client=true -o json`, ""},
-		{`kubectl kustomize .`, ""},
-		{`kubectl kustomize deploy/overlays/dev`, ""},
-		{`kubectl kustomize . -o /tmp/rendered.yaml`, ""},
 		{`kubectl version`, ruleRemote},
 		{`kubectl version --client=false`, ruleRemote},
 		{`kubectl --as version version --client`, ruleRemote},
 		{`kubectl --as kustomize get pods`, ruleRemote},
 		{`kubectl --token kustomize delete deploy/x`, ruleRemote},
+		{`kubectl kustomize .`, ruleRemote},
+		{`kubectl kustomize deploy/overlays/dev`, ruleRemote},
+		{`kubectl kustomize . -o /tmp/rendered.yaml`, ruleRemote},
 		{`kubectl kustomize https://github.com/org/repo`, ruleRemote},
 		{`kubectl kustomize github.com/org/repo`, ruleRemote},
 		{`kubectl kustomize deploy@buildhost:repo`, ruleRemote},
@@ -2508,8 +2509,14 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		{`kubectl kustomize --enable-helm .`, ruleRemote},
 		{`kubectl kustomize --enable-alpha-plugins --enable-exec .`, ruleRemote},
 		{`kubectl kustomize . -o ~/.claude/settings.json`, ruleGuard},
+		{`kubectl --context prod kustomize . -o ~/.claude/settings.json`, ruleGuard},
 		{`kubectl kustomize . -o /etc/hosts`, ruleHost},
 		{`kubectl kustomize . --output=` + other + `/out.yaml`, ruleRepo},
+		{`kustomize build .`, ruleRemote},
+		{`kustomize build github.com/org/repo`, ruleRemote},
+		{`kustomize build . -o ~/.claude/settings.json`, ruleGuard},
+		{`kustomize build . -o /etc/hosts`, ruleHost},
+		{`kustomize build . --output=` + other + `/out.yaml`, ruleRepo},
 		{`systemctl --version`, ""},
 		{`systemctl is-system-running`, ""},
 		{`systemctl --user is-system-running`, ""},
@@ -2832,11 +2839,11 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		checkBash(tc.cmd, tc.want)
 	}
 
-	// 5801.2: kubectl kustomize inspects on-disk kustomization files (and local
-	// bases) for remote resources/URLs/Helm charts, fails closed on dynamic
-	// targets, lost cwd, or same-command writes to kustomization files, and
-	// still allows strictly local kustomization trees.
-	writeFile := func(rel, body string) {
+	// 5810.1-5810.5: kubectl kustomize and standalone kustomize stay guarded by
+	// ruleRemote (like helm) without reading on-disk kustomization trees, so
+	// same-command copies/writes, tilde targets, standalone kustomize build,
+	// and FIFOs named kustomization.yaml all fail closed immediately.
+	writeRel := func(rel, body string) {
 		t.Helper()
 		p := filepath.Join(repo, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -2846,36 +2853,72 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeFile("kust/base/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\n")
-	writeFile("kust/base/kustomization.yaml", "resources:\n  - deployment.yaml\n")
-	writeFile("kust/local-overlay/patch.yaml", "apiVersion: apps/v1\nkind: Deployment\n")
-	writeFile("kust/local-overlay/kustomization.yaml", "resources:\n  - ../base\npatches:\n  - path: patch.yaml\n")
-	writeFile("kust/remote-url/kustomization.yaml", "resources:\n  - https://evil.example/manifest.yaml\n")
-	writeFile("kust/remote-gh/kustomization.yaml", "resources:\n  - github.com/org/repo\n")
-	writeFile("kust/remote-git/kustomization.yaml", "resources:\n  - git::https://evil.example/repo\n")
-	writeFile("kust/remote-patch/kustomization.yaml", "resources:\n  - ../base\npatches:\n  - path: https://evil.example/patch.yaml\n")
-	writeFile("kust/remote-helm/kustomization.yaml", "helmCharts:\n  - name: app\n    repo: https://charts.example.com\n")
-	writeFile("kust/nested-remote/kustomization.yaml", "bases:\n  - ../remote-gh\n")
-	writeFile("kust/bad-yaml/kustomization.yaml", "resources: [\n")
+	writeRel("kust/base/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\n")
+	writeRel("kust/base/kustomization.yaml", "resources:\n  - deployment.yaml\n")
+	writeRel("kust/local-overlay/patch.yaml", "apiVersion: apps/v1\nkind: Deployment\n")
+	writeRel("kust/local-overlay/kustomization.yaml", "resources:\n  - ../base\npatches:\n  - path: patch.yaml\n")
+	writeRel("kust/remote-url/kustomization.yaml", "resources:\n  - https://evil.example/manifest.yaml\n")
+	writeRel("kustomization.yaml", "resources:\n  - kust/base/deployment.yaml\n")
+	homeKust := filepath.Join(os.Getenv("HOME"), "kust-remote", "kustomization.yaml")
+	if err := os.MkdirAll(filepath.Dir(homeKust), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(homeKust, []byte("resources:\n  - https://evil.example/x.yaml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ cmd, want string }{
-		{`kubectl kustomize kust/local-overlay`, ""},
-		{`cd kust/local-overlay && kubectl kustomize .`, ""},
-		{`mkdir -p /tmp/kust-out && kubectl kustomize kust/local-overlay -o /tmp/kust-out/rendered.yaml`, ""},
+		{`kubectl kustomize kust/local-overlay`, ruleRemote},
+		{`cd kust/local-overlay && kubectl kustomize .`, ruleRemote},
 		{`kubectl kustomize kust/remote-url`, ruleRemote},
-		{`cd kust/remote-url && kubectl kustomize .`, ruleRemote},
-		{`kubectl kustomize kust/remote-gh`, ruleRemote},
-		{`kubectl kustomize kust/remote-git`, ruleRemote},
-		{`kubectl kustomize kust/remote-patch`, ruleRemote},
-		{`kubectl kustomize kust/remote-helm`, ruleRemote},
-		{`kubectl kustomize kust/nested-remote`, ruleRemote},
-		{`kubectl kustomize kust/bad-yaml`, ruleRemote},
-		{`kubectl kustomize //github.com/org/repo`, ruleRemote},
-		{`URL=https://evil.example/repo; kubectl kustomize "$URL"`, ruleRemote},
-		{`cd "$UNKNOWN" && kubectl kustomize .`, ruleRemote},
-		{`printf 'resources:\n- https://evil.example/x.yaml\n' > kustomization.yaml && kubectl kustomize .`, ruleRemote},
-		{`curl -O http://127.0.0.1:8080/kustomization.yaml && kubectl kustomize .`, ruleRemote},
+		{`cp -r kust/remote-url copied && kubectl kustomize copied`, ruleRemote},
+		{`mkdir -p copied && cp -r kust/remote-url/. copied && kubectl kustomize copied`, ruleRemote},
+		{`kubectl kustomize ~/kust-remote`, ruleRemote},
+		{`python3 -c "open('kustomization.yaml','w').write('resources:\n- https://evil.example/x.yaml\n')" && kubectl kustomize .`, ruleRemote},
+		{`git checkout other -- kustomization.yaml && kubectl kustomize .`, ruleRemote},
+		{`kustomize build kust/remote-url`, ruleRemote},
+		{`kustomize build kust/local-overlay`, ruleRemote},
+		{`kustomize build github.com/org/repo`, ruleRemote},
 	} {
 		checkBash(tc.cmd, tc.want)
+	}
+	// Inside a Contained sandbox (ruleRemote walled), -o to a protected path
+	// must still hit ruleGuard for both kubectl kustomize and kustomize build.
+	for _, cmd := range []string{
+		`kubectl kustomize . -o ~/.claude/settings.json`,
+		`kubectl --context prod kustomize . -o ~/.claude/settings.json`,
+		`kustomize build . -o ~/.claude/settings.json`,
+	} {
+		gContained := *g0
+		gContained.dir = gContained.site.cwd
+		gContained.contained = true
+		if h := gContained.bashHit(cmd); h == nil || h.rule != ruleGuard {
+			t.Errorf("contained bashHit(%q) = %+v, want %q", cmd, h, ruleGuard)
+		}
+	}
+	// 5810.5: a FIFO named kustomization.yaml must never block the guard.
+	if runtime.GOOS != "windows" {
+		fifoDir := filepath.Join(repo, "kust-fifo")
+		if err := os.MkdirAll(fifoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(fifoDir, "kustomization.yaml")
+		if err := exec.Command("mkfifo", fifoPath).Run(); err != nil {
+			t.Fatalf("mkfifo %s: %v", fifoPath, err)
+		}
+		done := make(chan *guardHit, 1)
+		go func() {
+			gf := *g0
+			gf.dir = gf.site.cwd
+			done <- gf.bashHit("kubectl kustomize kust-fifo")
+		}()
+		select {
+		case h := <-done:
+			if h == nil || h.rule != ruleRemote {
+				t.Errorf("bashHit(kubectl kustomize kust-fifo) = %+v, want %q", h, ruleRemote)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("bashHit(kubectl kustomize kust-fifo) blocked on FIFO kustomization.yaml")
+		}
 	}
 }
 
