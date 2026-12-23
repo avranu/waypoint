@@ -118,9 +118,10 @@ const gatewayFreeRoute = "free"
 // that starts ranked as extract and then by the reports Waypoint sends on
 // how each grade fared against what later happened (WP-1035,
 // goal_meaning_labels.go); the name always routes, so it needs no free
-// route after it. Safety screening (task_safety) asks for extract/safety
-// alone, a custom purpose under extract with its own isolated feedback
-// ranking (WP-2716). The other tasks ask for the free route alone (WP-414).
+// route after it. Safety screening (task_safety) asks for extract/safety,
+// a custom purpose under extract with its own isolated feedback ranking, and
+// falls back to the free route (still held to safetyFloorBar and paid=never;
+// WP-2716). The other tasks ask for the free route alone (WP-414).
 func gatewayModels(task string) []string {
 	switch task {
 	case "review", "request_review":
@@ -130,7 +131,7 @@ func gatewayModels(task string) []string {
 	case "prep":
 		return []string{gatewayPrepPurpose, gatewayFreeRoute}
 	case "task_safety":
-		return []string{gatewaySafetyPurpose}
+		return []string{gatewaySafetyPurpose, gatewayFreeRoute}
 	case gatewayJudgePurpose:
 		return []string{gatewayJudgePurpose}
 	}
@@ -184,12 +185,14 @@ type gatewayLLM interface {
 	CompleteWithFallbacks(ctx context.Context, p *AIProvider, model string, fallbacks []string, system, prompt string, schema map[string]any) (json.RawMessage, string, error)
 }
 
-// The server_settings keys of the gateway's provider, its extensions, and
-// the model the tasks ask it for when it has no routes.
+// The server_settings keys of the gateway's provider, its extensions,
+// the model the tasks ask it for when it has no routes, and the one-time
+// sentinel recording that task_safety's legacy 'free' lead was migrated.
 const (
-	settingGatewayProvider   = "llm_gateway_provider"
-	settingGatewayExtensions = "llm_gateway_extensions"
-	settingGatewayModel      = "llm_gateway_model"
+	settingGatewayProvider       = "llm_gateway_provider"
+	settingGatewayExtensions     = "llm_gateway_extensions"
+	settingGatewayModel          = "llm_gateway_model"
+	settingGatewaySafetyMigrated = "gateway_safety_purpose_migrated"
 )
 
 // gatewayID is the gateway provider's id, 0 if there is none. The setting
@@ -362,6 +365,11 @@ func (s *Service) updateGatewayLead(ctx context.Context, pid int64, g GatewaySet
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	var safetyMigrated string
+	err = s.db.R.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, settingGatewaySafetyMigrated).Scan(&safetyMigrated)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	oldExts := strings.Split(had, ",")
 	exts, model := g.Extensions, strings.TrimSpace(g.Model)
 	if exts == nil {
@@ -379,7 +387,9 @@ func (s *Service) updateGatewayLead(ctx context.Context, pid int64, g GatewaySet
 		if !slices.Equal(from, to) {
 			candidates = append(candidates, from)
 		}
-		if slices.Contains(oldExts, GatewayRoutes) {
+		// Only apply legacyGatewayLead once per site; once recorded, an admin
+		// who explicitly sets task_safety back to 'free' keeps their choice.
+		if slices.Contains(oldExts, GatewayRoutes) && safetyMigrated == "" {
 			if legacy := legacyGatewayLead(t.Task); len(legacy) > 0 && !slices.Equal(legacy, to) {
 				candidates = append(candidates, legacy)
 			}
@@ -398,6 +408,11 @@ func (s *Service) updateGatewayLead(ctx context.Context, pid int64, g GatewaySet
 				}
 				break
 			}
+		}
+	}
+	if slices.Contains(exts, GatewayRoutes) && safetyMigrated == "" {
+		if err := s.setGatewaySetting(ctx, settingGatewaySafetyMigrated, "1"); err != nil {
+			return err
 		}
 	}
 	if model != oldModel {
@@ -450,6 +465,11 @@ func (s *Service) finishGatewaySetup(ctx context.Context, pid int64, g GatewaySe
 	}
 	if err := s.setGatewaySetting(ctx, settingGatewayModel, strings.TrimSpace(g.Model)); err != nil {
 		return err
+	}
+	if slices.Contains(exts, GatewayRoutes) {
+		if err := s.setGatewaySetting(ctx, settingGatewaySafetyMigrated, "1"); err != nil {
+			return err
+		}
 	}
 	return s.setGatewayExtensions(ctx, exts)
 }

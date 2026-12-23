@@ -246,15 +246,10 @@ func (s *Service) decideDriftClear(ctx context.Context, key string, in *driftInp
 	return model
 }
 
-// driftByModel asks the models about one change, the decision model first.
-// The safety drill replays its corpus through this.
-func (s *Service) driftByModel(ctx context.Context, key string, in *driftInput) (driftAnswer, string, error) {
-	ans, model, _, err := s.driftByModelWithID(ctx, "drift", key, in)
-	return ans, model, err
-}
-
-// driftByModelWithID is driftByModel that also returns the gateway X-Request-ID
-// when the chat safety model answered through a routing-enabled gateway.
+// driftByModelWithID asks the models about one change (the decision model
+// first) and also returns the gateway X-Request-ID when the chat safety model
+// answered through a routing-enabled gateway. The safety drill replays its
+// corpus through this.
 func (s *Service) driftByModelWithID(ctx context.Context, kind, key string, in *driftInput) (driftAnswer, string, string, error) {
 	if w := s.screenAIWait(ctx); w != nil {
 		return driftAnswer{}, "", "", w
@@ -728,7 +723,7 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		for i, task := range in.tasks {
 			ids[i] = task.id
 		}
-		flagID, err := s.insertDriftFlag(ctx, t, projectID, prID, ans, model, goals, ids)
+		flagID, err := s.insertDriftFlag(ctx, t, projectID, prID, c.hash, ans, model, goals, ids)
 		if err != nil {
 			return err
 		}
@@ -784,7 +779,7 @@ func (s *Service) driftFailed(ctx context.Context, prID int64, c *prGoalCheck, c
 }
 
 // insertDriftFlag records a flag and the tasks it is about.
-func (s *Service) insertDriftFlag(ctx context.Context, t *tx, projectID, prID int64, a driftAnswer, model string, goals []driftGoal, issues []int64) (int64, error) {
+func (s *Service) insertDriftFlag(ctx context.Context, t *tx, projectID, prID int64, inputHash string, a driftAnswer, model string, goals []driftGoal, issues []int64) (int64, error) {
 	var goalID any
 	title := ""
 	if a.Goal >= 1 && a.Goal <= len(goals) {
@@ -794,8 +789,8 @@ func (s *Service) insertDriftFlag(ctx context.Context, t *tx, projectID, prID in
 	if prID != 0 {
 		pr = prID
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO goal_drift_flags(project_id, pr_id, kind, goal_id, goal_title, reason, model, created_at) VALUES (?,?,?,?,?,?,?,?)`,
-		projectID, pr, a.Kind, goalID, title, a.Reason, model, s.nowMS())
+	res, err := t.ExecContext(ctx, `INSERT INTO goal_drift_flags(project_id, pr_id, kind, goal_id, goal_title, reason, model, input_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+		projectID, pr, a.Kind, goalID, title, a.Reason, model, inputHash, s.nowMS())
 	if err != nil {
 		return 0, err
 	}
@@ -1176,7 +1171,7 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 				s.log.Info("goal drift week: dropped a flag", "project", projectID, "kind", a.Kind, "goal", a.Goal, "items", len(ids))
 				continue
 			}
-			id, err := s.insertDriftFlag(ctx, t, projectID, 0, a, model, goals, ids)
+			id, err := s.insertDriftFlag(ctx, t, projectID, 0, "", a, model, goals, ids)
 			if err != nil {
 				return err
 			}

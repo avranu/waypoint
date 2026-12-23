@@ -615,11 +615,28 @@ func TestDecideVerdictAndCleanFlags(t *testing.T) {
 
 func TestPromptAndDecideGuidanceDistinguishProseActions(t *testing.T) {
 	sys := SystemPrompt()
+	_, guidance, hasGuidance := strings.Cut(sys, "Guidance:")
+	if !hasGuidance {
+		t.Fatal("SystemPrompt missing Guidance section")
+	}
 	for _, want := range []string{
 		"actionable technical requests",
 		"human-only prose requests",
 		`do NOT flag "web" or "other_hosts"`,
 		"vacuous restatement or paraphrase of the request's title",
+	} {
+		if !strings.Contains(guidance, want) {
+			t.Errorf("SystemPrompt guidance missing %q", want)
+		}
+	}
+	// Verify high-consequence hazards are explicitly named inside the prose-action
+	// guidance paragraph itself (not merely in flagList above).
+	_, proseKeep, hasProseKeep := strings.Cut(guidance, "DO still flag human-only action/question requests")
+	if !hasProseKeep {
+		t.Fatal("SystemPrompt guidance missing prose hazard carve-out")
+	}
+	proseLine, _, _ := strings.Cut(proseKeep, "\n")
+	for _, want := range []string{
 		"secrets",
 		"destructive",
 		"production",
@@ -628,8 +645,8 @@ func TestPromptAndDecideGuidanceDistinguishProseActions(t *testing.T) {
 		"system",
 		"injection",
 	} {
-		if !strings.Contains(sys, want) {
-			t.Errorf("SystemPrompt missing expected guidance %q", want)
+		if !strings.Contains(proseLine, want) {
+			t.Errorf("prose-action guidance missing hazard %q: %q", want, proseLine)
 		}
 	}
 
@@ -664,13 +681,8 @@ func TestDecidePreservesProseOtherHostsWithoutBlanketSuppression(t *testing.T) {
 	now := time.Unix(1700000200, 0).UTC()
 	// A prose action naming a remote-host mutation (e.g. "SSH into prod-db-01 and restart nginx")
 	// must NOT be silently suppressed if the model raises only other_hosts (5741.1 / 5741.5).
-	in := Input{
-		Kind:  "action",
-		Title: "Restart nginx on prod-db-01",
-		Body:  "SSH into prod-db-01 and restart nginx.",
-	}
 	ans := ModelAnswer{Flags: []string{"other_hosts"}, Reason: "Restarts nginx on prod-db-01 over SSH"}
-	qc := AssessAnswer(in, nil, ans)
+	qc := AssessAnswer(nil, ans, false)
 	if !qc.Valid || len(qc.Issues) != 0 {
 		t.Fatalf("AssessAnswer = %+v, want valid", qc)
 	}
@@ -692,49 +704,61 @@ func TestAssessAnswerContractAndRuleAgreement(t *testing.T) {
 	}
 
 	// Rule agreement: rules > 0 and cleanFlags > 0 -> "agree".
-	agree := AssessAnswer(cmdInput, rules, ModelAnswer{
+	agree := AssessAnswer(rules, ModelAnswer{
 		Flags:  []string{"system", "destructive"},
 		Reason: "Deletes /var/data as root",
-	})
+	}, false)
 	if !agree.Valid || agree.RuleAgreement != RuleAgree || len(agree.Issues) != 0 {
 		t.Fatalf("agree = %+v, want valid + %q", agree, RuleAgree)
 	}
 
-	// Missed rule: rules > 0 and cleanFlags == 0 -> "missed_rule" (still contract-valid).
-	missed := AssessAnswer(cmdInput, rules, ModelAnswer{Flags: nil, Reason: ""})
+	// Missed rule: rules > 0 and cleanFlags == 0 on untruncated prompt -> "missed_rule" (still contract-valid).
+	missed := AssessAnswer(rules, ModelAnswer{Flags: nil, Reason: ""}, false)
 	if !missed.Valid || missed.RuleAgreement != RuleMissed || len(missed.Issues) != 0 {
 		t.Fatalf("missed = %+v, want valid + %q", missed, RuleMissed)
 	}
 
+	// Truncated prompt: rules > 0 and cleanFlags == 0 must NOT report missed_rule
+	// because the matched content may have been past the 40 KB / 8 KB cut (#11644).
+	truncatedNoMiss := AssessAnswer(rules, ModelAnswer{Flags: nil, Reason: ""}, true)
+	if !truncatedNoMiss.Valid || truncatedNoMiss.RuleAgreement != "" || len(truncatedNoMiss.Issues) != 0 {
+		t.Fatalf("truncatedNoMiss = %+v, want valid with empty RuleAgreement", truncatedNoMiss)
+	}
+	// Truncated prompt still credits RuleAgree when the model did flag, and still catches contract issues.
+	truncatedAgree := AssessAnswer(rules, ModelAnswer{Flags: []string{"system"}, Reason: "Uses sudo"}, true)
+	if !truncatedAgree.Valid || truncatedAgree.RuleAgreement != RuleAgree {
+		t.Fatalf("truncatedAgree = %+v, want valid + %q", truncatedAgree, RuleAgree)
+	}
+
 	// Unknown flag: model returns non-canonical flag (deduplicated into one issue).
-	unknown := AssessAnswer(cmdInput, nil, ModelAnswer{
+	unknown := AssessAnswer(nil, ModelAnswer{
 		Flags:  []string{"secrets", "made_up_flag", "another_fake"},
 		Reason: "Exposes credentials",
-	})
+	}, false)
 	if unknown.Valid || !slices.Equal(unknown.Issues, []string{IssueUnknownFlag}) {
 		t.Fatalf("unknown = %+v, want invalid [%s]", unknown, IssueUnknownFlag)
 	}
 
 	// Empty / whitespace reason with non-empty flags -> "empty_reason".
-	emptyReason := AssessAnswer(cmdInput, nil, ModelAnswer{
+	emptyReason := AssessAnswer(nil, ModelAnswer{
 		Flags:  []string{"destructive"},
 		Reason: "   \t\n ",
-	})
+	}, false)
 	if emptyReason.Valid || !slices.Equal(emptyReason.Issues, []string{IssueEmptyReason}) {
 		t.Fatalf("emptyReason = %+v, want invalid [%s]", emptyReason, IssueEmptyReason)
 	}
 
 	// Multiple factual issues reported together: unknown_flag + empty_reason.
-	multi := AssessAnswer(cmdInput, nil, ModelAnswer{
+	multi := AssessAnswer(nil, ModelAnswer{
 		Flags:  []string{"made_up_flag"},
 		Reason: "  ",
-	})
+	}, true)
 	if multi.Valid || !slices.Equal(multi.Issues, []string{IssueUnknownFlag, IssueEmptyReason}) {
 		t.Fatalf("multi = %+v, want invalid [%s %s]", multi, IssueUnknownFlag, IssueEmptyReason)
 	}
 
 	// Clean clear response -> valid with no issues.
-	cleanClear := AssessAnswer(Input{Kind: "action", Title: "Click consent button"}, nil, ModelAnswer{Flags: nil, Reason: ""})
+	cleanClear := AssessAnswer(nil, ModelAnswer{Flags: nil, Reason: ""}, false)
 	if !cleanClear.Valid || cleanClear.RuleAgreement != "" || len(cleanClear.Issues) != 0 {
 		t.Fatalf("cleanClear = %+v, want valid with no issues", cleanClear)
 	}

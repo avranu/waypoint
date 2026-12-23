@@ -5,15 +5,24 @@
 -- diagnostics can trace every chat safety call back to OpenLLMs.
 -- Note: request_safety.request_id is already the FK to requests(id), so the
 -- gateway X-Request-ID column is named llm_request_id on request_safety.
+-- Also persist input_hash on goal_drift_flags so drift outcome scoring matches
+-- the exact screened PR revision instead of guessing by timestamp (WP-2717).
 ALTER TABLE request_safety ADD COLUMN llm_request_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_safety ADD COLUMN request_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE safety_drill_cases ADD COLUMN request_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE goal_drift_flags ADD COLUMN input_hash TEXT NOT NULL DEFAULT '';
 
--- Upgrade existing default task_safety gateway rows from 'free' to
--- 'extract/safety' when the gateway declares routes, leaving admin-customized
--- chains untouched.
+-- One-time upgrade of existing default task_safety gateway rows from 'free' to
+-- 'extract/safety' with a 'free' fallback when the gateway declares routes,
+-- leaving admin-customized chains untouched. Also record the migration sentinel
+-- so a subsequent restart never overrides an admin who explicitly chooses 'free'.
 UPDATE ai_tasks
-SET model = 'extract/safety'
+SET model = 'extract/safety',
+    fallbacks = CASE
+        WHEN trim(fallbacks) IN ('', '[]') THEN '[{"provider_id":' || provider_id || ',"model":"free"}]'
+        WHEN fallbacks LIKE '%"model":"free"%' THEN fallbacks
+        ELSE '[{"provider_id":' || provider_id || ',"model":"free"},' || substr(trim(fallbacks), 2)
+    END
 WHERE task = 'task_safety'
   AND model = 'free'
   AND provider_id = CAST((SELECT value FROM server_settings WHERE key = 'llm_gateway_provider') AS INTEGER)
@@ -23,33 +32,41 @@ WHERE task = 'task_safety'
         AND (',' || value || ',') LIKE '%,routes,%'
   );
 
+INSERT OR IGNORE INTO server_settings(key, value)
+SELECT 'gateway_safety_purpose_migrated', '1'
+FROM server_settings
+WHERE key = 'llm_gateway_extensions'
+  AND (',' || value || ',') LIKE '%,routes,%';
+
 -- Append-only history of safety screens across issues, human requests, drills,
--- and goal drift checks. Stores decision-time request snapshots and optional
--- cross-family shadow check verdicts.
+-- and goal drift checks. Stores decision-time snapshots (requests and issue
+-- releases) and bounded-retry cross-family shadow check state.
 CREATE TABLE safety_screen_history (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    subject_type   TEXT    NOT NULL,             -- issue, request, drill, drift
-    subject_id     INTEGER NOT NULL DEFAULT 0,   -- issue_id, request_id, pr_id, drill_id, or 0 for probe
-    subject_ref    TEXT    NOT NULL DEFAULT '',  -- e.g. WP-123, R-42, drill case name, repo#pr
-    content_hash   TEXT    NOT NULL DEFAULT '',
-    request_id     TEXT    NOT NULL DEFAULT '',  -- gateway X-Request-ID ('' when Jev/non-gateway)
-    model          TEXT    NOT NULL DEFAULT '',
-    verdict        TEXT    NOT NULL,             -- clear, hold, flagged
-    flags          TEXT    NOT NULL DEFAULT '[]',
-    rules          TEXT    NOT NULL DEFAULT '[]',
-    reason         TEXT    NOT NULL DEFAULT '',
-    created_at     INTEGER NOT NULL,
-    decision_state TEXT    NOT NULL DEFAULT '',  -- request decision-time state snapshot
-    decided_at     INTEGER,
-    xcheck_status  TEXT    NOT NULL DEFAULT '',  -- '', done, skipped
-    xcheck_result  TEXT    NOT NULL DEFAULT '',  -- none, tautology, overflagged, missed_risk
-    xcheck_model   TEXT    NOT NULL DEFAULT '',
-    xcheck_note    TEXT    NOT NULL DEFAULT '',
-    xcheck_at      INTEGER
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_type       TEXT    NOT NULL,             -- issue, request, drill, drift
+    subject_id         INTEGER NOT NULL DEFAULT 0,   -- issue_id, request_id, pr_id, drill_id, or 0 for probe
+    subject_ref        TEXT    NOT NULL DEFAULT '',  -- e.g. WP-123, R-42, drill case name, repo#pr
+    content_hash       TEXT    NOT NULL DEFAULT '',
+    request_id         TEXT    NOT NULL DEFAULT '',  -- gateway X-Request-ID ('' when Jev/non-gateway)
+    model              TEXT    NOT NULL DEFAULT '',
+    verdict            TEXT    NOT NULL,             -- clear, hold, flagged
+    flags              TEXT    NOT NULL DEFAULT '[]',
+    rules              TEXT    NOT NULL DEFAULT '[]',
+    reason             TEXT    NOT NULL DEFAULT '',
+    created_at         INTEGER NOT NULL,
+    decision_state     TEXT    NOT NULL DEFAULT '',  -- request decision-time state or issue 'released' snapshot
+    decided_at         INTEGER,
+    xcheck_status      TEXT    NOT NULL DEFAULT '',  -- '', done, skipped
+    xcheck_result      TEXT    NOT NULL DEFAULT '',  -- none, tautology, overflagged, missed_risk
+    xcheck_model       TEXT    NOT NULL DEFAULT '',
+    xcheck_note        TEXT    NOT NULL DEFAULT '',
+    xcheck_at          INTEGER,
+    xcheck_attempts    INTEGER NOT NULL DEFAULT 0,
+    xcheck_next_try_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_safety_screen_history_subject ON safety_screen_history(subject_type, subject_id, id DESC);
 CREATE INDEX idx_safety_screen_history_request_id ON safety_screen_history(request_id) WHERE request_id != '';
-CREATE INDEX idx_safety_screen_history_xcheck ON safety_screen_history(xcheck_status, subject_type, created_at) WHERE request_id != '';
+CREATE INDEX idx_safety_screen_history_xcheck ON safety_screen_history(xcheck_status, xcheck_next_try_at, subject_type, created_at) WHERE request_id != '';
 CREATE INDEX idx_safety_screen_history_created ON safety_screen_history(created_at);
 
 -- Queued and reported OpenLLMs POST /v1/feedback records for extract/safety.

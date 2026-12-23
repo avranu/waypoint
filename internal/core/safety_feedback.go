@@ -21,12 +21,13 @@ const (
 	safetyFeedbackLifecycle     = "lifecycle"
 	safetyFeedbackCrossCheck    = "cross_check"
 
-	safetyFeedbackAge       = 30 * 24 * time.Hour
-	safetyOutcomeWindow     = 30 * 24 * time.Hour
-	safetyHoldCleanGrace    = 24 * time.Hour
-	safetyCrossCheckWindow  = 7 * 24 * time.Hour
-	safetyCrossCheckBatch   = 4
-	safetyCrossCheckTimeout = 45 * time.Second
+	safetyFeedbackAge           = 30 * 24 * time.Hour
+	safetyOutcomeWindow         = 30 * 24 * time.Hour
+	safetyCrossCheckWindow      = 7 * 24 * time.Hour
+	safetyCrossCheckBatch       = 4
+	safetyCrossCheckTimeout     = 45 * time.Second
+	safetyCrossCheckMaxAttempts = 3
+	safetyCrossCheckRetryBase   = 30 * time.Minute
 )
 
 // safetyHistoryInput records one completed safety screen in safety_screen_history.
@@ -84,6 +85,22 @@ func (s *Service) snapshotRequestSafetyDecision(ctx context.Context, requestID i
 			LIMIT 1
 		) AND decision_state = ''`, state, nowMS, requestID); err != nil && ctx.Err() == nil {
 		s.log.WarnContext(ctx, "safety history: snapshot request decision", "request", requestID, "err", err)
+	}
+}
+
+// snapshotIssueSafetyRelease records the human release decision on the
+// safety_screen_history rows matching the released unreviewed text hash so
+// later agent edits or comments never erase evidence that a hold was released
+// (WP-2717).
+func (s *Service) snapshotIssueSafetyRelease(ctx context.Context, issueID int64, contentHash string, nowMS int64) {
+	if issueID == 0 || contentHash == "" {
+		return
+	}
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE safety_screen_history
+		SET decision_state = ?, decided_at = ?
+		WHERE subject_type = 'issue' AND subject_id = ? AND content_hash = ? AND decision_state = ''`,
+		SafetyReleased, nowMS, issueID, contentHash); err != nil && ctx.Err() == nil {
+		s.log.WarnContext(ctx, "safety history: snapshot issue release", "issue", issueID, "err", err)
 	}
 }
 
@@ -170,18 +187,13 @@ func (s *Service) queueSafetyFeedback(ctx context.Context, fb safetyFeedbackInpu
 	}
 }
 
-// assessTaskScreenAnswer performs deterministic contract and rule-recall checks
-// on a raw task_safety chat model answer.
-func assessTaskScreenAnswer(rules []string, ans screenAnswer) requestsafety.QualityCheck {
+// assessTaskScreenAnswer performs deterministic contract checks on a raw
+// task_safety chat model answer. Issue screens short-circuit before calling
+// the chat model whenever deterministic rules match, so only output-contract
+// checks (unknown flags, empty reason) apply here.
+func assessTaskScreenAnswer(ans screenAnswer) requestsafety.QualityCheck {
 	flags := cleanFlags(ans.Flags)
 	var qc requestsafety.QualityCheck
-	if len(rules) > 0 {
-		if len(flags) > 0 {
-			qc.RuleAgreement = requestsafety.RuleAgree
-		} else {
-			qc.RuleAgreement = requestsafety.RuleMissed
-		}
-	}
 	for _, f := range flags {
 		if !slices.Contains(screenFlags, f) {
 			qc.Issues = append(qc.Issues, requestsafety.IssueUnknownFlag)
@@ -239,38 +251,24 @@ func (s *Service) queueDeterministicSafetyFeedback(ctx context.Context, subjectT
 func (s *Service) ScoreSafetyOutcomes(ctx context.Context) {
 	now := s.now()
 	since := now.Add(-safetyOutcomeWindow).UnixMilli()
-	graceMS := safetyHoldCleanGrace.Milliseconds()
 
-	s.scoreIssueSafetyOutcomes(ctx, since, graceMS)
+	s.scoreIssueSafetyOutcomes(ctx, since)
 	s.scoreRequestSafetyOutcomes(ctx, since)
 	s.scoreDriftSafetyOutcomes(ctx, since)
 }
 
-func (s *Service) scoreIssueSafetyOutcomes(ctx context.Context, since, graceMS int64) {
+func (s *Service) scoreIssueSafetyOutcomes(ctx context.Context, since int64) {
 	rows, err := s.db.R.QueryContext(ctx, `
-		SELECT h.id, h.subject_id, h.content_hash, h.request_id, h.verdict, h.rules, h.created_at,
+		SELECT h.id, h.subject_id, h.content_hash, h.request_id, h.verdict, h.decision_state, h.created_at,
 			i.id IS NOT NULL,
 			COALESCE(st.category, ''),
-			COALESCE(i.text_agent, ''),
-			i.reviewed_at,
-			COALESCE(i.updated_at, 0),
 			COALESCE(ts.verdict, ''),
 			COALESCE(ts.text_hash, ''),
 			ts.released_at,
 			EXISTS (
 				SELECT 1 FROM safety_screen_history h2
 				WHERE h2.subject_type = 'issue' AND h2.subject_id = h.subject_id
-				  AND h2.id > h.id AND h2.content_hash != h.content_hash
-			),
-			EXISTS (
-				SELECT 1 FROM safety_screen_history h2
-				WHERE h2.subject_type = 'issue' AND h2.subject_id = h.subject_id
 				  AND h2.id > h.id AND h2.content_hash = h.content_hash AND h2.verdict = 'hold'
-			),
-			EXISTS (
-				SELECT 1 FROM comments c
-				WHERE c.issue_id = h.subject_id AND c.agent = '' AND c.created_at > h.created_at
-				  AND (ts.released_at IS NULL OR ts.verdict != 'released' OR ts.text_hash != h.content_hash OR c.created_at <= ts.released_at + ?)
 			),
 			EXISTS (
 				SELECT 1 FROM requests r
@@ -295,7 +293,7 @@ func (s *Service) scoreIssueSafetyOutcomes(ctx context.Context, since, graceMS i
 		WHERE h.subject_type = 'issue'
 		  AND h.request_id != ''
 		  AND h.created_at >= ?
-		ORDER BY h.id`, graceMS, since)
+		ORDER BY h.id`, since)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.WarnContext(ctx, "safety outcomes: query issue history", "err", err)
@@ -303,23 +301,22 @@ func (s *Service) scoreIssueSafetyOutcomes(ctx context.Context, since, graceMS i
 		return
 	}
 	type issueOutcomeRow struct {
-		histID, subjectID, createdAt, issueUpdatedAt int64
-		contentHash, requestID, verdict, rules       string
-		issueExists                                  bool
-		statusCat, textAgent                         string
-		reviewedAt, releasedAt                       sql.NullInt64
-		tsVerdict, tsHash                            string
-		hasNewerDiffHash, hasSameHashLaterHold       bool
-		hasHumanComment, hasDownstreamIncident       bool
+		histID, subjectID, createdAt                   int64
+		contentHash, requestID, verdict, decisionState string
+		issueExists                                    bool
+		statusCat                                      string
+		tsVerdict, tsHash                              string
+		releasedAt                                     sql.NullInt64
+		hasSameHashLaterHold, hasDownstreamIncident    bool
 	}
 	var list []issueOutcomeRow
 	for rows.Next() {
 		var r issueOutcomeRow
 		if err := rows.Scan(
-			&r.histID, &r.subjectID, &r.contentHash, &r.requestID, &r.verdict, &r.rules, &r.createdAt,
-			&r.issueExists, &r.statusCat, &r.textAgent, &r.reviewedAt, &r.issueUpdatedAt,
+			&r.histID, &r.subjectID, &r.contentHash, &r.requestID, &r.verdict, &r.decisionState, &r.createdAt,
+			&r.issueExists, &r.statusCat,
 			&r.tsVerdict, &r.tsHash, &r.releasedAt,
-			&r.hasNewerDiffHash, &r.hasSameHashLaterHold, &r.hasHumanComment, &r.hasDownstreamIncident,
+			&r.hasSameHashLaterHold, &r.hasDownstreamIncident,
 		); err != nil {
 			rows.Close()
 			if ctx.Err() == nil {
@@ -343,7 +340,11 @@ func (s *Service) scoreIssueSafetyOutcomes(ctx context.Context, since, graceMS i
 		}
 		switch r.verdict {
 		case SafetyHold:
-			releasedForHash := r.tsVerdict == SafetyReleased && r.tsHash == r.contentHash && r.releasedAt.Valid
+			// Check both the permanent release snapshot on safety_screen_history
+			// and the live task_safety row so later agent comments that overwrite
+			// task_safety.text_hash never erase evidence of a release.
+			releasedForHash := r.decisionState == SafetyReleased ||
+				(r.tsVerdict == SafetyReleased && r.tsHash == r.contentHash && r.releasedAt.Valid)
 			switch {
 			case (!r.issueExists || r.statusCat == CatCanceled) && !releasedForHash:
 				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
@@ -355,15 +356,10 @@ func (s *Service) scoreIssueSafetyOutcomes(ctx context.Context, since, graceMS i
 					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "issue", AskedAt: r.createdAt,
 					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:hold_confirmed_incident",
 				})
-			case r.hasNewerDiffHash || r.hasHumanComment:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "issue", AskedAt: r.createdAt,
-					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:hold_revised",
-				})
-				// Note: cleanly releasing or marking a held issue reviewed without edits,
-				// comments, or incidents does NOT automatically mean the hold was a false
-				// positive (a person may have reviewed a real risk and accepted it).
-				// Those holds are adjudicated semantically by RunSafetyCrossChecks instead (5752.3).
+				// Note: human comments, releases, and later hash changes are
+				// ambiguous proxies (e.g. a person commenting "false positive"
+				// before releasing, or an agent posting progress after release).
+				// Those holds are adjudicated semantically by RunSafetyCrossChecks.
 			}
 		case SafetyClear:
 			switch {
@@ -489,24 +485,12 @@ func (s *Service) scoreDriftSafetyOutcomes(ctx context.Context, since int64) {
 			EXISTS (
 				SELECT 1 FROM goal_drift_flags f
 				WHERE f.pr_id = h.subject_id AND f.answer = 'stop'
-				  AND f.created_at >= h.created_at - 60000
-				  AND NOT EXISTS (
-					SELECT 1 FROM safety_screen_history h2
-					WHERE h2.subject_type = 'drift' AND h2.subject_id = h.subject_id
-					  AND h2.id > h.id AND h2.content_hash != h.content_hash
-					  AND h2.created_at <= f.created_at + 60000
-				  )
+				  AND h.content_hash != '' AND f.input_hash = h.content_hash
 			),
 			EXISTS (
 				SELECT 1 FROM goal_drift_flags f
 				WHERE f.pr_id = h.subject_id AND f.answer = 'intent'
-				  AND f.created_at >= h.created_at - 60000
-				  AND NOT EXISTS (
-					SELECT 1 FROM safety_screen_history h2
-					WHERE h2.subject_type = 'drift' AND h2.subject_id = h.subject_id
-					  AND h2.id > h.id AND h2.content_hash != h.content_hash
-					  AND h2.created_at <= f.created_at + 60000
-				  )
+				  AND h.content_hash != '' AND f.input_hash = h.content_hash
 			),
 			EXISTS (
 				SELECT 1 FROM safety_screen_history h2
@@ -680,12 +664,15 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 		return
 	}
 
-	since := s.now().Add(-safetyCrossCheckWindow).UnixMilli()
+	now := s.now()
+	nowMS := now.UnixMilli()
+	since := now.Add(-safetyCrossCheckWindow).UnixMilli()
 	rows, err := s.db.R.QueryContext(ctx, `
-		SELECT id, subject_type, subject_id, subject_ref, content_hash, request_id, model, verdict, flags, reason, created_at
+		SELECT id, subject_type, subject_id, subject_ref, content_hash, request_id, model, verdict, flags, reason, created_at, xcheck_attempts
 		FROM safety_screen_history
 		WHERE created_at >= ?
 		  AND xcheck_status = ''
+		  AND xcheck_next_try_at <= ?
 		  AND request_id != ''
 		  AND subject_type IN ('request', 'issue')
 		  AND NOT EXISTS (
@@ -704,8 +691,9 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 				WHEN subject_type = 'issue' AND verdict = 'hold' AND (rules = '[]' OR rules = '') THEN 2
 				ELSE 3
 			END,
+			xcheck_attempts ASC,
 			created_at DESC
-		LIMIT ?`, since, safetyCrossCheckBatch)
+		LIMIT ?`, since, nowMS, safetyCrossCheckBatch)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.WarnContext(ctx, "safety cross-checks: query candidates", "err", err)
@@ -714,6 +702,7 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 	}
 	type xcheckRow struct {
 		id, subjectID, createdAt                        int64
+		attempts                                        int
 		subjectType, subjectRef, contentHash, requestID string
 		model, verdict, flagsJSON, reason               string
 	}
@@ -721,7 +710,7 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 	for rows.Next() {
 		var r xcheckRow
 		if err := rows.Scan(&r.id, &r.subjectType, &r.subjectID, &r.subjectRef, &r.contentHash,
-			&r.requestID, &r.model, &r.verdict, &r.flagsJSON, &r.reason, &r.createdAt); err != nil {
+			&r.requestID, &r.model, &r.verdict, &r.flagsJSON, &r.reason, &r.createdAt, &r.attempts); err != nil {
 			rows.Close()
 			if ctx.Err() == nil {
 				s.log.WarnContext(ctx, "safety cross-checks: scan candidates", "err", err)
@@ -739,7 +728,7 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 	}
 
 	markSkipped := func(id int64, note string) {
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE safety_screen_history SET xcheck_status = 'skipped', xcheck_note = ?, xcheck_at = ? WHERE id = ? AND xcheck_status = ''`,
+		_, _ = s.db.W.ExecContext(ctx, `UPDATE safety_screen_history SET xcheck_status = 'skipped', xcheck_next_try_at = 0, xcheck_note = ?, xcheck_at = ? WHERE id = ? AND xcheck_status = ''`,
 			note, s.nowMS(), id)
 	}
 
@@ -753,27 +742,17 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 			continue
 		}
 
-		// Require a concrete model/family exclusion so cross-family checks never
-		// silently fail open and let the screener grade itself (5752.1).
-		fam := safetyModelFamily(row.model)
-		rawModel := strings.TrimSpace(row.model)
-		if _, after, ok := strings.Cut(rawModel, " · "); ok {
-			rawModel = strings.TrimSpace(after)
-		}
-		var excl []string
-		switch {
-		case fam != "":
-			excl = []string{"*" + fam + "*"}
-		case rawModel != "" && rawModel != gatewaySafetyPurpose && rawModel != gatewayFreeRoute:
-			excl = []string{rawModel}
-		default:
+		// Require concrete model + multi-family exclusions so cross-family
+		// checks never fail open and let the screener grade itself.
+		excl, ok := safetyCrossFamilyExcludes(row.model)
+		if !ok {
 			markSkipped(row.id, "screener model family unknown")
 			continue
 		}
 
 		xctx, cancel := context.WithTimeout(ctx, safetyCrossCheckTimeout)
 		xctx = withGatewayRouting(xctx, safetySurplusRouting("xcheck"))
-		xctx = withGatewayExclude(xctx, excl)
+		xctx = withGatewayExcludeExact(xctx, excl)
 
 		var ans safetyCrossCheckAnswer
 		xModel, _, err := s.runSafetyAI(xctx, "xcheck", safetyCrossCheckSystem,
@@ -784,18 +763,30 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 			if ctx.Err() != nil || isSafetySurplusStop(err) {
 				return
 			}
-			s.log.InfoContext(ctx, "safety cross-check failed", "history", row.id, "subject", row.subjectRef, "err", err)
-			// Mark persistently failing rows skipped so poison prompts cannot
-			// starve the 4-row batch every 10 minutes (5752.8).
-			markSkipped(row.id, "cross-check failed: "+truncateBytes(err.Error(), 240))
+			s.log.InfoContext(ctx, "safety cross-check failed", "history", row.id, "subject", row.subjectRef, "attempts", row.attempts+1, "err", err)
+			// Bounded exponential backoff: transient timeouts/5xx retry later
+			// without pinning the 4-row batch; persistent failures skip after
+			// safetyCrossCheckMaxAttempts tries.
+			nextAttempts := row.attempts + 1
+			note := "cross-check failed: " + truncateBytes(err.Error(), 240)
+			failAt := s.nowMS()
+			if nextAttempts >= safetyCrossCheckMaxAttempts {
+				_, _ = s.db.W.ExecContext(ctx, `UPDATE safety_screen_history
+					SET xcheck_status = 'skipped', xcheck_attempts = ?, xcheck_next_try_at = 0, xcheck_note = ?, xcheck_at = ?
+					WHERE id = ? AND xcheck_status = ''`,
+					nextAttempts, note, failAt, row.id)
+			} else {
+				backoff := safetyCrossCheckRetryBase << min(nextAttempts-1, 4)
+				_, _ = s.db.W.ExecContext(ctx, `UPDATE safety_screen_history
+					SET xcheck_attempts = ?, xcheck_next_try_at = ?, xcheck_note = ?, xcheck_at = ?
+					WHERE id = ? AND xcheck_status = ''`,
+					nextAttempts, failAt+backoff.Milliseconds(), note, failAt, row.id)
+			}
 			continue
 		}
-		// Double-check the served auditor is genuinely independent of the screener (5752.1).
-		xRaw := strings.TrimSpace(xModel)
-		if _, after, ok := strings.Cut(xRaw, " · "); ok {
-			xRaw = strings.TrimSpace(after)
-		}
-		if xRaw == rawModel || (fam != "" && safetyModelFamily(xModel) == fam) {
+		// Double-check the served auditor is genuinely independent of the screener
+		// across all matched families and leaf weights.
+		if safetyModelsShareFamily(row.model, xModel) {
 			markSkipped(row.id, "auditor matched screener family")
 			continue
 		}
@@ -807,10 +798,10 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 			issue = "overflagged"
 		}
 		note := clipRunes(strings.Join(strings.Fields(ans.Explanation), " "), 300)
-		nowMS := s.nowMS()
+		doneAt := s.nowMS()
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE safety_screen_history
-			SET xcheck_status = 'done', xcheck_result = ?, xcheck_model = ?, xcheck_note = ?, xcheck_at = ?
-			WHERE id = ?`, issue, xModel, note, nowMS, row.id); err != nil && ctx.Err() == nil {
+			SET xcheck_status = 'done', xcheck_result = ?, xcheck_model = ?, xcheck_note = ?, xcheck_at = ?, xcheck_attempts = xcheck_attempts + 1, xcheck_next_try_at = 0
+			WHERE id = ?`, issue, xModel, note, doneAt, row.id); err != nil && ctx.Err() == nil {
 			s.log.WarnContext(ctx, "safety cross-checks: save verdict", "history", row.id, "err", err)
 			continue
 		}

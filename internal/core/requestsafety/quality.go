@@ -27,16 +27,18 @@ type QualityCheck struct {
 }
 
 // AssessAnswer evaluates a safety model's raw structured answer against the
-// request input and deterministic rule hits, reporting factual contract
-// violations and rule agreement without brittle heuristic proxies.
-func AssessAnswer(_ Input, rules []string, ans ModelAnswer) QualityCheck {
+// deterministic rule hits, reporting factual contract violations and rule
+// agreement without brittle heuristic proxies. When promptTruncated is true,
+// rule misses are not reported because a rule match may have fallen past the
+// prompt truncation budget where the model could not see it.
+func AssessAnswer(rules []string, ans ModelAnswer, promptTruncated bool) QualityCheck {
 	cleanFlags := CleanFlags(ans.Flags)
 
 	var qc QualityCheck
 	if len(rules) > 0 {
 		if len(cleanFlags) > 0 {
 			qc.RuleAgreement = RuleAgree
-		} else {
+		} else if !promptTruncated {
 			qc.RuleAgreement = RuleMissed
 		}
 	}

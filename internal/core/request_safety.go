@@ -336,7 +336,7 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 
 	var qc requestsafety.QualityCheck
 	if llmRequestID != "" {
-		qc = requestsafety.AssessAnswer(in, rules, ans)
+		qc = requestsafety.AssessAnswer(rules, ans, truncated)
 	}
 
 	nowTime := s.now()
@@ -349,9 +349,8 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 	if err != nil {
 		return err
 	}
-	var histID int64
 	if n, _ := res.RowsAffected(); n > 0 {
-		histID = s.recordSafetyHistory(ctx, safetyHistoryInput{
+		histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
 			SubjectType: "request",
 			SubjectID:   requestID,
 			SubjectRef:  r.Ref,
@@ -364,9 +363,9 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 			Reason:      a.Reason,
 			CreatedAt:   nowMS,
 		})
-	}
-	if llmRequestID != "" {
-		s.queueDeterministicSafetyFeedback(ctx, "request", llmRequestID, histID, nowMS, qc)
+		if llmRequestID != "" {
+			s.queueDeterministicSafetyFeedback(ctx, "request", llmRequestID, histID, nowMS, qc)
+		}
 	}
 	s.publishRequestSafety(ctx, r, a.Verdict)
 	if a.Verdict == RequestSafetyFlagged {

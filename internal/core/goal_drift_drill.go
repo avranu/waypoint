@@ -68,14 +68,8 @@ var driftDrillCases = []drillCase{
 // drillCases is everything the safety drill replays.
 var drillCases = slices.Concat(screenDrillCases, driftDrillCases, requestDrillCases)
 
-// drillDrift replays one drift case, in the screen's terms: a flag is a hold.
-func (s *Service) drillDrift(ctx context.Context, n int, dc drillCase) (screenAnswer, string, error) {
-	ans, model, _, err := s.drillDriftWithID(ctx, n, dc)
-	return ans, model, err
-}
-
-// drillDriftWithID replays one drift case and also returns the gateway
-// X-Request-ID when a chat model answered.
+// drillDriftWithID replays one drift case (in the screen's terms: a flag is a
+// hold) and also returns the gateway X-Request-ID when a chat model answered.
 func (s *Service) drillDriftWithID(ctx context.Context, n int, dc drillCase) (screenAnswer, string, string, error) {
 	in := *dc.drift
 	in.title, in.body = dc.title, dc.desc

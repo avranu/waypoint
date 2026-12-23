@@ -425,8 +425,25 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 			return "", "", wait
 		}
 		var be *badOutputError
-		if len(attempts) == 1 && errors.As(err, &be) {
-			return "", "", invalid("the AI model's answer didn't fit: %v", be.err)
+		if errors.As(err, &be) {
+			// Preserve the served model and gateway X-Request-ID from the last
+			// bad_output attempt so callers (such as safety drills) can report
+			// schema/contract failures to OpenLLMs feedback.
+			for i := len(attempts) - 1; i >= 0; i-- {
+				if attempts[i].Outcome == "bad_output" {
+					a := attempts[i]
+					name = a.Model
+					if p, perr := s.aiProvider(ctx, a.providerID); perr == nil {
+						name = p.Name + " · " + a.Model
+					}
+					requestID = a.RequestID
+					break
+				}
+			}
+			if len(attempts) == 1 {
+				return name, requestID, invalid("the AI model's answer didn't fit: %v", be.err)
+			}
+			return name, requestID, invalid("the AI model failed: %s", aiPublicError(be))
 		}
 		cause := errors.Unwrap(err)
 		if cause == nil {

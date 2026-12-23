@@ -271,8 +271,8 @@ func TestEnsureLLMGateway(t *testing.T) {
 	if r, v := gatewayModels("review"), gatewayModels("verify_review"); !slices.Equal(r, []string{"review", "free"}) || !slices.Equal(v, []string{"review-verify", "free"}) {
 		t.Errorf("review = %v, verify_review = %v", r, v)
 	}
-	if sf := gatewayModels("task_safety"); !slices.Equal(sf, []string{gatewaySafetyPurpose}) {
-		t.Errorf("task_safety = %v, want [%s]", sf, gatewaySafetyPurpose)
+	if sf := gatewayModels("task_safety"); !slices.Equal(sf, []string{gatewaySafetyPurpose, gatewayFreeRoute}) {
+		t.Errorf("task_safety = %v, want [%s %s]", sf, gatewaySafetyPurpose, gatewayFreeRoute)
 	}
 	gp, err := e.s.aiProvider(e.ctx, gwID)
 	if err != nil || gp.Name != "LLM gateway" || gp.BaseURL != gw.URL+"/v1" || gp.apiKey != "olm_test" {
@@ -683,8 +683,10 @@ func TestRemovedGateway(t *testing.T) {
 }
 
 // Existing deployments with routes active upgrade task_safety's legacy
-// (gwID, "free") lead to (gwID, "extract/safety") while preserving non-gateway
-// fallbacks and never overwriting admin-customized or disabled chains (WP-2716).
+// (gwID, "free") lead to (gwID, "extract/safety", "free") ONCE while preserving
+// non-gateway fallbacks, and after that one-time migration never overwrite an
+// admin who explicitly chooses "free", a custom model, or disabled task_safety
+// (WP-2716, 5751.6).
 func TestEnsureLLMGatewayUpgradesLegacyTaskSafety(t *testing.T) {
 	e := newEnv(t)
 	gw := httptest.NewServer(&fakeGateway{})
@@ -708,23 +710,44 @@ func TestEnsureLLMGatewayUpgradesLegacyTaskSafety(t *testing.T) {
 			t.Fatalf("%s: task_safety = %+v, want %+v", label, got, want)
 		}
 	}
+	clearMigrationSentinel := func() {
+		t.Helper()
+		if _, err := e.s.db.W.Exec(`DELETE FROM server_settings WHERE key = ?`, settingGatewaySafetyMigrated); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	// 1. Legacy single-entry (gwID, "free") upgrades to (gwID, "extract/safety").
+	// 1. Pre-migration legacy single-entry (gwID, "free") upgrades once to [extract/safety, free].
+	clearMigrationSentinel()
 	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, gatewayFreeRoute, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{APIKey: "olm_test"}); err != nil {
 		t.Fatal(err)
 	}
-	assertChain("legacy single-entry", []ChainModel{{ProviderID: gwID, Model: gatewaySafetyPurpose}})
+	wantDefault := []ChainModel{
+		{ProviderID: gwID, Model: gatewaySafetyPurpose},
+		{ProviderID: gwID, Model: gatewayFreeRoute},
+	}
+	assertChain("legacy single-entry", wantDefault)
 
 	// Idempotent on a second start.
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{APIKey: "olm_test"}); err != nil {
 		t.Fatal(err)
 	}
-	assertChain("idempotent restart", []ChainModel{{ProviderID: gwID, Model: gatewaySafetyPurpose}})
+	assertChain("idempotent restart", wantDefault)
 
-	// 2. Legacy lead with a non-gateway fallback upgrades the lead and keeps the fallback.
+	// 2. Post-migration: admin explicitly selects (gwID, "free") -> MUST be respected across restarts (5751.6).
+	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, gatewayFreeRoute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	assertChain("admin explicitly selected free", []ChainModel{{ProviderID: gwID, Model: gatewayFreeRoute}})
+
+	// 3. Pre-migration legacy lead with a non-gateway fallback upgrades the lead and keeps the fallback.
+	clearMigrationSentinel()
 	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, gatewayFreeRoute, []ChainModel{{ProviderID: other.ID, Model: "old-model"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -733,10 +756,12 @@ func TestEnsureLLMGatewayUpgradesLegacyTaskSafety(t *testing.T) {
 	}
 	assertChain("legacy with fallback", []ChainModel{
 		{ProviderID: gwID, Model: gatewaySafetyPurpose},
+		{ProviderID: gwID, Model: gatewayFreeRoute},
 		{ProviderID: other.ID, Model: "old-model"},
 	})
 
-	// 3. Admin-customized model on the gateway stays untouched.
+	// 4. Admin-customized model on the gateway stays untouched even pre-migration.
+	clearMigrationSentinel()
 	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, "admin-pick", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -745,7 +770,8 @@ func TestEnsureLLMGatewayUpgradesLegacyTaskSafety(t *testing.T) {
 	}
 	assertChain("admin custom on gateway", []ChainModel{{ProviderID: gwID, Model: "admin-pick"}})
 
-	// 4. Admin-customized chain on another provider named "free" stays untouched.
+	// 5. Admin-customized chain on another provider named "free" stays untouched.
+	clearMigrationSentinel()
 	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", other.ID, gatewayFreeRoute, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -754,7 +780,8 @@ func TestEnsureLLMGatewayUpgradesLegacyTaskSafety(t *testing.T) {
 	}
 	assertChain("admin custom on other provider", []ChainModel{{ProviderID: other.ID, Model: gatewayFreeRoute}})
 
-	// 5. Explicitly turned-off task_safety stays off.
+	// 6. Explicitly turned-off task_safety stays off.
+	clearMigrationSentinel()
 	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", 0, "", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -763,14 +790,14 @@ func TestEnsureLLMGatewayUpgradesLegacyTaskSafety(t *testing.T) {
 	}
 	assertChain("disabled task_safety", nil)
 
-	// 6. Legacy (gwID, "free") when routes are dropped switches to the stock model.
-	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, gatewayFreeRoute, nil); err != nil {
+	// 7. Default [extract/safety, free] when routes are dropped switches to the stock model.
+	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, gatewaySafetyPurpose, []ChainModel{{ProviderID: gwID, Model: gatewayFreeRoute}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{APIKey: "olm_test", Model: "stock-model", Extensions: []string{}}); err != nil {
 		t.Fatal(err)
 	}
-	assertChain("legacy routes dropped", []ChainModel{{ProviderID: gwID, Model: "stock-model"}})
+	assertChain("default routes dropped", []ChainModel{{ProviderID: gwID, Model: "stock-model"}})
 }
 
 // TestGatewayLive makes one real call through a gateway with routes and

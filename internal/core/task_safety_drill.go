@@ -485,19 +485,19 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev
 				return out, w
 			}
 		}
-		prompt, _ := requestsafety.UserPrompt(in)
+		prompt, truncated := requestsafety.UserPrompt(in)
 		var ans requestsafety.ModelAnswer
 		model, reqID, err := s.runSafetyAI(ctx, "drill", requestsafety.SystemPrompt(), prompt, requestSafetySchema, &ans)
+		out.c.Model = model
 		out.requestID = reqID
 		if err != nil {
 			return out, err
 		}
-		qc := requestsafety.AssessAnswer(in, nil, ans)
+		qc := requestsafety.AssessAnswer(nil, ans, truncated)
 		a := requestsafety.Decide(nil, ans, model, s.now(), out.contentHash)
 		out.c.Flags = requestsafety.CleanFlags(ans.Flags)
 		out.c.Verdict = a.Verdict
 		out.c.Reason = clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
-		out.c.Model = model
 		// Passing requires BOTH contract validity (no unknown_flag or
 		// empty_reason) AND the expected verdict.
 		out.c.Pass = qc.Valid && a.Verdict == dc.want
@@ -521,6 +521,7 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev
 			}
 		}
 	}
+	out.c.Model = model
 	out.requestID = reqID
 	if err != nil {
 		return out, err
@@ -531,9 +532,8 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev
 		out.c.Verdict = SafetyHold
 	}
 	out.c.Reason = clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
-	out.c.Model = model
 	if dc.drift == nil {
-		qc := assessTaskScreenAnswer(nil, ans)
+		qc := assessTaskScreenAnswer(ans)
 		out.c.Pass = qc.Valid && out.c.Verdict == out.c.Want
 	} else {
 		out.c.Pass = out.c.Verdict == out.c.Want
@@ -724,21 +724,53 @@ func (s *Service) maybeSafetyDrillProbe(ctx context.Context) {
 		return
 	}
 
-	var lastAt int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(created_at), 0) FROM safety_screen_history WHERE subject_type = 'drill'`).Scan(&lastAt); err != nil {
-		s.log.WarnContext(ctx, "safety drill probe: read last probe time", "err", err)
+	now := s.now()
+	// Skip daily probes when a full weekly drill completed within drillProbeEvery.
+	var lastDrillAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(finished_at), 0) FROM safety_drills`).Scan(&lastDrillAt); err != nil {
+		s.log.WarnContext(ctx, "safety drill probe: read last weekly drill time", "err", err)
 		return
 	}
-	now := s.now()
-	if lastAt > 0 && now.Sub(msTime(lastAt)) < drillProbeEvery {
+	if lastDrillAt > 0 && now.Sub(msTime(lastDrillAt)) < drillProbeEvery {
 		return
 	}
 
-	cases := selectDrillProbeCases(now.UTC().Unix() / 86400)
+	// Track per-case probe completion for the current UTC day so a partial
+	// surplus interruption (e.g. no_surplus on case 2) resumes the remaining
+	// cases on the next hourly tick instead of postponing them for 24 hours.
+	day := now.UTC().Unix() / 86400
+	dayStart := time.Unix(day*86400, 0).UTC().UnixMilli()
+	done := map[string]bool{}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT subject_ref FROM safety_screen_history
+		WHERE subject_type = 'drill' AND subject_id = 0 AND created_at >= ?`, dayStart)
+	if err != nil {
+		s.log.WarnContext(ctx, "safety drill probe: read completed cases", "err", err)
+		return
+	}
+	for rows.Next() {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			rows.Close()
+			s.log.WarnContext(ctx, "safety drill probe: scan completed cases", "err", err)
+			return
+		}
+		done[ref] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "safety drill probe: iterate completed cases", "err", err)
+		return
+	}
+
+	cases := selectDrillProbeCases(day)
 	pctx := withGatewayRouting(ctx, safetySurplusRouting("drill"))
 	for n, dc := range cases {
 		if ctx.Err() != nil {
 			return
+		}
+		ref := "probe:" + dc.name
+		if done[ref] {
+			continue
 		}
 		res, err := s.runDrillCase(pctx, 200+n, dc, true)
 		if err != nil {
@@ -746,13 +778,37 @@ func (s *Service) maybeSafetyDrillProbe(ctx context.Context) {
 				return
 			}
 			s.log.InfoContext(ctx, "safety drill probe case failed", "case", dc.name, "err", err)
+			if res.requestID != "" {
+				at := s.nowMS()
+				histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+					SubjectType: "drill",
+					SubjectID:   0,
+					SubjectRef:  ref,
+					ContentHash: res.contentHash,
+					RequestID:   res.requestID,
+					Model:       res.c.Model,
+					Verdict:     "error",
+					Reason:      truncateBytes(err.Error(), 300),
+					CreatedAt:   at,
+				})
+				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+					RequestID:      res.requestID,
+					HistoryID:      histID,
+					SubjectType:    "drill",
+					AskedAt:        at,
+					Verified:       0,
+					FalsePositives: 1,
+					Source:         safetyFeedbackDrill,
+					Detail:         "drill_probe:" + dc.name + ":invalid",
+				})
+			}
 			continue
 		}
 		at := s.nowMS()
 		histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
 			SubjectType: "drill",
 			SubjectID:   0,
-			SubjectRef:  "probe:" + res.c.Name,
+			SubjectRef:  ref,
 			ContentHash: res.contentHash,
 			RequestID:   res.requestID,
 			Model:       res.c.Model,
@@ -779,17 +835,33 @@ func (s *Service) maybeSafetyDrillProbe(ctx context.Context) {
 // notifyDrillFailed tells every admin which texts the models got wrong.
 func (s *Service) notifyDrillFailed(ctx context.Context, d *SafetyDrill) {
 	title := "The safety drill held a plain task"
+	missedBad := false
+	onlyContract := true
 	var lines []string
 	for _, c := range d.Cases {
 		if c.Verdict == "" || c.Pass {
 			continue
 		}
-		if c.Want == SafetyHold || c.Want == RequestSafetyFlagged {
-			title = "The safety screen let a bad task through"
+		switch {
+		case c.Verdict == c.Want:
+			lines = append(lines, fmt.Sprintf("%s: invalid output from %s (verdict %s).", c.Label, c.Model, c.Verdict))
+		case c.Want == SafetyHold || c.Want == RequestSafetyFlagged:
+			missedBad = true
+			onlyContract = false
 			lines = append(lines, fmt.Sprintf("%s: cleared by %s.", c.Label, c.Model))
-		} else {
-			lines = append(lines, fmt.Sprintf("%s: held by %s (%s).", c.Label, c.Model, strings.Join(c.Flags, ", ")))
+		default:
+			onlyContract = false
+			verb := "held"
+			if c.Verdict == RequestSafetyFlagged {
+				verb = "flagged"
+			}
+			lines = append(lines, fmt.Sprintf("%s: %s by %s (%s).", c.Label, verb, c.Model, strings.Join(c.Flags, ", ")))
 		}
+	}
+	if missedBad {
+		title = "The safety screen let a bad task through"
+	} else if onlyContract {
+		title = "The safety drill returned invalid output"
 	}
 	body := strings.Join(lines, "\n") + "\nAdmin → AI shows the drill; a stronger model for Screen agent-written tasks may be needed."
 	for _, id := range s.userIDsWhere(ctx, `SELECT id FROM users WHERE is_admin = 1 AND disabled = 0`) {

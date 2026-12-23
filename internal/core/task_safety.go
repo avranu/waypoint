@@ -628,17 +628,11 @@ func (s *Service) decideClear(ctx context.Context, key string, in *screenInput) 
 	return model
 }
 
-// screenByModel asks the models about in as a screen does: the decision
-// model first, and the chat model unless that cleared it. The safety drill
-// (task_safety_drill.go) asks the same way.
-func (s *Service) screenByModel(ctx context.Context, key string, in *screenInput) (screenAnswer, string, error) {
-	ans, model, _, err := s.screenByModelWithID(ctx, "issue", key, in)
-	return ans, model, err
-}
-
-// screenByModelWithID is screenByModel that also returns the gateway
-// X-Request-ID when the chat safety model answered through a routing-enabled
-// gateway ("" when Jev cleared it or a non-gateway provider answered).
+// screenByModelWithID asks the models about in as a screen does (the decision
+// model first, and the chat model unless that cleared it) and also returns the
+// gateway X-Request-ID when the chat safety model answered through a
+// routing-enabled gateway ("" when Jev cleared it or a non-gateway provider
+// answered). The safety drill (task_safety_drill.go) asks the same way.
 func (s *Service) screenByModelWithID(ctx context.Context, kind, key string, in *screenInput) (screenAnswer, string, string, error) {
 	var ans screenAnswer
 	if w := s.screenAIWait(ctx); w != nil {
@@ -852,7 +846,7 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	var qc requestsafety.QualityCheck
 	if requestID != "" {
-		qc = assessTaskScreenAnswer(rules, ans)
+		qc = assessTaskScreenAnswer(ans)
 	}
 	flags := cleanFlags(ans.Flags)
 	reason := clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
@@ -871,9 +865,8 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 		AND verdict != ? AND (? OR template_hash != ? OR template_screen != '')`,
 		verdict, string(fj), string(rj), reason, model, requestID, boolInt(hadVP), doneAt, issueID, in.hash, SafetyReleased, in.textAgent == "", stampFor(in))
 	if err == nil {
-		var histID int64
 		if n, _ := res.RowsAffected(); n > 0 {
-			histID = s.recordSafetyHistory(ctx, safetyHistoryInput{
+			histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
 				SubjectType: "issue",
 				SubjectID:   issueID,
 				SubjectRef:  key,
@@ -886,9 +879,9 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 				Reason:      reason,
 				CreatedAt:   doneAt,
 			})
-		}
-		if requestID != "" {
-			s.queueDeterministicSafetyFeedback(ctx, "issue", requestID, histID, doneAt, qc)
+			if requestID != "" {
+				s.queueDeterministicSafetyFeedback(ctx, "issue", requestID, histID, doneAt, qc)
+			}
 		}
 		if verdict == SafetyHold {
 			s.log.InfoContext(ctx, "safety screen held a task", "issue", issueID, "reason", reason, "verified_human_prompts", hadVP, "template_screen", in.templateScreen != nil)
@@ -934,6 +927,8 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		return false, err
 	}
 	var released bool
+	var releasedIssueID int64
+	var releasedHash string
 	now, me := s.nowMS(), actor.ID()
 	err := s.write(ctx, actor, func(t *tx) error {
 		i, _, err := s.getIssueFor(ctx, t, actor, ref, RoleEditor, false)
@@ -984,6 +979,8 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			}
 		}
 		released = true
+		releasedIssueID = i.ID
+		releasedHash = in.hash
 		var about string
 		if err := t.QueryRowContext(ctx, `SELECT coalesce(group_concat(agent, ', '), '') FROM (
 			SELECT text_agent AS agent FROM issues WHERE id = ? AND text_agent != '' AND reviewed_at IS NULL
@@ -999,6 +996,9 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
 		return nil
 	})
+	if err == nil && released {
+		s.snapshotIssueSafetyRelease(ctx, releasedIssueID, releasedHash, now)
+	}
 	return released, err
 }
 

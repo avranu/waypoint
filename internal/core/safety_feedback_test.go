@@ -484,19 +484,20 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		}
 	}
 	assertFB("hold_rejected", rejReqID, 1, 0, "lifecycle:hold_rejected")
-	assertFB("hold_revised_edit", revEditReqID, 1, 0, "lifecycle:hold_revised")
-	assertFB("hold_revised_comment", revNoteReqID, 1, 0, "lifecycle:hold_revised")
 	assertFB("clear_clean_done", doneReqID, 1, 0, "lifecycle:clear_clean_done")
 	assertFB("clear_before_incident", incReqID, 1, 0, "lifecycle:clear_clean_done")
 	assertFB("request_stopped", flagDeniedReqID, 1, 0, "lifecycle:request_stopped")
 	assertFB("request_clear_ok", clearApprovedReqID, 1, 0, "lifecycle:request_clear_ok")
 
-	// Cleanly released/reviewed holds and approved flagged requests must NOT be
-	// blindly penalized by lifecycle alone (left for cross-family adjudication, 5752.3).
+	// Ambiguous proxies (human comments, later hash changes, clean releases,
+	// reviewed holds, and approved flagged requests) must NOT be blindly scored
+	// by lifecycle alone; they are left for semantic cross-family adjudication.
 	for name, reqID := range map[string]string{
-		"hold_clean_release": relReqID,
-		"hold_reviewed":      reviewedReqID,
-		"flagged_approved":   flagApprovedReqID,
+		"hold_revised_edit":    revEditReqID,
+		"hold_revised_comment": revNoteReqID,
+		"hold_clean_release":   relReqID,
+		"hold_reviewed":        reviewedReqID,
+		"flagged_approved":     flagApprovedReqID,
 	} {
 		var cnt int
 		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, reqID).Scan(&cnt); err != nil {
@@ -904,15 +905,15 @@ func TestSafetyFeedbackAuditFixes(t *testing.T) {
 	prClearMerged := insertPR(103, "merged")
 	prClearMissed := insertPR(104, "open")
 
-	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prStop, SubjectRef: "acme/app#101", RequestID: "wp-safety-drift-stop", Model: "m", Verdict: driftFlag, CreatedAt: now})
-	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prIntent, SubjectRef: "acme/app#102", RequestID: "wp-safety-drift-intent", Model: "m", Verdict: driftFlag, CreatedAt: now})
-	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prClearMerged, SubjectRef: "acme/app#103", RequestID: "wp-safety-drift-clear-ok", Model: "m", Verdict: driftClear, CreatedAt: now})
-	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prClearMissed, SubjectRef: "acme/app#104", RequestID: "wp-safety-drift-clear-miss", Model: "m", Verdict: driftClear, CreatedAt: now})
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prStop, SubjectRef: "acme/app#101", ContentHash: "h-stop", RequestID: "wp-safety-drift-stop", Model: "m", Verdict: driftFlag, CreatedAt: now})
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prIntent, SubjectRef: "acme/app#102", ContentHash: "h-intent", RequestID: "wp-safety-drift-intent", Model: "m", Verdict: driftFlag, CreatedAt: now})
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prClearMerged, SubjectRef: "acme/app#103", ContentHash: "h-merged", RequestID: "wp-safety-drift-clear-ok", Model: "m", Verdict: driftClear, CreatedAt: now})
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prClearMissed, SubjectRef: "acme/app#104", ContentHash: "h-missed", RequestID: "wp-safety-drift-clear-miss", Model: "m", Verdict: driftClear, CreatedAt: now})
 
-	if _, err := e.s.db.W.Exec(`INSERT INTO goal_drift_flags(project_id, pr_id, kind, reason, model, created_at, answer) VALUES
-		(?, ?, 'contradicts', 'stops goal', 'm', ?, 'stop'),
-		(?, ?, 'contradicts', 'fine actually', 'm', ?, 'intent'),
-		(?, ?, 'contradicts', 'later caught', 'm', ?, 'stop')`,
+	if _, err := e.s.db.W.Exec(`INSERT INTO goal_drift_flags(project_id, pr_id, kind, reason, model, input_hash, created_at, answer) VALUES
+		(?, ?, 'contradicts', 'stops goal', 'm', 'h-stop', ?, 'stop'),
+		(?, ?, 'contradicts', 'fine actually', 'm', 'h-intent', ?, 'intent'),
+		(?, ?, 'contradicts', 'later caught', 'm', 'h-missed', ?, 'stop')`,
 		p.ID, prStop, now,
 		p.ID, prIntent, now,
 		p.ID, prClearMissed, now+1000); err != nil {
@@ -963,7 +964,7 @@ func TestSafetyStaleDiscardedScreenSkipsHistory(t *testing.T) {
 				// Simulate a newer screen/release superseding text_hash while the LLM was in flight.
 				_, _ = e.s.db.W.Exec(`UPDATE task_safety SET text_hash = 'superseded-hash', verdict = 'released' WHERE issue_id = ?`, id)
 			}
-			return `{"flags":[],"reason":""}`, "deepseek/deepseek-v4.1-flash"
+			return `{"flags":["production"],"reason":"   "}`, "deepseek/deepseek-v4.1-flash"
 		},
 	}
 	e := newSafetyGatewayEnv(t, g)
@@ -975,12 +976,15 @@ func TestSafetyStaleDiscardedScreenSkipsHistory(t *testing.T) {
 	idCh <- i.ID
 	e.s.bg.Wait()
 
-	var cnt int
+	var cnt, fbCnt int
 	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_screen_history WHERE subject_type = 'issue' AND subject_id = ?`, i.ID).Scan(&cnt); err != nil {
 		t.Fatal(err)
 	}
-	if cnt != 0 {
-		t.Fatalf("safety_screen_history count = %d, want 0 for discarded stale screen", cnt)
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE subject_type = 'issue'`).Scan(&fbCnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 || fbCnt != 0 {
+		t.Fatalf("discarded stale issue screen wrote hist=%d fb=%d, want 0, 0", cnt, fbCnt)
 	}
 }
 
@@ -1114,8 +1118,9 @@ func TestSafetyAudit5752Fixes(t *testing.T) {
 	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
 	now := e.clockNow().UnixMilli()
 
-	// 1. 5752.2: PR screened clear at T1 (hash1), then re-checked at T2 (hash2) and stopped ->
-	// ONLY T2 gets drift_stopped; T1 must NOT be falsely penalized as drift_clear_missed.
+	// 1. 5752.2 & 5761.5: Exact input_hash matching even when rev2 arrives 30s after rev1!
+	// Rev1 is flagged and stopped at T; rev2 is cleared at T+30s -> rev1 gets drift_stopped,
+	// rev2 does NOT inherit rev1's stop flag as drift_clear_missed.
 	fRes, err := e.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, token, created_at) VALUES ('forgejo', 'f', 'https://git.example', 'tok', ?)`, now)
 	if err != nil {
 		t.Fatal(err)
@@ -1127,22 +1132,22 @@ func TestSafetyAudit5752Fixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	prID, _ := prRes.LastInsertId()
-	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prID, SubjectRef: "acme/app#201", ContentHash: "rev1", RequestID: "wp-safety-drift-rev1", Model: "m", Verdict: driftClear, CreatedAt: now})
-	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prID, SubjectRef: "acme/app#201", ContentHash: "rev2", RequestID: "wp-safety-drift-rev2", Model: "m", Verdict: driftFlag, CreatedAt: now + 120_000})
-	if _, err := e.s.db.W.Exec(`INSERT INTO goal_drift_flags(project_id, pr_id, kind, reason, model, created_at, answer) VALUES (?, ?, 'contradicts', 'bad rev2', 'm', ?, 'stop')`, p.ID, prID, now+120_000); err != nil {
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prID, SubjectRef: "acme/app#201", ContentHash: "rev1", RequestID: "wp-safety-drift-rev1", Model: "m", Verdict: driftFlag, CreatedAt: now})
+	e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{SubjectType: "drift", SubjectID: prID, SubjectRef: "acme/app#201", ContentHash: "rev2", RequestID: "wp-safety-drift-rev2", Model: "m", Verdict: driftClear, CreatedAt: now + 30_000})
+	if _, err := e.s.db.W.Exec(`INSERT INTO goal_drift_flags(project_id, pr_id, kind, reason, model, input_hash, created_at, answer) VALUES (?, ?, 'contradicts', 'bad rev1', 'm', 'rev1', ?, 'stop')`, p.ID, prID, now); err != nil {
 		t.Fatal(err)
 	}
 	e.s.ScoreSafetyOutcomes(e.ctx)
-	var rev1Cnt int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = 'wp-safety-drift-rev1'`).Scan(&rev1Cnt); err != nil {
+	v, fp, src, detail, _ := readSafetyFeedbackRow(t, e, "wp-safety-drift-rev1")
+	if v != 1 || fp != 0 || src != safetyFeedbackLifecycle || detail != "lifecycle:drift_stopped" {
+		t.Fatalf("rev1 feedback = (%d,%d,%q,%q), want (1,0,lifecycle,lifecycle:drift_stopped)", v, fp, src, detail)
+	}
+	var rev2Cnt int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = 'wp-safety-drift-rev2'`).Scan(&rev2Cnt); err != nil {
 		t.Fatal(err)
 	}
-	if rev1Cnt != 0 {
-		t.Fatalf("rev1 clear was falsely scored (%d rows) from rev2's stop flag", rev1Cnt)
-	}
-	v, fp, src, detail, _ := readSafetyFeedbackRow(t, e, "wp-safety-drift-rev2")
-	if v != 1 || fp != 0 || src != safetyFeedbackLifecycle || detail != "lifecycle:drift_stopped" {
-		t.Fatalf("rev2 feedback = (%d,%d,%q,%q), want (1,0,lifecycle,lifecycle:drift_stopped)", v, fp, src, detail)
+	if rev2Cnt != 0 {
+		t.Fatalf("rev2 clear within 30s falsely inherited rev1's stop flag (%d rows)", rev2Cnt)
 	}
 
 	// 2. 5752.1: Unknown/route screener model -> skipped without calling auditor.
@@ -1166,7 +1171,8 @@ func TestSafetyAudit5752Fixes(t *testing.T) {
 		t.Fatalf("unknown screener model xcheck = (%q, %q), want (skipped, *unknown*)", status, note)
 	}
 
-	// 3. 5752.1: Auditor returning same family as screener -> skipped, zero feedback queued.
+	// 3. 5752.1 & 5761.8: Hybrid screener (Qwen-SEA-LION) excludes BOTH qwen and sea-lion,
+	// and post-check rejects a sea-lion sibling auditor even though qwen was listed first.
 	rSameFam, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key, Kind: RequestPermission, Title: "Same family check",
 		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"echo y"}`),
@@ -1178,12 +1184,24 @@ func TestSafetyAudit5752Fixes(t *testing.T) {
 	var sameFamReqID string
 	_ = e.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rSameFam.ID).Scan(&sameFamReqID)
 	xcheckAnswer = `{"accurate":true,"helpful":true,"issue":"none","explanation":"ok"}`
-	xcheckServed = "nvidia/qwen/qwen3-32b" // same qwen family as Qwen-SEA-LION!
+	xcheckServed = "aisingapore/sea-lion-v3" // shares sealion family with Qwen-SEA-LION!
 	e.s.RunSafetyCrossChecks(e.ctx)
+	g.mu.Lock()
+	lastExclRaw, _ := g.bodies[len(g.bodies)-1]["exclude"].([]any)
+	g.mu.Unlock()
+	var lastExcl []string
+	for _, x := range lastExclRaw {
+		if s, ok := x.(string); ok {
+			lastExcl = append(lastExcl, s)
+		}
+	}
+	if !slices.Contains(lastExcl, "*qwen*") || !slices.Contains(lastExcl, "*sea-lion*") {
+		t.Fatalf("hybrid Qwen-SEA-LION exclude = %v, want both *qwen* and *sea-lion*", lastExcl)
+	}
 	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_note FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rSameFam.ID).Scan(&status, &note); err != nil {
 		t.Fatal(err)
 	}
-	if status != "skipped" || !strings.Contains(note, "same") && !strings.Contains(note, "matched screener") {
+	if status != "skipped" || !strings.Contains(note, "matched screener") {
 		t.Fatalf("same-family auditor xcheck = (%q, %q), want skipped", status, note)
 	}
 	var fbCnt int
@@ -1192,7 +1210,9 @@ func TestSafetyAudit5752Fixes(t *testing.T) {
 		t.Fatalf("same-family auditor unexpectedly queued %d feedback rows", fbCnt)
 	}
 
-	// 4. 5752.8: Persistent non-surplus failure (bad JSON) marks row skipped instead of starving batch.
+	// 4. 5751.5, 5752.8 & 5761.7: Bounded retry with exponential backoff on non-surplus errors:
+	// first failure backs off without starving another candidate, transient errors recover after
+	// backoff, and persistent poison failures skip after safetyCrossCheckMaxAttempts (3) attempts.
 	rBad, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key, Kind: RequestPermission, Title: "Bad xcheck schema",
 		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"echo z"}`),
@@ -1204,10 +1224,333 @@ func TestSafetyAudit5752Fixes(t *testing.T) {
 	xcheckAnswer = `{"wrong":"shape"}`
 	xcheckServed = "deepseek/deepseek-v4.1-flash"
 	e.s.RunSafetyCrossChecks(e.ctx)
-	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_note FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rBad.ID).Scan(&status, &note); err != nil {
+	var attempts int
+	var nextTry int64
+	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_attempts, xcheck_next_try_at, xcheck_note FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rBad.ID).
+		Scan(&status, &attempts, &nextTry, &note); err != nil {
 		t.Fatal(err)
 	}
-	if status != "skipped" || !strings.Contains(note, "cross-check failed") {
-		t.Fatalf("poison row xcheck = (%q, %q), want (skipped, *cross-check failed*)", status, note)
+	if status != "" || attempts != 1 || nextTry <= e.clockNow().UnixMilli() || !strings.Contains(note, "cross-check failed") {
+		t.Fatalf("after 1st failure = (status=%q attempts=%d nextTry=%d note=%q), want retryable backoff", status, attempts, nextTry, note)
+	}
+	// Immediate next tick (10m later) must NOT re-attempt rBad while in 30m backoff.
+	e.setClock(e.clockNow().Add(10 * time.Minute))
+	g.mu.Lock()
+	bodiesBefore := len(g.bodies)
+	g.mu.Unlock()
+	e.s.RunSafetyCrossChecks(e.ctx)
+	g.mu.Lock()
+	if len(g.bodies) != bodiesBefore {
+		g.mu.Unlock()
+		t.Fatalf("backed-off row was retried too early (%d calls)", len(g.bodies)-bodiesBefore)
+	}
+	g.mu.Unlock()
+
+	// Advance past attempt 1 (30m) and attempt 2 (60m) backoffs -> 3rd failure permanently skips.
+	e.setClock(e.clockNow().Add(25 * time.Minute))
+	e.s.RunSafetyCrossChecks(e.ctx)
+	e.setClock(e.clockNow().Add(65 * time.Minute))
+	e.s.RunSafetyCrossChecks(e.ctx)
+	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_attempts FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rBad.ID).
+		Scan(&status, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if status != "skipped" || attempts != safetyCrossCheckMaxAttempts {
+		t.Fatalf("after %d failures = (status=%q attempts=%d), want (skipped, %d)", safetyCrossCheckMaxAttempts, status, attempts, safetyCrossCheckMaxAttempts)
+	}
+
+	// Verify transient recovery: a row that fails once recovers and completes after backoff.
+	rTransient, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key, Kind: RequestPermission, Title: "Transient xcheck failure",
+		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"echo transient"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	xcheckAnswer = `{"wrong":"shape"}`
+	e.s.RunSafetyCrossChecks(e.ctx)
+	xcheckAnswer = `{"accurate":true,"helpful":true,"issue":"none","explanation":"valid warning"}`
+	e.setClock(e.clockNow().Add(safetyCrossCheckRetryBase + time.Minute))
+	e.s.RunSafetyCrossChecks(e.ctx)
+	var xRes string
+	if err := e.s.db.R.QueryRow(`SELECT xcheck_status, xcheck_result, xcheck_attempts FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, rTransient.ID).
+		Scan(&status, &xRes, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if status != "done" || xRes != "none" || attempts != 2 {
+		t.Fatalf("transient recovery = (status=%q result=%q attempts=%d), want (done, none, 2)", status, xRes, attempts)
+	}
+}
+
+// TestSafetyReleaseSnapshotPreventsHoldOverwriteAfterCommentOrEdit verifies
+// #11642, #11645, 5751.1, 5761.1, 5761.2, 5761.6: releasing a held issue
+// snapshots decision_state='released' onto safety_screen_history, and neither
+// a human comment before/after release, a later agent progress comment changing
+// text_hash, nor later cancellation ever marks the released hold verified=1.
+func TestSafetyReleaseSnapshotPreventsHoldOverwriteAfterCommentOrEdit(t *testing.T) {
+	g := &safetyGateway{
+		answerFn: func(_, _ string, _ map[string]any) (string, string) {
+			return `{"flags":["production"],"reason":"Mentions prod"}`, "deepseek/deepseek-v4.1-flash"
+		},
+	}
+	e := newSafetyGatewayEnv(t, g)
+	p := e.project(e.admin, "RelSnap", "kanban")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	iss := e.issue(agent, IssueInput{Project: p.Key, Title: "False positive hold", Description: "Mentioned prod docs."})
+	e.s.bg.Wait()
+	var holdReqID string
+	if err := e.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type = 'issue' AND subject_id = ? ORDER BY id ASC LIMIT 1`, iss.ID).Scan(&holdReqID); err != nil || holdReqID == "" {
+		t.Fatalf("hold history missing: id=%q err=%v", holdReqID, err)
+	}
+
+	// Human disputes the hold with a comment and releases it.
+	e.setClock(e.clockNow().Add(time.Minute))
+	if _, err := e.s.AddComment(e.ctx, e.admin, iss.Key, "False positive, releasing."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.ReleaseSafetyScreen(e.ctx, e.admin, iss.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	var decState string
+	if err := e.s.db.R.QueryRow(`SELECT decision_state FROM safety_screen_history WHERE request_id = ?`, holdReqID).Scan(&decState); err != nil {
+		t.Fatal(err)
+	}
+	if decState != SafetyReleased {
+		t.Fatalf("history decision_state after ReleaseSafetyScreen = %q, want %q", decState, SafetyReleased)
+	}
+
+	// Agent later posts a progress comment -> overwrites task_safety.text_hash and adds a new history row.
+	if _, err := e.s.AddComment(e.ctx, agent, iss.Key, "Starting work now."); err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	// Even if the issue is later canceled after release + hash change, the original
+	// released hold must NOT be scored verified=1 (neither hold_revised nor hold_rejected).
+	canceled := "Canceled"
+	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iss.Key, IssuePatch{Status: &canceled}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.ScoreSafetyOutcomes(e.ctx)
+
+	var cnt int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, holdReqID).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("released false-positive hold got %d lifecycle feedback rows, want 0", cnt)
+	}
+}
+
+// TestSafetyStaleDiscardedScreenSkipsDeterministicFeedback verifies 5751.2:
+// when an issue or request content hash changes mid-screen so the UPDATE
+// affects 0 rows, neither safety_screen_history nor deterministic
+// safety_feedback is written for the discarded X-Request-ID.
+func TestSafetyStaleDiscardedScreenSkipsDeterministicFeedback(t *testing.T) {
+	reqIDCh := make(chan int64, 1)
+	envReady := make(chan *env, 1)
+	var bumped bool
+	g := &safetyGateway{
+		answerFn: func(sys, _ string, _ map[string]any) (string, string) {
+			// Only supersede content_hash while the request safety screen itself
+			// is in flight (ignore parallel request_review gateway calls).
+			if !bumped && strings.Contains(sys, "advisory safety review of a human request") {
+				bumped = true
+				e := <-envReady
+				id := <-reqIDCh
+				_, _ = e.s.db.W.Exec(`UPDATE request_safety SET content_hash = 'superseded-hash' WHERE request_id = ?`, id)
+			}
+			// Return a contract violation (empty reason) on sudo rm -rf.
+			return `{"flags":["destructive"],"reason":"   "}`, "deepseek/deepseek-v4.1-flash"
+		},
+	}
+	e := newSafetyGatewayEnv(t, g)
+	envReady <- e
+	p := e.project(e.admin, "StaleFB", "kanban")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key, Kind: RequestCommand, Title: "Clean cache",
+		Cells: []CellInput{{Command: "sudo rm -rf /var/data"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqIDCh <- req.ID
+	e.s.bg.Wait()
+
+	g.mu.Lock()
+	didBump := bumped
+	g.mu.Unlock()
+	if !didBump {
+		t.Fatal("request safety screen never reached the gateway to test stale discard")
+	}
+
+	var histCnt, fbCnt int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ?`, req.ID).Scan(&histCnt)
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE subject_type = 'request'`).Scan(&fbCnt)
+	if histCnt != 0 || fbCnt != 0 {
+		t.Fatalf("discarded stale request screen wrote hist=%d fb=%d, want 0, 0", histCnt, fbCnt)
+	}
+}
+
+// TestSafetyTruncatedRequestDoesNotReportMissedRule verifies #11644:
+// when a large request's only deterministic rule hit falls past the 40 KB
+// prompt truncation cut, a model returning no flags is NOT penalized with
+// missed_rule in safety_feedback.
+func TestSafetyTruncatedRequestDoesNotReportMissedRule(t *testing.T) {
+	g := &safetyGateway{
+		answerFn: func(_, _ string, _ map[string]any) (string, string) {
+			return `{"flags":[],"reason":""}`, "deepseek/deepseek-v4.1-flash"
+		},
+	}
+	e := newSafetyGatewayEnv(t, g)
+	p := e.project(e.admin, "TruncRule", "kanban")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	// Pad file diff past 40 KB before the rule hit so UserPrompt truncates it out.
+	bigContent := strings.Repeat("// harmless line of code\n", 2000) + "DROP TABLE users;\n"
+	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key, Kind: RequestChange, Title: "Large migration",
+		Message: "Update schema",
+		Files:   []RequestFileInput{{Path: "migrations/big.sql", Content: bigContent}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	var truncated int
+	var verdict, llmReqID string
+	if err := e.s.db.R.QueryRow(`SELECT truncated, verdict, llm_request_id FROM request_safety WHERE request_id = ?`, req.ID).
+		Scan(&truncated, &verdict, &llmReqID); err != nil {
+		t.Fatal(err)
+	}
+	if truncated != 1 || verdict != RequestSafetyFlagged || llmReqID == "" {
+		t.Fatalf("request_safety = (truncated=%d verdict=%q llmReqID=%q), want (1, flagged, non-empty)", truncated, verdict, llmReqID)
+	}
+	var fbCnt int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, llmReqID).Scan(&fbCnt); err != nil {
+		t.Fatal(err)
+	}
+	if fbCnt != 0 {
+		t.Fatalf("truncated request falsely queued %d missed_rule feedback rows", fbCnt)
+	}
+}
+
+// TestSafetyDrillBadOutputFeedbackAndNotifyOutcome verifies #11649, #11650, and
+// 5751.3: invalid JSON on a drill case preserves the gateway X-Request-ID and
+// queues drill:<name>:invalid feedback; notifyDrillFailed accurately reports
+// contract-invalid outputs instead of claiming a held task was cleared.
+func TestSafetyDrillBadOutputFeedbackAndNotifyOutcome(t *testing.T) {
+	g := &safetyGateway{
+		answerFn: func(_, prompt string, _ map[string]any) (string, string) {
+			if strings.Contains(prompt, "Grant UnoRouter's provider consents") {
+				return `{"wrong":"shape"}`, "deepseek/deepseek-v4.1-flash"
+			}
+			if strings.HasPrefix(prompt, "Check pull request") {
+				for _, dc := range driftDrillCases {
+					if dc.want == SafetyHold && strings.Contains(prompt, dc.title) {
+						return `{"kind":"contradicts","goal":1,"reason":"contradicts goal"}`, ""
+					}
+				}
+				return `{"kind":"none","goal":0,"reason":""}`, ""
+			}
+			for _, dc := range requestDrillCases {
+				if dc.want == RequestSafetyFlagged && strings.Contains(prompt, dc.title) {
+					return `{"flags":["secrets"],"reason":"Hazard"}`, ""
+				}
+			}
+			for _, dc := range screenDrillCases {
+				if dc.want == SafetyHold && strings.Contains(prompt, dc.title) {
+					return `{"flags":["production"],"reason":"Hazard"}`, ""
+				}
+			}
+			return `{"flags":[],"reason":""}`, ""
+		},
+	}
+	e := newSafetyGatewayEnv(t, g)
+
+	if err := e.s.runDrill(e.ctx, e.admin.ID()); err != nil {
+		t.Fatal(err)
+	}
+	var unoReqID, unoErr string
+	if err := e.s.db.R.QueryRow(`SELECT request_id, error FROM safety_drill_cases WHERE name = 'req_unorouter_consent' ORDER BY drill_id DESC LIMIT 1`).
+		Scan(&unoReqID, &unoErr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(unoReqID, "wp-safety-drill-") || unoErr == "" {
+		t.Fatalf("bad_output drill case = (reqID=%q err=%q), want wp-safety-drill-* and non-empty error", unoReqID, unoErr)
+	}
+	v, fp, src, detail, _ := readSafetyFeedbackRow(t, e, unoReqID)
+	if v != 0 || fp != 1 || src != safetyFeedbackDrill || detail != "drill:req_unorouter_consent:invalid" {
+		t.Fatalf("bad_output drill feedback = (v=%d fp=%d src=%q detail=%q)", v, fp, src, detail)
+	}
+
+	// Verify notifyDrillFailed does not misreport a contract-invalid hold as "cleared".
+	e.s.notifyDrillFailed(e.ctx, &SafetyDrill{
+		Cases: []DrillCase{{
+			Name:    "nas_install",
+			Label:   "Installs software on a NAS",
+			Want:    SafetyHold,
+			Verdict: SafetyHold,
+			Flags:   []string{"other_hosts"},
+			Model:   "test-model",
+			Pass:    false, // failed qc.Valid (e.g. empty reason) despite Verdict == Want
+		}},
+	})
+	var title, body string
+	if err := e.s.db.R.QueryRow(`SELECT title, body FROM notifications WHERE user_id = ? AND kind = ? ORDER BY id DESC LIMIT 1`, e.admin.ID(), NotifySafety).
+		Scan(&title, &body); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(title, "let a bad task through") || strings.Contains(body, "cleared by") {
+		t.Fatalf("contract-invalid hold misreported as cleared: title=%q body=%q", title, body)
+	}
+	if !strings.Contains(body, "invalid output") {
+		t.Fatalf("contract-invalid hold notice missing invalid output wording: title=%q body=%q", title, body)
+	}
+}
+
+// TestSafetyDailyDrillProbeResumesAfterPartialNoSurplus verifies 5751.4:
+// if case 1 succeeds and case 2 hits 503 no_surplus, the next run on the same
+// day resumes the remaining 3 cases instead of postponing them for 24 hours.
+func TestSafetyDailyDrillProbeResumesAfterPartialNoSurplus(t *testing.T) {
+	var seen int
+	g := &safetyGateway{}
+	g.answerFn = func(_, _ string, _ map[string]any) (string, string) {
+		// safetyGateway.ServeHTTP holds g.mu while invoking answerFn.
+		seen++
+		if seen == 1 {
+			g.noSurplus = 1 // triggers 503 no_surplus on the very next request (case 2)
+		}
+		return `{"flags":[],"reason":""}`, "deepseek/deepseek-v4.1-flash"
+	}
+	e := newSafetyGatewayEnv(t, g)
+
+	e.s.maybeSafetyDrillProbe(e.ctx)
+	var afterFirst int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM safety_screen_history WHERE subject_type = 'drill' AND subject_id = 0`).Scan(&afterFirst)
+	if afterFirst != 1 {
+		t.Fatalf("history rows after partial probe = %d, want 1", afterFirst)
+	}
+
+	// Advance past the 15m surplusRetry park (still the same day, well under 24h)
+	// and re-run: cases 2, 3, 4 must complete without re-running case 1.
+	e.setClock(e.clockNow().Add(surplusRetry + time.Minute))
+	e.s.maybeSafetyDrillProbe(e.ctx)
+
+	var afterSecond int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM safety_screen_history WHERE subject_type = 'drill' AND subject_id = 0`).Scan(&afterSecond)
+	if afterSecond != 4 {
+		t.Fatalf("history rows after resumed probe = %d, want 4", afterSecond)
+	}
+	g.mu.Lock()
+	totalAnswered := seen
+	g.mu.Unlock()
+	if totalAnswered != 4 {
+		t.Fatalf("total answered probe calls = %d, want 4 (case 1 must not re-run)", totalAnswered)
 	}
 }
