@@ -149,37 +149,18 @@ func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (i
 		float64(cr) * p.CacheRead * scale
 }
 
-func burnDeletedModels(table []burnPrice) []string {
-	var deleted []string
-	for _, p := range table {
-		if p.Deleted && strings.TrimSpace(p.Model) != "" {
-			deleted = append(deleted, strings.ToLower(strings.TrimSpace(p.Model)))
-		}
-	}
-	return deleted
-}
-
-func isBurnDeleted(table []burnPrice, model string) bool {
-	return core.PriceIDDeleted(burnDeletedModels(table), model)
-}
-
-// burnMergedPrices merges table (server prices, winning ties) with
-// burnFallbackPrices into core.ModelPrice rows for core.MatchModelPrice,
-// excluding admin-deleted tombstones and any fallback rows they suppress.
+// burnMergedPrices merges table (server prices and admin deletion tombstones,
+// winning exact-model ties) with burnFallbackPrices into core.ModelPrice rows
+// for core.MatchModelPrice. Both live rows and Deleted tombstones compete in
+// MatchModelPrice's longest-prefix space so deleting a short prefix (e.g. gpt-5)
+// never hides a more specific live row (e.g. gpt-5-mini).
 func burnMergedPrices(table []burnPrice) []core.ModelPrice {
-	deleted := burnDeletedModels(table)
 	out := make([]core.ModelPrice, 0, len(table)+len(burnFallbackPrices))
 	seen := make(map[string]bool, len(table)+len(burnFallbackPrices))
-	add := func(rows []burnPrice, checkDeleted bool) {
+	add := func(rows []burnPrice) {
 		for _, p := range rows {
-			if p.Deleted {
-				continue
-			}
-			low := strings.ToLower(p.Model)
+			low := strings.ToLower(strings.TrimSpace(p.Model))
 			if low == "" || seen[low] {
-				continue
-			}
-			if checkDeleted && core.PriceIDDeleted(deleted, p.Model) {
 				continue
 			}
 			seen[low] = true
@@ -190,11 +171,12 @@ func burnMergedPrices(table []burnPrice) []core.ModelPrice {
 				CacheWrite5m: p.CacheWrite5m,
 				CacheWrite1h: p.CacheWrite1h,
 				CacheRead:    p.CacheRead,
+				Deleted:      p.Deleted,
 			})
 		}
 	}
-	add(table, false)
-	add(burnFallbackPrices, true)
+	add(table)
+	add(burnFallbackPrices)
 	return out
 }
 
@@ -209,32 +191,41 @@ func burnPriceFromCore(p core.ModelPrice) burnPrice {
 	}
 }
 
-// burnPriceMatch finds the listed or same-family-inherited price of a model
-// using core.MatchModelPrice (exact prefix match first, then version-aware
-// same-family fallback for new versions and aliases, WP-2677). Admin-deleted
-// models (tombstone rows in table) stay unknown (Audit #5748.2).
-func burnPriceMatch(table []burnPrice, model string) (p burnPrice, exact bool, known bool) {
-	if isBurnDeleted(table, model) {
-		return burnPrice{}, false, false
-	}
+func burnPriceLookup(table []burnPrice, model string) (p burnPrice, exact, known, deleted bool) {
 	merged := burnMergedPrices(table)
 	row, ex, ok := core.MatchModelPrice(merged, model)
+	if ex && row.Deleted {
+		return burnPrice{}, true, false, true
+	}
 	if ex || ok {
-		return burnPriceFromCore(row), ex, ok
+		return burnPriceFromCore(row), ex, ok, false
 	}
 	ids := burnModelIDs(model)
 	if len(ids) > 0 {
 		if id, hasAlias := burnFallbackAliases()[ids[len(ids)-1]]; hasAlias {
-			if isBurnDeleted(table, id) {
-				return burnPrice{}, false, false
-			}
 			row, ex, ok = core.MatchModelPrice(merged, id)
+			if ex && row.Deleted {
+				return burnPrice{}, true, false, true
+			}
 			if ex || ok {
-				return burnPriceFromCore(row), ex, ok
+				return burnPriceFromCore(row), ex, ok, false
 			}
 		}
 	}
-	return burnPrice{}, false, false
+	return burnPrice{}, false, false, false
+}
+
+// burnPriceMatch finds the listed or same-family-inherited price of a model
+// using core.MatchModelPrice (exact prefix match first, then version-aware
+// same-family fallback for new versions and aliases, WP-2677). Admin-deleted
+// models (tombstone rows in table) stay unknown unless a more specific live
+// prefix matches.
+func burnPriceMatch(table []burnPrice, model string) (p burnPrice, exact bool, known bool) {
+	p, ex, ok, deleted := burnPriceLookup(table, model)
+	if deleted {
+		return burnPrice{}, false, false
+	}
+	return p, ex, ok
 }
 
 // burnPriceFor finds the listed price of a model, whatever provider prefixes
@@ -301,12 +292,14 @@ var burnVendors = []struct {
 // rather than an ancient dearer 5.0 row, WP-2677). Unlisted ids of a known
 // vendor with no known family fall back to the vendor's dearest row (burnBlind).
 func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
-	if isBurnDeleted(table, model) {
+	p, exact, known, deleted := burnPriceLookup(table, model)
+	if deleted {
 		return burnPrice{}, burnUnpriced
 	}
-	if p, exact, known := burnPriceMatch(table, model); exact {
+	if exact {
 		return p, burnListed
-	} else if known {
+	}
+	if known {
 		return p, burnFamily
 	}
 	vendor, family := burnFamilyOf(model)
@@ -345,22 +338,18 @@ func burnFamilyOf(model string) (vendor, family string) {
 // then input, then cache read. A fallback row gives way to table's row of the
 // same id.
 func burnFamilyRows(table []burnPrice, vendor, family string) []burnPrice {
-	deleted := burnDeletedModels(table)
 	var out []burnPrice
 	seen := map[string]bool{}
-	for idx, rows := range [][]burnPrice{table, burnFallbackPrices} {
+	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
 		for _, r := range rows {
-			if r.Deleted {
-				continue
-			}
-			id := strings.ToLower(r.Model)
-			if seen[id] || !strings.HasPrefix(id, vendor) || !strings.Contains(id, family) {
-				continue
-			}
-			if idx == 1 && core.PriceIDDeleted(deleted, r.Model) {
+			id := strings.ToLower(strings.TrimSpace(r.Model))
+			if id == "" || seen[id] {
 				continue
 			}
 			seen[id] = true
+			if r.Deleted || !strings.HasPrefix(id, vendor) || !strings.Contains(id, family) {
+				continue
+			}
 			if r.Output > 0 {
 				out = append(out, r)
 			}
@@ -399,11 +388,16 @@ func (c *cli) loadBurnPrices(fetch bool) []burnPrice {
 			_ = writeJSON(path, f)
 		}
 	}
-	deleted := burnDeletedModels(f.Prices)
+	seen := make(map[string]bool, len(f.Prices))
 	out := make([]burnPrice, 0, len(f.Prices)+len(burnFallbackPrices))
-	out = append(out, f.Prices...)
+	for _, p := range f.Prices {
+		out = append(out, p)
+		if low := strings.ToLower(strings.TrimSpace(p.Model)); low != "" {
+			seen[low] = true
+		}
+	}
 	for _, fb := range burnFallbackPrices {
-		if !core.PriceIDDeleted(deleted, fb.Model) {
+		if !seen[strings.ToLower(fb.Model)] {
 			out = append(out, fb)
 		}
 	}

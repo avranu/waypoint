@@ -2,12 +2,15 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"maps"
 	"math"
 	"slices"
 	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // ModelPrice is one row of the price table.
@@ -41,30 +44,27 @@ func newPriceBook(list []ModelPrice) *priceBook {
 	return b
 }
 
-// PriceIDDeleted reports whether model matches any admin-deleted price prefix
-// in deleted, so server and CLI price lookups agree on deleted models.
-func PriceIDDeleted(deleted []string, model string) bool {
-	if len(deleted) == 0 {
-		return false
-	}
-	for _, id := range priceLookupIDs(model) {
-		for _, del := range deleted {
-			if del = strings.ToLower(strings.TrimSpace(del)); del != "" && PriceIDMatches(id, del) {
-				return true
-			}
-		}
-	}
-	return false
-}
+// snapshotSuffixRE matches suffixes that identify a dated snapshot, Bedrock
+// deployment, or -latest pointer of the same model rather than a distinct
+// sub-model (such as -mini, -nano, -fast, or -codex).
+var snapshotSuffixRE = lazyre.New(`^(?:[-_.]\d{8}|[-_.]\d{4}[-_.]\d{2}[-_.]\d{2}|-v\d+:\d+|-latest)$`)
 
-// isDeleted reports whether an admin explicitly deleted a price matching model
-// (stored in model_price_deletions), so deleted models show as unknown rather
-// than silently inheriting an older family row (Audit #5691.3).
-func (b *priceBook) isDeleted(model string) bool {
-	if b == nil {
+// isSameModelSnapshot reports whether lowID names the same model as prefix (an
+// exact match or a dated/deployment snapshot suffix such as -20261222,
+// -2026-08-06, -v1:0, -latest, @date, [1m], or :tag) rather than a distinct
+// sub-model like gpt-5-mini or a different minor version like claude-opus-5-6.
+func isSameModelSnapshot(lowID, prefix string) bool {
+	if !PriceIDMatches(lowID, prefix) {
 		return false
 	}
-	return PriceIDDeleted(b.deleted, model)
+	rest := lowID[len(prefix):]
+	if rest == "" {
+		return true
+	}
+	if rest[0] == '@' || rest[0] == '[' || rest[0] == ':' {
+		return true
+	}
+	return snapshotSuffixRE.MatchString(rest)
 }
 
 // isMinorVersionTail reports whether rest starts with a 1-2 digit minor version
@@ -141,7 +141,7 @@ func priceFamilyFallback(list []ModelPrice, bare string) (ModelPrice, bool) {
 	minVer := math.MaxInt
 	var minRow ModelPrice
 	for _, p := range list {
-		if p.Input <= 0 && p.Output <= 0 {
+		if p.Deleted || (p.Input <= 0 && p.Output <= 0) {
 			continue
 		}
 		pm := strength.Parse(p.Model, "")
@@ -178,34 +178,48 @@ func priceFamilyFallback(list []ModelPrice, bare string) (ModelPrice, bool) {
 
 // MatchModelPrice finds the price of model in list, returning the matched row,
 // whether it was an exact prefix match (vs a same-family version fallback), and
-// whether a positive price was found. An explicit zero-priced exact row returns
+// whether a positive price was found. Both live rows and admin deletion
+// tombstones (Deleted: true) compete in the same longest-prefix space so a
+// more specific live row (e.g. gpt-5-mini) beats a shorter deleted prefix
+// (e.g. gpt-5), while a matching tombstone returns (row, true, false) without
+// falling back to the family. An explicit zero-priced live row also returns
 // (row, true, false) without falling back to the family.
 func MatchModelPrice(list []ModelPrice, model string) (row ModelPrice, exact bool, ok bool) {
 	ids := priceLookupIDs(model)
 	if len(ids) == 0 {
 		return ModelPrice{}, false, false
 	}
-	// Exact/prefix match first (longest prefix wins; earlier entry wins ties).
+	// Exact/prefix match first (longest prefix wins across live rows and
+	// deletion tombstones; on equal length a tombstone wins over a fallback row).
 	for _, id := range ids {
 		var best ModelPrice
 		matched := false
 		for _, p := range list {
-			if len(p.Model) > len(best.Model) && PriceIDMatches(id, strings.ToLower(p.Model)) {
+			if !PriceIDMatches(id, strings.ToLower(p.Model)) {
+				continue
+			}
+			if !matched || len(p.Model) > len(best.Model) || (len(p.Model) == len(best.Model) && p.Deleted && !best.Deleted) {
 				best, matched = p, true
 			}
 		}
 		if matched {
+			if best.Deleted {
+				return best, true, false
+			}
 			return best, true, best.Input > 0 || best.Output > 0
 		}
 	}
 	if p, found := priceFamilyFallback(list, ids[len(ids)-1]); found {
 		return p, false, true
 	}
-	// No family to inherit from: a row that prefixes the id still prices it
+	// No family to inherit from: a live row that prefixes the id still prices it
 	// (kimi-k2 for kimi-k2-5) rather than the model costing nothing.
 	for _, id := range ids {
 		var best ModelPrice
 		for _, p := range list {
+			if p.Deleted {
+				continue
+			}
 			prefix := strings.ToLower(p.Model)
 			if len(p.Model) <= len(best.Model) || !strings.HasPrefix(id, prefix) {
 				continue
@@ -224,14 +238,17 @@ func MatchModelPrice(list []ModelPrice, model string) (row ModelPrice, exact boo
 
 // find returns the price for model, if there is a known one (exact prefix
 // match, or version-aware same-family fallback for new versions/aliases).
-// Explicitly deleted models (in model_price_deletions) stay unknown rather than
-// falling back to an older family row (Audit #5691.3).
+// Admin deletion tombstones participate in the same longest-prefix match so
+// deleted rows stay unknown without hiding more specific live rows.
 func (b *priceBook) find(model string) (ModelPrice, bool) {
-	if b.isDeleted(model) {
+	if b == nil {
 		return ModelPrice{}, false
 	}
 	p, _, ok := MatchModelPrice(b.list, model)
-	return p, ok
+	if !ok {
+		return ModelPrice{}, false
+	}
+	return p, true
 }
 
 func (s *Service) loadPrices(ctx context.Context) (*priceBook, []ModelPrice, error) {
@@ -269,8 +286,10 @@ func (s *Service) loadPrices(ctx context.Context) (*priceBook, []ModelPrice, err
 		}
 		if m = strings.ToLower(strings.TrimSpace(m)); m != "" {
 			pb.deleted = append(pb.deleted, m)
+			pb.list = append(pb.list, ModelPrice{Model: m, Deleted: true})
 		}
 	}
+	slices.SortFunc(pb.list, func(x, y ModelPrice) int { return len(y.Model) - len(x.Model) })
 	return pb, list, drows.Err()
 }
 
@@ -323,7 +342,7 @@ func (s *Service) SetModelPrice(ctx context.Context, actor *Actor, p ModelPrice)
 	now := s.nowMS()
 	p.Source = "admin"
 	err := s.write(ctx, actor, func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `DELETE FROM model_price_deletions WHERE model = ?`, p.Model); err != nil {
+		if _, err := t.ExecContext(ctx, `DELETE FROM model_price_deletions WHERE LOWER(model) = LOWER(?)`, p.Model); err != nil {
 			return err
 		}
 		_, err := t.ExecContext(ctx, `INSERT INTO model_prices(model, input, output, cache_write_5m, cache_write_1h, cache_read, source, updated_at, updated_by)
@@ -361,7 +380,14 @@ func priceSourceRank(src string) int {
 
 // upsertAutoModelPrices records automatically discovered model prices (from
 // OpenLLMs /v1/models, runner rate files, or verified runner cost reports)
-// without ever overwriting admin-edited or seeded rows.
+// without ever overwriting admin-edited or seeded rows (or inserting snapshot
+// suffixes that would override them or bypass an admin deletion).
+//
+// Cache-rate completion runs in two order-independent phases: first building
+// one reference pool combining existing DB rows with all accepted batch rows'
+// explicit positive rates, then filling each row's omitted cache fields from
+// its own prior DB row (preserving known rates across re-syncs) before falling
+// back per-field to the closest same-family sibling in the reference pool.
 func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, prices []ModelPrice) (int, error) {
 	if len(prices) == 0 || source == "" || source == "admin" {
 		return 0, nil
@@ -370,40 +396,78 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 	if inRank == 0 {
 		return 0, nil
 	}
-	_, existingList, err := s.loadPrices(ctx)
-	if err != nil {
-		return 0, err
-	}
 	now := s.nowMS()
 	changed := 0
-	// Process entries with explicit cache rates first so same-batch siblings
-	// without cache-write rates can inherit from them regardless of input order
-	// (Audit #5770.1).
-	ordered := slices.Clone(prices)
-	cacheRank := func(p ModelPrice) int {
-		if p.CacheWrite5m > 0 || p.CacheWrite1h > 0 {
-			return 2
-		}
-		if p.CacheRead > 0 {
-			return 1
-		}
-		return 0
+	type existingRow struct {
+		price        ModelPrice
+		hasUpdatedBy bool
 	}
-	slices.SortStableFunc(ordered, func(a, b ModelPrice) int {
-		return cacheRank(b) - cacheRank(a)
-	})
-	pool := slices.Clone(existingList)
-	upsertPool := func(p ModelPrice) {
-		for i := range pool {
-			if strings.EqualFold(pool[i].Model, p.Model) {
-				pool[i] = p
-				return
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		rows, err := t.QueryContext(ctx, `SELECT model, input, output, cache_write_5m, cache_write_1h, cache_read, source, updated_by FROM model_prices`)
+		if err != nil {
+			return err
+		}
+		existingByLow := map[string]existingRow{}
+		for rows.Next() {
+			var p ModelPrice
+			var updatedBy sql.NullInt64
+			if err := rows.Scan(&p.Model, &p.Input, &p.Output, &p.CacheWrite5m, &p.CacheWrite1h, &p.CacheRead, &p.Source, &updatedBy); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if low := strings.ToLower(strings.TrimSpace(p.Model)); low != "" {
+				existingByLow[low] = existingRow{price: p, hasUpdatedBy: updatedBy.Valid}
 			}
 		}
-		pool = append(pool, p)
-	}
-	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		for _, p := range ordered {
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		drows, err := t.QueryContext(ctx, `SELECT model FROM model_price_deletions`)
+		if err != nil {
+			return err
+		}
+		var deletedModels []string
+		for drows.Next() {
+			var m string
+			if err := drows.Scan(&m); err != nil {
+				_ = drows.Close()
+				return err
+			}
+			if m = strings.ToLower(strings.TrimSpace(m)); m != "" {
+				deletedModels = append(deletedModels, m)
+			}
+		}
+		if err := drows.Err(); err != nil {
+			_ = drows.Close()
+			return err
+		}
+		_ = drows.Close()
+
+		blocked := func(lowModel string) bool {
+			for _, del := range deletedModels {
+				if isSameModelSnapshot(lowModel, del) {
+					return true
+				}
+			}
+			if ex, ok := existingByLow[lowModel]; ok && (ex.hasUpdatedBy || priceSourceRank(ex.price.Source) > inRank) {
+				return true
+			}
+			for exLow, ex := range existingByLow {
+				if (ex.hasUpdatedBy || priceSourceRank(ex.price.Source) > inRank) && isSameModelSnapshot(lowModel, exLow) {
+					return true
+				}
+			}
+			return false
+		}
+
+		// Phase 1: filter, canonicalize, and deduplicate accepted incoming rows,
+		// then build one complete, order-independent reference pool.
+		var incomingOrder []string
+		incomingByLow := map[string]ModelPrice{}
+		for _, p := range prices {
 			model := canonicalPriceModelID(p.Model)
 			if model == "" || len(model) > 100 || strings.ContainsAny(model, " \t\n") {
 				continue
@@ -411,38 +475,81 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 			if !validAutoPrice(p) {
 				continue
 			}
-			p.Model = model
-			p = withCacheRates(p, pool)
-			var deleted bool
-			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_price_deletions WHERE LOWER(model) = LOWER(?))`, model).Scan(&deleted); err != nil {
-				return err
-			}
-			if deleted {
+			low := strings.ToLower(model)
+			if blocked(low) {
 				continue
 			}
-			var curSource string
-			var curUpdatedBy *int64
-			err := t.QueryRowContext(ctx, `SELECT source, updated_by FROM model_prices WHERE model = ?`, model).Scan(&curSource, &curUpdatedBy)
-			if err == nil {
-				if curUpdatedBy != nil || priceSourceRank(curSource) > inRank {
-					continue
+			p.Model = model
+			if cur, exists := incomingByLow[low]; exists {
+				if p.CacheRead <= 0 {
+					p.CacheRead = cur.CacheRead
 				}
+				if p.CacheWrite5m <= 0 {
+					p.CacheWrite5m = cur.CacheWrite5m
+				}
+				if p.CacheWrite1h <= 0 {
+					p.CacheWrite1h = cur.CacheWrite1h
+				}
+				incomingByLow[low] = p
+			} else {
+				incomingOrder = append(incomingOrder, low)
+				incomingByLow[low] = p
+			}
+		}
+		if len(incomingOrder) == 0 {
+			return nil
+		}
+
+		refByLow := make(map[string]ModelPrice, len(existingByLow)+len(incomingByLow))
+		for low, ex := range existingByLow {
+			refByLow[low] = ex.price
+		}
+		for _, low := range incomingOrder {
+			p := incomingByLow[low]
+			if cur, ok := refByLow[low]; ok {
+				if p.CacheRead <= 0 {
+					p.CacheRead = cur.CacheRead
+				}
+				if p.CacheWrite5m <= 0 {
+					p.CacheWrite5m = cur.CacheWrite5m
+				}
+				if p.CacheWrite1h <= 0 {
+					p.CacheWrite1h = cur.CacheWrite1h
+				}
+			}
+			refByLow[low] = p
+		}
+		refPool := make([]ModelPrice, 0, len(refByLow))
+		for _, low := range slices.Sorted(maps.Keys(refByLow)) {
+			refPool = append(refPool, refByLow[low])
+		}
+
+		// Phase 2: resolve omitted cache rates for each incoming row against its
+		// prior DB row and the complete reference pool, then persist.
+		for _, low := range incomingOrder {
+			p := incomingByLow[low]
+			ex, hasPrev := existingByLow[low]
+			var prevPtr *ModelPrice
+			if hasPrev {
+				prev := ex.price
+				prevPtr = &prev
+			}
+			p = withCacheRates(p, prevPtr, refPool)
+			if hasPrev {
 				if _, err := t.ExecContext(ctx, `UPDATE model_prices
 					SET input = ?, output = ?, cache_write_5m = ?, cache_write_1h = ?, cache_read = ?, source = ?, updated_at = ?
 					WHERE model = ? AND updated_by IS NULL`,
-					p.Input, p.Output, p.CacheWrite5m, p.CacheWrite1h, p.CacheRead, source, now, model); err != nil {
+					p.Input, p.Output, p.CacheWrite5m, p.CacheWrite1h, p.CacheRead, source, now, ex.price.Model); err != nil {
 					return err
 				}
-				upsertPool(p)
 				changed++
 				continue
 			}
 			if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO model_prices(model, input, output, cache_write_5m, cache_write_1h, cache_read, source, updated_at, updated_by)
 				VALUES (?,?,?,?,?,?,?,?,NULL)`,
-				model, p.Input, p.Output, p.CacheWrite5m, p.CacheWrite1h, p.CacheRead, source, now); err != nil {
+				p.Model, p.Input, p.Output, p.CacheWrite5m, p.CacheWrite1h, p.CacheRead, source, now); err != nil {
 				return err
 			}
-			upsertPool(p)
 			changed++
 		}
 		return nil
@@ -452,51 +559,82 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 
 // withCacheRates fills omitted cache rates on an automatically synced price row
 // without overriding any explicit positive rate supplied by the source:
-//   - If a same-family baseline sibling row exists (excluding p itself so a
-//     previously zero-write row heals on re-sync once a write-billed sibling is
-//     present; Audit #5770.1), each missing cache field is scaled proportionally
-//     from that baseline (preserving 0 cache-write for families whose baseline
-//     has implicit/unbilled cache writes, while still filling omitted write
-//     rates when a sibling has non-zero write rates even if the source supplied
-//     CacheRead; Audit #5748.4).
-//   - Otherwise, CacheRead defaults to Input, and Anthropic Claude models fill
-//     Anthropic's 1.25x/2x cache-write multipliers; non-Anthropic vendors without
-//     a write-billed sibling keep CacheWrite at 0 (matching 0226_antigravity_model_prices.sql,
-//     since Gemini/GPT/Grok use implicit prompt caching with no separate cache-write fee).
-func withCacheRates(p ModelPrice, existing []ModelPrice) ModelPrice {
+//  1. If the model already has a prior DB row (prev) with a positive rate for
+//     that field, preserve it (scaled by p.Input / prev.Input when Input
+//     changed), so a higher-rank sync omitting cache rates never discards
+//     previously known rates while zero fields still heal from siblings.
+//  2. Otherwise, for each missing field, scale proportionally from the closest
+//     same-family sibling in pool (excluding p itself) that has a positive rate
+//     for that field. Families with no write-billed sibling (such as Gemini)
+//     keep 0 cache-write rates (matching 0226_antigravity_model_prices.sql).
+//  3. Otherwise, CacheRead defaults to Input, and Anthropic Claude models fill
+//     Anthropic's 1.25x/2x cache-write multipliers.
+func withCacheRates(p ModelPrice, prev *ModelPrice, pool []ModelPrice) ModelPrice {
 	if p.Input <= 0 {
 		return p
 	}
-	siblings := make([]ModelPrice, 0, len(existing))
-	for _, e := range existing {
-		if !strings.EqualFold(e.Model, p.Model) {
+	scaleFrom := func(base ModelPrice, rate float64) float64 {
+		if rate <= 0 || base.Input <= 0 {
+			return 0
+		}
+		if base.Input == p.Input {
+			return rate
+		}
+		return math.Round(rate*(p.Input/base.Input)*10000) / 10000
+	}
+	lowModel := strings.ToLower(p.Model)
+	siblings := make([]ModelPrice, 0, len(pool))
+	for _, e := range pool {
+		if !e.Deleted && !strings.EqualFold(e.Model, p.Model) {
 			siblings = append(siblings, e)
 		}
 	}
-	fb, hasFB := priceFamilyFallback(siblings, strings.ToLower(p.Model))
-	scale := 0.0
-	if hasFB && fb.Input > 0 {
-		scale = p.Input / fb.Input
+	siblingRate := func(field func(ModelPrice) float64) float64 {
+		withField := make([]ModelPrice, 0, len(siblings))
+		for _, s := range siblings {
+			if field(s) > 0 {
+				withField = append(withField, s)
+			}
+		}
+		if len(withField) == 0 {
+			return 0
+		}
+		fb, ok := priceFamilyFallback(withField, lowModel)
+		if !ok {
+			return 0
+		}
+		return scaleFrom(fb, field(fb))
 	}
 	if p.CacheRead <= 0 {
-		if scale > 0 && fb.CacheRead > 0 {
-			p.CacheRead = math.Round(fb.CacheRead*scale*10000) / 10000
+		if prev != nil && prev.CacheRead > 0 {
+			p.CacheRead = scaleFrom(*prev, prev.CacheRead)
+		}
+		if p.CacheRead <= 0 {
+			p.CacheRead = siblingRate(func(m ModelPrice) float64 { return m.CacheRead })
 		}
 		if p.CacheRead <= 0 {
 			p.CacheRead = p.Input
 		}
 	}
 	if p.CacheWrite5m <= 0 {
-		if scale > 0 && fb.CacheWrite5m > 0 {
-			p.CacheWrite5m = math.Round(fb.CacheWrite5m*scale*10000) / 10000
-		} else if strings.HasPrefix(strings.ToLower(p.Model), "claude-") {
+		if prev != nil && prev.CacheWrite5m > 0 {
+			p.CacheWrite5m = scaleFrom(*prev, prev.CacheWrite5m)
+		}
+		if p.CacheWrite5m <= 0 {
+			p.CacheWrite5m = siblingRate(func(m ModelPrice) float64 { return m.CacheWrite5m })
+		}
+		if p.CacheWrite5m <= 0 && strings.HasPrefix(lowModel, "claude-") {
 			p.CacheWrite5m = p.Input * 1.25
 		}
 	}
 	if p.CacheWrite1h <= 0 {
-		if scale > 0 && fb.CacheWrite1h > 0 {
-			p.CacheWrite1h = math.Round(fb.CacheWrite1h*scale*10000) / 10000
-		} else if strings.HasPrefix(strings.ToLower(p.Model), "claude-") {
+		if prev != nil && prev.CacheWrite1h > 0 {
+			p.CacheWrite1h = scaleFrom(*prev, prev.CacheWrite1h)
+		}
+		if p.CacheWrite1h <= 0 {
+			p.CacheWrite1h = siblingRate(func(m ModelPrice) float64 { return m.CacheWrite1h })
+		}
+		if p.CacheWrite1h <= 0 && strings.HasPrefix(lowModel, "claude-") {
 			p.CacheWrite1h = max(p.Input*2, p.CacheWrite5m)
 		}
 	}
@@ -555,7 +693,7 @@ func (s *Service) DeleteModelPrice(ctx context.Context, actor *Actor, model stri
 		if n, _ := r.RowsAffected(); n == 0 {
 			return notFound("price")
 		}
-		_, err = t.ExecContext(ctx, `INSERT OR REPLACE INTO model_price_deletions(model, deleted_at) VALUES (?,?)`, model, s.nowMS())
+		_, err = t.ExecContext(ctx, `INSERT OR REPLACE INTO model_price_deletions(model, deleted_at) VALUES (LOWER(?),?)`, model, s.nowMS())
 		return err
 	})
 }

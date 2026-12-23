@@ -16,7 +16,7 @@ func IsVariant(id string) bool {
 	if strings.ContainsAny(id, "[:@") {
 		return true
 	}
-	base, _ := SplitEffort(StripProviderPrefixes(id))
+	base := strings.ToLower(StripProviderPrefixes(id))
 	return slices.ContainsFunc(variantWords, func(w string) bool { return hasWord(base, w) })
 }
 

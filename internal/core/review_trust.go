@@ -62,17 +62,28 @@ func runnerModelWith(name string, resolve func(string, time.Time) string, at tim
 	return model
 }
 
+// normalizeClaudeDots maps Claude's dot version spelling ("claude-opus-5.6")
+// to the dash spelling ("claude-opus-5-6") so gateway and runner spellings
+// share one trust record and match dash-spelled seeds.
+func normalizeClaudeDots(m string) string {
+	if strings.HasPrefix(m, "claude-") {
+		return strings.ReplaceAll(m, ".", "-")
+	}
+	return m
+}
+
 // canonicalTrustKey strips effort suffixes and 8-digit dated snapshot suffixes
-// so all variants of one model version (e.g. claude-opus-5-6-high,
+// and normalizes Claude dot/dash version spellings so all variants of one
+// model version (e.g. claude-opus-5-6-high, anthropic/claude-opus-5.6,
 // claude-opus-5-6-20261222) share a single measurement record while remaining
 // separate from older versions (claude-opus-5-5).
 func canonicalTrustKey(m string) string {
 	base, _ := strength.SplitEffort(m)
 	base = strings.TrimSpace(aliasDateSuffixRE.ReplaceAllString(base, ""))
 	if base == "" {
-		return m
+		return normalizeClaudeDots(m)
 	}
-	return base
+	return normalizeClaudeDots(base)
 }
 
 // recordOf is the name a model's findings are counted under, and whether
@@ -88,10 +99,10 @@ func (t reviewerTrust) recordOf(model string) (string, bool) {
 
 func (t reviewerTrust) recordOfAt(model string, at time.Time) (string, bool) {
 	raw := runnerModelWith(model, t.resolveAlias, at)
-	m := seedSpellings.Replace(normalizeModel(raw))
+	m := normalizeClaudeDots(seedSpellings.Replace(normalizeModel(raw)))
 	if t.resolveAlias != nil {
 		if full := t.resolveAlias(m, at); full != "" {
-			m = seedSpellings.Replace(normalizeModel(full))
+			m = normalizeClaudeDots(seedSpellings.Replace(normalizeModel(full)))
 		}
 	}
 	for _, seed := range t.seeds {
@@ -106,11 +117,15 @@ func (t reviewerTrust) recordOfAt(model string, at time.Time) (string, bool) {
 			if !base.Known() || base.Family != cand.Family || base.Major <= 0 {
 				continue
 			}
+			vendor, _, hasVendor := strings.Cut(seed, "-")
 			// A minor of 20 or more is taken for a run-on of an older one
 			// (grok-4.70 isn't a release after grok-4.7).
 			newer := cand.Major > base.Major || (cand.Major == base.Major && cand.Minor > base.Minor && cand.Minor < 20)
-			// A variant (-fast) earns trust by measurement, as a fast model does.
-			if newer && !strength.IsVariant(m) {
+			// Require the seed's vendor prefix so third-party distilled models
+			// containing a family word (e.g. qwen-claude-5.6-opus-distilled)
+			// never inherit frontier trust, and require non-variants (-fast
+			// earns trust by measurement).
+			if newer && hasVendor && strings.HasPrefix(m, vendor+"-") && !strength.IsVariant(m) {
 				return canonicalTrustKey(m), true
 			}
 		}

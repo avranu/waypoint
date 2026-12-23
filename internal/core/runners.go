@@ -485,6 +485,10 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 				return err
 			}
 			id, _ = res.LastInsertId()
+			// Defensively drop any stale rows if SQLite reused a removed runner ID.
+			if _, err := t.ExecContext(ctx, `DELETE FROM discovered_models WHERE runner_id = ?`, id); err != nil {
+				return err
+			}
 		case err != nil:
 			return err
 		default:
@@ -608,6 +612,9 @@ func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) erro
 			if err := t.finishRunnerJob(ctx, o.id, state, nil, nil, msg); err != nil {
 				return err
 			}
+		}
+		if _, err := t.ExecContext(ctx, `DELETE FROM discovered_models WHERE runner_id = ?`, id); err != nil {
+			return err
 		}
 		if _, err := t.ExecContext(ctx, `DELETE FROM runners WHERE id = ?`, id); err != nil {
 			return err

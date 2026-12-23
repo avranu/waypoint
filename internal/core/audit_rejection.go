@@ -223,6 +223,28 @@ func strongerFinder(cand, cur strength.Model) bool {
 	return cand.EffectiveFinderTier(strength.Model{}) > cur.EffectiveFinderTier(strength.Model{})
 }
 
+// weakerEffort returns the weaker of two reasoning efforts (ignoring unknown
+// or empty strings), so a candidate's effort suffix and a job's requested
+// effort always resolve consistently.
+func weakerEffort(a, b string) string {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	ai := slices.Index(strength.Efforts, a)
+	bi := slices.Index(strength.Efforts, b)
+	switch {
+	case ai < 0 && bi < 0:
+		return ""
+	case ai < 0:
+		return b
+	case bi < 0:
+		return a
+	case bi < ai:
+		return b
+	default:
+		return a
+	}
+}
+
 // weakerRejecter reports whether a is strictly weaker than b as a rejecter.
 // An unranked rejecter is weaker than any ranked model.
 func weakerRejecter(a, b strength.Model) bool {
@@ -380,14 +402,17 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			if len(candidates) > 0 {
 				if jobAliasOnly {
 					jobParsed := resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), modelAt)
+					jobParsed.Effort = weakerEffort(jobParsed.Effort, effort)
 					best := jobParsed
 					for _, c := range candidates {
 						raw := strength.Parse(c.model, "")
 						if raw.Major <= 0 || raw.Family != jobParsed.Family {
 							continue
 						}
-						if weakerRejecter(raw, best) {
-							best = raw
+						cand := resolveStrengthAtQ(ctx, q, raw, c.atMS)
+						cand.Effort = weakerEffort(cand.Effort, effort)
+						if weakerRejecter(cand, best) {
+							best = cand
 							model = c.model
 							modelAt = c.atMS
 						}
@@ -436,14 +461,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 	}
 	parsed := resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), modelAt)
 	if effort != "" {
-		e := strings.ToLower(strings.TrimSpace(effort))
-		if eIdx := slices.Index(strength.Efforts, e); eIdx >= 0 {
-			if parsed.Effort == "" {
-				parsed.Effort = e
-			} else if pIdx := slices.Index(strength.Efforts, parsed.Effort); pIdx < 0 || eIdx < pIdx {
-				parsed.Effort = e
-			}
-		}
+		parsed.Effort = weakerEffort(parsed.Effort, effort)
 	}
 	return parsed, nil
 }

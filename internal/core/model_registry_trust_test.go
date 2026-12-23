@@ -3,9 +3,16 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 // The alias history and the price table are shared by everyone, so what a
@@ -551,5 +558,433 @@ func TestEmptyModelsRefreshesCacheTimestampAndReturnsConcurrentUpdate(t *testing
 	}
 	if bErr != nil || len(bRes) != 1 || bRes[0].ID != "anthropic/claude-opus-5-6" {
 		t.Fatalf("goroutine B returned stale pre-refresh snapshot (%+v, %v), want 5-6", bRes, bErr)
+	}
+}
+
+// TestAutoSyncPreservesPriorCacheRatesOnResync proves Audit #5792.1: when a
+// higher-rank automatic sync (e.g. gateway) updates a model that already had
+// positive cache rates (e.g. from runner) and omits cache rates, the existing
+// positive cache rates are preserved (and scaled proportionally if Input changes).
+func TestAutoSyncPreservesPriorCacheRatesOnResync(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	if _, err := s.upsertAutoModelPrices(e.ctx, "runner", []ModelPrice{
+		{Model: "grok-5.2", Input: 1, Output: 8, CacheRead: 0.1, CacheWrite5m: 1.25, CacheWrite1h: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Gateway omits cache rates with same Input -> keeps 0.1 / 1.25 / 2.
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "grok-5.2", Input: 1, Output: 8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err := s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := pb.find("grok-5.2")
+	if !ok || got.CacheRead != 0.1 || got.CacheWrite5m != 1.25 || got.CacheWrite1h != 2 {
+		t.Fatalf("grok-5.2 after gateway re-sync = (%+v, ok=%v), want CacheRead=0.1 CacheWrite5m=1.25 CacheWrite1h=2", got, ok)
+	}
+	// Gateway updates Input to 2 while omitting cache rates -> scales proportionally.
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "grok-5.2", Input: 2, Output: 16},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err = s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok = pb.find("grok-5.2")
+	if !ok || got.CacheRead != 0.2 || got.CacheWrite5m != 2.5 || got.CacheWrite1h != 4 {
+		t.Fatalf("grok-5.2 after scaled re-sync = (%+v, ok=%v), want 0.2 / 2.5 / 4", got, ok)
+	}
+}
+
+// TestSameBatchAutoSyncPartialWriteRatesOrderIndependent proves Audit #5792.2:
+// when a single batch mixes partial write-rate rows and complete baselines in
+// any order, every omitted cache field inherits from the complete reference
+// pool independently of input order — and httpLLM.Models does not stamp
+// Anthropic's 2x CacheWrite1h onto non-Claude models before withCacheRates runs.
+func TestSameBatchAutoSyncPartialWriteRatesOrderIndependent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		batch []ModelPrice
+	}{
+		{
+			name: "partial_newer_before_complete_older",
+			batch: []ModelPrice{
+				{Model: "grok-5.2", Input: 1, Output: 8, CacheRead: 0.1, CacheWrite5m: 1.25},
+				{Model: "grok-5", Input: 2, Output: 10, CacheRead: 0.2, CacheWrite5m: 2.5, CacheWrite1h: 4},
+			},
+		},
+		{
+			name: "complete_older_before_partial_newer",
+			batch: []ModelPrice{
+				{Model: "grok-5", Input: 2, Output: 10, CacheRead: 0.2, CacheWrite5m: 2.5, CacheWrite1h: 4},
+				{Model: "grok-5.2", Input: 1, Output: 8, CacheRead: 0.1, CacheWrite5m: 1.25},
+			},
+		},
+		{
+			name: "complementary_partial_pair",
+			batch: []ModelPrice{
+				{Model: "grok-5.2", Input: 1, Output: 8, CacheRead: 0.1, CacheWrite5m: 1.25},
+				{Model: "grok-5", Input: 2, Output: 10, CacheRead: 0.2, CacheWrite1h: 4},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if _, err := e.s.upsertAutoModelPrices(e.ctx, "gateway", tc.batch); err != nil {
+				t.Fatal(err)
+			}
+			pb, _, err := e.s.loadPrices(e.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g52, ok := pb.find("grok-5.2")
+			if !ok || g52.CacheRead != 0.1 || g52.CacheWrite5m != 1.25 || g52.CacheWrite1h != 2 {
+				t.Fatalf("grok-5.2 = (%+v, ok=%v), want 0.1 / 1.25 / 2", g52, ok)
+			}
+			g5, ok := pb.find("grok-5")
+			if !ok || g5.CacheRead != 0.2 || g5.CacheWrite5m != 2.5 || g5.CacheWrite1h != 4 {
+				t.Fatalf("grok-5 = (%+v, ok=%v), want 0.2 / 2.5 / 4", g5, ok)
+			}
+		})
+	}
+
+	// Gateway /models must not synthesize Anthropic 2x CacheWrite1h for non-Claude models.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"xai/grok-5.2","name":"Grok 5.2","price_per_million_tokens":{"input":1,"output":8,"cache_read":0.1,"cache_write":1.25}}]}`))
+	}))
+	defer srv.Close()
+	ms, err := (&httpLLM{http: srv.Client()}).Models(t.Context(), &AIProvider{Kind: "openai", BaseURL: srv.URL})
+	if err != nil || len(ms) != 1 || ms[0].Price == nil {
+		t.Fatalf("httpLLM.Models = (%+v, %v)", ms, err)
+	}
+	if ms[0].Price.CacheWrite1h != 0 {
+		t.Fatalf("non-Claude /models CacheWrite1h = %v, want 0 (left to withCacheRates)", ms[0].Price.CacheWrite1h)
+	}
+}
+
+// TestPriceDeletionDoesNotHideMoreSpecificRowAndBlocksSnapshotAutoSync proves
+// c11553 and c11554: tombstones participate in longest-prefix matching so
+// deleting gpt-5 never hides an explicit gpt-5-mini row (existing or added
+// later), while auto-sync cannot override admin/seeded rows or deletions via
+// dated snapshot suffixes.
+func TestPriceDeletionDoesNotHideMoreSpecificRowAndBlocksSnapshotAutoSync(t *testing.T) {
+	e := newEnv(t)
+	s, admin := e.s, e.admin
+
+	if _, err := s.SetModelPrice(e.ctx, admin, ModelPrice{Model: "gpt-5", Input: 2, Output: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetModelPrice(e.ctx, admin, ModelPrice{Model: "gpt-5-mini", Input: 0.25, Output: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteModelPrice(e.ctx, admin, "gpt-5"); err != nil {
+		t.Fatal(err)
+	}
+
+	pb, _, err := s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := pb.find("gpt-5"); ok {
+		t.Fatalf("deleted gpt-5 still priced: %+v", p)
+	}
+	if p, ok := pb.find("gpt-5-20261222"); ok {
+		t.Fatalf("snapshot of deleted gpt-5 still priced: %+v", p)
+	}
+	if p, ok := pb.find("gpt-5-mini"); !ok || p.Model != "gpt-5-mini" || p.Output != 2 {
+		t.Fatalf("gpt-5-mini hidden by gpt-5 deletion: (%+v, ok=%v)", p, ok)
+	}
+
+	// Adding a more specific model after deleting its shorter prefix also works.
+	if _, err := s.SetModelPrice(e.ctx, admin, ModelPrice{Model: "gpt-5-nano", Input: 0.05, Output: 0.4}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err = s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := pb.find("gpt-5-nano"); !ok || p.Model != "gpt-5-nano" || p.Output != 0.4 {
+		t.Fatalf("gpt-5-nano added after gpt-5 deletion: (%+v, ok=%v)", p, ok)
+	}
+
+	// Auto-sync cannot bypass an admin deletion or override an admin/seeded row
+	// via a dated snapshot suffix, but can still sync a distinct sub-model.
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "gpt-5-20261222", Input: 99, Output: 99},
+		{Model: "claude-opus-5-5-20261222", Input: 99, Output: 99},
+		{Model: "gpt-5-codex", Input: 3, Output: 15},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err = s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := pb.find("gpt-5-20261222"); ok {
+		t.Fatalf("auto-synced snapshot bypassed gpt-5 deletion: %+v", p)
+	}
+	if p, ok := pb.find("claude-opus-5-5-20261222"); !ok || p.Model != "claude-opus-5-5" || p.Output != 20 {
+		t.Fatalf("auto-synced snapshot overrode seeded claude-opus-5-5: (%+v, ok=%v)", p, ok)
+	}
+	if p, ok := pb.find("gpt-5-codex"); !ok || p.Model != "gpt-5-codex" || p.Output != 15 {
+		t.Fatalf("distinct sub-model gpt-5-codex blocked from auto-sync: (%+v, ok=%v)", p, ok)
+	}
+}
+
+// TestRemoveRunnerDeletesDiscoveredModelsAcrossIDReuse proves c11550: removing
+// a runner deletes its discovered_models rows so a later runner reusing the
+// same SQLite runner ID (even for another user, with no T3 manifest) never
+// inherits the removed machine's models.
+func TestRemoveRunnerDeletesDiscoveredModelsAcrossIDReuse(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	bob := e.user("bob", false)
+	yes := true
+
+	r1, err := s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "admin-box",
+		CLIs: []RunnerCLI{{Name: "antigravity", SignedIn: &yes, Models: []RunnerModel{{ID: "claude-sonnet-5-7-high"}}}},
+		T3Models: []RunnerT3Model{
+			{Provider: "claudeAgent", ID: "claude-opus-5-7", Label: "Claude Opus 5.7"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteRunner(e.ctx, e.admin, r1.ID); err != nil {
+		t.Fatal(err)
+	}
+	var leftover int
+	if err := s.db.R.QueryRow(`SELECT count(*) FROM discovered_models WHERE runner_id = ?`, r1.ID).Scan(&leftover); err != nil {
+		t.Fatal(err)
+	}
+	if leftover != 0 {
+		t.Fatalf("DeleteRunner left %d discovered_models rows for runner %d", leftover, r1.ID)
+	}
+
+	// Register Bob's runner with no T3 manifest; SQLite reuses r1.ID.
+	r2, err := s.RegisterRunner(e.ctx, bob, RunnerRegistration{
+		Name: "bob-box",
+		CLIs: []RunnerCLI{{Name: "claude", SignedIn: &yes}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.ID != r1.ID {
+		t.Fatalf("expected SQLite to reuse runner id %d, got %d", r1.ID, r2.ID)
+	}
+	cat, err := s.ModelCatalog(e.ctx, bob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.T3) != 0 || len(cat.CLI) != 0 {
+		t.Fatalf("new runner inherited removed runner's models: T3=%+v CLI=%+v", cat.T3, cat.CLI)
+	}
+	if got := s.latestDiscoveredModelForProvider(e.ctx, bob.ID(), "cli", "antigravity", "sonnet"); got != "" {
+		t.Fatalf("latestDiscoveredModelForProvider leaked %q from removed runner", got)
+	}
+}
+
+// TestTrustSeedsDotDashCanonicalizationFastVariantsAndDistilledModels proves
+// c11551, c11552, and c11556.
+func TestTrustSeedsDotDashCanonicalizationFastVariantsAndDistilledModels(t *testing.T) {
+	trust := reviewerTrust{seeds: trustedReviewerSeeds, measured: map[string]bool{}}
+
+	// c11551: -high-fast is a fast variant, must not inherit seed trust or pool into grok-4.8.
+	if rec, seeded := trust.recordOf("cursor/grok-4.8-high-fast"); seeded || rec == "grok-4.8" {
+		t.Fatalf("recordOf(grok-4.8-high-fast) = (%q, %v), want unseeded non-pooled key", rec, seeded)
+	}
+	if trust.trusts("cursor/grok-4.8-high-fast") {
+		t.Fatal("grok-4.8-high-fast must not inherit seed trust")
+	}
+
+	// c11552: Claude dot and dash spellings share one trust record (both for seeds and newer versions).
+	dotRec, dotSeeded := trust.recordOf("anthropic/claude-opus-5.6")
+	dashRec, dashSeeded := trust.recordOf("claude-opus-5-6")
+	if !dotSeeded || !dashSeeded || dotRec != "claude-opus-5-6" || dotRec != dashRec {
+		t.Fatalf("dot/dash records diverged: dot=(%q,%v) dash=(%q,%v)", dotRec, dotSeeded, dashRec, dashSeeded)
+	}
+	if rec55, seeded55 := trust.recordOf("anthropic/claude-opus-5.5"); !seeded55 || rec55 != "claude-opus-5-5" {
+		t.Fatalf("recordOf(anthropic/claude-opus-5.5) = (%q, %v), want (claude-opus-5-5, true)", rec55, seeded55)
+	}
+	revoked := reviewerTrust{seeds: trustedReviewerSeeds, measured: map[string]bool{"claude-opus-5-6": false}}
+	if revoked.trusts("anthropic/claude-opus-5.6") {
+		t.Fatal("revoking claude-opus-5-6 must also revoke anthropic/claude-opus-5.6")
+	}
+
+	// c11556: Third-party distilled models containing a Claude family word must not inherit trust.
+	for _, thirdParty := range []string{
+		"qwen3-claude-5.6-opus-distilled",
+		"openrouter/qwen/qwen3-claude-5.6-opus-distilled",
+		"meta-llama-claude-opus-5-6",
+	} {
+		if trust.trusts(thirdParty) {
+			t.Errorf("third-party model %q falsely inherited frontier trust", thirdParty)
+		}
+	}
+}
+
+// TestRejecterModelJobAliasOnlyDowngradesWeakerEffortCandidate proves c11549:
+// when a runner job requested a bare alias with an effort ("sonnet" + "high"),
+// concrete session candidates with weaker effort or older version downgrade
+// consistently through the same effort comparison used at return time.
+func TestRejecterModelJobAliasOnlyDowngradesWeakerEffortCandidate(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	now := e.clockNow()
+	s.observeModel(e.ctx, "claude-sonnet-5-6", "t3", now.Add(-time.Hour))
+
+	makeActor := func(jobModel, jobEffort string, observed []string) *Actor {
+		t.Helper()
+		in, _ := json.Marshal(map[string]string{"cli": "claude", "model": jobModel, "effort": jobEffort})
+		res, err := s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, project_id, source, source_id, state, input, timeout, created_at) VALUES ('agent', ?, NULL, 'test', 0, 'running', ?, 60, ?)`,
+			e.admin.ID(), string(in), now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobID, _ := res.LastInsertId()
+		sres, err := s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, spawned_by_job, started_at, last_seen_at) VALUES (?, 'dev', ?, '', ?, ?, ?)`,
+			e.admin.ID(), "cli-"+t.Name()+time.Now().Format("150405.000000000"), jobID, now.UnixMilli(), now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessID, _ := sres.LastInsertId()
+		for i, m := range observed {
+			if _, err := s.db.W.Exec(`INSERT INTO session_observed(session_id, at, kind, value, source) VALUES (?, ?, 'model', ?, 'test')`,
+				sessID, now.UnixMilli()+int64(i), m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := *e.admin
+		a.Agent = "claude"
+		a.Session = sessID
+		a.RunnerJob = jobID
+		return &a
+	}
+
+	// Same version 5.6, weaker effort suffix -> must downgrade from high to medium.
+	got, err := rejecterModel(e.ctx, s.db.R, makeActor("sonnet", "high", []string{"claude-sonnet-5-6-medium"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Major != 5 || got.Minor != 6 || got.Effort != "medium" {
+		t.Fatalf("rejecterModel(sonnet high + 5-6-medium) = %+v, want sonnet 5.6 (medium)", got)
+	}
+
+	// Older version 5.5 + even weaker effort suffix 5.5-low -> must pick 5.5 (low).
+	got, err = rejecterModel(e.ctx, s.db.R, makeActor("sonnet", "high", []string{"claude-sonnet-5-5", "claude-sonnet-5-5-low"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Major != 5 || got.Minor != 5 || got.Effort != "low" {
+		t.Fatalf("rejecterModel(sonnet high + 5-5, 5-5-low) = %+v, want sonnet 5.5 (low)", got)
+	}
+
+	// Older version 5.5 with no suffix keeps the job's requested effort (high).
+	got, err = rejecterModel(e.ctx, s.db.R, makeActor("sonnet", "high", []string{"claude-sonnet-5-5"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Major != 5 || got.Minor != 5 || got.Effort != "high" {
+		t.Fatalf("rejecterModel(sonnet high + 5-5) = %+v, want sonnet 5.5 (high)", got)
+	}
+	_ = strength.TierMid
+}
+
+// TestPeriodicSafetyFallbackUsesDiscoveredAntigravitySonnet proves c11555:
+// periodicPrimaryChain, periodicVerifyChain, and tryFallbackPeriodicModel
+// raise Antigravity Sonnet safety fallbacks to the owner's newest discovered
+// Sonnet model instead of dispatching hardcoded claude-sonnet-5-5.
+func TestPeriodicSafetyFallbackUsesDiscoveredAntigravitySonnet(t *testing.T) {
+	ae := newAgentEnv(t)
+	s := ae.s
+	now := ae.clockNow()
+	yes := true
+
+	// Register an online Antigravity runner advertising a newer Sonnet (5.7).
+	if _, err := s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
+		Name: "ag-periodic",
+		CLIs: []RunnerCLI{{
+			Name:     assessorCLI,
+			SignedIn: &yes,
+			Models: []RunnerModel{
+				{ID: "gemini-4-neon-high", Label: "Gemini Neon"},
+				{ID: "claude-sonnet-5-7-high", Label: "Claude Sonnet 5.7"},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark Claude spent so periodicPrimaryChain and periodicVerifyChain append safety models.
+	s.auditSpent.noteUntil(now, now.Add(time.Hour), ae.admin.ID(), claudeCLI, "opus")
+	s.auditSpent.noteUntil(now, now.Add(time.Hour), ae.admin.ID(), claudeCLI, "haiku")
+
+	cfg := periodicreview.DefaultConfig()
+	cfg.Model = periodicreview.ModelChoice{CLI: claudeCLI, Model: "opus", Effort: "high"}
+	cfg.FallbackModels = nil
+	cfg.VerifyModel = periodicreview.ModelChoice{CLI: claudeCLI, Model: "haiku", Effort: "low"}
+
+	prim := s.periodicPrimaryChain(ae.ctx, ae.admin.ID(), ae.p.ID, cfg, now)
+	if !slices.ContainsFunc(prim, func(m periodicreview.ModelChoice) bool {
+		return m.CLI == assessorCLI && m.Model == "claude-sonnet-5-7" && m.Effort == "high"
+	}) {
+		t.Fatalf("periodicPrimaryChain missing discovered claude-sonnet-5-7: %+v", prim)
+	}
+	if slices.ContainsFunc(prim, func(m periodicreview.ModelChoice) bool { return m.Model == "claude-sonnet-5-5" }) {
+		t.Fatalf("periodicPrimaryChain still includes hardcoded claude-sonnet-5-5: %+v", prim)
+	}
+
+	ver := s.periodicVerifyChain(ae.ctx, ae.admin.ID(), ae.p.ID, cfg, now)
+	if !slices.ContainsFunc(ver, func(m periodicreview.ModelChoice) bool {
+		return m.CLI == assessorCLI && m.Model == "claude-sonnet-5-7" && m.Effort == "low"
+	}) {
+		t.Fatalf("periodicVerifyChain missing discovered claude-sonnet-5-7: %+v", ver)
+	}
+
+	// Exercise the periodic_review.go:1305 fallback call site directly:
+	// primary quota hold cleared mid-run after gemini-4-neon failed, so
+	// rec.Model is not in chain and tryFallbackPeriodicModel appends
+	// periodicSafetyModels and enqueues the discovered claude-sonnet-5-7 job.
+	if _, err := s.db.W.Exec(`DELETE FROM runners WHERE name != 'ag-periodic'`); err != nil {
+		t.Fatal(err)
+	}
+	s.auditSpent.clearCLI(ae.admin.ID(), claudeCLI)
+
+	snapJSON := `{"project_key":"` + ae.p.Key + `","captured_at":"2026-12-23T00:00:00Z"}`
+	failedLabel := (periodicreview.ModelChoice{CLI: assessorCLI, Model: periodicreview.DefaultModelName, Effort: periodicreview.DefaultModelEffort}).Label()
+	res, err := s.db.W.Exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, model, snapshot_json, started_at)
+		VALUES (?, 'daily', '2026-12-23', 'scheduled', 'running', 0, ?, ?, ?)`,
+		ae.p.ID, failedLabel, snapJSON, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, _ := res.LastInsertId()
+	rec := &periodicRunRecord{
+		ID:           runID,
+		ProjectID:    ae.p.ID,
+		Cadence:      "daily",
+		PeriodKey:    "2026-12-23",
+		Status:       periodicreview.StatusRunning,
+		Model:        failedLabel,
+		SnapshotJSON: snapJSON,
+	}
+	if !s.tryFallbackPeriodicModel(ae.ctx, rec, cfg, ae.admin.ID()) {
+		t.Fatal("tryFallbackPeriodicModel returned false, want queued fallback on discovered claude-sonnet-5-7")
+	}
+	var queuedInput string
+	if err := s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE source = ? AND source_id = ? ORDER BY id DESC LIMIT 1`,
+		periodicReviewSource, runID).Scan(&queuedInput); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(queuedInput, `"claude-sonnet-5-7"`) {
+		t.Fatalf("queued fallback periodic job input = %s, want discovered claude-sonnet-5-7", queuedInput)
 	}
 }

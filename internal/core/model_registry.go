@@ -484,11 +484,11 @@ func (s *Service) verifyAndLearnClaudePrice(ctx context.Context, model string, i
 	if canon == "" {
 		return
 	}
-	pb, list, err := s.loadPrices(ctx)
-	if err != nil || pb.isDeleted(canon) {
+	pb, _, err := s.loadPrices(ctx)
+	if err != nil {
 		return
 	}
-	matched, exact, ok := MatchModelPrice(list, canon)
+	matched, exact, ok := MatchModelPrice(pb.list, canon)
 	if exact || !ok {
 		return
 	}

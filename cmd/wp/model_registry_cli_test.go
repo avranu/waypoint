@@ -289,4 +289,22 @@ func TestBurnPricesRespectServerDeletions(t *testing.T) {
 	if p, basis := burnGuardPrice(prices, "claude-opus-5-7"); basis != burnFamily || p.Model != "claude-opus-5" {
 		t.Errorf("burnGuardPrice(claude-opus-5-7) = (%+v, basis=%d), want claude-opus-5 family fallback", p, basis)
 	}
+
+	// Deleting a shorter prefix (gpt-5) must not hide a more specific live row (gpt-5-mini) (c11553/c11554).
+	mixed := []burnPrice{
+		{Model: "gpt-5", Deleted: true},
+		{Model: "gpt-5-mini", Input: 0.25, Output: 2},
+	}
+	if p, basis := burnGuardPrice(mixed, "gpt-5"); basis != burnUnpriced || p != (burnPrice{}) {
+		t.Errorf("burnGuardPrice(gpt-5) = (%+v, basis=%d), want unpriced", p, basis)
+	}
+	if p, basis := burnGuardPrice(mixed, "gpt-5-20261222"); basis != burnUnpriced || p != (burnPrice{}) {
+		t.Errorf("burnGuardPrice(gpt-5-20261222) = (%+v, basis=%d), want unpriced", p, basis)
+	}
+	if p, basis := burnGuardPrice(mixed, "gpt-5-mini"); basis != burnListed || p.Model != "gpt-5-mini" || p.Output != 2 {
+		t.Errorf("burnGuardPrice(gpt-5-mini) = (%+v, basis=%d), want listed gpt-5-mini", p, basis)
+	}
+	if p, known := burnPriceKnown(mixed, "gpt-5-mini"); !known || p.Model != "gpt-5-mini" {
+		t.Errorf("burnPriceKnown(gpt-5-mini) = (%+v, %v), want (gpt-5-mini, true)", p, known)
+	}
 }

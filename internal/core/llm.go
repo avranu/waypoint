@@ -500,17 +500,11 @@ func (c *httpLLM) openaiModels(ctx context.Context, p *AIProvider) ([]AIModel, e
 		}
 		var price *ModelPrice
 		if m.PricePerMillion != nil && (m.PricePerMillion.Input > 0 || m.PricePerMillion.Output > 0) {
-			cw5 := m.PricePerMillion.CacheWrite
-			cw1 := 0.0
-			if cw5 > 0 && m.PricePerMillion.Input > 0 {
-				cw1 = m.PricePerMillion.Input * 2
-			}
 			price = &ModelPrice{
 				Model:        m.ID,
 				Input:        m.PricePerMillion.Input,
 				Output:       m.PricePerMillion.Output,
-				CacheWrite5m: cw5,
-				CacheWrite1h: cw1,
+				CacheWrite5m: m.PricePerMillion.CacheWrite,
 				CacheRead:    m.PricePerMillion.CacheRead,
 			}
 		} else if m.Pricing != nil {
@@ -519,17 +513,11 @@ func (c *httpLLM) openaiModels(ctx context.Context, p *AIProvider) ([]AIModel, e
 			if errIn == nil && errOut == nil && (inTok > 0 || outTok > 0) {
 				crTok, _ := strconv.ParseFloat(strings.TrimSpace(m.Pricing.InputCacheRead), 64)
 				cwTok, _ := strconv.ParseFloat(strings.TrimSpace(m.Pricing.InputCacheWrite), 64)
-				cw5 := cwTok * 1e6
-				cw1 := 0.0
-				if cw5 > 0 && inTok > 0 {
-					cw1 = inTok * 1e6 * 2
-				}
 				price = &ModelPrice{
 					Model:        m.ID,
 					Input:        inTok * 1e6,
 					Output:       outTok * 1e6,
-					CacheWrite5m: cw5,
-					CacheWrite1h: cw1,
+					CacheWrite5m: cwTok * 1e6,
 					CacheRead:    crTok * 1e6,
 				}
 			}
