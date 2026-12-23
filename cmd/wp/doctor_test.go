@@ -201,7 +201,7 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(home, ".gemini", "config", "hooks.json"))
 	t.Setenv("WP_GEMINI_SETTINGS", filepath.Join(home, ".gemini", "settings.json"))
 	t.Setenv("WP_CODEX_HOOKS", filepath.Join(home, ".codex", "hooks.json"))
-	t.Setenv("WP_OPENCODE_PLUGIN", filepath.Join(home, ".config", "opencode", "plugins", "waypoint.js"))
+	t.Setenv("WP_OPENCODE_PLUGIN", filepath.Join(home, ".config", "opencode", "plugins", "waypoint", "index.js"))
 	swapHookExe(t, "/opt/wp/bin/wp")
 
 	repo := initProtectedTestRepo(t)
@@ -245,8 +245,13 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	writeJSONFile(filepath.Join(repo, ".claude", "hooks", "protect_files.py"), "#!/usr/bin/env python3\n")
 	writeJSONFile(filepath.Join(repo, ".claude", "settings.json"),
 		`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"}]}]}}`)
+	writeJSONFile(filepath.Join(repo, ".agents", "hooks.json"),
+		`{"legacy":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"python3 .claude/hooks/protect_files.py"}]}]}}`)
 
 	driftOut := e.wp("doctor", "setup")
+	if !strings.Contains(driftOut, ".agents/hooks.json") {
+		t.Errorf("doctor missed legacy protect_files.py in Antigravity-format .agents/hooks.json:\n%s", driftOut)
+	}
 	for _, want := range []string{
 		"drifted legacy protect_files.py hook in " + filepath.Join(home, ".claude", "settings.json"),
 		"warn  legacy hook",
@@ -267,6 +272,7 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	_ = os.Remove(filepath.Join(home, ".claude", "hooks", "protect_files.py"))
 	_ = os.Remove(filepath.Join(repo, ".claude", "hooks", "protect_files.py"))
 	_ = os.Remove(filepath.Join(repo, ".claude", "settings.json"))
+	_ = os.Remove(filepath.Join(repo, ".agents", "hooks.json"))
 
 	claudeSettings := readSettings(t, filepath.Join(home, ".claude", "settings.json"))
 	if strings.Contains(claudeSettings, "protect_files.py") || !strings.Contains(claudeSettings, "hook run --harness claude --kind protected-diff") || !strings.Contains(claudeSettings, "my-custom-hook") {

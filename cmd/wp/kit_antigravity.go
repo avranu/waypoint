@@ -312,10 +312,21 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 		if !antigravitySkillReplaceable(dstDir) {
 			continue
 		}
-		synced = append(synced, s.name)
 		if checkOnly {
+			if _, hasMarker := os.Stat(filepath.Join(dstDir, antigravitySkillMarker)); hasMarker == nil {
+				meta := c.state.AntigravityKitSkills[s.name]
+				if meta != nil && (commit == "" || meta.Commit == commit) {
+					srcBody, sErr := os.ReadFile(filepath.Join(s.dir, "SKILL.md")) // #nosec G304 -- local kit skill source
+					dstBody, dErr := os.ReadFile(filepath.Join(dstDir, "SKILL.md")) // #nosec G304 -- user's Antigravity skills dir
+					if sErr == nil && dErr == nil && string(srcBody) == string(dstBody) {
+						continue
+					}
+				}
+			}
+			synced = append(synced, s.name)
 			continue
 		}
+		synced = append(synced, s.name)
 		if err := copySkillDir(s.dir, dstDir, s.plugin, commit); err != nil {
 			errs = append(errs, fmt.Errorf("antigravity skill %s: %w", s.name, err))
 			continue

@@ -90,16 +90,16 @@ func TestAllFiveHarnessesRegisteredAndParity(t *testing.T) {
 		case "XDG_CONFIG_HOME":
 			return "/alt/xdg"
 		case "WP_OPENCODE_PLUGIN":
-			return "/custom/oc/waypoint.js"
+			return "/custom/oc/waypoint/index.js"
 		}
 		return ""
 	}
 	for _, p := range []string{
 		"/alt/gemini-home/.gemini/settings.json",
 		"/alt/gemini-home/.gemini/hooks/guard.sh",
-		"/alt/xdg/opencode/plugins/waypoint.js",
-		"/custom/oc/waypoint.js",
-		"/repo/.opencode/plugins/waypoint.js",
+		"/alt/xdg/opencode/plugins/waypoint/index.js",
+		"/custom/oc/waypoint/index.js",
+		"/repo/.opencode/plugins/waypoint/index.js",
 		"/repo/opencode.json",
 		"/repo/opencode.jsonc",
 	} {
@@ -133,15 +133,16 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 		rawTool string
 		rawArgs string
 		want    string
-		check   string
+		checks  []string
 	}{
-		{"bash", `{"command":"rm -rf /tmp/x"}`, ToolBash, `"command":"rm -rf /tmp/x"`},
-		{"read", `{"filePath":"/repo/a.go","offset":10}`, ToolRead, `"file_path":"/repo/a.go"`},
-		{"write", `{"filePath":"/repo/b.go","content":"hi"}`, ToolWrite, `"file_path":"/repo/b.go"`},
-		{"edit", `{"filePath":"/repo/c.go","oldString":"a","newString":"b"}`, ToolEdit, `"file_path":"/repo/c.go"`},
-		{"apply_patch", `{"patchText":"*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch"}`, ToolEdit, `"file_path":"main.go"`},
-		{"task", `{"prompt":"check"}`, ToolAgent, `"prompt":"check"`},
-		{"question", `{"prompt":"ok?"}`, "AskUserQuestion", `"prompt":"ok?"`},
+		{"bash", `{"command":"rm -rf /tmp/x","workdir":"/home/u/other-repo","timeout":300000,"run_in_background":true}`, ToolBash, []string{`"command":"rm -rf /tmp/x"`, `"cwd":"/home/u/other-repo"`, `"timeout":300000`, `"run_in_background":true`}},
+		{"shell", `{"cmd":"ls","cwd":"/tmp/dir","background":true}`, ToolBash, []string{`"command":"ls"`, `"cwd":"/tmp/dir"`, `"run_in_background":true`}},
+		{"read", `{"filePath":"/repo/a.go","offset":10}`, ToolRead, []string{`"file_path":"/repo/a.go"`}},
+		{"write", `{"filePath":"/repo/b.go","content":"hi"}`, ToolWrite, []string{`"file_path":"/repo/b.go"`}},
+		{"edit", `{"filePath":"/repo/c.go","oldString":"a","newString":"b"}`, ToolEdit, []string{`"file_path":"/repo/c.go"`}},
+		{"apply_patch", `{"patchText":"*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch"}`, ToolEdit, []string{`"file_path":"main.go"`}},
+		{"task", `{"prompt":"check"}`, ToolAgent, []string{`"prompt":"check"`}},
+		{"question", `{"questions":[{"question":"Pick many","multiple":true,"options":[{"label":"A"},{"label":"B"}]}]}`, "AskUserQuestion", []string{`"multiSelect":true`}},
 	} {
 		payload, _ := json.Marshal(map[string]any{
 			"session_id":      "ses_test.1",
@@ -154,12 +155,18 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Decode(%s): %v", tc.rawTool, err)
 		}
-		if ev.ToolName != tc.want || !strings.Contains(string(ev.ToolInput), tc.check) {
-			t.Errorf("Decode(%s) = (%q, %s), want (%q, contains %q)", tc.rawTool, ev.ToolName, ev.ToolInput, tc.want, tc.check)
+		if ev.ToolName != tc.want {
+			t.Errorf("Decode(%s) tool = %q, want %q", tc.rawTool, ev.ToolName, tc.want)
+		}
+		for _, wantSub := range tc.checks {
+			if !strings.Contains(string(ev.ToolInput), wantSub) {
+				t.Errorf("Decode(%s) input = %s, want contains %q", tc.rawTool, ev.ToolInput, wantSub)
+			}
 		}
 	}
 
-	// Encode replies: PreToolUse deny, UserPromptSubmit StopTurn, PostToolUse context, Stop continue.
+	// Encode replies: PreToolUse deny, UserPromptSubmit StopTurn, PostToolUse context,
+	// Stop continue, and non-continuing Stop omits systemMessage (deferred by hook_dispatch.go).
 	if got := string(a.Encode(Reply{Event: EventPreToolUse, Decision: "deny", Reason: "protected"})); !strings.Contains(got, `"decision":"deny"`) || !strings.Contains(got, `"protected"`) {
 		t.Errorf("PreToolUse deny = %s", got)
 	}
@@ -172,10 +179,21 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	if got := string(a.Encode(Reply{Event: EventStop, Decision: "continue", Reason: "keep going"})); !strings.Contains(got, `"decision":"continue"`) {
 		t.Errorf("Stop continue = %s", got)
 	}
+	if got := string(a.Encode(Reply{Event: EventStop, SystemMessage: "protected diff"})); strings.Contains(got, "systemMessage") {
+		t.Errorf("non-continuing Stop must omit systemMessage to avoid double delivery, got %s", got)
+	}
 
-	// Install, idempotent reinstall, KeepNoPrompts, unmanaged refusal, and uninstall.
+	// Install, legacy loose waypoint.js cleanup, idempotent reinstall, KeepNoPrompts,
+	// symlink preservation (configTarget), unmanaged refusal, and uninstall.
 	dir := t.TempDir()
-	path := filepath.Join(dir, "plugins", "waypoint.js")
+	path := filepath.Join(dir, "plugins", "waypoint", "index.js")
+	legacyLoose := filepath.Join(dir, "plugins", "waypoint.js")
+	if err := os.MkdirAll(filepath.Dir(legacyLoose), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyLoose, []byte("// waypoint-opencode-hooks schema=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	dry, err := a.Install(path, InstallOpts{Exe: "/opt/wp", DryRun: true})
 	if err != nil || !dry.Changed || dry.Present {
 		t.Fatalf("dry install = %+v (%v)", dry, err)
@@ -187,30 +205,61 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	if err != nil || !res.Changed || !res.NoPrompts {
 		t.Fatalf("install = %+v (%v)", res, err)
 	}
+	if _, err := os.Stat(legacyLoose); !os.IsNotExist(err) {
+		t.Errorf("install should clean up legacy managed plugins/waypoint.js")
+	}
 	body := string(readFile(t, path))
 	for _, want := range []string{
 		"waypoint-opencode-hooks",
-		"export const WaypointHooks",
+		`import { execFile } from "node:child_process"`,
 		"export default {",
 		`id: "waypoint"`,
 		"setup: async (ctx)",
 		`ctx.tool.hook("execute.before"`,
 		`ctx.tool.hook("execute.after"`,
 		`ctx.session.hook("prompt"`,
+		`ctx.session.hook("context"`,
+		`ctx.session.hook("experimental.idle"`,
 		`ctx.shell.hook("create.before"`,
 		"ctx.event.subscribe",
-		"ctx.session.prompt",
-		"OPENCODE_SESSION_ID",
+		"ctx.session.synthetic",
+		"stop_hook_active",
 		"no_prompts=true",
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("generated waypoint.js missing %q:\n%s", want, body)
+			t.Errorf("generated waypoint/index.js missing %q:\n%s", want, body)
 		}
+	}
+	if strings.Contains(body, "execFileSync") || strings.Contains(body, "WaypointHooks") {
+		t.Errorf("generated plugin must not use blocking execFileSync or legacy 1.x WaypointHooks:\n%s", body)
 	}
 	// KeepNoPrompts preserves no_prompts=true on refresh.
 	re, err := a.Install(path, InstallOpts{Exe: "/opt/wp", KeepNoPrompts: true})
 	if err != nil || re.Changed || !re.Present || !re.NoPrompts {
 		t.Fatalf("reinstall = %+v (%v)", re, err)
+	}
+	// Symlink preservation via configTarget (c11408).
+	symDir := t.TempDir()
+	realTarget := filepath.Join(symDir, "dotfiles-waypoint.js")
+	linkPath := filepath.Join(symDir, "plugins", "waypoint", "index.js")
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realTarget, []byte("// waypoint-opencode-hooks schema=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realTarget, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if symRes, err := a.Install(linkPath, InstallOpts{Exe: "/opt/wp"}); err != nil || !symRes.Changed {
+		t.Fatalf("symlink install = %+v (%v)", symRes, err)
+	}
+	fi, err := os.Lstat(linkPath)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink was replaced instead of preserved: mode=%v err=%v", fi, err)
+	}
+	if !strings.Contains(string(readFile(t, realTarget)), "schema=3") {
+		t.Errorf("symlink target was not updated")
 	}
 	// Uninstall removes managed file.
 	un, err := a.Install(path, InstallOpts{Uninstall: true})
@@ -221,10 +270,13 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 		t.Fatalf("uninstall left file behind")
 	}
 	// Unmanaged file is never overwritten.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte("// user custom plugin\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Install(path, InstallOpts{Exe: "/opt/wp"}); err == nil {
-		t.Fatalf("expected error refusing to overwrite unmanaged waypoint.js")
+		t.Fatalf("expected error refusing to overwrite unmanaged waypoint/index.js")
 	}
 }

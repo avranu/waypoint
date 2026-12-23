@@ -353,7 +353,7 @@ func harnessUpstreamLimitation(a harness.Adapter) string {
 		if caps.DeferredContextHook {
 			parts = append(parts, "no passive Stop systemMessage (deferred to PreInvocation)")
 		} else {
-			parts = append(parts, "no passive Stop systemMessage (queued for next context)")
+			parts = append(parts, "no passive Stop systemMessage (deferred to next hook)")
 		}
 	}
 	if !caps.SubagentHooks && a.Name() != "antigravity" {
@@ -417,7 +417,7 @@ func settingsHasLegacyProtectFiles(path string) bool {
 	if json.Unmarshal(raw, &doc) != nil {
 		return false
 	}
-	return removeLegacyProtectFilesHooks(doc)
+	return removeLegacyProtectFilesHooks(doc) || harness.AntigravityHasLegacyProtectFiles(doc)
 }
 
 // checkGuardLog surfaces high recent claude-guard denial volume so false

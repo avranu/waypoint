@@ -253,7 +253,7 @@ func (c *cli) machineReport() machineReport {
 		}
 		if oc := harness.ByName("opencode"); oc != nil {
 			if p := oc.ConfigPath(home, os.Getenv); p != "" {
-				add(".config/opencode/plugins/waypoint.js", p)
+				add(".config/opencode/plugins/waypoint/index.js", p)
 			}
 		}
 	}

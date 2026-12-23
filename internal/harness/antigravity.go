@@ -357,6 +357,12 @@ func antigravityHasNoPrompts(entry any) bool {
 	return false
 }
 
+// AntigravityHasLegacyProtectFiles reports whether a parsed Antigravity-format
+// hooks.json document contains any retired protect_files.py hook command.
+func AntigravityHasLegacyProtectFiles(doc map[string]any) bool {
+	return antigravityHasLegacyProtectFiles(doc)
+}
+
 func antigravityHasLegacyProtectFiles(entry any) bool {
 	switch v := entry.(type) {
 	case map[string]any:

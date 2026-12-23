@@ -406,6 +406,17 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			autoMsgs = nil
 		}
 	}
+	if useT3Fallback {
+		// When falling back to T3 push delivery, never pass an invalid cli_id
+		// into MessageJob (checkRunnerInput rejects malformed non-empty cli_id)
+		// and ensure CLI is set so T3-only jobs always name a harness.
+		if cli != "" && !cliSessionRE.MatchString(cli) {
+			cli = ""
+		}
+		if cliName == "" {
+			cliName = "claude"
+		}
+	}
 	// Keep person words/decisions and automated news in separate batches so
 	// automated news never piggybacks on FromPerson=true and cannot lift a
 	// quota-guard stop or disarm the command guard (2902.1 / 2903.2).

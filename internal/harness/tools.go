@@ -39,7 +39,17 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 	case "bash", "shell":
 		if m != nil {
 			if cmd := firstString(m, "command", "cmd"); cmd != "" {
-				return "Bash", marshalToolInput(map[string]any{"command": cmd})
+				out := map[string]any{"command": cmd}
+				if cwd := firstString(m, "workdir", "cwd", "directory", "working_directory"); cwd != "" {
+					out["cwd"] = cwd
+				}
+				if t, ok := firstInt(m, "timeout"); ok && t > 0 {
+					out["timeout"] = t
+				}
+				if bg, ok := firstBool(m, "run_in_background", "background", "is_background"); ok && bg {
+					out["run_in_background"] = true
+				}
+				return "Bash", marshalToolInput(out)
 			}
 		}
 		return "Bash", rawArgs
@@ -96,10 +106,53 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 	case "task", "agent":
 		return "Agent", rawArgs
 	case "question":
-		return "AskUserQuestion", rawArgs
+		return "AskUserQuestion", normalizeOpenCodeQuestions(rawArgs)
 	default:
 		return rawTool, rawArgs
 	}
+}
+
+// normalizeOpenCodeQuestions translates OpenCode's question schema (multiple)
+// into Waypoint's canonical AskUserQuestion schema (multiSelect) while
+// preserving existing question fields and options.
+func normalizeOpenCodeQuestions(rawArgs json.RawMessage) json.RawMessage {
+	m := decodeMap(rawArgs)
+	if m == nil {
+		return rawArgs
+	}
+	rawQs, ok := m["questions"].([]any)
+	if !ok || len(rawQs) == 0 {
+		return rawArgs
+	}
+	changed := false
+	qs := make([]any, len(rawQs))
+	for i, item := range rawQs {
+		qm, ok := item.(map[string]any)
+		if !ok {
+			qs[i] = item
+			continue
+		}
+		cp := make(map[string]any, len(qm)+1)
+		for k, v := range qm {
+			cp[k] = v
+		}
+		if _, hasMS := cp["multiSelect"]; !hasMS {
+			if mult, ok := cp["multiple"].(bool); ok {
+				cp["multiSelect"] = mult
+				changed = true
+			}
+		}
+		qs[i] = cp
+	}
+	if !changed {
+		return rawArgs
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	out["questions"] = qs
+	return marshalCanonical(out, rawArgs)
 }
 
 func decodeMap(raw json.RawMessage) map[string]any {

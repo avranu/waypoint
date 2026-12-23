@@ -145,6 +145,9 @@ func discoverHarnessTranscripts(since time.Duration) []usageFile {
 	for _, f := range discoverCodexTranscripts(home) {
 		add(f)
 	}
+	for _, f := range discoverGeminiTranscripts(home) {
+		add(f)
+	}
 	out := make([]usageFile, len(picked))
 	for i, c := range picked {
 		out[i] = c.f
@@ -246,6 +249,52 @@ func discoverCodexTranscripts(home string) []usageFile {
 				Session: sanitizeTranscriptSession("codex-" + base),
 				Kind:    "codex",
 				FileKey: "codex/main.jsonl",
+			})
+			return nil
+		})
+	}
+	return out
+}
+
+func geminiTranscriptRoots(home string) []string {
+	var raw []string
+	if gemHome := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); gemHome != "" {
+		raw = append(raw, filepath.Join(filepath.Clean(gemHome), ".gemini", "tmp"))
+	}
+	if home != "" {
+		raw = append(raw, filepath.Join(home, ".gemini", "tmp"))
+	}
+	seen := map[string]bool{}
+	var roots []string
+	for _, r := range raw {
+		c := filepath.Clean(r)
+		if !seen[c] {
+			seen[c] = true
+			roots = append(roots, c)
+		}
+	}
+	return roots
+}
+
+func discoverGeminiTranscripts(home string) []usageFile {
+	var out []usageFile
+	for _, root := range geminiTranscriptRoots(home) {
+		if _, err := os.Stat(root); err != nil { // #nosec G703 -- user's local Gemini CLI tmp directory
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error { // #nosec G703 -- walking user's local Gemini CLI tmp directory
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".jsonl") {
+				return nil
+			}
+			base := strings.TrimSuffix(d.Name(), ".jsonl")
+			out = append(out, usageFile{
+				Path:    p,
+				Session: sanitizeTranscriptSession("gemini-" + base),
+				Kind:    "gemini-cli",
+				FileKey: "gemini-cli/main.jsonl",
 			})
 			return nil
 		})

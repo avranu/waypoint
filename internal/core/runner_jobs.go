@@ -536,9 +536,10 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			return n, "", nil, invalid("a message job's cli_id is invalid")
 		}
 		nonClaude := in.CLI != "" && in.CLI != "claude"
-		// A T3-backed message job (Claude or non-Claude) can be addressed by
-		// T3ThreadID alone when not compacting; non-T3 Claude jobs need CLIID.
-		if in.CLIID == "" && (in.T3ThreadID == "" || in.Compact) {
+		// A T3-backed message job with a named harness (Claude or non-Claude)
+		// can be addressed by T3ThreadID alone when not compacting; cli-less or
+		// non-T3 jobs require CLIID.
+		if in.CLIID == "" && (in.T3ThreadID == "" || in.Compact || in.CLI == "") {
 			return n, "", nil, invalid("a message job needs the session's id")
 		}
 		if nonClaude && in.T3ThreadID == "" && in.TmuxPane != "" && in.Cwd == "" {

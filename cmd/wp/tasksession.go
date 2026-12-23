@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 var startCmd = &command{
@@ -124,6 +126,9 @@ func (l taskLaunch) claudeArgs() []string {
 // a session an unattended one launches is unattended too.
 func (l taskLaunch) sessionEnv(base []string) []string {
 	drop := map[string]bool{"CLAUDE_ENV_FILE": true, "CLAUDE_PROJECT_DIR": true, "WAYPOINT_SESSION": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_TRANSCRIPT": true, "WP_TASK": true, "CLAUDECODE": true, "WP_FANOUT": true, "WP_BUDGET_USD": true, "WAYPOINT_PRESTART": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true, escalatedModelEnv: true}
+	for _, k := range harness.SessionEnvVars {
+		drop[strings.ToUpper(k)] = true
+	}
 	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")

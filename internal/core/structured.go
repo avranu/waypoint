@@ -2071,27 +2071,38 @@ func (s *Service) stageSessionDeliverable(ctx context.Context, x *AgentSession, 
 }
 
 // resolveLiveStageSession returns the deliverable session bound to stage,
-// falling back to the issue's newest live (or wakeable T3) session and
-// rebinding structured_stage_runs.session_id if the previously bound session
-// ended without a wakeable T3 thread (2525.7, WP-2671).
+// preferring any live session (EndedAt == nil) over an ended-turn T3 session
+// so a newer live session on the issue always wins over a closed T3 thread,
+// while still falling back to a wakeable T3 session when no live session exists
+// (2525.7, WP-2671).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
+	var boundEndedT3 *AgentSession
 	if stage.SessionID != nil && *stage.SessionID > 0 {
-		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && s.stageSessionDeliverable(ctx, x, now) {
-			return x
+		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil {
+			if x.EndedAt == nil {
+				return x
+			}
+			if s.stageSessionDeliverable(ctx, x, now) {
+				boundEndedT3 = x
+			}
 		}
 	}
 	var fallbackID int64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID).Scan(&fallbackID); err != nil || fallbackID == 0 {
-		// Fall back to a recent T3-backed session on the issue whose subprocess
-		// ended its turn while awaiting stage review (WP-2671).
+		// No live session on this issue: keep the bound wakeable T3 session if
+		// we have one, else fall back to the newest recent T3-backed session on
+		// the issue whose subprocess ended its turn while awaiting stage review (WP-2671).
+		if boundEndedT3 != nil {
+			return boundEndedT3
+		}
 		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND t3_thread_id != '' AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, now-sessionEndedAfter.Milliseconds()).Scan(&fallbackID); err != nil || fallbackID == 0 {
 			return nil
 		}
 	}
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
 	if err != nil || !s.stageSessionDeliverable(ctx, x, now) {
-		return nil
+		return boundEndedT3
 	}
 	if stage.ID > 0 {
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -2178,10 +2189,11 @@ func (s *Service) deliverStageMessage(ctx context.Context, iss *Issue, stage Str
 	// Immediately attempt delivery to an idle session (2465.1); repostQueuedNews
 	// retries if the session is currently busy or offline.
 	s.postToSession(ctx, sessionID, true)
-	// If the session is already idle (waiting for a push) and the message is still
-	// queued (e.g. no online runner with message_lane), notify the issue reporter
-	// so the stage does not stall silently (2547.3).
-	if x.State == SessionIdle && iss.Reporter.ID > 0 {
+	// If the session is already idle or an ended-turn T3 session (waiting for a
+	// push) and the message is still queued (e.g. no online runner with
+	// message_lane / t3_message), notify the issue reporter so the stage does
+	// not stall silently (2547.3).
+	if (x.State == SessionIdle || x.State == SessionEnded) && iss.Reporter.ID > 0 {
 		var stillQueued int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`, sessionID, stepKey).Scan(&stillQueued); err == nil && stillQueued > 0 {
 			s.notifyURL(ctx, iss.Reporter.ID, nil, NotifyAutopilot,
@@ -2373,13 +2385,31 @@ func (s *Service) canRunStageReview(ctx context.Context, actor *Actor, projectID
 		now := s.nowMS()
 		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, actor.Session), now); err == nil && x != nil {
 			authorModel = x.Model
-			// Non-Claude sessions without a push delivery target (no T3 thread
-			// and no tmux pane) cannot receive asynchronous stage handoffs when
-			// a turn ends, so fall back to one-shot instead of trapping them
-			// behind wp stage done (2547.3). Sessions with a T3 thread or tmux
-			// pane receive stage wakeups identically to Claude Code (WP-2682).
-			if cliPolledSession(x) && cleanT3ThreadID(x.T3ThreadID) == "" && cleanTmuxPane(x.TmuxPane) == "" {
-				return false, "CLI-polled session without T3 thread or tmux pane cannot receive asynchronous stage review handoffs"
+			// Non-Claude sessions without a reachable push delivery target (T3
+			// thread or tmux pane backed by an online runner with the matching
+			// delivery feature on that machine) cannot receive asynchronous
+			// stage handoffs when a turn ends, so fall back to one-shot instead
+			// of trapping them behind wp stage done (2547.3, WP-2682).
+			if cliPolledSession(x) {
+				t3 := cleanT3ThreadID(x.T3ThreadID)
+				pane := cleanTmuxPane(x.TmuxPane)
+				if t3 == "" && pane == "" {
+					return false, "CLI-polled session without T3 thread or tmux pane cannot receive asynchronous stage review handoffs"
+				}
+				if x.Machine != "" {
+					if !runnerOnline(ctx, s, actor.ID(), x.Machine) {
+						return false, "no online runner on " + x.Machine + " to deliver asynchronous stage review handoffs"
+					}
+					if r := s.runnerOnMachine(ctx, actor.ID(), x.Machine); r != nil {
+						need := FeatureTmuxMessage
+						if t3 != "" {
+							need = FeatureT3Message
+						}
+						if !r.Online || !slices.Contains(r.Features, need) {
+							return false, "the runner on " + x.Machine + " lacks " + need + " for asynchronous stage review handoffs"
+						}
+					}
+				}
 			}
 		}
 	}

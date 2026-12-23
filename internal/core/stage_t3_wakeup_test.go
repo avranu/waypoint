@@ -294,3 +294,157 @@ func TestMessageJobFeatureRoutingAndCLISessionREBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestStageWakeupEdgeCases covers c11397, c11398, c11399, c11406:
+//   - c11398: a newer live session on the same issue wins over an ended T3 session
+//   - c11397: reporter is notified when delivery to an ended T3 session stays queued
+//   - c11399: non-Claude tmux session without an online tmux_message runner is declined
+//   - c11406: ended Claude T3 session with an invalid cli_id still enqueues a valid MessageJob
+func TestStageWakeupEdgeCases(t *testing.T) {
+	a := newAPEnv(t)
+	e := a.env
+	attachTestRepo(t, e, a.p, "robin/app")
+	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Wakeup edge cases", Agent: "claude"})
+
+	// 1. c11398: newer live session wins over bound ended T3 session.
+	endedRes, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:      "SessionStart",
+		SessionID:  "cc-ended-t3",
+		Machine:    "box-1",
+		CLI:        "claude",
+		Cwd:        "/work/app",
+		T3ThreadID: "mcp:launch:oldthread1234",
+		At:         a.clockNow().UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionEnd",
+		SessionID: "cc-ended-t3",
+		Machine:   "box-1",
+		CLI:       "claude",
+		Cwd:       "/work/app",
+		At:        a.clockNow().Add(time.Second).UnixMilli(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	liveRes, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "cc-live-new",
+		Machine:   "box-1",
+		CLI:       "claude",
+		Cwd:       "/work/app",
+		At:        a.clockNow().Add(2 * time.Second).UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?)`, iss.ID, endedRes.Session, liveRes.Session); err != nil {
+		t.Fatal(err)
+	}
+	bound := endedRes.Session
+	picked := e.s.resolveLiveStageSession(e.ctx, iss.Issue, StructuredStageRun{SessionID: &bound})
+	if picked == nil || picked.ID != liveRes.Session {
+		t.Fatalf("resolveLiveStageSession picked %v, want newer live session %d", picked, liveRes.Session)
+	}
+
+	// 2. c11397: ended T3 session notifies reporter when postToSession cannot push (no runner).
+	iss2 := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Ended T3 stall notify", Agent: "claude"})
+	t3Only, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:      "SessionStart",
+		SessionID:  "cc-stall-t3",
+		Machine:    "offline-box",
+		CLI:        "claude",
+		Cwd:        "/work/app",
+		T3ThreadID: "mcp:launch:stallthread99",
+		At:         a.clockNow().UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionEnd",
+		SessionID: "cc-stall-t3",
+		Machine:   "offline-box",
+		CLI:       "claude",
+		Cwd:       "/work/app",
+		At:        a.clockNow().Add(time.Second).UnixMilli(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss2.ID, t3Only.Session); err != nil {
+		t.Fatal(err)
+	}
+	stallSID := t3Only.Session
+	e.s.deliverStageMessage(e.ctx, iss2.Issue, StructuredStageRun{SessionID: &stallSID, StageID: "plan"}, "revision needed", "stage:1:r1:revising")
+	var notifCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND title LIKE ?`, iss2.Reporter.ID, "%"+iss2.Key+"%").Scan(&notifCount); err != nil {
+		t.Fatal(err)
+	}
+	if notifCount == 0 {
+		t.Errorf("expected reporter notification when stage message remained queued for ended T3 session")
+	}
+
+	// 3. c11399: non-Claude tmux session with no online tmux_message runner is declined by canRunStageReview.
+	a.runner(a.admin, "audit-only-box", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit}
+		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+	})
+	tmuxRes, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "codex-tmux-1",
+		Machine:   "audit-only-box",
+		CLI:       "codex",
+		Cwd:       "/work/app",
+		TmuxPane:  "%42",
+		At:        a.clockNow().UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmuxActor := &Actor{User: e.admin.User, Agent: "openai/codex", Session: tmuxRes.Session}
+	if ok, why := e.s.canRunStageReview(e.ctx, tmuxActor, a.p.ID, "robin/app", stages.DefaultConfig().Stages); ok {
+		t.Errorf("expected canRunStageReview to decline tmux session without tmux_message runner, got ok=true")
+	} else if !strings.Contains(why, FeatureTmuxMessage) {
+		t.Errorf("canRunStageReview reason = %q, want mention of %s", why, FeatureTmuxMessage)
+	}
+
+	// 4. c11406: ended Claude T3 session with invalid cli_id still enqueues valid JobMessage.
+	a.runner(a.admin, "t3-good-box", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureT3Message, FeatureAudit}
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+	})
+	badCLIRes, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:      "SessionStart",
+		SessionID:  "cc-temp-valid",
+		Machine:    "t3-good-box",
+		CLI:        "claude",
+		Cwd:        "/work/app",
+		T3ThreadID: "mcp:launch:badcliid999",
+		At:         a.clockNow().UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET cli_id = 'bad cli id!', state = ?, ended_at = ? WHERE id = ?`, SessionEnded, a.clockNow().UnixMilli(), badCLIRes.Session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.storeMessage(e.ctx, badCLIRes.Session, "wake up", "stage:9:r1:revising", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore := len(a.jobs)
+	if !e.s.postToSession(e.ctx, badCLIRes.Session, true) {
+		t.Fatalf("postToSession failed for ended Claude T3 session with invalid cli_id")
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("expected 1 enqueued JobMessage, got %d", len(a.jobs)-jobsBefore)
+	}
+	var mj MessageJob
+	if err := json.Unmarshal(a.jobs[jobsBefore].Input, &mj); err != nil {
+		t.Fatal(err)
+	}
+	if mj.CLIID != "" || mj.CLI != "claude" || mj.T3ThreadID != "mcp:launch:badcliid999" {
+		t.Errorf("MessageJob = %+v, want empty CLIID, CLI=claude, T3ThreadID=mcp:launch:badcliid999", mj)
+	}
+}
