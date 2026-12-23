@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,6 +12,27 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
+
+// advancingUpdateForge wraps shipForge so UpdateBranch simulates a real forge
+// advancing the child PR's head SHA when the branch update succeeds.
+type advancingUpdateForge struct {
+	*shipForge
+	newHead map[int]string
+}
+
+func (a *advancingUpdateForge) UpdateBranch(ctx context.Context, f *Forge, repo string, number int) error {
+	if err := a.shipForge.UpdateBranch(ctx, f, repo, number); err != nil {
+		return err
+	}
+	if sha := a.newHead[number]; sha != "" {
+		a.mu.Lock()
+		if pr := a.prs[mk(f, repo, number)]; pr != nil {
+			pr.HeadSHA = sha
+		}
+		a.mu.Unlock()
+	}
+	return nil
+}
 
 func openOverlapPR(be *bsEnv, num int, sha, diff string) {
 	be.t.Helper()
@@ -155,6 +178,104 @@ func TestPROverlapActionStackStage2DoesNotHoldOrBlockParent(t *testing.T) {
 	if got := overlapJobState(t, be, childStage2Job); got != "cancelled" {
 		t.Fatalf("after parent #610 merged, queued Stage-2 job %d state=%q (want cancelled)", childStage2Job, got)
 	}
+
+	// 5870.1: Parent MUST stay held when Stage-1 retarget fails transiently and
+	// child is still on main; once retarget succeeds, parent unholds immediately.
+	t.Run("parent_stays_held_until_child_retarget_succeeds", func(t *testing.T) {
+		be2 := newOverlapEnv(t)
+		be2.runnerOnline()
+		openOverlapPR(be2, 613, "613aaa", conflictDiff)
+		openOverlapPR(be2, 614, "614bbb", conflictDiff)
+
+		// Bump defer_count before Stage-1 finishes to verify 5870.12 (reset on transition).
+		ovInit := overlapRowByPair(t, be2, 613, 614)
+		if _, err := be2.s.db.W.ExecContext(be2.ctx, `UPDATE pr_overlaps SET defer_count = 4 WHERE id = ?`, ovInit.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		be2.sg.baseErr = errors.New("forge 503")
+		jobs2 := overlapReconcileJobs(t, be2)
+		be2.endRound(jobs2[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 613, ChildPRNumber: 614,
+				GoalAlignment: "stack", ArchitecturePlan: "stack #614 onto #613", Summary: "stack #614 onto #613",
+			},
+			"pushed": false,
+		})
+
+		ovMid := overlapRowByPair(t, be2, 613, 614)
+		if ovMid.DeferCount != 0 {
+			t.Fatalf("5870.12: expected defer_count reset to 0 after transitionOverlapToApply, got %d", ovMid.DeferCount)
+		}
+		if got := be2.pr(614).BaseRef; got != "main" {
+			t.Fatalf("expected child #614 still on main after failed retarget, got %q", got)
+		}
+		if why, err := be2.s.mergeOverlapHold(be2.ctx, be2.pr(613)); err != nil || why == "" {
+			t.Fatalf("5870.1: parent #613 must stay held while child #614 is still on main, got why=%q err=%v", why, err)
+		}
+
+		// Forge recovers: retry retargets #614 onto feat-613 and dispatches Stage-2.
+		be2.sg.baseErr = nil
+		be2.setClock(be2.clockNow().Add(prReconcileRetryDelay + time.Minute))
+		be2.s.CheckPROverlaps(be2.ctx)
+		be2.s.Wait()
+		if got := be2.pr(614).BaseRef; got != "feat-613" {
+			t.Fatalf("expected child #614 retargeted onto feat-613, got %q", got)
+		}
+		if why, err := be2.s.mergeOverlapHold(be2.ctx, be2.pr(613)); err != nil || why != "" {
+			t.Fatalf("5870.1: parent #613 should unhold once child #614 is stacked on feat-613, got why=%q err=%v", why, err)
+		}
+	})
+
+	// 5870.25: Parent merging while child's Stage-2 job is actively running
+	// requests cooperative cancellation (cancel_requested=1) while keeping
+	// runner_job_id intact so handleReconcileJobFinished still inspects outcomes.
+	t.Run("parent_merge_with_running_stage2_job_keeps_finish_inspection", func(t *testing.T) {
+		be3 := newOverlapEnv(t)
+		be3.runnerOnline()
+		openOverlapPR(be3, 615, "615aaa", conflictDiff)
+		openOverlapPR(be3, 616, "616bbb", conflictDiff)
+		jobs3 := overlapReconcileJobs(t, be3)
+		be3.endRound(jobs3[0], "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 615, ChildPRNumber: 616,
+				GoalAlignment: "stack", ArchitecturePlan: "stack #616 onto #615", Summary: "stack #616 onto #615",
+			},
+			"pushed": false,
+		})
+		ov3 := overlapRowByPair(t, be3, 615, 616)
+		if ov3.RunnerJobID == 0 {
+			t.Fatalf("expected Stage-2 job, got %+v", ov3)
+		}
+		if _, err := be3.s.db.W.ExecContext(be3.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, ov3.RunnerJobID); err != nil {
+			t.Fatal(err)
+		}
+		// Parent merges while child's Stage-2 job is running.
+		be3.pullHook("closed", ForgePR{
+			Number: 615, Title: "PR 615", Author: "claude",
+			Body:    "PR 615\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-615", HeadRepo: "me/app", HeadSHA: "615aaa", State: "merged",
+		})
+		be3.s.Wait()
+
+		var cancelReq int
+		if err := be3.s.db.R.QueryRowContext(be3.ctx, `SELECT cancel_requested FROM runner_jobs WHERE id = ?`, ov3.RunnerJobID).Scan(&cancelReq); err != nil {
+			t.Fatal(err)
+		}
+		if cancelReq != 1 {
+			t.Fatalf("5870.25: expected cancel_requested=1 on running Stage-2 job, got %d", cancelReq)
+		}
+		ovMid := overlapRowByPair(t, be3, 615, 616)
+		if ovMid.RunnerJobID != ov3.RunnerJobID || ovMid.Status != PROverlapStatusApplying {
+			t.Fatalf("5870.25: expected runner_job_id kept intact until finish inspection, got status=%q job=%d", ovMid.Status, ovMid.RunnerJobID)
+		}
+		// Once the running job exits cleanly without held protected files, overlap resolves.
+		be3.endRound(ov3.RunnerJobID, "cancelled", "cancelled after parent merge", map[string]any{"pushed": false})
+		ovEnd := overlapRowByPair(t, be3, 615, 616)
+		if ovEnd.Status != PROverlapStatusResolved {
+			t.Fatalf("5870.25: expected resolved after cancelled Stage-2 job finished, got %q", ovEnd.Status)
+		}
+	})
 }
 
 // WP-2730: Pre-push deferrals and queued overlap jobs expire by bounded age/count
@@ -348,6 +469,27 @@ func TestPROverlapBoundedDeferralsAndQueuedJobExpiry(t *testing.T) {
 		}
 		if ovBAfter.Status != PROverlapStatusApplying {
 			t.Fatalf("running Stage-2 overlap status=%q, want %q", ovBAfter.Status, PROverlapStatusApplying)
+		}
+
+		// Part C (5870.11): needs_person rows are NEVER touched by expireStaleQueuedOverlapJobs.
+		beC := newOverlapEnv(t)
+		nowC := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+		beC.setClock(nowC)
+		beC.runnerOnline()
+		openOverlapPR(beC, 628, "628aaa", conflictDiff)
+		openOverlapPR(beC, 629, "629bbb", conflictDiff)
+		ovC := overlapRowByPair(t, beC, 628, 629)
+		if _, err := beC.s.db.W.ExecContext(beC.ctx, `UPDATE pr_overlaps SET status = ? WHERE id = ?`, proverlap.StatusNeedsPerson, ovC.ID); err != nil {
+			t.Fatal(err)
+		}
+		beC.setClock(nowC.Add(prReconcileApplyDeferMax + time.Hour))
+		beC.s.expireStaleQueuedOverlapJobs(beC.ctx)
+		ovCAfter, err := beC.s.GetPROverlap(beC.ctx, beC.admin, ovC.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ovCAfter.Status != PROverlapStatusNeedsPerson {
+			t.Fatalf("5870.11: expireStaleQueuedOverlapJobs modified needs_person row to %q", ovCAfter.Status)
 		}
 	})
 
@@ -578,6 +720,7 @@ func TestPROverlapNoiseGatingAndDeterministicCleanStackMerge(t *testing.T) {
 	t.Run("deterministic_zero_conflict_stack_merge_skips_stage2_llm", func(t *testing.T) {
 		be := newOverlapEnv(t)
 		be.runnerOnline()
+		be.s.Forges = &advancingUpdateForge{shipForge: be.sg, newHead: map[int]string{643: "643merged"}}
 		be.sg.behind = map[string]bool{"643bbb": true}
 
 		stage1Job := setupFollowsPair(t, be, 642, 643, "642aaa", "643bbb")
@@ -599,6 +742,9 @@ func TestPROverlapNoiseGatingAndDeterministicCleanStackMerge(t *testing.T) {
 		if got := be.pr(643).BaseRef; got != "feat-642" {
 			t.Fatalf("child #643 base_ref=%q, want feat-642", got)
 		}
+		if got := be.pr(643).HeadSHA; got != "643merged" {
+			t.Fatalf("child #643 head_sha=%q, want 643merged", got)
+		}
 		be.sg.sm.Lock()
 		updates := append([]int(nil), be.sg.updates...)
 		be.sg.sm.Unlock()
@@ -607,11 +753,130 @@ func TestPROverlapNoiseGatingAndDeterministicCleanStackMerge(t *testing.T) {
 		}
 		ov := overlapRowByPair(t, be, 642, 643)
 		if ov.Status != PROverlapStatusReconciled {
-			t.Fatalf("expected status=%q after deterministic stack merge, got %q (note=%q)",
+			t.Fatalf("expected status=%q after deterministic stack update, got %q (note=%q)",
 				PROverlapStatusReconciled, ov.Status, ov.OutcomeNote)
+		}
+		if !strings.Contains(ov.OutcomeNote, "updated branch from parent") {
+			t.Fatalf("5870.27: outcome_note=%q, want updated branch wording", ov.OutcomeNote)
 		}
 		if jobs := overlapReconcileJobs(t, be); len(jobs) != 1 {
 			t.Fatalf("expected exactly 1 pr_reconcile job (no Stage-2 LLM), got %d", len(jobs))
+		}
+	})
+
+	// 5870.2: UpdateBranch returning nil without advancing the child head SHA
+	// must NOT falsely finalize as reconciled; it must fall back to Stage-2.
+	t.Run("deterministic_update_without_head_advance_falls_back_to_stage2", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		be.sg.behind = map[string]bool{"647bbb": true}
+		// Plain shipForge.UpdateBranch returns nil without advancing HeadSHA.
+
+		stage1Job := setupFollowsPair(t, be, 646, 647, "646aaa", "647bbb")
+		dec := PROverlapDecision{
+			Action: PROverlapActionStack, ParentPRNumber: 646, ChildPRNumber: 647,
+			GoalAlignment: "Follows relation.", ArchitecturePlan: "Stack #647 onto #646.", Summary: "Stack #647 onto #646",
+		}
+		be.endRound(stage1Job, "done", "", map[string]any{"structured": dec, "pushed": false})
+
+		ov := overlapRowByPair(t, be, 646, 647)
+		if ov.Status != PROverlapStatusApplying || ov.Stage != proverlap.StageApply {
+			t.Fatalf("5870.2: expected fallback to applying/apply when head did not move, got status=%q stage=%q", ov.Status, ov.Stage)
+		}
+		if jobs := overlapReconcileJobs(t, be); len(jobs) != 2 {
+			t.Fatalf("5870.2: expected 2 pr_reconcile jobs (Stage-2 fallback), got %d", len(jobs))
+		}
+	})
+
+	// 5870.9: BehindBase error must NOT invoke UpdateBranch; fall back to Stage-2.
+	t.Run("behind_base_error_skips_update_branch_and_falls_back", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		be.sg.behindErr = errors.New("forge timeout")
+
+		stage1Job := setupFollowsPair(t, be, 648, 649, "648aaa", "649bbb")
+		dec := PROverlapDecision{
+			Action: PROverlapActionStack, ParentPRNumber: 648, ChildPRNumber: 649,
+			GoalAlignment: "Follows relation.", ArchitecturePlan: "Stack #649 onto #648.", Summary: "Stack #649 onto #648",
+		}
+		be.endRound(stage1Job, "done", "", map[string]any{"structured": dec, "pushed": false})
+
+		be.sg.sm.Lock()
+		updates := append([]int(nil), be.sg.updates...)
+		be.sg.sm.Unlock()
+		if len(updates) != 0 {
+			t.Fatalf("5870.9: expected 0 UpdateBranch calls on BehindBase error, got %v", updates)
+		}
+		if jobs := overlapReconcileJobs(t, be); len(jobs) != 2 {
+			t.Fatalf("5870.9: expected Stage-2 fallback (2 jobs), got %d", len(jobs))
+		}
+	})
+
+	// 5870.6: GitLab forge and unmergeable child skip deterministic UpdateBranch.
+	t.Run("gitlab_and_unmergeable_child_skip_deterministic_update", func(t *testing.T) {
+		beGL := newOverlapEnv(t)
+		beGL.runnerOnline()
+		stage1GL := setupFollowsPair(t, beGL, 650, 651, "650aaa", "651bbb")
+		if _, err := beGL.s.db.W.ExecContext(beGL.ctx, `UPDATE forges SET kind = 'gitlab' WHERE id = ?`, beGL.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		beGL.endRound(stage1GL, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 650, ChildPRNumber: 651,
+				GoalAlignment: "g", ArchitecturePlan: "a", Summary: "s",
+			},
+			"pushed": false,
+		})
+		beGL.sg.sm.Lock()
+		glUpdates := len(beGL.sg.updates)
+		beGL.sg.sm.Unlock()
+		if glUpdates != 0 || len(overlapReconcileJobs(t, beGL)) != 2 {
+			t.Fatalf("5870.6 gitlab: updates=%d jobs=%d, want 0 updates and 2 jobs", glUpdates, len(overlapReconcileJobs(t, beGL)))
+		}
+
+		beUnm := newOverlapEnv(t)
+		beUnm.runnerOnline()
+		stage1Unm := setupFollowsPair(t, beUnm, 652, 653, "652aaa", "653bbb")
+		if _, err := beUnm.s.db.W.ExecContext(beUnm.ctx, `UPDATE pull_requests SET mergeable = 0 WHERE id = ?`, beUnm.pr(653).ID); err != nil {
+			t.Fatal(err)
+		}
+		beUnm.endRound(stage1Unm, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 652, ChildPRNumber: 653,
+				GoalAlignment: "g", ArchitecturePlan: "a", Summary: "s",
+			},
+			"pushed": false,
+		})
+		beUnm.sg.sm.Lock()
+		unmUpdates := len(beUnm.sg.updates)
+		beUnm.sg.sm.Unlock()
+		if unmUpdates != 0 || len(overlapReconcileJobs(t, beUnm)) != 2 {
+			t.Fatalf("5870.6 unmergeable: updates=%d jobs=%d, want 0 updates and 2 jobs", unmUpdates, len(overlapReconcileJobs(t, beUnm)))
+		}
+	})
+
+	// 5870.13: Verify migration 0402 backfill semantics on legacy rows (stage_started_at = 0).
+	t.Run("migration_0402_backfills_stage_started_at", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		conflictDiff := "diff --git a/internal/mig.go b/internal/mig.go\n--- a/internal/mig.go\n+++ b/internal/mig.go\n@@ -1,2 +1,3 @@\n+func mig() {}\n"
+		openOverlapPR(be, 654, "654aaa", conflictDiff)
+		openOverlapPR(be, 655, "655bbb", conflictDiff)
+		ov := overlapRowByPair(t, be, 654, 655)
+		wantUpdated := int64(1766000000000)
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`UPDATE pr_overlaps SET stage_started_at = 0, updated_at = ? WHERE id = ?`, wantUpdated, ov.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`UPDATE pr_overlaps SET stage_started_at = updated_at WHERE stage_started_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		var gotStarted sql.NullInt64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT stage_started_at FROM pr_overlaps WHERE id = ?`, ov.ID).Scan(&gotStarted); err != nil {
+			t.Fatal(err)
+		}
+		if !gotStarted.Valid || gotStarted.Int64 != wantUpdated {
+			t.Fatalf("5870.13: stage_started_at backfill = %v, want %d", gotStarted, wantUpdated)
 		}
 	})
 

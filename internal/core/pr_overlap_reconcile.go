@@ -215,6 +215,7 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		if err := s.markOverlapResolvedCAS(ctx, snapshotOf(row), proverlap.StatusFailed, note); err != nil {
 			return err
 		}
+		s.log.InfoContext(ctx, "PR overlap deferral budget exhausted", "overlap", row.ID, "stage", row.Stage, "defer_count", row.DeferCount)
 		s.nudgeBabysit(row.LowPRID, false)
 		s.nudgeBabysit(row.HighPRID, false)
 		return nil
@@ -527,7 +528,7 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 			proverlap.StatusApplying, proverlap.StageApply, proverlap.ActionStack,
 			proverlap.StatusQueued, proverlap.StatusRunning, proverlap.StatusApplying,
 		)
-		// #nosec G202 -- guard is a fixed SQL fragment; values are bound
+		// #nosec G202 -- guard and overlapStackApplyParentSQL are fixed SQL fragments; values are bound
 		res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 			SET status = ?, target_pr_id = ?, runner_job_id = ?, context_summary = ?,
 			    attempts = attempts + 1, defer_count = 0, next_retry_at = NULL, outcome_note = '', updated_at = ?
@@ -538,18 +539,8 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 			      JOIN pull_requests h2 ON h2.id = o2.high_pr_id
 			      WHERE o2.id != ?
 			        AND (
-			            (o2.low_pr_id IN (?, ?) AND NOT (
-			                o2.status = ? AND o2.stage = ? AND o2.action = ?
-			                AND o2.parent_pr_id = o2.low_pr_id
-			                AND o2.child_pr_id IS NOT NULL AND o2.child_pr_id != o2.low_pr_id
-			                AND coalesce(o2.target_pr_id, o2.child_pr_id, 0) != o2.low_pr_id
-			            ))
-			            OR (o2.high_pr_id IN (?, ?) AND NOT (
-			                o2.status = ? AND o2.stage = ? AND o2.action = ?
-			                AND o2.parent_pr_id = o2.high_pr_id
-			                AND o2.child_pr_id IS NOT NULL AND o2.child_pr_id != o2.high_pr_id
-			                AND coalesce(o2.target_pr_id, o2.child_pr_id, 0) != o2.high_pr_id
-			            ))
+			            (o2.low_pr_id IN (?, ?) AND NOT `+overlapStackApplyParentSQL("o2", "l2", "h2")+`)
+			            OR (o2.high_pr_id IN (?, ?) AND NOT `+overlapStackApplyParentSQL("o2", "h2", "l2")+`)
 			        )
 			        AND o2.runner_job_id IS NOT NULL
 			        AND o2.status IN (?, ?, ?)
@@ -945,21 +936,37 @@ func (s *Service) tryDeterministicStackMergeLocked(ctx context.Context, row *prO
 	}
 
 	_, behind, berr := up.BehindBase(ctx, f, childPR.Repo, parentPR.HeadRef, childPR.HeadSHA)
-	if berr != nil || behind {
+	if berr != nil {
+		releasePRLocks()
+		s.log.InfoContext(ctx, "deterministic stack branch update skipped on BehindBase error; falling back to stage-2 agent",
+			"overlap", row.ID, "parent", parentPR.Number, "child", childPR.Number, "err", berr)
+		return false, nil
+	}
+	if behind {
 		if uerr := up.UpdateBranch(ctx, f, childPR.Repo, childPR.Number); uerr != nil {
 			releasePRLocks()
-			s.log.InfoContext(ctx, "deterministic stack merge fell back to stage-2 agent", "overlap", row.ID, "parent", parentPR.Number, "child", childPR.Number, "err", uerr)
+			s.log.InfoContext(ctx, "deterministic stack branch update fell back to stage-2 agent", "overlap", row.ID, "parent", parentPR.Number, "child", childPR.Number, "err", uerr)
 			return false, nil
 		}
 	}
 	releasePRLocks()
 
-	if berr != nil || behind {
+	if behind {
 		s.refreshFromForge(ctx, childPR.ID)
 	}
 	freshChild, ferr := s.prByID(ctx, s.db.R, childPR.ID)
 	if ferr != nil || freshChild.BaseRef != parentPR.HeadRef {
 		return false, nil
+	}
+	if behind {
+		headMoved := freshChild.HeadSHA != "" && !sameSHA(freshChild.HeadSHA, childPR.HeadSHA)
+		_, stillBehind, berr2 := up.BehindBase(ctx, f, freshChild.Repo, parentPR.HeadRef, freshChild.HeadSHA)
+		if !headMoved || (berr2 == nil && stillBehind) {
+			s.log.InfoContext(ctx, "deterministic stack branch update did not advance child head; falling back to stage-2 agent",
+				"overlap", row.ID, "parent", parentPR.Number, "child", childPR.Number,
+				"old_head", childPR.HeadSHA, "new_head", freshChild.HeadSHA, "still_behind", stillBehind, "behind_err", berr2)
+			return false, nil
+		}
 	}
 	dec := row.Decision
 	if dec == nil {
@@ -970,8 +977,13 @@ func (s *Service) tryDeterministicStackMergeLocked(ctx context.Context, row *prO
 			Summary:        fmt.Sprintf("Stack #%d onto #%d", childPR.Number, parentPR.Number),
 		}
 	}
-	outcomeNote := fmt.Sprintf("stacked #%d onto #%d (retargeted base to %s) and merged cleanly", childPR.Number, parentPR.Number, parentPR.HeadRef)
+	outcomeNote := fmt.Sprintf("stacked #%d onto #%d (retargeted base to %s; branch already up to date)", childPR.Number, parentPR.Number, parentPR.HeadRef)
+	if behind {
+		outcomeNote = fmt.Sprintf("stacked #%d onto #%d (retargeted base to %s) and updated branch from parent", childPR.Number, parentPR.Number, parentPR.HeadRef)
+	}
 	if s.finalizeReconciliationCAS(ctx, f, projectID, snap, 0, prA, prB, dec, proverlap.StatusReconciled, parentPR.ID, childPR.ID, 0, 0, 0, childPR.ID, "", outcomeNote, true) {
+		s.log.InfoContext(ctx, "deterministic stack branch update reconciled overlap",
+			"overlap", row.ID, "parent", parentPR.Number, "child", childPR.Number, "updated", behind)
 		if freshChild.HeadSHA != "" && !sameSHA(freshChild.HeadSHA, childPR.HeadSHA) {
 			s.syncOverlapHeadSHA(ctx, row.ID, childPR.ID, childPR.HeadSHA)
 		}
@@ -995,6 +1007,7 @@ func (s *Service) deferOverlapPreEnqueueCAS(ctx context.Context, row *prOverlapR
 		err := s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
 			fmt.Sprintf("reconciliation deferral budget exhausted (%s)", excerpt(note, 250)))
 		if err == nil {
+			s.log.InfoContext(ctx, "PR overlap deferral budget exhausted", "overlap", row.ID, "stage", row.Stage, "defer_count", row.DeferCount+1, "reason", excerpt(note, 120))
 			s.nudgeBabysit(row.LowPRID, false)
 			s.nudgeBabysit(row.HighPRID, false)
 		}

@@ -156,19 +156,40 @@ func overlapDeferralExpired(r *prOverlapRow, now time.Time) bool {
 	return !started.IsZero() && !now.Before(started.Add(maxAge))
 }
 
-// overlapIsStackApplyParent reports whether prID is only the read-only parent
-// of a Stage-2 ActionStack apply row (which mutates child_pr_id, never
-// parent_pr_id). Holding or serializing the parent behind its child's Stage-2
-// integration inverts merge-line priority (WP-2730).
-func overlapIsStackApplyParent(r *prOverlapRow, prID int64) bool {
-	return r != nil && prID != 0 &&
+// overlapIsStackApplyParent reports whether pr is only the read-only parent
+// of an already-stacked Stage-2 ActionStack apply row (other.BaseRef == pr.HeadRef).
+// Before retargeting succeeds, the parent stays held (bounded by the Stage-2
+// deferral cap); once stacked, Stage-2 mutates only child_pr_id, never
+// parent_pr_id (WP-2730).
+func overlapIsStackApplyParent(r *prOverlapRow, pr, other *PullRequest) bool {
+	return r != nil && pr != nil && other != nil && pr.ID != 0 &&
 		r.Status == proverlap.StatusApplying &&
 		r.Stage == proverlap.StageApply &&
 		r.Action == proverlap.ActionStack &&
-		r.ParentPRID == prID &&
-		r.ChildPRID != 0 &&
-		r.ChildPRID != prID &&
-		overlapStage2TargetID(r) != prID
+		r.ParentPRID == pr.ID &&
+		r.ChildPRID == other.ID &&
+		r.ChildPRID != pr.ID &&
+		overlapStage2TargetID(r) != pr.ID &&
+		pr.HeadRef != "" &&
+		other.BaseRef == pr.HeadRef
+}
+
+// overlapStackApplyParentSQL returns the SQL predicate matching an
+// already-stacked Stage-2 ActionStack apply row where parentAlias is only the
+// read-only parent of childAlias (args: StatusApplying, StageApply, ActionStack).
+func overlapStackApplyParentSQL(ovAlias, parentAlias, childAlias string) string {
+	return fmt.Sprintf(`(%s.status = ? AND %s.stage = ? AND %s.action = ?
+		AND %s.parent_pr_id = %s.id
+		AND %s.child_pr_id = %s.id
+		AND %s.child_pr_id != %s.id
+		AND coalesce(%s.target_pr_id, %s.child_pr_id, 0) != %s.id
+		AND %s.head_ref != '' AND %s.base_ref = %s.head_ref)`,
+		ovAlias, ovAlias, ovAlias,
+		ovAlias, parentAlias,
+		ovAlias, childAlias,
+		ovAlias, parentAlias,
+		ovAlias, ovAlias, parentAlias,
+		parentAlias, childAlias, parentAlias)
 }
 
 func overlapPRReadyForLine(pr *PullRequest) bool {
@@ -990,8 +1011,11 @@ func (s *Service) ensureOverlapEscalationRequestLocked(ctx context.Context, over
 		return
 	}
 	// Do not re-file if the row no longer actually holds either PR.
-	if overlapHoldReason(cur, prA, prB) == "" && overlapHoldReason(cur, prB, prA) == "" {
-		return
+	nowTime := s.now()
+	if whyA, _ := overlapHoldReasonAt(cur, prA, prB, nowTime); whyA == "" {
+		if whyB, _ := overlapHoldReasonAt(cur, prB, prA, nowTime); whyB == "" {
+			return
+		}
 	}
 	projectID, err := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
 	if err != nil || projectID == 0 {
@@ -1084,25 +1108,21 @@ func (s *Service) openPRIDsForIssue(ctx context.Context, issueID int64) []int64 
 func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverlap.Record, int) {
 	var overlapID int64
 	var otherNum int
+	// #nosec G202 -- overlapStackApplyParentSQL uses fixed table aliases; values are bound
 	err := s.db.R.QueryRowContext(ctx, `SELECT o.id, other.number FROM pr_overlaps o
+		JOIN pull_requests cur ON cur.id = ?
 		JOIN pull_requests other ON other.id = CASE WHEN o.low_pr_id = ? THEN o.high_pr_id ELSE o.low_pr_id END
 		WHERE (o.low_pr_id = ? OR o.high_pr_id = ?)
 		  AND o.runner_job_id IS NOT NULL
 		  AND o.status IN (?, ?, ?)
-		  AND NOT (
-		      o.status = ? AND o.stage = ? AND o.action = ?
-		      AND o.parent_pr_id = ?
-		      AND o.child_pr_id IS NOT NULL AND o.child_pr_id != ?
-		      AND coalesce(o.target_pr_id, o.child_pr_id, 0) != ?
-		  )
+		  AND NOT `+overlapStackApplyParentSQL("o", "cur", "other")+`
 		  AND other.state IN ('open', 'draft')
 		  AND other.outside = 0
 		  AND other.superseded_at IS NULL
 		ORDER BY o.updated_at DESC, o.id DESC LIMIT 1`,
-		prID, prID, prID,
+		prID, prID, prID, prID,
 		proverlap.StatusQueued, proverlap.StatusRunning, proverlap.StatusApplying,
-		proverlap.StatusApplying, proverlap.StageApply, proverlap.ActionStack,
-		prID, prID, prID).Scan(&overlapID, &otherNum)
+		proverlap.StatusApplying, proverlap.StageApply, proverlap.ActionStack).Scan(&overlapID, &otherNum)
 	if err != nil {
 		return nil, 0
 	}
@@ -1113,19 +1133,14 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 	return &r.Record, otherNum
 }
 
-// overlapHoldReason is the single source of truth for whether overlap row r
-// currently holds pr from auto-merging, given pr (already verified eligible)
-// and its sibling PR other (which may be merged/closed).
+// overlapHoldReasonAt is the single source of truth for whether overlap row r
+// currently holds pr from auto-merging at time now, given pr (already verified
+// eligible) and its sibling PR other (which may be merged/closed).
 //
 // Keeping every hold rule in one Go function (paired directly with
 // reconcileStaleOverlapRow) eliminates the multi-branch SQL/Go drift that
 // previously dropped holds on Stage-2 partial protected-file escalations,
 // Stage-2 clean escalations on stacked PRs, and pushed-stack retargets.
-func overlapHoldReason(r *prOverlapRow, pr, other *PullRequest) string {
-	why, _ := overlapHoldReasonAt(r, pr, other, time.Time{})
-	return why
-}
-
 func overlapHoldReasonAt(r *prOverlapRow, pr, other *PullRequest, now time.Time) (string, *time.Time) {
 	if r == nil || !prEligibleForOverlap(pr) {
 		return "", nil
@@ -1233,9 +1248,9 @@ func overlapHoldReasonAt(r *prOverlapRow, pr, other *PullRequest, now time.Time)
 			}
 			return "", nil
 		default:
-			// Parent-PR unblocking: a Stage-2 ActionStack apply mutates only
-			// child_pr_id, never parent_pr_id (WP-2730).
-			if overlapIsStackApplyParent(r, pr.ID) {
+			// Parent-PR unblocking: once the child is retargeted onto parent's head,
+			// Stage-2 ActionStack apply mutates only child_pr_id, never parent_pr_id (WP-2730).
+			if overlapIsStackApplyParent(r, pr, other) {
 				return "", nil
 			}
 			// While a Stage-2 push job is actively running or awaiting finish
@@ -2136,9 +2151,14 @@ func (s *Service) expireStaleQueuedOverlapJobs(ctx context.Context) {
 	var list []staleQueuedJob
 	for rows.Next() {
 		var item staleQueuedJob
-		if rows.Scan(&item.id, &item.jobID, &item.status, &item.stage, &item.lowID, &item.highID) == nil {
-			list = append(list, item)
+		if serr := rows.Scan(&item.id, &item.jobID, &item.status, &item.stage, &item.lowID, &item.highID); serr != nil {
+			s.log.WarnContext(ctx, "scan stale queued PR overlap job", "err", serr)
+			continue
 		}
+		list = append(list, item)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		s.log.WarnContext(ctx, "iterate stale queued PR overlap jobs", "err", rerr)
 	}
 	_ = rows.Close()
 	const why = "PR overlap reconciliation timed out waiting in runner queue"
@@ -2194,6 +2214,7 @@ func (s *Service) expireStaleQueuedOverlapJobs(ctx context.Context) {
 			continue
 		}
 		if committed {
+			s.log.InfoContext(ctx, "expired stale queued PR overlap job", "overlap", item.id, "job", item.jobID, "stage", item.stage)
 			s.kickRunners()
 			s.nudgeBabysit(item.lowID, false)
 			s.nudgeBabysit(item.highID, false)
