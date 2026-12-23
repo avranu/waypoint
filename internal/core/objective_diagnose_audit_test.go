@@ -150,11 +150,11 @@ func TestObjectiveDiagnoseDoneBeforeTakenSaysTake(t *testing.T) {
 	o.s.Wait()
 	done := "Done"
 	_, err := o.s.UpdateIssue(o.ctx, o.ag, task.Key, IssuePatch{Status: &done})
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it first (wp next "+task.Key+")") {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it (`wp next "+task.Key+"`)") {
 		t.Fatalf("closing a diagnose round no one holds: %v", err)
 	}
 	_, err = o.s.AgentDone(o.ctx, o.ag, task.Key, AgentDoneInput{})
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it first (wp next "+task.Key+")") {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it (`wp next "+task.Key+"`)") {
 		t.Fatalf("wp done on a diagnose round no one holds: %v", err)
 	}
 }
