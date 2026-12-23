@@ -264,7 +264,7 @@ func TestDelegationPolicyLearns(t *testing.T) {
 	if s.Done != 40 || s.DoneIn14 != 40 || s.CostMedian <= 0 || byArm[delegArmManager].Done != 0 {
 		t.Errorf("figures: %+v", s.DelegationFigures)
 	}
-	if out := rep.String(); !strings.Contains(out, delegArmScouts) || !strings.Contains(out, "out:") || !strings.Contains(out, "worse") {
+	if out := rep.String(); !strings.Contains(out, delegArmScouts) || !strings.Contains(out, "out: worse than nothing said") {
 		t.Errorf("report text:\n%s", out)
 	}
 }
@@ -296,7 +296,7 @@ func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
 	if clPol.blocked[delegArmManager] != "" {
 		t.Fatalf("claude manager wrongly blocked by antigravity rows: %q", clPol.blocked[delegArmManager])
 	}
-	if !strings.Contains(agPol.blocked[delegArmManager], "14") || !strings.Contains(agPol.blocked[delegArmManager], "done") {
+	if !strings.Contains(agPol.blocked[delegArmManager], "not done in 14 days") {
 		t.Fatalf("antigravity manager should be blocked by the 14-day done gate: %v", agPol.blocked)
 	}
 	if cxPol.blocked[delegArmManager] != "" || cxPol.measured != 0 {
@@ -323,7 +323,7 @@ func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
 	if agArms[delegArmManager].Share != 0 || agArms[delegArmManager].Measured != 40 || agArms[delegArmManager].Done != 0 {
 		t.Errorf("antigravity report wrong: %+v", agArms[delegArmManager])
 	}
-	if txt := rep.String(); !strings.Contains(txt, "antigravity") {
+	if txt := rep.String(); !strings.Contains(txt, "Harness: antigravity") {
 		t.Errorf("report String() missing antigravity section:\n%s", txt)
 	}
 }

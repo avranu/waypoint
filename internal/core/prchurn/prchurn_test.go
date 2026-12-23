@@ -378,7 +378,7 @@ func TestJobHunt376RegressionFixture(t *testing.T) {
 	}
 
 	revSection := RenderReviewerSection(rep, []string{"internal/application/extract.go"})
-	for _, want := range []string{rep.HotFiles[0].Path, "heuristic-churn"} {
+	for _, want := range []string{rep.HotFiles[0].Path, "heuristic-churn", "STOP posting incremental P3", "P1/P2"} {
 		if !strings.Contains(revSection, want) {
 			t.Errorf("reviewer section missing %q:\n%s", want, revSection)
 		}
@@ -388,7 +388,7 @@ func TestJobHunt376RegressionFixture(t *testing.T) {
 	if !rep.Tripped || assessor == "" {
 		t.Fatalf("expected non-empty assessor section when rep.Tripped=%v", rep.Tripped)
 	}
-	for _, want := range []string{"proseRE", "wp pr diagnose 376"} {
+	for _, want := range []string{"ARCHITECTURAL CHURN ESCALATION", "proseRE", "Chronological finding timeline", "wp pr diagnose 376"} {
 		if !strings.Contains(assessor, want) {
 			t.Errorf("assessor section missing %q:\n%s", want, assessor)
 		}

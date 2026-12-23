@@ -55,13 +55,8 @@ func TestShipNeverStopsRetryingInSilence(t *testing.T) {
 			if bp == nil || bp.ShipStop == "" {
 				t.Fatalf("the ship stopped being retried without ending the round: %+v", bp)
 			}
-			var stopNotified int
-			if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications n JOIN work_log w ON w.id = ? WHERE n.user_id = ? AND n.kind = ? AND n.body = w.body`,
-				r1, e.admin.User.ID, NotifyAutopilot).Scan(&stopNotified); err != nil {
-				t.Fatal(err)
-			}
-			if stopNotified != 1 {
-				t.Fatalf("expected 1 notification matching the round's stop record, got %d", stopNotified)
+			if n := e.notified("gave up") + e.notified("stopped trying"); n != 1 {
+				t.Fatalf("the person was told %d times", n)
 			}
 			e.g.createErr = nil
 			if res, err := e.ship(e.task.Key, ShipAuto); err != nil || (res.Held == "" && res.Pull == nil) {

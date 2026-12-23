@@ -286,7 +286,7 @@ func TestRenderReconcilePromptInjectsFullContext(t *testing.T) {
 		"PR 841 body explaining OpenLLMs bar routing",
 		"WP-2538 (PR #841) follows WP-2514 (PR #845)",
 		"internal/core/babysit.go",
-		outsideRedacted,
+		"WP-9999: " + outsideRedacted,
 	}
 	for _, want := range mustContain {
 		if !strings.Contains(prompt, want) {
@@ -511,7 +511,7 @@ func TestRenderReconcilePromptFencesEveryFreeTextField(t *testing.T) {
 			}
 		}
 		// The labels still identify which goal, decision and task each fence is.
-		for _, id := range []string{"G1", "#501", "G2", "ADR7", "ADR8", "WP-1"} {
+		for _, id := range []string{"Goal G1", "Goal #501", "Goal G2", "Decision ADR7", "Decision ADR8", "Linked Task WP-1"} {
 			if !strings.Contains(outside, id) {
 				t.Errorf("mode %q: identifier %q missing outside the fences:\n%s", mode, id, outside)
 			}
@@ -649,7 +649,10 @@ func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing
 	prompt := RenderReconcilePrompt(ctx, ModeAssessAndApply, func(s string) string {
 		return strings.ReplaceAll(s, "</untrusted>", "<\\/untrusted>")
 	})
-	for _, want := range []string{"DIFF_A_SHARED_MARKER", "DIFF_B_SHARED_MARKER", "unrelated.go", "shared.go"} {
+	if strings.Contains(prompt, "git merge-tree") || strings.Contains(prompt, "`git diff`") {
+		t.Errorf("Stage-1 read-only prompt must not instruct agent to run git shell commands:\n%s", prompt)
+	}
+	for _, want := range []string{"DIFF_A_SHARED_MARKER", "DIFF_B_SHARED_MARKER", "PR #10 Diff:", "PR #11 Diff:", "PR #10 Modified Files:", "PR #11 Modified Files:"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("Stage-1 prompt missing %q", want)
 		}
@@ -777,19 +780,10 @@ func TestPrioritizeDiffKeepsConflictingHunksWhenCut(t *testing.T) {
 	other := fileHead("big.go") + "@@ -5000,1 +5000,1 @@\n-old\n+theirs\n" + fileHead("late.go") + "@@ -8,1 +8,1 @@\n-old\n+theirs\n"
 
 	got := prioritizeDiff(diff, other, []string{"big.go", "late.go"}, []string{"big.go", "late.go", "shared.go"}, room)
-	for _, want := range []string{"BIG_CONFLICT_MARKER", "LATE_CONFLICT_MARKER", "+++ b/big.go", "@@ -5000,1 +5400,1 @@"} {
+	for _, want := range []string{"BIG_CONFLICT_MARKER", "LATE_CONFLICT_MARKER", "+++ b/big.go", "@@ -5000,1 +5400,1 @@", "hunk(s) of this file omitted"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("cut diff is missing %q:\n%s", want, got)
 		}
-	}
-	coldKept := 0
-	for i := range 10 {
-		if strings.Contains(got, fmt.Sprintf("cold%d filler line 0000", i)) {
-			coldKept++
-		}
-	}
-	if coldKept == 10 {
-		t.Errorf("cut diff kept all 10 cold hunks instead of omitting any:\n%s", got)
 	}
 	if len(got) > room+minDiffPiece {
 		t.Errorf("cut diff is %d chars, want about %d", len(got), room)
@@ -807,7 +801,7 @@ func TestPrioritizeDiffKeepsConflictingHunksWhenCut(t *testing.T) {
 	early := strings.ReplaceAll(filler("early", 200), "+early", "-early")
 	huge := fileHead("big.go") + "@@ -10,203 +10,3 @@\n ctx\n" + early + " KEPT_CONTEXT\n-old line 212\n+HUGE_CONFLICT_MARKER\n"
 	got = prioritizeDiff(huge, fileHead("big.go")+"@@ -212,1 +212,1 @@\n-old line 212\n+theirs\n", []string{"big.go"}, []string{"big.go"}, room)
-	for _, want := range []string{"@@ -10,203 +10,3 @@", "KEPT_CONTEXT", "HUGE_CONFLICT_MARKER"} {
+	for _, want := range []string{"@@ -10,203 +10,3 @@", "earlier lines of this hunk omitted", "KEPT_CONTEXT", "HUGE_CONFLICT_MARKER"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("cut hunk is missing %q:\n%s", want, got)
 		}
@@ -851,7 +845,7 @@ func TestPromptNamesConflictFilesWithoutHunkRanges(t *testing.T) {
 		return block
 	}
 	got := evidence(RenderReconcilePrompt(ctx, ModeAssessAndApply, ident))
-	for _, want := range []string{"other.go", "shared.go"} {
+	for _, want := range []string{"  - other.go (line ranges unavailable)\n", "  - shared.go (line ranges unavailable)\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("conflict evidence without hunk ranges is missing %q:\n%s", want, got)
 		}
@@ -859,8 +853,8 @@ func TestPromptNamesConflictFilesWithoutHunkRanges(t *testing.T) {
 	// With ranges for one of them, that one is listed once, by its ranges.
 	ctx.Signal.HunkConflicts = []HunkConflict{{Path: "shared.go", RangeA: "L10", RangeB: "L11"}}
 	got = evidence(RenderReconcilePrompt(ctx, ModeAssessAndApply, ident))
-	if !strings.Contains(got, "shared.go") || !strings.Contains(got, "L10") || !strings.Contains(got, "L11") ||
-		!strings.Contains(got, "other.go") || strings.Count(got, "shared.go") != 1 {
+	if !strings.Contains(got, "shared.go (PR #10 L10 vs PR #11 L11, adjacent)") ||
+		!strings.Contains(got, "other.go (line ranges unavailable)") || strings.Count(got, "shared.go") != 1 {
 		t.Errorf("want shared.go listed once with L10/L11 and other.go named:\n%s", got)
 	}
 }
@@ -1162,7 +1156,7 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 
 	// c10950: Stage-2 prompt must document clean escalate path on failure.
 	p2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
-	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(strings.ToLower(p2), "working tree clean") {
+	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(p2, "do NOT commit broken or partial changes") || !strings.Contains(p2, "leave the working tree clean") {
 		t.Errorf("c10950: Stage-2 prompt missing escalate/clean-tree failure contract:\n%s", p2[:min(len(p2), 2000)])
 	}
 	for _, want := range []string{"WP-100", "WP-200", "WP-204"} {

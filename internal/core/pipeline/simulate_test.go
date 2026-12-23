@@ -39,7 +39,7 @@ func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
 			uiGate = g
 		}
 	}
-	if len(res.DiffProfile.UIFiles) != 1 || uiGate.TriggeredHint == "" {
+	if len(res.DiffProfile.UIFiles) != 1 || !strings.Contains(uiGate.TriggeredHint, "by 1 rendered UI file") {
 		t.Fatalf("expected ui_screenshots hint for Login.tsx, got uiFiles=%v hint=%q", res.DiffProfile.UIFiles, uiGate.TriggeredHint)
 	}
 	// Pre-task conditional steps surface honest preconditions.
@@ -91,9 +91,14 @@ func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
 	if byID["improve"].JudgeModel == "" {
 		t.Fatalf("propose_judge check must emit judge_model")
 	}
-	// Docs-only diff has no production code files changed.
+	// Docs-only coverage gate says no production code files changed.
 	if len(resDocs.DiffProfile.CodeFiles) != 0 {
 		t.Fatalf("expected no code files in docs_only diff, got %v", resDocs.DiffProfile.CodeFiles)
+	}
+	for _, g := range resDocs.Deterministic {
+		if g.ID == "test_coverage_delta" && !strings.Contains(g.TriggeredHint, "no production code files") {
+			t.Fatalf("expected docs_only coverage hint, got %q", g.TriggeredHint)
+		}
 	}
 
 	// 3. Round 1 with agent-filed task specifically reports human-filed skip reason on unstated_expectations,
@@ -162,11 +167,11 @@ func TestSimulateConfigUnifiedDiffCountsSecretsHygieneAndTestsOnly(t *testing.T)
 	if res.DiffProfile.AddedCodeLines != 45 || !strings.Contains(gates["test_coverage_delta"].TriggeredHint, "45") {
 		t.Fatalf("expected 45 added code lines hint, got added=%d hint=%q", res.DiffProfile.AddedCodeLines, gates["test_coverage_delta"].TriggeredHint)
 	}
-	if gates["secrets"].TriggeredHint == "" {
-		t.Fatalf("expected real secret scanner finding hint")
+	if !strings.HasPrefix(gates["secrets"].TriggeredHint, "would flag") {
+		t.Fatalf("expected real secret scanner finding hint, got %q", gates["secrets"].TriggeredHint)
 	}
-	if gates["diff_hygiene"].TriggeredHint == "" {
-		t.Fatalf("expected real diff hygiene finding hint")
+	if !strings.HasPrefix(gates["diff_hygiene"].TriggeredHint, "would flag") {
+		t.Fatalf("expected real diff hygiene finding hint, got %q", gates["diff_hygiene"].TriggeredHint)
 	}
 
 	// 2. tests_only diff still expects targeted_tests evidence (matching evalTargetedTestsCheck).
@@ -306,10 +311,10 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resNoHunk.Deterministic {
 		gatesNoHunk[g.ID] = g
 	}
-	if !strings.Contains(gatesNoHunk["secrets"].TriggeredHint, "hunk") {
+	if !strings.Contains(gatesNoHunk["secrets"].TriggeredHint, "no unified hunk headers") {
 		t.Fatalf("expected headerless diff secrets warning, got %q", gatesNoHunk["secrets"].TriggeredHint)
 	}
-	if !strings.Contains(gatesNoHunk["diff_hygiene"].TriggeredHint, "hunk") {
+	if !strings.Contains(gatesNoHunk["diff_hygiene"].TriggeredHint, "no unified hunk headers") {
 		t.Fatalf("expected headerless diff hygiene warning, got %q", gatesNoHunk["diff_hygiene"].TriggeredHint)
 	}
 
@@ -320,10 +325,10 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resShort.Deterministic {
 		gatesShort[g.ID] = g
 	}
-	if !strings.Contains(gatesShort["secrets"].TriggeredHint, "1") || !strings.Contains(gatesShort["secrets"].TriggeredHint, "hunk") {
+	if !strings.Contains(gatesShort["secrets"].TriggeredHint, "1 added line(s) were outside") {
 		t.Fatalf("expected short-hunk secrets warning, got %q", gatesShort["secrets"].TriggeredHint)
 	}
-	if !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "1") || !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "hunk") {
+	if !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "1 added line(s) were outside") {
 		t.Fatalf("expected short-hunk hygiene warning, got %q", gatesShort["diff_hygiene"].TriggeredHint)
 	}
 
@@ -340,16 +345,16 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resClean.Deterministic {
 		gatesClean[g.ID] = g
 	}
-	if gatesClean["secrets"].TriggeredHint == "" || strings.Contains(gatesClean["secrets"].TriggeredHint, "flag") {
+	if !strings.HasPrefix(gatesClean["secrets"].TriggeredHint, "clean on supplied diff") {
 		t.Fatalf("expected clean secrets hint, got %q", gatesClean["secrets"].TriggeredHint)
 	}
-	if gatesClean["diff_hygiene"].TriggeredHint == "" || strings.Contains(gatesClean["diff_hygiene"].TriggeredHint, "flag") {
+	if !strings.HasPrefix(gatesClean["diff_hygiene"].TriggeredHint, "clean on supplied diff") {
 		t.Fatalf("expected clean hygiene hint, got %q", gatesClean["diff_hygiene"].TriggeredHint)
 	}
-	if len(resClean.DiffProfile.TestFiles) != 1 || gatesClean["test_coverage_delta"].TriggeredHint == "" {
+	if len(resClean.DiffProfile.TestFiles) != 1 || !strings.HasPrefix(gatesClean["test_coverage_delta"].TriggeredHint, "satisfied (1 test file") {
 		t.Fatalf("expected satisfied coverage hint for 1 test file, got files=%v hint=%q", resClean.DiffProfile.TestFiles, gatesClean["test_coverage_delta"].TriggeredHint)
 	}
-	if len(resClean.DiffProfile.UIFiles) != 0 || gatesClean["ui_screenshots"].TriggeredHint == "" {
+	if len(resClean.DiffProfile.UIFiles) != 0 || !strings.Contains(gatesClean["ui_screenshots"].TriggeredHint, "no rendered UI files") {
 		t.Fatalf("expected no UI matched hint, got files=%v hint=%q", resClean.DiffProfile.UIFiles, gatesClean["ui_screenshots"].TriggeredHint)
 	}
 
@@ -367,8 +372,10 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resEmpty.Deterministic {
 		gatesEmpty[g.ID] = g
 	}
-	if gatesEmpty["secrets"].TriggeredHint == "" || gatesEmpty["diff_hygiene"].TriggeredHint == "" || gatesEmpty["ui_screenshots"].TriggeredHint == "" {
-		t.Fatalf("expected non-empty empty-diff hints: %+v", gatesEmpty)
+	if !strings.Contains(gatesEmpty["secrets"].TriggeredHint, "diff is supplied") ||
+		!strings.Contains(gatesEmpty["diff_hygiene"].TriggeredHint, "diff is supplied") ||
+		!strings.Contains(gatesEmpty["ui_screenshots"].TriggeredHint, "provide changed paths") {
+		t.Fatalf("unexpected empty-diff hints: %+v", gatesEmpty)
 	}
 
 	// 4. Docs-only diff skips hygiene and notes no code/test files for targeted_tests,
@@ -379,7 +386,8 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 		gatesDocs[g.ID] = g
 	}
 	if len(resDocs.DiffProfile.CodeFiles) != 0 || len(resDocs.DiffProfile.TestFiles) != 0 ||
-		gatesDocs["diff_hygiene"].TriggeredHint == "" || gatesDocs["targeted_tests"].TriggeredHint == "" {
+		!strings.Contains(gatesDocs["diff_hygiene"].TriggeredHint, "skipped by hygiene scanner") ||
+		!strings.Contains(gatesDocs["targeted_tests"].TriggeredHint, "no code or test files") {
 		t.Fatalf("unexpected docs-only hints: %+v", gatesDocs)
 	}
 	newFileDiff := "diff --git a/internal/billing/new.go b/internal/billing/new.go\n--- /dev/null\n+++ b/internal/billing/new.go\n@@ -0,0 +1,2 @@\n+package billing\n+func Run() {}\n"
@@ -388,7 +396,7 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 		t.Fatalf("expected 1 new code file, got %v", resNew.DiffProfile.CodeFiles)
 	}
 	for _, g := range resNew.Deterministic {
-		if g.ID == "test_coverage_delta" && !strings.Contains(g.TriggeredHint, "1 new code file") {
+		if g.ID == "test_coverage_delta" && !strings.Contains(g.TriggeredHint, "flags 1 new code file") {
 			t.Fatalf("expected new code file coverage hint, got %q", g.TriggeredHint)
 		}
 	}
@@ -472,7 +480,7 @@ func TestSimulateConfigDisabledOffAndExpandedRuns(t *testing.T) {
 	if c := checks["goals"]; c.WillRun || !strings.Contains(c.SkipReason, "disabled") {
 		t.Fatalf("disabled check = %+v, want skipped as disabled", c)
 	}
-	if g := simGates(res)["secrets"]; g.WillRun || !strings.Contains(g.SkipReason, "off") || g.TriggeredHint != "" {
+	if g := simGates(res)["secrets"]; g.WillRun || !strings.Contains(g.SkipReason, "mode off") || g.TriggeredHint != "" {
 		t.Fatalf("off gate = %+v, want skipped as mode off with no hint", g)
 	}
 	for _, id := range []string{"security", "improve", "correct_by_construction"} {
@@ -537,7 +545,7 @@ func TestUnscannedAddedLinesHeaderAware(t *testing.T) {
 	inHunk := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+++ x\n+y\n"
 	g := simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: inHunk, Round: 1, HumanTask: true}))
 	for _, id := range []string{"secrets", "diff_hygiene"} {
-		if !strings.Contains(g[id].TriggeredHint, "1") || !strings.Contains(g[id].TriggeredHint, "hunk") {
+		if !strings.Contains(g[id].TriggeredHint, "1 added line(s) were outside") {
 			t.Fatalf("%s hint = %q, want 1 unscanned line", id, g[id].TriggeredHint)
 		}
 	}
@@ -545,7 +553,7 @@ func TestUnscannedAddedLinesHeaderAware(t *testing.T) {
 	noHeader := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+ok\n" +
 		"diff --git a/b.go b/b.go\n@@ -0,0 +1,2 @@\n+p\n+q\n"
 	g = simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: noHeader, Round: 1, HumanTask: true}))
-	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "2") || !strings.Contains(h, "+++") {
+	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "2 added line(s)") || !strings.Contains(h, "without a +++ header") {
 		t.Fatalf("secrets hint = %q, want 2 unscanned lines naming a missing +++ header", h)
 	}
 }
@@ -562,7 +570,7 @@ func TestUnscannedAddedLinesFollowHunkState(t *testing.T) {
 	}
 	g := simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: afterRemoved, Round: 1, HumanTask: true}))
 	for _, id := range []string{"secrets", "diff_hygiene"} {
-		if !strings.Contains(g[id].TriggeredHint, "1") || !strings.Contains(g[id].TriggeredHint, "hunk") {
+		if !strings.Contains(g[id].TriggeredHint, "1 added line(s) were outside") {
 			t.Fatalf("%s hint = %q, want 1 unscanned line", id, g[id].TriggeredHint)
 		}
 	}
@@ -571,7 +579,7 @@ func TestUnscannedAddedLinesFollowHunkState(t *testing.T) {
 		t.Fatalf("lone +++ header: hunks %+v, stray %q; want one hunk, nothing stray", hunks, stray)
 	}
 	g = simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: lone, Round: 1, HumanTask: true}))
-	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "1") || !strings.Contains(h, "flag") {
+	if h := g["secrets"].TriggeredHint; !strings.HasPrefix(h, "would flag 1") {
 		t.Fatalf("lone +++ header: secrets hint = %q, want the hunk scanned", h)
 	}
 }

@@ -115,8 +115,8 @@ func TestShipReviewedCheckDisagrees(t *testing.T) {
 	if err := e.s.db.R.QueryRow(`SELECT body FROM session_messages WHERE session_id = ? AND step_key LIKE 'check:%'`, e.ag.Session).Scan(&body); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"2", "Merge loses an update", "The comment is out of date",
-		"Problem of [x.1] Merge loses an update", "Problem of [x.2] The comment is out of date", "wp ship", "wp audit mark", "<untrusted>", "</untrusted>", e.task.Key} {
+	for _, want := range []string{"disagrees with 2 marks", "Merge loses an update", "The comment is out of date",
+		"Problem of [x.1] Merge loses an update", "Problem of [x.2] The comment is out of date", "then run `wp ship", "wp audit mark", "<untrusted>", "</untrusted>", e.task.Key} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the message lacks %q:\n%s", want, body)
 		}

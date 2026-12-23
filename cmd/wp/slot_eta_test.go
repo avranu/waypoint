@@ -71,22 +71,22 @@ func TestSlotWaitETA(t *testing.T) {
 func TestSlotETAMessage(t *testing.T) {
 	got := slotETAMessage("tests", true, min2(20), min2(30), true)
 	noAdvice := slotETAMessage("tests", true, min2(20), min2(30), false)
-	if !strings.Contains(got, "queued") || !strings.Contains(got, "60 minutes") || len(got) <= len(noAdvice) {
+	if !strings.Contains(got, "queued") || !strings.Contains(got, "60 minutes") || !strings.HasPrefix(got, noAdvice) || !strings.Contains(got, "end your turn") {
 		t.Errorf("queued with advice:\n%s\nwithout:\n%s", got, noAdvice)
 	}
-	if !strings.Contains(noAdvice, "queued") || !strings.Contains(noAdvice, "60 minutes") {
+	if !strings.Contains(noAdvice, "queued") || !strings.Contains(noAdvice, "60 minutes") || strings.Contains(noAdvice, "end your turn") {
 		t.Errorf("no advice: %q", noAdvice)
 	}
 	if got := slotETAMessage("tests", false, 0, min2(10), true); !strings.Contains(got, "running") || !strings.Contains(got, "12 minutes") {
 		t.Errorf("running: %s", got)
 	}
-	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.Contains(got, "running") || !strings.Contains(got, "command") {
+	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.Contains(got, "The command is running") || !strings.Contains(got, "when the command concludes") {
 		t.Errorf("another slot's command: %s", got)
 	}
 	if got := slotETAMessage("tests", false, 0, min2(1), true); !strings.Contains(got, "1 minute") || strings.Contains(got, "1 minutes") {
 		t.Errorf("singular: %s", got)
 	}
-	if got := slotETAMessage("tests", true, -1, min2(10), true); !strings.Contains(got, "queued") || !strings.Contains(got, "12 minutes") {
+	if got := slotETAMessage("tests", true, -1, min2(10), true); !strings.Contains(got, "queued") || !strings.Contains(got, "once it starts") || !strings.Contains(got, "12 minutes") {
 		t.Errorf("unknown wait: %s", got)
 	}
 	if got := slotETAMessage("tests", true, min2(5), 0, true); got != "" {

@@ -620,10 +620,10 @@ func TestEveryHoldThatPromisesActionIsADeadline(t *testing.T) {
 		{"the reviewer's audit is still going", func(e *loopEnv, r int64) {
 			_, au := e.roundAuditRow(r)
 			e.exec(`UPDATE code_audits SET status = 'running' WHERE id = ?`, au.ID)
-		}, "", doWait},
+		}, "Waypoint carries the round on", doWait},
 		{"no review was recorded", func(e *loopEnv, r int64) { e.readNothing(r) }, "wp audit report", doTell},
-		{"findings still to decide", func(e *loopEnv, r int64) {}, "wp audit mark", doTell},
-		{"the check of the marks", func(e *loopEnv, r int64) { e.mark(r, "fixed") }, "", doWait},
+		{"findings still to decide", func(e *loopEnv, r int64) {}, "still to decide", doTell},
+		{"the check of the marks", func(e *loopEnv, r int64) { e.mark(r, "fixed") }, "checking your marks", doWait},
 	} {
 		t.Run(h.name, func(t *testing.T) {
 			e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
@@ -633,7 +633,7 @@ func TestEveryHoldThatPromisesActionIsADeadline(t *testing.T) {
 				e.doneRound(r)
 			}
 			res, err := e.ship(e.task.Key, ShipAuto)
-			if err != nil || res.Held == "" || res.HeldNeedsAgent != (h.answers == doTell) || (h.text != "" && !strings.Contains(res.Held, h.text)) {
+			if err != nil || res.Held == "" || res.HeldNeedsAgent != (h.answers == doTell) || !strings.Contains(res.Held, h.text) {
 				t.Fatalf("held = %q (needsAgent=%v), %v: want needsAgent=%v and %q", res.Held, res.HeldNeedsAgent, err, h.answers == doTell, h.text)
 			}
 			in, err := e.s.roundInOf(e.ctx, r)

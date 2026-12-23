@@ -147,7 +147,7 @@ func TestBuildStagePromptBlindAndReflexion(t *testing.T) {
 	}
 
 	prompt := BuildStagePrompt(st, "WP-99", 5)
-	if !strings.HasPrefix(prompt, "## Deliverable: "+st.StageName) || strings.Contains(prompt, "1/5") {
+	if !strings.HasPrefix(prompt, "## Deliverable: "+st.StageName) || strings.Contains(prompt, "1/5") || strings.Contains(strings.ToLower(prompt), "next stage") || strings.Contains(strings.ToLower(prompt), "adversarial review") {
 		t.Fatalf("blind prompt leaked workflow position or dropped deliverable header:\n%s", prompt)
 	}
 	if strings.Contains(prompt, st.Reflexion[0].Model) || strings.Contains(prompt, "grok") {
@@ -762,7 +762,7 @@ func TestFallbackStageAndAutoRecoveredBatchCounts(t *testing.T) {
 	if !strings.Contains(blindPrompt, "Focus on fixing the lock ordering") {
 		t.Fatalf("expected arbiter guidance note in blind prompt:\n%s", blindPrompt)
 	}
-	if strings.Contains(strings.ToLower(blindPrompt), "arbiter") || strings.Contains(strings.ToLower(blindPrompt), "gemini-4-neon") {
+	if strings.Contains(strings.ToLower(blindPrompt), "arbiter") || strings.Contains(strings.ToLower(blindPrompt), "gemini") {
 		t.Fatalf("blind prompt leaked arbiter identity or model:\n%s", blindPrompt)
 	}
 	if strings.Count(blindPrompt, "</untrusted>") != 1 {
@@ -907,10 +907,10 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if gate := EvaluateShipGate(fallbackShipped, "WP-2521", true); gate != "" {
 		t.Fatalf("post-ship fallback must not block wp ship, got %q", gate)
 	}
-	if guide := StatusGuidance(fallbackShipped, "WP-2521"); strings.Contains(guide, "wp ship --review") {
+	if guide := StatusGuidance(fallbackShipped, "WP-2521"); !strings.Contains(guide, "complete") || strings.Contains(guide, "wp ship") {
 		t.Fatalf("post-ship fallback StatusGuidance must not re-ask wp ship --review, got %q", guide)
 	}
-	if msg := FinishStageRefusal(fallbackShipped, "WP-2521", true); msg == "" || strings.Contains(msg, "wp ship --review") {
+	if msg := FinishStageRefusal(fallbackShipped, "WP-2521", true); !strings.Contains(msg, "already complete") || strings.Contains(msg, "wp ship") {
 		t.Fatalf("post-ship fallback FinishStageRefusal must refuse without re-asking wp ship --review, got %q", msg)
 	}
 
@@ -920,6 +920,9 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	gateFailed := EvaluateShipGate(failedRuns, "WP-2396", true)
 	if !strings.Contains(gateFailed, "wp ship --review WP-2396") || strings.Contains(gateFailed, "wp request ask") {
 		t.Fatalf("R-675: failed blind ship gate must give agent-actionable wp ship --review guidance, got %q", gateFailed)
+	}
+	if strings.Contains(strings.ToLower(gateFailed), "unblock the stage") {
+		t.Fatalf("R-675: must never emit generic unblock ask: %q", gateFailed)
 	}
 	gateFailedPerson := EvaluateShipGate(failedRuns, "WP-2396", false)
 	if !strings.Contains(gateFailedPerson, "wp stage abort WP-2396") || strings.Contains(gateFailedPerson, "wp request ask") {
@@ -943,7 +946,7 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if pg := EvaluateShipGate(personFailedRuns, "WP-2396", true); !strings.Contains(pg, "wp request ask") {
 		t.Fatalf("direct human failed blind ship gate must require human direction, got %q", pg)
 	}
-	if pg := StatusGuidance([]StageRun{personVis}, "WP-2396"); !strings.Contains(pg, "wp request ask") {
+	if pg := StatusGuidance([]StageRun{personVis}, "WP-2396"); !strings.Contains(pg, "wp request ask") || !strings.Contains(pg, "concrete options") {
 		t.Fatalf("direct human failed blind status guidance must direct to wp request ask, got %q", pg)
 	}
 
@@ -1012,7 +1015,7 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if gate := EvaluateShipGate(customFinalDone, "WP-2521", true); gate != "" {
 		t.Fatalf("all-done custom final unreviewed stage must not block wp ship, got %q", gate)
 	}
-	if g := StatusGuidance(customFinalDone, "WP-2521"); strings.Contains(g, "wp ship") {
+	if g := StatusGuidance(customFinalDone, "WP-2521"); !strings.Contains(g, "complete") || strings.Contains(g, "wp ship") {
 		t.Fatalf("unsanitized all-done custom final unreviewed stage must not ask for wp ship, got %q", g)
 	}
 
@@ -1062,7 +1065,7 @@ func TestArbiterWaitReflexionAndFailStageDecisionScopeWP2521(t *testing.T) {
 	waitOnlyPrompt := BuildStagePrompt(waitOnlyRun, "WP-2521", 5)
 	noReflexionRun := waitOnlyRun
 	noReflexionRun.Reflexion = nil
-	if noReflexionPrompt := BuildStagePrompt(noReflexionRun, "WP-2521", 5); waitOnlyPrompt != noReflexionPrompt {
+	if noReflexionPrompt := BuildStagePrompt(noReflexionRun, "WP-2521", 5); waitOnlyPrompt != noReflexionPrompt || strings.Contains(waitOnlyPrompt, "Feedback To Resolve") {
 		t.Fatalf("arbiter_wait altered BuildStagePrompt:\ngot:\n%s\nwant:\n%s", waitOnlyPrompt, noReflexionPrompt)
 	}
 

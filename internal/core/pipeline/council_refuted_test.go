@@ -20,7 +20,7 @@ func TestCouncilRefutedSeverityIsNotConfirmed(t *testing.T) {
 		return kept[0]
 	}
 	c := merge("refuted")
-	if c.Verdict != "unsupported" || !strings.Contains(c.Evidence, "mistral") || !strings.Contains(c.Evidence, "No data is lost") || !strings.Contains(c.Evidence, "Seen at v.go:40") {
+	if c.Verdict != "unsupported" || !strings.Contains(c.Evidence, "refuted the critical report from mistral: No data is lost") || !strings.Contains(c.Evidence, "Seen at v.go:40") {
 		t.Fatalf("refuted critical: verdict=%q evidence=%q", c.Verdict, c.Evidence)
 	}
 	for _, v := range []string{"", "confirmed"} {
