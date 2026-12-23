@@ -18,7 +18,7 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 	first, second, third := s.task("First"), s.task("Second"), s.task("Third")
 
 	out := s.wp("next", first, "--no-brief")
-	for _, want := range []string{"`wp ship -m", "--summary", "--check", "--shot", "`wp ask ", "`wp release -m"} {
+	for _, want := range []string{"`wp ship -m", "--summary", "that reply ends your turn", "--check", "--shot", "`wp ask ", "`wp release -m"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("one task missing %q:\n%s", want, out)
 		}

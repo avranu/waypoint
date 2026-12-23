@@ -51,7 +51,7 @@ func TestIssueTextNamesTheAuthorOnce(t *testing.T) {
 	d.Points, d.Priority, d.Status.Name = &pts, 0, "In Progress"
 	next := agentTaskText(&core.AgentTask{Issue: d, Why: why}, taskText{})
 	head := strings.SplitN(next, "\n", 2)[0]
-	for _, want := range []string{"WP-223", "CI: move fan-out jobs", "opus 5.5", "not yet reviewed by a person", "wp ship WP-223 -m", "--summary", "--check", "--shot"} {
+	for _, want := range []string{"WP-223", "CI: move fan-out jobs", "opus 5.5", "not yet reviewed by a person", "wp ship WP-223 -m", "--summary", "that reply ends your turn", "--check", "--shot"} {
 		if !strings.Contains(next, want) {
 			t.Errorf("wp next missing %q:\n%s", want, next)
 		}
