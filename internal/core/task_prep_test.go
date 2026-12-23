@@ -277,9 +277,9 @@ func TestPrepTaskTextSpentBudget(t *testing.T) {
 		// 1497 leaves 3 bytes, room for the ellipsis alone.
 		want := "- (2 later comments not shown)\n"
 		if last == 1497 {
-			want = "- …\n- (1 later comments not shown)\n"
+			want = "- <untrusted>…</untrusted>\n- (1 later comments not shown)\n"
 		}
-		if !strings.HasSuffix(got, "x\n"+want) {
+		if !strings.HasSuffix(got, "x</untrusted>\n"+want) {
 			t.Errorf("last %d: ends %q", last, got[len(got)-60:])
 		}
 	}

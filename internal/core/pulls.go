@@ -367,21 +367,16 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	}
 	prevPR, prevErr := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number)
 	if isDependencyBotPR(prevPR, fp) {
-		if fp.State == "open" || fp.State == "draft" {
-			reasons, transient := s.botTextScreen(ctx, fp.Title+"\n\n"+fp.Body)
-			if transient && prevErr == nil && prevPR != nil && !prevPR.Outside {
-				// Transient safety-screen failure on an already-recorded,
-				// non-outside dependency-bot PR: fail closed for this sync or
-				// merge without destructively disarming or revoking its gate
-				// (audit 5832.1).
-				return nil, fmt.Errorf("screen dependency-bot pull request %s#%d: %s", repo, fp.Number, strings.Join(reasons, "; "))
-			}
-			fp.botChecked = true
-			fp.botHold = len(reasons) > 0
-		} else {
-			fp.botChecked = true
-			fp.botHold = prevErr == nil && prevPR != nil && prevPR.Outside
+		reasons, transient := s.botTextScreen(ctx, fp.Title+"\n\n"+fp.Body)
+		if transient && prevErr == nil && prevPR != nil && !prevPR.Outside {
+			// Transient safety-screen failure on an already-recorded,
+			// non-outside dependency-bot PR: fail closed for this sync or
+			// merge without destructively disarming or revoking its gate
+			// (audit 5832.1).
+			return nil, fmt.Errorf("screen dependency-bot pull request %s#%d: %s", repo, fp.Number, strings.Join(reasons, "; "))
 		}
+		fp.botChecked = true
+		fp.botHold = len(reasons) > 0
 	}
 	voice := s.prVoice(ctx, f)
 	// A push that only merged the base in carries the earlier review (WP-1808).
