@@ -1001,7 +1001,7 @@ func TestAudit5680Fixes(t *testing.T) {
 	var jsonOut bytes.Buffer
 	cKitJSON := &cli{dir: t.TempDir(), asJSON: true, out: &jsonOut, err: &jsonOut}
 	kitRepo := initProtectedTestRepo(t)
-	_ = exec.Command("git", "-C", kitRepo, "remote", "add", "origin", "https://git.jmann.me/Jess/waypoint.git").Run()
+	_ = exec.Command("git", "-C", kitRepo, "remote", "add", "origin", "https://git.example.net/robin/app.git").Run()
 	kitRes, err := cKitJSON.syncKitDir(context.Background(), kitRepo, &kitResolved{
 		Attached:    true,
 		Marketplace: "test",
