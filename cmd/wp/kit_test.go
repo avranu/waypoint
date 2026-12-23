@@ -118,6 +118,27 @@ func TestMergeSettingsKeepsOtherKeys(t *testing.T) {
 	if _, err := mergeSettings([]byte("{"), map[string]*bool{"a@b": &on}, nil); err == nil {
 		t.Fatal("merged into broken JSON")
 	}
+	for _, raw := range [][]byte{[]byte("null\n"), []byte(`{"enabledPlugins":null,"extraKnownMarketplaces":null}`)} {
+		out, err := mergeSettings(raw, map[string]*bool{"a@b": &on}, map[string]any{"kit": map[string]any{"url": "u"}})
+		if err != nil {
+			t.Fatalf("mergeSettings(%q): %v", raw, err)
+		}
+		if !strings.Contains(string(out), `"a@b": true`) || !strings.Contains(string(out), `"kit"`) {
+			t.Fatalf("mergeSettings(%q) = %s", raw, out)
+		}
+	}
+	for _, raw := range [][]byte{[]byte("null\n"), []byte(`{"modelSettings":null}`)} {
+		out, err := mergeCompact(raw, kitPlan{Actions: []kitAction{
+			{Kind: "compact-window", Window: 100000},
+			{Kind: "compact-window", Model: "claude-sonnet", Window: 120000},
+		}})
+		if err != nil {
+			t.Fatalf("mergeCompact(%q): %v", raw, err)
+		}
+		if !strings.Contains(string(out), `"autoCompactWindow": 100000`) || !strings.Contains(string(out), `"claude-sonnet"`) {
+			t.Fatalf("mergeCompact(%q) = %s", raw, out)
+		}
+	}
 	d := lineDiff("a\nb\nc\n", "a\nc\nd\n")
 	if d != "  a\n- b\n  c\n+ d\n" {
 		t.Fatalf("diff:\n%s", d)

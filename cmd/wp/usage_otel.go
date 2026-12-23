@@ -106,6 +106,9 @@ func editClaudeOtelEnv(path string, env map[string]string, remove, force bool) (
 		if err := json.Unmarshal(raw, &settings); err != nil {
 			return "", fmt.Errorf("%s isn't valid JSON, so it was left alone: %w", path, err)
 		}
+		if settings == nil {
+			settings = map[string]any{}
+		}
 	}
 	cur, _ := settings["env"].(map[string]any)
 	if settings["env"] != nil && cur == nil {

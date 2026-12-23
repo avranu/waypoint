@@ -1589,7 +1589,15 @@ func firstWords(args []string, n int) string {
 	if len(args) > n {
 		args = args[:n]
 	}
-	return strings.Join(args, " ")
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		if strings.ContainsAny(a, " \t\n\r") {
+			quoted[i] = quoteArg(a)
+		} else {
+			quoted[i] = a
+		}
+	}
+	return strings.Join(quoted, " ")
 }
 
 // readOnlyVerbs are what a system package manager does without changing anything.

