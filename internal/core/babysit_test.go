@@ -61,6 +61,12 @@ func newBabysitEnvOn(t *testing.T, kind string) *bsEnv {
 	if _, err := se.s.UpdateForge(se.ctx, se.admin, se.f.ID, ForgeInput{MirrorAccount: str("mirror")}); err != nil {
 		t.Fatal(err)
 	}
+	// Configure `claude` as an admin-listed forge agent account (user_id NULL),
+	// matching production Forgejo setups so bsPR passes verified forge-actor
+	// checks without relying on untrusted PR body text (WP-2706).
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE forge_people SET user_id = NULL, person_only = 0 WHERE forge_id = ? AND login = 'claude' COLLATE NOCASE`, se.f.ID); err != nil {
+		t.Fatal(err)
+	}
 	agent := *se.admin
 	agent.Agent = "anthropic/claude-opus-5-5"
 	if _, err := se.s.SessionHook(se.ctx, &agent, []HookEvent{{Event: "SessionStart", SessionID: "cli-1", Machine: "m1", CLI: "claude"}}); err != nil {

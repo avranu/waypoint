@@ -181,7 +181,7 @@ func (s *Service) nitpickBot(ctx context.Context, q queryer, rc *PRReviewComment
 		}
 		who = m[1]
 	}
-	if strings.HasSuffix(strings.ToLower(who), "[bot]") {
+	if validTrustedRelayedReviewBot(strings.TrimSpace(who)) {
 		return true
 	}
 	var known bool

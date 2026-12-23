@@ -178,8 +178,11 @@ func (c *StepCtx) freshPR(pr *PullRequest, checks bool) *PullRequest {
 // round that settles a conflict there must be able to push (WP-505). Source
 // code in a package called secrets is code, not a secret (WP-750).
 var protectedPaths = []string{
-	".github/**", ".forgejo/**", ".gitea/**", ".gitlab/**", ".waypoint/pre-push", ".circleci/**", ".woodpecker/**", ".gitlab-ci.yml", ".woodpecker.yml", ".drone.yml",
+	".github/**", ".forgejo/**", ".gitea/**", ".gitlab/**", "**/.waypoint/**", "**/.claude/**",
+	".circleci/**", ".woodpecker/**", ".gitlab-ci.yml", ".woodpecker.yml", ".drone.yml",
 	"Jenkinsfile", "azure-pipelines.yml",
+	"**/AGENTS.md", "**/CLAUDE.md", "**/REVIEW.md",
+	"**/.gitleaks.toml", "**/.gitleaksignore", "**/.coderabbit.yaml", "**/.coderabbit.yml",
 	"**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/bun.lock", "**/bun.lockb", "**/go.sum", "**/Cargo.lock", "**/poetry.lock",
 	"**/uv.lock", "**/Pipfile.lock", "**/Gemfile.lock", "**/composer.lock",
 	"**/.env", "**/.env.*", "!**/.env.example", "!**/.env.sample", "!**/.env.template", "!**/.env.dist",
@@ -783,14 +786,21 @@ func (c *StepCtx) fixCIGate(pr *PullRequest) string {
 	if err != nil {
 		return "Waypoint couldn't read the pull request from its forge to check who wrote it"
 	}
-	if pr.Agent != "" {
-		headRepo := headRepoOf(fp, pr.Repo)
-		if fp.fromFork || headRepo == "" || !strings.EqualFold(headRepo, pr.Repo) {
-			return "this pull request comes from a fork, and fixing CI pushes to a branch of the repository itself"
-		}
-		return ""
+	if pr.Outside {
+		return "this pull request is from outside and must be approved by a person before fixing CI"
 	}
-	return c.S.runnerGateFor(c.Ctx, pr.ForgeID, c.Automation.ProjectID, pr.Repo, fp)
+	if why := c.S.runnerGateFor(c.Ctx, pr.ForgeID, c.Automation.ProjectID, pr.Repo, fp); why != "" {
+		if pr.sessionID != 0 && optInAuthorAllowed(f, pr, fp) {
+			headRepo := headRepoOf(fp, pr.Repo)
+			if !fp.fromFork && headRepo != "" && strings.EqualFold(headRepo, pr.Repo) {
+				if ok, err := c.S.isVerifiedOpenerSession(c.Ctx, c.Automation.ProjectID, pr.sessionID); err == nil && ok {
+					return ""
+				}
+			}
+		}
+		return why
+	}
+	return ""
 }
 
 func fixCI(c *StepCtx) error {

@@ -593,9 +593,15 @@ func (s *Service) gateThreads(ctx context.Context, projectID int64, threads []Re
 	if sc == nil || sc.denied != "" {
 		return
 	}
+	var ours posters
+	if sc.forgeID != 0 {
+		if f, err := s.forgeByID(ctx, sc.forgeID); err == nil {
+			ours = s.waypointPosters(ctx, f)
+		}
+	}
 	for _, th := range threads {
 		for _, c := range th.Comments {
-			if !isPersonComment(c) {
+			if !isPersonComment(c, ours) {
 				continue
 			}
 			if sc.forgeID != 0 {

@@ -2259,7 +2259,7 @@ func (s *Service) workAgent(ctx context.Context, t *tx, issueID int64) (string, 
 		UNION ALL
 		SELECT coalesce(nullif(pr.agent, ''), l.created_agent), l.created_at FROM external_links l
 			LEFT JOIN pull_requests pr ON pr.url = l.url
-		WHERE l.issue_id = ? AND l.kind = 'pull' AND coalesce(nullif(pr.agent, ''), l.created_agent) != '')
+		WHERE l.issue_id = ? AND l.kind = 'pull' AND coalesce(pr.outside, 0) = 0 AND coalesce(nullif(pr.agent, ''), l.created_agent) != '')
 		ORDER BY at DESC LIMIT 1`, issueID, issueID).Scan(&agent)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("work agent: %w", err)
@@ -2396,6 +2396,9 @@ func (s *Service) PublishIssue(ctx context.Context, actor *Actor, ref string) (*
 				return err
 			}
 			t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: id, IssueKey: key, Field: "draft", Old: "draft", New: "published"})
+			if err := s.activatePublishedIssueLinks(ctx, t, id); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

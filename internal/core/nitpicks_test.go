@@ -321,26 +321,27 @@ func TestNitpicksTrustOnlyKnownBots(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		name string
-		rc   *PRReviewComment
-		want bool
+		name      string
+		rc        *PRReviewComment
+		wantBot   bool
+		wantVouch bool
 	}{
-		{"GitHub app", relay("coderabbitai[bot]", "_🔵 Trivial_\n\nRename it.", false), true},
-		{"a login named like a bot", relay("helper-bot", "Rename it.", false), false},
-		{"a bot's marker in a stranger's text", relay("mallory", "<!-- llm-review -->\nRename it.", true), false},
-		{"a bot's marker in a person-only login's text", relay("robin-gh", "<!-- llm-review -->\nRename it.", true), false},
-		{"a bot's marker from a login agents write as", relay("robin-agents", "<!-- llm-review -->\nRename it.", true), true},
-		{"a bot's marker from an agent's account", relay("review-agent", "<!-- llm-review -->\nRename it.", true), true},
-		{"the stored author", &PRReviewComment{Ref: "c1", Kind: "relayed", Author: "mirror", mirror: "mirror", Bot: true, relayAuthor: "helper-bot", Body: "Rename it."}, false},
-		{"the mirror's own words", &PRReviewComment{Ref: "c1", Kind: "comment", Author: "mirror", mirror: "mirror", Bot: true, Body: "<!-- llm-review -->\nRename it."}, false},
-		{"an account on the forge", &PRReviewComment{Ref: "c1", Kind: "inline", Author: "renovate-bot", Body: "Rename it."}, true},
-		{"Waypoint's finding", &PRReviewComment{Ref: "c1", Kind: "inline", Author: "waypoint", FindingID: 3, Body: "Rename it."}, true},
+		{"GitHub app", relay("coderabbitai[bot]", "_🔵 Trivial_\n\nRename it.", false), true, true},
+		{"a login named like a bot", relay("helper-bot", "Rename it.", false), false, false},
+		{"a bot's marker in a stranger's text", relay("mallory", "<!-- llm-review -->\nRename it.", true), true, false},
+		{"a bot's marker in a person-only login's text", relay("robin-gh", "<!-- llm-review -->\nRename it.", true), true, false},
+		{"a bot's marker from a login agents write as", relay("robin-agents", "<!-- llm-review -->\nRename it.", true), true, true},
+		{"a bot's marker from an agent's account", relay("review-agent", "<!-- llm-review -->\nRename it.", true), true, true},
+		{"the stored author", &PRReviewComment{Ref: "c1", Kind: "relayed", Author: "mirror", mirror: "mirror", Bot: true, relayAuthor: "helper-bot", Body: "Rename it."}, true, false},
+		{"the mirror's own words", &PRReviewComment{Ref: "c1", Kind: "comment", Author: "mirror", mirror: "mirror", Bot: true, Body: "<!-- llm-review -->\nRename it."}, true, false},
+		{"an account on the forge", &PRReviewComment{Ref: "c1", Kind: "inline", Author: "renovate[bot]", Body: "Rename it."}, true, true},
+		{"Waypoint's finding", &PRReviewComment{Ref: "c1", Kind: "inline", Author: "waypoint", FindingID: 3, Body: "Rename it."}, true, true},
 	} {
-		if !c.rc.botComment() {
-			t.Fatalf("%s: not a bot's comment at all", c.name)
+		if got := c.rc.botComment(); got != c.wantBot {
+			t.Fatalf("%s: botComment() = %v, want %v", c.name, got, c.wantBot)
 		}
-		if got := be.s.nitpickBot(be.ctx, be.s.db.R, c.rc); got != c.want {
-			t.Errorf("%s: vouched for = %v, want %v", c.name, got, c.want)
+		if got := be.s.nitpickBot(be.ctx, be.s.db.R, c.rc); got != c.wantVouch {
+			t.Errorf("%s: vouched for = %v, want %v", c.name, got, c.wantVouch)
 		}
 	}
 

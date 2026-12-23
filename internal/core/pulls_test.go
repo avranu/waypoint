@@ -215,12 +215,28 @@ func TestPRHelpers(t *testing.T) {
 	if similarClaim("SQL injection in search", "nil check inverted in login") {
 		t.Error("different claims")
 	}
-	if effectiveAuthor("mirror", "_Opened on GitHub by **octo** as #4._\n\nbody") != "octo" || effectiveAuthor("robin", "x") != "robin" {
+	mirrorF := &Forge{MirrorAccount: "mirror"}
+	if effectiveAuthor(mirrorF, "mirror", "_Opened on GitHub by **octo** as #4._\n\nbody") != "octo" ||
+		effectiveAuthor(mirrorF, "bob", "_Opened on GitHub by **octo** as #4._\n\nbody") != "bob" ||
+		effectiveAuthor(&Forge{}, "mirror", "_Opened on GitHub by **octo** as #4._\n\nbody") != "mirror" ||
+		effectiveAuthor(mirrorF, "robin", "x") != "robin" {
 		t.Error("effective author")
 	}
-	for login, bot := range map[string]bool{"dependabot[bot]": true, "renovate": true, "renovate-bot": true, "robin": false, "robotics": false} {
+	for login, bot := range map[string]bool{
+		"dependabot[bot]":     true,
+		"coderabbitai[bot]":   true,
+		"renovate":            true,
+		"llm-review":          true,
+		"renovate-bot":        false,
+		"mallory-bot":         false,
+		"evil_bot":            false,
+		"dependabot-impostor": false,
+		"[bot]":               false,
+		"robin":               false,
+		"robotics":            false,
+	} {
 		if isBotLogin(login) != bot {
-			t.Errorf("isBotLogin(%s) = %v", login, !bot)
+			t.Errorf("isBotLogin(%s) = %v, want %v", login, !bot, bot)
 		}
 	}
 	open := &PullRequest{State: "open", HeadSHA: "b"}
@@ -582,14 +598,28 @@ func (pe *prEnv) pullHook(action string, pr ForgePR) {
 	}
 	pe.fg.setPR(pe.f, "me/app", pr, diff)
 	headRepo := cmp(pr.HeadRepo, "me/app")
+	prMap := map[string]any{
+		"number": pr.Number, "title": pr.Title, "body": pr.Body, "html_url": "https://git.example.com/me/app/pulls/" + fmt.Sprint(pr.Number),
+		"state": map[bool]string{true: "closed", false: "open"}[pr.State == "closed" || pr.State == "merged"], "merged": pr.State == "merged", "draft": pr.State == "draft",
+		"user": map[string]string{"login": pr.Author}, "head": map[string]any{"ref": pr.HeadRef, "sha": pr.HeadSHA, "repo": map[string]string{"full_name": headRepo}}, "base": map[string]string{"ref": cmp(pr.BaseRef, "main")},
+	}
+	if len(pr.Labels) > 0 {
+		ls := make([]map[string]string, 0, len(pr.Labels))
+		for _, l := range pr.Labels {
+			ls = append(ls, map[string]string{"name": l})
+		}
+		prMap["labels"] = ls
+	}
 	payload := map[string]any{
-		"action": action,
-		"pull_request": map[string]any{
-			"number": pr.Number, "title": pr.Title, "body": pr.Body, "html_url": "https://git.example.com/me/app/pulls/" + fmt.Sprint(pr.Number),
-			"state": map[bool]string{true: "closed", false: "open"}[pr.State == "closed" || pr.State == "merged"], "merged": pr.State == "merged", "draft": pr.State == "draft",
-			"user": map[string]string{"login": pr.Author}, "head": map[string]any{"ref": pr.HeadRef, "sha": pr.HeadSHA, "repo": map[string]string{"full_name": headRepo}}, "base": map[string]string{"ref": cmp(pr.BaseRef, "main")},
-		},
-		"repository": map[string]any{"full_name": "me/app"},
+		"action":       action,
+		"pull_request": prMap,
+		"repository":   map[string]any{"full_name": "me/app"},
+	}
+	if pr.actor != "" {
+		payload["sender"] = map[string]string{"login": pr.actor}
+	}
+	if pr.addedLabel != "" {
+		payload["label"] = map[string]string{"name": pr.addedLabel}
 	}
 	if err := pe.hook(pe.f, "pull_request", payload); err != nil {
 		pe.t.Fatal(err)

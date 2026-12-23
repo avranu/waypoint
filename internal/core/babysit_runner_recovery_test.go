@@ -198,6 +198,11 @@ func TestBabysitRunnerUnavailableDiagnostics(t *testing.T) {
 func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
+	// Make `claude` a non-agent, non-member forge mapping here so PR #9 tests
+	// explicit opt-in refusal before step 3 registers `svcbot` as an agent account.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forge_people SET user_id = ?, person_only = 1 WHERE forge_id = ? AND login = 'claude' COLLATE NOCASE`, be.admin.User.ID, be.f.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	// PR #9: in-repo PR authored by Forgejo service account `claude` with NO
 	// pr.Agent trailer (like waypoint#691), and `claude` is NOT in project_members.
@@ -293,11 +298,28 @@ func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 	be.s.Wait()
 	be.drain()
 	pr11 := be.pr(11)
-	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr11.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
-		t.Fatalf("expected mirror PR agent start to fail up front, got %v", err)
+	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr11.ID, BabysitInput{Via: "cli"}); err == nil {
+		t.Fatalf("expected mirror PR agent start to fail up front, got nil")
 	}
 	if _, err := be.s.StartBabysit(be.ctx, be.admin, pr11.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
 		t.Fatalf("expected mirror PR person-direct opt-in to fail up front (D14), got %v", err)
+	}
+	// Even a non-outside mirrored PR (relayed for mapped person alice) is
+	// refused up front for both agents and person-direct opt-in (D14).
+	p11b := ForgePR{
+		Number: 111, Title: "Mirrored Alice PR", Author: "mirror",
+		Body:    "_Opened on GitHub by **alice** as [#111](https://github.com/o/r/pull/111)._\n\nMirrored.",
+		HeadRef: "mirror-alice-pr", HeadRepo: "me/app", HeadSHA: "1111111cccc", State: "open",
+	}
+	be.pullHook("opened", p11b)
+	be.s.Wait()
+	be.drain()
+	pr11b := be.pr(111)
+	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr11b.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
+		t.Fatalf("expected mirrored alice PR agent start to fail up front, got %v", err)
+	}
+	if _, err := be.s.StartBabysit(be.ctx, be.admin, pr11b.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
+		t.Fatalf("expected mirrored alice PR person-direct opt-in to fail up front (D14), got %v", err)
 	}
 
 	// 5. Fork PRs ALWAYS fail loudly up front, even for a human editor.
@@ -546,6 +568,9 @@ func TestBabysitGateRetryWaitHandsOverAfterGrace(t *testing.T) {
 func TestBabysitOptInNotStampedOnOthersRunner(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline() // admin owns a Claude runner
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forge_people SET user_id = ?, person_only = 1 WHERE forge_id = ? AND login = 'claude' COLLATE NOCASE`, be.admin.User.ID, be.f.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	eve := be.user("eve", false)
 	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, eve.User.Username, "editor"); err != nil {

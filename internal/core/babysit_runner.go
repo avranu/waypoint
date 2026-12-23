@@ -751,15 +751,52 @@ func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullReq
 	return n > 0, err
 }
 
+// isVerifiedOpenerSession reports whether sessionID belongs to an active
+// admin or owner/editor of projectID, proving the PR was opened through
+// Waypoint rather than inferred from untrusted PR body text (WP-2706).
+func (s *Service) isVerifiedOpenerSession(ctx context.Context, projectID, sessionID int64) (bool, error) {
+	if projectID == 0 || sessionID == 0 {
+		return false, nil
+	}
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions x
+		JOIN users u ON u.id = x.user_id
+		WHERE x.id = ? AND u.disabled = 0 AND (u.is_admin = 1 OR EXISTS(
+			SELECT 1 FROM project_members m WHERE m.project_id = ? AND m.user_id = u.id AND m.role IN ('owner','editor')
+		))`,
+		sessionID, projectID).Scan(&n)
+	return n > 0, err
+}
+
+// isVerifiedWaypointOpenedPR reports whether Waypoint itself opened prID via
+// OpenPR (recorded as action='pr.open', never 'pr.adopt') on behalf of an
+// active admin or project owner/editor. This covers server-side ship when the
+// originating session ended before opening and intentionally recorded no dead
+// session_id, without trusting untrusted PR body text (WP-2706).
+func (s *Service) isVerifiedWaypointOpenedPR(ctx context.Context, projectID, prID int64) (bool, error) {
+	if projectID == 0 || prID == 0 {
+		return false, nil
+	}
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM audit_log a
+		JOIN users u ON u.id = a.user_id
+		WHERE a.action = 'pr.open' AND a.target_type = 'pr' AND a.target_id = ?
+		  AND u.disabled = 0 AND (u.is_admin = 1 OR EXISTS(
+			SELECT 1 FROM project_members m WHERE m.project_id = ? AND m.user_id = u.id AND m.role IN ('owner','editor')
+		))`,
+		prID, projectID).Scan(&n)
+	return n > 0, err
+}
+
 // babysitGateFor is the dispatch-time runner gate with awareness of explicit
-// editor opt-in and admin-configured forge agent accounts (WP-2152). Forks,
-// unknown HeadRepo and outside PRs are always refused (D14). An agent's pull
-// request (pr.Agent) needs only its branch in the repository, as before
-// WP-2152: whoever pushed that branch can push to the repository. Editor
-// opt-in is never honored for the forge's mirror account or a mirror copy
-// (optInAuthorAllowed). With a babysit whose runner owner Waypoint picked,
-// that owner must still be allowed the work (babysitOwnerAccess), so every
-// round, recovery and held push that asks the gate asks that too.
+// editor opt-in, verified Waypoint opener sessions, and admin-configured forge
+// agent accounts (WP-2152, WP-2706). Forks, unknown HeadRepo and outside PRs
+// are always refused (D14). Body-parsed pr.Agent is never trusted for
+// authorization. Editor opt-in is never honored for the forge's mirror account
+// or a mirror copy (optInAuthorAllowed). With a babysit whose runner owner
+// Waypoint picked, that owner must still be allowed the work
+// (babysitOwnerAccess), so every round, recovery and held push that asks the
+// gate asks that too.
 func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
 	if why, transient := s.babysitOwnerAccess(ctx, b); why != "" {
 		return why, transient
@@ -819,16 +856,10 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 	isFork := isForkPR(fp, pr.Repo)
 	unknownHead := !isFork && headRepo == "" && !allowUnknownHeadRepo
 	if isFork || unknownHead {
-		if pr.Agent != "" {
-			return "it comes from a fork, and a round pushes to a branch of the repository itself", false
-		}
 		return "this pull request comes from a fork (or its source repository isn't known), and a fork's text isn't handed to a coding agent on a runner; use a provider model for it", false
 	}
 	if pr.Outside {
 		return "this pull request is from outside and must be approved by a person before babysitting", false
-	}
-	if pr.Agent != "" {
-		return "", false
 	}
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {
@@ -850,7 +881,46 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 	if gateWhy == "" {
 		return "", false
 	}
-	if b != nil && b.Via != "automation" && b.StartedBy != "" && b.ownerID != 0 && optInAuthorAllowed(f, pr, fp) {
+	if pr.sessionID != 0 && optInAuthorAllowed(f, pr, fp) {
+		ok, err := s.isVerifiedOpenerSession(ctx, projectID, pr.sessionID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read whether pull request opener session belongs to a project editor", "project", projectID, "session", pr.sessionID, "err", err)
+			}
+			return "Waypoint couldn't read who opened this pull request to check its runner", true
+		}
+		if ok {
+			return "", false
+		}
+	}
+	if pr.ID != 0 && (fp.Author == "" || optInAuthorAllowed(f, pr, fp)) {
+		ok, err := s.isVerifiedWaypointOpenedPR(ctx, projectID, pr.ID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read whether Waypoint opened pull request", "project", projectID, "pr", pr.ID, "err", err)
+			}
+			return "Waypoint couldn't read who opened this pull request to check its runner", true
+		}
+		if ok {
+			return "", false
+		}
+	}
+	// An in-repo, non-outside, non-mirror PR opened by an admin-configured
+	// forge agent/service account (forge_people with user_id IS NULL) passes
+	// the gate without relying on untrusted PR body text (WP-2706).
+	if optInAuthorAllowed(f, pr, fp) {
+		agentAcct, err := s.isForgeAgentAccount(ctx, f, pr, fp)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read whether forge author is an agent account", "forge", f.ID, "author", fp.Author, "err", err)
+			}
+			return "Waypoint couldn't read whether the pull request author is a configured agent account", true
+		}
+		if agentAcct {
+			return "", false
+		}
+	}
+	if b != nil && b.Via != "automation" && b.StartedBy != "" && b.ownerID != 0 && b.Agent == "" && optInAuthorAllowed(f, pr, fp) {
 		editor, err := s.isProjectEditor(ctx, projectID, b.ownerID)
 		if err != nil {
 			if readFault(err) {
@@ -861,21 +931,7 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 		if editor {
 			// A person directly opting in via wp pr babysit or web Start approves
 			// running this in-repo, non-outside, non-mirror PR on their own runner (D17).
-			if b.Agent == "" {
-				return "", false
-			}
-			// An agent opting in on behalf of an editor is allowed only when the
-			// forge author is an admin-configured non-mirror agent/service account.
-			agentAcct, err := s.isForgeAgentAccount(ctx, f, pr, fp)
-			if err != nil {
-				if readFault(err) {
-					s.log.WarnContext(ctx, "read whether forge author is an agent account", "forge", f.ID, "author", fp.Author, "err", err)
-				}
-				return "Waypoint couldn't read whether the pull request author is a configured agent account", true
-			}
-			if agentAcct {
-				return "", false
-			}
+			return "", false
 		}
 	}
 	return gateWhy, false

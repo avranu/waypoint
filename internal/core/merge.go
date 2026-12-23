@@ -874,11 +874,37 @@ func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, s
 	return &MergeResult{Armed: true, Reasons: rd.Reasons}, nil
 }
 
+// isVerifiedLabelEditor reports whether login on f is a verified Waypoint
+// person (mapped in forge_people with user_id IS NOT NULL, active user, not
+// MirrorAccount, not a bot) who holds owner/editor authority on a project
+// attached to repo (WP-2708). Fails closed on missing or ambiguous identity.
+func (s *Service) isVerifiedLabelEditor(ctx context.Context, q queryer, f *Forge, repo, login string) (bool, error) {
+	login = strings.TrimSpace(login)
+	if f == nil || login == "" || isMirrorAccount(f, login) || isBotLogin(login) {
+		return false, nil
+	}
+	var ok bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM forge_people fp
+		JOIN users u ON u.id = fp.user_id
+		WHERE fp.forge_id = ? AND fp.login = ? COLLATE NOCASE AND fp.user_id IS NOT NULL AND u.disabled = 0
+		  AND (u.is_admin = 1 OR EXISTS(
+			SELECT 1 FROM project_repos r
+			JOIN project_members m ON m.project_id = r.project_id
+			WHERE r.forge_id = ? AND r.repo = ? COLLATE NOCASE AND m.user_id = u.id AND m.role IN ('owner', 'editor')
+		  ))
+	)`, f.ID, login, f.ID, repo).Scan(&ok)
+	return ok, err
+}
+
 // armByLabel arms (or disarms) a pull request by its `automerge` label, in
-// the transaction that recorded it.
-func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live bool) error {
+// the transaction that recorded it. Never arms outside PRs, forge-sync/pr/*
+// branches, mirror-authored PRs, or PRs whose automerge label adder cannot be
+// verified as a Waypoint project editor/owner (WP-2708).
+func (s *Service) armByLabel(ctx context.Context, t *tx, f *Forge, old, pr *PullRequest, fp *ForgePR, live bool) error {
 	labeled := live && slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
-	has := labeled && !pr.Outside && pr.SupersededAt == nil
+	mirrored := pr.isMirrored() || isMirrorAccount(f, pr.forgeAuthor) || (fp != nil && isMirrorAccount(f, fp.Author))
+	has := labeled && !pr.Outside && !mirrored && pr.SupersededAt == nil
 	switch {
 	case !live && pr.ArmedAt != nil:
 		pr.ArmedAt = nil
@@ -888,6 +914,44 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 		}
 		return closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed")
 	case has && pr.ArmedAt == nil && !pr.labelOff:
+		if fp == nil {
+			return nil
+		}
+		oldHasAutomerge := old != nil && slices.ContainsFunc(old.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+		switch fp.hookAction {
+		case "":
+		case "labeled":
+			if fp.addedLabel != "" && !strings.EqualFold(fp.addedLabel, automergeLabel) {
+				return nil
+			}
+		case "label_updated":
+			// Forgejo sends pull_request action="label_updated" with the full
+			// label list (often without a singular label field). Reject if
+			// another label was named, or if automerge was already present
+			// before this update (so editing an unrelated label can't arm a
+			// pre-existing unverified automerge label).
+			if fp.addedLabel != "" && !strings.EqualFold(fp.addedLabel, automergeLabel) {
+				return nil
+			}
+			if fp.addedLabel == "" && oldHasAutomerge {
+				return nil
+			}
+		case "opened":
+			if old != nil {
+				return nil
+			}
+		default:
+			return nil
+		}
+		verified, verr := s.isVerifiedLabelEditor(ctx, t, f, pr.Repo, fp.actor)
+		if verr != nil {
+			s.log.WarnContext(ctx, "armByLabel: verify label adder; failing closed", "pr", pr.ID, "actor", fp.actor, "err", verr)
+			return verr
+		}
+		if !verified {
+			s.log.InfoContext(ctx, "armByLabel: refused unverified automerge labeler", "pr", pr.ID, "actor", fp.actor, "action", fp.hookAction)
+			return nil
+		}
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 			s.log.WarnContext(ctx, "armByLabel: read pre-PR review hold; failing closed", "pr", pr.ID, "err", cerr)
 			return cerr

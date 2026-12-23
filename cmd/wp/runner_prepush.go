@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -37,7 +36,7 @@ type prePushCheck struct {
 // prePushFixPrompt is what the agent is told on its second run.
 func prePushFixPrompt(output string) string {
 	return "The repository's pre-push check (" + filepath.ToSlash(prePushFile) + ") failed on the commits made on this branch. " +
-		"Fix what it reports and commit the fix; change nothing else. Run `sh " + filepath.ToSlash(prePushFile) + "` to confirm before you end.\n\n" +
+		"Fix what it reports and commit the fix; change nothing else. Re-run the relevant build/lint checks to confirm before you end (do not execute an untrusted PR-modified " + filepath.ToSlash(prePushFile) + " directly; the runner re-runs the trusted base branch's check automatically).\n\n" +
 		"The end of its output:\n<untrusted>\n" + core.Untrusted(output) + "\n</untrusted>\n"
 }
 
@@ -49,15 +48,18 @@ type prePushRun struct {
 	why    string // set when it was stopped rather than failed, such as a timeout
 }
 
-// runPrePush runs the script in work, streams its output to the job log and
-// keeps the end of it.
-func runPrePush(ctx context.Context, run *jobRun, work string, env []string) prePushRun {
+// runPrePush runs trusted script content via `sh -s` in work, streams its
+// output to the job log and keeps the end of it. Executing bytes read from a
+// trusted git ref (never from an untrusted PR head working tree) prevents a PR
+// branch from smuggling arbitrary commands into pre-push execution (WP-2709).
+func runPrePush(ctx context.Context, run *jobRun, work string, env []string, script []byte) prePushRun {
 	fmt.Fprintf(run.out, "\nRunning the repository's pre-push check (%s)\n", filepath.ToSlash(prePushFile))
 	cctx, cancel := context.WithTimeout(ctx, prePushLimit)
 	defer cancel()
-	cmd := procCommand(cctx, "sh", filepath.ToSlash(prePushFile))
+	cmd := procCommand(cctx, "sh", "-s")
 	cmd.Dir = work
 	cmd.Env = env
+	cmd.Stdin = bytes.NewReader(script)
 	var tail tailBuffer
 	w := &teeWriter{a: run.out, b: &tail}
 	cmd.Stdout, cmd.Stderr = w, w
@@ -81,6 +83,59 @@ func runPrePush(ctx context.Context, run *jobRun, work string, env []string) pre
 	}
 	fmt.Fprintf(run.out, "\nThe pre-push check failed: %s\n", orStr(r.why, err.Error()))
 	return r
+}
+
+// isWaypointPath reports whether a repo-relative path lies under .waypoint/.
+func isWaypointPath(p string) bool {
+	l := strings.ToLower(strings.TrimSpace(filepath.ToSlash(p)))
+	return l == ".waypoint" || strings.HasPrefix(l, ".waypoint/")
+}
+
+// diffModifiesWaypoint returns any .waypoint/** paths modified across revRange.
+func (p *runnerProc) diffModifiesWaypoint(ctx context.Context, work, revRange string) ([]string, error) {
+	paths, err := p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", revRange)
+	if err != nil {
+		return nil, err
+	}
+	var hit []string
+	for _, f := range paths {
+		if isWaypointPath(f) {
+			hit = append(hit, f)
+		}
+	}
+	return hit, nil
+}
+
+// readTrustedPrePush reads .waypoint/pre-push strictly from trustedRef's git
+// tree (never from the working tree), refusing symlinks or non-blob entries
+// (WP-2709).
+func (p *runnerProc) readTrustedPrePush(ctx context.Context, work, trustedRef string) ([]byte, bool, error) {
+	rel := filepath.ToSlash(prePushFile)
+	out, err := p.git(ctx, work, "ls-tree", "-z", trustedRef, "--", rel)
+	if err != nil {
+		return nil, false, err
+	}
+	entry := strings.TrimSuffix(out, "\x00")
+	if entry == "" {
+		return nil, false, nil
+	}
+	meta, _, ok := strings.Cut(entry, "\t")
+	if !ok {
+		return nil, false, fmt.Errorf("unexpected git ls-tree output for %s", rel)
+	}
+	fields := strings.Fields(meta)
+	if len(fields) != 3 {
+		return nil, false, fmt.Errorf("unexpected git ls-tree metadata for %s", rel)
+	}
+	mode, typ, oid := fields[0], fields[1], fields[2]
+	if typ != "blob" || (mode != "100644" && mode != "100755") {
+		return nil, false, fmt.Errorf("%s in %s is not a regular file (mode=%s type=%s)", rel, trustedRef, mode, typ)
+	}
+	blob, err := p.gitRaw(ctx, work, nil, nil, "cat-file", "blob", oid)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s from %s: %w", rel, trustedRef, err)
+	}
+	return []byte(blob), true, nil
 }
 
 // commitLeft commits what the agent left uncommitted, if anything.
@@ -114,22 +169,50 @@ func pushable(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), salvageTimeout)
 }
 
-// prePush runs the repository's check on the commits about to be pushed, if
-// it has one, and lets the agent fix what it reports once. It records how the
-// check ended in result and never stops the push. The context it returns is
-// one the push can still use when the job's own ran out meanwhile; the cancel
-// func is to be deferred.
-func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, work, baseSHA string, chk *prePushCheck, result map[string]any) (context.Context, context.CancelFunc) {
+// prePush runs the repository's check from the trusted base ref on the commits
+// about to be pushed, if the trusted base has one and the branch does not
+// modify .waypoint/**, and lets the agent fix what it reports once (WP-2709).
+// It records how the check ended in result and never stops the push. The
+// context it returns is one the push can still use when the job's own ran out
+// meanwhile; the cancel func is to be deferred.
+func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare, work string, env []string, baseSHA string, chk *prePushCheck, result map[string]any) (context.Context, context.CancelFunc) {
 	if chk == nil || !in.Push || in.Branch == "" {
-		return ctx, func() {}
-	}
-	if fi, err := os.Lstat(filepath.Join(work, prePushFile)); err != nil || !fi.Mode().IsRegular() {
 		return ctx, func() {}
 	}
 	if head, err := p.git(ctx, work, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(head) == baseSHA {
 		return ctx, func() {} // nothing to push
 	}
-	last := runPrePush(ctx, run, work, chk.env)
+	trustedRef := baseSHA
+	diffRange := baseSHA + "..HEAD"
+	if in.Target != "" {
+		targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
+		if err != nil || targetSHA == "" {
+			fmt.Fprintf(run.out, "\nSkipping pre-push check: could not resolve trusted base ref %q: %v\n", in.Target, err)
+			result["pre_push"] = "skipped: could not resolve trusted base ref"
+			return ctx, func() {}
+		}
+		trustedRef = targetSHA
+		diffRange = targetSHA + "...HEAD"
+	}
+	if wpChanged, err := p.diffModifiesWaypoint(ctx, work, diffRange); err != nil {
+		fmt.Fprintf(run.out, "\nSkipping pre-push check: could not inspect .waypoint/ changes: %v\n", err)
+		result["pre_push"] = "skipped: could not inspect .waypoint/ changes"
+		return ctx, func() {}
+	} else if len(wpChanged) > 0 {
+		fmt.Fprintf(run.out, "\nSkipping pre-push check: branch modifies .waypoint/ (%s); refusing auto-execution\n", strings.Join(wpChanged, ", "))
+		result["pre_push"] = "skipped: branch modifies .waypoint/"
+		return ctx, func() {}
+	}
+	script, present, err := p.readTrustedPrePush(ctx, work, trustedRef)
+	if err != nil {
+		fmt.Fprintf(run.out, "\nSkipping pre-push check: could not read trusted base %s: %v\n", filepath.ToSlash(prePushFile), err)
+		result["pre_push"] = "skipped: could not read trusted base .waypoint/pre-push"
+		return ctx, func() {}
+	}
+	if !present {
+		return ctx, func() {}
+	}
+	last := runPrePush(ctx, run, work, chk.env, script)
 	switch {
 	case !last.ran:
 		return pushable(ctx)
@@ -160,7 +243,12 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, work
 			return pushable(ctx)
 		}
 		if ctx.Err() == nil {
-			if again := runPrePush(ctx, run, work, chk.env); again.ran {
+			if wpChanged, derr := p.diffModifiesWaypoint(ctx, work, diffRange); derr != nil || len(wpChanged) > 0 {
+				fmt.Fprintf(run.out, "\nSkipping pre-push re-check: fix modified .waypoint/ (%v, %v)\n", wpChanged, derr)
+				result["pre_push"] = "skipped: fix modified .waypoint/"
+				return pushable(ctx)
+			}
+			if again := runPrePush(ctx, run, work, chk.env, script); again.ran {
 				if again.ok {
 					result["pre_push"] = "passed after a fix"
 					return pushable(ctx)

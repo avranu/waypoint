@@ -315,8 +315,13 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			t.Fatal(err)
 		}
 		prRow.Labels = []string{automergeLabel}
+		f, ferr := e.s.forgeByID(e.ctx, prRow.ForgeID)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		e.exec(`INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'me', ?)`, f.ID, e.admin.User.ID)
 		if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
-			return e.s.armByLabel(e.ctx, t, prRow, true)
+			return e.s.armByLabel(e.ctx, t, f, prRow, prRow, &ForgePR{actor: "me", hookAction: "labeled"}, true)
 		}); err != nil {
 			t.Fatal(err)
 		}

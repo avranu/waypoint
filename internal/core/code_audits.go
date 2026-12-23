@@ -782,7 +782,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		title, body := fp.Title, fp.Body
 		if known != nil {
 			title, body = s.approvedTitle(ctx, repo.Forge, known, fp), s.approvedBody(ctx, repo.Forge, known, fp)
-		} else if s.prVoice(ctx, repo.Forge).authorOutside(ctx, s.db.R, fp.Author, effectiveAuthor(fp.Author, fp.Body)) {
+		} else if s.prVoice(ctx, repo.Forge).authorOutside(ctx, s.db.R, fp.Author, effectiveAuthor(repo.Forge, fp.Author, fp.Body)) {
 			title, body = outsideTitleInPrompt, ""
 		}
 		a.Title = fmt.Sprintf("%s#%d: %s", repo.Repo, fp.Number, excerpt(title, 160))

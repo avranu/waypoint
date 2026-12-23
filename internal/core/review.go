@@ -772,15 +772,24 @@ func ruleTag(automationID *int64) string {
 
 var reviewMarkerRE = lazyre.New(`<!-- (waypoint-review|llm-review:v1) sha=([0-9a-f]{7,64})(?: rule=(\d+))?`)
 
+// isLLMReviewBot reports whether login is the legacy llm-review bot account
+// (exact match only, never arbitrary "*-bot" accounts; WP-2707).
+func isLLMReviewBot(login string) bool {
+	l := strings.ToLower(strings.TrimSpace(login))
+	return l == "llm-review" || l == "llm-review[bot]"
+}
+
 // reviewedSHAs are the heads rule ("*": any rule) has reviewed. Reviews by
 // the llm-review bot, which Waypoint replaces, count for every rule. Only
-// markers Waypoint's accounts or a bot posted count: a person who typed one
-// would skip the review of their head (WP-934).
+// markers Waypoint's own accounts (or exact llm-review / llm-review[bot] for
+// legacy llm-review:v1 markers) posted count: a person or arbitrary bot account
+// typing one must never skip the review of their head (WP-934, WP-2707).
 func reviewedSHAs(posts []ForgeComment, rule string, ours posters) map[string]bool {
 	out := map[string]bool{}
 	for _, c := range posts {
 		mine := ours.ours(c.Author)
-		if !mine && !isBotLogin(c.Author) {
+		llmBot := isLLMReviewBot(c.Author)
+		if !mine && !llmBot {
 			continue
 		}
 		for _, m := range reviewMarkerRE.FindAllStringSubmatch(c.Body, -1) {

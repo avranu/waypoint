@@ -882,7 +882,7 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		if err := p.commitLeft(ctx, run, in, work); err != nil {
 			return p.partial(result, "%v", err)
 		}
-		ctx, cancel := p.prePush(ctx, run, in, work, baseSHA, chk, result)
+		ctx, cancel := p.prePush(ctx, run, in, bare, work, env, baseSHA, chk, result)
 		defer cancel()
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return outcome{State: "cancelled", Error: "Stopped."}

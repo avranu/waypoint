@@ -83,6 +83,14 @@ func parseGitLabHook(body []byte) (*forgeEvent, error) {
 					Username string `json:"username"`
 				} `json:"current"`
 			} `json:"reviewers"`
+			Labels *struct {
+				Previous []struct {
+					Title string `json:"title"`
+				} `json:"previous"`
+				Current []struct {
+					Title string `json:"title"`
+				} `json:"current"`
+			} `json:"labels"`
 		} `json:"changes"`
 		Issue *struct {
 			IID          int  `json:"iid"`
@@ -154,6 +162,27 @@ func parseGitLabHook(body []byte) (*forgeEvent, error) {
 			}
 		}
 		ev.sender = p.User.Username
+		switch a.Action {
+		case "open":
+			ev.pr.hookAction = "opened"
+		case "update":
+			ev.pr.hookAction = "update"
+			if lb := p.Changes.Labels; lb != nil {
+				had := map[string]bool{}
+				for _, l := range lb.Previous {
+					had[strings.ToLower(l.Title)] = true
+				}
+				for _, l := range lb.Current {
+					if strings.EqualFold(l.Title, automergeLabel) && !had[strings.ToLower(l.Title)] {
+						ev.pr.hookAction = "labeled"
+						ev.pr.addedLabel = l.Title
+						break
+					}
+				}
+			}
+		default:
+			ev.pr.hookAction = a.Action
+		}
 		if state == "merged" {
 			ev.pr.MergeSHA = a.MergeCommitSHA
 		}

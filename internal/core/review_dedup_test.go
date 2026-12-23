@@ -50,7 +50,7 @@ func TestReviewConversationForPrioritizesChunkDismissals(t *testing.T) {
 			Body:   "Please keep weekEvenAt aligned with quotaEven's zero-origin rule.",
 		}},
 	}}
-	conv := reviewConversationFor(findings, threads, []fileDiff{{path: "internal/core/quota_guard.go"}})
+	conv := reviewConversationFor(findings, threads, []fileDiff{{path: "internal/core/quota_guard.go"}}, posters{})
 	if !strings.Contains(conv, "weekEvenAt passes from=0") {
 		t.Fatalf("expected chunk file's dismissed finding in conversation, got:\n%s", conv)
 	}

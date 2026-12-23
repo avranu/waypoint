@@ -883,8 +883,12 @@ func TestWP2120DirectShipWithFailedFollowupCheckOpensUnarmedAndCarriesAudits(t *
 		t.Fatal(err)
 	}
 	prRow.Labels = []string{automergeLabel}
+	f, ferr := e.s.forgeByID(e.ctx, prRow.ForgeID)
+	if ferr != nil {
+		t.Fatal(ferr)
+	}
 	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
-		return e.s.armByLabel(e.ctx, t, prRow, true)
+		return e.s.armByLabel(e.ctx, t, f, prRow, prRow, &ForgePR{actor: "me", hookAction: "labeled"}, true)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1691,8 +1695,12 @@ func TestWP2120ArmByLabelFailsClosedOnBlockReadError(t *testing.T) {
 	}
 	pr.ArmedAt, pr.labelOff, pr.Labels = nil, false, []string{automergeLabel}
 	e.exec(`UPDATE pull_requests SET armed_at = NULL, armed_label = 0 WHERE id = ?`, pr.ID)
+	f, ferr := e.s.forgeByID(e.ctx, pr.ForgeID)
+	if ferr != nil {
+		t.Fatal(ferr)
+	}
 	err = e.s.write(e.ctx, SystemActor(), func(t *tx) error {
-		return e.s.armByLabel(canceled, t, pr, true)
+		return e.s.armByLabel(canceled, t, f, pr, pr, &ForgePR{actor: "me", hookAction: "labeled"}, true)
 	})
 	if err == nil {
 		t.Fatal("armByLabel succeeded despite branchUnarmedBlock error; expected fail-closed error")

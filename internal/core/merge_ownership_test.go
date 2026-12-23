@@ -186,19 +186,32 @@ func TestMergeOwnership(t *testing.T) {
 		}
 	})
 
-	t.Run("exact authenticated identity fallback succeeds when unclaimed", func(t *testing.T) {
+	t.Run("body-parsed pr.Agent alone never grants sessionless ownership (WP-2706)", func(t *testing.T) {
 		se := newShipEnv(t, "github")
 		se.noWaits()
 		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
 		pr := openReadyPR(t, se, 15, "aaaa11110006", "anthropic/claude-fable-5-2")
 
 		fable := agentActorFor(se.admin, "anthropic/claude-fable-5-2")
-		if !canMerge(t, se, fable, pr.ID) {
-			t.Fatalf("exact identity match should have CanMerge=true")
+		if canMerge(t, se, fable, pr.ID) {
+			t.Fatalf("sessionless agent should not have CanMerge=true solely from pr.Agent")
 		}
-		res, err := se.s.MergePR(se.ctx, fable, pr.ID, MergeInput{})
+		if _, err := se.s.MergePR(se.ctx, fable, pr.ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("sessionless agent MergePR err = %v, want ErrForbidden", err)
+		}
+		// With a verified opener session recorded on pull_requests.session_id, ownership succeeds.
+		sFable := insertSession(t, se, "sess-fable-15", "anthropic/claude-fable-5-2")
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET session_id = ? WHERE id = ?`, sFable, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		fableSess := agentActorFor(se.admin, "anthropic/claude-fable-5-2")
+		fableSess.Session = sFable
+		if !canMerge(t, se, fableSess, pr.ID) {
+			t.Fatalf("verified opener session should have CanMerge=true")
+		}
+		res, err := se.s.MergePR(se.ctx, fableSess, pr.ID, MergeInput{})
 		if err != nil || !res.Merged {
-			t.Fatalf("exact identity immediate MergePR = %+v, %v; want merged", res, err)
+			t.Fatalf("verified opener session MergePR = %+v, %v; want merged", res, err)
 		}
 	})
 

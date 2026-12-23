@@ -473,6 +473,8 @@ func (s *Service) outOnPRs(ctx context.Context, q queryer, issues []*Issue) (map
 		// #nosec G202 -- placeholders only; values are bound
 		rows, err := q.QueryContext(ctx, `SELECT issue_id, url, repo, number, state FROM external_links
 			WHERE kind = 'pull' AND state IN ('', 'open', 'draft', 'merged') AND issue_id IN (`+placeholders(len(chunk))+`)
+			AND NOT EXISTS (SELECT 1 FROM pull_requests pr WHERE pr.outside = 1
+				AND (pr.url = external_links.url OR (external_links.number IS NOT NULL AND pr.number = external_links.number AND pr.repo = external_links.repo COLLATE NOCASE)))
 			AND NOT (state = 'merged' AND EXISTS (SELECT 1 FROM objectives o WHERE o.issue_id = external_links.issue_id
 				AND o.state IN ('active', 'met', 'ended') AND external_links.created_at < o.round_started_at))
 			ORDER BY state = 'merged', id DESC`, int64Args(chunk)...)

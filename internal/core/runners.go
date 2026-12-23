@@ -1462,7 +1462,8 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
 				if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
-					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, jobTokenReadOnly(c.Kind, c.Input), jobTokenUnreported(c.Kind, c.Input)); err != nil {
+					ro, perms := jobTokenPermissionsFor(c.Kind, source, c.Input)
+					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, ro, perms); err != nil {
 						return err
 					}
 					if signer != nil && project.Valid {

@@ -141,6 +141,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 	body := truncateBytes(strings.TrimSpace(c.Body), maxCommentLen)
 	screen := s.screenForgeComment(ctx, s.db.R, f, c.Author, c.Body, false)
 	outside, agent, author := screen.Outside, screen.Agent, screen.Author
+	ours := s.waypointPosters(ctx, f)
 	sys := forgeSyncActor(f, author, agent)
 	return s.write(ctx, sys, func(t *tx) error {
 		i, err := s.issueByID(ctx, t, issueID, false)
@@ -212,7 +213,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 			issueID, f.ID, c.ID).Scan(&gone); err != nil || gone {
 			return err
 		}
-		if strings.Contains(body, viaWaypoint) {
+		if !outside && !isMirrorAccount(f, c.Author) && ours.ours(c.Author) && strings.Contains(body, viaWaypoint) {
 			var own int64
 			err = t.QueryRowContext(ctx, `SELECT id FROM comments c WHERE issue_id = ? AND created_at > ? AND instr(?, body) > 0
 				AND NOT EXISTS (SELECT 1 FROM comment_links l WHERE l.comment_id = c.id AND l.forge_id = ?)

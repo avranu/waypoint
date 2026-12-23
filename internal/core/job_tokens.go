@@ -21,6 +21,20 @@ var jobTokenPermissions = []Permission{
 	PermEnvironmentsRead, PermAutomationsRead, PermUsageRead,
 }
 
+// babysitJobTokenPermissions is the least-privilege permission set granted to
+// babysitter rounds (source == babysitSource / babysitHeldSource): enough to
+// read context, answer review comments, file follow-up tasks/requests, and
+// report session progress, without merge, design-write, or pages-write
+// authority (WP-2709).
+var babysitJobTokenPermissions = []Permission{
+	PermIssuesRead, PermIssuesCreate, PermIssuesComment,
+	PermSearch, PermPagesRead, PermGlossaryRead, PermDesignRead,
+	PermAttachmentsRead, PermRequestsRead, PermRequestsCreate,
+	PermAgentsRead, PermSessionsRead, PermSessionsReport,
+	PermPullsRead, PermPullsWrite,
+	PermEnvironmentsRead, PermAutomationsRead, PermUsageRead,
+}
+
 // jobTokenReadPermissions is the read-only subset granted when AgentJob sets
 // TokenReadOnly. The token is also read_only, so the API refuses it every
 // write whatever its permissions say.
@@ -109,25 +123,39 @@ func jobAgentID(cli, model string) string {
 	return excerpt(vendor+"/"+model, 100)
 }
 
-// mintJobToken makes the token of job id, which the runner owner's runner
-// has just claimed. It lives as long as the job may: its timeout plus the
-// grace before an unreported job expires.
-func (t *tx) mintJobToken(ctx context.Context, id, owner int64, agent string, timeout int, readOnly, unreported bool) (string, error) {
-	tok := newToken("wpt_")
-	now := t.s.nowMS()
-	exp := now + (time.Duration(timeout)*time.Second + runnerExpireAfter).Milliseconds()
-	ro, perms := 0, jobTokenPermissions
-	switch {
-	case readOnly:
-		ro, perms = 1, jobTokenReadPermissions
-	case unreported:
-		filtered := make([]Permission, 0, len(jobTokenPermissions))
-		for _, p := range jobTokenPermissions {
+// jobTokenPermissionsFor computes the read-only flag and permission list for a
+// runner job token, scoping babysitter jobs to least-privilege permissions
+// without merge, design-write, or pages-write authority (WP-2709).
+func jobTokenPermissionsFor(kind, source string, input json.RawMessage) (readOnly bool, perms []Permission) {
+	if jobTokenReadOnly(kind, input) {
+		return true, jobTokenReadPermissions
+	}
+	base := jobTokenPermissions
+	if source == babysitSource || source == babysitHeldSource {
+		base = babysitJobTokenPermissions
+	}
+	if jobTokenUnreported(kind, input) {
+		filtered := make([]Permission, 0, len(base))
+		for _, p := range base {
 			if p != PermSessionsReport {
 				filtered = append(filtered, p)
 			}
 		}
-		perms = filtered
+		return false, filtered
+	}
+	return false, base
+}
+
+// mintJobToken makes the token of job id, which the runner owner's runner
+// has just claimed. It lives as long as the job may: its timeout plus the
+// grace before an unreported job expires.
+func (t *tx) mintJobToken(ctx context.Context, id, owner int64, agent string, timeout int, readOnly bool, perms []Permission) (string, error) {
+	tok := newToken("wpt_")
+	now := t.s.nowMS()
+	exp := now + (time.Duration(timeout)*time.Second + runnerExpireAfter).Milliseconds()
+	ro := 0
+	if readOnly {
+		ro = 1
 	}
 	_, err := t.ExecContext(ctx, `INSERT INTO api_tokens(user_id, name, token_hash, prefix, read_only, agent, permissions, created_at, expires_at, runner_job_id)
 		VALUES (?,?,?,?,?,?,?,?,?,?)`, owner, fmt.Sprintf("runner job %d", id), hashToken(tok), tok[:12], ro, agent, permissionsJSON(perms), now, exp, id)

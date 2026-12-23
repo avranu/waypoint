@@ -347,11 +347,27 @@ func (s *Service) issueProject(ctx context.Context, q queryer, issueID int64) (i
 
 // linkOwnWork links src's item to the issues it is the own work of,
 // unless someone unlinked it from one. It returns how many it linked.
+// For unapproved outside PRs (WP-2708):
+//   - links to unpublished draft issues are ignored until published (R-565)
+//   - links to published issues are still shown (with redacted title), while
+//     EvIssueLinked and downstream side effects are held until approval (R-568).
 func (s *Service) linkOwnWork(ctx context.Context, t *tx, src forgeText, owned map[int64]*mentionHit) (int, error) {
 	var n int
 	number := any(nil)
 	if src.item.Number != 0 {
 		number = src.item.Number
+	}
+	outsidePull := false
+	if src.kind == "pull" {
+		if !src.trusted {
+			outsidePull = true
+		} else {
+			out, err := s.isOutsidePullTx(ctx, t, src.item.URL, src.repo, src.item.Number)
+			if err != nil {
+				return n, err
+			}
+			outsidePull = out
+		}
 	}
 	for issueID, m := range owned {
 		var unlinked bool
@@ -359,6 +375,13 @@ func (s *Service) linkOwnWork(ctx context.Context, t *tx, src forgeText, owned m
 			return n, err
 		}
 		if unlinked {
+			continue
+		}
+		var draft bool
+		if err := t.QueryRowContext(ctx, `SELECT draft FROM issues WHERE id = ?`, issueID).Scan(&draft); err != nil {
+			return n, err
+		}
+		if outsidePull && draft {
 			continue
 		}
 		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO external_links(issue_id, provider, kind, url, repo, number, title, state, synced_at, created_at, via)
@@ -371,6 +394,10 @@ func (s *Service) linkOwnWork(ctx context.Context, t *tx, src forgeText, owned m
 			i, err := s.issueByID(ctx, t, issueID, false)
 			if err != nil {
 				return n, err
+			}
+			if outsidePull {
+				t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+				continue
 			}
 			ev := &Event{Kind: EvIssueLinked, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: src.kind, New: src.item.URL}
 			if src.kind == "pull" && src.item.Number != 0 {

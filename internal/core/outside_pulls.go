@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // Kinds of outside text on a pull request.
@@ -541,11 +543,253 @@ func (s *Service) ApproveOutsidePR(ctx context.Context, actor *Actor, id int64) 
 	return nil
 }
 
+// isOutsidePullTx reports whether the pull request identified by linkURL or
+// (repo, number) is currently held as an unapproved outside pull request.
+// Database read errors are returned so callers fail closed (WP-2708).
+func (s *Service) isOutsidePullTx(ctx context.Context, q queryer, linkURL, repo string, number int) (bool, error) {
+	if linkURL != "" {
+		var outside bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE url = ? AND outside = 1)`, linkURL).Scan(&outside); err != nil {
+			return true, err
+		}
+		if outside {
+			return true, nil
+		}
+	}
+	if repo != "" && number > 0 {
+		var outside bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND number = ? AND outside = 1)`, repo, number).Scan(&outside); err != nil {
+			return true, err
+		}
+		if outside {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// activateReleasedPRLinks activates links and held lifecycle events (such as
+// EvIssueLinked and EvExternalPROpened) for a newly approved/released outside
+// pull request (WP-2708, R-568, R-565). Links to unpublished draft issues
+// remain ignored until the issue is published.
+func (s *Service) activateReleasedPRLinks(ctx context.Context, f *Forge, cur *PullRequest) {
+	if cur == nil || cur.Outside || cur.URL == "" {
+		return
+	}
+	provider := ""
+	if f != nil {
+		provider = f.Kind
+	}
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		now := s.nowMS()
+		if _, err := t.ExecContext(ctx, `UPDATE forge_mentions SET title = ?, state = ?, updated_at = ? WHERE item_url = ?`,
+			cur.Title, cur.State, now, cur.URL); err != nil {
+			return err
+		}
+		// Ensure published issues with an active own=1 mention have an
+		// external_links row (e.g. if the issue was published after the PR
+		// first opened).
+		mrows, err := t.QueryContext(ctx, `SELECT fm.issue_id, fm.place FROM forge_mentions fm
+			JOIN issues i ON i.id = fm.issue_id
+			WHERE fm.item_url = ? AND fm.item_kind = 'pull' AND fm.own = 1 AND fm.gone_at IS NULL AND i.draft = 0
+			ORDER BY fm.id`, cur.URL)
+		if err != nil {
+			return err
+		}
+		type mlink struct {
+			issueID int64
+			place   string
+		}
+		var mentions []mlink
+		seenMention := map[int64]bool{}
+		for mrows.Next() {
+			var ml mlink
+			if err := mrows.Scan(&ml.issueID, &ml.place); err != nil {
+				mrows.Close()
+				return err
+			}
+			if !seenMention[ml.issueID] {
+				seenMention[ml.issueID] = true
+				mentions = append(mentions, ml)
+			}
+		}
+		if err := mrows.Err(); err != nil {
+			mrows.Close()
+			return err
+		}
+		mrows.Close()
+		for _, ml := range mentions {
+			var unlinked bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, ml.issueID, cur.URL).Scan(&unlinked); err != nil {
+				return err
+			}
+			if unlinked {
+				continue
+			}
+			if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO external_links(issue_id, provider, kind, url, repo, number, title, state, synced_at, created_at, via)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?)`, ml.issueID, provider, "pull", cur.URL, cur.Repo, cur.Number, cur.Title, cur.State, now, now, ml.place); err != nil {
+				return err
+			}
+		}
+		rows, err := t.QueryContext(ctx, `SELECT el.id, el.issue_id FROM external_links el
+			JOIN issues i ON i.id = el.issue_id
+			WHERE el.url = ? AND el.kind = 'pull' AND i.draft = 0`, cur.URL)
+		if err != nil {
+			return err
+		}
+		type row struct{ id, issueID int64 }
+		var links []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.id, &r.issueID); err != nil {
+				rows.Close()
+				return err
+			}
+			links = append(links, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, l := range links {
+			if _, err := t.ExecContext(ctx, `UPDATE external_links SET title = ?, state = ?, synced_at = ? WHERE id = ?`,
+				cur.Title, cur.State, now, l.id); err != nil {
+				return err
+			}
+			i, err := s.issueByID(ctx, t, l.issueID, false)
+			if err != nil {
+				return err
+			}
+			linkEv := &Event{Kind: EvIssueLinked, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "pull", New: cur.URL}
+			if cur.Number != 0 {
+				kernel.Attach(linkEv, &pullRef{forgeID: cur.ForgeID, repo: cur.Repo, number: cur.Number})
+			}
+			t.emit(linkEv)
+			kind := ""
+			switch cur.State {
+			case "open":
+				kind = EvExternalPROpened
+			case "merged":
+				kind = EvExternalPRMerged
+			case "closed":
+				kind = EvExternalPRClosed
+			}
+			if kind != "" {
+				t.emit(&Event{Kind: kind, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, New: cur.URL, Old: "",
+					Data: map[string]any{"title": cur.Title, "number": cur.Number}})
+			}
+		}
+		return nil
+	}); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "activate released outside pull request links", "pr", cur.ID, "err", err)
+	}
+}
+
+// activatePublishedIssueLinks links pull requests whose own-work mentions were
+// ignored while issueID was still an unpublished draft (WP-2708, R-565).
+// Approved PRs fire their link and lifecycle events; unapproved outside PRs
+// show their redacted link with side effects held until approval (R-568).
+func (s *Service) activatePublishedIssueLinks(ctx context.Context, t *tx, issueID int64) error {
+	rows, err := t.QueryContext(ctx, `SELECT fm.item_url, fm.repo, coalesce(fm.number, 0), fm.place, coalesce(f.kind, ''),
+			coalesce(p.id, 0), coalesce(p.forge_id, fm.forge_id), coalesce(p.title, ''), coalesce(p.state, fm.state), coalesce(p.outside, 0)
+		FROM forge_mentions fm
+		LEFT JOIN forges f ON f.id = fm.forge_id
+		LEFT JOIN pull_requests p ON p.url = fm.item_url
+		WHERE fm.issue_id = ? AND fm.item_kind = 'pull' AND fm.own = 1 AND fm.gone_at IS NULL
+		ORDER BY fm.id`, issueID)
+	if err != nil {
+		return err
+	}
+	type cand struct {
+		url, repo, place, provider, title, state string
+		number                                   int
+		prID, forgeID                            int64
+		outside                                  bool
+	}
+	var cands []cand
+	seen := map[string]bool{}
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.url, &c.repo, &c.number, &c.place, &c.provider, &c.prID, &c.forgeID, &c.title, &c.state, &c.outside); err != nil {
+			rows.Close()
+			return err
+		}
+		if c.url == "" || seen[c.url] {
+			continue
+		}
+		seen[c.url] = true
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(cands) == 0 {
+		return nil
+	}
+	i, err := s.issueByID(ctx, t, issueID, false)
+	if err != nil {
+		return err
+	}
+	now := s.nowMS()
+	for _, c := range cands {
+		var unlinked bool
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, issueID, c.url).Scan(&unlinked); err != nil {
+			return err
+		}
+		if unlinked {
+			continue
+		}
+		title := c.title
+		if c.outside {
+			title = ""
+		}
+		var num any
+		if c.number != 0 {
+			num = c.number
+		}
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO external_links(issue_id, provider, kind, url, repo, number, title, state, synced_at, created_at, via)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, issueID, c.provider, "pull", c.url, c.repo, num, title, c.state, now, now, c.place)
+		if err != nil {
+			return err
+		}
+		added, _ := res.RowsAffected()
+		if added == 0 || c.outside {
+			continue
+		}
+		linkEv := &Event{Kind: EvIssueLinked, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "pull", New: c.url}
+		if c.number != 0 {
+			kernel.Attach(linkEv, &pullRef{forgeID: c.forgeID, repo: c.repo, number: c.number})
+		}
+		t.emit(linkEv)
+		kind := ""
+		switch c.state {
+		case "open":
+			kind = EvExternalPROpened
+		case "merged":
+			kind = EvExternalPRMerged
+		case "closed":
+			kind = EvExternalPRClosed
+		}
+		if kind != "" {
+			t.emit(&Event{Kind: kind, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, New: c.url, Old: "",
+				Data: map[string]any{"title": c.title, "number": c.number}})
+		}
+	}
+	return nil
+}
+
 // openReleasedPR announces a newly approved or released outside pull request
 // as opened (so review automations queue their run before checkPR/evalGate and
-// autoArm run in afterPRRecorded).
+// autoArm run in afterPRRecorded), and activates any held Closes/Fixes links.
 func (s *Service) openReleasedPR(ctx context.Context, f *Forge, cur *PullRequest) {
-	if cur == nil || cur.Outside || (cur.State != "open" && cur.State != "draft") {
+	if cur == nil || cur.Outside {
+		return
+	}
+	s.activateReleasedPRLinks(ctx, f, cur)
+	if cur.State != "open" && cur.State != "draft" {
 		return
 	}
 	if cur.HeadSHA != "" {
@@ -628,7 +872,7 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 		now := s.nowMS()
 		isMirror := ferr == nil && f != nil && f.MirrorAccount != "" && strings.EqualFold(login, f.MirrorAccount)
 		for _, c := range cands {
-			eff := effectiveAuthor(login, c.body)
+			eff := effectiveAuthor(f, login, c.body)
 			if !strings.EqualFold(eff, login) {
 				// Copied GitHub PR whose copier was previously unlisted: record
 				// the real GitHub author now and only release if they are a
@@ -725,5 +969,5 @@ func (s *Service) prTitleShown(ctx context.Context, f *Forge, item *ForgeItem) b
 		return false
 	}
 	v := s.prVoice(ctx, f)
-	return !v.authorOutside(ctx, s.db.R, item.Author, effectiveAuthor(item.Author, item.Body))
+	return !v.authorOutside(ctx, s.db.R, item.Author, effectiveAuthor(f, item.Author, item.Body))
 }

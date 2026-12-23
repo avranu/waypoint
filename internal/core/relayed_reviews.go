@@ -123,6 +123,27 @@ type relayed struct {
 	finding              string
 }
 
+// validRelayPath reports whether p is a safe repo-relative path for a relayed
+// review finding: non-empty, bounded, no control characters, backticks, angle
+// brackets (blocking <untrusted>/<\/untrusted> injection), leading slash,
+// backslash, or ".." traversal segments (WP-2707).
+func validRelayPath(p string) bool {
+	if p == "" || len(p) > 500 || strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\\`<>") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return false
+		}
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // parseRelay reads a mirror's copy; false for anything else.
 func parseRelay(body string) (relayed, bool) {
 	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
@@ -154,7 +175,7 @@ func parseRelay(body string) (relayed, bool) {
 			r.verb, place = "replied", p
 		}
 		p := relayPlaceRE.FindStringSubmatch(place)
-		if p == nil {
+		if p == nil || !validRelayPath(p[1]) {
 			return relayed{}, false
 		}
 		r.path = p[1]
@@ -225,6 +246,15 @@ func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
 	case r.path != "" || r.verb == "replied":
 		one[0].path, one[0].line, one[0].relayID = r.path, r.line, r.finding
 		return one
+	case !bot:
+		// Only verified review bots (e.g. coderabbitai[bot]) have their
+		// mirrored review bodies split into per-line relayed findings with
+		// finding IDs; non-bot reviews stay a single comment without body-
+		// parsed relayIDs or paths (WP-2707).
+		if statusOnly(r.text, -1) {
+			return nil
+		}
+		return one
 	}
 	head, lines := splitRelayLines(r.text)
 	var out []notePart
@@ -266,27 +296,48 @@ type relayLine struct {
 }
 
 // splitRelayLines parts a copied review's text into its own text and the
-// inline comments a mirror put beneath it.
+// inline comments a mirror put beneath it. Matches whose path fails
+// validRelayPath are rejected and never split into relayed findings (WP-2707).
 func splitRelayLines(text string) (string, []relayLine) {
-	locs := relayLineRE.FindAllStringSubmatchIndex(text, -1)
-	if locs == nil {
+	rawLocs := relayLineRE.FindAllStringSubmatchIndex(text, -1)
+	if rawLocs == nil {
 		return text, nil
 	}
-	head := strings.TrimSpace(text[:locs[0][0]])
+	type validLoc struct {
+		loc   []int
+		place string
+		path  string
+		line  int
+	}
+	var locs []validLoc
+	for _, loc := range rawLocs {
+		place := text[loc[2]:loc[3]]
+		p := relayPlaceRE.FindStringSubmatch(place)
+		if p == nil || !validRelayPath(p[1]) {
+			continue
+		}
+		ln := 0
+		if p[3] == "" {
+			ln, _ = strconv.Atoi(p[2])
+		}
+		locs = append(locs, validLoc{loc: loc, place: place, path: p[1], line: ln})
+	}
+	if len(locs) == 0 {
+		return text, nil
+	}
+	head := strings.TrimSpace(text[:locs[0].loc[0]])
 	out := make([]relayLine, 0, len(locs))
-	for i, loc := range locs {
+	for i, vl := range locs {
 		end := len(text)
 		if i+1 < len(locs) {
-			end = locs[i+1][0]
+			end = locs[i+1].loc[0]
 		}
-		l := relayLine{place: text[loc[2]:loc[3]], text: strings.TrimSpace(text[loc[1]:end])}
-		if p := relayPlaceRE.FindStringSubmatch(l.place); p != nil {
-			l.path = p[1]
-			if p[3] == "" {
-				l.line, _ = strconv.Atoi(p[2])
-			}
-		}
-		out = append(out, l)
+		out = append(out, relayLine{
+			place: vl.place,
+			path:  vl.path,
+			line:  vl.line,
+			text:  strings.TrimSpace(text[vl.loc[1]:end]),
+		})
 	}
 	return head, out
 }

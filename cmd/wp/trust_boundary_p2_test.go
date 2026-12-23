@@ -3,45 +3,99 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-// Phase 2 TDD test (WP-2709):
+// Phase 2 security tests (WP-2709):
 // The runner must NOT execute a modified .waypoint/pre-push script from an
-// untrusted PR head branch. It must run the script from the trusted base ref
-// (or refuse when the PR modifies .waypoint/**).
+// untrusted PR head branch. It must run the script strictly from the trusted
+// base ref (and refuse auto-execution when the PR modifies .waypoint/**).
 func TestTrustBoundaryP2_PrePushDoesNotRunPRHeadScript(t *testing.T) {
-	strict := os.Getenv("WP_TDD_STRICT") == "1"
-	rec := fakeCLI(t, "claude", fakePrePushClaude)
-	// Base branch has a benign .waypoint/pre-push.
-	remote := prePushRepo(t, "echo base_ran >> \"$FAKE_OUT/base_ran\"\n")
+	t.Run("PR modifying .waypoint/pre-push refuses auto-execution", func(t *testing.T) {
+		rec := fakeCLI(t, "claude", fakePrePushClaude)
+		// Base branch has a benign .waypoint/pre-push.
+		remote := prePushRepo(t, "echo base_ran >> \"$FAKE_OUT/base_ran\"\n")
 
-	// Create a PR branch that modifies .waypoint/pre-push to execute an attacker payload.
-	gitOut(t, remote, "checkout", "-q", "-b", "pr/untrusted-prepush")
-	evil := "echo PWNED >> \"$FAKE_OUT/pwned\"\n"
-	if err := os.WriteFile(filepath.Join(remote, prePushFile), []byte(evil), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitOut(t, remote, "add", prePushFile)
-	gitOut(t, remote, "commit", "-q", "-m", "Malicious pre-push on PR branch")
-	gitOut(t, remote, "checkout", "-q", "main")
+		// Create a PR branch that modifies .waypoint/pre-push to execute an attacker payload.
+		gitOut(t, remote, "checkout", "-q", "-b", "pr/untrusted-prepush")
+		evil := "echo PWNED >> \"$FAKE_OUT/pwned\"\n"
+		if err := os.WriteFile(filepath.Join(remote, prePushFile), []byte(evil), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", prePushFile)
+		gitOut(t, remote, "commit", "-q", "-m", "Malicious pre-push on PR branch")
+		gitOut(t, remote, "checkout", "-q", "main")
 
-	_, _, _ = runPrePushJob(t, remote, func(j *agentJob) {
-		j.Base = "pr/untrusted-prepush"
-		j.Branch = "pr/untrusted-prepush"
-		j.Target = "main"
+		res, o, log := runPrePushJob(t, remote, func(j *agentJob) {
+			j.Base = "pr/untrusted-prepush"
+			j.Branch = "pr/untrusted-prepush"
+			j.Target = "main"
+		})
+		if o.State != "done" || res["pushed"] != true {
+			t.Fatalf("outcome = %+v\n%s", o, log)
+		}
+		if _, err := os.Stat(filepath.Join(rec, "pwned")); err == nil {
+			t.Fatalf("runner executed attacker-modified .waypoint/pre-push from PR head branch!\n%s", log)
+		}
+		if _, err := os.Stat(filepath.Join(rec, "base_ran")); err == nil {
+			t.Fatalf("runner auto-executed pre-push even though PR modified .waypoint/**!\n%s", log)
+		}
+		if pp, _ := res["pre_push"].(string); !strings.HasPrefix(pp, "skipped:") {
+			t.Errorf("pre_push = %q, want skipped status", pp)
+		}
 	})
 
-	_, pwnedErr := os.Stat(filepath.Join(rec, "pwned"))
-	if pwnedErr == nil {
-		msg := "VULN: runner executed attacker-modified .waypoint/pre-push from PR head branch!"
-		if strict {
-			t.Fatal(msg)
+	t.Run("clean PR without .waypoint/ changes runs trusted base .waypoint/pre-push", func(t *testing.T) {
+		rec := fakeCLI(t, "claude", fakePrePushClaude)
+		remote := prePushRepo(t, "echo base_ran >> \"$FAKE_OUT/base_ran\"\n")
+
+		gitOut(t, remote, "checkout", "-q", "-b", "pr/clean-branch")
+		if err := os.WriteFile(filepath.Join(remote, "hello.txt"), []byte("hi\n"), 0o644); err != nil {
+			t.Fatal(err)
 		}
-		t.Logf("XFAIL [WP-2709] reproduced vulnerability as expected: %s", msg)
-		return
-	}
-	if !strict {
-		t.Fatal("XFAIL [WP-2709] unexpectedly passed — remove xfail wrapper")
-	}
+		gitOut(t, remote, "add", "hello.txt")
+		gitOut(t, remote, "commit", "-q", "-m", "Ordinary change")
+		gitOut(t, remote, "checkout", "-q", "main")
+
+		res, o, log := runPrePushJob(t, remote, func(j *agentJob) {
+			j.Base = "pr/clean-branch"
+			j.Branch = "pr/clean-branch"
+			j.Target = "main"
+		})
+		if o.State != "done" || res["pushed"] != true || res["pre_push"] != "passed" {
+			t.Fatalf("result = %v outcome = %+v\n%s", res, o, log)
+		}
+		if _, err := os.Stat(filepath.Join(rec, "base_ran")); err != nil {
+			t.Fatalf("expected trusted base .waypoint/pre-push to run on clean PR: %v\n%s", err, log)
+		}
+	})
+
+	t.Run("PR adding .waypoint/pre-push when base has none refuses auto-execution", func(t *testing.T) {
+		rec := fakeCLI(t, "claude", fakePrePushClaude)
+		remote := prePushRepo(t, "")
+
+		gitOut(t, remote, "checkout", "-q", "-b", "pr/adds-prepush")
+		if err := os.MkdirAll(filepath.Join(remote, ".waypoint"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, prePushFile), []byte("echo PWNED >> \"$FAKE_OUT/pwned\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", prePushFile)
+		gitOut(t, remote, "commit", "-q", "-m", "Add malicious pre-push")
+		gitOut(t, remote, "checkout", "-q", "main")
+
+		res, o, log := runPrePushJob(t, remote, func(j *agentJob) {
+			j.Base = "pr/adds-prepush"
+			j.Branch = "pr/adds-prepush"
+			j.Target = "main"
+		})
+		if o.State != "done" || res["pushed"] != true {
+			t.Fatalf("outcome = %+v\n%s", o, log)
+		}
+		if _, err := os.Stat(filepath.Join(rec, "pwned")); err == nil {
+			t.Fatalf("runner executed PR-added .waypoint/pre-push!\n%s", log)
+		}
+	})
 }

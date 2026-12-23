@@ -99,32 +99,51 @@ func (s *Service) tokenLogin(ctx context.Context, f *Forge, bot bool) string {
 // severity, and took their review out of the people's (WP-934).
 type posters struct {
 	logins []string
+	mirror string
 }
 
 // waypointPosters are the accounts Waypoint posts as on f; none on a forge
 // with no token, where it posts nothing. A token whose account can't be read
 // adds no login, so its posts count as a person's: a marker is never trusted
-// from an account not known to be Waypoint's.
+// from an account not known to be Waypoint's. The forge's MirrorAccount is
+// always excluded: it is a relay transport, never a Waypoint author (WP-2707).
 func (s *Service) waypointPosters(ctx context.Context, f *Forge) posters {
 	var p posters
+	if f != nil {
+		p.mirror = strings.TrimSpace(f.MirrorAccount)
+	}
 	for _, bot := range []bool{false, true} {
 		if (bot && f.botToken == "") || (!bot && f.token == "") {
 			continue
 		}
-		if l := s.tokenLogin(ctx, f, bot); l != "" {
+		if l := s.tokenLogin(ctx, f, bot); l != "" && !isMirrorAccount(f, l) {
 			p.logins = append(p.logins, l)
 		}
 	}
 	return p
 }
 
-// ours says whether author is an account Waypoint posts as.
+// ours says whether author is an account Waypoint posts as (and never the
+// forge's mirror account).
 func (p posters) ours(author string) bool {
-	return author != "" && slices.ContainsFunc(p.logins, func(l string) bool { return strings.EqualFold(l, author) })
+	a := strings.TrimSpace(author)
+	if a == "" {
+		return false
+	}
+	if p.mirror != "" && strings.EqualFold(a, p.mirror) {
+		return false
+	}
+	return slices.ContainsFunc(p.logins, func(l string) bool { return strings.EqualFold(l, a) })
 }
 
 // botText says whether a bot wrote body, by its marker (isBotText), and an
 // account Waypoint posts as posted it.
 func (p posters) botText(author, body string) bool {
 	return isBotText(body) && p.ours(author)
+}
+
+// waypointText says whether body carries a Waypoint marker (<!-- waypoint)
+// AND was posted by one of Waypoint's own non-mirror accounts (WP-2707).
+func (p posters) waypointText(author, body string) bool {
+	return isWaypointText(body) && p.ours(author)
 }

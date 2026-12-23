@@ -54,12 +54,15 @@ var (
 // findingMarkerRE finds the run and place a finding's comment names.
 var findingMarkerRE = lazyre.New(`<!-- waypoint-finding run=(\d+) n=(\d+) -->`)
 
-// isWaypointText: a comment Waypoint wrote (a finding, a reply, a review).
+// isWaypointText checks whether body carries a Waypoint HTML comment marker.
+// Callers making security or attribution decisions MUST pair this with author
+// verification via posters.waypointText(author, body) (WP-2707).
 func isWaypointText(body string) bool { return strings.Contains(body, "<!-- waypoint") }
 
-// isPersonComment: a person wrote it, not a bot or Waypoint.
-func isPersonComment(c ThreadComment) bool {
-	return !isWaypointText(c.Body) && !isBotLogin(c.Author) && !isBotText(c.Body)
+// isPersonComment: a person wrote it, not a bot or Waypoint (verified against
+// Waypoint's own non-mirror poster accounts; WP-2707).
+func isPersonComment(c ThreadComment, ours posters) bool {
+	return !ours.waypointText(c.Author, c.Body) && !isBotLogin(c.Author) && !ours.botText(c.Author, c.Body)
 }
 
 // blocksGate says whether a finding of this severity counts at a gate set
@@ -377,7 +380,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 			}
 			if len(th.Comments) > fnd.repliesSeen {
 				if fnd.State == FindingOpen && !th.Resolved && len(th.Comments) > 1 {
-					reply, ok, rerr := s.lastUnansweredPersonReply(ctx, t, f, pr.ID, th, max(1, fnd.repliesSeen))
+					reply, ok, rerr := s.lastUnansweredPersonReply(ctx, t, f, pr.ID, th, max(1, fnd.repliesSeen), ours)
 					if rerr != nil {
 						return rerr
 					}
@@ -436,16 +439,16 @@ func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge,
 // stopping at any Waypoint reply, and returns the latest eligible person (or
 // person-approved outsider) comment so a trailing bot/agent comment cannot
 // swallow a person's unanswered question (audit #2806.2).
-func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *Forge, prID int64, th ReviewThread, minIdx int) (ThreadComment, bool, error) {
+func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *Forge, prID int64, th ReviewThread, minIdx int, ours posters) (ThreadComment, bool, error) {
 	if minIdx < 1 {
 		minIdx = 1
 	}
 	for i := len(th.Comments) - 1; i >= minIdx; i-- {
 		c := th.Comments[i]
-		if isWaypointText(c.Body) {
+		if ours.waypointText(c.Author, c.Body) {
 			return ThreadComment{}, false, nil
 		}
-		if !isPersonComment(c) {
+		if !isPersonComment(c, ours) {
 			continue
 		}
 		ok, err := s.isFindingReplyAuthor(ctx, q, f, prID, c)
@@ -1223,8 +1226,14 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 			earlier = append(earlier, prior{path: f.Path, text: f.Claim, line: line, severity: f.Severity, isFinding: true})
 		}
 	}
+	var ours posters
+	if pr, perr := s.prByID(ctx, s.db.R, prID); perr == nil && pr != nil {
+		if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
+			ours = s.waypointPosters(ctx, f)
+		}
+	}
 	for _, th := range threads {
-		if th.Resolved || len(th.Comments) == 0 || isWaypointText(th.root().Body) {
+		if th.Resolved || len(th.Comments) == 0 || ours.waypointText(th.root().Author, th.root().Body) {
 			continue
 		}
 		earlier = append(earlier, prior{path: th.Path, text: th.root().Body, line: th.Line})
@@ -1274,7 +1283,7 @@ const conversationMax = 6000
 // first, with dismissed/withdrawn/open findings and threads on chunkFiles
 // emitted before unrelated files so large PRs with many rounds never truncate
 // away context on the files currently being reviewed (WP-2087).
-func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunkFiles []fileDiff) string {
+func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunkFiles []fileDiff, ours posters) string {
 	inChunk := map[string]bool{}
 	for _, fd := range chunkFiles {
 		inChunk[fd.path] = true
@@ -1324,7 +1333,7 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 
 	var chunkThreads, otherThreads []ReviewThread
 	for _, th := range threads {
-		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || isWaypointText(th.root().Body) {
+		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || ours.waypointText(th.root().Author, th.root().Body) {
 			continue
 		}
 		if len(inChunk) > 0 && inChunk[th.Path] {
@@ -1348,7 +1357,7 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 	}
 	say := func(c ThreadComment) string {
 		who := c.Author
-		if isWaypointText(c.Body) {
+		if ours.waypointText(c.Author, c.Body) {
 			who = "Waypoint"
 		}
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])

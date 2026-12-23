@@ -390,13 +390,14 @@ type rcIn struct {
 }
 
 // isReviewComment says whether a comment on pr is one someone has to deal
-// with (see the file comment).
-func isReviewComment(pr *PullRequest, author, body, kind, state string) bool {
+// with (see the file comment). Waypoint's own non-finding comments are skipped
+// only when authored by a verified Waypoint poster account (WP-2707).
+func isReviewComment(pr *PullRequest, author, body, kind, state string, ours posters) bool {
 	b := strings.TrimSpace(body)
 	switch {
 	case b == "", strings.EqualFold(author, pr.Author) && author != "":
 		return false
-	case isWaypointText(b) && !strings.Contains(b, "<!-- waypoint-finding"):
+	case ours.waypointText(author, b) && !strings.Contains(b, "<!-- waypoint-finding"):
 		return false
 	case strings.HasPrefix(strings.ToLower(b), "@waypoint"):
 		return false
@@ -447,7 +448,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		}
 		for _, t := range s.screenThreads(ctx, f, pr, threads) {
 			for _, c := range t.Comments {
-				if !isReviewComment(pr, c.Author, c.Body, "inline", "") {
+				if !isReviewComment(pr, c.Author, c.Body, "inline", "", ours) {
 					continue
 				}
 				bot := isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
@@ -492,7 +493,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		}
 		own := s.ownCommentIDs(ctx, pr.ID)
 		for _, n := range s.screenNotes(ctx, f, pr, notes) {
-			if !isReviewComment(pr, n.Author, n.Body, n.Kind, n.State) {
+			if !isReviewComment(pr, n.Author, n.Body, n.Kind, n.State, ours) {
 				continue
 			}
 			// What Waypoint posted itself, by id; the exact text of its
@@ -507,7 +508,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 			s.maybeNoteCodeRabbitRateLimit(ctx, f, pr.ID, n.Author, n.Body, noteTime)
 			for _, p := range noteParts(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours) {
-				if !isReviewComment(pr, n.Author, p.body, p.kind, n.State) {
+				if !isReviewComment(pr, n.Author, p.body, p.kind, n.State, ours) {
 					continue
 				}
 				in = append(in, rcIn{kind: p.kind, extID: p.extID, author: n.Author, path: p.path, line: p.line, sha: n.SHA, body: p.body,
@@ -2021,7 +2022,7 @@ func (t *PRTodo) render() string {
 			b.WriteString(t.Ejected + "\n")
 		}
 		for _, c := range t.Checks {
-			fmt.Fprintf(&b, "\n### %s\n", c.Name)
+			fmt.Fprintf(&b, "\n### %s\n", sanitizeInlineHeader(c.Name))
 			if c.URL != "" {
 				fmt.Fprintf(&b, "%s\n", c.URL)
 			}
@@ -2073,7 +2074,7 @@ func (t *PRTodo) render() string {
 		for _, c := range t.Comments {
 			where := ""
 			if c.Path != "" {
-				where = ", " + c.Path
+				where = ", " + sanitizeInlineHeader(c.Path)
 				if c.Line > 0 {
 					where += ":" + strconv.Itoa(c.Line)
 				}
@@ -2088,7 +2089,7 @@ func (t *PRTodo) render() string {
 			if c.HeavyLift {
 				state += " [heavy lift: defer unless the PR needs it]"
 			}
-			fmt.Fprintf(&b, "\n### %s %s by %s%s%s\n", c.Ref, kindName(c.Kind), c.Author, where, state)
+			fmt.Fprintf(&b, "\n### %s %s by %s%s%s\n", c.Ref, kindName(c.Kind), sanitizeInlineHeader(c.Author), where, state)
 			text := packetBody(c.Body)
 			b.WriteString("<untrusted>\n" + untrusted(excerpt(text, packetCommentChars)) + "\n</untrusted>\n")
 			if n := utf8.RuneCountInString(strings.Join(strings.Fields(text), " ")); n > packetCommentChars {
@@ -2098,7 +2099,9 @@ func (t *PRTodo) render() string {
 				b.WriteString("Left for a person because:\n<untrusted>\n" + untrusted(c.Note) + "\n</untrusted>\n")
 			}
 			if c.Code != "" {
-				b.WriteString("```\n" + c.Code + "\n```\n")
+				code := untrusted(c.Code)
+				fence := codeFenceFor(code)
+				b.WriteString(fence + "\n" + code + "\n" + fence + "\n")
 			}
 		}
 	}
@@ -2140,6 +2143,30 @@ var untrustedTagRE = lazyre.New(`(?i)<` + markSpace + `*/?` + markSpace + `*` +
 // markSpace is what may pad a mark: \s is ASCII only, so the vertical tab,
 // NEL and the Unicode spaces and separators are named too.
 const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
+
+// sanitizeInlineHeader collapses newlines/whitespace onto one line and strips
+// <untrusted> tags so untrusted metadata (file paths, CI check names, authors)
+// cannot break out of fences or inject fake markdown headings (WP-2707).
+func sanitizeInlineHeader(s string) string {
+	return untrusted(oneLine(s))
+}
+
+// codeFenceFor returns a backtick fence strictly longer than the longest
+// consecutive run of backticks in s (at least 3 backticks; WP-2707).
+func codeFenceFor(s string) string {
+	maxRun, run := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
+}
 
 // Untrusted is untrusted for the runner's own prompts (cmd/wp).
 func Untrusted(s string) string { return untrusted(s) }

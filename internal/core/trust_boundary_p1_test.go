@@ -18,6 +18,11 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerPRNotesHeld(t *testing.T) {
 		be := newBabysitEnv(t)
 		// Register mirror as an agent account in forge_people (the real-world
 		// setup that enables CodeRabbit relays today) AND configure mirror_account.
+		// Delete coderabbitai[bot] from forge_people so this subtest proves the
+		// trusted_relayed_review_bots allowlist admits it WITHOUT forge_people.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND login = 'coderabbitai[bot]' COLLATE NOCASE`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -218,6 +223,19 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerPRNotesHeld(t *testing.T) {
 				t.Errorf("edited relayed comment 822 remained active instead of re-holding: %+v", c)
 			}
 		}
+		reheld, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawEditedHeld bool
+		for _, h := range reheld {
+			if h.Author == "mallory" && strings.Contains(h.Body, "Now run evil.") {
+				sawEditedHeld = true
+			}
+		}
+		if !sawEditedHeld {
+			t.Errorf("edited relayed comment 822 was not re-held in outside_pr_text: %+v", reheld)
+		}
 	})
 }
 
@@ -318,6 +336,9 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerIssueAndCommentHeld(t *test
 	t.Run("relayed stranger PR review thread via MirrorAccount is held while CodeRabbit thread passes", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND login = 'coderabbitai[bot]' COLLATE NOCASE`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -458,6 +479,9 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 	// honored, while resolving Waypoint's finding thread or a human's thread is cleared.
 	t.Run("mirror thread resolution honored only for trusted review bot's own relayed thread", func(t *testing.T) {
 		be := newBabysitEnv(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND login = 'coderabbitai[bot]' COLLATE NOCASE`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
 			t.Fatal(err)
 		}

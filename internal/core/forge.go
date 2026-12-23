@@ -1019,19 +1019,19 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 		item.Title, item.State, linkURL, item.Title, item.State); err != nil {
 		s.log.WarnContext(ctx, "apply link state", "err", err)
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.kind, el.state, el.title, el.synced_at FROM external_links el WHERE el.url = ?`, linkURL)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.kind, el.repo, el.state, el.title, el.synced_at FROM external_links el WHERE el.url = ?`, linkURL)
 	if err != nil {
 		return
 	}
 	type row struct {
-		id, issueID        int64
-		kind, state, title string
-		syncedAt           sql.NullInt64
+		id, issueID              int64
+		kind, repo, state, title string
+		syncedAt                 sql.NullInt64
 	}
 	var list []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.issueID, &r.kind, &r.state, &r.title, &r.syncedAt); err != nil {
+		if err := rows.Scan(&r.id, &r.issueID, &r.kind, &r.repo, &r.state, &r.title, &r.syncedAt); err != nil {
 			s.log.WarnContext(ctx, "apply link state", "err", err)
 			continue
 		}
@@ -1058,8 +1058,19 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 			if err != nil {
 				return err
 			}
+			outsidePull := false
+			if item.IsPR {
+				outsidePull, err = s.isOutsidePullTx(ctx, t, linkURL, r.repo, item.Number)
+				if err != nil {
+					return err
+				}
+			}
 			kind := ""
 			switch {
+			case outsidePull:
+				// Hold PR lifecycle side effects (automations, notifications,
+				// status transitions) until a person approves the outside PR
+				// (WP-2708, R-568).
 			case item.IsPR && item.State == "merged":
 				kind = EvExternalPRMerged
 			case item.IsPR && item.State == "closed":
@@ -1255,6 +1266,9 @@ func parseGitHubHook(event string, body []byte) (*forgeEvent, error) {
 		Action      string `json:"action"`
 		PullRequest *apiPR `json:"pull_request"`
 		Sender      *user  `json:"sender"`
+		Label       *struct {
+			Name string `json:"name"`
+		} `json:"label"`
 		// review_requested (GitHub; Forgejo sends it as a pull_request
 		// event too): who was asked.
 		RequestedReviewer *user `json:"requested_reviewer"`
@@ -1360,6 +1374,10 @@ func parseGitHubHook(event string, body []byte) (*forgeEvent, error) {
 		}
 		pr := p.PullRequest.pr()
 		pr.actor = ev.sender
+		pr.hookAction = p.Action
+		if (p.Action == "labeled" || p.Action == "label_updated") && p.Label != nil {
+			pr.addedLabel = p.Label.Name
+		}
 		if p.Action == "review_requested" && p.RequestedReviewer != nil {
 			if who := cmp(p.RequestedReviewer.Login, p.RequestedReviewer.Username); who != "" {
 				pr.requested = []string{who}

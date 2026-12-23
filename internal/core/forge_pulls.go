@@ -45,6 +45,8 @@ type ForgePR struct {
 	sameRepo          bool
 	fromFork          bool
 	actor             string
+	hookAction        string
+	addedLabel        string
 	requested         []string
 	wipAuto           bool
 	mergeMute         bool
