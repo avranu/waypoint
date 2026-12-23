@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/decide"
@@ -247,6 +248,17 @@ func (g *gatewayJevDecider) Decide(ctx context.Context, req decide.Request) (*de
 	}, nil
 }
 
+type jevBurstKey struct{}
+
+// jevBurst deduplicates failures from a single parallel sampling wave (such as
+// decideAgain's concurrent samples) even if one goroutine fails fast before
+// siblings finish gatewayWith/aiProvider and snapshot jevFailureEpoch (5747.2).
+type jevBurst struct{ counted atomic.Bool }
+
+func withJevBurst(ctx context.Context) context.Context {
+	return context.WithValue(ctx, jevBurstKey{}, &jevBurst{})
+}
+
 // decideGateway asks the gateway's /v1/systemone decision model directly.
 // Callers should use Service.decide (which chains configured local, gateway,
 // and free-reasoning fallbacks via decide.ChainDecider).
@@ -256,6 +268,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	if !ok || id == 0 {
 		return nil, "", errNoDecider
 	}
+	failEpoch := s.jevFailureEpoch(id)
 	p, err := s.aiProvider(ctx, id)
 	if err != nil {
 		return nil, "", err
@@ -267,7 +280,6 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	cctx, cancel := context.WithTimeout(ctx, jevTimeout)
 	defer cancel()
 	cctx, usage := withUsageSink(cctx)
-	failEpoch := s.jevFailureEpoch(id)
 	start := time.Now()
 	ans, model, err := d.Decide(cctx, p, jevModel, state, questions)
 	tin, tout := usage.tokens()
@@ -315,7 +327,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.resetJevFailures(id)
 			return nil, "", err
 		}
-		if s.noteJevFailure(id, failEpoch) >= jevFailThreshold {
+		if s.noteJevFailure(ctx, id, failEpoch) >= jevFailThreshold {
 			s.resetJevFailures(id)
 			until := s.now().Add(jevFailCooldown)
 			if hasFallback {
@@ -365,11 +377,11 @@ func (s *Service) jevFailureEpoch(pid int64) uint64 {
 
 // noteJevFailure records a transient /v1/systemone outage for pid and returns
 // the current consecutive failure streak. Concurrent in-flight calls that
-// started before an earlier failure or reset already bumped the epoch belong
-// to an earlier burst (such as decideAgain's parallel samples or a stale
-// in-flight failure after recovery) and do not double-count toward
-// jevFailThreshold.
-func (s *Service) noteJevFailure(pid int64, startEpoch uint64) int {
+// started before an earlier failure or reset already bumped the epoch — or
+// siblings sharing a jevBurst wave context even if one failed fast before
+// another snapshotted the epoch (5747.2) — belong to one burst and do not
+// double-count toward jevFailThreshold.
+func (s *Service) noteJevFailure(ctx context.Context, pid int64, startEpoch uint64) int {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -377,6 +389,9 @@ func (s *Service) noteJevFailure(pid int64, startEpoch uint64) int {
 		b.jevFails = map[int64]jevFailState{}
 	}
 	st := b.jevFails[pid]
+	if burst, ok := ctx.Value(jevBurstKey{}).(*jevBurst); ok && burst.counted.Swap(true) {
+		return st.count
+	}
 	if startEpoch < st.epoch {
 		return st.count
 	}

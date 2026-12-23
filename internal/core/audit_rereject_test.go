@@ -294,7 +294,21 @@ func TestOwnRoundBabysitAndLegacyRejectionsStandAgainstExternalAgents(t *testing
 
 		haiku := re.session("claude-haiku-5-5", "high")
 		opus := re.session("claude-opus-5-5", "high")
-		for _, ag := range []*Actor{haiku, opus} {
+		// Even an active babysit job (rejectsOwnRound == true) cannot undo a
+		// legacy agent rejection whose model was not recorded (5747.1).
+		res, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"claude-haiku-5-5","effort":"high"}', 60, 0)`, re.admin.User.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, _ := res.LastInsertId()
+		if res, err := re.s.db.W.Exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, job, re.pr(7).ID); err != nil {
+			t.Fatal(err)
+		} else if n, _ := res.RowsAffected(); n == 0 {
+			re.exec(`INSERT INTO babysits(pr_id, job_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, 0, 0)`, re.pr(7).ID, job, re.admin.User.ID)
+		}
+		babysitHaiku := *re.admin
+		babysitHaiku.Agent, babysitHaiku.RunnerJob = "claude", job
+		for _, ag := range []*Actor{haiku, opus, &babysitHaiku} {
 			leaves(re, 1, "model wasn't recorded", func() error { return re.mark(ag, 1, "rejected", "new", "a.go:2") })
 			for _, state := range []string{"open", "confirmed", "fixed"} {
 				leaves(re, 1, "model wasn't recorded", func() error { return re.mark(ag, 1, state, "", "") })

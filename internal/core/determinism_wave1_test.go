@@ -376,6 +376,27 @@ func TestJevCircuitBreakerDebouncesConcurrentBurstFailures(t *testing.T) {
 			t.Fatalf("post-stale outage %d tripped early: %v", i+1, err)
 		}
 	}
+
+	// Audit #5747.2: a parallel decideAgain wave whose first sample fails fast
+	// BEFORE siblings even enter decideGateway / snapshot failEpoch must still
+	// count as a single outage wave (never tripping on one wave).
+	e.s.resetJevFailures(e.s.gatewayWith(e.ctx, GatewayDecide))
+	waveCtx := withJevBurst(e.ctx)
+	for i := range jevFailThreshold {
+		_, _, err := e.s.decideGateway(waveCtx, "review_again", "hello", qs, false)
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("fast-fail wave sample %d err = %v, want non-wait 503 (single wave must count once)", i+1, err)
+		}
+	}
+	// Two more distinct waves bring total to jevFailThreshold and trip.
+	_, _, err = e.s.decideGateway(withJevBurst(e.ctx), "review_again", "hello", qs, false)
+	if err == nil || errors.As(err, &wait) {
+		t.Fatalf("second distinct wave err = %v, want non-wait 503", err)
+	}
+	_, _, err = e.s.decideGateway(withJevBurst(e.ctx), "review_again", "hello", qs, false)
+	if !errors.As(err, &wait) {
+		t.Fatalf("third distinct wave err = %v, want *aiWaitError", err)
+	}
 }
 
 // WP-2669 Wave 1 (Audit #5630.23, #5630.32, #5629.5, #5629.17, #5629.22): in

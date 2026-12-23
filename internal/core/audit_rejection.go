@@ -581,7 +581,7 @@ func standingRejections(ctx context.Context, q queryer, actor *Actor, m verdictM
 			switch {
 			case weighed != "" && own && m.state == "rejected":
 				refusal = kernel.Forbidden("finding %s already has a rejection that was weighed against its finder, and the round's own isn't: leave it out", id)
-			case !then.Known() && !own:
+			case !then.Known():
 				refusal = kernel.Forbidden("finding %s was already rejected by an agent whose model wasn't recorded, so another agent can't change that verdict: leave it out", id)
 			default:
 				var now strength.Model
