@@ -1702,3 +1702,182 @@ func TestAudit5885_RetrySweepAndInvalidT3ThreadID(t *testing.T) {
 		t.Fatalf("5885.2: CheckArmedHeads did not retry waiting subscription on already-merged PR: state = %q, want %q", subState, PRMergeSubNotified)
 	}
 }
+
+// TestReconciledSafetySnapshotsAndT3Wakeups verifies the stacked behavior of
+// PR #881 (WP-2713) and PR #891 (WP-2737) on DecideRequest and
+// ReleaseSafetyScreen:
+//   - DecideRequest records the request-safety decision snapshot AND dispatches
+//     the event-driven T3 wakeup (without duplicate inline delivery).
+//   - ReleaseSafetyScreen on a SafetyHold issue snapshots the release, retains
+//     task_safety.request_id, AND wakes bound T3 threads.
+//   - ReleaseSafetyScreen on a SafetyPending (non-held) issue snapshots the
+//     release without spuriously waking bound T3 threads.
+func TestReconciledSafetySnapshotsAndT3Wakeups(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	agActor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-reconcile-1", "box", "antigravity", "/work/reconcile", "gemini-4-neon", "high", "thr-reconcile-1", "")
+	if sid == 0 {
+		t.Fatalf("EnsureCLISessionWithDelivery failed: %q", agActor.SessionErr)
+	}
+	agActor.Session = sid
+	agActor.SessionMachine = "box"
+
+	// 1. DecideRequest: snapshot request safety decision AND wake T3 thread via event bus.
+	req, _, err := a.s.CreateRequest(a.ctx, agActor, RequestInput{
+		Kind:    RequestAction,
+		Project: a.p.Key,
+		Title:   "Approve reconciled action",
+		Body:    "Please approve action.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	histReqID := a.s.recordSafetyHistory(a.ctx, safetyHistoryInput{
+		SubjectType: "request",
+		SubjectID:   req.ID,
+		SubjectRef:  req.Ref,
+		ContentHash: "req-hash-1",
+		RequestID:   "gw-req-1",
+		Model:       "deepseek/deepseek-v4.1-flash",
+		Verdict:     RequestSafetyFlagged,
+		Flags:       []string{"external_action"},
+		Reason:      "external side effect",
+	})
+	if histReqID == 0 {
+		t.Fatal("failed to record request safety history")
+	}
+
+	jobsBefore := len(a.jobs)
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Approved."}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("DecideRequest: expected 1 T3 wakeup job, got %d", len(a.jobs)-jobsBefore)
+	}
+	mj := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+	if mj.T3ThreadID != "thr-reconcile-1" || !strings.Contains(mj.Body, "Approved.") {
+		t.Fatalf("DecideRequest: unexpected MessageJob: %+v", mj)
+	}
+	var reqDecisionState string
+	var reqDecidedAt sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT decision_state, decided_at FROM safety_screen_history WHERE id = ?`, histReqID).Scan(&reqDecisionState, &reqDecidedAt); err != nil {
+		t.Fatal(err)
+	}
+	if reqDecisionState != RequestDone || !reqDecidedAt.Valid || reqDecidedAt.Int64 == 0 {
+		t.Fatalf("DecideRequest: expected safety history decision_state=%q with decided_at>0, got state=%q decided_at=%+v", RequestDone, reqDecisionState, reqDecidedAt)
+	}
+
+	// 2. ReleaseSafetyScreen on a SafetyHold issue: snapshots release, preserves
+	// task_safety.request_id, AND wakes bound T3 thread.
+	writer := agentActor(a.admin, "google/antigravity")
+	heldIss, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+		Project:     a.p.Key,
+		Title:       "Held reconciled issue",
+		Agent:       "google/antigravity",
+		Description: "Run `sudo systemctl restart openllms` on host.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, heldIss.ID, sid); err != nil {
+		t.Fatal(err)
+	}
+	heldIn, err := a.s.screenText(a.ctx, a.s.db.R, heldIss.ID)
+	if err != nil || heldIn.hash == "" {
+		t.Fatalf("screenText(heldIss): hash=%q err=%v", heldIn.hash, err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE task_safety SET request_id = 'gw-issue-hold-1' WHERE issue_id = ?`, heldIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	histHoldID := a.s.recordSafetyHistory(a.ctx, safetyHistoryInput{
+		SubjectType: "issue",
+		SubjectID:   heldIss.ID,
+		SubjectRef:  heldIss.Key,
+		ContentHash: heldIn.hash,
+		RequestID:   "gw-issue-hold-1",
+		Model:       "deepseek/deepseek-v4.1-flash",
+		Verdict:     SafetyHold,
+		Flags:       []string{"privilege"},
+		Reason:      "runs as root",
+	})
+	if histHoldID == 0 {
+		t.Fatal("failed to record held issue safety history")
+	}
+
+	jobsBefore = len(a.jobs)
+	released, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, heldIss.Key, heldIn.hash)
+	if err != nil || !released {
+		t.Fatalf("ReleaseSafetyScreen(held): released=%v err=%v", released, err)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("ReleaseSafetyScreen(held): expected 1 T3 wakeup job, got %d", len(a.jobs)-jobsBefore)
+	}
+	var keptReqID string
+	if err := a.s.db.R.QueryRow(`SELECT request_id FROM task_safety WHERE issue_id = ?`, heldIss.ID).Scan(&keptReqID); err != nil {
+		t.Fatal(err)
+	}
+	if keptReqID != "gw-issue-hold-1" {
+		t.Fatalf("ReleaseSafetyScreen(held): expected task_safety.request_id preserved as %q, got %q", "gw-issue-hold-1", keptReqID)
+	}
+	var holdDecisionState string
+	if err := a.s.db.R.QueryRow(`SELECT decision_state FROM safety_screen_history WHERE id = ?`, histHoldID).Scan(&holdDecisionState); err != nil {
+		t.Fatal(err)
+	}
+	if holdDecisionState != SafetyReleased {
+		t.Fatalf("ReleaseSafetyScreen(held): expected history decision_state=%q, got %q", SafetyReleased, holdDecisionState)
+	}
+
+	// 3. ReleaseSafetyScreen on a SafetyPending (non-held) issue: snapshots
+	// release, does NOT wake bound T3 thread.
+	pendIss, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+		Project:     a.p.Key,
+		Title:       "Pending reconciled issue",
+		Agent:       "google/antigravity",
+		Description: "Normal refactor of internal helper.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, pendIss.ID, sid); err != nil {
+		t.Fatal(err)
+	}
+	pendIn, err := a.s.screenText(a.ctx, a.s.db.R, pendIss.ID)
+	if err != nil || pendIn.hash == "" {
+		t.Fatalf("screenText(pendIss): hash=%q err=%v", pendIn.hash, err)
+	}
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`INSERT INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, request_id, error, attempts, created_at, updated_at)
+		VALUES (?, ?, ?, '[]', '[]', '', '', 'gw-issue-pend-1', '', 0, ?, ?)
+		ON CONFLICT(issue_id) DO UPDATE SET text_hash = excluded.text_hash, verdict = excluded.verdict, request_id = excluded.request_id, updated_at = excluded.updated_at`,
+		pendIss.ID, pendIn.hash, SafetyPending, now, now); err != nil {
+		t.Fatal(err)
+	}
+	histPendID := a.s.recordSafetyHistory(a.ctx, safetyHistoryInput{
+		SubjectType: "issue",
+		SubjectID:   pendIss.ID,
+		SubjectRef:  pendIss.Key,
+		ContentHash: pendIn.hash,
+		RequestID:   "gw-issue-pend-1",
+		Verdict:     SafetyPending,
+	})
+	if histPendID == 0 {
+		t.Fatal("failed to record pending issue safety history")
+	}
+
+	jobsBefore = len(a.jobs)
+	released, err = a.s.ReleaseSafetyScreen(a.ctx, a.admin, pendIss.Key, pendIn.hash)
+	if err != nil || !released {
+		t.Fatalf("ReleaseSafetyScreen(pending): released=%v err=%v", released, err)
+	}
+	if len(a.jobs) != jobsBefore {
+		t.Fatalf("ReleaseSafetyScreen(pending): expected 0 T3 wakeup jobs for non-held screen, got %d", len(a.jobs)-jobsBefore)
+	}
+	var pendDecisionState string
+	if err := a.s.db.R.QueryRow(`SELECT decision_state FROM safety_screen_history WHERE id = ?`, histPendID).Scan(&pendDecisionState); err != nil {
+		t.Fatal(err)
+	}
+	if pendDecisionState != SafetyReleased {
+		t.Fatalf("ReleaseSafetyScreen(pending): expected history decision_state=%q, got %q", SafetyReleased, pendDecisionState)
+	}
+}
