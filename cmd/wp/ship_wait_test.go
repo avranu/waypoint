@@ -969,6 +969,9 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 	})
 
 	t.Run("opencode warns without hooks and does not warn once installed", func(t *testing.T) {
+		oldOpenCodeVer := harness.OpenCodeVersionFn
+		harness.OpenCodeVersionFn = func() string { return "opencode v2.4.2" }
+		t.Cleanup(func() { harness.OpenCodeVersionFn = oldOpenCodeVer })
 		t.Setenv("OPENCODE", "1")
 		p := filepath.Join(t.TempDir(), "plugins", "waypoint", "index.js")
 		t.Setenv("WP_OPENCODE_PLUGIN", p)

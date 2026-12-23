@@ -258,13 +258,14 @@ func cmdStageStatus(c *cli, args []string) error {
 			}
 			if st.State == stages.StateRevising {
 				for i := len(st.Reflexion) - 1; i >= 0; i-- {
-					if len(st.Reflexion[i].Notes) > 0 {
-						fmt.Fprintf(&b, "     Revision feedback:\n")
-						for _, note := range st.Reflexion[i].Notes {
-							fmt.Fprintf(&b, "       - %s\n", note)
-						}
-						break
+					if st.Reflexion[i].Kind == stages.ReflexionKindArbiterWait || len(st.Reflexion[i].Notes) == 0 {
+						continue
 					}
+					fmt.Fprintf(&b, "     Revision feedback:\n")
+					for _, note := range st.Reflexion[i].Notes {
+						fmt.Fprintf(&b, "       - %s\n", note)
+					}
+					break
 				}
 			}
 		}

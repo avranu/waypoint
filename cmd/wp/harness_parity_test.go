@@ -477,6 +477,10 @@ func TestAntigravityStopProtectedDiffDeferred(t *testing.T) {
 //   - session.context pushes { type: "text", text } objects onto ev.system
 //   - non-continuing Stop SystemMessage is delivered exactly ONCE via hookRun
 func TestOpenCodePluginRuntimeV2(t *testing.T) {
+	oldOpenCodeVer := harness.OpenCodeVersionFn
+	harness.OpenCodeVersionFn = func() string { return "opencode v2.4.2" }
+	t.Cleanup(func() { harness.OpenCodeVersionFn = oldOpenCodeVer })
+
 	jsBin, err := exec.LookPath("node")
 	if err != nil {
 		jsBin, err = exec.LookPath("bun")
@@ -555,7 +559,10 @@ const synthetics = [];
 const interrupts = [];
 const queuedEvents = [
   { type: "session.created", data: { sessionID: "ses-continue", location: { directory: "/repo" } } },
-  { type: "session.created", data: { sessionID: "ses-child-ev", parentID: "ses-continue", location: { directory: "/repo" } } },
+  { type: "session.created", data: { sessionID: "ses-child-ev", parentID: "ses-continue", agent: "researcher", location: { directory: "/repo" } } },
+  { type: "session.created", data: { sessionID: "ses-grandchild", parentID: "ses-child-ev", agent: "probe", location: { directory: "/repo" } } },
+  { type: "session.created", data: { sessionID: "ses-child-del", parentID: "ses-continue", agent: "worker", location: { directory: "/repo" } } },
+  { type: "session.deleted", data: { sessionID: "ses-child-del" } },
   { type: "session.deleted", data: { sessionID: "ses-gone" } },
 ];
 
@@ -567,7 +574,7 @@ const mockV2Ctx = {
     synthetic: async (args) => { synthetics.push(args); },
     interrupt: async (args) => { interrupts.push(args); },
     get: async ({ sessionID }) => {
-      if (sessionID === "ses-child-lazy") return { id: sessionID, parentID: "ses-root", location: { directory: "/repo" } };
+      if (sessionID === "ses-child-lazy") return { id: sessionID, parentID: "ses-root", agent: "reviewer", location: { directory: "/repo" } };
       return { id: sessionID, location: { directory: "/repo" } };
     },
   },
@@ -596,9 +603,20 @@ await assert.rejects(
   /Waypoint session commands/
 );
 
-// 3. Child sessions (via session.created parentID AND lazy ctx.session.get) send agent_id
+// 3. Child & grandchild sessions (via session.created parentID AND lazy ctx.session.get):
+//    - session.prompt does NOT fire UserPromptSubmit
+//    - tool.execute.before / after report root session_id + child agent_id/agent_type
+//    - experimental.idle fires SubagentStop on root session_id (NEVER Stop or continueSession)
 await sessionHooks["prompt"]({ sessionID: "ses-child-ev", prompt: { text: "/wp exe touch x" } });
 await sessionHooks["prompt"]({ sessionID: "ses-child-lazy", prompt: { text: "/wp exe touch y" } });
+await toolHooks["execute.before"]({ sessionID: "ses-child-ev", tool: "shell", id: "c-child", input: { command: "echo hi" } });
+await toolHooks["execute.after"]({ sessionID: "ses-child-ev", tool: "shell", id: "c-child", input: { command: "echo hi" }, status: "completed", result: { output: "hi" } });
+await toolHooks["execute.before"]({ sessionID: "ses-grandchild", tool: "edit", id: "c-grand", input: { path: "/repo/a.go" } });
+await toolHooks["execute.before"]({ sessionID: "ses-child-lazy", tool: "shell", id: "c-lazy", input: { command: "echo lazy" } });
+await sessionHooks["experimental.idle"]({ sessionID: "ses-child-ev", background: false });
+// Resuming an idle child session via prompt emits SubagentStart again, then idle emits SubagentStop.
+await sessionHooks["prompt"]({ sessionID: "ses-child-ev", prompt: { text: "follow up" } });
+await sessionHooks["experimental.idle"]({ sessionID: "ses-child-ev", background: false });
 
 // 4. tool.execute.before denies blocked tool call
 await assert.rejects(
@@ -649,12 +667,41 @@ assert.ok(ctxEv.system.length > 0);
 assert.ok(ctxEv.system.every((s) => s && s.type === "text" && typeof s.text === "string"));
 assert.ok(ctxEv.system.some((s) => s.text.includes("welcome-context")));
 
-// Verify logged hook payloads include agent_id for both child sessions
+// 8. Verify c11568: child & grandchild hooks report root session_id + child agent_id,
+//    never SessionStart / UserPromptSubmit / Stop / SessionEnd as separate sessions.
 const calls = fs.readFileSync(` + string(logFileJSON) + `, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-const childEvPrompt = calls.find((c) => c.session_id === "ses-child-ev" && c.hook_event_name === "UserPromptSubmit");
-const childLazyPrompt = calls.find((c) => c.session_id === "ses-child-lazy" && c.hook_event_name === "UserPromptSubmit");
-assert.equal(childEvPrompt?.agent_id, "ses-child-ev");
-assert.equal(childLazyPrompt?.agent_id, "ses-child-lazy");
+assert.equal(calls.some((c) => c.agent_id && (c.hook_event_name === "SessionStart" || c.hook_event_name === "UserPromptSubmit" || c.hook_event_name === "Stop" || c.hook_event_name === "SessionEnd")), false);
+assert.equal(calls.some((c) => (c.session_id === "ses-child-ev" || c.session_id === "ses-grandchild" || c.session_id === "ses-child-lazy")), false);
+
+const childStart = calls.find((c) => c.hook_event_name === "SubagentStart" && c.agent_id === "ses-child-ev");
+assert.equal(childStart?.session_id, "ses-continue");
+assert.equal(childStart?.agent_type, "researcher");
+
+const grandStart = calls.find((c) => c.hook_event_name === "SubagentStart" && c.agent_id === "ses-grandchild");
+assert.equal(grandStart?.session_id, "ses-continue");
+assert.equal(grandStart?.agent_type, "probe");
+
+const childPreTool = calls.find((c) => c.hook_event_name === "PreToolUse" && c.tool_use_id === "c-child");
+assert.equal(childPreTool?.session_id, "ses-continue");
+assert.equal(childPreTool?.agent_id, "ses-child-ev");
+
+const grandPreTool = calls.find((c) => c.hook_event_name === "PreToolUse" && c.tool_use_id === "c-grand");
+assert.equal(grandPreTool?.session_id, "ses-continue");
+assert.equal(grandPreTool?.agent_id, "ses-grandchild");
+
+const lazyPreTool = calls.find((c) => c.hook_event_name === "PreToolUse" && c.tool_use_id === "c-lazy");
+assert.equal(lazyPreTool?.session_id, "ses-root");
+assert.equal(lazyPreTool?.agent_id, "ses-child-lazy");
+assert.equal(lazyPreTool?.agent_type, "reviewer");
+
+const childStops = calls.filter((c) => c.hook_event_name === "SubagentStop" && c.agent_id === "ses-child-ev");
+assert.equal(childStops.length, 2);
+assert.ok(childStops.every((c) => c.session_id === "ses-continue"));
+
+const delChildStops = calls.filter((c) => c.hook_event_name === "SubagentStop" && c.agent_id === "ses-child-del");
+assert.equal(delChildStops.length, 1);
+assert.equal(delChildStops[0].session_id, "ses-continue");
+assert.equal(calls.some((c) => c.hook_event_name === "SessionEnd" && (c.session_id === "ses-child-del" || c.agent_id === "ses-child-del")), false);
 
 await cleanup();
 console.log("OPENCODE_RUNTIME_OK");
@@ -695,6 +742,86 @@ console.log("OPENCODE_RUNTIME_OK");
 	hookRun(c, harness.ByName("opencode"), harness.KindEvent, bytes.NewReader(promptRaw), &promptOut, false)
 	if strings.Count(promptOut.String(), "Waypoint protected-file guard:") != 1 || !strings.Contains(promptOut.String(), ".github/workflows/ci.yml") {
 		t.Errorf("expected deferred OpenCode Stop warning exactly once on next prompt, got: %s", promptOut.String())
+	}
+
+	// Prove c11568 & c11571 via hookRun:
+	// (a) When only Unattended[parent] is set (no WP_TASK/WAYPOINT_FOLLOWUP/WAYPOINT_UNATTENDED),
+	//     an OpenCode child subagent's shell/edit calls reported under parent session_id + agent_id
+	//     ARE blocked by the unattended guard on protected files.
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	cGuard := &cli{dir: t.TempDir()}
+	if err := cGuard.updateState(func(s *State) {
+		if s.Unattended == nil {
+			s.Unattended = map[string]time.Time{}
+		}
+		s.Unattended["oc-parent"] = time.Now()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subEditRaw, _ := json.Marshal(map[string]any{
+		"session_id":      "oc-parent",
+		"agent_id":        "oc-child-1",
+		"agent_type":      "researcher",
+		"cwd":             repo,
+		"hook_event_name": harness.EventPreToolUse,
+		"tool_name":       "edit",
+		"tool_input":      map[string]any{"path": filepath.Join(repo, ".github", "workflows", "ci.yml"), "oldString": "a", "newString": "b"},
+	})
+	var subEditOut bytes.Buffer
+	hookRun(cGuard, harness.ByName("opencode"), harness.KindPreTool, bytes.NewReader(subEditRaw), &subEditOut, false)
+	if !strings.Contains(subEditOut.String(), `"decision":"deny"`) {
+		t.Errorf("c11568: expected unattended parent guard to deny child subagent edit on protected file, got: %s", subEditOut.String())
+	}
+
+	// (b) OpenCode v2 `subagent` tool call reaches evalHookGate (denied while paused).
+	cGuard.savePause(json.RawMessage(`{"id":1,"reason":"maintenance pause"}`))
+	subagentToolRaw, _ := json.Marshal(map[string]any{
+		"session_id":      "oc-parent",
+		"cwd":             repo,
+		"hook_event_name": harness.EventPreToolUse,
+		"tool_name":       "subagent",
+		"tool_input":      map[string]any{"agent": "Explore", "prompt": "search files"},
+	})
+	var gateOut bytes.Buffer
+	hookRun(cGuard, harness.ByName("opencode"), harness.KindPreTool, bytes.NewReader(subagentToolRaw), &gateOut, false)
+	if !strings.Contains(gateOut.String(), `"decision":"deny"`) || !strings.Contains(gateOut.String(), "paused") {
+		t.Errorf("c11571: expected OpenCode v2 subagent tool call to hit evalHookGate and deny when paused, got: %s", gateOut.String())
+	}
+
+	// (c) Cross-harness defense-in-depth: SessionStart, Stop, and SessionEnd with
+	//     agent_id set must never run top-level session lifecycle actions on
+	//     Codex, Gemini CLI, or OpenCode (e.g. must not clear parent prompt state
+	//     or emit protected-diff Stop continuations).
+	for _, hName := range []string{"codex", "gemini-cli", "opencode"} {
+		ad := harness.ByName(hName)
+		cSub := &cli{dir: t.TempDir()}
+		cSub.rememberHarnessTurn("parent-"+hName, promptDigest("hello"), harness.Event{InvocationNum: 1})
+		for _, tc := range []struct {
+			kind  string
+			event string
+		}{
+			{harness.KindEvent, harness.EventSessionStart},
+			{harness.KindStop, harness.EventStop},
+			{harness.KindSessionEnd, harness.EventSessionEnd},
+		} {
+			rawEv, _ := json.Marshal(map[string]any{
+				"session_id":      "parent-" + hName,
+				"agent_id":        "child-" + hName,
+				"agent_type":      "subagent",
+				"cwd":             repo,
+				"hook_event_name": tc.event,
+			})
+			var out bytes.Buffer
+			hookRun(cSub, ad, tc.kind, bytes.NewReader(rawEv), &out, false)
+			if strings.Contains(out.String(), "protected-file") || strings.Contains(out.String(), "continue") {
+				t.Errorf("%s %s with agent_id emitted top-level stop/start response: %s", hName, tc.event, out.String())
+			}
+		}
+		if cSub.lastHarnessPrompt("parent-"+hName) == "" {
+			t.Errorf("%s subagent Stop/SessionEnd clobbered parent prompt state", hName)
+		}
 	}
 }
 

@@ -22,10 +22,10 @@ var (
 	opencodeVerCache string
 )
 
-// opencodeVersionFn reports the installed OpenCode CLI version string (or ""
+// OpenCodeVersionFn reports the installed OpenCode CLI version string (or ""
 // when unavailable). Overridden in tests so Install never shells out to a
 // machine-dependent binary during unit tests.
-var opencodeVersionFn = detectOpenCodeVersion
+var OpenCodeVersionFn = detectOpenCodeVersion
 
 func detectOpenCodeVersion() string {
 	bin, err := DefaultLookPath("opencode")
@@ -103,6 +103,7 @@ func (opencodeAdapter) Caps() Capabilities {
 		PreToolContext:      false, // tool.hook("execute.before") can deny by throwing, not inject context
 		PostToolContext:     true,  // tool.hook("execute.after") injects into result.output/content or queues for next context
 		DeferredContextHook: false, // PreTool/Stop notes defer via PostTool/prompt additionalContext
+		SubagentHooks:       true,  // plugin emits SubagentStart/SubagentStop on root session for child sessions
 		StopSystemMessage:   false, // non-continuing Stop SystemMessage is deferred by hook_dispatch.go (durable, no duplicate)
 	}
 }
@@ -259,13 +260,16 @@ const NO_PROMPTS = %s;
 
 const pendingSystem = new Map();
 const stopActive = new Set();
-const childSessions = new Map();
+const sessionParents = new Map();
+const sessionAgentTypes = new Map();
+const subagentStopped = new Set();
 const sessionCwd = new Map();
 
-function resolveCwd(ctx, fallback, sessionID) {
+function resolveCwd(ctx, fallback, sessionID, rootSessionID) {
   const candidates = [
     fallback,
     sessionID ? sessionCwd.get(sessionID) : "",
+    rootSessionID ? sessionCwd.get(rootSessionID) : "",
     typeof ctx?.location?.directory === "string" ? ctx.location.directory : "",
     typeof ctx?.directory === "string" ? ctx.directory : "",
     typeof process?.cwd === "function" ? process.cwd() : "",
@@ -337,10 +341,10 @@ function takeSystemContext(sessionID) {
   return ctxText || "";
 }
 
-async function isChildSession(ctx, sessionID) {
-  if (!sessionID) return false;
-  if (childSessions.has(sessionID)) return childSessions.get(sessionID);
-  if (typeof ctx?.session?.get !== "function") return false;
+async function fetchSessionParent(ctx, sessionID) {
+  if (!sessionID) return "";
+  if (sessionParents.has(sessionID)) return sessionParents.get(sessionID) || "";
+  if (typeof ctx?.session?.get !== "function") return "";
   try {
     const info = await ctx.session.get({ sessionID });
     if (info && typeof info === "object") {
@@ -348,18 +352,44 @@ async function isChildSession(ctx, sessionID) {
       if (typeof dir === "string" && dir.trim() !== "") {
         sessionCwd.set(sessionID, dir);
       }
-      const isChild = Boolean(info.parentID);
-      childSessions.set(sessionID, isChild);
-      return isChild;
+      if (typeof info.agent === "string" && info.agent.trim() !== "") {
+        sessionAgentTypes.set(sessionID, info.agent.trim());
+      }
+      const parentID = typeof info.parentID === "string" ? info.parentID.trim() : "";
+      sessionParents.set(sessionID, parentID);
+      return parentID;
     }
   } catch (_) {
     // Do not cache transient lookup failures.
   }
-  return false;
+  return "";
 }
 
-function agentFields(isChild, sessionID) {
-  return isChild ? { agent_id: sessionID, agent_type: "subagent" } : {};
+async function resolveSessionIdentity(ctx, sessionID) {
+  if (!sessionID) {
+    return { rootSessionID: "", isChild: false, agentType: "" };
+  }
+  const firstParent = await fetchSessionParent(ctx, sessionID);
+  if (!firstParent) {
+    return { rootSessionID: sessionID, isChild: false, agentType: "" };
+  }
+  let cur = firstParent;
+  const seen = new Set([sessionID, cur]);
+  for (let depth = 0; depth < 16; depth++) {
+    const next = await fetchSessionParent(ctx, cur);
+    if (!next || seen.has(next)) break;
+    seen.add(next);
+    cur = next;
+  }
+  return {
+    rootSessionID: cur,
+    isChild: true,
+    agentType: sessionAgentTypes.get(sessionID) || "subagent",
+  };
+}
+
+function agentFields(identity, sessionID) {
+  return identity.isChild ? { agent_id: sessionID, agent_type: identity.agentType || "subagent" } : {};
 }
 
 async function continueSession(ctx, sessionID, reason) {
@@ -385,13 +415,24 @@ async function continueSession(ctx, sessionID, reason) {
 
 async function handleStop(ctx, sessionID, cwd) {
   if (!sessionID) return;
-  const isChild = await isChildSession(ctx, sessionID);
+  const id = await resolveSessionIdentity(ctx, sessionID);
+  if (id.isChild) {
+    if (!subagentStopped.has(sessionID)) {
+      subagentStopped.add(sessionID);
+      await runWaypointHook("event", {
+        session_id: id.rootSessionID,
+        cwd: resolveCwd(ctx, cwd, sessionID, id.rootSessionID),
+        hook_event_name: "SubagentStop",
+        ...agentFields(id, sessionID),
+      }, 5000);
+    }
+    return;
+  }
   const rep = await runWaypointHook("stop", {
     session_id: sessionID,
-    cwd: resolveCwd(ctx, cwd, sessionID),
+    cwd: resolveCwd(ctx, cwd, sessionID, sessionID),
     hook_event_name: "Stop",
     stop_hook_active: stopActive.has(sessionID),
-    ...agentFields(isChild, sessionID),
   }, 20000);
   if (rep.decision === "continue" && rep.reason) {
     stopActive.add(sessionID);
@@ -414,27 +455,54 @@ async function handleSessionEvent(ctx, event) {
     if (typeof dir === "string" && dir.trim() !== "") {
       sessionCwd.set(sessionID, dir);
     }
-    const isChild = Boolean(data.parentID);
-    childSessions.set(sessionID, isChild);
+    if (typeof data.agent === "string" && data.agent.trim() !== "") {
+      sessionAgentTypes.set(sessionID, data.agent.trim());
+    }
+    const parentID = typeof data.parentID === "string" ? data.parentID.trim() : "";
+    sessionParents.set(sessionID, parentID);
+    const id = await resolveSessionIdentity(ctx, sessionID);
+    if (id.isChild) {
+      subagentStopped.delete(sessionID);
+      const rep = await runWaypointHook("event", {
+        session_id: id.rootSessionID,
+        cwd: resolveCwd(ctx, dir, sessionID, id.rootSessionID),
+        hook_event_name: "SubagentStart",
+        ...agentFields(id, sessionID),
+      }, 10000);
+      if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
+      return;
+    }
     const rep = await runWaypointHook("event", {
       session_id: sessionID,
-      cwd: resolveCwd(ctx, dir, sessionID),
+      cwd: resolveCwd(ctx, dir, sessionID, sessionID),
       hook_event_name: "SessionStart",
-      ...agentFields(isChild, sessionID),
     }, 10000);
     if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
   } else if (event.type === "session.deleted") {
-    const cwd = resolveCwd(ctx, dir, sessionID);
-    const isChild = childSessions.get(sessionID) === true;
+    const id = await resolveSessionIdentity(ctx, sessionID);
+    const cwd = resolveCwd(ctx, dir, sessionID, id.rootSessionID);
+    const alreadyStopped = subagentStopped.has(sessionID);
     pendingSystem.delete(sessionID);
     stopActive.delete(sessionID);
-    childSessions.delete(sessionID);
+    subagentStopped.delete(sessionID);
+    sessionParents.delete(sessionID);
+    sessionAgentTypes.delete(sessionID);
     sessionCwd.delete(sessionID);
+    if (id.isChild) {
+      if (!alreadyStopped) {
+        await runWaypointHook("event", {
+          session_id: id.rootSessionID,
+          cwd,
+          hook_event_name: "SubagentStop",
+          ...agentFields(id, sessionID),
+        }, 2000);
+      }
+      return;
+    }
     await runWaypointHook("session-end", {
       session_id: sessionID,
       cwd,
       hook_event_name: "SessionEnd",
-      ...agentFields(isChild, sessionID),
     }, 2000);
   }
 }
@@ -460,17 +528,33 @@ export default {
       track(await ctx.session.hook("prompt", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
         if (!sessionID) return;
+        const id = await resolveSessionIdentity(ctx, sessionID);
+        if (id.isChild) {
+          // A child session's prompt is model-written (subagent task/resume),
+          // never a human UserPromptSubmit. If this child was previously idle,
+          // emit SubagentStart for the resumed turn so SubagentStart/Stop stay balanced.
+          if (subagentStopped.delete(sessionID)) {
+            const rep = await runWaypointHook("event", {
+              session_id: id.rootSessionID,
+              cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
+              hook_event_name: "SubagentStart",
+              ...agentFields(id, sessionID),
+            }, 10000);
+            if (rep.additionalContext) {
+              queueSystemContext(sessionID, rep.additionalContext);
+            }
+          }
+          return;
+        }
         stopActive.delete(sessionID);
         const prompt = typeof ev?.prompt?.text === "string"
           ? ev.prompt.text
           : (typeof ev?.prompt === "string" ? ev.prompt : "");
-        const isChild = await isChildSession(ctx, sessionID);
         const rep = await runWaypointHook("event", {
           session_id: sessionID,
-          cwd: resolveCwd(ctx, "", sessionID),
+          cwd: resolveCwd(ctx, "", sessionID, sessionID),
           hook_event_name: "UserPromptSubmit",
           prompt,
-          ...agentFields(isChild, sessionID),
         }, 300000);
         if (rep.stop) {
           throw new Error(rep.stopReason || "Stopped by Waypoint");
@@ -500,15 +584,15 @@ export default {
     if (typeof ctx?.tool?.hook === "function") {
       track(await ctx.tool.hook("execute.before", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
-        const isChild = await isChildSession(ctx, sessionID);
+        const id = await resolveSessionIdentity(ctx, sessionID);
         const rep = await runWaypointHook("pre-tool", {
-          session_id: sessionID,
-          cwd: resolveCwd(ctx, "", sessionID),
+          session_id: id.rootSessionID || sessionID,
+          cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
           hook_event_name: "PreToolUse",
           tool_name: String(ev?.tool || ""),
           tool_input: ev?.input ?? {},
           tool_use_id: String(ev?.id || ""),
-          ...agentFields(isChild, sessionID),
+          ...agentFields(id, sessionID),
         }, 300000);
         if (rep.decision === "deny") {
           throw new Error(rep.reason || "Blocked by Waypoint hook");
@@ -517,19 +601,19 @@ export default {
 
       track(await ctx.tool.hook("execute.after", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
-        const isChild = await isChildSession(ctx, sessionID);
+        const id = await resolveSessionIdentity(ctx, sessionID);
         const toolResp = ev?.status === "completed"
           ? (ev?.result?.output ?? ev?.result?.content ?? "")
           : (ev?.error ? String(ev.error?.message || ev.error) : "");
         const rep = await runWaypointHook("post-tool", {
-          session_id: sessionID,
-          cwd: resolveCwd(ctx, "", sessionID),
+          session_id: id.rootSessionID || sessionID,
+          cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
           hook_event_name: "PostToolUse",
           tool_name: String(ev?.tool || ""),
           tool_input: ev?.input ?? {},
           tool_use_id: String(ev?.id || ""),
           tool_response: toolResp,
-          ...agentFields(isChild, sessionID),
+          ...agentFields(id, sessionID),
         }, 25000);
         if (rep.additionalContext) {
           const reminder = "<system-reminder>\n" + rep.additionalContext + "\n</system-reminder>";
@@ -644,7 +728,7 @@ func (opencodeAdapter) Install(path string, opts InstallOpts) (InstallResult, er
 	// Refuse explicitly if OpenCode 1.x is installed: schema 3 targets OpenCode
 	// v2+ (plugins/waypoint/index.js) and must not silently delete a working 1.x
 	// plugin or leave hooks silently inactive (audit 5745.1; surfaces in wp doctor).
-	ver := strings.TrimSpace(opencodeVersionFn())
+	ver := strings.TrimSpace(OpenCodeVersionFn())
 	if major, ok := parseOpenCodeMajor(ver); ok && major < 2 {
 		return res, fmt.Errorf("OpenCode %s detected: Waypoint's OpenCode hooks require OpenCode v2+ (plugins/waypoint/index.js); upgrade OpenCode to v2+ before running wp hook opencode", ver)
 	}

@@ -104,8 +104,18 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 		return "Glob", rawArgs
 	case "grep":
 		return "Grep", rawArgs
-	case "task", "agent":
-		return "Agent", rawArgs
+	case "subagent", "task", "agent":
+		if m != nil {
+			out := maps.Clone(m)
+			if t := firstString(m, "agent", "subagent_type", "type"); t != "" {
+				out["subagent_type"] = t
+			}
+			if bg, ok := firstBool(m, "run_in_background", "background", "is_background"); ok && bg {
+				out["run_in_background"] = true
+			}
+			return ToolAgent, marshalCanonical(out, rawArgs)
+		}
+		return ToolAgent, rawArgs
 	case "question":
 		return "AskUserQuestion", normalizeOpenCodeQuestions(rawArgs)
 	default:

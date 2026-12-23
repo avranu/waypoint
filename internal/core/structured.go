@@ -2053,67 +2053,102 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 	}
 }
 
-// stageSessionDeliverable reports whether x can receive a stage handoff or
-// revision wakeup: either it is still live (EndedAt == nil), or it is a
-// T3-hosted thread (including mcp:launch:* Claude Code threads whose subprocess
-// emitted SessionEnd at turn end) that has not lapsed or been left alone (WP-2671).
-func (s *Service) stageSessionDeliverable(ctx context.Context, x *AgentSession, nowMS int64) bool {
+// stageSessionTier classifies whether x can receive a queued stage handoff or
+// revision message (excluding left-alone sessions):
+//   - 3: actively live (EndedAt == nil, State != SessionEnded, seen within 24h)
+//   - 2: recent wakeable ended-turn T3 thread (t3_thread_id set, seen within 24h; WP-2671)
+//   - 1: quiet open session (EndedAt == nil, stored state != ended, quiet >24h;
+//     cannot be pushed immediately, but still queues session_messages so the
+//     person's open terminal receives the update when they return; c11570)
+//   - 0: not eligible (nil, left alone, ended non-T3, or lapsed ended T3)
+func (s *Service) stageSessionTier(ctx context.Context, x *AgentSession, nowMS int64) int {
 	if x == nil || sessionLeftAlone(ctx, s.db.R, x.ID) {
-		return false
+		return 0
 	}
-	if nowMS-x.LastSeenAt.UnixMilli() > sessionEndedAfter.Milliseconds() {
-		return false
+	fresh := nowMS-x.LastSeenAt.UnixMilli() <= sessionEndedAfter.Milliseconds()
+	if fresh && x.EndedAt == nil && x.State != SessionEnded {
+		return 3
 	}
-	if x.EndedAt == nil && x.State != SessionEnded {
-		return true
+	if fresh && cleanT3ThreadID(x.T3ThreadID) != "" {
+		return 2
 	}
-	return cleanT3ThreadID(x.T3ThreadID) != ""
+	if x.EndedAt == nil && x.stored != SessionEnded {
+		return 1
+	}
+	return 0
 }
 
-// resolveLiveStageSession returns the deliverable session bound to stage,
-// preferring any live session (EndedAt == nil, not ended/lapsed/left alone)
-// over an ended-turn T3 session so a newer live session on the issue always
-// wins over a closed T3 thread, while still falling back to a wakeable T3
-// session when no live session exists (2525.7, WP-2671, c11534).
+// resolveLiveStageSession returns the best session to receive a stage handoff
+// or revision message, strictly preferring:
+//  1. a fresh live session (bound or newest on issue), over
+//  2. a recent wakeable ended-turn T3 session (bound or newest on issue; WP-2671, c11534), over
+//  3. a quiet (>24h) open session (ended_at IS NULL, not left alone) so
+//     session_messages rows are still queued for open terminals (c11570).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
 	freshSince := now - sessionEndedAfter.Milliseconds()
 	var boundEndedT3 *AgentSession
+	var boundQuietOpen *AgentSession
 	if stage.SessionID != nil && *stage.SessionID > 0 {
 		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil {
-			if s.stageSessionDeliverable(ctx, x, now) {
-				if x.EndedAt == nil && x.State != SessionEnded {
-					return x
-				}
+			switch s.stageSessionTier(ctx, x, now) {
+			case 3:
+				return x
+			case 2:
 				boundEndedT3 = x
+			case 1:
+				boundQuietOpen = x
 			}
 		}
 	}
-	var fallbackID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, SessionEnded, freshSince).Scan(&fallbackID); err != nil || fallbackID == 0 {
-		// No live session on this issue: keep the bound wakeable T3 session if
-		// we have one, else fall back to the newest recent T3-backed session on
-		// the issue whose subprocess ended its turn while awaiting stage review (WP-2671).
-		if boundEndedT3 != nil {
-			return boundEndedT3
-		}
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND t3_thread_id != '' AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, freshSince).Scan(&fallbackID); err != nil || fallbackID == 0 {
+	loadCandidate := func(query string, args ...any) *AgentSession {
+		var id int64
+		if err := s.db.R.QueryRowContext(ctx, query, args...).Scan(&id); err != nil || id == 0 {
 			return nil
 		}
+		x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, id), now)
+		if err != nil {
+			return nil
+		}
+		return x
 	}
-	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
-	if err != nil || !s.stageSessionDeliverable(ctx, x, now) {
+	var chosen *AgentSession
+	// Tier 1: newest fresh live session on this issue.
+	if x := loadCandidate(`SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, SessionEnded, freshSince); s.stageSessionTier(ctx, x, now) == 3 {
+		chosen = x
+	}
+	// Tier 2: bound wakeable T3 session, else newest recent T3 session on this issue.
+	if chosen == nil && boundEndedT3 != nil {
 		return boundEndedT3
+	}
+	if chosen == nil {
+		if x := loadCandidate(`SELECT id FROM agent_sessions WHERE issue_id = ? AND t3_thread_id != '' AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, freshSince); s.stageSessionTier(ctx, x, now) >= 2 {
+			chosen = x
+		}
+	}
+	// Tier 3: quiet (>24h) open session (bound first, else newest on this issue)
+	// so stage handoffs/revisions still queue in session_messages instead of
+	// being dropped when the user leaves a terminal open overnight.
+	if chosen == nil && boundQuietOpen != nil {
+		return boundQuietOpen
+	}
+	if chosen == nil {
+		if x := loadCandidate(`SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, SessionEnded); s.stageSessionTier(ctx, x, now) >= 1 {
+			chosen = x
+		}
+	}
+	if chosen == nil {
+		return nil
 	}
 	if stage.ID > 0 {
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, x.ID, stage.ID)
+			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, chosen.ID, stage.ID)
 			return err
 		}); err != nil {
-			s.log.WarnContext(ctx, "structured stage: rebind live session", "stage", stage.ID, "session", x.ID, "err", err)
+			s.log.WarnContext(ctx, "structured stage: rebind live session", "stage", stage.ID, "session", chosen.ID, "err", err)
 		}
 	}
-	return x
+	return chosen
 }
 
 // deliverStageHandoff delivers the blind stage prompt (or Reflexion revision
@@ -2135,11 +2170,11 @@ func (s *Service) deliverStageHandoff(ctx context.Context, p *Project, iss *Issu
 	stage.SessionID = &sid
 
 	// Clean next-stage handoff on the same worktree via real autopilot_steps when
-	// FreshSession is true, the session has not ended (advanceStep stops steps on
-	// EndedAt != nil), and autopilot is ON and owns this session (2465.2, 2465.3).
+	// FreshSession is true, the session is live (advanceStep stops steps on
+	// EndedAt != nil or lapsed sessions), and autopilot is ON and owns this session (2465.2, 2465.3).
 	// A stage meant for a fresh session that gets none says so in its prompt.
 	fellBack := !isRevision && stage.FreshSession
-	if fellBack && !cliPolledSession(x) && x.EndedAt == nil {
+	if fellBack && !cliPolledSession(x) && x.EndedAt == nil && x.State != SessionEnded {
 		on, _, err := s.autopilotFor(ctx, s.db.R, x.userID, p.ID)
 		mine, oerr := autopilotOwns(ctx, s.db.R, x.ID)
 		if err == nil && on && oerr == nil && mine {

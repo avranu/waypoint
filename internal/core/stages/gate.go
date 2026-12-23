@@ -399,7 +399,9 @@ func StatusGuidance(runs []StageRun, issueKey string) string {
 				if r.AuditID != nil && *r.AuditID > 0 {
 					return fmt.Sprintf("Next: review findings with `wp audit show %d`, revise %q, and run `%s`.", *r.AuditID, r.StageName, stageDoneCommand(r, issueKey))
 				}
-				return fmt.Sprintf("Next: address the revision feedback for %q and run `%s`.", r.StageName, stageDoneCommand(r, issueKey))
+				if hasDeliverableReflexion(r.Reflexion) {
+					return fmt.Sprintf("Next: address the revision feedback for %q and run `%s`.", r.StageName, stageDoneCommand(r, issueKey))
+				}
 			}
 			return fmt.Sprintf("Next: complete %q and run `%s`.", r.StageName, stageDoneCommand(r, issueKey))
 		}

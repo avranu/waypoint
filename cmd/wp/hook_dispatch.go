@@ -196,6 +196,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		var resumeCtx string
 		var modelPost func()
 		if in.HookEventName == harness.EventSessionStart {
+			// A subagent is never a separate top-level session on any harness
+			// (Codex, Gemini CLI, OpenCode, or Antigravity): ignore SessionStart
+			// when AgentID is set so child lifecycles never create phantom sessions
+			// or clobber the parent session's metadata/baseline model.
+			if in.AgentID != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionStart, RawEvent: in.RawEvent})
+				return
+			}
 			// A subagent's conversation is no session of its own: it is reported on
 			// its parent's (WP-2282), and its instructions come with that SubagentStart.
 			// Because Antigravity fires SessionStart before the subagent's first
@@ -506,6 +514,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				callerLaunch = l
 				toolIn.SessionID = c.subagentRootParent(l.Parent)
 				toolIn.AgentID = in.SessionID
+			} else if parent := antigravityParentOf(in.SessionID, in.TranscriptPath); parent != "" {
+				toolIn.SessionID = c.subagentRootParent(parent)
+				toolIn.AgentID = in.SessionID
 			}
 		}
 		if modelPost := c.deferHarnessModelObservation(adapter, toolIn, caps, false, noPrompts); modelPost != nil {
@@ -580,7 +591,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if caps.PreToolContext {
 				rep.Context = combined
 			} else if caps.DeferredContextHook || caps.PostToolContext {
-				c.addDeferredHookNote(in.SessionID, combined)
+				c.addDeferredHookNote(deferredNoteKey(in), combined)
 			}
 		}
 		writeAdapterReply(stdout, adapter, rep)
@@ -594,6 +605,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if adapter.Name() == "antigravity" {
 			if l := c.subagentOf(in.SessionID); l != nil && l.Parent != "" {
 				toolIn.SessionID = c.subagentRootParent(l.Parent)
+				toolIn.AgentID = in.SessionID
+			} else if parent := antigravityParentOf(in.SessionID, in.TranscriptPath); parent != "" {
+				toolIn.SessionID = c.subagentRootParent(parent)
 				toolIn.AgentID = in.SessionID
 			}
 		}
@@ -612,9 +626,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 
 		var notes []string
+		noteKey := deferredNoteKey(in)
 		extraLen := 0
 		if caps.PostToolContext {
-			extraLen = c.deferredNotesLen(in.SessionID)
+			extraLen = c.deferredNotesLen(noteKey)
 		}
 		// Only fetch mid-turn bundles on PostToolUse when this harness emits
 		// PostToolContext directly; DeferredContextHook harnesses (Antigravity)
@@ -658,9 +673,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 
 		rep := harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent}
 		// Harnesses whose PreToolUse cannot emit context but PostToolUse can
-		// (Gemini CLI) flush PreToolUse deferred notes here.
+		// (Gemini CLI, OpenCode) flush PreToolUse deferred notes here.
 		if caps.PostToolContext {
-			if deferred := c.takeDeferredHookNotes(in.SessionID); deferred != "" {
+			if deferred := c.takeDeferredHookNotes(noteKey); deferred != "" {
 				notes = append([]string{deferred}, notes...)
 			}
 		}
@@ -669,7 +684,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if caps.PostToolContext {
 				rep.Context = combined
 			} else if caps.DeferredContextHook {
-				_ = c.addDeferredHookNote(in.SessionID, combined)
+				_ = c.addDeferredHookNote(noteKey, combined)
 			}
 		}
 		written := writeAdapterReply(stdout, adapter, rep)
@@ -686,6 +701,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	case harness.KindStop:
 		if adapter.Name() == "antigravity" && (c.subagentOf(in.SessionID) != nil || antigravityParentOf(in.SessionID, in.TranscriptPath) != "") {
 			subagentStopped(c, adapter, in, ev, stdout, noPrompts)
+			return
+		}
+		// A subagent turn end is never a top-level session Stop on any harness:
+		// running top-level Stop would clear the parent's prompt/continuation,
+		// pause the parent's task clock, or trigger protected-diff continuations.
+		if in.AgentID != "" {
+			writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventStop, RawEvent: in.RawEvent})
 			return
 		}
 		if adapter.Name() == "antigravity" {
@@ -761,6 +783,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		c.refreshHarnessHooks(adapter)
 
 	case harness.KindSessionEnd:
+		// A subagent ending is never a top-level SessionEnd on any harness:
+		// ending it here would mark the parent session ended or create a phantom
+		// child session and pause the parent's task clock.
+		if in.AgentID != "" || (adapter.Name() == "antigravity" && c.isKnownAntigravitySubagent(in)) {
+			writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionEnd, RawEvent: in.RawEvent})
+			return
+		}
 		// As at Stop: SessionEnd has 2 s, so it is sent before the usage
 		// report's requests, which run on in a process of their own.
 		c.clearHarnessPrompt(in.SessionID)
@@ -779,6 +808,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	default:
 		writeAdapterReply(stdout, adapter, harness.Reply{Event: ev.Event, RawEvent: ev.RawEvent})
 	}
+}
+
+func deferredNoteKey(in hookEventInput) string {
+	if in.AgentID != "" && in.AgentID != in.SessionID {
+		return in.SessionID + ":" + in.AgentID
+	}
+	return in.SessionID
 }
 
 func preToolWatched(name string) bool {

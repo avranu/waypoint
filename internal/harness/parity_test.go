@@ -123,12 +123,16 @@ func TestAllFiveHarnessesRegisteredAndParity(t *testing.T) {
 }
 
 func TestOpenCodeCodecAndInstall(t *testing.T) {
+	oldVerFn := OpenCodeVersionFn
+	OpenCodeVersionFn = func() string { return "opencode v2.4.2" }
+	t.Cleanup(func() { OpenCodeVersionFn = oldVerFn })
+
 	a := ByName("opencode")
 	if a == nil {
 		t.Fatal("opencode adapter not registered")
 	}
 
-	// Decode + tool normalization across bash/read/write/edit/task/question.
+	// Decode + tool normalization across bash/read/write/edit/subagent/task/question.
 	for _, tc := range []struct {
 		rawTool string
 		rawArgs string
@@ -141,6 +145,7 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 		{"write", `{"filePath":"/repo/b.go","content":"hi"}`, ToolWrite, []string{`"file_path":"/repo/b.go"`}},
 		{"edit", `{"filePath":"/repo/c.go","oldString":"a","newString":"b"}`, ToolEdit, []string{`"file_path":"/repo/c.go"`}},
 		{"apply_patch", `{"patchText":"*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch"}`, ToolEdit, []string{`"file_path":"main.go"`}},
+		{"subagent", `{"agent":"researcher","prompt":"audit","background":true}`, ToolAgent, []string{`"subagent_type":"researcher"`, `"prompt":"audit"`, `"run_in_background":true`}},
 		{"task", `{"prompt":"check"}`, ToolAgent, []string{`"prompt":"check"`}},
 		{"question", `{"questions":[{"question":"Pick many","multiple":true,"options":[{"label":"A"},{"label":"B"}]}]}`, "AskUserQuestion", []string{`"multiSelect":true`}},
 	} {
@@ -283,9 +288,7 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	}
 	// 5745.1: OpenCode 1.x is refused explicitly with a v2+ error, does not write
 	// waypoint/index.js, and leaves any existing legacy 1.x plugin intact.
-	oldVerFn := opencodeVersionFn
-	opencodeVersionFn = func() string { return "opencode 1.18.32" }
-	t.Cleanup(func() { opencodeVersionFn = oldVerFn })
+	OpenCodeVersionFn = func() string { return "opencode 1.18.32" }
 	if err := os.WriteFile(legacyOnly, []byte("// "+opencodeHookMarker+" schema=2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +301,7 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("expected OpenCode 1.x refusal not to write waypoint/index.js")
 	}
-	opencodeVersionFn = oldVerFn
+	OpenCodeVersionFn = func() string { return "opencode v2.4.2" }
 	_ = os.Remove(legacyOnly)
 	// Unmanaged file is never overwritten.
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

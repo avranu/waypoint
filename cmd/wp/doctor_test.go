@@ -202,6 +202,9 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	t.Setenv("WP_GEMINI_SETTINGS", filepath.Join(home, ".gemini", "settings.json"))
 	t.Setenv("WP_CODEX_HOOKS", filepath.Join(home, ".codex", "hooks.json"))
 	t.Setenv("WP_OPENCODE_PLUGIN", filepath.Join(home, ".config", "opencode", "plugins", "waypoint", "index.js"))
+	oldOpenCodeVer := harness.OpenCodeVersionFn
+	harness.OpenCodeVersionFn = func() string { return "opencode v2.4.2" }
+	t.Cleanup(func() { harness.OpenCodeVersionFn = oldOpenCodeVer })
 	swapHookExe(t, "/opt/wp/bin/wp")
 
 	repo := initProtectedTestRepo(t)

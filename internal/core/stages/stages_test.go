@@ -1170,3 +1170,47 @@ func TestFailedNonShipFinalStageRequiresPerson(t *testing.T) {
 		t.Fatalf("sanitized StatusGuidance(final verify_ship failed) = %q, want person stop", guide)
 	}
 }
+
+// c11573: StatusGuidance must only tell an agent to address revision feedback
+// when review findings or deliverable reflexion feedback actually exist; infra
+// or empty-diff retries (nil AuditID, no reflexion) and sanitized blind views
+// must not fabricate nonexistent review feedback.
+func TestStatusGuidanceRevisingCases(t *testing.T) {
+	aid := int64(42)
+	withAudit := StageRun{StageID: "plan", StageName: "Plan", State: StateRevising, ReviewEnabled: true, AuditID: &aid}
+	if got := StatusGuidance([]StageRun{withAudit}, "WP-10"); !strings.Contains(got, "wp audit show 42") {
+		t.Errorf("revising with AuditID = %q, want `wp audit show 42`", got)
+	}
+
+	withArbiterGuidance := StageRun{
+		StageID:       "plan",
+		StageName:     "Plan",
+		State:         StateRevising,
+		ReviewEnabled: true,
+		Reflexion:     []ReflexionEntry{{Round: 1, Kind: "arbiter", Notes: []string{"Address rollback gap"}}},
+	}
+	if got := StatusGuidance([]StageRun{withArbiterGuidance}, "WP-10"); !strings.Contains(got, "address the revision feedback") {
+		t.Errorf("revising with arbiter reflexion = %q, want revision feedback guidance", got)
+	}
+
+	infraRetry := StageRun{StageID: "implement", StageName: "Implement", State: StateRevising, ReviewEnabled: true}
+	if got := StatusGuidance([]StageRun{infraRetry}, "WP-10"); strings.Contains(got, "revision feedback") || !strings.Contains(got, "complete \"Implement\"") {
+		t.Errorf("infra/empty-diff retry revising = %q, must not mention nonexistent revision feedback", got)
+	}
+
+	onlyArbiterWait := StageRun{
+		StageID:       "implement",
+		StageName:     "Implement",
+		State:         StateRevising,
+		ReviewEnabled: true,
+		Reflexion:     []ReflexionEntry{{Round: 1, Kind: ReflexionKindArbiterWait, Notes: []string{"transient backoff"}}},
+	}
+	if got := StatusGuidance([]StageRun{onlyArbiterWait}, "WP-10"); strings.Contains(got, "revision feedback") || !strings.Contains(got, "complete \"Implement\"") {
+		t.Errorf("arbiter_wait-only revising = %q, must not treat internal backoff as revision feedback", got)
+	}
+
+	blindSanitized := StageRun{StageID: "plan", StageName: "Plan", State: StateRevising, Blind: true}
+	if got := StatusGuidance([]StageRun{blindSanitized}, "WP-10"); strings.Contains(got, "revision feedback") || strings.Contains(got, "wp audit show") || !strings.Contains(got, "wp stage done WP-10") {
+		t.Errorf("blind sanitized revising = %q, want neutral wp stage done guidance", got)
+	}
+}

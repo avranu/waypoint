@@ -177,8 +177,8 @@ func TestStageReviewCompletionWakesEndedTurnT3ClaudeSession(t *testing.T) {
 	if got.AuditID != nil || got.ReviewRound != 0 || got.FirstReviewModel != "" || len(got.Reflexion) != 0 {
 		t.Errorf("blind stage leaked metadata: %+v", got)
 	}
-	if guide := stages.StatusGuidance(runs, iss.Key); !strings.Contains(guide, "revision feedback") {
-		t.Errorf("blind revising guidance = %q, want revision feedback mention", guide)
+	if guide := stages.StatusGuidance(runs, iss.Key); strings.Contains(guide, "wp audit show") || strings.Contains(guide, "revision feedback") || !strings.Contains(guide, "wp stage done") {
+		t.Errorf("blind revising guidance = %q, want generic wp stage done guidance without fabricating review feedback", guide)
 	}
 
 	// 3. Human / non-blind view keeps AuditID + Reflexion notes and StatusGuidance names `wp audit show <ID>`.
@@ -530,6 +530,30 @@ func TestStageHandoffEndedT3FreshSessionAndLapsedFallback(t *testing.T) {
 	if stoppedSteps != 0 {
 		t.Errorf("c11530: expected 0 stopped autopilot_steps for ended-turn T3 session, got %d", stoppedSteps)
 	}
+	// c11572: prove deliverStageHandoff skipped scheduleFreshStageStep up front
+	// (no "couldn't be started" fallback notification) AND prove scheduleFreshStageStep
+	// itself also refuses ended sessions without inserting an autopilot_steps row.
+	var failNotifs int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND body LIKE '%couldn''t be started%'`, a.admin.User.ID).Scan(&failNotifs); err != nil {
+		t.Fatal(err)
+	}
+	if failNotifs != 0 {
+		t.Errorf("c11572: deliverStageHandoff entered scheduleFreshStageStep error path for ended-turn T3 session (%d failure notifications)", failNotifs)
+	}
+	endedSess, err := scanSession(e.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, res.Session), a.clockNow().UnixMilli())
+	if err != nil || endedSess.EndedAt == nil {
+		t.Fatalf("expected ended session row, got %+v err=%v", endedSess, err)
+	}
+	if err := e.s.scheduleFreshStageStep(e.ctx, endedSess, a.p.ID, StructuredStageRun{ID: 77, IssueID: iss.ID, StageName: "Implement"}); err == nil {
+		t.Errorf("c11572: scheduleFreshStageStep must fail on ended session")
+	}
+	var totalSteps int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM autopilot_steps WHERE session_id = ?`, res.Session).Scan(&totalSteps); err != nil {
+		t.Fatal(err)
+	}
+	if totalSteps != 1 {
+		t.Errorf("c11572: expected only the original seeded autopilot_steps row, got %d", totalSteps)
+	}
 
 	// c11534: a lapsed (>24h) or left-alone ended_at IS NULL session on the same
 	// issue must NOT beat the bound wakeable ended-turn T3 session.
@@ -566,6 +590,41 @@ func TestStageHandoffEndedT3FreshSessionAndLapsedFallback(t *testing.T) {
 		t.Fatalf("c11534: resolveLiveStageSession picked %+v, want bound wakeable T3 session %d", resolved, res.Session)
 	}
 
+	// c11570: when the ONLY session on an issue is an open (>24h quiet, ended_at IS NULL)
+	// Claude terminal, stage handoffs/revisions must STILL queue a session_messages row
+	// rather than dropping it (so the person receives it when they return to the terminal).
+	issQuiet := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Overnight open Claude terminal", Agent: "claude"})
+	quietRes, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "cc-quiet-overnight",
+		Machine:   "t3-handoff-box",
+		CLI:       "claude",
+		Cwd:       "/work/app",
+		At:        a.clockNow().Add(-30 * time.Hour).UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`, issQuiet.ID, a.clockNow().Add(-30*time.Hour).UnixMilli(), quietRes.Session); err != nil {
+		t.Fatal(err)
+	}
+	qsid := quietRes.Session
+	e.s.deliverStageMessage(e.ctx, issQuiet.Issue, StructuredStageRun{
+		ID:        88,
+		IssueID:   issQuiet.ID,
+		StageID:   "plan",
+		StageName: "Plan",
+		State:     stages.StateRevising,
+		SessionID: &qsid,
+	}, "Revise plan with rollback steps", "stage:88:r1:revising")
+	var queuedQuiet int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = 'stage:88:r1:revising' AND state = 'queued'`, quietRes.Session).Scan(&queuedQuiet); err != nil {
+		t.Fatal(err)
+	}
+	if queuedQuiet != 1 {
+		t.Fatalf("c11570: expected 1 queued session_messages row for >24h quiet open session, got %d", queuedQuiet)
+	}
+
 	// c11533: archivedSessionPieces finds gemini-<cli_id> pieces and identifies gemini-cli source hint.
 	nowMS := a.clockNow().UnixMilli()
 	if _, err := e.s.db.W.Exec(`INSERT INTO transcript_pieces(user_id, machine, session, file, kind, gen, fp, from_off, to_off, raw_bytes, stored_bytes, sha256, path, created_at, redacted)
@@ -579,5 +638,88 @@ func TestStageHandoffEndedT3FreshSessionAndLapsedFallback(t *testing.T) {
 	}
 	if got := transcriptSourceHint(pieces[0].file, "gemini-cli"); got != "gemini-cli" {
 		t.Errorf("c11533: transcriptSourceHint = %q, want gemini-cli", got)
+	}
+}
+
+// TestMessageJobTransportFeatureRequiredAtClaimTime proves c11569:
+// jobFeatureCol / jobFeatureColJ enforce FeatureT3Message and FeatureTmuxMessage
+// at runner claim time (not just enqueue time) so a runner sharing the same
+// owner/label without the required transport cannot steal the job.
+func TestMessageJobTransportFeatureRequiredAtClaimTime(t *testing.T) {
+	be := newBabysitEnv(t)
+	plainRunner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "box-no-transport",
+		Version:  "test",
+		Labels:   []string{"shared"},
+		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "codex"}},
+		Features: []string{FeatureMessageLane},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t3Runner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "box-with-t3",
+		Version:  "test",
+		Labels:   []string{"shared"},
+		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "codex"}},
+		Features: []string{FeatureMessageLane, FeatureT3Message},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmuxRunner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "box-with-tmux",
+		Version:  "test",
+		Labels:   []string{"shared"},
+		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "codex"}},
+		Features: []string{FeatureMessageLane, FeatureTmuxMessage},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. T3-backed message job (Claude T3-only or non-Claude T3) requires FeatureT3Message at claim time.
+	t3Raw, _ := json.Marshal(MessageJob{CLI: "claude", T3ThreadID: "mcp:launch:claim1", Body: "wake T3"})
+	t3Job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobMessage,
+		OwnerID: be.admin.User.ID,
+		Label:   "shared",
+		Input:   t3Raw,
+		Timeout: 60,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob(T3): %v", err)
+	}
+	zero := 0.0
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: plainRunner.ID, Wait: &zero}); err != nil || w.Job != nil {
+		t.Fatalf("runner without FeatureT3Message claimed T3 job: job=%+v err=%v", w.Job, err)
+	}
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: tmuxRunner.ID, Wait: &zero}); err != nil || w.Job != nil {
+		t.Fatalf("tmux-only runner claimed T3 job: job=%+v err=%v", w.Job, err)
+	}
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: t3Runner.ID, Wait: &zero}); err != nil || w.Job == nil || w.Job.ID != t3Job.ID {
+		t.Fatalf("FeatureT3Message runner poll = (%+v, %v), want job #%d", w.Job, err, t3Job.ID)
+	}
+
+	// 2. Non-Claude standalone tmux message job requires FeatureTmuxMessage at claim time.
+	tmuxRaw, _ := json.Marshal(MessageJob{CLI: "codex", CLIID: "codex-tmux-1", TmuxPane: "%12", Cwd: "/work/app", Body: "wake tmux"})
+	tmuxJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobMessage,
+		OwnerID: be.admin.User.ID,
+		Label:   "shared",
+		Input:   tmuxRaw,
+		Timeout: 60,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob(tmux): %v", err)
+	}
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: plainRunner.ID, Wait: &zero}); err != nil || w.Job != nil {
+		t.Fatalf("runner without FeatureTmuxMessage claimed tmux job: job=%+v err=%v", w.Job, err)
+	}
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: t3Runner.ID, Wait: &zero}); err != nil || w.Job != nil {
+		t.Fatalf("t3-only runner claimed tmux job: job=%+v err=%v", w.Job, err)
+	}
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: tmuxRunner.ID, Wait: &zero}); err != nil || w.Job == nil || w.Job.ID != tmuxJob.ID {
+		t.Fatalf("FeatureTmuxMessage runner poll = (%+v, %v), want job #%d", w.Job, err, tmuxJob.ID)
 	}
 }

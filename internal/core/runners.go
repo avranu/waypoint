@@ -1075,11 +1075,14 @@ var claimOrder = []string{
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037), OpenLLMs capability-bar routing on opencode
-// (WP-2538), and/or an unreported agent/review/audit job. Multiple features
-// are comma-separated and checked by runnerHasFeatures.
+// session's kickoff (WP-1037), T3/tmux message delivery transport (WP-2361,
+// WP-2671), OpenLLMs capability-bar routing on opencode (WP-2538), and/or an
+// unreported agent/review/audit job. Multiple features are comma-separated and
+// checked by runnerHasFeatures.
 const jobFeatureCol = `trim(` +
 	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN kind = '` + JobMessage + `' AND coalesce(json_extract(input, '$.t3_thread_id'), '') != '' AND coalesce(json_extract(input, '$.compact'), 0) = 0 AND (coalesce(json_extract(input, '$.cli'), '') NOT IN ('', 'claude') OR coalesce(json_extract(input, '$.cli_id'), '') = '') THEN '` + FeatureT3Message + `,' ` +
+	`WHEN kind = '` + JobMessage + `' AND coalesce(json_extract(input, '$.cli'), '') NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`AND (coalesce(json_extract(input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(input, '$.gateway_exclude')), 0) > 0) ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
@@ -1090,6 +1093,8 @@ const jobFeatureCol = `trim(` +
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
 const jobFeatureColJ = `trim(` +
 	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind = '` + JobMessage + `' AND coalesce(json_extract(j.input, '$.t3_thread_id'), '') != '' AND coalesce(json_extract(j.input, '$.compact'), 0) = 0 AND (coalesce(json_extract(j.input, '$.cli'), '') NOT IN ('', 'claude') OR coalesce(json_extract(j.input, '$.cli_id'), '') = '') THEN '` + FeatureT3Message + `,' ` +
+	`WHEN j.kind = '` + JobMessage + `' AND coalesce(json_extract(j.input, '$.cli'), '') NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`AND (coalesce(json_extract(j.input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(j.input, '$.gateway_exclude')), 0) > 0) ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
