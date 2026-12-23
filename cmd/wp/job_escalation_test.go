@@ -29,6 +29,9 @@ func TestQuotaGuardLeavesARaisedModelAlone(t *testing.T) {
 		"with its context suffix":           {"1", fable, fable + "[1m]", false},
 		"another dear model in that job":    {"1", fable, "claude-mythos-5-2", true},
 		"a newer model of the same family":  {"1", fable, fable + "-1", true},
+		"a bare alias matching canonical":   {"1", "opus", "claude-opus-5-5", false},
+		"a bare alias with context suffix":  {"1", "opus", "claude-opus-5-6[1m]", false},
+		"a bare alias stops another family": {"1", "opus", fable, true},
 		"a job nobody raised":               {"1", "", fable, true},
 		"the marker outside a runner's job": {"", fable, fable, true},
 	} {

@@ -387,10 +387,25 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	return false
 }
 
-// guardRaisedModel: model is the one Waypoint raised the job to, with or
-// without Claude Code's context suffix ("[1m]").
+// guardRaisedModel reports whether model is the one Waypoint raised the job to,
+// with or without Claude Code's context suffix ("[1m]"). Pinned version ids
+// match strictly; a bare Claude family alias (e.g. "opus", "fable") matches
+// canonical Claude model ids of that family.
 func guardRaisedModel(model, raised string) bool {
-	return raised != "" && (model == raised || strings.HasPrefix(model, raised+"["))
+	if raised == "" {
+		return false
+	}
+	if model == raised || strings.HasPrefix(model, raised+"[") {
+		return true
+	}
+	alias := strings.ToLower(strings.TrimSpace(raised))
+	for _, v := range burnVendors {
+		if v.prefix == "claude-" && slices.Contains(v.families, alias) {
+			vendor, family := burnFamilyOf(model)
+			return vendor == "claude-" && family == alias
+		}
+	}
+	return false
 }
 
 // maxGuardCrons bounds the per-session scheduled-prompt list in burn state

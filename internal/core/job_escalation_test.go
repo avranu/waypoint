@@ -845,6 +845,55 @@ func TestEscalationStaysOutOfTheBaseline(t *testing.T) {
 	}
 }
 
+// When a session runs both an escalated job and a non-escalated job of the
+// SAME Claude model family in the same hour (e.g. escalated claude-opus-5-5
+// plus ordinary claude-opus-5-5), only the escalated job's share is excluded
+// from the 28-day baseline; the ordinary same-family spend stays in.
+func TestEscalationKeepsSameFamilyOrdinarySpendInBaseline(t *testing.T) {
+	const opusModel = "claude-opus-5-5"
+	l := newLiveEnv(t)
+	active := inEscalationWindow
+	l.setClock(active)
+	hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+
+	ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opusModel, Prompt: "ordinary", Repo: "https://x.test/a/b.git"})
+	raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opusModel, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "raised", Repo: "https://x.test/a/b.git"})
+	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.me.User.ID, JobAgent, "ordinary opus", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.me.User.ID, JobAgent, "raised opus", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(15*time.Minute).UnixMilli(), hour.Add(15*time.Minute).UnixMilli(), hour.Add(30*time.Minute).UnixMilli())
+
+	book, _, err := l.s.loadPrices(l.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, ok := book.find(opusModel)
+	if !ok {
+		t.Fatalf("no price for %s", opusModel)
+	}
+	out60 := int64(math.Round(60 / p.Cost(0, 1_000_000, 0, 0, 0) * 1_000_000))
+	l.exec(`INSERT INTO usage_hours(user_id, machine, hour, repo, model, kind, session, messages, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, 'box', ?, 'acme/app', ?, 'main', 'sess-shared', 2, 0, ?, 0, 0, 0)`,
+		l.me.User.ID, hour.UnixMilli(), opusModel, out60)
+
+	chk, err := l.s.quotaGuardCheck(l.ctx, l.me.User.ID, hour, hour.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(chk.AutomationUSD-60) > 0.05 {
+		t.Fatalf("daily check AutomationUSD = %v, want 60", chk.AutomationUSD)
+	}
+	bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(bl.HourMax-10) > 0.05 || bl.Sessions != 1 {
+		t.Fatalf("baseline HourMax=%v Sessions=%d, want 10 and 1 (ordinary same-family spend must stay in baseline)", bl.HourMax, bl.Sessions)
+	}
+	if share := bl.Models[opusModel]; share != 1 {
+		t.Fatalf("baseline opus share = %v, want 1 (models=%+v)", share, bl.Models)
+	}
+}
+
 // Of an escalated job only what its main driver spent on the escalated model
 // stays out of the baseline: its Haiku helpers' spend is usual.
 func TestEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
