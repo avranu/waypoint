@@ -448,6 +448,7 @@ func TestTrustBoundaryP3_TaskPrepExcludesUnreviewedAgentComments(t *testing.T) {
 	if _, err := e.s.AddComment(e.ctx, agent, iss2.Key, "Safe agent analysis of parser edge cases."); err != nil {
 		t.Fatal(err)
 	}
+	e.s.bg.Wait()
 	withCleanScreenModel(t, e.s)
 	if err := e.s.runScreen(e.ctx, iss2.ID); err != nil {
 		t.Fatalf("runScreen: %v", err)
