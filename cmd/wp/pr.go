@@ -283,11 +283,11 @@ func (d *prDetail) text() string {
 	case d.State == "open" || d.State == "draft":
 		b.WriteString("\nNot ready:\n")
 		for _, r := range sh.Readiness.Reasons {
-			fmt.Fprintf(&b, "  - %s\n", r)
+			fmt.Fprintf(&b, "  - <untrusted>%s</untrusted>\n", kernel.Untrusted(r))
 		}
 	}
 	for _, n := range sh.Readiness.Notes {
-		fmt.Fprintf(&b, "Note: %s.\n", n)
+		fmt.Fprintf(&b, "Note: <untrusted>%s</untrusted>.\n", kernel.Untrusted(n))
 	}
 	if a := sh.Armed; a != nil {
 		who := a.By
@@ -304,7 +304,7 @@ func (d *prDetail) text() string {
 		}
 		fmt.Fprintf(&b, "Armed by %s: merges when ready%s.\n", who, map[bool]string{true: ", " + a.Style, false: ""}[a.Style != ""])
 		if a.Note != "" {
-			fmt.Fprintf(&b, "  it tried: %s\n", a.Note)
+			fmt.Fprintf(&b, "  it tried: <untrusted>%s</untrusted>\n", kernel.Untrusted(a.Note))
 		}
 	}
 	if line := d.babysitterStatusLine(); line != "" {
@@ -328,7 +328,7 @@ func (d *prDetail) text() string {
 		fmt.Fprintf(&b, "\nChecks (%s):\n", map[bool]string{true: "unread", false: sh.CI}[sh.CI == ""])
 		failed := false
 		for _, c := range sh.Checks {
-			line := fmt.Sprintf("  %-8s %s", c.State, c.Name)
+			line := fmt.Sprintf("  %-8s <untrusted>%s</untrusted>", c.State, kernel.Untrusted(c.Name))
 			if c.State == "failed" && c.URL != "" {
 				line += "  " + c.URL
 			}
@@ -342,7 +342,7 @@ func (d *prDetail) text() string {
 	if sh.Gate.Enabled {
 		fmt.Fprintf(&b, "\nReview gate (%s and above): %s", severityP[sh.Gate.Severity], cmpStr(sh.Gate.State, "not evaluated"))
 		if sh.Gate.Note != "" {
-			b.WriteString(" - " + sh.Gate.Note)
+			b.WriteString(" - <untrusted>" + kernel.Untrusted(sh.Gate.Note) + "</untrusted>")
 		}
 		b.WriteByte('\n')
 		if strings.HasPrefix(sh.Gate.Note, "The review didn't run") {
@@ -358,7 +358,11 @@ func (d *prDetail) text() string {
 			}
 			fmt.Fprintf(&b, "  #%d %s %-9s %s  <untrusted>%s</untrusted>\n", f.ID, severityP[f.Severity], f.State, kernel.Untrusted(place), kernel.Untrusted(f.Claim))
 			for _, h := range f.History {
-				fmt.Fprintf(&b, "        -> %s by %s%s%s\n", h.State, h.By, map[bool]string{true: " at " + shortSHA(h.SHA), false: ""}[h.SHA != ""], map[bool]string{true: ": " + h.Note, false: ""}[h.Note != ""])
+				note := ""
+				if h.Note != "" {
+					note = ": <untrusted>" + kernel.Untrusted(h.Note) + "</untrusted>"
+				}
+				fmt.Fprintf(&b, "        -> %s by <untrusted>%s</untrusted>%s%s\n", h.State, kernel.Untrusted(h.By), map[bool]string{true: " at " + shortSHA(h.SHA), false: ""}[h.SHA != ""], note)
 			}
 		}
 	}

@@ -639,7 +639,6 @@ type RunnerWork struct {
 type RunnerClaim struct {
 	ID      int64           `json:"id"`
 	Kind    string          `json:"kind"`
-	Source  string          `json:"source,omitempty"`
 	Title   string          `json:"title"`
 	Input   json.RawMessage `json:"input"`
 	Timeout int             `json:"timeout"` // seconds
@@ -1461,9 +1460,8 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if err := s.recordHandedOver(ctx, t, c.Kind, c.Input, source, c.Timeout, r.Owner.ID); err != nil {
 					return err
 				}
-				c.Source = source
 				c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
-				if agent, ok := jobTokenAgentFor(c.Kind, source, c.Input); ok {
+				if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
 					ro, perms := jobTokenPermissionsFor(c.Kind, source, c.Input)
 					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, ro, perms); err != nil {
 						return err

@@ -25,7 +25,7 @@ import (
 
 func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work string) (*cliDriver, error) {
 	prompt := in.Prompt
-	if in.Confine && !confinedCLIs[in.CLI] && (in.CLI != "antigravity" || in.ReadOnly) {
+	if in.Confine && !confinedCLIs[in.CLI] {
 		return nil, fmt.Errorf("%s can't be confined to the checkout, so it isn't used on text others wrote (pull request reviews); use claude or opencode, or a provider model", in.CLI)
 	}
 	switch in.CLI {
@@ -1219,7 +1219,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"deny","webfetch":"deny"}`
 	case "edit_run":
 		if in.Confine {
-			d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"allow","bash":"allow","webfetch":"deny"}`
+			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow","edit":"allow","bash":"allow","external_directory":"deny","webfetch":"deny"}`
 		} else {
 			d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
 		}
@@ -1751,9 +1751,6 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		env[runnerReadOnlyEnv] = "1"
 	case "edit_run":
 		args = append(args, "--mode", "auto")
-		if in.Confine {
-			args = append(args, "--sandbox")
-		}
 	default:
 		args = append(args, "--mode", "accept-edits")
 	}

@@ -175,15 +175,23 @@ type PrepDueTask struct {
 	Dir     string `json:"dir"`
 }
 
-// prepText is the text a prep reads: title, description and human or
-// human-reviewed comments; unreviewed agent/relayed comments are excluded so
-// unscreened text never enters task prep (WP-2711). Its hash says when a prep
-// is out of date.
+// prepText is the text a prep reads: title, description and comments.
+// Unreviewed agent/relayed comments are excluded unless the issue's current
+// unreviewed text has been cleared or released by the safety screen (WP-2711,
+// audit 5796.8). Its hash says when a prep is out of date.
 func (s *Service) prepText(ctx context.Context, issueID int64) (title, desc string, comments []string, hash string, err error) {
 	if err = s.db.R.QueryRowContext(ctx, `SELECT title, description FROM issues WHERE id = ?`, issueID).Scan(&title, &desc); err != nil {
 		return
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT body FROM comments WHERE issue_id = ? AND (coalesce(agent, '') = '' OR reviewed_at IS NOT NULL) ORDER BY created_at, id`, issueID)
+	includeUnreviewedAgent := false
+	if ts, serr := s.IssueSafety(ctx, s.db.R, issueID); serr == nil && (ts == nil || ts.Verdict == SafetyClear || ts.Verdict == SafetyReleased) {
+		includeUnreviewedAgent = true
+	}
+	q := `SELECT body FROM comments WHERE issue_id = ? AND (coalesce(agent, '') = '' OR reviewed_at IS NOT NULL) ORDER BY created_at, id`
+	if includeUnreviewedAgent {
+		q = `SELECT body FROM comments WHERE issue_id = ? ORDER BY created_at, id`
+	}
+	rows, err := s.db.R.QueryContext(ctx, q, issueID)
 	if err != nil {
 		return
 	}

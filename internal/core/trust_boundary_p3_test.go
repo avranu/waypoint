@@ -323,28 +323,30 @@ func TestTrustBoundaryP3_CodeRabbitAndDependabotScreening(t *testing.T) {
 	})
 }
 
-func TestTrustBoundaryP3_BabysitterJobIsConfined(t *testing.T) {
-	be := newBabysitEnv(t)
-	be.runnerOnline()
-	pr := be.open()
-	be.start(pr)
-	be.ci("7777777aaaa", CheckFailed)
-	jobs := be.jobs()
-	if len(jobs) != 1 {
-		t.Fatalf("expected 1 babysit job, got %v", jobs)
-	}
-	in := be.jobInput(jobs[0])
-	if !in.Confine {
-		t.Fatal("babysitter AgentEditRun job dispatched with Confine=false (unsandboxed host execution)")
-	}
-	// Verify generic confined AgentJob still gets NO token while confined
-	// babysitter job gets its least-privilege babysitJobTokenPermissions token.
+func TestTrustBoundaryP3_ConfinedAgentJobStaysStrictlyTokenless(t *testing.T) {
+	// Confine=true is strictly for read-only checkout confinement (WP-6) and
+	// must never mint a job token. True OS-level confinement of AgentEditRun
+	// babysitter rounds uses Contained (sandbox.OpStart), tracked separately.
 	raw, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Permission: AgentEditRun, Confine: true})
-	if _, ok := jobTokenAgentFor(JobAgent, "", raw); ok {
-		t.Error("generic confined AgentJob unexpectedly minted a job token")
+	if _, ok := jobTokenAgent(JobAgent, raw); ok {
+		t.Error("confined AgentJob unexpectedly minted a job token")
 	}
-	if agent, ok := jobTokenAgentFor(JobAgent, babysitSource, raw); !ok || agent == "" {
-		t.Errorf("confined babysitter job did not mint a job token: agent=%q ok=%v", agent, ok)
+	// Non-confined babysitter AgentEditRun jobs still get least-privilege
+	// babysit permissions (no pulls.merge, design.write, or pages.write).
+	rawBabysit, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Permission: AgentEditRun})
+	if agent, ok := jobTokenAgent(JobAgent, rawBabysit); !ok || agent == "" {
+		t.Errorf("babysitter AgentEditRun job did not mint a job token: agent=%q ok=%v", agent, ok)
+	}
+	ro, perms := jobTokenPermissionsFor(JobAgent, babysitSource, rawBabysit)
+	if ro {
+		t.Error("babysitter job token unexpectedly read-only")
+	}
+	for _, forbidden := range []Permission{PermPullsMerge, PermDesignWrite, PermPagesWrite} {
+		for _, p := range perms {
+			if p == forbidden {
+				t.Errorf("babysitter job token unexpectedly granted %q", forbidden)
+			}
+		}
 	}
 }
 
@@ -420,7 +422,8 @@ func TestTrustBoundaryP3_TaskPrepExcludesUnreviewedAgentComments(t *testing.T) {
 	e := newEnv(t)
 	p := e.project(e.admin, "Prep", "")
 	iss := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Fix parser", Description: "Human-authored task.", Agent: "claude"})
-	// Human comments and reviewed agent comments are kept; unreviewed agent/relayed comments are excluded.
+	// Human comments and reviewed/screened agent comments are kept; unreviewed
+	// and unscreened/held agent/relayed comments are excluded.
 	if _, err := e.s.AddComment(e.ctx, e.admin, iss.Key, "Human context note."); err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +436,28 @@ func TestTrustBoundaryP3_TaskPrepExcludesUnreviewedAgentComments(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(comments) != 1 || comments[0] != "Human context note." {
-		t.Fatalf("prepText returned unexpected comments: %v", comments)
+		t.Fatalf("prepText returned unexpected comments while held: %v", comments)
+	}
+
+	// Once a safety screen model clears an unreviewed agent comment (or a person
+	// releases the screen), prepText includes the screened comment (audit 5796.8).
+	iss2 := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Clean parser", Description: "Human-authored task.", Agent: "claude"})
+	if _, err := e.s.AddComment(e.ctx, e.admin, iss2.Key, "Human note."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddComment(e.ctx, agent, iss2.Key, "Safe agent analysis of parser edge cases."); err != nil {
+		t.Fatal(err)
+	}
+	withCleanScreenModel(t, e.s)
+	if err := e.s.runScreen(e.ctx, iss2.ID); err != nil {
+		t.Fatalf("runScreen: %v", err)
+	}
+	_, _, comments2, _, err := e.s.prepText(context.Background(), iss2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(comments2) != 2 || comments2[1] != "Safe agent analysis of parser edge cases." {
+		t.Fatalf("prepText dropped safety-cleared agent comment (audit 5796.8): %v", comments2)
 	}
 }
 

@@ -142,12 +142,12 @@ func TestCLIPRWait(t *testing.T) {
 	}{
 		{"ready", 0, "ready robin/waypoint#3 at abc1233"},
 		{"merged", 0, "merged 4e7ced0  robin/waypoint#3"},
-		{"failed", 1, "failed robin/waypoint#3 at abc1233: checks failed: ci / backend (pull_request)\n\n" +
+		{"failed", 1, "failed robin/waypoint#3 at abc1233: <untrusted>checks failed: ci / backend (pull_request)</untrusted>\n\n" +
 			"== ci / backend (pull_request)  [3 of 412 lines; wp pr log 3 --check \"ci / backend (pull_request)\" --full for all]\n" +
 			"<untrusted>\n--- FAIL: TestLogin (0.01s)\n    login_test.go:41: status = 200, want 401\nFAIL\tex/auth\t0.4s\n</untrusted>"},
-		{"conflict", 2, "conflict robin/waypoint#3 at abc1233: has conflicts with main"},
-		{"blocked", 3, "blocked robin/waypoint#3 at abc1233: review gate: 1 open finding"},
-		{"waiting", 4, "timed out after 0s: robin/waypoint#3 at abc1233: 1 check still running"},
+		{"conflict", 2, "conflict robin/waypoint#3 at abc1233: <untrusted>has conflicts with main</untrusted>"},
+		{"blocked", 3, "blocked robin/waypoint#3 at abc1233: <untrusted>review gate: 1 open finding</untrusted>"},
+		{"waiting", 4, "timed out after 0s: robin/waypoint#3 at abc1233: <untrusted>1 check still running</untrusted>"},
 		{"closed", 5, "closed robin/waypoint#3 without merging"},
 	} {
 		fake.set(func(f *waitFake) { f.verdicts = []string{c.verdict} })
@@ -170,7 +170,7 @@ func TestCLIPRWait(t *testing.T) {
 		f.verdicts, f.fail, f.waits = []string{"waiting", "waiting", "ready"}, map[int]bool{2: true}, nil
 	})
 	out, code := e.run("pr", "wait", "3")
-	if code != 0 || out != "ready robin/waypoint#3 at abc1233\nWaiting for robin/waypoint#3 at abc1233 (1 check still running)…\n" {
+	if code != 0 || out != "ready robin/waypoint#3 at abc1233\nWaiting for robin/waypoint#3 at abc1233 (<untrusted>1 check still running</untrusted>)…\n" {
 		t.Errorf("wait: exit %d %q", code, out)
 	}
 	fake.set(func(f *waitFake) {
@@ -253,7 +253,7 @@ func TestCLIPRWaitServer(t *testing.T) {
 	gitRepo(t, "git@git.example.com:robin/waypoint.git")
 	start := time.Now()
 	out, code := e.run("pr", "wait", "3", "--timeout", "1s", "--quiet")
-	if code != 4 || out != "timed out after 1s: robin/waypoint#3 at abc1233: checks haven't been read yet\n" || time.Since(start) < time.Second {
+	if code != 4 || out != "timed out after 1s: robin/waypoint#3 at abc1233: <untrusted>checks haven't been read yet</untrusted>\n" || time.Since(start) < time.Second {
 		t.Errorf("wait: exit %d %q after %s", code, out, time.Since(start))
 	}
 	if out := e.wp("pr", "log", "3"); out != "No failed checks on abc1233.\n" {
@@ -268,7 +268,7 @@ func TestPRShowNamesTheLogCommand(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &d); err != nil {
 		t.Fatal(err)
 	}
-	if out := d.text(); !strings.Contains(out, "  failed   ci / e2e (pull_request)  /robin/waypoint/actions/runs/9/jobs/4\n  success  ci / web\nlogs: wp pr log 3\n") {
+	if out := d.text(); !strings.Contains(out, "  failed   <untrusted>ci / e2e (pull_request)</untrusted>  /robin/waypoint/actions/runs/9/jobs/4\n  success  <untrusted>ci / web</untrusted>\nlogs: wp pr log 3\n") {
 		t.Errorf("show:\n%s", out)
 	}
 	d.Shipping.Checks = d.Shipping.Checks[1:]
@@ -285,7 +285,7 @@ func TestPRLogRunnerFault(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &l); err != nil {
 		t.Fatal(err)
 	}
-	if out := l.text(false); !strings.Contains(out, "(failed on its runner: the runner ran out of disk space (runner2). A CI runner problem, not the code; Waypoint re-runs the job itself") {
+	if out := l.text(false); !strings.Contains(out, "(failed on its runner: <untrusted>the runner ran out of disk space</untrusted> (<untrusted>runner2</untrusted>). A CI runner problem, not the code; Waypoint re-runs the job itself") {
 		t.Errorf("text:\n%s", out)
 	}
 }
