@@ -617,6 +617,9 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 	})
 	if err != nil {
 		s.log.Info("audit a pull request skipped", "repo", pr.Repo, "number", pr.Number, "err", err)
+		if forceVerifying && isTransientVerifyPrepareErr(err) {
+			return false, err
+		}
 		return false, nil
 	}
 	if inserted && rotatedReadNothing {
@@ -1575,13 +1578,11 @@ func (s *Service) ensureVerifyingFollowUpAuditState(ctx context.Context, pr *Pul
 	baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
 	priorFail := s.getVerifyRetryFail(baseKey)
 	if priorFail.count > 0 && priorFail.count < verifyAuditMaxRetries {
-		if _, found := s.verifyRetryPlanFor(ctx, pr); !found {
-			notBefore := priorFail.lastAt + verifyAuditRetryCooldown.Milliseconds()
-			if s.nowMS() < notBefore {
-				return verifyAuditState{
-					retryLater: true,
-					retryNote:  fmt.Sprintf("couldn't start verifying follow-up audit yet; retrying at %s UTC (try %d of %d)", time.UnixMilli(notBefore).UTC().Format("15:04"), priorFail.count+1, verifyAuditMaxRetries),
-				}
+		notBefore := priorFail.lastAt + verifyAuditRetryCooldown.Milliseconds()
+		if s.nowMS() < notBefore {
+			return verifyAuditState{
+				retryLater: true,
+				retryNote:  fmt.Sprintf("couldn't start verifying follow-up audit yet; retrying at %s UTC (try %d of %d)", time.UnixMilli(notBefore).UTC().Format("15:04"), priorFail.count+1, verifyAuditMaxRetries),
 			}
 		}
 	}

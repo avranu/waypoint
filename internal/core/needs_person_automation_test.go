@@ -915,7 +915,7 @@ func TestAudit5896Fixes(t *testing.T) {
 		}
 	})
 
-	t.Run("heldUnasked transient askHeld failure stays watching", func(t *testing.T) {
+	t.Run("heldUnasked permanent askHeld error escalates immediately to needs_person", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.runnerOnline()
 		pr := be.open()
@@ -935,19 +935,113 @@ func TestAudit5896Fixes(t *testing.T) {
 		b.RoundSHA = pr.HeadSHA
 		b.Rounds = []BabysitRound{r}
 		be.s.saveRounds(be.ctx, b)
-		// Force askHeld to fail transiently with a canceled read-only context on
-		// userByID -> wait, use a bogus Request ID with canceled ctx or test via
-		// heldWait directly with an erroring owner lookup (transient error).
-		// Setting h.Request to a nonzero id and dropping requests triggers ErrNoRows
-		// (declined), whereas canceling ctx before userByID leaves h.State == heldUnasked.
-		// Instead verify directly that heldWait keeps BabysitWatching when askHeld
-		// leaves h.State == heldUnasked (owner row temporarily unreadable).
-		b.ownerID = 999999 // userByID returns ErrNotFound -> askHeld returns err, leaves h.State == heldUnasked
+		b.ownerID = 999999 // userByID returns ErrNotFound (permanent)
 		if ok := be.s.heldWait(be.ctx, b, pr, &b.Rounds[0]); !ok {
 			t.Fatal("heldWait returned false for heldUnasked")
 		}
-		if cur := be.babysit(); cur.State != BabysitWatching {
-			t.Fatalf("heldUnasked transient error parked in %s (%q), want watching", cur.State, cur.Wait)
+		cur := be.babysit()
+		if cur.State != BabysitNeedsPerson {
+			t.Fatalf("heldUnasked permanent error state=%s (%q), want needs_person", cur.State, cur.Wait)
+		}
+		if cur.NeedsPersonReasonKind != needsperson.ReasonProtectedFilesReqFailed || cur.NeedsPersonTriggerSite != needsperson.SiteHeldWaitUnasked {
+			t.Fatalf("metadata=(%q, %q), want (%q, %q)", cur.NeedsPersonReasonKind, cur.NeedsPersonTriggerSite, needsperson.ReasonProtectedFilesReqFailed, needsperson.SiteHeldWaitUnasked)
+		}
+	})
+
+	t.Run("heldUnasked transient askHeld failure retries bounded and recovers", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		r := BabysitRound{
+			N:   1,
+			SHA: pr.HeadSHA,
+			Held: &HeldEdit{
+				Files: []string{".github/workflows/ci.yml"},
+				Patch: "diff --git a/x b/x\n",
+				State: heldUnasked,
+				Why:   "touches CI",
+			},
+		}
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		b.Rounds = []BabysitRound{r}
+		be.s.saveRounds(be.ctx, b)
+
+		// Inject a transient DB write failure on requests INSERT.
+		be.exec(`CREATE TRIGGER fail_req_insert BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT, 'database is locked'); END`)
+		if ok := be.s.heldWait(be.ctx, b, pr, &b.Rounds[0]); !ok {
+			t.Fatal("heldWait returned false on transient failure")
+		}
+		cur := be.babysit()
+		if cur.State != BabysitWatching {
+			t.Fatalf("try 1 transient askHeld error parked in %s (%q), want watching", cur.State, cur.Wait)
+		}
+		if cur.Rounds[0].Held.AskTries != 1 {
+			t.Fatalf("AskTries = %d, want 1", cur.Rounds[0].Held.AskTries)
+		}
+
+		// Clear transient fault: next step files the request and moves cleanly to heldAsked (needs_person approval).
+		be.exec(`DROP TRIGGER fail_req_insert`)
+		beforeRec := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("held_request", "recovered"))
+		if ok := be.s.heldWait(be.ctx, cur, pr, &cur.Rounds[0]); !ok {
+			t.Fatal("heldWait returned false after transient recovery")
+		}
+		after := be.babysit()
+		if after.State != BabysitNeedsPerson || after.NeedsPersonReasonKind != needsperson.ReasonProtectedFilesApproval || after.NeedsPersonTriggerSite != needsperson.SiteHeldWaitAsked {
+			t.Fatalf("after recovery: state=%s kind=%q site=%q, want needs_person/%s/%s", after.State, after.NeedsPersonReasonKind, after.NeedsPersonTriggerSite, needsperson.ReasonProtectedFilesApproval, needsperson.SiteHeldWaitAsked)
+		}
+		if after.Rounds[0].Held.AskTries != 0 {
+			t.Fatalf("AskTries after recovery = %d, want 0", after.Rounds[0].Held.AskTries)
+		}
+		if got := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("held_request", "recovered")); got != beforeRec+1 {
+			t.Fatalf("held_request recovered delta = %v, want 1", got-beforeRec)
+		}
+	})
+
+	t.Run("heldUnasked repeated transient askHeld failure exhausts and escalates once", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		b.Rounds = []BabysitRound{{
+			N:   1,
+			SHA: pr.HeadSHA,
+			Held: &HeldEdit{
+				Files: []string{".github/workflows/ci.yml"},
+				Patch: "diff --git a/x b/x\n",
+				State: heldUnasked,
+				Why:   "touches CI",
+			},
+		}}
+		be.s.saveRounds(be.ctx, b)
+
+		be.exec(`CREATE TRIGGER fail_req_insert_perm BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT, 'database is locked'); END`)
+		defer be.exec(`DROP TRIGGER IF EXISTS fail_req_insert_perm`)
+
+		beforeExh := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("held_request", "exhausted"))
+		for try := 1; try < heldAskMaxRetries; try++ {
+			cur := be.babysit()
+			be.s.heldWait(be.ctx, cur, pr, &cur.Rounds[0])
+			if got := be.babysit().State; got != BabysitWatching {
+				t.Fatalf("try %d parked in %s, want watching", try, got)
+			}
+		}
+		// Final try exhausts retry budget and escalates to needs_person.
+		cur := be.babysit()
+		be.s.heldWait(be.ctx, cur, pr, &cur.Rounds[0])
+		escalated := be.babysit()
+		if escalated.State != BabysitNeedsPerson || escalated.NeedsPersonReasonKind != needsperson.ReasonProtectedFilesReqFailed || escalated.NeedsPersonTriggerSite != needsperson.SiteHeldWaitUnasked {
+			t.Fatalf("exhausted state=%s kind=%q site=%q, want needs_person/%s/%s", escalated.State, escalated.NeedsPersonReasonKind, escalated.NeedsPersonTriggerSite, needsperson.ReasonProtectedFilesReqFailed, needsperson.SiteHeldWaitUnasked)
+		}
+		// Calling again must not double-increment exhausted.
+		be.s.heldWait(be.ctx, escalated, pr, &escalated.Rounds[0])
+		if got := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("held_request", "exhausted")); got != beforeExh+1 {
+			t.Fatalf("held_request exhausted delta = %v, want 1", got-beforeExh)
 		}
 	})
 
@@ -1057,6 +1151,121 @@ func TestAudit5896Fixes(t *testing.T) {
 		be.s.ensureVerifyingFollowUpAuditState(be.ctx, be.pr(7))
 		if got := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("verify_read_nothing", "exhausted")); got != before+1 {
 			t.Fatalf("verify_read_nothing exhausted incremented by %v on 2 calls, want 1", got-before)
+		}
+	})
+
+	t.Run("forced verifying audit transient insert error schedules bounded retry", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.auditBox()
+		_, _ = seedCarriedUnverifiedFix(t, be, "9c55f38aaaa")
+
+		// Inject a transient SQLite write error during insertAuditTx.
+		be.exec(`CREATE TRIGGER fail_audit_insert BEFORE INSERT ON code_audits BEGIN SELECT RAISE(ABORT, 'database is locked'); END`)
+		be.step()
+		b := be.babysit()
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "couldn't start verifying follow-up audit yet") {
+			t.Fatalf("transient insertAuditTx error parked in %s (%q), want watching with retry note", b.State, b.Wait)
+		}
+
+		// Clear transient fault and advance past cooldown: verifying audit queues cleanly.
+		be.exec(`DROP TRIGGER fail_audit_insert`)
+		be.setClock(be.clockNow().Add(verifyAuditRetryCooldown + time.Minute))
+		be.step()
+		if got := be.audits(); len(got) != 2 || !strings.Contains(got[1], "9c55f38aaaa") {
+			t.Fatalf("expected verifying audit enqueued after insert fault cleared, got %v", got)
+		}
+	})
+
+	t.Run("verify prepare cooldown honored when earlier same-change head has failed audit", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.auditBox()
+		pr, _ := seedCarriedUnverifiedFix(t, be, "9d55f38aaaa")
+
+		// Seed a failed verifying audit on earlier head 9d55f38aaaa, then push
+		// same-content head 9d55f38bbbb (content_sha='9d55f38aaaa') so
+		// verifyRetryPlanFor finds a plan for the current head.
+		now := be.s.nowMS()
+		if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, pr_id, pr_number, status, model, instructions, request_key, owner_id, purpose, error, created_at, finished_at)
+			VALUES (?, ?, ?, 'pr', '9d55f38aaaa', 'main', '9d55f38aaaa', ?, 7, 'failed', 'claude/sonnet', ?, ?, ?, '', 'runner crashed', ?, ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, fmt.Sprintf(prAuditKey, pr.ID, "9d55f38aaaa"), be.admin.User.ID, now+500, now+1000); err != nil {
+			t.Fatal(err)
+		}
+		be.pushMine("9d55f38bbbb")
+		be.ci("9d55f38bbbb", CheckSuccess)
+		be.exec("DELETE FROM code_audits WHERE ref = '9d55f38bbbb'")
+		be.exec(fmt.Sprintf(`UPDATE pull_requests SET carried_sha = '9d55f38bbbb', carried_from_sha = '9d55f38aaaa' WHERE id = %d`, pr.ID))
+
+		var failGetPR atomic.Bool
+		failGetPR.Store(true)
+		orig := be.s.Forges
+		be.s.Forges = transientGetPRForge{shipForge: be.sg, fail: &failGetPR}
+		defer func() { be.s.Forges = orig }()
+
+		prNow := be.pr(7)
+		if _, found := be.s.verifyRetryPlanFor(be.ctx, prNow); !found {
+			t.Fatal("setup error: expected verifyRetryPlanFor to find failed earlier-head audit")
+		}
+
+		// Two steps 10 seconds apart must both return retryLater (honoring cooldown)
+		// instead of burning both prepare retries back-to-back.
+		st1 := be.s.ensureVerifyingFollowUpAuditState(be.ctx, prNow)
+		if !st1.retryLater {
+			t.Fatalf("first transient prepare error: %+v, want retryLater=true", st1)
+		}
+		be.setClock(be.clockNow().Add(10 * time.Second))
+		st2 := be.s.ensureVerifyingFollowUpAuditState(be.ctx, prNow)
+		if !st2.retryLater {
+			t.Fatalf("second step inside cooldown burned retry budget: %+v, want retryLater=true", st2)
+		}
+	})
+
+	t.Run("runner offline past grace records ReasonRunnerUnavailable", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.runnerOnline()
+		be.online, be.away = false, true
+		be.setClock(be.clockNow().Add(2 * time.Minute))
+		be.start(pr)
+		be.ci("7777777aaaa", CheckFailed)
+		be.setClock(be.clockNow().Add(babysitRunnerGrace + time.Minute))
+		be.step()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson {
+			t.Fatalf("state=%s (%q), want needs_person", b.State, b.Wait)
+		}
+		if b.NeedsPersonReasonKind != needsperson.ReasonRunnerUnavailable || b.NeedsPersonTriggerSite != needsperson.SiteBabysitRoundHandover {
+			t.Fatalf("metadata=(%q, %q), want (%q, %q)", b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite, needsperson.ReasonRunnerUnavailable, needsperson.SiteBabysitRoundHandover)
+		}
+		if got := needsperson.CategoryFor(b.NeedsPersonReasonKind); got != needsperson.CategoryAutomationGap {
+			t.Fatalf("category=%q, want %q", got, needsperson.CategoryAutomationGap)
+		}
+	})
+
+	t.Run("protectedHandoff records ReasonProtectedFilesHandoff as human_gate", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		r := BabysitRound{
+			N:       1,
+			SHA:     pr.HeadSHA,
+			To:      "runner",
+			At:      be.clockNow(),
+			Outcome: "changed protected files (.github/workflows/ci.yml)",
+		}
+		be.s.protectedHandoff(be.ctx, b, pr, &r, ".github/workflows/ci.yml", "ci / test fails")
+		cur := be.babysit()
+		if cur.State != BabysitNeedsPerson {
+			t.Fatalf("state=%s (%q), want needs_person", cur.State, cur.Wait)
+		}
+		if cur.NeedsPersonReasonKind != needsperson.ReasonProtectedFilesHandoff || cur.NeedsPersonTriggerSite != needsperson.SiteProtectedHandoff {
+			t.Fatalf("metadata=(%q, %q), want (%q, %q)", cur.NeedsPersonReasonKind, cur.NeedsPersonTriggerSite, needsperson.ReasonProtectedFilesHandoff, needsperson.SiteProtectedHandoff)
+		}
+		if got := needsperson.CategoryFor(cur.NeedsPersonReasonKind); got != needsperson.CategoryHumanGate {
+			t.Fatalf("category=%q, want %q", got, needsperson.CategoryHumanGate)
 		}
 	})
 }

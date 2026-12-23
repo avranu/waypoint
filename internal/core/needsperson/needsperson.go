@@ -103,7 +103,7 @@ func CategoryFor(reasonKind string) string {
 
 // ClassifyBabysitWait derives a best-effort (reasonKind, category) pair from a
 // babysit wait string when structured metadata was not recorded (e.g. legacy
-// rows written before migration 0402).
+// rows written before migration 0408).
 func ClassifyBabysitWait(wait string) (reasonKind, category string) {
 	w := strings.TrimSpace(wait)
 	switch {
@@ -115,7 +115,7 @@ func ClassifyBabysitWait(wait string) (reasonKind, category string) {
 		reasonKind = ReasonReviewComment
 	case strings.HasSuffix(w, " asked for changes"):
 		reasonKind = ReasonChangesRequested
-	case strings.Contains(w, "change to protected files (") && strings.Contains(w, "couldn't be filed yet"):
+	case strings.Contains(w, "change to protected files (") && strings.Contains(w, "couldn't be filed"):
 		reasonKind = ReasonProtectedFilesReqFailed
 	case strings.Contains(w, "change to protected files (") && strings.Contains(w, "waits for your approval"):
 		reasonKind = ReasonProtectedFilesApproval

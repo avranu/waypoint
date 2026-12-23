@@ -13,7 +13,6 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
-	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/project"
@@ -41,7 +40,6 @@ type (
 	PeriodicReviewUrgentPRStall         = periodicreview.UrgentPRStall
 	PeriodicReviewBabysitterHealth      = periodicreview.BabysitterHealth
 	PeriodicReviewNeedsPersonTrigger    = periodicreview.NeedsPersonTrigger
-	NeedsPersonMeta                     = needsperson.Meta
 	PeriodicReviewIncidentAssessment    = periodicreview.IncidentAssessment
 	PeriodicReviewIncidentSignal        = periodicreview.IncidentSignal
 	PeriodicReviewDelta                 = periodicreview.Delta
