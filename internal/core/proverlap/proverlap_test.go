@@ -1213,7 +1213,7 @@ func TestIsIgnoredPath(t *testing.T) {
 		"internal/db/migrations/0401_pr_overlaps.sql",
 		"db/migrations/0002-bar.sql",
 		"migrations/1_init.sql",
-		`internal\db\migrations\0402_pr_overlaps_bounds.sql`,
+		`internal\db\migrations\0409_pr_overlaps_bounds.sql`,
 	}
 	for _, p := range ignored {
 		if !IsIgnoredPath(p) {
