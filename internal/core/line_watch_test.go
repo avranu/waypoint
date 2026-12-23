@@ -290,7 +290,7 @@ func TestStalledLineLeavesAnOutsidersPullRequestToAPerson(t *testing.T) {
 	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM babysits`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_by = NULL, agent = '' WHERE id = ?`, pr.ID); err != nil {
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_by = NULL, agent = '', session_id = NULL WHERE id = ?`, pr.ID); err != nil {
 		t.Fatal(err)
 	}
 	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))

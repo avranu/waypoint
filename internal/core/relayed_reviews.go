@@ -393,24 +393,15 @@ func protectedRelaySpans(text string) [][2]int {
 		}
 		offset = end
 	}
-	var stack []detailsTag
-	for _, ev := range events {
-		if ev.open {
-			if ev.isBlock || len(stack) == 0 {
-				stack = append(stack, ev)
-			}
+	pairs := matchDetailsTags(events)
+	for i, ev := range events {
+		if !ev.open {
 			continue
 		}
-		if len(stack) > 0 {
-			top := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			spans = append(spans, [2]int{top.start, ev.end})
-		}
-	}
-	for _, unclosed := range stack {
-		if unclosed.hasSummary {
-			spans = append(spans, [2]int{unclosed.start, len(text)})
-			break
+		if closeIdx := pairs[i]; closeIdx >= 0 {
+			spans = append(spans, [2]int{ev.start, events[closeIdx].end})
+		} else if ev.hasSummary {
+			spans = append(spans, [2]int{ev.start, len(text)})
 		}
 	}
 	return spans

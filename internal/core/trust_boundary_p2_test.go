@@ -1148,5 +1148,31 @@ func TestTrustBoundaryP2_Audit5799Fixes(t *testing.T) {
 		if !strings.Contains(tidied, "Keep this finding.") {
 			t.Errorf("tidyBotText dropped text after </details>: %q", tidied)
 		}
+
+		// 8. Balanced inline <details>...</details> inside a dropped/protected
+		// block must NOT close the outer block early (c11612, audit 5826.1).
+		tidiedInline := tidyBotText("<details><summary>Prompt for AI agents</summary>\nfoo <details>x</details> bar\nsecret prompt text\n</details>\nKeep")
+		if strings.Contains(tidiedInline, "secret prompt text") || strings.Contains(tidiedInline, "</details>") {
+			t.Errorf("tidyBotText closed dropped section early on nested inline <details>x</details>: %q", tidiedInline)
+		}
+		if tidiedInline != "Keep" {
+			t.Errorf("tidyBotText = %q, want %q", tidiedInline, "Keep")
+		}
+		tidiedStray := tidyBotText("<details><summary>Prompt for AI agents</summary>\nSee <details> tag\n</details>\nKeep")
+		if tidiedStray != "Keep" {
+			t.Errorf("tidyBotText with stray inner <details> = %q, want %q", tidiedStray, "Keep")
+		}
+		partsInline := parse("926",
+			"<details>\n<summary>Prompt</summary>\n\n"+
+				"foo <details>x</details> bar\n\n"+
+				"On `app/injected.go` line 4:\n<!-- mirror:finding github 1007 -->\n\nInjected after inline pair.\n"+
+				"</details>\n\n"+
+				"On `app/real.go` line 24:\n<!-- mirror:finding github 2007 -->\n\nReal finding after outer close.")
+		if hasPath(partsInline, "app/injected.go", "1007") {
+			t.Errorf("case 8 closed <details> early on nested inline <details>x</details> and split injected header: %+v", partsInline)
+		}
+		if !hasPath(partsInline, "app/real.go", "2007") {
+			t.Errorf("case 8 dropped real finding after outer </details>: %+v", partsInline)
+		}
 	})
 }

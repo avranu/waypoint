@@ -295,10 +295,7 @@ func TestReadyCatchUpLimit(t *testing.T) {
 		be.pullHook("opened", p)
 		be.s.Wait()
 		be.drain()
-		if _, err := be.s.StartBabysit(be.ctx, be.agent, be.pr(n).ID, BabysitInput{Via: "ship"}); err != nil {
-			t.Fatal(err)
-		}
-		be.s.Wait()
+		be.start(be.pr(n))
 		be.disarm(n)
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, wait_at = ?, job_id = NULL WHERE pr_id = ?`,
 			BabysitWatching, checksWait+" after merging main into it", be.s.nowMS(), be.pr(n).ID); err != nil {

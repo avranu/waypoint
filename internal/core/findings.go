@@ -56,7 +56,7 @@ var findingMarkerRE = lazyre.New(`<!-- waypoint-finding run=(\d+) n=(\d+) -->`)
 
 // isWaypointText checks whether body carries a Waypoint HTML comment marker.
 // Callers making security or attribution decisions MUST pair this with author
-// verification via posters.waypointText(author, body) (WP-2707).
+// verification via posters.waypointComment(id, author, body) (WP-2707).
 func isWaypointText(body string) bool { return strings.Contains(body, "<!-- waypoint") }
 
 // isPersonComment: a person wrote it, not a bot or Waypoint (verified against

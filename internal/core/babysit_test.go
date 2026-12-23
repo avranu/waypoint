@@ -61,12 +61,6 @@ func newBabysitEnvOn(t *testing.T, kind string) *bsEnv {
 	if _, err := se.s.UpdateForge(se.ctx, se.admin, se.f.ID, ForgeInput{MirrorAccount: str("mirror")}); err != nil {
 		t.Fatal(err)
 	}
-	// Configure `claude` as an admin-listed forge agent account (user_id NULL),
-	// matching production Forgejo setups so bsPR passes verified forge-actor
-	// checks without relying on untrusted PR body text (WP-2706).
-	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE forge_people SET user_id = NULL, person_only = 0 WHERE forge_id = ? AND login = 'claude' COLLATE NOCASE`, se.f.ID); err != nil {
-		t.Fatal(err)
-	}
 	agent := *se.admin
 	agent.Agent = "anthropic/claude-opus-5-5"
 	if _, err := se.s.SessionHook(se.ctx, &agent, []HookEvent{{Event: "SessionStart", SessionID: "cli-1", Machine: "m1", CLI: "claude"}}); err != nil {
@@ -82,6 +76,11 @@ func newBabysitEnvOn(t *testing.T, kind string) *bsEnv {
 // newOverlapEnv is a babysit env with proactive PR overlap reconciliation on.
 func newOverlapEnv(t *testing.T) *bsEnv {
 	be := newBabysitEnv(t)
+	// Overlap tests open in-repo PRs authored by "claude" via webhook; identify
+	// "claude" as Waypoint's own forge account (TokenLogin) so babysitGateCheck
+	// authorizes reconciliation without relying on the removed pr.Agent
+	// body-regex bypass or triggering armed-PR auto-babysit via membership (WP-2706).
+	be.sg.ownLogin = "claude"
 	be.setPROverlapReconcile(true)
 	return be
 }
@@ -104,6 +103,13 @@ func (be *bsEnv) open() *PullRequest {
 	be.pullHook("opened", bsPR)
 	be.s.Wait()
 	be.drain()
+	pr := be.pr(7)
+	// Record the shipping agent's verified opener session so bsPR passes
+	// babysitGateCheck via verified DB session provenance rather than the
+	// removed pr.Agent body-regex bypass (WP-2706).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET session_id = ? WHERE id = ?`, be.agent.Session, pr.ID); err != nil {
+		be.t.Fatal(err)
+	}
 	return be.pr(7)
 }
 
@@ -120,6 +126,14 @@ func (be *bsEnv) push(sha string) {
 
 func (be *bsEnv) start(pr *PullRequest) *Babysit {
 	be.t.Helper()
+	// Simulate wp ship: when the test opened a "claude" PR via webhook without
+	// calling OpenPR, bind it to be.agent's verified session before starting
+	// babysit so it passes babysitGateCheck via session provenance (WP-2706).
+	if pr.sessionID == 0 && !pr.Outside && strings.EqualFold(pr.Author, "claude") {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET session_id = ? WHERE id = ?`, be.agent.Session, pr.ID); err != nil {
+			be.t.Fatal(err)
+		}
+	}
 	b, err := be.s.StartBabysit(be.ctx, be.agent, pr.ID, BabysitInput{Via: "ship"})
 	if err != nil {
 		be.t.Fatal(err)

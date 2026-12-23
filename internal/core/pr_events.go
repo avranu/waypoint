@@ -250,12 +250,6 @@ func (p posters) botText(author, body string) bool {
 	return isBotText(body) && p.ours(author)
 }
 
-// waypointText says whether body carries a Waypoint marker (<!-- waypoint)
-// AND was posted by one of Waypoint's own non-mirror accounts (WP-2707).
-func (p posters) waypointText(author, body string) bool {
-	return isWaypointText(body) && p.ours(author)
-}
-
 // waypointComment says whether a comment carries a Waypoint marker AND was
 // posted by Waypoint (by poster login or DB-recorded own comment ID).
 func (p posters) waypointComment(id, author, body string) bool {

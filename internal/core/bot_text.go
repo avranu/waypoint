@@ -340,11 +340,70 @@ func findDetailsTags(s string) []detailsTag {
 	return out
 }
 
+// matchDetailsTags pairs each <details> open tag index with its matching
+// </details> close tag index (-1 if unclosed). Balanced nested inline
+// <details>...</details> pairs inside a block remain matched so an inner
+// </details> never closes the outer block early (c11612, audit 5826.1). When a
+// block-level <details> would otherwise stay unclosed because a stray unclosed
+// inline prose <details> inside it stole a closing </details>, the stray inline
+// open is dropped so the enclosing block still closes cleanly (audit 5799.2).
+func matchDetailsTags(tags []detailsTag) []int {
+	pairs := make([]int, len(tags))
+	skip := make([]bool, len(tags))
+	var stack []int
+	for {
+		for i := range pairs {
+			pairs[i] = -1
+		}
+		stack = stack[:0]
+		for i, tag := range tags {
+			if skip[i] {
+				continue
+			}
+			if tag.open {
+				stack = append(stack, i)
+			} else if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				pairs[top] = i
+			}
+		}
+		innerBlock := -1
+		for k := len(stack) - 1; k >= 0; k-- {
+			if tags[stack[k]].isBlock {
+				innerBlock = stack[k]
+				break
+			}
+		}
+		if innerBlock < 0 {
+			return pairs
+		}
+		dropped := false
+		for k := len(stack) - 1; k >= 0 && stack[k] > innerBlock; k-- {
+			if !tags[stack[k]].isBlock {
+				skip[stack[k]] = true
+				dropped = true
+			}
+		}
+		for i := len(tags) - 1; i > innerBlock; i-- {
+			if !skip[i] && tags[i].open && !tags[i].isBlock && pairs[i] >= 0 {
+				skip[i] = true
+				dropped = true
+				break
+			}
+		}
+		if !dropped {
+			return pairs
+		}
+	}
+}
+
 // dropSections removes each <details> section whose summary dropSectionRE
 // names, with everything nested in it.
 func dropSections(s string) string {
 	var b strings.Builder
 	tags := findDetailsTags(s)
+	pairs := matchDetailsTags(tags)
 	at := 0
 	for i := 0; i < len(tags); i++ {
 		open := tags[i]
@@ -355,19 +414,10 @@ func dropSections(s string) string {
 		if m == nil || !dropSectionRE.MatchString(strings.TrimSpace(anyTagRE.ReplaceAllString(pictureRE.ReplaceAllString(m[1], ""), ""))) {
 			continue
 		}
-		depth, end := 0, len(s)
-		for j := i; j < len(tags); j++ {
-			if !tags[j].open {
-				depth--
-			} else if tags[j].isBlock || depth == 0 {
-				depth++
-			}
-			if depth == 0 {
-				end, i = tags[j].end, j
-				break
-			}
-		}
-		if depth != 0 {
+		end := len(s)
+		if closeIdx := pairs[i]; closeIdx >= 0 {
+			end, i = tags[closeIdx].end, closeIdx
+		} else {
 			i = len(tags)
 		}
 		b.WriteString(s[at:open.start])
