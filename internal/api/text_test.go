@@ -109,10 +109,13 @@ func TestAgentTaskTextComments(t *testing.T) {
 		{ID: 2, Body: strings.Repeat("é", core.CommentClip), CreatedAt: at, Agent: "anthropic/claude-code", Unreviewed: true},
 	}}
 	got := agentTaskText(task, taskText{})
-	for _, want := range []string{"Do it.", "#1", "@robin", "Not that way.", "This way.", "#2", "anthropic/claude-code", "wp show WP-9"} {
+	for _, want := range []string{"Do it.", "Comments", "#1", "@robin", "Not that way.", "This way.", "#2", "anthropic/claude-code", "unreviewed", "wp show WP-9"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("comments missing %q:\n%s", want, got)
 		}
+	}
+	if strings.Index(got, "#1") > strings.Index(got, "#2") {
+		t.Errorf("comments not ordered oldest first:\n%s", got)
 	}
 	if strings.Count(got, "é") != core.CommentClip/2 {
 		t.Errorf("a long comment isn't cut on a rune at %d bytes: %d é", core.CommentClip, strings.Count(got, "é"))

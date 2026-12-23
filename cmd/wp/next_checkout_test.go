@@ -53,8 +53,8 @@ func TestCheckoutReport(t *testing.T) {
 	}
 
 	before := checkoutReport(clone, "WP-301", nil)
-	if strings.Contains(before, "Third commit") || !strings.Contains(before, "origin/main") {
-		t.Errorf("before the fetch, origin/main is what the clone last saw:\n%s", before)
+	if strings.Contains(before, "Third commit") || !strings.Contains(before, "origin/main") || strings.Contains(before, "behind origin/main") || strings.Contains(before, "ahead of origin/main") {
+		t.Errorf("before the fetch, clone should be even with what it last saw on origin/main:\n%s", before)
 	}
 
 	wait := startFetch(clone)

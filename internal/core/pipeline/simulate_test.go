@@ -30,8 +30,8 @@ func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
 	if res.Counts.ChecksActive != 10 || res.Counts.ChecksSkipped != 11 {
 		t.Fatalf("baseline code round 1 should run 10 checks and skip 11 expanded, got active=%d skipped=%d", res.Counts.ChecksActive, res.Counts.ChecksSkipped)
 	}
-	if res.Council.WillRun || res.Council.SkipReason == "" {
-		t.Fatalf("expected council skipped, got %+v", res.Council)
+	if res.Council.WillRun || !strings.Contains(res.Council.SkipReason, "disabled") {
+		t.Fatalf("expected council disabled, got %+v", res.Council)
 	}
 	var uiGate SimulatedDeterministicGate
 	for _, g := range res.Deterministic {
@@ -68,17 +68,17 @@ func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
 	if resDocs.DiffProfile.DiffType != DiffDocsOnly {
 		t.Fatalf("expected docs_only, got %q", resDocs.DiffProfile.DiffType)
 	}
-	if resDocs.Council.WillRun || resDocs.Council.SkipReason == "" {
+	if resDocs.Council.WillRun || !strings.Contains(resDocs.Council.SkipReason, "first round") {
 		t.Fatalf("expected council skipped on round 2 (first_round_only), got %+v", resDocs.Council)
 	}
 	byID := make(map[string]SimulatedCheck, len(resDocs.Checks))
 	for _, c := range resDocs.Checks {
 		byID[c.ID] = c
 	}
-	if byID["tests"].WillRun || byID["tests"].SkipReason == "" {
+	if byID["tests"].WillRun || !strings.Contains(byID["tests"].SkipReason, "docs_only") {
 		t.Fatalf("expected tests check skipped on docs_only, got %+v", byID["tests"])
 	}
-	if byID["goals"].WillRun || byID["goals"].SkipReason == "" {
+	if byID["goals"].WillRun || !strings.Contains(byID["goals"].SkipReason, "once per run") {
 		t.Fatalf("expected goals skipped on round 2, got %+v", byID["goals"])
 	}
 	if byID["unstated_expectations"].WillRun {
@@ -109,7 +109,7 @@ func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
 	}
 	for _, c := range resAgentR1.Checks {
 		if c.ID == "unstated_expectations" {
-			if c.WillRun || c.SkipReason == "" {
+			if c.WillRun || !strings.Contains(c.SkipReason, "human") {
 				t.Fatalf("expected unstated_expectations skipped for agent-filed task, got %+v", c)
 			}
 		}
@@ -180,8 +180,8 @@ func TestSimulateConfigUnifiedDiffCountsSecretsHygieneAndTestsOnly(t *testing.T)
 		t.Fatalf("expected 1 test file in tests_only diff, got %v", resTests.DiffProfile.TestFiles)
 	}
 	for _, g := range resTests.Deterministic {
-		if g.ID == "targeted_tests" && !strings.Contains(g.TriggeredHint, "1") {
-			t.Fatalf("expected tests_only targeted_tests hint to note test file count, got %q", g.TriggeredHint)
+		if g.ID == "targeted_tests" && !strings.Contains(g.TriggeredHint, "1 test file") {
+			t.Fatalf("expected tests_only targeted_tests hint to note 1 test file, got %q", g.TriggeredHint)
 		}
 	}
 }
@@ -360,7 +360,7 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 		MultiModel: &MultiModelOverride{Enabled: &tVal, Families: &oneFam},
 	}, ConfigOverride{})
 	resEmpty := SimulateConfig(effOneFam, provOneFam, SimulateOptions{Stakes: "high", Round: 1, HumanTask: true})
-	if resEmpty.Council.WillRun || !strings.Contains(resEmpty.Council.SkipReason, "2") {
+	if resEmpty.Council.WillRun || !strings.Contains(resEmpty.Council.SkipReason, "at least 2") {
 		t.Fatalf("expected <2 families skip reason, got %+v", resEmpty.Council)
 	}
 	gatesEmpty := map[string]SimulatedDeterministicGate{}
@@ -388,7 +388,7 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 		t.Fatalf("expected 1 new code file, got %v", resNew.DiffProfile.CodeFiles)
 	}
 	for _, g := range resNew.Deterministic {
-		if g.ID == "test_coverage_delta" && !strings.Contains(g.TriggeredHint, "1") {
+		if g.ID == "test_coverage_delta" && !strings.Contains(g.TriggeredHint, "1 new code file") {
 			t.Fatalf("expected new code file coverage hint, got %q", g.TriggeredHint)
 		}
 	}
@@ -465,15 +465,15 @@ func TestSimulateConfigDisabledOffAndExpandedRuns(t *testing.T) {
 	eff.ExpandedChecks = true
 
 	res := SimulateConfig(eff, prov, SimulateOptions{Paths: []string{"internal/app/x.go"}, Round: 1, HumanTask: true})
-	if st := res.PreTask[0]; st.WillRun || st.SkipReason == "" {
-		t.Fatalf("disabled pre-task step = %+v, want skipped", st)
+	if st := res.PreTask[0]; st.WillRun || !strings.Contains(st.SkipReason, "disabled") {
+		t.Fatalf("disabled pre-task step = %+v, want skipped as disabled", st)
 	}
 	checks := simChecks(res)
-	if c := checks["goals"]; c.WillRun || c.SkipReason == "" {
-		t.Fatalf("disabled check = %+v, want skipped", c)
+	if c := checks["goals"]; c.WillRun || !strings.Contains(c.SkipReason, "disabled") {
+		t.Fatalf("disabled check = %+v, want skipped as disabled", c)
 	}
-	if g := simGates(res)["secrets"]; g.WillRun || g.SkipReason == "" || g.TriggeredHint != "" {
-		t.Fatalf("off gate = %+v, want skipped with no hint", g)
+	if g := simGates(res)["secrets"]; g.WillRun || !strings.Contains(g.SkipReason, "off") || g.TriggeredHint != "" {
+		t.Fatalf("off gate = %+v, want skipped as mode off with no hint", g)
 	}
 	for _, id := range []string{"security", "improve", "correct_by_construction"} {
 		if c := checks[id]; !c.WillRun || c.SkipReason != "" {
@@ -506,12 +506,12 @@ func TestSimulateConfigRoundPastLoopCap(t *testing.T) {
 	if !past.LoopEnded || past.Counts.ChecksActive != 0 || past.Council.WillRun {
 		t.Fatalf("round %d (> max_rounds %d) should run nothing: loop_ended=%v counts=%+v council=%+v", maxR+1, maxR, past.LoopEnded, past.Counts, past.Council)
 	}
-	if past.Council.SkipReason == "" || past.Council.FamilyCaveat != "" {
+	if !strings.Contains(past.Council.SkipReason, "max_rounds") || past.Council.FamilyCaveat != "" {
 		t.Fatalf("council past the cap = %+v", past.Council)
 	}
 	for _, c := range past.Checks {
-		if c.WillRun || c.SkipReason == "" {
-			t.Fatalf("check %s past the cap must not run: %+v", c.ID, c)
+		if c.WillRun || (!strings.Contains(c.SkipReason, "disabled") && !strings.Contains(c.SkipReason, "expanded") && !strings.Contains(c.SkipReason, "max_rounds")) {
+			t.Fatalf("check %s past the cap: skip reason %q", c.ID, c.SkipReason)
 		}
 	}
 }

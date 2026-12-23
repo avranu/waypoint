@@ -264,7 +264,7 @@ func TestDelegationPolicyLearns(t *testing.T) {
 	if s.Done != 40 || s.DoneIn14 != 40 || s.CostMedian <= 0 || byArm[delegArmManager].Done != 0 {
 		t.Errorf("figures: %+v", s.DelegationFigures)
 	}
-	if out := rep.String(); !strings.Contains(out, delegArmScouts) || !strings.Contains(out, "out") {
+	if out := rep.String(); !strings.Contains(out, delegArmScouts) || !strings.Contains(out, "out:") || !strings.Contains(out, "worse") {
 		t.Errorf("report text:\n%s", out)
 	}
 }
@@ -296,8 +296,8 @@ func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
 	if clPol.blocked[delegArmManager] != "" {
 		t.Fatalf("claude manager wrongly blocked by antigravity rows: %q", clPol.blocked[delegArmManager])
 	}
-	if agPol.blocked[delegArmManager] == "" {
-		t.Fatalf("antigravity manager should be blocked: %v", agPol.blocked)
+	if !strings.Contains(agPol.blocked[delegArmManager], "14") || !strings.Contains(agPol.blocked[delegArmManager], "done") {
+		t.Fatalf("antigravity manager should be blocked by the 14-day done gate: %v", agPol.blocked)
 	}
 	if cxPol.blocked[delegArmManager] != "" || cxPol.measured != 0 {
 		t.Fatalf("codex prior policy contaminated: blocked=%v measured=%d", cxPol.blocked, cxPol.measured)

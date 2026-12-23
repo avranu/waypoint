@@ -85,8 +85,9 @@ func TestAssignedNextOpensAndEndsTheAnswer(t *testing.T) {
 	key := s.task("First")
 
 	out := strings.TrimSpace(s.wp("next", key, "--assigned", "--no-brief"))
-	if !strings.Contains(out, key) || !strings.Contains(out, "First") || !strings.Contains(strings.ToLower(out), "autopilot") {
-		t.Errorf("head:\n%s", out)
+	firstLine, _, _ := strings.Cut(out, "\n")
+	if !strings.Contains(firstLine, key) || !strings.Contains(firstLine, "First") || !strings.Contains(strings.ToLower(firstLine), "autopilot") {
+		t.Errorf("head line:\n%s", firstLine)
 	}
 	last := out[strings.LastIndex(out, "\n")+1:]
 	if !strings.Contains(last, "wp ship") {

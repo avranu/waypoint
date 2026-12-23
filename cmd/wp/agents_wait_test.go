@@ -74,28 +74,28 @@ func TestNoopRefusal(t *testing.T) {
 		t.Errorf("nil cli, nothing running: %s %q", k, text)
 	}
 	bgTaskRunning = func(string) bool { return true }
-	if k, text := nilC.hookRefusalFor(bashIn("a1", "echo done", false)); k != "noop-poll" || text == "" {
+	if k, text := nilC.hookRefusalFor(bashIn("a1", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "background") {
 		t.Errorf("nil cli, task running: %s %q", k, text)
 	}
-	if k, text := nilC.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || text == "" {
+	if k, text := nilC.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "exit") {
 		t.Errorf("nil cli, main, task running: %s %q", k, text)
 	}
-	if k, text := c.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || text == "" || strings.Contains(text, "Monitor") {
+	if k, text := c.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "nothing") || strings.Contains(text, "Monitor") {
 		t.Errorf("task running: %s %q", k, text)
 	}
 	bgTaskRunning = func(string) bool { return false }
 	startAgent(c, "f2", "kid9", true)
-	if k, text := c.hookRefusalFor(bashIn("f2", "echo done", false)); k != "noop-poll" || text == "" {
+	if k, text := c.hookRefusalFor(bashIn("f2", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "agent") || !strings.Contains(text, "running") {
 		t.Errorf("live children: %s %q", k, text)
 	}
 	bgTaskRunning = func(string) bool { return true }
 	_, sub := c.hookRefusalFor(bashIn("a1", "echo waiting", false))
 	_, fg := c.hookRefusalFor(bashIn("f1", "echo waiting", false))
 	_, main := c.hookRefusalFor(bashIn("", "echo waiting", false))
-	if sub == "" || main == "" || strings.Contains(sub+main+fg, "Monitor") {
+	if !strings.Contains(sub, "end your turn") || !strings.Contains(main, "exit") || strings.Contains(sub+main+fg, "Monitor") {
 		t.Errorf("task: %q / %q", sub, main)
 	}
-	if !strings.Contains(fg, "600000") || strings.Contains(fg, "end your turn and you") {
+	if !strings.Contains(fg, "600000") || strings.Contains(fg, "end your turn and you") || !strings.Contains(fg, "stop") {
 		t.Errorf("task, foreground: %q", fg)
 	}
 	bgTaskRunning = func(string) bool { return false }
@@ -130,7 +130,7 @@ func TestSleepTexts(t *testing.T) {
 		"sleep 60; wp pr show 5":      "wp pr wait N",
 		"sleep 60; wp request show 1": "wp request wait R-N",
 		"sleep 9; wp agents ls":       "wp agents wait",
-		"sleep 9; wp testsum -- x":    "slot",
+		"sleep 9; wp testsum -- x":    "queue for the slot",
 	}
 	for cmd, want := range cases {
 		for _, who := range []caller{callerBg, callerFg, callerMain} {

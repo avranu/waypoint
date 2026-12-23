@@ -428,8 +428,10 @@ func TestConfigRunsGatesExpandedChecks(t *testing.T) {
 	if cfg.Runs("security") || cfg.Checks["security"].Runs || !cfg.GatedOff("security") || !cfg.Runs("tests") || !cfg.Checks["tests"].Runs || cfg.GatedOff("tests") {
 		t.Fatalf("expanded off: security must be gated off and tests run")
 	}
-	if got := cfg.FormatSummary(); !strings.Contains(got, "expanded=off") || !strings.Contains(got, "checks=10/21") {
-		t.Fatalf("summary with expanded off: %q", got)
+	for _, tok := range []string{"expanded=off", "multi_model=off", "checks=10/21", "deterministic=6/6", "max_rounds=25", "max_findings=25"} {
+		if got := cfg.FormatSummary(); !strings.Contains(got, tok) {
+			t.Fatalf("summary with expanded off %q missing %q", got, tok)
+		}
 	}
 	tVal := true
 	fVal := false
@@ -445,8 +447,10 @@ func TestConfigRunsGatesExpandedChecks(t *testing.T) {
 	if !cfg.Runs("security") || cfg.GatedOff("security") {
 		t.Fatalf("expanded on: security must run")
 	}
-	if got := cfg.FormatSummary(); !strings.Contains(got, "expanded=on") || !strings.Contains(got, "checks=21/21") {
-		t.Fatalf("summary with expanded on: %q", got)
+	for _, tok := range []string{"expanded=on", "multi_model=off", "checks=21/21", "deterministic=6/6", "max_rounds=25", "max_findings=25"} {
+		if got := cfg.FormatSummary(); !strings.Contains(got, tok) {
+			t.Fatalf("summary with expanded on %q missing %q", got, tok)
+		}
 	}
 	cfg.Checks["security"] = CheckConfig{Enabled: false}
 	if cfg.Runs("security") || cfg.GatedOff("security") {

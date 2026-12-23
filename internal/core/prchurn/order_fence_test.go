@@ -94,4 +94,7 @@ func TestChurnTextFromForgeIsInert(t *testing.T) {
 			t.Errorf("assessor reason %q is not inside the untrusted fence:\n%s", rep.Reasons[0], a)
 		}
 	}
+	if mandate := strings.Index(a, "Architectural diagnosis mandate"); mandate < closeIdx {
+		t.Errorf("assessor mandate must stay outside the untrusted fence:\n%s", a)
+	}
 }

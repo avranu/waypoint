@@ -1160,10 +1160,10 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 		}
 	}
 
-	// c10950: Stage-2 prompt must document escalate path on failure.
+	// c10950: Stage-2 prompt must document clean escalate path on failure.
 	p2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
-	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") {
-		t.Errorf("c10950: Stage-2 prompt missing escalate failure contract:\n%s", p2[:min(len(p2), 2000)])
+	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(strings.ToLower(p2), "working tree clean") {
+		t.Errorf("c10950: Stage-2 prompt missing escalate/clean-tree failure contract:\n%s", p2[:min(len(p2), 2000)])
 	}
 	for _, want := range []string{"WP-100", "WP-200", "WP-204"} {
 		if !strings.Contains(p2, want) {

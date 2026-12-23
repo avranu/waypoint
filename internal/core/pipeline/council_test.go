@@ -266,10 +266,18 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 		t.Fatalf("2493.16: expected 1 merged cluster, got %d", len(keptThree))
 	}
 	prob := keptThree[0].Problem
-	if !strings.Contains(prob, "grok") || !strings.Contains(prob, "Grok saw") {
-		t.Fatalf("2493.16: expected grok note attributed to grok, got %q", prob)
+	hasNote := func(fam, snippet string) bool {
+		for _, line := range strings.Split(prob, "\n") {
+			if fi, si := strings.Index(line, "("+fam+")"), strings.Index(line, snippet); fi >= 0 && si > fi {
+				return true
+			}
+		}
+		return false
 	}
-	if !strings.Contains(prob, "gemini") || !strings.Contains(prob, "Gemini noted") {
+	if !hasNote("grok", "Grok saw") {
+		t.Fatalf("2493.16: expected grok note attributed to grok on same line, got %q", prob)
+	}
+	if !hasNote("gemini", "Gemini noted") {
 		t.Fatalf("2493.16: expected gemini note attributed to gemini (not misattributed to grok), got %q", prob)
 	}
 

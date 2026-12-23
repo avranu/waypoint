@@ -450,16 +450,19 @@ func TestBuildReviewAndVerifyPrompts(t *testing.T) {
 			t.Fatalf("BuildReviewPrompt missing enabled daily check %q", c.ID)
 		}
 	}
-	// Toggling AutoFileTasks / AutoFileRequests changes the prompt.
+	// Toggling AutoFileTasks / AutoFileRequests flips the directive and config flag.
+	if !strings.Contains(prompt, "auto_file_tasks=true") || !strings.Contains(prompt, "auto_file_requests=false") {
+		t.Fatalf("BuildReviewPrompt missing auto_file config markers")
+	}
 	toggledTasks := cfg
 	toggledTasks.AutoFileTasks = !cfg.AutoFileTasks
-	if BuildReviewPrompt("WP", "Waypoint", CadenceDaily, toggledTasks, snap, delta) == prompt {
-		t.Fatalf("toggling AutoFileTasks did not change BuildReviewPrompt")
+	if tp := BuildReviewPrompt("WP", "Waypoint", CadenceDaily, toggledTasks, snap, delta); strings.Contains(tp, "auto_file_tasks=true") || !strings.Contains(tp, "Do NOT") {
+		t.Fatalf("disabling AutoFileTasks did not forbid task creation")
 	}
 	toggledReqs := cfg
 	toggledReqs.AutoFileRequests = !cfg.AutoFileRequests
-	if BuildReviewPrompt("WP", "Waypoint", CadenceDaily, toggledReqs, snap, delta) == prompt {
-		t.Fatalf("toggling AutoFileRequests did not change BuildReviewPrompt")
+	if rp := BuildReviewPrompt("WP", "Waypoint", CadenceDaily, toggledReqs, snap, delta); !strings.Contains(rp, "auto_file_requests=true") {
+		t.Fatalf("enabling AutoFileRequests did not emit auto_file_requests=true")
 	}
 	if strings.Count(prompt, "</deterministic_snapshot>") != 1 {
 		t.Fatalf("closing </deterministic_snapshot> tag in snapshot data was not escaped")
@@ -725,6 +728,12 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 	for _, a := range delta.NewAnomalies {
 		if a.Code == "stalled_jobs" || a.Code == "stuck_sessions_or_babysits" {
 			t.Fatalf("persistent project-scoped anomaly %q falsely reported as [NEW]: %+v", a.Code, delta)
+		}
+	}
+	md := FormatSnapshotMarkdown(curr, delta)
+	for _, line := range strings.Split(md, "\n") {
+		if strings.Contains(line, "stalled_jobs") && strings.Contains(line, "[NEW]") {
+			t.Fatalf("FormatSnapshotMarkdown falsely tagged persistent stalled_jobs as [NEW]: %q", line)
 		}
 	}
 
@@ -1028,15 +1037,16 @@ func TestServerWidePromptRule(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true
 	defaultServer := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{})
+	if !strings.Contains(defaultServer, "read-only") {
+		t.Errorf("default server-wide review prompt lacks read-only notice")
+	}
 	cfg.AllowServerWideAutoFile = true
 	optInServer := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{})
-	if defaultServer == optInServer {
-		t.Errorf("toggling AllowServerWideAutoFile did not change server-wide review prompt")
+	if !strings.Contains(optInServer, "filed items") || strings.Contains(optInServer, "read-only Waypoint token") {
+		t.Errorf("opt-in server-wide review prompt lacks filed-items rule or kept read-only notice")
 	}
 	projOptIn := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{})
-	cfg.AllowServerWideAutoFile = false
-	projDefault := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{})
-	if projOptIn != projDefault {
-		t.Errorf("AllowServerWideAutoFile changed a project-only review prompt")
+	if strings.Contains(projOptIn, "Server-wide telemetry") || strings.Contains(projOptIn, "read-only Waypoint token") {
+		t.Errorf("project-only review prompt carries server-wide notice")
 	}
 }
