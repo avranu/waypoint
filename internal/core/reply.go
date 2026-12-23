@@ -83,7 +83,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	case fnd.State != FindingOpen:
 		return res, &errSkip{"the finding is " + fnd.State}
 	}
-	ours := s.waypointPosters(ctx, f)
+	ours := threadPosters(*th, fnd, s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID)))
 	last, ok, err := s.lastUnansweredPersonReply(ctx, s.db.R, f, pr.ID, *th, 1, ours)
 	if err != nil {
 		return res, err
@@ -108,7 +108,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 			continue
 		}
 		who := c.Author
-		if ours.waypointText(c.Author, c.Body) {
+		if ours.waypointComment(c.ID, c.Author, c.Body) {
 			who = "you"
 		}
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])

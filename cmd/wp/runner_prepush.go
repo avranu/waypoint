@@ -182,40 +182,29 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare
 	if head, err := p.git(ctx, work, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(head) == baseSHA {
 		return ctx, func() {} // nothing to push
 	}
-	trustedRef := baseSHA
-	diffRange := baseSHA + "..HEAD"
-	trustedTarget := in.Target
-	if trustedTarget == "" && in.Base != "" && in.Branch == in.Base {
-		// Pushing directly onto an existing branch (e.g. a PR branch whose
-		// BaseRef wasn't provided): never trust baseSHA (the branch head);
-		// fall back to the repository's default branch via bare HEAD (WP-2709,
-		// audit 5754.1).
-		defRef, derr := p.git(ctx, bare, "symbolic-ref", "--short", "HEAD")
-		if derr != nil || strings.TrimSpace(defRef) == "" {
-			fmt.Fprintf(run.out, "\nSkipping pre-push check: pushing to existing branch %q with no trusted target ref\n", in.Branch)
-			result["pre_push"] = "skipped: could not resolve trusted base ref"
+	// Always resolve .waypoint/pre-push from the repository's default branch
+	// (never from in.Target or in.Base, which can be an untrusted PR head in
+	// stacked PRs or overlap reconciliation; WP-2709, audit 5754.1, 5780.1).
+	trustedRef, err := p.resolveBase(ctx, bare, "", env)
+	if err != nil || trustedRef == "" {
+		fmt.Fprintf(run.out, "\nSkipping pre-push check: could not resolve repository default branch: %v\n", err)
+		result["pre_push"] = "skipped: could not resolve default branch"
+		return ctx, func() {}
+	}
+	diffRanges := []string{trustedRef + "...HEAD"}
+	if baseSHA != "" && baseSHA != trustedRef {
+		diffRanges = append(diffRanges, baseSHA+"..HEAD")
+	}
+	for _, dr := range diffRanges {
+		if wpChanged, err := p.diffModifiesWaypoint(ctx, work, dr); err != nil {
+			fmt.Fprintf(run.out, "\nSkipping pre-push check: could not inspect .waypoint/ changes: %v\n", err)
+			result["pre_push"] = "skipped: could not inspect .waypoint/ changes"
+			return ctx, func() {}
+		} else if len(wpChanged) > 0 {
+			fmt.Fprintf(run.out, "\nSkipping pre-push check: branch modifies .waypoint/ (%s); refusing auto-execution\n", strings.Join(wpChanged, ", "))
+			result["pre_push"] = "skipped: branch modifies .waypoint/"
 			return ctx, func() {}
 		}
-		trustedTarget = strings.TrimSpace(defRef)
-	}
-	if trustedTarget != "" {
-		targetSHA, err := p.resolveBase(ctx, bare, trustedTarget, env)
-		if err != nil || targetSHA == "" {
-			fmt.Fprintf(run.out, "\nSkipping pre-push check: could not resolve trusted base ref %q: %v\n", trustedTarget, err)
-			result["pre_push"] = "skipped: could not resolve trusted base ref"
-			return ctx, func() {}
-		}
-		trustedRef = targetSHA
-		diffRange = targetSHA + "...HEAD"
-	}
-	if wpChanged, err := p.diffModifiesWaypoint(ctx, work, diffRange); err != nil {
-		fmt.Fprintf(run.out, "\nSkipping pre-push check: could not inspect .waypoint/ changes: %v\n", err)
-		result["pre_push"] = "skipped: could not inspect .waypoint/ changes"
-		return ctx, func() {}
-	} else if len(wpChanged) > 0 {
-		fmt.Fprintf(run.out, "\nSkipping pre-push check: branch modifies .waypoint/ (%s); refusing auto-execution\n", strings.Join(wpChanged, ", "))
-		result["pre_push"] = "skipped: branch modifies .waypoint/"
-		return ctx, func() {}
 	}
 	script, present, err := p.readTrustedPrePush(ctx, work, trustedRef)
 	if err != nil {
@@ -257,10 +246,12 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare
 			return pushable(ctx)
 		}
 		if ctx.Err() == nil {
-			if wpChanged, derr := p.diffModifiesWaypoint(ctx, work, diffRange); derr != nil || len(wpChanged) > 0 {
-				fmt.Fprintf(run.out, "\nSkipping pre-push re-check: fix modified .waypoint/ (%v, %v)\n", wpChanged, derr)
-				result["pre_push"] = "skipped: fix modified .waypoint/"
-				return pushable(ctx)
+			for _, dr := range diffRanges {
+				if wpChanged, derr := p.diffModifiesWaypoint(ctx, work, dr); derr != nil || len(wpChanged) > 0 {
+					fmt.Fprintf(run.out, "\nSkipping pre-push re-check: fix modified .waypoint/ (%v, %v)\n", wpChanged, derr)
+					result["pre_push"] = "skipped: fix modified .waypoint/"
+					return pushable(ctx)
+				}
 			}
 			if again := runPrePush(ctx, run, work, chk.env, script); again.ran {
 				if again.ok {

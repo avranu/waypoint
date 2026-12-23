@@ -174,7 +174,36 @@ func (p *runnerProc) ensureClone(ctx context.Context, run *jobRun, repo string) 
 		return "", err
 	}
 	_, err := p.gitIn(ctx, bare, nil, env, "fetch", "--quiet", "--prune", "--force", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
-	return bare, err
+	if err != nil {
+		return bare, err
+	}
+	p.syncDefaultBranch(ctx, bare, env)
+	return bare, nil
+}
+
+// syncDefaultBranch refreshes the bare clone's HEAD symref to match origin's
+// current default branch so renamed defaults are picked up after initial clone
+// (audit 5780.5).
+func (p *runnerProc) syncDefaultBranch(ctx context.Context, bare string, env []string) {
+	out, err := p.gitIn(ctx, bare, nil, env, "ls-remote", "--symref", "origin", "HEAD")
+	if err != nil {
+		return
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		if !strings.HasPrefix(line, "ref: refs/heads/") {
+			continue
+		}
+		ref, sym, ok := strings.Cut(strings.TrimPrefix(line, "ref: "), "\t")
+		if !ok || strings.TrimSpace(sym) != "HEAD" {
+			continue
+		}
+		branch := strings.TrimPrefix(ref, "refs/heads/")
+		if branch == "" || strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, " \t\r\n") {
+			return
+		}
+		_, _ = p.gitIn(ctx, bare, nil, env, "symbolic-ref", "HEAD", "refs/heads/"+branch)
+		return
+	}
 }
 
 // resolveBase finds the commit a job starts from: the named branch, tag or

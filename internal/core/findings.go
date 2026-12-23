@@ -60,9 +60,25 @@ var findingMarkerRE = lazyre.New(`<!-- waypoint-finding run=(\d+) n=(\d+) -->`)
 func isWaypointText(body string) bool { return strings.Contains(body, "<!-- waypoint") }
 
 // isPersonComment: a person wrote it, not a bot or Waypoint (verified against
-// Waypoint's own non-mirror poster accounts; WP-2707).
+// Waypoint's own non-mirror poster accounts or DB-recorded comment IDs; WP-2707).
 func isPersonComment(c ThreadComment, ours posters) bool {
-	return !ours.waypointText(c.Author, c.Body) && !isBotLogin(c.Author) && !ours.botText(c.Author, c.Body)
+	return !ours.waypointComment(c.ID, c.Author, c.Body) && !isBotLogin(c.Author) && !ours.botText(c.Author, c.Body)
+}
+
+// threadPosters augments ours with the root author of a DB-verified Waypoint
+// finding thread when TokenLogin could not resolve Waypoint's forge login
+// (audit 5780.6). Because bot_findings rows are created only by Waypoint,
+// th.Comments[0].Author is Waypoint's own forge account while other commenters
+// remain untrusted.
+func threadPosters(th ReviewThread, fnd *findingRow, ours posters) posters {
+	if len(ours.logins) > 0 || len(th.Comments) == 0 {
+		return ours
+	}
+	root := th.Comments[0]
+	if fnd != nil && fnd.commentID != "" && root.ID != "" && root.ID != fnd.commentID {
+		return ours
+	}
+	return ours.withLogin(root.Author)
 }
 
 // blocksGate says whether a finding of this severity counts at a gate set
@@ -299,7 +315,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 		th ReviewThread
 	}
 	var links []link
-	ours := s.waypointPosters(ctx, f)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	for _, th := range threads {
 		if len(th.Comments) == 0 {
 			continue
@@ -380,7 +396,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 			}
 			if len(th.Comments) > fnd.repliesSeen {
 				if fnd.State == FindingOpen && !th.Resolved && len(th.Comments) > 1 {
-					reply, ok, rerr := s.lastUnansweredPersonReply(ctx, t, f, pr.ID, th, max(1, fnd.repliesSeen), ours)
+					reply, ok, rerr := s.lastUnansweredPersonReply(ctx, t, f, pr.ID, th, max(1, fnd.repliesSeen), threadPosters(th, fnd, ours))
 					if rerr != nil {
 						return rerr
 					}
@@ -445,7 +461,7 @@ func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *F
 	}
 	for i := len(th.Comments) - 1; i >= minIdx; i-- {
 		c := th.Comments[i]
-		if ours.waypointText(c.Author, c.Body) {
+		if ours.waypointComment(c.ID, c.Author, c.Body) {
 			return ThreadComment{}, false, nil
 		}
 		if !isPersonComment(c, ours) {
@@ -900,11 +916,12 @@ func threadHasWaypointReply(th ReviewThread, ours posters) bool {
 }
 
 // threadHasWaypointReplyMatching reports whether th already contains a
-// Waypoint reply authored by a verified Waypoint poster after its root comment
-// whose body matches pred (WP-2090, WP-2707, audit 5754.3).
+// Waypoint reply authored by a verified Waypoint poster (or matching a
+// DB-recorded own comment ID) after its root comment whose body matches pred
+// (WP-2090, WP-2707, audit 5754.3, 5780.6).
 func threadHasWaypointReplyMatching(th ReviewThread, ours posters, pred func(string) bool) bool {
 	for i := 1; i < len(th.Comments); i++ {
-		if ours.ours(th.Comments[i].Author) && strings.Contains(th.Comments[i].Body, "<!-- waypoint-reply -->") && pred(th.Comments[i].Body) {
+		if ours.isOwn(th.Comments[i].ID, th.Comments[i].Author) && strings.Contains(th.Comments[i].Body, "<!-- waypoint-reply -->") && pred(th.Comments[i].Body) {
 			return true
 		}
 	}
@@ -943,7 +960,7 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		return
 	}
 	bf := botForge(f)
-	ours := s.waypointPosters(ctx, f)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	byThreadID := map[string]ReviewThread{}
 	if ts, err := cl.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
 		for _, x := range ts {
@@ -979,12 +996,15 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		if it.msg != "" {
 			// The same note twice is a duplicate; a new one ("Fixed in <new-sha>"
 			// after a regression, or a dismissal after a fix) still goes
-			// (WP-2090). The thread says what was posted; when it couldn't be
-			// read, the replies recorded for the finding say it (c7894).
-			already := threadHasWaypointReplyMatching(th, ours, func(body string) bool {
+			// (WP-2090). Check both the live thread (augmented with the finding
+			// thread's own root author when TokenLogin is unavailable) and the
+			// DB reply record so failed TokenLogin never double-posts (c7894,
+			// audit 5780.6).
+			thOurs := threadPosters(th, fnd, ours)
+			already := threadHasWaypointReplyMatching(th, thOurs, func(body string) bool {
 				return strings.Contains(body, it.msg)
 			})
-			if !already && !found {
+			if !already {
 				already = s.findingReplyPosted(ctx, fnd, it.msg)
 			}
 			if !already {

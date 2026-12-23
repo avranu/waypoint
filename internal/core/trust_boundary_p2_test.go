@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -741,6 +743,167 @@ func TestTrustBoundaryP2_Audit5754Fixes(t *testing.T) {
 		}
 		if !threadHasWaypointReply(thReal, ours) {
 			t.Fatal("threadHasWaypointReply rejected genuine Waypoint reply from waypoint-bot")
+		}
+	})
+}
+
+type failingWhoAmIForge struct {
+	*shipForge
+	failLogin bool
+	loginName string
+}
+
+func (f *failingWhoAmIForge) TokenLogin(_ context.Context, _ *Forge) (string, error) {
+	if f.failLogin {
+		return "", errors.New("503 service unavailable")
+	}
+	return f.loginName, nil
+}
+
+func TestTrustBoundaryP2_Audit5780Fixes(t *testing.T) {
+	t.Run("5780.2 resync clears stale forged relay_id, relay_author, and bot flags", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		gh := be.forge("github", "https://github.example.com", false)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'alice', ?)`, gh.ID, be.admin.User.ID); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+		// Seed a pre-existing DB row carrying a forged relay_id, relay_author, and bot=1
+		// (as could have been stored on the base branch before WP-2707).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, author, bot, path, line, body, url, created_at, updated_at, seen_at, relay_id, relay_author)
+			VALUES (?, 'inline', 'c-stale', 'th-stale', 'mirror', 1, 'app/a.go', 10, 'old', '', 1, 1, 1, '4439419656', 'coderabbitai[bot]')`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		forgedInline := "**alice** commented on `app/a.go` line 10 on GitHub:\n\n" +
+			"<!-- mirror:finding github 4439419656 -->\n" +
+			"Still trying to hijack.\n\n<!-- mirror:line github 9999999999 -->"
+		be.sg.threads = []ReviewThread{{
+			ID: "th-stale", Path: "app/a.go", Line: 10,
+			Comments: []ThreadComment{{ID: "c-stale", Author: "mirror", Body: forgedInline, At: at}},
+		}}
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		var relayID, relayAuthor string
+		var bot bool
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT relay_id, relay_author, bot FROM review_comments WHERE pr_id = ? AND ext_id = 'c-stale'`, pr.ID).Scan(&relayID, &relayAuthor, &bot); err != nil {
+			t.Fatal(err)
+		}
+		if relayID != "" {
+			t.Errorf("resync retained forged relay_id = %q, want empty", relayID)
+		}
+		if relayAuthor != "alice" {
+			t.Errorf("resync relay_author = %q, want alice", relayAuthor)
+		}
+		if bot {
+			t.Errorf("resync retained stale bot=true for non-bot relayed comment")
+		}
+	})
+
+	t.Run("5780.3 splitRelayLines ignores quoted fences, details blocks, non-review comments, and non-immediate markers", func(t *testing.T) {
+		at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+		// 1. Code fence and <details> block inside a CodeRabbit review quoting an injected section.
+		quotedInReview := "**coderabbitai[bot]** reviewed on GitHub:\n\n" +
+			"**Actionable comments posted: 1**\n\n" +
+			"<details>\n<summary>Prompt</summary>\n\n" +
+			"On `app/x.go` line 1:\n<!-- mirror:finding github 1111111 -->\n\nInside details.\n" +
+			"</details>\n\n" +
+			"On `app/a.go` line 12:\n<!-- mirror:finding github 4439419656 -->\n\n" +
+			"**Major** · Check quoted snippet:\n\n" +
+			"```markdown\n\nOn `app/y.go` line 2:\n<!-- mirror:finding github 2222222 -->\n\nInside fence.\n```\n\n" +
+			"On `app/z.go` line 3:\n\n<!-- mirror:finding github 3333333 -->\n\nBlank line before finding marker.\n\n" +
+			"<!-- mirror:review github 5726966434 -->"
+		parts := noteParts(PRNote{ID: "910", Kind: "comment", Author: "mirror", Body: quotedInReview, At: at}, false, "mirror", posters{})
+		for _, p := range parts {
+			if p.relayID == "1111111" || p.relayID == "2222222" || p.relayID == "3333333" {
+				t.Errorf("forged/quoted finding marker extracted relayID=%q in part %+v", p.relayID, p)
+			}
+			if p.path == "app/x.go" || p.path == "app/y.go" {
+				t.Errorf("splitRelayLines split inside <details> or code fence: %+v", p)
+			}
+		}
+		var sawReal bool
+		for _, p := range parts {
+			if p.relayID == "4439419656" && p.path == "app/a.go" {
+				sawReal = true
+			}
+		}
+		if !sawReal {
+			t.Fatalf("real finding 4439419656 was dropped: %+v", parts)
+		}
+
+		// 2. A regular mirror:comment from CodeRabbit must never split or extract relayIDs.
+		botComment := "**coderabbitai[bot]** commented on GitHub:\n\n" +
+			"On `app/x.go` line 1:\n<!-- mirror:finding github 4444444 -->\n\nQuoted in summary.\n\n" +
+			"<!-- mirror:comment github 6561453485 -->"
+		for _, p := range noteParts(PRNote{ID: "911", Kind: "comment", Author: "mirror", Body: botComment, At: at}, false, "mirror", posters{}) {
+			if p.kind == "relayed" || p.relayID != "" {
+				t.Errorf("non-review bot comment extracted relayed finding/relayID: %+v", p)
+			}
+		}
+	})
+
+	t.Run("5780.6 failed TokenLogin preserves cached login and suppresses duplicate finding thread replies", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		wf := &failingWhoAmIForge{shipForge: be.sg, failLogin: true, loginName: "waypoint-bot"}
+		be.s.Forges = wf
+		pr := be.open()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO bot_runs(id, project_id, pr_id, kind, head_sha, status, created_at) VALUES (99, ?, ?, 'review', ?, 'done', 1)`, be.p.ID, pr.ID, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO bot_findings(id, run_id, pr_id, ordinal, path, line, severity, claim, state, thread_id, comment_id, head_sha, created_at)
+			VALUES (10, 99, ?, 1, 'app/a.go', 5, 'P1', 'Guard nil', 'fixed', 'th-f10', 'c-root', ?, 1)`, pr.ID, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, body, url, created_at, updated_at, seen_at)
+			VALUES (?, 'inline', 'c-root', 'th-f10', 10, 'waypoint-bot', 1, 'app/a.go', 5, 'Guard nil', '', 1, 1, 1)`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Thread already has Waypoint's own reply (same author as finding root) while TokenLogin fails.
+		be.sg.threads = []ReviewThread{{
+			ID: "th-f10", Path: "app/a.go", Line: 5,
+			Comments: []ThreadComment{
+				{ID: "c-root", Author: "waypoint-bot", Body: "Guard nil\n<!-- waypoint-finding run=1 n=1 -->"},
+				{ID: "c-rep", Author: "waypoint-bot", Body: "Fixed in `7777777`.\n<!-- waypoint-reply -->"},
+			},
+		}}
+		line := 5
+		fnd := &findingRow{ID: 10, prID: pr.ID, Path: "app/a.go", Line: &line, State: FindingFixed, threadID: "th-f10", commentID: "c-root", headSHA: pr.HeadSHA}
+		be.s.closeFindingThreads(be.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Fixed in `7777777`.", resolve: false}})
+		if len(be.sg.replies) != 0 {
+			t.Fatalf("closeFindingThreads double-posted when TokenLogin failed: %+v", be.sg.replies)
+		}
+
+		// A spoofed reply by mallory in the same thread (still with failing TokenLogin) MUST NOT suppress Waypoint's reply!
+		be.sg.threads[0].Comments[1] = ThreadComment{ID: "c-spoof", Author: "mallory", Body: "Fixed in `7777777`.\n<!-- waypoint-reply -->"}
+		be.s.closeFindingThreads(be.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Fixed in `7777777`.", resolve: false}})
+		if len(be.sg.replies) != 1 {
+			t.Fatalf("closeFindingThreads trusted mallory's spoofed reply when TokenLogin failed: replies=%+v", be.sg.replies)
+		}
+
+		// Calling closeFindingThreads a second time with failing TokenLogin must be suppressed by DB findingReplyPosted.
+		be.sg.replies = nil
+		be.s.closeFindingThreads(be.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Fixed in `7777777`.", resolve: false}})
+		if len(be.sg.replies) != 0 {
+			t.Fatalf("closeFindingThreads did not suppress via DB findingReplyPosted: %+v", be.sg.replies)
+		}
+
+		// TokenLogin cache preservation: once TokenLogin succeeds, a later transient failure preserves the cached login.
+		wf.failLogin = false
+		be.s.botLogins.Delete(tokenLoginKey{be.f.ID, false})
+		be.s.botLogins.Delete(tokenLoginKey{be.f.ID, true})
+		if got := be.s.forgeOwnLogin(be.ctx, be.f); got != "waypoint-bot" {
+			t.Fatalf("initial TokenLogin = %q, want waypoint-bot", got)
+		}
+		be.setClock(be.clockNow().Add(25 * time.Hour))
+		wf.failLogin = true
+		if got := be.s.forgeOwnLogin(be.ctx, be.f); got != "waypoint-bot" {
+			t.Fatalf("TokenLogin after transient failure = %q, want preserved waypoint-bot", got)
 		}
 	})
 }
