@@ -12,26 +12,14 @@ import (
 	"time"
 )
 
-var guardLogCmd = &command{
-	name: "guard", group: "Setup", args: "[stats] [FLAGS]",
+var guardStatsCmd = &command{
+	name: "stats", args: "[--days N] [--limit N]",
 	summary: "summarize local claude-guard denials from guard.log",
 	about: `Reads the local guard.log (and rotated guard.log.1) in wp's config directory
 and reports denials and warnings by rule, reason, and top matched patterns.
 Nothing is sent to the server.`,
-	examples: []string{"wp guard", "wp guard stats --days 7", "wp guard stats --days 0 --json"},
-	run:      cmdGuardStats,
-}
-
-var guardStatsCmd = &command{
-	name: "stats", args: "[--days N] [--limit N]",
-	summary:  "summarize local guard.log denials by rule and reason",
-	about:    guardLogCmd.about,
 	examples: []string{"wp guard stats", "wp guard stats --days 30", "wp guard stats --days 0 --json"},
 	run:      cmdGuardStats,
-}
-
-func init() {
-	guardLogCmd.subs = append(guardLogCmd.subs, guardStatsCmd)
 }
 
 type guardLogRow struct {
