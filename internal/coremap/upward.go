@@ -84,20 +84,33 @@ func ParseUpward(r io.Reader) (map[string]bool, error) {
 	return out, sc.Err()
 }
 
-// writeBaseline replaces the upward.txt at path with the pairs a finds, and
-// names on log each pair the file didn't list before: writing it approves
-// them. It refuses an analysis whose list wouldn't be the one the test
-// computes (another order, an incomplete map, or — when requirePlaced is set —
-// files not matched by a line of groups.txt).
-func writeBaseline(path string, a *Analysis, reordered, requirePlaced bool, log io.Writer) error {
+// checkComplete verifies that the analysis has no type errors and — when
+// requirePlaced is set — no unplaced groups or stem-placed files. Both
+// TestNoNewUpwardReferences and writeBaseline for the committed baseline use
+// this so neither can pass or regenerate on an incomplete or unplaced map.
+func checkComplete(a *Analysis, requirePlaced bool) error {
+	if n := a.ld.TypeErrors; n > 0 {
+		return fmt.Errorf("%d type errors: the map is incomplete", n)
+	}
+	if requirePlaced && (len(a.unplaced) > 0 || len(a.stemPlaced) > 0) {
+		return fmt.Errorf("every file must be placed by a line of internal/coremap/groups.txt (unplaced groups: %v, stem-placed files: %v)", a.unplaced, a.stemPlaced)
+	}
+	return nil
+}
+
+// writeBaseline replaces the upward.txt at path with the pairs a finds. When
+// path already exists and parses cleanly, it refuses to add pairs that were not
+// listed before unless allowNew is set, so running `make coremap-upward` to
+// prune stale pairs cannot silently approve a new upward reference. If the
+// existing file cannot be parsed (for example due to git merge conflict
+// markers), it warns and regenerates from scratch. It always refuses another
+// order, an incomplete map, or — when requirePlaced is set — unplaced files.
+func writeBaseline(path string, a *Analysis, reordered, requirePlaced, allowNew bool, log io.Writer) error {
 	if reordered {
 		return errors.New("-write-upward judges pairs by the order of groups.txt: it takes neither -suggest-order nor -per-file")
 	}
-	if n := a.ld.TypeErrors; n > 0 {
-		return fmt.Errorf("%d type errors: the map is incomplete, so %s is left as it is", n, path)
-	}
-	if requirePlaced && (len(a.unplaced) > 0 || len(a.stemPlaced) > 0) {
-		return fmt.Errorf("every file must be placed by a line of groups.txt before writing %s (unplaced groups: %v, stem-placed files: %v)", path, a.unplaced, a.stemPlaced)
+	if err := checkComplete(a, requirePlaced); err != nil {
+		return fmt.Errorf("%w, so %s is left as it is", err, path)
 	}
 	var listed map[string]bool
 	old, err := os.Open(path) // #nosec G304 -- the baseline file named by this tool's flag
@@ -109,10 +122,22 @@ func writeBaseline(path string, a *Analysis, reordered, requirePlaced bool, log 
 		listed, err = ParseUpward(old)
 		_ = old.Close()
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			_, _ = fmt.Fprintf(log, "coremap: warning: existing %s could not be parsed (%v); regenerating from current groups.txt\n", path, err)
+			listed = nil
 		}
 	}
 	pairs := a.UpwardPairs()
+	var added []string
+	if listed != nil {
+		for _, k := range sortedKeys(pairs) {
+			if !listed[k] {
+				added = append(added, k)
+			}
+		}
+		if len(added) > 0 && !allowNew {
+			return fmt.Errorf("%s does not list %d new upward pair(s) (%s): fix the reference, or if groups.txt order changed run `make coremap-upward CORE_ARGS=-allow-new-upward`", path, len(added), strings.Join(added, ", "))
+		}
+	}
 	var b bytes.Buffer
 	if err := WriteUpward(&b, pairs); err != nil {
 		return err
@@ -120,12 +145,8 @@ func writeBaseline(path string, a *Analysis, reordered, requirePlaced bool, log 
 	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil { // #nosec G306 -- a checked-in source file
 		return err
 	}
-	if listed != nil {
-		for _, k := range sortedKeys(pairs) {
-			if !listed[k] {
-				_, _ = fmt.Fprintf(log, "coremap: added %s, which was not listed: keep it only if the order of groups.txt changed, else fix the reference\n", k)
-			}
-		}
+	for _, k := range added {
+		_, _ = fmt.Fprintf(log, "coremap: added %s, which was not listed: keep it only if the order of groups.txt changed, else fix the reference\n", k)
 	}
 	_, _ = fmt.Fprintf(log, "wrote %s: %s\n", path, a.upwardCount(pairs))
 	return nil
@@ -170,7 +191,7 @@ func CheckUpward(found map[string][]Ref, allowed map[string]bool) (added, gone s
 		// The hint comes before the list: a test summary shows only a message's first lines.
 		added = fmt.Sprintf("%d new upward group pair(s) in internal/core: a file in a group now refers to a group above it in internal/coremap/groups.txt (WP-ADR151 section 6).\n"+
 			"Fix the reference: move the helper to the lower group or to internal/core/kernel, or emit an event and react to it in the higher group; "+
-			"if the order itself is wrong, change groups.txt and run `make coremap-upward`.\n%s", n, b.String())
+			"if the order itself is wrong, change groups.txt and run `make coremap-upward CORE_ARGS=-allow-new-upward`.\n%s", n, b.String())
 	}
 	var stale []string
 	for k := range allowed {

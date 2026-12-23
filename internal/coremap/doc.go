@@ -48,7 +48,10 @@
 //	-affinity            each group's size and the three groups it exchanges the most
 //	                     references with, both directions, with their share of its total
 //	-write-upward        write the group pairs that refer upward to upward.txt (make
-//	                     coremap-upward), naming those not listed before; not with
+//	                     coremap-upward), dropping pairs that are gone; refuses to
+//	                     add new pairs to a parseable baseline unless
+//	                     -allow-new-upward is set (e.g. after reordering groups.txt),
+//	                     and recovers if upward.txt has conflict markers; not with
 //	                     -suggest-order or -per-file, nor with type errors; with
 //	                     another -dir or -groups, only to another -upward
 //
