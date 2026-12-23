@@ -106,51 +106,34 @@ func readGuardStats(dir string, days, limit int, now time.Time) (*guardStatsRepo
 	rules := map[string]int{}
 	reasons := map[[2]string]int{}
 	matched := map[string]int{}
-	for _, p := range []string{path + ".1", path} {
-		f, err := os.Open(p) // #nosec G304 -- wp's own state directory
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+	err := eachGuardLogRow(dir, func(row guardLogRow, bad bool) {
+		if bad {
+			rep.Malformed++
+			return
 		}
-		if err != nil {
-			return nil, err
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64<<10), 2<<20)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			var row guardLogRow
-			if err := json.Unmarshal([]byte(line), &row); err != nil {
-				rep.Malformed++
-				continue
-			}
-			if !cutoff.IsZero() {
-				ts, err := time.Parse(time.RFC3339, row.Time)
-				if err != nil || ts.Before(cutoff) {
-					continue
-				}
-			}
-			rep.Total++
-			rule := cmpStr(row.Rule, "(unknown)")
-			modes[cmpStr(row.Mode, "(unknown)")]++
-			rules[rule]++
-			if row.Reason != "" {
-				reasons[[2]string{rule, row.Reason}]++
-			}
-			if m := strings.TrimSpace(row.Matched); m != "" {
-				if r := []rune(m); len(r) > 80 {
-					m = string(r[:77]) + "..."
-				}
-				matched[m]++
+		if !cutoff.IsZero() {
+			ts, err := time.Parse(time.RFC3339, row.Time)
+			if err != nil || ts.Before(cutoff) {
+				return
 			}
 		}
-		err = sc.Err()
-		_ = f.Close()
-		if err != nil {
-			return nil, err
+		rep.Total++
+		rule := cmpStr(row.Rule, "(unknown)")
+		modes[cmpStr(row.Mode, "(unknown)")]++
+		rules[rule]++
+		// Redacted again on the way out: an older wp may have written the line.
+		if reason := redactGuardLogText(row.Reason); reason != "" {
+			reasons[[2]string{rule, reason}]++
 		}
+		if m := strings.TrimSpace(redactGuardLogText(row.Matched)); m != "" {
+			if r := []rune(m); len(r) > 80 {
+				m = string(r[:77]) + "..."
+			}
+			matched[m]++
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	rep.ByMode = sortGuardCounts(modes, 0)
 	rep.ByRule = sortGuardCounts(rules, 0)
@@ -171,6 +154,53 @@ func readGuardStats(dir string, days, limit int, now time.Time) (*guardStatsRepo
 		rep.TopReasons = rep.TopReasons[:limit]
 	}
 	return rep, nil
+}
+
+// eachGuardLogRow reads guard.log.1 and then guard.log; bad says a line is
+// not a log entry.
+func eachGuardLogRow(dir string, fn func(row guardLogRow, bad bool)) error {
+	path := filepath.Join(dir, "guard.log")
+	for _, p := range []string{path + ".1", path} {
+		f, err := os.Open(p) // #nosec G304 -- wp's own state directory
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64<<10), 2<<20)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var row guardLogRow
+			bad := json.Unmarshal([]byte(line), &row) != nil
+			fn(row, bad)
+		}
+		err = sc.Err()
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unredactedGuardLines counts the entries, of any age, that the current
+// redactor would still change: those written before it caught their secret.
+func unredactedGuardLines(dir string, known ...string) (int, error) {
+	n := 0
+	err := eachGuardLogRow(dir, func(row guardLogRow, _ bool) {
+		for _, v := range []string{row.What, row.Matched, row.Reason} {
+			if redactGuardLogText(v, known...) != v {
+				n++
+				return
+			}
+		}
+	})
+	return n, err
 }
 
 func sortGuardCounts(m map[string]int, limit int) []guardCount {

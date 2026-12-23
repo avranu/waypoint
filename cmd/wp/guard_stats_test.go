@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,5 +211,36 @@ func TestRunGuardStatsCommand(t *testing.T) {
 	setupIdx := strings.Index(helpText, "\nSetup:\n")
 	if tasksIdx < 0 || setupIdx < 0 || guardIdx < tasksIdx || guardIdx > setupIdx {
 		t.Errorf("expected wp guard under Tasks: (before Setup:), got tasks=%d guard=%d setup=%d", tasksIdx, guardIdx, setupIdx)
+	}
+}
+
+// Lines an older wp wrote with a secret in clear: doctor reports them, and
+// neither doctor nor guard stats prints the secret.
+func TestGuardLogOldSecretsReportedNotPrinted(t *testing.T) {
+	t.Setenv("WAYPOINT_TOKEN", "")
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+	lines := `{"time":"` + now + `","rule":"env-change","mode":"deny","reason":"token=OLD_SECRET_1","matched":"curl -u a:OLD_SECRET_2 h","what":"x"}` + "\n"
+	old := `{"time":"2020-01-01T00:00:00Z","rule":"sudo","mode":"deny","reason":"r","matched":"m","what":"echo password=\"OLD_SECRET_3\""}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "guard.log"), []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "guard.log.1"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	(&cli{dir: dir}).checkGuardLog(func(_, name, format string, args ...any) {
+		got = append(got, name+": "+fmt.Sprintf(format, args...))
+	})
+	out := strings.Join(got, "\n")
+	if !strings.Contains(out, "guard log secrets: 2 entries") || strings.Contains(out, "OLD_SECRET") {
+		t.Errorf("doctor output:\n%s", out)
+	}
+	rep, err := readGuardStats(dir, 7, 10, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := guardStatsText(rep); rep.Total != 1 || strings.Contains(text, "OLD_SECRET") {
+		t.Errorf("guard stats (total %d):\n%s", rep.Total, text)
 	}
 }

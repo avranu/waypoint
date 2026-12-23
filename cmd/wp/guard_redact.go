@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -20,7 +21,12 @@ var (
 	guardTruncJWTRE     = lazyre.New("\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{5,}(?:\\.[A-Za-z0-9_-]*)?\u2026")
 	guardBearerTextRE   = lazyre.New(`(?i)(\bbearer\s+)([^\s"'&;|)\]]+)`)
 	guardBasicTextRE    = lazyre.New(`(?i)(\bbasic\s+)([A-Za-z0-9+/]{8,}={0,2})`)
-	guardTextKVRE       = lazyre.New(`(?i)(^|[\s(,&;?])([A-Za-z_][A-Za-z0-9_-]*)(\s*[=:]\s*)([^\s"'&;|)\]]+)`)
+	// The text pass matches a key or long flag first and reads its value
+	// after, so a benign key (`env: password=x`) never consumes a secret one.
+	guardTextKeyRE    = lazyre.New(`([A-Za-z_][A-Za-z0-9_-]*)((?:\\*["'])?\s*(?::=|=>|==|=|:)\s*)`)
+	guardTextFlagRE   = lazyre.New(`--([A-Za-z][A-Za-z0-9_-]*)[ \t]+`)
+	guardTextValueRE  = lazyre.New(`^(?:\\+"[^"\r\n]*?\\+"|"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|[^\s"'&;|)\]]+)`)
+	guardTextCookieRE = lazyre.New(`^[^"'\r\n]+`)
 )
 
 // Tool tables for short credential flags whose letters (-u, -p, -P, -a, -w, -b)
@@ -186,7 +192,7 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 		for _, hs := range cmd.HeredocSpans {
 			if hs[0] < hs[1] && hs[1] <= len(s) {
 				body := s[hs[0]:hs[1]]
-				if red, ok := redactHeredocBody(body, cmd, depth); ok {
+				if red, ok := redactHeredocBody(body, depth); ok {
 					*spans = append(*spans, guardSpan{start: hs[0], end: hs[1], repl: red})
 				}
 			}
@@ -199,13 +205,8 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 			if sp[0] >= sp[1] || sp[1] > len(s) {
 				continue
 			}
-			raw := s[sp[0]:sp[1]]
-			if red, ok := redactWordContent(hs, depth); ok {
-				*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: quoteForRaw(raw, red)})
-			} else if len(cmd.Words) > 0 && guardShellTools[strings.ToLower(path.Base(cmd.Words[0]))] {
-				if red := redactGuardShell(hs, depth+1); red != hs {
-					*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: quoteForRaw(raw, red)})
-				}
+			if red := redactNestedWord(hs, depth); red != hs {
+				*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: quoteForRaw(s[sp[0]:sp[1]], red)})
 			}
 		}
 
@@ -231,18 +232,48 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 	}
 }
 
-func redactHeredocBody(body string, cmd *trscript.ShellCmd, depth int) (string, bool) {
-	if red, ok := redactJSONWord(body); ok {
+// redactScript redacts text that may itself be shell: the command- and
+// flag-aware walk, then the text patterns over what it leaves.
+func redactScript(s string, depth int) string {
+	return redactGuardText(redactGuardShell(s, depth+1))
+}
+
+// redactNestedWord redacts a decoded word or here-string on its own content.
+// The passes compose (none stops another): a script holding a URL password
+// and a -u credential loses both.
+func redactNestedWord(w string, depth int) string {
+	if red, ok := redactJSONWord(w, depth); ok {
+		return red
+	}
+	if red, ok := redactHeaderWord(w); ok {
+		return red // the whole value is gone, the auth scheme kept
+	}
+	if strings.HasPrefix(w, "-") {
+		if flag, val, ok := strings.Cut(w, "="); ok && isScriptText(val) {
+			w = flag + "=" + redactScript(val, depth)
+		}
+	} else if isScriptText(w) && !json.Valid([]byte(w)) {
+		w = redactScript(w, depth)
+	}
+	if red, ok := redactWordContent(w, depth); ok {
+		return red
+	}
+	return w
+}
+
+// isScriptText reports whether a word could hold a command and its arguments
+// (bash -c, eval, ssh, env -S, watch and any other wrapper).
+func isScriptText(w string) bool {
+	return strings.ContainsAny(w, " \t\n\r;")
+}
+
+// redactHeredocBody redacts a heredoc body. Any body may be a script (cat
+// <<EOF > deploy.sh), so every one gets the shell walk.
+func redactHeredocBody(body string, depth int) (string, bool) {
+	if red, ok := redactJSONWord(body, depth); ok {
 		return red, true
 	}
-	if len(cmd.Words) > 0 {
-		base := strings.ToLower(path.Base(cmd.Words[0]))
-		if guardShellTools[base] || base == "eval" {
-			red := redactGuardText(redactGuardShell(body, depth+1))
-			return red, red != body
-		}
-	}
-	red := redactGuardText(body)
+	red := redactScript(body, depth)
 	return red, red != body
 }
 
@@ -272,16 +303,34 @@ func isUnquotedCookiePair(s, word string, span [2]int) bool {
 // redaction spans. Returns the index in *spans of a trailing unquoted cookie
 // span if the command ended with one (for `;`-split continuation), or -1.
 func collectCmdWords(s string, words []string, wspans [][2]int, spans *[]guardSpan, depth int) int {
+	// words holds each word as redacted so far: every later transform reads
+	// it, and each word has at most one span, so no redaction replaces another.
+	orig := words
+	words = slices.Clone(words)
+	emitted := map[int]int{}
 	emitWord := func(idx int, newVal string) int {
+		words[idx] = newVal
 		sp := wspans[idx]
-		raw := s[sp[0]:sp[1]]
-		*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: quoteForRaw(raw, newVal)})
-		return len(*spans) - 1
+		repl := s[sp[0]:sp[1]]
+		n, ok := emitted[idx]
+		if newVal != orig[idx] {
+			repl = quoteForRaw(repl, newVal)
+		} else if !ok && strings.Contains(newVal, trscript.ShellSubPlaceholder) {
+			return -1 // unchanged: the substitutions' own spans must apply
+		}
+		if ok {
+			(*spans)[n].repl = repl
+			return n
+		}
+		emitted[idx] = len(*spans)
+		*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: repl})
+		return emitted[idx]
 	}
 
-	// Pass 1: self-contained word content (JSON, HTTP headers, URLs, assignments/forms).
+	// Pass 1: self-contained word content (nested scripts, JSON, HTTP headers,
+	// URLs, assignments/forms).
 	for i, w := range words {
-		if red, ok := redactWordContent(w, depth); ok {
+		if red := redactNestedWord(w, depth); red != w {
 			emitWord(i, red)
 		}
 	}
@@ -323,25 +372,6 @@ func collectCmdWords(s string, words []string, wspans [][2]int, spans *[]guardSp
 				tool = base
 				firstArgAfterTool = ""
 				inLogin = false
-				if tool == "eval" && i+1 < len(words) {
-					if len(words[i+1:]) == 1 {
-						script := words[i+1]
-						red := redactGuardText(redactGuardShell(script, depth+1))
-						if red != script {
-							emitWord(i+1, red)
-						}
-						return -1
-					}
-					// Multi-word eval: continue walking remaining words, and also
-					// redact any single-word quoted shell script arguments.
-					for k := i + 1; k < len(words); k++ {
-						if strings.ContainsAny(words[k], " \t\n;") {
-							if red := redactGuardText(redactGuardShell(words[k], depth+1)); red != words[k] {
-								emitWord(k, red)
-							}
-						}
-					}
-				}
 				continue
 			case tool == "":
 				tool = base
@@ -354,12 +384,6 @@ func collectCmdWords(s string, words []string, wspans [][2]int, spans *[]guardSp
 				}
 				if (base == "login" || base == "auth") && !isNonLoginTool(tool, firstArgAfterTool) {
 					inLogin = true
-				}
-				// Quoted remote command argument to ssh / su (e.g. ssh host "curl -u a:b ...").
-				if (tool == "ssh" || tool == "su") && strings.ContainsAny(w, " \t\n;") {
-					if red := redactGuardText(redactGuardShell(w, depth+1)); red != w {
-						emitWord(i, red)
-					}
 				}
 				continue
 			}
@@ -374,40 +398,15 @@ func collectCmdWords(s string, words []string, wspans [][2]int, spans *[]guardSp
 			continue
 		}
 
-		// Shell -c recursion: handles both `bash -c SCRIPT`, `bash -lc SCRIPT`,
-		// and attached `bash -c'SCRIPT'` / `bash -lc'SCRIPT'`.
+		// Attached shell script (`bash -c'SCRIPT'`, `bash -lc'SCRIPT'`); a
+		// separate script word is redacted by pass 1.
 		if guardShellTools[tool] {
-			if prefix, script, sep, ok := matchShortFlagWord(w, 'c', true, "abefhiklmnpuvxBCHPT"); ok {
-				if sep {
-					if i+1 < len(words) {
-						inner := words[i+1]
-						if red := redactGuardText(redactGuardShell(inner, depth+1)); red != inner {
-							emitWord(i+1, red)
-						}
-						i++
-					}
-				} else if script != "" {
-					if red := redactGuardText(redactGuardShell(script, depth+1)); red != script {
-						emitWord(i, prefix+red)
-					}
+			if prefix, script, sep, ok := matchShortFlagWord(w, 'c', true, "abefhiklmnpuvxBCHPT"); ok && !sep {
+				if red := redactScript(script, depth); red != script {
+					emitWord(i, prefix+red)
 				}
 				continue
 			}
-		}
-
-		// env -S / --split-string runs a parsed command string.
-		if tool == "env" && (w == "-S" || w == "--split-string" || strings.HasPrefix(w, "--split-string=")) {
-			if flag, val, hasEq := strings.Cut(w, "="); hasEq {
-				if red := redactGuardText(redactGuardShell(val, depth+1)); red != val {
-					emitWord(i, flag+"="+red)
-				}
-			} else if i+1 < len(words) {
-				if red := redactGuardText(redactGuardShell(words[i+1], depth+1)); red != words[i+1] {
-					emitWord(i+1, red)
-				}
-				i++
-			}
-			continue
 		}
 
 		// Universal long flags (work regardless of tool, whether quoted or unquoted).
@@ -730,41 +729,28 @@ func redactWordContent(w string, depth int) (string, bool) {
 	if w == "" {
 		return w, false
 	}
-	if red, ok := redactJSONWord(w); ok {
+	if red, ok := redactJSONWord(w, depth); ok {
 		return red, true
 	}
 	if red, ok := redactHeaderWord(w); ok {
-		return red, true
+		return red, true // the whole value is gone
 	}
-	if strings.Contains(w, "://") {
-		if isEnvWord(w) {
-			k, v, _ := strings.Cut(w, "=")
-			if isSecretKeyOrInvite(k) && v != "" {
-				return k + "=***", true
-			}
-		}
-		if red, ok := redactURLWord(w); ok {
-			return red, true
-		}
-		return w, false
-	}
-	if !strings.HasPrefix(w, "-") && strings.Contains(w, "=") {
-		if looksLikeFormBody(w) {
-			if red, ok := redactFormOrKVWord(w); ok {
-				return red, true
-			}
-		}
-		if isEnvWord(w) {
-			k, v, _ := strings.Cut(w, "=")
-			if isSecretKeyOrInvite(k) && v != "" {
-				return k + "=***", true
-			}
-		}
-		if red, ok := redactFormOrKVWord(w); ok {
-			return red, true
+	hasURL := strings.Contains(w, "://")
+	if isEnvWord(w) {
+		k, v, _ := strings.Cut(w, "=")
+		if isSecretKeyOrInvite(k) && v != "" && !looksLikeFormBody(w) {
+			return k + "=***", true
 		}
 	}
-	return w, false
+	out := w
+	if hasURL {
+		out, _ = redactURLWord(out)
+	}
+	// A form body may carry a URL (password=a b&next=https://h): both apply.
+	if !strings.HasPrefix(out, "-") && strings.Contains(out, "=") && (!hasURL || looksLikeFormBody(out)) {
+		out, _ = redactFormOrKVWord(out)
+	}
+	return out, out != w
 }
 
 // looksLikeFormBody reports whether w is an &-delimited form payload (e.g.
@@ -782,7 +768,7 @@ func looksLikeFormBody(w string) bool {
 	return false
 }
 
-func redactJSONWord(w string) (string, bool) {
+func redactJSONWord(w string, depth int) (string, bool) {
 	trim := strings.TrimSpace(w)
 	if len(trim) < 2 || (trim[0] != '{' && trim[0] != '[') {
 		return w, false
@@ -821,7 +807,11 @@ func redactJSONWord(w string) (string, bool) {
 			}
 			return t
 		case string:
-			if red := redactGuardText(t); red != t {
+			red := redactGuardText(t)
+			if isScriptText(t) && depth <= 4 {
+				red = redactScript(t, depth)
+			}
+			if red != t {
 				changed = true
 				return red
 			}
@@ -843,11 +833,8 @@ func redactJSONWord(w string) (string, bool) {
 }
 
 func redactHeaderWord(w string) (string, bool) {
-	if strings.Contains(w, "://") {
-		return w, false
-	}
 	k, v, ok := strings.Cut(w, ":")
-	if !ok {
+	if !ok || strings.HasPrefix(v, "//") { // scheme://, not a header
 		return w, false
 	}
 	kTrim := strings.TrimSpace(k)
@@ -951,17 +938,45 @@ func redactGuardText(s string) string {
 		return sub[1] + "***"
 	})
 	s = guardInvitePathRE.ReplaceAllString(s, "${1}***")
-	s = guardTextKVRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := guardTextKVRE.FindStringSubmatch(m)
-		if len(sub) < 5 || !isSecretKeyOrInvite(sub[2]) || sub[4] == "***" {
-			return m
-		}
-		if (strings.EqualFold(sub[2], "authorization") || strings.EqualFold(sub[2], "proxy-authorization")) && isAuthSchemeWord(sub[4]) {
-			return m
-		}
-		return sub[1] + sub[2] + sub[3] + "***"
-	})
+	s = redactTextValues(s, guardTextFlagRE, false)
+	s = redactTextValues(s, guardTextKeyRE, true)
 	return redactTokenLiterals(s)
+}
+
+// redactTextValues blanks the value after each secret key (kv) or long flag
+// that re finds, quoted or not, in text no shell parse reaches.
+func redactTextValues(s string, re *lazyre.Regexp, kv bool) string {
+	var b strings.Builder
+	last := 0
+	for _, ix := range re.FindAllStringSubmatchIndex(s, -1) {
+		name := s[ix[2]:ix[3]]
+		at := ix[1]
+		if at < last || !isSecretKeyOrInvite(name) {
+			continue
+		}
+		val := guardTextValueRE.FindString(s[at:])
+		quote := val[:len(val)-len(strings.TrimLeft(val, `\"'`))]
+		if kv && quote == "" && strings.HasSuffix(strings.ToLower(name), "cookie") && strings.Contains(s[ix[4]:ix[5]], ":") {
+			val = guardTextCookieRE.FindString(s[at:]) // every pair of a Cookie header
+		}
+		switch {
+		case val == "" || strings.HasPrefix(val[len(quote):], "***"):
+			continue
+		case !kv && strings.HasPrefix(val, "-"):
+			continue // the next flag, not a value
+		case kv && strings.HasSuffix(strings.ToLower(name), "authorization") && isAuthSchemeWord(val):
+			continue // schemeAuthRE took the credential
+		}
+		repl := quote + "***"
+		if quote != "" && len(val) >= 2*len(quote) && strings.HasSuffix(val, quote) {
+			repl += quote
+		}
+		b.WriteString(s[last:at])
+		b.WriteString(repl)
+		last = at + len(val)
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 func isAuthSchemeWord(s string) bool {
@@ -1075,6 +1090,8 @@ func applyGuardSpans(s string, spans []guardSpan) string {
 	b.Grow(len(s))
 	last := 0
 	for _, sp := range spans {
+		// A span inside an earlier one is skipped: the outer replacement drops
+		// that text (a substitution reads as a placeholder in its word).
 		if sp.start < last || sp.start > sp.end || sp.end > len(s) {
 			continue
 		}
