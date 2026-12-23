@@ -464,8 +464,8 @@ func (s *Service) matchRequestProject(ctx context.Context, q queryer, actor *Act
 			}
 		}
 		var id int64
-		if err := q.QueryRowContext(ctx, `SELECT r.id FROM requests r WHERE r.project_id IS NULL AND r.user_id = ? AND r.number = ? LIMIT 1`,
-			actor.ID(), number).Scan(&id); err == nil {
+		if err := q.QueryRowContext(ctx, `SELECT r.id FROM requests r WHERE r.project_id IS NULL AND r.user_id = ? AND r.number = ? AND `+vis+` LIMIT 1`,
+			append([]any{actor.ID(), number}, vargs...)...).Scan(&id); err == nil {
 			return id, true
 		}
 		return 0, false
@@ -514,7 +514,8 @@ func (s *Service) resolveRequestID(ctx context.Context, q queryer, actor *Actor,
 	projRef := strings.TrimSpace(m[1])
 	switch {
 	case strings.EqualFold(projRef, "me"):
-		rows, err = q.QueryContext(ctx, `SELECT r.id, r.session_id, r.project_id FROM requests r WHERE r.project_id IS NULL AND r.user_id = ? AND r.number = ?`, actor.ID(), number)
+		rows, err = q.QueryContext(ctx, `SELECT r.id, r.session_id, r.project_id FROM requests r WHERE r.project_id IS NULL AND r.user_id = ? AND r.number = ? AND `+vis,
+			append([]any{actor.ID(), number}, vargs...)...)
 	case projRef != "":
 		p, perr := s.projectByRefVisible(ctx, q, actor, projRef, ref)
 		if perr != nil {

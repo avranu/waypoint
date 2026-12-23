@@ -79,6 +79,14 @@ func TestWP2690BareRequestDisambiguatesByCurrentProject(t *testing.T) {
 	if out := s.wp("request", "promote", "R-2", "--to", "decision"); !strings.Contains(out, "Promoted "+s.project.Key+":R-2") {
 		t.Fatalf("promote bare R-2 without -p:\n%s", out)
 	}
+	// Promote bare R-2 with -p JOBH: -p names the destination project only, so
+	// bare R-2 still resolves to Acme's R-2 (not JOBH:R-2) and creates the note in JOBH.
+	if out := s.wp("request", "promote", "R-2", "--to", "decision", "-p", other.Key, "--title", "Cross-project promoted decision"); !strings.Contains(out, "Promoted "+s.project.Key+":R-2") {
+		t.Fatalf("promote bare R-2 with -p %s:\n%s", other.Key, out)
+	}
+	if out := s.wp("design", "show", "ADR1", "-p", other.Key); !strings.Contains(out, "Cross-project promoted decision") {
+		t.Fatalf("promoted decision not created in %s:\n%s", other.Key, out)
+	}
 	if out := s.wp("request", "withdraw", "R-1", "-m", "moot"); !strings.Contains(out, "Withdrew "+s.project.Key+":R-1") {
 		t.Fatalf("withdraw bare R-1:\n%s", out)
 	}
@@ -245,6 +253,9 @@ func TestWP2690CLIErrorHints(t *testing.T) {
 	}
 	if out, code := s.run("design", "show", "WP-12"); code == 0 || !strings.Contains(out, "wp show WP-12") {
 		t.Errorf("wp design show WP-12: code=%d out=%s", code, out)
+	}
+	if out, code := s.run("design", "show", "PL-12"); code == 0 || !strings.Contains(out, "wp show PL-12") {
+		t.Errorf("wp design show PL-12: code=%d out=%s", code, out)
 	}
 	if out, code := s.run("page", "edit", "ADR7", "-d", "hello"); code == 0 || !strings.Contains(out, "wp design edit ADR7") {
 		t.Errorf("wp page edit ADR7: code=%d out=%s", code, out)

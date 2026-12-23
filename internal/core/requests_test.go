@@ -1522,4 +1522,15 @@ func TestResolveRequestDisambiguatesByProject(t *testing.T) {
 	if err != nil || got.ID != personalR1.ID {
 		t.Fatalf("WithRequestProject(me) R-1 = %+v, %v; want %s", got, err, personalR1.Ref)
 	}
+
+	// c11350: A project-scoped actor must NOT see personal (project_id IS NULL)
+	// requests via either WithRequestProject("me") or explicit "me:R-1".
+	scoped := *sub
+	scoped.Scope = map[int64]int{r.p.ID: RoleEditor, other.ID: RoleEditor}
+	if got, err := r.s.GetRequest(WithRequestProject(r.ctx, "me"), &scoped, "R-1", 0); err == nil || !strings.Contains(err.Error(), "R-1 could be") {
+		t.Fatalf("scoped actor WithRequestProject(me) R-1 = %+v, %v; want ambiguity error (not hidden personal request)", got, err)
+	}
+	if got, err := r.s.GetRequest(r.ctx, &scoped, "me:R-1", 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("scoped actor explicit me:R-1 = %+v, %v; want ErrNotFound", got, err)
+	}
 }
