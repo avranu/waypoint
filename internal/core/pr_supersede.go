@@ -153,6 +153,11 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 	// 1. Mark superseded, disarm, leave merge line, and clear draft-first under merge lock.
 	var alreadySame bool
 	var prState string
+	type cancelledBotRun struct {
+		id   int64
+		kind string
+	}
+	var cancelledRuns []cancelledBotRun
 	unlockMerge := forgeLocks.lock(fmt.Sprintf("merge:%d", pr.ID))
 	err = s.write(ctx, actor, func(t *tx) error {
 		cur, err := s.prByID(ctx, t, pr.ID)
@@ -200,6 +205,33 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 			wip_auto = 0, ready_cand = 0
 			WHERE id = ?`, s.nowMS(), string(rawRefs), note, hasAutoLabel, pr.ID); err != nil {
 			return err
+		}
+		// Cancel queued/running bot runs atomically with setting superseded_at
+		// so RunBots' skipStaleRuns cannot race and mark them 'skipped' before
+		// SupersedePullRequest cancels them.
+		cancelledRuns = cancelledRuns[:0]
+		if rrows, rerr := t.QueryContext(ctx, `UPDATE bot_runs
+			SET status = 'cancelled', summary = ?, error = '', finished_at = ?, dropped_files = 0, diff_cut = 0
+			WHERE pr_id = ? AND status IN ('queued', 'running')
+			RETURNING id, project_id, kind`, supersededBotRunPrefix+byText+".", s.nowMS(), pr.ID); rerr != nil {
+			return rerr
+		} else {
+			for rrows.Next() {
+				var rid, rpid int64
+				var rkind string
+				if err := rrows.Scan(&rid, &rpid, &rkind); err != nil {
+					_ = rrows.Close()
+					return err
+				}
+				cancelledRuns = append(cancelledRuns, cancelledBotRun{id: rid, kind: rkind})
+				t.emit(&Event{Kind: EvBotRun, ProjectID: rpid, New: "cancelled", Data: map[string]any{"run_id": rid, "bot_run": rid}})
+			}
+			if err := rrows.Close(); err != nil {
+				return err
+			}
+			if err := rrows.Err(); err != nil {
+				return err
+			}
 		}
 		if err := closeLineSpan(ctx, t, pr.ID, s.now(), "superseded"); err != nil {
 			return err
@@ -272,7 +304,27 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		}
 	}
 
-	// 4. Cancel queued or running bot review/reply runs on this PR.
+	// 4. Cancel contexts/jobs for the bot runs cancelled in Step 1 (plus any
+	// straggler queued concurrently).
+	evalGateNeeded := false
+	for _, r := range cancelledRuns {
+		s.botMu.Lock()
+		if cancel := s.botCancels[r.id]; cancel != nil {
+			cancel()
+		}
+		s.botMu.Unlock()
+		s.cancelBotRunJobs(bg, r.id)
+		res.CancelledRuns++
+		if r.kind == "review" || r.kind == "reply" {
+			evalGateNeeded = true
+		}
+	}
+	if evalGateNeeded {
+		if gerr := s.evalGate(bg, pr.ID); gerr != nil {
+			s.log.WarnContext(bg, "review gate", "pull request", pr.ID, "err", gerr)
+			s.markGatePending(bg, pr.ID)
+		}
+	}
 	if rows, qerr := s.db.R.QueryContext(ctx, `SELECT id FROM bot_runs WHERE pr_id = ? AND status IN ('queued', 'running') ORDER BY id`, pr.ID); qerr == nil {
 		var runIDs []int64
 		for rows.Next() {
