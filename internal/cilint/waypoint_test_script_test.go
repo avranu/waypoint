@@ -554,3 +554,35 @@ func TestMakefileGolintEnvAndOverrides(t *testing.T) {
 		}
 	})
 }
+
+func TestWaypointTestScriptCoremapGuardTrigger(t *testing.T) {
+	script := requireWaypointTestScript(t)
+	run := func(t *testing.T, changed string) []string {
+		t.Helper()
+		list := filepath.Join(t.TempDir(), "changed")
+		if err := os.WriteFile(list, []byte(changed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env, traceFile := stubLintEnv(t, true, "WP_TEST_CHANGED="+list)
+		cmd := exec.Command("sh", script)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf(".waypoint/test failed: %v\n%s", err, out)
+		}
+		return readTraceLines(t, traceFile)
+	}
+	for _, path := range []string{"internal/coremap/groups.txt\n", "internal/coremap/upward.txt\n"} {
+		lines := run(t, path)
+		tests := filterLines(lines, "go test ")
+		if len(tests) != 1 || !strings.Contains(tests[0], "./internal/coremap") {
+			t.Errorf("changed %q: want guard run including ./internal/coremap, got %q", strings.TrimSpace(path), tests)
+		}
+	}
+	// When an internal/coremap/*.go file already selects the package, guards must not repeat it.
+	lines := run(t, "internal/coremap/run.go\ninternal/coremap/upward.txt\n")
+	tests := filterLines(lines, "go test ")
+	if len(tests) != 1 || strings.Contains(tests[0], "./internal/coremap") {
+		t.Errorf("changed run.go+upward.txt: guards should not duplicate ./internal/coremap, got %q", tests)
+	}
+}

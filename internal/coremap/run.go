@@ -45,8 +45,11 @@ func Run(args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
-	writesDefaultBaseline := *writeUpward && matchesDefault(*upward, defaultUpward)
-	if writesDefaultBaseline && (!matchesDefault(*dir, defaultDir) || !matchesDefault(*groupsFile, defaultGroups)) {
+	baseRoot, writesDefaultBaseline := "", false
+	if *writeUpward {
+		baseRoot, writesDefaultBaseline = defaultBaselineRoot(*upward)
+	}
+	if writesDefaultBaseline && (!samePath(*dir, filepath.Join(baseRoot, defaultDir)) || !samePath(*groupsFile, filepath.Join(baseRoot, defaultGroups))) {
 		return fmt.Errorf("-write-upward writes %s from %s and %s, the ones TestNoNewUpwardReferences reads: for another -dir or -groups, name another -upward", defaultUpward, defaultDir, defaultGroups)
 	}
 	if fs.NArg() > 0 {
@@ -154,28 +157,42 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func matchesDefault(p, defaultRel string) bool {
-	if samePath(p, defaultRel) {
-		return true
+// defaultBaselineRoot reports whether upwardPath points to a repository's
+// committed upward.txt baseline (relative to cwd, relative to the cwd's
+// repository root, or relative to the target path's own repository root so
+// invocations from outside the checkout or inside a nested module still match),
+// returning that repository root when it does.
+func defaultBaselineRoot(upwardPath string) (string, bool) {
+	if cwd, err := os.Getwd(); err == nil {
+		if samePath(upwardPath, filepath.Join(cwd, defaultUpward)) {
+			return cwd, true
+		}
+		if root, ok := repoRootFrom(cwd); ok && samePath(upwardPath, filepath.Join(root, defaultUpward)) {
+			return root, true
+		}
 	}
-	if root, ok := repoRoot(); ok {
-		return samePath(p, filepath.Join(root, defaultRel))
+	if root, ok := repoRootFrom(filepath.Dir(canonicalPath(upwardPath))); ok && samePath(upwardPath, filepath.Join(root, defaultUpward)) {
+		return root, true
 	}
-	return false
+	return "", false
 }
 
-func repoRoot() (string, bool) {
-	dir, err := os.Getwd()
-	if err != nil {
-		return "", false
-	}
+// repoRootFrom walks up from startDir and returns the git repository root
+// (`.git` entry, handling nested go.mod files), falling back to the outermost
+// go.mod directory for standalone module trees without .git.
+func repoRootFrom(startDir string) (string, bool) {
+	dir := canonicalPath(startDir)
+	goModRoot := ""
 	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 			return dir, true
+		}
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			goModRoot = dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", false
+			return goModRoot, goModRoot != ""
 		}
 		dir = parent
 	}
@@ -191,7 +208,8 @@ func canonicalPath(p string) string {
 		return filepath.Clean(p)
 	}
 	// Follow dangling symlinks so a symlink to a not-yet-created file resolves
-	// to its target path rather than the symlink's own name.
+	// to its target path rather than the symlink's own name (40 hops matches
+	// Linux's MAXSYMLINKS / SYMLOOP_MAX cap against cycles).
 	for range 40 {
 		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
 			return resolved
