@@ -515,16 +515,20 @@ type verdictMark struct {
 }
 
 // standingRejections holds an agent's mark to the rejections already stored
-// (WP-2699): it returns the findings the mark leaves as they are, or why it
-// can't be made. A rejection that adds nothing to the stored one changes
+// (WP-2699, WP-2669): it returns the findings the mark leaves as they are, or
+// why it can't be made. A rejection that adds nothing to the stored one changes
 // nothing. A person's rejection stands against every agent, also once that
-// user is deleted (decided_by is then NULL and no agent is named). A weighed
-// rejection is changed only by an agent at least as strong as the one that
-// recorded it, whatever the new state, so reopening it first is no way round;
-// the round's own session, which isn't weighed, can't replace it with another,
-// nor replace evidence with none. A linked finding the caller didn't name
-// keeps a rejection of its own rather than taking the other's note, and one
-// the caller may not change is kept without refusing the mark.
+// user is deleted (decided_by is then NULL and no agent is named). An agent's
+// rejection (weighed, own-round, or babysit) is changed only by an agent at
+// least as strong as the one that recorded it, whatever the new state, so
+// reopening it first is no way round; an unweighed rejection from an own-round
+// or babysit actor also holds external agents to the finding's finder bar, and
+// a legacy agent rejection whose model wasn't recorded can't be changed by
+// another agent. The round's own session, which isn't weighed, can't replace a
+// weighed rejection with another, nor replace evidence with none. A linked
+// finding the caller didn't name keeps a rejection of its own rather than
+// taking the other's note, and one the caller may not change is kept without
+// refusing the mark.
 func standingRejections(ctx context.Context, q queryer, actor *Actor, m verdictMark, refs []findingRef, propagated map[findingRef]bool) (map[findingRef]bool, error) {
 	keep := map[findingRef]bool{}
 	for _, r := range refs {
@@ -554,18 +558,12 @@ func standingRejections(ctx context.Context, q queryer, actor *Actor, m verdictM
 		switch {
 		case person.Valid || agent == "" && at.Valid:
 			refusal = kernel.Forbidden("finding %s was rejected by a person, whose verdict stands: leave it out", id)
-		case m.state == "rejected" || weighed != "":
+		case agent != "" || model != "" || weighed != "":
 			own, err := rejectsOwnRound(ctx, q, actor, r.audit, key)
 			if err != nil {
 				return nil, err
 			}
-			if weighed == "" {
-				if own && m.evidence == "" && evidence != "" {
-					refusal = kernel.Invalid("finding %s is already rejected with evidence: to replace that rejection, give yours too (--evidence)", id)
-				}
-				break
-			}
-			if own && m.state == "rejected" {
+			if weighed != "" && own && m.state == "rejected" {
 				refusal = kernel.Forbidden("finding %s already has a rejection that was weighed against its finder, and the round's own isn't: leave it out", id)
 				break
 			}
@@ -573,8 +571,36 @@ func standingRejections(ctx context.Context, q queryer, actor *Actor, m verdictM
 			if err != nil {
 				return nil, err
 			}
-			if then := currentVersion(strength.Parse(model, effort)); weakerRejecter(now, then) {
-				refusal = kernel.Forbidden("finding %s was rejected by %s, and only an agent at least as strong can change that verdict: leave it out", id, then)
+			then := currentVersion(strength.Parse(model, effort))
+			if then.Known() {
+				if weakerRejecter(now, then) {
+					refusal = kernel.Forbidden("finding %s was rejected by %s, and only an agent at least as strong can change that verdict: leave it out", id, then)
+					break
+				}
+			} else if !own {
+				refusal = kernel.Forbidden("finding %s was already rejected by an agent whose model wasn't recorded, so another agent can't change that verdict: leave it out", id)
+				break
+			}
+			if weighed == "" {
+				if own {
+					if m.state == "rejected" && m.evidence == "" && evidence != "" {
+						refusal = kernel.Invalid("finding %s is already rejected with evidence: to replace that rejection, give yours too (--evidence)", id)
+					}
+					break
+				}
+				finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+				if err == nil {
+					if verdict, reason := strength.CompareWithBar(now, finder, bar); verdict == strength.Weaker {
+						who := now.String()
+						if who == "" {
+							who = "an agent of unknown model"
+						}
+						refusal = kernel.Forbidden("finding %s was rejected by the round's own agent (%s); %s can't change that verdict against %s (%s): leave it out", id, then, who, finder, reason)
+					}
+				}
 			}
 		}
 		if refusal == nil {
@@ -606,6 +632,14 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			if err != nil {
 				return nil, err
 			}
+			if rejecter == nil {
+				m, err := rejecterModel(ctx, q, actor)
+				if err != nil {
+					return nil, err
+				}
+				rejecter = &m
+			}
+			out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort}
 			continue
 		}
 		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)

@@ -83,7 +83,12 @@ type aiBudget struct {
 	mu       sync.Mutex
 	parked   map[int64]aiPark
 	busy     map[askPark]busyPark
-	jevFails map[int64]int
+	jevFails map[int64]jevFailState
+}
+
+type jevFailState struct {
+	count int
+	epoch uint64
 }
 
 type aiPark struct{ until, checked time.Time }

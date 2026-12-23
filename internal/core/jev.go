@@ -267,6 +267,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	cctx, cancel := context.WithTimeout(ctx, jevTimeout)
 	defer cancel()
 	cctx, usage := withUsageSink(cctx)
+	failEpoch := s.jevFailureEpoch(id)
 	start := time.Now()
 	ans, model, err := d.Decide(cctx, p, jevModel, state, questions)
 	tin, tout := usage.tokens()
@@ -314,7 +315,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.resetJevFailures(id)
 			return nil, "", err
 		}
-		if s.noteJevFailure(id) >= jevFailThreshold {
+		if s.noteJevFailure(id, failEpoch) >= jevFailThreshold {
 			s.resetJevFailures(id)
 			until := s.now().Add(jevFailCooldown)
 			if hasFallback {
@@ -355,22 +356,49 @@ func isJevOutageError(err error) bool {
 	return errors.As(err, &ne)
 }
 
-func (s *Service) noteJevFailure(pid int64) int {
+func (s *Service) jevFailureEpoch(pid int64) uint64 {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.jevFails[pid].epoch
+}
+
+// noteJevFailure records a transient /v1/systemone outage for pid and returns
+// the current consecutive failure streak. Concurrent in-flight calls that
+// started before an earlier failure already bumped the epoch belong to the
+// same burst (such as decideAgain's parallel samples) and do not double-count
+// toward jevFailThreshold.
+func (s *Service) noteJevFailure(pid int64, startEpoch uint64) int {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.jevFails == nil {
-		b.jevFails = map[int64]int{}
+		b.jevFails = map[int64]jevFailState{}
 	}
-	b.jevFails[pid]++
-	return b.jevFails[pid]
+	st := b.jevFails[pid]
+	if startEpoch < st.epoch {
+		return st.count
+	}
+	st.count++
+	st.epoch++
+	b.jevFails[pid] = st
+	return st.count
 }
 
 func (s *Service) resetJevFailures(pid int64) {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.jevFails, pid)
+	if b.jevFails == nil {
+		return
+	}
+	st := b.jevFails[pid]
+	if st.count == 0 {
+		return
+	}
+	st.count = 0
+	st.epoch++
+	b.jevFails[pid] = st
 }
 
 // jevModelUnavailable reports an error from /v1/systemone that will keep
