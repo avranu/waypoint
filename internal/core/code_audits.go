@@ -4730,14 +4730,13 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		}
 		refs = append(refs, ref{aid, n})
 	}
-	mark := verdictMark{state: state, note: note, evidence: evidence}
 	var issueID any
 	if strings.TrimSpace(in.Issue) != "" {
 		id, err := s.resolveIssueID(ctx, s.db.R, in.Issue)
 		if err != nil {
 			return nil, err
 		}
-		issueID, mark.issueID = id, id
+		issueID = id
 		var void bool
 		if err := s.db.R.QueryRowContext(ctx, `SELECT `+filingVoidOfArg, id, id).Scan(&void); err != nil {
 			return nil, err
@@ -4758,7 +4757,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if state == "rejected" && asAgent {
 		var verr error
 		var refused int
-		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, mark)
+		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
 		if verr != nil {
 			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
 				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
@@ -4779,25 +4778,16 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 			return err
 		}
 
-		var keep map[ref]bool
-		if asAgent {
-			if keep, err = standingRejections(ctx, t, actor, mark, allRefs, propagated); err != nil {
-				refusedFindings = len(allRefs)
-				return err
-			}
-		}
-		written := slices.DeleteFunc(slices.Clone(allRefs), func(r ref) bool { return keep[r] })
-
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, written, verified); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}
 		}
 		if state == "fixed" && asAgent {
-			if err := s.weighFixes(ctx, t, actor, written); err != nil {
+			if err := s.weighFixes(ctx, t, actor, allRefs); err != nil {
 				return err
 			}
 		}
@@ -4806,16 +4796,6 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 			touchedAudits[id] = true
 		}
 		for _, r := range allRefs {
-			if keep[r] {
-				// The stored verdict stays; a named one still settles the bot
-				// finding it came from.
-				if !propagated[r] {
-					if err := s.settleLeftoverFindings(ctx, t, actor, r.audit, r.n, state, note); err != nil {
-						return err
-					}
-				}
-				continue
-			}
 			if asAgent {
 				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state, issueID != nil); err != nil {
 					return err

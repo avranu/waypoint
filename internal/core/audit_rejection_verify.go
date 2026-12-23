@@ -149,25 +149,15 @@ func filterChainForItem(chain []ChainModel, gwID int64, item rejectionVerifyItem
 // council siblings) needs independent cross-family verification, and if so
 // verifies each one against the code using a trusted model from a separate
 // model family with read-only repo tools.
-func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, m verdictMark) (map[findingRef]verifiedRejection, int, error) {
+func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, note, evidence string) (map[findingRef]verifiedRejection, int, error) {
 	allRefs, propagated, err := expandLinkedFindings(ctx, s.db.R, refs)
 	if err != nil {
 		return nil, 0, err
 	}
-	// A verdict that stays as it is, or a mark that would be refused, spends
-	// no verifier call.
-	keep, err := standingRejections(ctx, s.db.R, actor, m, allRefs, propagated)
-	if err != nil {
-		return nil, len(allRefs), err
-	}
-	note, evidence := m.note, m.evidence
 	var rejecter *strength.Model
 	var pending []rejectionVerifyItem
 	var missingRef *findingRef
 	for _, r := range allRefs {
-		if keep[r] {
-			continue
-		}
 		var key string
 		if err := s.db.R.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
