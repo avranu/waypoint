@@ -323,10 +323,21 @@ func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID i
 		}
 		return nil
 	}
-	// prune drops the surface's rows that are not in kept ("provider id").
-	prune := func(surface string, kept []string) error {
+	// prune drops the surface's rows that are not in kept ("provider id"),
+	// leaving intact any providers whose probe state was unknown (preserve).
+	prune := func(surface string, kept, preserve []string) error {
 		b, err := json.Marshal(kept)
 		if err != nil {
+			return err
+		}
+		if len(preserve) > 0 {
+			pb, err := json.Marshal(preserve)
+			if err != nil {
+				return err
+			}
+			_, err = t.ExecContext(ctx, `DELETE FROM discovered_models WHERE surface = ? AND runner_id = ?
+				AND provider NOT IN (SELECT value FROM json_each(?))
+				AND provider || ' ' || model_id NOT IN (SELECT value FROM json_each(?))`, surface, runnerID, string(pb), string(b))
 			return err
 		}
 		_, err = t.ExecContext(ctx, `DELETE FROM discovered_models WHERE surface = ? AND runner_id = ?
@@ -335,7 +346,17 @@ func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID i
 	}
 	if clis != nil {
 		kept := []string{}
+		preserve := []string{}
 		for _, c := range clis {
+			// When a CLI probe returned unknown sign-in (SignedIn == nil) and no
+			// models (e.g. an unparsed or unfinished `agy models`), keep the
+			// runner's last discovered models rather than wiping them (Audit #5691.2).
+			// An explicit sign-out (SignedIn == false) or a signed-in probe with
+			// zero models still prunes stale rows.
+			if len(c.Models) == 0 && c.SignedIn == nil && c.Name != "" {
+				preserve = append(preserve, c.Name)
+				continue
+			}
 			for _, m := range c.Models {
 				id := strings.TrimSpace(m.ID)
 				if id == "" || len(id) > 120 || !modelRE.MatchString(id) {
@@ -347,7 +368,7 @@ func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID i
 				kept = append(kept, c.Name+" "+id)
 			}
 		}
-		if err := prune("cli", kept); err != nil {
+		if err := prune("cli", kept, preserve); err != nil {
 			return err
 		}
 	}
@@ -367,7 +388,7 @@ func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID i
 			}
 			kept = append(kept, canonProv+" "+id)
 		}
-		if err := prune("t3", kept); err != nil {
+		if err := prune("t3", kept, nil); err != nil {
 			return err
 		}
 	}
@@ -398,6 +419,12 @@ func (s *Service) SyncGatewayCatalog(ctx context.Context) {
 		}
 		return
 	}
+	// A transient empty listing (HTTP 200 {"data":[]}) must not wipe the stored
+	// gateway catalog (Audit #5691.4).
+	if len(ms) == 0 {
+		s.log.WarnContext(ctx, "gateway returned empty model catalog; keeping existing gateway models")
+		return
+	}
 	nowMS := s.nowMS()
 	var prices []ModelPrice
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
@@ -418,6 +445,9 @@ func (s *Service) SyncGatewayCatalog(ctx context.Context) {
 			if m.Price != nil && !m.Free {
 				prices = append(prices, *m.Price)
 			}
+		}
+		if len(kept) == 0 {
+			return nil
 		}
 		b, err := json.Marshal(kept)
 		if err != nil {
@@ -452,8 +482,8 @@ func (s *Service) verifyAndLearnClaudePrice(ctx context.Context, model string, i
 	if canon == "" {
 		return
 	}
-	_, list, err := s.loadPrices(ctx)
-	if err != nil {
+	pb, list, err := s.loadPrices(ctx)
+	if err != nil || pb.isDeleted(canon) {
 		return
 	}
 	matched, exact, ok := MatchModelPrice(list, canon)

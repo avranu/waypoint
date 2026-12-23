@@ -132,6 +132,30 @@ func TestParseAgyModelRowExtractsIDAndLabel(t *testing.T) {
 	}
 }
 
+// TestKeepKnownSignInPreservesModelsOnUnknownProbe proves Audit #5691.2 on the
+// runner side: an unparsed/unknown probe (SignedIn == nil, Models == nil) keeps
+// previously discovered models, whereas explicit sign-out (SignedIn == false)
+// drops them.
+func TestKeepKnownSignInPreservesModelsOnUnknownProbe(t *testing.T) {
+	yes := true
+	no := false
+	prev := []runnerCLI{{
+		Name:     "antigravity",
+		SignedIn: &yes,
+		Models:   []core.RunnerModel{{ID: "claude-sonnet-5-6-high", Label: "Claude Sonnet 5.6"}},
+	}}
+	// Unparsed probe: SignedIn == nil, Detail != probeUnfinished.
+	got := keepKnownSignIn(prev, []runnerCLI{{Name: "antigravity", SignedIn: nil, Detail: "Fetching models..."}})
+	if len(got) != 1 || len(got[0].Models) != 1 || got[0].Models[0].ID != "claude-sonnet-5-6-high" {
+		t.Fatalf("keepKnownSignIn dropped models on unknown probe: %+v", got)
+	}
+	// Explicit sign-out: SignedIn == false drops models.
+	gotOut := keepKnownSignIn(prev, []runnerCLI{{Name: "antigravity", SignedIn: &no, Detail: "Not signed in"}})
+	if len(gotOut) != 1 || len(gotOut[0].Models) != 0 {
+		t.Fatalf("keepKnownSignIn kept models after explicit sign-out: %+v", gotOut)
+	}
+}
+
 // A server that predates model discovery refuses its fields, clis[].models
 // among them: register and poll retry without any of them.
 func TestRunnerRegistersAndPollsAgainstAServerWithoutDiscovery(t *testing.T) {

@@ -30,13 +30,31 @@ func (p ModelPrice) Cost(input, output, cw5, cw1, cr int64) float64 {
 
 // priceBook finds the price of a model id.
 type priceBook struct {
-	list []ModelPrice
+	list    []ModelPrice
+	deleted []string
 }
 
 func newPriceBook(list []ModelPrice) *priceBook {
 	b := &priceBook{list: slices.Clone(list)}
 	slices.SortFunc(b.list, func(x, y ModelPrice) int { return len(y.Model) - len(x.Model) })
 	return b
+}
+
+// isDeleted reports whether an admin explicitly deleted a price matching model
+// (stored in model_price_deletions), so deleted models show as unknown rather
+// than silently inheriting an older family row (Audit #5691.3).
+func (b *priceBook) isDeleted(model string) bool {
+	if b == nil || len(b.deleted) == 0 {
+		return false
+	}
+	for _, id := range priceLookupIDs(model) {
+		for _, del := range b.deleted {
+			if PriceIDMatches(id, del) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isMinorVersionTail reports whether rest starts with a 1-2 digit minor version
@@ -196,7 +214,12 @@ func MatchModelPrice(list []ModelPrice, model string) (row ModelPrice, exact boo
 
 // find returns the price for model, if there is a known one (exact prefix
 // match, or version-aware same-family fallback for new versions/aliases).
+// Explicitly deleted models (in model_price_deletions) stay unknown rather than
+// falling back to an older family row (Audit #5691.3).
 func (b *priceBook) find(model string) (ModelPrice, bool) {
+	if b.isDeleted(model) {
+		return ModelPrice{}, false
+	}
 	p, _, ok := MatchModelPrice(b.list, model)
 	return p, ok
 }
@@ -220,7 +243,25 @@ func (s *Service) loadPrices(ctx context.Context) (*priceBook, []ModelPrice, err
 		}
 		list = append(list, p)
 	}
-	return newPriceBook(list), list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	pb := newPriceBook(list)
+	drows, err := s.db.R.QueryContext(ctx, `SELECT model FROM model_price_deletions`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer drows.Close()
+	for drows.Next() {
+		var m string
+		if err := drows.Scan(&m); err != nil {
+			return nil, nil, err
+		}
+		if m = strings.ToLower(strings.TrimSpace(m)); m != "" {
+			pb.deleted = append(pb.deleted, m)
+		}
+	}
+	return pb, list, drows.Err()
 }
 
 // ListModelPrices returns the price table.
@@ -299,9 +340,13 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 	if inRank == 0 {
 		return 0, nil
 	}
+	_, existingList, err := s.loadPrices(ctx)
+	if err != nil {
+		return 0, err
+	}
 	now := s.nowMS()
 	changed := 0
-	err := s.write(ctx, SystemActor(), func(t *tx) error {
+	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		for _, p := range prices {
 			model := canonicalPriceModelID(p.Model)
 			if model == "" || len(model) > 100 || strings.ContainsAny(model, " \t\n") {
@@ -310,7 +355,8 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 			if !validAutoPrice(p) {
 				continue
 			}
-			p = withCacheRates(p)
+			p.Model = model
+			p = withCacheRates(p, existingList)
 			var deleted bool
 			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_price_deletions WHERE model = ?)`, model).Scan(&deleted); err != nil {
 				return err
@@ -346,18 +392,41 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 	return changed, err
 }
 
-// withCacheRates fills the cache rates a source left out, so cache tokens are
-// never counted as free: reads at the input rate, writes at Anthropic's 1.25x
-// (5 minutes) and 2x (1 hour) of it.
-func withCacheRates(p ModelPrice) ModelPrice {
+// withCacheRates fills missing cache rates when an automatic price source left
+// them out, respecting each vendor's convention (Audit #5691.5):
+//   - If a same-family baseline row exists (e.g. gemini-4-neon for gemini-4-neon-2,
+//     or claude-opus-5-5 for claude-opus-5-8), missing cache rates are scaled
+//     proportionally from that family's row (preserving 0 cache-write for Gemini).
+//   - Otherwise, Anthropic Claude models use Anthropic's 1.25x/2x write
+//     multipliers; non-Anthropic models fall back to CacheRead = Input and
+//     leave cache writes at 0 rather than inventing Anthropic write surcharges.
+func withCacheRates(p ModelPrice, existing []ModelPrice) ModelPrice {
+	if p.Input <= 0 {
+		return p
+	}
+	allZero := p.CacheRead <= 0 && p.CacheWrite5m <= 0 && p.CacheWrite1h <= 0
+	if allZero {
+		if fb, ok := priceFamilyFallback(existing, strings.ToLower(p.Model)); ok && fb.Input > 0 {
+			scale := p.Input / fb.Input
+			p.CacheRead = math.Round(fb.CacheRead*scale*10000) / 10000
+			p.CacheWrite5m = math.Round(fb.CacheWrite5m*scale*10000) / 10000
+			p.CacheWrite1h = math.Round(fb.CacheWrite1h*scale*10000) / 10000
+			if p.CacheRead <= 0 {
+				p.CacheRead = p.Input
+			}
+			return p
+		}
+	}
 	if p.CacheRead <= 0 {
 		p.CacheRead = p.Input
 	}
-	if p.CacheWrite5m <= 0 {
-		p.CacheWrite5m = p.Input * 1.25
-	}
-	if p.CacheWrite1h <= 0 {
-		p.CacheWrite1h = max(p.Input*2, p.CacheWrite5m)
+	if strings.HasPrefix(strings.ToLower(p.Model), "claude-") {
+		if p.CacheWrite5m <= 0 {
+			p.CacheWrite5m = p.Input * 1.25
+		}
+		if p.CacheWrite1h <= 0 {
+			p.CacheWrite1h = max(p.Input*2, p.CacheWrite5m)
+		}
 	}
 	return p
 }
@@ -389,7 +458,8 @@ func canonicalPriceModelID(raw string) string {
 // or digit and carries a version number, or is a Gemini codename.
 func namesOneModel(id string) bool {
 	last := id[len(id)-1]
-	if !(last >= 'a' && last <= 'z' || last >= 'A' && last <= 'Z' || last >= '0' && last <= '9') {
+	isAlnum := (last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z') || (last >= '0' && last <= '9')
+	if !isAlnum {
 		return false
 	}
 	if strings.ContainsAny(id, "0123456789") {

@@ -18,12 +18,7 @@ export const AGENT_CLIS: { value: string; label: string; models: string[] }[] = 
   {
     value: 'antigravity',
     label: 'Antigravity',
-    models: [
-      'gemini-4-neon-high',
-      'gemini-4-carbon-medium',
-      'gemini-3.8-flash-medium',
-      'claude-sonnet-5-5-medium',
-    ],
+    models: ['gemini-4-neon-high', 'gemini-4-carbon-medium', 'gemini-3.8-flash-medium'],
   },
 ]
 

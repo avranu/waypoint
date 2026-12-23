@@ -85,9 +85,9 @@ func keepKnownSignIn(prev, next []runnerCLI) []runnerCLI {
 		}
 		if c.Detail == probeUnfinished {
 			out[i].SignedIn, out[i].Detail = prev[j].SignedIn, prev[j].Detail
-			if len(out[i].Models) == 0 && len(prev[j].Models) > 0 {
-				out[i].Models = slices.Clone(prev[j].Models)
-			}
+		}
+		if (c.Detail == probeUnfinished || c.SignedIn == nil) && len(out[i].Models) == 0 && len(prev[j].Models) > 0 {
+			out[i].Models = slices.Clone(prev[j].Models)
 		}
 		if c.Version == "" {
 			out[i].Version = prev[j].Version

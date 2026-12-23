@@ -344,17 +344,14 @@ func (s *Service) AutopilotModelOptions(ctx context.Context, a *Actor) (*Autopil
 				Available: onlineModel[pmKey{dm.Provider, dm.ModelID}] && hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
 			})
 		}
-		// A stale or partial manifest keeps the curated choices of the
-		// providers no online runner lists.
-		live := map[string]bool{}
-		for k := range onlineModel {
-			live[k.prov] = true
-		}
+		// Keep curated choices (including DefaultAutopilotModel) that a partial
+		// or stale T3 manifest did not repeat (Audit #5691.1).
 		for _, m := range curatedT3AutopilotModels {
-			spec, _ := ParseAutopilotModel(m.value)
-			if live[spec.Provider] || seenVal[m.value] {
+			if seenVal[m.value] {
 				continue
 			}
+			spec, _ := ParseAutopilotModel(m.value)
+			seenVal[m.value] = true
 			out.T3 = append(out.T3, AutopilotModelOption{
 				Value:     m.value,
 				Label:     m.label,

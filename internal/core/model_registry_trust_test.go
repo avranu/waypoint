@@ -126,8 +126,8 @@ func TestSyncedPricesKeepDeletionsAndCacheRates(t *testing.T) {
 		return p, exact
 	}
 	sync(ModelPrice{Model: "nova-7", Input: 4, Output: 20})
-	if p, ok := row(); !ok || p.CacheRead != 4 || p.CacheWrite5m != 5 || p.CacheWrite1h != 8 {
-		t.Fatalf("synced without cache rates = %+v (%v), want them filled, not free", p, ok)
+	if p, ok := row(); !ok || p.CacheRead != 4 || p.CacheWrite5m != 0 || p.CacheWrite1h != 0 {
+		t.Fatalf("non-Anthropic synced without cache rates = %+v (%v), want CacheRead=4 and 0 cache-write", p, ok)
 	}
 	if err := s.DeleteModelPrice(e.ctx, e.admin, "nova-7"); err != nil {
 		t.Fatal(err)
@@ -179,5 +179,173 @@ func TestPlainClaudeAuditFailureIsNotARefusedEscalation(t *testing.T) {
 func TestNewerFableRefusalsAreRead(t *testing.T) {
 	if !fableRefused("claude reported an error: There's an issue with the selected model (claude-fable-5-3). It may not exist.") {
 		t.Fatal("a refusal of a newer Fable wasn't read")
+	}
+}
+
+// TestPartialT3ManifestKeepsCuratedAutopilotDefaults proves Audit #5691.1:
+// an online runner reporting a partial Antigravity T3 manifest (e.g. only
+// gemini-helium) must still retain curated T3 options including
+// DefaultAutopilotModel (t3/antigravity/gemini-4-neon).
+func TestPartialT3ManifestKeepsCuratedAutopilotDefaults(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	yes := true
+	if _, err := s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:     "runner1",
+		Features: []string{FeatureAutopilotT3},
+		CLIs:     []RunnerCLI{{Name: "antigravity", SignedIn: &yes}},
+		T3Models: []RunnerT3Model{
+			{Provider: "antigravity", ID: "gemini-helium", Label: "Gemini Helium"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := s.AutopilotModelOptions(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDefault := false
+	foundHelium := false
+	for _, o := range opts.T3 {
+		if o.Value == DefaultAutopilotModel {
+			foundDefault = true
+		}
+		if o.Value == "t3/antigravity/gemini-helium" {
+			foundHelium = true
+		}
+	}
+	if !foundHelium {
+		t.Fatalf("discovered gemini-helium missing from T3 options: %+v", opts.T3)
+	}
+	if !foundDefault {
+		t.Fatalf("DefaultAutopilotModel %q dropped by partial T3 manifest: %+v", DefaultAutopilotModel, opts.T3)
+	}
+}
+
+// TestUnknownAntigravityProbePreservesDiscoveredCLIModels proves Audit #5691.2:
+// when a runner reports antigravity with SignedIn == nil (unparsed/unknown probe)
+// and empty Models, previously discovered CLI models are preserved; when
+// SignedIn == false (signed out), they are cleared.
+func TestUnknownAntigravityProbePreservesDiscoveredCLIModels(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	yes := true
+	no := false
+	if _, err := s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "runner1",
+		CLIs: []RunnerCLI{{
+			Name:     "antigravity",
+			SignedIn: &yes,
+			Models:   []RunnerModel{{ID: "claude-sonnet-5-6-high", Label: "Claude Sonnet 5.6 (High)"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Unknown / unparsed probe (SignedIn == nil, Models == nil): must preserve discovered models.
+	if _, err := s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "runner1",
+		CLIs: []RunnerCLI{{Name: "antigravity", SignedIn: nil, Models: nil}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.antigravitySonnetAuditModelFor(e.ctx, e.admin.ID()).Model; got != "claude-sonnet-5-6-high" {
+		t.Fatalf("unknown probe wiped discovered antigravity model: got %q, want claude-sonnet-5-6-high", got)
+	}
+	// Explicit sign-out (SignedIn == false): must clear discovered models.
+	if _, err := s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "runner1",
+		CLIs: []RunnerCLI{{Name: "antigravity", SignedIn: &no, Models: nil}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.antigravitySonnetAuditModelFor(e.ctx, e.admin.ID()); got != antigravitySonnetAuditModel {
+		t.Fatalf("signed-out antigravity kept stale model: got %+v, want static %+v", got, antigravitySonnetAuditModel)
+	}
+}
+
+// TestDeletedModelPriceDoesNotFallBackToFamily proves Audit #5691.3:
+// after an admin deletes claude-opus-5-6 with DeleteModelPrice, priceBook.find
+// must treat claude-opus-5-6 as unknown (ok == false) rather than falling back
+// to claude-opus-5-5.
+func TestDeletedModelPriceDoesNotFallBackToFamily(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	if _, err := s.SetModelPrice(e.ctx, e.admin, ModelPrice{Model: "claude-opus-5-6", Input: 4, Output: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteModelPrice(e.ctx, e.admin, "claude-opus-5-6"); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err := s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := pb.find("claude-opus-5-6"); ok {
+		t.Fatalf("deleted claude-opus-5-6 still priced via fallback: %+v", p)
+	}
+	// Sibling versions that were NOT deleted still inherit normally.
+	if p, ok := pb.find("claude-opus-5-7"); !ok || p.Model != "claude-opus-5-5" {
+		t.Fatalf("non-deleted claude-opus-5-7 = (%+v, ok=%v), want claude-opus-5-5", p, ok)
+	}
+}
+
+// TestEmptyGatewayCatalogResponseKeepsStoredModels proves Audit #5691.4:
+// a successful HTTP 200 {"data":[]} response from /v1/models must not wipe
+// previously discovered gateway models.
+func TestEmptyGatewayCatalogResponseKeepsStoredModels(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	llm := &catalogTestLLM{
+		models: []AIModel{
+			{ID: "anthropic/claude-opus-5-6", Name: "Claude Opus 5.6"},
+		},
+	}
+	s.LLM = llm
+	if err := s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: "http://gw.test/v1", APIKey: "k", Legacy: true}); err != nil {
+		t.Fatal(err)
+	}
+	s.SyncGatewayCatalog(e.ctx)
+	before, err := s.discoveredModelsForRunners(e.ctx, "gateway", nil)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("after non-empty sync: %+v, err=%v", before, err)
+	}
+	// Gateway returns empty slice with nil error: stored catalog must survive.
+	llm.models = nil
+	s.SyncGatewayCatalog(e.ctx)
+	after, err := s.discoveredModelsForRunners(e.ctx, "gateway", nil)
+	if err != nil || len(after) != 1 || after[0].ModelID != "anthropic/claude-opus-5-6" {
+		t.Fatalf("empty gateway sync wiped stored catalog: %+v, err=%v", after, err)
+	}
+}
+
+// TestAutoSyncCacheRatesRespectVendorConventions proves Audit #5691.5:
+// auto-synced Gemini models omitting cache rates must not receive Anthropic
+// 1.25x/2x cache-write multipliers (Gemini seeded rows have cache_write = 0).
+func TestAutoSyncCacheRatesRespectVendorConventions(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "gemini-4-neon-2", Input: 2.5, Output: 15},
+		{Model: "claude-opus-5-8", Input: 4, Output: 20},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err := s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gem, ok := pb.find("gemini-4-neon-2")
+	if !ok {
+		t.Fatal("gemini-4-neon-2 not stored")
+	}
+	if gem.CacheWrite5m != 0 || gem.CacheWrite1h != 0 {
+		t.Fatalf("gemini-4-neon-2 got Anthropic cache-write rates: %+v, want 0/0", gem)
+	}
+	if gem.CacheRead != 0.25 {
+		t.Fatalf("gemini-4-neon-2 CacheRead = %v, want 0.25 (matching seeded gemini-4-neon)", gem.CacheRead)
+	}
+	cl, ok := pb.find("claude-opus-5-8")
+	if !ok || cl.CacheWrite5m != 5 || cl.CacheWrite1h != 8 || cl.CacheRead != 0.2 {
+		t.Fatalf("claude-opus-5-8 = (%+v, ok=%v), want 5/8/0.2 from claude-opus-5-5", cl, ok)
 	}
 }
