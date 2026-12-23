@@ -365,6 +365,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	if fire && len(fp.requested) > 0 && len(projects) > 0 {
 		botLogin = s.forgeBotLogin(ctx, f)
 	}
+	fp.botHold = isDependencyBotPR(nil, fp) && len(s.botTextHold(ctx, fp.Title+"\n\n"+fp.Body)) > 0
 	voice := s.prVoice(ctx, f)
 	// A push that only merged the base in carries the earlier review (WP-1808).
 	// Decided here, from the diff, and applied in the transaction that records

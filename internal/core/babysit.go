@@ -2488,7 +2488,7 @@ func (s *Service) commentWork(ctx context.Context, pr *PullRequest, b *Babysit, 
 		case rc.Dealt, elsewhere[rc.Ref]:
 		case rc.Verdict == VerdictNeedsPerson:
 			person = append(person, rc.Ref)
-		case rc.FindingID == 0 && (rc.botComment() || rc.Kind == "relayed") && s.isBotCommentFlagged(ctx, pr.ID, rc):
+		case s.botHeld(ctx, pr.ID, rc):
 			person = append(person, rc.Ref)
 		case minor[rc.Ref]:
 			late = append(late, rc.Ref)

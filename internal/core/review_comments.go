@@ -1916,7 +1916,7 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 	files := map[string][]string{}
 	elsewhere := s.outsideDiff(ctx, pr, list)
 	for _, rc := range list {
-		if !listed(rc) || elsewhere[rc.Ref] {
+		if !listed(rc) || elsewhere[rc.Ref] || s.botHeld(ctx, pr.ID, rc) {
 			continue
 		}
 		tc := TodoComment{PRReviewComment: rc, HeavyLift: rc.heavyLift()}
@@ -1994,7 +1994,9 @@ func (s *Service) packetEmpty(ctx context.Context, pr *PullRequest) bool {
 		return false
 	}
 	elsewhere := s.outsideDiff(ctx, pr, list)
-	return !slices.ContainsFunc(list, func(rc *PRReviewComment) bool { return inPacket(rc, false) && !elsewhere[rc.Ref] })
+	return !slices.ContainsFunc(list, func(rc *PRReviewComment) bool {
+		return inPacket(rc, false) && !elsewhere[rc.Ref] && !s.botHeld(ctx, pr.ID, rc)
+	})
 }
 
 // codeAround is the lines around line n (1-based), numbered, n marked.

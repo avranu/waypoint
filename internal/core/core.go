@@ -324,6 +324,7 @@ type Service struct {
 	codeRabbitInFlight   map[int64]int
 	codeRabbitPRInFlight map[int64]bool
 	tidyCache            sync.Map
+	botScreens           sync.Map
 	goneRepos            sync.Map
 	defaultBranches      sync.Map
 	botLogins            sync.Map

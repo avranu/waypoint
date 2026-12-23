@@ -227,8 +227,16 @@ func (s *Service) isOutsidePRApprovedForComment(ctx context.Context, q queryer, 
 			parentExt := rc.extID[:i]
 			var approvedBody string
 			if err := q.QueryRowContext(ctx, `SELECT body FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved'`,
-				prID, parentExt).Scan(&approvedBody); err == nil && strings.Contains(approvedBody, strings.TrimSpace(rc.Body)) {
-				return true
+				prID, parentExt).Scan(&approvedBody); err == nil {
+				// A split child's body is "**author** verb on place:" and the
+				// finding text; the parent review holds only the finding text.
+				text := strings.TrimSpace(rc.Body)
+				if head, rest, ok := strings.Cut(text, ":\n\n"); ok && strings.HasPrefix(head, "**") && !strings.Contains(head, "\n") {
+					text = strings.TrimSpace(rest)
+				}
+				if text != "" && strings.Contains(approvedBody, text) {
+					return true
+				}
 			}
 		}
 	}
@@ -242,14 +250,74 @@ func (s *Service) botCommentFlagged(ctx context.Context, q queryer, prID int64, 
 	if rc == nil || rc.FindingID != 0 {
 		return false, ""
 	}
-	rules := screenBotTextRules(rc.Body)
-	if len(rules) == 0 {
-		return false, ""
-	}
 	if s.isOutsidePRApprovedForComment(ctx, q, prID, rc) {
 		return false, ""
 	}
+	rules := s.botTextHold(ctx, rc.Body)
+	if len(rules) == 0 {
+		return false, ""
+	}
 	return true, strings.Join(rules, "; ")
+}
+
+// botHeld says rc is relayed or bot text that waits for a person, so no work
+// packet, round prompt or nitpick may carry it (WP-2710).
+func (s *Service) botHeld(ctx context.Context, prID int64, rc *PRReviewComment) bool {
+	return rc != nil && rc.FindingID == 0 && (rc.botComment() || rc.Kind == "relayed") && s.isBotCommentFlagged(ctx, prID, rc)
+}
+
+const botScreenCacheMax = 4096
+
+// botTextHold says why relayed bot text (a CodeRabbit review, a Dependabot
+// changelog) must wait for a person, or nil when it may be read. It fails
+// closed (WP-2710): the injection rules hold what they match; any other text
+// is held unless a safety screen model is configured and read all of it (every
+// overlapping chunk, see screenByModel). A model that cannot answer yet, or a
+// failed lookup, holds it too. Model verdicts are remembered by text hash.
+// It makes a model call on a miss: call it outside a transaction.
+func (s *Service) botTextHold(ctx context.Context, text string) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	if rules := screenBotTextRules(text); len(rules) > 0 {
+		return rules
+	}
+	key := textHash(text)
+	if v, ok := s.botScreens.Load(key); ok {
+		if why := v.(string); why != "" {
+			return []string{why}
+		}
+		return nil
+	}
+	configured, err := s.screenConfigured(ctx)
+	switch {
+	case err != nil:
+		return []string{"the safety screen could not be checked"}
+	case !configured:
+		return []string{screenUnconfiguredReason}
+	}
+	ans, _, err := s.screenByModel(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: key})
+	why := ""
+	switch {
+	case errors.Is(err, errScreenOversize):
+		why = screenOversizeReason
+	case err != nil:
+		return []string{"the safety screen has not read it yet"}
+	default:
+		if flags := cleanFlags(ans.Flags); screenVerdict(nil, flags) == SafetyHold {
+			why = cmp(clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300), "flagged "+strings.Join(flags, ", "))
+		}
+	}
+	n := 0
+	s.botScreens.Range(func(any, any) bool { n++; return n < botScreenCacheMax })
+	if n >= botScreenCacheMax {
+		s.botScreens.Clear()
+	}
+	s.botScreens.Store(key, why)
+	if why != "" {
+		return []string{why}
+	}
+	return nil
 }
 
 // isBotCommentFlagged is a boolean convenience wrapper for babysit gating.
@@ -271,7 +339,7 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 		var kept []ThreadComment
 		for _, c := range t.Comments {
 			res := v.screenComment(ctx, s.db.R, c.Author, c.Body, true)
-			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(screenBotTextRules(c.Body)) > 0
+			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(s.botTextHold(ctx, c.Body)) > 0
 			if res.Outside || botFlagged {
 				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
 					relayedFrom: res.SourceKind, url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
@@ -337,7 +405,7 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 	for _, n := range notes {
 		if strings.TrimSpace(n.Body) != "" {
 			res := v.screenComment(ctx, s.db.R, n.Author, n.Body, true)
-			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(screenBotTextRules(n.Body)) > 0
+			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(s.botTextHold(ctx, n.Body)) > 0
 			if res.Outside || botFlagged {
 				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
 					author: res.Author, relayedFrom: res.SourceKind, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
@@ -370,7 +438,7 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 	if err != nil {
 		return err
 	}
-	if !outsider && isDependencyBotPR(pr, fp) && len(screenBotTextRules(fp.Title+"\n\n"+fp.Body)) > 0 {
+	if !outsider && (fp.botHold || (isDependencyBotPR(pr, fp) && len(screenBotTextRules(fp.Title+"\n\n"+fp.Body)) > 0)) {
 		outsider = true
 	}
 	if !outsider {
@@ -477,7 +545,7 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 // 20,000 chars) so bytes hidden past display truncation never leak.
 func (s *Service) approvedBody(ctx context.Context, f *Forge, pr *PullRequest, fp *ForgePR) string {
 	v := s.prVoice(ctx, f)
-	flaggedBot := isDependencyBotPR(pr, fp) && len(screenBotTextRules(fp.Title+"\n\n"+fp.Body)) > 0
+	flaggedBot := isDependencyBotPR(pr, fp) && len(s.botTextHold(ctx, fp.Title+"\n\n"+fp.Body)) > 0
 	if !flaggedBot && !v.authorOutside(ctx, s.db.R, fp.Author, pr.Author) {
 		return fp.Body
 	}
@@ -495,7 +563,7 @@ func (s *Service) approvedBody(ctx context.Context, f *Forge, pr *PullRequest, f
 // one (WP-1788). An author who isn't from outside keeps the forge's title.
 func (s *Service) approvedTitle(ctx context.Context, f *Forge, pr *PullRequest, fp *ForgePR) string {
 	v := s.prVoice(ctx, f)
-	flaggedBot := isDependencyBotPR(pr, fp) && len(screenBotTextRules(fp.Title+"\n\n"+fp.Body)) > 0
+	flaggedBot := isDependencyBotPR(pr, fp) && len(s.botTextHold(ctx, fp.Title+"\n\n"+fp.Body)) > 0
 	if !flaggedBot && !v.authorOutside(ctx, s.db.R, fp.Author, pr.Author) {
 		return fp.Title
 	}

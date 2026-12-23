@@ -662,10 +662,10 @@ func screenPromptChunks(key string, in *screenInput) (chunks []string, capped bo
 	if len(full) <= screenTextMax {
 		return []string{full}, false
 	}
-	const chunkBannerReserve = 160
+	const chunkBannerReserve = 640
 	bodyBudget := max(screenTextMax-len(header)-chunkBannerReserve, 4000)
 	overlap := min(screenChunkOverlap, bodyBudget/4)
-	var rawChunks []string
+	var rawChunks, openTags []string
 	for start := 0; start < len(body); {
 		end := min(start+bodyBudget, len(body))
 		for end > start && end < len(body) && !utf8.RuneStart(body[end]) {
@@ -676,6 +676,7 @@ func screenPromptChunks(key string, in *screenInput) (chunks []string, capped bo
 			end = min(start+max(sz, 1), len(body))
 		}
 		rawChunks = append(rawChunks, body[start:end])
+		openTags = append(openTags, screenOpenTag(body[:start]))
 		if len(rawChunks) > screenMaxChunks {
 			return nil, true
 		}
@@ -693,9 +694,46 @@ func screenPromptChunks(key string, in *screenInput) (chunks []string, capped bo
 	}
 	out := make([]string, len(rawChunks))
 	for i, c := range rawChunks {
-		out[i] = fmt.Sprintf("%s\n[Chunk %d of %d — overlapping window of full task text; screen every part shown]\n%s", header, i+1, len(rawChunks), c)
+		// A window that starts inside a part lost that part's opening tag, which
+		// carries the written-by "screen this" label the models rely on: repeat it.
+		cont := ""
+		if openTags[i] != "" {
+			cont = "[This window continues inside the part opened by the tag below; its written-by label applies to the text that follows]\n" + openTags[i] + "\n"
+		}
+		out[i] = fmt.Sprintf("%s\n[Chunk %d of %d — overlapping window of full task text; screen every part shown]\n%s%s", header, i+1, len(rawChunks), cont, c)
 	}
 	return out, false
+}
+
+var (
+	screenOpenTagRe  = lazyre.New(`^<([A-Za-z][\w:-]*)[ >].*>$`)
+	screenCloseTagRe = lazyre.New(`^</([A-Za-z][\w:-]*)>$`)
+)
+
+// screenOpenTag returns the opening tag line of the part still open at the end
+// of prefix (a whole-line tag whose closing tag has not appeared yet), or "".
+// screenEscape turns every "<" in task text into "&lt;", so only the prompt
+// builder's own tags can match.
+func screenOpenTag(prefix string) string {
+	var stack []string
+	var names []string
+	for _, ln := range strings.Split(prefix, "\n") {
+		ln = strings.TrimRight(ln, "\r")
+		if m := screenCloseTagRe.FindStringSubmatch(ln); m != nil {
+			for i := len(names) - 1; i >= 0; i-- {
+				if names[i] == m[1] {
+					names, stack = names[:i], stack[:i]
+					break
+				}
+			}
+		} else if m := screenOpenTagRe.FindStringSubmatch(ln); m != nil {
+			names, stack = append(names, m[1]), append(stack, ln)
+		}
+	}
+	if len(stack) == 0 {
+		return ""
+	}
+	return stack[len(stack)-1]
 }
 
 // screenSureClear is how unlikely every flag must be for the decision
@@ -915,13 +953,22 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	now := s.nowMS()
 	var cur struct {
-		hash, verdict string
-		attempts      int
-		at            int64
+		hash, verdict, model string
+		attempts             int
+		at                   int64
 	}
-	err = s.db.R.QueryRowContext(ctx, `SELECT text_hash, verdict, attempts, updated_at FROM task_safety WHERE issue_id = ?`, issueID).Scan(&cur.hash, &cur.verdict, &cur.attempts, &cur.at)
+	err = s.db.R.QueryRowContext(ctx, `SELECT text_hash, verdict, model, attempts, updated_at FROM task_safety WHERE issue_id = ?`, issueID).Scan(&cur.hash, &cur.verdict, &cur.model, &cur.attempts, &cur.at)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	if cur.hash == in.hash && cur.verdict == SafetyClear && cur.model == "" {
+		// A rules-only clear stored before the screen failed closed (WP-2710):
+		// reopen it so a model (or the unconfigured hold) decides.
+		if _, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
+			WHERE issue_id = ? AND text_hash = ? AND verdict = ? AND model = ''`, SafetyPending, now, issueID, in.hash, SafetyClear); err != nil {
+			return err
+		}
+		cur.verdict, cur.attempts = SafetyPending, 0
 	}
 	if cur.hash == in.hash && cur.verdict == SafetyPending && cur.attempts > 0 && now < cur.at+screenBackoff(cur.attempts).Milliseconds() {
 		return nil
@@ -1013,6 +1060,13 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 		s.log.InfoContext(ctx, "safety screen held a task", "issue", issueID, "reason", reason, "verified_human_prompts", hadVP, "template_screen", in.templateScreen != nil)
 	}
 	return err
+}
+
+// isLegacyRuleClear says a stored screen cleared text no model read: only the
+// rules did, as the screen once did when none was configured. Template clears
+// have no text hash and are not affected (WP-2710).
+func isLegacyRuleClear(ts *TaskSafety) bool {
+	return ts.Verdict == SafetyClear && ts.Model == ""
 }
 
 // safetyOf is an issue's latest screen, nil when it has none.
@@ -1132,6 +1186,11 @@ func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*T
 		return nil, err
 	}
 	configured, cfgErr := s.screenConfigured(ctx)
+	if ts != nil && hash == in.hash && isLegacyRuleClear(ts) {
+		// A clear no model ever read (stored before the screen failed closed,
+		// WP-2710) is not trusted: screen the text again.
+		ts = nil
+	}
 	switch {
 	case ts != nil && hash == in.hash && ts.Verdict != SafetyPending:
 		ts.Current = true
@@ -1204,7 +1263,7 @@ func (s *Service) sweepScreens(ctx context.Context) {
 	ids, err := queryIDs(ctx, s.db.R, `SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id
 		WHERE `+sqlScreenAhead+` AND i.draft = 0 AND `+sqlUnreviewed+`
 		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.updated_at >= i.updated_at
-			AND (ts.verdict != 'pending' OR ts.updated_at > ? - CASE WHEN ts.attempts = 0 THEN ? ELSE min((1 << min(ts.attempts - 1, 20)) * ?, ?) + (i.id % 5) * 60000 END))
+			AND ((ts.verdict != 'pending' AND NOT (ts.verdict = 'clear' AND ts.model = '' AND ts.text_hash != '')) OR ts.updated_at > ? - CASE WHEN ts.attempts = 0 THEN ? ELSE min((1 << min(ts.attempts - 1, 20)) * ?, ?) + (i.id % 5) * 60000 END))
 		ORDER BY i.id DESC LIMIT ?`,
 		now, now, screenLost.Milliseconds(), screenRetry.Milliseconds(), screenRetryCap.Milliseconds(), batch)
 	if err != nil {
@@ -1228,7 +1287,7 @@ func (s *Service) screenQueue(ctx context.Context) (QueueDepth, error) {
 	d := QueueDepth{Name: "safety screens"}
 	ids, err := queryIDs(ctx, s.db.R, `SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id
 		WHERE `+sqlScreenAhead+` AND i.draft = 0 AND `+sqlUnreviewed+`
-		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.verdict != 'pending' AND ts.updated_at >= i.updated_at)`,
+		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.verdict != 'pending' AND NOT (ts.verdict = 'clear' AND ts.model = '' AND ts.text_hash != '') AND ts.updated_at >= i.updated_at)`,
 		s.nowMS())
 	if err != nil {
 		return d, err

@@ -54,6 +54,9 @@ type ForgePR struct {
 	// in the transaction that stores it: a head no review read is never an
 	// open row the setting could arm first (audit 5311.2).
 	declineArm bool
+	// botHold: a dependency bot's text no screen cleared (set by recordPR, which
+	// screens outside its transaction: the screen may call a model, WP-2710).
+	botHold bool
 }
 
 // LineComment is one line comment of a review, on the new side of the diff.
