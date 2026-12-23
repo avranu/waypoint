@@ -102,16 +102,9 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 		t.Fatalf("hunk conflicts = %+v, want overlapping hunk", sig.HunkConflicts)
 	}
 
-	// Disjoint hunks in the same file -> medium severity + file_overlap, no hunk_conflict.
-	sigDisjoint := DetectOverlap(a, b, nil, diffA, diffBDisjoint)
-	if sigDisjoint == nil {
-		t.Fatal("expected file overlap signal for disjoint hunks")
-	}
-	if sigDisjoint.Severity != SeverityMedium {
-		t.Fatalf("disjoint severity = %q, want medium", sigDisjoint.Severity)
-	}
-	if len(sigDisjoint.ConflictFiles) != 0 {
-		t.Fatalf("disjoint conflict files = %v, want empty", sigDisjoint.ConflictFiles)
+	// Disjoint hunks in a single non-noise file (no relations, no forge conflict) -> nil.
+	if sigDisjoint := DetectOverlap(a, b, nil, diffA, diffBDisjoint); sigDisjoint != nil {
+		t.Fatalf("disjoint single-file overlap should return nil, got %+v", sigDisjoint)
 	}
 
 	// Single lockfile overlap alone -> nil (no noise); with relates -> detected.
@@ -568,6 +561,8 @@ func TestOverlapPathsKeepTopLevelABDirs(t *testing.T) {
 	}
 	// The same file under a top-level a/ is shared, and named in full.
 	b.Files = []string{"a/b/foo.go"}
+	unmergeable := false
+	a.Mergeable = &unmergeable
 	sig := DetectOverlap(a, b, nil, "", "")
 	if sig == nil || len(sig.SharedFiles) != 1 || sig.SharedFiles[0] != "a/b/foo.go" {
 		t.Fatalf("a/b/foo.go is shared under its own name, got %+v", sig)
@@ -1020,7 +1015,7 @@ func TestDetectOverlapIgnoresLockfileHunkConflicts(t *testing.T) {
 		t.Fatalf("c10948: lockfile-only hunk overlap must not trigger reconciliation, got %+v", sig)
 	}
 
-	// Sharing go.sum (conflicting lines) plus a non-conflicting source file must
+	// Sharing go.sum (conflicting lines) plus non-conflicting source files must
 	// not classify go.sum as a conflict file or escalate to hunk_conflict.
 	srcDiffA := `diff --git a/pkg/a.go b/pkg/a.go
 --- a/pkg/a.go
@@ -1034,11 +1029,11 @@ func TestDetectOverlapIgnoresLockfileHunkConflicts(t *testing.T) {
 @@ -50,1 +50,2 @@
 +var b = 2
 `
-	a.Files = []string{"go.sum", "pkg/a.go"}
-	b.Files = []string{"go.sum", "pkg/a.go"}
+	a.Files = []string{"go.sum", "pkg/a.go", "pkg/b.go"}
+	b.Files = []string{"go.sum", "pkg/a.go", "pkg/b.go"}
 	sig := DetectOverlap(a, b, nil, lockDiffA+srcDiffA, lockDiffB+srcDiffB)
 	if sig == nil {
-		t.Fatal("expected file_overlap on pkg/a.go")
+		t.Fatal("expected file_overlap on pkg/a.go and pkg/b.go")
 	}
 	if len(sig.ConflictFiles) != 0 || slices.Contains(sig.Reasons, ReasonHunkConflict) {
 		t.Fatalf("c10948: go.sum must not appear in ConflictFiles/Reasons, got conflicts=%v reasons=%v", sig.ConflictFiles, sig.Reasons)
@@ -1184,5 +1179,211 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 		if !strings.Contains(internalBody, want) {
 			t.Errorf("internal escalation body missing %q:\n%s", want, internalBody)
 		}
+	}
+}
+
+func TestIsIgnoredPath(t *testing.T) {
+	ignored := []string{
+		"go.sum",
+		"web/package-lock.json",
+		"web/npm-shrinkwrap.json",
+		"pnpm-lock.yaml",
+		"yarn.lock",
+		"Cargo.lock",
+		"custom.LOCK",
+		"bun.lockb",
+		"web/dist/app.min.js",
+		"static/lib.min.mjs",
+		"static/site.min.css",
+		"static/app.js.map",
+		"assets/logo.svg",
+		"__snapshots__/app.snap",
+		"internal/api/types_generated.go",
+		"internal/proto/foo.pb.go",
+		"py/foo_pb2.py",
+		"web/src/foo.pb.ts",
+		"secrets/prod.sops.env",
+		"secrets/prod.sops.yaml",
+		"internal/zz_generated.deepcopy.go",
+		"web/src/schema.generated.ts",
+		"vendor/github.com/pkg/errors/errors.go",
+		"internal/generated/client.go",
+		"web/__generated__/graphql.ts",
+		"web/dist/index.js",
+		"internal/db/migrations/0401_pr_overlaps.sql",
+		"db/migrations/0002-bar.sql",
+		"migrations/1_init.sql",
+		`internal\db\migrations\0402_pr_overlaps_bounds.sql`,
+	}
+	for _, p := range ignored {
+		if !IsIgnoredPath(p) {
+			t.Errorf("IsIgnoredPath(%q) = false, want true", p)
+		}
+	}
+
+	kept := []string{
+		"",
+		"   ",
+		"internal/core/babysit.go",
+		"web/src/App.tsx",
+		"internal/db/migrations/README.md",
+		"internal/db/migrations/schema.sql",
+		"internal/db/migrations/0401foo.sql",
+		"0401_not_a_migration.go",
+		"vendor",
+		"dist",
+		"internal/vendors/a.go",
+		"internal/distribution/a.go",
+	}
+	for _, p := range kept {
+		if IsIgnoredPath(p) {
+			t.Errorf("IsIgnoredPath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestIsTestFile(t *testing.T) {
+	tests := []string{
+		"internal/core/babysit_test.go",
+		"web/src/app.test.ts",
+		"web/src/app.test.tsx",
+		"web/src/app.test.js",
+		"web/src/app.test.jsx",
+		"web/src/app.spec.ts",
+		"web/src/app.spec.tsx",
+		"web/src/app.spec.js",
+		"web/src/app.spec.jsx",
+		"py/foo_test.py",
+		"py/test_foo.py",
+		"INTERNAL/CORE/BABYSIT_TEST.GO",
+		`web\src\app.spec.tsx`,
+	}
+	for _, p := range tests {
+		if !IsTestFile(p) {
+			t.Errorf("IsTestFile(%q) = false, want true", p)
+		}
+	}
+
+	prod := []string{
+		"",
+		"internal/core/babysit.go",
+		"web/src/app.ts",
+		"web/src/testing.ts",
+		"py/contest_foo.py",
+		"py/test_helper.go",
+	}
+	for _, p := range prod {
+		if IsTestFile(p) {
+			t.Errorf("IsTestFile(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestDetectOverlapGatingAndCandidates(t *testing.T) {
+	mkPR := func(id int64, num int, files []string, mergeable *bool) PRSummary {
+		return PRSummary{
+			ID: id, Number: num, State: "open", BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num), Files: files, Mergeable: mergeable,
+		}
+	}
+	unmergeable := false
+
+	// 1 disjoint non-noise file -> nil.
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go"}, nil),
+		nil, "", "",
+	); got != nil {
+		t.Fatalf("1 disjoint non-noise file: got %+v, want nil", got)
+	}
+
+	// 1 prod file + 1 test file, both disjoint -> nil.
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go", "internal/core/babysit_test.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go", "internal/core/babysit_test.go"}, nil),
+		nil, "", "",
+	); got != nil {
+		t.Fatalf("1 prod + 1 test disjoint file: got %+v, want nil", got)
+	}
+
+	// 2 distinct non-test files, disjoint -> SeverityMedium with ReasonFileOverlap.
+	sig2 := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go", "internal/core/merge.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go", "internal/core/merge.go"}, nil),
+		nil, "", "",
+	)
+	if sig2 == nil {
+		t.Fatal("2 distinct non-test files: got nil, want SeverityMedium")
+	}
+	if sig2.Severity != SeverityMedium {
+		t.Fatalf("2 distinct non-test files: severity = %q, want %q", sig2.Severity, SeverityMedium)
+	}
+	if !slices.Equal(sig2.Reasons, []string{ReasonFileOverlap}) {
+		t.Fatalf("2 distinct non-test files: reasons = %v, want [%s]", sig2.Reasons, ReasonFileOverlap)
+	}
+
+	// 3+ disjoint files (even with tests) -> SeverityHigh.
+	sig3 := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go", "internal/core/babysit_test.go", "internal/core/merge_test.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go", "internal/core/babysit_test.go", "internal/core/merge_test.go"}, nil),
+		nil, "", "",
+	)
+	if sig3 == nil || sig3.Severity != SeverityHigh || !slices.Equal(sig3.Reasons, []string{ReasonFileOverlap}) {
+		t.Fatalf("3 disjoint files: got %+v, want SeverityHigh [%s]", sig3, ReasonFileOverlap)
+	}
+
+	// 1 shared file with Mergeable=false -> SeverityMedium with ReasonFileOverlap and ReasonForgeConflict.
+	sigForge := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go"}, &unmergeable),
+		mkPR(2, 11, []string{"internal/core/babysit.go"}, nil),
+		nil, "", "",
+	)
+	if sigForge == nil {
+		t.Fatal("1 shared file + forge conflict: got nil")
+	}
+	if sigForge.Severity != SeverityMedium {
+		t.Fatalf("1 shared file + forge conflict: severity = %q, want %q", sigForge.Severity, SeverityMedium)
+	}
+	if !slices.Equal(sigForge.Reasons, []string{ReasonFileOverlap, ReasonForgeConflict}) {
+		t.Fatalf("1 shared file + forge conflict: reasons = %v, want [%s %s]", sigForge.Reasons, ReasonFileOverlap, ReasonForgeConflict)
+	}
+
+	// 1 shared file with relates relation -> detected with ReasonRelatesOverlap.
+	relates := []RelationSignal{{Kind: "relates", SourcePRID: 1, TargetPRID: 2, SourceIssue: "WP-1", TargetIssue: "WP-2"}}
+	sigRel := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go"}, nil),
+		relates, "", "",
+	)
+	if sigRel == nil || sigRel.Severity != SeverityLow || !slices.Equal(sigRel.Reasons, []string{ReasonRelatesOverlap}) {
+		t.Fatalf("1 shared file + relates: got %+v, want SeverityLow [%s]", sigRel, ReasonRelatesOverlap)
+	}
+
+	// Noise/migration-only shared files (even with conflicting diffs or Mergeable=false) -> nil.
+	migDiffA := "diff --git a/internal/db/migrations/0401_pr_overlaps.sql b/internal/db/migrations/0401_pr_overlaps.sql\n--- a/internal/db/migrations/0401_pr_overlaps.sql\n+++ b/internal/db/migrations/0401_pr_overlaps.sql\n@@ -1,2 +1,3 @@\n+SELECT 1;\n"
+	migDiffB := "diff --git a/internal/db/migrations/0401_pr_overlaps.sql b/internal/db/migrations/0401_pr_overlaps.sql\n--- a/internal/db/migrations/0401_pr_overlaps.sql\n+++ b/internal/db/migrations/0401_pr_overlaps.sql\n@@ -1,2 +1,3 @@\n+SELECT 2;\n"
+	noiseFiles := []string{
+		"go.sum",
+		"internal/db/migrations/0401_pr_overlaps.sql",
+		"internal/proto/foo.pb.go",
+		"web/dist/app.min.js",
+	}
+	if got := DetectOverlap(
+		mkPR(1, 10, noiseFiles, &unmergeable),
+		mkPR(2, 11, noiseFiles, &unmergeable),
+		nil, migDiffA, migDiffB,
+	); got != nil {
+		t.Fatalf("noise/migration-only shared files: got %+v, want nil", got)
+	}
+
+	// HasCandidateSharedFiles.
+	if !HasCandidateSharedFiles([]string{"go.sum", "internal/core/babysit.go"}, []string{"internal/core/babysit.go"}) {
+		t.Fatal("HasCandidateSharedFiles returned false for shared normal file")
+	}
+	if HasCandidateSharedFiles(noiseFiles, noiseFiles) {
+		t.Fatal("HasCandidateSharedFiles returned true for ignored-only shared files")
+	}
+	if HasCandidateSharedFiles([]string{"a.go"}, []string{"b.go"}) {
+		t.Fatal("HasCandidateSharedFiles returned true for disjoint files")
 	}
 }

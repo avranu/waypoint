@@ -34,6 +34,28 @@ func queueable(pr *PullRequest, reasons []string) bool {
 	return true
 }
 
+// watchingWaitReason returns the first non-queueable blocker from reasons so
+// armed wip_auto drafts surface the actual hold (for example PR overlap
+// reconciliation or a running footprint audit) instead of "still a draft" or
+// "behind <base>" (WP-2658). Falls back to reasons[0] when every reason is
+// queueable.
+func watchingWaitReason(pr *PullRequest, reasons []string) string {
+	if len(reasons) == 0 {
+		return ""
+	}
+	behind := reasonBehind(pr.BaseRef)
+	for _, r := range reasons {
+		if r == reasonDraft && pr.WipAuto {
+			continue
+		}
+		if r == behind {
+			continue
+		}
+		return r
+	}
+	return reasons[0]
+}
+
 // queueAhead lists the pull requests ahead of pr in its line, front first;
 // pr not in the line is behind them all. The order is the line's own
 // (lineOrder), so the pull request that fixes a red base isn't told to wait

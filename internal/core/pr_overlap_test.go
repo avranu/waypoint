@@ -829,8 +829,25 @@ func TestPROverlapQuotaAwareFallbackToNonClaudeCLI(t *testing.T) {
 		if ovs[0].Status != PROverlapStatusDetected {
 			t.Fatalf("status = %q, want detected", ovs[0].Status)
 		}
-		if ovs[0].NextRetryAt == nil || !ovs[0].NextRetryAt.Equal(hold.Until.Truncate(time.Millisecond)) {
-			t.Fatalf("c11099: next_retry_at = %v, want quota hold Until %v", ovs[0].NextRetryAt, hold.Until)
+		wantRetry := hold.Until.Truncate(time.Millisecond)
+		if cap := now.Add(prReconcileAssessDeferMax); wantRetry.After(cap) {
+			wantRetry = cap
+		}
+		if ovs[0].NextRetryAt == nil || !ovs[0].NextRetryAt.Equal(wantRetry) {
+			t.Fatalf("c11099: next_retry_at = %v, want %v (hold Until %v capped by %v)", ovs[0].NextRetryAt, wantRetry, hold.Until, prReconcileAssessDeferMax)
+		}
+
+		// Advancing past prReconcileAssessDeferMax transitions the deferred row
+		// to failed instead of leaving a hours/days-long quota-hold zombie.
+		be.setClock(now.Add(prReconcileAssessDeferMax + time.Minute))
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		ovsAfter, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(50).ID)
+		if err != nil || len(ovsAfter) != 1 {
+			t.Fatalf("ListPROverlaps after defer cap: err=%v len=%d", err, len(ovsAfter))
+		}
+		if ovsAfter[0].Status != PROverlapStatusFailed {
+			t.Fatalf("after prReconcileAssessDeferMax: status = %q, want %q (note=%q)", ovsAfter[0].Status, PROverlapStatusFailed, ovsAfter[0].OutcomeNote)
 		}
 	})
 

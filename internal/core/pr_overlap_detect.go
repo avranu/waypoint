@@ -112,6 +112,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 					terminal := proverlap.IsTerminal(cur.Status) &&
 						(cur.Status != proverlap.StatusResolved || cur.Action == proverlap.ActionKeepSeparate)
 					cooling := (cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusApplying) &&
+						!overlapDeferralExpired(cur, now) &&
 						(cur.Attempts >= maxAttemptsForStage(cur.Stage) || (cur.NextRetryAt != nil && cur.NextRetryAt.After(now)))
 					if activeJob || terminal || cooling {
 						s.populateOverlapNumbers(ctx, &cur.Record)
@@ -127,20 +128,14 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		sumB := prToSummary(high)
 
 		prelim := proverlap.DetectOverlap(sumA, sumB, rels, "", "")
-		if prelim == nil {
+		needsDiff := proverlap.HasCandidateSharedFiles(sumA.Files, sumB.Files)
+		if prelim == nil && !needsDiff {
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
 			}
 			continue
 		}
 		var diffA, diffB string
-		needsDiff := false
-		for _, p := range prelim.SharedFiles {
-			if !proverlap.IsLockfile(p) {
-				needsDiff = true
-				break
-			}
-		}
 		if needsDiff {
 			var okA, okB bool
 			diffA, okA = s.readPRDiffForOverlap(ctx, low)
@@ -391,12 +386,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			res, err := t.ExecContext(ctx, `INSERT INTO pr_overlaps(
 				forge_id, repo, base_ref, low_pr_id, high_pr_id, low_head_sha, high_head_sha,
 				status, stage, severity, reasons_json, shared_files_json, conflict_files_json,
-				relations_json, suggested_parent_pr_id, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				relations_json, suggested_parent_pr_id, created_at, updated_at, stage_started_at, defer_count
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
 				low.ForgeID, low.Repo, low.BaseRef, low.ID, high.ID, low.HeadSHA, high.HeadSHA,
 				proverlap.StatusDetected, proverlap.StageAssess, sig.Severity,
 				string(reasonsJSON), string(sharedJSON), string(conflictJSON), string(relsJSON),
-				sugParent, now, now)
+				sugParent, now, now, now)
 			if err != nil {
 				return err
 			}
@@ -480,11 +475,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 					SET base_ref = ?, status = ?, stage = ?, action = '', severity = ?, reasons_json = ?,
 					    shared_files_json = ?, conflict_files_json = ?, relations_json = ?,
 					    suggested_parent_pr_id = ?, runner_job_id = NULL, target_pr_id = NULL,
-					    attempts = 0, next_retry_at = NULL, resolved_at = NULL, updated_at = ?
+					    attempts = 0, next_retry_at = NULL, resolved_at = NULL,
+					    stage_started_at = ?, defer_count = 0, updated_at = ?
 					WHERE id = ?`,
 					low.BaseRef, proverlap.StatusDetected, proverlap.StageAssess, sig.Severity,
 					string(reasonsJSON), string(sharedJSON), string(conflictJSON), string(relsJSON),
-					sugParent, now, cur.ID)
+					sugParent, now, now, cur.ID)
 				if err != nil {
 					return err
 				}
@@ -566,12 +562,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			    status = ?, stage = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
 			    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?,
 			    runner_job_id = NULL, target_pr_id = NULL, next_retry_at = NULL,
-			    attempts = 0, resolved_at = NULL, updated_at = ?
+			    attempts = 0, resolved_at = NULL, stage_started_at = ?, defer_count = 0, updated_at = ?
 			WHERE id = ?`,
 			low.BaseRef, low.HeadSHA, high.HeadSHA,
 			proverlap.StatusDetected, proverlap.StageAssess, sig.Severity,
 			string(reasonsJSON), string(sharedJSON), string(conflictJSON), string(relsJSON),
-			sugParent, now, cur.ID)
+			sugParent, now, now, cur.ID)
 		if err != nil {
 			return err
 		}

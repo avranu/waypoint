@@ -13,23 +13,107 @@ import (
 const hunkProximity = 3
 
 var lockfileNames = map[string]bool{
-	"go.sum":            true,
-	"package-lock.json": true,
-	"pnpm-lock.yaml":    true,
-	"yarn.lock":         true,
-	"cargo.lock":        true,
-	"poetry.lock":       true,
-	"uv.lock":           true,
-	"gemfile.lock":      true,
-	"composer.lock":     true,
+	"go.sum":              true,
+	"package-lock.json":   true,
+	"npm-shrinkwrap.json": true,
+	"pnpm-lock.yaml":      true,
+	"yarn.lock":           true,
+	"cargo.lock":          true,
+	"poetry.lock":         true,
+	"uv.lock":             true,
+	"gemfile.lock":        true,
+	"composer.lock":       true,
+}
+
+var noiseSuffixes = []string{
+	".min.js", ".min.mjs", ".min.css", ".map", ".svg", ".snap",
+	"_generated.go", ".pb.go", "_pb2.py", ".pb.ts", ".sops.env",
+}
+
+var testFileSuffixes = []string{
+	"_test.go",
+	".test.ts", ".test.tsx", ".test.js", ".test.jsx",
+	".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx",
+	"_test.py",
 }
 
 // IsLockfile reports whether p is a dependency lockfile whose overlap alone
 // (without other files or relations) shouldn't trigger architectural
 // reconciliation.
 func IsLockfile(p string) bool {
-	base := strings.ToLower(path.Base(strings.TrimSpace(p)))
+	norm := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	base := strings.ToLower(path.Base(norm))
 	return lockfileNames[base]
+}
+
+// IsIgnoredPath reports whether p is a lockfile, generated/noise path, or
+// renumberable numbered migration file that should not trigger overlap
+// reconciliation on its own (WP-2730 / WP-2674).
+func IsIgnoredPath(p string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if norm == "" {
+		return false
+	}
+	lower := strings.ToLower(norm)
+	base := path.Base(lower)
+	if IsLockfile(norm) || strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".lockb") {
+		return true
+	}
+	for _, suffix := range noiseSuffixes {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	if strings.Contains(base, ".generated.") || strings.Contains(base, ".sops.") || strings.HasPrefix(base, "zz_generated") {
+		return true
+	}
+	dir := path.Dir(lower)
+	hasMigrationsDir := false
+	if dir != "." && dir != "/" {
+		for seg := range strings.SplitSeq(dir, "/") {
+			switch seg {
+			case "vendor", "generated", "__generated__", "dist":
+				return true
+			case "migrations":
+				hasMigrationsDir = true
+			}
+		}
+	}
+	return hasMigrationsDir && isNumberedMigrationBase(base)
+}
+
+func isNumberedMigrationBase(base string) bool {
+	i := 0
+	for i < len(base) && base[i] >= '0' && base[i] <= '9' {
+		i++
+	}
+	return i > 0 && i < len(base) && (base[i] == '_' || base[i] == '-')
+}
+
+// IsTestFile reports whether p is a recognized test file by basename convention.
+func IsTestFile(p string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if norm == "" {
+		return false
+	}
+	base := strings.ToLower(path.Base(norm))
+	for _, suffix := range testFileSuffixes {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	return strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")
+}
+
+// HasCandidateSharedFiles reports whether a and b share at least one
+// non-ignored file path.
+func HasCandidateSharedFiles(a, b []string) bool {
+	for _, p := range sharedPaths(a, b) {
+		if !IsIgnoredPath(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // isExplicitStackRelation reports whether an issue relation kind implies the
@@ -60,12 +144,17 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	}
 
 	shared := sharedPaths(a.Files, b.Files)
-	nonLockShared := 0
+	nonNoiseShared := 0
+	nonTestNonNoiseShared := 0
 	for _, p := range shared {
-		if !IsLockfile(p) {
-			nonLockShared++
+		if !IsIgnoredPath(p) {
+			nonNoiseShared++
+			if !IsTestFile(p) {
+				nonTestNonNoiseShared++
+			}
 		}
 	}
+	isMultiFileOverlap := nonNoiseShared >= 3 || (nonNoiseShared >= 2 && nonTestNonNoiseShared >= 2)
 
 	var explicitRels []RelationSignal
 	hasRelates := false
@@ -79,9 +168,9 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 
 	var hunkConflicts []HunkConflict
 	var conflictFiles []string
-	if nonLockShared > 0 && diffA != "" && diffB != "" {
+	if nonNoiseShared > 0 && diffA != "" && diffB != "" {
 		for _, hc := range DetectHunkConflicts(diffA, diffB) {
-			if IsLockfile(hc.Path) {
+			if IsIgnoredPath(hc.Path) {
 				continue
 			}
 			hunkConflicts = append(hunkConflicts, hc)
@@ -92,6 +181,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 		slices.Sort(conflictFiles)
 	}
 
+	forgeConflict := (a.Mergeable != nil && !*a.Mergeable) || (b.Mergeable != nil && !*b.Mergeable)
 	var reasons []string
 	if len(explicitRels) > 0 {
 		reasons = append(reasons, ReasonExplicitRelation)
@@ -99,13 +189,12 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	if len(conflictFiles) > 0 {
 		reasons = append(reasons, ReasonHunkConflict)
 	}
-	if nonLockShared > 0 {
+	if nonNoiseShared > 0 && (len(conflictFiles) > 0 || len(explicitRels) > 0 || forgeConflict || isMultiFileOverlap) {
 		reasons = append(reasons, ReasonFileOverlap)
 	} else if len(shared) > 0 && hasRelates {
 		reasons = append(reasons, ReasonRelatesOverlap)
 	}
-	forgeConflict := (a.Mergeable != nil && !*a.Mergeable) || (b.Mergeable != nil && !*b.Mergeable)
-	if forgeConflict && (nonLockShared > 0 || len(explicitRels) > 0) {
+	if forgeConflict && (nonNoiseShared > 0 || len(explicitRels) > 0) {
 		reasons = append(reasons, ReasonForgeConflict)
 	}
 
@@ -115,9 +204,9 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 
 	sev := SeverityLow
 	switch {
-	case len(conflictFiles) > 0 || (len(explicitRels) > 0 && nonLockShared > 0) || nonLockShared >= 3:
+	case len(conflictFiles) > 0 || (len(explicitRels) > 0 && nonNoiseShared > 0) || nonNoiseShared >= 3:
 		sev = SeverityHigh
-	case len(explicitRels) > 0 || nonLockShared >= 1 || forgeConflict:
+	case len(explicitRels) > 0 || isMultiFileOverlap || (forgeConflict && nonNoiseShared > 0):
 		sev = SeverityMedium
 	}
 
