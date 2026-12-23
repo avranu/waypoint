@@ -362,7 +362,7 @@ func checkoutReportPair(dir, key string, fetchErr error) (core, full string) {
 	remote := fetchRemote(top)
 	switch {
 	case fetchErr != nil:
-		writeBoth(fmt.Sprintf("Fetch failed (%s); remote branches as of last fetch:\n", fetchErr))
+		writeBoth(fmt.Sprintf("Checkout (fetch failed: %s; remote branches as of last fetch):\n", fetchErr))
 	case remote != "":
 		writeBoth("Fetched checkout:\n")
 	default:

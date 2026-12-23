@@ -85,7 +85,7 @@ func TestCheckoutReport(t *testing.T) {
 		t.Errorf("a branch for WP-3010 isn't one for WP-301:\n%s", out)
 	}
 
-	if got := checkoutReport(clone, "WP-301", errors.New("no answer from origin in 20s")); !strings.Contains(got, "Checkout (fetch failed: no answer from origin in 20s; remote branches as of the last fetch):") {
+	if got := checkoutReport(clone, "WP-301", errors.New("no answer from origin in 20s")); !strings.Contains(got, "Checkout (fetch failed: no answer from origin in 20s; remote branches as of last fetch):") {
 		t.Errorf("a failed fetch says so:\n%s", got)
 	}
 	if got := checkoutReport(t.TempDir(), "WP-301", nil); got != "" {

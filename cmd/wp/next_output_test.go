@@ -479,14 +479,14 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	// keeping titles (L1), code brief trims Named symbols, and glossary/prep
 	// stay omitted — while description, linked goal title, ADR titles, code
 	// files, and closing all survive.
-	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "2930")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "2900")
 	tightOut := s.wp("next", issue.Key)
 	tightLimit := harness.ShellOutputLimit(func(k string) string {
 		switch k {
 		case "CLAUDECODE":
 			return "1"
 		case "BASH_MAX_OUTPUT_LENGTH":
-			return "2930"
+			return "2900"
 		}
 		return ""
 	})

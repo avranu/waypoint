@@ -168,7 +168,7 @@ func TestDelegationRoundLine(t *testing.T) {
 
 	// A session-less round (shipping cleared the claim) speaks to the harness
 	// the arm was drawn for; the claim and old runs are not consulted.
-	const wantAgyMgrRound = `an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task)`
+	const wantAgyMgrRound = `an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send)`
 	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity' WHERE issue_id = ?`, i.ID)
 	e.exec(`UPDATE issues SET claimed_by = 'openai/codex' WHERE id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "Sonnet worker") {
