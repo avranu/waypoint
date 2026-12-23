@@ -13,9 +13,10 @@ import (
 const safetyFloorBar = reviewFloorBar
 
 // safetyRouting returns the gateway routing for a task_safety call of kind
-// (e.g. "issue", "req", "drill", "drift", "xcheck"): an X-Request-ID prefix
-// for feedback attribution, strictly free (paid="never" so safety never hits
-// paid pacing upgrades), and held to safetyFloorBar.
+// (e.g. "issue", "req", "drill", "drift", "drift-weekly", "xcheck"): an
+// X-Request-ID prefix for feedback attribution, routing.paid="never" so
+// gateway calls never hit paid pacing upgrades (admin-configured non-gateway
+// providers remain respected), and held to safetyFloorBar.
 func safetyRouting(kind string) *gatewayRouting {
 	return &gatewayRouting{
 		prefix:  safetyRequestPrefix(kind),

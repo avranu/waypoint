@@ -433,7 +433,7 @@ func TestRequestSafetyRescreenAccessControl(t *testing.T) {
 	}
 
 	// Person who can decide CAN rescreen.
-	llm.answer = `{"flags": ["secrets"], "reason": "Asks to share production credentials"}`
+	llm.answer = `{"flags": ["web"], "reason": "fetches external URL"}`
 	pending, err := e.s.RescreenRequestSafety(e.ctx, e.admin, req.Ref)
 	if err != nil {
 		t.Fatalf("admin rescreen failed: %v", err)
@@ -447,7 +447,7 @@ func TestRequestSafetyRescreenAccessControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated == nil || updated.Verdict != RequestSafetyFlagged || updated.Reason != "Asks to share production credentials" {
+	if updated == nil || updated.Verdict != RequestSafetyFlagged || updated.Reason != "fetches external URL" {
 		t.Fatalf("after rescreen: %+v", updated)
 	}
 }
@@ -984,10 +984,9 @@ func TestRequestSafetyDecideRequestClearFastPath(t *testing.T) {
 	j.yes = map[string]float64{"other_hosts": 0.3}
 	r2, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key,
-		Kind:    RequestCommand,
+		Kind:    RequestAction,
 		Title:   "Check farhost logs",
 		Body:    "Inspect logs on farhost.",
-		Cells:   []CellInput{{Command: "tail -n 50 /var/log/app.log"}},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -462,7 +462,7 @@ func TestDecideFailsOverThroughChainDecider(t *testing.T) {
 		qs := map[string]jevQuestion{"other_hosts": {Type: "noul", Instructions: "Acts on another host?"}}
 		// First decide fails on jev-latest and parks it; subsequent calls across
 		// tasks with their own chat fallback hit the park — zero chat calls made.
-		for _, task := range []string{"task_safety", "task_safety", "request_safety", "goal_drift", "review_again"} {
+		for _, task := range []string{"task_safety", "task_safety", "review_again"} {
 			_, _, err := e.s.decide(e.ctx, task, "Rename a helper.", qs)
 			var wait *aiWaitError
 			if !errors.As(err, &wait) {
@@ -629,5 +629,12 @@ func TestDecideUnavailableCooldownEscalatesAndResets(t *testing.T) {
 	}
 	if got := wait.until.Sub(start); got != stockQuotaWait {
 		t.Fatalf("post-recovery cooldown = %v, want %v (streak reset)", got, stockQuotaWait)
+	}
+
+	// Active-park reuse must NOT double-increment the streak (5741.20).
+	gid := e.s.gatewayWith(e.ctx, GatewayDecide)
+	until2, _, streak2, parked2 := e.s.parkModelUnavailable(gid, jevModel, "", "task_safety"+decisionSuffix, jevUnavailableWait)
+	if parked2 || streak2 != 1 || !until2.Equal(wait.until) {
+		t.Fatalf("active park reuse = (until=%v streak=%d parked=%v), want (until=%v streak=1 parked=false)", until2, streak2, parked2, wait.until)
 	}
 }

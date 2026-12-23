@@ -871,8 +871,9 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 		AND verdict != ? AND (? OR template_hash != ? OR template_screen != '')`,
 		verdict, string(fj), string(rj), reason, model, requestID, boolInt(hadVP), doneAt, issueID, in.hash, SafetyReleased, in.textAgent == "", stampFor(in))
 	if err == nil {
-		if n, _ := res.RowsAffected(); n > 0 || requestID != "" {
-			histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+		var histID int64
+		if n, _ := res.RowsAffected(); n > 0 {
+			histID = s.recordSafetyHistory(ctx, safetyHistoryInput{
 				SubjectType: "issue",
 				SubjectID:   issueID,
 				SubjectRef:  key,
@@ -885,9 +886,9 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 				Reason:      reason,
 				CreatedAt:   doneAt,
 			})
-			if requestID != "" {
-				s.queueDeterministicSafetyFeedback(ctx, "issue", requestID, histID, doneAt, qc)
-			}
+		}
+		if requestID != "" {
+			s.queueDeterministicSafetyFeedback(ctx, "issue", requestID, histID, doneAt, qc)
 		}
 		if verdict == SafetyHold {
 			s.log.InfoContext(ctx, "safety screen held a task", "issue", issueID, "reason", reason, "verified_human_prompts", hadVP, "template_screen", in.templateScreen != nil)

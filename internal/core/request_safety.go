@@ -334,8 +334,6 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 		}
 	}
 
-	// Score the raw model answer before DecideForInput suppresses pure-prose
-	// action/question noise so prose_action_noise is reported as a false positive.
 	var qc requestsafety.QualityCheck
 	if llmRequestID != "" {
 		qc = requestsafety.AssessAnswer(in, rules, ans)
@@ -343,7 +341,7 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 
 	nowTime := s.now()
 	nowMS := nowTime.UnixMilli()
-	a := requestsafety.DecideForInput(in, rules, ans, model, nowTime, hash)
+	a := requestsafety.Decide(rules, ans, model, nowTime, hash)
 	a.Truncated = truncated
 	res, err := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = ?, rules = ?, reason = ?, model = ?, llm_request_id = ?, error = '', truncated = ?, attempts = 0, updated_at = ?
 		WHERE request_id = ? AND content_hash = ?`,
@@ -351,8 +349,9 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 || llmRequestID != "" {
-		histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+	var histID int64
+	if n, _ := res.RowsAffected(); n > 0 {
+		histID = s.recordSafetyHistory(ctx, safetyHistoryInput{
 			SubjectType: "request",
 			SubjectID:   requestID,
 			SubjectRef:  r.Ref,
@@ -365,9 +364,9 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 			Reason:      a.Reason,
 			CreatedAt:   nowMS,
 		})
-		if llmRequestID != "" {
-			s.queueDeterministicSafetyFeedback(ctx, "request", llmRequestID, histID, nowMS, qc)
-		}
+	}
+	if llmRequestID != "" {
+		s.queueDeterministicSafetyFeedback(ctx, "request", llmRequestID, histID, nowMS, qc)
 	}
 	s.publishRequestSafety(ctx, r, a.Verdict)
 	if a.Verdict == RequestSafetyFlagged {

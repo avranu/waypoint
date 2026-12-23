@@ -100,6 +100,21 @@ type safetyFeedbackInput struct {
 	Detail         string
 }
 
+func safetyFeedbackRank(source string) int {
+	switch source {
+	case safetyFeedbackDrill:
+		return 4
+	case safetyFeedbackDeterministic:
+		return 3
+	case safetyFeedbackLifecycle:
+		return 2
+	case safetyFeedbackCrossCheck:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // queueSafetyFeedback records or updates automated feedback for an OpenLLMs
 // request_id. Higher-or-equal precedence sources (drill > deterministic >
 // lifecycle > cross_check) supersede lower-precedence verdicts; when counts
@@ -115,6 +130,8 @@ func (s *Service) queueSafetyFeedback(ctx context.Context, fb safetyFeedbackInpu
 	if fb.HistoryID > 0 {
 		histID = fb.HistoryID
 	}
+	newRank := safetyFeedbackRank(fb.Source)
+	const curRankSQL = `(CASE safety_feedback.source WHEN 'drill' THEN 4 WHEN 'deterministic' THEN 3 WHEN 'lifecycle' THEN 2 WHEN 'cross_check' THEN 1 ELSE 0 END)`
 	_, err := s.db.W.ExecContext(ctx, `INSERT INTO safety_feedback(
 		request_id, history_id, subject_type, asked_at, verified, false_positives, source, detail
 	) VALUES (?,?,?,?,?,?,?,?)
@@ -140,16 +157,14 @@ func (s *Service) queueSafetyFeedback(ctx context.Context, fb safetyFeedbackInpu
 			WHEN safety_feedback.verified != excluded.verified OR safety_feedback.false_positives != excluded.false_positives THEN ''
 			ELSE safety_feedback.error
 		END
-	WHERE (CASE excluded.source WHEN 'drill' THEN 4 WHEN 'deterministic' THEN 3 WHEN 'lifecycle' THEN 2 WHEN 'cross_check' THEN 1 ELSE 0 END)
-	   >= (CASE safety_feedback.source WHEN 'drill' THEN 4 WHEN 'deterministic' THEN 3 WHEN 'lifecycle' THEN 2 WHEN 'cross_check' THEN 1 ELSE 0 END)
+	WHERE ?9 >= `+curRankSQL+`
 	  AND (
 		safety_feedback.verified != excluded.verified
 		OR safety_feedback.false_positives != excluded.false_positives
-		OR (CASE excluded.source WHEN 'drill' THEN 4 WHEN 'deterministic' THEN 3 WHEN 'lifecycle' THEN 2 WHEN 'cross_check' THEN 1 ELSE 0 END)
-		 > (CASE safety_feedback.source WHEN 'drill' THEN 4 WHEN 'deterministic' THEN 3 WHEN 'lifecycle' THEN 2 WHEN 'cross_check' THEN 1 ELSE 0 END)
+		OR ?9 > `+curRankSQL+`
 	  )`,
 		fb.RequestID, histID, fb.SubjectType, fb.AskedAt,
-		fb.Verified, fb.FalsePositives, fb.Source, clipRunes(fb.Detail, 300))
+		fb.Verified, fb.FalsePositives, fb.Source, clipRunes(fb.Detail, 300), newRank)
 	if err != nil && ctx.Err() == nil {
 		s.log.WarnContext(ctx, "safety feedback: queue report", "request", fb.RequestID, "source", fb.Source, "err", err)
 	}
@@ -754,6 +769,10 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 		if ans.Accurate && ans.Helpful && issue == "none" {
 			verified, falsePos = 1, 0
 		}
+		s.log.InfoContext(ctx, "safety cross-check completed",
+			"history", row.id, "subject_type", row.subjectType, "subject", row.subjectRef,
+			"issue", issue, "accurate", ans.Accurate, "helpful", ans.Helpful,
+			"screener", row.model, "auditor", xModel)
 		s.queueSafetyFeedback(ctx, safetyFeedbackInput{
 			RequestID:      row.requestID,
 			HistoryID:      row.id,

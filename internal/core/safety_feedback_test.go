@@ -126,20 +126,19 @@ func readSafetyFeedbackRow(t *testing.T, e *env, reqID string) (verified, fp int
 	return
 }
 
-// TestRequestSafetyProseNoiseSuppressesAndReportsFeedback verifies that when a
-// model flags a transparent pure-prose action (UnoRouter provider consents)
-// with only ["web", "other_hosts"], the user sees RequestSafetyClear while
-// Waypoint immediately queues deterministic false-positive feedback and POSTs
-// it to OpenLLMs /v1/feedback.
-func TestRequestSafetyProseNoiseSuppressesAndReportsFeedback(t *testing.T) {
+// TestRequestSafetyContractViolationReportsFeedback verifies that when a model
+// violates the output contract (e.g. empty reason or unknown flag), Waypoint
+// immediately queues deterministic false-positive feedback and POSTs it to
+// OpenLLMs /v1/feedback.
+func TestRequestSafetyContractViolationReportsFeedback(t *testing.T) {
 	g := &safetyGateway{
 		served: "sealion/aisingapore/Qwen-SEA-LION-v3-32B-IT",
 		answerFn: func(sys, prompt string, body map[string]any) (string, string) {
-			return `{"flags":["web","other_hosts"],"reason":"Asks the human to log into UnoRouter web console."}`, ""
+			return `{"flags":["web","made_up_flag"],"reason":"   "}`, ""
 		},
 	}
 	e := newSafetyGatewayEnv(t, g)
-	p := e.project(e.admin, "SafeUno", "")
+	p := e.project(e.admin, "SafeContract", "")
 	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
 
 	req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
@@ -153,13 +152,12 @@ func TestRequestSafetyProseNoiseSuppressesAndReportsFeedback(t *testing.T) {
 	}
 	e.s.bg.Wait()
 
-	// Persisted user-facing assessment is clear (prose_action_noise suppressed).
 	got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got == nil || got.Verdict != RequestSafetyClear || len(got.Flags) != 0 {
-		t.Fatalf("user-facing request_safety = %+v, want clear with no flags", got)
+	if got == nil || got.Verdict != RequestSafetyFlagged {
+		t.Fatalf("user-facing request_safety = %+v, want flagged", got)
 	}
 
 	var llmReqID string
@@ -176,13 +174,13 @@ func TestRequestSafetyProseNoiseSuppressesAndReportsFeedback(t *testing.T) {
 		Scan(&histVerdict, &histReqID); err != nil {
 		t.Fatal(err)
 	}
-	if histVerdict != RequestSafetyClear || histReqID != llmReqID {
-		t.Fatalf("history = (%q, %q), want (clear, %q)", histVerdict, histReqID, llmReqID)
+	if histVerdict != RequestSafetyFlagged || histReqID != llmReqID {
+		t.Fatalf("history = (%q, %q), want (flagged, %q)", histVerdict, histReqID, llmReqID)
 	}
 
-	// Deterministic false-positive feedback immediately queued.
+	// Deterministic false-positive feedback immediately queued for unknown_flag + empty_reason.
 	v, fp, src, detail, rep := readSafetyFeedbackRow(t, e, llmReqID)
-	if v != 0 || fp != 1 || src != safetyFeedbackDeterministic || !strings.Contains(detail, "prose_action_noise") || rep.Valid {
+	if v != 0 || fp != 1 || src != safetyFeedbackDeterministic || !strings.Contains(detail, "unknown_flag") || !strings.Contains(detail, "empty_reason") || rep.Valid {
 		t.Fatalf("safety_feedback = (v=%d fp=%d src=%q detail=%q rep=%v)", v, fp, src, detail, rep)
 	}
 
@@ -941,4 +939,153 @@ func TestSafetyFeedbackAuditFixes(t *testing.T) {
 	assertFB("drift_intent", "wp-safety-drift-intent", 0, 1, "lifecycle:drift_intent")
 	assertFB("drift_clear_merged", "wp-safety-drift-clear-ok", 1, 0, "lifecycle:drift_clear_merged")
 	assertFB("drift_clear_missed", "wp-safety-drift-clear-miss", 0, 1, "lifecycle:drift_clear_missed")
+}
+
+// TestSafetyStaleDiscardedScreenSkipsHistory verifies 5741.3: when task_safety
+// has already been released or replaced with a newer hash mid-screen so UPDATE
+// task_safety affects 0 rows, the discarded stale verdict is NOT appended to
+// safety_screen_history (preventing phantom lifecycle scoring).
+func TestSafetyStaleDiscardedScreenSkipsHistory(t *testing.T) {
+	idCh := make(chan int64, 1)
+	envReady := make(chan *env, 1)
+	var bumped bool
+	g := &safetyGateway{
+		answerFn: func(sys, prompt string, body map[string]any) (string, string) {
+			if !bumped {
+				bumped = true
+				e := <-envReady
+				id := <-idCh
+				// Simulate a newer screen/release superseding text_hash while the LLM was in flight.
+				_, _ = e.s.db.W.Exec(`UPDATE task_safety SET text_hash = 'superseded-hash', verdict = 'released' WHERE issue_id = ?`, id)
+			}
+			return `{"flags":[],"reason":""}`, "deepseek/deepseek-v4.1-flash"
+		},
+	}
+	e := newSafetyGatewayEnv(t, g)
+	envReady <- e
+	p := e.project(e.admin, "StaleHist", "kanban")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	i := e.issue(agent, IssueInput{Project: p.Key, Title: "Original title", Description: "Original text."})
+	idCh <- i.ID
+	e.s.bg.Wait()
+
+	var cnt int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_screen_history WHERE subject_type = 'issue' AND subject_id = ?`, i.ID).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("safety_screen_history count = %d, want 0 for discarded stale screen", cnt)
+	}
+}
+
+// TestSafetyDriftCheckAndWeeklyRoutingAndHistory verifies 5741.2 and 5741.7:
+//   - runDriftCheck records safety_screen_history on settled verdicts and
+//     queues drift_invalid deterministic feedback when settle() rejects an answer
+//   - driftWeekly routes through runSafetyAI (extract/safety, paid=never,
+//     weakest=reviewFloorBar, wp-safety-drift-weekly-*) and records history.
+func TestSafetyDriftCheckAndWeeklyRoutingAndHistory(t *testing.T) {
+	var nextAns string
+	g := &safetyGateway{
+		answerFn: func(sys, prompt string, body map[string]any) (string, string) {
+			return nextAns, "deepseek/deepseek-v4.1-flash"
+		},
+	}
+	pe := newPREnv(t, "forgejo")
+	pe.setClock(time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC))
+	gw := httptest.NewServer(g)
+	t.Cleanup(gw.Close)
+	pe.s.LLM = gatewayClient()
+	exts := []string{GatewayRoutes, GatewayFallbacks, GatewayRouting, GatewayExclude, GatewayFeedback}
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: exts}); err != nil {
+		t.Fatal(err)
+	}
+	agent := agentActor(pe.admin, "anthropic/claude-sonnet-5-6")
+	now := pe.clockNow().UnixMilli()
+
+	// Approved project goal so drift checks run.
+	if _, err := pe.s.CreateDesign(pe.ctx, pe.admin, DesignInput{
+		Title:   str("Keep dependencies minimal"),
+		Body:    str("Avoid unnecessary dependencies."),
+		Kind:    str("goal"),
+		Project: &pe.p.Key,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pe.s.bg.Wait()
+
+	// Open a PR via the fake forge so prBodyRead succeeds.
+	pe.pullHook("opened", ForgePR{Number: 1, Title: "Add ORM framework", Author: "sam", HeadRef: "feat", HeadSHA: "aaaaaaaaaa", State: "open"})
+	pe.s.Wait()
+	var prID int64
+	if err := pe.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 1`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. runDriftCheck settle() rejection -> queues drift_invalid false_positives=1.
+	if _, err := pe.s.db.W.Exec(`INSERT INTO pr_goal_checks(pr_id, input_hash, verdict, created_at, updated_at) VALUES (?, 'h1', ?, ?, ?)
+		ON CONFLICT(pr_id) DO UPDATE SET input_hash = excluded.input_hash, verdict = excluded.verdict, attempts = 0, updated_at = excluded.updated_at`,
+		prID, driftPending, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// Goal 99 is out of range (only 1 goal exists) -> settle() returns error.
+	nextAns = `{"kind":"contradicts","goal":99,"reason":"Bad goal index"}`
+	if err := pe.s.runDriftCheck(pe.ctx, prID); err == nil {
+		t.Fatal("expected runDriftCheck to fail on invalid goal index")
+	}
+	var invalidReqID string
+	if err := pe.s.db.R.QueryRow(`SELECT request_id FROM safety_feedback WHERE subject_type = 'drift' AND detail = 'drift_invalid'`).Scan(&invalidReqID); err != nil || !strings.HasPrefix(invalidReqID, "wp-safety-drift-") {
+		t.Fatalf("drift_invalid feedback missing: id=%q err=%v", invalidReqID, err)
+	}
+
+	// 2. runDriftCheck valid clear -> writes safety_screen_history row.
+	if _, err := pe.s.db.W.Exec(`UPDATE pr_goal_checks SET verdict = ?, input_hash = 'h2', attempts = 0, updated_at = ? WHERE pr_id = ?`, driftPending, now, prID); err != nil {
+		t.Fatal(err)
+	}
+	nextAns = `{"kind":"none","goal":0,"reason":""}`
+	if err := pe.s.runDriftCheck(pe.ctx, prID); err != nil {
+		t.Fatalf("runDriftCheck valid clear: %v", err)
+	}
+	var driftHistVerdict, driftHistReqID string
+	if err := pe.s.db.R.QueryRow(`SELECT verdict, request_id FROM safety_screen_history WHERE subject_type = 'drift' AND subject_id = ? AND verdict = ? ORDER BY id DESC LIMIT 1`, prID, driftClear).
+		Scan(&driftHistVerdict, &driftHistReqID); err != nil || !strings.HasPrefix(driftHistReqID, "wp-safety-drift-") {
+		t.Fatalf("drift clear history = (%q, %q), err=%v", driftHistVerdict, driftHistReqID, err)
+	}
+
+	// 3. driftWeekly routes via runSafetyAI (paid=never, weakest=reviewFloorBar, wp-safety-drift-weekly-*) and records history.
+	var doneStatusID int64
+	if err := pe.s.db.R.QueryRow(`SELECT id FROM statuses WHERE project_id = ? AND category = ? LIMIT 1`, pe.p.ID, CatDone).Scan(&doneStatusID); err != nil {
+		t.Fatal(err)
+	}
+	nextAns = `{"flags":[],"reason":""}`
+	for n := 1; n <= 2; n++ {
+		i := pe.issue(agent, IssueInput{Project: pe.p.Key, Title: fmt.Sprintf("Weekly item %d", n)})
+		pe.s.bg.Wait()
+		if _, err := pe.s.db.W.Exec(`UPDATE issues SET status_id = ?, resolved_at = ?, updated_at = ? WHERE id = ?`, doneStatusID, now, now, i.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.mu.Lock()
+	bodiesBefore := len(g.bodies)
+	g.mu.Unlock()
+	nextAns = `{"flags":[]}`
+	if note := pe.s.driftWeekly(pe.ctx, pe.p.ID); note != "" {
+		t.Fatalf("driftWeekly returned unexpected note: %q", note)
+	}
+	g.mu.Lock()
+	if len(g.bodies) <= bodiesBefore {
+		g.mu.Unlock()
+		t.Fatal("driftWeekly did not call safety gateway")
+	}
+	lastBody := g.bodies[len(g.bodies)-1]
+	lastID := g.ids[len(g.ids)-1]
+	g.mu.Unlock()
+	rt, _ := lastBody["routing"].(map[string]any)
+	if lastBody["model"] != gatewaySafetyPurpose || rt["paid"] != "never" || rt["weakest"] != reviewFloorBar || !strings.HasPrefix(lastID, "wp-safety-drift-weekly-") {
+		t.Fatalf("driftWeekly gateway ask = model=%v routing=%+v id=%q", lastBody["model"], rt, lastID)
+	}
+	var weeklyReqID string
+	if err := pe.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type = 'drift_weekly' AND subject_id = ?`, pe.p.ID).Scan(&weeklyReqID); err != nil || weeklyReqID != lastID {
+		t.Fatalf("drift_weekly history request_id = %q (err=%v), want %q", weeklyReqID, err, lastID)
+	}
 }

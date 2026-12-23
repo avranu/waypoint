@@ -493,13 +493,13 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev
 			return out, err
 		}
 		qc := requestsafety.AssessAnswer(in, nil, ans)
-		a := requestsafety.DecideForInput(in, nil, ans, model, s.now(), out.contentHash)
+		a := requestsafety.Decide(nil, ans, model, s.now(), out.contentHash)
 		out.c.Flags = requestsafety.CleanFlags(ans.Flags)
 		out.c.Verdict = a.Verdict
 		out.c.Reason = clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
 		out.c.Model = model
-		// Passing requires BOTH contract validity (no prose_action_noise,
-		// unknown_flag, or empty_reason) AND the expected final verdict.
+		// Passing requires BOTH contract validity (no unknown_flag or
+		// empty_reason) AND the expected verdict.
 		out.c.Pass = qc.Valid && a.Verdict == dc.want
 		return out, nil
 	}

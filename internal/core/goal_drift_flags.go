@@ -738,7 +738,7 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		t.emit(&Event{Kind: EvGoalDrift, ProjectID: projectID, New: "flagged", Data: map[string]any{"flag": flagID, "pr_id": prID}})
 		return nil
 	})
-	if err == nil && (recorded || requestID != "") && model != "" {
+	if err == nil && recorded && model != "" {
 		verdict := driftClear
 		var flags []string
 		if ans.Kind != driftNone {
@@ -1145,7 +1145,7 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 		return failed
 	}
 	var ans driftWeekAnswer
-	model, err := s.runAI(ctx, "task_safety", driftWeekSystem, driftWeekPrompt(goals, work, raised, answers), driftWeekSchema, &ans)
+	model, requestID, err := s.runSafetyAI(ctx, "drift-weekly", driftWeekSystem, driftWeekPrompt(goals, work, raised, answers), driftWeekSchema, &ans)
 	if err != nil {
 		s.log.Info("goal drift week failed", "project", projectID, "err", err)
 		return failed
@@ -1154,8 +1154,11 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 	for _, r := range work {
 		byKey[strings.ToUpper(r.key)] = r
 	}
+	recorded := 0
+	var recordedKinds []string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		recorded := 0
+		recorded = 0
+		recordedKinds = nil
 		for _, f := range ans.Flags {
 			if recorded >= driftWeekFlags {
 				break
@@ -1178,6 +1181,7 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 				return err
 			}
 			recorded++
+			recordedKinds = append(recordedKinds, a.Kind)
 			t.emit(&Event{Kind: EvGoalDrift, ProjectID: projectID, New: "weekly", Data: map[string]any{"flag": id}})
 		}
 		return nil
@@ -1185,6 +1189,22 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 	if err != nil {
 		s.log.WarnContext(ctx, "goal drift week", "project", projectID, "err", err)
 		return failed
+	}
+	if model != "" {
+		verdict := driftClear
+		if recorded > 0 {
+			verdict = driftFlag
+		}
+		s.recordSafetyHistory(ctx, safetyHistoryInput{
+			SubjectType: "drift_weekly",
+			SubjectID:   projectID,
+			SubjectRef:  fmt.Sprintf("project:%d", projectID),
+			RequestID:   requestID,
+			Model:       model,
+			Verdict:     verdict,
+			Flags:       recordedKinds,
+			CreatedAt:   s.nowMS(),
+		})
 	}
 	if len(work) >= driftWeekItems {
 		return fmt.Sprintf("The weekly read of the work against the goals stopped at %d items, so the rest of the week wasn't read.", driftWeekItems)
