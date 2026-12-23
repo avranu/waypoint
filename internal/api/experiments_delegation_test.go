@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -75,8 +76,8 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 		t.Errorf("antigravity text leaked Claude primitives:\n%s", agGot.Delegation.Text)
 	}
 
-	// Antigravity manager arm directs code changes to Gemini 4 Neon (not Claude Sonnet)
-	// while still referencing Claude Sonnet for fanout-coordinator scouts.
+	// Antigravity manager arm directs code changes to same-harness implementer
+	// (not Claude Sonnet) while offering quota-aware multi-family fanout scouts.
 	agMgrIssue := makeIssue("AG manager", "google/antigravity", "manager")
 	var agMgrGot core.IssueArms
 	if code := agClient.json(http.MethodPost, "/api/v1/issues/"+agMgrIssue.Key+"/arms", core.IssueArmsInput{Via: "next", Delegation: true}, &agMgrGot); code != http.StatusOK {
@@ -85,11 +86,18 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 	if agMgrGot.Delegation == nil || agMgrGot.Delegation.Arm != "manager" {
 		t.Fatalf("antigravity manager delegation = %+v", agMgrGot.Delegation)
 	}
-	if !strings.Contains(agMgrGot.Delegation.Text, "fanout-coordinator") || !strings.Contains(agMgrGot.Delegation.Text, "claudeAgent/claude-sonnet-5-5") {
-		t.Errorf("antigravity manager text missing fanout-coordinator scout guidance:\n%s", agMgrGot.Delegation.Text)
+	for _, want := range []string{"fanout-coordinator", "Claude Sonnet", "OpenLLMs DeepSeek", "invoke_subagent"} {
+		if !strings.Contains(agMgrGot.Delegation.Text, want) {
+			t.Errorf("antigravity manager text missing %q:\n%s", want, agMgrGot.Delegation.Text)
+		}
+	}
+	for _, bad := range []string{"5-5", "5-6", "4-neon"} {
+		if strings.Contains(agMgrGot.Delegation.Text, bad) {
+			t.Errorf("antigravity manager text must not hardcode version %q:\n%s", bad, agMgrGot.Delegation.Text)
+		}
 	}
 	_, implSection, hasImpl := strings.Cut(agMgrGot.Delegation.Text, "Delegate code changes")
-	if !hasImpl || !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) || strings.Contains(implSection, "claudeAgent/claude-sonnet-5-5") {
+	if !hasImpl || !strings.Contains(implSection, `model: "inherit"`) || !strings.Contains(implSection, "fresh delegate_task") || strings.Contains(strings.ToLower(implSection), "sonnet") {
 		t.Errorf("antigravity manager code-changes section wrong:\n%s", agMgrGot.Delegation.Text)
 	}
 
@@ -133,5 +141,20 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 	}
 	if isoGot.Delegation == nil || !strings.Contains(isoGot.Delegation.Text, "delegate_task") || strings.Contains(isoGot.Delegation.Text, "haiku-worker") {
 		t.Fatalf("isolated session-cli delegation = %+v, want Antigravity text", isoGot.Delegation)
+	}
+
+	// WP-2722: when Claude Code 5-hour quota is tight, POST /arms stops
+	// recommending Claude Code delegation and steers to Gemini / DeepSeek.
+	now := time.Now().UTC()
+	if _, err := d.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		u.ID, now.Add(-2*time.Minute).UnixMilli(), core.QuotaPoolClaude, core.QuotaSpanFiveHour, 94.0, now.Add(2*time.Hour).UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	var tightGot core.IssueArms
+	if code := agClient.json(http.MethodPost, "/api/v1/issues/"+agIssue.Key+"/arms", core.IssueArmsInput{Via: "next", Delegation: true}, &tightGot); code != http.StatusOK {
+		t.Fatalf("tight antigravity POST /arms = %d", code)
+	}
+	if tightGot.Delegation == nil || !strings.Contains(tightGot.Delegation.Text, "tight/exhausted") || !strings.Contains(tightGot.Delegation.Text, "Gemini's native `fanout-coordinator`") || !strings.Contains(tightGot.Delegation.Text, "OpenLLMs DeepSeek") || strings.Contains(tightGot.Delegation.Text, "Haiku subagents") {
+		t.Errorf("tight antigravity POST /arms wrong:\n%+v", tightGot.Delegation)
 	}
 }

@@ -284,11 +284,13 @@ type PulseInput struct {
 	Trips    []GuardTripInput `json:"trips"`
 }
 
-// PulseResult is the pause, guard, and pending-bundle hints for the hooks' local copy.
+// PulseResult is the pause, guard, Claude quota status, and pending-bundle hints
+// for the hooks' local copy.
 type PulseResult struct {
-	Pause   *AgentPause `json:"pause"`
-	Guard   *GuardState `json:"guard"`
-	Pending []string    `json:"pending"`
+	Pause       *AgentPause        `json:"pause"`
+	Guard       *GuardState        `json:"guard"`
+	ClaudeQuota *ClaudeQuotaStatus `json:"claude_quota,omitempty"`
+	Pending     []string           `json:"pending"`
 }
 
 // SessionPulse records a machine's sessions' spend and the guard's trips,
@@ -331,6 +333,8 @@ func (s *Service) SessionPulse(ctx context.Context, actor *Actor, in PulseInput)
 		}
 	}
 	res := &PulseResult{Guard: s.guardState(ctx, uid)}
+	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, uid, 0)
+	res.ClaudeQuota = &cq
 	var err error
 	if res.Pause, err = s.sessionPause(ctx, uid, pausedAgent(actor)); err != nil {
 		return nil, err

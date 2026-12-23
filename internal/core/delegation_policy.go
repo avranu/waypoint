@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -53,27 +54,30 @@ type delegArmDef struct {
 	Key, Label, Text, Round string
 }
 
-const (
-	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
-	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
-	delegAgyNeon   = "antigravity/gemini-4-neon"
-)
+const delegClaims = "A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
 
-const delegClaims = "A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
-	"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
+// ClaudeQuotaStatus summarizes a user's active Claude Code 5-hour and 7-day
+// quota state for quota-aware delegation, periodic review prompts, and local
+// hook recommendations (WP-2722).
+type ClaudeQuotaStatus struct {
+	Tight        bool       `json:"tight,omitempty"`
+	Window       string     `json:"window,omitempty"` // five_hour, seven_day, both, exhausted, guard
+	Reason       string     `json:"reason,omitempty"`
+	ResetAt      *time.Time `json:"reset_at,omitempty"`
+	FiveHourPct  *float64   `json:"five_hour_percent,omitempty"`
+	FiveResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
+	WeekPct      *float64   `json:"seven_day_percent,omitempty"`
+	WeekResetsAt *time.Time `json:"seven_day_resets_at,omitempty"`
+}
 
 var delegArmDefs = []delegArmDef{
 	{Key: delegArmNone, Label: "nothing said"},
 	{Key: delegArmScouts, Label: "Haiku scouts",
-		Text: "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku): " +
-			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims,
-		Round: "Delegation (arm scouts): Haiku workers may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."},
+		Text:  "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel — or OpenLLMs DeepSeek (`llm-task` / `wp scout`) — to search, verify, or summarize. You design, edit, and fix yourself. " + delegClaims,
+		Round: "Haiku workers (`haiku-worker`) or OpenLLMs DeepSeek (`llm-task` / `wp scout`) can check findings against the code; decide each verdict and make the fixes yourself."},
 	{Key: delegArmManager, Label: "Haiku scouts, Sonnet implements",
-		Text: "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku) do the searching, reading and summarizing of files, logs and test output, and review slices of the diff. " +
-			"One Sonnet subagent (sonnet-worker, or the Agent tool with model sonnet) implements: give it the plan, the files, and the tests to write first, and send what tests and reviews find back to the same worker (SendMessage) rather than fixing it yourself. " +
-			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims,
-		Round: "Delegation (arm manager): hand the findings you judge real to your Sonnet worker (or a new sonnet-worker) to write the failing test and the fix, read its diff, and record each verdict yourself."},
+		Text:  "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`, or OpenLLMs DeepSeek via `llm-task` / `wp scout`), and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " + delegClaims,
+		Round: "Hand findings you judge real to your Sonnet worker (`sonnet-worker`) to write tests and fixes, review its diff, and record each verdict yourself."},
 }
 
 func delegArmDef0(key string) (delegArmDef, bool) {
@@ -135,13 +139,9 @@ func classifyDelegAgent(agent string) string {
 func delegGenericArmText(arm, subagentTool string) string {
 	switch arm {
 	case delegArmScouts:
-		return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to lightweight read-only subagents (" + subagentTool + "): " +
-			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
+		return "Instead of reading lengthy text into context, use lightweight read-only subagents (" + subagentTool + ") in parallel to search, verify, or summarize. You design, edit, and fix yourself. " + delegClaims
 	case delegArmManager:
-		return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Use lightweight read-only subagents (" + subagentTool + ") for searching, reading and summarizing files, logs and test output, and reviewing slices of the diff. " +
-			"Use a dedicated implementation subagent (" + subagentTool + ") for code changes: give it the plan, the files, and the tests to write first, and hand test failures and review findings back to an implementation subagent rather than fixing them yourself. " +
-			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+		return "Delegate searching, verifying, and summarizing to lightweight read-only subagents (" + subagentTool + "), and delegate code changes and fixes to an implementation subagent (" + subagentTool + "). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " + delegClaims
 	}
 	return ""
 }
@@ -153,39 +153,69 @@ func delegGenericArmRound(arm, subagentHint string) string {
 	}
 	switch arm {
 	case delegArmScouts:
-		return "Delegation (arm scouts): lightweight read-only subagents" + via + " may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+		return "Lightweight read-only subagents" + via + " can check findings against the code; decide each verdict and make the fixes yourself."
 	case delegArmManager:
-		return "Delegation (arm manager): hand the findings you judge real to an implementation subagent" + via + " to write the failing test and the fix, read its diff, and record each verdict yourself."
+		return "Hand findings you judge real to an implementation subagent" + via + " to write tests and fixes, review its diff, and record each verdict yourself."
 	}
 	return ""
 }
 
+func delegQuotaLead(q ClaudeQuotaStatus) string {
+	if r := strings.TrimSpace(q.Reason); r != "" {
+		return "Claude Code quota is tight/exhausted (" + strings.TrimSuffix(r, ".") + "): avoid delegating to Claude Code. "
+	}
+	return "Claude Code quota is tight/exhausted: avoid delegating to Claude Code. "
+}
+
 // delegArmText returns the initial take delegation instructions for arm,
-// adapted to harness while preserving Claude Code's exact text and arm keys
-// (WP-2260).
+// adapted to harness with healthy Claude Code quota (WP-2260, WP-2722).
 func delegArmText(arm, h string) string {
+	return delegArmTextForQuota(arm, h, ClaudeQuotaStatus{})
+}
+
+// delegArmTextForQuota returns the initial take delegation instructions for arm,
+// adapted to harness and current Claude Code 5-hour/7-day quota state (WP-2722).
+func delegArmTextForQuota(arm, h string, q ClaudeQuotaStatus) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
 	}
 	if h == "" || h == "claude" || h == "unknown" {
+		if q.Tight {
+			switch arm {
+			case delegArmScouts:
+				return delegQuotaLead(q) +
+					"Offload searching, verifying, and summarizing to OpenLLMs DeepSeek (`llm-task` / `wp scout`) — or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanout) / Antigravity Claude Sonnet if available — instead of spawning Claude subagents. You design, edit, and fix yourself. " + delegClaims
+			case delegArmManager:
+				return delegQuotaLead(q) +
+					"Offload searching, verifying, and summarizing to OpenLLMs DeepSeek (`llm-task` / `wp scout`) instead of spawning Claude subagents, and keep code changes lean directly (or hand off to Gemini / Antigravity Claude Sonnet if available). Review the final diff before shipping. " + delegClaims
+			}
+		}
 		return d.Text
 	}
 	switch h {
 	case "antigravity":
+		if q.Tight {
+			switch arm {
+			case delegArmScouts:
+				return delegQuotaLead(q) +
+					"Instead of reading lengthy text into context, use Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents) or OpenLLMs DeepSeek fanouts (`llm-task` / `wp scout`) to search, verify, or summarize (or Antigravity Claude Sonnet if available). You design, edit, and fix yourself. " + delegClaims
+			case delegArmManager:
+				return delegQuotaLead(q) +
+					"Instead of reading lengthy text into context, delegate searching, verifying, and summarizing to Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents) or OpenLLMs DeepSeek fanouts (`llm-task` / `wp scout`, or Antigravity Claude Sonnet if available). " +
+					`Delegate code changes and fixes to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send), taking over directly if a change is tiny or the worker gets stuck. Review the final diff before shipping. ` + delegClaims
+			}
+		}
 		switch arm {
 		case delegArmScouts:
-			return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to scouts instead of reading everything into your main context: " +
-				"use delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule) " +
-				"for multi-file searching, reading, log/test summarization, claim verification, and diff-slice checks, " +
-				"or use direct delegate_task to " + delegAgyHaiku + " for focused read-only checks (or native invoke_subagent for same-provider checks). " +
-				"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
+			return "Instead of reading lengthy text into context, use `fanout-coordinator` to search, verify, or summarize in parallel: " +
+				"use `delegate_task` to Claude Sonnet running `fanout-coordinator` (spawning parallel Haiku subagents, overriding the default single-agent child rule) while Claude Code 5-hour and weekly quota have headroom, " +
+				"or use Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents) or OpenLLMs DeepSeek (`llm-task` / `wp scout`). You design, edit, and fix yourself. " + delegClaims
 		case delegArmManager:
-			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. " +
-				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
-				"or direct delegate_task to " + delegAgyHaiku + " (or native invoke_subagent for same-provider checks); reserve " + delegAgySonnet + " strictly for fanout-coordinator research/verification and adversarial reviews. " +
-				"Delegate code changes to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + "): give it the plan, the files, and the tests to write first, and send test failures and review findings back via native invoke_subagent or a fresh delegate_task to " + delegAgyNeon + " (not t3_thread_send) rather than fixing them yourself. " +
-				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+			return "Instead of reading lengthy text into context, delegate searching, verifying, and summarizing to `fanout-coordinator`: " +
+				"use `delegate_task` to Claude Sonnet running `fanout-coordinator` (spawning parallel Haiku subagents) while Claude Code 5-hour and weekly quota have headroom, " +
+				"or Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents) or OpenLLMs DeepSeek (`llm-task` / `wp scout`). " +
+				`Delegate code changes and fixes to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send), taking over directly if a change is tiny or the worker gets stuck. Review the final diff before shipping. ` + delegClaims
 		}
 	case "codex":
 		if s := delegGenericArmText(arm, "via spawn_agent"); s != "" {
@@ -200,22 +230,44 @@ func delegArmText(arm, h string) string {
 }
 
 // delegArmRound returns the review-round delegation line for arm, adapted to
-// harness while preserving Claude Code's exact text (WP-2260).
+// harness with healthy Claude Code quota (WP-2260, WP-2722).
 func delegArmRound(arm, h string) string {
+	return delegArmRoundForQuota(arm, h, ClaudeQuotaStatus{})
+}
+
+// delegArmRoundForQuota returns the review-round delegation line for arm,
+// adapted to harness and current Claude Code 5-hour/7-day quota state (WP-2722).
+func delegArmRoundForQuota(arm, h string, q ClaudeQuotaStatus) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
 	}
 	if h == "" || h == "claude" || h == "unknown" {
+		if q.Tight {
+			switch arm {
+			case delegArmScouts:
+				return delegQuotaLead(q) + "Check findings against the code using OpenLLMs DeepSeek (`llm-task` / `wp scout`) instead of spawning Claude subagents; decide each verdict and make the fixes yourself."
+			case delegArmManager:
+				return delegQuotaLead(q) + "Check findings with OpenLLMs DeepSeek (`llm-task` / `wp scout`) instead of spawning Claude subagents, make minimal targeted fixes directly, and record each verdict yourself."
+			}
+		}
 		return d.Round
 	}
 	switch h {
 	case "antigravity":
+		if q.Tight {
+			switch arm {
+			case delegArmScouts:
+				return delegQuotaLead(q) + "Check findings against the code using Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanout) or OpenLLMs DeepSeek (`llm-task` / `wp scout`, or Antigravity Claude Sonnet if available); decide each verdict and make the fixes yourself."
+			case delegArmManager:
+				return delegQuotaLead(q) + `Hand findings you judge real to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send) to write tests and fixes, review the diff, and record each verdict yourself.`
+			}
+		}
 		switch arm {
 		case delegArmScouts:
-			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to " + delegAgySonnet + " running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to " + delegAgyHaiku + ", or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+			return "Use `fanout-coordinator` to check findings against the code (`delegate_task` to Claude Sonnet running Haiku subagents while Claude Code quota has headroom, or Gemini's native `invoke_subagent` Flash fanout / OpenLLMs DeepSeek via `llm-task` or `wp scout`); decide each verdict and make the fixes yourself."
 		case delegArmManager:
-			return "Delegation (arm manager): hand the findings you judge real to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + ", not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
+			return `Hand findings you judge real to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send) to write tests and fixes, review the diff, and record each verdict yourself.`
 		}
 	case "codex":
 		if s := delegGenericArmRound(arm, "via spawn_agent"); s != "" {
@@ -744,25 +796,182 @@ type DelegationArm struct {
 	Text   string `json:"text,omitempty"`
 }
 
+// claudeDelegationQuotaFor evaluates whether uid's Claude Code 5-hour or 7-day
+// quota is tight, paused, or recently exhausted (WP-2722). Missing or expired
+// quota samples leave Tight false so unknown data never suppresses Claude Code.
+func (s *Service) claudeDelegationQuotaFor(ctx context.Context, q queryer, uid, projectID int64) ClaudeQuotaStatus {
+	if uid <= 0 {
+		return ClaudeQuotaStatus{}
+	}
+	now := s.now()
+	var st ClaudeQuotaStatus
+
+	p, perr := s.readQuotaPoolQ(ctx, q, uid, QuotaPoolClaude, now)
+	if perr != nil {
+		if readFault(perr) {
+			s.log.WarnContext(ctx, "delegation: read Claude quota pool", "user", uid, "err", perr)
+		}
+	} else if p != nil {
+		st.FiveHourPct, st.FiveResetsAt = p.FiveHour, p.FiveResetsAt
+		st.WeekPct, st.WeekResetsAt = p.WeekPercent, p.WeekResetsAt
+	}
+
+	if s.auditSpentClaudeActive(ctx, uid, now) {
+		st.Tight = true
+		st.Window = "exhausted"
+		st.Reason = "Claude Code recently hit a usage limit"
+		if until, _, ok := s.auditSpent.activeEntryCLI(now, uid, claudeCLI); ok && until.After(now) {
+			u := until.UTC()
+			st.ResetAt = &u
+		}
+		return st
+	}
+
+	if h, err := s.guardHoldForQ(ctx, q, uid); err == nil && h != nil && h.Until.After(now) {
+		st.Tight = true
+		st.Window = "guard"
+		st.Reason = h.Reason
+		u := h.Until.UTC()
+		st.ResetAt = &u
+		return st
+	}
+
+	if p == nil {
+		return st
+	}
+
+	lim := waypointAutopilotDefaults()
+	quotaOff := false
+	if rows, err := s.autopilotRows(ctx, q, uid); err == nil && len(rows) > 0 {
+		quotaOff = rows[0].quotaOffUntil > now.UnixMilli()
+		lim = lim.over(rows[0].limits)
+		if projectID != 0 {
+			if pr, ok := rows[projectID]; ok {
+				lim = lim.over(pr.limits)
+			}
+		}
+	}
+
+	if quotaOff {
+		fiveFull := p.FiveHour != nil && *p.FiveHour >= quota.ExhaustedPct && (p.FiveResetsAt == nil || p.FiveResetsAt.After(now))
+		weekFull := p.WeekPercent != nil && *p.WeekPercent >= quota.ExhaustedPct && (p.WeekResetsAt == nil || p.WeekResetsAt.After(now))
+		if !fiveFull && !weekFull {
+			return st
+		}
+		var reasons []string
+		var resetAt time.Time
+		if fiveFull {
+			part := fmt.Sprintf("five-hour Claude quota is at %.0f%%", *p.FiveHour)
+			if p.FiveResetsAt != nil && p.FiveResetsAt.After(now) {
+				part += " until reset at " + p.FiveResetsAt.UTC().Format("15:04 UTC")
+				resetAt = p.FiveResetsAt.UTC()
+			}
+			reasons = append(reasons, part)
+		}
+		if weekFull {
+			part := fmt.Sprintf("weekly Claude quota is at %.0f%%", *p.WeekPercent)
+			if p.WeekResetsAt != nil && p.WeekResetsAt.After(now) {
+				part += " until reset at " + p.WeekResetsAt.UTC().Format("Jan 2 15:04 UTC")
+				if p.WeekResetsAt.After(resetAt) {
+					resetAt = p.WeekResetsAt.UTC()
+				}
+			}
+			reasons = append(reasons, part)
+		}
+		st.Tight = true
+		switch {
+		case fiveFull && weekFull:
+			st.Window = "both"
+		case fiveFull:
+			st.Window = QuotaSpanFiveHour
+		default:
+			st.Window = QuotaSpanSevenDay
+		}
+		st.Reason = strings.Join(reasons, "; ")
+		if !resetAt.IsZero() {
+			st.ResetAt = &resetAt
+		}
+		return st
+	}
+
+	dec := quota.NearExhaustion(quota.ExhaustionInput{
+		Now:          now,
+		FiveHourPct:  p.FiveHour,
+		FiveResetsAt: p.FiveResetsAt,
+		WeekPct:      p.WeekPercent,
+		WeekResetsAt: p.WeekResetsAt,
+		FiveHourMax:  valueOf(lim.FiveHourMax),
+		WeekMax:      valueOf(lim.WeekMax),
+		WeekEndHours: valueOf(lim.WeekEndHours),
+	})
+	if dec.Low {
+		st.Tight = true
+		st.Window = dec.Window
+		st.Reason = dec.Reason
+		if !dec.ResetAt.IsZero() {
+			r := dec.ResetAt.UTC()
+			st.ResetAt = &r
+		}
+		return st
+	}
+
+	m := &AutopilotMeter{
+		MeasuredAt:   now,
+		ActivePool:   QuotaPoolClaude,
+		WeekPercent:  p.WeekPercent,
+		WeekEven:     p.WeekEven,
+		WeekResetsAt: p.WeekResetsAt,
+		WeekReset:    p.WeekReset,
+		WeekResetWas: p.WeekResetWas,
+		FiveHour:     p.FiveHour,
+		FiveResetsAt: p.FiveResetsAt,
+		QuotaSampled: p.QuotaSampled,
+		FiveSampled:  p.FiveSampled,
+		QuotaUnknown: p.QuotaUnknown,
+	}
+	if why, clear := quotaPaused(m, lim, now); why != "" {
+		st.Tight = true
+		st.Reason = why
+		if pauseReason(why) == PauseFiveHour {
+			st.Window = QuotaSpanFiveHour
+		} else {
+			st.Window = QuotaSpanSevenDay
+		}
+		if !clear.IsZero() && clear.After(now) {
+			c := clear.UTC()
+			st.ResetAt = &c
+		}
+	}
+	return st
+}
+
+// delegSessionInfo resolves the harness, user ID, and project ID from an
+// agent_sessions row; zero values when absent. A read error is returned.
+func (s *Service) delegSessionInfo(ctx context.Context, q queryer, sessionID int64) (harnessName string, userID, projectID int64, err error) {
+	if sessionID == 0 {
+		return "", 0, 0, nil
+	}
+	var cli, agent string
+	err = q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, ''), coalesce(user_id, 0), coalesce(project_id, 0) FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&cli, &agent, &userID, &projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, 0, nil
+	}
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if h := classifyDelegCLI(cli); h != "" {
+		return h, userID, projectID, nil
+	}
+	return classifyDelegAgent(agent), userID, projectID, nil
+}
+
 // delegHarnessOfSessionRow resolves the harness from an agent_sessions row
 // (cli first, then agent); "" when there is no session or it names none. A
 // read error is returned, never taken for "no harness".
 func (s *Service) delegHarnessOfSessionRow(ctx context.Context, q queryer, sessionID int64) (string, error) {
-	if sessionID == 0 {
-		return "", nil
-	}
-	var cli, agent string
-	err := q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, '') FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &agent)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if h := classifyDelegCLI(cli); h != "" {
-		return h, nil
-	}
-	return classifyDelegAgent(agent), nil
+	h, _, _, err := s.delegSessionInfo(ctx, q, sessionID)
+	return h, err
 }
 
 // delegHarnessForActor resolves an actor's harness from its session row (cli,
@@ -818,9 +1027,10 @@ func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int6
 	return &d, nil
 }
 
-// out is the arm as told to a caller on harness caller ("" when unknown).
-func (d *delegAssignment) out(caller string) *DelegationArm {
-	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmText(d.arm, delegTextHarness(caller, d.harness))}
+// out is the arm as told to a caller on harness caller ("" when unknown) under
+// Claude Code quota state q.
+func (d *delegAssignment) out(caller string, q ClaudeQuotaStatus) *DelegationArm {
+	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmTextForQuota(d.arm, delegTextHarness(caller, d.harness), q)}
 }
 
 // delegUsageSeen says whether Waypoint sees the agent's usage: its
@@ -842,17 +1052,19 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 // nothing said; an agent whose usage isn't seen, the best arm. The arm is
 // drawn from the estimate of the caller's harness, which is kept with it so
 // each harness's outcomes are fitted apart; the text is rendered in the
-// caller's harness's tools (WP-2260).
+// caller's harness's tools and reflects current Claude Code 5h/7d quota
+// (WP-2260, WP-2722).
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
 	h, err := s.delegHarnessForActor(ctx, s.db.R, a)
 	if err != nil {
 		return nil, err
 	}
+	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, a.ID(), i.ProjectID)
 	if got, err := s.delegAssignmentOf(ctx, s.db.R, i.ID); err != nil || got != nil {
 		if got == nil {
 			return nil, err
 		}
-		return got.out(h), err
+		return got.out(h, cq), err
 	}
 	if i.ClaimedAt == nil || s.now().Sub(*i.ClaimedAt) > delegClaimFresh {
 		return nil, nil
@@ -896,23 +1108,28 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	if got == nil {
 		return nil, err
 	}
-	return got.out(h), err
+	return got.out(h, cq), err
 }
 
 // delegationRoundLine is what a review round's prompt adds for the task's
 // arm ("" for none, or no arm), in the words of the reviewing session's
-// harness, else of the harness the arm was drawn for.
+// harness, else of the harness the arm was drawn for, adapted to the session
+// owner's active Claude Code 5h/7d quota (WP-2260, WP-2722).
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
 	got, err := s.delegAssignmentOf(ctx, s.db.R, issueID)
 	if err != nil || got == nil {
 		return ""
 	}
-	h, err := s.delegHarnessOfSessionRow(ctx, s.db.R, sessionID)
+	h, uid, projectID, err := s.delegSessionInfo(ctx, s.db.R, sessionID)
 	if err != nil {
 		s.log.WarnContext(ctx, "delegation: resolve review-round harness", "issue", issueID, "session", sessionID, "err", err)
-		h = ""
+		h, uid, projectID = "", 0, 0
 	}
-	return delegArmRound(got.arm, delegTextHarness(h, got.harness))
+	if uid > 0 && projectID == 0 && issueID > 0 {
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM issues WHERE id = ?`, issueID).Scan(&projectID)
+	}
+	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, uid, projectID)
+	return delegArmRoundForQuota(got.arm, delegTextHarness(h, got.harness), cq)
 }
 
 // DelegationArmReport is one arm's figures.

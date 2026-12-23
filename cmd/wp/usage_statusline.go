@@ -184,17 +184,26 @@ func statusPost(c *cli, payload []byte) {
 		return
 	}
 	body := map[string]any{"machine": machineName(), "session": info.SessionID, "model": usageOr(info.modelID(), info.modelName())}
+	var fivePct, weekPct *float64
+	var fiveReset, weekReset *time.Time
 	for name, w := range map[string]*statusWindow{"five_hour": info.Rate.Five, "seven_day": info.Rate.Seven} {
 		if w == nil || w.Used == nil {
 			continue
 		}
 		if at := resetMS(w.ResetsAt); at > 0 {
 			body[name] = map[string]any{"percent": *w.Used, "resets_at": at}
+			p, r := *w.Used, time.UnixMilli(at).UTC()
+			if name == "five_hour" {
+				fivePct, fiveReset = &p, &r
+			} else {
+				weekPct, weekReset = &p, &r
+			}
 		}
 	}
 	if body["five_hour"] == nil && body["seven_day"] == nil {
 		return
 	}
+	c.saveLocalClaudeQuotaWindows(fivePct, fiveReset, weekPct, weekReset)
 	if info.Context.Used != nil {
 		body["context_pct"] = *info.Context.Used
 	}

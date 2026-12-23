@@ -156,19 +156,19 @@ func TestDelegationRoundLine(t *testing.T) {
 	}
 	// A row drawn before the harness was recorded ('') is Claude Code's.
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'scouts', 'thompson', 1)`, i.ID)
-	wantClaudeScouts := "Delegation (arm scouts): Haiku workers may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+	wantClaudeScouts := "Haiku workers (`haiku-worker`) or OpenLLMs DeepSeek (`llm-task` / `wp scout`) can check findings against the code; decide each verdict and make the fixes yourself."
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeScouts {
 		t.Errorf("claude scouts =\n%q\nwant:\n%q", got, wantClaudeScouts)
 	}
 	e.exec(`UPDATE delegation_assignments SET arm = 'manager' WHERE issue_id = ?`, i.ID)
-	wantClaudeManager := "Delegation (arm manager): hand the findings you judge real to your Sonnet worker (or a new sonnet-worker) to write the failing test and the fix, read its diff, and record each verdict yourself."
+	wantClaudeManager := "Hand findings you judge real to your Sonnet worker (`sonnet-worker`) to write tests and fixes, review its diff, and record each verdict yourself."
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeManager {
 		t.Errorf("claude manager =\n%q\nwant:\n%q", got, wantClaudeManager)
 	}
 
 	// A session-less round (shipping cleared the claim) speaks to the harness
 	// the arm was drawn for; the claim and old runs are not consulted.
-	const wantAgyMgrRound = `Gemini 4 Neon implementer (native invoke_subagent with model: "inherit", or a fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send)`
+	const wantAgyMgrRound = `an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send)`
 	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity' WHERE issue_id = ?`, i.ID)
 	e.exec(`UPDATE issues SET claimed_by = 'openai/codex' WHERE id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "Sonnet worker") {
@@ -418,19 +418,13 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		return i
 	}
 
-	// Claude Code keeps exact existing text and arm keys (independent literal
-	// constants so edits to delegArmDefs cannot slip past the test).
+	// Claude Code keeps concise, version-free text with Claude subagent primitives
+	// alongside OpenLLMs DeepSeek offloading.
 	const (
-		wantClaudeScouts = "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku): " +
-			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " +
-			"A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
-			"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
-		wantClaudeManager = "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku) do the searching, reading and summarizing of files, logs and test output, and review slices of the diff. " +
-			"One Sonnet subagent (sonnet-worker, or the Agent tool with model sonnet) implements: give it the plan, the files, and the tests to write first, and send what tests and reviews find back to the same worker (SendMessage) rather than fixing it yourself. " +
-			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " +
-			"A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
-			"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
+		wantClaudeScouts = "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel — or OpenLLMs DeepSeek (`llm-task` / `wp scout`) — to search, verify, or summarize. You design, edit, and fix yourself. " +
+			"A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
+		wantClaudeManager = "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`, or OpenLLMs DeepSeek via `llm-task` / `wp scout`), and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " +
+			"A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
 	)
 	for _, tc := range []struct {
 		arm  string
@@ -453,12 +447,12 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if ds == nil || ds.Arm != delegArmScouts {
 			t.Fatalf("%s scouts: got %+v", actor.Agent, ds)
 		}
-		for _, want := range []string{"arm scouts", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "claudeAgent/claude-haiku-5-5", "invoke_subagent"} {
+		for _, want := range []string{"fanout-coordinator", "delegate_task", "Claude Sonnet", "Haiku subagents", "invoke_subagent", "Flash", "OpenLLMs DeepSeek", "llm-task", "wp scout", "leads, not facts"} {
 			if !strings.Contains(ds.Text, want) {
 				t.Errorf("%s scouts text missing %q:\n%s", actor.Agent, want, ds.Text)
 			}
 		}
-		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
+		for _, bad := range []string{"trial", "arm scouts", "cost by model", "5-5", "5-6", "4-neon", "haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
 			if strings.Contains(ds.Text, bad) {
 				t.Errorf("%s scouts text must not contain %q:\n%s", actor.Agent, bad, ds.Text)
 			}
@@ -470,13 +464,12 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			t.Fatalf("%s manager: got %+v", actor.Agent, dm)
 		}
 		for _, want := range []string{
-			"arm manager",
-			"delegate_task",
-			"claudeAgent/claude-sonnet-5-5",
 			"fanout-coordinator",
-			"antigravity/gemini-4-neon",
-			`native invoke_subagent with model: "inherit"`,
-			"fresh delegate_task to antigravity/gemini-4-neon (not t3_thread_send)",
+			"delegate_task",
+			"Claude Sonnet",
+			"OpenLLMs DeepSeek",
+			`invoke_subagent with model: "inherit"`,
+			"fresh delegate_task, not t3_thread_send",
 		} {
 			if !strings.Contains(dm.Text, want) {
 				t.Errorf("%s manager text missing %q:\n%s", actor.Agent, want, dm.Text)
@@ -486,14 +479,14 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if !hasImpl {
 			t.Errorf("%s manager text missing code-changes directive:\n%s", actor.Agent, dm.Text)
 		} else {
-			if !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) {
-				t.Errorf("%s manager code-changes section must direct implementation to Gemini 4 Neon:\n%s", actor.Agent, implSection)
+			if !strings.Contains(implSection, `model: "inherit"`) || !strings.Contains(implSection, "fresh delegate_task") {
+				t.Errorf("%s manager code-changes section must direct implementation to inherit/delegate_task:\n%s", actor.Agent, implSection)
 			}
-			if strings.Contains(implSection, "claudeAgent/claude-sonnet-5-5") {
-				t.Errorf("%s manager code-changes section must not direct code changes to claudeAgent/claude-sonnet-5-5:\n%s", actor.Agent, implSection)
+			if strings.Contains(strings.ToLower(implSection), "sonnet") {
+				t.Errorf("%s manager code-changes section must not direct code changes to sonnet:\n%s", actor.Agent, implSection)
 			}
 		}
-		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
+		for _, bad := range []string{"trial", "arm manager", "cost by model", "5-5", "5-6", "4-neon", "haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
 			if strings.Contains(dm.Text, bad) {
 				t.Errorf("%s manager text must not contain %q:\n%s", actor.Agent, bad, dm.Text)
 			}
@@ -586,7 +579,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		}
 		if d.Arm == delegArmManager {
 			sawManager = true
-			if !strings.Contains(d.Text, "fresh delegate_task to antigravity/gemini-4-neon (not t3_thread_send)") || !strings.Contains(d.Text, `native invoke_subagent with model: "inherit"`) || strings.Contains(d.Text, "SendMessage") {
+			if !strings.Contains(d.Text, "fresh delegate_task, not t3_thread_send") || !strings.Contains(d.Text, `invoke_subagent with model: "inherit"`) || strings.Contains(d.Text, "SendMessage") {
 				t.Errorf("first-draw manager text wrong:\n%s", d.Text)
 			}
 		}
@@ -664,9 +657,9 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 				if pair.text == "" {
 					t.Errorf("%s %s %s is empty", tc.harness, def.Key, pair.kind)
 				}
-				for _, bad := range []string{"haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"} {
+				for _, bad := range []string{"trial", "arm scouts", "arm manager", "cost by model", "5-5", "5-6", "4-neon", "haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"} {
 					if strings.Contains(pair.text, bad) {
-						t.Errorf("%s %s %s leaked Claude primitive %q:\n%s", tc.harness, def.Key, pair.kind, bad, pair.text)
+						t.Errorf("%s %s %s leaked forbidden phrase %q:\n%s", tc.harness, def.Key, pair.kind, bad, pair.text)
 					}
 				}
 			}
@@ -674,16 +667,16 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 	}
 }
 
-// WP-2260: review rounds for an Antigravity session render Antigravity-adapted
-// delegation Round guidance in delivered findings, without Claude-only terms.
+// WP-2260 / WP-2722: review rounds for an Antigravity session render
+// Antigravity-adapted, version-free delegation Round guidance without Claude-only terms.
 func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 	for _, tc := range []struct {
 		arm       string
 		wantParts []string
 		forbid    []string
 	}{
-		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}, nil},
-		{delegArmManager, []string{"arm manager", `native invoke_subagent with model: "inherit"`, "fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send"}, []string{"claudeAgent/claude-sonnet-5-5"}},
+		{delegArmScouts, []string{"fanout-coordinator", "delegate_task", "invoke_subagent", "OpenLLMs DeepSeek"}, []string{"trial", "arm scouts", "5-5", "5-6"}},
+		{delegArmManager, []string{`invoke_subagent with model: "inherit"`, "fresh delegate_task, not t3_thread_send"}, []string{"trial", "arm manager", "Sonnet", "4-neon"}},
 	} {
 		t.Run(tc.arm, func(t *testing.T) {
 			a, _, _ := firstEnv(t)
@@ -881,4 +874,165 @@ func TestDelegationHarnessKeptFromTheDraw(t *testing.T) {
 	if strings.Contains(string(claudeOnly), "by_harness") {
 		t.Errorf("Claude-only JSON must omit by_harness: %s", claudeOnly)
 	}
+}
+
+// WP-2722: delegation guidance in wp next (IssueArms), review rounds
+// (delegationRoundLine), and SessionPulse adapts to Claude Code's 5-hour and
+// 7-day quota state and recent exhaustion signals across Antigravity and Claude
+// harnesses, while missing or stale/expired samples never falsely restrict Claude.
+func TestDelegationQuotaAwareNextRoundsAndPulse(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+
+	newEnv := func(t *testing.T) (*polEnv, *Actor, *Actor, *IssueDetail, *IssueDetail) {
+		t.Helper()
+		e := newPolEnv(t)
+		e.setClock(now)
+		cl := &Actor{User: e.me.User, Agent: "anthropic/claude-code"}
+		res, err := e.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at) VALUES (?, 'box', 'cl-q-1', 'claude', 'anthropic/claude-code', '/work/app', 'working', ?, ?)`,
+			e.me.User.ID, now.UnixMilli(), now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl.Session, _ = res.LastInsertId()
+		ag := &Actor{User: e.me.User, Agent: "google/antigravity"}
+		ag.Session = e.s.EnsureCLISession(e.ctx, ag, "ag-q-1", "box", "antigravity", "/work/app")
+		scouts := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Quota scouts"})
+		mgr := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Quota manager"})
+		e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'scouts', 'thompson', 1)`, scouts.ID)
+		e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'manager', 'thompson', 1)`, mgr.ID)
+		return e, ag, cl, scouts, mgr
+	}
+
+	insertQuota := func(e *polEnv, pool, span string, pct float64, sampledAt, resetsAt time.Time) {
+		e.exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			e.me.User.ID, sampledAt.UnixMilli(), pool, span, pct, resetsAt.UnixMilli(), "box")
+	}
+
+	assertHealthy := func(t *testing.T, e *polEnv, ag, cl *Actor, scouts, mgr *IssueDetail) {
+		t.Helper()
+		agScouts := e.delegation(ag, scouts, true)
+		for _, want := range []string{"Claude Sonnet", "Haiku subagents", "Gemini's native `fanout-coordinator`", "OpenLLMs DeepSeek", "llm-task", "wp scout"} {
+			if !strings.Contains(agScouts.Text, want) {
+				t.Errorf("healthy Antigravity scouts missing %q:\n%s", want, agScouts.Text)
+			}
+		}
+		for _, bad := range []string{"tight/exhausted", "5-5", "5-6", "4-neon"} {
+			if strings.Contains(agScouts.Text, bad) {
+				t.Errorf("healthy Antigravity scouts must not contain %q:\n%s", bad, agScouts.Text)
+			}
+		}
+		clScouts := e.delegation(cl, scouts, true)
+		if !strings.Contains(clScouts.Text, "haiku-worker") || strings.Contains(clScouts.Text, "tight/exhausted") {
+			t.Errorf("healthy Claude scouts wrong:\n%s", clScouts.Text)
+		}
+		agRound := e.s.delegationRoundLine(e.ctx, scouts.ID, ag.Session)
+		if !strings.Contains(agRound, "Claude Sonnet") || strings.Contains(agRound, "tight/exhausted") {
+			t.Errorf("healthy Antigravity scouts round wrong:\n%s", agRound)
+		}
+		clRound := e.s.delegationRoundLine(e.ctx, mgr.ID, cl.Session)
+		if !strings.Contains(clRound, "sonnet-worker") || strings.Contains(clRound, "tight/exhausted") {
+			t.Errorf("healthy Claude manager round wrong:\n%s", clRound)
+		}
+		pulse, err := e.s.SessionPulse(e.ctx, cl, PulseInput{Machine: "box"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pulse.ClaudeQuota == nil || pulse.ClaudeQuota.Tight {
+			t.Errorf("healthy pulse.ClaudeQuota = %+v, want non-nil Tight=false", pulse.ClaudeQuota)
+		}
+	}
+
+	assertTight := func(t *testing.T, e *polEnv, ag, cl *Actor, scouts, mgr *IssueDetail, wantWindow string) {
+		t.Helper()
+		for _, iss := range []*IssueDetail{scouts, mgr} {
+			agArm := e.delegation(ag, iss, true)
+			for _, want := range []string{"tight/exhausted", "avoid delegating to Claude Code", "Gemini's native `fanout-coordinator`", "invoke_subagent", "Flash", "OpenLLMs DeepSeek", "llm-task", "wp scout", "Antigravity Claude Sonnet"} {
+				if !strings.Contains(agArm.Text, want) {
+					t.Errorf("tight Antigravity %s missing %q:\n%s", iss.Title, want, agArm.Text)
+				}
+			}
+			for _, bad := range []string{"Haiku subagents", "haiku-worker", "sonnet-worker", "delegate_task` to Claude Sonnet", "5-5", "5-6", "4-neon"} {
+				if strings.Contains(agArm.Text, bad) {
+					t.Errorf("tight Antigravity %s must not contain %q:\n%s", iss.Title, bad, agArm.Text)
+				}
+			}
+
+			clArm := e.delegation(cl, iss, true)
+			for _, want := range []string{"tight/exhausted", "OpenLLMs DeepSeek", "llm-task", "wp scout", "Antigravity Claude Sonnet"} {
+				if !strings.Contains(clArm.Text, want) {
+					t.Errorf("tight Claude %s missing %q:\n%s", iss.Title, want, clArm.Text)
+				}
+			}
+			for _, bad := range []string{"haiku-worker", "sonnet-worker", "SendMessage"} {
+				if strings.Contains(clArm.Text, bad) {
+					t.Errorf("tight Claude %s must not recommend %q:\n%s", iss.Title, bad, clArm.Text)
+				}
+			}
+		}
+
+		agScoutsRound := e.s.delegationRoundLine(e.ctx, scouts.ID, ag.Session)
+		if !strings.Contains(agScoutsRound, "tight/exhausted") || !strings.Contains(agScoutsRound, "Gemini's native `fanout-coordinator`") || !strings.Contains(agScoutsRound, "OpenLLMs DeepSeek") || strings.Contains(agScoutsRound, "Haiku subagents") {
+			t.Errorf("tight Antigravity scouts round wrong:\n%s", agScoutsRound)
+		}
+		clMgrRound := e.s.delegationRoundLine(e.ctx, mgr.ID, cl.Session)
+		if !strings.Contains(clMgrRound, "tight/exhausted") || !strings.Contains(clMgrRound, "OpenLLMs DeepSeek") || strings.Contains(clMgrRound, "sonnet-worker") {
+			t.Errorf("tight Claude manager round wrong:\n%s", clMgrRound)
+		}
+
+		pulse, err := e.s.SessionPulse(e.ctx, cl, PulseInput{Machine: "box"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pulse.ClaudeQuota == nil || !pulse.ClaudeQuota.Tight || pulse.ClaudeQuota.Window != wantWindow {
+			t.Errorf("tight pulse.ClaudeQuota = %+v, want Tight=true Window=%q", pulse.ClaudeQuota, wantWindow)
+		}
+	}
+
+	t.Run("missing quota samples default to healthy", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		assertHealthy(t, e, ag, cl, scouts, mgr)
+	})
+
+	t.Run("healthy 5h and 7d Claude quota", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		insertQuota(e, QuotaPoolClaude, QuotaSpanFiveHour, 35, now.Add(-5*time.Minute), now.Add(3*time.Hour))
+		insertQuota(e, QuotaPoolClaude, QuotaSpanSevenDay, 30, now.Add(-5*time.Minute), now.Add(4*24*time.Hour))
+		assertHealthy(t, e, ag, cl, scouts, mgr)
+	})
+
+	t.Run("5-hour exhausted steers away from Claude Code even when weekly is healthy", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		insertQuota(e, QuotaPoolClaude, QuotaSpanFiveHour, 92, now.Add(-5*time.Minute), now.Add(2*time.Hour))
+		insertQuota(e, QuotaPoolClaude, QuotaSpanSevenDay, 20, now.Add(-5*time.Minute), now.Add(5*24*time.Hour))
+		assertTight(t, e, ag, cl, scouts, mgr, QuotaSpanFiveHour)
+	})
+
+	t.Run("7-day weekly exhausted steers away from Claude Code even when 5-hour is healthy", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		insertQuota(e, QuotaPoolClaude, QuotaSpanFiveHour, 10, now.Add(-5*time.Minute), now.Add(4*time.Hour))
+		insertQuota(e, QuotaPoolClaude, QuotaSpanSevenDay, 90, now.Add(-5*time.Minute), now.Add(3*24*time.Hour))
+		assertTight(t, e, ag, cl, scouts, mgr, QuotaSpanSevenDay)
+	})
+
+	t.Run("recent Claude exhaustion cooldown triggers tight steering and recovers on clear", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		e.s.auditSpent.noteUntil(now, now.Add(time.Hour), e.me.User.ID, claudeCLI, "sonnet")
+		assertTight(t, e, ag, cl, scouts, mgr, "exhausted")
+		e.s.auditSpent.clearCLI(e.me.User.ID, claudeCLI)
+		assertHealthy(t, e, ag, cl, scouts, mgr)
+	})
+
+	t.Run("stale and expired quota samples are ignored", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		// Expired 5h window (reset 10m ago) and expired 7d window (reset 1h ago).
+		insertQuota(e, QuotaPoolClaude, QuotaSpanFiveHour, 100, now.Add(-2*time.Hour), now.Add(-10*time.Minute))
+		insertQuota(e, QuotaPoolClaude, QuotaSpanSevenDay, 100, now.Add(-12*time.Hour), now.Add(-time.Hour))
+		assertHealthy(t, e, ag, cl, scouts, mgr)
+	})
+
+	t.Run("non-Claude pool exhaustion does not falsely mark Claude Code tight", func(t *testing.T) {
+		e, ag, cl, scouts, mgr := newEnv(t)
+		insertQuota(e, QuotaPoolAntigravityGemini, QuotaSpanSevenDay, 100, now.Add(-5*time.Minute), now.Add(3*24*time.Hour))
+		assertHealthy(t, e, ag, cl, scouts, mgr)
+	})
 }

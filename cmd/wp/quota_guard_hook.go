@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -62,9 +63,115 @@ func (c *cli) saveGuard(raw json.RawMessage) {
 		}
 	}
 	cur := c.readPause()
-	g.Checked = time.Now()
+	g.Checked = hookNow()
 	cur.Guard = &g
 	c.writePause(cur)
+}
+
+// saveClaudeQuota stores the server's latest Claude Code 5h/7d quota status
+// in paused.json so PreToolUse hooks can adapt recommendations locally (WP-2722).
+func (c *cli) saveClaudeQuota(raw json.RawMessage) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	var q claudeQuotaCopy
+	if json.Unmarshal(raw, &q) != nil {
+		return
+	}
+	if path := c.pausePath(); path != "" {
+		if unlock, err := lockFileWithin(path+".lock", quotaStateLockWait); err == nil {
+			defer unlock()
+		}
+	}
+	cur := c.readPause()
+	q.Checked = hookNow()
+	cur.Quota = &q
+	c.writePause(cur)
+}
+
+func quotaWindowResetOrDropped(prevPct *float64, prevReset *time.Time, newPct float64, newReset time.Time) bool {
+	if prevReset != nil && newReset.After(prevReset.Add(time.Minute)) {
+		return true
+	}
+	return prevPct != nil && newPct < *prevPct-5
+}
+
+// saveLocalClaudeQuotaWindows updates the cached Claude Code 5-hour and 7-day
+// windows from Claude Code's local statusline payload (WP-2722). Steady/rising
+// updates within the same window preserve server-evaluated pace/cap holds;
+// window resets or allowance drops clear stale tight flags immediately.
+func (c *cli) saveLocalClaudeQuotaWindows(fivePct *float64, fiveReset *time.Time, weekPct *float64, weekReset *time.Time) {
+	if fivePct == nil && weekPct == nil {
+		return
+	}
+	if path := c.pausePath(); path != "" {
+		if unlock, err := lockFileWithin(path+".lock", quotaStateLockWait); err == nil {
+			defer unlock()
+		}
+	}
+	cur := c.readPause()
+	q := cur.Quota
+	if q == nil {
+		q = &claudeQuotaCopy{}
+	}
+	var fiveCleared, weekCleared bool
+	if fivePct != nil && fiveReset != nil {
+		p, r := *fivePct, fiveReset.UTC()
+		fiveCleared = quotaWindowResetOrDropped(q.FiveHourPct, q.FiveResetsAt, p, r)
+		q.FiveHourPct, q.FiveResetsAt = &p, &r
+		if fiveCleared && q.Window == "five_hour" {
+			q.Tight, q.Window, q.Reason, q.ResetAt = false, "", "", nil
+		}
+	}
+	if weekPct != nil && weekReset != nil {
+		p, r := *weekPct, weekReset.UTC()
+		weekCleared = quotaWindowResetOrDropped(q.WeekPct, q.WeekResetsAt, p, r)
+		q.WeekPct, q.WeekResetsAt = &p, &r
+		if weekCleared && q.Window == "seven_day" {
+			q.Tight, q.Window, q.Reason, q.ResetAt = false, "", "", nil
+		}
+	}
+	if fiveCleared && weekCleared && q.Window == "both" {
+		q.Tight, q.Window, q.Reason, q.ResetAt = false, "", "", nil
+	}
+	q.Checked = hookNow()
+	cur.Quota = q
+	c.writePause(cur)
+}
+
+// localClaudeQuota evaluates the locally cached Claude Code 5-hour/7-day quota
+// and guard hold state without network I/O (WP-2722). Missing, stale (>quota.Fresh),
+// or expired (resets_at <= now) samples return (false, "").
+func (c *cli) localClaudeQuota(now time.Time) (tight bool, reason string) {
+	cur := c.readPause()
+	if g := cur.Guard; g != nil && !g.Off && g.Hold != nil && g.Hold.Until.After(now) && now.Sub(g.Checked) < pauseFresh {
+		return true, g.Hold.Reason
+	}
+	q := cur.Quota
+	if q == nil || q.Checked.IsZero() || now.Sub(q.Checked) > quota.Fresh {
+		return false, ""
+	}
+	var fivePct, weekPct *float64
+	var fiveReset, weekReset *time.Time
+	if q.FiveHourPct != nil && q.FiveResetsAt != nil && q.FiveResetsAt.After(now) {
+		fivePct, fiveReset = q.FiveHourPct, q.FiveResetsAt
+	}
+	if q.WeekPct != nil && q.WeekResetsAt != nil && q.WeekResetsAt.After(now) {
+		weekPct, weekReset = q.WeekPct, q.WeekResetsAt
+	}
+	if dec := quota.NearExhaustion(quota.ExhaustionInput{
+		Now:          now,
+		FiveHourPct:  fivePct,
+		FiveResetsAt: fiveReset,
+		WeekPct:      weekPct,
+		WeekResetsAt: weekReset,
+	}); dec.Low {
+		return true, dec.Reason
+	}
+	if q.Tight && now.Sub(q.Checked) <= pauseFresh && (q.ResetAt == nil || q.ResetAt.After(now)) {
+		return true, q.Reason
+	}
+	return false, ""
 }
 
 // guardNow is the policy in force on this machine, nil when the person
@@ -627,9 +734,10 @@ func (c *cli) pulse() bool {
 		return false
 	}
 	var r struct {
-		Pause   json.RawMessage `json:"pause"`
-		Guard   json.RawMessage `json:"guard"`
-		Pending []string        `json:"pending"`
+		Pause       json.RawMessage `json:"pause"`
+		Guard       json.RawMessage `json:"guard"`
+		ClaudeQuota json.RawMessage `json:"claude_quota"`
+		Pending     []string        `json:"pending"`
 	}
 	if json.Unmarshal(b, &r) != nil {
 		return true
@@ -638,6 +746,7 @@ func (c *cli) pulse() bool {
 		c.savePause(r.Pause)
 	}
 	c.saveGuard(r.Guard)
+	c.saveClaudeQuota(r.ClaudeQuota)
 	if r.Pending != nil {
 		sent := make([]string, 0, len(sessions))
 		for _, s := range sessions {

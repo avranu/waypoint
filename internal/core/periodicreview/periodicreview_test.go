@@ -1026,3 +1026,68 @@ func TestServerWidePromptRule(t *testing.T) {
 		t.Errorf("project-only review prompt carries the server-wide filed-items rule")
 	}
 }
+
+// WP-2722: periodic review prompts and the weekly transcript_fanout_audit check
+// adapt fanout recommendations to Claude Code 5h/7d quota and runner harness.
+func TestBuildReviewPromptQuotaAwareFanout(t *testing.T) {
+	cfg := DefaultConfig()
+	baseSnap := Snapshot{ProjectKey: "WP", Cadence: CadenceWeekly}
+
+	t.Run("healthy/missing quota includes Haiku alongside Gemini and DeepSeek without stale versions", func(t *testing.T) {
+		p := BuildReviewPromptWithContext("WP", "Waypoint", CadenceWeekly, cfg, baseSnap, Delta{}, PromptContext{Harness: "antigravity"})
+		for _, want := range []string{"Haiku fanouts", "Gemini's native `fanout-coordinator`", "OpenLLMs DeepSeek", "llm-task", "wp scout"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("healthy Antigravity periodic prompt missing %q", want)
+			}
+		}
+		for _, bad := range []string{"tight/exhausted", "5-5", "5-6", "4-neon"} {
+			if strings.Contains(p, bad) {
+				t.Errorf("healthy Antigravity periodic prompt must not contain %q", bad)
+			}
+		}
+	})
+
+	t.Run("explicit tight Claude quota stops recommending Haiku fanouts on Antigravity and Claude", func(t *testing.T) {
+		pAgy := BuildReviewPromptWithContext("WP", "Waypoint", CadenceWeekly, cfg, baseSnap, Delta{}, PromptContext{
+			Harness:           "antigravity",
+			ClaudeQuotaTight:  true,
+			ClaudeQuotaReason: "five-hour Claude quota is at 95%",
+		})
+		for _, want := range []string{"tight/exhausted", "95%", "Gemini's native `fanout-coordinator`", "invoke_subagent", "OpenLLMs DeepSeek", "llm-task", "wp scout", "Antigravity Claude Sonnet"} {
+			if !strings.Contains(pAgy, want) {
+				t.Errorf("tight Antigravity periodic prompt missing %q", want)
+			}
+		}
+		if strings.Contains(pAgy, "Haiku fanouts") {
+			t.Errorf("tight Antigravity periodic prompt must not recommend Haiku fanouts")
+		}
+
+		pClaude := BuildReviewPromptWithContext("WP", "Waypoint", CadenceDaily, cfg, baseSnap, Delta{}, PromptContext{
+			Harness:           "claude",
+			ClaudeQuotaTight:  true,
+			ClaudeQuotaReason: "weekly Claude quota is at 90%",
+		})
+		if !strings.Contains(pClaude, "avoid spawning Claude subagents") || !strings.Contains(pClaude, "OpenLLMs DeepSeek") || strings.Contains(pClaude, "Haiku fanouts") {
+			t.Errorf("tight Claude periodic prompt wrong")
+		}
+	})
+
+	t.Run("snapshot Claude 5h or 7d utilization triggers tight mode automatically", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			util map[string]float64
+		}{
+			{"five_hour tight", map[string]float64{"claude:five_hour": 90, "claude:seven_day": 20}},
+			{"seven_day tight", map[string]float64{"claude:five_hour": 15, "claude:seven_day": 88}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				snap := baseSnap
+				snap.Usage.QuotaUtilizationPct = tc.util
+				p := BuildReviewPrompt("WP", "Waypoint", CadenceWeekly, cfg, snap, Delta{})
+				if !strings.Contains(p, "tight/exhausted") || !strings.Contains(p, "Gemini's native `fanout-coordinator`") || strings.Contains(p, "Haiku fanouts") {
+					t.Errorf("%s prompt did not switch away from Haiku fanouts", tc.name)
+				}
+			})
+		}
+	})
+}

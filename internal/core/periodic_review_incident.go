@@ -1564,12 +1564,22 @@ func periodicChecksForRun(rec *periodicRunRecord, cfg periodicreview.Config) []p
 }
 
 func buildPeriodicPrompts(rec *periodicRunRecord, p *Project, cfg periodicreview.Config, snap periodicreview.Snapshot, delta periodicreview.Delta) (runnerPrompt, gatewayPrompt string) {
+	return buildPeriodicRunnerPrompt(rec, p, cfg, snap, delta, periodicreview.PromptContext{}),
+		buildPeriodicGatewayPrompt(rec, p, cfg, snap, delta)
+}
+
+func buildPeriodicRunnerPrompt(rec *periodicRunRecord, p *Project, cfg periodicreview.Config, snap periodicreview.Snapshot, delta periodicreview.Delta, pctx periodicreview.PromptContext) string {
 	if rec != nil && rec.TriggerKind == periodicreview.TriggerIncident {
-		return periodicreview.BuildIncidentReviewPrompt(p.Key, p.Name, cfg, snap, delta),
-			periodicreview.BuildGatewayIncidentReviewPrompt(p.Key, p.Name, cfg, snap, delta)
+		return periodicreview.BuildIncidentReviewPromptWithContext(p.Key, p.Name, cfg, snap, delta, pctx)
 	}
-	return periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta),
-		periodicreview.BuildGatewayReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
+	return periodicreview.BuildReviewPromptWithContext(p.Key, p.Name, rec.Cadence, cfg, snap, delta, pctx)
+}
+
+func buildPeriodicGatewayPrompt(rec *periodicRunRecord, p *Project, cfg periodicreview.Config, snap periodicreview.Snapshot, delta periodicreview.Delta) string {
+	if rec != nil && rec.TriggerKind == periodicreview.TriggerIncident {
+		return periodicreview.BuildGatewayIncidentReviewPrompt(p.Key, p.Name, cfg, snap, delta)
+	}
+	return periodicreview.BuildGatewayReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
 }
 
 func (s *Service) tryFallbackPeriodicVerify(

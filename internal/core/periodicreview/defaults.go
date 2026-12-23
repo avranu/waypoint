@@ -166,7 +166,7 @@ func DefaultChecks() []CheckConfig {
 			Builtin:              true,
 			Category:             "quality",
 			DeterministicSources: []string{"usage", "reviews"},
-			Prompt: "Run Haiku fanouts over recent session transcripts and session facts to verify whether Waypoint features are actually helping, " +
+			Prompt: "Run parallel scout fanouts (Claude Haiku fanouts when Claude Code 5-hour and weekly quota have headroom; otherwise Gemini's native `fanout-coordinator` Flash fanouts or OpenLLMs DeepSeek via `llm-task` / `wp scout`) over recent session transcripts and session facts to verify whether Waypoint features are actually helping, " +
 				"check agent claims ('fixed', 'verified', 'browser-checked', 'tests pass') against real command/tool evidence, " +
 				"and surface recurring friction points that don't appear in aggregate metrics.",
 		},

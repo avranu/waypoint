@@ -52,23 +52,46 @@ func gateMode() string {
 
 // gateFacts is what the checks need.
 type gateFacts struct {
-	nested  bool
-	agent   string
-	context int64
-	premium string
-	haiku   bool
+	nested      bool
+	agent       string
+	context     int64
+	premium     string
+	haiku       bool
+	harness     string
+	claudeTight bool
+	quotaReason string
+}
+
+func gateQuotaSuffix(reason string) string {
+	if r := strings.TrimSpace(reason); r != "" {
+		return " (" + strings.TrimSuffix(r, ".") + ")"
+	}
+	return ""
+}
+
+func claudeTightGateNote(reason string) string {
+	return "Claude Code quota is tight/exhausted" + gateQuotaSuffix(reason) + ": avoid spawning extra Claude subagents; prefer OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanout) / Antigravity Claude Sonnet if available."
 }
 
 // gateProblems returns one short message per check that fails.
 func gateProblems(f gateFacts) []string {
 	var out []string
 	fork := f.agent == "fork"
+	isClaude := f.harness == "" || f.harness == "claude"
 	if fork {
 		size := " (a fork would copy this context onto this session's model)"
 		if f.context >= 1000 {
 			size = fmt.Sprintf(" (a fork would copy this %dk-token context onto this session's model)", f.context/1000)
 		}
-		msg := "Forks are never allowed here" + size + ": start a fresh sonnet-worker or haiku-worker with a focused prompt instead."
+		var msg string
+		switch {
+		case !isClaude:
+			msg = "Forks are never allowed here" + size + ": start a fresh subagent with a focused prompt instead (e.g. Gemini's native `fanout-coordinator` via `invoke_subagent` or OpenLLMs DeepSeek via `llm-task` / `wp scout`)."
+		case f.claudeTight:
+			msg = "Forks are never allowed here" + size + ": Claude Code quota is tight/exhausted" + gateQuotaSuffix(f.quotaReason) + " — avoid spawning Claude subagents; use OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanout) / Antigravity Claude Sonnet instead."
+		default:
+			msg = "Forks are never allowed here" + size + ": start a fresh sonnet-worker or haiku-worker (or use OpenLLMs DeepSeek via `llm-task` / `wp scout`) with a focused prompt instead."
+		}
 		if f.haiku {
 			return []string{msg}
 		}
@@ -78,9 +101,17 @@ func gateProblems(f gateFacts) []string {
 		return nil
 	}
 	if f.premium != "" && f.nested {
-		out = append(out, "An agent can't start an agent on "+f.premium+" here: pass model: sonnet or haiku, or report back and let the coordinator decide.")
+		if f.claudeTight {
+			out = append(out, "An agent can't start an agent on "+f.premium+" here, and Claude Code quota is tight/exhausted"+gateQuotaSuffix(f.quotaReason)+": avoid spawning Claude subagents — use OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` / Antigravity Claude Sonnet, or report back and let the coordinator decide.")
+		} else {
+			out = append(out, "An agent can't start an agent on "+f.premium+" here: pass model: sonnet or haiku (or offload via `llm-task` / `wp scout`), or report back and let the coordinator decide.")
+		}
 	} else if f.premium != "" {
-		out = append(out, "This agent would run on "+f.premium+": pass model: sonnet unless it needs design-level judgment.")
+		if f.claudeTight {
+			out = append(out, "This agent would run on "+f.premium+", and Claude Code quota is tight/exhausted"+gateQuotaSuffix(f.quotaReason)+": avoid spawning Claude subagents — offload to OpenLLMs DeepSeek (`llm-task` / `wp scout`) or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanout) / Antigravity Claude Sonnet instead.")
+		} else {
+			out = append(out, "This agent would run on "+f.premium+": pass model: sonnet (or offload read-only work to haiku or OpenLLMs DeepSeek via `llm-task` / `wp scout`) unless it needs design-level judgment.")
+		}
 	}
 	return out
 }
@@ -232,7 +263,8 @@ func evalHookGate(c *cli, in hookEventInput) harness.Reply {
 	if mode == "off" && !fork {
 		return harness.Reply{}
 	}
-	f := gateFacts{nested: in.AgentID != "", agent: ti.Type}
+	f := gateFacts{nested: in.AgentID != "", agent: ti.Type, harness: in.Harness}
+	f.claudeTight, f.quotaReason = c.localClaudeQuota(hookNow())
 	parent := in.Model
 	if in.TranscriptPath != "" && (in.Harness == "" || in.Harness == "claude") {
 		if fh, err := os.Open(in.TranscriptPath); err == nil { // #nosec G304 -- the hook's own transcript, named by the harness
@@ -272,6 +304,9 @@ func evalHookGate(c *cli, in hookEventInput) harness.Reply {
 		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: strings.Join(problems, " ")}
 	}
 	notes := problems
+	if isClaude && f.claudeTight && len(problems) == 0 {
+		notes = append(notes, claudeTightGateNote(f.quotaReason))
+	}
 	// Only queue subagent reservations for harnesses that fire SubagentStart /
 	// SubagentStop hooks; otherwise reservations leak until reserveTTL expires.
 	subagentHooks := isClaude

@@ -1085,7 +1085,8 @@ func (s *Service) dispatchPeriodicReviewRun(
 	chain := s.periodicPrimaryChain(ctx, ownerID, p.ID, cfg, now)
 
 	repoURL := s.periodicReviewRepoURL(ctx, p.ID, cfg.Repo)
-	prompt, gwPrompt := buildPeriodicPrompts(rec, p, cfg, snap, delta)
+	gwPrompt := buildPeriodicGatewayPrompt(rec, p, cfg, snap, delta)
+	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, ownerID, p.ID)
 	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 
 	var lastErr error
@@ -1096,6 +1097,11 @@ func (s *Service) dispatchPeriodicReviewRun(
 				s.log.InfoContext(ctx, "skipping quota-blocked periodic review model", "project", p.Key, "run", runID, "model", m.Label())
 				continue
 			}
+			prompt := buildPeriodicRunnerPrompt(rec, p, cfg, snap, delta, periodicreview.PromptContext{
+				Harness:           classifyDelegCLI(m.CLI),
+				ClaudeQuotaTight:  cq.Tight,
+				ClaudeQuotaReason: cq.Reason,
+			})
 			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, rec.ServerWide)
 			if err != nil {
 				lastErr = err
@@ -1320,7 +1326,8 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		s.log.WarnContext(ctx, "not retrying periodic review with a fallback model", "run", rec.ID, "err", err)
 		return false
 	}
-	prompt, gwPrompt := buildPeriodicPrompts(rec, p, cfg, snap, delta)
+	gwPrompt := buildPeriodicGatewayPrompt(rec, p, cfg, snap, delta)
+	cq := s.claudeDelegationQuotaFor(ctx, s.db.R, ownerID, rec.ProjectID)
 	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 	repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
 
@@ -1333,6 +1340,11 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 				s.log.InfoContext(ctx, "skipping quota-blocked periodic review fallback model", "run", rec.ID, "model", m.Label())
 				continue
 			}
+			prompt := buildPeriodicRunnerPrompt(rec, p, cfg, snap, delta, periodicreview.PromptContext{
+				Harness:           classifyDelegCLI(m.CLI),
+				ClaudeQuotaTight:  cq.Tight,
+				ClaudeQuotaReason: cq.Reason,
+			})
 			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, rec.ServerWide)
 			if err != nil {
 				continue

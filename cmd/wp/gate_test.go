@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGateProblems(t *testing.T) {
@@ -442,4 +443,139 @@ func TestHookClaudeGateNestedModes(t *testing.T) {
 			t.Errorf("WP_GATE=%s nested fork: %q", mode, got)
 		}
 	}
+}
+
+// WP-2722: gate recommendations adapt to local Claude Code 5h/7d quota cache
+// (from SessionPulse and wp statusline) and harness, steering away from Claude
+// subagents to OpenLLMs DeepSeek / Gemini native fanout-coordinator when tight,
+// while missing, stale, or expired quota samples leave healthy behavior intact.
+func TestGateQuotaAwareRecommendations(t *testing.T) {
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WP_GATE", "deny")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SUBAGENT_MODEL", "")
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	prevNow := hookNow
+	hookNow = func() time.Time { return now }
+	t.Cleanup(func() { hookNow = prevNow })
+
+	runGate := func(c *cli, in string) string {
+		var out bytes.Buffer
+		hookClaudeGate(c, strings.NewReader(in), &out)
+		return out.String()
+	}
+
+	forkCall := `{"session_id":"q1","tool_name":"Agent","tool_input":{"subagent_type":"fork"},"model":"claude-sonnet-5-5"}`
+	opusCall := `{"session_id":"q1","tool_name":"Agent","tool_input":{"subagent_type":"general-purpose","model":"opus"}}`
+	nestedOpusCall := `{"session_id":"q1","agent_id":"a1","tool_name":"Agent","tool_input":{"subagent_type":"general-purpose","model":"opus"}}`
+	haikuCall := `{"session_id":"q1","tool_name":"Agent","tool_input":{"subagent_type":"haiku-worker","model":"haiku"}}`
+
+	t.Run("missing quota cache keeps healthy recommendations", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		if got := runGate(c, forkCall); !strings.Contains(got, "sonnet-worker or haiku-worker") || strings.Contains(got, "tight/exhausted") {
+			t.Errorf("healthy fork = %s", got)
+		}
+		if got := runGate(c, haikuCall); got != "" {
+			t.Errorf("healthy haiku call must stay silent, got %s", got)
+		}
+	})
+
+	t.Run("5-hour tight via statusline steers fork, premium, and normal subagent calls away from Claude", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		fivePct, weekPct := 91.0, 20.0
+		fiveReset, weekReset := now.Add(2*time.Hour), now.Add(5*24*time.Hour)
+		c.saveLocalClaudeQuotaWindows(&fivePct, &fiveReset, &weekPct, &weekReset)
+
+		forkOut := runGate(c, forkCall)
+		if !strings.Contains(forkOut, `"permissionDecision":"deny"`) || !strings.Contains(forkOut, "tight/exhausted") || !strings.Contains(forkOut, "OpenLLMs DeepSeek") || !strings.Contains(forkOut, "Gemini's native `fanout-coordinator`") || strings.Contains(forkOut, "sonnet-worker") || strings.Contains(forkOut, "haiku-worker") {
+			t.Errorf("5h tight fork = %s", forkOut)
+		}
+		opusOut := runGate(c, opusCall)
+		if !strings.Contains(opusOut, `"permissionDecision":"deny"`) || !strings.Contains(opusOut, "tight/exhausted") || !strings.Contains(opusOut, "OpenLLMs DeepSeek") || strings.Contains(opusOut, "pass model: sonnet") {
+			t.Errorf("5h tight opus = %s", opusOut)
+		}
+		nestedOut := runGate(c, nestedOpusCall)
+		if !strings.Contains(nestedOut, `"permissionDecision":"deny"`) || !strings.Contains(nestedOut, "tight/exhausted") || strings.Contains(nestedOut, "pass model: sonnet or haiku") {
+			t.Errorf("5h tight nested opus = %s", nestedOut)
+		}
+		// Normal haiku call is NOT denied, but gets a non-blocking advisory context hint.
+		haikuOut := runGate(c, haikuCall)
+		if strings.Contains(haikuOut, `"permissionDecision":"deny"`) || !strings.Contains(haikuOut, `"additionalContext"`) || !strings.Contains(haikuOut, "OpenLLMs DeepSeek") || !strings.Contains(haikuOut, "Gemini's native `fanout-coordinator`") {
+			t.Errorf("5h tight haiku advisory = %s", haikuOut)
+		}
+
+		// A fresh reset reading clears tightness immediately.
+		lowFive := 5.0
+		nextFiveReset := now.Add(5 * time.Hour)
+		c.saveLocalClaudeQuotaWindows(&lowFive, &nextFiveReset, nil, nil)
+		if got := runGate(c, haikuCall); got != "" {
+			t.Errorf("after 5h reset haiku should be silent, got %s", got)
+		}
+	})
+
+	t.Run("7-day weekly tight via SessionPulse cache steers away from Claude", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		weekReset := now.Add(72 * time.Hour)
+		raw, _ := json.Marshal(map[string]any{
+			"tight":               true,
+			"window":              "seven_day",
+			"reason":              "the week's quota is at 75%, 30 points ahead of an even pace",
+			"reset_at":            weekReset,
+			"seven_day_percent":   75.0,
+			"seven_day_resets_at": weekReset,
+		})
+		c.saveClaudeQuota(raw)
+		if got := runGate(c, forkCall); !strings.Contains(got, "75%") || !strings.Contains(got, "OpenLLMs DeepSeek") || strings.Contains(got, "sonnet-worker") {
+			t.Errorf("7d tight fork = %s", got)
+		}
+		// A steady/rising statusline update in the same window preserves the
+		// server-evaluated pace hold instead of clobbering it.
+		steadyWeek := 76.0
+		c.saveLocalClaudeQuotaWindows(nil, nil, &steadyWeek, &weekReset)
+		if tight, _ := c.localClaudeQuota(now); !tight {
+			t.Errorf("steady weekly statusline update clobbered server pace hold")
+		}
+		// A weekly window reset clears the stale hold immediately.
+		resetWeek, nextReset := 2.0, now.Add(7*24*time.Hour)
+		c.saveLocalClaudeQuotaWindows(nil, nil, &resetWeek, &nextReset)
+		if tight, _ := c.localClaudeQuota(now); tight {
+			t.Errorf("weekly window reset did not clear stale pace hold")
+		}
+	})
+
+	t.Run("expired or stale quota cache does not falsely trigger tight mode", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		// Expired resets_at.
+		pct := 100.0
+		expired := now.Add(-time.Minute)
+		c.saveLocalClaudeQuotaWindows(&pct, &expired, &pct, &expired)
+		if tight, _ := c.localClaudeQuota(now); tight {
+			t.Errorf("expired quota cache must not be tight")
+		}
+		if got := runGate(c, haikuCall); got != "" {
+			t.Errorf("expired quota haiku call = %s, want silent", got)
+		}
+
+		// Stale Checked (> quota.Fresh = 6h).
+		future := now.Add(24 * time.Hour)
+		c.writePause(pauseCopy{Quota: &claudeQuotaCopy{
+			Tight:        true,
+			Window:       "seven_day",
+			Reason:       "stale",
+			WeekPct:      &pct,
+			WeekResetsAt: &future,
+			Checked:      now.Add(-7 * time.Hour),
+		}})
+		if tight, _ := c.localClaudeQuota(now); tight {
+			t.Errorf("stale quota cache (>6h) must not be tight")
+		}
+	})
+
+	t.Run("non-Claude harness fork never leaks Claude worker names", func(t *testing.T) {
+		got := gateProblems(gateFacts{agent: "fork", harness: "antigravity"})
+		if len(got) != 1 || strings.Contains(got[0], "sonnet-worker") || strings.Contains(got[0], "haiku-worker") || !strings.Contains(got[0], "invoke_subagent") {
+			t.Errorf("antigravity fork = %q", got)
+		}
+	})
 }

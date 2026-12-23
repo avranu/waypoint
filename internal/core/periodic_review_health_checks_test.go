@@ -1466,3 +1466,61 @@ func TestCodeRabbitMatchesExactBotLogins(t *testing.T) {
 		t.Fatalf("CodeRabbit = %+v, want enabled with 2 eligible, 1 reviewed, 1 missing", cr)
 	}
 }
+
+// WP-2722: dispatching a periodic review onto an Antigravity runner uses live
+// Claude Code 5-hour quota_samples to steer the reviewer away from Haiku
+// fanouts toward Gemini native fanout-coordinator / OpenLLMs DeepSeek.
+func TestPeriodicReviewDispatchQuotaAwareFanoutPrompt(t *testing.T) {
+	runWithQuota := func(t *testing.T, fivePct float64) string {
+		t.Helper()
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		now := time.Date(2026, 12, 23, 7, 5, 0, 0, time.UTC)
+		ae.setClock(now)
+		ae.runner(ae.admin, "agy-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "antigravity"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		})
+		if fivePct > 0 {
+			if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+				INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				ae.admin.User.ID, now.Add(-2*time.Minute).UnixMilli(), QuotaPoolClaude, QuotaSpanFiveHour,
+				fivePct, now.Add(2*time.Hour).UnixMilli(), "agy-box"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nowMS := now.UnixMilli()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+			INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
+			VALUES ('forge-sync', 'sync error', 'me/app', 'error', ?, ?, 2, ?, 2)`,
+			nowMS-3600_000, nowMS, nowMS-3600_000); err != nil {
+			t.Fatal(err)
+		}
+		cfg := dailyOnlyConfig()
+		cfg.Model = periodicreview.ModelChoice{CLI: "antigravity", Model: periodicreview.DefaultModelName, Effort: "high"}
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		ae.s.CheckPeriodicReviews(ae.ctx)
+		var rawInput string
+		if err := ae.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE source = ? ORDER BY id DESC LIMIT 1`, periodicReviewSource).Scan(&rawInput); err != nil {
+			t.Fatalf("periodic review runner job not enqueued: %v", err)
+		}
+		var aj AgentJob
+		if err := json.Unmarshal([]byte(rawInput), &aj); err != nil {
+			t.Fatal(err)
+		}
+		return aj.Prompt
+	}
+
+	healthyPrompt := runWithQuota(t, 30)
+	if !strings.Contains(healthyPrompt, "Haiku fanouts") || strings.Contains(healthyPrompt, "tight/exhausted") {
+		t.Errorf("healthy Antigravity periodic review prompt wrong")
+	}
+
+	tightPrompt := runWithQuota(t, 95)
+	if !strings.Contains(tightPrompt, "tight/exhausted") || !strings.Contains(tightPrompt, "Gemini's native `fanout-coordinator`") || !strings.Contains(tightPrompt, "OpenLLMs DeepSeek") || strings.Contains(tightPrompt, "Haiku fanouts") {
+		t.Errorf("tight 5h Antigravity periodic review prompt wrong")
+	}
+}

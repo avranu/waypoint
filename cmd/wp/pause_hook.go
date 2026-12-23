@@ -27,6 +27,20 @@ type sessionPause struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// claudeQuotaCopy caches the user's Claude Code 5-hour and 7-day quota windows
+// and tightness locally beside pauseCopy so hooks stay zero-latency (WP-2722).
+type claudeQuotaCopy struct {
+	Tight        bool       `json:"tight,omitempty"`
+	Window       string     `json:"window,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+	ResetAt      *time.Time `json:"reset_at,omitempty"`
+	FiveHourPct  *float64   `json:"five_hour_percent,omitempty"`
+	FiveResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
+	WeekPct      *float64   `json:"seven_day_percent,omitempty"`
+	WeekResetsAt *time.Time `json:"seven_day_resets_at,omitempty"`
+	Checked      time.Time  `json:"checked"`
+}
+
 // pauseCopy is the local file.
 type pauseCopy struct {
 	Pause   *sessionPause        `json:"pause"`
@@ -34,8 +48,9 @@ type pauseCopy struct {
 	Tried   time.Time            `json:"tried"`          // the pull last asked
 	Told    map[string]time.Time `json:"told,omitempty"` // session → when it was told of this pause
 	// LateTold: session → late runs that told without marking (WP-1398).
-	LateTold map[string]int `json:"late_told,omitempty"`
-	Guard    *guardCopy     `json:"guard,omitempty"` // the live quota guard (WP-932)
+	LateTold map[string]int   `json:"late_told,omitempty"`
+	Guard    *guardCopy       `json:"guard,omitempty"`        // the live quota guard (WP-932)
+	Quota    *claudeQuotaCopy `json:"claude_quota,omitempty"` // cached Claude Code 5h/7d quota (WP-2722)
 }
 
 func (c *cli) pausePath() string {

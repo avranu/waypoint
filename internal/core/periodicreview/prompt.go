@@ -4,8 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
+
+// defaultClaudeQuotaTightPct matches quota.DefaultNearExhaustionPct (85%) while
+// keeping periodicreview a zero-dependency leaf package (WP-ADR151).
+const defaultClaudeQuotaTightPct = 85.0
 
 // ReviewReport is the structured output produced by the primary periodic reviewer.
 type ReviewReport struct {
@@ -276,32 +281,109 @@ func cmpStr(a, b string) string {
 	return b
 }
 
+// PromptContext carries live runner harness and Claude Code quota state so
+// periodic review prompts adapt fanout/delegation guidance to active 5-hour
+// and 7-day quota headroom (WP-2722).
+type PromptContext struct {
+	Harness           string // canonical harness name (e.g. "claude", "antigravity", "")
+	ClaudeQuotaTight  bool
+	ClaudeQuotaReason string
+}
+
 // BuildReviewPrompt constructs the primary reviewer prompt for a periodic review
 // run executing on a runner with live CLI/repository tools.
 func BuildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap Snapshot, delta Delta) string {
-	return buildReviewPrompt(projectKey, projectName, cadence, cfg, snap, delta, true, false)
+	return buildReviewPrompt(projectKey, projectName, cadence, cfg, snap, delta, true, false, PromptContext{})
+}
+
+// BuildReviewPromptWithContext constructs the primary reviewer prompt with
+// explicit runner harness and Claude Code 5h/7d quota context (WP-2722).
+func BuildReviewPromptWithContext(projectKey, projectName, cadence string, cfg Config, snap Snapshot, delta Delta, pctx PromptContext) string {
+	return buildReviewPrompt(projectKey, projectName, cadence, cfg, snap, delta, true, false, pctx)
 }
 
 // BuildGatewayReviewPrompt constructs the primary reviewer prompt for a
 // periodic review run executing on the tool-less LLM gateway fallback.
 func BuildGatewayReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap Snapshot, delta Delta) string {
-	return buildReviewPrompt(projectKey, projectName, cadence, cfg, snap, delta, false, false)
+	return buildReviewPrompt(projectKey, projectName, cadence, cfg, snap, delta, false, false, PromptContext{})
 }
 
 // BuildIncidentReviewPrompt constructs a focused incident-response admin review
 // prompt triggered automatically by deterministic merge-line, babysitter, or
 // audit stall checks (WP-2568).
 func BuildIncidentReviewPrompt(projectKey, projectName string, cfg Config, snap Snapshot, delta Delta) string {
-	return buildReviewPrompt(projectKey, projectName, CadenceDaily, cfg, snap, delta, true, true)
+	return buildReviewPrompt(projectKey, projectName, CadenceDaily, cfg, snap, delta, true, true, PromptContext{})
+}
+
+// BuildIncidentReviewPromptWithContext constructs the incident-response review
+// prompt with explicit runner harness and Claude Code 5h/7d quota context (WP-2722).
+func BuildIncidentReviewPromptWithContext(projectKey, projectName string, cfg Config, snap Snapshot, delta Delta, pctx PromptContext) string {
+	return buildReviewPrompt(projectKey, projectName, CadenceDaily, cfg, snap, delta, true, true, pctx)
 }
 
 // BuildGatewayIncidentReviewPrompt constructs the tool-less gateway fallback
 // prompt for an incident-triggered admin review run.
 func BuildGatewayIncidentReviewPrompt(projectKey, projectName string, cfg Config, snap Snapshot, delta Delta) string {
-	return buildReviewPrompt(projectKey, projectName, CadenceDaily, cfg, snap, delta, false, true)
+	return buildReviewPrompt(projectKey, projectName, CadenceDaily, cfg, snap, delta, false, true, PromptContext{})
 }
 
-func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap Snapshot, delta Delta, canRunCLI, incident bool) string {
+func resolvePromptContext(snap Snapshot, pctx PromptContext) PromptContext {
+	pctx.Harness = strings.ToLower(strings.TrimSpace(pctx.Harness))
+	if pctx.ClaudeQuotaTight {
+		return pctx
+	}
+	var reasons []string
+	for _, key := range []string{"claude:five_hour", "five_hour", "claude:5h"} {
+		if pct, ok := snap.Usage.QuotaUtilizationPct[key]; ok && pct >= defaultClaudeQuotaTightPct {
+			reasons = append(reasons, fmt.Sprintf("five-hour Claude quota is at %.0f%%", pct))
+			break
+		}
+	}
+	for _, key := range []string{"claude:seven_day", "seven_day", "claude:7d"} {
+		if pct, ok := snap.Usage.QuotaUtilizationPct[key]; ok && pct >= defaultClaudeQuotaTightPct {
+			reasons = append(reasons, fmt.Sprintf("weekly Claude quota is at %.0f%%", pct))
+			break
+		}
+	}
+	if len(reasons) > 0 {
+		pctx.ClaudeQuotaTight = true
+		pctx.ClaudeQuotaReason = strings.Join(reasons, "; ")
+		return pctx
+	}
+	if snap.Problems.Babysitters.QuotaPaused > 0 && slices.Contains(snap.Problems.Babysitters.PausedCLIs, "claude") {
+		pctx.ClaudeQuotaTight = true
+		pctx.ClaudeQuotaReason = "Claude babysitters are currently paused for quota"
+	}
+	return pctx
+}
+
+func fanoutGuidanceLine(pctx PromptContext) string {
+	reasonSuffix := ""
+	if r := strings.TrimSpace(pctx.ClaudeQuotaReason); r != "" {
+		reasonSuffix = " (" + strings.TrimSuffix(r, ".") + ")"
+	}
+	if pctx.ClaudeQuotaTight {
+		switch pctx.Harness {
+		case "antigravity":
+			return "- For transcript audits, multi-file scans, or claims verification across many sessions: Claude Code quota is tight/exhausted" + reasonSuffix + " — avoid Claude Code delegation. Use Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents) or OpenLLMs DeepSeek fanouts (`llm-task` / `wp scout`, or Antigravity Claude Sonnet if available) to gather evidence systematically, then apply your own judgment.\n"
+		case "claude":
+			return "- For transcript audits, multi-file scans, or claims verification across many sessions: Claude Code quota is tight/exhausted" + reasonSuffix + " — avoid spawning Claude subagents. Offload evidence gathering to OpenLLMs DeepSeek (`llm-task` / `wp scout`) instead, then apply your own judgment.\n"
+		default:
+			return "- For transcript audits, multi-file scans, or claims verification across many sessions: Claude Code quota is tight/exhausted" + reasonSuffix + " — avoid Claude Code delegation. Use Gemini's native `fanout-coordinator` (`invoke_subagent` fanning out parallel Flash subagents), OpenLLMs DeepSeek (`llm-task` / `wp scout`), or Antigravity Claude Sonnet if available to gather evidence systematically, then apply your own judgment.\n"
+		}
+	}
+	switch pctx.Harness {
+	case "antigravity":
+		return "- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel scout fanouts — Claude Haiku fanouts via `fanout-coordinator` while Claude Code 5-hour and weekly quota have headroom, or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanouts) / OpenLLMs DeepSeek (`llm-task` / `wp scout`) — to gather evidence systematically, then apply your own judgment.\n"
+	case "claude":
+		return "- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel Haiku fanouts (subagents) while Claude Code 5-hour and weekly quota have headroom, or offload to OpenLLMs DeepSeek (`llm-task` / `wp scout`), to gather evidence systematically, then apply your own judgment.\n"
+	default:
+		return "- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel Haiku fanouts while Claude Code 5-hour and weekly quota have headroom, or Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanouts) / OpenLLMs DeepSeek (`llm-task` / `wp scout`), to gather evidence systematically, then apply your own judgment.\n"
+	}
+}
+
+func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap Snapshot, delta Delta, canRunCLI, incident bool, pctx PromptContext) string {
+	pctx = resolvePromptContext(snap, pctx)
 	var b strings.Builder
 
 	projLabel := strings.TrimSpace(projectKey)
@@ -358,7 +440,7 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 	if canRunCLI {
 		b.WriteString("- Investigate thoroughly beyond the deterministic snapshot using live CLI/read-only inspection tools (`wp`, git/PR/CI status, logs, transcripts) to verify root causes rather than merely repeating snapshot counts.\n")
 		b.WriteString("- Be creative and curious: actively look for important operational, architectural, quality, or workflow issues even if they are NOT explicitly listed in the checks below, and record them in `creative_observations` or `findings` (with `check_id: \"creative\"`).\n")
-		b.WriteString("- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel Haiku fanouts (`wp fanout` or subagents) to gather evidence systematically, then apply your own judgment.\n")
+		b.WriteString(fanoutGuidanceLine(pctx))
 	} else {
 		b.WriteString("- **Tool-less gateway execution**: You have NO CLI, shell, repository, log, or subagent tools available in this run. Base your review strictly on the deterministic snapshot and delta provided below.\n")
 		b.WriteString("- Do NOT invent or fabricate command outputs, file paths, logs, or issue/request keys that are not present in the snapshot. For checks requiring live CLI inspection that cannot be verified from the snapshot alone, mark their `check_results` entry as `skipped` or note the limitation honestly.\n")
@@ -389,7 +471,17 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 			if len(ch.DeterministicSources) > 0 {
 				fmt.Fprintf(&b, " (sources: %s)", strings.Join(ch.DeterministicSources, ", "))
 			}
-			fmt.Fprintf(&b, "\n   %s\n", ch.Prompt)
+			checkPrompt := ch.Prompt
+			if pctx.ClaudeQuotaTight && ch.ID == "transcript_fanout_audit" {
+				if ch.Builtin {
+					checkPrompt = "Run parallel scout fanouts using Gemini's native `fanout-coordinator` (`invoke_subagent` Flash fanouts) or OpenLLMs DeepSeek (`llm-task` / `wp scout`, or Antigravity Claude Sonnet if available) — avoid Claude Code fanouts while Claude Code quota is tight/exhausted — over recent session transcripts and session facts to verify whether Waypoint features are actually helping, " +
+						"check agent claims ('fixed', 'verified', 'browser-checked', 'tests pass') against real command/tool evidence, " +
+						"and surface recurring friction points that don't appear in aggregate metrics."
+				} else {
+					checkPrompt += " (Claude Code quota is currently tight/exhausted — avoid Claude Code fanouts; use Gemini's native `fanout-coordinator` or OpenLLMs DeepSeek via `llm-task` / `wp scout`.)"
+				}
+			}
+			fmt.Fprintf(&b, "\n   %s\n", checkPrompt)
 		}
 	}
 
