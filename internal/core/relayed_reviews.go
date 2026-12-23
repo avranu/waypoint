@@ -51,6 +51,9 @@ var (
 // isCodeRabbitBotLogin reports whether login is CodeRabbit's exact GitHub App
 // bot account ("coderabbitai[bot]"). Bare "coderabbitai" without "[bot]" is
 // rejected so a regular user account cannot impersonate CodeRabbit (WP-2705).
+// This is intentionally separate from trusted_relayed_review_bots: adding
+// another review bot to the PR relay allowlist must not treat its comments as
+// CodeRabbit rate-limit notices.
 func isCodeRabbitBotLogin(login string) bool {
 	return strings.EqualFold(strings.TrimSpace(login), "coderabbitai[bot]")
 }

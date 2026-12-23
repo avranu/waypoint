@@ -406,19 +406,17 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 // forge agent accounts (user_id NULL) return false.
 func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge, prID int64, c ThreadComment) (bool, error) {
 	if isMirrorAccount(f, c.Author) {
-		res, err := s.screenForgeContentErr(ctx, q, f, c.Author, c.Body, relayContentComment, false)
+		res, err := s.screenForgeContentErr(ctx, q, f, c.Author, c.Body, relayContentComment, true)
 		if err != nil {
 			return false, err
+		}
+		if res.TrustedBot {
+			return false, nil
 		}
 		if res.Person {
 			return true, nil
 		}
-		if c.ID == "" {
-			return false, nil
-		}
-		var approved bool
-		err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved')`, prID, c.ID).Scan(&approved)
-		return approved, err
+		return s.isOutsidePRApprovedErr(ctx, q, prID, c.ID, c.Body)
 	}
 	kind, _, err := s.forgeAccountErr(ctx, q, f, c.Author)
 	if err != nil {
@@ -430,12 +428,7 @@ func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge,
 	case forgeLoginAgentAcct:
 		return false, nil
 	default:
-		if c.ID == "" {
-			return false, nil
-		}
-		var approved bool
-		err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved')`, prID, c.ID).Scan(&approved)
-		return approved, err
+		return s.isOutsidePRApprovedErr(ctx, q, prID, c.ID, c.Body)
 	}
 }
 

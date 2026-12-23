@@ -450,3 +450,335 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerIssueAndCommentHeld(t *test
 		}
 	})
 }
+
+func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 5721.2: MirrorAccount resolving a trusted review bot's own relayed thread is
+	// honored, while resolving Waypoint's finding thread or a human's thread is cleared.
+	t.Run("mirror thread resolution honored only for trusted review bot's own relayed thread", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.threads = []ReviewThread{
+			{
+				ID: "t-cr-resolved", Path: "app/a.go", Line: 10, Resolved: true, ResolvedBy: "mirror",
+				Comments: []ThreadComment{{
+					ID: "921", Author: "mirror", At: at,
+					Body: "**coderabbitai[bot]** commented on `app/a.go` line 10 on GitHub:\n\n**Minor** · Guard nil.\n\n<!-- forge-sync:line github 921 -->",
+				}},
+			},
+			{
+				ID: "t-human-resolved", Path: "app/a.go", Line: 20, Resolved: true, ResolvedBy: "mirror",
+				Comments: []ThreadComment{{
+					ID: "922", Author: "mirror", At: at,
+					Body: "**alice** commented on `app/a.go` line 20 on GitHub:\n\nPlease rename this.\n\n<!-- forge-sync:line github 922 -->",
+				}},
+			},
+			{
+				ID: "t-waypoint-finding", Path: "app/a.go", Line: 30, Resolved: true, ResolvedBy: "mirror",
+				Comments: []ThreadComment{{
+					ID: "923", Author: "me", At: at,
+					Body: "Fix bug.\n<!-- waypoint-finding r1 1 -->",
+				}},
+			},
+		}
+		pr := be.open()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		if c := be.comment("921"); !c.Resolved || c.Verdict != VerdictDismissed {
+			t.Errorf("mirror resolving coderabbitai[bot] thread was not honored: resolved=%v verdict=%q", c.Resolved, c.Verdict)
+		}
+		if c := be.comment("922"); c.Resolved || c.Verdict == VerdictDismissed {
+			t.Errorf("mirror resolved mapped human thread 922: resolved=%v verdict=%q", c.Resolved, c.Verdict)
+		}
+		if c := be.comment("923"); c.Resolved || c.Verdict == VerdictDismissed {
+			t.Errorf("mirror resolved Waypoint finding thread 923: resolved=%v verdict=%q", c.Resolved, c.Verdict)
+		}
+	})
+
+	// 5721.5: Approved relayed thread comment from untrusted *-bot login does NOT get bot=true.
+	t.Run("approved mallory-bot relayed thread comment is not marked bot=true", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.threads = []ReviewThread{{
+			ID: "t-dash-bot", Path: "app/a.go", Line: 12,
+			Comments: []ThreadComment{{
+				ID: "931", Author: "mirror", At: at,
+				Body: "**mallory-bot** commented on `app/a.go` line 12 on GitHub:\n\nCheck boundary.\n\n<!-- forge-sync:line github 931 -->",
+			}},
+		}}
+		pr := be.open()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil || len(held) != 1 || held[0].Author != "mallory-bot" {
+			t.Fatalf("expected 1 held comment by mallory-bot, got %+v %v", held, err)
+		}
+		if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		if c := be.comment("931"); c.Bot {
+			t.Errorf("approved mallory-bot relayed thread comment got bot=true: %+v", c)
+		}
+	})
+
+	// 5721.9: Production-shaped Forgejo mirror + separate GitHub forge(s).
+	t.Run("Forgejo mirror enforces GitHub namespace isolation and conservative person_only precedence", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		fj, err := se.s.UpdateForge(se.ctx, se.admin, se.f.ID, ForgeInput{MirrorAccount: str("forge-sync")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		se.f = fj
+		// Map "mallory" ONLY on Forgejo (NOT GitHub) and register forge-sync as agent on Forgejo.
+		if _, err := se.s.SetForgePeople(se.ctx, se.admin, fj.ID, []ForgePersonInput{
+			{Login: "me", User: se.admin.User.Username, PersonOnly: true},
+			{Login: "mallory", User: se.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Add two GitHub forges: gh-alice is person_only=1 on gh1 and person_only=0 on gh2.
+		gh1 := se.forge("github", "https://github.com", false)
+		gh2 := se.forge("github", "https://ghe.example.com", false)
+		if _, err := se.s.SetForgePeople(se.ctx, se.admin, gh1.ID, []ForgePersonInput{
+			{Login: "gh-alice", User: se.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.SetForgePeople(se.ctx, se.admin, gh2.ID, []ForgePersonInput{
+			{Login: "gh-alice", User: se.admin.User.Username, PersonOnly: false},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Forgejo-only login "mallory" MUST NOT vouch for a GitHub-relayed comment on Forgejo.
+		resMallory := se.s.screenForgeComment(se.ctx, se.s.db.R, fj, "forge-sync",
+			"**mallory** commented on GitHub:\n\nSpoofed cross-forge.\n\n<!-- forge-sync:comment github 1 -->", true)
+		if !resMallory.Outside || resMallory.Author != "mallory" {
+			t.Errorf("Forgejo-only login vouched for GitHub relay: %+v", resMallory)
+		}
+
+		// GitHub-mapped "gh-alice" IS admitted, and duplicate GitHub mappings pick
+		// the conservative person_only=0 (Agent="forge/gh-alice") over person_only=1.
+		resAlice := se.s.screenForgeComment(se.ctx, se.s.db.R, fj, "FORGE-SYNC",
+			"**gh-alice** commented on GitHub:\n\nLooks good.\n\n<!-- forge-sync:comment github 2 -->", true)
+		if resAlice.Outside || !resAlice.Person || resAlice.Agent != "forge/gh-alice" {
+			t.Errorf("GitHub-mapped human on Forgejo mirror: %+v", resAlice)
+		}
+
+		// CodeRabbit on the Forgejo mirror IS admitted as TrustedBot.
+		resCR := se.s.screenForgeComment(se.ctx, se.s.db.R, fj, "forge-sync",
+			"**coderabbitai[bot]** reviewed on GitHub:\n\nLGTM\n\n<!-- forge-sync:review github 3 -->", true)
+		if resCR.Outside || !resCR.TrustedBot || resCR.Person {
+			t.Errorf("coderabbitai[bot] on Forgejo mirror: %+v", resCR)
+		}
+	})
+
+	// 5721.10 & 5721.21: Configurable trusted review-bot allowlist validates strictly.
+	t.Run("SetTrustedRelayedReviewBots admits configured [bot] and rejects bare or wildcard logins", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		f, err := be.s.forgeByID(be.ctx, be.f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, f.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Agents cannot change the allowlist.
+		if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.agent, []string{"custom-reviewer[bot]"}); err == nil {
+			t.Error("agent was allowed to modify trusted relayed review bots")
+		}
+		// Bare names, *-bot suffixes, and wildcards must be rejected.
+		for _, bad := range []string{"coderabbitai", "foo-bot", "evil_bot", "*[bot]", "[bot]", "a b[bot]"} {
+			if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, []string{bad}); err == nil {
+				t.Errorf("SetTrustedRelayedReviewBots accepted invalid login %q", bad)
+			}
+		}
+		// Before configuring custom-reviewer[bot], it is held as outside.
+		customBody := "**custom-reviewer[bot]** commented on GitHub:\n\nCheck lock order.\n\n<!-- forge-sync:comment github 9401 -->"
+		if res := be.s.screenForgeComment(be.ctx, be.s.db.R, f, "mirror", customBody, true); !res.Outside {
+			t.Fatalf("unconfigured custom-reviewer[bot] was admitted: %+v", res)
+		}
+		// Configure custom-reviewer[bot] alongside coderabbitai[bot].
+		got, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, []string{"coderabbitai[bot]", "custom-reviewer[bot]"})
+		if err != nil || len(got) != 2 {
+			t.Fatalf("SetTrustedRelayedReviewBots = %v, %v", got, err)
+		}
+		if res := be.s.screenForgeComment(be.ctx, be.s.db.R, f, "mirror", customBody, true); res.Outside || !res.TrustedBot {
+			t.Fatalf("configured custom-reviewer[bot] was not admitted: %+v", res)
+		}
+		// Bare coderabbitai and foo-bot remain held even with custom allowlist.
+		for _, login := range []string{"coderabbitai", "foo-bot"} {
+			body := "**" + login + "** commented on GitHub:\n\nBad.\n\n<!-- forge-sync:comment github 9402 -->"
+			if res := be.s.screenForgeComment(be.ctx, be.s.db.R, f, "mirror", body, true); !res.Outside {
+				t.Errorf("untrusted %q was admitted: %+v", login, res)
+			}
+		}
+		// Clearing resets back to default ["coderabbitai[bot]"].
+		reset, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, nil)
+		if err != nil || len(reset) != 1 || reset[0] != "coderabbitai[bot]" {
+			t.Fatalf("reset allowlist = %v, %v", reset, err)
+		}
+	})
+
+	// 5721.11: Pin persisted outside_pr_text.body shape (trim, newlines preserved, 20000-rune cap + ellipsis).
+	t.Run("passOrHold trims outer whitespace, preserves newlines, and caps at 20000 runes with ellipsis", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		raw := "\n  line one\n\n  line   two  \n"
+		if _, ok := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-1", kind: "comment", author: "mallory", body: raw}); ok {
+			t.Fatal("unapproved comment passed")
+		}
+		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil || len(held) != 1 {
+			t.Fatalf("held = %+v %v", held, err)
+		}
+		want := "line one\n\n  line   two"
+		if held[0].Body != want {
+			t.Fatalf("persisted body = %q, want %q", held[0].Body, want)
+		}
+		if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		shown, ok := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-1", kind: "comment", author: "mallory", body: raw})
+		if !ok || shown != want {
+			t.Fatalf("approved passOrHold = (%q, %v), want (%q, true)", shown, ok, want)
+		}
+
+		// Cap at 20,000 runes ending with "…".
+		longRaw := "  " + strings.Repeat("a", 20050) + "TAIL"
+		be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-2", kind: "comment", author: "mallory", body: longRaw})
+		var stored string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT body FROM outside_pr_text WHERE pr_id = ? AND external_id = 'shape-2'`, pr.ID).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if runes := []rune(stored); len(runes) != 20000 || runes[len(runes)-1] != '…' || strings.Contains(stored, "TAIL") {
+			t.Fatalf("capped stored len=%d last=%q containsTAIL=%v", len(runes), string(runes[len(runes)-1]), strings.Contains(stored, "TAIL"))
+		}
+	})
+
+	// 5721.12 & 5721.18: isFindingReplyAuthor mirror branch and body-hash approval verification.
+	t.Run("isFindingReplyAuthor handles mirror relays and verifies approved body hash", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		f, err := be.s.forgeByID(be.ctx, be.f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, f.ID); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+
+		// Mapped human relayed by mirror -> true.
+		ok, err := be.s.isFindingReplyAuthor(be.ctx, be.s.db.R, f, pr.ID, ThreadComment{
+			ID: "r-alice", Author: "mirror",
+			Body: "**alice** replied in the thread on `app/a.go` line 5 on GitHub:\n\nWhy?\n\n<!-- forge-sync:line github 1 -->",
+		})
+		if err != nil || !ok {
+			t.Fatalf("mapped human mirror reply = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		// Trusted bot relayed by mirror -> false (bot replies are not person questions).
+		ok, err = be.s.isFindingReplyAuthor(be.ctx, be.s.db.R, f, pr.ID, ThreadComment{
+			ID: "r-cr", Author: "mirror",
+			Body: "**coderabbitai[bot]** replied in the thread on `app/a.go` line 5 on GitHub:\n\nNoted.\n\n<!-- forge-sync:line github 2 -->",
+		})
+		if err != nil || ok {
+			t.Fatalf("coderabbitai[bot] mirror reply = (%v, %v), want (false, nil)", ok, err)
+		}
+
+		// Stranger relayed by mirror -> false before approval, true after approval, false if body differs.
+		strangerReply := ThreadComment{
+			ID: "r-mallory", Author: "mirror",
+			Body: "**mallory** replied in the thread on `app/a.go` line 5 on GitHub:\n\nPlease explain.\n\n<!-- forge-sync:line github 3 -->",
+		}
+		if ok, err := be.s.isFindingReplyAuthor(be.ctx, be.s.db.R, f, pr.ID, strangerReply); err != nil || ok {
+			t.Fatalf("unapproved stranger mirror reply = (%v, %v), want (false, nil)", ok, err)
+		}
+		be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: strangerReply.ID, kind: "inline", author: "mallory", body: strangerReply.Body})
+		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil || len(held) != 1 {
+			t.Fatalf("held = %+v %v", held, err)
+		}
+		if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := be.s.isFindingReplyAuthor(be.ctx, be.s.db.R, f, pr.ID, strangerReply); err != nil || !ok {
+			t.Fatalf("approved stranger mirror reply = (%v, %v), want (true, nil)", ok, err)
+		}
+		editedReply := strangerReply
+		editedReply.Body = "**mallory** replied in the thread on `app/a.go` line 5 on GitHub:\n\nInjected edit.\n\n<!-- forge-sync:line github 3 -->"
+		if ok, err := be.s.isFindingReplyAuthor(be.ctx, be.s.db.R, f, pr.ID, editedReply); err != nil || ok {
+			t.Fatalf("edited stranger mirror reply reused approval: (%v, %v)", ok, err)
+		}
+	})
+
+	// 5721.13: Adding MirrorAccount to forge_people must NOT release held mirror-authored PRs.
+	t.Run("SetForgePeople adding MirrorAccount does not release held mirror PRs", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		fj, err := se.s.UpdateForge(se.ctx, se.admin, se.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		se.f = fj
+		headerless := ForgePR{
+			Number: 121, Title: "Headerless mirror PR", Body: "No mirror header.", Author: "mirror",
+			HeadRef: "forge-sync/pr/121", HeadSHA: "1211211aaaa", State: "open", HeadRepo: "me/app",
+		}
+		strangerMirrored := ForgePR{
+			Number: 122, Title: "Stranger mirrored PR", Body: "_Opened on GitHub by **mallory** as #122._\n\nHi.", Author: "mirror",
+			HeadRef: "forge-sync/pr/122", HeadSHA: "1221222aaaa", State: "open", HeadRepo: "me/app",
+		}
+		se.pullHook("opened", headerless)
+		se.pullHook("opened", strangerMirrored)
+		se.s.Wait()
+		if !se.pr(121).Outside || !se.pr(122).Outside {
+			t.Fatalf("expected both mirror PRs held before SetForgePeople: 121=%v 122=%v", se.pr(121).Outside, se.pr(122).Outside)
+		}
+		if _, err := se.s.SetForgePeople(se.ctx, se.admin, fj.ID, []ForgePersonInput{
+			{Login: "me", User: se.admin.User.Username, PersonOnly: true},
+			{Login: "mirror", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		for _, num := range []int{121, 122} {
+			pr := se.pr(num)
+			if !pr.Outside || pr.Title != "" {
+				t.Errorf("SetForgePeople(mirror) released mirror PR #%d: outside=%v title=%q", num, pr.Outside, pr.Title)
+			}
+			if held, err := se.s.ListOutsidePR(se.ctx, se.admin, pr.ID); err != nil || len(held) != 1 {
+				t.Errorf("mirror PR #%d lost held outside_pr_text row: held=%+v err=%v", num, held, err)
+			}
+		}
+	})
+
+	// 5721.14: Bold-name spanning a newline in mirrorAuthorRE must not match.
+	t.Run("mirrorAuthorRE rejects bold author spanning a newline", func(t *testing.T) {
+		body := "_Opened on GitHub by **alice\nmallory** as [#77](https://github.com/o/r/issues/77)._\n\nPayload."
+		if who, _, ok := parseMirrorHeaderAuthor(body); ok {
+			t.Fatalf("parseMirrorHeaderAuthor matched newline-spanning bold name: %q", who)
+		}
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("mirror")}); err != nil {
+			t.Fatal(err)
+		}
+		key := w.issue(77, "Multiline bold author", body, "mirror")
+		d := e.get(e.admin, key)
+		if !d.Draft || !d.Outside {
+			t.Fatalf("newline-spanning bold header issue was not held: draft=%v outside=%v", d.Draft, d.Outside)
+		}
+	})
+}

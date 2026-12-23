@@ -171,6 +171,21 @@ func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldP
 	return "", false
 }
 
+// isOutsidePRApprovedErr reports whether a person explicitly approved this
+// exact comment text in outside_pr_text (matching either body_hash for raw
+// forge text or the exact stored approved body returned by screenThreads, so
+// an edited comment never reuses a prior approval).
+func (s *Service) isOutsidePRApprovedErr(ctx context.Context, q queryer, prID int64, externalID, body string) (bool, error) {
+	if externalID == "" {
+		return false, nil
+	}
+	var approved bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text
+		WHERE pr_id = ? AND external_id = ? AND state = 'approved' AND (body_hash = ? OR body = ?))`,
+		prID, externalID, textHash(body), body).Scan(&approved)
+	return approved, err
+}
+
 // screenThreads leaves out of a pull request's review threads what someone
 // from outside wrote and no person approved, holding it for a person. Every
 // reader of the forge's threads goes through it.
@@ -178,6 +193,7 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 	v := s.prVoice(ctx, f)
 	out := make([]ReviewThread, 0, len(threads)) // the caller's read may be kept for another
 	for _, t := range threads {
+		origRoot := t.root()
 		var kept []ThreadComment
 		for _, c := range t.Comments {
 			if res := v.screenComment(ctx, s.db.R, c.Author, c.Body, true); res.Outside {
@@ -191,22 +207,31 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 			kept = append(kept, c)
 		}
 		if len(kept) > 0 {
-			rootAuthor := strings.TrimSpace(t.root().Author)
+			rootAuthor := strings.TrimSpace(origRoot.Author)
 			t.Comments = kept
 			if t.Resolved && !v.isBot(t.ResolvedBy) {
-				kind, _, err := s.forgeAccountErr(ctx, s.db.R, f, t.ResolvedBy)
-				switch {
-				case err != nil:
-					if readFault(err) {
-						s.log.WarnContext(ctx, "read who resolved a review thread", "forge", forgeLogID(f), "err", err)
+				if isMirrorAccount(f, t.ResolvedBy) {
+					// A mirror may resolve ONLY a trusted review bot's own
+					// relayed thread (e.g. coderabbitai[bot]), never Waypoint's
+					// finding threads or another reviewer's thread (WP-2705).
+					if !isMirrorAccount(f, origRoot.Author) || !v.screenComment(ctx, s.db.R, origRoot.Author, origRoot.Body, true).TrustedBot {
+						t.Resolved, t.ResolvedBy = false, ""
 					}
-					t.Resolved, t.ResolvedBy, t.resolveUnchecked = false, "", true
-				case kind == forgeLoginPerson:
-				case kind == forgeLoginAgentAcct && rootAuthor != "" && strings.EqualFold(strings.TrimSpace(t.ResolvedBy), rootAuthor):
-					// A listed bot/agent reviewer may resolve its own thread,
-					// never another reviewer's or Waypoint's finding thread.
-				default:
-					t.Resolved, t.ResolvedBy = false, ""
+				} else {
+					kind, _, err := s.forgeAccountErr(ctx, s.db.R, f, t.ResolvedBy)
+					switch {
+					case err != nil:
+						if readFault(err) {
+							s.log.WarnContext(ctx, "read who resolved a review thread", "forge", forgeLogID(f), "err", err)
+						}
+						t.Resolved, t.ResolvedBy, t.resolveUnchecked = false, "", true
+					case kind == forgeLoginPerson:
+					case kind == forgeLoginAgentAcct && rootAuthor != "" && strings.EqualFold(strings.TrimSpace(t.ResolvedBy), rootAuthor):
+						// A listed bot/agent reviewer may resolve its own thread,
+						// never another reviewer's or Waypoint's finding thread.
+					default:
+						t.Resolved, t.ResolvedBy = false, ""
+					}
 				}
 			}
 			out = append(out, t)

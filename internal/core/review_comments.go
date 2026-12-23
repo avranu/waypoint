@@ -455,7 +455,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				if isMirrorAccount(f, c.Author) {
 					if r, ok := parseRelay(c.Body); ok {
 						relayID, relayAuthor = r.finding, r.author
-						if isTrustedRelayedReviewBot(r.author) || isBotLogin(r.author) {
+						if s.isTrustedRelayedReviewBot(ctx, s.db.R, r.author) {
 							bot = true
 						}
 					}

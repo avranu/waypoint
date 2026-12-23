@@ -3,15 +3,19 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 )
 
-// trustedRelayedReviewBots is the explicit allowlist of bot accounts whose
-// mirror-relayed PR review notes and threads are admitted without human
-// outside-text approval (WP-2705). Exact logins only: never bare names without
-// "[bot]" and never wildcard suffixes like "*-bot".
-var trustedRelayedReviewBots = []string{
+const trustedRelayedReviewBotsSetting = "trusted_relayed_review_bots"
+
+// defaultTrustedRelayedReviewBots is the default explicit allowlist of bot
+// accounts whose mirror-relayed PR review notes and threads are admitted
+// without human outside-text approval (WP-2705). Exact GitHub/Forgejo "[bot]"
+// logins only: never bare names without "[bot]" and never wildcard suffixes
+// like "*-bot".
+var defaultTrustedRelayedReviewBots = []string{
 	"coderabbitai[bot]",
 }
 
@@ -30,21 +34,159 @@ func isMirrorAccount(f *Forge, login string) bool {
 	return strings.EqualFold(strings.TrimSpace(login), m)
 }
 
-// isTrustedRelayedReviewBot reports whether login is on the explicit allowlist
-// of trusted review bots for mirror-relayed PR review notes and threads.
-func isTrustedRelayedReviewBot(login string) bool {
+// validTrustedRelayedReviewBot reports whether login is a valid exact bot
+// account for the relayed PR review-bot allowlist: non-empty, no whitespace or
+// glob wildcards, and ending with "[bot]" (so bare accounts like "coderabbitai"
+// and arbitrary "*-bot" logins are always rejected).
+func validTrustedRelayedReviewBot(login string) bool {
 	l := strings.TrimSpace(login)
-	for _, allowed := range trustedRelayedReviewBots {
-		if strings.EqualFold(l, allowed) {
-			return true
+	if l == "" || l != login || strings.ContainsAny(l, " \t\r\n*?") {
+		return false
+	}
+	lower := strings.ToLower(l)
+	prefix, ok := strings.CutSuffix(lower, "[bot]")
+	return ok && prefix != ""
+}
+
+// parseTrustedRelayedReviewBots parses a JSON list of allowlisted bot logins,
+// failing closed if the JSON is malformed or contains any invalid entry.
+func parseTrustedRelayedReviewBots(raw string) ([]string, error) {
+	var list []string
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(list))
+	seen := map[string]bool{}
+	for _, entry := range list {
+		l := strings.TrimSpace(entry)
+		if !validTrustedRelayedReviewBot(l) {
+			return nil, invalid("trusted review bot %q must be an exact [bot] login (no wildcards or bare names)", entry)
+		}
+		key := strings.ToLower(l)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, l)
 		}
 	}
-	return false
+	return out, nil
+}
+
+// trustedRelayedReviewBotsErr returns the effective allowlist of trusted
+// relayed PR review bots (defaulting to ["coderabbitai[bot]"] when unset).
+func (s *Service) trustedRelayedReviewBotsErr(ctx context.Context, q queryer) ([]string, error) {
+	raw, err := s.serverSetting(ctx, q, trustedRelayedReviewBotsSetting)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return defaultTrustedRelayedReviewBots, nil
+	}
+	return parseTrustedRelayedReviewBots(raw)
+}
+
+// TrustedRelayedReviewBots returns the configured allowlist of bot logins
+// admitted for mirror-relayed PR reviews and comments (default: coderabbitai[bot]).
+func (s *Service) TrustedRelayedReviewBots(ctx context.Context) ([]string, error) {
+	list, err := s.trustedRelayedReviewBotsErr(ctx, s.db.R)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(list))
+	copy(out, list)
+	return out, nil
+}
+
+// SetTrustedRelayedReviewBots configures which exact [bot] logins are admitted
+// for mirror-relayed PR reviews/comments without human outside-text approval.
+// Passing an empty slice clears the override back to the default allowlist.
+// Admins only, acting directly as a person (never an agent).
+func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor, logins []string) ([]string, error) {
+	if err := actor.RequirePersonDirect("changing trusted relayed review bots"); err != nil {
+		return nil, err
+	}
+	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	if !actor.IsAdmin() {
+		return nil, ErrForbidden
+	}
+	cleaned := make([]string, 0, len(logins))
+	seen := map[string]bool{}
+	for _, raw := range logins {
+		l := strings.TrimSpace(raw)
+		if !validTrustedRelayedReviewBot(l) {
+			return nil, invalid("trusted review bot %q must be an exact [bot] login (never bare names or *-bot wildcards)", raw)
+		}
+		key := strings.ToLower(l)
+		if !seen[key] {
+			seen[key] = true
+			cleaned = append(cleaned, l)
+		}
+	}
+	err := s.write(ctx, actor, func(t *tx) error {
+		if len(cleaned) == 0 {
+			if _, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, trustedRelayedReviewBotsSetting); err != nil {
+				return err
+			}
+		} else {
+			b, err := json.Marshal(cleaned)
+			if err != nil {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value`, trustedRelayedReviewBotsSetting, string(b)); err != nil {
+				return err
+			}
+		}
+		detail := "reset to default (coderabbitai[bot])"
+		if len(cleaned) > 0 {
+			detail = "set to " + strings.Join(cleaned, ", ")
+		}
+		t.audit(AuditEntry{Action: "settings.relayed_review_bots", Category: AuditSettings, TargetType: "settings", Target: trustedRelayedReviewBotsSetting, Detail: detail})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.TrustedRelayedReviewBots(ctx)
+}
+
+// isTrustedRelayedReviewBotErr reports whether login is on the explicit
+// allowlist of trusted review bots for mirror-relayed PR notes and threads.
+func (s *Service) isTrustedRelayedReviewBotErr(ctx context.Context, q queryer, login string) (bool, error) {
+	l := strings.TrimSpace(login)
+	if !validTrustedRelayedReviewBot(l) {
+		return false, nil
+	}
+	allowed, err := s.trustedRelayedReviewBotsErr(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	for _, a := range allowed {
+		if strings.EqualFold(l, a) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// isTrustedRelayedReviewBot is isTrustedRelayedReviewBotErr failing closed on
+// lookup errors.
+func (s *Service) isTrustedRelayedReviewBot(ctx context.Context, q queryer, login string) bool {
+	ok, err := s.isTrustedRelayedReviewBotErr(ctx, q, login)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read trusted relayed review bots", "err", err)
+		}
+		return false
+	}
+	return ok
 }
 
 // parseMirrorHeaderAuthor extracts the original GitHub author from the first
 // line of a mirrored issue or pull request body ("_Opened on GitHub by
-// **login** as ..._"). Forged headers on later lines do not match.
+// **login** as ..._"). Forged headers on later lines and bold names spanning
+// a newline do not match.
 func parseMirrorHeaderAuthor(body string) (author, forgeKind string, ok bool) {
 	m := mirrorAuthorRE.FindStringSubmatch(strings.TrimSpace(body))
 	if m == nil {
@@ -120,6 +262,19 @@ func (s *Service) relayedPersonErr(ctx context.Context, q queryer, f *Forge, sou
 	return true, only, nil
 }
 
+// Choosing a relay screening entry point (WP-2705):
+//   - Service.screenForgeItem: forge issues (importForgeIssue, linkItem). Uses
+//     mirrorAuthorRE and never admits review bots (allowReviewBot=false).
+//   - Service.screenForgeComment: issue comments (upsertForgeComment, with
+//     allowReviewBot=false) or non-prVoice comment callers.
+//   - prVoice.screenComment: pull request notes, threads, mentions, activity,
+//     and timeline. Short-circuits Waypoint's own bot login (unless misconfigured
+//     as MirrorAccount) and delegates to screenForgeComment (allowReviewBot=true
+//     for PR comments/reviews, onPR for mentions).
+//   - Service.screenForgeContentErr: low-level error-returning primitive for
+//     callers that must distinguish DB read faults from Outside=true (e.g.
+//     isFindingReplyAuthor).
+//
 // screenForgeContentErr screens a forge item or comment posted by login with
 // body. When login matches f.MirrorAccount (case-insensitive), MirrorAccount is
 // never trusted as a content author: the relayed author is unwrapped from the
@@ -163,11 +318,17 @@ func (s *Service) screenForgeContentErr(ctx context.Context, q queryer, f *Forge
 	res.RelayValid = true
 	res.Author = relayedAuthor
 
-	if allowReviewBot && kind == relayContentComment && isTrustedRelayedReviewBot(relayedAuthor) {
-		res.Outside = false
-		res.TrustedBot = true
-		res.Agent = forgeLoginAgent(relayedAuthor)
-		return res, nil
+	if allowReviewBot && kind == relayContentComment {
+		trustedBot, err := s.isTrustedRelayedReviewBotErr(ctx, q, relayedAuthor)
+		if err != nil {
+			return res, err
+		}
+		if trustedBot {
+			res.Outside = false
+			res.TrustedBot = true
+			res.Agent = forgeLoginAgent(relayedAuthor)
+			return res, nil
+		}
 	}
 	ok, personOnly, err := s.relayedPersonErr(ctx, q, f, sourceKind, relayedAuthor)
 	if err != nil {
@@ -184,8 +345,19 @@ func (s *Service) screenForgeContentErr(ctx context.Context, q queryer, f *Forge
 	return res, nil
 }
 
+func (s *Service) logMirrorHold(ctx context.Context, f *Forge, login string, res relayScreenResult) {
+	if !res.Relayed || !res.Outside {
+		return
+	}
+	if !res.RelayValid {
+		s.log.InfoContext(ctx, "mirror relay held: missing or unparseable relay header", "forge", forgeLogID(f), "login", login)
+		return
+	}
+	s.log.DebugContext(ctx, "mirror relay held: untrusted relayed author", "forge", forgeLogID(f), "login", login, "relayed_author", res.Author)
+}
+
 // screenForgeItem screens a forge issue (title/body) posted by author, failing
-// closed on lookup errors.
+// closed on lookup errors. Review bots are never admitted for issues.
 func (s *Service) screenForgeItem(ctx context.Context, q queryer, f *Forge, author, body string) relayScreenResult {
 	res, err := s.screenForgeContentErr(ctx, q, f, author, body, relayContentItem, false)
 	if err != nil {
@@ -193,13 +365,15 @@ func (s *Service) screenForgeItem(ctx context.Context, q queryer, f *Forge, auth
 			s.log.WarnContext(ctx, "screen forge item author", "forge", forgeLogID(f), "err", err)
 		}
 		res.Outside, res.Agent, res.Person, res.TrustedBot = true, "", false, false
+		return res
 	}
+	s.logMirrorHold(ctx, f, author, res)
 	return res
 }
 
 // screenForgeComment screens a forge comment/review posted by author, failing
 // closed on lookup errors. allowReviewBot admits explicitly allowlisted review
-// bots (PR reviews/comments only; false for issue comments).
+// bots (true for PR reviews/comments; false for issue comments).
 func (s *Service) screenForgeComment(ctx context.Context, q queryer, f *Forge, author, body string, allowReviewBot bool) relayScreenResult {
 	res, err := s.screenForgeContentErr(ctx, q, f, author, body, relayContentComment, allowReviewBot)
 	if err != nil {
@@ -207,7 +381,9 @@ func (s *Service) screenForgeComment(ctx context.Context, q queryer, f *Forge, a
 			s.log.WarnContext(ctx, "screen forge comment author", "forge", forgeLogID(f), "err", err)
 		}
 		res.Outside, res.Agent, res.Person, res.TrustedBot = true, "", false, false
+		return res
 	}
+	s.logMirrorHold(ctx, f, author, res)
 	return res
 }
 
