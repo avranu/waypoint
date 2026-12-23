@@ -408,6 +408,20 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prB.Number), false)
 	}
 	if isApply {
+		if b, berr := s.activeBabysit(ctx, s.db.R, targetPR.ID); berr == nil && b != nil && b.JobID != 0 {
+			if j, jerr := lookupRunnerJob(ctx, s, b.JobID); jerr == nil && j != nil {
+				switch j.State {
+				case "running":
+					releasePRLocks()
+					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for running babysit round #%d on #%d", b.Round, targetPR.Number), false)
+				case "queued":
+					if !s.withdrawQueuedRoundWhy(ctx, b, targetPR, b.JobID, fmt.Sprintf("Withdrawn: PR overlap reconciliation with #%d is applying changes.", otherPR.Number), babysitRoundsWithdrawn) {
+						releasePRLocks()
+						return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(2*time.Minute), fmt.Sprintf("waiting for babysit round #%d on #%d", b.Round, targetPR.Number), false)
+					}
+				}
+			}
+		}
 		held, herr := s.hasActiveBabysitHeldJob(ctx, targetPR.ID)
 		if herr != nil {
 			return herr

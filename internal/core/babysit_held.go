@@ -1197,17 +1197,13 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		s.deferToLiveSession(ctx, b, pr, "held", who)
 		return
 	}
-	if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+	if active, otherNum := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
 		if approved {
 			h.State = heldAsked
 		} else {
 			h.State = heldVerified
 		}
-		wait := "waiting for PR overlap reconciliation"
-		if otherNum > 0 {
-			wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
-		}
-		s.setState(ctx, b, pr, BabysitWatching, wait)
+		s.setState(ctx, b, pr, BabysitWatching, prOverlapWait(otherNum))
 		return
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitHeldSource, SourceID: b.ID,

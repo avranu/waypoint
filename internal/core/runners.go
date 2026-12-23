@@ -1216,9 +1216,18 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 					}
 					continue
 				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, c.id); deferring {
+					if !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
 			}
 			if c.needs.source == prReconcileSource {
 				if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+					continue
+				}
+				if _, deferring := s.reconcileJobBabysitPushQ(ctx, s.db.R, c.id); deferring {
 					continue
 				}
 			}
@@ -1299,6 +1308,12 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 		if _, ok := claimLane(r, f.needs, lanes); ok && runnerCanTake(r, f.needs) {
 			if isBabysitPushJob(f.needs.source, f.needs.kind) {
 				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, f.id); deferring {
+					if !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, f.id); deferring {
 					if !slices.Contains(deferredPRs, prID) {
 						deferredPRs = append(deferredPRs, prID)
 					}
@@ -1412,9 +1427,22 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					s.log.InfoContext(ctx, "deferring queued babysit round while live session is active on PR", "job", id, "pr", prID)
 					continue
 				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, t, id); deferring {
+					deferred = true
+					if !slices.Contains(txNudgePRs, prID) {
+						txNudgePRs = append(txNudgePRs, prID)
+					}
+					s.log.InfoContext(ctx, "deferring queued babysit push while Stage-2 PR overlap apply is active on PR", "job", id, "pr", prID)
+					continue
+				}
 				if prID, deferring := s.reconcileJobLiveSessionQ(ctx, t, id); deferring {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring queued PR overlap reconciliation push while live session is active on PR", "job", id, "pr", prID)
+					continue
+				}
+				if prID, deferring := s.reconcileJobBabysitPushQ(ctx, t, id); deferring {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring queued Stage-2 PR overlap apply while babysit push is running on PR", "job", id, "pr", prID)
 					continue
 				}
 				var c RunnerClaim

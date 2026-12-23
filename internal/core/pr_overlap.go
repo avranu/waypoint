@@ -131,6 +131,13 @@ func isPROverlapWait(wait string) bool {
 	return strings.HasPrefix(wait, "waiting for PR overlap reconciliation")
 }
 
+func prOverlapWait(otherNum int) string {
+	if otherNum > 0 {
+		return fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
+	}
+	return "waiting for PR overlap reconciliation"
+}
+
 // overlapHoldsPushedStack reports whether r records a Stage-2 stack push whose
 // forge retarget has not landed: the child already carries the parent's merged
 // commits while it still targets the shared base. Such a row is always in
@@ -1014,6 +1021,98 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 		return nil, 0
 	}
 	return &r.Record, otherNum
+}
+
+// activePROverlapApplyFor returns an overlap record that currently has an
+// active Stage-2 apply runner job (status='applying', stage='apply',
+// runner_job_id IS NOT NULL, runner_jobs.state IN ('queued', 'running')) whose
+// mutated target branch is prID.
+//
+// Stage-1 assessments (detected/queued/running in stage='assess') are strictly
+// read-only and never push to either branch, and Stage-2 apply jobs only push
+// to their chosen target PR (child in stack, keep in consolidate) — never the
+// sibling PR. Scoping babysitter and held-edit push deferral to active Stage-2
+// apply jobs on prID lets own-PR CI, review, and audit babysitting run while
+// overlap assessment waits or runs on another branch, while still preventing
+// concurrent push races on prID (WP-2735).
+func (s *Service) activePROverlapApplyFor(ctx context.Context, prID int64) (*proverlap.Record, int) {
+	return s.activePROverlapApplyForQ(ctx, s.db.R, prID)
+}
+
+func (s *Service) activePROverlapApplyForQ(ctx context.Context, q kernel.Queryer, prID int64) (*proverlap.Record, int) {
+	var overlapID int64
+	var otherNum int
+	err := q.QueryRowContext(ctx, `SELECT o.id, coalesce(other.number, 0) FROM pr_overlaps o
+		JOIN runner_jobs j ON j.id = o.runner_job_id
+		LEFT JOIN pull_requests other ON other.id = CASE WHEN o.low_pr_id = ? THEN o.high_pr_id ELSE o.low_pr_id END
+		WHERE o.status = ?
+		  AND o.stage = ?
+		  AND o.runner_job_id IS NOT NULL
+		  AND j.state IN ('queued', 'running')
+		  AND COALESCE(NULLIF(o.target_pr_id, 0), NULLIF(o.child_pr_id, 0), NULLIF(o.keep_pr_id, 0)) = ?
+		ORDER BY o.updated_at DESC, o.id DESC LIMIT 1`,
+		prID,
+		proverlap.StatusApplying, proverlap.StageApply, prID).Scan(&overlapID, &otherNum)
+	if err != nil {
+		return nil, 0
+	}
+	r, err := s.prOverlapByID(ctx, q, overlapID)
+	if err != nil {
+		return nil, 0
+	}
+	return &r.Record, otherNum
+}
+
+// babysitJobOverlapApplyQ reports whether queued jobID is a non-audit babysit
+// or babysit_held push job whose PR currently has an active Stage-2 overlap
+// apply job targeting that exact branch (WP-2735).
+func (s *Service) babysitJobOverlapApplyQ(ctx context.Context, q kernel.Queryer, jobID int64) (int64, bool) {
+	var kind, source string
+	var sourceID int64
+	if err := q.QueryRowContext(ctx, `SELECT kind, source, source_id FROM runner_jobs WHERE id = ?`, jobID).Scan(&kind, &source, &sourceID); err != nil {
+		return 0, false
+	}
+	if !isBabysitPushJob(source, kind) || sourceID == 0 {
+		return 0, false
+	}
+	var prID int64
+	if err := q.QueryRowContext(ctx, `SELECT pr_id FROM babysits WHERE id = ? AND ended_at IS NULL`, sourceID).Scan(&prID); err != nil || prID == 0 {
+		return 0, false
+	}
+	if active, _ := s.activePROverlapApplyForQ(ctx, q, prID); active != nil {
+		return prID, true
+	}
+	return 0, false
+}
+
+// reconcileJobBabysitPushQ reports whether queued pr_reconcile jobID is a
+// Stage-2 apply push job whose target PR currently has a running non-audit
+// babysit or babysit_held push job, preventing concurrent pushes on that branch
+// without deadlocking against queued babysit jobs (WP-2735).
+func (s *Service) reconcileJobBabysitPushQ(ctx context.Context, q kernel.Queryer, jobID int64) (int64, bool) {
+	var targetPRID int64
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(o.target_pr_id, 0), NULLIF(o.child_pr_id, 0), NULLIF(o.keep_pr_id, 0), 0)
+		FROM pr_overlaps o
+		WHERE o.runner_job_id = ?
+		  AND o.status = ?
+		  AND o.stage = ?`,
+		jobID, proverlap.StatusApplying, proverlap.StageApply).Scan(&targetPRID)
+	if err != nil || targetPRID == 0 {
+		return 0, false
+	}
+	var running bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM babysits b
+		JOIN runner_jobs j ON (j.source_id = b.id OR j.id = b.job_id)
+		WHERE b.pr_id = ?
+		  AND b.ended_at IS NULL
+		  AND j.state = 'running'
+		  AND j.source IN (?, ?)
+		  AND j.kind != ?
+	)`, targetPRID, babysitSource, babysitHeldSource, JobAudit).Scan(&running); err != nil || !running {
+		return 0, false
+	}
+	return targetPRID, true
 }
 
 // overlapHoldReason is the single source of truth for whether overlap row r

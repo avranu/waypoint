@@ -272,22 +272,29 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 		t.Errorf("expected readinessFor to hold #845 during active overlap reconciliation, got %v", rdHold.Reasons)
 	}
 
-	// Verify active babysit defers while reconciliation is queued/running.
+	// Verify Stage-1 read-only assessment does NOT block own-PR CI babysitting
+	// (WP-2735), while merge readiness remains held above.
 	be.drain()
 	b := be.start(pr845)
 	be.sg.setChecks(pr845.HeadSHA, CommitCheck{Name: "ci / test", State: CheckFailed})
 	be.poll()
 	be.s.babysitStep(be.ctx, pr845.ID, true)
 	be.s.Wait()
+	be.setClock(be.clockNow().Add(faultRerunSettle))
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, be.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	be.s.babysitStep(be.ctx, pr845.ID, true)
+	be.s.Wait()
 	bNow, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr845.ID)
 	if err != nil || bNow == nil {
 		t.Fatalf("latestBabysit: %v", err)
 	}
-	if bNow.JobID != 0 {
-		t.Errorf("expected babysit to defer while reconciliation is active, but dispatched job %d", bNow.JobID)
+	if bNow.JobID == 0 {
+		t.Errorf("expected babysit to dispatch for failing CI during Stage-1 assessment, got JobID=0 wait=%q (started %v)", bNow.Wait, b.State)
 	}
-	if !strings.Contains(bNow.Wait, "waiting for PR overlap reconciliation") {
-		t.Errorf("expected babysit wait about PR overlap reconciliation, got %q (started %v)", bNow.Wait, b.State)
+	if isPROverlapWait(bNow.Wait) {
+		t.Errorf("expected babysit wait not to defer to Stage-1 overlap assessment, got %q", bNow.Wait)
 	}
 
 	// Complete Stage-1 assessment with a structured "stack" decision (#841 onto #845).
@@ -329,6 +336,24 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 	if aj2.ReadOnly || aj2.Permission != AgentEditRun || !aj2.Push || aj2.Branch != pr841.HeadRef || aj2.Target != pr845.HeadRef {
 		t.Fatalf("Stage-2 apply job = ReadOnly:%v Perm:%q Push:%v Branch:%q Target:%q; want false/edit+run/true/%q/%q",
 			aj2.ReadOnly, aj2.Permission, aj2.Push, aj2.Branch, aj2.Target, pr841.HeadRef, pr845.HeadRef)
+	}
+
+	// Verify active babysit on the Stage-2 target PR (#841) DOES defer while
+	// Stage-2 apply is active on its branch (preventing concurrent pushes).
+	be.start(updated841)
+	be.sg.setChecks(updated841.HeadSHA, CommitCheck{Name: "ci / test", State: CheckFailed})
+	be.poll()
+	be.s.babysitStep(be.ctx, updated841.ID, true)
+	be.s.Wait()
+	b841, err := be.s.latestBabysit(be.ctx, be.s.db.R, updated841.ID)
+	if err != nil || b841 == nil {
+		t.Fatalf("latestBabysit #841: %v", err)
+	}
+	if b841.JobID != 0 {
+		t.Errorf("expected babysit on Stage-2 target #841 to defer, but dispatched job %d", b841.JobID)
+	}
+	if !strings.Contains(b841.Wait, "waiting for PR overlap reconciliation") {
+		t.Errorf("expected babysit #841 wait about PR overlap reconciliation, got %q", b841.Wait)
 	}
 
 	// Finish Stage-2 apply job with pushed=true -> finalized as reconciled!

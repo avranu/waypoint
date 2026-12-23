@@ -1431,9 +1431,9 @@ func TestPROverlapStage1DiffFetchErrorDefersInsteadOfBlindDispatch(t *testing.T)
 }
 
 // 5525.7: When applyHeld defers a verified (or approved) protected-file push
-// because an overlap reconciliation job is active, heldWait must preserve
-// "waiting for PR overlap reconciliation" instead of overwriting it with
-// "owner's access can't be read".
+// because a Stage-2 overlap apply job is active on the PR's branch, heldWait
+// must preserve "waiting for PR overlap reconciliation" instead of overwriting
+// it with "owner's access can't be read".
 func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
 	be := newOverlapEnv(t)
 	be.runnerOnline()
@@ -1450,8 +1450,24 @@ func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
 		be.pullHook("opened", p)
 		be.s.Wait()
 	}
-	if len(overlapReconcileJobs(t, be)) != 1 {
-		t.Fatal("expected active overlap reconciliation job on #316/#317")
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 overlap reconciliation job on #316/#317, got %d", len(jobs))
+	}
+	// Transition to Stage-2 apply targeting #316 (stacked onto #317).
+	be.endRound(jobs[0], "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action:           PROverlapActionStack,
+			ParentPRNumber:   317,
+			ChildPRNumber:    316,
+			GoalAlignment:    "stack #316 onto #317",
+			ArchitecturePlan: "stack #316 onto #317",
+			Summary:          "Stack #316 onto #317.",
+		},
+		"pushed": false,
+	})
+	if got := overlapReconcileJobs(t, be); len(got) != 2 {
+		t.Fatalf("expected Stage-2 apply job targeting #316, got %d overlap jobs", len(got))
 	}
 
 	pr := be.pr(316)
