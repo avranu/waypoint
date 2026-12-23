@@ -1182,8 +1182,8 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 	}
 }
 
-func TestIsIgnoredPath(t *testing.T) {
-	ignored := []string{
+func TestIsNoisePath(t *testing.T) {
+	noise := []string{
 		"go.sum",
 		"web/package-lock.json",
 		"web/npm-shrinkwrap.json",
@@ -1202,22 +1202,15 @@ func TestIsIgnoredPath(t *testing.T) {
 		"internal/proto/foo.pb.go",
 		"py/foo_pb2.py",
 		"web/src/foo.pb.ts",
-		"secrets/prod.sops.env",
-		"secrets/prod.sops.yaml",
 		"internal/zz_generated.deepcopy.go",
 		"web/src/schema.generated.ts",
-		"vendor/github.com/pkg/errors/errors.go",
 		"internal/generated/client.go",
 		"web/__generated__/graphql.ts",
 		"web/dist/index.js",
-		"internal/db/migrations/0401_pr_overlaps.sql",
-		"db/migrations/0002-bar.sql",
-		"migrations/1_init.sql",
-		`internal\db\migrations\0409_pr_overlaps_bounds.sql`,
 	}
-	for _, p := range ignored {
-		if !IsIgnoredPath(p) {
-			t.Errorf("IsIgnoredPath(%q) = false, want true", p)
+	for _, p := range noise {
+		if !IsNoisePath(p) {
+			t.Errorf("IsNoisePath(%q) = false, want true", p)
 		}
 	}
 
@@ -1226,9 +1219,15 @@ func TestIsIgnoredPath(t *testing.T) {
 		"   ",
 		"internal/core/babysit.go",
 		"web/src/App.tsx",
+		"secrets/prod.sops.env",
+		"secrets/prod.sops.yaml",
+		"vendor/github.com/pkg/errors/errors.go",
+		"internal/db/migrations/0401_pr_overlaps.sql",
+		"db/migrations/0002-bar.sql",
+		"migrations/1_init.sql",
+		`internal\db\migrations\0409_pr_overlaps_bounds.sql`,
 		"internal/db/migrations/README.md",
 		"internal/db/migrations/schema.sql",
-		"internal/db/migrations/0401foo.sql",
 		"0401_not_a_migration.go",
 		"vendor",
 		"dist",
@@ -1236,8 +1235,8 @@ func TestIsIgnoredPath(t *testing.T) {
 		"internal/distribution/a.go",
 	}
 	for _, p := range kept {
-		if IsIgnoredPath(p) {
-			t.Errorf("IsIgnoredPath(%q) = true, want false", p)
+		if IsNoisePath(p) {
+			t.Errorf("IsNoisePath(%q) = true, want false", p)
 		}
 	}
 }
@@ -1359,29 +1358,100 @@ func TestDetectOverlapGatingAndCandidates(t *testing.T) {
 		t.Fatalf("1 shared file + relates: got %+v, want SeverityLow [%s]", sigRel, ReasonRelatesOverlap)
 	}
 
-	// Noise/migration-only shared files (even with conflicting diffs or Mergeable=false) -> nil.
-	migDiffA := "diff --git a/internal/db/migrations/0401_pr_overlaps.sql b/internal/db/migrations/0401_pr_overlaps.sql\n--- a/internal/db/migrations/0401_pr_overlaps.sql\n+++ b/internal/db/migrations/0401_pr_overlaps.sql\n@@ -1,2 +1,3 @@\n+SELECT 1;\n"
-	migDiffB := "diff --git a/internal/db/migrations/0401_pr_overlaps.sql b/internal/db/migrations/0401_pr_overlaps.sql\n--- a/internal/db/migrations/0401_pr_overlaps.sql\n+++ b/internal/db/migrations/0401_pr_overlaps.sql\n@@ -1,2 +1,3 @@\n+SELECT 2;\n"
+	// 5898.2: Same-path numbered migration edits with overlapping hunks MUST be
+	// detected (renumber.go only renumbers newly added migrations, never edits to
+	// existing migrations), while disjoint edits to a single migration or distinct
+	// migration filenames do not trigger noise overlaps.
+	migPath := "internal/db/migrations/0401_pr_overlaps.sql"
+	migDiffA := "diff --git a/" + migPath + " b/" + migPath + "\n--- a/" + migPath + "\n+++ b/" + migPath + "\n@@ -1,2 +1,3 @@\n+SELECT 1;\n"
+	migDiffB := "diff --git a/" + migPath + " b/" + migPath + "\n--- a/" + migPath + "\n+++ b/" + migPath + "\n@@ -1,2 +1,3 @@\n+SELECT 2;\n"
+	migDiffDisjoint := "diff --git a/" + migPath + " b/" + migPath + "\n--- a/" + migPath + "\n+++ b/" + migPath + "\n@@ -80,2 +80,3 @@\n+SELECT 2;\n"
+	sigMig := DetectOverlap(
+		mkPR(1, 10, []string{migPath}, nil),
+		mkPR(2, 11, []string{migPath}, nil),
+		nil, migDiffA, migDiffB,
+	)
+	if sigMig == nil || sigMig.Severity != SeverityHigh || !slices.Equal(sigMig.ConflictFiles, []string{migPath}) {
+		t.Fatalf("5898.2: same-path migration hunk conflict = %+v, want SeverityHigh with ConflictFiles=[%s]", sigMig, migPath)
+	}
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{migPath}, nil),
+		mkPR(2, 11, []string{migPath}, nil),
+		nil, migDiffA, migDiffDisjoint,
+	); got != nil {
+		t.Fatalf("single disjoint migration edit = %+v, want nil", got)
+	}
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"internal/db/migrations/0402_a.sql"}, nil),
+		mkPR(2, 11, []string{"internal/db/migrations/0402_b.sql"}, nil),
+		nil, "", "",
+	); got != nil {
+		t.Fatalf("distinct migration filenames = %+v, want nil", got)
+	}
+
+	// 5874.11: Real hunk conflicts in secrets (*.sops.*), vendor/, and generated
+	// files are never dropped, whereas disjoint edits to generated/dist/lockfile
+	// noise paths alone do not trigger overlap reconciliation.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"sops_secret", "secrets/prod.sops.env"},
+		{"vendor", "vendor/github.com/pkg/errors/errors.go"},
+		{"generated", "internal/proto/foo.pb.go"},
+	} {
+		dA := "diff --git a/" + tc.path + " b/" + tc.path + "\n--- a/" + tc.path + "\n+++ b/" + tc.path + "\n@@ -1,2 +1,3 @@\n+valA\n"
+		dB := "diff --git a/" + tc.path + " b/" + tc.path + "\n--- a/" + tc.path + "\n+++ b/" + tc.path + "\n@@ -1,2 +1,3 @@\n+valB\n"
+		sig := DetectOverlap(
+			mkPR(1, 10, []string{tc.path}, nil),
+			mkPR(2, 11, []string{tc.path}, nil),
+			nil, dA, dB,
+		)
+		if sig == nil || sig.Severity != SeverityHigh || !slices.Equal(sig.ConflictFiles, []string{tc.path}) {
+			t.Fatalf("5874.11 (%s): hunk conflict = %+v, want SeverityHigh with ConflictFiles=[%s]", tc.name, sig, tc.path)
+		}
+	}
+
 	noiseFiles := []string{
 		"go.sum",
-		"internal/db/migrations/0401_pr_overlaps.sql",
 		"internal/proto/foo.pb.go",
 		"web/dist/app.min.js",
 	}
+	noiseDisjointA := "diff --git a/internal/proto/foo.pb.go b/internal/proto/foo.pb.go\n--- a/internal/proto/foo.pb.go\n+++ b/internal/proto/foo.pb.go\n@@ -1,2 +1,3 @@\n+// a\n"
+	noiseDisjointB := "diff --git a/internal/proto/foo.pb.go b/internal/proto/foo.pb.go\n--- a/internal/proto/foo.pb.go\n+++ b/internal/proto/foo.pb.go\n@@ -200,2 +200,3 @@\n+// b\n"
 	if got := DetectOverlap(
 		mkPR(1, 10, noiseFiles, &unmergeable),
 		mkPR(2, 11, noiseFiles, &unmergeable),
-		nil, migDiffA, migDiffB,
+		nil, noiseDisjointA, noiseDisjointB,
 	); got != nil {
-		t.Fatalf("noise/migration-only shared files: got %+v, want nil", got)
+		t.Fatalf("disjoint noise-only shared files: got %+v, want nil", got)
 	}
 
-	// HasCandidateSharedFiles.
+	// Lockfile-only shared files with conflicting diffs still return nil.
+	lockDiffA := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1,2 +1,3 @@\n+modA v1\n"
+	lockDiffB := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1,2 +1,3 @@\n+modB v1\n"
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"go.sum", "custom.lock", "bun.lockb"}, &unmergeable),
+		mkPR(2, 11, []string{"go.sum", "custom.lock", "bun.lockb"}, &unmergeable),
+		nil, lockDiffA, lockDiffB,
+	); got != nil {
+		t.Fatalf("lockfile-only shared files with conflicting diffs: got %+v, want nil", got)
+	}
+
+	// HasCandidateSharedFiles returns true for any shared non-lockfile path
+	// (so real hunk conflicts on migrations/secrets/vendor/generated are checked)
+	// and false for lockfile-only or disjoint file lists.
 	if !HasCandidateSharedFiles([]string{"go.sum", "internal/core/babysit.go"}, []string{"internal/core/babysit.go"}) {
 		t.Fatal("HasCandidateSharedFiles returned false for shared normal file")
 	}
-	if HasCandidateSharedFiles(noiseFiles, noiseFiles) {
-		t.Fatal("HasCandidateSharedFiles returned true for ignored-only shared files")
+	if !HasCandidateSharedFiles([]string{migPath}, []string{migPath}) {
+		t.Fatal("HasCandidateSharedFiles returned false for shared migration file")
+	}
+	if !HasCandidateSharedFiles([]string{"secrets/prod.sops.env"}, []string{"secrets/prod.sops.env"}) {
+		t.Fatal("HasCandidateSharedFiles returned false for shared sops file")
+	}
+	if HasCandidateSharedFiles([]string{"go.sum", "custom.lock", "bun.lockb"}, []string{"go.sum", "custom.lock", "bun.lockb"}) {
+		t.Fatal("HasCandidateSharedFiles returned true for lockfile-only shared files")
 	}
 	if HasCandidateSharedFiles([]string{"a.go"}, []string{"b.go"}) {
 		t.Fatal("HasCandidateSharedFiles returned true for disjoint files")

@@ -140,9 +140,11 @@ func overlapDeferralMaxForStage(stage string) time.Duration {
 
 // overlapDeferralExpired reports whether a pre-push overlap row with no runner
 // job has exhausted its deferral budget. Post-push stages (StageRetarget,
-// StageHeldRetarget), StatusNeedsPerson, and rows with a runner job never expire here.
+// StageHeldRetarget), StatusNeedsPerson, rows with a runner job, and rows that
+// have never actually been deferred (DeferCount == 0, e.g. paused projects or
+// legacy rows backfilled on upgrade) never expire here.
 func overlapDeferralExpired(r *prOverlapRow, now time.Time) bool {
-	if r == nil || overlapIsRetargetStage(r.Stage) || r.Status == proverlap.StatusNeedsPerson || r.RunnerJobID != 0 {
+	if r == nil || overlapIsRetargetStage(r.Stage) || r.Status == proverlap.StatusNeedsPerson || r.RunnerJobID != 0 || r.DeferCount <= 0 {
 		return false
 	}
 	maxAge := overlapDeferralMaxForStage(r.Stage)
@@ -1272,9 +1274,11 @@ func overlapHoldReasonAt(r *prOverlapRow, pr, other *PullRequest, now time.Time)
 					if overlapDeferralExpired(r, now) {
 						return "", nil
 					}
-					if started := overlapStageStart(r); !started.IsZero() {
-						deadline := started.Add(prReconcileApplyDeferMax)
-						return why, &deadline
+					if r.DeferCount > 0 {
+						if started := overlapStageStart(r); !started.IsZero() {
+							deadline := started.Add(prReconcileApplyDeferMax)
+							return why, &deadline
+						}
 					}
 				}
 				return why, nil
@@ -2075,8 +2079,8 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 			  AND (
 			      next_retry_at IS NULL
 			      OR next_retry_at <= ?
-			      OR (stage = ? AND (defer_count >= ? OR (stage_started_at > 0 AND stage_started_at <= ?)))
-			      OR (stage = ? AND (defer_count >= ? OR (stage_started_at > 0 AND stage_started_at <= ?)))
+			      OR (stage = ? AND defer_count > 0 AND (defer_count >= ? OR (stage_started_at > 0 AND stage_started_at <= ?)))
+			      OR (stage = ? AND defer_count > 0 AND (defer_count >= ? OR (stage_started_at > 0 AND stage_started_at <= ?)))
 			  )
 			ORDER BY id
 			LIMIT ?`,

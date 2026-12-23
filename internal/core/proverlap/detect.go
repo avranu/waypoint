@@ -27,7 +27,7 @@ var lockfileNames = map[string]bool{
 
 var noiseSuffixes = []string{
 	".min.js", ".min.mjs", ".min.css", ".map", ".svg", ".snap",
-	"_generated.go", ".pb.go", "_pb2.py", ".pb.ts", ".sops.env",
+	"_generated.go", ".pb.go", "_pb2.py", ".pb.ts",
 }
 
 var testFileSuffixes = []string{
@@ -39,55 +39,49 @@ var testFileSuffixes = []string{
 
 // IsLockfile reports whether p is a dependency lockfile whose overlap alone
 // (without other files or relations) shouldn't trigger architectural
-// reconciliation.
+// reconciliation or hunk-conflict detection.
 func IsLockfile(p string) bool {
-	norm := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	base := strings.ToLower(path.Base(norm))
-	return lockfileNames[base]
-}
-
-// IsIgnoredPath reports whether p is a lockfile, generated/noise path, or
-// renumberable numbered migration file that should not trigger overlap
-// reconciliation on its own (WP-2730 / WP-2674).
-func IsIgnoredPath(p string) bool {
 	norm := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
 	if norm == "" {
 		return false
 	}
-	lower := strings.ToLower(norm)
-	base := path.Base(lower)
-	if IsLockfile(norm) || strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".lockb") {
+	base := strings.ToLower(path.Base(norm))
+	return lockfileNames[base] || strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".lockb")
+}
+
+// IsNoisePath reports whether p is a lockfile or generated/compiled/asset file
+// that should not count toward disjoint multi-file overlap signals on its own
+// (WP-2674 / WP-2730). Real hunk conflicts are checked on every non-lockfile
+// path (never dropped by IsNoisePath), and migrations, secrets (*.sops.*), and
+// vendored code are intentionally excluded so edits to them are never hidden.
+func IsNoisePath(p string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if norm == "" {
+		return false
+	}
+	if IsLockfile(norm) {
 		return true
 	}
+	lower := strings.ToLower(norm)
+	base := path.Base(lower)
 	for _, suffix := range noiseSuffixes {
 		if strings.HasSuffix(base, suffix) {
 			return true
 		}
 	}
-	if strings.Contains(base, ".generated.") || strings.Contains(base, ".sops.") || strings.HasPrefix(base, "zz_generated") {
+	if strings.Contains(base, ".generated.") || strings.HasPrefix(base, "zz_generated") {
 		return true
 	}
 	dir := path.Dir(lower)
-	hasMigrationsDir := false
 	if dir != "." && dir != "/" {
 		for seg := range strings.SplitSeq(dir, "/") {
 			switch seg {
-			case "vendor", "generated", "__generated__", "dist":
+			case "generated", "__generated__", "dist":
 				return true
-			case "migrations":
-				hasMigrationsDir = true
 			}
 		}
 	}
-	return hasMigrationsDir && isNumberedMigrationBase(base)
-}
-
-func isNumberedMigrationBase(base string) bool {
-	i := 0
-	for i < len(base) && base[i] >= '0' && base[i] <= '9' {
-		i++
-	}
-	return i > 0 && i < len(base) && (base[i] == '_' || base[i] == '-')
+	return false
 }
 
 // IsTestFile reports whether p is a recognized test file by basename convention.
@@ -106,10 +100,10 @@ func IsTestFile(p string) bool {
 }
 
 // HasCandidateSharedFiles reports whether a and b share at least one
-// non-ignored file path.
+// non-lockfile path whose diffs should be checked for real hunk conflicts.
 func HasCandidateSharedFiles(a, b []string) bool {
 	for _, p := range sharedPaths(a, b) {
-		if !IsIgnoredPath(p) {
+		if !IsLockfile(p) {
 			return true
 		}
 	}
@@ -144,10 +138,14 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	}
 
 	shared := sharedPaths(a.Files, b.Files)
+	nonLockShared := 0
 	nonNoiseShared := 0
 	nonTestNonNoiseShared := 0
 	for _, p := range shared {
-		if !IsIgnoredPath(p) {
+		if !IsLockfile(p) {
+			nonLockShared++
+		}
+		if !IsNoisePath(p) {
 			nonNoiseShared++
 			if !IsTestFile(p) {
 				nonTestNonNoiseShared++
@@ -168,9 +166,9 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 
 	var hunkConflicts []HunkConflict
 	var conflictFiles []string
-	if nonNoiseShared > 0 && diffA != "" && diffB != "" {
+	if nonLockShared > 0 && diffA != "" && diffB != "" {
 		for _, hc := range DetectHunkConflicts(diffA, diffB) {
-			if IsIgnoredPath(hc.Path) {
+			if IsLockfile(hc.Path) {
 				continue
 			}
 			hunkConflicts = append(hunkConflicts, hc)
@@ -189,7 +187,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	if len(conflictFiles) > 0 {
 		reasons = append(reasons, ReasonHunkConflict)
 	}
-	if nonNoiseShared > 0 && (len(conflictFiles) > 0 || len(explicitRels) > 0 || forgeConflict || isMultiFileOverlap) {
+	if len(conflictFiles) > 0 || (nonNoiseShared > 0 && (len(explicitRels) > 0 || forgeConflict || isMultiFileOverlap)) {
 		reasons = append(reasons, ReasonFileOverlap)
 	} else if len(shared) > 0 && hasRelates {
 		reasons = append(reasons, ReasonRelatesOverlap)
