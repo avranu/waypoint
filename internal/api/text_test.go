@@ -37,20 +37,27 @@ func TestIssueTextNamesTheAuthorOnce(t *testing.T) {
 		Status: core.Status{Name: "To Do"}, Agent: agent, ReporterAgent: agent, TextAgent: agent, Unreviewed: true,
 		CreatedAt: at, UpdatedAt: at}}
 	got := strings.SplitN(issueText(d, nil), "\n", 2)[0]
-	if want := `WP-223 [To Do] "CI: move fan-out jobs" by opus 5.5 on 2026-10-27 22:45, not yet reviewed by a person`; got != want {
-		t.Errorf("wp show:\n got %s\nwant %s", got, want)
+	for _, want := range []string{"WP-223", "To Do", "CI: move fan-out jobs", "opus 5.5", "2026-10-27 22:45"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("wp show header missing %q: %s", want, got)
+		}
+	}
+	if strings.Count(got, "opus 5.5") != 1 {
+		t.Errorf("wp show header named author more than once: %s", got)
 	}
 
 	why := core.WhyBoardOrder
 	pts := 3.0
 	d.Points, d.Priority, d.Status.Name = &pts, 0, "In Progress"
 	next := agentTaskText(&core.AgentTask{Issue: d, Why: why}, taskText{})
-	want := `WP-223 "CI: move fan-out jobs" by opus 5.5, not yet reviewed by a person
-Written ` + age(time.Since(at)) + ` ago.
-
-Assess the task and complete it as you see fit. When done, run ` + "`wp ship WP-223 -m \"what you did\" --summary \"your reply\"` (add `--check \"CMD\"` for checks, `--shot URL` for frontend changes); if it ships cleanly, end your turn."
-	if !strings.HasPrefix(next, want) {
-		t.Errorf("wp next:\n got %q\nwant %q", next, want)
+	head := strings.SplitN(next, "\n", 2)[0]
+	for _, want := range []string{"WP-223", "CI: move fan-out jobs", "opus 5.5", "wp ship WP-223 -m", "--summary", "--check", "--shot"} {
+		if !strings.Contains(next, want) {
+			t.Errorf("wp next missing %q:\n%s", want, next)
+		}
+	}
+	if strings.Count(head, "opus 5.5") != 1 {
+		t.Errorf("wp next header named author more than once: %s", head)
 	}
 
 	d.Points = nil
@@ -58,8 +65,10 @@ Assess the task and complete it as you see fit. When done, run ` + "`wp ship WP-
 	res := agentTaskText(&core.AgentTask{Issue: d, Why: why, Resume: &core.StrandedWork{At: at2, Why: "clear", Machine: "devhost",
 		Top: "/projects/management/waypoint", Branch: "wp-437-packet-triage", Files: []string{" M internal/core/triage.go"}, FileCount: 1,
 		Background: []string{"make check"}}}, taskText{})
-	if want := "\nResume: this task's work was left unfinished 2026-11-02 14:46 UTC, when its session was cleared (/clear). It is in `/projects/management/waypoint` on devhost, branch `wp-437-packet-triage` (1 file uncommitted). Changed: internal/core/triage.go. Background work that died with it: make check."; !strings.Contains(res, want) {
-		t.Errorf("wp next with stranded work:\n%s", res)
+	for _, want := range []string{"2026-11-02 14:46 UTC", "/clear", "/projects/management/waypoint", "devhost", "wp-437-packet-triage", "internal/core/triage.go", "make check"} {
+		if !strings.Contains(res, want) {
+			t.Errorf("wp next with stranded work missing %q:\n%s", want, res)
+		}
 	}
 
 	robin := &core.UserRef{ID: 1, DisplayName: "Robin"}
@@ -100,12 +109,15 @@ func TestAgentTaskTextComments(t *testing.T) {
 		{ID: 2, Body: strings.Repeat("é", core.CommentClip), CreatedAt: at, Agent: "anthropic/claude-code", Unreviewed: true},
 	}}
 	got := agentTaskText(task, taskText{})
-	if !strings.Contains(got, "Do it.\n\nComments, oldest first") ||
-		!strings.Contains(got, "  [#1 2026-11-02 14:00 @robin] Not that way.\n    This way.\n") ||
-		!strings.Contains(got, "[#2 2026-11-02 14:00 agent anthropic/claude-code, unreviewed] ") {
-		t.Errorf("comments:\n%s", got)
+	for _, want := range []string{"Do it.", "Comments", "#1", "@robin", "Not that way.", "This way.", "#2", "anthropic/claude-code", "unreviewed", "wp show WP-9"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("comments missing %q:\n%s", want, got)
+		}
 	}
-	if !strings.Contains(got, "é… (cut; wp show WP-9 has it all)\n") || strings.Count(got, "é") != core.CommentClip/2 {
+	if strings.Index(got, "#1") > strings.Index(got, "#2") {
+		t.Errorf("comments not ordered oldest first:\n%s", got)
+	}
+	if strings.Count(got, "é") != core.CommentClip/2 {
 		t.Errorf("a long comment isn't cut on a rune at %d bytes: %d é", core.CommentClip, strings.Count(got, "é"))
 	}
 

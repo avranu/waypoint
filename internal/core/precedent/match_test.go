@@ -339,7 +339,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	}
 
 	// CleanRequestTitle strips redundant repo/PR/issue prefixes and preserves hyphenated technical terms (with or without colon).
-	if got := CleanRequestTitle("Jess/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", 110); got != "should Waypoint keep opening drafts?" {
+	if got := CleanRequestTitle("Robin/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", 110); got != "should Waypoint keep opening drafts?" {
 		t.Fatalf("CleanRequestTitle = %q", got)
 	}
 	for _, keep := range []string{
@@ -364,7 +364,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	}
 	// Long answers are omitted inline; short answers are kept inline INSIDE <untrusted>...</untrusted>.
 	mixed := []AnsweredSummary{
-		{Ref: "WP:R-677", IssueKey: "WP-2378", Title: "Jess/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?", Answer: strings.Repeat("Long answer prose ", 12), State: "answered"},
+		{Ref: "WP:R-677", IssueKey: "WP-2378", Title: "Robin/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?", Answer: strings.Repeat("Long answer prose ", 12), State: "answered"},
 		{Ref: "WP:R-139", IssueKey: "WP-221", Title: "Allow prod reads?", Answer: "No, never.", State: "answered"},
 	}
 	gotMixed := FormatAnsweredBlockForProject("Related requests:", "WP", mixed, 3, 500)
@@ -388,7 +388,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	// Prefixed candidate titles must still match short topic queries (5732.1).
 	prefixedCand := []Candidate{{
 		Kind: KindAnsweredRequest, ID: 807, Ref: "WP:R-807", ProjectKey: "WP", IssueID: 2378,
-		Title: "Jess/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?",
+		Title: "Robin/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?",
 		State: "answered",
 	}}
 	if h := RankPrecedents(Query{ProjectKey: "WP", Title: "Unarmed drafts", IssueID: 9999}, prefixedCand, RankOptions{IncludeSameIssue: true}); len(h) != 1 || h[0].ID != 807 {

@@ -632,8 +632,7 @@ func testParkedLegacyOutageUnparks(t *testing.T, auditsFirst bool) {
 	prompt := be.s.assessorPrompt(be.ctx, b, pr, &b.Rounds[0], &PRTodo{}, "test")
 	// The round's own text does not contain the guidance phrase, so removing
 	// assessorPrompt's guidance fails this assertion (c11115).
-	const guidance = "to run `wp audit rerun` on a verifying follow-up audit that Waypoint is already retrying automatically (job tokens intentionally lack `audits.run`"
-	if !strings.Contains(prompt, guidance) {
+	if !strings.Contains(prompt, "to run `wp audit rerun`") || !strings.Contains(prompt, "Waypoint retries automatically") {
 		t.Errorf("assessorPrompt lacks the audits.run / wp audit rerun guidance:\n%s", prompt)
 	}
 

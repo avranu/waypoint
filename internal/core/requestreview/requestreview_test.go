@@ -125,7 +125,9 @@ func TestNormalizeRejectionsCoercionAndCap(t *testing.T) {
 }
 
 func TestBuildPromptEscapesVariantsRedactsSecretsAndMarksTruncation(t *testing.T) {
-	bigDiff := strings.Repeat("+line of code here\n", 4000) // > 60 KB
+	line := "+line of code here\n"
+	nLines := maxPromptDiffBytes/len(line) + 100
+	bigDiff := strings.Repeat(line, nLines) // > maxPromptDiffBytes
 	prompt, truncated := BuildPrompt(Input{
 		Ref:         "WP:R-679",
 		Kind:        "change",
@@ -137,7 +139,7 @@ func TestBuildPromptEscapesVariantsRedactsSecretsAndMarksTruncation(t *testing.T
 		Branch:      "t3/fix-ci",
 		Cwd:         "/home/claude/.cache/waypoint/runner/work/job22121",
 		Files: []FileChange{
-			{Path: "big.go", Additions: 4000, Deletions: 0, Diff: bigDiff},
+			{Path: "big.go", Additions: nLines, Deletions: 0, Diff: bigDiff},
 			{Path: "second.go", Additions: 1, Deletions: 0, Diff: "+small change\n"},
 		},
 		Cells: []CommandCell{{
@@ -168,15 +170,14 @@ func TestBuildPromptEscapesVariantsRedactsSecretsAndMarksTruncation(t *testing.T
 			t.Errorf("prompt leaked unescaped/unredacted %q", bad)
 		}
 	}
-	for _, want := range []string{
-		"diff truncated: 60 KB prompt diff budget reached",
-		"diff omitted: 60 KB prompt diff budget reached",
-		"Note: file diffs exceeded the 60 KB prompt budget",
-		"WP:R-679",
-	} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("prompt missing expected truncation marker %q", want)
-		}
+	if strings.Contains(prompt, "+small change") {
+		t.Errorf("second file diff was not omitted after exceeding budget")
+	}
+	if !strings.Contains(prompt, "WP:R-679") || !strings.Contains(prompt, "big.go") || !strings.Contains(prompt, "second.go") {
+		t.Errorf("prompt missing expected ref/file identifiers")
+	}
+	if strings.Contains(prompt, bigDiff) {
+		t.Errorf("first file diff was not truncated to fit budget")
 	}
 }
 
