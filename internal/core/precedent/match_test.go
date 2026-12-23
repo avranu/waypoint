@@ -339,7 +339,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	}
 
 	// CleanRequestTitle strips redundant repo/PR/issue prefixes and preserves hyphenated technical terms.
-	if got := CleanRequestTitle("Jess/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", 110); got != "should Waypoint keep opening drafts?" {
+	if got := CleanRequestTitle("Robin/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", 110); got != "should Waypoint keep opening drafts?" {
 		t.Fatalf("CleanRequestTitle = %q", got)
 	}
 	for _, keep := range []string{"UTF-8 encoding breaks", "SHA-256 hash mismatch", "ISO-8601 date parsing"} {
@@ -356,7 +356,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	}
 	// Long answers are omitted inline; short answers are kept inline.
 	mixed := []AnsweredSummary{
-		{Ref: "WP:R-677", IssueKey: "WP-2378", Title: "Jess/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?", Answer: strings.Repeat("Long answer prose ", 12), State: "answered"},
+		{Ref: "WP:R-677", IssueKey: "WP-2378", Title: "Robin/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?", Answer: strings.Repeat("Long answer prose ", 12), State: "answered"},
 		{Ref: "WP:R-139", IssueKey: "WP-221", Title: "Allow prod reads?", Answer: "No, never.", State: "answered"},
 	}
 	gotMixed := FormatAnsweredBlockForProject("Related requests:", "WP", mixed, 3, 500)

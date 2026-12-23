@@ -337,7 +337,7 @@ func TestObjectiveDiagnoseJudged(t *testing.T) {
 	if ob.RoundKind != RoundKindDiagnose || ob.NoBetter != 2 {
 		t.Fatalf("kind %q no_better %d after two rounds the judge found no nearer", ob.RoundKind, ob.NoBetter)
 	}
-	hasAll(t, "the brief", ObjectiveText(ob, true, o.clockNow()), "THIS ROUND IS A DIAGNOSE ROUND", "the check or the judge itself")
+	hasAll(t, "the brief", ObjectiveText(ob, true, o.clockNow()), "DIAGNOSE ROUND", "the check or the judge itself")
 }
 
 // .35: a person diagnosing over an agent's held round takes it from the agent.

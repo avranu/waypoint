@@ -59,13 +59,13 @@ func TestShipHeldByAuditStatus(t *testing.T) {
 	for _, st := range []string{"queued", "running"} {
 		e.exec2(`UPDATE code_audits SET status = ? WHERE id = ?`, st, id)
 		res, err := e.ship(key, ShipPR)
-		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "is still going") {
+		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "is still running") {
 			t.Fatalf("audit %s: %+v, %v", st, res, err)
 		}
 	}
 	e.exec2(`UPDATE code_audits SET status = 'failed' WHERE id = ?`, id)
 	res, err := e.ship(key, ShipPR)
-	if err != nil || res.Pull != nil || strings.Contains(res.Held, "is still going") || !strings.Contains(res.Held, "wp audit report "+key) {
+	if err != nil || res.Pull != nil || strings.Contains(res.Held, "is still running") || !strings.Contains(res.Held, "wp audit report "+key) {
 		t.Fatalf("a failed audit: %+v, %v", res, err)
 	}
 }
