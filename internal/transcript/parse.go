@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -248,22 +249,23 @@ type reqInfo struct {
 }
 
 type parser struct {
-	res        *Result
-	file       string
-	fileThread string
-	seq        int
-	lastTS     int64
-	prompt     *string
-	turn       *string
-	lastTurn   int
-	msgs       map[string]int
-	tools      map[string]int
-	spawns     map[string]int
-	reqs       map[string]reqInfo
-	reqRef     map[int]string
-	setting    map[string]string
-	settingUID map[string]int
-	shell      ShellSession // the working directories and kept scripts of this file
+	res           *Result
+	file          string
+	fileThread    string
+	seq           int
+	lastTS        int64
+	prompt        *string
+	turn          *string
+	lastTurn      int
+	msgs          map[string]int
+	tools         map[string]int
+	spawns        map[string]int
+	reqs          map[string]reqInfo
+	reqRef        map[int]string
+	setting       map[string]string
+	settingUID    map[string]int
+	lastMainModel string
+	shell         ShellSession // the working directories and kept scripts of this file
 }
 
 // Parse reads one transcript file. file is where it sits under the session
@@ -494,6 +496,13 @@ func (p *parser) assistant(r *rec, ts *int64, thread string, main bool) {
 	}
 	if r.RequestedModel != "" && m.Model != "" && !strings.EqualFold(strings.TrimSpace(r.RequestedModel), strings.TrimSpace(m.Model)) && !strings.HasPrefix(m.Model, "<") {
 		p.addSafetyBlock(uid+":mismatch", ts, thread, "model_mismatch", m.Model, r.RequestedModel, "requested "+r.RequestedModel+" served "+m.Model)
+	} else if main && !r.Sidechain && m.Model != "" && !strings.HasPrefix(m.Model, "<") {
+		if p.lastMainModel != "" && !strings.EqualFold(p.lastMainModel, m.Model) && modelwatch.AssessDowngrade(p.lastMainModel, m.Model, "").IsDowngrade {
+			p.addSafetyBlock(uid+":mismatch", ts, thread, "model_mismatch", m.Model, p.lastMainModel, "model dropped "+p.lastMainModel+" -> "+m.Model)
+		}
+	}
+	if main && !r.Sidechain && m.Model != "" && !strings.HasPrefix(m.Model, "<") {
+		p.lastMainModel = strings.TrimSpace(m.Model)
 	}
 	if ts != nil {
 		c.EndAt = ts

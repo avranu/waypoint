@@ -340,6 +340,16 @@ func (s *Store) InsertSafetyEventTx(ctx context.Context, q queryer, in SafetyEve
 	return id, true, err
 }
 
+// SaveSafetyCrosscheckSkipped marks a safety event's async cross-check as
+// skipped (for example when cross-checking is disabled or no free cross-family
+// model is configured) so rows never remain stuck in 'pending' indefinitely.
+func (s *Store) SaveSafetyCrosscheckSkipped(ctx context.Context, id int64, reason string) error {
+	now := s.k.NowMS()
+	_, err := s.k.DB.W.ExecContext(ctx, `UPDATE model_safety_events SET crosscheck_status = 'skipped', crosscheck_error = ?, updated_at = ? WHERE id = ?`,
+		ClipRunes(reason, 500), now, id)
+	return err
+}
+
 // SaveSafetyCrosscheck updates a SafetyEvent with the async AI cross-check
 // result. Deterministic rules always keep wp_safety_verdict="flagged" if they
 // fired, so an AI model cannot clear a hard deterministic danger hit.

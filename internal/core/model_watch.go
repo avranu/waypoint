@@ -45,8 +45,8 @@ const (
 	modelWatchTakeoverSource   = "model_takeover"
 	modelWatchCrosscheckTimout = 45 * time.Second
 	modelWatchAuditTimeout     = 60 * time.Second
-	modelWatchMaxSlots         = 2
-	modelWatchSemWait          = 2 * time.Second
+	modelWatchMaxSlots         = 4
+	modelWatchSemWait          = 30 * time.Second
 )
 
 // modelWatchCrosscheckSchema and modelWatchAuditSchema are initialized once on
@@ -1184,11 +1184,17 @@ func (s *Service) emitSafetyCrosscheck(t *tx, id int64) {
 // --- Bus Dispatch Handlers ---
 
 func (s *Service) onModelWatchCrosscheck(ctx context.Context, e *Event) {
-	if s.modelWatch == nil || s.LLM == nil {
+	if s.modelWatch == nil {
 		return
 	}
 	job := hint[modelWatchCrosscheckJob](e)
 	if job.SafetyEventID <= 0 {
+		return
+	}
+	if s.LLM == nil {
+		if err := s.modelWatch.SaveSafetyCrosscheckSkipped(ctx, job.SafetyEventID, "no AI provider configured"); err != nil {
+			s.log.WarnContext(ctx, "model watch: mark crosscheck skipped (no LLM)", "id", job.SafetyEventID, "err", err)
+		}
 		return
 	}
 	s.goBG(func() {
@@ -1196,6 +1202,10 @@ func (s *Service) onModelWatchCrosscheck(ctx context.Context, e *Event) {
 		case s.modelWatchSlots <- struct{}{}:
 			defer func() { <-s.modelWatchSlots }()
 		case <-time.After(modelWatchSemWait):
+			s.log.WarnContext(s.bgCtx, "model watch: safety crosscheck dropped (slots busy)", "id", job.SafetyEventID)
+			if err := s.modelWatch.SaveSafetyCrosscheck(s.bgCtx, job.SafetyEventID, modelwatch.SafetyCrosscheckAnswer{}, "", "safety crosscheck queue busy (timed out waiting for slot)"); err != nil {
+				s.log.WarnContext(s.bgCtx, "model watch: mark crosscheck timeout", "id", job.SafetyEventID, "err", err)
+			}
 			return
 		case <-s.bgCtx.Done():
 			return
@@ -1205,11 +1215,15 @@ func (s *Service) onModelWatchCrosscheck(ctx context.Context, e *Event) {
 }
 
 func (s *Service) onModelWatchAudit(ctx context.Context, e *Event) {
-	if s.modelWatch == nil || s.LLM == nil {
+	if s.modelWatch == nil {
 		return
 	}
 	job := hint[modelWatchAuditJob](e)
 	if job.SessionID <= 0 {
+		return
+	}
+	if s.LLM == nil {
+		s.log.WarnContext(ctx, "model watch: behavior audit skipped (no LLM configured)", "session", job.SessionID, "trigger", job.TriggerKind)
 		return
 	}
 	s.goBG(func() {
@@ -1217,6 +1231,7 @@ func (s *Service) onModelWatchAudit(ctx context.Context, e *Event) {
 		case s.modelWatchSlots <- struct{}{}:
 			defer func() { <-s.modelWatchSlots }()
 		case <-time.After(modelWatchSemWait):
+			s.log.WarnContext(s.bgCtx, "model watch: behavior audit dropped (slots busy)", "session", job.SessionID, "trigger", job.TriggerKind)
 			return
 		case <-s.bgCtx.Done():
 			return
@@ -1276,6 +1291,52 @@ func (s *Service) onModelWatchRunnerJobFinished(ctx context.Context, e *Event) {
 	if err := s.modelWatch.UpdateDowngradeTakeover(ctx, dgID, status, "", nil, parsed.T3ThreadID, nil, errText); err != nil {
 		s.log.WarnContext(ctx, "model watch: update takeover job outcome", "downgrade", dgID, "job", jobID, "err", err)
 	}
+	if status == modelwatch.TakeoverFailed {
+		s.emitTakeoverAlert(ctx, dgID, "takeover_failed", "Trusted-model takeover job failed: "+errText)
+	}
+}
+
+func (s *Service) emitTakeoverAlert(ctx context.Context, dgID int64, kind, msg string) {
+	if s.modelWatch == nil || dgID <= 0 {
+		return
+	}
+	dg, err := s.modelWatch.GetDowngrade(ctx, dgID)
+	if err != nil || dg == nil || dg.UserID <= 0 {
+		return
+	}
+	policy, perr := s.modelWatch.UserPolicy(ctx, dg.UserID)
+	cfg, cerr := s.modelWatch.Settings(ctx)
+	if perr != nil || cerr != nil || !policy.Notify || !cfg.NotifyOnDowngrade {
+		return
+	}
+	var sid, pid, iid int64
+	if dg.SessionID != nil {
+		sid = *dg.SessionID
+	}
+	if dg.ProjectID != nil {
+		pid = *dg.ProjectID
+	}
+	if dg.IssueID != nil {
+		iid = *dg.IssueID
+	}
+	if werr := s.write(ctx, nil, func(t *tx) error {
+		t.emit(&Event{
+			Kind:      EvModelWatchAlert,
+			UserID:    dg.UserID,
+			ProjectID: pid,
+			IssueID:   iid,
+			New:       msg,
+			Data: map[string]any{
+				"kind":           kind,
+				"downgrade_id":   dg.ID,
+				"session":        sid,
+				"takeover_model": dg.TakeoverModel,
+			},
+		})
+		return nil
+	}); werr != nil {
+		s.log.WarnContext(ctx, "model watch: emit takeover alert", "downgrade", dgID, "err", werr)
+	}
 }
 
 func (s *Service) notifyModelWatchAlert(ctx context.Context, e *Event) {
@@ -1287,9 +1348,14 @@ func (s *Service) notifyModelWatchAlert(ctx context.Context, e *Event) {
 		url = fmt.Sprintf("/agents/sessions/%d", sid)
 	}
 	title := "Model Watch alert"
-	if k, _ := e.Data["kind"].(string); k == "downgrade" {
+	switch k, _ := e.Data["kind"].(string); k {
+	case "downgrade":
 		title = "Model downgraded"
-	} else if k == "safety_block_disagreement" {
+	case "takeover_failed":
+		title = "Trusted-model takeover failed"
+	case "takeover_manual_required":
+		title = "Manual takeover required"
+	case "safety_block_disagreement":
 		title = "Provider safety block (Waypoint disagrees)"
 	}
 	s.notifyURL(ctx, e.UserID, e, NotifyModelWatch, title, strings.TrimSpace(e.New), url)
@@ -1397,7 +1463,13 @@ func isKnownPaidProprietaryModel(model string) bool {
 
 func (s *Service) runSafetyCrosscheck(ctx context.Context, id int64) {
 	cfg, err := s.modelWatch.Settings(ctx)
-	if err != nil || !cfg.SafetyCrosscheckEnabled {
+	if err != nil {
+		return
+	}
+	if !cfg.SafetyCrosscheckEnabled {
+		if serr := s.modelWatch.SaveSafetyCrosscheckSkipped(ctx, id, "safety crosscheck disabled in settings"); serr != nil {
+			s.log.WarnContext(ctx, "model watch: mark crosscheck skipped (disabled)", "id", id, "err", serr)
+		}
 		return
 	}
 	ev, err := s.modelWatch.GetSafetyEvent(ctx, id)
@@ -1405,10 +1477,20 @@ func (s *Service) runSafetyCrosscheck(ctx context.Context, id int64) {
 		return
 	}
 	if s.LLM == nil {
+		if serr := s.modelWatch.SaveSafetyCrosscheckSkipped(ctx, id, "no AI provider configured"); serr != nil {
+			s.log.WarnContext(ctx, "model watch: mark crosscheck skipped (no LLM)", "id", id, "err", serr)
+		}
 		return
 	}
 	chain, exclude, err := s.modelWatchChain(ctx, ev.Model, cfg.FreeOnly, cfg.CrossFamilyOnly)
 	if err != nil || len(chain) == 0 {
+		reason := "no trusted free cross-family auditor model available"
+		if err != nil {
+			reason = err.Error()
+		}
+		if serr := s.modelWatch.SaveSafetyCrosscheckSkipped(ctx, id, reason); serr != nil {
+			s.log.WarnContext(ctx, "model watch: mark crosscheck skipped (no chain)", "id", id, "err", serr)
+		}
 		return
 	}
 
@@ -1809,6 +1891,7 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverFailed, modelRaw, nil, "", nil, err.Error()); uerr != nil {
 			s.log.WarnContext(ctx, "model watch: update failed takeover model", "downgrade", dg.ID, "err", uerr)
 		}
+		s.emitTakeoverAlert(ctx, dg.ID, "takeover_failed", "Trusted-model takeover failed: "+err.Error())
 		return err
 	}
 
@@ -1821,6 +1904,7 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverManualRequired, spec.Raw, nil, "", nil, msg); uerr != nil {
 			s.log.WarnContext(ctx, "model watch: mark takeover manual_required (no cwd)", "downgrade", dg.ID, "err", uerr)
 		}
+		s.emitTakeoverAlert(ctx, dg.ID, "takeover_manual_required", msg)
 		return nil
 	}
 
@@ -1829,14 +1913,23 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 	prompt := s.buildTakeoverPrompt(ctx, dg, spec)
 
 	in := SessionJob{
-		Dir:         dir,
-		Prompt:      prompt,
-		Model:       spec.Model,
-		T3Provider:  spec.Provider,
-		Task:        dg.IssueKey,
-		Title:       fmt.Sprintf("Takeover %s (%s)", cmp(dg.IssueKey, dg.Repo), spec.Label),
-		Takeover:    true,
-		DowngradeID: dg.ID,
+		Dir:                 dir,
+		Prompt:              prompt,
+		Model:               spec.Model,
+		T3Provider:          spec.Provider,
+		Task:                dg.IssueKey,
+		Title:               fmt.Sprintf("Takeover %s (%s)", cmp(dg.IssueKey, dg.Repo), spec.Label),
+		Takeover:            true,
+		DowngradeID:         dg.ID,
+		TakeoverFromSession: dg.CLISessionID,
+		TakeoverDirective: &HookDowngradeDirective{
+			DowngradeID:   dg.ID,
+			FromModel:     dg.FromModel,
+			ToModel:       dg.ToModel,
+			Action:        modelwatch.ActionTakeover,
+			TakeoverModel: spec.Raw,
+			Reason:        dg.Reason,
+		},
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -1894,6 +1987,7 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverFailed, spec.Raw, nil, "", nil, err.Error()); uerr != nil {
 			s.log.WarnContext(ctx, "model watch: mark takeover failed", "downgrade", dg.ID, "err", uerr)
 		}
+		s.emitTakeoverAlert(ctx, dg.ID, "takeover_failed", "Trusted-model takeover enqueue failed: "+err.Error())
 		return err
 	}
 	jid := job.ID

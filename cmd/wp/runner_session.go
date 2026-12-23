@@ -33,9 +33,11 @@ type sessionJob struct {
 	Kickoff string `json:"kickoff"`
 	Title   string `json:"title"`
 	// T3Provider launches a T3 Code thread in Dir instead of `claude --bg` (WP-2694).
-	T3Provider  string `json:"t3_provider,omitempty"`
-	Takeover    bool   `json:"takeover,omitempty"`
-	DowngradeID int64  `json:"downgrade_id,omitempty"`
+	T3Provider          string                       `json:"t3_provider,omitempty"`
+	Takeover            bool                         `json:"takeover,omitempty"`
+	DowngradeID         int64                        `json:"downgrade_id,omitempty"`
+	TakeoverFromSession string                       `json:"takeover_from_session,omitempty"`
+	TakeoverDirective   *core.HookDowngradeDirective `json:"takeover_directive,omitempty"`
 }
 
 type messageJob struct {
@@ -84,6 +86,20 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 		return failed("no prompt")
 	}
 	if in.Takeover {
+		// Stop the original session locally on this machine BEFORE starting the
+		// replacement agent so live PreToolUse hooks and runner messages halt
+		// immediately instead of waiting for the next 30s pulse (WP-2694).
+		if strings.TrimSpace(in.TakeoverFromSession) != "" && p.c != nil {
+			dirv := in.TakeoverDirective
+			if dirv == nil {
+				dirv = &core.HookDowngradeDirective{
+					DowngradeID: in.DowngradeID,
+					Action:      "takeover",
+					Reason:      "Session stopped for trusted-model takeover",
+				}
+			}
+			p.c.saveDowngradeStop(strings.TrimSpace(in.TakeoverFromSession), dirv)
+		}
 		in.Prompt = enrichTakeoverPromptWithLocalGit(ctx, dir, in.Prompt)
 	}
 	if strings.TrimSpace(in.T3Provider) != "" {
@@ -91,6 +107,26 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	}
 	if c := p.cliInfo("claude"); c == nil {
 		return failed("Claude Code isn't installed on this runner")
+	}
+	// For Claude CLI takeovers, isolate the replacement session in its own git
+	// worktree built from the deterministic zero-LLM snapshot so two Claude
+	// sessions never write to the same working directory (WP-2694).
+	if in.Takeover {
+		snap, _ := prepareTakeoverWorktreeSnapshot(ctx, dir, in.DowngradeID)
+		if snap.projectRoot != "" && snap.snapshotRef != "" {
+			wtParent := filepath.Dir(snap.projectRoot)
+			wtDir := filepath.Join(wtParent, filepath.Base(snap.projectRoot)+"-"+snap.branchName)
+			worktreeBase := cmpStr(snap.snapshotBranch, snap.snapshotRef)
+			if _, werr := tidyGit(ctx, snap.projectRoot, "worktree", "add", "-b", snap.branchName, wtDir, worktreeBase); werr == nil {
+				dir = wtDir
+				if fileExists(filepath.Join(wtDir, autopilotSetupFile)) {
+					_ = runWorktreeSetup(ctx, run, wtDir, "", "claude")
+				}
+				if snap.snapshotBranch != "" {
+					_, _ = tidyGit(ctx, snap.projectRoot, "update-ref", "-d", "refs/heads/"+snap.snapshotBranch)
+				}
+			}
+		}
 	}
 	l := taskLaunch{bg: true, prompt: in.Prompt, model: in.Model, permissionMode: in.PermissionMode, effort: in.Effort, tasks: tasks, name: in.Name}
 	run.launch.forDir(dir).fill(&l)

@@ -735,3 +735,24 @@ func TestSafetyBlocksAndSilentDowngrades(t *testing.T) {
 		t.Errorf("model_mismatch block = %+v (ok=%v)", b, ok)
 	}
 }
+
+func TestParseSafetyBlocksDetectsConsecutiveModelDropWithoutRequestedModel(t *testing.T) {
+	lines := strings.Join([]string{
+		`{"type":"assistant","uuid":"u1","timestamp":"2026-12-23T01:00:00Z","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"text","text":"start"}]}}`,
+		`{"type":"assistant","uuid":"u2","isSidechain":true,"agentId":"sub-1","timestamp":"2026-12-23T01:00:01Z","message":{"id":"m2","model":"claude-haiku-5-5","content":[{"type":"text","text":"sidechain"}]}}`,
+		`{"type":"assistant","uuid":"u3","timestamp":"2026-12-23T01:00:02Z","message":{"id":"m3","model":"claude-opus-4-8","content":[{"type":"text","text":"silent drop"}]}}`,
+	}, "\n") + "\n"
+	res, err := Parse(strings.NewReader(lines), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mismatches []SafetyBlock
+	for _, sb := range res.SafetyBlocks {
+		if sb.Kind == "model_mismatch" {
+			mismatches = append(mismatches, sb)
+		}
+	}
+	if len(mismatches) != 1 || mismatches[0].RequestedModel != "claude-opus-5-6" || mismatches[0].Model != "claude-opus-4-8" {
+		t.Fatalf("expected 1 main-thread 5.6->4.8 model_mismatch (ignoring sidechain), got %+v", mismatches)
+	}
+}

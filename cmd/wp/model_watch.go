@@ -25,9 +25,17 @@ const (
 	downgradeStopFile    = "downgrade_stops.json"
 	downgradeCheckedFile = "downgrade_checked.json"
 	declaredModelFile    = "session_declared_models.json"
-	downgradeStopMaxAge  = 12 * time.Hour
-	downgradeCheckTTL    = 5 * time.Minute
-	safetyTailBytes      = 128 << 10
+	// Local stop/declared-model entries expire after 12h (longer than typical
+	// active sessions, bounded so stale crashes self-heal without manual cleanup).
+	downgradeStopMaxAge = 12 * time.Hour
+	// Backoff window for non-stopping or unreachable-server mismatch checks so
+	// PreToolUse hooks do not repeat synchronous HTTP calls on every tool call.
+	downgradeCheckTTL = 5 * time.Minute
+	// Bounded tail scan (~128 KiB covers the active turn without reading
+	// multi-megabyte session transcripts on every hook invocation).
+	safetyTailBytes            = 128 << 10
+	downgradeCheckHTTPTimeout  = 3 * time.Second
+	downgradeCheckNudgeTimeout = 1200 * time.Millisecond
 )
 
 type localDeclaredModel struct {
@@ -68,9 +76,11 @@ func (c *cli) saveDeclaredModel(sessionID, model, transcriptPath string) {
 	if p == "" {
 		return
 	}
-	if unlock, err := lockFile(p + ".lock"); err == nil {
-		defer unlock()
+	unlock, err := lockFile(p + ".lock")
+	if err != nil {
+		return
 	}
+	defer unlock()
 	m := map[string]localDeclaredModel{}
 	_ = readJSON(p, &m)
 	now := time.Now()
@@ -154,9 +164,11 @@ func (c *cli) saveDowngradeStop(sessionID string, dir *core.HookDowngradeDirecti
 	if p == "" {
 		return
 	}
-	if unlock, err := lockFile(p + ".lock"); err == nil {
-		defer unlock()
+	unlock, err := lockFile(p + ".lock")
+	if err != nil {
+		return
 	}
+	defer unlock()
 	m := map[string]localDowngradeStop{}
 	_ = readJSON(p, &m)
 	now := time.Now()
@@ -177,9 +189,11 @@ func (c *cli) clearDowngradeStop(sessionID string) {
 	if p == "" {
 		return
 	}
-	if unlock, err := lockFile(p + ".lock"); err == nil {
-		defer unlock()
+	unlock, err := lockFile(p + ".lock")
+	if err != nil {
+		return
 	}
+	defer unlock()
 	m := map[string]localDowngradeStop{}
 	if readJSON(p, &m) != nil {
 		return
@@ -199,9 +213,11 @@ func (c *cli) reconcileDowngradeStops(sentSessions []string, active map[string]c
 	if p == "" {
 		return
 	}
-	if unlock, err := lockFile(p + ".lock"); err == nil {
-		defer unlock()
+	unlock, err := lockFile(p + ".lock")
+	if err != nil {
+		return
 	}
+	defer unlock()
 	m := map[string]localDowngradeStop{}
 	_ = readJSON(p, &m)
 	now := time.Now()
@@ -250,9 +266,11 @@ func (c *cli) markDowngradePairChecked(key string) {
 	if p == "" || key == "" {
 		return
 	}
-	if unlock, err := lockFile(p + ".lock"); err == nil {
-		defer unlock()
+	unlock, err := lockFile(p + ".lock")
+	if err != nil {
+		return
 	}
+	defer unlock()
 	m := map[string]int64{}
 	_ = readJSON(p, &m)
 	now := time.Now()
@@ -290,9 +308,18 @@ func (c *cli) downgradeStopped(sessionID string) *core.HookDowngradeDirective {
 // immediately (zero I/O beyond the local file), or—if this is the main session
 // (agentID == "") and transcriptPath shows a brand-new mid-turn silent model
 // mismatch or model drop—synchronously reports it to Waypoint so a
-// stop/takeover policy halts the downgraded model BEFORE its first tool call
-// executes (WP-2694).
+// stop/takeover policy halts the downgraded model before guarded/nudged/gated
+// tool calls execute (Bash, Write, Edit, MultiEdit, NotebookEdit, Read,
+// Monitor, Agent, Task; WP-2694).
 func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath, agentID string) *core.HookDowngradeDirective {
+	return c.downgradeStoppedOrCheckTranscriptTimeout(sessionID, transcriptPath, agentID, downgradeCheckHTTPTimeout)
+}
+
+func (c *cli) downgradeStoppedOrCheckTranscriptNudge(sessionID, transcriptPath, agentID string) *core.HookDowngradeDirective {
+	return c.downgradeStoppedOrCheckTranscriptTimeout(sessionID, transcriptPath, agentID, downgradeCheckNudgeTimeout)
+}
+
+func (c *cli) downgradeStoppedOrCheckTranscriptTimeout(sessionID, transcriptPath, agentID string, httpTimeout time.Duration) *core.HookDowngradeDirective {
 	if d := c.downgradeStopped(sessionID); d != nil {
 		return d
 	}
@@ -337,10 +364,13 @@ func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath, agent
 		Source:         "transcript_mismatch_pretool",
 	}
 	origTimeout := c.hookTimeout
-	c.hookTimeout = 3 * time.Second
+	c.hookTimeout = httpTimeout
 	raw, err := c.call("POST", "/api/v1/sessions/hook", map[string]any{"events": []core.HookEvent{ev}})
 	c.hookTimeout = origTimeout
 	if err != nil {
+		// Back off briefly on unreachable/slow server so subsequent guarded
+		// PreToolUse hooks do not each block for up to 3s while offline.
+		c.markDowngradePairChecked(checkKey)
 		return nil
 	}
 	var res core.HookResult
@@ -1003,6 +1033,19 @@ func cmdModelWatchTakeover(c *cli, args []string) error {
 	}
 	if err != nil {
 		return err
+	}
+	// Persist the local stop immediately on this machine so any live hooks or
+	// runner messages for this session halt without waiting for the next pulse.
+	var dgLocal core.ModelWatchDowngradeEvent
+	if json.Unmarshal(raw, &dgLocal) == nil && dgLocal.CLISessionID != "" && dgLocal.StoppedSession {
+		c.saveDowngradeStop(dgLocal.CLISessionID, &core.HookDowngradeDirective{
+			DowngradeID:   dgLocal.ID,
+			FromModel:     dgLocal.FromModel,
+			ToModel:       dgLocal.ToModel,
+			Action:        dgLocal.PolicyAction,
+			TakeoverModel: dgLocal.TakeoverModel,
+			Reason:        dgLocal.Reason,
+		})
 	}
 	return c.emit(raw, func() string {
 		var dg core.ModelWatchDowngradeEvent

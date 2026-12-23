@@ -1271,3 +1271,107 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 		t.Fatalf("genuine recovery after stale outbox item in same batch failed to clear stop: res=%+v err=%v", resBatchRec, err)
 	}
 }
+
+func TestAudit5777CrosscheckSkippedTakeoverFailureAlertAndOrdering(t *testing.T) {
+	// 1. Safety crosscheck with no LLM configured marks crosscheck_status='skipped' instead of hanging 'pending' (5777.8).
+	e := newEnv(t)
+	e.s.LLM = nil
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event: "SessionStart", SessionID: "s-skip", Machine: "devbox", Cwd: "/repo/app", Model: "claude-opus-5-6",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event: "PermissionDenied", SessionID: "s-skip", Machine: "devbox", Cwd: "/repo/app", Model: "claude-opus-5-6",
+		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`), Reason: "policy block",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	var csStatus string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT crosscheck_status FROM model_safety_events ORDER BY id DESC LIMIT 1`).Scan(&csStatus); err != nil {
+		t.Fatal(err)
+	}
+	if csStatus != "skipped" {
+		t.Fatalf("crosscheck_status without LLM = %q, want skipped", csStatus)
+	}
+
+	// 2. Post-launch takeover runner job failure emits EvModelWatchAlert / notification (5777.4).
+	enabled := true
+	actionStop := modelwatch.ActionStop
+	mode := modelwatch.TriggerAnyDowngrade
+	if _, err := e.s.UpdateModelWatchUserPolicy(e.ctx, e.admin, ModelWatchUserPolicyPatch{
+		Enabled: &enabled, Action: &actionStop, TriggerMode: &mode,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resDG, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event: "PostModelSwitch", SessionID: "s-skip", Machine: "devbox", Cwd: "/repo/app",
+		FromModel: "claude-opus-5-6", Model: "claude-opus-4-8",
+	}})
+	if err != nil || resDG.DowngradeStop == nil {
+		t.Fatalf("expected downgrade stop: res=%+v err=%v", resDG, err)
+	}
+	jres, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, input, timeout, state, error, created_at) VALUES (?, 'session', '{}', 60, 'failed', 't3 failed to launch', ?)`,
+		e.admin.ID(), e.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := jres.LastInsertId()
+	if err := e.s.modelWatch.UpdateDowngradeTakeover(e.ctx, resDG.DowngradeStop.DowngradeID, modelwatch.TakeoverLaunching, "t3/antigravity/gemini-4-neon", &jobID, "", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	var beforeNotif int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM notifications WHERE user_id = ?`, e.admin.ID()).Scan(&beforeNotif); err != nil {
+		t.Fatal(err)
+	}
+	e.s.onModelWatchRunnerJobFinished(e.ctx, &Event{
+		Kind: EvRunnerJobFinished,
+		Data: map[string]any{"source": modelWatchTakeoverSource, "job": jobID, "state": "failed"},
+	})
+	e.s.Wait()
+	var afterNotif int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM notifications WHERE user_id = ?`, e.admin.ID()).Scan(&afterNotif); err != nil {
+		t.Fatal(err)
+	}
+	if afterNotif <= beforeNotif {
+		t.Fatalf("expected takeover failure to emit notification (before=%d after=%d)", beforeNotif, afterNotif)
+	}
+
+	// 3. Table-driven state-machine ordering invariants across start, downgrade, stale replay, recovery, and fresh drop (5777.17).
+	t0 := e.clockNow().Add(time.Hour)
+	steps := []struct {
+		name      string
+		at        time.Time
+		ev        HookEvent
+		wantStop  bool
+		wantModel string
+	}{
+		{"start_56", t0, HookEvent{Event: "SessionStart", SessionID: "sm-1", Machine: "m", Cwd: "/r", Model: "claude-opus-5-6"}, false, "claude-opus-5-6"},
+		{"drop_48", t0.Add(10 * time.Second), HookEvent{Event: "PostModelSwitch", SessionID: "sm-1", Machine: "m", Cwd: "/r", FromModel: "claude-opus-5-6", Model: "claude-opus-4-8"}, true, "claude-opus-4-8"},
+		{"stale_prompt_before_drop", t0.Add(5 * time.Second), HookEvent{Event: "UserPromptSubmit", SessionID: "sm-1", Machine: "m", Cwd: "/r", Model: "claude-opus-5-6", ActiveModel: "claude-opus-5-6"}, true, "claude-opus-4-8"},
+		{"recover_resume_56", t0.Add(20 * time.Second), HookEvent{Event: "SessionStart", Source: "resume", SessionID: "sm-1", Machine: "m", Cwd: "/r", Model: "claude-opus-5-6"}, false, "claude-opus-5-6"},
+		{"stop_with_weak_fallback", t0.Add(30 * time.Second), HookEvent{Event: "Stop", SessionID: "sm-1", Machine: "m", Cwd: "/r", Model: "claude-opus-4-8", ActiveModel: "claude-opus-5-6"}, false, "claude-opus-5-6"},
+		{"fresh_drop_same_bucket", t0.Add(40 * time.Second), HookEvent{Event: "PostModelSwitch", SessionID: "sm-1", Machine: "m", Cwd: "/r", Model: "claude-opus-4-8"}, true, "claude-opus-4-8"},
+	}
+	for _, st := range steps {
+		if st.at.After(e.clockNow()) {
+			e.setClock(st.at)
+		}
+		st.ev.At = st.at.UnixMilli()
+		res, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{st.ev})
+		if err != nil {
+			t.Fatalf("%s: err=%v", st.name, err)
+		}
+		if (res.DowngradeStop != nil) != st.wantStop {
+			t.Fatalf("%s: DowngradeStop=%v wantStop=%v", st.name, res.DowngradeStop != nil, st.wantStop)
+		}
+		var m string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model FROM agent_sessions WHERE cli_id = 'sm-1'`).Scan(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m != st.wantModel {
+			t.Fatalf("%s: model=%q want=%q", st.name, m, st.wantModel)
+		}
+	}
+}

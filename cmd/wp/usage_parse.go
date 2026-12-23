@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	trscript "git.jmann.me/claude/waypoint/internal/transcript"
 )
@@ -557,23 +558,24 @@ type usageParser struct {
 	st    *usageFileState
 	stats usageStats
 
-	msgs         map[string]*usageMsg
-	order        []string
-	calls        map[string]*usageOpenCall
-	done         map[string]bool
-	agyCalls     map[string]int // by Antigravity step: tool calls counted
-	agyCallOrder []string       // agyCalls' steps, as first read
-	tools        map[toolAccKey]*usageToolRow
-	refs         []usageRefusalRow
-	risky        []usageRiskyRow
-	safetyBlocks []usageSafetyBlockRow
-	safetySeen   map[string]bool
-	cli          map[usageCLIKey]int64
-	traceRows    map[int]usageTraceRow
-	traceTouched bool
-	comp         int64
-	first        int64
-	last         int64
+	msgs          map[string]*usageMsg
+	order         []string
+	calls         map[string]*usageOpenCall
+	done          map[string]bool
+	agyCalls      map[string]int // by Antigravity step: tool calls counted
+	agyCallOrder  []string       // agyCalls' steps, as first read
+	tools         map[toolAccKey]*usageToolRow
+	refs          []usageRefusalRow
+	risky         []usageRiskyRow
+	safetyBlocks  []usageSafetyBlockRow
+	safetySeen    map[string]bool
+	lastMainModel string
+	cli           map[usageCLIKey]int64
+	traceRows     map[int]usageTraceRow
+	traceTouched  bool
+	comp          int64
+	first         int64
+	last          int64
 }
 
 type toolAccKey struct {
@@ -769,6 +771,13 @@ func (p *usageParser) assistant(b []byte, l *rawLine) {
 	}
 	if reqModel := cleanModel(l.RequestedModel); reqModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(reqModel, model) {
 		p.addSafetyBlock(ts, "model_mismatch", model, reqModel, "requested "+reqModel+" served "+model, "")
+	} else if !l.Sidechain && model != "" && !strings.HasPrefix(model, "<") {
+		if p.lastMainModel != "" && !strings.EqualFold(p.lastMainModel, model) && modelwatch.AssessDowngrade(p.lastMainModel, model, "").IsDowngrade {
+			p.addSafetyBlock(ts, "model_mismatch", model, p.lastMainModel, "model dropped "+p.lastMainModel+" -> "+model, "")
+		}
+	}
+	if !l.Sidechain && model != "" && !strings.HasPrefix(model, "<") {
+		p.lastMainModel = model
 	}
 	if !bytes.Contains(b, markToolUse) {
 		return

@@ -96,6 +96,8 @@ var claudeHooks = []claudeHook{
 	{event: "PostCompact", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "ConfigChange", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "InstructionsLoaded", command: hookEvent, opts: hookOpts{async: true}},
+	// PostModelSwitch is synchronous (5s timeout) so stop/takeover downgrade
+	// policies can return StopTurn:true immediately on a model downgrade (WP-2694).
 	{event: "PostModelSwitch", command: hookEvent, opts: hookOpts{timeout: 5}},
 	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: "Bash|Read|Monitor", timeout: hookNudgeTimeout}},
 	{event: "PreToolUse", command: hookGate, opts: hookOpts{matcher: "Agent|Task", timeout: hookGateTimeout}},

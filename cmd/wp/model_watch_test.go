@@ -552,3 +552,107 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 		t.Fatalf("harnessModelEffort after fresh post-recovery 4.8 = %q, want claude-opus-4-8", m)
 	}
 }
+
+func TestAudit5777HelpersEvalHookEventAndUsageDrop(t *testing.T) {
+	// 1. usageParser detects consecutive main-thread model drop omitting requestedModel (5777.3)
+	//    while ignoring sidechain subagent models.
+	lines := strings.Join([]string{
+		`{"type":"assistant","uuid":"u1","timestamp":"2026-12-23T01:00:00Z","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"text","text":"start"}]}}`,
+		`{"type":"assistant","uuid":"u2","isSidechain":true,"timestamp":"2026-12-23T01:00:01Z","message":{"id":"m2","model":"claude-haiku-5-5","content":[{"type":"text","text":"subagent"}]}}`,
+		`{"type":"assistant","uuid":"u3","timestamp":"2026-12-23T01:00:02Z","message":{"id":"m3","model":"claude-opus-4-8","content":[{"type":"text","text":"silent drop"}]}}`,
+	}, "\n") + "\n"
+	st := &usageFileState{}
+	p := newUsageParser(usageFile{Session: "s-usage-drop"}, st)
+	for _, line := range strings.Split(strings.TrimSpace(lines), "\n") {
+		p.line([]byte(line))
+	}
+	var mismatches []usageSafetyBlockRow
+	for _, sb := range p.safetyBlocks {
+		if sb.Kind == "model_mismatch" {
+			mismatches = append(mismatches, sb)
+		}
+	}
+	if len(mismatches) != 1 || mismatches[0].RequestedModel != "claude-opus-5-6" || mismatches[0].Model != "claude-opus-4-8" {
+		t.Fatalf("usageParser consecutive model drop = %+v, want 1 (5.6->4.8)", mismatches)
+	}
+
+	// 2. saveDeclaredModel filters, clearDowngradeStop, and reconcileDowngradeStops add/remove (5777.18).
+	c := &cli{dir: t.TempDir()}
+	c.saveDeclaredModel("", "claude-opus-5-6", "")
+	c.saveDeclaredModel("s1", "", "")
+	c.saveDeclaredModel("s1", "auto", "")
+	c.saveDeclaredModel("s1", "<synthetic>", "")
+	if got := c.declaredModelFor("s1"); got != nil {
+		t.Fatalf("expected invalid declared models to be ignored, got %+v", got)
+	}
+	dir := core.HookDowngradeDirective{DowngradeID: 7, FromModel: "claude-opus-5-6", ToModel: "claude-opus-4-8", Action: "stop", Reason: "drop"}
+	c.reconcileDowngradeStops([]string{"s1"}, map[string]core.HookDowngradeDirective{"s1": dir})
+	if got := c.downgradeStopped("s1"); got == nil || got.DowngradeID != 7 {
+		t.Fatalf("reconcileDowngradeStops add failed: %+v", got)
+	}
+	c.clearDowngradeStop("s1")
+	if got := c.downgradeStopped("s1"); got != nil {
+		t.Fatalf("clearDowngradeStop failed: %+v", got)
+	}
+
+	// 3. evalHookEvent StopTurn on PostModelSwitch / UserPromptSubmit / Stop and
+	//    PermissionDenied ActiveModel gating on AgentID == "" (5777.9, 5777.19).
+	var gotEvents []sessionEvent
+	returnStop := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Events []sessionEvent `json:"events"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotEvents = append(gotEvents, body.Events...)
+		res := core.HookResult{Session: 1}
+		if returnStop {
+			res.DowngradeStop = &dir
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+	defer srv.Close()
+
+	c2 := &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}}
+	for _, evName := range []string{"PostModelSwitch", "UserPromptSubmit", "Stop"} {
+		rep, _ := evalHookEvent(c2, hookEventInput{
+			HookEventName: evName,
+			SessionID:     "s-eval",
+			ToModel:       "claude-opus-4-8",
+			FromModel:     "claude-opus-5-6",
+			Cwd:           t.TempDir(),
+		}, false)
+		if !rep.StopTurn || !strings.Contains(rep.StopReason, "claude-opus-4-8") {
+			t.Fatalf("evalHookEvent(%s) did not return StopTurn on DowngradeStop: %+v", evName, rep)
+		}
+	}
+	// PermissionDenied: parent gets declared ActiveModel; subagent leaves ActiveModel empty.
+	returnStop = false
+	c2.saveDeclaredModel("s-pd", "claude-opus-5-6", "")
+	gotEvents = nil
+	_, _ = evalHookEvent(c2, hookEventInput{HookEventName: "PermissionDenied", SessionID: "s-pd", ToolName: "Bash", Reason: "blocked"}, false)
+	_, _ = evalHookEvent(c2, hookEventInput{HookEventName: "PermissionDenied", SessionID: "s-pd", AgentID: "sub-1", Model: "claude-haiku-5-5", ToolName: "Bash", Reason: "blocked"}, false)
+	if len(gotEvents) != 2 || gotEvents[0].ActiveModel != "claude-opus-5-6" || gotEvents[1].ActiveModel != "" || gotEvents[1].AgentID != "sub-1" {
+		t.Fatalf("unexpected PermissionDenied events: %+v", gotEvents)
+	}
+
+	// 4. Failed server check caches backoff so subsequent PreToolUse calls do not repeat HTTP calls (5777.10).
+	var hits int
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+	trPath := filepath.Join(t.TempDir(), "fail-backoff.jsonl")
+	now := time.Now().UTC().Format(time.RFC3339)
+	_ = os.WriteFile(trPath, []byte(
+		`{"type":"assistant","uuid":"f1","timestamp":"`+now+`","message":{"id":"mf1","model":"claude-opus-5-6","content":[{"type":"text","text":"a"}]}}`+"\n"+
+			`{"type":"assistant","uuid":"f2","timestamp":"`+now+`","message":{"id":"mf2","model":"claude-opus-4-8","content":[{"type":"text","text":"b"}]}}`+"\n",
+	), 0o600)
+	c3 := &cli{dir: t.TempDir(), cfg: Config{Server: failSrv.URL, Token: "tok"}}
+	_ = c3.downgradeStoppedOrCheckTranscriptNudge("s-backoff", trPath, "")
+	_ = c3.downgradeStoppedOrCheckTranscriptNudge("s-backoff", trPath, "")
+	if hits != 1 {
+		t.Fatalf("expected failed mismatch check to be cached after 1 attempt, got %d hits", hits)
+	}
+}

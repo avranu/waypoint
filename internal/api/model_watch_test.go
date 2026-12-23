@@ -142,6 +142,25 @@ func TestModelWatchEndpointsAuthAndLifecycle(t *testing.T) {
 	if len(blocks) != 1 || blocks[0].HumanFeedback != "confirmed" {
 		t.Fatalf("expected 1 confirmed safety block for admin all=1, got %+v", blocks)
 	}
+	// Agent bearer token reading safety blocks must have sensitive command/prompt/response fields redacted (5777.20).
+	agentGetReq, _ := http.NewRequest("GET", ts.URL+"/api/v1/model-watch/safety-blocks?days=7", nil)
+	agentGetReq.Header.Set("Authorization", "Bearer "+memberTok)
+	agentGetReq.Header.Set("X-Waypoint-Agent", "claude")
+	agentGetResp, err := http.DefaultClient.Do(agentGetReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = agentGetResp.Body.Close() }()
+	if agentGetResp.StatusCode != http.StatusOK {
+		t.Fatalf("agent GET safety-blocks = %d", agentGetResp.StatusCode)
+	}
+	var agentBlocks []modelwatch.SafetyEvent
+	if err := json.NewDecoder(agentGetResp.Body).Decode(&agentBlocks); err != nil {
+		t.Fatal(err)
+	}
+	if len(agentBlocks) == 1 && (agentBlocks[0].CommandExcerpt != "" || agentBlocks[0].PromptExcerpt != "") {
+		t.Fatalf("expected agent GET safety-blocks to redact command/prompt excerpts, got %+v", agentBlocks[0])
+	}
 }
 
 func i64toa(n int64) string {
