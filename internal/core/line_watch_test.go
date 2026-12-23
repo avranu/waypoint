@@ -230,6 +230,9 @@ func (be *bsEnv) repoArmed(pr *PullRequest, login, waypointLogin string) {
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_by = NULL, author = ?, forge_author = ? WHERE id = ?`, login, login, pr.ID); err != nil {
 		be.t.Fatal(err)
 	}
+	fp := bsPR
+	fp.Author = login
+	be.fg.setPR(be.f, pr.Repo, fp, sampleDiff)
 	f, err := be.s.forgeByID(be.ctx, pr.ForgeID)
 	if err != nil {
 		be.t.Fatal(err)
