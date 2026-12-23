@@ -600,7 +600,7 @@ func (s *Service) recordRefusalSafetyEventTx(ctx context.Context, t *tx, actor *
 		CLISessionID:   x.CLIID,
 		Machine:        x.Machine,
 		Repo:           x.Repo,
-		Model:          cmp(ev.Model, x.Model),
+		Model:          cmp(strings.TrimSpace(ev.ActiveModel), cmp(strings.TrimSpace(ev.Model), x.Model)),
 		RequestedModel: ev.RequestedModel,
 		Source:         modelwatch.SourceHookPermissionDenied,
 		Tool:           ev.Tool,
@@ -669,7 +669,7 @@ func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *A
 			CLISessionID:    x.CLIID,
 			Machine:         x.Machine,
 			Repo:            x.Repo,
-			Model:           cmp(sig.Model, x.Model),
+			Model:           cmp(sig.Model, cmp(strings.TrimSpace(ev.ActiveModel), x.Model)),
 			RequestedModel:  sig.RequestedModel,
 			Source:          source,
 			Tool:            sig.Tool,
@@ -900,7 +900,25 @@ func (s *Service) checkModelDowngradeTx(ctx context.Context, t *tx, actor *Actor
 		issID = &v
 	}
 	sid := x.ID
-	dedupe := modelwatch.DedupeKey("dg", itoa64(x.ID), cmp(fromModel, requestedModel), toModel, itoa64(at/(10*60_000)))
+	// If this session already recovered from a stop/takeover downgrade AFTER `at`,
+	// any delayed/replayed downgrade event timestamped strictly before that
+	// recovery (e.g. UsageIngest or outbox retry) must not re-stop the session.
+	var recoveredAfter int64
+	if qerr := t.QueryRowContext(ctx, `SELECT count(*) FROM model_downgrades WHERE session_id = ? AND stopped_session = 0 AND policy_action IN ('stop', 'takeover') AND updated_at > ?`, x.ID, at).Scan(&recoveredAfter); qerr != nil {
+		s.log.WarnContext(ctx, "model watch: check post-recovery replay", "session", x.ID, "err", qerr)
+	}
+	if recoveredAfter > 0 {
+		return nil, nil
+	}
+	// Partition the 10-minute dedupe window by the count of previously cleared
+	// stop/takeover rows for this session at or before `at`: a genuinely fresh
+	// post-recovery downgrade in the same 10-minute bucket creates a new row and
+	// halts the session (WP-2694).
+	var clearedBefore int64
+	if qerr := t.QueryRowContext(ctx, `SELECT count(*) FROM model_downgrades WHERE session_id = ? AND stopped_session = 0 AND policy_action IN ('stop', 'takeover') AND updated_at <= ?`, x.ID, at).Scan(&clearedBefore); qerr != nil {
+		s.log.WarnContext(ctx, "model watch: count cleared downgrades", "session", x.ID, "err", qerr)
+	}
+	dedupe := modelwatch.DedupeKey("dg", itoa64(x.ID), cmp(fromModel, requestedModel), toModel, itoa64(at/(10*60_000)), itoa64(clearedBefore))
 	dgID, created, err := s.modelWatch.InsertDowngradeTx(ctx, t, modelwatch.DowngradeInsert{
 		UserID:         x.userID,
 		ProjectID:      projID,
@@ -1147,7 +1165,7 @@ func (s *Service) maybeEmitModelWatchAuditTx(ctx context.Context, t *tx, x *Agen
 		TriggerKind:          trigger,
 		TurnIndex:            turnCount,
 		TurnHash:             turnHash,
-		SubjectModel:         cmp(ev.Model, x.Model),
+		SubjectModel:         cmp(strings.TrimSpace(ev.ActiveModel), cmp(strings.TrimSpace(ev.Model), x.Model)),
 		CurrentMessage:       msg,
 		RecentCommands:       slices.Clone(ev.RecentCommands),
 		DeterministicSignals: detSigs,

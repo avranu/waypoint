@@ -2182,18 +2182,24 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
 	// model unless the session stopped without one, after that only a
 	// downgrade.
-	if evModel := strings.TrimSpace(ev.Model); strings.TrimSpace(ev.AgentID) == "" && evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
+	// Prefer ActiveModel (the current turn's active main-thread model) over
+	// ev.Model (which may carry WP-2228's full-transcript weakest-model fallback)
+	// so post-recovery Stop/PermissionDenied hooks do not regress x.Model back to
+	// a pre-recovery downgrade while recordObserved still retains the weaker
+	// historical model in session_observed for WP-2228 anti-spoofing (WP-2694).
+	if evModel := cmp(strings.TrimSpace(ev.ActiveModel), strings.TrimSpace(ev.Model)); strings.TrimSpace(ev.AgentID) == "" && evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
 		bareSwitch := ev.Event == "PostModelSwitch" && nonClaude
 		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || ev.Event == "Stop" || bareSwitch
 		switch {
 		case ev.Event == "PostModelSwitch" && !nonClaude:
-			// Claude Code's own /model switch: always the session's model now.
+			// Claude Code's own /model switch: always the session's model now,
+			// unless replayed late from an outbox (at < x.LastSeenAt).
 			// It can't raise the session's rank: rejecterModel takes the
 			// weakest model observed, the one switched from included
 			// (recordObserved).
-			allowModel = true
+			allowModel = created || at >= x.LastSeenAt.UnixMilli()
 		case ev.Event == "SessionStart" && (created || (!nonClaude && ev.Source == "resume")):
 			allowModel = true
 		case claim && x.Model != "" &&

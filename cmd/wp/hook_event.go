@@ -789,23 +789,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = hookModel
 		}
 		if in.AgentID == "" {
-			if in.Model != "" {
-				ev.ActiveModel = in.Model
-			} else if decl := c.declaredModelFor(in.SessionID); decl != nil {
-				// UserPromptSubmit fires BEFORE Claude Code makes the API call
-				// (and may fire right after appending the new user line, with no
-				// new assistant line yet). Honor the explicit model declared by
-				// SessionStart(--resume) or /model PostModelSwitch unless a new
-				// assistant turn after decl.Offset actually ran a different model.
-				_, _, latest := extractRecentTranscriptTurnDataAfter(in.TranscriptPath, true, nil, decl.Offset, decl.Model)
-				if latest == "" || strings.EqualFold(latest, decl.Model) {
+			ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
+			if in.Model == "" && ev.ActiveModel != "" {
+				if decl := c.declaredModelFor(in.SessionID); decl != nil && strings.EqualFold(ev.ActiveModel, decl.Model) {
 					ev.Model = decl.Model
-					ev.ActiveModel = decl.Model
-				} else {
-					ev.ActiveModel = latest
 				}
-			} else if _, _, latest := extractRecentTranscriptTurnDataFull(in.TranscriptPath, true, nil); latest != "" {
-				ev.ActiveModel = latest
 			}
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
@@ -864,6 +852,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	case "PermissionDenied":
 		if hookModel != "" {
 			ev.Model = hookModel
+		}
+		if in.AgentID == "" {
+			ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
 		}
 		ev.Tool, ev.ToolInput, ev.ToolUseID, ev.Reason = in.ToolName, in.ToolInput, in.ToolUseID, in.Reason
 		c.watchSession(in.SessionID)

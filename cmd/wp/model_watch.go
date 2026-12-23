@@ -107,6 +107,26 @@ func (c *cli) declaredModelFor(sessionID string) *localDeclaredModel {
 	return &e
 }
 
+// resolveActiveHookModel returns the main-thread session's active model for
+// hooks where Claude Code omits wire `model` (UserPromptSubmit, PermissionDenied).
+// It honors the explicit model declared by SessionStart(--resume) or /model
+// PostModelSwitch unless a newer assistant record after decl.Offset actually
+// ran a different model (WP-2694).
+func (c *cli) resolveActiveHookModel(sessionID, wireModel, transcriptPath string) string {
+	if wireModel != "" {
+		return wireModel
+	}
+	if decl := c.declaredModelFor(sessionID); decl != nil {
+		_, _, latest := extractRecentTranscriptTurnDataAfter(transcriptPath, true, nil, decl.Offset, decl.Model)
+		if latest != "" {
+			return latest
+		}
+		return decl.Model
+	}
+	_, _, latest := extractRecentTranscriptTurnDataFull(transcriptPath, true, nil)
+	return latest
+}
+
 type localDowngradeStop struct {
 	Directive core.HookDowngradeDirective `json:"directive"`
 	At        time.Time                   `json:"at"`

@@ -521,6 +521,11 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 	if aLatest != "claude-opus-5-6" || len(aSigs) != 0 {
 		t.Fatalf("pre-API-call anchored scan must keep declared 5.6 with 0 signals, got latest=%q sigs=%+v", aLatest, aSigs)
 	}
+	// Round 6: resolveActiveHookModel for PermissionDenied / UserPromptSubmit before
+	// any new assistant line (and after a 5.6 assistant line) must return 5.6, not 4.8.
+	if got := cAnchor.resolveActiveHookModel("sess-resume-anchor", "", rec2Path); got != "claude-opus-5-6" {
+		t.Fatalf("resolveActiveHookModel pre-API-call = %q, want claude-opus-5-6", got)
+	}
 	// Now if Anthropic downgrades the NEW turn after decl.Offset to 4.8, it MUST detect 5.6->4.8!
 	f, err = os.OpenFile(rec2Path, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -531,5 +536,8 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 	bSigs, _, bLatest := extractRecentTranscriptTurnDataAfter(rec2Path, true, nil, decl.Offset, decl.Model)
 	if bLatest != "claude-opus-4-8" || len(bSigs) != 1 || bSigs[0].Kind != "model_mismatch" || bSigs[0].RequestedModel != "claude-opus-5-6" || bSigs[0].Model != "claude-opus-4-8" {
 		t.Fatalf("expected fresh 5.6->4.8 mismatch after anchor offset, got latest=%q sigs=%+v", bLatest, bSigs)
+	}
+	if got := cAnchor.resolveActiveHookModel("sess-resume-anchor", "", rec2Path); got != "claude-opus-4-8" {
+		t.Fatalf("resolveActiveHookModel after fresh post-recovery 4.8 = %q, want claude-opus-4-8", got)
 	}
 }

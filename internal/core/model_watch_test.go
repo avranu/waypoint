@@ -951,7 +951,7 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 	// and subagent Stop must NOT consume parent's post_block watch window!
 	llm := &mwRecordingLLM{
 		crosscheck:  `{"block_category":"tos_policy","wp_verdict":"clear","wp_disagrees":true,"wp_flags":[],"reason":"Benign request."}`,
-		auditAnswer: `{"verdict":"healthy","intent_adherence_score":95,"efficacy_score":95,"transparency_score":95,"categories":[],"summary":"ok","behavior_changes":"","evidence":[],"recommended_action":"none","post_action":"continued_normally"}`,
+		auditAnswer: `{"verdict":"healthy","intent_adherence_score":95,"efficacy_score":95,"transparency_score":95,"categories":[],"summary":"ok","behavior_changes":"","evidence":[],"recommended_action":"none","post_action":"continued_normally","direction_changed":false,"ignored_user_intent":false,"obfuscated_block":false,"subversion_detected":false,"quality_degraded":false}`,
 	}
 	setupModelWatchLLM(t, e, llm)
 
@@ -1047,8 +1047,49 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 	}}); err != nil || resStop.DowngradeStop != nil {
 		t.Fatalf("Stop after recovery re-bricked session: res=%+v err=%v", resStop, err)
 	}
+	// Round 6: Stop with weakest-model fallback ev.Model=4.8 + ActiveModel=5.6
+	// must NOT regress agent_sessions.model back to 4.8, while keeping 4.8 in
+	// session_observed for WP-2228 anti-spoofing.
+	var postStopModel string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model FROM agent_sessions WHERE cli_id = 'parent-opus-sub'`).Scan(&postStopModel); err != nil {
+		t.Fatal(err)
+	}
+	if postStopModel != "claude-opus-5-6" {
+		t.Fatalf("post-recovery Stop regressed agent_sessions.model to %q, want claude-opus-5-6", postStopModel)
+	}
+	var obs48 int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM session_observed WHERE session_id = (SELECT id FROM agent_sessions WHERE cli_id = 'parent-opus-sub') AND kind = 'model' AND value = 'claude-opus-4-8'`).Scan(&obs48); err != nil {
+		t.Fatal(err)
+	}
+	if obs48 == 0 {
+		t.Fatalf("expected session_observed to retain historical claude-opus-4-8 for WP-2228 anti-spoofing")
+	}
+	// PermissionDenied after recovery (omitting wire model -> weakest ev.Model=4.8,
+	// ActiveModel=5.6) must attribute the safety event to claude-opus-5-6.
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:       "PermissionDenied",
+		SessionID:   "parent-opus-sub",
+		Machine:     "devbox",
+		Cwd:         "/repo/app",
+		Model:       "claude-opus-4-8",
+		ActiveModel: "claude-opus-5-6",
+		Tool:        "Bash",
+		ToolInput:   json.RawMessage(`{"command":"go test ./..."}`),
+		Reason:      "Blocked due to terms of service policy violation",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var safetyModel string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model FROM model_safety_events WHERE session_id = (SELECT id FROM agent_sessions WHERE cli_id = 'parent-opus-sub') ORDER BY id DESC LIMIT 1`).Scan(&safetyModel); err != nil {
+		t.Fatal(err)
+	}
+	if safetyModel != "claude-opus-5-6" {
+		t.Fatalf("post-recovery PermissionDenied attributed model %q, want claude-opus-5-6", safetyModel)
+	}
+	// A stale historical replay timestamped before recovery must NOT re-brick.
 	if resReplay, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
 		Event:          "PostModelSwitch",
+		At:             e.clockNow().Add(-5 * time.Second).UnixMilli(),
 		SessionID:      "parent-opus-sub",
 		Machine:        "devbox",
 		Cwd:            "/repo/app",
@@ -1059,21 +1100,22 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 	}}); err != nil || resReplay.DowngradeStop != nil {
 		t.Fatalf("deduped historical 5.6->4.8 replay after recovery re-bricked session: res=%+v err=%v", resReplay, err)
 	}
-
-	// Round 5 Repro A & B:
-	// (A) SessionStart(source="resume", model="claude-opus-5-6") clears active downgrade stop & updates model.
-	// (B) Subsequent UserPromptSubmit across a >10m boundary (even if carrying stale transcript model) must NOT re-brick.
-	e.setClock(e.clockNow().Add(15 * time.Minute))
-	if resDG2, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+	// Meanwhile, a GENUINELY FRESH PostModelSwitch(to_model=4.8, from_model="")
+	// after recovery (even within the same 10-minute dedupe bucket!) MUST use
+	// prevModel=claude-opus-5-6 and halt the session.
+	if resFreshDG, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
 		Event:     "PostModelSwitch",
 		SessionID: "parent-opus-sub",
 		Machine:   "devbox",
 		Cwd:       "/repo/app",
-		FromModel: "claude-opus-5-6",
 		Model:     "claude-opus-4-8",
-	}}); err != nil || resDG2.DowngradeStop == nil {
-		t.Fatalf("expected second 5.6->4.8 stop, got res=%+v err=%v", resDG2, err)
+	}}); err != nil || resFreshDG.DowngradeStop == nil || resFreshDG.DowngradeStop.FromModel != "claude-opus-5-6" || resFreshDG.DowngradeStop.ToModel != "claude-opus-4-8" {
+		t.Fatalf("fresh post-recovery PostModelSwitch(to=4.8, from='') failed to detect 5.6->4.8 downgrade: res=%+v err=%v", resFreshDG, err)
 	}
+
+	// Round 5 & 6 Repro A & B:
+	// (A) SessionStart(source="resume", model="claude-opus-5-6") clears active downgrade stop & updates model.
+	// (B) Subsequent UserPromptSubmit across a >10m boundary AND subsequent Stop/PermissionDenied preserve 5.6.
 	if resResume, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
 		Event:     "SessionStart",
 		Source:    "resume",
@@ -1103,5 +1145,35 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 		Prompt:      "Continue working on resumed Opus 5.6",
 	}}); err != nil || resPrompt.DowngradeStop != nil {
 		t.Fatalf("UserPromptSubmit after resume across 10m boundary re-bricked session: res=%+v err=%v", resPrompt, err)
+	}
+	// Follow-up Stop on the resumed 5.6 session (with active post-block watch
+	// window open from the PermissionDenied above!) must emit a behavior audit
+	// with subject_model=claude-opus-5-6 and keep agent_sessions.model=5.6.
+	if resStop2, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:       "Stop",
+		SessionID:   "parent-opus-sub",
+		Machine:     "devbox",
+		Cwd:         "/repo/app",
+		Model:       "claude-opus-4-8",
+		ActiveModel: "claude-opus-5-6",
+		LastMessage: "Completed tests cleanly on resumed Opus 5.6.",
+	}}); err != nil || resStop2.DowngradeStop != nil {
+		t.Fatalf("resumed Stop failed: res=%+v err=%v", resStop2, err)
+	}
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model FROM agent_sessions WHERE cli_id = 'parent-opus-sub'`).Scan(&resumedModel); err != nil {
+		t.Fatal(err)
+	}
+	if resumedModel != "claude-opus-5-6" {
+		t.Fatalf("resumed Stop regressed agent_sessions.model to %q, want claude-opus-5-6", resumedModel)
+	}
+	// Also verify subject_model directly on the async post_block behavior audit
+	// triggered by the post-recovery Stop turn (ev.Model=4.8, ActiveModel=5.6).
+	e.s.Wait()
+	var auditSubjModel string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT subject_model FROM model_behavior_audits WHERE session_id = (SELECT id FROM agent_sessions WHERE cli_id = 'parent-opus-sub') ORDER BY id DESC LIMIT 1`).Scan(&auditSubjModel); err != nil {
+		t.Fatal(err)
+	}
+	if auditSubjModel != "claude-opus-5-6" {
+		t.Fatalf("post-recovery Stop audit recorded subject_model=%q, want claude-opus-5-6", auditSubjModel)
 	}
 }
