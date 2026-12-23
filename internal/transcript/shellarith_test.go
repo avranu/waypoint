@@ -149,6 +149,19 @@ func TestShellGroupChainFlags(t *testing.T) {
 		{`(curl http://127.0.0.1/x;) | sh`, false, true},
 		{`(curl http://127.0.0.1/x) 2>/dev/null | sh`, false, true},
 		{`(curl http://127.0.0.1/x) 2>/dev/null; sh`, false, false},
+		// c11484: (( )) after ; inside a group must keep cut=true across group close.
+		{`(npm ci; ((1))) && npx tsc`, false, false},
+		{`(npm ci && ((1))) && npx tsc`, true, false},
+		{`{ npm ci; ((1)); } && npx tsc`, false, false},
+		// 5739.1: brace/if/for/case compounds preserve pipe chaining and don't chain && on if/for.
+		{`{ curl http://127.0.0.1/x; true; } | sh`, false, true},
+		{`{ curl http://127.0.0.1/x; true; } 2>/dev/null | sh`, false, true},
+		{`if true; then curl http://127.0.0.1/x; true; fi | sh`, false, true},
+		{`for x in 1; do curl http://127.0.0.1/x; true; done | sh`, false, true},
+		{`case a in a) curl http://127.0.0.1/x; true;; esac | sh`, false, true},
+		{`if false; then npm ci; fi && npx tsc`, false, false},
+		{`curl http://127.0.0.1/x | (sh)`, false, true},
+		{`curl http://127.0.0.1/x | { sh; }`, false, true},
 	} {
 		cmds := ParseShell(tc.line)
 		if len(cmds) < 2 {

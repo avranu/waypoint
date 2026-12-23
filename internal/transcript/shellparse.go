@@ -35,16 +35,17 @@ type ShellCmd struct {
 	// groups (arithEnd).
 	Cut bool
 
-	// Group is the innermost ( ) group the command stands in (nil at the top
-	// level of the line): a subshell, whose cd and variables end with it.
+	// Group is the innermost ( ) subshell or compound command ({ }, if, loop,
+	// case) the command stands in (nil at the top level of the line).
 	Group *ShellGroup
 }
 
-// ShellGroup is a ( ) group; Parent is the group around it. Groups nested
-// deeper than shellMaxGroups share the one outside them.
+// ShellGroup is a ( ) subshell or compound command; Parent is the group around
+// it. Groups nested deeper than shellMaxGroups share the one outside them.
 type ShellGroup struct {
-	Parent *ShellGroup
-	depth  int
+	Parent   *ShellGroup
+	Subshell bool // true for ( ), whose cd and variables end with it
+	depth    int
 }
 
 const shellMaxGroups = 64
@@ -88,7 +89,7 @@ func ParseShell(s string) []*ShellCmd {
 var shellKeywords = map[string]bool{"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true, "until": true, "!": true, "{": true, "}": true, "fi": true, "done": true, "esac": true}
 
 // compoundOpeners begin a compound command, or (!) a pipeline.
-var compoundOpeners = map[string]bool{"while": true, "until": true, "for": true, "select": true, "if": true, "{": true, "!": true}
+var compoundOpeners = map[string]bool{"while": true, "until": true, "for": true, "select": true, "if": true, "case": true, "{": true, "!": true}
 
 // beforeCompound says words are ones after which bash still reads a compound
 // command's keyword as one: time [-p] [--], coproc, function NAME. coproc NAME
@@ -154,29 +155,84 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	and := false
 	listStart := 0
 	inner := 0 // { } groups open inside ${ cmd; }
-	var groups []int
-	var groupStarts []int
+	type openGroup struct {
+		kind      byte // '(', '{', 'i' (if), 'l' (while/until/for/select), 'c' (case)
+		listStart int
+		outStart  int
+		outer     *ShellGroup
+	}
+	var stack []openGroup
 	var grp *ShellGroup
-	var outer []*ShellGroup
 	math := false        // a (( )) command was read, which cur holds no word of
-	closedGroup := false // a ( ) group just closed, so && / | after it still chains
+	closedGroup := false // a ( ) or { } group just closed, so && / | after it still chains
+	closedPipe := false  // any compound command just closed, so | after it still chains
 	cut := false         // a (( )) not joined by && stands between cur and the command before
+	hasPending := func() bool {
+		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || math
+	}
+	pushGroup := func(kind byte, subshell bool) {
+		stack = append(stack, openGroup{
+			kind:      kind,
+			listStart: listStart,
+			outStart:  len(out),
+			outer:     grp,
+		})
+		if grp == nil || grp.depth < shellMaxGroups {
+			d := 0
+			if grp != nil {
+				d = grp.depth
+			}
+			grp = &ShellGroup{Parent: grp, Subshell: subshell, depth: d + 1}
+		}
+		listStart = len(out)
+	}
+	popGroup := func(kind byte) bool {
+		idx := -1
+		for j := len(stack) - 1; j >= 0; j-- {
+			if stack[j].kind == kind {
+				idx = j
+				break
+			}
+			// A ')' inside a case statement closes a case pattern, not an outer '('.
+			if kind == '(' && stack[j].kind == 'c' {
+				break
+			}
+			// Never cross a '(' subshell boundary when closing a keyword compound.
+			if kind != '(' && stack[j].kind == '(' {
+				break
+			}
+		}
+		if idx < 0 {
+			return false
+		}
+		g0 := stack[idx]
+		stack = stack[:idx]
+		listStart = g0.listStart
+		grp = g0.outer
+		hasOut := len(out) > g0.outStart
+		closedPipe = hasOut
+		closedGroup = hasOut && (kind == '(' || kind == '{')
+		return true
+	}
 	flush := func(nextPipe bool) bool {
 		added := false
 		// A command of only an input redirect is kept too: $(< F) reads F.
 		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
 			groupRedir := closedGroup && len(cur.Words) == 0
-			cur.PipeIn = pipe || (groupRedir && nextPipe)
+			pipeRedir := closedPipe && len(cur.Words) == 0
+			cur.PipeIn = pipe || (pipeRedir && nextPipe)
 			cur.AndIn = (and || groupRedir) && !cut
 			cur.Group, cur.InLoop = grp, p.looped
 			out = append(out, cur)
-			pipe, and, cut, closedGroup, added = nextPipe, false, false, false, true
+			pipe, and, cut, closedGroup, closedPipe, added = nextPipe, false, false, false, false, true
 		} else if math {
 			// && and | follow it as any command; the && before it ends here.
 			cut = cut || !and && len(out) > 0
-			pipe, and, closedGroup, added = nextPipe, false, false, true
+			pipe, and, closedGroup, closedPipe, added = nextPipe, false, false, false, true
 		} else if closedGroup {
-			pipe, and, cut, closedGroup, added = nextPipe, false, false, false, true
+			pipe, and, closedGroup, closedPipe, added = nextPipe, false, false, false, true
+		} else if closedPipe {
+			pipe, and, closedPipe = nextPipe, false, false
 		} else if !nextPipe {
 			pipe = false
 		}
@@ -240,27 +296,17 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			math = true
 		case c == '(':
 			p.i++
-			flush(false)
-			groups = append(groups, listStart)
-			groupStarts = append(groupStarts, len(out))
-			outer = append(outer, grp)
-			if grp == nil || grp.depth < shellMaxGroups {
-				d := 0
-				if grp != nil {
-					d = grp.depth
-				}
-				grp = &ShellGroup{Parent: grp, depth: d + 1}
+			if hasPending() {
+				flush(false)
 			}
-			listStart = len(out)
+			pushGroup('(', true)
 		case c == ')':
 			p.i++
 			flush(false)
-			if n := len(groups); n > 0 {
-				listStart, groups = groups[n-1], groups[:n-1]
-				start := groupStarts[n-1]
-				groupStarts = groupStarts[:n-1]
-				grp, outer = outer[n-1], outer[:n-1]
-				closedGroup = len(out) > start
+			if popGroup('(') {
+				// closed a ( ) subshell
+			} else if len(stack) > 0 && stack[len(stack)-1].kind == 'c' {
+				// pattern delimiter inside a case statement, not the end of $(...)
 			} else if end == ')' {
 				return out
 			}
@@ -297,10 +343,40 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			}
 			if len(cur.Words) == 0 && !quoted {
 				switch w {
+				case "{":
+					if hasPending() {
+						flush(false)
+					}
+					pushGroup('{', false)
+				case "}":
+					flush(false)
+					popGroup('{')
+				case "if":
+					if hasPending() {
+						flush(false)
+					}
+					pushGroup('i', false)
+				case "fi":
+					flush(false)
+					popGroup('i')
 				case "while", "until", "for", "select":
+					if hasPending() {
+						flush(false)
+					}
+					pushGroup('l', false)
 					loops++
 				case "done":
+					flush(false)
+					popGroup('l')
 					loops = max(loops-1, 0)
+				case "case":
+					if hasPending() {
+						flush(false)
+					}
+					pushGroup('c', false)
+				case "esac":
+					flush(false)
+					popGroup('c')
 				}
 				p.looped = outerLoop || loops > 0
 				if shellKeywords[w] {

@@ -315,7 +315,9 @@ func shellParsed(parsed []*ShellCmd, cwd string, depth int, vars map[string]stri
 		}
 		var chain []*ShellGroup
 		for x := g.Group; x != nil; x = x.Parent {
-			chain = append(chain, x)
+			if x.Subshell {
+				chain = append(chain, x)
+			}
 		}
 		slices.Reverse(chain)
 		k := 0

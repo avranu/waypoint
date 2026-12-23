@@ -163,6 +163,13 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	if depth > guardMaxDepth {
 		return hit(ruleGuard, "shell nesting too deep for the guard to read", "…")
 	}
+	// Never inherit a caller's per-command argVars snapshot into a nested
+	// script (such as `eval` executing parsed commands in the current shell).
+	outerArgVars, outerHasArgVars := g.argVars, g.hasArgVars
+	g.argVars, g.hasArgVars = nil, false
+	defer func() {
+		g.argVars, g.hasArgVars = outerArgVars, outerHasArgVars
+	}()
 	type groupFrame struct {
 		group         *guardGroup
 		dir           string
@@ -185,12 +192,15 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
 			f := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			// A lockfile install inside ( ... ) changes the filesystem in that
-			// directory, so its installedDirs carry out while dir, lost and vars stay scoped.
-			g.dir, g.lost, g.vars = f.dir, f.lost, f.vars
-			g.installedDirs = mergeDirSet(f.installedDirs, g.installedDirs)
-			// Any fetch inside a ( ... ) subshell writes to the group's stdout,
-			// so a trailing command like `(curl URL; true) | sh` still pipes fetched content.
+			if f.group.Subshell {
+				// A lockfile install inside ( ... ) changes the filesystem in that
+				// directory, so its installedDirs carry out while dir, lost and vars stay scoped.
+				g.dir, g.lost, g.vars = f.dir, f.lost, f.vars
+				g.installedDirs = mergeDirSet(f.installedDirs, g.installedDirs)
+			}
+			// Any fetch inside a compound command writes to the group's stdout,
+			// so a trailing command like `{ curl URL; true; } | sh` or
+			// `(curl URL; true) | sh` still pipes fetched content.
 			if f.fetched {
 				fetch = true
 				if len(stack) > 0 {
@@ -199,7 +209,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			}
 		}
 	}
-	enterGroups := func(target *guardGroup) {
+	enterGroups := func(target *guardGroup, pipedFetch bool) {
 		var top *guardGroup
 		if len(stack) > 0 {
 			top = stack[len(stack)-1].group
@@ -212,13 +222,16 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			push = append(push, p)
 		}
 		for j := len(push) - 1; j >= 0; j-- {
-			stack = append(stack, groupFrame{
-				group:         push[j],
-				dir:           g.dir,
-				lost:          g.lost,
-				installedDirs: cloneDirSet(g.installedDirs),
-				vars:          cloneVars(g.vars),
-			})
+			frame := groupFrame{
+				group:   push[j],
+				fetched: pipedFetch,
+			}
+			if push[j].Subshell {
+				frame.dir, frame.lost = g.dir, g.lost
+				frame.installedDirs = cloneDirSet(g.installedDirs)
+				frame.vars = cloneVars(g.vars)
+			}
+			stack = append(stack, frame)
 		}
 	}
 	defer leaveGroups(nil)
@@ -244,7 +257,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			}
 			g.installedDirs = nil
 		}
-		enterGroups(c.Group)
+		enterGroups(c.Group, fetch && c.PipeIn)
 		for _, sub := range c.Subs {
 			if h := g.child(sub, depth+1); h != nil {
 				return h
@@ -305,10 +318,18 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		var savedVars map[string][]string
 		prevArgVars, prevHasArgVars := g.argVars, g.hasArgVars
 		scopedAssigns := len(rest) > 0 && len(assigns) > 0
+		evalScoped := scopedAssigns && name == "eval"
 		if scopedAssigns {
 			savedVars = cloneVars(g.vars)
-			g.argVars, g.hasArgVars = savedVars, true
-			g.recordAssigns(assigns, false)
+			if evalScoped {
+				// eval runs in the current shell: double-quoted args expand
+				// with outer vars while single-quoted args see the prefix
+				// assignments, so union both sets and keep eval's mutations.
+				g.recordAssigns(assigns, true)
+			} else {
+				g.argVars, g.hasArgVars = savedVars, true
+				g.recordAssigns(assigns, false)
+			}
 		} else if len(rest) == 0 && len(assigns) > 0 && !inSubshell {
 			g.recordAssigns(assigns, true)
 		}
@@ -341,7 +362,9 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			g.dir, g.lost = dirBefore, lostBefore
 		}
 		if scopedAssigns {
-			g.vars = savedVars
+			if !evalScoped || inChild || inSubshell {
+				g.vars = savedVars
+			}
 			g.argVars, g.hasArgVars = prevArgVars, prevHasArgVars
 		}
 		// After the restore: builtins like `IFS= read -r D` and `printf -v B`
@@ -2742,6 +2765,10 @@ func (g *guard) looseHit(name string, args []string) *guardHit {
 		if h := g.gitConfigEnvHit(); h != nil {
 			return h
 		}
+	case "tar":
+		if h := tarUnreadableDeleteHit(args); h != nil {
+			return h
+		}
 	}
 	switch name {
 	case "grep", "rg", "egrep", "fgrep", "ag", "echo", "printf", "git", "sed", "awk", "cat":
@@ -2764,9 +2791,7 @@ func (g *guard) looseHit(name string, args []string) *guardHit {
 // server or the repo's forge; or sending a change to one of the repo's
 // environments, whose hosts are otherwise fine to read from (WP-749).
 func (g *guard) downloadHit(name string, args []string) *guardHit {
-	switch name {
-	case "curl", "fetch", "wget", "aria2c", "http", "https", "xh":
-	default:
+	if !isFetcher(name) {
 		return nil
 	}
 	// An unquoted argument that expands to whitespace (or under a custom IFS)
@@ -2847,6 +2872,21 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 		if len(pos) > 0 {
 			urls = pos[:1]
 		}
+	case "lwp-request":
+		sc := scanArgs(args, "bticCpHmo")
+		if h := g.proxyValuesHit(name, sc.val["-p"], false, argOpen); h != nil {
+			return h
+		}
+		urls = sc.pos
+	case "lwp-download":
+		sc := scanArgs(args, "")
+		if len(sc.pos) > 0 {
+			urls = sc.pos[:1]
+		}
+	default:
+		// Any other registered fetcher checks every positional URL so
+		// fetchers and downloadHit never diverge.
+		urls = scanArgs(args, "").pos
 	}
 	for _, u := range urls {
 		if u == "" || strings.HasPrefix(u, "file://") {
@@ -2921,11 +2961,38 @@ func filterNonNullPaths(paths []string) []string {
 	return out
 }
 
+// stripServerVarPrefix trims a leading $WAYPOINT_SERVER / $WP_SERVER reference
+// (braced or unbraced, respecting variable-name boundaries) and reports whether
+// it matched.
+func stripServerVarPrefix(s string) (string, bool) {
+	for _, v := range []string{"${WAYPOINT_SERVER}", "${WP_SERVER}"} {
+		if rest, ok := strings.CutPrefix(s, v); ok {
+			return rest, true
+		}
+	}
+	for _, v := range []string{"$WAYPOINT_SERVER", "$WP_SERVER"} {
+		if rest, ok := strings.CutPrefix(s, v); ok && (rest == "" || !isShellVarChar(rest[0])) {
+			return rest, true
+		}
+	}
+	return s, false
+}
+
+// hasUnresolvedNonServerVar reports whether exp still contains a shell variable
+// or substitution other than a leading $WAYPOINT_SERVER / $WP_SERVER URL prefix.
+func hasUnresolvedNonServerVar(exp string) bool {
+	if rest, ok := stripServerVarPrefix(exp); ok && (rest == "" || rest[0] == '/' || rest[0] == '?' || rest[0] == '#' || rest[0] == ':') {
+		return strings.Contains(rest, "$") || strings.Contains(rest, subPlaceholder)
+	}
+	return strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
+}
+
 // expandFetchValues expands shell variables in a fetcher argument against the
 // outer shell's tracked vars (matching bash's argument-expansion order before
-// prefix assignments apply). Fails closed on overflow, truncation, custom IFS,
-// empty expansion, whitespace in expanded values (word-splitting/flag injection),
-// or unresolved variables inside unquoted arguments.
+// prefix assignments apply). Fails closed on overflow, truncation, custom IFS
+// (on unquoted arguments that bash word-splits), empty expansion, whitespace in
+// expanded values (word-splitting/flag injection), or unresolved non-server
+// variables inside unquoted arguments.
 func (g *guard) expandFetchValues(raw string, allowEmptyLiteral, unquoted bool) ([]string, bool) {
 	if !strings.Contains(raw, "$") && !strings.Contains(raw, subPlaceholder) {
 		if raw == "" && !allowEmptyLiteral {
@@ -2934,8 +3001,10 @@ func (g *guard) expandFetchValues(raw string, allowEmptyLiteral, unquoted bool) 
 		return []string{raw}, true
 	}
 	vars := g.cmdVars()
-	if _, hasIFS := vars["IFS"]; hasIFS {
-		return nil, false
+	if unquoted {
+		if _, hasIFS := vars["IFS"]; hasIFS {
+			return nil, false
+		}
 	}
 	if tooManyCandidates(raw, vars) {
 		return nil, false
@@ -2948,7 +3017,7 @@ func (g *guard) expandFetchValues(raw string, allowEmptyLiteral, unquoted bool) 
 		if exp == "" || strings.ContainsAny(exp, " \t\n\r") {
 			return nil, false
 		}
-		if unquoted && (strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)) {
+		if unquoted && hasUnresolvedNonServerVar(exp) {
 			return nil, false
 		}
 	}
@@ -3273,10 +3342,8 @@ func (g *guard) urlHost(raw string) string {
 	if i := strings.Index(r, "://"); i >= 0 {
 		r = r[i+3:]
 	}
-	for _, v := range []string{"$WAYPOINT_SERVER", "${WAYPOINT_SERVER}", "$WP_SERVER", "${WP_SERVER}"} {
-		if strings.HasPrefix(r, v) {
-			return g.server
-		}
+	if rest, ok := stripServerVarPrefix(r); ok && (rest == "" || rest[0] == '/' || rest[0] == '?' || rest[0] == '#' || rest[0] == ':') {
+		return g.server
 	}
 	if i := strings.IndexAny(r, "/?#"); i >= 0 {
 		r = r[:i]
@@ -3396,22 +3463,84 @@ func gitTagMutates(args []string) bool {
 	return pos > 0 && !listMode
 }
 
-// gitDangerousConfigHit reports a guard hit when key/vals configure a git
-// setting that executes arbitrary commands, loads external config, or moves hooks.
+// gitSafeConfigKeys is the strict allow-list of git config keys that never
+// execute commands, load external config files, reroute proxies/URLs, or
+// weaken repository hooks/credentials. Any key outside this allow-list (and
+// the value-checked keys in gitDangerousConfigHit) fails closed.
+var gitSafeConfigKeys = map[string]bool{
+	"user.name": true, "user.email": true, "user.signingkey": true, "user.useconfigonly": true,
+	"commit.gpgsign": true, "commit.verbose": true, "commit.cleanup": true, "commit.status": true,
+	"tag.gpgsign": true, "tag.sort": true, "tag.forcesignannotated": true,
+	"gpg.format":    true,
+	"core.autocrlf": true, "core.safecrlf": true, "core.eol": true, "core.filemode": true,
+	"core.quotepath": true, "core.ignorecase": true, "core.longpaths": true, "core.precomposeunicode": true,
+	"core.symlinks": true, "core.abbrev": true, "core.commentchar": true, "core.sparsecheckout": true,
+	"core.sparsecheckoutcone": true, "core.untrackedcache": true, "core.splitindex": true, "core.whitespace": true,
+	"core.compression": true, "core.loosecompression": true, "core.packedgitlimit": true, "core.bigfilethreshold": true,
+	"core.protectntfs": true, "core.protecthfs": true, "core.checkstat": true, "core.trustctime": true,
+	"core.fscache": true, "core.preloadindex": true, "core.logallrefupdates": true, "core.bare": true,
+	"core.repositoryformatversion": true, "core.ignorestat": true,
+	"diff.algorithm": true, "diff.renames": true, "diff.renamelimit": true, "diff.mnemonicprefix": true,
+	"diff.noprefix": true, "diff.colormoved": true, "diff.colormovedws": true, "diff.context": true,
+	"diff.interhunkcontext": true, "diff.statgraphwidth": true, "diff.submodule": true, "diff.wserrorhighlight": true,
+	"diff.indentheuristic": true, "diff.dirstat": true, "diff.wordregex": true, "diff.suppressblankempty": true,
+	"diff.srcprefix": true, "diff.dstprefix": true, "diff.relative": true,
+	"log.date": true, "log.decorate": true, "log.abbrevcommit": true, "log.follow": true,
+	"log.showsignature": true, "log.mailmap": true, "log.showroot": true, "log.graphcolors": true,
+	"log.excludedecoration": true,
+	"format.pretty":         true, "format.signoff": true, "format.numbered": true, "format.subjectprefix": true,
+	"format.thread": true, "format.coverletter": true, "format.to": true, "format.cc": true,
+	"format.suffix": true, "format.noprefix": true, "format.from": true, "format.notes": true,
+	"format.signature": true, "format.encodeemailheaders": true,
+	"merge.ff": true, "merge.conflictstyle": true, "merge.renormalize": true, "merge.renamelimit": true,
+	"merge.autostash": true, "merge.verifysignatures": true, "merge.stat": true, "merge.log": true,
+	"merge.verbosity": true, "merge.suppressdest": true, "merge.directoryrenames": true,
+	"rebase.autosquash": true, "rebase.autostash": true, "rebase.missingcommitscheck": true, "rebase.updaterefs": true,
+	"rebase.stat": true, "rebase.abbreviatecommands": true, "rebase.reschedulefailedexec": true,
+	"rebase.forkpoint": true, "rebase.backend": true,
+	"pull.rebase": true, "pull.ff": true, "pull.twohead": true,
+	"push.default": true, "push.autosetupremote": true, "push.followtags": true,
+	"push.recursesubmodules": true, "push.useforceifincludes": true,
+	"fetch.prune": true, "fetch.prunetags": true, "fetch.parallel": true, "fetch.recursesubmodules": true,
+	"fetch.output": true, "fetch.all": true, "fetch.showforcedupdates": true, "fetch.writecommitgraph": true,
+	"fetch.negotiationalgorithm": true,
+	"checkout.defaultremote":     true, "checkout.workers": true, "checkout.guess": true,
+	"branch.sort": true, "branch.autosetupmerge": true, "branch.autosetuprebase": true,
+	"status.short": true, "status.branch": true, "status.showuntrackedfiles": true, "status.relativepaths": true,
+	"status.aheadbehind": true, "status.submodulesummary": true, "status.showstash": true,
+	"status.renames": true, "status.renamelimit": true,
+	"init.defaultbranch": true,
+	"grep.linenumber":    true, "grep.extendedregexp": true, "grep.patterntype": true,
+	"grep.fallbacktonoindex": true, "grep.column": true, "grep.fullname": true, "grep.threads": true,
+	"rerere.enabled": true, "rerere.autoupdate": true,
+	"submodule.recurse": true, "submodule.fetchjobs": true, "submodule.active": true,
+	"gc.auto": true, "gc.autopacklimit": true, "gc.autodetach": true, "gc.writecommitgraph": true,
+	"pack.threads": true, "pack.window": true, "pack.depth": true, "pack.compression": true,
+	"pack.windowmemory": true, "pack.deltacachesize": true,
+	"index.threads": true, "index.version": true,
+	"feature.manyfiles": true, "feature.experimental": true,
+	"protocol.version": true,
+	"http.version":     true, "http.lowspeedlimit": true, "http.lowspeedtime": true, "http.postbuffer": true,
+	"http.maxrequests": true, "http.followredirects": true, "http.useragent": true,
+	"apply.whitespace": true, "apply.ignorewhitespace": true,
+	"am.threeway": true, "am.keepcr": true,
+	"blame.date": true, "blame.coloring": true, "blame.markunblamablelines": true, "blame.markignoredlines": true,
+	"clean.requireforce": true, "column.ui": true,
+	"stash.showpatch": true, "stash.showstat": true, "stash.showincludeuntracked": true,
+	"worktree.guessremote": true,
+	"i18n.commitencoding":  true, "i18n.logoutputencoding": true,
+}
+
+// gitDangerousConfigHit reports a guard hit unless key/vals match the strict
+// allow-list of harmless git settings (gitSafeConfigKeys, color.*, advice.*,
+// pretty.*, and value-checked core.fsmonitor, core.pager/pager.*,
+// core.editor/sequence.editor, empty credential.helper, and non-shell alias.*).
 func gitDangerousConfigHit(key string, vals []string, known bool, what string) *guardHit {
 	kl := strings.ToLower(strings.TrimSpace(key))
 	if kl == "" || strings.Contains(kl, "$") || strings.Contains(kl, subPlaceholder) {
 		return hit(ruleGuard, "configuring git with a key the guard can't read", "git", what)
 	}
-	disallowNonEmpty := func(reason string) *guardHit {
-		if !known || len(vals) == 0 {
-			return hit(ruleGuard, reason, "git", what)
-		}
-		for _, v := range vals {
-			if v == guardUnknownVal || strings.TrimSpace(v) != "" {
-				return hit(ruleGuard, reason, "git", what)
-			}
-		}
+	if gitSafeConfigKeys[kl] || strings.HasPrefix(kl, "color.") || strings.HasPrefix(kl, "advice.") || strings.HasPrefix(kl, "pretty.") {
 		return nil
 	}
 	switch {
@@ -3419,24 +3548,6 @@ func gitDangerousConfigHit(key string, vals []string, known bool, what string) *
 		return hit(ruleGuard, "moving git's hooks", "git", what)
 	case kl == "include.path" || (strings.HasPrefix(kl, "includeif.") && strings.HasSuffix(kl, ".path")):
 		return hit(ruleGuard, "loading external git config via "+key, "git", what)
-	case kl == "core.sshcommand",
-		kl == "core.askpass",
-		kl == "core.gitproxy",
-		kl == "diff.external",
-		kl == "interactive.difffilter",
-		kl == "uploadpack.packobjectshook",
-		kl == "sendemail.sendmailcmd",
-		kl == "web.browser",
-		kl == "gpg.program" || (strings.HasPrefix(kl, "gpg.") && strings.HasSuffix(kl, ".program")),
-		strings.HasPrefix(kl, "filter.") && (strings.HasSuffix(kl, ".clean") || strings.HasSuffix(kl, ".smudge") || strings.HasSuffix(kl, ".process")),
-		strings.HasPrefix(kl, "diff.") && (strings.HasSuffix(kl, ".textconv") || strings.HasSuffix(kl, ".command")),
-		strings.HasPrefix(kl, "merge.") && strings.HasSuffix(kl, ".driver"),
-		strings.HasPrefix(kl, "mergetool.") && strings.HasSuffix(kl, ".cmd"),
-		strings.HasPrefix(kl, "difftool.") && strings.HasSuffix(kl, ".cmd"),
-		strings.HasPrefix(kl, "browser.") && strings.HasSuffix(kl, ".cmd"),
-		strings.HasPrefix(kl, "man.") && strings.HasSuffix(kl, ".cmd"),
-		strings.HasPrefix(kl, "remote.") && (strings.HasSuffix(kl, ".uploadpack") || strings.HasSuffix(kl, ".receivepack")):
-		return disallowNonEmpty("running a command via git config " + key)
 	case kl == "core.fsmonitor":
 		if !known || len(vals) == 0 {
 			return hit(ruleGuard, "running a command via git config "+key, "git", what)
@@ -3448,6 +3559,7 @@ func gitDangerousConfigHit(key string, vals []string, known bool, what string) *
 				return hit(ruleGuard, "running a command via git config "+key, "git", what)
 			}
 		}
+		return nil
 	case kl == "core.pager" || strings.HasPrefix(kl, "pager."):
 		if !known || len(vals) == 0 {
 			return hit(ruleGuard, "running a command via git config "+key, "git", what)
@@ -3463,6 +3575,7 @@ func gitDangerousConfigHit(key string, vals []string, known bool, what string) *
 				return hit(ruleGuard, "running a command via git config "+key, "git", what)
 			}
 		}
+		return nil
 	case kl == "core.editor" || kl == "sequence.editor":
 		if !known || len(vals) == 0 {
 			return hit(ruleGuard, "running a command via git config "+key, "git", what)
@@ -3478,8 +3591,17 @@ func gitDangerousConfigHit(key string, vals []string, known bool, what string) *
 				return hit(ruleGuard, "running a command via git config "+key, "git", what)
 			}
 		}
+		return nil
 	case kl == "credential.helper" || (strings.HasPrefix(kl, "credential.") && strings.HasSuffix(kl, ".helper")):
-		return disallowNonEmpty("configuring a git credential helper")
+		if !known || len(vals) == 0 {
+			return hit(ruleGuard, "configuring a git credential helper", "git", what)
+		}
+		for _, v := range vals {
+			if v == guardUnknownVal || strings.TrimSpace(v) != "" {
+				return hit(ruleGuard, "configuring a git credential helper", "git", what)
+			}
+		}
+		return nil
 	case strings.HasPrefix(kl, "alias."):
 		if !known || len(vals) == 0 {
 			return hit(ruleGuard, "defining a shell git alias the guard can't read", "git", what)
@@ -3489,8 +3611,10 @@ func gitDangerousConfigHit(key string, vals []string, known bool, what string) *
 				return hit(ruleGuard, "running a shell command via git alias", "git", what)
 			}
 		}
+		return nil
+	default:
+		return hit(ruleGuard, "configuring git with a key the guard can't verify ("+key+")", "git", what)
 	}
-	return nil
 }
 
 type gitGlobalOpt struct {
@@ -4113,6 +4237,14 @@ func writeTargets(name string, args []string) []string {
 		return wgetWriteTargets(args)
 	case "http", "https", "xh":
 		return scanArgs(args, httpValShort, httpValLong...).values("-o", "--output")
+	case "lwp-download":
+		sc := scanArgs(args, "")
+		if len(sc.pos) >= 2 {
+			return sc.pos[1:2]
+		}
+		if len(sc.pos) == 1 {
+			return []string{"."}
+		}
 	case "kubectl":
 		return kubectlWriteTargets(args)
 	case "wp":
@@ -4122,14 +4254,23 @@ func writeTargets(name string, args []string) []string {
 	case "tar":
 		return tarWriteTargets(args)
 	case "unzip":
-		return scanArgs(args, "d").val["-d"]
+		sc := scanArgs(args, "d")
+		if sc.flags["-l"] || sc.flags["-t"] || sc.flags["-p"] || sc.flags["-v"] || sc.flags["-Z"] {
+			return nil
+		}
+		if dirs := sc.val["-d"]; len(dirs) > 0 {
+			return dirs
+		}
+		if len(sc.pos) > 0 {
+			return []string{"."}
+		}
 	}
 	return nil
 }
 
 // gitWriteTargets returns output files/directories written by read-style git
-// subcommands (`diff`/`log`/`show` `--output`, `archive -o/--output`, and
-// `format-patch -o/--output-directory`).
+// subcommands (`diff`/`log`/`show` `--output`, `archive -o/--output`,
+// `format-patch` `-o/--output-directory` or implicit cwd, and `bundle create`).
 func gitWriteTargets(args []string) []string {
 	opts, verb, subIdx := parseGitGlobals(args)
 	var chdirs []string
@@ -4172,12 +4313,18 @@ func gitWriteTargets(args []string) []string {
 			}
 		}
 	case "format-patch":
+		toStdout := false
+		help := false
 		for i := 0; i < len(subArgs); i++ {
 			a := subArgs[i]
 			if a == "--" {
 				break
 			}
 			switch {
+			case a == "--stdout":
+				toStdout = true
+			case a == "-h" || a == "--help":
+				help = true
 			case strings.HasPrefix(a, "--output-directory="):
 				_, v, _ := strings.Cut(a, "=")
 				rawTargets = append(rawTargets, v)
@@ -4186,6 +4333,16 @@ func gitWriteTargets(args []string) []string {
 				rawTargets = append(rawTargets, subArgs[i])
 			case strings.HasPrefix(a, "-o") && len(a) > 2:
 				rawTargets = append(rawTargets, a[2:])
+			}
+		}
+		if len(rawTargets) == 0 && !toStdout && !help {
+			rawTargets = append(rawTargets, ".")
+		}
+	case "bundle":
+		if len(subArgs) >= 2 && subArgs[0] == "create" {
+			sc := scanArgs(subArgs[1:], "", "--version")
+			if len(sc.pos) > 0 && sc.pos[0] != "-" {
+				rawTargets = append(rawTargets, sc.pos[0])
 			}
 		}
 	default:
@@ -4213,9 +4370,76 @@ func gitWriteTargets(args []string) []string {
 	return out
 }
 
+// tarUnreadableDeleteHit fails closed when `tar --remove-files` reads paths to
+// delete from `-T` / `--files-from` (or legacy cluster `T`), because the guard
+// cannot read the file list.
+func tarUnreadableDeleteHit(args []string) *guardHit {
+	removeFiles := false
+	hasFilesFrom := false
+	start := 0
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cluster := args[0]
+		if strings.ContainsRune(cluster, 'T') {
+			hasFilesFrom = true
+		}
+		argIdx := 1
+		for i := 0; i < len(cluster) && argIdx < len(args); i++ {
+			switch cluster[i] {
+			case 'f', 'C', 'b', 'T', 'X':
+				argIdx++
+			}
+		}
+		start = argIdx
+	}
+	for i := start; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		switch {
+		case a == "--remove-files":
+			removeFiles = true
+		case a == "-T" || a == "--files-from":
+			hasFilesFrom = true
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(a, "--files-from=") || (strings.HasPrefix(a, "-T") && len(a) > 2):
+			hasFilesFrom = true
+		case (a == "-C" || a == "--directory" || a == "-f" || a == "--file" || a == "-b" || a == "-X" || a == "--add-file") && i+1 < len(args):
+			i++
+		default:
+			if !strings.HasPrefix(a, "--") {
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 'T':
+						hasFilesFrom = true
+						if j+1 == len(a) && i+1 < len(args) {
+							i++
+						}
+						j = len(a)
+					case 'C', 'f', 'b', 'X':
+						if j+1 == len(a) && i+1 < len(args) {
+							i++
+						}
+						j = len(a)
+					}
+				}
+			}
+		}
+	}
+	if removeFiles && hasFilesFrom {
+		return hit(ruleGuard, "deleting files named in a list the guard can't read", "tar", "--remove-files -T")
+	}
+	return nil
+}
+
 // tarWriteTargets returns paths tar writes or deletes:
 //   - Archive outputs (-f/--file and legacy f, excluding "-") on create/append/update/catenate/delete.
-//   - Filesystem targets (-C/--directory and legacy C) on extract or unknown modes.
+//   - Filesystem targets (-C/--directory and legacy C, or "." when omitted) on extract or unknown modes.
 //   - Source directories and paths (resolved under preceding -C) whenever --remove-files is set.
 func tarWriteTargets(args []string) []string {
 	sc := scanArgs(args, "Cf", "--directory", "--file")
@@ -4227,6 +4451,7 @@ func tarWriteTargets(args []string) []string {
 	list := sc.flags["-t"] || sc.flags["--list"] || sc.flags["-d"] || sc.flags["--diff"] || sc.flags["--compare"]
 	extract := sc.flags["-x"] || sc.flags["--extract"] || sc.flags["--get"]
 	removeFiles := sc.flags["--remove-files"]
+	toStdout := sc.flags["-O"] || sc.flags["--to-stdout"]
 	var legacyFiles []string
 	var legacyDirs []string
 	legacyArgStart := 0
@@ -4235,6 +4460,7 @@ func tarWriteTargets(args []string) []string {
 		create = strings.ContainsAny(cluster, "cruA")
 		list = strings.ContainsAny(cluster, "td")
 		extract = strings.Contains(cluster, "x")
+		toStdout = toStdout || strings.Contains(cluster, "O")
 		argIdx := 1
 		for i := 0; i < len(cluster) && argIdx < len(args); i++ {
 			switch cluster[i] {
@@ -4250,6 +4476,9 @@ func tarWriteTargets(args []string) []string {
 		}
 		legacyArgStart = argIdx
 	}
+	if !create && !list && !extract && !removeFiles && (sc.flags["--version"] || sc.flags["--help"] || sc.flags["-?"]) {
+		return nil
+	}
 	var out []string
 	if create && !extract {
 		for _, f := range append(sc.values("-f", "--file"), legacyFiles...) {
@@ -4259,8 +4488,12 @@ func tarWriteTargets(args []string) []string {
 		}
 	}
 	allDirs := append(append(append([]string(nil), sc.val["-C"]...), sc.val["--directory"]...), legacyDirs...)
-	if extract || (!create && !list) {
-		out = append(out, allDirs...)
+	if (extract || (!create && !list)) && !toStdout {
+		if len(allDirs) == 0 {
+			out = append(out, ".")
+		} else {
+			out = append(out, allDirs...)
+		}
 	}
 	if removeFiles {
 		// --remove-files deletes every archived source path after adding it.
@@ -4268,6 +4501,16 @@ func tarWriteTargets(args []string) []string {
 		curDir := ""
 		if len(legacyDirs) > 0 {
 			curDir = legacyDirs[len(legacyDirs)-1]
+		}
+		addTarget := func(p string) {
+			if p == "" {
+				return
+			}
+			if curDir != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
+				out = append(out, filepath.Join(curDir, p))
+			} else {
+				out = append(out, p)
+			}
 		}
 		endOpts := false
 		for i := legacyArgStart; i < len(args); i++ {
@@ -4285,7 +4528,13 @@ func tarWriteTargets(args []string) []string {
 					_, curDir, _ = strings.Cut(a, "=")
 				case strings.HasPrefix(a, "-C") && len(a) > 2:
 					curDir = a[2:]
-				case (a == "-f" || a == "--file" || a == "-b" || a == "-T" || a == "-X") && i+1 < len(args):
+				case a == "--add-file" && i+1 < len(args):
+					i++
+					addTarget(args[i])
+				case strings.HasPrefix(a, "--add-file="):
+					_, p, _ := strings.Cut(a, "=")
+					addTarget(p)
+				case (a == "-f" || a == "--file" || a == "-b" || a == "-T" || a == "--files-from" || a == "-X") && i+1 < len(args):
 					i++
 				default:
 					// Short cluster ending in valued flag (e.g. -cf FILE, -C DIR).
@@ -4311,11 +4560,7 @@ func tarWriteTargets(args []string) []string {
 				}
 				continue
 			}
-			if curDir != "" && !filepath.IsAbs(a) && !strings.HasPrefix(a, "~") && !strings.HasPrefix(a, "$") {
-				out = append(out, filepath.Join(curDir, a))
-			} else {
-				out = append(out, a)
-			}
+			addTarget(a)
 		}
 	}
 	return out
