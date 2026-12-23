@@ -22,6 +22,18 @@ import (
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
+// Tool-loop and workspace inspection bounds for server-proxied helpers:
+//   - helperGatewayMaxTurns (10) & helperGatewayMaxToolCallsPerTurn (8) keep
+//     total messages <= 2 + 10*(1+8) + 2 = 94, safely inside
+//     core.GatewayHelperMaxMessages (160) while letting panel checks explore
+//     changed files and callers in parallel batches (5837.1, 5837.23).
+//   - helperGatewayMaxToolResultChars (16 KB) & helperGatewayMaxTotalToolChars
+//     (96 KB, ~24K tokens) mirror internal/core/llm_tools.go's per-call and
+//     aggregate context budgets scaled for full-checkout helpers.
+//   - File/grep/list caps (2 MB file, 400 lines/read, 1 MB/2000 files/60 grep
+//     matches, 200 list entries) bound CPU and memory on large repositories.
+//   - helperGatewayCallTimeout matches helperPanelEach (7m) so single slow
+//     reasoning turns are not cut off below the panel check budget (5837.2).
 const (
 	helperGatewayMaxTurns            = 10
 	helperGatewayMaxToolCallsPerTurn = 8
@@ -34,7 +46,12 @@ const (
 	helperGatewayMaxListEntries      = 200
 	helperGatewayMaxReadLines        = 400
 	helperGatewayDefaultReadLines    = 200
-	helperGatewayCallTimeout         = 5 * time.Minute
+	helperGatewayCallTimeout         = helperPanelEach
+)
+
+var (
+	errGatewayNoGateway = errors.New("waypoint server has no LLM gateway configured")
+	errGatewayCallLimit = errors.New("waypoint gateway helper call limit reached")
 )
 
 var helperUntrustedTagRE = lazyre.New(`(?i)</?untrusted(?:\s[^>]*)?>`)
@@ -105,6 +122,10 @@ var gatewayHelperToolSpecs = func() []json.RawMessage {
 	return out
 }()
 
+// helperGatewayRole maps a helper invocation to the server-enforced OpenLLMs
+// helper role. Matches openLLMsRouteAndBar (runner_helpers.go): stage-2 judges
+// and sonnet/opus-tiered panel check overrides map to "judge" so they receive
+// JudgeWeakest (elevatedAuditBar) instead of the Haiku floor bar (5837.8).
 func helperGatewayRole(model, schema string) string {
 	low := strings.ToLower(strings.TrimSpace(model))
 	switch {
@@ -456,6 +477,12 @@ func extractGatewayHelperJSON(text string) json.RawMessage {
 func (e *helperEnv) gatewayProxyRunModelMetrics(parent context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
 	route, bar := e.openLLMsRouteAndBar(model, schema)
 	role := helperGatewayRole(model, schema)
+	if e.gatewayUnavailable.Load() {
+		return helperCallResult{model: route}, errGatewayNoGateway
+	}
+	if e.gatewayBudgetHit.Load() {
+		return helperCallResult{model: route}, errGatewayCallLimit
+	}
 	if e.openLLMsBarExhausted(bar) {
 		return helperCallResult{model: route}, fmt.Errorf("waypoint gateway helper skipped: OpenLLMs limit or capability-bar (%s) exhaustion already reached in this job", bar)
 	}
@@ -522,14 +549,17 @@ func (e *helperEnv) gatewayProxyRunModelMetrics(parent context.Context, model, p
 	toolCallsCount := 0
 	turnsRun := 0
 	lastTool := ""
+	finalNudgeSent := false
 	nudgedJSON := false
 
 	for turn := 0; turn <= maxTurns; turn++ {
-		allowTools := !noTools && !nudgedJSON && turn < maxTurns && totalToolChars < helperGatewayMaxTotalToolChars
-		if !noTools && !nudgedJSON && turn == maxTurns {
+		msgRoom := len(messages)+1+helperGatewayMaxToolCallsPerTurn+2 <= core.GatewayHelperMaxMessages
+		allowTools := !noTools && root != nil && !nudgedJSON && turn < maxTurns && totalToolChars < helperGatewayMaxTotalToolChars && msgRoom
+		if !noTools && root != nil && !nudgedJSON && !allowTools && !finalNudgeSent {
+			finalNudgeSent = true
 			messages = append(messages, marshalMsg(map[string]any{
 				"role":    "user",
-				"content": "Tool call limit reached. Reply now with ONLY the final JSON object matching the required schema.",
+				"content": "Tool budget reached. Do not call any more tools. Reply now with ONLY the final JSON object matching the required schema.",
 			}))
 		}
 
@@ -590,6 +620,14 @@ func (e *helperEnv) gatewayProxyRunModelMetrics(parent context.Context, model, p
 			if msg == "" {
 				msg = fmt.Sprintf("HTTP %d", resp.HTTPStatus)
 			}
+			switch resp.ErrorKind {
+			case "no_gateway":
+				e.gatewayUnavailable.Store(true)
+				return helperCallResult{tokens: tokens, model: usedModel}, fmt.Errorf("%w: %s", errGatewayNoGateway, msg)
+			case "call_limit":
+				e.gatewayBudgetHit.Store(true)
+				return helperCallResult{tokens: tokens, model: usedModel}, fmt.Errorf("%w: %s", errGatewayCallLimit, msg)
+			}
 			gerr := fmt.Errorf("waypoint gateway helper (%s): %s", orStr(resp.ErrorKind, "error"), msg)
 			if resp.ErrorKind == "no_model_at_bar" || resp.ErrorKind == "quota" || isOpenLLMsExhaustionError(gerr) {
 				e.noteOpenLLMsBarFailure(bar)
@@ -602,23 +640,33 @@ func (e *helperEnv) gatewayProxyRunModelMetrics(parent context.Context, model, p
 				e.noteOpenLLMsBarSuccess(bar)
 				return helperCallResult{out: structured, tokens: tokens, model: usedModel}, nil
 			}
-			if !noTools && !nudgedJSON && turn < maxTurns && strings.TrimSpace(resp.Content) != "" {
+			if !noTools && !nudgedJSON && turn < maxTurns && len(messages)+2 <= core.GatewayHelperMaxMessages {
 				nudgedJSON = true
-				messages = append(messages,
-					marshalMsg(map[string]any{"role": "assistant", "content": resp.Content}),
-					marshalMsg(map[string]any{"role": "user", "content": "Reply now with ONLY a valid JSON object matching the required schema (no extra prose)."}),
-				)
+				if strings.TrimSpace(resp.Content) != "" {
+					messages = append(messages, marshalMsg(map[string]any{"role": "assistant", "content": resp.Content}))
+				}
+				messages = append(messages, marshalMsg(map[string]any{
+					"role":    "user",
+					"content": "Tools are unavailable for this turn. Reply now with ONLY a valid JSON object matching the required schema (no tool calls and no extra prose).",
+				}))
 				continue
 			}
 			return helperCallResult{tokens: tokens, model: usedModel}, errors.New("waypoint gateway helper answered no JSON")
 		}
 
-		tcMsgs := make([]map[string]any, 0, len(resp.ToolCalls))
-		for i, tc := range resp.ToolCalls {
+		// Cap both the assistant tool_calls list and tool responses together so
+		// every assistant tool_call has a matching tool message and total
+		// message count stays strictly inside core.GatewayHelperMaxMessages (5837.1).
+		execCalls := resp.ToolCalls
+		if len(execCalls) > helperGatewayMaxToolCallsPerTurn {
+			execCalls = execCalls[:helperGatewayMaxToolCallsPerTurn]
+		}
+		tcMsgs := make([]map[string]any, 0, len(execCalls))
+		for i, tc := range execCalls {
 			id := strings.TrimSpace(tc.ID)
 			if id == "" {
 				id = fmt.Sprintf("call_%d_%d", turn, i)
-				resp.ToolCalls[i].ID = id
+				execCalls[i].ID = id
 			}
 			args := strings.TrimSpace(tc.Arguments)
 			if args == "" {
@@ -639,14 +687,11 @@ func (e *helperEnv) gatewayProxyRunModelMetrics(parent context.Context, model, p
 		}
 		messages = append(messages, marshalMsg(asst))
 
-		for i, tc := range resp.ToolCalls {
+		for _, tc := range execCalls {
 			var out string
-			switch {
-			case i >= helperGatewayMaxToolCallsPerTurn:
-				out = "Skipped: too many tool calls in one turn."
-			case totalToolChars >= helperGatewayMaxTotalToolChars:
+			if totalToolChars >= helperGatewayMaxTotalToolChars {
 				out = "Tool output budget reached; stop calling tools and emit the final JSON answer."
-			default:
+			} else {
 				args := json.RawMessage(tc.Arguments)
 				if len(strings.TrimSpace(tc.Arguments)) == 0 {
 					args = json.RawMessage("{}")

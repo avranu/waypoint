@@ -21,13 +21,20 @@ const (
 	// sent by a runner to POST /api/v1/runner/jobs/{id}/gateway/chat (WP-2742).
 	GatewayHelperChatBodyMax = 4 << 20
 
-	gatewayHelperMaxMessages    = 64
+	// GatewayHelperMaxMessages bounds the OpenAI messages slice accepted by the
+	// helper proxy. Shared with cmd/wp so a 10-turn helper loop with up to 8
+	// batched tool calls per turn (2 + 10*9 + 2 = 94 messages) stays well under
+	// the cap with headroom for final JSON nudges (5837.1).
+	GatewayHelperMaxMessages = 160
+
 	gatewayHelperMaxTools       = 16
-	gatewayHelperMaxCallsPerJob = 400
+	gatewayHelperMaxCallsPerJob = 600
 	gatewayHelperDefaultTokens  = 8192
 	gatewayHelperMinTokens      = 256
 	gatewayHelperMaxTokens      = 16384
-	gatewayHelperCallTimeout    = 5 * time.Minute
+	// gatewayHelperCallTimeout matches cmd/wp's helperPanelEach (7m) so slow
+	// OpenLLMs reasoning turns are not cut off below the panel check budget (5837.2).
+	gatewayHelperCallTimeout = 7 * time.Minute
 )
 
 // GatewayHelperChatRequest is one turn of a runner's provider-agnostic audit
@@ -81,7 +88,7 @@ func helperHasOpenLLMsFallback(h *AuditHelpers) bool {
 }
 
 func helperAllowsGatewayProxy(h *AuditHelpers) bool {
-	return h != nil && (h.CLI == GatewayCLI || h.FallbackCLI == GatewayCLI || h.FallbackCLI == helperFallbackCLI)
+	return h != nil && (h.CLI == GatewayCLI || helperHasOpenLLMsFallback(h))
 }
 
 // openLLMsHelperReady reports whether online runner r can run OpenLLMs audit
@@ -127,12 +134,13 @@ func (s *Service) hasGatewayHelpersQ(ctx context.Context, q queryer) bool {
 }
 
 func (s *Service) gatewayHelperProvider(ctx context.Context) (gatewayHelperChatLLM, *AIProvider, []string, string, string) {
-	cl, ok := s.LLM.(gatewayHelperChatLLM)
-	if !ok {
-		return nil, nil, nil, "", "no LLM gateway is set up on this Waypoint"
-	}
 	pid := s.gatewayID(ctx)
 	if pid == 0 {
+		return nil, nil, nil, "", "no LLM gateway is set up on this Waypoint"
+	}
+	cl, ok := s.LLM.(gatewayHelperChatLLM)
+	if !ok {
+		s.log.WarnContext(ctx, "LLM gateway is configured but Service.LLM does not implement gatewayHelperChatLLM")
 		return nil, nil, nil, "", "no LLM gateway is set up on this Waypoint"
 	}
 	p, err := s.aiProvider(ctx, pid)
@@ -201,8 +209,8 @@ func validateGatewayHelperChatRequest(req GatewayHelperChatRequest) error {
 	default:
 		return kernel.Invalid("helper role %q must be panel, judge, read, verify, or combine", req.Role)
 	}
-	if len(req.Messages) == 0 || len(req.Messages) > gatewayHelperMaxMessages {
-		return kernel.Invalid("messages must contain between 1 and %d items", gatewayHelperMaxMessages)
+	if len(req.Messages) == 0 || len(req.Messages) > GatewayHelperMaxMessages {
+		return kernel.Invalid("messages must contain between 1 and %d items", GatewayHelperMaxMessages)
 	}
 	for i, raw := range req.Messages {
 		var obj map[string]json.RawMessage
@@ -302,7 +310,11 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 		}, nil
 	}
 	if !s.reserveGatewayHelperCall(jobID) {
-		return nil, kernel.Invalid("job %d exceeded the helper proxy call limit (%d)", jobID, gatewayHelperMaxCallsPerJob)
+		return &GatewayHelperChatResponse{
+			HTTPStatus: http.StatusTooManyRequests,
+			ErrorKind:  "call_limit",
+			Error:      fmt.Sprintf("job %d exceeded the helper proxy call limit (%d)", jobID, gatewayHelperMaxCallsPerJob),
+		}, nil
 	}
 
 	model, bar := gatewayHelperRouteAndBar(req.Role, j.in.Helpers, exts, defaultModel)

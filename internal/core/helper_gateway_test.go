@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -407,12 +408,16 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 		t.Fatal("invalid message role accepted")
 	}
 
-	// 7. Per-job call cap enforced and cleaned up on finish.
+	// 7. Per-job call cap returns structured call_limit error and is cleaned up on finish.
 	be.s.runners.mu.Lock()
 	be.s.runners.gatewayHelperCalls[job.ID] = gatewayHelperMaxCallsPerJob
 	be.s.runners.mu.Unlock()
-	if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}}); err == nil || !strings.Contains(err.Error(), "call limit") {
-		t.Fatalf("at call limit err = %v, want call limit error", err)
+	capResp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}})
+	if err != nil {
+		t.Fatalf("at call limit err = %v, want structured call_limit response", err)
+	}
+	if capResp.ErrorKind != "call_limit" || capResp.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("at call limit resp = %+v, want error_kind=call_limit status=429", capResp)
 	}
 
 	if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, job.ID, RunnerFinish{State: "done"}); err != nil {
@@ -426,5 +431,193 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 	}
 	if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}}); err == nil {
 		t.Fatal("finished job allowed GatewayHelperChat")
+	}
+}
+
+// TestGatewayHelperChatLimitsClampsAndErrors proves:
+//   - Multi-turn batched helper conversations up to GatewayHelperMaxMessages (e.g. 92 messages)
+//     succeed, while empty or >GatewayHelperMaxMessages, >16 tools, bad tool_choice, and
+//     invalid response_format are rejected (5837.1, 5837.4).
+//   - max_tokens defaults to 8192 and clamps to [256, 16384] (5837.4).
+//   - Upstream 429, 502, deadline exceeded, and transport failures map cleanly to
+//     rate_limit, upstream_error, timeout, and unreachable (5837.4).
+//   - no_gateway returns ErrorKind="no_gateway" without incrementing per-job call count (5837.4).
+func TestGatewayHelperChatLimitsClampsAndErrors(t *testing.T) {
+	be := newBabysitEnv(t)
+
+	var mu sync.Mutex
+	var lastMaxTokens int
+	upstreamMode := "ok"
+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		lastMaxTokens = body.MaxTokens
+		mode := upstreamMode
+		mu.Unlock()
+
+		switch mode {
+		case "ok":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(servedModelHeader, "deepseek/deepseek-v4.1-flash")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"leads\":[]}"}}]}`)
+		case "rate_limit":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"slow down"}}`)
+		case "upstream_502":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `bad gateway`)
+		case "slow":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}))
+	defer gw.Close()
+	setupHelperGateway(t, be.s, gw.URL, "olm_limits_key", GatewayExtensions)
+
+	yes := true
+	chiron, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "chiron-limits",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayHelpers},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+	rawIn, _ := json.Marshal(AgentJob{
+		CLI: "cursor", Model: "grok-4.7", Prompt: "Audit", Repo: "https://git.example.com/me/app.git",
+		Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: be.admin.User.ID, Input: rawIn, Source: auditSource, SourceID: 101, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: chiron.ID, Wait: &zero}); err != nil || w.Job == nil {
+		t.Fatalf("poll = %+v, %v", w, err)
+	}
+
+	userMsg := json.RawMessage(`{"role":"user","content":"hi"}`)
+	// 1. 92 messages (10 turns of 8 batched tool calls) MUST be accepted (5837.1).
+	msgs92 := make([]json.RawMessage, 92)
+	for i := range msgs92 {
+		msgs92[i] = userMsg
+	}
+	if resp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: msgs92}); err != nil || resp.ErrorKind != "" {
+		t.Fatalf("92 messages failed: resp=%+v err=%v", resp, err)
+	}
+
+	// 2. Validation bounds: empty messages, >max messages, >16 tools, bad tool_choice, non-object response_format.
+	if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel"}); err == nil {
+		t.Fatal("empty messages accepted")
+	}
+	tooManyMsgs := make([]json.RawMessage, GatewayHelperMaxMessages+1)
+	for i := range tooManyMsgs {
+		tooManyMsgs[i] = userMsg
+	}
+	if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: tooManyMsgs}); err == nil {
+		t.Fatal("over-limit messages accepted")
+	}
+	tooManyTools := make([]json.RawMessage, gatewayHelperMaxTools+1)
+	for i := range tooManyTools {
+		tooManyTools[i] = json.RawMessage(`{"type":"function"}`)
+	}
+	if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}, Tools: tooManyTools}); err == nil {
+		t.Fatal("over-limit tools accepted")
+	}
+	if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}, ToolChoice: "required"}); err == nil {
+		t.Fatal("invalid tool_choice accepted")
+	}
+	if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}, ResponseFormat: json.RawMessage(`"bad"`)}); err == nil {
+		t.Fatal("non-object response_format accepted")
+	}
+
+	// 3. max_tokens default and clamps.
+	for _, tc := range []struct {
+		in   int
+		want int
+	}{
+		{0, gatewayHelperDefaultTokens},
+		{10, gatewayHelperMinTokens},
+		{99999, gatewayHelperMaxTokens},
+	} {
+		if _, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}, MaxTokens: tc.in}); err != nil {
+			t.Fatalf("max_tokens=%d err: %v", tc.in, err)
+		}
+		mu.Lock()
+		gotMax := lastMaxTokens
+		mu.Unlock()
+		if gotMax != tc.want {
+			t.Errorf("max_tokens(%d) sent %d, want %d", tc.in, gotMax, tc.want)
+		}
+	}
+
+	// 4. Error-kind mappings: rate_limit (429), upstream_error (502), timeout, unreachable.
+	mu.Lock()
+	upstreamMode = "rate_limit"
+	mu.Unlock()
+	if r429, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}}); err != nil || r429.ErrorKind != "rate_limit" || r429.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("429 mapping = %+v, %v", r429, err)
+	}
+	mu.Lock()
+	upstreamMode = "upstream_502"
+	mu.Unlock()
+	if r502, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}}); err != nil || r502.ErrorKind != "upstream_error" || r502.HTTPStatus != http.StatusBadGateway {
+		t.Fatalf("502 mapping = %+v, %v", r502, err)
+	}
+	mu.Lock()
+	upstreamMode = "slow"
+	mu.Unlock()
+	tctx, cancel := context.WithTimeout(be.ctx, 80*time.Millisecond)
+	defer cancel()
+	if rTO, err := be.s.GatewayHelperChat(tctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}}); err != nil || rTO.ErrorKind != "timeout" {
+		t.Fatalf("timeout mapping = %+v, %v", rTO, err)
+	}
+
+	// Unreachable gateway -> ErrorKind="unreachable".
+	gw.Close()
+	if rUnreach, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}}); err != nil || rUnreach.ErrorKind != "unreachable" {
+		t.Fatalf("unreachable mapping = %+v, %v", rUnreach, err)
+	}
+
+	// 5. no_gateway early return must NOT increment per-job call counter.
+	beNoGW := newBabysitEnv(t)
+	chiron2, err := beNoGW.s.RegisterRunner(beNoGW.ctx, beNoGW.admin, RunnerRegistration{
+		Name:     "chiron-nogw-call",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayHelpers},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := beNoGW.s.EnqueueRunnerJob(beNoGW.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: beNoGW.admin.User.ID, Input: rawIn, Source: auditSource, SourceID: 102, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, err := beNoGW.s.RunnerPoll(beNoGW.ctx, beNoGW.admin, RunnerPoll{Runner: chiron2.ID, Wait: &zero}); err != nil || w.Job == nil {
+		t.Fatalf("poll2 = %+v, %v", w, err)
+	}
+	noGWResp, err := beNoGW.s.GatewayHelperChat(beNoGW.ctx, beNoGW.admin, job2.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}})
+	if err != nil || noGWResp.ErrorKind != "no_gateway" || noGWResp.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("no_gateway resp = %+v, %v", noGWResp, err)
+	}
+	beNoGW.s.runners.mu.Lock()
+	calls2 := beNoGW.s.runners.gatewayHelperCalls[job2.ID]
+	beNoGW.s.runners.mu.Unlock()
+	if calls2 != 0 {
+		t.Fatalf("no_gateway incremented call counter to %d, want 0", calls2)
 	}
 }
