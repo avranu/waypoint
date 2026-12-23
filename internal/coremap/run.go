@@ -7,7 +7,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+)
+
+// The files TestNoNewUpwardReferences reads, as paths from the repository root.
+const (
+	defaultDir    = "internal/core"
+	defaultGroups = "internal/coremap/groups.txt"
+	defaultUpward = "internal/coremap/upward.txt"
 )
 
 // Run is the command: it parses args, type-checks the package once and writes
@@ -17,8 +25,8 @@ import (
 func Run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("coremap", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dir := fs.String("dir", "internal/core", "the package `directory` to map")
-	groupsFile := fs.String("groups", "internal/coremap/groups.txt", "the grouping `file`")
+	dir := fs.String("dir", defaultDir, "the package `directory` to map")
+	groupsFile := fs.String("groups", defaultGroups, "the grouping `file`")
 	asJSON := fs.Bool("json", false, "write JSON instead of text")
 	top := fs.Int("top", 5, "how many of the heaviest upward edges the report lists")
 	edge := fs.String("edge", "", "list every reference on the edge `A>B` (groups)")
@@ -27,12 +35,18 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	suggest := fs.Bool("suggest-order", false, "order the groups to reduce upward references (kernel first) and report under that order")
 	affinity := fs.Bool("affinity", false, "list each group with the groups it exchanges the most references with")
 	perFile := fs.Bool("per-file", false, "make every file its own group, in the suggested order (file-level affinity and order)")
+	writeUpward := fs.Bool("write-upward", false, "write the group pairs that refer upward to -upward and print nothing else")
+	upward := fs.String("upward", defaultUpward, "the baseline `file` -write-upward writes")
 	minGroups := fs.Int("min-groups", 10, "the group count -kernel-candidates needs")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	writesDefaultBaseline := *writeUpward && samePath(*upward, defaultUpward)
+	if writesDefaultBaseline && (!samePath(*dir, defaultDir) || !samePath(*groupsFile, defaultGroups)) {
+		return fmt.Errorf("-write-upward writes %s from %s and %s, the ones TestNoNewUpwardReferences reads: for another -dir or -groups, name another -upward", defaultUpward, defaultDir, defaultGroups)
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
@@ -74,6 +88,10 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	}
 	if len(a.kernel) == 0 {
 		fmt.Fprintf(stderr, "coremap: warning: no file is in a %q group: nothing is pinned first or counted apart\n", kernelGroup)
+	}
+
+	if *writeUpward {
+		return writeBaseline(*upward, a, *suggest || *perFile, writesDefaultBaseline, stderr)
 	}
 
 	enc := json.NewEncoder(stdout)
@@ -133,4 +151,23 @@ func Run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%d type errors: the map is incomplete", ld.TypeErrors)
 	}
 	return nil
+}
+
+func samePath(a, b string) bool {
+	return canonicalPath(a) == canonicalPath(b)
+}
+
+func canonicalPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	// The file may not exist yet (first -write-upward): resolve its parent dir.
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(abs))
+	}
+	return abs
 }
