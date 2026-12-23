@@ -1326,6 +1326,10 @@ func TestBabysitSelfHealsFalseCarryWithoutFindingsAndAllBranches(t *testing.T) {
 				VALUES (%d, %d, 'review', '7506dec3333', 'skipped', 'Same change as cabc3a0, already reviewed: No issues found', %d, %d)`,
 				be.p.ID, pr.ID, be.s.nowMS(), be.s.nowMS()))
 			be.start(be.pr(7))
+			// Babysitting armed it. Armed, passing CI lets the false carry's
+			// sign-off merge it, racing the step that clears the carry: a step
+			// that reads "merged" ends the babysit without looking.
+			be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = NULL WHERE id = %d`, pr.ID))
 			be.ci("7506dec3333", CheckSuccess)
 			be.step()
 			prNow := be.pr(7)
