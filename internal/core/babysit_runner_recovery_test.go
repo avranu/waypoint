@@ -199,11 +199,6 @@ func TestBabysitRunnerUnavailableDiagnostics(t *testing.T) {
 func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
-	// Make `claude` a non-agent, non-member forge mapping here so PR #9 tests
-	// explicit opt-in refusal before step 3 registers `svcbot` as an agent account.
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forge_people SET user_id = ?, person_only = 1 WHERE forge_id = ? AND login = 'claude' COLLATE NOCASE`, be.admin.User.ID, be.f.ID); err != nil {
-		t.Fatal(err)
-	}
 
 	// PR #9: in-repo PR authored by Forgejo service account `claude` with NO
 	// pr.Agent trailer (like waypoint#691), and `claude` is NOT in project_members.
@@ -576,9 +571,6 @@ func TestBabysitGateRetryWaitHandsOverAfterGrace(t *testing.T) {
 func TestBabysitOptInNotStampedOnOthersRunner(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline() // admin owns a Claude runner
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forge_people SET user_id = ?, person_only = 1 WHERE forge_id = ? AND login = 'claude' COLLATE NOCASE`, be.admin.User.ID, be.f.ID); err != nil {
-		t.Fatal(err)
-	}
 
 	eve := be.user("eve", false)
 	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, eve.User.Username, "editor"); err != nil {

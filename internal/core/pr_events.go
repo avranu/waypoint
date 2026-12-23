@@ -2,6 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -41,12 +44,63 @@ func (c *httpForgeClient) TokenLogin(ctx context.Context, f *Forge) (string, err
 type botLogin struct {
 	token, login string
 	at           time.Time
+	stale        bool
 }
 
 // tokenLoginKey: one cached login per forge and token kind.
 type tokenLoginKey struct {
 	forge int64
 	bot   bool
+}
+
+const tokenLoginSettingPrefix = "forge_token_login:"
+
+func tokenLoginSettingKey(forgeID int64, bot bool) string {
+	kind := "own"
+	if bot {
+		kind = "bot"
+	}
+	return fmt.Sprintf("%s%d:%s", tokenLoginSettingPrefix, forgeID, kind)
+}
+
+func tokenLoginDigest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:16])
+}
+
+// loadTokenLogin reads the last verified forge login persisted for (f.ID, bot)
+// if and only if its stored token digest matches token. Never trusts the
+// forge's mirror account or a different token's cached login (audit 5799.1).
+func (s *Service) loadTokenLogin(ctx context.Context, f *Forge, bot bool, token string) string {
+	if s == nil || s.db == nil || s.db.R == nil || f == nil || f.ID == 0 || token == "" {
+		return ""
+	}
+	var raw string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, tokenLoginSettingKey(f.ID, bot)).Scan(&raw); err != nil {
+		return ""
+	}
+	digest, login, ok := strings.Cut(raw, ":")
+	if !ok || digest != tokenLoginDigest(token) {
+		return ""
+	}
+	login = strings.TrimSpace(login)
+	if login == "" || isMirrorAccount(f, login) {
+		return ""
+	}
+	return login
+}
+
+// saveTokenLogin persists a verified forge login bound to a digest of token so
+// server restarts during a transient forge outage still recognize Waypoint's
+// real forge account without guessing synthetic authors (audit 5799.1).
+func (s *Service) saveTokenLogin(ctx context.Context, f *Forge, bot bool, token, login string) {
+	login = strings.TrimSpace(login)
+	if s == nil || s.db == nil || s.db.W == nil || f == nil || f.ID == 0 || token == "" || login == "" || isMirrorAccount(f, login) {
+		return
+	}
+	val := tokenLoginDigest(token) + ":" + login
+	_, _ = s.db.W.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		tokenLoginSettingKey(f.ID, bot), val)
 }
 
 // forgeBotLogin is the account the forge's bots post as: its bot token's,
@@ -70,14 +124,24 @@ func (s *Service) tokenLogin(ctx context.Context, f *Forge, bot bool) string {
 		return ""
 	}
 	key := tokenLoginKey{f.ID, bot}
+	settingBot := bot && f.botToken != ""
 	var prevLogin string
 	if v, ok := s.botLogins.Load(key); ok {
 		if b := v.(botLogin); b.token == tf.token {
-			if s.now().Sub(b.at) < time.Hour || (b.login != "" && s.now().Sub(b.at) < 24*time.Hour) {
+			ttl := 24 * time.Hour
+			if b.login == "" || b.stale {
+				ttl = time.Hour
+			}
+			if s.now().Sub(b.at) < ttl {
 				return b.login
 			}
 			prevLogin = b.login
 		}
+	}
+	persisted := ""
+	if prevLogin == "" {
+		persisted = s.loadTokenLogin(ctx, f, settingBot, tf.token)
+		prevLogin = persisted
 	}
 	who, ok := s.Forges.(ForgeWhoAmI)
 	if !ok {
@@ -88,12 +152,15 @@ func (s *Service) tokenLogin(ctx context.Context, f *Forge, bot bool) string {
 		s.log.WarnContext(ctx, "read the account of a forge token", "forge", f.Name, "bot", bot, "err", err)
 		if ctx.Err() == nil {
 			// Preserve a previously verified login for the same token across
-			// transient TokenLogin failures (audit 5780.6).
-			s.botLogins.Store(key, botLogin{token: tf.token, login: prevLogin, at: s.now()})
+			// transient TokenLogin failures (audit 5780.6, 5799.1).
+			s.botLogins.Store(key, botLogin{token: tf.token, login: prevLogin, at: s.now(), stale: prevLogin != ""})
 		}
 		return prevLogin
 	}
 	s.botLogins.Store(key, botLogin{token: tf.token, login: login, at: s.now()})
+	if login != "" && !isMirrorAccount(f, login) && login != persisted {
+		s.saveTokenLogin(ctx, f, settingBot, tf.token, login)
+	}
 	return login
 }
 
@@ -110,38 +177,22 @@ type posters struct {
 }
 
 // waypointPosters are the accounts Waypoint posts as on f; none on a forge
-// with no token, where it posts nothing. A token whose account can't be read
-// falls back only to DB-verified bot_findings authors on the same forge (never
-// arbitrary authors); unknown accounts still count as a person's. The forge's
-// MirrorAccount is always excluded: it is a relay transport, never a Waypoint
-// author (WP-2707, audit 5780.6).
+// with no token, where it posts nothing. Only verified token logins (in-memory
+// or token-hash-bound persisted TokenLogin results) are trusted — never
+// synthetic review_comments authors like "waypoint" and never f.MirrorAccount
+// (WP-2707, audit 5780.6, 5799.1).
 func (s *Service) waypointPosters(ctx context.Context, f *Forge) posters {
 	var p posters
 	if f == nil {
 		return p
 	}
 	p.mirror = strings.TrimSpace(f.MirrorAccount)
-	hasToken := f.token != "" || f.botToken != ""
 	for _, bot := range []bool{false, true} {
 		if (bot && f.botToken == "") || (!bot && f.token == "") {
 			continue
 		}
-		if l := s.tokenLogin(ctx, f, bot); l != "" && !isMirrorAccount(f, l) {
+		if l := s.tokenLogin(ctx, f, bot); l != "" && !isMirrorAccount(f, l) && !p.ours(l) {
 			p.logins = append(p.logins, l)
-		}
-	}
-	if len(p.logins) == 0 && hasToken && f.ID != 0 && s != nil && s.db != nil {
-		if rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT rc.author FROM review_comments rc
-			JOIN pull_requests pr ON pr.id = rc.pr_id
-			WHERE pr.forge_id = ? AND rc.finding_id IS NOT NULL AND rc.author != ''
-			LIMIT 5`, f.ID); err == nil {
-			for rows.Next() {
-				var l string
-				if rows.Scan(&l) == nil && l != "" && !isMirrorAccount(f, l) {
-					p.logins = append(p.logins, l)
-				}
-			}
-			rows.Close()
 		}
 	}
 	return p
@@ -197,12 +248,6 @@ func (p posters) isOwn(id, author string) bool {
 // account Waypoint posts as posted it.
 func (p posters) botText(author, body string) bool {
 	return isBotText(body) && p.ours(author)
-}
-
-// waypointText says whether body carries a Waypoint marker (<!-- waypoint)
-// AND was posted by one of Waypoint's own non-mirror accounts (WP-2707).
-func (p posters) waypointText(author, body string) bool {
-	return isWaypointText(body) && p.ours(author)
 }
 
 // waypointComment says whether a comment carries a Waypoint marker AND was

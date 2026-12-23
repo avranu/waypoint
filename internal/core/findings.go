@@ -56,7 +56,7 @@ var findingMarkerRE = lazyre.New(`<!-- waypoint-finding run=(\d+) n=(\d+) -->`)
 
 // isWaypointText checks whether body carries a Waypoint HTML comment marker.
 // Callers making security or attribution decisions MUST pair this with author
-// verification via posters.waypointText(author, body) (WP-2707).
+// verification via posters.waypointComment(id, author, body) (WP-2707).
 func isWaypointText(body string) bool { return strings.Contains(body, "<!-- waypoint") }
 
 // isPersonComment: a person wrote it, not a bot or Waypoint (verified against
@@ -66,16 +66,17 @@ func isPersonComment(c ThreadComment, ours posters) bool {
 }
 
 // threadPosters augments ours with the root author of a DB-verified Waypoint
-// finding thread when TokenLogin could not resolve Waypoint's forge login
-// (audit 5780.6). Because bot_findings rows are created only by Waypoint,
-// th.Comments[0].Author is Waypoint's own forge account while other commenters
-// remain untrusted.
+// finding thread (audit 5780.6, 5799.1). Because bot_findings rows and their
+// comment_id are recorded only by Waypoint, when root.ID == fnd.commentID,
+// root.Author is Waypoint's own forge account for that thread even when
+// TokenLogin failed (partially or completely) while other commenters remain
+// untrusted.
 func threadPosters(th ReviewThread, fnd *findingRow, ours posters) posters {
-	if len(ours.logins) > 0 || len(th.Comments) == 0 {
+	if fnd == nil || fnd.commentID == "" || len(th.Comments) == 0 {
 		return ours
 	}
 	root := th.Comments[0]
-	if fnd != nil && fnd.commentID != "" && root.ID != "" && root.ID != fnd.commentID {
+	if root.ID != fnd.commentID {
 		return ours
 	}
 	return ours.withLogin(root.Author)
@@ -1238,8 +1239,16 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 		severity   string
 		isFinding  bool
 	}
+	findingThreads := map[string]bool{}
+	findingRoots := map[string]bool{}
 	var earlier []prior
 	for _, f := range findings {
+		if f.threadID != "" {
+			findingThreads[f.threadID] = true
+		}
+		if f.commentID != "" {
+			findingRoots[f.commentID] = true
+		}
 		if f.State != FindingFixed {
 			line := 0
 			if f.Line != nil {
@@ -1251,11 +1260,11 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 	var ours posters
 	if pr, perr := s.prByID(ctx, s.db.R, prID); perr == nil && pr != nil {
 		if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
-			ours = s.waypointPosters(ctx, f)
+			ours = s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, prID))
 		}
 	}
 	for _, th := range threads {
-		if th.Resolved || len(th.Comments) == 0 || ours.waypointText(th.root().Author, th.root().Body) {
+		if th.Resolved || len(th.Comments) == 0 || findingThreads[th.ID] || (th.root().ID != "" && findingRoots[th.root().ID]) || ours.waypointComment(th.root().ID, th.root().Author, th.root().Body) {
 			continue
 		}
 		earlier = append(earlier, prior{path: th.Path, text: th.root().Body, line: th.Line})
@@ -1355,7 +1364,7 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 
 	var chunkThreads, otherThreads []ReviewThread
 	for _, th := range threads {
-		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || ours.waypointText(th.root().Author, th.root().Body) {
+		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || ours.waypointComment(th.root().ID, th.root().Author, th.root().Body) {
 			continue
 		}
 		if len(inChunk) > 0 && inChunk[th.Path] {
@@ -1377,9 +1386,9 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 			fmt.Fprintf(&b, format+"\n", args...)
 		}
 	}
-	say := func(c ThreadComment) string {
+	say := func(c ThreadComment, thOurs posters) string {
 		who := c.Author
-		if ours.waypointText(c.Author, c.Body) {
+		if thOurs.waypointComment(c.ID, c.Author, c.Body) {
 			who = "Waypoint"
 		}
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])
@@ -1397,11 +1406,12 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 			}
 			line("- [%s] %s %s: %s", state, priority(f.Severity), findingPlace(f), excerpt(f.Claim, 300))
 			if th, ok := byID[f.threadID]; ok {
+				thOurs := threadPosters(th, f, ours)
 				for n, c := range th.Comments {
 					if n == 0 {
 						continue
 					}
-					line("%s", say(c))
+					line("%s", say(c, thOurs))
 				}
 				if th.Resolved {
 					line("    (a person resolved this thread)")
@@ -1418,7 +1428,7 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 			root := th.root()
 			line("- %s on %s:%d: %s", root.Author, th.Path, th.Line, excerpt(strings.Join(strings.Fields(root.Body), " "), 300))
 			for _, c := range th.Comments[1:] {
-				line("%s", say(c))
+				line("%s", say(c, ours))
 			}
 		}
 	}

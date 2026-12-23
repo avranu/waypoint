@@ -390,35 +390,47 @@ type relayLine struct {
 	finding                    string
 }
 
-// fenceRun reports a CommonMark fenced code block opener/closer (up to 3
-// leading spaces followed by >=3 backticks or tildes).
-func fenceRun(line string) (ch byte, n int, info string) {
-	i := 0
-	for i < len(line) && i < 3 && line[i] == ' ' {
-		i++
+// protectedRelaySpans returns byte ranges in text that must never be split as
+// top-level relayed review sections: CommonMark fenced code blocks (shared
+// with splitFences) and collapsible <details>...</details> blocks (ignoring
+// inline code spans, HTML comments, backslash escapes, and stray unclosed
+// prose mentions without <summary>; WP-2707, audit 5780.3, 5799.2).
+func protectedRelaySpans(text string) [][2]int {
+	var spans [][2]int
+	var events []detailsTag
+	offset := 0
+	for _, sg := range splitFences(text) {
+		end := offset + len(sg.text)
+		if sg.code {
+			spans = append(spans, [2]int{offset, end})
+		} else {
+			for _, tag := range findDetailsTags(sg.text) {
+				tag.start += offset
+				tag.end += offset
+				events = append(events, tag)
+			}
+		}
+		offset = end
 	}
-	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
-		return 0, 0, ""
+	pairs := matchDetailsTags(events)
+	for i, ev := range events {
+		if !ev.open {
+			continue
+		}
+		if closeIdx := pairs[i]; closeIdx >= 0 {
+			spans = append(spans, [2]int{ev.start, events[closeIdx].end})
+		} else if ev.hasSummary {
+			spans = append(spans, [2]int{ev.start, len(text)})
+		}
 	}
-	ch = line[i]
-	j := i
-	for j < len(line) && line[j] == ch {
-		j++
-	}
-	if j-i < 3 {
-		return 0, 0, ""
-	}
-	rest := strings.TrimSpace(line[j:])
-	if ch == '`' && strings.ContainsRune(rest, '`') {
-		return 0, 0, ""
-	}
-	return ch, j - i, rest
+	return spans
 }
 
 // splitRelayLines parts a copied review's text into its own text and the
 // inline comments a mirror put beneath it. Only top-level Markdown headers
 // (outside fenced code blocks and <details> blocks, at start of text or after
-// a blank line) whose path passes validRelayPath are split (WP-2707, audit 5780.3).
+// a blank line) whose path passes validRelayPath are split (WP-2707, audit
+// 5780.3, 5799.2).
 func splitRelayLines(text string) (string, []relayLine) {
 	type validLoc struct {
 		start, end int
@@ -426,12 +438,18 @@ func splitRelayLines(text string) (string, []relayLine) {
 		path       string
 		line       int
 	}
-	var locs []validLoc
-	var fenceCh byte
-	fenceLen := 0
-	detailsDepth := 0
-	prevBlank := true
+	protected := protectedRelaySpans(text)
+	inProtected := func(pos int) bool {
+		for _, sp := range protected {
+			if sp[0] <= pos && pos < sp[1] {
+				return true
+			}
+		}
+		return false
+	}
 
+	var locs []validLoc
+	prevBlank := true
 	pos := 0
 	for pos < len(text) {
 		nl := strings.IndexByte(text[pos:], '\n')
@@ -445,28 +463,7 @@ func splitRelayLines(text string) (string, []relayLine) {
 		}
 		line := strings.TrimSuffix(text[pos:lineEnd], "\r")
 
-		if fenceCh != 0 {
-			ch, n, info := fenceRun(line)
-			if ch == fenceCh && n >= fenceLen && info == "" {
-				fenceCh, fenceLen = 0, 0
-			}
-			prevBlank = false
-			pos = nextPos
-			continue
-		}
-		if ch, n, _ := fenceRun(line); ch != 0 {
-			fenceCh, fenceLen = ch, n
-			prevBlank = false
-			pos = nextPos
-			continue
-		}
-
-		// Track <details> / </details> nesting outside fenced code blocks so
-		// quoted prompts/diffs inside collapsible blocks cannot inject sections.
-		lower := strings.ToLower(line)
-		opens := strings.Count(lower, "<details")
-		closes := strings.Count(lower, "</details>")
-		if detailsDepth == 0 && opens == 0 && prevBlank {
+		if !inProtected(pos) && prevBlank {
 			if m := relayLineRE.FindStringSubmatchIndex(line); m != nil && m[0] == 0 && m[1] == len(line) {
 				place := line[m[2]:m[3]]
 				if p := relayPlaceRE.FindStringSubmatch(place); p != nil && validRelayPath(p[1]) {
@@ -478,7 +475,6 @@ func splitRelayLines(text string) (string, []relayLine) {
 				}
 			}
 		}
-		detailsDepth = max(0, detailsDepth+opens-closes)
 		prevBlank = strings.TrimSpace(line) == ""
 		pos = nextPos
 	}
