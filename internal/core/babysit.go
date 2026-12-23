@@ -1929,12 +1929,16 @@ afterQueuedJob:
 				return
 			}
 			s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
-		} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
+		} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) || b.NeedsPersonReasonKind == "" {
 			reasonKind := needsperson.ReasonParkedQuestion
 			if len(r.WaitsOn) > 0 {
 				reasonKind = needsperson.ReasonParkedWaitsOnRequest
 			}
-			s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
+			newWait := wait
+			if b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
+				newWait = parkWait + excerpt(cmp(r.Question, "what should happen to it?"), 200)
+			}
+			s.setNeedsPerson(ctx, b, pr, newWait, reasonKind, needsperson.SiteBabysitParkedRepair)
 		}
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, b.Wait)
@@ -3011,13 +3015,15 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	can, err := cl.CanRetryChecks(ctx, f)
 	switch {
 	case err != nil:
-		if st.n < cancelledReruns {
-			st.n++
+		if st.streak < cancelledReruns {
+			st.streak++
 			st.last = now.UnixMilli()
 			save()
-			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); couldn't ask forge to re-run yet (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.n, cancelledReruns))
+			babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "scheduled").Inc()
+			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); couldn't ask forge to re-run yet (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.streak, cancelledReruns))
 			return
 		}
+		babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "exhausted").Inc()
 		person("Waypoint couldn't ask the forge whether it can re-run them (" + err.Error() + ").")
 		return
 	case !can:
@@ -3030,15 +3036,21 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	s.noteCIActive(f.ID, pr.Repo)
 	n, err := cl.RetryChecks(ctx, f, pr.Repo, pr.HeadSHA)
 	if err != nil {
-		if st.n < cancelledReruns {
-			st.n++
+		if st.streak < cancelledReruns {
+			st.streak++
 			st.last = now.UnixMilli()
 			save()
-			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); re-run failed (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.n, cancelledReruns))
+			babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "scheduled").Inc()
+			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); re-run failed (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.streak, cancelledReruns))
 			return
 		}
+		babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "exhausted").Inc()
 		person("Waypoint's re-run of them failed: " + err.Error() + ".")
 		return
+	}
+	if st.streak > 0 {
+		babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "recovered").Inc()
+		st.streak = 0
 	}
 	st.n++
 	st.last = now.UnixMilli()

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 )
 
 type transientGetPRForge struct {
@@ -507,5 +508,319 @@ func TestNeedsPersonMetadataPersistedAndSurfacedInProblemsAndHealthSnapshot(t *t
 	}
 	if !strings.Contains(snap.Markdown, "automation_gaps=") || !strings.Contains(snap.Markdown, needsperson.ReasonCICancelledChecks) {
 		t.Fatalf("FormatSnapshotMarkdown missing needs_person automation gap summary:\n%s", snap.Markdown)
+	}
+}
+
+// Audit #5863.1: on the ordinary AuditPRs path (no unverified agent fix), a
+// done canonical audit with Outcome="nothing" (empty diff vs base) must still
+// satisfy headAudited and let the merge line settle instead of waiting forever.
+func TestOrdinaryAuditPRsEmptyDiffStillSettles(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.auditBox()
+	be.auditOn()
+	pr := be.openMine()
+	be.ci("7777777aaaa", CheckSuccess)
+	emptyAttempts, _ := json.Marshal([]AuditAttempt{{Model: "claude/sonnet", Outcome: "nothing"}})
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'done', finished_at = %d WHERE source = 'audit'`, be.s.nowMS()))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = 'done', attempts = '%s', finished_at = %d WHERE pr_id = %d`,
+		string(emptyAttempts), be.s.nowMS(), pr.ID))
+
+	read, err := be.s.headAudited(be.ctx, be.pr(7))
+	if err != nil || !read {
+		t.Fatalf("ordinary headAudited for empty-diff audit = (%v, %v), want (true, nil)", read, err)
+	}
+	owner, err := be.s.auditOwed(be.ctx, be.pr(7))
+	if err != nil || owner != 0 {
+		t.Fatalf("ordinary auditOwed for empty-diff audit = (%d, %v), want (0, nil)", owner, err)
+	}
+	if why, _ := be.s.unsettled(be.ctx, be.pr(7)); strings.Contains(why, "hasn't been audited") {
+		t.Fatalf("ordinary empty-diff audit kept merge line unsettled: why=%q", why)
+	}
+}
+
+// Audit #5863.12: an armed, CI-green PR with carried agent-marked-fixed
+// findings on a moved head SHA and no verifying follow-up audit automatically
+// enqueues the verifying audit and stays out of needs_person.
+func TestArmedCIGreenUnverifiedFixAutoEnqueuesWithoutNeedsPerson(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	_, _ = seedCarriedUnverifiedFix(t, be, "7de93faaaaa")
+
+	be.step()
+	b := be.babysit()
+	if b.State == BabysitNeedsPerson {
+		t.Fatalf("armed CI-green PR with missing verifying audit parked in needs_person: %q", b.Wait)
+	}
+	if got := be.audits(); len(got) != 2 || !strings.Contains(got[1], "7de93faaaaa") {
+		t.Fatalf("expected verifying audit auto-enqueued on moved head, got %v", got)
+	}
+	be.endAudit(box, "done")
+	be.step()
+	if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent") {
+		t.Fatalf("unverified hold lingered after verifying audit passed: %q", r)
+	}
+}
+
+// Audit #5863.5 & #5863.22: permanent prepareAudit refusals must NOT trigger
+// transient retryLater, while consecutive transient prepareAudit errors must
+// escalate to needs_person once verifyAuditMaxRetries is reached.
+func TestVerifyingAuditPrepareErrorPermanentVsTransientExhaustion(t *testing.T) {
+	t.Run("permanent refusal escalates immediately", func(t *testing.T) {
+		if isTransientVerifyPrepareErr(invalid("this forge can't show pull requests")) {
+			t.Fatal("invalid() policy refusal falsely classified as transient")
+		}
+		if isTransientVerifyPrepareErr(ErrForbidden) || isTransientVerifyPrepareErr(ErrNotFound) || isTransientVerifyPrepareErr(context.Canceled) {
+			t.Fatal("permanent/canceled error falsely classified as transient")
+		}
+		if !isTransientVerifyPrepareErr(invalid("can't read me/app#7 from the forge: HTTP 502")) {
+			t.Fatal("forge read failure not classified as transient")
+		}
+		if !isTransientVerifyPrepareErr(ErrUnavailable) || !isTransientVerifyPrepareErr(context.DeadlineExceeded) {
+			t.Fatal("unavailable/deadline error not classified as transient")
+		}
+	})
+
+	t.Run("second consecutive transient failure escalates to needs_person", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.auditBox()
+		_, _ = seedCarriedUnverifiedFix(t, be, "8a45f38aaaa")
+
+		var failGetPR atomic.Bool
+		failGetPR.Store(true)
+		orig := be.s.Forges
+		be.s.Forges = transientGetPRForge{shipForge: be.sg, fail: &failGetPR}
+		defer func() { be.s.Forges = orig }()
+
+		beforeExhausted := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("verify_prepare", "exhausted"))
+
+		// 1st failure: stays watching.
+		be.step()
+		if b := be.babysit(); b.State != BabysitWatching {
+			t.Fatalf("1st failure state=%s (%q), want watching", b.State, b.Wait)
+		}
+		// 2nd consecutive failure past cooldown: reaches verifyAuditMaxRetries and
+		// escalates to needs_person without looping.
+		be.setClock(be.clockNow().Add(verifyAuditRetryCooldown + time.Minute))
+		be.step()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson || b.NeedsPersonReasonKind != needsperson.ReasonAuditUnverifiedFix {
+			t.Fatalf("2nd failure state=%s kind=%q wait=%q, want needs_person/audit_unverified_fix", b.State, b.NeedsPersonReasonKind, b.Wait)
+		}
+		if after := counterValue(t, babysitSelfRecoveryRetries.WithLabelValues("verify_prepare", "exhausted")); after <= beforeExhausted {
+			t.Fatalf("verify_prepare exhausted counter did not increment: before=%v after=%v", beforeExhausted, after)
+		}
+	})
+}
+
+// Audit #5863.7: sweepVerifyingFollowUpAudits selects an unbabysat PR whose
+// canonical head audit finished with Outcome="nothing" and rotates it.
+func TestSweepVerifyingFollowUpSelectsAndRotatesReadNothingAudit(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.auditBox()
+	pr, _ := seedCarriedUnverifiedFix(t, be, "8a45f38aaaa")
+	// End the babysit so only sweepVerifyingFollowUpAudits can rescue the PR.
+	if err := be.s.endBabysit(be.ctx, be.babysit(), pr, BabysitStopped, "test"); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(time.Minute))
+	ts := be.s.nowMS()
+	emptyAttempts, _ := json.Marshal([]AuditAttempt{{Model: "claude/sonnet", Outcome: "nothing"}})
+	reqKey := fmt.Sprintf(prAuditKey, pr.ID, "8a45f38aaaa")
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, pr_id, pr_number, status, model, instructions, request_key, owner_id, purpose, attempts, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '8a45f38aaaa', 'main', '8a45f38aaaa', ?, 7, 'done', 'claude/sonnet', ?, ?, ?, '', ?, ?, ?)`,
+		be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, reqKey, be.admin.User.ID, string(emptyAttempts), ts, ts); err != nil {
+		t.Fatal(err)
+	}
+
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.s.sweepVerifyingFollowUpAudits(be.ctx)
+	be.s.Wait()
+	if got := be.audits(); len(got) != 3 {
+		t.Fatalf("sweepVerifyingFollowUpAudits did not rotate readNothing audit on unbabysat PR: %v", got)
+	}
+}
+
+// Audit #5863.4: transient forge errors in waitForCancelled use their own
+// streak counter and do NOT consume the successful cancelledReruns budget.
+func TestWaitForCancelledTransientErrorDoesNotConsumeSuccessfulRerunBudget(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	be.checks("7777777aaaa", cancelledJob("ci / test"))
+	be.step()
+	be.setClock(be.clockNow().Add(faultRerunSettle))
+
+	// 1st attempt: transient RetryChecks error -> stays watching, st.n stays 0.
+	be.sg.sm.Lock()
+	be.sg.retryErr = errors.New("HTTP 503 temporary outage")
+	be.sg.sm.Unlock()
+	be.step()
+	if b := be.babysit(); b.State != BabysitWatching {
+		t.Fatalf("transient error state=%s (%q), want watching", b.State, b.Wait)
+	}
+
+	// Forge recovers: PR must still get BOTH full successful re-runs (1 of 2 and 2 of 2).
+	be.sg.sm.Lock()
+	be.sg.retryErr = nil
+	be.sg.sm.Unlock()
+	be.setClock(be.clockNow().Add(faultRerunSettle))
+	be.step()
+	if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "(1 of 2)") {
+		t.Fatalf("after recovery expected 1 of 2 re-run, got state=%s wait=%q", b.State, b.Wait)
+	}
+	be.setClock(be.clockNow().Add(faultRerunSettle))
+	be.step()
+	if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "(2 of 2)") {
+		t.Fatalf("expected full 2 of 2 re-run budget intact, got state=%s wait=%q", b.State, b.Wait)
+	}
+}
+
+// Audit #5863.3, #5863.9 & #5863.24: repeated wait-text updates on a single
+// PR staying in needs_person must NOT inflate Count24h, and legacy empty
+// reason_kind rows using real parkWait/reasonDraft text must classify as human_gate.
+func TestNeedsPersonWaitTextUpdatesDoNotInflate24hCountAndLegacyRowsClassify(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	b := be.babysit()
+
+	// Update wait text 4 times in place while staying in needs_person with the
+	// same automation_gap reason_kind: must count as 1 entry (not 4).
+	for i := 1; i <= 4; i++ {
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.s.setNeedsPerson(be.ctx, b, pr, fmt.Sprintf("couldn't merge: attempt %d", i), needsperson.ReasonMergeRefused, needsperson.SiteBabysitMergeRefused)
+	}
+	// Also seed legacy empty reason_kind rows using real production wait text.
+	ts := be.s.nowMS()
+	if _, err := be.s.db.W.Exec(`INSERT INTO babysit_waits(pr_id, babysit_id, state, wait, reason_kind, trigger_site, at) VALUES
+		(?, ?, 'watching', 'watching', '', '', ?),
+		(?, ?, 'needs_person', ?, '', '', ?),
+		(?, ?, 'watching', 'watching', '', '', ?),
+		(?, ?, 'needs_person', ?, '', '', ?)`,
+		pr.ID, b.ID, ts+1,
+		pr.ID, b.ID, parkWait+"which approach?", ts+2,
+		pr.ID, b.ID, ts+3,
+		pr.ID, b.ID, reasonDraft, ts+4); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(time.Minute))
+
+	snap, err := be.s.HealthSnapshot(be.ctx, be.admin, be.p.Key, 1)
+	if err != nil {
+		t.Fatalf("HealthSnapshot: %v", err)
+	}
+	bh := snap.Snapshot.Problems.Babysitters
+	if bh.NeedsPersonGap24h != 1 {
+		t.Fatalf("NeedsPersonGap24h = %d, want 1 (in-place wait edits must not inflate count); triggers=%+v", bh.NeedsPersonGap24h, bh.NeedsPersonTriggers)
+	}
+	for _, a := range snap.Snapshot.Anomalies {
+		if a.Code == "needs_person_automation_gap" {
+			t.Fatalf("single PR wait-text edits falsely triggered recurring anomaly: %+v", a)
+		}
+	}
+	var sawPark, sawDraft bool
+	for _, tr := range bh.NeedsPersonTriggers {
+		if tr.ReasonKind == needsperson.ReasonParkedQuestion && tr.Category == needsperson.CategoryHumanGate {
+			sawPark = true
+		}
+		if tr.ReasonKind == needsperson.ReasonArmedDraft && tr.Category == needsperson.CategoryHumanGate {
+			sawDraft = true
+		}
+	}
+	if !sawPark || !sawDraft {
+		t.Fatalf("legacy parkWait/reasonDraft rows not classified as human_gate: %+v", bh.NeedsPersonTriggers)
+	}
+}
+
+// Audit #5863.19, #5863.25 & #5863.26: pin ClassifyBabysitWait against real
+// production wait constants, exercise every classifyPersonalReason branch
+// (including checkingMerge with a non-audit personal reason), and verify
+// Prometheus counter + reason_kind re-entry on unchanged wait text.
+func TestClassifyPersonalReasonProductionConstantsAndMetrics(t *testing.T) {
+	// Pin periodicreview category constants against needsperson constants.
+	if periodicreview.NeedsPersonCategoryAutomationGap != needsperson.CategoryAutomationGap ||
+		periodicreview.NeedsPersonCategoryHumanGate != needsperson.CategoryHumanGate {
+		t.Fatalf("periodicreview category constants drifted from needsperson")
+	}
+
+	// Pin real production constants into ClassifyBabysitWait.
+	pinCases := []struct {
+		wait     string
+		wantKind string
+		wantCat  string
+	}{
+		{outsidePRWait, needsperson.ReasonOutsidePR, needsperson.CategoryHumanGate},
+		{invalidJobWait("bad branch"), needsperson.ReasonInvalidJobInput, needsperson.CategoryHumanGate},
+		{parkWait + "which option?", needsperson.ReasonParkedQuestion, needsperson.CategoryHumanGate},
+		{parkWait + "R-9, asked already", needsperson.ReasonParkedWaitsOnRequest, needsperson.CategoryHumanGate},
+		{reasonDraft, needsperson.ReasonArmedDraft, needsperson.CategoryHumanGate},
+		{driftStopReason + "drifted", needsperson.ReasonGoalDriftStop, needsperson.CategoryHumanGate},
+		{stackClosedPrefix + " (#4)", needsperson.ReasonStackParentClosed, needsperson.CategoryHumanGate},
+		{mergeFailedNote + "protected", needsperson.ReasonMergeRefused, needsperson.CategoryAutomationGap},
+		{noCIRunWait + "abc1234 in 60m", needsperson.ReasonCINoRun, needsperson.CategoryAutomationGap},
+		{cancelledChecksWait + "ci / test), not failed", needsperson.ReasonCICancelledChecks, needsperson.CategoryAutomationGap},
+	}
+	for _, tc := range pinCases {
+		kind, cat := needsperson.ClassifyBabysitWait(tc.wait)
+		if kind != tc.wantKind || cat != tc.wantCat {
+			t.Errorf("ClassifyBabysitWait(%q) = (%q, %q), want (%q, %q)", tc.wait, kind, cat, tc.wantKind, tc.wantCat)
+		}
+	}
+
+	now := time.Now()
+	armedPR := &PullRequest{ArmedAt: &now, WipAuto: false}
+	wipDraftPR := &PullRequest{ArmedAt: &now, WipAuto: true}
+	personalCases := []struct {
+		name         string
+		pr           *PullRequest
+		why          string
+		verifyOutage bool
+		want         string
+	}{
+		{"verify outage precedence", armedPR, "audit #1 has 1 finding marked fixed by an agent without a verifying follow-up audit (1.1)", true, needsperson.ReasonAuditVerifyOutage},
+		{"review gate", armedPR, "review gate: 1 critical finding", false, needsperson.ReasonReviewGate},
+		{"changes requested", armedPR, "alice asked for changes", false, needsperson.ReasonChangesRequested},
+		{"goal drift stop", armedPR, driftStopReason + "out of scope", false, needsperson.ReasonGoalDriftStop},
+		{"stack closed", armedPR, stackClosedPrefix + " (#9)", false, needsperson.ReasonStackParentClosed},
+		{"armed human draft", armedPR, reasonDraft, false, needsperson.ReasonArmedDraft},
+		{"wip auto draft fallback", wipDraftPR, reasonDraft, false, needsperson.ReasonArmedDraft},
+		{"audit footprint", armedPR, "audit #5, a footprint check, named 1 change beyond the task (5.1)", false, needsperson.ReasonAuditFootprint},
+		{"audit disputed", armedPR, "audit #1 has 1 finding marked fixed by an agent without a verifying follow-up audit (1.1); follow-up audit #2 ran on abc1234 but couldn't verify because critical/high finding (2.1) was rejected by an agent without confirmation", false, needsperson.ReasonAuditVerifyDisputed},
+		{"audit unverified", armedPR, "audit #1 has 1 finding marked fixed by an agent without a verifying follow-up audit (1.1)", false, needsperson.ReasonAuditUnverifiedFix},
+		{"audit open findings", armedPR, "audit #7 has 1 critical or high finding still to do (7.1)", false, needsperson.ReasonAuditOpenFindings},
+	}
+	for _, tc := range personalCases {
+		if got := classifyPersonalReason(tc.pr, tc.why, tc.verifyOutage); got != tc.want {
+			t.Errorf("%s: classifyPersonalReason = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify metric increments and reason_kind change with identical wait text.
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	b := be.babysit()
+
+	beforeMetric := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(needsperson.ReasonAuditUnverifiedFix, needsperson.SiteBabysitPersonal, needsperson.CategoryAutomationGap))
+	be.s.setNeedsPerson(be.ctx, b, pr, "same wait", needsperson.ReasonAuditUnverifiedFix, needsperson.SiteBabysitPersonal)
+	afterMetric := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(needsperson.ReasonAuditUnverifiedFix, needsperson.SiteBabysitPersonal, needsperson.CategoryAutomationGap))
+	if afterMetric != beforeMetric+1 {
+		t.Fatalf("babysitNeedsPersonTransitions = %v, want %v", afterMetric, beforeMetric+1)
+	}
+	// Changing reason_kind with identical wait text must update stored metadata and increment new label.
+	beforeReentry := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(needsperson.ReasonAuditVerifyDisputed, needsperson.SiteBabysitPersonal, needsperson.CategoryHumanGate))
+	be.s.setNeedsPerson(be.ctx, b, pr, "same wait", needsperson.ReasonAuditVerifyDisputed, needsperson.SiteBabysitPersonal)
+	if b.NeedsPersonReasonKind != needsperson.ReasonAuditVerifyDisputed {
+		t.Fatalf("reason_kind did not update on identical wait text: %q", b.NeedsPersonReasonKind)
+	}
+	if got := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(needsperson.ReasonAuditVerifyDisputed, needsperson.SiteBabysitPersonal, needsperson.CategoryHumanGate)); got != beforeReentry+1 {
+		t.Fatalf("re-entry metric = %v, want %v", got, beforeReentry+1)
 	}
 }

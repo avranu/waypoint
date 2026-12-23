@@ -9,6 +9,18 @@ import (
 	"time"
 )
 
+const (
+	// Category and thresholds for flagging recurring needs_person automation
+	// gaps (WP-2734). Kept in periodicreview so this package stays free of
+	// sibling internal/core imports (WP-ADR151); pinned in core tests.
+	NeedsPersonCategoryAutomationGap = "automation_gap"
+	NeedsPersonCategoryHumanGate     = "human_gate"
+	needsPersonGapMinCount24h        = 3
+	needsPersonGapMinDistinctPRs     = 2
+	needsPersonGapHighDistinctPRs    = 3
+	needsPersonGapHighActivePRs      = 2
+)
+
 // Snapshot is the deterministic point-in-time health snapshot captured for a
 // project before invoking the periodic reviewer (and returned by wp report health).
 type Snapshot struct {
@@ -686,12 +698,12 @@ func DetectAnomalies(s *Snapshot) {
 	var recurringGaps []string
 	gapHigh := false
 	for _, tr := range npSource.NeedsPersonTriggers {
-		if tr.Category != "automation_gap" {
+		if tr.Category != NeedsPersonCategoryAutomationGap {
 			continue
 		}
-		if tr.Count24h >= 3 || tr.DistinctPRs >= 2 {
+		if tr.Count24h >= needsPersonGapMinCount24h || tr.DistinctPRs >= needsPersonGapMinDistinctPRs {
 			recurringGaps = append(recurringGaps, fmt.Sprintf("%s (%d×, %d PRs, active=%d)", tr.ReasonKind, tr.Count24h, tr.DistinctPRs, tr.ActivePRs))
-			if tr.DistinctPRs >= 3 || tr.ActivePRs >= 2 {
+			if tr.DistinctPRs >= needsPersonGapHighDistinctPRs || tr.ActivePRs >= needsPersonGapHighActivePRs {
 				gapHigh = true
 			}
 		}

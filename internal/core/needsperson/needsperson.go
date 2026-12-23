@@ -27,11 +27,11 @@ const (
 	ReasonParkedWaitsOnRequest   = "parked_waits_on_request"
 	ReasonStackParentClosed      = "stack_parent_closed"
 	ReasonInvalidJobInput        = "invalid_job_input"
+	ReasonAuditVerifyDisputed    = "audit_verify_disputed"
 
 	// Automation-gap / mechanical / infrastructure fallback signals.
 	ReasonAuditUnverifiedFix      = "audit_unverified_fix"
 	ReasonAuditVerifyOutage       = "audit_verify_outage"
-	ReasonAuditVerifyDisputed     = "audit_verify_disputed"
 	ReasonAuditOpenFindings       = "audit_open_findings"
 	ReasonAuditFootprint          = "audit_footprint"
 	ReasonReviewGate              = "review_gate"
@@ -93,7 +93,8 @@ func CategoryFor(reasonKind string) string {
 		ReasonParkedQuestion,
 		ReasonParkedWaitsOnRequest,
 		ReasonStackParentClosed,
-		ReasonInvalidJobInput:
+		ReasonInvalidJobInput,
+		ReasonAuditVerifyDisputed:
 		return CategoryHumanGate
 	default:
 		return CategoryAutomationGap
@@ -124,11 +125,11 @@ func ClassifyBabysitWait(wait string) (reasonKind, category string) {
 		reasonKind = ReasonGoalDriftStop
 	case strings.HasPrefix(w, "stacked on a pull request closed without merging"):
 		reasonKind = ReasonStackParentClosed
-	case strings.HasPrefix(w, "it is a draft"):
+	case w == "still a draft" || strings.HasPrefix(w, "still a draft") || strings.HasPrefix(w, "it is a draft"):
 		reasonKind = ReasonArmedDraft
-	case strings.HasPrefix(w, "asked a person: ") && strings.HasSuffix(w, ", asked already"):
+	case (strings.HasPrefix(w, "waiting for a person's answer: ") || strings.HasPrefix(w, "asked a person: ")) && strings.HasSuffix(w, ", asked already"):
 		reasonKind = ReasonParkedWaitsOnRequest
-	case strings.HasPrefix(w, "asked a person: "):
+	case strings.HasPrefix(w, "waiting for a person's answer: ") || strings.HasPrefix(w, "asked a person: "):
 		reasonKind = ReasonParkedQuestion
 	case strings.HasPrefix(w, "couldn't merge: "):
 		reasonKind = ReasonMergeRefused

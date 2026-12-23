@@ -15,6 +15,7 @@ func TestCategoryForDistinguishesHumanGatesAndAutomationGaps(t *testing.T) {
 		ReasonParkedWaitsOnRequest,
 		ReasonStackParentClosed,
 		ReasonInvalidJobInput,
+		ReasonAuditVerifyDisputed,
 	}
 	for _, r := range humanGates {
 		if got := CategoryFor(r); got != CategoryHumanGate {
@@ -25,7 +26,6 @@ func TestCategoryForDistinguishesHumanGatesAndAutomationGaps(t *testing.T) {
 	automationGaps := []string{
 		ReasonAuditUnverifiedFix,
 		ReasonAuditVerifyOutage,
-		ReasonAuditVerifyDisputed,
 		ReasonAuditOpenFindings,
 		ReasonAuditFootprint,
 		ReasonReviewGate,
@@ -64,7 +64,10 @@ func TestClassifyBabysitWait(t *testing.T) {
 		{"round 2's fix changes protected files (.github/ci.yml), which a round may not push; failing test still on abc1234", ReasonProtectedFilesHandoff, CategoryHumanGate},
 		{"a person said to stop this: it drifted from the goal", ReasonGoalDriftStop, CategoryHumanGate},
 		{"stacked on a pull request closed without merging (#10)", ReasonStackParentClosed, CategoryHumanGate},
+		{"still a draft", ReasonArmedDraft, CategoryHumanGate},
 		{"it is a draft", ReasonArmedDraft, CategoryHumanGate},
+		{"waiting for a person's answer: R-12, asked already", ReasonParkedWaitsOnRequest, CategoryHumanGate},
+		{"waiting for a person's answer: which behavior do you want?", ReasonParkedQuestion, CategoryHumanGate},
 		{"asked a person: R-12, asked already", ReasonParkedWaitsOnRequest, CategoryHumanGate},
 		{"asked a person: which behavior do you want?", ReasonParkedQuestion, CategoryHumanGate},
 		{"couldn't merge: protected branch", ReasonMergeRefused, CategoryAutomationGap},
@@ -73,7 +76,7 @@ func TestClassifyBabysitWait(t *testing.T) {
 		{"full run hasn't finished since it was marked ready (1 of 2 checks) in 45m", ReasonCIFullRunStalled, CategoryAutomationGap},
 		{"review gate: 1 critical finding still open", ReasonReviewGate, CategoryAutomationGap},
 		{"audit #9, a footprint check, named 1 change beyond the task (9.1)", ReasonAuditFootprint, CategoryAutomationGap},
-		{"audit #5667 has 4 findings marked fixed by an agent without a verifying follow-up audit (5667.1); follow-up audit #5728 ran on 7de93fa but couldn't verify because critical/high finding (5728.1) was rejected by an agent without confirmation", ReasonAuditVerifyDisputed, CategoryAutomationGap},
+		{"audit #5667 has 4 findings marked fixed by an agent without a verifying follow-up audit (5667.1); follow-up audit #5728 ran on 7de93fa but couldn't verify because critical/high finding (5728.1) was rejected by an agent without confirmation", ReasonAuditVerifyDisputed, CategoryHumanGate},
 		{"audit #5667 has 4 findings marked fixed by an agent without a verifying follow-up audit (5667.1); its follow-up audit found no model or runner available after 4 retries; Waypoint retries it automatically", ReasonAuditVerifyOutage, CategoryAutomationGap},
 		{"audit #5667 has 4 findings marked fixed by an agent without a verifying follow-up audit (5667.1): push the fix and wait", ReasonAuditUnverifiedFix, CategoryAutomationGap},
 		{"audit #42 has 1 critical or high finding still to do (42.1)", ReasonAuditOpenFindings, CategoryAutomationGap},

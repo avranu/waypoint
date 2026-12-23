@@ -265,7 +265,7 @@ func (s *Service) auditOwedMinCreated(ctx context.Context, pr *PullRequest, requ
 			return 0, err
 		}
 	}
-	if read, err := s.headAuditedOpt(ctx, pr, minCreatedAt); err != nil || read {
+	if read, err := s.headAuditedOpt(ctx, pr, minCreatedAt, !requireAuditPRs); err != nil || read {
 		return 0, err
 	}
 	// A low-quota skip holds back the head's routine PR audit until quota
@@ -457,6 +457,8 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 	}
 	reqKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
 	var replacePriorID int64
+	var rotatedReadNothing bool
+	var priorRotations int
 	if forceVerifying {
 		var priorID, priorCreated int64
 		var priorStatus, priorAttempts string
@@ -468,11 +470,13 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 				// A done audit that read nothing cannot verify fixes (unverifiedAgentFixDetails
 				// skips it). Rotate it bounded by verifyAuditMaxRetries so a perpetually-empty
 				// model cannot loop indefinitely (WP-2734).
-				var priorRotations int
 				_ = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audits WHERE pr_id = ? AND request_key LIKE ?`,
 					pr.ID, reqKey+":prior-verify:%").Scan(&priorRotations)
 				if priorRotations < verifyAuditMaxRetries {
 					replacePriorID = priorID
+					rotatedReadNothing = true
+				} else {
+					babysitSelfRecoveryRetries.WithLabelValues("verify_read_nothing", "exhausted").Inc()
 				}
 			}
 		}
@@ -614,6 +618,12 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 	if err != nil {
 		s.log.Info("audit a pull request skipped", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false, nil
+	}
+	if inserted && rotatedReadNothing {
+		babysitSelfRecoveryRetries.WithLabelValues("verify_read_nothing", "scheduled").Inc()
+		s.log.InfoContext(ctx, "rotating empty verifying follow-up audit",
+			"repo", pr.Repo, "number", pr.Number, "pr", pr.ID,
+			"replaced", replacePriorID, "rotations", priorRotations+1, "limit", verifyAuditMaxRetries)
 	}
 	if sameSHA(ref, pr.HeadSHA) {
 		s.clearPRAuditDeferred(ctx, pr.ID)
@@ -1484,16 +1494,23 @@ func auditAttemptsReadNothing(attemptsJSON string) bool {
 
 // isTransientVerifyPrepareErr reports whether a prepareAudit failure during a
 // forced verifying follow-up audit looks transient (e.g., a temporary forge
-// read error) rather than a permanent policy/configuration refusal (WP-2734).
+// read error, unavailable dependency, or deadline) rather than a permanent
+// policy/validation refusal (WP-2734, audit 5863.5).
 func isTransientVerifyPrepareErr(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if readFault(err) {
+	msg := err.Error()
+	if strings.HasPrefix(msg, "can't read ") && strings.Contains(msg, "from the forge:") {
 		return true
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "from the forge:") && strings.HasPrefix(msg, "can't read ")
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if kernel.IsInvalid(err) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) {
+		return false
+	}
+	return true
 }
 
 // ensureVerifyingFollowUpAudit ensures a verifying follow-up audit is queued
@@ -1537,7 +1554,7 @@ func (s *Service) ensureVerifyingFollowUpAuditState(ctx context.Context, pr *Pul
 		if pr.headRepo == "" || strings.EqualFold(pr.headRepo, pr.Repo) {
 			if active, aerr := s.projectActiveForPR(ctx, pr); aerr == nil && active {
 				if owner, oerr := s.babysitOwnerErr(ctx, pr); oerr == nil && owner != 0 {
-					if read, err := s.headAuditedOpt(ctx, pr, maxDecidedAt+1); err == nil && !read {
+					if read, err := s.headAuditedOpt(ctx, pr, maxDecidedAt+1, true); err == nil && !read {
 						s.putSetting(ctx, prAuditDeferredKey(pr.ID), "1")
 						if checking {
 							s.scheduleMergeRecheck(ctx, pr.ID)
@@ -1556,13 +1573,14 @@ func (s *Service) ensureVerifyingFollowUpAuditState(ctx context.Context, pr *Pul
 		minCreatedAt = maxDecidedAt + 1
 	}
 	baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
-	if f := s.getVerifyRetryFail(baseKey); f.count > 0 && f.count < verifyAuditMaxRetries {
+	priorFail := s.getVerifyRetryFail(baseKey)
+	if priorFail.count > 0 && priorFail.count < verifyAuditMaxRetries {
 		if _, found := s.verifyRetryPlanFor(ctx, pr); !found {
-			notBefore := f.lastAt + verifyAuditRetryCooldown.Milliseconds()
+			notBefore := priorFail.lastAt + verifyAuditRetryCooldown.Milliseconds()
 			if s.nowMS() < notBefore {
 				return verifyAuditState{
 					retryLater: true,
-					retryNote:  fmt.Sprintf("couldn't start verifying follow-up audit yet; retrying at %s UTC (try %d of %d)", time.UnixMilli(notBefore).UTC().Format("15:04"), f.count+1, verifyAuditMaxRetries),
+					retryNote:  fmt.Sprintf("couldn't start verifying follow-up audit yet; retrying at %s UTC (try %d of %d)", time.UnixMilli(notBefore).UTC().Format("15:04"), priorFail.count+1, verifyAuditMaxRetries),
 				}
 			}
 		}
@@ -1572,18 +1590,23 @@ func (s *Service) ensureVerifyingFollowUpAuditState(ctx context.Context, pr *Pul
 			s.noteVerifyRetryFail(baseKey)
 			f := s.getVerifyRetryFail(baseKey)
 			if f.count < verifyAuditMaxRetries {
+				babysitSelfRecoveryRetries.WithLabelValues("verify_prepare", "scheduled").Inc()
 				notBefore := f.lastAt + verifyAuditRetryCooldown.Milliseconds()
 				return verifyAuditState{
 					retryLater: true,
 					retryNote:  fmt.Sprintf("couldn't start verifying follow-up audit yet; retrying at %s UTC (try %d of %d)", time.UnixMilli(notBefore).UTC().Format("15:04"), f.count+1, verifyAuditMaxRetries),
 				}
 			}
+			babysitSelfRecoveryRetries.WithLabelValues("verify_prepare", "exhausted").Inc()
 		}
 		if readFault(err) {
 			s.log.WarnContext(ctx, "request verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
 		return verifyAuditState{}
 	} else if ok {
+		if priorFail.count > 0 {
+			babysitSelfRecoveryRetries.WithLabelValues("verify_prepare", "recovered").Inc()
+		}
 		s.clearVerifyRetryFail(baseKey)
 		return verifyAuditState{started: true, waiting: true}
 	}
@@ -1763,11 +1786,12 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 								WHERE c.pr_id = p.id AND c.purpose = ''
 									AND c.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
 									AND NOT (c.status = 'cancelled' AND (c.requeued_as IS NOT NULL OR c.error LIKE ?))
+									AND NOT (c.status = ? AND c.attempts != '' AND json_valid(c.attempts) AND coalesce(json_extract(c.attempts, '$[#-1].outcome'), '') = 'nothing')
 									AND (c.status != ? OR c.created_at > coalesce(f.decided_at, 0))))
 				)
 			)
 		ORDER BY p.id ASC LIMIT ?`,
-		after, AuditFailed, AuditLimited, cutoff, AuditDone, supersededAuditPrefix+"%", AuditDone, verifySweepScanMax)
+		after, AuditFailed, AuditLimited, cutoff, AuditDone, supersededAuditPrefix+"%", AuditDone, AuditDone, verifySweepScanMax)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list failed verifying follow-up audits to retry", "err", err)
@@ -2496,10 +2520,10 @@ func (s *Service) handedBranchAuditHeadSHA(ctx context.Context, auditID int64, r
 // and the pull request's own audit still counts in any other state, even when
 // a round reused it: asking again by its key would only find it.
 func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error) {
-	return s.headAuditedOpt(ctx, pr, 0)
+	return s.headAuditedOpt(ctx, pr, 0, false)
 }
 
-func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreatedAt int64) (bool, error) {
+func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreatedAt int64, skipReadNothing bool) (bool, error) {
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil {
 		return false, err
@@ -2545,7 +2569,7 @@ func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreate
 		if !prVerifierModelQualifies(c.model) {
 			continue
 		}
-		if c.status == AuditDone && auditAttemptsReadNothing(c.attempts) {
+		if skipReadNothing && c.status == AuditDone && auditAttemptsReadNothing(c.attempts) {
 			continue
 		}
 		if minCreatedAt > 0 && c.createdAt < minCreatedAt {

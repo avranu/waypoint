@@ -418,17 +418,26 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 
 	cutoff24hMS := nowMS - (24 * time.Hour).Milliseconds()
 
-	// Aggregate needs_person transitions over the last 24h so recurring
-	// automation gaps surface in periodic health reviews (WP-2734).
+	// Aggregate distinct entries into needs_person over the last 24h so
+	// recurring automation gaps surface in periodic health reviews without
+	// inflating counts when a single held PR updates its wait text in place
+	// (WP-2734, audit 5863.9).
 	npArgs := append([]any{BabysitNeedsPerson, cutoff24hMS}, args...)
 	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
 	npRows, npErr := s.db.R.QueryContext(ctx, `
-		SELECT bw.pr_id, bw.wait, bw.reason_kind, bw.trigger_site, p.repo, p.number
-		FROM babysit_waits bw
-		JOIN pull_requests p ON p.id = bw.pr_id
-		WHERE bw.state = ? AND bw.at >= ?
+		WITH transitions AS (
+			SELECT bw.pr_id, bw.babysit_id, bw.state, bw.wait, bw.reason_kind, bw.trigger_site, bw.at,
+				LAG(bw.state) OVER (PARTITION BY bw.babysit_id ORDER BY bw.at ASC, bw.id ASC) AS prev_state,
+				LAG(bw.reason_kind) OVER (PARTITION BY bw.babysit_id ORDER BY bw.at ASC, bw.id ASC) AS prev_reason_kind
+			FROM babysit_waits bw
+		)
+		SELECT t.pr_id, t.wait, t.reason_kind, t.trigger_site, p.repo, p.number
+		FROM transitions t
+		JOIN pull_requests p ON p.id = t.pr_id
+		WHERE t.state = ? AND t.at >= ?
+			AND (t.prev_state IS NULL OR t.prev_state != t.state OR (t.reason_kind != '' AND t.reason_kind != coalesce(t.prev_reason_kind, '')))
 			AND `+repoFilter+`
-		ORDER BY bw.at DESC`,
+		ORDER BY t.at DESC`,
 		npArgs...,
 	)
 	if npErr != nil {

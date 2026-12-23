@@ -436,7 +436,8 @@ func (l *jobLedger) record(ctx context.Context, rec slog.Record, with, withTarge
 
 // problemTargets are the attributes that say what a record was about, the
 // first present winning. A problem is told apart by it, so they are things
-// there are few of: never a task or a pull request.
+// there are few of: never a task or a pull request. reason_kind is a small
+// bounded enum used by structured automation-gap warnings (WP-2734).
 var problemTargets = []string{"reason_kind", "route", "repo", "project", "forge", "collector", "automation", "table", "runner", "machine", "job", "env"}
 
 // describe is what a record was about and its attributes as text, secrets
