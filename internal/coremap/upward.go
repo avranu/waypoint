@@ -67,21 +67,45 @@ func ParseUpward(r io.Reader) (map[string]bool, error) {
 	out := map[string]bool{}
 	sc := bufio.NewScanner(r)
 	for n := 1; sc.Scan(); n++ {
-		line := sc.Text()
-		if i := strings.IndexByte(line, '#'); i >= 0 {
-			line = line[:i]
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
+		line, ok, valid := parseUpwardLine(sc.Text())
+		if !ok {
 			continue
 		}
-		from, to, ok := strings.Cut(line, ">")
-		if !ok || from == "" || to == "" || strings.Contains(to, ">") || strings.ContainsAny(line, " \t") {
+		if !valid {
 			return nil, fmt.Errorf("line %d: want `from>to`, got %q", n, line)
 		}
 		out[line] = true
 	}
 	return out, sc.Err()
+}
+
+// parseUpwardLenient collects valid `from>to` lines from a file that failed
+// strict parsing (such as one with git merge-conflict markers), so conflict
+// recovery can still identify and log pairs absent from both sides.
+func parseUpwardLenient(r io.Reader) map[string]bool {
+	out := map[string]bool{}
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		if line, ok, valid := parseUpwardLine(sc.Text()); ok && valid {
+			out[line] = true
+		}
+	}
+	return out
+}
+
+func parseUpwardLine(raw string) (line string, nonEmpty, valid bool) {
+	if i := strings.IndexByte(raw, '#'); i >= 0 {
+		raw = raw[:i]
+	}
+	line = strings.TrimSpace(raw)
+	if line == "" {
+		return "", false, true
+	}
+	from, to, ok := strings.Cut(line, ">")
+	if !ok || from == "" || to == "" || strings.Contains(to, ">") || strings.ContainsAny(line, " \t") {
+		return line, true, false
+	}
+	return line, true, true
 }
 
 // checkComplete verifies that the analysis has no type errors and — when
@@ -98,14 +122,14 @@ func checkComplete(a *Analysis, requirePlaced bool) error {
 	return nil
 }
 
-// writeBaseline replaces the upward.txt at path with the pairs a finds. When
-// path already exists, it refuses to add pairs that were not listed before (or
-// to overwrite an unparseable/conflicted baseline) unless allowNew is set, so
-// running `make coremap-upward` to prune stale pairs cannot silently approve a
-// new upward reference. With allowNew set, an unparseable file (e.g. git merge
-// conflict markers) warns and regenerates from scratch. It always refuses
-// another order, an incomplete map, or — when requirePlaced is set — unplaced
-// files.
+// writeBaseline replaces the upward.txt at path with the pairs a finds. It
+// refuses to add pairs that were not listed before (including when path is
+// missing or unparseable) unless allowNew is set, so running
+// `make coremap-upward` to prune stale pairs cannot silently approve a new
+// upward reference. With allowNew set, an unparseable file (e.g. git merge
+// conflict markers) warns, preserves valid lines from both sides for diff
+// logging, and regenerates cleanly. It always refuses another order, an
+// incomplete map, or — when requirePlaced is set — unplaced files.
 func writeBaseline(path string, a *Analysis, reordered, requirePlaced, allowNew bool, log io.Writer) error {
 	if reordered {
 		return errors.New("-write-upward judges pairs by the order of groups.txt: it takes neither -suggest-order nor -per-file")
@@ -113,34 +137,31 @@ func writeBaseline(path string, a *Analysis, reordered, requirePlaced, allowNew 
 	if err := checkComplete(a, requirePlaced); err != nil {
 		return fmt.Errorf("%w, so %s is left as it is", err, path)
 	}
-	var listed map[string]bool
-	old, err := os.Open(path) // #nosec G304 -- the baseline file named by this tool's flag
+	listed := map[string]bool{}
+	raw, err := os.ReadFile(path) // #nosec G304 -- the baseline file named by this tool's flag
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
 		return err
 	default:
-		listed, err = ParseUpward(old)
-		_ = old.Close()
+		listed, err = ParseUpward(bytes.NewReader(raw))
 		if err != nil {
 			if !allowNew {
 				return fmt.Errorf("existing %s could not be parsed (%v): fix it or run `make coremap-upward CORE_ARGS=-allow-new-upward` to regenerate from current groups.txt", path, err)
 			}
 			_, _ = fmt.Fprintf(log, "coremap: warning: existing %s could not be parsed (%v); regenerating from current groups.txt\n", path, err)
-			listed = nil
+			listed = parseUpwardLenient(bytes.NewReader(raw))
 		}
 	}
 	pairs := a.UpwardPairs()
 	var added []string
-	if listed != nil {
-		for _, k := range sortedKeys(pairs) {
-			if !listed[k] {
-				added = append(added, k)
-			}
+	for _, k := range sortedKeys(pairs) {
+		if !listed[k] {
+			added = append(added, k)
 		}
-		if len(added) > 0 && !allowNew {
-			return fmt.Errorf("%s does not list %d new upward pair(s) (%s): fix the reference, or if groups.txt order changed run `make coremap-upward CORE_ARGS=-allow-new-upward`", path, len(added), strings.Join(added, ", "))
-		}
+	}
+	if len(added) > 0 && !allowNew {
+		return fmt.Errorf("%s does not list %d new upward pair(s) (%s): fix the reference, or if groups.txt order changed run `make coremap-upward CORE_ARGS=-allow-new-upward`", path, len(added), strings.Join(added, ", "))
 	}
 	var b bytes.Buffer
 	if err := WriteUpward(&b, pairs); err != nil {

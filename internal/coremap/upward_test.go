@@ -122,6 +122,10 @@ func TestWriteBaseline(t *testing.T) {
 
 func TestSamePathCanonicalizesSpellings(t *testing.T) {
 	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	target := filepath.Join(dir, "upward.txt")
 	if err := os.WriteFile(target, []byte("# test\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -130,10 +134,32 @@ func TestSamePathCanonicalizesSpellings(t *testing.T) {
 		t.Error("cleaned path did not match")
 	}
 	link := filepath.Join(dir, "link.txt")
-	if err := os.Symlink(target, link); err == nil {
-		if !samePath(target, link) {
-			t.Error("symlink to target did not match")
-		}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(target, link) {
+		t.Error("symlink to target did not match")
+	}
+	// Relative dangling symlink resolves against the symlink's parent directory.
+	missingTarget := filepath.Join(dir, "missing.txt")
+	relLink := filepath.Join(sub, "rel-link.txt")
+	if err := os.Symlink(filepath.Join("..", "missing.txt"), relLink); err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(missingTarget, relLink) {
+		t.Errorf("relative dangling symlink %q did not match %q", relLink, missingTarget)
+	}
+	// Symlink cycles terminate cleanly rather than looping forever.
+	loopA := filepath.Join(dir, "loop-a.txt")
+	loopB := filepath.Join(dir, "loop-b.txt")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	if samePath(target, loopA) {
+		t.Error("symlink cycle falsely matched target")
 	}
 	if samePath(target, filepath.Join(dir, "other.txt")) {
 		t.Error("different files matched")
@@ -158,7 +184,7 @@ func TestWriteUpwardRecoversFromMergeConflict(t *testing.T) {
 	if b, err := os.ReadFile(up); err != nil || string(b) != conflict {
 		t.Fatalf("refused recovery modified conflicted file: %v %q", err, b)
 	}
-	// With -allow-new-upward, recovery warns and cleanly regenerates upward.txt.
+	// With -allow-new-upward, recovery warns, names newly added pairs absent from either conflict side, and regenerates upward.txt.
 	var stderr strings.Builder
 	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward", "-upward", up}, io.Discard, &stderr); err != nil {
 		t.Fatalf("Run -allow-new-upward failed on conflicted upward.txt: %v", err)
@@ -170,6 +196,9 @@ func TestWriteUpwardRecoversFromMergeConflict(t *testing.T) {
 	if !strings.Contains(stderr.String(), "warning") {
 		t.Errorf("expected warning on stderr when recovering unparseable upward.txt, got:\n%s", stderr.String())
 	}
+	if !strings.Contains(stderr.String(), "added pr>issues") {
+		t.Errorf("expected stderr to name newly approved pair pr>issues during conflict recovery, got:\n%s", stderr.String())
+	}
 }
 
 func TestWriteUpwardRefusesSilentNewPairsByDefault(t *testing.T) {
@@ -178,12 +207,28 @@ func TestWriteUpwardRefusesSilentNewPairsByDefault(t *testing.T) {
 	if err := os.WriteFile(groups, []byte(fixtureGroups), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Missing baseline with upward pairs: plain -write-upward must refuse rather than silently approving every pair.
+	missingUp := filepath.Join(dir, "missing-upward.txt")
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", missingUp}, io.Discard, io.Discard); err == nil {
+		t.Fatalf("plain -write-upward silently created missing baseline with unlisted pair pr>issues")
+	}
+	if _, err := os.Stat(missingUp); err == nil {
+		t.Fatalf("refused -write-upward created missing file")
+	}
+	var stderr strings.Builder
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward", "-upward", missingUp}, io.Discard, &stderr); err != nil {
+		t.Fatalf("-write-upward -allow-new-upward failed on missing baseline: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "added pr>issues") {
+		t.Errorf("creating missing baseline with -allow-new-upward did not log added pair:\n%s", stderr.String())
+	}
+
 	up := filepath.Join(dir, "upward.txt")
 	// Existing baseline lacks pr>issues: plain -write-upward must refuse rather than silently approving it.
 	if err := os.WriteFile(up, []byte("old>gone\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var stderr strings.Builder
+	stderr.Reset()
 	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, &stderr); err == nil {
 		t.Fatalf("plain -write-upward silently added unlisted pair pr>issues")
 	}
@@ -219,11 +264,21 @@ func TestWriteUpwardProtectsRepoBaselineFromSubdirAndSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.test/r\n\ngo 1.22\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	coreDir := filepath.Join(repo, "internal", "core")
 	coremapDir := filepath.Join(repo, "internal", "coremap")
-	if err := os.MkdirAll(coremapDir, 0o700); err != nil {
+	nestedMod := filepath.Join(repo, "tools", "nested")
+	for _, d := range []string{coreDir, coremapDir, nestedMod} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(nestedMod, "go.mod"), []byte("module example.test/nested\n\ngo 1.22\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sentinel := "sentinel>pair\n"
@@ -240,37 +295,109 @@ func TestWriteUpwardProtectsRepoBaselineFromSubdirAndSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	assertGuardRefuses := func(label string, args ...string) {
+		t.Helper()
+		// Pass -allow-new-upward so refusal must come from run.go's baseline guard, not writeBaseline's new-pair check.
+		err := Run(append([]string{"-write-upward", "-allow-new-upward"}, args...), io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "name another -upward") {
+			t.Errorf("%s: got %v, want default-baseline guard refusal", label, err)
+		}
+	}
+
 	// From a subdirectory (internal/coremap), relative "upward.txt" and symlink must both be refused with a foreign -dir.
 	t.Chdir(coremapDir)
 	for _, target := range []string{"upward.txt", "./upward.txt", repoUpward, link} {
-		if err := Run([]string{"-dir", absFixture, "-groups", groups, "-write-upward", "-upward", target}, io.Discard, io.Discard); err == nil {
-			t.Errorf("from subdir, -write-upward -upward %q with foreign -dir was accepted", target)
-		}
+		assertGuardRefuses("subdir foreign -dir "+target, "-dir", absFixture, "-groups", groups, "-upward", target)
 		if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
 			t.Fatalf("after %q, repo upward.txt was modified: %v %q", target, err, b)
 		}
 	}
+	// Matching -dir (default internal/core) with foreign -groups must also trigger the guard.
+	assertGuardRefuses("subdir foreign -groups", "-dir", coreDir, "-groups", groups, "-upward", "upward.txt")
 
-	// From repo root, symlink and relative spellings must also be refused with a foreign -dir.
+	// From repo root, symlink and relative spellings must also be refused with a foreign -dir or foreign -groups.
 	t.Chdir(repo)
 	for _, target := range []string{defaultUpward, "./" + defaultUpward, repoUpward, link} {
-		if err := Run([]string{"-dir", absFixture, "-groups", groups, "-write-upward", "-upward", target}, io.Discard, io.Discard); err == nil {
-			t.Errorf("from repo root, -write-upward -upward %q with foreign -dir was accepted", target)
-		}
+		assertGuardRefuses("root foreign -dir "+target, "-dir", absFixture, "-groups", groups, "-upward", target)
 		if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
 			t.Fatalf("after %q, repo upward.txt was modified: %v %q", target, err, b)
 		}
 	}
+	assertGuardRefuses("root foreign -groups", "-dir", defaultDir, "-groups", groups, "-upward", defaultUpward)
+
+	// From a nested go.mod inside the git repo, targeting repoUpward with foreign -dir must still be refused.
+	t.Chdir(nestedMod)
+	assertGuardRefuses("nested go.mod foreign -dir", "-dir", absFixture, "-groups", groups, "-upward", repoUpward)
+
+	// From outside any git/go.mod tree, targeting repoUpward with foreign -dir must still be refused.
+	outside := t.TempDir()
+	t.Chdir(outside)
+	assertGuardRefuses("outside-repo foreign -dir", "-dir", absFixture, "-groups", groups, "-upward", repoUpward)
+	assertGuardRefuses("outside-repo symlink", "-dir", absFixture, "-groups", groups, "-upward", link)
 
 	// A dangling symlink targeting a not-yet-created repo upward.txt must also be refused with a foreign -dir.
+	t.Chdir(repo)
 	if err := os.Remove(repoUpward); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run([]string{"-dir", absFixture, "-groups", groups, "-write-upward", "-upward", link}, io.Discard, io.Discard); err == nil {
-		t.Errorf("dangling symlink %q targeting default upward.txt with foreign -dir was accepted", link)
-	}
+	assertGuardRefuses("dangling symlink", "-dir", absFixture, "-groups", groups, "-upward", link)
 	if _, err := os.Stat(repoUpward); err == nil {
 		t.Fatalf("dangling symlink wrote through to repo upward.txt")
+	}
+}
+
+func TestWriteUpwardThroughRunRefusesUnplacedAndBrokenPackage(t *testing.T) {
+	// 1. Default baseline write refuses an unplaced file in internal/core through Run.
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.test/r\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coreDir := filepath.Join(repo, "internal", "core")
+	coremapDir := filepath.Join(repo, "internal", "coremap")
+	for _, d := range []string{coreDir, coremapDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(coreDir, "core.go"), []byte("package core\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(coreDir, "zebra.go"), []byte("package core\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(coremapDir, "groups.txt"), []byte("kernel: core.go\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := "old>pair\n"
+	repoUpward := filepath.Join(coremapDir, "upward.txt")
+	if err := os.WriteFile(repoUpward, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(repo)
+	if err := Run([]string{"-write-upward", "-allow-new-upward"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "zebra") {
+		t.Errorf("Run -write-upward on unplaced file: got %v, want unplaced refusal", err)
+	}
+	if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
+		t.Errorf("refused unplaced write modified upward.txt: %v %q", err, b)
+	}
+
+	// 2. Broken package (compile/type error) fails through Run and leaves upward.txt untouched.
+	broken := module(t, map[string]string{
+		"a.go":      "package m\nfunc broken() { undefinedSym() }\n",
+		"groups.in": "kernel: a.go\n",
+	})
+	brokenUp := filepath.Join(broken, "upward.txt")
+	if err := os.WriteFile(brokenUp, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run([]string{"-dir", broken, "-groups", filepath.Join(broken, "groups.in"), "-write-upward", "-allow-new-upward", "-upward", brokenUp}, io.Discard, io.Discard); err == nil {
+		t.Error("Run -write-upward succeeded on broken package")
+	}
+	if b, err := os.ReadFile(brokenUp); err != nil || string(b) != sentinel {
+		t.Errorf("refused broken-package write modified upward.txt: %v %q", err, b)
 	}
 }
 
@@ -284,7 +411,11 @@ func TestWriteUpwardProtectsRepoBaselineFromSubdirAndSymlink(t *testing.T) {
 // two directions the order makes upward is listed, the other is down.
 // References to the kernel group and within a group never count.
 func TestNoNewUpwardReferences(t *testing.T) {
-	gf, err := os.Open("groups.txt")
+	root, ok := repoRootFrom(".")
+	if !ok {
+		t.Fatal("could not locate repository root")
+	}
+	gf, err := os.Open(filepath.Join(root, defaultGroups))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +424,7 @@ func TestNoNewUpwardReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	uf, err := os.Open("upward.txt")
+	uf, err := os.Open(filepath.Join(root, defaultUpward))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +434,7 @@ func TestNoNewUpwardReferences(t *testing.T) {
 		t.Fatalf("upward.txt: %v", err)
 	}
 	var log strings.Builder
-	ld, err := Load("../core", groups, &log)
+	ld, err := Load(filepath.Join(root, defaultDir), groups, &log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,11 +443,13 @@ func TestNoNewUpwardReferences(t *testing.T) {
 		t.Fatalf("%v\n%s", err, log.String())
 	}
 	found := a.UpwardPairs()
-	t.Log(a.upwardCount(found))
 	added, gone := CheckUpward(found, allowed)
+	// Report failures before informational logs so short summaries (wp testsum)
+	// keep the offending pairs and references at the top.
 	if added != "" {
 		t.Error(added)
 	}
+	t.Log(a.upwardCount(found))
 	// A pair that is gone is not a failure: a change that removes the last
 	// upward reference of a pair, or lands beside one that does, must not be
 	// sent round CI again for it. make coremap-upward prunes the list.

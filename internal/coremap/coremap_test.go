@@ -215,22 +215,20 @@ func TestRun(t *testing.T) {
 		t.Errorf("-json -edge: %v %+v", err, one)
 	}
 	up := dir + "/upward.txt"
-	if out := run("-write-upward", "-upward", up); out != "" {
+	if out := run("-write-upward", "-allow-new-upward", "-upward", up); out != "" {
 		t.Errorf("-write-upward wrote to stdout:\n%s", out)
 	}
 	if b, err := os.ReadFile(up); err != nil || !strings.Contains(string(b), "\npr>issues\n") {
 		t.Errorf("-write-upward -upward: %v\n%s", err, b)
 	}
-	absDefaultUpward, err := filepath.Abs(defaultUpward)
-	if err != nil {
-		t.Fatal(err)
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "name another -upward") {
+		t.Errorf("-write-upward with foreign -dir/-groups: got %v, want guard refusal", err)
 	}
 	for _, bad := range [][]string{
 		{"-edge", "nope"}, {"-edge", "pr>"}, {"stray"}, {"-groups", dir + "/missing"},
 		{"-json", "-affinity", "-group", "pr"},
-		{"-write-upward"}, // another -dir and -groups than the test's, to the test's upward.txt
-		{"-write-upward", "-upward", "./" + defaultUpward},
-		{"-write-upward", "-upward", absDefaultUpward},
+		{"-write-upward", "-allow-new-upward", "-suggest-order", "-upward", up},
+		{"-write-upward", "-allow-new-upward", "-per-file", "-upward", up},
 	} {
 		if err := Run(append([]string{"-dir", fixtureDir, "-groups", groups}, bad...), io.Discard, io.Discard); err == nil {
 			t.Errorf("%v accepted", bad)
