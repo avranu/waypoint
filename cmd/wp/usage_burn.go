@@ -878,9 +878,10 @@ var burnNow = time.Now
 
 // burnState is what the hook keeps per session, in <config>/burn/<id>.json.
 type burnState struct {
-	Tree      *burnTree `json:"tree"`
-	AlertRate float64   `json:"alert_rate,omitempty"` // $/h at the last alert
-	AlertAt   time.Time `json:"alert_at,omitzero"`
+	Tree           *burnTree `json:"tree"`
+	TranscriptPath string    `json:"transcript_path,omitempty"` // logical transcript path across any CLAUDE_CONFIG_DIR / harness
+	AlertRate      float64   `json:"alert_rate,omitempty"`      // $/h at the last alert
+	AlertAt        time.Time `json:"alert_at,omitzero"`
 	// A fan-out package's session (WP-148): told to hand off at its budget,
 	// stopped at 1.5 times it.
 	BudgetSaid    bool `json:"budget_said,omitempty"`
@@ -1058,14 +1059,20 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		return text, stop
 	}
 	prices := c.loadBurnPrices(false)
+	logicalPath := logicalTranscript(in.TranscriptPath)
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
+		pathChanged := false
+		if st.TranscriptPath != logicalPath {
+			st.TranscriptPath = logicalPath
+			pathChanged = true
+		}
 		schedChanged := guardNoteScheduledTool(in, st, burnNow())
 		files := burnFiles(in.TranscriptPath)
 		st.Tree.bounded, st.Tree.budget = true, burnHookBudget
 		changed := st.Tree.update(files, prices)
 		st.Tree.bounded = false
 		if st.Tree.behind(files) {
-			return changed || schedChanged
+			return changed || schedChanged || pathChanged
 		}
 		var mutated bool
 		if !quiet {
@@ -1083,7 +1090,7 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 			guardText = strings.TrimSpace(guardText + "\n" + guardStop)
 		}
 		text = strings.TrimSpace(text + "\n" + guardText)
-		return changed || schedChanged || mutated || budgetChanged || guardChanged
+		return changed || schedChanged || mutated || budgetChanged || guardChanged || pathChanged
 	})
 	return text, stop
 }

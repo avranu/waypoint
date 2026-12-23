@@ -73,6 +73,7 @@ type usageSyncResult struct {
 	Skipped       int64            `json:"skipped"`
 	Unknown       map[string]int64 `json:"unknown,omitempty"`
 	Inventory     map[string]int   `json:"inventory,omitempty"`
+	Pruned        int              `json:"pruned,omitempty"`                    // dead usage-state entries dropped after grace window
 	SharedIDs     int64            `json:"messages_in_several_files,omitempty"` // dry runs: the same message in two files
 	Elapsed       string           `json:"elapsed"`
 	// Archive: the transcript archive upload (WP-1466); ArchiveError when it
@@ -105,11 +106,24 @@ var (
 const (
 	usageStateFile = "usage-state.json"
 	inventoryEvery = 12 * time.Hour
+	// usageMissingGrace requires a transcript to be confirmed absent on disk
+	// across separate syncs spanning at least 24 hours before its saved offset
+	// is dropped, protecting against transient unmounts or file moves.
+	usageMissingGrace = 24 * time.Hour
+	// usagePruneEvery amortizes full st.Files lstat sweeps to at most once per
+	// hour so per-turn hooks do not stat every tracked transcript on every turn.
+	usagePruneEvery = time.Hour
 )
+
+// usageNow is the clock for usage-state grace checks (swapped in tests).
+var usageNow = time.Now
 
 // usageState is wp's memory of what was uploaded.
 type usageState struct {
 	Files        map[string]*usageFileState `json:"files"`
+	Missing      map[string]int64           `json:"missing,omitempty"`   // path -> unix seconds first seen absent
+	Cwds         []string                   `json:"cwds,omitempty"`      // known project/working dirs preserved for inventory after transcript pruning
+	PrunedAt     int64                      `json:"pruned_at,omitempty"` // unix seconds of last completed pruneUsageState scan
 	InventoryAt  int64                      `json:"inventory_at,omitempty"`
 	InventorySum string                     `json:"inventory_sum,omitempty"`
 }
@@ -123,6 +137,265 @@ func loadUsageState(dir string) usageState {
 		s.Files = map[string]*usageFileState{}
 	}
 	return s
+}
+
+// antigravitySiblingTranscript returns the companion Antigravity transcript
+// path (transcript.jsonl <-> transcript_full.jsonl) for logical, or "" for
+// other transcript names.
+func antigravitySiblingTranscript(logical string) string {
+	switch filepath.Base(logical) {
+	case "transcript.jsonl":
+		return filepath.Join(filepath.Dir(logical), "transcript_full.jsonl")
+	case "transcript_full.jsonl":
+		return filepath.Join(filepath.Dir(logical), "transcript.jsonl")
+	}
+	return ""
+}
+
+// transcriptRootDir returns the root directory that holds transcripts of p's
+// harness (e.g. <claude>/projects, <agy>/brain, <gemini>/.gemini/tmp,
+// <codex>/sessions, or p's parent directory for other layouts). Requiring this
+// root to exist as a directory prevents transient ENOENT on an unmounted or
+// unavailable volume from wiping tracked state.
+func transcriptRootDir(p string) string {
+	clean := filepath.Clean(p)
+	sep := string(filepath.Separator)
+	if strings.Contains(clean, sep+".system_generated"+sep+"logs"+sep) {
+		if idx := strings.LastIndex(clean, sep+"brain"+sep); idx >= 0 {
+			return clean[:idx+len(sep+"brain")]
+		}
+	}
+	if idx := strings.LastIndex(clean, sep+".gemini"+sep+"tmp"+sep); idx >= 0 {
+		return clean[:idx+len(sep+".gemini"+sep+"tmp")]
+	}
+	if idx := strings.LastIndex(clean, sep+"projects"+sep); idx >= 0 {
+		return clean[:idx+len(sep+"projects")]
+	}
+	for _, marker := range []string{"archived_sessions", "sessions"} {
+		if idx := strings.LastIndex(clean, sep+marker+sep); idx >= 0 {
+			return clean[:idx+len(sep+marker)]
+		}
+	}
+	return filepath.Dir(clean)
+}
+
+func transcriptRootAvailable(root string, cache map[string]bool) bool {
+	if root == "" {
+		return false
+	}
+	if ok, seen := cache[root]; seen {
+		return ok
+	}
+	fi, err := os.Stat(root)
+	ok := err == nil && fi.IsDir()
+	if cache != nil {
+		cache[root] = ok
+	}
+	return ok
+}
+
+// usageTranscriptConfirmedGone reports whether p is confirmed absent on disk
+// while its transcript root directory is available.
+func usageTranscriptConfirmedGone(p string, rootAvail map[string]bool) bool {
+	if !filepath.IsAbs(p) {
+		return false
+	}
+	if !transcriptRootAvailable(transcriptRootDir(p), rootAvail) {
+		return false
+	}
+	return usageTranscriptMissing(p)
+}
+
+func preserveCwd(cwdSet map[string]bool, cwd string) bool {
+	cwd = filepath.Clean(cwd)
+	if cwd == "" || cwd == "." || !filepath.IsAbs(cwd) {
+		return false
+	}
+	changed := false
+	if roots := projectRoots([]string{cwd}); len(roots) > 0 {
+		for r := range roots {
+			if !cwdSet[r] {
+				cwdSet[r] = true
+				changed = true
+			}
+		}
+		return changed
+	}
+	if fi, err := os.Stat(cwd); err == nil && fi.IsDir() {
+		if !cwdSet[cwd] {
+			cwdSet[cwd] = true
+			changed = true
+		}
+	}
+	return changed
+}
+
+// maybePruneUsageState runs pruneUsageStateCtx at most once per usagePruneEvery
+// (handling backward clock skew) and only advances st.PrunedAt when the full
+// scan completes without context cancellation.
+func maybePruneUsageState(ctx context.Context, st *usageState, live map[string]bool, now time.Time) (pruned int, dirty bool) {
+	if st == nil {
+		return 0, false
+	}
+	nowUnix := now.Unix()
+	intervalSec := int64(usagePruneEvery / time.Second)
+	if st.PrunedAt > 0 && st.PrunedAt <= nowUnix && nowUnix-st.PrunedAt < intervalSec {
+		return 0, false
+	}
+	pruned, dirty, completed := pruneUsageStateCtx(ctx, st, live, now)
+	if completed {
+		if st.PrunedAt != nowUnix {
+			st.PrunedAt = nowUnix
+			dirty = true
+		}
+	}
+	return pruned, dirty
+}
+
+// pruneUsageState tracks entries in st.Files whose transcript is confirmed
+// absent on disk (neither the .jsonl nor its .jsonl.gz nor, for Antigravity,
+// its sibling transcript exists) while its transcript root is available, and
+// drops them once they remain absent for at least usageMissingGrace. Any Cwd
+// from a dropped entry is preserved in st.Cwds while its project or directory
+// still exists on disk so project-level inventory is not lost.
+func pruneUsageState(st *usageState, live map[string]bool, now time.Time) (pruned int, dirty bool) {
+	pruned, dirty, _ = pruneUsageStateCtx(context.Background(), st, live, now)
+	return pruned, dirty
+}
+
+func pruneUsageStateCtx(ctx context.Context, st *usageState, live map[string]bool, now time.Time) (pruned int, dirty bool, completed bool) {
+	if st == nil {
+		return 0, false, true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, false, false
+	}
+	nowUnix := now.Unix()
+	graceSec := int64(usageMissingGrace / time.Second)
+	rootAvail := map[string]bool{}
+	cwdSet := make(map[string]bool, len(st.Cwds))
+	for _, d := range st.Cwds {
+		if d != "" {
+			cwdSet[filepath.Clean(d)] = true
+		}
+	}
+	cwdsChanged := false
+	i := 0
+	for p, s := range st.Files {
+		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+			if cwdsChanged {
+				st.Cwds = sortedKeys(cwdSet)
+				dirty = true
+			}
+			return pruned, dirty, false
+		}
+		i++
+		if p == "" || s == nil {
+			delete(st.Files, p)
+			delete(st.Missing, p)
+			pruned++
+			dirty = true
+			continue
+		}
+		if live[p] {
+			if _, had := st.Missing[p]; had {
+				delete(st.Missing, p)
+				dirty = true
+			}
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			if _, had := st.Missing[p]; had {
+				delete(st.Missing, p)
+				dirty = true
+			}
+			continue
+		}
+		if !transcriptRootAvailable(transcriptRootDir(p), rootAvail) {
+			continue
+		}
+		if !usageTranscriptMissing(p) {
+			if _, had := st.Missing[p]; had {
+				delete(st.Missing, p)
+				dirty = true
+			}
+			continue
+		}
+		first, seen := st.Missing[p]
+		if !seen || first <= 0 || first > nowUnix {
+			if st.Missing == nil {
+				st.Missing = map[string]int64{}
+			}
+			st.Missing[p] = nowUnix
+			dirty = true
+			continue
+		}
+		if nowUnix-first >= graceSec {
+			if s.Cwd != "" && preserveCwd(cwdSet, s.Cwd) {
+				cwdsChanged = true
+			}
+			delete(st.Files, p)
+			delete(st.Missing, p)
+			pruned++
+			dirty = true
+		}
+	}
+	for p := range st.Missing {
+		if _, ok := st.Files[p]; !ok {
+			delete(st.Missing, p)
+			dirty = true
+		}
+	}
+	if len(st.Missing) == 0 {
+		st.Missing = nil
+	}
+	for d := range cwdSet {
+		if _, err := os.Stat(d); errors.Is(err, os.ErrNotExist) {
+			parent := filepath.Dir(d)
+			if parent != d {
+				if pfi, perr := os.Stat(parent); perr == nil && pfi.IsDir() && len(projectRoots([]string{d})) == 0 {
+					delete(cwdSet, d)
+					cwdsChanged = true
+				}
+			}
+		}
+	}
+	if cwdsChanged {
+		if len(cwdSet) == 0 {
+			st.Cwds = nil
+		} else {
+			st.Cwds = sortedKeys(cwdSet)
+		}
+		dirty = true
+	}
+	return pruned, dirty, true
+}
+
+// usageTranscriptMissing reports whether p is confirmed absent on disk: both
+// the plain transcript and its .gz counterpart (plus any Antigravity sibling)
+// must fail os.Lstat with os.ErrNotExist.
+func usageTranscriptMissing(p string) bool {
+	if !filepath.IsAbs(p) {
+		return false
+	}
+	logical := logicalTranscript(p)
+	if _, err := os.Lstat(logical); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if strings.HasSuffix(logical, transcriptExt) {
+		if _, err := os.Lstat(logical + ".gz"); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	if sibling := antigravitySiblingTranscript(logical); sibling != "" {
+		if _, err := os.Lstat(sibling); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if _, err := os.Lstat(sibling + ".gz"); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
 }
 
 // claudeDir is Claude Code's config directory.
@@ -428,13 +701,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		}
 		// If an earlier sync already tracked the sibling file (transcript_full.jsonl
 		// vs transcript.jsonl), keep using that sibling to prevent double-counting.
-		var sibling string
-		switch filepath.Base(files[i].Path) {
-		case "transcript.jsonl":
-			sibling = filepath.Join(filepath.Dir(files[i].Path), "transcript_full.jsonl")
-		case "transcript_full.jsonl":
-			sibling = filepath.Join(filepath.Dir(files[i].Path), "transcript.jsonl")
-		}
+		sibling := antigravitySiblingTranscript(files[i].Path)
 		if sibling != "" && st.Files[sibling] != nil {
 			if fi, err := os.Lstat(sibling); err == nil && fi.Mode().IsRegular() {
 				files[i].Path = sibling
@@ -443,6 +710,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 				// counted under it, so its steps aren't counted again.
 				st.Files[files[i].Path] = agyMovedState(*st.Files[sibling])
 				delete(st.Files, sibling)
+				delete(st.Missing, sibling)
 			}
 		}
 	}
@@ -454,12 +722,29 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		seen[f.Path] = true
 		return dup
 	})
+	stateDirty := false
+	if !o.DryRun && !o.OnlyFiles && o.ctx().Err() == nil {
+		pruneCtx := o.ctx()
+		var pruneCancel context.CancelFunc
+		if o.Hook {
+			if left := usageHookUploadBudget/2 - time.Since(started); left > 0 {
+				pruneCtx, pruneCancel = context.WithTimeout(pruneCtx, left)
+			} else {
+				pruneCtx, pruneCancel = context.WithCancel(pruneCtx)
+				pruneCancel()
+			}
+		}
+		res.Pruned, stateDirty = maybePruneUsageState(pruneCtx, &st, seen, usageNow())
+		if pruneCancel != nil {
+			pruneCancel()
+		}
+	}
 	if !o.OnlyFiles {
 		files = append(files, outdatedTranscripts(root, &st, files)...)
 	}
 	res.Files = len(files)
 	if o.DryRun {
-		cp := usageState{Files: map[string]*usageFileState{}, InventoryAt: st.InventoryAt, InventorySum: st.InventorySum}
+		cp := usageState{Files: map[string]*usageFileState{}, Cwds: slices.Clone(st.Cwds), InventoryAt: st.InventoryAt, InventorySum: st.InventorySum}
 		for k, v := range st.Files {
 			cv := *v
 			cp.Files[k] = &cv
@@ -568,8 +853,8 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			ps := p.State
 			st.Files[p.File.Path] = &ps
 		}
-		if !o.DryRun && len(pending) > 0 {
-			if err := writeJSON(filepath.Join(c.dir, usageStateFile), st); err != nil {
+		if !o.DryRun && (len(pending) > 0 || (final && (stateDirty || inv != nil))) {
+			if err := writeCompactJSON(filepath.Join(c.dir, usageStateFile), st); err != nil {
 				flushErr = err
 			}
 		}
@@ -631,6 +916,11 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 				cwds[f.Cwd] = true
 			}
 		}
+		for _, d := range st.Cwds {
+			if d != "" {
+				cwds[d] = true
+			}
+		}
 		items := collectInventory(root, sortedKeys(cwds))
 		res.Inventory = map[string]int{}
 		for _, it := range items {
@@ -649,6 +939,11 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		st.InventorySum, st.InventoryAt = "", 0
 	}
 	release()
+	if !o.DryRun && !o.OnlyFiles && c.dir != "" && o.ctx().Err() == nil {
+		now := usageNow()
+		c.maybePruneBurnDir(now)
+		c.maybeSweepTempFiles(now)
+	}
 	if !o.NoArchive && archiveEnabled() {
 		ar, aerr := usageArchive(c, o, root, started)
 		res.Archive = ar
