@@ -1,7 +1,10 @@
 package core
 
 import (
+	"context"
 	"crypto/tls"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -507,4 +510,165 @@ func TestShipTriedRefusedNotice(t *testing.T) {
 	if n := e.noticeCount("Waypoint can't open%"); n != 1 {
 		t.Fatalf("sent %d retry notices after a stop that failed, want 1", n)
 	}
+}
+
+type draftFaultConnector struct {
+	drv   driver.Driver
+	dsn   string
+	fault error
+}
+
+func (c *draftFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &draftFaultConn{Conn: conn, fault: c.fault}, nil
+}
+
+func (c *draftFaultConnector) Driver() driver.Driver { return c.drv }
+
+type draftFaultConn struct {
+	driver.Conn
+	fault error
+}
+
+func (c *draftFaultConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.TrimSpace(query) == "SELECT draft FROM issues WHERE id = ?" {
+		return nil, c.fault
+	}
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+func (c *draftFaultConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func withDraftReadFault(t *testing.T, e *loopEnv, fault error) {
+	t.Helper()
+	var seq int
+	var name, file string
+	if err := e.s.db.R.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &file); err != nil {
+		t.Fatalf("PRAGMA database_list: %v", err)
+	}
+	orig := e.s.db.R
+	wrapped := sql.OpenDB(&draftFaultConnector{drv: orig.Driver(), dsn: file, fault: fault})
+	t.Cleanup(func() {
+		e.s.db.R = orig
+		_ = wrapped.Close()
+	})
+	e.s.db.R = wrapped
+}
+
+// WP-2688 (audit 5749.1, 5749.2): a failed or cancelled isDraft lookup in
+// issueRole must propagate its error rather than masquerading as not-found:
+// shipAlso must retry instead of permanently refusing a real Also task, and
+// OpenPullRequest / refuseDiagnoseShip / AgentDone must fail closed instead of
+// skipping structured or diagnose-round gates. Real drafts stay hidden.
+func TestDraftReadFaultDoesNotPermanentRefuseOrBypassShipGates(t *testing.T) {
+	faults := []struct {
+		name string
+		err  error
+	}{
+		{name: "db read fault", err: errors.New("sqlite busy: draft read failed")},
+		{name: "context canceled", err: context.Canceled},
+	}
+
+	for _, f := range faults {
+		t.Run("shipAlso/"+f.name, func(t *testing.T) {
+			e := newLoopEnv(t, map[string]string{"": "critical"})
+			other, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: "APP", Title: "Also task"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := e.s.projectByRef(e.ctx, e.s.db.R, "APP")
+			if err != nil {
+				t.Fatal(err)
+			}
+			withDraftReadFault(t, e, f.err)
+
+			err = e.s.shipAlso(e.ctx, e.ag, p, &OpenPRInput{Also: []string{other.Key}})
+			if err == nil || !errors.Is(err, f.err) {
+				t.Fatalf("shipAlso err = %v, want %v", err, f.err)
+			}
+			if shipRefused(err) || kernel.IsInvalid(err) {
+				t.Fatalf("shipAlso treated draft read fault as permanent refusal: %v", err)
+			}
+		})
+
+		t.Run("OpenPullRequest/"+f.name, func(t *testing.T) {
+			e := newLoopEnv(t, map[string]string{"": "critical"})
+			var pid int64
+			if err := e.s.db.R.QueryRow(`SELECT project_id FROM issues WHERE id = ?`, e.task.ID).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			now := e.s.nowMS()
+			e.exec(`INSERT INTO structured_stage_runs
+				(issue_id, project_id, stage_index, stage_id, stage_name, state, review_enabled, blind, max_rounds, reflexion_json, updated_at)
+				VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 1, 2, '[]', ?),
+				       (?, ?, 1, 'ship', 'Verify & Ship', ?, 0, 1, 1, '[]', ?)`,
+				e.task.ID, pid, StructuredStageFallback, now, e.task.ID, pid, StructuredStageWorking, now)
+			withDraftReadFault(t, e, f.err)
+
+			res, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+				Project: "APP", Repo: "acme/app", Head: "wp-1-first", Title: "First",
+				For: e.task.Key, Issue: e.task.Key, Review: ShipSkip, Reason: "test",
+			})
+			if err == nil || !errors.Is(err, f.err) {
+				t.Fatalf("OpenPullRequest = (res=%+v, err=%v), want %v", res, err, f.err)
+			}
+			if len(e.g.created) != 0 {
+				t.Fatalf("opened %d PRs despite draft read fault on fallback task, want 0", len(e.g.created))
+			}
+			if shipRefused(err) {
+				t.Fatalf("OpenPullRequest draft read fault marked permanent: %v", err)
+			}
+		})
+
+		t.Run("refuseDiagnoseShip/"+f.name, func(t *testing.T) {
+			e := newLoopEnv(t, map[string]string{"": "critical"})
+			withDraftReadFault(t, e, f.err)
+
+			err := e.s.refuseDiagnoseShip(e.ctx, e.ag, []string{e.task.Key})
+			if err == nil || !errors.Is(err, f.err) {
+				t.Fatalf("refuseDiagnoseShip err = %v, want %v", err, f.err)
+			}
+		})
+
+		t.Run("AgentDone/"+f.name, func(t *testing.T) {
+			e := newLoopEnv(t, map[string]string{"": "critical"})
+			var pid int64
+			if err := e.s.db.R.QueryRow(`SELECT project_id FROM issues WHERE id = ?`, e.task.ID).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			now := e.s.nowMS()
+			e.exec(`INSERT INTO structured_stage_runs
+				(issue_id, project_id, stage_index, stage_id, stage_name, state, review_enabled, blind, max_rounds, reflexion_json, updated_at)
+				VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 1, 2, '[]', ?),
+				       (?, ?, 1, 'ship', 'Verify & Ship', ?, 0, 1, 1, '[]', ?)`,
+				e.task.ID, pid, StructuredStageFallback, now, e.task.ID, pid, StructuredStageWorking, now)
+			withDraftReadFault(t, e, f.err)
+
+			_, err := e.s.AgentDone(e.ctx, e.ag, e.task.Key, AgentDoneInput{Comment: "done"})
+			if err == nil || !errors.Is(err, f.err) {
+				t.Fatalf("AgentDone err = %v, want %v", err, f.err)
+			}
+		})
+	}
+
+	t.Run("real draft stays hidden and refused in shipAlso", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical"})
+		draft, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: "APP", Title: "Draft task", Draft: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := e.s.projectByRef(e.ctx, e.s.db.R, "APP")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = e.s.shipAlso(e.ctx, e.ag, p, &OpenPRInput{Also: []string{draft.Key}})
+		if err == nil || !shipRefused(err) {
+			t.Fatalf("shipAlso on real draft = %v, want permanent refusal", err)
+		}
+	})
 }

@@ -1190,7 +1190,11 @@ func (s *Service) AgentDone(ctx context.Context, actor *Actor, ref string, in Ag
 		}
 	}
 	if s.stages != nil {
-		if pre, _, perr := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false); perr == nil && pre != nil {
+		pre, _, perr := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false)
+		if perr != nil && !missingOrDenied(perr) && !IsInvalid(perr) {
+			return nil, perr
+		}
+		if perr == nil && pre != nil {
 			if gate := s.checkStructuredShipGateFor(ctx, actor, pre.ID, pre.Key); gate != "" {
 				return nil, invalid("%s", gate)
 			}

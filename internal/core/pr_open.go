@@ -192,44 +192,45 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	gateKeys = append(gateKeys, in.Also...)
 	for _, taskKey := range gateKeys {
 		iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false)
-		// A failed read must not skip the gate; a missing or hidden task is
-		// the later checks' to refuse.
-		if readFault(ierr) && !missingOrDenied(ierr) {
-			return nil, ierr
-		}
-		if ierr == nil {
-			rec, blockMsg := s.planFailedStageRecoveryForShip(ctx, actor, p, iss, in.Review)
-			if blockMsg != "" {
-				// Not permanent, even for a skipped review: the stopped stage
-				// can be aborted, or the task taken, and the same ship pass.
-				return nil, invalid("%s", blockMsg)
+		// A failed or cancelled read must not skip the gate; only a missing or
+		// hidden task is left for the later checks to handle.
+		if ierr != nil {
+			if !missingOrDenied(ierr) {
+				return nil, ierr
 			}
-			if rec != nil {
-				pendingStageRecoveries = append(pendingStageRecoveries, rec)
+			continue
+		}
+		rec, blockMsg := s.planFailedStageRecoveryForShip(ctx, actor, p, iss, in.Review)
+		if blockMsg != "" {
+			// Not permanent, even for a skipped review: the stopped stage
+			// can be aborted, or the task taken, and the same ship pass.
+			return nil, invalid("%s", blockMsg)
+		}
+		if rec != nil {
+			pendingStageRecoveries = append(pendingStageRecoveries, rec)
+			if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
+				in.Review = ShipReview
+			}
+		} else {
+			if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
+				return nil, invalid("%s", msg)
+			}
+			needsReview, rerr := s.structuredRequiresShipReview(ctx, iss.ID)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if needsReview && !isDirectPerson(actor) {
+				if in.Review == ShipSkip {
+					return nil, permanentShip(skipReviewRefused, iss.Key)
+				}
 				if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
 					in.Review = ShipReview
 				}
-			} else {
-				if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
-					return nil, invalid("%s", msg)
-				}
-				needsReview, rerr := s.structuredRequiresShipReview(ctx, iss.ID)
-				if rerr != nil {
-					return nil, rerr
-				}
-				if needsReview && !isDirectPerson(actor) {
-					if in.Review == ShipSkip {
-						return nil, permanentShip(skipReviewRefused, iss.Key)
-					}
-					if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
-						in.Review = ShipReview
-					}
-				}
 			}
-			if !seenShipIssue[iss.ID] {
-				seenShipIssue[iss.ID] = true
-				shipIssueIDs = append(shipIssueIDs, iss.ID)
-			}
+		}
+		if !seenShipIssue[iss.ID] {
+			seenShipIssue[iss.ID] = true
+			shipIssueIDs = append(shipIssueIDs, iss.ID)
 		}
 	}
 	repos, err := s.ListProjectRepos(ctx, actor, p.Key)
@@ -1057,6 +1058,9 @@ func (s *Service) refuseDiagnoseShip(ctx context.Context, actor *Actor, refs []s
 		}
 		i, _, err := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false)
 		if err != nil {
+			if !missingOrDenied(err) && !IsInvalid(err) {
+				return err
+			}
 			continue
 		}
 		o, err := s.objectiveRow(ctx, s.db.R, i.ID)

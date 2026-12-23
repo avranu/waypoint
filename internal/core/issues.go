@@ -525,8 +525,14 @@ func (s *Service) issueRole(ctx context.Context, q queryer, actor *Actor, i *Iss
 	if actor == nil || actor.User == nil {
 		return RoleNone, nil
 	}
-	if actor.HidesDrafts() && s.isDraft(ctx, q, i.ID) {
-		return RoleNone, nil
+	if actor.HidesDrafts() {
+		draft, err := s.isDraft(ctx, q, i.ID)
+		if err != nil {
+			return RoleNone, err
+		}
+		if draft {
+			return RoleNone, nil
+		}
 	}
 	if actor.Automation != nil && actor.Automation.ProjectID == i.ProjectID {
 		return RoleEditor, nil
@@ -539,21 +545,19 @@ func (s *Service) issueRole(ctx context.Context, q queryer, actor *Actor, i *Iss
 }
 
 // isDraft reports whether the issue is a draft (WP-42), from the database
-// so callers holding only an id can't get it wrong; a failed lookup counts
-// as one, failing closed.
-func (s *Service) isDraft(ctx context.Context, q queryer, id int64) bool {
+// so callers holding only an id can't get it wrong. Read and cancellation
+// errors are returned so callers never mistake a failed lookup for a hidden
+// or missing issue.
+func (s *Service) isDraft(ctx context.Context, q queryer, id int64) (bool, error) {
 	var d bool
 	err := q.QueryRowContext(ctx, `SELECT draft FROM issues WHERE id = ?`, id).Scan(&d)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false
+		return false, nil
 	}
 	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read is draft", "id", id, "err", err)
-		}
-		return true
+		return false, err
 	}
-	return d
+	return d, nil
 }
 
 // canSee reports whether the actor can open the issue.
@@ -573,7 +577,18 @@ func (s *Service) canSee(ctx context.Context, q queryer, actor *Actor, id, proje
 func (s *Service) hideParents(ctx context.Context, q queryer, actor *Actor, issues []*Issue) {
 	if actor.HidesDrafts() {
 		for _, i := range issues {
-			if i.Parent != nil && s.isDraft(ctx, q, i.Parent.ID) {
+			if i.Parent == nil {
+				continue
+			}
+			draft, err := s.isDraft(ctx, q, i.Parent.ID)
+			if err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "read is draft", "id", i.Parent.ID, "err", err)
+				}
+				i.Parent, i.ParentID = nil, nil
+				continue
+			}
+			if draft {
 				i.Parent, i.ParentID = nil, nil
 			}
 		}
