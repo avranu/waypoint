@@ -181,7 +181,7 @@ const FeatureOpenLLMs = "openllms"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureTakeover}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -1081,6 +1081,8 @@ var claimOrder = []string{
 // checked by runnerHasFeatures.
 const jobFeatureCol = `trim(` +
 	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.t3_provider'), '') != '' THEN '` + FeatureAutopilotT3 + `,' ELSE '' END || ` +
+	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.takeover'), 0) != 0 THEN '` + FeatureTakeover + `,' ELSE '' END || ` +
 	`CASE WHEN kind = '` + JobMessage + `' AND coalesce(json_extract(input, '$.t3_thread_id'), '') != '' AND coalesce(json_extract(input, '$.compact'), 0) = 0 AND (coalesce(json_extract(input, '$.cli'), '') NOT IN ('', 'claude') OR coalesce(json_extract(input, '$.cli_id'), '') = '') THEN '` + FeatureT3Message + `,' ` +
 	`WHEN kind = '` + JobMessage + `' AND coalesce(json_extract(input, '$.cli'), '') NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
@@ -1093,6 +1095,8 @@ const jobFeatureCol = `trim(` +
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
 const jobFeatureColJ = `trim(` +
 	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.t3_provider'), '') != '' THEN '` + FeatureAutopilotT3 + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.takeover'), 0) != 0 THEN '` + FeatureTakeover + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind = '` + JobMessage + `' AND coalesce(json_extract(j.input, '$.t3_thread_id'), '') != '' AND coalesce(json_extract(j.input, '$.compact'), 0) = 0 AND (coalesce(json_extract(j.input, '$.cli'), '') NOT IN ('', 'claude') OR coalesce(json_extract(j.input, '$.cli_id'), '') = '') THEN '` + FeatureT3Message + `,' ` +
 	`WHEN j.kind = '` + JobMessage + `' AND coalesce(json_extract(j.input, '$.cli'), '') NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +

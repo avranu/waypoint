@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/alignment"
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -253,6 +254,19 @@ type HookEvent struct {
 	// Citations carries stateless local file:line verification checks extracted
 	// from the Stop message against the git workspace (WP-2277).
 	Citations []alignment.CitationCheck `json:"citations,omitempty"`
+	// SafetySignals carries provider safety classifier refusals or silent
+	// requested-vs-served model mismatches observed from the local transcript
+	// tail during a hook invocation (WP-2694).
+	SafetySignals []HookSafetySignal `json:"safety_signals,omitempty"`
+	// RecentCommands carries shell/tool commands executed during this turn
+	// (extracted from the local transcript tail at Stop, redacted and omitted
+	// under --no-prompts) so Model Watch can detect silent git-revert/subversion
+	// even when the assistant omits it from prose (WP-2694).
+	RecentCommands []string `json:"recent_commands,omitempty"`
+	// ActiveModel carries the latest active main-thread model from the
+	// transcript tail (distinct from WP-2228's weakest-model ev.Model) so Model
+	// Watch compares against the live model after recovery (WP-2694).
+	ActiveModel string `json:"active_model,omitempty"`
 
 	quiet   bool
 	typed   string
@@ -327,6 +341,12 @@ type HookResult struct {
 	// so the CLI keeps its Pending hint armed instead of throttling for 15s
 	// (WP-1869).
 	BundlePending bool `json:"bundle_pending,omitempty"`
+	// DowngradeStop directs CLI hooks to immediately stop the session because
+	// its model downgraded under the user's Model Watch policy (WP-2694).
+	DowngradeStop *HookDowngradeDirective `json:"downgrade_stop,omitempty"`
+	// DowngradeStopUnknown is true when the server could not verify active
+	// downgrade stops (e.g., DB query error); hooks must NOT clear local stops.
+	DowngradeStopUnknown bool `json:"downgrade_stop_unknown,omitempty"`
 }
 
 // SessionForHeader finds the actor's session from the X-Waypoint-Session
@@ -1690,6 +1710,9 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	leftStop := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		for n, ev := range evs {
+			var prevModel string
+			_ = t.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
+				actor.ID(), strings.TrimSpace(ev.Machine), strings.TrimSpace(ev.SessionID)).Scan(&prevModel)
 			x, created, err := s.touchSession(ctx, t, actor, &ev)
 			if err != nil {
 				return err
@@ -1702,6 +1725,75 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				s.log.WarnContext(ctx, "record observed", "session", x.ID, "event", ev.Event, "err", err)
 				if err := s.addDrop(ctx, t, actor, cmp(strings.TrimSpace(ev.Machine), "unknown"), "server_error", ev.Event, 1, s.hookTime(&ev)); err != nil {
 					return err
+				}
+			}
+			// Model Watch: detect model downgrades (PostModelSwitch, silent
+			// requested-vs-served mismatch, or weaker ev.Model vs prior model)
+			// and live transcript safety signals (WP-2694). Ignore subagent
+			// events (ev.AgentID != "") so spawning a Haiku/Sonnet subagent
+			// never falsely triggers a tier_drop downgrade on its Opus parent.
+			// Recompute per event so a later recovery in a multi-event outbox
+			// batch can clear an earlier stop while a stale pre-downgrade event
+			// cannot clear a newer stop.
+			res.DowngradeStop = nil
+			res.DowngradeStopUnknown = false
+			const maxHookSafetySignals = 32
+			if len(ev.SafetySignals) > maxHookSafetySignals {
+				ev.SafetySignals = ev.SafetySignals[len(ev.SafetySignals)-maxHookSafetySignals:]
+			}
+			if len(ev.RecentCommands) > maxHookSafetySignals {
+				ev.RecentCommands = ev.RecentCommands[len(ev.RecentCommands)-maxHookSafetySignals:]
+			}
+			evAt := s.hookTime(&ev)
+			if strings.TrimSpace(ev.AgentID) == "" {
+				fromM := cmp(strings.TrimSpace(ev.FromModel), strings.TrimSpace(prevModel))
+				toM := cmp(strings.TrimSpace(ev.ActiveModel), strings.TrimSpace(ev.Model))
+				// UserPromptSubmit fires before the next API call (so transcript
+				// fallback may still reflect the previous turn); only evaluate a
+				// downgrade when an actual switch/response occurred (PostModelSwitch,
+				// Stop, SessionStart, or explicit FromModel/RequestedModel).
+				shouldCheckDowngrade := ev.Event != "UserPromptSubmit" || strings.TrimSpace(ev.FromModel) != "" || strings.TrimSpace(ev.RequestedModel) != ""
+				if shouldCheckDowngrade && toM != "" && (fromM != "" || strings.TrimSpace(ev.RequestedModel) != "") {
+					if dir, derr := s.checkModelDowngradeTx(ctx, t, actor, x, fromM, toM, strings.TrimSpace(ev.RequestedModel), evAt); derr != nil {
+						s.log.WarnContext(ctx, "model watch: check downgrade", "session", x.ID, "err", derr)
+					} else if dir != nil {
+						res.DowngradeStop = dir
+					}
+				}
+				if len(ev.SafetySignals) > 0 {
+					if dir, serr := s.recordHookSafetySignalsTx(ctx, t, actor, x, &ev, evAt); serr != nil {
+						s.log.WarnContext(ctx, "model watch: record hook safety signals", "session", x.ID, "err", serr)
+					} else if dir != nil {
+						res.DowngradeStop = dir
+					}
+				}
+				if res.DowngradeStop == nil && s.modelWatch != nil {
+					if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr != nil {
+						s.log.WarnContext(ctx, "model watch: check active downgrade stop", "session", x.ID, "err", derr)
+						res.DowngradeStopUnknown = true
+					} else if activeDir != nil {
+						// Only clear an active downgrade stop when a recovery event
+						// (SessionStart, PostModelSwitch, or UserPromptSubmit)
+						// occurred at or after the stop was recorded — never on a
+						// delayed pre-downgrade event drained from the CLI outbox!
+						if toM != "" && activeDir.FromModel != "" && !modelwatch.AssessDowngrade(activeDir.FromModel, toM, "").IsDowngrade &&
+							(ev.Event == "SessionStart" || ev.Event == "PostModelSwitch" || ev.Event == "UserPromptSubmit") &&
+							evAt >= activeDir.StoppedAt {
+							if cerr := s.modelWatch.ClearSessionDowngradeStopsTx(ctx, t, x.ID); cerr != nil {
+								s.log.WarnContext(ctx, "model watch: clear recovered downgrade stop", "session", x.ID, "err", cerr)
+							}
+						} else {
+							res.DowngradeStop = activeDir
+						}
+					}
+				}
+			} else if s.modelWatch != nil {
+				// Subagents still honor an existing active stop on their parent session.
+				if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr != nil {
+					s.log.WarnContext(ctx, "model watch: check active parent downgrade stop", "session", x.ID, "err", derr)
+					res.DowngradeStopUnknown = true
+				} else if activeDir != nil {
+					res.DowngradeStop = activeDir
 				}
 			}
 			if created {
@@ -1738,7 +1830,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			if last && ev.Event == "Stop" {
 				leftStop = sessionLeftAlone(ctx, t, x.ID)
 			}
-			held := pausedStop || leftStop || ev.GuardStopped
+			held := pausedStop || leftStop || ev.GuardStopped || res.DowngradeStop != nil
 			hookRoom := 0
 			startFull := false // SessionStart's context room is used up: leave them queued
 			switch ev.Event {
@@ -1752,7 +1844,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			case "UserPromptSubmit":
 				hookRoom = bundleRoom
 			}
-			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
+			if last && (ev.Event == "SessionStart" || (ev.Event == "UserPromptSubmit" && res.DowngradeStop == nil) || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
 				if !startFull {
 					res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop", hookRoom)
 					if err != nil {
@@ -1760,7 +1852,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 					}
 				}
 			}
-			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !held)) {
+			if last && (ev.Event == "SessionStart" || (ev.Event == "UserPromptSubmit" && res.DowngradeStop == nil) || (ev.Event == "Stop" && !held)) {
 				via := "stop"
 				switch ev.Event {
 				case "SessionStart":
@@ -1821,7 +1913,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 					if err := s.stopStep(ctx, t, x.ID, "left", "you stopped Waypoint in the session"); err != nil {
 						s.log.WarnContext(ctx, "stop step", "session", x.ID, "err", err)
 					}
-				case !ev.StopHookActive && !ev.quiet && !ev.GuardStopped && len(res.Deliver) == 0 && len(res.Messages) == 0:
+				case !ev.StopHookActive && !ev.quiet && !ev.GuardStopped && res.DowngradeStop == nil && len(res.Deliver) == 0 && len(res.Messages) == 0:
 					//wplint:ignore writeclosure agentWork can queue a background safety screen of a candidate task; it screens the task, not this Stop, and records only its own result
 					if note, err := s.autopilotAtStop(ctx, t, x, &ev); err != nil {
 						s.log.WarnContext(ctx, "autopilot at stop", "session", x.ID, "err", err)
@@ -2098,34 +2190,43 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		}
 		sets, args = append(sets, "root = ?"), append(args, root)
 	}
-	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
+	// Only a brand-new session's SessionStart, a non-stale Claude resume
+	// SessionStart (claude --resume --model), a downgrade to a weaker model,
 	// PostModelSwitch, or the first model observed on an active session whose
 	// SessionStart omitted model or reported "auto" (including T3 Code's
 	// Claude Agent SDK sessions and non-Claude harnesses) may update
-	// agent_sessions.model (WP-2036, WP-2228, WP-2335). On a non-Claude
-	// harness a Stop without a model ends that chance (model_unknown); a
-	// Claude session is never locked, so its next active hook or header may
-	// still fill it. EnsureCLISessionWithModel and ObserveSessionHeaderModel
-	// hold header models to the same rule. Upgrades and replayed upgrades
-	// cannot overwrite a known model.
+	// agent_sessions.model (WP-2036, WP-2228, WP-2335, WP-2694). Non-stale
+	// Claude PostModelSwitch and SessionStart(resume) update agent_sessions.model
+	// to reflect the current active model without raising audit-rejection rank
+	// (rejecterModel always uses the weakest model in session_observed).
+	// On a non-Claude harness a Stop without a model ends that chance
+	// (model_unknown); a Claude session is never locked, so its next active hook
+	// or header may still fill it. EnsureCLISessionWithModel and
+	// ObserveSessionHeaderModel hold header models to the downgrade-only rule.
 	//
 	// Only Claude Code sends PostModelSwitch, so on another harness it is a
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
 	// model unless the session stopped without one, after that only a
 	// downgrade.
-	if evModel := strings.TrimSpace(ev.Model); evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
+	// Prefer ActiveModel (the current turn's active main-thread model) over
+	// ev.Model (which may carry WP-2228's full-transcript weakest-model fallback)
+	// so post-recovery Stop/PermissionDenied hooks do not regress x.Model back to
+	// a pre-recovery downgrade while recordObserved still retains the weaker
+	// historical model in session_observed for WP-2228 anti-spoofing (WP-2694).
+	if evModel := cmp(strings.TrimSpace(ev.ActiveModel), strings.TrimSpace(ev.Model)); strings.TrimSpace(ev.AgentID) == "" && evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
 		bareSwitch := ev.Event == "PostModelSwitch" && nonClaude
 		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || ev.Event == "Stop" || bareSwitch
 		switch {
 		case ev.Event == "PostModelSwitch" && !nonClaude:
-			// Claude Code's own /model switch: always the session's model now.
+			// Claude Code's own /model switch: always the session's model now,
+			// unless replayed late from an outbox (at < x.LastSeenAt).
 			// It can't raise the session's rank: rejecterModel takes the
 			// weakest model observed, the one switched from included
 			// (recordObserved).
-			allowModel = true
-		case ev.Event == "SessionStart" && created:
+			allowModel = created || at >= x.LastSeenAt.UnixMilli()
+		case ev.Event == "SessionStart" && (created || (!nonClaude && ev.Source == "resume" && at >= x.LastSeenAt.UnixMilli())):
 			allowModel = true
 		case claim && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
@@ -2469,6 +2570,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 		}
 		s.emitAlignmentEval(t, x, ev)
+		s.maybeEmitModelWatchAuditTx(ctx, t, x, ev, at)
 		return setState(SessionIdle, "")
 	case "SubagentStart", "SubagentStop":
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "subagent", "", 0, "", "", strings.ToLower(strings.TrimPrefix(ev.Event, "Subagent"))+" "+ev.AgentType, x.projectID,
@@ -2543,6 +2645,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				s.log.WarnContext(ctx, "clear active dispatch at session end", "session", x.ID, "err", err)
 			}
 		}
+		s.maybeEmitModelWatchAuditTx(ctx, t, x, ev, at)
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))
 		return nil
 	}

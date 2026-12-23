@@ -202,6 +202,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/ai/safety-drill", a(s.safetyDrill))
 	mux.HandleFunc("POST /api/v1/ai/safety-drill", a(s.runSafetyDrill))
 	s.alignmentRoutes(mux)
+	s.modelWatchRoutes(mux)
 	mux.HandleFunc("GET /api/v1/ai/review-arms", a(s.reviewArms))
 	mux.HandleFunc("PUT /api/v1/ai/review-arms/pins", a(s.pinReviewArm))
 	mux.HandleFunc("GET /api/v1/objectives", a(s.listObjectives))

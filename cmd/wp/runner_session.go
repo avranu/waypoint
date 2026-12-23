@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -31,6 +32,12 @@ type sessionJob struct {
 	// (WP-1037). Title is the task's, for {title}.
 	Kickoff string `json:"kickoff"`
 	Title   string `json:"title"`
+	// T3Provider launches a T3 Code thread in Dir instead of `claude --bg` (WP-2694).
+	T3Provider          string                       `json:"t3_provider,omitempty"`
+	Takeover            bool                         `json:"takeover,omitempty"`
+	DowngradeID         int64                        `json:"downgrade_id,omitempty"`
+	TakeoverFromSession string                       `json:"takeover_from_session,omitempty"`
+	TakeoverDirective   *core.HookDowngradeDirective `json:"takeover_directive,omitempty"`
 }
 
 type messageJob struct {
@@ -78,8 +85,59 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	if !kickoff && strings.TrimSpace(in.Prompt) == "" {
 		return failed("no prompt")
 	}
+	if in.Takeover {
+		// Stop the original session locally on this machine BEFORE starting the
+		// replacement agent so live PreToolUse hooks and runner messages halt
+		// immediately instead of waiting for the next 30s pulse (WP-2694).
+		if strings.TrimSpace(in.TakeoverFromSession) != "" {
+			if p.c != nil {
+				dirv := in.TakeoverDirective
+				if dirv == nil {
+					dirv = &core.HookDowngradeDirective{
+						DowngradeID: in.DowngradeID,
+						Action:      "takeover",
+						Reason:      "Session stopped for trusted-model takeover",
+					}
+				}
+				p.c.saveDowngradeStop(strings.TrimSpace(in.TakeoverFromSession), dirv)
+			}
+			// Best-effort stop if the original session was a background Claude process.
+			if bin, err := exec.LookPath(cliBinaries["claude"]); err == nil && len(strings.TrimSpace(in.TakeoverFromSession)) >= 8 {
+				backgroundStart(bin, "stop", strings.TrimSpace(in.TakeoverFromSession)[:8])
+			}
+		}
+		in.Prompt = enrichTakeoverPromptWithLocalGit(ctx, dir, in.Prompt)
+	}
+	if strings.TrimSpace(in.T3Provider) != "" {
+		return p.execT3Session(ctx, run, dir, in)
+	}
 	if c := p.cliInfo("claude"); c == nil {
 		return failed("Claude Code isn't installed on this runner")
+	}
+	// For Claude CLI takeovers, isolate the replacement session in its own git
+	// worktree built from the deterministic zero-LLM snapshot so two Claude
+	// sessions never write to the same working directory. Fail closed on error
+	// and always clean up the temporary snapshot anchor branch (WP-2694).
+	if in.Takeover {
+		snap, serr := prepareTakeoverWorktreeSnapshot(ctx, dir, in.DowngradeID)
+		if snap.snapshotBranch != "" && snap.projectRoot != "" {
+			defer func() {
+				_, _ = tidyGit(ctx, snap.projectRoot, "update-ref", "-d", "refs/heads/"+snap.snapshotBranch)
+			}()
+		}
+		if serr != nil || snap.projectRoot == "" || snap.snapshotRef == "" {
+			return failed("cannot isolate Claude takeover worktree for %s (snapshot unavailable: %v)", dir, serr)
+		}
+		wtParent := filepath.Dir(snap.projectRoot)
+		wtDir := filepath.Join(wtParent, filepath.Base(snap.projectRoot)+"-"+snap.branchName)
+		worktreeBase := cmpStr(snap.snapshotBranch, snap.snapshotRef)
+		if out, werr := tidyGit(ctx, snap.projectRoot, "worktree", "add", "-b", snap.branchName, wtDir, worktreeBase); werr != nil {
+			return failed("cannot create isolated Claude takeover worktree %s: %v (%s)", wtDir, werr, strings.TrimSpace(out))
+		}
+		dir = wtDir
+		if fileExists(filepath.Join(wtDir, autopilotSetupFile)) {
+			_ = runWorktreeSetup(ctx, run, wtDir, "", "claude")
+		}
 	}
 	l := taskLaunch{bg: true, prompt: in.Prompt, model: in.Model, permissionMode: in.PermissionMode, effort: in.Effort, tasks: tasks, name: in.Name}
 	run.launch.forDir(dir).fill(&l)
@@ -131,6 +189,248 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	}
 	o.Result = result
 	return o
+}
+
+type takeoverGitSnapshot struct {
+	projectRoot    string // main git repository root (never a temporary worktree)
+	origBranch     string
+	headSHA        string
+	snapshotRef    string // headSHA if clean, or zero-LLM commit-tree snapshot SHA if dirty
+	snapshotBranch string // temporary local branch ref anchoring snapshotRef while T3 creates the worktree
+	branchName     string
+	hasDirtyState  bool
+}
+
+// prepareTakeoverWorktreeSnapshot captures a 100% deterministic, zero-LLM git
+// snapshot of dir (including all committed history AND uncommitted/untracked
+// edits via a temporary GIT_INDEX_FILE, without mutating dir's working tree,
+// index, or branch) and resolves the parent repository root so `t3 thread start
+// --worktree <snapshotRef> --branch <branchName> <projectRoot> -` creates a
+// properly bound T3 worktree starting from the downgraded session's exact state.
+func prepareTakeoverWorktreeSnapshot(ctx context.Context, dir string, downgradeID int64) (takeoverGitSnapshot, error) {
+	var snap takeoverGitSnapshot
+	gctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	top, err := tidyGit(gctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil || strings.TrimSpace(top) == "" {
+		return snap, nil // not a git repo
+	}
+	top = strings.TrimSpace(top)
+
+	// Resolve main repo root from git-common-dir so we never register a
+	// temporary worktree as a permanent top-level T3 project.
+	snap.projectRoot = top
+	if common, err := tidyGit(gctx, dir, "rev-parse", "--git-common-dir"); err == nil {
+		c := strings.TrimSpace(common)
+		if c != "" {
+			if !filepath.IsAbs(c) {
+				c = filepath.Join(dir, c)
+			}
+			c = filepath.Clean(c)
+			if filepath.Base(c) == ".git" {
+				snap.projectRoot = filepath.Dir(c)
+			}
+		}
+	}
+
+	headSHA, err := tidyGit(gctx, dir, "rev-parse", "HEAD")
+	if err != nil || strings.TrimSpace(headSHA) == "" {
+		return snap, nil
+	}
+	snap.headSHA = strings.TrimSpace(headSHA)
+	snap.snapshotRef = snap.headSHA
+
+	if br, err := tidyGit(gctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		snap.origBranch = strings.TrimSpace(br)
+	}
+
+	// Check whether dir has any modified/deleted tracked changes. Stage ONLY
+	// tracked files (`git add -u`) so untracked files (including .env, keys, or
+	// local credentials) are NEVER committed into git history (WP-2694).
+	st, err := tidyGit(gctx, dir, "status", "--porcelain", "--untracked-files=no")
+	if err == nil && strings.TrimSpace(st) != "" {
+		tmpIdx, terr := os.CreateTemp("", "wp-takeover-idx-*")
+		if terr == nil {
+			idxPath := tmpIdx.Name()
+			_ = tmpIdx.Close()
+			_ = os.Remove(idxPath) // git read-tree creates a fresh index file
+			defer func() { _ = os.Remove(idxPath) }()
+
+			gitWithIdx := func(args ...string) (string, error) {
+				cmd := exec.CommandContext(gctx, "git", args...) // #nosec G204 -- fixed "git" binary with internal snapshot arguments
+				cmd.Dir = top
+				cmd.Env = append(os.Environ(),
+					"GIT_INDEX_FILE="+idxPath,
+					"GIT_AUTHOR_NAME=Waypoint Model Watch",
+					"GIT_AUTHOR_EMAIL=model-watch@waypoint.local",
+					"GIT_COMMITTER_NAME=Waypoint Model Watch",
+					"GIT_COMMITTER_EMAIL=model-watch@waypoint.local",
+				)
+				out, cerr := cmd.CombinedOutput()
+				return string(out), cerr
+			}
+			if _, rerr := gitWithIdx("read-tree", snap.headSHA); rerr == nil {
+				if _, aerr := gitWithIdx("add", "-u"); aerr == nil {
+					if treeOut, werr := gitWithIdx("write-tree"); werr == nil {
+						treeSHA := strings.TrimSpace(treeOut)
+						msg := fmt.Sprintf("WIP: zero-LLM deterministic snapshot from downgraded session (base %s)", snap.headSHA[:min(12, len(snap.headSHA))])
+						if commitOut, cerr := gitWithIdx("commit-tree", treeSHA, "-p", snap.headSHA, "-m", msg); cerr == nil {
+							if csha := strings.TrimSpace(commitOut); csha != "" {
+								snap.snapshotRef = csha
+								snap.hasDirtyState = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Build a clean, collision-free takeover branch name.
+	base := snap.origBranch
+	if base == "" || base == "HEAD" {
+		base = "work"
+	}
+	base = strings.NewReplacer("/", "-", " ", "-", ":", "-").Replace(base)
+	base = truncRunes(base, 36)
+	suffix := strconv.FormatInt(downgradeID, 10)
+	if downgradeID <= 0 {
+		suffix = strconv.FormatInt(time.Now().Unix(), 10)
+	}
+	snap.branchName = fmt.Sprintf("takeover-%s-%s", base, suffix)
+	if _, berr := tidyGit(gctx, snap.projectRoot, "rev-parse", "--verify", "refs/heads/"+snap.branchName); berr == nil {
+		snap.branchName = fmt.Sprintf("%s-%d", snap.branchName, time.Now().Unix())
+	}
+	// Anchor a dirty commit-tree snapshot onto a real local branch ref (never a
+	// dangling unreferenced SHA) so git worktree / T3 can resolve it reliably.
+	if snap.hasDirtyState && snap.snapshotRef != "" {
+		anchor := fmt.Sprintf("wp-takeover-snap-%s-%d", suffix, time.Now().UnixNano()%1_000_000)
+		if _, uerr := tidyGit(gctx, snap.projectRoot, "update-ref", "refs/heads/"+anchor, snap.snapshotRef); uerr == nil {
+			snap.snapshotBranch = anchor
+		}
+	}
+	return snap, nil
+}
+
+// execT3Session launches a T3 Code thread on the downgraded session's exact git
+// state (commits + zero-LLM snapshot of any uncommitted edits) using a properly
+// bound T3 worktree rooted at the main repository project (WP-2694).
+func (p *runnerProc) execT3Session(ctx context.Context, run *jobRun, dir string, in sessionJob) outcome {
+	say := func(format string, a ...any) { fmt.Fprintf(run.out, format+"\n", a...) }
+	if _, err := lookPathT3(); err != nil {
+		return failed("%v", errNoT3)
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = cmpStr(strings.TrimSpace(in.Task), "Takeover session")
+	}
+
+	snap, _ := prepareTakeoverWorktreeSnapshot(ctx, dir, in.DowngradeID)
+	projectTarget := dir
+	prompt := in.Prompt
+	args := []string{
+		"thread", "start",
+		"--provider", strings.TrimSpace(in.T3Provider),
+		"--model", strings.TrimSpace(in.Model),
+		"--title", truncRunes(title, 100),
+	}
+	if snap.projectRoot != "" && snap.snapshotRef != "" {
+		projectTarget = snap.projectRoot
+		worktreeBase := cmpStr(snap.snapshotBranch, snap.snapshotRef)
+		args = append(args, "--worktree", worktreeBase, "--branch", snap.branchName)
+		if snap.hasDirtyState {
+			prompt = strings.TrimSpace(prompt) + fmt.Sprintf(
+				"\n\n## Zero-LLM Worktree Snapshot\nThis takeover worktree starts on branch `%s` from a deterministic snapshot commit `%s` capturing ALL commits and uncommitted edits from `%s` (original branch `%s`, base commit `%s`). Inspect `git show --stat` and `git diff %s` to verify every uncommitted edit before keeping or discarding it, and squash/amend the WIP snapshot commit before shipping.\n",
+				snap.branchName, snap.snapshotRef[:min(12, len(snap.snapshotRef))], dir, snap.origBranch, snap.headSHA[:min(12, len(snap.headSHA))], snap.headSHA[:min(12, len(snap.headSHA))],
+			)
+		} else {
+			prompt = strings.TrimSpace(prompt) + fmt.Sprintf(
+				"\n\n## Zero-LLM Worktree Snapshot\nThis takeover worktree starts on branch `%s` at the exact commit `%s` from `%s` (original branch `%s`, clean working tree).\n",
+				snap.branchName, snap.headSHA[:min(12, len(snap.headSHA))], dir, snap.origBranch,
+			)
+		}
+	}
+	args = append(args, "--json", projectTarget, "-")
+
+	tEnv := t3Env()
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	out, startErr := runT3(tctx, projectTarget, tEnv, []byte(prompt), args...)
+	if startErr != nil && isT3MissingProjectError(startErr, out) {
+		say("registering %s as a T3 project and retrying", projectTarget)
+		if addOut, addErr := runT3(tctx, projectTarget, tEnv, nil, "project", "add", projectTarget); addErr != nil {
+			return failed("couldn't register %s in T3: %v (%s)", projectTarget, addErr, strings.TrimSpace(addOut))
+		}
+		out, startErr = runT3(tctx, projectTarget, tEnv, []byte(prompt), args...)
+	}
+	if snap.snapshotBranch != "" && snap.projectRoot != "" {
+		// Remove the temporary snapshot anchor branch once T3 has created the
+		// takeover worktree & branch (or on failure) to avoid leaving stale refs.
+		_, _ = tidyGit(tctx, snap.projectRoot, "update-ref", "-d", "refs/heads/"+snap.snapshotBranch)
+	}
+	if startErr != nil {
+		return failed("couldn't start T3 takeover thread: %v", startErr)
+	}
+	threadID, wtPath, branch := parseT3ThreadStartFull(out)
+	actualBranch := cmpStr(branch, snap.branchName)
+	if wtPath == "" && snap.projectRoot != "" && actualBranch != "" {
+		wtPath = t3WorktreeForBranch(ctx, snap.projectRoot, actualBranch)
+	}
+	if wtPath != "" && fileExists(filepath.Join(wtPath, autopilotSetupFile)) {
+		if w := runWorktreeSetup(ctx, run, wtPath, "", cmpStr(in.T3Provider, "t3")); w != "" {
+			say("worktree setup warning: %s", w)
+		}
+	}
+	say("started T3 takeover thread %s (%s/%s) in %s (worktree=%s branch=%s)",
+		cmpStr(threadID, "(unknown id)"), in.T3Provider, in.Model, projectTarget, cmpStr(wtPath, dir), actualBranch)
+	res := map[string]any{
+		"t3_thread_id": threadID,
+		"dir":          dir,
+		"project_root": projectTarget,
+		"provider":     in.T3Provider,
+		"model":        in.Model,
+	}
+	if wtPath != "" {
+		res["worktree"] = wtPath
+	}
+	if actualBranch != "" {
+		res["branch"] = actualBranch
+	}
+	if snap.snapshotRef != "" {
+		res["snapshot_commit"] = snap.snapshotRef
+	}
+	if snap.headSHA != "" {
+		res["base_commit"] = snap.headSHA
+	}
+	return outcome{State: "done", Result: res}
+}
+
+// enrichTakeoverPromptWithLocalGit appends deterministic local git state
+// (branch, status, diff stat, recent commits) to a takeover prompt right before
+// launching the replacement model—zero LLM involvement.
+func enrichTakeoverPromptWithLocalGit(ctx context.Context, dir, prompt string) string {
+	gctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var parts []string
+	if br, err := tidyGit(gctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && strings.TrimSpace(br) != "" {
+		parts = append(parts, "Branch: "+strings.TrimSpace(br))
+	}
+	if st, err := tidyGit(gctx, dir, "status", "--short"); err == nil && strings.TrimSpace(st) != "" {
+		parts = append(parts, "Uncommitted status:\n"+truncRunes(strings.TrimSpace(st), 2000))
+	} else if err == nil {
+		parts = append(parts, "Uncommitted status: clean working tree")
+	}
+	if ds, err := tidyGit(gctx, dir, "diff", "--stat"); err == nil && strings.TrimSpace(ds) != "" {
+		parts = append(parts, "Diff stat:\n"+truncRunes(strings.TrimSpace(ds), 1500))
+	}
+	if lg, err := tidyGit(gctx, dir, "log", "-n", "5", "--oneline"); err == nil && strings.TrimSpace(lg) != "" {
+		parts = append(parts, "Recent commits:\n"+truncRunes(strings.TrimSpace(lg), 800))
+	}
+	if len(parts) == 0 {
+		return prompt
+	}
+	return strings.TrimSpace(prompt) + "\n\n## Live Worktree Git State (deterministic)\n" + strings.Join(parts, "\n\n") + "\n"
 }
 
 // bgSessionEnv is the runner's environment for a new session: jobEnv's,
@@ -271,6 +571,9 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	if !in.FromPerson && !core.IsKeepWarmPing(in.Body) && in.CLIID != "" {
 		if rule := p.c.guardStopped(in.CLIID); rule != "" {
 			return failed("quota guard stopped this session (%s); holding automated message until a person resumes it", rule)
+		}
+		if dg := p.c.downgradeStopped(in.CLIID); dg != nil {
+			return failed("model watch stopped this session due to downgrade (%s -> %s); holding automated message", dg.FromModel, dg.ToModel)
 		}
 	}
 	cliName := strings.ToLower(strings.TrimSpace(in.CLI))

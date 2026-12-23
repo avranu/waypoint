@@ -206,7 +206,7 @@ func discoverAntigravityUsageFiles(home string, since time.Duration) []usageFile
 func canonicalAntigravityUsagePath(p string) string {
 	if filepath.Base(p) == "transcript_full.jsonl" {
 		compact := filepath.Join(filepath.Dir(p), "transcript.jsonl")
-		if fi, err := os.Lstat(compact); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+		if fi, err := os.Lstat(compact); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- sibling transcript.jsonl in same directory as harness transcript path
 			return compact
 		}
 	}

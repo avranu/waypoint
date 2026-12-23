@@ -17,6 +17,7 @@ import {
   Package,
   Plane,
   ScrollText,
+  ShieldAlert,
   ShieldCheck,
   Terminal,
   X,
@@ -39,6 +40,7 @@ import { TrendsTab } from './agents/Trends'
 import { CliUseTab } from './agents/CliUse'
 import { AuditTab } from './agents/Audit'
 import { AuditsTab } from './agents/Audits'
+import { ModelWatchTab } from './agents/ModelWatch'
 import { KitTab } from './agents/Kit'
 import { SetupTab } from './agents/Setup'
 import {
@@ -69,6 +71,7 @@ const TABS: {
   { id: 'kit', label: 'Kit', icon: <Package />, Component: KitTab },
   { id: 'setup', label: 'Setup', icon: <FileCog />, Component: SetupTab },
   { id: 'audits', label: 'Audits', icon: <ShieldCheck />, Component: AuditsTab },
+  { id: 'model-watch', label: 'Model Watch', icon: <ShieldAlert />, Component: ModelWatchTab },
   { id: 'audit', label: 'Audit log', icon: <ScrollText />, Component: AuditTab },
 ]
 

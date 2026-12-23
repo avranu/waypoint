@@ -262,7 +262,7 @@ func (s *Service) recordFactFailure(ctx context.Context, f factFile, cause error
 }
 
 // factTables are the tables a file's rows live in.
-var factTables = []string{"fact_model_calls", "fact_tool_calls", "fact_turns", "fact_compactions", "fact_injected_files", "fact_spawns", "fact_settings"}
+var factTables = []string{"fact_model_calls", "fact_tool_calls", "fact_turns", "fact_compactions", "fact_injected_files", "fact_spawns", "fact_settings", "fact_safety_blocks"}
 
 // factWriter inserts a file's rows with one prepared statement per table.
 type factWriter struct {
@@ -384,6 +384,15 @@ func (w *factWriter) store(r *transcript.Result) (produced, kept int, err error)
 	}
 	for _, c := range r.Settings {
 		if err := add(w.put(st, c.Row, c.Name, c.Value, c.Prev, c.NearAt, c.Source)); err != nil {
+			return 0, 0, err
+		}
+	}
+	st, err = w.prepare("fact_safety_blocks", "kind", "model", "requested_model", "detail")
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, c := range r.SafetyBlocks {
+		if err := add(w.put(st, c.Row, c.Kind, c.Model, c.RequestedModel, c.Detail)); err != nil {
 			return 0, 0, err
 		}
 	}
