@@ -1530,7 +1530,7 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 			}
 			in := IssueInput{Project: itoa64(pid), Type: typ, Title: item.Title, Description: item.Body, Status: status, Labels: item.Labels}
 			if outside {
-				in.outside, in.outsideBy, in.outsideForge = true, effectiveAuthor, &f.ID
+				in.outside, in.outsideBy, in.outsideForge, in.outsideRelayedFrom = true, effectiveAuthor, &f.ID, screen.SourceKind
 			}
 			d, err := s.CreateIssue(ctx, &writer, in)
 			if err != nil {
@@ -1556,7 +1556,7 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 		}
 		screenItem := item
 		screenItem.Author = effectiveAuthor
-		if err := s.screenForgeText(ctx, f, cur, screenItem, outside, agent, &p); err != nil {
+		if err := s.screenForgeText(ctx, f, cur, screenItem, outside, agent, screen.SourceKind, &p); err != nil {
 			return err
 		}
 		if closed && !cur.Closed() {

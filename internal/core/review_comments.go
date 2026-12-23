@@ -451,7 +451,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				if !isReviewComment(pr, c.Author, c.Body, "inline", "", ours) {
 					continue
 				}
-				bot := isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
+				var bot bool
 				var relayID, relayAuthor string
 				if isMirrorAccount(f, c.Author) {
 					if r, ok := parseRelay(c.Body); ok {
@@ -461,6 +461,8 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 							relayID = r.finding
 						}
 					}
+				} else {
+					bot = isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
 				}
 				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
 					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
@@ -508,7 +510,9 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				noteTime = n.UpdatedAt
 			}
 			s.maybeNoteCodeRabbitRateLimit(ctx, f, pr.ID, n.Author, n.Body, noteTime)
-			for _, p := range noteParts(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours) {
+			for _, p := range notePartsFor(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours, func(login string) bool {
+				return s.isTrustedRelayedReviewBot(ctx, s.db.R, login)
+			}) {
 				if !isReviewComment(pr, n.Author, p.body, p.kind, n.State, ours) {
 					continue
 				}

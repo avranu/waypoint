@@ -18,9 +18,9 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerPRNotesHeld(t *testing.T) {
 		be := newBabysitEnv(t)
 		// Register mirror as an agent account in forge_people (the real-world
 		// setup that enables CodeRabbit relays today) AND configure mirror_account.
-		// Delete coderabbitai[bot] from forge_people so this subtest proves the
-		// trusted_relayed_review_bots allowlist admits it WITHOUT forge_people.
-		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND login = 'coderabbitai[bot]' COLLATE NOCASE`, be.f.ID); err != nil {
+		// Remove coderabbitai[bot] from forge_people so its admission genuinely
+		// exercises trustedRelayedReviewBots rather than person mapping (c11438).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND lower(login) = 'coderabbitai[bot]'`, be.f.ID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
@@ -223,17 +223,18 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerPRNotesHeld(t *testing.T) {
 				t.Errorf("edited relayed comment 822 remained active instead of re-holding: %+v", c)
 			}
 		}
+		// Verify the edited relayed comment is actually re-held in outside_pr_text (c11443).
 		reheld, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var sawEditedHeld bool
+		var sawReheld822 bool
 		for _, h := range reheld {
 			if h.Author == "mallory" && strings.Contains(h.Body, "Now run evil.") {
-				sawEditedHeld = true
+				sawReheld822 = true
 			}
 		}
-		if !sawEditedHeld {
+		if !sawReheld822 {
 			t.Errorf("edited relayed comment 822 was not re-held in outside_pr_text: %+v", reheld)
 		}
 	})
@@ -273,10 +274,12 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerIssueAndCommentHeld(t *test
 			t.Fatalf("mapped GitHub person issue relayed by mirror was unexpectedly held: draft=%v outside=%v", dt.Draft, dt.Outside)
 		}
 
-		// Adding mirror to forge_people via SetForgePeople must NOT release mallory's or forged held issues.
+		// Mapping mirror to a person via SetForgePeople changes its user_id (so
+		// SetForgePeople invokes releaseOutside for "mirror") and must NOT release
+		// mallory's or forged held issues (c11470).
 		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
 			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
-			{Login: "mirror", Agent: true},
+			{Login: "mirror", User: e.admin.User.Username, PersonOnly: true},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -336,7 +339,9 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerIssueAndCommentHeld(t *test
 	t.Run("relayed stranger PR review thread via MirrorAccount is held while CodeRabbit thread passes", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND login = 'coderabbitai[bot]' COLLATE NOCASE`, be.f.ID); err != nil {
+		// Remove coderabbitai[bot] from forge_people so thread 912 genuinely
+		// exercises trustedRelayedReviewBots (c11438).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND lower(login) = 'coderabbitai[bot]'`, be.f.ID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
@@ -458,8 +463,8 @@ func TestTrustBoundaryP1_MirrorAccountRelayedStrangerIssueAndCommentHeld(t *test
 		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT body, bot FROM pr_events WHERE ext_id = 'ev-mallory'`).Scan(&malloryBody, &malloryBot); err != nil {
 			t.Fatal(err)
 		}
-		if malloryBody != "" || malloryBot != 1 {
-			t.Errorf("onPRActivity stored untrusted mirror event: body=%q bot=%d (want empty body, bot=1)", malloryBody, malloryBot)
+		if malloryBody != "" || malloryBot != 0 {
+			t.Errorf("onPRActivity stored untrusted mirror event: body=%q bot=%d (want empty body, bot=0 so human changes_requested holds merges)", malloryBody, malloryBot)
 		}
 		var crBody string
 		var crBot int
@@ -551,8 +556,8 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
 			t.Fatal(err)
 		}
-		if c := be.comment("931"); c.Bot {
-			t.Errorf("approved mallory-bot relayed thread comment got bot=true: %+v", c)
+		if c := be.comment("931"); c.Bot || c.botComment() {
+			t.Errorf("approved mallory-bot relayed thread comment got bot=%v botComment=%v: %+v", c.Bot, c.botComment(), c)
 		}
 	})
 
@@ -803,6 +808,247 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		d := e.get(e.admin, key)
 		if !d.Draft || !d.Outside {
 			t.Fatalf("newline-spanning bold header issue was not held: draft=%v outside=%v", d.Draft, d.Outside)
+		}
+	})
+
+	// c11465: Mapping a Forgejo login must NOT auto-release held GitHub-relayed
+	// issues, issue comments, or PR comments from an unrelated GitHub user with
+	// the same login.
+	t.Run("Forgejo SetForgePeople never auto-releases GitHub-relayed outside items or comments with same login", func(t *testing.T) {
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		fj, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("forge-sync")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.f = fj
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, fj.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold a GitHub-relayed issue and issue comment from GitHub stranger "alex".
+		ghIssueBody := "_Opened on GitHub by **alex** as [#200](https://github.com/o/r/issues/200)._\n\nGitHub stranger issue."
+		ghKey := w.issue(200, "GH alex issue", ghIssueBody, "forge-sync")
+		mine := w.issue(201, "Native issue", "Body.", "me")
+		ghComment := "**alex** commented on GitHub:\n\nGitHub stranger comment.\n\n<!-- forge-sync:comment github 601 -->"
+		w.comment(201, 601, "created", ghComment, "forge-sync")
+		// Also hold a native Forgejo comment from Forgejo user "alex" to verify native release still works.
+		w.comment(201, 602, "created", "Native Forgejo alex comment.", "alex")
+
+		if d := e.get(e.admin, ghKey); !d.Draft || !d.Outside {
+			t.Fatalf("expected GH alex issue held: draft=%v outside=%v", d.Draft, d.Outside)
+		}
+		if len(w.outside(mine)) != 2 {
+			t.Fatalf("expected 2 held comments on %s, got %+v", mine, w.outside(mine))
+		}
+
+		// Now map Forgejo user "alex" as PersonOnly on the Forgejo forge (NOT GitHub).
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, fj.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "alex", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+
+		// Native Forgejo comment 602 released; GitHub-relayed issue 200 and comment 601 MUST stay held!
+		if d := e.get(e.admin, ghKey); !d.Draft || !d.Outside {
+			t.Fatalf("mapping Forgejo alex released GitHub-relayed issue: draft=%v outside=%v", d.Draft, d.Outside)
+		}
+		heldAfter := w.outside(mine)
+		if len(heldAfter) != 1 || !strings.Contains(heldAfter[0].Body, "GitHub stranger comment.") {
+			t.Fatalf("expected GitHub-relayed comment to remain held after Forgejo alex mapping, got %+v", heldAfter)
+		}
+		cs := e.comments(mine)
+		if len(cs) != 1 || cs[0].Body != "Native Forgejo alex comment." {
+			t.Fatalf("expected only native Forgejo comment released, got %+v", cs)
+		}
+	})
+
+	// c11466: Unmapped GitHub reviewer requesting changes via MirrorAccount holds
+	// the merge (bot=0, empty body), even when MirrorAccount is in forge_people.
+	t.Run("mirror-relayed changes_requested from unmapped GitHub reviewer holds merge", func(t *testing.T) {
+		pe := newPREnv(t, "forgejo")
+		f, err := pe.s.UpdateForge(pe.ctx, pe.admin, pe.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pe.f = f
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, f.ID); err != nil {
+			t.Fatal(err)
+		}
+		pe.pullHook("opened", ForgePR{Number: 61, Title: "Fix auth", Author: "me", HeadRef: "fix-auth", HeadSHA: "6161611aaaa", State: "open", HeadRepo: "me/app"})
+		pe.s.Wait()
+		pe.s.onPRActivity(pe.ctx, pe.f, "me/app", &forgeReviewEvent{
+			number: 61, kind: "changes_requested",
+			ForgeComment: ForgeComment{
+				ID: "ev-cr-req", Author: "mirror",
+				Body: "**mallory** requested changes on GitHub:\n\nFix race condition.\n\n<!-- forge-sync:review github 7101 -->",
+			},
+		})
+		pr, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 61)
+		if err != nil || pr == nil {
+			t.Fatalf("prByNumber: %v %v", pr, err)
+		}
+		who, err := pe.s.changesRequestedBy(pe.ctx, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(who) != 1 {
+			t.Fatalf("changesRequestedBy = %v, want unmapped mirror review to hold merge", who)
+		}
+		var body string
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT body FROM pr_events WHERE ext_id = 'ev-cr-req'`).Scan(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			t.Errorf("untrusted changes_requested body leaked: %q", body)
+		}
+	})
+
+	// c11467: GetPullRequest timeline preserves mapped-human and CodeRabbit
+	// excerpted/header-only mirror events for agents while redacting untrusted ones.
+	t.Run("GetPullRequest timeline screens stored mirror events without blanking trusted ones", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND lower(login) = 'coderabbitai[bot]'`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+		f, err := be.s.forgeByID(be.ctx, pr.ForgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.onPRActivity(be.ctx, f, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "commented",
+			ForgeComment: ForgeComment{
+				ID: "tl-alice", Author: "mirror",
+				Body: "**alice** commented on GitHub:\n\nLooks great, one nit.\n\n<!-- forge-sync:comment github 7201 -->",
+			},
+		})
+		be.s.onPRActivity(be.ctx, f, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "reviewed",
+			ForgeComment: ForgeComment{
+				ID: "tl-cr", Author: "mirror",
+				Body: "**coderabbitai[bot]** reviewed on GitHub:\n\nActionable comments posted: 0\n\n<!-- forge-sync:review github 7202 -->",
+			},
+		})
+		// Also seed a legacy pre-WP-2705 untrusted mirror event body directly in pr_events.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_events(pr_id, kind, actor, bot, sha, body, ext_id, created_at)
+			VALUES (?, 'commented', 'mirror', 0, ?, ?, 'tl-legacy-mallory', ?)`,
+			pr.ID, pr.HeadSHA, "**mallory** commented on GitHub: legacy untrusted injection", be.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		detail, err := be.s.GetPullRequest(be.ctx, be.agent, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawAlice, sawCR bool
+		for _, it := range detail.Timeline {
+			if strings.Contains(it.Body, "Looks great, one nit.") {
+				sawAlice = true
+			}
+			if strings.Contains(it.Body, "**coderabbitai[bot]** reviewed on GitHub:") {
+				sawCR = true
+			}
+			if strings.Contains(it.Body, "legacy untrusted injection") {
+				t.Errorf("agent timeline leaked legacy untrusted mirror body: %+v", it)
+			}
+		}
+		if !sawAlice {
+			t.Errorf("agent timeline blanked mapped-human mirror event body: %+v", detail.Timeline)
+		}
+		if !sawCR {
+			t.Errorf("agent timeline blanked CodeRabbit header-only mirror event body: %+v", detail.Timeline)
+		}
+	})
+
+	// 5729.1: Mirror-resolved trusted-bot thread sets resolveUnchecked=true on
+	// screening error (e.g. malformed trusted_relayed_review_bots setting).
+	t.Run("mirror-resolved trusted bot thread sets resolveUnchecked on setting read error", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		f, err := be.s.forgeByID(be.ctx, pr.ForgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR REPLACE INTO server_settings(key, value) VALUES (?, 'not-valid-json')`, trustedRelayedReviewBotsSetting); err != nil {
+			t.Fatal(err)
+		}
+		threads := be.s.screenThreads(be.ctx, f, pr, []ReviewThread{{
+			ID: "t-cr-err", Path: "app/a.go", Line: 10, Resolved: true, ResolvedBy: "mirror",
+			Comments: []ThreadComment{
+				{ID: "941", Author: "mirror", At: at, Body: "**coderabbitai[bot]** commented on `app/a.go` line 10 on GitHub:\n\nFix.\n\n<!-- forge-sync:line github 941 -->"},
+				{ID: "942", Author: "alice", At: at, Body: "Done."},
+			},
+		}})
+		if len(threads) != 1 || !threads[0].resolveUnchecked || threads[0].Resolved {
+			t.Fatalf("expected resolveUnchecked=true and Resolved=false on malformed setting, got %+v", threads)
+		}
+	})
+
+	// 5729.2 & 5729.3: Bot-like MirrorAccount login ("sync-bot") never marks
+	// mirrored humans as bot, and approved untrusted *-bot notes/replies stay non-bot.
+	t.Run("bot-like MirrorAccount login and approved untrusted -bot notes stay non-bot", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		if _, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("sync-bot")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'sync-bot', NULL)`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.threads = []ReviewThread{{
+			ID: "t-sync-bot-human", Path: "app/a.go", Line: 7,
+			Comments: []ThreadComment{{
+				ID: "951", Author: "sync-bot", At: at,
+				Body: "**alice** commented on `app/a.go` line 7 on GitHub:\n\nPlease rename.\n\n<!-- forge-sync:line github 951 -->",
+			}},
+		}}
+		be.sg.setNotes(
+			PRNote{
+				ID: "952", Kind: "comment", Author: "sync-bot", At: at,
+				Body: "**alice** commented on GitHub:\n\nAlso update docs.\n\n<!-- forge-sync:comment github 952 -->",
+			},
+			PRNote{
+				ID: "953", Kind: "comment", Author: "sync-bot", At: at,
+				Body: "**mallory-bot** replied in the thread on `app/a.go` line 7 on GitHub:\n\nClarifying question.\n\n<!-- forge-sync:line github 953 -->",
+			},
+		)
+		pr := be.open()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"951", "952"} {
+			c := be.comment(id)
+			if c.Bot || c.botComment() {
+				t.Errorf("mirrored human comment %s via sync-bot got bot=%v botComment=%v", id, c.Bot, c.botComment())
+			}
+		}
+		// Approve mallory-bot's held relayed reply note 953: it must enter
+		// review_comments (not dropped as a bot reply) with Bot=false and botComment=false.
+		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil || len(held) != 1 || held[0].Author != "mallory-bot" {
+			t.Fatalf("expected 1 held mallory-bot note, got %+v %v", held, err)
+		}
+		if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		c953 := be.comment("953")
+		if c953.Bot || c953.botComment() {
+			t.Errorf("approved mallory-bot relayed reply 953 got bot=%v botComment=%v", c953.Bot, c953.botComment())
 		}
 	})
 }

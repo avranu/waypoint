@@ -203,13 +203,14 @@ func forgeSyncActor(f *Forge, author, agent string) *Actor {
 
 // heldText is outside text to keep for a person.
 type heldText struct {
-	issue      *Issue
-	commentID  int64
-	externalID string
-	url        string
-	author     string
-	title      string
-	body       string
+	issue       *Issue
+	commentID   int64
+	externalID  string
+	url         string
+	author      string
+	relayedFrom string
+	title       string
+	body        string
 }
 
 // holdOutside keeps outside text for a person, replacing what was waiting
@@ -221,13 +222,14 @@ func (s *Service) holdOutside(ctx context.Context, t *tx, f *Forge, h heldText) 
 	if h.commentID != 0 {
 		comment = h.commentID
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO outside_text(issue_id, comment_id, forge_id, external_id, url, author, title, body, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id, forge_id, external_id) DO UPDATE SET
-		comment_id = excluded.comment_id, url = excluded.url, author = excluded.author, title = excluded.title, body = excluded.body,
+	res, err := t.ExecContext(ctx, `INSERT INTO outside_text(issue_id, comment_id, forge_id, external_id, url, author, relayed_from, title, body, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id, forge_id, external_id) DO UPDATE SET
+		comment_id = excluded.comment_id, url = excluded.url, author = excluded.author, relayed_from = excluded.relayed_from, title = excluded.title, body = excluded.body,
 		updated_at = excluded.updated_at, discarded = 0
 		WHERE outside_text.body != excluded.body OR outside_text.title != excluded.title
+			OR outside_text.relayed_from != excluded.relayed_from
 			OR coalesce(outside_text.comment_id, 0) != coalesce(excluded.comment_id, 0)`,
-		h.issue.ID, comment, f.ID, h.externalID, h.url, h.author, h.title, h.body, now, now)
+		h.issue.ID, comment, f.ID, h.externalID, h.url, h.author, h.relayedFrom, h.title, h.body, now, now)
 	if err != nil {
 		return err
 	}
@@ -255,7 +257,7 @@ func (s *Service) dropHeld(ctx context.Context, t *tx, i *Issue, f *Forge, exter
 // follows its forge copy, which only people see, and is let in once its
 // author turns out to be a person. On an approved issue, new text from
 // outside waits for a person rather than replace what was approved.
-func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, item ForgeItem, outside bool, agent string, p *IssuePatch) error {
+func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, item ForgeItem, outside bool, agent, relayedFrom string, p *IssuePatch) error {
 	changed := p.Title != nil || p.Description != nil
 	var held bool
 	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_text WHERE issue_id = ? AND forge_id = ? AND external_id = '')`, cur.ID, f.ID).Scan(&held); err != nil {
@@ -263,10 +265,11 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 	}
 	switch {
 	case cur.Outside && outside:
-		if item.Author == "" || (strings.EqualFold(cur.OutsideBy, item.Author) && cur.OutsideForge == f.Name) {
+		if item.Author == "" {
 			return nil
 		}
-		_, err := s.db.W.ExecContext(ctx, `UPDATE issues SET outside_by = ?, outside_forge = ? WHERE id = ? AND outside = 1`, item.Author, f.ID, cur.ID)
+		_, err := s.db.W.ExecContext(ctx, `UPDATE issues SET outside_by = ?, outside_forge = ?, outside_relayed_from = ? WHERE id = ? AND outside = 1`,
+			item.Author, f.ID, relayedFrom, cur.ID)
 		return err
 	case cur.Outside:
 		return s.write(ctx, SystemActor(), func(t *tx) error { return s.releaseOutsideIssue(ctx, t, cur.ID, agent) })
@@ -278,7 +281,7 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 	}
 	p.Title, p.Description = nil, nil
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		return s.holdOutside(ctx, t, f, heldText{issue: cur, url: item.URL, author: item.Author, title: cmp(item.Title, cur.Title), body: item.Body})
+		return s.holdOutside(ctx, t, f, heldText{issue: cur, url: item.URL, author: item.Author, relayedFrom: relayedFrom, title: cmp(item.Title, cur.Title), body: item.Body})
 	})
 }
 
@@ -326,7 +329,8 @@ type outsideRow struct {
 	id, issueID, forgeID int64
 	commentID            sql.NullInt64
 	externalID, url      string
-	author, title, body  string
+	author, relayedFrom  string
+	title, body          string
 	created, updated     int64
 }
 
@@ -342,8 +346,8 @@ func (o *outsideRow) kind() string {
 
 func (s *Service) outsideRow(ctx context.Context, q queryer, id int64) (*outsideRow, error) {
 	var o outsideRow
-	err := q.QueryRowContext(ctx, `SELECT id, issue_id, forge_id, comment_id, external_id, url, author, title, body, created_at, updated_at
-		FROM outside_text WHERE id = ? AND discarded = 0`, id).Scan(&o.id, &o.issueID, &o.forgeID, &o.commentID, &o.externalID, &o.url, &o.author, &o.title, &o.body, &o.created, &o.updated)
+	err := q.QueryRowContext(ctx, `SELECT id, issue_id, forge_id, comment_id, external_id, url, author, relayed_from, title, body, created_at, updated_at
+		FROM outside_text WHERE id = ? AND discarded = 0`, id).Scan(&o.id, &o.issueID, &o.forgeID, &o.commentID, &o.externalID, &o.url, &o.author, &o.relayedFrom, &o.title, &o.body, &o.created, &o.updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("text from outside")
 	}
@@ -449,7 +453,16 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 	if err != nil {
 		return err
 	}
-	_, agent := s.forgeWriter(ctx, s.db.R, f, o.author)
+	var agent string
+	if o.relayedFrom != "" {
+		if o.relayedFrom != "mirror" {
+			if ok, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, o.relayedFrom, o.author); err == nil && ok && !personOnly {
+				agent = forgeLoginAgent(o.author)
+			}
+		}
+	} else {
+		_, agent = s.forgeWriter(ctx, s.db.R, f, o.author)
+	}
 	if o.kind() == OutsideIssueEdit {
 		cur, err := s.issueByID(ctx, s.db.R, o.issueID, true)
 		if err != nil {
@@ -515,7 +528,7 @@ func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64,
 	}
 	now := s.nowMS()
 	for _, id := range ids {
-		if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', updated_at = ? WHERE id = ?`, now, id); err != nil {
 			return err
 		}
 		if id == issueID && agent != "" {
@@ -544,7 +557,7 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 	if err := s.releaseOutsidePRs(ctx, forgeID, login); err != nil {
 		return err
 	}
-	ids, err := queryIDs(ctx, s.db.R, `SELECT id FROM outside_text WHERE forge_id = ? AND author = ? COLLATE NOCASE AND discarded = 0 ORDER BY id`, forgeID, login)
+	ids, err := queryIDs(ctx, s.db.R, `SELECT id FROM outside_text WHERE forge_id = ? AND relayed_from = '' AND author = ? COLLATE NOCASE AND discarded = 0 ORDER BY id`, forgeID, login)
 	if err != nil {
 		return err
 	}
@@ -559,7 +572,7 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 			return err
 		}
 	}
-	ids, err = queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_forge = ? AND outside_by = ? COLLATE NOCASE`, forgeID, login)
+	ids, err = queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_forge = ? AND outside_relayed_from = '' AND outside_by = ? COLLATE NOCASE`, forgeID, login)
 	if err != nil || len(ids) == 0 {
 		return err
 	}

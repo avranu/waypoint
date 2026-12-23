@@ -183,7 +183,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				if cur == body {
 					return s.dropHeld(ctx, t, i, f, c.ID)
 				}
-				return s.holdOutside(ctx, t, f, heldText{issue: i, commentID: cid, externalID: c.ID, url: c.URL, author: author, body: body})
+				return s.holdOutside(ctx, t, f, heldText{issue: i, commentID: cid, externalID: c.ID, url: c.URL, author: author, relayedFrom: screen.SourceKind, body: body})
 			}
 			if held {
 				if err := s.dropHeld(ctx, t, i, f, c.ID); err != nil {
@@ -229,7 +229,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 			return nil
 		}
 		if outside {
-			return s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: author, body: body})
+			return s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: author, relayedFrom: screen.SourceKind, body: body})
 		}
 		created := s.nowMS()
 		if held {

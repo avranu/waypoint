@@ -147,37 +147,21 @@ func validRelayPath(p string) bool {
 	return true
 }
 
-// parseRelay reads a mirror's copy; false for anything else.
-func parseRelay(body string) (relayed, bool) {
-	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
-	mark := relayMarkRE.FindStringSubmatchIndex(body)
-	if mark == nil {
-		return relayed{}, false
-	}
-	markMirror := body[mark[2]:mark[3]]
-	markKind := strings.ToLower(body[mark[4]:mark[5]])
-	markForge := strings.ToLower(body[mark[6]:mark[7]])
-	markID := body[mark[8]:mark[9]]
-	body = strings.TrimSpace(body[:mark[0]])
-	head, text, _ := strings.Cut(body, "\n")
-	m := relayHeadRE.FindStringSubmatch(strings.TrimSpace(head))
+// parseRelayHeader parses the first line of a mirror-relayed comment or review
+// ("**author** verb on GitHub:"). Shared by parseRelay and stored timeline
+// header screening.
+func parseRelayHeader(head string) (relayed, bool) {
+	head = strings.TrimSpace(head)
+	m := relayHeadRE.FindStringSubmatch(head)
 	if m == nil {
 		return relayed{}, false
 	}
 	author := strings.TrimSpace(m[1])
 	headForge := strings.ToLower(m[3])
-	if author == "" || headForge != markForge {
+	if author == "" {
 		return relayed{}, false
 	}
-	r := relayed{
-		header:     strings.TrimSpace(head),
-		author:     author,
-		forge:      headForge,
-		markMirror: markMirror,
-		markKind:   markKind,
-		markID:     markID,
-		text:       strings.TrimSpace(text),
-	}
+	r := relayed{header: head, author: author, forge: headForge}
 	mid := strings.TrimSpace(m[2])
 	switch {
 	case m[4] == " was dismissed:":
@@ -203,6 +187,30 @@ func parseRelay(body string) (relayed, bool) {
 	default:
 		return relayed{}, false
 	}
+	return r, true
+}
+
+// parseRelay reads a mirror's copy; false for anything else.
+func parseRelay(body string) (relayed, bool) {
+	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	mark := relayMarkRE.FindStringSubmatchIndex(body)
+	if mark == nil {
+		return relayed{}, false
+	}
+	markMirror := body[mark[2]:mark[3]]
+	markKind := strings.ToLower(body[mark[4]:mark[5]])
+	markForge := strings.ToLower(body[mark[6]:mark[7]])
+	markID := body[mark[8]:mark[9]]
+	body = strings.TrimSpace(body[:mark[0]])
+	head, text, _ := strings.Cut(body, "\n")
+	r, ok := parseRelayHeader(head)
+	if !ok || r.forge != markForge {
+		return relayed{}, false
+	}
+	r.markMirror = markMirror
+	r.markKind = markKind
+	r.markID = markID
+	r.text = strings.TrimSpace(text)
 	if (r.verb == "commented" && r.path != "" || r.verb == "replied") && r.markKind == "line" {
 		// Only accept a leading finding marker whose mirror prefix and GitHub
 		// ID match the mirror's own trailing line marker so a commenter cannot
@@ -252,19 +260,28 @@ type notePart struct {
 // posted is read as a relay: anyone can type one (WP-459); and a bot's
 // marker counts only from an account Waypoint posts as (ours, WP-934).
 func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
-	one := []notePart{{kind: n.Kind, extID: n.ID, body: n.Body, bot: isBotLogin(n.Author) || ours.botText(n.Author, n.Body)}}
+	return notePartsFor(n, whole, mirror, ours, validTrustedRelayedReviewBot)
+}
+
+// notePartsFor splits a PR note like noteParts, classifying relayed bot
+// identity via trustedBot (never from a bot-like mirror transport login or
+// untrusted *-bot logins).
+func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot func(string) bool) []notePart {
+	fromMirror := mirror != "" && strings.EqualFold(strings.TrimSpace(n.Author), strings.TrimSpace(mirror))
+	oneBot := !fromMirror && (isBotLogin(n.Author) || ours.botText(n.Author, n.Body))
+	one := []notePart{{kind: n.Kind, extID: n.ID, body: n.Body, bot: oneBot}}
 	if whole && !cutInPacket(n.Body) {
 		return one
 	}
 	r, ok := parseRelay(n.Body)
-	if !ok || mirror == "" || !strings.EqualFold(n.Author, mirror) {
+	if !ok || !fromMirror {
 		if statusOnly(n.Body, -1) {
 			return nil
 		}
 		return one
 	}
-	bot := isBotLogin(r.author)
-	one[0].bot = one[0].bot || bot
+	bot := trustedBot != nil && trustedBot(r.author)
+	one[0].bot = bot
 	one[0].relayAuthor = r.author
 	switch {
 	case r.verb == "approved" || r.verb == "dismissed":

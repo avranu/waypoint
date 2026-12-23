@@ -298,7 +298,7 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	row := prEventRow{kind: a.kind, actor: a.Author, bot: bot, own: s.ownPost(ctx, f, a, ours), sha: a.sha, url: a.URL, body: a.Body, extID: a.ID, at: at}
 	if isMirrorAccount(f, a.Author) {
 		res := v.screenComment(ctx, s.db.R, a.Author, a.Body, true)
-		bot = res.Outside || res.TrustedBot || isBotLogin(res.Author)
+		bot = res.TrustedBot || (res.RelayValid && isBotLogin(res.Author))
 		row.bot = bot
 		switch {
 		case res.Outside:

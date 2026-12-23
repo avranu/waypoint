@@ -843,12 +843,13 @@ type IssueInput struct {
 	// (WP-67). Very long titles get that without saying so.
 	TitleIsText bool `json:"title_is_text"`
 
-	madeParent     bool
-	outside        bool
-	outsideBy      string
-	outsideForge   *int64
-	template       bool
-	templateScreen *templateScreen
+	madeParent         bool
+	outside            bool
+	outsideBy          string
+	outsideForge       *int64
+	outsideRelayedFrom string
+	template           bool
+	templateScreen     *templateScreen
 }
 
 func parsePriorityAny(v any) (int, error) {
@@ -1157,13 +1158,13 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 		res, err := t.ExecContext(ctx, `INSERT INTO issues(project_id, number, type, title, description, status_id, priority, parent_id, sprint_id,
 			reporter_id, points, start_date, due_date, rank, created_at, updated_at, resolved_at,
 			agent, reporter_agent, category, workflow_id, step, text_by, text_agent, resolved_by, resolved_agent, close_review, draft,
-			outside, outside_by, outside_forge, origin_issue_id, origin_depth, session_id, session_issue_id, human_prompt_id)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			outside, outside_by, outside_forge, outside_relayed_from, origin_issue_id, origin_depth, session_id, session_issue_id, human_prompt_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			p.ID, number, in.Type, in.Title, in.Description, st.ID, prio, parentID, nullInt(sprintID),
 			reporter, nullFloat(in.Points), nullStr(start), nullStr(due), rank, now, now, resolved,
 			in.Agent, author, in.Category, nullInt(workflowID), step,
 			reporter, author, resolvedBy, resolvedAgent, resolvedAgent != "", in.Draft || in.outside,
-			in.outside, in.outsideBy, nullInt(in.outsideForge), origin[0], origin[1], sessID, sessTask, humanPrompt)
+			in.outside, in.outsideBy, nullInt(in.outsideForge), in.outsideRelayedFrom, origin[0], origin[1], sessID, sessTask, humanPrompt)
 		if err != nil {
 			return err
 		}
