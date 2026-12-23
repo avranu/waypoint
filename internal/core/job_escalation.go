@@ -308,7 +308,7 @@ func (s *Service) complexAuditJob(ctx context.Context, a *CodeAudit, m AgentMode
 	}
 	name := auditModelName(m)
 	if slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-		return x.Round == a.Retries && x.Ran != "" && (refusedEscalation(x) || x.Model != name)
+		return x.Round == a.Retries && attemptEscalated(x) && (refusedEscalation(x) || x.Model != name)
 	}) {
 		return ""
 	}
@@ -332,9 +332,18 @@ func (s *Service) complexAuditJob(ctx context.Context, a *CodeAudit, m AgentMode
 	return complexReviewer
 }
 
+// attemptEscalated reports whether x was rewritten by claim-time escalation
+// rather than merely recording an opencode/openllms served_model in Ran.
+func attemptEscalated(x AuditAttempt) bool {
+	if x.Escalated {
+		return true
+	}
+	return x.Ran != "" && !strings.HasPrefix(x.Model, "opencode/openllms/") && !strings.HasPrefix(x.Ran, "opencode/openllms/")
+}
+
 // refusedEscalation: the attempt ran on an escalated model, and it couldn't be had.
 func refusedEscalation(x AuditAttempt) bool {
-	return x.Ran != "" && (x.Outcome == "spent" || x.Outcome == "busy" || x.Outcome == "model")
+	return attemptEscalated(x) && (x.Outcome == "spent" || x.Outcome == "busy" || x.Outcome == "model")
 }
 
 // modelGone are an agent CLI's words for a model the plan can't use.
@@ -461,6 +470,13 @@ func escalationFamily(cli, model string) string {
 	return strings.ToLower(strings.TrimSpace(cli))
 }
 
+func runnerReadyForEscalation(r *Runner, cli, model string) bool {
+	if cli == "opencode" && opencode.IsOpenLLMs(model) {
+		return opencodeOpenLLMsReady(r)
+	}
+	return runnerCLIReady(r, cli)
+}
+
 func canEscalateCLI(targetCLI, jobKind string, confine bool) bool {
 	if slices.Contains(reviewCLIs, targetCLI) {
 		return true
@@ -532,7 +548,7 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 		if !canEscalateCLI(target.cli, j.kind, in.Confine) {
 			return j.input, j.cli, nil
 		}
-		if !runnerCLIReady(r, target.cli) {
+		if !runnerReadyForEscalation(r, target.cli, target.model) {
 			s.log.InfoContext(ctx, "job escalation skipped: runner lacks target cli", "cli", target.cli, "model", target.model, "job", j.id, "runner", r.ID, "from", in.Model)
 			return j.input, j.cli, nil
 		}

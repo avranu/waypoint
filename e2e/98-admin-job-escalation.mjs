@@ -88,6 +88,16 @@ for (const [width, scheme] of [
     fullPage: true,
   });
 
+  // Disable while keeping the saved target, then clear the Target input and
+  // verify it stays mounted under the cursor (c11548).
+  await section.getByRole("button", { name: /Off \(default\)/i }).click();
+  const targetInput = section.getByLabel(/Target \(cli\/model\)/i);
+  await targetInput.fill("");
+  ok(
+    await targetInput.isVisible(),
+    `${tag}: clearing saved target while disabled keeps input mounted`,
+  );
+
   // Reset back to default off.
   await section.getByRole("button", { name: /Reset to default/i }).click();
   await page.getByText(/Complex job escalation turned off/i).waitFor();

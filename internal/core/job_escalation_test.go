@@ -334,6 +334,16 @@ func TestJobEscalationRuntimeSwitchAndGuards(t *testing.T) {
 			},
 			wantCLI: assessorCLI, want: assessorModel, wantEff: babysitEffort, raised: true,
 		},
+		"cross-cli target with distinct effort override": {
+			claimed: inEscalationWindow,
+			setup: func(t *testing.T, be *bsEnv) {
+				on := true
+				target := assessorCLI + "/" + assessorModel
+				eff := "medium"
+				setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target, Effort: &eff})
+			},
+			wantCLI: assessorCLI, want: assessorModel, wantEff: "medium", raised: true,
+		},
 		"an older runner": {
 			claimed: inEscalationWindow,
 			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, nil) },
@@ -891,6 +901,202 @@ func TestEscalationKeepsSameFamilyOrdinarySpendInBaseline(t *testing.T) {
 	}
 	if share := bl.Models[opusModel]; share != 1 {
 		t.Fatalf("baseline opus share = %v, want 1 (models=%+v)", share, bl.Models)
+	}
+}
+
+// Covers PR #883 review / Audit #5774 edge cases on baseline exclusion:
+//  1. Helper sessions of an escalated job stay in the baseline even when the
+//     helper runs the same model family as the escalated main driver (c11544).
+//  2. When only the ordinary job's usage_hours are present alongside an
+//     escalated same-family job, ordinary spend stays in the baseline (5774.2).
+//  3. When an escalated job reported no cost_usd alongside an ordinary
+//     same-family job, ordinary spend is not wiped out (c11547, 5774.2).
+//  4. An ordinary Sonnet sibling does NOT cap escalated Fable hours that exceed
+//     cost_usd, so escalated Fable spend cannot leak into the baseline (5774.3).
+func TestEscalationBaselineEdgeCases(t *testing.T) {
+	const (
+		opusModel   = "claude-opus-5-5"
+		sonnetModel = "claude-sonnet-5-5"
+		fableModel  = "claude-fable-5-2"
+	)
+	insertHour := func(t *testing.T, l *liveEnv, hour time.Time, sess, model string, usd float64) {
+		t.Helper()
+		book, _, err := l.s.loadPrices(l.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, ok := book.find(model)
+		if !ok {
+			t.Fatalf("no price for %s", model)
+		}
+		out := int64(math.Round(usd / p.Cost(0, 1_000_000, 0, 0, 0) * 1_000_000))
+		l.exec(`INSERT INTO usage_hours(user_id, machine, hour, repo, model, kind, session, messages, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, 'box', ?, 'acme/app', ?, 'main', ?, 1, 0, ?, 0, 0, 0)`,
+			l.me.User.ID, hour.UnixMilli(), model, sess, out)
+	}
+
+	t.Run("same-family helper session stays in baseline", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: sonnetModel, EscalatedFrom: "opus", EscalatedReason: complexAudit, Prompt: "audit", Repo: "https://x.test/a/b.git"})
+		res := `{"session_id":"main","session_ids":["h-sonnet","main"],"helper_session_ids":["h-sonnet"],"tokens":{"cost_usd":20},"helpers":[{"check":"a","state":"done","cost_usd":5}]}`
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAudit, "audit", "claude", string(raisedIn), "done", 600, auditSource, res, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		insertHour(t, l, hour, "main", sonnetModel, 20)
+		insertHour(t, l, hour, "h-sonnet", sonnetModel, 5)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(bl.HourMax-5) > 0.05 || bl.Models[sonnetModel] != 1 {
+			t.Fatalf("helper sonnet spend dropped: HourMax=%v Models=%+v, want 5 and sonnet=1", bl.HourMax, bl.Models)
+		}
+	})
+
+	t.Run("ordinary-only uploaded hours stay in baseline alongside escalated same-family job", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opusModel, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opusModel, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "ord", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "esc", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(15*time.Minute).UnixMilli(), hour.Add(15*time.Minute).UnixMilli(), hour.Add(30*time.Minute).UnixMilli())
+		insertHour(t, l, hour, "sess-shared", opusModel, 10)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(bl.HourMax-10) > 0.05 || bl.Sessions != 1 || bl.Models[opusModel] != 1 {
+			t.Fatalf("ordinary spend dropped: HourMax=%v Sessions=%d Models=%+v, want 10, 1, opus=1", bl.HourMax, bl.Sessions, bl.Models)
+		}
+	})
+
+	t.Run("escalated job with zero cost_usd does not drop ordinary same-family hours", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opusModel, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opusModel, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "ord", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "esc", "claude", string(raisedIn), "failed", 600, babysitSource, `{"session_id":"sess-shared"}`, hour.Add(15*time.Minute).UnixMilli(), hour.Add(15*time.Minute).UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
+		insertHour(t, l, hour, "sess-shared", opusModel, 10)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(bl.HourMax-10) > 0.05 || bl.Sessions != 1 || bl.Models[opusModel] != 1 {
+			t.Fatalf("zero-cost escalated job wiped ordinary spend: HourMax=%v Sessions=%d Models=%+v, want 10, 1, opus=1", bl.HourMax, bl.Sessions, bl.Models)
+		}
+	})
+
+	t.Run("ordinary sonnet sibling does not leak excess escalated fable hours into baseline", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: fableModel, EscalatedFrom: "sonnet", EscalatedReason: complexAudit, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+		ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: sonnetModel, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAudit, "esc", "claude", string(raisedIn), "done", 600, auditSource, `{"session_id":"main","tokens":{"cost_usd":50}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAudit, "ord", "claude", string(ordinaryIn), "done", 600, auditSource, `{"session_id":"main","tokens":{"cost_usd":10}}`, hour.Add(20*time.Minute).UnixMilli(), hour.Add(20*time.Minute).UnixMilli(), hour.Add(30*time.Minute).UnixMilli())
+		insertHour(t, l, hour, "main", fableModel, 55)
+		insertHour(t, l, hour, "main", sonnetModel, 10)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, leaked := bl.Models[fableModel]; leaked {
+			t.Fatalf("escalated fable leaked into baseline models: %+v", bl.Models)
+		}
+		if math.Abs(bl.HourMax-10) > 0.05 || bl.Models[sonnetModel] != 1 {
+			t.Fatalf("baseline HourMax=%v Models=%+v, want 10 and sonnet=1", bl.HourMax, bl.Models)
+		}
+	})
+}
+
+// Non-escalated opencode/openllms attempts record served_model in Ran, which
+// must NOT be treated as a claim-time escalation refusal or suppress escalation
+// on a following Claude slot (c11541, c11545).
+func TestOpenLLMsServedModelNotTreatedAsEscalation(t *testing.T) {
+	openllmsAtt := AuditAttempt{
+		Round:   0,
+		Model:   "opencode/openllms/review",
+		Ran:     "opencode/openllms/deepseek-v4.1-flash",
+		Outcome: "spent",
+	}
+	if refusedEscalation(openllmsAtt) {
+		t.Fatalf("refusedEscalation = true for non-escalated opencode/openllms attempt %+v, want false", openllmsAtt)
+	}
+	e := newEnv(t)
+	why := e.s.complexAuditJob(e.ctx, &CodeAudit{
+		Weakest:  trustedAuditBar,
+		Retries:  0,
+		Attempts: []AuditAttempt{openllmsAtt},
+	}, AgentModel{CLI: "claude", Model: "opus"})
+	if why != complexAudit {
+		t.Fatalf("complexAuditJob after non-escalated opencode/openllms attempt = %q, want %q", why, complexAudit)
+	}
+	// An actually escalated attempt targeting opencode/openllms still counts as escalated.
+	escAtt := AuditAttempt{
+		Round:     0,
+		Model:     "claude/sonnet",
+		Ran:       "opencode/openllms/deepseek-v4.1-flash",
+		Escalated: true,
+		Outcome:   "spent",
+	}
+	if !refusedEscalation(escAtt) {
+		t.Fatalf("refusedEscalation = false for escalated opencode/openllms attempt %+v, want true", escAtt)
+	}
+}
+
+// Escalating to opencode/openllms/<model> requires FeatureOpenLLMs on the
+// claiming runner and does not require OpenCode Zen sign-in (c11542).
+func TestEscalationToOpenCodeOpenLLMsRequiresFeatureOpenLLMs(t *testing.T) {
+	be := escalationBabysit(t, inEscalationWindow, "")
+	on := true
+	target := "opencode/openllms/code"
+	setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+	be.finish(be.jobs()[0], false)
+
+	yes, no := true, false
+	// Runner with opencode signed in to Zen but WITHOUT FeatureOpenLLMs must stay on Claude.
+	plainOpencode := be.runner(be.admin, "plain-opencode", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: "claude", Version: "2.1", SignedIn: &yes},
+			{Name: "opencode", Version: "1.0", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureEscalatedModel}
+	})
+	j1, in1 := be.claimAs(plainOpencode)
+	wantModel(t, "opencode without FeatureOpenLLMs", in1, babysitModel, "")
+	if in1.CLI != claudeCLI {
+		t.Fatalf("cli = %q, want %q", in1.CLI, claudeCLI)
+	}
+	be.finish(j1.ID, false)
+
+	// Start a fresh babysit to test a runner WITH FeatureOpenLLMs (even with Zen SignedIn=false).
+	be2 := escalationBabysit(t, inEscalationWindow, "")
+	setEscalation(t, be2.s, be2.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+	be2.finish(be2.jobs()[0], false)
+	openllmsBox := be2.runner(be2.admin, "openllms-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: "claude", Version: "2.1", SignedIn: &yes},
+			{Name: "opencode", Version: "1.0", SignedIn: &no},
+		}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureEscalatedModel, FeatureOpenLLMs}
+	})
+	_, in2 := be2.claimAs(openllmsBox)
+	wantModel(t, "opencode with FeatureOpenLLMs", in2, "openllms/code", babysitModel)
+	if in2.CLI != "opencode" {
+		t.Fatalf("cli = %q, want opencode", in2.CLI)
 	}
 }
 

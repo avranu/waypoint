@@ -359,8 +359,9 @@ type CodeAuditFinding struct {
 
 // AuditAttempt is one model's go at an audit.
 type AuditAttempt struct {
-	Model        string `json:"model"`         // as the chain names it
-	Ran          string `json:"ran,omitempty"` // what it ran on when Waypoint raised it from Model (WP-2405)
+	Model        string `json:"model"`               // as the chain names it
+	Ran          string `json:"ran,omitempty"`       // what it ran on when Waypoint raised it (WP-2405) or served_model for opencode/openllms
+	Escalated    bool   `json:"escalated,omitempty"` // true when claim-time escalation rewrote this attempt's job (WP-2723)
 	Job          int64  `json:"job,omitempty"`
 	Round        int    `json:"round"`                   // 0, then 1… for each retry of a busy chain
 	Outcome      string `json:"outcome"`                 // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
@@ -1733,6 +1734,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	}
 	att.Ran = escalated
+	att.Escalated = escalated != ""
 	servedOpenLLMs := ""
 	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
 		if sm := strings.TrimSpace(anyString(j.Result["served_model"])); sm != "" {

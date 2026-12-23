@@ -184,7 +184,7 @@ export function JobEscalationSection() {
             </button>
           </div>
 
-          {(enabled || trimmedTarget !== '') && (
+          {(enabled || trimmedTarget !== '' || serverTarget !== '') && (
             <div className="space-y-3">
               <Field
                 label="Target (cli/model)"

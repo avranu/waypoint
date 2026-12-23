@@ -704,50 +704,72 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		return id
 	}
 	// raisedExcludedCost returns how much of cost in (session, hour, model) is
-	// attributable to claim-time escalated jobs of model's family overlapping
-	// hour (WP-2405, WP-2723). When an ordinary non-escalated job of the same
-	// session also overlaps the hour, the exclusion is bounded by the escalated
-	// jobs' overlapping main-driver cost so ordinary same-family spend stays in
-	// the 28-day baseline.
+	// attributable to claim-time escalated main-driver jobs of model's family
+	// overlapping hour (WP-2405, WP-2723). Helper sessions are never excluded.
+	// When no ordinary job of the same model family overlaps the session-hour,
+	// all rows of the escalated family are excluded. When an ordinary same-family
+	// job also overlaps, ordinary reported spend is protected first (or exclusion
+	// is bounded by escalated reported cost) so ordinary spend stays in the
+	// 28-day baseline even if usage_hours lag or an escalated job reported $0.
 	type escCapKey struct {
 		session string
 		hour    int64
 		family  string
 	}
+	ordKeepLeft := map[escCapKey]float64{}
+	ordKeepInit := map[escCapKey]bool{}
 	escCapLeft := map[escCapKey]float64{}
 	escCapInit := map[escCapKey]bool{}
 	raisedExcludedCost := func(session string, list []guardJob, hour int64, model string, cost float64) float64 {
 		fam := modelFamily(model)
 		hourEnd := hour + time.Hour.Milliseconds()
 		hasEscalated := false
-		hasOrdinary := false
-		capUSD := 0.0
+		hasSameFamilyOrdinary := false
+		escCap := 0.0
+		ordCap := 0.0
 		for _, j := range list {
+			if slices.Contains(j.helperSessions, session) {
+				continue
+			}
 			end := max(j.end, j.start+1)
 			ov := spanOverlap(hour, hourEnd, j.start, end)
 			if ov <= 0 {
 				continue
 			}
+			mainShare := max(j.cost-j.helperCost, 0) * ov / float64(end-j.start)
 			if j.escalatedModel == "" {
-				hasOrdinary = true
+				if j.model == "" || modelFamily(j.model) == fam {
+					hasSameFamilyOrdinary = true
+					ordCap += mainShare
+				}
 				continue
 			}
 			if modelFamily(j.escalatedModel) == fam {
 				hasEscalated = true
-				if mainCost := max(j.cost-j.helperCost, 0); mainCost > 0 {
-					capUSD += mainCost * ov / float64(end-j.start)
-				}
+				escCap += mainShare
 			}
 		}
 		if !hasEscalated {
 			return 0
 		}
-		if !hasOrdinary || capUSD <= 0 {
+		if !hasSameFamilyOrdinary {
 			return cost
 		}
+		if escCap <= 0 {
+			return 0
+		}
 		k := escCapKey{session: session, hour: hour, family: fam}
+		if ordCap > 0 {
+			if !ordKeepInit[k] {
+				ordKeepLeft[k] = ordCap
+				ordKeepInit[k] = true
+			}
+			kept := min(cost, ordKeepLeft[k])
+			ordKeepLeft[k] = max(ordKeepLeft[k]-kept, 0)
+			return cost - kept
+		}
 		if !escCapInit[k] {
-			escCapLeft[k] = capUSD
+			escCapLeft[k] = escCap
 			escCapInit[k] = true
 		}
 		excluded := min(cost, escCapLeft[k])
@@ -898,6 +920,7 @@ type guardJob struct {
 	helperCost     float64  // the part of cost its Claude helpers reported
 	sessions       []string // all Claude CLI session ids (main + helpers)
 	helperSessions []string // those of sessions known to be helpers'
+	model          string   // job's configured main Claude model
 	escalatedModel string   // claim-time escalated Claude model: keep cost, don't pollute baseline models
 }
 
@@ -987,6 +1010,7 @@ const sqlGuardClaudeRunnerJob = `(cli = 'claude' OR (json_valid(result) AND (jso
 // the Claude Code quota pool (WP-2403), so escalatedModel tracks Claude-CLI
 // claim-time escalations only.
 const sqlGuardJobsQuery = `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, ` + sqlGuardJobFields + `,
+	CASE WHEN cli = 'claude' AND json_valid(input) THEN coalesce(CAST(json_extract(input, '$.model') AS TEXT), '') ELSE '' END,
 	CASE WHEN cli = 'claude' AND json_valid(input) AND coalesce(json_extract(input, '$.escalated_reason'), '') != '' THEN coalesce(CAST(json_extract(input, '$.model') AS TEXT), '') ELSE '' END
 	FROM runner_jobs
 	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
@@ -1155,8 +1179,8 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		var id, runner, start, end int64
 		var cli, helpersCLI, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string
 		var tokensCost float64
-		var escalatedModel string
-		if err := rows.Scan(&id, &runner, &cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON, &escalatedModel); err != nil {
+		var jobModel, escalatedModel string
+		if err := rows.Scan(&id, &runner, &cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON, &jobModel, &escalatedModel); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1164,7 +1188,7 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		byID[id] = len(out)
 		runnerOf[id] = runner
 		mainOf[id] = sessionID
-		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, helperCost: helperCost, sessions: sessions, helperSessions: helperSessions, escalatedModel: escalatedModel})
+		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, helperCost: helperCost, sessions: sessions, helperSessions: helperSessions, model: jobModel, escalatedModel: escalatedModel})
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
