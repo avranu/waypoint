@@ -344,8 +344,14 @@ func (s *Store) InsertSafetyEventTx(ctx context.Context, q queryer, in SafetyEve
 // as skipped (for example when cross-checking is disabled or no free
 // cross-family model is configured) without overwriting completed/errored rows.
 func (s *Store) SaveSafetyCrosscheckSkipped(ctx context.Context, id int64, reason string) error {
+	return s.SaveSafetyCrosscheckSkippedTx(ctx, s.k.DB.W, id, reason)
+}
+
+// SaveSafetyCrosscheckSkippedTx marks a pending safety event's cross-check as
+// skipped inside an existing transaction.
+func (s *Store) SaveSafetyCrosscheckSkippedTx(ctx context.Context, q queryer, id int64, reason string) error {
 	now := s.k.NowMS()
-	_, err := s.k.DB.W.ExecContext(ctx, `UPDATE model_safety_events SET crosscheck_status = 'skipped', crosscheck_error = ?, updated_at = ? WHERE id = ? AND crosscheck_status = 'pending'`,
+	_, err := q.ExecContext(ctx, `UPDATE model_safety_events SET crosscheck_status = 'skipped', crosscheck_error = ?, updated_at = ? WHERE id = ? AND crosscheck_status = 'pending'`,
 		ClipRunes(reason, 500), now, id)
 	return err
 }

@@ -788,7 +788,7 @@ var modelWatchCmd = &command{
 	about:   "Inspect provider safety blocks (and Waypoint safety disagreements), post-block behavior changes, model downgrades, deterministic zero-LLM takeovers, and continuous cross-family free-model session audits (WP-2694).",
 	examples: []string{
 		"wp modelwatch summary",
-		"wp modelwatch blocks --disagreed",
+		"wp modelwatch blocks --disagrees",
 		"wp modelwatch policy --action takeover",
 	},
 	subs: []*command{
@@ -802,7 +802,7 @@ var modelWatchCmd = &command{
 		{
 			name:     "blocks",
 			summary:  "List provider safety classifier blocks and Waypoint safety disagreements",
-			examples: []string{"wp modelwatch blocks --disagreed"},
+			examples: []string{"wp modelwatch blocks --disagrees"},
 			run:      cmdModelWatchBlocks,
 		},
 		{

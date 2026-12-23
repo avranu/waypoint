@@ -103,6 +103,11 @@ const viewports = looks(
 for (const v of viewports) {
   const ctx = await browser.newContext({ viewport: v.viewport, colorScheme: v.colorScheme });
   const page = await ctx.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(`pageerror: ${err.message}`));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") pageErrors.push(`console.error: ${msg.text()}`);
+  });
   await login(page);
 
   // 1. Model Watch tab under Agents.
@@ -175,6 +180,10 @@ for (const v of viewports) {
     () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2,
   );
   ok(!overflowSettings, `${v.name}: Settings -> Claude Code has no horizontal overflow`);
+  ok(
+    pageErrors.length === 0,
+    `${v.name}: zero browser console/page errors (${pageErrors.join("; ")})`,
+  );
 
   await ctx.close();
 }

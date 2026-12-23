@@ -594,6 +594,20 @@ func (s *Service) recordRefusalSafetyEventTx(ctx context.Context, t *tx, actor *
 		v := refusalID
 		refID = &v
 	}
+	withheld := ev.PromptWithheld
+	if !withheld {
+		w, werr := s.sessionWithholdsPrompts(ctx, t, x.ID)
+		if werr != nil {
+			s.log.WarnContext(ctx, "model watch: check session prompt privacy on refusal", "session", x.ID, "err", werr)
+			withheld = true
+		} else {
+			withheld = w
+		}
+	}
+	promptExcerpt := x.LastPrompt
+	if withheld {
+		promptExcerpt = ""
+	}
 	sid := x.ID
 	dedupe := modelwatch.DedupeKey("perm_denied", itoa64(x.ID), ev.Tool, command, itoa64(at/60_000))
 	id, created, err := s.modelWatch.InsertSafetyEventTx(ctx, t, modelwatch.SafetyEventInsert{
@@ -611,12 +625,15 @@ func (s *Service) recordRefusalSafetyEventTx(ctx context.Context, t *tx, actor *
 		Tool:           ev.Tool,
 		CommandExcerpt: command,
 		RawReason:      reason,
-		PromptExcerpt:  x.LastPrompt,
+		PromptExcerpt:  promptExcerpt,
 		DedupeKey:      dedupe,
 		CreatedAt:      at,
 	})
 	if err != nil || !created {
 		return err
+	}
+	if withheld {
+		return s.modelWatch.SaveSafetyCrosscheckSkippedTx(ctx, t, id, "session prompts withheld (--no-prompts)")
 	}
 	s.emitSafetyCrosscheck(t, id)
 	return nil
@@ -627,6 +644,16 @@ func (s *Service) recordRefusalSafetyEventTx(ctx context.Context, t *tx, actor *
 func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) (*HookDowngradeDirective, error) {
 	if s.modelWatch == nil || x == nil || len(ev.SafetySignals) == 0 {
 		return nil, nil
+	}
+	withheld := ev.PromptWithheld
+	if !withheld {
+		w, werr := s.sessionWithholdsPrompts(ctx, t, x.ID)
+		if werr != nil {
+			s.log.WarnContext(ctx, "model watch: check session prompt privacy on signals", "session", x.ID, "err", werr)
+			withheld = true
+		} else {
+			withheld = w
+		}
 	}
 	var dir *HookDowngradeDirective
 	for _, sig := range ev.SafetySignals {
@@ -664,6 +691,12 @@ func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *A
 			v := x.issueID.Int64
 			issID = &v
 		}
+		promptExcerpt := x.LastPrompt
+		respExcerpt := cmp(sig.Excerpt, ev.LastMessage)
+		if withheld {
+			promptExcerpt = ""
+			respExcerpt = ""
+		}
 		sid := x.ID
 		dedupe := modelwatch.DedupeKey("sig", itoa64(x.ID), sig.Kind, sig.Tool, sig.Model, itoa64(sigAt/10_000))
 		id, created, err := s.modelWatch.InsertSafetyEventTx(ctx, t, modelwatch.SafetyEventInsert{
@@ -680,8 +713,8 @@ func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *A
 			Tool:            sig.Tool,
 			CommandExcerpt:  sig.Command,
 			RawReason:       sig.Detail,
-			PromptExcerpt:   x.LastPrompt,
-			ResponseExcerpt: cmp(sig.Excerpt, ev.LastMessage),
+			PromptExcerpt:   promptExcerpt,
+			ResponseExcerpt: respExcerpt,
 			DedupeKey:       dedupe,
 			CreatedAt:       sigAt,
 		})
@@ -695,7 +728,13 @@ func (s *Service) recordHookSafetySignalsTx(ctx context.Context, t *tx, actor *A
 			}); err != nil {
 				return nil, err
 			}
-			s.emitSafetyCrosscheck(t, id)
+			if withheld {
+				if err := s.modelWatch.SaveSafetyCrosscheckSkippedTx(ctx, t, id, "session prompts withheld (--no-prompts)"); err != nil {
+					return nil, err
+				}
+			} else {
+				s.emitSafetyCrosscheck(t, id)
+			}
 		}
 	}
 	return dir, nil

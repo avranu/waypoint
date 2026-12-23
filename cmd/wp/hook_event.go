@@ -864,6 +864,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if in.AgentID == "" {
 			ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
 		}
+		if noPrompts {
+			ev.PromptWithheld = true
+		}
 		ev.Tool, ev.ToolInput, ev.ToolUseID, ev.Reason = in.ToolName, in.ToolInput, in.ToolUseID, in.Reason
 		c.watchSession(in.SessionID)
 	case "PreToolUse":

@@ -1441,4 +1441,47 @@ func TestModelWatchNoPromptsSkipsOffBoxLLMAndViewerAuditAuth(t *testing.T) {
 	if _, err := e.s.RunManualModelWatchAudit(e.ctx, viewer, sessID); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for non-owner project member manual audit, got %v", err)
 	}
+
+	// 3. Stop safety_signals & PermissionDenied with PromptWithheld=true MUST skip off-box
+	// crosschecks and withhold LastMessage even when no prior UserPromptSubmit ran (Helium Gap 1).
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{
+		{Event: "SessionStart", SessionID: "s-priv-stop-only", Machine: "devbox", Cwd: "/repo/app", Model: "claude-opus-5-6"},
+		{
+			Event:          "Stop",
+			SessionID:      "s-priv-stop-only",
+			Machine:        "devbox",
+			Cwd:            "/repo/app",
+			PromptWithheld: true,
+			LastMessage:    "secret assistant text must not leave box",
+			SafetySignals: []HookSafetySignal{{
+				Kind:    "stop_reason_refusal",
+				Model:   "claude-opus-5-6",
+				Detail:  "Model stopped with refusal",
+				Excerpt: "secret excerpt",
+			}},
+		},
+		{
+			Event:          "PermissionDenied",
+			SessionID:      "s-priv-stop-only",
+			Machine:        "devbox",
+			Cwd:            "/repo/app",
+			PromptWithheld: true,
+			Tool:           "Bash",
+			ToolInput:      json.RawMessage(`{"command":"go test ./..."}`),
+			Reason:         "Blocked due to terms of service policy violation",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	if calls := len(llm.snapshotCalls()); calls != 0 {
+		t.Fatalf("expected 0 off-box LLM calls for PromptWithheld Stop/PermissionDenied without prior UserPromptSubmit, got %d", calls)
+	}
+	var stopStatus, stopResp string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT crosscheck_status, response_excerpt FROM model_safety_events WHERE cli_session_id = 's-priv-stop-only' AND source = 'transcript_stop_reason'`).Scan(&stopStatus, &stopResp); err != nil {
+		t.Fatal(err)
+	}
+	if stopStatus != "skipped" || stopResp != "" {
+		t.Fatalf("expected skipped crosscheck and empty response_excerpt, got status=%q resp=%q", stopStatus, stopResp)
+	}
 }
