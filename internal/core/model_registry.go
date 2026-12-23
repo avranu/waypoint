@@ -414,7 +414,7 @@ func (s *Service) SyncGatewayCatalog(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	ms, err := s.refreshProviderModels(ctx, p)
+	ms, _, err := s.refreshProviderModels(ctx, p)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.WarnContext(ctx, "sync model catalog from gateway", "err", err)

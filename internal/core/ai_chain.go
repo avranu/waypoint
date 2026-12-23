@@ -670,37 +670,38 @@ func (s *Service) providerModels(ctx context.Context, p *AIProvider) ([]AIModel,
 	if ok && time.Since(c.at) <= 10*time.Minute {
 		return c.models, nil
 	}
-	ms, err := s.refreshProviderModels(ctx, p)
-	if err != nil {
-		return nil, err
-	}
-	if len(ms) == 0 && len(c.models) > 0 {
-		return c.models, nil
-	}
-	return ms, nil
+	_, effective, err := s.refreshProviderModels(ctx, p)
+	return effective, err
 }
 
 // refreshProviderModels fetches the provider's live /models list and updates
 // this Service's cache so scheduled catalog syncs never read stale entries.
-// A transient empty listing (HTTP 200 {"data":[]}) does not overwrite an
-// existing non-empty cached list (Audit #5748.3).
-func (s *Service) refreshProviderModels(ctx context.Context, p *AIProvider) ([]AIModel, error) {
+// It returns both the raw fetched slice (empty on a transient HTTP 200
+// {"data":[]}) and the effective list now in s.modelLists: a transient empty
+// listing preserves the latest non-empty cached list AND refreshes its TTL
+// timestamp so callers do not refetch on every lookup or return a stale
+// pre-refresh snapshot (Audit #5748.3, #5770.2, #5770.3).
+func (s *Service) refreshProviderModels(ctx context.Context, p *AIProvider) (fetched, effective []AIModel, err error) {
 	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	ms, err := s.LLM.Models(lctx, p)
 	cancel()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s.modelLists.Lock()
 	if s.modelLists.m == nil {
 		s.modelLists.m = map[int64]cachedModels{}
 	}
-	if len(ms) > 0 || len(s.modelLists.m[p.ID].models) == 0 {
-		//wplint:ignore clock a per-service cache whose age providerModels measures with time.Since, in real time
-		s.modelLists.m[p.ID] = cachedModels{at: time.Now(), models: ms}
+	effective = ms
+	if len(ms) == 0 {
+		if prev := s.modelLists.m[p.ID].models; len(prev) > 0 {
+			effective = prev
+		}
 	}
+	//wplint:ignore clock a per-service cache whose age providerModels measures with time.Since, in real time
+	s.modelLists.m[p.ID] = cachedModels{at: time.Now(), models: effective}
 	s.modelLists.Unlock()
-	return ms, nil
+	return ms, effective, nil
 }
 
 // resolveModel turns a family pattern into the newest matching model the

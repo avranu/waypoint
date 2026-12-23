@@ -376,8 +376,34 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 	}
 	now := s.nowMS()
 	changed := 0
+	// Process entries with explicit cache rates first so same-batch siblings
+	// without cache-write rates can inherit from them regardless of input order
+	// (Audit #5770.1).
+	ordered := slices.Clone(prices)
+	cacheRank := func(p ModelPrice) int {
+		if p.CacheWrite5m > 0 || p.CacheWrite1h > 0 {
+			return 2
+		}
+		if p.CacheRead > 0 {
+			return 1
+		}
+		return 0
+	}
+	slices.SortStableFunc(ordered, func(a, b ModelPrice) int {
+		return cacheRank(b) - cacheRank(a)
+	})
+	pool := slices.Clone(existingList)
+	upsertPool := func(p ModelPrice) {
+		for i := range pool {
+			if strings.EqualFold(pool[i].Model, p.Model) {
+				pool[i] = p
+				return
+			}
+		}
+		pool = append(pool, p)
+	}
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		for _, p := range prices {
+		for _, p := range ordered {
 			model := canonicalPriceModelID(p.Model)
 			if model == "" || len(model) > 100 || strings.ContainsAny(model, " \t\n") {
 				continue
@@ -386,9 +412,9 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 				continue
 			}
 			p.Model = model
-			p = withCacheRates(p, existingList)
+			p = withCacheRates(p, pool)
 			var deleted bool
-			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_price_deletions WHERE model = ?)`, model).Scan(&deleted); err != nil {
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_price_deletions WHERE LOWER(model) = LOWER(?))`, model).Scan(&deleted); err != nil {
 				return err
 			}
 			if deleted {
@@ -407,6 +433,7 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 					p.Input, p.Output, p.CacheWrite5m, p.CacheWrite1h, p.CacheRead, source, now, model); err != nil {
 					return err
 				}
+				upsertPool(p)
 				changed++
 				continue
 			}
@@ -415,6 +442,7 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 				model, p.Input, p.Output, p.CacheWrite5m, p.CacheWrite1h, p.CacheRead, source, now); err != nil {
 				return err
 			}
+			upsertPool(p)
 			changed++
 		}
 		return nil
@@ -424,12 +452,13 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 
 // withCacheRates fills omitted cache rates on an automatically synced price row
 // without overriding any explicit positive rate supplied by the source:
-//   - If a same-family baseline row exists (e.g. gemini-4-neon for gemini-4-neon-2,
-//     or claude-opus-5-5 for claude-opus-5-8), each missing cache field is scaled
-//     proportionally from that baseline (preserving 0 cache-write for families
-//     whose baseline has implicit/unbilled cache writes, while still filling
-//     omitted write rates when a sibling has non-zero write rates even if the
-//     source supplied CacheRead; Audit #5748.4).
+//   - If a same-family baseline sibling row exists (excluding p itself so a
+//     previously zero-write row heals on re-sync once a write-billed sibling is
+//     present; Audit #5770.1), each missing cache field is scaled proportionally
+//     from that baseline (preserving 0 cache-write for families whose baseline
+//     has implicit/unbilled cache writes, while still filling omitted write
+//     rates when a sibling has non-zero write rates even if the source supplied
+//     CacheRead; Audit #5748.4).
 //   - Otherwise, CacheRead defaults to Input, and Anthropic Claude models fill
 //     Anthropic's 1.25x/2x cache-write multipliers; non-Anthropic vendors without
 //     a write-billed sibling keep CacheWrite at 0 (matching 0226_antigravity_model_prices.sql,
@@ -438,7 +467,13 @@ func withCacheRates(p ModelPrice, existing []ModelPrice) ModelPrice {
 	if p.Input <= 0 {
 		return p
 	}
-	fb, hasFB := priceFamilyFallback(existing, strings.ToLower(p.Model))
+	siblings := make([]ModelPrice, 0, len(existing))
+	for _, e := range existing {
+		if !strings.EqualFold(e.Model, p.Model) {
+			siblings = append(siblings, e)
+		}
+	}
+	fb, hasFB := priceFamilyFallback(siblings, strings.ToLower(p.Model))
 	scale := 0.0
 	if hasFB && fb.Input > 0 {
 		scale = p.Input / fb.Input
