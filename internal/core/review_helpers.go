@@ -187,11 +187,16 @@ func auditHelpersFor(in AuditInput, prContext string) *AuditHelpers {
 }
 
 // resolveAuditHelpersForRunner adjusts a claimed audit job's helper CLI/model
-// for the specific claiming runner r when the owner's Claude Code quota is
-// exhausted or r does not have Claude Code ready, routing panel checks, second
-// reads, and finding verification directly through OpenLLMs capability bars
-// only when r itself advertises opencode + FeatureOpenLLMs (WP-2538). Returns a
-// copy and never mutates h.
+// for the specific claiming runner r:
+//   - When Waypoint server has a configured LLM gateway and r advertises
+//     FeatureGatewayHelpers (WP-2742), helpers route directly through
+//     GatewayCLI when Claude is unavailable/exhausted, and set FallbackCLI to
+//     GatewayCLI when Claude is primary so mid-run quota exhaustion fails over
+//     through the server proxy without needing local opencode or API keys.
+//   - Otherwise, when r advertises local opencode + FeatureOpenLLMs (WP-2538),
+//     helpers fall back through local opencode/openllms.
+//
+// Returns a copy and never mutates h.
 func (s *Service) resolveAuditHelpersForRunner(ctx context.Context, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
 	return s.resolveAuditHelpersForRunnerQ(ctx, s.db.R, ownerID, r, h)
 }
@@ -207,12 +212,27 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 	if c.JudgeWeakest == "" {
 		c.JudgeWeakest = elevatedAuditBar
 	}
-	if c.CLI == helperCLI && r != nil && opencodeOpenLLMsReady(r) {
-		if !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) {
-			c.CLI = helperFallbackCLI
-			c.Model = cmp(c.FallbackModel, helperFallbackModel)
-			c.FallbackCLI = ""
-			c.FallbackModel = ""
+	if c.CLI == helperCLI && r != nil {
+		serverGW := s.hasGatewayHelpersQ(ctx, q)
+		claudeUnavailable := !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, s.now())
+		switch {
+		case serverGW && slices.Contains(r.Features, FeatureGatewayHelpers):
+			if claudeUnavailable {
+				c.CLI = GatewayCLI
+				c.Model = cmp(c.FallbackModel, helperFallbackModel)
+				c.FallbackCLI = ""
+				c.FallbackModel = ""
+			} else if helperHasOpenLLMsFallback(&c) {
+				c.FallbackCLI = GatewayCLI
+				c.FallbackModel = cmp(c.FallbackModel, helperFallbackModel)
+			}
+		case opencodeOpenLLMsReady(r):
+			if claudeUnavailable {
+				c.CLI = helperFallbackCLI
+				c.Model = cmp(c.FallbackModel, helperFallbackModel)
+				c.FallbackCLI = ""
+				c.FallbackModel = ""
+			}
 		}
 	}
 	return &c
@@ -220,7 +240,7 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 
 // applyAuditHelpersForRunnerQ rewrites the helpers block of a claimed JobAudit
 // input JSON for runner r when resolveAuditHelpersForRunnerQ switches helpers
-// onto OpenLLMs (WP-2538).
+// onto the server gateway proxy or local OpenLLMs (WP-2538, WP-2742).
 func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 || r == nil {
 		return raw
@@ -230,7 +250,7 @@ func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ow
 		return raw
 	}
 	resolved := s.resolveAuditHelpersForRunnerQ(ctx, q, ownerID, r, in.Helpers)
-	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI {
+	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI && resolved.FallbackModel == in.Helpers.FallbackModel {
 		return raw
 	}
 	in.Helpers = resolved
@@ -242,14 +262,17 @@ func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ow
 }
 
 // openLLMsHelperRunnersForQ returns r.Owner's other online runners that can run
-// audit helpers via OpenLLMs when r itself cannot run OpenLLMs helpers and
-// cannot run Claude helpers (Claude quota unavailable or Claude CLI not ready).
-// Returning nil signals that r does not need to defer audit jobs for helpers.
+// audit helpers via OpenLLMs (either through Waypoint server's gateway proxy
+// with FeatureGatewayHelpers or via local opencode + FeatureOpenLLMs) when r
+// itself cannot run OpenLLMs helpers and cannot run Claude helpers (Claude
+// quota unavailable or Claude CLI not ready). Returning nil signals that r does
+// not need to defer audit jobs for helpers.
 func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *Runner) []*Runner {
-	if r == nil || r.Owner.ID == 0 || opencodeOpenLLMsReady(r) {
+	serverGW := s.hasGatewayHelpersQ(ctx, q)
+	if r == nil || r.Owner.ID == 0 || openLLMsHelperReady(r, serverGW) {
 		return nil
 	}
-	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailableQ(ctx, q, r.Owner.ID) {
+	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailableQ(ctx, q, r.Owner.ID) && !s.auditSpentClaudeActive(ctx, r.Owner.ID, s.now()) {
 		return nil
 	}
 	runners, err := s.ownerRunnersQ(ctx, q, r.Owner.ID)
@@ -258,7 +281,7 @@ func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *R
 	}
 	var out []*Runner
 	for _, other := range runners {
-		if other.ID != r.ID && opencodeOpenLLMsReady(other) {
+		if other.ID != r.ID && openLLMsHelperReady(other, serverGW) {
 			out = append(out, other)
 		}
 	}
@@ -273,7 +296,7 @@ func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCL
 	if target.Valid && target.Int64 == r.ID {
 		return false
 	}
-	if helperCLIVal != helperCLI || fallbackCLIVal != helperFallbackCLI {
+	if helperCLIVal != helperCLI || (fallbackCLIVal != helperFallbackCLI && fallbackCLIVal != GatewayCLI) {
 		return false
 	}
 	for _, other := range openLLMsRunners {
@@ -293,11 +316,11 @@ func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCL
 // auditHelperDefersToOpenLLMsRunner reports whether runner r should defer
 // claiming queued audit job jobID so an online OpenLLMs-capable runner in
 // openLLMsRunners can claim it and run its helpers through OpenLLMs instead of
-// failing on unavailable/exhausted Claude (WP-2538). Never defers if the job
-// explicitly targets r, has no Claude->OpenLLMs fallback helpers, or if no
-// runner in openLLMsRunners can take the job's own requirements.
+// failing on unavailable/exhausted Claude (WP-2538, WP-2742). Never defers if
+// the job explicitly targets r, has no Claude->OpenLLMs fallback helpers, or if
+// no runner in openLLMsRunners can take the job's own requirements.
 func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, r *Runner, jobID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
-	if r == nil || len(openLLMsRunners) == 0 || opencodeOpenLLMsReady(r) {
+	if r == nil || len(openLLMsRunners) == 0 || openLLMsHelperReady(r, s.hasGatewayHelpersQ(ctx, q)) {
 		return false
 	}
 	var target sql.NullInt64
@@ -314,9 +337,9 @@ func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q query
 
 // auditHelperDefersToOpenLLMsRunnerByID rechecks OpenLLMs helper deferral inside
 // claimRunnerJob's write transaction so a runner that came online after
-// claimable() scanned the queue still receives the audit job (WP-2538).
+// claimable() scanned the queue still receives the audit job (WP-2538, WP-2742).
 func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, r *Runner, jobID int64, openLLMsRunners []*Runner) bool {
-	if r == nil || len(openLLMsRunners) == 0 || opencodeOpenLLMsReady(r) {
+	if r == nil || len(openLLMsRunners) == 0 || openLLMsHelperReady(r, s.hasGatewayHelpersQ(ctx, q)) {
 		return false
 	}
 	var n jobNeeds

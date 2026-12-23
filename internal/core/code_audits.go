@@ -174,8 +174,9 @@ func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind strin
 }
 
 // hasOnlineOpenLLMsAuditRunner reports whether ownerID has an online runner
-// that can take audit job in AND run its helpers via opencode/OpenLLMs
-// (WP-2514, WP-2538).
+// that can take audit job in AND run its helpers via OpenLLMs — either through
+// Waypoint server's authenticated OpenLLMs gateway proxy (FeatureGatewayHelpers,
+// WP-2742) or via local opencode + FeatureOpenLLMs (WP-2514, WP-2538).
 func (s *Service) hasOnlineOpenLLMsAuditRunner(ctx context.Context, ownerID int64, in AgentJob) bool {
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -189,8 +190,9 @@ func (s *Service) hasOnlineOpenLLMsAuditRunner(ctx context.Context, ownerID int6
 	if err != nil {
 		return false
 	}
+	serverGW := s.hasGatewayHelpers(ctx)
 	return slices.ContainsFunc(all, func(r *Runner) bool {
-		return opencodeOpenLLMsReady(r) && runnerCanTake(r, needs)
+		return openLLMsHelperReady(r, serverGW) && runnerCanTake(r, needs)
 	})
 }
 
@@ -1297,7 +1299,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		}
 		in := auditJobForSlot(a, repo, m)
 		if in.Helpers != nil && in.Helpers.CLI == claudeCLI && s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now()) {
-			if in.Helpers.FallbackCLI != helperFallbackCLI || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in) {
+			if !helperHasOpenLLMsFallback(in.Helpers) || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in) {
 				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m))
 				in.Helpers = nil
 				in.HelpersOmitted = "quota"

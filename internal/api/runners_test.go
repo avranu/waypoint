@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -506,5 +507,132 @@ func TestRunnerPollRemovedReturnsCode(t *testing.T) {
 		if code != http.StatusNotFound || b["code"] != "runner_job_not_found" || b["error"] != core.ErrRunnerJobNotFound.Error() {
 			t.Fatalf("%s missing job: got %d %s, want 404 code=runner_job_not_found", tc.path, code, raw)
 		}
+	}
+}
+
+// TestRunnerGatewayHelperChatEndpoint verifies HTTP auth, job scoping, body
+// size caps, and OpenLLMs gateway proxying on POST /api/v1/runner/jobs/{id}/gateway/chat
+// without ever leaking the server's LLM gateway key (WP-2742).
+func TestRunnerGatewayHelperChatEndpoint(t *testing.T) {
+	const serverKey = "olm_api_test_secret_key"
+	ts, svc, _ := setupServerDB(t, nil)
+	ctx := context.Background()
+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+serverKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"leads\":[]}"}}],"usage":{"prompt_tokens":20,"completion_tokens":8}}`))
+	}))
+	defer gw.Close()
+	if err := svc.EnsureLLMGateway(ctx, core.GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     serverKey,
+		Extensions: core.GatewayExtensions,
+	}); err != nil {
+		t.Fatalf("EnsureLLMGateway: %v", err)
+	}
+
+	mk := func(name string, admin bool) (*core.Actor, *client) {
+		u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: name, Email: name + "@example.com", Password: "correct horse battery", IsAdmin: admin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &core.Actor{User: u}
+		tok, _, err := svc.CreateToken(ctx, a, core.TokenSpec{Name: "runner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, &client{t: t, base: ts.URL, http: http.DefaultClient, token: tok}
+	}
+	robin, rc := mk("robin", true)
+	_, sam := mk("sam", false)
+	roTok, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "ro", ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ro := &client{t: t, base: ts.URL, http: http.DefaultClient, token: roTok}
+
+	yes := true
+	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{
+		Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test",
+		CLIs:     []core.RunnerCLI{{Name: "cursor", SignedIn: &yes}},
+		Features: []string{core.FeatureAudit, core.FeatureGatewayHelpers},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawIn, _ := json.Marshal(core.AgentJob{
+		CLI:        "cursor",
+		Model:      "grok-4.7",
+		Prompt:     "Audit diff",
+		Repo:       "https://x.test/a/b.git",
+		ReadOnly:   true,
+		Permission: core.AgentRead,
+		Helpers: &core.AuditHelpers{
+			CLI:           "claude",
+			Model:         "haiku",
+			FallbackCLI:   "opencode",
+			FallbackModel: "openllms/review-verify",
+			Verify:        true,
+		},
+	})
+	job, err := svc.EnqueueRunnerJob(ctx, core.SystemActor(), core.RunnerJobInput{
+		Kind:     core.JobAudit,
+		OwnerID:  robin.User.ID,
+		Source:   "audit",
+		SourceID: 7,
+		Input:    rawIn,
+		Timeout:  600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	w, err := svc.RunnerPoll(ctx, robin, core.RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil || w.Job == nil || w.Job.ID != job.ID {
+		t.Fatalf("poll: %v %+v", err, w)
+	}
+
+	path := "/api/v1/runner/jobs/" + rid(job.ID) + "/gateway/chat"
+	validBody := map[string]any{
+		"role":     "panel",
+		"messages": []map[string]any{{"role": "user", "content": "audit a.go"}},
+	}
+
+	if code, b := (&client{t: t, base: ts.URL, http: http.DefaultClient}).do("POST", path, validBody); code != http.StatusUnauthorized {
+		t.Fatalf("no token: %d %s", code, b)
+	}
+	if code, b := ro.do("POST", path, validBody); code != http.StatusForbidden {
+		t.Fatalf("read-only token: %d %s", code, b)
+	}
+	if code, b := sam.do("POST", path, validBody); code != http.StatusNotFound {
+		t.Fatalf("other user: %d %s", code, b)
+	}
+	code, raw := rc.do("POST", path, validBody)
+	if code != http.StatusOK {
+		t.Fatalf("valid helper chat: %d %s", code, raw)
+	}
+	var got core.GatewayHelperChatResponse
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal response: %v (%s)", err, raw)
+	}
+	if got.Model != "deepseek/deepseek-v4.1-flash" || got.Content != `{"leads":[]}` || got.InputTokens != 20 || got.OutputTokens != 8 {
+		t.Fatalf("got = %+v", got)
+	}
+	if strings.Contains(string(raw), serverKey) || strings.Contains(string(raw), gw.URL) {
+		t.Fatalf("response leaked gateway secret/URL: %s", raw)
+	}
+
+	// Oversized request body is rejected.
+	big := map[string]any{
+		"role":     "panel",
+		"messages": []map[string]any{{"role": "user", "content": strings.Repeat("x", core.GatewayHelperChatBodyMax+1024)}},
+	}
+	if code, b := rc.do("POST", path, big); code != http.StatusBadRequest && code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body: %d %.200s", code, b)
 	}
 }
