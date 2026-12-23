@@ -2891,12 +2891,42 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		`cd ~/.claude/hooks && kustomize localize ./src`,
 		`cd ~/.claude/hooks && kustomize edit add annotation a=b`,
 		`cd ~/.claude/hooks && kustomize create --autodetect`,
+		`kustomize localize ./src ~/.claude`,
+		`cd ~/.claude && kustomize localize ./src`,
+		`kustomize fn run --results-dir=$HOME/.claude/hooks .`,
+		`kustomize cfg cat . --dest=$HOME/.claude/settings.json`,
+		`kustomize build . -o=$HOME/.claude/hooks/x`,
+		`kubectl kustomize . -o=$HOME/.claude/hooks/x`,
+		`http -o=$HOME/.claude/hooks/x example.com`,
+		`rm -rf ~/.claude`,
+		`rm -rf .claude`,
+		`cp -r overlay ~/.claude`,
+		`cp /tmp/settings.json ~/.claude/`,
+		`tar -xf a.tar -C ~/.claude`,
+		`unzip -d ~/.claude a.zip`,
+		`rm -rf ~/.config/waypoint`,
 	} {
 		gContained := *g0
 		gContained.dir = gContained.site.cwd
 		gContained.contained = true
 		if h := gContained.bashHit(cmd); h == nil || h.rule != ruleGuard {
 			t.Errorf("contained bashHit(%q) = %+v, want %q", cmd, h, ruleGuard)
+		}
+	}
+	// Making an empty directory, or writing beside protected files, changes
+	// none of them.
+	for _, cmd := range []string{
+		`mkdir -p ~/.claude`,
+		`mkdir -p .claude`,
+		`rm -rf .claude/worktrees/x`,
+		`cp notes.md ~/.claude/notes.md`,
+		`kustomize localize ./src ./out`,
+	} {
+		gContained := *g0
+		gContained.dir = gContained.site.cwd
+		gContained.contained = true
+		if h := gContained.bashHit(cmd); h != nil {
+			t.Errorf("contained bashHit(%q) = %+v, want allowed", cmd, h)
 		}
 	}
 	// 5810.5: a FIFO named kustomization.yaml must never block the guard.

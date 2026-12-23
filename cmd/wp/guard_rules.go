@@ -2585,56 +2585,56 @@ func kubectlWriteTargets(args []string) []string {
 		return nil
 	}
 	sc := scanArgs(args[idx+1:], "o", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")
-	return sc.values("-o", "--output")
+	return outputValues(sc)
+}
+
+// outputValues are the -o/--output values as pflag, argparse and clap read
+// them: they drop the "=" of -o=FILE, which getopt keeps.
+func outputValues(sc argScan) []string {
+	var out []string
+	for _, v := range sc.val["-o"] {
+		out = append(out, strings.TrimPrefix(v, "="))
+	}
+	return append(out, sc.val["--output"]...)
 }
 
 // kustomizeWriteTargets extracts the paths standalone `kustomize` writes
 // (including inside a Contained sandbox where ruleRemote is walled):
 //   - build: `-o`/`--output` file or directory
-//   - localize: the destination (second positional, `--dest`, or the current
-//     directory when defaulted)
+//   - localize: the destination (second positional), or a new directory under
+//     the current one when omitted
 //   - edit, create: the kustomization file in the current directory
-//   - cfg, fn: positional directories, which are rewritten in place
+//   - cfg, fn: positional directories, which are rewritten in place, and the
+//     `--dest` and `--results-dir` outputs
 func kustomizeWriteTargets(args []string) []string {
-	idx := -1
-	for i, a := range args {
+	idx := slices.IndexFunc(args, func(a string) bool {
 		switch a {
 		case "build", "localize", "edit", "create", "cfg", "fn":
-			idx = i
+			return true
 		}
-		if idx >= 0 {
-			break
-		}
-	}
+		return false
+	})
 	if idx < 0 {
 		return nil
 	}
 	rest := args[idx+1:]
 	switch args[idx] {
 	case "build":
-		sc := scanArgs(rest, "o", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")
-		return sc.values("-o", "--output")
+		return outputValues(scanArgs(rest, "oe", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command"))
 	case "localize":
-		sc := scanArgs(rest, "", "--scope", "--dest")
-		if d := sc.values("--dest"); len(d) > 0 {
-			return d
-		}
+		// --scope is localize's only flag that takes a value; kustomize
+		// refuses flags it doesn't know.
+		sc := scanArgs(rest, "", "--scope")
 		if len(sc.pos) >= 2 {
 			return sc.pos[1:2]
 		}
 		return []string{"."}
 	case "edit", "create":
-		out := []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
-		if args[idx] == "create" {
-			sc := scanArgs(rest, "", "--resources", "--namespace", "--nameprefix", "--namesuffix", "--labels", "--annotations")
-			out = append(out, sc.pos...)
-		}
-		return out
-	case "cfg", "fn":
-		sc := scanArgs(rest, "")
-		return append([]string{"."}, sc.pos...)
+		return []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
+	default: // cfg, fn
+		sc := scanArgs(rest, "e", "--dest", "--results-dir")
+		return append(append([]string{"."}, sc.pos...), sc.values("--dest", "--results-dir")...)
 	}
-	return nil
 }
 
 // hostHit: changing the machine itself.
@@ -3274,7 +3274,7 @@ func (g *guard) curlWriteOutHit(name string, vals []string) *guardHit {
 				return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(exp, 60)+")", name, cut(raw, 80))
 			}
 			if len(targets) > 0 {
-				if h := g.checkWriteTargets(targets); h != nil {
+				if h := g.checkWriteTargets(targets, false); h != nil {
 					return h
 				}
 			}
@@ -4240,10 +4240,13 @@ func (g *guard) gitHit(args []string) *guardHit {
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
-	return g.checkWriteTargets(targets)
+	// mkdir and rmdir only make or remove an empty directory.
+	return g.checkWriteTargets(targets, name == "mkdir" || name == "rmdir")
 }
 
-func (g *guard) checkWriteTargets(targets []string) *guardHit {
+// checkWriteTargets checks the paths written. emptyDirOnly says the command
+// can't change what a directory it names holds.
+func (g *guard) checkWriteTargets(targets []string, emptyDirOnly bool) *guardHit {
 	for _, t := range targets {
 		if tooManyCandidates(t, g.vars) {
 			if h := g.keep(hit(ruleGuard, "a write target with more combinations of variable values than the guard checks", "write", t)); h != nil {
@@ -4267,7 +4270,7 @@ func (g *guard) checkWriteTargets(targets []string) *guardHit {
 				}
 			}
 			if p := g.site.resolveLiteral(g.dir, exp); p != "" && !strings.HasPrefix(p, "/dev/") {
-				if h := g.keep(g.writeHit(p)); h != nil {
+				if h := g.keep(g.writeHit(p, emptyDirOnly)); h != nil {
 					return h
 				}
 			}
@@ -4285,7 +4288,7 @@ func (g *guard) checkWriteTargets(targets []string) *guardHit {
 					continue
 				}
 				if p := g.site.resolveLiteral(g.dir, stripped); p != "" && !strings.HasPrefix(p, "/dev/") {
-					if h := g.keep(g.writeHit(p)); h != nil {
+					if h := g.keep(g.writeHit(p, emptyDirOnly)); h != nil {
 						return h
 					}
 				}
@@ -4371,14 +4374,15 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	return nil
 }
 
-// writeHit checks one path a command writes.
-func (g *guard) writeHit(p string) *guardHit {
+// writeHit checks one path a command writes. A directory holding protected
+// files counts as them: rm -r, or a copy or unpack into it, replaces them.
+func (g *guard) writeHit(p string, emptyDirOnly bool) *guardHit {
 	switch {
 	case reDaemonJSON.MatchString(p):
 		return hit(ruleHost, "touching the Docker daemon's configuration", "write", p)
-	case loosensGuard(p):
+	case loosensGuard(p), !emptyDirOnly && isProtectedGuardDir(p):
 		return hit(ruleGuard, "changing agent settings, hooks or skills", "write", p)
-	case isWaypointState(p):
+	case isWaypointState(p), !emptyDirOnly && isWaypointStateDir(p):
 		return hit(ruleGuard, stateWhy, "write", p)
 	case isHostPath(p):
 		return hit(ruleHost, "writing into the host's system directories", "write", p)
@@ -4559,7 +4563,7 @@ func fetcherWriteTargets(name string, args []string) ([]string, bool) {
 	case "http", "https", "xh":
 		sc := scanArgs(args, httpValShort, httpValLong...)
 		var out []string
-		outs := sc.values("-o", "--output")
+		outs := outputValues(sc)
 		for _, o := range outs {
 			if o != "" && o != "-" {
 				out = append(out, o)
