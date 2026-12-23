@@ -1913,10 +1913,15 @@ func cmdLoopRecord(c *cli, args []string) error {
 	}
 	treeSHA := gitCurrentTree(repoDir)
 	changedFiles := gitAgentRoundFiles(repoDir, prevHead, head)
+	// Check test skips across StartHead..HEAD (falling back to prevHead) so an
+	// added skip stays flagged across subsequent failing rounds until removed.
 	var addedSkips []string
-	if v == "fail" && head != "" && head != prevHead {
-		if testDiff := gitAgentTestDiff(repoDir, prevHead, head); testDiff != "" {
-			addedSkips = detectAddedTestSkips(testDiff)
+	if v == "fail" && head != "" {
+		skipBase := cmpStr(cur.StartHead, prevHead)
+		if skipBase != head {
+			if testDiff := gitAgentTestDiff(repoDir, skipBase, head); testDiff != "" {
+				addedSkips = detectAddedTestSkips(testDiff)
+			}
 		}
 	}
 

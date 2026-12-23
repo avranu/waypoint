@@ -347,8 +347,8 @@ func normalizeCheckErrorDigest(output string) string {
 var (
 	checkVolatileRE        = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{7,64}\b`)
 	checkLabeledVolatileRE = lazyre.New(`(?i)(\b(?:run|attempt|iteration|try|line|pid|port)\s*(?:#|=|:)?\s*|:[0-9]{1,5}\b|\b127\.0\.0\.1:|\blocalhost:)\d+`)
-	fileLineRefRE          = lazyre.New(`(?:^|[\s` + "`" + `"'(\[])([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?::(\d+))?(?:$|[\s` + "`" + `"'.,;:)\]])`)
-	addedSkipRE            = lazyre.New(`(?i)\b(?:t\.skip(?:f|now)?|it\.skip|test\.skip|describe\.skip|xit|xdescribe|xtest|pytest\.skip|@pytest\.mark\.skip|unittest\.skip)\s*\(`)
+	fileLineRefRE          = lazyre.New(`([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?::(\d+))?`)
+	addedSkipRE            = lazyre.New(`(?i)(?:@pytest\.mark\.skip\b|\b(?:t\.skip(?:f|now)?|it\.skip|test\.skip|describe\.skip|xit|xdescribe|xtest|pytest\.skip|pytest\.mark\.skip|unittest\.skip)\s*\()`)
 )
 
 type fileLineRef struct {
@@ -356,19 +356,35 @@ type fileLineRef struct {
 	line int
 }
 
+func isFileRefBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '`' || b == '"' || b == '\'' ||
+		b == '(' || b == ')' || b == '[' || b == ']' || b == ',' || b == ';' || b == ':' || b == '.'
+}
+
 func extractFileLineRefs(text string) []fileLineRef {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	matches := fileLineRefRE.FindAllStringSubmatch(text, -1)
+	idxs := fileLineRefRE.FindAllStringSubmatchIndex(text, -1)
 	var out []fileLineRef
 	seen := map[string]bool{}
-	for _, m := range matches {
-		if len(m) < 2 {
+	for _, idx := range idxs {
+		if len(idx) < 4 || idx[2] < 0 || idx[3] < 0 {
 			continue
 		}
-		raw := m[1]
-		if strings.Contains(raw, "://") || strings.HasPrefix(raw, "v") && isVersionLike(raw) || isAllDigitsAndDots(raw) {
+		start, end := idx[0], idx[1]
+		if start > 0 && !isFileRefBoundary(text[start-1]) {
+			continue
+		}
+		if end < len(text) && !isFileRefBoundary(text[end]) {
+			continue
+		}
+		raw := text[idx[2]:idx[3]]
+		// Skip URLs like https://example.com/foo.go (preceded by ://).
+		if start >= 3 && text[start-3:start] == "://" {
+			continue
+		}
+		if strings.Contains(raw, "://") || (strings.HasPrefix(raw, "v") && isVersionLike(raw)) || isAllDigitsAndDots(raw) {
 			continue
 		}
 		ext := strings.ToLower(path.Ext(raw))
@@ -380,8 +396,8 @@ func extractFileLineRefs(text string) []fileLineRef {
 			continue
 		}
 		line := 0
-		if len(m) >= 3 && m[2] != "" {
-			if n, err := strconv.Atoi(m[2]); err == nil && n > 0 {
+		if len(idx) >= 6 && idx[4] >= 0 && idx[5] >= 0 {
+			if n, err := strconv.Atoi(text[idx[4]:idx[5]]); err == nil && n > 0 {
 				line = n
 			}
 		}
@@ -551,12 +567,13 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 		curTree = gitCurrentTree(runDir)
 	}
 
-	// 1. Verify-stage same-HEAD stagnation.
-	if l.NoProgressStreak >= 2 {
+	// 1. Verify-stage same-HEAD stagnation (only active while HEAD has not
+	// advanced past LastFailHead, and always citing LastFailHead).
+	if l.NoProgressStreak >= 2 && (curHead == "" || l.LastFailHead == "" || curHead == l.LastFailHead) {
 		rep.Signals = append(rep.Signals, loopHealthSignal{
 			Kind:   loopSigStagnation,
 			Source: "verify",
-			Detail: fmt.Sprintf("%d consecutive failed rounds on the same HEAD %s", l.NoProgressStreak, short7(cmpStr(curHead, l.LastFailHead))),
+			Detail: fmt.Sprintf("%d consecutive failed rounds on the same HEAD %s", l.NoProgressStreak, short7(cmpStr(l.LastFailHead, curHead))),
 		})
 	}
 
@@ -1172,13 +1189,27 @@ func loopModelFamily(model string) string {
 		return "deepseek"
 	case strings.Contains(m, "grok"):
 		return "grok"
-	case strings.Contains(m, "gpt") || strings.Contains(m, "codex") || strings.Contains(m, "o1") || strings.Contains(m, "o3") || strings.Contains(m, "o4"):
+	case strings.Contains(m, "gpt") || strings.Contains(m, "codex") || hasModelToken(m, "o1") || hasModelToken(m, "o3") || hasModelToken(m, "o4"):
 		return "gpt"
 	case strings.Contains(m, "mistral"):
 		return "mistral"
 	default:
 		return ""
 	}
+}
+
+func hasModelToken(slug, tok string) bool {
+	if slug == tok {
+		return true
+	}
+	for _, seg := range strings.FieldsFunc(slug, func(r rune) bool {
+		return r == '/' || r == '-' || r == '_' || r == ':' || r == ' '
+	}) {
+		if seg == tok {
+			return true
+		}
+	}
+	return false
 }
 
 func loopTriedFamilies(l *sessionLoop) []string {

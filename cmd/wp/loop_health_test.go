@@ -300,16 +300,19 @@ func TestLoopTreeOscillationAndScopeDriftSignals(t *testing.T) {
 	}
 }
 
-// TestLoopCheckSameErrorStagnationEscalation proves that repeating the exact
-// same reality-probe error across commits triggers Level 1 -> Level 2 -> Level 3
-// even when HEAD advances every time, while changing error output resets the streak.
+// TestLoopCheckSameErrorStagnationEscalation proves that repeating the same
+// normalized reality-probe error with varying timestamps/durations across
+// commits triggers Level 1 -> Level 2 -> Level 3, while changing error output
+// resets CheckSameErrStreak cleanly.
 func TestLoopCheckSameErrorStagnationEscalation(t *testing.T) {
 	repo := initTempGitRepo(t)
+	runFile := filepath.Join(t.TempDir(), "run.txt")
+	modeFile := filepath.Join(t.TempDir(), "mode.txt")
 	probePath := filepath.Join(repo, ".waypoint", "verify")
 	if err := os.MkdirAll(filepath.Dir(probePath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	probe := "#!/bin/sh\necho 'ECONNREFUSED 127.0.0.1:5432 at 2026-12-23T10:00:01Z (12ms)' >&2\nexit 1\n"
+	probe := fmt.Sprintf("#!/bin/sh\nif [ -f %q ]; then echo 'completely different database schema mismatch' >&2; exit 1; fi\nc=$(cat %q 2>/dev/null || echo 0)\nc=$((c+1))\necho $c > %q\necho \"ECONNREFUSED 127.0.0.1:5432 at 2026-12-23T10:00:0${c}Z (${c}5ms)\" >&2\nexit 1\n", modeFile, runFile, runFile)
 	if err := os.WriteFile(probePath, []byte(probe), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +326,18 @@ func TestLoopCheckSameErrorStagnationEscalation(t *testing.T) {
 	}
 	stopIn := hookEventInput{SessionID: "sess-chk", Cwd: repo, HookEventName: harness.EventStop}
 
-	// 3 failing check runs across 3 distinct commits with same normalized error -> Level 1 ground!
+	// Changing error output resets CheckSameErrStreak to 1!
+	commitFile(t, repo, "work.txt", "try 0\n", "attempt 0")
+	_ = cmdLoopCheck(c, nil)
+	_ = os.WriteFile(modeFile, []byte("diff"), 0o644)
+	commitFile(t, repo, "work.txt", "try 0b\n", "attempt 0b")
+	_ = cmdLoopCheck(c, nil)
+	if streak := c.state.Loops["sess-chk"].CheckSameErrStreak; streak != 1 {
+		t.Fatalf("different error output must reset CheckSameErrStreak to 1, got %d", streak)
+	}
+	_ = os.Remove(modeFile)
+
+	// 3 failing check runs across 3 distinct commits with varying timestamps/durations -> Level 1 ground!
 	for i := 1; i <= 3; i++ {
 		commitFile(t, repo, "work.txt", fmt.Sprintf("try %d\n", i), fmt.Sprintf("attempt %d", i))
 		if err := cmdLoopCheck(c, nil); err == nil {
@@ -332,7 +346,7 @@ func TestLoopCheckSameErrorStagnationEscalation(t *testing.T) {
 	}
 	rep := c.evalLoopStop(stopIn)
 	if rep.Decision != "continue" || !strings.Contains(rep.Reason, "Ground & Refocus") || !strings.Contains(rep.Reason, "same error output") {
-		t.Fatalf("expected Level 1 ground on 3 identical check failures, got %+v", rep)
+		t.Fatalf("expected Level 1 ground on 3 identical normalized check failures, got %+v", rep)
 	}
 
 	// 4th identical check failure -> Level 2 architectural reassessment!
@@ -1002,5 +1016,53 @@ func TestLoopAudit5813NegatedDriftAndEdgeCases(t *testing.T) {
 	}
 	if l5 := c5.state.Loops["sess-dirtypass"]; l5.LastCheckPassed || l5.CheckFailStreak == 0 {
 		t.Fatalf("dirty passing check must keep LastCheckPassed=false and preserve CheckFailStreak, got passed=%v streak=%d", l5.LastCheckPassed, l5.CheckFailStreak)
+	}
+
+	// #11722: @pytest.mark.skip at start of line must be detected by detectAddedTestSkips.
+	pyDiff := "+++ b/test_auth.py\n+" + "@pytest.mark." + "skip(reason=\"todo\")\n+def test_login(): pass\n"
+	if got := detectAddedTestSkips(pyDiff); len(got) != 1 || got[0] != "test_auth.py" {
+		t.Fatalf("expected @pytest.mark.skip detected in test_auth.py, got %v", got)
+	}
+
+	// #11723: Adjacent file:line refs separated by a single space must both be extracted.
+	if refs := extractFileLineRefs("a.go:1 b.go:2"); len(refs) != 2 || refs[0].path != "a.go" || refs[1].path != "b.go" {
+		t.Fatalf("expected both a.go:1 and b.go:2 extracted, got %+v", refs)
+	}
+
+	// 5812.2 / #11724: Same-HEAD stagnation clears once a new commit advances HEAD.
+	lStag := &sessionLoop{NoProgressStreak: 2, LastFailHead: "aaaaaaa1111111"}
+	if h := analyzeLoopHealth(lStag, "", "bbbbbbb2222222"); h.Tripped {
+		t.Fatalf("same-HEAD stagnation must clear after committing new HEAD, got %+v", h)
+	}
+	if h := analyzeLoopHealth(lStag, "", "aaaaaaa1111111"); !h.Tripped || !strings.Contains(h.Signals[0].Detail, "aaaaaaa") {
+		t.Fatalf("same-HEAD stagnation must fire on LastFailHead and cite it, got %+v", h)
+	}
+
+	// 5812.3: Test skip persists across subsequent failing rounds until removed.
+	t.Chdir(repo4)
+	t.Setenv("WAYPOINT_SESSION", "sess-bigdiff")
+	commitFile(t, repo4, "other.go", "package p\nvar ok = 1\n", "unrelated edit leaving skip in place")
+	if err := cmdLoopRecord(c4, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Still broken", "--gaps", "Fix other"}); err != nil {
+		t.Fatal(err)
+	}
+	if hist := c4.state.Loops["sess-bigdiff"].History; len(hist) < 2 || len(hist[1].AddedSkips) == 0 {
+		t.Fatalf("skip left in place must remain flagged on round 2, got %+v", hist)
+	}
+
+	// #11726: Explicit --drift flag on cmdLoopRecord triggers scope_drift even with neutral summary.
+	commitFile(t, repo4, "z_test.go", "package p\nimport \"testing\"\nfunc TestZ(t *testing.T) {}\n", "remove skip")
+	if err := cmdLoopRecord(c4, []string{"--verdict", "fail", "--drift", "--verifier-model", "claude-sonnet-5-5", "--summary", "Neutral summary", "--gaps", "Check requirements"}); err != nil {
+		t.Fatal(err)
+	}
+	if h := analyzeLoopHealth(c4.state.Loops["sess-bigdiff"], repo4, gitCurrentHead(repo4)); !strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigScopeDrift)) {
+		t.Fatalf("explicit --drift flag must trip scope_drift, got %+v", h)
+	}
+
+	// 5812.24: Model slugs containing 'o1'/'o3'/'o4' as substrings inside other words must not map to gpt.
+	if fam := loopModelFamily("apollo1-flash"); fam != "" {
+		t.Fatalf("apollo1-flash must not map to gpt, got %q", fam)
+	}
+	if fam := loopModelFamily("openai/o3-mini"); fam != "gpt" {
+		t.Fatalf("openai/o3-mini must map to gpt, got %q", fam)
 	}
 }
