@@ -387,9 +387,15 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			_ = rows.Close()
 		}
 	}
-	parsed := currentVersion(strength.Parse(model, ""))
-	if effort != "" {
-		e := strings.ToLower(strings.TrimSpace(effort))
+	return parseRejecterModel(model, effort), nil
+}
+
+// parseRejecterModel parses a rejecter's recorded model and effort, applying
+// currentVersion and keeping the weaker of embedded vs separately recorded
+// effort (matching rejecterModel's anti-spoofing rules).
+func parseRejecterModel(model, effort string) strength.Model {
+	parsed := currentVersion(strength.Parse(strings.TrimSpace(model), ""))
+	if e := strings.ToLower(strings.TrimSpace(effort)); e != "" {
 		if eIdx := slices.Index(strength.Efforts, e); eIdx >= 0 {
 			if parsed.Effort == "" {
 				parsed.Effort = e
@@ -398,7 +404,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			}
 		}
 	}
-	return parsed, nil
+	return parsed
 }
 
 // auditTargetSHA returns the commit SHA an audit read (to_sha when recorded,
@@ -524,6 +530,22 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 		if own, err := rejectsOwnRound(ctx, q, actor, r.audit, key); err != nil || own {
 			if err != nil {
 				return nil, err
+			}
+			// Own-round rejections are never refused on strength or missing
+			// evidence (WP-750). Still record honest model/effort/strength
+			// provenance when known so downstream verifying-audit gates can
+			// distinguish a strong-model evidence-backed rejection from a weak
+			// or unverified one (WP-2741).
+			if finder, bar, ferr := findingFinder(ctx, q, r.audit, r.n); ferr == nil {
+				if rejecter == nil {
+					if m, merr := rejecterModel(ctx, q, actor); merr == nil {
+						rejecter = &m
+					}
+				}
+				if rejecter != nil && rejecter.Name != "" {
+					verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
+					out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
+				}
 			}
 			continue
 		}
