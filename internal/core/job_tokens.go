@@ -77,6 +77,23 @@ func jobTokenAgent(kind string, input json.RawMessage) (string, bool) {
 	return "", false
 }
 
+// jobTokenAgentFor extends jobTokenAgent for confined babysitter rounds
+// (WP-2711): babysitter rounds run with Confine=true AND still need their
+// least-privilege babysitJobTokenPermissions token (WP-2709, without
+// PermPullsMerge, PermDesignWrite, or PermPagesWrite) to run wp pr ack / todo /
+// reply / audit mark / request. Every other Confine=true job remains strictly
+// tokenless.
+func jobTokenAgentFor(kind, source string, input json.RawMessage) (string, bool) {
+	if kind == JobAgent && (source == babysitSource || source == babysitHeldSource) {
+		var in AgentJob
+		if json.Unmarshal(input, &in) != nil || in.ReadOnly || in.Permission != AgentEditRun {
+			return "", false
+		}
+		return jobAgentID(in.CLI, in.Model), true
+	}
+	return jobTokenAgent(kind, input)
+}
+
 // jobTokenReadOnly reports whether a job's API token must be minted read-only
 // (AgentJob.TokenReadOnly).
 func jobTokenReadOnly(kind string, input json.RawMessage) bool {

@@ -301,6 +301,7 @@ type activeJob struct {
 type jobRun struct {
 	id        int64
 	kind      string
+	source    string
 	title     string
 	timeout   time.Duration
 	out       *logSink
@@ -314,6 +315,7 @@ type jobRun struct {
 type claimedJob struct {
 	ID      int64           `json:"id"`
 	Kind    string          `json:"kind"`
+	Source  string          `json:"source"`
 	Title   string          `json:"title"`
 	Input   json.RawMessage `json:"input"`
 	Timeout int             `json:"timeout"`
@@ -1496,8 +1498,13 @@ func (p *runnerProc) runJob(ctx context.Context, aj *activeJob, job *claimedJob)
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
-	p.ensureSandboxUsers(ctx, job)
-	run := &jobRun{id: job.ID, kind: job.Kind, title: job.Title, timeout: timeout, out: sink, token: job.Token, launch: job.Launch, cancelled: &aj.cancelled, job: aj, claimed: job}
+	if err := p.ensureSandboxUsers(ctx, job); err != nil && jobRequiresConfinement(job) {
+		o := failed("sandbox setup failed for confined job: %v", err)
+		p.logf("Job %d: failed (%s)", job.ID, o.Error)
+		p.finish(job.ID, o)
+		return
+	}
+	run := &jobRun{id: job.ID, kind: job.Kind, source: job.Source, title: job.Title, timeout: timeout, out: sink, token: job.Token, launch: job.Launch, cancelled: &aj.cancelled, job: aj, claimed: job}
 	var logs sync.WaitGroup
 	logs.Add(1)
 	go func() {

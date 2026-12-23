@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 )
 
@@ -215,8 +216,12 @@ func (d *prDetail) text() string {
 		b.WriteString(d.Churn.Banner)
 		b.WriteString("\n")
 	}
-	fmt.Fprintf(&b, "%s#%d  %s  [%s]\n%s\n", d.Repo, d.Number, d.Title, d.State, d.URL)
-	fmt.Fprintf(&b, "%s ← %s, by %s\n", d.BaseRef, d.HeadRef, d.Author)
+	title := ""
+	if d.Title != "" {
+		title = "<untrusted>" + kernel.Untrusted(d.Title) + "</untrusted>"
+	}
+	fmt.Fprintf(&b, "%s#%d  %s  [%s]\n%s\n", d.Repo, d.Number, title, d.State, d.URL)
+	fmt.Fprintf(&b, "%s ← %s, by %s\n", kernel.Untrusted(d.BaseRef), kernel.Untrusted(d.HeadRef), kernel.Untrusted(d.Author))
 	if d.Churn != nil && !d.Churn.HoldActive && d.Churn.LatestDiagnosis != nil {
 		diag := d.Churn.LatestDiagnosis
 		who := diag.ByName
@@ -240,7 +245,7 @@ func (d *prDetail) text() string {
 	} else {
 		b.WriteString("Linked issues:\n")
 		for _, is := range d.Issues {
-			fmt.Fprintf(&b, "  %-8s %-12s %s\n", is.Key, is.Status, is.Title)
+			fmt.Fprintf(&b, "  %-8s %-12s <untrusted>%s</untrusted>\n", is.Key, is.Status, kernel.Untrusted(is.Title))
 		}
 	}
 	if len(d.Mentions) > 0 {
@@ -351,7 +356,7 @@ func (d *prDetail) text() string {
 			if f.Line != nil && *f.Line > 0 {
 				place += ":" + strconv.Itoa(*f.Line)
 			}
-			fmt.Fprintf(&b, "  #%d %s %-9s %s  %s\n", f.ID, severityP[f.Severity], f.State, place, f.Claim)
+			fmt.Fprintf(&b, "  #%d %s %-9s %s  <untrusted>%s</untrusted>\n", f.ID, severityP[f.Severity], f.State, kernel.Untrusted(place), kernel.Untrusted(f.Claim))
 			for _, h := range f.History {
 				fmt.Fprintf(&b, "        -> %s by %s%s%s\n", h.State, h.By, map[bool]string{true: " at " + shortSHA(h.SHA), false: ""}[h.SHA != ""], map[bool]string{true: ": " + h.Note, false: ""}[h.Note != ""])
 			}

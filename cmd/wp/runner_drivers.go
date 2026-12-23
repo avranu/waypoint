@@ -25,7 +25,7 @@ import (
 
 func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work string) (*cliDriver, error) {
 	prompt := in.Prompt
-	if in.Confine && !confinedCLIs[in.CLI] {
+	if in.Confine && !confinedCLIs[in.CLI] && (in.CLI != "antigravity" || in.ReadOnly) {
 		return nil, fmt.Errorf("%s can't be confined to the checkout, so it isn't used on text others wrote (pull request reviews); use claude or opencode, or a provider model", in.CLI)
 	}
 	switch in.CLI {
@@ -1207,18 +1207,22 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		args = append(args, "--title", "waypoint")
 	}
 	prompt = askForJSON(prompt, in.JSONSchema)
-	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
+	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs && in.perm() != "read", env: map[string]string{}}
 	switch in.perm() {
 	case "read":
 		if in.NoTools {
 			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
 		} else {
-			d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
+			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
 		}
 	case "edit":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"deny","webfetch":"deny"}`
 	case "edit_run":
-		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
+		if in.Confine {
+			d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"allow","bash":"allow","webfetch":"deny"}`
+		} else {
+			d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
+		}
 	}
 	// Every run turns the Zen provider off, whatever the model: with no model
 	// opencode picks its own default, and it may title a session with a small
@@ -1747,6 +1751,9 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		env[runnerReadOnlyEnv] = "1"
 	case "edit_run":
 		args = append(args, "--mode", "auto")
+		if in.Confine {
+			args = append(args, "--sandbox")
+		}
 	default:
 		args = append(args, "--mode", "accept-edits")
 	}

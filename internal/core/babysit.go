@@ -2488,6 +2488,8 @@ func (s *Service) commentWork(ctx context.Context, pr *PullRequest, b *Babysit, 
 		case rc.Dealt, elsewhere[rc.Ref]:
 		case rc.Verdict == VerdictNeedsPerson:
 			person = append(person, rc.Ref)
+		case rc.FindingID == 0 && (rc.botComment() || rc.Kind == "relayed") && s.isBotCommentFlagged(ctx, pr.ID, rc):
+			person = append(person, rc.Ref)
 		case minor[rc.Ref]:
 			late = append(late, rc.Ref)
 		default:
@@ -3404,7 +3406,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		cli = assessorCLI
 	}
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
-		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true,
+		Push: true, Permission: AgentEditRun, Confine: true, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true,
 		GatewayWeakest: gatewayWeakest, GatewayPaid: gatewayPaid}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)

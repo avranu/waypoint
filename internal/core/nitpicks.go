@@ -440,6 +440,10 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 	var found []*PRReviewComment
 	for _, rc := range comments {
 		if pass[rc.Ref] && rc.FindingID == 0 && s.nitpickBot(ctx, s.db.R, rc) {
+			if flagged, why := s.botCommentFlagged(ctx, s.db.R, pr.ID, rc); flagged {
+				s.log.WarnContext(ctx, "nitpick skipped: bot comment flagged by safety screen", "pr", pr.ID, "comment", rc.Ref, "reason", why)
+				continue
+			}
 			found = append(found, rc)
 		}
 	}

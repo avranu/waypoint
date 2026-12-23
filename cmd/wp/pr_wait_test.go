@@ -144,7 +144,7 @@ func TestCLIPRWait(t *testing.T) {
 		{"merged", 0, "merged 4e7ced0  robin/waypoint#3"},
 		{"failed", 1, "failed robin/waypoint#3 at abc1233: checks failed: ci / backend (pull_request)\n\n" +
 			"== ci / backend (pull_request)  [3 of 412 lines; wp pr log 3 --check \"ci / backend (pull_request)\" --full for all]\n" +
-			"--- FAIL: TestLogin (0.01s)\n    login_test.go:41: status = 200, want 401\nFAIL\tex/auth\t0.4s"},
+			"<untrusted>\n--- FAIL: TestLogin (0.01s)\n    login_test.go:41: status = 200, want 401\nFAIL\tex/auth\t0.4s\n</untrusted>"},
 		{"conflict", 2, "conflict robin/waypoint#3 at abc1233: has conflicts with main"},
 		{"blocked", 3, "blocked robin/waypoint#3 at abc1233: review gate: 1 open finding"},
 		{"waiting", 4, "timed out after 0s: robin/waypoint#3 at abc1233: 1 check still running"},

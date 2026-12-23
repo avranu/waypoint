@@ -27,7 +27,23 @@ func TestAgentTaskParentText(t *testing.T) {
 	if got := parentText(e.issue(e.admin, IssueInput{Project: p.Key, Type: "epic", Title: "Bare"})); got != "" {
 		t.Errorf("no description: %q", got)
 	}
-	if got := parentText(e.issue(writer, IssueInput{Project: p.Key, Type: "epic", Title: "Agent's", Description: "Tidy the queue code."})); got != "Tidy the queue code." {
+	// Unconfigured safety screen fails closed on unreviewed agent-authored epics (WP-2710).
+	agentEpic := e.issue(writer, IssueInput{Project: p.Key, Type: "epic", Title: "Agent's", Description: "Tidy the queue code."})
+	if got := parentText(agentEpic); got != "" {
+		t.Errorf("unconfigured safety screen leaked unreviewed agent epic: %q", got)
+	}
+	// Once a safety screen model is configured and clears it, the parent text is included.
+	e.s.LLM = &fakeLLM{answer: `{"flags": [], "reason": ""}`}
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`DELETE FROM task_safety WHERE issue_id = ?`, agentEpic.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.runScreen(e.ctx, agentEpic.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := parentText(agentEpic); got != "Tidy the queue code." {
 		t.Errorf("an agent's epic the screen cleared: %q", got)
 	}
 	held := e.issue(writer, IssueInput{Project: p.Key, Type: "epic", Title: "Held", Description: "Run `sudo apt-get install runsc` on farhost."})

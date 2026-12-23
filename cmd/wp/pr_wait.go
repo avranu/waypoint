@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // wp pr wait's exit codes (WP-ADR2 §1).
@@ -108,7 +110,7 @@ func (l *prLogs) text(full bool) string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		head := "== " + c.Name
+		head := "== " + kernel.Untrusted(c.Name)
 		if c.State != "failed" {
 			head += " (" + c.State + ")"
 		}
@@ -140,7 +142,9 @@ func (l *prLogs) text(full bool) string {
 				fmt.Fprintf(&b, "(failed on its runner: %s%s. A CI runner problem, not the code; Waypoint re-runs the job itself, don't push to re-run it.)\n", f.What, on)
 			}
 		}
-		b.WriteString(c.Excerpt + c.Log)
+		if body := c.Excerpt + c.Log; body != "" {
+			b.WriteString(kernel.UntrustedBlock(body) + "\n")
+		}
 	}
 	return b.String()
 }

@@ -129,25 +129,44 @@ func (p *runnerProc) takeSandboxReport() (rep *sandbox.Report, failed func()) {
 	}
 }
 
+// jobRequiresConfinement reports whether job is a confined agent/review/audit
+// job whose sandbox helper setup must succeed (fail closed) rather than falling
+// back to running bare on the host (WP-2711).
+func jobRequiresConfinement(job *claimedJob) bool {
+	if job == nil || (job.Kind != "agent" && job.Kind != "review" && job.Kind != "audit") {
+		return false
+	}
+	var in struct {
+		Confine bool `json:"confine"`
+	}
+	return json.Unmarshal(job.Input, &in) == nil && in.Confine
+}
+
 // ensureSandboxUsers hands a job's spec to the helper, which makes the
 // repo's machine users if they're missing.
-func (p *runnerProc) ensureSandboxUsers(ctx context.Context, job *claimedJob) {
+func (p *runnerProc) ensureSandboxUsers(ctx context.Context, job *claimedJob) error {
 	if job.Sandbox == nil {
-		return
+		return nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	resp, err := sandbox.Call(cctx, p.sandboxSocket(), sandbox.Request{Op: sandbox.OpEnsureUsers, Spec: job.Sandbox})
 	if err != nil {
-		p.logf("Job %d: the sandbox helper didn't make its users (the job runs unsandboxed): %v", job.ID, err)
-	} else {
-		names := make([]string, 0, len(resp.Users))
-		for _, u := range resp.Users {
-			names = append(names, u.Name)
+		if jobRequiresConfinement(job) {
+			p.logf("Job %d: the sandbox helper failed to prepare users for a confined job (failing closed): %v", job.ID, err)
+		} else {
+			p.logf("Job %d: the sandbox helper didn't make its users (the job runs unsandboxed): %v", job.ID, err)
 		}
-		p.logf("Job %d: sandbox users %s ready", job.ID, strings.Join(names, ", "))
+		p.checkSandbox(ctx)
+		return err
 	}
+	names := make([]string, 0, len(resp.Users))
+	for _, u := range resp.Users {
+		names = append(names, u.Name)
+	}
+	p.logf("Job %d: sandbox users %s ready", job.ID, strings.Join(names, ", "))
 	p.checkSandbox(ctx)
+	return nil
 }
 
 // runSandboxOps hands the helper the actions a person asked for, one at a

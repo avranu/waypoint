@@ -802,7 +802,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		// edit-only or confined agent would give it the shell it was denied,
 		// with the runner's environment (audit #1748.1).
 		var chk *prePushCheck
-		if in.perm() == "edit_run" && !in.Confine && in.Patch == "" {
+		if in.perm() == "edit_run" && (!in.Confine || isBabysitJobSource(run.source)) && in.Patch == "" {
 			chk = &prePushCheck{env: attempt.cmdEnv, fix: p.prePushFix(run, in, path, work, attempt.cmdEnv, clock)}
 		}
 		return p.deliver(ctx, run, in, bare, work, env, baseSHA, result, &pushed, chk)
@@ -1653,11 +1653,23 @@ func numstat(out string, skip []string) ([]string, map[string]int, int) {
 // hexObjectID is a git object id (SHA-1 or SHA-256).
 var hexObjectID = lazyre.New(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
+// isBabysitJobSource reports whether source is a babysitter round, which runs
+// with Confine=true AND receives a least-privilege babysitter job token from
+// the server (WP-2709, WP-2711).
+func isBabysitJobSource(source string) bool {
+	return source == "babysit" || source == "babysit-held"
+}
+
 // jobTokenEnv is how an agent that may run commands reaches Waypoint: the
-// job's own token (WP-418), never the runner's. A confined job, or one that
-// can't run commands, gets none even if the server sent one.
+// job's own token (WP-418), never the runner's. A confined job gets no token
+// unless it is a babysitter round (whose server-minted token is already scoped
+// to babysitJobTokenPermissions, WP-2711), and a job that can't run commands
+// never gets one even if the server sent one.
 func (p *runnerProc) jobTokenEnv(run *jobRun, in agentJob) []string {
-	if run.token == "" || in.Confine || in.perm() != "edit_run" {
+	if run.token == "" || in.perm() != "edit_run" {
+		return nil
+	}
+	if in.Confine && !isBabysitJobSource(run.source) {
 		return nil
 	}
 	return []string{"WAYPOINT_SERVER=" + p.c.server(), "WAYPOINT_TOKEN=" + run.token}
