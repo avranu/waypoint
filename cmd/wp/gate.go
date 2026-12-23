@@ -214,7 +214,7 @@ func evalHookGate(c *cli, in hookEventInput) harness.Reply {
 	if in.ToolName != "Agent" && in.ToolName != "Task" {
 		return harness.Reply{}
 	}
-	if dg := c.downgradeStoppedOrCheckTranscript(in.SessionID, in.TranscriptPath); dg != nil {
+	if dg := c.downgradeStoppedOrCheckTranscript(in.SessionID, in.TranscriptPath, in.AgentID); dg != nil {
 		reason := formatDowngradeStopReason(dg)
 		return harness.Reply{
 			Event:         harness.EventPreToolUse,

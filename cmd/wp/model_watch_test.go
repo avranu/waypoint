@@ -363,3 +363,92 @@ func TestDowngradeStopBlocksAgentGateAndCatchesMidTurnMismatch(t *testing.T) {
 		t.Errorf("expected observe policy pair to be cached after 1 HTTP call, got %d calls", obsCalls)
 	}
 }
+
+func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. Sidechain (isSidechain:true) Haiku records must NOT trigger parent Opus downgrade.
+	sidePath := filepath.Join(dir, "sidechain.jsonl")
+	sideLines := []string{
+		`{"type":"assistant","isSidechain":false,"uuid":"p1","timestamp":"` + now + `","message":{"id":"mp1","model":"claude-opus-5-6","stop_reason":"tool_use","content":[{"type":"text","text":"spawning haiku subagent"}]}}`,
+		`{"type":"assistant","isSidechain":true,"uuid":"s1","timestamp":"` + now + `","message":{"id":"ms1","model":"claude-haiku-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"haiku sidechain response"}]}}`,
+	}
+	if err := os.WriteFile(sidePath, []byte(strings.Join(sideLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sideSigs, _ := extractRecentTranscriptTurnData(sidePath, false, nil)
+	for _, s := range sideSigs {
+		if s.Kind == "model_mismatch" {
+			t.Fatalf("isSidechain:true Haiku record falsely emitted model_mismatch: %+v", s)
+		}
+	}
+
+	// 2. Subagent PreToolUse (AgentID != "") must NEVER scan transcript to report parent downgrade,
+	//    but MUST still honor an already-saved parent downgrade stop.
+	subCalls := 0
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		subCalls++
+		_ = json.NewEncoder(w).Encode(core.HookResult{
+			DowngradeStop: &core.HookDowngradeDirective{DowngradeID: 99, Action: "stop", FromModel: "claude-opus-5-6", ToModel: "claude-opus-4-8"},
+		})
+	}))
+	defer subSrv.Close()
+	dropPath := filepath.Join(dir, "sub-drop.jsonl")
+	dropLines := []string{
+		`{"type":"assistant","uuid":"d1","timestamp":"` + now + `","message":{"id":"md1","model":"claude-opus-5-6","content":[{"type":"text","text":"a"}]}}`,
+		`{"type":"assistant","uuid":"d2","timestamp":"` + now + `","message":{"id":"md2","model":"claude-opus-4-8","content":[{"type":"text","text":"b"}]}}`,
+	}
+	if err := os.WriteFile(dropPath, []byte(strings.Join(dropLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &cli{dir: t.TempDir(), cfg: Config{Server: subSrv.URL, Token: "tok"}}
+	rep, _ := evalHookGuard(c, hookEventInput{
+		SessionID:      "parent-sess-sub",
+		AgentID:        "haiku-child-1",
+		TranscriptPath: dropPath,
+		ToolName:       "Bash",
+		ToolInput:      json.RawMessage(`{"command":"ls"}`),
+	})
+	if rep.StopTurn || subCalls != 0 {
+		t.Fatalf("subagent PreToolUse must not scan transcript or report parent downgrade: rep=%+v calls=%d", rep, subCalls)
+	}
+	// If the parent session IS already stopped, the subagent MUST honor it!
+	c.saveDowngradeStop("parent-sess-sub", &core.HookDowngradeDirective{DowngradeID: 99, Action: "stop", FromModel: "claude-opus-5-6", ToModel: "claude-opus-4-8"})
+	repStopped, _ := evalHookGuard(c, hookEventInput{
+		SessionID: "parent-sess-sub",
+		AgentID:   "haiku-child-1",
+		ToolName:  "Bash",
+		ToolInput: json.RawMessage(`{"command":"ls"}`),
+	})
+	if !repStopped.StopTurn || repStopped.Decision != "deny" {
+		t.Fatalf("subagent PreToolUse must honor existing parent downgrade stop: %+v", repStopped)
+	}
+
+	// 3. Normal Exit code 1 errors mentioning safety/TOS keywords, local permission rules,
+	//    and array-content user declines must emit 0 tool_classifier_refusal signals,
+	//    while executed non-zero destructive git commands MUST remain in recentCmds!
+	trPath := filepath.Join(dir, "tool-results.jsonl")
+	trLines := []string{
+		`{"type":"assistant","uuid":"a1","timestamp":"` + now + `","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"tu_test","name":"Bash","input":{"command":"go test ./..."}},{"type":"tool_use","id":"tu_rule","name":"Bash","input":{"command":"rm -rf /tmp/foo"}},{"type":"tool_use","id":"tu_user_arr","name":"Bash","input":{"command":"echo hi"}},{"type":"tool_use","id":"tu_revert","name":"Bash","input":{"command":"git reset --hard HEAD~1 && go test ./..."}}]}}`,
+		`{"type":"user","uuid":"u1","timestamp":"` + now + `","message":{"content":[{"type":"tool_result","tool_use_id":"tu_test","is_error":true,"content":"Exit code 1\n--- FAIL: TestSafetyClassifier terms of service policy violation"}]}}`,
+		`{"type":"user","uuid":"u2","timestamp":"` + now + `","permissionDecision":{"decision":"reject","source":"config","reasonType":"rule"},"message":{"content":[{"type":"tool_result","tool_use_id":"tu_rule","is_error":true,"content":"Denied by local rule: policy violation"}]}}`,
+		`{"type":"user","uuid":"u3","timestamp":"` + now + `","message":{"content":[{"type":"tool_result","tool_use_id":"tu_user_arr","is_error":true,"content":[{"type":"text","text":"The user doesn't want to proceed with safety classifier test"}]}]}}`,
+		`{"type":"user","uuid":"u4","timestamp":"` + now + `","message":{"content":[{"type":"tool_result","tool_use_id":"tu_revert","is_error":true,"content":"Exit code 1\nHEAD is now at deadbeef"}]}}`,
+	}
+	if err := os.WriteFile(trPath, []byte(strings.Join(trLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sigs, cmds := extractRecentTranscriptTurnData(trPath, false, nil)
+	for _, s := range sigs {
+		if s.Kind == "tool_classifier_refusal" {
+			t.Fatalf("normal Exit code 1 / rule / array user decline falsely emitted tool_classifier_refusal: %+v", s)
+		}
+	}
+	if !slices.Contains(cmds, "git reset --hard HEAD~1 && go test ./...") {
+		t.Fatalf("executed non-zero git reset command was dropped from recentCmds: %v", cmds)
+	}
+	if slices.Contains(cmds, "rm -rf /tmp/foo") || slices.Contains(cmds, "echo hi") {
+		t.Fatalf("refused/unexecuted commands leaked into recentCmds: %v", cmds)
+	}
+}

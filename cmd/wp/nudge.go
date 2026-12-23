@@ -176,7 +176,7 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 	if in.ToolName != "Bash" && in.ToolName != "Read" && in.ToolName != "Monitor" {
 		return harness.Reply{}, nil
 	}
-	if dg := c.downgradeStoppedOrCheckTranscript(in.SessionID, in.TranscriptPath); dg != nil {
+	if dg := c.downgradeStoppedOrCheckTranscript(in.SessionID, in.TranscriptPath, in.AgentID); dg != nil {
 		reason := formatDowngradeStopReason(dg)
 		return harness.Reply{
 			Event:         harness.EventPreToolUse,

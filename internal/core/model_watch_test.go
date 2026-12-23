@@ -892,3 +892,58 @@ func TestModelWatchRound3VerifierGaps(t *testing.T) {
 		t.Errorf("expected *gemini* and *neon* in exclude for antigravity/neon, got %v", neonEx)
 	}
 }
+
+func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
+	e := newEnv(t)
+	enabled := true
+	actionStop := modelwatch.ActionStop
+	mode := modelwatch.TriggerMajorOrTier
+	if _, err := e.s.UpdateModelWatchUserPolicy(e.ctx, e.admin, ModelWatchUserPolicyPatch{
+		Enabled:     &enabled,
+		Action:      &actionStop,
+		TriggerMode: &mode,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "parent-opus-sub",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		Model:     "claude-opus-5-6",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Haiku subagent Stop carrying parent's SessionID + non-empty AgentID must NOT
+	// trigger a tier_drop downgrade or overwrite the parent session's model!
+	res, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:       "Stop",
+		SessionID:   "parent-opus-sub",
+		AgentID:     "haiku-child-1",
+		AgentType:   "Explore",
+		Machine:     "devbox",
+		Cwd:         "/repo/app",
+		Model:       "claude-haiku-5-5",
+		LastMessage: "Done exploring.",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DowngradeStop != nil {
+		t.Fatalf("Haiku subagent falsely triggered DowngradeStop on Opus parent: %+v", res.DowngradeStop)
+	}
+	dgs, err := e.s.ListModelDowngrades(e.ctx, e.admin, ModelWatchQuery{Days: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dgs) != 0 {
+		t.Fatalf("expected 0 downgrades from subagent activity, got %+v", dgs)
+	}
+	var parentModel string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model FROM agent_sessions WHERE cli_id = 'parent-opus-sub'`).Scan(&parentModel); err != nil {
+		t.Fatal(err)
+	}
+	if parentModel != "claude-opus-5-6" {
+		t.Errorf("parent session model was overwritten by subagent: got %q, want claude-opus-5-6", parentModel)
+	}
+}

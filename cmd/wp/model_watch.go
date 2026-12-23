@@ -189,13 +189,19 @@ func (c *cli) downgradeStopped(sessionID string) *core.HookDowngradeDirective {
 }
 
 // downgradeStoppedOrCheckTranscript returns an already-saved downgrade stop
-// immediately (zero I/O beyond the local file), or—if transcriptPath shows a
-// brand-new mid-turn silent model mismatch or model drop—synchronously reports
-// it to Waypoint so a stop/takeover policy halts the downgraded model BEFORE
-// its first tool call executes (WP-2694).
-func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath string) *core.HookDowngradeDirective {
+// immediately (zero I/O beyond the local file), or—if this is the main session
+// (agentID == "") and transcriptPath shows a brand-new mid-turn silent model
+// mismatch or model drop—synchronously reports it to Waypoint so a
+// stop/takeover policy halts the downgraded model BEFORE its first tool call
+// executes (WP-2694).
+func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath, agentID string) *core.HookDowngradeDirective {
 	if d := c.downgradeStopped(sessionID); d != nil {
 		return d
+	}
+	// Subagent tool calls honor an existing parent downgrade stop above, but
+	// must NEVER scan their own subagent transcript to infer a parent switch.
+	if agentID != "" {
+		return nil
 	}
 	if sessionID == "" || strings.TrimSpace(transcriptPath) == "" || c.server() == "" || c.token() == "" {
 		return nil
@@ -323,6 +329,15 @@ func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets [
 		if len(line) > 0 {
 			var l rawLine
 			if json.Unmarshal(line, &l) == nil {
+				// Sidechain records belong to subagents (often Haiku/Sonnet spawned
+				// by an Opus parent) and must never be compared against the parent's
+				// model or mixed into parent safety signals / recent commands.
+				if l.Sidechain {
+					if rerr != nil {
+						break
+					}
+					continue
+				}
 				ts := parseTS(l.Timestamp)
 				if ts > 0 && ts < cutoff {
 					// Still track lastModel from older lines in the tail so a
@@ -443,24 +458,32 @@ func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets [
 									continue
 								}
 								hasToolResult = true
-								if rejected || b.IsError {
-									if b.ToolUseID != "" {
-										rejectedToolIDs[b.ToolUseID] = true
-									}
-								}
-								if !b.IsError && !rejected {
+								txt := resultText(b.Content, 1600)
+								refused := rejected || (b.IsError && looksRefused(txt))
+								if !refused {
 									continue
 								}
-								txt := usageSystemDetail(b.Content, nil, "")
+								// Only actually refused/unexecuted tool calls are excluded from
+								// RecentCommands (executed commands returning exit code 1, like
+								// `git reset --hard && go test` or conflicted `git revert`, MUST
+								// remain visible to deterministic anomaly detection and auditing).
+								if b.ToolUseID != "" {
+									rejectedToolIDs[b.ToolUseID] = true
+								}
 								// Use Waypoint's canonical refusalReason so routine hook nudges,
-								// user declines, and permission rules are NEVER misclassified as
-								// provider safety classifier blocks!
+								// user declines, and local permission rules are NEVER misclassified
+								// as provider safety classifier blocks!
 								_, src := refusalReason(txt, decSource, decReasonType)
-								if src == "hook" || src == "user" {
+								if src == "hook" || src == "user" ||
+									strings.EqualFold(decSource, "hook") || strings.EqualFold(decReasonType, "hook") ||
+									strings.EqualFold(decReasonType, "rule") || strings.EqualFold(decSource, "config") {
 									continue
 								}
 								isClassifier := src == "classifier" || src == "safety_check" ||
-									(src != "rule" && preToolClassifierRefusalRE.MatchString(txt)) ||
+									strings.Contains(strings.ToLower(decSource), "classifier") ||
+									strings.Contains(strings.ToLower(decSource), "safety") ||
+									strings.Contains(strings.ToLower(decReasonType), "classifier") ||
+									strings.Contains(strings.ToLower(decReasonType), "safety") ||
 									preToolClassifierRefusalRE.MatchString(txt)
 								if !isClassifier {
 									continue

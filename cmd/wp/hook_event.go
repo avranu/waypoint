@@ -873,10 +873,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if !noPrompts && in.LastMessage != "" {
 			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
 		}
-		if sigs, cmds := extractRecentTranscriptTurnData(in.TranscriptPath, noPrompts, []string{c.token()}); len(sigs) > 0 || len(cmds) > 0 {
-			ev.SafetySignals = sigs
-			if !noPrompts && len(cmds) > 0 {
-				ev.RecentCommands = cmds
+		if in.AgentID == "" {
+			if sigs, cmds := extractRecentTranscriptTurnData(in.TranscriptPath, noPrompts, []string{c.token()}); len(sigs) > 0 || len(cmds) > 0 {
+				ev.SafetySignals = sigs
+				if !noPrompts && len(cmds) > 0 {
+					ev.RecentCommands = cmds
+				}
 			}
 		}
 	case "SubagentStart", "SubagentStop":

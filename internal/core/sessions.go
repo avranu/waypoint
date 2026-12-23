@@ -1722,36 +1722,45 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			}
 			// Model Watch: detect model downgrades (PostModelSwitch, silent
 			// requested-vs-served mismatch, or weaker ev.Model vs prior model)
-			// and live transcript safety signals (WP-2694).
-			fromM := cmp(strings.TrimSpace(ev.FromModel), strings.TrimSpace(prevModel))
-			toM := strings.TrimSpace(ev.Model)
-			if toM != "" && (fromM != "" || strings.TrimSpace(ev.RequestedModel) != "") {
-				if dir, derr := s.checkModelDowngradeTx(ctx, t, actor, x, fromM, toM, strings.TrimSpace(ev.RequestedModel), s.hookTime(&ev)); derr != nil {
-					s.log.WarnContext(ctx, "model watch: check downgrade", "session", x.ID, "err", derr)
-				} else if dir != nil {
-					res.DowngradeStop = dir
-				}
-			}
-			if len(ev.SafetySignals) > 0 {
-				if dir, serr := s.recordHookSafetySignalsTx(ctx, t, actor, x, &ev, s.hookTime(&ev)); serr != nil {
-					s.log.WarnContext(ctx, "model watch: record hook safety signals", "session", x.ID, "err", serr)
-				} else if dir != nil {
-					res.DowngradeStop = dir
-				}
-			}
-			if res.DowngradeStop == nil && s.modelWatch != nil {
-				if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
-					// If the session recovered to a model at least as capable as
-					// the pre-downgrade FromModel (e.g., upgraded back from 4.8 to 5.6),
-					// clear the active stop instead of permanently bricking the session!
-					if toM != "" && activeDir.FromModel != "" && !modelwatch.AssessDowngrade(activeDir.FromModel, toM, "").IsDowngrade &&
-						(ev.Event == "PostModelSwitch" || ev.Event == "UserPromptSubmit") {
-						if cerr := s.modelWatch.ClearSessionDowngradeStopsTx(ctx, t, x.ID); cerr != nil {
-							s.log.WarnContext(ctx, "model watch: clear recovered downgrade stop", "session", x.ID, "err", cerr)
-						}
-					} else {
-						res.DowngradeStop = activeDir
+			// and live transcript safety signals (WP-2694). Ignore subagent
+			// events (ev.AgentID != "") so spawning a Haiku/Sonnet subagent
+			// never falsely triggers a tier_drop downgrade on its Opus parent.
+			if strings.TrimSpace(ev.AgentID) == "" {
+				fromM := cmp(strings.TrimSpace(ev.FromModel), strings.TrimSpace(prevModel))
+				toM := strings.TrimSpace(ev.Model)
+				if toM != "" && (fromM != "" || strings.TrimSpace(ev.RequestedModel) != "") {
+					if dir, derr := s.checkModelDowngradeTx(ctx, t, actor, x, fromM, toM, strings.TrimSpace(ev.RequestedModel), s.hookTime(&ev)); derr != nil {
+						s.log.WarnContext(ctx, "model watch: check downgrade", "session", x.ID, "err", derr)
+					} else if dir != nil {
+						res.DowngradeStop = dir
 					}
+				}
+				if len(ev.SafetySignals) > 0 {
+					if dir, serr := s.recordHookSafetySignalsTx(ctx, t, actor, x, &ev, s.hookTime(&ev)); serr != nil {
+						s.log.WarnContext(ctx, "model watch: record hook safety signals", "session", x.ID, "err", serr)
+					} else if dir != nil {
+						res.DowngradeStop = dir
+					}
+				}
+				if res.DowngradeStop == nil && s.modelWatch != nil {
+					if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
+						// If the session recovered to a model at least as capable as
+						// the pre-downgrade FromModel (e.g., upgraded back from 4.8 to 5.6),
+						// clear the active stop instead of permanently bricking the session!
+						if toM != "" && activeDir.FromModel != "" && !modelwatch.AssessDowngrade(activeDir.FromModel, toM, "").IsDowngrade &&
+							(ev.Event == "PostModelSwitch" || ev.Event == "UserPromptSubmit") {
+							if cerr := s.modelWatch.ClearSessionDowngradeStopsTx(ctx, t, x.ID); cerr != nil {
+								s.log.WarnContext(ctx, "model watch: clear recovered downgrade stop", "session", x.ID, "err", cerr)
+							}
+						} else {
+							res.DowngradeStop = activeDir
+						}
+					}
+				}
+			} else if s.modelWatch != nil {
+				// Subagents still honor an existing active stop on their parent session.
+				if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
+					res.DowngradeStop = activeDir
 				}
 			}
 			if created {
@@ -2163,7 +2172,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
 	// model unless the session stopped without one, after that only a
 	// downgrade.
-	if evModel := strings.TrimSpace(ev.Model); evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
+	if evModel := strings.TrimSpace(ev.Model); strings.TrimSpace(ev.AgentID) == "" && evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
 		bareSwitch := ev.Event == "PostModelSwitch" && nonClaude
