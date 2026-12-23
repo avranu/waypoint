@@ -121,7 +121,7 @@ func TestHeldShipStopsImmediatelyWhenStructuredRequiresShipReview(t *testing.T) 
 				VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 1, 2, '[]', ?),
 				       (?, ?, 1, 'ship', 'Verify & Ship', ?, 0, 1, 1, '[]', ?)`,
 				e.task.ID, pid, StructuredStageFallback, now, e.task.ID, pid, StructuredStageWorking, now)
-			if !e.s.structuredRequiresShipReview(e.ctx, e.task.ID) {
+			if need, err := e.s.structuredRequiresShipReview(e.ctx, e.task.ID); err != nil || !need {
 				t.Fatal("setup: expected structuredRequiresShipReview to be true")
 			}
 
@@ -399,11 +399,15 @@ func TestHeldShipAlsoAndDirectPersonExemption(t *testing.T) {
 	})
 }
 
-// WP-2688: OpenPullRequest's refusal of a skipped review is permanent, both
-// for a fallback stage and for a stopped one.
-func TestOpenPullRequestRefusesSkippedStructuredReviewForGood(t *testing.T) {
-	for _, state := range []string{string(StructuredStageFallback), string(StructuredStageFailed)} {
-		t.Run(state, func(t *testing.T) {
+// WP-2688: OpenPullRequest's refusal of a skipped review is permanent for a
+// fallback stage. A stopped stage can be aborted, so its refusal is retried and
+// the same ship then passes.
+func TestOpenPullRequestSkippedStructuredReviewRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		state     string
+		permanent bool
+	}{{string(StructuredStageFallback), true}, {string(StructuredStageFailed), false}} {
+		t.Run(tc.state, func(t *testing.T) {
 			e := newLoopEnv(t, map[string]string{"": "critical"})
 			var pid int64
 			if err := e.s.db.R.QueryRow(`SELECT project_id FROM issues WHERE id = ?`, e.task.ID).Scan(&pid); err != nil {
@@ -414,15 +418,55 @@ func TestOpenPullRequestRefusesSkippedStructuredReviewForGood(t *testing.T) {
 				(issue_id, project_id, stage_index, stage_id, stage_name, state, review_enabled, blind, max_rounds, reflexion_json, updated_at)
 				VALUES (?, ?, 0, 'plan', 'Plan', ?, 1, 1, 2, '[]', ?),
 				       (?, ?, 1, 'ship', 'Verify & Ship', ?, 0, 1, 1, '[]', ?)`,
-				e.task.ID, pid, state, now, e.task.ID, pid, StructuredStageWorking, now)
-			_, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
-				Project: "APP", Repo: "acme/app", Head: "wp-1-first", Title: "First",
-				For: e.task.Key, Issue: e.task.Key, Review: ShipSkip, Reason: "test",
-			})
-			if err == nil || !strings.Contains(err.Error(), "review") || !shipRefused(err) || !kernel.IsInvalid(err) {
-				t.Fatalf("err = %v (refused %v), want a permanent InvalidError", err, shipRefused(err))
+				e.task.ID, pid, tc.state, now, e.task.ID, pid, StructuredStageWorking, now)
+			ship := func() error {
+				_, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+					Project: "APP", Repo: "acme/app", Head: "wp-1-first", Title: "First",
+					For: e.task.Key, Issue: e.task.Key, Review: ShipSkip, Reason: "test",
+				})
+				return err
+			}
+			err := ship()
+			if err == nil || !strings.Contains(err.Error(), "review") || !kernel.IsInvalid(err) || shipRefused(err) != tc.permanent {
+				t.Fatalf("err = %v (refused %v), want an InvalidError, permanent %v", err, shipRefused(err), tc.permanent)
+			}
+			if tc.permanent {
+				return
+			}
+			if _, _, err := e.s.stages.AbortStages(e.ctx, SystemActor(), pid, e.task.ID, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if err := ship(); err != nil {
+				t.Fatalf("same ship after the stage was aborted: %v", err)
 			}
 		})
+	}
+}
+
+// WP-2688: a failed read of the stages is not "no review required".
+func TestStructuredRequiresShipReviewReadFault(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical"})
+	e.exec(`ALTER TABLE structured_stage_runs RENAME TO structured_stage_runs_gone`)
+	if need, err := e.s.structuredRequiresShipReview(e.ctx, e.task.ID); err == nil || need {
+		t.Fatalf("structuredRequiresShipReview = (%v, %v), want the read's error", need, err)
+	}
+}
+
+// WP-2688: an Also task the actor can see but not edit is refused as such, not
+// as a missing key.
+func TestShipAlsoNamesMissingEditAccess(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical"})
+	p, err := e.s.projectByRef(e.ctx, e.s.db.R, "APP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vic := e.user("vic", false)
+	if err := e.s.SetMember(e.ctx, e.admin, "APP", "vic", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	err = e.s.shipAlso(e.ctx, vic, p, &OpenPRInput{Also: []string{e.task.Key}})
+	if err == nil || !strings.Contains(err.Error(), "edit access to "+e.task.Key) || !shipRefused(err) {
+		t.Fatalf("viewer: %v, want a permanent refusal naming the missing edit access", err)
 	}
 }
 

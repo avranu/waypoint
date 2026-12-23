@@ -668,10 +668,14 @@ func openHeadTime(bp *beforePR, headSHA string) int64 {
 
 // structuredReviewRequiredKey reports the first task key on this held ship
 // (r.key or bp.Also) whose structured workflow fell back to mandatory full
-// pre-PR review, or "" if none does. A failed read when resolving bp.Also is
+// pre-PR review, or "" if none does. A failed read of a key or its stages is
 // returned so the caller fails closed and retries.
 func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, bp *beforePR) (string, error) {
-	if r.issueID != 0 && s.structuredRequiresShipReview(ctx, r.issueID) {
+	need, err := s.structuredRequiresShipReview(ctx, r.issueID)
+	if err != nil {
+		return "", err
+	}
+	if need {
 		if k := strings.ToUpper(strings.TrimSpace(r.key)); k != "" {
 			return k, nil
 		}
@@ -686,7 +690,11 @@ func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, 
 			}
 			continue
 		}
-		if id != 0 && s.structuredRequiresShipReview(ctx, id) {
+		need, err := s.structuredRequiresShipReview(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if need {
 			return strings.ToUpper(strings.TrimSpace(k)), nil
 		}
 	}

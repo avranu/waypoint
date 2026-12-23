@@ -200,11 +200,8 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if ierr == nil {
 			rec, blockMsg := s.planFailedStageRecoveryForShip(ctx, actor, p, iss, in.Review)
 			if blockMsg != "" {
-				// A skipped review is refused whatever else is in the way, so
-				// the same ship can't pass.
-				if in.Review == ShipSkip {
-					return nil, permanentShip("%s", blockMsg)
-				}
+				// Not permanent, even for a skipped review: the stopped stage
+				// can be aborted, or the task taken, and the same ship pass.
 				return nil, invalid("%s", blockMsg)
 			}
 			if rec != nil {
@@ -216,7 +213,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
 					return nil, invalid("%s", msg)
 				}
-				if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
+				needsReview, rerr := s.structuredRequiresShipReview(ctx, iss.ID)
+				if rerr != nil {
+					return nil, rerr
+				}
+				if needsReview && !isDirectPerson(actor) {
 					if in.Review == ShipSkip {
 						return nil, permanentShip(skipReviewRefused, iss.Key)
 					}
@@ -1127,6 +1128,9 @@ func (s *Service) shipAlso(ctx context.Context, actor *Actor, p *Project, in *Op
 			// failed or was cancelled is returned, and tried again.
 			if !missingOrDenied(err) && !IsInvalid(err) {
 				return err
+			}
+			if errors.Is(err, ErrForbidden) {
+				return permanentShip("you don't have edit access to %s, so you can't ship this change for it: get the editor role on its project, or leave it out of wp ship", ref)
 			}
 			return permanentShip("%s isn't a task you can ship this change for: check it with wp show %s, or leave it out of wp ship", ref, ref)
 		}
