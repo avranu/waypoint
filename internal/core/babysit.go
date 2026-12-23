@@ -658,7 +658,8 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 				rawRounds, _ := json.Marshal(b.Rounds)
 				if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = 'resumed', wait_at = ?, updated_at = ?, round_sha = ?, rounds = ?,
-					streaks = '{}', fault_reruns = '', flake_rerun = '', cli_limits = '{}', fault_until = 0 WHERE id = ?`,
+					streaks = '{}', fault_reruns = '', flake_rerun = '', cli_limits = '{}', fault_until = 0,
+					needs_person_reason_kind = '', needs_person_trigger_site = '' WHERE id = ?`,
 					BabysitWatching, now, now, roundSHA, string(rawRounds), b.ID); err != nil {
 					return err
 				}
@@ -669,6 +670,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 				oldState := b.State
 				b.State, b.Wait, b.WaitSince, b.RoundSHA = BabysitWatching, "resumed", msTime(now), roundSHA
+				b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = "", ""
 				b.streaks, b.limits, b.faultUntil = map[string]int{}, map[string]cliLimit{}, 0
 				resumed = true
 				if projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); err == nil {
@@ -3000,7 +3002,22 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 		return
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
-	if err == nil && s.refreshHead(ctx, f, pr.Repo, pr.HeadSHA) == nil {
+	if err != nil {
+		if !errors.Is(err, ErrNotFound) && st.cancelErrs < cancelledReruns {
+			st.cancelErrs++
+			st.last = now.UnixMilli()
+			save()
+			babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "scheduled").Inc()
+			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); couldn't read forge yet (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.cancelErrs, cancelledReruns))
+			return
+		}
+		if !errors.Is(err, ErrNotFound) {
+			babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "exhausted").Inc()
+		}
+		person("Waypoint can't ask this forge to re-run them.")
+		return
+	}
+	if s.refreshHead(ctx, f, pr.Repo, pr.HeadSHA) == nil {
 		if fresh, err := s.prByID(ctx, s.db.R, pr.ID); err == nil {
 			if cs, err := s.prChecks(ctx, fresh); err == nil && !cancelledOnly(cs) {
 				return
@@ -3008,19 +3025,19 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 		}
 	}
 	cl, ok := s.Forges.(ForgeCIRetry)
-	if err != nil || !ok || f.token == "" {
+	if !ok || f.token == "" {
 		person("Waypoint can't ask this forge to re-run them.")
 		return
 	}
 	can, err := cl.CanRetryChecks(ctx, f)
 	switch {
 	case err != nil:
-		if st.streak < cancelledReruns {
-			st.streak++
+		if st.cancelErrs < cancelledReruns {
+			st.cancelErrs++
 			st.last = now.UnixMilli()
 			save()
 			babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "scheduled").Inc()
-			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); couldn't ask forge to re-run yet (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.streak, cancelledReruns))
+			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); couldn't ask forge to re-run yet (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.cancelErrs, cancelledReruns))
 			return
 		}
 		babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "exhausted").Inc()
@@ -3036,21 +3053,21 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	s.noteCIActive(f.ID, pr.Repo)
 	n, err := cl.RetryChecks(ctx, f, pr.Repo, pr.HeadSHA)
 	if err != nil {
-		if st.streak < cancelledReruns {
-			st.streak++
+		if st.cancelErrs < cancelledReruns {
+			st.cancelErrs++
 			st.last = now.UnixMilli()
 			save()
 			babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "scheduled").Inc()
-			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); re-run failed (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.streak, cancelledReruns))
+			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); re-run failed (%s), retrying (%d of %d)", what, excerpt(oneLine(err.Error()), 120), st.cancelErrs, cancelledReruns))
 			return
 		}
 		babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "exhausted").Inc()
 		person("Waypoint's re-run of them failed: " + err.Error() + ".")
 		return
 	}
-	if st.streak > 0 {
+	if st.cancelErrs > 0 {
 		babysitSelfRecoveryRetries.WithLabelValues("cancelled_checks", "recovered").Inc()
-		st.streak = 0
+		st.cancelErrs = 0
 	}
 	st.n++
 	st.last = now.UnixMilli()
@@ -3732,8 +3749,9 @@ func (s *Service) linkedIssueIDForPR(ctx context.Context, q queryer, pr *PullReq
 	}
 	var issueID int64
 	_ = q.QueryRowContext(ctx, `SELECT el.issue_id FROM external_links el
-		WHERE el.kind = 'pull' AND ((el.url != '' AND el.url = ?) OR (el.repo = ? COLLATE NOCASE AND el.number = ?))
-		ORDER BY el.issue_id ASC LIMIT 1`, pr.URL, pr.Repo, pr.Number).Scan(&issueID)
+		WHERE el.kind = 'pull' AND ((el.url != '' AND el.url = ?) OR (el.url = '' AND el.repo = ? COLLATE NOCASE AND el.number = ?))
+		ORDER BY CASE WHEN el.url != '' AND el.url = ? THEN 0 ELSE 1 END, el.issue_id ASC LIMIT 1`,
+		pr.URL, pr.Repo, pr.Number, pr.URL).Scan(&issueID)
 	return issueID
 }
 

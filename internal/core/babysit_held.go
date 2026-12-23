@@ -190,8 +190,8 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		case heldAsked:
 			return s.heldWait(ctx, b, pr, r)
 		case heldUnasked:
-			s.setNeedsPerson(ctx, b, pr, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)),
-				needsperson.ReasonProtectedFilesReqFailed, needsperson.SiteHeldWaitUnasked)
+			babysitSelfRecoveryRetries.WithLabelValues("held_request", "scheduled").Inc()
+			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)))
 		default:
 			return false
 		}

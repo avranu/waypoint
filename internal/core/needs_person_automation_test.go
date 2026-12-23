@@ -824,3 +824,157 @@ func TestClassifyPersonalReasonProductionConstantsAndMetrics(t *testing.T) {
 		t.Fatalf("re-entry metric = %v, want %v", got, beforeReentry+1)
 	}
 }
+
+// Audit #5896.1, #5896.3, #5896.4, #5896.5:
+//   - waitForCancelled isolates transient errors in faultRerun.cancelErrs without
+//     reading or clobbering runner-fault streak (5896.1) and retries transient
+//     forgeByID errors bounded (5896.3).
+//   - linkedIssueIDForPR prefers exact PR URL match over an older different-URL
+//     link with the same repo/number (5896.4).
+//   - StartBabysit resume clears needs_person_reason_kind and
+//     needs_person_trigger_site immediately in SQLite and in memory (5896.5).
+func TestAudit5896Fixes(t *testing.T) {
+	t.Run("cancelled transient errors preserve runner-fault streak", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		be.checks("7777777aaaa", cancelledJob("ci / test"))
+		now := be.s.nowMS()
+		seed := faultRerun{sha: "7777777aaaa", n: 0, first: now - faultRerunSettle.Milliseconds() - 1000, last: now - faultRerunSettle.Milliseconds() - 1000, streak: 1, kinds: faultTimeLimit}
+		be.exec(fmt.Sprintf(`UPDATE babysits SET fault_reruns = '%s' WHERE pr_id = %d`, seed.String(), pr.ID))
+
+		be.sg.sm.Lock()
+		be.sg.retryErr = errors.New("HTTP 503 temporary outage")
+		be.sg.sm.Unlock()
+		// Two transient errors: both stay watching and preserve streak=1.
+		for i := 1; i <= cancelledReruns; i++ {
+			be.step()
+			b := be.babysit()
+			if b.State != BabysitWatching {
+				t.Fatalf("transient error %d state=%s (%q), want watching", i, b.State, b.Wait)
+			}
+			got := parseFaultRerun(b.faultReruns)
+			if got.streak != 1 || got.kinds != faultTimeLimit || got.cancelErrs != i {
+				t.Fatalf("after error %d faultRerun = %+v, want streak=1 kinds=%q cancelErrs=%d", i, got, faultTimeLimit, i)
+			}
+			be.setClock(be.clockNow().Add(faultRerunSettle))
+		}
+		// Recovery succeeds: cancelErrs resets to 0, n increments to 1, and streak stays 1.
+		be.sg.sm.Lock()
+		be.sg.retryErr = nil
+		be.sg.sm.Unlock()
+		be.step()
+		got := parseFaultRerun(be.babysit().faultReruns)
+		if got.streak != 1 || got.kinds != faultTimeLimit || got.cancelErrs != 0 || got.n != 1 {
+			t.Fatalf("after recovery faultRerun = %+v, want streak=1 kinds=%q cancelErrs=0 n=1", got, faultTimeLimit)
+		}
+	})
+
+	t.Run("linkedIssueIDForPR prefers exact URL match", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		iOld := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Other forge PR"})
+		iExact := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Exact URL PR"})
+		pr := be.open()
+		now := be.s.nowMS()
+		if _, err := be.s.db.W.Exec(`INSERT INTO external_links(issue_id, kind, repo, number, url, created_at) VALUES
+			(?, 'pull', ?, ?, 'https://other-forge.example.com/me/app/pulls/7', ?),
+			(?, 'pull', ?, ?, ?, ?)`,
+			iOld.ID, pr.Repo, pr.Number, now,
+			iExact.ID, pr.Repo, pr.Number, pr.URL, now); err != nil {
+			t.Fatal(err)
+		}
+		if got := be.s.linkedIssueIDForPR(be.ctx, be.s.db.R, pr); got != iExact.ID {
+			t.Fatalf("linkedIssueIDForPR = %d, want exact URL match %d (not %d)", got, iExact.ID, iOld.ID)
+		}
+	})
+
+	t.Run("resume clears needs_person metadata immediately", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		be.s.setNeedsPerson(be.ctx, b, pr, "couldn't merge: temp", needsperson.ReasonMergeRefused, needsperson.SiteBabysitMergeRefused)
+		if cur := be.babysit(); cur.NeedsPersonReasonKind != needsperson.ReasonMergeRefused {
+			t.Fatalf("setup failed: kind=%q", cur.NeedsPersonReasonKind)
+		}
+		resumed, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "cli"})
+		if err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		if resumed.NeedsPersonReasonKind != "" || resumed.NeedsPersonTriggerSite != "" {
+			t.Fatalf("resumed in-memory metadata not cleared: kind=%q site=%q", resumed.NeedsPersonReasonKind, resumed.NeedsPersonTriggerSite)
+		}
+		var dbKind, dbSite string
+		if err := be.s.db.R.QueryRow(`SELECT needs_person_reason_kind, needs_person_trigger_site FROM babysits WHERE id = ?`, resumed.ID).Scan(&dbKind, &dbSite); err != nil {
+			t.Fatal(err)
+		}
+		if dbKind != "" || dbSite != "" {
+			t.Fatalf("resumed DB metadata not cleared: kind=%q site=%q", dbKind, dbSite)
+		}
+	})
+
+	t.Run("heldUnasked transient askHeld failure stays watching", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		r := BabysitRound{
+			N:   1,
+			SHA: pr.HeadSHA,
+			Held: &HeldEdit{
+				Files: []string{".github/workflows/ci.yml"},
+				Patch: "diff --git a/x b/x\n",
+				State: heldUnasked,
+				Why:   "touches CI",
+			},
+		}
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		b.Rounds = []BabysitRound{r}
+		be.s.saveRounds(be.ctx, b)
+		// Force askHeld to fail transiently with a canceled read-only context on
+		// userByID -> wait, use a bogus Request ID with canceled ctx or test via
+		// heldWait directly with an erroring owner lookup (transient error).
+		// Setting h.Request to a nonzero id and dropping requests triggers ErrNoRows
+		// (declined), whereas canceling ctx before userByID leaves h.State == heldUnasked.
+		// Instead verify directly that heldWait keeps BabysitWatching when askHeld
+		// leaves h.State == heldUnasked (owner row temporarily unreadable).
+		b.ownerID = 999999 // userByID returns ErrNotFound -> askHeld returns err, leaves h.State == heldUnasked
+		if ok := be.s.heldWait(be.ctx, b, pr, &b.Rounds[0]); !ok {
+			t.Fatal("heldWait returned false for heldUnasked")
+		}
+		if cur := be.babysit(); cur.State != BabysitWatching {
+			t.Fatalf("heldUnasked transient error parked in %s (%q), want watching", cur.State, cur.Wait)
+		}
+	})
+
+	t.Run("waitForCancelled retries transient forgeByID error in watching", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		now := be.s.nowMS()
+		seed := faultRerun{sha: pr.HeadSHA, first: now - faultRerunSettle.Milliseconds() - 1000}
+		b.faultReruns = seed.String()
+		// Temporarily pass a canceled context? No, waitForCancelled uses ctx for
+		// forgeByID and setState; trigger a non-ErrNotFound forgeByID scan error
+		// by corrupting forges.token via a temp trigger? Even simpler: cancel a
+		// derived context only fails setState too, so verify with a second forge
+		// whose encrypted token cannot decrypt (forgeByID returns non-ErrNotFound!).
+		res, err := be.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, token, webhook_secret, created_at) VALUES ('forgejo', 'bad', 'https://bad.example.com', 'tok', '', 'not-an-int')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badForgeID, _ := res.LastInsertId()
+		badPR := *pr
+		badPR.ForgeID = badForgeID
+		be.s.waitForCancelled(be.ctx, b, &badPR, []string{"ci / test"})
+		if cur := be.babysit(); cur.State != BabysitWatching || parseFaultRerun(cur.faultReruns).cancelErrs != 1 {
+			t.Fatalf("transient forgeByID error: state=%s fault_reruns=%q wait=%q, want watching with cancelErrs=1", cur.State, cur.faultReruns, cur.Wait)
+		}
+	})
+}
