@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -437,26 +438,57 @@ func TestTrustBoundaryP3_TaskPrepExcludesUnreviewedAgentComments(t *testing.T) {
 }
 
 // cleanScreenLLM answers the relayed-text safety screen "nothing flagged" and
-// leaves every other prompt to the wrapped model.
+// leaves every other prompt to the wrapped model (none: no other request is
+// expected, and none may reach the network).
 type cleanScreenLLM struct{ inner LLM }
 
 func (c cleanScreenLLM) Models(ctx context.Context, p *AIProvider) ([]AIModel, error) {
+	if c.inner == nil {
+		return []AIModel{{ID: "opencode/big-pickle", Name: "Big Pickle", Free: true}}, nil
+	}
 	return c.inner.Models(ctx, p)
 }
 
 func (c cleanScreenLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
-	if strings.Contains(system, "You screen tasks in an issue tracker") || strings.Contains(prompt, "Screen task relayed-bot-text") {
+	if isScreenPrompt(system, prompt) {
 		return json.RawMessage(`{"flags":[],"reason":""}`), "opencode/big-pickle", nil
+	}
+	if c.inner == nil {
+		return nil, "", errors.New("no model in this test")
 	}
 	return c.inner.Complete(ctx, p, model, system, prompt, schema)
 }
 
 // withCleanScreenModel configures a safety screen model that flags nothing:
-// relayed bot text fails closed without one (WP-2710).
+// relayed bot text and agent-filed tasks fail closed without one (WP-2710).
+// Only the screen task is set up.
 func withCleanScreenModel(t *testing.T, s *Service) {
 	t.Helper()
-	s.LLM = cleanScreenLLM{inner: s.LLM}
-	if err := s.EnsureDefaultAI(context.Background(), "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+	ctx := context.Background()
+	if _, ok := s.LLM.(cleanScreenLLM); !ok {
+		s.LLM = cleanScreenLLM{inner: s.LLM}
+	}
+	ps, err := s.ListAIProviders(ctx, SystemActor())
+	if err != nil {
 		t.Fatal(err)
 	}
+	var id int64
+	if len(ps) > 0 {
+		id = ps[0].ID
+	} else {
+		name, kind, base := "screen test", "opencode", "http://opencode:4096"
+		p, err := s.CreateAIProvider(ctx, SystemActor(), AIProviderInput{Name: &name, Kind: &kind, BaseURL: &base})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id = p.ID
+	}
+	if err := s.SetAITask(ctx, SystemActor(), "task_safety", id, "opencode/big-pickle", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// isScreenPrompt says a model request is the safety screen's.
+func isScreenPrompt(system, prompt string) bool {
+	return strings.Contains(system, "You screen tasks in an issue tracker") || strings.Contains(prompt, "Screen task relayed-bot-text")
 }

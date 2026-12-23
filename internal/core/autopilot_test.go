@@ -22,6 +22,7 @@ type apEnv struct {
 
 func newAPEnv(t *testing.T) *apEnv {
 	te := newTaskEnv(t, "")
+	withCleanScreenModel(t, te.s) // agent-filed tasks wait on the screen, which fails closed (WP-2710)
 	a := &apEnv{taskEnv: te, p: te.project(te.admin, "App", ""), res: map[int64]RunnerJob{}}
 	te.runner(te.admin, "box", func(r *RunnerRegistration) {
 		r.Features = []string{FeatureAutopilot}

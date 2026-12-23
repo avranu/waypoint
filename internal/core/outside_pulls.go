@@ -296,7 +296,7 @@ func (s *Service) botTextHold(ctx context.Context, text string) []string {
 	case !configured:
 		return []string{screenUnconfiguredReason}
 	}
-	ans, _, err := s.screenByModel(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: key})
+	ans, _, err := s.screenWith(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: key}, false)
 	why := ""
 	switch {
 	case errors.Is(err, errScreenOversize):

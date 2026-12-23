@@ -16,6 +16,9 @@ type deferredEnv struct {
 
 func newDeferredEnv(t *testing.T) *deferredEnv {
 	te := newTaskEnv(t, "")
+	// An agent's filed tasks wait on the safety screen, which fails closed
+	// without a model (WP-2710).
+	withCleanScreenModel(t, te.s)
 	d := &deferredEnv{taskEnv: te, p: te.project(te.admin, "Deferred", "")}
 	if _, err := te.s.SetAutopilot(te.ctx, te.admin, d.p.Key, AutopilotSettingInput{Enabled: ptrOf(true)}); err != nil {
 		t.Fatal(err)

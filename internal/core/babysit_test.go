@@ -58,6 +58,9 @@ func newBabysitEnvOn(t *testing.T, kind string) *bsEnv {
 	se := newShipEnv(t, kind)
 	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
 	se.noWaits()
+	// Relayed bot text and dependency-bot PRs fail closed without a safety
+	// screen model (WP-2710); production has one, so the env does too.
+	withCleanScreenModel(t, se.s)
 	if _, err := se.s.UpdateForge(se.ctx, se.admin, se.f.ID, ForgeInput{MirrorAccount: str("mirror")}); err != nil {
 		t.Fatal(err)
 	}

@@ -785,6 +785,12 @@ func (s *Service) decideClearPrompt(ctx context.Context, key string, in *screenI
 // overlapping chunk so payloads past 40KB are never silently truncated
 // (WP-2710). Payloads exceeding screenMaxChunks return errScreenOversize.
 func (s *Service) screenByModel(ctx context.Context, key string, in *screenInput) (screenAnswer, string, error) {
+	return s.screenWith(ctx, key, in, true)
+}
+
+// screenWith is screenByModel; useDecider false asks the chat model only,
+// without the decision model's cheaper first pass.
+func (s *Service) screenWith(ctx context.Context, key string, in *screenInput, useDecider bool) (screenAnswer, string, error) {
 	var ans screenAnswer
 	if w := s.screenAIWait(ctx); w != nil {
 		return ans, "", w
@@ -796,9 +802,11 @@ func (s *Service) screenByModel(ctx context.Context, key string, in *screenInput
 	var allFlags []string
 	var reason, lastModel string
 	for _, chunk := range chunks {
-		if m := s.decideClearPrompt(ctx, key, in, chunk); m != "" {
-			lastModel = m
-			continue
+		if useDecider {
+			if m := s.decideClearPrompt(ctx, key, in, chunk); m != "" {
+				lastModel = m
+				continue
+			}
 		}
 		var chunkAns screenAnswer
 		m, err := s.runAI(ctx, "task_safety", screenSystem, chunk, screenSchema, &chunkAns)
@@ -1036,6 +1044,11 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 				return errors.Join(err, werr)
 			}
 		}
+	}
+	if len(rules) == 0 && holdReason == "" && model == "" {
+		// A model read it; a clear with no model name is how a rules-only
+		// clear is told apart (isLegacyRuleClear).
+		model = "screen model"
 	}
 	flags := cleanFlags(ans.Flags)
 	reason := clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
