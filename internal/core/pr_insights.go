@@ -700,7 +700,7 @@ func (s *Service) GetPullRequest(ctx context.Context, actor *Actor, id int64) (*
 			return nil, err
 		}
 		it.At = msTime(at)
-		if it.Body != "" && actor.HidesDrafts() && (voice == nil || voice.screenComment(ctx, s.db.R, it.Actor, it.Body, true).Outside) {
+		if it.Body != "" && actor.HidesDrafts() && (voice == nil || voice.screenStoredTimelineBody(ctx, s.db.R, it.Actor, it.Body)) {
 			it.Body = ""
 		}
 		d.Timeline = append(d.Timeline, it)

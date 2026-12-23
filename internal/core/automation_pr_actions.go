@@ -790,12 +790,24 @@ func (c *StepCtx) fixCIGate(pr *PullRequest) string {
 		return "this pull request is from outside and must be approved by a person before fixing CI"
 	}
 	if why := c.S.runnerGateFor(c.Ctx, pr.ForgeID, c.Automation.ProjectID, pr.Repo, fp); why != "" {
-		if pr.sessionID != 0 && optInAuthorAllowed(f, pr, fp) {
-			headRepo := headRepoOf(fp, pr.Repo)
-			if !fp.fromFork && headRepo != "" && strings.EqualFold(headRepo, pr.Repo) {
+		headRepo := headRepoOf(fp, pr.Repo)
+		inRepo := !fp.fromFork && headRepo != "" && strings.EqualFold(headRepo, pr.Repo)
+		if inRepo && optInAuthorAllowed(f, pr, fp) {
+			if pr.sessionID != 0 {
 				if ok, err := c.S.isVerifiedOpenerSession(c.Ctx, c.Automation.ProjectID, pr.sessionID); err == nil && ok {
 					return ""
 				}
+			}
+			if pr.ID != 0 {
+				if ok, err := c.S.isVerifiedWaypointOpenedPR(c.Ctx, c.Automation.ProjectID, pr.ID); err == nil && ok {
+					return ""
+				}
+			}
+			if botLogin := c.S.forgeBotLogin(c.Ctx, f); botLogin != "" && strings.EqualFold(fp.Author, botLogin) {
+				return ""
+			}
+			if ownLogin := c.S.forgeOwnLogin(c.Ctx, f); ownLogin != "" && strings.EqualFold(fp.Author, ownLogin) {
+				return ""
 			}
 		}
 		return why

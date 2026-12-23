@@ -905,22 +905,18 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 			return "", false
 		}
 	}
-	// An in-repo, non-outside, non-mirror PR opened by an admin-configured
-	// forge agent/service account (forge_people with user_id IS NULL) passes
-	// the gate without relying on untrusted PR body text (WP-2706).
+	// An in-repo, non-outside, non-mirror PR opened by Waypoint's own forge
+	// account (verified via forge TokenLogin, never PR body text) passes the
+	// gate (WP-2706).
 	if optInAuthorAllowed(f, pr, fp) {
-		agentAcct, err := s.isForgeAgentAccount(ctx, f, pr, fp)
-		if err != nil {
-			if readFault(err) {
-				s.log.WarnContext(ctx, "read whether forge author is an agent account", "forge", f.ID, "author", fp.Author, "err", err)
-			}
-			return "Waypoint couldn't read whether the pull request author is a configured agent account", true
+		if botLogin := s.forgeBotLogin(ctx, f); botLogin != "" && strings.EqualFold(fp.Author, botLogin) {
+			return "", false
 		}
-		if agentAcct {
+		if ownLogin := s.forgeOwnLogin(ctx, f); ownLogin != "" && strings.EqualFold(fp.Author, ownLogin) {
 			return "", false
 		}
 	}
-	if b != nil && b.Via != "automation" && b.StartedBy != "" && b.ownerID != 0 && b.Agent == "" && optInAuthorAllowed(f, pr, fp) {
+	if b != nil && b.Via != "automation" && b.StartedBy != "" && b.ownerID != 0 && optInAuthorAllowed(f, pr, fp) {
 		editor, err := s.isProjectEditor(ctx, projectID, b.ownerID)
 		if err != nil {
 			if readFault(err) {
@@ -931,7 +927,22 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 		if editor {
 			// A person directly opting in via wp pr babysit or web Start approves
 			// running this in-repo, non-outside, non-mirror PR on their own runner (D17).
-			return "", false
+			if b.Agent == "" {
+				return "", false
+			}
+			// An agent opting in on behalf of an editor is allowed only when the
+			// forge author is an admin-configured non-mirror agent/service account
+			// (WP-2152, WP-2183, WP-2706).
+			agentAcct, err := s.isForgeAgentAccount(ctx, f, pr, fp)
+			if err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "read whether forge author is an agent account", "forge", f.ID, "author", fp.Author, "err", err)
+				}
+				return "Waypoint couldn't read whether the pull request author is a configured agent account", true
+			}
+			if agentAcct {
+				return "", false
+			}
 		}
 	}
 	return gateWhy, false

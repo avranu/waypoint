@@ -27,16 +27,19 @@ var (
 	crSeverities    = map[string]string{"Critical": "critical", "Major": "high", "Minor": "medium", "Trivial": "low"}
 )
 
-// botComment: a bot wrote it, directly or relayed.
+// botComment: a bot wrote it, directly or relayed. A forge's mirror account is
+// relay-only transport, so a bot-like mirror login (e.g. "sync-bot") never
+// marks mirrored human comments as bots, and untrusted *-bot relayed logins
+// never count as bots unless stored with Bot=true (WP-2705).
 func (rc *PRReviewComment) botComment() bool {
-	if rc.Bot || rc.FindingID != 0 || isBotLogin(rc.Author) {
+	if rc.Bot || rc.FindingID != 0 {
 		return true
 	}
 	if !rc.mirrored() {
-		return false
+		return isBotLogin(rc.Author)
 	}
 	m := relayedAuthorRE.FindStringSubmatch(strings.TrimSpace(rc.Body))
-	return m != nil && isBotLogin(m[1])
+	return m != nil && validTrustedRelayedReviewBot(m[1])
 }
 
 // mirrored says whether the forge's mirror posted the comment, as a copy

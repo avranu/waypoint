@@ -147,37 +147,21 @@ func validRelayPath(p string) bool {
 	return true
 }
 
-// parseRelay reads a mirror's copy; false for anything else.
-func parseRelay(body string) (relayed, bool) {
-	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
-	mark := relayMarkRE.FindStringSubmatchIndex(body)
-	if mark == nil {
-		return relayed{}, false
-	}
-	markMirror := body[mark[2]:mark[3]]
-	markKind := strings.ToLower(body[mark[4]:mark[5]])
-	markForge := strings.ToLower(body[mark[6]:mark[7]])
-	markID := body[mark[8]:mark[9]]
-	body = strings.TrimSpace(body[:mark[0]])
-	head, text, _ := strings.Cut(body, "\n")
-	m := relayHeadRE.FindStringSubmatch(strings.TrimSpace(head))
+// parseRelayHeader parses the first line of a mirror-relayed comment or review
+// ("**author** verb on GitHub:"). Shared by parseRelay and stored timeline
+// header screening.
+func parseRelayHeader(head string) (relayed, bool) {
+	head = strings.TrimSpace(head)
+	m := relayHeadRE.FindStringSubmatch(head)
 	if m == nil {
 		return relayed{}, false
 	}
 	author := strings.TrimSpace(m[1])
 	headForge := strings.ToLower(m[3])
-	if author == "" || headForge != markForge {
+	if author == "" {
 		return relayed{}, false
 	}
-	r := relayed{
-		header:     strings.TrimSpace(head),
-		author:     author,
-		forge:      headForge,
-		markMirror: markMirror,
-		markKind:   markKind,
-		markID:     markID,
-		text:       strings.TrimSpace(text),
-	}
+	r := relayed{header: head, author: author, forge: headForge}
 	mid := strings.TrimSpace(m[2])
 	switch {
 	case m[4] == " was dismissed:":
@@ -203,6 +187,30 @@ func parseRelay(body string) (relayed, bool) {
 	default:
 		return relayed{}, false
 	}
+	return r, true
+}
+
+// parseRelay reads a mirror's copy; false for anything else.
+func parseRelay(body string) (relayed, bool) {
+	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	mark := relayMarkRE.FindStringSubmatchIndex(body)
+	if mark == nil {
+		return relayed{}, false
+	}
+	markMirror := body[mark[2]:mark[3]]
+	markKind := strings.ToLower(body[mark[4]:mark[5]])
+	markForge := strings.ToLower(body[mark[6]:mark[7]])
+	markID := body[mark[8]:mark[9]]
+	body = strings.TrimSpace(body[:mark[0]])
+	head, text, _ := strings.Cut(body, "\n")
+	r, ok := parseRelayHeader(head)
+	if !ok || r.forge != markForge {
+		return relayed{}, false
+	}
+	r.markMirror = markMirror
+	r.markKind = markKind
+	r.markID = markID
+	r.text = strings.TrimSpace(text)
 	if (r.verb == "commented" && r.path != "" || r.verb == "replied") && r.markKind == "line" {
 		// Only accept a leading finding marker whose mirror prefix and GitHub
 		// ID match the mirror's own trailing line marker so a commenter cannot
@@ -233,6 +241,24 @@ func cutFindingAtStart(text, mirrorPrefix, expectedID string) (id, rest string) 
 	return fid, strings.TrimSpace(trimmed[m[1]:])
 }
 
+// cutFindingImmediate takes the GitHub id a mirror placed on the immediate
+// first line of a split review section (no blank lines skipped before it) and
+// requires the mirror prefix to match mirrorPrefix (WP-2707, audit 5780.3).
+func cutFindingImmediate(raw, mirrorPrefix string) (id, rest string) {
+	raw = strings.TrimPrefix(raw, "\r")
+	raw = strings.TrimPrefix(raw, "\n")
+	m := relayFindingRE.FindStringSubmatchIndex(raw)
+	if m == nil || m[0] != 0 {
+		return "", strings.TrimSpace(raw)
+	}
+	prefix := raw[m[2]:m[3]]
+	fid := raw[m[4]:m[5]]
+	if mirrorPrefix != "" && !strings.EqualFold(prefix, mirrorPrefix) {
+		return "", strings.TrimSpace(raw)
+	}
+	return fid, strings.TrimSpace(raw[m[1]:])
+}
+
 // notePart is a review comment a forge note holds.
 type notePart struct {
 	kind, extID, path, body string
@@ -252,19 +278,28 @@ type notePart struct {
 // posted is read as a relay: anyone can type one (WP-459); and a bot's
 // marker counts only from an account Waypoint posts as (ours, WP-934).
 func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
-	one := []notePart{{kind: n.Kind, extID: n.ID, body: n.Body, bot: isBotLogin(n.Author) || ours.botText(n.Author, n.Body)}}
+	return notePartsFor(n, whole, mirror, ours, validTrustedRelayedReviewBot)
+}
+
+// notePartsFor splits a PR note like noteParts, classifying relayed bot
+// identity via trustedBot (never from a bot-like mirror transport login or
+// untrusted *-bot logins).
+func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot func(string) bool) []notePart {
+	fromMirror := mirror != "" && strings.EqualFold(strings.TrimSpace(n.Author), strings.TrimSpace(mirror))
+	oneBot := !fromMirror && (isBotLogin(n.Author) || ours.botText(n.Author, n.Body))
+	one := []notePart{{kind: n.Kind, extID: n.ID, body: n.Body, bot: oneBot}}
 	if whole && !cutInPacket(n.Body) {
 		return one
 	}
 	r, ok := parseRelay(n.Body)
-	if !ok || mirror == "" || !strings.EqualFold(n.Author, mirror) {
+	if !ok || !fromMirror {
 		if statusOnly(n.Body, -1) {
 			return nil
 		}
 		return one
 	}
-	bot := isBotLogin(r.author)
-	one[0].bot = one[0].bot || bot
+	bot := trustedBot != nil && trustedBot(r.author)
+	one[0].bot = bot
 	one[0].relayAuthor = r.author
 	switch {
 	case r.verb == "approved" || r.verb == "dismissed":
@@ -281,11 +316,12 @@ func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
 			one[0].relayID = r.finding
 		}
 		return one
-	case !bot:
-		// Only verified review bots (e.g. coderabbitai[bot]) have their
-		// mirrored review bodies split into per-line relayed findings with
-		// finding IDs; non-bot reviews stay a single comment without body-
-		// parsed relayIDs or paths (WP-2707).
+	case !bot || r.markKind != "review" || (r.verb != "reviewed" && r.verb != "requested changes"):
+		// Only verified review bots (e.g. coderabbitai[bot]) posting mirrored
+		// reviews (markKind=="review") have their bodies split into per-line
+		// relayed findings with finding IDs; non-bot reviews and non-review
+		// comments stay a single comment without body-parsed relayIDs or paths
+		// (WP-2707, audit 5780.3).
 		if statusOnly(r.text, -1) {
 			return nil
 		}
@@ -296,12 +332,17 @@ func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
 	if !statusOnly(head, len(lines)) {
 		out = append(out, notePart{kind: n.Kind, extID: n.ID, body: r.header + "\n\n" + head, bot: bot, relayAuthor: r.author})
 	}
-	places, seen := map[string]int{}, map[string]int{}
+	places, seen, seenFinding := map[string]int{}, map[string]int{}, map[string]bool{}
 	for _, l := range lines {
 		places[l.place]++
 	}
 	for i := range lines {
-		lines[i].finding, lines[i].text = cutFindingAtStart(lines[i].text, r.markMirror, "")
+		fid, rest := cutFindingImmediate(lines[i].rawText, r.markMirror)
+		if fid != "" && !seenFinding[fid] {
+			seenFinding[fid] = true
+			lines[i].finding = fid
+		}
+		lines[i].text = rest
 	}
 	for _, l := range lines {
 		id := relayedID(n.ID, l.place)
@@ -325,53 +366,120 @@ func cutInPacket(body string) bool {
 }
 
 type relayLine struct {
-	place, path, text string
-	line              int
-	finding           string
+	place, path, text, rawText string
+	line                       int
+	finding                    string
+}
+
+// fenceRun reports a CommonMark fenced code block opener/closer (up to 3
+// leading spaces followed by >=3 backticks or tildes).
+func fenceRun(line string) (ch byte, n int, info string) {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
+		return 0, 0, ""
+	}
+	ch = line[i]
+	j := i
+	for j < len(line) && line[j] == ch {
+		j++
+	}
+	if j-i < 3 {
+		return 0, 0, ""
+	}
+	rest := strings.TrimSpace(line[j:])
+	if ch == '`' && strings.ContainsRune(rest, '`') {
+		return 0, 0, ""
+	}
+	return ch, j - i, rest
 }
 
 // splitRelayLines parts a copied review's text into its own text and the
-// inline comments a mirror put beneath it. Matches whose path fails
-// validRelayPath are rejected and never split into relayed findings (WP-2707).
+// inline comments a mirror put beneath it. Only top-level Markdown headers
+// (outside fenced code blocks and <details> blocks, at start of text or after
+// a blank line) whose path passes validRelayPath are split (WP-2707, audit 5780.3).
 func splitRelayLines(text string) (string, []relayLine) {
-	rawLocs := relayLineRE.FindAllStringSubmatchIndex(text, -1)
-	if rawLocs == nil {
-		return text, nil
-	}
 	type validLoc struct {
-		loc   []int
-		place string
-		path  string
-		line  int
+		start, end int
+		place      string
+		path       string
+		line       int
 	}
 	var locs []validLoc
-	for _, loc := range rawLocs {
-		place := text[loc[2]:loc[3]]
-		p := relayPlaceRE.FindStringSubmatch(place)
-		if p == nil || !validRelayPath(p[1]) {
+	var fenceCh byte
+	fenceLen := 0
+	detailsDepth := 0
+	prevBlank := true
+
+	pos := 0
+	for pos < len(text) {
+		nl := strings.IndexByte(text[pos:], '\n')
+		var lineEnd, nextPos int
+		if nl < 0 {
+			lineEnd = len(text)
+			nextPos = len(text)
+		} else {
+			lineEnd = pos + nl
+			nextPos = lineEnd + 1
+		}
+		line := strings.TrimSuffix(text[pos:lineEnd], "\r")
+
+		if fenceCh != 0 {
+			ch, n, info := fenceRun(line)
+			if ch == fenceCh && n >= fenceLen && info == "" {
+				fenceCh, fenceLen = 0, 0
+			}
+			prevBlank = false
+			pos = nextPos
 			continue
 		}
-		ln := 0
-		if p[3] == "" {
-			ln, _ = strconv.Atoi(p[2])
+		if ch, n, _ := fenceRun(line); ch != 0 {
+			fenceCh, fenceLen = ch, n
+			prevBlank = false
+			pos = nextPos
+			continue
 		}
-		locs = append(locs, validLoc{loc: loc, place: place, path: p[1], line: ln})
+
+		// Track <details> / </details> nesting outside fenced code blocks so
+		// quoted prompts/diffs inside collapsible blocks cannot inject sections.
+		lower := strings.ToLower(line)
+		opens := strings.Count(lower, "<details")
+		closes := strings.Count(lower, "</details>")
+		if detailsDepth == 0 && opens == 0 && prevBlank {
+			if m := relayLineRE.FindStringSubmatchIndex(line); m != nil && m[0] == 0 && m[1] == len(line) {
+				place := line[m[2]:m[3]]
+				if p := relayPlaceRE.FindStringSubmatch(place); p != nil && validRelayPath(p[1]) {
+					ln := 0
+					if p[3] == "" {
+						ln, _ = strconv.Atoi(p[2])
+					}
+					locs = append(locs, validLoc{start: pos, end: lineEnd, place: place, path: p[1], line: ln})
+				}
+			}
+		}
+		detailsDepth = max(0, detailsDepth+opens-closes)
+		prevBlank = strings.TrimSpace(line) == ""
+		pos = nextPos
 	}
 	if len(locs) == 0 {
 		return text, nil
 	}
-	head := strings.TrimSpace(text[:locs[0].loc[0]])
+	head := strings.TrimSpace(text[:locs[0].start])
 	out := make([]relayLine, 0, len(locs))
 	for i, vl := range locs {
 		end := len(text)
 		if i+1 < len(locs) {
-			end = locs[i+1].loc[0]
+			end = locs[i+1].start
 		}
+		raw := text[vl.end:end]
 		out = append(out, relayLine{
-			place: vl.place,
-			path:  vl.path,
-			line:  vl.line,
-			text:  strings.TrimSpace(text[vl.loc[1]:end]),
+			place:   vl.place,
+			path:    vl.path,
+			line:    vl.line,
+			rawText: raw,
+			text:    strings.TrimSpace(raw),
 		})
 	}
 	return head, out

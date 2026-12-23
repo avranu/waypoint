@@ -70,22 +70,28 @@ func (s *Service) tokenLogin(ctx context.Context, f *Forge, bot bool) string {
 		return ""
 	}
 	key := tokenLoginKey{f.ID, bot}
+	var prevLogin string
 	if v, ok := s.botLogins.Load(key); ok {
-		if b := v.(botLogin); b.token == tf.token && (s.now().Sub(b.at) < time.Hour || (b.login != "" && s.now().Sub(b.at) < 24*time.Hour)) {
-			return b.login
+		if b := v.(botLogin); b.token == tf.token {
+			if s.now().Sub(b.at) < time.Hour || (b.login != "" && s.now().Sub(b.at) < 24*time.Hour) {
+				return b.login
+			}
+			prevLogin = b.login
 		}
 	}
 	who, ok := s.Forges.(ForgeWhoAmI)
 	if !ok {
-		return ""
+		return prevLogin
 	}
 	login, err := who.TokenLogin(ctx, tf)
 	if err != nil {
 		s.log.WarnContext(ctx, "read the account of a forge token", "forge", f.Name, "bot", bot, "err", err)
 		if ctx.Err() == nil {
-			s.botLogins.Store(key, botLogin{token: tf.token, at: s.now()})
+			// Preserve a previously verified login for the same token across
+			// transient TokenLogin failures (audit 5780.6).
+			s.botLogins.Store(key, botLogin{token: tf.token, login: prevLogin, at: s.now()})
 		}
-		return ""
+		return prevLogin
 	}
 	s.botLogins.Store(key, botLogin{token: tf.token, login: login, at: s.now()})
 	return login
@@ -100,18 +106,22 @@ func (s *Service) tokenLogin(ctx context.Context, f *Forge, bot bool) string {
 type posters struct {
 	logins []string
 	mirror string
+	ids    map[string]bool
 }
 
 // waypointPosters are the accounts Waypoint posts as on f; none on a forge
 // with no token, where it posts nothing. A token whose account can't be read
-// adds no login, so its posts count as a person's: a marker is never trusted
-// from an account not known to be Waypoint's. The forge's MirrorAccount is
-// always excluded: it is a relay transport, never a Waypoint author (WP-2707).
+// falls back only to DB-verified bot_findings authors on the same forge (never
+// arbitrary authors); unknown accounts still count as a person's. The forge's
+// MirrorAccount is always excluded: it is a relay transport, never a Waypoint
+// author (WP-2707, audit 5780.6).
 func (s *Service) waypointPosters(ctx context.Context, f *Forge) posters {
 	var p posters
-	if f != nil {
-		p.mirror = strings.TrimSpace(f.MirrorAccount)
+	if f == nil {
+		return p
 	}
+	p.mirror = strings.TrimSpace(f.MirrorAccount)
+	hasToken := f.token != "" || f.botToken != ""
 	for _, bot := range []bool{false, true} {
 		if (bot && f.botToken == "") || (!bot && f.token == "") {
 			continue
@@ -120,7 +130,44 @@ func (s *Service) waypointPosters(ctx context.Context, f *Forge) posters {
 			p.logins = append(p.logins, l)
 		}
 	}
+	if len(p.logins) == 0 && hasToken && f.ID != 0 && s != nil && s.db != nil {
+		if rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT rc.author FROM review_comments rc
+			JOIN pull_requests pr ON pr.id = rc.pr_id
+			WHERE pr.forge_id = ? AND rc.finding_id IS NOT NULL AND rc.author != ''
+			LIMIT 5`, f.ID); err == nil {
+			for rows.Next() {
+				var l string
+				if rows.Scan(&l) == nil && l != "" && !isMirrorAccount(f, l) {
+					p.logins = append(p.logins, l)
+				}
+			}
+			rows.Close()
+		}
+	}
 	return p
+}
+
+// withLogin returns a copy of p that also trusts login (unless empty or the
+// forge's mirror account).
+func (p posters) withLogin(login string) posters {
+	l := strings.TrimSpace(login)
+	if l == "" || (p.mirror != "" && strings.EqualFold(l, p.mirror)) || p.ours(l) {
+		return p
+	}
+	out := p
+	out.logins = append(slices.Clone(p.logins), l)
+	return out
+}
+
+// withOwnIDs returns a copy of p carrying DB-recorded forge comment IDs that
+// Waypoint itself posted (audit 5780.6).
+func (p posters) withOwnIDs(ids map[string]bool) posters {
+	if len(ids) == 0 {
+		return p
+	}
+	out := p
+	out.ids = ids
+	return out
 }
 
 // ours says whether author is an account Waypoint posts as (and never the
@@ -136,6 +183,16 @@ func (p posters) ours(author string) bool {
 	return slices.ContainsFunc(p.logins, func(l string) bool { return strings.EqualFold(l, a) })
 }
 
+// isOwn reports whether a comment with forge comment ID id and author was
+// posted by Waypoint (verified by poster login or DB-recorded own comment ID;
+// audit 5780.6).
+func (p posters) isOwn(id, author string) bool {
+	if p.ours(author) {
+		return true
+	}
+	return id != "" && p.ids[id]
+}
+
 // botText says whether a bot wrote body, by its marker (isBotText), and an
 // account Waypoint posts as posted it.
 func (p posters) botText(author, body string) bool {
@@ -146,4 +203,10 @@ func (p posters) botText(author, body string) bool {
 // AND was posted by one of Waypoint's own non-mirror accounts (WP-2707).
 func (p posters) waypointText(author, body string) bool {
 	return isWaypointText(body) && p.ours(author)
+}
+
+// waypointComment says whether a comment carries a Waypoint marker AND was
+// posted by Waypoint (by poster login or DB-recorded own comment ID).
+func (p posters) waypointComment(id, author, body string) bool {
+	return isWaypointText(body) && p.isOwn(id, author)
 }

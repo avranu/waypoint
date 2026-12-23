@@ -496,6 +496,7 @@ func TestWeeklyReviewIntoAPullRequest(t *testing.T) {
 	ae.gate("P2")
 	ae.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
 	ae.llm.answers["openllms/free"] = noFindings
+	ae.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
 	card := ae.addAuto(ae.p, "Weekly code review into a PR", templateRule(t, "Weekly code review into a PR"))
 	if card.Runners == nil || card.Runners.Owner.ID != ae.admin.User.ID || card.Runners.Online != 1 {
 		t.Fatalf("the card should say whose runners it uses: %+v", card.Runners)

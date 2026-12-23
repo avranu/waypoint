@@ -145,6 +145,7 @@ func (v *prVoice) authorOutsideErr(ctx context.Context, q queryer, forgeAuthor, 
 type heldPR struct {
 	externalID, kind  string
 	author, url, path string
+	relayedFrom       string
 	line              int
 	body              string
 }
@@ -163,11 +164,11 @@ func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldP
 		return "", false
 	}
 	now := s.nowMS()
-	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, url, path, line, body, body_hash, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, url = excluded.url, path = excluded.path,
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, path, line, body, body_hash, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, relayed_from = excluded.relayed_from, url = excluded.url, path = excluded.path,
 			line = excluded.line, body = excluded.body, body_hash = excluded.body_hash, state = 'held', decided_by = NULL, updated_at = excluded.updated_at
-		WHERE outside_pr_text.body_hash != excluded.body_hash`,
-		prID, h.externalID, h.kind, h.author, h.url, h.path, h.line, clipText(strings.TrimSpace(h.body), 20000), hash, now, now); err != nil {
+		WHERE outside_pr_text.body_hash != excluded.body_hash OR outside_pr_text.relayed_from != excluded.relayed_from`,
+		prID, h.externalID, h.kind, h.author, h.relayedFrom, h.url, h.path, h.line, clipText(strings.TrimSpace(h.body), 20000), hash, now, now); err != nil {
 		s.log.WarnContext(ctx, "hold text from outside", "pr", prID, "err", err)
 	}
 	return "", false
@@ -273,7 +274,7 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(screenBotTextRules(c.Body)) > 0
 			if res.Outside || botFlagged {
 				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
-					url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
+					relayedFrom: res.SourceKind, url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
 				if !ok {
 					if botFlagged {
 						s.log.WarnContext(ctx, "relayed/bot review comment held by safety screen", "pr", pr.ID, "author", res.Author, "comment", c.ID)
@@ -292,8 +293,19 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 					// A mirror may resolve ONLY a trusted review bot's own
 					// relayed thread (e.g. coderabbitai[bot]), never Waypoint's
 					// finding threads or another reviewer's thread (WP-2705).
-					if !isMirrorAccount(f, origRoot.Author) || !v.screenComment(ctx, s.db.R, origRoot.Author, origRoot.Body, true).TrustedBot {
+					if !isMirrorAccount(f, origRoot.Author) {
 						t.Resolved, t.ResolvedBy = false, ""
+					} else {
+						res, err := s.screenForgeContentErr(ctx, s.db.R, f, origRoot.Author, origRoot.Body, relayContentComment, true)
+						switch {
+						case err != nil:
+							if readFault(err) {
+								s.log.WarnContext(ctx, "read who resolved a mirrored review thread", "forge", forgeLogID(f), "err", err)
+							}
+							t.Resolved, t.ResolvedBy, t.resolveUnchecked = false, "", true
+						case !res.TrustedBot:
+							t.Resolved, t.ResolvedBy = false, ""
+						}
 					}
 				} else {
 					kind, _, err := s.forgeAccountErr(ctx, s.db.R, f, t.ResolvedBy)
@@ -328,7 +340,7 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(screenBotTextRules(n.Body)) > 0
 			if res.Outside || botFlagged {
 				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
-					author: res.Author, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
+					author: res.Author, relayedFrom: res.SourceKind, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
 				if !ok {
 					if botFlagged {
 						s.log.WarnContext(ctx, "relayed/bot review note held by safety screen", "pr", pr.ID, "author", res.Author, "note", n.ID)
@@ -995,7 +1007,7 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 			}
 			releasedIDs = append(releasedIDs, c.id)
 		}
-		_, err = t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held'
+		_, err = t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held' AND relayed_from = ''
 			AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID)
 		return err
 	}); err != nil {

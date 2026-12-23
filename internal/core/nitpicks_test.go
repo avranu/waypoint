@@ -328,6 +328,7 @@ func TestNitpicksTrustOnlyKnownBots(t *testing.T) {
 	}{
 		{"GitHub app", relay("coderabbitai[bot]", "_🔵 Trivial_\n\nRename it.", false), true, true},
 		{"a login named like a bot", relay("helper-bot", "Rename it.", false), false, false},
+		{"a login named like a bot with bot flag", relay("helper-bot", "Rename it.", true), true, false},
 		{"a bot's marker in a stranger's text", relay("mallory", "<!-- llm-review -->\nRename it.", true), true, false},
 		{"a bot's marker in a person-only login's text", relay("robin-gh", "<!-- llm-review -->\nRename it.", true), true, false},
 		{"a bot's marker from a login agents write as", relay("robin-agents", "<!-- llm-review -->\nRename it.", true), true, true},

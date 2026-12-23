@@ -391,13 +391,14 @@ type rcIn struct {
 
 // isReviewComment says whether a comment on pr is one someone has to deal
 // with (see the file comment). Waypoint's own non-finding comments are skipped
-// only when authored by a verified Waypoint poster account (WP-2707).
-func isReviewComment(pr *PullRequest, author, body, kind, state string, ours posters) bool {
+// only when authored by a verified Waypoint poster account or matching a
+// DB-recorded Waypoint comment ID (WP-2707, audit 5780.6).
+func isReviewComment(pr *PullRequest, extID, author, body, kind, state string, ours posters) bool {
 	b := strings.TrimSpace(body)
 	switch {
 	case b == "", strings.EqualFold(author, pr.Author) && author != "":
 		return false
-	case ours.waypointText(author, b) && !strings.Contains(b, "<!-- waypoint-finding"):
+	case ours.waypointComment(extID, author, b) && !strings.Contains(b, "<!-- waypoint-finding"):
 		return false
 	case strings.HasPrefix(strings.ToLower(b), "@waypoint"):
 		return false
@@ -405,6 +406,26 @@ func isReviewComment(pr *PullRequest, author, body, kind, state string, ours pos
 		return false
 	}
 	return true
+}
+
+// ownReplyIDs returns the forge comment/reply IDs that Waypoint itself
+// recorded posting on prID (own_comments plus review_comments.reply_id),
+// allowing duplicate-reply suppression and own-comment detection to succeed
+// even when forge TokenLogin is unavailable (audit 5780.6).
+func (s *Service) ownReplyIDs(ctx context.Context, prID int64) map[string]bool {
+	out := s.ownCommentIDs(ctx, prID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT reply_id FROM review_comments WHERE pr_id = ? AND reply_id NOT IN ('', 'existing')`, prID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // commentURL links to a comment where the forge gave no link.
@@ -437,7 +458,8 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	if err != nil {
 		return 0, err
 	}
-	ours := s.waypointPosters(ctx, f)
+	own := s.ownReplyIDs(ctx, pr.ID)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(own)
 	var in []rcIn
 	var seq uint64 // which read of the forge this is
 	if th, ok := s.Forges.(ForgeThreads); ok {
@@ -448,10 +470,10 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		}
 		for _, t := range s.screenThreads(ctx, f, pr, threads) {
 			for _, c := range t.Comments {
-				if !isReviewComment(pr, c.Author, c.Body, "inline", "", ours) {
+				if !isReviewComment(pr, c.ID, c.Author, c.Body, "inline", "", ours) {
 					continue
 				}
-				bot := isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
+				var bot bool
 				var relayID, relayAuthor string
 				if isMirrorAccount(f, c.Author) {
 					if r, ok := parseRelay(c.Body); ok {
@@ -461,6 +483,8 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 							relayID = r.finding
 						}
 					}
+				} else {
+					bot = isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
 				}
 				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
 					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
@@ -492,9 +516,8 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				}
 			}
 		}
-		own := s.ownCommentIDs(ctx, pr.ID)
 		for _, n := range s.screenNotes(ctx, f, pr, notes) {
-			if !isReviewComment(pr, n.Author, n.Body, n.Kind, n.State, ours) {
+			if !isReviewComment(pr, n.ID, n.Author, n.Body, n.Kind, n.State, ours) {
 				continue
 			}
 			// What Waypoint posted itself, by id; the exact text of its
@@ -508,8 +531,10 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				noteTime = n.UpdatedAt
 			}
 			s.maybeNoteCodeRabbitRateLimit(ctx, f, pr.ID, n.Author, n.Body, noteTime)
-			for _, p := range noteParts(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours) {
-				if !isReviewComment(pr, n.Author, p.body, p.kind, n.State, ours) {
+			for _, p := range notePartsFor(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours, func(login string) bool {
+				return s.isTrustedRelayedReviewBot(ctx, s.db.R, login)
+			}) {
+				if !isReviewComment(pr, p.extID, n.Author, p.body, p.kind, n.State, ours) {
 					continue
 				}
 				in = append(in, rcIn{kind: p.kind, extID: p.extID, author: n.Author, path: p.path, line: p.line, sha: n.SHA, body: p.body,
@@ -630,10 +655,9 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			err := t.QueryRowContext(ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, url,
 				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(pr_id, kind, ext_id) DO UPDATE SET thread_id = excluded.thread_id, finding_id = coalesce(excluded.finding_id, finding_id),
-				path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
+				bot = excluded.bot, path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
 				resolved = excluded.resolved, updated_at = max(updated_at, excluded.updated_at), gone_at = NULL,
-				relay_id = CASE WHEN excluded.relay_id != '' THEN excluded.relay_id ELSE relay_id END,
-				relay_author = CASE WHEN excluded.relay_author != '' THEN excluded.relay_author ELSE relay_author END
+				relay_id = excluded.relay_id, relay_author = excluded.relay_author
 				RETURNING id`, pr.ID, c.kind, c.extID, c.threadID, finding, c.author, c.bot, c.path, line, c.sha, body, c.url,
 				c.outdated, c.resolved, orMS(c.at, now), orMS(c.updated, now), now, c.relayID, c.relayAuthor).Scan(&id)
 			if err != nil {
@@ -839,7 +863,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		return
 	}
 	bot := botForge(f)
-	ours := s.waypointPosters(ctx, f)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	var threads []ReviewThread
 	if th, ok := s.Forges.(ForgeThreads); ok {
 		if ts, err := th.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
@@ -1501,7 +1525,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 		if err != nil {
 			continue
 		}
-		ours := s.waypointPosters(ctx, f)
+		ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 		var batch []ThreadReply
 		var grouped [][]*PRReviewComment
 		threadSlot := map[string]int{}
