@@ -586,6 +586,86 @@ func spanOverlap(a, b, c, d int64) float64 {
 
 func round1(v float64) float64 { return math.Round(v*10) / 10 }
 
+// stripModelContext removes a trailing Claude Code context suffix (e.g. "[1m]").
+func stripModelContext(s string) string {
+	base, _, _ := strings.Cut(strings.TrimSpace(s), "[")
+	return base
+}
+
+// claudeModelMatches reports whether a usage_hours canonical Claude model id
+// (e.g. "claude-opus-5-5" or "claude-opus-5-5-20260501") matches a runner job's
+// configured or escalated Claude model string (a pinned id like
+// "claude-opus-5-5[1m]" or a bare family alias like "opus", "opus[1m]").
+// Pinned version ids match strictly (allowing only a dated suffix after "-"),
+// so distinct versions such as claude-opus-5-5 and claude-opus-5-6 never collide.
+func claudeModelMatches(usageModel, jobModel string) bool {
+	jm := strings.ToLower(stripModelContext(jobModel))
+	if jm == "" {
+		return false
+	}
+	um := strings.ToLower(stripModelContext(usageModel))
+	if um == "" {
+		return false
+	}
+	if um == jm || strings.HasPrefix(um, jm+"-") {
+		return true
+	}
+	if slices.Contains(fanoutFamilies, jm) {
+		return modelFamily(um) == jm
+	}
+	return false
+}
+
+// raisedExcludedCost returns how much of the aggregated cost for a single
+// (session, hour, model) bucket belongs to claim-time escalated main-driver
+// jobs overlapping hour (WP-2405, WP-2723). Helper sessions are never excluded.
+// Jobs match model via claudeModelMatches; when both ordinary and escalated
+// main-driver jobs match the exact same (session, hour, model), ordinary
+// reported spend is kept first so lagging uploads or zero-cost escalated jobs
+// neither wipe ordinary spend nor leak failed escalated spend.
+func raisedExcludedCost(session string, list []guardJob, hour int64, model string, cost float64) float64 {
+	hourEnd := hour + time.Hour.Milliseconds()
+	hasEscalated := false
+	hasOrdinary := false
+	escCap := 0.0
+	ordCap := 0.0
+	for _, j := range list {
+		if slices.Contains(j.helperSessions, session) {
+			continue
+		}
+		end := max(j.end, j.start+1)
+		ov := spanOverlap(hour, hourEnd, j.start, end)
+		if ov <= 0 {
+			continue
+		}
+		mainShare := max(j.cost-j.helperCost, 0) * ov / float64(end-j.start)
+		if j.escalatedModel == "" {
+			if j.model == "" || claudeModelMatches(model, j.model) {
+				hasOrdinary = true
+				ordCap += mainShare
+			}
+			continue
+		}
+		if claudeModelMatches(model, j.escalatedModel) {
+			hasEscalated = true
+			escCap += mainShare
+		}
+	}
+	if !hasEscalated {
+		return 0
+	}
+	if !hasOrdinary {
+		return cost
+	}
+	if ordCap > 0 {
+		return cost - min(cost, ordCap)
+	}
+	if escCap > 0 {
+		return min(cost, escCap)
+	}
+	return 0
+}
+
 // guardSpending is the person's usage per hour from first to before, at list
 // price, and, in the window [from, to), how much of it was automation's, by
 // source.
@@ -636,7 +716,7 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	if err != nil {
 		return nil, err
 	}
-	sessHours := map[string]float64{}
+	sessHoursByModel := map[string]map[string]float64{}
 	for start := 0; start < len(sessKeys); start += 500 {
 		chunk := sessKeys[start:min(start+500, len(sessKeys))]
 		qargs := make([]any, 0, 1+len(chunk))
@@ -661,7 +741,10 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 				continue
 			}
 			if p, ok := book.find(model); ok {
-				sessHours[sess] += p.Cost(in, outT, cw5, cw1, cr)
+				if sessHoursByModel[sess] == nil {
+					sessHoursByModel[sess] = map[string]float64{}
+				}
+				sessHoursByModel[sess][model] += p.Cost(in, outT, cw5, cw1, cr)
 			}
 		}
 		if err := mrows.Close(); err != nil {
@@ -673,22 +756,107 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	}
 	// helperCost is the part of it that helper sessions' hours cover, so what is
 	// left over is told apart as the helpers' or the main driver's below.
+	// Allocate session hours model-aware (ordinary matching jobs first, then
+	// escalated matching jobs, then remaining unmatched/helper jobs) so the
+	// uncovered j.cost fallback stays consistent with raisedExcludedCost even
+	// when ordinary and escalated jobs share a session in any chronological order
+	// or run distinct Claude versions (WP-2723).
 	sessCost, helperCost := map[int64]float64{}, map[int64]float64{}
+	mainCovered := map[int64]float64{}
 	for _, sess := range sessKeys {
-		rem := sessHours[sess]
-		if rem <= 0 {
+		byModel := sessHoursByModel[sess]
+		if len(byModel) == 0 {
 			continue
 		}
-		for _, j := range bySess[sess] {
-			need := max(j.cost-sessCost[j.id], 0)
-			covered := min(need, rem)
-			sessCost[j.id] += covered
-			if slices.Contains(j.helperSessions, sess) {
-				helperCost[j.id] += covered
-			}
-			rem -= covered
+		models := make([]string, 0, len(byModel))
+		for m := range byModel {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		remByModel := make(map[string]float64, len(byModel))
+		for m, c := range byModel {
+			remByModel[m] = c
+		}
+		escCoveredModel := map[string][]guardJob{}
+		// Pass 1: ordinary main-driver jobs matching each usage model.
+		for _, model := range models {
+			rem := remByModel[model]
 			if rem <= 0 {
-				break
+				continue
+			}
+			for _, j := range bySess[sess] {
+				if slices.Contains(j.helperSessions, sess) || j.escalatedModel != "" || !claudeModelMatches(model, j.model) {
+					continue
+				}
+				need := max(max(j.cost-j.helperCost, 0)-mainCovered[j.id], 0)
+				covered := min(need, rem)
+				mainCovered[j.id] += covered
+				sessCost[j.id] += covered
+				rem -= covered
+				if rem <= 0 {
+					break
+				}
+			}
+			remByModel[model] = rem
+		}
+		// Pass 2: escalated main-driver jobs matching each usage model.
+		for _, model := range models {
+			rem := remByModel[model]
+			if rem <= 0 {
+				continue
+			}
+			for _, j := range bySess[sess] {
+				if slices.Contains(j.helperSessions, sess) || j.escalatedModel == "" || !claudeModelMatches(model, j.escalatedModel) {
+					continue
+				}
+				need := max(max(j.cost-j.helperCost, 0)-mainCovered[j.id], 0)
+				covered := min(need, rem)
+				if covered > 0 {
+					escCoveredModel[model] = append(escCoveredModel[model], j)
+				}
+				mainCovered[j.id] += covered
+				sessCost[j.id] += covered
+				rem -= covered
+				if rem <= 0 {
+					break
+				}
+			}
+			remByModel[model] = rem
+		}
+		// Pass 3: remaining unmatched hours (helper sessions, legacy jobs with
+		// empty model, or cross-model subagents). Never credit leftover hours
+		// from an escalated model to an ordinary job whose explicit model
+		// didn't match it when an escalated job that covered that model shares
+		// an hour bucket with the ordinary job.
+		hourMS := time.Hour.Milliseconds()
+		sharesHour := func(a, b guardJob) bool {
+			aStart := a.start - a.start%hourMS
+			aEnd := max(a.end, a.start+1)
+			bStart := b.start - b.start%hourMS
+			bEnd := max(b.end, b.start+1)
+			return aStart < bEnd && bStart < aEnd
+		}
+		for _, model := range models {
+			rem := remByModel[model]
+			if rem <= 0 {
+				continue
+			}
+			for _, j := range bySess[sess] {
+				isHelper := slices.Contains(j.helperSessions, sess)
+				if !isHelper && j.escalatedModel == "" && j.model != "" && !claudeModelMatches(model, j.model) &&
+					slices.ContainsFunc(escCoveredModel[model], func(ej guardJob) bool { return sharesHour(j, ej) }) {
+					continue
+				}
+				need := max(j.cost-sessCost[j.id], 0)
+				covered := min(need, rem)
+				sessCost[j.id] += covered
+				if isHelper {
+					helperCost[j.id] += covered
+				}
+				rem -= covered
+				if rem <= 0 {
+					break
+				}
 			}
 		}
 	}
@@ -703,79 +871,6 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		}
 		return id
 	}
-	// raisedExcludedCost returns how much of cost in (session, hour, model) is
-	// attributable to claim-time escalated main-driver jobs of model's family
-	// overlapping hour (WP-2405, WP-2723). Helper sessions are never excluded.
-	// When no ordinary job of the same model family overlaps the session-hour,
-	// all rows of the escalated family are excluded. When an ordinary same-family
-	// job also overlaps, ordinary reported spend is protected first (or exclusion
-	// is bounded by escalated reported cost) so ordinary spend stays in the
-	// 28-day baseline even if usage_hours lag or an escalated job reported $0.
-	type escCapKey struct {
-		session string
-		hour    int64
-		family  string
-	}
-	ordKeepLeft := map[escCapKey]float64{}
-	ordKeepInit := map[escCapKey]bool{}
-	escCapLeft := map[escCapKey]float64{}
-	escCapInit := map[escCapKey]bool{}
-	raisedExcludedCost := func(session string, list []guardJob, hour int64, model string, cost float64) float64 {
-		fam := modelFamily(model)
-		hourEnd := hour + time.Hour.Milliseconds()
-		hasEscalated := false
-		hasSameFamilyOrdinary := false
-		escCap := 0.0
-		ordCap := 0.0
-		for _, j := range list {
-			if slices.Contains(j.helperSessions, session) {
-				continue
-			}
-			end := max(j.end, j.start+1)
-			ov := spanOverlap(hour, hourEnd, j.start, end)
-			if ov <= 0 {
-				continue
-			}
-			mainShare := max(j.cost-j.helperCost, 0) * ov / float64(end-j.start)
-			if j.escalatedModel == "" {
-				if j.model == "" || modelFamily(j.model) == fam {
-					hasSameFamilyOrdinary = true
-					ordCap += mainShare
-				}
-				continue
-			}
-			if modelFamily(j.escalatedModel) == fam {
-				hasEscalated = true
-				escCap += mainShare
-			}
-		}
-		if !hasEscalated {
-			return 0
-		}
-		if !hasSameFamilyOrdinary {
-			return cost
-		}
-		if escCap <= 0 {
-			return 0
-		}
-		k := escCapKey{session: session, hour: hour, family: fam}
-		if ordCap > 0 {
-			if !ordKeepInit[k] {
-				ordKeepLeft[k] = ordCap
-				ordKeepInit[k] = true
-			}
-			kept := min(cost, ordKeepLeft[k])
-			ordKeepLeft[k] = max(ordKeepLeft[k]-kept, 0)
-			return cost - kept
-		}
-		if !escCapInit[k] {
-			escCapLeft[k] = escCap
-			escCapInit[k] = true
-		}
-		excluded := min(cost, escCapLeft[k])
-		escCapLeft[k] = max(escCapLeft[k]-excluded, 0)
-		return excluded
-	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
 	if err != nil {
@@ -787,7 +882,13 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		cost  float64
 		model string
 	}
+	type jobModelHourKey struct {
+		session string
+		hour    int64
+		model   string
+	}
 	bySession := map[sessKey][]sessHour{}
+	jobModelHours := map[jobModelHourKey]float64{}
 	for rows.Next() {
 		var hour, in, outT, cw5, cw1, cr int64
 		var machine, session, model string
@@ -826,21 +927,10 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			key := fmt.Sprintf("job:%d", id)
 			g.sources[key] += cost
 			if hour >= from && hour < to {
-				// Inside the window it is also a session and a model of
-				// automation's, as the CLI sessions below are (guardBaseline
-				// reads both). Claim-time escalated Claude model rows keep
-				// their dollar spend in g.auto/g.sources for daily checks, while
-				// guardBaseline excludes only the escalated share from hour,
-				// session, and model baselines; ordinary spend in the same
-				// session-hour (including same-family jobs) stays in.
-				if excluded := raisedExcludedCost(session, list, hour, model, cost); excluded > 0 {
-					g.addEscalated(key, excluded)
-					if rem := cost - excluded; rem > 1e-9 {
-						g.models[model] += rem
-					}
-				} else {
-					g.models[model] += cost
-				}
+				// Aggregate by (session, hour, model) before baseline
+				// escalation attribution so attribution is completely
+				// independent of SQL row order and multi-machine splits.
+				jobModelHours[jobModelHourKey{session: session, hour: hour, model: model}] += cost
 				if g.jobSessions == nil {
 					g.jobSessions = map[string]bool{}
 				}
@@ -858,6 +948,23 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
+	}
+	// Inside the window, runner-job hours also populate guardBaseline's session
+	// and model baselines. Claim-time escalated Claude model rows keep their
+	// dollar spend in g.auto/g.sources for daily checks, while guardBaseline
+	// excludes only the escalated share from hour, session, and model baselines.
+	for k, cost := range jobModelHours {
+		list := bySess[k.session]
+		g := get(k.hour)
+		key := fmt.Sprintf("job:%d", jobOf(list, k.hour))
+		if excluded := raisedExcludedCost(k.session, list, k.hour, k.model, cost); excluded > 0 {
+			g.addEscalated(key, excluded)
+			if rem := cost - excluded; rem > 1e-9 {
+				g.models[k.model] += rem
+			}
+		} else {
+			g.models[k.model] += cost
+		}
 	}
 	hourMS := time.Hour.Milliseconds()
 	for k, list := range bySession {

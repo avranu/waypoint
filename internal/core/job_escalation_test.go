@@ -1387,7 +1387,7 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 		// Neon sibling does NOT block Claude-family escalation.
 		other := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:claude", round), AuditQueued)
 		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
-			taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, other, claudeCLI, "fable")
+			taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, other, escalationTarget{cli: claudeCLI, model: testFableModel})
 			if err != nil {
 				return err
 			}
@@ -1477,7 +1477,7 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 				"done", 600, auditSource, gwSib, now.UnixMilli())
 			target3 := a.copyAudit(rv.ID, targetKey3, AuditQueued)
 			if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
-				taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, target3, assessorCLI, "gemini")
+				taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, target3, escalationTarget{cli: assessorCLI, model: assessorModel})
 				if err != nil {
 					return err
 				}
@@ -1539,7 +1539,7 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 		e.setClock(now)
 		enableNeonEscalation(t, e.s, e.admin, nil)
 		box := e.escalationBox("box")
-		target := escalationTarget{cli: assessorCLI, model: assessorModel, effort: assessorEffort, family: "gemini"}
+		target := escalationTarget{cli: assessorCLI, model: assessorModel, effort: assessorEffort}
 		for name, tc := range map[string]struct {
 			kind    string
 			confine bool
@@ -1592,4 +1592,430 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Covers the re-architected stateless baseline attribution in guardSpending
+// (Audit #5804.4, #5804.5, #5804.6):
+//  1. Distinct Claude versions in the same family (claude-opus-5-6 ordinary vs
+//     claude-opus-5-5 escalated) match strictly via claudeModelMatches and are
+//     independent of SQL row order (5804.5).
+//  2. Escalated-only uploaded hours (including list-price > cost_usd) do not
+//     leak escalated models into b.Models and keep ordinary cost_usd intact
+//     via model-aware sessCost (5804.4).
+//  3. Escalated job running before ordinary job on the same session and exact
+//     same model does not double-count ordinary spend (ordinary-first sessCost).
+//  4. Zero-cost failed escalated job that still uploaded usage_hours excludes
+//     its escalated spend above ordinary cost_usd (5804.6).
+//  5. Multi-machine usage_hours rows for the same (session, hour, model) are
+//     aggregated before raisedExcludedCost so ordCap is applied once.
+func TestEscalationBaselineOrderIndependentAndExactModels(t *testing.T) {
+	const (
+		opus55 = "claude-opus-5-5"
+		opus56 = "claude-opus-5-6"
+	)
+	insertHourMachine := func(t *testing.T, l *liveEnv, hour time.Time, machine, sess, model string, usd float64) {
+		t.Helper()
+		book, _, err := l.s.loadPrices(l.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, ok := book.find(model)
+		if !ok {
+			t.Fatalf("no price for %s", model)
+		}
+		out := int64(math.Round(usd / p.Cost(0, 1_000_000, 0, 0, 0) * 1_000_000))
+		l.exec(`INSERT INTO usage_hours(user_id, machine, hour, repo, model, kind, session, messages, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, ?, ?, 'acme/app', ?, 'main', ?, 1, 0, ?, 0, 0, 0)`,
+			l.me.User.ID, machine, hour.UnixMilli(), model, sess, out)
+	}
+
+	for _, order := range []string{"escalated-first", "ordinary-first"} {
+		t.Run("distinct versions in same family ("+order+")", func(t *testing.T) {
+			l := newLiveEnv(t)
+			active := inEscalationWindow
+			l.setClock(active)
+			hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+			ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus56, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+			raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+			l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				l.me.User.ID, JobAgent, "ord", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+			l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				l.me.User.ID, JobAgent, "esc", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(15*time.Minute).UnixMilli(), hour.Add(15*time.Minute).UnixMilli(), hour.Add(30*time.Minute).UnixMilli())
+			if order == "escalated-first" {
+				insertHourMachine(t, l, hour, "box", "sess-shared", opus55, 50)
+				insertHourMachine(t, l, hour, "box", "sess-shared", opus56, 10)
+			} else {
+				insertHourMachine(t, l, hour, "box", "sess-shared", opus56, 10)
+				insertHourMachine(t, l, hour, "box", "sess-shared", opus55, 50)
+			}
+			bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(bl.HourMax-10) > 0.05 || bl.Sessions != 1 {
+				t.Fatalf("HourMax=%v Sessions=%d, want 10 and 1", bl.HourMax, bl.Sessions)
+			}
+			if _, leaked := bl.Models[opus55]; leaked {
+				t.Fatalf("escalated %s leaked into baseline models: %+v", opus55, bl.Models)
+			}
+			if bl.Models[opus56] != 1 {
+				t.Fatalf("ordinary %s share = %v, want 1 (models=%+v)", opus56, bl.Models[opus56], bl.Models)
+			}
+		})
+	}
+
+	t.Run("escalated-only uploaded hours do not leak escalated model or drop ordinary cost", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus56, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "ord", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "esc", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(15*time.Minute).UnixMilli(), hour.Add(15*time.Minute).UnixMilli(), hour.Add(30*time.Minute).UnixMilli())
+		// Only escalated hours uploaded (even exceeding cost_usd by $10).
+		insertHourMachine(t, l, hour, "box", "sess-shared", opus55, 60)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, leaked := bl.Models[opus55]; leaked {
+			t.Fatalf("escalated %s leaked into baseline models: %+v", opus55, bl.Models)
+		}
+		if math.Abs(bl.HourMax-10) > 0.05 {
+			t.Fatalf("HourMax=%v, want 10 (ordinary job cost preserved, escalated hours excluded)", bl.HourMax)
+		}
+	})
+
+	t.Run("escalated job before ordinary job on same model does not double-count ordinary spend", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+		ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "esc", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "ord", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.Add(20*time.Minute).UnixMilli(), hour.Add(20*time.Minute).UnixMilli(), hour.Add(30*time.Minute).UnixMilli())
+		insertHourMachine(t, l, hour, "box", "sess-shared", opus55, 50)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(bl.HourMax-10) > 0.05 || bl.Sessions != 1 {
+			t.Fatalf("HourMax=%v Sessions=%d, want 10 and 1 (no double-counting)", bl.HourMax, bl.Sessions)
+		}
+	})
+
+	t.Run("zero-cost failed escalated job excludes its uploaded hours above ordinary cost", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "ord", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "esc", "claude", string(raisedIn), "failed", 600, babysitSource, `{"session_id":"sess-shared"}`, hour.Add(15*time.Minute).UnixMilli(), hour.Add(15*time.Minute).UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
+		// $10 ordinary + $50 uploaded by the failed zero-cost escalated job.
+		insertHourMachine(t, l, hour, "box", "sess-shared", opus55, 60)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(bl.HourMax-10) > 0.05 || bl.Sessions != 1 {
+			t.Fatalf("failed zero-cost escalated hours leaked: HourMax=%v Sessions=%d, want 10 and 1", bl.HourMax, bl.Sessions)
+		}
+	})
+
+	t.Run("multi-machine rows for same session-hour-model apply ordinary cap once", func(t *testing.T) {
+		l := newLiveEnv(t)
+		active := inEscalationWindow
+		l.setClock(active)
+		hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+		ordinaryIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, Prompt: "ord", Repo: "https://x.test/a/b.git"})
+		raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: opus55, EscalatedFrom: "sonnet", EscalatedReason: complexStrongRound, Prompt: "esc", Repo: "https://x.test/a/b.git"})
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "ord", "claude", string(ordinaryIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.me.User.ID, JobAgent, "esc", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(15*time.Minute).UnixMilli(), hour.Add(15*time.Minute).UnixMilli(), hour.Add(30*time.Minute).UnixMilli())
+		insertHourMachine(t, l, hour, "box-a", "sess-shared", opus55, 30)
+		insertHourMachine(t, l, hour, "box-b", "sess-shared", opus55, 30)
+		bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(bl.HourMax-10) > 0.05 {
+			t.Fatalf("multi-machine HourMax=%v, want 10 (ordCap applied once)", bl.HourMax)
+		}
+	})
+}
+
+// Antigravity Sonnet (a cross-CLI Claude-family target) must NOT be skipped
+// merely because an ordinary Claude CLI sibling is already running in the same
+// review round, while a second Antigravity Sonnet in the same round IS blocked
+// (Audit #5804.1 / #5763.2).
+func TestAntigravitySonnetEscalatesBesideClaudeSibling(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	now := inEscalationWindow
+	a.setClock(now)
+	on := true
+	target := "antigravity/claude-sonnet-5-5-high"
+	eff := "high"
+	setEscalation(t, a.s, a.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target, Effort: &eff})
+	box := a.escalationBox("agy-box", FeatureGatewayAudit)
+
+	round := a.highStakesRound()
+	for range 7 {
+		a.tick(10 * time.Minute)
+	}
+	a.s.Wait()
+	rv, err := a.s.roundReviewer(a.ctx, round)
+	if err != nil || rv == nil {
+		t.Fatalf("reviewer = %v, %v", rv, err)
+	}
+
+	const testRound = int64(777)
+	_, revKey, _ := roundAuditKeys(testRound)
+
+	// Running ordinary Claude reviewer sibling in the same round.
+	claudeRev := a.copyAudit(rv.ID, revKey, AuditRunning)
+	a.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		a.admin.User.ID, JobAudit, "claude rev", claudeCLI, mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git"}),
+		"running", 600, auditSource, claudeRev, now.UnixMilli())
+
+	// Claim a sibling complex Claude audit in the same round -> must escalate to Antigravity Sonnet.
+	sib1 := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:claude", testRound), AuditQueued)
+	raw := mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexAudit, Confine: true})
+	var job1ID int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+		a.admin.User.ID, JobAudit, "sib1", claudeCLI, raw, "running", 600, auditSource, sib1, now.UnixMilli()).Scan(&job1ID); err != nil {
+		t.Fatal(err)
+	}
+	var got1 AgentJob
+	var got1CLI string
+	if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+		out, cli, err := a.s.escalateClaim(a.ctx, tx, box, &claimedJob{id: job1ID, kind: JobAudit, sourceID: sib1, cli: claudeCLI, source: auditSource, input: raw})
+		if err != nil {
+			return err
+		}
+		got1CLI = cli
+		return json.Unmarshal([]byte(out), &got1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantModel(t, "antigravity sonnet beside ordinary claude sibling", got1, "claude-sonnet-5-5-high", "sonnet")
+	if got1CLI != assessorCLI {
+		t.Fatalf("cli = %q, want %q", got1CLI, assessorCLI)
+	}
+
+	// A second sibling in the same round while Antigravity Sonnet is already running must stay on Claude.
+	sib2 := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:other", testRound), AuditQueued)
+	var job2ID int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+		a.admin.User.ID, JobAudit, "sib2", claudeCLI, raw, "running", 600, auditSource, sib2, now.UnixMilli()).Scan(&job2ID); err != nil {
+		t.Fatal(err)
+	}
+	var got2 AgentJob
+	var got2CLI string
+	if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+		out, cli, err := a.s.escalateClaim(a.ctx, tx, box, &claimedJob{id: job2ID, kind: JobAudit, sourceID: sib2, cli: claudeCLI, source: auditSource, input: raw})
+		if err != nil {
+			return err
+		}
+		got2CLI = cli
+		return json.Unmarshal([]byte(out), &got2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantModel(t, "second sibling blocked by running antigravity sonnet", got2, "sonnet", "")
+	if got2CLI != claudeCLI {
+		t.Fatalf("second sibling cli = %q, want %q", got2CLI, claudeCLI)
+	}
+}
+
+// Escalating a Claude audit to opencode/openllms/* must attach the audit's
+// OpenLLMs capability-bar and family-exclusion routing fields so the runner
+// starts openLLMsRoutingProxy just like a native OpenLLMs audit slot (Audit #5804.2).
+func TestEscalationToOpenCodeOpenLLMsPreservesAuditBarAndExcludes(t *testing.T) {
+	a := newAgentEnv(t)
+	a.setClock(inEscalationWindow)
+	on := true
+	target := "opencode/openllms/code"
+	setEscalation(t, a.s, a.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+
+	no := false
+	box := a.runner(a.admin, "openllms-box", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureEscalatedModel, FeatureConfine, FeatureAudit, FeatureOpenLLMs}
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI},
+			{Name: "opencode", SignedIn: &no},
+		}
+	})
+
+	// 1) Trusted-bar audit gets gateway_weakest = trustedAuditBar and gateway_paid = "fallback".
+	a.escalationAudit("feat", trustedAuditBar, "", AgentModel{CLI: claudeCLI, Model: "sonnet"})
+	_, in := a.claimAs(box)
+	wantModel(t, "openllms trusted-bar audit", in, "openllms/code", "sonnet")
+	if in.CLI != "opencode" {
+		t.Fatalf("cli = %q, want opencode", in.CLI)
+	}
+	if in.GatewayWeakest != trustedAuditBar || in.GatewayPaid != "fallback" {
+		t.Fatalf("openllms routing weakest=%q paid=%q, want %q / %q", in.GatewayWeakest, in.GatewayPaid, trustedAuditBar, "fallback")
+	}
+
+	// 2) Council target_family audit also gets gateway_exclude matching openLLMsAuditRouting.
+	id2 := a.escalationAudit("feat2", trustedAuditBar, "", AgentModel{CLI: claudeCLI, Model: "sonnet"})
+	a.exec(`UPDATE code_audits SET target_family = 'claude' WHERE id = ?`, id2)
+	_, in2 := a.claimAs(box)
+	wantModel(t, "openllms target-family audit", in2, "openllms/code", "sonnet")
+	if in2.GatewayWeakest != trustedAuditBar || len(in2.GatewayExclude) == 0 {
+		t.Fatalf("target_family audit weakest=%q exclude=%v, want bar and non-empty excludes", in2.GatewayWeakest, in2.GatewayExclude)
+	}
+}
+
+// Review wait text and reviewerLabel must report the actual escalated runtime
+// (e.g. "Neon review #N" / "an Antigravity session") while the reviewer job is
+// running and after settlement, not "a new Claude Code session" (Audit #5804.7 / #5763.4).
+func TestNeonEscalatedReviewerWaitText(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	now := inEscalationWindow
+	a.setClock(now)
+	enableNeonEscalation(t, a.s, a.admin, nil)
+	box := a.escalationBox("auditbox", FeatureGatewayAudit)
+	round := a.highStakesRound()
+	for range 7 {
+		a.tick(10 * time.Minute)
+	}
+	a.s.Wait()
+
+	rv, err := a.s.roundReviewer(a.ctx, round)
+	if err != nil || rv == nil || rv.JobID == nil {
+		t.Fatalf("reviewer = %v, %v", rv, err)
+	}
+	// Before claim: queued on Claude -> still describes Claude Code session.
+	labelBefore, sessBefore := a.s.reviewerWaitDesc(a.ctx, rv)
+	if !strings.HasPrefix(labelBefore, "Sonnet review #") || sessBefore != "a new Claude Code session" {
+		t.Fatalf("before claim: label=%q session=%q", labelBefore, sessBefore)
+	}
+
+	// Claim onto Antigravity Neon -> while running, wait text and reviewProgress must describe Antigravity Neon.
+	j, in := a.claimAs(box)
+	for j.ID != *rv.JobID {
+		a.tick(siblingPanelDeferWindow)
+		j, in = a.claimAs(box)
+	}
+	wantModel(t, "reviewer claimed on neon", in, assessorModel, "sonnet")
+	rvRunning, err := a.s.roundReviewer(a.ctx, round)
+	if err != nil || rvRunning == nil {
+		t.Fatalf("running reviewer = %v, %v", rvRunning, err)
+	}
+	labelRun, sessRun := a.s.reviewerWaitDesc(a.ctx, rvRunning)
+	if !strings.HasPrefix(labelRun, "Neon review #") || sessRun != "an Antigravity session" {
+		t.Fatalf("while running on neon: label=%q session=%q, want Neon review #... / an Antigravity session", labelRun, sessRun)
+	}
+	var roundSessID int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM work_log WHERE id = ?`, round).Scan(&roundSessID); err != nil {
+		t.Fatal(err)
+	}
+	prog := a.s.reviewProgress(a.ctx, &reviewAsk{session: &AgentSession{ID: roundSessID, userID: a.admin.User.ID}})
+	if !strings.Contains(prog, "Neon review #") || !strings.Contains(prog, "an Antigravity session") {
+		t.Fatalf("reviewProgress while Neon reviewer running = %q, want Neon review #... and an Antigravity session", prog)
+	}
+	if strings.Contains(prog, "a new Claude Code session, reviews the change too") {
+		t.Fatalf("reviewProgress still calls Neon reviewer a Claude Code session: %q", prog)
+	}
+
+	// After settlement: reviewerLabel(rvDone) also reports Neon, not Claude.
+	res := map[string]any{"structured": map[string]any{"summary": "Clean.", "findings": []any{}}}
+	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, j.ID, RunnerFinish{State: "done", Result: []byte(mustJSON(res))}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	rvDone, err := a.s.roundReviewer(a.ctx, round)
+	if err != nil || rvDone == nil {
+		t.Fatalf("done reviewer = %v, %v", rvDone, err)
+	}
+	if gotLabel := reviewerLabel(rvDone); !strings.HasPrefix(gotLabel, "Neon review #") {
+		t.Fatalf("settled reviewerLabel = %q, want Neon review #...", gotLabel)
+	}
+}
+
+// Corrupt JSON in server_settings.job_escalation must surface an error on Get
+// and partial Set (never silently pretending default-off or overwriting), while
+// Reset recovers cleanly and escalateClaim degrades safely (Audit #5804.8 / #5763.3).
+func TestCorruptJobEscalationSettingsErrorsAndRecoversOnReset(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`INSERT INTO server_settings(key, value) VALUES (?, ?)`, jobEscalationSettingKey, "{corrupt-json")
+
+	if _, err := e.s.GetJobEscalationSettings(e.ctx, e.admin); err == nil {
+		t.Fatal("GetJobEscalationSettings returned nil error on corrupt JSON, want decode error")
+	}
+	eff := "high"
+	if _, err := e.s.SetJobEscalationSettings(e.ctx, e.admin, JobEscalationSettingsInput{Effort: &eff}); err == nil {
+		t.Fatal("partial SetJobEscalationSettings succeeded on corrupt JSON, want error to prevent silent overwrite")
+	}
+	// Reset must recover cleanly from the corrupt row.
+	got, err := e.s.SetJobEscalationSettings(e.ctx, e.admin, JobEscalationSettingsInput{Reset: true})
+	if err != nil {
+		t.Fatalf("Reset on corrupt job_escalation failed: %v", err)
+	}
+	if got.Enabled || got.Active || got.Source != "default" {
+		t.Fatalf("after reset: %+v, want default off", got)
+	}
+}
+
+// End-to-end settlement test for #11668 / #11672: a failed non-escalated
+// opencode/openllms audit attempt that reported served_model (setting Ran) must
+// NOT trigger refusedEscalation requeue of slot 0; it must advance to the next
+// slot (claude/sonnet) and still allow escalation on that Claude slot.
+func TestOpenLLMsFailedAttemptWithServedModelAdvancesChain(t *testing.T) {
+	a := newAgentEnv(t)
+	a.setClock(inEscalationWindow)
+	enableFableEscalation(t, a.s, a.admin, nil)
+
+	no := false
+	a.box = a.runner(a.admin, "openllms-claude-box", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureEscalatedModel, FeatureConfine, FeatureAudit, FeatureOpenLLMs}
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI},
+			{Name: "opencode", SignedIn: &no},
+		}
+	})
+
+	id := a.escalationAudit("feat", trustedAuditBar, "",
+		AgentModel{CLI: "opencode", Model: "openllms/review"},
+		AgentModel{CLI: claudeCLI, Model: "sonnet"},
+	)
+	j0, in0 := a.claimAs(a.box)
+	if in0.CLI != "opencode" || in0.Model != "openllms/review" {
+		t.Fatalf("slot 0 claimed %s/%s, want opencode/openllms/review", in0.CLI, in0.Model)
+	}
+	// Fail slot 0 as spent while reporting served_model (which populates att.Ran).
+	a.finish(j0.ID, "failed", map[string]any{"served_model": "deepseek-v4.1-flash"}, "opencode reported an error: You've hit your usage limit")
+	a.work()
+
+	// Slot 0 must NOT be requeued; audit must advance to slot 1 (claude/sonnet),
+	// which is still marked complex and escalated to Fable.
+	j1, in1 := a.claimAs(a.box)
+	wantModel(t, "slot 1 escalated after non-escalated openllms failure", in1, testFableModel, "sonnet")
+	a.finish(j1.ID, "done", map[string]any{"structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	a.work()
+
+	got, err := a.s.GetAudit(a.ctx, a.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditDone || len(got.Attempts) != 2 {
+		t.Fatalf("audit status=%s attempts=%+v, want done with 2 attempts", got.Status, got.Attempts)
+	}
+	if got.Attempts[0].Escalated || got.Attempts[0].Ran != "opencode/openllms/deepseek-v4.1-flash" {
+		t.Fatalf("slot 0 attempt = %+v, want non-escalated with served_model in Ran", got.Attempts[0])
+	}
+	if !got.Attempts[1].Escalated || got.Attempts[1].Ran != "claude/"+testFableModel {
+		t.Fatalf("slot 1 attempt = %+v, want escalated to Fable", got.Attempts[1])
+	}
 }

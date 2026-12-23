@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -78,7 +79,7 @@ func readJobEscalationSettings(ctx context.Context, q queryer) (storedJobEscalat
 	}
 	var st storedJobEscalation
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
-		return storedJobEscalation{}, nil
+		return storedJobEscalation{}, fmt.Errorf("decode %s setting: %w", jobEscalationSettingKey, err)
 	}
 	return st, nil
 }
@@ -209,9 +210,9 @@ func (s *Service) SetJobEscalationSettings(ctx context.Context, actor *Actor, in
 
 	var next storedJobEscalation
 	err := s.write(ctx, actor, func(t *tx) error {
-		before, err := readJobEscalationSettings(ctx, t)
-		if err != nil {
-			return err
+		before, readErr := readJobEscalationSettings(ctx, t)
+		if readErr != nil && !in.Reset {
+			return readErr
 		}
 		if in.Reset {
 			next = storedJobEscalation{}
@@ -245,6 +246,7 @@ func (s *Service) SetJobEscalationSettings(ctx context.Context, actor *Actor, in
 			}
 		}
 		isDefault := next == (storedJobEscalation{})
+		var err error
 		if isDefault {
 			_, err = t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, jobEscalationSettingKey)
 		} else {
@@ -258,7 +260,7 @@ func (s *Service) SetJobEscalationSettings(ctx context.Context, actor *Actor, in
 		if err != nil {
 			return err
 		}
-		if before != next {
+		if readErr != nil || before != next {
 			detail := "turned off (default)"
 			if next.Enabled {
 				detail = "enabled -> " + next.CLI + "/" + next.Model
@@ -456,18 +458,7 @@ type escalationTarget struct {
 	cli    string    // target CLI (e.g. "antigravity", "claude")
 	model  string    // target model
 	effort string    // target effort ("" keeps the job's own)
-	family string    // sibling-audit dedup family
 	until  time.Time // optional window end (zero when no expiry)
-}
-
-func escalationFamily(cli, model string) string {
-	if cli == claudeCLI {
-		return modelFamily(model)
-	}
-	if fam := modelFamilyOf(model); fam != "" {
-		return fam
-	}
-	return strings.ToLower(strings.TrimSpace(cli))
 }
 
 func runnerReadyForEscalation(r *Runner, cli, model string) bool {
@@ -514,7 +505,6 @@ func (s *Service) activeEscalation(ctx context.Context, q queryer, now time.Time
 		cli:    st.CLI,
 		model:  st.Model,
 		effort: st.Effort,
-		family: escalationFamily(st.CLI, st.Model),
 		until:  until,
 	}, true, nil
 }
@@ -562,7 +552,7 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 		return j.input, j.cli, nil
 	}
 	if j.source == auditSource {
-		taken, err := s.roundHasEscalatedOrFamily(ctx, t, j.sourceID, target.cli, target.family)
+		taken, err := s.roundHasEscalatedOrFamily(ctx, t, j.sourceID, target)
 		if err != nil || taken {
 			return j.input, j.cli, err
 		}
@@ -583,40 +573,85 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 // directly from reviewCLIs (matching runner_jobs.go:263-270): non-audit
 // confined jobs never move to a non-confined CLI, and moving an audit to a
 // non-confined CLI clears $.confine so runner_drivers.go never rejects the job.
+// Escalating an audit to opencode/openllms/* attaches the audit's OpenLLMs
+// capability-bar and family-exclusion routing fields (openLLMsAuditRouting) so
+// the runner starts the routing proxy just like a native OpenLLMs audit slot.
 func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, target escalationTarget, in jobEscalation) (string, string, error) {
-	var out string
-	effort := cmp(target.effort, in.Effort)
+	if target.cli != j.cli && !canEscalateCLI(target.cli, j.kind, in.Confine) {
+		return j.input, j.cli, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(j.input), &obj); err != nil {
+		return "", j.cli, err
+	}
+	obj["model"] = target.model
+	obj["escalated_from"] = in.Model
+	obj["escalated_reason"] = in.Complex
 	if target.cli != j.cli {
-		if !canEscalateCLI(target.cli, j.kind, in.Confine) {
-			return j.input, j.cli, nil
+		obj["cli"] = target.cli
+		if effort := cmp(target.effort, in.Effort); effort != "" {
+			obj["effort"] = effort
 		}
 		if !slices.Contains(reviewCLIs, target.cli) {
 			// Clear $.confine to match runner_jobs.go:270 (JobAudit sets Confine
 			// only for reviewCLIs; runner_drivers.go refuses Confine=true on non-confined CLIs).
-			err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_remove(json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?), '$.confine') WHERE id = ? RETURNING input`,
-				target.cli, target.cli, target.model, effort, in.Model, in.Complex, j.id).Scan(&out)
-			return out, target.cli, err
+			delete(obj, "confine")
 		}
-		err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET cli = ?, input = json_set(input, '$.cli', ?, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
-			target.cli, target.cli, target.model, effort, in.Model, in.Complex, j.id).Scan(&out)
+	} else if target.effort != "" {
+		obj["effort"] = target.effort
+	}
+	if j.source == auditSource && target.cli == "opencode" && opencode.IsOpenLLMs(target.model) {
+		var a CodeAudit
+		err := t.QueryRowContext(ctx, `SELECT purpose, weakest, coalesce(target_family, ''), coalesce(author_model, '') FROM code_audits WHERE id = ?`, j.sourceID).
+			Scan(&a.Purpose, &a.Weakest, &a.targetFamily, &a.authorModel)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", j.cli, err
+		}
+		if err == nil {
+			if targetFam := modelFamilyOf(target.model); targetFam != "" && a.targetFamily != "" && !strings.EqualFold(targetFam, a.targetFamily) {
+				// Explicit non-virtual model target overrides an incompatible
+				// target_family exclude list while keeping the weakest bar.
+				a.targetFamily = ""
+			}
+			weakest, paid, exclude := openLLMsAuditRouting(&a)
+			if weakest != "" {
+				obj["gateway_weakest"] = weakest
+			}
+			if paid != "" {
+				obj["gateway_paid"] = paid
+			}
+			if len(exclude) > 0 {
+				if clean, cerr := cleanGatewayExclude(exclude); cerr == nil && len(clean) > 0 {
+					obj["gateway_exclude"] = clean
+				}
+			}
+		}
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return "", j.cli, err
+	}
+	out := string(raw)
+	if target.cli != j.cli {
+		_, err = t.ExecContext(ctx, `UPDATE runner_jobs SET cli = ?, input = ? WHERE id = ?`, target.cli, out, j.id)
 		return out, target.cli, err
 	}
-	if target.effort != "" {
-		err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET input = json_set(input, '$.model', ?, '$.effort', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
-			target.model, target.effort, in.Model, in.Complex, j.id).Scan(&out)
-		return out, target.cli, err
-	}
-	err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET input = json_set(input, '$.model', ?, '$.escalated_from', ?, '$.escalated_reason', ?) WHERE id = ? RETURNING input`,
-		target.model, in.Model, in.Complex, j.id).Scan(&out)
+	_, err = t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, out, j.id)
 	return out, target.cli, err
 }
 
 // roundHasEscalatedOrFamily reports whether another audit of audit's review
-// round already ran or is running on the target model family (for same-CLI
-// Claude escalation, another escalated job of that Claude sub-family; for
-// cross-CLI escalation, any sibling audit on that target CLI or model family so
-// escalation never duplicates a family in the same review round).
-func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit int64, targetCLI, family string) (bool, error) {
+// round already ran or is running on the escalation target's family/pool.
+//
+// Because claim-time escalation only rewrites Claude jobs, a Claude-family
+// target (whether same-CLI like claude/fable or cross-CLI like
+// antigravity/claude-sonnet-5-5-high) is NOT blocked by an ordinary
+// non-escalated Claude CLI sibling; it is only blocked by another sibling
+// already escalated to that CLI+sub-family or (for cross-CLI) already running
+// on that target CLI in the Claude family. Non-Claude targets (e.g.
+// antigravity/gemini-4-neon-high) deduplicate against any sibling already
+// representing that non-Claude family in the round.
+func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit int64, target escalationTarget) (bool, error) {
 	var key string
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, audit).Scan(&key); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -638,6 +673,9 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 		return false, err
 	}
 	defer rows.Close()
+	targetFam := modelFamilyOf(target.model)
+	claudeTarget := target.cli == claudeCLI || targetFam == "claude"
+	targetSubFam := modelFamily(target.model)
 	for rows.Next() {
 		var sibCLI, sibAuditModel, sibTargetFamily, sibInput string
 		if err := rows.Scan(&sibCLI, &sibAuditModel, &sibTargetFamily, &sibInput); err != nil {
@@ -645,24 +683,27 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 		}
 		var sibIn jobEscalation
 		_ = json.Unmarshal([]byte(sibInput), &sibIn)
-		if targetCLI == claudeCLI {
-			if sibCLI == claudeCLI && sibIn.From != "" && modelFamily(sibIn.Model) == family {
+		sibFam := modelFamilyOf(sibIn.Model)
+		if claudeTarget {
+			if sibCLI == target.cli && sibIn.From != "" && modelFamily(sibIn.Model) == targetSubFam {
+				return true, nil
+			}
+			if target.cli != claudeCLI && sibCLI == target.cli && (sibFam == "" || sibFam == "claude") {
 				return true, nil
 			}
 			continue
 		}
-		if sibCLI == targetCLI {
+		if sibCLI == target.cli {
 			// Match same-CLI siblings only when they share the same model family
 			// (or neither carries a recognizable family), so e.g. Antigravity
 			// Gemini deduplicates against Gemini without blocking unrelated pools.
-			sibFam := modelFamilyOf(sibIn.Model)
-			if sibFam == "" || family == "" || sibFam == family {
+			if sibFam == "" || targetFam == "" || sibFam == targetFam {
 				return true, nil
 			}
 		}
-		if family != "" && (strings.EqualFold(sibTargetFamily, family) ||
-			modelFamilyOf(sibAuditModel) == family ||
-			modelFamilyOf(sibIn.Model) == family) {
+		if targetFam != "" && (strings.EqualFold(sibTargetFamily, targetFam) ||
+			modelFamilyOf(sibAuditModel) == targetFam ||
+			sibFam == targetFam) {
 			return true, nil
 		}
 	}
