@@ -151,9 +151,17 @@ func TestWriteUpwardRecoversFromMergeConflict(t *testing.T) {
 	if err := os.WriteFile(up, []byte(conflict), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Plain -write-upward refuses an unparseable file so it cannot silently approve new pairs.
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, io.Discard); err == nil {
+		t.Fatalf("plain -write-upward silently overwrote conflicted upward.txt without -allow-new-upward")
+	}
+	if b, err := os.ReadFile(up); err != nil || string(b) != conflict {
+		t.Fatalf("refused recovery modified conflicted file: %v %q", err, b)
+	}
+	// With -allow-new-upward, recovery warns and cleanly regenerates upward.txt.
 	var stderr strings.Builder
-	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, &stderr); err != nil {
-		t.Fatalf("Run failed on conflicted upward.txt: %v", err)
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward", "-upward", up}, io.Discard, &stderr); err != nil {
+		t.Fatalf("Run -allow-new-upward failed on conflicted upward.txt: %v", err)
 	}
 	b, err := os.ReadFile(up)
 	if err != nil || !strings.Contains(string(b), "\npr>issues\n") || strings.Contains(string(b), "<<<<<<<") {
@@ -229,7 +237,7 @@ func TestWriteUpwardProtectsRepoBaselineFromSubdirAndSymlink(t *testing.T) {
 	}
 	link := filepath.Join(repo, "upward-link.txt")
 	if err := os.Symlink(repoUpward, link); err != nil {
-		t.Skip("symlinks unavailable:", err)
+		t.Fatal(err)
 	}
 
 	// From a subdirectory (internal/coremap), relative "upward.txt" and symlink must both be refused with a foreign -dir.
@@ -252,6 +260,17 @@ func TestWriteUpwardProtectsRepoBaselineFromSubdirAndSymlink(t *testing.T) {
 		if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
 			t.Fatalf("after %q, repo upward.txt was modified: %v %q", target, err, b)
 		}
+	}
+
+	// A dangling symlink targeting a not-yet-created repo upward.txt must also be refused with a foreign -dir.
+	if err := os.Remove(repoUpward); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run([]string{"-dir", absFixture, "-groups", groups, "-write-upward", "-upward", link}, io.Discard, io.Discard); err == nil {
+		t.Errorf("dangling symlink %q targeting default upward.txt with foreign -dir was accepted", link)
+	}
+	if _, err := os.Stat(repoUpward); err == nil {
+		t.Fatalf("dangling symlink wrote through to repo upward.txt")
 	}
 }
 
