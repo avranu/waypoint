@@ -118,7 +118,9 @@ export function DiscoverPicker({
         <p className="text-[13px] text-muted">
           {offered.length > 0
             ? `These would make ${totalMade} ${totalMade === 1 ? 'project' : 'projects'}. Uncheck the repositories you don't want: they won't get projects now or later. You can still attach one from a project's settings.`
-            : 'No new repositories to offer. Ignored repositories are listed below; offer one again to attach it or let automatic projects pick it up.'}
+            : forge?.auto_projects
+              ? 'No new repositories to offer. Ignored repositories are listed below; offer one again to attach it or let automatic projects pick it up.'
+              : 'No new repositories to offer. Ignored repositories are listed below; offer one again to attach it.'}
         </p>
         {repos.length > 10 && (
           <div className="relative">

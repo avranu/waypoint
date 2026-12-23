@@ -465,6 +465,22 @@ func TestForgeDiscoverListsIgnoredAndClearsThem(t *testing.T) {
 	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, " / "); !IsInvalid(err) {
 		t.Errorf("empty repo clear: %v", err)
 	}
+	for _, bad := range []string{"owner", "a/b/c"} {
+		if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, bad); !IsInvalid(err) {
+			t.Errorf("malformed repo %q clear: %v, want invalid", bad, err)
+		}
+	}
+	auditCount := func() (c int) {
+		e.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'repo.unignore' AND category = ?`, string(AuditSettings)).Scan(&c)
+		return c
+	}
+	// Clearing a valid repo that is not ignored is a no-op with no audit entry.
+	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, "me/b"); err != nil {
+		t.Fatalf("no-op clear: %v", err)
+	}
+	if c := auditCount(); c != 0 {
+		t.Fatalf("audit entries after no-op clear = %d, want 0", c)
+	}
 	var n int
 	e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores`).Scan(&n)
 	if n != 1 {
@@ -472,6 +488,9 @@ func TestForgeDiscoverListsIgnoredAndClearsThem(t *testing.T) {
 	}
 	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, "ME/A"); err != nil {
 		t.Fatal(err)
+	}
+	if c := auditCount(); c != 1 {
+		t.Errorf("audit entries after clear = %d, want 1", c)
 	}
 	e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores`).Scan(&n)
 	if n != 0 {

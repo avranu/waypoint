@@ -628,7 +628,8 @@ func (s *Service) namespaceProject(ctx context.Context, admin *Actor, f *Forge, 
 	return p, nil
 }
 
-// DiscoveredRepo is a repo discovery would attach.
+// DiscoveredRepo is an unattached repo listed by PreviewDiscover, either
+// offered to attach or marked Ignored.
 type DiscoveredRepo struct {
 	Repo string `json:"repo"`
 	// Ignored repos are listed so they can be offered again; discovery
@@ -649,8 +650,9 @@ type RepoPick struct {
 	Skip  []string `json:"skip"`
 }
 
-// PreviewDiscover lists the repos DiscoverRepos would attach, and the
-// projects they'd make, without changing anything (admins).
+// PreviewDiscover lists the repos DiscoverRepos would attach (and the
+// projects they'd make) followed by ignored repos marked Ignored, without
+// changing anything (admins).
 func (s *Service) PreviewDiscover(ctx context.Context, actor *Actor, forgeID int64) ([]DiscoveredRepo, error) {
 	f, err := s.discoverForge(ctx, actor, forgeID)
 	if err != nil {
@@ -693,8 +695,11 @@ func (s *Service) UnignoreRepo(ctx context.Context, actor *Actor, forgeID int64,
 		return err
 	}
 	repo = strings.Trim(strings.TrimSpace(repo), "/")
-	if repo == "" {
-		return kernel.Invalid("repo is required")
+	if !validRepoFor(f.Kind, repo) {
+		if f.Kind == "gitlab" {
+			return kernel.Invalid("repo must look like group/name (subgroups are fine)")
+		}
+		return kernel.Invalid("repo must look like owner/name")
 	}
 	return s.write(ctx, actor, func(t *tx) error {
 		res, err := t.ExecContext(ctx, `DELETE FROM forge_repo_ignores WHERE forge_id = ? AND repo = ?`, f.ID, repo)

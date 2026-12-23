@@ -142,6 +142,23 @@ for (const [width, scheme] of looks(
     `${tag} Done on ignored-only dialog closes quietly without toast`,
   );
 
+  // Turning on automatic projects with <= 5 offered repos and an ignored repo
+  // attaches only offered repos without popping the picker, leaving the ignored repo ignored.
+  await row.getByRole("button", { name: `Actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: "Edit" }).click();
+  const editDlg = page.getByRole("dialog", { name: `Edit ${name}` });
+  await editDlg.getByRole("switch", { name: "Automatic projects" }).click();
+  await editDlg.getByRole("button", { name: "Save" }).click();
+  await editDlg.waitFor({ state: "detached" });
+  await page.getByText(`Automatic projects are on for ${name}`).waitFor();
+  const afterAuto = await api("GET", `/forges/${f.id}/discover`);
+  ok(
+    afterAuto.length === 1 &&
+      afterAuto[0].repo === `gone/${tag}-old` &&
+      afterAuto[0].ignored,
+    `${tag} enabling automatic projects leaves ignored repo ignored without opening picker`,
+  );
+
   await ctx.close();
   srv.close();
 }

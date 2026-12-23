@@ -28,6 +28,7 @@ export function DeleteProjectsDialog({
   const navigate = useNavigate()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const all = useQuery(q.projects()).data
+  const me = useQuery(q.me()).data
   const owned = useMemo(() => (all ?? []).filter((p) => p.role === 'owner'), [all])
   const tree = useMemo(() => projectTree(owned, 'recent'), [owned])
   const [picked, setPicked] = useState<Set<number>>(() => new Set(only ? [only.id] : []))
@@ -142,9 +143,11 @@ export function DeleteProjectsDialog({
             </ul>
           )}
           <p className="text-xs text-subtle">
-            Repositories attached to {single ? 'it' : 'them'} will be marked ignored so automatic
-            projects skip them; you can offer one again in Discover repositories or attach it from a
-            project's settings.
+            Repositories not attached to another project will be marked ignored so automatic
+            projects skip them;{' '}
+            {me?.is_admin
+              ? "you can offer one again in Discover repositories or attach it from a project's settings."
+              : "you can still attach one again from a project's settings."}
           </p>
         </div>
       </Dialog>

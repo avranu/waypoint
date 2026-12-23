@@ -91,6 +91,8 @@ export function ForgesTab() {
       return
     }
     const offered = repos.filter((r) => !r.ignored)
+    // Plain Discover always opens the picker when ignored repos exist so admins can offer them again;
+    // enabling automatic projects only interrupts when it would create more than ASK_ABOVE projects.
     if (projectsMade(offered) > ASK_ABOVE || (!enable && offered.length < repos.length))
       setPicking({ forge, repos, enable })
     else attach.mutate({ forge, repos: offered.map((r) => r.repo), skip: [], enable })
