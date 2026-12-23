@@ -142,8 +142,9 @@ export function DeleteProjectsDialog({
             </ul>
           )}
           <p className="text-xs text-subtle">
-            Repositories attached to {single ? 'it' : 'them'} won't be offered again by automatic
-            projects or Discover repositories; attach one again from a project's settings.
+            Repositories attached to {single ? 'it' : 'them'} will be marked ignored so automatic
+            projects skip them; you can offer one again in Discover repositories or attach it from a
+            project's settings.
           </p>
         </div>
       </Dialog>
