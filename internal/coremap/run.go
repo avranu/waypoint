@@ -36,6 +36,7 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	affinity := fs.Bool("affinity", false, "list each group with the groups it exchanges the most references with")
 	perFile := fs.Bool("per-file", false, "make every file its own group, in the suggested order (file-level affinity and order)")
 	writeUpward := fs.Bool("write-upward", false, "write the group pairs that refer upward to -upward and print nothing else")
+	allowNewUpward := fs.Bool("allow-new-upward", false, "with -write-upward, allow adding pairs not listed in the existing -upward file (for groups.txt order changes)")
 	upward := fs.String("upward", defaultUpward, "the baseline `file` -write-upward writes")
 	minGroups := fs.Int("min-groups", 10, "the group count -kernel-candidates needs")
 	if err := fs.Parse(args); err != nil {
@@ -44,8 +45,8 @@ func Run(args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
-	writesDefaultBaseline := *writeUpward && samePath(*upward, defaultUpward)
-	if writesDefaultBaseline && (!samePath(*dir, defaultDir) || !samePath(*groupsFile, defaultGroups)) {
+	writesDefaultBaseline := *writeUpward && matchesDefault(*upward, defaultUpward)
+	if writesDefaultBaseline && (!matchesDefault(*dir, defaultDir) || !matchesDefault(*groupsFile, defaultGroups)) {
 		return fmt.Errorf("-write-upward writes %s from %s and %s, the ones TestNoNewUpwardReferences reads: for another -dir or -groups, name another -upward", defaultUpward, defaultDir, defaultGroups)
 	}
 	if fs.NArg() > 0 {
@@ -91,7 +92,7 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if *writeUpward {
-		return writeBaseline(*upward, a, *suggest || *perFile, writesDefaultBaseline, stderr)
+		return writeBaseline(*upward, a, *suggest || *perFile, writesDefaultBaseline, *allowNewUpward, stderr)
 	}
 
 	enc := json.NewEncoder(stdout)
@@ -151,6 +152,33 @@ func Run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%d type errors: the map is incomplete", ld.TypeErrors)
 	}
 	return nil
+}
+
+func matchesDefault(p, defaultRel string) bool {
+	if samePath(p, defaultRel) {
+		return true
+	}
+	if root, ok := repoRoot(); ok {
+		return samePath(p, filepath.Join(root, defaultRel))
+	}
+	return false
+}
+
+func repoRoot() (string, bool) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", false
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 func samePath(a, b string) bool {

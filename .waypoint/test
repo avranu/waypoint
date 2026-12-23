@@ -138,6 +138,9 @@ if any '_test\.go$' && ! printf '%s\n' "$pkgs" | grep -q -x './internal/testnet'
 fi
 any '^deploy/' && guards="$guards ./internal/repocheck"
 any '(^|/)package-lock\.json$|^renovate\.json$|^go\.(mod|sum)$' && guards="$guards ./internal/depage"
+if any '^internal/coremap/(groups|upward)\.txt$' && ! printf '%s\n' "$pkgs" | grep -q -x './internal/coremap'; then
+  guards="$guards ./internal/coremap"
+fi
 if [ -n "$guards" ]; then
   # shellcheck disable=SC2086 # the packages are words
   step guards go test -count=1 -vet=off -timeout 30m $guards

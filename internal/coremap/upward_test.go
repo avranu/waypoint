@@ -1,6 +1,7 @@
 package coremap
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -90,28 +91,31 @@ func TestWriteBaseline(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old>gone\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeBaseline(path, a, true, false, &log); err == nil {
+	if err := writeBaseline(path, a, true, false, true, &log); err == nil {
 		t.Error("wrote the baseline under another order")
 	}
-	if err := writeBaseline(path, a, false, true, &log); err == nil {
+	if err := writeBaseline(path, a, false, true, true, &log); err == nil {
 		t.Error("wrote the baseline while fixture has unplaced group extra")
 	}
 	a.ld.TypeErrors = 1
-	if err := writeBaseline(path, a, false, false, &log); err == nil {
+	if err := writeBaseline(path, a, false, false, true, &log); err == nil {
 		t.Error("wrote the baseline from an incomplete map")
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != "old>gone\n" {
 		t.Errorf("a refused write changed the file: %q %v", b, err)
 	}
 	a.ld.TypeErrors = 0
-	if err := writeBaseline(path, a, false, false, &log); err != nil {
+	if err := writeBaseline(path, a, false, false, false, &log); err == nil {
+		t.Error("wrote a new pair without allowNew")
+	}
+	if err := writeBaseline(path, a, false, false, true, &log); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(log.String(), "added pr>issues, which was not listed") || !strings.Contains(log.String(), "1 upward pairs (3 references) of") {
 		t.Errorf("the new pair isn't named:\n%s", log.String())
 	}
 	log.Reset()
-	if err := writeBaseline(path, a, false, false, &log); err != nil || strings.Contains(log.String(), "added") {
+	if err := writeBaseline(path, a, false, false, false, &log); err != nil || strings.Contains(log.String(), "added") {
 		t.Errorf("a rewrite with nothing new: %v\n%s", err, log.String())
 	}
 }
@@ -133,6 +137,121 @@ func TestSamePathCanonicalizesSpellings(t *testing.T) {
 	}
 	if samePath(target, filepath.Join(dir, "other.txt")) {
 		t.Error("different files matched")
+	}
+}
+
+func TestWriteUpwardRecoversFromMergeConflict(t *testing.T) {
+	dir := t.TempDir()
+	groups := filepath.Join(dir, "groups.txt")
+	if err := os.WriteFile(groups, []byte(fixtureGroups), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := filepath.Join(dir, "upward.txt")
+	conflict := "<<<<<<< HEAD\nagent>ci\n=======\nagent>code\n>>>>>>> branch\n"
+	if err := os.WriteFile(up, []byte(conflict), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, &stderr); err != nil {
+		t.Fatalf("Run failed on conflicted upward.txt: %v", err)
+	}
+	b, err := os.ReadFile(up)
+	if err != nil || !strings.Contains(string(b), "\npr>issues\n") || strings.Contains(string(b), "<<<<<<<") {
+		t.Errorf("conflicted file was not cleanly regenerated: %v\n%s", err, b)
+	}
+	if !strings.Contains(stderr.String(), "warning") {
+		t.Errorf("expected warning on stderr when recovering unparseable upward.txt, got:\n%s", stderr.String())
+	}
+}
+
+func TestWriteUpwardRefusesSilentNewPairsByDefault(t *testing.T) {
+	dir := t.TempDir()
+	groups := filepath.Join(dir, "groups.txt")
+	if err := os.WriteFile(groups, []byte(fixtureGroups), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := filepath.Join(dir, "upward.txt")
+	// Existing baseline lacks pr>issues: plain -write-upward must refuse rather than silently approving it.
+	if err := os.WriteFile(up, []byte("old>gone\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, &stderr); err == nil {
+		t.Fatalf("plain -write-upward silently added unlisted pair pr>issues")
+	}
+	if b, err := os.ReadFile(up); err != nil || string(b) != "old>gone\n" {
+		t.Errorf("refused -write-upward modified file: %v %q", err, b)
+	}
+	// With -allow-new-upward, adding unlisted pairs succeeds and names them on stderr.
+	stderr.Reset()
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward", "-upward", up}, io.Discard, &stderr); err != nil {
+		t.Fatalf("-write-upward -allow-new-upward failed: %v", err)
+	}
+	if b, err := os.ReadFile(up); err != nil || !strings.Contains(string(b), "\npr>issues\n") {
+		t.Errorf("-allow-new-upward did not write pair: %v\n%s", err, b)
+	}
+	if !strings.Contains(stderr.String(), "added pr>issues") {
+		t.Errorf("-allow-new-upward did not log added pair:\n%s", stderr.String())
+	}
+	// When only pruning stale pairs (pr>issues already listed), plain -write-upward succeeds.
+	if err := os.WriteFile(up, []byte("old>gone\npr>issues\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, &stderr); err != nil {
+		t.Fatalf("plain -write-upward failed when only dropping stale pair: %v", err)
+	}
+	if b, err := os.ReadFile(up); err != nil || strings.Contains(string(b), "old>gone") || !strings.Contains(string(b), "\npr>issues\n") {
+		t.Errorf("pruned baseline wrong: %v\n%s", err, b)
+	}
+}
+
+func TestWriteUpwardProtectsRepoBaselineFromSubdirAndSymlink(t *testing.T) {
+	absFixture, err := filepath.Abs(fixtureDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.test/r\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coremapDir := filepath.Join(repo, "internal", "coremap")
+	if err := os.MkdirAll(coremapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := "sentinel>pair\n"
+	repoUpward := filepath.Join(coremapDir, "upward.txt")
+	if err := os.WriteFile(repoUpward, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	groups := filepath.Join(repo, "tmp-groups.txt")
+	if err := os.WriteFile(groups, []byte(fixtureGroups), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(repo, "upward-link.txt")
+	if err := os.Symlink(repoUpward, link); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+
+	// From a subdirectory (internal/coremap), relative "upward.txt" and symlink must both be refused with a foreign -dir.
+	t.Chdir(coremapDir)
+	for _, target := range []string{"upward.txt", "./upward.txt", repoUpward, link} {
+		if err := Run([]string{"-dir", absFixture, "-groups", groups, "-write-upward", "-upward", target}, io.Discard, io.Discard); err == nil {
+			t.Errorf("from subdir, -write-upward -upward %q with foreign -dir was accepted", target)
+		}
+		if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
+			t.Fatalf("after %q, repo upward.txt was modified: %v %q", target, err, b)
+		}
+	}
+
+	// From repo root, symlink and relative spellings must also be refused with a foreign -dir.
+	t.Chdir(repo)
+	for _, target := range []string{defaultUpward, "./" + defaultUpward, repoUpward, link} {
+		if err := Run([]string{"-dir", absFixture, "-groups", groups, "-write-upward", "-upward", target}, io.Discard, io.Discard); err == nil {
+			t.Errorf("from repo root, -write-upward -upward %q with foreign -dir was accepted", target)
+		}
+		if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
+			t.Fatalf("after %q, repo upward.txt was modified: %v %q", target, err, b)
+		}
 	}
 }
 
@@ -169,17 +288,9 @@ func TestNoNewUpwardReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A file with type errors loses references, so the check would pass on
-	// what it didn't see.
-	if ld.TypeErrors > 0 {
-		t.Fatalf("%d type errors: the map is incomplete\n%s", ld.TypeErrors, log.String())
-	}
 	a := Analyze(ld, groups)
-	// An unplaced group sits at the top of the order, so its outgoing
-	// references would all count as downward and slip past the upward check;
-	// stem-placed files are likewise unverified by groups.txt.
-	if len(a.unplaced) > 0 || len(a.stemPlaced) > 0 {
-		t.Fatalf("every file of internal/core must be placed by a line of internal/coremap/groups.txt before checking upward pairs (unplaced groups: %v, stem-placed files: %v)", a.unplaced, a.stemPlaced)
+	if err := checkComplete(a, true); err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
 	}
 	found := a.UpwardPairs()
 	t.Log(a.upwardCount(found))
