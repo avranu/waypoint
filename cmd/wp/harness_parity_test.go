@@ -620,11 +620,12 @@ await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background:
 assert.equal(synthetics.length, 1);
 assert.equal(synthetics[0].sessionID, "ses-continue");
 assert.match(synthetics[0].text, /run wp loop check/);
-// Second idle while stopActive=true passes stop_hook_active:true -> stub returns {} -> no second continue
-await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background: false });
-assert.equal(synthetics.length, 1);
-// Fresh user prompt clears stopActive so a future Stop can continue again
+// c11535: Fresh user prompt immediately after continuing idle (NO intervening idle)
+// must clear stopActive so the next idle continues rather than seeing stop_hook_active=true.
 await sessionHooks["prompt"]({ sessionID: "ses-continue", prompt: { text: "next turn" } });
+await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background: false });
+assert.equal(synthetics.length, 2);
+// Consecutive idle while stopActive=true passes stop_hook_active:true -> stub returns {} -> no third continue.
 await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background: false });
 assert.equal(synthetics.length, 2);
 
@@ -933,7 +934,90 @@ func TestAudit5680Fixes(t *testing.T) {
 	if !loosensGuard(realPath(filepath.Join(realGem, ".gemini", "hooks", "custom.sh"))) {
 		t.Errorf("loosensGuard failed to match resolved path under symlinked GEMINI_CLI_HOME")
 	}
-	if !loosensGuard(realPath(filepath.Join(realXDG, "opencode", "plugins", "waypoint", "index.js"))) {
+	if !loosensGuard(realPath(filepath.Join(realXDG, "opencode", "plugins", "other.js"))) {
 		t.Errorf("loosensGuard failed to match resolved path under symlinked XDG_CONFIG_HOME")
+	}
+
+	// c11531: shouldStripExeToken strips WAYPOINT_TOKEN only when active server matches config.json.
+	cfgSame := Config{Server: "https://wp.example.com/", Token: "personal-tok"}
+	if !shouldStripExeToken(cfgSame, "https://wp.example.com") {
+		t.Errorf("shouldStripExeToken should be true when active server matches config.json")
+	}
+	if shouldStripExeToken(cfgSame, "https://preview.example.com") {
+		t.Errorf("shouldStripExeToken must be false when WAYPOINT_SERVER targets a different server")
+	}
+
+	// c11532: resumeTaskClock ignores T3-wrapped /wp slash commands without hitting /clock.
+	clockCalls := 0
+	clockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clockCalls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer clockSrv.Close()
+	repoDir := t.TempDir()
+	cClock := &cli{
+		dir: t.TempDir(),
+		cfg: Config{Server: clockSrv.URL, Token: "tok"},
+		state: State{Claims: map[string]*claim{
+			repoDir: {Key: "WP-2682"},
+		}},
+	}
+	wrappedSlash := "<t3_code_instructions>instr</t3_code_instructions>\n<user_request>\n/wp help\n</user_request>"
+	if got := cClock.resumeTaskClock("s-t3-clock", repoDir, wrappedSlash); got != "" {
+		t.Errorf("resumeTaskClock on T3-wrapped /wp help returned %q", got)
+	}
+	if clockCalls != 0 {
+		t.Errorf("resumeTaskClock called /clock %d times on T3-wrapped /wp help, want 0", clockCalls)
+	}
+
+	// 5745.3: discoverGeminiTranscripts only archives chats/*.jsonl and keeps project-distinct keys.
+	gemRoot := t.TempDir()
+	t.Setenv("GEMINI_CLI_HOME", gemRoot)
+	for _, rel := range []string{
+		filepath.Join(".gemini", "tmp", "projA", "chats", "session-1.jsonl"),
+		filepath.Join(".gemini", "tmp", "projB", "chats", "session-1.jsonl"),
+		filepath.Join(".gemini", "tmp", "projA", "logs", "debug.jsonl"),
+	} {
+		full := filepath.Join(gemRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldGemHomeFn := harnessHomeFn
+	harnessHomeFn = func() (string, error) { return gemRoot, nil }
+	t.Cleanup(func() { harnessHomeFn = oldGemHomeFn })
+	gemDisc := discoverHarnessTranscripts(0)
+	if len(gemDisc) != 2 {
+		t.Fatalf("discoverHarnessTranscripts(gemini) = %d files (%+v), want 2 chat transcripts (excluding logs/debug.jsonl and keeping both projA & projB)", len(gemDisc), gemDisc)
+	}
+	if gemDisc[0].FileKey == gemDisc[1].FileKey {
+		t.Errorf("projA and projB Gemini chats collided on FileKey %q", gemDisc[0].FileKey)
+	}
+
+	// c11537: wp kit sync --check --json must not write plain text before JSON output.
+	agyCheckDir := t.TempDir()
+	t.Setenv("WP_ANTIGRAVITY_SKILLS_DIR", agyCheckDir)
+	var jsonOut bytes.Buffer
+	cKitJSON := &cli{dir: t.TempDir(), asJSON: true, out: &jsonOut, err: &jsonOut}
+	kitRepo := initProtectedTestRepo(t)
+	_ = exec.Command("git", "-C", kitRepo, "remote", "add", "origin", "https://git.jmann.me/Jess/waypoint.git").Run()
+	kitRes, err := cKitJSON.syncKitDir(context.Background(), kitRepo, &kitResolved{
+		Attached:    true,
+		Marketplace: "test",
+		GitURL:      "dir:" + kitSrc,
+		Commit:      "abc123",
+		Plugins:     []kitItem{{Name: "core"}},
+	}, kitSyncOpts{check: true})
+	if err != nil {
+		t.Fatalf("syncKitDir(check, asJSON) = %v", err)
+	}
+	if jsonOut.Len() != 0 {
+		t.Errorf("syncKitDir(check, asJSON) wrote plain text to stdout before JSON: %q", jsonOut.String())
+	}
+	if len(kitRes.AntigravitySkills) != 1 || kitRes.AntigravitySkills[0] != "ralph" {
+		t.Errorf("kitRes.AntigravitySkills = %v, want [ralph]", kitRes.AntigravitySkills)
 	}
 }

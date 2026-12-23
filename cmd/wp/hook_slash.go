@@ -414,6 +414,14 @@ func humanExeEnv(environ []string, stripToken bool) []string {
 	return append(env, "WAYPOINT_AGENT=human")
 }
 
+// shouldStripExeToken reports whether /wp exe should drop an inherited
+// WAYPOINT_TOKEN so the child falls back to the person's saved config.json
+// token. It returns false when WAYPOINT_SERVER targets a different server than
+// config.json, avoiding sending the saved token to a server it wasn't issued for.
+func shouldStripExeToken(cfg Config, activeServer string) bool {
+	return cfg.Token != "" && strings.TrimRight(activeServer, "/") == strings.TrimRight(cfg.Server, "/")
+}
+
 // unattendedEnv: the session was started for a task, a follow-up or a
 // runner job, where no person types (guardActive, less a person's own
 // session autopilot drives: typing there is the person's).
@@ -461,7 +469,7 @@ func (c *cli) runExe(in hookEventInput, command string) string {
 		cmd = exec.Command("sh", "-c", `sh -c "$1"; c=$?; echo "$c" > "$2"; exit "$c"`, "wp-exe", command, run.Status) // #nosec G204 G702 -- as above
 	}
 	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.Stdin = dir, f, f, nil
-	cmd.Env = humanExeEnv(os.Environ(), c.cfg.Token != "")
+	cmd.Env = humanExeEnv(os.Environ(), shouldStripExeToken(c.cfg, c.server()))
 	cmd.SysProcAttr = detachedProc()
 	start := time.Now()
 	if err := cmd.Start(); err != nil {

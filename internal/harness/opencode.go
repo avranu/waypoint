@@ -2,14 +2,53 @@ package harness
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// opencodeVersionFn reports the installed OpenCode CLI version string (or ""
+// when unavailable). Overridden in tests so Install never shells out to a
+// machine-dependent binary during unit tests.
+var opencodeVersionFn = detectOpenCodeVersion
+
+func detectOpenCodeVersion() string {
+	bin, err := DefaultLookPath("opencode")
+	if err != nil || bin == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").Output() // #nosec G204 -- looked-up opencode binary
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// parseOpenCodeMajor extracts the major semver number from `opencode --version`
+// output (e.g. "opencode v2.4.2", "1.18.32", "v1.2.0"). Returns (0, false) if
+// unparseable.
+func parseOpenCodeMajor(raw string) (int, bool) {
+	for _, tok := range strings.Fields(raw) {
+		tok = strings.TrimPrefix(strings.TrimSpace(tok), "v")
+		head, _, ok := strings.Cut(tok, ".")
+		if !ok || head == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(head); err == nil && n >= 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
 
 const (
 	// opencodeHookSchema is bumped whenever the generated plugin contract
@@ -537,29 +576,53 @@ func (opencodeAdapter) Install(path string, opts InstallOpts) (InstallResult, er
 		return res, err
 	}
 	ours := existed && bytes.Contains(old, []byte(opencodeHookMarker))
+	// Locate any legacy loose plugins/waypoint.js written by older schemas so
+	// both install (migration) and uninstall handle it cleanly.
+	var legacyPath string
+	if filepath.Base(path) == "index.js" && filepath.Base(filepath.Dir(path)) == "waypoint" {
+		cand := configTarget(filepath.Join(filepath.Dir(filepath.Dir(path)), "waypoint.js"))
+		if lb, lerr := os.ReadFile(cand); lerr == nil && bytes.Contains(lb, []byte(opencodeHookMarker)) { // #nosec G304 -- legacy waypoint opencode plugin
+			legacyPath = cand
+		}
+	}
 	res.Present = ours
 	if existed && !ours {
 		return res, fmt.Errorf("%s already exists and is not managed by Waypoint; move or remove it before running wp hook opencode", path)
 	}
-	if opts.OnlyIfInstalled && !ours {
+	if opts.OnlyIfInstalled && !ours && legacyPath == "" {
 		return res, nil
 	}
 	if opts.Uninstall {
-		if !ours {
+		if !ours && legacyPath == "" {
 			return res, nil
 		}
 		res.Changed = true
 		if opts.DryRun {
 			return res, nil
 		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return res, err
+		if ours {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return res, err
+			}
+			// Clean up the empty waypoint/ plugin directory if we created it.
+			if filepath.Base(path) == "index.js" && filepath.Base(filepath.Dir(path)) == "waypoint" {
+				_ = os.Remove(filepath.Dir(path))
+			}
 		}
-		// Clean up the empty waypoint/ plugin directory if we created it.
-		if filepath.Base(path) == "index.js" && filepath.Base(filepath.Dir(path)) == "waypoint" {
-			_ = os.Remove(filepath.Dir(path))
+		if legacyPath != "" {
+			if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return res, err
+			}
+			res.Notes = append(res.Notes, "removed legacy loose waypoint.js plugin")
 		}
 		return res, nil
+	}
+	// Warn explicitly if OpenCode 1.x is installed: schema 3 targets OpenCode v2+
+	// (plugins/waypoint/index.js) and must not silently delete a working 1.x plugin.
+	ver := opencodeVersionFn()
+	if major, ok := parseOpenCodeMajor(ver); ok && major < 2 {
+		res.Notes = append(res.Notes, fmt.Sprintf("OpenCode %s detected: Waypoint's OpenCode hooks require OpenCode v2+ (plugins/waypoint/index.js); upgrade OpenCode to v2+ for hooks to load", ver))
+		legacyPath = ""
 	}
 	noPrompts := opts.NoPrompts
 	if opts.KeepNoPrompts && ours {
@@ -571,15 +634,6 @@ func (opencodeAdapter) Install(path string, opts InstallOpts) (InstallResult, er
 		exe = "wp"
 	}
 	want := []byte(opencodePluginSource(exe, noPrompts))
-	// Clean up a legacy loose plugins/waypoint.js file written by older schemas
-	// when installing the OpenCode v2 directory plugin plugins/waypoint/index.js.
-	var legacyPath string
-	if filepath.Base(path) == "index.js" && filepath.Base(filepath.Dir(path)) == "waypoint" {
-		cand := filepath.Join(filepath.Dir(filepath.Dir(path)), "waypoint.js")
-		if lb, lerr := os.ReadFile(cand); lerr == nil && bytes.Contains(lb, []byte(opencodeHookMarker)) { // #nosec G304 -- legacy waypoint opencode plugin
-			legacyPath = cand
-		}
-	}
 	if existed && bytes.Equal(old, want) && legacyPath == "" {
 		return res, nil
 	}

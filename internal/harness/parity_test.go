@@ -269,6 +269,38 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("uninstall left file behind")
 	}
+	// 5745.2: Uninstall also removes a standalone legacy loose plugins/waypoint.js.
+	legacyOnly := filepath.Join(filepath.Dir(filepath.Dir(path)), "waypoint.js")
+	if err := os.WriteFile(legacyOnly, []byte("// "+opencodeHookMarker+" schema=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unLeg, err := a.Install(path, InstallOpts{Uninstall: true})
+	if err != nil || !unLeg.Changed {
+		t.Fatalf("uninstall legacy-only = %+v (%v), want Changed=true", unLeg, err)
+	}
+	if _, err := os.Stat(legacyOnly); !os.IsNotExist(err) {
+		t.Fatalf("uninstall left legacy plugins/waypoint.js behind")
+	}
+	// 5745.1: OpenCode 1.x emits a clear v2+ warning and does not delete a legacy 1.x plugin.
+	oldVerFn := opencodeVersionFn
+	opencodeVersionFn = func() string { return "opencode 1.18.32" }
+	t.Cleanup(func() { opencodeVersionFn = oldVerFn })
+	if err := os.WriteFile(legacyOnly, []byte("// "+opencodeHookMarker+" schema=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v1Res, err := a.Install(path, InstallOpts{Exe: "/opt/wp"})
+	if err != nil {
+		t.Fatalf("install under OpenCode 1.x = %v", err)
+	}
+	if !strings.Contains(strings.Join(v1Res.Notes, "\n"), "require OpenCode v2+") {
+		t.Errorf("expected OpenCode v2+ warning note on 1.x, got notes=%v", v1Res.Notes)
+	}
+	if _, err := os.Stat(legacyOnly); err != nil {
+		t.Errorf("expected OpenCode 1.x install to preserve legacy waypoint.js, stat err=%v", err)
+	}
+	opencodeVersionFn = oldVerFn
+	_ = os.Remove(legacyOnly)
+	_ = os.Remove(path)
 	// Unmanaged file is never overwritten.
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)

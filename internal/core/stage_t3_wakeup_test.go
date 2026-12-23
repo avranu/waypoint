@@ -378,12 +378,20 @@ func TestStageWakeupEdgeCases(t *testing.T) {
 	}
 	stallSID := t3Only.Session
 	e.s.deliverStageMessage(e.ctx, iss2.Issue, StructuredStageRun{SessionID: &stallSID, StageID: "plan"}, "revision needed", "stage:1:r1:revising")
-	var notifCount int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND title LIKE ?`, iss2.Reporter.ID, "%"+iss2.Key+"%").Scan(&notifCount); err != nil {
+	var queuedMsgCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`, stallSID, "stage:1:r1:revising").Scan(&queuedMsgCount); err != nil {
 		t.Fatal(err)
 	}
-	if notifCount == 0 {
-		t.Errorf("expected reporter notification when stage message remained queued for ended T3 session")
+	if queuedMsgCount != 1 {
+		t.Errorf("expected 1 queued session_message for ended T3 session, got %d", queuedMsgCount)
+	}
+	var notifCount int
+	wantTitle := "Structured stage update waiting on " + iss2.Key
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND title = ?`, iss2.Reporter.ID, wantTitle).Scan(&notifCount); err != nil {
+		t.Fatal(err)
+	}
+	if notifCount != 1 {
+		t.Errorf("expected exact waiting notification %q when stage message remained queued for ended T3 session, got %d", wantTitle, notifCount)
 	}
 
 	// 3. c11399: non-Claude tmux session with no online tmux_message runner is declined by canRunStageReview.
@@ -446,5 +454,130 @@ func TestStageWakeupEdgeCases(t *testing.T) {
 	}
 	if mj.CLIID != "" || mj.CLI != "claude" || mj.T3ThreadID != "mcp:launch:badcliid999" {
 		t.Errorf("MessageJob = %+v, want empty CLIID, CLI=claude, T3ThreadID=mcp:launch:badcliid999", mj)
+	}
+}
+
+// TestStageHandoffEndedT3FreshSessionAndLapsedFallback covers PR #875 review
+// findings c11530, c11533, and c11534.
+func TestStageHandoffEndedT3FreshSessionAndLapsedFallback(t *testing.T) {
+	a := newAPEnv(t)
+	e := a.env
+	a.runner(a.admin, "t3-handoff-box", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureT3Message, FeatureAudit}
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+	})
+
+	// c11530: autopilot-owned ended-turn T3 Claude session advancing to a FreshSession
+	// stage must fall back to deliverStageMessage instead of scheduling a fresh step
+	// that advanceStep immediately stops because EndedAt != nil.
+	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Fresh stage ended T3", Agent: "claude"})
+	res, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:      "SessionStart",
+		SessionID:  "cc-fresh-t3",
+		Machine:    "t3-handoff-box",
+		CLI:        "claude",
+		Cwd:        "/work/app",
+		T3ThreadID: "mcp:launch:freshthread1",
+		At:         a.clockNow().UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionEnd",
+		SessionID: "cc-fresh-t3",
+		Machine:   "t3-handoff-box",
+		CLI:       "claude",
+		Cwd:       "/work/app",
+		At:        a.clockNow().Add(time.Second).UnixMilli(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, res.Session); err != nil {
+		t.Fatal(err)
+	}
+	// Mark session as autopilot-owned (born from an autopilot step) so deliverStageHandoff
+	// would enter scheduleFreshStageStep if x.EndedAt == nil weren't checked.
+	if _, err := e.s.db.W.Exec(`INSERT INTO autopilot_steps(session_id, user_id, project_id, state, reason, detail, stop_at, due_at, next_session, next_session_at, created_at, updated_at)
+		VALUES (?, ?, ?, 'done', '', '', ?, ?, ?, ?, ?, ?)`,
+		res.Session, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli(), a.clockNow().UnixMilli(), res.Session, a.clockNow().UnixMilli(), a.clockNow().UnixMilli(), a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Enable autopilot on the project so deliverStageHandoff enters the FreshSession branch.
+	apOn := true
+	if _, err := e.s.SetAutopilot(e.ctx, a.admin, a.p.Key, AutopilotSettingInput{Enabled: &apOn}); err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore := len(a.jobs)
+	sid := res.Session
+	e.s.deliverStageHandoff(e.ctx, a.p, iss.Issue, StructuredStageRun{
+		ID:           77,
+		IssueID:      iss.ID,
+		StageIndex:   1,
+		StageID:      "implement",
+		StageName:    "Implement",
+		State:        stages.StateWorking,
+		FreshSession: true,
+		SessionID:    &sid,
+	}, 2, false)
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("c11530: expected deliverStageHandoff to enqueue T3 wakeup job for ended-turn T3 session, got %d jobs", len(a.jobs)-jobsBefore)
+	}
+	var stoppedSteps int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM autopilot_steps WHERE session_id = ? AND state = ?`, res.Session, StepStopped).Scan(&stoppedSteps); err != nil {
+		t.Fatal(err)
+	}
+	if stoppedSteps != 0 {
+		t.Errorf("c11530: expected 0 stopped autopilot_steps for ended-turn T3 session, got %d", stoppedSteps)
+	}
+
+	// c11534: a lapsed (>24h) or left-alone ended_at IS NULL session on the same
+	// issue must NOT beat the bound wakeable ended-turn T3 session.
+	staleRes, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "cc-stale-nolast",
+		Machine:   "t3-handoff-box",
+		CLI:       "claude",
+		Cwd:       "/work/app",
+		At:        a.clockNow().Add(-48 * time.Hour).UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftRes, err := e.s.SessionHook(e.ctx, a.ag, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "cc-left-alone",
+		Machine:   "t3-handoff-box",
+		CLI:       "claude",
+		Cwd:       "/work/app",
+		At:        a.clockNow().UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`, iss.ID, a.clockNow().Add(-48*time.Hour).UnixMilli(), staleRes.Session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, left_alone_at = ? WHERE id = ?`, iss.ID, a.clockNow().UnixMilli(), leftRes.Session); err != nil {
+		t.Fatal(err)
+	}
+	resolved := e.s.resolveLiveStageSession(e.ctx, iss.Issue, StructuredStageRun{SessionID: &sid})
+	if resolved == nil || resolved.ID != res.Session {
+		t.Fatalf("c11534: resolveLiveStageSession picked %+v, want bound wakeable T3 session %d", resolved, res.Session)
+	}
+
+	// c11533: archivedSessionPieces finds gemini-<cli_id> pieces and identifies gemini-cli source hint.
+	nowMS := a.clockNow().UnixMilli()
+	if _, err := e.s.db.W.Exec(`INSERT INTO transcript_pieces(user_id, machine, session, file, kind, gen, fp, from_off, to_off, raw_bytes, stored_bytes, sha256, path, created_at, redacted)
+		VALUES (?, 'devbox', 'gemini-gem-sess-1', 'gemini-cli/projA/main.jsonl', 'gemini-cli', 1, 'fp1', 0, 12, 12, 12, 'abc', 'p', ?, 1)`,
+		a.admin.User.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	pieces, err := e.s.archivedSessionPieces(e.ctx, transcriptSessionRef{userID: a.admin.User.ID, machine: "devbox", cliID: "gem-sess-1"})
+	if err != nil || len(pieces) != 1 {
+		t.Fatalf("c11533: archivedSessionPieces(gem-sess-1) = (%d, %v), want 1 piece", len(pieces), err)
+	}
+	if got := transcriptSourceHint(pieces[0].file, "gemini-cli"); got != "gemini-cli" {
+		t.Errorf("c11533: transcriptSourceHint = %q, want gemini-cli", got)
 	}
 }

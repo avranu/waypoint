@@ -2058,45 +2058,46 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 // T3-hosted thread (including mcp:launch:* Claude Code threads whose subprocess
 // emitted SessionEnd at turn end) that has not lapsed or been left alone (WP-2671).
 func (s *Service) stageSessionDeliverable(ctx context.Context, x *AgentSession, nowMS int64) bool {
-	if x == nil {
+	if x == nil || sessionLeftAlone(ctx, s.db.R, x.ID) {
+		return false
+	}
+	if nowMS-x.LastSeenAt.UnixMilli() > sessionEndedAfter.Milliseconds() {
 		return false
 	}
 	if x.EndedAt == nil {
 		return true
 	}
-	if cleanT3ThreadID(x.T3ThreadID) == "" || sessionLeftAlone(ctx, s.db.R, x.ID) {
-		return false
-	}
-	return nowMS-x.LastSeenAt.UnixMilli() <= sessionEndedAfter.Milliseconds()
+	return cleanT3ThreadID(x.T3ThreadID) != ""
 }
 
 // resolveLiveStageSession returns the deliverable session bound to stage,
-// preferring any live session (EndedAt == nil) over an ended-turn T3 session
-// so a newer live session on the issue always wins over a closed T3 thread,
-// while still falling back to a wakeable T3 session when no live session exists
-// (2525.7, WP-2671).
+// preferring any live session (EndedAt == nil, not lapsed or left alone) over
+// an ended-turn T3 session so a newer live session on the issue always wins
+// over a closed T3 thread, while still falling back to a wakeable T3 session
+// when no live session exists (2525.7, WP-2671).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
+	freshSince := now - sessionEndedAfter.Milliseconds()
 	var boundEndedT3 *AgentSession
 	if stage.SessionID != nil && *stage.SessionID > 0 {
 		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil {
-			if x.EndedAt == nil {
-				return x
-			}
 			if s.stageSessionDeliverable(ctx, x, now) {
+				if x.EndedAt == nil {
+					return x
+				}
 				boundEndedT3 = x
 			}
 		}
 	}
 	var fallbackID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID).Scan(&fallbackID); err != nil || fallbackID == 0 {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, freshSince).Scan(&fallbackID); err != nil || fallbackID == 0 {
 		// No live session on this issue: keep the bound wakeable T3 session if
 		// we have one, else fall back to the newest recent T3-backed session on
 		// the issue whose subprocess ended its turn while awaiting stage review (WP-2671).
 		if boundEndedT3 != nil {
 			return boundEndedT3
 		}
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND t3_thread_id != '' AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, now-sessionEndedAfter.Milliseconds()).Scan(&fallbackID); err != nil || fallbackID == 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND t3_thread_id != '' AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, freshSince).Scan(&fallbackID); err != nil || fallbackID == 0 {
 			return nil
 		}
 	}
@@ -2134,10 +2135,11 @@ func (s *Service) deliverStageHandoff(ctx context.Context, p *Project, iss *Issu
 	stage.SessionID = &sid
 
 	// Clean next-stage handoff on the same worktree via real autopilot_steps when
-	// FreshSession is true and autopilot is ON and owns this session (2465.2, 2465.3).
+	// FreshSession is true, the session has not ended (advanceStep stops steps on
+	// EndedAt != nil), and autopilot is ON and owns this session (2465.2, 2465.3).
 	// A stage meant for a fresh session that gets none says so in its prompt.
 	fellBack := !isRevision && stage.FreshSession
-	if fellBack && !cliPolledSession(x) {
+	if fellBack && !cliPolledSession(x) && x.EndedAt == nil {
 		on, _, err := s.autopilotFor(ctx, s.db.R, x.userID, p.ID)
 		mine, oerr := autopilotOwns(ctx, s.db.R, x.ID)
 		if err == nil && on && oerr == nil && mine {

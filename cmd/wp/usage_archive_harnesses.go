@@ -276,6 +276,23 @@ func geminiTranscriptRoots(home string) []string {
 	return roots
 }
 
+func geminiUsageFile(p string) usageFile {
+	base := strings.TrimSuffix(filepath.Base(p), ".jsonl")
+	fileKey := "gemini-cli/main.jsonl"
+	parent := filepath.Dir(p)
+	if filepath.Base(parent) == "chats" {
+		if proj := filepath.Base(filepath.Dir(parent)); proj != "" && proj != "." && proj != "/" && proj != "tmp" {
+			fileKey = "gemini-cli/" + sanitizeTranscriptSession(proj) + "/main.jsonl"
+		}
+	}
+	return usageFile{
+		Path:    p,
+		Session: sanitizeTranscriptSession("gemini-" + base),
+		Kind:    "gemini-cli",
+		FileKey: fileKey,
+	}
+}
+
 func discoverGeminiTranscripts(home string) []usageFile {
 	var out []usageFile
 	for _, root := range geminiTranscriptRoots(home) {
@@ -286,16 +303,10 @@ func discoverGeminiTranscripts(home string) []usageFile {
 			if err != nil || d.IsDir() {
 				return nil
 			}
-			if !strings.HasSuffix(d.Name(), ".jsonl") {
+			if !strings.HasSuffix(d.Name(), ".jsonl") || filepath.Base(filepath.Dir(p)) != "chats" {
 				return nil
 			}
-			base := strings.TrimSuffix(d.Name(), ".jsonl")
-			out = append(out, usageFile{
-				Path:    p,
-				Session: sanitizeTranscriptSession("gemini-" + base),
-				Kind:    "gemini-cli",
-				FileKey: "gemini-cli/main.jsonl",
-			})
+			out = append(out, geminiUsageFile(p))
 			return nil
 		})
 	}
@@ -354,8 +365,7 @@ func harnessFileOfPath(p string) (usageFile, bool) {
 			}
 		}
 		if isGemini {
-			base := strings.TrimSuffix(filepath.Base(p), ".jsonl")
-			return usageFile{Path: p, Session: sanitizeTranscriptSession("gemini-" + base), Kind: "gemini-cli", FileKey: "gemini-cli/main.jsonl"}, true
+			return geminiUsageFile(p), true
 		}
 	}
 	return usageFile{}, false

@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"maps"
 	"path"
 	"strconv"
 	"strings"
@@ -132,10 +133,7 @@ func normalizeOpenCodeQuestions(rawArgs json.RawMessage) json.RawMessage {
 			qs[i] = item
 			continue
 		}
-		cp := make(map[string]any, len(qm)+1)
-		for k, v := range qm {
-			cp[k] = v
-		}
+		cp := maps.Clone(qm)
 		if _, hasMS := cp["multiSelect"]; !hasMS {
 			if mult, ok := cp["multiple"].(bool); ok {
 				cp["multiSelect"] = mult
@@ -147,10 +145,7 @@ func normalizeOpenCodeQuestions(rawArgs json.RawMessage) json.RawMessage {
 	if !changed {
 		return rawArgs
 	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
+	out := maps.Clone(m)
 	out["questions"] = qs
 	return marshalCanonical(out, rawArgs)
 }

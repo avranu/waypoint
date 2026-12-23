@@ -227,14 +227,15 @@ func kitSync(c *cli, args []string) error {
 
 // kitSyncResult is what syncing one checkout did.
 type kitSyncResult struct {
-	Dir     string   `json:"dir"`
-	Repo    string   `json:"repo"`
-	Commit  string   `json:"commit"`
-	Plan    kitPlan  `json:"plan"`
-	Errors  []string `json:"errors"`
-	Skipped bool     `json:"skipped"` // nothing changed since the last sync
-	summary string
-	failed  bool
+	Dir               string   `json:"dir"`
+	Repo              string   `json:"repo"`
+	Commit            string   `json:"commit"`
+	Plan              kitPlan  `json:"plan"`
+	AntigravitySkills []string `json:"antigravity_skills,omitempty"`
+	Errors            []string `json:"errors"`
+	Skipped           bool     `json:"skipped"` // nothing changed since the last sync
+	summary           string
+	failed            bool
 }
 
 // syncKitDir syncs the checkout at dir. resolved is what its repo gets,
@@ -299,8 +300,11 @@ func (c *cli) syncKitDir(ctx context.Context, dir string, resolved *kitResolved,
 			for _, err := range agyErrs {
 				res.Errors = append(res.Errors, err.Error())
 			}
-		} else if len(agySkills) > 0 && !o.quiet {
-			c.printf("Antigravity skills to sync: %s\n", strings.Join(agySkills, ", "))
+		} else if len(agySkills) > 0 {
+			res.AntigravitySkills = agySkills
+			if !o.quiet && !c.asJSON {
+				c.printf("Antigravity skills to sync: %s\n", strings.Join(agySkills, ", "))
+			}
 		}
 		c.printKitPlan(res, true, false)
 		return res, nil

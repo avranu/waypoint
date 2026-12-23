@@ -1130,7 +1130,7 @@ func (c *cli) resumeTaskClock(sessionID, cwd, prompt string) string {
 	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
 		return ""
 	}
-	prompt = core.UnwrapPasted(prompt)
+	prompt = core.UnwrapT3UserRequest(prompt)
 	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
 		return ""
 	}
