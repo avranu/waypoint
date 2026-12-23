@@ -444,4 +444,5 @@ type HookDowngradeDirective struct {
 	Action        string `json:"action"` // stop, takeover
 	TakeoverModel string `json:"takeover_model,omitempty"`
 	Reason        string `json:"reason"`
+	StoppedAt     int64  `json:"-"`
 }

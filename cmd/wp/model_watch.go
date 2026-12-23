@@ -328,7 +328,7 @@ func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath, agent
 	}
 	ev := core.HookEvent{
 		Event:          "PostModelSwitch",
-		At:             mismatch.At,
+		At:             time.Now().UnixMilli(),
 		SessionID:      sessionID,
 		Machine:        machineName(),
 		FromModel:      mismatch.RequestedModel,

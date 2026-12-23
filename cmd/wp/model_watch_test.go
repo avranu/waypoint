@@ -526,6 +526,13 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 	if got := cAnchor.resolveActiveHookModel("sess-resume-anchor", "", rec2Path); got != "claude-opus-5-6" {
 		t.Fatalf("resolveActiveHookModel pre-API-call = %q, want claude-opus-5-6", got)
 	}
+	// Round 7 Gap 1: harnessModelEffort (used for X-Waypoint-Model on ordinary CLI
+	// writes like `wp new` / `wp testsum` / `wp hook claude-pause`) must honor the
+	// post-recovery declared model instead of regressing agent_sessions.model to 4.8.
+	t.Setenv("WAYPOINT_TRANSCRIPT", rec2Path)
+	if m, _ := cAnchor.harnessModelEffort("claude", "sess-resume-anchor"); m != "claude-opus-5-6" {
+		t.Fatalf("harnessModelEffort on recovered session = %q, want claude-opus-5-6", m)
+	}
 	// Now if Anthropic downgrades the NEW turn after decl.Offset to 4.8, it MUST detect 5.6->4.8!
 	f, err = os.OpenFile(rec2Path, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -539,5 +546,9 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 	}
 	if got := cAnchor.resolveActiveHookModel("sess-resume-anchor", "", rec2Path); got != "claude-opus-4-8" {
 		t.Fatalf("resolveActiveHookModel after fresh post-recovery 4.8 = %q, want claude-opus-4-8", got)
+	}
+	cAnchor.harnessModelKey = ""
+	if m, _ := cAnchor.harnessModelEffort("claude", "sess-resume-anchor"); m != "claude-opus-4-8" {
+		t.Fatalf("harnessModelEffort after fresh post-recovery 4.8 = %q, want claude-opus-4-8", m)
 	}
 }

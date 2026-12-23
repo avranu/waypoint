@@ -602,9 +602,9 @@ func (s *Store) DowngradeByJobID(ctx context.Context, jobID int64) (int64, error
 // sessionID, if any.
 func (s *Store) ActiveDowngradeStop(ctx context.Context, q queryer, sessionID int64) (*HookDowngradeDirective, error) {
 	var d HookDowngradeDirective
-	err := q.QueryRowContext(ctx, `SELECT id, from_model, to_model, policy_action, takeover_model, reason
+	err := q.QueryRowContext(ctx, `SELECT id, from_model, to_model, policy_action, takeover_model, reason, created_at
 		FROM model_downgrades WHERE session_id = ? AND stopped_session = 1 ORDER BY id DESC LIMIT 1`, sessionID).
-		Scan(&d.DowngradeID, &d.FromModel, &d.ToModel, &d.Action, &d.TakeoverModel, &d.Reason)
+		Scan(&d.DowngradeID, &d.FromModel, &d.ToModel, &d.Action, &d.TakeoverModel, &d.Reason, &d.StoppedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

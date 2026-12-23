@@ -1176,4 +1176,98 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 	if auditSubjModel != "claude-opus-5-6" {
 		t.Fatalf("post-recovery Stop audit recorded subject_model=%q, want claude-opus-5-6", auditSubjModel)
 	}
+
+	// Round 7 Gap 2: A delayed pre-downgrade UserPromptSubmit@T1 or SessionStart(resume)@T1
+	// drained from wp's local outbox AFTER a PreToolUse downgrade stop at T2 > T1 must NOT
+	// clear model_downgrades.stopped_session or overwrite agent_sessions.model back to 5.6.
+	t1 := e.clockNow().Add(5 * time.Second)
+	t2 := t1.Add(10 * time.Second)
+	t3 := t2.Add(10 * time.Second)
+	e.setClock(t2)
+	if resStopDG, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:          "PostModelSwitch",
+		At:             t2.UnixMilli(),
+		SessionID:      "parent-opus-sub",
+		Machine:        "devbox",
+		Cwd:            "/repo/app",
+		FromModel:      "claude-opus-5-6",
+		RequestedModel: "claude-opus-5-6",
+		Model:          "claude-opus-4-8",
+		Source:         "transcript_mismatch_pretool",
+	}}); err != nil || resStopDG.DowngradeStop == nil {
+		t.Fatalf("expected downgrade stop at T2, got res=%+v err=%v", resStopDG, err)
+	}
+	e.setClock(t3)
+	resDrain, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{
+		{
+			Event:       "UserPromptSubmit",
+			At:          t1.UnixMilli(), // queued BEFORE T2 downgrade
+			SessionID:   "parent-opus-sub",
+			Machine:     "devbox",
+			Cwd:         "/repo/app",
+			Model:       "claude-opus-5-6",
+			ActiveModel: "claude-opus-5-6",
+			Prompt:      "Pre-downgrade queued prompt",
+		},
+		{
+			Event:     "SessionStart",
+			Source:    "resume",
+			At:        t1.UnixMilli(), // stale resume BEFORE T2 downgrade
+			SessionID: "parent-opus-sub",
+			Machine:   "devbox",
+			Cwd:       "/repo/app",
+			Model:     "claude-opus-5-6",
+		},
+		{
+			Event:       "Stop",
+			At:          t3.UnixMilli(),
+			SessionID:   "parent-opus-sub",
+			Machine:     "devbox",
+			Cwd:         "/repo/app",
+			Model:       "claude-opus-4-8",
+			ActiveModel: "claude-opus-4-8",
+			LastMessage: "Stopped on downgraded 4.8.",
+		},
+	})
+	if err != nil || resDrain.DowngradeStop == nil {
+		t.Fatalf("delayed pre-downgrade outbox batch cleared active downgrade stop: res=%+v err=%v", resDrain, err)
+	}
+	var stillStopped int
+	var curModel string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT stopped_session FROM model_downgrades WHERE session_id = (SELECT id FROM agent_sessions WHERE cli_id = 'parent-opus-sub') ORDER BY id DESC LIMIT 1`).Scan(&stillStopped); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model FROM agent_sessions WHERE cli_id = 'parent-opus-sub'`).Scan(&curModel); err != nil {
+		t.Fatal(err)
+	}
+	if stillStopped != 1 || curModel != "claude-opus-4-8" {
+		t.Fatalf("after stale outbox drain: stopped_session=%d model=%q, want 1 and claude-opus-4-8", stillStopped, curModel)
+	}
+	// Meanwhile, a multi-event batch ending in a genuine post-stop recovery at T4 >= T2 MUST clear the stop!
+	t4 := t3.Add(5 * time.Second)
+	e.setClock(t4)
+	resBatchRec, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{
+		{
+			Event:       "UserPromptSubmit",
+			At:          t1.UnixMilli(),
+			SessionID:   "parent-opus-sub",
+			Machine:     "devbox",
+			Cwd:         "/repo/app",
+			Model:       "claude-opus-5-6",
+			ActiveModel: "claude-opus-5-6",
+			Prompt:      "Stale prompt in same batch as real recovery",
+		},
+		{
+			Event:     "PostModelSwitch",
+			At:        t4.UnixMilli(),
+			SessionID: "parent-opus-sub",
+			Machine:   "devbox",
+			Cwd:       "/repo/app",
+			FromModel: "claude-opus-4-8",
+			Model:     "claude-opus-5-6",
+		},
+	})
+	if err != nil || resBatchRec.DowngradeStop != nil {
+		t.Fatalf("genuine recovery after stale outbox item in same batch failed to clear stop: res=%+v err=%v", resBatchRec, err)
+	}
 }

@@ -1729,6 +1729,11 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			// and live transcript safety signals (WP-2694). Ignore subagent
 			// events (ev.AgentID != "") so spawning a Haiku/Sonnet subagent
 			// never falsely triggers a tier_drop downgrade on its Opus parent.
+			// Recompute per event so a later recovery in a multi-event outbox
+			// batch can clear an earlier stop while a stale pre-downgrade event
+			// cannot clear a newer stop.
+			res.DowngradeStop = nil
+			evAt := s.hookTime(&ev)
 			if strings.TrimSpace(ev.AgentID) == "" {
 				fromM := cmp(strings.TrimSpace(ev.FromModel), strings.TrimSpace(prevModel))
 				toM := cmp(strings.TrimSpace(ev.ActiveModel), strings.TrimSpace(ev.Model))
@@ -1738,14 +1743,14 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				// Stop, SessionStart, or explicit FromModel/RequestedModel).
 				shouldCheckDowngrade := ev.Event != "UserPromptSubmit" || strings.TrimSpace(ev.FromModel) != "" || strings.TrimSpace(ev.RequestedModel) != ""
 				if shouldCheckDowngrade && toM != "" && (fromM != "" || strings.TrimSpace(ev.RequestedModel) != "") {
-					if dir, derr := s.checkModelDowngradeTx(ctx, t, actor, x, fromM, toM, strings.TrimSpace(ev.RequestedModel), s.hookTime(&ev)); derr != nil {
+					if dir, derr := s.checkModelDowngradeTx(ctx, t, actor, x, fromM, toM, strings.TrimSpace(ev.RequestedModel), evAt); derr != nil {
 						s.log.WarnContext(ctx, "model watch: check downgrade", "session", x.ID, "err", derr)
 					} else if dir != nil {
 						res.DowngradeStop = dir
 					}
 				}
 				if len(ev.SafetySignals) > 0 {
-					if dir, serr := s.recordHookSafetySignalsTx(ctx, t, actor, x, &ev, s.hookTime(&ev)); serr != nil {
+					if dir, serr := s.recordHookSafetySignalsTx(ctx, t, actor, x, &ev, evAt); serr != nil {
 						s.log.WarnContext(ctx, "model watch: record hook safety signals", "session", x.ID, "err", serr)
 					} else if dir != nil {
 						res.DowngradeStop = dir
@@ -1753,12 +1758,13 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				}
 				if res.DowngradeStop == nil && s.modelWatch != nil {
 					if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
-						// If the session recovered to a model at least as capable as
-						// the pre-downgrade FromModel (e.g., via `claude --resume --model`,
-						// `/model` PostModelSwitch, or UserPromptSubmit on the upgraded model),
-						// clear the active stop instead of permanently bricking the session!
+						// Only clear an active downgrade stop when a recovery event
+						// (SessionStart, PostModelSwitch, or UserPromptSubmit)
+						// occurred at or after the stop was recorded — never on a
+						// delayed pre-downgrade event drained from the CLI outbox!
 						if toM != "" && activeDir.FromModel != "" && !modelwatch.AssessDowngrade(activeDir.FromModel, toM, "").IsDowngrade &&
-							(ev.Event == "SessionStart" || ev.Event == "PostModelSwitch" || ev.Event == "UserPromptSubmit") {
+							(ev.Event == "SessionStart" || ev.Event == "PostModelSwitch" || ev.Event == "UserPromptSubmit") &&
+							evAt >= activeDir.StoppedAt {
 							if cerr := s.modelWatch.ClearSessionDowngradeStopsTx(ctx, t, x.ID); cerr != nil {
 								s.log.WarnContext(ctx, "model watch: clear recovered downgrade stop", "session", x.ID, "err", cerr)
 							}
@@ -2200,7 +2206,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 			// weakest model observed, the one switched from included
 			// (recordObserved).
 			allowModel = created || at >= x.LastSeenAt.UnixMilli()
-		case ev.Event == "SessionStart" && (created || (!nonClaude && ev.Source == "resume")):
+		case ev.Event == "SessionStart" && (created || (!nonClaude && ev.Source == "resume" && at >= x.LastSeenAt.UnixMilli())):
 			allowModel = true
 		case claim && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
