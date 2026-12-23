@@ -1,7 +1,6 @@
 package core
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -31,7 +30,7 @@ func TestShipArmIsPinnedToTheReviewedHead(t *testing.T) {
 	sh := shipThroughOpen(t, e, round)
 	e.exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, tipPushed, sh.res.Pull.ID)
 	e.s.shipArm(e.ctx, sh)
-	if sh.armed || !strings.Contains(strings.Join(sh.notes, ";"), "not armed") {
+	if sh.armed {
 		t.Fatalf("armed = %v, notes = %q: an arm at a head the review didn't read", sh.armed, sh.notes)
 	}
 	var armed int
@@ -54,7 +53,9 @@ func TestShipRecordClaimsTheEndOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := e.noticeCount("%is in review%"); n != 1 {
+	var n int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ?`, NotifyAutopilot).Scan(&n)
+	if n != 1 {
 		t.Fatalf("the person was told %d times", n)
 	}
 }

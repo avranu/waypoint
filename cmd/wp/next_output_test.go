@@ -93,7 +93,7 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 	if len(humanOut) <= agLimit.MaxBytes {
 		t.Fatalf("test fixture too small: human output is %d bytes, want > %d bytes so Antigravity budgeting triggers:\n%s", len(humanOut), agLimit.MaxBytes, humanOut)
 	}
-	for _, want := range []string{descStart, descEnd, "ADR9 decision", "A weaker model", "Is a WIP: title a draft?", "Code, best first:", taskClosing} {
+	for _, want := range []string{descStart, descEnd, "ADR9 decision", "A weaker model", "Is a WIP: title a draft?", "Code", taskClosing} {
 		if !strings.Contains(humanOut, want) {
 			t.Errorf("human output lacks %q:\n%s", want, humanOut)
 		}

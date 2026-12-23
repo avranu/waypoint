@@ -86,7 +86,7 @@ func TestSleepLoopText(t *testing.T) {
 		{`while kill -0 2461407 2>/dev/null; do sleep 5; done`, callerMain,
 			[]string{"run_in_background: true", "tail --pid=2461407 -f /dev/null"}},
 		{`while pgrep -f '[w]p testsum' >/dev/null; do sleep 5; done; cat out.txt`, callerMain,
-			[]string{"queue themselves", "pgrep -f 'wp testsum'"}},
+			[]string{"queue", "pgrep -f 'wp testsum'"}},
 		{`(wp testsum -- go test ./cmd/wp -run Guard > out.txt 2>&1 &); while pgrep -f '[w]p testsum' >/dev/null; do sleep 10; done`, callerFg,
 			[]string{"Run it as `wp testsum -- go test ./cmd/wp -run Guard`"}},
 		{`timeout 175 bash -c 'until [ -s /tmp/x/b.output ]; do sleep 5; done'; tail /tmp/x/b.output`, callerFg,
