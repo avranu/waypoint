@@ -268,49 +268,69 @@ func (s *Service) botHeld(ctx context.Context, prID int64, rc *PRReviewComment) 
 	return rc != nil && rc.FindingID == 0 && (rc.botComment() || rc.Kind == "relayed") && s.isBotCommentFlagged(ctx, prID, rc)
 }
 
-const botScreenCacheMax = 4096
+const (
+	botScreenCacheMax = 4096
+	botScreenErrTTL   = 30 * time.Second
+)
 
-// botTextHold says why relayed bot text (a CodeRabbit review, a Dependabot
-// changelog) must wait for a person, or nil when it may be read. It fails
-// closed (WP-2710): the injection rules hold what they match; any other text
-// is held unless a safety screen model is configured and read all of it (every
-// overlapping chunk, see screenByModel). A model that cannot answer yet, or a
-// failed lookup, holds it too. Model verdicts are remembered by text hash.
+type botScreenCacheEntry struct {
+	why       string
+	transient bool
+	expiresAt time.Time
+}
+
+// botTextScreen says why relayed bot text (a CodeRabbit review, a Dependabot
+// changelog) must wait for a person, or nil when it may be read, and whether
+// a hold came from a transient screen-model or config-lookup failure rather
+// than a definitive rule hit, model flag, oversize payload, or unconfigured
+// screen. It fails closed (WP-2710): the injection rules hold what they match;
+// any other text is held unless a safety screen model is configured and read
+// all of it (every overlapping chunk, see screenByModel). Model verdicts are
+// remembered by text hash after confirming a screen model is still configured;
+// transient failures are cached for botScreenErrTTL so repeated packet and
+// poll passes do not hammer a failing model (audit 5832.3).
 // It makes a model call on a miss: call it outside a transaction.
-func (s *Service) botTextHold(ctx context.Context, text string) []string {
+func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, bool) {
 	if strings.TrimSpace(text) == "" {
-		return nil
+		return nil, false
 	}
 	if rules := screenBotTextRules(text); len(rules) > 0 {
-		return rules
-	}
-	key := textHash(text)
-	if v, ok := s.botScreens.Load(key); ok {
-		if why := v.(string); why != "" {
-			return []string{why}
-		}
-		return nil
+		return rules, false
 	}
 	configured, err := s.screenConfigured(ctx)
 	switch {
 	case err != nil:
-		return []string{"the safety screen could not be checked"}
+		return []string{"the safety screen could not be checked"}, true
 	case !configured:
 		if s.AllowUnconfiguredSafetyClear {
-			return nil
+			return nil, false
 		}
-		return []string{screenUnconfiguredReason}
+		return []string{screenUnconfiguredReason}, false
+	}
+	key := textHash(text)
+	now := s.now()
+	if v, ok := s.botScreens.Load(key); ok {
+		e := v.(botScreenCacheEntry)
+		if e.expiresAt.IsZero() || now.Before(e.expiresAt) {
+			if e.why != "" {
+				return []string{e.why}, e.transient
+			}
+			return nil, false
+		}
+		s.botScreens.Delete(key)
 	}
 	ans, _, err := s.screenWith(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: key}, false)
-	why := ""
+	entry := botScreenCacheEntry{}
 	switch {
 	case errors.Is(err, errScreenOversize):
-		why = screenOversizeReason
+		entry.why = screenOversizeReason
 	case err != nil:
-		return []string{"the safety screen has not read it yet"}
+		entry.why = "the safety screen has not read it yet"
+		entry.transient = true
+		entry.expiresAt = now.Add(botScreenErrTTL)
 	default:
 		if flags := cleanFlags(ans.Flags); screenVerdict(nil, flags) == SafetyHold {
-			why = cmp(clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300), "flagged "+strings.Join(flags, ", "))
+			entry.why = cmp(clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300), "flagged "+strings.Join(flags, ", "))
 		}
 	}
 	n := 0
@@ -318,11 +338,17 @@ func (s *Service) botTextHold(ctx context.Context, text string) []string {
 	if n >= botScreenCacheMax {
 		s.botScreens.Clear()
 	}
-	s.botScreens.Store(key, why)
-	if why != "" {
-		return []string{why}
+	s.botScreens.Store(key, entry)
+	if entry.why != "" {
+		return []string{entry.why}, entry.transient
 	}
-	return nil
+	return nil, false
+}
+
+// botTextHold is botTextScreen without the transient-failure flag.
+func (s *Service) botTextHold(ctx context.Context, text string) []string {
+	reasons, _ := s.botTextScreen(ctx, text)
+	return reasons
 }
 
 // isBotCommentFlagged is a boolean convenience wrapper for babysit gating.

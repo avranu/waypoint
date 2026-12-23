@@ -250,6 +250,6 @@ func TestTrustBoundaryP3_StoredRuleOnlyClearIsNotTrusted(t *testing.T) {
 		t.Fatal(err)
 	}
 	if verdict != SafetyHold {
-		t.Fatal(fmt.Sprintf("re-screen of a legacy clear with no model should hold, got %q", verdict))
+		t.Fatalf("re-screen of a legacy clear with no model should hold, got %q", verdict)
 	}
 }
