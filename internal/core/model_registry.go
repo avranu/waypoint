@@ -302,9 +302,11 @@ func resolveStrengthAtQ(ctx context.Context, q queryer, m strength.Model, atMS i
 }
 
 // recordRunnerDiscoveryTx brings a runner's rows in discovered_models to what
-// it now reports: its CLIs' models when clis is non-nil (a CLI reporting none,
-// signed out or gone, loses its rows) and its T3 manifest when t3Models is
-// non-nil. An administrator's runner also advances the shared alias history.
+// it now reports: its CLIs' models when clis is non-nil (a CLI reporting none
+// while signed out or absent loses its rows; an unfinished probe with
+// SignedIn == nil preserves its last rows) and its full T3 model-manifest.json
+// snapshot when t3Models is non-nil (pruning models no longer in that runner's
+// manifest). An administrator's runner also advances the shared alias history.
 func (s *Service) recordRunnerDiscoveryTx(ctx context.Context, t *tx, runnerID int64, clis []RunnerCLI, t3Models *[]RunnerT3Model, nowMS int64) error {
 	if runnerID <= 0 {
 		return nil

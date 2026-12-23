@@ -670,11 +670,20 @@ func (s *Service) providerModels(ctx context.Context, p *AIProvider) ([]AIModel,
 	if ok && time.Since(c.at) <= 10*time.Minute {
 		return c.models, nil
 	}
-	return s.refreshProviderModels(ctx, p)
+	ms, err := s.refreshProviderModels(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if len(ms) == 0 && len(c.models) > 0 {
+		return c.models, nil
+	}
+	return ms, nil
 }
 
 // refreshProviderModels fetches the provider's live /models list and updates
 // this Service's cache so scheduled catalog syncs never read stale entries.
+// A transient empty listing (HTTP 200 {"data":[]}) does not overwrite an
+// existing non-empty cached list (Audit #5748.3).
 func (s *Service) refreshProviderModels(ctx context.Context, p *AIProvider) ([]AIModel, error) {
 	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	ms, err := s.LLM.Models(lctx, p)
@@ -686,8 +695,10 @@ func (s *Service) refreshProviderModels(ctx context.Context, p *AIProvider) ([]A
 	if s.modelLists.m == nil {
 		s.modelLists.m = map[int64]cachedModels{}
 	}
-	//wplint:ignore clock a per-service cache whose age providerModels measures with time.Since, in real time
-	s.modelLists.m[p.ID] = cachedModels{at: time.Now(), models: ms}
+	if len(ms) > 0 || len(s.modelLists.m[p.ID].models) == 0 {
+		//wplint:ignore clock a per-service cache whose age providerModels measures with time.Since, in real time
+		s.modelLists.m[p.ID] = cachedModels{at: time.Now(), models: ms}
+	}
 	s.modelLists.Unlock()
 	return ms, nil
 }

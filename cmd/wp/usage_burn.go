@@ -31,6 +31,7 @@ type burnPrice struct {
 	CacheWrite5m float64 `json:"cache_write_5m"`
 	CacheWrite1h float64 `json:"cache_write_1h"`
 	CacheRead    float64 `json:"cache_read"`
+	Deleted      bool    `json:"deleted,omitempty"`
 }
 
 // burnFallbackPrices are used when a model has no prefix match in the server's
@@ -39,30 +40,30 @@ type burnPrice struct {
 // 0326_claude_model_prices.sql), no more and no less, so the CLI prices no id
 // the server leaves unpriced (TestBurnFallbackMatchesSeed checks both ways).
 var burnFallbackPrices = []burnPrice{
-	{"claude-fable-5-2", 8, 40, 10, 16, 0.2},
-	{"claude-mythos-5-2", 8, 40, 10, 16, 0.2},
-	{"claude-fable-5-1", 10, 50, 12.5, 20, 0.25},
-	{"claude-mythos-5-1", 10, 50, 12.5, 20, 0.25},
-	{"claude-fable-5", 10, 50, 12.5, 20, 1},
-	{"claude-opus-5-5", 4, 20, 5, 8, 0.2},
-	{"claude-opus-5", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-8", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-7", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-6", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-5", 5, 25, 6.25, 10, 0.5},
-	{"claude-sonnet-5-5", 2, 10, 2.5, 4, 0.1},
-	{"claude-sonnet-5", 2, 10, 2.5, 4, 0.2},
-	{"claude-sonnet-4-6", 3, 15, 3.75, 6, 0.3},
-	{"claude-sonnet-4-5", 3, 15, 3.75, 6, 0.3},
-	{"claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01},
-	{"claude-haiku-4-5", 1, 5, 1.25, 2, 0.1},
-	{"gemini-4-neon", 2.5, 15, 0, 0, 0.25},
-	{"gemini-4-hydrogen", 2.5, 15, 0, 0, 0.25},
-	{"gemini-4-carbon", 1.25, 10, 0, 0, 0.125},
-	{"gemini-4-argon", 1.25, 10, 0, 0, 0.125},
-	{"gemini-pro-orchestrator", 1.25, 10, 0, 0, 0.125},
-	{"gemini-3.8-flash", 0.3, 2.5, 0, 0, 0.03},
-	{"gpt-oss-120b", 0.2, 0.8, 0, 0, 0.02},
+	{Model: "claude-fable-5-2", Input: 8, Output: 40, CacheWrite5m: 10, CacheWrite1h: 16, CacheRead: 0.2},
+	{Model: "claude-mythos-5-2", Input: 8, Output: 40, CacheWrite5m: 10, CacheWrite1h: 16, CacheRead: 0.2},
+	{Model: "claude-fable-5-1", Input: 10, Output: 50, CacheWrite5m: 12.5, CacheWrite1h: 20, CacheRead: 0.25},
+	{Model: "claude-mythos-5-1", Input: 10, Output: 50, CacheWrite5m: 12.5, CacheWrite1h: 20, CacheRead: 0.25},
+	{Model: "claude-fable-5", Input: 10, Output: 50, CacheWrite5m: 12.5, CacheWrite1h: 20, CacheRead: 1},
+	{Model: "claude-opus-5-5", Input: 4, Output: 20, CacheWrite5m: 5, CacheWrite1h: 8, CacheRead: 0.2},
+	{Model: "claude-opus-5", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-8", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-7", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-6", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-5", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-sonnet-5-5", Input: 2, Output: 10, CacheWrite5m: 2.5, CacheWrite1h: 4, CacheRead: 0.1},
+	{Model: "claude-sonnet-5", Input: 2, Output: 10, CacheWrite5m: 2.5, CacheWrite1h: 4, CacheRead: 0.2},
+	{Model: "claude-sonnet-4-6", Input: 3, Output: 15, CacheWrite5m: 3.75, CacheWrite1h: 6, CacheRead: 0.3},
+	{Model: "claude-sonnet-4-5", Input: 3, Output: 15, CacheWrite5m: 3.75, CacheWrite1h: 6, CacheRead: 0.3},
+	{Model: "claude-haiku-5-5", Input: 0.1, Output: 0.5, CacheWrite5m: 0.125, CacheWrite1h: 0.2, CacheRead: 0.01},
+	{Model: "claude-haiku-4-5", Input: 1, Output: 5, CacheWrite5m: 1.25, CacheWrite1h: 2, CacheRead: 0.1},
+	{Model: "gemini-4-neon", Input: 2.5, Output: 15, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.25},
+	{Model: "gemini-4-hydrogen", Input: 2.5, Output: 15, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.25},
+	{Model: "gemini-4-carbon", Input: 1.25, Output: 10, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.125},
+	{Model: "gemini-4-argon", Input: 1.25, Output: 10, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.125},
+	{Model: "gemini-pro-orchestrator", Input: 1.25, Output: 10, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.125},
+	{Model: "gemini-3.8-flash", Input: 0.3, Output: 2.5, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.03},
+	{Model: "gpt-oss-120b", Input: 0.2, Output: 0.8, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.02},
 }
 
 // burnFallbackAliases maps short family aliases (such as "fable", "opus",
@@ -148,15 +149,37 @@ func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (i
 		float64(cr) * p.CacheRead * scale
 }
 
+func burnDeletedModels(table []burnPrice) []string {
+	var deleted []string
+	for _, p := range table {
+		if p.Deleted && strings.TrimSpace(p.Model) != "" {
+			deleted = append(deleted, strings.ToLower(strings.TrimSpace(p.Model)))
+		}
+	}
+	return deleted
+}
+
+func isBurnDeleted(table []burnPrice, model string) bool {
+	return core.PriceIDDeleted(burnDeletedModels(table), model)
+}
+
 // burnMergedPrices merges table (server prices, winning ties) with
-// burnFallbackPrices into core.ModelPrice rows for core.MatchModelPrice.
+// burnFallbackPrices into core.ModelPrice rows for core.MatchModelPrice,
+// excluding admin-deleted tombstones and any fallback rows they suppress.
 func burnMergedPrices(table []burnPrice) []core.ModelPrice {
+	deleted := burnDeletedModels(table)
 	out := make([]core.ModelPrice, 0, len(table)+len(burnFallbackPrices))
 	seen := make(map[string]bool, len(table)+len(burnFallbackPrices))
-	add := func(rows []burnPrice) {
+	add := func(rows []burnPrice, checkDeleted bool) {
 		for _, p := range rows {
+			if p.Deleted {
+				continue
+			}
 			low := strings.ToLower(p.Model)
 			if low == "" || seen[low] {
+				continue
+			}
+			if checkDeleted && core.PriceIDDeleted(deleted, p.Model) {
 				continue
 			}
 			seen[low] = true
@@ -170,8 +193,8 @@ func burnMergedPrices(table []burnPrice) []core.ModelPrice {
 			})
 		}
 	}
-	add(table)
-	add(burnFallbackPrices)
+	add(table, false)
+	add(burnFallbackPrices, true)
 	return out
 }
 
@@ -188,8 +211,12 @@ func burnPriceFromCore(p core.ModelPrice) burnPrice {
 
 // burnPriceMatch finds the listed or same-family-inherited price of a model
 // using core.MatchModelPrice (exact prefix match first, then version-aware
-// same-family fallback for new versions and aliases, WP-2677).
+// same-family fallback for new versions and aliases, WP-2677). Admin-deleted
+// models (tombstone rows in table) stay unknown (Audit #5748.2).
 func burnPriceMatch(table []burnPrice, model string) (p burnPrice, exact bool, known bool) {
+	if isBurnDeleted(table, model) {
+		return burnPrice{}, false, false
+	}
 	merged := burnMergedPrices(table)
 	row, ex, ok := core.MatchModelPrice(merged, model)
 	if ex || ok {
@@ -198,6 +225,9 @@ func burnPriceMatch(table []burnPrice, model string) (p burnPrice, exact bool, k
 	ids := burnModelIDs(model)
 	if len(ids) > 0 {
 		if id, hasAlias := burnFallbackAliases()[ids[len(ids)-1]]; hasAlias {
+			if isBurnDeleted(table, id) {
+				return burnPrice{}, false, false
+			}
 			row, ex, ok = core.MatchModelPrice(merged, id)
 			if ex || ok {
 				return burnPriceFromCore(row), ex, ok
@@ -271,6 +301,9 @@ var burnVendors = []struct {
 // rather than an ancient dearer 5.0 row, WP-2677). Unlisted ids of a known
 // vendor with no known family fall back to the vendor's dearest row (burnBlind).
 func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
+	if isBurnDeleted(table, model) {
+		return burnPrice{}, burnUnpriced
+	}
 	if p, exact, known := burnPriceMatch(table, model); exact {
 		return p, burnListed
 	} else if known {
@@ -312,12 +345,19 @@ func burnFamilyOf(model string) (vendor, family string) {
 // then input, then cache read. A fallback row gives way to table's row of the
 // same id.
 func burnFamilyRows(table []burnPrice, vendor, family string) []burnPrice {
+	deleted := burnDeletedModels(table)
 	var out []burnPrice
 	seen := map[string]bool{}
-	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
+	for idx, rows := range [][]burnPrice{table, burnFallbackPrices} {
 		for _, r := range rows {
+			if r.Deleted {
+				continue
+			}
 			id := strings.ToLower(r.Model)
 			if seen[id] || !strings.HasPrefix(id, vendor) || !strings.Contains(id, family) {
+				continue
+			}
+			if idx == 1 && core.PriceIDDeleted(deleted, r.Model) {
 				continue
 			}
 			seen[id] = true
@@ -351,14 +391,23 @@ func (c *cli) loadBurnPrices(fetch bool) []burnPrice {
 	}
 	if fetch && c.dir != "" && c.server() != "" && c.token() != "" && time.Since(f.Fetched) > burnPricesTTL {
 		// A per-call timeout: the runner calls this beside goroutines that
-		// share c, so c.hookTimeout isn't written here.
+		// share c, so c.hookTimeout isn't written here. Request include_deleted=1
+		// so admin-deleted models stay unknown on the CLI spend guard (Audit #5748.2).
 		var got []burnPrice
-		if b, err := c.callTimeout(hookHTTPTimeout, "GET", "/api/v1/usage/prices", nil); err == nil && json.Unmarshal(b, &got) == nil && len(got) > 0 {
+		if b, err := c.callTimeout(hookHTTPTimeout, "GET", "/api/v1/usage/prices?include_deleted=1", nil); err == nil && json.Unmarshal(b, &got) == nil && len(got) > 0 {
 			f = burnPricesFile{Fetched: time.Now(), Prices: got}
 			_ = writeJSON(path, f)
 		}
 	}
-	return append(append([]burnPrice{}, f.Prices...), burnFallbackPrices...)
+	deleted := burnDeletedModels(f.Prices)
+	out := make([]burnPrice, 0, len(f.Prices)+len(burnFallbackPrices))
+	out = append(out, f.Prices...)
+	for _, fb := range burnFallbackPrices {
+		if !core.PriceIDDeleted(deleted, fb.Model) {
+			out = append(out, fb)
+		}
+	}
+	return out
 }
 
 // burnAgent is one transcript of the tree: the main session or a subagent.

@@ -254,3 +254,39 @@ func TestServedModelPrefixIsOpencodesAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestBurnPricesRespectServerDeletions proves Audit #5748.2: admin-deleted
+// prices (both unlisted versions like claude-opus-5-6 and seeded rows like
+// claude-opus-5-5) fetched via include_deleted=1 stay unknown on the CLI burn
+// and quota-guard path rather than falling back to family or seed rates.
+func TestBurnPricesRespectServerDeletions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/usage/prices" || r.URL.Query().Get("include_deleted") != "1" {
+			http.Error(w, "unexpected path "+r.URL.String(), http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]burnPrice{
+			{Model: "claude-opus-5", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+			{Model: "claude-opus-5-5", Deleted: true},
+			{Model: "claude-opus-5-6", Deleted: true},
+		})
+	}))
+	defer srv.Close()
+	c := &cli{
+		dir: t.TempDir(),
+		cfg: Config{Server: srv.URL, Token: "tok"},
+	}
+	prices := c.loadBurnPrices(true)
+	for _, deleted := range []string{"claude-opus-5-5", "claude-opus-5-6", "anthropic/claude-opus-5-6"} {
+		if p, basis := burnGuardPrice(prices, deleted); basis != burnUnpriced || p != (burnPrice{}) {
+			t.Errorf("burnGuardPrice(%q) = (%+v, basis=%d), want unpriced after admin deletion", deleted, p, basis)
+		}
+		if p, known := burnPriceKnown(prices, deleted); known {
+			t.Errorf("burnPriceKnown(%q) = (%+v, true), want false after admin deletion", deleted, p)
+		}
+	}
+	// Non-deleted newer sibling still inherits from the remaining non-deleted row (claude-opus-5).
+	if p, basis := burnGuardPrice(prices, "claude-opus-5-7"); basis != burnFamily || p.Model != "claude-opus-5" {
+		t.Errorf("burnGuardPrice(claude-opus-5-7) = (%+v, basis=%d), want claude-opus-5 family fallback", p, basis)
+	}
+}

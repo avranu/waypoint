@@ -18,8 +18,9 @@ type ModelPrice struct {
 	CacheWrite5m float64    `json:"cache_write_5m"`
 	CacheWrite1h float64    `json:"cache_write_1h"`
 	CacheRead    float64    `json:"cache_read"`
-	Source       string     `json:"source,omitempty"` // "", "admin", "gateway", "runner", "observed"
-	UpdatedAt    *time.Time `json:"updated_at"`       // nil for the seeded prices
+	Source       string     `json:"source,omitempty"`  // "", "admin", "gateway", "runner", "observed"
+	UpdatedAt    *time.Time `json:"updated_at"`        // nil for the seeded prices
+	Deleted      bool       `json:"deleted,omitempty"` // tombstone for admin-deleted rows (include_deleted=1)
 }
 
 // Cost is the API-equivalent cost of the tokens, in USD.
@@ -40,21 +41,30 @@ func newPriceBook(list []ModelPrice) *priceBook {
 	return b
 }
 
-// isDeleted reports whether an admin explicitly deleted a price matching model
-// (stored in model_price_deletions), so deleted models show as unknown rather
-// than silently inheriting an older family row (Audit #5691.3).
-func (b *priceBook) isDeleted(model string) bool {
-	if b == nil || len(b.deleted) == 0 {
+// PriceIDDeleted reports whether model matches any admin-deleted price prefix
+// in deleted, so server and CLI price lookups agree on deleted models.
+func PriceIDDeleted(deleted []string, model string) bool {
+	if len(deleted) == 0 {
 		return false
 	}
 	for _, id := range priceLookupIDs(model) {
-		for _, del := range b.deleted {
-			if PriceIDMatches(id, del) {
+		for _, del := range deleted {
+			if del = strings.ToLower(strings.TrimSpace(del)); del != "" && PriceIDMatches(id, del) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// isDeleted reports whether an admin explicitly deleted a price matching model
+// (stored in model_price_deletions), so deleted models show as unknown rather
+// than silently inheriting an older family row (Audit #5691.3).
+func (b *priceBook) isDeleted(model string) bool {
+	if b == nil {
+		return false
+	}
+	return PriceIDDeleted(b.deleted, model)
 }
 
 // isMinorVersionTail reports whether rest starts with a 1-2 digit minor version
@@ -276,6 +286,26 @@ func (s *Service) ListModelPrices(ctx context.Context, actor *Actor) ([]ModelPri
 	return list, err
 }
 
+// ListModelPricesWithDeletions returns the price table plus tombstone entries
+// (Deleted: true) for admin-deleted models so CLI/runner spend guards treat
+// deleted rows as unknown instead of falling back to family or seed rates
+// (Audit #5748.2).
+func (s *Service) ListModelPricesWithDeletions(ctx context.Context, actor *Actor) ([]ModelPrice, error) {
+	if actor == nil || actor.User == nil {
+		return nil, ErrUnauthorized
+	}
+	pb, list, err := s.loadPrices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ModelPrice, 0, len(list)+len(pb.deleted))
+	out = append(out, list...)
+	for _, del := range pb.deleted {
+		out = append(out, ModelPrice{Model: del, Deleted: true})
+	}
+	return out, nil
+}
+
 // SetModelPrice adds or changes a model's prices. Admins only, and not agents.
 func (s *Service) SetModelPrice(ctx context.Context, actor *Actor, p ModelPrice) (*ModelPrice, error) {
 	if err := requireUsageAdmin(actor); err != nil {
@@ -392,39 +422,46 @@ func (s *Service) upsertAutoModelPrices(ctx context.Context, source string, pric
 	return changed, err
 }
 
-// withCacheRates fills missing cache rates when an automatic price source left
-// them out, respecting each vendor's convention (Audit #5691.5):
+// withCacheRates fills omitted cache rates on an automatically synced price row
+// without overriding any explicit positive rate supplied by the source:
 //   - If a same-family baseline row exists (e.g. gemini-4-neon for gemini-4-neon-2,
-//     or claude-opus-5-5 for claude-opus-5-8), missing cache rates are scaled
-//     proportionally from that family's row (preserving 0 cache-write for Gemini).
-//   - Otherwise, Anthropic Claude models use Anthropic's 1.25x/2x write
-//     multipliers; non-Anthropic models fall back to CacheRead = Input and
-//     leave cache writes at 0 rather than inventing Anthropic write surcharges.
+//     or claude-opus-5-5 for claude-opus-5-8), each missing cache field is scaled
+//     proportionally from that baseline (preserving 0 cache-write for families
+//     whose baseline has implicit/unbilled cache writes, while still filling
+//     omitted write rates when a sibling has non-zero write rates even if the
+//     source supplied CacheRead; Audit #5748.4).
+//   - Otherwise, CacheRead defaults to Input, and Anthropic Claude models fill
+//     Anthropic's 1.25x/2x cache-write multipliers; non-Anthropic vendors without
+//     a write-billed sibling keep CacheWrite at 0 (matching 0226_antigravity_model_prices.sql,
+//     since Gemini/GPT/Grok use implicit prompt caching with no separate cache-write fee).
 func withCacheRates(p ModelPrice, existing []ModelPrice) ModelPrice {
 	if p.Input <= 0 {
 		return p
 	}
-	allZero := p.CacheRead <= 0 && p.CacheWrite5m <= 0 && p.CacheWrite1h <= 0
-	if allZero {
-		if fb, ok := priceFamilyFallback(existing, strings.ToLower(p.Model)); ok && fb.Input > 0 {
-			scale := p.Input / fb.Input
-			p.CacheRead = math.Round(fb.CacheRead*scale*10000) / 10000
-			p.CacheWrite5m = math.Round(fb.CacheWrite5m*scale*10000) / 10000
-			p.CacheWrite1h = math.Round(fb.CacheWrite1h*scale*10000) / 10000
-			if p.CacheRead <= 0 {
-				p.CacheRead = p.Input
-			}
-			return p
-		}
+	fb, hasFB := priceFamilyFallback(existing, strings.ToLower(p.Model))
+	scale := 0.0
+	if hasFB && fb.Input > 0 {
+		scale = p.Input / fb.Input
 	}
 	if p.CacheRead <= 0 {
-		p.CacheRead = p.Input
+		if scale > 0 && fb.CacheRead > 0 {
+			p.CacheRead = math.Round(fb.CacheRead*scale*10000) / 10000
+		}
+		if p.CacheRead <= 0 {
+			p.CacheRead = p.Input
+		}
 	}
-	if strings.HasPrefix(strings.ToLower(p.Model), "claude-") {
-		if p.CacheWrite5m <= 0 {
+	if p.CacheWrite5m <= 0 {
+		if scale > 0 && fb.CacheWrite5m > 0 {
+			p.CacheWrite5m = math.Round(fb.CacheWrite5m*scale*10000) / 10000
+		} else if strings.HasPrefix(strings.ToLower(p.Model), "claude-") {
 			p.CacheWrite5m = p.Input * 1.25
 		}
-		if p.CacheWrite1h <= 0 {
+	}
+	if p.CacheWrite1h <= 0 {
+		if scale > 0 && fb.CacheWrite1h > 0 {
+			p.CacheWrite1h = math.Round(fb.CacheWrite1h*scale*10000) / 10000
+		} else if strings.HasPrefix(strings.ToLower(p.Model), "claude-") {
 			p.CacheWrite1h = max(p.Input*2, p.CacheWrite5m)
 		}
 	}

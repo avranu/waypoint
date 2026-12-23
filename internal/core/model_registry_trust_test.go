@@ -289,9 +289,10 @@ func TestDeletedModelPriceDoesNotFallBackToFamily(t *testing.T) {
 	}
 }
 
-// TestEmptyGatewayCatalogResponseKeepsStoredModels proves Audit #5691.4:
-// a successful HTTP 200 {"data":[]} response from /v1/models must not wipe
-// previously discovered gateway models.
+// TestEmptyGatewayCatalogResponseKeepsStoredModels proves Audit #5691.4 and
+// #5748.3: a successful HTTP 200 {"data":[]} response from /v1/models must not
+// wipe previously discovered gateway models in the database OR the live
+// providerModels cache used by ReviewModelOptions and wildcard resolution.
 func TestEmptyGatewayCatalogResponseKeepsStoredModels(t *testing.T) {
 	e := newEnv(t)
 	s := e.s
@@ -309,24 +310,58 @@ func TestEmptyGatewayCatalogResponseKeepsStoredModels(t *testing.T) {
 	if err != nil || len(before) != 1 {
 		t.Fatalf("after non-empty sync: %+v, err=%v", before, err)
 	}
-	// Gateway returns empty slice with nil error: stored catalog must survive.
+	// Gateway returns empty slice with nil error: stored catalog AND live
+	// providerModels cache must survive.
 	llm.models = nil
 	s.SyncGatewayCatalog(e.ctx)
 	after, err := s.discoveredModelsForRunners(e.ctx, "gateway", nil)
 	if err != nil || len(after) != 1 || after[0].ModelID != "anthropic/claude-opus-5-6" {
 		t.Fatalf("empty gateway sync wiped stored catalog: %+v, err=%v", after, err)
 	}
+	gid := s.gatewayID(e.ctx)
+	p, err := s.aiProvider(e.ctx, gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := s.providerModels(e.ctx, p)
+	if err != nil || len(live) != 1 || live[0].ID != "anthropic/claude-opus-5-6" {
+		t.Fatalf("empty gateway sync cleared live providerModels cache: %+v, err=%v", live, err)
+	}
+	if resolved, err := s.resolveModel(e.ctx, p, "anthropic/*"); err != nil || resolved != "anthropic/claude-opus-5-6" {
+		t.Fatalf("resolveModel(anthropic/*) after empty sync = (%q, %v), want anthropic/claude-opus-5-6", resolved, err)
+	}
+	// Even after the 10-minute cache TTL expires, a transient empty /models
+	// response still returns the last known non-empty list.
+	s.modelLists.Lock()
+	c := s.modelLists.m[p.ID]
+	c.at = c.at.Add(-11 * time.Minute)
+	s.modelLists.m[p.ID] = c
+	s.modelLists.Unlock()
+	expiredLive, err := s.providerModels(e.ctx, p)
+	if err != nil || len(expiredLive) != 1 || expiredLive[0].ID != "anthropic/claude-opus-5-6" {
+		t.Fatalf("expired providerModels refresh wiped cache on empty response: %+v, err=%v", expiredLive, err)
+	}
 }
 
-// TestAutoSyncCacheRatesRespectVendorConventions proves Audit #5691.5:
-// auto-synced Gemini models omitting cache rates must not receive Anthropic
-// 1.25x/2x cache-write multipliers (Gemini seeded rows have cache_write = 0).
+// TestAutoSyncCacheRatesRespectVendorConventions proves Audit #5691.5 and
+// #5748.4: auto-synced Gemini models omitting cache rates keep 0 cache-write
+// (matching seeded 0226_antigravity_model_prices.sql), while any family whose
+// sibling has non-zero cache-write rates still scales omitted write rates even
+// when the source already supplied CacheRead.
 func TestAutoSyncCacheRatesRespectVendorConventions(t *testing.T) {
 	e := newEnv(t)
 	s := e.s
+	// Seed a non-Claude family row that explicitly bills cache writes so we
+	// verify omitted write rates scale from the sibling even when CacheRead is set.
+	if _, err := s.SetModelPrice(e.ctx, e.admin, ModelPrice{
+		Model: "gpt-5", Input: 2, Output: 10, CacheWrite5m: 2.5, CacheWrite1h: 4, CacheRead: 0.2,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
 		{Model: "gemini-4-neon-2", Input: 2.5, Output: 15},
 		{Model: "claude-opus-5-8", Input: 4, Output: 20},
+		{Model: "gpt-5.2", Input: 1, Output: 8, CacheRead: 0.1},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -347,5 +382,9 @@ func TestAutoSyncCacheRatesRespectVendorConventions(t *testing.T) {
 	cl, ok := pb.find("claude-opus-5-8")
 	if !ok || cl.CacheWrite5m != 5 || cl.CacheWrite1h != 8 || cl.CacheRead != 0.2 {
 		t.Fatalf("claude-opus-5-8 = (%+v, ok=%v), want 5/8/0.2 from claude-opus-5-5", cl, ok)
+	}
+	gpt, ok := pb.find("gpt-5.2")
+	if !ok || gpt.CacheRead != 0.1 || gpt.CacheWrite5m != 1.25 || gpt.CacheWrite1h != 2 {
+		t.Fatalf("gpt-5.2 = (%+v, ok=%v), want CacheRead=0.1 and scaled write rates 1.25/2 from gpt-5", gpt, ok)
 	}
 }
