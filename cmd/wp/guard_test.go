@@ -2972,6 +2972,14 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		`find ~/.claude | grep settings | xargs rm`,
 		`find .claude -name '*.json' | xargs rm -f`,
 		`(find ~/.claude) | xargs rm`,
+		`find ~/.claude -exec rm -f {} +`,
+		`find ~/.claude -type f -exec truncate -s0 {} \;`,
+		`find ~/.claude -exec sh -c 'rm "$@"' _ {} +`,
+		`find ~/.claude -exec sh -c 'echo x > "{}"' \;`,
+		`find ~/.claude | xargs sh -c 'rm "$@"' _`,
+		`find ~/.claude | xargs bash -c 'for f; do rm "$f"; done' _`,
+		`find ~/.claude | xargs -I{} mv {} /tmp`,
+		`find ~/.claude | xargs -n1 echo | xargs rm`,
 		`rsync /tmp/.claude.json ~`,
 		`rsync -r overlay ~`,
 		`rsync -a overlay ~`,
@@ -3041,6 +3049,13 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		`rsync notes.md ~/.config/`,
 		`find . -name '*.tmp' -delete`,
 		`find . -name '*.tmp' | xargs rm -f`,
+		`find . -name '*.tmp' -exec rm -f {} +`,
+		`find . -name '*.sh' -exec sh -c 'chmod +x "$1"' _ {} \;`,
+		`find ~/.claude -name '*.md' -exec cp {} . \;`,
+		`find ~/.claude -name '*.md' -exec grep -l x {} +`,
+		`find ~/.claude | xargs cp -t ./backup`,
+		`find ~/.claude | xargs -I{} cp {} ./backup`,
+		`find ~/.claude | xargs sh -c 'cat "$@" > ./all' _`,
 	} {
 		gContained := *g0
 		gContained.dir = gContained.site.cwd

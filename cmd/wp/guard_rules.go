@@ -61,6 +61,7 @@ type guard struct {
 	argVars       map[string][]string
 	hasArgVars    bool
 	expandSteps   int
+	found         *foundPaths // set while checking a command find feeds
 }
 
 func cloneDirSet(src map[string]bool) map[string]bool {
@@ -407,13 +408,13 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			if len(stack) > 0 {
 				stack[len(stack)-1].findRoots = append(stack[len(stack)-1].findRoots, roots...)
 			}
-		case c.PipeIn && len(pipeFindRoots) > 0 && usesXargs(c.Words, name) && isXargsMutator(name, args):
-			if h := g.checkWriteTargets(modeTargets(writeSubtree, pipeFindRoots)); h != nil {
+		}
+		// The roots last the whole pipeline: a command between find and xargs
+		// may hand the paths on.
+		if c.PipeIn && len(pipeFindRoots) > 0 && usesXargs(c.Words, name) {
+			if h := g.onFound(xargsWords(c.Words, rest), nil, pipeFindRoots, depth+1); h != nil {
 				return h
 			}
-			pipeFindRoots = nil
-		case c.PipeIn && len(pipeFindRoots) > 0 && !isPipePathFilter(name):
-			pipeFindRoots = nil
 		}
 	}
 	return nil
@@ -785,7 +786,7 @@ func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string,
 			}
 		case "xargs":
 			inChild = true
-			words, open = dropFlagsOpen(args, argsOpen, "-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file")
+			words, open = dropFlagsOpen(args, argsOpen, xargsValued...)
 		case "flock":
 			inChild = true
 			words, open = unwrapFlock(args, argsOpen)
@@ -1628,6 +1629,10 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 }
 
 func (g *guard) recordFor(args []string) {
+	// `for f; do` loops over the positional parameters.
+	if len(args) == 1 && g.found != nil {
+		g.setVarValues(args[0], []string{guardFoundPath}, true)
+	}
 	if len(args) < 3 || args[1] != "in" || args[0] == "" || !isShellVarStart(args[0][0]) {
 		return
 	}
@@ -1791,7 +1796,12 @@ func (g *guard) pipedScriptHit(cmds []*guardCmd, what string) *guardHit {
 func (g *guard) shellBody(args []string, depth int) *guardHit {
 	for i, a := range args {
 		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
-			cmds := parseShell(args[i+1])
+			script := args[i+1]
+			if g.found != nil {
+				// Any positional parameter may hold a found path.
+				script = rePositional.ReplaceAllLiteralString(script, guardFoundPath)
+			}
+			cmds := parseShell(script)
 			if h := g.pipedScriptHit(cmds, "sh -c"); h != nil {
 				return h
 			}
@@ -1801,8 +1811,45 @@ func (g *guard) shellBody(args []string, depth int) *guardHit {
 	return nil
 }
 
+// guardFoundPath stands for a path find hands a command, as -exec's {} or
+// through xargs. It is relative, like {}, so only the write check reads it.
+const guardFoundPath = "__wp_found__"
+
+var rePositional = lazyre.New(`\$(\{[0-9@*][^}]*\}|[0-9@*])`)
+
+// foundPaths are the starting points of a find, and the directory it ran in.
+type foundPaths struct {
+	roots []string
+	dir   string
+}
+
+// onFound checks words as a command run on the paths find lists under roots:
+// writing one of them (as writeTargets and redirects tell) counts as a write
+// anywhere under the roots.
+func (g *guard) onFound(words []string, open []bool, roots []string, depth int) *guardHit {
+	if len(words) == 0 {
+		return nil
+	}
+	saved := g.found
+	g.found = &foundPaths{roots: roots, dir: g.dir}
+	defer func() { g.found = saved }()
+	return g.child([]*guardCmd{{Words: words, Open: open}}, depth)
+}
+
+// foundWriteHit checks a write to a found path against the roots.
+func (g *guard) foundWriteHit(mode writeMode) *guardHit {
+	found, dir := g.found, g.dir
+	g.found, g.dir = nil, found.dir
+	defer func() { g.found, g.dir = found, dir }()
+	if mode != writeEmptyDir {
+		mode = writeSubtree
+	}
+	return g.checkWriteTargets(modeTargets(mode, found.roots))
+}
+
 // findExec checks the commands find -exec runs.
 func (g *guard) findExec(args []string, depth int) *guardHit {
+	roots, _ := findRoots(args)
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-exec", "-execdir", "-ok", "-okdir":
@@ -1810,11 +1857,15 @@ func (g *guard) findExec(args []string, depth int) *guardHit {
 			for j < len(args) && args[j] != ";" && args[j] != "+" {
 				j++
 			}
-			c := &guardCmd{Words: args[i+1 : j]}
-			if len(g.open) == len(args) {
-				c.Open = g.open[i+1 : j]
+			words := make([]string, 0, j-i-1)
+			for _, w := range args[i+1 : j] {
+				words = append(words, strings.ReplaceAll(w, "{}", guardFoundPath))
 			}
-			if h := g.child([]*guardCmd{c}, depth+1); h != nil {
+			var open []bool
+			if len(g.open) == len(args) {
+				open = g.open[i+1 : j]
+			}
+			if h := g.onFound(words, open, roots, depth+1); h != nil {
 				return h
 			}
 			i = j
@@ -4305,7 +4356,7 @@ func directTargets(paths []string) []writeTarget {
 // pathBaseLiteral returns the final path element of s when s is a concrete,
 // non-variable file/dir name (not empty, ".", "..", or "/").
 func pathBaseLiteral(s string) string {
-	if s == "" || strings.Contains(s, "$") || strings.Contains(s, subPlaceholder) {
+	if s == "" || strings.Contains(s, "$") || strings.Contains(s, subPlaceholder) || strings.Contains(s, guardFoundPath) {
 		return ""
 	}
 	b := filepath.Base(strings.TrimRight(s, "/"))
@@ -4343,6 +4394,12 @@ func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
 		// it would turn a staged path into an absolute one.
 		skipStripAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
 		for _, exp := range exps {
+			if g.found != nil && strings.HasPrefix(filepath.Clean(exp), guardFoundPath) {
+				if h := g.foundWriteHit(wt.mode); h != nil {
+					return h
+				}
+				continue
+			}
 			dynamic := strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
 			if dynamic {
 				if rule, reason := protectedPathEnvVar(exp); rule != "" {
@@ -4899,31 +4956,42 @@ func usesXargs(words []string, unwrappedName string) bool {
 	return false
 }
 
-func isXargsMutator(name string, args []string) bool {
-	switch name {
-	case "rm", "rmdir", "unlink", "shred", "truncate", "chmod", "chown", "chgrp",
-		"mv", "cp", "install", "ln", "tee", "dd", "patch", "rsync", "touch":
-		return true
-	case "sed":
-		sc := scanArgs(args, "ef", "--expression", "--file")
-		if sc.flags["--in-place"] {
-			return true
-		}
-		for f := range sc.flags {
-			if strings.HasPrefix(f, "--in-place") || f == "-i" {
-				return true
-			}
-		}
-	}
-	return false
-}
+// xargsValued are the xargs flags that take the next word as their value.
+var xargsValued = []string{"-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file"}
 
-func isPipePathFilter(name string) bool {
-	switch name {
-	case "grep", "egrep", "fgrep", "rg", "sort", "uniq", "head", "tail", "tr", "cut", "awk", "sed", "tee":
-		return true
+// xargsWords is the command xargs runs, rest, with the paths it reads put
+// where -I or -i says, or else last.
+func xargsWords(words, rest []string) []string {
+	repl := ""
+	for i := slices.IndexFunc(words, func(w string) bool { return path.Base(w) == "xargs" }) + 1; i < len(words); i++ {
+		a := words[i]
+		if a == "--" || !strings.HasPrefix(a, "-") {
+			break
+		}
+		switch {
+		case a == "-I" && i+1 < len(words):
+			i++
+			repl = words[i]
+		case strings.HasPrefix(a, "-I"):
+			repl = a[2:]
+		case a == "-i" || a == "--replace":
+			repl = "{}"
+		case strings.HasPrefix(a, "-i"):
+			repl = a[2:]
+		case strings.HasPrefix(a, "--replace="):
+			repl = strings.TrimPrefix(a, "--replace=")
+		case slices.Contains(xargsValued, a):
+			i++
+		}
 	}
-	return false
+	if repl == "" {
+		return append(slices.Clip(rest), guardFoundPath)
+	}
+	out := make([]string, len(rest))
+	for i, w := range rest {
+		out[i] = strings.ReplaceAll(w, repl, guardFoundPath)
+	}
+	return out
 }
 
 // fetcherWriteTargets returns filesystem write targets for every command in
