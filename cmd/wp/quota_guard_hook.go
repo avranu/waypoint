@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -591,26 +592,25 @@ const (
 	guardLiveActive = 3 * time.Minute
 	// guardLiveMaxAge is 20x past guardLiveActive; .live files are ephemeral
 	// pulse snapshots rewritten on the next tool call, so older ones are safe
-	// to unlink.
+	// to unlink during the hourly burn/ sweep.
 	guardLiveMaxAge = time.Hour
 	// guardSessionCap bounds the number of active sessions sent in one pulse.
 	guardSessionCap = 200
 	// burnStateMaxAge aligns with cronMaxAge (8 days: Claude Code's 7-day cron
 	// expiry plus 1 day slack) so pruning never undercuts cron retention. Files
-	// with unexpired crons, pending deferred prompt outcomes, or an active stop
-	// on an existing transcript are still preserved beyond this age.
+	// with unexpired crons, or with durable guard/budget/deferred state whose
+	// transcript is not confirmed deleted, are still preserved beyond this age.
 	burnStateMaxAge = cronMaxAge
 	// burnPruneEvery amortizes full burn/ sweeps to at most once per hour.
-	burnPruneEvery = time.Hour
-	burnPruneStamp = "burn-prune.stamp"
+	burnPruneEvery     = time.Hour
+	burnPruneStamp     = "burn-prune.stamp"
+	burnPruneLock      = "burn-prune.lock"
+	burnPruneLockStale = 2 * time.Minute
 )
 
 // guardSessions is every session that counted spend in the last 3 minutes.
-// Along the way it prunes stale *.live files older than guardLiveMaxAge and,
-// rate-limited to once per burnPruneEvery (sharing burn-prune.stamp with
-// maybePruneBurnDir so pulse and usageSync do not sweep twice in the same
-// hour), sweeps expired burn/*.json, burn/*.ci.json, and orphaned lock/temp/
-// deferred files in burn/.
+// It is read-only so pulse() can collect active sessions and send them (with
+// queued trips) before any burn/ maintenance runs.
 func (c *cli) guardSessions(now time.Time) []map[string]any {
 	if c.dir == "" {
 		return nil
@@ -620,43 +620,31 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 	if err != nil {
 		return nil
 	}
-	pruneAll := claimSweepWindow(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery)
 	var out []map[string]any
 	for _, e := range ents {
-		if e.IsDir() {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".live") {
 			continue
 		}
-		name := e.Name()
-		if strings.HasSuffix(name, ".live") {
-			info, err := e.Info()
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			age := now.Sub(info.ModTime())
-			if age > guardLiveMaxAge {
-				_ = os.Remove(filepath.Join(burnDir, name))
-				continue
-			}
-			if age > guardLiveActive || len(out) >= guardSessionCap {
-				continue
-			}
-			var l guardLive
-			if readJSON(filepath.Join(burnDir, name), &l) != nil {
-				continue
-			}
-			out = append(out, map[string]any{"session": strings.TrimSuffix(name, ".live"), "cost": l.Cost, "auto": l.Auto, "model": l.Model})
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) > guardLiveActive {
 			continue
 		}
-		if pruneAll {
-			pruneBurnEntry(burnDir, e, now)
+		var l guardLive
+		if readJSON(filepath.Join(burnDir, e.Name()), &l) != nil {
+			continue
+		}
+		out = append(out, map[string]any{"session": strings.TrimSuffix(e.Name(), ".live"), "cost": l.Cost, "auto": l.Auto, "model": l.Model})
+		if len(out) >= guardSessionCap {
+			break
 		}
 	}
 	return out
 }
 
 // maybePruneBurnDir removes expired files in <c.dir>/burn/ at most once per
-// burnPruneEvery, sharing burn-prune.stamp with guardSessions so pulse and
-// usageSync coordinate on a single hourly sweep.
+// burnPruneEvery, serialized by burn-prune.lock and recording burn-prune.stamp
+// only after the sweep finishes so an interrupted sweep resumes instead of
+// stalling for an hour.
 func (c *cli) maybePruneBurnDir(now time.Time) {
 	if c == nil || c.dir == "" {
 		return
@@ -665,123 +653,206 @@ func (c *cli) maybePruneBurnDir(now time.Time) {
 	if _, err := os.Stat(burnDir); err != nil {
 		return
 	}
-	if !claimSweepWindow(filepath.Join(c.dir, burnPruneStamp), now, burnPruneEvery) {
+	stamp := filepath.Join(c.dir, burnPruneStamp)
+	if !sweepWindowDue(stamp, now, burnPruneEvery) {
 		return
 	}
+	unlock, ok := tryLockAt(filepath.Join(c.dir, burnPruneLock), now, burnPruneLockStale)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if !sweepWindowDue(stamp, now, burnPruneEvery) {
+		return
+	}
+	pruneBurnDir(burnDir, now)
+	recordSweepWindow(stamp, now)
+}
+
+// pruneBurnDir performs a single O(N) pass over burnDir without per-entry
+// filepath.Glob calls or CLAUDE_CONFIG_DIR lookups. Every removal of a session
+// state, temp, deferred, or lock file takes the session's lock non-blocking and
+// re-checks under the lock so concurrent hooks can never lose fresh state.
+func pruneBurnDir(burnDir string, now time.Time) {
 	ents, err := os.ReadDir(burnDir)
 	if err != nil {
 		return
 	}
+	hasState := make(map[string]bool)
+	deferredByBase := make(map[string][]os.DirEntry)
+	var states, ciFiles, tmpFiles, lockFiles []os.DirEntry
 	for _, e := range ents {
 		if e.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(e.Name(), ".live") {
+		name := e.Name()
+		switch {
+		case strings.HasSuffix(name, ".live"):
 			if info, err := e.Info(); err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > guardLiveMaxAge {
-				_ = os.Remove(filepath.Join(burnDir, e.Name()))
+				_ = os.Remove(filepath.Join(burnDir, name))
 			}
+		case strings.HasSuffix(name, ".ci.json"):
+			ciFiles = append(ciFiles, e)
+		case strings.HasSuffix(name, ".json"):
+			hasState[name] = true
+			states = append(states, e)
+		case strings.HasSuffix(name, ".json.tmp"):
+			tmpFiles = append(tmpFiles, e)
+		case strings.HasSuffix(name, ".json.lock"):
+			lockFiles = append(lockFiles, e)
+		case strings.Contains(name, ".json"+guardDeferredMark):
+			if base, _, ok := strings.Cut(name, guardDeferredMark); ok {
+				deferredByBase[base] = append(deferredByBase[base], e)
+			}
+		}
+	}
+
+	rootAvail := map[string]bool{}
+	for _, e := range states {
+		name := e.Name()
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= burnStateMaxAge {
 			continue
 		}
-		pruneBurnEntry(burnDir, e, now)
+		path := filepath.Join(burnDir, name)
+		if pruneBurnStateFile(path, deferredByBase[name], now, rootAvail) {
+			delete(hasState, name)
+			delete(deferredByBase, name)
+		}
 	}
-}
 
-func pruneBurnEntry(burnDir string, e os.DirEntry, now time.Time) {
-	name := e.Name()
-	path := filepath.Join(burnDir, name)
-	switch {
-	case strings.HasSuffix(name, ".ci.json"):
+	for base, defs := range deferredByBase {
+		if hasState[base] {
+			continue
+		}
+		pruneOrphanDeferred(filepath.Join(burnDir, base), defs, now)
+	}
+
+	for _, e := range ciFiles {
+		name := e.Name()
 		info, err := e.Info()
 		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= burnStateMaxAge {
-			return
+			continue
 		}
-		// Keep seen CI findings while the session's burn state is still active.
-		statePath := filepath.Join(burnDir, strings.TrimSuffix(name, ".ci.json")+".json")
-		if fi, err := os.Lstat(statePath); err == nil && now.Sub(fi.ModTime()) <= burnStateMaxAge {
-			return
+		base := strings.TrimSuffix(name, ".ci.json") + ".json"
+		if hasState[base] {
+			continue
 		}
-		_ = os.Remove(path)
-	case strings.HasSuffix(name, ".json"):
-		info, err := e.Info()
-		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= burnStateMaxAge {
-			return
+		if _, err := os.Lstat(filepath.Join(burnDir, base)); !errors.Is(err, os.ErrNotExist) {
+			continue
 		}
-		if !burnStatePrunable(path, strings.TrimSuffix(name, ".json"), now) {
-			return
+		ciPath := filepath.Join(burnDir, name)
+		if fi, err := os.Lstat(ciPath); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > burnStateMaxAge {
+			_ = os.Remove(ciPath)
 		}
-		_ = os.Remove(path)
-	case strings.HasSuffix(name, ".json.tmp"):
+	}
+
+	for _, e := range tmpFiles {
 		info, err := e.Info()
 		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= guardLiveMaxAge {
-			return
+			continue
 		}
-		if burnLockFresh(strings.TrimSuffix(path, ".tmp")+".lock", now) {
-			return
-		}
-		_ = os.Remove(path)
-	case strings.HasSuffix(name, ".json.lock"):
-		info, err := e.Info()
-		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= guardLiveMaxAge {
-			return
-		}
-		_ = os.Remove(path)
-	case strings.Contains(name, ".json"+guardDeferredMark):
-		info, err := e.Info()
-		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= burnStateMaxAge {
-			return
-		}
-		base, _, ok := strings.Cut(name, guardDeferredMark)
+		path := filepath.Join(burnDir, e.Name())
+		lockPath := strings.TrimSuffix(path, ".tmp") + ".lock"
+		unlock, ok := tryLockAt(lockPath, now, staleLockAge)
 		if !ok {
-			return
+			continue
 		}
-		basePath := filepath.Join(burnDir, base)
-		if burnLockFresh(basePath+".lock", now) {
-			return
+		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > guardLiveMaxAge {
+			_ = os.Remove(path)
 		}
-		// Keep pending deferred prompt outcomes while the session's state or
-		// transcript still exists so they are drained on the next lock hold.
-		if _, err := os.Lstat(basePath); err == nil {
-			return
+		unlock()
+	}
+
+	for _, e := range lockFiles {
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= guardLiveMaxAge {
+			continue
 		}
-		if transcriptOfSession(strings.TrimSuffix(base, ".json")) != "" {
-			return
+		lockPath := filepath.Join(burnDir, e.Name())
+		fi, err := os.Lstat(lockPath)
+		if err != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) <= guardLiveMaxAge {
+			continue
 		}
-		_ = os.Remove(path)
+		if unlock, ok := tryLockAt(lockPath, now, guardLiveMaxAge); ok {
+			unlock()
+		}
 	}
 }
 
-// burnStatePrunable reports whether an aged burn/<session>.json file is safe
-// to delete without losing live session guard/budget stops, unexpired crons,
-// or pending deferred prompt outcomes.
-func burnStatePrunable(path, session string, now time.Time) bool {
-	if burnLockFresh(path+".lock", now) {
+// pruneBurnStateFile removes an aged burn/<session>.json (and any aged
+// deferred outcomes for that session) while holding its per-session lock.
+// Files with unexpired crons are always kept. Files with durable stop, budget,
+// or deferred state are kept unless TranscriptPath was recorded and is
+// confirmed absent on an available transcript root, so mixed CLAUDE_CONFIG_DIR
+// machines never lose resumable session stops or flags.
+func pruneBurnStateFile(path string, defs []os.DirEntry, now time.Time, rootAvail map[string]bool) bool {
+	unlock, ok := tryLockAt(path+".lock", now, staleLockAge)
+	if !ok {
+		return false
+	}
+	defer unlock()
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) <= burnStateMaxAge {
 		return false
 	}
 	var st burnState
-	if readJSON(path, &st) == nil {
+	if err := readJSON(path, &st); err != nil {
+		var syn *json.SyntaxError
+		var typ *json.UnmarshalTypeError
+		if (!errors.As(err, &syn) && !errors.As(err, &typ)) || len(defs) > 0 {
+			return false
+		}
+	} else {
 		if len(pruneGuardCrons(st.Crons, now)) > 0 {
 			return false
 		}
-		if (st.Guard != nil && st.Guard.Stopped != "") || st.BudgetSaid || st.BudgetStopped {
-			if transcriptOfSession(session) != "" {
+		hasDurable := (st.Guard != nil && st.Guard.Stopped != "") || st.BudgetSaid || st.BudgetStopped || len(defs) > 0
+		if hasDurable {
+			if st.TranscriptPath == "" || !usageTranscriptConfirmedGone(st.TranscriptPath, rootAvail) {
 				return false
 			}
 		}
 	}
-	if files, _ := pendingGuardPrompts(path); len(files) > 0 {
-		if transcriptOfSession(session) != "" {
-			return false
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	dir := filepath.Dir(path)
+	for _, d := range defs {
+		dp := filepath.Join(dir, d.Name())
+		if dfi, err := os.Lstat(dp); err == nil && dfi.Mode().IsRegular() && now.Sub(dfi.ModTime()) > burnStateMaxAge {
+			_ = os.Remove(dp)
 		}
 	}
 	return true
 }
 
-func burnLockFresh(lockPath string, now time.Time) bool {
-	fi, err := os.Lstat(lockPath)
-	if err != nil {
-		return false
+func pruneOrphanDeferred(basePath string, defs []os.DirEntry, now time.Time) {
+	anyAged := false
+	for _, d := range defs {
+		if info, err := d.Info(); err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > burnStateMaxAge {
+			anyAged = true
+			break
+		}
 	}
-	return now.Sub(fi.ModTime()) <= staleLockAge
+	if !anyAged {
+		return
+	}
+	unlock, ok := tryLockAt(basePath+".lock", now, staleLockAge)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if _, err := os.Lstat(basePath); !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	dir := filepath.Dir(basePath)
+	for _, d := range defs {
+		dp := filepath.Join(dir, d.Name())
+		if dfi, err := os.Lstat(dp); err == nil && dfi.Mode().IsRegular() && now.Sub(dfi.ModTime()) > burnStateMaxAge {
+			_ = os.Remove(dp)
+		}
+	}
 }
 
 // pulse sends this machine's sessions' spend and the guard's trips, and
@@ -792,10 +863,16 @@ func (c *cli) pulse() bool {
 		return false
 	}
 	now := time.Now()
-	defer c.maybeSweepTempFiles(now)
+	// Run burn/ and .tmp-* maintenance only after the pulse POST completes (or
+	// after putBack restores trips on error), so a timeout during maintenance
+	// can never lose queued trips or prevent the pulse from being sent.
+	defer func() {
+		c.maybePruneBurnDir(now)
+		c.maybeSweepTempFiles(now)
+	}()
+	sessions := c.guardSessions(now)
 	trips, putBack := c.takeGuardTrips()
 	startedAt := bundleNow()
-	sessions := c.guardSessions(now)
 	body := map[string]any{"machine": machineName(), "sessions": sessions, "trips": trips}
 	b, err := c.call("POST", "/api/v1/sessions/pulse", body)
 	if err != nil {

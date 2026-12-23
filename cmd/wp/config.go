@@ -483,26 +483,66 @@ const (
 	// staleTempSweepEvery amortizes directory scans to at most once per hour.
 	staleTempSweepEvery = time.Hour
 	tmpSweepStampFile   = "tmp-sweep.stamp"
+	tmpSweepLockFile    = "tmp-sweep.lock"
+	tmpSweepLockStale   = 2 * time.Minute
 )
 
-// claimSweepWindow checks whether a periodic maintenance sweep guarded by
-// stamp is due at now and, if so, claims the window by updating stamp's mtime
-// to now before returning true. A future stamp mtime (clock skew) is treated
-// as due so the window cannot stall indefinitely.
-func claimSweepWindow(stamp string, now time.Time, interval time.Duration) bool {
+// sweepWindowDue reports whether a periodic maintenance sweep guarded by stamp
+// is due at now. A future stamp mtime (clock skew) is treated as due so the
+// window cannot stall indefinitely.
+func sweepWindowDue(stamp string, now time.Time, interval time.Duration) bool {
 	if fi, err := os.Stat(stamp); err == nil {
 		if age := now.Sub(fi.ModTime()); age >= 0 && age < interval {
 			return false
 		}
 	}
+	return true
+}
+
+// recordSweepWindow records a completed sweep at now in stamp.
+func recordSweepWindow(stamp string, now time.Time) {
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o700); err != nil {
-		return false
+		return
 	}
 	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(now.UnixMilli(), 10)), 0o600); err != nil {
-		return false
+		return
 	}
 	_ = os.Chtimes(stamp, now, now)
-	return true
+}
+
+// tryLockAt takes a lock file without waiting, treating an existing lock whose
+// mtime is older than stale relative to now as abandoned. The returned unlock
+// removes the lock only if its nonce still matches.
+func tryLockAt(path string, now time.Time, stale time.Duration) (unlock func(), ok bool) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, false
+	}
+	for range 2 {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- our own lock file
+		if err == nil {
+			nonce := newNonce()
+			_, werr := f.WriteString(nonce)
+			_ = f.Close()
+			if werr != nil {
+				_ = os.Remove(path)
+				return nil, false
+			}
+			return func() {
+				if b, err := os.ReadFile(path); err == nil && string(b) == nonce { // #nosec G304 -- our own lock file
+					_ = os.Remove(path)
+				}
+			}, true
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, false
+		}
+		fi, serr := os.Lstat(path)
+		if serr != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) <= stale {
+			return nil, false
+		}
+		_ = os.Remove(path)
+	}
+	return nil, false
 }
 
 // maybeSweepTempFiles removes orphaned .tmp-* files older than staleTempMaxAge
@@ -515,10 +555,20 @@ func (c *cli) maybeSweepTempFiles(now time.Time) {
 	if _, err := os.Stat(c.dir); err != nil {
 		return
 	}
-	if !claimSweepWindow(filepath.Join(c.dir, tmpSweepStampFile), now, staleTempSweepEvery) {
+	stamp := filepath.Join(c.dir, tmpSweepStampFile)
+	if !sweepWindowDue(stamp, now, staleTempSweepEvery) {
+		return
+	}
+	unlock, ok := tryLockAt(filepath.Join(c.dir, tmpSweepLockFile), now, tmpSweepLockStale)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if !sweepWindowDue(stamp, now, staleTempSweepEvery) {
 		return
 	}
 	c.sweepTempFiles(now)
+	recordSweepWindow(stamp, now)
 }
 
 func (c *cli) sweepTempFiles(now time.Time) {

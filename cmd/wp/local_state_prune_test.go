@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -57,7 +61,7 @@ func mustNotExist(t *testing.T, path string) {
 	}
 }
 
-func TestGuardSessionsPrunesStaleLiveAndSweepsBurnDir(t *testing.T) {
+func TestGuardSessionsReadOnlyAndMaybePruneBurnDirSweeps(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	c := &cli{dir: t.TempDir()}
 	burnDir := filepath.Join(c.dir, "burn")
@@ -81,7 +85,7 @@ func TestGuardSessionsPrunesStaleLiveAndSweepsBurnDir(t *testing.T) {
 	oldTmp := filepath.Join(burnDir, "orphaned.json.tmp")
 	freshTmp := filepath.Join(burnDir, "writing.json.tmp")
 	oldLock := filepath.Join(burnDir, "dead.json.lock")
-	oldDeferred := filepath.Join(burnDir, "old.json.deferred.0001-0001-abc")
+	oldDeferred := filepath.Join(burnDir, "orphan.json.deferred.0001-0001-abc")
 	freshDeferred := filepath.Join(burnDir, "fresh.json.deferred.0001-0001-def")
 
 	touchWithAge(t, freshState, []byte(`{}`), now.Add(-2*24*time.Hour))
@@ -96,10 +100,16 @@ func TestGuardSessionsPrunesStaleLiveAndSweepsBurnDir(t *testing.T) {
 	touchWithAge(t, oldDeferred, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
 	touchWithAge(t, freshDeferred, []byte(`{}`), now.Add(-24*time.Hour))
 
+	// guardSessions is read-only: it returns active sessions without deleting files.
 	got := c.guardSessions(now)
 	if len(got) != 1 || got[0]["session"] != "active" || got[0]["cost"] != 4.5 {
 		t.Fatalf("guardSessions returned %+v, want only active session", got)
 	}
+	mustExist(t, staleLive)
+	mustExist(t, oldState)
+
+	// maybePruneBurnDir sweeps expired files in a single O(N) pass.
+	c.maybePruneBurnDir(now)
 
 	mustExist(t, activeLive)
 	mustExist(t, recentLive)
@@ -117,27 +127,113 @@ func TestGuardSessionsPrunesStaleLiveAndSweepsBurnDir(t *testing.T) {
 	mustNotExist(t, oldDeferred)
 	mustExist(t, freshDeferred)
 
-	// Within the 1-hour rate limit window: stale *.live files are still pruned
-	// on every pulse, while old *.json files wait for the next hourly sweep.
+	// Within the 1-hour rate limit window: maybePruneBurnDir is a no-op.
 	staleLive2 := filepath.Join(burnDir, "stale2.live")
 	oldState2 := filepath.Join(burnDir, "old2.json")
 	t2 := now.Add(30 * time.Minute)
 	touchWithAge(t, staleLive2, liveBody, t2.Add(-2*time.Hour))
 	touchWithAge(t, oldState2, []byte(`{}`), t2.Add(-burnStateMaxAge-24*time.Hour))
 
-	_ = c.guardSessions(t2)
-	mustNotExist(t, staleLive2)
+	c.maybePruneBurnDir(t2)
+	mustExist(t, staleLive2)
 	mustExist(t, oldState2)
 
 	// Past the 1-hour rate limit window: the hourly burn/ sweep runs again.
 	t3 := now.Add(61 * time.Minute)
-	_ = c.guardSessions(t3)
+	c.maybePruneBurnDir(t3)
+	mustNotExist(t, staleLive2)
 	mustNotExist(t, oldState2)
 }
 
-func TestBurnPrunePreservesActiveGuardStopCronDeferredAndActiveCI(t *testing.T) {
-	claudeRoot := t.TempDir()
-	t.Setenv("CLAUDE_CONFIG_DIR", claudeRoot)
+func TestPulseSendsBeforePruningAndRestoresTripsOnFailure(t *testing.T) {
+	// c11363: pulse() must collect live sessions, take trips, and send the POST
+	// (or putBack trips on failure) BEFORE running maybePruneBurnDir / maybeSweepTempFiles.
+	t.Run("success_prunes_after_post", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		burnDir := filepath.Join(c.dir, "burn")
+		now := time.Now()
+		liveBody, _ := json.Marshal(guardLive{Cost: 3.0, Auto: true, Model: "claude-sonnet-5-5", At: now})
+		touchWithAge(t, filepath.Join(burnDir, "active.live"), liveBody, now.Add(-30*time.Second))
+		staleLive := filepath.Join(burnDir, "stale.live")
+		staleState := filepath.Join(burnDir, "stale.json")
+		touchWithAge(t, staleLive, liveBody, now.Add(-2*time.Hour))
+		touchWithAge(t, staleState, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
+		c.queueGuardTrip(guardTrip{Session: "active", Rule: "session", Action: "told", Cost: 3.0, At: now})
+
+		var postSawStale, postSawStamp bool
+		var gotSessions, gotTrips int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/sessions/pulse" {
+				http.NotFound(w, r)
+				return
+			}
+			_, errStale := os.Lstat(staleState)
+			postSawStale = errStale == nil
+			_, errStamp := os.Lstat(filepath.Join(c.dir, burnPruneStamp))
+			postSawStamp = errStamp == nil
+			var body struct {
+				Sessions []map[string]any `json:"sessions"`
+				Trips    []guardTrip      `json:"trips"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotSessions = len(body.Sessions)
+			gotTrips = len(body.Trips)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"guard":{"enabled":true}}`))
+		}))
+		defer srv.Close()
+		c.cfg.Server = srv.URL
+		c.cfg.Token = "tok"
+
+		if !c.pulse() {
+			t.Fatal("pulse() = false, want true")
+		}
+		if !postSawStale || postSawStamp {
+			t.Errorf("during POST: staleState existed=%v (want true), burnPruneStamp existed=%v (want false)", postSawStale, postSawStamp)
+		}
+		if gotSessions != 1 || gotTrips != 1 {
+			t.Errorf("POST received sessions=%d trips=%d, want 1 and 1", gotSessions, gotTrips)
+		}
+		// After pulse returns, deferred maintenance has pruned the stale burn files.
+		mustNotExist(t, staleLive)
+		mustNotExist(t, staleState)
+		mustExist(t, filepath.Join(c.dir, burnPruneStamp))
+	})
+
+	t.Run("failure_restores_trips_before_pruning", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		burnDir := filepath.Join(c.dir, "burn")
+		now := time.Now()
+		staleState := filepath.Join(burnDir, "stale.json")
+		touchWithAge(t, staleState, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
+		c.queueGuardTrip(guardTrip{Session: "s1", Rule: "churn", Action: "stopped", Cost: 12.0, At: now})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		c.cfg.Server = srv.URL
+		c.cfg.Token = "tok"
+
+		if c.pulse() {
+			t.Fatal("pulse() = true on 500, want false")
+		}
+		// Trips were restored by putBack before pruning ran.
+		var q []guardTrip
+		if err := readJSON(c.guardTripsPath(), &q); err != nil || len(q) != 1 || q[0].Session != "s1" {
+			t.Fatalf("guard trips after failed pulse = %+v (err=%v), want 1 restored trip", q, err)
+		}
+		// Maintenance still ran after putBack.
+		mustNotExist(t, staleState)
+	})
+}
+
+func TestBurnPrunePreservesActiveGuardStopCronDeferredActiveCIAndMixedConfigDirs(t *testing.T) {
+	// Sweeper uses an empty CLAUDE_CONFIG_DIR A while resumable sessions live
+	// under a second CLAUDE_CONFIG_DIR B (5699.1) or have no TranscriptPath recorded.
+	sweeperConfigA := t.TempDir()
+	sessionConfigB := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", sweeperConfigA)
 
 	c := &cli{dir: t.TempDir()}
 	burnDir := filepath.Join(c.dir, "burn")
@@ -147,72 +243,117 @@ func TestBurnPrunePreservesActiveGuardStopCronDeferredAndActiveCI(t *testing.T) 
 	burnNow = func() time.Time { return now }
 	defer func() { burnNow = oldBurnNow }()
 
-	// Create transcripts on disk for sessions that can still be resumed.
-	projDir := filepath.Join(claudeRoot, "projects", "-work-app")
-	if err := os.MkdirAll(projDir, 0o700); err != nil {
+	projDirB := filepath.Join(sessionConfigB, "projects", "-work-app")
+	if err := os.MkdirAll(projDirB, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, sid := range []string{"stopped-live", "cron-live", "deferred-live", "budget-live"} {
-		p := filepath.Join(projDir, sid+".jsonl")
-		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	liveTranscriptB := filepath.Join(projDirB, "stopped-recorded.jsonl")
+	if err := os.WriteFile(liveTranscriptB, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	deferredTranscriptB := filepath.Join(projDirB, "deferred-live.jsonl")
+	if err := os.WriteFile(deferredTranscriptB, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	budgetTranscriptB := filepath.Join(projDirB, "budget-live.jsonl")
+	if err := os.WriteFile(budgetTranscriptB, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Confirmed-gone transcript under existing projDirB.
+	goneTranscriptB := filepath.Join(projDirB, "stopped-gone.jsonl")
+	goneDeferredTranscriptB := filepath.Join(projDirB, "deferred-gone.jsonl")
 
-	// 5654.3: Fan-out budget-stopped session with transcript on disk survives pruning.
-	budgetSt := burnState{Tree: newBurnTree(), BudgetSaid: true, BudgetStopped: true}
+	// 5654.3 / 5699.1: Fan-out budget-stopped session in config B survives sweep under config A.
+	budgetSt := burnState{Tree: newBurnTree(), TranscriptPath: budgetTranscriptB, BudgetSaid: true, BudgetStopped: true}
 	budgetSt.Tree.Agents["main"] = &burnAgent{Kind: "main", Cost: 50}
 	budgetBytes, _ := json.Marshal(budgetSt)
 	budgetPath := filepath.Join(burnDir, "budget-live.json")
 	touchWithAge(t, budgetPath, budgetBytes, now.Add(-10*24*time.Hour))
 
-	// 5649.1: Stopped session with transcript on disk must survive past burnStateMaxAge.
-	stoppedSt := burnState{
+	// 5655.1 / 5699.1: Stopped session with TranscriptPath in config B survives sweep under config A.
+	stoppedRecSt := burnState{
+		Tree:           newBurnTree(),
+		TranscriptPath: liveTranscriptB,
+		Guard:          &guardLocal{Stopped: "session", AutoAt: now.Add(-10 * 24 * time.Hour), AutoCost: 0, LastCost: 200},
+	}
+	stoppedRecSt.Tree.Agents["main"] = &burnAgent{Kind: "main", Cost: 200}
+	stoppedRecBytes, _ := json.Marshal(stoppedRecSt)
+	stoppedRecPath := filepath.Join(burnDir, "stopped-recorded.json")
+	touchWithAge(t, stoppedRecPath, stoppedRecBytes, now.Add(-10*24*time.Hour))
+	stoppedRecCIPath := filepath.Join(burnDir, "stopped-recorded.ci.json")
+	touchWithAge(t, stoppedRecCIPath, []byte(`["f1"]`), now.Add(-10*24*time.Hour))
+
+	// 5699.1: Legacy stopped session WITHOUT TranscriptPath recorded is conservatively preserved.
+	stoppedLegacySt := burnState{
 		Tree:  newBurnTree(),
 		Guard: &guardLocal{Stopped: "session", AutoAt: now.Add(-10 * 24 * time.Hour), AutoCost: 0, LastCost: 200},
 	}
-	stoppedSt.Tree.Agents["main"] = &burnAgent{Kind: "main", Cost: 200}
-	stoppedBytes, _ := json.Marshal(stoppedSt)
-	stoppedPath := filepath.Join(burnDir, "stopped-live.json")
-	touchWithAge(t, stoppedPath, stoppedBytes, now.Add(-10*24*time.Hour))
+	stoppedLegacyBytes, _ := json.Marshal(stoppedLegacySt)
+	stoppedLegacyPath := filepath.Join(burnDir, "stopped-legacy.json")
+	touchWithAge(t, stoppedLegacyPath, stoppedLegacyBytes, now.Add(-10*24*time.Hour))
 
-	// Stopped session whose transcript was deleted can be pruned.
+	// Stopped session whose recorded TranscriptPath IS confirmed deleted under an available root IS pruned.
+	stoppedGoneSt := burnState{
+		Tree:           newBurnTree(),
+		TranscriptPath: goneTranscriptB,
+		Guard:          &guardLocal{Stopped: "session", AutoAt: now.Add(-10 * 24 * time.Hour), AutoCost: 0, LastCost: 200},
+	}
+	stoppedGoneBytes, _ := json.Marshal(stoppedGoneSt)
 	stoppedGonePath := filepath.Join(burnDir, "stopped-gone.json")
-	touchWithAge(t, stoppedGonePath, stoppedBytes, now.Add(-10*24*time.Hour))
+	touchWithAge(t, stoppedGonePath, stoppedGoneBytes, now.Add(-10*24*time.Hour))
+	stoppedGoneCIPath := filepath.Join(burnDir, "stopped-gone.ci.json")
+	touchWithAge(t, stoppedGoneCIPath, []byte(`["f2"]`), now.Add(-10*24*time.Hour))
 
-	// 5649.1: Session with an unexpired cron (FireAt in future / within cronMaxAge)
-	// must survive even if the file mtime is older than burnStateMaxAge.
+	// Stopped session whose TranscriptPath root is unmounted/missing is preserved.
+	stoppedUnmountedSt := burnState{
+		Tree:           newBurnTree(),
+		TranscriptPath: filepath.Join(t.TempDir(), "unmounted", "projects", "-p", "stopped-unmounted.jsonl"),
+		Guard:          &guardLocal{Stopped: "session", AutoAt: now.Add(-10 * 24 * time.Hour), AutoCost: 0, LastCost: 200},
+	}
+	stoppedUnmountedBytes, _ := json.Marshal(stoppedUnmountedSt)
+	stoppedUnmountedPath := filepath.Join(burnDir, "stopped-unmounted.json")
+	touchWithAge(t, stoppedUnmountedPath, stoppedUnmountedBytes, now.Add(-10*24*time.Hour))
+
+	// 5655.1: Session with far-future one-shot cron (At=now-10d, FireAt=now+4d) survives.
 	cronPrompt := "scheduled check"
 	cronSt := burnState{
 		Tree: newBurnTree(),
 		Crons: []guardCron{{
 			ID:     "c1",
 			Sum:    promptSum(cronPrompt),
-			At:     now.Add(-9 * 24 * time.Hour),
-			FireAt: now.Add(1 * time.Hour),
+			At:     now.Add(-10 * 24 * time.Hour),
+			FireAt: now.Add(4 * 24 * time.Hour),
 		}},
 	}
 	cronBytes, _ := json.Marshal(cronSt)
 	cronPath := filepath.Join(burnDir, "cron-live.json")
-	touchWithAge(t, cronPath, cronBytes, now.Add(-9*24*time.Hour))
+	touchWithAge(t, cronPath, cronBytes, now.Add(-10*24*time.Hour))
 
-	// 5649.3: Pending deferred guard-prompt outcome for a resumable session must survive.
+	// Pending deferred outcome for a resumable session in config B must survive.
+	deferredStateBytes, _ := json.Marshal(burnState{Tree: newBurnTree(), TranscriptPath: deferredTranscriptB})
 	deferredStatePath := filepath.Join(burnDir, "deferred-live.json")
 	deferredOutcomePath := deferredStatePath + guardDeferredMark + "0001-0001-abc"
-	touchWithAge(t, deferredStatePath, []byte(`{"tree":{"seen":{},"offsets":{},"agents":{},"minutes":{}}}`), now.Add(-10*24*time.Hour))
+	touchWithAge(t, deferredStatePath, deferredStateBytes, now.Add(-10*24*time.Hour))
 	touchWithAge(t, deferredOutcomePath, []byte(`{"at":"2026-12-12T12:00:00Z","by_auto":false,"apply":true}`), now.Add(-10*24*time.Hour))
 
-	// Orphaned deferred outcome for a gone session (no transcript, no state) is pruned.
+	// Deferred outcome for a session whose recorded TranscriptPath is gone is pruned with its state.
+	deferredGoneBytes, _ := json.Marshal(burnState{Tree: newBurnTree(), TranscriptPath: goneDeferredTranscriptB})
+	deferredGoneStatePath := filepath.Join(burnDir, "deferred-gone.json")
+	deferredGoneOutcomePath := deferredGoneStatePath + guardDeferredMark + "0001-0001-def"
+	touchWithAge(t, deferredGoneStatePath, deferredGoneBytes, now.Add(-10*24*time.Hour))
+	touchWithAge(t, deferredGoneOutcomePath, []byte(`{"at":"2026-12-12T12:00:00Z","by_auto":false,"apply":true}`), now.Add(-10*24*time.Hour))
+
+	// Orphaned deferred outcome (no companion .json state) is pruned past burnStateMaxAge.
 	orphanDeferredPath := filepath.Join(burnDir, "gone-deferred.json"+guardDeferredMark+"0001-0001-xyz")
 	touchWithAge(t, orphanDeferredPath, []byte(`{"at":"2026-12-12T12:00:00Z","apply":true}`), now.Add(-10*24*time.Hour))
 
-	// 5649.4: Active session's .ci.json (stale mtime, but fresh .json state) must survive.
+	// Active session's .ci.json (stale mtime, fresh .json state) must survive.
 	activeCIState := filepath.Join(burnDir, "active-ci.json")
 	activeCIPath := filepath.Join(burnDir, "active-ci.ci.json")
 	touchWithAge(t, activeCIState, []byte(`{}`), now.Add(-1*time.Hour))
 	touchWithAge(t, activeCIPath, []byte(`["finding-1"]`), now.Add(-10*24*time.Hour))
 
-	// 5649.13: .json.tmp with a fresh lock and unrelated file in burn/ must survive.
+	// .json.tmp with a fresh lock and unrelated file in burn/ must survive.
 	lockedTmp := filepath.Join(burnDir, "inflight.json.tmp")
 	lockedTmpLock := filepath.Join(burnDir, "inflight.json.lock")
 	touchWithAge(t, lockedTmp, []byte(`{}`), now.Add(-2*time.Hour))
@@ -220,14 +361,20 @@ func TestBurnPrunePreservesActiveGuardStopCronDeferredAndActiveCI(t *testing.T) 
 	unrelatedFile := filepath.Join(burnDir, "notes.txt")
 	touchWithAge(t, unrelatedFile, []byte("keep"), now.Add(-30*24*time.Hour))
 
-	_ = c.guardSessions(now)
+	c.maybePruneBurnDir(now)
 
-	mustExist(t, stoppedPath)
+	mustExist(t, stoppedRecPath)
+	mustExist(t, stoppedRecCIPath)
+	mustExist(t, stoppedLegacyPath)
 	mustNotExist(t, stoppedGonePath)
+	mustNotExist(t, stoppedGoneCIPath)
+	mustExist(t, stoppedUnmountedPath)
 	mustExist(t, budgetPath)
 	mustExist(t, cronPath)
 	mustExist(t, deferredStatePath)
 	mustExist(t, deferredOutcomePath)
+	mustNotExist(t, deferredGoneStatePath)
+	mustNotExist(t, deferredGoneOutcomePath)
 	mustNotExist(t, orphanDeferredPath)
 	mustExist(t, activeCIPath)
 	mustExist(t, lockedTmp)
@@ -235,23 +382,134 @@ func TestBurnPrunePreservesActiveGuardStopCronDeferredAndActiveCI(t *testing.T) 
 
 	// Confirm the preserved cron still classifies the scheduled wake-up as
 	// automation when it fires at FireAt.
-	burnNow = func() time.Time { return now.Add(1 * time.Hour) }
+	burnNow = func() time.Time { return now.Add(4 * 24 * time.Hour) }
 	if _, byAuto := c.guardUserPrompt("cron-live", cronPrompt); !byAuto {
 		t.Errorf("guardUserPrompt after burn prune: byAuto = false, want true for preserved cron")
 	}
 	burnNow = func() time.Time { return now }
-	// Confirm the preserved stop still holds.
-	if rule := c.guardStopped("stopped-live"); rule != "session" {
+	if rule := c.guardStopped("stopped-recorded"); rule != "session" {
 		t.Errorf("guardStopped after burn prune = %q, want %q", rule, "session")
+	}
+
+	// Verify burnText records TranscriptPath on burnState so real sessions carry it.
+	txPath := filepath.Join(projDirB, "recorded-via-hook.jsonl")
+	if err := os.WriteFile(txPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.burnText(&hookEventInput{SessionID: "recorded-via-hook", TranscriptPath: txPath})
+	var gotSt burnState
+	if err := readJSON(c.burnPath("recorded-via-hook"), &gotSt); err != nil {
+		t.Fatalf("read burnState written by burnText: %v", err)
+	}
+	if gotSt.TranscriptPath != txPath {
+		t.Errorf("burnState.TranscriptPath = %q, want %q", gotSt.TranscriptPath, txPath)
 	}
 }
 
-func TestBurnPruneBoundariesCapAndSharedStamp(t *testing.T) {
+func TestBurnPruneLocksBeforeUnlinkAndNeverDropsFreshState(t *testing.T) {
+	// c11365 & 5655.4: pruneBurnStateFile and stale-lock/tmp sweeps must hold
+	// the per-session lock and re-check mtime under the lock so concurrent
+	// withBurnState updates are never deleted.
+	c := &cli{dir: t.TempDir()}
+	burnDir := filepath.Join(c.dir, "burn")
+	now := time.Now()
+
+	// 1. Hold the session lock while pruning an aged state file and aged .tmp:
+	// neither may be removed while the lock is held.
+	path := c.burnPath("concurrent")
+	tmpPath := path + ".tmp"
+	touchWithAge(t, path, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
+	touchWithAge(t, tmpPath, []byte(`{}`), now.Add(-2*time.Hour))
+
+	unlock, err := lockFileWithin(path+".lock", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pruneBurnDir(burnDir, now)
+	mustExist(t, path)
+	mustExist(t, tmpPath)
+	mustExist(t, path+".lock")
+	unlock()
+
+	// 2. Simulate a session resuming right after ReadDir saw an aged file:
+	// withBurnState rewrites path with a fresh mtime; pruneBurnStateFile
+	// acquires the lock, re-stats path, and preserves the fresh state.
+	touchWithAge(t, path, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
+	c.withBurnState("concurrent", func(st *burnState) bool {
+		st.BudgetSaid = true
+		return true
+	})
+	if pruneBurnStateFile(path, nil, now, map[string]bool{}) {
+		t.Fatal("pruneBurnStateFile removed a freshly rewritten burn state")
+	}
+	var got burnState
+	if err := readJSON(path, &got); err != nil || !got.BudgetSaid {
+		t.Fatalf("fresh burn state lost after pruneBurnStateFile: err=%v st=%+v", err, got)
+	}
+
+	// 3. Concurrent stress: withBurnState racing with pruneBurnDir must never
+	// lose a newly installed state or delete an active lock.
+	const workers = 20
+	for i := range workers {
+		p := c.burnPath(fmt.Sprintf("race-%02d", i))
+		touchWithAge(t, p, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range workers {
+			c.withBurnState(fmt.Sprintf("race-%02d", i), func(st *burnState) bool {
+				st.BudgetStopped = true
+				return true
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		pruneBurnDir(burnDir, time.Now())
+	}()
+	wg.Wait()
+	for i := range workers {
+		p := c.burnPath(fmt.Sprintf("race-%02d", i))
+		var st burnState
+		if err := readJSON(p, &st); err != nil || !st.BudgetStopped {
+			t.Errorf("race-%02d lost fresh state: err=%v stopped=%v", i, err, st.BudgetStopped)
+		}
+	}
+}
+
+func TestBurnPruneLinearComplexityManyAgedFiles(t *testing.T) {
+	// c11362: Verify pruneBurnDir handles thousands of aged .json and .live files
+	// in linear time without quadratic per-file filepath.Glob calls.
+	c := &cli{dir: t.TempDir()}
+	burnDir := filepath.Join(c.dir, "burn")
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-burnStateMaxAge - 24*time.Hour)
+	for i := range 500 {
+		touchWithAge(t, filepath.Join(burnDir, fmt.Sprintf("s-%04d.json", i)), []byte(`{}`), oldTime)
+		touchWithAge(t, filepath.Join(burnDir, fmt.Sprintf("s-%04d.live", i)), []byte(`{}`), now.Add(-2*time.Hour))
+	}
+	start := time.Now()
+	pruneBurnDir(burnDir, now)
+	elapsed := time.Since(start)
+	ents, err := os.ReadDir(burnDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 0 {
+		t.Fatalf("expected all 1000 aged files pruned, %d remain", len(ents))
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("pruneBurnDir took %v for 1000 files (expected linear time)", elapsed)
+	}
+}
+
+func TestBurnPruneBoundariesCapAndClockSkew(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	liveBody, _ := json.Marshal(guardLive{Cost: 1.0, Auto: true, Model: "claude-sonnet-5-5", At: now})
 
-	// Boundary checks: exact threshold stays, threshold+1s crosses.
 	t.Run("exact_age_boundaries", func(t *testing.T) {
 		c := &cli{dir: t.TempDir()}
 		burnDir := filepath.Join(c.dir, "burn")
@@ -282,6 +540,7 @@ func TestBurnPruneBoundariesCapAndSharedStamp(t *testing.T) {
 		if len(got) != 1 || got[0]["session"] != "at-active" {
 			t.Fatalf("guardSessions at active boundary = %+v, want only at-active", got)
 		}
+		c.maybePruneBurnDir(now)
 		mustExist(t, atActive)
 		mustExist(t, pastActive)
 		mustExist(t, atMaxLive)
@@ -292,8 +551,7 @@ func TestBurnPruneBoundariesCapAndSharedStamp(t *testing.T) {
 		mustNotExist(t, pastLockState)
 	})
 
-	// 5649.6: 200-session cap still prunes stale .live files beyond the cap.
-	t.Run("session_cap_still_prunes_stale_live", func(t *testing.T) {
+	t.Run("session_cap_and_prune", func(t *testing.T) {
 		c := &cli{dir: t.TempDir()}
 		burnDir := filepath.Join(c.dir, "burn")
 		for i := range guardSessionCap + 5 {
@@ -307,12 +565,11 @@ func TestBurnPruneBoundariesCapAndSharedStamp(t *testing.T) {
 		if len(got) != guardSessionCap {
 			t.Fatalf("guardSessions len = %d, want cap %d", len(got), guardSessionCap)
 		}
+		c.maybePruneBurnDir(now)
 		mustNotExist(t, staleAfterCap)
 	})
 
-	// 5649.5 & 5649.6: shared stamp between guardSessions & maybePruneBurnDir,
-	// plus future-mtime clock-skew recovery in claimSweepWindow.
-	t.Run("shared_stamp_and_clock_skew", func(t *testing.T) {
+	t.Run("rate_limit_and_clock_skew", func(t *testing.T) {
 		c := &cli{dir: t.TempDir()}
 		burnDir := filepath.Join(c.dir, "burn")
 		old1 := filepath.Join(burnDir, "old1.json")
@@ -321,10 +578,9 @@ func TestBurnPruneBoundariesCapAndSharedStamp(t *testing.T) {
 		c.maybePruneBurnDir(now)
 		mustNotExist(t, old1)
 
-		// Stamp claimed by maybePruneBurnDir suppresses guardSessions's burn sweep within the hour.
 		old2 := filepath.Join(burnDir, "old2.json")
 		touchWithAge(t, old2, []byte(`{}`), now.Add(-burnStateMaxAge-time.Hour))
-		_ = c.guardSessions(now.Add(15 * time.Minute))
+		c.maybePruneBurnDir(now.Add(15 * time.Minute))
 		mustExist(t, old2)
 
 		// Future stamp mtime (clock jumped backward) counts as due and resets the stamp.
@@ -333,7 +589,7 @@ func TestBurnPruneBoundariesCapAndSharedStamp(t *testing.T) {
 		if err := os.Chtimes(stamp, future, future); err != nil {
 			t.Fatal(err)
 		}
-		_ = c.guardSessions(now.Add(20 * time.Minute))
+		c.maybePruneBurnDir(now.Add(20 * time.Minute))
 		mustNotExist(t, old2)
 	})
 }
@@ -365,7 +621,8 @@ func TestUsageSyncPrunesDeadEntriesAndWritesCompactState(t *testing.T) {
 	writeGzipTestFile(t, archivedLogical+".gz", []byte(riskyToolUse("m-arch", "t-arch", "git status", at)+"\n"))
 
 	// Antigravity transcript_full.jsonl missing while plain sibling transcript.jsonl exists.
-	agyDir := filepath.Join(t.TempDir(), "brain", "conv-1", ".system_generated", "logs")
+	agyBrain := filepath.Join(t.TempDir(), "brain")
+	agyDir := filepath.Join(agyBrain, "conv-1", ".system_generated", "logs")
 	agySibling := filepath.Join(agyDir, "transcript.jsonl")
 	agyTrackedFull := filepath.Join(agyDir, "transcript_full.jsonl")
 	if err := os.MkdirAll(agyDir, 0o700); err != nil {
@@ -375,11 +632,11 @@ func TestUsageSyncPrunesDeadEntriesAndWritesCompactState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Dead entries: neither .jsonl nor .jsonl.gz (nor sibling) exists on disk.
+	// Dead entries under AVAILABLE roots (projects/ and brain/ exist on disk).
 	deadClaude := filepath.Join(projDir, "deleted.jsonl")
-	deadAgy := filepath.Join(t.TempDir(), "brain", "conv-gone", ".system_generated", "logs", "transcript.jsonl")
+	deadAgy := filepath.Join(agyBrain, "conv-gone", ".system_generated", "logs", "transcript.jsonl")
 
-	// Also place stale burn/ and .tmp-* files to verify usageSync triggers both sweeps (5649.13).
+	// Also place stale burn/ and .tmp-* files to verify usageSync triggers both sweeps.
 	staleBurn := filepath.Join(e.dir, "burn", "stale-from-sync.json")
 	staleTemp := filepath.Join(e.dir, ".tmp-from-sync")
 	touchWithAge(t, staleBurn, []byte(`{}`), t0.Add(-burnStateMaxAge-24*time.Hour))
@@ -405,7 +662,6 @@ func TestUsageSyncPrunesDeadEntriesAndWritesCompactState(t *testing.T) {
 		t.Fatalf("expected seeded usage-state.json to be indented before sync")
 	}
 
-	// 5649.16: Verify compact serialization is strictly smaller than indented JSON for the same state.
 	compactCheck := filepath.Join(t.TempDir(), "compact.json")
 	if err := writeCompactJSON(compactCheck, seed); err != nil {
 		t.Fatal(err)
@@ -443,6 +699,9 @@ func TestUsageSyncPrunesDeadEntriesAndWritesCompactState(t *testing.T) {
 	afterFirst := loadUsageState(e.dir)
 	if afterFirst.Files[deadClaude] == nil || afterFirst.Missing[deadClaude] != t0.Unix() {
 		t.Fatalf("first sync should keep deadClaude in grace window: file=%v missing=%d", afterFirst.Files[deadClaude], afterFirst.Missing[deadClaude])
+	}
+	if afterFirst.PrunedAt != t0.Unix() {
+		t.Errorf("PrunedAt = %d, want %d", afterFirst.PrunedAt, t0.Unix())
 	}
 
 	// Second sync after usageMissingGrace elapses: drops confirmed-gone entries and reports res.Pruned.
@@ -524,9 +783,9 @@ func TestUsageSyncMissingGraceWindowAndPruneOnlyPersistence(t *testing.T) {
 
 	c, _ := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
 
-	// 5649.11: OnlyFiles: true with Files: nil guarantees len(pending) == 0,
-	// isolating the stateDirty persistence path.
-	res1, err := usageSync(c, usageSyncOptions{Hook: true, OnlyFiles: true, NoArchive: true, Dir: claudeRoot})
+	// Normal sync against empty projDir has len(pending) == 0, isolating the
+	// stateDirty persistence path.
+	res1, err := usageSync(c, usageSyncOptions{Hook: true, NoArchive: true, Dir: claudeRoot})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +806,7 @@ func TestUsageSyncMissingGraceWindowAndPruneOnlyPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	curNow = t0.Add(usageMissingGrace + time.Second)
-	res2, err := usageSync(c, usageSyncOptions{Hook: true, OnlyFiles: true, NoArchive: true, Dir: claudeRoot})
+	res2, err := usageSync(c, usageSyncOptions{Hook: true, NoArchive: true, Dir: claudeRoot, Since: time.Nanosecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,6 +825,229 @@ func TestUsageSyncMissingGraceWindowAndPruneOnlyPersistence(t *testing.T) {
 	}
 }
 
+func TestUsageSyncPreservesProjectCwdsForInventoryAfterPruning(t *testing.T) {
+	// c11364: Pruning a project's last transcript from st.Files must preserve
+	// its project directory in st.Cwds so collectInventory still reports its
+	// configured skills/agents/commands/MCP servers.
+	e := newEnv(t)
+	e.login()
+
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := t0
+	oldUsageNow := usageNow
+	usageNow = func() time.Time { return curNow }
+	defer func() { usageNow = oldUsageNow }()
+
+	claudeRoot := filepath.Join(t.TempDir(), "claude")
+	projTxDir := filepath.Join(claudeRoot, "projects", "-work-stale-proj")
+	if err := os.MkdirAll(projTxDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project directory still exists on disk with a configured skill, even though
+	// all its transcripts have been deleted.
+	projRoot := filepath.Join(t.TempDir(), "stale-proj")
+	skillFile := filepath.Join(projRoot, ".claude", "skills", "legacy-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillFile, []byte("---\nname: legacy-skill\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Subdirectory inside projRoot to also test projectRoots resolution.
+	subCwd := filepath.Join(projRoot, "pkg", "sub")
+
+	deadTx := filepath.Join(projTxDir, "old-session.jsonl")
+	seed := usageState{
+		Files: map[string]*usageFileState{
+			deadTx: {Off: 100, Size: 100, FP: "fp-1", Cwd: subCwd},
+		},
+		Missing: map[string]int64{
+			deadTx: t0.Add(-usageMissingGrace - time.Hour).Unix(),
+		},
+	}
+	if err := writeJSON(filepath.Join(e.dir, usageStateFile), seed); err != nil {
+		t.Fatal(err)
+	}
+
+	c, _ := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	res, err := usageSync(c, usageSyncOptions{NoArchive: true, Inventory: true, Dir: claudeRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Pruned != 1 {
+		t.Fatalf("res.Pruned = %d, want 1", res.Pruned)
+	}
+	if res.Inventory["skill"] < 1 {
+		t.Fatalf("expected project skill to remain in inventory after transcript prune, got %+v", res.Inventory)
+	}
+	after := loadUsageState(e.dir)
+	if len(after.Files) != 0 {
+		t.Errorf("expected st.Files empty after prune, got %+v", after.Files)
+	}
+	if len(after.Cwds) != 1 || after.Cwds[0] != projRoot {
+		t.Errorf("st.Cwds = %v, want [%s]", after.Cwds, projRoot)
+	}
+
+	// Once projRoot itself is removed (while its parent still exists), st.Cwds drops it.
+	if err := os.RemoveAll(projRoot); err != nil {
+		t.Fatal(err)
+	}
+	curNow = t0.Add(usagePruneEvery + time.Second)
+	res2, err := usageSync(c, usageSyncOptions{NoArchive: true, Inventory: true, Dir: claudeRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Inventory["skill"] != 0 {
+		t.Errorf("expected removed project's skill gone from inventory, got %+v", res2.Inventory)
+	}
+	after2 := loadUsageState(e.dir)
+	if len(after2.Cwds) != 0 {
+		t.Errorf("expected st.Cwds empty after project removal, got %v", after2.Cwds)
+	}
+}
+
+func TestUsageSyncSkipsPruneOnOnlyFilesRateLimitsAndHonorsContext(t *testing.T) {
+	// 5655.2: OnlyFiles (wp ship 3s flush), rate-limited repeat hooks within
+	// usagePruneEvery, and canceled contexts must not rescan st.Files.
+	e := newEnv(t)
+	e.login()
+
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := t0
+	oldUsageNow := usageNow
+	usageNow = func() time.Time { return curNow }
+	defer func() { usageNow = oldUsageNow }()
+
+	claudeRoot := filepath.Join(t.TempDir(), "claude")
+	projDir := filepath.Join(claudeRoot, "projects", "-work-app")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deadPath := filepath.Join(projDir, "dead.jsonl")
+	staleBurn := filepath.Join(e.dir, "burn", "stale-ship.json")
+	touchWithAge(t, staleBurn, []byte(`{}`), t0.Add(-burnStateMaxAge-24*time.Hour))
+
+	seed := usageState{
+		Files: map[string]*usageFileState{
+			deadPath: {Off: 100, Size: 100, FP: "fp-dead"},
+		},
+		Missing: map[string]int64{
+			deadPath: t0.Add(-usageMissingGrace - time.Hour).Unix(),
+		},
+	}
+	if err := writeJSON(filepath.Join(e.dir, usageStateFile), seed); err != nil {
+		t.Fatal(err)
+	}
+
+	c, _ := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+
+	// 1. OnlyFiles: true (wp ship flush) must skip both usage-state pruning and burn/ sweep.
+	resShip, err := usageSync(c, usageSyncOptions{OnlyFiles: true, NoArchive: true, Dir: claudeRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resShip.Pruned != 0 {
+		t.Errorf("OnlyFiles sync pruned %d, want 0", resShip.Pruned)
+	}
+	if st := loadUsageState(e.dir); st.Files[deadPath] == nil {
+		t.Error("OnlyFiles sync pruned usage-state entry")
+	}
+	mustExist(t, staleBurn)
+
+	// 2. Canceled context aborts pruneUsageStateCtx immediately without advancing PrunedAt.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stCopy := seed
+	pruned, dirty := maybePruneUsageState(canceledCtx, &stCopy, nil, t0)
+	if pruned != 0 || dirty || stCopy.PrunedAt != 0 {
+		t.Errorf("canceled context prune = (pruned=%d, dirty=%v, prunedAt=%d), want (0, false, 0)", pruned, dirty, stCopy.PrunedAt)
+	}
+
+	// 3. Rate limit: after a scan at t0 sets PrunedAt, a second hook within usagePruneEvery
+	// does not rescan st.Files even if a new dead entry appears.
+	dead2 := filepath.Join(projDir, "dead2.jsonl")
+	stRate := usageState{
+		Files:    map[string]*usageFileState{dead2: {Off: 50}},
+		PrunedAt: t0.Unix(),
+	}
+	p2, d2 := maybePruneUsageState(context.Background(), &stRate, nil, t0.Add(15*time.Minute))
+	if p2 != 0 || d2 || len(stRate.Missing) != 0 {
+		t.Errorf("within usagePruneEvery: got (pruned=%d, dirty=%v, missing=%v), want no-op", p2, d2, stRate.Missing)
+	}
+	// Past usagePruneEvery: scan runs and marks dead2 missing.
+	_, d3 := maybePruneUsageState(context.Background(), &stRate, nil, t0.Add(usagePruneEvery+time.Second))
+	if !d3 || stRate.Missing[dead2] == 0 {
+		t.Errorf("past usagePruneEvery: expected dead2 marked missing, got dirty=%v missing=%v", d3, stRate.Missing)
+	}
+}
+
+func TestUsageSyncUnavailableRootPreservesTrackedState(t *testing.T) {
+	// 5655.3: If a transcript root (e.g. <CLAUDE_CONFIG_DIR>/projects) is
+	// unavailable/unmounted while another harness source (Antigravity) lets
+	// usageSync proceed, Claude entries must NOT be marked missing or pruned.
+	e := newEnv(t)
+	e.login()
+
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := t0
+	oldUsageNow := usageNow
+	usageNow = func() time.Time { return curNow }
+	defer func() { usageNow = oldUsageNow }()
+
+	// Point harnessHomeFn to a temp home with a real Antigravity transcript so
+	// usageSync proceeds even when claudeRoot/projects is missing/unmounted.
+	fakeHome := t.TempDir()
+	oldHome := harnessHomeFn
+	harnessHomeFn = func() (string, error) { return fakeHome, nil }
+	defer func() { harnessHomeFn = oldHome }()
+
+	agyLog := filepath.Join(fakeHome, ".gemini", "antigravity", "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(agyLog), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agyLog, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unmounted Claude root: CLAUDE_CONFIG_DIR/projects does NOT exist on disk.
+	unmountedClaudeRoot := filepath.Join(t.TempDir(), "unmounted-claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", unmountedClaudeRoot)
+	claudeTracked := filepath.Join(unmountedClaudeRoot, "projects", "-work-repo", "sess-1.jsonl")
+	claudeFresh := filepath.Join(unmountedClaudeRoot, "projects", "-work-repo", "sess-2.jsonl")
+
+	// Seed with both an already-expired Missing timestamp and an unmarked entry
+	// to verify an unavailable root neither marks new entries NOR expires old timers.
+	seed := usageState{
+		Files: map[string]*usageFileState{
+			claudeTracked: {Off: 999, Size: 999, FP: "fp-keep", Cwd: "/work/repo"},
+			claudeFresh:   {Off: 444, Size: 444, FP: "fp-fresh", Cwd: "/work/repo"},
+		},
+		Missing: map[string]int64{
+			claudeTracked: t0.Add(-usageMissingGrace - time.Hour).Unix(),
+		},
+	}
+	if err := writeJSON(filepath.Join(e.dir, usageStateFile), seed); err != nil {
+		t.Fatal(err)
+	}
+
+	c, _ := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	res, err := usageSync(c, usageSyncOptions{NoArchive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Pruned != 0 {
+		t.Fatalf("unavailable root caused res.Pruned = %d, want 0", res.Pruned)
+	}
+	after := loadUsageState(e.dir)
+	if after.Files[claudeTracked] == nil || after.Files[claudeTracked].Off != 999 {
+		t.Fatalf("Claude entry under unavailable root was wiped: %+v", after.Files[claudeTracked])
+	}
+	if after.Files[claudeFresh] == nil || after.Missing[claudeFresh] != 0 {
+		t.Fatalf("Claude entry under unavailable root was marked missing or wiped: file=%+v missing=%d", after.Files[claudeFresh], after.Missing[claudeFresh])
+	}
+}
+
 func TestPruneUsageStateSafetyGuardsAndAntigravityGzSiblings(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	oldMissing := now.Add(-usageMissingGrace - time.Hour).Unix()
@@ -577,16 +1059,17 @@ func TestPruneUsageStateSafetyGuardsAndAntigravityGzSiblings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5649.14: Antigravity .gz siblings in both directions + dead transcript_full.jsonl.
-	agyDir1 := filepath.Join(tmp, "agy-1")
+	// Antigravity .gz siblings in both directions + dead transcript_full.jsonl under an existing brain root.
+	agyBrain := filepath.Join(tmp, "brain")
+	agyDir1 := filepath.Join(agyBrain, "agy-1", ".system_generated", "logs")
 	agyCompactMissing := filepath.Join(agyDir1, "transcript.jsonl")
 	writeGzipTestFile(t, filepath.Join(agyDir1, "transcript_full.jsonl.gz"), []byte("{}\n"))
 
-	agyDir2 := filepath.Join(tmp, "agy-2")
+	agyDir2 := filepath.Join(agyBrain, "agy-2", ".system_generated", "logs")
 	agyFullMissing := filepath.Join(agyDir2, "transcript_full.jsonl")
 	writeGzipTestFile(t, filepath.Join(agyDir2, "transcript.jsonl.gz"), []byte("{}\n"))
 
-	agyDeadFull := filepath.Join(tmp, "agy-dead", "transcript_full.jsonl")
+	agyDeadFull := filepath.Join(agyBrain, "agy-dead", ".system_generated", "logs", "transcript_full.jsonl")
 
 	// Non-ENOENT Lstat error (EACCES) when not running as root.
 	var eaccesPath string
