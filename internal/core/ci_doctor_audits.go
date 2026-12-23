@@ -734,6 +734,7 @@ const (
 	gatewayDoctorQueuedStall       = GatewayQueueMax
 	gatewayDoctorWaitStall         = 20 * time.Minute
 	gatewayServerQueuedRecover     = GatewayQueueMax + 5*time.Minute
+	gatewayServerRunRecoverGrace   = 5 * time.Minute
 	gatewayServerUnreachRecover    = 10 * time.Minute
 	gatewayServerSilentPollRecover = 15 * time.Minute
 	gatewayServerNoTaskRecover     = 45 * time.Minute
@@ -789,7 +790,8 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 	runQuery := `SELECT j.id, CASE WHEN j.source = ? THEN j.source_id ELSE 0 END,
 		coalesce(j.started_at, j.created_at),
 		coalesce(gt.task_id, ''), coalesce(gt.status, ''),
-		coalesce(gt.created_at, 0), coalesce(gt.polled_at, 0)
+		coalesce(gt.created_at, 0), coalesce(gt.running_at, 0), coalesce(gt.polled_at, 0),
+		CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_run_max') AS INTEGER), 0) ELSE 0 END
 		FROM runner_jobs j
 		LEFT JOIN gateway_tasks gt ON gt.rowid = (
 			SELECT g2.rowid FROM gateway_tasks g2
@@ -810,14 +812,14 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 		return rep, err
 	}
 	for rows.Next() {
-		var jobID, auditID, startedAt, createdAt, polledAt int64
+		var jobID, auditID, startedAt, createdAt, runningAt, polledAt, runMaxSecs int64
 		var taskID, status string
-		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &polledAt); serr != nil {
+		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &runningAt, &polledAt, &runMaxSecs); serr != nil {
 			_ = rows.Close()
 			return rep, serr
 		}
 		rep.totalRunning++
-		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, polledAt)
+		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, runMaxSecs)
 		var w wedgedGatewayJob
 		flagged := false
 		switch cl.class {
@@ -853,6 +855,17 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 				}
 				flagged = true
 			}
+		case gwJobRunningStalled:
+			rep.active++
+			w = wedgedGatewayJob{
+				jobID:       jobID,
+				auditID:     auditID,
+				taskID:      taskID,
+				errKind:     GatewayStalled,
+				why:         fmt.Sprintf("Gateway task %s stayed running for %s without finishing (limit %s).", taskID, ShortDuration(cl.dur), ShortDuration(cl.runMax)),
+				recoverable: cl.dur >= cl.runMax+gatewayServerRunRecoverGrace,
+			}
+			flagged = true
 		case gwJobNoTask:
 			w = wedgedGatewayJob{
 				jobID:       jobID,

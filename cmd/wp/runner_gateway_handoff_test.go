@@ -784,3 +784,36 @@ func TestGatewayCheckpointKeepsTheJobDeadline(t *testing.T) {
 		t.Fatalf("resumed job ran %s, past the 300ms its first runner had left", took)
 	}
 }
+
+// WP-2743: a checkpointed running gateway task preserves RunningSince across a
+// runner restart so the running-state stall watchdog does not reset its clock.
+func TestGatewayCheckpointKeepsRunningSince(t *testing.T) {
+	quickGatewayPolls(t)
+	base := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	running := gatewayTaskView{ID: "task_cp_run", Status: "running", Model: "vendor/m1"}
+	relay := &fakeRelay{polls: []any{running}}
+	relay.serve(t)
+
+	p := newTestProc(t)
+	// First runner saw the task enter running 26 minutes ago; GatewayRunMax is 25m.
+	p.now = func() time.Time { return base.Add(26 * time.Minute) }
+	inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "free", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1500})
+	cp := gatewayCheckpoint{
+		Job:          claimedJob{ID: 8, Kind: "audit", Timeout: 5400, Input: inRaw},
+		Lane:         laneGateway,
+		WorkDir:      t.TempDir(),
+		Prompt:       "Audit it.",
+		Result:       map[string]any{"cli": gatewayCLI},
+		View:         running,
+		RunningSince: base,
+		StartedAt:    base,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	o := p.execResumedGatewayAudit(ctx, newRun(5400*time.Second), cp)
+	res, _ := o.Result.(map[string]any)
+	_, asked, cancels := relay.counts()
+	if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 || asked != 1 {
+		t.Fatalf("resumed stalled task should cancel immediately via RunningSince: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+	}
+}

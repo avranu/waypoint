@@ -293,6 +293,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					in.GatewayTargetFamily = fam
 				}
 				in.GatewayQueueMax = max(in.GatewayQueueMax, 0)
+				in.GatewayRunMax = max(in.GatewayRunMax, 0)
 				if in.GatewayPurpose != "" {
 					p := strings.ToLower(strings.TrimSpace(in.GatewayPurpose))
 					if !gatewayPurposeRE.MatchString(p) {
@@ -339,14 +340,14 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
-				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", "", false, 0
+				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
 					addJobFeature(&n.feature, FeatureOpenLLMs)
 				}
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
-				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", false, 0
+				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			}
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
@@ -386,7 +387,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else {
 			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
 			in.DiffOver, in.OverPrompt = "", ""
-			in.GatewayArm, in.GatewayQueueMax = "", 0
+			in.GatewayArm, in.GatewayQueueMax, in.GatewayRunMax = "", 0, 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0

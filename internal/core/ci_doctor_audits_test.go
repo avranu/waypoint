@@ -599,8 +599,8 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 		now.Add(-time.Hour).UnixMilli(), now.Add(-gatewayServerSilentPollRecover-time.Minute).UnixMilli(), v2.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
-		now.Add(-gatewayTaskRunMax*time.Second).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v3.ID); err != nil {
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, running_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
+		now.Add(-15*time.Minute).UnixMilli(), now.Add(-15*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v3.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -859,4 +859,92 @@ func TestCIDoctorGatewayAuditsBoundaryAndRecoveryBranches(t *testing.T) {
 			t.Errorf("expected WARN 'gateway audit: sustained gateway errors', got %v", msgs)
 		}
 	})
+}
+
+// WP-2743: server-side doctor flags and CheckAudits auto-recovers running
+// gateway tasks past their per-job GatewayRunMax + grace, cancels the remote
+// gateway task once without leaking orphans, advances to the next model slot,
+// and measures running age from running_at rather than created_at.
+func TestCIDoctorRecoversStalledRunningGatewayAuditAndFailsOver(t *testing.T) {
+	ae := newAgentEnv(t)
+	gw := taskGateway(t, ae.s)
+	gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+	cursorBox := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureAudit, FeatureConfine}
+	})
+
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project: ae.p.Key,
+		Models:  []string{"gateway/free", "cursor/grok-4.7-medium"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	claim := ae.takeOn(gwBox)
+	if in := agentJobOf(t, claim); in.GatewayRunMax != int64(GatewayFreeRunMax/time.Second) {
+		t.Fatalf("gateway/free GatewayRunMax = %d, want %d", in.GatewayRunMax, int64(GatewayFreeRunMax/time.Second))
+	}
+	v := ae.startTask(claim.ID)
+	t0 := ae.clockNow()
+	// Task waited 18m in queued, then entered running at t0+18m.
+	gw.mu.Lock()
+	gw.tasks[v.ID].Status = "running"
+	gw.mu.Unlock()
+	ae.setClock(t0.Add(18 * time.Minute))
+	if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// At t0+18m+15m (created 33m ago, running only 15m < 25m GatewayFreeRunMax):
+	// must NOT be flagged or recovered (queue wait does not count against run cap).
+	ae.setClock(t0.Add(33 * time.Minute))
+	if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	if findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, ae.clockNow()); err != nil || len(findings) != 0 {
+		t.Fatalf("running 15m (queued 18m before) must not be flagged: findings=%+v err=%v", findings, err)
+	}
+
+	// At running 26m (>= 25m GatewayFreeRunMax, < 30m recovery): flagged as warn, NOT recovered.
+	ae.setClock(t0.Add(18*time.Minute + GatewayFreeRunMax + time.Minute))
+	if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, ae.clockNow())
+	if err != nil || len(findings) != 1 || findings[0].Level != "warn" || !strings.Contains(findings[0].Detail, "stayed running") {
+		t.Fatalf("doctor at GatewayFreeRunMax+1m = %+v (%v)", findings, err)
+	}
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+	if got := ae.audit(a.ID); got.Status != AuditRunning || got.Slot != 0 {
+		t.Fatalf("premature recovery before grace: audit=%s slot=%d", got.Status, got.Slot)
+	}
+
+	// At running 31m (>= 25m + 5m grace): CheckAudits cancels remote task once
+	// and settles the audit onto slot 1 (cursor/grok-4.7-medium).
+	ae.setClock(t0.Add(18*time.Minute + GatewayFreeRunMax + gatewayServerRunRecoverGrace + time.Minute))
+	if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+
+	gw.mu.Lock()
+	cancels := slices.Clone(gw.cancels)
+	gw.mu.Unlock()
+	if len(cancels) != 1 || cancels[0] != v.ID {
+		t.Fatalf("remote cancels = %v, want single cancel of %s", cancels, v.ID)
+	}
+	nextClaim := ae.takeOn(cursorBox)
+	if in := agentJobOf(t, nextClaim); in.CLI != "cursor" || in.Model != "grok-4.7-medium" {
+		t.Fatalf("expected failover to cursor/grok-4.7-medium, got %+v", in)
+	}
+	got := ae.audit(a.ID)
+	if len(got.Attempts) != 1 || got.Attempts[0].Outcome != "timeout" || got.Attempts[0].GatewayError != GatewayStalled || !got.Attempts[0].Outage {
+		t.Fatalf("stalled attempt = %+v, want timeout/gateway_stalled with Outage=true", got.Attempts)
+	}
 }

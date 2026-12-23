@@ -1416,6 +1416,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				qMax = checkGatewayQueueMax
 			}
 			in.GatewayQueueMax = int64(qMax / time.Second)
+			in.GatewayRunMax = int64(gatewayAuditRunMax(a.Purpose, m.Model) / time.Second)
 		}
 		if m.CLI != GatewayCLI {
 			s.applyAuditJobRouting(ctx, a, m, &in, nil)
@@ -1847,6 +1848,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 		att.Outcome, att.Error = "unreadable", err.Error()
 	case "cancelled":
+		if m.CLI == GatewayCLI {
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		if j.Error == runnerStoppedError {
 			att.Outcome, att.Error, att.Outage = "stopped", j.Error, true
 			a.Attempts = append(a.Attempts, att)
@@ -1868,6 +1872,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		s.endAudit(ctx, a, AuditCancelled, att.Error, nil)
 		return
 	case "expired":
+		if m.CLI == GatewayCLI {
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		att.Outcome, att.Error, att.Outage = "unavailable", runnerUntakenError, true
 		switch {
 		case j.StartedAt > 0:
@@ -1877,17 +1884,25 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	default:
 		att.Outcome, att.Error = auditFailureKind(j), excerpt(jobWhy(j), 300)
-		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && kind != "" {
-			att.GatewayError = kind
-			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
+		gwErrKind := anyString(j.Result["gateway_error"])
+		if m.CLI == GatewayCLI && gwErrKind != "" {
+			att.GatewayError = gwErrKind
+			if att.Outcome = gatewayOutcome(gwErrKind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
-			if kind == gatewayQueuedTooLong || kind == "unreachable" {
-				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
+			if gwErrKind == gatewayQueuedTooLong || gwErrKind == GatewayStalled || gwErrKind == "unreachable" {
+				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", gwErrKind, "err", att.Error)
 			}
 		}
+		if m.CLI == GatewayCLI && anyString(j.Result["recovered_by"]) != "server" {
+			// Best-effort remote cancellation backup so a failed gateway job
+			// never leaks an orphaned remote task if the runner's cancel call
+			// failed or timed out (WP-2743). Server-recovered jobs already
+			// issued cancellation in recoverWedgedGatewayJobs.
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		att.Outage = att.Outcome == "busy" || att.Outcome == "spent" ||
-			m.CLI == GatewayCLI && anyString(j.Result["gateway_error"]) == gatewayServerError
+			m.CLI == GatewayCLI && (gwErrKind == gatewayServerError || gwErrKind == GatewayStalled)
 		if refusedEscalation(att) {
 			// Fable couldn't be had; the model the chain names still may be.
 			a.Attempts = append(a.Attempts, att)
@@ -2074,7 +2089,7 @@ func crossFamilyRetriesFailed(a *CodeAudit) bool {
 	}
 	for r := range a.Retries {
 		if !slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return x.Round == r && x.Job != 0 && x.Outcome == "busy" && isGatewayAttempt(x)
+			return x.Round == r && x.Job != 0 && (x.Outcome == "busy" || x.GatewayError == GatewayStalled) && isGatewayAttempt(x)
 		}) {
 			return false
 		}
@@ -2562,7 +2577,7 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
-		busy = busy || x.Outcome == "busy"
+		busy = busy || x.Outcome == "busy" || x.GatewayError == GatewayStalled
 		spent = spent || x.Outcome == "spent"
 		unreadable = unreadable || x.Outcome == "unreadable"
 	}

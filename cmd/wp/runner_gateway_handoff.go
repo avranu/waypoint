@@ -51,6 +51,7 @@ type gatewayCheckpoint struct {
 	View             gatewayTaskView `json:"view"`
 	Sent             int             `json:"sent"`
 	QueuedSince      time.Time       `json:"queued_since,omitzero"`
+	RunningSince     time.Time       `json:"running_since,omitzero"`
 	StartedAt        time.Time       `json:"started_at"`
 	LogOffset        int64           `json:"log_offset"`
 	HelperRuns       []helperRun     `json:"helper_runs,omitempty"`
@@ -517,18 +518,19 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 	}
 	view := cp.View
 	st := &gatewayPollState{
-		hx:          hx,
-		bare:        cp.BareDir,
-		baseSHA:     cp.BaseSHA,
-		diffFrom:    cp.DiffFrom,
-		work:        work,
-		changed:     slices.Clone(cp.Changed),
-		prompt:      cp.Prompt,
-		result:      res,
-		view:        &view,
-		sent:        cp.Sent,
-		queuedSince: cp.QueuedSince,
-		startedAt:   startedAt,
+		hx:           hx,
+		bare:         cp.BareDir,
+		baseSHA:      cp.BaseSHA,
+		diffFrom:     cp.DiffFrom,
+		work:         work,
+		changed:      slices.Clone(cp.Changed),
+		prompt:       cp.Prompt,
+		result:       res,
+		view:         &view,
+		sent:         cp.Sent,
+		queuedSince:  cp.QueuedSince,
+		runningSince: cp.RunningSince,
+		startedAt:    startedAt,
 	}
 	out := p.runGatewayPoll(tctx, run, in, st)
 	if out.handoff {
