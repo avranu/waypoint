@@ -533,20 +533,26 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			}
 			// Own-round rejections are never refused on strength or missing
 			// evidence (WP-750). Still record honest model/effort/strength
-			// provenance when known so downstream verifying-audit gates can
-			// distinguish a strong-model evidence-backed rejection from a weak
-			// or unverified one (WP-2741).
-			if finder, bar, ferr := findingFinder(ctx, q, r.audit, r.n); ferr == nil {
-				if rejecter == nil {
-					if m, merr := rejecterModel(ctx, q, actor); merr == nil {
-						rejecter = &m
-					}
-				}
-				if rejecter != nil && rejecter.Name != "" {
-					verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
-					out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
-				}
+			// provenance (including "weaker: …" when the rejecter model is
+			// unknown) so downstream verifying-audit gates never route new
+			// own-round rejections into the pre-WP-2741 babysit fallback
+			// (WP-2741, Audit #5827.2, #5827.6).
+			finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
 			}
+			if err != nil {
+				return nil, err
+			}
+			if rejecter == nil {
+				m, err := rejecterModel(ctx, q, actor)
+				if err != nil {
+					return nil, err
+				}
+				rejecter = &m
+			}
+			verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
+			out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 			continue
 		}
 		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)

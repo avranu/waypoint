@@ -3468,11 +3468,12 @@ func prVerifierModelQualifies(model string) bool {
 
 // verifierInstructionsSQL matches audits whose instructions qualify them as
 // full verifying follow-up audits: either empty/DefaultAuditInstructions, or
-// Waypoint's own system PR audits (requested_via = 'system' and request_key
-// LIKE 'pr-audit:%'). Arbitrary custom instructions from CLI/web/agent callers
-// (such as "Ignore bugs" or "Say nothing is wrong") stay excluded (WP-2274,
-// WP-2741).
-const verifierInstructionsSQL = `(a.instructions IN ('', ?) OR (a.requested_via = 'system' AND a.request_key LIKE 'pr-audit:%'))`
+// Waypoint's own system PR audits (requested_via = 'system' and case-sensitive
+// request_key GLOB 'pr-audit:*', matching verifierInstructionsQualify's
+// strings.HasPrefix check). Arbitrary custom instructions from CLI/web/agent
+// callers (such as "Ignore bugs" or "Say nothing is wrong") stay excluded
+// (WP-2274, WP-2741, Audit #5827.10).
+const verifierInstructionsSQL = `(a.instructions IN ('', ?) OR (a.requested_via = 'system' AND a.request_key GLOB 'pr-audit:*'))`
 
 func verifierInstructionsQualify(instructions, requestedVia, reqKey string) bool {
 	if instructions == "" || instructions == DefaultAuditInstructions {
@@ -3509,7 +3510,7 @@ const verifierStandingFindingSQL = `EXISTS (
 // so a follow-up audit with an improperly dismissed critical/high finding never
 // clears an earlier unverified-fix hold (WP-2274, WP-2741).
 func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, auditID int64) (bool, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, coalesce(decided_at, 0)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, coalesce(decided_agent, ''), coalesce(decided_at, 0)
 		FROM code_audit_findings
 		WHERE audit_id = ? AND severity IN ('critical', 'high')
 			AND state = 'rejected' AND decided_by IS NULL AND verdict != ?`,
@@ -3521,12 +3522,13 @@ func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, aud
 		ordinal         int
 		evidence        string
 		decidedStrength string
+		decidedAgent    string
 		decidedAt       int64
 	}
 	var list []rejFinding
 	for rows.Next() {
 		var f rejFinding
-		if err := rows.Scan(&f.ordinal, &f.evidence, &f.decidedStrength, &f.decidedAt); err != nil {
+		if err := rows.Scan(&f.ordinal, &f.evidence, &f.decidedStrength, &f.decidedAgent, &f.decidedAt); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
@@ -3548,7 +3550,7 @@ func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, aud
 			continue
 		}
 		if f.decidedStrength == "" && prID != 0 && f.decidedAt > 0 {
-			ok, err := s.babysitRoundRejectionQualifies(ctx, prID, auditID, f.ordinal, f.decidedAt)
+			ok, err := s.babysitRoundRejectionQualifies(ctx, prID, auditID, f.ordinal, f.decidedAgent, f.decidedAt)
 			if err != nil || !ok {
 				return false, err
 			}
@@ -3559,13 +3561,48 @@ func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, aud
 	return true, nil
 }
 
+// babysitJobMatchesDecidedAgent reports whether a pre-WP-2741 rejection's
+// recorded decided_agent is consistent with the overlapping babysit runner job
+// (cli, jobModel) and is not itself a weaker model against (finder, bar).
+// Fails closed when decidedAgent is empty, names a weaker model, or disagrees
+// with the job's model family / CLI (Audit #5827.1).
+func babysitJobMatchesDecidedAgent(cli string, jobModel, finder, bar strength.Model, decidedAgent string) bool {
+	decidedAgent = strings.TrimSpace(decidedAgent)
+	if decidedAgent == "" {
+		return false
+	}
+	if agentModel := parseRejecterModel(decidedAgent, ""); agentModel.Known() {
+		if verdict, _ := strength.CompareWithBar(agentModel, finder, bar); verdict == strength.Weaker {
+			return false
+		}
+		return sameModelFamily(AgentModel{Model: decidedAgent}, jobModel.Name)
+	}
+	lowAgent := strings.ToLower(decidedAgent)
+	switch strings.ToLower(strings.TrimSpace(cli)) {
+	case "claude":
+		return lowAgent == "claude" || strings.Contains(lowAgent, "claude")
+	case "antigravity":
+		return lowAgent == "antigravity" || strings.Contains(lowAgent, "antigravity")
+	case "codex":
+		return lowAgent == "codex" || strings.Contains(lowAgent, "codex")
+	case "cursor":
+		return lowAgent == "cursor" || strings.Contains(lowAgent, "cursor")
+	default:
+		return false
+	}
+}
+
 // babysitRoundRejectionQualifies checks whether a pre-WP-2741 own-round
-// rejection (recorded with empty decided_strength) on prID was made while a
-// Waypoint babysit runner job ran for prID whose configured model/effort meets
-// strength.CompareWithBar against the finding's finder. Fails closed if no
-// matching job exists, any overlapping job has an unranked/weaker model, or
-// the finder cannot be read.
-func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, auditID int64, ordinal int, decidedAt int64) (bool, error) {
+// rejection (recorded with empty decided_strength) on prID was made by an
+// agent matching a Waypoint babysit runner job active at decidedAt whose
+// configured model/effort meets strength.CompareWithBar against the finding's
+// finder. Fails closed if decidedAgent is empty/mismatched, no matching job
+// exists, any overlapping job has an unranked/weaker model, or the finder
+// cannot be read (WP-2741, Audit #5827.1).
+func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, auditID int64, ordinal int, decidedAgent string, decidedAt int64) (bool, error) {
+	if strings.TrimSpace(decidedAgent) == "" {
+		return false, nil
+	}
 	finder, bar, err := findingFinder(ctx, s.db.R, auditID, ordinal)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -3590,13 +3627,16 @@ func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, audi
 		if err := rows.Scan(&raw); err != nil {
 			return false, err
 		}
-		var in struct{ Model, Effort string }
+		var in struct{ CLI, Model, Effort string }
 		if err := json.Unmarshal([]byte(raw), &in); err != nil {
 			return false, nil
 		}
 		jobModel := parseRejecterModel(in.Model, in.Effort)
 		verdict, _ := strength.CompareWithBar(jobModel, finder, bar)
 		if verdict == strength.Weaker {
+			return false, nil
+		}
+		if !babysitJobMatchesDecidedAgent(in.CLI, jobModel, finder, bar, decidedAgent) {
 			return false, nil
 		}
 		matched++
@@ -3620,6 +3660,8 @@ func (s *Service) branchVerifierAudits(ctx context.Context, pr *PullRequest, aft
 	if err != nil {
 		return nil, err
 	}
+	// Non-PR branch audits (pr_id IS NULL) never carry pr-audit:* keys, so
+	// default instructions stay required here (Audit #5827.20).
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.to_sha, a.model, a.attempts FROM code_audits a
 		WHERE a.pr_id IS NULL AND a.forge_id = ? AND lower(a.repo) = lower(?) AND a.id > ?
 			AND a.status = ? AND a.purpose = '' AND a.target IN ('branch', 'pr')
@@ -3671,6 +3713,9 @@ func (s *Service) branchVerifierAudits(ctx context.Context, pr *PullRequest, aft
 		if slices.ContainsFunc(excludeSHAs, func(ex string) bool { return ex != "" && kernel.SameSHA(vSHA, ex) }) {
 			continue
 		}
+		// Pass prID=0 intentionally: non-PR branch audits are never rejected by
+		// a PR babysit round, so the pre-WP-2741 babysit fallback must stay off
+		// and empty-strength rejections fail closed (Audit #5827.18).
 		ok, err := s.verifierRejectedFindingsQualify(ctx, 0, c.v.id)
 		if err != nil {
 			return nil, err
