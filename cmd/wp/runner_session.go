@@ -209,7 +209,7 @@ func prepareTakeoverWorktreeSnapshot(ctx context.Context, dir string, downgradeI
 			defer func() { _ = os.Remove(idxPath) }()
 
 			gitWithIdx := func(args ...string) (string, error) {
-				cmd := exec.CommandContext(gctx, "git", args...)
+				cmd := exec.CommandContext(gctx, "git", args...) // #nosec G204 -- fixed "git" binary with internal snapshot arguments
 				cmd.Dir = top
 				cmd.Env = append(os.Environ(),
 					"GIT_INDEX_FILE="+idxPath,

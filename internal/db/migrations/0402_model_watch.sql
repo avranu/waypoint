@@ -154,7 +154,8 @@ CREATE TABLE model_watch_user_policies (
 
 -- Transcript fact table for safety/refusal/downgrade records parsed by internal/transcript.
 CREATE TABLE fact_safety_blocks (
-    user_id         INTEGER NOT NULL,
+    id              INTEGER PRIMARY KEY,
+    user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     machine         TEXT    NOT NULL,
     session         TEXT    NOT NULL,
     file            TEXT    NOT NULL,
@@ -167,8 +168,7 @@ CREATE TABLE fact_safety_blocks (
     kind            TEXT    NOT NULL, -- stop_reason_refusal, model_refusal_no_fallback, api_error_safety, model_mismatch
     model           TEXT    NOT NULL DEFAULT '',
     requested_model TEXT    NOT NULL DEFAULT '',
-    detail          TEXT    NOT NULL DEFAULT '',
-    PRIMARY KEY (user_id, machine, session, uid)
+    detail          TEXT    NOT NULL DEFAULT ''
 );
 
-CREATE INDEX idx_fact_safety_blocks_session ON fact_safety_blocks(user_id, machine, session, at);
+CREATE UNIQUE INDEX fact_safety_blocks_uid ON fact_safety_blocks(session, user_id, machine, uid);

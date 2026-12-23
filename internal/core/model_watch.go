@@ -872,9 +872,10 @@ func (s *Service) checkModelDowngradeTx(ctx context.Context, t *tx, actor *Actor
 	}
 	stopSession := action == modelwatch.ActionStop || action == modelwatch.ActionTakeover
 	takeoverStatus := modelwatch.TakeoverNone
-	if action == modelwatch.ActionTakeover {
+	switch action {
+	case modelwatch.ActionTakeover:
 		takeoverStatus = modelwatch.TakeoverPending
-	} else if action == modelwatch.ActionStop {
+	case modelwatch.ActionStop:
 		takeoverStatus = modelwatch.TakeoverManualRequired
 	}
 
@@ -965,9 +966,10 @@ func (s *Service) checkModelDowngradeTx(ctx context.Context, t *tx, actor *Actor
 		}
 		if cerr == nil && policy.Notify && cfg.NotifyOnDowngrade {
 			alertMsg := fmt.Sprintf("Model downgraded: %s -> %s (%s).", cmp(fromModel, requestedModel), toModel, assess.Kind)
-			if action == modelwatch.ActionTakeover {
+			switch action {
+			case modelwatch.ActionTakeover:
 				alertMsg += fmt.Sprintf(" Stopped session and handing off to %s.", takeoverModel)
-			} else if action == modelwatch.ActionStop {
+			case modelwatch.ActionStop:
 				alertMsg += " Session stopped; deterministic handoff saved."
 			}
 			t.emit(&Event{

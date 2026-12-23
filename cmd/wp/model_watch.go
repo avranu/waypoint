@@ -395,7 +395,7 @@ func extractRecentTranscriptTurnDataAfter(path string, noPrompts bool, knownSecr
 	if path == "" {
 		return nil, nil, ""
 	}
-	f, err := os.Open(path) // #nosec G304 -- local transcript path supplied by the hook harness
+	f, err := os.Open(path) // #nosec G304,G703 -- local transcript path supplied by the hook harness
 	if err != nil {
 		return nil, nil, ""
 	}
