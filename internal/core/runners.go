@@ -1263,6 +1263,13 @@ func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRo
 	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.kind, j.source, j.label, j.dir, j.cli, `+jobFeatureColJ+`, j.target_runner_id, coalesce(j.project_id, 0)
 		FROM runner_jobs j JOIN babysits b ON b.id = j.source_id JOIN pull_requests p ON p.id = b.pr_id
 		WHERE j.owner_id = ? AND j.state = 'queued' AND j.source = ? AND j.kind != ? AND b.ended_at IS NULL AND `+lineFrontPR+`
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pr_overlaps o
+		      JOIN runner_jobs oj ON oj.id = o.runner_job_id
+		      WHERE o.status = 'applying' AND o.stage = 'apply'
+		        AND oj.state = 'queued' AND oj.id < j.id
+		        AND `+overlapStage2GatedPRSQL("p.id")+`
+		  )
 		ORDER BY coalesce((SELECT max(j2.started_at) FROM runner_jobs j2 JOIN babysits b2 ON b2.id = j2.source_id JOIN pull_requests p2 ON p2.id = b2.pr_id
 			WHERE j2.source = ? AND p2.forge_id = p.forge_id AND lower(p2.repo) = lower(p.repo) AND p2.base_ref = p.base_ref), 0), j.id`,
 		owner, babysitSource, JobAudit, babysitSource)

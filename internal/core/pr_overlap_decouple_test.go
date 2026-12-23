@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
@@ -630,10 +631,11 @@ func TestPROverlapDeferredStage2NotStarvedByBabysitRounds(t *testing.T) {
 		t.Fatalf("5831.2: deferred Stage-2 apply was not dispatched after running babysit round ended: %+v", ovResumed)
 	}
 
-	// 5831.10 + 5831.11: Also verify Stage-2 dispatch withdraws a queued babysit
-	// round with the applying-changes message and babysit re-issues after Stage-2.
-	// Reset Stage-2 to deferred (runner_job_id NULL) and queue a fresh babysit
-	// round on #908, then call dispatchPROverlapReconcile directly.
+	// 5834.5 + 5831.11: Stage-2 dispatch must NOT withdraw a queued babysit round
+	// before enqueue/CAS succeeds (e.g. if no runner is online, the queued CI
+	// round survives). Once Stage-2 actually enqueues and transitions to running
+	// (reconcileJobStarted), the queued babysit round IS withdrawn, and once
+	// Stage-2 finishes with CI still failing, babysit re-issues a round.
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'cancelled' WHERE id = ?`, ovResumed.RunnerJobID); err != nil {
 		t.Fatal(err)
 	}
@@ -647,19 +649,57 @@ func TestPROverlapDeferredStage2NotStarvedByBabysitRounds(t *testing.T) {
 		t.Fatalf("expected queued babysit round on #908 before Stage-2 dispatch, got %+v err=%v", bQueued, err)
 	}
 	queuedBSJobID := bQueued.JobID
+
+	// 5834.5: Take runners offline so Stage-2 dispatch defers -> queued babysit
+	// round MUST remain queued (never cancelled by a failed Stage-2 dispatch).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, be.clockNow().Add(-time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	if err := be.s.dispatchPROverlapReconcile(be.ctx, ovs[0].ID); err != nil {
 		t.Fatal(err)
 	}
+	var bsStateOffline string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, queuedBSJobID).Scan(&bsStateOffline); err != nil {
+		t.Fatal(err)
+	}
+	if bsStateOffline != "queued" {
+		t.Fatalf("5834.5: failed Stage-2 dispatch prematurely cancelled queued babysit round %d (state=%q)", queuedBSJobID, bsStateOffline)
+	}
+
+	// Bring runner back online and dispatch Stage-2 -> queued babysit round stays
+	// intact while Stage-2 is queued, then is withdrawn once Stage-2 starts running.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, be.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.dispatchPROverlapReconcile(be.ctx, ovs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	ovDispatched, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil || ovDispatched.RunnerJobID == 0 {
+		t.Fatalf("expected Stage-2 apply job dispatched alongside queued babysit round, got %+v err=%v", ovDispatched, err)
+	}
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, queuedBSJobID).Scan(&bsStateOffline); err != nil {
+		t.Fatal(err)
+	}
+	if bsStateOffline != "queued" {
+		t.Fatalf("5834.5: queued Stage-2 apply must not prematurely cancel queued babysit round %d (state=%q)", queuedBSJobID, bsStateOffline)
+	}
+	// Transition Stage-2 to running and fire reconcileJobStarted -> babysitter
+	// withdraws the queued round immediately.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, ovDispatched.RunnerJobID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.reconcileJobStarted(be.ctx, &Event{
+		Kind: EvRunnerJobUpdated,
+		Data: map[string]any{"job": ovDispatched.RunnerJobID, "state": "running"},
+	})
+	be.s.Wait()
 	var bsState, bsErr string
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state, coalesce(error, '') FROM runner_jobs WHERE id = ?`, queuedBSJobID).Scan(&bsState, &bsErr); err != nil {
 		t.Fatal(err)
 	}
-	if bsState != "cancelled" || !strings.Contains(bsErr, "PR overlap reconciliation with #907 is applying changes") {
-		t.Fatalf("5831.10: expected queued babysit round withdrawn for Stage-2 apply, got state=%q err=%q", bsState, bsErr)
-	}
-	ovDispatched, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
-	if err != nil || ovDispatched.RunnerJobID == 0 {
-		t.Fatalf("expected Stage-2 apply job dispatched after withdrawing queued babysit round, got %+v err=%v", ovDispatched, err)
+	if bsState != "cancelled" || !strings.Contains(bsErr, "waiting for PR overlap reconciliation with #907") {
+		t.Fatalf("expected queued babysit round withdrawn when Stage-2 apply starts running, got state=%q err=%q", bsState, bsErr)
 	}
 	// Finish Stage-2 cleanly -> babysit must re-issue a round for the still-failing CI!
 	be.endRound(ovDispatched.RunnerJobID, "done", "", map[string]any{
@@ -683,13 +723,15 @@ func TestPROverlapDeferredStage2NotStarvedByBabysitRounds(t *testing.T) {
 	}
 }
 
-// Audit 5831.14 + 5831.22:
+// Audit 5831.14 + 5831.22 + 5834.3:
 //   - ActionConsolidate (including keep_pr_id fallback when target_pr_id is NULL)
-//     gates keepPR while Stage-2 apply is running and does not block closePR.
-//   - A parent-branch push during running Stage-2 ActionStack apply is safely
-//     detected on completion and re-queues Stage-2 on fresh heads.
+//     gates BOTH keepPR and closePR while Stage-2 apply is running so closePR
+//     cannot push mid-consolidation and abort into needs_person (5834.3).
+//   - A parent-branch push during running Stage-2 ActionStack apply stays
+//     unblocked and is safely handled for both pushed=false (re-queues Stage-2)
+//     and pushed=true (finalizes reconciled cleanly).
 func TestPROverlapConsolidateKeepPRTargetAndParentPushDuringApply(t *testing.T) {
-	t.Run("consolidate_keep_pr_id_fallback", func(t *testing.T) {
+	t.Run("consolidate_gates_keep_and_close_pr", func(t *testing.T) {
 		be := newOverlapEnv(t)
 		be.runnerOnline()
 
@@ -711,7 +753,7 @@ func TestPROverlapConsolidateKeepPRTargetAndParentPushDuringApply(t *testing.T) 
 			t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
 		}
 		// Simulate an active running Stage-2 ActionConsolidate row where
-		// target_pr_id is NULL and keep_pr_id = pr910.ID.
+		// target_pr_id is NULL and keep_pr_id = pr910.ID, close_pr_id = pr911.ID.
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, ovs[0].RunnerJobID); err != nil {
 			t.Fatal(err)
 		}
@@ -724,8 +766,35 @@ func TestPROverlapConsolidateKeepPRTargetAndParentPushDuringApply(t *testing.T) 
 		if active, other := be.s.activePROverlapApplyFor(be.ctx, pr910.ID); active == nil || other != 911 {
 			t.Fatalf("5831.14: expected keepPR #910 gated via keep_pr_id fallback, got active=%v other=%d", active, other)
 		}
-		if active, _ := be.s.activePROverlapApplyFor(be.ctx, pr911.ID); active != nil {
-			t.Fatalf("5831.14: expected closePR #911 not blocked by keepPR's apply gate, got %+v", active)
+		if active, other := be.s.activePROverlapApplyFor(be.ctx, pr911.ID); active == nil || other != 910 {
+			t.Fatalf("5834.3: expected closePR #911 also gated during running ActionConsolidate apply, got active=%v other=%d", active, other)
+		}
+
+		// Verify reconcileJobBabysitPushQ also defers a queued Stage-2 consolidate
+		// apply job while a babysit push job is running on closePR #911.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'queued' WHERE id = ?`, ovs[0].RunnerJobID); err != nil {
+			t.Fatal(err)
+		}
+		b911 := be.start(pr911)
+		rawBS, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Prompt: "fix ci", Repo: "https://github.com/me/app.git",
+			Base: pr911.HeadRef, Branch: pr911.HeadRef, Push: true, Permission: AgentEditRun,
+		})
+		bs911Job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+			Input: rawBS, Source: babysitSource, SourceID: b911.ID, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ? WHERE id = ?`, bs911Job.ID, b911.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, bs911Job.ID); err != nil {
+			t.Fatal(err)
+		}
+		if gotPR, deferring := be.s.reconcileJobBabysitPushQ(be.ctx, be.s.db.R, ovs[0].RunnerJobID); !deferring || gotPR != pr911.ID {
+			t.Fatalf("5834.3: expected Stage-2 consolidate job deferred while closePR #911 has running babysit push, got pr=%d deferring=%v", gotPR, deferring)
 		}
 	})
 
@@ -789,6 +858,220 @@ func TestPROverlapConsolidateKeepPRTargetAndParentPushDuringApply(t *testing.T) 
 		}
 		if after.Status != PROverlapStatusApplying || after.Stage != proverlap.StageApply || after.LowHeadSHA != "912ccc" || after.RunnerJobID == 0 || after.RunnerJobID == stage2JobID {
 			t.Fatalf("5831.22: expected Stage-2 apply to re-queue on parent's fresh SHA 912ccc, got %+v", after)
+		}
+	})
+}
+
+// Audit 5869.1 + 5869.2 + 5834.4:
+//   - 5869.1 recovery invariant: a Stage-2 apply job left in a terminal state
+//     (failed/cancelled) before handleReconcileJobFinished runs keeps target
+//     babysit safely deferred until CheckPROverlaps sweeps and recovers it,
+//     after which target babysit immediately dispatches.
+//   - 5869.2: resumeDeferredPROverlapApplyForPR wakes ONLY rows deferred for
+//     babysit/protected-file push — never applying/apply rows with
+//     next_retry_at IS NULL or an unrelated outcome_note.
+//   - 5834.4: queuedFrontRounds does not let a newer front-of-line babysit
+//     round jump ahead of an older queued Stage-2 apply job on the same PR.
+func TestPROverlapTerminalSweepRecoveryResumeFilterAndFrontOrder(t *testing.T) {
+	t.Run("terminal_stage2_swept_by_check_proverlaps_unblocks_babysit", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/core/sweep_recover.go b/internal/core/sweep_recover.go\n--- a/internal/core/sweep_recover.go\n+++ b/internal/core/sweep_recover.go\n@@ -1,2 +1,3 @@\n+var sweepRecover = 1\n"
+		setOverlapDiff(be, "920aaa", diff)
+		setOverlapDiff(be, "921bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 920, Title: "PR 920 (parent)", HeadRef: "feat-920", HeadSHA: "920aaa"},
+			{Number: 921, Title: "PR 921 (child)", HeadRef: "feat-921", HeadSHA: "921bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		pr921 := be.pr(921)
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, pr921.ID)
+		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+			t.Fatalf("expected 1 Stage-1 overlap, got %+v err=%v", ovs, err)
+		}
+		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 920, ChildPRNumber: 921,
+				GoalAlignment: "stack", ArchitecturePlan: "stack #921 onto #920", Summary: "Stack.",
+			},
+			"pushed": false,
+		})
+		ovS2, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil || ovS2.Stage != proverlap.StageApply || ovS2.RunnerJobID == 0 {
+			t.Fatalf("expected Stage-2 apply job, got %+v err=%v", ovS2, err)
+		}
+		// Simulate a missed EvRunnerJobFinished after Stage-2 job is cancelled.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'cancelled', error = 'runner crashed' WHERE id = ?`, ovS2.RunnerJobID); err != nil {
+			t.Fatal(err)
+		}
+		be.drain()
+		be.start(pr921)
+		be.sg.setChecks(pr921.HeadSHA, CommitCheck{Name: "ci / backend", State: CheckFailed})
+		be.poll()
+		be.s.babysitStep(be.ctx, pr921.ID, true)
+		be.s.Wait()
+		bBefore, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr921.ID)
+		if err != nil || bBefore == nil || bBefore.JobID != 0 || !isPROverlapWait(bBefore.Wait) {
+			t.Fatalf("5831.1: expected target #921 deferred before finish sweep, got %+v err=%v", bBefore, err)
+		}
+
+		// CheckPROverlaps Step 1 sweeps the dead terminal Stage-2 job, runs
+		// handleReconcileJobFinished (clearing runner_job_id), and unblocks babysit.
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		ovAfter, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ovAfter.RunnerJobID != 0 || ovAfter.Status != PROverlapStatusFailed {
+			t.Fatalf("5869.1: expected CheckPROverlaps to recover cancelled Stage-2 job and clear runner_job_id, got %+v", ovAfter)
+		}
+		be.s.babysitStep(be.ctx, pr921.ID, true)
+		be.s.Wait()
+		be.setClock(be.clockNow().Add(faultRerunSettle))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, be.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.s.babysitStep(be.ctx, pr921.ID, true)
+		be.s.Wait()
+		bAfter, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr921.ID)
+		if err != nil || bAfter == nil || bAfter.JobID == 0 || isPROverlapWait(bAfter.Wait) {
+			t.Fatalf("5869.1: expected target #921 babysit to dispatch after CheckPROverlaps recovery, got %+v err=%v", bAfter, err)
+		}
+	})
+
+	t.Run("resume_ignores_non_babysit_deferred_and_null_retry_rows", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/core/resume_filter.go b/internal/core/resume_filter.go\n--- a/internal/core/resume_filter.go\n+++ b/internal/core/resume_filter.go\n@@ -1,2 +1,3 @@\n+var resumeFilter = 1\n"
+		setOverlapDiff(be, "922aaa", diff)
+		setOverlapDiff(be, "923bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 922, Title: "PR 922 (parent)", HeadRef: "feat-922", HeadSHA: "922aaa"},
+			{Number: 923, Title: "PR 923 (child)", HeadRef: "feat-923", HeadSHA: "923bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		pr923 := be.pr(923)
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, pr923.ID)
+		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+			t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
+		}
+		// Park row in applying/apply with runner_job_id=NULL, next_retry_at=NULL,
+		// and an unrelated outcome_note (never deferred for babysit).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'cancelled' WHERE id = ?`, ovs[0].RunnerJobID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps
+			SET status = ?, stage = ?, action = ?, parent_pr_id = ?, child_pr_id = ?, target_pr_id = ?,
+			    runner_job_id = NULL, next_retry_at = NULL, outcome_note = 'parked for unrelated reason'
+			WHERE id = ?`,
+			proverlap.StatusApplying, proverlap.StageApply, proverlap.ActionStack,
+			be.pr(922).ID, pr923.ID, pr923.ID, ovs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.resumeDeferredPROverlapApplyForPR(be.ctx, pr923.ID)
+		gotNull, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotNull.RunnerJobID != 0 {
+			t.Fatalf("5869.2: resumeDeferredPROverlapApplyForPR dispatched non-babysit row with next_retry_at=NULL: %+v", gotNull)
+		}
+
+		// Also verify an expired next_retry_at with an unrelated outcome_note is NOT woken.
+		past := be.clockNow().Add(-time.Minute).UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps
+			SET next_retry_at = ?, outcome_note = 'another reconciliation is active on #922'
+			WHERE id = ?`, past, ovs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.resumeDeferredPROverlapApplyForPR(be.ctx, pr923.ID)
+		gotUnrel, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotUnrel.RunnerJobID != 0 {
+			t.Fatalf("5869.2: resumeDeferredPROverlapApplyForPR dispatched non-babysit row with expired next_retry_at: %+v", gotUnrel)
+		}
+	})
+
+	t.Run("queued_front_round_cannot_jump_ahead_of_older_stage2_apply", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+		if err != nil || len(runners) == 0 {
+			t.Fatalf("ownerRunners: %v", err)
+		}
+		r := runners[0]
+
+		diff := "diff --git a/internal/core/front_order.go b/internal/core/front_order.go\n--- a/internal/core/front_order.go\n+++ b/internal/core/front_order.go\n@@ -1,2 +1,3 @@\n+var frontOrder = 1\n"
+		setOverlapDiff(be, "924aaa", diff)
+		setOverlapDiff(be, "925bbb", diff)
+		for _, p := range []ForgePR{
+			{Number: 924, Title: "PR 924 (parent)", HeadRef: "feat-924", HeadSHA: "924aaa"},
+			{Number: 925, Title: "PR 925 (child)", HeadRef: "feat-925", HeadSHA: "925bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		pr925 := be.pr(925)
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, pr925.ID)
+		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+			t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
+		}
+		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionStack, ParentPRNumber: 924, ChildPRNumber: 925,
+				GoalAlignment: "stack", ArchitecturePlan: "stack #925 onto #924", Summary: "Stack.",
+			},
+			"pushed": false,
+		})
+		ovS2, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil || ovS2.RunnerJobID == 0 {
+			t.Fatalf("expected queued Stage-2 apply job, got %+v err=%v", ovS2, err)
+		}
+		stage2JobID := ovS2.RunnerJobID
+
+		// Enqueue a NEWER babysit round on front-of-line #925 (now stacked on feat-924,
+		// so #925 is the front of its own merge line base_ref=feat-924).
+		b925 := be.start(pr925)
+		rawBS, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Prompt: "fix ci", Repo: "https://github.com/me/app.git",
+			Base: pr925.HeadRef, Branch: pr925.HeadRef, Push: true, Permission: AgentEditRun,
+		})
+		newerBSJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+			Input: rawBS, Source: babysitSource, SourceID: b925.ID, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ? WHERE id = ?`, newerBSJob.ID, b925.ID); err != nil {
+			t.Fatal(err)
+		}
+		if newerBSJob.ID <= stage2JobID {
+			t.Fatalf("expected newer babysit job %d > stage2 job %d", newerBSJob.ID, stage2JobID)
+		}
+		// claimRunnerJob must claim the OLDER Stage-2 apply job first, NOT let
+		// queuedFrontRounds jump the newer babysit round ahead of it!
+		claimed, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claimed == nil || claimed.ID != stage2JobID {
+			t.Fatalf("5834.4: expected older Stage-2 apply %d claimed before newer front-of-line babysit %d, got %+v", stage2JobID, newerBSJob.ID, claimed)
 		}
 	})
 }

@@ -2806,12 +2806,21 @@ func TestPROverlapKeepSeparateMergeAfterCycleAndError(t *testing.T) {
 	})
 }
 
-// c10898: If withdrawQueuedRoundWhy returns false (e.g. runner claimed the
-// queued babysit round concurrently), dispatchPROverlapReconcile must defer
-// instead of enqueuing a concurrent Stage-2 push job.
+// c10898 + WP-2735 (5834.5):
+//   - If a babysit round on child #221 is already running (e.g. claimed
+//     concurrently), dispatchPROverlapReconcile must defer with next_retry_at
+//     instead of enqueuing a concurrent Stage-2 push job.
+//   - If a babysit round on child #221 is merely queued, Stage-2 dispatch does
+//     NOT prematurely cancel it before enqueue/CAS; claim-time mutual exclusion
+//     guarantees only one push job can run on #221 at a time.
 func TestPROverlapStage2DefersWhenQueuedBabysitWithdrawalFails(t *testing.T) {
 	be := newOverlapEnv(t)
 	be.runnerOnline()
+	runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+	if err != nil || len(runners) == 0 {
+		t.Fatalf("ownerRunners: %v", err)
+	}
+	r := runners[0]
 
 	diff := "diff --git a/internal/withdraw.go b/internal/withdraw.go\n--- a/internal/withdraw.go\n+++ b/internal/withdraw.go\n@@ -1,2 +1,3 @@\n+func withdraw() {}\n"
 	setOverlapDiff(be, "220aaa", diff)
@@ -2830,7 +2839,7 @@ func TestPROverlapStage2DefersWhenQueuedBabysitWithdrawalFails(t *testing.T) {
 		t.Fatalf("expected 1 Stage-1 job, got %d", len(jobs))
 	}
 
-	// Pause agents while we set up a queued babysit round on child #221.
+	// Pause agents while we set up a babysit round on child #221.
 	be.pauseAgents(true)
 	be.endRound(jobs[0], "done", "", map[string]any{
 		"structured": PROverlapDecision{
@@ -2840,23 +2849,29 @@ func TestPROverlapStage2DefersWhenQueuedBabysitWithdrawalFails(t *testing.T) {
 		"pushed": false,
 	})
 	pr221 := be.pr(221)
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits(pr_id, owner_id, state, round, created_at, updated_at) VALUES (?, ?, 'working', 1, ?, ?)`,
+		pr221.ID, be.admin.User.ID, be.s.nowMS(), be.s.nowMS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid, _ := res.LastInsertId()
 	bJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
 		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
 		Input:  json.RawMessage(`{"cli":"claude","prompt":"babysit","repo":"https://git.example/me/app.git","base":"feat-221","branch":"feat-221","push":true}`),
-		Source: babysitSource, SourceID: pr221.ID, Timeout: 600,
+		Source: babysitSource, SourceID: bid, Timeout: 600,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits(pr_id, owner_id, state, round, job_id, created_at, updated_at) VALUES (?, ?, 'working', 1, ?, ?, ?)`,
-		pr221.ID, be.admin.User.ID, bJob.ID, be.s.nowMS(), be.s.nowMS()); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate withdrawal losing the race (e.g. runner claimed the job mid-withdrawal).
-	if _, err := be.s.db.W.ExecContext(be.ctx, `CREATE TEMP TRIGGER fail_babysit_withdraw BEFORE UPDATE OF job_id ON babysits WHEN NEW.job_id IS NULL BEGIN SELECT RAISE(ABORT, 'simulated claim race'); END`); err != nil {
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ? WHERE id = ?`, bJob.ID, bid); err != nil {
 		t.Fatal(err)
 	}
 
+	// 1. If a runner already claimed the babysit round (state='running'),
+	// dispatchPROverlapReconcile MUST defer instead of enqueuing Stage-2.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, bJob.ID); err != nil {
+		t.Fatal(err)
+	}
 	be.pauseAgents(false)
 	var ovID int64
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps LIMIT 1`).Scan(&ovID); err != nil {
@@ -2866,14 +2881,39 @@ func TestPROverlapStage2DefersWhenQueuedBabysitWithdrawalFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := overlapReconcileJobs(t, be); len(got) != 1 {
-		t.Fatalf("c10898 VIOLATION: enqueued Stage-2 push job despite failed babysit withdrawal (jobs=%d, want 1)", len(got))
+		t.Fatalf("c10898 VIOLATION: enqueued Stage-2 push job while babysit round was running (jobs=%d, want 1)", len(got))
 	}
 	var nextRetry sql.NullInt64
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT next_retry_at FROM pr_overlaps WHERE id = ?`, ovID).Scan(&nextRetry); err != nil {
 		t.Fatal(err)
 	}
 	if !nextRetry.Valid {
-		t.Fatal("expected overlap to be deferred for retry when babysit withdrawal fails")
+		t.Fatal("expected overlap to be deferred for retry while babysit round is running")
+	}
+
+	// 2. If the babysit round is merely queued, Stage-2 dispatches without
+	// prematurely cancelling it, and claim-time mutual exclusion ensures only
+	// one of the two queued jobs can run at a time (no concurrent push).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'queued' WHERE id = ?`, bJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+		t.Fatal(err)
+	}
+	got := overlapReconcileJobs(t, be)
+	if len(got) != 2 {
+		t.Fatalf("5834.5: expected Stage-2 job enqueued alongside queued babysit round, got jobs=%v", got)
+	}
+	first, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
+	if err != nil || first == nil {
+		t.Fatalf("expected one queued job claimed, got %+v err=%v", first, err)
+	}
+	second, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != nil {
+		t.Fatalf("c10898 VIOLATION: claimed second concurrent push job %d while %d is running on #221", second.ID, first.ID)
 	}
 }
 
