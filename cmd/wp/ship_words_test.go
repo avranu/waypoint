@@ -73,8 +73,9 @@ func TestPostOpenRetriesWithoutWordsOnOldServer(t *testing.T) {
 	if _, ok := seen[1]["summary"]; ok {
 		t.Errorf("the retry still sent summary: %v", seen[1])
 	}
-	if strings.TrimSpace(errb.String()) != droppedShipWordsNote(true, true) {
-		t.Errorf("the note should match droppedShipWordsNote: %q", errb.String())
+	note := strings.TrimSpace(errb.String())
+	if note == "" || strings.Count(note, "\n") != 0 || !strings.Contains(note, "older") || !strings.Contains(note, "-m") || !strings.Contains(note, "--summary") {
+		t.Errorf("the note should be one line naming the older server and dropped -m/--summary: %q", errb.String())
 	}
 }
 

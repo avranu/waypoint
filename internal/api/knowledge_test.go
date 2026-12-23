@@ -110,6 +110,10 @@ func TestKnowledgeAPI(t *testing.T) {
 			t.Errorf("search all group counts = %v", counts)
 		}
 	}
+	if code, b := agent.do("GET", "/api/v1/search/all?q=board&project=WID&format=text", nil); code != 200 ||
+		!strings.Contains(string(b), "Issues (1)") || !strings.Contains(string(b), "Design notes (1)") || !strings.Contains(string(b), "Glossary (1)") {
+		t.Errorf("search text: %d %s", code, b)
+	}
 	var res core.AllResult
 	if code := agent.json("GET", "/api/v1/search/all?q=board&kinds=glossary", nil, &res); code != 200 || len(res.Groups) != 1 || res.Groups[0].Kind != "glossary" {
 		t.Errorf("search json: %d %+v", code, res)

@@ -41,7 +41,7 @@ func TestAgentQueueAPI(t *testing.T) {
 		t.Fatalf("queue: %d %+v", code, q)
 	}
 	code, b := human.do("GET", "/api/v1/agents/queue?agent=anthropic/claude-opus-5-5&format=text", nil)
-	if code != 200 || !strings.Contains(string(b), "WID-2") || !strings.Contains(string(b), "robin") {
+	if code != 200 || !strings.Contains(string(b), "WID-2") || !strings.Contains(string(b), "Second") || !strings.Contains(string(b), "Pinned") || !strings.Contains(string(b), "#1") || !strings.Contains(string(b), "robin") {
 		t.Errorf("queue text: %d %s", code, b)
 	}
 
@@ -53,7 +53,7 @@ func TestAgentQueueAPI(t *testing.T) {
 		t.Fatalf("pauses: %d %+v", code, pauses)
 	}
 	code, b = agent.do("POST", "/api/v1/agent/next", map[string]any{})
-	if code != 200 || !strings.Contains(string(b), "robin") || !strings.Contains(string(b), "claude") || !strings.Contains(string(b), "lunch") {
+	if code != 200 || !strings.Contains(string(b), "Paused") || !strings.Contains(string(b), "robin") || !strings.Contains(string(b), "claude") || !strings.Contains(string(b), "lunch") {
 		t.Errorf("paused next: %d %s", code, b)
 	}
 	var resumed map[string]int
@@ -61,7 +61,7 @@ func TestAgentQueueAPI(t *testing.T) {
 		t.Errorf("resume: %d %v", code, resumed)
 	}
 	code, b = agent.do("POST", "/api/v1/agent/next", map[string]any{})
-	if code != 200 || !strings.HasPrefix(string(b), "WID-2 ") || !strings.Contains(string(b), "Second") || !strings.Contains(string(b), "robin") {
+	if code != 200 || !strings.HasPrefix(string(b), "WID-2 ") || !strings.Contains(string(b), "Second") || !strings.Contains(string(b), "Pinned") || !strings.Contains(string(b), "#1") || !strings.Contains(string(b), "robin") {
 		t.Errorf("next: %d %s", code, b)
 	}
 	if code, b := human.do("POST", "/api/v1/agents/release/WID-2", nil); code >= 300 {

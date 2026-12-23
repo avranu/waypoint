@@ -42,7 +42,7 @@ func TestRiskAPI(t *testing.T) {
 		t.Fatalf("risk: %d %+v", code, risk)
 	}
 	code, b := human.do("GET", "/api/v1/risk/issue/"+key+"?format=text", nil)
-	if code != 200 || string(b) != riskText(&risk) {
+	if code != 200 || !strings.Contains(string(b), "Risk: medium") || !strings.Contains(string(b), "medium (agent_text)") || !strings.Contains(string(b), "anthropic/claude-opus-5-5") {
 		t.Errorf("text: %d %s", code, b)
 	}
 	if !strings.Contains(risk.Reasons[0].Text, "anthropic/claude-opus-5-5") {
@@ -53,7 +53,7 @@ func TestRiskAPI(t *testing.T) {
 		t.Fatalf("issue detail risk: %d %+v", code, detail.Risk)
 	}
 	code, b = human.do("GET", "/api/v1/issues/"+key+"?format=text", nil)
-	if code != 200 || !strings.Contains(string(b), riskLine(&detail, false)) {
+	if code != 200 || !strings.Contains(string(b), "Risk: medium (agent text)\n") {
 		t.Errorf("issue text: %d %s", code, b)
 	}
 

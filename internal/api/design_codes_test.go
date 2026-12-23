@@ -83,6 +83,9 @@ func TestDecisionNotesAPI(t *testing.T) {
 	if code := agent.json("GET", "/api/v1/design?project=WID&q=adr7", nil, &listed); code != 200 || len(listed) != 1 || listed[0]["code"] != "ADR7" {
 		t.Errorf("list by code: %d %v", code, listed)
 	}
+	if code, b := agent.do("GET", "/api/v1/design?project=WID&format=text&q=adr7", nil); code != 200 || !strings.Contains(string(b), "WID-ADR7 #") || !strings.Contains(string(b), "Use SQLite") {
+		t.Errorf("list by code text: %d\n%s", code, b)
+	}
 	_, b = agent.do("GET", "/api/v1/search/all?q=ADR-7&project=WID&kinds=design&format=text", nil)
 	if !strings.Contains(string(b), "Use SQLite") {
 		t.Errorf("search by code:\n%s", b)

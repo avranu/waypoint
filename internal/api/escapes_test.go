@@ -35,7 +35,7 @@ func TestEscapeRoutes(t *testing.T) {
 		t.Errorf("stats json: %d %+v", code, stats)
 	}
 	code, b := web.do("GET", "/api/v1/escapes/stats?format=text", nil)
-	if code != 200 || string(b) != escapeStatsText(&stats) {
+	if code != 200 || !strings.Contains(string(b), "Bug fixes") || !strings.Contains(string(b), "90 days: 0") {
 		t.Errorf("stats text: %d %s", code, b)
 	}
 	if code, b := web.do("POST", "/api/v1/escapes/traces", "not json"); code != 400 {

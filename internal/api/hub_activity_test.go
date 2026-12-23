@@ -46,7 +46,8 @@ func TestAgentActivityAPI(t *testing.T) {
 		t.Fatalf("activity 30d: %d %+v", code, act30)
 	}
 	code, b = agent.do("GET", "/api/v1/agents/activity?format=text&agent=claude", nil)
-	if code != 200 || !strings.Contains(string(b), "anthropic/claude-code") || !strings.Contains(string(b), "claude-opus-5-5") || !strings.Contains(string(b), key) {
+	if code != 200 || !strings.Contains(string(b), "30 days") || !strings.Contains(string(b), "1 task done") ||
+		!strings.Contains(string(b), "anthropic/claude-code: 1 done") || !strings.Contains(string(b), "claude-opus-5-5") || !strings.Contains(string(b), key) {
 		t.Fatalf("text: %d %s", code, b)
 	}
 	if code, b := agent.do("GET", "/api/v1/agents/activity?project=NOPE", nil); code != 404 {
@@ -62,7 +63,7 @@ func TestActivityTextSkipsIdleAgents(t *testing.T) {
 		{Identity: "openai/codex"},
 	}}
 	got := activityText(a, "")
-	if !strings.Contains(got, "anthropic/claude-code") || strings.Contains(got, "openai/codex") {
+	if !strings.Contains(got, "anthropic/claude-code: 2 done") || strings.Contains(got, "openai/codex") {
 		t.Errorf("text:\n%s", got)
 	}
 }

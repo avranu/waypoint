@@ -72,7 +72,12 @@ func TestSessionStateAPIAndResumeInjection(t *testing.T) {
 		t.Fatalf("GET /sessions/state: code=%d got=%+v", code, got)
 	}
 	code, txt := agent.do("GET", query+"&format=text", nil)
-	if code != 200 || string(txt) != got.CompactText+"\n" {
+	if code != 200 || string(txt) != got.CompactText+"\n" ||
+		!strings.Contains(string(txt), "Session handoff") ||
+		!strings.Contains(string(txt), "STA-1") ||
+		!strings.Contains(string(txt), "branch=feat/sta-1") ||
+		!strings.Contains(string(txt), "unpushed=2") ||
+		!strings.Contains(string(txt), "M dirty.go") {
 		t.Errorf("GET /sessions/state?format=text: %d %s", code, txt)
 	}
 

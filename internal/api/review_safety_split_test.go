@@ -113,6 +113,17 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 	if safetyAfter["released_by"] == nil || safetyAfter["released_at"] == nil {
 		t.Errorf("safety release metadata missing: %+v", safetyAfter)
 	}
+	// Text view still says unreviewed, and notes safety screen was released.
+	if code, body := human.do("GET", "/api/v1/issues/"+key+"?format=text", nil); code != 200 {
+		t.Fatalf("issue text after safety release = %d", code)
+	} else {
+		if !strings.Contains(string(body), "not yet reviewed by a person") {
+			t.Errorf("issue text after safety release should stay unreviewed:\n%s", body)
+		}
+		if !strings.Contains(string(body), "Safety screen: released by") || !strings.Contains(string(body), "task not reviewed") {
+			t.Errorf("issue text missing released safety line:\n%s", body)
+		}
+	}
 
 	// Trace after safety release alone is still none.
 	var tr map[string]any
@@ -131,7 +142,7 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 		t.Errorf("trace after review = %v, want %s", tr["grounding"], core.GroundPersonReviewed)
 	}
 	_, traceText := human.do("GET", "/api/v1/trace?ref="+key+"&format=text", nil)
-	if !strings.Contains(string(traceText), key) {
-		t.Errorf("trace text after review missing key %s:\n%s", key, traceText)
+	if !strings.Contains(string(traceText), key) || !strings.Contains(string(traceText), "traces to no goal, but a person reviewed it") || !strings.Contains(string(traceText), "a person reviewed it") {
+		t.Errorf("trace text after review:\n%s", traceText)
 	}
 }
