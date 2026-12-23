@@ -24,7 +24,7 @@ import (
 )
 
 var runnerCmd = &command{
-	name: "runner", group: "Setup", args: "[install|uninstall|restart|status] [FLAGS]",
+	name: "runner", group: "Setup", args: "[install|uninstall|restart|status|escalation] [FLAGS]",
 	summary: "run Waypoint's jobs on this machine",
 	about: `Runs in the foreground, registers this machine and takes jobs from
 Waypoint. Only jobs you started (or a rule you own) run on your runners.
@@ -86,6 +86,23 @@ to run it from inside a Waypoint runner job.`,
 			summary:  "manage local machine trust for custom pre-task commands",
 			examples: []string{"wp runner trust-pretask --list", "wp runner trust-pretask --repo owner/app --digest <sha256>", "wp runner trust-pretask --repo owner/app --all-commands", "wp runner trust-pretask --revoke --repo owner/app"},
 			run:      cmdRunnerTrustPreTask},
+		{name: "escalation", args: "[--target CLI/MODEL] [--effort LEVEL] [--until RFC3339|none] [--on|--off] [--reset]",
+			summary: "show or configure runtime escalation for complex Claude runner jobs (admins)",
+			about: `Shows or changes claim-time escalation for complex Claude runner jobs
+(babysit strong rungs and high-stakes Claude audits/reviewers) without a code
+change or server restart. Off by default.
+
+Pass --target CLI/MODEL (e.g. antigravity/gemini-4-neon-high) to enable
+escalation, optionally with --effort and --until (RFC 3339 timestamp). Pass
+--off to disable while keeping the target, or --reset to clear back to default.`,
+			examples: []string{
+				"wp runner escalation",
+				"wp runner escalation --target antigravity/gemini-4-neon-high --effort high",
+				"wp runner escalation --target antigravity/gemini-4-neon-high --until 2026-12-31T17:00:00Z",
+				"wp runner escalation --off",
+				"wp runner escalation --reset",
+			},
+			run: cmdRunnerEscalation},
 	}
 }
 

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,7 +74,7 @@ func TestRunnerExecAgentLogsTemporaryFableEscalation(t *testing.T) {
 	logText := run.out.text()
 	for _, want := range []string{
 		"Running claude (may run commands)\n",
-		"Temporary Fable escalation: opus -> claude-fable-5-2 (babysit strong rung)",
+		"Escalated model: opus -> claude-fable-5-2 (babysit strong rung)",
 	} {
 		if !strings.Contains(logText, want) {
 			t.Errorf("job log missing %q:\n%s", want, logText)
@@ -103,5 +106,69 @@ func TestRunnerExecAgentLogsTemporaryFableEscalation(t *testing.T) {
 	b, _ := json.Marshal(meta)
 	if !strings.Contains(string(b), `"escalated_from":"opus"`) || !strings.Contains(string(b), `"escalated_reason":"babysit strong rung"`) {
 		t.Errorf("jobMeta json = %s", string(b))
+	}
+}
+
+func TestRunnerEscalationCLI(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotBody map[string]any
+	resp := map[string]any{"enabled": false, "active": false, "source": "default"}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		gotBody = nil
+		if r.Method == http.MethodPut {
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer ts.Close()
+
+	runCmd := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		c, _ := newCLI(&out, &out)
+		c.cfg.Server = ts.URL
+		c.cfg.Token = "tok"
+		err := cmdRunnerEscalation(c, args)
+		return out.String(), err
+	}
+
+	// GET default off.
+	out, err := runCmd()
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/api/v1/admin/job-escalation" || !strings.Contains(out, "off (default)") {
+		t.Fatalf("GET got %s %s %q", gotMethod, gotPath, out)
+	}
+
+	// PUT --target + --effort enables automatically.
+	resp = map[string]any{"enabled": true, "active": true, "cli": "antigravity", "model": "gemini-4-neon-high", "effort": "high", "source": "settings"}
+	out, err = runCmd("--target", "antigravity/gemini-4-neon-high", "--effort", "high")
+	if err != nil {
+		t.Fatalf("PUT target: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotBody["target"] != "antigravity/gemini-4-neon-high" || gotBody["effort"] != "high" || gotBody["enabled"] != true {
+		t.Fatalf("PUT body = %+v", gotBody)
+	}
+	if !strings.Contains(out, "active") || !strings.Contains(out, "antigravity/gemini-4-neon-high") {
+		t.Fatalf("PUT output = %q", out)
+	}
+
+	// PUT --reset clears back to default.
+	resp = map[string]any{"enabled": false, "active": false, "source": "default"}
+	if _, err := runCmd("--reset"); err != nil {
+		t.Fatalf("PUT reset: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotBody["reset"] != true {
+		t.Fatalf("reset body = %+v", gotBody)
+	}
+
+	// Conflicting flags are rejected locally.
+	if _, err := runCmd("--on", "--off"); err == nil {
+		t.Fatal("expected error for --on --off")
+	}
+	if _, err := runCmd("--reset", "--off"); err == nil {
+		t.Fatal("expected error for --reset --off")
 	}
 }

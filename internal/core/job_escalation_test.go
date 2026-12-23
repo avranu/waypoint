@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -10,12 +11,48 @@ import (
 	"time"
 )
 
-// inFableWindow is a time inside the temporary escalation (WP-2405).
-var inFableWindow = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+const testFableModel = "claude-fable-5-2"
 
-// fableBox is a runner with Claude Code and Antigravity whose wp knows of
+// inEscalationWindow is a deterministic test clock timestamp.
+var inEscalationWindow = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+func setEscalation(t *testing.T, s *Service, actor *Actor, in JobEscalationSettingsInput) *JobEscalationSettings {
+	t.Helper()
+	got, err := s.SetJobEscalationSettings(t.Context(), actor, in)
+	if err != nil {
+		t.Fatalf("SetJobEscalationSettings(%+v): %v", in, err)
+	}
+	return got
+}
+
+func enableFableEscalation(t *testing.T, s *Service, actor *Actor, until *time.Time) {
+	t.Helper()
+	on := true
+	target := claudeCLI + "/" + testFableModel
+	in := JobEscalationSettingsInput{Enabled: &on, Target: &target}
+	if until != nil {
+		u := until.UTC().Format(time.RFC3339)
+		in.Until = &u
+	}
+	setEscalation(t, s, actor, in)
+}
+
+func enableNeonEscalation(t *testing.T, s *Service, actor *Actor, until *time.Time) {
+	t.Helper()
+	on := true
+	target := assessorCLI + "/" + assessorModel
+	eff := assessorEffort
+	in := JobEscalationSettingsInput{Enabled: &on, Target: &target, Effort: &eff}
+	if until != nil {
+		u := until.UTC().Format(time.RFC3339)
+		in.Until = &u
+	}
+	setEscalation(t, s, actor, in)
+}
+
+// escalationBox is a runner with Claude Code and Antigravity whose wp knows of
 // raised jobs, online at the clock's now.
-func (e *env) fableBox(name string, features ...string) *Runner {
+func (e *env) escalationBox(name string, features ...string) *Runner {
 	e.t.Helper()
 	yes := true
 	return e.runner(e.admin, name, func(r *RunnerRegistration) {
@@ -43,9 +80,8 @@ func wantModel(t *testing.T, what string, in AgentJob, model, from string) {
 	}
 }
 
-// fableBabysit is a babysit inside the window whose check failed, so its
-// first round is queued.
-func fableBabysit(t *testing.T, at time.Time, model string) *bsEnv {
+// escalationBabysit is a babysit whose check failed, so its first round is queued.
+func escalationBabysit(t *testing.T, at time.Time, model string) *bsEnv {
 	t.Helper()
 	be := newBabysitEnv(t)
 	be.setClock(at)
@@ -64,18 +100,121 @@ func fableBabysit(t *testing.T, at time.Time, model string) *bsEnv {
 	return be
 }
 
-// A babysit's strong round runs on Fable inside the window; its first round
-// stays on its own model and its assessor stays on Antigravity (WP-2394).
-// The ladder still goes by the model and rung each round was asked for, and
-// the round records what it ran on.
-func TestFableEscalationRaisesComplexRounds(t *testing.T) {
-	be := fableBabysit(t, inFableWindow, "")
-	if _, err := be.s.StartBabysit(be.ctx, be.admin, be.pr(7).ID, BabysitInput{Model: tempFableModel}); !IsInvalid(err) {
+// By default (no admin setting configured), escalation is off: complex Claude
+// runner jobs stay on their requested model and never silently escalate to
+// Fable or Neon.
+func TestJobEscalationDefaultsOff(t *testing.T) {
+	be := escalationBabysit(t, inEscalationWindow, "")
+	got, err := be.s.GetJobEscalationSettings(be.ctx, be.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled || got.Active || got.Source != "default" || got.CLI != "" || got.Model != "" {
+		t.Fatalf("default settings = %+v, want disabled default", got)
+	}
+	be.finish(be.jobs()[0], false)
+	_, in := be.claimAs(be.escalationBox("laptop"))
+	wantModel(t, "strong round with default off", in, babysitModel, "")
+	if in.CLI != claudeCLI {
+		t.Fatalf("cli = %q, want %q", in.CLI, claudeCLI)
+	}
+}
+
+// Admin settings can turn escalation on, switch targets, set or clear an
+// expiry, disable, and reset at runtime with zero restart; non-admins and agent
+// tokens cannot mutate settings.
+func TestJobEscalationSettingsCRUDAndAuthz(t *testing.T) {
+	e := newEnv(t)
+	e.setClock(inEscalationWindow)
+
+	nonAdmin := e.user("member", false)
+	if _, err := e.s.GetJobEscalationSettings(e.ctx, nonAdmin); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-admin GET = %v, want forbidden", err)
+	}
+	on := true
+	target := assessorCLI + "/" + assessorModel
+	if _, err := e.s.SetJobEscalationSettings(e.ctx, nonAdmin, JobEscalationSettingsInput{Enabled: &on, Target: &target}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-admin PUT = %v, want forbidden", err)
+	}
+	agentAdmin := &Actor{User: e.admin.User, Agent: "google/antigravity"}
+	if _, err := e.s.SetJobEscalationSettings(e.ctx, agentAdmin, JobEscalationSettingsInput{Enabled: &on, Target: &target}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent admin PUT = %v, want forbidden", err)
+	}
+
+	// Validation rejects incomplete or unsupported inputs.
+	badCases := []struct {
+		name string
+		in   JobEscalationSettingsInput
+	}{
+		{"enabled without target", JobEscalationSettingsInput{Enabled: &on}},
+		{"bare model without cli", JobEscalationSettingsInput{Enabled: &on, Target: strPtr("gemini-4-neon-high")}},
+		{"gateway target", JobEscalationSettingsInput{Enabled: &on, Target: strPtr("gateway/audit")}},
+		{"unknown cli", JobEscalationSettingsInput{Enabled: &on, Target: strPtr("bogus/model")}},
+		{"direct opencode zen", JobEscalationSettingsInput{Enabled: &on, Target: strPtr("opencode/deepseek-v4.1-flash-free")}},
+		{"bad effort", JobEscalationSettingsInput{Enabled: &on, Target: &target, Effort: strPtr("turbo")}},
+		{"bad until", JobEscalationSettingsInput{Enabled: &on, Target: &target, Until: strPtr("2026-12-31")}},
+		{"target and cli both set", JobEscalationSettingsInput{Enabled: &on, Target: &target, CLI: strPtr("claude")}},
+	}
+	for _, tc := range badCases {
+		if _, err := e.s.SetJobEscalationSettings(e.ctx, e.admin, tc.in); !IsInvalid(err) {
+			t.Errorf("%s: err = %v, want invalid", tc.name, err)
+		}
+	}
+
+	// Enable with target + effort + until.
+	until := inEscalationWindow.Add(24 * time.Hour)
+	eff := "high"
+	untilStr := until.Format(time.RFC3339)
+	st := setEscalation(t, e.s, e.admin, JobEscalationSettingsInput{
+		Enabled: &on, Target: &target, Effort: &eff, Until: &untilStr,
+	})
+	if !st.Enabled || !st.Active || st.Expired || st.CLI != assessorCLI || st.Model != assessorModel || st.Effort != "high" || st.Until == nil || !st.Until.Equal(until) || st.Source != "settings" {
+		t.Fatalf("enabled settings = %+v", st)
+	}
+
+	// Advance past until -> view reports Expired=true, Active=false.
+	e.setClock(until)
+	expiredView, err := e.s.GetJobEscalationSettings(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !expiredView.Enabled || expiredView.Active || !expiredView.Expired {
+		t.Fatalf("expired settings = %+v, want Enabled=true Active=false Expired=true", expiredView)
+	}
+
+	// Clear expiry -> Active=true again.
+	st = setEscalation(t, e.s, e.admin, JobEscalationSettingsInput{Until: strPtr("none")})
+	if !st.Active || st.Expired || st.Until != nil {
+		t.Fatalf("cleared until = %+v, want Active=true Until=nil", st)
+	}
+
+	// Disable while keeping target.
+	off := false
+	st = setEscalation(t, e.s, e.admin, JobEscalationSettingsInput{Enabled: &off})
+	if st.Enabled || st.Active || st.CLI != assessorCLI || st.Model != assessorModel || st.Source != "settings" {
+		t.Fatalf("disabled settings = %+v", st)
+	}
+
+	// Reset clears row back to default off.
+	st = setEscalation(t, e.s, e.admin, JobEscalationSettingsInput{Reset: true})
+	if st.Enabled || st.Active || st.CLI != "" || st.Model != "" || st.Source != "default" {
+		t.Fatalf("reset settings = %+v", st)
+	}
+}
+
+// A babysit's strong round runs on the configured escalation target when
+// active; its first round stays on its own model and its assessor stays on
+// Antigravity (WP-2394). The ladder still goes by the model and rung each
+// round was asked for, and the round records what it ran on.
+func TestJobEscalationRaisesComplexRounds(t *testing.T) {
+	be := escalationBabysit(t, inEscalationWindow, "")
+	enableFableEscalation(t, be.s, be.admin, nil)
+	if _, err := be.s.StartBabysit(be.ctx, be.admin, be.pr(7).ID, BabysitInput{Model: testFableModel}); !IsInvalid(err) {
 		t.Fatalf("a babysit asked for on Fable: %v, want invalid", err)
 	}
 	for i, want := range []struct{ asked, ran, reason string }{
 		{babysitModel, babysitModel, ""},
-		{babysitModel, tempFableModel, complexStrongRound},
+		{babysitModel, testFableModel, complexStrongRound},
 		{assessorModel, assessorModel, ""},
 	} {
 		jobs := be.jobs()
@@ -87,7 +226,7 @@ func TestFableEscalationRaisesComplexRounds(t *testing.T) {
 		if want.reason != "" {
 			from = want.asked
 		}
-		j, in := be.claimAs(be.fableBox("laptop"))
+		j, in := be.claimAs(be.escalationBox("laptop"))
 		if j.ID != jobs[i] {
 			t.Fatalf("round %d: claimed job %d, want %d", i+1, j.ID, jobs[i])
 		}
@@ -103,7 +242,7 @@ func TestFableEscalationRaisesComplexRounds(t *testing.T) {
 		t.Fatalf("rounds %+v", b.Rounds)
 	}
 	strong, assessor := b.Rounds[1], b.Rounds[2]
-	if b.Rounds[0].Ran != "" || !strong.Strong || strong.Model != babysitModel || strong.Ran != tempFableModel || strong.EscalatedReason != complexStrongRound ||
+	if b.Rounds[0].Ran != "" || !strong.Strong || strong.Model != babysitModel || strong.Ran != testFableModel || strong.EscalatedReason != complexStrongRound ||
 		!assessor.Assessor || assessor.CLI != assessorCLI || assessor.Model != assessorModel || assessor.Ran != "" || assessor.EscalatedReason != "" {
 		t.Fatalf("rounds %+v", b.Rounds)
 	}
@@ -116,48 +255,121 @@ func TestFableEscalationRaisesComplexRounds(t *testing.T) {
 	}
 }
 
-// What leaves a complex round on the model it was asked for.
-func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
-	last := tempFableDefaultUntil.Add(-time.Second)
-	earlyNeonCutoff := tempNeonStart.Add(12 * time.Hour)
+// Runtime switching takes effect on the very next claimed job with zero restart:
+// turning escalation on -> Neon -> switching to another model -> turning off ->
+// expiry cutoff all apply immediately at claim time.
+func TestJobEscalationRuntimeSwitchAndGuards(t *testing.T) {
+	cutoff := inEscalationWindow.Add(2 * time.Hour)
 	for name, tc := range map[string]struct {
-		claimed   time.Time
-		neonUntil *time.Time // nil = default tempFableStart; zero = off
-		until     time.Time  // the Fable window's end; zero = off
-		old       bool       // the runner's wp doesn't know of raised jobs
-		model     string     // the babysit's own
-		want      string     // what the strong round runs on
-		raised    bool
+		claimed time.Time
+		setup   func(t *testing.T, be *bsEnv)
+		old     bool   // the runner's wp doesn't know of raised jobs
+		model   string // the babysit's own
+		wantCLI string
+		want    string
+		wantEff string
+		raised  bool
 	}{
-		"inside the window":                    {claimed: inFableWindow, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
-		"a second before it ends":              {claimed: last, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
-		"queued inside it, claimed as it ends": {claimed: tempFableDefaultUntil, until: tempFableDefaultUntil, want: babysitModel},
-		"long after it":                        {claimed: tempFableDefaultUntil.AddDate(0, 2, 0), until: tempFableDefaultUntil, want: babysitModel},
-		"before it starts":                     {claimed: tempNeonStart.Add(-time.Second), until: tempFableDefaultUntil, want: babysitModel},
-		"at neon start boundary":               {claimed: tempNeonStart, until: tempFableDefaultUntil, want: assessorModel, raised: true},
-		"pre-reset window escalates to neon":   {claimed: tempFableStart.Add(-time.Second), until: tempFableDefaultUntil, want: assessorModel, raised: true},
-		"pre-reset with fable turned off":      {claimed: tempFableStart.Add(-time.Second), want: assessorModel, raised: true},
-		"pre-reset with neon turned off":       {claimed: tempFableStart.Add(-time.Second), neonUntil: new(time.Time), until: tempFableDefaultUntil, want: babysitModel},
-		"pre-reset with neon cut short":        {claimed: earlyNeonCutoff, neonUntil: &earlyNeonCutoff, until: tempFableDefaultUntil, want: babysitModel},
-		"at fable start boundary":              {claimed: tempFableStart, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
-		"turned off":                           {claimed: inFableWindow, want: babysitModel},
-		"an older runner":                      {claimed: inFableWindow, until: tempFableDefaultUntil, old: true, want: babysitModel},
-		"a babysit on haiku":                   {claimed: inFableWindow, until: tempFableDefaultUntil, model: "haiku", want: "haiku"},
-		"a babysit on haiku, by its full id":   {claimed: inFableWindow, until: tempFableDefaultUntil, model: "claude-haiku-5-5", want: "claude-haiku-5-5"},
-		"a babysit on sonnet, by its full id":  {claimed: inFableWindow, until: tempFableDefaultUntil, model: "claude-sonnet-5-5", want: tempFableModel, raised: true},
+		"default off": {
+			claimed: inEscalationWindow,
+			wantCLI: claudeCLI, want: babysitModel,
+		},
+		"enabled to neon without expiry": {
+			claimed: inEscalationWindow,
+			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, nil) },
+			wantCLI: assessorCLI, want: assessorModel, wantEff: assessorEffort, raised: true,
+		},
+		"enabled to neon a second before expiry": {
+			claimed: cutoff.Add(-time.Second),
+			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, &cutoff) },
+			wantCLI: assessorCLI, want: assessorModel, wantEff: assessorEffort, raised: true,
+		},
+		"queued inside window, claimed at expiry": {
+			claimed: cutoff,
+			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, &cutoff) },
+			wantCLI: claudeCLI, want: babysitModel,
+		},
+		"switched from fable to neon at runtime": {
+			claimed: inEscalationWindow,
+			setup: func(t *testing.T, be *bsEnv) {
+				enableFableEscalation(t, be.s, be.admin, nil)
+				enableNeonEscalation(t, be.s, be.admin, nil)
+			},
+			wantCLI: assessorCLI, want: assessorModel, wantEff: assessorEffort, raised: true,
+		},
+		"enabled then disabled before claim": {
+			claimed: inEscalationWindow,
+			setup: func(t *testing.T, be *bsEnv) {
+				enableNeonEscalation(t, be.s, be.admin, nil)
+				off := false
+				setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &off})
+			},
+			wantCLI: claudeCLI, want: babysitModel,
+		},
+		"same-cli target with explicit effort override": {
+			claimed: inEscalationWindow,
+			setup: func(t *testing.T, be *bsEnv) {
+				on := true
+				target := "claude/opus"
+				eff := "medium"
+				setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target, Effort: &eff})
+			},
+			wantCLI: claudeCLI, want: "opus", wantEff: "medium", raised: true,
+		},
+		"same-cli target matching job model is a no-op": {
+			claimed: inEscalationWindow,
+			setup: func(t *testing.T, be *bsEnv) {
+				on := true
+				target := "claude/sonnet"
+				setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+			},
+			wantCLI: claudeCLI, want: babysitModel,
+		},
+		"cross-cli target without effort preserves job effort": {
+			claimed: inEscalationWindow,
+			setup: func(t *testing.T, be *bsEnv) {
+				on := true
+				target := assessorCLI + "/" + assessorModel
+				setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+			},
+			wantCLI: assessorCLI, want: assessorModel, wantEff: babysitEffort, raised: true,
+		},
+		"an older runner": {
+			claimed: inEscalationWindow,
+			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, nil) },
+			old:     true,
+			wantCLI: claudeCLI, want: babysitModel,
+		},
+		"a babysit on haiku": {
+			claimed: inEscalationWindow,
+			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, nil) },
+			model:   "haiku",
+			wantCLI: claudeCLI, want: "haiku",
+		},
+		"a babysit on haiku, by its full id": {
+			claimed: inEscalationWindow,
+			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, nil) },
+			model:   "claude-haiku-5-5",
+			wantCLI: claudeCLI, want: "claude-haiku-5-5",
+		},
+		"a babysit on sonnet, by its full id": {
+			claimed: inEscalationWindow,
+			setup:   func(t *testing.T, be *bsEnv) { enableNeonEscalation(t, be.s, be.admin, nil) },
+			model:   "claude-sonnet-5-5",
+			wantCLI: assessorCLI, want: assessorModel, wantEff: assessorEffort, raised: true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			be := fableBabysit(t, tc.claimed.Add(-time.Minute*30), tc.model)
-			if tc.neonUntil != nil {
-				be.s.neonUntil = *tc.neonUntil
+			be := escalationBabysit(t, tc.claimed.Add(-time.Minute*30), tc.model)
+			if tc.setup != nil {
+				tc.setup(t, be)
 			}
-			be.s.fableUntil = tc.until
 			be.finish(be.jobs()[0], false)
 			if b := be.babysit(); len(b.Rounds) != 2 || !b.Rounds[1].Strong || b.Rounds[1].Assessor {
 				t.Fatalf("not at the strong round: %+v", b.Rounds)
 			}
 			be.setClock(tc.claimed)
-			box := be.fableBox("laptop")
+			box := be.escalationBox("laptop")
 			if tc.old {
 				box = be.runner(be.admin, "laptop", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "claude"}} })
 			}
@@ -167,44 +379,52 @@ func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
 				from = cmp(tc.model, babysitModel)
 			}
 			wantModel(t, "strong round", in, tc.want, from)
+			if in.CLI != tc.wantCLI {
+				t.Fatalf("cli = %q, want %q", in.CLI, tc.wantCLI)
+			}
+			if tc.wantEff != "" && in.Effort != tc.wantEff {
+				t.Fatalf("effort = %q, want %q", in.Effort, tc.wantEff)
+			}
 		})
 	}
 }
 
-// Fable's own limit says nothing of the model the round was asked for: the
-// round isn't counted, goes again at once on that model, isn't taken for the
-// plan's quota running out, and Fable is tried again only once its limit
-// lifts.
-func TestFableRefusesARound(t *testing.T) {
+// An escalated Claude model's own limit says nothing of the model the round was
+// asked for: the round isn't counted, goes again at once on that model, isn't
+// taken for the plan's quota running out, and the target is tried again only
+// once its limit lifts. Switching escalation to another model is NOT blocked by
+// an earlier target's refusal.
+func TestEscalationRefusesARoundAndIsolatesTargets(t *testing.T) {
 	for name, msg := range map[string]string{
 		"its weekly limit": "claude reported an error: You've hit your weekly limit · resets Dec 24, 5pm (UTC)",
 		"no such model":    "claude reported an error: There's an issue with the selected model (claude-fable-5-2). It may not exist or you may not have access to it.",
 	} {
 		t.Run(name, func(t *testing.T) {
-			be := fableBabysit(t, inFableWindow, "")
+			be := escalationBabysit(t, inEscalationWindow, "")
+			enableFableEscalation(t, be.s, be.admin, nil)
 			be.finish(be.jobs()[0], false)
-			j, in := be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "strong round", in, tempFableModel, babysitModel)
+			j, in := be.claimAs(be.escalationBox("laptop"))
+			wantModel(t, "strong round", in, testFableModel, babysitModel)
 			be.failWith(j.ID, msg)
 			be.step()
 			b := be.babysit()
 			if b.Round != 2 || len(b.Rounds) != 2 || b.JobID == 0 || b.JobID == j.ID || !b.Rounds[1].Strong || b.Rounds[1].Model != babysitModel || b.Rounds[1].Assessor {
 				t.Fatalf("the round doesn't go again at once: round %d, job %d (was %d), until %v, %+v", b.Round, b.JobID, j.ID, msTime(b.limits[claudeCLI].Until), b.Rounds)
 			}
-			again, in := be.claimAs(be.fableBox("laptop"))
+			again, in := be.claimAs(be.escalationBox("laptop"))
 			wantModel(t, "the round again", in, babysitModel, "")
 			var events int
 			if err := be.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events`).Scan(&events); err != nil {
 				t.Fatal(err)
 			}
 			if events != 0 {
-				t.Errorf("%d quota events recorded for Fable's limit", events)
+				t.Errorf("%d quota events recorded for escalated model's limit", events)
 			}
 			be.finish(again.ID, true)
 
 			be.setClock(be.clockNow().Add(20 * time.Minute))
 			owner := be.admin.User.ID
-			until, err := be.s.fableRefusedUntil(be.ctx, be.s.db.R, owner)
+			until, err := be.s.escalationRefusedUntil(be.ctx, be.s.db.R, owner, claudeCLI, testFableModel)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -213,12 +433,19 @@ func TestFableRefusesARound(t *testing.T) {
 				want = msTime(be.ended(j.ID)).Add(limitRetry)
 			}
 			if !until.Equal(want) {
-				t.Fatalf("Fable is left out until %v, want %v", until, want)
+				t.Fatalf("refused until %v, want %v", until, want)
 			}
-			// A new head with a fresh failing check reaches a strong round again;
-			// once Fable's limit lifts, it is raised to Fable again.
+			// A different Claude escalation target (opus) is NOT blocked by Fable's refusal.
+			opusUntil, err := be.s.escalationRefusedUntil(be.ctx, be.s.db.R, owner, claudeCLI, "opus")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !opusUntil.IsZero() {
+				t.Fatalf("opus refused until %v due to Fable refusal, want zero", opusUntil)
+			}
+			// Once the limit lifts, the original target is tried again.
 			be.setClock(until)
-			be.fableBox("laptop")
+			be.escalationBox("laptop")
 			be.push("8888888bbbb")
 			be.sg.setChecks("8888888bbbb", CommitCheck{Name: "ci / lint", State: CheckFailed, URL: "https://ci.example.com/run/2"})
 			from := be.clockNow().UnixMilli()
@@ -226,19 +453,20 @@ func TestFableRefusesARound(t *testing.T) {
 			if be.flakeRerunSince("8888888bbbb", from) {
 				be.rerunFails()
 			}
-			r3, in3 := be.claimAs(be.fableBox("laptop"))
+			r3, in3 := be.claimAs(be.escalationBox("laptop"))
 			wantModel(t, "base round on new head", in3, babysitModel, "")
 			be.finish(r3.ID, false)
-			_, in = be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "the strong round once Fable is back", in, tempFableModel, babysitModel)
+			_, in = be.claimAs(be.escalationBox("laptop"))
+			wantModel(t, "the strong round once target is back", in, testFableModel, babysitModel)
 		})
 	}
 }
 
-// A raised round Fable refused waits for the owner's quota only when it hit a
-// limit and their status line reads that quota as full: a plan with no Fable
-// says nothing of the quota, and a limit with room left is Fable's alone.
-func TestFableRefusalAtAFullQuota(t *testing.T) {
+// A raised round an escalated Claude model refused waits for the owner's quota
+// only when it hit a limit and their status line reads that quota as full: a
+// plan without that model says nothing of the quota, and a limit with room left
+// is that model's alone.
+func TestEscalationRefusalAtAFullQuota(t *testing.T) {
 	const (
 		limit = "claude reported an error: Claude AI usage limit reached"
 		gone  = "claude reported an error: There's an issue with the selected model (claude-fable-5-2). It may not exist or you may not have access to it."
@@ -248,16 +476,17 @@ func TestFableRefusalAtAFullQuota(t *testing.T) {
 		pct  float64
 		wait bool
 	}{
-		"a limit at a full quota":  {limit, 99, true},
-		"a limit with room left":   {limit, 40, false},
-		"no Fable at a full quota": {gone, 100, false},
-		"no Fable with room left":  {gone, 40, false},
+		"a limit at a full quota":       {limit, 99, true},
+		"a limit with room left":        {limit, 40, false},
+		"missing model at a full quota": {gone, 100, false},
+		"missing model with room left":  {gone, 40, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			be := fableBabysit(t, inFableWindow, "")
+			be := escalationBabysit(t, inEscalationWindow, "")
+			enableFableEscalation(t, be.s, be.admin, nil)
 			be.finish(be.jobs()[0], false)
-			j, in := be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "strong round", in, tempFableModel, babysitModel)
+			j, in := be.claimAs(be.escalationBox("laptop"))
+			wantModel(t, "strong round", in, testFableModel, babysitModel)
 			// Keep the runner Claude-only so WP-2514 Antigravity fallback
 			// does not preempt the Claude-quota wait under test.
 			yes := true
@@ -287,8 +516,6 @@ func TestFableRefusalAtAFullQuota(t *testing.T) {
 				return
 			}
 			if c.pct == 100 {
-				// Fable being gone records no limit, but a full quota holds
-				// every Claude round (WP-2460).
 				if b.JobID != 0 || !isBabysitQuotaWait(b.Wait) || msTime(b.limits[claudeCLI].Until).After(be.clockNow()) || events != 0 {
 					t.Fatalf("the round doesn't rest for the full quota alone: job %d, wait %q, until %v, %d quota events", b.JobID, b.Wait, msTime(b.limits[claudeCLI].Until), events)
 				}
@@ -313,10 +540,11 @@ func (be *bsEnv) ended(job int64) (at int64) {
 
 // Only Waypoint says a job is complex or raised: what a caller puts in the
 // input for either is dropped, whoever the caller is.
-func TestFableEscalationIsWaypointsToWrite(t *testing.T) {
+func TestJobEscalationIsWaypointsToWrite(t *testing.T) {
 	e := newEnv(t)
-	e.setClock(inFableWindow)
-	box := e.fableBox("box")
+	e.setClock(inEscalationWindow)
+	enableNeonEscalation(t, e.s, e.admin, nil)
+	box := e.escalationBox("box")
 	raw, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git",
 		Complex: "spoofed", EscalatedFrom: "sonnet", EscalatedReason: "spoofed"})
 	for name, in := range map[string]struct {
@@ -338,35 +566,8 @@ func TestFableEscalationIsWaypointsToWrite(t *testing.T) {
 	}
 }
 
-// The window's end as configured. A value that can't be read turns it off.
-func TestFableEscalationUntil(t *testing.T) {
-	e := newEnv(t)
-	for raw, want := range map[string]time.Time{
-		"": tempFableDefaultUntil, "  ": tempFableDefaultUntil,
-		"off": {}, "OFF": {}, "disable": {}, "disabled": {}, "0": {}, "false": {}, "none": {},
-		"of": {}, "2027-01-14": {}, "not-a-date": {},
-		"2026-12-31T00:00:00Z":      time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
-		"2026-12-31T00:00:00-05:00": time.Date(2026, 12, 31, 5, 0, 0, 0, time.UTC),
-	} {
-		if got := e.s.fableEscalationUntil(raw); !got.Equal(want) {
-			t.Errorf("%q: until %v, want %v", raw, got, want)
-		}
-	}
-	for raw, want := range map[string]time.Time{
-		"": tempFableStart, "  ": tempFableStart,
-		"off": {}, "OFF": {}, "disable": {}, "disabled": {}, "0": {}, "false": {}, "none": {},
-		"of": {}, "2026-12-18": {}, "not-a-date": {},
-		"2026-12-18T12:00:00Z":      time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
-		"2026-12-18T12:00:00+01:00": time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC),
-	} {
-		if got := e.s.neonEscalationUntil(raw); !got.Equal(want) {
-			t.Errorf("neon %q: until %v, want %v", raw, got, want)
-		}
-	}
-}
-
-// fableAudit asks for an audit by chain at the bar given and queues its job.
-func (a *agentEnv) fableAudit(ref, bar string, purpose string, chain ...AgentModel) int64 {
+// escalationAudit asks for an audit by chain at the bar given and queues its job.
+func (a *agentEnv) escalationAudit(ref, bar string, purpose string, chain ...AgentModel) int64 {
 	a.t.Helper()
 	au, err := a.s.RequestAudit(a.ctx, SystemActor(), AuditInput{Project: a.p.Key, Target: "branch", Ref: ref, Base: "main",
 		Via: "system", owner: a.admin.User.ID, weakest: bar, purpose: purpose, chain: chain})
@@ -377,21 +578,23 @@ func (a *agentEnv) fableAudit(ref, bar string, purpose string, chain ...AgentMod
 	return au.ID
 }
 
-func newFableAuditEnv(t *testing.T) *agentEnv {
+func newEscalationAuditEnv(t *testing.T) *agentEnv {
 	a := newAgentEnv(t)
-	a.setClock(inFableWindow)
-	a.box = a.fableBox("box")
+	a.setClock(inEscalationWindow)
+	enableFableEscalation(t, a.s, a.admin, nil)
+	a.box = a.escalationBox("box")
 	return a
 }
 
-// A high-stakes audit by Sonnet runs on Fable: its answer is recorded as
-// Fable's, while the chain and the attempt keep the model asked for.
-func TestFableEscalationRaisesAHighStakesAudit(t *testing.T) {
-	a := newFableAuditEnv(t)
+// A high-stakes audit by Sonnet runs on the configured escalation target: its
+// answer is recorded as the raised model's, while the chain and attempt keep
+// the model asked for.
+func TestJobEscalationRaisesAHighStakesAudit(t *testing.T) {
+	a := newEscalationAuditEnv(t)
 	sonnet := AgentModel{CLI: "claude", Model: "sonnet"}
-	id := a.fableAudit("feat", trustedAuditBar, "", sonnet)
+	id := a.escalationAudit("feat", trustedAuditBar, "", sonnet)
 	j, in := a.claimAs(a.box)
-	wantModel(t, "audit", in, tempFableModel, "sonnet")
+	wantModel(t, "audit", in, testFableModel, "sonnet")
 	if in.EscalatedReason != complexAudit {
 		t.Fatalf("reason %q", in.EscalatedReason)
 	}
@@ -401,7 +604,7 @@ func TestFableEscalationRaisesAHighStakesAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raised := "claude/" + tempFableModel
+	raised := "claude/" + testFableModel
 	if got.Status != AuditDone || got.Model != raised || len(got.Models) != 1 || got.Models[0] != "claude/sonnet" ||
 		len(got.Attempts) != 1 || got.Attempts[0].Model != "claude/sonnet" || got.Attempts[0].Ran != raised {
 		t.Fatalf("audit %s by %q, chain %v, attempts %+v", got.Status, got.Model, got.Models, got.Attempts)
@@ -424,7 +627,6 @@ func TestFableEscalationRaisesAHighStakesAudit(t *testing.T) {
 	} {
 		why := a.s.complexAuditJob(a.ctx, &CodeAudit{Weakest: tc.bar, Purpose: tc.purpose}, AgentModel{CLI: "claude", Model: tc.model})
 		if strings.HasPrefix(tc.model, "haiku") || strings.Contains(tc.model, "-haiku-") {
-			// Complex, but Haiku is never raised: escalateClaim reads the family.
 			raw, _ := json.Marshal(AgentJob{CLI: "claude", Model: tc.model, Prompt: "hi", Repo: "https://git.example.com/a/b.git"})
 			a.enqueue(SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: a.admin.User.ID, Input: raw, Source: babysitSource, SourceID: 1, Complex: why})
 			j, in := a.claimAs(a.box)
@@ -441,17 +643,18 @@ func TestFableEscalationRaisesAHighStakesAudit(t *testing.T) {
 	}
 }
 
-// An audit Fable refused runs again on the model its chain names, which isn't
-// taken as spent, and the rest of the pass goes on without Fable.
-func TestFableRefusesAnAudit(t *testing.T) {
-	a := newFableAuditEnv(t)
-	id := a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
+// An audit an escalation target refused runs again on the model its chain
+// names, which isn't taken as spent, and the rest of the pass goes on without
+// escalation.
+func TestEscalationRefusesAnAudit(t *testing.T) {
+	a := newEscalationAuditEnv(t)
+	id := a.escalationAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
 	j, in := a.claimAs(a.box)
-	wantModel(t, "audit", in, tempFableModel, "sonnet")
+	wantModel(t, "audit", in, testFableModel, "sonnet")
 	a.finish(j.ID, "failed", nil, "claude reported an error: You've hit your weekly limit · resets Dec 24, 5pm (UTC)")
 	a.work()
 	if a.s.auditSpent.active(a.clockNow(), a.admin.User.ID, "claude", "sonnet") {
-		t.Error("Fable's limit marked Sonnet as spent")
+		t.Error("escalated target's limit marked Sonnet as spent")
 	}
 	again, in := a.claimAs(a.box)
 	wantModel(t, "the audit again", in, "sonnet", "")
@@ -466,25 +669,23 @@ func TestFableRefusesAnAudit(t *testing.T) {
 	}
 }
 
-// A slot of a chain that ran on Fable and failed for another reason hands the
-// audit to the next slot on its own model: the chain exists to give a second
-// model's view.
-func TestFableLeavesTheChainsSecondModel(t *testing.T) {
-	a := newFableAuditEnv(t)
-	a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"}, AgentModel{CLI: "claude", Model: "opus"})
+// A slot of a chain that ran escalated and failed for another reason hands the
+// audit to the next slot on its own model.
+func TestEscalationLeavesTheChainsSecondModel(t *testing.T) {
+	a := newEscalationAuditEnv(t)
+	a.escalationAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"}, AgentModel{CLI: "claude", Model: "opus"})
 	j, in := a.claimAs(a.box)
-	wantModel(t, "first slot", in, tempFableModel, "sonnet")
+	wantModel(t, "first slot", in, testFableModel, "sonnet")
 	a.finish(j.ID, "failed", nil, "claude reported an error: the agent timed out")
 	a.work()
 	_, in = a.claimAs(a.box)
 	wantModel(t, "second slot", in, "opus", "")
 }
 
-// Answers out of form count against the cap whichever model gave them, so a
-// raised audit, here one asked for by its full model id, ends as any other does.
-func TestFableEscalationKeepsTheUnreadableCap(t *testing.T) {
-	a := newFableAuditEnv(t)
-	id := a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "claude-sonnet-5-5"})
+// Answers out of form count against the cap whichever model gave them.
+func TestEscalationKeepsTheUnreadableCap(t *testing.T) {
+	a := newEscalationAuditEnv(t)
+	id := a.escalationAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "claude-sonnet-5-5"})
 	for i := range 6 {
 		w := a.rpoll(a.admin, a.box)
 		if w.Job == nil {
@@ -493,7 +694,7 @@ func TestFableEscalationKeepsTheUnreadableCap(t *testing.T) {
 			}
 			break
 		}
-		wantModel(t, "audit", agentJobOf(t, w.Job), tempFableModel, "claude-sonnet-5-5")
+		wantModel(t, "audit", agentJobOf(t, w.Job), testFableModel, "claude-sonnet-5-5")
 		a.finish(w.Job.ID, "done", map[string]any{"answer": "Looks fine to me."}, "")
 		a.work()
 	}
@@ -522,11 +723,12 @@ func (a *apEnv) highStakesRound() int64 {
 }
 
 // The Claude reviewer of a high-stakes round is chosen and queued as Sonnet
-// and runs on Fable; no second one joins it.
-func TestFableEscalationRaisesAHighStakesReviewer(t *testing.T) {
+// and runs on the configured target; no second one joins it on the same family.
+func TestJobEscalationRaisesAHighStakesReviewer(t *testing.T) {
 	a, _ := auditAPEnv(t)
-	a.setClock(inFableWindow)
-	a.fableBox("auditbox", FeatureGatewayAudit)
+	a.setClock(inEscalationWindow)
+	enableFableEscalation(t, a.s, a.admin, nil)
+	a.escalationBox("auditbox", FeatureGatewayAudit)
 	round := a.highStakesRound()
 	for range 7 {
 		a.tick(10 * time.Minute)
@@ -536,21 +738,19 @@ func TestFableEscalationRaisesAHighStakesReviewer(t *testing.T) {
 	if err != nil || rv == nil || rv.JobID == nil {
 		t.Fatalf("reviewer %+v, %v", rv, err)
 	}
-	box := a.fableBox("auditbox", FeatureGatewayAudit)
+	box := a.escalationBox("auditbox", FeatureGatewayAudit)
 	j, in := a.claimAs(box)
 	for j.ID != *rv.JobID {
-		// The round's own audit holds its panel while it runs, and the
-		// reviewer's audit waits for it for a quarter hour (WP-2398).
 		a.tick(siblingPanelDeferWindow)
 		j, in = a.claimAs(box)
 	}
-	wantModel(t, "reviewer", in, tempFableModel, "sonnet")
+	wantModel(t, "reviewer", in, testFableModel, "sonnet")
 	if in.EscalatedReason != complexReviewer {
 		t.Errorf("reason %q", in.EscalatedReason)
 	}
 
-	// Another audit of the round keeps its own model: two by Fable would be
-	// the same review twice.
+	// Another audit of the round keeps its own model: two on the same escalated
+	// Claude family would be the same review twice.
 	other := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:claude", round), AuditQueued)
 	raw := mustJSON(AgentJob{CLI: "claude", Model: "opus", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexAudit})
 	claim := func() (in AgentJob) {
@@ -573,74 +773,81 @@ func TestFableEscalationRaisesAHighStakesReviewer(t *testing.T) {
 	}
 }
 
-// Fable's spending under the escalation counts in the day's check, and stays
-// out of the 28-day baseline that later days are judged by.
-func TestFableEscalationStaysOutOfTheBaseline(t *testing.T) {
-	l := newLiveEnv(t)
-	active := inFableWindow
-	l.setClock(active)
+// Spending under any claim-time Claude escalation counts in the day's check,
+// and stays out of the 28-day baseline that later days are judged by.
+func TestEscalationStaysOutOfTheBaseline(t *testing.T) {
+	for _, escalatedModel := range []string{testFableModel, "claude-opus-5-5"} {
+		t.Run(escalatedModel, func(t *testing.T) {
+			l := newLiveEnv(t)
+			active := inEscalationWindow
+			l.setClock(active)
 
-	// Insert one normal sonnet runner job, one temporarily escalated fable
-	// runner job, and a shared-session hour with both sonnet and escalated fable
-	// usage to verify:
-	// 1. Daily QuotaGuardCheck counts all automation spend accurately.
-	// 2. 28-day guardBaseline excludes temporary escalated Fable spend from
-	//    Sessions, HourMax/HourP95, SessionP50/P90, and Models (4613.2).
-	// 3. Usual-model (sonnet) spend in the same session-hour as an escalated
-	//    Fable job is NOT dropped from Baseline.Models (4613.8).
-	hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
-	sonnetIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "r1", Repo: "https://x.test/a/b.git"})
-	fableIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: tempFableModel, EscalatedFrom: "opus", EscalatedReason: "babysit strong rung", Prompt: "r2", Repo: "https://x.test/a/b.git"})
-	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.me.User.ID, JobAgent, "round 1", "claude", string(sonnetIn), "done", 600, babysitSource, `{"session_id":"sess-sonnet","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
-	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.me.User.ID, JobAgent, "round 2", "claude", string(fableIn), "done", 600, babysitSource, `{"session_id":"sess-fable","tokens":{"cost_usd":50}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
-	// Same session ("sess-shared") runs sonnet then escalated fable in the same hour.
-	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.me.User.ID, JobAgent, "shared 1", "claude", string(sonnetIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(5*time.Minute).UnixMilli())
-	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.me.User.ID, JobAgent, "shared 2", "claude", string(fableIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(10*time.Minute).UnixMilli(), hour.Add(10*time.Minute).UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
-	// usage_hours: 1M output on sonnet ($10) + 1M output on fable ($50) + shared ($10 sonnet + $50 fable).
-	l.exec(`INSERT INTO usage_hours(user_id, machine, hour, repo, model, kind, session, messages, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES
-		(?, 'box', ?, 'acme/app', 'claude-sonnet-5-5', 'main', 'sess-sonnet', 1, 0, 1000000, 0, 0, 0),
-		(?, 'box', ?, 'acme/app', 'claude-fable-5-2', 'main', 'sess-fable', 1, 0, 1000000, 0, 0, 0),
-		(?, 'box', ?, 'acme/app', 'claude-sonnet-5-5', 'main', 'sess-shared', 1, 0, 1000000, 0, 0, 0),
-		(?, 'box', ?, 'acme/app', 'claude-fable-5-2', 'main', 'sess-shared', 1, 0, 1000000, 0, 0, 0)`,
-		l.me.User.ID, hour.UnixMilli(), l.me.User.ID, hour.UnixMilli(), l.me.User.ID, hour.UnixMilli(), l.me.User.ID, hour.UnixMilli())
+			hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
+			sonnetIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "r1", Repo: "https://x.test/a/b.git"})
+			raisedIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: escalatedModel, EscalatedFrom: "sonnet", EscalatedReason: "babysit strong rung", Prompt: "r2", Repo: "https://x.test/a/b.git"})
+			l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				l.me.User.ID, JobAgent, "round 1", "claude", string(sonnetIn), "done", 600, babysitSource, `{"session_id":"sess-sonnet","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+			l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				l.me.User.ID, JobAgent, "round 2", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-raised","tokens":{"cost_usd":50}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
+			l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				l.me.User.ID, JobAgent, "shared 1", "claude", string(sonnetIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(5*time.Minute).UnixMilli())
+			l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				l.me.User.ID, JobAgent, "shared 2", "claude", string(raisedIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(10*time.Minute).UnixMilli(), hour.Add(10*time.Minute).UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
 
-	// Daily check still records total spend ($120 = $20 sonnet + $100 fable).
-	chk, err := l.s.quotaGuardCheck(l.ctx, l.me.User.ID, hour, hour.Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if chk.AutomationUSD < 119.9 || chk.AutomationUSD > 120.1 {
-		t.Fatalf("daily check AutomationUSD = %v, want 120", chk.AutomationUSD)
-	}
+			book, _, err := l.s.loadPrices(l.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outTokens := func(model string, usd float64) int64 {
+				p, ok := book.find(model)
+				if !ok {
+					t.Fatalf("no price for %s", model)
+				}
+				return int64(math.Round(usd / p.Cost(0, 1_000_000, 0, 0, 0) * 1_000_000))
+			}
+			sonnetOut := outTokens("claude-sonnet-5-5", 10)
+			raisedOut := outTokens(escalatedModel, 50)
+			l.exec(`INSERT INTO usage_hours(user_id, machine, hour, repo, model, kind, session, messages, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES
+				(?, 'box', ?, 'acme/app', 'claude-sonnet-5-5', 'main', 'sess-sonnet', 1, 0, ?, 0, 0, 0),
+				(?, 'box', ?, 'acme/app', ?, 'main', 'sess-raised', 1, 0, ?, 0, 0, 0),
+				(?, 'box', ?, 'acme/app', 'claude-sonnet-5-5', 'main', 'sess-shared', 1, 0, ?, 0, 0, 0),
+				(?, 'box', ?, 'acme/app', ?, 'main', 'sess-shared', 1, 0, ?, 0, 0, 0)`,
+				l.me.User.ID, hour.UnixMilli(), sonnetOut,
+				l.me.User.ID, hour.UnixMilli(), escalatedModel, raisedOut,
+				l.me.User.ID, hour.UnixMilli(), sonnetOut,
+				l.me.User.ID, hour.UnixMilli(), escalatedModel, raisedOut)
 
-	// 28-day guardBaseline excludes escalated Fable spend ($100) while keeping both Sonnet runs ($20).
-	bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bl.HourMax < 19.9 || bl.HourMax > 20.1 {
-		t.Fatalf("baseline HourMax = %v, want 20 (escalated fable spend must not inflate baseline)", bl.HourMax)
-	}
-	if bl.Sessions != 2 {
-		t.Fatalf("baseline Sessions = %d, want 2 non-escalated sonnet sessions (bl=%+v)", bl.Sessions, bl)
-	}
-	if _, polluted := bl.Models[tempFableModel]; polluted {
-		t.Fatalf("temporarily escalated fable job polluted baseline models: %+v", bl.Models)
-	}
-	if share := bl.Models["claude-sonnet-5-5"]; share != 1 {
-		t.Fatalf("baseline sonnet share = %v, want 1 (models=%+v)", share, bl.Models)
+			chk, err := l.s.quotaGuardCheck(l.ctx, l.me.User.ID, hour, hour.Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if chk.AutomationUSD < 119.9 || chk.AutomationUSD > 120.1 {
+				t.Fatalf("daily check AutomationUSD = %v, want 120", chk.AutomationUSD)
+			}
+
+			bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bl.HourMax < 19.9 || bl.HourMax > 20.1 {
+				t.Fatalf("baseline HourMax = %v, want 20", bl.HourMax)
+			}
+			if bl.Sessions != 2 {
+				t.Fatalf("baseline Sessions = %d, want 2 (bl=%+v)", bl.Sessions, bl)
+			}
+			if _, polluted := bl.Models[escalatedModel]; polluted {
+				t.Fatalf("escalated model %s polluted baseline models: %+v", escalatedModel, bl.Models)
+			}
+			if share := bl.Models["claude-sonnet-5-5"]; share != 1 {
+				t.Fatalf("baseline sonnet share = %v, want 1 (models=%+v)", share, bl.Models)
+			}
+		})
 	}
 }
 
-// Of an escalated job only what its main driver spent on Fable stays out of the
-// baseline: its Haiku helpers' spend is usual, whether the sessions' hours
-// carry it or only the job's reported cost does, and so is what the hours
-// leave over of it.
-func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
+// Of an escalated job only what its main driver spent on the escalated model
+// stays out of the baseline: its Haiku helpers' spend is usual.
+func TestEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
 	const (
 		fableRow  = "claude-fable-5-2"
 		haikuRow  = "claude-haiku-5-5"
@@ -671,17 +878,12 @@ func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
 		"part of the helpers'":        {jobs: []job{audit}, rows: []row{{"main", fableRow, 50}, {"h1", haikuRow, 4}}, all: 56, usual: 6, sessions: 1, models: map[string]float64{haikuRow: 1}},
 		"all the hours":               {jobs: []job{audit}, rows: []row{{"main", fableRow, 50}, {"h1", haikuRow, 6}}, all: 56, usual: 6, sessions: 1, models: map[string]float64{haikuRow: 1}},
 		"an audit that wasn't raised": {jobs: []job{{result: audit.result}}, all: 56, usual: 56},
-		// The hour counts under the later job; its Fable rows are the raised one's.
 		"then the usual model in the same session": {jobs: []job{
 			{raised: true, result: `{"session_id":"main","tokens":{"cost_usd":50}}`},
 			{after: 20 * time.Minute, result: `{"session_id":"main","tokens":{"cost_usd":10}}`},
 		}, rows: []row{{"main", fableRow, 50}, {"main", sonnetRow, 10}}, all: 60, usual: 10, sessions: 1, models: map[string]float64{sonnetRow: 1}},
-		// Fable in an hour no raised job of the session ran in is the person's
-		// own choice, whichever side of the raised job it falls on.
 		"Fable before the raised job": {jobs: []job{{raised: true, after: 90 * time.Minute, result: mainOnly}},
 			rows: []row{{"main", fableRow, 20}}, all: 20, usual: 20, sessions: 1, models: map[string]float64{fableRow: 1}},
-		// The hour's own check reads no job that ended before it, so it doesn't
-		// take the session for a job's at all.
 		"Fable after the raised job": {jobs: []job{{raised: true, after: -90 * time.Minute, result: mainOnly}},
 			rows: []row{{"main", fableRow, 20}}, all: 0, usual: 20, sessions: 1, models: map[string]float64{fableRow: 1}},
 		"Fable after a raised job that ended on the hour": {jobs: []job{{raised: true, after: -10 * time.Minute, result: mainOnly}},
@@ -693,12 +895,12 @@ func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := newLiveEnv(t)
-			l.setClock(inFableWindow)
-			hour := inFableWindow.Add(-2 * time.Hour).Truncate(time.Hour)
+			l.setClock(inEscalationWindow)
+			hour := inEscalationWindow.Add(-2 * time.Hour).Truncate(time.Hour)
 			for _, j := range tc.jobs {
 				in := AgentJob{CLI: "claude", Model: "sonnet", Prompt: "r", Repo: "https://x.test/a/b.git"}
 				if j.raised {
-					in.Model, in.EscalatedFrom, in.EscalatedReason = tempFableModel, "sonnet", complexAudit
+					in.Model, in.EscalatedFrom, in.EscalatedReason = testFableModel, "sonnet", complexAudit
 				}
 				at := hour.Add(j.after)
 				l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -724,7 +926,7 @@ func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
 			if math.Abs(chk.AutomationUSD-tc.all) > 0.02 {
 				t.Errorf("the day's check counts $%v, want $%v", chk.AutomationUSD, tc.all)
 			}
-			bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, inFableWindow)
+			bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, inEscalationWindow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -741,9 +943,9 @@ func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
 	}
 }
 
-// Only an agent's own error says Fable couldn't be had: a runner's failure
-// that names the model, or an agent's overload, doesn't.
-func TestFableRefusedReadsTheAgentsError(t *testing.T) {
+// Only an agent's own error says an escalated model couldn't be had: a
+// runner's failure that names the model, or an agent's overload, doesn't.
+func TestEscalationRefusedReadsTheAgentsError(t *testing.T) {
 	for msg, want := range map[string]bool{
 		"claude reported an error: You've hit your weekly limit · resets Dec 24, 5pm (UTC)":                        true,
 		"claude reported an error: There's an issue with the selected model (claude-fable-5-2). It may not exist.": true,
@@ -752,25 +954,25 @@ func TestFableRefusedReadsTheAgentsError(t *testing.T) {
 		"the runner can't run claude --model claude-fable-5-2: You've hit your limit":                              false,
 		"claude reported an error: claude --model claude-fable-5-2 exited with status 1":                           false,
 	} {
-		if got := fableRefused(msg); got != want {
-			t.Errorf("fableRefused(%q) = %v, want %v", msg, got, want)
+		if got := escalationRefused(msg, claudeCLI, testFableModel); got != want {
+			t.Errorf("escalationRefused(%q) = %v, want %v", msg, got, want)
 		}
 	}
 }
 
-// Before Saturday 18:00 Europe/Madrid (2026-12-19T17:00:00Z, WP-2500),
-// complex Claude runner jobs must never escalate to Fable: they escalate to
-// Antigravity Gemini 4 Neon when the claiming runner has Antigravity ready,
-// and stay on Sonnet otherwise (or after a Neon refusal / sibling Gemini audit).
-func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
-	preReset := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+// Cross-CLI escalation (e.g. Antigravity Gemini 4 Neon) updates job CLI,
+// checks runner readiness, respects per-family sibling deduplication, backs off
+// on refusal, and preserves confinement for non-audit jobs.
+func TestCrossCLIEscalationToNeon(t *testing.T) {
+	now := inEscalationWindow
 
 	t.Run("strong babysit round escalates to Neon and updates job cli", func(t *testing.T) {
-		be := fableBabysit(t, preReset, "")
+		be := escalationBabysit(t, now, "")
+		enableNeonEscalation(t, be.s, be.admin, nil)
 		be.finish(be.jobs()[0], false)
-		box := be.fableBox("laptop")
+		box := be.escalationBox("laptop")
 		claim, in := be.claimAs(box)
-		wantModel(t, "strong round pre-reset", in, assessorModel, babysitModel)
+		wantModel(t, "strong round on neon", in, assessorModel, babysitModel)
 		if in.CLI != assessorCLI || in.Effort != assessorEffort {
 			t.Fatalf("strong round cli/effort = %q/%q, want %q/%q", in.CLI, in.Effort, assessorCLI, assessorEffort)
 		}
@@ -788,8 +990,9 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		}
 	})
 
-	t.Run("claude-only runner stays on sonnet never fable", func(t *testing.T) {
-		be := fableBabysit(t, preReset, "")
+	t.Run("claude-only runner stays on sonnet", func(t *testing.T) {
+		be := escalationBabysit(t, now, "")
+		enableNeonEscalation(t, be.s, be.admin, nil)
 		be.finish(be.jobs()[0], false)
 		yes := true
 		claudeOnly := be.runner(be.admin, "claude-only", func(r *RunnerRegistration) {
@@ -797,22 +1000,23 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 			r.Features = []string{FeatureConfine, FeatureAudit, FeatureEscalatedModel}
 		})
 		_, in := be.claimAs(claudeOnly)
-		wantModel(t, "claude-only pre-reset", in, babysitModel, "")
+		wantModel(t, "claude-only runner", in, babysitModel, "")
 		if in.CLI != claudeCLI {
 			t.Fatalf("cli = %q, want %q", in.CLI, claudeCLI)
 		}
 	})
 
-	t.Run("neon refusal backs off to sonnet never fable", func(t *testing.T) {
+	t.Run("neon refusal backs off to sonnet", func(t *testing.T) {
 		for name, errMsg := range map[string]string{
 			"usage limit":                 "antigravity reported an error: You've hit your usage limit",
 			"model gone":                  "antigravity reported an error: model not found: gemini-4-neon-high",
 			"model name before not found": "antigravity reported an error: model gemini-4-neon-high not found",
 		} {
 			t.Run(name, func(t *testing.T) {
-				be := fableBabysit(t, preReset, "")
+				be := escalationBabysit(t, now, "")
+				enableNeonEscalation(t, be.s, be.admin, nil)
 				be.finish(be.jobs()[0], false)
-				box := be.fableBox("laptop")
+				box := be.escalationBox("laptop")
 				claim, in := be.claimAs(box)
 				wantModel(t, "first attempt", in, assessorModel, babysitModel)
 				if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, claim.ID, RunnerFinish{
@@ -832,19 +1036,16 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 	})
 
 	t.Run("assessor antigravity limit suppresses neon and preserves later limit", func(t *testing.T) {
-		be := fableBabysit(t, preReset, "")
+		be := escalationBabysit(t, now, "")
+		enableNeonEscalation(t, be.s, be.admin, nil)
 		be.finish(be.jobs()[0], false)
-		box := be.fableBox("laptop")
-		// Record an active future Antigravity limit on the babysit (e.g. from an assessor round).
-		later := preReset.Add(2 * time.Hour).UnixMilli()
+		box := be.escalationBox("laptop")
+		later := now.Add(2 * time.Hour).UnixMilli()
 		b := be.babysit()
 		if _, err := be.s.db.W.Exec(`UPDATE babysits SET cli_limits = ? WHERE id = ?`,
-			fmt.Sprintf(`{%q:{"until":%d,"at":%d}}`, assessorCLI, later, preReset.UnixMilli()), b.ID); err != nil {
+			fmt.Sprintf(`{%q:{"until":%d,"at":%d}}`, assessorCLI, later, now.UnixMilli()), b.ID); err != nil {
 			t.Fatal(err)
 		}
-		// Claim strong round (escalates to Neon because no failed antigravity job exists yet),
-		// then fail it with a Neon model-gone error: uncountLimitedRound must NOT clobber the
-		// existing later antigravity limit back to now.
 		claim, in := be.claimAs(box)
 		wantModel(t, "strong round on neon", in, assessorModel, babysitModel)
 		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, claim.ID, RunnerFinish{
@@ -865,17 +1066,16 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		if limits[assessorCLI].Until != later {
 			t.Fatalf("antigravity cli_limits.Until = %d, want preserved %d", limits[assessorCLI].Until, later)
 		}
-		// Separately, a non-escalated failed antigravity assessor job hitting a usage limit
-		// must also suppress Neon escalation for that owner.
-		be2 := fableBabysit(t, preReset, "")
+		be2 := escalationBabysit(t, now, "")
+		enableNeonEscalation(t, be2.s, be2.admin, nil)
 		be2.finish(be2.jobs()[0], false)
 		if _, err := be2.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, error, timeout, source, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 			be2.admin.User.ID, JobAgent, "assessor", assessorCLI, mustJSON(AgentJob{CLI: assessorCLI, Model: assessorModel, Prompt: "assess", Repo: "https://x.test/a/b.git"}),
 			"failed", "antigravity reported an error: You've hit your usage limit", 600, "babysit",
-			preReset.Add(-5*time.Minute).UnixMilli(), preReset.Add(-5*time.Minute).UnixMilli(), preReset.Add(-time.Minute).UnixMilli()); err != nil {
+			now.Add(-5*time.Minute).UnixMilli(), now.Add(-5*time.Minute).UnixMilli(), now.Add(-time.Minute).UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		_, in2 := be2.claimAs(be2.fableBox("laptop"))
+		_, in2 := be2.claimAs(be2.escalationBox("laptop"))
 		wantModel(t, "after assessor antigravity limit", in2, babysitModel, "")
 		if in2.CLI != claudeCLI {
 			t.Fatalf("cli after assessor limit = %q, want %q", in2.CLI, claudeCLI)
@@ -884,8 +1084,9 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 
 	t.Run("high-stakes audit clears confine on Neon and respects model-family sibling rules", func(t *testing.T) {
 		a, _ := auditAPEnv(t)
-		a.setClock(preReset)
-		a.fableBox("auditbox", FeatureGatewayAudit)
+		a.setClock(now)
+		enableNeonEscalation(t, a.s, a.admin, nil)
+		a.escalationBox("auditbox", FeatureGatewayAudit)
 		round := a.highStakesRound()
 		for range 7 {
 			a.tick(10 * time.Minute)
@@ -895,7 +1096,6 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		if err != nil || rv == nil || rv.JobID == nil {
 			t.Fatalf("reviewer %+v, %v", rv, err)
 		}
-		// Verify the queued Claude audit originally had Confine=true before Neon escalation.
 		var queuedRaw string
 		if err := a.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *rv.JobID).Scan(&queuedRaw); err != nil {
 			t.Fatal(err)
@@ -907,13 +1107,13 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		if !queued.Confine {
 			t.Fatalf("queued claude audit Confine = false, want true")
 		}
-		box := a.fableBox("auditbox", FeatureGatewayAudit)
+		box := a.escalationBox("auditbox", FeatureGatewayAudit)
 		j, in := a.claimAs(box)
 		for j.ID != *rv.JobID {
 			a.tick(siblingPanelDeferWindow)
 			j, in = a.claimAs(box)
 		}
-		wantModel(t, "pre-reset reviewer", in, assessorModel, "sonnet")
+		wantModel(t, "reviewer on neon", in, assessorModel, "sonnet")
 		if in.CLI != assessorCLI {
 			t.Fatalf("audit cli = %q, want %q", in.CLI, assessorCLI)
 		}
@@ -929,34 +1129,33 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 			t.Fatalf("auditEscalation = %q, want %q", gotName, wantName)
 		}
 
-		// Pre-reset Neon sibling does NOT block post-reset Fable escalation (roundHasFable).
+		// Neon sibling does NOT block Claude-family escalation.
 		other := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:claude", round), AuditQueued)
 		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
-			taken, err := a.s.roundHasFable(a.ctx, tx, other)
+			taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, other, claudeCLI, "fable")
 			if err != nil {
 				return err
 			}
 			if taken {
-				t.Fatalf("roundHasFable = true for a Neon-escalated sibling, want false")
+				t.Fatalf("roundHasEscalatedOrFamily(claude, fable) = true for a Neon-escalated sibling, want false")
 			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 
-		// Isolate roundHasEscalatedOrFamily("gemini") without any escalated_from sibling:
 		// 1) A non-escalated non-Gemini sibling (claude) does NOT block Neon escalation.
 		freshRound := round + 100
 		_, targetKey1, _ := roundAuditKeys(freshRound)
 		claudeSib := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:claude", freshRound), AuditRunning)
 		a.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 			a.admin.User.ID, JobAudit, "claude sib", claudeCLI, mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git"}),
-			"running", 600, auditSource, claudeSib, preReset.UnixMilli())
+			"running", 600, auditSource, claudeSib, now.UnixMilli())
 		target := a.copyAudit(rv.ID, targetKey1, AuditQueued)
 		raw := mustJSON(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexAudit, Confine: true})
 		var firstJobID int64
 		if err := a.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
-			a.admin.User.ID, JobAudit, "target", claudeCLI, raw, "running", 600, auditSource, target, preReset.UnixMilli()).Scan(&firstJobID); err != nil {
+			a.admin.User.ID, JobAudit, "target", claudeCLI, raw, "running", 600, auditSource, target, now.UnixMilli()).Scan(&firstJobID); err != nil {
 			t.Fatal(err)
 		}
 		var gotFirst AgentJob
@@ -976,17 +1175,17 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 			t.Fatalf("non-gemini sibling cli=%q confine=%v, want %q/false", gotFirstCLI, gotFirst.Confine, assessorCLI)
 		}
 
-		// 2) A non-escalated Gemini/Antigravity sibling DOES block Neon escalation via the family='gemini' clause.
+		// 2) A non-escalated Gemini/Antigravity sibling DOES block Neon escalation.
 		freshRound2 := round + 200
 		_, targetKey2, _ := roundAuditKeys(freshRound2)
 		gemSib := a.copyAudit(rv.ID, fmt.Sprintf("review-round:%d:family:gemini", freshRound2), AuditRunning)
 		a.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 			a.admin.User.ID, JobAudit, "gemini sib", assessorCLI, mustJSON(AgentJob{CLI: assessorCLI, Model: assessorModel, Prompt: "hi", Repo: "https://git.example.com/a/b.git"}),
-			"running", 600, auditSource, gemSib, preReset.UnixMilli())
+			"running", 600, auditSource, gemSib, now.UnixMilli())
 		target2 := a.copyAudit(rv.ID, targetKey2, AuditQueued)
 		var secondJobID int64
 		if err := a.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
-			a.admin.User.ID, JobAudit, "target2", claudeCLI, raw, "running", 600, auditSource, target2, preReset.UnixMilli()).Scan(&secondJobID); err != nil {
+			a.admin.User.ID, JobAudit, "target2", claudeCLI, raw, "running", 600, auditSource, target2, now.UnixMilli()).Scan(&secondJobID); err != nil {
 			t.Fatal(err)
 		}
 		var gotSecond AgentJob
@@ -1006,8 +1205,7 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 			t.Fatalf("non-escalated gemini sibling cli = %q, want %q", gotSecondCLI, claudeCLI)
 		}
 
-		// 3) A gateway sibling identified only by code_audits.model or code_audits.target_family
-		//    also blocks Neon escalation (confirming a.model and a.target_family in the join).
+		// 3) A gateway sibling identified by code_audits.model or code_audits.target_family blocks Neon escalation.
 		for name, upd := range map[string]string{
 			"code_audits.model":         `UPDATE code_audits SET model = 'gateway/gemini-4-flash', target_family = '' WHERE id = ?`,
 			"code_audits.target_family": `UPDATE code_audits SET model = '', target_family = 'gemini' WHERE id = ?`,
@@ -1021,10 +1219,10 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 			a.exec(upd, gwSib)
 			a.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 				a.admin.User.ID, JobAudit, "gw sib", GatewayCLI, mustJSON(AgentJob{CLI: GatewayCLI, Model: "audit", Prompt: "hi", Repo: "https://git.example.com/a/b.git"}),
-				"done", 600, auditSource, gwSib, preReset.UnixMilli())
+				"done", 600, auditSource, gwSib, now.UnixMilli())
 			target3 := a.copyAudit(rv.ID, targetKey3, AuditQueued)
 			if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
-				taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, target3, "gemini")
+				taken, err := a.s.roundHasEscalatedOrFamily(a.ctx, tx, target3, assessorCLI, "gemini")
 				if err != nil {
 					return err
 				}
@@ -1040,10 +1238,11 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 
 	t.Run("antigravity read-only guard refusal falls back to sonnet and backs off neon", func(t *testing.T) {
 		a := newAgentEnv(t)
-		a.setClock(preReset)
-		a.box = a.fableBox("box")
+		a.setClock(now)
+		enableNeonEscalation(t, a.s, a.admin, nil)
+		a.box = a.escalationBox("box")
 		sonnet := AgentModel{CLI: "claude", Model: "sonnet"}
-		id := a.fableAudit("feat", trustedAuditBar, "", sonnet)
+		id := a.escalationAudit("feat", trustedAuditBar, "", sonnet)
 		j, in := a.claimAs(a.box)
 		wantModel(t, "first audit on neon", in, assessorModel, "sonnet")
 		if in.CLI != assessorCLI || in.Confine {
@@ -1052,7 +1251,6 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 		a.finish(j.ID, "failed", nil, "antigravity can't run a read-only job here: wp's Antigravity hooks, which keep it from writing, aren't installed or are out of date: run wp hook antigravity")
 		a.work()
 
-		// The audit must retry immediately on Sonnet rather than failing.
 		again, retryIn := a.claimAs(a.box)
 		wantModel(t, "audit retried on sonnet", retryIn, "sonnet", "")
 		if retryIn.CLI != claudeCLI {
@@ -1068,9 +1266,7 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 			t.Fatalf("audit %s by %q, attempts %+v", got.Status, got.Model, got.Attempts)
 		}
 
-		// Subsequent high-stakes audit for the same owner stays on Sonnet while
-		// the runner-side read-guard refusal backoff holds.
-		id2 := a.fableAudit("feat2", trustedAuditBar, "", sonnet)
+		id2 := a.escalationAudit("feat2", trustedAuditBar, "", sonnet)
 		j2, in2 := a.claimAs(a.box)
 		wantModel(t, "subsequent audit during neon backoff", in2, "sonnet", "")
 		if in2.CLI != claudeCLI {
@@ -1085,9 +1281,10 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 
 	t.Run("non-audit confined job stays on claude", func(t *testing.T) {
 		e := newEnv(t)
-		e.setClock(preReset)
-		box := e.fableBox("box")
-		target := escalationTarget{name: "neon", cli: assessorCLI, model: assessorModel, effort: assessorEffort, family: "gemini", until: tempFableStart}
+		e.setClock(now)
+		enableNeonEscalation(t, e.s, e.admin, nil)
+		box := e.escalationBox("box")
+		target := escalationTarget{cli: assessorCLI, model: assessorModel, effort: assessorEffort, family: "gemini"}
 		for name, tc := range map[string]struct {
 			kind    string
 			confine bool
@@ -1100,7 +1297,7 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 				raw := mustJSON(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "hi", Repo: "https://git.example.com/a/b.git", Complex: complexStrongRound, Confine: tc.confine})
 				var jobID int64
 				if err := e.s.db.W.QueryRow(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, created_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`,
-					e.admin.User.ID, tc.kind, name, claudeCLI, raw, "running", 600, babysitSource, preReset.UnixMilli()).Scan(&jobID); err != nil {
+					e.admin.User.ID, tc.kind, name, claudeCLI, raw, "running", 600, babysitSource, now.UnixMilli()).Scan(&jobID); err != nil {
 					t.Fatal(err)
 				}
 				var got AgentJob
@@ -1119,8 +1316,6 @@ func TestPreResetEscalatesToNeonNeverFable(t *testing.T) {
 				if gotCLI != claudeCLI || got.Confine != tc.confine {
 					t.Fatalf("%s escalateClaim cli=%q confine=%v, want %q/%v", name, gotCLI, got.Confine, claudeCLI, tc.confine)
 				}
-				// applyEscalation itself also enforces confinement derived from reviewCLIs
-				// so a direct call cannot set a non-confined CLI on a confined non-audit job.
 				var direct AgentJob
 				var directCLI string
 				if err := e.s.write(e.ctx, SystemActor(), func(tx *tx) error {

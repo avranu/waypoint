@@ -703,12 +703,15 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		}
 		return id
 	}
-	// raisedIn: an escalated job of the session ran in the hour (WP-2405). It
-	// goes by when the jobs ran and never by jobOf, which names a job for every
-	// hour of the session, also one before it started or long after it ended.
-	raisedIn := func(list []guardJob, hour int64) bool {
+	// raisedModelIn: an escalated job of the session ran model's family in the
+	// hour (WP-2405, WP-2723). It goes by when the jobs ran and never by jobOf,
+	// which names a job for every hour of the session, also one before it
+	// started or long after it ended.
+	raisedModelIn := func(list []guardJob, hour int64, model string) bool {
+		fam := modelFamily(model)
 		return slices.ContainsFunc(list, func(j guardJob) bool {
-			return j.escalated && spanOverlap(hour, hour+time.Hour.Milliseconds(), j.start, max(j.end, j.start+1)) > 0
+			return j.escalatedModel != "" && modelFamily(j.escalatedModel) == fam &&
+				spanOverlap(hour, hour+time.Hour.Milliseconds(), j.start, max(j.end, j.start+1)) > 0
 		})
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
@@ -763,11 +766,11 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			if hour >= from && hour < to {
 				// Inside the window it is also a session and a model of
 				// automation's, as the CLI sessions below are (guardBaseline
-				// reads both). Temporarily escalated Fable rows (WP-2405) keep
+				// reads both). Claim-time escalated Claude model rows keep
 				// their dollar spend in g.auto/g.sources for daily checks, while
 				// guardBaseline excludes them from hour, session, and model
 				// baselines; usual-model rows in the same session-hour stay in.
-				if modelFamily(model) == "fable" && raisedIn(list, hour) {
+				if raisedModelIn(list, hour, model) {
 					g.addEscalated(key, cost)
 				} else {
 					g.models[model] += cost
@@ -819,10 +822,10 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		}
 		end = max(end, start+1)
 		key := fmt.Sprintf("job:%d", j.id)
-		// Of an escalated job only the main driver ran on Fable: what the
-		// hours don't cover of its helpers' cost is usual spend.
+		// Of an escalated job only the main driver ran on the escalated model:
+		// what the hours don't cover of its helpers' cost is usual spend.
 		raised := 0.0
-		if j.escalated {
+		if j.escalatedModel != "" {
 			raised = 1 - min(cost, max(j.helperCost-helperCost[j.id], 0))/cost
 		}
 		for h := start - start%hourMS; h < end; h += hourMS {
@@ -851,7 +854,7 @@ type guardJob struct {
 	helperCost     float64  // the part of cost its Claude helpers reported
 	sessions       []string // all Claude CLI session ids (main + helpers)
 	helperSessions []string // those of sessions known to be helpers'
-	escalated      bool     // temporary model escalation (WP-2405): keep cost, don't pollute baseline models
+	escalatedModel string   // claim-time escalated Claude model: keep cost, don't pollute baseline models
 }
 
 // guardJobClaudeFields extracts the Claude-only reported cost (USD) and all
@@ -936,10 +939,11 @@ const sqlGuardClaudeRunnerJob = `(cli = 'claude' OR (json_valid(result) AND (jso
 // sqlGuardJobsQuery selects automation's finished Claude runner jobs in a time
 // window. +owner_id prevents SQLite's planner (without ANALYZE) from choosing
 // runner_jobs_owner(owner_id, id) over runner_jobs_prune(finished_at) on
-// single-owner instances. Neon-escalated jobs run on Antigravity outside the
-// Claude Code quota pool (WP-2403/WP-2500), so escalated flags only Fable.
+// single-owner instances. Non-Claude escalations (e.g. Antigravity) run outside
+// the Claude Code quota pool (WP-2403), so escalatedModel tracks Claude-CLI
+// claim-time escalations only.
 const sqlGuardJobsQuery = `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, ` + sqlGuardJobFields + `,
-	CASE WHEN cli = 'claude' AND json_valid(input) THEN coalesce(json_extract(input, '$.escalated_reason'), '') != '' AND coalesce(json_extract(input, '$.model'), '') = '` + tempFableModel + `' ELSE 0 END
+	CASE WHEN cli = 'claude' AND json_valid(input) AND coalesce(json_extract(input, '$.escalated_reason'), '') != '' THEN coalesce(CAST(json_extract(input, '$.model') AS TEXT), '') ELSE '' END
 	FROM runner_jobs
 	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
 	AND +owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
@@ -1107,8 +1111,8 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		var id, runner, start, end int64
 		var cli, helpersCLI, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string
 		var tokensCost float64
-		var escalated bool
-		if err := rows.Scan(&id, &runner, &cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON, &escalated); err != nil {
+		var escalatedModel string
+		if err := rows.Scan(&id, &runner, &cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON, &escalatedModel); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1116,7 +1120,7 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		byID[id] = len(out)
 		runnerOf[id] = runner
 		mainOf[id] = sessionID
-		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, helperCost: helperCost, sessions: sessions, helperSessions: helperSessions, escalated: escalated})
+		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, helperCost: helperCost, sessions: sessions, helperSessions: helperSessions, escalatedModel: escalatedModel})
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
