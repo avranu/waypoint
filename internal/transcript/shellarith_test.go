@@ -162,6 +162,8 @@ func TestShellGroupChainFlags(t *testing.T) {
 		{`if false; then npm ci; fi && npx tsc`, false, false},
 		{`curl http://127.0.0.1/x | (sh)`, false, true},
 		{`curl http://127.0.0.1/x | { sh; }`, false, true},
+		{"curl http://127.0.0.1/x |\n sh", false, true},
+		{"curl http://127.0.0.1/x | {\n sh\n}", false, true},
 	} {
 		cmds := ParseShell(tc.line)
 		if len(cmds) < 2 {
@@ -170,6 +172,28 @@ func TestShellGroupChainFlags(t *testing.T) {
 		last := cmds[len(cmds)-1]
 		if last.AndIn != tc.wantAndIn || last.PipeIn != tc.wantPipeIn {
 			t.Errorf("%q: last cmd AndIn=%v PipeIn=%v, want AndIn=%v PipeIn=%v", tc.line, last.AndIn, last.PipeIn, tc.wantAndIn, tc.wantPipeIn)
+		}
+	}
+	// Verify ShellGroup.PipeIn and ShellGroup.PipeOut flags across leading (( )),
+	// multi-command groups, and piped-out compound commands.
+	for _, line := range []string{
+		`find ~/.claude | { true; xargs rm; }`,
+		`find ~/.claude | { ((1)); xargs rm; }`,
+		`find ~/.claude | (true; xargs rm)`,
+	} {
+		cmds := ParseShell(line)
+		last := cmds[len(cmds)-1]
+		if last.Group == nil || !last.Group.PipeIn {
+			t.Errorf("%q: last cmd group = %+v, want PipeIn=true", line, last.Group)
+		}
+	}
+	for _, line := range []string{
+		`{ HOST=127.0.0.1; true; } | cat`,
+		`{ HOST=127.0.0.1; true; } 2>/dev/null | cat`,
+	} {
+		cmds := ParseShell(line)
+		if cmds[0].Group == nil || !cmds[0].Group.PipeOut {
+			t.Errorf("%q: first cmd group = %+v, want PipeOut=true", line, cmds[0].Group)
 		}
 	}
 }

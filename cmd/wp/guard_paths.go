@@ -495,6 +495,11 @@ func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown b
 			}
 			name, rest := inner[:k], inner[k:]
 			if name != "" {
+				if strings.HasPrefix(rest, "[") {
+					if closeIdx := strings.IndexByte(rest, ']'); closeIdx >= 0 {
+						rest = rest[closeIdx+1:]
+					}
+				}
 				val, ok := lookup(name)
 				switch {
 				case rest == "":

@@ -45,6 +45,8 @@ type ShellCmd struct {
 type ShellGroup struct {
 	Parent   *ShellGroup
 	Subshell bool // true for ( ), whose cd and variables end with it
+	PipeIn   bool // true when the group is entered via | or |&
+	PipeOut  bool // true when the group's stdout is piped via | or |&
 	depth    int
 }
 
@@ -160,30 +162,36 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		listStart int
 		outStart  int
 		outer     *ShellGroup
+		group     *ShellGroup
 	}
 	var stack []openGroup
 	var grp *ShellGroup
 	math := false        // a (( )) command was read, which cur holds no word of
 	closedGroup := false // a ( ) or { } group just closed, so && / | after it still chains
 	closedPipe := false  // any compound command just closed, so | after it still chains
-	cut := false         // a (( )) not joined by && stands between cur and the command before
+	var closedObj *ShellGroup
+	cut := false // a (( )) not joined by && stands between cur and the command before
 	hasPending := func() bool {
 		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || math
 	}
 	pushGroup := func(kind byte, subshell bool) {
-		stack = append(stack, openGroup{
-			kind:      kind,
-			listStart: listStart,
-			outStart:  len(out),
-			outer:     grp,
-		})
+		outerGrp := grp
 		if grp == nil || grp.depth < shellMaxGroups {
 			d := 0
 			if grp != nil {
 				d = grp.depth
 			}
-			grp = &ShellGroup{Parent: grp, Subshell: subshell, depth: d + 1}
+			grp = &ShellGroup{Parent: grp, Subshell: subshell, PipeIn: pipe, depth: d + 1}
+		} else if pipe {
+			grp.PipeIn = true
 		}
+		stack = append(stack, openGroup{
+			kind:      kind,
+			listStart: listStart,
+			outStart:  len(out),
+			outer:     outerGrp,
+			group:     grp,
+		})
 		listStart = len(out)
 	}
 	popGroup := func(kind byte) bool {
@@ -212,6 +220,11 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		hasOut := len(out) > g0.outStart
 		closedPipe = hasOut
 		closedGroup = hasOut && (kind == '(' || kind == '{')
+		if hasOut {
+			closedObj = g0.group
+		} else {
+			closedObj = nil
+		}
 		return true
 	}
 	flush := func(nextPipe bool) bool {
@@ -220,19 +233,28 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
 			groupRedir := closedGroup && len(cur.Words) == 0
 			pipeRedir := closedPipe && len(cur.Words) == 0
+			if pipeRedir && nextPipe && closedObj != nil {
+				closedObj.PipeOut = true
+			}
 			cur.PipeIn = pipe || (pipeRedir && nextPipe)
 			cur.AndIn = (and || groupRedir) && !cut
 			cur.Group, cur.InLoop = grp, p.looped
 			out = append(out, cur)
-			pipe, and, cut, closedGroup, closedPipe, added = nextPipe, false, false, false, false, true
+			pipe, and, cut, closedGroup, closedPipe, closedObj, added = nextPipe, false, false, false, false, nil, true
 		} else if math {
 			// && and | follow it as any command; the && before it ends here.
 			cut = cut || !and && len(out) > 0
-			pipe, and, closedGroup, closedPipe, added = nextPipe, false, false, false, true
+			pipe, and, closedGroup, closedPipe, closedObj, added = nextPipe, false, false, false, nil, true
 		} else if closedGroup {
-			pipe, and, closedGroup, closedPipe, added = nextPipe, false, false, false, true
+			if nextPipe && closedObj != nil {
+				closedObj.PipeOut = true
+			}
+			pipe, and, closedGroup, closedPipe, closedObj, added = nextPipe, false, false, false, nil, true
 		} else if closedPipe {
-			pipe, and, closedPipe = nextPipe, false, false
+			if nextPipe && closedObj != nil {
+				closedObj.PipeOut = true
+			}
+			pipe, and, closedPipe, closedObj = nextPipe, false, false, nil
 		} else if !nextPipe {
 			pipe = false
 		}
@@ -253,7 +275,9 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			p.i += 2 // a line continued: no word of its own
 		case c == '\n':
 			p.i++
-			flush(false)
+			if hasPending() || closedGroup || closedPipe {
+				flush(false)
+			}
 			listStart = len(out)
 			p.readHeredocs()
 		case c == '#':
