@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,7 +27,7 @@ func TestTrustBoundaryP2_PrePushDoesNotRunPRHeadScript(t *testing.T) {
 	gitOut(t, remote, "commit", "-q", "-m", "Malicious pre-push on PR branch")
 	gitOut(t, remote, "checkout", "-q", "main")
 
-	_, _, _ = runPrePushJob(t, remote, func(j *agentJob) {
+	res, o, log := runPrePushJob(t, remote, func(j *agentJob) {
 		j.Base = "pr/untrusted-prepush"
 		j.Branch = "pr/untrusted-prepush"
 		j.Target = "main"
@@ -40,6 +41,14 @@ func TestTrustBoundaryP2_PrePushDoesNotRunPRHeadScript(t *testing.T) {
 		}
 		t.Logf("XFAIL [WP-2709] reproduced vulnerability as expected: %s", msg)
 		return
+	}
+	// Ensure the job actually reached the pre-push gate (either ran base's
+	// script or explicitly refused the modified pre-push) rather than failing
+	// earlier during checkout/setup (c11474).
+	_, baseRanErr := os.Stat(filepath.Join(rec, "base_ran"))
+	refusedPrePush := strings.Contains(log, prePushFile) || strings.Contains(o.Error, prePushFile)
+	if baseRanErr != nil && !(o.State == "done" && res["pre_push"] != nil) && !refusedPrePush {
+		t.Fatalf("job did not reach pre-push step (state=%q err=%q res=%+v):\n%s", o.State, o.Error, res, log)
 	}
 	if !strict {
 		t.Fatal("XFAIL [WP-2709] unexpectedly passed — remove xfail wrapper")

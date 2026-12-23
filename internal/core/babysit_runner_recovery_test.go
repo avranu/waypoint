@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -282,6 +283,9 @@ func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 
 	// 4. Mirror account PRs (even in forge_people with user_id NULL) are refused
 	// up front for BOTH agents AND person-direct editor opt-in (D14).
+	// A headerless mirror PR is held as outside (WP-2705), so agents cannot even
+	// see it (ErrNotFound) and people get the outside-PR refusal; a mirrored PR
+	// with a mapped-human header is visible but still refused up front (D14).
 	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id, person_only) VALUES (?, 'mirror', NULL, 0)`, be.f.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -293,11 +297,32 @@ func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 	be.s.Wait()
 	be.drain()
 	pr11 := be.pr(11)
-	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr11.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
-		t.Fatalf("expected mirror PR agent start to fail up front, got %v", err)
+	if !pr11.Outside {
+		t.Fatalf("expected headerless mirror PR #11 to be outside")
+	}
+	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr11.ID, BabysitInput{Via: "cli"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected headerless outside mirror PR agent start to be hidden (ErrNotFound), got %v", err)
 	}
 	if _, err := be.s.StartBabysit(be.ctx, be.admin, pr11.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
 		t.Fatalf("expected mirror PR person-direct opt-in to fail up front (D14), got %v", err)
+	}
+	p11Mapped := ForgePR{
+		Number: 110, Title: "Mirrored PR from mapped human", Author: "mirror",
+		Body:    "_Opened on GitHub by **me** as [#110](https://github.com/me/app/pull/110)._\n\nMirrored.",
+		HeadRef: "mirror-pr-mapped", HeadRepo: "me/app", HeadSHA: "1101101bbbb", State: "open",
+	}
+	be.pullHook("opened", p11Mapped)
+	be.s.Wait()
+	be.drain()
+	pr11Mapped := be.pr(110)
+	if pr11Mapped.Outside {
+		t.Fatalf("expected mapped-human mirrored PR #110 not to be outside")
+	}
+	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr11Mapped.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
+		t.Fatalf("expected mapped-human mirror PR agent start to fail up front (D14), got %v", err)
+	}
+	if _, err := be.s.StartBabysit(be.ctx, be.admin, pr11Mapped.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
+		t.Fatalf("expected mapped-human mirror PR person-direct opt-in to fail up front (D14), got %v", err)
 	}
 
 	// 5. Fork PRs ALWAYS fail loudly up front, even for a human editor.

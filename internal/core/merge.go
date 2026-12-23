@@ -141,9 +141,11 @@ type ShippingRun struct {
 func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.kind FROM pr_events e
 		JOIN pull_requests p ON p.id = e.pr_id
+		JOIN forges fg ON fg.id = p.forge_id
 		LEFT JOIN forge_people fp ON fp.forge_id = p.forge_id AND fp.login = e.actor
 		WHERE e.pr_id = ? AND e.bot = 0 AND e.actor != '' AND e.kind IN ('approved','changes_requested')
-			AND NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
+			AND NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL
+				AND (fg.mirror_account = '' OR lower(fg.mirror_account) != lower(e.actor)))
 		ORDER BY e.created_at, e.id`, prID)
 	if err != nil {
 		return nil, err

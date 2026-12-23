@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const trustedRelayedReviewBotsSetting = "trusted_relayed_review_bots"
@@ -82,6 +84,37 @@ func (s *Service) trustedRelayedReviewBotsErr(ctx context.Context, q queryer) ([
 		return defaultTrustedRelayedReviewBots, nil
 	}
 	return parseTrustedRelayedReviewBots(raw)
+}
+
+// RelayedReviewBots describes the configured allowlist of exact [bot] logins
+// admitted for mirror-relayed PR reviews and comments (WP-2705).
+type RelayedReviewBots struct {
+	Bots    []string `json:"bots"`
+	Default []string `json:"default"`
+	Custom  bool     `json:"custom"`
+}
+
+// GetTrustedRelayedReviewBots returns the allowlist state for an admin.
+func (s *Service) GetTrustedRelayedReviewBots(ctx context.Context, actor *Actor) (*RelayedReviewBots, error) {
+	if !actor.IsAdmin() {
+		return nil, forbidden("only admins can see trusted relayed review bots")
+	}
+	raw, err := s.serverSetting(ctx, s.db.R, trustedRelayedReviewBotsSetting)
+	if err != nil {
+		return nil, err
+	}
+	def := make([]string, len(defaultTrustedRelayedReviewBots))
+	copy(def, defaultTrustedRelayedReviewBots)
+	if strings.TrimSpace(raw) == "" {
+		bots := make([]string, len(def))
+		copy(bots, def)
+		return &RelayedReviewBots{Bots: bots, Default: def, Custom: false}, nil
+	}
+	bots, err := parseTrustedRelayedReviewBots(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &RelayedReviewBots{Bots: bots, Default: def, Custom: true}, nil
 }
 
 // TrustedRelayedReviewBots returns the configured allowlist of bot logins
@@ -233,6 +266,10 @@ type relayScreenResult struct {
 	// Person is true when the effective author is mapped to a Waypoint person
 	// (user_id IS NOT NULL).
 	Person bool
+	// SourceKind is the source forge namespace for mirror-relayed content
+	// ("github" or "forgejo" for a valid relay header, "mirror" for a
+	// headerless/unparseable mirror post, or "" for non-mirror posts).
+	SourceKind string
 }
 
 // relayedPersonErr reports whether a relayed author from sourceKind ("github"
@@ -301,7 +338,7 @@ func (s *Service) screenForgeContentErr(ctx context.Context, q queryer, f *Forge
 		}
 	}
 
-	res := relayScreenResult{Outside: true, Author: trimmedLogin, Relayed: true}
+	res := relayScreenResult{Outside: true, Author: trimmedLogin, Relayed: true, SourceKind: "mirror"}
 	var relayedAuthor, sourceKind string
 	var valid bool
 	switch kind {
@@ -317,6 +354,7 @@ func (s *Service) screenForgeContentErr(ctx context.Context, q queryer, f *Forge
 	}
 	res.RelayValid = true
 	res.Author = relayedAuthor
+	res.SourceKind = sourceKind
 
 	if allowReviewBot && kind == relayContentComment {
 		trustedBot, err := s.isTrustedRelayedReviewBotErr(ctx, q, relayedAuthor)
@@ -385,6 +423,69 @@ func (s *Service) screenForgeComment(ctx context.Context, q queryer, f *Forge, a
 	}
 	s.logMirrorHold(ctx, f, author, res)
 	return res
+}
+
+// storedRelayHeadRE extracts the relay header prefix from an excerpted or
+// header-only pr_events.body saved by onPRActivity/savePREvents (which strips
+// newlines and trailing markers).
+var storedRelayHeadRE = lazyre.New(`^\*\*([^*\n]+)\*\*(.*?) on (GitHub|Forgejo)( was dismissed:|[:.])(?:\s|$)`)
+
+// parseStoredRelayHeader reads the leading mirror relay header from an already
+// excerpted pr_events.body. Only valid when the row's actor is f.MirrorAccount.
+func parseStoredRelayHeader(body string) (author, sourceKind string, ok bool) {
+	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	firstLine, _, _ := strings.Cut(body, "\n")
+	m := storedRelayHeadRE.FindStringSubmatchIndex(strings.TrimSpace(firstLine))
+	if m == nil {
+		return "", "", false
+	}
+	head := strings.TrimSpace(firstLine)[m[0]:m[9]]
+	r, ok := parseRelayHeader(head)
+	if !ok {
+		return "", "", false
+	}
+	return r.author, r.forge, true
+}
+
+// screenStoredTimelineBody reports whether a stored pr_events.body must be
+// hidden from an agent reading the PR timeline (c11467). For MirrorAccount
+// rows, savePREvents excerpts bodies (removing newlines and trailing markers)
+// and onPRActivity stores only the header for trusted bots, so this validates
+// either a full relay or the stored leading relay header, failing closed on
+// missing headers, unmapped authors, or lookup errors.
+func (v *prVoice) screenStoredTimelineBody(ctx context.Context, q queryer, login, body string) bool {
+	if !isMirrorAccount(v.f, login) {
+		if v.isBot(login) {
+			return false
+		}
+		return v.outside(ctx, q, login)
+	}
+	var author, sourceKind string
+	var ok bool
+	if r, rok := parseRelay(body); rok {
+		author, sourceKind, ok = strings.TrimSpace(r.author), r.forge, true
+	} else {
+		author, sourceKind, ok = parseStoredRelayHeader(body)
+	}
+	if !ok || author == "" {
+		return true
+	}
+	if trusted, err := v.s.isTrustedRelayedReviewBotErr(ctx, q, author); err == nil && trusted {
+		return false
+	} else if err != nil {
+		if readFault(err) {
+			v.s.log.WarnContext(ctx, "screen stored timeline review bot", "forge", forgeLogID(v.f), "err", err)
+		}
+		return true
+	}
+	person, _, err := v.s.relayedPersonErr(ctx, q, v.f, sourceKind, author)
+	if err != nil {
+		if readFault(err) {
+			v.s.log.WarnContext(ctx, "screen stored timeline relayed author", "forge", forgeLogID(v.f), "err", err)
+		}
+		return true
+	}
+	return !person
 }
 
 // screenComment screens a pull request comment/review/thread comment for prVoice.
