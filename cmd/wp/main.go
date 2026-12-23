@@ -125,7 +125,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	args = pluralToLs(args)
 	cmd := findCommand(args[0])
 	if cmd == nil {
-		fmt.Fprintf(stderr, "wp: unknown command %q; run wp help for the list\n", args[0])
+		if hint := suggestCommand(args[0], commands); hint != "" {
+			fmt.Fprintf(stderr, "wp: unknown command %q; did you mean %q? (run wp help for the list)\n", args[0], hint)
+		} else {
+			fmt.Fprintf(stderr, "wp: unknown command %q; run wp help for the list\n", args[0])
+		}
 		return 2
 	}
 	err = c.dispatch(cmd, args[1:])
@@ -177,7 +181,7 @@ func (c *cli) dispatch(cmd *command, args []string) error {
 		c.commandHelp(cmd, nil)
 		return errHelpShown
 	}
-	return c.usage("no %s command %q", cmd.name, args[0])
+	return c.unknownSubcommand(cmd, args[0], "")
 }
 
 // aliases maps other names people (and models) reach for to commands.
@@ -198,6 +202,105 @@ func findCommand(name string) *command {
 		}
 	}
 	return nil
+}
+
+// unknownSubcommand reports an unrecognized subcommand with a closest-match
+// "did you mean ...?" suggestion when one is close (WP-2690).
+func (c *cli) unknownSubcommand(cmd *command, got, note string) error {
+	msg := fmt.Sprintf("no %s command %q", cmd.name, got)
+	if hint := suggestCommand(got, cmd.subs); hint != "" {
+		msg += fmt.Sprintf("; did you mean %q?", hint)
+	}
+	if note != "" {
+		msg += " " + note
+	}
+	return c.usage("%s", msg)
+}
+
+// suggestCommand returns the closest visible command name from list to input
+// using Damerau-Levenshtein edit distance, or "" if no command is close enough.
+func suggestCommand(input string, list []*command) string {
+	in := strings.ToLower(strings.TrimSpace(input))
+	if in == "" || strings.HasPrefix(in, "-") {
+		return ""
+	}
+	maxDist := 2
+	if len(in) <= 4 {
+		maxDist = 1
+	}
+	bestName := ""
+	bestDist := maxDist + 1
+	bestPrimary := false
+	consider := func(cand, canonical string, primary bool) {
+		d := damerauLevenshtein(in, cand)
+		if d > maxDist {
+			return
+		}
+		if d < bestDist ||
+			(d == bestDist && primary && !bestPrimary) ||
+			(d == bestDist && primary == bestPrimary && (bestName == "" || canonical < bestName)) {
+			bestDist, bestName, bestPrimary = d, canonical, primary
+		}
+	}
+	for _, cmd := range list {
+		if cmd.hidden {
+			continue
+		}
+		consider(cmd.name, cmd.name, true)
+		for _, a := range cmd.aliases {
+			consider(a, cmd.name, false)
+		}
+	}
+	if bestName != "" {
+		return bestName
+	}
+	if len(in) >= 3 {
+		var prefixes []string
+		for _, cmd := range list {
+			if !cmd.hidden && strings.HasPrefix(cmd.name, in) {
+				prefixes = append(prefixes, cmd.name)
+			}
+		}
+		if len(prefixes) == 1 {
+			return prefixes[0]
+		}
+	}
+	return ""
+}
+
+// damerauLevenshtein returns the optimal string alignment distance between a
+// and b (insertions, deletions, substitutions, and adjacent transpositions).
+func damerauLevenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	la, lb := len(ra), len(rb)
+	if la == 0 {
+		return lb
+	}
+	if lb == 0 {
+		return la
+	}
+	prev2 := make([]int, lb+1)
+	prev := make([]int, lb+1)
+	cur := make([]int, lb+1)
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		cur[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			v := min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
+				v = min(v, prev2[j-2]+1)
+			}
+			cur[j] = v
+		}
+		prev2, prev, cur = prev, cur, prev2
+	}
+	return prev[lb]
 }
 
 // commandWords turns the words of a wp line into the ones that run: a
