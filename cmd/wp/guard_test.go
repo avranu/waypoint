@@ -2887,6 +2887,10 @@ func TestGuardWP2689FalsePositivesAndBypasses(t *testing.T) {
 		`kubectl kustomize . -o ~/.claude/settings.json`,
 		`kubectl --context prod kustomize . -o ~/.claude/settings.json`,
 		`kustomize build . -o ~/.claude/settings.json`,
+		`kustomize localize ./src ~/.claude/hooks/copied`,
+		`cd ~/.claude/hooks && kustomize localize ./src`,
+		`cd ~/.claude/hooks && kustomize edit add annotation a=b`,
+		`cd ~/.claude/hooks && kustomize create --autodetect`,
 	} {
 		gContained := *g0
 		gContained.dir = gContained.site.cwd

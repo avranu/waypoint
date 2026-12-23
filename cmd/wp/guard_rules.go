@@ -2588,16 +2588,53 @@ func kubectlWriteTargets(args []string) []string {
 	return sc.values("-o", "--output")
 }
 
-// kustomizeWriteTargets extracts `-o`/`--output` file targets written by
-// standalone `kustomize build` (including inside a Contained sandbox where
-// ruleRemote is walled).
+// kustomizeWriteTargets extracts the paths standalone `kustomize` writes
+// (including inside a Contained sandbox where ruleRemote is walled):
+//   - build: `-o`/`--output` file or directory
+//   - localize: the destination (second positional, `--dest`, or the current
+//     directory when defaulted)
+//   - edit, create: the kustomization file in the current directory
+//   - cfg, fn: positional directories, which are rewritten in place
 func kustomizeWriteTargets(args []string) []string {
-	idx := slices.Index(args, "build")
+	idx := -1
+	for i, a := range args {
+		switch a {
+		case "build", "localize", "edit", "create", "cfg", "fn":
+			idx = i
+		}
+		if idx >= 0 {
+			break
+		}
+	}
 	if idx < 0 {
 		return nil
 	}
-	sc := scanArgs(args[idx+1:], "o", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")
-	return sc.values("-o", "--output")
+	rest := args[idx+1:]
+	switch args[idx] {
+	case "build":
+		sc := scanArgs(rest, "o", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")
+		return sc.values("-o", "--output")
+	case "localize":
+		sc := scanArgs(rest, "", "--scope", "--dest")
+		if d := sc.values("--dest"); len(d) > 0 {
+			return d
+		}
+		if len(sc.pos) >= 2 {
+			return sc.pos[1:2]
+		}
+		return []string{"."}
+	case "edit", "create":
+		out := []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
+		if args[idx] == "create" {
+			sc := scanArgs(rest, "", "--resources", "--namespace", "--nameprefix", "--namesuffix", "--labels", "--annotations")
+			out = append(out, sc.pos...)
+		}
+		return out
+	case "cfg", "fn":
+		sc := scanArgs(rest, "")
+		return append([]string{"."}, sc.pos...)
+	}
+	return nil
 }
 
 // hostHit: changing the machine itself.
