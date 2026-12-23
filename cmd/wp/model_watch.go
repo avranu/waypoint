@@ -24,10 +24,88 @@ var preToolClassifierRefusalRE = lazyre.New(`(?i)(?:auto[- ]mode\s+classifier|sa
 const (
 	downgradeStopFile    = "downgrade_stops.json"
 	downgradeCheckedFile = "downgrade_checked.json"
+	declaredModelFile    = "session_declared_models.json"
 	downgradeStopMaxAge  = 12 * time.Hour
 	downgradeCheckTTL    = 5 * time.Minute
 	safetyTailBytes      = 128 << 10
 )
+
+type localDeclaredModel struct {
+	Model  string    `json:"model"`
+	Offset int64     `json:"offset"` // transcript.jsonl byte offset when model was declared
+	At     time.Time `json:"at"`
+}
+
+func (c *cli) declaredModelPath() string {
+	if c.dir == "" {
+		return ""
+	}
+	return filepath.Join(c.dir, declaredModelFile)
+}
+
+func transcriptFileSize(path string) int64 {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return 0
+	}
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
+		return fi.Size()
+	}
+	return 0
+}
+
+// saveDeclaredModel records the explicit wire model announced by SessionStart
+// (including --resume) or PostModelSwitch along with the current transcript
+// byte offset so subsequent hooks fired BEFORE the next API call (such as
+// UserPromptSubmit and PreToolUse) do not regress to pre-recovery transcript
+// lines (WP-2694).
+func (c *cli) saveDeclaredModel(sessionID, model, transcriptPath string) {
+	model = cleanModel(model)
+	if sessionID == "" || model == "" || strings.EqualFold(model, "auto") || strings.HasPrefix(model, "<") {
+		return
+	}
+	p := c.declaredModelPath()
+	if p == "" {
+		return
+	}
+	if unlock, err := lockFile(p + ".lock"); err == nil {
+		defer unlock()
+	}
+	m := map[string]localDeclaredModel{}
+	_ = readJSON(p, &m)
+	now := time.Now()
+	for k, v := range m {
+		if now.Sub(v.At) > downgradeStopMaxAge {
+			delete(m, k)
+		}
+	}
+	m[sessionID] = localDeclaredModel{
+		Model:  model,
+		Offset: transcriptFileSize(transcriptPath),
+		At:     now,
+	}
+	_ = writeJSON(p, m)
+}
+
+func (c *cli) declaredModelFor(sessionID string) *localDeclaredModel {
+	if sessionID == "" {
+		return nil
+	}
+	p := c.declaredModelPath()
+	if p == "" {
+		return nil
+	}
+	m := map[string]localDeclaredModel{}
+	if readJSON(p, &m) != nil {
+		return nil
+	}
+	entry, ok := m[sessionID]
+	if !ok || time.Since(entry.At) > downgradeStopMaxAge || entry.Model == "" {
+		return nil
+	}
+	e := entry
+	return &e
+}
 
 type localDowngradeStop struct {
 	Directive core.HookDowngradeDirective `json:"directive"`
@@ -206,7 +284,13 @@ func (c *cli) downgradeStoppedOrCheckTranscript(sessionID, transcriptPath, agent
 	if sessionID == "" || strings.TrimSpace(transcriptPath) == "" || c.server() == "" || c.token() == "" {
 		return nil
 	}
-	sigs, _ := extractRecentTranscriptTurnData(transcriptPath, true, nil)
+	var minOffset int64
+	var baselineModel string
+	if decl := c.declaredModelFor(sessionID); decl != nil {
+		minOffset = decl.Offset
+		baselineModel = decl.Model
+	}
+	sigs, _, _ := extractRecentTranscriptTurnDataAfter(transcriptPath, true, nil, minOffset, baselineModel)
 	var mismatch *core.HookSafetySignal
 	for i := len(sigs) - 1; i >= 0; i-- {
 		if sigs[i].Kind == "model_mismatch" && sigs[i].RequestedModel != "" && sigs[i].Model != "" {
@@ -283,6 +367,10 @@ func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets [
 }
 
 func extractRecentTranscriptTurnDataFull(path string, noPrompts bool, knownSecrets []string) ([]core.HookSafetySignal, []string, string) {
+	return extractRecentTranscriptTurnDataAfter(path, noPrompts, knownSecrets, 0, "")
+}
+
+func extractRecentTranscriptTurnDataAfter(path string, noPrompts bool, knownSecrets []string, minOffset int64, baselineModel string) ([]core.HookSafetySignal, []string, string) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, nil, ""
@@ -296,14 +384,22 @@ func extractRecentTranscriptTurnDataFull(path string, noPrompts bool, knownSecre
 	if err != nil || fi.Size() == 0 {
 		return nil, nil, ""
 	}
+	if minOffset > 0 && minOffset >= fi.Size() {
+		return nil, nil, ""
+	}
 	start := max(int64(0), fi.Size()-safetyTailBytes)
+	alignedStart := false
+	if minOffset > start {
+		start = minOffset
+		alignedStart = true
+	}
 	if start > 0 {
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
 			return nil, nil, ""
 		}
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
-	if start > 0 {
+	if start > 0 && !alignedStart {
 		_, _ = br.ReadBytes('\n') // discard partial first line
 	}
 	scrub := func(s string, maxRunes int) string {
@@ -326,7 +422,7 @@ func extractRecentTranscriptTurnDataFull(path string, noPrompts bool, knownSecre
 	}
 	var turnCmds []turnCmd
 	rejectedToolIDs := map[string]bool{}
-	var lastModel string
+	lastModel := cleanModel(baselineModel)
 	var out []core.HookSafetySignal
 	for {
 		line, rerr := br.ReadBytes('\n')

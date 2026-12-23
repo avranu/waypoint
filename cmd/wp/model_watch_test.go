@@ -489,4 +489,47 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 			t.Fatalf("recovered 5.6->4.8->5.6 transcript replayed stale model_mismatch: %+v", s)
 		}
 	}
+
+	// 6. Declared model anchored to transcript offset (Round 5 Repro A & B):
+	//    After 5.6 -> 4.8 downgrade, declaring 5.6 via SessionStart(--resume) or PostModelSwitch
+	//    anchors offset at end of transcript.jsonl. Even before any 5.6 assistant line is written
+	//    (or after only a user prompt line is appended), PreToolUse and UserPromptSubmit must NOT
+	//    re-trigger 5.6->4.8; yet if a NEW 4.8 assistant line IS appended after offset, PreToolUse
+	//    immediately detects the fresh 5.6->4.8 downgrade!
+	rec2Path := filepath.Join(dir, "resume-anchor.jsonl")
+	rec2Lines := []string{
+		`{"type":"assistant","uuid":"ra1","timestamp":"` + now + `","message":{"id":"mra1","model":"claude-opus-5-6","content":[{"type":"text","text":"start"}]}}`,
+		`{"type":"assistant","uuid":"ra2","timestamp":"` + now + `","message":{"id":"mra2","model":"claude-opus-4-8","content":[{"type":"text","text":"downgraded"}]}}`,
+	}
+	if err := os.WriteFile(rec2Path, []byte(strings.Join(rec2Lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cAnchor := &cli{dir: t.TempDir()}
+	cAnchor.saveDeclaredModel("sess-resume-anchor", "claude-opus-5-6", rec2Path)
+	decl := cAnchor.declaredModelFor("sess-resume-anchor")
+	if decl == nil || decl.Model != "claude-opus-5-6" || decl.Offset <= 0 {
+		t.Fatalf("unexpected declared model: %+v", decl)
+	}
+	// Append only a new human user line (simulating UserPromptSubmit before API call).
+	f, err := os.OpenFile(rec2Path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"user","uuid":"ru1","timestamp":"` + now + `","message":{"content":[{"type":"text","text":"Continue on resumed 5.6"}]}}` + "\n")
+	_ = f.Close()
+	aSigs, _, aLatest := extractRecentTranscriptTurnDataAfter(rec2Path, true, nil, decl.Offset, decl.Model)
+	if aLatest != "claude-opus-5-6" || len(aSigs) != 0 {
+		t.Fatalf("pre-API-call anchored scan must keep declared 5.6 with 0 signals, got latest=%q sigs=%+v", aLatest, aSigs)
+	}
+	// Now if Anthropic downgrades the NEW turn after decl.Offset to 4.8, it MUST detect 5.6->4.8!
+	f, err = os.OpenFile(rec2Path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"assistant","uuid":"ra3","timestamp":"` + now + `","message":{"id":"mra3","model":"claude-opus-4-8","content":[{"type":"text","text":"downgraded again"}]}}` + "\n")
+	_ = f.Close()
+	bSigs, _, bLatest := extractRecentTranscriptTurnDataAfter(rec2Path, true, nil, decl.Offset, decl.Model)
+	if bLatest != "claude-opus-4-8" || len(bSigs) != 1 || bSigs[0].Kind != "model_mismatch" || bSigs[0].RequestedModel != "claude-opus-5-6" || bSigs[0].Model != "claude-opus-4-8" {
+		t.Fatalf("expected fresh 5.6->4.8 mismatch after anchor offset, got latest=%q sigs=%+v", bLatest, bSigs)
+	}
 }

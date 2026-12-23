@@ -774,6 +774,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
+		if in.AgentID == "" && in.Model != "" {
+			c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
+		}
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		if in.Source != "compact" {
 			ev.Checkouts = hookCheckouts(in.Cwd, nil)
@@ -788,6 +791,19 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if in.AgentID == "" {
 			if in.Model != "" {
 				ev.ActiveModel = in.Model
+			} else if decl := c.declaredModelFor(in.SessionID); decl != nil {
+				// UserPromptSubmit fires BEFORE Claude Code makes the API call
+				// (and may fire right after appending the new user line, with no
+				// new assistant line yet). Honor the explicit model declared by
+				// SessionStart(--resume) or /model PostModelSwitch unless a new
+				// assistant turn after decl.Offset actually ran a different model.
+				_, _, latest := extractRecentTranscriptTurnDataAfter(in.TranscriptPath, true, nil, decl.Offset, decl.Model)
+				if latest == "" || strings.EqualFold(latest, decl.Model) {
+					ev.Model = decl.Model
+					ev.ActiveModel = decl.Model
+				} else {
+					ev.ActiveModel = latest
+				}
 			} else if _, _, latest := extractRecentTranscriptTurnDataFull(in.TranscriptPath, true, nil); latest != "" {
 				ev.ActiveModel = latest
 			}
@@ -840,6 +856,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.File, ev.MemoryType, ev.LoadReason = in.FilePath, in.MemoryType, in.LoadReason
 	case "PostModelSwitch":
 		ev.Model, ev.FromModel, ev.RequestedModel, ev.Source = in.ToModel, in.FromModel, in.RequestedModel, in.Source
+		if in.AgentID == "" && in.ToModel != "" {
+			c.saveDeclaredModel(in.SessionID, in.ToModel, in.TranscriptPath)
+		}
 	case "Notification":
 		ev.NotificationType, ev.Message = in.NotifType, in.Message
 	case "PermissionDenied":
@@ -882,11 +901,19 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
 		}
 		if in.AgentID == "" {
-			sigs, cmds, latest := extractRecentTranscriptTurnDataFull(in.TranscriptPath, noPrompts, []string{c.token()})
+			var minOffset int64
+			var baselineModel string
+			if decl := c.declaredModelFor(in.SessionID); decl != nil {
+				minOffset = decl.Offset
+				baselineModel = decl.Model
+			}
+			sigs, cmds, latest := extractRecentTranscriptTurnDataAfter(in.TranscriptPath, noPrompts, []string{c.token()}, minOffset, baselineModel)
 			if in.Model != "" {
 				ev.ActiveModel = in.Model
 			} else if latest != "" {
 				ev.ActiveModel = latest
+			} else if baselineModel != "" {
+				ev.ActiveModel = baselineModel
 			}
 			if len(sigs) > 0 || len(cmds) > 0 {
 				ev.SafetySignals = sigs

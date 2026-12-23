@@ -1059,4 +1059,49 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 	}}); err != nil || resReplay.DowngradeStop != nil {
 		t.Fatalf("deduped historical 5.6->4.8 replay after recovery re-bricked session: res=%+v err=%v", resReplay, err)
 	}
+
+	// Round 5 Repro A & B:
+	// (A) SessionStart(source="resume", model="claude-opus-5-6") clears active downgrade stop & updates model.
+	// (B) Subsequent UserPromptSubmit across a >10m boundary (even if carrying stale transcript model) must NOT re-brick.
+	e.setClock(e.clockNow().Add(15 * time.Minute))
+	if resDG2, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "PostModelSwitch",
+		SessionID: "parent-opus-sub",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		FromModel: "claude-opus-5-6",
+		Model:     "claude-opus-4-8",
+	}}); err != nil || resDG2.DowngradeStop == nil {
+		t.Fatalf("expected second 5.6->4.8 stop, got res=%+v err=%v", resDG2, err)
+	}
+	if resResume, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "SessionStart",
+		Source:    "resume",
+		SessionID: "parent-opus-sub",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		Model:     "claude-opus-5-6",
+	}}); err != nil || resResume.DowngradeStop != nil {
+		t.Fatalf("SessionStart(source=resume, model=5.6) failed to clear DowngradeStop: res=%+v err=%v", resResume, err)
+	}
+	var resumedModel string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model FROM agent_sessions WHERE cli_id = 'parent-opus-sub'`).Scan(&resumedModel); err != nil {
+		t.Fatal(err)
+	}
+	if resumedModel != "claude-opus-5-6" {
+		t.Errorf("SessionStart(source=resume) did not restore agent_sessions.model to claude-opus-5-6, got %q", resumedModel)
+	}
+	// Advance clock across a 10m dedupe boundary and send UserPromptSubmit (before any new API turn).
+	e.setClock(e.clockNow().Add(15 * time.Minute))
+	if resPrompt, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:       "UserPromptSubmit",
+		SessionID:   "parent-opus-sub",
+		Machine:     "devbox",
+		Cwd:         "/repo/app",
+		Model:       "claude-opus-5-6",
+		ActiveModel: "claude-opus-5-6",
+		Prompt:      "Continue working on resumed Opus 5.6",
+	}}); err != nil || resPrompt.DowngradeStop != nil {
+		t.Fatalf("UserPromptSubmit after resume across 10m boundary re-bricked session: res=%+v err=%v", resPrompt, err)
+	}
 }
