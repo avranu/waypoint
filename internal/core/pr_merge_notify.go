@@ -19,10 +19,16 @@ const (
 	PRMergeSubAlreadyClosed = "already_closed"
 )
 
+// Bounds on PR-merge subscriptions (WP-2737). They keep one session or account
+// from accumulating unbounded server-side watches: 20 per session covers a
+// stacked-PR chain with headroom, 100 per account several concurrent chains.
+// The TTL matches t3WakeupHorizon, the longest a silent T3 thread is still
+// woken; the note is a short reminder to the woken agent, not a document; and a
+// merge wakes at most prMergeNotifyBatchMax subscribers per event.
 const (
 	maxPRMergeSubsPerSession = 20
 	maxPRMergeSubsPerUser    = 100
-	prMergeSubTTL            = 7 * 24 * time.Hour
+	prMergeSubTTL            = t3WakeupHorizon
 	maxPRMergeNoteLen        = 500
 	prMergeNotifyBatchMax    = 200
 )
@@ -103,11 +109,16 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 			T3ThreadID: t3Thread,
 			Note:       note,
 		}
-		if cur.State == "merged" {
+		switch cur.State {
+		case "merged":
 			sub.State = PRMergeSubAlreadyMerged
 			sub.MergedSHA = cmp(s.mergedSHA(ctx, cur), cur.HeadSHA)
-		} else {
+		case "closed":
 			sub.State = PRMergeSubAlreadyClosed
+		default:
+			// Only called for a terminal pull request; never report an
+			// open or draft one as closed.
+			sub.State = PRMergeSubWaiting
 		}
 		return sub
 	}
@@ -147,6 +158,7 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 				return err
 			}
 			if sessActive >= maxPRMergeSubsPerSession {
+				s.log.InfoContext(ctx, "pr merge subscribe: per-session cap", "pr", prID, "session", actor.Session, "active", sessActive)
 				return invalid("this session already has %d active PR merge subscriptions (maximum %d); cancel one first", sessActive, maxPRMergeSubsPerSession)
 			}
 			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE user_id = ? AND state = ? AND expires_at > ?`,
@@ -154,6 +166,7 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 				return err
 			}
 			if userActive >= maxPRMergeSubsPerUser {
+				s.log.InfoContext(ctx, "pr merge subscribe: per-user cap", "pr", prID, "user", actor.ID(), "active", userActive)
 				return invalid("account already has %d active PR merge subscriptions (maximum %d); cancel stale ones first", userActive, maxPRMergeSubsPerUser)
 			}
 		}
@@ -259,23 +272,38 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 	var subs []subRow
 	for rows.Next() {
 		var r subRow
-		if serr := rows.Scan(&r.id, &r.sessionID, &r.userID, &r.note, &r.updatedAt); serr == nil {
-			subs = append(subs, r)
+		if serr := rows.Scan(&r.id, &r.sessionID, &r.userID, &r.note, &r.updatedAt); serr != nil {
+			s.log.WarnContext(ctx, "pr merge notify: scan subscription", "pr", prID, "err", serr)
+			continue
 		}
+		subs = append(subs, r)
+	}
+	// Rows read before an iteration error are still woken; the unread ones stay
+	// waiting, and the next sweep that sees the pull request merged (or a
+	// repeat merge event) delivers them.
+	if rerr := rows.Err(); rerr != nil {
+		s.log.WarnContext(ctx, "pr merge notify: read subscriptions", "pr", prID, "read", len(subs), "err", rerr)
 	}
 	rows.Close()
 	if len(subs) == 0 {
 		return
 	}
 	for _, sub := range subs {
-		live := s.sessionLiveForWakeup(ctx, sub.sessionID)
+		// A session silent for 24h still gets the message queued (delivered at
+		// its next start, or at once for a T3 thread within t3WakeupHorizon);
+		// only one that ended, was left alone, is gone, or whose owner lost
+		// access consumes the subscription without a message.
+		live := s.sessionQueueable(ctx, sub.sessionID)
 		allowed := false
-		if live {
-			if u, uerr := s.userByID(ctx, s.db.R, sub.userID); uerr == nil && u != nil && !u.Disabled {
-				if _, aerr := s.prAuthority(ctx, &Actor{User: u}, pr, RoleViewer); aerr == nil {
-					allowed = true
-				}
-			}
+		why := ""
+		if !live {
+			why = "session ended or left alone"
+		} else if u, uerr := s.userByID(ctx, s.db.R, sub.userID); uerr != nil || u == nil || u.Disabled {
+			why = "subscriber disabled or gone"
+		} else if _, aerr := s.prAuthority(ctx, &Actor{User: u}, pr, RoleViewer); aerr != nil {
+			why = "subscriber lost access to the pull request"
+		} else {
+			allowed = true
 		}
 		stepKey := fmt.Sprintf("pr_merge:%d:%d:%s:%d", pr.ID, sub.sessionID, pr.State, sub.updatedAt)
 		body := prMergeNotifyText(pr, sub.note)
@@ -289,7 +317,8 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 			if n, _ := res.RowsAffected(); n == 0 {
 				return nil
 			}
-			if !live || !allowed {
+			if !allowed {
+				s.log.InfoContext(ctx, "pr merge notify: subscription consumed without wakeup", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "why", why)
 				return nil
 			}
 			// Automated PR merge notification: created_by = NULL so FromPerson
@@ -312,6 +341,7 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 		if queued {
 			s.stopWaits.wake(sub.sessionID)
 			s.postToSession(ctx, sub.sessionID, true)
+			s.log.InfoContext(ctx, "pr merge notify: wakeup queued", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID)
 		}
 	}
 }
@@ -346,8 +376,13 @@ func prMergeNotifyText(pr *PullRequest, note string) string {
 // to expired so active counts stay bounded.
 func (s *Service) expirePRMergeSubscriptions(ctx context.Context) {
 	nowMS := s.nowMS()
-	if _, err := s.writeRows(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ?
-		WHERE state = ? AND expires_at <= ?`, PRMergeSubExpired, nowMS, PRMergeSubWaiting, nowMS); err != nil {
+	n, err := s.writeRows(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ?
+		WHERE state = ? AND expires_at <= ?`, PRMergeSubExpired, nowMS, PRMergeSubWaiting, nowMS)
+	if err != nil {
 		s.log.WarnContext(ctx, "expire pr merge subscriptions", "err", err)
+		return
+	}
+	if n > 0 {
+		s.log.InfoContext(ctx, "expired pr merge subscriptions", "count", n)
 	}
 }

@@ -287,7 +287,7 @@ type prMergeSubResult struct {
 }
 
 func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel bool, note string) error {
-	closed := false
+	closed, kept := false, false
 	err := c.eachPR(sf, pos, repo, true, func(d *prDetail, _ []byte) error {
 		if cancel {
 			raw, err := c.call("DELETE", fmt.Sprintf("/api/v1/pulls/%d/notify", d.ID), nil)
@@ -319,6 +319,8 @@ func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel b
 		}
 		if sub.State == "already_closed" {
 			closed = true
+		} else {
+			kept = true
 		}
 		return c.emit(raw, func() string {
 			switch sub.State {
@@ -342,7 +344,10 @@ func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel b
 	if err != nil {
 		return err
 	}
-	if closed {
+	// Exit 5 only when every named PR was already closed unmerged. If any other
+	// PR was subscribed (or already merged) the command did its job and the
+	// output names the closed one; a non-zero exit would hide the live watch.
+	if closed && !kept && !cancel {
 		return exitCode(waitExitClosed)
 	}
 	return nil

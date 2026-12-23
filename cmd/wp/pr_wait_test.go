@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -93,7 +94,7 @@ func forgePeople(t *testing.T, e *env, me *core.Actor, f *core.Forge) {
 	}
 }
 
-func prRepo(t *testing.T, e *env, me *core.Actor) {
+func prRepo(t *testing.T, e *env, me *core.Actor) *core.Forge {
 	t.Helper()
 	ctx := context.Background()
 	kind, base := "forgejo", "https://git.example.com"
@@ -110,10 +111,24 @@ func prRepo(t *testing.T, e *env, me *core.Actor) {
 		t.Fatal(err)
 	}
 	e.svc.Wait()
-	payload, _ := json.Marshal(map[string]any{"action": "opened", "repository": map[string]any{"full_name": "robin/waypoint"},
-		"pull_request": map[string]any{"number": 3, "title": "Change 3", "body": "Generated with [Claude Code](https://claude.com/claude-code)", "state": "open",
-			"html_url": base + "/robin/waypoint/pulls/3", "user": map[string]string{"login": "robin"},
-			"head": map[string]string{"ref": "b3", "sha": "abc1233def"}, "base": map[string]string{"ref": "main"}}})
+	prWebhook(t, e, me, f, 3, "opened", "open")
+	return f
+}
+
+// prWebhook delivers a pull_request webhook for robin/waypoint#number so a
+// test can open another PR or end one (state "closed", or "merged" via action
+// "closed").
+func prWebhook(t *testing.T, e *env, me *core.Actor, f *core.Forge, number int, action, state string) {
+	t.Helper()
+	ctx := context.Background()
+	base := "https://git.example.com"
+	pr := map[string]any{"number": number, "title": fmt.Sprintf("Change %d", number), "body": "Generated with [Claude Code](https://claude.com/claude-code)", "state": state,
+		"html_url": fmt.Sprintf("%s/robin/waypoint/pulls/%d", base, number), "user": map[string]string{"login": "robin"},
+		"head": map[string]string{"ref": fmt.Sprintf("b%d", number), "sha": fmt.Sprintf("abc123%ddef", number)}, "base": map[string]string{"ref": "main"}}
+	if state == "merged" {
+		pr["state"], pr["merged"] = "closed", true
+	}
+	payload, _ := json.Marshal(map[string]any{"action": action, "repository": map[string]any{"full_name": "robin/waypoint"}, "pull_request": pr})
 	secret, _ := e.svc.ForgeSecret(ctx, me, f.ID)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(payload)
@@ -293,7 +308,7 @@ func TestPRLogRunnerFault(t *testing.T) {
 func TestCLIPRWaitNotify(t *testing.T) {
 	e := newEnv(t)
 	me := e.login()
-	prRepo(t, e, me)
+	forge := prRepo(t, e, me)
 	gitRepo(t, "git@git.example.com:robin/waypoint.git")
 
 	// Flag validation errors.
@@ -333,5 +348,23 @@ func TestCLIPRWaitNotify(t *testing.T) {
 	cout2, code := e.run("pr", "wait", "3", "--notify", "--cancel")
 	if code != 0 || !strings.Contains(cout2, "No active merge notification for robin/waypoint#3.") {
 		t.Fatalf("second cancel: exit %d %q", code, cout2)
+	}
+
+	// #3 closes unmerged while #4 is still open: #4 is subscribed and the exit
+	// stays 0 (exit 5 would hide that), the output names the closed one.
+	prWebhook(t, e, me, forge, 4, "opened", "open")
+	prWebhook(t, e, me, forge, 3, "closed", "closed")
+	mixed, code := e.run("pr", "wait", "3", "4", "--notify")
+	if code != 0 || !strings.Contains(mixed, "already closed robin/waypoint#3 without merging") || !strings.Contains(mixed, "Subscribed: T3 thread thr-cli-notify-1 will be woken when robin/waypoint#4 merges") {
+		t.Fatalf("pr wait 3 4 --notify: exit %d %q", code, mixed)
+	}
+	// Only closed PRs: exit 5, as `wp pr wait` does for a closed PR.
+	if out, code := e.run("pr", "wait", "3", "--notify"); code != 5 || !strings.Contains(out, "already closed robin/waypoint#3 without merging") {
+		t.Fatalf("pr wait 3 --notify (closed): exit %d %q", code, out)
+	}
+	// An already merged PR reports its merge and exits 0.
+	prWebhook(t, e, me, forge, 4, "closed", "merged")
+	if out, code := e.run("pr", "wait", "4", "--notify"); code != 0 || !strings.Contains(out, "already merged") || !strings.Contains(out, "robin/waypoint#4") {
+		t.Fatalf("pr wait 4 --notify (merged): exit %d %q", code, out)
 	}
 }

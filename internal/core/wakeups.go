@@ -275,7 +275,8 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	nowMS := s.nowMS()
 	effState := sessionState(state, lastSeen, nowMS)
-	if effState == SessionEnded {
+	t3Silent := effState == SessionEnded && state != SessionEnded && cleanT3ThreadID(rawT3) != "" && nowMS-lastSeen < t3WakeupHorizon.Milliseconds()
+	if effState == SessionEnded && !t3Silent {
 		state = SessionEnded
 	}
 	cliName = strings.ToLower(strings.TrimSpace(cliName))
@@ -314,9 +315,6 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		}
 	} else {
 		if state != SessionEnded && waiting && state == SessionWorking && stopped.Valid {
-			state = SessionIdle
-		}
-		if state != SessionEnded && t3Thread != "" && effState == SessionIdle {
 			state = SessionIdle
 		}
 		if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
