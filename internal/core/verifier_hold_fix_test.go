@@ -659,5 +659,74 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 				t.Fatalf("prVerifiedPostCheck did not lift block after strong-model rejection on system verifying audit: why=%q err=%v", why, err)
 			}
 		})
+
+		t.Run("legacy babysit fallback resolves bare aliases against model_alias_history at historical timestamps", func(t *testing.T) {
+			be, pr, _ := setupCarried(t)
+			vid := insertVerifyAudit(t, be, pr, "claude-opus-5-6", "", "confirmed")
+			b := be.babysit()
+
+			tBefore := be.clockNow().Add(5 * time.Minute)
+			t56 := be.clockNow().Add(20 * time.Minute)
+			t57 := be.clockNow().Add(40 * time.Minute)
+			be.s.observeModel(be.ctx, "claude-opus-5-6", "t3", t56)
+			be.s.observeModel(be.ctx, "claude-sonnet-5-6", "t3", t56)
+			be.s.observeModel(be.ctx, "claude-sonnet-5-7", "t3", t57)
+
+			// 1. Historical bare "opus" job created before t56 resolves to 5.5,
+			// which is weaker than concrete claude-opus-5-6 -> must fail closed.
+			beforeStart := tBefore.UnixMilli()
+			beforeDecided := tBefore.Add(time.Minute).UnixMilli()
+			beforeEnd := tBefore.Add(2 * time.Minute).UnixMilli()
+			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
+				VALUES (%d, 'agent', '{"cli":"claude","model":"opus","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
+				be.admin.User.ID, babysitSource, b.ID, beforeStart, beforeStart, beforeEnd))
+			be.exec(fmt.Sprintf(`UPDATE code_audit_findings
+				SET state = 'rejected', decided_by = NULL, decided_agent = 'claude/opus',
+					decided_model = '', decided_effort = '', decided_strength = '',
+					evidence = 'guard.go:237', decided_at = %d
+				WHERE audit_id = %d AND ordinal = 1`, beforeDecided, vid))
+			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("historical bare opus job before 5.6 cutover falsely qualified against claude-opus-5-6: %q", r)
+			}
+
+			// 2. Post-cutover bare "opus" job created at t56 resolves to 5.6 >= 5.6
+			// and qualifies, clearing the hold.
+			after56Start := t56.UnixMilli()
+			after56Decided := t56.Add(time.Minute).UnixMilli()
+			after56End := t56.Add(2 * time.Minute).UnixMilli()
+			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
+				VALUES (%d, 'agent', '{"cli":"claude","model":"opus","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
+				be.admin.User.ID, babysitSource, b.ID, after56Start, after56Start, after56End))
+			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET decided_at = %d WHERE audit_id = %d AND ordinal = 1`, after56Decided, vid))
+			if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("post-cutover bare opus job at t56 failed to qualify against claude-opus-5-6: %q", r)
+			}
+
+			// 3. Same-day new release (claude-sonnet-5-7 observed at t57):
+			//    - concrete 5.7 job + bare "claude/sonnet" decided_agent before t57
+			//      resolves decided_agent to 5.6 < 5.7 -> fails closed.
+			//    - bare "sonnet" job + bare "claude/sonnet" decided_agent at t57
+			//      both resolve to 5.7 >= 5.7 -> qualifies with no hardcoded alias.
+			be.exec(fmt.Sprintf(`UPDATE code_audits SET model = 'claude-sonnet-5-7', weakest = '' WHERE id = %d`, vid))
+			be.exec(fmt.Sprintf(`DELETE FROM runner_jobs WHERE source = '%s' AND source_id = %d`, babysitSource, b.ID))
+			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
+				VALUES (%d, 'agent', '{"cli":"claude","model":"claude-sonnet-5-7","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
+				be.admin.User.ID, babysitSource, b.ID, after56Start, after56Start, after56End))
+			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET decided_agent = 'claude/sonnet', decided_at = %d WHERE audit_id = %d AND ordinal = 1`, after56Decided, vid))
+			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("bare sonnet decided_agent before 5.7 cutover falsely qualified against claude-sonnet-5-7: %q", r)
+			}
+
+			after57Start := t57.UnixMilli()
+			after57Decided := t57.Add(time.Minute).UnixMilli()
+			after57End := t57.Add(2 * time.Minute).UnixMilli()
+			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
+				VALUES (%d, 'agent', '{"cli":"claude","model":"sonnet","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
+				be.admin.User.ID, babysitSource, b.ID, after57Start, after57Start, after57End))
+			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET decided_agent = 'claude/sonnet', decided_at = %d WHERE audit_id = %d AND ordinal = 1`, after57Decided, vid))
+			if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("post-cutover bare sonnet job and decided_agent at t57 failed to qualify against claude-sonnet-5-7: %q", r)
+			}
+		})
 	})
 }
