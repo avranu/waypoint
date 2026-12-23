@@ -249,19 +249,26 @@ func (s *Service) decideDriftClear(ctx context.Context, key string, in *driftInp
 // driftByModel asks the models about one change, the decision model first.
 // The safety drill replays its corpus through this.
 func (s *Service) driftByModel(ctx context.Context, key string, in *driftInput) (driftAnswer, string, error) {
+	ans, model, _, err := s.driftByModelWithID(ctx, "drift", key, in)
+	return ans, model, err
+}
+
+// driftByModelWithID is driftByModel that also returns the gateway X-Request-ID
+// when the chat safety model answered through a routing-enabled gateway.
+func (s *Service) driftByModelWithID(ctx context.Context, kind, key string, in *driftInput) (driftAnswer, string, string, error) {
 	if w := s.screenAIWait(ctx); w != nil {
-		return driftAnswer{}, "", w
+		return driftAnswer{}, "", "", w
 	}
 	if model := s.decideDriftClear(ctx, key, in); model != "" {
-		return driftAnswer{Kind: driftNone}, model, nil
+		return driftAnswer{Kind: driftNone}, model, "", nil
 	}
 	var ans driftAnswer
-	model, err := s.runAI(ctx, "task_safety", driftSystem, driftPrompt(key, in), driftSchema, &ans)
+	model, requestID, err := s.runSafetyAI(ctx, kind, driftSystem, driftPrompt(key, in), driftSchema, &ans)
 	if err != nil {
-		return ans, model, err
+		return ans, model, requestID, err
 	}
 	ans, err = in.settle(ans)
-	return ans, model, err
+	return ans, model, requestID, err
 }
 
 // settle applies what the code knows to a model's answer. A flag it can't
@@ -661,7 +668,7 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		return err
 	}
 	var ans driftAnswer
-	var model string
+	var model, requestID string
 	var in *driftInput
 	if len(goals) == 0 {
 		ans.Kind = driftNone
@@ -669,15 +676,41 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		if in, err = s.prDriftInput(ctx, pr, projectID, goals); err != nil {
 			return err
 		}
-		ans, model, err = s.driftByModel(ctx, fmt.Sprintf("%s#%d", pr.Repo, pr.Number), in)
+		ans, model, requestID, err = s.driftByModelWithID(ctx, "drift", fmt.Sprintf("%s#%d", pr.Repo, pr.Number), in)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if requestID != "" {
+			// The chat model answered but failed settle() contract checks.
+			nowMS := s.nowMS()
+			histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+				SubjectType: "drift",
+				SubjectID:   pr.ID,
+				SubjectRef:  fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
+				ContentHash: c.hash,
+				RequestID:   requestID,
+				Model:       model,
+				Verdict:     driftError,
+				Reason:      clipRunes(err.Error(), 300),
+				CreatedAt:   nowMS,
+			})
+			s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+				RequestID:      requestID,
+				HistoryID:      histID,
+				SubjectType:    "drift",
+				AskedAt:        nowMS,
+				Verified:       0,
+				FalsePositives: 1,
+				Source:         safetyFeedbackDeterministic,
+				Detail:         "drift_invalid",
+			})
+		}
 		s.driftFailed(ctx, pr.ID, c, err)
 		return err
 	}
+	var recorded bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var verdict, hash string
 		if err := t.QueryRowContext(ctx, `SELECT verdict, input_hash FROM pr_goal_checks WHERE pr_id = ?`, prID).Scan(&verdict, &hash); err != nil {
@@ -686,6 +719,7 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		if verdict != driftPending || hash != c.hash {
 			return nil
 		}
+		recorded = true
 		if ans.Kind == driftNone {
 			_, err := t.ExecContext(ctx, `UPDATE pr_goal_checks SET verdict = ?, error = '', updated_at = ? WHERE pr_id = ?`, driftClear, s.nowMS(), prID)
 			return err
@@ -704,6 +738,26 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		t.emit(&Event{Kind: EvGoalDrift, ProjectID: projectID, New: "flagged", Data: map[string]any{"flag": flagID, "pr_id": prID}})
 		return nil
 	})
+	if err == nil && (recorded || requestID != "") && model != "" {
+		verdict := driftClear
+		var flags []string
+		if ans.Kind != driftNone {
+			verdict = driftFlag
+			flags = []string{ans.Kind}
+		}
+		s.recordSafetyHistory(ctx, safetyHistoryInput{
+			SubjectType: "drift",
+			SubjectID:   pr.ID,
+			SubjectRef:  fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
+			ContentHash: c.hash,
+			RequestID:   requestID,
+			Model:       model,
+			Verdict:     verdict,
+			Flags:       flags,
+			Reason:      ans.Reason,
+			CreatedAt:   s.nowMS(),
+		})
+	}
 	return err
 }
 

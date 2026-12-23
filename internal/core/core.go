@@ -187,6 +187,8 @@ type Service struct {
 	jobs       *jobLedger
 
 	feedbackBusy         atomic.Bool
+	safetyXCheckBusy     atomic.Bool
+	safetyDrillProbeBusy atomic.Bool
 	watchSweep           bgCoalescer
 	babysitStaleSweep    bgCoalescer
 	stageArbiterInFlight sync.Map

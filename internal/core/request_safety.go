@@ -270,10 +270,10 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 				skip = true
 				return nil
 			}
-			_, uerr := t.ExecContext(ctx, `INSERT INTO request_safety(request_id, content_hash, verdict, flags, rules, reason, model, error, attempts, truncated, created_at, updated_at)
-				VALUES (?, ?, ?, '[]', '[]', '', '', '', 0, 0, ?, ?)
+			_, uerr := t.ExecContext(ctx, `INSERT INTO request_safety(request_id, content_hash, verdict, flags, rules, reason, model, llm_request_id, error, attempts, truncated, created_at, updated_at)
+				VALUES (?, ?, ?, '[]', '[]', '', '', '', '', 0, 0, ?, ?)
 				ON CONFLICT(request_id) DO UPDATE SET content_hash = excluded.content_hash, verdict = excluded.verdict, flags = '[]', rules = '[]',
-					reason = '', model = '', error = '', attempts = 0, truncated = 0, updated_at = excluded.updated_at`,
+					reason = '', model = '', llm_request_id = '', error = '', attempts = 0, truncated = 0, updated_at = excluded.updated_at`,
 				requestID, hash, RequestSafetyPending, now, now)
 			return uerr
 		})
@@ -298,7 +298,7 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 	}
 
 	var ans requestsafety.ModelAnswer
-	model := ""
+	model, llmRequestID := "", ""
 	if configured {
 		if w := s.screenAIWait(ctx); w != nil {
 			if len(rules) > 0 {
@@ -315,7 +315,7 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 			}
 		}
 		if !clearedByJev {
-			model, err = s.runAI(ctx, "task_safety", requestsafety.SystemPrompt(), prompt, requestSafetySchema, &ans)
+			model, llmRequestID, err = s.runSafetyAI(ctx, "req", requestsafety.SystemPrompt(), prompt, requestSafetySchema, &ans)
 			if err != nil {
 				var wait *aiWaitError
 				if errors.As(err, &wait) {
@@ -334,15 +334,40 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 		}
 	}
 
+	// Score the raw model answer before DecideForInput suppresses pure-prose
+	// action/question noise so prose_action_noise is reported as a false positive.
+	var qc requestsafety.QualityCheck
+	if llmRequestID != "" {
+		qc = requestsafety.AssessAnswer(in, rules, ans)
+	}
+
 	nowTime := s.now()
 	nowMS := nowTime.UnixMilli()
-	a := requestsafety.Decide(rules, ans, model, nowTime, hash)
+	a := requestsafety.DecideForInput(in, rules, ans, model, nowTime, hash)
 	a.Truncated = truncated
-	_, err = s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = ?, rules = ?, reason = ?, model = ?, error = '', truncated = ?, attempts = 0, updated_at = ?
+	res, err := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = ?, rules = ?, reason = ?, model = ?, llm_request_id = ?, error = '', truncated = ?, attempts = 0, updated_at = ?
 		WHERE request_id = ? AND content_hash = ?`,
-		a.Verdict, marshalStringSlice(a.Flags), marshalStringSlice(a.Rules), a.Reason, a.Model, boolInt(truncated), nowMS, requestID, hash)
+		a.Verdict, marshalStringSlice(a.Flags), marshalStringSlice(a.Rules), a.Reason, a.Model, llmRequestID, boolInt(truncated), nowMS, requestID, hash)
 	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 || llmRequestID != "" {
+		histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+			SubjectType: "request",
+			SubjectID:   requestID,
+			SubjectRef:  r.Ref,
+			ContentHash: hash,
+			RequestID:   llmRequestID,
+			Model:       a.Model,
+			Verdict:     a.Verdict,
+			Flags:       a.Flags,
+			Rules:       a.Rules,
+			Reason:      a.Reason,
+			CreatedAt:   nowMS,
+		})
+		if llmRequestID != "" {
+			s.queueDeterministicSafetyFeedback(ctx, "request", llmRequestID, histID, nowMS, qc)
+		}
 	}
 	s.publishRequestSafety(ctx, r, a.Verdict)
 	if a.Verdict == RequestSafetyFlagged {
@@ -360,7 +385,7 @@ func (s *Service) recordRequestSafetyWait(ctx context.Context, r *Request, hash 
 	errMsg := kernel.TruncateBytes(wait.Error(), 500)
 	a := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, "", nowTime, hash)
 	a.Truncated = truncated
-	_, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', error = ?, truncated = ?, attempts = 0, updated_at = ?
+	_, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', llm_request_id = '', error = ?, truncated = ?, attempts = 0, updated_at = ?
 		WHERE request_id = ? AND content_hash = ?`,
 		a.Verdict, marshalStringSlice(a.Rules), a.Reason, errMsg, boolInt(truncated), nowMS, r.ID, hash)
 	if werr == nil {
@@ -383,7 +408,7 @@ func (s *Service) recordRequestSafetyError(ctx context.Context, r *Request, hash
 	if len(rules) > 0 {
 		a := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, "", nowTime, hash)
 		a.Truncated = truncated
-		_, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
+		_, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', llm_request_id = '', error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
 			WHERE request_id = ? AND content_hash = ?`,
 			a.Verdict, marshalStringSlice(a.Rules), a.Reason, errMsg, boolInt(truncated), nowMS, r.ID, hash)
 		if werr == nil {
@@ -512,10 +537,10 @@ func (s *Service) RescreenRequestSafety(ctx context.Context, actor *kernel.Actor
 	hash := requestsafety.ContentHash(requestSafetyInput(r))
 	now := s.nowMS()
 	err = s.write(ctx, actor, func(t *tx) error {
-		_, uerr := t.ExecContext(ctx, `INSERT INTO request_safety(request_id, content_hash, verdict, flags, rules, reason, model, error, attempts, truncated, created_at, updated_at)
-			VALUES (?, ?, ?, '[]', '[]', '', '', '', 0, 0, ?, ?)
+		_, uerr := t.ExecContext(ctx, `INSERT INTO request_safety(request_id, content_hash, verdict, flags, rules, reason, model, llm_request_id, error, attempts, truncated, created_at, updated_at)
+			VALUES (?, ?, ?, '[]', '[]', '', '', '', '', 0, 0, ?, ?)
 			ON CONFLICT(request_id) DO UPDATE SET content_hash = excluded.content_hash, verdict = excluded.verdict, flags = '[]', rules = '[]',
-				reason = '', model = '', error = '', attempts = 0, truncated = 0, updated_at = excluded.updated_at`,
+				reason = '', model = '', llm_request_id = '', error = '', attempts = 0, truncated = 0, updated_at = excluded.updated_at`,
 			r.ID, hash, RequestSafetyPending, now, now)
 		return uerr
 	})

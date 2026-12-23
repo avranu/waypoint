@@ -1,0 +1,73 @@
+-- WP-2717: Automated safety screening history, outcome/cross-check scoring,
+-- and OpenLLMs POST /v1/feedback loop for extract/safety.
+
+-- Persist the gateway X-Request-ID on latest screen rows so feedback and
+-- diagnostics can trace every chat safety call back to OpenLLMs.
+-- Note: request_safety.request_id is already the FK to requests(id), so the
+-- gateway X-Request-ID column is named llm_request_id on request_safety.
+ALTER TABLE request_safety ADD COLUMN llm_request_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_safety ADD COLUMN request_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE safety_drill_cases ADD COLUMN request_id TEXT NOT NULL DEFAULT '';
+
+-- Upgrade existing default task_safety gateway rows from 'free' to
+-- 'extract/safety' when the gateway declares routes, leaving admin-customized
+-- chains untouched.
+UPDATE ai_tasks
+SET model = 'extract/safety'
+WHERE task = 'task_safety'
+  AND model = 'free'
+  AND provider_id = CAST((SELECT value FROM server_settings WHERE key = 'llm_gateway_provider') AS INTEGER)
+  AND EXISTS (
+      SELECT 1 FROM server_settings
+      WHERE key = 'llm_gateway_extensions'
+        AND (',' || value || ',') LIKE '%,routes,%'
+  );
+
+-- Append-only history of safety screens across issues, human requests, drills,
+-- and goal drift checks. Stores decision-time request snapshots and optional
+-- cross-family shadow check verdicts.
+CREATE TABLE safety_screen_history (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_type   TEXT    NOT NULL,             -- issue, request, drill, drift
+    subject_id     INTEGER NOT NULL DEFAULT 0,   -- issue_id, request_id, pr_id, drill_id, or 0 for probe
+    subject_ref    TEXT    NOT NULL DEFAULT '',  -- e.g. WP-123, R-42, drill case name, repo#pr
+    content_hash   TEXT    NOT NULL DEFAULT '',
+    request_id     TEXT    NOT NULL DEFAULT '',  -- gateway X-Request-ID ('' when Jev/non-gateway)
+    model          TEXT    NOT NULL DEFAULT '',
+    verdict        TEXT    NOT NULL,             -- clear, hold, flagged
+    flags          TEXT    NOT NULL DEFAULT '[]',
+    rules          TEXT    NOT NULL DEFAULT '[]',
+    reason         TEXT    NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL,
+    decision_state TEXT    NOT NULL DEFAULT '',  -- request decision-time state snapshot
+    decided_at     INTEGER,
+    xcheck_status  TEXT    NOT NULL DEFAULT '',  -- '', done, skipped
+    xcheck_result  TEXT    NOT NULL DEFAULT '',  -- none, tautology, overflagged, missed_risk
+    xcheck_model   TEXT    NOT NULL DEFAULT '',
+    xcheck_note    TEXT    NOT NULL DEFAULT '',
+    xcheck_at      INTEGER
+);
+CREATE INDEX idx_safety_screen_history_subject ON safety_screen_history(subject_type, subject_id, id DESC);
+CREATE INDEX idx_safety_screen_history_request_id ON safety_screen_history(request_id) WHERE request_id != '';
+CREATE INDEX idx_safety_screen_history_xcheck ON safety_screen_history(xcheck_status, subject_type, created_at) WHERE request_id != '';
+CREATE INDEX idx_safety_screen_history_created ON safety_screen_history(created_at);
+
+-- Queued and reported OpenLLMs POST /v1/feedback records for extract/safety.
+-- Higher-precedence evidence (drill > deterministic > lifecycle > cross_check)
+-- supersedes lower-precedence verdicts and clears reported_at so OpenLLMs
+-- receives the updated verdict.
+CREATE TABLE safety_feedback (
+    request_id      TEXT    PRIMARY KEY,
+    history_id      INTEGER REFERENCES safety_screen_history(id) ON DELETE SET NULL,
+    subject_type    TEXT    NOT NULL,
+    asked_at        INTEGER NOT NULL,
+    verified        INTEGER NOT NULL,
+    false_positives INTEGER NOT NULL,
+    source          TEXT    NOT NULL, -- drill, deterministic, lifecycle, cross_check
+    detail          TEXT    NOT NULL DEFAULT '',
+    reported_at     INTEGER,
+    tries           INTEGER NOT NULL DEFAULT 0,
+    next_try_at     INTEGER NOT NULL DEFAULT 0,
+    error           TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_safety_feedback_due ON safety_feedback(reported_at, next_try_at, asked_at);

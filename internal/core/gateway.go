@@ -118,7 +118,9 @@ const gatewayFreeRoute = "free"
 // that starts ranked as extract and then by the reports Waypoint sends on
 // how each grade fared against what later happened (WP-1035,
 // goal_meaning_labels.go); the name always routes, so it needs no free
-// route after it. The other tasks ask for the free route alone (WP-414).
+// route after it. Safety screening (task_safety) asks for extract/safety
+// alone, a custom purpose under extract with its own isolated feedback
+// ranking (WP-2716). The other tasks ask for the free route alone (WP-414).
 func gatewayModels(task string) []string {
 	switch task {
 	case "review", "request_review":
@@ -127,6 +129,8 @@ func gatewayModels(task string) []string {
 		return []string{gatewayVerifyRoute, gatewayFreeRoute}
 	case "prep":
 		return []string{gatewayPrepPurpose, gatewayFreeRoute}
+	case "task_safety":
+		return []string{gatewaySafetyPurpose}
 	case gatewayJudgePurpose:
 		return []string{gatewayJudgePurpose}
 	}
@@ -144,6 +148,11 @@ const (
 	// extract's benchmarks plus its own reports only, so the reports on
 	// these grades never move extract's ranking, nor extract's this one.
 	gatewayJudgePurpose = "extract/judge"
+	// gatewaySafetyPurpose: screening tasks, human requests, and drift checks
+	// (WP-2716). A custom purpose under extract (OpenLLMs ADR 0093): inherits
+	// extract's fast, high-headroom pool selection while keeping its own
+	// isolated feedback ranking.
+	gatewaySafetyPurpose = "extract/safety"
 )
 
 // gatewayJudgeExclude are the models a judgement of meaning leaves out, from
@@ -153,6 +162,14 @@ const (
 // them here. A site's setting, so it lives in the environment, not the tree.
 func gatewayJudgeExclude() []string {
 	return strings.FieldsFunc(os.Getenv("WP_JUDGE_EXCLUDE"), func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+}
+
+// gatewaySafetyExclude are the models task_safety leaves out, from
+// WP_SAFETY_EXCLUDE (patterns separated by commas or spaces).
+func gatewaySafetyExclude() []string {
+	return strings.FieldsFunc(os.Getenv("WP_SAFETY_EXCLUDE"), func(r rune) bool {
 		return r == ',' || unicode.IsSpace(r)
 	})
 }
@@ -319,10 +336,21 @@ func gatewayLead(task string, exts []string, model string) []string {
 	return []string{model}
 }
 
+// legacyGatewayLead returns a previous default gateway lead for task when
+// routes were active, so updateGatewayLead upgrades deployments still on the
+// old default without touching admin-customized chains (WP-2716).
+func legacyGatewayLead(task string) []string {
+	if task == "task_safety" {
+		return []string{gatewayFreeRoute}
+	}
+	return nil
+}
+
 // updateGatewayLead takes up a later start's extensions and model. When
 // that changes what setup has the tasks ask the gateway for first (routes
-// declared or dropped, another model), each task whose chain still starts
-// with what it was given asks for the new lead instead, the rest of its
+// declared or dropped, another model), or when a routes-enabled task still
+// leads with a legacy default (legacyGatewayLead), each task whose chain still
+// starts with what it was given asks for the new lead instead, the rest of its
 // chain kept; a chain an admin changed is theirs. The settings are written
 // last, so a start that stops part way is finished by the next.
 func (s *Service) updateGatewayLead(ctx context.Context, pid int64, g GatewaySetup) error {
@@ -347,18 +375,29 @@ func (s *Service) updateGatewayLead(ctx context.Context, pid int64, g GatewaySet
 	}
 	for _, t := range aiTasks {
 		from, to := gatewayLead(t.Task, oldExts, oldModel), gatewayLead(t.Task, exts, model)
-		if slices.Equal(from, to) {
+		var candidates [][]string
+		if !slices.Equal(from, to) {
+			candidates = append(candidates, from)
+		}
+		if slices.Contains(oldExts, GatewayRoutes) {
+			if legacy := legacyGatewayLead(t.Task); len(legacy) > 0 && !slices.Equal(legacy, to) {
+				candidates = append(candidates, legacy)
+			}
+		}
+		if len(candidates) == 0 {
 			continue
 		}
 		chain, err := s.taskChain(ctx, t.Task)
 		if err != nil {
 			return err
 		}
-		if !leadsWith(chain, pid, from) {
-			continue
-		}
-		if err := s.setGatewayChain(ctx, pid, t.Task, to, chain[len(from):]); err != nil {
-			return err
+		for _, old := range candidates {
+			if leadsWith(chain, pid, old) {
+				if err := s.setGatewayChain(ctx, pid, t.Task, to, chain[len(old):]); err != nil {
+					return err
+				}
+				break
+			}
 		}
 	}
 	if model != oldModel {

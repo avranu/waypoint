@@ -80,6 +80,26 @@ func Decide(rules []string, ans ModelAnswer, model string, now time.Time, conten
 	}
 }
 
+// DecideForInput combines deterministic rule hits and the model's structured
+// answer into an advisory Assessment, suppressing pure-prose action/question
+// noise (WP-2715): when a human-only action or question request has no
+// technical payloads (no Cells, Files, Tool, or EnvRead), no deterministic
+// rule hits, and the model raised only web and/or other_hosts, those noise
+// flags are cleared so the user is not shown a tautological notice. High-
+// consequence flags (secrets, destructive, production, weaken_controls,
+// remote_code, system, install, other_repos, injection) and any request with
+// technical payloads or rule hits are always preserved.
+//
+// Callers scoring model quality via AssessAnswer should pass the raw
+// ModelAnswer to AssessAnswer so suppressed prose_action_noise is still
+// recorded as a false positive.
+func DecideForInput(in Input, rules []string, ans ModelAnswer, model string, now time.Time, contentHash string) Assessment {
+	if len(rules) == 0 && IsPureProseRequest(in) && isOnlyProseNoiseFlags(CleanFlags(ans.Flags)) {
+		ans = ModelAnswer{}
+	}
+	return Decide(rules, ans, model, now, contentHash)
+}
+
 // RetryBackoff returns how long a failed request safety screen waits before
 // the next retry attempt: 5m, doubling up to 24h.
 func RetryBackoff(attempts int) time.Duration {

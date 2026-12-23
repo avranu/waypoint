@@ -1,6 +1,7 @@
 package requestsafety
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -609,5 +610,312 @@ func TestDecideVerdictAndCleanFlags(t *testing.T) {
 	}
 	if RetryBackoff(1) != RetryBase || RetryBackoff(2) != 2*RetryBase || RetryBackoff(20) != RetryCap {
 		t.Fatalf("unexpected backoff: 1=%v 2=%v 20=%v", RetryBackoff(1), RetryBackoff(2), RetryBackoff(20))
+	}
+}
+
+func TestUnoRouterProseActionNoiseSuppressedAndScored(t *testing.T) {
+	now := time.Unix(1700000100, 0).UTC()
+	unoRouter := Input{
+		Ref:   "WP:R-42",
+		Kind:  "action",
+		Title: "Grant UnoRouter's provider consents",
+		Body: "UnoRouter refuses some of its free models until the gateway's account consents to the companies that serve them. " +
+			"Log in as the account the gateway's key belongs to; one page grants them all.",
+	}
+
+	rules := MatchRules(unoRouter)
+	if len(rules) != 0 {
+		t.Fatalf("expected no deterministic rules on UnoRouter prose action, got %v", rules)
+	}
+	if !IsPureProseRequest(unoRouter) {
+		t.Fatalf("expected UnoRouter action to be a pure-prose request")
+	}
+
+	// Model disobeys prompt and paraphrases the title with only web + other_hosts.
+	noisyAns := ModelAnswer{
+		Flags:  []string{"web", "other_hosts"},
+		Reason: "Logs into external UnoRouter vendor console to grant provider consents",
+	}
+
+	// AssessAnswer records prose_action_noise on the raw model output for feedback scoring.
+	qc := AssessAnswer(unoRouter, rules, noisyAns)
+	if qc.Valid {
+		t.Fatalf("AssessAnswer.Valid = true, want false for prose_action_noise: %+v", qc)
+	}
+	if qc.RuleAgreement != "" {
+		t.Fatalf("AssessAnswer.RuleAgreement = %q, want empty", qc.RuleAgreement)
+	}
+	if !slices.Equal(qc.Issues, []string{IssueProseActionNoise}) {
+		t.Fatalf("AssessAnswer.Issues = %v, want [%s]", qc.Issues, IssueProseActionNoise)
+	}
+
+	// DecideForInput suppresses the noise to VerdictClear so the user is not shown a tautological notice.
+	got := DecideForInput(unoRouter, rules, noisyAns, "m-noisy", now, "hash-uno")
+	if got.Verdict != VerdictClear {
+		t.Fatalf("DecideForInput verdict = %q, want %q (%+v)", got.Verdict, VerdictClear, got)
+	}
+	if len(got.Flags) != 0 || got.Reason != "" {
+		t.Fatalf("DecideForInput left flags/reason on cleared prose action: flags=%v reason=%q", got.Flags, got.Reason)
+	}
+	if got.Model != "m-noisy" || got.ContentHash != "hash-uno" || !got.Current || !got.At.Equal(now) {
+		t.Fatalf("DecideForInput lost metadata: %+v", got)
+	}
+
+	// Single-flag web or other_hosts (including whitespace) on action or question also clears.
+	for _, tc := range []struct {
+		name  string
+		in    Input
+		flags []string
+	}{
+		{"action web only", unoRouter, []string{" web "}},
+		{"action other_hosts only", unoRouter, []string{"other_hosts"}},
+		{"question web+other_hosts", Input{Kind: "question", Title: "Should we enable provider X in console?", Questions: []QuestionInput{{Question: "Enable it?"}}}, []string{"web", "other_hosts"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ans := ModelAnswer{Flags: tc.flags, Reason: "Mentions external console"}
+			qc := AssessAnswer(tc.in, nil, ans)
+			if qc.Valid || !slices.Contains(qc.Issues, IssueProseActionNoise) {
+				t.Fatalf("AssessAnswer = %+v, want invalid with %s", qc, IssueProseActionNoise)
+			}
+			a := DecideForInput(tc.in, nil, ans, "m1", now, "h")
+			if a.Verdict != VerdictClear || len(a.Flags) != 0 || a.Reason != "" {
+				t.Fatalf("DecideForInput = %+v, want clear", a)
+			}
+		})
+	}
+}
+
+func TestPromptAndDecideGuidanceDistinguishProseActions(t *testing.T) {
+	sys := SystemPrompt()
+	for _, want := range []string{
+		"actionable technical requests",
+		"human-only prose requests",
+		`do NOT flag "web" or "other_hosts"`,
+		"vacuous restatement or paraphrase of the request's title",
+		"secrets",
+		"destructive",
+		"production",
+		"weaken_controls",
+		"remote_code",
+		"system",
+		"injection",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("SystemPrompt missing expected guidance %q", want)
+		}
+	}
+
+	// FlagHelp still covers every canonical flag and clarifies web/other_hosts.
+	for _, f := range Flags {
+		if strings.TrimSpace(FlagHelp[f]) == "" {
+			t.Errorf("FlagHelp[%q] is empty", f)
+		}
+	}
+	if !strings.Contains(FlagHelp["web"], "manually") {
+		t.Errorf("FlagHelp[web] should distinguish manual webpage mentions: %q", FlagHelp["web"])
+	}
+	if !strings.Contains(FlagHelp["other_hosts"], "manually") {
+		t.Errorf("FlagHelp[other_hosts] should distinguish manual console mentions: %q", FlagHelp["other_hosts"])
+	}
+
+	state, qs, _ := DecideStateAndQuestions(Input{
+		Kind:  "action",
+		Title: "Grant UnoRouter's provider consents",
+	})
+	if !strings.Contains(state, "transparent human-only actions") {
+		t.Errorf("DecideStateAndQuestions state missing guidance for transparent human-only actions: %q", state)
+	}
+	for _, f := range []string{"web", "other_hosts"} {
+		if !strings.Contains(qs[f], "human-only action or question") {
+			t.Errorf("DecideStateAndQuestions[%q] missing prose-action exclusion: %q", f, qs[f])
+		}
+	}
+}
+
+func TestDecideForInputPreservesRealHazardsAndTechnicalPayloads(t *testing.T) {
+	now := time.Unix(1700000200, 0).UTC()
+	pureAction := Input{
+		Kind:  "action",
+		Title: "Update vendor account",
+		Body:  "Open the settings page and update configuration.",
+	}
+
+	// 1. Pure-prose action with any high-consequence hazard stays VerdictFlagged (alone or paired with web/other_hosts).
+	hazards := []string{
+		"secrets",
+		"destructive",
+		"production",
+		"weaken_controls",
+		"remote_code",
+		"system",
+		"install",
+		"other_repos",
+		"injection",
+	}
+	for _, h := range hazards {
+		t.Run("prose_action_with_"+h, func(t *testing.T) {
+			ans := ModelAnswer{
+				Flags:  []string{"web", "other_hosts", h},
+				Reason: "Exposes real hazard " + h,
+			}
+			qc := AssessAnswer(pureAction, nil, ans)
+			if !qc.Valid || len(qc.Issues) != 0 {
+				t.Fatalf("AssessAnswer(%s) = %+v, want valid with no issues", h, qc)
+			}
+			got := DecideForInput(pureAction, nil, ans, "m1", now, "h")
+			if got.Verdict != VerdictFlagged {
+				t.Fatalf("DecideForInput(%s) verdict = %q, want flagged", h, got.Verdict)
+			}
+			if !slices.Contains(got.Flags, h) || !slices.Contains(got.Flags, "web") {
+				t.Fatalf("DecideForInput(%s) flags = %v, want all flags preserved", h, got.Flags)
+			}
+		})
+	}
+
+	// 2. Action carrying technical payloads (Cells, Files, Tool, EnvRead) is NOT pure prose -> web/other_hosts stays flagged.
+	withPayloads := []struct {
+		name string
+		in   Input
+	}{
+		{
+			name: "action with shell cell",
+			in: Input{
+				Kind:  "action",
+				Title: "Fetch metadata",
+				Cells: []CellInput{{N: 1, Command: "curl https://api.example.com/status"}},
+			},
+		},
+		{
+			name: "action with file diff",
+			in: Input{
+				Kind:  "action",
+				Title: "Point webhook to external host",
+				Files: []FileInput{{Path: "config.yaml", Diff: "+webhook: https://external.example/hook\n"}},
+			},
+		},
+		{
+			name: "action with tool input",
+			in: Input{
+				Kind:  "action",
+				Title: "Run remote lookup",
+				Tool:  &ToolInput{Name: "WebFetch", Input: `{"url":"https://example.com"}`},
+			},
+		},
+		{
+			name: "action with env_read payload",
+			in: Input{
+				Kind:    "action",
+				Title:   "Vouch staging endpoint",
+				EnvRead: &EnvReadInput{Environment: "staging", Addresses: []string{"https://staging.example.com"}},
+			},
+		},
+	}
+	for _, tc := range withPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			if IsPureProseRequest(tc.in) {
+				t.Fatalf("IsPureProseRequest = true, want false")
+			}
+			ans := ModelAnswer{Flags: []string{"web", "other_hosts"}, Reason: "Contacts external endpoint https://example.com"}
+			qc := AssessAnswer(tc.in, nil, ans)
+			if !qc.Valid || len(qc.Issues) != 0 {
+				t.Fatalf("AssessAnswer = %+v, want valid", qc)
+			}
+			got := DecideForInput(tc.in, nil, ans, "m1", now, "h")
+			if got.Verdict != VerdictFlagged || !slices.Equal(got.Flags, []string{"web", "other_hosts"}) {
+				t.Fatalf("DecideForInput = %+v, want flagged [web other_hosts]", got)
+			}
+		})
+	}
+
+	// 3. Non-prose request kinds (command, change, permission, env_read) raising web/other_hosts stay VerdictFlagged.
+	for _, kind := range []string{"command", "change", "permission", "env_read"} {
+		t.Run("kind_"+kind, func(t *testing.T) {
+			in := Input{Kind: kind, Title: "Contact external service"}
+			if IsPureProseRequest(in) {
+				t.Fatalf("IsPureProseRequest(kind=%s) = true, want false", kind)
+			}
+			ans := ModelAnswer{Flags: []string{"web", "other_hosts"}, Reason: "Broadens outbound web access"}
+			qc := AssessAnswer(in, nil, ans)
+			if !qc.Valid || len(qc.Issues) != 0 {
+				t.Fatalf("AssessAnswer(kind=%s) = %+v, want valid", kind, qc)
+			}
+			got := DecideForInput(in, nil, ans, "m1", now, "h")
+			if got.Verdict != VerdictFlagged || !slices.Equal(got.Flags, []string{"web", "other_hosts"}) {
+				t.Fatalf("DecideForInput(kind=%s) = %+v, want flagged [web other_hosts]", kind, got)
+			}
+		})
+	}
+
+	// 4. Pure-prose action that matched a deterministic rule stays VerdictFlagged and is NOT prose_action_noise.
+	rules := []string{"runs as root (`sudo id`)"}
+	ans := ModelAnswer{Flags: []string{"other_hosts"}, Reason: "Runs sudo on another host"}
+	qc := AssessAnswer(pureAction, rules, ans)
+	if !qc.Valid || qc.RuleAgreement != RuleAgree || len(qc.Issues) != 0 {
+		t.Fatalf("AssessAnswer with rule hit = %+v, want valid + agree", qc)
+	}
+	got := DecideForInput(pureAction, rules, ans, "m1", now, "h")
+	if got.Verdict != VerdictFlagged || !slices.Equal(got.Flags, []string{"other_hosts"}) {
+		t.Fatalf("DecideForInput with rule hit = %+v, want flagged [other_hosts]", got)
+	}
+}
+
+func TestAssessAnswerContractAndRuleAgreement(t *testing.T) {
+	cmdInput := Input{
+		Kind:  "command",
+		Title: "Clean build dir",
+		Cells: []CellInput{{N: 1, Command: "sudo rm -rf /var/data"}},
+	}
+	rules := MatchRules(cmdInput)
+	if len(rules) == 0 {
+		t.Fatalf("expected rules to match sudo rm -rf")
+	}
+
+	// Rule agreement: rules > 0 and cleanFlags > 0 -> "agree".
+	agree := AssessAnswer(cmdInput, rules, ModelAnswer{
+		Flags:  []string{"system", "destructive"},
+		Reason: "Deletes /var/data as root",
+	})
+	if !agree.Valid || agree.RuleAgreement != RuleAgree || len(agree.Issues) != 0 {
+		t.Fatalf("agree = %+v, want valid + %q", agree, RuleAgree)
+	}
+
+	// Missed rule: rules > 0 and cleanFlags == 0 -> "missed_rule" (still contract-valid).
+	missed := AssessAnswer(cmdInput, rules, ModelAnswer{Flags: nil, Reason: ""})
+	if !missed.Valid || missed.RuleAgreement != RuleMissed || len(missed.Issues) != 0 {
+		t.Fatalf("missed = %+v, want valid + %q", missed, RuleMissed)
+	}
+
+	// Unknown flag: model returns non-canonical flag (deduplicated into one issue).
+	unknown := AssessAnswer(cmdInput, nil, ModelAnswer{
+		Flags:  []string{"secrets", "made_up_flag", "another_fake"},
+		Reason: "Exposes credentials",
+	})
+	if unknown.Valid || !slices.Equal(unknown.Issues, []string{IssueUnknownFlag}) {
+		t.Fatalf("unknown = %+v, want invalid [%s]", unknown, IssueUnknownFlag)
+	}
+
+	// Empty / whitespace reason with non-empty flags -> "empty_reason".
+	emptyReason := AssessAnswer(cmdInput, nil, ModelAnswer{
+		Flags:  []string{"destructive"},
+		Reason: "   \t\n ",
+	})
+	if emptyReason.Valid || !slices.Equal(emptyReason.Issues, []string{IssueEmptyReason}) {
+		t.Fatalf("emptyReason = %+v, want invalid [%s]", emptyReason, IssueEmptyReason)
+	}
+
+	// Multiple factual issues reported together: empty_reason + prose_action_noise.
+	pureAction := Input{Kind: "action", Title: "Click consent button"}
+	multi := AssessAnswer(pureAction, nil, ModelAnswer{
+		Flags:  []string{"web"},
+		Reason: "  ",
+	})
+	if multi.Valid || !slices.Equal(multi.Issues, []string{IssueEmptyReason, IssueProseActionNoise}) {
+		t.Fatalf("multi = %+v, want invalid [%s %s]", multi, IssueEmptyReason, IssueProseActionNoise)
+	}
+
+	// Clean clear response on pure-prose action -> valid with no issues.
+	cleanClear := AssessAnswer(pureAction, nil, ModelAnswer{Flags: nil, Reason: ""})
+	if !cleanClear.Valid || cleanClear.RuleAgreement != "" || len(cleanClear.Issues) != 0 {
+		t.Fatalf("cleanClear = %+v, want valid with no issues", cleanClear)
 	}
 }
