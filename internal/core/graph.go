@@ -661,9 +661,10 @@ type GraphEdge struct {
 // GraphHit is a node with how far it is from the one asked about.
 type GraphHit struct {
 	GraphNode
-	Distance float64     `json:"distance"`
-	Hops     int         `json:"hops"`
-	Path     []GraphEdge `json:"path"` // from the center to it
+	Distance        float64     `json:"distance"`
+	Hops            int         `json:"hops"`
+	Path            []GraphEdge `json:"path"` // from the center to it
+	SessionThreadID string      `json:"session_thread_id,omitempty"`
 }
 
 // GraphView is what lies around one thing.
@@ -1285,9 +1286,9 @@ func (s *Service) Path(ctx context.Context, actor *Actor, from, to, project stri
 // nearbyMax caps the work in progress a task's answer lists as nearby.
 const nearbyMax = 3
 
-// nearbyWork is the open work in progress nearest a task, four steps out (a shared file is four: task, pull request, file, pull request, task)
-// with guesses, leaving out what its answer already lists. It never fails
-// the answer: a graph that can't be read lists nothing.
+// nearbyWork is the open work in progress nearest a task via explicit links
+// or shared PRs/files (no word-similarity guesses and no 2-hop co-mention hubs),
+// leaving out what its answer already lists. It never fails the answer.
 func (s *Service) nearbyWork(ctx context.Context, actor *Actor, t *AgentTask) []GraphHit {
 	d := t.Issue
 	listed := map[string]bool{d.Key: true}
@@ -1303,18 +1304,68 @@ func (s *Service) nearbyWork(ctx context.Context, actor *Actor, t *AgentTask) []
 	for _, i := range t.Named {
 		listed[i.Key] = true
 	}
-	v, err := s.Neighbourhood(ctx, actor, GraphQuery{Ref: d.Key, Hops: 4, Limit: 200, Guesses: true, Types: []string{KIssue}, Open: true})
+	v, err := s.Neighbourhood(ctx, actor, GraphQuery{Ref: d.Key, Hops: 4, Limit: 200, Guesses: false, Types: []string{KIssue}, Open: true})
 	if err != nil {
 		return nil
 	}
 	var out []GraphHit
 	for _, h := range v.Nodes {
-		if h.State != "in_progress" || listed[h.Ref] {
+		if h.State != "in_progress" || listed[h.Ref] || !nearbyRelevantPath(h.Path) {
 			continue
+		}
+		if actor != nil && actor.User != nil {
+			h.SessionThreadID = s.activeIssueThreadID(ctx, actor.ID(), actor.Session, h.Node)
 		}
 		if out = append(out, h); len(out) == nearbyMax {
 			break
 		}
 	}
 	return out
+}
+
+// nearbyRelevantPath filters out inferred edges and multi-hop pure-mention
+// chains (e.g. A mentions X, B mentions X) so unrelated tasks sharing a common
+// ADR/goal mention aren't surfaced as concurrent work.
+func nearbyRelevantPath(path []GraphEdge) bool {
+	if len(path) == 0 {
+		return false
+	}
+	allMentions := true
+	for _, e := range path {
+		if e.Basis == "inferred" || e.Kind == "similar" {
+			return false
+		}
+		if e.Kind != "mentions" {
+			allMentions = false
+		}
+	}
+	if len(path) >= 2 && allMentions {
+		return false
+	}
+	return true
+}
+
+// activeIssueThreadID returns the newest active T3 thread ID for an issue
+// owned by userID (excluding callerSession), or "" when none is active or too long.
+func (s *Service) activeIssueThreadID(ctx context.Context, userID, callerSession int64, node string) string {
+	idStr, ok := strings.CutPrefix(node, "issue:")
+	if !ok {
+		return ""
+	}
+	var issueID int64
+	if _, err := fmt.Sscanf(idStr, "%d", &issueID); err != nil || issueID <= 0 {
+		return ""
+	}
+	var tid string
+	err := s.db.R.QueryRowContext(ctx, `SELECT t3_thread_id FROM agent_sessions
+		WHERE user_id = ? AND issue_id = ? AND ended_at IS NULL AND t3_thread_id != '' AND id != ?
+		ORDER BY last_seen_at DESC, id DESC LIMIT 1`, userID, issueID, callerSession).Scan(&tid)
+	if err != nil {
+		return ""
+	}
+	tid = strings.TrimSpace(tid)
+	if len(tid) > 64 {
+		return ""
+	}
+	return tid
 }

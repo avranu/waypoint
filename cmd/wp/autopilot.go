@@ -436,7 +436,7 @@ func cmdAutopilotSet(c *cli, args []string) error {
 	days := fs.String("days", "", "only start tasks on these days: `mon-fri`, sat,sun (all: off)")
 	spendLeft := fs.String("spend-left", "", "`on`: over the week's last --week-end hours, start sessions past --at-once so the week's quota is used by its reset; off (with --defaults)")
 	spendAtOnce := fs.Int("spend-at-once", 0, "while it uses what's left, run at most `N` autopilot sessions across your projects (1-20, default 3; with --defaults)")
-	model := fs.String("model", "", "which model picks up autopilot tasks: `t3/antigravity/gemini-4-neon`, claude, claude/sonnet, … (wp autopilot models lists them)")
+	model := fs.String("model", "", "which model picks up autopilot tasks: `t3/antigravity/gemini`, claude, claude/sonnet, … (wp autopilot models lists them)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err

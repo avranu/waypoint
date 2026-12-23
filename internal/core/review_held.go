@@ -1212,9 +1212,7 @@ func (s *Service) shippedText(key, label string, pr *PRDetail, armed, babysat, e
 		b.WriteString(" It " + strings.Join(notes, "; ") + ".")
 	}
 	if key != "" {
-		b.WriteString(" The task is In Review; there is nothing more to run.")
-	} else {
-		b.WriteString(" There is nothing more to run.")
+		b.WriteString(" The task is In Review.")
 	}
 	if t := strings.TrimSpace(summary); t != "" {
 		what := cmp(key, pr.Title)
@@ -1247,9 +1245,7 @@ func (s *Service) quotaSkippedShippedText(key, label string, pr *PRDetail, retro
 		b.WriteString(" It " + strings.Join(notes, "; ") + ".")
 	}
 	if key != "" {
-		b.WriteString(" The task is In Review; there is nothing more to run.")
-	} else {
-		b.WriteString(" There is nothing more to run.")
+		b.WriteString(" The task is In Review.")
 	}
 	if t := strings.TrimSpace(summary); t != "" {
 		what := cmp(key, pr.Title)

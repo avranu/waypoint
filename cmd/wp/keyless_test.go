@@ -18,7 +18,7 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 	first, second, third := s.task("First"), s.task("Second"), s.task("Third")
 
 	out := s.wp("next", first, "--no-brief")
-	if !strings.Contains(out, "When done, run `wp ship -m \"what you did\" --summary \"your reply to the person\"`; if it ships cleanly, that reply ends your turn (add `--check \"CMD\"` to run your checks first, and `--shot URL` for each new frontend change). File questions with `wp ask \"question\"`, and if you need to give the task back, use `wp release -m \"why\"`.") {
+	if !strings.Contains(out, "When done, run `wp ship -m \"what you did\" --summary \"your reply\"` (add `--check \"CMD\"` for checks, `--shot URL` for frontend changes); if it ships cleanly, end your turn. File questions with `wp ask \"question\"`; give it back with `wp release -m \"why\"`.") {
 		t.Errorf("one task:\n%s", out)
 	}
 	if out = s.wp("next", first, "--no-brief"); !strings.Contains(out, "`wp ship -m") {
@@ -87,10 +87,10 @@ func TestAssignedNextOpensAndEndsTheAnswer(t *testing.T) {
 		t.Errorf("head:\n%s", out)
 	}
 	last := out[strings.LastIndex(out, "\n")+1:]
-	if !strings.HasPrefix(last, "Assess and complete the task as appropriate.") {
+	if !strings.HasPrefix(last, taskClosing) {
 		t.Errorf("last line isn't what to do:\n%s", out)
 	}
-	if strings.Count(out, "Assess and complete") != 1 {
+	if strings.Count(out, "Assess the task") != 1 {
 		t.Errorf("said twice:\n%s", out)
 	}
 	s.wp("hold", "-m", "stale")

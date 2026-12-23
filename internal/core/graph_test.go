@@ -320,4 +320,15 @@ func TestGraphNearbyWork(t *testing.T) {
 	if task, _ = e.s.agentTask(e.ctx, e.admin, e.issueID(f.prA.Key)); len(task.Nearby) != 0 {
 		t.Errorf("listed a related task again: %+v", task.Nearby)
 	}
+
+	// Verify noisy 2-hop mention chains and word-similarity guesses are filtered out.
+	if nearbyRelevantPath([]GraphEdge{{Kind: "mentions"}, {Kind: "mentions"}}) {
+		t.Error("expected 2-hop mentions chain to be rejected")
+	}
+	if nearbyRelevantPath([]GraphEdge{{Kind: "similar", Basis: "inferred"}}) {
+		t.Error("expected inferred similarity edge to be rejected")
+	}
+	if !nearbyRelevantPath([]GraphEdge{{Kind: "blocks", Basis: "person"}}) {
+		t.Error("expected direct explicit edge to be kept")
+	}
 }

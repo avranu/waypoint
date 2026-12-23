@@ -1077,6 +1077,12 @@ func TestRequestBareNumberIsCode(t *testing.T) {
 	s.asHuman()
 	ambiguous("request", "answer", "1", "--choice", "yes")
 	ambiguous("request", "wait", "1", "--timeout", "1s")
+	// Inside the project repo, wp request show 1 resolves cleanly to this project's R-1.
+	if out, code := s.run("request", "show", "1"); code != 0 || !strings.Contains(out, mine.Ref) || strings.Contains(out, decoy.Ref) {
+		t.Errorf("wp request show 1 in project repo: %d %s", code, out)
+	}
+	// Outside any project repo, bare 1 is ambiguous and fails clearly.
+	t.Chdir(t.TempDir())
 	ambiguous("request", "show", "1")
 	if d, err := s.svc.GetRequest(ctx, s.me, decoy.Ref, 0); err != nil || d.State != "open" || len(d.Watches) != 0 {
 		t.Errorf("the decoy was touched: %+v %v", d, err)
@@ -1302,5 +1308,84 @@ func TestRequestSafetyCLIOutput(t *testing.T) {
 	showOut, code := s.run("request", "show", "R-1")
 	if code != 0 || !strings.Contains(showOut, "Safety notice (advisory):") || !strings.Contains(showOut, "runs as root") {
 		t.Fatalf("request show: code=%d out=\n%s", code, showOut)
+	}
+}
+
+func TestRequestCodesFlexibleFormats(t *testing.T) {
+	// Read-only show accepts all unambiguous forms including project shorthands and colon comma lists.
+	got, err := requestShowCodes([]string{"211", "R-139", "WP-677", "WP:123,456", "WP:R-789", "WP900", "R555", "me:3", "me:R-9"})
+	if err != nil {
+		t.Fatalf("requestShowCodes valid: %v", err)
+	}
+	want := []string{"R-211", "R-139", "WP:R-677", "WP:R-123", "WP:R-456", "WP:R-789", "WP:R-900", "R-555", "me:R-3", "me:R-9"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("requestShowCodes = %v, want %v", got, want)
+	}
+	// Mutating requestCodes accepts R- and colon forms, but rejects stray words like option2 and issue-key WP-677 (WP-2180).
+	mutGot, err := requestCodes([]string{"211", "R-139", "R555", "WP:123,456", "WP:R-789", "me:3"})
+	if err != nil {
+		t.Fatalf("requestCodes valid: %v", err)
+	}
+	mutWant := []string{"R-211", "R-139", "R-555", "WP:R-123", "WP:R-456", "WP:R-789", "me:R-3"}
+	if strings.Join(mutGot, ",") != strings.Join(mutWant, ",") {
+		t.Fatalf("requestCodes = %v, want %v", mutGot, mutWant)
+	}
+	for _, bad := range [][]string{{"R-3", "option", "2"}, {"R-3", "option2"}, {"WP-677"}, {"v2"}, {"hello"}} {
+		if _, err := requestCodes(bad); err == nil {
+			t.Errorf("requestCodes(%v) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestRequestShowFlexibleFormatsAndProjectScope(t *testing.T) {
+	s := newSessionEnv(t)
+	ctx := context.Background()
+	r1, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+		Kind:      core.RequestQuestion,
+		Project:   s.project.Key,
+		Title:     "First question?",
+		Questions: []core.Question{{Question: "First question?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+		Kind:      core.RequestQuestion,
+		Project:   s.project.Key,
+		Title:     "Second question?",
+		Questions: []core.Question{{Question: "Second question?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a second project with R-1 and R-2, plus an extra R-3 only in OTH
+	// to verify: (a) in-project auto-scoping resolves cleanly, (b) missing home
+	// R-3 does NOT silently fall back to OTH:R-3.
+	other, err := s.svc.CreateProject(ctx, s.me, core.ProjectInput{Key: ptr("OTH"), Name: ptr("Other")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range []string{"Other project R-1?", "Other project R-2?", "Other project R-3?"} {
+		if _, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+			Kind:      core.RequestQuestion,
+			Project:   other.Key,
+			Title:     title,
+			Questions: []core.Question{{Question: title}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pk := s.project.Key
+	out, code := s.run("request", "show", "1", "R-2", pk+"-1", pk+":2", pk+":R-1", pk+"2", "R1")
+	if code != 0 {
+		t.Fatalf("wp request show flexible formats failed (%d):\n%s", code, out)
+	}
+	if !strings.Contains(out, r1.Ref) || !strings.Contains(out, r2.Ref) || strings.Contains(out, "Other project") {
+		t.Fatalf("unexpected request show output:\n%s", out)
+	}
+	// Missing R-3 in home project must NOT silently display OTH:R-3.
+	if missOut, missCode := s.run("request", "show", "3"); missCode == 0 || strings.Contains(missOut, "Other project R-3?") {
+		t.Fatalf("wp request show 3 leaked another project's request (%d):\n%s", missCode, missOut)
 	}
 }

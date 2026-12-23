@@ -359,27 +359,25 @@ func checkoutReportPair(dir, key string, fetchErr error) (core, full string) {
 		cb.WriteString(s)
 		fb.WriteString(s)
 	}
-	writeBoth("Checkout")
-	if fetchErr != nil {
-		writeBoth(fmt.Sprintf(" (fetch failed: %s; remote branches as of the last fetch)", fetchErr))
-	} else if fetchRemote(top) != "" {
-		writeBoth(" (just fetched)")
+	switch {
+	case fetchErr != nil:
+		writeBoth(fmt.Sprintf("Checkout (fetch failed: %s; remote branches as of the last fetch):\n", fetchErr))
+	case fetchRemote(top) != "":
+		writeBoth("Fetched checkout:\n")
+	default:
+		writeBoth("Checkout:\n")
 	}
-	writeBoth(":\n")
 
 	remote := fetchRemote(top)
 	base := checkoutBase(top, remote)
 	branch := git("symbolic-ref", "--short", "-q", "HEAD")
-	where := "on " + branch
+	where := "(branch " + branch + ")"
 	if branch == "" {
-		where = "detached at " + git("rev-parse", "--short", "HEAD")
-	}
-	if _, _, wt := gitInfo(top); wt {
-		where += " (a linked worktree)"
+		where = "(detached at " + git("rev-parse", "--short", "HEAD") + ")"
 	}
 	line := fmt.Sprintf("  %s %s", top, where)
 	if base != "" && base != branch {
-		line += ", " + aheadBehind(top, base, "HEAD")
+		line += " " + aheadBehind(top, base, "HEAD")
 	}
 	if up := git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"); up != "" && up != base {
 		if n, _ := strconv.Atoi(git("rev-list", "--count", up+"..HEAD")); n > 0 {
@@ -459,7 +457,7 @@ func checkoutBase(top, remote string) string {
 	return ""
 }
 
-// aheadBehind says where ref stands against base: "even with origin/main",
+// aheadBehind says where ref stands against base: "up to date with origin/main",
 // "3 behind origin/main", "2 ahead of and 3 behind origin/main".
 func aheadBehind(top, base, ref string) string {
 	out, err := gitIn(top, "rev-list", "--left-right", "--count", base+"..."+ref)
@@ -473,7 +471,7 @@ func aheadBehind(top, base, ref string) string {
 	behind, ahead := f[0], f[1]
 	switch {
 	case ahead == "0" && behind == "0":
-		return "even with " + base
+		return "up to date with " + base
 	case ahead == "0":
 		return behind + " behind " + base
 	case behind == "0":

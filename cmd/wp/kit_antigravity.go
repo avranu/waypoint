@@ -61,9 +61,9 @@ description: >-
 <!-- installed by wp hook antigravity -->
 # Ralph Loop (Progressive Disclosure)
 
-If a Waypoint loop is not already active for this prompt, start one with ` + "`wp loop start \"<PROMPT>\"`" + `.
-Own the goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.
-Waypoint's Stop hook progressively discloses deterministic checks (` + "`wp loop check`" + `) and fresh-context independent verification (` + "`wp loop verify-prompt`" + ` + ` + "`wp loop record`" + `) when you finish.
+If no loop is active, start one with ` + "`wp loop start \"<PROMPT>\"`" + `.
+` + loopGoalDirective + `
+Stop hooks progressively disclose ` + "`wp loop check`" + ` and fresh-context verification (` + "`wp loop verify-prompt`" + ` + ` + "`wp loop record`" + `).
 `,
 	"do": `---
 name: do
@@ -74,9 +74,9 @@ description: >-
 <!-- installed by wp hook antigravity -->
 # Do Task End-to-End
 
-If a Waypoint loop is not already active for this task, start one with ` + "`wp loop start --task <KEY>`" + `.
-Claim the task (` + "`wp next <KEY> --no-worktree`" + ` if already in a worktree, otherwise ` + "`wp next <KEY>`" + `), own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
-Waypoint's Stop hook progressively discloses deterministic checks, fresh-context independent verification, and ` + "`wp ship`" + `.
+If no loop is active, start one with ` + "`wp loop start --task <KEY>`" + `.
+Claim with ` + "`wp next <KEY> --no-worktree`" + ` (in a worktree) or ` + "`wp next <KEY>`" + `. ` + loopTaskDirective + `
+Stop hooks progressively disclose deterministic checks, fresh-context verification, and ` + "`wp ship`" + `.
 `,
 }
 

@@ -40,7 +40,7 @@ func TestSessionPauseHooks(t *testing.T) {
 	if g := gate(); !strings.Contains(g, `"permissionDecision":"deny"`) || !strings.Contains(g, "Robin paused agents") || !strings.Contains(g, "41% of the week") {
 		t.Errorf("gate while paused: %s", g)
 	}
-	if n := nudge("s1"); !strings.Contains(n, "note what is left") || strings.Contains(n, "deny") {
+	if n := nudge("s1"); !strings.Contains(n, "note what remains") || strings.Contains(n, "deny") {
 		t.Errorf("first nudge: %s", n)
 	}
 	if n := nudge("s1"); n != "" {

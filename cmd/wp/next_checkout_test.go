@@ -53,7 +53,7 @@ func TestCheckoutReport(t *testing.T) {
 	}
 
 	before := checkoutReport(clone, "WP-301", nil)
-	if strings.Contains(before, "Third commit") || !strings.Contains(before, "even with origin/main") {
+	if strings.Contains(before, "Third commit") || !strings.Contains(before, "up to date with origin/main") {
 		t.Errorf("before the fetch, origin/main is what the clone last saw:\n%s", before)
 	}
 
@@ -66,8 +66,8 @@ func TestCheckoutReport(t *testing.T) {
 	}
 	out := checkoutReport(clone, "WP-301", nil)
 	for _, want := range []string{
-		"Checkout (just fetched):",
-		clone + " on main, 1 behind origin/main",
+		"Fetched checkout:",
+		clone + " (branch main) 1 behind origin/main",
 		"Uncommitted (2 files):",
 		"     M a.txt",
 		"    ?? new.txt",
@@ -105,7 +105,7 @@ func TestCheckoutReportBranchAhead(t *testing.T) {
 	git(t, clone, "add", "d.txt")
 	git(t, clone, "commit", "-q", "-m", "Work")
 	out := checkoutReport(clone, "WP-301", nil)
-	for _, want := range []string{"on wp-301-here, 1 ahead of origin/main"} {
+	for _, want := range []string{"(branch wp-301-here) 1 ahead of origin/main"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report lacks %q:\n%s", want, out)
 		}
@@ -153,7 +153,7 @@ func TestNextPrintsCheckout(t *testing.T) {
 	}
 	key := mk("Show the checkout")
 	out := s.wp("next", key, "-p", p)
-	for _, want := range []string{"Checkout (just fetched):", "Latest on origin/main:"} {
+	for _, want := range []string{"Fetched checkout:", "Latest on origin/main:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("next lacks %q:\n%s", want, out)
 		}

@@ -70,14 +70,14 @@ func TestSlotWaitETA(t *testing.T) {
 
 func TestSlotETAMessage(t *testing.T) {
 	got := slotETAMessage("tests", true, min2(20), min2(30), true)
-	want := "The test is queued, and is expected to complete in 60 minutes. If you have other work to do in the meantime, handle it while you wait. Otherwise, end your turn and you'll be notified when the test concludes."
+	want := "The test is queued, and is expected to complete in 60 minutes. Handle other work while waiting, or end your turn to be notified when the test finishes."
 	if got != want {
 		t.Errorf("queued:\n%s\nwant:\n%s", got, want)
 	}
 	if got := slotETAMessage("tests", false, 0, min2(10), true); !strings.HasPrefix(got, "The test is running, and is expected to complete in 12 minutes.") {
 		t.Errorf("running: %s", got)
 	}
-	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.HasPrefix(got, "The command is running,") || !strings.Contains(got, "when the command concludes") {
+	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.HasPrefix(got, "The command is running,") || !strings.Contains(got, "when the command finishes") {
 		t.Errorf("another slot's command: %s", got)
 	}
 	if got := slotETAMessage("tests", false, 0, min2(1), true); !strings.Contains(got, "in 1 minute.") {

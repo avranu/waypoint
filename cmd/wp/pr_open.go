@@ -330,7 +330,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		f.shipSummary, f.shipSummaryGiven = *so.summary, true
 	}
 	if (*f.body != "" || *f.file != "") && c.agentHeader() != "" && !c.asJSON {
-		c.println("Notice: Waypoint writes the description from -m, the commits, the task and the recorded tests; your -f/--body replaces it. Next time leave it out.")
+		c.println("Note: -f/--body replaces Waypoint's auto-generated PR description; omit it unless needed.")
 	}
 	o, raw, err := reopenPR(c, f)
 	if err != nil {
@@ -562,7 +562,7 @@ func readShipTurn(o *openedPR) shipTurn {
 }
 
 // shipEndsLine is what wp ship says once it has marked the turn to end.
-const shipEndsLine = "Waypoint ends the turn here and shows the person your --summary as the reply (should the turn go on, end it with that summary)."
+const shipEndsLine = "Waypoint ends the turn here and sends your --summary as the reply."
 
 // shipNeedsAgent is why a ship needs the agent's turn to go on ("": nothing
 // does): what wp ship said before the pull request (before), a notice or

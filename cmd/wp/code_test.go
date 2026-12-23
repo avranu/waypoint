@@ -54,8 +54,8 @@ func TestCodeCommands(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "core/merge.go") || !strings.Contains(out, "4  func MergeReady(id int) bool") {
 		t.Fatalf("find: code %d\n%s", code, out)
 	}
-	if !strings.Contains(errw, "building the code index") {
-		t.Errorf("first use should say it is building: %q", errw)
+	if errw != "" {
+		t.Errorf("first use should be quiet: %q", errw)
 	}
 	if _, errw, _ = runCode(t, "find", "MergeReady"); errw != "" {
 		t.Errorf("second use should be quiet: %q", errw)

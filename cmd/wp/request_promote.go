@@ -170,16 +170,17 @@ func (c *cli) answeredRequestsSection(key, project, title, question string, maxT
 	items := make([]precedent.AnsweredSummary, 0, len(res.Hits))
 	for _, h := range res.Hits {
 		items = append(items, precedent.AnsweredSummary{
-			ID:     h.ID,
-			Ref:    h.Ref,
-			Title:  h.Title,
-			Answer: h.Summary,
-			State:  h.State,
+			ID:       h.ID,
+			Ref:      h.Ref,
+			Title:    h.Title,
+			Answer:   h.Summary,
+			State:    h.State,
+			IssueKey: h.IssueKey,
 		})
 	}
 	maxChars := precedent.DefaultMaxAnsweredChars
 	if maxTokens > 0 && maxTokens*4 < maxChars {
 		maxChars = maxTokens * 4
 	}
-	return precedent.FormatAnsweredBlock("Relevant answered requests (check before asking):", items, 3, maxChars)
+	return precedent.FormatAnsweredBlockForProject("Related requests:", project, items, 3, maxChars)
 }

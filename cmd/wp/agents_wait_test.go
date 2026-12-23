@@ -77,25 +77,25 @@ func TestNoopRefusal(t *testing.T) {
 	if k, text := nilC.hookRefusalFor(bashIn("a1", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "background command") {
 		t.Errorf("nil cli, task running: %s %q", k, text)
 	}
-	if k, text := nilC.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "you are told when it exits") {
+	if k, text := nilC.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "notified on exit") {
 		t.Errorf("nil cli, main, task running: %s %q", k, text)
 	}
-	if k, text := c.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "does nothing") || strings.Contains(text, "Monitor") {
+	if k, text := c.hookRefusalFor(bashIn("", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "No-op command") || strings.Contains(text, "Monitor") {
 		t.Errorf("task running: %s %q", k, text)
 	}
 	bgTaskRunning = func(string) bool { return false }
 	startAgent(c, "f2", "kid9", true)
-	if k, text := c.hookRefusalFor(bashIn("f2", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "agents are still running") {
+	if k, text := c.hookRefusalFor(bashIn("f2", "echo done", false)); k != "noop-poll" || !strings.Contains(text, "Agents are still running") {
 		t.Errorf("live children: %s %q", k, text)
 	}
 	bgTaskRunning = func(string) bool { return true }
 	_, sub := c.hookRefusalFor(bashIn("a1", "echo waiting", false))
 	_, fg := c.hookRefusalFor(bashIn("f1", "echo waiting", false))
 	_, main := c.hookRefusalFor(bashIn("", "echo waiting", false))
-	if !strings.Contains(sub, "end your turn and you are woken") || !strings.Contains(main, "you are told when it exits") || strings.Contains(sub+main+fg, "Monitor") {
+	if !strings.Contains(sub, "end your turn to be woken") || !strings.Contains(main, "notified on exit") || strings.Contains(sub+main+fg, "Monitor") {
 		t.Errorf("task: %q / %q", sub, main)
 	}
-	if !strings.Contains(fg, "600000") || strings.Contains(fg, "end your turn and you") || !strings.Contains(fg, "stops it") {
+	if !strings.Contains(fg, "600000") || strings.Contains(fg, "end your turn to be") || !strings.Contains(fg, "stops it") {
 		t.Errorf("task, foreground: %q", fg)
 	}
 	bgTaskRunning = func(string) bool { return false }
@@ -108,29 +108,29 @@ func TestNoopRefusal(t *testing.T) {
 	}
 	startAgent(c, "f1", "kid3", false)
 	_, fg = c.hookRefusalFor(bashIn("f1", "echo waiting", false))
-	if !strings.Contains(fg, "wp agents wait` in the foreground") || !strings.Contains(fg, "600000") || strings.Contains(fg, "run_in_background: true") || strings.Contains(fg, "Monitor") {
+	if !strings.Contains(fg, "wp agents wait` in foreground") || !strings.Contains(fg, "600000") || strings.Contains(fg, "run_in_background: true") || strings.Contains(fg, "Monitor") {
 		t.Errorf("children, foreground: %q", fg)
 	}
-	if strings.Contains(main, "wp agents wait") || strings.Contains(main, "agents you started") {
+	if strings.Contains(main, "wp agents wait") || strings.Contains(main, "Agents are still running") {
 		t.Errorf("children, main (not its agents): %q", main)
 	}
 	c.trackAgentParent(hookEventInput{SessionID: "s", AgentID: "", ToolResponse: []byte(`{"agentId":"kid"}`)})
 	_, main = c.hookRefusalFor(bashIn("", "echo waiting", false))
-	if strings.Contains(main, "wp agents wait") || !strings.Contains(main, "agents you started") {
+	if strings.Contains(main, "wp agents wait") || !strings.Contains(main, "Agents are still running") {
 		t.Errorf("children, main: %q", main)
 	}
 }
 
 // reEndWarning is the one sentence that may mention ending the turn in a
 // foreground agent's text: the warning that doing so ends its run.
-var reEndWarning = regexp.MustCompile(`Ending your turn instead ends your run[^.]*\.`)
+var reEndWarning = regexp.MustCompile(`(?:Ending your turn instead ends your run|Don't end your turn[^.]*|ending your turn stops[^.]*)\.?`)
 
 func TestSleepTexts(t *testing.T) {
 	cases := map[string]string{
 		"sleep 60; wp pr show 5":      "wp pr wait N",
 		"sleep 60; wp request show 1": "wp request wait R-N",
 		"sleep 9; wp agents ls":       "wp agents wait",
-		"sleep 9; wp testsum -- x":    "queue for the slot",
+		"sleep 9; wp testsum -- x":    "queue themselves",
 	}
 	for cmd, want := range cases {
 		for _, who := range []caller{callerBg, callerFg, callerMain} {
@@ -168,7 +168,7 @@ func TestMonitorNote(t *testing.T) {
 	in := `{"session_id":"s","agent_id":"a","tool_name":"Monitor","tool_input":{"command":"sleep 5; echo hi"}}`
 	var out bytes.Buffer
 	hookClaudeNudge(c, strings.NewReader(in), &out)
-	if !strings.Contains(out.String(), "does not keep a subagent's run open") || strings.Contains(out.String(), "Sleeping") || !strings.Contains(out.String(), "run_in_background: true") {
+	if !strings.Contains(out.String(), "won't keep a subagent open") || strings.Contains(out.String(), "Sleeping") || !strings.Contains(out.String(), "run_in_background: true") {
 		t.Errorf("first: %q", out.String())
 	}
 	startAgent(c, "", "f", false)

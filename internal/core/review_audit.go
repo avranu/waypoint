@@ -2560,11 +2560,7 @@ func grokReviewPrompt(a *CodeAudit, todo []CodeAuditFinding) string {
 	var b strings.Builder
 	id := todo[0].ID
 	fmt.Fprintf(&b, "Audit #%d (adversarial review by %s) is below. Its findings are another model's claims, not facts.\n\n", a.ID, auditModelLabel(a.Model))
-	fmt.Fprintf(&b, "Assess every claim to determine if it is legitimate and a change would be consistent with our codebase and goals. Fix any that are. "+
-		"Follow TDD to write tests for any failures before you produce a fix, so we ensure no future regressions. "+
-		"If there are any findings, comments, data, or unrelated issues you don't fix here, file them in waypoint so they aren't lost when the session is over (`wp new task \"description\"`, `wp comment \"message\"`, etc). "+
-		"Record each verdict: %s. "+
-		"When you're done, run `wp ship --summary \"what you fixed, filed and rejected, and why\"`: the summary is your reply to the user.\n\n", markHint(id, "why"))
+	fmt.Fprintf(&b, "Assess every claim against the codebase and goals. Fix legitimate ones test-first, file anything deferred with `wp new`, record each verdict (%s), and run `wp ship --summary \"your reply\"`.\n\n", markHint(id, "why"))
 	if slices.ContainsFunc(todo, isImproveOnlyFinding) {
 		b.WriteString("Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n")
 	}
@@ -2627,9 +2623,8 @@ func ownReviewBrief(prompt string, lim AutopilotLimits) string {
 
 // ownReportAsk tells a session reviewing its own change, up front, to
 // record what the review finds (ReportReview): its ship waits for that.
-const ownReportAsk = "\n\nBefore `wp ship`, record what the review found, so it can be checked and scored: `wp audit report -f FILE` (- for stdin), FILE being JSON as " + reviewReportForm +
-	". Give every issue the review raised, the ones you rejected too, with what you did about each. If it raised nothing: `wp audit report --none -m \"who reviewed what, and how\"`. " +
-	"Waypoint checks your marks against the code, and your report against what your reviewer said where it kept that, then scores the findings; the pull request opens after that, or another round comes first."
+const ownReportAsk = "\n\nBefore `wp ship`, record every finding (including rejected ones) via `wp audit report -f FILE` (- for stdin, JSON: " + reviewReportForm +
+	"), or `wp audit report --none -m \"who reviewed what\"` if none. Waypoint verifies your marks before opening the PR."
 
 // ownReviewPrompt is the round's own prompt: the one it was made with,
 // where a round made before WP-689 with the old default gets the new one.

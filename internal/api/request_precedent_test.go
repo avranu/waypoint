@@ -77,11 +77,11 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("agent take: %d %s", code, txt)
 	}
-	if !strings.Contains(string(txt), q.Ref) || !strings.Contains(string(txt), "5 minute TTL") {
+	if !strings.Contains(string(txt), "R-1") || !strings.Contains(string(txt), "5 minute TTL") {
 		t.Fatalf("agent take text missing compact answered request:\n%s", txt)
 	}
 
-	// Mark delivered via GetRequest, then POST /api/v1/agent/next still surfaces it under "Relevant answered requests".
+	// Mark delivered via GetRequest, then POST /api/v1/agent/next still surfaces it under "Related requests:".
 	if code, _ := e.agent.do("GET", "/api/v1/requests/"+q.Ref, nil); code != 200 {
 		t.Fatalf("get request: %d", code)
 	}
@@ -89,8 +89,8 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("agent next: %d %s", code, nextTxt)
 	}
-	if !strings.Contains(string(nextTxt), "Relevant answered requests") || !strings.Contains(string(nextTxt), q.Ref) {
-		t.Fatalf("agent next missing relevant answered requests:\n%s", nextTxt)
+	if !strings.Contains(string(nextTxt), "Related requests:") || !strings.Contains(string(nextTxt), "R-1") {
+		t.Fatalf("agent next missing related requests:\n%s", nextTxt)
 	}
 
 	var nextJSON map[string]any

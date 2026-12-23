@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 var requestCmd = &command{
@@ -1249,6 +1250,17 @@ func requestLs(c *cli, args []string) error {
 	})
 }
 
+var (
+	// requestColonRE accepts PROJ:123, PROJ:R-123, PROJ:R123, me:123, me:R-123.
+	requestColonRE = lazyre.New(`(?i)^([A-Za-z][A-Za-z0-9]{0,9}):(?:r-?)?(\d+)$`)
+	// requestBareRRE accepts R-123 or R123.
+	requestBareRRE = lazyre.New(`(?i)^r-?(\d+)$`)
+	// requestProjDashRE accepts WP-677 or P2-12 (project key with dash).
+	requestProjDashRE = lazyre.New(`(?i)^([A-Za-z][A-Za-z0-9]{1,9})-(\d+)$`)
+	// requestProjCompactRE accepts WP789 (2+ letter project key without dash).
+	requestProjCompactRE = lazyre.New(`(?i)^([A-Za-z]{2,10})(\d+)$`)
+)
+
 func requestShow(c *cli, args []string) error {
 	fs := c.flags()
 	diff := fs.Bool("diff", false, "include the diff of a change")
@@ -1258,14 +1270,25 @@ func requestShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	codes, err := requestCodes(pos)
+	codes, err := requestShowCodes(pos)
 	if err != nil {
 		return c.usage("%v", err)
 	}
+	defaultProj := ""
+	if *project == "" {
+		if sc, serr := c.homeScope(); serr == nil && sc != nil {
+			if h, herr := sc.home(); herr == nil {
+				defaultProj = h
+			}
+		}
+	}
 	return c.each(codes, true, func(code string) error {
 		ref := code
-		if *project != "" && !strings.Contains(ref, ":") {
+		switch {
+		case *project != "" && !strings.Contains(ref, ":"):
 			ref = *project + ":" + ref
+		case defaultProj != "" && !strings.Contains(ref, ":"):
+			ref = defaultProj + ":" + ref
 		}
 		raw, err := c.call("GET", "/api/v1/requests/"+esc(ref), nil)
 		if err != nil {
@@ -1279,26 +1302,64 @@ func requestShow(c *cli, args []string) error {
 	})
 }
 
-// requestCodes reads a list of request codes (R-5 R-6, R-5,6,7, or 5 6 7):
-// a bare number is R-N, the code people and agents see, not the request's
-// id. Every token must be a request code or bare number so stray words and
-// numbers (like `wp request deny R-3 option 2`) fail before mutating
-// anything (WP-2180).
+// requestShowCodes reads request codes for read-only lookup (`wp request show`),
+// accepting all unambiguous forms: 211, R-139, R555, WP-677, WP789, WP:123,
+// WP:R-456, me:3, or comma lists like R-5,6,7 and WP:123,456.
+func requestShowCodes(pos []string) ([]string, error) {
+	return parseRequestCodes(pos, true)
+}
+
+// requestCodes reads request codes for mutating/action commands, accepting
+// bare numbers, R-N / RN, and colon-scoped forms (WP:123, WP:R-456, me:R-3),
+// while rejecting stray words like `option2` before mutating anything (WP-2180).
 func requestCodes(pos []string) ([]string, error) {
+	return parseRequestCodes(pos, false)
+}
+
+func parseRequestCodes(pos []string, allowProjectShorthand bool) ([]string, error) {
 	codes := listArgs(pos)
 	if len(codes) == 0 {
 		return nil, errors.New("expected a request code, like R-12")
 	}
 	for i, code := range codes {
-		switch {
-		case isDigits(code):
-			codes[i] = "R-" + code
-		case requestShapeRE.MatchString(code):
-		default:
+		norm, ok := normalizeRequestCode(code, allowProjectShorthand)
+		if !ok {
 			return nil, fmt.Errorf("expected a request code like R-12, not %q", code)
 		}
+		codes[i] = norm
 	}
 	return codes, nil
+}
+
+func normalizeRequestCode(code string, allowProjectShorthand bool) (string, bool) {
+	code = strings.TrimSpace(code)
+	if isDigits(code) {
+		return "R-" + code, true
+	}
+	if m := requestBareRRE.FindStringSubmatch(code); m != nil {
+		return "R-" + m[1], true
+	}
+	if m := requestColonRE.FindStringSubmatch(code); m != nil {
+		proj := m[1]
+		if strings.EqualFold(proj, "me") {
+			proj = "me"
+		} else {
+			proj = strings.ToUpper(proj)
+		}
+		return proj + ":R-" + m[2], true
+	}
+	if requestShapeRE.MatchString(code) {
+		return code, true
+	}
+	if allowProjectShorthand {
+		if m := requestProjDashRE.FindStringSubmatch(code); m != nil {
+			return strings.ToUpper(m[1]) + ":R-" + m[2], true
+		}
+		if m := requestProjCompactRE.FindStringSubmatch(code); m != nil {
+			return strings.ToUpper(m[1]) + ":R-" + m[2], true
+		}
+	}
+	return "", false
 }
 
 func requestWait(c *cli, args []string) error {

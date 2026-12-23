@@ -74,7 +74,7 @@ func TestNextOwnWorktree(t *testing.T) {
 		"Made " + wt + " on new branch worktree-" + slug + " from origin/main",
 		"Work there: cd " + wt,
 		"Removed 1 finished worktree (merged or their sessions over; clean; all pushed; a merged one's branch too): done",
-		wt + " on worktree-" + slug + " (a linked worktree), even with origin/main",
+		wt + " (branch worktree-" + slug + ") up to date with origin/main",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("next lacks %q:\n%s", want, out)
@@ -99,7 +99,7 @@ func TestNextOwnWorktree(t *testing.T) {
 
 	t.Chdir(wt)
 	folder = wt
-	if out := s.wp("next", mk("Next one"), "-p", p); strings.Contains(out, "\nWorktree") || !strings.Contains(out, wt+" on worktree-"+slug) {
+	if out := s.wp("next", mk("Next one"), "-p", p); strings.Contains(out, "\nWorktree") || !strings.Contains(out, wt+" (branch worktree-"+slug+")") {
 		t.Errorf("clean worktree:\n%s", out)
 	}
 	if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("x"), 0o600); err != nil {
@@ -116,7 +116,7 @@ func TestNextOwnWorktree(t *testing.T) {
 
 	t.Chdir(s.repo)
 	folder = repo
-	if out := s.wp("next", mk("Here"), "--no-worktree", "-p", p); strings.Contains(out, "\nWorktree") || !strings.Contains(out, repo+" on ") {
+	if out := s.wp("next", mk("Here"), "--no-worktree", "-p", p); strings.Contains(out, "\nWorktree") || !strings.Contains(out, repo+" (branch ") {
 		t.Errorf("--no-worktree:\n%s", out)
 	}
 }

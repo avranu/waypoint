@@ -335,7 +335,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 
 	own := 0
 	if desc := strings.TrimSpace(d.Description); desc != "" {
-		desc = core.ClipText(desc, 4000, "… (truncated; GET /api/v1/issues/"+d.Key+" for all)")
+		desc = core.ClipText(desc, 4000, "… (truncated; `wp show "+d.Key+"` for all)")
 		own = len(desc)
 		emit(TaskSection{Kind: "desc", Raw: "\n" + desc + "\n"})
 	}
@@ -441,7 +441,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 	}
 	emit(TaskSection{Kind: "pages_design", Raw: pdBuf.String()})
 
-	if nearRaw := nearbyText(t.Nearby); nearRaw != "" {
+	if nearRaw := nearbyText(d.Key, t.Nearby); nearRaw != "" {
 		var nearKeys []string
 		seen := map[string]bool{}
 		for _, h := range t.Nearby {
@@ -451,7 +451,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 				nearKeys = append(nearKeys, k)
 			}
 		}
-		compact := fmt.Sprintf("\nIn progress nearby: %s (`wp graph %s` for details)\n", strings.Join(nearKeys, ", "), d.Key)
+		compact := fmt.Sprintf("\nConcurrent sessions: %s (`wp graph %s`)\n", strings.Join(nearKeys, ", "), d.Key)
 		if len(compact) >= len(nearRaw) {
 			compact = ""
 		}
@@ -516,11 +516,11 @@ func taskClosing(d *core.IssueDetail, o taskText, now time.Time) string {
 	if o.ReviewFirst {
 		ship += " --review"
 	}
-	s := fmt.Sprintf("Assess and complete the task as appropriate. When done, run `%s -m \"what you did\" --summary \"your reply to the person\"`; if it ships cleanly, that reply ends your turn (add `--check \"CMD\"` to run your checks first, and `--shot URL` for each new frontend change).", ship)
+	s := fmt.Sprintf("Assess the task and complete it as you see fit. When done, run `%s -m \"what you did\" --summary \"your reply\"` (add `--check \"CMD\"` for checks, `--shot URL` for frontend changes); if it ships cleanly, end your turn.", ship)
 	if why := declineReasons(d, now); why != "" {
-		s += fmt.Sprintf(" This task %s: if it's stale, poorly designed, superseded by recent work, or in conflict with other tasks or project goals, tell the user and decline it with `wp hold%s -m \"why\"`, which keeps it out of autopilot until someone lifts the hold.", why, key)
+		s += fmt.Sprintf(" This task %s; if stale, superseded, or misaligned, explain why and hold it with `wp hold%s -m \"why\"`.", why, key)
 	}
-	return s + fmt.Sprintf(" File questions with `wp ask \"question\"`, and if you need to give the task back, use `wp release%s -m \"why\"`.", key)
+	return s + fmt.Sprintf(" File questions with `wp ask \"question\"`; give it back with `wp release%s -m \"why\"`.", key)
 }
 
 // declineReasons says why a task may not be worth doing as written, "" when
@@ -548,7 +548,7 @@ func taskComments(key string, cs []core.Comment) string {
 	if len(cs) == 0 {
 		return ""
 	}
-	return "\nComments, oldest first (they can change the task; read them):\n" + core.TaskCommentLines(key, cs)
+	return "\nComments, oldest first:\n" + core.TaskCommentLines(key, cs)
 }
 
 func contains(list []string, v string) bool {

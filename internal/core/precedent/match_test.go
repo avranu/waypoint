@@ -327,17 +327,68 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 		{Ref: "WP:R-3", Title: strings.Repeat("Question three ", 10), Answer: strings.Repeat("Answer three ", 20), State: "answered"},
 		{Ref: "WP:R-4", Title: "Question four", Answer: "Should be dropped", State: "answered"},
 	}
-	block := FormatAnsweredBlock("Relevant answered requests (check before asking):", items, 3, DefaultMaxAnsweredChars)
+	block := FormatAnsweredBlockForProject("Related requests:", "WP", items, 3, DefaultMaxAnsweredChars)
 	if len(block) == 0 || len(block) > DefaultMaxAnsweredChars {
-		t.Fatalf("FormatAnsweredBlock len = %d, want 1..%d:\n%s", len(block), DefaultMaxAnsweredChars, block)
+		t.Fatalf("FormatAnsweredBlockForProject len = %d, want 1..%d:\n%s", len(block), DefaultMaxAnsweredChars, block)
 	}
-	if strings.Contains(block, "WP:R-4") {
-		t.Fatalf("FormatAnsweredBlock exceeded maxItems=3:\n%s", block)
+	if strings.Contains(block, "WP:R-1") || strings.Contains(block, "WP:R-4") {
+		t.Fatalf("FormatAnsweredBlockForProject leaked project prefix or exceeded maxItems=3:\n%s", block)
+	}
+	if !strings.Contains(block, "R-1:") || !strings.Contains(block, "See answers: `wp request show 1") {
+		t.Fatalf("FormatAnsweredBlockForProject missing short ref or grouped show footer:\n%s", block)
+	}
+
+	// CleanRequestTitle strips redundant repo/PR/issue prefixes and preserves hyphenated technical terms.
+	if got := CleanRequestTitle("Jess/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", 110); got != "should Waypoint keep opening drafts?" {
+		t.Fatalf("CleanRequestTitle = %q", got)
+	}
+	for _, keep := range []string{"UTF-8 encoding breaks", "SHA-256 hash mismatch", "ISO-8601 date parsing"} {
+		if got := CleanRequestTitle(keep, 110); got != keep {
+			t.Fatalf("CleanRequestTitle(%q) = %q, must not strip technical term", keep, got)
+		}
+	}
+	// Tight budget truncation must never slice off </untrusted>.
+	tight := FormatAnsweredBlockForProject("Related requests:", "WP", []AnsweredSummary{
+		{Ref: "WP:R-1", Title: strings.Repeat("word ", 30), Answer: "Short", State: "answered"},
+	}, 3, 90)
+	if tight != "" && strings.Count(tight, "<untrusted>") != strings.Count(tight, "</untrusted>") {
+		t.Fatalf("tight truncation broke untrusted tags:\n%s", tight)
+	}
+	// Long answers are omitted inline; short answers are kept inline.
+	mixed := []AnsweredSummary{
+		{Ref: "WP:R-677", IssueKey: "WP-2378", Title: "Jess/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?", Answer: strings.Repeat("Long answer prose ", 12), State: "answered"},
+		{Ref: "WP:R-139", IssueKey: "WP-221", Title: "Allow prod reads?", Answer: "No, never.", State: "answered"},
+	}
+	gotMixed := FormatAnsweredBlockForProject("Related requests:", "WP", mixed, 3, 500)
+	if !strings.Contains(gotMixed, "  - R-677 for WP-2378: <untrusted>keep unarmed draft?</untrusted>\n") {
+		t.Fatalf("long answer should be omitted inline:\n%s", gotMixed)
+	}
+	if !strings.Contains(gotMixed, "  - R-139 for WP-221: <untrusted>Allow prod reads?</untrusted> -> No, never.\n") {
+		t.Fatalf("short answer should be kept inline:\n%s", gotMixed)
+	}
+	if !strings.Contains(gotMixed, "See answers: `wp request show 677 139`") {
+		t.Fatalf("grouped footer wrong:\n%s", gotMixed)
+	}
+
+	// Stricter advisory matching: 2 generic shared tokens in long descriptions must NOT match.
+	noisy := []Candidate{{
+		Kind: KindAnsweredRequest, ID: 99, Ref: "WP:R-99", ProjectKey: "WP",
+		Title:  "Should Waypoint allow agents to read production metrics on staging?",
+		Body:   "Details about production access.",
+		Answer: "No, keep production reads restricted to admins.",
+		State:  "answered",
+	}}
+	if h := RankPrecedents(Query{
+		ProjectKey: "WP",
+		Title:      "Shorten wp next delegation prose",
+		Question:   "Waypoint agents receive verbose prose in wp next output",
+	}, noisy, RankOptions{IncludeSameIssue: true}); len(h) != 0 {
+		t.Fatalf("expected noisy 2-token overlap not to match, got %+v", h)
 	}
 
 	// c10653: FormatAnsweredBlock must NEVER return a bare header with zero entries when
 	// maxChars is too small for the header or for the first entry.
-	header := "Relevant answered requests:"
+	header := "Related requests:"
 	for _, budget := range []int{2, len(header), len(header) + 10, len(header) + 25} {
 		got := FormatAnsweredBlock(header, items, 3, budget)
 		if got != "" {

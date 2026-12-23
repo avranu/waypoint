@@ -48,7 +48,7 @@ func TestIssueTextNamesTheAuthorOnce(t *testing.T) {
 	want := `WP-223 "CI: move fan-out jobs" by opus 5.5, not yet reviewed by a person
 Written ` + age(time.Since(at)) + ` ago.
 
-Assess and complete the task as appropriate. When done, run ` + "`wp ship WP-223 -m \"what you did\" --summary \"your reply to the person\"`; if it ships cleanly, that reply ends your turn (add `--check \"CMD\"` to run your checks first, and `--shot URL` for each new frontend change)."
+Assess the task and complete it as you see fit. When done, run ` + "`wp ship WP-223 -m \"what you did\" --summary \"your reply\"` (add `--check \"CMD\"` for checks, `--shot URL` for frontend changes); if it ships cleanly, end your turn."
 	if !strings.HasPrefix(next, want) {
 		t.Errorf("wp next:\n got %q\nwant %q", next, want)
 	}
@@ -279,21 +279,21 @@ func TestTaskClosingOffersDeclineWhenWarranted(t *testing.T) {
 	fresh := func() *core.IssueDetail {
 		return &core.IssueDetail{Issue: &core.Issue{Key: "WP-7", CreatedAt: now.Add(-time.Hour)}}
 	}
-	const invite = "tell the user and decline it with `wp hold WP-7 -m \"why\"`"
-	if got := taskClosing(fresh(), taskText{}, now); strings.Contains(got, "decline") {
+	const invite = "explain why and hold it with `wp hold WP-7 -m \"why\"`"
+	if got := taskClosing(fresh(), taskText{}, now); strings.Contains(got, "wp hold") {
 		t.Errorf("a recent person's task: %s", got)
 	}
 	for name, c := range map[string]struct {
 		set  func(*core.IssueDetail)
 		want string
 	}{
-		"releases":   {func(d *core.IssueDetail) { d.Written = &core.Written{Releases: declineReleases} }, "This task is 20 releases old:"},
-		"age":        {func(d *core.IssueDetail) { d.CreatedAt = now.Add(-declineAge) }, "This task is 14d old:"},
-		"unreviewed": {func(d *core.IssueDetail) { d.TextAgent, d.Unreviewed = "anthropic/claude-opus-5-5", true }, "This task hasn't been reviewed by a person:"},
-		"risk":       {func(d *core.IssueDetail) { d.Risk = &core.ProvenanceRisk{Level: core.RiskHigh} }, "This task is high risk:"},
+		"releases":   {func(d *core.IssueDetail) { d.Written = &core.Written{Releases: declineReleases} }, "This task is 20 releases old;"},
+		"age":        {func(d *core.IssueDetail) { d.CreatedAt = now.Add(-declineAge) }, "This task is 14d old;"},
+		"unreviewed": {func(d *core.IssueDetail) { d.TextAgent, d.Unreviewed = "anthropic/claude-opus-5-5", true }, "This task hasn't been reviewed by a person;"},
+		"risk":       {func(d *core.IssueDetail) { d.Risk = &core.ProvenanceRisk{Level: core.RiskHigh} }, "This task is high risk;"},
 		"both": {func(d *core.IssueDetail) {
 			d.Written, d.TextAgent, d.Unreviewed = &core.Written{Releases: 30}, "anthropic/claude-opus-5-5", true
-		}, "This task is 30 releases old and hasn't been reviewed by a person:"},
+		}, "This task is 30 releases old and hasn't been reviewed by a person;"},
 	} {
 		d := fresh()
 		c.set(d)
@@ -303,7 +303,7 @@ func TestTaskClosingOffersDeclineWhenWarranted(t *testing.T) {
 	}
 	d := fresh()
 	d.TextAgent, d.ReviewedBy = "anthropic/claude-opus-5-5", robin
-	if got := taskClosing(d, taskText{}, now); strings.Contains(got, "decline") {
+	if got := taskClosing(d, taskText{}, now); strings.Contains(got, "wp hold") {
 		t.Errorf("a person reviewed it: %s", got)
 	}
 	if got := taskClosing(fresh(), taskText{Keyless: true, ReviewFirst: true}, now); !strings.Contains(got, "`wp ship --review -m \"what you did\" --summary") || !strings.Contains(got, "`wp release -m \"why\"`") {

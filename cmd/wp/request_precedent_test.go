@@ -73,10 +73,10 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 		t.Fatalf("--new should override precedent deflection:\n%s", overrideOut)
 	}
 
-	// 3. wp brief KEY surfaces compact relevant answered requests.
+	// 3. wp brief KEY surfaces compact related requests.
 	briefOut := s.wp("brief", iss.Key)
-	if !strings.Contains(briefOut, "Relevant answered requests") || !strings.Contains(briefOut, req1.Ref) || !strings.Contains(briefOut, "LRU") {
-		t.Fatalf("wp brief missing relevant answered requests:\n%s", briefOut)
+	if !strings.Contains(briefOut, "Related requests:") || !strings.Contains(briefOut, "R-1") || !strings.Contains(briefOut, "LRU") {
+		t.Fatalf("wp brief missing related requests:\n%s", briefOut)
 	}
 
 	// 4. wp request promote R-N --to decision|glossary|instruction (bare numeric ref + personal me:R-1 promoted into -p project)

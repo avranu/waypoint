@@ -172,7 +172,7 @@ func pauseHead(p *sessionPause) string {
 
 // pauseText is what a session is told while paused.
 func pauseText(p *sessionPause) string {
-	return pauseHead(p) + " Start no agents and take no new work: finish the step you're on, note what is left (`wp comment KEY \"…\"`, else in your final message), then stop."
+	return pauseHead(p) + " Don't start agents or take new work: finish this step, note what remains (`wp comment KEY \"…\"`), and stop."
 }
 
 // pauseGateText is the gate's refusal of an Agent call while paused.

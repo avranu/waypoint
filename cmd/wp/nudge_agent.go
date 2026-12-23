@@ -11,16 +11,16 @@ const (
 	noteAgentWait = "agent-wait"
 	noteMonitor   = "monitor"
 
-	sleepWaitMainText = "Sleeping before a check wastes turns: run the work in the background (you're told when it exits), or wait in one call (`wp pr wait N`, Monitor with an until-loop)."
-	sleepWaitBgText   = "Sleeping before a check wastes turns: run the work with run_in_background: true and end your turn (you are woken when it exits), or run the wait itself as a background Bash (`timeout N bash -c 'until CHECK; do sleep 5; done'`) and end your turn."
-	sleepWaitFgText   = "Sleeping before a check wastes turns: wait in ONE foreground Bash call with the timeout set to 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`). Ending your turn instead ends your run and stops what you started."
+	sleepWaitMainText = "Avoid sleep-polling: run the work in the background (notified on exit), or block once (`wp pr wait N`, Monitor until-loop)."
+	sleepWaitBgText   = "Avoid sleep-polling: run the work with run_in_background: true and end your turn, or wait in background Bash (`timeout N bash -c 'until CHECK; do sleep 5; done'`)."
+	sleepWaitFgText   = "Avoid sleep-polling: wait in one foreground Bash call with timeout 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`). Don't end your turn—that stops your run."
 
 	// The once-per-run note for a subagent that starts a background agent.
-	agentWaitBgText = "To wait for the agents you start, run `wp agents wait` with run_in_background: true, then end your turn; it wakes you when they have all finished."
-	agentWaitFgText = "To wait for the agents you start, run `wp agents wait` in the foreground with the Bash timeout set to 600000: it blocks until they have all finished, and nothing is re-read while it blocks. Ending your turn instead ends your run and stops what you started."
+	agentWaitBgText = "Wait for subagents with `wp agents wait` (run_in_background: true), then end your turn."
+	agentWaitFgText = "Wait for subagents with `wp agents wait` in foreground Bash (timeout 600000); ending your turn stops your run."
 
-	monitorBgText = "A Monitor does not keep a subagent's run open. To wait, run the same check as a background Bash (`timeout N bash -c 'until CHECK; do sleep 5; done'` with run_in_background: true) and end your turn; you are woken when it exits."
-	monitorFgText = "A Monitor does not keep a subagent's run open, and ending your turn ends your run. To wait, run the same check as ONE foreground Bash call with the timeout set to 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`)."
+	monitorBgText = "Monitor won't keep a subagent open; run `timeout N bash -c 'until CHECK; do sleep 5; done'` with run_in_background: true and end your turn."
+	monitorFgText = "Monitor won't keep a subagent open, and ending your turn stops your run. Wait in one foreground Bash call with timeout 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`)."
 )
 
 // noteAgentWaitText is the note for a subagent's first background Agent start.
@@ -71,37 +71,37 @@ func testsumRun(cmd string) string {
 func waitHint(cmd, cwd string, who caller) string {
 	switch {
 	case reWaitTestRun.MatchString(cmd):
-		hint := "`wp testsum` and `wp slot run` queue for the slot themselves, so there is nothing to wait for before running them."
+		hint := "`wp testsum` and `wp slot run` queue themselves—no pre-wait needed."
 		if run := testsumRun(cmd); run != "" {
 			if name, key, _, ok := waitETACommand(run); ok {
 				if d := slotCommandTimeoutIn(cwd, name, key); d > 0 {
 					run = wrapWithTimeout(run, d)
 				}
 			}
-			hint += " Run it as `" + run + "` and read its summary."
+			hint += " Run it as `" + run + "`."
 		}
 		if who == callerFg {
-			return hint + " To wait for your own run, wait on that run's exit, never on `pgrep -f 'wp testsum'`, which waits for every run on the machine, other repos' included, and matches itself."
+			return hint + " Wait on your own command's exit, not `pgrep -f 'wp testsum'` (matches other repos and itself)."
 		}
-		return hint + " To wait for your own run, wait on that run's exit (run it with run_in_background and end your turn), never on `pgrep -f 'wp testsum'`, which waits for every run on the machine, other repos' included, and matches itself."
+		return hint + " Run with run_in_background and end your turn rather than polling `pgrep -f 'wp testsum'`."
 	case reWaitRequest.MatchString(cmd):
-		return "`wp request wait R-N` blocks until a person decides the request."
+		return "`wp request wait R-N` blocks until the request is decided."
 	case reWaitAgents.MatchString(cmd):
 		if who == callerBg {
-			return "`wp agents wait` blocks until your agents have stopped; run it with run_in_background: true and end your turn."
+			return "`wp agents wait` with run_in_background: true blocks until your agents finish; then end your turn."
 		}
-		return "`wp agents wait` blocks until your agents have stopped; " + agentWaitFgHint(who)
+		return "`wp agents wait` blocks until your agents finish; " + agentWaitFgHint(who)
 	case reLoop.MatchString(cmd) && pidWait(cmd) != "":
 		call := "`timeout 590 " + pidWait(cmd) + "`"
 		switch who {
 		case callerBg:
-			return "Waiting on a process by polling it re-reads your context each time. Start what it waits on with run_in_background: true and end your turn (you are woken when it exits), or run " + call + " with run_in_background: true."
+			return "Polling a process wastes turns. Run it with run_in_background: true and end your turn, or run " + call + " with run_in_background: true."
 		case callerFg:
-			return "Waiting on a process by polling it re-reads your context each time. Block until it exits in ONE foreground call with the Bash timeout set to 600000: " + call + "."
+			return "Polling a process wastes turns. Block once in foreground Bash (timeout 600000): " + call + "."
 		}
-		return "Waiting on a process by polling it re-reads your context each time. Run what it waits on with run_in_background: true and you are told when it exits; to block on one already running: " + call + "."
+		return "Polling a process wastes turns. Use run_in_background: true (notified on exit), or block once: " + call + "."
 	case polledForge(cmd):
-		return "`wp pr wait N` blocks on the server and prints failing logs; `wp ship` hands the wait to Waypoint."
+		return "`wp pr wait N` blocks on the server and prints failing logs; `wp ship` delegates the wait to Waypoint."
 	}
 	return ""
 }

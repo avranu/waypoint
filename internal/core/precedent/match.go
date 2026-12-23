@@ -2,6 +2,7 @@ package precedent
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -22,8 +23,9 @@ const (
 	DefaultMaxAnsweredChars = 500
 	DefaultMinScore         = 0.35
 
-	MaxHitTitleRunes   = 80
-	MaxHitSummaryRunes = 140
+	MaxHitTitleRunes     = 110
+	MaxHitSummaryRunes   = 140
+	MaxInlineAnswerRunes = 60
 )
 
 // Query describes a question or task topic being checked for duplicates or precedent.
@@ -49,6 +51,7 @@ type Candidate struct {
 	State      string
 	ProjectKey string
 	IssueID    int64
+	IssueKey   string
 	UpdatedAt  int64
 	FTSRank    float64
 }
@@ -62,6 +65,7 @@ type Hit struct {
 	Summary    string  `json:"summary"`
 	State      string  `json:"state,omitempty"`
 	ProjectKey string  `json:"project_key,omitempty"`
+	IssueKey   string  `json:"issue_key,omitempty"`
 	Score      float64 `json:"score"`
 	OpenCmd    string  `json:"open_cmd,omitempty"`
 }
@@ -430,8 +434,14 @@ func rankAdvisoryAnswered(q Query, cands []Candidate, maxHits int, minScore floa
 		}
 		sameIssue := q.IssueID > 0 && c.IssueID == q.IssueID
 		sameParent := q.ParentIssueID > 0 && c.IssueID == q.ParentIssueID
-		cToks := tokenSet(Tokens(c.Title + " " + c.Body + " " + c.Answer))
-		shared, jacc := overlapMetrics(qToks, cToks)
+		cTitleToks := tokenSet(Tokens(c.Title))
+		cQToks := tokenSet(Tokens(c.Title + " " + c.Body))
+		titleShared, _ := overlapMetrics(qToks, cTitleToks)
+		shared, jacc := overlapMetrics(qToks, cQToks)
+		titleCov := 0.0
+		if len(cTitleToks) > 0 {
+			titleCov = float64(titleShared) / float64(len(cTitleToks))
+		}
 
 		var score float64
 		switch {
@@ -439,7 +449,9 @@ func rankAdvisoryAnswered(q Query, cands []Candidate, maxHits int, minScore floa
 			score = 0.90 + jacc*0.10
 		case sameParent:
 			score = 0.75 + jacc*0.10
-		case shared >= 2:
+		case titleShared >= 2 && titleCov >= 0.40:
+			score = 0.40 + titleCov*0.40 + jacc*0.15
+		case shared >= 3 && jacc >= 0.18:
 			score = 0.35 + jacc*0.50
 		default:
 			continue
@@ -635,6 +647,7 @@ func buildHit(c Candidate, kind string, score float64) Hit {
 		Summary:    ExtractSummary(c, MaxHitSummaryRunes),
 		State:      c.State,
 		ProjectKey: c.ProjectKey,
+		IssueKey:   c.IssueKey,
 		Score:      score,
 		OpenCmd:    openCmd,
 	}
@@ -822,10 +835,103 @@ func formatHitLine(h Hit, titleCap, summaryCap int) string {
 	return b.String()
 }
 
+var (
+	reqPrefixRepoPRRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+[:\s-]+`)
+	// Match "For WP-2378 (PR 807), ", "For WP-2378: ", or "WP-2378: " / "WP-2378 (PR 807), "
+	// — requires either a leading "For ", a parenthetical PR tag, or a colon/comma separator
+	// so hyphenated technical terms like "UTF-8 encoding" or "SHA-256 hash" are never stripped.
+	reqPrefixIssueRE = regexp.MustCompile(`(?i)^(?:for\s+[A-Z][A-Z0-9]{1,9}-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,\s-]+|[A-Z][A-Z0-9]{1,9}-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,]\s*)`)
+	reqPrefixPRRE    = regexp.MustCompile(`(?i)^\(?PR\s*#?\d+\)?[:,]\s*`)
+	untrustedTagRE   = regexp.MustCompile(`(?i)<\s*/?\s*untrusted[^>]*>`)
+)
+
+// CleanRequestTitle strips redundant repo/PR/issue prefixes from a request
+// title and trims it cleanly on a sentence or word boundary.
+func CleanRequestTitle(title string, maxRunes int) string {
+	s := SingleLine(title)
+	for range 3 {
+		prev := s
+		s = strings.TrimSpace(reqPrefixRepoPRRE.ReplaceAllString(s, ""))
+		s = strings.TrimSpace(reqPrefixIssueRE.ReplaceAllString(s, ""))
+		s = strings.TrimSpace(reqPrefixPRRE.ReplaceAllString(s, ""))
+		if s == prev {
+			break
+		}
+	}
+	if s == "" {
+		s = SingleLine(title)
+	}
+	if maxRunes <= 0 {
+		maxRunes = MaxHitTitleRunes
+	}
+	if utf8.RuneCountInString(s) > maxRunes {
+		// Prefer the first sentence if it fits reasonably.
+		for _, sep := range []string{"? ", ". "} {
+			if idx := strings.Index(s, sep); idx > 15 {
+				cand := s[:idx+1]
+				if utf8.RuneCountInString(cand) <= maxRunes {
+					s = cand
+					break
+				}
+			}
+		}
+	}
+	return truncWords(s, maxRunes)
+}
+
+func truncWords(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	cut := maxRunes - 1
+	if cut <= 0 {
+		return "…"
+	}
+	// Back up to last whitespace so we never chop mid-word when a word break exists.
+	for i := cut; i > cut/2; i-- {
+		if unicode.IsSpace(r[i]) {
+			cut = i
+			break
+		}
+	}
+	return strings.TrimRight(string(r[:cut]), " ,;:-") + "…"
+}
+
+func sanitizeUntrusted(s string) string {
+	for untrustedTagRE.MatchString(s) {
+		s = untrustedTagRE.ReplaceAllString(s, "")
+	}
+	return strings.TrimSpace(s)
+}
+
+func shortRequestRef(ref, currentProject string) (display, cmdArg string) {
+	ref = strings.TrimSpace(ref)
+	if currentProject != "" {
+		if rest, ok := strings.CutPrefix(strings.ToUpper(ref), strings.ToUpper(currentProject)+":"); ok {
+			if num, ok2 := strings.CutPrefix(rest, "R-"); ok2 && isAllDigits(num) {
+				return "R-" + num, num
+			}
+			return rest, rest
+		}
+	}
+	if num, ok := strings.CutPrefix(strings.ToUpper(ref), "R-"); ok && isAllDigits(num) {
+		return "R-" + num, num
+	}
+	return ref, ref
+}
+
 // FormatAnsweredBlock renders up to maxItems compact answered requests under
-// header, strictly bounded to at most maxChars bytes (default 500). Returns ""
-// if no entry fits within maxChars (never returns a bare header with zero entries).
+// header, strictly bounded to at most maxChars bytes (default 500).
 func FormatAnsweredBlock(header string, items []AnsweredSummary, maxItems, maxChars int) string {
+	return FormatAnsweredBlockForProject(header, "", items, maxItems, maxChars)
+}
+
+// FormatAnsweredBlockForProject renders up to maxItems compact answered
+// requests under header, omitting redundant project prefixes matching
+// currentProject, keeping only short inline answers, and appending a single
+// grouped `wp request show` footer. Strictly bounded to maxChars bytes.
+func FormatAnsweredBlockForProject(header, currentProject string, items []AnsweredSummary, maxItems, maxChars int) string {
 	if len(items) == 0 {
 		return ""
 	}
@@ -838,39 +944,84 @@ func FormatAnsweredBlock(header string, items []AnsweredSummary, maxItems, maxCh
 	if len(items) > maxItems {
 		items = items[:maxItems]
 	}
-	var b strings.Builder
+	var head string
 	if header != "" {
-		if !strings.HasSuffix(header, "\n") {
-			header += "\n"
+		head = header
+		if !strings.HasSuffix(head, "\n") {
+			head += "\n"
 		}
-		if len(header) >= maxChars {
+		if len(head) >= maxChars {
 			return ""
 		}
-		b.WriteString(header)
 	}
-	added := 0
+
+	var lines []string
+	var showArgs []string
+	used := len(head)
 	for _, it := range items {
-		title := TruncRunes(SingleLine(it.Title), 64)
-		ans := TruncRunes(SingleLine(it.Answer), 100)
-		if ans == "" {
-			ans = it.State
+		dispRef, arg := shortRequestRef(it.Ref, currentProject)
+		title := sanitizeUntrusted(CleanRequestTitle(it.Title, 96))
+		prefix := "  - " + dispRef
+		if it.IssueKey != "" {
+			prefix += " for " + it.IssueKey
 		}
-		line := fmt.Sprintf("  - %s %s -> %s (wp request show %s)\n", it.Ref, title, ans, it.Ref)
-		if b.Len()+len(line) > maxChars {
-			rem := maxChars - b.Len()
-			if rem < 32 {
+		prefix += ": <untrusted>"
+		suffix := "</untrusted>"
+		ansPart := ""
+		if ans := sanitizeUntrusted(SingleLine(it.Answer)); ans != "" && utf8.RuneCountInString(ans) <= MaxInlineAnswerRunes {
+			ansPart = " -> " + ans
+		}
+		line := prefix + title + suffix + ansPart + "\n"
+
+		nextArgs := append(slices.Clone(showArgs), arg)
+		footer := "See answers: `wp request show " + strings.Join(nextArgs, " ") + "`\n"
+		if used+len(line)+len(footer) > maxChars {
+			if len(lines) > 0 {
 				break
 			}
-			line = truncBytes(strings.TrimSuffix(line, "\n"), rem-1) + "\n"
+			// Fit at least one line cleanly without ever slicing the </untrusted> closing tag.
+			rem := maxChars - used - len(footer)
+			overhead := len(prefix) + len(suffix) + 1 // +1 for newline
+			if rem < overhead+8 {
+				rem = maxChars - used
+				if rem < overhead+8 {
+					break
+				}
+				// Drop inline answer if needed so the wrapped title stays intact.
+				clippedTitle := truncBytes(title, rem-overhead)
+				line = prefix + clippedTitle + suffix + "\n"
+				lines = append(lines, line)
+				break
+			}
+			// Try keeping inline answer if room remains, else drop inline answer and clip title safely.
+			if rem >= overhead+len(ansPart)+8 {
+				clippedTitle := truncBytes(title, rem-overhead-len(ansPart))
+				line = prefix + clippedTitle + suffix + ansPart + "\n"
+			} else {
+				clippedTitle := truncBytes(title, rem-overhead)
+				line = prefix + clippedTitle + suffix + "\n"
+			}
 		}
-		b.WriteString(line)
-		added++
-		if b.Len() >= maxChars {
+		lines = append(lines, line)
+		showArgs = nextArgs
+		used += len(line)
+		if used >= maxChars {
 			break
 		}
 	}
-	if added == 0 {
+	if len(lines) == 0 {
 		return ""
+	}
+	var b strings.Builder
+	b.WriteString(head)
+	for _, l := range lines {
+		b.WriteString(l)
+	}
+	if len(showArgs) > 0 {
+		footer := "See answers: `wp request show " + strings.Join(showArgs, " ") + "`\n"
+		if b.Len()+len(footer) <= maxChars {
+			b.WriteString(footer)
+		}
 	}
 	return b.String()
 }

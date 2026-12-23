@@ -173,13 +173,10 @@ func (s *Service) fileRunnerFault(ctx context.Context, userID int64, at faultSub
 
 // runnerFaultTaskText is what the task asks of the agent that takes it.
 func runnerFaultTaskText(f *RunnerFault) string {
-	return "CI jobs fail because " + f.What + ", not because of their code. Waypoint keeps re-running them on a schedule that backs off, and babysat pull requests wait without an agent round, keeping their place in the merge queue. " +
-		"This task tracks the fault.\n\n" +
-		"What to do:\n\n" +
-		"1. **Read what is known**: `wp ci doctor` and `wp ci status -v` (the hosts' health and recent faults), and the failed jobs' logs linked below.\n" +
-		"2. **Say what you found.** If a host or its setup needs changing, file a draft task for the project that owns the infrastructure (`wp new \"…\" -p PROJECT --draft`) with the evidence and what it should assess. Then finish this task; the re-runs carry on without it.\n\n" +
-		"Don't ssh to a host, delete or prune anything by hand, restart anything by hand, or edit or open a pull request in the infrastructure repo. Freeing disk and restarting a runner happen only through deterministic tools that can do nothing else, such as `tidy`, and only where that tool is already set up to run.\n\n" +
-		"Each later sighting is added here as a comment.\n\n"
+	return "CI jobs are failing due to " + f.What + " (infra fault, not code). Waypoint retries them automatically while babysat PRs hold their merge-queue place.\n\n" +
+		"1. Check `wp ci doctor`, `wp ci status -v`, and the failed job logs below.\n" +
+		"2. Summarize findings; if infra changes are needed, file a draft task (`wp new \"…\" -p PROJECT --draft`) with evidence, then finish this task.\n\n" +
+		"Do not SSH, manually prune/restart hosts, or edit/PR the infra repo (use only configured deterministic tools like `tidy`). Later sightings append as comments.\n\n"
 }
 
 // runnerFaultSighting is one sighting: where, the failed jobs and their log
