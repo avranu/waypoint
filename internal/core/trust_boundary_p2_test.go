@@ -861,7 +861,7 @@ func TestTrustBoundaryP2_Audit5780Fixes(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, body, url, created_at, updated_at, seen_at)
-			VALUES (?, 'inline', 'c-root', 'th-f10', 10, 'waypoint-bot', 1, 'app/a.go', 5, 'Guard nil', '', 1, 1, 1)`, pr.ID); err != nil {
+			VALUES (?, 'inline', 'c-root', 'th-f10', 10, 'waypoint', 1, 'app/a.go', 5, 'Guard nil', '', 1, 1, 1)`, pr.ID); err != nil {
 			t.Fatal(err)
 		}
 		// Thread already has Waypoint's own reply (same author as finding root) while TokenLogin fails.
@@ -904,6 +904,249 @@ func TestTrustBoundaryP2_Audit5780Fixes(t *testing.T) {
 		wf.failLogin = true
 		if got := be.s.forgeOwnLogin(be.ctx, be.f); got != "waypoint-bot" {
 			t.Fatalf("TokenLogin after transient failure = %q, want preserved waypoint-bot", got)
+		}
+	})
+}
+
+func TestTrustBoundaryP2_Audit5799Fixes(t *testing.T) {
+	t.Run("5799.1 waypointPosters never trusts synthetic 'waypoint' author; persists verified tokenLogin and resolves finding thread root", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		wf := &failingWhoAmIForge{shipForge: be.sg, failLogin: true, loginName: "waypoint-bot"}
+		be.s.Forges = wf
+		pr := be.open()
+
+		// Map forge user literally named "waypoint" as a regular person so we verify
+		// their comments are treated as a person's, never as Waypoint's own.
+		wpUser, err := be.s.CreateUser(be.ctx, be.admin, CreateUserInput{Username: "waypoint", Email: "waypoint@example.com", Password: "password123"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR REPLACE INTO forge_people(forge_id, login, user_id) VALUES (?, 'waypoint', ?)`, be.f.ID, wpUser.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR REPLACE INTO forge_people(forge_id, login, user_id) VALUES (?, 'waypoint-bot', NULL)`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create a real finding and sync it via syncReviewComments so review_comments
+		// gets the production synthetic author="waypoint" with finding_id IS NOT NULL.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO bot_runs(id, project_id, pr_id, kind, head_sha, status, created_at) VALUES (101, ?, ?, 'review', ?, 'done', 1)`, be.p.ID, pr.ID, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO bot_findings(id, run_id, pr_id, ordinal, path, line, severity, claim, state, thread_id, comment_id, head_sha, created_at)
+			VALUES (20, 101, ?, 1, 'app/a.go', 5, 'P1', 'Guard nil', 'open', 'th-f20', 'c-f20-root', ?, 1)`, pr.ID, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.threads = []ReviewThread{{
+			ID: "th-f20", Path: "app/a.go", Line: 5,
+			Comments: []ThreadComment{
+				{ID: "c-f20-root", Author: "waypoint-bot", Body: "Guard nil\n<!-- waypoint-finding run=101 n=1 -->", SHA: pr.HeadSHA},
+				{ID: "c-f20-wprep", Author: "waypoint-bot", Body: "Stand by.\n<!-- waypoint-reply -->", SHA: pr.HeadSHA},
+				{ID: "c-f20-user", Author: "waypoint", Body: "Can we check this? <!-- waypoint-reply -->", SHA: pr.HeadSHA},
+			},
+		}}
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatalf("syncReviewComments: %v", err)
+		}
+
+		// Confirm production behavior: review_comments linked to finding 20 stores author="waypoint".
+		var storedAuthor string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT author FROM review_comments WHERE pr_id = ? AND finding_id = 20`, pr.ID).Scan(&storedAuthor); err != nil || storedAuthor != "waypoint" {
+			t.Fatalf("finding review_comment author = %q (%v), want synthetic 'waypoint'", storedAuthor, err)
+		}
+
+		// With TokenLogin failing on a cold start, waypointPosters MUST NOT return ["waypoint"].
+		ours := be.s.waypointPosters(be.ctx, be.f)
+		if ours.ours("waypoint") {
+			t.Fatalf("waypointPosters trusted literal 'waypoint' from review_comments: %+v", ours.logins)
+		}
+		userComment := ThreadComment{ID: "c-other", Author: "waypoint", Body: "Question <!-- waypoint-reply -->"}
+		if ours.waypointComment(userComment.ID, userComment.Author, userComment.Body) {
+			t.Fatalf("waypointComment treated forge user 'waypoint' as Waypoint")
+		}
+		if !isPersonComment(userComment, ours) {
+			t.Fatalf("isPersonComment misclassified forge user 'waypoint' as non-person")
+		}
+		if !isReviewComment(pr, userComment.ID, userComment.Author, userComment.Body, "inline", "", ours) {
+			t.Fatalf("isReviewComment skipped comment by forge user 'waypoint'")
+		}
+
+		// In syncReviewComments, Waypoint's own reply by "waypoint-bot" in the DB-verified
+		// finding thread MUST be skipped, while forge user "waypoint"'s comment MUST be kept!
+		var sawBotReply, sawUserComment bool
+		for _, c := range be.comments() {
+			if c.extID == "c-f20-wprep" {
+				sawBotReply = true
+			}
+			if c.extID == "c-f20-user" {
+				sawUserComment = true
+			}
+		}
+		if sawBotReply {
+			t.Fatalf("syncReviewComments ingested Waypoint's own reply c-f20-wprep in finding thread")
+		}
+		if !sawUserComment {
+			t.Fatalf("syncReviewComments dropped comment c-f20-user from forge user 'waypoint'")
+		}
+
+		// threadPosters must add the DB-verified finding root author ("waypoint-bot")
+		// even when ours already has another login (e.g. main token succeeded, bot token failed),
+		// and must NOT trust root.Author when fnd == nil or root.ID != fnd.commentID.
+		line := 5
+		fnd := &findingRow{ID: 20, prID: pr.ID, Path: "app/a.go", Line: &line, State: FindingOpen, threadID: "th-f20", commentID: "c-f20-root", headSHA: pr.HeadSHA}
+		partialOurs := posters{logins: []string{"main-token-user"}}
+		thOurs := threadPosters(be.sg.threads[0], fnd, partialOurs)
+		if !thOurs.ours("waypoint-bot") {
+			t.Fatalf("threadPosters failed to add finding root author on partial TokenLogin failure: %+v", thOurs.logins)
+		}
+		if thOurs.ours("waypoint") {
+			t.Fatalf("threadPosters trusted unrelated 'waypoint' login: %+v", thOurs.logins)
+		}
+		if unverified := threadPosters(be.sg.threads[0], nil, posters{}); unverified.ours("waypoint-bot") {
+			t.Fatalf("threadPosters trusted root.Author with nil findingRow")
+		}
+		if mismatched := threadPosters(be.sg.threads[0], &findingRow{commentID: "other-root"}, posters{}); mismatched.ours("waypoint-bot") {
+			t.Fatalf("threadPosters trusted root.Author when root.ID != fnd.commentID")
+		}
+
+		// lastUnansweredPersonReply on the finding thread:
+		// 1. Forge user "waypoint"'s comment IS returned as an unanswered person reply.
+		reply, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, be.f, pr.ID, be.sg.threads[0], 1, threadPosters(be.sg.threads[0], fnd, ours))
+		if err != nil || !ok || reply.ID != "c-f20-user" {
+			t.Fatalf("lastUnansweredPersonReply = (%+v, %v, %v), want c-f20-user", reply, ok, err)
+		}
+		// 2. After "waypoint-bot" replies after user "waypoint", the thread IS answered (ok == false).
+		answeredThread := be.sg.threads[0]
+		answeredThread.Comments = append(append([]ThreadComment{}, answeredThread.Comments...),
+			ThreadComment{ID: "c-f20-wprep2", Author: "waypoint-bot", Body: "Checked.\n<!-- waypoint-reply -->", SHA: pr.HeadSHA})
+		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, be.f, pr.ID, answeredThread, 1, threadPosters(answeredThread, fnd, ours)); err != nil || ok {
+			t.Fatalf("lastUnansweredPersonReply treated waypoint-bot reply as unanswered/person: (%+v, %v, %v)", got, ok, err)
+		}
+
+		// Server-restart resilience via server_settings: once TokenLogin succeeds once,
+		// clearing in-memory botLogins and failing TokenLogin still recovers "waypoint-bot"
+		// for the SAME token, while rotating the token invalidates the persisted login.
+		wf.failLogin = false
+		be.s.botLogins.Delete(tokenLoginKey{be.f.ID, false})
+		be.s.botLogins.Delete(tokenLoginKey{be.f.ID, true})
+		if p := be.s.waypointPosters(be.ctx, be.f); !p.ours("waypoint-bot") || p.ours("waypoint") {
+			t.Fatalf("waypointPosters after successful TokenLogin = %+v", p.logins)
+		}
+		// Simulate server restart during forge outage.
+		wf.failLogin = true
+		be.s.botLogins.Delete(tokenLoginKey{be.f.ID, false})
+		be.s.botLogins.Delete(tokenLoginKey{be.f.ID, true})
+		if p := be.s.waypointPosters(be.ctx, be.f); !p.ours("waypoint-bot") || p.ours("waypoint") {
+			t.Fatalf("waypointPosters after restart + TokenLogin failure = %+v, want [waypoint-bot]", p.logins)
+		}
+		// Rotating the forge token MUST NOT reuse the old token's persisted login.
+		rotated := *be.f
+		rotated.token = "rotated-different-token"
+		be.s.botLogins.Delete(tokenLoginKey{rotated.ID, false})
+		if p := be.s.waypointPosters(be.ctx, &rotated); p.ours("waypoint-bot") {
+			t.Fatalf("waypointPosters reused persisted login across token rotation: %+v", p.logins)
+		}
+	})
+
+	t.Run("5799.2 splitRelayLines and dropSections handle </details >, inline code, prose <details, and HTML comments", func(t *testing.T) {
+		at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		parse := func(id, body string) []notePart {
+			full := "**coderabbitai[bot]** reviewed on GitHub:\n\n" + body + "\n\n<!-- mirror:review github 5726966499 -->"
+			return noteParts(PRNote{ID: id, Kind: "comment", Author: "mirror", Body: full, At: at}, false, "mirror", posters{})
+		}
+		hasPath := func(parts []notePart, path, relayID string) bool {
+			for _, p := range parts {
+				if p.kind == "relayed" && p.path == path && p.relayID == relayID {
+					return true
+				}
+			}
+			return false
+		}
+
+		// 1. Collapsible block closed with "</details >" (whitespace before ">") must close cleanly
+		// so subsequent real relay sections are split while injected sections inside stay hidden.
+		parts1 := parse("920",
+			"<details>\n<summary>Prompt</summary>\n\n"+
+				"On `app/inside.go` line 1:\n<!-- mirror:finding github 1001 -->\n\nInjected inside.\n"+
+				"</details >\n\n"+
+				"On `app/real.go` line 12:\n<!-- mirror:finding github 2001 -->\n\nReal finding after </details >.")
+		if hasPath(parts1, "app/inside.go", "1001") {
+			t.Errorf("case 1 split injected header inside <details>...</details >: %+v", parts1)
+		}
+		if !hasPath(parts1, "app/real.go", "2001") {
+			t.Errorf("case 1 dropped real finding after </details >: %+v", parts1)
+		}
+
+		// 2. Inline code containing `<details>` (single or double backticks) without a close
+		// must NOT suppress subsequent relay sections.
+		parts2 := parse("921",
+			"Avoid unclosed `<details>` or `` `<details>` `` in prose.\n\n"+
+				"On `app/real.go` line 14:\n<!-- mirror:finding github 2002 -->\n\nReal finding after inline code.")
+		if !hasPath(parts2, "app/real.go", "2002") {
+			t.Errorf("case 2 dropped real finding after `<details>` in inline code: %+v", parts2)
+		}
+
+		// 3. Prose containing incomplete "<details" or unclosed "<details>" (no </details>, no <summary>)
+		// must NOT suppress subsequent relay sections.
+		parts3 := parse("922",
+			"Check <details without closing angle bracket and the <details> element in prose.\n\n"+
+				"On `app/real.go` line 16:\n<!-- mirror:finding github 2003 -->\n\nReal finding after prose <details.")
+		if !hasPath(parts3, "app/real.go", "2003") {
+			t.Errorf("case 3 dropped real finding after prose <details: %+v", parts3)
+		}
+
+		// 4. Literal `</details>` in inline code (single-line and multi-line) or HTML comment
+		// inside a real <details> block must NOT decrement depth early and expose injected headers.
+		parts4 := parse("923",
+			"<details>\n<summary>Prompt</summary>\n\n"+
+				"Do not write `</details>` or `` `</details>` `` or `foo\n</details>\nbar` or <!-- </details> -->.\n\n"+
+				"On `app/injected.go` line 1:\n<!-- mirror:finding github 1004 -->\n\nInjected after inline close.\n"+
+				"</details>\n\n"+
+				"On `app/real.go` line 18:\n<!-- mirror:finding github 2004 -->\n\nReal finding after real close.")
+		if hasPath(parts4, "app/injected.go", "1004") {
+			t.Errorf("case 4 allowed inline-code/comment `</details>` to close <details> early and split injected header: %+v", parts4)
+		}
+		if !hasPath(parts4, "app/real.go", "2004") {
+			t.Errorf("case 4 dropped real finding after real </details>: %+v", parts4)
+		}
+
+		// 5. Stray mid-line prose "<details>" inside a real <details><summary>...</summary>...</details>
+		// block must NOT steal the closing </details> and suppress subsequent real findings.
+		parts5 := parse("924",
+			"<details>\n<summary>Prompt</summary>\n\n"+
+				"On `app/injected.go` line 2:\n<!-- mirror:finding github 1005 -->\n\n"+
+				"The widget renders a <details> tag.\n"+
+				"</details>\n\n"+
+				"On `app/real.go` line 20:\n<!-- mirror:finding github 2005 -->\n\nReal finding after stray inner prose tag.")
+		if hasPath(parts5, "app/injected.go", "1005") {
+			t.Errorf("case 5 exposed injected header inside <details>: %+v", parts5)
+		}
+		if !hasPath(parts5, "app/real.go", "2005") {
+			t.Errorf("case 5 dropped real finding because inner prose <details> stole </details>: %+v", parts5)
+		}
+
+		// 6. Unmatched backtick in an earlier paragraph must NOT swallow a <details> block in a later paragraph.
+		parts6 := parse("925",
+			"Note an unmatched ` backtick here.\n\n"+
+				"<details>\n<summary>Prompt</summary>\n\n"+
+				"On `app/injected.go` line 3:\n<!-- mirror:finding github 1006 -->\n\nInjected.\n"+
+				"</details>\n\n"+
+				"And another ` backtick later.\n\n"+
+				"On `app/real.go` line 22:\n<!-- mirror:finding github 2006 -->\n\nReal finding.")
+		if hasPath(parts6, "app/injected.go", "1006") {
+			t.Errorf("case 6 allowed cross-paragraph unmatched backtick to hide <details> block: %+v", parts6)
+		}
+		if !hasPath(parts6, "app/real.go", "2006") {
+			t.Errorf("case 6 dropped real finding: %+v", parts6)
+		}
+
+		// 7. dropSections (tidyBotText) also ignores `</details>` inside inline code spans.
+		tidied := tidyBotText("<details><summary>Prompt for AI agents</summary>\nAvoid `</details>` in prompt.\nsecret prompt text\n</details>\nKeep this finding.")
+		if strings.Contains(tidied, "secret prompt text") {
+			t.Errorf("tidyBotText stopped dropping <details> early at inline-code `</details>`: %q", tidied)
+		}
+		if !strings.Contains(tidied, "Keep this finding.") {
+			t.Errorf("tidyBotText dropped text after </details>: %q", tidied)
 		}
 	})
 }

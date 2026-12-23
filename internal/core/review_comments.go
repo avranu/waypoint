@@ -414,7 +414,7 @@ func isReviewComment(pr *PullRequest, extID, author, body, kind, state string, o
 // even when forge TokenLogin is unavailable (audit 5780.6).
 func (s *Service) ownReplyIDs(ctx context.Context, prID int64) map[string]bool {
 	out := s.ownCommentIDs(ctx, prID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT reply_id FROM review_comments WHERE pr_id = ? AND reply_id NOT IN ('', 'existing')`, prID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT reply_id FROM review_comments WHERE pr_id = ? AND reply_id NOT IN ('', 'existing', 'posted')`, prID)
 	if err != nil {
 		return out
 	}
@@ -458,8 +458,40 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	if err != nil {
 		return 0, err
 	}
-	own := s.ownReplyIDs(ctx, pr.ID)
-	ours := s.waypointPosters(ctx, f).withOwnIDs(own)
+	ownComments := s.ownCommentIDs(ctx, pr.ID)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
+	type fnd struct {
+		id, run     int64
+		ordinal     int
+		commentID   string
+		placement   string
+		path, claim string
+		severity    string
+		line        int
+		sha, state  string
+		private     bool
+		createdAt   int64
+		reviewURL   string
+	}
+	frows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.run_id, f.ordinal, f.comment_id, f.placement, f.path, coalesce(f.line, 0), f.claim, f.severity, f.head_sha, f.state,
+		f.private, f.created_at, coalesce(r.review_url, '') FROM bot_findings f LEFT JOIN bot_runs r ON r.id = f.run_id WHERE f.pr_id = ? AND f.state != 'dropped'`, pr.ID)
+	if err != nil {
+		return 0, err
+	}
+	var findings []fnd
+	findingRoots := map[string]bool{}
+	for frows.Next() {
+		var x fnd
+		if err := frows.Scan(&x.id, &x.run, &x.ordinal, &x.commentID, &x.placement, &x.path, &x.line, &x.claim, &x.severity, &x.sha, &x.state, &x.private, &x.createdAt, &x.reviewURL); err != nil {
+			frows.Close()
+			return 0, err
+		}
+		findings = append(findings, x)
+		if x.commentID != "" {
+			findingRoots[x.commentID] = true
+		}
+	}
+	frows.Close()
 	var in []rcIn
 	var seq uint64 // which read of the forge this is
 	if th, ok := s.Forges.(ForgeThreads); ok {
@@ -469,8 +501,12 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			return 0, fmt.Errorf("read review threads: %w", err)
 		}
 		for _, t := range s.screenThreads(ctx, f, pr, threads) {
+			thOurs := ours
+			if len(t.Comments) > 0 && t.Comments[0].ID != "" && findingRoots[t.Comments[0].ID] {
+				thOurs = ours.withLogin(t.Comments[0].Author)
+			}
 			for _, c := range t.Comments {
-				if !isReviewComment(pr, c.ID, c.Author, c.Body, "inline", "", ours) {
+				if !isReviewComment(pr, c.ID, c.Author, c.Body, "inline", "", thOurs) {
 					continue
 				}
 				var bot bool
@@ -484,7 +520,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 						}
 					}
 				} else {
-					bot = isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
+					bot = isBotLogin(c.Author) || thOurs.botText(c.Author, c.Body)
 				}
 				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
 					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
@@ -523,7 +559,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			// What Waypoint posted itself, by id; the exact text of its
 			// CodeRabbit request from an account it posts as, for those
 			// posted before the ids were kept (WP-1732).
-			if n.Kind == "comment" && (own[n.ID] || (strings.TrimSpace(n.Body) == askCodeRabbit && ours.ours(n.Author))) {
+			if n.Kind == "comment" && (ownComments[n.ID] || (strings.TrimSpace(n.Body) == askCodeRabbit && ours.ours(n.Author))) {
 				continue
 			}
 			noteTime := n.At
@@ -543,34 +579,6 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 		}
 	}
-	type fnd struct {
-		id, run     int64
-		ordinal     int
-		commentID   string
-		placement   string
-		path, claim string
-		severity    string
-		line        int
-		sha, state  string
-		private     bool
-		createdAt   int64
-		reviewURL   string
-	}
-	frows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.run_id, f.ordinal, f.comment_id, f.placement, f.path, coalesce(f.line, 0), f.claim, f.severity, f.head_sha, f.state,
-		f.private, f.created_at, coalesce(r.review_url, '') FROM bot_findings f LEFT JOIN bot_runs r ON r.id = f.run_id WHERE f.pr_id = ? AND f.state != 'dropped'`, pr.ID)
-	if err != nil {
-		return 0, err
-	}
-	var findings []fnd
-	for frows.Next() {
-		var x fnd
-		if err := frows.Scan(&x.id, &x.run, &x.ordinal, &x.commentID, &x.placement, &x.path, &x.line, &x.claim, &x.severity, &x.sha, &x.state, &x.private, &x.createdAt, &x.reviewURL); err != nil {
-			frows.Close()
-			return 0, err
-		}
-		findings = append(findings, x)
-	}
-	frows.Close()
 	for i := range in {
 		if m := findingMarkerRE.FindStringSubmatch(in[i].body); m != nil && ours.ours(in[i].author) {
 			run, _ := strconv.ParseInt(m[1], 10, 64)

@@ -1845,7 +1845,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 		o.cut = o.cut || ch.cut
 		ch.hits = hitsIn(ruleFound, ch.files)
-		conversation := reviewConversationFor(earlier, sr.threads, ch.files, s.waypointPosters(ctx, f))
+		conversation := reviewConversationFor(earlier, sr.threads, ch.files, s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID)))
 		churnText := ""
 		if churnStatus != nil && churnStatus.Report.Tripped {
 			chPaths := make([]string, len(ch.files))
