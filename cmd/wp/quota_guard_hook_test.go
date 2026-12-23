@@ -927,8 +927,8 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if err := c.noteRunnerMessage("s-other", "other news"); err != nil {
 			t.Fatal(err)
 		}
-		if list := c.loadState().Posted["s-lock"]; len(list) != 1 || list[0].UsedAt.IsZero() {
-			t.Fatalf("matched record should be marked used (kept briefly for concurrent /wp exe): %+v", list)
+		if list := c.loadState().Posted["s-lock"]; len(list) != 0 {
+			t.Fatalf("matched record was left behind after lock freed: %+v", list)
 		}
 		if c.takeRunnerMessage("s-lock", news) {
 			t.Fatal("consumed record matched takeRunnerMessage again after lock freed")
@@ -936,15 +936,15 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if files, _ := c.pendingPostedTaken(); len(files) != 0 {
 			t.Fatalf("pending taken files left after the lock holder applied them: %v", files)
 		}
-		// With the lock free, the record is marked used at once (retained for postedUsedGrace).
+		// With the lock free, the record is removed at once.
 		if err := c.noteRunnerMessage("s-lock2", news); err != nil {
 			t.Fatal(err)
 		}
 		if !c.takeRunnerMessage("s-lock2", news) {
 			t.Fatal("takeRunnerMessage failed to match fresh record")
 		}
-		if list := c.loadState().Posted["s-lock2"]; len(list) != 1 || list[0].UsedAt.IsZero() {
-			t.Fatalf("takeRunnerMessage should mark record used: %+v", list)
+		if list := c.loadState().Posted["s-lock2"]; len(list) != 0 {
+			t.Fatalf("takeRunnerMessage should remove consumed record: %+v", list)
 		}
 		if c.takeRunnerMessage("s-lock2", news) {
 			t.Fatal("takeRunnerMessage matched its own used record twice")

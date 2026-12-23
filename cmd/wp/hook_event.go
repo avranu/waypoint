@@ -677,6 +677,14 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	raw := in.Prompt
 	if in.HookEventName == "UserPromptSubmit" {
 		in.Prompt = core.UnwrapT3UserRequest(in.Prompt)
+		// Local /wp commands (/wp help, btw, exe, unknown) are handled
+		// exclusively by evalHookSlash (which stops the turn). Returning early
+		// here before noteAttendanceKind eliminates any concurrent hook race
+		// over pasted/runner prompt consumption and prevents a turn-stopping
+		// local /wp command from lifting unattended mode.
+		if cmd, _, _, ok := parseWpCommand(in.Prompt); ok && !wpServerCommand(cmd) {
+			return harness.Reply{}, nil
+		}
 	}
 	slash, slashArg, shipText := "", "", ""
 	var typedID int64

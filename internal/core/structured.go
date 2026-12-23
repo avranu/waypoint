@@ -2064,17 +2064,17 @@ func (s *Service) stageSessionDeliverable(ctx context.Context, x *AgentSession, 
 	if nowMS-x.LastSeenAt.UnixMilli() > sessionEndedAfter.Milliseconds() {
 		return false
 	}
-	if x.EndedAt == nil {
+	if x.EndedAt == nil && x.State != SessionEnded {
 		return true
 	}
 	return cleanT3ThreadID(x.T3ThreadID) != ""
 }
 
 // resolveLiveStageSession returns the deliverable session bound to stage,
-// preferring any live session (EndedAt == nil, not lapsed or left alone) over
-// an ended-turn T3 session so a newer live session on the issue always wins
-// over a closed T3 thread, while still falling back to a wakeable T3 session
-// when no live session exists (2525.7, WP-2671).
+// preferring any live session (EndedAt == nil, not ended/lapsed/left alone)
+// over an ended-turn T3 session so a newer live session on the issue always
+// wins over a closed T3 thread, while still falling back to a wakeable T3
+// session when no live session exists (2525.7, WP-2671, c11534).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
 	freshSince := now - sessionEndedAfter.Milliseconds()
@@ -2082,7 +2082,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	if stage.SessionID != nil && *stage.SessionID > 0 {
 		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil {
 			if s.stageSessionDeliverable(ctx, x, now) {
-				if x.EndedAt == nil {
+				if x.EndedAt == nil && x.State != SessionEnded {
 					return x
 				}
 				boundEndedT3 = x
@@ -2090,7 +2090,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		}
 	}
 	var fallbackID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, freshSince).Scan(&fallbackID); err != nil || fallbackID == 0 {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, iss.ID, SessionEnded, freshSince).Scan(&fallbackID); err != nil || fallbackID == 0 {
 		// No live session on this issue: keep the bound wakeable T3 session if
 		// we have one, else fall back to the newest recent T3-backed session on
 		// the issue whose subprocess ended its turn while awaiting stage review (WP-2671).
@@ -2211,6 +2211,9 @@ func (s *Service) deliverStageMessage(ctx context.Context, iss *Issue, stage Str
 // usage pauses, offline runners, and Worktree pinning without ever losing stage
 // affinity or hijacking unrelated steps (2465.2, 2465.3, 2525.1, 2547.2).
 func (s *Service) scheduleFreshStageStep(ctx context.Context, x *AgentSession, projectID int64, stage StructuredStageRun) error {
+	if x == nil || x.EndedAt != nil {
+		return errors.New("session already ended")
+	}
 	now := s.nowMS()
 	var stepID int64
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -2234,6 +2237,11 @@ func (s *Service) scheduleFreshStageStep(ctx context.Context, x *AgentSession, p
 		if st, err := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE id = ?`, stepID)); err == nil && st != nil {
 			if err := s.advanceStep(ctx, st); err != nil {
 				s.log.WarnContext(ctx, "structured stage: advance fresh step", "step", stepID, "err", err)
+			} else {
+				var state, reason string
+				if qerr := s.db.R.QueryRowContext(ctx, `SELECT state, reason FROM autopilot_steps WHERE id = ?`, stepID).Scan(&state, &reason); qerr == nil && state == StepStopped {
+					return fmt.Errorf("fresh-session step stopped (%s)", reason)
+				}
 			}
 		}
 	}

@@ -11,7 +11,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+)
+
+var (
+	opencodeVerMu    sync.Mutex
+	opencodeVerPath  string
+	opencodeVerMtime int64
+	opencodeVerCache string
 )
 
 // opencodeVersionFn reports the installed OpenCode CLI version string (or ""
@@ -24,13 +32,29 @@ func detectOpenCodeVersion() string {
 	if err != nil || bin == "" {
 		return ""
 	}
+	var mtime int64
+	if fi, serr := os.Stat(bin); serr == nil {
+		mtime = fi.ModTime().UnixNano()
+	}
+	opencodeVerMu.Lock()
+	if opencodeVerPath == bin && opencodeVerMtime == mtime {
+		v := opencodeVerCache
+		opencodeVerMu.Unlock()
+		return v
+	}
+	opencodeVerMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, bin, "--version").Output() // #nosec G204 -- looked-up opencode binary
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	ver := strings.TrimSpace(string(out))
+	opencodeVerMu.Lock()
+	opencodeVerPath, opencodeVerMtime, opencodeVerCache = bin, mtime, ver
+	opencodeVerMu.Unlock()
+	return ver
 }
 
 // parseOpenCodeMajor extracts the major semver number from `opencode --version`
@@ -617,12 +641,12 @@ func (opencodeAdapter) Install(path string, opts InstallOpts) (InstallResult, er
 		}
 		return res, nil
 	}
-	// Warn explicitly if OpenCode 1.x is installed: schema 3 targets OpenCode v2+
-	// (plugins/waypoint/index.js) and must not silently delete a working 1.x plugin.
-	ver := opencodeVersionFn()
+	// Refuse explicitly if OpenCode 1.x is installed: schema 3 targets OpenCode
+	// v2+ (plugins/waypoint/index.js) and must not silently delete a working 1.x
+	// plugin or leave hooks silently inactive (audit 5745.1; surfaces in wp doctor).
+	ver := strings.TrimSpace(opencodeVersionFn())
 	if major, ok := parseOpenCodeMajor(ver); ok && major < 2 {
-		res.Notes = append(res.Notes, fmt.Sprintf("OpenCode %s detected: Waypoint's OpenCode hooks require OpenCode v2+ (plugins/waypoint/index.js); upgrade OpenCode to v2+ for hooks to load", ver))
-		legacyPath = ""
+		return res, fmt.Errorf("OpenCode %s detected: Waypoint's OpenCode hooks require OpenCode v2+ (plugins/waypoint/index.js); upgrade OpenCode to v2+ before running wp hook opencode", ver)
 	}
 	noPrompts := opts.NoPrompts
 	if opts.KeepNoPrompts && ours {

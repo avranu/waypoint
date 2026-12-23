@@ -381,10 +381,15 @@ func (c *cli) canRunHumanExe(in hookEventInput, rawPrompt, prompt string) (bool,
 	if core.IsNonHumanPrompt(rawPrompt) || (prompt != rawPrompt && core.IsNonHumanPrompt(prompt)) {
 		return false, "non_human_prompt"
 	}
-	if c.isPastedPrompt(in.SessionID, prompt) || (rawPrompt != prompt && c.isPastedPrompt(in.SessionID, rawPrompt)) {
+	if _, ok := c.pastedPromptKey(in.SessionID, prompt); ok {
 		return false, "pasted"
 	}
-	if c.isRunnerMessage(in.SessionID, prompt) || (rawPrompt != prompt && c.isRunnerMessage(in.SessionID, rawPrompt)) {
+	if rawPrompt != prompt {
+		if _, ok := c.pastedPromptKey(in.SessionID, rawPrompt); ok {
+			return false, "pasted"
+		}
+	}
+	if c.takeRunnerMessage(in.SessionID, prompt) || (rawPrompt != prompt && c.takeRunnerMessage(in.SessionID, rawPrompt)) {
 		return false, "runner"
 	}
 	if c.isScheduledOrStartPrompt(in.SessionID, prompt) {

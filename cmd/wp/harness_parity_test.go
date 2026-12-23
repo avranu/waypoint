@@ -239,21 +239,34 @@ func TestWpExeHumanIdentityAgainstRealServer(t *testing.T) {
 		t.Fatalf("request answer under humanExeEnv failed: code=%d out=%q", code2, out2)
 	}
 
-	// Verify /wp exe refuses non-human sources:
-	// 1. Concurrent pastedPrompt race (even AFTER pastedPromptKey consumed it!)
+	// Verify /wp exe refuses non-human sources without racing with evalHookEvent:
+	// 1. Pasted prompt: evalHookEvent skips local /wp exe without consuming the
+	//    pasted record; slashHook refuses and consumes it once, and a person's
+	//    identical /wp exe immediately afterwards succeeds (5745.4).
 	c.notePastedPrompt("s-race", "EX-1", "/wp exe echo nope")
-	if _, ok := c.pastedPromptKey("s-race", "/wp exe echo nope"); !ok {
-		t.Fatal("pastedPromptKey did not match")
+	if evRep, _ := evalHookEvent(c, hookEventInput{SessionID: "s-race", Cwd: dir, HookEventName: "UserPromptSubmit", Prompt: "/wp exe echo nope"}, false); evRep.StopTurn {
+		t.Fatalf("evalHookEvent should defer local /wp exe to evalHookSlash: %+v", evRep)
 	}
 	if got := stopReason(t, slashHook(t, c, "s-race", dir, "/wp exe echo nope")); !strings.Contains(got, "nothing ran") {
-		t.Errorf("pasted prompt ran after pastedPromptKey race: %q", got)
+		t.Errorf("pasted prompt ran after evalHookEvent: %q", got)
 	}
-	// 2. Runner-posted message
-	if err := c.noteRunnerMessage("s-runner", "/wp exe echo nope"); err != nil {
+	if got := stopReason(t, slashHook(t, c, "s-race", dir, "/wp exe echo nope")); !strings.Contains(got, "(exit 0,") {
+		t.Errorf("person's /wp exe immediately after consumed pasted prompt was falsely refused: %q", got)
+	}
+	// 2. Runner-posted message: evalHookEvent skips local /wp exe without consuming
+	//    the runner record; slashHook refuses and consumes it once, and a person's
+	//    identical /wp exe immediately afterwards succeeds (c11390, 5745.4).
+	if err := c.noteRunnerMessage("s-runner", "/wp exe echo runner-test"); err != nil {
 		t.Fatal(err)
 	}
-	if got := stopReason(t, slashHook(t, c, "s-runner", dir, "/wp exe echo nope")); !strings.Contains(got, "nothing ran") {
+	if evRep, _ := evalHookEvent(c, hookEventInput{SessionID: "s-runner", Cwd: dir, HookEventName: "UserPromptSubmit", Prompt: "/wp exe echo runner-test"}, false); evRep.StopTurn {
+		t.Fatalf("evalHookEvent should defer local /wp exe to evalHookSlash: %+v", evRep)
+	}
+	if got := stopReason(t, slashHook(t, c, "s-runner", dir, "/wp exe echo runner-test")); !strings.Contains(got, "nothing ran") {
 		t.Errorf("runner-posted message ran /wp exe: %q", got)
+	}
+	if got := stopReason(t, slashHook(t, c, "s-runner", dir, "/wp exe echo runner-test")); !strings.Contains(got, "(exit 0,") {
+		t.Errorf("5745.4: person's /wp exe immediately after consumed runner message was falsely refused: %q", got)
 	}
 	// 3. Nested session (different session ID in ANTIGRAVITY_CONVERSATION_ID)
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "parent-conv")
@@ -715,7 +728,7 @@ func TestAudit5680Fixes(t *testing.T) {
 		t.Errorf("discoverTranscripts(gemini only) = (%+v, %v), want empty (not parsed as Claude)", files, err)
 	}
 
-	// 5680.15: pastedPromptKey second call returns false; grace expiry drops isPastedPrompt.
+	// 5680.15: pastedPromptKey consumes immediately; second call and isPastedPrompt return false.
 	c := &cli{dir: t.TempDir()}
 	c.notePastedPrompt("s-p", "WP-1", "pasted body")
 	if k, ok := c.pastedPromptKey("s-p", "pasted body"); !ok || k != "WP-1" {
@@ -724,11 +737,8 @@ func TestAudit5680Fixes(t *testing.T) {
 	if _, ok := c.pastedPromptKey("s-p", "pasted body"); ok {
 		t.Errorf("second pastedPromptKey must return false")
 	}
-	_ = c.updateState(func(s *State) {
-		s.Pasted["s-p"].UsedAt = time.Now().Add(-pastedUsedGrace - time.Second)
-	})
 	if c.isPastedPrompt("s-p", "pasted body") {
-		t.Errorf("isPastedPrompt must return false after pastedUsedGrace expires")
+		t.Errorf("isPastedPrompt must return false after pastedPromptKey consumes the record")
 	}
 
 	// 5680.18 & 5680.33: nestedSession checks every harness.SessionEnvVars entry + SanitizeSessionID.
@@ -753,11 +763,11 @@ func TestAudit5680Fixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("T3CODE_THREAD_ID", "thr-empty-cli")
-	if !c2.isRunnerMessage("any-session", "stage revision prompt") {
-		t.Errorf("isRunnerMessage failed to match T3-only message via T3CODE_THREAD_ID")
-	}
 	if !c2.takeRunnerMessage("any-session", "stage revision prompt") {
 		t.Errorf("takeRunnerMessage failed to match T3-only message via T3CODE_THREAD_ID")
+	}
+	if c2.takeRunnerMessage("any-session", "stage revision prompt") {
+		t.Errorf("takeRunnerMessage matched already-consumed T3-only message a second time")
 	}
 	t.Setenv("T3CODE_THREAD_ID", "")
 
@@ -820,8 +830,8 @@ func TestAudit5680Fixes(t *testing.T) {
 	}
 	t.Setenv("WAYPOINT_UNATTENDED", "")
 
-	// c11390: takeRunnerMessage followed by isRunnerMessage stays true within postedUsedGrace
-	// (including the busy-lock postedTaken path), and returns false after grace expires.
+	// c11390 & 5745.4: takeRunnerMessage consumes once (including busy-lock postedTaken)
+	// and never falsely matches a subsequent identical prompt.
 	cRace := &cli{dir: t.TempDir()}
 	if err := cRace.noteRunnerMessage("s-race", `/wp exe "echo hi"`); err != nil {
 		t.Fatal(err)
@@ -832,15 +842,6 @@ func TestAudit5680Fixes(t *testing.T) {
 	if cRace.takeRunnerMessage("s-race", `/wp exe "echo hi"`) {
 		t.Errorf("second takeRunnerMessage must not match an already-used record")
 	}
-	if !cRace.isRunnerMessage("s-race", `/wp exe "echo hi"`) {
-		t.Errorf("isRunnerMessage must still match within postedUsedGrace after takeRunnerMessage")
-	}
-	_ = cRace.updateState(func(s *State) {
-		s.Posted["s-race"][0].UsedAt = time.Now().Add(-postedUsedGrace - time.Second)
-	})
-	if cRace.isRunnerMessage("s-race", `/wp exe "echo hi"`) {
-		t.Errorf("isRunnerMessage must return false after postedUsedGrace expires")
-	}
 	// Busy-lock postedTaken path:
 	if err := cRace.noteRunnerMessage("s-busy", `/wp exe "echo busy"`); err != nil {
 		t.Fatal(err)
@@ -848,9 +849,6 @@ func TestAudit5680Fixes(t *testing.T) {
 	cRace.notePostedTaken(postedTaken{Session: "s-busy", Sum: promptSum(`/wp exe "echo busy"`), At: time.Now()})
 	if cRace.takeRunnerMessage("s-busy", `/wp exe "echo busy"`) {
 		t.Errorf("takeRunnerMessage must count pending postedTaken as already used")
-	}
-	if !cRace.isRunnerMessage("s-busy", `/wp exe "echo busy"`) {
-		t.Errorf("isRunnerMessage must still match a recent pending postedTaken within grace")
 	}
 
 	// c11395: discoverHarnessTranscripts discovers Gemini CLI transcripts.
