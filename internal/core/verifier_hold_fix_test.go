@@ -368,14 +368,17 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 		b.Round = 1
 		b.JobID = 0
 		b.Rounds = []BabysitRound{{
-			N:                 1,
-			SHA:               pr.HeadSHA,
-			At:                be.s.now(),
-			Assessor:          true,
-			Outcome:           "done",
-			Parked:            fmt.Sprintf("audit #%d has 1 finding marked fixed without verification", carriedID),
-			ParkSHA:           pr.HeadSHA,
-			Question:          fmt.Sprintf("Can you confirm %d.1 or rerun the audit?", carriedID),
+			N:        1,
+			SHA:      pr.HeadSHA,
+			At:       be.s.now(),
+			Assessor: true,
+			Outcome:  "done",
+			Parked:   fmt.Sprintf("audit #%d has 1 finding marked fixed without verification", carriedID),
+			ParkSHA:  pr.HeadSHA,
+			Question: fmt.Sprintf("Can you confirm %d.1 or rerun the audit?", carriedID),
+			// Without a reason the park only rests and restOver lifts it
+			// whether or not the hold cleared.
+			Because:           "only a person can confirm it",
 			ParkedAuditVerify: true,
 		}}
 		raw, _ := json.Marshal(b.Rounds)
@@ -389,6 +392,14 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 		be.exec(fmt.Sprintf(`UPDATE runner_jobs SET input = '{"cli":"claude","model":"claude-haiku-5-5","effort":"low"}' WHERE source = '%s' AND source_id = %d`, babysitSource, b.ID))
 		if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
 			t.Fatalf("pre-deploy weak babysit job falsely qualified verifying audit: %q", r)
+		}
+
+		be.setClock(be.clockNow().Add(20 * time.Minute))
+		be.runnerOnline()
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := be.babysit(); got.State != BabysitNeedsPerson {
+			t.Fatalf("park lifted while the verify hold still stood: state=%s round=%+v", got.State, lastRound(got))
 		}
 
 		// Restore strong gemini-4-neon-high job against deepseek-v4.1-flash:free -> MUST qualify and unpark on CheckBabysits!
@@ -657,6 +668,95 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			e.s.Wait()
 			if _, _, why, err := e.s.branchUnarmedBlock(e.ctx, pull.Repo, pull.HeadRef, pull.ID); err != nil || why != "" {
 				t.Fatalf("prVerifiedPostCheck did not lift block after strong-model rejection on system verifying audit: why=%q err=%v", why, err)
+			}
+		})
+
+		t.Run("legacy fallback stays closed on a review-round audit, and a fresh strong rejection clears it", func(t *testing.T) {
+			be, pr, _ := setupCarried(t)
+			vid := insertVerifyAudit(t, be, pr, "cursor/grok-4.7-medium", reviewFloorBar, "confirmed")
+			// The round's own session may reject a review-round audit too, so an
+			// unrecorded rejection there can't be pinned on the babysit job.
+			be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = 'review-round:999' WHERE id = %d`, vid))
+			b := be.babysit()
+			startMS := be.clockNow().Add(time.Minute).UnixMilli()
+			decidedMS := be.clockNow().Add(5 * time.Minute).UnixMilli()
+			endMS := be.clockNow().Add(10 * time.Minute).UnixMilli()
+			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
+				VALUES (%d, 'agent', '{"cli":"antigravity","model":"gemini-4-neon-high","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
+				be.admin.User.ID, babysitSource, b.ID, startMS, startMS, endMS))
+			be.exec(fmt.Sprintf(`UPDATE code_audit_findings
+				SET state = 'rejected', decided_by = NULL, decided_agent = 'google/antigravity',
+					decided_model = '', decided_effort = '', decided_strength = '',
+					evidence = 'guard.go:237', decided_at = %d
+				WHERE audit_id = %d AND ordinal = 1`, decidedMS, vid))
+			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("unrecorded rejection on a review-round audit was credited to the babysit job: %q", r)
+			}
+
+			// Marking it again records who rejected it, so the hold isn't permanent.
+			sres, err := be.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, started_at, last_seen_at) VALUES (?, 'dev', 'cli-remark', 'gemini-4-neon-high', 5, 5)`, be.admin.User.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid, _ := sres.LastInsertId()
+			strong := *be.admin
+			strong.Agent, strong.Session = "google/antigravity", sid
+			if _, err := be.s.MarkAuditFindings(be.ctx, &strong, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Duplicate", Evidence: "guard.go:237",
+			}); err != nil {
+				t.Fatalf("re-rejection failed: %v", err)
+			}
+			be.s.Wait()
+			if r := be.reasons(7); strings.Contains(r, "audit #") {
+				t.Fatalf("re-rejection with provenance did not clear the hold: %q", r)
+			}
+		})
+
+		t.Run("strength prefix without a recorded rejecter stays closed", func(t *testing.T) {
+			be, pr, _ := setupCarried(t)
+			vid := insertVerifyAudit(t, be, pr, "cursor/grok-4.7-medium", reviewFloorBar, "confirmed")
+			for _, strengthText := range []string{"at_least: x", "verified_cross_family: verified by gemini-4-neon — x"} {
+				for _, who := range []struct{ agent, model string }{{"", ""}, {"google/antigravity", ""}, {"", "gemini-4-neon-high"}} {
+					be.exec(fmt.Sprintf(`UPDATE code_audit_findings
+						SET state = 'rejected', decided_by = NULL, decided_agent = '%s', decided_model = '%s',
+							decided_strength = '%s', evidence = 'x', decided_at = %d
+						WHERE audit_id = %d AND ordinal = 1`, who.agent, who.model, strengthText, be.s.nowMS(), vid))
+					if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+						t.Fatalf("%q with agent=%q model=%q was trusted: %q", strengthText, who.agent, who.model, r)
+					}
+				}
+			}
+		})
+
+		t.Run("own-round rejection is weighed by the babysit job's model, not a stronger session claim", func(t *testing.T) {
+			be, pr, _ := setupCarried(t)
+			vid := insertVerifyAudit(t, be, pr, "claude/opus", "", "confirmed")
+			jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at)
+				VALUES (?, 'agent', '{"model":"claude-haiku-5-5"}', 'running', ?, ?, 3600, ?, ?)`,
+				be.admin.User.ID, babysitSource, be.babysit().ID, be.s.nowMS(), be.s.nowMS())
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobID, _ := jres.LastInsertId()
+			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = %d WHERE pr_id = %d`, jobID, pr.ID))
+			sres, err := be.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, started_at, last_seen_at) VALUES (?, 'dev', 'cli-claims-strong', 'gemini-4-neon-high', 5, 5)`, be.admin.User.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid, _ := sres.LastInsertId()
+			round := *be.admin
+			round.Agent, round.RunnerJob, round.Session = "claude", jobID, sid
+			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Disagree", Evidence: "guard.go:237",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			au, err := be.s.GetAudit(be.ctx, be.admin, vid)
+			if err != nil || len(au.Findings) != 1 || au.Findings[0].DecidedModel != "claude-haiku-5-5" || !strings.HasPrefix(au.Findings[0].DecidedStrength, "weaker: ") {
+				t.Fatalf("own-round provenance = %+v (%v), want the job's haiku recorded as weaker", au, err)
+			}
+			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("weak babysit job cleared the hold through its session's model: %q", r)
 			}
 		})
 

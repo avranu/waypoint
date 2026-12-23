@@ -3500,17 +3500,16 @@ const verifierStandingFindingSQL = `EXISTS (
 // auditID carries valid rejection authority with evidence:
 //   - recorded strength-verified ("at_least: …", WP:R-569) or independently
 //     cross-family verified ("verified_cross_family: …", WP-2564) rejection
-//     with non-empty evidence; or
+//     with non-empty evidence and the rejecting agent and model on record; or
 //   - for pre-WP-2741 own-round babysit rejections on prID recorded before
 //     own-round provenance was stored (decided_strength == ""), non-empty
-//     evidence backed by a Waypoint babysit runner_jobs entry covering
-//     decided_at whose model satisfies strength.CompareWithBar == AtLeast.
+//     evidence, as babysitRoundRejectionQualifies allows.
 //
 // Weak, evidence-free, or unverified agent rejections fail closed (return false)
 // so a follow-up audit with an improperly dismissed critical/high finding never
 // clears an earlier unverified-fix hold (WP-2274, WP-2741).
 func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, auditID int64) (bool, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, coalesce(decided_agent, ''), coalesce(decided_at, 0)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, decided_model, coalesce(decided_agent, ''), coalesce(decided_at, 0)
 		FROM code_audit_findings
 		WHERE audit_id = ? AND severity IN ('critical', 'high')
 			AND state = 'rejected' AND decided_by IS NULL AND verdict != ?`,
@@ -3522,13 +3521,14 @@ func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, aud
 		ordinal         int
 		evidence        string
 		decidedStrength string
+		decidedModel    string
 		decidedAgent    string
 		decidedAt       int64
 	}
 	var list []rejFinding
 	for rows.Next() {
 		var f rejFinding
-		if err := rows.Scan(&f.ordinal, &f.evidence, &f.decidedStrength, &f.decidedAgent, &f.decidedAt); err != nil {
+		if err := rows.Scan(&f.ordinal, &f.evidence, &f.decidedStrength, &f.decidedModel, &f.decidedAgent, &f.decidedAt); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
@@ -3547,6 +3547,10 @@ func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, aud
 		}
 		if strings.HasPrefix(f.decidedStrength, string(strength.AtLeast)+": ") ||
 			strings.HasPrefix(f.decidedStrength, auditreject.VerdictVerifiedCrossFamily+": ") {
+			// The verdict alone says nothing about who reached it.
+			if strings.TrimSpace(f.decidedModel) == "" || strings.TrimSpace(f.decidedAgent) == "" {
+				return false, nil
+			}
 			continue
 		}
 		if f.decidedStrength == "" && prID != 0 && f.decidedAt > 0 {
@@ -3599,6 +3603,12 @@ func babysitJobMatchesDecidedAgent(cli string, jobModel, agentModel, finder, bar
 // finder. Fails closed if decidedAgent is empty/mismatched, no matching job
 // exists, any overlapping job has an unranked/weaker model, or the finder
 // cannot be read (WP-2741, Audit #5827.1).
+//
+// An agent's name can't say which session used it, so what ties such a row to
+// the babysit job is that the job was the only one whose rejection stored no
+// strength: every other agent's was weighed and recorded (WP-1825). A
+// "review-round:" audit also takes unweighed rejections from the round's own
+// session, so none there is credited to the job (Audit #5833.1).
 func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, auditID int64, ordinal int, decidedAgent string, decidedAt int64) (bool, error) {
 	if strings.TrimSpace(decidedAgent) == "" {
 		return false, nil
@@ -3613,10 +3623,12 @@ func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, audi
 	rows, err := s.db.R.QueryContext(ctx, `SELECT j.input, coalesce(j.created_at, 0)
 		FROM runner_jobs j
 		JOIN babysits b ON b.id = j.source_id
-		WHERE b.pr_id = ? AND j.source = ?
+		JOIN code_audits a ON a.pr_id = b.pr_id
+		WHERE a.id = ? AND a.request_key NOT GLOB 'review-round:*'
+			AND b.pr_id = ? AND j.source = ?
 			AND j.started_at IS NOT NULL AND j.started_at <= ?
 			AND (j.finished_at >= ? OR (j.finished_at IS NULL AND j.state = 'running'))`,
-		prID, babysitSource, decidedAt, decidedAt)
+		auditID, prID, babysitSource, decidedAt, decidedAt)
 	if err != nil {
 		return false, err
 	}
