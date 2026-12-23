@@ -101,6 +101,52 @@ func NearExhaustion(in ExhaustionInput) ExhaustionDecision {
 	return dec
 }
 
+// EvalWindows evaluates whether active five-hour or seven-day Claude Code
+// quota windows are tight, honoring quotaOffUntil (when active, only literal
+// >=ExhaustedPct windows are tight; otherwise NearExhaustion applies).
+// Both server delegation/pulse evaluation and local PreToolUse hooks call this
+// so thresholds, week-end ramp, and quota-off rules stay identical (WP-2722).
+func EvalWindows(in ExhaustionInput, quotaOffUntil *time.Time) ExhaustionDecision {
+	if quotaOffUntil != nil && quotaOffUntil.After(in.Now) {
+		var dec ExhaustionDecision
+		fiveFull := in.FiveHourPct != nil && *in.FiveHourPct >= ExhaustedPct && (in.FiveResetsAt == nil || in.FiveResetsAt.After(in.Now))
+		weekFull := in.WeekPct != nil && *in.WeekPct >= ExhaustedPct && (in.WeekResetsAt == nil || in.WeekResetsAt.After(in.Now))
+		if !fiveFull && !weekFull {
+			return dec
+		}
+		var reasons []string
+		if fiveFull {
+			part := fmt.Sprintf("five-hour Claude quota is at %.0f%%", *in.FiveHourPct)
+			if in.FiveResetsAt != nil && in.FiveResetsAt.After(in.Now) {
+				part += " until reset at " + in.FiveResetsAt.UTC().Format("15:04 UTC")
+				dec.ResetAt = in.FiveResetsAt.UTC()
+			}
+			reasons = append(reasons, part)
+		}
+		if weekFull {
+			part := fmt.Sprintf("weekly Claude quota is at %.0f%%", *in.WeekPct)
+			if in.WeekResetsAt != nil && in.WeekResetsAt.After(in.Now) {
+				part += " until reset at " + in.WeekResetsAt.UTC().Format("Jan 2 15:04 UTC")
+				if in.WeekResetsAt.After(dec.ResetAt) {
+					dec.ResetAt = in.WeekResetsAt.UTC()
+				}
+			}
+			reasons = append(reasons, part)
+		}
+		switch {
+		case fiveFull && weekFull:
+			dec.Low, dec.Window = true, "both"
+		case fiveFull:
+			dec.Low, dec.Window = true, "five_hour"
+		default:
+			dec.Low, dec.Window = true, "seven_day"
+		}
+		dec.Reason = strings.Join(reasons, "; ")
+		return dec
+	}
+	return NearExhaustion(in)
+}
+
 func fiveHourExhaustionThreshold(fiveMax float64) float64 {
 	if fiveMax > 0 && fiveMax < DefaultNearExhaustionPct {
 		return fiveMax

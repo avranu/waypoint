@@ -29,14 +29,36 @@ type sessionPause struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// claudeQuotaCopy caches the user's Claude Code 5-hour and 7-day quota windows,
-// effective limits, and server-evaluated tightness locally beside pauseCopy so
-// PreToolUse hooks stay zero-latency without schema duplication (WP-2722).
-type claudeQuotaCopy struct {
+// claudeServerQuota caches the server's latest SessionPulse verdict.
+type claudeServerQuota struct {
 	core.ClaudeQuotaStatus
-	PulseChecked time.Time `json:"pulse_checked,omitzero"` // when SessionPulse last updated server fields
-	LocalChecked time.Time `json:"local_checked,omitzero"` // when wp statusline last updated local windows
-	Checked      time.Time `json:"checked,omitzero"`       // latest update timestamp
+	At  time.Time `json:"at"`            // when SessionPulse stored this verdict
+	Seq uint64    `json:"seq,omitempty"` // monotonic write order within paused.json
+}
+
+// claudeLocalWindow is one active window reading captured from Claude Code's
+// local statusline payload.
+type claudeLocalWindow struct {
+	Pct       float64   `json:"percent"`
+	ResetsAt  time.Time `json:"resets_at"`
+	SampledAt time.Time `json:"sampled_at"`
+	Seq       uint64    `json:"seq,omitempty"`
+}
+
+// claudeLocalQuota caches the local statusline's latest 5-hour and 7-day readings.
+type claudeLocalQuota struct {
+	FiveHour *claudeLocalWindow `json:"five_hour,omitempty"`
+	Week     *claudeLocalWindow `json:"seven_day,omitempty"`
+	At       time.Time          `json:"at"` // when wp statusline last updated local windows
+}
+
+// claudeQuotaCopy stores server pulse verdicts and local statusline readings
+// independently so each writer owns its own slot and localClaudeQuota resolves
+// freshness and precedence purely at read time (WP-2722).
+type claudeQuotaCopy struct {
+	Server *claudeServerQuota `json:"server,omitempty"`
+	Local  *claudeLocalQuota  `json:"local,omitempty"`
+	Seq    uint64             `json:"seq,omitempty"`
 }
 
 // pauseCopy is the local file.

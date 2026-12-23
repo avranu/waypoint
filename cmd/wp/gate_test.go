@@ -559,18 +559,19 @@ func TestGateQuotaAwareRecommendations(t *testing.T) {
 			t.Errorf("expired quota haiku call = %s, want silent", got)
 		}
 
-		// Stale Checked (> quota.Fresh = 6h).
+		// Stale Server snapshot (> quota.Fresh = 6h).
 		future := now.Add(24 * time.Hour)
 		c.writePause(pauseCopy{Quota: &claudeQuotaCopy{
-			ClaudeQuotaStatus: core.ClaudeQuotaStatus{
-				Tight:        true,
-				Window:       "seven_day",
-				Reason:       "stale",
-				WeekPct:      &pct,
-				WeekResetsAt: &future,
+			Server: &claudeServerQuota{
+				ClaudeQuotaStatus: core.ClaudeQuotaStatus{
+					Tight:        true,
+					Window:       "seven_day",
+					Reason:       "stale",
+					WeekPct:      &pct,
+					WeekResetsAt: &future,
+				},
+				At: now.Add(-7 * time.Hour),
 			},
-			PulseChecked: now.Add(-7 * time.Hour),
-			Checked:      now.Add(-7 * time.Hour),
 		}})
 		if tight, _ := c.localClaudeQuota(now); tight {
 			t.Errorf("stale quota cache (>6h) must not be tight")
@@ -633,6 +634,65 @@ func TestGateQuotaAwareRecommendations(t *testing.T) {
 		cExhausted.saveClaudeQuota(rawExhausted)
 		if tight, why := cExhausted.localClaudeQuota(now); !tight || !strings.Contains(why, "usage limit") {
 			t.Errorf("window=exhausted with quota_off_until active: tight=%v why=%q, want tight=true", tight, why)
+		}
+
+		// Audit #5805.1: fresh server pulse carrying an active 100% weekly window
+		// whose seven_day_sampled_at is >6h old stays tight under quota_off_until
+		// (matching readQuotaPoolQ / claudeQuotaStatusFor on the server).
+		cStaleSample := &cli{dir: t.TempDir()}
+		weekReset := now.Add(48 * time.Hour)
+		oldSample := now.Add(-10 * time.Hour)
+		rawStale100, _ := json.Marshal(core.ClaudeQuotaStatus{
+			Tight:         true,
+			Window:        "seven_day",
+			Reason:        "weekly Claude quota is at 100%",
+			ResetAt:       &weekReset,
+			WeekPct:       f64(100.0),
+			WeekResetsAt:  &weekReset,
+			WeekSampledAt: &oldSample,
+			QuotaOffUntil: &offUntil,
+		})
+		cStaleSample.saveClaudeQuota(rawStale100)
+		if tight, why := cStaleSample.localClaudeQuota(now); !tight || !strings.Contains(why, "100%") {
+			t.Errorf("stale-sampled 100%% weekly window with fresh pulse under quota_off_until: tight=%v why=%q, want tight=true", tight, why)
+		}
+		if got := runGate(cStaleSample, forkCall); !strings.Contains(got, "tight/exhausted") || strings.Contains(got, "sonnet-worker") {
+			t.Errorf("gate on stale-sampled 100%% weekly window under quota_off_until = %s", got)
+		}
+		// A local statusline weekly rollover clears the 100% weekly verdict immediately.
+		resetWeek, nextWeekReset := 1.0, now.Add(7*24*time.Hour)
+		cStaleSample.saveLocalClaudeQuotaWindows(nil, nil, &resetWeek, &nextWeekReset)
+		if tight, why := cStaleSample.localClaudeQuota(now); tight {
+			t.Errorf("weekly rollover did not clear stale-sampled 100%% hold: why=%q", why)
+		}
+	})
+
+	t.Run("older local statusline reading never clears a newer server pace hold", func(t *testing.T) {
+		f64 := func(v float64) *float64 { return &v }
+		c := &cli{dir: t.TempDir()}
+		weekReset := now.Add(72 * time.Hour)
+		// Local statusline saw 65% ten minutes ago (more than 5 points below server's 75%).
+		hookNow = func() time.Time { return now.Add(-10 * time.Minute) }
+		oldPct := 65.0
+		c.saveLocalClaudeQuotaWindows(nil, nil, &oldPct, &weekReset)
+
+		// Server pulsed 2 minutes ago with a newer 75% weekly pace hold.
+		hookNow = func() time.Time { return now.Add(-2 * time.Minute) }
+		srvSampled := now.Add(-2 * time.Minute)
+		raw, _ := json.Marshal(core.ClaudeQuotaStatus{
+			Tight:         true,
+			Window:        "seven_day",
+			Reason:        "the week's quota is at 75%, ahead of pace",
+			ResetAt:       &weekReset,
+			WeekPct:       f64(75.0),
+			WeekResetsAt:  &weekReset,
+			WeekSampledAt: &srvSampled,
+		})
+		c.saveClaudeQuota(raw)
+
+		hookNow = func() time.Time { return now }
+		if tight, why := c.localClaudeQuota(now); !tight || !strings.Contains(why, "75%") {
+			t.Errorf("older local 65%% reading cleared newer server 75%% pace hold: tight=%v why=%q", tight, why)
 		}
 	})
 

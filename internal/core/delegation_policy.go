@@ -856,58 +856,16 @@ func (s *Service) claudeQuotaStatusFor(ctx context.Context, q queryer, uid, proj
 		return st
 	}
 
-	if quotaOff {
-		fiveFull := p.FiveHour != nil && *p.FiveHour >= quota.ExhaustedPct && (p.FiveResetsAt == nil || p.FiveResetsAt.After(now))
-		weekFull := p.WeekPercent != nil && *p.WeekPercent >= quota.ExhaustedPct && (p.WeekResetsAt == nil || p.WeekResetsAt.After(now))
-		if !fiveFull && !weekFull {
-			return st
-		}
-		var reasons []string
-		var resetAt time.Time
-		if fiveFull {
-			part := fmt.Sprintf("five-hour Claude quota is at %.0f%%", *p.FiveHour)
-			if p.FiveResetsAt != nil && p.FiveResetsAt.After(now) {
-				part += " until reset at " + p.FiveResetsAt.UTC().Format("15:04 UTC")
-				resetAt = p.FiveResetsAt.UTC()
-			}
-			reasons = append(reasons, part)
-		}
-		if weekFull {
-			part := fmt.Sprintf("weekly Claude quota is at %.0f%%", *p.WeekPercent)
-			if p.WeekResetsAt != nil && p.WeekResetsAt.After(now) {
-				part += " until reset at " + p.WeekResetsAt.UTC().Format("Jan 2 15:04 UTC")
-				if p.WeekResetsAt.After(resetAt) {
-					resetAt = p.WeekResetsAt.UTC()
-				}
-			}
-			reasons = append(reasons, part)
-		}
-		st.Tight = true
-		switch {
-		case fiveFull && weekFull:
-			st.Window = "both"
-		case fiveFull:
-			st.Window = QuotaSpanFiveHour
-		default:
-			st.Window = QuotaSpanSevenDay
-		}
-		st.Reason = strings.Join(reasons, "; ")
-		if !resetAt.IsZero() {
-			st.ResetAt = &resetAt
-		}
-		return st
-	}
-
-	dec := quota.NearExhaustion(quota.ExhaustionInput{
+	dec := quota.EvalWindows(quota.ExhaustionInput{
 		Now:          now,
 		FiveHourPct:  p.FiveHour,
 		FiveResetsAt: p.FiveResetsAt,
 		WeekPct:      p.WeekPercent,
 		WeekResetsAt: p.WeekResetsAt,
-		FiveHourMax:  valueOf(lim.FiveHourMax),
-		WeekMax:      valueOf(lim.WeekMax),
-		WeekEndHours: valueOf(lim.WeekEndHours),
-	})
+		FiveHourMax:  st.FiveHourMax,
+		WeekMax:      st.WeekMax,
+		WeekEndHours: st.WeekEndHours,
+	}, st.QuotaOffUntil)
 	if dec.Low {
 		st.Tight = true
 		st.Window = dec.Window
@@ -916,6 +874,9 @@ func (s *Service) claudeQuotaStatusFor(ctx context.Context, q queryer, uid, proj
 			r := dec.ResetAt.UTC()
 			st.ResetAt = &r
 		}
+		return st
+	}
+	if quotaOff {
 		return st
 	}
 
