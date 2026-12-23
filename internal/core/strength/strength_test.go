@@ -385,3 +385,24 @@ func TestFinderDominatesExactEquivalence(t *testing.T) {
 		}
 	}
 }
+
+func TestIsVariantDetectsFastAfterEffort(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"grok-4.8-high-fast", true},
+		{"cursor/grok-4.8-high-fast", true},
+		{"claude-opus-5-6-medium-fast", true},
+		{"claude-opus-5-6-thinking", true},
+		{"claude-opus-5-6[1m]", true},
+		{"grok-4.8-high", false},
+		{"cursor/grok-4.8-medium", false},
+		{"claude-opus-5-6-high", false},
+		{"gpt-5.1-codex-max", false},
+	} {
+		if got := IsVariant(tc.id); got != tc.want {
+			t.Errorf("IsVariant(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}

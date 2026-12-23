@@ -3562,16 +3562,16 @@ func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, aud
 }
 
 // babysitJobMatchesDecidedAgent reports whether a pre-WP-2741 rejection's
-// recorded decided_agent is consistent with the overlapping babysit runner job
-// (cli, jobModel) and is not itself a weaker model against (finder, bar).
-// Fails closed when decidedAgent is empty, names a weaker model, or disagrees
-// with the job's model family / CLI (Audit #5827.1).
-func babysitJobMatchesDecidedAgent(cli string, jobModel, finder, bar strength.Model, decidedAgent string) bool {
+// recorded decided_agent (and its time-resolved agentModel) is consistent with
+// the overlapping babysit runner job (cli, jobModel) and is not itself a weaker
+// model against (finder, bar). Fails closed when decidedAgent is empty, names a
+// weaker model, or disagrees with the job's model family / CLI (Audit #5827.1).
+func babysitJobMatchesDecidedAgent(cli string, jobModel, agentModel, finder, bar strength.Model, decidedAgent string) bool {
 	decidedAgent = strings.TrimSpace(decidedAgent)
 	if decidedAgent == "" {
 		return false
 	}
-	if agentModel := parseRejecterModel(decidedAgent, ""); agentModel.Known() {
+	if agentModel.Known() {
 		if verdict, _ := strength.CompareWithBar(agentModel, finder, bar); verdict == strength.Weaker {
 			return false
 		}
@@ -3610,7 +3610,7 @@ func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, audi
 		}
 		return false, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT j.input
+	rows, err := s.db.R.QueryContext(ctx, `SELECT j.input, coalesce(j.created_at, 0)
 		FROM runner_jobs j
 		JOIN babysits b ON b.id = j.source_id
 		WHERE b.pr_id = ? AND j.source = ?
@@ -3620,29 +3620,46 @@ func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, audi
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
-	matched := 0
+	type jobRec struct {
+		raw       string
+		createdAt int64
+	}
+	var jobs []jobRec
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var jr jobRec
+		if err := rows.Scan(&jr.raw, &jr.createdAt); err != nil {
+			_ = rows.Close()
 			return false, err
 		}
+		jobs = append(jobs, jr)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	agentModel := parseRejecterModelAt(ctx, s.db.R, decidedAgent, "", decidedAt)
+	matched := 0
+	for _, jr := range jobs {
 		var in struct{ CLI, Model, Effort string }
-		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		if err := json.Unmarshal([]byte(jr.raw), &in); err != nil {
 			return false, nil
 		}
-		jobModel := parseRejecterModel(in.Model, in.Effort)
+		jobAt := jr.createdAt
+		if jobAt == 0 {
+			jobAt = decidedAt
+		}
+		jobModel := parseRejecterModelAt(ctx, s.db.R, in.Model, in.Effort, jobAt)
 		verdict, _ := strength.CompareWithBar(jobModel, finder, bar)
 		if verdict == strength.Weaker {
 			return false, nil
 		}
-		if !babysitJobMatchesDecidedAgent(in.CLI, jobModel, finder, bar, decidedAgent) {
+		if !babysitJobMatchesDecidedAgent(in.CLI, jobModel, agentModel, finder, bar, decidedAgent) {
 			return false, nil
 		}
 		matched++
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
 	}
 	return matched > 0, nil
 }
