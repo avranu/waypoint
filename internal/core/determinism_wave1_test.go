@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -119,24 +120,7 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 	e := newEnv(t)
 	g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
 	j := &fakeJev{status: http.StatusServiceUnavailable, chat: g}
-	var hookMu sync.Mutex
-	var onSystemOne func(w http.ResponseWriter, r *http.Request) bool
-	setHook := func(fn func(w http.ResponseWriter, r *http.Request) bool) {
-		hookMu.Lock()
-		onSystemOne = fn
-		hookMu.Unlock()
-	}
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/systemone" {
-			hookMu.Lock()
-			fn := onSystemOne
-			hookMu.Unlock()
-			if fn != nil && fn(w, r) {
-				return
-			}
-		}
-		j.ServeHTTP(w, r)
-	}))
+	gw := httptest.NewServer(j)
 	defer gw.Close()
 	e.s.LLM = gatewayClient()
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
@@ -182,10 +166,10 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 		t.Fatalf("interleaved success failed: %v", err)
 	}
 
-	// Send jevFailThreshold-1 outages, an in-flight cancelled request (must
-	// actually reach /v1/systemone, NOT short-circuit in gatewayWith, and must
-	// neither increment nor reset the consecutive counter — c11452), then the
-	// threshold outage -> must trip on that next outage.
+	// Send jevFailThreshold-1 outages, 1 in-flight cancelled context (reaching
+	// /v1/systemone so decideGateway exercises its ctx.Err() != nil guard),
+	// then the threshold outage -> must trip at exactly +jevFailThreshold
+	// non-cancelled asks (c11452).
 	j.mu.Lock()
 	j.status = http.StatusServiceUnavailable
 	j.mu.Unlock()
@@ -198,25 +182,29 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 		}
 	}
 	cctx, cancel := context.WithCancel(e.ctx)
-	cancelDone := make(chan struct{})
-	var cancelHits int
-	setHook(func(w http.ResponseWriter, r *http.Request) bool {
-		cancelHits++
+	var cancelReached atomic.Bool
+	unblock := make(chan struct{})
+	handlerDone := make(chan struct{})
+	j.mu.Lock()
+	j.onDecide = func(_ *http.Request) {
+		defer close(handlerDone)
+		cancelReached.Store(true)
 		cancel()
-		select {
-		case <-r.Context().Done():
-		case <-cancelDone:
-		}
-		return true
-	})
-	_, _, cerr := e.s.decideGateway(cctx, "task_safety", "hello", qs, false)
-	close(cancelDone)
-	setHook(nil)
-	if !errors.Is(cerr, context.Canceled) {
-		t.Fatalf("in-flight cancel err = %v, want context.Canceled", cerr)
+		<-unblock
 	}
-	if cancelHits != 1 {
-		t.Fatalf("in-flight cancel hits = %d, want 1 (must reach /v1/systemone)", cancelHits)
+	j.mu.Unlock()
+	_, _, cancelErr := e.s.decideGateway(cctx, "task_safety", "hello", qs, false)
+	close(unblock)
+	<-handlerDone
+	j.mu.Lock()
+	j.onDecide = nil
+	j.mu.Unlock()
+	if !cancelReached.Load() {
+		t.Fatal("in-flight cancel test never reached /v1/systemone")
+	}
+	var cancelWait *aiWaitError
+	if !errors.Is(cancelErr, context.Canceled) || errors.As(cancelErr, &cancelWait) {
+		t.Fatalf("in-flight cancelled call err = %v, want context.Canceled (not *aiWaitError)", cancelErr)
 	}
 
 	_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
@@ -225,8 +213,9 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 		t.Fatalf("threshold failure err = %v, want *aiWaitError (in-flight cancel must not reset streak)", err)
 	}
 	askedAtTrip := j.asked()
-	if askedAtTrip-beforeStreak != jevFailThreshold {
-		t.Fatalf("streak asks = %d, want exactly jevFailThreshold (%d)", askedAtTrip-beforeStreak, jevFailThreshold)
+	// beforeStreak + (jevFailThreshold-1) + 1 cancelled + 1 threshold ask.
+	if askedAtTrip-beforeStreak != jevFailThreshold+1 {
+		t.Fatalf("streak asks = %d, want %d (including 1 in-flight cancelled request)", askedAtTrip-beforeStreak, jevFailThreshold+1)
 	}
 
 	// Calls during cooldown across tasks AND across both normal and surplus
@@ -269,32 +258,16 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 	}
 }
 
-// WP-2669 Wave 1 (c11451): concurrent /v1/systemone failures in the same wave
-// (such as decideAgain's 3 parallel samples) count as one failure, not
-// jevFailThreshold consecutive outages, and a stale in-flight failure that
-// finishes after a later recovery does not taint the post-recovery streak.
-func TestJevCircuitBreakerIgnoresConcurrentWaveAndStaleFailures(t *testing.T) {
+// WP-2669 (c11451): a single momentary /v1/systemone blip hitting jevFailThreshold
+// concurrent in-flight requests (such as decideAgain's 3 parallel samples) counts
+// as one outage burst rather than immediately tripping the 10-minute cooldown,
+// and a stale in-flight failure completing after a later recovery does not taint
+// the post-recovery streak.
+func TestJevCircuitBreakerDebouncesConcurrentBurstFailures(t *testing.T) {
 	e := newEnv(t)
 	g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
 	j := &fakeJev{status: http.StatusServiceUnavailable, chat: g}
-	var hookMu sync.Mutex
-	var onSystemOne func(w http.ResponseWriter, r *http.Request) bool
-	setHook := func(fn func(w http.ResponseWriter, r *http.Request) bool) {
-		hookMu.Lock()
-		onSystemOne = fn
-		hookMu.Unlock()
-	}
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/systemone" {
-			hookMu.Lock()
-			fn := onSystemOne
-			hookMu.Unlock()
-			if fn != nil && fn(w, r) {
-				return
-			}
-		}
-		j.ServeHTTP(w, r)
-	}))
+	gw := httptest.NewServer(j)
 	defer gw.Close()
 	e.s.LLM = gatewayClient()
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
@@ -302,69 +275,78 @@ func TestJevCircuitBreakerIgnoresConcurrentWaveAndStaleFailures(t *testing.T) {
 	}
 	qs := map[string]jevQuestion{"q": {Type: "noul", Instructions: "Is this risky?"}}
 
-	// 1. Fire jevFailThreshold concurrent requests that all reach /v1/systemone
-	// before any returns 503 (same wave, as decideAgain does with againSamplesMin=3).
-	arrived := make(chan struct{}, jevFailThreshold)
+	// Hold all jevFailThreshold concurrent requests inside /v1/systemone until
+	// every goroutine is simultaneously in-flight, then release them into 503s.
+	var arrived sync.WaitGroup
+	arrived.Add(jevFailThreshold)
 	release := make(chan struct{})
-	setHook(func(w http.ResponseWriter, r *http.Request) bool {
-		arrived <- struct{}{}
+	j.mu.Lock()
+	j.onDecide = func(_ *http.Request) {
+		arrived.Done()
 		<-release
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":{"message":"transient blip"}}`))
-		return true
-	})
+	}
+	j.mu.Unlock()
+
 	errs := make([]error, jevFailThreshold)
-	var wg sync.WaitGroup
+	var done sync.WaitGroup
 	for i := range jevFailThreshold {
-		wg.Add(1)
+		done.Add(1)
 		go func(idx int) {
-			defer wg.Done()
+			defer done.Done()
 			_, _, errs[idx] = e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
 		}(i)
 	}
-	for range jevFailThreshold {
-		<-arrived
-	}
+	arrived.Wait()
 	close(release)
-	wg.Wait()
-	setHook(nil)
+	done.Wait()
 
-	var wait *aiWaitError
+	j.mu.Lock()
+	j.onDecide = nil
+	j.mu.Unlock()
+
 	for i, err := range errs {
+		var wait *aiWaitError
 		if err == nil || errors.As(err, &wait) {
-			t.Fatalf("concurrent wave call %d err = %v, want non-wait 503 error (one blip must not trip breaker)", i, err)
+			t.Fatalf("concurrent burst call %d err = %v, want non-wait error (single burst must not trip breaker)", i, err)
 		}
 	}
 
-	// Wave 1 counted once; one more sequential outage (wave 2) must still NOT trip.
-	_, _, err := e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
-	if err == nil || errors.As(err, &wait) {
-		t.Fatalf("wave 2 err = %v, want non-wait 503 error", err)
+	// The burst counted as 1 consecutive failure, so jevFailThreshold-2 more
+	// sequential failures still do not trip, and the next one does.
+	for i := range jevFailThreshold - 2 {
+		_, _, err := e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
+		var wait *aiWaitError
+		if err == nil || errors.As(err, &wait) {
+			t.Fatalf("post-burst sequential failure %d err = %v, want non-wait error", i+2, err)
+		}
 	}
-	// Wave 3 (jevFailThreshold consecutive waves) MUST trip.
-	_, _, err = e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
+	_, _, err := e.s.decideGateway(e.ctx, "review_again", "hello", qs, false)
+	var wait *aiWaitError
 	if !errors.As(err, &wait) {
-		t.Fatalf("wave 3 err = %v, want *aiWaitError", err)
+		t.Fatalf("final sequential failure err = %v, want *aiWaitError", err)
 	}
 
-	// 2. After cooldown, a slow in-flight failure that started BEFORE a later
+	// After cooldown, a slow in-flight failure that started BEFORE a later
 	// call succeeded must NOT increment the post-recovery failure count.
 	e.setClock(e.clockNow().Add(jevFailCooldown + time.Minute))
 	slowStarted := make(chan struct{}, 1)
 	unblockSlow := make(chan struct{})
 	var firstReq sync.Once
-	setHook(func(w http.ResponseWriter, r *http.Request) bool {
+	j.mu.Lock()
+	j.onDecide = func(_ *http.Request) {
 		isSlow := false
 		firstReq.Do(func() { isSlow = true })
 		if !isSlow {
-			return false
+			return
 		}
 		slowStarted <- struct{}{}
 		<-unblockSlow
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":{"message":"stale failure"}}`))
-		return true
-	})
+		j.mu.Lock()
+		j.status = http.StatusServiceUnavailable
+		j.mu.Unlock()
+	}
+	j.mu.Unlock()
+
 	var slowErr error
 	var slowWG sync.WaitGroup
 	slowWG.Add(1)
@@ -381,16 +363,13 @@ func TestJevCircuitBreakerIgnoresConcurrentWaveAndStaleFailures(t *testing.T) {
 	}
 	close(unblockSlow)
 	slowWG.Wait()
-	setHook(nil)
+	j.mu.Lock()
+	j.onDecide = nil
+	j.status = http.StatusServiceUnavailable
+	j.mu.Unlock()
 	if slowErr == nil || errors.As(slowErr, &wait) {
 		t.Fatalf("stale slow call err = %v, want non-wait 503", slowErr)
 	}
-
-	// Because the stale failure was ignored, jevFailThreshold-1 sequential 503s
-	// must NOT trip the breaker.
-	j.mu.Lock()
-	j.status = http.StatusServiceUnavailable
-	j.mu.Unlock()
 	for i := range jevFailThreshold - 1 {
 		_, _, err := e.s.decideGateway(e.ctx, "task_safety", "hello", qs, false)
 		if err == nil || errors.As(err, &wait) {

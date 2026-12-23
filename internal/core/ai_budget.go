@@ -83,16 +83,16 @@ type aiBudget struct {
 	mu       sync.Mutex
 	parked   map[int64]aiPark
 	busy     map[askPark]busyPark
-	jevFails map[int64]jevFailureState
+	jevFails map[int64]jevFailState
 }
 
-// jevFailureState tracks consecutive /v1/systemone outage waves per provider.
-// gen increments on every counted failure or reset so concurrent failures from
-// the same in-flight wave (e.g. decideAgain's parallel samples) count once, and
-// stale failures completing after a later recovery are ignored (c11451).
-type jevFailureState struct {
+// jevFailState tracks consecutive /v1/systemone outage bursts per provider.
+// epoch increments on every counted failure or reset so concurrent failures
+// from one in-flight wave (e.g. decideAgain's parallel samples) count once,
+// and stale failures completing after a later recovery are ignored (c11451).
+type jevFailState struct {
 	count int
-	gen   uint64
+	epoch uint64
 }
 
 type aiPark struct{ until, checked time.Time }

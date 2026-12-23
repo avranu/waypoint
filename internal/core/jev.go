@@ -267,7 +267,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	cctx, cancel := context.WithTimeout(ctx, jevTimeout)
 	defer cancel()
 	cctx, usage := withUsageSink(cctx)
-	failGen := s.jevFailureGen(id)
+	failEpoch := s.jevFailureEpoch(id)
 	start := time.Now()
 	ans, model, err := d.Decide(cctx, p, jevModel, state, questions)
 	tin, tout := usage.tokens()
@@ -315,7 +315,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.resetJevFailures(id)
 			return nil, "", err
 		}
-		if s.noteJevFailure(id, failGen) >= jevFailThreshold {
+		if s.noteJevFailure(id, failEpoch) >= jevFailThreshold {
 			s.resetJevFailures(id)
 			until := s.now().Add(jevFailCooldown)
 			if hasFallback {
@@ -356,29 +356,32 @@ func isJevOutageError(err error) bool {
 	return errors.As(err, &ne)
 }
 
-func (s *Service) jevFailureGen(pid int64) uint64 {
+func (s *Service) jevFailureEpoch(pid int64) uint64 {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.jevFails[pid].gen
+	return b.jevFails[pid].epoch
 }
 
-func (s *Service) noteJevFailure(pid int64, seenGen uint64) int {
+// noteJevFailure records a transient /v1/systemone outage for pid and returns
+// the current consecutive failure streak. Concurrent in-flight calls that
+// started before an earlier failure or reset already bumped the epoch belong
+// to an earlier burst (such as decideAgain's parallel samples or a stale
+// in-flight failure after recovery) and do not double-count toward
+// jevFailThreshold.
+func (s *Service) noteJevFailure(pid int64, startEpoch uint64) int {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.jevFails == nil {
-		b.jevFails = map[int64]jevFailureState{}
+		b.jevFails = map[int64]jevFailState{}
 	}
 	st := b.jevFails[pid]
-	if st.gen != seenGen {
-		// Another call already counted a failure or reset the streak while
-		// this call was in flight: concurrent failures from one wave count
-		// once, and stale post-recovery failures do not taint a new streak.
+	if startEpoch < st.epoch {
 		return st.count
 	}
 	st.count++
-	st.gen++
+	st.epoch++
 	b.jevFails[pid] = st
 	return st.count
 }
@@ -388,11 +391,11 @@ func (s *Service) resetJevFailures(pid int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.jevFails == nil {
-		b.jevFails = map[int64]jevFailureState{}
+		b.jevFails = map[int64]jevFailState{}
 	}
 	st := b.jevFails[pid]
 	st.count = 0
-	st.gen++
+	st.epoch++
 	b.jevFails[pid] = st
 }
 
