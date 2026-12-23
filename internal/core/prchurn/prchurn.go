@@ -51,6 +51,7 @@ type Thresholds struct {
 	HunkChurnRounds          int
 	HunkHalfWindow           int
 	PushChurnRounds          int
+	DisablePushChurn         bool
 	HeuristicChurnRounds     int
 	RoundLoopRounds          int
 	RecurringClassRounds     int
@@ -482,7 +483,7 @@ func Analyze(in Input) Report {
 		}
 	}
 
-	if rep.PushesWithFindings >= th.PushChurnRounds {
+	if !th.DisablePushChurn && rep.PushesWithFindings >= th.PushChurnRounds {
 		detail := fmt.Sprintf("%d pushes with new findings (%d total findings)", rep.PushesWithFindings, rep.TotalFindings)
 		rep.Signals = append(rep.Signals, Signal{Kind: SignalPushChurn, Detail: detail})
 		rep.Reasons = append(rep.Reasons, fmt.Sprintf("push churn: %s", detail))
