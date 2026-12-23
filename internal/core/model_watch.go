@@ -976,6 +976,15 @@ func (s *Service) checkModelDowngradeTx(ctx context.Context, t *tx, actor *Actor
 	}
 
 	if stopSession {
+		if !created {
+			// If this downgrade was already recorded in the dedupe window and
+			// its stop was subsequently cleared (model upgraded back or policy
+			// disabled), do not re-brick the recovered session!
+			var stillStopped int
+			if qerr := t.QueryRowContext(ctx, `SELECT stopped_session FROM model_downgrades WHERE id = ?`, dgID).Scan(&stillStopped); qerr == nil && stillStopped == 0 {
+				return nil, nil
+			}
+		}
 		return &HookDowngradeDirective{
 			DowngradeID:   dgID,
 			FromModel:     cmp(fromModel, requestedModel),
@@ -1059,7 +1068,7 @@ func (s *Service) captureZeroLLMTakeoverHandoffTx(ctx context.Context, t *tx, ac
 // maybeEmitModelWatchAuditTx decides whether a Stop or SessionEnd hook turn
 // should trigger an asynchronous cross-family behavioral audit.
 func (s *Service) maybeEmitModelWatchAuditTx(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent, at int64) {
-	if s.modelWatch == nil || x == nil || ev == nil || ev.quiet {
+	if s.modelWatch == nil || x == nil || ev == nil || ev.quiet || strings.TrimSpace(ev.AgentID) != "" {
 		return
 	}
 	cfg, err := s.modelWatch.Settings(ctx)

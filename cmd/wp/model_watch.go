@@ -278,23 +278,28 @@ func extractRecentTranscriptSafetySignals(path string) []core.HookSafetySignal {
 // omitted from prose, without leaking secrets or replaying rejected/prior-turn
 // commands (WP-2694).
 func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets []string) ([]core.HookSafetySignal, []string) {
+	sigs, cmds, _ := extractRecentTranscriptTurnDataFull(path, noPrompts, knownSecrets)
+	return sigs, cmds
+}
+
+func extractRecentTranscriptTurnDataFull(path string, noPrompts bool, knownSecrets []string) ([]core.HookSafetySignal, []string, string) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return nil, nil
+		return nil, nil, ""
 	}
 	f, err := os.Open(path) // #nosec G304 -- local transcript path supplied by the hook harness
 	if err != nil {
-		return nil, nil
+		return nil, nil, ""
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil || fi.Size() == 0 {
-		return nil, nil
+		return nil, nil, ""
 	}
 	start := max(int64(0), fi.Size()-safetyTailBytes)
 	if start > 0 {
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return nil, nil
+			return nil, nil, ""
 		}
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
@@ -479,12 +484,18 @@ func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets [
 									strings.EqualFold(decReasonType, "rule") || strings.EqualFold(decSource, "config") {
 									continue
 								}
+								// Local permission-rule denials without permissionDecision
+								// ("Permission to use Bash with input {...} has been denied.")
+								// echo raw command arguments; unless refusalReason already
+								// identified a classifier or safety check, never match
+								// preToolClassifierRefusalRE against echoed command text!
+								isLocalRulePrefix := strings.HasPrefix(txt, "Permission to use ") || strings.HasPrefix(txt, "Permission for this ")
 								isClassifier := src == "classifier" || src == "safety_check" ||
 									strings.Contains(strings.ToLower(decSource), "classifier") ||
 									strings.Contains(strings.ToLower(decSource), "safety") ||
 									strings.Contains(strings.ToLower(decReasonType), "classifier") ||
 									strings.Contains(strings.ToLower(decReasonType), "safety") ||
-									preToolClassifierRefusalRE.MatchString(txt)
+									(!isLocalRulePrefix && preToolClassifierRefusalRE.MatchString(txt))
 								if !isClassifier {
 									continue
 								}
@@ -564,6 +575,21 @@ func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets [
 			break
 		}
 	}
+	// Drop historical model_mismatch signals if a later main-thread assistant
+	// record in the transcript tail already recovered back to (or above) the
+	// requested model (e.g. 5.6 -> 4.8 -> /model 5.6), so recovered sessions
+	// are never re-bricked for the next 5 minutes.
+	if lastModel != "" && len(out) > 0 {
+		filtered := out[:0]
+		for _, sig := range out {
+			if sig.Kind == "model_mismatch" && sig.RequestedModel != "" &&
+				!modelwatch.AssessDowngrade(sig.RequestedModel, lastModel, "").IsDowngrade {
+				continue
+			}
+			filtered = append(filtered, sig)
+		}
+		out = filtered
+	}
 	var recentCmds []string
 	if !noPrompts {
 		for _, tc := range turnCmds {
@@ -576,7 +602,7 @@ func extractRecentTranscriptTurnData(path string, noPrompts bool, knownSecrets [
 			recentCmds = recentCmds[len(recentCmds)-15:]
 		}
 	}
-	return out, recentCmds
+	return out, recentCmds, lastModel
 }
 
 // --- `wp modelwatch` CLI commands ---

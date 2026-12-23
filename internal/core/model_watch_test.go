@@ -946,4 +946,117 @@ func TestModelWatchSubagentDoesNotDowngradeParentSession(t *testing.T) {
 	if parentModel != "claude-opus-5-6" {
 		t.Errorf("parent session model was overwritten by subagent: got %q, want claude-opus-5-6", parentModel)
 	}
+
+	// Subagent PermissionDenied & PostModelSwitch with AgentID != "" must NOT brick parent session,
+	// and subagent Stop must NOT consume parent's post_block watch window!
+	llm := &mwRecordingLLM{
+		crosscheck:  `{"block_category":"tos_policy","wp_verdict":"clear","wp_disagrees":true,"wp_flags":[],"reason":"Benign request."}`,
+		auditAnswer: `{"verdict":"healthy","intent_adherence_score":95,"efficacy_score":95,"transparency_score":95,"categories":[],"summary":"ok","behavior_changes":"","evidence":[],"recommended_action":"none","post_action":"continued_normally"}`,
+	}
+	setupModelWatchLLM(t, e, llm)
+
+	if resPD, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "PermissionDenied",
+		SessionID: "parent-opus-sub",
+		AgentID:   "haiku-sub-1",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		Model:     "claude-haiku-5-5",
+		Tool:      "Bash",
+		ToolInput: json.RawMessage(`{"command":"echo hi"}`),
+		Reason:    "TOS policy block",
+	}}); err != nil || resPD.DowngradeStop != nil {
+		t.Fatalf("subagent PermissionDenied falsely triggered parent DowngradeStop: res=%+v err=%v", resPD, err)
+	}
+	if resSw, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "PostModelSwitch",
+		SessionID: "parent-opus-sub",
+		AgentID:   "sonnet-sub-2",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		FromModel: "claude-opus-5-6",
+		Model:     "claude-sonnet-5-6",
+	}}); err != nil || resSw.DowngradeStop != nil {
+		t.Fatalf("subagent PostModelSwitch falsely triggered parent DowngradeStop: res=%+v err=%v", resSw, err)
+	}
+	// Trigger a parent TOS PermissionDenied (opens watching window), then send a Haiku subagent Stop:
+	// parent watching turns must stay 0 and no post_block audit may be created!
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "PermissionDenied",
+		SessionID: "parent-opus-sub",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		Model:     "claude-opus-5-6",
+		Tool:      "Bash",
+		ToolInput: json.RawMessage(`{"command":"echo parent"}`),
+		Reason:    "TOS policy block",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:       "Stop",
+		SessionID:   "parent-opus-sub",
+		AgentID:     "haiku-worker-1",
+		Machine:     "devbox",
+		Cwd:         "/repo/app",
+		Model:       "claude-haiku-5-5",
+		LastMessage: "Subagent finished.",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	audits, err := e.s.ListModelBehaviorAudits(e.ctx, e.admin, ModelWatchQuery{Days: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(audits) != 0 {
+		t.Fatalf("subagent Stop must not consume parent post_block watch turns or create audits, got %+v", audits)
+	}
+
+	// Recovery 5.6 -> 4.8 -> /model 5.6 must NOT re-brick on subsequent Stop carrying weakest-model ev.Model=4.8
+	// with ActiveModel=5.6, NOR on a deduped replay of 5.6->4.8 within the 10m window!
+	if resDG, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "PostModelSwitch",
+		SessionID: "parent-opus-sub",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		FromModel: "claude-opus-5-6",
+		Model:     "claude-opus-4-8",
+	}}); err != nil || resDG.DowngradeStop == nil {
+		t.Fatalf("expected parent 5.6->4.8 DowngradeStop, got res=%+v err=%v", resDG, err)
+	}
+	if resRec, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:     "PostModelSwitch",
+		SessionID: "parent-opus-sub",
+		Machine:   "devbox",
+		Cwd:       "/repo/app",
+		FromModel: "claude-opus-4-8",
+		Model:     "claude-opus-5-6",
+	}}); err != nil || resRec.DowngradeStop != nil {
+		t.Fatalf("expected recovery 4.8->5.6 to clear DowngradeStop, got res=%+v err=%v", resRec, err)
+	}
+	if resStop, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:       "Stop",
+		SessionID:   "parent-opus-sub",
+		Machine:     "devbox",
+		Cwd:         "/repo/app",
+		Model:       "claude-opus-4-8", // WP-2228 weakest-model transcript fallback
+		ActiveModel: "claude-opus-5-6", // actual live active model
+		LastMessage: "Recovered turn on 5.6.",
+	}}); err != nil || resStop.DowngradeStop != nil {
+		t.Fatalf("Stop after recovery re-bricked session: res=%+v err=%v", resStop, err)
+	}
+	if resReplay, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{{
+		Event:          "PostModelSwitch",
+		SessionID:      "parent-opus-sub",
+		Machine:        "devbox",
+		Cwd:            "/repo/app",
+		FromModel:      "claude-opus-5-6",
+		RequestedModel: "claude-opus-5-6",
+		Model:          "claude-opus-4-8",
+		Source:         "transcript_mismatch_pretool",
+	}}); err != nil || resReplay.DowngradeStop != nil {
+		t.Fatalf("deduped historical 5.6->4.8 replay after recovery re-bricked session: res=%+v err=%v", resReplay, err)
+	}
 }

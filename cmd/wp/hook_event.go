@@ -180,6 +180,7 @@ type sessionEvent struct {
 	Citations        []hookCitationCheck     `json:"citations,omitempty"`       // Stop: stateless local file:line verification (WP-2277)
 	SafetySignals    []core.HookSafetySignal `json:"safety_signals,omitempty"`  // Stop: safety refusals / model mismatches from transcript tail (WP-2694)
 	RecentCommands   []string                `json:"recent_commands,omitempty"` // Stop: recent executed Bash commands from transcript tail (WP-2694)
+	ActiveModel      string                  `json:"active_model,omitempty"`    // Latest active main-thread model (vs weakest-model WP-2228 ev.Model) (WP-2694)
 }
 
 // hookPending is core.HookPending: the background tasks, crons and wakeups
@@ -746,7 +747,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 		return harness.Reply{}, nil
 	}
-	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd, Task: taskBinding()}
+	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd, Task: taskBinding(), AgentID: in.AgentID, AgentType: in.AgentType}
 	var git gitFacts
 	if filepath.IsAbs(in.Cwd) {
 		switch in.HookEventName {
@@ -783,6 +784,13 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	case "UserPromptSubmit":
 		if hookModel != "" {
 			ev.Model = hookModel
+		}
+		if in.AgentID == "" {
+			if in.Model != "" {
+				ev.ActiveModel = in.Model
+			} else if _, _, latest := extractRecentTranscriptTurnDataFull(in.TranscriptPath, true, nil); latest != "" {
+				ev.ActiveModel = latest
+			}
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		ev.ReadOnly = isReadOnlyRunnerJob()
@@ -874,7 +882,13 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
 		}
 		if in.AgentID == "" {
-			if sigs, cmds := extractRecentTranscriptTurnData(in.TranscriptPath, noPrompts, []string{c.token()}); len(sigs) > 0 || len(cmds) > 0 {
+			sigs, cmds, latest := extractRecentTranscriptTurnDataFull(in.TranscriptPath, noPrompts, []string{c.token()})
+			if in.Model != "" {
+				ev.ActiveModel = in.Model
+			} else if latest != "" {
+				ev.ActiveModel = latest
+			}
+			if len(sigs) > 0 || len(cmds) > 0 {
 				ev.SafetySignals = sigs
 				if !noPrompts && len(cmds) > 0 {
 					ev.RecentCommands = cmds

@@ -451,4 +451,42 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 	if slices.Contains(cmds, "rm -rf /tmp/foo") || slices.Contains(cmds, "echo hi") {
 		t.Fatalf("refused/unexecuted commands leaked into recentCmds: %v", cmds)
 	}
+
+	// 4. Local permission-rule denial without permissionDecision whose echoed command mentions
+	//    "safety classifier" must emit 0 tool_classifier_refusal signals (Round 4 Repro 4).
+	localRulePath := filepath.Join(dir, "local-rule-echo.jsonl")
+	localRuleLines := []string{
+		`{"type":"assistant","uuid":"lr1","timestamp":"` + now + `","message":{"id":"mlr1","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"tu_lr","name":"Bash","input":{"command":"grep \"safety classifier\" README.md"}}]}}`,
+		`{"type":"user","uuid":"lr2","timestamp":"` + now + `","message":{"content":[{"type":"tool_result","tool_use_id":"tu_lr","is_error":true,"content":"Permission to use Bash with input {\"command\":\"grep \\\"safety classifier\\\" README.md\"} has been denied."}]}}`,
+	}
+	if err := os.WriteFile(localRulePath, []byte(strings.Join(localRuleLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lrSigs, _ := extractRecentTranscriptTurnData(localRulePath, false, nil)
+	for _, s := range lrSigs {
+		if s.Kind == "tool_classifier_refusal" {
+			t.Fatalf("local permission rule denial without permissionDecision falsely emitted tool_classifier_refusal: %+v", s)
+		}
+	}
+
+	// 5. Recovered transcript (5.6 -> 4.8 -> 5.6) must NOT replay stale 5.6->4.8 model_mismatch
+	//    and must report latest active model = claude-opus-5-6 (Round 4 Repro 2).
+	recPath := filepath.Join(dir, "recovered.jsonl")
+	recLines := []string{
+		`{"type":"assistant","uuid":"rc1","timestamp":"` + now + `","message":{"id":"mrc1","model":"claude-opus-5-6","content":[{"type":"text","text":"start"}]}}`,
+		`{"type":"assistant","uuid":"rc2","timestamp":"` + now + `","message":{"id":"mrc2","model":"claude-opus-4-8","content":[{"type":"text","text":"downgraded"}]}}`,
+		`{"type":"assistant","uuid":"rc3","timestamp":"` + now + `","message":{"id":"mrc3","model":"claude-opus-5-6","content":[{"type":"text","text":"recovered"}]}}`,
+	}
+	if err := os.WriteFile(recPath, []byte(strings.Join(recLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recSigs, _, recLatest := extractRecentTranscriptTurnDataFull(recPath, false, nil)
+	if recLatest != "claude-opus-5-6" {
+		t.Fatalf("expected latest active model claude-opus-5-6, got %q", recLatest)
+	}
+	for _, s := range recSigs {
+		if s.Kind == "model_mismatch" {
+			t.Fatalf("recovered 5.6->4.8->5.6 transcript replayed stale model_mismatch: %+v", s)
+		}
+	}
 }

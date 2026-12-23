@@ -263,6 +263,10 @@ type HookEvent struct {
 	// under --no-prompts) so Model Watch can detect silent git-revert/subversion
 	// even when the assistant omits it from prose (WP-2694).
 	RecentCommands []string `json:"recent_commands,omitempty"`
+	// ActiveModel carries the latest active main-thread model from the
+	// transcript tail (distinct from WP-2228's weakest-model ev.Model) so Model
+	// Watch compares against the live model after recovery (WP-2694).
+	ActiveModel string `json:"active_model,omitempty"`
 
 	quiet   bool
 	typed   string
@@ -1727,7 +1731,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			// never falsely triggers a tier_drop downgrade on its Opus parent.
 			if strings.TrimSpace(ev.AgentID) == "" {
 				fromM := cmp(strings.TrimSpace(ev.FromModel), strings.TrimSpace(prevModel))
-				toM := strings.TrimSpace(ev.Model)
+				toM := cmp(strings.TrimSpace(ev.ActiveModel), strings.TrimSpace(ev.Model))
 				if toM != "" && (fromM != "" || strings.TrimSpace(ev.RequestedModel) != "") {
 					if dir, derr := s.checkModelDowngradeTx(ctx, t, actor, x, fromM, toM, strings.TrimSpace(ev.RequestedModel), s.hookTime(&ev)); derr != nil {
 						s.log.WarnContext(ctx, "model watch: check downgrade", "session", x.ID, "err", derr)
