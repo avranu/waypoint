@@ -101,7 +101,8 @@ func TestExecSessionTakeoverViaT3EnrichesLocalGitState(t *testing.T) {
 	}
 	runGit(repo, "worktree", "add", "-b", "feat/downgraded-wt", wtDir)
 
-	// Make both a committed change AND an uncommitted/untracked file in the secondary worktree.
+	// Make a committed change, a tracked uncommitted edit, AND an untracked .env
+	// secret file (which must NEVER be committed into git history, 5779.6).
 	if err := os.WriteFile(filepath.Join(wtDir, "committed.txt"), []byte("committed worktree work\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +110,10 @@ func TestExecSessionTakeoverViaT3EnrichesLocalGitState(t *testing.T) {
 	runGit(wtDir, "commit", "-m", "worktree commit")
 	wtHeadBefore := runGit(wtDir, "rev-parse", "HEAD")
 
-	if err := os.WriteFile(filepath.Join(wtDir, "wip.txt"), []byte("uncommitted work\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wtDir, "committed.txt"), []byte("uncommitted tracked edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".env"), []byte("SECRET_KEY=must_not_be_committed\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	wtStatusBefore := runGit(wtDir, "status", "--porcelain")
@@ -186,12 +190,13 @@ func TestExecSessionTakeoverViaT3EnrichesLocalGitState(t *testing.T) {
 	if capturedArgs[len(capturedArgs)-2] != repo || capturedArgs[len(capturedArgs)-1] != "-" {
 		t.Errorf("t3 target args = %v, want %q -", capturedArgs[len(capturedArgs)-2:], repo)
 	}
-	// The zero-LLM snapshot commit must contain BOTH the worktree's commit AND its uncommitted/untracked file!
-	if got := runGit(repo, "show", snapSHA+":committed.txt"); got != "committed worktree work" {
-		t.Errorf("snapshot committed.txt = %q, want committed worktree work", got)
+	// The zero-LLM snapshot commit must contain the tracked uncommitted edit
+	// AND must NEVER commit the untracked .env secret file (5779.6)!
+	if got := runGit(repo, "show", snapSHA+":committed.txt"); got != "uncommitted tracked edit" {
+		t.Errorf("snapshot committed.txt = %q, want uncommitted tracked edit", got)
 	}
-	if got := runGit(repo, "show", snapSHA+":wip.txt"); got != "uncommitted work" {
-		t.Errorf("snapshot wip.txt = %q, want uncommitted work", got)
+	if err := exec.Command("git", "-C", repo, "cat-file", "-e", snapSHA+":.env").Run(); err == nil {
+		t.Errorf("untracked .env secret was committed into takeover snapshot %s", snapSHA)
 	}
 	// The downgraded worktree's HEAD and working tree must NOT have been mutated.
 	if got := runGit(wtDir, "rev-parse", "HEAD"); got != wtHeadBefore {
@@ -200,7 +205,7 @@ func TestExecSessionTakeoverViaT3EnrichesLocalGitState(t *testing.T) {
 	if got := runGit(wtDir, "status", "--porcelain"); got != wtStatusBefore {
 		t.Errorf("downgraded worktree status mutated: got %q want %q", got, wtStatusBefore)
 	}
-	if !strings.Contains(capturedPrompt, "wip.txt") || !strings.Contains(capturedPrompt, "Zero-LLM Worktree Snapshot") {
+	if !strings.Contains(capturedPrompt, "committed.txt") || !strings.Contains(capturedPrompt, "Zero-LLM Worktree Snapshot") {
 		t.Errorf("takeover prompt missing snapshot & live git state:\n%s", capturedPrompt)
 	}
 }
@@ -554,26 +559,34 @@ func TestRound4SidechainSubagentAndToolResultParsing(t *testing.T) {
 }
 
 func TestAudit5777HelpersEvalHookEventAndUsageDrop(t *testing.T) {
-	// 1. usageParser detects consecutive main-thread model drop omitting requestedModel (5777.3)
-	//    while ignoring sidechain subagent models.
-	lines := strings.Join([]string{
-		`{"type":"assistant","uuid":"u1","timestamp":"2026-12-23T01:00:00Z","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"text","text":"start"}]}}`,
-		`{"type":"assistant","uuid":"u2","isSidechain":true,"timestamp":"2026-12-23T01:00:01Z","message":{"id":"m2","model":"claude-haiku-5-5","content":[{"type":"text","text":"subagent"}]}}`,
-		`{"type":"assistant","uuid":"u3","timestamp":"2026-12-23T01:00:02Z","message":{"id":"m3","model":"claude-opus-4-8","content":[{"type":"text","text":"silent drop"}]}}`,
-	}, "\n") + "\n"
+	// 1. usageParser detects consecutive main-thread model drop omitting requestedModel (5777.3),
+	//    across incremental reads (5790.2/5785.4), while ignoring sidechain lines, subagent files
+	//    (5779.5/5790.4), and intentional /model switches where requestedModel == model (5785.3).
 	st := &usageFileState{}
-	p := newUsageParser(usageFile{Session: "s-usage-drop"}, st)
-	for _, line := range strings.Split(strings.TrimSpace(lines), "\n") {
-		p.line([]byte(line))
-	}
+	p1 := newUsageParser(usageFile{Session: "s-usage-drop", Main: true}, st)
+	p1.line([]byte(`{"type":"assistant","uuid":"u1","timestamp":"2026-12-23T01:00:00Z","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"text","text":"start"}]}}`))
+	p1.line([]byte(`{"type":"assistant","uuid":"u2","isSidechain":true,"timestamp":"2026-12-23T01:00:01Z","message":{"id":"m2","model":"claude-haiku-5-5","content":[{"type":"text","text":"subagent"}]}}`))
+	// Second incremental read picks up st.LastMainModel from first read:
+	p2 := newUsageParser(usageFile{Session: "s-usage-drop", Main: true}, st)
+	p2.line([]byte(`{"type":"assistant","uuid":"u3","timestamp":"2026-12-23T01:00:02Z","message":{"id":"m3","model":"claude-opus-4-8","content":[{"type":"text","text":"silent drop"}]}}`))
+	// Intentional /model switch (requestedModel == model) must NOT emit model_mismatch:
+	p2.line([]byte(`{"type":"assistant","uuid":"u4","requestedModel":"claude-sonnet-5-5","timestamp":"2026-12-23T01:00:03Z","message":{"id":"m4","model":"claude-sonnet-5-5","content":[{"type":"text","text":"intentional switch"}]}}`))
 	var mismatches []usageSafetyBlockRow
-	for _, sb := range p.safetyBlocks {
+	for _, sb := range p2.safetyBlocks {
 		if sb.Kind == "model_mismatch" {
 			mismatches = append(mismatches, sb)
 		}
 	}
 	if len(mismatches) != 1 || mismatches[0].RequestedModel != "claude-opus-5-6" || mismatches[0].Model != "claude-opus-4-8" {
-		t.Fatalf("usageParser consecutive model drop = %+v, want 1 (5.6->4.8)", mismatches)
+		t.Fatalf("usageParser incremental consecutive model drop = %+v, want 1 (5.6->4.8)", mismatches)
+	}
+	// Non-main subagent file (Main: false) must NEVER emit parent mismatches or safety blocks:
+	subSt := &usageFileState{}
+	pSub := newUsageParser(usageFile{Session: "s-usage-drop", Main: false}, subSt)
+	pSub.line([]byte(`{"type":"assistant","uuid":"s1","timestamp":"2026-12-23T01:00:00Z","message":{"id":"ms1","model":"claude-sonnet-5-6","content":[{"type":"text","text":"a"}]}}`))
+	pSub.line([]byte(`{"type":"assistant","uuid":"s2","timestamp":"2026-12-23T01:00:01Z","message":{"id":"ms2","model":"claude-haiku-5-5","stop_reason":"refusal","content":[{"type":"text","text":"refused"}]}}`))
+	if len(pSub.safetyBlocks) != 0 {
+		t.Fatalf("subagent usageFile(Main=false) emitted safetyBlocks=%+v, want 0", pSub.safetyBlocks)
 	}
 
 	// 2. saveDeclaredModel filters, clearDowngradeStop, and reconcileDowngradeStops add/remove (5777.18).
@@ -636,7 +649,8 @@ func TestAudit5777HelpersEvalHookEventAndUsageDrop(t *testing.T) {
 		t.Fatalf("unexpected PermissionDenied events: %+v", gotEvents)
 	}
 
-	// 4. Failed server check caches backoff so subsequent PreToolUse calls do not repeat HTTP calls (5777.10).
+	// 4. Nudge short-timeout errors do NOT poison guard/gate's 5m cache (5790.1),
+	//    while full-timeout guard/gate errors DO back off (5777.10).
 	var hits int
 	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
@@ -651,8 +665,27 @@ func TestAudit5777HelpersEvalHookEventAndUsageDrop(t *testing.T) {
 	), 0o600)
 	c3 := &cli{dir: t.TempDir(), cfg: Config{Server: failSrv.URL, Token: "tok"}}
 	_ = c3.downgradeStoppedOrCheckTranscriptNudge("s-backoff", trPath, "")
-	_ = c3.downgradeStoppedOrCheckTranscriptNudge("s-backoff", trPath, "")
-	if hits != 1 {
-		t.Fatalf("expected failed mismatch check to be cached after 1 attempt, got %d hits", hits)
+	_ = c3.downgradeStoppedOrCheckTranscript("s-backoff", trPath, "")
+	_ = c3.downgradeStoppedOrCheckTranscript("s-backoff", trPath, "")
+	if hits != 2 {
+		t.Fatalf("expected nudge error not to poison guard (1 nudge + 1 guard + 1 cached skip = 2 hits), got %d hits", hits)
+	}
+
+	// 5. PreToolUse nudge blocks Glob and MCP tools when a downgrade stop is active (5779.3).
+	c3.saveDowngradeStop("s-all-tools", &dir)
+	for _, tool := range []string{"Glob", "Grep", "mcp__demo__read"} {
+		rep, _ := evalHookNudge(c3, hookEventInput{SessionID: "s-all-tools", ToolName: tool})
+		if !rep.StopTurn || rep.Decision != "deny" {
+			t.Fatalf("evalHookNudge(%s) did not block active downgrade stop: %+v", tool, rep)
+		}
+	}
+
+	// 6. SessionStart(source=resume) without wire model sets ActiveModel to post-recovery
+	//    declared/latest model rather than full-transcript weakest model (5785.1).
+	c2.saveDeclaredModel("s-res-nowire", "claude-opus-5-6", trPath)
+	gotEvents = nil
+	_, _ = evalHookEvent(c2, hookEventInput{HookEventName: "SessionStart", Source: "resume", SessionID: "s-res-nowire", TranscriptPath: trPath, Cwd: t.TempDir()}, false)
+	if len(gotEvents) != 1 || gotEvents[0].ActiveModel != "claude-opus-5-6" {
+		t.Fatalf("SessionStart(resume, no wire model) got events=%+v, want ActiveModel=claude-opus-5-6", gotEvents)
 	}
 }

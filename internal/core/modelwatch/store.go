@@ -340,12 +340,12 @@ func (s *Store) InsertSafetyEventTx(ctx context.Context, q queryer, in SafetyEve
 	return id, true, err
 }
 
-// SaveSafetyCrosscheckSkipped marks a safety event's async cross-check as
-// skipped (for example when cross-checking is disabled or no free cross-family
-// model is configured) so rows never remain stuck in 'pending' indefinitely.
+// SaveSafetyCrosscheckSkipped marks a pending safety event's async cross-check
+// as skipped (for example when cross-checking is disabled or no free
+// cross-family model is configured) without overwriting completed/errored rows.
 func (s *Store) SaveSafetyCrosscheckSkipped(ctx context.Context, id int64, reason string) error {
 	now := s.k.NowMS()
-	_, err := s.k.DB.W.ExecContext(ctx, `UPDATE model_safety_events SET crosscheck_status = 'skipped', crosscheck_error = ?, updated_at = ? WHERE id = ?`,
+	_, err := s.k.DB.W.ExecContext(ctx, `UPDATE model_safety_events SET crosscheck_status = 'skipped', crosscheck_error = ?, updated_at = ? WHERE id = ? AND crosscheck_status = 'pending'`,
 		ClipRunes(reason, 500), now, id)
 	return err
 }
@@ -624,16 +624,15 @@ func (s *Store) ActiveDowngradeStop(ctx context.Context, q queryer, sessionID in
 	return &d, nil
 }
 
-// ActiveDowngradeStopsForMachine returns active stopped downgrade directives
-// keyed by cli_session_id for a user's machine within the last 12 hours, so
-// PostToolUse pulses propagate server-initiated takeovers mid-turn (WP-2694).
+// ActiveDowngradeStopsForMachine returns all active stopped downgrade
+// directives keyed by cli_session_id for a user's machine so PostToolUse pulses
+// never prematurely lift stops older than 12 hours (WP-2694).
 func (s *Store) ActiveDowngradeStopsForMachine(ctx context.Context, userID int64, machine string) (map[string]HookDowngradeDirective, error) {
-	cutoff := s.k.Now().Add(-12 * time.Hour).UnixMilli()
 	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT cli_session_id, id, from_model, to_model, policy_action, takeover_model, reason
 		FROM model_downgrades
-		WHERE user_id = ? AND stopped_session = 1 AND cli_session_id != '' AND created_at >= ?
+		WHERE user_id = ? AND stopped_session = 1 AND cli_session_id != ''
 		  AND (? = '' OR machine = '' OR lower(machine) = lower(?))
-		ORDER BY id DESC LIMIT 50`, userID, cutoff, machine, machine)
+		ORDER BY id DESC LIMIT 200`, userID, machine, machine)
 	if err != nil {
 		return nil, err
 	}

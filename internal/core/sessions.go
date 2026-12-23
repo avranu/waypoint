@@ -344,6 +344,9 @@ type HookResult struct {
 	// DowngradeStop directs CLI hooks to immediately stop the session because
 	// its model downgraded under the user's Model Watch policy (WP-2694).
 	DowngradeStop *HookDowngradeDirective `json:"downgrade_stop,omitempty"`
+	// DowngradeStopUnknown is true when the server could not verify active
+	// downgrade stops (e.g., DB query error); hooks must NOT clear local stops.
+	DowngradeStopUnknown bool `json:"downgrade_stop_unknown,omitempty"`
 }
 
 // SessionForHeader finds the actor's session from the X-Waypoint-Session
@@ -1733,6 +1736,14 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			// batch can clear an earlier stop while a stale pre-downgrade event
 			// cannot clear a newer stop.
 			res.DowngradeStop = nil
+			res.DowngradeStopUnknown = false
+			const maxHookSafetySignals = 32
+			if len(ev.SafetySignals) > maxHookSafetySignals {
+				ev.SafetySignals = ev.SafetySignals[len(ev.SafetySignals)-maxHookSafetySignals:]
+			}
+			if len(ev.RecentCommands) > maxHookSafetySignals {
+				ev.RecentCommands = ev.RecentCommands[len(ev.RecentCommands)-maxHookSafetySignals:]
+			}
 			evAt := s.hookTime(&ev)
 			if strings.TrimSpace(ev.AgentID) == "" {
 				fromM := cmp(strings.TrimSpace(ev.FromModel), strings.TrimSpace(prevModel))
@@ -1757,7 +1768,10 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 					}
 				}
 				if res.DowngradeStop == nil && s.modelWatch != nil {
-					if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
+					if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr != nil {
+						s.log.WarnContext(ctx, "model watch: check active downgrade stop", "session", x.ID, "err", derr)
+						res.DowngradeStopUnknown = true
+					} else if activeDir != nil {
 						// Only clear an active downgrade stop when a recovery event
 						// (SessionStart, PostModelSwitch, or UserPromptSubmit)
 						// occurred at or after the stop was recorded — never on a
@@ -1775,7 +1789,10 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				}
 			} else if s.modelWatch != nil {
 				// Subagents still honor an existing active stop on their parent session.
-				if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr == nil && activeDir != nil {
+				if activeDir, derr := s.modelWatch.ActiveDowngradeStop(ctx, t, x.ID); derr != nil {
+					s.log.WarnContext(ctx, "model watch: check active parent downgrade stop", "session", x.ID, "err", derr)
+					res.DowngradeStopUnknown = true
+				} else if activeDir != nil {
 					res.DowngradeStop = activeDir
 				}
 			}
@@ -2173,16 +2190,19 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		}
 		sets, args = append(sets, "root = ?"), append(args, root)
 	}
-	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
+	// Only a brand-new session's SessionStart, a non-stale Claude resume
+	// SessionStart (claude --resume --model), a downgrade to a weaker model,
 	// PostModelSwitch, or the first model observed on an active session whose
 	// SessionStart omitted model or reported "auto" (including T3 Code's
 	// Claude Agent SDK sessions and non-Claude harnesses) may update
-	// agent_sessions.model (WP-2036, WP-2228, WP-2335). On a non-Claude
-	// harness a Stop without a model ends that chance (model_unknown); a
-	// Claude session is never locked, so its next active hook or header may
-	// still fill it. EnsureCLISessionWithModel and ObserveSessionHeaderModel
-	// hold header models to the same rule. Upgrades and replayed upgrades
-	// cannot overwrite a known model.
+	// agent_sessions.model (WP-2036, WP-2228, WP-2335, WP-2694). Non-stale
+	// Claude PostModelSwitch and SessionStart(resume) update agent_sessions.model
+	// to reflect the current active model without raising audit-rejection rank
+	// (rejecterModel always uses the weakest model in session_observed).
+	// On a non-Claude harness a Stop without a model ends that chance
+	// (model_unknown); a Claude session is never locked, so its next active hook
+	// or header may still fill it. EnsureCLISessionWithModel and
+	// ObserveSessionHeaderModel hold header models to the downgrade-only rule.
 	//
 	// Only Claude Code sends PostModelSwitch, so on another harness it is a
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first

@@ -158,8 +158,8 @@ func TestModelWatchEndpointsAuthAndLifecycle(t *testing.T) {
 	if err := json.NewDecoder(agentGetResp.Body).Decode(&agentBlocks); err != nil {
 		t.Fatal(err)
 	}
-	if len(agentBlocks) == 1 && (agentBlocks[0].CommandExcerpt != "" || agentBlocks[0].PromptExcerpt != "") {
-		t.Fatalf("expected agent GET safety-blocks to redact command/prompt excerpts, got %+v", agentBlocks[0])
+	if len(agentBlocks) != 1 || agentBlocks[0].CommandExcerpt != "" || agentBlocks[0].PromptExcerpt != "" {
+		t.Fatalf("expected 1 agent safety block with redacted command/prompt excerpts, got %+v", agentBlocks)
 	}
 }
 

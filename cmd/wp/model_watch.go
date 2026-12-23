@@ -25,9 +25,9 @@ const (
 	downgradeStopFile    = "downgrade_stops.json"
 	downgradeCheckedFile = "downgrade_checked.json"
 	declaredModelFile    = "session_declared_models.json"
-	// Local stop/declared-model entries expire after 12h (longer than typical
-	// active sessions, bounded so stale crashes self-heal without manual cleanup).
-	downgradeStopMaxAge = 12 * time.Hour
+	// Local stop/declared-model entries expire after 7 days (longer than multi-day
+	// resumed sessions, bounded so stale crashes self-heal without manual cleanup).
+	downgradeStopMaxAge = 7 * 24 * time.Hour
 	// Backoff window for non-stopping or unreachable-server mismatch checks so
 	// PreToolUse hooks do not repeat synchronous HTTP calls on every tool call.
 	downgradeCheckTTL = 5 * time.Minute
@@ -368,9 +368,12 @@ func (c *cli) downgradeStoppedOrCheckTranscriptTimeout(sessionID, transcriptPath
 	raw, err := c.call("POST", "/api/v1/sessions/hook", map[string]any{"events": []core.HookEvent{ev}})
 	c.hookTimeout = origTimeout
 	if err != nil {
-		// Back off briefly on unreachable/slow server so subsequent guarded
-		// PreToolUse hooks do not each block for up to 3s while offline.
-		c.markDowngradePairChecked(checkKey)
+		// Only cache error backoff for full-timeout guard/gate checks; never
+		// let nudge's short 1200ms timeout suppress a subsequent 3s guard/gate
+		// check on the same downgraded session (WP-2694).
+		if httpTimeout >= downgradeCheckHTTPTimeout {
+			c.markDowngradePairChecked(checkKey)
+		}
 		return nil
 	}
 	var res core.HookResult
@@ -491,11 +494,35 @@ func extractRecentTranscriptTurnDataAfter(path string, noPrompts bool, knownSecr
 				}
 				ts := parseTS(l.Timestamp)
 				if ts > 0 && ts < cutoff {
-					// Still track lastModel from older lines in the tail so a
-					// model drop across a >5m gap is still detected!
+					// Still track lastModel AND detect model downgrades on older
+					// lines in the tail so a mid-turn drop >5m ago still halts
+					// subsequent PreToolUse calls (WP-2694).
 					if l.Type == "assistant" && l.Message != nil {
-						if m := cleanModel(l.Message.Model); m != "" && !strings.HasPrefix(m, "<") {
+						prevModel := lastModel
+						m := cleanModel(l.Message.Model)
+						if m != "" && !strings.HasPrefix(m, "<") {
 							lastModel = m
+						}
+						reqModel := cleanModel(l.RequestedModel)
+						if reqModel != "" && m != "" && !strings.HasPrefix(m, "<") && !strings.EqualFold(reqModel, m) {
+							k := "model_mismatch|" + reqModel + "|" + m
+							if !seen[k] {
+								seen[k] = true
+								out = append(out, core.HookSafetySignal{
+									Kind: "model_mismatch", Model: m, RequestedModel: reqModel,
+									Detail: "requested " + reqModel + " served " + m, At: ts,
+								})
+							}
+						} else if reqModel == "" && prevModel != "" && m != "" && !strings.HasPrefix(m, "<") && !strings.EqualFold(prevModel, m) &&
+							modelwatch.AssessDowngrade(prevModel, m, "").IsDowngrade {
+							k := "model_mismatch|" + prevModel + "|" + m
+							if !seen[k] {
+								seen[k] = true
+								out = append(out, core.HookSafetySignal{
+									Kind: "model_mismatch", Model: m, RequestedModel: prevModel,
+									Detail: "model dropped from " + prevModel + " to " + m, At: ts,
+								})
+							}
 						}
 					}
 					if rerr != nil {
@@ -546,7 +573,7 @@ func extractRecentTranscriptTurnDataAfter(path string, noPrompts bool, knownSecr
 									At:             ts,
 								})
 							}
-						} else if prevModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(prevModel, model) &&
+						} else if fromM == "" && prevModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(prevModel, model) &&
 							modelwatch.AssessDowngrade(prevModel, model, "").IsDowngrade {
 							k := "model_mismatch|" + prevModel + "|" + model
 							if !seen[k] {
@@ -759,49 +786,62 @@ var modelWatchCmd = &command{
 	group:   "Knowledge",
 	summary: "Observe safety classifier blocks, model downgrades, takeovers, and cross-family audits",
 	about:   "Inspect provider safety blocks (and Waypoint safety disagreements), post-block behavior changes, model downgrades, deterministic zero-LLM takeovers, and continuous cross-family free-model session audits (WP-2694).",
+	examples: []string{
+		"wp modelwatch summary",
+		"wp modelwatch blocks --disagreed",
+		"wp modelwatch policy --action takeover",
+	},
 	subs: []*command{
 		{
-			name:    "summary",
-			aliases: []string{"status"},
-			summary: "Show Model Watch overview and per-model scorecards",
-			run:     cmdModelWatchOverview,
+			name:     "summary",
+			aliases:  []string{"status"},
+			summary:  "Show Model Watch overview and per-model scorecards",
+			examples: []string{"wp modelwatch summary --days 7"},
+			run:      cmdModelWatchOverview,
 		},
 		{
-			name:    "blocks",
-			summary: "List provider safety classifier blocks and Waypoint safety disagreements",
-			run:     cmdModelWatchBlocks,
+			name:     "blocks",
+			summary:  "List provider safety classifier blocks and Waypoint safety disagreements",
+			examples: []string{"wp modelwatch blocks --disagreed"},
+			run:      cmdModelWatchBlocks,
 		},
 		{
-			name:    "downgrades",
-			summary: "List detected model downgrades and takeover states",
-			run:     cmdModelWatchDowngrades,
+			name:     "downgrades",
+			summary:  "List detected model downgrades and takeover states",
+			examples: []string{"wp modelwatch downgrades --days 14"},
+			run:      cmdModelWatchDowngrades,
 		},
 		{
-			name:    "audits",
-			summary: "List cross-family behavioral session audits",
-			run:     cmdModelWatchAudits,
+			name:     "audits",
+			summary:  "List cross-family behavioral session audits",
+			examples: []string{"wp modelwatch audits --verdict concern"},
+			run:      cmdModelWatchAudits,
 		},
 		{
-			name:    "audit",
-			args:    "SESSION_ID",
-			summary: "Run an immediate cross-family behavioral audit on a session",
-			run:     cmdModelWatchRunAudit,
+			name:     "audit",
+			args:     "SESSION_ID",
+			summary:  "Run an immediate cross-family behavioral audit on a session",
+			examples: []string{"wp modelwatch audit 42"},
+			run:      cmdModelWatchRunAudit,
 		},
 		{
-			name:    "takeover",
-			args:    "SESSION_ID",
-			summary: "Stop a session, save a deterministic zero-LLM handoff, and launch a trusted model",
-			run:     cmdModelWatchTakeover,
+			name:     "takeover",
+			args:     "SESSION_ID",
+			summary:  "Stop a session, save a deterministic zero-LLM handoff, and launch a trusted model",
+			examples: []string{"wp modelwatch takeover 42 --model t3/antigravity/gemini-4-neon"},
+			run:      cmdModelWatchTakeover,
 		},
 		{
-			name:    "policy",
-			summary: "View or update your model downgrade & takeover policy",
-			run:     cmdModelWatchPolicy,
+			name:     "policy",
+			summary:  "View or update your model downgrade & takeover policy",
+			examples: []string{"wp modelwatch policy --action stop --trigger major_or_tier"},
+			run:      cmdModelWatchPolicy,
 		},
 		{
-			name:    "settings",
-			summary: "View or update admin Model Watch auditing settings",
-			run:     cmdModelWatchSettings,
+			name:     "settings",
+			summary:  "View or update admin Model Watch auditing settings",
+			examples: []string{"wp modelwatch settings --every 3"},
+			run:      cmdModelWatchSettings,
 		},
 	},
 }
@@ -859,7 +899,7 @@ func cmdModelWatchOverview(c *cli, args []string) error {
 func cmdModelWatchBlocks(c *cli, args []string) error {
 	fs := c.flags()
 	days := fs.Int("days", 30, "window in days")
-	category := fs.String("category", "", "filter by block category")
+	category := fs.String("category", "", "filter by block `CATEGORY`")
 	disagrees := fs.Bool("disagrees", false, "only blocks where Waypoint's safety classifier disagrees")
 	all := fs.Bool("all", false, "include all users (admins)")
 	if _, err := c.parse(fs, args); err != nil {
@@ -943,7 +983,7 @@ func cmdModelWatchDowngrades(c *cli, args []string) error {
 func cmdModelWatchAudits(c *cli, args []string) error {
 	fs := c.flags()
 	days := fs.Int("days", 30, "window in days")
-	verdict := fs.String("verdict", "", "filter by verdict (healthy, watch, concern, critical)")
+	verdict := fs.String("verdict", "", "filter by `VERDICT` (healthy, watch, concern, critical)")
 	all := fs.Bool("all", false, "include all users (admins)")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
@@ -1008,7 +1048,7 @@ func cmdModelWatchRunAudit(c *cli, args []string) error {
 
 func cmdModelWatchTakeover(c *cli, args []string) error {
 	fs := c.flags()
-	model := fs.String("model", "", "trusted replacement model (e.g. t3/antigravity/gemini-4-neon)")
+	model := fs.String("model", "", "trusted replacement `MODEL` (e.g. t3/antigravity/gemini-4-neon)")
 	downgradeID := fs.Int64("downgrade", 0, "downgrade event id to take over")
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -1059,9 +1099,9 @@ func cmdModelWatchTakeover(c *cli, args []string) error {
 
 func cmdModelWatchPolicy(c *cli, args []string) error {
 	fs := c.flags()
-	action := fs.String("action", "", "observe | stop | takeover")
-	trigger := fs.String("trigger", "", "any_downgrade | major_or_tier | provider_only")
-	model := fs.String("model", "", "default trusted takeover model (e.g. t3/antigravity/gemini-4-neon)")
+	action := fs.String("action", "", "downgrade `ACTION` (observe | stop | takeover)")
+	trigger := fs.String("trigger", "", "downgrade `TRIGGER` (any_downgrade | major_or_tier | provider_only)")
+	model := fs.String("model", "", "default trusted takeover `MODEL` (e.g. t3/antigravity/gemini-4-neon)")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}

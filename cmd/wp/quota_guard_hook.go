@@ -628,10 +628,11 @@ func (c *cli) pulse() bool {
 		return false
 	}
 	var r struct {
-		Pause          json.RawMessage                        `json:"pause"`
-		Guard          json.RawMessage                        `json:"guard"`
-		Pending        []string                               `json:"pending"`
-		DowngradeStops map[string]core.HookDowngradeDirective `json:"downgrade_stops"`
+		Pause                json.RawMessage                        `json:"pause"`
+		Guard                json.RawMessage                        `json:"guard"`
+		Pending              []string                               `json:"pending"`
+		DowngradeStops       map[string]core.HookDowngradeDirective `json:"downgrade_stops"`
+		DowngradeStopsSynced bool                                   `json:"downgrade_stops_synced"`
 	}
 	if json.Unmarshal(b, &r) != nil {
 		return true
@@ -646,7 +647,9 @@ func (c *cli) pulse() bool {
 			sent = append(sent, sid)
 		}
 	}
-	c.reconcileDowngradeStops(sent, r.DowngradeStops)
+	if r.DowngradeStopsSynced {
+		c.reconcileDowngradeStops(sent, r.DowngradeStops)
+	}
 	if r.Pending != nil {
 		c.noteBundlePulse(sent, r.Pending, startedAt)
 	}

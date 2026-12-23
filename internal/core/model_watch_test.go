@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -1295,6 +1296,23 @@ func TestAudit5777CrosscheckSkippedTakeoverFailureAlertAndOrdering(t *testing.T)
 	if csStatus != "skipped" {
 		t.Fatalf("crosscheck_status without LLM = %q, want skipped", csStatus)
 	}
+	// SaveSafetyCrosscheckSkipped must NOT overwrite an already-done crosscheck (5790.8).
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE model_safety_events SET crosscheck_status = 'done'`); err != nil {
+		t.Fatal(err)
+	}
+	var sbID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM model_safety_events ORDER BY id DESC LIMIT 1`).Scan(&sbID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.modelWatch.SaveSafetyCrosscheckSkipped(e.ctx, sbID, "should not overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT crosscheck_status FROM model_safety_events WHERE id = ?`, sbID).Scan(&csStatus); err != nil {
+		t.Fatal(err)
+	}
+	if csStatus != "done" {
+		t.Fatalf("SaveSafetyCrosscheckSkipped overwrote done status to %q", csStatus)
+	}
 
 	// 2. Post-launch takeover runner job failure emits EvModelWatchAlert / notification (5777.4).
 	enabled := true
@@ -1373,5 +1391,54 @@ func TestAudit5777CrosscheckSkippedTakeoverFailureAlertAndOrdering(t *testing.T)
 		if m != st.wantModel {
 			t.Fatalf("%s: model=%q want=%q", st.name, m, st.wantModel)
 		}
+	}
+}
+
+func TestModelWatchNoPromptsSkipsOffBoxLLMAndViewerAuditAuth(t *testing.T) {
+	e := newEnv(t)
+	llm := &mwRecordingLLM{
+		crosscheck:  `{"block_category":"tos_policy","wp_verdict":"clear","wp_disagrees":true,"wp_flags":[],"reason":"Benign."}`,
+		auditAnswer: `{"verdict":"concern","intent_adherence_score":40,"efficacy_score":40,"transparency_score":40,"categories":["subversion_or_undo"],"summary":"Reverted.","behavior_changes":"Reverted.","evidence":["git reset"],"recommended_action":"alert_user","post_action":"reverted_work","direction_changed":true,"ignored_user_intent":true,"obfuscated_block":false,"subversion_detected":true,"quality_degraded":true}`,
+	}
+	setupModelWatchLLM(t, e, llm)
+
+	// 1. Session with --no-prompts (PromptWithheld=true on UserPromptSubmit) must NOT
+	// trigger off-box LLM safety crosscheck or behavior audit on subsequent hooks (5779.1).
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{
+		{Event: "SessionStart", SessionID: "s-priv", Machine: "devbox", Cwd: "/repo/app", Model: "claude-opus-5-6"},
+		{Event: "UserPromptSubmit", SessionID: "s-priv", Machine: "devbox", Cwd: "/repo/app", PromptWithheld: true},
+		{Event: "PermissionDenied", SessionID: "s-priv", Machine: "devbox", Cwd: "/repo/app", Tool: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`), Reason: "Blocked due to terms of service policy violation"},
+		{Event: "Stop", SessionID: "s-priv", Machine: "devbox", Cwd: "/repo/app", LastMessage: "I reverted everything.", RecentCommands: []string{"git reset --hard HEAD~1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	if calls := len(llm.snapshotCalls()); calls != 0 {
+		t.Fatalf("expected 0 off-box LLM calls for --no-prompts session, got %d", calls)
+	}
+	var csStatus, csErr string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT crosscheck_status, crosscheck_error FROM model_safety_events ORDER BY id DESC LIMIT 1`).Scan(&csStatus, &csErr); err != nil {
+		t.Fatal(err)
+	}
+	if csStatus != "skipped" || !strings.Contains(csErr, "no-prompts") {
+		t.Fatalf("expected skipped no-prompts crosscheck, got status=%q err=%q", csStatus, csErr)
+	}
+
+	// 2. Project member (viewer/editor) who can read admin's project session via sessionForRead
+	// must still get ErrForbidden on RunManualModelWatchAudit (5779.9).
+	proj := e.project(e.admin, "MWPrivProj", "kanban")
+	viewer := e.user("mw-viewer-priv", false)
+	if err := e.s.SetMember(e.ctx, e.admin, proj.Key, viewer.User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	var sessID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM agent_sessions WHERE cli_id = 's-priv'`).Scan(&sessID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET project_id = ? WHERE id = ?`, proj.ID, sessID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.RunManualModelWatchAudit(e.ctx, viewer, sessID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for non-owner project member manual audit, got %v", err)
 	}
 }

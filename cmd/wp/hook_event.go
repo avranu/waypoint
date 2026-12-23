@@ -774,8 +774,16 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
-		if in.AgentID == "" && in.Model != "" {
-			c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
+		if in.AgentID == "" {
+			if in.Model != "" {
+				c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
+			} else if active := c.resolveActiveHookModel(in.SessionID, "", in.TranscriptPath); active != "" {
+				// SessionStart(source=resume) without wire `model` must use the
+				// post-offset/latest active model rather than the weakest historical
+				// model in transcript.jsonl so resuming does not cause a false
+				// downgrade stop or regress agent_sessions.model (WP-2694).
+				ev.ActiveModel = active
+			}
 		}
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		if in.Source != "compact" {
@@ -882,6 +890,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = hookModel
 		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
+		if noPrompts {
+			ev.PromptWithheld = true
+		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
@@ -1023,7 +1034,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				SystemMessage: reason,
 			}, post
 		}
-	} else {
+	} else if !res.DowngradeStopUnknown {
 		switch in.HookEventName {
 		case "SessionStart", "UserPromptSubmit", "PostModelSwitch", "Stop":
 			c.clearDowngradeStop(in.SessionID)
@@ -1454,7 +1465,8 @@ type hookReply struct {
 	BundlePending bool `json:"bundle_pending"`
 	// DowngradeStop directs this hook to stop the session immediately because
 	// its model downgraded under the user's Model Watch policy (WP-2694).
-	DowngradeStop *core.HookDowngradeDirective `json:"downgrade_stop"`
+	DowngradeStop        *core.HookDowngradeDirective `json:"downgrade_stop"`
+	DowngradeStopUnknown bool                         `json:"downgrade_stop_unknown"`
 }
 
 // sendSessionEvent sends the queued events and this one in a single call.

@@ -89,16 +89,22 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 		// Stop the original session locally on this machine BEFORE starting the
 		// replacement agent so live PreToolUse hooks and runner messages halt
 		// immediately instead of waiting for the next 30s pulse (WP-2694).
-		if strings.TrimSpace(in.TakeoverFromSession) != "" && p.c != nil {
-			dirv := in.TakeoverDirective
-			if dirv == nil {
-				dirv = &core.HookDowngradeDirective{
-					DowngradeID: in.DowngradeID,
-					Action:      "takeover",
-					Reason:      "Session stopped for trusted-model takeover",
+		if strings.TrimSpace(in.TakeoverFromSession) != "" {
+			if p.c != nil {
+				dirv := in.TakeoverDirective
+				if dirv == nil {
+					dirv = &core.HookDowngradeDirective{
+						DowngradeID: in.DowngradeID,
+						Action:      "takeover",
+						Reason:      "Session stopped for trusted-model takeover",
+					}
 				}
+				p.c.saveDowngradeStop(strings.TrimSpace(in.TakeoverFromSession), dirv)
 			}
-			p.c.saveDowngradeStop(strings.TrimSpace(in.TakeoverFromSession), dirv)
+			// Best-effort stop if the original session was a background Claude process.
+			if bin, err := exec.LookPath(cliBinaries["claude"]); err == nil && len(strings.TrimSpace(in.TakeoverFromSession)) >= 8 {
+				backgroundStart(bin, "stop", strings.TrimSpace(in.TakeoverFromSession)[:8])
+			}
 		}
 		in.Prompt = enrichTakeoverPromptWithLocalGit(ctx, dir, in.Prompt)
 	}
@@ -110,22 +116,27 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	}
 	// For Claude CLI takeovers, isolate the replacement session in its own git
 	// worktree built from the deterministic zero-LLM snapshot so two Claude
-	// sessions never write to the same working directory (WP-2694).
+	// sessions never write to the same working directory. Fail closed on error
+	// and always clean up the temporary snapshot anchor branch (WP-2694).
 	if in.Takeover {
-		snap, _ := prepareTakeoverWorktreeSnapshot(ctx, dir, in.DowngradeID)
-		if snap.projectRoot != "" && snap.snapshotRef != "" {
-			wtParent := filepath.Dir(snap.projectRoot)
-			wtDir := filepath.Join(wtParent, filepath.Base(snap.projectRoot)+"-"+snap.branchName)
-			worktreeBase := cmpStr(snap.snapshotBranch, snap.snapshotRef)
-			if _, werr := tidyGit(ctx, snap.projectRoot, "worktree", "add", "-b", snap.branchName, wtDir, worktreeBase); werr == nil {
-				dir = wtDir
-				if fileExists(filepath.Join(wtDir, autopilotSetupFile)) {
-					_ = runWorktreeSetup(ctx, run, wtDir, "", "claude")
-				}
-				if snap.snapshotBranch != "" {
-					_, _ = tidyGit(ctx, snap.projectRoot, "update-ref", "-d", "refs/heads/"+snap.snapshotBranch)
-				}
-			}
+		snap, serr := prepareTakeoverWorktreeSnapshot(ctx, dir, in.DowngradeID)
+		if snap.snapshotBranch != "" && snap.projectRoot != "" {
+			defer func() {
+				_, _ = tidyGit(ctx, snap.projectRoot, "update-ref", "-d", "refs/heads/"+snap.snapshotBranch)
+			}()
+		}
+		if serr != nil || snap.projectRoot == "" || snap.snapshotRef == "" {
+			return failed("cannot isolate Claude takeover worktree for %s (snapshot unavailable: %v)", dir, serr)
+		}
+		wtParent := filepath.Dir(snap.projectRoot)
+		wtDir := filepath.Join(wtParent, filepath.Base(snap.projectRoot)+"-"+snap.branchName)
+		worktreeBase := cmpStr(snap.snapshotBranch, snap.snapshotRef)
+		if out, werr := tidyGit(ctx, snap.projectRoot, "worktree", "add", "-b", snap.branchName, wtDir, worktreeBase); werr != nil {
+			return failed("cannot create isolated Claude takeover worktree %s: %v (%s)", wtDir, werr, strings.TrimSpace(out))
+		}
+		dir = wtDir
+		if fileExists(filepath.Join(wtDir, autopilotSetupFile)) {
+			_ = runWorktreeSetup(ctx, run, wtDir, "", "claude")
 		}
 	}
 	l := taskLaunch{bg: true, prompt: in.Prompt, model: in.Model, permissionMode: in.PermissionMode, effort: in.Effort, tasks: tasks, name: in.Name}
@@ -234,8 +245,10 @@ func prepareTakeoverWorktreeSnapshot(ctx context.Context, dir string, downgradeI
 		snap.origBranch = strings.TrimSpace(br)
 	}
 
-	// Check whether dir has any uncommitted or untracked changes.
-	st, err := tidyGit(gctx, dir, "status", "--porcelain")
+	// Check whether dir has any modified/deleted tracked changes. Stage ONLY
+	// tracked files (`git add -u`) so untracked files (including .env, keys, or
+	// local credentials) are NEVER committed into git history (WP-2694).
+	st, err := tidyGit(gctx, dir, "status", "--porcelain", "--untracked-files=no")
 	if err == nil && strings.TrimSpace(st) != "" {
 		tmpIdx, terr := os.CreateTemp("", "wp-takeover-idx-*")
 		if terr == nil {
@@ -258,7 +271,7 @@ func prepareTakeoverWorktreeSnapshot(ctx context.Context, dir string, downgradeI
 				return string(out), cerr
 			}
 			if _, rerr := gitWithIdx("read-tree", snap.headSHA); rerr == nil {
-				if _, aerr := gitWithIdx("add", "-A"); aerr == nil {
+				if _, aerr := gitWithIdx("add", "-u"); aerr == nil {
 					if treeOut, werr := gitWithIdx("write-tree"); werr == nil {
 						treeSHA := strings.TrimSpace(treeOut)
 						msg := fmt.Sprintf("WIP: zero-LLM deterministic snapshot from downgraded session (base %s)", snap.headSHA[:min(12, len(snap.headSHA))])

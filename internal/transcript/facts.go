@@ -13,7 +13,7 @@ package transcript
 // ParserVersion is stored on every row the parser produced; a bump re-derives
 // every archived file. Change it whenever the parser would produce different
 // rows from the same bytes.
-const ParserVersion = 9 // 9: safety blocks (stop_reason=refusal, model_refusal_no_fallback, api_error safety, requested_model mismatch)
+const ParserVersion = 10 // 10: consecutive main-thread model-drop detection without requestedModel (WP-2694)
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"

@@ -169,15 +169,14 @@ type nudgeStat struct {
 	Last  time.Time `json:"last"`
 }
 
-// evalHookNudge evaluates one PreToolUse(Bash|Read|Monitor) event and returns
-// a canonical harness.Reply (never a refusal) plus an optional postWrite
-// callback so nudge counters run after stdout is flushed.
+// evalHookNudge evaluates one PreToolUse event and returns a canonical
+// harness.Reply (never a refusal except for an active Model Watch downgrade
+// stop) plus an optional postWrite callback so nudge counters run after stdout
+// is flushed.
 func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
-	if in.ToolName != "Bash" && in.ToolName != "Read" && in.ToolName != "Monitor" {
-		return harness.Reply{}, nil
-	}
 	// Bound the synchronous mismatch check below hookNudgeTimeout (2s) so Claude
-	// Code does not cancel the Read/Monitor hook and fail open (WP-2694).
+	// Code does not cancel the hook and fail open; runs for ALL tools so Glob,
+	// Grep, WebFetch, MCP, etc. honor downgrade stops (WP-2694).
 	if dg := c.downgradeStoppedOrCheckTranscriptNudge(in.SessionID, in.TranscriptPath, in.AgentID); dg != nil {
 		reason := formatDowngradeStopReason(dg)
 		return harness.Reply{
@@ -188,6 +187,9 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 			Reason:        reason,
 			SystemMessage: reason,
 		}, nil
+	}
+	if in.ToolName != "Bash" && in.ToolName != "Read" && in.ToolName != "Monitor" {
+		return harness.Reply{}, nil
 	}
 	var ti struct {
 		Command  string  `json:"command"`

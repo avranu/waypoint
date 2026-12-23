@@ -496,7 +496,7 @@ func (p *parser) assistant(r *rec, ts *int64, thread string, main bool) {
 	}
 	if r.RequestedModel != "" && m.Model != "" && !strings.EqualFold(strings.TrimSpace(r.RequestedModel), strings.TrimSpace(m.Model)) && !strings.HasPrefix(m.Model, "<") {
 		p.addSafetyBlock(uid+":mismatch", ts, thread, "model_mismatch", m.Model, r.RequestedModel, "requested "+r.RequestedModel+" served "+m.Model)
-	} else if main && !r.Sidechain && m.Model != "" && !strings.HasPrefix(m.Model, "<") {
+	} else if strings.TrimSpace(r.RequestedModel) == "" && main && !r.Sidechain && m.Model != "" && !strings.HasPrefix(m.Model, "<") {
 		if p.lastMainModel != "" && !strings.EqualFold(p.lastMainModel, m.Model) && modelwatch.AssessDowngrade(p.lastMainModel, m.Model, "").IsDowngrade {
 			p.addSafetyBlock(uid+":mismatch", ts, thread, "model_mismatch", m.Model, p.lastMainModel, "model dropped "+p.lastMainModel+" -> "+m.Model)
 		}

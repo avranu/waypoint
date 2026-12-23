@@ -99,7 +99,10 @@ var claudeHooks = []claudeHook{
 	// PostModelSwitch is synchronous (5s timeout) so stop/takeover downgrade
 	// policies can return StopTurn:true immediately on a model downgrade (WP-2694).
 	{event: "PostModelSwitch", command: hookEvent, opts: hookOpts{timeout: 5}},
-	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: "Bash|Read|Monitor", timeout: hookNudgeTimeout}},
+	// PreToolUse nudge runs on all tools (no matcher) so active downgrade stops
+	// and mid-turn silent downgrade checks block Glob, Grep, WebFetch, MCP, and
+	// every other tool; nudge rules themselves still filter to Bash|Read|Monitor.
+	{event: "PreToolUse", command: hookNudge, opts: hookOpts{timeout: hookNudgeTimeout}},
 	{event: "PreToolUse", command: hookGate, opts: hookOpts{matcher: "Agent|Task", timeout: hookGateTimeout}},
 	{event: "PreToolUse", command: hookGuard, opts: hookOpts{matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit", timeout: hookGuardTimeout}},
 	{event: "PostToolUse", command: hookBurn, opts: hookOpts{timeout: 20}},
@@ -353,7 +356,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 22
+const hookSchema = 23
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour

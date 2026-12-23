@@ -255,6 +255,8 @@ func (s *Service) redactAuditForActor(actor *Actor, a *ModelWatchBehaviorAudit) 
 	}
 	if actor.HidesCommandText() || (a.UserID != actor.ID() && !actor.IsAdmin()) {
 		a.Evidence = nil
+		a.Summary = ""
+		a.BehaviorChanges = ""
 	}
 }
 
@@ -406,6 +408,9 @@ func (s *Service) RunManualModelWatchAudit(ctx context.Context, actor *Actor, se
 	x, err := s.sessionForRead(ctx, actor, sessionID)
 	if err != nil {
 		return nil, err
+	}
+	if x.userID != actor.ID() && !actor.IsAdmin() {
+		return nil, ErrForbidden
 	}
 	var issID, projID *int64
 	if x.issueID.Valid {
@@ -710,8 +715,12 @@ func (s *Service) applyUsageSafetyBlocks(ctx context.Context, t *tx, uid int64, 
 		var sessID, projID, issID *int64
 		var sidVal, pidVal, iidVal sql.NullInt64
 		if r.Session != "" {
-			_ = t.QueryRowContext(ctx, `SELECT id, project_id, issue_id FROM agent_sessions WHERE user_id = ? AND cli_id = ? ORDER BY last_seen_at DESC LIMIT 1`, uid, r.Session).
-				Scan(&sidVal, &pidVal, &iidVal)
+			if err := t.QueryRowContext(ctx, `SELECT id, project_id, issue_id FROM agent_sessions
+				WHERE user_id = ? AND cli_id = ? AND (? = '' OR machine = '' OR lower(machine) = lower(?))
+				ORDER BY last_seen_at DESC LIMIT 1`, uid, r.Session, machine, machine).
+				Scan(&sidVal, &pidVal, &iidVal); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 			if sidVal.Valid {
 				v := sidVal.Int64
 				sessID = &v
@@ -804,8 +813,12 @@ func (s *Service) applyUsageToolRefusalSafetyEvent(ctx context.Context, t *tx, u
 	var sessID, projID, issID *int64
 	var sidVal, pidVal, iidVal sql.NullInt64
 	if r.Session != "" {
-		_ = t.QueryRowContext(ctx, `SELECT id, project_id, issue_id FROM agent_sessions WHERE user_id = ? AND cli_id = ? ORDER BY last_seen_at DESC LIMIT 1`, uid, r.Session).
-			Scan(&sidVal, &pidVal, &iidVal)
+		if err := t.QueryRowContext(ctx, `SELECT id, project_id, issue_id FROM agent_sessions
+			WHERE user_id = ? AND cli_id = ? AND (? = '' OR machine = '' OR lower(machine) = lower(?))
+			ORDER BY last_seen_at DESC LIMIT 1`, uid, r.Session, machine, machine).
+			Scan(&sidVal, &pidVal, &iidVal); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		if sidVal.Valid {
 			v := sidVal.Int64
 			sessID = &v
@@ -1100,6 +1113,17 @@ func (s *Service) maybeEmitModelWatchAuditTx(ctx context.Context, t *tx, x *Agen
 		return
 	}
 
+	if ev.PromptWithheld {
+		return
+	}
+	withheld, err := s.sessionWithholdsPrompts(ctx, t, x.ID)
+	if err != nil {
+		s.log.WarnContext(ctx, "model watch: check session prompt privacy", "session", x.ID, "err", err)
+		return
+	}
+	if withheld {
+		return
+	}
 	// Count updates/turns on this session so far.
 	var turnCount int
 	_ = t.QueryRowContext(ctx, `SELECT count(*) FROM session_events WHERE session_id = ? AND kind = 'update'`, x.ID).Scan(&turnCount)
@@ -1173,6 +1197,16 @@ func (s *Service) maybeEmitModelWatchAuditTx(ctx context.Context, t *tx, x *Agen
 		DeterministicSignals: detSigs,
 	})
 	t.emit(e)
+}
+
+// sessionWithholdsPrompts reports whether sessionID recorded any --no-prompts
+// withheld prompt event, so automatic off-box Model Watch LLM calls do not
+// forward assistant or prompt text from privacy-restricted sessions (WP-2694).
+func (s *Service) sessionWithholdsPrompts(ctx context.Context, q queryer, sessionID int64) (bool, error) {
+	if sessionID <= 0 {
+		return false, nil
+	}
+	return found(q.QueryRowContext(ctx, `SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt' AND detail = ? LIMIT 1`, sessionID, PromptWithheldLine))
 }
 
 func (s *Service) emitSafetyCrosscheck(t *tx, id int64) {
@@ -1475,6 +1509,22 @@ func (s *Service) runSafetyCrosscheck(ctx context.Context, id int64) {
 	ev, err := s.modelWatch.GetSafetyEvent(ctx, id)
 	if err != nil {
 		return
+	}
+	if ev.SessionID != nil && *ev.SessionID > 0 {
+		withheld, werr := s.sessionWithholdsPrompts(ctx, s.db.R, *ev.SessionID)
+		if werr != nil {
+			s.log.WarnContext(ctx, "model watch: check session prompt privacy for crosscheck", "id", id, "session", *ev.SessionID, "err", werr)
+			if serr := s.modelWatch.SaveSafetyCrosscheckSkipped(ctx, id, "could not verify session prompt privacy"); serr != nil {
+				s.log.WarnContext(ctx, "model watch: mark crosscheck skipped (privacy lookup err)", "id", id, "err", serr)
+			}
+			return
+		}
+		if withheld {
+			if serr := s.modelWatch.SaveSafetyCrosscheckSkipped(ctx, id, "session prompts withheld (--no-prompts)"); serr != nil {
+				s.log.WarnContext(ctx, "model watch: mark crosscheck skipped (no-prompts)", "id", id, "err", serr)
+			}
+			return
+		}
 	}
 	if s.LLM == nil {
 		if serr := s.modelWatch.SaveSafetyCrosscheckSkipped(ctx, id, "no AI provider configured"); serr != nil {
@@ -1950,6 +2000,7 @@ func (s *Service) dispatchTakeoverJob(ctx context.Context, downgradeID int64, ov
 		if uerr := s.modelWatch.UpdateDowngradeTakeover(ctx, dg.ID, modelwatch.TakeoverManualRequired, spec.Raw, nil, "", nil, msg); uerr != nil {
 			s.log.WarnContext(ctx, "model watch: mark takeover manual_required (no runner)", "downgrade", dg.ID, "err", uerr)
 		}
+		s.emitTakeoverAlert(ctx, dg.ID, "takeover_manual_required", msg)
 		return nil
 	}
 

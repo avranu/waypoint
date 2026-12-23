@@ -184,12 +184,13 @@ type usageFileState struct {
 	// message written again with more tokens adds only the difference.
 	Last []usageSeenMsg `json:"last,omitempty"`
 	// Open: tool calls whose result hasn't been read yet.
-	Open    map[string]*usageOpenCall `json:"open,omitempty"`
-	Cwd     string                    `json:"cwd,omitempty"`
-	Repo    string                    `json:"repo,omitempty"`
-	Branch  string                    `json:"branch,omitempty"`
-	Version string                    `json:"version,omitempty"`
-	Title   string                    `json:"title,omitempty"`
+	Open          map[string]*usageOpenCall `json:"open,omitempty"`
+	Cwd           string                    `json:"cwd,omitempty"`
+	Repo          string                    `json:"repo,omitempty"`
+	Branch        string                    `json:"branch,omitempty"`
+	Version       string                    `json:"version,omitempty"`
+	Title         string                    `json:"title,omitempty"`
+	LastMainModel string                    `json:"lm,omitempty"` // last main-thread assistant model across incremental reads (WP-2694)
 	// AgyNext: one past the highest Antigravity step read. AgyFloor: the
 	// steps below it were counted under the conversation's other transcript
 	// file, which is gone; only those still in Last are read again.
@@ -766,18 +767,23 @@ func (p *usageParser) assistant(b []byte, l *rawLine) {
 		}
 		cur.u = u
 	}
-	if strings.EqualFold(strings.TrimSpace(m.StopReason), "refusal") {
-		p.addSafetyBlock(ts, "stop_reason_refusal", model, cleanModel(l.RequestedModel), "stop_reason: refusal", usageAssistantText(m.Content, 500))
-	}
-	if reqModel := cleanModel(l.RequestedModel); reqModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(reqModel, model) {
-		p.addSafetyBlock(ts, "model_mismatch", model, reqModel, "requested "+reqModel+" served "+model, "")
-	} else if !l.Sidechain && model != "" && !strings.HasPrefix(model, "<") {
-		if p.lastMainModel != "" && !strings.EqualFold(p.lastMainModel, model) && modelwatch.AssessDowngrade(p.lastMainModel, model, "").IsDowngrade {
-			p.addSafetyBlock(ts, "model_mismatch", model, p.lastMainModel, "model dropped "+p.lastMainModel+" -> "+model, "")
+	if p.f.Main && !l.Sidechain {
+		if strings.EqualFold(strings.TrimSpace(m.StopReason), "refusal") {
+			p.addSafetyBlock(ts, "stop_reason_refusal", model, cleanModel(l.RequestedModel), "stop_reason: refusal", usageAssistantText(m.Content, 500))
 		}
-	}
-	if !l.Sidechain && model != "" && !strings.HasPrefix(model, "<") {
-		p.lastMainModel = model
+		reqModel := cleanModel(l.RequestedModel)
+		if reqModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(reqModel, model) {
+			p.addSafetyBlock(ts, "model_mismatch", model, reqModel, "requested "+reqModel+" served "+model, "")
+		} else if reqModel == "" && model != "" && !strings.HasPrefix(model, "<") {
+			prevMain := cmpStr(p.lastMainModel, p.st.LastMainModel)
+			if prevMain != "" && !strings.EqualFold(prevMain, model) && modelwatch.AssessDowngrade(prevMain, model, "").IsDowngrade {
+				p.addSafetyBlock(ts, "model_mismatch", model, prevMain, "model dropped "+prevMain+" -> "+model, "")
+			}
+		}
+		if model != "" && !strings.HasPrefix(model, "<") {
+			p.lastMainModel = model
+			p.st.LastMainModel = model
+		}
 	}
 	if !bytes.Contains(b, markToolUse) {
 		return
