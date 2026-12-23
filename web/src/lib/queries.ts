@@ -73,6 +73,7 @@ import type { AgentFileContent, AgentSetup } from './agent-setup'
 import type { EmailSettings } from './email'
 import type { ShipReply } from './ship-reply'
 import type { AuditModelSettings } from './code-audits'
+import type { JobEscalationSettings } from './runners'
 import type { AutopilotText } from './autopilot-text'
 import type { StallPolicies } from './stalled-jobs'
 import type { SandboxChange, SandboxKey, SandboxMachine, SandboxPolicy } from './sandbox'
@@ -456,6 +457,12 @@ export const q = {
     queryOptions({
       queryKey: ['admin', 'audit-models'],
       queryFn: () => api.get<AuditModelSettings>('/admin/audit-models'),
+    }),
+  /** Admins: runtime claim-time escalation for complex Claude runner jobs. */
+  jobEscalation: () =>
+    queryOptions({
+      queryKey: ['admin', 'job-escalation'],
+      queryFn: () => api.get<JobEscalationSettings>('/admin/job-escalation'),
     }),
   /** Autopilot's wording for every project (WP-308). */
   autopilotText: () =>

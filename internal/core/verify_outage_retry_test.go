@@ -123,10 +123,10 @@ func TestAuditAttemptRecordsOutage(t *testing.T) {
 // when that one fails by itself, the audit failed, and isn't retried for as
 // long as Fable is out.
 func TestRefusedEscalationIsNoOutageOfTheChain(t *testing.T) {
-	a := newFableAuditEnv(t)
-	id := a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
+	a := newEscalationAuditEnv(t)
+	id := a.escalationAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
 	j, in := a.claimAs(a.box)
-	wantModel(t, "audit", in, tempFableModel, "sonnet")
+	wantModel(t, "audit", in, testFableModel, "sonnet")
 	a.finish(j.ID, "failed", nil, "claude reported an error: You've hit your weekly limit · resets Dec 24, 5pm (UTC)")
 	a.work()
 	again, in := a.claimAs(a.box)
@@ -147,7 +147,7 @@ func TestVerifyAuditOutage(t *testing.T) {
 	in := func(round int, outcome string, outage bool) AuditAttempt {
 		return AuditAttempt{Round: round, Outcome: outcome, Outage: outage}
 	}
-	fableOut := AuditAttempt{Outcome: "spent", Ran: tempFableModel, Outage: true}
+	fableOut := AuditAttempt{Outcome: "spent", Ran: testFableModel, Outage: true}
 	for _, tc := range []struct {
 		name     string
 		status   string

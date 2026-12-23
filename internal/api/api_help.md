@@ -1479,6 +1479,10 @@ A run collected with server-wide telemetry is for instance admins: the runs list
                                     default model fallback order for adversarial audits (admins;
                                     PUT people only): turn on Claude Code Sonnet fallback/first or
                                     set an explicit cli/model chain without editing code
+    GET|PUT /admin/job-escalation {"enabled","target","cli","model","effort","until","reset"}
+                                    claim-time escalation for complex Claude runner jobs (admins;
+                                    PUT people only): off by default; set target cli/model,
+                                    optional effort and RFC 3339 until without editing code
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N
                                     pairs (WP-55)
